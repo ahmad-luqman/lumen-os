@@ -571,18 +571,30 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   reports whether an existing entropy source can still answer;
   `virtio::Doorbell::note_missed_info` counts polling recovery without a
   warning for an IRQ still in flight) and
-  `net/stack.rs` (#474: `NetStack::inner`, boot-reserved weak socket table,
+  `net/stack.rs` (#474, #475: `NetStack::inner`, boot-reserved weak socket table,
   fixed SocketSets (499,712 bytes each on x86-64) and shared buffer budget;
   about 6.2 MB fixed boot storage measured at #501, plus 196,608 bytes of
   worker vectors (included in the current boot log), excluding the worker
   stack/NIC DMA; port-use counts are `u16`, independent RNG seeds, INFO and
   deferred initialization only while an entropy source can still answer;
   startup reserves the vectors and spawns before device handoff/publication,
-  the sole `net` polling thread,
-  post-lock readiness notifications, deadline-preserving idle polling,
-  generation-checked registrations, whole-shortfall refill failure episodes, and socket/TIME-WAIT
-  diagnostics, with ktests for nonzero listener counts/memory, partial refill
-  recovery, relative waits and device-state deadline selection), `net/inet.rs` (#474: `InetSocket`, fixed `Proto` delegations for C3/C4/C6,
+  attaches `eth0` from `net/config.rs` (`dhcp`, static, or unattached for `off`,
+  warning once if a static config has no NIC and logging INFO if explicit `dhcp`
+  has none), the sole `net` polling thread applies lease outcomes from
+  `Round::lease` (`Option<Result<Lease, NetError>>`) under the lock and logs
+  them (plus warn-once DHCP configuration failures) after, post-lock readiness
+  notifications, deadline-preserving idle polling, generation-checked
+  registrations, whole-shortfall refill failure episodes, and
+  stack-backed socket/lease/TIME-WAIT diagnostics, with ktests for nonzero
+  listener counts/memory, partial refill recovery, relative waits, device-state
+  deadline selection and static `eth0` stack installation), `net/config.rs` (#475:
+  `lumen.net=` command-line parser `NetConfig`/`StaticConfig`/`ConfigError`
+  (`off`, `dhcp`, `<addr>/<prefix>[,gw=<addr>][,dns=<addr>]` with subnet
+  network/broadcast and on-link/non-self gateway checks), contiguous
+  `DnsServers` and private-field `StaticConfig`/`DhcpLease` with `Display`,
+  fixed-size `EthState`/`LeaseChange` tracking DHCPv4 leases without allocation
+  under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
+  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474: `InetSocket`, fixed `Proto` delegations for C3/C4/C6,
   Lock 0 I/O locks, options leaf and `KernelPollHead`, readiness mapping;
   `net/tcp.rs`, `udp.rs`, `icmp.rs` own their protocol state and delegated
   operations and constructors; C4/C3/C6 append their family/type/protocol

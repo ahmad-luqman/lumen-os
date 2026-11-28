@@ -109,3 +109,14 @@ tests = [
     "ktest:lumen_kernel::net::stack::net_diagnostics_report_open_listener_and_memory",
     "ktest:lumen_kernel::net::virtio_net::stack_selftest_reports_a_reply_after_the_wait_deadline",
 ]
+
+[[feature]]
+name = "Address configuration: lumen.net= (off, dhcp, static), DHCPv4 lease log and net command output, and /etc/hosts via musl"
+milestone = "M9"
+tests = [
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::config::net_cmdline_parses_off_dhcp_and_static",
+    "ktest:lumen_kernel::net::config::lease_transitions_track_and_clear_configuration",
+    "ktest:lumen_kernel::net::stack::static_eth_config_installs_stack_address_and_gateway",
+    "scenario:test_net::test_dhcp_dns_and_loopback",
+]

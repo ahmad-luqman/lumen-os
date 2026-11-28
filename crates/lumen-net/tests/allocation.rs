@@ -86,7 +86,6 @@ fn all_stack_operations_after_preparation_allocate_nothing() {
             s.poll_at(Instant::from_millis(now));
             s.take_error(c);
             s.changed();
-            s.lease_event();
             s.preps_needed(c, PrepFor::Bind(&BindReq::default()));
             s.refill(l, IfaceId::Lo, replacement, Instant::from_millis(now)).unwrap();
             s.disconnect(u).unwrap();
@@ -164,7 +163,7 @@ fn connect_listen_accept_and_ethernet_poll_allocate_nothing() {
     assert_eq!(
         counted(|| {
             dhcp.attach_eth(wire, EthConfig::Dhcp, Instant::ZERO, 459).unwrap();
-            dhcp.poll_round(Instant::ZERO);
+            let _ = dhcp.poll_round(Instant::ZERO);
         }),
         0
     );
@@ -181,7 +180,7 @@ fn full_loopback_ring_can_receive_and_reply_without_allocation() {
                 s.send(sender, b"ring", Some(IpEndpoint::new(addr(false), 1234)), Preps::None, Instant::ZERO).unwrap();
             }
             assert!(s.poll_round(Instant::ZERO).more);
-            s.poll_round(Instant::ZERO);
+            let _ = s.poll_round(Instant::ZERO);
             for _ in 0..16 {
                 assert_eq!(s.recv(u, &mut [0; 4], false).unwrap().copied, 4);
             }
@@ -266,7 +265,7 @@ fn retired_tcp_queues_need_no_backup_allocation_and_refund_exactly_once() {
     assert_eq!(
         counted(|| {
             now += 11_000;
-            s.poll_round(Instant::from_millis(now));
+            let _ = s.poll_round(Instant::from_millis(now));
             assert_eq!(s.socket_count(), 1, "retired sockets keep their slot reservation");
             let mut bytes = [0; 8];
             let ticket = s.recv(c, &mut bytes, true).unwrap().ticket;

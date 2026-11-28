@@ -23,7 +23,7 @@ pub fn stack() -> Stack<Wire> {
 }
 pub fn steps(s: &mut Stack<Wire>, now: &mut i64, n: usize) {
     for _ in 0..n {
-        s.poll_round(Instant::from_millis(*now));
+        let _ = s.poll_round(Instant::from_millis(*now));
         *now += 1;
     }
 }
@@ -191,8 +191,8 @@ pub fn wire_stacks() -> (Stack<Wire>, Stack<Wire>, Arc<Control>, Arc<Control>) {
 }
 pub fn wire_steps(a: &mut Stack<Wire>, b: &mut Stack<Wire>, now: &mut i64, n: usize) {
     for _ in 0..n {
-        a.poll_round(Instant::from_millis(*now));
-        b.poll_round(Instant::from_millis(*now));
+        let _ = a.poll_round(Instant::from_millis(*now));
+        let _ = b.poll_round(Instant::from_millis(*now));
         *now += 1;
     }
 }

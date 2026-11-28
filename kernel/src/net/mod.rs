@@ -19,6 +19,7 @@ pub fn init() {
 
 pub mod virtio_net;
 
+pub mod config;
 pub mod inet;
 pub mod stack;
 

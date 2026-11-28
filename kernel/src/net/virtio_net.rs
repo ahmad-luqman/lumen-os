@@ -578,6 +578,10 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let mut guard = test_device_guard();
         let dev = guard.as_mut().ok_or("no net device")?;
+        // Boot-time DHCP may have a transmit still in flight when this ktest
+        // acquires the device lock; drain first so all QUEUE_SIZE TX slots are
+        // free and completions counted below belong only to this test.
+        drain_tx(dev)?;
         let mac = dev.info().mac;
         let runs = virtio::outstanding_runs();
         let start = dev.counts();

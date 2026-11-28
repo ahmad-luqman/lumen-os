@@ -231,9 +231,9 @@ pub struct Stack<D: NetDevice> {
     socket_deadline: Option<Instant>,
     needs_poll: bool,
     queue_order: u64,
-    lease: Option<Lease>,
     dhcp: Option<SocketHandle>,
     pending_lease: Option<Lease>,
+    dhcp_retry_at: Option<Instant>,
     gateway: Option<Ipv4Address>,
     snapshots: Vec<Snapshot>,
     bind_order: u64,
@@ -273,9 +273,9 @@ impl<D: NetDevice> Stack<D> {
             socket_deadline: None,
             needs_poll: false,
             queue_order: 0,
-            lease: None,
             dhcp: None,
             pending_lease: None,
+            dhcp_retry_at: None,
             gateway: None,
             snapshots: filled(NET_ENTRIES, Snapshot::default)?,
             bind_order: 0,
@@ -303,12 +303,24 @@ impl<D: NetDevice> Stack<D> {
         Ok(())
     }
     /// Applies a local address and default route, preserving unread TCP data on address changes.
+    /// When installing a router, the default route is replaced in place (or added) before the
+    /// address changes, so a route-table capacity error leaves both unchanged.
     pub fn configure_eth(&mut self, addr: Option<Ipv4Cidr>, router: Option<Ipv4Address>) -> Result<(), NetError> {
         let s = self.interfaces[1].as_mut().ok_or(NetError::NetUnreach)?;
         let changed = s.iface.ip_addrs().first().copied() != addr.map(IpCidr::Ipv4);
-        s.iface.routes_mut().remove_default_ipv4_route();
         if let Some(router) = router {
-            s.iface.routes_mut().add_default_ipv4_route(router).map_err(|_| NetError::NoBufs)?;
+            let mut result = Ok(());
+            s.iface.routes_mut().update(|routes| {
+                let route = smoltcp::iface::Route::new_ipv4_gateway(router);
+                if let Some(existing) = routes.iter_mut().find(|r| r.is_ipv4_gateway()) {
+                    *existing = route;
+                } else if routes.push(route).is_err() {
+                    result = Err(NetError::NoBufs);
+                }
+            });
+            result?;
+        } else {
+            s.iface.routes_mut().remove_default_ipv4_route();
         }
         if changed {
             self.retain_rx(1, false);
@@ -1226,30 +1238,38 @@ impl<D: NetDevice> Stack<D> {
             }
         }
     }
-    fn poll_dhcp(&mut self) {
-        if let Some(h) = self.dhcp {
-            let event =
-                self.interfaces[1].as_mut().unwrap().sockets.get_mut::<dhcpv4::Socket>(h).poll().map(|e| match e {
-                    dhcpv4::Event::Deconfigured => Lease::Deconfigured,
-                    dhcpv4::Event::Configured(c) => Lease::Configured {
-                        addr: c.address,
-                        router: c.router,
-                        dns: core::array::from_fn(|i| c.dns_servers.get(i).copied()),
-                        server: c.server.address,
-                    },
-                });
-            if let Some(event) = event {
-                self.pending_lease = Some(event);
+    fn poll_dhcp(&mut self, now: Instant) -> Option<Result<Lease, NetError>> {
+        const DHCP_RETRY_INTERVAL: Duration = Duration::from_secs(1);
+        let h = self.dhcp?;
+        let event = self.interfaces[1].as_mut().unwrap().sockets.get_mut::<dhcpv4::Socket>(h).poll().map(|e| match e {
+            dhcpv4::Event::Deconfigured => Lease::Deconfigured,
+            dhcpv4::Event::Configured(c) => Lease::Configured {
+                addr: c.address,
+                router: c.router,
+                dns: core::array::from_fn(|i| c.dns_servers.get(i).copied()),
+                server: c.server.address,
+            },
+        });
+        if let Some(event) = event {
+            self.pending_lease = Some(event);
+        }
+        let Some(event) = self.pending_lease else {
+            self.dhcp_retry_at = None;
+            return None;
+        };
+        let result = match event {
+            Lease::Deconfigured => self.configure_eth(None, None),
+            Lease::Configured { addr, router, .. } => self.configure_eth(Some(addr), router),
+        };
+        match result {
+            Ok(()) => {
+                self.pending_lease = None;
+                self.dhcp_retry_at = None;
+                Some(Ok(event))
             }
-            if let Some(event) = self.pending_lease {
-                let result = match event {
-                    Lease::Deconfigured => self.configure_eth(None, None),
-                    Lease::Configured { addr, router, .. } => self.configure_eth(Some(addr), router),
-                };
-                if result.is_ok() {
-                    self.lease = Some(event);
-                    self.pending_lease = None;
-                }
+            Err(err) => {
+                self.dhcp_retry_at = Some(now + DHCP_RETRY_INTERVAL);
+                Some(Err(err))
             }
         }
     }
@@ -1288,7 +1308,7 @@ impl<D: NetDevice> Stack<D> {
             self.note_sent(i);
             self.reap_orphans(i, now);
         }
-        self.poll_dhcp();
+        let lease = self.poll_dhcp(now);
         self.update_shortfalls();
         self.socket_deadline = self.live_entries().flat_map(|e| e.deadline.into_iter().chain(e.keep_deadline)).min();
         self.next_poll = self.interfaces.each_mut().map(|s| s.as_mut().and_then(|s| s.iface.poll_at(now, &s.sockets)));
@@ -1297,7 +1317,7 @@ impl<D: NetDevice> Stack<D> {
         more |= self.lo.take_full() || self.lo.queued() != 0;
         // Work queued by inline calls is now represented in smoltcp's deadline.
         self.needs_poll = false;
-        Round { more }
+        Round { more, lease }
     }
     fn poll_egress(&mut self, i: usize, now: Instant) {
         let state = self.interfaces[i].as_mut().unwrap();
@@ -1709,16 +1729,18 @@ impl<D: NetDevice> Stack<D> {
         }
         &self.changes
     }
-    /// Takes the most recent successfully applied DHCP change.
-    pub fn lease_event(&mut self) -> Option<Lease> {
-        self.lease.take()
-    }
     /// Earliest pending work or timer instant; None means the owner may wait for an event.
     pub fn poll_at(&self, now: Instant) -> Option<Instant> {
         if self.needs_poll || self.lo.queued() != 0 {
             Some(now)
         } else {
-            self.next_poll.into_iter().flatten().chain(self.socket_deadline).chain(self.ports.deadline()).min()
+            self.next_poll
+                .into_iter()
+                .flatten()
+                .chain(self.socket_deadline)
+                .chain(self.ports.deadline())
+                .chain(self.dhcp_retry_at)
+                .min()
         }
     }
     /// Preserves loopback and Lumen timers while Ethernet cannot transmit.
@@ -1733,6 +1755,7 @@ impl<D: NetDevice> Stack<D> {
             .chain(self.next_poll[1].filter(|deadline| *deadline > now))
             .chain(self.socket_deadline)
             .chain(self.ports.deadline())
+            .chain(self.dhcp_retry_at)
             .min()
     }
     /// Number of live port claims plus TIME-WAIT reservations; raw ICMP claims no identifier.
@@ -1744,8 +1767,9 @@ impl<D: NetDevice> Stack<D> {
         self.ports.time_wait_ports()
     }
     /// Transport reservations across both interfaces, including retained closed transports.
+    /// Excludes the internal DHCPv4 client socket, which still counts against `NET_SOCKETS`.
     pub fn socket_count(&self) -> usize {
-        self.interfaces.iter().flatten().map(|s| s.count).sum()
+        self.interfaces.iter().flatten().map(|s| s.count).sum::<usize>() - usize::from(self.dhcp.is_some())
     }
     /// Number of live socket identities, including listener pools and orphans.
     pub fn entry_count(&self) -> usize {
@@ -1778,6 +1802,14 @@ impl<D: NetDevice> Stack<D> {
     /// Configured addresses of one interface, or an empty slice if absent.
     pub fn interface_addresses(&self, iface: IfaceId) -> &[IpCidr] {
         self.interfaces[iface.index()].as_ref().map_or(&[], |state| state.iface.ip_addrs())
+    }
+
+    /// Default IPv4 gateway currently installed in `eth0`'s route table.
+    pub fn eth_default_router(&self) -> Option<Ipv4Address> {
+        self.interfaces[1].as_ref()?.iface.routes().get_default_ipv4_route().and_then(|route| match route.via_router {
+            IpAddress::Ipv4(v4) => Some(v4),
+            IpAddress::Ipv6(_) => None,
+        })
     }
 }
 

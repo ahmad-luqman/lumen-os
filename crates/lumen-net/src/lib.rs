@@ -21,7 +21,7 @@ pub use memory::{
 };
 use port::PortTable;
 pub use smoltcp::time::{Duration, Instant};
-pub use smoltcp::wire::{IpAddress, IpEndpoint, Ipv4Address, Ipv4Cidr, Ipv6Address};
+pub use smoltcp::wire::{IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr, Ipv6Address};
 pub use stack::Stack;
 
 /// Maximum transport slots per interface, including retained closed transports.
@@ -366,11 +366,47 @@ impl NetError {
         })
     }
 }
+impl core::fmt::Display for NetError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let msg = match self {
+            Self::WouldBlock => "operation would block",
+            Self::InProgress => "operation in progress",
+            Self::Already => "operation already in progress",
+            Self::IsConn => "socket already connected",
+            Self::NotConn => "socket not connected",
+            Self::AddrInUse => "address already in use",
+            Self::AddrNotAvail => "address not available",
+            Self::ConnRefused => "connection refused",
+            Self::ConnAborted => "connection aborted",
+            Self::ConnReset => "connection reset by peer",
+            Self::TimedOut => "connection timed out",
+            Self::HostUnreach => "host unreachable",
+            Self::Pipe => "broken pipe",
+            Self::NetUnreach => "network unreachable",
+            Self::MsgSize => "message too long",
+            Self::NoBufs => "no buffer or route space",
+            Self::NoMem => "out of memory",
+            Self::Inval => "invalid argument",
+            Self::OpNotSupp => "operation not supported",
+            Self::DestAddrReq => "destination address required",
+            Self::Acces => "permission denied",
+            Self::StaleTicket => "stale receive ticket",
+        };
+        f.write_str(msg)
+    }
+}
+#[must_use = "handle any returned lease outcome and immediate poll request"]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-/// Poll result telling the owner whether another round is immediately needed.
+/// Poll result telling the owner whether another round is immediately needed
+/// and whether DHCP produced a lease outcome during this round.
 pub struct Round {
     /// Another immediate poll can process queued or budget-limited work.
     pub more: bool,
+    /// DHCP lease outcome for this poll round: `Some(Ok(lease))` when a lease
+    /// (including smoltcp's initial `Deconfigured`, which the owner deduplicates)
+    /// was applied, or `Some(Err(err))` when `configure_eth` failed (the event
+    /// is kept and retried every 1 s).
+    pub lease: Option<Result<Lease, NetError>>,
 }
 
 pub(crate) fn canonical(addr: IpAddress) -> IpAddress {

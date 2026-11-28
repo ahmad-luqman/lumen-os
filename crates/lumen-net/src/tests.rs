@@ -142,6 +142,7 @@ fn somaxconn_plus_one_clamps_and_refill_reports_capacity_failure() {
 fn configure_eth_reports_route_capacity_error() {
     let mut s = stack();
     eth(&mut s, 0);
+    let initial_addr = s.interface_addresses(IfaceId::Eth0)[0];
     s.interfaces[1].as_mut().unwrap().iface.routes_mut().update(|r| {
         for n in [1, 2] {
             r.push(smoltcp::iface::Route {
@@ -154,9 +155,23 @@ fn configure_eth_reports_route_capacity_error() {
         }
     });
     assert_eq!(
-        s.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 1), 24)), Some(Ipv4Address::new(10, 0, 0, 2))),
+        s.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 99), 24)), Some(Ipv4Address::new(10, 0, 0, 2))),
         Err(NetError::NoBufs)
     );
+    // Route failure must leave the prior address and routes intact.
+    assert_eq!(s.interface_addresses(IfaceId::Eth0), &[initial_addr]);
+    assert_eq!(s.eth_default_router(), None);
+
+    // Replacing an existing default route updates in place even when the table is full.
+    s.interfaces[1].as_mut().unwrap().iface.routes_mut().update(|r| {
+        r.pop();
+    });
+    s.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 1), 24)), Some(Ipv4Address::new(10, 0, 0, 2)))
+        .unwrap();
+    assert_eq!(s.eth_default_router(), Some(Ipv4Address::new(10, 0, 0, 2)));
+    s.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 1), 24)), Some(Ipv4Address::new(10, 0, 0, 3)))
+        .unwrap();
+    assert_eq!(s.eth_default_router(), Some(Ipv4Address::new(10, 0, 0, 3)));
 }
 #[test]
 fn time_wait_deadline_is_poll_at_and_bind_expires_without_poll() {
@@ -170,7 +185,7 @@ fn time_wait_deadline_is_poll_at_and_bind_expires_without_poll() {
     // Real TIME-WAIT tuple retention is covered by the delivery tests.
     s.ports.time_wait(id, Instant::from_secs(10), None);
     s.remove(id, false, Instant::ZERO);
-    s.poll_round(Instant::ZERO);
+    let _ = s.poll_round(Instant::ZERO);
     assert_eq!(s.poll_at(Instant::ZERO), Some(Instant::from_secs(10)));
     let n = s.open(Family::V4, Proto::Tcp).unwrap();
     assert_eq!(s.bind(n, req, Preps::None, Instant::from_millis(9999)), Err(NetError::AddrInUse));
@@ -189,11 +204,11 @@ fn orphan_removal_waits_for_egress_capacity() {
     e.iface = Some(IfaceId::Eth0);
     s.entry_mut(id).unwrap().role = Role::Orphan;
     s.eth.as_mut().unwrap().device.ready = false;
-    s.poll_round(Instant::ZERO);
+    let _ = s.poll_round(Instant::ZERO);
     assert_eq!(s.socket_count(), 1);
     assert_eq!(b.used(), 128);
     s.eth.as_mut().unwrap().device.ready = true;
-    s.poll_round(Instant::ZERO);
+    let _ = s.poll_round(Instant::ZERO);
     assert_eq!(s.socket_count(), 0);
     assert_eq!(b.used(), 0);
 }
@@ -251,7 +266,7 @@ fn hop_by_hop_ipv6_syn_cannot_steal_an_ipv4_listen_slot() {
         Err(NetError::InProgress)
     );
     for n in 0..16 {
-        s.poll_round(Instant::from_millis(n));
+        let _ = s.poll_round(Instant::from_millis(n));
     }
     let (_, peer) = s.accept(l).unwrap();
     assert!(peer.addr.is_ipv4());
@@ -354,7 +369,7 @@ fn supplied_seeds_control_tcp_isns_and_dhcp_transaction_ids() {
             ),
             Err(NetError::InProgress)
         );
-        s.poll_round(Instant::ZERO);
+        let _ = s.poll_round(Instant::ZERO);
         let (rx, _) = s.lo.receive(Instant::ZERO).unwrap();
         rx.consume(|p| p[24..28].try_into().unwrap())
     }
@@ -367,7 +382,7 @@ fn supplied_seeds_control_tcp_isns_and_dhcp_transaction_ids() {
             seed,
         )
         .unwrap();
-        s.poll_round(Instant::ZERO);
+        let _ = s.poll_round(Instant::ZERO);
         let dev = &s.eth.as_ref().unwrap().device;
         assert!(dev.last_len >= 50);
         assert_eq!(&dev.last[34..38], &[0, 68, 0, 67]);
@@ -389,7 +404,7 @@ fn connected_pair(s: &mut Stack<TestDevice>, b: &'static Budget) -> (SockId, Soc
         Err(NetError::InProgress)
     );
     for n in 0..12 {
-        s.poll_round(Instant::from_millis(n));
+        let _ = s.poll_round(Instant::from_millis(n));
     }
     (c, s.accept(l).unwrap().0)
 }
@@ -401,22 +416,22 @@ fn receive_queue_is_moved_only_before_a_destructive_reset() {
     let payload = [0x61; 64];
     s.send(peer, &payload, None, Preps::None, Instant::from_secs(1)).unwrap();
     for n in 1000..1012 {
-        s.poll_round(Instant::from_millis(n));
+        let _ = s.poll_round(Instant::from_millis(n));
     }
     assert_eq!(s.tcp_ref(c).unwrap().recv_queue(), 64);
     assert!(s.entry(c).unwrap().retired.is_none(), "ordinary ingress does not copy the queue");
     s.shutdown(c, Shut::Wr, Instant::from_secs(2)).unwrap();
     for n in 2000..2012 {
-        s.poll_round(Instant::from_millis(n));
+        let _ = s.poll_round(Instant::from_millis(n));
     }
     s.close(peer, false, Instant::from_secs(3));
     for n in 3000..3012 {
-        s.poll_round(Instant::from_millis(n));
+        let _ = s.poll_round(Instant::from_millis(n));
     }
     assert_eq!(s.tcp_ref(c).unwrap().state(), tcp::State::TimeWait);
     assert!(s.entry(c).unwrap().retired.is_none());
     s.changed();
-    s.poll_round(Instant::from_secs(14));
+    let _ = s.poll_round(Instant::from_secs(14));
     assert!(s.changed().contains(&c));
     assert_eq!(s.tcp_ref(c).unwrap().state(), tcp::State::Closed);
     assert!(s.entry(c).unwrap().retired.is_some(), "preserve the socket before TIME-WAIT reset");
@@ -438,10 +453,10 @@ fn rst_really_delivered_in_time_wait_is_not_a_socket_error() {
     let (c, peer) = connected_pair(&mut s, b);
     s.shutdown(c, Shut::Wr, Instant::from_secs(1)).unwrap();
     for n in 1000..1012 {
-        s.poll_round(Instant::from_millis(n));
+        let _ = s.poll_round(Instant::from_millis(n));
     }
     s.shutdown(peer, Shut::Wr, Instant::from_secs(2)).unwrap();
-    s.poll_round(Instant::from_secs(2));
+    let _ = s.poll_round(Instant::from_secs(2));
     let mut fin = Vec::new();
     let mut frames = Vec::new();
     while let Some((rx, _)) = s.lo.receive(Instant::from_secs(2)) {
@@ -458,7 +473,7 @@ fn rst_really_delivered_in_time_wait_is_not_a_socket_error() {
         s.lo.transmit(Instant::from_secs(2)).unwrap().consume(frame.len(), |out| out.copy_from_slice(&frame));
     }
     for n in 2001..2012 {
-        s.poll_round(Instant::from_millis(n));
+        let _ = s.poll_round(Instant::from_millis(n));
     }
     assert_eq!(s.tcp_ref(c).unwrap().state(), tcp::State::TimeWait);
     let ip = Ipv4Packet::new_checked(&fin[..]).unwrap();
@@ -469,7 +484,7 @@ fn rst_really_delivered_in_time_wait_is_not_a_socket_error() {
     packet.set_rst(true);
     packet.fill_checksum(&src, &dst);
     s.lo.transmit(Instant::from_secs(3)).unwrap().consume(fin.len(), |out| out.copy_from_slice(&fin));
-    s.poll_round(Instant::from_secs(3));
+    let _ = s.poll_round(Instant::from_secs(3));
     assert_eq!(s.tcp_ref(c).unwrap().state(), tcp::State::Closed, "RST reached TIME-WAIT socket");
     assert_eq!(s.take_error(c), None);
     assert_eq!(s.recv(c, &mut [0; 8], false).unwrap().copied, 0);
@@ -482,7 +497,7 @@ fn keepalive_counts_transmissions_and_retuning_preserves_armed_probe_time() {
     let (c, _) = connected_pair(&mut s, b);
     s.set_opt(c, NetOpt::KeepAlive(true), Instant::from_secs(1)).unwrap();
     for n in 1000..1010 {
-        s.poll_round(Instant::from_millis(n));
+        let _ = s.poll_round(Instant::from_millis(n));
     }
     let armed = s.entry(c).unwrap().keep_armed.unwrap();
     s.set_opt(c, NetOpt::KeepIdle(Duration::from_secs(1)), Instant::from_secs(2)).unwrap();
@@ -490,7 +505,7 @@ fn keepalive_counts_transmissions_and_retuning_preserves_armed_probe_time() {
     s.set_opt(c, NetOpt::KeepCnt(1), Instant::from_secs(2)).unwrap();
     assert_eq!(s.entry(c).unwrap().keep_armed, Some(armed));
     assert_eq!(s.entry(c).unwrap().keep_probes, 0);
-    s.poll_round(Instant::from_secs(10));
+    let _ = s.poll_round(Instant::from_secs(10));
     assert_eq!(s.entry(c).unwrap().keep_deadline, None);
     assert_eq!(s.take_error(c), None);
 }
@@ -504,8 +519,8 @@ fn failed_dhcp_configuration_is_retained_for_retry() {
         77,
     )
     .unwrap();
-    s.poll_dhcp(); // consume smoltcp's initial Deconfigured event
-    s.lease_event();
+    let initial = s.poll_round(Instant::from_secs(1)); // consume smoltcp's initial Deconfigured event
+    assert_eq!(initial.lease, Some(Ok(Lease::Deconfigured)));
     s.interfaces[1].as_mut().unwrap().iface.routes_mut().update(|r| {
         for n in [1, 2] {
             r.push(smoltcp::iface::Route {
@@ -524,14 +539,27 @@ fn failed_dhcp_configuration_is_retained_for_retry() {
         server: Ipv4Address::new(10, 0, 0, 2),
     };
     s.pending_lease = Some(event);
-    s.poll_dhcp();
+    // Block eth0 egress so poll_at_while_eth_blocked drops any past-due eth0
+    // egress request and must still preserve the 1 s DHCP retry deadline.
+    s.eth.as_mut().unwrap().device.ready = false;
+    let t_fail = Instant::from_secs(2);
+    let failed = s.poll_round(t_fail);
     assert_eq!(s.pending_lease, Some(event));
-    assert_eq!(s.lease_event(), None);
+    assert_eq!(failed.lease, Some(Err(NetError::NoBufs)));
+    let expected_retry = t_fail + Duration::from_secs(1);
+    let retry_deadline = s.poll_at(t_fail).expect("failed configure_eth must schedule a retry deadline");
+    assert!(retry_deadline > t_fail && retry_deadline <= expected_retry);
+    assert_eq!(s.poll_at_while_eth_blocked(t_fail), Some(expected_retry));
+    assert_eq!(s.dhcp_retry_at, Some(expected_retry));
+
+    s.eth.as_mut().unwrap().device.ready = true;
     s.interfaces[1].as_mut().unwrap().iface.routes_mut().update(|r| r.clear());
-    s.poll_dhcp();
+    let retried = s.poll_round(expected_retry);
     assert_eq!(s.pending_lease, None);
-    assert_eq!(s.lease_event(), Some(event));
+    assert_eq!(s.dhcp_retry_at, None);
+    assert_eq!(retried.lease, Some(Ok(event)));
     assert_eq!(s.iface_addr(IfaceId::Eth0, false), Some(IpAddress::v4(10, 0, 0, 1)));
+    assert_eq!(s.eth_default_router(), Some(Ipv4Address::new(10, 0, 0, 2)));
 }
 
 #[test]
@@ -558,14 +586,14 @@ fn icmp_zero_payload_metadata_release_lists_writable() {
     assert_eq!(socket.send_queue(), 0);
     assert!(!socket.can_send());
     s.changed();
-    s.poll_round(Instant::ZERO);
+    let _ = s.poll_round(Instant::ZERO);
     assert!(s.readiness(id).writable);
     assert!(s.changed().contains(&id));
     for _ in 0..8 {
-        s.poll_round(Instant::ZERO);
+        let _ = s.poll_round(Instant::ZERO);
     }
     s.changed();
-    s.poll_round(Instant::ZERO);
+    let _ = s.poll_round(Instant::ZERO);
     assert!(!s.changed().contains(&id), "an idle writable socket is not a new writable event");
 }
 
@@ -599,7 +627,7 @@ fn listener_option_changes_update_prefilled_children_before_handshake() {
         Err(NetError::InProgress)
     );
     for now in 0..12 {
-        s.poll_round(Instant::from_millis(now));
+        let _ = s.poll_round(Instant::from_millis(now));
     }
     // A completed child is independent, even before userspace accepts it.
     s.set_opt(l, NetOpt::NoDelay(false), Instant::from_millis(12)).unwrap();
@@ -668,7 +696,7 @@ fn icmp_ttl_before_and_after_bind_reaches_all_transports_and_wire() {
             let mut request = [8, 0, 0, 0, 0x04, 0xd2, 0, 1];
             Icmpv4Packet::new_unchecked(&mut request[..]).fill_checksum();
             s.send(id, &request, Some(IpEndpoint::new(loopback_addr(false), 0)), Preps::None, Instant::ZERO).unwrap();
-            s.poll_round(Instant::ZERO);
+            let _ = s.poll_round(Instant::ZERO);
             let (rx, _) = s.lo.receive(Instant::ZERO).expect("echo request was transmitted");
             rx.consume(|data| {
                 let packet = Ipv4Packet::new_checked(data).unwrap();
@@ -925,7 +953,7 @@ fn closed_tcp_tuple_cannot_shadow_a_new_connection() {
     let remote = IpEndpoint::new(local, 1234);
     assert_eq!(s.connect(clients[0], remote, Some(ConnectPrep::Tcp(tcp(b))), Instant::ZERO), Err(NetError::InProgress));
     for n in 0..12 {
-        s.poll_round(Instant::from_millis(n));
+        let _ = s.poll_round(Instant::from_millis(n));
     }
     s.accept(l).unwrap();
     s.abort(clients[0], Instant::from_millis(12)).unwrap();
@@ -941,4 +969,169 @@ fn closed_tcp_tuple_cannot_shadow_a_new_connection() {
         mss: None,
     };
     assert!(matches!(s.syn_action(0, Some(&packet)), Syn::Deliver(Some(idx)) if idx == clients[1].index()));
+}
+
+#[test]
+fn dhcp_socket_is_excluded_from_socket_count_but_keeps_slot_cap() {
+    let mut s = stack();
+    s.attach_eth(
+        TestDevice { frames: 0, received: 0, ready: true, last: [0; ETH_FRAME_MAX], last_len: 0 },
+        EthConfig::Dhcp,
+        Instant::ZERO,
+        475,
+    )
+    .unwrap();
+    // Internal DHCP client occupies one SocketSet slot on eth0 without inflating
+    // the reported transport socket count.
+    assert_eq!(s.socket_count(), 0);
+    assert_eq!(s.interfaces[1].as_ref().unwrap().count, 1);
+
+    // Filling the remaining NET_SOCKETS - 1 eth0 slots must still cap at NET_SOCKETS.
+    let b = budget();
+    s.interfaces[1].as_mut().unwrap().count = NET_SOCKETS;
+    s.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24)), None).unwrap();
+    let id = s.open(Family::V4, Proto::Udp).unwrap();
+    let req = BindReq { addr: Some(IpAddress::v4(10, 0, 2, 15)), port: 5000, ..BindReq::default() };
+    let prep = prepare_udp(b, BufSizes { rx: 64, tx: 64 }).unwrap();
+    assert_eq!(s.bind(id, req, Preps::Udp(&mut [prep].into_iter()), Instant::ZERO), Err(NetError::NoBufs));
+}
+
+#[test]
+fn dhcp_wire_lease_sets_address_route_and_dns_and_expiry_clears_them() {
+    use smoltcp::phy::ChecksumCapabilities;
+    use smoltcp::wire::{
+        DhcpMessageType, DhcpPacket, DhcpRepr, EthernetFrame, EthernetProtocol, EthernetRepr, IpProtocol, Ipv4Packet,
+        Ipv4Repr, UdpPacket, UdpRepr,
+    };
+    struct DhcpDevice {
+        rx: Option<alloc::vec::Vec<u8>>,
+        last_tx: alloc::vec::Vec<u8>,
+    }
+    impl NetDevice for DhcpDevice {
+        fn info(&self) -> NetInfo {
+            NetInfo { mac: [2, 0, 0, 0, 0, 1], mtu: 1500, link_up: true }
+        }
+        fn tx_ready(&self) -> bool {
+            true
+        }
+        fn receive(&mut self, out: &mut [u8; ETH_FRAME_MAX]) -> Option<usize> {
+            let frame = self.rx.take()?;
+            out[..frame.len()].copy_from_slice(&frame);
+            Some(frame.len())
+        }
+        fn reclaim(&mut self) -> usize {
+            0
+        }
+        fn transmit<R>(&mut self, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, TxError> {
+            self.last_tx.resize(len, 0);
+            Ok(f(&mut self.last_tx[..len]))
+        }
+    }
+    fn build_reply(xid: u32, kind: DhcpMessageType) -> alloc::vec::Vec<u8> {
+        let mut dhcp = DhcpRepr {
+            message_type: kind,
+            transaction_id: xid,
+            secs: 0,
+            client_hardware_address: EthernetAddress([2, 0, 0, 0, 0, 1]),
+            client_ip: Ipv4Address::UNSPECIFIED,
+            your_ip: Ipv4Address::new(10, 0, 2, 15),
+            server_ip: Ipv4Address::new(10, 0, 2, 2),
+            router: Some(Ipv4Address::new(10, 0, 2, 2)),
+            subnet_mask: Some(Ipv4Address::new(255, 255, 255, 0)),
+            relay_agent_ip: Ipv4Address::UNSPECIFIED,
+            broadcast: true,
+            requested_ip: None,
+            client_identifier: None,
+            server_identifier: Some(Ipv4Address::new(10, 0, 2, 2)),
+            parameter_request_list: None,
+            dns_servers: Some(Default::default()),
+            max_size: None,
+            lease_duration: Some(60),
+            renew_duration: Some(30),
+            rebind_duration: Some(50),
+            additional_options: &[],
+        };
+        dhcp.dns_servers.as_mut().unwrap().push(Ipv4Address::new(10, 0, 2, 3)).unwrap();
+        let udp = UdpRepr { src_port: 67, dst_port: 68 };
+        let ip = Ipv4Repr {
+            src_addr: Ipv4Address::new(10, 0, 2, 2),
+            dst_addr: Ipv4Address::BROADCAST,
+            next_header: IpProtocol::Udp,
+            payload_len: udp.header_len() + dhcp.buffer_len(),
+            hop_limit: 64,
+        };
+        let eth = EthernetRepr {
+            src_addr: EthernetAddress([0x52, 0x55, 0x0a, 0x00, 0x02, 0x02]),
+            dst_addr: EthernetAddress::BROADCAST,
+            ethertype: EthernetProtocol::Ipv4,
+        };
+        let total = eth.buffer_len() + ip.buffer_len() + ip.payload_len;
+        let mut buf = alloc::vec![0u8; total];
+        let mut eth_frame = EthernetFrame::new_unchecked(&mut buf);
+        eth.emit(&mut eth_frame);
+        let mut ip_pkt = Ipv4Packet::new_unchecked(eth_frame.payload_mut());
+        ip.emit(&mut ip_pkt, &ChecksumCapabilities::default());
+        let mut udp_pkt = UdpPacket::new_unchecked(ip_pkt.payload_mut());
+        udp.emit(
+            &mut udp_pkt,
+            &IpAddress::Ipv4(ip.src_addr),
+            &IpAddress::Ipv4(ip.dst_addr),
+            dhcp.buffer_len(),
+            |payload| {
+                let mut pkt = DhcpPacket::new_unchecked(payload);
+                dhcp.emit(&mut pkt).unwrap();
+            },
+            &ChecksumCapabilities::default(),
+        );
+        buf
+    }
+
+    let mut s: Stack<DhcpDevice> = Stack::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 475).unwrap();
+    s.attach_eth(DhcpDevice { rx: None, last_tx: alloc::vec::Vec::new() }, EthConfig::Dhcp, Instant::ZERO, 476)
+        .unwrap();
+    // Initial round sends DHCPDISCOVER and consumes smoltcp's initial Deconfigured.
+    let r1 = s.poll_round(Instant::from_secs(1));
+    assert_eq!(r1.lease, Some(Ok(Lease::Deconfigured)));
+    let tx = &s.eth.as_ref().unwrap().device.last_tx;
+    let xid = u32::from_be_bytes(tx[46..50].try_into().unwrap());
+
+    // Deliver DHCPOFFER -> client transmits DHCPREQUEST.
+    s.eth.as_mut().unwrap().device.rx = Some(build_reply(xid, DhcpMessageType::Offer));
+    let r2 = s.poll_round(Instant::from_secs(2));
+    assert_eq!(r2.lease, None);
+
+    // Deliver DHCPACK -> lease configured with 10.0.2.15/24, router 10.0.2.2, DNS 10.0.2.3.
+    let t3 = Instant::from_secs(3);
+    s.eth.as_mut().unwrap().device.rx = Some(build_reply(xid, DhcpMessageType::Ack));
+    let r3 = s.poll_round(t3);
+    assert_eq!(
+        r3.lease,
+        Some(Ok(Lease::Configured {
+            addr: Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24),
+            router: Some(Ipv4Address::new(10, 0, 2, 2)),
+            dns: [Some(Ipv4Address::new(10, 0, 2, 3)), None, None],
+            server: Ipv4Address::new(10, 0, 2, 2),
+        }))
+    );
+    assert_eq!(
+        s.interface_addresses(IfaceId::Eth0),
+        &[IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24))]
+    );
+    assert_eq!(
+        s.interfaces[1].as_ref().unwrap().iface.routes().get_default_ipv4_route().map(|r| r.via_router),
+        Some(IpAddress::Ipv4(Ipv4Address::new(10, 0, 2, 2)))
+    );
+    assert_eq!(s.eth_default_router(), Some(Ipv4Address::new(10, 0, 2, 2)));
+    assert_eq!(s.gateway, Some(Ipv4Address::new(10, 0, 2, 2)));
+    // The DHCP renew/rebind timer must reach the worker's poll_at deadline.
+    let renew_at = s.poll_at(t3).expect("DHCP renew/rebind timer");
+    assert!(renew_at > t3 && renew_at <= t3 + Duration::from_secs(60), "unexpected DHCP deadline: {renew_at:?}");
+
+    // Advance past the 60s lease without server replies -> Deconfigured clears addr & smoltcp route.
+    let r4 = s.poll_round(Instant::from_secs(100));
+    assert_eq!(r4.lease, Some(Ok(Lease::Deconfigured)));
+    assert!(s.interface_addresses(IfaceId::Eth0).is_empty());
+    assert!(s.interfaces[1].as_ref().unwrap().iface.routes().get_default_ipv4_route().is_none());
+    assert_eq!(s.eth_default_router(), None);
+    assert_eq!(s.gateway, None);
 }
