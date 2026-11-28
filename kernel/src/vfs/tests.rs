@@ -200,7 +200,6 @@ crate::ktest!(
             }
         };
         kassert!(summary.contains("maps_ok"));
-        kassert!(summary.contains("quota_ok"));
         kassert_eq!(mounts.len() >= 4, true);
         Ok(())
     }
@@ -209,12 +208,14 @@ crate::ktest!(
 crate::ktest!(
     fn vfs_tmp_quota_check_passes_with_scarce_frames() {
         // #507: `check_tmp` must not depend on 32 MiB of free physical frames.
-        // Hold frames until at most 4096 (16 MiB, half `/tmp`'s 32 MiB quota)
-        // remain so any regression that tries to fill `/tmp` hits `NoMem`
-        // regardless of `.ktests` link order.
+        // Hold frames until at most half `/tmp`'s 32 MiB quota remains so any
+        // regression that tries to fill `/tmp` hits `NoMem` regardless of
+        // `.ktests` link order.
         use crate::mm::frame;
-        let mut held = Vec::with_capacity(frame::free_frames());
-        while frame::free_frames() > 4096 {
+        const TARGET_FREE: usize = page_cache::TMPFS_DEFAULT_QUOTA_PAGES / 2;
+        let mut held = Vec::new();
+        while frame::free_frames() > TARGET_FREE {
+            held.try_reserve(1).map_err(|_| "heap out of memory holding frames")?;
             held.push(frame::alloc_owned().ok_or("frames ran out")?);
         }
         let res = check_tmp();

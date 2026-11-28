@@ -545,13 +545,13 @@ fn run_dev_tmp_proc_checks() -> Result<String, String> {
     check_tmp()?;
     check_dev()?;
     check_proc_static()?;
-    check_proc_of_a_process().map(|summary| format!("{summary} quota_ok"))
+    check_proc_of_a_process()
 }
 
-/// `/tmp`: mode 1777, 32 MiB quota configured and accounted on write/unlink,
-/// open-unlinked detach, and tmpfs quota enforcement (`-ENOSPC` past the limit
-/// and release on truncate and unlink) on a small dedicated mount so the check
-/// does not depend on 32 MiB of free physical frames (#507).
+/// `/tmp`: mode 1777, 32 MiB quota configured, charged on write and returned
+/// on unlink and the last close, and open-unlinked detach (#507; `-ENOSPC`
+/// enforcement and release on truncate/unlink are covered by the small-mount
+/// tmpfs ktests).
 fn check_tmp() -> Result<(), String> {
     let tmp_mode = resolve_path_from_root("/tmp").and_then(|t| t.stat()).map_err(|e| format!("stat /tmp: {e:?}"))?.mode;
     if tmp_mode & 0o7777 != 0o1777 {
@@ -565,25 +565,37 @@ fn check_tmp() -> Result<(), String> {
             .and_then(|(_, fs)| tmpfs::quota_use(fs.as_ref()))
             .ok_or_else(|| String::from("/tmp is not a tmpfs mount"))
     };
+    // The exact before/after quota comparison below assumes nothing else writes
+    // `/tmp` during the check (true for the serial ktests; `vfstest
+    // dev-tmp-proc` is a diagnostic).
     let quota_before = tmp_quota()?;
     if quota_before.limit_bytes != TMPFS_DEFAULT_QUOTA_BYTES {
         return Err(format!("/tmp quota limit {}, expected {TMPFS_DEFAULT_QUOTA_BYTES}", quota_before.limit_bytes));
     }
 
-    let tmp_of = OpenFile::<KernelVfsLock<u64>>::from_opened(
-        open_inode_guarded(
-            &TABLES,
-            None,
-            b"/tmp/hello_tmp.txt",
-            OpenFlags::from_bits_truncate(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC),
-            0o644,
-            0o022,
-        )
-        .map_err(|e| format!("open /tmp/hello_tmp.txt: {e:?}"))?,
+    let opened = open_inode_guarded(
+        &TABLES,
+        None,
+        b"/tmp/hello_tmp.txt",
+        OpenFlags::from_bits_truncate(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC),
+        0o644,
+        0o022,
     )
-    .map_err(|e| format!("open file /tmp/hello_tmp.txt: {e:?}"))?;
+    .map_err(|e| format!("open /tmp/hello_tmp.txt: {e:?}"))?;
+    let tmp_of = match OpenFile::<KernelVfsLock<u64>>::from_opened(opened) {
+        Ok(of) => of,
+        Err(e) => {
+            let _ = unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false);
+            return Err(format!("open file /tmp/hello_tmp.txt: {e:?}"));
+        }
+    };
     let tmp_f = tmp_of.inode();
-    tmp_f.write_at(0, b"tmpfs-payload").map_err(|e| format!("write /tmp: {e:?}"))?;
+    let write_res = tmp_f.write_at(0, b"tmpfs-payload").map_err(|e| format!("write /tmp: {e:?}"));
+    let unlink_res = unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false).map_err(|e| format!("unlink /tmp: {e:?}"));
+    write_res?;
+    unlink_res?;
+    // `/tmp/hello_tmp.txt` is unlinked so no error path leaves it behind, while
+    // `tmp_of` still holds the detached inode open so its page stays charged.
     let quota_written = tmp_quota()?;
     if quota_written.used_bytes < quota_before.used_bytes + page_cache::PAGE_SIZE {
         return Err(format!(
@@ -591,7 +603,6 @@ fn check_tmp() -> Result<(), String> {
             quota_before.used_bytes, quota_written.used_bytes
         ));
     }
-    unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false).map_err(|e| format!("unlink /tmp: {e:?}"))?;
     if !tmp_f.is_detached() || tmp_f.stat().map_err(|e| format!("stat detached: {e:?}"))?.nlink != 0 {
         return Err(String::from("/tmp open-unlinked did not detach"));
     }
@@ -603,66 +614,9 @@ fn check_tmp() -> Result<(), String> {
     let quota_after = tmp_quota()?;
     if quota_after.used_bytes != quota_before.used_bytes {
         return Err(format!(
-            "/tmp quota did not return on unlink+close: before={}, after={}",
+            "/tmp quota did not return on unlink and the last close: before={}, after={}",
             quota_before.used_bytes, quota_after.used_bytes
         ));
-    }
-
-    // Test tmpfs quota enforcement (-ENOSPC) and release on truncate and unlink
-    // through the VFS path layer on a small dedicated mount (4 data pages plus
-    // under one page for one file's inode/entry metadata), rather than filling
-    // boot `/tmp`'s 32 MiB and failing with NoMem when earlier tests grow the
-    // kernel heap (#507).
-    {
-        const QUOTA_PAGES: usize = 4;
-        let quota_bytes = QUOTA_PAGES * page_cache::PAGE_SIZE + (page_cache::PAGE_SIZE - 1);
-        let q_fs = tmpfs::Tmpfs::new(DevId::makedev(0, 507), quota_bytes);
-        let q_tables = KernelVfsTables::new();
-        q_tables
-            .mount_root(Arc::clone(&q_fs) as Arc<dyn FileSystem>)
-            .map_err(|e| format!("mount quota tmpfs: {e:?}"))?;
-
-        let open_flags = OpenFlags::from_bits_truncate(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC);
-        let (q_f, _) = open_inode(&q_tables, None, b"/quota.bin", open_flags, 0o600, 0)
-            .map_err(|e| format!("open /quota.bin: {e:?}"))?;
-        let chunk = [0x42u8; page_cache::PAGE_SIZE];
-        let fill_to_nospc = |inode: &Arc<dyn VfsInode>, label: &str| -> Result<(), String> {
-            let mut written_pages = 0usize;
-            for i in 0..(QUOTA_PAGES + 4) {
-                match inode.write_at((i * page_cache::PAGE_SIZE) as u64, &chunk) {
-                    Ok(n) if n == chunk.len() => written_pages += 1,
-                    Ok(n) => return Err(format!("{label}: short write {n} at page {i}")),
-                    Err(VfsError::NoSpc) => {
-                        if written_pages != QUOTA_PAGES {
-                            return Err(format!(
-                                "{label}: -ENOSPC after {written_pages} pages, expected {QUOTA_PAGES}"
-                            ));
-                        }
-                        return Ok(());
-                    }
-                    Err(e) => return Err(format!("{label}: unexpected err at page {i}: {e:?}")),
-                }
-            }
-            Err(format!("{label}: did not enforce {QUOTA_PAGES}-page -ENOSPC quota"))
-        };
-
-        fill_to_nospc(&q_f, "tmpfs quota fill")?;
-
-        // Truncating to 0 gives every data page back to the quota.
-        q_f.truncate(0).map_err(|e| format!("truncate quota.bin: {e:?}"))?;
-        fill_to_nospc(&q_f, "tmpfs quota after truncate")?;
-
-        // Unlinking gives the pages and metadata back: a new file fills all pages again.
-        drop(q_f);
-        unlink_at(&q_tables, None, b"/quota.bin", false).map_err(|e| format!("unlink quota.bin: {e:?}"))?;
-        let (after, _) = open_inode(&q_tables, None, b"/after_quota.bin", open_flags, 0o600, 0)
-            .map_err(|e| format!("open /after_quota.bin: {e:?}"))?;
-        fill_to_nospc(&after, "tmpfs quota after unlink")?;
-        drop(after);
-        unlink_at(&q_tables, None, b"/after_quota.bin", false).map_err(|e| format!("unlink after_quota.bin: {e:?}"))?;
-        if q_fs.used_bytes() != 0 {
-            return Err(format!("tmpfs quota leaked {} bytes after unlink", q_fs.used_bytes()));
-        }
     }
     Ok(())
 }

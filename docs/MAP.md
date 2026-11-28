@@ -301,10 +301,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   operations from the kernel shell, for the scenarios to set up and inspect
   files around ring-3 programs; `run_dev_tmp_proc_checks` (`vfstest
   dev-tmp-proc` and `vfs_boot_mounts_tmp_dev_proc_work`): `/tmp` mode 1777,
-  32 MiB quota limit/accounting and open-unlinked detach, plus `-ENOSPC`/
-  truncate/unlink quota enforcement on a dedicated 4-page tmpfs independent of
-  free frames, #507);
-  `vfs/tests.rs` the ktests of `mod.rs`'s code (`lumen_kernel::vfs::tests::`;
+  32 MiB quota limit, write charge, open-unlinked detach, and return on unlink
+  and the last close without filling `/tmp`, #507);
+  `vfs/tests.rs` the ktests of `mod.rs`'s code (`lumen_kernel::vfs::tests::`,
+  incl. `vfs_tmp_quota_check_passes_with_scarce_frames` pinning `/tmp`'s check
+  below half its 32 MiB quota, #507;
   `vfs/ext4.rs` and `vfs/page_cache.rs` keep their own; `MemBlkDev`, the
   in-memory block device those files' ktests use too (`fail_device_writes`:
   the block cache's writes back failing, #331), stays in `mod.rs`);
