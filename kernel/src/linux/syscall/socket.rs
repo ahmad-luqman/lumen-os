@@ -836,7 +836,7 @@ fn do_setsockopt(fd: Fd, level: i32, name: i32, val: UserPtr, len: i32) -> Resul
             // (or for `IntOrByte`, which accepts 1..4 bytes); shorter buffers
             // return `EINVAL` in `decode_opt` without touching `val`.
             let should_copy = match opt.kind() {
-                lumen_sockabi::OptKind::IntOrByte => copy_len > 0,
+                lumen_sockabi::OptKind::IntOrByte | lumen_sockabi::OptKind::Icmp6Filter => copy_len > 0,
                 _ => len >= need,
             };
             if should_copy {

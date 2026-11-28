@@ -246,7 +246,10 @@ pub const EINVAL: i64 = -22;
 pub const EPIPE: i64 = -32;
 pub const ENOSYS: i64 = -38;
 pub const ELOOP: i64 = -40;
+pub const EDESTADDRREQ: i64 = -89;
 pub const EMSGSIZE: i64 = -90;
+pub const ENOPROTOOPT: i64 = -92;
+pub const EPROTONOSUPPORT: i64 = -93;
 pub const EOPNOTSUPP: i64 = -95;
 pub const EAFNOSUPPORT: i64 = -97;
 pub const ECONNRESET: i64 = -104;
@@ -256,6 +259,184 @@ pub const ETOOMANYREFS: i64 = -109;
 pub const ECONNREFUSED: i64 = -111;
 pub const EALREADY: i64 = -114;
 pub const EINPROGRESS: i64 = -115;
+
+// Linux x86-64 socket domain, type, protocol, option, flag and ioctl constants.
+pub const AF_UNSPEC: u64 = 0;
+pub const AF_UNIX: u64 = 1;
+pub const AF_INET: u64 = 2;
+pub const AF_INET6: u64 = 10;
+
+pub const SOCK_STREAM: u64 = 1;
+pub const SOCK_DGRAM: u64 = 2;
+pub const SOCK_RAW: u64 = 3;
+
+pub const IPPROTO_IP: u64 = 0;
+pub const IPPROTO_ICMP: u64 = 1;
+pub const IPPROTO_TCP: u64 = 6;
+pub const IPPROTO_UDP: u64 = 17;
+pub const IPPROTO_IPV6: u64 = 41;
+pub const IPPROTO_ICMPV6: u64 = 58;
+
+pub const SOL_SOCKET: u64 = 1;
+pub const SOL_RAW: u64 = 255;
+
+pub const IP_TTL: u64 = 2;
+pub const ICMPV6_FILTER: u64 = 1;
+pub const IPV6_CHECKSUM: u64 = 7;
+pub const IPV6_UNICAST_HOPS: u64 = 16;
+pub const IPV6_RECVHOPLIMIT: u64 = 51;
+pub const IPV6_HOPLIMIT: u64 = 52;
+
+pub const MSG_PEEK: u64 = 0x0002;
+pub const MSG_TRUNC: u64 = 0x0020;
+pub const MSG_DONTWAIT: u64 = 0x0040;
+
+pub const FIONREAD: u64 = 0x541b;
+
+#[repr(C)]
+pub struct Iovec {
+    pub iov_base: u64,
+    pub iov_len: u64,
+}
+
+#[repr(C)]
+pub struct Msghdr {
+    pub msg_name: u64,
+    pub msg_namelen: u32,
+    pub _pad0: u32,
+    pub msg_iov: u64,
+    pub msg_iovlen: u64,
+    pub msg_control: u64,
+    pub msg_controllen: u64,
+    pub msg_flags: u32,
+    pub _pad1: u32,
+}
+
+/// Owned socket file descriptor closed on drop.
+pub struct Socket(i32);
+
+impl Drop for Socket {
+    fn drop(&mut self) {
+        let _ = close(self.0);
+    }
+}
+
+impl Socket {
+    pub fn open(domain: u64, ty: u64, proto: u64) -> Result<Self, Fail> {
+        let fd = ok("socket", sys(SYS_SOCKET, [domain, ty, proto, 0, 0, 0]))?;
+        Ok(Self(fd as i32))
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.0
+    }
+
+    pub fn call(&self, nr: u64, args: [u64; 5]) -> i64 {
+        sys(nr, [self.0 as u64, args[0], args[1], args[2], args[3], args[4]])
+    }
+
+    pub fn set_opt(&self, level: u64, name: u64, bytes: &[u8]) -> R {
+        eq("setsockopt", self.set_opt_raw(level, name, bytes), 0)
+    }
+
+    pub fn set_opt_raw(&self, level: u64, name: u64, bytes: &[u8]) -> i64 {
+        self.call(SYS_SETSOCKOPT, [level, name, bytes.as_ptr() as u64, bytes.len() as u64, 0])
+    }
+
+    pub fn get_opt(&self, level: u64, name: u64, bytes: &mut [u8]) -> Result<usize, Fail> {
+        let (ret, len) = self.get_opt_raw(level, name, bytes);
+        eq("getsockopt", ret, 0)?;
+        Ok(len as usize)
+    }
+
+    pub fn get_opt_raw(&self, level: u64, name: u64, bytes: &mut [u8]) -> (i64, u32) {
+        let mut len = bytes.len() as u32;
+        let ret = self.call(SYS_GETSOCKOPT, [level, name, bytes.as_mut_ptr() as u64, &mut len as *mut u32 as u64, 0]);
+        (ret, len)
+    }
+
+    pub fn bind_raw(&self, addr: &[u8]) -> R {
+        eq("bind", self.call(SYS_BIND, [addr.as_ptr() as u64, addr.len() as u64, 0, 0, 0]), 0)
+    }
+
+    pub fn connect_raw(&self, addr: &[u8]) -> i64 {
+        self.call(SYS_CONNECT, [addr.as_ptr() as u64, addr.len() as u64, 0, 0, 0])
+    }
+
+    pub fn getsockname(&self, addr: &mut [u8]) -> Result<usize, Fail> {
+        let (ret, len) = self.getsockname_raw(addr);
+        eq("getsockname", ret, 0)?;
+        Ok(len as usize)
+    }
+
+    pub fn getsockname_raw(&self, addr: &mut [u8]) -> (i64, u32) {
+        let mut len = addr.len() as u32;
+        let ret = self.call(SYS_GETSOCKNAME, [addr.as_mut_ptr() as u64, &mut len as *mut u32 as u64, 0, 0, 0]);
+        (ret, len)
+    }
+
+    /// Bound local port (or ping identifier) read from `getsockname`.
+    pub fn local_port(&self) -> Result<u16, Fail> {
+        let mut addr = [0u8; 28];
+        let _ = self.getsockname(&mut addr)?;
+        Ok(u16::from_be_bytes([addr[2], addr[3]]))
+    }
+
+    pub fn getpeername_raw(&self, addr: &mut [u8]) -> (i64, u32) {
+        let mut len = addr.len() as u32;
+        let ret = self.call(SYS_GETPEERNAME, [addr.as_mut_ptr() as u64, &mut len as *mut u32 as u64, 0, 0, 0]);
+        (ret, len)
+    }
+
+    pub fn sendto(&self, bytes: &[u8], flags: u64, addr: Option<&[u8]>) -> i64 {
+        let (ptr, len) = addr.map_or((0, 0), |a| (a.as_ptr() as u64, a.len() as u64));
+        self.call(SYS_SENDTO, [bytes.as_ptr() as u64, bytes.len() as u64, flags, ptr, len])
+    }
+
+    pub fn recvfrom(&self, bytes: &mut [u8], flags: u64) -> i64 {
+        self.call(SYS_RECVFROM, [bytes.as_mut_ptr() as u64, bytes.len() as u64, flags, 0, 0])
+    }
+
+    pub fn recvmsg(&self, bytes: &mut [u8], flags: u64) -> (i64, u32) {
+        let mut iov = Iovec { iov_base: bytes.as_mut_ptr() as u64, iov_len: bytes.len() as u64 };
+        let mut hdr = Msghdr {
+            msg_name: 0,
+            msg_namelen: 0,
+            _pad0: 0,
+            msg_iov: &mut iov as *mut Iovec as u64,
+            msg_iovlen: 1,
+            msg_control: 0,
+            msg_controllen: 0,
+            msg_flags: 0,
+            _pad1: 0,
+        };
+        let ret = self.call(SYS_RECVMSG, [&mut hdr as *mut Msghdr as u64, flags, 0, 0, 0]);
+        (ret, hdr.msg_flags)
+    }
+}
+
+/// Encode `127.0.0.1:port` (`v6 == false`) or `[::1]:port` (`v6 == true`) as a
+/// Linux `sockaddr_in` / `sockaddr_in6`. Shared with C3/C4.
+pub fn loopback(v6: bool, port: u16) -> ([u8; 28], usize) {
+    let mut addr = [0u8; 28];
+    addr[0] = if v6 { AF_INET6 as u8 } else { AF_INET as u8 };
+    addr[2..4].copy_from_slice(&port.to_be_bytes());
+    if v6 {
+        addr[23] = 1;
+    } else {
+        addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+    }
+    (addr, if v6 { 28 } else { 16 })
+}
+
+/// RFC 1071 one's-complement internet checksum. Shared with C3/C4.
+pub fn checksum(bytes: &[u8]) -> u16 {
+    let mut sum: u32 = bytes.chunks(2).map(|b| u32::from(u16::from_be_bytes([b[0], *b.get(1).unwrap_or(&0)]))).sum();
+    while sum > 65535 {
+        sum = (sum & 65535) + (sum >> 16);
+    }
+    !(sum as u16)
+}
 
 /// Close a descriptor, checking the syscall result.
 pub fn close(fd: i32) -> R {

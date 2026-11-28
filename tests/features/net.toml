@@ -167,3 +167,17 @@ tests = [
     "scenario:test_net::test_af_unix_and_scm_rights",
     "scenario:test_net::test_af_unix_without_network_stack",
 ]
+
+[[feature]]
+name = "ICMP echo: ping sockets and raw busybox ping over IPv4/IPv6 loopback; ICMPv6 options, filter prefixes, peek/truncation and disconnect (#483)"
+milestone = "M9"
+# lumen-sockabi: opt::icmp_tests::icmpv6_option_numbers_and_integer_lengths,
+# opt::icmp_tests::icmpv6_filter_preserves_prefix_length_and_all_256_bits.
+# lumen-net: stack::diagnostic_tests::icmp_disconnect_releases_unbound_identifier_and_keeps_explicit_bind,
+# stack::tests::ping_transmitted_echo_has_valid_checksum_after_identifier_rewrite.
+tests = [
+    "scenario:test_net::test_ping_over_loopback",
+    "cargo:lumen-sockabi",
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::icmp::icmp_options_are_scoped_and_filters_keep_partial_updates",
+]

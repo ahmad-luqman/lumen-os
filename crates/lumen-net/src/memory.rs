@@ -133,14 +133,15 @@ pub fn prepare_udp(budget: &'static Budget, sizes: BufSizes) -> Result<UdpPrep, 
 }
 /// Allocates charged 4 KiB buffers, eight slots each way and one receive header cache.
 pub fn prepare_icmp(budget: &'static Budget) -> Result<IcmpPrep, NetError> {
-    let charge = budget.try_charge(8192 + 4116 + 16 * size_of::<icmp::PacketMetadata>())?;
+    let head_len = crate::ICMP_PAYLOAD_MAX + 20;
+    let charge = budget.try_charge(2 * crate::ICMP_PAYLOAD_MAX + head_len + 16 * size_of::<icmp::PacketMetadata>())?;
     Ok(IcmpPrep {
         socket: icmp::Socket::new(
-            icmp::PacketBuffer::new(filled(8, || icmp::PacketMetadata::EMPTY)?, filled(4096, || 0)?),
-            icmp::PacketBuffer::new(filled(8, || icmp::PacketMetadata::EMPTY)?, filled(4096, || 0)?),
+            icmp::PacketBuffer::new(filled(8, || icmp::PacketMetadata::EMPTY)?, filled(crate::ICMP_PAYLOAD_MAX, || 0)?),
+            icmp::PacketBuffer::new(filled(8, || icmp::PacketMetadata::EMPTY)?, filled(crate::ICMP_PAYLOAD_MAX, || 0)?),
         ),
         charge,
-        head: filled(4116, || 0)?,
+        head: filled(head_len, || 0)?,
     })
 }
 

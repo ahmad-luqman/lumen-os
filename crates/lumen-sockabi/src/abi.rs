@@ -23,12 +23,15 @@ pub const SOL_IP: i32 = 0;
 pub const SOL_SOCKET: i32 = 1;
 pub const SOL_TCP: i32 = 6;
 pub const SOL_IPV6: i32 = 41;
+pub const SOL_RAW: i32 = 255;
 
 /// Protocol numbers (`include/uapi/linux/in.h`).
 pub const IPPROTO_IP: i32 = 0;
+pub const IPPROTO_ICMP: i32 = 1;
 pub const IPPROTO_TCP: i32 = 6;
 pub const IPPROTO_UDP: i32 = 17;
 pub const IPPROTO_IPV6: i32 = 41;
+pub const IPPROTO_ICMPV6: i32 = 58;
 
 /// `SOL_SOCKET` option names (`include/uapi/asm-generic/socket.h`).
 pub const SO_DEBUG: i32 = 1;
@@ -76,10 +79,18 @@ pub const IP_TOS: i32 = 1;
 pub const IP_TTL: i32 = 2;
 pub const IP_RECVERR: i32 = 11;
 
-/// `IPPROTO_IPV6` option names (`include/uapi/linux/in6.h`).
+/// `IPPROTO_IPV6` and `SOL_RAW` option names (`include/uapi/linux/in6.h`).
+pub const IPV6_CHECKSUM: i32 = 7;
 pub const IPV6_UNICAST_HOPS: i32 = 16;
 pub const IPV6_RECVERR: i32 = 25;
 pub const IPV6_V6ONLY: i32 = 26;
+pub const IPV6_RECVHOPLIMIT: i32 = 51;
+
+/// `IPPROTO_ICMPV6` option names (`include/uapi/linux/icmpv6.h`).
+pub const ICMPV6_FILTER: i32 = 1;
+
+/// Size of `struct icmp6_filter` (`include/uapi/linux/icmpv6.h`, 256-bit mask).
+pub const ICMP6_FILTER_LEN: usize = 32;
 
 /// `SOL_SOCKET` control-message types (`include/linux/socket.h`).
 pub const SCM_RIGHTS: i32 = 1;
@@ -347,11 +358,14 @@ const _: () = {
     assert!(SOL_SOCKET as u32 == net::SOL_SOCKET);
     assert!(SOL_TCP as u32 == net::SOL_TCP);
     assert!(SOL_IPV6 as u32 == net::SOL_IPV6);
+    assert!(SOL_RAW as u32 == net::SOL_RAW);
 
     assert!(IPPROTO_IP as u32 == net::IPPROTO_IP as u32);
+    assert!(IPPROTO_ICMP as u32 == net::IPPROTO_ICMP as u32);
     assert!(IPPROTO_TCP as u32 == net::IPPROTO_TCP as u32);
     assert!(IPPROTO_UDP as u32 == net::IPPROTO_UDP as u32);
     assert!(IPPROTO_IPV6 as u32 == net::IPPROTO_IPV6 as u32);
+    assert!(IPPROTO_ICMPV6 as u32 == net::IPPROTO_ICMPV6);
 
     assert!(SO_DEBUG as u32 == net::SO_DEBUG);
     assert!(SO_REUSEADDR as u32 == net::SO_REUSEADDR);
@@ -396,9 +410,13 @@ const _: () = {
     assert!(IP_TTL as u32 == net::IP_TTL);
     assert!(IP_RECVERR as u32 == net::IP_RECVERR);
 
+    assert!(IPV6_CHECKSUM as u32 == net::IPV6_CHECKSUM);
     assert!(IPV6_UNICAST_HOPS as u32 == net::IPV6_UNICAST_HOPS);
     assert!(IPV6_RECVERR as u32 == net::IPV6_RECVERR);
     assert!(IPV6_V6ONLY as u32 == net::IPV6_V6ONLY);
+    assert!(IPV6_RECVHOPLIMIT as u32 == net::IPV6_RECVHOPLIMIT);
+    // `linux-raw-sys::net` does not expose `uapi/linux/icmpv6.h` (`ICMPV6_FILTER`,
+    // `struct icmp6_filter`); those are pinned to Linux v6.12 `icmpv6.h` above.
 
     assert!(SCM_RIGHTS as u32 == net::SCM_RIGHTS);
     assert!(SCM_CREDENTIALS as u32 == net::SCM_CREDENTIALS);

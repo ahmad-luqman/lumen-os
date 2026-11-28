@@ -11,9 +11,11 @@ use crate::linux::errno;
 use crate::sync::{SleepMutex, SpinLock};
 use crate::vfs::KernelPollHead;
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use lumen_net::{BufSizes, Readiness, SockId};
-use lumen_sockabi::{Family, OptVal, SockAddr, SockOpt};
+use lumen_net::{BufSizes, IpAddress, IpEndpoint, NetError, NetOpt, OptQuery, Readiness, SockId};
+use lumen_sockabi::abi::{IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP};
+use lumen_sockabi::{Family, OptVal, SockAddr, SockOpt, Timeout};
 use lumen_vfs::{AccessMode, PollGuard, PollMask, PollWaker, Pollable};
 
 use super::icmp::IcmpState;
@@ -30,16 +32,48 @@ impl Proto {
         match self {
             Self::Tcp(_) => lumen_net::Proto::Tcp,
             Self::Udp(_) => lumen_net::Proto::Udp,
-            Self::Icmp(state) => lumen_net::Proto::IcmpEcho { raw: state.raw },
+            Self::Icmp(state) => lumen_net::Proto::IcmpEcho { raw: state.is_raw() },
+        }
+    }
+    fn default_reported_bufs(&self) -> (i32, i32) {
+        // ARCHITECTURE §7 "Memory": reported defaults per protocol.
+        match self {
+            Self::Tcp(_) => (131_072, 131_072),
+            Self::Udp(_) => (212_992, 212_992),
+            Self::Icmp(_) => (8192, 8192),
+        }
+    }
+    fn protocol(&self, family: Family) -> i32 {
+        match self {
+            Self::Tcp(_) => IPPROTO_TCP,
+            Self::Udp(_) => IPPROTO_UDP,
+            Self::Icmp(_) => {
+                if family == Family::Inet {
+                    IPPROTO_ICMP
+                } else {
+                    IPPROTO_ICMPV6
+                }
+            }
         }
     }
 }
 
-/// Buffer capacities inherited by a listener's prepared children. C5 adds
-/// timeouts and option values here, under the level-10c leaf lock.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "C3/C4/C6 read options during preparation"))]
+/// Socket options shared across inet protocols, under the level-10c leaf lock.
+/// `sizes` holds buffer capacities inherited by a listener's prepared children;
+/// `sndbuf`/`rcvbuf` store the doubled values reported by `getsockopt`.
+#[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "C3/C4/C5/C6 share these options"))]
 pub struct InetOpts {
     pub sizes: BufSizes,
+    pub sndbuf: i32,
+    pub rcvbuf: i32,
+    pub sndtimeo: Timeout,
+    pub rcvtimeo: Timeout,
+    pub reuse_addr: bool,
+    pub reuse_port: bool,
+    /// Echoed-only: ARCHITECTURE §8 "Options (C5)" (`DontRoute`: stored; no effect).
+    pub dont_route: bool,
+    /// Echoed-only: ARCHITECTURE §8 "Options (C5)" (`IpRecvErr`/`Ipv6RecvErr`: stored; no error queues).
+    pub recv_err: bool,
 }
 
 pub struct InetSocket {
@@ -68,21 +102,28 @@ impl InetSocket {
             _ => return Err(errno::EAFNOSUPPORT),
         };
         let net = NetStack::try_get().ok_or(errno::ENETDOWN)?;
-        let id = net.with(|s| s.open(transport_family, proto.transport())).map_err(|e| {
-            let errno = e.to_errno();
-            debug_assert!(errno.is_some(), "open returned a non-errno error: {e:?}");
-            errno.unwrap_or(errno::EIO)
-        })?;
+        let id = net.with(|s| s.open(transport_family, proto.transport())).map_err(net_errno)?;
         Ok(Self::from_id(id, family, proto, BufSizes::default()))
     }
     pub(super) fn from_id(id: SockId, family: Family, proto: Proto, sizes: BufSizes) -> Arc<Self> {
+        let (sndbuf, rcvbuf) = proto.default_reported_bufs();
         let sock = Arc::new(Self {
             id,
             family,
             proto,
             send_lock: SleepMutex::new(()),
             recv_lock: SleepMutex::new(()),
-            opts: SpinLock::new(InetOpts { sizes }),
+            opts: SpinLock::new(InetOpts {
+                sizes,
+                sndbuf,
+                rcvbuf,
+                sndtimeo: Timeout::Infinite,
+                rcvtimeo: Timeout::Infinite,
+                reuse_addr: false,
+                reuse_port: false,
+                dont_route: false,
+                recv_err: false,
+            }),
             poll: KernelPollHead::new(),
             released: AtomicBool::new(false),
             #[cfg(feature = "ktest")]
@@ -97,6 +138,9 @@ impl InetSocket {
     #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "C3/C4/C6 preparations"))]
     pub fn buffer_sizes(&self) -> BufSizes {
         self.opts.lock().sizes
+    }
+    pub(super) fn opts(&self) -> &SpinLock<InetOpts> {
+        &self.opts
     }
     /// Inline mutations notify only after releasing inner. No interface is
     /// polled here; changed events stay listed for the net thread too.
@@ -118,6 +162,146 @@ impl InetSocket {
     /// actual level again. Never called under the stack lock.
     pub fn notify(&self) {
         self.poll.notify(PollMask::ALWAYS_READY | PollMask::RDHUP | PollMask::HUP | PollMask::ERR);
+    }
+    /// Apply a socket option shared across inet protocols (`SO_RCVTIMEO`,
+    /// `SO_SNDTIMEO`, `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`
+    /// and `*FORCE` with Linux doubling, `SO_DONTROUTE`, `IP_RECVERR`/
+    /// `IPV6_RECVERR`, `IP_TTL`/`IPV6_UNICAST_HOPS`, `IP_TOS`, `SO_BROADCAST`,
+    /// `IPV6_V6ONLY`). Returns `None` for protocol-specific or unsupported
+    /// options. Shared with C3/C4.
+    pub(super) fn set_common_opt(&self, opt: SockOpt, val: &OptVal) -> Option<Result<(), u32>> {
+        if matches!(opt, SockOpt::RcvTimeo | SockOpt::SndTimeo) {
+            let OptVal::Timeout(timeout) = val else {
+                return Some(Err(errno::EINVAL));
+            };
+            let mut opts = self.opts.lock();
+            match opt {
+                SockOpt::RcvTimeo => opts.rcvtimeo = *timeout,
+                SockOpt::SndTimeo => opts.sndtimeo = *timeout,
+                _ => unreachable!(),
+            }
+            return Some(Ok(()));
+        }
+        let family = self.family;
+        let is_common = matches!(
+            (opt, family),
+            (SockOpt::IpTtl, Family::Inet)
+                | (SockOpt::Ipv6UnicastHops | SockOpt::Ipv6V6Only, Family::Inet6)
+                | (
+                    SockOpt::Broadcast
+                        | SockOpt::IpTos
+                        | SockOpt::ReuseAddr
+                        | SockOpt::ReusePort
+                        | SockOpt::SndBuf
+                        | SockOpt::SndBufForce
+                        | SockOpt::RcvBuf
+                        | SockOpt::RcvBufForce
+                        | SockOpt::DontRoute,
+                    _
+                )
+                | (SockOpt::IpRecvErr, Family::Inet)
+                | (SockOpt::Ipv6RecvErr, Family::Inet6)
+        );
+        if !is_common {
+            return None;
+        }
+        let value = match val {
+            OptVal::Int(v) | OptVal::IntOrByte(v) => *v,
+            _ => return Some(Err(errno::EINVAL)),
+        };
+        let transport = match (opt, family) {
+            // Linux v6.12 net/ipv4/ip_sockglue.c (do_ip_setsockopt, IP_TTL)
+            // rejects 0 with -EINVAL; net/ipv6/ipv6_sockglue.c
+            // (do_ipv6_setsockopt, IPV6_UNICAST_HOPS) rejects only
+            // val > 255 || val < -1, allowing 0.
+            (SockOpt::IpTtl, Family::Inet) => {
+                if !(-1..=255).contains(&value) || value == 0 {
+                    return Some(Err(errno::EINVAL));
+                }
+                Some(NetOpt::Ttl(if value == -1 { 64 } else { value as u8 }))
+            }
+            (SockOpt::Ipv6UnicastHops, Family::Inet6) => {
+                if !(-1..=255).contains(&value) {
+                    return Some(Err(errno::EINVAL));
+                }
+                Some(NetOpt::Ttl(if value == -1 { 64 } else { value as u8 }))
+            }
+            (SockOpt::Ipv6V6Only, Family::Inet6) => Some(NetOpt::V6Only(value != 0)),
+            (SockOpt::Broadcast, _) => Some(NetOpt::Broadcast(value != 0)),
+            (SockOpt::IpTos, _) => Some(NetOpt::Tos(value as u8)),
+            _ => None,
+        };
+        if let Some(opt) = transport {
+            return Some(self.with(|s, id| s.set_opt(id, opt, now())).map_err(net_errno));
+        }
+        let mut opts = self.opts.lock();
+        match (opt, family) {
+            (SockOpt::ReuseAddr, _) => opts.reuse_addr = value != 0,
+            (SockOpt::ReusePort, _) => opts.reuse_port = value != 0,
+            (SockOpt::SndBuf | SockOpt::SndBufForce, _) => {
+                let (reported, alloc) = lumen_net::buffer_size(value, false);
+                opts.sndbuf = reported as i32;
+                opts.sizes.tx = alloc;
+            }
+            (SockOpt::RcvBuf | SockOpt::RcvBufForce, _) => {
+                let (reported, alloc) = lumen_net::buffer_size(value, true);
+                opts.rcvbuf = reported as i32;
+                opts.sizes.rx = alloc;
+            }
+            (SockOpt::DontRoute, _) => opts.dont_route = value != 0,
+            (SockOpt::IpRecvErr, Family::Inet) | (SockOpt::Ipv6RecvErr, Family::Inet6) => opts.recv_err = value != 0,
+            _ => return None,
+        }
+        Some(Ok(()))
+    }
+    /// Read a socket option shared across inet protocols (`SO_ERROR`,
+    /// `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`, `SO_REUSEADDR`,
+    /// `SO_REUSEPORT`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
+    /// `SO_DONTROUTE`, `IP_RECVERR`/`IPV6_RECVERR`, `IP_TTL`/
+    /// `IPV6_UNICAST_HOPS`, `IP_TOS`, `SO_BROADCAST`, `IPV6_V6ONLY`).
+    /// TCP (C4) intercepts `SO_ACCEPTCONN` before calling this when listening.
+    /// Returns `None` for protocol-specific or unsupported options. Shared
+    /// with C3/C4.
+    pub(super) fn get_common_opt(&self, opt: SockOpt) -> Option<Result<OptVal, u32>> {
+        if opt == SockOpt::Error {
+            return Some(Ok(OptVal::Int(self.with(|s, id| s.take_error(id)).map_or(0, |e| net_errno(e) as i32))));
+        }
+        let family = self.family;
+        let query = match (opt, family) {
+            (SockOpt::IpTtl, Family::Inet) | (SockOpt::Ipv6UnicastHops, Family::Inet6) => Some(OptQuery::Ttl),
+            (SockOpt::Ipv6V6Only, Family::Inet6) => Some(OptQuery::V6Only),
+            (SockOpt::Broadcast, _) => Some(OptQuery::Broadcast),
+            (SockOpt::IpTos, _) => Some(OptQuery::Tos),
+            _ => None,
+        };
+        if let Some(query) = query {
+            return Some(self.query(|s, id| s.get_opt(id, query)).map_err(net_errno).and_then(|v| match v {
+                NetOpt::Ttl(v) | NetOpt::Tos(v) => Ok(OptVal::Int(i32::from(v))),
+                NetOpt::V6Only(v) | NetOpt::Broadcast(v) => Ok(OptVal::Int(i32::from(v))),
+                _ => {
+                    debug_assert!(false, "unexpected NetOpt for {query:?}: {v:?}");
+                    Err(errno::EIO)
+                }
+            }));
+        }
+        let opts = self.opts.lock();
+        Some(Ok(match (opt, family) {
+            (SockOpt::Type, _) => OptVal::Int(self.kind().to_raw()),
+            (SockOpt::Domain, _) => OptVal::Int(i32::from(family.to_raw())),
+            (SockOpt::Protocol, _) => OptVal::Int(self.proto.protocol(family)),
+            (SockOpt::AcceptConn, _) => OptVal::Int(0),
+            (SockOpt::ReuseAddr, _) => OptVal::Int(i32::from(opts.reuse_addr)),
+            (SockOpt::ReusePort, _) => OptVal::Int(i32::from(opts.reuse_port)),
+            (SockOpt::SndBuf, _) => OptVal::Int(opts.sndbuf),
+            (SockOpt::RcvBuf, _) => OptVal::Int(opts.rcvbuf),
+            (SockOpt::RcvTimeo, _) => OptVal::Timeout(opts.rcvtimeo),
+            (SockOpt::SndTimeo, _) => OptVal::Timeout(opts.sndtimeo),
+            (SockOpt::DontRoute, _) => OptVal::Int(i32::from(opts.dont_route)),
+            (SockOpt::IpRecvErr, Family::Inet) | (SockOpt::Ipv6RecvErr, Family::Inet6) => {
+                OptVal::Int(i32::from(opts.recv_err))
+            }
+            _ => return None,
+        }))
     }
     #[cfg(feature = "ktest")]
     pub fn set_test_readiness(&self, readiness: Readiness) {
@@ -165,7 +349,7 @@ impl SockOps for InetSocket {
             Proto::Tcp(_) => SockKind::Stream,
             Proto::Udp(_) => SockKind::Dgram,
             Proto::Icmp(state) => {
-                if state.raw {
+                if state.is_raw() {
                     SockKind::Raw
                 } else {
                     SockKind::Dgram
@@ -277,5 +461,64 @@ impl SockOps for InetSocket {
 impl Drop for InetSocket {
     fn drop(&mut self) {
         self.release();
+    }
+}
+
+/// Convert a decoded `SockAddr` into a `lumen-net` endpoint for `family`.
+///
+/// Family matching is strict: an `AF_INET` sockaddr on an `AF_INET6` socket
+/// returns `EAFNOSUPPORT`, while an IPv4-mapped `AF_INET6` address passes
+/// through as IPv6. Dual-stack UDP (C3) must handle `AF_INET` on a v6 socket
+/// and unmap itself. Shared with C3/C4.
+pub(super) fn endpoint(family: Family, addr: &SockAddr) -> Result<IpEndpoint, u32> {
+    match (family, addr) {
+        (Family::Inet, SockAddr::Inet(a)) => Ok(IpEndpoint::new(IpAddress::Ipv4(*a.ip()), a.port())),
+        (Family::Inet6, SockAddr::Inet6 { addr, port, .. }) => Ok(IpEndpoint::new(IpAddress::Ipv6(*addr), *port)),
+        _ => Err(errno::EAFNOSUPPORT),
+    }
+}
+
+/// Convert a `lumen-net` endpoint back to a `SockAddr` in the socket's family.
+/// Shared with C3/C4.
+pub(super) fn address(family: Family, ep: IpEndpoint) -> SockAddr {
+    match ep.addr {
+        IpAddress::Ipv4(addr) if family == Family::Inet => SockAddr::Inet(core::net::SocketAddrV4::new(addr, ep.port)),
+        IpAddress::Ipv4(addr) => {
+            SockAddr::Inet6 { addr: addr.to_ipv6_mapped(), port: ep.port, flowinfo: 0, scope_id: 0 }
+        }
+        IpAddress::Ipv6(addr) => {
+            debug_assert!(family == Family::Inet6, "IPv6 endpoint on AF_INET socket");
+            SockAddr::Inet6 { addr, port: ep.port, flowinfo: 0, scope_id: 0 }
+        }
+    }
+}
+
+/// Map a `lumen-net` error to a positive Linux errno.
+///
+/// `StaleTicket` must be retried by the caller instead of reaching this
+/// mapping. `NetError::Pipe` maps to `EPIPE` without sending `SIGPIPE`: TCP
+/// (C4) must raise `SIGPIPE` / honour `MSG_NOSIGNAL` before mapping. Shared
+/// with C3/C4.
+pub(super) fn net_errno(error: NetError) -> u32 {
+    debug_assert!(error.to_errno().is_some() || error == NetError::Pipe, "unexpected non-errno NetError: {error:?}");
+    error.to_errno().unwrap_or(if error == NetError::Pipe { errno::EPIPE } else { errno::EIO })
+}
+
+/// Fallibly allocate a zeroed staging buffer of `len` bytes outside
+/// `NetStack::inner`. Shared with C3/C4.
+pub(super) fn buffer(len: usize) -> Result<Vec<u8>, u32> {
+    let mut data = Vec::new();
+    data.try_reserve_exact(len).map_err(|_| errno::ENOMEM)?;
+    data.resize(len, 0);
+    Ok(data)
+}
+
+/// Convert a socket `Timeout` option into an absolute monotonic deadline for
+/// `block_on`. Shared with C3/C4.
+pub(super) fn deadline(timeout: Timeout) -> Option<u64> {
+    match timeout {
+        Timeout::Infinite => None,
+        Timeout::Immediate => Some(crate::time::now_ns()),
+        Timeout::Duration(d) => Some(crate::time::now_ns().saturating_add(d.as_nanos().min(u64::MAX as u128) as u64)),
     }
 }
