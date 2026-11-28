@@ -126,8 +126,9 @@ impl<'a> UserIovec<'a> {
 
     /// Wrap a kernel-memory slice for send-only `sendfile(2)` -> socket
     /// transfers. Passing a kernel-backed vector to a receive path
-    /// ([`Self::copy_to_user`] / [`Self::copy_to_user_partial`]) trips a debug
-    /// assertion and fails with `-EFAULT` / `0`.
+    /// ([`Self::copy_to_user`] / [`Self::copy_to_user_partial`]) logs an error
+    /// and trips a `debug_assert!` (debug assertions are enabled in every
+    /// kernel build, so a misuse panics; otherwise it fails with `-EFAULT` / `0`).
     pub fn from_kernel(buf: &'a [u8]) -> Self {
         Self { src: IovecSrc::Kernel(buf), total: buf.len() }
     }
@@ -184,12 +185,15 @@ impl<'a> UserIovec<'a> {
     /// Copy as much of `src` as fits into user space starting at byte `offset`
     /// across the spans, returning the exact prefix length written before end
     /// of vector or a page fault. Kernel-backed vectors ([`Self::from_kernel`])
-    /// are send-only: calling this on one trips a debug assertion and returns `0`.
+    /// are send-only: calling this on one logs an error and trips a
+    /// `debug_assert!` (panicking in every kernel build, where debug assertions
+    /// are enabled), returning `0` only if debug assertions were disabled.
     #[allow(dead_code)] // used by family implementations and ktests
     pub fn copy_to_user_partial(&self, mut offset: usize, src: &[u8]) -> usize {
         let spans = match self.src {
             IovecSrc::User(spans) => spans,
             IovecSrc::Kernel(_) => {
+                log::error!(target: "net", "UserIovec::copy_to_user_partial called on send-only kernel buffer");
                 debug_assert!(false, "UserIovec::from_kernel is send-only");
                 return 0;
             }
@@ -224,11 +228,14 @@ impl<'a> UserIovec<'a> {
     }
 
     /// Copy up to `src.len()` bytes into user space starting at byte `offset`,
-    /// returning `Err(EFAULT)` if any byte fails to copy or if called on a
-    /// send-only kernel-backed vector ([`Self::from_kernel`]).
+    /// returning `Err(EFAULT)` if any byte fails to copy. Kernel-backed vectors
+    /// ([`Self::from_kernel`]) are send-only: calling this on one logs an error
+    /// and panics via `debug_assert!` in every kernel build (where debug
+    /// assertions are enabled), returning `Err(EFAULT)` otherwise.
     #[allow(dead_code)] // used by family implementations and ktests
     pub fn copy_to_user(&self, offset: usize, src: &[u8]) -> Result<usize, u32> {
         if matches!(self.src, IovecSrc::Kernel(_)) {
+            log::error!(target: "net", "UserIovec::copy_to_user called on send-only kernel buffer");
             debug_assert!(false, "UserIovec::from_kernel is send-only");
             return Err(errno::EFAULT);
         }

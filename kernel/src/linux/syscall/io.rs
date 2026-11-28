@@ -217,23 +217,18 @@ fn store_pos(file: Option<&KernelFile>, ptr: UserPtr, pos: i64) -> Result<(), u3
 /// Write one `sendfile` bounce chunk to `out_file`, holding only `out_file`'s
 /// locks (never `in_file`'s; ARCHITECTURE section 9 Lock 0 one at a time).
 ///
-/// For pipes, Linux v6.12 `fs/read_write.c:1376` routes to `splice_file_to_pipe`
-/// (`fs/splice.c:1310-1326`), which waits for space at most once and fills only
-/// available capacity: only `first_chunk` may block, and later chunks write
-/// non-blocking so `do_sendfile` returns the bytes moved on `-EAGAIN`.
-/// Non-pipe `out_file` (sockets, TTYs, regular files) follows `do_splice_direct`
-/// (`fs/splice.c:1244-1269`) -> `splice_direct_to_actor` (`fs/splice.c:1080-1190`)
-/// -> `direct_splice_actor` (`fs/splice.c:1194-1212`), honouring `out_file`'s
-/// `O_NONBLOCK` on every chunk.
+/// For pipes, Linux v6.12 `do_sendfile` (`fs/read_write.c:1384-1394`) routes to
+/// `splice_file_to_pipe` (`fs/splice.c:1285-1300`), which waits for space at
+/// most once and fills only available capacity: only `first_chunk` may block,
+/// and later chunks write non-blocking so `do_sendfile` returns the bytes moved
+/// on `-EAGAIN`. Non-pipe `out_file` (sockets, TTYs, regular files) follows
+/// `do_splice_direct` -> `splice_direct_to_actor` -> `do_splice_direct_actor`
+/// (`fs/splice.c:1185-1210`), honouring `out_file`'s `O_NONBLOCK` on every
+/// chunk.
 fn write_sendfile_chunk(out_file: &KernelFile, chunk: &[u8], first_chunk: bool) -> Result<usize, u32> {
     if let Some(pipe) = out_file.pipe() {
         let nonblock = out_file.is_nonblock() || !first_chunk;
-        return pipe
-            .write_with(chunk.len(), nonblock, |off, dst| {
-                dst.copy_from_slice(&chunk[off..off + dst.len()]);
-                Ok(())
-            })
-            .map(|w| w as usize);
+        return pipe.write_partial_bytes(chunk, nonblock);
     }
     if let Some(sock) = out_file.sock() {
         let flags = if sock.kind() == SockKind::Seqpacket { lumen_sockabi::MSG_EOR } else { 0 };
@@ -265,8 +260,8 @@ fn write_sendfile_chunk(out_file: &KernelFile, chunk: &[u8], first_chunk: bool) 
 }
 
 /// `sendfile(out_fd, in_fd, offset, count)` (40), matching Linux v6.12
-/// `fs/read_write.c:1439-1455` (`SYSCALL_DEFINE4(sendfile64)`) and
-/// `fs/read_write.c:1303-1416` (`do_sendfile`).
+/// `SYSCALL_DEFINE4(sendfile64)` (`fs/read_write.c`) and `do_sendfile`
+/// (`fs/read_write.c:1315-1420`).
 pub(super) fn sys_sendfile(out_fd: Fd, in_fd: Fd, offset: UserPtr, count: u64) -> u64 {
     finish(sendfile(out_fd, in_fd, offset, count))
 }
@@ -275,29 +270,30 @@ fn sendfile(out_fd: Fd, in_fd: Fd, offset: UserPtr, count: u64) -> Result<u64, u
     let mut ppos = start_pos(offset)?;
     let res = do_sendfile(out_fd, in_fd, ppos.as_mut(), count);
     if let Some(pos) = ppos {
-        // Linux v6.12 `fs/read_write.c:1450`: write `pos` back unconditionally.
+        // Linux v6.12 `SYSCALL_DEFINE4(sendfile64)` (`fs/read_write.c:1450`):
+        // write `pos` back unconditionally.
         store_pos(None, offset, pos)?;
     }
     res
 }
 
 fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) -> Result<u64, u32> {
-    // Linux v6.12 `fs/read_write.c:1309-1314`: look up `in_fd` and check read access.
+    // Linux v6.12 `do_sendfile` (`fs/read_write.c:1315-1420`): look up `in_fd`
+    // and require read access (`-EBADF`), then check `FMODE_PREAD` when an
+    // explicit offset is supplied (non-seekable pipe/socket/tty/anon -> `-ESPIPE`).
     let in_file = in_fd.file()?;
     in_file.require_readable().map_err(vfs)?;
 
-    // Linux v6.12 `fs/read_write.c:1318-1326`: an explicit offset on a non-seekable
-    // descriptor (no `FMODE_PREAD`: pipe, socket, tty, anonymous inode) is `-ESPIPE`.
     let in_non_positional = in_file.inode().is_tty()
         || matches!(in_file.inode().inode_type(), InodeType::Fifo | InodeType::Socket | InodeType::Anon);
     if ppos.is_some() && in_non_positional {
         return Err(errno::ESPIPE);
     }
 
-    // Linux v6.12 `fs/read_write.c:1329` -> `rw_verify_area` (`fs/read_write.c:383-397`):
-    // `count > i64::MAX`, negative `pos`, or `pos + count > i64::MAX` returns `-EINVAL`
-    // (not clamped). When `pos == i64::MAX` and `count == 0`, `pos + 0 <= max` passes
-    // and returns 0 (`fs/read_write.c:1357`).
+    // Linux v6.12 `do_sendfile` (`fs/read_write.c:1315-1420`) -> `rw_verify_area`
+    // (`fs/read_write.c:447-470`): `count > i64::MAX`, negative `pos`, or
+    // `pos + count > i64::MAX` returns `-EINVAL` (not clamped). When
+    // `pos == i64::MAX` and `count == 0`, `pos + 0 <= max` passes and returns 0.
     let check_pos = match ppos {
         Some(ref pos) => **pos,
         None => {
@@ -311,19 +307,19 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
     {
         return Err(errno::EINVAL);
     }
-    // Linux v6.12 `fs/read_write.c:1333`: cap at `MAX_RW_COUNT` after `rw_verify_area`.
+    // Cap at `MAX_RW_COUNT` after `rw_verify_area` (`do_sendfile`, `fs/read_write.c:1315-1420`).
     let limit = count.min(MAX_RW_COUNT as u64) as usize;
 
-    // Linux v6.12 `fs/read_write.c:1336-1341`: look up `out_fd` and check write access.
+    // Look up `out_fd`, require write access (`-EBADF`), and require regular `in_fd` (`-EINVAL`).
     let out_file = out_fd.file()?;
     out_file.require_writable().map_err(vfs)?;
 
-    // Linux v6.12 `fs/read_write.c:1342`: `in_fd` must be a regular file (`splice_read`).
     if in_non_positional || in_file.inode().inode_type() != InodeType::File {
         return Err(errno::EINVAL);
     }
-    // Linux v6.12 `fs/splice.c:1204` (`direct_splice_actor`): `O_APPEND` is `-EINVAL`
-    // on non-pipe `out_fd` only; pipes take `splice_file_to_pipe` which allows `O_APPEND`.
+    // Linux v6.12 `do_splice_direct_actor` (`fs/splice.c:1185-1210`, check at `:1204`):
+    // `O_APPEND` is `-EINVAL` on non-pipe `out_fd` only; pipes take
+    // `splice_file_to_pipe` (`fs/splice.c:1285-1300`), which allows `O_APPEND`.
     if out_file.pipe().is_none() && out_file.status_flags() & OpenFlags::O_APPEND != 0 {
         return Err(errno::EINVAL);
     }
@@ -384,9 +380,10 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
 }
 
 /// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)` (326),
-/// matching Linux v6.12 `fs/read_write.c:1600-1657` (`ksys_copy_file_range`),
-/// `fs/read_write.c:1810-1834` (`generic_file_rw_checks`), and
-/// `fs/read_write.c:1495-1577` (`generic_copy_file_checks`).
+/// matching Linux v6.12 `SYSCALL_DEFINE6(copy_file_range)`
+/// (`fs/read_write.c:1668`, write-back `:1704-1722`),
+/// `generic_file_rw_checks` (`fs/read_write.c:1814-1831`), and
+/// `generic_copy_file_checks` (`fs/read_write.c:1505-1569`).
 pub(super) fn sys_copy_file_range(
     fd_in: Fd,
     off_in: UserPtr,
@@ -399,7 +396,7 @@ pub(super) fn sys_copy_file_range(
 }
 
 fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, flags: u32) -> Result<u64, u32> {
-    // 1. Linux v6.12 `ksys_copy_file_range` (`fs/read_write.c:1600-1635`):
+    // 1. Linux v6.12 `SYSCALL_DEFINE6(copy_file_range)` (`fs/read_write.c:1668`):
     //    bad fds (`-EBADF`), then offset copy-in (`-EFAULT`), then `flags` (`-EINVAL`).
     let in_file = fd_in.file()?;
     in_file.require_non_path().map_err(vfs)?;
@@ -412,7 +409,7 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
         return Err(errno::EINVAL);
     }
 
-    // 2. Linux v6.12 `generic_file_rw_checks` (`fs/read_write.c:1810-1834`):
+    // 2. Linux v6.12 `generic_file_rw_checks` (`fs/read_write.c:1814-1831`):
     //    directories (`-EISDIR`), then non-regular (`-EINVAL`), then access mode
     //    and `O_APPEND` on `out` (`-EBADF`, `fs/read_write.c:1827`).
     let in_ty = in_file.inode().inode_type();
@@ -429,11 +426,15 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
         return Err(errno::EBADF);
     }
 
-    // 3. Linux v6.12 `generic_copy_file_checks` (`fs/read_write.c:1495-1577`):
-    //    unsigned `pos + len` wrap (`-EOVERFLOW`, so negative offset with `len > 0`
-    //    is `-EOVERFLOW`), then `rw_verify_area` negative offset (`-EINVAL`, hit
-    //    when `len == 0`), EOF shortening, `EFBIG` / `i64::MAX` cap, and same-inode
-    //    overlap (`fs/read_write.c:1561`) — all before the cross-superblock `-EXDEV`.
+    // 3. Linux v6.12 `generic_copy_file_checks` (`fs/read_write.c:1505-1569`):
+    //    cross-superblock `-EXDEV` (`:1530-1536`) right after `generic_file_rw_checks`,
+    //    before unsigned `pos + len` wrap `-EOVERFLOW` (`:1547`), EOF shortening,
+    //    `generic_write_check_limits` `-EFBIG`, same-inode overlap (`:1561-1565`),
+    //    and `rw_verify_area` negative-offset `-EINVAL` (`fs/read_write.c:447-470`).
+    if in_file.inode().dev_id() != out_file.inode().dev_id() {
+        return Err(errno::EXDEV);
+    }
+
     let raw_in = match user_pos_in {
         Some(p) => p,
         None => {
@@ -451,6 +452,10 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
     if (raw_in as u64).checked_add(len).is_none() || (raw_out as u64).checked_add(len).is_none() {
         return Err(errno::EOVERFLOW);
     }
+    // `generic_write_check_limits`: signed `pos_out >= i64::MAX` is `-EFBIG` even when `len == 0`.
+    if raw_out == i64::MAX {
+        return Err(errno::EFBIG);
+    }
     if raw_in < 0 || raw_out < 0 {
         return Err(errno::EINVAL);
     }
@@ -459,22 +464,13 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
 
     let size_in = in_file.inode().stat().map_err(vfs)?.size;
     let mut count = if pos_in >= size_in { 0 } else { len.min(size_in - pos_in) };
-    if count > 0 && pos_out >= i64::MAX as u64 {
-        return Err(errno::EFBIG);
-    }
     count = count.min(i64::MAX as u64 - pos_out).min(MAX_RW_COUNT as u64);
 
-    // Linux v6.12 `fs/read_write.c:1561`: reject overlapping ranges on the same
-    // inode (checked after shortening `count` to EOF).
-    let same_inode =
-        in_file.inode().dev_id() == out_file.inode().dev_id() && in_file.inode().ino() == out_file.inode().ino();
+    // Linux v6.12 `fs/read_write.c:1561-1565`: reject overlapping ranges on the
+    // same inode (checked after shortening `count` to EOF).
+    let same_inode = in_file.inode().ino() == out_file.inode().ino();
     if same_inode && count > 0 && pos_out + count > pos_in && pos_out < pos_in + count {
         return Err(errno::EINVAL);
-    }
-
-    // 4. Cross-superblock copy without a filesystem-specific cross-device handler -> `-EXDEV`.
-    if in_file.inode().dev_id() != out_file.inode().dev_id() {
-        return Err(errno::EXDEV);
     }
     if count == 0 {
         return Ok(0);
@@ -516,8 +512,8 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
         }
     }
 
-    // Linux v6.12 `ksys_copy_file_range` (`fs/read_write.c:1645-1657`): update both
-    // sides when `total > 0`, even if writing `off_in` back faults (`-EFAULT`).
+    // Linux v6.12 `SYSCALL_DEFINE6(copy_file_range)` (`fs/read_write.c:1704-1722`):
+    // update both sides when `total > 0`, even if writing `off_in` back faults (`-EFAULT`).
     if total > 0 {
         let r_in = store_pos(Some(&in_file), off_in, (pos_in + total as u64) as i64);
         let r_out = store_pos(Some(&out_file), off_out, (pos_out + total as u64) as i64);
@@ -1115,6 +1111,23 @@ crate::ktest!(
                 kassert!(ktest_user_bytes(buf_va, n)? == big_pat[read_pos..read_pos + n]);
                 read_pos += n;
             }
+            // A blocking pipe holding 100 bytes takes all 65436 remaining bytes and returns.
+            let prefix = [0xabu8; 100];
+            copy_to_user(buf_va, &prefix).map_err(|_| "pipe 100 prefix")?;
+            kassert_eq!(sys_write(b_wr, at::reg(buf_va), 100), 100);
+            kassert_eq!(sys_lseek(big_src, 0, general::SEEK_SET), 0);
+            let expect_more = PIPE_CAP - 100;
+            kassert_eq!(sys_sendfile(b_wr, big_src, at::reg(0), BIG_LEN as u64), expect_more as u64);
+            kassert_eq!(sys_lseek(big_src, 0, general::SEEK_CUR), expect_more as u64);
+            kassert_eq!(fd::sys_read(b_rd, at::reg(buf_va), 100), 100);
+            kassert_eq!(ktest_user_bytes(buf_va, 100)?, prefix);
+            let mut read_pos = 0usize;
+            while read_pos < expect_more {
+                let n = (expect_more - read_pos).min(4096);
+                kassert_eq!(fd::sys_read(b_rd, at::reg(buf_va), n as u64), n as u64);
+                kassert!(ktest_user_bytes(buf_va, n)? == big_pat[read_pos..read_pos + n]);
+                read_pos += n;
+            }
             // `O_APPEND` on a pipe `out_fd` is allowed (Linux `fs/splice.c:1204` is non-pipe only).
             kassert_eq!(lock::sys_fcntl(b_wr, general::F_SETFL, u64::from(OpenFlags::O_APPEND)), 0);
             copy_to_user(off_va, &0i64.to_ne_bytes()).map_err(|_| "pipe append off")?;
@@ -1293,7 +1306,7 @@ crate::ktest!(
             kassert_eq!(sys_pread64(dst, at::reg(buf_va), 4500, 100), 4500);
             kassert!(ktest_user_bytes(buf_va, 4500)? == pattern[500..5000]);
 
-            // Write-back finishes both sides even when `off_in` faults on write-back (`ksys_copy_file_range`).
+            // Write-back finishes both sides even when `off_in` faults (`SYSCALL_DEFINE6(copy_file_range)`).
             let ro_page = mem::sys_mmap(
                 0,
                 4096,
@@ -1403,15 +1416,25 @@ crate::ktest!(
             kassert_eq!(sys_copy_file_range(src, at::reg(0), p_wr, at::reg(0), 10, 0), neg_errno(errno::EINVAL));
             kassert_eq!(sys_copy_file_range(src, at::reg(1), dst, at::reg(0), 10, 0), neg_errno(errno::EFAULT));
             kassert_eq!(sys_copy_file_range(src, at::reg(0), dst, at::reg(1), 10, 0), neg_errno(errno::EFAULT));
-            // `generic_copy_file_checks` (before cross-superblock EXDEV):
-            // negative offset with len > 0 wraps unsigned -> EOVERFLOW; with len == 0 -> EINVAL.
+            // `generic_copy_file_checks` (`fs/read_write.c:1505-1569`): cross-superblock
+            // `-EXDEV` (`:1530-1536`) comes right after `generic_file_rw_checks`, before
+            // unsigned wrap `-EOVERFLOW` (`:1547`), `-EFBIG`, overlap (`:1561-1565`),
+            // and `rw_verify_area`'s negative-offset `-EINVAL`.
             copy_to_user(off_in_va, &(-1i64).to_ne_bytes()).map_err(|_| "neg")?;
+            kassert_eq!(sys_copy_file_range(shm, at::reg(off_in_va), src, at::reg(0), 10, 0), neg_errno(errno::EXDEV));
+            kassert_eq!(sys_copy_file_range(shm, at::reg(off_in_va), src, at::reg(0), 0, 0), neg_errno(errno::EXDEV));
             kassert_eq!(
                 sys_copy_file_range(src, at::reg(off_in_va), dst, at::reg(0), 10, 0),
                 neg_errno(errno::EOVERFLOW)
             );
             kassert_eq!(sys_copy_file_range(src, at::reg(off_in_va), dst, at::reg(0), 0, 0), neg_errno(errno::EINVAL));
-            kassert_eq!(sys_copy_file_range(shm, at::reg(off_in_va), src, at::reg(0), 0, 0), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), dst, at::reg(off_in_va), 0, 0), neg_errno(errno::EINVAL));
+            // `generic_write_check_limits`: `off_out >= i64::MAX` is `-EFBIG` even with `len == 0`
+            // (same-sb), while cross-sb returns `-EXDEV` first.
+            copy_to_user(off_out_va, &(i64::MAX).to_ne_bytes()).map_err(|_| "max out")?;
+            kassert_eq!(sys_copy_file_range(shm, at::reg(0), src, at::reg(off_out_va), 0, 0), neg_errno(errno::EXDEV));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), dst, at::reg(off_out_va), 0, 0), neg_errno(errno::EFBIG));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), dst, at::reg(off_out_va), 10, 0), neg_errno(errno::EFBIG));
             copy_to_user(off_in_va, &(i64::MAX).to_ne_bytes()).map_err(|_| "max")?;
             kassert_eq!(
                 sys_copy_file_range(src, at::reg(off_in_va), dst, at::reg(0), u64::MAX, 0),

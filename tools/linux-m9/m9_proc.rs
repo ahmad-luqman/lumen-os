@@ -209,6 +209,24 @@ fn check_sendfile_pipe() -> R {
         ensure("blocking pipe payload match", check[..n] == blk[..n], checked as i64)?;
         checked += n;
     }
+    // Pipe holding 100 bytes takes all 65436 remaining bytes without hanging.
+    let prefix = [0xabu8; 100];
+    write_all(bw, &prefix)?;
+    eq("rewind big_in", lseek(big_in, 0, SEEK_SET)?, 0)?;
+    const PART_CAP: usize = PIPE_CAP - 100;
+    eq("sendfile blocking pipe 100+65436", sendfile(bw, big_in, None, BIG_LEN), PART_CAP as i64)?;
+    eq("blocking pipe 65436 offset", lseek(big_in, 0, SEEK_CUR)?, PART_CAP as i64)?;
+    let mut got_prefix = [0u8; 100];
+    read_exact(br, &mut got_prefix)?;
+    ensure("blocking pipe 100 prefix", got_prefix == prefix, 0)?;
+    let mut checked = 0usize;
+    while checked < PART_CAP {
+        let n = (PART_CAP - checked).min(check.len());
+        fill_pattern(&mut blk[..n], (checked / 4096) as u8);
+        read_exact(br, &mut check[..n])?;
+        ensure("blocking pipe 65436 payload", check[..n] == blk[..n], checked as i64)?;
+        checked += n;
+    }
     close(br)?;
     close(bw)?;
     close(big_in)?;
@@ -260,7 +278,53 @@ fn check_sendfile_unix() -> R {
     eq("sendfile full unix eagain", sendfile(s0, in_fd, Some(&mut stuck), 1024), EAGAIN)?;
     eq("unix eagain offset untouched", stuck, 0)?;
 
-    // 4. Non-regular in_fd (unix socket) -> -EINVAL.
+    // 4. Blocking unix stream socketpair with a forked reader draining it:
+    //    sendfile of 200 KiB (> 3x the socket buffer) keeps blocking across chunks
+    //    and returns the full count (matching Linux `do_splice_direct`).
+    const BIG_PATH: &[u8] = b"/tmp/m9-sf-unix-big\0";
+    const BIG_LEN: usize = 200 * 1024;
+    let big_w = open_path(BIG_PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    let mut blk = [0u8; 4096];
+    let mut written = 0usize;
+    while written < BIG_LEN {
+        let n = (BIG_LEN - written).min(blk.len());
+        fill_pattern(&mut blk[..n], (written / 4096) as u8);
+        write_all(big_w, &blk[..n])?;
+        written += n;
+    }
+    close(big_w)?;
+    let big_in = open_path(BIG_PATH, O_RDONLY, 0)?;
+    let mut bsv = [0i32; 2];
+    eq("blocking socketpair", sys(SYS_SOCKETPAIR, [AF_UNIX, SOCK_STREAM, 0, bsv.as_mut_ptr() as u64, 0, 0]), 0)?;
+    let (bs0, bs1) = (bsv[0], bsv[1]);
+    let pid = ok("fork unix reader", sys(SYS_FORK, [0; 6]))?;
+    if pid == 0 {
+        let _ = sys(SYS_CLOSE, [bs0 as u64, 0, 0, 0, 0, 0]);
+        let _ = sys(SYS_CLOSE, [big_in as u64, 0, 0, 0, 0, 0]);
+        let mut got_blk = [0u8; 4096];
+        let mut off = 0usize;
+        while off < BIG_LEN {
+            let n = (BIG_LEN - off).min(got_blk.len());
+            fill_pattern(&mut blk[..n], (off / 4096) as u8);
+            if read_exact(bs1, &mut got_blk[..n]).is_err() || got_blk[..n] != blk[..n] {
+                exit_group(1);
+            }
+            off += n;
+        }
+        let _ = sys(SYS_CLOSE, [bs1 as u64, 0, 0, 0, 0, 0]);
+        exit_group(0);
+    }
+    close(bs1)?;
+    eq("sendfile blocking unix 200k", sendfile(bs0, big_in, None, BIG_LEN), BIG_LEN as i64)?;
+    eq("blocking unix offset", lseek(big_in, 0, SEEK_CUR)?, BIG_LEN as i64)?;
+    close(bs0)?;
+    let mut status: i32 = -1;
+    eq("wait4 unix reader", sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), pid)?;
+    eq("unix reader exit status", i64::from(status), 0)?;
+    close(big_in)?;
+    unlink_path(BIG_PATH)?;
+
+    // 5. Non-regular in_fd (unix socket) -> -EINVAL.
     eq("sendfile sock-to-sock einval", sendfile(s0, s1, None, 16), EINVAL)?;
 
     close(s0)?;

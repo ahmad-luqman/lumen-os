@@ -504,7 +504,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   retry, expired-timeout signal precedence, and maxevents=1 rotation);
   `linux/modules.rs` the Limine boot modules; `linux/syscall/`: `mod.rs`
   `dispatch` (each number in one arm, its constant as the pattern; M7's,
-  M8's and M9's B0 `not_implemented` stubs (#471) are all replaced:
+  M8's, and M9's (B0 #471) `not_implemented` stubs are all replaced:
   `socket.rs` holds B1's (#472) generic `SockOps` handlers, `evfd.rs` holds
   B6's (#477) `eventfd`/`eventfd2`/`timerfd_*` handlers, `epoll.rs` holds
   B5's (#476) `epoll_create`/`epoll_create1`/`epoll_ctl`/`epoll_wait`/

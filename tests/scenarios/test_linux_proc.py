@@ -576,7 +576,14 @@ def test_m9_small_syscalls(boot, tmp_path):
         assert "FAIL" not in out, out
         if attempt == 0:
             assert "linux: /usr/local/bin/m9_proc exit=0 " in out, out
+            madvise_warns = [
+                line for line in out.logs if "WARN  linux: madvise: unsupported advice " in line
+            ]
+            assert any("advice 4 " in line for line in madvise_warns), out.logs
+            assert any("advice 0 " in line for line in madvise_warns), out.logs
+            assert len(madvise_warns) == 2, out.logs
         else:
             assert re.search(r"linux: /usr/local/bin/m9_proc exit=0 leaked_frames=0\b", out), out
+            assert not any("madvise:" in line for line in out.logs), out.logs
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS

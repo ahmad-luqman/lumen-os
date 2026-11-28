@@ -59,7 +59,7 @@
 //!   symlink in it unresolved; never ` (deleted)`; the inode number from
 //!   load time).
 
-use core::sync::atomic::{AtomicI32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 
 use lumen_vfs::{AccessMode, DevId, InodeType};
 use lumen_vm::PAGE_SIZE;
@@ -269,6 +269,8 @@ static LOGGED_MADVISE_LOW: AtomicU64 = AtomicU64::new(0);
 /// Overflow slots for unsupported advice values outside `0..64`
 /// (`MADV_FREE` is the empty-slot sentinel because it is supported).
 static LOGGED_MADVISE_OTHER: [AtomicI32; 8] = [const { AtomicI32::new(general::MADV_FREE as i32) }; 8];
+/// Set once [`LOGGED_MADVISE_OTHER`] fills so one overflow notice is logged.
+static LOGGED_MADVISE_OVERFLOW: AtomicBool = AtomicBool::new(false);
 
 /// Log an unsupported `madvise` advice once per boot per advice value so
 /// callers relying on e.g. `MADV_DONTNEED` leave a trace without log spam.
@@ -284,13 +286,24 @@ fn log_unsupported_madvise(advice: i32) {
             if cur == advice {
                 return;
             }
-            if cur == sentinel && slot.compare_exchange(sentinel, advice, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-            {
-                inserted = true;
-                break;
+            if cur == sentinel {
+                match slot.compare_exchange(sentinel, advice, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => {
+                        inserted = true;
+                        break;
+                    }
+                    Err(actual) if actual == advice => return,
+                    Err(_) => {}
+                }
             }
         }
-        inserted
+        if !inserted {
+            if !LOGGED_MADVISE_OVERFLOW.swap(true, Ordering::Relaxed) {
+                log::warn!(target: "linux", "madvise: more unsupported advice values not shown");
+            }
+            return;
+        }
+        true
     };
     if first {
         log::warn!(target: "linux", "madvise: unsupported advice {advice} (returning -EINVAL until M10)");
