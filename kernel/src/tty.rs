@@ -402,14 +402,36 @@ impl Tty {
 
     pub(crate) fn write(&self, master: bool, address: u64, count: u64, nonblock: bool) -> Result<u64, u32> {
         let limit = count.min(crate::linux::syscall::MAX_SINGLE_IO as u64) as usize;
+        self.write_with(master, limit, nonblock, |done, dst| {
+            let pointer = address.checked_add(done as u64).ok_or(errno::EFAULT)?;
+            copy_from_user(dst, pointer).map_err(|_| errno::EFAULT)
+        })
+    }
+
+    /// Write kernel-owned `data` to this terminal (used by `sendfile(2)`).
+    /// Callers pass slices of at most `FILE_CHUNK` (4 KiB), so no `MAX_SINGLE_IO`
+    /// capping is needed here.
+    pub(crate) fn write_bytes(&self, master: bool, data: &[u8], nonblock: bool) -> Result<u64, u32> {
+        self.write_with(master, data.len(), nonblock, |done, dst| {
+            dst.copy_from_slice(&data[done..done + dst.len()]);
+            Ok(())
+        })
+    }
+
+    fn write_with(
+        &self,
+        master: bool,
+        limit: usize,
+        nonblock: bool,
+        mut fill: impl FnMut(usize, &mut [u8]) -> Result<(), u32>,
+    ) -> Result<u64, u32> {
         let mut buffer = [0; BUFFER];
         let mut done = 0;
         let initial_flush = self.lock.lock().flush;
         while done < limit {
             let want = (limit - done).min(BUFFER);
-            let pointer = address.checked_add(done as u64).ok_or(errno::EFAULT)?;
-            if copy_from_user(&mut buffer[..want], pointer).is_err() {
-                return partial(done, errno::EFAULT);
+            if let Err(err) = fill(done, &mut buffer[..want]) {
+                return partial(done, err);
             }
             let mut used = 0;
             while used < want {

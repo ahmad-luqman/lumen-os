@@ -58,6 +58,8 @@ pub(super) fn sys_clock_gettime(clockid: u64, tp: u64) -> u64 {
         {
             let ns = crate::time::now_ns();
             (ns / 1_000_000_000, ns % 1_000_000_000)
+        } else if let Some(pair) = u32::try_from(clockid).ok().and_then(super::time::cpu_clock_sec_nsec) {
+            pair
         } else {
             return neg_errno(errno::EINVAL);
         };

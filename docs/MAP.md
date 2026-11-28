@@ -509,13 +509,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   retained guarded wakes after removal of the last guardless target, allocation
   retry, expired-timeout signal precedence, and maxevents=1 rotation);
   `linux/modules.rs` the Limine boot modules; `linux/syscall/`: `mod.rs`
-  `dispatch` (each number in one arm, its constant as the pattern; M7's and
-  M8's `not_implemented` stubs are gone, while M9's remaining B0 stubs (#471)
-  live in C7's `io.rs`, `mem.rs`, `sys.rs`;
+  `dispatch` (each number in one arm, its constant as the pattern; M7's,
+  M8's, and M9's (B0 #471) `not_implemented` stubs are all replaced:
   `socket.rs` holds B1's (#472) generic `SockOps` handlers, `evfd.rs` holds
-  B6's (#477) `eventfd`/`eventfd2`/`timerfd_*` handlers and `epoll.rs` holds
+  B6's (#477) `eventfd`/`eventfd2`/`timerfd_*` handlers, `epoll.rs` holds
   B5's (#476) `epoll_create`/`epoll_create1`/`epoll_ctl`/`epoll_wait`/
-  `epoll_pwait`/`epoll_pwait2`; `sendmmsg`, `recvmmsg`, `membarrier`, `clone3`, `execveat`,
+  `epoll_pwait`/`epoll_pwait2`, and C7 (#484) implements `sendfile` and
+  `copy_file_range` in `io.rs`, `madvise(MADV_FREE)` in `mem.rs` (using
+  `AddressSpace::check_madvise_free` in `mm/user_vm.rs`), `getresuid`/
+  `getresgid` and CPU-time `clock_getres` in `sys.rs`, and CPU-time
+  `clock_gettime` helpers (`CLOCK_PROCESS_CPUTIME_ID`/`CLOCK_THREAD_CPUTIME_ID`)
+  in `time.rs` called from `proc.rs`; `sendmmsg`, `recvmmsg`, `membarrier`, `clone3`, `execveat`,
   `futex_waitv`, the scheduler-policy calls, `signalfd*` and `times` make
   up `ENOSYS_BY_DECISION` in `tools/harness/lumen_harness/syscalls.py`
   (ARCHITECTURE section 8)), `unmap_past`

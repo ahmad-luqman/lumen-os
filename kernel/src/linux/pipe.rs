@@ -265,6 +265,80 @@ impl PipeObject {
         if nonblock { self.write_nonblock(limit, &mut fill) } else { self.write_blocking(limit, &mut fill) }
     }
 
+    /// Write as many bytes of `data` as currently fit in the pipe without
+    /// enforcing `PIPE_BUF` atomicity (used by `sendfile(2)` so a partly full
+    /// pipe fills to exact capacity rather than stalling on a `< PIPE_BUF`
+    /// tail).
+    ///
+    /// When `nonblock` is true, returns `-EAGAIN` if full; when false, blocks
+    /// until space appears, all readers close (`-EPIPE`), or a signal arrives
+    /// (`-ERESTARTSYS`).
+    pub fn write_partial_bytes(&self, data: &[u8], nonblock: bool) -> Result<usize, u32> {
+        if data.is_empty() {
+            return Ok(0);
+        }
+        let mut slept = false;
+        loop {
+            let mut pipe = self.pipe.lock();
+            if pipe.writer_error() {
+                let wake = slept && Self::has_space(&pipe);
+                drop(pipe);
+                if wake {
+                    self.writers.wake_all();
+                }
+                deliver_sigpipe();
+                return Err(errno::EPIPE);
+            }
+            let avail = pipe.capacity() - pipe.fionread();
+            if avail > 0 {
+                let want = data.len().min(avail);
+                let wrote = match pipe.write(&data[..want]) {
+                    WriteOutcome::Wrote(n) => {
+                        if n > 0 {
+                            self.read_seq.fetch_add(1, Ordering::Release);
+                        }
+                        n
+                    }
+                    WriteOutcome::Broken => {
+                        let wake = slept && Self::has_space(&pipe);
+                        drop(pipe);
+                        if wake {
+                            self.writers.wake_all();
+                        }
+                        deliver_sigpipe();
+                        return Err(errno::EPIPE);
+                    }
+                    WriteOutcome::WouldBlock => 0,
+                };
+                let wake = slept && Self::has_space(&pipe);
+                drop(pipe);
+                if wrote > 0 {
+                    self.notify_readers();
+                }
+                if wake {
+                    self.writers.wake_all();
+                }
+                return Ok(wrote);
+            }
+            if nonblock {
+                drop(pipe);
+                return Err(errno::EAGAIN);
+            }
+            let seen = self.write_seq.load(Ordering::Acquire);
+            drop(pipe);
+            slept = true;
+            #[cfg(feature = "ktest")]
+            self.waiting_writers.fetch_add(1, Ordering::SeqCst);
+            let wake = self.writers.wait_interruptible(None, || self.write_seq.load(Ordering::Acquire) != seen);
+            #[cfg(feature = "ktest")]
+            self.waiting_writers.fetch_sub(1, Ordering::SeqCst);
+            if wake == sched::Wake::Interrupted {
+                self.wake_writers_if_space();
+                return Err(ERESTARTSYS);
+            }
+        }
+    }
+
     fn write_nonblock(
         &self,
         limit: usize,

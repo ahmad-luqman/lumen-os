@@ -59,11 +59,13 @@
 //!   symlink in it unresolved; never ` (deleted)`; the inode number from
 //!   load time).
 
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+
 use lumen_vfs::{AccessMode, DevId, InodeType};
 use lumen_vm::PAGE_SIZE;
 
 use super::at::{Fd, reg};
-use super::{neg_errno, not_implemented};
+use super::neg_errno;
 use crate::linux::{errno, general};
 use crate::mm::user_vm::{MappedFile, Sharing, map_place, prot_from_linux};
 use crate::sched;
@@ -262,9 +264,80 @@ fn msync(addr: u64, length: u64, flags: i32) -> Result<(), u32> {
     if found.hole { Err(errno::ENOMEM) } else { Ok(()) }
 }
 
-/// `madvise(addr, len, advice)` (28): M9 stub, replaced by C7 (#484).
-pub(super) fn sys_madvise(_addr: u64, _len: u64, _advice: i32) -> u64 {
-    not_implemented(general::__NR_madvise)
+/// Advice values in `0..64` already warned about by [`log_unsupported_madvise`].
+static LOGGED_MADVISE_LOW: AtomicU64 = AtomicU64::new(0);
+/// Overflow slots for unsupported advice values outside `0..64`
+/// (`MADV_FREE` is the empty-slot sentinel because it is supported).
+static LOGGED_MADVISE_OTHER: [AtomicI32; 8] = [const { AtomicI32::new(general::MADV_FREE as i32) }; 8];
+/// Set once [`LOGGED_MADVISE_OTHER`] fills so one overflow notice is logged.
+static LOGGED_MADVISE_OVERFLOW: AtomicBool = AtomicBool::new(false);
+
+/// Log an unsupported `madvise` advice once per boot per advice value so
+/// callers relying on e.g. `MADV_DONTNEED` leave a trace without log spam.
+fn log_unsupported_madvise(advice: i32) {
+    let first = if (0..64).contains(&advice) {
+        let bit = 1u64 << (advice as u32);
+        LOGGED_MADVISE_LOW.fetch_or(bit, Ordering::Relaxed) & bit == 0
+    } else {
+        let sentinel = general::MADV_FREE as i32;
+        let mut inserted = false;
+        for slot in &LOGGED_MADVISE_OTHER {
+            let cur = slot.load(Ordering::Relaxed);
+            if cur == advice {
+                return;
+            }
+            if cur == sentinel {
+                match slot.compare_exchange(sentinel, advice, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => {
+                        inserted = true;
+                        break;
+                    }
+                    Err(actual) if actual == advice => return,
+                    Err(_) => {}
+                }
+            }
+        }
+        if !inserted {
+            if !LOGGED_MADVISE_OVERFLOW.swap(true, Ordering::Relaxed) {
+                log::warn!(target: "linux", "madvise: more unsupported advice values not shown");
+            }
+            return;
+        }
+        true
+    };
+    if first {
+        log::warn!(target: "linux", "madvise: unsupported advice {advice} (returning -EINVAL until M10)");
+    }
+}
+
+/// `madvise(addr, len, advice)` (28): `MADV_FREE` (8) validates alignment,
+/// length rounding/overflow, mapped coverage (`-ENOMEM`), and private anonymous
+/// backing (`-EINVAL` for file-backed or shared mappings, matching Linux v6.12
+/// `mm/madvise.c` `do_madvise` / `madvise_walk_vmas` / `madvise_free_single_vma`)
+/// and keeps the pages intact. Every other advice logs a warning once per boot
+/// per advice value and returns `-EINVAL` until M10.
+pub(super) fn sys_madvise(addr: u64, len: u64, advice: i32) -> u64 {
+    match madvise(addr, len, advice) {
+        Ok(()) => 0,
+        Err(e) => neg_errno(e),
+    }
+}
+
+fn madvise(addr: u64, len_in: u64, advice: i32) -> Result<(), u32> {
+    if advice != general::MADV_FREE as i32 {
+        log_unsupported_madvise(advice);
+        return Err(errno::EINVAL);
+    }
+    if !addr.is_multiple_of(PAGE_SIZE) {
+        return Err(errno::EINVAL);
+    }
+    let len = lumen_vm::align_up_page(len_in).ok_or(errno::EINVAL)?;
+    let end = addr.checked_add(len).ok_or(errno::EINVAL)?;
+    if end == addr {
+        return Ok(());
+    }
+    let space = sched::current_address_space().ok_or(errno::ENOMEM)?;
+    space.check_madvise_free(addr, end)
 }
 
 #[cfg(feature = "ktest")]

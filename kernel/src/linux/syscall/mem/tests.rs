@@ -15,7 +15,7 @@ use lumen_vm::PAGE_SIZE;
 use super::super::at::Fd;
 use super::super::fd::{KtestTmpFile, ktest_failed_at, ktest_install, ktest_open, ktest_unlink, sys_close};
 use super::super::neg_errno;
-use super::{sys_mmap, sys_mprotect, sys_msync, sys_munmap};
+use super::{sys_madvise, sys_mmap, sys_mprotect, sys_msync, sys_munmap};
 use crate::linux::process::{KTEST_USER_LEN, KTEST_USER_VA, in_test_process};
 use crate::linux::{errno, general};
 use crate::user::{copy_from_user, copy_to_user};
@@ -646,3 +646,69 @@ fn load_and_list<T>(
     let (maps, made) = listed?;
     Ok((maps, ino, made))
 }
+
+crate::ktest!(
+    fn mem_madvise_free_checks_alignment_range_and_backing() {
+        const MADV_FREE: i32 = general::MADV_FREE as i32;
+        const ANON: u64 = general::MAP_ANONYMOUS as u64;
+        in_test_process(|_| {
+            // Private anonymous 3-page mapping: populate, punch a middle hole later.
+            let va = sys_mmap(0, 3 * P, RW, PRIVATE | ANON, u64::MAX, 0);
+            kassert!(va < (1u64 << 47));
+            copy_to_user(va, b"keep-me-page0").map_err(|_| "write p0")?;
+            copy_to_user(va + 2 * P, b"keep-me-page2").map_err(|_| "write p2")?;
+
+            // MADV_FREE on private anonymous (full and non-page-aligned len) succeeds and keeps pages.
+            kassert_eq!(sys_madvise(va, 3 * P, MADV_FREE), 0);
+            kassert_eq!(sys_madvise(va, 1, MADV_FREE), 0);
+            let mut buf = [0u8; 13];
+            copy_from_user(&mut buf, va).map_err(|_| "read p0")?;
+            kassert_eq!(&buf, b"keep-me-page0");
+            copy_from_user(&mut buf, va + 2 * P).map_err(|_| "read p2")?;
+            kassert_eq!(&buf, b"keep-me-page2");
+
+            // len == 0 returns 0 even on unmapped page-aligned addr, but checks advice & alignment first.
+            let unmapped = va + 16 * P;
+            kassert_eq!(sys_madvise(unmapped, 0, MADV_FREE), 0);
+            kassert_eq!(sys_madvise(va + 1, 0, MADV_FREE), e(errno::EINVAL));
+            kassert_eq!(sys_madvise(va, 0, general::MADV_DONTNEED as i32), e(errno::EINVAL));
+            kassert_eq!(sys_madvise(va, P, general::MADV_NORMAL as i32), e(errno::EINVAL));
+            kassert_eq!(sys_madvise(va, P, -1), e(errno::EINVAL));
+
+            // Rounding or end overflow -> EINVAL.
+            kassert_eq!(sys_madvise(va, u64::MAX, MADV_FREE), e(errno::EINVAL));
+            kassert_eq!(sys_madvise(u64::MAX - P + 1, 2 * P, MADV_FREE), e(errno::EINVAL));
+
+            // Unmapped range and gap in the middle -> ENOMEM.
+            kassert_eq!(sys_madvise(unmapped, P, MADV_FREE), e(errno::ENOMEM));
+            kassert_eq!(sys_munmap(va + P, P), 0);
+            kassert_eq!(sys_madvise(va, 3 * P, MADV_FREE), e(errno::ENOMEM));
+            kassert_eq!(sys_madvise(va, 2 * P, MADV_FREE), e(errno::ENOMEM));
+            kassert_eq!(sys_madvise(va + P, 2 * P, MADV_FREE), e(errno::ENOMEM));
+            kassert_eq!(sys_madvise(va, P, MADV_FREE), 0);
+            kassert_eq!(sys_madvise(va + 2 * P, P, MADV_FREE), 0);
+
+            // Shared anonymous mapping -> EINVAL (Linux vma_is_anonymous is false for shmem).
+            let sh_anon = sys_mmap(0, P, RW, SHARED | ANON, u64::MAX, 0);
+            kassert!(sh_anon < (1u64 << 47));
+            kassert_eq!(sys_madvise(sh_anon, P, MADV_FREE), e(errno::EINVAL));
+            kassert_eq!(sys_munmap(sh_anon, P), 0);
+
+            // File mappings (private and shared) -> EINVAL, even after a hole (madvise_walk_vmas).
+            let tmp = KtestTmpFile::new(b"/tmp/mem-ktest-madvise", &pattern(11))?;
+            let f_priv = map(P, RW, PRIVATE, tmp.fd(), 0)?;
+            let f_sh = map(P, RW, SHARED, tmp.fd(), 0)?;
+            kassert_eq!(sys_madvise(f_priv, P, MADV_FREE), e(errno::EINVAL));
+            kassert_eq!(sys_madvise(f_sh, P, MADV_FREE), e(errno::EINVAL));
+            // Map file at va + 2*P? Use FIXED_NOREPLACE right after the middle hole at va + P!
+            let f_after_hole = sys_mmap(va + 2 * P, P, RW, PRIVATE | general::MAP_FIXED as u64, raw(tmp.fd()), 0);
+            kassert_eq!(f_after_hole, va + 2 * P);
+            kassert_eq!(sys_madvise(va, 3 * P, MADV_FREE), e(errno::EINVAL));
+
+            kassert_eq!(sys_munmap(f_priv, P), 0);
+            kassert_eq!(sys_munmap(f_sh, P), 0);
+            kassert_eq!(sys_munmap(va, 3 * P), 0);
+            Ok::<(), &'static str>(())
+        })?
+    }
+);

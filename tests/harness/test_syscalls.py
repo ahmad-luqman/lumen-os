@@ -887,6 +887,7 @@ M9_REPLACED = {
         "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait", "epoll_pwait",
         "epoll_pwait2",
     },
+    "C7 #484": {"madvise", "sendfile", "copy_file_range", "getresuid", "getresgid"},
 }  # fmt: skip
 
 

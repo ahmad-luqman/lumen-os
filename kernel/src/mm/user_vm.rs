@@ -1977,6 +1977,33 @@ impl AddressSpace {
         found
     }
 
+    /// Validate `[start, end)` for `madvise(MADV_FREE)` under Lock 1, matching
+    /// Linux v6.12 `mm/madvise.c` `madvise_walk_vmas` and
+    /// `madvise_free_single_vma`: any overlapping non-private-anonymous VMA
+    /// (file-backed or shared anonymous) returns `EINVAL` immediately (even
+    /// after an earlier gap); otherwise any unmapped gap returns `ENOMEM`.
+    pub fn check_madvise_free(&self, start: u64, end: u64) -> Result<(), u32> {
+        let inner = self.inner.lock();
+        if inner.torn_down {
+            return Err(crate::linux::errno::ENOMEM);
+        }
+        let mut hole = false;
+        let mut covered = start;
+        for vma in inner.vmas.overlapping(start, end) {
+            if vma.start > covered {
+                hole = true;
+            }
+            covered = vma.end;
+            if !matches!(vma.backing, Backing::Anonymous { shared: false }) {
+                return Err(crate::linux::errno::EINVAL);
+            }
+        }
+        if hole || covered < end {
+            return Err(crate::linux::errno::ENOMEM);
+        }
+        Ok(())
+    }
+
     /// Copy `bytes` into already-mapped pages of `self.root` via the HHDM.
     fn write_mapped_bytes_locked(&self, mut va: u64, mut bytes: &[u8]) -> Result<(), UserVmError> {
         while !bytes.is_empty() {

@@ -140,7 +140,7 @@ pub(super) fn read_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<
 /// `VfsInode::append` (the end found and written in one hold of the inode's
 /// lock). The offset moves past what was written; returns where it began
 /// and how much.
-fn write_chunk(file: &KernelFile, chunk: &[u8]) -> Result<(u64, usize), VfsError> {
+pub(super) fn write_chunk(file: &KernelFile, chunk: &[u8]) -> Result<(u64, usize), VfsError> {
     let mut off = file.offset.lock();
     let (pos, n) = if file.status_flags() & OpenFlags::O_APPEND != 0 {
         file.inode().append(chunk)?
