@@ -12712,25 +12712,33 @@ and 10—never carrying forward stale `"passing"` rows from an older `STATUS.md`
    suite (D4) and M10's heavy features
    declare `tier = "heavy"` and their scenarios carry `@pytest.mark.heavy`.
    `make test-scenarios` runs `-m "not heavy"` and writes
-   `build/test-results/scenarios.xml`; a new `make test-heavy` target runs
-   `-m heavy` (`SCENARIO_JOBS=1`, KVM-only) and writes
+   `build/test-results/scenarios.xml`; `make test-heavy` runs
+   `-m heavy` (`-n 1`, KVM-only) and writes
    `build/test-results/scenarios-heavy.xml`, with neither target deleting the
-   other. `status.py::collect_results()` merges both XML files when present,
-   and `status.py` gains `--tier pr|heavy|all`.
+   other. Every JUnit report carries the commit at session start (including
+   empty/failed and xdist runs). `status.py::collect_results(tier)` reads the
+   requested tier's evidence; heavy XML counts only when every suite's
+   `commit` stamp equals HEAD. Heavy features list only `scenario:` patterns;
+   unknown feature keys and tiers are rejected. `status.py --tier pr|heavy|all`
+   selects the gate; `--check --tier all` requires both scenario XML files.
 2. **PR gate (fast, KVM, `ci.yml`):** runs `make test-scenarios` (`-m "not
    heavy"`), `audit:flags`, host tests, ktests, M0–M9 scenarios (M9's
    gVisor suite aside: D4, heavy), and
    lightweight M10 smoke tests (`test_go_run_smoke`, `test_rustc_tiny_smoke`,
    `test_node_eval_smoke`), gated by `make status-check`
-   (`status.py --check --tier pr`), keeping the 10-minute TCG failure re-run.
+   (`status.py --check --tier pr`), keeping the 10-minute TCG failure re-run
+   restricted to `-m "not heavy"`.
 3. **Heavy runtime gate (separate workflow / merge-queue / nightly, KVM-only):**
-   runs `make test-heavy` (`SCENARIO_JOBS=1`, avoiding 4×4 GiB OOM on 16 GiB
+   runs `make test-heavy` (`-n 1`, avoiding 4×4 GiB OOM on 16 GiB
    runners), fails fast if `/dev/kvm` is absent (never silently falling back to
    TCG), omits the TCG failure re-run, and gates with
    `status.py --check --tier heavy`. Refreshing `docs/STATUS.md`
-   (`status.py --write --tier all`) runs strictly over fresh merged PR + heavy
-   results (either on a KVM host running both targets or a `main` CI job
-   merging both artifacts). Both tiers obey the busy-host rule (no tight
+   (`status.py --write --tier all`) always writes, including failing or
+   missing rows, and works without KVM. Absent, unstamped or other-commit
+   heavy results render as "not run (no heavy results for this commit)";
+   current heavy results are included. No previous STATUS row is reused.
+   An empty heavy run succeeds only if no heavy features are declared.
+   Both tiers obey the busy-host rule (no tight
    wall-clock ceilings inside scenarios; only outer CI job timeouts).
 
 **M8's tests (designed in #336).**
@@ -13524,7 +13532,7 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   timing exists yet, so D2's PR records its KVM CI time in its
   description, and if it passes a third of the job's 30-minute limit, the
   move to section 15's heavy tier (a `tier = "heavy"` feature,
-  `make test-heavy`, which don't exist yet) becomes an issue of its own.
+  `make test-heavy`) becomes an issue of its own.
   The gates' outer timeouts are generous (the busy-host rule allows only
   outer limits); the TCG re-run's 10-minute step may not finish D2 or D4
   after a failure, which it annotates and doesn't fail on.
@@ -13840,8 +13848,7 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     `harness:test_gvisor::test_a_flaky_entry_covers_a_fail_or_timeout_never_an_error`.
 - **Which gates need the heavy tier (D0).** The tier (`tier = "heavy"`,
   `@pytest.mark.heavy`, `make test-heavy`, `status.py --tier`, a KVM-only
-  workflow) doesn't exist yet; D0 builds it as this section's tier
-  description gives it.
+  workflow) is implemented by #486 as described in this section.
   - **D4 runs there:** thousands of process launches, and its own image
     (its `net.toml` row has `tier = "heavy"`).
   - **D1 stays in the PR tier.**

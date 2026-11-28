@@ -391,13 +391,21 @@ tests = [
 ]
 
 [[feature]]
-name = "M9 heavy tier (#486): stateless PR/heavy gates with separate scenario XML, explicit all-tier status refresh, disjoint pytest markers, and one-worker KVM-only heavy workflow (empty selection succeeds)"
+name = "M9 heavy tier (#486): stateless PR/heavy gates with separate scenario XML, explicit all-tier status refresh, disjoint pytest markers, and one-worker KVM-only heavy workflow (empty selection succeeds only without heavy features)"
 milestone = "M9"
 tests = [
     "harness:test_status::test_heavy_tier_is_gated_apart[*]",
     "harness:test_status::test_a_tier_does_not_read_the_other_report",
     "harness:test_status::test_unknown_feature_tiers_fail_the_gate",
-    "harness:test_status::test_status_write_requires_both_tiers_and_never_reuses_old_rows",
+    "harness:test_status::test_status_write_includes_failures_and_missing_heavy_results[*]",
+    "harness:test_status::test_unstamped_or_conflicting_heavy_commits_are_not_evidence[*]",
+    "harness:test_status::test_every_heavy_suite_must_match_head",
+    "harness:test_status::test_heavy_features_reject_non_scenario_patterns[*]",
+    "harness:test_status::test_unknown_feature_keys_are_rejected[*]",
+    "harness:test_status::test_all_gate_requires_both_reports_but_writing_does_not",
+    "harness:test_status::test_status_write_requires_all_tier_selection",
+    "harness:test_ci_config::test_heavy_workflow_rejects_masked_failures_and_missing_evidence[*]",
+    "harness:test_ci_config::test_junit_commit_stamp_covers_failed_empty_and_xdist_runs[*]",
     "harness:test_ci_config::test_heavy_workflow_is_pinned_and_kvm_only",
     "harness:test_ci_config::test_heavy_target_preserves_pr_evidence_and_propagates_errors",
     "harness:test_ci_config::test_scenario_markers_select_disjoint_tiers_and_allow_empty_heavy",

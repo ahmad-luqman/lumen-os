@@ -199,7 +199,8 @@ debug: $(BUILD)/lumen.iso ## Boot paused with a gdb stub on :1234, then attach g
 test: test-host audit test-scenarios ## Everything CI runs: host tests, flag audit, QEMU scenarios
 
 # Each step first deletes its own previous result file, so a failed run can
-# never leave a stale "passed" behind for `make status`.
+# never leave a stale "passed" behind for `make status`. The heavy target
+# clears only scenarios-heavy.xml; pytest stamps each JUnit with its commit.
 RESULTS := $(BUILD)/test-results
 
 # The harness checks the built apps (tests/harness/test_wasm_module.py),
@@ -314,10 +315,9 @@ gvisor-tests: deps-zig ## Fetch pinned gVisor/gtest/Abseil; cross-build static x
 # Clear this tier's evidence before any preflight/build can fail. KVM is
 # mandatory even when no heavy scenarios have been added yet (#486).
 .PHONY: test-heavy
-test-heavy: override SCENARIO_JOBS := 1
 test-heavy: ## Run heavy scenarios serially on KVM (no TCG fallback)
 	@mkdir -p $(RESULTS) && rm -f $(RESULTS)/scenarios-heavy.xml
 	@test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || { echo 'test-heavy requires readable/writable /dev/kvm; no TCG fallback' >&2; exit 1; }
 	$(MAKE) --no-print-directory iso rootfs
-	@rc=0; LUMEN_ACCEL=kvm uv run --frozen pytest tests/scenarios -m heavy -v -n $(SCENARIO_JOBS) --junitxml=$(RESULTS)/scenarios-heavy.xml || rc=$$?; \
-		case $$rc in 0|5) exit 0 ;; *) exit $$rc ;; esac
+	@rc=0; LUMEN_ACCEL=kvm uv run --frozen pytest tests/scenarios -m heavy -v -n 1 --junitxml=$(RESULTS)/scenarios-heavy.xml || rc=$$?; \
+		case $$rc in 0) exit 0 ;; 5) $(HARNESS) status --check --tier heavy ;; *) exit $$rc ;; esac

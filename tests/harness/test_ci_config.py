@@ -10,6 +10,7 @@ import sys
 import textwrap
 from pathlib import Path
 
+import pytest
 from lumen_harness import REPO_ROOT
 
 # What a calling make (`make test SCENARIO_JOBS=0`) or the shell would pass
@@ -57,6 +58,7 @@ def test_scenarios_run_in_parallel_by_default(monkeypatch):
 def test_tcg_rerun_only_reruns_failed_scenarios():
     rerun = ci_step("Re-run failed scenarios under TCG")
     assert "if: ${{ failure() && steps.scenarios.outcome == 'failure' }}" in rerun
+    assert '--last-failed --lfnf=none -m "not heavy" -v' in rerun
     assert "id: scenarios" in ci_step("run: make test-scenarios")
     assert re.search(r"^ +timeout-minutes: 10$", rerun, re.MULTILINE), rerun
     # The re-run's root is uploaded, after the re-run.
@@ -123,6 +125,9 @@ def test_tcg_rerun_step_annotates_every_outcome(tmp_path):
         "tests/scenarios",
         "--last-failed",
         "--lfnf=none",
+        "-m",
+        "not",
+        "heavy",
         "-v",
         "--junitxml=build/test-artifacts-tcg/scenarios.xml",
     ]
@@ -152,7 +157,7 @@ def test_last_failed_behaves_as_the_rerun_step_relies_on(tmp_path):
     (tmp_path / "scenarios/test_s.py").write_text(
         "def test_ok():\n    pass\n\ndef test_fails():\n    assert False\n"
     )
-    rerun = ("-p", "no:xdist", "scenarios", "--last-failed", "--lfnf=none", "-q")
+    rerun = ("-p", "no:xdist", "scenarios", "--last-failed", "--lfnf=none", "-m", "not heavy", "-q")
     # Nothing recorded yet: nothing re-run (exit 5).
     nothing = pytest_in(tmp_path, *rerun)
     assert nothing.returncode == 5, nothing.stdout + nothing.stderr
@@ -163,8 +168,12 @@ def test_last_failed_behaves_as_the_rerun_step_relies_on(tmp_path):
     assert "1 failed, 1 passed" in leak.stdout, leak.stdout + leak.stderr
     # A fresh cache, then a scenario failure recorded by an xdist run (as
     # `make test-scenarios` records them): only it is re-run.
+    (tmp_path / "scenarios/test_heavy.py").write_text(
+        "import pytest\n@pytest.mark.heavy\ndef test_heavy_fails():\n    assert False\n"
+    )
+    (tmp_path / "pytest.ini").write_text("[pytest]\nmarkers = heavy: heavy scenario\n")
     first = pytest_in(tmp_path, "scenarios", "--cache-clear", "-n", "2")
-    assert "1 failed, 1 passed" in first.stdout, first.stdout + first.stderr
+    assert "2 failed, 1 passed" in first.stdout, first.stdout + first.stderr
     only = pytest_in(tmp_path, *rerun)
     assert "1 failed" in only.stdout and "passed" not in only.stdout, only.stdout + only.stderr
 
@@ -303,8 +312,7 @@ def test_gvisor_reference_workflow_is_pinned():
     assert "if: always()" in upload
 
 
-def test_heavy_workflow_is_pinned_and_kvm_only():
-    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
+def assert_heavy_workflow(workflow):
     ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
     assert not _action_pin_problems(workflow, ci)
     assert "runs-on: ubuntu-24.04" in workflow
@@ -312,16 +320,14 @@ def test_heavy_workflow_is_pinned_and_kvm_only():
     assert "workflow_dispatch:" in workflow and "schedule:" in workflow
     assert "pull_request:" in workflow
     paths = re.findall(r"^      - '([^']+)'$", workflow, re.MULTILINE)
-    assert set(paths) == {
+    assert {
         ".github/workflows/heavy.yml",
-        "tests/scenarios/test_conformance.py",
-    }
-    # Keep new heavy scenarios reachable by the workflow's PR filter.
-    for path in (REPO_ROOT / "tests/scenarios").glob("test_*.py"):
-        if "pytest.mark.heavy" in path.read_text():
-            assert path.relative_to(REPO_ROOT).as_posix() in paths
-    assert "LUMEN_ACCEL: kvm" in workflow
-    assert "SCENARIO_JOBS: '1'" in workflow
+        "tests/features/**",
+        "tests/scenarios/**",
+        "tools/harness/lumen_harness/status.py",
+        "Makefile",
+        "pyproject.toml",
+    } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
     assert re.findall(r"^(\s*)timeout-minutes:", workflow, re.MULTILINE) == ["    "]
@@ -331,16 +337,58 @@ def test_heavy_workflow_is_pinned_and_kvm_only():
     [gate] = [s for s in steps if "status --check --tier heavy" in s]
     [upload] = [s for s in steps if "actions/upload-artifact" in s]
     assert steps.index(kvm) < steps.index(scenarios) < steps.index(gate) < steps.index(upload)
-    assert "udevadm trigger --name-match=kvm" in kvm
+    assert kvm.index("udevadm trigger") < kvm.index("udevadm settle") < kvm.index("test -c")
     assert "test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm" in kvm
     assert "exit 1" in kvm
     assert "id: scenarios" in scenarios
+    assert re.search(r"^        run: make test-heavy$", scenarios, re.MULTILINE)
+    assert re.search(
+        r"^        run: PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status --check --tier heavy$",
+        gate,
+        re.MULTILINE,
+    )
     assert "if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}" in gate
     assert "if: always()" in upload
     assert "build/test-results/scenarios-heavy.xml" in upload
+    assert re.search(r"^            build/test-artifacts$", upload, re.MULTILINE)
+
+
+def test_heavy_workflow_is_pinned_and_kvm_only():
+    assert_heavy_workflow((REPO_ROOT / ".github/workflows/heavy.yml").read_text())
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("run: make test-heavy", "run: make test-heavy || true"),
+        ("status --check --tier heavy", "status --check --tier heavy || true"),
+        ("          sudo udevadm settle\n", ""),
+        (
+            "sudo udevadm trigger --name-match=kvm",
+            "sudo udevadm settle\n          sudo udevadm trigger --name-match=kvm",
+        ),
+        (
+            "sudo udevadm settle\n          test -c /dev/kvm",
+            "test -c /dev/kvm\n          sudo udevadm settle\n          test -c /dev/kvm",
+        ),
+        ("            build/test-artifacts\n", ""),
+        ("      - 'tests/features/**'\n", ""),
+    ],
+)
+def test_heavy_workflow_rejects_masked_failures_and_missing_evidence(before, after):
+    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
+    assert before in workflow
+    with pytest.raises((AssertionError, ValueError)):
+        assert_heavy_workflow(workflow.replace(before, after))
 
 
 def test_heavy_target_preserves_pr_evidence_and_propagates_errors(tmp_path):
+    from lumen_harness.status import current_commit
+
+    empty_junit = (
+        '<testsuite><properties><property name="commit" '
+        f'value="{current_commit()}"/></properties></testsuite>'
+    )
     makefile = (REPO_ROOT / "Makefile").read_text()
     heavy = makefile[makefile.index(".PHONY: test-heavy\n") :]
     results = tmp_path / "build/test-results"
@@ -350,23 +398,43 @@ def test_heavy_target_preserves_pr_evidence_and_propagates_errors(tmp_path):
     stub = tmp_path / "uv"
     stub.write_text(
         '#!/bin/sh\nprintf "%s\\n" "$LUMEN_ACCEL" "$@" > uv.args\n'
-        'printf "<testsuite/>" > build/test-results/scenarios-heavy.xml\n'
+        'printf "%s" "$EMPTY_JUNIT" > build/test-results/scenarios-heavy.xml\n'
         'exit "$PYTEST_EXIT"\n'
     )
     stub.chmod(0o755)
     builder = tmp_path / "build-stub"
     builder.write_text('#!/bin/sh\ntouch build-called\nexit "$BUILD_EXIT"\n')
     builder.chmod(0o755)
+    (tmp_path / "features").mkdir()
+    gate = tmp_path / "gate.py"
+    gate.write_text(
+        f"import sys\nsys.path.insert(0, {str(REPO_ROOT / 'tools/harness')!r})\n"
+        "from pathlib import Path\nfrom lumen_harness import status\n"
+        "status.FEATURES_DIR = Path('features')\nstatus.RESULTS = Path('build/test-results')\n"
+        "sys.exit(status.run_status(write=False, check=True, tier='heavy'))\n"
+    )
     env = {k: v for k, v in os.environ.items() if k not in _INHERITED}
-    env.update(PATH=f"{tmp_path}:{env['PATH']}", LUMEN_ACCEL="tcg", BUILD_EXIT="0")
-    for device, build_exit, pytest_exit, ok in (
-        (str(tmp_path / "missing-kvm"), "0", "0", False),
-        ("/dev/null", "1", "0", False),
-        *(("/dev/null", "0", str(rc), rc in (0, 5)) for rc in range(6)),
+    env.update(
+        PATH=f"{tmp_path}:{env['PATH']}", LUMEN_ACCEL="tcg", BUILD_EXIT="0", EMPTY_JUNIT=empty_junit
+    )
+    for device, build_exit, pytest_exit, has_heavy, ok in (
+        (str(tmp_path / "missing-kvm"), "0", "0", False, False),
+        ("/dev/null", "1", "0", False, False),
+        *(("/dev/null", "0", str(rc), False, rc in (0, 5)) for rc in range(6)),
+        ("/dev/null", "0", "5", True, False),
     ):
+        feature = tmp_path / "features/demo.toml"
+        if has_heavy:
+            feature.write_text(
+                '[[feature]]\nname="Heavy"\nmilestone="M9"\ntier="heavy"\n'
+                'tests=["scenario:test_x::t"]\n'
+            )
+        else:
+            feature.unlink(missing_ok=True)
         # /dev/null models an accessible character device; no QEMU is launched.
         (tmp_path / "Makefile").write_text(
             "SHELL := bash\nRESULTS := build/test-results\nMAKE := ./build-stub\n"
+            + f"HARNESS := {sys.executable} {gate}\n"
             + heavy.replace("/dev/kvm", device)
         )
         (results / "scenarios-heavy.xml").write_text("stale heavy pass")
@@ -403,7 +471,7 @@ def test_heavy_target_preserves_pr_evidence_and_propagates_errors(tmp_path):
                 "1",
                 "--junitxml=build/test-results/scenarios-heavy.xml",
             ]
-            assert (results / "scenarios-heavy.xml").read_text() == "<testsuite/>"
+            assert (results / "scenarios-heavy.xml").read_text() == empty_junit
 
 
 def test_scenario_markers_select_disjoint_tiers_and_allow_empty_heavy(tmp_path):
@@ -442,3 +510,45 @@ def test_scenario_markers_select_disjoint_tiers_and_allow_empty_heavy(tmp_path):
     assert "scenarios-heavy.xml" not in pr_recipe
     assert "status --check --tier pr" in makefile
     assert "status --write --tier all" in makefile
+
+
+@pytest.mark.parametrize("workers", ["0", "2"])
+@pytest.mark.parametrize("outcome", ["pass", "fail", "empty"])
+def test_junit_commit_stamp_covers_failed_empty_and_xdist_runs(tmp_path, workers, outcome):
+    import xml.etree.ElementTree as ET
+
+    from lumen_harness.status import current_commit
+
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    # Exercise the production hooks, including pytest's actual JUnit hook order.
+    (tests / "conftest.py").write_text((REPO_ROOT / "tests/conftest.py").read_text())
+    (tmp_path / "pytest.ini").write_text(f"[pytest]\npythonpath = {REPO_ROOT / 'tools/harness'}\n")
+    report = tmp_path / "results.xml"
+    report.write_text("stale report that must not be restamped")
+    (tests / "test_sample.py").write_text(
+        "from pathlib import Path\nimport conftest\n"
+        "def test_sample():\n"
+        f"    assert not Path({str(report)!r}).exists()\n"
+        "    conftest.current_commit = lambda: 'changed-after-session-start'\n"
+        f"    assert {outcome != 'fail'}\n"
+    )
+    run = pytest_in(
+        tmp_path,
+        "tests",
+        "-n",
+        workers,
+        f"--junitxml={report}",
+        *(("-k", "absent") if outcome == "empty" else ()),
+    )
+    assert run.returncode == {"pass": 0, "fail": 1, "empty": 5}[outcome], run.stdout + run.stderr
+    suites = list(ET.parse(report).iter("testsuite"))
+    assert suites
+    for suite in suites:
+        assert suite[0].tag == "properties"
+        assert [p.get("value") for p in suite.findall("./properties/property[@name='commit']")] == [
+            current_commit()
+        ]
+    cases = list(ET.parse(report).iter("testcase"))
+    assert len(cases) == (0 if outcome == "empty" else 1)
+    assert any(case.find("failure") is not None for case in cases) == (outcome == "fail")

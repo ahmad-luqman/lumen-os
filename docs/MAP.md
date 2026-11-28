@@ -1129,7 +1129,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   crate-root definitions in each ELF and the kernel-crate IR through
   `check_smoltcp_symbols`/`check_smoltcp_ir`, #459; `emit_kernel_ir` also
   rejects `SMOLTCP_*` environment overrides without Make), `status.py`
-  (#486: PR/heavy feature tiers, separate scenario evidence, stateless gates;
+  (#486: validated PR/heavy feature tiers, separate scenario evidence, stateless gates;
+  `tests/conftest.py` stamps JUnit commits, heavy evidence must match HEAD,
+  and status writes include failed/missing rows even without KVM;
   `__main__.py` owns `status --tier pr|heavy|all`; `make test-heavy` and
   `.github/workflows/heavy.yml` run one KVM worker; `test_status.py` and
   `test_ci_config.py` check tier isolation and workflow/Make wiring),

@@ -5,8 +5,12 @@ on:
   pull_request:
     paths:
       - '.github/workflows/heavy.yml'
-      # D4 adds the first heavy scenario here. Add future heavy files here too.
-      - 'tests/scenarios/test_conformance.py'
+      # Tier migrations and their harness changes need a pre-merge heavy gate.
+      - 'tests/features/**'
+      - 'tests/scenarios/**'
+      - 'tools/harness/lumen_harness/status.py'
+      - 'Makefile'
+      - 'pyproject.toml'
   schedule:
     - cron: '23 3 * * *'
 
@@ -21,9 +25,6 @@ jobs:
   heavy:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      LUMEN_ACCEL: kvm
-      SCENARIO_JOBS: '1'
     steps:
       - uses: actions/checkout@v7
 

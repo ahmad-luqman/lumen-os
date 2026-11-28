@@ -1,23 +1,21 @@
 """Generate docs/STATUS.md from test results (hard rule 10: one status doc, from tests).
 
-Inputs (written by `make test`):
-  build/test-results/scenarios.xml   JUnit XML from tests/scenarios
-  build/test-results/scenarios-heavy.xml  JUnit XML from `make test-heavy`
-  build/test-results/harness.xml     JUnit XML from tests/harness
-  build/test-results/ktest.tap       TAP from the in-kernel test run (not
-                                     written with LUMEN_ARTIFACTS_DIR set:
-                                     a re-run's copy, kept apart, isn't read)
-  build/test-results/audit.json      result of `make audit`
-  build/test-results/cargo.json      result of `cargo test` per crate
+Inputs (`make test` and `make test-heavy`; JUnit suites carry a commit stamp):
+  build/test-results/scenarios.xml        PR scenario JUnit
+  build/test-results/scenarios-heavy.xml  heavy scenario JUnit (must match HEAD)
+  build/test-results/harness.xml          harness self-test JUnit
+  build/test-results/ktest.tap            in-kernel TAP (LUMEN_ARTIFACTS_DIR
+                                        keeps a re-run's copy apart)
+  build/test-results/audit.json           result of `make audit`
+  build/test-results/cargo.json           result of `cargo test` per crate
 
-and tests/features/*.toml, which map each feature to the tests that prove it.
-A feature is "passing" only if every test pattern matched at least one test
-and all matched tests passed.
+Features in tests/features/*.toml map to tests. A feature is passing only if
+all its patterns match evidence and every match passed. Heavy features name
+only scenarios, with evidence from a heavy report stamped with this HEAD.
 
-`--check --tier pr|heavy|all` fails if any selected feature is not passing. It does not
-compare against the committed docs/STATUS.md, so parallel PRs never conflict
-over generated text. The committed file is refreshed with `make status` on
-main, after both tiers ran on that checkout; no previous rows are reused.
+`--check --tier pr|heavy|all` fails if any selected feature is not passing.
+`--write --tier all` writes failing and missing rows too, including absent/stale heavy
+results on hosts without KVM. Neither mode reads previous STATUS.md rows.
 """
 
 from __future__ import annotations
@@ -25,6 +23,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
@@ -35,8 +34,35 @@ from . import BUILD_DIR, REPO_ROOT, rerun_dir, tap
 RESULTS = BUILD_DIR / "test-results"
 STATUS_MD = REPO_ROOT / "docs" / "STATUS.md"
 FEATURES_DIR = REPO_ROOT / "tests" / "features"
+TIERS = ("pr", "heavy", "all")
 
-ICON = {"pass": "passing", "fail": "**FAILING**", "missing": "not run"}
+ICON = {
+    "pass": "passing",
+    "fail": "**FAILING**",
+    "missing": "not run",
+    "heavy_missing": "not run (no heavy results for this commit)",
+}
+
+
+def current_commit() -> str:
+    """The checkout's HEAD, used to identify evidence from this commit."""
+    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+
+
+def heavy_results_current() -> bool:
+    """Every suite in the heavy report must carry exactly this HEAD's stamp."""
+    path = RESULTS / "scenarios-heavy.xml"
+    if not path.exists():
+        return False
+    try:
+        suites = list(ET.parse(path).iter("testsuite"))
+    except ET.ParseError:
+        return False
+    commit = current_commit()
+    return bool(suites) and all(
+        [p.get("value") for p in suite.findall("./properties/property[@name='commit']")] == [commit]
+        for suite in suites
+    )
 
 
 def junit_results(path: Path, prefix: str) -> dict[str, bool]:
@@ -53,13 +79,17 @@ def junit_results(path: Path, prefix: str) -> dict[str, bool]:
     return out
 
 
-def collect_results(tier: str = "all") -> dict[str, bool]:
+def collect_results(tier: str) -> dict[str, bool]:
     """Read current results; scenario evidence stays within the requested tier."""
     results: dict[str, bool] = {}
+    if tier not in TIERS:
+        raise ValueError(f"unknown status tier {tier!r}")
     if tier in ("pr", "all"):
         results |= junit_results(RESULTS / "scenarios.xml", "scenario")
-    if tier in ("heavy", "all"):
+    if tier in ("heavy", "all") and heavy_results_current():
         results |= junit_results(RESULTS / "scenarios-heavy.xml", "scenario")
+    if tier == "heavy":
+        return results
     results |= junit_results(RESULTS / "harness.xml", "harness")
     tap_file = RESULTS / "ktest.tap"
     if tap_file.exists():
@@ -95,15 +125,20 @@ def load_features() -> list[dict]:
     features: list[dict] = []
     for path in sorted(FEATURES_DIR.glob("*.toml")):
         for f in tomllib.loads(path.read_text()).get("feature", []):
+            unknown = f.keys() - {"name", "milestone", "tests", "tier"}
+            if unknown:
+                raise ValueError(f"{path}: unknown feature keys: {', '.join(sorted(unknown))}")
             tier = f.get("tier", "pr")
-            if tier not in ("pr", "heavy"):
+            if tier not in TIERS or tier == "all":
                 raise ValueError(f"{path}: unknown feature tier {tier!r} (expected pr or heavy)")
+            if tier == "heavy" and (
+                not f["tests"] or any(not p.startswith("scenario:") for p in f["tests"])
+            ):
+                raise ValueError(
+                    f"{path}: heavy features may list only scenario: patterns (at least one required)"
+                )
             features.append({**f, "area": path.stem, "tier": tier})
     return features
-
-
-def evaluate(results: dict[str, bool]) -> list[tuple[dict, str]]:
-    return [(f, feature_status(f["tests"], results)) for f in load_features()]
 
 
 def render(evaluated: list[tuple[dict, str]]) -> str:
@@ -118,7 +153,7 @@ def render(evaluated: list[tuple[dict, str]]) -> str:
         "",
         "Only features with automated tests appear here (hard rule 1). Planned work",
         "is in [ROADMAP.md](ROADMAP.md). PR and heavy features have separate CI gates;",
-        "this file is refreshed on main after both tiers with `make status`.",
+        "`make status` writes failures and missing results too. Heavy results must match HEAD.",
         "",
         "| Milestone | Area | Feature | Status | Tests |",
         "|---|---|---|---|---|",
@@ -162,17 +197,21 @@ def missing_tap_hint(bad: list[dict]) -> str | None:
     )
 
 
-def run_status(write: bool, check: bool, tier: str = "pr") -> int:
-    if tier not in ("pr", "heavy", "all"):
+def run_status(write: bool, check: bool, tier: str | None = None) -> int:
+    if tier is None:
+        tier = "all" if write else "pr"
+    if tier not in TIERS:
         raise ValueError(f"unknown status tier {tier!r}")
-    if (write and tier != "all") or (
-        tier == "all"
-        and not all((RESULTS / name).is_file() for name in ("scenarios.xml", "scenarios-heavy.xml"))
-    ):
-        print(
-            "status: --write requires --tier all; all needs fresh PR + heavy XML", file=sys.stderr
-        )
+    if write and tier != "all":
+        print("status: --write needs --tier all", file=sys.stderr)
         return 1
+    missing_reports = (
+        check
+        and tier == "all"
+        and not all((RESULTS / name).is_file() for name in ("scenarios.xml", "scenarios-heavy.xml"))
+    )
+    if missing_reports:
+        print("status: --tier all needs both result files", file=sys.stderr)
     try:
         features = [f for f in load_features() if tier == "all" or f["tier"] == tier]
     except ValueError as error:
@@ -180,6 +219,8 @@ def run_status(write: bool, check: bool, tier: str = "pr") -> int:
         return 1
     by_tier = {t: collect_results(t) for t in {f["tier"] for f in features}}
     evaluated = [(f, feature_status(f["tests"], by_tier[f["tier"]])) for f in features]
+    if "heavy" in by_tier and not heavy_results_current():
+        evaluated = [(f, "heavy_missing" if f["tier"] == "heavy" else st) for f, st in evaluated]
     text = render(evaluated)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as fh:
@@ -197,11 +238,11 @@ def run_status(write: bool, check: bool, tier: str = "pr") -> int:
                     print(f"    {t}: failed", file=sys.stderr)
     if hint := missing_tap_hint([f for f, _ in bad]):
         print(hint, file=sys.stderr)
-    if write and not bad:
+    if write:
         STATUS_MD.write_text(text)
         print(f"status: wrote {STATUS_MD.relative_to(REPO_ROOT)}")
-    if check or write:
-        if bad:
+    if check:
+        if bad or missing_reports:
             print(f"status: {len(bad)} feature(s) not passing", file=sys.stderr)
             return 1
         print(f"status: all {len(evaluated)} features passing")

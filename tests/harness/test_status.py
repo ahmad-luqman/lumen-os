@@ -33,6 +33,7 @@ def results_dir(tmp_path, monkeypatch):
     results.mkdir()
     monkeypatch.setattr(status, "FEATURES_DIR", features)
     monkeypatch.setattr(status, "RESULTS", results)
+    monkeypatch.setattr(status, "current_commit", lambda: "head")
     # Under CI, run_status would append these fake tables to the job summary.
     monkeypatch.delenv("GITHUB_STEP_SUMMARY", raising=False)
     return results
@@ -130,7 +131,8 @@ def test_heavy_tier_is_gated_apart(results_dir, monkeypatch, pr, heavy):
         if outcome is not None:
             # A passing copy of the other tier's test must never satisfy it.
             (results_dir / filename).write_text(
-                '<testsuite><testcase classname="tests.scenarios.test_demo" '
+                '<testsuite><properties><property name="commit" value="head"/></properties>'
+                '<testcase classname="tests.scenarios.test_demo" '
                 f'name="{tier}_case[bad]">{bodies[outcome]}</testcase>'
                 '<testcase classname="tests.scenarios.test_demo" '
                 f'name="{other}_case[wrong-file]"/>'
@@ -143,7 +145,7 @@ def test_heavy_tier_is_gated_apart(results_dir, monkeypatch, pr, heavy):
     ):
         monkeypatch.setattr("sys.argv", ["lumen_harness", "status", "--check", "--tier", tier])
         assert main() == (0 if ok else 1), tier
-    merged = status.collect_results()
+    merged = status.collect_results("all")
     if pr is not None:
         assert merged["scenario:test_demo::heavy_case[wrong-file]"]
     if heavy is not None:
@@ -163,7 +165,8 @@ def test_a_tier_does_not_read_the_other_report(results_dir):
         'tests = ["scenario:test_x::t"]\n'
     )
     (results_dir / "scenarios-heavy.xml").write_text(
-        '<testsuite><testcase classname="test_x" name="t"/></testsuite>'
+        '<testsuite><properties><property name="commit" value="head"/></properties>'
+        '<testcase classname="test_x" name="t"/></testsuite>'
     )
     assert status.run_status(write=False, check=True, tier="heavy") == 0
     # No heavy rows yet: no evidence is needed, including PR harness results.
@@ -180,26 +183,132 @@ def test_unknown_feature_tiers_fail_the_gate(results_dir, capsys):
     assert "unknown feature tier 'hevy'" in capsys.readouterr().err
 
 
-def test_status_write_requires_both_tiers_and_never_reuses_old_rows(results_dir, monkeypatch):
+@pytest.mark.parametrize("commit", [None, "old", "head"])
+@pytest.mark.parametrize("outcome", ["pass", "fail"])
+def test_status_write_includes_failures_and_missing_heavy_results(
+    results_dir, monkeypatch, capsys, commit, outcome
+):
     output = results_dir.parent / "STATUS.md"
     output.write_text("old passing rows\n")
+    monkeypatch.setattr(status, "STATUS_MD", output)
+    monkeypatch.setattr(status, "REPO_ROOT", results_dir.parent)
+    (results_dir.parent / "features/heavy.toml").write_text(
+        '[[feature]]\nname = "Heavy"\nmilestone = "M9"\ntier = "heavy"\n'
+        'tests = ["scenario:test_x::t"]\n'
+    )
+    (results_dir / "harness.xml").write_text(
+        '<testsuite><testcase classname="test_x" name="t"><failure/></testcase></testsuite>'
+    )
+    report = results_dir / "scenarios-heavy.xml"
+    if commit is not None:
+        body = "<failure/>" if outcome == "fail" else ""
+        report.write_text(
+            f'<testsuite><properties><property name="commit" value="{commit}"/></properties>'
+            f'<testcase classname="test_x" name="t">{body}</testcase></testsuite>'
+        )
+    # Writing needs neither both XML files nor a passing PR row, even with no KVM.
+    assert status.run_status(write=True, check=False, tier="all") == 0
+    text = output.read_text()
+    assert "old passing rows" not in text
+    assert "| Thing | **FAILING** |" in text
+    expected = (
+        "not run (no heavy results for this commit)"
+        if commit != "head"
+        else "**FAILING**"
+        if outcome == "fail"
+        else "passing"
+    )
+    assert f"| Heavy | {expected} |" in text
+    assert ("no heavy results for this commit" in capsys.readouterr().err) == (commit != "head")
+    assert status.run_status(write=False, check=True, tier="heavy") == (
+        0 if commit == "head" and outcome == "pass" else 1
+    )
+    # A subsequent missing PR report replaces its old failing row with not run.
+    (results_dir / "harness.xml").unlink()
+    assert status.run_status(write=True, check=False, tier="all") == 0
+    assert "| Thing | not run |" in output.read_text()
+
+
+@pytest.mark.parametrize(
+    "stamp",
+    [
+        "",
+        '<property name="commit" value="old"/>',
+        '<property name="commit" value="head"/><property name="commit" value="old"/>',
+    ],
+)
+def test_unstamped_or_conflicting_heavy_commits_are_not_evidence(results_dir, stamp):
+    (results_dir / "scenarios-heavy.xml").write_text(
+        f"<testsuite><properties>{stamp}</properties>"
+        '<testcase classname="test_x" name="t"/></testsuite>'
+    )
+    assert status.collect_results("heavy") == {}
+
+
+def test_every_heavy_suite_must_match_head(results_dir):
+    (results_dir / "scenarios-heavy.xml").write_text(
+        '<testsuites><testsuite><properties><property name="commit" value="head"/>'
+        '</properties><testcase classname="test_x" name="t"/></testsuite>'
+        '<testsuite><testcase classname="test_y" name="t"/></testsuite></testsuites>'
+    )
+    assert status.collect_results("heavy") == {}
+
+
+@pytest.mark.parametrize("prefix", ["ktest", "harness", "cargo", "audit", None])
+def test_heavy_features_reject_non_scenario_patterns(results_dir, prefix):
+    patterns = f'["scenario:test_x::t", "{prefix}:t"]' if prefix else "[]"
+    (results_dir.parent / "features/demo.toml").write_text(
+        f'[[feature]]\nname = "Heavy"\nmilestone = "M9"\ntier = "heavy"\ntests = {patterns}\n'
+    )
+    with pytest.raises(ValueError, match="heavy features may list only scenario:"):
+        status.load_features()
+    assert status.run_status(write=False, check=True, tier="heavy") == 1
+
+
+@pytest.mark.parametrize("key", ["teir", "test", "extra"])
+def test_unknown_feature_keys_are_rejected(results_dir, key):
+    path = results_dir.parent / "features/demo.toml"
+    path.write_text(path.read_text() + f'{key} = "heavy"\n')
+    with pytest.raises(ValueError, match=f"unknown feature keys: {key}"):
+        status.load_features()
+    assert status.run_status(write=False, check=True, tier="pr") == 1
+
+
+def test_all_gate_requires_both_reports_but_writing_does_not(results_dir, monkeypatch, capsys):
+    output = results_dir.parent / "STATUS.md"
     monkeypatch.setattr(status, "STATUS_MD", output)
     monkeypatch.setattr(status, "REPO_ROOT", results_dir.parent)
     (results_dir / "harness.xml").write_text(
         '<testsuite><testcase classname="test_x" name="t"/></testsuite>'
     )
-    assert status.run_status(write=True, check=False, tier="all") == 1
-    (results_dir / "scenarios.xml").write_text("<testsuite/>")
-    assert status.run_status(write=True, check=False, tier="all") == 1
-    assert status.run_status(write=False, check=True, tier="all") == 1
-    (results_dir / "scenarios-heavy.xml").write_text("<testsuite/>")
-    assert status.run_status(write=False, check=True, tier="all") == 0
+    for filename in (None, "scenarios.xml", "scenarios-heavy.xml"):
+        if filename:
+            (results_dir / filename).write_text("<testsuite/>")
+        assert status.run_status(write=True, check=False, tier="all") == 0
+        assert output.exists()
+        assert status.run_status(write=False, check=True, tier="all") == (
+            0 if filename == "scenarios-heavy.xml" else 1
+        )
+        error = capsys.readouterr().err
+        assert ("--tier all needs both result files" in error) == (
+            filename != "scenarios-heavy.xml"
+        )
+        assert "--write needs" not in error and "fresh" not in error
+
+
+def test_status_write_requires_all_tier_selection(results_dir, monkeypatch, capsys):
+    from lumen_harness.__main__ import main
+
+    output = results_dir.parent / "STATUS.md"
+    output.write_text("complete table\n")
+    monkeypatch.setattr(status, "STATUS_MD", output)
+    monkeypatch.setattr(status, "REPO_ROOT", results_dir.parent)
     for tier in ("pr", "heavy"):
         assert status.run_status(write=True, check=False, tier=tier) == 1
-    assert output.read_text() == "old passing rows\n"
-    assert status.run_status(write=True, check=False, tier="all") == 0
-    assert "old passing rows" not in output.read_text()
-    assert "| passing |" in output.read_text()
-    (results_dir / "harness.xml").unlink()
-    assert status.run_status(write=False, check=True, tier="all") == 1
-    assert status.run_status(write=True, check=False, tier="all") == 1
+        assert capsys.readouterr().err == "status: --write needs --tier all\n"
+        assert output.read_text() == "complete table\n"
+    # The pre-tier CLI remains valid: an unspecified write tier means all.
+    assert status.run_status(write=True, check=False) == 0
+    monkeypatch.setattr("sys.argv", ["lumen_harness", "status", "--write"])
+    assert main() == 0
+    assert "| Thing | not run |" in output.read_text()
