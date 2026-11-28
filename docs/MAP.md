@@ -629,16 +629,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   stream writes, `SO_SNDBUF` raises, listener `SHUT_RD`, and dual-head
   datagram send waits covering sender `SHUT_WR`/budget and receiver peer/queue
   changes), live endpoint names in `UnixConn::names` for late-bind `getpeername`,
-  `SO_PEERCRED`/`SO_SNDBUF`, `PeerClosed` mapped to `-EPIPE` without `SIGPIPE`
-  for seqpacket and `-ECONNREFUSED` (disconnecting the connected peer regardless
-  of lookup path) for datagrams, `EMSGSIZE`/pending-reset/`SEND_SHUTDOWN`
-  checks before datagram named lookup, a single `dispose(impl Disposable)`
-  boundary for C2 deferred disposal, and shared boot-sized
-  socket memory charging via `charge_net_mem`. Regression ktests exercise
-  blocked readers/writers/connect with lock-free assertions and state-change
-  wakes, unlocked drop disposal, credentials, error order, explicit dead-peer
-  disconnect, datagram send resets and live peer names, abstract
-  release with a live Arc and shared budget diagnostics).
+  `SO_PEERCRED`/`SO_SNDBUF` (reconciled atomically under Lock 0 + state lock
+  on `Connecting -> Connected`), `PeerClosed` mapped to `-EPIPE` without
+  `SIGPIPE` for seqpacket and `-ECONNREFUSED` (disconnecting the connected
+  peer regardless of lookup path) for datagrams, `EMSGSIZE`/pending-reset/
+  `SEND_SHUTDOWN`/sender-budget wait before datagram destination lookup
+  (re-resolving destination and sender address across every wait), a single
+  `dispose(impl Disposable)` boundary for C2 deferred disposal, and shared
+  boot-sized socket memory charging via `charge_net_mem`. Regression ktests
+  exercise blocked readers/writers/connect with lock-free assertions and
+  state-change wakes, budget-before-peer-lookup and wait-loop revalidation,
+  `SO_SNDBUF` changes during `Connecting`, unlocked drop disposal,
+  credentials, error order, explicit dead-peer disconnect, datagram send
+  resets and live peer names, abstract release with a live Arc and shared
+  budget diagnostics).
 - `crates/lumen-demo`: fixed-point Mandelbrot, dealing image rows to CPUs
   in bands, and Game of Life with its patterns (host-tested; the `life`
   command's and the Life app's, a path dependency of `apps/`, #202).

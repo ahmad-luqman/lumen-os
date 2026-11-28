@@ -1542,7 +1542,7 @@ impl UnixSocket {
         target_name: &UnixName,
         nonblock: bool,
     ) -> Result<(), u32> {
-        let (client_name, client_sndbuf, sndtimeo) = {
+        let sndtimeo = {
             let mut st = state.lock();
             match st.phase {
                 ConnPhase::Idle => st.phase = ConnPhase::Connecting,
@@ -1550,37 +1550,49 @@ impl UnixSocket {
                 ConnPhase::Connected { .. } => return Err(errno::EISCONN),
                 _ => return Err(errno::EINVAL),
             }
-            (st.common.bind.name(), st.common.sndbuf, st.common.sndtimeo)
+            st.common.sndtimeo
         };
+        let deadline = timeout_to_deadline(sndtimeo);
         let result = (|| {
-            let target = lookup_unix_target(target_name, P::UNIX_TYPE)?;
-            let Some(target_state) = P::conn_state(&target.transport) else {
-                return Err(errno::EPROTOTYPE);
-            };
-            let (listener, listener_sndbuf) = {
-                let st = target_state.lock();
-                match &st.phase {
-                    ConnPhase::Listening(l) => (l.clone(), st.common.sndbuf),
-                    _ => return Err(errno::ECONNREFUSED),
-                }
-            };
-            let charged = P::try_new(client_sndbuf, listener_sndbuf)?;
-            let conn = Arc::new(UnixConn {
-                pair: SleepMutex::new(charged),
-                polls: [self.poll.clone(), KernelPollHead::new()],
-                peer_creds: [listener.cred, current_ucred()],
-                names: [SpinLock::new(client_name), SpinLock::new(listener.local_name)],
-            });
-            let deadline = timeout_to_deadline(sndtimeo);
-            let mut pending = conn.clone();
+            // Linux v6.12 net/unix/af_unix.c:1581,1614 restarts `unix_find_other`
+            // after `unix_wait_for_peer`, never carrying a stale listener across a wait.
+            let mut pending: Option<Arc<UnixConn<P>>> = None;
+            let mut pending_target_id: u64 = 0;
             loop {
+                let target = lookup_unix_target(target_name, P::UNIX_TYPE)?;
+                let Some(target_state) = P::conn_state(&target.transport) else {
+                    return Err(errno::EPROTOTYPE);
+                };
+                let (listener, listener_sndbuf) = {
+                    let st = target_state.lock();
+                    match &st.phase {
+                        ConnPhase::Listening(l) => (l.clone(), st.common.sndbuf),
+                        _ => return Err(errno::ECONNREFUSED),
+                    }
+                };
+                let conn = match pending.take() {
+                    Some(c) if pending_target_id == target.id => c,
+                    _ => {
+                        let (cur_client_name, cur_client_sndbuf) = {
+                            let st = state.lock();
+                            (st.common.bind.name(), st.common.sndbuf)
+                        };
+                        let charged = P::try_new(cur_client_sndbuf, listener_sndbuf)?;
+                        Arc::new(UnixConn {
+                            pair: SleepMutex::new(charged),
+                            polls: [self.poll.clone(), KernelPollHead::new()],
+                            peer_creds: [listener.cred, current_ucred()],
+                            names: [SpinLock::new(cur_client_name), SpinLock::new(listener.local_name)],
+                        })
+                    }
+                };
                 let outcome = {
                     let mut g = listener.inner.lock();
                     // af_unix.c:1603-1607: a receive-shut listener refuses.
                     if target_state.lock().pending_shutdown.rd {
                         return Err(errno::ECONNREFUSED);
                     }
-                    g.listener.connect(pending)
+                    g.listener.connect(conn.clone())
                 };
                 match outcome {
                     ConnectOutcome::Queued => {
@@ -1589,7 +1601,8 @@ impl UnixSocket {
                     }
                     ConnectOutcome::Refused(_) => return Err(errno::ECONNREFUSED),
                     ConnectOutcome::WouldBlock(returned) => {
-                        pending = returned;
+                        pending = Some(returned);
+                        pending_target_id = target.id;
                         if nonblock {
                             return Err(errno::EAGAIN);
                         }
@@ -1604,32 +1617,48 @@ impl UnixSocket {
                 }
             }
         })();
-        let mut st = state.lock();
         match result {
-            Ok(conn) if matches!(st.phase, ConnPhase::Connecting) => {
-                let pending = st.pending_shutdown.how();
-                let bound_name = st.common.bind.name();
-                st.phase = ConnPhase::Connected { conn: conn.clone(), end: End::A };
-                drop(st);
-                // Publish any bind that completed while Connecting, outside `st`.
-                if bound_name != UnixName::Unnamed {
-                    conn.set_name_for(End::A, bound_name);
-                }
-                // Apply any shutdown recorded before or during Connecting outside `st`
-                // (Lock 0 precedes level-10c; Linux v6.12 af_unix.c:3024-3074).
-                if let Some(how) = pending {
-                    conn.pair.lock().shutdown(End::A, how);
-                    conn.poll_for(End::B).notify(PEER_HUP);
-                }
-                self.poll.notify(if pending.is_some() { PEER_HUP } else { PollMask::OUT | PollMask::WRNORM });
-                Ok(())
-            }
             Ok(conn) => {
-                drop(st);
-                conn.release(End::A, false);
-                Err(errno::EINVAL)
+                // Lock order: Lock 0 (`conn.pair`) before level-10c (`state`),
+                // matching `set_pair_sndbuf`. Holding `conn.pair` across the
+                // Connecting -> Connected publish atomically reconciles any
+                // SO_SNDBUF or shutdown change made while Connecting so a
+                // concurrent setsockopt/shutdown cannot race with stale values.
+                let mut pair = conn.pair.lock();
+                let mut st = state.lock();
+                if matches!(st.phase, ConnPhase::Connecting) {
+                    let pending = st.pending_shutdown.how();
+                    let bound_name = st.common.bind.name();
+                    let current_sndbuf = st.common.sndbuf;
+                    if pair.sndbuf(End::A) != current_sndbuf {
+                        // `buffer_size` clamps `common.sndbuf >= MIN_SNDBUF`, so
+                        // `set_sndbuf` cannot fail here.
+                        let _ = pair.set_sndbuf(End::A, current_sndbuf);
+                    }
+                    if let Some(how) = pending {
+                        pair.shutdown(End::A, how);
+                    }
+                    st.phase = ConnPhase::Connected { conn: conn.clone(), end: End::A };
+                    drop(st);
+                    drop(pair);
+                    // Publish any bind that completed while Connecting, outside locks.
+                    if bound_name != UnixName::Unnamed {
+                        conn.set_name_for(End::A, bound_name);
+                    }
+                    if pending.is_some() {
+                        conn.poll_for(End::B).notify(PEER_HUP);
+                    }
+                    self.poll.notify(if pending.is_some() { PEER_HUP } else { PollMask::OUT | PollMask::WRNORM });
+                    Ok(())
+                } else {
+                    drop(st);
+                    drop(pair);
+                    conn.release(End::A, false);
+                    Err(errno::EINVAL)
+                }
             }
             Err(error) => {
+                let mut st = state.lock();
                 if matches!(st.phase, ConnPhase::Connecting) {
                     st.phase = ConnPhase::Idle;
                 }
@@ -1789,17 +1818,24 @@ impl UnixSocket {
     }
 
     fn set_pair_sndbuf<P: ConnPair>(&self, state: &SpinLock<ConnState<P>>, size: usize) -> Result<bool, u32> {
-        if let Some((conn, end)) = Self::phase_of(state).connected() {
-            let mut pair = conn.pair.lock();
-            let wake = pair.set_sndbuf(end, size)?;
-            // Publish the option only after the transport accepted it. Lock 0
-            // precedes the level-10c options lock; neither guard crosses notify.
-            state.lock().common.sndbuf = size;
-            Ok(wake)
-        } else {
-            state.lock().common.sndbuf = size;
-            Ok(false)
-        }
+        let connected = {
+            let mut st = state.lock();
+            if let ConnPhase::Connected { conn, end } = &st.phase {
+                Some((conn.clone(), *end))
+            } else {
+                // Atomically update before `connect_pair` can read `common.sndbuf`
+                // under `state.lock()` during `Connecting -> Connected`.
+                st.common.sndbuf = size;
+                return Ok(false);
+            }
+        };
+        let (conn, end) = connected.expect("connected branch returned early");
+        let mut pair = conn.pair.lock();
+        let wake = pair.set_sndbuf(end, size)?;
+        // Publish the option only after the transport accepted it. Lock 0
+        // precedes the level-10c options lock; neither guard crosses notify.
+        state.lock().common.sndbuf = size;
+        Ok(wake)
     }
 
     fn pair_error<P: ConnPair>(state: &SpinLock<ConnState<P>>) -> bool {
@@ -2170,6 +2206,11 @@ impl UnixSocket {
             let deadline = timeout_to_deadline(sndtimeo);
             let waiter = HeadPollable(self.poll.clone());
             loop {
+                // Linux v6.12 net/core/sock.c:2790 (`sock_alloc_send_pskb`)
+                // consumes a reset that arrived while waiting for send budget.
+                if conn.pair.lock().pair.take_error(end) {
+                    return Err(errno::ECONNRESET);
+                }
                 let outcome = conn.pair.lock().pair.send(end, dgram.take().expect("dgram present"));
                 match outcome {
                     DgramSendOutcome::Sent(n) => {
@@ -2273,38 +2314,43 @@ impl UnixSocket {
             Some(_) => return Err(errno::EINVAL),
             None => None,
         };
-
-        // Linux v6.12 net/unix/af_unix.c:2015 checks size, then sock_alloc_send_pskb
-        // (af_unix.c:2021 -> net/core/sock.c) consumes sock_error(sk) and checks
-        // SEND_SHUTDOWN before unix_find_other (af_unix.c:2047): an oversize or
-        // post-reset/post-SHUT_WR sendto to a missing path gives EMSGSIZE/ECONNRESET/EPIPE.
         let len = io.iov.total_len();
-        if len > ep.budget.lock().max_msg_len() {
-            return Err(errno::EMSGSIZE);
-        }
-        if ep.queue.lock().queue.take_error() {
-            return Err(errno::ECONNRESET);
-        }
-        if ep.queue.lock().queue.send_shutdown() {
-            return Err(errno::EPIPE);
+        let deadline = timeout_to_deadline(state.lock().common.sndtimeo);
+        let self_waiter = HeadPollable(self.poll.clone());
+
+        // Stage 1: Linux v6.12 net/unix/af_unix.c:2015-2026 checks `EMSGSIZE`,
+        // then `sock_alloc_send_pskb` (`net/core/sock.c:2777-2818`) consumes
+        // `sock_error(sk)`, checks `SEND_SHUTDOWN`, and waits for sender budget
+        // admission BEFORE resolving `other` (`unix_peer_get` / `unix_find_other`,
+        // af_unix.c:2047) or copying the payload (`memcpy_from_msg`, af_unix.c:2036).
+        loop {
+            if len > ep.budget.lock().max_msg_len() {
+                return Err(errno::EMSGSIZE);
+            }
+            if ep.queue.lock().queue.take_error() {
+                return Err(errno::ECONNRESET);
+            }
+            if ep.queue.lock().queue.send_shutdown() {
+                return Err(errno::EPIPE);
+            }
+            if ep.budget.lock().can_admit() {
+                break;
+            }
+            if io.nonblock {
+                return Err(errno::EAGAIN);
+            }
+            block_on(&self_waiter, deadline, || {
+                // End level-10c guard before taking Lock 0.
+                let can_admit = ep.budget.lock().can_admit();
+                let (shutdown, err) = {
+                    let q = ep.queue.lock();
+                    (q.queue.send_shutdown(), q.queue.err())
+                };
+                can_admit || shutdown || err
+            })?;
         }
 
-        let (sender_name, sndtimeo, connected_peer) = {
-            let st = state.lock();
-            (st.common.bind.bound().map(|b| b.unix_name()), st.common.sndtimeo, st.dgram.peer.peer().cloned())
-        };
-
-        let target = match dest_name {
-            Some(name) => lookup_unix_target(&name, UnixType::Dgram)?,
-            None => match connected_peer {
-                Some(p) => p.sock,
-                None => return Err(errno::ENOTCONN),
-            },
-        };
-        let UnixTransport::Dgram { ep: target_ep, .. } = &target.transport else {
-            return Err(errno::EPROTOTYPE);
-        };
-
+        // Stage 2: allocate payload and copy from user after budget admission.
         let payload_charge = charge_net_mem(len)?;
         let mut payload = DgramPayload::try_with_capacity(len).map_err(|_| errno::ENOMEM)?;
         if len > 0 {
@@ -2318,14 +2364,63 @@ impl UnixSocket {
         let anc = io.creds.map(|c| Ancillary::from_cred(to_unix_cred(c)));
         let sender_handle =
             DgramSender { budget: Arc::clone(&ep.budget), poll: self.poll.clone(), _payload_charge: payload_charge };
-        let mut dgram = Some(Datagram::new(payload, sender_name, sender_handle, cred, anc));
+        let mut dgram = Some(Datagram::new(payload, None, sender_handle, cred, anc));
 
+        // Stage 3 (`restart:`, af_unix.c:2046): resolve destination and bound
+        // sender address fresh on every attempt, never carrying a stale target
+        // across any wait.
         let res = (|| {
-            let deadline = timeout_to_deadline(sndtimeo);
+            let mut prev_named_target: Option<Arc<UnixSocket>> = None;
             loop {
+                if ep.queue.lock().queue.take_error() {
+                    return Err(errno::ECONNRESET);
+                }
                 if ep.queue.lock().queue.send_shutdown() {
                     return Err(errno::EPIPE);
                 }
+                let (sender_name, connected_peer) = {
+                    let st = state.lock();
+                    (st.common.bind.bound().map(|b| b.unix_name()), st.dgram.peer.peer().cloned())
+                };
+                if let Some(d) = dgram.as_mut() {
+                    d.addr = sender_name;
+                }
+                let target = match dest_name {
+                    Some(name) => match lookup_unix_target(&name, UnixType::Dgram) {
+                        Ok(t) => t,
+                        Err(e) => {
+                            // If a named target we waited on closed without being
+                            // rebound, still honor `unix_peer(sk) == other`
+                            // disconnect (af_unix.c:2116-2142).
+                            if let Some(prev) = prev_named_target.take()
+                                && let UnixTransport::Dgram { ep: prev_ep, .. } = &prev.transport
+                                && prev_ep.queue.lock().queue.is_closed()
+                            {
+                                let detached = {
+                                    let mut st = state.lock();
+                                    if st.dgram.peer.peer().is_some_and(|p| p.id == prev.id) {
+                                        st.dgram.peer.disconnect()
+                                    } else {
+                                        None
+                                    }
+                                };
+                                if let Some(old) = detached {
+                                    self.dgram_disconnected(ep, &old.sock);
+                                }
+                                return Err(errno::ECONNREFUSED);
+                            }
+                            return Err(e);
+                        }
+                    },
+                    None => match connected_peer {
+                        Some(p) => p.sock,
+                        None => return Err(errno::ENOTCONN),
+                    },
+                };
+                let UnixTransport::Dgram { ep: target_ep, .. } = &target.transport else {
+                    return Err(errno::EPROTOTYPE);
+                };
+
                 // Lock order: target's Lock 0 queue -> target's level-10c peer check
                 // (released) -> sender's level-10c SendBudget. Rechecking under Lock 0
                 // keeps unix_may_send (af_unix.c:2070-2072) synchronized with admission.
@@ -2382,21 +2477,49 @@ impl UnixSocket {
                         if io.nonblock {
                             return Err(errno::EAGAIN);
                         }
-                        // Subscribe to both sender (budget/SHUT_WR/SO_SNDBUF) and target
-                        // (queue space/SHUT_RD/close/peer change) so no state change is lost.
-                        let waiter = DualHeadPollable::new(&self.poll, &target_ep.write_waiter.0);
-                        block_on(&waiter, deadline, || {
-                            // End each level-10c guard before taking Lock 0.
-                            if ep.queue.lock().queue.send_shutdown() {
-                                return true;
-                            }
-                            let (allowed, mutual) = target.dgram_may_accept_from(self.id);
-                            if !allowed {
-                                return true;
-                            }
-                            let can_admit = ep.budget.lock().can_admit();
-                            can_admit && target_ep.queue.lock().queue.accepts(mutual)
-                        })?;
+                        if dest_name.is_some() {
+                            prev_named_target = Some(target.clone());
+                        }
+                        // If a concurrent sender filled our budget after Stage 1,
+                        // wait on our own budget; otherwise wait on both sender
+                        // (SHUT_WR/reset/reconnect/disconnect/budget) and target
+                        // (queue space/SHUT_RD/close/peer change), then restart
+                        // and re-resolve the destination at the top of the loop.
+                        let budget_blocked = !ep.budget.lock().can_admit();
+                        if budget_blocked {
+                            block_on(&self_waiter, deadline, || {
+                                let can_admit = ep.budget.lock().can_admit();
+                                let (shutdown, err) = {
+                                    let q = ep.queue.lock();
+                                    (q.queue.send_shutdown(), q.queue.err())
+                                };
+                                can_admit || shutdown || err
+                            })?;
+                        } else {
+                            let waiter = DualHeadPollable::new(&self.poll, &target_ep.write_waiter.0);
+                            block_on(&waiter, deadline, || {
+                                // End each level-10c guard before taking Lock 0.
+                                let (shutdown, err) = {
+                                    let q = ep.queue.lock();
+                                    (q.queue.send_shutdown(), q.queue.err())
+                                };
+                                if shutdown || err {
+                                    return true;
+                                }
+                                // For unnamed sends, wake immediately if reconnected or disconnected.
+                                if dest_name.is_none()
+                                    && state.lock().dgram.peer.peer().map(|p| p.id) != Some(target.id)
+                                {
+                                    return true;
+                                }
+                                let (allowed, mutual) = target.dgram_may_accept_from(self.id);
+                                if !allowed {
+                                    return true;
+                                }
+                                let can_admit = ep.budget.lock().can_admit();
+                                can_admit && target_ep.queue.lock().queue.accepts(mutual)
+                            })?;
+                        }
                     }
                 }
             }
@@ -2842,6 +2965,21 @@ crate::ktest!(
 crate::ktest!(
     fn dgram_reset_on_send_and_live_peer_names() {
         ktests::dgram_reset_on_send_and_live_peer_names()
+    }
+);
+crate::ktest!(
+    fn dgram_send_waits_for_budget_before_resolving_peer() {
+        ktests::dgram_send_waits_for_budget_before_resolving_peer()
+    }
+);
+crate::ktest!(
+    fn sndbuf_set_while_connecting_applies_to_the_pair() {
+        ktests::sndbuf_set_while_connecting_applies_to_the_pair()
+    }
+);
+crate::ktest!(
+    fn wait_loop_rechecks_peer_bind_and_seqpacket_reset() {
+        ktests::wait_loop_rechecks_peer_bind_and_seqpacket_reset()
     }
 );
 
@@ -3927,6 +4065,222 @@ mod ktests {
                 cli1.release();
                 cli2.release();
                 srv.release();
+            }
+            Ok(())
+        })?
+    }
+
+    pub(super) fn dgram_send_waits_for_budget_before_resolving_peer() -> crate::ktest::TestResult {
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let sender = UnixSocket::new_unbound(SockKind::Dgram).map_err(|_| "sender")?;
+            let r1 = UnixSocket::new_unbound(SockKind::Dgram).map_err(|_| "r1")?;
+            let r2 = UnixSocket::new_unbound(SockKind::Dgram).map_err(|_| "r2")?;
+            let r1_addr = SockAddr::Unix(UnixName::abstract_name(b"ktest-dg-reconn-r1").unwrap());
+            let r2_addr = SockAddr::Unix(UnixName::abstract_name(b"ktest-dg-reconn-r2").unwrap());
+            r1.bind(&r1_addr).map_err(|_| "bind r1")?;
+            r2.bind(&r2_addr).map_err(|_| "bind r2")?;
+            sender.connect(&r1_addr, true).map_err(|_| "connect r1")?;
+            sender.set_opt(SockOpt::SndBuf, &OptVal::Int(2304)).map_err(|_| "sndbuf 4608")?;
+
+            // Exhaust sender's SendBudget with two datagrams queued at r1.
+            kassert_eq!(test_send(&*sender, base, 2300, true), Ok(2300));
+            kassert_eq!(test_send(&*sender, base, 2300, true), Ok(2300));
+            kassert_eq!(test_send(&*sender, base, 6, true), Err(errno::EAGAIN));
+
+            // Block an unnamed send on sender's budget, then reconnect sender -> r2 during the wait.
+            copy_to_user(base + 4096, b"to-new").map_err(|_| "copy payload")?;
+            let sending = sender.clone();
+            let writer = process::spawn_test_thread(move |_| test_send(&*sending, base + 4096, 6, false))?;
+            kassert!(writer.settle());
+            kassert!(sender.lock_free());
+            kassert!(r1.lock_free());
+
+            sender.connect(&r2_addr, true).map_err(|_| "reconnect r2")?;
+            // Still blocked on budget until r1 drains one datagram.
+            kassert!(writer.settle());
+            kassert_eq!(test_recv(&*r1, base + 8192, 2300), Ok(2300));
+            kassert!(!writer.settle());
+            kassert_eq!(writer.join()?, Ok(6));
+
+            // r1 holds only the second 2300-byte datagram, not "to-new".
+            kassert_eq!(test_recv(&*r1, base + 8192, 2300), Ok(2300));
+            kassert_eq!(test_recv(&*r1, base + 8192, 64), Err(errno::EAGAIN));
+
+            // r2 received "to-new".
+            kassert_eq!(test_recv(&*r2, base + 8192, 64), Ok(6));
+            let mut got = [0u8; 6];
+            copy_from_user(&mut got, base + 8192).map_err(|_| "read r2")?;
+            kassert_eq!(&got, b"to-new");
+
+            sender.release();
+            r1.release();
+            r2.release();
+            Ok(())
+        })?
+    }
+
+    pub(super) fn sndbuf_set_while_connecting_applies_to_the_pair() -> crate::ktest::TestResult {
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            for (kind, tag) in [
+                (SockKind::Stream, b"ktest-conn-sndbuf-s".as_slice()),
+                (SockKind::Seqpacket, b"ktest-conn-sndbuf-q".as_slice()),
+            ] {
+                for raise in [false, true] {
+                    let srv = UnixSocket::new_unbound(kind).map_err(|_| "srv")?;
+                    let addr = SockAddr::Unix(UnixName::abstract_name(tag).unwrap());
+                    srv.bind(&addr).map_err(|_| "bind")?;
+                    srv.listen(0).map_err(|_| "listen")?;
+                    let first = UnixSocket::new_unbound(kind).map_err(|_| "first")?;
+                    first.connect(&addr, true).map_err(|_| "fill backlog")?;
+
+                    let cli = UnixSocket::new_unbound(kind).map_err(|_| "cli")?;
+                    if raise {
+                        cli.set_opt(SockOpt::SndBuf, &OptVal::Int(2304)).map_err(|_| "init sndbuf 4608")?;
+                    }
+                    let connecting = cli.clone();
+                    let thread = process::spawn_test_thread(move |_| connecting.connect(&addr, false))?;
+                    kassert!(thread.settle());
+                    kassert!(srv.lock_free());
+
+                    // Change SO_SNDBUF while cli is blocked in ConnPhase::Connecting.
+                    let (req, expected_doubled) = if raise { (8192, 16_384) } else { (2304, 4_608) };
+                    cli.set_opt(SockOpt::SndBuf, &OptVal::Int(req)).map_err(|_| "set sndbuf connecting")?;
+
+                    let (a1, _) = srv.accept(true).map_err(|_| "accept first")?;
+                    kassert!(!thread.settle());
+                    kassert_eq!(thread.join()?, Ok(()));
+                    let (a2, _) = srv.accept(true).map_err(|_| "accept cli")?;
+
+                    kassert_eq!(cli.get_opt(SockOpt::SndBuf), Ok(OptVal::Int(expected_doubled)));
+                    match (kind, raise) {
+                        (SockKind::Stream, false) => {
+                            // Lowered to 4608: max single write is 4544 (4608 - 64).
+                            kassert_eq!(test_send(&*cli, base, 5000, true), Ok(4544));
+                            kassert_eq!(test_send(&*cli, base, 1, true), Err(errno::EAGAIN));
+                        }
+                        (SockKind::Stream, true) => {
+                            // Raised from 4608 to 16384: 10000 bytes fit in one write.
+                            kassert_eq!(test_send(&*cli, base, 10_000, true), Ok(10_000));
+                        }
+                        (SockKind::Seqpacket, false) => {
+                            // Lowered to 4608: 4577 > 4608 - 32 -> EMSGSIZE; 4576 succeeds.
+                            kassert_eq!(test_send(&*cli, base, 4577, true), Err(errno::EMSGSIZE));
+                            kassert_eq!(test_send(&*cli, base, 4576, true), Ok(4576));
+                        }
+                        (SockKind::Seqpacket, true) => {
+                            // Raised from 4608 to 16384: 10000-byte record is admitted.
+                            kassert_eq!(test_send(&*cli, base, 10_000, true), Ok(10_000));
+                        }
+                        _ => unreachable!(),
+                    }
+
+                    a1.release();
+                    a2.release();
+                    first.release();
+                    cli.release();
+                    srv.release();
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    pub(super) fn wait_loop_rechecks_peer_bind_and_seqpacket_reset() -> crate::ktest::TestResult {
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+
+            // 1. Unnamed datagram send blocked on receiver's full queue wakes
+            //    immediately on reconnect -> new peer, or disconnect -> ENOTCONN.
+            for disconnect in [false, true] {
+                let sender = UnixSocket::new_unbound(SockKind::Dgram).map_err(|_| "sender")?;
+                let r1 = UnixSocket::new_unbound(SockKind::Dgram).map_err(|_| "r1")?;
+                let r2 = UnixSocket::new_unbound(SockKind::Dgram).map_err(|_| "r2")?;
+                let r1_addr = SockAddr::Unix(UnixName::abstract_name(b"ktest-qwait-r1").unwrap());
+                let r2_addr = SockAddr::Unix(UnixName::abstract_name(b"ktest-qwait-r2").unwrap());
+                r1.bind(&r1_addr).map_err(|_| "bind r1")?;
+                r2.bind(&r2_addr).map_err(|_| "bind r2")?;
+                sender.connect(&r1_addr, true).map_err(|_| "connect r1")?;
+                for _ in 0..=DEFAULT_MAX_DGRAM_QLEN {
+                    kassert_eq!(test_send(&*sender, base, 1, true), Ok(1));
+                }
+                copy_to_user(base + 4096, b"swap").map_err(|_| "payload")?;
+                let sending = sender.clone();
+                let writer = process::spawn_test_thread(move |_| test_send(&*sending, base + 4096, 4, false))?;
+                kassert!(writer.settle());
+                kassert!(r1.lock_free());
+                if disconnect {
+                    sender.disconnect().map_err(|_| "disconnect")?;
+                    kassert!(!writer.settle());
+                    kassert_eq!(writer.join()?, Err(errno::ENOTCONN));
+                } else {
+                    sender.connect(&r2_addr, true).map_err(|_| "reconnect r2")?;
+                    kassert!(!writer.settle());
+                    kassert_eq!(writer.join()?, Ok(4));
+                    kassert_eq!(test_recv(&*r2, base + 8192, 16), Ok(4));
+                    let mut got = [0u8; 4];
+                    copy_from_user(&mut got, base + 8192).map_err(|_| "read r2")?;
+                    kassert_eq!(&got, b"swap");
+                }
+                sender.release();
+                r1.release();
+                r2.release();
+            }
+
+            // 2. Unbound datagram sender bound during its budget wait stamps
+            //    the new bound address onto the delivered datagram.
+            {
+                let sender = UnixSocket::new_unbound(SockKind::Dgram).map_err(|_| "sender")?;
+                let receiver = UnixSocket::new_unbound(SockKind::Dgram).map_err(|_| "receiver")?;
+                let r_addr = SockAddr::Unix(UnixName::abstract_name(b"ktest-bind-wait-r").unwrap());
+                let s_addr = SockAddr::Unix(UnixName::abstract_name(b"ktest-bind-wait-s").unwrap());
+                receiver.bind(&r_addr).map_err(|_| "bind r")?;
+                sender.set_opt(SockOpt::SndBuf, &OptVal::Int(2304)).map_err(|_| "sndbuf")?;
+                kassert_eq!(test_send_to(&*sender, base, 2300, Some(r_addr), true), Ok(2300));
+                kassert_eq!(test_send_to(&*sender, base, 2300, Some(r_addr), true), Ok(2300));
+                let sending = sender.clone();
+                let writer =
+                    process::spawn_test_thread(move |_| test_send_to(&*sending, base + 4096, 5, Some(r_addr), false))?;
+                kassert!(writer.settle());
+                kassert!(sender.lock_free());
+                sender.bind(&s_addr).map_err(|_| "bind during budget wait")?;
+                kassert_eq!(test_recv(&*receiver, base + 8192, 2300), Ok(2300));
+                kassert!(!writer.settle());
+                kassert_eq!(writer.join()?, Ok(5));
+                kassert_eq!(test_recv(&*receiver, base + 8192, 2300), Ok(2300));
+                let done = receiver
+                    .recv(&mut RecvIo {
+                        iov: crate::net::sock::UserIovec::new(&[crate::net::sock::UserSpan {
+                            base: base + 8192,
+                            len: 16,
+                        }]),
+                        flags: 0,
+                        nonblock: true,
+                    })
+                    .map_err(|_| "recv bound")?;
+                kassert_eq!(done.bytes, 5);
+                kassert_eq!(done.from, Some(s_addr));
+                sender.release();
+                receiver.release();
+            }
+
+            // 3. Blocked send_seqpacket consumes ECONNRESET when peer closes with unread data.
+            {
+                let (a, b) = UnixSocket::new_pair(SockKind::Seqpacket).map_err(|_| "seq pair")?;
+                a.set_opt(SockOpt::SndBuf, &OptVal::Int(2304)).map_err(|_| "sndbuf")?;
+                kassert_eq!(test_send(&*a, base, 2300, true), Ok(2300));
+                kassert_eq!(test_send(&*a, base, 2300, true), Ok(2300));
+                let sending = a.clone();
+                let writer = process::spawn_test_thread(move |_| test_send(&*sending, base, 1, false))?;
+                kassert!(writer.settle());
+                kassert!(a.lock_free());
+                b.release();
+                kassert!(!writer.settle());
+                kassert_eq!(writer.join()?, Err(errno::ECONNRESET));
+                kassert_eq!(a.get_opt(SockOpt::Error), Ok(OptVal::Int(0)));
+                kassert_eq!(test_send(&*a, base, 1, true), Err(errno::EPIPE));
+                a.release();
             }
             Ok(())
         })?
