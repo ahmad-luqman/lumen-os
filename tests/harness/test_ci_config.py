@@ -301,3 +301,144 @@ def test_gvisor_reference_workflow_is_pinned():
     assert "continue-on-error" not in workflow
     assert "if: ${{ !cancelled() && steps.build.outcome == 'success' }}" in gate
     assert "if: always()" in upload
+
+
+def test_heavy_workflow_is_pinned_and_kvm_only():
+    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
+    ci = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    assert not _action_pin_problems(workflow, ci)
+    assert "runs-on: ubuntu-24.04" in workflow
+    assert "contents: read" in workflow
+    assert "workflow_dispatch:" in workflow and "schedule:" in workflow
+    assert "pull_request:" in workflow
+    paths = re.findall(r"^      - '([^']+)'$", workflow, re.MULTILINE)
+    assert set(paths) == {
+        ".github/workflows/heavy.yml",
+        "tests/scenarios/test_conformance.py",
+    }
+    # Keep new heavy scenarios reachable by the workflow's PR filter.
+    for path in (REPO_ROOT / "tests/scenarios").glob("test_*.py"):
+        if "pytest.mark.heavy" in path.read_text():
+            assert path.relative_to(REPO_ROOT).as_posix() in paths
+    assert "LUMEN_ACCEL: kvm" in workflow
+    assert "SCENARIO_JOBS: '1'" in workflow
+    assert "tcg" not in workflow.lower()
+    assert "continue-on-error" not in workflow
+    assert re.findall(r"^(\s*)timeout-minutes:", workflow, re.MULTILINE) == ["    "]
+    steps = re.split(r"\n(?=      - )", workflow)
+    [kvm] = [s for s in steps if "name: Enable and require KVM" in s]
+    [scenarios] = [s for s in steps if "run: make test-heavy" in s]
+    [gate] = [s for s in steps if "status --check --tier heavy" in s]
+    [upload] = [s for s in steps if "actions/upload-artifact" in s]
+    assert steps.index(kvm) < steps.index(scenarios) < steps.index(gate) < steps.index(upload)
+    assert "udevadm trigger --name-match=kvm" in kvm
+    assert "test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm" in kvm
+    assert "exit 1" in kvm
+    assert "id: scenarios" in scenarios
+    assert "if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}" in gate
+    assert "if: always()" in upload
+    assert "build/test-results/scenarios-heavy.xml" in upload
+
+
+def test_heavy_target_preserves_pr_evidence_and_propagates_errors(tmp_path):
+    makefile = (REPO_ROOT / "Makefile").read_text()
+    heavy = makefile[makefile.index(".PHONY: test-heavy\n") :]
+    results = tmp_path / "build/test-results"
+    results.mkdir(parents=True)
+    for name in ("scenarios.xml", "ktest.tap"):
+        (results / name).write_text("PR evidence")
+    stub = tmp_path / "uv"
+    stub.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$LUMEN_ACCEL" "$@" > uv.args\n'
+        'printf "<testsuite/>" > build/test-results/scenarios-heavy.xml\n'
+        'exit "$PYTEST_EXIT"\n'
+    )
+    stub.chmod(0o755)
+    builder = tmp_path / "build-stub"
+    builder.write_text('#!/bin/sh\ntouch build-called\nexit "$BUILD_EXIT"\n')
+    builder.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k not in _INHERITED}
+    env.update(PATH=f"{tmp_path}:{env['PATH']}", LUMEN_ACCEL="tcg", BUILD_EXIT="0")
+    for device, build_exit, pytest_exit, ok in (
+        (str(tmp_path / "missing-kvm"), "0", "0", False),
+        ("/dev/null", "1", "0", False),
+        *(("/dev/null", "0", str(rc), rc in (0, 5)) for rc in range(6)),
+    ):
+        # /dev/null models an accessible character device; no QEMU is launched.
+        (tmp_path / "Makefile").write_text(
+            "SHELL := bash\nRESULTS := build/test-results\nMAKE := ./build-stub\n"
+            + heavy.replace("/dev/kvm", device)
+        )
+        (results / "scenarios-heavy.xml").write_text("stale heavy pass")
+        (tmp_path / "uv.args").unlink(missing_ok=True)
+        (tmp_path / "build-called").unlink(missing_ok=True)
+        run = subprocess.run(
+            ["make", "test-heavy", "SCENARIO_JOBS=8"],
+            cwd=tmp_path,
+            env={**env, "PYTEST_EXIT": pytest_exit, "BUILD_EXIT": build_exit},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert (run.returncode == 0) == ok, run.stdout + run.stderr
+        for name in ("scenarios.xml", "ktest.tap"):
+            assert (results / name).read_text() == "PR evidence"
+        if device != "/dev/null" or build_exit != "0":
+            assert not (results / "scenarios-heavy.xml").exists()
+            assert not (tmp_path / "uv.args").exists()
+            if device != "/dev/null":
+                assert "requires readable/writable" in run.stderr
+                assert not (tmp_path / "build-called").exists()
+        else:
+            assert (tmp_path / "uv.args").read_text().splitlines() == [
+                "kvm",
+                "run",
+                "--frozen",
+                "pytest",
+                "tests/scenarios",
+                "-m",
+                "heavy",
+                "-v",
+                "-n",
+                "1",
+                "--junitxml=build/test-results/scenarios-heavy.xml",
+            ]
+            assert (results / "scenarios-heavy.xml").read_text() == "<testsuite/>"
+
+
+def test_scenario_markers_select_disjoint_tiers_and_allow_empty_heavy(tmp_path):
+    import shlex
+
+    # Execute the production target's actual pytest arguments against tiny scenarios.
+    pr_args = shlex.split(scenario_command("SCENARIO_JOBS=0"))
+    makefile = (REPO_ROOT / "Makefile").read_text()
+    heavy_line = next(
+        line for line in makefile.splitlines() if "pytest tests/scenarios -m heavy" in line
+    )
+    heavy_args = shlex.split(heavy_line.split(" || rc=", 1)[0])
+    scenarios = tmp_path / "tests/scenarios"
+    scenarios.mkdir(parents=True)
+    (scenarios / "test_pr.py").write_text("def test_pr():\n    pass\n")
+    (scenarios / "test_heavy.py").write_text(
+        "import pytest\n@pytest.mark.heavy\ndef test_heavy():\n    pass\n"
+    )
+    config_args = ("-c", str(REPO_ROOT / "pyproject.toml"), "-o", f"cache_dir={tmp_path / 'cache'}")
+    for args, selected in ((pr_args, "test_pr"), (heavy_args, "test_heavy")):
+        args = args[args.index("pytest") + 1 :]
+        args = [
+            a.replace("$(SCENARIO_JOBS)", "1").replace("$(RESULTS)", "build/test-results")
+            for a in args
+        ]
+        run = pytest_in(tmp_path, *config_args, "--strict-markers", *args)
+        assert run.returncode == 0, run.stdout + run.stderr
+        assert f"{selected}.py::" in run.stdout
+        assert "1 passed" in run.stdout
+    (scenarios / "test_heavy.py").unlink()
+    empty = pytest_in(tmp_path, *config_args, *args)
+    assert empty.returncode == 5, empty.stdout + empty.stderr
+    assert (tmp_path / "build/test-results/scenarios.xml").is_file()
+    assert (tmp_path / "build/test-results/scenarios-heavy.xml").is_file()
+    pr_recipe = makefile.split("test-scenarios:", 1)[1].split("\naudit:", 1)[0]
+    assert "scenarios-heavy.xml" not in pr_recipe
+    assert "status --check --tier pr" in makefile
+    assert "status --write --tier all" in makefile

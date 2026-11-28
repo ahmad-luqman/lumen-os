@@ -1,0 +1,75 @@
+name: Heavy scenarios
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/heavy.yml'
+      # D4 adds the first heavy scenario here. Add future heavy files here too.
+      - 'tests/scenarios/test_conformance.py'
+  schedule:
+    - cron: '23 3 * * *'
+
+concurrency:
+  group: heavy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  heavy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      LUMEN_ACCEL: kvm
+      SCENARIO_JOBS: '1'
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Enable and require KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || {
+            echo '::error::heavy scenarios require readable/writable /dev/kvm'
+            exit 1
+          }
+
+      - name: Install QEMU, xorriso, and e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso e2fsprogs
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps -> ../target-apps
+
+      - run: make deps
+      # D4 adds its rootfs-gvisor build here alongside its scenario.
+      - name: Heavy QEMU scenarios
+        id: scenarios
+        run: make test-heavy
+
+      - name: Heavy feature gate
+        if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
+        run: PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status --check --tier heavy
+
+      # Keep successful evidence too, for a lead refreshing STATUS at this SHA.
+      - name: Upload heavy results and failure artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: heavy-results-${{ github.sha }}
+          path: |
+            build/test-results/scenarios-heavy.xml
+            build/test-artifacts
+          if-no-files-found: ignore

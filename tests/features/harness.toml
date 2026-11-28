@@ -389,3 +389,16 @@ tests = [
     "harness:test_gvisor::test_record_refuses_a_reference_without_per_case_netns[*]",
     "harness:test_gvisor::test_native_cli_reports_network_namespace_failure",
 ]
+
+[[feature]]
+name = "M9 heavy tier (#486): stateless PR/heavy gates with separate scenario XML, explicit all-tier status refresh, disjoint pytest markers, and one-worker KVM-only heavy workflow (empty selection succeeds)"
+milestone = "M9"
+tests = [
+    "harness:test_status::test_heavy_tier_is_gated_apart[*]",
+    "harness:test_status::test_a_tier_does_not_read_the_other_report",
+    "harness:test_status::test_unknown_feature_tiers_fail_the_gate",
+    "harness:test_status::test_status_write_requires_both_tiers_and_never_reuses_old_rows",
+    "harness:test_ci_config::test_heavy_workflow_is_pinned_and_kvm_only",
+    "harness:test_ci_config::test_heavy_target_preserves_pr_evidence_and_propagates_errors",
+    "harness:test_ci_config::test_scenario_markers_select_disjoint_tiers_and_allow_empty_heavy",
+]

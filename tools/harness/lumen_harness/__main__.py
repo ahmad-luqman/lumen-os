@@ -155,7 +155,7 @@ def cmd_census(a: argparse.Namespace) -> int:
 def cmd_status(a: argparse.Namespace) -> int:
     from .status import run_status
 
-    return run_status(write=a.write, check=a.check)
+    return run_status(write=a.write, check=a.check, tier=a.tier)
 
 
 def main() -> int:
@@ -184,6 +184,7 @@ def main() -> int:
     au.set_defaults(func=cmd_audit)
 
     st = sub.add_parser("status", help="generate docs/STATUS.md from test results")
+    st.add_argument("--tier", choices=("pr", "heavy", "all"), default="pr")
     g = st.add_mutually_exclusive_group(required=True)
     g.add_argument("--write", action="store_true")
     g.add_argument("--check", action="store_true")

@@ -107,3 +107,99 @@ def test_no_hint_with_a_ktest_tap_or_no_failing_ktest_feature(results_dir, monke
     )
     (results_dir / "ktest.tap").write_text("TAP version 13\n1..1\nnot ok 1 - k::t\n")
     assert status_hint(capsys) == []
+
+
+@pytest.mark.parametrize("pr", [None, "pass", "fail", "skip"])
+@pytest.mark.parametrize("heavy", [None, "pass", "fail", "skip"])
+def test_heavy_tier_is_gated_apart(results_dir, monkeypatch, pr, heavy):
+    from lumen_harness.__main__ import main
+
+    features = results_dir.parent / "features/demo.toml"
+    features.write_text(
+        '[[feature]]\nname = "PR"\nmilestone = "M9"\n'
+        'tests = ["scenario:test_demo::pr_case[*]"]\n'
+        '[[feature]]\nname = "Heavy"\nmilestone = "M9"\ntier = "heavy"\n'
+        'tests = ["scenario:test_demo::heavy_case[*]"]\n'
+    )
+    assert [f["tier"] for f in status.load_features()] == ["pr", "heavy"]
+    bodies = {"pass": "", "fail": "<failure/>", "skip": "<skipped/>"}
+    for tier, outcome, other, filename in (
+        ("pr", pr, "heavy", "scenarios.xml"),
+        ("heavy", heavy, "pr", "scenarios-heavy.xml"),
+    ):
+        if outcome is not None:
+            # A passing copy of the other tier's test must never satisfy it.
+            (results_dir / filename).write_text(
+                '<testsuite><testcase classname="tests.scenarios.test_demo" '
+                f'name="{tier}_case[bad]">{bodies[outcome]}</testcase>'
+                '<testcase classname="tests.scenarios.test_demo" '
+                f'name="{other}_case[wrong-file]"/>'
+                "</testsuite>"
+            )
+    for tier, ok in (
+        ("pr", pr == "pass"),
+        ("heavy", heavy == "pass"),
+        ("all", pr == heavy == "pass"),
+    ):
+        monkeypatch.setattr("sys.argv", ["lumen_harness", "status", "--check", "--tier", tier])
+        assert main() == (0 if ok else 1), tier
+    merged = status.collect_results()
+    if pr is not None:
+        assert merged["scenario:test_demo::heavy_case[wrong-file]"]
+    if heavy is not None:
+        assert merged["scenario:test_demo::pr_case[wrong-file]"]
+
+
+def test_a_tier_does_not_read_the_other_report(results_dir):
+    (results_dir / "scenarios-heavy.xml").write_text("not XML")
+    (results_dir / "harness.xml").write_text(
+        '<testsuite><testcase classname="test_x" name="t"/></testsuite>'
+    )
+    assert status.run_status(write=False, check=True, tier="pr") == 0
+    (results_dir / "scenarios.xml").write_text("not XML either")
+    heavy_feature = results_dir.parent / "features/heavy.toml"
+    heavy_feature.write_text(
+        '[[feature]]\nname = "Heavy"\nmilestone = "M9"\ntier = "heavy"\n'
+        'tests = ["scenario:test_x::t"]\n'
+    )
+    (results_dir / "scenarios-heavy.xml").write_text(
+        '<testsuite><testcase classname="test_x" name="t"/></testsuite>'
+    )
+    assert status.run_status(write=False, check=True, tier="heavy") == 0
+    # No heavy rows yet: no evidence is needed, including PR harness results.
+    heavy_feature.unlink()
+    (results_dir / "harness.xml").unlink()
+    (results_dir / "scenarios-heavy.xml").write_text("not XML")
+    assert status.run_status(write=False, check=True, tier="heavy") == 0
+
+
+def test_unknown_feature_tiers_fail_the_gate(results_dir, capsys):
+    feature = results_dir.parent / "features/demo.toml"
+    feature.write_text(feature.read_text() + 'tier = "hevy"\n')
+    assert status.run_status(write=False, check=True, tier="pr") == 1
+    assert "unknown feature tier 'hevy'" in capsys.readouterr().err
+
+
+def test_status_write_requires_both_tiers_and_never_reuses_old_rows(results_dir, monkeypatch):
+    output = results_dir.parent / "STATUS.md"
+    output.write_text("old passing rows\n")
+    monkeypatch.setattr(status, "STATUS_MD", output)
+    monkeypatch.setattr(status, "REPO_ROOT", results_dir.parent)
+    (results_dir / "harness.xml").write_text(
+        '<testsuite><testcase classname="test_x" name="t"/></testsuite>'
+    )
+    assert status.run_status(write=True, check=False, tier="all") == 1
+    (results_dir / "scenarios.xml").write_text("<testsuite/>")
+    assert status.run_status(write=True, check=False, tier="all") == 1
+    assert status.run_status(write=False, check=True, tier="all") == 1
+    (results_dir / "scenarios-heavy.xml").write_text("<testsuite/>")
+    assert status.run_status(write=False, check=True, tier="all") == 0
+    for tier in ("pr", "heavy"):
+        assert status.run_status(write=True, check=False, tier=tier) == 1
+    assert output.read_text() == "old passing rows\n"
+    assert status.run_status(write=True, check=False, tier="all") == 0
+    assert "old passing rows" not in output.read_text()
+    assert "| passing |" in output.read_text()
+    (results_dir / "harness.xml").unlink()
+    assert status.run_status(write=False, check=True, tier="all") == 1
+    assert status.run_status(write=True, check=False, tier="all") == 1

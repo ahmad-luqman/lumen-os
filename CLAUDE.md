@@ -28,6 +28,7 @@ make status-check    # feature gate: every feature in tests/features/ passes (CI
 make status          # regenerate docs/STATUS.md from the last test results (on main)
 make golden          # re-record golden screenshots (look at them before committing!)
 make census          # CI's red first attempts over the last week and the tests behind them (DAYS=7; needs gh)
+make test-heavy      # heavy-marked scenarios, one worker on KVM; separate results and feature gate
 ```
 
 One scenario: `uv run pytest tests/scenarios/test_crash.py -k pf -v`.

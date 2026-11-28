@@ -221,7 +221,7 @@ SCENARIO_JOBS ?= auto
 
 test-scenarios: iso rootfs ## Boot QEMU headless and run every scenario (incl. in-kernel tests; SCENARIO_JOBS=0: serially)
 	@mkdir -p $(RESULTS) && rm -f $(RESULTS)/scenarios.xml $(RESULTS)/ktest.tap
-	uv run --frozen pytest tests/scenarios -v -n $(SCENARIO_JOBS) --junitxml=$(RESULTS)/scenarios.xml
+	uv run --frozen pytest tests/scenarios -m "not heavy" -v -n $(SCENARIO_JOBS) --junitxml=$(RESULTS)/scenarios.xml
 
 audit: build ## Prove kernel codegen flags and image layout (no SSE/AVX, no red zone, stack probes, kernel code model, sections in place)
 	@mkdir -p $(RESULTS) && rm -f $(RESULTS)/audit.json
@@ -247,10 +247,10 @@ fmt-check: ## Check formatting
 	uv run --frozen ruff format --check tools tests
 
 status: ## Regenerate docs/STATUS.md from the last test results
-	$(HARNESS) status --write
+	$(HARNESS) status --write --tier all
 
 status-check: ## Feature gate: fail unless every feature in tests/features/ passes
-	$(HARNESS) status --check
+	$(HARNESS) status --check --tier pr
 
 DAYS ?= 7
 census: ## CI's red first attempts over the last DAYS days, and the tests behind them (needs gh)
@@ -310,3 +310,14 @@ libc-test: deps-zig ## Fetch musl libc-test (pinned commit) and build it with th
 gvisor-tests: deps-zig ## Fetch pinned gVisor/gtest/Abseil; cross-build static x86_64-linux-musl syscall tests
 	tools/fetch-gvisor-tests.sh
 	tools/build-gvisor-tests.sh
+
+# Clear this tier's evidence before any preflight/build can fail. KVM is
+# mandatory even when no heavy scenarios have been added yet (#486).
+.PHONY: test-heavy
+test-heavy: override SCENARIO_JOBS := 1
+test-heavy: ## Run heavy scenarios serially on KVM (no TCG fallback)
+	@mkdir -p $(RESULTS) && rm -f $(RESULTS)/scenarios-heavy.xml
+	@test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || { echo 'test-heavy requires readable/writable /dev/kvm; no TCG fallback' >&2; exit 1; }
+	$(MAKE) --no-print-directory iso rootfs
+	@rc=0; LUMEN_ACCEL=kvm uv run --frozen pytest tests/scenarios -m heavy -v -n $(SCENARIO_JOBS) --junitxml=$(RESULTS)/scenarios-heavy.xml || rc=$$?; \
+		case $$rc in 0|5) exit 0 ;; *) exit $$rc ;; esac
