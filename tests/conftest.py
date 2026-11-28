@@ -15,6 +15,7 @@ from __future__ import annotations
 import re
 import shutil
 import subprocess
+import xml.etree.ElementTree as ET
 from collections.abc import Callable, Iterator, Sequence
 from pathlib import Path
 
@@ -30,6 +31,7 @@ from lumen_harness.qemu import (
     default_accel,
     environment,
 )
+from lumen_harness.status import COMMIT_PROPERTY, current_commit
 
 ISOS = {
     "interactive": BUILD_DIR / "lumen.iso",
@@ -41,6 +43,41 @@ ISOS = {
 KERNELS = {"qemutest": BUILD_DIR / "lumen-kernel", "ktest": BUILD_DIR / "lumen-kernel-ktest"}
 ISO_CMDLINE = "lumen.qemu_exit"
 GOLDEN_DIR = Path(__file__).parent / "golden"
+
+_JUNIT_COMMIT = pytest.StashKey[str]()
+
+
+def pytest_sessionstart(session: pytest.Session):
+    """Capture HEAD before testing; never stamp an older report after an aborted run."""
+    config = session.config
+    if not hasattr(config, "workerinput") and (path := config.getoption("xmlpath")):
+        Path(path).unlink(missing_ok=True)
+        # Outside a Git checkout this raises INTERNALERROR: fail closed rather
+        # than producing a --junitxml report that could claim an unknown commit.
+        config.stash[_JUNIT_COMMIT] = current_commit()
+
+
+@pytest.hookimpl(wrapper=True)
+def pytest_sessionfinish(session: pytest.Session):
+    """Stamp the controller's finished JUnit, including failed and empty xdist runs."""
+    result = yield
+    config = session.config
+    if _JUNIT_COMMIT in config.stash:
+        path = Path(config.getoption("xmlpath"))
+        if path.exists():
+            tree = ET.parse(path)
+            for suite in tree.iter("testsuite"):
+                properties = suite.find("properties")
+                if properties is None:
+                    properties = ET.Element("properties")
+                    suite.insert(0, properties)
+                for prop in properties.findall(f"property[@name='{COMMIT_PROPERTY}']"):
+                    properties.remove(prop)
+                ET.SubElement(
+                    properties, "property", name=COMMIT_PROPERTY, value=config.stash[_JUNIT_COMMIT]
+                )
+            tree.write(path, encoding="utf-8", xml_declaration=True)
+    return result
 
 
 def pytest_report_header(config: pytest.Config) -> list[str]:

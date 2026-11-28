@@ -1,0 +1,148 @@
+name: Heavy scenarios
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/heavy.yml'
+      # Tier migrations and their harness changes need a pre-merge heavy gate.
+      - 'tests/features/**'
+      - 'tests/scenarios/**'
+      - 'tools/harness/lumen_harness/status.py'
+      - 'tools/harness/lumen_harness/__main__.py'
+      - 'tests/conftest.py'
+      - 'Makefile'
+      - 'pyproject.toml'
+  schedule:
+    - cron: '23 3 * * *'
+
+concurrency:
+  group: heavy-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.filter.outputs.run }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      # Checkout is required for the base diff; this is the first run step.
+      - name: Check whether the heavy tier could change
+        id: filter
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          python3 - <<'PYTHON'
+          import os
+          import re
+          import subprocess
+
+          def git(*args):
+              return subprocess.check_output(["git", *args], text=True)
+
+          def targets(text):
+              blocks = []
+              selected = False
+              for line in text.splitlines():
+                  if line and not line[0].isspace() and not line.startswith("#"):
+                      selected = bool(re.match(r"(?:test-heavy|status|status-check)\s*:", line))
+                  if selected:
+                      blocks.append(line)
+              return blocks
+
+          needed = os.environ["EVENT_NAME"] != "pull_request"
+          if not needed:
+              base = "origin/" + os.environ["BASE_REF"]
+              revision = base + "...HEAD"
+              paths = git("diff", "--no-ext-diff", "--name-only", "-z", revision, "--").split("\0")
+              whole_files = {
+                  ".github/workflows/heavy.yml",
+                  "tools/harness/lumen_harness/status.py",
+                  "tools/harness/lumen_harness/__main__.py",
+                  "tests/conftest.py",
+                  "tests/scenarios/test_conformance.py",
+              }
+              needed = bool(whole_files.intersection(paths))
+              for path in filter(None, paths):
+                  if needed:
+                      break
+                  if path == "Makefile":
+                      merge_base = git("merge-base", base, "HEAD").strip()
+                      needed = targets(git("show", merge_base + ":Makefile")) != targets(git("show", "HEAD:Makefile"))
+                  patch = git("diff", "--no-ext-diff", "--unified=0", revision, "--", path)
+                  changed = [line[1:] for line in patch.splitlines()
+                             if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
+                  if any(re.search(r"\bmark\.heavy\b", line) for line in changed):
+                      needed = True
+                  if path.startswith("tests/features/") and path.endswith(".toml"):
+                      if any(re.match(r"\s*(?:tier|\"tier\"|'tier')\s*=", line) for line in changed):
+                          needed = True
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              output.write("run=" + str(needed).lower() + "\n")
+          print("Run heavy tier" if needed else "No heavy-tier change; skipping KVM build and scenarios")
+          PYTHON
+
+  heavy:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Enable and require KVM for the runner user
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          # Wait for udev to apply the rule before checking (trigger returns at once).
+          sudo udevadm settle
+          test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || {
+            echo '::error::heavy scenarios require readable/writable /dev/kvm'
+            exit 1
+          }
+
+      - name: Install QEMU, xorriso, and e2fsprogs
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso e2fsprogs
+
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
+
+      - uses: astral-sh/setup-uv@v10.3.2
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            apps -> ../target-apps
+
+      - run: make deps
+      # D4 adds its rootfs-gvisor build here alongside its scenario.
+      - name: Heavy QEMU scenarios
+        id: scenarios
+        run: make test-heavy
+
+      - name: Heavy feature gate
+        if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
+        run: PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status --check --tier heavy
+
+      # Keep successful evidence too, for a lead refreshing STATUS at this SHA.
+      - name: Upload heavy results and failure artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: heavy-results-${{ github.sha }}
+          path: |
+            build/test-results/scenarios-heavy.xml
+            build/test-artifacts
+          if-no-files-found: ignore

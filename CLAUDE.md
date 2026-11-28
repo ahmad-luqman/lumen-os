@@ -28,6 +28,7 @@ make status-check    # feature gate: every feature in tests/features/ passes (CI
 make status          # regenerate docs/STATUS.md from the last test results (on main)
 make golden          # re-record golden screenshots (look at them before committing!)
 make census          # CI's red first attempts over the last week and the tests behind them (DAYS=7; needs gh)
+make test-heavy      # heavy-marked scenarios, one worker on KVM; separate results and feature gate
 ```
 
 One scenario: `uv run pytest tests/scenarios/test_crash.py -k pf -v`.
@@ -41,7 +42,8 @@ and keeps the re-run's artifacts and `ktest.tap` apart in
 `build/test-artifacts-tcg/` via `LUMEN_ARTIFACTS_DIR`). Don't set it on a
 first run: the ktests' TAP then goes there too, not to
 `build/test-results/ktest.tap`, so `make status` shows them as not run (and
-says why).
+says why). Heavy rows need results stamped with clean HEAD; otherwise they show not run.
+See [the feature README](tests/features/README.md) for status refreshes.
 
 Prerequisites: rustup (the toolchain installs itself from
 `rust-toolchain.toml`), `qemu-system-x86_64`, `xorriso`, `e2fsprogs` (`mke2fs`
@@ -108,10 +110,10 @@ Each rule exists because breaking it caused a real bug in v1.
 4. Add your feature to `tests/features/<area>.toml` (one file per area, so
    parallel PRs don't collide), and update the area's `docs/MAP.md` entry. Run `make lint test status-check` locally.
    **Don't commit `docs/STATUS.md` in feature PRs**: CI's feature gate
-   (`make status-check`) fails the PR if any listed feature isn't passing, and
-   the committed STATUS.md is refreshed on main (`make test status`) by the
-   lead. Because every merged commit passed the gate, that file can lag behind
-   (missing new rows) but can never claim something broken works.
+   (`make status-check`) fails the PR if any listed PR feature isn't passing, and
+   the committed STATUS.md is refreshed on main (`make status`, after tests) by the
+   lead. It writes failing and not-run rows too; heavy rows need a run stamped
+   with clean HEAD. See the [feature README](tests/features/README.md).
 5. Open a PR that says `Fixes #<n>`, lists what is tested (by test name), and
    notes anything not yet tested. CI must be green; a reviewer agent or a human
    reviews before merge.

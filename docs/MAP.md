@@ -1152,7 +1152,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `audit.py` (also checks `.lumen_fixup_nofault`, #373, and requires smoltcp
   crate-root definitions in each ELF and the kernel-crate IR through
   `check_smoltcp_symbols`/`check_smoltcp_ir`, #459; `emit_kernel_ir` also
-  rejects `SMOLTCP_*` environment overrides without Make), `status.py`,
+  rejects `SMOLTCP_*` environment overrides without Make), `status.py`
+  (#486: validated PR/heavy feature tiers, separate scenario evidence, stateless gates;
+  `tests/conftest.py` stamps JUnit commits (tracked changes append `-dirty`);
+  heavy evidence and PR scenario writes must match clean HEAD,
+  and status writes include failed/missing rows even without KVM;
+  `__main__.py` owns `status --tier pr|heavy|all`; `make test-heavy` and
+  `.github/workflows/heavy.yml` run one KVM worker after a cheap PR diff gate; `test_status.py` and
+  `test_ci_config.py` check tier isolation and workflow/Make wiring),
   `wasm.py` (the built apps checked: `wasmtime` validation with the
   proposals past rustc's defaults that wasmtime-py can switch off
   switched off (`OFF`, each a real `Config` setting), and a reader for custom sections,

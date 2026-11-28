@@ -177,7 +177,7 @@ jobs:
         run: |
           rc=0
           LUMEN_ACCEL=tcg LUMEN_ARTIFACTS_DIR=build/test-artifacts-tcg \
-            uv run --frozen pytest tests/scenarios --last-failed --lfnf=none -v \
+            uv run --frozen pytest tests/scenarios --last-failed --lfnf=none -m "not heavy" -v \
             --junitxml=build/test-artifacts-tcg/scenarios.xml || rc=$?
           case $rc in
             0) echo "::notice::the scenarios that failed under KVM passed under TCG (KVM-only or flaky; passing tests keep no artifacts)" ;;

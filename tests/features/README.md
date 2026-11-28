@@ -27,3 +27,79 @@ Test IDs:
 
 CI (`make status-check`) fails if any listed feature has a failing test, or if
 a pattern matches no test that ran (a typo or a deleted test).
+
+## PR and heavy tiers (#486)
+
+Every feature defaults to `tier = "pr"`. Long-running scenarios declare
+`tier = "heavy"` in their feature and carry `@pytest.mark.heavy` (registered
+in `pyproject.toml`). Heavy features list only `scenario:` patterns.
+Only `name`, `milestone`, `tests`, and `tier` are valid feature keys.
+`name`, `milestone`, and a non-empty `tests` list are required for every feature.
+Only `pr` and `heavy` are feature tiers; `all` is a CLI selection.
+A parametrized test's feature pattern ends in `[*]` so every parameter must pass.
+
+```toml
+[[feature]]
+name = "A long-running runtime suite"
+milestone = "M10"
+tier = "heavy"
+tests = ["scenario:test_runtimes::test_full_suite[*]"]
+```
+
+`make test-scenarios` selects `-m "not heavy"` and writes
+`build/test-results/scenarios.xml`. `make test-heavy` selects `-m heavy`,
+forces one worker and `LUMEN_ACCEL=kvm`, and writes
+`build/test-results/scenarios-heavy.xml`. Each preserves the other's XML.
+The heavy target requires readable/writable `/dev/kvm`, even with no heavy
+tests yet. Pytest exit 5 runs the heavy feature gate: zero selected tests
+succeed only while there are no heavy feature rows.
+Other pytest failures remain failures. Neither the target nor `heavy.yml`
+falls back to TCG or runs a TCG retry. Only the workflow's outer job has a
+timeout. Its PR paths cover itself, all features/scenarios, `status.py`,
+`__main__.py`, `tests/conftest.py`, `Makefile`, and `pyproject.toml`. After
+checkout, a cheap first job compares `origin/<base>...HEAD`. It enables the
+KVM job only for changed feature `tier` lines, added/removed `mark.heavy`
+lines, changes anywhere in the known heavy scenario file `test_conformance.py`,
+heavy.yml, status.py, conftest.py or __main__.py, or changes to Makefile's
+`test-heavy`, `status` or `status-check` targets. Otherwise the workflow
+succeeds without installing dependencies, building images or running heavy
+scenarios. Dispatch and nightly runs always enable the KVM job; there is no
+merge-queue trigger.
+
+`PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status
+--check --tier pr|heavy|all` selects the feature gate (`pr` is the default).
+`make status-check` checks PR features only; the heavy workflow checks heavy
+features only. Each feature reads scenario evidence from its own tier's XML,
+including with `--tier all`; a passing test in the other XML cannot satisfy
+it. PR evidence also includes host tests (`harness.xml` and `cargo.json`),
+audit (`audit.json`) and ktests (`ktest.tap`); heavy features cannot name them.
+An empty heavy feature list passes. No gate reads the committed status document or carries forward
+an older passing row.
+
+Each JUnit report is stamped at test-session start, including empty, failed
+and xdist runs. Its `commit` property is HEAD plus `-dirty` if
+`git status --porcelain --untracked-files=no` reports tracked changes. Build
+outputs are ignored. A JUnit run outside a Git checkout fails closed with
+INTERNALERROR rather than producing an unidentified report.
+
+Heavy evidence counts only when every suite's stamp equals a **clean** HEAD;
+a dirty report never counts, even on the same dirty tree. Missing, unstamped,
+malformed, dirty or other-commit heavy reports show
+`not run (no heavy results for this commit)`. On **`--write`**, the same check
+applies to `scenarios.xml`: affected PR scenario rows show
+`not run (no results for this commit)`. Thus pulling another commit without
+rerunning scenarios cannot carry their old passes into STATUS. The PR
+**`--check`** gate keeps its existing last-run policy; it runs on a fresh CI
+checkout. Host, audit and ktest evidence keep their previous policy.
+A current report with no matching test shows `not run`; a failed test shows
+`FAILING`.
+`--check --tier all` requires both scenario XML files; writing does not.
+`--write` defaults to `--tier all`; an explicit PR/heavy-only write is rejected
+so it cannot replace STATUS with a partial table.
+
+The lead refreshes `docs/STATUS.md` on main with `make status`
+(`status --write --tier all`), after running the available PR tests. It works
+without KVM and always writes failing and missing rows too; it does not claim
+that unrun heavy features pass. Unset `LUMEN_ARTIFACTS_DIR` for first runs.
+On a KVM host, run `make test-heavy` too to include current heavy evidence.
+No old STATUS rows are carried forward. Do not commit STATUS in feature PRs.
