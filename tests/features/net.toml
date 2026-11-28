@@ -145,7 +145,7 @@ tests = [
 ]
 
 [[feature]]
-name = "AF_UNIX C1 review regressions (#478): shared memory cap with or without inet, credentials, per-type abstract names, pre-connect/Connecting shutdown and SO_SNDBUF survival, datagram budget-before-peer-lookup/size/reset/shutdown order and explicit dead-peer disconnect, live peer names on late bind, unlocked carrier disposal, state-change wakes and wait-loop revalidation, blocked readers/connect/writers with free-lock checks, release with live Arc, and seqpacket/stream admission host assertions"
+name = "AF_UNIX C1 review regressions (#478): shared memory cap with or without inet, credentials, per-type abstract names, pre-connect/Connecting shutdown and SO_SNDBUF survival, datagram budget-before-peer-lookup/size/reset/shutdown order and explicit dead-peer disconnect, live peer names on late bind and connected recv source addresses, unlocked carrier disposal, state-change wakes and wait-loop revalidation, blocked readers/connect/writers with free-lock checks, release with live Arc, and seqpacket/stream admission host assertions"
 milestone = "M9"
 tests = [
     "cargo:lumen-unix",
@@ -163,6 +163,7 @@ tests = [
     "ktest:lumen_kernel::net::unix::dgram_send_waits_for_budget_before_resolving_peer",
     "ktest:lumen_kernel::net::unix::sndbuf_set_while_connecting_applies_to_the_pair",
     "ktest:lumen_kernel::net::unix::wait_loop_rechecks_peer_bind_and_seqpacket_reset",
+    "ktest:lumen_kernel::net::unix::connected_receives_report_the_sender_address",
     "scenario:test_net::test_af_unix_and_scm_rights",
     "scenario:test_net::test_af_unix_without_network_stack",
 ]

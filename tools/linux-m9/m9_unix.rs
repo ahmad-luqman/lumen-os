@@ -1007,6 +1007,277 @@ fn check_dgram_reset_on_send_and_late_peer_bind() -> R {
     Ok(())
 }
 
+/// C1: connected stream and seqpacket `recvfrom`/`recvmsg` (and datagram) report
+/// the sender's live bound address via `unix_copy_addr`, or length 0 for an
+/// unbound sender or EOF (`net/unix/af_unix.c:2402-2410,2555-2580,2855-2860`).
+fn check_connected_recv_source_address() -> R {
+    let mut buf = [0u8; 32];
+
+    // 1. Stream and seqpacket socketpairs: unbound reports addrlen == 0 on both
+    //    `recvfrom` and `recvmsg`; late bind reports the bound abstract name.
+    for (ty, tag) in [(SOCK_STREAM, b"m9-src-sp-s" as &[u8]), (SOCK_SEQPACKET, b"m9-src-sp-q" as &[u8])] {
+        let sv = socketpair(ty)?;
+        eq("sp write unbound", sys(SYS_WRITE, [sv[0] as u64, b"hi".as_ptr() as u64, 2, 0, 0, 0]), 2)?;
+        let mut from = SockaddrUn::unnamed();
+        let mut from_len = core::mem::size_of::<SockaddrUn>() as i32;
+        eq(
+            "sp recvfrom unbound",
+            sys(
+                SYS_RECVFROM,
+                [
+                    sv[1] as u64,
+                    buf.as_mut_ptr() as u64,
+                    buf.len() as u64,
+                    0,
+                    &mut from as *mut SockaddrUn as u64,
+                    &mut from_len as *mut i32 as u64,
+                ],
+            ),
+            2,
+        )?;
+        eq("sp unbound addrlen=0", i64::from(from_len), 0)?;
+
+        // Also check recvmsg clears msg_namelen to 0 for an unbound sender.
+        eq("sp write unbound 2", sys(SYS_WRITE, [sv[0] as u64, b"ok".as_ptr() as u64, 2, 0, 0, 0]), 2)?;
+        let mut iov = Iovec { base: buf.as_mut_ptr() as u64, len: buf.len() as u64 };
+        let mut hdr = Msghdr {
+            msg_name: &mut from as *mut SockaddrUn as u64,
+            msg_namelen: core::mem::size_of::<SockaddrUn>() as u32,
+            _pad0: 0,
+            msg_iov: &mut iov as *mut Iovec as u64,
+            msg_iovlen: 1,
+            msg_control: 0,
+            msg_controllen: 0,
+            msg_flags: 0,
+            _pad1: 0,
+        };
+        eq("sp recvmsg unbound", sys(SYS_RECVMSG, [sv[1] as u64, &mut hdr as *mut Msghdr as u64, 0, 0, 0, 0]), 2)?;
+        eq("sp unbound msg_namelen=0", i64::from(hdr.msg_namelen), 0)?;
+
+        // Late bind sv[0] -> recvfrom & recvmsg report its abstract name.
+        let (late, late_len) = SockaddrUn::abstract_name(tag);
+        eq("sp late bind", bind(sv[0], &late, late_len), 0)?;
+        eq("sp write bound", sys(SYS_WRITE, [sv[0] as u64, b"ab".as_ptr() as u64, 2, 0, 0, 0]), 2)?;
+        from = SockaddrUn::unnamed();
+        from_len = core::mem::size_of::<SockaddrUn>() as i32;
+        eq(
+            "sp recvfrom bound",
+            sys(
+                SYS_RECVFROM,
+                [
+                    sv[1] as u64,
+                    buf.as_mut_ptr() as u64,
+                    buf.len() as u64,
+                    0,
+                    &mut from as *mut SockaddrUn as u64,
+                    &mut from_len as *mut i32 as u64,
+                ],
+            ),
+            2,
+        )?;
+        eq("sp bound addrlen", i64::from(from_len), late_len as i64)?;
+        eq("sp bound family", i64::from(from.sun_family), i64::from(AF_UNIX))?;
+        eq("sp bound nul", i64::from(from.sun_path[0]), 0)?;
+        ensure("sp bound bytes", &from.sun_path[1..1 + tag.len()] == tag, 0)?;
+
+        eq("sp write bound 2", sys(SYS_WRITE, [sv[0] as u64, b"cd".as_ptr() as u64, 2, 0, 0, 0]), 2)?;
+        from = SockaddrUn::unnamed();
+        hdr.msg_namelen = core::mem::size_of::<SockaddrUn>() as u32;
+        eq("sp recvmsg bound", sys(SYS_RECVMSG, [sv[1] as u64, &mut hdr as *mut Msghdr as u64, 0, 0, 0, 0]), 2)?;
+        eq("sp bound msg_namelen", i64::from(hdr.msg_namelen), late_len as i64)?;
+        ensure("sp bound recvmsg bytes", &from.sun_path[1..1 + tag.len()] == tag, 0)?;
+
+        close(sv[0])?;
+        close(sv[1])?;
+    }
+
+    // 2. Accepted stream and seqpacket connections from a bound abstract client
+    //    and from a bound /tmp path client (plus server->client and EOF).
+    for (ty, srv_tag, cli_tag, srv_path, cli_path) in [
+        (
+            SOCK_STREAM,
+            b"m9-src-acc-srv-s" as &[u8],
+            b"m9-src-acc-cli-s" as &[u8],
+            b"/tmp/m9-src-srv-s.sock\0" as &[u8],
+            b"/tmp/m9-src-cli-s.sock\0" as &[u8],
+        ),
+        (
+            SOCK_SEQPACKET,
+            b"m9-src-acc-srv-q" as &[u8],
+            b"m9-src-acc-cli-q" as &[u8],
+            b"/tmp/m9-src-srv-q.sock\0" as &[u8],
+            b"/tmp/m9-src-cli-q.sock\0" as &[u8],
+        ),
+    ] {
+        // Abstract endpoints
+        let (srv_sa, srv_len) = SockaddrUn::abstract_name(srv_tag);
+        let (cli_sa, cli_len) = SockaddrUn::abstract_name(cli_tag);
+        let srv = socket(ty)?;
+        eq("bind acc srv", bind(srv, &srv_sa, srv_len), 0)?;
+        eq("listen acc srv", listen(srv, 4), 0)?;
+        let cli = socket(ty)?;
+        eq("bind acc cli", bind(cli, &cli_sa, cli_len), 0)?;
+        eq("connect acc cli", connect(cli, &srv_sa, srv_len), 0)?;
+        let acc = accept("accept bound cli", srv)?;
+
+        eq("cli write abs", sys(SYS_WRITE, [cli as u64, b"ping".as_ptr() as u64, 4, 0, 0, 0]), 4)?;
+        let mut from = SockaddrUn::unnamed();
+        let mut from_len = core::mem::size_of::<SockaddrUn>() as i32;
+        eq(
+            "acc recvfrom abs",
+            sys(
+                SYS_RECVFROM,
+                [
+                    acc as u64,
+                    buf.as_mut_ptr() as u64,
+                    buf.len() as u64,
+                    0,
+                    &mut from as *mut SockaddrUn as u64,
+                    &mut from_len as *mut i32 as u64,
+                ],
+            ),
+            4,
+        )?;
+        eq("acc abs addrlen", i64::from(from_len), cli_len as i64)?;
+        eq("acc abs family", i64::from(from.sun_family), i64::from(AF_UNIX))?;
+        eq("acc abs nul", i64::from(from.sun_path[0]), 0)?;
+        ensure("acc abs bytes", &from.sun_path[1..1 + cli_tag.len()] == cli_tag, 0)?;
+
+        eq("acc write abs", sys(SYS_WRITE, [acc as u64, b"pong".as_ptr() as u64, 4, 0, 0, 0]), 4)?;
+        from = SockaddrUn::unnamed();
+        from_len = core::mem::size_of::<SockaddrUn>() as i32;
+        eq(
+            "cli recvfrom abs",
+            sys(
+                SYS_RECVFROM,
+                [
+                    cli as u64,
+                    buf.as_mut_ptr() as u64,
+                    buf.len() as u64,
+                    0,
+                    &mut from as *mut SockaddrUn as u64,
+                    &mut from_len as *mut i32 as u64,
+                ],
+            ),
+            4,
+        )?;
+        eq("cli abs addrlen", i64::from(from_len), srv_len as i64)?;
+        ensure("cli abs bytes", &from.sun_path[1..1 + srv_tag.len()] == srv_tag, 0)?;
+
+        close(cli)?;
+        // EOF reports addrlen == 0.
+        from = SockaddrUn::unnamed();
+        from_len = core::mem::size_of::<SockaddrUn>() as i32;
+        eq(
+            "acc recvfrom eof",
+            sys(
+                SYS_RECVFROM,
+                [
+                    acc as u64,
+                    buf.as_mut_ptr() as u64,
+                    buf.len() as u64,
+                    0,
+                    &mut from as *mut SockaddrUn as u64,
+                    &mut from_len as *mut i32 as u64,
+                ],
+            ),
+            0,
+        )?;
+        eq("acc eof addrlen=0", i64::from(from_len), 0)?;
+        close(acc)?;
+        close(srv)?;
+
+        // Path endpoints on /tmp
+        unlink_ignore(srv_path);
+        unlink_ignore(cli_path);
+        let srv_p = &srv_path[..srv_path.len() - 1];
+        let cli_p = &cli_path[..cli_path.len() - 1];
+        let (psrv_sa, psrv_len) = SockaddrUn::path(srv_p);
+        let (pcli_sa, pcli_len) = SockaddrUn::path(cli_p);
+        let psrv = socket(ty)?;
+        eq("bind path srv", bind(psrv, &psrv_sa, psrv_len), 0)?;
+        eq("listen path srv", listen(psrv, 4), 0)?;
+        let pcli = socket(ty)?;
+        eq("bind path cli", bind(pcli, &pcli_sa, pcli_len), 0)?;
+        eq("connect path cli", connect(pcli, &psrv_sa, psrv_len), 0)?;
+        let pacc = accept("accept path cli", psrv)?;
+        eq("cli write path", sys(SYS_WRITE, [pcli as u64, b"path".as_ptr() as u64, 4, 0, 0, 0]), 4)?;
+        from = SockaddrUn::unnamed();
+        from_len = core::mem::size_of::<SockaddrUn>() as i32;
+        eq(
+            "acc recvfrom path",
+            sys(
+                SYS_RECVFROM,
+                [
+                    pacc as u64,
+                    buf.as_mut_ptr() as u64,
+                    buf.len() as u64,
+                    0,
+                    &mut from as *mut SockaddrUn as u64,
+                    &mut from_len as *mut i32 as u64,
+                ],
+            ),
+            4,
+        )?;
+        eq("acc path addrlen", i64::from(from_len), pcli_len as i64)?;
+        eq("acc path family", i64::from(from.sun_family), i64::from(AF_UNIX))?;
+        ensure("acc path bytes", &from.sun_path[..cli_p.len()] == cli_p && from.sun_path[cli_p.len()] == 0, 0)?;
+        close(pcli)?;
+        close(pacc)?;
+        close(psrv)?;
+        unlink_ignore(srv_path);
+        unlink_ignore(cli_path);
+    }
+
+    // 3. Datagram socketpair: unbound -> addrlen == 0; late bind -> abstract name.
+    let dv = socketpair(SOCK_DGRAM)?;
+    eq("dg write unbound", sys(SYS_WRITE, [dv[0] as u64, b"dg".as_ptr() as u64, 2, 0, 0, 0]), 2)?;
+    let mut from = SockaddrUn::unnamed();
+    let mut from_len = core::mem::size_of::<SockaddrUn>() as i32;
+    eq(
+        "dg recvfrom unbound",
+        sys(
+            SYS_RECVFROM,
+            [
+                dv[1] as u64,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                0,
+                &mut from as *mut SockaddrUn as u64,
+                &mut from_len as *mut i32 as u64,
+            ],
+        ),
+        2,
+    )?;
+    eq("dg unbound addrlen=0", i64::from(from_len), 0)?;
+    let dg_tag = b"m9-src-dg-late";
+    let (dg_sa, dg_len) = SockaddrUn::abstract_name(dg_tag);
+    eq("dg write before bind", sys(SYS_WRITE, [dv[0] as u64, b"lb".as_ptr() as u64, 2, 0, 0, 0]), 2)?;
+    eq("dg late bind", bind(dv[0], &dg_sa, dg_len), 0)?;
+    from = SockaddrUn::unnamed();
+    from_len = core::mem::size_of::<SockaddrUn>() as i32;
+    eq(
+        "dg recvfrom late bind",
+        sys(
+            SYS_RECVFROM,
+            [
+                dv[1] as u64,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                0,
+                &mut from as *mut SockaddrUn as u64,
+                &mut from_len as *mut i32 as u64,
+            ],
+        ),
+        2,
+    )?;
+    eq("dg late addrlen", i64::from(from_len), dg_len as i64)?;
+    ensure("dg late bytes", from.sun_path[0] == 0 && &from.sun_path[1..1 + dg_tag.len()] == dg_tag, 0)?;
+    close(dv[0])?;
+    close(dv[1])?;
+    Ok(())
+}
+
 /// C1 busy-host blocked-peer check: fills a `listen(srv, 0)` backlog (1 slot),
 /// creates `c2` before `fork` so parent and child share the socket description,
 /// forks a child that prints `unix-blocked: pid=<pid> ready` and blocks in
@@ -1100,6 +1371,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             ("unconnected_stream_shutdown_has_no_sigpipe", &check_unconnected_stream_shutdown_has_no_sigpipe),
             ("pre_connect_shutdown_and_dgram_send_order", &check_pre_connect_shutdown_and_dgram_send_order),
             ("dgram_reset_on_send_and_late_peer_bind", &check_dgram_reset_on_send_and_late_peer_bind),
+            ("connected_recv_source_address", &check_connected_recv_source_address),
         ]),
         b"c1-blocked" => run_c1_blocked(),
         _ => {

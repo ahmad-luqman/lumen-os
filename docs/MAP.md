@@ -628,18 +628,23 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   of the quarter-rule poll watermark (on peer reads including coalesced
   stream writes, `SO_SNDBUF` raises, listener `SHUT_RD`, and dual-head
   datagram send waits covering sender `SHUT_WR`/budget and receiver peer/queue
-  changes), live endpoint names in `UnixConn::names` for late-bind `getpeername`,
+  changes), live endpoint names in `UnixConn::names` and
+  `UnixDgramEndpoint::bound_name` (shared by `DgramSender`) for late-bind
+  `getpeername` and live `unix_copy_addr` source-address reporting across
+  stream, seqpacket and datagram receives (bound path/abstract names, length 0
+  for unbound senders and EOF),
   `SO_PEERCRED`/`SO_SNDBUF` (reconciled atomically under Lock 0 + state lock
   on `Connecting -> Connected`), `PeerClosed` mapped to `-EPIPE` without
   `SIGPIPE` for seqpacket and `-ECONNREFUSED` (disconnecting the connected
   peer regardless of lookup path) for datagrams, `EMSGSIZE`/pending-reset/
   `SEND_SHUTDOWN`/sender-budget wait before datagram destination lookup
-  (re-resolving destination and sender address across every wait), a single
+  (re-resolving destination across every wait), a single
   `dispose(impl Disposable)` boundary for C2 deferred disposal, and shared
   boot-sized socket memory charging via `charge_net_mem`. Regression ktests
   exercise blocked readers/writers/connect with lock-free assertions and
   state-change wakes, budget-before-peer-lookup and wait-loop revalidation,
-  `SO_SNDBUF` changes during `Connecting`, unlocked drop disposal,
+  `SO_SNDBUF` changes during `Connecting`, connected stream/seqpacket/datagram
+  receive source-address reporting, unlocked drop disposal,
   credentials, error order, explicit dead-peer disconnect, datagram send
   resets and live peer names, abstract release with a live Arc and shared
   budget diagnostics).

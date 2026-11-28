@@ -207,6 +207,7 @@ def test_af_unix_and_scm_rights(boot, tmp_path):
         "unconnected_stream_shutdown_has_no_sigpipe",
         "pre_connect_shutdown_and_dgram_send_order",
         "dgram_reset_on_send_and_late_peer_bind",
+        "connected_recv_source_address",
     ):
         match = m.expect(re.compile(rf"^(ok|FAIL) {check}[^\r\n]*\r?\n", re.MULTILINE), 60)
         assert match.group(1) == "ok", f"{match.group(0).strip()}\n{m.output[start:]}"
@@ -275,6 +276,7 @@ def test_af_unix_without_network_stack(boot, tmp_path):
     )
     assert "FAIL" not in out, out
     assert "ok dgram_reset_on_send_and_late_peer_bind" in out, out
+    assert "ok connected_recv_source_address" in out, out
     assert re.search(rf"linux: {re.escape(M9_UNIX)} exit=0 leaked_frames=-?\d+", out), out
     state = run(m, "net")
     assert re.search(r"socket memory 0/[1-9]\d*", state), state

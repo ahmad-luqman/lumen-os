@@ -90,7 +90,7 @@ fn dispose(undelivered: impl Disposable) {
     drop(undelivered);
 }
 
-fn drain_undelivered(mut undelivered: lumen_unix::DgramUndelivered<InFlightFile, UnixName, DgramSender>) {
+fn drain_undelivered(mut undelivered: lumen_unix::DgramUndelivered<InFlightFile, (), DgramSender>) {
     while let Some(item) = undelivered.pop_next() {
         let len = item.len();
         item.sender.refund(len);
@@ -154,7 +154,7 @@ static UNIX_ABSTRACT: SpinLock<BTreeMap<AbstractKey, Weak<UnixSocket>>> = SpinLo
 const STREAM_SEG_SLOT_BYTES: usize = 64;
 
 /// Approximate per-datagram slot size for budget accounting of `DgramSlotStorage`.
-const DGRAM_SLOT_BYTES: usize = size_of::<Datagram<InFlightFile, UnixName, DgramSender>>();
+const DGRAM_SLOT_BYTES: usize = size_of::<Datagram<InFlightFile, (), DgramSender>>();
 
 /// Approximate per-pending-connection slot size for budget accounting of `ListenerStorage`.
 const LISTENER_SLOT_BYTES: usize = size_of::<usize>() * 4;
@@ -636,10 +636,13 @@ impl<C> UnixListener<C> {
 // ---------------------------------------------------------------------------
 
 /// Per-datagram sender handle stored inside `DgramQueue`: holds the sender's
-/// `SendBudget` (10c leaf), readiness head, and RAII `NET_MEM_CAP` charge for
-/// the payload bytes.
+/// `SendBudget` (10c leaf), live bound address (10c leaf, matching Linux v6.12
+/// `unix_copy_addr`'s live `smp_load_acquire(&unix_sk(skb->sk)->addr)` that
+/// survives `unix_release_sock`), readiness head, and RAII `NET_MEM_CAP` charge
+/// for the payload bytes.
 struct DgramSender {
     budget: Arc<SpinLock<SendBudget>>,
+    bound_name: Arc<SpinLock<UnixName>>,
     poll: KernelPollHead,
     _payload_charge: Charge,
 }
@@ -667,7 +670,7 @@ impl DgramSender {
 }
 
 struct DgramQueueCharged {
-    queue: DgramQueue<InFlightFile, UnixName, DgramSender>,
+    queue: DgramQueue<InFlightFile, (), DgramSender>,
     slot_charge: Charge,
 }
 
@@ -681,9 +684,9 @@ impl DgramQueueCharged {
 
     fn grow_slots(
         &mut self,
-        storage: DgramSlotStorage<InFlightFile, UnixName, DgramSender>,
+        storage: DgramSlotStorage<InFlightFile, (), DgramSender>,
         charge: Charge,
-    ) -> (DgramSlotStorage<InFlightFile, UnixName, DgramSender>, Charge) {
+    ) -> (DgramSlotStorage<InFlightFile, (), DgramSender>, Charge) {
         let before = self.queue.slot_capacity();
         let old = self.queue.grow_slots(storage);
         let charge = swap_if_grew(self.queue.slot_capacity() != before, &mut self.slot_charge, charge);
@@ -691,8 +694,8 @@ impl DgramQueueCharged {
     }
 }
 
-impl AsMut<DgramQueue<InFlightFile, UnixName, DgramSender>> for DgramQueueCharged {
-    fn as_mut(&mut self) -> &mut DgramQueue<InFlightFile, UnixName, DgramSender> {
+impl AsMut<DgramQueue<InFlightFile, (), DgramSender>> for DgramQueueCharged {
+    fn as_mut(&mut self) -> &mut DgramQueue<InFlightFile, (), DgramSender> {
         &mut self.queue
     }
 }
@@ -702,6 +705,9 @@ struct UnixDgramEndpoint {
     queue: SleepMutex<DgramQueueCharged>,
     /// Sender's `sk_sndbuf` budget (level-10c leaf).
     budget: Arc<SpinLock<SendBudget>>,
+    /// Live bound address of this datagram endpoint (level-10c leaf, updated on
+    /// `bind`, retained across `release` for in-flight datagrams' `recvfrom`).
+    bound_name: Arc<SpinLock<UnixName>>,
     /// Notified when `queue` transitions from full to accepting non-mutual senders
     /// (or closes / shuts down reading).
     write_waiter: HeadPollable,
@@ -712,6 +718,7 @@ impl UnixDgramEndpoint {
         Ok(Self {
             queue: SleepMutex::new(DgramQueueCharged::try_new()?),
             budget: Arc::new(SpinLock::new(SendBudget::new(sndbuf))),
+            bound_name: Arc::new(SpinLock::new(UnixName::Unnamed)),
             write_waiter: HeadPollable(KernelPollHead::new()),
         })
     }
@@ -1052,19 +1059,46 @@ impl<P: ConnPair> ConnPhase<Arc<UnixConn<P>>> {
     }
 }
 
+/// Map a sender's live [`UnixName`] to `RecvDone::from`, matching Linux v6.12
+/// `unix_copy_addr` (`net/unix/af_unix.c:2402-2410`): bound sockets copy their
+/// `sockaddr_un` and exact length; unbound sockets (`addr == NULL`) leave
+/// `msg_namelen = 0` (`None`), unlike `unix_getname` (`sizeof(short)` = 2).
+fn recv_from_name(name: UnixName) -> Option<SockAddr> {
+    match name {
+        UnixName::Unnamed => None,
+        bound => Some(SockAddr::Unix(bound)),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum StreamZero {
+    /// A queued head segment was observed (`unix_copy_addr` runs).
+    Data,
+    /// Queue empty and at EOF or zero-buffer short-circuit (no skb read).
+    Eof,
+    /// Queue empty and peer may still write.
+    WouldBlock,
+}
+
 enum StreamStep {
     Copied { copied: usize, faulted_short: bool, wake_peer: bool },
     Eof,
 }
 
-fn recv_stream_zero_once<F>(pair: &SleepMutex<impl AsMut<StreamPair<F>>>, end: End, peek: bool) -> Result<bool, u32> {
+fn recv_stream_zero_once<F>(
+    pair: &SleepMutex<impl AsMut<StreamPair<F>>>,
+    end: End,
+    peek: bool,
+) -> Result<StreamZero, u32> {
     let (done, owned_anc) = {
         let mut g = pair.lock();
         match g.as_mut().recv(end, &mut [], peek, false) {
-            StreamRecvOutcome::Data { ancillary, .. } => Ok((true, ancillary.and_then(RecvAncillary::into_owned))),
-            StreamRecvOutcome::ZeroBuffer | StreamRecvOutcome::Eof => Ok((true, None)),
+            StreamRecvOutcome::Data { ancillary, .. } => {
+                Ok((StreamZero::Data, ancillary.and_then(RecvAncillary::into_owned)))
+            }
+            StreamRecvOutcome::ZeroBuffer | StreamRecvOutcome::Eof => Ok((StreamZero::Eof, None)),
             StreamRecvOutcome::Reset => Err(errno::ECONNRESET),
-            StreamRecvOutcome::WouldBlock => Ok((false, None)),
+            StreamRecvOutcome::WouldBlock => Ok((StreamZero::WouldBlock, None)),
         }
     }?;
     dispose(owned_anc);
@@ -1192,38 +1226,30 @@ struct DgramDequeue<S> {
     wake_writers: bool,
 }
 
-fn recv_dgram_once<F, S>(
-    queue: &SleepMutex<impl AsMut<DgramQueue<F, UnixName, S>>>,
+fn recv_dgram_once<F, A, S>(
+    queue: &SleepMutex<impl AsMut<DgramQueue<F, A, S>>>,
     max_len: usize,
     peek: bool,
     nonblock: bool,
+    sender_from: impl FnOnce(&S) -> Option<SockAddr>,
     copy: impl FnOnce(&[u8]) -> Result<(), u32>,
 ) -> Result<Option<DgramDequeue<S>>, u32> {
     let step = {
         let mut g = queue.lock();
         match g.as_mut().recv_with(max_len, peek, copy)? {
             DgramRecvOutcome::Data {
-                copied,
-                full_len,
-                truncated,
-                addr,
-                sender,
-                ancillary,
-                wake_writers,
-                reclaimed,
-                ..
-            } => Ok(Some((
-                DgramDequeue {
-                    copied,
-                    full_len,
-                    truncated,
-                    from: addr.map(|a| SockAddr::Unix(*a.as_ref())),
-                    sender: sender.into_owned(),
-                    wake_writers,
-                },
-                reclaimed,
-                ancillary.and_then(RecvAncillary::into_owned),
-            ))),
+                copied, full_len, truncated, sender, ancillary, wake_writers, reclaimed, ..
+            } => {
+                // Read the sender's live bound address under Lock 0 (Lock 0 ->
+                // level-10c leaf), matching `unix_copy_addr(msg, skb->sk)`
+                // (Linux v6.12 net/unix/af_unix.c:2402-2410,2474-2478).
+                let from = sender_from(sender.as_ref());
+                Ok(Some((
+                    DgramDequeue { copied, full_len, truncated, from, sender: sender.into_owned(), wake_writers },
+                    reclaimed,
+                    ancillary.and_then(RecvAncillary::into_owned),
+                )))
+            }
             DgramRecvOutcome::Reset => Err(errno::ECONNRESET),
             // Linux v6.12 `unix_dgram_recvmsg`: empty + SHUT_RD returns 0 blocking, -EAGAIN nonblocking.
             DgramRecvOutcome::Eof => {
@@ -1423,6 +1449,7 @@ impl UnixSocket {
             Closed(BoundAddr),
             Stream(Arc<UnixConn<StreamPairCharged>>, End, UnixName),
             Seqpacket(Arc<UnixConn<SeqpacketPairCharged>>, End, UnixName),
+            Dgram(Arc<UnixDgramEndpoint>, UnixName),
         }
 
         let action = match &self.transport {
@@ -1456,7 +1483,7 @@ impl UnixSocket {
                     }
                 }
             }
-            UnixTransport::Dgram { state, .. } => {
+            UnixTransport::Dgram { ep, state } => {
                 let mut st = state.lock();
                 st.common.bind = Bind::Unbound;
                 let bound = result?;
@@ -1464,7 +1491,7 @@ impl UnixSocket {
                     Publish::Closed(bound)
                 } else {
                     st.common.bind = Bind::Bound(bound);
-                    Publish::None
+                    Publish::Dgram(ep.clone(), bound.unix_name())
                 }
             }
         };
@@ -1475,13 +1502,18 @@ impl UnixSocket {
                 Err(errno::EINVAL)
             }
             // Publish late bind outside the socket state lock so peer `getpeername`
-            // sees it live without nesting level-10c locks (af_unix.c:1787-1820).
+            // and `recvfrom` see it live without nesting level-10c locks
+            // (af_unix.c:1787-1820,2402-2410).
             Publish::Stream(conn, end, name) => {
                 conn.set_name_for(end, name);
                 Ok(())
             }
             Publish::Seqpacket(conn, end, name) => {
                 conn.set_name_for(end, name);
+                Ok(())
+            }
+            Publish::Dgram(ep, name) => {
+                *ep.bound_name.lock() = name;
                 Ok(())
             }
         }
@@ -2042,8 +2074,13 @@ impl UnixSocket {
         // Zero-length `recv`/`recvfrom`/`recvmsg`: target 1 (reset, EOF, EAGAIN, or 0 bytes).
         if io.iov.is_empty() {
             loop {
-                if recv_stream_zero_once(&conn.pair, end, peek)? {
-                    return Ok(RecvDone::bytes(0));
+                match recv_stream_zero_once(&conn.pair, end, peek)? {
+                    StreamZero::Data => {
+                        let from = recv_from_name(conn.peer_name_for(end));
+                        return Ok(RecvDone { bytes: 0, msg_flags: 0, from, rights: Vec::new(), creds: None });
+                    }
+                    StreamZero::Eof => return Ok(RecvDone::bytes(0)),
+                    StreamZero::WouldBlock => {}
                 }
                 if io.nonblock {
                     return Err(errno::EAGAIN);
@@ -2114,14 +2151,20 @@ impl UnixSocket {
                         0
                     }
                 };
-                return Ok(RecvDone::bytes(bytes));
+                let from = if bytes > 0 { recv_from_name(conn.peer_name_for(end)) } else { None };
+                return Ok(RecvDone { bytes, msg_flags: 0, from, rights: Vec::new(), creds: None });
             }
         }
 
         // Consuming stream receive: peek -> copy_to_user_partial -> commit under Lock 0.
         let target_len = io.iov.total_len();
         let mut total = 0usize;
+        let mut from: Option<SockAddr> = None;
+        let mut copied_addr = false;
         let mut kbuf = [0u8; 4096];
+        let finish_partial = |total: usize, from: Option<SockAddr>, err: u32| -> Result<RecvDone, u32> {
+            partial(total, err).map(|bytes| RecvDone { bytes, msg_flags: 0, from, rights: Vec::new(), creds: None })
+        };
 
         while total < target_len {
             let chunk_want = (target_len - total).min(kbuf.len());
@@ -2132,6 +2175,12 @@ impl UnixSocket {
 
             match step {
                 Ok(StreamStep::Copied { copied, faulted_short, wake_peer }) => {
+                    if !copied_addr {
+                        // Linux v6.12 net/unix/af_unix.c:2855-2860 (`unix_stream_read_generic`):
+                        // copy the sender's address once, on the first skb read.
+                        from = recv_from_name(conn.peer_name_for(end));
+                        copied_addr = true;
+                    }
                     if wake_peer {
                         conn.poll_for(end.peer()).notify(PollMask::OUT | PollMask::WRNORM);
                     }
@@ -2146,20 +2195,20 @@ impl UnixSocket {
                         break;
                     }
                     if io.nonblock {
-                        return partial(total, errno::EAGAIN).map(RecvDone::bytes);
+                        return finish_partial(total, from, errno::EAGAIN);
                     }
                     if let Err(e) = block_on(&waiter, deadline, || {
                         let g = conn.pair.lock();
                         g.pair.readable(end) || g.pair.err(end)
                     }) {
-                        return partial(total, e).map(RecvDone::bytes);
+                        return finish_partial(total, from, e);
                     }
                 }
-                Err(e) => return partial(total, e).map(RecvDone::bytes),
+                Err(e) => return finish_partial(total, from, e),
             }
         }
 
-        Ok(RecvDone::bytes(total))
+        Ok(RecvDone { bytes: total, msg_flags: 0, from, rights: Vec::new(), creds: None })
     }
 
     fn send_seqpacket(
@@ -2283,7 +2332,11 @@ impl UnixSocket {
                     }
                     let bytes = if io.flags & MSG_TRUNC != 0 { done.full_len } else { done.copied };
                     let msg_flags = if done.truncated { MSG_TRUNC } else { 0 };
-                    return Ok(RecvDone { bytes, msg_flags, from: None, rights: Vec::new(), creds: None });
+                    // Linux v6.12 net/unix/af_unix.c:2555-2580 -> __unix_dgram_recvmsg
+                    // (`unix_copy_addr(msg, skb->sk)`): report peer's live bound name,
+                    // or `None` (`msg_namelen = 0`) if the peer is unbound.
+                    let from = recv_from_name(conn.peer_name_for(end));
+                    return Ok(RecvDone { bytes, msg_flags, from, rights: Vec::new(), creds: None });
                 }
                 Ok(None) => return Ok(RecvDone::bytes(0)),
                 Err(errno::EAGAIN) => {
@@ -2362,13 +2415,16 @@ impl UnixSocket {
         }
         let cred = current_ucred();
         let anc = io.creds.map(|c| Ancillary::from_cred(to_unix_cred(c)));
-        let sender_handle =
-            DgramSender { budget: Arc::clone(&ep.budget), poll: self.poll.clone(), _payload_charge: payload_charge };
+        let sender_handle = DgramSender {
+            budget: Arc::clone(&ep.budget),
+            bound_name: Arc::clone(&ep.bound_name),
+            poll: self.poll.clone(),
+            _payload_charge: payload_charge,
+        };
         let mut dgram = Some(Datagram::new(payload, None, sender_handle, cred, anc));
 
-        // Stage 3 (`restart:`, af_unix.c:2046): resolve destination and bound
-        // sender address fresh on every attempt, never carrying a stale target
-        // across any wait.
+        // Stage 3 (`restart:`, af_unix.c:2046): resolve destination fresh on
+        // every attempt, never carrying a stale target across any wait.
         let res = (|| {
             let mut prev_named_target: Option<Arc<UnixSocket>> = None;
             loop {
@@ -2378,13 +2434,7 @@ impl UnixSocket {
                 if ep.queue.lock().queue.send_shutdown() {
                     return Err(errno::EPIPE);
                 }
-                let (sender_name, connected_peer) = {
-                    let st = state.lock();
-                    (st.common.bind.bound().map(|b| b.unix_name()), st.dgram.peer.peer().cloned())
-                };
-                if let Some(d) = dgram.as_mut() {
-                    d.addr = sender_name;
-                }
+                let connected_peer = state.lock().dgram.peer.peer().cloned();
                 let target = match dest_name {
                     Some(name) => match lookup_unix_target(&name, UnixType::Dgram) {
                         Ok(t) => t,
@@ -2541,12 +2591,19 @@ impl UnixSocket {
         let max_len = io.iov.total_len();
 
         loop {
-            match recv_dgram_once(&ep.queue, max_len, peek, io.nonblock, |slice| {
-                if !slice.is_empty() {
-                    io.iov.copy_to_user(0, slice)?;
-                }
-                Ok(())
-            }) {
+            match recv_dgram_once(
+                &ep.queue,
+                max_len,
+                peek,
+                io.nonblock,
+                |s| recv_from_name(*s.bound_name.lock()),
+                |slice| {
+                    if !slice.is_empty() {
+                        io.iov.copy_to_user(0, slice)?;
+                    }
+                    Ok(())
+                },
+            ) {
                 Ok(Some(done)) => {
                     if let Some(sender) = done.sender {
                         sender.refund(done.full_len);
@@ -2742,8 +2799,8 @@ impl SockOps for UnixSocket {
 
     fn peer_name(&self) -> Result<SockAddr, u32> {
         let peer = match &self.transport {
-            UnixTransport::Stream(st) => st.lock().phase.clone().connected().map(|(c, e)| c.peer_name_for(e)),
-            UnixTransport::Seqpacket(st) => st.lock().phase.clone().connected().map(|(c, e)| c.peer_name_for(e)),
+            UnixTransport::Stream(st) => Self::phase_of(st).connected().map(|(c, e)| c.peer_name_for(e)),
+            UnixTransport::Seqpacket(st) => Self::phase_of(st).connected().map(|(c, e)| c.peer_name_for(e)),
             UnixTransport::Dgram { state, .. } => {
                 let peer = state.lock().dgram.peer.peer().map(|p| p.sock.clone());
                 peer.map(|p| p.bound_unix_name())
@@ -2980,6 +3037,11 @@ crate::ktest!(
 crate::ktest!(
     fn wait_loop_rechecks_peer_bind_and_seqpacket_reset() {
         ktests::wait_loop_rechecks_peer_bind_and_seqpacket_reset()
+    }
+);
+crate::ktest!(
+    fn connected_receives_report_the_sender_address() {
+        ktests::connected_receives_report_the_sender_address()
     }
 );
 
@@ -3723,10 +3785,17 @@ mod ktests {
         let outcome = dgram_q.lock().0.send_charged(&mut budget, dgram, false);
         kassert!(matches!(outcome, DgramSendOutcome::Sent(2)));
         let mut got = [0u8; 4];
-        let done = recv_dgram_once(&dgram_q, 4, false, true, |s| {
-            got[..s.len()].copy_from_slice(s);
-            Ok(())
-        })
+        let done = recv_dgram_once(
+            &dgram_q,
+            4,
+            false,
+            true,
+            |_| None,
+            |s| {
+                got[..s.len()].copy_from_slice(s);
+                Ok(())
+            },
+        )
         .map_err(|_| "recv_dgram_once")?
         .ok_or("expected datagram")?;
         kassert_eq!(done.copied, 2);
@@ -3782,7 +3851,7 @@ mod ktests {
             stream_p.lock().0.send(End::A, b"z", cred, Some(Ancillary::from_fds(alloc::vec![probe2]))),
             StreamSendOutcome::Sent(1)
         ));
-        kassert_eq!(recv_stream_zero_once(&stream_p, End::B, false), Ok(true));
+        kassert_eq!(recv_stream_zero_once(&stream_p, End::B, false), Ok(StreamZero::Data));
         kassert_eq!(total.load(Ordering::SeqCst), 2);
         kassert_eq!(unlocked.load(Ordering::SeqCst), 2);
         Ok(())
@@ -4281,6 +4350,170 @@ mod ktests {
                 kassert_eq!(a.get_opt(SockOpt::Error), Ok(OptVal::Int(0)));
                 kassert_eq!(test_send(&*a, base, 1, true), Err(errno::EPIPE));
                 a.release();
+            }
+            Ok(())
+        })?
+    }
+
+    pub(super) fn connected_receives_report_the_sender_address() -> crate::ktest::TestResult {
+        use crate::net::sock::{UserIovec, UserSpan};
+
+        process::in_test_process(|_| {
+            let recv_done = |sock: &dyn SockOps, base: u64, len: usize, flags: u32| {
+                let spans = if len == 0 { alloc::vec![] } else { alloc::vec![UserSpan { base, len }] };
+                let mut io = RecvIo { iov: UserIovec::new(&spans), flags, nonblock: true };
+                sock.recv(&mut io)
+            };
+            let base = process::KTEST_USER_VA;
+            let _ = copy_to_user(base, b"hello");
+
+            for (kind, tag) in [(SockKind::Stream, "s"), (SockKind::Seqpacket, "q")] {
+                // 1. Unbound sender (socketpair): `unix_copy_addr` leaves
+                //    `msg_namelen = 0` (`from: None`) when `addr == NULL`.
+                {
+                    let (a, b) = UnixSocket::new_pair(kind).map_err(|_| "pair")?;
+                    kassert_eq!(test_send(&*a, base, 5, true), Ok(5));
+                    let peeked = recv_done(&*b, base + 4096, 16, MSG_PEEK).map_err(|_| "peek unbound")?;
+                    kassert_eq!(peeked.bytes, 5);
+                    kassert_eq!(peeked.from, None);
+                    let got = recv_done(&*b, base + 4096, 16, 0).map_err(|_| "recv unbound")?;
+                    kassert_eq!(got.bytes, 5);
+                    kassert_eq!(got.from, None);
+
+                    // Late bind after send: `unix_copy_addr` reads `skb->sk`'s
+                    // address live at receive time.
+                    kassert_eq!(test_send(&*a, base, 5, true), Ok(5));
+                    let late_tag = alloc::format!("ktest-recv-late-{tag}");
+                    let late_addr = SockAddr::Unix(UnixName::abstract_name(late_tag.as_bytes()).unwrap());
+                    a.bind(&late_addr).map_err(|_| "late bind")?;
+                    let got = recv_done(&*b, base + 4096, 16, 0).map_err(|_| "recv late")?;
+                    kassert_eq!(got.bytes, 5);
+                    kassert_eq!(got.from, Some(late_addr));
+                    let mut enc = [0u8; SOCKADDR_UN_LEN + 1];
+                    kassert_eq!(got.from.unwrap().encode(&mut enc), 2 + 1 + late_tag.len());
+                    kassert_eq!(u16::from_ne_bytes([enc[0], enc[1]]), AF_UNIX);
+                    kassert_eq!(enc[2], 0);
+                    kassert_eq!(&enc[3..3 + late_tag.len()], late_tag.as_bytes());
+                    a.release();
+                    b.release();
+                }
+
+                // 2. Bound abstract client + bound abstract server: both ends
+                //    report the peer's bound address (including MSG_PEEK,
+                //    stream zero-length recv with queued data, and after peer
+                //    close), while EOF reports `from: None`.
+                {
+                    let srv_tag = alloc::format!("ktest-recv-abs-srv-{tag}");
+                    let cli_tag = alloc::format!("ktest-recv-abs-cli-{tag}");
+                    let srv_addr = SockAddr::Unix(UnixName::abstract_name(srv_tag.as_bytes()).unwrap());
+                    let cli_addr = SockAddr::Unix(UnixName::abstract_name(cli_tag.as_bytes()).unwrap());
+                    let srv = UnixSocket::new_unbound(kind).map_err(|_| "srv")?;
+                    srv.bind(&srv_addr).map_err(|_| "bind srv")?;
+                    srv.listen(4).map_err(|_| "listen")?;
+                    let cli = UnixSocket::new_unbound(kind).map_err(|_| "cli")?;
+                    cli.bind(&cli_addr).map_err(|_| "bind cli")?;
+                    cli.connect(&srv_addr, false).map_err(|_| "connect")?;
+                    let (acc, _) = srv.accept(true).map_err(|_| "accept")?;
+
+                    kassert_eq!(test_send(&*cli, base, 5, true), Ok(5));
+                    let peeked = recv_done(&*acc, base + 4096, 16, MSG_PEEK).map_err(|_| "peek abs")?;
+                    kassert_eq!(peeked.bytes, 5);
+                    kassert_eq!(peeked.from, Some(cli_addr));
+                    if kind == SockKind::Stream {
+                        let zero = recv_done(&*acc, base + 4096, 0, 0).map_err(|_| "zero queued")?;
+                        kassert_eq!(zero.bytes, 0);
+                        kassert_eq!(zero.from, Some(cli_addr));
+                    }
+                    // Peer's bound name survives peer close while data remains queued.
+                    kassert_eq!(test_send(&*acc, base, 5, true), Ok(5));
+                    let from_srv = recv_done(&*cli, base + 4096, 16, 0).map_err(|_| "cli recv")?;
+                    kassert_eq!(from_srv.bytes, 5);
+                    kassert_eq!(from_srv.from, Some(srv_addr));
+                    cli.release();
+                    let after_close = recv_done(&*acc, base + 4096, 16, 0).map_err(|_| "recv after close")?;
+                    kassert_eq!(after_close.bytes, 5);
+                    kassert_eq!(after_close.from, Some(cli_addr));
+                    // EOF: no skb read -> `from: None`.
+                    let eof = recv_done(&*acc, base + 4096, 16, 0).map_err(|_| "eof")?;
+                    kassert_eq!(eof.bytes, 0);
+                    kassert_eq!(eof.from, None);
+                    if kind == SockKind::Stream {
+                        let zero_eof = recv_done(&*acc, base + 4096, 0, 0).map_err(|_| "zero eof")?;
+                        kassert_eq!(zero_eof.bytes, 0);
+                        kassert_eq!(zero_eof.from, None);
+                    }
+                    acc.release();
+                    srv.release();
+                }
+
+                // 3. Bound path client + bound path server on `/tmp`.
+                {
+                    let srv_path = alloc::format!("/tmp/ktest-recv-srv-{tag}.sock");
+                    let cli_path = alloc::format!("/tmp/ktest-recv-cli-{tag}.sock");
+                    let _ = lumen_vfs::unlink_at(tables(), None, srv_path.as_bytes(), false);
+                    let _ = lumen_vfs::unlink_at(tables(), None, cli_path.as_bytes(), false);
+                    let srv_addr = SockAddr::Unix(UnixName::path(srv_path.as_bytes()).unwrap());
+                    let cli_addr = SockAddr::Unix(UnixName::path(cli_path.as_bytes()).unwrap());
+                    let srv = UnixSocket::new_unbound(kind).map_err(|_| "path srv")?;
+                    srv.bind(&srv_addr).map_err(|_| "bind path srv")?;
+                    srv.listen(4).map_err(|_| "listen path")?;
+                    let cli = UnixSocket::new_unbound(kind).map_err(|_| "path cli")?;
+                    cli.bind(&cli_addr).map_err(|_| "bind path cli")?;
+                    cli.connect(&srv_addr, false).map_err(|_| "connect path")?;
+                    let (acc, _) = srv.accept(true).map_err(|_| "accept path")?;
+
+                    kassert_eq!(test_send(&*cli, base, 5, true), Ok(5));
+                    let got = recv_done(&*acc, base + 4096, 16, 0).map_err(|_| "recv path cli")?;
+                    kassert_eq!(got.bytes, 5);
+                    kassert_eq!(got.from, Some(cli_addr));
+                    let mut enc = [0u8; SOCKADDR_UN_LEN + 1];
+                    kassert_eq!(got.from.unwrap().encode(&mut enc), 2 + cli_path.len() + 1);
+                    kassert_eq!(&enc[2..2 + cli_path.len()], cli_path.as_bytes());
+                    kassert_eq!(enc[2 + cli_path.len()], 0);
+
+                    kassert_eq!(test_send(&*acc, base, 5, true), Ok(5));
+                    let reply = recv_done(&*cli, base + 4096, 16, 0).map_err(|_| "recv path srv")?;
+                    kassert_eq!(reply.bytes, 5);
+                    kassert_eq!(reply.from, Some(srv_addr));
+                    kassert_eq!(reply.from.unwrap().encode(&mut enc), 2 + srv_path.len() + 1);
+
+                    cli.release();
+                    acc.release();
+                    srv.release();
+                    let _ = lumen_vfs::unlink_at(tables(), None, srv_path.as_bytes(), false);
+                    let _ = lumen_vfs::unlink_at(tables(), None, cli_path.as_bytes(), false);
+                }
+            }
+
+            // 4. Datagram confirmation: unbound (`from: None`), late bind
+            //    after send (`unix_copy_addr` live read), bound zero-length
+            //    datagram, and EOF (`from: None`).
+            {
+                let (a, b) = UnixSocket::new_pair(SockKind::Dgram).map_err(|_| "dg pair")?;
+                kassert_eq!(test_send(&*a, base, 5, true), Ok(5));
+                let got = recv_done(&*b, base + 4096, 16, 0).map_err(|_| "dg unbound")?;
+                kassert_eq!(got.bytes, 5);
+                kassert_eq!(got.from, None);
+
+                kassert_eq!(test_send(&*a, base, 5, true), Ok(5));
+                let dg_addr = SockAddr::Unix(UnixName::abstract_name(b"ktest-recv-dg-late").unwrap());
+                a.bind(&dg_addr).map_err(|_| "dg late bind")?;
+                // Zero-length datagram from bound sender still carries sender's address.
+                kassert_eq!(test_send(&*a, base, 0, true), Ok(0));
+                a.release();
+                let got_late = recv_done(&*b, base + 4096, 16, 0).map_err(|_| "dg late")?;
+                kassert_eq!(got_late.bytes, 5);
+                kassert_eq!(got_late.from, Some(dg_addr));
+                let got_zero = recv_done(&*b, base + 4096, 16, 0).map_err(|_| "dg zero")?;
+                kassert_eq!(got_zero.bytes, 0);
+                kassert_eq!(got_zero.from, Some(dg_addr));
+                b.shutdown(ShutdownHow::Read).map_err(|_| "dg shut rd")?;
+                let eof_spans = [UserSpan { base: base + 4096, len: 16 }];
+                let mut eof_io = RecvIo { iov: UserIovec::new(&eof_spans), flags: 0, nonblock: false };
+                let dg_eof = b.recv(&mut eof_io).map_err(|_| "dg eof")?;
+                kassert_eq!(dg_eof.bytes, 0);
+                kassert_eq!(dg_eof.from, None);
+                b.release();
             }
             Ok(())
         })?
