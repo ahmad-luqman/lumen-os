@@ -42,7 +42,7 @@ and keeps the re-run's artifacts and `ktest.tap` apart in
 `build/test-artifacts-tcg/` via `LUMEN_ARTIFACTS_DIR`). Don't set it on a
 first run: the ktests' TAP then goes there too, not to
 `build/test-results/ktest.tap`, so `make status` shows them as not run (and
-says why). Heavy rows need results stamped with HEAD; otherwise they show not run.
+says why). Heavy rows need results stamped with clean HEAD; otherwise they show not run.
 See [the feature README](tests/features/README.md) for status refreshes.
 
 Prerequisites: rustup (the toolchain installs itself from
@@ -112,8 +112,8 @@ Each rule exists because breaking it caused a real bug in v1.
    **Don't commit `docs/STATUS.md` in feature PRs**: CI's feature gate
    (`make status-check`) fails the PR if any listed PR feature isn't passing, and
    the committed STATUS.md is refreshed on main (`make status`, after tests) by the
-   lead. `make status` also writes failed/missing rows without KVM; see the
-   [feature README](tests/features/README.md).
+   lead. It writes failing and not-run rows too; heavy rows need a run stamped
+   with clean HEAD. See the [feature README](tests/features/README.md).
 5. Open a PR that says `Fixes #<n>`, lists what is tested (by test name), and
    notes anything not yet tested. CI must be green; a reviewer agent or a human
    reviews before merge.

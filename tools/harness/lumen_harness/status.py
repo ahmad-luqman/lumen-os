@@ -11,7 +11,8 @@ Inputs (`make test` and `make test-heavy`; JUnit suites carry a commit stamp):
 
 Features in tests/features/*.toml map to tests. A feature is passing only if
 all its patterns match evidence and every match passed. Heavy features name
-only scenarios, with evidence from a heavy report stamped with this HEAD.
+only scenarios, with evidence stamped with a clean HEAD. Writes apply the same
+freshness check to PR scenarios; the PR gate keeps its last-run policy.
 
 `--check --tier pr|heavy|all` fails if any selected feature is not passing.
 `--write --tier all` writes failing and missing rows too, including absent/stale heavy
@@ -34,33 +35,40 @@ from . import BUILD_DIR, REPO_ROOT, rerun_dir, tap
 RESULTS = BUILD_DIR / "test-results"
 STATUS_MD = REPO_ROOT / "docs" / "STATUS.md"
 FEATURES_DIR = REPO_ROOT / "tests" / "features"
-TIERS = ("pr", "heavy", "all")
+FEATURE_TIERS = ("pr", "heavy")
+SELECTIONS = (*FEATURE_TIERS, "all")
+COMMIT_PROPERTY = "commit"
+SCENARIO_REPORTS = {"pr": "scenarios.xml", "heavy": "scenarios-heavy.xml"}
 
 ICON = {
     "pass": "passing",
     "fail": "**FAILING**",
     "missing": "not run",
     "heavy_missing": "not run (no heavy results for this commit)",
+    "scenario_missing": "not run (no results for this commit)",
 }
 
 
 def current_commit() -> str:
-    """The checkout's HEAD, used to identify evidence from this commit."""
-    return subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+    """HEAD with a -dirty suffix when tracked files differ; Git errors propagate."""
+    commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True).strip()
+    dirty = subprocess.check_output(
+        ["git", "status", "--porcelain", "--untracked-files=no"], cwd=REPO_ROOT, text=True
+    )
+    return f"{commit}-dirty" if dirty else commit
 
 
-def heavy_results_current() -> bool:
-    """Every suite in the heavy report must carry exactly this HEAD's stamp."""
-    path = RESULTS / "scenarios-heavy.xml"
-    if not path.exists():
+def report_is_current(path: Path, commit: str) -> bool:
+    """Every suite must carry the clean checkout's exact stamp; dirty runs never match."""
+    if commit.endswith("-dirty") or not path.exists():
         return False
     try:
         suites = list(ET.parse(path).iter("testsuite"))
     except ET.ParseError:
         return False
-    commit = current_commit()
     return bool(suites) and all(
-        [p.get("value") for p in suite.findall("./properties/property[@name='commit']")] == [commit]
+        [p.get("value") for p in suite.findall(f"./properties/property[@name='{COMMIT_PROPERTY}']")]
+        == [commit]
         for suite in suites
     )
 
@@ -79,14 +87,20 @@ def junit_results(path: Path, prefix: str) -> dict[str, bool]:
     return out
 
 
-def collect_results(tier: str) -> dict[str, bool]:
+def collect_results(tier: str, *, freshness: dict[str, bool] | None = None) -> dict[str, bool]:
     """Read current results; scenario evidence stays within the requested tier."""
-    results: dict[str, bool] = {}
-    if tier not in TIERS:
+    if tier not in SELECTIONS:
         raise ValueError(f"unknown status tier {tier!r}")
-    if tier in ("pr", "all"):
+    if freshness is None:
+        freshness = {}
+        if tier in ("heavy", "all"):
+            freshness["heavy"] = report_is_current(
+                RESULTS / SCENARIO_REPORTS["heavy"], current_commit()
+            )
+    results: dict[str, bool] = {}
+    if tier in ("pr", "all") and freshness.get("pr", True):
         results |= junit_results(RESULTS / "scenarios.xml", "scenario")
-    if tier in ("heavy", "all") and heavy_results_current():
+    if tier in ("heavy", "all") and freshness["heavy"]:
         results |= junit_results(RESULTS / "scenarios-heavy.xml", "scenario")
     if tier == "heavy":
         return results
@@ -128,15 +142,20 @@ def load_features() -> list[dict]:
             unknown = f.keys() - {"name", "milestone", "tests", "tier"}
             if unknown:
                 raise ValueError(f"{path}: unknown feature keys: {', '.join(sorted(unknown))}")
-            tier = f.get("tier", "pr")
-            if tier not in TIERS or tier == "all":
-                raise ValueError(f"{path}: unknown feature tier {tier!r} (expected pr or heavy)")
-            if tier == "heavy" and (
-                not f["tests"] or any(not p.startswith("scenario:") for p in f["tests"])
+            missing = {"name", "milestone", "tests"} - f.keys()
+            if missing:
+                raise ValueError(f"{path}: missing feature keys: {', '.join(sorted(missing))}")
+            if (
+                not isinstance(f["tests"], list)
+                or not f["tests"]
+                or not all(isinstance(p, str) and p for p in f["tests"])
             ):
-                raise ValueError(
-                    f"{path}: heavy features may list only scenario: patterns (at least one required)"
-                )
+                raise ValueError(f"{path}: feature tests must be a non-empty list of test patterns")
+            tier = f.get("tier", "pr")
+            if tier not in FEATURE_TIERS:
+                raise ValueError(f"{path}: unknown feature tier {tier!r} (expected pr or heavy)")
+            if tier == "heavy" and any(not p.startswith("scenario:") for p in f["tests"]):
+                raise ValueError(f"{path}: heavy features may list only scenario: patterns")
             features.append({**f, "area": path.stem, "tier": tier})
     return features
 
@@ -153,7 +172,7 @@ def render(evaluated: list[tuple[dict, str]]) -> str:
         "",
         "Only features with automated tests appear here (hard rule 1). Planned work",
         "is in [ROADMAP.md](ROADMAP.md). PR and heavy features have separate CI gates;",
-        "`make status` writes failures and missing results too. Heavy results must match HEAD.",
+        "`make status` writes failures and missing results too. Scenario results must match a clean HEAD.",
         "",
         "| Milestone | Area | Feature | Status | Tests |",
         "|---|---|---|---|---|",
@@ -200,8 +219,6 @@ def missing_tap_hint(bad: list[dict]) -> str | None:
 def run_status(write: bool, check: bool, tier: str | None = None) -> int:
     if tier is None:
         tier = "all" if write else "pr"
-    if tier not in TIERS:
-        raise ValueError(f"unknown status tier {tier!r}")
     if write and tier != "all":
         print("status: --write needs --tier all", file=sys.stderr)
         return 1
@@ -217,10 +234,26 @@ def run_status(write: bool, check: bool, tier: str | None = None) -> int:
     except ValueError as error:
         print(f"status: {error}", file=sys.stderr)
         return 1
-    by_tier = {t: collect_results(t) for t in {f["tier"] for f in features}}
-    evaluated = [(f, feature_status(f["tests"], by_tier[f["tier"]])) for f in features]
-    if "heavy" in by_tier and not heavy_results_current():
-        evaluated = [(f, "heavy_missing" if f["tier"] == "heavy" else st) for f, st in evaluated]
+    selected_tiers = {f["tier"] for f in features}
+    freshness = {}
+    if write or "heavy" in selected_tiers:
+        commit = current_commit()
+        freshness = {
+            t: report_is_current(RESULTS / SCENARIO_REPORTS[t], commit)
+            for t in selected_tiers
+            if write or t == "heavy"
+        }
+    by_tier = {t: collect_results(t, freshness=freshness) for t in selected_tiers}
+    evaluated = []
+    for f in features:
+        st = feature_status(f["tests"], by_tier[f["tier"]])
+        if (
+            st == "missing"
+            and not freshness.get(f["tier"], True)
+            and any(p.startswith("scenario:") for p in f["tests"])
+        ):
+            st = "heavy_missing" if f["tier"] == "heavy" else "scenario_missing"
+        evaluated.append((f, st))
     text = render(evaluated)
     if summary := os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(summary, "a") as fh:

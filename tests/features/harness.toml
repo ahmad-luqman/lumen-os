@@ -396,7 +396,7 @@ milestone = "M9"
 tests = [
     "harness:test_status::test_heavy_tier_is_gated_apart[*]",
     "harness:test_status::test_a_tier_does_not_read_the_other_report",
-    "harness:test_status::test_unknown_feature_tiers_fail_the_gate",
+    "harness:test_status::test_unknown_feature_tiers_fail_the_gate[*]",
     "harness:test_status::test_status_write_includes_failures_and_missing_heavy_results[*]",
     "harness:test_status::test_unstamped_or_conflicting_heavy_commits_are_not_evidence[*]",
     "harness:test_status::test_every_heavy_suite_must_match_head",
@@ -409,4 +409,21 @@ tests = [
     "harness:test_ci_config::test_heavy_workflow_is_pinned_and_kvm_only",
     "harness:test_ci_config::test_heavy_target_preserves_pr_evidence_and_propagates_errors",
     "harness:test_ci_config::test_scenario_markers_select_disjoint_tiers_and_allow_empty_heavy",
+]
+
+[[feature]]
+name = "Heavy tier review (#486): dirty-run stamps are rejected, STATUS writes validate PR scenario commits, incomplete manifests fail closed, and PRs skip heavy builds unless their diff can change the heavy tier"
+milestone = "M9"
+tests = [
+    "harness:test_status::test_commit_stamp_marks_tracked_changes[*]",
+    "harness:test_status::test_commit_stamp_propagates_git_errors",
+    "harness:test_status::test_dirty_checkout_never_accepts_heavy_evidence[*]",
+    "harness:test_status::test_a_heavy_report_without_suites_is_unstamped[*]",
+    "harness:test_status::test_incomplete_features_fail_with_a_status_message[*]",
+    "harness:test_status::test_status_write_checks_pr_scenario_commit_but_pr_gate_does_not[*]",
+    "harness:test_status::test_status_computes_scenario_freshness_once",
+    "harness:test_ci_config::test_heavy_pr_filter_selects_only_relevant_changes[*]",
+    "harness:test_ci_config::test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status[*]",
+    "harness:test_ci_config::test_heavy_manual_and_nightly_runs_bypass_the_diff[*]",
+    "harness:test_ci_config::test_heavy_pr_filter_git_failure_is_not_a_successful_skip",
 ]

@@ -1,5 +1,7 @@
 """STATUS.md must only say "passing" when every listed test ran and passed."""
 
+import subprocess
+
 import pytest
 from lumen_harness import status
 from lumen_harness.status import feature_status, pattern_matches
@@ -176,14 +178,15 @@ def test_a_tier_does_not_read_the_other_report(results_dir):
     assert status.run_status(write=False, check=True, tier="heavy") == 0
 
 
-def test_unknown_feature_tiers_fail_the_gate(results_dir, capsys):
+@pytest.mark.parametrize("tier", ["hevy", "all"])
+def test_unknown_feature_tiers_fail_the_gate(results_dir, capsys, tier):
     feature = results_dir.parent / "features/demo.toml"
-    feature.write_text(feature.read_text() + 'tier = "hevy"\n')
+    feature.write_text(feature.read_text() + f'tier = "{tier}"\n')
     assert status.run_status(write=False, check=True, tier="pr") == 1
-    assert "unknown feature tier 'hevy'" in capsys.readouterr().err
+    assert f"unknown feature tier {tier!r}" in capsys.readouterr().err
 
 
-@pytest.mark.parametrize("commit", [None, "old", "head"])
+@pytest.mark.parametrize("commit", [None, "old", "head-dirty", "head"])
 @pytest.mark.parametrize("outcome", ["pass", "fail"])
 def test_status_write_includes_failures_and_missing_heavy_results(
     results_dir, monkeypatch, capsys, commit, outcome
@@ -211,13 +214,12 @@ def test_status_write_includes_failures_and_missing_heavy_results(
     text = output.read_text()
     assert "old passing rows" not in text
     assert "| Thing | **FAILING** |" in text
-    expected = (
-        "not run (no heavy results for this commit)"
-        if commit != "head"
-        else "**FAILING**"
-        if outcome == "fail"
-        else "passing"
-    )
+    if commit != "head":
+        expected = "not run (no heavy results for this commit)"
+    elif outcome == "fail":
+        expected = "**FAILING**"
+    else:
+        expected = "passing"
     assert f"| Heavy | {expected} |" in text
     assert ("no heavy results for this commit" in capsys.readouterr().err) == (commit != "head")
     assert status.run_status(write=False, check=True, tier="heavy") == (
@@ -254,9 +256,9 @@ def test_every_heavy_suite_must_match_head(results_dir):
     assert status.collect_results("heavy") == {}
 
 
-@pytest.mark.parametrize("prefix", ["ktest", "harness", "cargo", "audit", None])
+@pytest.mark.parametrize("prefix", ["ktest", "harness", "cargo", "audit"])
 def test_heavy_features_reject_non_scenario_patterns(results_dir, prefix):
-    patterns = f'["scenario:test_x::t", "{prefix}:t"]' if prefix else "[]"
+    patterns = f'["scenario:test_x::t", "{prefix}:t"]'
     (results_dir.parent / "features/demo.toml").write_text(
         f'[[feature]]\nname = "Heavy"\nmilestone = "M9"\ntier = "heavy"\ntests = {patterns}\n'
     )
@@ -312,3 +314,114 @@ def test_status_write_requires_all_tier_selection(results_dir, monkeypatch, caps
     monkeypatch.setattr("sys.argv", ["lumen_harness", "status", "--write"])
     assert main() == 0
     assert "| Thing | not run |" in output.read_text()
+
+
+@pytest.mark.parametrize(
+    "dirty", ["", " M tools/harness/lumen_harness/status.py\n", "M  tracked.py\n"]
+)
+def test_commit_stamp_marks_tracked_changes(monkeypatch, dirty):
+    calls = []
+
+    def git(args, *, cwd, text):
+        assert cwd == status.REPO_ROOT and text is True
+        calls.append(args)
+        if args == ["git", "rev-parse", "HEAD"]:
+            return "head\n"
+        assert args == ["git", "status", "--porcelain", "--untracked-files=no"]
+        return dirty
+
+    monkeypatch.setattr(status.subprocess, "check_output", git)
+    assert status.current_commit() == ("head-dirty" if dirty else "head")
+    assert len(calls) == 2
+
+
+def test_commit_stamp_propagates_git_errors(monkeypatch):
+    def not_a_checkout(*args, **kwargs):
+        raise subprocess.CalledProcessError(128, "git")
+
+    monkeypatch.setattr(status.subprocess, "check_output", not_a_checkout)
+    with pytest.raises(subprocess.CalledProcessError):
+        status.current_commit()
+
+
+@pytest.mark.parametrize("report_commit", ["head", "head-dirty"])
+def test_dirty_checkout_never_accepts_heavy_evidence(results_dir, monkeypatch, report_commit):
+    monkeypatch.setattr(status, "current_commit", lambda: "head-dirty")
+    (results_dir / "scenarios-heavy.xml").write_text(
+        f'<testsuite><properties><property name="commit" value="{report_commit}"/></properties>'
+        '<testcase classname="test_x" name="t"/></testsuite>'
+    )
+    assert status.collect_results("heavy") == {}
+
+
+@pytest.mark.parametrize("report", ["<testsuites/>", "not XML"])
+def test_a_heavy_report_without_suites_is_unstamped(results_dir, report):
+    path = results_dir / "scenarios-heavy.xml"
+    path.write_text(report)
+    assert not status.report_is_current(path, "head")
+    assert status.collect_results("heavy") == {}
+
+
+@pytest.mark.parametrize("tier", status.FEATURE_TIERS)
+@pytest.mark.parametrize("problem", ["name", "milestone", "tests", "empty tests"])
+def test_incomplete_features_fail_with_a_status_message(results_dir, capsys, tier, problem):
+    fields = {
+        "name": 'name = "Thing"',
+        "milestone": 'milestone = "M9"',
+        "tier": f'tier = "{tier}"',
+        "tests": 'tests = ["scenario:test_x::t"]',
+    }
+    if problem == "empty tests":
+        fields["tests"] = "tests = []"
+        message = "feature tests must be a non-empty list"
+    else:
+        del fields[problem]
+        message = f"missing feature keys: {problem}"
+    (results_dir.parent / "features/demo.toml").write_text(
+        "[[feature]]\n" + "\n".join(fields.values()) + "\n"
+    )
+    assert status.run_status(write=False, check=True, tier=tier) == 1
+    error = capsys.readouterr().err
+    assert error.startswith("status: ") and message in error
+    assert "KeyError" not in error
+
+
+@pytest.mark.parametrize("commit", [None, "old", "head-dirty", "head"])
+def test_status_write_checks_pr_scenario_commit_but_pr_gate_does_not(
+    results_dir, monkeypatch, commit
+):
+    (results_dir.parent / "features/pr.toml").write_text(
+        '[[feature]]\nname="Scenario"\nmilestone="M9"\ntests=["scenario:test_x::t"]\n'
+    )
+    (results_dir / "harness.xml").write_text(
+        '<testsuite><testcase classname="test_x" name="t"/></testsuite>'
+    )
+    stamp = f'<properties><property name="commit" value="{commit}"/></properties>' if commit else ""
+    (results_dir / "scenarios.xml").write_text(
+        f'<testsuite>{stamp}<testcase classname="test_x" name="t"/></testsuite>'
+    )
+    output = results_dir.parent / "STATUS.md"
+    monkeypatch.setattr(status, "STATUS_MD", output)
+    monkeypatch.setattr(status, "REPO_ROOT", results_dir.parent)
+    assert status.run_status(write=False, check=True, tier="pr") == 0
+    assert status.run_status(write=True, check=False) == 0
+    expected = "passing" if commit == "head" else "not run (no results for this commit)"
+    assert f"| Scenario | {expected} |" in output.read_text()
+    assert "| Thing | passing |" in output.read_text()  # Host evidence is unchanged.
+
+
+def test_status_computes_scenario_freshness_once(results_dir, monkeypatch):
+    (results_dir.parent / "features/heavy.toml").write_text(
+        '[[feature]]\nname="Heavy"\nmilestone="M9"\ntier="heavy"\ntests=["scenario:test_x::t"]\n'
+    )
+    calls = []
+
+    def fresh(path, commit):
+        calls.append((path.name, commit))
+        return False
+
+    monkeypatch.setattr(status, "report_is_current", fresh)
+    monkeypatch.setattr(status, "STATUS_MD", results_dir.parent / "STATUS.md")
+    monkeypatch.setattr(status, "REPO_ROOT", results_dir.parent)
+    assert status.run_status(write=True, check=False) == 0
+    assert sorted(calls) == [("scenarios-heavy.xml", "head"), ("scenarios.xml", "head")]

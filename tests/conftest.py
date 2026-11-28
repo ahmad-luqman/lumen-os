@@ -31,7 +31,7 @@ from lumen_harness.qemu import (
     default_accel,
     environment,
 )
-from lumen_harness.status import current_commit
+from lumen_harness.status import COMMIT_PROPERTY, current_commit
 
 ISOS = {
     "interactive": BUILD_DIR / "lumen.iso",
@@ -52,6 +52,8 @@ def pytest_sessionstart(session: pytest.Session):
     config = session.config
     if not hasattr(config, "workerinput") and (path := config.getoption("xmlpath")):
         Path(path).unlink(missing_ok=True)
+        # Outside a Git checkout this raises INTERNALERROR: fail closed rather
+        # than producing a --junitxml report that could claim an unknown commit.
         config.stash[_JUNIT_COMMIT] = current_commit()
 
 
@@ -69,10 +71,10 @@ def pytest_sessionfinish(session: pytest.Session):
                 if properties is None:
                     properties = ET.Element("properties")
                     suite.insert(0, properties)
-                for prop in properties.findall("property[@name='commit']"):
+                for prop in properties.findall(f"property[@name='{COMMIT_PROPERTY}']"):
                     properties.remove(prop)
                 ET.SubElement(
-                    properties, "property", name="commit", value=config.stash[_JUNIT_COMMIT]
+                    properties, "property", name=COMMIT_PROPERTY, value=config.stash[_JUNIT_COMMIT]
                 )
             tree.write(path, encoding="utf-8", xml_declaration=True)
     return result

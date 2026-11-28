@@ -12716,9 +12716,11 @@ and 10—never carrying forward stale `"passing"` rows from an older `STATUS.md`
    `-m heavy` (`-n 1`, KVM-only) and writes
    `build/test-results/scenarios-heavy.xml`, with neither target deleting the
    other. Every JUnit report carries the commit at session start (including
-   empty/failed and xdist runs). `status.py::collect_results(tier)` reads the
-   requested tier's evidence; heavy XML counts only when every suite's
-   `commit` stamp equals HEAD. Heavy features list only `scenario:` patterns;
+   empty/failed and xdist runs), suffixed `-dirty` if tracked files differ.
+   `status.py::collect_results(tier)` reads the requested tier's evidence;
+   heavy XML counts only when every suite's `commit` stamp equals clean HEAD.
+   Dirty runs never count. Heavy features list only `scenario:` patterns;
+   every feature requires name, milestone and a non-empty tests list, and
    unknown feature keys and tiers are rejected. `status.py --tier pr|heavy|all`
    selects the gate; `--check --tier all` requires both scenario XML files.
 2. **PR gate (fast, KVM, `ci.yml`):** runs `make test-scenarios` (`-m "not
@@ -12728,15 +12730,25 @@ and 10—never carrying forward stale `"passing"` rows from an older `STATUS.md`
    `test_node_eval_smoke`), gated by `make status-check`
    (`status.py --check --tier pr`), keeping the 10-minute TCG failure re-run
    restricted to `-m "not heavy"`.
-3. **Heavy runtime gate (separate workflow / merge-queue / nightly, KVM-only):**
-   runs `make test-heavy` (`-n 1`, avoiding 4×4 GiB OOM on 16 GiB
+3. **Heavy runtime gate (separate workflow, dispatch / nightly / PR paths, KVM-only):**
+   Dispatch and nightly runs always run. Broad PR paths include features,
+   scenarios, heavy.yml, status.py, conftest.py, __main__.py, Makefile and
+   pyproject.toml. After checkout a cheap first job diffs the PR against its
+   base; the KVM job runs only for changed feature tier lines, mark.heavy
+   lines, test_conformance.py, heavy.yml, status.py, conftest.py, __main__.py,
+   or Makefile's test-heavy/status/status-check targets. Other matching PRs
+   succeed without a KVM build. There is no merge-queue trigger.
+   The KVM job runs `make test-heavy` (`-n 1`, avoiding 4×4 GiB OOM on 16 GiB
    runners), fails fast if `/dev/kvm` is absent (never silently falling back to
    TCG), omits the TCG failure re-run, and gates with
    `status.py --check --tier heavy`. Refreshing `docs/STATUS.md`
    (`status.py --write --tier all`) always writes, including failing or
-   missing rows, and works without KVM. Absent, unstamped or other-commit
-   heavy results render as "not run (no heavy results for this commit)";
-   current heavy results are included. No previous STATUS row is reused.
+   missing rows, and works without KVM. Absent, unstamped, dirty or other-commit
+   heavy results render as "not run (no heavy results for this commit)".
+   Writes also check scenarios.xml against clean HEAD; affected PR scenario
+   rows render as "not run (no results for this commit)". The PR check gate's
+   last-run policy is unchanged. Current clean scenario results are included.
+   No previous STATUS row is reused.
    An empty heavy run succeeds only if no heavy features are declared.
    Both tiers obey the busy-host rule (no tight
    wall-clock ceilings inside scenarios; only outer CI job timeouts).

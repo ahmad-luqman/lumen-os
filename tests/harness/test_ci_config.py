@@ -3,15 +3,18 @@ parallel by default, CI's feature gate (which writes the job summary) also
 runs after failed scenarios, and CI's TCG re-run of failed scenarios (its
 step's shell, and the pinned pytest's --last-failed behaviour it relies on)."""
 
+import json
 import os
 import re
+import shlex
 import subprocess
 import sys
 import textwrap
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
-from lumen_harness import REPO_ROOT
+from lumen_harness import REPO_ROOT, status
 
 # What a calling make (`make test SCENARIO_JOBS=0`) or the shell would pass
 # down: the defaults are checked, not this session's settings.
@@ -325,18 +328,34 @@ def assert_heavy_workflow(workflow):
         "tests/features/**",
         "tests/scenarios/**",
         "tools/harness/lumen_harness/status.py",
+        "tools/harness/lumen_harness/__main__.py",
+        "tests/conftest.py",
         "Makefile",
         "pyproject.toml",
     } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
-    assert re.findall(r"^(\s*)timeout-minutes:", workflow, re.MULTILINE) == ["    "]
-    steps = re.split(r"\n(?=      - )", workflow)
+    assert re.findall(r"^(\s*)timeout-minutes:", workflow, re.MULTILINE) == ["    ", "    "]
+    steps = re.split(r"\n(?=      - )", workflow.split("\njobs:", 1)[1])
+    [selection] = [s for s in steps if "id: filter" in s]
+    assert steps.index(selection) == 2  # Only checkout precedes the first run step.
+    assert "fetch-depth: 0" in steps[1]
+    assert "uses: actions/checkout@v7" in steps[1]
+    assert "needs: changes" in workflow
+    assert "if: needs.changes.outputs.run == 'true'" in workflow
+    assert "run: ${{ steps.filter.outputs.run }}" in workflow
+    assert workflow.index("  changes:") < workflow.index("  heavy:")
     [kvm] = [s for s in steps if "name: Enable and require KVM" in s]
     [scenarios] = [s for s in steps if "run: make test-heavy" in s]
     [gate] = [s for s in steps if "status --check --tier heavy" in s]
     [upload] = [s for s in steps if "actions/upload-artifact" in s]
-    assert steps.index(kvm) < steps.index(scenarios) < steps.index(gate) < steps.index(upload)
+    assert (
+        steps.index(selection)
+        < steps.index(kvm)
+        < steps.index(scenarios)
+        < steps.index(gate)
+        < steps.index(upload)
+    )
     assert kvm.index("udevadm trigger") < kvm.index("udevadm settle") < kvm.index("test -c")
     assert "test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm" in kvm
     assert "exit 1" in kvm
@@ -383,11 +402,8 @@ def test_heavy_workflow_rejects_masked_failures_and_missing_evidence(before, aft
 
 
 def test_heavy_target_preserves_pr_evidence_and_propagates_errors(tmp_path):
-    from lumen_harness.status import current_commit
-
     empty_junit = (
-        '<testsuite><properties><property name="commit" '
-        f'value="{current_commit()}"/></properties></testsuite>'
+        '<testsuite><properties><property name="commit" value="head"/></properties></testsuite>'
     )
     makefile = (REPO_ROOT / "Makefile").read_text()
     heavy = makefile[makefile.index(".PHONY: test-heavy\n") :]
@@ -411,6 +427,7 @@ def test_heavy_target_preserves_pr_evidence_and_propagates_errors(tmp_path):
         f"import sys\nsys.path.insert(0, {str(REPO_ROOT / 'tools/harness')!r})\n"
         "from pathlib import Path\nfrom lumen_harness import status\n"
         "status.FEATURES_DIR = Path('features')\nstatus.RESULTS = Path('build/test-results')\n"
+        "status.current_commit = lambda: 'head'\n"
         "sys.exit(status.run_status(write=False, check=True, tier='heavy'))\n"
     )
     env = {k: v for k, v in os.environ.items() if k not in _INHERITED}
@@ -475,8 +492,6 @@ def test_heavy_target_preserves_pr_evidence_and_propagates_errors(tmp_path):
 
 
 def test_scenario_markers_select_disjoint_tiers_and_allow_empty_heavy(tmp_path):
-    import shlex
-
     # Execute the production target's actual pytest arguments against tiny scenarios.
     pr_args = shlex.split(scenario_command("SCENARIO_JOBS=0"))
     makefile = (REPO_ROOT / "Makefile").read_text()
@@ -515,10 +530,6 @@ def test_scenario_markers_select_disjoint_tiers_and_allow_empty_heavy(tmp_path):
 @pytest.mark.parametrize("workers", ["0", "2"])
 @pytest.mark.parametrize("outcome", ["pass", "fail", "empty"])
 def test_junit_commit_stamp_covers_failed_empty_and_xdist_runs(tmp_path, workers, outcome):
-    import xml.etree.ElementTree as ET
-
-    from lumen_harness.status import current_commit
-
     tests = tmp_path / "tests"
     tests.mkdir()
     # Exercise the production hooks, including pytest's actual JUnit hook order.
@@ -547,8 +558,104 @@ def test_junit_commit_stamp_covers_failed_empty_and_xdist_runs(tmp_path, workers
     for suite in suites:
         assert suite[0].tag == "properties"
         assert [p.get("value") for p in suite.findall("./properties/property[@name='commit']")] == [
-            current_commit()
+            status.current_commit()
         ]
     cases = list(ET.parse(report).iter("testcase"))
     assert len(cases) == (0 if outcome == "empty" else 1)
     assert any(case.find("failure") is not None for case in cases) == (outcome == "fail")
+
+
+def run_heavy_filter(tmp_path, responses, event="pull_request", git_fails=False):
+    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
+    script = textwrap.dedent(workflow.split("        run: |\n", 1)[1].split("\n  heavy:", 1)[0])
+    stub = tmp_path / "git"
+    stub.write_text(
+        f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
+        "args = json.dumps(sys.argv[1:])\n"
+        "with open('git.calls', 'a') as calls: calls.write(args + '\\n')\n"
+        "if os.environ['GIT_FAILS'] == '1': sys.exit(128)\n"
+        "sys.stdout.write(json.loads(os.environ['GIT_RESPONSES'])[args])\n"
+    )
+    stub.chmod(0o755)
+    output = tmp_path / "output"
+    output.touch()
+    run = subprocess.run(
+        ["bash", "-e", "-c", script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+        env={
+            **os.environ,
+            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "EVENT_NAME": event,
+            "BASE_REF": "main",
+            "GITHUB_OUTPUT": str(output),
+            "GIT_RESPONSES": json.dumps({json.dumps(k): v for k, v in responses.items()}),
+            "GIT_FAILS": str(int(git_fails)),
+        },
+    )
+    return run, output.read_text()
+
+
+@pytest.mark.parametrize(
+    ("path", "patch", "needed"),
+    [
+        ("tests/features/net.toml", '+tier = "heavy"\n', True),
+        ("tests/features/net.toml", '-tier = "heavy"\n', True),
+        ("tests/features/net.toml", '+  "tier" = "pr"\n', True),
+        ("tests/features/net.toml", '+name = "PR feature"\n', False),
+        ("tests/scenarios/test_net.py", "+@pytest.mark.heavy\n", True),
+        ("tests/scenarios/test_net.py", "-pytestmark = pytest.mark.heavy\n", True),
+        ("tests/scenarios/test_net.py", "+    assert tcp_echo()\n", False),
+        ("tests/scenarios/test_conformance.py", "+    assert socket_suite()\n", True),
+        (".github/workflows/heavy.yml", "", True),
+        ("tools/harness/lumen_harness/status.py", "", True),
+        ("tools/harness/lumen_harness/__main__.py", "", True),
+        ("tests/conftest.py", "", True),
+        ("pyproject.toml", "+line-length = 99\n", False),
+        ("tests/scenarios/test_net.py", " @pytest.mark.heavy\n+    pass\n", False),
+    ],
+)
+def test_heavy_pr_filter_selects_only_relevant_changes(tmp_path, path, patch, needed):
+    revision = "origin/main...HEAD"
+    responses = {
+        ("diff", "--no-ext-diff", "--name-only", "-z", revision, "--"): path + "\0",
+        ("diff", "--no-ext-diff", "--unified=0", revision, "--", path): patch,
+    }
+    run, output = run_heavy_filter(tmp_path, responses)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert output == f"run={str(needed).lower()}\n"
+    if not needed:
+        assert "skipping KVM build and scenarios" in run.stdout
+
+
+@pytest.mark.parametrize("target", ["test-heavy", "status", "status-check", "test-host", "build"])
+def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(tmp_path, target):
+    before = "build:\n\tbuild\ntest-host:\n\thost\nstatus:\n\twrite\nstatus-check:\n\tcheck\ntest-heavy:\n\theavy\n"
+    after = before.replace(target + ":\n\t", target + ":\n\tchanged ")
+    revision = "origin/main...HEAD"
+    responses = {
+        ("diff", "--no-ext-diff", "--name-only", "-z", revision, "--"): "Makefile\0",
+        ("merge-base", "origin/main", "HEAD"): "base-sha\n",
+        ("show", "base-sha:Makefile"): before,
+        ("show", "HEAD:Makefile"): after,
+        ("diff", "--no-ext-diff", "--unified=0", revision, "--", "Makefile"): "",
+    }
+    run, output = run_heavy_filter(tmp_path, responses)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert output == f"run={str(target in ('test-heavy', 'status', 'status-check')).lower()}\n"
+
+
+@pytest.mark.parametrize("event", ["workflow_dispatch", "schedule"])
+def test_heavy_manual_and_nightly_runs_bypass_the_diff(tmp_path, event):
+    run, output = run_heavy_filter(tmp_path, {}, event=event, git_fails=True)
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert output == "run=true\n"
+    assert not (tmp_path / "git.calls").exists()
+
+
+def test_heavy_pr_filter_git_failure_is_not_a_successful_skip(tmp_path):
+    run, output = run_heavy_filter(tmp_path, {}, git_fails=True)
+    assert run.returncode != 0
+    assert output == ""
