@@ -19,18 +19,17 @@ use lumen_sockabi::{Family, OptVal, SockAddr, SockOpt, Timeout};
 use lumen_vfs::{AccessMode, PollGuard, PollMask, PollWaker, Pollable};
 
 use super::icmp::IcmpState;
-pub use super::tcp::TcpState;
 use super::udp::UdpState;
-#[allow(dead_code, reason = "C3/C4/C6 add the syscall constructors and protocol state")]
 pub enum Proto {
-    Tcp(TcpState),
+    Tcp,
+    #[allow(dead_code, reason = "C3 (#480) adds the UDP socket constructor")]
     Udp(UdpState),
     Icmp(IcmpState),
 }
 impl Proto {
     fn transport(&self) -> lumen_net::Proto {
         match self {
-            Self::Tcp(_) => lumen_net::Proto::Tcp,
+            Self::Tcp => lumen_net::Proto::Tcp,
             Self::Udp(_) => lumen_net::Proto::Udp,
             Self::Icmp(state) => lumen_net::Proto::IcmpEcho { raw: state.is_raw() },
         }
@@ -38,14 +37,14 @@ impl Proto {
     fn default_reported_bufs(&self) -> (i32, i32) {
         // ARCHITECTURE §7 "Memory": reported defaults per protocol.
         match self {
-            Self::Tcp(_) => (131_072, 131_072),
+            Self::Tcp => (131_072, 131_072),
             Self::Udp(_) => (212_992, 212_992),
             Self::Icmp(_) => (8192, 8192),
         }
     }
     fn protocol(&self, family: Family) -> i32 {
         match self {
-            Self::Tcp(_) => IPPROTO_TCP,
+            Self::Tcp => IPPROTO_TCP,
             Self::Udp(_) => IPPROTO_UDP,
             Self::Icmp(_) => {
                 if family == Family::Inet {
@@ -61,7 +60,7 @@ impl Proto {
 /// Socket options shared across inet protocols, under the level-10c leaf lock.
 /// `sizes` holds buffer capacities inherited by a listener's prepared children;
 /// `sndbuf`/`rcvbuf` store the doubled values reported by `getsockopt`.
-#[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "C3/C4/C5/C6 share these options"))]
+#[derive(Clone, Copy)]
 pub struct InetOpts {
     pub sizes: BufSizes,
     pub sndbuf: i32,
@@ -80,13 +79,10 @@ pub struct InetSocket {
     id: SockId,
     family: Family,
     proto: Proto,
-    #[allow(dead_code, reason = "Lock 0 send/receive serialization for C3/C4/C6")]
     // Serializes senders across prepare/copy/commit chunks; no user copy under inner.
     pub(super) send_lock: SleepMutex<()>,
-    #[allow(dead_code, reason = "Lock 0 send/receive serialization for C3/C4/C6")]
     // Serializes receivers across peek/copy/consume chunks.
     pub(super) recv_lock: SleepMutex<()>,
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "C5 option access"))]
     opts: SpinLock<InetOpts>,
     poll: KernelPollHead,
     released: AtomicBool,
@@ -94,7 +90,6 @@ pub struct InetSocket {
     test_readiness: SpinLock<Option<Readiness>>,
 }
 impl InetSocket {
-    #[allow(dead_code, reason = "family constructors are added by C3/C4/C6")]
     pub fn new(family: Family, proto: Proto) -> Result<Arc<Self>, u32> {
         let transport_family = match family {
             Family::Inet => lumen_net::Family::V4,
@@ -107,13 +102,11 @@ impl InetSocket {
     }
     pub(super) fn from_id(id: SockId, family: Family, proto: Proto, sizes: BufSizes) -> Arc<Self> {
         let (sndbuf, rcvbuf) = proto.default_reported_bufs();
-        let sock = Arc::new(Self {
+        Self::from_id_with_opts(
             id,
             family,
             proto,
-            send_lock: SleepMutex::new(()),
-            recv_lock: SleepMutex::new(()),
-            opts: SpinLock::new(InetOpts {
+            InetOpts {
                 sizes,
                 sndbuf,
                 rcvbuf,
@@ -123,7 +116,17 @@ impl InetSocket {
                 reuse_port: false,
                 dont_route: false,
                 recv_err: false,
-            }),
+            },
+        )
+    }
+    pub(super) fn from_id_with_opts(id: SockId, family: Family, proto: Proto, opts: InetOpts) -> Arc<Self> {
+        let sock = Arc::new(Self {
+            id,
+            family,
+            proto,
+            send_lock: SleepMutex::new(()),
+            recv_lock: SleepMutex::new(()),
+            opts: SpinLock::new(opts),
             poll: KernelPollHead::new(),
             released: AtomicBool::new(false),
             #[cfg(feature = "ktest")]
@@ -135,7 +138,6 @@ impl InetSocket {
     pub fn id(&self) -> SockId {
         self.id
     }
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code, reason = "C3/C4/C6 preparations"))]
     pub fn buffer_sizes(&self) -> BufSizes {
         self.opts.lock().sizes
     }
@@ -145,7 +147,6 @@ impl InetSocket {
     /// Inline mutations notify only after releasing inner. No interface is
     /// polled here; changed events stay listed for the net thread too.
     /// Never drop an InetSocket or call from_id inside this closure.
-    #[allow(dead_code, reason = "inline family operations added by C3/C4/C6")]
     pub fn with<R>(&self, f: impl FnOnce(&mut lumen_net::Stack<VirtioNet>, SockId) -> R) -> R {
         let net = NetStack::get();
         let result = net.with(|stack| f(stack, self.id));
@@ -346,7 +347,7 @@ impl SockOps for InetSocket {
     }
     fn kind(&self) -> SockKind {
         match &self.proto {
-            Proto::Tcp(_) => SockKind::Stream,
+            Proto::Tcp => SockKind::Stream,
             Proto::Udp(_) => SockKind::Dgram,
             Proto::Icmp(state) => {
                 if state.is_raw() {
@@ -359,91 +360,91 @@ impl SockOps for InetSocket {
     }
     fn bind(&self, addr: &SockAddr) -> Result<(), u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.bind(self, addr),
+            Proto::Tcp => super::tcp::bind(self, addr),
             Proto::Udp(state) => state.bind(self, addr),
             Proto::Icmp(state) => state.bind(self, addr),
         }
     }
     fn listen(&self, backlog: i32) -> Result<(), u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.listen(self, backlog),
+            Proto::Tcp => super::tcp::listen(self, backlog),
             Proto::Udp(state) => state.listen(self, backlog),
             Proto::Icmp(state) => state.listen(self, backlog),
         }
     }
     fn accept(&self, nonblock: bool) -> Result<(Arc<dyn SockOps>, Option<SockAddr>), u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.accept(self, nonblock),
+            Proto::Tcp => super::tcp::accept(self, nonblock),
             Proto::Udp(state) => state.accept(self, nonblock),
             Proto::Icmp(state) => state.accept(self, nonblock),
         }
     }
     fn connect(&self, addr: &SockAddr, nonblock: bool) -> Result<(), u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.connect(self, addr, nonblock),
+            Proto::Tcp => super::tcp::connect(self, addr, nonblock),
             Proto::Udp(state) => state.connect(self, addr, nonblock),
             Proto::Icmp(state) => state.connect(self, addr, nonblock),
         }
     }
     fn disconnect(&self) -> Result<(), u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.disconnect(self),
+            Proto::Tcp => super::tcp::disconnect(self),
             Proto::Udp(state) => state.disconnect(self),
             Proto::Icmp(state) => state.disconnect(self),
         }
     }
     fn send(&self, io: &mut SendIo<'_>) -> Result<usize, u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.send(self, io),
+            Proto::Tcp => super::tcp::send(self, io),
             Proto::Udp(state) => state.send(self, io),
             Proto::Icmp(state) => state.send(self, io),
         }
     }
     fn recv(&self, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.recv(self, io),
+            Proto::Tcp => super::tcp::recv(self, io),
             Proto::Udp(state) => state.recv(self, io),
             Proto::Icmp(state) => state.recv(self, io),
         }
     }
     fn shutdown(&self, how: ShutdownHow) -> Result<(), u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.shutdown(self, how),
+            Proto::Tcp => super::tcp::shutdown(self, how),
             Proto::Udp(state) => state.shutdown(self, how),
             Proto::Icmp(state) => state.shutdown(self, how),
         }
     }
     fn local_name(&self) -> Result<SockAddr, u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.local_name(self),
+            Proto::Tcp => super::tcp::local_name(self),
             Proto::Udp(state) => state.local_name(self),
             Proto::Icmp(state) => state.local_name(self),
         }
     }
     fn peer_name(&self) -> Result<SockAddr, u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.peer_name(self),
+            Proto::Tcp => super::tcp::peer_name(self),
             Proto::Udp(state) => state.peer_name(self),
             Proto::Icmp(state) => state.peer_name(self),
         }
     }
     fn set_opt(&self, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.set_opt(self, opt, val),
+            Proto::Tcp => super::tcp::set_opt(self, opt, val),
             Proto::Udp(state) => state.set_opt(self, opt, val),
             Proto::Icmp(state) => state.set_opt(self, opt, val),
         }
     }
     fn get_opt(&self, opt: SockOpt) -> Result<OptVal, u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.get_opt(self, opt),
+            Proto::Tcp => super::tcp::get_opt(self, opt),
             Proto::Udp(state) => state.get_opt(self, opt),
             Proto::Icmp(state) => state.get_opt(self, opt),
         }
     }
     fn fionread(&self) -> Result<usize, u32> {
         match &self.proto {
-            Proto::Tcp(state) => state.fionread(self),
+            Proto::Tcp => super::tcp::fionread(self),
             Proto::Udp(state) => state.fionread(self),
             Proto::Icmp(state) => state.fionread(self),
         }
@@ -513,6 +514,60 @@ pub(super) fn buffer(len: usize) -> Result<Vec<u8>, u32> {
     Ok(data)
 }
 
+/// Unspecified local address and port 0 for `family` (`0.0.0.0:0` or `[::]:0`).
+/// Shared with C3/C4/C6.
+pub(super) fn unspecified_endpoint(family: Family) -> IpEndpoint {
+    IpEndpoint::new(
+        if family == Family::Inet {
+            IpAddress::v4(0, 0, 0, 0)
+        } else {
+            IpAddress::Ipv6(lumen_net::Ipv6Address::UNSPECIFIED)
+        },
+        0,
+    )
+}
+
+/// Prepare transport buffers outside `NetStack::inner`, re-check the plan in
+/// the commit hold, and drop any unused preparations after releasing
+/// `NetStack::inner`. Shared with C3/C4/C6.
+pub(super) fn prepared<P, S: PartialEq, R>(
+    socket: &InetSocket,
+    mut plan: impl FnMut(&lumen_net::Stack<VirtioNet>, SockId) -> Result<(usize, S), NetError>,
+    mut make: impl FnMut(&S) -> Result<P, NetError>,
+    mut commit: impl FnMut(
+        &mut lumen_net::Stack<VirtioNet>,
+        SockId,
+        usize,
+        &S,
+        &mut alloc::vec::IntoIter<P>,
+    ) -> Result<R, NetError>,
+) -> Result<R, NetError> {
+    loop {
+        let (count, state) = socket.query(|s, id| plan(s, id))?;
+        let mut preps = Vec::new();
+        preps.try_reserve_exact(count).map_err(|_| NetError::NoMem)?;
+        for _ in 0..count {
+            preps.push(make(&state)?);
+        }
+        let mut iter = preps.into_iter();
+        let result = socket.with(|s, id| {
+            let (needed, current) = match plan(s, id) {
+                Ok(pair) => pair,
+                Err(e) => return Some(Err(e)),
+            };
+            if current != state || needed > iter.len() {
+                return None;
+            }
+            Some(commit(s, id, needed, &current, &mut iter))
+        });
+        // Unused preparations are freed here, outside NetStack::inner.
+        drop(iter);
+        if let Some(result) = result {
+            return result;
+        }
+    }
+}
+
 /// Convert a socket `Timeout` option into an absolute monotonic deadline for
 /// `block_on`. Shared with C3/C4.
 pub(super) fn deadline(timeout: Timeout) -> Option<u64> {
@@ -520,5 +575,14 @@ pub(super) fn deadline(timeout: Timeout) -> Option<u64> {
         Timeout::Infinite => None,
         Timeout::Immediate => Some(crate::time::now_ns()),
         Timeout::Duration(d) => Some(crate::time::now_ns().saturating_add(d.as_nanos().min(u64::MAX as u128) as u64)),
+    }
+}
+
+// C4 (#481): a blocked socket wait is subscribed to the socket's poll head.
+#[cfg(feature = "ktest")]
+impl InetSocket {
+    /// Poll subscribers on this socket (ktests confirm a waiter is blocked here).
+    pub fn poll_subscribers(&self) -> usize {
+        self.poll.subscriber_count()
     }
 }

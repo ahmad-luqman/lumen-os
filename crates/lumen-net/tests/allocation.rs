@@ -88,13 +88,15 @@ fn all_stack_operations_after_preparation_allocate_nothing() {
             s.changed();
             s.preps_needed(c, PrepFor::Bind(&BindReq::default()));
             s.refill(l, IfaceId::Lo, replacement, Instant::from_millis(now)).unwrap();
-            s.disconnect(u).unwrap();
+            s.disconnect(u, Instant::from_millis(now)).unwrap();
             s.close(u, false, Instant::from_millis(now));
             s.shutdown(c, Shut::RdWr, Instant::from_millis(now)).unwrap();
+            s.disconnect(c, Instant::from_millis(now)).unwrap();
+            s.disconnect(l, Instant::from_millis(now)).unwrap();
             s.close(c, true, Instant::from_millis(now));
             s.close(a, true, Instant::from_millis(now));
             s.close(l, false, Instant::from_millis(now));
-            steps(&mut s, &mut now, 8);
+            steps(&mut s, &mut now, 16);
         }),
         0
     );
@@ -390,7 +392,7 @@ fn udp_broadcast_fanout_preserves_charges_wakes_and_unicast_without_allocation()
                 }
                 assert_eq!((receiver.socket_count(), b.used()), (sockets, used));
             }
-            receiver.disconnect(connected).unwrap();
+            receiver.disconnect(connected, Instant::from_millis(now)).unwrap();
             receiver.changed();
             sender
                 .send(

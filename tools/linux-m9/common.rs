@@ -269,6 +269,8 @@ pub const AF_INET6: u64 = 10;
 pub const SOCK_STREAM: u64 = 1;
 pub const SOCK_DGRAM: u64 = 2;
 pub const SOCK_RAW: u64 = 3;
+pub const SOCK_NONBLOCK: u64 = 0o4000;
+pub const SOCK_CLOEXEC: u64 = 0o2_000_000;
 
 pub const IPPROTO_IP: u64 = 0;
 pub const IPPROTO_ICMP: u64 = 1;
@@ -280,6 +282,12 @@ pub const IPPROTO_ICMPV6: u64 = 58;
 pub const SOL_SOCKET: u64 = 1;
 pub const SOL_RAW: u64 = 255;
 
+pub const SO_REUSEADDR: u64 = 2;
+pub const SO_ERROR: u64 = 4;
+pub const SO_LINGER: u64 = 13;
+pub const SO_REUSEPORT: u64 = 15;
+pub const SO_ACCEPTCONN: u64 = 30;
+
 pub const IP_TTL: u64 = 2;
 pub const ICMPV6_FILTER: u64 = 1;
 pub const IPV6_CHECKSUM: u64 = 7;
@@ -287,11 +295,75 @@ pub const IPV6_UNICAST_HOPS: u64 = 16;
 pub const IPV6_RECVHOPLIMIT: u64 = 51;
 pub const IPV6_HOPLIMIT: u64 = 52;
 
+pub const SHUT_RD: u64 = 0;
+pub const SHUT_WR: u64 = 1;
+pub const SHUT_RDWR: u64 = 2;
+
 pub const MSG_PEEK: u64 = 0x0002;
 pub const MSG_TRUNC: u64 = 0x0020;
 pub const MSG_DONTWAIT: u64 = 0x0040;
+pub const MSG_WAITALL: u64 = 0x0100;
+pub const MSG_NOSIGNAL: u64 = 0x4000;
+
+pub const POLLIN: i16 = 0x0001;
+pub const POLLOUT: i16 = 0x0004;
+pub const POLLERR: i16 = 0x0008;
+pub const POLLHUP: i16 = 0x0010;
+pub const POLLRDNORM: i16 = 0x0040;
+pub const POLLWRNORM: i16 = 0x0100;
+pub const POLLRDHUP: i16 = 0x2000;
+
+pub const SIGUSR1: u64 = 10;
+pub const SIGPIPE: u64 = 13;
+pub const SIG_DFL: u64 = 0;
+pub const SIG_IGN: u64 = 1;
+pub const SA_RESTORER: u64 = 0x0400_0000;
+pub const SA_RESTART: u64 = 0x1000_0000;
 
 pub const FIONREAD: u64 = 0x541b;
+
+/// A `sockaddr_in`, `sockaddr_in6`, or `AF_UNSPEC` socket address as raw bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Sa {
+    pub buf: [u8; 28],
+    pub len: usize,
+}
+
+impl Sa {
+    pub fn unspec() -> Self {
+        Self { buf: [0; 28], len: 16 }
+    }
+    pub fn v4(addr: [u8; 4], port: u16) -> Self {
+        let mut buf = [0; 28];
+        buf[..2].copy_from_slice(&(AF_INET as u16).to_le_bytes());
+        buf[2..4].copy_from_slice(&port.to_be_bytes());
+        buf[4..8].copy_from_slice(&addr);
+        Self { buf, len: 16 }
+    }
+    pub fn v6(addr: [u8; 16], port: u16) -> Self {
+        let mut buf = [0; 28];
+        buf[..2].copy_from_slice(&(AF_INET6 as u16).to_le_bytes());
+        buf[2..4].copy_from_slice(&port.to_be_bytes());
+        buf[8..24].copy_from_slice(&addr);
+        Self { buf, len: 28 }
+    }
+    pub fn family(&self) -> u64 {
+        u64::from(u16::from_le_bytes([self.buf[0], self.buf[1]]))
+    }
+    pub fn port(&self) -> u16 {
+        u16::from_be_bytes([self.buf[2], self.buf[3]])
+    }
+    pub fn with_port(mut self, port: u16) -> Self {
+        self.buf[2..4].copy_from_slice(&port.to_be_bytes());
+        self
+    }
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+    pub fn ptr(&self) -> u64 {
+        self.buf.as_ptr() as u64
+    }
+}
 
 #[repr(C)]
 pub struct Iovec {
@@ -327,8 +399,37 @@ impl Socket {
         Ok(Self(fd as i32))
     }
 
+    pub fn from_raw(fd: i32) -> Self {
+        Self(fd)
+    }
+
     pub fn fd(&self) -> i32 {
         self.0
+    }
+
+    pub fn listen(&self, backlog: u64) -> R {
+        eq("listen", self.call(SYS_LISTEN, [backlog, 0, 0, 0, 0]), 0)
+    }
+
+    pub fn accept4(&self, flags: u64) -> Result<(Self, Sa), Fail> {
+        let mut sa = Sa { buf: [0; 28], len: 28 };
+        let mut len: u32 = 28;
+        let raw = ok("accept4", self.call(SYS_ACCEPT4, [sa.ptr(), &mut len as *mut u32 as u64, flags, 0, 0]))?;
+        sa.len = len as usize;
+        Ok((Self(raw as i32), sa))
+    }
+
+    pub fn shutdown(&self, how: u64) -> R {
+        eq("shutdown", self.call(SYS_SHUTDOWN, [how, 0, 0, 0, 0]), 0)
+    }
+
+    /// `poll` on this socket: the syscall result and returned `revents`.
+    pub fn poll(&self, events: i16, timeout: i32) -> (i64, i16) {
+        let mut pfd = [0u8; 8];
+        pfd[..4].copy_from_slice(&self.0.to_le_bytes());
+        pfd[4..6].copy_from_slice(&events.to_le_bytes());
+        let ret = sys(SYS_POLL, [pfd.as_mut_ptr() as u64, 1, timeout as i64 as u64, 0, 0, 0]);
+        (ret, i16::from_le_bytes([pfd[6], pfd[7]]))
     }
 
     pub fn call(&self, nr: u64, args: [u64; 5]) -> i64 {
@@ -466,4 +567,16 @@ core::arch::global_asm!(".global m9_sigreturn", "m9_sigreturn:", "mov eax, 15", 
 // implements the Linux x86-64 `rt_sigreturn` trampoline ABI.
 unsafe extern "C" {
     pub fn m9_sigreturn();
+}
+
+/// Install a signal handler with `SA_RESTORER` (`m9_sigreturn`) and `flags`.
+pub fn install_handler(sig: u64, handler: extern "C" fn(c_int), flags: u64) -> R {
+    let act = [handler as *const () as u64, SA_RESTORER | flags, m9_sigreturn as *const () as u64, 0];
+    eq("rt_sigaction(install)", sys(SYS_RT_SIGACTION, [sig, act.as_ptr() as u64, 0, 8, 0, 0]), 0)
+}
+
+/// Restore the default disposition (`SIG_DFL`) for `sig`.
+pub fn restore_default(sig: u64) -> R {
+    let dfl = [SIG_DFL, 0, 0, 0];
+    eq("rt_sigaction(SIG_DFL)", sys(SYS_RT_SIGACTION, [sig, dfl.as_ptr() as u64, 0, 8, 0, 0]), 0)
 }

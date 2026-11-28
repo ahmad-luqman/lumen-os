@@ -378,9 +378,12 @@ pub trait SockOps: Pollable + Send + Sync {
     fn connect(&self, addr: &SockAddr, nonblock: bool) -> Result<(), u32>;
     /// Handle `connect(fd, { sa_family: AF_UNSPEC }, >= 2)` per Linux v6.12:
     /// - `AF_UNIX` stream/seqpacket: `-EINVAL` (`unix_validate_addr`);
-    /// - TCP: disconnect and return `0` (`__inet_stream_connect` -> `prot->disconnect`;
-    ///   note for C4: `lumen-net`'s `Stack::disconnect` is UDP-only, so TCP's
-    ///   `AF_UNSPEC` needs an abort-style path);
+    /// - TCP: disconnect and return `0` (`__inet_stream_connect` -> `prot->disconnect`,
+    ///   `net/ipv4/tcp.c:3270-3404`; `lumen-net`'s `Stack::disconnect(id, now)`
+    ///   sends an orphan RST when `tcp_need_reset` or unsent data remains, stops
+    ///   a listener and aborts its queue, keeps any explicit bind, resets
+    ///   peer/connected/shutdown state, and leaves `ECONNRESET` pending on an
+    ///   active or connecting socket while preserving any pending error otherwise);
     /// - UDP, raw, ping and `AF_UNIX` datagram: disconnect and return `0`.
     fn disconnect(&self) -> Result<(), u32>;
     /// Takes what it queues from `io.rights`; what is left goes back to the
@@ -741,6 +744,8 @@ pub fn create_socket(family: Family, kind: SockKind, protocol: i32) -> Result<Ar
         | (Family::Inet6, SockKind::Dgram | SockKind::Raw, lumen_sockabi::IPPROTO_ICMPV6) => {
             super::icmp::socket(family, kind)
         }
+        // C4 (#481): TCP; `validate_socket_spec` has checked the protocol.
+        (Family::Inet | Family::Inet6, SockKind::Stream, _) => super::tcp::create(family),
         (Family::Inet | Family::Inet6, _, _) => Err(errno::EAFNOSUPPORT),
     }
 }
@@ -1275,15 +1280,14 @@ crate::ktest!(
                 neg(errno::EPROTONOSUPPORT)
             );
 
-            // AF_UNIX is live (C1); inet stays -EAFNOSUPPORT until C3/C4 plug in.
+            // AF_UNIX (C1), TCP (C4), and ICMP/ICMPv6 (C6) are live.
             let real_unix =
                 syscall(general::__NR_socket, [u64::from(net::AF_UNIX), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]);
             kassert!((real_unix as i64) >= 3);
             kassert_eq!(syscall(general::__NR_close, [real_unix, 0, 0, 0, 0, 0]), 0);
-            kassert_eq!(
-                syscall(general::__NR_socket, [u64::from(net::AF_INET), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]),
-                neg(errno::EAFNOSUPPORT)
-            );
+            let tcp = syscall(general::__NR_socket, [u64::from(net::AF_INET), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]);
+            kassert!((tcp as i64) >= 3);
+            kassert_eq!(syscall(general::__NR_close, [tcp, 0, 0, 0, 0, 0]), 0);
             kassert_eq!(
                 syscall(
                     general::__NR_socketpair,

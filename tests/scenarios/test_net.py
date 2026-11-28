@@ -106,6 +106,7 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
         hosts_out = run(m, "linux /usr/bin/getent hosts echo.lumen.test", timeout=60)
         assert f"{SERVICE_ADDRESS} " in hosts_out and "echo.lumen.test" in hosts_out, hosts_out
         assert "linux: /usr/bin/getent exit=0 " in hosts_out, hosts_out
+        _tcp_over_eth0_and_loopback(m, net)  # C4 (#481)
         assert unexpected_warnings(m.output) == [], m.output
         m.send_line("exit")
         assert m.wait_exit(10) == EXIT_SUCCESS
@@ -317,3 +318,71 @@ def test_ping_over_loopback(boot, tmp_path, artifacts):
         m.send_line("exit")
         assert m.wait_exit(10) == EXIT_SUCCESS
     e2fsck_check(disk)
+
+
+# C4 (#481): TCP over IPv4 and IPv6, through tools/linux-m9's m9_net.
+M9_NET = "/usr/local/bin/m9_net"
+TCP_LOOPBACK_CHECKS = (
+    "tcp_echo_ipv4_and_ipv6_loopback",
+    "tcp_wildcard_listeners",
+    "tcp_dual_stack_names_ipv4_peer_v4_mapped",
+    "tcp_listen_7_queues_8_simultaneous_clients",
+    "tcp_closed_port_refuses",
+    "tcp_nonblocking_connect_states",
+    "tcp_poll_masks_through_a_connection",
+    "tcp_linger_zero_and_unread_close_reset_the_peer",
+    "tcp_af_unspec_disconnect_then_reconnect",
+    "tcp_shut_wr_and_shut_rd",
+    "tcp_epipe_with_sigpipe_unless_msg_nosignal",
+)
+TCP_ECHO_RECORD = re.compile(r"service=echo connection=\d+ echo bytes=1048576 status=EOF")
+
+
+def _m9_net(m, args, checks, timeout=240):
+    """Run `m9_net <args>`; each named check must print `ok`, and it exits 0."""
+    start = len(m.output)
+    m.send_line(f"linux {M9_NET} {args}")
+    for check in checks:
+        found = m.expect(re.compile(rf"^(ok|FAIL) {check}[^\r\n]*\r?\n", re.MULTILINE), timeout)
+        assert found.group(1) == "ok", f"{found.group(0).strip()}\n{m.output[start:]}"
+    m.expect(rf"linux: {re.escape(M9_NET)} exit=0 leaked_frames=-?\d+\n", 60)
+    m.expect(PROMPT, 10)
+
+
+def _tcp_over_eth0_and_loopback(m, net):
+    """The fixture's echo service by name over eth0 (1 MiB, then EOF after
+    our FIN, which the service records), and 1 MiB echoed over 127.0.0.1
+    and ::1 with the NIC present."""
+    dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
+    if dhcp_line not in m.output:
+        m.expect(re.escape(dhcp_line), 60)
+    _m9_net(m, "tcp-echo echo.lumen.test 7", ("tcp_echo_remote",))
+    records = net.services_log.read_text()
+    assert TCP_ECHO_RECORD.search(records), records
+    _m9_net(m, "tcp-echo-lo", ("tcp_echo_loopback",))
+
+
+def test_ipv4_and_ipv6_tcp_echo(boot, artifacts, tmp_path):
+    """C4: TCP servers on 127.0.0.1, ::1 and the wildcards, a dual-stack `::`
+    listener naming an IPv4 client v4-mapped, 1 MiB echoed byte-for-byte intact,
+    8 simultaneous clients that `listen(fd, 7)` queues before any accept (with a
+    9th staying in progress until one is accepted), ECONNREFUSED, a non-blocking
+    connect's EINPROGRESS, EALREADY, POLLOUT and SO_ERROR 0, then EISCONN,
+    `poll`'s masks through a connection's life, resets made by SO_LINGER 0 and
+    by a close with unread data (plus negative SO_LINGER graceful EOF),
+    AF_UNSPEC disconnect and reconnect on established sockets and listeners,
+    SHUT_WR and SHUT_RD, EPIPE with SIGPIPE and without it under MSG_NOSIGNAL,
+    and the same echo over eth0 to the fixture. Each wait is for a confirmed
+    effect; no check names a time."""
+    require_user_network()
+    with NetFixture(artifacts=artifacts) as net:
+        disk = net.prepare_image(tmp_path)
+        m = boot("qemutest", devices=Devices(blk_image=disk, services=net.services, rng=True))
+        m.expect(SHELLS, 60)
+        m.expect(PROMPT, 60)
+        _m9_net(m, "tcp", TCP_LOOPBACK_CHECKS)
+        _tcp_over_eth0_and_loopback(m, net)
+        assert unexpected_warnings(m.output) == [], m.output
+        m.send_line("exit")
+        assert m.wait_exit(10) == EXIT_SUCCESS
+        m.close()
