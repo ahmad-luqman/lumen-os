@@ -3,7 +3,7 @@
 //! Raw sockets receive echo traffic only, selected by the first successfully
 //! sent identifier (ARCHITECTURE §7).
 
-use super::inet::{InetSocket, Proto, address, buffer, deadline, endpoint, net_errno};
+use super::inet::{InetSocket, Proto, address, buffer, deadline, endpoint, net_errno, unspecified_endpoint};
 use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, block_on};
 use super::stack::{NetStack, now};
 use super::virtio_net::VirtioNet;
@@ -92,21 +92,21 @@ impl IcmpState {
         // net/ipv6/datagram.c:248 (__ip6_datagram_connect) store the caller's
         // peer port so getpeername returns it.
         let ep = icmp_endpoint(socket.family(), addr)?;
-        prepared(
+        let budget = NetStack::get().budget();
+        super::inet::prepared(
             socket,
-            |s, id| s.preps_needed(id, PrepFor::Connect(ep)),
-            |s, id, p| {
-                let prep = match p {
-                    Preps::Icmp(iter) => iter.next().map(ConnectPrep::Icmp),
-                    _ => None,
-                };
+            |s, id| Ok((s.preps_needed(id, PrepFor::Connect(ep)), ())),
+            |()| lumen_net::prepare_icmp(budget),
+            |s, id, needed, (), iter| {
+                let prep = (needed > 0).then(|| iter.next().map(ConnectPrep::Icmp)).flatten();
                 s.connect(id, ep, prep, now())
             },
         )
+        .map_err(net_errno)
     }
     pub(super) fn disconnect(&self, socket: &InetSocket) -> Result<(), u32> {
         let _send = socket.send_lock.lock();
-        socket.with(|s, id| s.disconnect(id)).map_err(net_errno)
+        socket.with(|s, id| s.disconnect(id, now())).map_err(net_errno)
     }
     pub(super) fn send(&self, socket: &InetSocket, io: &mut SendIo<'_>) -> Result<usize, u32> {
         let len = io.iov.total_len();
@@ -213,16 +213,8 @@ impl IcmpState {
         socket.with(|s, id| s.shutdown(id, how, now())).map_err(net_errno)
     }
     pub(super) fn local_name(&self, socket: &InetSocket) -> Result<SockAddr, u32> {
-        let mut ep = socket.query(|s, id| s.local_endpoint(id)).unwrap_or_else(|| {
-            IpEndpoint::new(
-                if socket.family() == Family::Inet {
-                    IpAddress::v4(0, 0, 0, 0)
-                } else {
-                    IpAddress::Ipv6(lumen_net::Ipv6Address::UNSPECIFIED)
-                },
-                0,
-            )
-        });
+        let mut ep =
+            socket.query(|s, id| s.local_endpoint(id)).unwrap_or_else(|| unspecified_endpoint(socket.family()));
         if self.is_raw() {
             ep.port = protocol(socket.family()) as u16;
         }
@@ -304,30 +296,21 @@ fn icmp_endpoint(family: Family, addr: &SockAddr) -> Result<IpEndpoint, u32> {
     Ok(ep)
 }
 
-/// Rechecks coverage in the commit hold. Allocation and budget charging are
-/// always outside NetStack::inner, including a retry after interface changes.
+/// Rechecks coverage in the commit hold via `inet::prepared`; unused
+/// preparations are freed after releasing `NetStack::inner`.
 fn prepared<R>(
     socket: &InetSocket,
     needed: impl Fn(&Stack<VirtioNet>, SockId) -> usize,
     mut commit: impl FnMut(&mut Stack<VirtioNet>, SockId, Preps<'_>) -> Result<R, NetError>,
 ) -> Result<R, u32> {
-    loop {
-        let count = socket.query(&needed);
-        let mut preps = Vec::new();
-        preps.try_reserve_exact(count).map_err(|_| errno::ENOMEM)?;
-        for _ in 0..count {
-            preps.push(lumen_net::prepare_icmp(NetStack::get().budget()).map_err(net_errno)?);
-        }
-        let result = socket.with(|s, id| {
-            if needed(s, id) > preps.len() {
-                return None;
-            }
-            Some(commit(s, id, Preps::Icmp(&mut preps.into_iter())))
-        });
-        if let Some(result) = result {
-            return result.map_err(net_errno);
-        }
-    }
+    let budget = NetStack::get().budget();
+    super::inet::prepared(
+        socket,
+        |s, id| Ok((needed(s, id), ())),
+        |()| lumen_net::prepare_icmp(budget),
+        |s, id, _, (), iter| commit(s, id, Preps::Icmp(iter)),
+    )
+    .map_err(net_errno)
 }
 
 crate::ktest!(

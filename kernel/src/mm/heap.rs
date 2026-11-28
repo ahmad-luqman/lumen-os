@@ -608,10 +608,19 @@ crate::ktest!(
         kassert!(v.try_reserve_exact(past_limit).is_err());
         kassert_eq!(last_error(), Some(GrowError::WindowFull));
         kassert_eq!(frame::free_frames(), free1);
-        // The heap still works, and a successful growth (more than is free
-        // forces one) clears the error.
-        kassert!(v.try_reserve_exact(stats().free() + MIN_GROWTH as usize).is_ok());
+        // The heap still works, and a successful growth clears the error.
+        // Fill existing free blocks first so a bounded MIN_GROWTH request
+        // forces a growth instead of requesting `stats().free() + MIN_GROWTH`
+        // (which maps roughly `free` fresh frames and runs out of physical
+        // frames when earlier ktests left a large free heap).
+        let filler = fill()?;
+        kassert_eq!(last_error(), Some(GrowError::WindowFull));
+        let size_before = stats().size;
+        kassert!(v.try_reserve_exact(MIN_GROWTH as usize).is_ok());
+        kassert!(stats().size > size_before);
         kassert_eq!(last_error(), None);
+        drop(owned);
+        unfill(filler);
         Ok(())
     }
 );

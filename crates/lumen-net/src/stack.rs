@@ -218,6 +218,30 @@ impl InterfaceState {
     }
 }
 
+struct RstOrphan {
+    iface: IfaceId,
+    handle: SocketHandle,
+    _charge: Charge,
+    deadline: Instant,
+}
+
+fn clear_connection(e: &mut Entry) {
+    e.role = Role::Fresh;
+    e.peer = None;
+    e.connected = false;
+    e.connect_reported = false;
+    e.rd = false;
+    e.wr = false;
+    e.deadline = None;
+    e.keep_deadline = None;
+}
+
+fn quiesce_tcp(s: &mut tcp::Socket) {
+    s.set_ack_delay(None);
+    s.set_timeout(None);
+    s.set_keep_alive(None);
+}
+
 /// Two independently polled interfaces sharing Linux port and socket state.
 pub struct Stack<D: NetDevice> {
     lo: LoopDevice,
@@ -236,6 +260,9 @@ pub struct Stack<D: NetDevice> {
     empty: SocketSet<'static>,
     // Loopback alias ICMP sockets need a source override during egress.
     held_icmp: Vec<(usize, icmp::Socket<'static>)>,
+    // Aborted TCP handles detached by `disconnect`, kept until their RST leaves
+    // on `poll_egress` or `ORPHAN_TIMEOUT` expires (bounded by total transport slots).
+    rst_orphans: Vec<RstOrphan>,
     now: Instant,
     next_poll: [Option<Instant>; 2],
     socket_deadline: Option<Instant>,
@@ -278,6 +305,7 @@ impl<D: NetDevice> Stack<D> {
             frame: filled(65535, || 0)?,
             empty: SocketSet::new(filled(1, || SocketStorage::EMPTY)?),
             held_icmp: reserved(NET_SOCKETS)?,
+            rst_orphans: reserved(2 * NET_SOCKETS)?,
             now,
             next_poll: [None; 2],
             socket_deadline: None,
@@ -766,16 +794,87 @@ impl<D: NetDevice> Stack<D> {
                     })
             })
     }
-    /// Clears a UDP or ICMP peer filter. For ping sockets without an explicit
-    /// nonzero identifier bind (`SOCK_BINDPORT_LOCK`, Linux v6.12
-    /// `net/ipv4/ping.c:451-453,1007`, `net/ipv4/udp.c:1950-1960`), also
-    /// releases the auto-bound identifier and its transport storage while
-    /// preserving an explicitly bound local address (`SOCK_BINDADDR_LOCK`)
-    /// with port 0.
-    pub fn disconnect(&mut self, id: SockId) -> Result<(), NetError> {
+    /// Disconnects a socket per Linux v6.12 (`tcp_disconnect` /
+    /// `__udp_disconnect` / `ping_v4_unhash`).
+    ///
+    /// - TCP (Linux v6.12 `net/ipv4/tcp.c:3270-3404`, `tcp_disconnect`):
+    ///   a listener stops listening (aborting queued children and clearing its
+    ///   port-table listening flag) while keeping its local binding; an active
+    ///   socket in `tcp_need_reset` (`SynReceived`, `Established`, `FinWait1`,
+    ///   `FinWait2`, `CloseWait`) or `Closing`/`LastAck` with unsent data sends
+    ///   a RST via a preallocated `RstOrphan` (bounded by total transport slots
+    ///   so the RST is never dropped when `entries` is full) and sets
+    ///   `NetError::ConnReset`; `SynSent` sets `NetError::ConnReset` without
+    ///   sending a RST; `TimeWait`, `Closed`, and clean `Closing`/`LastAck`
+    ///   send no RST and preserve any pending error. Explicit binds are kept,
+    ///   auto-binds are released, and peer/connected/shutdown flags are reset.
+    /// - UDP / ICMP: clears the peer filter. For ping sockets without an
+    ///   explicit nonzero identifier bind (`SOCK_BINDPORT_LOCK`, Linux v6.12
+    ///   `net/ipv4/ping.c:451-453,1007`, `net/ipv4/udp.c:1950-1960`), also
+    ///   releases the auto-bound identifier and its transport storage while
+    ///   preserving an explicitly bound local address (`SOCK_BINDADDR_LOCK`)
+    ///   with port 0.
+    pub fn disconnect(&mut self, id: SockId, now: Instant) -> Result<(), NetError> {
+        self.now = now;
         let e = self.entry(id)?;
         if e.proto == Proto::Tcp {
-            return Err(NetError::OpNotSupp);
+            if matches!(e.role, Role::Listener { .. }) {
+                self.close_children(id, now);
+                self.ports.unlisten(id);
+                clear_connection(self.entry_mut(id)?);
+                self.touch(id);
+                self.update_shortfalls();
+                return Ok(());
+            }
+            let has_slot = e.handles.iter().any(Option::is_some) || e.retired.is_some();
+            if !has_slot {
+                clear_connection(self.entry_mut(id)?);
+                self.touch(id);
+                return Ok(());
+            }
+            let prev_error = e.error;
+            let iface = e.iface;
+            let (old_state, has_unsent) =
+                self.tcp_ref(id).map_or((None, false), |s| (Some(s.state()), s.send_queue() > 0));
+            // Linux v6.12 net/ipv4/tcp.c:3270-3404 (`tcp_disconnect`):
+            // send RST on `tcp_need_reset(old_state)` or unsent data;
+            // `SYN_SENT` sets `ECONNRESET` without a RST; `TIME_WAIT`,
+            // `CLOSE`, and clean `CLOSING`/`LAST_ACK` set neither and keep
+            // any pending `sk_err`.
+            let need_reset = matches!(
+                old_state,
+                Some(
+                    tcp::State::SynReceived
+                        | tcp::State::Established
+                        | tcp::State::FinWait1
+                        | tcp::State::FinWait2
+                        | tcp::State::CloseWait
+                )
+            ) || (has_unsent && matches!(old_state, Some(tcp::State::Closing | tcp::State::LastAck)));
+            let set_reset_err = need_reset || old_state == Some(tcp::State::SynSent);
+            if need_reset && let Some(iface) = iface {
+                let i = iface.index();
+                if self.entry(id)?.handles[i].is_some() {
+                    let s = self.tcp_mut(id).unwrap();
+                    s.abort();
+                    quiesce_tcp(s);
+                    let e = self.entry_mut(id).unwrap();
+                    if let (Some(handle), Some(charge)) = (e.handles[i].take(), e.charges[i].take()) {
+                        // Bounded by total transport slots (2 * NET_SOCKETS),
+                        // so pushing never allocates and never drops a RST.
+                        self.rst_orphans.push(RstOrphan {
+                            iface,
+                            handle,
+                            _charge: charge,
+                            deadline: now + ORPHAN_TIMEOUT,
+                        });
+                    }
+                }
+            }
+            self.drop_tcp_slot(id)?;
+            self.entry_mut(id)?.error = if set_reset_err { Some(NetError::ConnReset) } else { prev_error };
+            self.touch(id);
+            return Ok(());
         }
         let release_ping_binding = e.proto == (Proto::IcmpEcho { raw: false }) && !e.bind_port_lock;
         let handles = e.handles;
@@ -1143,6 +1242,17 @@ impl<D: NetDevice> Stack<D> {
         if self.interfaces[i].is_none() {
             return;
         }
+        if !expiring_only {
+            let mut pos = 0;
+            while pos < self.rst_orphans.len() {
+                if self.rst_orphans[pos].iface.index() == i {
+                    let o = self.rst_orphans.swap_remove(pos);
+                    self.interfaces[i].as_mut().unwrap().remove(o.handle);
+                } else {
+                    pos += 1;
+                }
+            }
+        }
         for pos in (0..self.live.len()).rev() {
             let idx = self.live[pos];
             let e = self.entries[idx].as_ref().unwrap();
@@ -1305,6 +1415,23 @@ impl<D: NetDevice> Stack<D> {
                     self.remove(e.id, state == tcp::State::TimeWait, now);
                 }
             }
+            let mut pos = 0;
+            while pos < self.rst_orphans.len() {
+                let o = &self.rst_orphans[pos];
+                if o.iface.index() != i {
+                    pos += 1;
+                    continue;
+                }
+                let socket = self.interfaces[i].as_ref().unwrap().sockets.get::<tcp::Socket>(o.handle);
+                if now >= o.deadline
+                    || egress_ok && socket.state() == tcp::State::Closed && socket.remote_endpoint().is_none()
+                {
+                    let o = self.rst_orphans.swap_remove(pos);
+                    self.interfaces[i].as_mut().unwrap().remove(o.handle);
+                } else {
+                    pos += 1;
+                }
+            }
         }
     }
     fn poll_dhcp(&mut self, now: Instant) -> Option<Result<Lease, NetError>> {
@@ -1379,7 +1506,11 @@ impl<D: NetDevice> Stack<D> {
         }
         let lease = self.poll_dhcp(now);
         self.update_shortfalls();
-        self.socket_deadline = self.live_entries().flat_map(|e| e.deadline.into_iter().chain(e.keep_deadline)).min();
+        self.socket_deadline = self
+            .live_entries()
+            .flat_map(|e| e.deadline.into_iter().chain(e.keep_deadline))
+            .chain(self.rst_orphans.iter().map(|o| o.deadline))
+            .min();
         self.next_poll = self.interfaces.each_mut().map(|s| s.as_mut().and_then(|s| s.iface.poll_at(now, &s.sockets)));
         // Egress can enqueue loopback packets after the ingress budget ran.
         // Unlike hardware, this device has no interrupt to wake the owner.
@@ -1526,9 +1657,7 @@ impl<D: NetDevice> Stack<D> {
             } else {
                 s.close();
             }
-            s.set_ack_delay(None);
-            s.set_timeout(None);
-            s.set_keep_alive(None);
+            quiesce_tcp(s);
             let e = self.entry_mut(id).unwrap();
             e.role = Role::Orphan;
             e.keep_deadline = None;
@@ -2438,6 +2567,17 @@ impl<D: NetDevice> Stack<D> {
         }
         Ok(Received { copied, full_len: head.len, from, ticket })
     }
+    /// Bytes currently queued in a TCP receive buffer (0 when absent, non-TCP,
+    /// or shut for reading).
+    pub fn tcp_recv_queue(&self, id: SockId) -> usize {
+        let Ok(e) = self.entry(id) else {
+            return 0;
+        };
+        if e.proto != Proto::Tcp || e.rd {
+            return 0;
+        }
+        self.tcp_ref(id).map_or(0, tcp::Socket::recv_queue)
+    }
     /// Reads or peeks queued bytes before errors; FIN preserves EOF priority after the queue drains.
     pub fn recv(&mut self, id: SockId, buf: &mut [u8], peek: bool) -> Result<Received, NetError> {
         let e = self.entry(id)?;
@@ -2696,7 +2836,7 @@ mod diagnostic_tests {
             assert_ne!(first_ident, 0);
             assert_eq!(stack.remote_endpoint(id), Some(peer));
             assert_eq!(stack.port_count(), 1);
-            stack.disconnect(id).unwrap();
+            stack.disconnect(id, Instant::ZERO).unwrap();
             assert_eq!(stack.remote_endpoint(id), None);
             assert_eq!(stack.local_endpoint(id), None);
             assert_eq!(stack.port_count(), 0);
@@ -2733,7 +2873,7 @@ mod diagnostic_tests {
             let zero_bind_ident = stack.local_endpoint(id).unwrap().port;
             assert_ne!(zero_bind_ident, 0);
             stack.connect(id, peer, None, Instant::ZERO).unwrap();
-            stack.disconnect(id).unwrap();
+            stack.disconnect(id, Instant::ZERO).unwrap();
             assert_eq!(stack.local_endpoint(id), None);
             assert_eq!(stack.port_count(), 0);
             assert_eq!(budget.used(), 0);
@@ -2757,7 +2897,7 @@ mod diagnostic_tests {
             assert_ne!(addr_bind_ident, 0);
             assert_eq!(stack.local_endpoint(id).unwrap().addr, explicit_addr);
             stack.connect(id, peer, None, Instant::ZERO).unwrap();
-            stack.disconnect(id).unwrap();
+            stack.disconnect(id, Instant::ZERO).unwrap();
             assert_eq!(stack.remote_endpoint(id), None);
             assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 0)));
             assert_eq!(stack.port_count(), 0);
@@ -2787,7 +2927,7 @@ mod diagnostic_tests {
             assert_ne!(reallocated.port, addr_bind_ident);
             // Re-disconnect and reconnect: connect also re-allocates an
             // identifier while preserving the explicitly bound address.
-            stack.disconnect(id).unwrap();
+            stack.disconnect(id, Instant::ZERO).unwrap();
             assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 0)));
             assert_eq!(stack.preps_needed(id, PrepFor::Connect(peer)), 1);
             stack.connect(id, peer, Some(ConnectPrep::Icmp(prepare_icmp(budget).unwrap())), Instant::ZERO).unwrap();
@@ -2813,7 +2953,7 @@ mod diagnostic_tests {
             assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(loopback_addr(v6), 0x483)));
             let used = budget.used();
             assert_eq!(stack.remote_endpoint(id), Some(peer));
-            stack.disconnect(id).unwrap();
+            stack.disconnect(id, Instant::ZERO).unwrap();
             assert_eq!(stack.remote_endpoint(id), None);
             let unspec =
                 if v6 { IpAddress::Ipv6(Ipv6Address::UNSPECIFIED) } else { IpAddress::Ipv4(Ipv4Address::UNSPECIFIED) };
@@ -2831,7 +2971,7 @@ mod diagnostic_tests {
             stack.connect(id, peer, Some(ConnectPrep::Icmp(prepare_icmp(budget).unwrap())), Instant::ZERO).unwrap();
             let used = budget.used();
             assert_eq!(stack.remote_endpoint(id), Some(peer));
-            stack.disconnect(id).unwrap();
+            stack.disconnect(id, Instant::ZERO).unwrap();
             assert_eq!(stack.remote_endpoint(id), None);
             assert_eq!(budget.used(), used);
             assert_eq!(stack.send(id, &req, None, Preps::None, Instant::ZERO), Err(NetError::DestAddrReq));
@@ -2866,6 +3006,43 @@ mod diagnostic_tests {
         assert_eq!(stack.get_opt(v6, OptQuery::Ttl), Ok(NetOpt::Ttl(0)));
         stack.close(v6, false, Instant::ZERO);
         stack.close(v4, false, Instant::ZERO);
+        assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn tcp_disconnect_clears_rd_wr_on_fresh_and_listener() {
+        let mut stack = Stack::<Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 481).unwrap();
+        let budget = Box::leak(Box::new(Budget::new(200_000)));
+        // Fresh socket with rd/wr set via shutdown(Shut::RdWr).
+        let fresh = stack.open(Family::V4, Proto::Tcp).unwrap();
+        assert_eq!(stack.shutdown(fresh, Shut::RdWr, Instant::ZERO), Err(NetError::NotConn));
+        assert!(stack.entry(fresh).unwrap().rd && stack.entry(fresh).unwrap().wr);
+        stack.changed();
+        stack.disconnect(fresh, Instant::ZERO).unwrap();
+        assert!(!stack.entry(fresh).unwrap().rd && !stack.entry(fresh).unwrap().wr);
+        assert!(stack.changed().contains(&fresh));
+        stack.close(fresh, false, Instant::ZERO);
+
+        // Listener with rd/wr set (e.g. before listen) clears both on disconnect.
+        let l = stack.open(Family::V4, Proto::Tcp).unwrap();
+        let _ = stack.shutdown(l, Shut::RdWr, Instant::ZERO);
+        stack
+            .bind(
+                l,
+                BindReq { addr: Some(IpAddress::v4(127, 0, 0, 1)), port: 4444, ..BindReq::default() },
+                Preps::None,
+                Instant::ZERO,
+            )
+            .unwrap();
+        let sizes = BufSizes { rx: 4096, tx: 4096 };
+        let pool = [prepare_tcp(budget, sizes).unwrap()];
+        stack.listen(l, 0, sizes, &mut pool.into_iter(), Instant::ZERO).unwrap();
+        assert!(stack.entry(l).unwrap().rd && stack.entry(l).unwrap().wr);
+        stack.changed();
+        stack.disconnect(l, Instant::ZERO).unwrap();
+        assert!(!stack.entry(l).unwrap().rd && !stack.entry(l).unwrap().wr);
+        assert!(stack.changed().contains(&l));
+        stack.close(l, false, Instant::ZERO);
         assert_eq!(budget.used(), 0);
     }
 }

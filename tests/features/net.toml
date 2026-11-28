@@ -174,10 +174,39 @@ milestone = "M9"
 # lumen-sockabi: opt::icmp_tests::icmpv6_option_numbers_and_integer_lengths,
 # opt::icmp_tests::icmpv6_filter_preserves_prefix_length_and_all_256_bits.
 # lumen-net: stack::diagnostic_tests::icmp_disconnect_releases_unbound_identifier_and_keeps_explicit_bind,
-# stack::tests::ping_transmitted_echo_has_valid_checksum_after_identifier_rewrite.
+# stack::tests::ping_transmitted_echo_has_valid_checksum_after_identifier_rewrite,
+# tests::writable_to_tracks_destination_interface_and_payload_capacity.
 tests = [
     "scenario:test_net::test_ping_over_loopback",
     "cargo:lumen-sockabi",
     "cargo:lumen-net",
     "ktest:lumen_kernel::net::icmp::icmp_options_are_scoped_and_filters_keep_partial_updates",
+    "ktest:lumen_kernel::net::icmp::icmp_wildcard_send_blocks_when_lo_full_and_eth_writable",
+]
+
+# C4 (#481): TCP over IPv4 and IPv6.
+[[feature]]
+name = "TCP over IPv4 and IPv6: loopback and wildcard servers, dual-stack v4-mapped peers, 1 MiB echo, 8 clients queued by listen(7) (with 9th waiting), ECONNREFUSED, non-blocking connect states, poll masks, resets, negative SO_LINGER graceful close, AF_UNSPEC disconnect/reconnect, half-close, EPIPE/SIGPIPE, options/child inheritance, and echo over eth0"
+milestone = "M9"
+tests = [
+    "cargo:lumen-net",
+    "scenario:test_net::test_ipv4_and_ipv6_tcp_echo",
+    "scenario:test_net::test_dhcp_dns_and_loopback",
+    "ktest:lumen_kernel::net::tcp::tcp_echo_names_and_dual_stack_through_sockops",
+    "ktest:lumen_kernel::net::tcp::tcp_connect_states_and_refusal_follow_linux",
+    "ktest:lumen_kernel::net::tcp::tcp_backlog_seven_queues_eight_and_unread_close_resets",
+    "ktest:lumen_kernel::net::tcp::tcp_recv_drains_multi_chunk_queue_before_reset_error",
+    "ktest:lumen_kernel::net::tcp::tcp_msg_waitall_blocks_between_chunks_until_filled",
+    "ktest:lumen_kernel::net::tcp::tcp_options_roundtrip_acceptconn_and_child_inheritance",
+    "ktest:lumen_kernel::net::tcp::tcp_disconnect_racing_recv_never_panics",
+    "ktest:lumen_kernel::linux::syscall::poll::poll_masks_of_each_file_kind",
+]
+
+[[feature]]
+name = "TCP blocking waits wake on every unblocking event (connection, listener shutdown, completion, refusal, data, FIN, reset, SHUT_RD, freed space, SHUT_WR) and EPIPE raises SIGPIPE unless MSG_NOSIGNAL"
+milestone = "M9"
+tests = [
+    "ktest:lumen_kernel::net::tcp::tcp_blocked_waits_wake_on_every_unblocking_event",
+    "ktest:lumen_kernel::net::tcp::tcp_epipe_raises_sigpipe_unless_msg_nosignal",
+    "scenario:test_net::test_ipv4_and_ipv6_tcp_echo",
 ]

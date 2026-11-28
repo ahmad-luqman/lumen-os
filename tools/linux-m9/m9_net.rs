@@ -2,7 +2,10 @@
 //! stress (`tests/scenarios/test_net.py`; ARCHITECTURE section 15, "M9's tests").
 //!
 //! B0 (#471) builds and stages the empty skeleton; C3, C4, C5, C6 and C8 add
-//! their modes and checks.
+//! their modes and checks. C4 (#481): `tcp` (every loopback TCP check of
+//! `test_ipv4_and_ipv6_tcp_echo`), `tcp-echo-lo` (1 MiB echoed over
+//! 127.0.0.1 and ::1) and `tcp-echo <host> <port>` (1 MiB echoed by a remote
+//! echo service, the name resolved by musl's `getaddrinfo`).
 
 #![no_std]
 #![no_main]
@@ -14,24 +17,527 @@ mod common;
 use common::*;
 use core::ffi::c_int;
 
-const USAGE: &str = "usage: m9_net <mode>";
+const USAGE: &str = "usage: m9_net <icmp|tcp|tcp-echo-lo|tcp-echo <host> <port>>";
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
     // SAFETY: musl supplies argc readable pointers to NUL-terminated arguments.
     let (args, n) = unsafe { common::args(argc, argv) };
-    if n == 2 && args[1] == b"icmp" {
-        return common::run_checks(&[
+    match (n, args.get(1).copied()) {
+        (2, Some(b"icmp")) => common::run_checks(&[
             ("ping_ipv4_identifiers_and_replies", &|| ping(false)),
             ("ping_ipv6_identifiers_and_replies", &|| ping(true)),
             ("raw_ipv4_headers_requests_and_replies", &|| raw(false)),
             ("raw_ipv6_requests_and_replies", &|| raw(true)),
             ("icmpv6_options_and_partial_filter", &icmpv6_options),
             ("icmp_errors_peek_truncation_and_disconnect", &icmp_io),
-        ]);
+        ]),
+        // C4 (#481).
+        (2, Some(b"tcp")) => common::run_checks(tcp::CHECKS),
+        (2, Some(b"tcp-echo-lo")) => common::run_checks(&[("tcp_echo_loopback", &tcp::echo_loopback)]),
+        (4, Some(b"tcp-echo")) => {
+            // `args` are views of the NUL-terminated `argv` strings.
+            let (host, port) = (args[2], args[3]);
+            common::run_checks(&[("tcp_echo_remote", &|| tcp::echo_remote(host, port))])
+        }
+        _ => {
+            say!("{USAGE}");
+            common::USAGE_EXIT
+        }
     }
-    say!("{USAGE}");
-    common::USAGE_EXIT
+}
+
+/// C4 (#481): TCP over IPv4 and IPv6. Every blocking call here waits for an
+/// effect the kernel confirms; nothing is timed.
+mod tcp {
+    use core::ffi::c_int;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use super::common::*;
+
+    const EVENTS: i16 = POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM | POLLRDHUP;
+    const IN: i16 = POLLIN | POLLRDNORM;
+    const OUT: i16 = POLLOUT | POLLWRNORM;
+    const LOOP4: [u8; 4] = [127, 0, 0, 1];
+    const LOOP6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const ANY4: [u8; 4] = [0; 4];
+    const ANY6: [u8; 16] = [0; 16];
+    const MIB: usize = 1 << 20;
+    const STEP: usize = 16 * 1024;
+    /// A closed loopback port: nothing in the image listens on TCP port 1.
+    const CLOSED_PORT: u16 = 1;
+
+    pub const CHECKS: &[(&str, &dyn Fn() -> R)] = &[
+        ("tcp_echo_ipv4_and_ipv6_loopback", &echo_loopback),
+        ("tcp_wildcard_listeners", &wildcard_listeners),
+        ("tcp_dual_stack_names_ipv4_peer_v4_mapped", &dual_stack_v4_mapped),
+        ("tcp_listen_7_queues_8_simultaneous_clients", &backlog_seven_queues_eight),
+        ("tcp_closed_port_refuses", &closed_port_refuses),
+        ("tcp_nonblocking_connect_states", &nonblocking_connect_states),
+        ("tcp_poll_masks_through_a_connection", &poll_masks_through_a_connection),
+        ("tcp_linger_zero_and_unread_close_reset_the_peer", &resets_reach_the_peer),
+        ("tcp_af_unspec_disconnect_then_reconnect", &af_unspec_disconnect_then_reconnect),
+        ("tcp_shut_wr_and_shut_rd", &half_close),
+        ("tcp_epipe_with_sigpipe_unless_msg_nosignal", &epipe_and_sigpipe),
+    ];
+
+    static SIGPIPES: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn on_sigpipe(_sig: c_int) {
+        SIGPIPES.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[repr(C)]
+    struct AddrInfo {
+        ai_flags: c_int,
+        ai_family: c_int,
+        ai_socktype: c_int,
+        ai_protocol: c_int,
+        ai_addrlen: u32,
+        ai_addr: *const u8,
+        ai_canonname: *const u8,
+        ai_next: *mut AddrInfo,
+    }
+
+    // SAFETY: musl's resolver, from `libc.musl-x86_64.so.1`.
+    unsafe extern "C" {
+        fn getaddrinfo(node: *const u8, service: *const u8, hints: *const AddrInfo, res: *mut *mut AddrInfo) -> c_int;
+        fn freeaddrinfo(res: *mut AddrInfo);
+    }
+
+    fn socket(family: u64, flags: u64) -> Result<Socket, Fail> {
+        Socket::open(family, SOCK_STREAM | flags, 0)
+    }
+
+    fn name(fd: &Socket, peer: bool) -> Result<Sa, Fail> {
+        let mut sa = Sa { buf: [0; 28], len: 28 };
+        let (ret, len) = if peer { fd.getpeername_raw(&mut sa.buf) } else { fd.getsockname_raw(&mut sa.buf) };
+        eq("getsockname/getpeername", ret, 0)?;
+        sa.len = len as usize;
+        Ok(sa)
+    }
+
+    /// A listener on `sa` (port 0: ephemeral) and its bound name.
+    fn listener(sa: &Sa, backlog: u64) -> Result<(Socket, Sa), Fail> {
+        let fd = socket(sa.family(), 0)?;
+        fd.bind_raw(sa.as_bytes())?;
+        fd.listen(backlog)?;
+        let bound = name(&fd, false)?;
+        Ok((fd, bound))
+    }
+
+    /// A client connected by a blocking connect to `to`, and its accepted peer.
+    fn pair(listener: &Socket, to: &Sa) -> Result<(Socket, Socket), Fail> {
+        let client = socket(to.family(), 0)?;
+        eq("blocking connect", client.connect_raw(to.as_bytes()), 0)?;
+        let (server, _) = listener.accept4(0)?;
+        Ok((client, server))
+    }
+
+    fn send_all(fd: &Socket, mut buf: &[u8]) -> R {
+        while !buf.is_empty() {
+            let n = ok("send", fd.sendto(buf, 0, None))? as usize;
+            ensure("send made progress", n > 0, 0)?;
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+
+    fn recv_exact(fd: &Socket, mut buf: &mut [u8]) -> R {
+        while !buf.is_empty() {
+            let n = ok("recv", fd.recvfrom(buf, 0))? as usize;
+            ensure("recv before EOF", n > 0, 0)?;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    fn so_error(fd: &Socket) -> Result<i64, Fail> {
+        let mut bytes = [0u8; 4];
+        eq("SO_ERROR len", fd.get_opt(SOL_SOCKET, SO_ERROR, &mut bytes)? as i64, 4)?;
+        Ok(-i64::from(i32::from_le_bytes(bytes)))
+    }
+
+    fn get_int_opt(fd: &Socket, opt: u64) -> Result<i64, Fail> {
+        let mut bytes = [0u8; 4];
+        eq("int opt len", fd.get_opt(SOL_SOCKET, opt, &mut bytes)? as i64, 4)?;
+        Ok(i64::from(i32::from_le_bytes(bytes)))
+    }
+
+    fn set_linger(fd: &Socket, onoff: i32, linger: i32) -> R {
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&onoff.to_le_bytes());
+        bytes[4..8].copy_from_slice(&linger.to_le_bytes());
+        fd.set_opt(SOL_SOCKET, SO_LINGER, &bytes)
+    }
+
+    /// The current mask, read without waiting.
+    fn mask(fd: &Socket) -> i64 {
+        i64::from(fd.poll(EVENTS, 0).1)
+    }
+
+    /// Waits until `fd` reports one of `events` (or an error or hangup).
+    fn wait(fd: &Socket, events: i16) -> R {
+        let (ret, _) = fd.poll(events, -1);
+        eq("poll(-1)", ret, 1)
+    }
+
+    /// Deterministic bytes for stream `seed` at `offset`.
+    fn fill(buf: &mut [u8], seed: u32, offset: usize) {
+        for (i, b) in buf.iter_mut().enumerate() {
+            let x = (offset + i) as u32;
+            *b = (x.wrapping_mul(2_654_435_761) >> 13) as u8 ^ seed as u8;
+        }
+    }
+
+    /// `total` bytes from `client` echoed through `echo` (in this process,
+    /// or `None` for a remote echo service) back to `client`, a step at a
+    /// time so neither side's buffers fill; every chunk is compared byte for byte.
+    fn echo_through(client: &Socket, echo: Option<&Socket>, total: usize, seed: u32) -> R {
+        let mut out = [0u8; STEP];
+        let mut mid = [0u8; STEP];
+        let mut back = [0u8; STEP];
+        let mut done = 0;
+        while done < total {
+            let n = STEP.min(total - done);
+            fill(&mut out[..n], seed, done);
+            send_all(client, &out[..n])?;
+            if let Some(echo) = echo {
+                recv_exact(echo, &mut mid[..n])?;
+                ensure("server received the bytes sent", mid[..n] == out[..n], done as i64)?;
+                send_all(echo, &mid[..n])?;
+            }
+            recv_exact(client, &mut back[..n])?;
+            ensure("echoed bytes intact and in order", back[..n] == out[..n], done as i64)?;
+            done += n;
+        }
+        Ok(())
+    }
+
+    /// 1 MiB echoed over 127.0.0.1 and over ::1.
+    pub fn echo_loopback() -> R {
+        for (seed, sa) in [(4, Sa::v4(LOOP4, 0)), (6, Sa::v6(LOOP6, 0))] {
+            let (l, bound) = listener(&sa, 1)?;
+            let (client, server) = pair(&l, &bound)?;
+            echo_through(&client, Some(&server), MIB, seed)?;
+        }
+        Ok(())
+    }
+
+    /// 1 MiB echoed by the remote service `host:port` (by name, through
+    /// `getaddrinfo`), then EOF after this side's `SHUT_WR`.
+    pub fn echo_remote(host: &[u8], port: &[u8]) -> R {
+        let hints = AddrInfo {
+            ai_flags: 0,
+            ai_family: AF_INET as c_int,
+            ai_socktype: SOCK_STREAM as c_int,
+            ai_protocol: 0,
+            ai_addrlen: 0,
+            ai_addr: core::ptr::null(),
+            ai_canonname: core::ptr::null(),
+            ai_next: core::ptr::null_mut(),
+        };
+        let mut res: *mut AddrInfo = core::ptr::null_mut();
+        // SAFETY: `host` and `port` are views of NUL-terminated argv strings;
+        // `hints` and `res` outlive the call.
+        let rc = unsafe { getaddrinfo(host.as_ptr(), port.as_ptr(), &hints, &mut res) };
+        eq("getaddrinfo", i64::from(rc), 0)?;
+        let mut to = Sa { buf: [0; 28], len: 16 };
+        // SAFETY: on success `res` is musl's list; its first `ai_addr` holds
+        // `ai_addrlen` bytes, at most a sockaddr_in for AF_INET. It is
+        // freed once, after the copy.
+        unsafe {
+            let first = &*res;
+            let len = (first.ai_addrlen as usize).min(to.buf.len());
+            core::ptr::copy_nonoverlapping(first.ai_addr, to.buf.as_mut_ptr(), len);
+            to.len = len;
+            freeaddrinfo(res);
+        }
+        let client = socket(AF_INET, 0)?;
+        eq("connect to the echo service", client.connect_raw(to.as_bytes()), 0)?;
+        echo_through(&client, None, MIB, 7)?;
+        client.shutdown(SHUT_WR)?;
+        eq("EOF after the echo service saw our FIN", client.recvfrom(&mut [0; 16], 0), 0)
+    }
+
+    /// Wildcard listeners (0.0.0.0 and `::`) answer loopback clients.
+    fn wildcard_listeners() -> R {
+        for (any, to) in [(Sa::v4(ANY4, 0), Sa::v4(LOOP4, 0)), (Sa::v6(ANY6, 0), Sa::v6(LOOP6, 0))] {
+            let (l, bound) = listener(&any, 1)?;
+            let (client, server) = pair(&l, &to.with_port(bound.port()))?;
+            echo_through(&client, Some(&server), 64 * 1024, 9)?;
+        }
+        Ok(())
+    }
+
+    /// A dual-stack `::` listener accepts an IPv4 client and names it
+    /// `::ffff:127.0.0.1` with the client's port, in accept and getpeername.
+    fn dual_stack_v4_mapped() -> R {
+        let (l, bound) = listener(&Sa::v6(ANY6, 0), 1)?;
+        let (client, server) = pair(&l, &Sa::v4(LOOP4, bound.port()))?;
+        let mut mapped = [0u8; 16];
+        mapped[10..12].copy_from_slice(&[0xff, 0xff]);
+        mapped[12..].copy_from_slice(&LOOP4);
+        let want = Sa::v6(mapped, name(&client, false)?.port());
+        ensure("peer name is v4-mapped", name(&server, true)? == want, 0)?;
+        // And accept's own name for it.
+        let second = socket(AF_INET, 0)?;
+        eq("second v4 connect", second.connect_raw(Sa::v4(LOOP4, bound.port()).as_bytes()), 0)?;
+        let (_s2, peer) = l.accept4(0)?;
+        let want2 = Sa::v6(mapped, name(&second, false)?.port());
+        ensure("accept names the peer v4-mapped", peer == want2, peer.len as i64)
+    }
+
+    /// `listen(fd, 7)` queues 8: a burst of 8 non-blocking connects all
+    /// complete (POLLOUT, SO_ERROR 0) before any accept; a 9th non-blocking
+    /// connect stays in progress until the 8 are accepted, then completes
+    /// and is accepted too.
+    fn backlog_seven_queues_eight() -> R {
+        let (l, bound) = listener(&Sa::v4(LOOP4, 0), 7)?;
+        let mut clients: [Option<Socket>; 8] = Default::default();
+        for slot in clients.iter_mut() {
+            let c = socket(AF_INET, SOCK_NONBLOCK)?;
+            eq("non-blocking connect", c.connect_raw(bound.as_bytes()), EINPROGRESS)?;
+            *slot = Some(c);
+        }
+        for c in clients.iter().flatten() {
+            wait(c, POLLOUT)?;
+            eq("SO_ERROR after the handshake", so_error(c)?, 0)?;
+        }
+        // Queue is full at 8: a 9th non-blocking connect stays in progress
+        // until queued connections are accepted.
+        let ninth = socket(AF_INET, SOCK_NONBLOCK)?;
+        eq("ninth connect in progress", ninth.connect_raw(bound.as_bytes()), EINPROGRESS)?;
+        eq("ninth connect still in progress", ninth.connect_raw(bound.as_bytes()), EALREADY)?;
+        eq("ninth mask while queue full", mask(&ninth), 0)?;
+
+        let mut servers: [Option<(Socket, Sa)>; 8] = Default::default();
+        for slot in servers.iter_mut() {
+            *slot = Some(l.accept4(0)?);
+        }
+        wait(&ninth, POLLOUT)?;
+        eq("ninth SO_ERROR after accept freed a slot", so_error(&ninth)?, 0)?;
+        let (_s9, peer9) = l.accept4(0)?;
+        ensure("ninth accepted peer matches", peer9 == name(&ninth, false)?, peer9.len as i64)?;
+        let (ret, _) = l.poll(POLLIN, 0);
+        eq("no tenth connection queued", ret, 0)?;
+
+        for (i, c) in clients.iter().flatten().enumerate() {
+            let me = name(c, false)?;
+            let server = servers.iter().flatten().find(|(_, peer)| *peer == me);
+            let Some((server, _)) = server else {
+                return Err(Fail { what: "an accepted peer for each client", got: i as i64 });
+            };
+            let tag = [i as u8; 32];
+            eq("client send", c.sendto(&tag, 0, None), 32)?;
+            let mut got = [0u8; 32];
+            wait(server, POLLIN)?;
+            recv_exact(server, &mut got)?;
+            ensure("server got its client's bytes", got == tag, i as i64)?;
+            send_all(server, &got)?;
+            wait(c, POLLIN)?;
+            let mut back = [0u8; 32];
+            eq("client recv", c.recvfrom(&mut back, 0), 32)?;
+            ensure("client got its echo", back == tag, i as i64)?;
+        }
+        Ok(())
+    }
+
+    /// A closed port: blocking connect `ECONNREFUSED` over 127.0.0.1 and
+    /// ::1; a non-blocking one `-EINPROGRESS`, then POLLERR and SO_ERROR
+    /// `ECONNREFUSED` (taken once).
+    fn closed_port_refuses() -> R {
+        for to in [Sa::v4(LOOP4, CLOSED_PORT), Sa::v6(LOOP6, CLOSED_PORT)] {
+            let c = socket(to.family(), 0)?;
+            eq("blocking connect to a closed port", c.connect_raw(to.as_bytes()), ECONNREFUSED)?;
+            let nb = socket(to.family(), SOCK_NONBLOCK)?;
+            eq("non-blocking connect to a closed port", nb.connect_raw(to.as_bytes()), EINPROGRESS)?;
+            wait(&nb, POLLOUT)?;
+            ensure("POLLERR before SO_ERROR", mask(&nb) & i64::from(POLLERR) != 0, mask(&nb))?;
+            eq("SO_ERROR", so_error(&nb)?, ECONNREFUSED)?;
+            eq("SO_ERROR taken once", so_error(&nb)?, 0)?;
+        }
+        Ok(())
+    }
+
+    /// `-EINPROGRESS`, `-EALREADY`, then POLLOUT and SO_ERROR 0, then 0 and
+    /// `-EISCONN`. The listener's queue (backlog 0 holds one) is full while
+    /// the second connect runs, so its SYN waits for the queue: the
+    /// `-EALREADY` is deterministic.
+    fn nonblocking_connect_states() -> R {
+        let (l, bound) = listener(&Sa::v4(LOOP4, 0), 0)?;
+        let first = socket(AF_INET, 0)?;
+        eq("first connect", first.connect_raw(bound.as_bytes()), 0)?;
+        wait(&l, POLLIN)?;
+        let c = socket(AF_INET, SOCK_NONBLOCK)?;
+        eq("connect", c.connect_raw(bound.as_bytes()), EINPROGRESS)?;
+        eq("second connect while in progress", c.connect_raw(bound.as_bytes()), EALREADY)?;
+        eq("mask while connecting", mask(&c), 0)?;
+        let (_first_server, _) = l.accept4(0)?;
+        wait(&c, POLLOUT)?;
+        eq("SO_ERROR after POLLOUT", so_error(&c)?, 0)?;
+        eq("first connect after completion", c.connect_raw(bound.as_bytes()), 0)?;
+        eq("connect when connected", c.connect_raw(bound.as_bytes()), EISCONN)
+    }
+
+    /// `poll`'s masks (section 7's table) through one connection's life.
+    fn poll_masks_through_a_connection() -> R {
+        let fresh = socket(AF_INET, 0)?;
+        eq("new socket", mask(&fresh), i64::from(OUT | POLLHUP))?;
+        let (l, bound) = listener(&Sa::v4(LOOP4, 0), 1)?;
+        eq("idle listener", mask(&l), 0)?;
+        let c = socket(AF_INET, 0)?;
+        eq("connect", c.connect_raw(bound.as_bytes()), 0)?;
+        wait(&l, POLLIN)?;
+        eq("listener with a queued connection", mask(&l), i64::from(IN))?;
+        let (s, _) = l.accept4(0)?;
+        eq("connected without data", mask(&c), i64::from(OUT))?;
+        eq("server send", s.sendto(b"data", 0, None), 4)?;
+        wait(&c, POLLIN)?;
+        eq("connected with data", mask(&c), i64::from(IN | OUT))?;
+        eq("drain", c.recvfrom(&mut [0; 4], 0), 4)?;
+        s.shutdown(SHUT_WR)?;
+        wait(&c, POLLRDHUP)?;
+        eq("after the peer's FIN", mask(&c), i64::from(IN | OUT | POLLRDHUP))?;
+        c.shutdown(SHUT_WR)?;
+        eq("both directions shut", mask(&c), i64::from(IN | OUT | POLLRDHUP | POLLHUP))?;
+        // A reset: POLLERR until SO_ERROR takes it, then closed readiness without POLLERR.
+        let (c2, s2) = pair(&l, &bound)?;
+        set_linger(&s2, 1, 0)?;
+        drop(s2);
+        wait(&c2, POLLIN)?;
+        let closed = i64::from(IN | OUT | POLLRDHUP | POLLHUP);
+        eq("after a reset", mask(&c2), closed | i64::from(POLLERR))?;
+        eq("the reset's error", so_error(&c2)?, ECONNRESET)?;
+        eq("after SO_ERROR", mask(&c2), closed)
+    }
+
+    /// `SO_LINGER` 0 and `close`, and a close with unread data, each give
+    /// the peer `ECONNRESET`; negative `SO_LINGER` maps to the maximum linger
+    /// time (Linux `net/core/sock.c:1391`) so close with no unread data gives
+    /// the peer EOF.
+    fn resets_reach_the_peer() -> R {
+        let (l, bound) = listener(&Sa::v4(LOOP4, 0), 1)?;
+        let (c, s) = pair(&l, &bound)?;
+        set_linger(&c, 1, 0)?;
+        drop(c);
+        eq("recv after SO_LINGER 0 close", s.recvfrom(&mut [0; 8], 0), ECONNRESET)?;
+        eq("recv after the error is taken", s.recvfrom(&mut [0; 8], 0), 0)?;
+        let (c, s) = pair(&l, &bound)?;
+        eq("send unread bytes", c.sendto(b"unread", 0, None), 6)?;
+        wait(&s, POLLIN)?;
+        drop(s);
+        eq("recv after a close with unread data", c.recvfrom(&mut [0; 8], 0), ECONNRESET)?;
+        let (c, s) = pair(&l, &bound)?;
+        set_linger(&c, 1, -1)?;
+        // Setting negative l_linger yields a graceful close per Linux
+        // net/core/sock.c:1391; reading back i32::MAX is Lumen's clamped
+        // deviation (Linux returns HZ-dependent sk_lingertime / HZ as int).
+        let mut linger = [0u8; 8];
+        eq("SO_LINGER len", c.get_opt(SOL_SOCKET, SO_LINGER, &mut linger)? as i64, 8)?;
+        eq("SO_LINGER onoff", i64::from(i32::from_le_bytes([linger[0], linger[1], linger[2], linger[3]])), 1)?;
+        eq(
+            "Lumen clamped SO_LINGER read-back",
+            i64::from(i32::from_le_bytes([linger[4], linger[5], linger[6], linger[7]])),
+            i64::from(i32::MAX),
+        )?;
+        drop(c);
+        eq("recv after negative SO_LINGER close is EOF", s.recvfrom(&mut [0; 8], 0), 0)
+    }
+
+    /// `connect(AF_UNSPEC)` on TCP (Linux `tcp_disconnect`): established
+    /// disconnects (peer gets RST, `getpeername` `-ENOTCONN`, `SO_ERROR`
+    /// `ECONNRESET` once, then reconnect succeeds); a listener disconnects
+    /// (keeps its bind, aborts queued peer, `SO_ACCEPTCONN` 0, then `listen`
+    /// succeeds again).
+    fn af_unspec_disconnect_then_reconnect() -> R {
+        let (l, bound) = listener(&Sa::v4(LOOP4, 0), 2)?;
+        let (c, s) = pair(&l, &bound)?;
+        let unspec = Sa::unspec();
+        eq("AF_UNSPEC disconnect on established", c.connect_raw(unspec.as_bytes()), 0)?;
+        let mut peer_buf = [0u8; 28];
+        eq("getpeername after disconnect", c.getpeername_raw(&mut peer_buf).0, ENOTCONN)?;
+        eq("SO_ERROR after disconnect", so_error(&c)?, ECONNRESET)?;
+        eq("SO_ERROR taken once", so_error(&c)?, 0)?;
+        eq("peer sees RST after disconnect", s.recvfrom(&mut [0; 8], 0), ECONNRESET)?;
+        drop(s);
+
+        // Reconnect the disconnected client and exchange data.
+        eq("reconnect after AF_UNSPEC", c.connect_raw(bound.as_bytes()), 0)?;
+        let (s2, _) = l.accept4(0)?;
+        eq("send after reconnect", c.sendto(b"again", 0, None), 5)?;
+        let mut got = [0u8; 5];
+        recv_exact(&s2, &mut got)?;
+        ensure("data after reconnect", &got == b"again", 0)?;
+        drop((c, s2, l));
+
+        // Listener disconnect stops listening, keeps its bind, and can re-listen.
+        let (l2, bound2) = listener(&Sa::v4(LOOP4, 0), 1)?;
+        eq("SO_ACCEPTCONN while listening", get_int_opt(&l2, SO_ACCEPTCONN)?, 1)?;
+        let queued = socket(AF_INET, 0)?;
+        eq("queued client connect", queued.connect_raw(bound2.as_bytes()), 0)?;
+        wait(&l2, POLLIN)?;
+        eq("AF_UNSPEC disconnect on listener", l2.connect_raw(unspec.as_bytes()), 0)?;
+        eq("SO_ACCEPTCONN after disconnect", get_int_opt(&l2, SO_ACCEPTCONN)?, 0)?;
+        ensure("listener kept its bind", name(&l2, false)? == bound2, 0)?;
+        eq("queued peer reset on listener disconnect", queued.recvfrom(&mut [0; 8], 0), ECONNRESET)?;
+        drop(queued);
+        l2.listen(1)?;
+        eq("SO_ACCEPTCONN after re-listen", get_int_opt(&l2, SO_ACCEPTCONN)?, 1)?;
+        let (c2, s3) = pair(&l2, &bound2)?;
+        eq("send after listener re-listen", c2.sendto(b"ok", 0, None), 2)?;
+        let mut two = [0u8; 2];
+        recv_exact(&s3, &mut two)?;
+        ensure("echo after listener re-listen", &two == b"ok", 0)
+    }
+
+    /// After `SHUT_WR` the peer reads EOF and can still reply; after
+    /// `SHUT_RD`, recv returns 0 at once.
+    fn half_close() -> R {
+        let (l, bound) = listener(&Sa::v6(LOOP6, 0), 1)?;
+        let (c, s) = pair(&l, &bound)?;
+        eq("send before SHUT_WR", c.sendto(b"last", 0, None), 4)?;
+        c.shutdown(SHUT_WR)?;
+        let mut got = [0u8; 4];
+        recv_exact(&s, &mut got)?;
+        ensure("bytes before the FIN", &got == b"last", 0)?;
+        eq("peer reads EOF", s.recvfrom(&mut got, 0), 0)?;
+        eq("peer replies after EOF", s.sendto(b"reply", 0, None), 5)?;
+        let mut reply = [0u8; 5];
+        recv_exact(&c, &mut reply)?;
+        ensure("reply after SHUT_WR", &reply == b"reply", 0)?;
+        let (c, _s) = pair(&l, &bound)?;
+        c.shutdown(SHUT_RD)?;
+        eq("recv after SHUT_RD", c.recvfrom(&mut got, MSG_DONTWAIT), 0)
+    }
+
+    /// A send on a peer-gone stream (its reset taken by recv) or a
+    /// write-shut stream is `-EPIPE` with SIGPIPE, and without it under
+    /// MSG_NOSIGNAL; a successful send raises nothing.
+    fn epipe_and_sigpipe() -> R {
+        install_handler(SIGPIPE, on_sigpipe, 0)?;
+        let (l, bound) = listener(&Sa::v4(LOOP4, 0), 1)?;
+        let result = (|| {
+            let (gone, peer) = pair(&l, &bound)?;
+            eq("positive control: a send", gone.sendto(b"x", 0, None), 1)?;
+            eq("no SIGPIPE for a send that worked", i64::from(SIGPIPES.load(Ordering::SeqCst)), 0)?;
+            set_linger(&peer, 1, 0)?;
+            drop(peer);
+            eq("the reset", gone.recvfrom(&mut [0; 4], 0), ECONNRESET)?;
+            let (shut, _peer) = pair(&l, &bound)?;
+            shut.shutdown(SHUT_WR)?;
+            for fd in [&gone, &shut] {
+                let before = SIGPIPES.load(Ordering::SeqCst);
+                eq("send", fd.sendto(b"x", 0, None), EPIPE)?;
+                eq("SIGPIPE delivered", i64::from(SIGPIPES.load(Ordering::SeqCst) - before), 1)?;
+                eq("send(MSG_NOSIGNAL)", fd.sendto(b"x", MSG_NOSIGNAL, None), EPIPE)?;
+                eq("no SIGPIPE under MSG_NOSIGNAL", i64::from(SIGPIPES.load(Ordering::SeqCst) - before), 1)?;
+            }
+            Ok(())
+        })();
+        restore_default(SIGPIPE)?;
+        result
+    }
 }
 
 fn icmp_socket(v6: bool, raw: bool) -> Result<Socket, Fail> {

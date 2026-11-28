@@ -4471,7 +4471,7 @@ pub struct InetSocket {
     released: AtomicBool,
     #[cfg(feature = "ktest")] test_readiness: SpinLock<Option<Readiness>>,
 }
-pub enum Proto { Tcp(TcpState), Udp(UdpState), Icmp(IcmpState) }   // states live in protocol modules
+pub enum Proto { Tcp, Udp(UdpState), Icmp(IcmpState) }   // protocol state lives in protocol modules (TCP is stateless)
 impl InetSocket {
     pub fn query<R>(&self, f: impl FnOnce(&lumen_net::Stack<VirtioNet>, SockId) -> R) -> R;
     pub fn with<R>(&self, f: impl FnOnce(&mut lumen_net::Stack<VirtioNet>, SockId) -> R) -> R;
@@ -4711,7 +4711,10 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     smoltcp's `close` runs, and the socket stays in its set as an orphan
     through FIN-WAIT, CLOSING or LAST-ACK, holding its port, its slot and
     its charged buffers. Other linger times aren't waited on (a
-    deviation).
+    deviation). Negative `l_linger` maps to the maximum linger time
+    (graceful close, Linux `net/core/sock.c:1391`); `getsockopt(SO_LINGER)`
+    reads it back clamped to `i32::MAX` rather than Linux's HZ-dependent
+    negative `sk_lingertime / HZ` int truncation (a deviation).
   - **TIME-WAIT costs a port, not buffers.** smoltcp holds TIME-WAIT for
     10 s (`CLOSE_DELAY`, `socket/tcp.rs:301`). An orphan leaves its set
     after the first poll that finds it in TIME-WAIT and whose egress
@@ -5064,7 +5067,7 @@ impl<D: NetDevice> Stack<D> {
         prep: Option<ConnectPrep>,
         now: Instant,
     ) -> Result<(), NetError>;
-    pub fn disconnect(&mut self, id: SockId) -> Result<(), NetError>;
+    pub fn disconnect(&mut self, id: SockId, now: Instant) -> Result<(), NetError>;
     pub fn poll_round(&mut self, now: Instant) -> Round;
     pub fn shutdown(&mut self, id: SockId, how: Shut, now: Instant) -> Result<(), NetError>;
     pub fn abort(&mut self, id: SockId, now: Instant) -> Result<(), NetError>;
@@ -5114,6 +5117,7 @@ impl<D: NetDevice> Stack<D> {
         buf: &mut [u8],
         peek: bool,
     ) -> Result<Received, NetError>;
+    pub fn tcp_recv_queue(&self, id: SockId) -> usize;
     pub fn recv(&mut self, id: SockId, buf: &mut [u8], peek: bool) -> Result<Received, NetError>;
     pub fn consume(&mut self, id: SockId, ticket: RecvTicket) -> Result<(), NetError>;
 }
@@ -5838,10 +5842,14 @@ pub trait SockOps: Pollable + Send + Sync {
     fn connect(&self, addr: &SockAddr, nonblock: bool) -> Result<(), u32>;
     /// `connect(fd, { sa_family: AF_UNSPEC }, >= 2)` per Linux v6.12:
     /// - unix stream/seqpacket: `-EINVAL` (`unix_validate_addr`);
-    /// - TCP: disconnect, 0 (`__inet_stream_connect` → `prot->disconnect`;
-    ///   note for C4: lumen-net's `Stack::disconnect` handles UDP and ICMP and
-    ///   returns `OpNotSupp` for TCP, so TCP's `AF_UNSPEC` needs an abort-style
-    ///   path);
+    /// - TCP: disconnect, 0 (`__inet_stream_connect` → `prot->disconnect`,
+    ///   Linux v6.12 `net/ipv4/tcp.c:3270-3404`; lumen-net's
+    ///   `Stack::disconnect(id, now)` sends an orphan RST via a preallocated
+    ///   `RstOrphan` slot when `tcp_need_reset` or unsent data remains, stops
+    ///   a listener and aborts its queue, keeps any explicit bind, resets
+    ///   peer/connected/shutdown state, and leaves `ConnReset` pending on an
+    ///   active or connecting socket while preserving any pending error
+    ///   otherwise);
     /// - UDP, raw, ping and unix dgram: disconnect, 0.
     fn disconnect(&self) -> Result<(), u32>;
     /// Takes what it queues from `io.rights`; what is left goes back to
@@ -5937,7 +5945,7 @@ the rest:
 | `Broadcast` | stored; no effect (slirp drops broadcast) |
 | `SndBuf`, `RcvBuf`, `SndBufForce`, `RcvBufForce` | section 7's doubling and clamp |
 | `RcvTimeo`, `SndTimeo` | stored (old and new numbers); `block_on`'s deadline |
-| `Linger` | stored; `l_linger` 0 aborts at close (section 7) |
+| `Linger` | stored; `l_linger` 0 aborts at close (section 7); negative `l_linger` closes gracefully and reads back clamped to `i32::MAX` (deviation from Linux's `sk_lingertime / HZ` truncation) |
 | `PassCred` | unix (C2): attach credentials on receive |
 | `PeerCred` | unix, read-only (C1) |
 | `RcvLowat` | 1 only; another value stored and reported, no effect (a deviation) |

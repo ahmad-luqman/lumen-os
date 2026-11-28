@@ -1358,10 +1358,9 @@ crate::ktest!(
             // M9 B3: section 7's readiness cases through a real socket file,
             // with only its transport readiness seamed. Linux v6.12
             // net/ipv4/tcp.c:558-611 (tcp_poll); C4 exercises live TCP states.
-            use crate::net::inet::{InetSocket, Proto, TcpState};
+            use crate::net::inet::{InetSocket, Proto};
             use lumen_net::Readiness;
-            let socket =
-                InetSocket::new(lumen_sockabi::Family::Inet, Proto::Tcp(TcpState::new())).map_err(|_| "inet socket")?;
+            let socket = InetSocket::new(lumen_sockabi::Family::Inet, Proto::Tcp).map_err(|_| "inet socket")?;
             let file = crate::net::sock::new_socket_file(socket.clone(), false).map_err(|_| "inet file")?;
             let fd = ktest_install_file(file)?;
             let inet_cases = [
@@ -1390,6 +1389,64 @@ crate::ktest!(
                 kassert_eq!(read_revents(fds_va, 1)?[0], expected.bits());
             }
             kassert_eq!(super::fd::sys_close(fd), 0);
+
+            // C4 (#481): section 7's TCP rows through real loopback
+            // connections, each read once its effect is confirmed.
+            {
+                use crate::net::sock::ShutdownHow;
+                use crate::net::sock::SockOps as _;
+                use crate::net::tcp::ktest_support as tcp;
+                let ev = (PollMask::ALWAYS_READY | PollMask::RDHUP).bits();
+                let installed = |s: &Arc<InetSocket>| -> Result<i32, &'static str> {
+                    let file = crate::net::sock::new_socket_file(s.clone(), false).map_err(|_| "tcp file")?;
+                    Ok(ktest_install_file(file)?.raw())
+                };
+                let mask = |fd: i32| -> Result<u16, &'static str> {
+                    write_pollfds(fds_va, &[(fd, ev)])?;
+                    sys_poll(fds_va, 1, 0);
+                    Ok(read_revents(fds_va, 1)?[0])
+                };
+                let (inn, out) = (PollMask::IN | PollMask::RDNORM, PollMask::OUT | PollMask::WRNORM);
+                let fresh = tcp::tcp(false)?;
+                let fresh_fd = installed(&fresh)?;
+                kassert_eq!(mask(fresh_fd)?, (out | PollMask::HUP).bits());
+                let (listener, addr) = tcp::listener(false, 0)?;
+                let listener_fd = installed(&listener)?;
+                kassert_eq!(mask(listener_fd)?, 0);
+                let client = tcp::tcp(false)?;
+                let client_fd = installed(&client)?;
+                kassert_eq!(client.connect(&addr, false), Ok(()));
+                kassert_eq!(mask(client_fd)?, out.bits());
+                tcp::wait(&listener, |r| r.readable)?;
+                kassert_eq!(mask(listener_fd)?, inn.bits());
+                // The full queue (backlog 0) drops this SYN: connecting.
+                let connecting = tcp::tcp(false)?;
+                let connecting_fd = installed(&connecting)?;
+                kassert_eq!(connecting.connect(&addr, true), Err(errno::EINPROGRESS));
+                kassert_eq!(mask(connecting_fd)?, 0);
+                let (server, _) = tcp::accept(&listener)?;
+                kassert_eq!(tcp::send(&server, base + 2048, b"x", 0), Ok(1));
+                tcp::wait(&client, |r| r.readable)?;
+                kassert_eq!(mask(client_fd)?, (inn | out).bits());
+                kassert_eq!(server.shutdown(ShutdownHow::Write), Ok(()));
+                tcp::wait(&client, |r| r.rdhup)?;
+                kassert_eq!(mask(client_fd)?, (inn | out | PollMask::RDHUP).bits());
+                kassert_eq!(client.shutdown(ShutdownHow::Write), Ok(()));
+                kassert_eq!(mask(client_fd)?, (inn | out | PollMask::RDHUP | PollMask::HUP).bits());
+                // A reset: POLLERR until SO_ERROR takes it, then POLLHUP.
+                tcp::wait(&connecting, |r| r.writable)?;
+                let (connecting_peer, _) = tcp::accept(&listener)?;
+                tcp::linger_zero(&connecting_peer)?;
+                drop(connecting_peer);
+                tcp::wait(&connecting, |r| r.error)?;
+                let closed = inn | out | PollMask::RDHUP | PollMask::HUP;
+                kassert_eq!(mask(connecting_fd)?, (closed | PollMask::ERR).bits());
+                kassert_eq!(tcp::so_error(&connecting), Ok(errno::ECONNRESET as i32));
+                kassert_eq!(mask(connecting_fd)?, closed.bits());
+                for fd in [fresh_fd, listener_fd, client_fd, connecting_fd] {
+                    kassert_eq!(super::fd::sys_close(at::reg(fd as u64)), 0);
+                }
+            }
 
             kassert_eq!(test_inode.subscriber_count(), 0);
             Ok(())

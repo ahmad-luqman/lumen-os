@@ -587,7 +587,7 @@ impl Drop for PausedWorker {
 
 #[cfg(feature = "ktest")]
 mod test_support {
-    use super::super::inet::{Proto, TcpState};
+    use super::super::inet::Proto;
     use super::*;
     use lumen_net::{BindReq, ConnectPrep, IpAddress, IpEndpoint, Preps};
     use lumen_sockabi::Family;
@@ -673,7 +673,7 @@ mod test_support {
         }
     }
     pub fn socket(v6: bool) -> Result<Arc<InetSocket>, &'static str> {
-        InetSocket::new(family(v6), Proto::Tcp(TcpState::new())).map_err(|_| "open TCP")
+        InetSocket::new(family(v6), Proto::Tcp).map_err(|_| "open TCP")
     }
     pub fn address(v6: bool) -> IpAddress {
         if v6 { IpAddress::Ipv6(lumen_net::Ipv6Address::LOCALHOST) } else { IpAddress::v4(127, 0, 0, 1) }
@@ -707,7 +707,7 @@ mod test_support {
         Ok(InetSocket::from_id(
             id,
             family(v6),
-            Proto::Tcp(TcpState::new()),
+            Proto::Tcp,
             listener.query(|s, id| s.listener_sizes(id)).ok_or("listener sizes")?,
         ))
     }

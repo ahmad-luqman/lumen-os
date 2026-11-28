@@ -153,7 +153,7 @@ fn udp_connected_filtering_send_to_without_address_and_truncation_lengths() {
         s.consume(a, ticket).unwrap();
         assert_eq!(s.recv_ticket(a, ticket, &mut buf, false), Err(NetError::StaleTicket));
         assert_eq!(s.recv(a, &mut buf, false), Err(NetError::WouldBlock));
-        s.disconnect(a).unwrap();
+        s.disconnect(a, Instant::from_millis(now)).unwrap();
         s.send(stranger, b"ok", Some(IpEndpoint::new(addr(v6), 1001)), Preps::None, Instant::from_millis(now)).unwrap();
         steps(&mut s, &mut now, 8);
         assert_eq!(s.recv(a, &mut buf, false).unwrap().full_len, 2);
@@ -826,4 +826,321 @@ fn failed_connect_consumes_the_error_and_allows_a_fresh_attempt() {
         assert_eq!(s.take_error(c), None);
         assert!(s.readiness(c).writable);
     }
+}
+
+#[test]
+fn tcp_disconnect_resets_established_and_allows_reconnect() {
+    // Linux v6.12 net/ipv4/tcp.c, tcp_disconnect:3270-3404: abort established
+    // transport (RST to peer), clear peer/shutdown/connected state, preserve
+    // an explicit bind (and release an auto-bind), leave ECONNRESET pending,
+    // and allow a fresh connect.
+    let mut s = stack();
+    let b = budget();
+    let remote = IpEndpoint::new(addr(false), 1234);
+    let l = listener(&mut s, b, Some(addr(false)), false, false, 1234, 1);
+    let c = s.open(Family::V4, Proto::Tcp).unwrap();
+    s.bind(c, BindReq { addr: Some(addr(false)), port: 43210, ..BindReq::default() }, Preps::None, Instant::ZERO)
+        .unwrap();
+    assert_eq!(s.connect(c, remote, Some(prep(b)), Instant::ZERO), Err(NetError::InProgress));
+    let mut now = 0;
+    steps(&mut s, &mut now, 16);
+    let (a, _) = s.accept(l).unwrap();
+    refill(&mut s, b);
+
+    // Queue data on `c` to verify `tcp_recv_queue`, then SHUT_RD before
+    // disconnect to prove rd/wr reset across reconnect.
+    s.send(a, b"queued", None, Preps::None, Instant::from_millis(now)).unwrap();
+    steps(&mut s, &mut now, 8);
+    assert_eq!(s.tcp_recv_queue(c), 6);
+    s.shutdown(c, Shut::Rd, Instant::from_millis(now)).unwrap();
+    assert_eq!(s.tcp_recv_queue(c), 0);
+
+    s.changed();
+    s.disconnect(c, Instant::from_millis(now)).unwrap();
+    assert!(s.changed().contains(&c), "active disconnect must wake waiters");
+    assert_eq!(s.poll_at(Instant::from_millis(now)), Some(Instant::from_millis(now)));
+    assert_eq!(s.tcp_recv_queue(c), 0);
+    assert_eq!(s.remote_endpoint(c), None);
+    assert_eq!(s.local_endpoint(c), Some(IpEndpoint::new(addr(false), 43210)));
+    assert_eq!(s.take_error(c), Some(NetError::ConnReset));
+    assert_eq!(s.take_error(c), None);
+
+    // The aborted transport left an RstOrphan so the RST reaches the peer, and
+    // the orphan reaps cleanly once its RST leaves.
+    steps(&mut s, &mut now, 16);
+    assert_eq!(s.recv(a, &mut [0; 8], false), Err(NetError::ConnReset));
+    s.close(a, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 8);
+    assert_eq!(s.socket_count(), 2, "only the listener's backlog=1 pool slots remain");
+
+    // Reconnecting on the disconnected socket starts a fresh handshake and
+    // can both receive and send (SHUT_RD was cleared).
+    assert_eq!(s.connect(c, remote, Some(prep(b)), Instant::from_millis(now)), Err(NetError::InProgress));
+    steps(&mut s, &mut now, 16);
+    let (a2, peer) = s.accept(l).unwrap();
+    refill(&mut s, b);
+    assert_eq!(peer.port, 43210);
+    assert_eq!(s.take_error(c), None);
+    assert!(s.readiness(c).writable);
+    s.send(a2, b"after-rd", None, Preps::None, Instant::from_millis(now)).unwrap();
+    s.send(c, b"reply", None, Preps::None, Instant::from_millis(now)).unwrap();
+    steps(&mut s, &mut now, 8);
+    let mut got = [0u8; 16];
+    assert_eq!(s.recv(c, &mut got, false).unwrap().copied, 8);
+    assert_eq!(&got[..8], b"after-rd");
+    assert_eq!(s.recv(a2, &mut got, false).unwrap().copied, 5);
+    assert_eq!(&got[..5], b"reply");
+
+    // Auto-bound client's ephemeral port is released by disconnect.
+    let ports_before = s.port_count();
+    let auto_c = connect(&mut s, b, remote, now);
+    steps(&mut s, &mut now, 16);
+    let (auto_a, _) = s.accept(l).unwrap();
+    assert!(s.local_endpoint(auto_c).is_some());
+    assert_eq!(s.port_count(), ports_before + 1);
+    s.disconnect(auto_c, Instant::from_millis(now)).unwrap();
+    assert_eq!(s.local_endpoint(auto_c), None);
+    assert_eq!(s.port_count(), ports_before);
+    steps(&mut s, &mut now, 16);
+    assert_eq!(s.recv(auto_a, &mut [0; 8], false), Err(NetError::ConnReset));
+    s.close(auto_a, false, Instant::from_millis(now));
+    s.close(auto_c, false, Instant::from_millis(now));
+
+    // Fresh (unconnected) disconnect wakes waiters and sets no error.
+    let fresh = s.open(Family::V4, Proto::Tcp).unwrap();
+    s.changed();
+    s.disconnect(fresh, Instant::from_millis(now)).unwrap();
+    assert!(s.changed().contains(&fresh), "fresh disconnect must touch socket");
+    assert_eq!(s.take_error(fresh), None);
+    s.close(fresh, false, Instant::from_millis(now));
+
+    s.close(c, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 8);
+    s.close(a2, false, Instant::from_millis(now));
+    s.close(l, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 32);
+    assert_eq!(s.socket_count(), 0);
+    assert_eq!(b.used(), 0);
+}
+
+#[test]
+fn tcp_disconnect_stops_listener_and_keeps_bind() {
+    let mut s = stack();
+    let b = budget();
+    let remote = IpEndpoint::new(addr(false), 2345);
+    let l = s.open(Family::V4, Proto::Tcp).unwrap();
+    s.bind(
+        l,
+        BindReq { addr: Some(addr(false)), port: 2345, reuse_addr: true, ..BindReq::default() },
+        Preps::None,
+        Instant::ZERO,
+    )
+    .unwrap();
+    let pool = [prepare_tcp(b, sizes()).unwrap(), prepare_tcp(b, sizes()).unwrap()];
+    s.listen(l, 1, sizes(), &mut pool.into_iter(), Instant::ZERO).unwrap();
+
+    let c = connect(&mut s, b, remote, 0);
+    let mut now = 0;
+    steps(&mut s, &mut now, 16);
+    assert!(s.readiness(l).readable);
+
+    s.changed();
+    s.disconnect(l, Instant::from_millis(now)).unwrap();
+    assert!(s.changed().contains(&l), "listener disconnect must wake waiters");
+    assert_eq!(s.listener_sizes(l), None);
+    assert_eq!(s.local_endpoint(l), Some(remote));
+    assert_eq!(s.take_error(l), None);
+    steps(&mut s, &mut now, 16);
+    assert_eq!(s.recv(c, &mut [0; 8], false), Err(NetError::ConnReset));
+    s.close(c, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 8);
+    assert_eq!(s.socket_count(), 0);
+
+    // While disconnected (before re-listening), new connections are refused
+    // and PortTable::unlisten allows another SO_REUSEADDR bind on the port.
+    let refused = connect(&mut s, b, remote, now);
+    steps(&mut s, &mut now, 16);
+    assert_eq!(s.take_error(refused), Some(NetError::ConnRefused));
+    s.close(refused, false, Instant::from_millis(now));
+
+    let other = s.open(Family::V4, Proto::Tcp).unwrap();
+    s.bind(
+        other,
+        BindReq { addr: Some(addr(false)), port: 2345, reuse_addr: true, ..BindReq::default() },
+        Preps::None,
+        Instant::from_millis(now),
+    )
+    .unwrap();
+    s.close(other, false, Instant::from_millis(now));
+
+    // The preserved bind lets the socket listen again on the same port.
+    let pool = [prepare_tcp(b, sizes()).unwrap()];
+    s.listen(l, 0, sizes(), &mut pool.into_iter(), Instant::from_millis(now)).unwrap();
+    assert!(s.listener_sizes(l).is_some());
+    let c2 = connect(&mut s, b, remote, now);
+    steps(&mut s, &mut now, 16);
+    let (a2, _) = s.accept(l).unwrap();
+    s.close(c2, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 8);
+    s.close(a2, false, Instant::from_millis(now));
+    s.close(l, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 32);
+    assert_eq!(s.socket_count(), 0);
+    assert_eq!(b.used(), 0);
+}
+
+#[test]
+fn tcp_disconnect_after_clean_fin_exchange_leaves_no_error_and_sends_no_rst() {
+    // Linux v6.12 net/ipv4/tcp.c:3270-3404: TIME_WAIT / clean FIN exchange
+    // neither sends a RST nor sets ECONNRESET.
+    let (mut a, mut b, _, _) = wire_stacks();
+    let ba = budget();
+    let bb = budget();
+    let remote = IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 3456);
+    let l = listener(&mut b, bb, Some(IpAddress::v4(10, 0, 0, 2)), false, false, 3456, 1);
+    let c = connect(&mut a, ba, remote, 0);
+    let mut now = 0;
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    let (server, _) = b.accept(l).unwrap();
+
+    // Full bidirectional FIN exchange -> client reaches TimeWait, server Closed.
+    a.shutdown(c, Shut::Wr, Instant::from_millis(now)).unwrap();
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    assert_eq!(b.recv(server, &mut [0; 8], false).unwrap().copied, 0);
+    b.shutdown(server, Shut::Wr, Instant::from_millis(now)).unwrap();
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    assert_eq!(a.recv(c, &mut [0; 8], false).unwrap().copied, 0);
+
+    a.disconnect(c, Instant::from_millis(now)).unwrap();
+    assert_eq!(a.take_error(c), None);
+    assert_eq!(a.socket_count(), 0, "TIME_WAIT disconnect must not create an RstOrphan");
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    assert_eq!(b.take_error(server), None);
+
+    a.close(c, false, Instant::from_millis(now));
+    b.close(server, false, Instant::from_millis(now));
+    b.close(l, false, Instant::from_millis(now));
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    assert_eq!((ba.used(), bb.used()), (0, 0));
+}
+
+#[test]
+fn tcp_disconnect_preserves_pending_error_on_refused_socket() {
+    // Linux v6.12 net/ipv4/tcp.c:3270-3404 never wipes sk_err on disconnect
+    // when already in TCP_CLOSE.
+    let mut s = stack();
+    let b = budget();
+    let remote = IpEndpoint::new(addr(false), 9876);
+    let c = connect(&mut s, b, remote, 0);
+    let mut now = 0;
+    steps(&mut s, &mut now, 16);
+    assert!(s.readiness(c).error);
+
+    s.disconnect(c, Instant::from_millis(now)).unwrap();
+    assert_eq!(s.take_error(c), Some(NetError::ConnRefused));
+    assert_eq!(s.take_error(c), None);
+
+    // Reconnecting after disconnect on the refused socket succeeds.
+    let l = listener(&mut s, b, Some(addr(false)), false, false, 9876, 0);
+    assert_eq!(s.connect(c, remote, Some(prep(b)), Instant::from_millis(now)), Err(NetError::InProgress));
+    steps(&mut s, &mut now, 16);
+    let (a, _) = s.accept(l).unwrap();
+    assert_eq!(s.take_error(c), None);
+    s.close(c, true, Instant::from_millis(now));
+    s.close(a, true, Instant::from_millis(now));
+    s.close(l, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 16);
+    assert_eq!(b.used(), 0);
+}
+
+#[test]
+fn tcp_disconnect_syn_sent_sets_reset_without_rst_and_allows_reconnect() {
+    let mut s = stack();
+    let b = budget();
+    let remote = IpEndpoint::new(addr(false), 4567);
+    let l = listener(&mut s, b, Some(addr(false)), false, false, 4567, 0);
+    let mut now = 0;
+    let first = connect(&mut s, b, remote, now);
+    steps(&mut s, &mut now, 16);
+    // Queue is full (backlog 0 holds 1), so `second` stays in SynSent.
+    let second = connect(&mut s, b, remote, now);
+    steps(&mut s, &mut now, 4);
+    let sockets_before = s.socket_count();
+
+    s.disconnect(second, Instant::from_millis(now)).unwrap();
+    assert_eq!(s.take_error(second), Some(NetError::ConnReset));
+    assert_eq!(s.take_error(second), None);
+    assert_eq!(s.socket_count(), sockets_before - 1, "SYN_SENT disconnect must not leave an RstOrphan");
+
+    // Accept the first client, refill, and reconnect `second`.
+    let (a1, _) = s.accept(l).unwrap();
+    refill(&mut s, b);
+    assert_eq!(s.connect(second, remote, Some(prep(b)), Instant::from_millis(now)), Err(NetError::InProgress));
+    steps(&mut s, &mut now, 16);
+    let (a2, _) = s.accept(l).unwrap();
+    assert_eq!(s.take_error(second), None);
+    assert!(s.readiness(second).writable);
+
+    for id in [first, second, a1, a2] {
+        s.close(id, true, Instant::from_millis(now));
+    }
+    s.close(l, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 16);
+    assert_eq!(b.used(), 0);
+}
+
+#[test]
+fn tcp_disconnect_sends_rst_when_entry_table_is_full_and_sets_orphan_deadline() {
+    // Part A: fill the entire entry table (NET_ENTRIES) and confirm disconnect
+    // still sends its RST via the preallocated RstOrphan pool.
+    let (mut s, b, l, c, a, mut now) = pair(false);
+    let mut fillers = Vec::new();
+    while let Ok(id) = s.open(Family::V4, Proto::Tcp) {
+        fillers.push(id);
+    }
+    assert_eq!(s.entry_count(), NET_ENTRIES);
+    assert_eq!(s.open(Family::V4, Proto::Tcp), Err(NetError::NoBufs));
+
+    s.disconnect(c, Instant::from_millis(now)).unwrap();
+    assert_eq!(s.take_error(c), Some(NetError::ConnReset));
+    steps(&mut s, &mut now, 16);
+    assert_eq!(s.recv(a, &mut [0; 8], false), Err(NetError::ConnReset));
+
+    for id in fillers {
+        s.close(id, false, Instant::from_millis(now));
+    }
+    s.close(a, true, Instant::from_millis(now));
+    s.close(c, false, Instant::from_millis(now));
+    s.close(l, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 16);
+    assert_eq!((s.socket_count(), b.used()), (0, 0));
+
+    // Part B: with Ethernet TX blocked, disconnect's RstOrphan sets a 60 s
+    // deadline in poll_at and reaps cleanly once that deadline passes.
+    let (mut sa, mut sb, ca, _) = wire_stacks();
+    let ba = budget();
+    let bb = budget();
+    let remote = IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 5678);
+    let lb = listener(&mut sb, bb, Some(IpAddress::v4(10, 0, 0, 2)), false, false, 5678, 0);
+    let ca_sock = connect(&mut sa, ba, remote, 0);
+    let mut now = 0;
+    wire_steps(&mut sa, &mut sb, &mut now, 16);
+    let (sb_sock, _) = sb.accept(lb).unwrap();
+
+    ca.block.store(true, Ordering::Relaxed);
+    let t0 = Instant::from_millis(now);
+    sa.disconnect(ca_sock, t0).unwrap();
+    let _ = sa.poll_round(t0);
+    assert_eq!(sa.socket_count(), 1, "RstOrphan held while Ethernet TX is blocked");
+    assert_eq!(sa.poll_at_while_eth_blocked(t0), Some(t0 + Duration::from_secs(60)));
+    let expired = t0 + Duration::from_secs(60);
+    let _ = sa.poll_round(expired);
+    assert_eq!(sa.socket_count(), 0, "RstOrphan must reap at ORPHAN_TIMEOUT");
+    assert_eq!(ba.used(), 0);
+
+    sa.close(ca_sock, false, expired);
+    sb.close(sb_sock, true, expired);
+    sb.close(lb, false, expired);
+    let _ = sb.poll_round(expired + Duration::from_secs(60));
+    assert_eq!(bb.used(), 0);
 }

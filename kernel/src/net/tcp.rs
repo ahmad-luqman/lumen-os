@@ -1,64 +1,1144 @@
-//! C4 protocol implementation boundary (#474 scaffold).
+//! TCP over IPv4 and IPv6 (M9 C4, #481): `Proto::Tcp`'s socket calls
+//! through lumen-net (ARCHITECTURE section 7, "TCP over smoltcp", and
+//! section 8, "Signals and sockets").
+//!
+//! lumen-net owns every connection's state (the smoltcp socket, the LISTEN
+//! pool, pending errors, shutdown flags, orphans and TIME-WAIT); this module
+//! turns socket calls into its operations and supplies what a stack cannot:
+//! buffer preparation outside `NetStack::inner`, user copies through a stack
+//! chunk of at most [`CHUNK`] bytes under the socket's Lock 0 I/O lock, the
+//! blocking waits (`block_on`, with no socket lock held), errno mapping and
+//! `SIGPIPE`.
 
-use super::inet::InetSocket;
-use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockOps};
+use super::inet::{InetSocket, Proto, address, deadline, endpoint, net_errno, prepared, unspecified_endpoint};
+use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockOps, block_on};
+use super::stack::{NetStack, now};
 use crate::linux::errno;
 use alloc::sync::Arc;
-use lumen_sockabi::{OptVal, SockAddr, SockOpt};
+use alloc::vec::Vec;
+use lumen_net::{
+    BindReq, ConnectPrep, Duration, IpEndpoint, NetError, NetOpt, OptQuery, PrepFor, Preps, Readiness, Shut,
+    clamp_backlog, prepare_tcp,
+};
+use lumen_sockabi::{Family, Linger, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr, SockOpt};
 
-/// Owns protocol-specific interior mutability. Send/receive sequencing is
-/// provided by InetSocket's Lock 0 locks; state leaf locks must not enclose
-/// user copies, allocation-sensitive stack work, or blocking waits.
-#[derive(Default)]
-pub struct TcpState;
-impl TcpState {
-    /// Constructs the protocol state before registering a socket.
-    #[allow(dead_code, reason = "protocol constructors land in C3/C4/C6")]
-    pub fn new() -> Self {
-        Self
-    }
+/// Largest stream chunk copied per stack-lock hold (section 7: "a kernel
+/// buffer of at most 4 KiB on the caller's stack, a chunk per hold").
+pub const CHUNK: usize = 4096;
 
-    pub(super) fn bind(&self, _socket: &InetSocket, _addr: &SockAddr) -> Result<(), u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn listen(&self, _socket: &InetSocket, _backlog: i32) -> Result<(), u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn accept(
-        &self,
-        _socket: &InetSocket,
-        _nonblock: bool,
-    ) -> Result<(Arc<dyn SockOps>, Option<SockAddr>), u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn connect(&self, _socket: &InetSocket, _addr: &SockAddr, _nonblock: bool) -> Result<(), u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn disconnect(&self, _socket: &InetSocket) -> Result<(), u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn send(&self, _socket: &InetSocket, _io: &mut SendIo<'_>) -> Result<usize, u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn recv(&self, _socket: &InetSocket, _io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn shutdown(&self, _socket: &InetSocket, _how: ShutdownHow) -> Result<(), u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn local_name(&self, _socket: &InetSocket) -> Result<SockAddr, u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn peer_name(&self, _socket: &InetSocket) -> Result<SockAddr, u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn set_opt(&self, _socket: &InetSocket, _opt: SockOpt, _val: &OptVal) -> Result<(), u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn get_opt(&self, _socket: &InetSocket, _opt: SockOpt) -> Result<OptVal, u32> {
-        Err(errno::EOPNOTSUPP)
-    }
-    pub(super) fn fionread(&self, _socket: &InetSocket) -> Result<usize, u32> {
-        Err(errno::EOPNOTSUPP)
+/// `socket(AF_INET or AF_INET6, SOCK_STREAM, 0 or IPPROTO_TCP)`: only
+/// Lumen's state is made; the smoltcp socket comes at `connect` or `listen`.
+pub fn create(family: Family) -> Result<Arc<dyn SockOps>, u32> {
+    let socket: Arc<dyn SockOps> = InetSocket::new(family, Proto::Tcp)?;
+    Ok(socket)
+}
+
+fn readiness(socket: &InetSocket) -> Readiness {
+    socket.query(|s, id| s.readiness(id))
+}
+
+fn wait_ready(socket: &InetSocket, deadline: Option<u64>, mut ready: impl FnMut(Readiness) -> bool) -> Result<(), u32> {
+    block_on(socket, deadline, || ready(readiness(socket)))
+}
+
+/// `SIGPIPE` to the calling thread (Linux `sk_stream_error`'s
+/// `send_sig(SIGPIPE, current, 0)`), when the caller is a Linux thread.
+fn raise_sigpipe() {
+    if crate::linux::process::try_current_thread().is_some() {
+        crate::linux::pipe::deliver_sigpipe();
     }
 }
+
+pub(super) fn bind(socket: &InetSocket, addr: &SockAddr) -> Result<(), u32> {
+    let ep = endpoint(socket.family(), addr)?;
+    let (reuse_addr, reuse_port) = {
+        let opts = socket.opts().lock();
+        (opts.reuse_addr, opts.reuse_port)
+    };
+    let req = BindReq { addr: Some(ep.addr), port: ep.port, reuse_addr, reuse_port };
+    socket.with(|s, id| s.bind(id, req, Preps::None, now())).map_err(net_errno)
+}
+
+/// `listen`: the backlog clamped as `__sys_listen`, the LISTEN pool on
+/// every covered set prepared outside the stack lock and installed
+/// before this returns. A relisten prepares with the sizes the first
+/// listen fixed (`listener_sizes`).
+pub(super) fn listen(socket: &InetSocket, backlog: i32) -> Result<(), u32> {
+    let backlog = clamp_backlog(backlog);
+    let budget = NetStack::get().budget();
+    let wanted = socket.buffer_sizes();
+    prepared(
+        socket,
+        |s, id| {
+            if s.remote_endpoint(id).is_some() {
+                return Err(NetError::Inval);
+            }
+            let sizes = s.listener_sizes(id).unwrap_or(wanted);
+            Ok((s.preps_needed(id, PrepFor::Listen(backlog)), sizes))
+        },
+        |&sizes| prepare_tcp(budget, sizes),
+        |s, id, _, &sizes, preps| s.listen(id, backlog, sizes, preps, now()),
+    )
+    .map_err(net_errno)
+}
+
+/// `accept`: the oldest queued connection as a new socket of the
+/// listener's family and inherited `InetOpts`, with its peer's name; an
+/// empty queue is `-EAGAIN` or a wait that ends when one is queued or the
+/// socket stops listening (`-EINVAL`, as `inet_csk_wait_for_connect`).
+pub(super) fn accept(socket: &InetSocket, nonblock: bool) -> Result<(Arc<dyn SockOps>, Option<SockAddr>), u32> {
+    let (child, peer) = accept_inet(socket, nonblock)?;
+    let child: Arc<dyn SockOps> = child;
+    Ok((child, Some(peer)))
+}
+
+/// `connect`: starts the handshake with a buffer prepared outside the
+/// lock; a non-blocking call returns `-EINPROGRESS` (or `-EALREADY`
+/// while one is in progress), a blocking one waits for the outcome.
+/// Once completed, the first call returns 0 and later ones `-EISCONN`
+/// (lumen-net's `__inet_stream_connect` states). An interrupted wait
+/// returns and leaves the handshake running.
+pub(super) fn connect(socket: &InetSocket, addr: &SockAddr, nonblock: bool) -> Result<(), u32> {
+    let remote = endpoint(socket.family(), addr)?;
+    match start_connect(socket, remote) {
+        Ok(()) => Ok(()),
+        Err(e @ (NetError::InProgress | NetError::Already)) if nonblock => Err(net_errno(e)),
+        Err(NetError::InProgress | NetError::Already) => wait_connected(socket, remote),
+        Err(e) => Err(net_errno(e)),
+    }
+}
+
+/// `connect(AF_UNSPEC)` as Linux's `tcp_disconnect` (`net/ipv4/tcp.c:3270-3404`):
+/// a listener stops listening and aborts queued children while keeping its bind;
+/// an active socket in `tcp_need_reset` (or with unsent data) sends a RST via a
+/// preallocated `RstOrphan` and sets `ECONNRESET`; `SYN_SENT` sets `ECONNRESET`
+/// without a RST; `TIME_WAIT`, `CLOSE`, and clean `CLOSING`/`LAST_ACK` send no
+/// RST and keep any pending error. Holds `recv_lock` then `send_lock` (as Linux
+/// holds `lock_sock`, `net/ipv4/af_inet.c:628-643`) so a concurrent `recv`
+/// cannot sit between peek and `consume` when the TCP slot is retired.
+pub(super) fn disconnect(socket: &InetSocket) -> Result<(), u32> {
+    let _recv = socket.recv_lock.lock();
+    let _send = socket.send_lock.lock();
+    socket.with(|s, id| s.disconnect(id, now())).map_err(net_errno)
+}
+
+/// Stream send: chunks copied from user memory under `send_lock` and
+/// queued one stack-lock hold each. A blocking send waits for space
+/// (with `send_lock` released) until every byte is queued; bytes
+/// already queued are returned instead of a later error or signal.
+/// `-EPIPE` raises `SIGPIPE` once after releasing locks unless `MSG_NOSIGNAL`.
+pub(super) fn send(socket: &InetSocket, io: &mut SendIo<'_>) -> Result<usize, u32> {
+    let total = io.iov.total_len();
+    let dl = deadline(socket.opts().lock().sndtimeo);
+    let mut chunk = [0u8; CHUNK];
+    let mut sent = 0;
+    let mut guard = Some(socket.send_lock.lock());
+    let outcome = loop {
+        let want = (total - sent).min(CHUNK);
+        let got = match io.iov.copy_from_user(sent, &mut chunk[..want]) {
+            Ok(n) => n,
+            Err(e) => {
+                // Linux tcp_sendmsg_locked reports pending sk_err or
+                // EPIPE + SIGPIPE before a user-copy EFAULT.
+                if sent == 0 {
+                    match socket.with(|s, id| s.send(id, &[], None, Preps::None, now())) {
+                        Err(NetError::Pipe) => break Err(errno::EPIPE),
+                        Err(err) if err != NetError::WouldBlock => break Err(net_errno(err)),
+                        _ => {}
+                    }
+                }
+                break Err(e);
+            }
+        };
+        let partial = sent > 0;
+        let queued = socket.with(|s, id| {
+            // After bytes were queued, a pending error stays for the
+            // next call (tcp_sendmsg_locked returns what it copied).
+            if partial && s.readiness(id).error {
+                return None;
+            }
+            Some(s.send(id, &chunk[..got], None, Preps::None, now()))
+        });
+        let Some(queued) = queued else {
+            break Ok(());
+        };
+        match queued {
+            Ok(n) => {
+                sent += n;
+                if sent >= total {
+                    break Ok(());
+                }
+            }
+            Err(NetError::WouldBlock) if io.nonblock => break Err(errno::EAGAIN),
+            Err(NetError::WouldBlock) => {
+                drop(guard.take());
+                // Writable (a third of the buffer free, as Linux's
+                // sk_stream_write_space wakes), closed, write-shut,
+                // hangup, or a pending error: each lets send progress.
+                let waited = wait_ready(socket, dl, |r| r.writable || r.error || r.hup);
+                guard = Some(socket.send_lock.lock());
+                if let Err(e) = waited {
+                    break Err(e);
+                }
+            }
+            Err(NetError::Pipe) => break Err(errno::EPIPE),
+            Err(e) => break Err(net_errno(e)),
+        }
+    };
+    drop(guard);
+    if sent > 0 {
+        return Ok(sent);
+    }
+    match outcome {
+        Ok(()) => Ok(0),
+        Err(errno::EPIPE) => {
+            if io.flags & MSG_NOSIGNAL == 0 {
+                raise_sigpipe();
+            }
+            Err(errno::EPIPE)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+/// Stream receive: peeks a chunk under the stack lock, copies it out
+/// under `recv_lock` only, and consumes what was copied. Reads on while
+/// data is queued (`MSG_WAITALL`: until the caller's buffer is filled);
+/// `MSG_PEEK` returns at most one chunk; `MSG_TRUNC` discards instead of
+/// copying. Queued data comes before a pending error, which a call that
+/// already copied bytes leaves for the next one (`tcp_recvmsg_locked`).
+pub(super) fn recv(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
+    let total = io.iov.total_len();
+    let dl = deadline(socket.opts().lock().rcvtimeo);
+    let peek = io.flags & MSG_PEEK != 0;
+    let waitall = io.flags & MSG_WAITALL != 0 && !peek;
+    let discard = io.flags & MSG_TRUNC != 0;
+    let mut chunk = [0u8; CHUNK];
+    let mut copied = 0;
+    let mut guard = Some(socket.recv_lock.lock());
+    let outcome = loop {
+        if copied > 0 && copied == total {
+            break Ok(());
+        }
+        let want = (total - copied).min(CHUNK);
+        let partial = copied > 0;
+        let got = socket.with(|s, id| {
+            // Linux v6.12 net/ipv4/tcp.c:2626-2669 (tcp_recvmsg_locked)
+            // drains queued bytes before reporting a pending sk_err; leave
+            // the error for the next call only once the receive queue is empty.
+            if partial && s.tcp_recv_queue(id) == 0 && s.readiness(id).error {
+                return None;
+            }
+            Some(s.recv(id, &mut chunk[..want], true))
+        });
+        let Some(got) = got else {
+            break Ok(());
+        };
+        match got {
+            Ok(r) if r.copied == 0 => break Ok(()),
+            Ok(r) => {
+                let moved = if discard { r.copied } else { io.iov.copy_to_user_partial(copied, &chunk[..r.copied]) };
+                #[cfg(feature = "ktest")]
+                ktest_support::maybe_pause_before_consume();
+                if !peek && moved > 0 {
+                    // `recv_lock` serializes readers and `disconnect` on this
+                    // socket, so the peeked ticket cannot go stale; failure
+                    // would deliver already-copied bytes a second time.
+                    let consumed = socket.with(|s, id| s.consume(id, r.ticket.prefix(moved)));
+                    debug_assert!(consumed.is_ok(), "TCP consume failed under recv_lock: {consumed:?}");
+                }
+                copied += moved;
+                if moved < r.copied {
+                    break if copied == 0 { Err(errno::EFAULT) } else { Ok(()) };
+                }
+                if peek {
+                    break Ok(());
+                }
+            }
+            Err(NetError::WouldBlock) if partial && !waitall => break Ok(()),
+            Err(NetError::WouldBlock) if io.nonblock => break Err(errno::EAGAIN),
+            Err(NetError::WouldBlock) => {
+                drop(guard.take());
+                // Exactly the states in which the retried receive stops
+                // blocking: data, the peer's FIN, read shutdown or Closed
+                // (readable), a pending error, or no connection (hup).
+                let waited = wait_ready(socket, dl, |r| r.readable || r.error || r.hup);
+                guard = Some(socket.recv_lock.lock());
+                if let Err(e) = waited {
+                    break Err(e);
+                }
+            }
+            Err(e) => break Err(net_errno(e)),
+        }
+    };
+    drop(guard);
+    let bytes = match outcome {
+        _ if copied > 0 => copied,
+        Ok(()) => 0,
+        Err(e) => return Err(e),
+    };
+    Ok(RecvDone { bytes, msg_flags: 0, from: None, rights: Vec::new(), creds: None })
+}
+
+pub(super) fn shutdown(socket: &InetSocket, how: ShutdownHow) -> Result<(), u32> {
+    let how = match how {
+        ShutdownHow::Read => Shut::Rd,
+        ShutdownHow::Write => Shut::Wr,
+        ShutdownHow::Both => Shut::RdWr,
+    };
+    socket.with(|s, id| s.shutdown(id, how, now())).map_err(net_errno)
+}
+
+/// The bound or connected local name, read live; an unbound socket is
+/// the family's unspecified address, port 0 (`inet_getname`).
+pub(super) fn local_name(socket: &InetSocket) -> Result<SockAddr, u32> {
+    let family = socket.family();
+    let ep = socket.query(|s, id| s.local_endpoint(id)).unwrap_or_else(|| unspecified_endpoint(family));
+    Ok(address(family, ep))
+}
+
+/// The peer's name, read live; none is `-ENOTCONN`.
+pub(super) fn peer_name(socket: &InetSocket) -> Result<SockAddr, u32> {
+    let family = socket.family();
+    socket.query(|s, id| s.remote_endpoint(id)).map(|ep| address(family, ep)).ok_or(errno::ENOTCONN)
+}
+
+/// TCP socket options: `SO_LINGER` (0 resets at close; negative maps to the
+/// maximum linger time for a graceful close per Linux v6.12
+/// `net/core/sock.c:1391`; Lumen deviation: `getsockopt(SO_LINGER)` reads back
+/// `i32::MAX` rather than Linux's HZ-dependent negative `sk_lingertime / HZ`
+/// truncation) and shared inet options via `set_common_opt`. C5 adds the
+/// TCP-level options.
+pub(super) fn set_opt(socket: &InetSocket, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
+    if let (SockOpt::Linger, OptVal::Linger(l)) = (opt, val) {
+        // Linux v6.12 net/core/sock.c:1391 (`unsigned long t_sec = ling.l_linger`)
+        // treats a negative linger as the maximum linger time (graceful close),
+        // not as linger 0 (abortive RST).
+        let secs = if l.linger < 0 { i32::MAX as u64 } else { l.linger as u64 };
+        let linger = (l.onoff != 0).then(|| Duration::from_secs(secs));
+        return socket.with(|s, id| s.set_opt(id, NetOpt::Linger(linger), now())).map_err(net_errno);
+    }
+    socket.set_common_opt(opt, val).unwrap_or(Err(errno::ENOPROTOOPT))
+}
+
+/// TCP socket options: `SO_LINGER` (Lumen deviation: clamped to `i32::MAX`
+/// rather than Linux's HZ-dependent `sk_lingertime / HZ` int truncation),
+/// `SO_ACCEPTCONN` (1 while listening), and shared inet options (including
+/// `SO_ERROR`, `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`,
+/// timeouts) via `get_common_opt`. C5 adds the TCP-level options.
+pub(super) fn get_opt(socket: &InetSocket, opt: SockOpt) -> Result<OptVal, u32> {
+    match opt {
+        SockOpt::Linger => match socket.query(|s, id| s.get_opt(id, OptQuery::Linger)) {
+            Ok(NetOpt::Linger(l)) => Ok(OptVal::Linger(Linger {
+                onoff: i32::from(l.is_some()),
+                linger: l.map_or(0, |d| d.secs().min(i32::MAX as u64) as i32),
+            })),
+            Ok(_) => Err(errno::EINVAL),
+            Err(e) => Err(net_errno(e)),
+        },
+        SockOpt::AcceptConn => Ok(OptVal::Int(i32::from(socket.query(|s, id| s.listener_sizes(id).is_some())))),
+        _ => socket.get_common_opt(opt).unwrap_or(Err(errno::ENOPROTOOPT)),
+    }
+}
+
+pub(super) fn fionread(_socket: &InetSocket) -> Result<usize, u32> {
+    Err(errno::EOPNOTSUPP)
+}
+
+/// One connect attempt: prepares the transport outside the stack lock when
+/// one is needed, and re-checks the need in the hold that connects.
+fn start_connect(socket: &InetSocket, remote: IpEndpoint) -> Result<(), NetError> {
+    let budget = NetStack::get().budget();
+    let sizes = socket.buffer_sizes();
+    prepared(
+        socket,
+        |s, id| {
+            if s.listener_sizes(id).is_some() {
+                return Err(NetError::IsConn);
+            }
+            Ok((s.preps_needed(id, PrepFor::Connect(remote)), ()))
+        },
+        |()| prepare_tcp(budget, sizes),
+        |s, id, needed, (), preps| {
+            let prep = (needed > 0).then(|| preps.next().map(ConnectPrep::Tcp)).flatten();
+            s.connect(id, remote, prep, now())
+        },
+    )
+}
+
+/// A blocking connect's wait. The predicate is the retried connect itself
+/// (lumen-net answers `Already` while the handshake runs), taken without
+/// notifying inside the wait; the change is notified after it.
+fn wait_connected(socket: &InetSocket, remote: IpEndpoint) -> Result<(), u32> {
+    let net = NetStack::get();
+    let id = socket.id();
+    let dl = deadline(socket.opts().lock().sndtimeo);
+    let mut outcome = None;
+    let waited = block_on(socket, dl, || {
+        match net.with(|s| match s.connect(id, remote, None, now()) {
+            // Another caller disconnected the socket (e.g. AF_UNSPEC) or took
+            // a failure, leaving no transport: consume any pending error first
+            // (Linux v6.12 net/ipv4/af_inet.c:690-706, `__inet_stream_connect`
+            // -> `sock_error(sk)` or `-ECONNABORTED`).
+            Err(NetError::NoBufs) => Err(s.take_error(id).unwrap_or(NetError::ConnAborted)),
+            other => other,
+        }) {
+            Err(NetError::Already) => false,
+            other => {
+                outcome = Some(other);
+                true
+            }
+        }
+    });
+    if outcome.is_some() {
+        socket.notify();
+        net.kick();
+    }
+    if let Err(e) = waited {
+        // Linux v6.12 net/ipv4/af_inet.c:690-706 (__inet_stream_connect):
+        // SO_SNDTIMEO expiry returns -EINPROGRESS while the handshake runs on.
+        return Err(if e == errno::EAGAIN { errno::EINPROGRESS } else { e });
+    }
+    match outcome {
+        None | Some(Ok(())) => Ok(()),
+        // Another waiter on this socket saw the completion first; Linux
+        // returns 0 to every thread waiting in SS_CONNECTING.
+        Some(Err(NetError::IsConn)) => Ok(()),
+        Some(Err(e)) => Err(net_errno(e)),
+    }
+}
+
+/// `accept`'s work, returning the child as an `InetSocket`.
+fn accept_inet(socket: &InetSocket, nonblock: bool) -> Result<(Arc<InetSocket>, SockAddr), u32> {
+    let family = socket.family();
+    let dl = deadline(socket.opts().lock().rcvtimeo);
+    loop {
+        let taken = socket.with(|s, id| s.accept(id).map(|(child, peer)| (child, peer, s.listener_sizes(id))));
+        match taken {
+            Ok((child, peer, sizes)) => {
+                // Copy the listener's options after accept returns, not before
+                // a blocking wait, per Linux v6.12 net/core/sock.c:2372-2383
+                // (`sk_clone_lock` -> `sock_copy`).
+                let mut opts = *socket.opts().lock();
+                if let Some(fixed) = sizes {
+                    opts.sizes = fixed;
+                }
+                // Registered outside the stack lock, as from_id_with_opts requires.
+                let child = InetSocket::from_id_with_opts(child, family, Proto::Tcp, opts);
+                return Ok((child, address(family, peer)));
+            }
+            // accept succeeds when a listener has a queued child (`readable`)
+            // and fails once a former listener stops listening (shutdown,
+            // disconnect, or close sets `hup` on a non-listener).
+            Err(NetError::WouldBlock) if !nonblock => wait_ready(socket, dl, |r| r.readable || r.hup)?,
+            Err(e) => return Err(net_errno(e)),
+        }
+    }
+}
+
+/// Ktest helpers over real loopback connections (also `syscall::poll`'s
+/// TCP rows). User buffers come from the calling test process.
+#[cfg(feature = "ktest")]
+pub(crate) mod ktest_support {
+    use super::*;
+    use crate::linux::process::KtestThread;
+    use crate::net::sock::{UserIovec, UserSpan};
+    use crate::user::{copy_from_user, copy_to_user};
+    use core::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4};
+    use core::sync::atomic::{AtomicBool, Ordering};
+
+    static PEEK_ARMED: AtomicBool = AtomicBool::new(false);
+    static PEEK_PAUSED: AtomicBool = AtomicBool::new(false);
+    static PEEK_RESUME: AtomicBool = AtomicBool::new(false);
+
+    pub(super) fn maybe_pause_before_consume() {
+        if PEEK_ARMED.swap(false, Ordering::AcqRel) {
+            PEEK_PAUSED.store(true, Ordering::Release);
+            while !PEEK_RESUME.load(Ordering::Acquire) {
+                crate::time::sleep(1_000_000);
+            }
+        }
+    }
+
+    pub fn arm_peek_pause() {
+        PEEK_PAUSED.store(false, Ordering::Release);
+        PEEK_RESUME.store(false, Ordering::Release);
+        PEEK_ARMED.store(true, Ordering::Release);
+    }
+
+    pub fn wait_peek_paused() {
+        while !PEEK_PAUSED.load(Ordering::Acquire) {
+            crate::time::sleep(1_000_000);
+        }
+    }
+
+    pub fn release_peek_pause() {
+        PEEK_RESUME.store(true, Ordering::Release);
+    }
+
+    pub fn tcp(v6: bool) -> Result<Arc<InetSocket>, &'static str> {
+        let family = if v6 { Family::Inet6 } else { Family::Inet };
+        InetSocket::new(family, Proto::Tcp).map_err(|_| "open a TCP socket")
+    }
+    pub fn loopback(v6: bool, port: u16) -> SockAddr {
+        if v6 {
+            SockAddr::Inet6 { addr: Ipv6Addr::LOCALHOST, port, flowinfo: 0, scope_id: 0 }
+        } else {
+            SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port))
+        }
+    }
+    pub fn port_of(addr: &SockAddr) -> u16 {
+        match addr {
+            SockAddr::Inet(a) => a.port(),
+            SockAddr::Inet6 { port, .. } => *port,
+            SockAddr::Unix(_) => 0,
+        }
+    }
+    /// A listener on the loopback address, an ephemeral port, and its name.
+    pub fn listener(v6: bool, backlog: i32) -> Result<(Arc<InetSocket>, SockAddr), &'static str> {
+        let sock = tcp(v6)?;
+        sock.bind(&loopback(v6, 0)).map_err(|_| "bind the listener")?;
+        sock.listen(backlog).map_err(|_| "listen")?;
+        let name = sock.local_name().map_err(|_| "the listener's name")?;
+        Ok((sock, name))
+    }
+    pub fn accept(listener: &InetSocket) -> Result<(Arc<InetSocket>, SockAddr), &'static str> {
+        accept_inet(listener, false).map_err(|_| "accept")
+    }
+    /// A client connected by a blocking connect, and its accepted peer.
+    pub fn connected(
+        listener: &InetSocket,
+        addr: &SockAddr,
+        v6: bool,
+    ) -> Result<(Arc<InetSocket>, Arc<InetSocket>), &'static str> {
+        let client = tcp(v6)?;
+        client.connect(addr, false).map_err(|_| "connect")?;
+        let (server, _) = accept(listener)?;
+        Ok((client, server))
+    }
+    pub fn readiness(sock: &InetSocket) -> Readiness {
+        super::readiness(sock)
+    }
+    /// Waits for a confirmed readiness effect; nothing here is timed.
+    pub fn wait(sock: &InetSocket, ready: impl FnMut(Readiness) -> bool) -> Result<(), &'static str> {
+        wait_ready(sock, None, ready).map_err(|_| "socket wait interrupted")
+    }
+    pub fn send_spans(sock: &InetSocket, spans: &[UserSpan], flags: u32, nonblock: bool) -> Result<usize, u32> {
+        let mut io = SendIo {
+            iov: UserIovec::new(spans),
+            to: None,
+            named: false,
+            rights: Vec::new(),
+            creds: None,
+            flags,
+            nonblock,
+        };
+        sock.send(&mut io)
+    }
+    pub fn send(sock: &InetSocket, va: u64, data: &[u8], flags: u32) -> Result<usize, u32> {
+        copy_to_user(va, data).map_err(|_| errno::EFAULT)?;
+        send_spans(sock, &[UserSpan { base: va, len: data.len() }], flags, false)
+    }
+    /// `len` bytes sent from one user page at `va`, repeated.
+    pub fn send_repeated(sock: &InetSocket, va: u64, len: usize) -> Result<usize, u32> {
+        let spans: Vec<UserSpan> =
+            (0..len.div_ceil(4096)).map(|i| UserSpan { base: va, len: (len - i * 4096).min(4096) }).collect();
+        send_spans(sock, &spans, 0, false)
+    }
+    pub fn recv(sock: &InetSocket, va: u64, out: &mut [u8], flags: u32, nonblock: bool) -> Result<usize, u32> {
+        let spans = [UserSpan { base: va, len: out.len() }];
+        let mut io = RecvIo { iov: UserIovec::new(&spans), flags, nonblock };
+        let n = sock.recv(&mut io)?.bytes;
+        let shown = n.min(out.len());
+        copy_from_user(&mut out[..shown], va).map_err(|_| errno::EFAULT)?;
+        Ok(n)
+    }
+    pub fn linger_zero(sock: &InetSocket) -> Result<(), &'static str> {
+        sock.set_opt(SockOpt::Linger, &OptVal::Linger(Linger { onoff: 1, linger: 0 })).map_err(|_| "SO_LINGER")
+    }
+    pub fn so_error(sock: &InetSocket) -> Result<i32, &'static str> {
+        match sock.get_opt(SockOpt::Error) {
+            Ok(OptVal::Int(e)) => Ok(e),
+            _ => Err("SO_ERROR"),
+        }
+    }
+    /// Until `thread` is seen blocked while subscribed to `sock`'s poll
+    /// head (its wait); an error if it returned instead.
+    pub fn blocked_on<R>(thread: &KtestThread<R>, sock: &InetSocket) -> Result<(), &'static str> {
+        loop {
+            if thread.finished() {
+                return Err("the waiter returned without blocking");
+            }
+            if thread.blocked() && sock.poll_subscribers() != 0 {
+                return Ok(());
+            }
+            crate::time::sleep(1_000_000);
+        }
+    }
+}
+
+crate::ktest!(
+    fn tcp_echo_names_and_dual_stack_through_sockops() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            for v6 in [false, true] {
+                let (l, addr) = listener(v6, 4)?;
+                let (c, s) = connected(&l, &addr, v6)?;
+                kassert_eq!(c.peer_name(), Ok(addr));
+                kassert_eq!(s.local_name(), Ok(addr));
+                kassert_eq!(s.peer_name(), c.local_name());
+                // 8000 bytes take two chunks; MSG_WAITALL gathers both.
+                let data: Vec<u8> = (0..8000u32).map(|i| (i * 7 + u32::from(v6)) as u8).collect();
+                kassert_eq!(send(&c, base, &data, 0), Ok(8000));
+                let mut got = alloc::vec![0u8; 8000];
+                kassert_eq!(recv(&s, base + 8192, &mut got, MSG_WAITALL, false), Ok(8000));
+                kassert!(got == data);
+                // MSG_PEEK leaves the bytes for the next read.
+                kassert_eq!(send(&s, base, b"peek", 0), Ok(4));
+                let mut four = [0u8; 4];
+                kassert_eq!(recv(&c, base + 8192, &mut four, MSG_PEEK, false), Ok(4));
+                kassert_eq!(&four, b"peek");
+                four = [0; 4];
+                kassert_eq!(recv(&c, base + 8192, &mut four, 0, true), Ok(4));
+                kassert_eq!(&four, b"peek");
+                kassert_eq!(recv(&c, base + 8192, &mut four, 0, true), Err(errno::EAGAIN));
+            }
+            // A dual-stack `::` listener takes both families and names an
+            // IPv4 peer v4-mapped.
+            let wild = tcp(true)?;
+            let any = SockAddr::Inet6 { addr: core::net::Ipv6Addr::UNSPECIFIED, port: 0, flowinfo: 0, scope_id: 0 };
+            kassert_eq!(wild.bind(&any), Ok(()));
+            kassert_eq!(wild.listen(1), Ok(()));
+            let port = port_of(&wild.local_name().map_err(|_| "wildcard name")?);
+            let c4 = tcp(false)?;
+            kassert_eq!(c4.connect(&loopback(false, port), false), Ok(()));
+            let (s4, peer4) = accept(&wild)?;
+            let client4 = port_of(&c4.local_name().map_err(|_| "v4 client name")?);
+            let mapped = SockAddr::Inet6 {
+                addr: core::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped(),
+                port: client4,
+                flowinfo: 0,
+                scope_id: 0,
+            };
+            kassert_eq!(peer4, mapped);
+            kassert_eq!(s4.peer_name(), Ok(mapped));
+            let c6 = tcp(true)?;
+            kassert_eq!(c6.connect(&loopback(true, port), false), Ok(()));
+            let (_s6, peer6) = accept(&wild)?;
+            kassert_eq!(peer6, c6.local_name().map_err(|_| "v6 client name")?);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn tcp_connect_states_and_refusal_follow_linux() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            // backlog 0 queues one connection; the first fills the queue, so
+            // the second's SYN is dropped and it stays in SYN-SENT.
+            let (l, addr) = listener(false, 0)?;
+            let first = tcp(false)?;
+            kassert_eq!(first.connect(&addr, false), Ok(()));
+            let second = tcp(false)?;
+            kassert_eq!(second.connect(&addr, true), Err(errno::EINPROGRESS));
+            kassert_eq!(second.connect(&addr, true), Err(errno::EALREADY));
+            kassert_eq!(readiness(&second), Readiness::default());
+            let (_first_child, _) = accept(&l)?;
+            wait(&second, |r| r.writable || r.error)?;
+            kassert_eq!(so_error(&second), Ok(0));
+            kassert_eq!(second.connect(&addr, true), Ok(()));
+            kassert_eq!(second.connect(&addr, true), Err(errno::EISCONN));
+            kassert_eq!(second.connect(&addr, false), Err(errno::EISCONN));
+            let (_second_child, _) = accept(&l)?;
+
+            // A closed port refuses: non-blocking through SO_ERROR (taken
+            // once), blocking directly; the refused socket connects afresh.
+            let closed = tcp(false)?;
+            kassert_eq!(closed.bind(&loopback(false, 0)), Ok(()));
+            let refused = closed.local_name().map_err(|_| "closed port")?;
+            drop(closed);
+            let nb = tcp(false)?;
+            kassert_eq!(nb.connect(&refused, true), Err(errno::EINPROGRESS));
+            wait(&nb, |r| r.error)?;
+            let r = readiness(&nb);
+            kassert!(r.writable && r.hup);
+            kassert_eq!(so_error(&nb), Ok(errno::ECONNREFUSED as i32));
+            kassert_eq!(so_error(&nb), Ok(0));
+            kassert!(!readiness(&nb).error);
+            let blocking = tcp(false)?;
+            kassert_eq!(blocking.connect(&refused, false), Err(errno::ECONNREFUSED));
+            kassert_eq!(blocking.connect(&addr, false), Ok(()));
+            let (_third_child, _) = accept(&l)?;
+            // Unconnected sends are EPIPE (sk_stream_wait_connect), receives ENOTCONN (even 0-byte).
+            let fresh = tcp(false)?;
+            kassert_eq!(send(&fresh, process::KTEST_USER_VA, b"x", MSG_NOSIGNAL), Err(errno::EPIPE));
+            kassert_eq!(recv(&fresh, process::KTEST_USER_VA, &mut [0; 1], 0, false), Err(errno::ENOTCONN));
+            kassert_eq!(recv(&fresh, process::KTEST_USER_VA, &mut [], 0, false), Err(errno::ENOTCONN));
+            kassert_eq!(fresh.peer_name(), Err(errno::ENOTCONN));
+            kassert_eq!(fresh.shutdown(ShutdownHow::Write), Err(errno::ENOTCONN));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn tcp_blocked_waits_wake_on_every_unblocking_event() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let thread_va = base + 2 * 4096;
+            const BIG: usize = 256 * 1024;
+
+            // accept: a connection arrives; the listener shuts down; disconnects; closes.
+            let (l, addr) = listener(false, 1)?;
+            let t = process::spawn_test_thread({
+                let l = l.clone();
+                move |_| accept_inet(&l, false).map(|(_, peer)| peer)
+            })?;
+            blocked_on(&t, &l)?;
+            let c = tcp(false)?;
+            kassert_eq!(c.connect(&addr, true), Err(errno::EINPROGRESS));
+            kassert_eq!(t.join()?.ok(), Some(c.local_name().map_err(|_| "client name")?));
+            let t = process::spawn_test_thread({
+                let l = l.clone();
+                move |_| accept_inet(&l, false).map(|_| ())
+            })?;
+            blocked_on(&t, &l)?;
+            kassert_eq!(l.shutdown(ShutdownHow::Read), Ok(()));
+            kassert_eq!(t.join()?, Err(errno::EINVAL));
+            drop((c, l));
+            let (l_disc, _) = listener(false, 1)?;
+            let t = process::spawn_test_thread({
+                let l_disc = l_disc.clone();
+                move |_| accept_inet(&l_disc, false).map(|_| ())
+            })?;
+            blocked_on(&t, &l_disc)?;
+            kassert_eq!(l_disc.disconnect(), Ok(()));
+            kassert_eq!(t.join()?, Err(errno::EINVAL));
+            drop(l_disc);
+            let (l2, _) = listener(false, 1)?;
+            let t = process::spawn_test_thread({
+                let l2 = l2.clone();
+                move |_| accept_inet(&l2, false).map(|_| ())
+            })?;
+            blocked_on(&t, &l2)?;
+            l2.release();
+            kassert_eq!(t.join()?, Err(errno::EINVAL));
+            drop(l2);
+
+            // connect: completion once the queue frees; refusal once the
+            // listener closes; disconnect wakes with ECONNRESET (consuming it).
+            for case in 0..3 {
+                let (l, addr) = listener(false, 0)?;
+                let first = tcp(false)?;
+                kassert_eq!(first.connect(&addr, false), Ok(()));
+                let second = tcp(false)?;
+                let t = process::spawn_test_thread({
+                    let (second, addr) = (second.clone(), addr);
+                    move |_| second.connect(&addr, false)
+                })?;
+                blocked_on(&t, &second)?;
+                match case {
+                    0 => {
+                        let (_child, _) = accept(&l)?;
+                        kassert_eq!(t.join()?, Ok(()));
+                        kassert_eq!(second.connect(&addr, true), Err(errno::EISCONN));
+                        let (_child2, _) = accept(&l)?;
+                    }
+                    1 => {
+                        drop(l);
+                        kassert_eq!(t.join()?, Err(errno::ECONNREFUSED));
+                    }
+                    _ => {
+                        kassert_eq!(second.disconnect(), Ok(()));
+                        kassert_eq!(t.join()?, Err(errno::ECONNRESET));
+                        kassert_eq!(so_error(&second), Ok(0));
+                    }
+                }
+            }
+
+            // recv: data, the peer's FIN, a reset, this socket's SHUT_RD, and disconnect.
+            let (l, addr) = listener(false, 4)?;
+            for event in 0..5 {
+                let (c, s) = connected(&l, &addr, false)?;
+                let t = process::spawn_test_thread({
+                    let s = s.clone();
+                    move |_| {
+                        let mut out = [0u8; 16];
+                        recv(&s, thread_va + 4096, &mut out, 0, false).map(|n| (n, out))
+                    }
+                })?;
+                blocked_on(&t, &s)?;
+                match event {
+                    0 => {
+                        kassert_eq!(send(&c, base, b"hello", 0), Ok(5));
+                        let (n, out) = t.join()?.map_err(|_| "recv after data")?;
+                        kassert_eq!(&out[..n], b"hello");
+                    }
+                    1 => {
+                        kassert_eq!(c.shutdown(ShutdownHow::Write), Ok(()));
+                        kassert_eq!(t.join()?.map(|(n, _)| n), Ok(0));
+                    }
+                    2 => {
+                        linger_zero(&c)?;
+                        drop(c);
+                        kassert_eq!(t.join()?.map(|(n, _)| n), Err(errno::ECONNRESET));
+                        // After the error is taken: EOF, and EPIPE on send.
+                        kassert_eq!(recv(&s, base, &mut [0; 4], 0, false), Ok(0));
+                        kassert_eq!(send(&s, base, b"x", MSG_NOSIGNAL), Err(errno::EPIPE));
+                        continue;
+                    }
+                    3 => {
+                        kassert_eq!(s.shutdown(ShutdownHow::Read), Ok(()));
+                        kassert_eq!(t.join()?.map(|(n, _)| n), Ok(0));
+                    }
+                    _ => {
+                        kassert_eq!(s.disconnect(), Ok(()));
+                        kassert_eq!(t.join()?.map(|(n, _)| n), Err(errno::ECONNRESET));
+                    }
+                }
+                drop((c, s));
+            }
+
+            // send: space freed by the reader, a reset, and SHUT_WR (no SIGPIPE on partial send).
+            use lumen_signal::{Blocked, SigSet, Signal};
+            for event in 0..3 {
+                let (c, s) = connected(&l, &addr, false)?;
+                let t = process::spawn_test_thread({
+                    let c = c.clone();
+                    move |_| {
+                        process::set_current_blocked(Blocked::new(SigSet::of(&[Signal::PIPE])));
+                        let res = send_repeated(&c, thread_va, BIG);
+                        (res, process::current_pending().0 & Signal::PIPE.bit() != 0)
+                    }
+                })?;
+                blocked_on(&t, &c)?;
+                match event {
+                    0 => {
+                        let mut drained = 0;
+                        let mut page = [0u8; 4096];
+                        while drained < BIG {
+                            drained += recv(&s, base + 4096, &mut page, 0, false).map_err(|_| "drain")?;
+                        }
+                        let (res, pending) = t.join()?;
+                        kassert_eq!(res, Ok(BIG));
+                        kassert!(!pending);
+                    }
+                    1 => {
+                        linger_zero(&s)?;
+                        drop(s);
+                        let (res, pending) = t.join()?;
+                        let n = res.map_err(|_| "partial send before the reset")?;
+                        kassert!(n > 0 && n < BIG);
+                        kassert!(!pending);
+                        // The reset stays pending past the partial send.
+                        kassert_eq!(send(&c, base, b"x", MSG_NOSIGNAL), Err(errno::ECONNRESET));
+                        kassert_eq!(send(&c, base, b"x", MSG_NOSIGNAL), Err(errno::EPIPE));
+                        kassert_eq!(recv(&c, base, &mut [0; 4], 0, false), Ok(0));
+                        continue;
+                    }
+                    _ => {
+                        kassert_eq!(c.shutdown(ShutdownHow::Write), Ok(()));
+                        let (res, pending) = t.join()?;
+                        let n = res.map_err(|_| "partial send before SHUT_WR")?;
+                        kassert!(n > 0 && n < BIG);
+                        kassert!(!pending); // partial send before SHUT_WR must not raise SIGPIPE
+                        kassert_eq!(send(&c, base, b"x", MSG_NOSIGNAL), Err(errno::EPIPE));
+                    }
+                }
+                linger_zero(&s)?;
+                drop((c, s));
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn tcp_epipe_raises_sigpipe_unless_msg_nosignal() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        use lumen_signal::{Blocked, SigSet, Signal};
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let thread_va = process::KTEST_USER_VA + 2 * 4096;
+            let (l, addr) = listener(false, 2)?;
+            // A write-shut stream, then a stream whose peer reset (its
+            // error already taken by recv).
+            let (shut, _shut_peer) = connected(&l, &addr, false)?;
+            kassert_eq!(shut.shutdown(ShutdownHow::Write), Ok(()));
+            let (gone, gone_peer) = connected(&l, &addr, false)?;
+            linger_zero(&gone_peer)?;
+            drop(gone_peer);
+            kassert_eq!(recv(&gone, process::KTEST_USER_VA, &mut [0; 4], 0, false), Err(errno::ECONNRESET));
+            for sock in [shut, gone] {
+                for (flags, raised) in [(0, true), (MSG_NOSIGNAL, false)] {
+                    let t = process::spawn_test_thread({
+                        let sock = sock.clone();
+                        move |_| {
+                            process::set_current_blocked(Blocked::new(SigSet::of(&[Signal::PIPE])));
+                            let sent = send(&sock, thread_va, b"x", flags);
+                            (sent, process::current_pending().0 & Signal::PIPE.bit() != 0)
+                        }
+                    })?;
+                    let (sent, pending) = t.join()?;
+                    kassert_eq!(sent, Err(errno::EPIPE));
+                    kassert_eq!(pending, raised);
+                }
+            }
+            // Positive control: a successful send raises nothing.
+            let (ok, _ok_peer) = connected(&l, &addr, false)?;
+            let t = process::spawn_test_thread(move |_| {
+                process::set_current_blocked(Blocked::new(SigSet::of(&[Signal::PIPE])));
+                (send(&ok, thread_va, b"x", 0), process::current_pending().0 & Signal::PIPE.bit() != 0)
+            })?;
+            let (sent, pending) = t.join()?;
+            kassert_eq!(sent, Ok(1));
+            kassert!(!pending);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn tcp_backlog_seven_queues_eight_and_unread_close_resets() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            // A burst of LISTEN_POOL_MAX connects against a backlog of 7.
+            let (l, addr) = listener(false, 7)?;
+            let mut clients = Vec::new();
+            for _ in 0..lumen_net::LISTEN_POOL_MAX {
+                let c = tcp(false)?;
+                kassert_eq!(c.connect(&addr, true), Err(errno::EINPROGRESS));
+                clients.push(c);
+            }
+            // Every handshake completes before any accept: 8 queued.
+            for c in &clients {
+                wait(c, |r| r.writable || r.error)?;
+                kassert_eq!(so_error(c), Ok(0));
+            }
+            let mut children = Vec::new();
+            for _ in 0..clients.len() {
+                children.push(accept(&l)?);
+            }
+            kassert!(!readiness(&l).readable);
+            for c in &clients {
+                let name = c.local_name().map_err(|_| "client name")?;
+                kassert_eq!(children.iter().filter(|(_, peer)| *peer == name).count(), 1);
+            }
+            // Closing with unread data resets the peer; SO_LINGER 0 too.
+            for (i, linger) in [(0, false), (1, true)] {
+                let name = clients[i].local_name().map_err(|_| "client name")?;
+                let at = children.iter().position(|(_, peer)| *peer == name).ok_or("child of client")?;
+                let (child, _) = children.remove(at);
+                if linger {
+                    linger_zero(&child)?;
+                } else {
+                    kassert_eq!(send(&clients[i], base, b"unread", 0), Ok(6));
+                    wait(&child, |r| r.readable)?;
+                }
+                drop(child);
+                kassert_eq!(recv(&clients[i], base + 4096, &mut [0; 8], 0, false), Err(errno::ECONNRESET));
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn tcp_recv_drains_multi_chunk_queue_before_reset_error() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let (l, addr) = listener(false, 1)?;
+            let (c, s) = connected(&l, &addr, false)?;
+            // Send > CHUNK (8000 bytes), confirm all 8000 bytes are queued,
+            // then reset the peer so `readiness.error` is set before recv starts.
+            let payload: Vec<u8> = (0..8000u32).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
+            kassert_eq!(send(&c, base, &payload, 0), Ok(payload.len()));
+            while s.query(|st, id| st.tcp_recv_queue(id)) < payload.len() {
+                crate::time::sleep(1_000_000);
+            }
+            linger_zero(&c)?;
+            drop(c);
+            wait(&s, |r| r.error)?;
+            // Linux tcp_recvmsg_locked drains the entire receive queue before
+            // surfacing ECONNRESET on the next call and EOF after that.
+            let mut got = alloc::vec![0u8; payload.len()];
+            kassert_eq!(recv(&s, base + 8192, &mut got, 0, false), Ok(payload.len()));
+            kassert!(got == payload);
+            kassert_eq!(recv(&s, base + 8192, &mut [0; 16], 0, false), Err(errno::ECONNRESET));
+            kassert_eq!(recv(&s, base + 8192, &mut [0; 16], 0, false), Ok(0));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn tcp_msg_waitall_blocks_between_chunks_until_filled() {
+        use crate::linux::process;
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let rx_va = base + 2 * 4096;
+            let (l, addr) = listener(false, 1)?;
+            let (c, s) = connected(&l, &addr, false)?;
+            let payload: Vec<u8> = (0..6000u32).map(|i| ((i % 251) + 1) as u8).collect();
+            let zeros = alloc::vec![0u8; payload.len()];
+            copy_to_user(rx_va, &zeros).map_err(|_| "zero rx buffer")?;
+
+            let t = process::spawn_test_thread({
+                let s = s.clone();
+                move |_| {
+                    let mut out = alloc::vec![0u8; 6000];
+                    recv(&s, rx_va, &mut out, MSG_WAITALL, false).map(|n| (n, out))
+                }
+            })?;
+            blocked_on(&t, &s)?;
+
+            // Send the first 2000 bytes, confirm the waiter copied them into
+            // user memory and re-blocked for the remaining 4000 bytes.
+            kassert_eq!(send(&c, base, &payload[..2000], 0), Ok(2000));
+            let mut sentinel = [0u8; 1];
+            loop {
+                copy_from_user(&mut sentinel, rx_va + 1999).map_err(|_| "peek sentinel")?;
+                if sentinel[0] == payload[1999] {
+                    break;
+                }
+                crate::time::sleep(1_000_000);
+            }
+            blocked_on(&t, &s)?;
+
+            kassert_eq!(send(&c, base, &payload[2000..], 0), Ok(4000));
+            let (n, out) = t.join()?.map_err(|_| "MSG_WAITALL join")?;
+            kassert_eq!(n, payload.len());
+            kassert!(out == payload);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn tcp_options_roundtrip_acceptconn_and_child_inheritance() {
+        use crate::kassert_eq;
+        use crate::linux::process;
+        use core::time::Duration as StdDuration;
+        use ktest_support::*;
+        use lumen_sockabi::Timeout;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let l = tcp(false)?;
+            kassert_eq!(l.get_opt(SockOpt::AcceptConn), Ok(OptVal::Int(0)));
+            kassert_eq!(l.get_opt(SockOpt::ReuseAddr), Ok(OptVal::Int(0)));
+            kassert_eq!(l.get_opt(SockOpt::ReusePort), Ok(OptVal::Int(0)));
+            kassert_eq!(l.set_opt(SockOpt::ReuseAddr, &OptVal::Int(1)), Ok(()));
+            kassert_eq!(l.set_opt(SockOpt::ReusePort, &OptVal::Int(1)), Ok(()));
+            kassert_eq!(
+                l.set_opt(SockOpt::RcvTimeo, &OptVal::Timeout(Timeout::Duration(StdDuration::from_secs(5)))),
+                Ok(())
+            );
+            kassert_eq!(l.get_opt(SockOpt::ReuseAddr), Ok(OptVal::Int(1)));
+            kassert_eq!(l.get_opt(SockOpt::ReusePort), Ok(OptVal::Int(1)));
+
+            kassert_eq!(l.bind(&loopback(false, 0)), Ok(()));
+            kassert_eq!(l.listen(1), Ok(()));
+            kassert_eq!(l.get_opt(SockOpt::AcceptConn), Ok(OptVal::Int(1)));
+            let addr = l.local_name().map_err(|_| "listener name")?;
+
+            // Block a waiter in accept, then mutate listener options while it
+            // sleeps: the child must inherit the post-accept InetOpts.
+            let t = process::spawn_test_thread({
+                let l = l.clone();
+                move |_| accept_inet(&l, false).map(|(child, _)| child)
+            })?;
+            blocked_on(&t, &l)?;
+            kassert_eq!(l.set_opt(SockOpt::ReuseAddr, &OptVal::Int(0)), Ok(()));
+            kassert_eq!(l.set_opt(SockOpt::DontRoute, &OptVal::Int(1)), Ok(()));
+
+            let c = tcp(false)?;
+            kassert_eq!(c.connect(&addr, false), Ok(()));
+            let child = t.join()?.map_err(|_| "accept child")?;
+            kassert_eq!(child.get_opt(SockOpt::ReuseAddr), Ok(OptVal::Int(0)));
+            kassert_eq!(child.get_opt(SockOpt::ReusePort), Ok(OptVal::Int(1)));
+            kassert_eq!(child.get_opt(SockOpt::DontRoute), Ok(OptVal::Int(1)));
+            kassert_eq!(
+                child.get_opt(SockOpt::RcvTimeo),
+                Ok(OptVal::Timeout(Timeout::Duration(StdDuration::from_secs(5))))
+            );
+            kassert_eq!(child.get_opt(SockOpt::AcceptConn), Ok(OptVal::Int(0)));
+
+            // Disconnecting the listener clears SO_ACCEPTCONN and keeps its bind.
+            kassert_eq!(l.disconnect(), Ok(()));
+            kassert_eq!(l.get_opt(SockOpt::AcceptConn), Ok(OptVal::Int(0)));
+            kassert_eq!(l.local_name(), Ok(addr));
+            kassert_eq!(l.listen(1), Ok(()));
+            kassert_eq!(l.get_opt(SockOpt::AcceptConn), Ok(OptVal::Int(1)));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn tcp_disconnect_racing_recv_never_panics() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let rx_va = base + 2 * 4096;
+            let (l, addr) = listener(false, 1)?;
+            let (c, s) = connected(&l, &addr, false)?;
+            kassert_eq!(send(&c, base, b"race-bytes", 0), Ok(10));
+            while s.query(|st, id| st.tcp_recv_queue(id)) < 10 {
+                crate::time::sleep(1_000_000);
+            }
+
+            // Pause the reader between peek+copy and consume (while it holds
+            // recv_lock), then run disconnect from another thread. Disconnect
+            // must wait on recv_lock instead of retiring the slot mid-recv.
+            arm_peek_pause();
+            let reader = process::spawn_test_thread({
+                let s = s.clone();
+                move |_| {
+                    let mut out = [0u8; 10];
+                    recv(&s, rx_va, &mut out, 0, false).map(|n| (n, out))
+                }
+            })?;
+            wait_peek_paused();
+
+            let disconnector = process::spawn_test_thread({
+                let s = s.clone();
+                move |_| s.disconnect()
+            })?;
+            loop {
+                kassert!(!disconnector.finished());
+                if disconnector.blocked() {
+                    break;
+                }
+                crate::time::sleep(1_000_000);
+            }
+            release_peek_pause();
+
+            let (n, out) = reader.join()?.map_err(|_| "reader returned error")?;
+            kassert_eq!(n, 10);
+            kassert_eq!(&out, b"race-bytes");
+            kassert_eq!(disconnector.join()?, Ok(()));
+            kassert_eq!(recv(&s, rx_va, &mut [0; 8], 0, false), Err(errno::ECONNRESET));
+            Ok(())
+        })?
+    }
+);
