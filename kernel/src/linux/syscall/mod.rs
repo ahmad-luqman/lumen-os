@@ -206,9 +206,8 @@ fn first_report(nr: u64) -> bool {
     false
 }
 
-/// Log an unimplemented syscall (a number with no dispatch arm, or a stub via
-/// [`not_implemented`]) once per boot, with its name when one of the kernel's
-/// tables has it.
+/// Log an unimplemented syscall (a number with no dispatch arm) once per boot,
+/// with its name when one of the kernel's tables has it.
 fn log_unknown_once(nr: u64) {
     if first_report(nr) {
         match u32::try_from(nr).ok().and_then(crate::linux::syscall_name) {
@@ -216,12 +215,6 @@ fn log_unknown_once(nr: u64) {
             None => log::debug!(target: "linux", "unimplemented syscall #{nr}"),
         }
     }
-}
-
-/// Log an unimplemented syscall once per boot and return `-ENOSYS`.
-fn not_implemented(nr: u32) -> u64 {
-    log_unknown_once(u64::from(nr));
-    neg_errno(errno::ENOSYS)
 }
 
 /// Dispatch one Linux x86-64 syscall (`rax` = nr, `rdi`/`rsi`/`rdx`/`r10`/`r8`/`r9` = args).

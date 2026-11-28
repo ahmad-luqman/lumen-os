@@ -207,3 +207,15 @@ tests = [
     "ktest:lumen_kernel::linux::process::rlimit_nproc_and_nofile_inherit_across_fork_and_exec",
     "scenario:test_conformance::test_musl_libc_test_core",
 ]
+
+[[feature]]
+name = "M9 C7 small syscalls: sendfile, copy_file_range, getresuid/getresgid, madvise(MADV_FREE), and CPU-time clocks"
+milestone = "M9"
+tests = [
+    "scenario:test_linux_proc::test_m9_small_syscalls",
+    "ktest:lumen_kernel::linux::syscall::io::io_sendfile_pipes_unix_files_and_errnos",
+    "ktest:lumen_kernel::linux::syscall::io::io_copy_file_range_same_cross_and_errnos",
+    "ktest:lumen_kernel::linux::syscall::mem::tests::mem_madvise_free_checks_alignment_range_and_backing",
+    "ktest:lumen_kernel::linux::syscall::time::cpu_clock_ticks_arithmetic_and_syscalls",
+    "ktest:lumen_kernel::linux::syscall::sys::tests::small_syscalls_copyout_and_errors",
+]

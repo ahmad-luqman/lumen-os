@@ -1,7 +1,7 @@
 //! Scheduling, accounting, filesystem capacity and system information.
 
 use super::at::{Dirfd, Fd, UserPath, UserPtr, lookup};
-use super::{finish, neg_errno, not_implemented};
+use super::{finish, neg_errno};
 use crate::linux::{errno, general, process};
 use crate::{sched, user};
 use alloc::sync::Arc;
@@ -144,7 +144,9 @@ pub(super) fn sys_clock_getres(clockid: i32, res: UserPtr) -> u64 {
         | general::CLOCK_MONOTONIC
         | general::CLOCK_MONOTONIC_RAW
         | general::CLOCK_MONOTONIC_COARSE
-        | general::CLOCK_BOOTTIME => {
+        | general::CLOCK_BOOTTIME
+        | general::CLOCK_PROCESS_CPUTIME_ID
+        | general::CLOCK_THREAD_CPUTIME_ID => {
             if res.is_null() {
                 0
             } else {
@@ -175,14 +177,25 @@ pub(super) fn sys_setfsgid(_gid: u32) -> u64 {
     0
 }
 
-/// `getresuid(ruid, euid, suid)` (118): M9 stub, replaced by C7 (#484).
-pub(super) fn sys_getresuid(_ruid: UserPtr, _euid: UserPtr, _suid: UserPtr) -> u64 {
-    not_implemented(general::__NR_getresuid)
+/// Write three zero `u32` IDs (`uid_t` / `gid_t`) in Linux v6.12 `kernel/sys.c`
+/// order (`ruid`/`rgid`, `euid`/`egid`, `suid`/`sgid`). Every process is root
+/// until M11.
+fn write_res_ids(r: UserPtr, e: UserPtr, s: UserPtr) -> Result<u64, u32> {
+    let zero = 0u32.to_ne_bytes();
+    for ptr in [r, e, s] {
+        user::copy_to_user(ptr.addr(), &zero).map_err(|_| errno::EFAULT)?;
+    }
+    Ok(0)
 }
 
-/// `getresgid(rgid, egid, sgid)` (120): M9 stub, replaced by C7 (#484).
-pub(super) fn sys_getresgid(_rgid: UserPtr, _egid: UserPtr, _sgid: UserPtr) -> u64 {
-    not_implemented(general::__NR_getresgid)
+/// `getresuid(ruid, euid, suid)` (118): write 0 to each pointer (`-EFAULT`).
+pub(super) fn sys_getresuid(ruid: UserPtr, euid: UserPtr, suid: UserPtr) -> u64 {
+    finish(write_res_ids(ruid, euid, suid))
+}
+
+/// `getresgid(rgid, egid, sgid)` (120): write 0 to each pointer (`-EFAULT`).
+pub(super) fn sys_getresgid(rgid: UserPtr, egid: UserPtr, sgid: UserPtr) -> u64 {
+    finish(write_res_ids(rgid, egid, sgid))
 }
 
 const _: () = {
@@ -270,13 +283,28 @@ mod tests {
                 // The test thread is permanently pinned: even its existing mask is refused.
                 kassert_eq!(sys_sched_setaffinity(0, 8, ptr), neg_errno(errno::EINVAL));
                 kassert_eq!(sys_sched_setaffinity(0, 8, reg(1)), neg_errno(errno::EFAULT));
-                for id in [0, 1, 4, 5, 6, 7] {
+                for id in [0, 1, 2, 3, 4, 5, 6, 7] {
                     kassert_eq!(sys_clock_getres(id, reg(0)), 0);
                     kassert_eq!(sys_clock_getres(id, ptr), 0);
                     kassert_eq!(words::<2>()?, [0, 1]);
                 }
-                kassert_eq!(sys_clock_getres(2, ptr), neg_errno(errno::EINVAL));
+                kassert_eq!(sys_clock_getres(general::CLOCK_TAI as i32, ptr), neg_errno(errno::EINVAL));
                 kassert_eq!(sys_clock_getres(0, reg(1)), neg_errno(errno::EFAULT));
+                kassert_eq!(sys_clock_getres(2, reg(1)), neg_errno(errno::EFAULT));
+                kassert_eq!(sys_clock_getres(3, reg(1)), neg_errno(errno::EFAULT));
+                // getresuid / getresgid: write 0 to each u32 pointer; EFAULT on bad/null.
+                let (p0, p1, p2) = (reg(KTEST_USER_VA), reg(KTEST_USER_VA + 4), reg(KTEST_USER_VA + 8));
+                let sentinel = [0xffu8; 12];
+                for f in [sys_getresuid, sys_getresgid] {
+                    user::copy_to_user(KTEST_USER_VA, &sentinel).map_err(|_| "fill sentinel")?;
+                    kassert_eq!(f(p0, p1, p2), 0);
+                    let mut out = [0u8; 12];
+                    user::copy_from_user(&mut out, KTEST_USER_VA).map_err(|_| "read res ids")?;
+                    kassert_eq!(out, [0u8; 12]);
+                    kassert_eq!(f(reg(0), p1, p2), neg_errno(errno::EFAULT));
+                    kassert_eq!(f(p0, reg(1), p2), neg_errno(errno::EFAULT));
+                    kassert_eq!(f(p0, p1, reg(1)), neg_errno(errno::EFAULT));
+                }
                 kassert_eq!(sys_getcpu(reg(0), reg(0), reg(1)), 0);
                 kassert_eq!(sys_getcpu(reg(1), reg(0), reg(0)), neg_errno(errno::EFAULT));
                 kassert_eq!(sys_getcpu(reg(0), reg(1), reg(0)), neg_errno(errno::EFAULT));

@@ -96,15 +96,23 @@ pub struct UserSpan {
     pub len: usize,
 }
 
-/// Borrowed slice of user-memory spans passed to [`SockOps::send`] and
-/// [`SockOps::recv`].
+/// Backing storage for [`UserIovec`]: user-space `iovec` spans (normal socket
+/// syscalls) or a kernel bounce buffer (`sendfile(2)`).
+#[derive(Debug, Clone, Copy)]
+enum IovecSrc<'a> {
+    User(&'a [UserSpan]),
+    Kernel(&'a [u8]),
+}
+
+/// Borrowed slice of user-memory spans (or a kernel bounce buffer for
+/// `sendfile`) passed to [`SockOps::send`] and [`SockOps::recv`].
 ///
 /// Receive copies and queue commits share the family's Lock 0 I/O lock.
 /// Sends may copy into private storage before locking. User copies never
 /// hold `NetStack::inner` or any spinlock.
 #[derive(Debug, Clone, Copy)]
 pub struct UserIovec<'a> {
-    spans: &'a [UserSpan],
+    src: IovecSrc<'a>,
     total: usize,
 }
 
@@ -113,13 +121,15 @@ impl<'a> UserIovec<'a> {
     /// [`MAX_RW_COUNT`] (Linux v6.12 `lib/iov_iter.c` `import_iovec`).
     pub fn new(spans: &'a [UserSpan]) -> Self {
         let total = spans.iter().fold(0usize, |acc, s| acc.saturating_add(s.len)).min(MAX_RW_COUNT);
-        Self { spans, total }
+        Self { src: IovecSrc::User(spans), total }
     }
 
-    /// Underlying user spans.
-    #[allow(dead_code)] // used by family implementations
-    pub const fn spans(&self) -> &'a [UserSpan] {
-        self.spans
+    /// Wrap a kernel-memory slice for send-only `sendfile(2)` -> socket
+    /// transfers. Passing a kernel-backed vector to a receive path
+    /// ([`Self::copy_to_user`] / [`Self::copy_to_user_partial`]) trips a debug
+    /// assertion and fails with `-EFAULT` / `0`.
+    pub fn from_kernel(buf: &'a [u8]) -> Self {
+        Self { src: IovecSrc::Kernel(buf), total: buf.len() }
     }
 
     /// Total byte length across all spans (capped at [`MAX_RW_COUNT`]).
@@ -133,8 +143,8 @@ impl<'a> UserIovec<'a> {
         self.total == 0
     }
 
-    /// Copy up to `dst.len()` bytes from user space starting at byte `offset`
-    /// across the spans into `dst`.
+    /// Copy up to `dst.len()` bytes from user space (or kernel buffer)
+    /// starting at byte `offset` across the spans into `dst`.
     ///
     /// Returns the number of bytes copied (`min(dst.len(), total_len - offset)`),
     /// or `Err(EFAULT)` if any touched user address faults or overflows.
@@ -144,9 +154,16 @@ impl<'a> UserIovec<'a> {
         if limit == 0 {
             return Ok(0);
         }
+        let spans = match self.src {
+            IovecSrc::Kernel(buf) => {
+                dst[..limit].copy_from_slice(&buf[offset..offset + limit]);
+                return Ok(limit);
+            }
+            IovecSrc::User(spans) => spans,
+        };
         let mut dst = &mut dst[..limit];
         let mut copied = 0usize;
-        for span in self.spans {
+        for span in spans {
             if offset >= span.len {
                 offset -= span.len;
                 continue;
@@ -166,16 +183,24 @@ impl<'a> UserIovec<'a> {
 
     /// Copy as much of `src` as fits into user space starting at byte `offset`
     /// across the spans, returning the exact prefix length written before end
-    /// of vector or a page fault.
+    /// of vector or a page fault. Kernel-backed vectors ([`Self::from_kernel`])
+    /// are send-only: calling this on one trips a debug assertion and returns `0`.
     #[allow(dead_code)] // used by family implementations and ktests
     pub fn copy_to_user_partial(&self, mut offset: usize, src: &[u8]) -> usize {
+        let spans = match self.src {
+            IovecSrc::User(spans) => spans,
+            IovecSrc::Kernel(_) => {
+                debug_assert!(false, "UserIovec::from_kernel is send-only");
+                return 0;
+            }
+        };
         let limit = src.len().min(self.total.saturating_sub(offset));
         if limit == 0 {
             return 0;
         }
         let mut src = &src[..limit];
         let mut copied = 0usize;
-        for span in self.spans {
+        for span in spans {
             if offset >= span.len {
                 offset -= span.len;
                 continue;
@@ -199,9 +224,14 @@ impl<'a> UserIovec<'a> {
     }
 
     /// Copy up to `src.len()` bytes into user space starting at byte `offset`,
-    /// returning `Err(EFAULT)` if any byte fails to copy.
+    /// returning `Err(EFAULT)` if any byte fails to copy or if called on a
+    /// send-only kernel-backed vector ([`Self::from_kernel`]).
     #[allow(dead_code)] // used by family implementations and ktests
     pub fn copy_to_user(&self, offset: usize, src: &[u8]) -> Result<usize, u32> {
+        if matches!(self.src, IovecSrc::Kernel(_)) {
+            debug_assert!(false, "UserIovec::from_kernel is send-only");
+            return Err(errno::EFAULT);
+        }
         let want = src.len().min(self.total.saturating_sub(offset));
         if want == 0 {
             return Ok(0);

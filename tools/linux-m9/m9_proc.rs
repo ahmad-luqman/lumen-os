@@ -1,10 +1,7 @@
 //! `m9_proc`: M9's ring-3 checks of C7's census leftovers (`sendfile`,
 //! `copy_file_range`, `getresuid`/`getresgid`, `madvise(MADV_FREE)`,
-//! CPU-time clocks; `tests/scenarios/test_linux_proc.py`, ARCHITECTURE
-//! section 15).
-//!
-//! B0 (#471) builds and stages the empty skeleton; C7 adds its modes and
-//! checks.
+//! CPU-time clocks, and `membarrier(0x10)` staying `-ENOSYS`;
+//! `tests/scenarios/test_linux_proc.py`, ARCHITECTURE section 15).
 
 #![no_std]
 #![no_main]
@@ -14,11 +11,502 @@
 mod common;
 
 use core::ffi::c_int;
+use core::hint::black_box;
 
-const USAGE: &str = "usage: m9_proc <mode>";
+use common::*;
+
+const USAGE: &str = "usage: m9_proc <small-syscalls>";
+
+const SYS_LSEEK: u64 = 8;
+const SYS_CLOCK_GETRES: u64 = 229;
+
+const AT_FDCWD: u64 = (-100i64) as u64;
+const O_RDONLY: u64 = 0;
+const O_WRONLY: u64 = 1;
+const O_RDWR: u64 = 2;
+const O_CREAT: u64 = 0o100;
+const O_TRUNC: u64 = 0o1000;
+const O_APPEND: u64 = 0o2000;
+const O_NONBLOCK: u64 = 0o4000;
+
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+
+const PROT_READ: u64 = 1;
+const PROT_WRITE: u64 = 2;
+const MAP_SHARED: u64 = 1;
+const MAP_PRIVATE: u64 = 2;
+const MAP_ANONYMOUS: u64 = 0x20;
+const MADV_NORMAL: u64 = 0;
+const MADV_DONTNEED: u64 = 4;
+const MADV_FREE: u64 = 8;
+
+const AF_UNIX: u64 = 1;
+const SOCK_STREAM: u64 = 1;
+
+const CLOCK_MONOTONIC: u64 = 1;
+const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
+const CLOCK_THREAD_CPUTIME_ID: u64 = 3;
+
+const EISDIR: i64 = -21;
+
+const PAGE_SIZE: usize = 4096;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct Timespec {
+    tv_sec: i64,
+    tv_nsec: i64,
+}
+
+fn fill_pattern(buf: &mut [u8], seed: u8) {
+    for (i, b) in buf.iter_mut().enumerate() {
+        *b = ((i.wrapping_mul(13).wrapping_add(usize::from(seed))) % 251) as u8 | 1;
+    }
+}
+
+fn open_path(path: &[u8], flags: u64, mode: u64) -> Result<i32, Fail> {
+    let fd = ok("openat", sys(SYS_OPENAT, [AT_FDCWD, path.as_ptr() as u64, flags, mode, 0, 0]))?;
+    Ok(fd as i32)
+}
+
+fn unlink_path(path: &[u8]) -> R {
+    eq("unlinkat", sys(SYS_UNLINKAT, [AT_FDCWD, path.as_ptr() as u64, 0, 0, 0, 0]), 0)
+}
+
+fn write_all(fd: i32, data: &[u8]) -> R {
+    let mut off = 0;
+    while off < data.len() {
+        let n =
+            ok("write", sys(SYS_WRITE, [fd as u64, data[off..].as_ptr() as u64, (data.len() - off) as u64, 0, 0, 0]))?
+                as usize;
+        ensure("write progress", n > 0, n as i64)?;
+        off += n;
+    }
+    Ok(())
+}
+
+fn read_exact(fd: i32, dst: &mut [u8]) -> R {
+    let mut off = 0;
+    while off < dst.len() {
+        let n =
+            ok("read", sys(SYS_READ, [fd as u64, dst[off..].as_mut_ptr() as u64, (dst.len() - off) as u64, 0, 0, 0]))?
+                as usize;
+        ensure("read progress", n > 0, n as i64)?;
+        off += n;
+    }
+    Ok(())
+}
+
+fn lseek(fd: i32, off: i64, whence: u64) -> Result<i64, Fail> {
+    ok("lseek", sys(SYS_LSEEK, [fd as u64, off as u64, whence, 0, 0, 0]))
+}
+
+fn sendfile(out_fd: i32, in_fd: i32, offset: Option<&mut i64>, count: usize) -> i64 {
+    let off_ptr = match offset {
+        Some(off) => off as *mut i64 as u64,
+        None => 0,
+    };
+    sys(SYS_SENDFILE, [out_fd as u64, in_fd as u64, off_ptr, count as u64, 0, 0])
+}
+
+fn fill_until_eagain(fd: i32, byte: u8) -> R {
+    let fill = [byte; 4096];
+    loop {
+        let r = sys(SYS_WRITE, [fd as u64, fill.as_ptr() as u64, fill.len() as u64, 0, 0, 0]);
+        if r == EAGAIN {
+            return Ok(());
+        }
+        ensure("fill until eagain", r > 0, r)?;
+    }
+}
+
+fn clock_ns(clock: u64) -> Result<i64, Fail> {
+    let mut ts = Timespec::default();
+    eq("clock_gettime", sys(SYS_CLOCK_GETTIME, [clock, &mut ts as *mut Timespec as u64, 0, 0, 0, 0]), 0)?;
+    ensure("tv_sec >= 0", ts.tv_sec >= 0, ts.tv_sec)?;
+    ensure("tv_nsec range", (0..1_000_000_000).contains(&ts.tv_nsec), ts.tv_nsec)?;
+    Ok(ts.tv_sec * 1_000_000_000 + ts.tv_nsec)
+}
+
+fn check_sendfile_pipe() -> R {
+    const PATH: &[u8] = b"/tmp/m9-sf-pipe\0";
+    const BIG_PATH: &[u8] = b"/tmp/m9-sf-big\0";
+    const LEN: usize = 6000;
+    const PIPE_CAP: usize = 65536;
+    const BIG_LEN: usize = 70_000;
+    let mut pat = [0u8; LEN];
+    fill_pattern(&mut pat, 7);
+
+    let wfd = open_path(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    write_all(wfd, &pat)?;
+    close(wfd)?;
+
+    let in_fd = open_path(PATH, O_RDONLY, 0)?;
+    let mut p = [0i32; 2];
+    eq("pipe2", sys(SYS_PIPE2, [p.as_mut_ptr() as u64, O_NONBLOCK, 0, 0, 0, 0]), 0)?;
+    let (pr, pw) = (p[0], p[1]);
+
+    // 1. Without offset: reads from and advances in_fd's offset.
+    eq("sendfile pipe null off", sendfile(pw, in_fd, None, LEN), LEN as i64)?;
+    eq("in_fd offset after null off", lseek(in_fd, 0, SEEK_CUR)?, LEN as i64)?;
+    let mut got = [0u8; LEN];
+    read_exact(pr, &mut got)?;
+    ensure("pipe payload match", got == pat, 0)?;
+    // At EOF: returns 0.
+    eq("sendfile eof", sendfile(pw, in_fd, None, 64), 0)?;
+
+    // 2. With explicit offset: leaves in_fd offset at LEN and updates *offset.
+    let mut off: i64 = 1200;
+    const SUB: usize = 4500;
+    eq("sendfile pipe explicit off", sendfile(pw, in_fd, Some(&mut off), SUB), SUB as i64)?;
+    eq("explicit off updated", off, 1200 + SUB as i64)?;
+    eq("in_fd offset untouched", lseek(in_fd, 0, SEEK_CUR)?, LEN as i64)?;
+    read_exact(pr, &mut got[..SUB])?;
+    ensure("pipe explicit payload match", got[..SUB] == pat[1200..1200 + SUB], 0)?;
+
+    // 3. Non-blocking full pipe returns -EAGAIN and leaves offset untouched.
+    fill_until_eagain(pw, 0x5a)?;
+    let mut stuck_off: i64 = 100;
+    eq("sendfile full pipe eagain", sendfile(pw, in_fd, Some(&mut stuck_off), 512), EAGAIN)?;
+    eq("eagain offset untouched", stuck_off, 100)?;
+
+    // Drain exactly 4096 bytes (pipe is now 60 KiB full, 4096 bytes free):
+    // non-blocking sendfile of 6000 bytes transfers partial 4096, updates *offset,
+    // and the next call returns -EAGAIN with *offset untouched.
+    let mut drain = [0u8; 4096];
+    read_exact(pr, &mut drain)?;
+    let mut part_off: i64 = 0;
+    eq("sendfile partial 4096", sendfile(pw, in_fd, Some(&mut part_off), LEN), 4096)?;
+    eq("sendfile partial 4096 off", part_off, 4096)?;
+    eq("sendfile after partial eagain", sendfile(pw, in_fd, Some(&mut part_off), LEN - 4096), EAGAIN)?;
+    eq("sendfile after partial off untouched", part_off, 4096)?;
+
+    // 4. Blocking pipe with NO reader: sending > 64 KiB fills exact pipe capacity
+    // (65536) and returns without hanging (Linux `splice_file_to_pipe`).
+    let big_w = open_path(BIG_PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    let mut blk = [0u8; 4096];
+    let mut written = 0usize;
+    while written < BIG_LEN {
+        let n = (BIG_LEN - written).min(blk.len());
+        fill_pattern(&mut blk[..n], (written / 4096) as u8);
+        write_all(big_w, &blk[..n])?;
+        written += n;
+    }
+    close(big_w)?;
+    let big_in = open_path(BIG_PATH, O_RDONLY, 0)?;
+    let mut bp = [0i32; 2];
+    eq("blocking pipe2", sys(SYS_PIPE2, [bp.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0)?;
+    let (br, bw) = (bp[0], bp[1]);
+    eq("sendfile blocking pipe capacity", sendfile(bw, big_in, None, BIG_LEN), PIPE_CAP as i64)?;
+    eq("blocking pipe in_fd offset", lseek(big_in, 0, SEEK_CUR)?, PIPE_CAP as i64)?;
+    let mut check = [0u8; 4096];
+    let mut checked = 0usize;
+    while checked < PIPE_CAP {
+        let n = (PIPE_CAP - checked).min(check.len());
+        fill_pattern(&mut blk[..n], (checked / 4096) as u8);
+        read_exact(br, &mut check[..n])?;
+        ensure("blocking pipe payload match", check[..n] == blk[..n], checked as i64)?;
+        checked += n;
+    }
+    close(br)?;
+    close(bw)?;
+    close(big_in)?;
+    unlink_path(BIG_PATH)?;
+
+    // 5. Non-regular in_fd (pipe read end) -> -EINVAL.
+    eq("sendfile pipe-to-pipe einval", sendfile(pw, pr, None, 16), EINVAL)?;
+
+    close(pr)?;
+    close(pw)?;
+    close(in_fd)?;
+    unlink_path(PATH)
+}
+
+fn check_sendfile_unix() -> R {
+    const PATH: &[u8] = b"/tmp/m9-sf-unix\0";
+    const LEN: usize = 6000;
+    let mut pat = [0u8; LEN];
+    fill_pattern(&mut pat, 19);
+
+    let wfd = open_path(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    write_all(wfd, &pat)?;
+    close(wfd)?;
+
+    let in_fd = open_path(PATH, O_RDONLY, 0)?;
+    let mut sv = [0i32; 2];
+    eq("socketpair", sys(SYS_SOCKETPAIR, [AF_UNIX, SOCK_STREAM | O_NONBLOCK, 0, sv.as_mut_ptr() as u64, 0, 0]), 0)?;
+    let (s0, s1) = (sv[0], sv[1]);
+
+    // 1. Without offset -> unix stream socket.
+    eq("sendfile unix null off", sendfile(s0, in_fd, None, LEN), LEN as i64)?;
+    eq("unix in_fd offset", lseek(in_fd, 0, SEEK_CUR)?, LEN as i64)?;
+    let mut got = [0u8; LEN];
+    read_exact(s1, &mut got)?;
+    ensure("unix payload match", got == pat, 0)?;
+
+    // 2. With explicit offset -> unix stream socket.
+    let mut off: i64 = 500;
+    const SUB: usize = 4800;
+    eq("sendfile unix explicit off", sendfile(s0, in_fd, Some(&mut off), SUB), SUB as i64)?;
+    eq("unix explicit off updated", off, 500 + SUB as i64)?;
+    eq("unix in_fd offset untouched", lseek(in_fd, 0, SEEK_CUR)?, LEN as i64)?;
+    read_exact(s1, &mut got[..SUB])?;
+    ensure("unix explicit payload match", got[..SUB] == pat[500..500 + SUB], 0)?;
+
+    // 3. Fill unix stream socket buffer, then non-blocking sendfile gives -EAGAIN.
+    fill_until_eagain(s0, 0x33)?;
+    let mut stuck: i64 = 0;
+    eq("sendfile full unix eagain", sendfile(s0, in_fd, Some(&mut stuck), 1024), EAGAIN)?;
+    eq("unix eagain offset untouched", stuck, 0)?;
+
+    // 4. Non-regular in_fd (unix socket) -> -EINVAL.
+    eq("sendfile sock-to-sock einval", sendfile(s0, s1, None, 16), EINVAL)?;
+
+    close(s0)?;
+    close(s1)?;
+    close(in_fd)?;
+    unlink_path(PATH)
+}
+
+fn check_copy_file_range() -> R {
+    const SRC: &[u8] = b"/tmp/m9-cfr-src\0";
+    const DST: &[u8] = b"/tmp/m9-cfr-dst\0";
+    const SHM: &[u8] = b"/dev/shm/m9-cfr-shm\0";
+    const TMP_DIR: &[u8] = b"/tmp\0";
+    const LEN: usize = 5500;
+    let mut pat = [0u8; LEN];
+    fill_pattern(&mut pat, 31);
+
+    let src = open_path(SRC, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    let dst = open_path(DST, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    let shm = open_path(SHM, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    write_all(src, &pat)?;
+    eq("rewind src", lseek(src, 0, SEEK_SET)?, 0)?;
+
+    // 1. Across files on same superblock with NULL offsets.
+    eq("cfr cross null", sys(SYS_COPY_FILE_RANGE, [src as u64, 0, dst as u64, 0, LEN as u64, 0]), LEN as i64)?;
+    eq("cfr src pos", lseek(src, 0, SEEK_CUR)?, LEN as i64)?;
+    eq("cfr dst pos", lseek(dst, 0, SEEK_CUR)?, LEN as i64)?;
+    eq("rewind dst", lseek(dst, 0, SEEK_SET)?, 0)?;
+    let mut got = [0u8; LEN];
+    read_exact(dst, &mut got)?;
+    ensure("cfr cross payload", got == pat, 0)?;
+
+    // 2. Across files with explicit offsets (fd positions untouched).
+    let mut off_in: i64 = 700;
+    let mut off_out: i64 = 100;
+    const SUB: usize = 4300;
+    eq(
+        "cfr cross explicit",
+        sys(
+            SYS_COPY_FILE_RANGE,
+            [src as u64, &mut off_in as *mut i64 as u64, dst as u64, &mut off_out as *mut i64 as u64, SUB as u64, 0],
+        ),
+        SUB as i64,
+    )?;
+    eq("cfr off_in", off_in, 700 + SUB as i64)?;
+    eq("cfr off_out", off_out, 100 + SUB as i64)?;
+    eq("cfr dst seek", lseek(dst, 100, SEEK_SET)?, 100)?;
+    read_exact(dst, &mut got[..SUB])?;
+    ensure("cfr cross explicit payload", got[..SUB] == pat[700..700 + SUB], 0)?;
+
+    // 3. Within one file: non-overlapping succeeds, overlapping returns -EINVAL.
+    let mut in_off: i64 = 0;
+    let mut out_off: i64 = LEN as i64;
+    eq(
+        "cfr same non-overlap",
+        sys(
+            SYS_COPY_FILE_RANGE,
+            [src as u64, &mut in_off as *mut i64 as u64, src as u64, &mut out_off as *mut i64 as u64, LEN as u64, 0],
+        ),
+        LEN as i64,
+    )?;
+    eq("cfr same seek", lseek(src, LEN as i64, SEEK_SET)?, LEN as i64)?;
+    read_exact(src, &mut got)?;
+    ensure("cfr same payload", got == pat, 0)?;
+
+    let mut ov_in: i64 = 0;
+    let mut ov_out: i64 = 100;
+    eq(
+        "cfr overlap einval",
+        sys(
+            SYS_COPY_FILE_RANGE,
+            [src as u64, &mut ov_in as *mut i64 as u64, src as u64, &mut ov_out as *mut i64 as u64, 500, 0],
+        ),
+        EINVAL,
+    )?;
+
+    // 4. Across superblocks (/tmp vs /dev/shm and / ext4 vs /tmp) -> -EXDEV.
+    eq("cfr cross-sb tmp-shm exdev", sys(SYS_COPY_FILE_RANGE, [src as u64, 0, shm as u64, 0, 128, 0]), EXDEV)?;
+    const EXT4_FILE: &[u8] = b"/etc/alpine-release\0";
+    let ext4_fd = open_path(EXT4_FILE, O_RDONLY, 0)?;
+    eq("cfr cross-sb ext4-tmp exdev", sys(SYS_COPY_FILE_RANGE, [ext4_fd as u64, 0, dst as u64, 0, 4, 0]), EXDEV)?;
+    close(ext4_fd)?;
+
+    // 5. Flags != 0 -> -EINVAL; O_APPEND out -> -EBADF; directory -> -EISDIR.
+    eq("cfr flags einval", sys(SYS_COPY_FILE_RANGE, [src as u64, 0, dst as u64, 0, 10, 1]), EINVAL)?;
+    let app = open_path(DST, O_WRONLY | O_APPEND, 0)?;
+    eq("cfr append ebadf", sys(SYS_COPY_FILE_RANGE, [src as u64, 0, app as u64, 0, 10, 0]), EBADF)?;
+    let dir = open_path(TMP_DIR, O_RDONLY, 0)?;
+    eq("cfr dir eisdir", sys(SYS_COPY_FILE_RANGE, [dir as u64, 0, dst as u64, 0, 10, 0]), EISDIR)?;
+
+    close(dir)?;
+    close(app)?;
+    close(shm)?;
+    close(dst)?;
+    close(src)?;
+    unlink_path(SHM)?;
+    unlink_path(DST)?;
+    unlink_path(SRC)
+}
+
+fn check_getresuid_getresgid() -> R {
+    let mut r: u32 = 0xdead_beef;
+    let mut e: u32 = 0xdead_beef;
+    let mut s: u32 = 0xdead_beef;
+    eq(
+        "getresuid",
+        sys(SYS_GETRESUID, [&mut r as *mut u32 as u64, &mut e as *mut u32 as u64, &mut s as *mut u32 as u64, 0, 0, 0]),
+        0,
+    )?;
+    eq("ruid", i64::from(r), 0)?;
+    eq("euid", i64::from(e), 0)?;
+    eq("suid", i64::from(s), 0)?;
+
+    r = 0x1111_1111;
+    e = 0x2222_2222;
+    s = 0x3333_3333;
+    eq(
+        "getresgid",
+        sys(SYS_GETRESGID, [&mut r as *mut u32 as u64, &mut e as *mut u32 as u64, &mut s as *mut u32 as u64, 0, 0, 0]),
+        0,
+    )?;
+    eq("rgid", i64::from(r), 0)?;
+    eq("egid", i64::from(e), 0)?;
+    eq("sgid", i64::from(s), 0)?;
+
+    // Faulting pointer -> -EFAULT.
+    eq(
+        "getresuid efault",
+        sys(SYS_GETRESUID, [0, &mut e as *mut u32 as u64, &mut s as *mut u32 as u64, 0, 0, 0]),
+        EFAULT,
+    )?;
+    eq(
+        "getresgid efault",
+        sys(SYS_GETRESGID, [&mut r as *mut u32 as u64, &mut e as *mut u32 as u64, 1, 0, 0, 0]),
+        EFAULT,
+    )
+}
+
+fn check_madvise_free() -> R {
+    const PATH: &[u8] = b"/tmp/m9-madv-file\0";
+    // 1. Private anonymous mapping: MADV_FREE succeeds and keeps contents.
+    let va = ok(
+        "mmap anon",
+        sys(
+            SYS_MMAP,
+            [0, (2 * PAGE_SIZE) as u64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, (-1i64) as u64, 0],
+        ),
+    )? as u64;
+    // SAFETY: `va` is a freshly mapped 2-page writable anonymous region.
+    let slice = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, 2 * PAGE_SIZE) };
+    slice[0..8].copy_from_slice(b"LUMENM9!");
+    slice[PAGE_SIZE..PAGE_SIZE + 8].copy_from_slice(b"KEEPPAGE");
+
+    eq("madvise free", sys(SYS_MADVISE, [va, (2 * PAGE_SIZE) as u64, MADV_FREE, 0, 0, 0]), 0)?;
+    ensure("page0 kept", &slice[0..8] == b"LUMENM9!", 0)?;
+    ensure("page1 kept", &slice[PAGE_SIZE..PAGE_SIZE + 8] == b"KEEPPAGE", 0)?;
+
+    // len == 0 returns 0; unaligned addr -> -EINVAL; other advices -> -EINVAL.
+    eq("madvise len 0", sys(SYS_MADVISE, [va, 0, MADV_FREE, 0, 0, 0]), 0)?;
+    eq("madvise unaligned", sys(SYS_MADVISE, [va + 1, PAGE_SIZE as u64, MADV_FREE, 0, 0, 0]), EINVAL)?;
+    eq("madvise dontneed einval", sys(SYS_MADVISE, [va, PAGE_SIZE as u64, MADV_DONTNEED, 0, 0, 0]), EINVAL)?;
+    eq("madvise normal einval", sys(SYS_MADVISE, [va, PAGE_SIZE as u64, MADV_NORMAL, 0, 0, 0]), EINVAL)?;
+
+    // 2. Unmapped range -> -ENOMEM.
+    eq("munmap page1", sys(SYS_MUNMAP, [va + PAGE_SIZE as u64, PAGE_SIZE as u64, 0, 0, 0, 0]), 0)?;
+    eq("madvise partial unmapped", sys(SYS_MADVISE, [va, (2 * PAGE_SIZE) as u64, MADV_FREE, 0, 0, 0]), ENOMEM)?;
+    eq("madvise unmapped", sys(SYS_MADVISE, [va + PAGE_SIZE as u64, PAGE_SIZE as u64, MADV_FREE, 0, 0, 0]), ENOMEM)?;
+    eq("munmap page0", sys(SYS_MUNMAP, [va, PAGE_SIZE as u64, 0, 0, 0, 0]), 0)?;
+
+    // 3. File mapping (private and shared) -> -EINVAL.
+    let fd = open_path(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    let page = [0x42u8; PAGE_SIZE];
+    write_all(fd, &page)?;
+    let f_priv =
+        ok("mmap file priv", sys(SYS_MMAP, [0, PAGE_SIZE as u64, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd as u64, 0]))?
+            as u64;
+    let f_sh =
+        ok("mmap file shared", sys(SYS_MMAP, [0, PAGE_SIZE as u64, PROT_READ | PROT_WRITE, MAP_SHARED, fd as u64, 0]))?
+            as u64;
+    eq("madvise file priv einval", sys(SYS_MADVISE, [f_priv, PAGE_SIZE as u64, MADV_FREE, 0, 0, 0]), EINVAL)?;
+    eq("madvise file shared einval", sys(SYS_MADVISE, [f_sh, PAGE_SIZE as u64, MADV_FREE, 0, 0, 0]), EINVAL)?;
+    eq("munmap f_priv", sys(SYS_MUNMAP, [f_priv, PAGE_SIZE as u64, 0, 0, 0, 0]), 0)?;
+    eq("munmap f_sh", sys(SYS_MUNMAP, [f_sh, PAGE_SIZE as u64, 0, 0, 0, 0]), 0)?;
+    close(fd)?;
+    unlink_path(PATH)
+}
+
+fn check_cputime_clocks() -> R {
+    // clock_getres reports 1 ns for both CPU-time clocks.
+    for clk in [CLOCK_PROCESS_CPUTIME_ID, CLOCK_THREAD_CPUTIME_ID] {
+        let mut res = Timespec { tv_sec: -1, tv_nsec: -1 };
+        eq("clock_getres", sys(SYS_CLOCK_GETRES, [clk, &mut res as *mut Timespec as u64, 0, 0, 0, 0]), 0)?;
+        eq("clock_getres sec", res.tv_sec, 0)?;
+        eq("clock_getres nsec", res.tv_nsec, 1)?;
+        eq("clock_getres null", sys(SYS_CLOCK_GETRES, [clk, 0, 0, 0, 0, 0]), 0)?;
+    }
+
+    let proc_before = clock_ns(CLOCK_PROCESS_CPUTIME_ID)?;
+    let thr_before = clock_ns(CLOCK_THREAD_CPUTIME_ID)?;
+    let mono_start = clock_ns(CLOCK_MONOTONIC)?;
+
+    // Busy-spin for several 1 ms ticks, checking a floor of at least one tick
+    // (1 ms) on both clocks (never a ceiling: CLAUDE.md "Tests on a busy host").
+    let mut acc: u64 = 1;
+    let mut proc_after = proc_before;
+    let mut thr_after = thr_before;
+    while (proc_after - proc_before < 1_000_000 || thr_after - thr_before < 1_000_000)
+        && (clock_ns(CLOCK_MONOTONIC)? - mono_start < 5_000_000_000)
+    {
+        for _ in 0..50_000 {
+            acc = black_box(acc.wrapping_mul(6364136223846793005).wrapping_add(1));
+        }
+        proc_after = clock_ns(CLOCK_PROCESS_CPUTIME_ID)?;
+        thr_after = clock_ns(CLOCK_THREAD_CPUTIME_ID)?;
+    }
+    black_box(acc);
+    ensure("process cputime advanced >= 1 tick", proc_after - proc_before >= 1_000_000, proc_after - proc_before)?;
+    ensure("thread cputime advanced >= 1 tick", thr_after - thr_before >= 1_000_000, thr_after - thr_before)?;
+    Ok(())
+}
+
+fn check_membarrier_enosys() -> R {
+    eq("membarrier(0x10)", sys(SYS_MEMBARRIER, [0x10, 0, 0, 0, 0, 0]), ENOSYS)
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn main() -> c_int {
-    say!("{USAGE}");
-    common::USAGE_EXIT
+pub unsafe extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
+    // SAFETY: the C runtime passes `argc` NUL-terminated strings in `argv`.
+    let (args, n) = unsafe { common::args(argc, argv) };
+    if n < 2 {
+        say!("{USAGE}");
+        return common::USAGE_EXIT;
+    }
+    match args[1] {
+        b"small-syscalls" => run_checks(&[
+            ("sendfile-pipe", &check_sendfile_pipe),
+            ("sendfile-unix", &check_sendfile_unix),
+            ("copy-file-range", &check_copy_file_range),
+            ("getresuid-getresgid", &check_getresuid_getresgid),
+            ("madvise-free", &check_madvise_free),
+            ("cputime-clocks", &check_cputime_clocks),
+            ("membarrier-enosys", &check_membarrier_enosys),
+        ]),
+        _ => {
+            say!("{USAGE}");
+            common::USAGE_EXIT
+        }
+    }
 }

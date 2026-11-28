@@ -11,13 +11,18 @@
 //! dirty pages and metadata, then the block cache and the device's flush);
 //! `sync` is `vfs::sync_all`.
 
+use alloc::vec::Vec;
+
 use super::at::{Fd, UserPtr};
-use super::fd::{FILE_CHUNK, checked_len, partial, vfs, write_chunks_from_user};
-use super::{MAX_SINGLE_IO, finish, not_implemented};
-use crate::linux::process::IoFile;
-use crate::linux::{errno, general};
-use crate::user::{copy_to_user, user_range_valid};
-use lumen_vfs::{InodeType, OpenFlags, VfsInode};
+use super::fd::{FILE_CHUNK, checked_len, partial, vfs, write_chunk, write_chunks_from_user};
+use super::{MAX_SINGLE_IO, copy_pod_from_user, copy_pod_to_user, finish};
+use crate::linux::errno;
+#[cfg(feature = "ktest")]
+use crate::linux::general;
+use crate::linux::process::{IoFile, KernelFile};
+use crate::net::sock::{MAX_RW_COUNT, SendIo, SockKind, UserIovec};
+use crate::user::{CopyError, copy_to_user, user_range_valid};
+use lumen_vfs::{InodeType, OpenFlags, VfsInode, VfsLock};
 
 // A positional transfer's checks come in Linux's order (`ksys_pread64`,
 // `vfs_read`; `pwrite64` the same, without the last):
@@ -184,22 +189,343 @@ pub(super) fn sys_sync() -> u64 {
     0
 }
 
-/// `sendfile(out, in, offset, count)` (40): M9 stub, replaced by C7 (#484).
-pub(super) fn sys_sendfile(_out_fd: Fd, _in_fd: Fd, _offset: UserPtr, _count: u64) -> u64 {
-    not_implemented(general::__NR_sendfile)
+/// Copy a user `loff_t` offset in when `ptr` is non-null, returning `None`
+/// when `ptr` is null (meaning use the open file's own offset).
+fn start_pos(ptr: UserPtr) -> Result<Option<i64>, u32> {
+    if ptr.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `i64` is 8 bytes with no padding; every bit pattern is valid.
+    unsafe { copy_pod_from_user::<i64>(ptr.addr()) }.map(Some).map_err(CopyError::to_errno)
 }
 
-/// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)` (326): M9
-/// stub, replaced by C7 (#484).
+/// Write an updated `loff_t` offset back to user space when `ptr` is non-null,
+/// or store it into `file`'s offset (under Lock 0) when `ptr` is null and
+/// `file` is `Some`.
+fn store_pos(file: Option<&KernelFile>, ptr: UserPtr, pos: i64) -> Result<(), u32> {
+    if !ptr.is_null() {
+        // SAFETY: `i64` is 8 bytes with no padding.
+        return unsafe { copy_pod_to_user(ptr.addr(), &pos) }.map_err(CopyError::to_errno);
+    }
+    if let Some(file) = file {
+        let _g = file.lock_pos();
+        *file.offset.lock() = pos as u64;
+    }
+    Ok(())
+}
+
+/// Write one `sendfile` bounce chunk to `out_file`, holding only `out_file`'s
+/// locks (never `in_file`'s; ARCHITECTURE section 9 Lock 0 one at a time).
+///
+/// For pipes, Linux v6.12 `fs/read_write.c:1376` routes to `splice_file_to_pipe`
+/// (`fs/splice.c:1310-1326`), which waits for space at most once and fills only
+/// available capacity: only `first_chunk` may block, and later chunks write
+/// non-blocking so `do_sendfile` returns the bytes moved on `-EAGAIN`.
+/// Non-pipe `out_file` (sockets, TTYs, regular files) follows `do_splice_direct`
+/// (`fs/splice.c:1244-1269`) -> `splice_direct_to_actor` (`fs/splice.c:1080-1190`)
+/// -> `direct_splice_actor` (`fs/splice.c:1194-1212`), honouring `out_file`'s
+/// `O_NONBLOCK` on every chunk.
+fn write_sendfile_chunk(out_file: &KernelFile, chunk: &[u8], first_chunk: bool) -> Result<usize, u32> {
+    if let Some(pipe) = out_file.pipe() {
+        let nonblock = out_file.is_nonblock() || !first_chunk;
+        return pipe
+            .write_with(chunk.len(), nonblock, |off, dst| {
+                dst.copy_from_slice(&chunk[off..off + dst.len()]);
+                Ok(())
+            })
+            .map(|w| w as usize);
+    }
+    if let Some(sock) = out_file.sock() {
+        let flags = if sock.kind() == SockKind::Seqpacket { lumen_sockabi::MSG_EOR } else { 0 };
+        let mut io = SendIo {
+            iov: UserIovec::from_kernel(chunk),
+            to: None,
+            named: false,
+            rights: Vec::new(),
+            creds: None,
+            flags,
+            nonblock: out_file.is_nonblock(),
+        };
+        return sock.send(&mut io);
+    }
+    if let Some(tty) = out_file.tty() {
+        return tty.write_bytes(chunk, out_file.is_nonblock()).map(|w| w as usize);
+    }
+    if out_file.inode().is_tty() {
+        crate::linux::process::write_console(super::fd::current_io(), chunk);
+        return Ok(chunk.len());
+    }
+    let _out_pos = out_file.lock_pos();
+    let pos = *out_file.offset.lock();
+    if pos >= i64::MAX as u64 {
+        return Err(errno::EFBIG);
+    }
+    let cap = chunk.len().min((i64::MAX as u64 - pos) as usize);
+    write_chunk(out_file, &chunk[..cap]).map(|(_, w)| w).map_err(vfs)
+}
+
+/// `sendfile(out_fd, in_fd, offset, count)` (40), matching Linux v6.12
+/// `fs/read_write.c:1439-1455` (`SYSCALL_DEFINE4(sendfile64)`) and
+/// `fs/read_write.c:1303-1416` (`do_sendfile`).
+pub(super) fn sys_sendfile(out_fd: Fd, in_fd: Fd, offset: UserPtr, count: u64) -> u64 {
+    finish(sendfile(out_fd, in_fd, offset, count))
+}
+
+fn sendfile(out_fd: Fd, in_fd: Fd, offset: UserPtr, count: u64) -> Result<u64, u32> {
+    let mut ppos = start_pos(offset)?;
+    let res = do_sendfile(out_fd, in_fd, ppos.as_mut(), count);
+    if let Some(pos) = ppos {
+        // Linux v6.12 `fs/read_write.c:1450`: write `pos` back unconditionally.
+        store_pos(None, offset, pos)?;
+    }
+    res
+}
+
+fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) -> Result<u64, u32> {
+    // Linux v6.12 `fs/read_write.c:1309-1314`: look up `in_fd` and check read access.
+    let in_file = in_fd.file()?;
+    in_file.require_readable().map_err(vfs)?;
+
+    // Linux v6.12 `fs/read_write.c:1318-1326`: an explicit offset on a non-seekable
+    // descriptor (no `FMODE_PREAD`: pipe, socket, tty, anonymous inode) is `-ESPIPE`.
+    let in_non_positional = in_file.inode().is_tty()
+        || matches!(in_file.inode().inode_type(), InodeType::Fifo | InodeType::Socket | InodeType::Anon);
+    if ppos.is_some() && in_non_positional {
+        return Err(errno::ESPIPE);
+    }
+
+    // Linux v6.12 `fs/read_write.c:1329` -> `rw_verify_area` (`fs/read_write.c:383-397`):
+    // `count > i64::MAX`, negative `pos`, or `pos + count > i64::MAX` returns `-EINVAL`
+    // (not clamped). When `pos == i64::MAX` and `count == 0`, `pos + 0 <= max` passes
+    // and returns 0 (`fs/read_write.c:1357`).
+    let check_pos = match ppos {
+        Some(ref pos) => **pos,
+        None => {
+            let _in_pos = in_file.lock_pos();
+            *in_file.offset.lock() as i64
+        }
+    };
+    if count > i64::MAX as u64
+        || check_pos < 0
+        || (check_pos as u64).checked_add(count).is_none_or(|end| end > i64::MAX as u64)
+    {
+        return Err(errno::EINVAL);
+    }
+    // Linux v6.12 `fs/read_write.c:1333`: cap at `MAX_RW_COUNT` after `rw_verify_area`.
+    let limit = count.min(MAX_RW_COUNT as u64) as usize;
+
+    // Linux v6.12 `fs/read_write.c:1336-1341`: look up `out_fd` and check write access.
+    let out_file = out_fd.file()?;
+    out_file.require_writable().map_err(vfs)?;
+
+    // Linux v6.12 `fs/read_write.c:1342`: `in_fd` must be a regular file (`splice_read`).
+    if in_non_positional || in_file.inode().inode_type() != InodeType::File {
+        return Err(errno::EINVAL);
+    }
+    // Linux v6.12 `fs/splice.c:1204` (`direct_splice_actor`): `O_APPEND` is `-EINVAL`
+    // on non-pipe `out_fd` only; pipes take `splice_file_to_pipe` which allows `O_APPEND`.
+    if out_file.pipe().is_none() && out_file.status_flags() & OpenFlags::O_APPEND != 0 {
+        return Err(errno::EINVAL);
+    }
+    if out_file.anon().is_some() || out_file.inode().inode_type() == InodeType::Dir {
+        return Err(errno::EINVAL);
+    }
+    if limit == 0 {
+        return Ok(0);
+    }
+
+    let same_desc = in_file.id() == out_file.id();
+    let mut kbuf = [0u8; FILE_CHUNK];
+    let mut total = 0usize;
+
+    while total < limit {
+        let want = (limit - total).min(FILE_CHUNK);
+        // Read phase: hold only `in_file`'s locks, never `out_file`'s.
+        let n = {
+            let _in_pos = ppos.is_none().then(|| in_file.lock_pos());
+            let rpos = match ppos {
+                Some(ref pos) => **pos as u64,
+                None => *in_file.offset.lock(),
+            };
+            let cap = want.min((i64::MAX as u64).saturating_sub(rpos) as usize);
+            if cap == 0 {
+                0
+            } else {
+                match in_file.inode().read_at(rpos, &mut kbuf[..cap]).and_then(|n| checked_len(n, cap)) {
+                    Ok(n) => n,
+                    Err(e) => return partial(total, vfs(e)),
+                }
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        // Write phase: hold only `out_file`'s locks, never `in_file`'s.
+        let w = match write_sendfile_chunk(&out_file, &kbuf[..n], total == 0) {
+            Ok(w) => w,
+            Err(e) => return partial(total, e),
+        };
+        if w > 0 {
+            if let Some(ref mut pos) = ppos {
+                **pos += w as i64;
+            } else if !same_desc {
+                let _in_pos = in_file.lock_pos();
+                let mut off = in_file.offset.lock();
+                *off = off.saturating_add(w as u64);
+            }
+            total += w;
+        }
+        if w < n || n < want {
+            break;
+        }
+    }
+
+    Ok(total as u64)
+}
+
+/// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)` (326),
+/// matching Linux v6.12 `fs/read_write.c:1600-1657` (`ksys_copy_file_range`),
+/// `fs/read_write.c:1810-1834` (`generic_file_rw_checks`), and
+/// `fs/read_write.c:1495-1577` (`generic_copy_file_checks`).
 pub(super) fn sys_copy_file_range(
-    _fd_in: Fd,
-    _off_in: UserPtr,
-    _fd_out: Fd,
-    _off_out: UserPtr,
-    _len: u64,
-    _flags: u32,
+    fd_in: Fd,
+    off_in: UserPtr,
+    fd_out: Fd,
+    off_out: UserPtr,
+    len: u64,
+    flags: u32,
 ) -> u64 {
-    not_implemented(general::__NR_copy_file_range)
+    finish(copy_file_range(fd_in, off_in, fd_out, off_out, len, flags))
+}
+
+fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, flags: u32) -> Result<u64, u32> {
+    // 1. Linux v6.12 `ksys_copy_file_range` (`fs/read_write.c:1600-1635`):
+    //    bad fds (`-EBADF`), then offset copy-in (`-EFAULT`), then `flags` (`-EINVAL`).
+    let in_file = fd_in.file()?;
+    in_file.require_non_path().map_err(vfs)?;
+    let out_file = fd_out.file()?;
+    out_file.require_non_path().map_err(vfs)?;
+
+    let user_pos_in = start_pos(off_in)?;
+    let user_pos_out = start_pos(off_out)?;
+    if flags != 0 {
+        return Err(errno::EINVAL);
+    }
+
+    // 2. Linux v6.12 `generic_file_rw_checks` (`fs/read_write.c:1810-1834`):
+    //    directories (`-EISDIR`), then non-regular (`-EINVAL`), then access mode
+    //    and `O_APPEND` on `out` (`-EBADF`, `fs/read_write.c:1827`).
+    let in_ty = in_file.inode().inode_type();
+    let out_ty = out_file.inode().inode_type();
+    if in_ty == InodeType::Dir || out_ty == InodeType::Dir {
+        return Err(errno::EISDIR);
+    }
+    if in_ty != InodeType::File || out_ty != InodeType::File || in_file.inode().is_tty() || out_file.inode().is_tty() {
+        return Err(errno::EINVAL);
+    }
+    in_file.require_readable().map_err(vfs)?;
+    out_file.require_writable().map_err(vfs)?;
+    if out_file.status_flags() & OpenFlags::O_APPEND != 0 {
+        return Err(errno::EBADF);
+    }
+
+    // 3. Linux v6.12 `generic_copy_file_checks` (`fs/read_write.c:1495-1577`):
+    //    unsigned `pos + len` wrap (`-EOVERFLOW`, so negative offset with `len > 0`
+    //    is `-EOVERFLOW`), then `rw_verify_area` negative offset (`-EINVAL`, hit
+    //    when `len == 0`), EOF shortening, `EFBIG` / `i64::MAX` cap, and same-inode
+    //    overlap (`fs/read_write.c:1561`) — all before the cross-superblock `-EXDEV`.
+    let raw_in = match user_pos_in {
+        Some(p) => p,
+        None => {
+            let _g = in_file.lock_pos();
+            *in_file.offset.lock() as i64
+        }
+    };
+    let raw_out = match user_pos_out {
+        Some(p) => p,
+        None => {
+            let _g = out_file.lock_pos();
+            *out_file.offset.lock() as i64
+        }
+    };
+    if (raw_in as u64).checked_add(len).is_none() || (raw_out as u64).checked_add(len).is_none() {
+        return Err(errno::EOVERFLOW);
+    }
+    if raw_in < 0 || raw_out < 0 {
+        return Err(errno::EINVAL);
+    }
+    let pos_in = raw_in as u64;
+    let pos_out = raw_out as u64;
+
+    let size_in = in_file.inode().stat().map_err(vfs)?.size;
+    let mut count = if pos_in >= size_in { 0 } else { len.min(size_in - pos_in) };
+    if count > 0 && pos_out >= i64::MAX as u64 {
+        return Err(errno::EFBIG);
+    }
+    count = count.min(i64::MAX as u64 - pos_out).min(MAX_RW_COUNT as u64);
+
+    // Linux v6.12 `fs/read_write.c:1561`: reject overlapping ranges on the same
+    // inode (checked after shortening `count` to EOF).
+    let same_inode =
+        in_file.inode().dev_id() == out_file.inode().dev_id() && in_file.inode().ino() == out_file.inode().ino();
+    if same_inode && count > 0 && pos_out + count > pos_in && pos_out < pos_in + count {
+        return Err(errno::EINVAL);
+    }
+
+    // 4. Cross-superblock copy without a filesystem-specific cross-device handler -> `-EXDEV`.
+    if in_file.inode().dev_id() != out_file.inode().dev_id() {
+        return Err(errno::EXDEV);
+    }
+    if count == 0 {
+        return Ok(0);
+    }
+
+    let limit = count as usize;
+    let mut kbuf = [0u8; FILE_CHUNK];
+    let mut total = 0usize;
+    while total < limit {
+        let want = (limit - total).min(FILE_CHUNK);
+        let n = match in_file
+            .inode()
+            .read_at(pos_in + total as u64, &mut kbuf[..want])
+            .and_then(|n| checked_len(n, want))
+        {
+            Ok(n) => n,
+            Err(e) => {
+                if total == 0 {
+                    return Err(vfs(e));
+                }
+                break;
+            }
+        };
+        if n == 0 {
+            break;
+        }
+        let w = match out_file.inode().write_at(pos_out + total as u64, &kbuf[..n]).and_then(|w| checked_len(w, n)) {
+            Ok(w) => w,
+            Err(e) => {
+                if total == 0 {
+                    return Err(vfs(e));
+                }
+                break;
+            }
+        };
+        total += w;
+        if w < n || n < want {
+            break;
+        }
+    }
+
+    // Linux v6.12 `ksys_copy_file_range` (`fs/read_write.c:1645-1657`): update both
+    // sides when `total > 0`, even if writing `off_in` back faults (`-EFAULT`).
+    if total > 0 {
+        let r_in = store_pos(Some(&in_file), off_in, (pos_in + total as u64) as i64);
+        let r_out = store_pos(Some(&out_file), off_out, (pos_out + total as u64) as i64);
+        r_in?;
+        r_out?;
+    }
+
+    Ok(total as u64)
 }
 
 #[cfg(feature = "ktest")]
@@ -219,6 +545,22 @@ fn ktest_user_bytes(addr: u64, len: usize) -> Result<alloc::vec::Vec<u8>, &'stat
     let mut out = alloc::vec![0u8; len];
     copy_from_user(&mut out, addr).map_err(|_| "copy out of user memory")?;
     Ok(out)
+}
+
+/// Read one `i64` offset from user memory (ktests).
+#[cfg(feature = "ktest")]
+fn ktest_user_i64(addr: u64) -> Result<i64, &'static str> {
+    let raw = ktest_user_bytes(addr, 8)?;
+    Ok(i64::from_ne_bytes(raw.try_into().unwrap()))
+}
+
+/// Read a pair of `i32` file descriptors written by `pipe2` or `socketpair` (ktests).
+#[cfg(feature = "ktest")]
+fn ktest_fd_pair(addr: u64) -> Result<(Fd, Fd), &'static str> {
+    let raw = ktest_user_bytes(addr, 8)?;
+    let a = i32::from_ne_bytes(raw[0..4].try_into().unwrap());
+    let b = i32::from_ne_bytes(raw[4..8].try_into().unwrap());
+    Ok((at::reg(u64::from(a as u32)), at::reg(u64::from(b as u32))))
 }
 
 /// A recognisable `len`-byte pattern, never zero (so a hole can't pass for it).
@@ -676,5 +1018,414 @@ crate::ktest!(
         kassert_eq!(checked_len(4097, 4096), Err(lumen_vfs::VfsError::Io));
         kassert_eq!(checked_len(1, 0), Err(lumen_vfs::VfsError::Io));
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn io_sendfile_pipes_unix_files_and_errnos() {
+        use super::{epoll, fd, lock, pipe, socket};
+        use crate::linux::net;
+        use crate::linux::process::{KernelSigaction, set_current_action};
+        use crate::linux::signal::{ERESTARTSYS, raise_for_test};
+        use crate::vfs::page_cache::ktest_files::TmpfsVolume;
+        use crate::{kassert, kassert_eq, sched};
+        use lumen_signal::Signal;
+
+        const LEN: usize = 6000;
+        const PIPE_CAP: usize = 65536;
+        const BIG_LEN: usize = PIPE_CAP + 4464; // 70_000 bytes (> 64 KiB)
+        process::in_test_process(|_| {
+            // Ignore SIGPIPE so EPIPE checks don't kill the test process.
+            set_current_action(Signal::PIPE, KernelSigaction { handler: 1, ..KernelSigaction::default() });
+            let base = process::KTEST_USER_VA + 2048;
+            let off_va = base;
+            let pair_va = base + 16;
+            let buf_va = base + 4096;
+            const SRC: &[u8] = b"/tmp/io-ktest-sf-src";
+            const BIG_SRC: &[u8] = b"/tmp/io-ktest-sf-big";
+            const DST: &[u8] = b"/tmp/io-ktest-sf-dst";
+            let pattern = ktest_pattern(LEN, 17);
+
+            let src_rw = ktest_open(0, SRC, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            copy_to_user(buf_va, &pattern).map_err(|_| "write src")?;
+            kassert_eq!(sys_pwrite64(src_rw, at::reg(buf_va), LEN as u64, 0), LEN as u64);
+            let src = ktest_open(0, SRC, OpenFlags::O_RDONLY)?;
+
+            // 1. File -> pipe with offset == NULL (moves in_fd offset) and offset != NULL.
+            kassert_eq!(pipe::sys_pipe2(at::reg(pair_va), OpenFlags::from_bits(OpenFlags::O_NONBLOCK)), 0);
+            let (p_rd, p_wr) = ktest_fd_pair(pair_va)?;
+            kassert_eq!(sys_sendfile(p_wr, src, at::reg(0), LEN as u64), LEN as u64);
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_CUR), LEN as u64);
+            kassert_eq!(fd::sys_read(p_rd, at::reg(buf_va), LEN as u64), LEN as u64);
+            kassert!(ktest_user_bytes(buf_va, LEN)? == pattern);
+            // At EOF: returns 0.
+            kassert_eq!(sys_sendfile(p_wr, src, at::reg(0), 100), 0);
+
+            // Explicit offset: leaves in_fd offset at LEN, updates *offset.
+            copy_to_user(off_va, &1000i64.to_ne_bytes()).map_err(|_| "write off")?;
+            kassert_eq!(sys_sendfile(p_wr, src, at::reg(off_va), 2500), 2500);
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_CUR), LEN as u64);
+            kassert_eq!(ktest_user_i64(off_va)?, 3500);
+            kassert_eq!(fd::sys_read(p_rd, at::reg(buf_va), 2500), 2500);
+            kassert!(ktest_user_bytes(buf_va, 2500)? == pattern[1000..3500]);
+
+            // Non-blocking full pipe: fill to 64 KiB, then next sendfile gives -EAGAIN and leaves offset alone.
+            let big = ktest_pattern(4096, 29);
+            copy_to_user(buf_va, &big).map_err(|_| "write big")?;
+            for _ in 0..16 {
+                kassert_eq!(sys_write(p_wr, at::reg(buf_va), 4096), 4096);
+            }
+            copy_to_user(off_va, &123i64.to_ne_bytes()).map_err(|_| "write off2")?;
+            kassert_eq!(sys_sendfile(p_wr, src, at::reg(off_va), 500), neg_errno(errno::EAGAIN));
+            kassert_eq!(ktest_user_i64(off_va)?, 123);
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_SET), 0);
+            kassert_eq!(sys_sendfile(p_wr, src, at::reg(0), 500), neg_errno(errno::EAGAIN));
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_CUR), 0);
+            // Drain 4096 bytes: non-blocking sendfile of 6000 returns partial 4096 and advances *offset.
+            kassert_eq!(fd::sys_read(p_rd, at::reg(buf_va), 4096), 4096);
+            copy_to_user(off_va, &100i64.to_ne_bytes()).map_err(|_| "write off partial")?;
+            kassert_eq!(sys_sendfile(p_wr, src, at::reg(off_va), LEN as u64), 4096);
+            kassert_eq!(ktest_user_i64(off_va)?, 4196);
+            kassert_eq!(sys_sendfile(p_wr, src, at::reg(off_va), 1000), neg_errno(errno::EAGAIN));
+            kassert_eq!(ktest_user_i64(off_va)?, 4196);
+            kassert_eq!(sys_close(p_rd), 0);
+            kassert_eq!(sys_sendfile(p_wr, src, at::reg(0), 10), neg_errno(errno::EPIPE));
+            kassert_eq!(sys_close(p_wr), 0);
+
+            // Blocking pipe with NO reader: sending > 64 KiB fills exact pipe capacity
+            // (65536) and returns without hanging (Linux `splice_file_to_pipe`).
+            let big_pat = ktest_pattern(BIG_LEN, 53);
+            let big_rw = ktest_open(3, BIG_SRC, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            let mut pos = 0usize;
+            while pos < BIG_LEN {
+                let n = (BIG_LEN - pos).min(4096);
+                copy_to_user(buf_va, &big_pat[pos..pos + n]).map_err(|_| "write big_src")?;
+                kassert_eq!(sys_pwrite64(big_rw, at::reg(buf_va), n as u64, pos as u64), n as u64);
+                pos += n;
+            }
+            let big_src = ktest_open(3, BIG_SRC, OpenFlags::O_RDONLY)?;
+            kassert_eq!(pipe::sys_pipe2(at::reg(pair_va), OpenFlags::from_bits(0)), 0);
+            let (b_rd, b_wr) = ktest_fd_pair(pair_va)?;
+            kassert_eq!(sys_sendfile(b_wr, big_src, at::reg(0), BIG_LEN as u64), PIPE_CAP as u64);
+            kassert_eq!(sys_lseek(big_src, 0, general::SEEK_CUR), PIPE_CAP as u64);
+            let mut read_pos = 0usize;
+            while read_pos < PIPE_CAP {
+                let n = (PIPE_CAP - read_pos).min(4096);
+                kassert_eq!(fd::sys_read(b_rd, at::reg(buf_va), n as u64), n as u64);
+                kassert!(ktest_user_bytes(buf_va, n)? == big_pat[read_pos..read_pos + n]);
+                read_pos += n;
+            }
+            // `O_APPEND` on a pipe `out_fd` is allowed (Linux `fs/splice.c:1204` is non-pipe only).
+            kassert_eq!(lock::sys_fcntl(b_wr, general::F_SETFL, u64::from(OpenFlags::O_APPEND)), 0);
+            copy_to_user(off_va, &0i64.to_ne_bytes()).map_err(|_| "pipe append off")?;
+            kassert_eq!(sys_sendfile(b_wr, src, at::reg(off_va), 256), 256);
+            kassert_eq!(ktest_user_i64(off_va)?, 256);
+            kassert_eq!(fd::sys_read(b_rd, at::reg(buf_va), 256), 256);
+            kassert!(ktest_user_bytes(buf_va, 256)? == pattern[..256]);
+            kassert_eq!(lock::sys_fcntl(b_wr, general::F_SETFL, 0), 0);
+
+            // Interrupted blocking sendfile on full pipe: 0 bytes moved -> -ERESTARTSYS, *offset unchanged.
+            let me = sched::current().ok_or("current thread")?;
+            set_current_action(Signal::USR1, KernelSigaction { handler: 0x40_1000, ..KernelSigaction::default() });
+            copy_to_user(buf_va, &big).map_err(|_| "fill blk")?;
+            for _ in 0..16 {
+                kassert_eq!(sys_write(b_wr, at::reg(buf_va), 4096), 4096);
+            }
+            copy_to_user(off_va, &50i64.to_ne_bytes()).map_err(|_| "blk off")?;
+            raise_for_test(&me, Signal::USR1);
+            kassert_eq!(sys_sendfile(b_wr, src, at::reg(off_va), LEN as u64), neg_errno(ERESTARTSYS));
+            kassert_eq!(ktest_user_i64(off_va)?, 50);
+            kassert_eq!(fd::sys_read(b_rd, at::reg(buf_va), 4096), 4096);
+            kassert_eq!(sys_sendfile(b_wr, src, at::reg(off_va), LEN as u64), 4096);
+            kassert_eq!(ktest_user_i64(off_va)?, 4146);
+            kassert_eq!(sys_close(b_rd), 0);
+            kassert_eq!(sys_close(b_wr), 0);
+            kassert_eq!(sys_close(big_src), 0);
+            kassert_eq!(sys_close(big_rw), 0);
+
+            // 2. File -> AF_UNIX stream socketpair (with and without offset; peer close -> EPIPE).
+            let sock_ty = (net::SOCK_STREAM | general::O_NONBLOCK) as i32;
+            kassert_eq!(socket::sys_socketpair(net::AF_UNIX as i32, sock_ty, 0, at::reg(pair_va)), 0);
+            let (sv0, sv1) = ktest_fd_pair(pair_va)?;
+            kassert_eq!(sys_sendfile(sv0, src, at::reg(0), LEN as u64), LEN as u64);
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_CUR), LEN as u64);
+            kassert_eq!(fd::sys_read(sv1, at::reg(buf_va), LEN as u64), LEN as u64);
+            kassert!(ktest_user_bytes(buf_va, LEN)? == pattern);
+            copy_to_user(off_va, &500i64.to_ne_bytes()).map_err(|_| "write off3")?;
+            kassert_eq!(sys_sendfile(sv0, src, at::reg(off_va), 4500), 4500);
+            kassert_eq!(ktest_user_i64(off_va)?, 5000);
+            kassert_eq!(fd::sys_read(sv1, at::reg(buf_va), 4500), 4500);
+            kassert!(ktest_user_bytes(buf_va, 4500)? == pattern[500..5000]);
+            // Fill unix stream buffer, drain 3000 bytes: non-blocking sendfile returns partial + updates *offset, then -EAGAIN.
+            copy_to_user(buf_va, &big).map_err(|_| "fill unix")?;
+            loop {
+                let r = sys_write(sv0, at::reg(buf_va), 4096);
+                if r == neg_errno(errno::EAGAIN) {
+                    break;
+                }
+                kassert!(r > 0 && r <= 4096);
+            }
+            kassert_eq!(fd::sys_read(sv1, at::reg(buf_va), 3000), 3000);
+            copy_to_user(off_va, &200i64.to_ne_bytes()).map_err(|_| "unix part off")?;
+            let moved = sys_sendfile(sv0, src, at::reg(off_va), LEN as u64);
+            kassert!(moved > 0 && moved < LEN as u64);
+            let got_off = ktest_user_i64(off_va)?;
+            kassert_eq!(got_off, 200 + moved as i64);
+            kassert_eq!(sys_sendfile(sv0, src, at::reg(off_va), 1000), neg_errno(errno::EAGAIN));
+            kassert_eq!(ktest_user_i64(off_va)?, got_off);
+            // Switch sv0 to blocking, drain 4096 bytes with USR1 pending: chunk 0 writes 4096,
+            // chunk 1 blocks (non-pipe `do_splice_direct`) and returns partial 4096 on ERESTARTSYS.
+            kassert_eq!(lock::sys_fcntl(sv0, general::F_SETFL, 0), 0);
+            kassert_eq!(fd::sys_read(sv1, at::reg(buf_va), 4096), 4096);
+            copy_to_user(off_va, &0i64.to_ne_bytes()).map_err(|_| "unix blk off")?;
+            raise_for_test(&me, Signal::USR1);
+            kassert_eq!(sys_sendfile(sv0, src, at::reg(off_va), LEN as u64), 4096);
+            kassert_eq!(ktest_user_i64(off_va)?, 4096);
+            set_current_action(Signal::USR1, KernelSigaction { handler: 0, ..KernelSigaction::default() });
+            kassert_eq!(sys_close(sv1), 0);
+            kassert_eq!(sys_sendfile(sv0, src, at::reg(off_va), 10), neg_errno(errno::EPIPE));
+
+            // 3. File -> regular file, same-descriptor, and partial ENOSPC in one call.
+            let dst = ktest_open(1, DST, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_SET), 0);
+            kassert_eq!(sys_sendfile(dst, src, at::reg(0), LEN as u64), LEN as u64);
+            kassert_eq!(sys_lseek(dst, 0, general::SEEK_CUR), LEN as u64);
+            kassert_eq!(sys_pread64(dst, at::reg(buf_va), LEN as u64, 0), LEN as u64);
+            kassert!(ktest_user_bytes(buf_va, LEN)? == pattern);
+            kassert_eq!(sys_lseek(src_rw, 0, general::SEEK_SET), 0);
+            kassert_eq!(sys_sendfile(src_rw, src_rw, at::reg(0), 100), 100);
+            kassert_eq!(sys_lseek(src_rw, 0, general::SEEK_CUR), 100);
+
+            // Real partial sendfile hitting ENOSPC midway in one call: 1 free page -> returns 4096,
+            // advances *offset to 4096; next call returns -ENOSPC leaving *offset untouched.
+            let tiny_sf = TmpfsVolume::new(201, 4096);
+            let sf_dst = tiny_sf.root.create(b"out", 0o644).map_err(|_| "create sf_dst")?;
+            let sf_out = ktest_install(&sf_dst, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
+            copy_to_user(off_va, &0i64.to_ne_bytes()).map_err(|_| "sf enospc off")?;
+            kassert_eq!(sys_sendfile(sf_out, src, at::reg(off_va), LEN as u64), 4096);
+            kassert_eq!(ktest_user_i64(off_va)?, 4096);
+            kassert_eq!(sys_sendfile(sf_out, src, at::reg(off_va), LEN as u64), neg_errno(errno::ENOSPC));
+            kassert_eq!(ktest_user_i64(off_va)?, 4096);
+            kassert_eq!(sys_close(sf_out), 0);
+
+            // 4. Error cases (including Linux `rw_verify_area` and `FMODE_PREAD` `-ESPIPE` edges).
+            let app = ktest_open(1, DST, OpenFlags::O_WRONLY | OpenFlags::O_APPEND)?;
+            let dir = ktest_open(2, b"/tmp", OpenFlags::O_RDONLY)?;
+            let opath = ktest_open(0, SRC, OpenFlags::O_PATH)?;
+            let ep = at::reg(epoll::sys_epoll_create1(0));
+            kassert_eq!(pipe::sys_pipe2(at::reg(pair_va), OpenFlags::from_bits(0)), 0);
+            let (ep_rd, ep_wr) = ktest_fd_pair(pair_va)?;
+            kassert_eq!(sys_sendfile(dst, at::reg(99), at::reg(0), 10), neg_errno(errno::EBADF));
+            kassert_eq!(sys_sendfile(at::reg(99), src, at::reg(0), 10), neg_errno(errno::EBADF));
+            kassert_eq!(sys_sendfile(dst, opath, at::reg(0), 10), neg_errno(errno::EBADF));
+            kassert_eq!(sys_sendfile(opath, src, at::reg(0), 10), neg_errno(errno::EBADF));
+            kassert_eq!(sys_sendfile(src, src, at::reg(0), 10), neg_errno(errno::EBADF));
+            kassert_eq!(sys_sendfile(dst, app, at::reg(0), 10), neg_errno(errno::EBADF));
+            kassert_eq!(sys_sendfile(app, src, at::reg(0), 10), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_sendfile(dst, dir, at::reg(0), 10), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_sendfile(dst, sv0, at::reg(0), 10), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_sendfile(dst, ep_rd, at::reg(0), 10), neg_errno(errno::EINVAL));
+            copy_to_user(off_va, &0i64.to_ne_bytes()).map_err(|_| "espipe off")?;
+            kassert_eq!(sys_sendfile(dst, ep_rd, at::reg(off_va), 10), neg_errno(errno::ESPIPE));
+            kassert_eq!(sys_sendfile(ep, src, at::reg(0), 10), neg_errno(errno::EINVAL));
+            copy_to_user(off_va, &(-1i64).to_ne_bytes()).map_err(|_| "neg off")?;
+            kassert_eq!(sys_sendfile(dst, src, at::reg(off_va), 10), neg_errno(errno::EINVAL));
+            // `rw_verify_area`: `count > i64::MAX`, `*offset + count > i64::MAX`, and `*offset == i64::MAX`.
+            kassert_eq!(sys_sendfile(dst, src, at::reg(0), (i64::MAX as u64) + 1), neg_errno(errno::EINVAL));
+            copy_to_user(off_va, &100i64.to_ne_bytes()).map_err(|_| "ovf off")?;
+            kassert_eq!(sys_sendfile(dst, src, at::reg(off_va), i64::MAX as u64), neg_errno(errno::EINVAL));
+            copy_to_user(off_va, &i64::MAX.to_ne_bytes()).map_err(|_| "max off")?;
+            kassert_eq!(sys_sendfile(dst, src, at::reg(off_va), 1), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_sendfile(dst, src, at::reg(off_va), 0), 0);
+            kassert_eq!(sys_sendfile(dst, src, at::reg(1), 10), neg_errno(errno::EFAULT));
+            kassert_eq!(sys_sendfile(dst, src, at::reg(0), 0), 0);
+
+            for f in [sv0, src, src_rw, dst, app, dir, opath, ep, ep_rd, ep_wr] {
+                kassert_eq!(sys_close(f), 0);
+            }
+            kassert!(ktest_unlink(SRC).is_ok());
+            kassert!(ktest_unlink(BIG_SRC).is_ok());
+            kassert!(ktest_unlink(DST).is_ok());
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn io_copy_file_range_same_cross_and_errnos() {
+        use super::{mem, pipe};
+        use crate::vfs::page_cache::ktest_files::TmpfsVolume;
+        use crate::{kassert, kassert_eq};
+
+        const LEN: usize = 5500;
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA + 2048;
+            let off_in_va = base;
+            let off_out_va = base + 8;
+            let pair_va = base + 16;
+            let buf_va = base + 4096;
+            const SRC: &[u8] = b"/tmp/io-ktest-cfr-src";
+            const DST: &[u8] = b"/tmp/io-ktest-cfr-dst";
+            const SHM: &[u8] = b"/dev/shm/io-ktest-cfr-shm";
+            let pattern = ktest_pattern(LEN, 41);
+
+            let src = ktest_open(0, SRC, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            let dst = ktest_open(1, DST, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            let shm = ktest_open(2, SHM, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            copy_to_user(buf_va, &pattern).map_err(|_| "write pattern")?;
+            kassert_eq!(sys_pwrite64(src, at::reg(buf_va), LEN as u64, 0), LEN as u64);
+
+            // 1. Cross-file with NULL offsets (advances both file offsets).
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), dst, at::reg(0), LEN as u64, 0), LEN as u64);
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_CUR), LEN as u64);
+            kassert_eq!(sys_lseek(dst, 0, general::SEEK_CUR), LEN as u64);
+            kassert_eq!(sys_pread64(dst, at::reg(buf_va), LEN as u64, 0), LEN as u64);
+            kassert!(ktest_user_bytes(buf_va, LEN)? == pattern);
+
+            // 2. Explicit offsets leave file offsets alone and update user pointers.
+            copy_to_user(off_in_va, &500i64.to_ne_bytes()).map_err(|_| "off_in")?;
+            copy_to_user(off_out_va, &100i64.to_ne_bytes()).map_err(|_| "off_out")?;
+            kassert_eq!(sys_copy_file_range(src, at::reg(off_in_va), dst, at::reg(off_out_va), 4500, 0), 4500);
+            kassert_eq!(ktest_user_i64(off_in_va)?, 5000);
+            kassert_eq!(ktest_user_i64(off_out_va)?, 4600);
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_CUR), LEN as u64);
+            kassert_eq!(sys_lseek(dst, 0, general::SEEK_CUR), LEN as u64);
+            kassert_eq!(sys_pread64(dst, at::reg(buf_va), 4500, 100), 4500);
+            kassert!(ktest_user_bytes(buf_va, 4500)? == pattern[500..5000]);
+
+            // Write-back finishes both sides even when `off_in` faults on write-back (`ksys_copy_file_range`).
+            let ro_page = mem::sys_mmap(
+                0,
+                4096,
+                u64::from(general::PROT_READ | general::PROT_WRITE),
+                u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS),
+                u64::MAX,
+                0,
+            );
+            kassert!(ro_page < (1u64 << 47));
+            copy_to_user(ro_page, &0i64.to_ne_bytes()).map_err(|_| "ro off_in")?;
+            kassert_eq!(mem::sys_mprotect(ro_page, 4096, u64::from(general::PROT_READ)), 0);
+            copy_to_user(off_out_va, &10i64.to_ne_bytes()).map_err(|_| "wb off_out")?;
+            kassert_eq!(
+                sys_copy_file_range(src, at::reg(ro_page), dst, at::reg(off_out_va), 100, 0),
+                neg_errno(errno::EFAULT)
+            );
+            kassert_eq!(ktest_user_i64(off_out_va)?, 110);
+            kassert_eq!(sys_lseek(dst, 20, general::SEEK_SET), 20);
+            kassert_eq!(sys_copy_file_range(src, at::reg(ro_page), dst, at::reg(0), 100, 0), neg_errno(errno::EFAULT));
+            kassert_eq!(sys_lseek(dst, 0, general::SEEK_CUR), 120);
+            kassert_eq!(mem::sys_munmap(ro_page, 4096), 0);
+
+            // 3. Same-file non-overlapping (forward, boundary past EOF, backward) and overlapping -> EINVAL.
+            // Boundary-touching with len > size_in: shortened to LEN, [0, LEN) -> [LEN, 2*LEN) does NOT overlap.
+            copy_to_user(off_in_va, &0i64.to_ne_bytes()).map_err(|_| "same in")?;
+            copy_to_user(off_out_va, &(LEN as i64).to_ne_bytes()).map_err(|_| "same out")?;
+            kassert_eq!(
+                sys_copy_file_range(src, at::reg(off_in_va), src, at::reg(off_out_va), (LEN * 3) as u64, 0),
+                LEN as u64
+            );
+            kassert_eq!(sys_pread64(src, at::reg(buf_va), LEN as u64, LEN as u64), LEN as u64);
+            kassert!(ktest_user_bytes(buf_va, LEN)? == pattern);
+            // Backward non-overlapping: [LEN, 2*LEN) -> [0, LEN).
+            copy_to_user(off_in_va, &(LEN as i64).to_ne_bytes()).map_err(|_| "back in")?;
+            copy_to_user(off_out_va, &0i64.to_ne_bytes()).map_err(|_| "back out")?;
+            kassert_eq!(
+                sys_copy_file_range(src, at::reg(off_in_va), src, at::reg(off_out_va), LEN as u64, 0),
+                LEN as u64
+            );
+            // Overlapping ranges on same inode -> EINVAL.
+            copy_to_user(off_in_va, &0i64.to_ne_bytes()).map_err(|_| "ov in")?;
+            copy_to_user(off_out_va, &100i64.to_ne_bytes()).map_err(|_| "ov out")?;
+            kassert_eq!(
+                sys_copy_file_range(src, at::reg(off_in_va), src, at::reg(off_out_va), 200, 0),
+                neg_errno(errno::EINVAL)
+            );
+            kassert_eq!(
+                sys_copy_file_range(src, at::reg(off_out_va), src, at::reg(off_in_va), 200, 0),
+                neg_errno(errno::EINVAL)
+            );
+            // Same fd, both NULL offsets at 0 -> overlaps -> EINVAL.
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_SET), 0);
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), src, at::reg(0), 10, 0), neg_errno(errno::EINVAL));
+
+            // 4. Cross-superblock (/tmp vs /dev/shm) -> EXDEV.
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), shm, at::reg(0), 100, 0), neg_errno(errno::EXDEV));
+            kassert_eq!(sys_copy_file_range(shm, at::reg(0), src, at::reg(0), 0, 0), neg_errno(errno::EXDEV));
+
+            // 5. Real partial transfer on a quota-limited tmpfs in ONE call: 3 pages total,
+            // 2 used by t_src (8192 bytes), 1 free (4096 bytes) -> len=8192 returns 4096 and
+            // moves both offsets by 4096; next call returns -ENOSPC leaving offsets untouched.
+            let tiny = TmpfsVolume::new(199, 3 * 4096);
+            let t_src = tiny.root.create(b"a", 0o644).map_err(|_| "create a")?;
+            let t_dst = tiny.root.create(b"b", 0o644).map_err(|_| "create b")?;
+            let two_pages = ktest_pattern(8192, 7);
+            kassert_eq!(t_src.write_at(0, &two_pages), Ok(8192));
+            let t_in = ktest_install(&t_src, KTEST_VOLUME_FILE, OpenFlags::O_RDONLY)?;
+            let t_out = ktest_install(&t_dst, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
+            copy_to_user(off_in_va, &0i64.to_ne_bytes()).map_err(|_| "tiny in")?;
+            copy_to_user(off_out_va, &0i64.to_ne_bytes()).map_err(|_| "tiny out")?;
+            kassert_eq!(sys_copy_file_range(t_in, at::reg(off_in_va), t_out, at::reg(off_out_va), 8192, 0), 4096);
+            kassert_eq!(ktest_user_i64(off_in_va)?, 4096);
+            kassert_eq!(ktest_user_i64(off_out_va)?, 4096);
+            kassert_eq!(
+                sys_copy_file_range(t_in, at::reg(off_in_va), t_out, at::reg(off_out_va), 4096, 0),
+                neg_errno(errno::ENOSPC)
+            );
+            kassert_eq!(ktest_user_i64(off_in_va)?, 4096);
+            kassert_eq!(ktest_user_i64(off_out_va)?, 4096);
+            kassert_eq!(sys_close(t_in), 0);
+            kassert_eq!(sys_close(t_out), 0);
+
+            // 6. Error cases and Linux v6.12 errno order.
+            let app = ktest_open(1, DST, OpenFlags::O_WRONLY | OpenFlags::O_APPEND)?;
+            let wo = ktest_open(0, SRC, OpenFlags::O_WRONLY)?;
+            let dir = ktest_open(3, b"/tmp", OpenFlags::O_RDONLY)?;
+            let ro = ktest_open(0, SRC, OpenFlags::O_RDONLY)?;
+            let opath = ktest_open(0, SRC, OpenFlags::O_PATH)?;
+            kassert_eq!(pipe::sys_pipe2(at::reg(pair_va), OpenFlags::from_bits(0)), 0);
+            let (p_rd, p_wr) = ktest_fd_pair(pair_va)?;
+
+            // Order: bad fd (-EBADF) -> bad offset (-EFAULT) -> flags != 0 (-EINVAL).
+            kassert_eq!(sys_copy_file_range(at::reg(99), at::reg(1), dst, at::reg(0), 10, 1), neg_errno(errno::EBADF));
+            kassert_eq!(sys_copy_file_range(src, at::reg(1), dst, at::reg(0), 10, 1), neg_errno(errno::EFAULT));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), dst, at::reg(0), 10, 1), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_copy_file_range(at::reg(99), at::reg(0), dst, at::reg(0), 10, 0), neg_errno(errno::EBADF));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), at::reg(99), at::reg(0), 10, 0), neg_errno(errno::EBADF));
+            kassert_eq!(sys_copy_file_range(opath, at::reg(0), dst, at::reg(0), 10, 0), neg_errno(errno::EBADF));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), opath, at::reg(0), 10, 0), neg_errno(errno::EBADF));
+            // `generic_file_rw_checks`: EISDIR -> non-regular EINVAL -> access/O_APPEND EBADF.
+            kassert_eq!(sys_copy_file_range(wo, at::reg(0), dir, at::reg(0), 10, 0), neg_errno(errno::EISDIR));
+            kassert_eq!(sys_copy_file_range(p_rd, at::reg(0), app, at::reg(0), 10, 0), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), ro, at::reg(0), 10, 0), neg_errno(errno::EBADF));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), app, at::reg(0), 10, 0), neg_errno(errno::EBADF));
+            kassert_eq!(sys_copy_file_range(dir, at::reg(0), dst, at::reg(0), 10, 0), neg_errno(errno::EISDIR));
+            kassert_eq!(sys_copy_file_range(p_rd, at::reg(0), dst, at::reg(0), 10, 0), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), p_wr, at::reg(0), 10, 0), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_copy_file_range(src, at::reg(1), dst, at::reg(0), 10, 0), neg_errno(errno::EFAULT));
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), dst, at::reg(1), 10, 0), neg_errno(errno::EFAULT));
+            // `generic_copy_file_checks` (before cross-superblock EXDEV):
+            // negative offset with len > 0 wraps unsigned -> EOVERFLOW; with len == 0 -> EINVAL.
+            copy_to_user(off_in_va, &(-1i64).to_ne_bytes()).map_err(|_| "neg")?;
+            kassert_eq!(
+                sys_copy_file_range(src, at::reg(off_in_va), dst, at::reg(0), 10, 0),
+                neg_errno(errno::EOVERFLOW)
+            );
+            kassert_eq!(sys_copy_file_range(src, at::reg(off_in_va), dst, at::reg(0), 0, 0), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_copy_file_range(shm, at::reg(off_in_va), src, at::reg(0), 0, 0), neg_errno(errno::EINVAL));
+            copy_to_user(off_in_va, &(i64::MAX).to_ne_bytes()).map_err(|_| "max")?;
+            kassert_eq!(
+                sys_copy_file_range(src, at::reg(off_in_va), dst, at::reg(0), u64::MAX, 0),
+                neg_errno(errno::EOVERFLOW)
+            );
+            kassert_eq!(sys_copy_file_range(src, at::reg(0), dst, at::reg(0), 0, 0), 0);
+
+            for f in [src, dst, shm, app, wo, dir, ro, opath, p_rd, p_wr] {
+                kassert_eq!(sys_close(f), 0);
+            }
+            kassert!(ktest_unlink(SRC).is_ok());
+            kassert!(ktest_unlink(DST).is_ok());
+            kassert!(ktest_unlink(SHM).is_ok());
+            Ok(())
+        })?
     }
 );

@@ -157,7 +157,7 @@ fn info() -> R {
         ensure("resolution one ns", resolution == [0, 1], resolution[1] as i64)?;
         eq("clock_getres null", sys(229, [clock, 0, 0, 0, 0, 0]), 0)?;
     }
-    eq("unknown clock", sys(229, [2, 0, 0, 0, 0, 0]), -22)
+    eq("unknown clock", sys(229, [11, 0, 0, 0, 0, 0]), -22)
 }
 fn stack_exec() -> R {
     let limits = [STACK, u64::MAX];

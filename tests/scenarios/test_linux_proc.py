@@ -547,3 +547,36 @@ def test_posix_shm_failure_releases_peer(boot, tmp_path, stage, failure):
     assert quota_in(mount_table(m), "/dev/shm") == (0, TMPFS_LIMIT)
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def test_m9_small_syscalls(boot, tmp_path):
+    """M9 C7 (#484): sendfile, copy_file_range, getresuid/getresgid,
+    madvise(MADV_FREE), CPU-time clocks, and membarrier(0x10) staying -ENOSYS."""
+    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m.expect(r"lumen> ", 60)
+    warm_up(m)
+    for attempt in range(2):
+        # First run triggers one-time WARN lines for unsupported madvise advices;
+        # second run must emit none (proving once-per-boot-per-advice suppression).
+        allow = (
+            r"WARN  linux: madvise: unsupported advice \d+ \(returning -EINVAL until M10\)"
+            if attempt == 0
+            else None
+        )
+        out = run(m, "linux /usr/local/bin/m9_proc small-syscalls", 120, allow=allow)
+        assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
+            "sendfile-pipe",
+            "sendfile-unix",
+            "copy-file-range",
+            "getresuid-getresgid",
+            "madvise-free",
+            "cputime-clocks",
+            "membarrier-enosys",
+        ], out
+        assert "FAIL" not in out, out
+        if attempt == 0:
+            assert "linux: /usr/local/bin/m9_proc exit=0 " in out, out
+        else:
+            assert re.search(r"linux: /usr/local/bin/m9_proc exit=0 leaked_frames=0\b", out), out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
