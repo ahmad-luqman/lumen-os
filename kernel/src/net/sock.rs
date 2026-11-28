@@ -99,8 +99,9 @@ pub struct UserSpan {
 /// Borrowed slice of user-memory spans passed to [`SockOps::send`] and
 /// [`SockOps::recv`].
 ///
-/// Families copy to and from user memory only while holding their own Lock 0
-/// socket I/O lock (never under `NetStack::inner` or any spinlock).
+/// Receive copies and queue commits share the family's Lock 0 I/O lock.
+/// Sends may copy into private storage before locking. User copies never
+/// hold `NetStack::inner` or any spinlock.
 #[derive(Debug, Clone, Copy)]
 pub struct UserIovec<'a> {
     spans: &'a [UserSpan],
@@ -310,6 +311,13 @@ pub struct RecvDone {
     pub creds: Option<Ucred>,
 }
 
+impl RecvDone {
+    /// A receive containing only bytes, without flags, an address or control data.
+    pub fn bytes(bytes: usize) -> Self {
+        Self { bytes, msg_flags: 0, from: None, rights: Vec::new(), creds: None }
+    }
+}
+
 /// Generic socket operations trait shared by every socket family
 /// (`AF_UNIX`, UDP, TCP, ICMP; ARCHITECTURE section 8).
 ///
@@ -317,9 +325,9 @@ pub struct RecvDone {
 /// - Errors are positive Linux errnos.
 /// - `Pollable::poll` called with `Some(waker)` MUST return `Some(guard)`
 ///   (`PollGuard`), as required by [`block_on`].
-/// - User copies through `SendIo::iov` / `RecvIo::iov` happen only under the
-///   socket's own Lock 0 I/O lock, never under `NetStack::inner` or a spinlock,
-///   and that lock is released around [`block_on`].
+/// - Receive copies and commits hold the socket's own Lock 0 I/O lock;
+///   send copies into private storage may precede it. User copies never hold
+///   `NetStack::inner` or a spinlock. Release I/O locks around [`block_on`].
 /// - Readiness changes notify after the family's locks are released.
 /// - No family touches an FD table. On `Err` from `send` or `recv`, any
 ///   [`InFlightFile`] the family already took or dequeued must be dropped only
@@ -682,28 +690,32 @@ mod ktest_factory {
 
 /// Create a socket of validated `(family, kind, protocol)`.
 ///
-/// Families (C1 `AF_UNIX`, C3 UDP, C4 TCP, C6 ICMP) plug their constructors
-/// in here. Until a family lands, it returns `-EAFNOSUPPORT`.
+/// `AF_UNIX` dispatches to `net::unix`; inet (`AF_INET`/`AF_INET6`) returns
+/// `-EAFNOSUPPORT` until C3 UDP, C4 TCP, and C6 ICMP plug their constructors
+/// in here.
 pub fn create_socket(family: Family, kind: SockKind, protocol: i32) -> Result<Arc<dyn SockOps>, u32> {
     #[cfg(feature = "ktest")]
     if let Some(res) = ktest_factory::try_single(family, kind, protocol) {
         return res;
     }
-    let _ = (family, kind, protocol);
-    Err(errno::EAFNOSUPPORT)
+    match family {
+        Family::Unix => super::unix::create_socket(kind, protocol),
+        Family::Inet | Family::Inet6 => Err(errno::EAFNOSUPPORT),
+    }
 }
 
 /// Create a connected socket pair of validated `(family, kind, protocol)`.
 ///
-/// Only `AF_UNIX` supports `socketpair` (C1 plugs its constructor in here).
-/// Until C1 lands, it returns `-EAFNOSUPPORT`.
+/// Only `AF_UNIX` supports `socketpair`; inet returns `-EOPNOTSUPP` permanently.
 pub fn create_socketpair(family: Family, kind: SockKind, protocol: i32) -> Result<SockPair, u32> {
     #[cfg(feature = "ktest")]
     if let Some(res) = ktest_factory::try_pair(family, kind, protocol) {
         return res;
     }
-    let _ = (family, kind, protocol);
-    Err(errno::EAFNOSUPPORT)
+    match family {
+        Family::Unix => super::unix::create_socketpair(kind, protocol),
+        Family::Inet | Family::Inet6 => Err(errno::EOPNOTSUPP),
+    }
 }
 
 #[cfg(feature = "ktest")]
@@ -1222,11 +1234,11 @@ crate::ktest!(
                 neg(errno::EPROTONOSUPPORT)
             );
 
-            // Without a family implementation registered yet, supported families answer -EAFNOSUPPORT.
-            kassert_eq!(
-                syscall(general::__NR_socket, [u64::from(net::AF_UNIX), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]),
-                neg(errno::EAFNOSUPPORT)
-            );
+            // AF_UNIX is live (C1); inet stays -EAFNOSUPPORT until C3/C4 plug in.
+            let real_unix =
+                syscall(general::__NR_socket, [u64::from(net::AF_UNIX), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]);
+            kassert!((real_unix as i64) >= 3);
+            kassert_eq!(syscall(general::__NR_close, [real_unix, 0, 0, 0, 0, 0]), 0);
             kassert_eq!(
                 syscall(general::__NR_socket, [u64::from(net::AF_INET), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]),
                 neg(errno::EAFNOSUPPORT)
@@ -1236,8 +1248,14 @@ crate::ktest!(
                     general::__NR_socketpair,
                     [u64::from(net::AF_UNIX), u64::from(net::SOCK_STREAM), 0, sv_va, 0, 0]
                 ),
-                neg(errno::EAFNOSUPPORT)
+                0
             );
+            let mut real_sv = [0u8; 8];
+            copy_from_user(&mut real_sv, sv_va).map_err(|_| "read real sv")?;
+            let sv0 = i32::from_le_bytes(real_sv[0..4].try_into().unwrap()) as u64;
+            let sv1 = i32::from_le_bytes(real_sv[4..8].try_into().unwrap()) as u64;
+            kassert_eq!(syscall(general::__NR_close, [sv0, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_close, [sv1, 0, 0, 0, 0, 0]), 0);
 
             // 3. Install ktest factory to verify slot reservation, flags, fstat S_IFSOCK,
             //    /proc/<pid>/fd socket:[ino] + reopen -ENXIO, FIONBIO, fcntl, lseek, mmap, and end release.

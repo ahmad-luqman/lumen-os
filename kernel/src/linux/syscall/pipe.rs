@@ -71,11 +71,10 @@ pub(super) fn sys_mknod(path: UserPtr, mode: Mode, dev: u32) -> u64 {
     finish(mknodat(Dirfd::Cwd, path, mode, dev))
 }
 
-/// `mknodat(dirfd, path, mode, dev)` (259): create a FIFO (`S_IFIFO`) or
-/// regular file (`S_IFREG` or 0), checking the file type before path lookup.
-/// Deviation: S_IFCHR/S_IFBLK/S_IFSOCK return EPERM even for root, whereas
-/// Linux allows any user to create socket nodes (subject to directory access);
-/// only character and block device creation requires CAP_MKNOD.
+/// `mknodat(dirfd, path, mode, dev)` (259): create a FIFO (`S_IFIFO`), Unix
+/// domain socket node (`S_IFSOCK`), or regular file (`S_IFREG` or 0), checking
+/// the file type before path lookup.
+/// Deviation: S_IFCHR/S_IFBLK return EPERM even for root.
 pub(super) fn sys_mknodat(dirfd: Dirfd, path: UserPtr, mode: Mode, dev: u32) -> u64 {
     finish(mknodat(dirfd, path, mode, dev))
 }
@@ -86,7 +85,8 @@ fn mknodat(dirfd: Dirfd, path: UserPtr, mode: Mode, dev: u32) -> Result<u64, u32
     let inode_type = match mode.bits() & general::S_IFMT {
         0 | general::S_IFREG => InodeType::File,
         general::S_IFIFO => InodeType::Fifo,
-        general::S_IFDIR | general::S_IFCHR | general::S_IFBLK | general::S_IFSOCK => return Err(errno::EPERM),
+        general::S_IFSOCK => InodeType::Socket,
+        general::S_IFDIR | general::S_IFCHR | general::S_IFBLK => return Err(errno::EPERM),
         _ => return Err(errno::EINVAL),
     };
     let start = at::start_dir(dirfd, &path)?;

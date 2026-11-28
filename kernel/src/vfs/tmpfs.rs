@@ -215,6 +215,8 @@ enum Node {
     Symlink(Box<[u8]>),
     /// Named pipe (`S_IFIFO`); its runtime pipe lives in `TmpfsInode::fifo`.
     Fifo,
+    /// Unix domain socket node (`S_IFSOCK`); its runtime socket lives in `UNIX_BOUND`.
+    Socket,
 }
 
 impl Node {
@@ -224,6 +226,7 @@ impl Node {
             Node::Dir(_) => InodeType::Dir,
             Node::Symlink(_) => InodeType::Symlink,
             Node::Fifo => InodeType::Fifo,
+            Node::Socket => InodeType::Socket,
         }
     }
 }
@@ -271,7 +274,7 @@ mod charge {
     fn inode_cost(node: &Node) -> usize {
         INODE_COST
             + match node {
-                Node::File => 0,
+                Node::File | Node::Socket => 0,
                 Node::Dir(_) => DIR_COST,
                 Node::Symlink(target) => heap_block(target.len()),
                 Node::Fifo => heap_block(size_of::<crate::linux::pipe::FifoSlot>()),
@@ -617,7 +620,7 @@ impl TmpfsInode {
         let charged = InodeCharge::reserve(&shared.quota, &node)?;
         let size = match &node {
             Node::Symlink(target) => target.len(),
-            Node::File | Node::Dir(_) | Node::Fifo => 0,
+            Node::File | Node::Dir(_) | Node::Fifo | Node::Socket => 0,
         };
         let fifo = matches!(node, Node::Fifo).then(|| Box::new(crate::linux::pipe::FifoSlot::new()));
         let now = time::realtime_timespec();
@@ -850,6 +853,7 @@ impl VfsInode for TmpfsInode {
         let node = match inode_type {
             InodeType::File => Node::File,
             InodeType::Fifo => Node::Fifo,
+            InodeType::Socket => Node::Socket,
             _ => return Err(VfsError::Perm),
         };
         if self.inode_type != InodeType::Dir {
@@ -1064,7 +1068,7 @@ impl VfsInode for TmpfsInode {
     fn readlink(&self) -> Result<Vec<u8>, VfsError> {
         match &self.meta.lock().node {
             Node::Symlink(target) => Ok(target.to_vec()),
-            Node::File | Node::Dir(_) | Node::Fifo => Err(VfsError::Inval),
+            Node::File | Node::Dir(_) | Node::Fifo | Node::Socket => Err(VfsError::Inval),
         }
     }
 

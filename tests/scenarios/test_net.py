@@ -3,13 +3,18 @@
 import re
 
 from lumen_harness import tap
-from lumen_harness.gui import poll
+from lumen_harness.crash import BEGIN as CRASH_BEGIN
+from lumen_harness.gui import confirmed_keys, poll, type_confirmed
 from lumen_harness.klog import unexpected_warnings, without_stamp
 from lumen_harness.netfix import NetFixture
 from lumen_harness.qemu import EXIT_SUCCESS, SERVICE_ADDRESS, Devices, require_user_network
+from lumen_harness.rootfs import copy_rootfs, debugfs, debugfs_names, e2fsck_check
+from lumen_harness.screen import expect_screen, read_screen
 from lumen_harness.shell import PROMPT, run
 
 SHELLS = r"INFO  shell: shells? on serial.*; type 'help'\n"
+M9_UNIX = "/usr/local/bin/m9_unix"
+ATTEMPTS = 40
 
 
 def test_virtio_net_frames(boot):
@@ -174,3 +179,108 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
     assert warns == [expected_warn], warns
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def test_af_unix_and_scm_rights(boot, tmp_path):
+    """M9 C1 (#478) ring-3 check of `AF_UNIX` stream, datagram and seqpacket
+    over `socketpair`, path (`/tmp` and ext4 root) and abstract names,
+    autobind, `unlink` while bound, `SO_PEERCRED`, stale-node `ECONNREFUSED`,
+    shutdown/EOF/`SIGPIPE`, `FIONREAD`, a `ps`-confirmed blocked `connect`
+    woken by `accept`, and `e2fsck -fn` on the ext4 image afterwards.
+    (C2 appends `SCM_RIGHTS` and `SCM_CREDENTIALS` checks here.)"""
+    disk = copy_rootfs(tmp_path)
+    m = boot("qemutest", devices=Devices(blk_image=disk, rng=True))
+    m.expect(SHELLS, 60)
+    m.expect(PROMPT, 60)
+    start = len(m.output)
+
+    # C1 checks: socketpair, path (/tmp + ext4), abstract/autobind, unlink while
+    # bound, shutdown/EOF/SIGPIPE, FIONREAD, SO_PEERCRED across fork.
+    m.send_line(f"linux {M9_UNIX} c1")
+    for check in (
+        "socketpair_stream_dgram_seqpacket",
+        "path_tmp_ext4_and_stale",
+        "abstract_and_autobind",
+        "unlink_while_bound",
+        "shutdown_eof_dgram_errors_and_fork_peercred",
+        "zero_length_reset_and_explicit_destination",
+        "unconnected_stream_shutdown_has_no_sigpipe",
+        "pre_connect_shutdown_and_dgram_send_order",
+        "dgram_reset_on_send_and_late_peer_bind",
+        "connected_recv_source_address",
+    ):
+        match = m.expect(re.compile(rf"^(ok|FAIL) {check}[^\r\n]*\r?\n", re.MULTILINE), 60)
+        assert match.group(1) == "ok", f"{match.group(0).strip()}\n{m.output[start:]}"
+    m.expect(rf"linux: {re.escape(M9_UNIX)} exit=0 leaked_frames=-?\d+\n", 30)
+    m.expect(PROMPT, 10)
+
+    # C1 busy-host check: confirm blocked `connect` is in state `blocked` via
+    # serial `ps` before releasing `accept` on VT2.
+    confirmed_keys(m, ["alt", "f2"])
+    type_confirmed(m, "clear\n")
+    expect_screen(m, r"\Alumen>\s*\Z")
+    type_confirmed(m, f"linux {M9_UNIX} c1-blocked\n")
+    ready = expect_screen(
+        m, r"^(?:unix-blocked: pid=(\d+) ready|(FAIL blocked_connect_wakes_on_accept[^\n]*))$", 60
+    )
+    assert ready.group(1), ready.group(2)
+    pid = int(ready.group(1))
+    for _ in range(ATTEMPTS):
+        ps_out = run(m, "ps")
+        if re.search(rf"^\s*{pid}\s+\d+\s+{pid}\s+blocked\s", ps_out, re.MULTILINE):
+            break
+    else:
+        raise AssertionError(f"blocked connect child {pid} never blocked: {ps_out}")
+    state = run(m, "net")
+    memory = re.search(r"socket memory (\d+)/(\d+)", state)
+    assert memory and 0 < int(memory[1]) <= int(memory[2]), state
+    type_confirmed(m, "go\n")
+    res = expect_screen(m, r"^(ok|FAIL) blocked_connect_wakes_on_accept[^\n]*$", 60)
+    assert res.group(1) == "ok", res.group(0)
+    screen = read_screen(m).text
+    assert "FAIL" not in screen, screen
+    expect_screen(m, rf"linux: {re.escape(M9_UNIX)} exit=0", 30)
+
+    assert CRASH_BEGIN not in m.output[start:]
+    run(m, "sync")
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+
+    # Verify the ext4 image is e2fsck-clean and the kept socket inode is a clean
+    # special inode (Type: socket, no EXTENTS flag, 0 blocks).
+    e2fsck_check(disk)
+    names = debugfs_names(disk, "/")
+    assert "m9-unix-ext4-keep.sock" in names, names
+    assert "m9-unix-ext4-del.sock" not in names, names
+    stat = debugfs(disk, "stat /m9-unix-ext4-keep.sock")
+    assert "Type: socket" in stat, stat
+    flags = re.search(r"Flags:\s+(0x[0-9a-fA-F]+)", stat)
+    assert flags and int(flags[1], 16) & 0x80000 == 0, stat
+    assert "Blockcount: 0" in stat, stat
+
+
+def test_af_unix_without_network_stack(boot, tmp_path):
+    """AF_UNIX shares the memory cap even when inet cannot start without entropy."""
+    disk = copy_rootfs(tmp_path)
+    m = boot("qemutest", devices=Devices(blk_image=disk))
+    m.expect(SHELLS, 60)
+    m.expect(PROMPT, 60)
+    state = run(m, "net")
+    assert "net: stack failed\n" in state, state
+    assert re.search(r"socket memory 0/[1-9]\d*", state), state
+    out = run(
+        m,
+        f"linux {M9_UNIX} c1",
+        timeout=120,
+        allow=r"WARN  exec: AT_RANDOM: no seeded RNG; using TSC/time fallback$",
+    )
+    assert "FAIL" not in out, out
+    assert "ok dgram_reset_on_send_and_late_peer_bind" in out, out
+    assert "ok connected_recv_source_address" in out, out
+    assert re.search(rf"linux: {re.escape(M9_UNIX)} exit=0 leaked_frames=-?\d+", out), out
+    state = run(m, "net")
+    assert re.search(r"socket memory 0/[1-9]\d*", state), state
+    run(m, "sync")
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+    e2fsck_check(disk)

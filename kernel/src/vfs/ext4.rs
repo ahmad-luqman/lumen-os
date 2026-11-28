@@ -4477,6 +4477,7 @@ impl VfsInode for Ext4Inode {
         let (file_type, mode_type) = match inode_type {
             InodeType::File => (FileType::Regular, InodeMode::S_IFREG),
             InodeType::Fifo => (FileType::Fifo, InodeMode::S_IFIFO),
+            InodeType::Socket => (FileType::Socket, InodeMode::S_IFSOCK),
             _ => return Err(VfsError::Perm),
         };
         let op = self.shared.writable_op("mknod")?;
@@ -4509,7 +4510,7 @@ impl VfsInode for Ext4Inode {
             // initializes an empty extent header. Zero i_block BEFORE clearing
             // EXTENTS: a failure must never expose that header as block numbers
             // for discard_orphan to free. Re-reading below preserves the zeros.
-            if inode_type == InodeType::Fifo {
+            if matches!(inode_type, InodeType::Fifo | InodeType::Socket) {
                 let cleared = (|| -> Result<Inode, VfsError> {
                     let off = inner.layout.inode_disk_offset(&inner.bcache, child_disk.index.get())?;
                     let zero = [0u8; 60];
@@ -11006,6 +11007,52 @@ crate::ktest!(
         let mut img = crate::vfs::build_minimal_ext4_image_blocks(256);
         crate::vfs::write_u32le(&mut img, 1024 + 4, 257);
         assert_mount_forced_ro(img, 424, "volume exceeds device capacity")?;
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_socket_mknod_writes_a_special_inode() {
+        use self::ktest_util::*;
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::ext4::AllocationReport;
+
+        let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 478)?;
+        let free_i = free_inodes(&m.fs);
+        let sock = m.root.mknod(b"sock", InodeType::Socket, 0o755, DevId::default()).map_err(|_| "mknod sock")?;
+        let st = sock.stat().map_err(|_| "stat sock")?;
+        kassert_eq!(st.inode_type, InodeType::Socket);
+        kassert_eq!(st.mode, 0o755);
+        kassert_eq!(st.size, 0);
+        kassert_eq!(st.blocks, 0);
+        kassert_eq!(st.nlink, 1);
+
+        // Duplicate name fails with EEXIST.
+        kassert_eq!(m.root.mknod(b"sock", InodeType::Socket, 0o755, DevId::default()).err(), Some(VfsError::Exist));
+
+        // Inspect on-disk inode: S_IFSOCK mode, no EXTENTS flag, 0 blocks, and all 60 i_block bytes zeroed.
+        let off = inode_offset(&m.fs, sock.ino() as u32)? as usize;
+        let img = image(&m)?;
+        let raw_mode = u16::from_le_bytes(img[off..off + 2].try_into().unwrap());
+        let raw_blocks = u32::from_le_bytes(img[off + 0x1c..off + 0x20].try_into().unwrap());
+        let raw_flags = u32::from_le_bytes(img[off + 0x20..off + 0x24].try_into().unwrap());
+        kassert_eq!(raw_mode & 0xf000, 0xc000);
+        kassert_eq!(raw_mode & 0o7777, 0o755);
+        kassert_eq!(raw_blocks, 0);
+        kassert_eq!(raw_flags & InodeFlags::EXTENTS.bits(), 0);
+        kassert!(img[off + I_BLOCK_OFFSET as usize..off + I_BLOCK_OFFSET as usize + 60].iter().all(|&b| b == 0));
+
+        // Allocation checker accepts the on-disk socket inode and read-only remount reads it back as Socket.
+        kassert_eq!(mount_check_report(&img), Ok(AllocationReport { leaked_blocks: 0 }));
+        let ro = mount_ro_image(img, 479)?;
+        let ro_sock = ro.root_inode().lookup(b"sock").map_err(|_| "ro lookup sock")?;
+        kassert_eq!(ro_sock.inode_type(), InodeType::Socket);
+
+        // Unlink restores free inode count and leaves clean allocation.
+        drop(sock);
+        m.root.unlink(b"sock").map_err(|_| "unlink sock")?;
+        kassert_eq!(free_inodes(&m.fs), free_i);
+        kassert_eq!(mount_check_report(&image(&m)?), Ok(AllocationReport { leaked_blocks: 0 }));
         Ok(())
     }
 );

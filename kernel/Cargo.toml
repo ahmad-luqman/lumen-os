@@ -52,6 +52,7 @@ lumen-trace.workspace = true
 lumen-tty.workspace = true
 lumen-uart.workspace = true
 lumen-ui.workspace = true
+lumen-unix.workspace = true
 lumen-vfs.workspace = true
 lumen-vm.workspace = true
 lumen-wm.workspace = true

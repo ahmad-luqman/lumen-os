@@ -120,3 +120,50 @@ tests = [
     "ktest:lumen_kernel::net::stack::static_eth_config_installs_stack_address_and_gateway",
     "scenario:test_net::test_dhcp_dns_and_loopback",
 ]
+
+[[feature]]
+name = "AF_UNIX stream, datagram and seqpacket sockets (#478, C1): path bind S_IFSOCK on tmpfs and ext4, open -ENXIO, hard links, unlink while bound, abstract namespace, autobind, SO_PEERCRED, SO_SNDBUF, shutdown/EOF/SIGPIPE, FIONREAD, and lumen-unix SeqpacketPair host tests (seqpacket_record_boundaries_truncation_and_peek, seqpacket_budget_overshoot_slot_growth_and_sndbuf, seqpacket_shutdown_close_reset_and_gc_hooks)"
+milestone = "M9"
+tests = [
+    "cargo:lumen-unix",
+    "ktest:lumen_kernel::net::unix::path_bind_makes_a_socket_inode_on_tmpfs_and_ext4",
+    "ktest:lumen_kernel::net::unix::unlink_while_bound_keeps_the_socket_and_frees_the_name",
+    "ktest:lumen_kernel::vfs::ext4::ext4_socket_mknod_writes_a_special_inode",
+    "scenario:test_net::test_af_unix_and_scm_rights",
+]
+
+[[feature]]
+name = "AF_UNIX C1 regressions (#478): accept unlocks before waits/notifications, blocked stream/seqpacket accept wakes, writer admission wakeups, datagram peer poll relay, and stale ext4 inode reuse"
+milestone = "M9"
+tests = [
+    "ktest:lumen_kernel::net::unix::accept_releases_listener_before_wait_and_notify",
+    "ktest:lumen_kernel::net::unix::blocking_accept_wakes_on_connect",
+    "ktest:lumen_kernel::net::unix::writer_refunds_wake_before_pollout_watermark",
+    "ktest:lumen_kernel::net::unix::datagram_poll_relays_peer_queue_space_and_shutdown",
+    "ktest:lumen_kernel::net::unix::unlinked_ext4_socket_does_not_capture_reused_inode",
+    "scenario:test_net::test_af_unix_and_scm_rights",
+]
+
+[[feature]]
+name = "AF_UNIX C1 review regressions (#478): shared memory cap with or without inet, credentials, per-type abstract names, pre-connect/Connecting shutdown and SO_SNDBUF survival, datagram budget-before-peer-lookup/size/reset/shutdown order and explicit dead-peer disconnect, live peer names on late bind and connected recv source addresses, unlocked carrier disposal, state-change wakes and wait-loop revalidation, blocked readers/connect/writers with free-lock checks, release with live Arc, and seqpacket/stream admission host assertions"
+milestone = "M9"
+tests = [
+    "cargo:lumen-unix",
+    "ktest:lumen_kernel::net::unix::blocked_readers_observe_send_shutdown_and_close",
+    "ktest:lumen_kernel::net::unix::seqpacket_blocked_connect_wakes_on_accept",
+    "ktest:lumen_kernel::net::unix::release_frees_abstract_name_while_socket_is_referenced",
+    "ktest:lumen_kernel::net::unix::datagram_budget_wait_observes_shutdown_and_peer_change",
+    "ktest:lumen_kernel::net::unix::unix_credentials_abstract_types_and_error_ordering",
+    "ktest:lumen_kernel::net::unix::af_unix_charges_the_shared_network_budget",
+    "ktest:lumen_kernel::net::unix::stream_initial_charges_and_sndbuf_errors_preserve_state",
+    "ktest:lumen_kernel::net::unix::dispose_runs_after_queue_unlock",
+    "ktest:lumen_kernel::net::unix::dgram_explicit_dead_peer_disconnects_and_error_order",
+    "ktest:lumen_kernel::net::unix::state_changes_wake_blocked_unix_waiters",
+    "ktest:lumen_kernel::net::unix::dgram_reset_on_send_and_live_peer_names",
+    "ktest:lumen_kernel::net::unix::dgram_send_waits_for_budget_before_resolving_peer",
+    "ktest:lumen_kernel::net::unix::sndbuf_set_while_connecting_applies_to_the_pair",
+    "ktest:lumen_kernel::net::unix::wait_loop_rechecks_peer_bind_and_seqpacket_reset",
+    "ktest:lumen_kernel::net::unix::connected_receives_report_the_sender_address",
+    "scenario:test_net::test_af_unix_and_scm_rights",
+    "scenario:test_net::test_af_unix_without_network_stack",
+]

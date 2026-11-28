@@ -4867,18 +4867,23 @@ interfaces.
     extension and gem after their socket steps, not beside them, so a full
     budget of socket buffers still leaves room. The heap window (1 TiB of
     virtual space) isn't the limit; frames are.
-  - **What it charges:** an atomic counter in lumen-net, charged when
-    buffers are prepared, outside the stack lock: inet socket buffers
-    (pool sockets included), UDP and ICMP packet buffers, and AF_UNIX
-    queues (the kernel charges a queue for its capacity when lumen-unix
-    allocates it, `SegmentStorage` and `ByteStorage`, and credits what it
-    drops: section 10). It is credited when they are freed.
+  - **What it charges:** one `Budget::for_usable_memory` counter from
+    lumen-net, published via `net::socket_budget()` in `net::init` before
+    entropy-dependent stack startup. `NetStack` borrows that same static
+    budget and AF_UNIX `charge_net_mem` charges it even when inet waits for
+    entropy or fails to start (`-ENOBUFS` if unavailable). Charges cover
+    inet socket buffers (pool sockets included), UDP and ICMP packet
+    buffers, and AF_UNIX byte, segment, record and listener capacities
+    plus datagram payload storage. Storage is prepared outside queue/stack
+    locks and credited when freed; AF_UNIX slot sizes are estimates
+    (section 10).
   - **Past it:** `-ENOBUFS` from the call that needed the memory
     (`connect`, `listen`, a first `bind` or `send`, a unix `send` that
     must grow its queue: a blocking one gets `-ENOBUFS` where Linux
     waits, a deviation).
   - `lo`'s ring and virtio-net's buffers are fixed, and not charged.
-  - The `net` command shows use and limit.
+  - The `net` command shows the shared use and limit, including when the
+    inet stack has not started.
 
 **Address configuration (B4, `kernel/src/net/config.rs`).**
 - **`lumen.net=`** on the kernel command line (`cmdline.rs`'s `key=value`):
@@ -5575,7 +5580,7 @@ number, flag, errno and struct layout below from `linux-raw-sys`. In
 | 231 | `exit_group(status)` | ends every thread of the process (section 8, "Exit") | C1, C3 |
 | 234 | `tgkill(tgid, tid, sig)` | `tgid <= 0` or `tid <= 0` `-EINVAL`; `tid` not in `tgid` `-ESRCH`; as `tkill` | C5 |
 | 247 | `waitid(idtype, id, infop, options, rusage)` | section 8, "`wait4` and `waitid`" | C1, C6 |
-| 259 | `mknodat(dirfd, path, mode, dev)` | the type checked first, before the path is looked up, as Linux's `may_mknod`: `S_IFDIR` `-EPERM`, a type that isn't `S_IFREG`, `S_IFCHR`, `S_IFBLK`, `S_IFIFO`, `S_IFSOCK` or 0 `-EINVAL`; then `S_IFIFO` (a FIFO, section 10) and `S_IFREG` or 0 (an empty regular file) are made with `mode & !umask`, and `S_IFCHR`, `S_IFBLK` and `S_IFSOCK` are `-EPERM` (a deviation: Linux allows any user to make socket nodes with directory access, and requires `CAP_MKNOD` only for character/block devices; M9's C1 makes `S_IFSOCK` nodes, section 10's `AF_UNIX`); a name in use `-EEXIST`; a read-only mount, devfs or procfs `-EROFS` (GNU make 4.4's `-j2` jobserver FIFO: the census); through `Start` (section 8's rule 2) and a new lumen-vfs operation, `mknod_at`, over a new `VfsInode::mknod` method (ext4 and tmpfs implement it; `fixed_namespace_ops!` grows from seven operations to eight, devfs and procfs answering `-EROFS`) | C7 |
+| 259 | `mknodat(dirfd, path, mode, dev)` | the type checked first, before the path is looked up, as Linux's `may_mknod`: `S_IFDIR` `-EPERM`, a type that isn't `S_IFREG`, `S_IFCHR`, `S_IFBLK`, `S_IFIFO`, `S_IFSOCK` or 0 `-EINVAL`; then `S_IFIFO` (a FIFO, section 10), `S_IFSOCK` (a socket node, M9 C1 #478) and `S_IFREG` or 0 (an empty regular file) are made with `mode & !umask`, and `S_IFCHR` and `S_IFBLK` are `-EPERM` (a deviation: Linux requires `CAP_MKNOD` for character/block devices); a name in use `-EEXIST`; a read-only mount, devfs or procfs `-EROFS` (GNU make 4.4's `-j2` jobserver FIFO: the census); through `Start` (section 8's rule 2) and a new lumen-vfs operation, `mknod_at`, over a new `VfsInode::mknod` method (ext4 and tmpfs implement it; `fixed_namespace_ops!` grows from seven operations to eight, devfs and procfs answering `-EROFS`) | C7 |
 | 270 | `pselect6(n, readfds, writefds, exceptfds, tsp, sig)` | as `select`, with a `timespec` (written back) and `sig`, a pointer to `{ const sigset_t *ss; size_t ss_len }`: with `ss` set, `ss_len != 8` `-EINVAL` and the mask swapped for the wait in one step (`saved_mask`), restored on return unless a handler runs, as Linux's `restore_saved_sigmask_unless`; interrupted `-ERESTARTNOHAND` (make waits here with `SIGCHLD` unblocked only for the wait: the census) | B3, C6 |
 | 271 | `ppoll(fds, nfds, tsp, sigmask, sigsetsize)` | as `poll`, with `pselect6`'s mask rule and a `timespec`, the time left written back (Linux's `poll_select_finish`); interrupted `-ERESTARTNOHAND` | B3, C6 |
 | 273, 274 | `set_robust_list`, `get_robust_list` | section 8, "`futex`" | C4 |
@@ -5662,7 +5667,7 @@ section 7's stack and is a dependency of B2 and B3. The developer image
 | B4 | address configuration | B3, #463 | `kernel/src/net/config.rs` (`lumen.net=`, DHCPv4, the lease log line); `ktest:lumen_kernel::net::config::net_cmdline_parses_off_dhcp_and_static`, `scenario:test_net::test_dhcp_dns_and_loopback` (its B4 checks; C3 and C4 add theirs) | 7 |
 | B5 | `epoll` | B0, B1, #461 | `kernel/src/linux/epoll.rs` (`Epoll`, the release hook, deferred notify), `syscall/epoll.rs`, lumen-vfs's `PollWaker`/`PollDefer` change (section 10) and every waker's update; `cargo:lumen-epoll`, `cargo:lumen-vfs`, `ktest:lumen_kernel::linux::epoll::interest_outlives_a_closed_dup_and_goes_with_the_last`, `ktest:lumen_kernel::linux::epoll::nested_notify_is_deferred_past_the_source_lock`, `ktest:lumen_kernel::linux::epoll::epoll_ctl_errors_in_linux_order`, `ktest:lumen_kernel::linux::epoll::copy_out_fault_unreports_the_rest`, `scenario:test_linux_io::test_epoll_edge_and_level_triggered` | 9, 10 |
 | B6 | `eventfd` and `timerfd` | B0, #468 | `kernel/src/linux/evfd.rs`, `syscall/evfd.rs`, `linux::timer`'s timerfd target; `cargo:lumen-eventfd`, `ktest:lumen_kernel::linux::evfd::timerfd_expiries_count_on_the_timers_worker`, `scenario:test_linux_io::test_eventfd_and_timerfd` | 8, 10 |
-| C1 | `AF_UNIX` stream, datagram and seqpacket | B1, #464, #466 | `kernel/src/net/unix.rs` (bound-socket and abstract tables, autobind, `SO_PEERCRED`), `S_IFSOCK` in `vfs/tmpfs.rs`'s and `vfs/ext4.rs`'s `mknod`, `mknodat`'s socket type, a socket node's open `-ENXIO`; `cargo:lumen-unix`, `ktest:lumen_kernel::net::unix::path_bind_makes_a_socket_inode_on_tmpfs_and_ext4`, `ktest:lumen_kernel::net::unix::unlink_while_bound_keeps_the_socket_and_frees_the_name`, `ktest:lumen_kernel::vfs::ext4::ext4_socket_mknod_writes_a_special_inode`, `scenario:test_net::test_af_unix_and_scm_rights` (its checks tagged C1) | 9, 10 |
+| C1 | `AF_UNIX` stream, datagram and seqpacket | B1, #464, #466 | `kernel/src/net/unix.rs` (bound-socket and abstract tables, autobind, `SO_PEERCRED`), `S_IFSOCK` in `vfs/tmpfs.rs`'s and `vfs/ext4.rs`'s `mknod`, `mknodat`'s socket type, a socket node's open `-ENXIO`; `cargo:lumen-unix`, `ktest:lumen_kernel::net::unix::path_bind_makes_a_socket_inode_on_tmpfs_and_ext4`, `ktest:lumen_kernel::net::unix::unlink_while_bound_keeps_the_socket_and_frees_the_name`, `ktest:lumen_kernel::vfs::ext4::ext4_socket_mknod_writes_a_special_inode`, `scenario:test_net::test_af_unix_and_scm_rights` (its checks tagged C1), `scenario:test_net::test_af_unix_without_network_stack`, `ktest:lumen_kernel::net::unix::writer_refunds_wake_before_pollout_watermark`, `ktest:lumen_kernel::net::unix::datagram_poll_relays_peer_queue_space_and_shutdown`, `ktest:lumen_kernel::net::unix::accept_releases_listener_before_wait_and_notify`, `ktest:lumen_kernel::net::unix::blocking_accept_wakes_on_connect`, `ktest:lumen_kernel::net::unix::unlinked_ext4_socket_does_not_capture_reused_inode`, `ktest:lumen_kernel::net::unix::blocked_readers_observe_send_shutdown_and_close`, `ktest:lumen_kernel::net::unix::seqpacket_blocked_connect_wakes_on_accept`, `ktest:lumen_kernel::net::unix::release_frees_abstract_name_while_socket_is_referenced`, `ktest:lumen_kernel::net::unix::datagram_budget_wait_observes_shutdown_and_peer_change`, `ktest:lumen_kernel::net::unix::unix_credentials_abstract_types_and_error_ordering`, `ktest:lumen_kernel::net::unix::af_unix_charges_the_shared_network_budget`, `ktest:lumen_kernel::net::unix::stream_initial_charges_and_sndbuf_errors_preserve_state`, `ktest:lumen_kernel::net::unix::dispose_runs_after_queue_unlock`, `ktest:lumen_kernel::net::unix::dgram_explicit_dead_peer_disconnects_and_error_order`, `ktest:lumen_kernel::net::unix::state_changes_wake_blocked_unix_waiters`, `ktest:lumen_kernel::net::unix::dgram_reset_on_send_and_live_peer_names`, `ktest:lumen_kernel::net::unix::dgram_send_waits_for_budget_before_resolving_peer`, `ktest:lumen_kernel::net::unix::sndbuf_set_while_connecting_applies_to_the_pair`, `ktest:lumen_kernel::net::unix::wait_loop_rechecks_peer_bind_and_seqpacket_reset`, `ktest:lumen_kernel::net::unix::connected_receives_report_the_sender_address` | 9, 10 |
 | C2 | `SCM_RIGHTS`, `SCM_CREDENTIALS` and the collector | C1 | `kernel/src/net/unix_gc.rs` (the in-flight registry, the cap, `unix_gc`); `ktest:lumen_kernel::net::unix_gc::collects_an_unreachable_in_flight_cycle`, `ktest:lumen_kernel::net::unix_gc::in_flight_cap_gives_etoomanyrefs`, `ktest:lumen_kernel::net::unix_gc::closing_a_long_in_flight_chain_doesnt_recurse`, `scenario:test_net::test_af_unix_and_scm_rights` (its checks tagged C2) | 9, 10 |
 | C3 | UDP over IPv4 and IPv6 | B3, B4, #464 | `kernel/src/net/udp.rs`; `scenario:test_net::test_udp_datagrams_over_loopback`, `test_dhcp_dns_and_loopback`'s DNS check | 7, 8 |
 | C4 | TCP over IPv4 and IPv6 | B3, B4, #464 | `kernel/src/net/tcp.rs` (connect, listen and its pool, accept, shutdown, errors, `SIGPIPE`); `scenario:test_net::test_ipv4_and_ipv6_tcp_echo`, `test_dhcp_dns_and_loopback`'s TCP checks | 7, 8 |
@@ -10722,12 +10727,20 @@ pub struct PollHead<F: LockFamily> { /* subscribers behind F's level-10e spin lo
 lumen-unix holds no locks, wait queues or paths; this section adds them.
 
 - **Objects:**
-  - **The socket:** `UnixSocket { kind, state: SpinLock<UnixState>, cred: Ucred, poll: KernelPollHead, .. }`.
-    `state` (a level-10c leaf) holds what the socket is: unbound, bound
-    (its name), listening (its `Listener`), connected (its `UnixConn` and
-    end), or a datagram socket's peer (`DgramPeer`); it is read and
-    changed briefly, never across another lock.
-  - **Stream:** a connection is one `UnixConn { pair: SleepMutex<StreamPair<InFlightFile>>, polls: [KernelPollHead; 2] }`
+  - **The socket:** `UnixSocket { unix_type: UnixType, transport: UnixTransport, poll: KernelPollHead, .. }`.
+    `unix_type` (`Stream`, `Seqpacket`, `Dgram`) and `transport` are immutable
+    outside the lock for lock-free, exhaustive dispatch. Each `UnixTransport`
+    variant holds one level-10c leaf `SpinLock`: `ConnState<P>` for stream and
+    seqpacket (`UnixCommon` with `Bind::{Unbound, Binding, Bound}`,
+    `PendingShutdown` for shutdowns recorded before or during `Connecting`, and
+    `ConnPhase<C>`), or `DgramSockState` + `Arc<UnixDgramEndpoint>` for
+    datagrams (`DgramPeer`). The leaf is read and changed briefly, never held
+    while acquiring another lock.
+  - **Stream/seqpacket:** a connection is one `UnixConn<P>` with
+    `pair: SleepMutex<P>`, `polls: [KernelPollHead; 2]`, peer credentials
+    and names. A small `ConnPair` trait over charged `StreamPair` and
+    `SeqpacketPair` supplies the common connection, listener, accept,
+    readiness, shutdown, options, error, FIONREAD and release paths. It is
     shared by its two ends (`End::A`, `End::B`), made by `socketpair` or
     by `connect`. `connect` claims its own `state` first: under it, an
     unbound or bound socket becomes `Connecting` (a second `connect` then
@@ -10735,7 +10748,7 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     without that lock, queues it under the listener's lock, and after
     releasing that sets `state` to connected, or back to the old state on
     failure.
-  - **Listener:** `SleepMutex<Listener<Arc<UnixConn>>>`.
+  - **Listener:** `SleepMutex<Listener<Arc<UnixConn<P>>>>`.
   - **Datagram:** each socket has its own receive queue,
     `SleepMutex<DgramQueue<InFlightFile, UnixName, DgramSender>>` (the
     crate's `<F, A, S>`: rights, sender address, sender handle), and an
@@ -10745,16 +10758,18 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     sender's budget: the budget is charged briefly under the receiver's
     queue lock (`send_charged`), and a `recv`, `purge` or `close` credits
     it after releasing that lock.
-  - **Seqpacket (in M9):** a connected pair of `DgramQueue`s with a
-    `Listener`, under the same budget rule. Records keep their boundaries,
-    and the peer's close gives EOF (0) and then `-EPIPE`. gVisor's AF_UNIX
+  - **Seqpacket (in M9):** `lumen-unix::SeqpacketPair`, a connected pair
+    of `DgramQueue`s with a `Listener`, under the same budget rule.
+    Records keep their boundaries. A clean peer close gives receive EOF
+    (0) and send `-EPIPE`; unread data at close sets a reset, consumed
+    once by receive, `SO_ERROR`, or seqpacket send before `-EPIPE`
+    (Linux v6.12 `af_unix.c:2380-2382`). gVisor's AF_UNIX
     tests run every case over stream, datagram and seqpacket, and are
     6,144 of the 8,031 cases that pass natively (A5's reference).
-  - lumen-unix has no seqpacket queue yet: C1 adds it to that crate (the
-    collector's hooks are already there: below).
 - **Locks:** a connection's `pair`, a datagram socket's queue and a
-  listener's lock are section 9's Lock 0: held across one call's user
-  copies (peek, copy out, commit, as a pipe's), one at a time.
+  listener's lock are section 9's Lock 0: receive holds it across
+  peek, copy out and commit (as a pipe does), one at a time. Send copies
+  into private storage before taking the queue lock.
   - lumen-unix never allocates under a queue lock. Growth comes back as
     an outcome: `StreamSendOutcome::NeedBuffer` (a `ByteStorage`, swapped
     in by `grow_buffer`), `StreamSendOutcome::NeedSegment`
@@ -10768,26 +10783,26 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     length before it takes the receiver's queue lock (it must arrive
     whole), then calls `send_charged`.
   - A stream `send` copies a chunk at a time into a 4 KiB stack buffer
-    under the pair lock.
+    before taking the pair lock.
 - **Path names:**
   - **`bind`** makes an `S_IFSOCK` inode with `mode & !umask` through
     `Start::mknod` (section 8's rule 2); a name in use is `-EADDRINUSE`,
-    as Linux's `unix_bind`, and a read-only mount `-EROFS`. Today
-    `mknodat` refuses `S_IFSOCK` with `-EPERM`
-    (`kernel/src/linux/syscall/pipe.rs:89`), and both filesystems' `mknod`
-    refuse every type but regular files and FIFOs
-    (`kernel/src/vfs/tmpfs.rs:850`, `kernel/src/vfs/ext4.rs:4476`). C1
-    adds the socket type to both and to `mknodat`, resolving M8's
-    deviation.
+    as Linux's `unix_bind`, and a read-only mount `-EROFS`. C1 adds
+    `S_IFSOCK` to both filesystems' `mknod` and to `mknodat`, resolving
+    M8's socket-node deviation.
   - **On tmpfs** a new `Node::Socket`. **On ext4,** ext4plus already has
     `FileType::Socket` and `InodeMode::S_IFSOCK`
     (`vendor/ext4plus/src/file_type.rs:33`, `src/inode.rs:133`), so the
     driver writes a socket inode as it writes a FIFO: `i_block` zeroed and
     `EXTENTS` cleared, which `e2fsck` accepts for a special file.
-  - **The bound-socket table,** `UNIX_BOUND: SpinLock<BTreeMap<(DevId, Ino), Weak<UnixSocket>>>`
+  - **The bound-socket table,** `UNIX_BOUND: SpinLock<BTreeMap<(DevId, Ino), BoundSocket>>`
     (a level-10c leaf). `connect` and `sendto` resolve the path to an inode
     (a hard link reaches the same socket), then look up its `(dev, ino)`.
-    An inode with no live socket (a stale node, one left on ext4 by an
+    `BoundSocket` holds a weak socket and a pinned VFS inode. The pin
+    keeps the VFS object identity but does not prevent ext4 disk inode
+    reuse after unlink: lookup must also match `lock_id`. Removed entries
+    are dropped after releasing the table lock because inode destruction
+    may acquire VFS locks. An inode with no live socket (a stale node, one left on ext4 by an
     earlier boot) is `-ECONNREFUSED`, as Linux.
   - **`unlink` while bound** removes the name and frees the path for a new
     `bind` (a new inode). The old socket keeps working (its entry is keyed
@@ -10796,17 +10811,25 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     `-EINVAL` (section 9).
   - `getsockname` reports the path as it was bound.
 - **Abstract names:**
-  - `UNIX_ABSTRACT: SpinLock<BTreeMap<UnixBytes, Weak<UnixSocket>>>`
-    (10c leaf), keyed by the bytes after the leading NUL (lumen-sockabi's
-    `UnixName::Abstract`); a name in use is `-EADDRINUSE`.
+  - `UNIX_ABSTRACT: SpinLock<BTreeMap<AbstractKey, Weak<UnixSocket>>>`
+    (10c leaf), keyed by `(UnixBytes, socket type)` in `AbstractKey`. The
+    bytes follow the leading NUL (`UnixName::Abstract`). Different types
+    may bind the same bytes; a same-type name in use is `-EADDRINUSE`,
+    and a connect with only another type bound is `-ECONNREFUSED`
+    (Linux v6.12 `af_unix.c:221-230`).
   - **Autobind** (`bind` with `addrlen == 2`, or a `connect` or `send` from
     an unbound socket with `SO_PASSCRED`, as Linux's `unix_autobind`)
     takes the next free five-hex-digit abstract name from a wrapping
-    counter (`-ENOSPC` once all 2^20 are taken).
+    counter (`-ENOSPC` once all 2^20 are taken), locking the abstract
+    table for each attempt rather than across the scan.
 - **Credentials:**
   - **`SO_PEERCRED`** is the peer's `{pid, uid, gid}` (its tgid, 0, 0)
     from the `connect` or `socketpair` that made the connection (Linux
-    takes them at connect and listen time).
+    takes them at stream connect and listen time). A listener reports
+    its own listen-time credentials; datagram `connect` sets none, so
+    an ordinary connected datagram returns `{0, -1, -1}`. Socketpairs
+    of every type capture their peer credentials (Linux v6.12
+    `af_unix.c:801,1652,1683,1725`).
   - **`SCM_CREDENTIALS`:** checked by the handler (section 8's
     `SockOps` rules). Every send records the writer's credentials (the
     required `cred: Ucred` of `StreamPair::send` and of `Datagram`); an
@@ -10824,7 +10847,9 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     the queue lock is released (`O_CLOEXEC` with `MSG_CMSG_CLOEXEC`), with
     section 8's truncation and `-EMFILE` rules. `MSG_PEEK` clones the
     rights (new `InFlightFile`s), as Linux's peek duplicates them.
-  - **Releasing without recursion:** a unix socket's release never drops
+  - **Releasing without recursion (C2):** C1 funnels detached data through
+    `dispose` after unlocking; C2 replaces this boundary with deferred
+    disposal. A unix socket's release never drops
     queued rights itself. It drains them under its queue lock and moves
     them onto the current thread's deferred-release list (a `Vec` on the
     kernel `Thread`). The outermost release on that thread then drops the
@@ -10898,7 +10923,8 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
 - **Memory:** `SO_SNDBUF` defaults to 212992 (lumen-unix's
   `DEFAULT_SNDBUF`) with a floor of 4608 (`MIN_SNDBUF`), doubled and
   reported as inet's. Queue growth is charged to section 7's
-  `NET_MEM_CAP`, so a guest's socketpairs can't take the heap.
+  shared `Budget` (boot-sized by `NET_MEM_CAP`), so inet and AF_UNIX
+  together cannot exceed the cap.
   - **Datagram:** `SendBudget` admits a datagram while `used < limit` and
     lets the charge overshoot, as `sock_alloc_send_pskb`; a payload above
     `sndbuf - 32` is `-EMSGSIZE`. Each datagram is charged its length plus
@@ -10915,6 +10941,28 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
   `ktest:lumen_kernel::net::unix::unlink_while_bound_keeps_the_socket_and_frees_the_name`,
   `ktest:lumen_kernel::vfs::ext4::ext4_socket_mknod_writes_a_special_inode`
   (no blocks, no `EXTENTS`; as the FIFO ktest),
+  `ktest:lumen_kernel::net::unix::writer_refunds_wake_before_pollout_watermark`,
+  `ktest:lumen_kernel::net::unix::datagram_poll_relays_peer_queue_space_and_shutdown`,
+  `ktest:lumen_kernel::net::unix::accept_releases_listener_before_wait_and_notify`,
+  `ktest:lumen_kernel::net::unix::blocking_accept_wakes_on_connect`,
+  `ktest:lumen_kernel::net::unix::unlinked_ext4_socket_does_not_capture_reused_inode`,
+  `ktest:lumen_kernel::net::unix::blocked_readers_observe_send_shutdown_and_close`,
+  `ktest:lumen_kernel::net::unix::seqpacket_blocked_connect_wakes_on_accept`,
+  `ktest:lumen_kernel::net::unix::release_frees_abstract_name_while_socket_is_referenced`,
+  `ktest:lumen_kernel::net::unix::datagram_budget_wait_observes_shutdown_and_peer_change`,
+  `ktest:lumen_kernel::net::unix::unix_credentials_abstract_types_and_error_ordering`,
+  `ktest:lumen_kernel::net::unix::af_unix_charges_the_shared_network_budget`,
+  `ktest:lumen_kernel::net::unix::stream_initial_charges_and_sndbuf_errors_preserve_state`,
+  `ktest:lumen_kernel::net::unix::dispose_runs_after_queue_unlock`,
+  `ktest:lumen_kernel::net::unix::dgram_explicit_dead_peer_disconnects_and_error_order`,
+  `ktest:lumen_kernel::net::unix::state_changes_wake_blocked_unix_waiters`,
+  `ktest:lumen_kernel::net::unix::dgram_reset_on_send_and_live_peer_names`,
+  `ktest:lumen_kernel::net::unix::dgram_send_waits_for_budget_before_resolving_peer`,
+  `ktest:lumen_kernel::net::unix::sndbuf_set_while_connecting_applies_to_the_pair`,
+  `ktest:lumen_kernel::net::unix::wait_loop_rechecks_peer_bind_and_seqpacket_reset`,
+  `ktest:lumen_kernel::net::unix::connected_receives_report_the_sender_address`,
+  `scenario:test_net::test_af_unix_without_network_stack`, and
+  `scenario:test_net::test_af_unix_and_scm_rights` (C1 checks). C2 adds
   `ktest:lumen_kernel::net::unix_gc::collects_an_unreachable_in_flight_cycle`
   (two sockets each holding the other in flight, a pipe's write end in
   one of them, both descriptors closed: the collector runs, the pipe's
@@ -13843,7 +13891,10 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   - a path socket on `/tmp` and on the ext4 root, `stat` saying
     `S_IFSOCK`; `unlink` while bound keeps the connection and frees the
     name; autobind's abstract name; `SO_PEERCRED`'s pid; `ECONNREFUSED`
-    for a stale node; shutdown and EOF; `FIONREAD` (C1);
+    for a stale node; shutdown and EOF; `FIONREAD`; `recvfrom`/`recvmsg`
+    source-address reporting on stream, seqpacket and datagram endpoints
+    (bound path/abstract names and length 0 for unbound senders and EOF)
+    (C1);
   - `SCM_RIGHTS`: a pipe end and a socket passed across `fork`ed
     processes, read through the received descriptor;
     `MSG_CMSG_CLOEXEC`; a short control buffer gives `MSG_CTRUNC` and the

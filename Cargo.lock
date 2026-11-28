@@ -532,6 +532,7 @@ dependencies = [
  "lumen-tty",
  "lumen-uart",
  "lumen-ui",
+ "lumen-unix",
  "lumen-vfs",
  "lumen-vm",
  "lumen-wm",

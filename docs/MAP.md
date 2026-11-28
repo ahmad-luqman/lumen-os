@@ -352,7 +352,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `ktest_util`, the ext4 ktest helpers `vfs/tests.rs` and `page_cache.rs`
   share: `FaultCache` (writes failed by number, pair or from one on,
   reads by range or after a write fault), `Mnt`, `mount`, `remount_ro`,
-  `set_clock`, the ktests' clock, `Ext4Shared::now`; `mknod` FIFOs, #386,
+  `set_clock`, the ktests' clock, `Ext4Shared::now`; `mknod` FIFOs (#386) and
+  `S_IFSOCK` special inodes (`i_block` zeroed, `EXTENTS` cleared, #478),
   and `statfs`, #391; #355: a writable mount runs lumen-vfs's
   `check_allocation` through the block cache first, an inconsistency or a
   volume it can't check mounting read-only with one warning, leaks counted
@@ -363,7 +364,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   targets besides pages, #267: `charge`, the cost model, `InodeCharge`,
   `EntryCharge` and `Children`, the only code reserving or giving one back;
   `quota_use`, a mount's `QuotaUse` for `mount`, #324; `mknod` FIFOs with
-  a boxed `FifoSlot` (`Option<Box<FifoSlot>>`), #386, and `statfs`, #391),
+  a boxed `FifoSlot` (`Option<Box<FifoSlot>>`, #386) and `Node::Socket`
+  (`S_IFSOCK`, #478), and `statfs`, #391),
   `vfs/devfs.rs` (`null`, `zero`, `random`, `urandom`, `tty`, `console`,
   `ptmx` with `TerminalOpen::{Ptmx, Alias, Console}` and `terminal_open`, #388, #389;
   `DevKind::MountDir`, the fixed `pts` and `shm` directories other
@@ -573,6 +575,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   warning for an IRQ still in flight) and
   `net/stack.rs` (#474, #475: `NetStack::inner`, boot-reserved weak socket table,
   fixed SocketSets (499,712 bytes each on x86-64) and shared buffer budget;
+  `net/stack.rs` (#474: `NetStack::inner`, boot-reserved weak socket table,
+  fixed SocketSets (499,712 bytes each on x86-64) and a reference to
+  `net::socket_budget()`, initialized by `net::init` before stack startup
+  and shared with AF_UNIX (#478), with use/limit visible even if inet fails;
   about 6.2 MB fixed boot storage measured at #501, plus 196,608 bytes of
   worker vectors (included in the current boot log), excluding the worker
   stack/NIC DMA; port-use counts are `u16`, independent RNG seeds, INFO and
@@ -604,8 +610,44 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `named`), `RecvIo`, `RecvDone`, `SockOps` (with required `disconnect`),
   `block_on`, `sockfs` on `SOCK_DEV` `0:8` with `SockInode` reporting
   `S_IFSOCK` and `socket:[ino]`, `new_socket_file`, and
-  `create_socket`/`create_socketpair` constructor hooks returning
-  `-EAFNOSUPPORT` until C1/C3/C4/C6 plug in).
+  `create_socket`/`create_socketpair` dispatching `AF_UNIX` to `net::unix`
+  (#478), while inet `socketpair` returns `-EOPNOTSUPP` permanently and inet
+  `socket` returns `-EAFNOSUPPORT` until C3/C4/C6 plug in) and
+  `net/unix.rs` (M9 C1, #478: `UnixSocket` behind `SockOps` with immutable
+  `UnixType` and typed `UnixTransport` outside the lock for lock-free
+  exhaustive dispatch; each transport holds one level-10c leaf lock with
+  `Bind`, `PendingShutdown` surviving pre-connect/`Connecting` shutdowns, and
+  generic `ConnPhase<C>`/`UnixConn<P>` over `ConnPair` or `DgramState`;
+  Lock 0 `StreamPair`/`SeqpacketPair`/`DgramQueue`/`Listener`,
+  level-10c `UNIX_BOUND` keyed by `(DevId, Ino)` with `BoundSocket` pins
+  and `lock_id` checks against ext4 inode reuse; `UNIX_ABSTRACT` keyed
+  by `AbstractKey` (bytes and type), 5-hex-digit autobind locking per attempt,
+  a shared listener accept loop releasing Lock 0 before wait/notify and
+  ending blocked accepts on receive shutdown,
+  deferred datagram peer queue-space relays, admission wakeups independent
+  of the quarter-rule poll watermark (on peer reads including coalesced
+  stream writes, `SO_SNDBUF` raises, listener `SHUT_RD`, and dual-head
+  datagram send waits covering sender `SHUT_WR`/budget and receiver peer/queue
+  changes), live endpoint names in `UnixConn::names` and
+  `UnixDgramEndpoint::bound_name` (shared by `DgramSender`) for late-bind
+  `getpeername` and live `unix_copy_addr` source-address reporting across
+  stream, seqpacket and datagram receives (bound path/abstract names, length 0
+  for unbound senders and EOF),
+  `SO_PEERCRED`/`SO_SNDBUF` (reconciled atomically under Lock 0 + state lock
+  on `Connecting -> Connected`), `PeerClosed` mapped to `-EPIPE` without
+  `SIGPIPE` for seqpacket and `-ECONNREFUSED` (disconnecting the connected
+  peer regardless of lookup path) for datagrams, `EMSGSIZE`/pending-reset/
+  `SEND_SHUTDOWN`/sender-budget wait before datagram destination lookup
+  (re-resolving destination across every wait), a single
+  `dispose(impl Disposable)` boundary for C2 deferred disposal, and shared
+  boot-sized socket memory charging via `charge_net_mem`. Regression ktests
+  exercise blocked readers/writers/connect with lock-free assertions and
+  state-change wakes, budget-before-peer-lookup and wait-loop revalidation,
+  `SO_SNDBUF` changes during `Connecting`, connected stream/seqpacket/datagram
+  receive source-address reporting, unlocked drop disposal,
+  credentials, error order, explicit dead-peer disconnect, datagram send
+  resets and live peer names, abstract release with a live Arc and shared
+  budget diagnostics).
 - `crates/lumen-demo`: fixed-point Mandelbrot, dealing image rows to CPUs
   in bands, and Game of Life with its patterns (host-tested; the `life`
   command's and the Life app's, a path dependency of `apps/`, #202).
@@ -926,8 +968,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   semantics, `MSG_PEEK` preserving bytes/fds while clearing a pending
   `Reset` per `sock_error`, `ShutdownHow`, `purge_recv`, `close`/
   `close_reset`/`take_error`/`Reset`/`UndeliveredAncillary::had_unread_bytes`,
-  quarter-rule `writable`, `Readiness::err`, `in_flight_fds`,
-  `for_each_queued_fd`), `DgramQueue<F, A, S>` (message boundaries,
+  quarter-rule `writable`, `Readiness::err`, `can_admit` (matching coalescing
+  admission), `in_flight_fds`, `for_each_queued_fd`), `DgramQueue<F, A, S>` (message boundaries,
   unified `Datagram<F, A, S>` with per-message `DgramPayload` and required
   `cred: Ucred`, no receiver byte cap, `MSG_TRUNC`, `max_dgram_qlen`
   skipped when `peer_is_sender`, `NeedSlot`/`DgramSlotStorage`/`grow_slots`,
@@ -936,7 +978,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   charge — a deliberate deviation from Linux's `skb->truesize` — `DgramPeer`
   without `-EISCONN` plus `may_accept_from`, `purge`/`set_reset`/
   `take_error`/`send_shutdown`/`close`/`DgramUndelivered`,
-  `for_each_queued_fd`), and `Listener<C>` (`clamp_backlog`/`SOMAXCONN`,
+  `recv_with` for fault-safe single-copy reads (#478),
+  `for_each_queued_fd`), `SeqpacketPair<F, S>` (#478: connected pair of
+  `DgramQueue`s with per-direction `SendBudget`, `SeqpacketRecvOutcome`,
+  `MIN_SEQPACKET_SNDBUF`, Linux's sum-of-record-bytes `FIONREAD`,
+  bidirectional `shutdown`/`close`/`close_reset`,
+  `purge_recv`, `grow_slots` and `for_each_queued_fd`), and `Listener<C>` (`clamp_backlog`/`SOMAXCONN`,
   non-allocating `listen` via `ListenerStorage`/`grow_storage`, FIFO
   `accept`, full-backlog `WouldBlock`, `pending`, `close`/
   `PendingConnections`) (host-tested, incl. a Linux-loop randomized model,
@@ -1346,13 +1393,22 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   master and interactive console-to-PTY relay forwarding `SIGWINCH`, #395, #437);
   `tools/linux-m9/` (#471): M9's test programs, built the same way into
   `build/linux/` and staged in both images, sharing `common.rs` (the raw
-  `syscall`, `say!`, argv, `Fail`, `run_checks`): `m9_net`, `m9_unix`,
+  `syscall`, `say!`, argv, `Fail`, `run_checks`, syscall numbers and
+  the sigreturn trampoline): `m9_net`, `m9_unix` (C1
+  #478: `c1` and `c1-blocked` checks for stream/datagram/seqpacket over
+  `socketpair`, `/tmp`/ext4 paths, abstract/autobind, `unlink` while bound,
+  `SO_PEERCRED`, stale-node `ECONNREFUSED`, shutdown/EOF/`SIGPIPE`,
+  `FIONREAD`, zero-length read/recv and reset ordering, explicit datagram
+  destinations, and `ps`-confirmed blocked `connect`; synchronous checks
+  use nonblocking I/O and reap the credential child before accepting so
+  failures report a reason),
   `m9_io` (B5 #476: epoll LT/ET/one-shot, nested and fork waits confirmed
   blocked through ps before writes, timeout floors and normal/interrupted
   pwait mask restoration), `m9_proc` and `dnsd` (B0 skeletons; later issues
   add their checks and C3 implements `dnsd`).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
-  sockets, `AF_UNIX`, ICMP and stress; B0 empty skeleton, #471),
+  sockets, `AF_UNIX`, ICMP and stress; B0 skeleton #471, B2
+  `test_virtio_net_frames` #473, C1 `test_af_unix_and_scm_rights` #478),
   `test_linux_user.py` (M6/M7 ring-3
   entry, faults, ABI, busybox and `dlopen`), `test_linux_proc.py`
   (processes, `fork`/`exec`/shebangs, signals/`sigaltstack`, signal waits,
