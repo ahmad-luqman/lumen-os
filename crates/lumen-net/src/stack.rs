@@ -89,6 +89,14 @@ struct Entry {
     icmp_head: [Option<Vec<u8>>; 2],
     connect_reported: bool,
     auto_bound: bool,
+    /// Linux `SOCK_BINDADDR_LOCK`: set only by an explicit `bind` with a
+    /// nonzero local address (`net/ipv4/ping.c:451`). Shared with UDP, which
+    /// ignores it today (C3's bug, noted on #480).
+    bind_addr_lock: bool,
+    /// Linux `SOCK_BINDPORT_LOCK`: set only by an explicit `bind` with a
+    /// nonzero port/identifier (`net/ipv4/ping.c:453`). Shared with UDP, which
+    /// ignores it today (C3's bug, noted on #480).
+    bind_port_lock: bool,
     bind_order: u64,
     remote_mss: u16,
     time_wait_until: Option<Instant>,
@@ -167,6 +175,8 @@ impl Entry {
             icmp_head: [None, None],
             connect_reported: false,
             auto_bound: false,
+            bind_addr_lock: false,
+            bind_port_lock: false,
             bind_order: 0,
             remote_mss: 536,
             time_wait_until: None,
@@ -507,11 +517,24 @@ impl<D: NetDevice> Stack<D> {
         }
     }
     /// Reserves a local port and installs prepared datagram slots atomically; expires TIME-WAIT using now.
-    pub fn bind(&mut self, id: SockId, req: BindReq, mut preps: Preps<'_>, now: Instant) -> Result<(), NetError> {
+    pub fn bind(&mut self, id: SockId, req: BindReq, preps: Preps<'_>, now: Instant) -> Result<(), NetError> {
+        self.bind_inner(id, req, preps, now, true)
+    }
+    fn bind_inner(
+        &mut self,
+        id: SockId,
+        req: BindReq,
+        mut preps: Preps<'_>,
+        now: Instant,
+        explicit: bool,
+    ) -> Result<(), NetError> {
         self.ports.expire(now);
+        let explicit_port = req.port != 0;
         let e = self.entry(id)?;
         let mut req = Bound::new(req, e.options.v6, e.options.v6only);
-        if e.bound.is_some() {
+        let rebind_ping_ident =
+            !explicit && e.proto == (Proto::IcmpEcho { raw: false }) && e.bound.is_some_and(|b| b.port == 0);
+        if e.bound.is_some() && !rebind_ping_ident {
             return Err(NetError::Inval);
         }
         if let Some(addr) = req.addr {
@@ -562,6 +585,10 @@ impl<D: NetDevice> Stack<D> {
         let order = self.bind_order;
         let e = self.entry_mut(id)?;
         e.bound = Some(bound);
+        if explicit {
+            e.bind_addr_lock = bound.addr.is_some();
+            e.bind_port_lock = explicit_port;
+        }
         e.bind_order = order;
         e.options.v6 = bound.v6;
         e.options.v6only = bound.v6only;
@@ -690,18 +717,32 @@ impl<D: NetDevice> Stack<D> {
             self.touch(id);
             return Err(NetError::InProgress);
         }
-        if bound.is_none() {
+        if let Some(b) = bound {
+            if proto == (Proto::IcmpEcho { raw: false }) && b.port == 0 {
+                match prep {
+                    Some(ConnectPrep::Icmp(p)) => {
+                        self.bind_inner(id, b.request(), Preps::Icmp(&mut core::iter::once(p)), now, false)?
+                    }
+                    Some(_) => return Err(NetError::Inval),
+                    None => return Err(NetError::NoBufs),
+                }
+            } else if self.entry(id)?.handles[i].is_none() {
+                self.missing_datagram(id, i, prep.ok_or(NetError::NoBufs)?)?;
+            }
+        } else {
             // Connecting selects one interface, unlike a wildcard bind.
             let local = self.iface_addr(iface, remote.addr.is_ipv6()).ok_or(NetError::AddrNotAvail)?;
             let req = BindReq { addr: Some(local), ..BindReq::default() };
             match prep {
-                Some(ConnectPrep::Udp(p)) => self.bind(id, req, Preps::Udp(&mut core::iter::once(p)), now)?,
-                Some(ConnectPrep::Icmp(p)) => self.bind(id, req, Preps::Icmp(&mut core::iter::once(p)), now)?,
+                Some(ConnectPrep::Udp(p)) => {
+                    self.bind_inner(id, req, Preps::Udp(&mut core::iter::once(p)), now, false)?
+                }
+                Some(ConnectPrep::Icmp(p)) => {
+                    self.bind_inner(id, req, Preps::Icmp(&mut core::iter::once(p)), now, false)?
+                }
                 Some(_) => return Err(NetError::Inval),
                 None => return Err(NetError::NoBufs),
             }
-        } else if self.entry(id)?.handles[i].is_none() {
-            self.missing_datagram(id, i, prep.ok_or(NetError::NoBufs)?)?;
         }
         let e = self.entry_mut(id)?;
         e.peer = Some(remote);
@@ -725,15 +766,43 @@ impl<D: NetDevice> Stack<D> {
                     })
             })
     }
-    /// Clears a UDP peer filter while retaining its local binding.
+    /// Clears a UDP or ICMP peer filter. For ping sockets without an explicit
+    /// nonzero identifier bind (`SOCK_BINDPORT_LOCK`, Linux v6.12
+    /// `net/ipv4/ping.c:451-453,1007`, `net/ipv4/udp.c:1950-1960`), also
+    /// releases the auto-bound identifier and its transport storage while
+    /// preserving an explicitly bound local address (`SOCK_BINDADDR_LOCK`)
+    /// with port 0.
     pub fn disconnect(&mut self, id: SockId) -> Result<(), NetError> {
-        let e = self.entry_mut(id)?;
-        if e.proto != Proto::Udp {
+        let e = self.entry(id)?;
+        if e.proto == Proto::Tcp {
             return Err(NetError::OpNotSupp);
         }
+        let release_ping_binding = e.proto == (Proto::IcmpEcho { raw: false }) && !e.bind_port_lock;
+        let handles = e.handles;
+        if release_ping_binding {
+            for (i, h) in handles.into_iter().enumerate() {
+                if let Some(h) = h {
+                    self.interfaces[i].as_mut().unwrap().remove(h);
+                }
+            }
+            self.ports.release(id);
+        }
+        let e = self.entry_mut(id)?;
         e.peer = None;
         e.connected = false;
-        e.iface = bound_iface(e.bound);
+        if release_ping_binding {
+            e.bound = if e.bind_addr_lock { e.bound.map(|b| Bound { port: 0, ..b }) } else { None };
+            e.handles = [None; 2];
+            e.charges = [None, None];
+            e.iface = bound_iface(e.bound);
+            e.heads = [Head::default(); 2];
+            e.sequence = e.sequence.map(|n| n.wrapping_add(1));
+            e.icmp_head = [None, None];
+            e.icmp_destinations = [Destinations::default(); 2];
+            e.bind_order = 0;
+        } else {
+            e.iface = bound_iface(e.bound);
+        }
         self.touch(id);
         Ok(())
     }
@@ -1561,6 +1630,51 @@ impl<D: NetDevice> Stack<D> {
         r.hup = closed || (e.wr && r.rdhup);
         r
     }
+    /// Returns whether a send of `len` bytes to `to` (or the connected peer)
+    /// can proceed without blocking on `to`'s routed interface.
+    ///
+    /// Unlike [`Self::readiness`], which reports Linux-style aggregate socket
+    /// writability across installed interfaces for `poll`/`epoll`, this checks
+    /// only the interface that [`Self::send`] will use, plus pending errors,
+    /// write shutdown, stale handles, missing handles, oversized lengths, and
+    /// unaddressed/unroutable destinations that return immediately instead of
+    /// blocking. For smoltcp's `PacketBuffer`, a non-empty ring may reject
+    /// `len` due to wrap-around fragmentation even when `can_send()` is true,
+    /// so non-empty queues require at least `2 * len` free payload bytes (an
+    /// empty queue always resets to full contiguous capacity).
+    pub fn writable_to(&self, id: SockId, to: Option<IpEndpoint>, len: usize) -> bool {
+        let Ok(e) = self.entry(id) else {
+            return true;
+        };
+        if e.error.is_some() || e.wr {
+            return true;
+        }
+        if e.proto == Proto::Tcp {
+            return self.readiness(id).writable;
+        }
+        let Some(remote) = to.or(e.peer) else {
+            return true;
+        };
+        let Ok((_, iface)) = self.resolve(id, remote) else {
+            return true;
+        };
+        let i = iface.index();
+        let Some(h) = e.handles[i] else {
+            return true;
+        };
+        let sockets = &self.interfaces[i].as_ref().unwrap().sockets;
+        let (can_send, queued, cap) = if e.proto == Proto::Udp {
+            let s = sockets.get::<udp::Socket>(h);
+            (s.can_send(), s.send_queue(), s.payload_send_capacity())
+        } else {
+            let s = sockets.get::<icmp::Socket>(h);
+            (s.can_send(), s.send_queue(), s.payload_send_capacity())
+        };
+        if len > cap {
+            return true;
+        }
+        can_send && (queued == 0 || cap.saturating_sub(queued) >= len.saturating_mul(2))
+    }
     /// Takes the pending SO_ERROR once, or None for a stale identity.
     pub fn take_error(&mut self, id: SockId) -> Option<NetError> {
         self.entry_mut(id).ok()?.error.take()
@@ -1607,7 +1721,7 @@ impl<D: NetDevice> Stack<D> {
             NetOpt::KeepIntvl(v) if v > Duration::ZERO && v <= Duration::from_secs(32767) => e.options.interval = v,
             NetOpt::KeepCnt(v) if (1..=127).contains(&v) => e.options.count = v,
             NetOpt::Linger(v) => e.options.linger = v,
-            NetOpt::Ttl(v) if v != 0 => e.options.ttl = v,
+            NetOpt::Ttl(v) if v != 0 || e.options.v6 => e.options.ttl = v,
             NetOpt::Tos(v) => e.options.tos = v,
             NetOpt::Broadcast(v) => e.options.broadcast = v,
             NetOpt::V6Only(v) if e.bound.is_none() && e.options.v6 => {
@@ -1629,9 +1743,9 @@ impl<D: NetDevice> Stack<D> {
                 if let Some(h) = h {
                     let sockets = &mut self.interfaces[i].as_mut().unwrap().sockets;
                     if proto == Proto::Udp {
-                        sockets.get_mut::<udp::Socket>(h).set_hop_limit(Some(ttl));
+                        sockets.get_mut::<udp::Socket>(h).set_hop_limit(smoltcp_hop_limit(ttl));
                     } else {
-                        sockets.get_mut::<icmp::Socket>(h).set_hop_limit(Some(ttl));
+                        sockets.get_mut::<icmp::Socket>(h).set_hop_limit(smoltcp_hop_limit(ttl));
                     }
                 }
             }
@@ -1700,7 +1814,7 @@ impl<D: NetDevice> Stack<D> {
             return;
         };
         s.set_nagle_enabled(!o.nodelay);
-        s.set_hop_limit(Some(o.ttl));
+        s.set_hop_limit(smoltcp_hop_limit(o.ttl));
     }
     fn apply_keepalive(&mut self, id: SockId, now: Instant) {
         let active =
@@ -2115,30 +2229,34 @@ impl<D: NetDevice> Stack<D> {
             return Err(NetError::Acces);
         }
         let header = if remote.addr.is_ipv4() { 20 } else { 40 } + if proto == Proto::Udp { 8 } else { 0 };
-        if data.len() > self.ip_mtu(iface).saturating_sub(header) {
+        if data.len() > self.ip_mtu(iface).saturating_sub(header)
+            || matches!(proto, Proto::IcmpEcho { .. }) && data.len() > ICMP_PAYLOAD_MAX
+        {
             return Err(NetError::MsgSize);
         }
-        if matches!(proto, Proto::IcmpEcho { .. }) && (data.len() < 8 || !matches!(data[0], 8 | 128)) {
+        let expected_type = if remote.addr.is_ipv4() { 8 } else { 128 };
+        if matches!(proto, Proto::IcmpEcho { .. }) && (data.len() < 8 || data[0] != expected_type || data[1] != 0) {
             return Err(NetError::Inval);
         }
-        if self.entry(id)?.bound.is_none() {
-            let mut req = self.unbound_req(id)?;
-            if proto == (Proto::IcmpEcho { raw: true }) {
-                req.port = u16::from_be_bytes([data[4], data[5]]);
+        match self.entry(id)?.bound {
+            None => {
+                let mut req = self.unbound_req(id)?;
+                if proto == (Proto::IcmpEcho { raw: true }) {
+                    req.port = u16::from_be_bytes([data[4], data[5]]);
+                }
+                self.bind_inner(id, req.request(), preps, now, false)?;
             }
-            self.bind(id, req.request(), preps, now)?;
-        } else if self.entry(id)?.handles[i].is_none() {
-            self.missing_datagram(id, i, preps.next().ok_or(NetError::NoBufs)?)?;
+            Some(b) if proto == (Proto::IcmpEcho { raw: false }) && b.port == 0 => {
+                self.bind_inner(id, b.request(), preps, now, false)?;
+            }
+            Some(_) if self.entry(id)?.handles[i].is_none() => {
+                self.missing_datagram(id, i, preps.next().ok_or(NetError::NoBufs)?)?;
+            }
+            Some(_) => {}
         }
         let e = self.entry(id)?;
         let h = e.handles[i].ok_or(NetError::NoBufs)?;
         let ident = e.bound.unwrap().port;
-        let local = self
-            .local_endpoint(id)
-            .map(|p| canonical(p.addr))
-            .filter(|a| !a.is_unspecified())
-            .or_else(|| self.iface_addr(iface, remote.addr.is_ipv6()))
-            .ok_or(NetError::AddrNotAvail)?;
         match e.proto {
             Proto::Udp => {
                 let s = self.interfaces[i].as_mut().unwrap().sockets.get_mut::<udp::Socket>(h);
@@ -2161,12 +2279,10 @@ impl<D: NetDevice> Stack<D> {
                 })?;
                 out.copy_from_slice(data);
                 if !raw {
+                    // smoltcp 0.14 socket/icmp.rs:626,650 re-parses the queued
+                    // packet and re-emits it from its Repr on dispatch,
+                    // recomputing the ICMPv4/ICMPv6 checksum unconditionally.
                     out[4..6].copy_from_slice(&ident.to_be_bytes());
-                    if remote.addr.is_ipv4() {
-                        smoltcp::wire::Icmpv4Packet::new_unchecked(out).fill_checksum();
-                    } else if let (IpAddress::Ipv6(src), IpAddress::Ipv6(dst)) = (local, remote.addr) {
-                        smoltcp::wire::Icmpv6Packet::new_unchecked(out).fill_checksum(&src, &dst);
-                    }
                 }
             }
             Proto::Tcp => unreachable!(),
@@ -2446,14 +2562,21 @@ fn bound_iface(req: Option<Bound>) -> Option<IfaceId> {
     req.and_then(|b| b.addr.map(|a| if loopback(a) { IfaceId::Lo } else { IfaceId::Eth0 }))
 }
 
+/// smoltcp 0.14 `set_hop_limit(Some(0))` panics even for IPv6 sockets
+/// (`socket/{icmp,udp,tcp}.rs`). Store and report 0 for `IPV6_UNICAST_HOPS`
+/// while clamping the wire value passed to smoltcp to 1.
+fn smoltcp_hop_limit(ttl: u8) -> Option<u8> {
+    Some(ttl.max(1))
+}
+
 fn configure_datagram(prep: &mut ConnectPrep, proto: Proto, req: Bound, i: usize, ttl: u8) -> Result<(), NetError> {
     match (prep, proto) {
         (ConnectPrep::Udp(p), Proto::Udp) => {
-            p.socket.set_hop_limit(Some(ttl));
+            p.socket.set_hop_limit(smoltcp_hop_limit(ttl));
             p.socket.bind(listen_endpoint(req, i)).map_err(|_| NetError::Inval)
         }
         (ConnectPrep::Icmp(p), Proto::IcmpEcho { raw }) => {
-            p.socket.set_hop_limit(Some(ttl));
+            p.socket.set_hop_limit(smoltcp_hop_limit(ttl));
             if raw { Ok(()) } else { p.socket.bind(icmp::Endpoint::Ident(req.port)).map_err(|_| NetError::Inval) }
         }
         _ => Err(NetError::Inval),
@@ -2548,5 +2671,201 @@ mod diagnostic_tests {
         stack.configure_eth(None, None).unwrap();
         assert!(stack.interface_addresses(IfaceId::Eth0).is_empty());
         assert_eq!(stack.interface_addresses(IfaceId::Lo).len(), 2);
+    }
+
+    use alloc::boxed::Box;
+
+    #[test]
+    fn icmp_disconnect_releases_unbound_identifier_and_keeps_explicit_bind() {
+        // Linux v6.12 net/ipv4/ping.c:453,1007 and net/ipv4/udp.c:1950-1960:
+        // ping_prot.disconnect (__udp_disconnect) keeps the identifier only
+        // when SOCK_BINDPORT_LOCK was set by an explicit nonzero bind.
+        for family in [Family::V4, Family::V6] {
+            let v6 = family == Family::V6;
+            let req = [if v6 { 128 } else { 8 }, 0, 0, 0, 0xbe, 0xef, 0, 1];
+            let peer = IpEndpoint::new(loopback_addr(v6), 4321);
+
+            // 1. Connected-only ping socket: disconnect releases the identifier;
+            //    the next send allocates a fresh one.
+            let mut stack =
+                Stack::<Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 483).unwrap();
+            let budget = Box::leak(Box::new(Budget::new(100_000)));
+            let id = stack.open(family, Proto::IcmpEcho { raw: false }).unwrap();
+            stack.connect(id, peer, Some(ConnectPrep::Icmp(prepare_icmp(budget).unwrap())), Instant::ZERO).unwrap();
+            let first_ident = stack.local_endpoint(id).unwrap().port;
+            assert_ne!(first_ident, 0);
+            assert_eq!(stack.remote_endpoint(id), Some(peer));
+            assert_eq!(stack.port_count(), 1);
+            stack.disconnect(id).unwrap();
+            assert_eq!(stack.remote_endpoint(id), None);
+            assert_eq!(stack.local_endpoint(id), None);
+            assert_eq!(stack.port_count(), 0);
+            assert_eq!(budget.used(), 0);
+            assert_eq!(stack.send(id, &req, None, Preps::None, Instant::ZERO), Err(NetError::DestAddrReq));
+            assert_eq!(stack.preps_needed(id, PrepFor::Send(Some(peer))), 1);
+            stack
+                .send(
+                    id,
+                    &req,
+                    Some(peer),
+                    Preps::Icmp(&mut [prepare_icmp(budget).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            let second_ident = stack.local_endpoint(id).unwrap().port;
+            assert_ne!(second_ident, 0);
+            assert_ne!(second_ident, first_ident);
+            stack.close(id, false, Instant::ZERO);
+            assert_eq!(budget.used(), 0);
+
+            // 2. Explicit zero-port bind with wildcard address: neither lock
+            //    is set, so disconnect releases the auto-chosen identifier and
+            //    clears the bound address.
+            let id = stack.open(family, Proto::IcmpEcho { raw: false }).unwrap();
+            stack
+                .bind(
+                    id,
+                    BindReq { port: 0, ..BindReq::default() },
+                    Preps::Icmp(&mut [prepare_icmp(budget).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            let zero_bind_ident = stack.local_endpoint(id).unwrap().port;
+            assert_ne!(zero_bind_ident, 0);
+            stack.connect(id, peer, None, Instant::ZERO).unwrap();
+            stack.disconnect(id).unwrap();
+            assert_eq!(stack.local_endpoint(id), None);
+            assert_eq!(stack.port_count(), 0);
+            assert_eq!(budget.used(), 0);
+            stack.close(id, false, Instant::ZERO);
+
+            // 2b. Explicit nonzero address with zero port (bind(127.0.0.2:0) /
+            //     bind([::1]:0), connect, disconnect): SOCK_BINDADDR_LOCK keeps
+            //     the address while releasing the auto-chosen identifier; the
+            //     next send re-allocates a fresh identifier on that address.
+            let explicit_addr = if v6 { IpAddress::Ipv6(Ipv6Address::LOCALHOST) } else { IpAddress::v4(127, 0, 0, 2) };
+            let id = stack.open(family, Proto::IcmpEcho { raw: false }).unwrap();
+            stack
+                .bind(
+                    id,
+                    BindReq { addr: Some(explicit_addr), port: 0, ..BindReq::default() },
+                    Preps::Icmp(&mut [prepare_icmp(budget).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            let addr_bind_ident = stack.local_endpoint(id).unwrap().port;
+            assert_ne!(addr_bind_ident, 0);
+            assert_eq!(stack.local_endpoint(id).unwrap().addr, explicit_addr);
+            stack.connect(id, peer, None, Instant::ZERO).unwrap();
+            stack.disconnect(id).unwrap();
+            assert_eq!(stack.remote_endpoint(id), None);
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 0)));
+            assert_eq!(stack.port_count(), 0);
+            assert_eq!(budget.used(), 0);
+            assert_eq!(
+                stack.bind(
+                    id,
+                    BindReq { addr: Some(explicit_addr), port: 0, ..BindReq::default() },
+                    Preps::None,
+                    Instant::ZERO
+                ),
+                Err(NetError::Inval)
+            );
+            assert_eq!(stack.preps_needed(id, PrepFor::Send(Some(peer))), 1);
+            stack
+                .send(
+                    id,
+                    &req,
+                    Some(peer),
+                    Preps::Icmp(&mut [prepare_icmp(budget).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            let reallocated = stack.local_endpoint(id).unwrap();
+            assert_eq!(reallocated.addr, explicit_addr);
+            assert_ne!(reallocated.port, 0);
+            assert_ne!(reallocated.port, addr_bind_ident);
+            // Re-disconnect and reconnect: connect also re-allocates an
+            // identifier while preserving the explicitly bound address.
+            stack.disconnect(id).unwrap();
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 0)));
+            assert_eq!(stack.preps_needed(id, PrepFor::Connect(peer)), 1);
+            stack.connect(id, peer, Some(ConnectPrep::Icmp(prepare_icmp(budget).unwrap())), Instant::ZERO).unwrap();
+            let reconnected = stack.local_endpoint(id).unwrap();
+            assert_eq!(reconnected.addr, explicit_addr);
+            assert_ne!(reconnected.port, 0);
+            assert_ne!(reconnected.port, reallocated.port);
+            stack.close(id, false, Instant::ZERO);
+            assert_eq!(budget.used(), 0);
+
+            // 3. Explicit nonzero bind: SOCK_BINDPORT_LOCK keeps the identifier
+            //    and transport storage across disconnect.
+            let id = stack.open(family, Proto::IcmpEcho { raw: false }).unwrap();
+            stack
+                .bind(
+                    id,
+                    BindReq { port: 0x483, ..BindReq::default() },
+                    Preps::Icmp(&mut [prepare_icmp(budget).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            stack.connect(id, peer, None, Instant::ZERO).unwrap();
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(loopback_addr(v6), 0x483)));
+            let used = budget.used();
+            assert_eq!(stack.remote_endpoint(id), Some(peer));
+            stack.disconnect(id).unwrap();
+            assert_eq!(stack.remote_endpoint(id), None);
+            let unspec =
+                if v6 { IpAddress::Ipv6(Ipv6Address::UNSPECIFIED) } else { IpAddress::Ipv4(Ipv4Address::UNSPECIFIED) };
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(unspec, 0x483)));
+            assert_eq!(budget.used(), used);
+            assert_eq!(stack.send(id, &req, None, Preps::None, Instant::ZERO), Err(NetError::DestAddrReq));
+            stack.connect(id, peer, None, Instant::ZERO).unwrap();
+            assert_eq!(stack.remote_endpoint(id), Some(peer));
+            assert_eq!(stack.local_endpoint(id).unwrap().port, 0x483);
+            stack.close(id, false, Instant::ZERO);
+            assert_eq!(budget.used(), 0);
+
+            // 4. Raw socket: disconnect clears peer while keeping its transport.
+            let id = stack.open(family, Proto::IcmpEcho { raw: true }).unwrap();
+            stack.connect(id, peer, Some(ConnectPrep::Icmp(prepare_icmp(budget).unwrap())), Instant::ZERO).unwrap();
+            let used = budget.used();
+            assert_eq!(stack.remote_endpoint(id), Some(peer));
+            stack.disconnect(id).unwrap();
+            assert_eq!(stack.remote_endpoint(id), None);
+            assert_eq!(budget.used(), used);
+            assert_eq!(stack.send(id, &req, None, Preps::None, Instant::ZERO), Err(NetError::DestAddrReq));
+            stack.connect(id, peer, None, Instant::ZERO).unwrap();
+            assert_eq!(stack.remote_endpoint(id), Some(peer));
+            stack.close(id, false, Instant::ZERO);
+            assert_eq!(budget.used(), 0);
+        }
+    }
+
+    #[test]
+    fn ipv6_hop_limit_zero_is_stored_and_ipv4_ttl_zero_is_rejected() {
+        let mut stack = Stack::<Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 483).unwrap();
+        let budget = Box::leak(Box::new(Budget::new(100_000)));
+        let v4 = stack.open(Family::V4, Proto::IcmpEcho { raw: false }).unwrap();
+        assert_eq!(stack.set_opt(v4, NetOpt::Ttl(0), Instant::ZERO), Err(NetError::Inval));
+        assert_eq!(stack.get_opt(v4, OptQuery::Ttl), Ok(NetOpt::Ttl(64)));
+
+        let v6 = stack.open(Family::V6, Proto::IcmpEcho { raw: false }).unwrap();
+        stack.set_opt(v6, NetOpt::Ttl(0), Instant::ZERO).unwrap();
+        assert_eq!(stack.get_opt(v6, OptQuery::Ttl), Ok(NetOpt::Ttl(0)));
+        // Installing and updating the smoltcp transport with ttl == 0 must not panic.
+        stack
+            .bind(
+                v6,
+                BindReq { port: 0, ..BindReq::default() },
+                Preps::Icmp(&mut [prepare_icmp(budget).unwrap()].into_iter()),
+                Instant::ZERO,
+            )
+            .unwrap();
+        stack.set_opt(v6, NetOpt::Ttl(0), Instant::ZERO).unwrap();
+        assert_eq!(stack.get_opt(v6, OptQuery::Ttl), Ok(NetOpt::Ttl(0)));
+        stack.close(v6, false, Instant::ZERO);
+        stack.close(v4, false, Instant::ZERO);
+        assert_eq!(budget.used(), 0);
     }
 }

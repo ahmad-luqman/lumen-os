@@ -1135,3 +1135,133 @@ fn dhcp_wire_lease_sets_address_route_and_dns_and_expiry_clears_them() {
     assert_eq!(s.eth_default_router(), None);
     assert_eq!(s.gateway, None);
 }
+
+#[test]
+fn ping_transmitted_echo_has_valid_checksum_after_identifier_rewrite() {
+    // Linux v6.12 net/ipv4/ping.c:816 (ping_v4_sendmsg) and net/ipv6/ping.c
+    // (ping_v6_sendmsg) overwrite the echo identifier and transmit a valid
+    // checksum; this guards smoltcp's dispatch-time checksum recomputation.
+    use smoltcp::wire::{Icmpv4Packet, Icmpv6Packet, IpProtocol, Ipv4Packet, Ipv6Packet};
+    for v6 in [false, true] {
+        let mut s = stack();
+        let b = budget();
+        let id = s.open(if v6 { Family::V6 } else { Family::V4 }, Proto::IcmpEcho { raw: false }).unwrap();
+        let mut req = [0x5a; 16];
+        req[0] = if v6 { 128 } else { 8 };
+        req[1] = 0;
+        // Deliberately wrong checksum and caller-supplied identifier.
+        req[2..4].copy_from_slice(&[0x12, 0x34]);
+        req[4..6].copy_from_slice(&0xbeefu16.to_be_bytes());
+        req[6..8].copy_from_slice(&7u16.to_be_bytes());
+        s.send(
+            id,
+            &req,
+            Some(IpEndpoint::new(loopback_addr(v6), 0)),
+            Preps::Icmp(&mut [prepare_icmp(b).unwrap()].into_iter()),
+            Instant::ZERO,
+        )
+        .unwrap();
+        let ident = s.local_endpoint(id).unwrap().port;
+        assert_ne!(ident, 0);
+        assert_ne!(ident, 0xbeef);
+        let _ = s.poll_round(Instant::ZERO);
+        let (rx, _) = s.lo.receive(Instant::ZERO).expect("ping echo request was transmitted");
+        rx.consume(|data| {
+            if v6 {
+                let ip = Ipv6Packet::new_checked(data).unwrap();
+                assert_eq!(ip.next_header(), IpProtocol::Icmpv6);
+                let icmp = Icmpv6Packet::new_checked(ip.payload()).unwrap();
+                assert_eq!(ip.payload()[0], 128);
+                assert_eq!(&ip.payload()[4..6], &ident.to_be_bytes());
+                assert!(icmp.verify_checksum(&ip.src_addr(), &ip.dst_addr()));
+            } else {
+                let ip = Ipv4Packet::new_checked(data).unwrap();
+                assert_eq!(ip.next_header(), IpProtocol::Icmp);
+                let icmp = Icmpv4Packet::new_checked(ip.payload()).unwrap();
+                assert_eq!(ip.payload()[0], 8);
+                assert_eq!(&ip.payload()[4..6], &ident.to_be_bytes());
+                assert!(icmp.verify_checksum());
+            }
+        });
+    }
+}
+
+#[test]
+fn writable_to_tracks_destination_interface_and_payload_capacity() {
+    let mut s = stack();
+    eth(&mut s, 0);
+    let b = budget();
+    let lo_dest = IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 0);
+    let eth_dest = IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 0);
+    let unroutable = IpEndpoint::new(IpAddress::v4(192, 0, 2, 1), 0);
+    let echo = [8, 0, 0, 0, 0x12, 0x34, 0, 1];
+
+    // 1. Unconnected wildcard ping socket with both lo and eth0 handles:
+    //    filling lo's 8-slot ICMP TX queue leaves eth0 writable, so
+    //    readiness().writable stays true while writable_to(lo) is false.
+    let id = s.open(Family::V4, Proto::IcmpEcho { raw: false }).unwrap();
+    let preps = [prepare_icmp(b).unwrap(), prepare_icmp(b).unwrap()];
+    s.bind(id, BindReq::default(), Preps::Icmp(&mut preps.into_iter()), Instant::ZERO).unwrap();
+    assert_eq!(s.socket_count(), 2);
+    for _ in 0..8 {
+        assert_eq!(s.send(id, &echo, Some(lo_dest), Preps::None, Instant::ZERO), Ok(echo.len()));
+    }
+    assert_eq!(s.send(id, &echo, Some(lo_dest), Preps::None, Instant::ZERO), Err(NetError::WouldBlock));
+    assert!(s.readiness(id).writable, "aggregate POLLOUT stays true while eth0 is writable");
+    assert!(!s.writable_to(id, Some(lo_dest), echo.len()), "lo TX is full");
+    assert!(s.writable_to(id, Some(eth_dest), echo.len()), "eth0 TX still has space");
+    assert!(s.writable_to(id, None, echo.len()), "missing destination fails immediately");
+    assert!(s.writable_to(id, Some(unroutable), echo.len()), "unroutable destination fails immediately");
+    assert_eq!(s.send(id, &echo, Some(eth_dest), Preps::None, Instant::ZERO), Ok(echo.len()));
+
+    // Draining lo makes lo writable again.
+    while s.poll_round(Instant::ZERO).more {}
+    assert!(s.writable_to(id, Some(lo_dest), echo.len()));
+    assert_eq!(s.send(id, &echo, Some(lo_dest), Preps::None, Instant::ZERO), Ok(echo.len()));
+    while s.poll_round(Instant::ZERO).more {}
+
+    // 2. Payload-byte exhaustion on lo while metadata slots are still free:
+    //    3000 bytes queued in a 4096-byte TX buffer rejects a 2000-byte send
+    //    with WouldBlock, and writable_to reports false until lo drains.
+    let mut big_a = [0x5a; 3000];
+    big_a[0] = 8;
+    big_a[1] = 0;
+    let mut big_b = [0x5a; 2000];
+    big_b[0] = 8;
+    big_b[1] = 0;
+    assert_eq!(s.send(id, &big_a, Some(lo_dest), Preps::None, Instant::ZERO), Ok(big_a.len()));
+    assert_eq!(s.send(id, &big_b, Some(lo_dest), Preps::None, Instant::ZERO), Err(NetError::WouldBlock));
+    assert!(!s.writable_to(id, Some(lo_dest), big_b.len()));
+    while s.poll_round(Instant::ZERO).more {}
+    assert!(s.writable_to(id, Some(lo_dest), big_b.len()));
+    assert_eq!(s.send(id, &big_b, Some(lo_dest), Preps::None, Instant::ZERO), Ok(big_b.len()));
+    while s.poll_round(Instant::ZERO).more {}
+
+    // 3. Connected ping socket routes None via peer; SHUT_WR alone wakes waits.
+    s.connect(id, lo_dest, None, Instant::ZERO).unwrap();
+    for _ in 0..8 {
+        assert_eq!(s.send(id, &echo, None, Preps::None, Instant::ZERO), Ok(echo.len()));
+    }
+    assert!(!s.writable_to(id, None, echo.len()));
+    assert!(!s.readiness(id).writable);
+    s.shutdown(id, Shut::Wr, Instant::ZERO).unwrap();
+    assert!(!s.readiness(id).hup, "SHUT_WR without SHUT_RD does not set hup");
+    assert!(s.writable_to(id, None, echo.len()), "SHUT_WR wakes blocked sender for EPIPE");
+    assert_eq!(s.send(id, &echo, None, Preps::None, Instant::ZERO), Err(NetError::Pipe));
+    s.close(id, false, Instant::ZERO);
+
+    // 4. Unconnected wildcard UDP socket shares the same per-destination query (for C3).
+    let udp = s.open(Family::V4, Proto::Udp).unwrap();
+    let upreps = [prepare_udp(b, BufSizes::default()).unwrap(), prepare_udp(b, BufSizes::default()).unwrap()];
+    s.bind(udp, BindReq::default(), Preps::Udp(&mut upreps.into_iter()), Instant::ZERO).unwrap();
+    let lo_udp = IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 9999);
+    let eth_udp = IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 9999);
+    for _ in 0..32 {
+        assert_eq!(s.send(udp, b"x", Some(lo_udp), Preps::None, Instant::ZERO), Ok(1));
+    }
+    assert_eq!(s.send(udp, b"x", Some(lo_udp), Preps::None, Instant::ZERO), Err(NetError::WouldBlock));
+    assert!(s.readiness(udp).writable);
+    assert!(!s.writable_to(udp, Some(lo_udp), 1));
+    assert!(s.writable_to(udp, Some(eth_udp), 1));
+    s.close(udp, false, Instant::ZERO);
+}

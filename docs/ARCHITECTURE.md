@@ -4790,7 +4790,11 @@ queued payloads are zero length.
 **ICMP (C6).** `auto-icmp-echo-reply` answers echo requests on both
 interfaces.
 - Ping and raw transports apply the saved TTL at creation; later `Ttl`
-  option changes update every existing handle's hop limit.
+  option changes update every existing handle's hop limit. `IPV6_UNICAST_HOPS`
+  accepts `0` (Linux **v6.12**, `net/ipv6/ipv6_sockglue.c`, `do_ipv6_setsockopt`;
+  `IP_TTL` still rejects `0` with `-EINVAL` per `net/ipv4/ip_sockglue.c`).
+  **Deviation:** smoltcp 0.14 panics on `set_hop_limit(Some(0))` even for IPv6,
+  so `0` is stored and read back while transmitted packets use hop limit 1.
 - Receive filtering checks the queued packet's destination against a specific
   local bind before caching it (Linux **v6.12**, `net/ipv4/ping.c`,
   `ping_lookup`, lines 194–218, for IPv4 and IPv6). Raw sockets also check
@@ -4811,14 +4815,28 @@ interfaces.
 - **Ping sockets** (`SOCK_DGRAM` with `IPPROTO_ICMP` or `IPPROTO_ICMPV6`):
   a smoltcp ICMP socket bound to the socket's identifier (its "port":
   from `bind`, or a free one in 1–65535). It sends
-  the caller's echo request after replacing bytes 4–5 with that identifier
-  and recomputing the checksum (Linux **v6.12**, `net/ipv4/ping.c`,
-  `ping_get_port`, lines 78–103, and `ping_v4_sendmsg`, line 816). `recv` returns the
+  the caller's echo request after replacing bytes 4–5 with that identifier;
+  smoltcp 0.14 (`socket/icmp.rs:626,650`) re-parses and re-emits queued ICMP
+  packets on dispatch, recomputing the checksum (Linux **v6.12**,
+  `net/ipv4/ping.c`, `ping_get_port`, lines 78–103, and `ping_v4_sendmsg`,
+  line 816; `net/ipv6/ping.c`, `ping_v6_sendmsg`). `connect` keeps the caller's
+  peer port (`net/ipv4/datagram.c:72`, `net/ipv6/datagram.c:248`) so
+  `getpeername` returns it. `disconnect` (`net/ipv4/ping.c:451-453,1007`,
+  `net/ipv4/udp.c:1950-1960`) releases the identifier unless an explicit
+  nonzero identifier bind (`SOCK_BINDPORT_LOCK`) was made, and keeps an
+  explicitly bound local address (`SOCK_BINDADDR_LOCK`) with port `0`.
+  **Deviation:** disconnecting a ping socket without `SOCK_BINDPORT_LOCK`
+  removes its smoltcp ICMP transport to unbind the identifier, discarding any
+  queued replies (Linux keeps `sk_receive_queue`); explicitly nonzero-bound
+  ping sockets and raw sockets keep their queued replies across `disconnect`.
+  `recv` returns the
   ICMP message without an IP header. smoltcp's ICMP socket accepts both
   directions for its identifier, so lumen-net drops echo **requests** from
   a ping socket's queue, leaving replies. Every gid may open one, a
   deviation from Linux's default `net.ipv4.ping_group_range`, which admits
-  none (Lumen runs everyone as root).
+  none (Lumen has no sysctl or gid checks). Ping sockets receive no ICMP
+  error reports (Linux **v6.12**, `net/ipv4/ping.c`, `ping_err`, lines
+  585–599): a documented deviation.
 - **`SOCK_RAW` with `IPPROTO_ICMP` or `IPPROTO_ICMPV6`, echo only**
   (busybox `ping` as root opens `SOCK_RAW` protocol 1: the census). The
   socket binds its ICMP socket to the identifier of the first echo
@@ -4835,8 +4853,13 @@ interfaces.
   packets queued before an address was removed. A fixed eight-slot
   destination FIFO accompanies smoltcp's source-only receive metadata. An ICMP message exceeding
   its send buffer is `EMSGSIZE`; an unaddressable destination is
-  `EADDRNOTAVAIL`, distinct from transient `EAGAIN`. Other ICMP types aren't
-  delivered (a deviation), and `SOCK_RAW` with any other protocol is
+  `EADDRNOTAVAIL`, distinct from transient `EAGAIN`. **Deviations:** raw
+  sockets refuse sends shorter than 8 bytes and non-echo-request ICMP types
+  (or nonzero code) with `-EINVAL` rather than letting smoltcp silently drop
+  unparseable ICMP types during dispatch (`socket/icmp.rs:628,657`), and
+  smoltcp always recomputes raw IPv4 checksums on transmit (Linux sends the
+  caller's checksum verbatim). Other ICMP types aren't
+  delivered, and `SOCK_RAW` with any other protocol is
   `-EPROTONOSUPPORT`.
 
 **Memory (B3, C5).**
@@ -4844,7 +4867,8 @@ interfaces.
   - TCP: 64 KiB each way (128 KiB charged per prepared socket); the
     retired transport retains those original buffers, with no RX backup;
   - UDP: 64 KiB of payload and 32 slots each way;
-  - ICMP: 4 KiB and 8 slots.
+  - ICMP: 4 KiB and 8 slots (fixed; ignores `SO_RCVBUF`/`SO_SNDBUF`, whose
+    reported default for ICMP is 8192).
 - **`SO_RCVBUF`/`SO_SNDBUF`** as Linux's `sock_setsockopt`: the value is
   doubled and clamped to [2304 (`SOCK_MIN_RCVBUF` on x86-64) or 4608
   (`SOCK_MIN_SNDBUF`), 425984 (twice `rmem_max`/`wmem_max`)], and
@@ -4855,7 +4879,9 @@ interfaces.
   that depends on it gets an xfail entry). The reported defaults are
   131072 both ways for TCP (Linux reports `tcp_rmem[1]`, 131072, for
   receive; its send default, 16384, grows by autotuning, so the send
-  figure is a deviation) and 212992 for UDP (`rmem_default`). The
+  figure is a deviation), 212992 for UDP (`rmem_default`), and 8192 for
+  ICMP (its fixed 4 KiB/8-slot storage ignores `SO_*BUF`, though sets
+  still store the doubled/clamped value for `getsockopt`). The
   `SO_*BUFFORCE` options act as the plain ones (a deviation: they exist to
   pass the maximum, which Lumen keeps).
 - **A system-wide socket-memory budget**, `NET_MEM_CAP`: min(32 MiB, an
@@ -4935,8 +4961,8 @@ interfaces.
   come from `/etc/hosts`, and every UDP scenario uses guest loopback.
 - **Not in M9:** userspace `udhcpc`, `AF_PACKET` and netlink (the census
   saw none: no `getifaddrs`, `if_nameindex` or `SIOCGIF*`).
-- **IPv6:** `lo` carries ::1 fully (TCP and UDP over ::1). `eth0` has no
-  IPv6 in M9: the fixture runs `ipv6=off` (#453, `restrict=on`), and
+- **IPv6:** `lo` carries ::1 fully (TCP, UDP and ICMP over ::1). `eth0` has no
+  IPv6 in M9: the fixture runs `ipv6=off` (#453, IPv4 `restrict=on`), and
   smoltcp's `proto-ipv6-slaac` isn't among #467's features. SLAAC on
   `eth0` is a later item (ROADMAP).
 
@@ -5672,7 +5698,7 @@ section 7's stack and is a dependency of B2 and B3. The developer image
 | C3 | UDP over IPv4 and IPv6 | B3, B4, #464 | `kernel/src/net/udp.rs`; `scenario:test_net::test_udp_datagrams_over_loopback`, `test_dhcp_dns_and_loopback`'s DNS check | 7, 8 |
 | C4 | TCP over IPv4 and IPv6 | B3, B4, #464 | `kernel/src/net/tcp.rs` (connect, listen and its pool, accept, shutdown, errors, `SIGPIPE`); `scenario:test_net::test_ipv4_and_ipv6_tcp_echo`, `test_dhcp_dns_and_loopback`'s TCP checks | 7, 8 |
 | C5 | options, names and message calls | C1, C3, C4 | `tests/conformance/libc-test-xfail.txt` loses #434's two entries (libc-test's `socket.c` needs C3's UDP and C5's `getsockname` and `SO_RCVTIMEO`; the PR says `Fixes #434`); the option table in `net/inet.rs` and `net/unix.rs`, `getsockname`/`getpeername`, `sendmsg`/`recvmsg` control paths, `SO_RCVTIMEO`/`SO_SNDTIMEO`; `scenario:test_net::test_bsd_socket_options_and_nonblocking` | 7, 8 |
-| C6 | ICMP: ping sockets and raw echo | B3 | `kernel/src/net/icmp.rs`, its constructor arm in `sock.rs::create_socket`; appends `Icmp6Filter`, `Ipv6Checksum`, `Ipv6HopLimit` and `Ipv6RecvHopLimit` to lumen-sockabi's `SockOpt` (append-only) and answers them; `scenario:test_net::test_ping_over_loopback` | 7 |
+| C6 | ICMP: ping sockets and raw echo | B3 | `kernel/src/net/icmp.rs`, its constructor arm in `sock.rs::create_socket`; appends `Icmp6Filter`, `Ipv6Checksum`, `Ipv6RecvHopLimit` and `RawChecksum` to lumen-sockabi's `SockOpt` (append-only) and answers them; `scenario:test_net::test_ping_over_loopback` | 7 |
 | C7 | the census's leftovers | B1, C1 | `sendfile`, `copy_file_range`, `getresuid`/`getresgid`, `madvise(MADV_FREE)`, the CPU-time clocks in `clock_gettime`/`clock_getres`; `scenario:test_linux_proc::test_m9_small_syscalls` | 8 |
 | C8 | network and epoll stress, SMP | B5, B6, C4 | `scenario:test_net::test_connection_and_epoll_stress`, `test_epoll_edge_and_level_triggered`'s mixed-set check (a socket, an eventfd and a timerfd) | 15 |
 | D0 | the heavy tier (section 15) | — | `tier = "heavy"` in `tests/features/*.toml` and `status.py --tier pr\|heavy\|all`, `@pytest.mark.heavy`, `make test-heavy`, a KVM-only workflow; `harness:test_status::test_heavy_tier_is_gated_apart` (`--check --tier pr` ignores heavy rows and `--tier heavy` checks only them, each reading its own results file, and `--tier all` needs both) | 15 |
@@ -5813,8 +5839,9 @@ pub trait SockOps: Pollable + Send + Sync {
     /// `connect(fd, { sa_family: AF_UNSPEC }, >= 2)` per Linux v6.12:
     /// - unix stream/seqpacket: `-EINVAL` (`unix_validate_addr`);
     /// - TCP: disconnect, 0 (`__inet_stream_connect` → `prot->disconnect`;
-    ///   note for C4: lumen-net's `Stack::disconnect` is UDP-only, so TCP's
-    ///   `AF_UNSPEC` needs an abort-style path);
+    ///   note for C4: lumen-net's `Stack::disconnect` handles UDP and ICMP and
+    ///   returns `OpNotSupp` for TCP, so TCP's `AF_UNSPEC` needs an abort-style
+    ///   path);
     /// - UDP, raw, ping and unix dgram: disconnect, 0.
     fn disconnect(&self) -> Result<(), u32>;
     /// Takes what it queues from `io.rights`; what is left goes back to
@@ -5923,9 +5950,9 @@ the rest:
 | `IpTos`, `IpTtl`, `Ipv6UnicastHops` | stored; the TTL and hop limit set on the smoltcp socket |
 | `IpRecvErr`, `Ipv6RecvErr` | stored; nothing is ever queued (no error queues) |
 | `Ipv6V6Only` | before `bind` only (section 7) |
-| `Icmp6Filter` (C6) | raw ICMPv6: stored and reported; replies already pass an echo-reply filter (busybox `ping6` exits if it is refused) |
-| `Ipv6Checksum` (C6) | raw ICMPv6: accepted; checksums are always computed |
-| `Ipv6HopLimit`, `Ipv6RecvHopLimit` (C6) | stored and reported; no control message is ever attached |
+| `Icmp6Filter` (C6) | raw ICMPv6: stored and reported (including prefix updates), not applied (deviation: raw sockets also see echo requests; busybox `ping6` exits if it is refused) |
+| `Ipv6Checksum`, `RawChecksum` (C6) | raw ICMPv6: set at `SOL_RAW` only (`IPPROTO_IPV6`: `-EINVAL`); readable at both; Lumen always computes the checksum at offset 2, so -1 and other offsets are stored but have no effect (deviation) |
+| `Ipv6RecvHopLimit` (C6) | stored and reported; no control message is ever attached (`IPV6_HOPLIMIT` (52) is a cmsg type only, not a socket option: `-ENOPROTOOPT`) |
 
 **Signals and sockets (C4, C5).**
 - **`SIGPIPE`:** a send on a stream socket whose peer is gone or which is

@@ -54,6 +54,12 @@ pub struct NetStack {
     owner: AtomicU64,
     #[cfg(feature = "ktest")]
     rounds: AtomicU64,
+    #[cfg(feature = "ktest")]
+    pause: AtomicBool,
+    #[cfg(feature = "ktest")]
+    paused: AtomicBool,
+    #[cfg(feature = "ktest")]
+    pause_wq: WaitQueue,
 }
 
 struct NetInner {
@@ -142,6 +148,12 @@ impl NetStack {
             owner: AtomicU64::new(0),
             #[cfg(feature = "ktest")]
             rounds: AtomicU64::new(0),
+            #[cfg(feature = "ktest")]
+            pause: AtomicBool::new(false),
+            #[cfg(feature = "ktest")]
+            paused: AtomicBool::new(false),
+            #[cfg(feature = "ktest")]
+            pause_wq: WaitQueue::new(),
         })
     }
     pub fn get() -> &'static Self {
@@ -244,10 +256,23 @@ impl NetStack {
         let mut seen = virtio_net::BELL.rings();
         let mut deadline = 0;
         loop {
+            #[cfg(feature = "ktest")]
+            if self.pause.load(Ordering::Acquire) {
+                self.paused.store(true, Ordering::Release);
+                self.pause_wq.wake_all();
+                self.pause_wq.wait_until(|| !self.pause.load(Ordering::Acquire));
+                self.paused.store(false, Ordering::Release);
+                self.pause_wq.wake_all();
+                continue;
+            }
             let started = crate::time::now_ns();
             let woke = self.wake.wait_until_or_deadline(deadline, || {
                 self.kicked.load(Ordering::Acquire) || virtio_net::BELL.rings() != seen
             });
+            #[cfg(feature = "ktest")]
+            if self.pause.load(Ordering::Acquire) {
+                continue;
+            }
             // Clear BEFORE the round: concurrent inline work/IRQs remain
             // visible at the next wait. B2 also rings after 16 bad RX entries.
             self.kicked.store(false, Ordering::Release);
@@ -534,6 +559,30 @@ impl DeviceTestGuard {
 #[cfg(feature = "ktest")]
 pub(super) fn device_test_guard() -> Option<DeviceTestGuard> {
     NetStack::try_get().map(|net| DeviceTestGuard(net.lock()))
+}
+#[cfg(feature = "ktest")]
+pub(super) struct PausedWorker;
+#[cfg(feature = "ktest")]
+impl PausedWorker {
+    /// Parks the `net` polling thread outside `NetStack::inner` until dropped,
+    /// allowing ktests to fill a transport queue without racing the worker.
+    pub fn new() -> Self {
+        let net = NetStack::get();
+        assert!(!net.pause.swap(true, Ordering::SeqCst), "nested PausedWorker");
+        net.kick();
+        net.pause_wq.wait_until(|| net.paused.load(Ordering::Acquire));
+        Self
+    }
+}
+#[cfg(feature = "ktest")]
+impl Drop for PausedWorker {
+    fn drop(&mut self) {
+        let net = NetStack::get();
+        net.pause.store(false, Ordering::Release);
+        net.pause_wq.wake_all();
+        net.pause_wq.wait_until(|| !net.paused.load(Ordering::Acquire));
+        net.kick();
+    }
 }
 
 #[cfg(feature = "ktest")]

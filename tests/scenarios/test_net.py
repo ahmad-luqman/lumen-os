@@ -283,4 +283,37 @@ def test_af_unix_without_network_stack(boot, tmp_path):
     run(m, "sync")
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def test_ping_over_loopback(boot, tmp_path, artifacts):
+    """Raw busybox ping and ping sockets on both loopback families (#483)."""
+    from lumen_harness.netfix import NetFixture
+    from lumen_harness.rootfs import copy_rootfs, e2fsck_check, run_busybox
+
+    disk = copy_rootfs(tmp_path)
+    with NetFixture(artifacts=artifacts) as net:
+        m = boot(
+            "qemutest", devices=Devices(blk_image=disk, net=True, rng=True, services=net.services)
+        )
+        m.expect(SHELLS, 60)
+        m.expect(PROMPT, 60)
+        for destination in ("127.0.0.1", "::1"):
+            done = run_busybox(m, f"ping -c 3 {destination}")
+            assert done.status == 0, done.raw
+            assert "3 packets transmitted, 3 packets received" in done.output, done.raw
+        out = run(m, "linux /usr/local/bin/m9_net icmp", timeout=120)
+        for check in (
+            "ping_ipv4_identifiers_and_replies",
+            "ping_ipv6_identifiers_and_replies",
+            "raw_ipv4_headers_requests_and_replies",
+            "raw_ipv6_requests_and_replies",
+            "icmpv6_options_and_partial_filter",
+            "icmp_errors_peek_truncation_and_disconnect",
+        ):
+            assert f"ok {check}\n" in out, out
+        assert "linux: /usr/local/bin/m9_net exit=0 " in out, out
+        assert "FAIL " not in out, out
+        run(m, "sync")
+        m.send_line("exit")
+        assert m.wait_exit(10) == EXIT_SUCCESS
     e2fsck_check(disk)

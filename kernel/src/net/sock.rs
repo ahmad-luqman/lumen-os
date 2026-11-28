@@ -698,9 +698,13 @@ pub fn create_socket(family: Family, kind: SockKind, protocol: i32) -> Result<Ar
     if let Some(res) = ktest_factory::try_single(family, kind, protocol) {
         return res;
     }
-    match family {
-        Family::Unix => super::unix::create_socket(kind, protocol),
-        Family::Inet | Family::Inet6 => Err(errno::EAFNOSUPPORT),
+    match (family, kind, protocol) {
+        (Family::Unix, _, _) => super::unix::create_socket(kind, protocol),
+        (Family::Inet, SockKind::Dgram | SockKind::Raw, lumen_sockabi::IPPROTO_ICMP)
+        | (Family::Inet6, SockKind::Dgram | SockKind::Raw, lumen_sockabi::IPPROTO_ICMPV6) => {
+            super::icmp::socket(family, kind)
+        }
+        (Family::Inet | Family::Inet6, _, _) => Err(errno::EAFNOSUPPORT),
     }
 }
 

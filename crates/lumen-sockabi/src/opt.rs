@@ -40,18 +40,37 @@ use core::time::Duration;
 
 use crate::Errno;
 use crate::abi::{
-    IP_RECVERR, IP_TOS, IP_TTL, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, IPV6_RECVERR, IPV6_UNICAST_HOPS, IPV6_V6ONLY,
-    LINGER_LEN, SO_ACCEPTCONN, SO_BINDTODEVICE, SO_BROADCAST, SO_DEBUG, SO_DOMAIN, SO_DONTROUTE, SO_ERROR,
-    SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE, SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE,
-    SO_RCVLOWAT, SO_RCVTIMEO_NEW, SO_RCVTIMEO_OLD, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDLOWAT,
-    SO_SNDTIMEO_NEW, SO_SNDTIMEO_OLD, SO_TYPE, SOL_SOCKET, TCP_CONGESTION, TCP_CORK, TCP_FASTOPEN_KEY, TCP_KEEPCNT,
-    TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT, TIMEVAL_LEN,
-    UCRED_LEN,
+    ICMP6_FILTER_LEN, ICMPV6_FILTER, IP_RECVERR, IP_TOS, IP_TTL, IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP,
+    IPV6_CHECKSUM, IPV6_RECVERR, IPV6_RECVHOPLIMIT, IPV6_UNICAST_HOPS, IPV6_V6ONLY, LINGER_LEN, SO_ACCEPTCONN,
+    SO_BINDTODEVICE, SO_BROADCAST, SO_DEBUG, SO_DOMAIN, SO_DONTROUTE, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE,
+    SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVLOWAT, SO_RCVTIMEO_NEW, SO_RCVTIMEO_OLD,
+    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDLOWAT, SO_SNDTIMEO_NEW, SO_SNDTIMEO_OLD, SO_TYPE,
+    SOL_RAW, SOL_SOCKET, TCP_CONGESTION, TCP_CORK, TCP_FASTOPEN_KEY, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
+    TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT, TIMEVAL_LEN, UCRED_LEN,
 };
 use crate::cmsg::Ucred;
 
-/// Largest encoded option value produced by [`write_opt`] (`Timeval`: 16 bytes).
-pub const MAX_OPT_LEN: usize = TIMEVAL_LEN;
+const fn max_usize(a: usize, b: usize) -> usize {
+    if a > b { a } else { b }
+}
+
+/// Largest encoded option value produced by [`write_opt`].
+pub const MAX_OPT_LEN: usize = max_usize(
+    max_usize(OptKind::Int.size(), OptKind::IntOrByte.size()),
+    max_usize(
+        max_usize(OptKind::Linger.size(), OptKind::Timeval.size()),
+        max_usize(OptKind::Ucred.size(), OptKind::Icmp6Filter.size()),
+    ),
+);
+
+const _: () = {
+    assert!(MAX_OPT_LEN >= OptKind::Int.size());
+    assert!(MAX_OPT_LEN >= OptKind::IntOrByte.size());
+    assert!(MAX_OPT_LEN >= OptKind::Linger.size());
+    assert!(MAX_OPT_LEN >= OptKind::Timeval.size());
+    assert!(MAX_OPT_LEN >= OptKind::Ucred.size());
+    assert!(MAX_OPT_LEN >= OptKind::Icmp6Filter.size());
+};
 
 /// Microseconds per second for `Timeval` validation (`USEC_PER_SEC`).
 const USEC_PER_SEC: i64 = 1_000_000;
@@ -187,6 +206,46 @@ impl Timeval {
     }
 }
 
+/// Validated `ICMPV6_FILTER` prefix update, constructed only by
+/// [`OptVal::decode`].
+///
+/// The private `len` invariant guarantees `0..=ICMP6_FILTER_LEN`, so applying
+/// this update never panics or overwrites past the 256-bit filter mask.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Icmp6FilterUpdate {
+    bytes: [u8; ICMP6_FILTER_LEN],
+    len: usize,
+}
+
+impl Icmp6FilterUpdate {
+    fn from_slice(src: &[u8]) -> Self {
+        let len = src.len().min(ICMP6_FILTER_LEN);
+        let mut bytes = [0u8; ICMP6_FILTER_LEN];
+        bytes[..len].copy_from_slice(&src[..len]);
+        Self { bytes, len }
+    }
+
+    /// Leading prefix bytes (`0..=ICMP6_FILTER_LEN`) supplied to `setsockopt`.
+    pub fn as_slice(&self) -> &[u8] {
+        &self.bytes[..self.len]
+    }
+
+    /// Number of supplied prefix bytes (`0..=ICMP6_FILTER_LEN`).
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Whether zero bytes were supplied (leaves an existing filter unchanged).
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Overwrite the leading `self.len()` bytes of `filter` in place.
+    pub fn apply_to(&self, filter: &mut [u8; ICMP6_FILTER_LEN]) {
+        filter[..self.len].copy_from_slice(&self.bytes[..self.len]);
+    }
+}
+
 /// Wire value shape expected by a socket option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum OptKind {
@@ -199,6 +258,8 @@ pub enum OptKind {
     Linger,
     Timeval,
     Ucred,
+    /// Up to `ICMP6_FILTER_LEN` (32) bytes; a short set replaces only the supplied prefix.
+    Icmp6Filter,
 }
 
 impl OptKind {
@@ -209,20 +270,29 @@ impl OptKind {
             Self::Linger => LINGER_LEN,
             Self::Timeval => TIMEVAL_LEN,
             Self::Ucred => UCRED_LEN,
+            Self::Icmp6Filter => ICMP6_FILTER_LEN,
         }
     }
 }
 
-/// Decoded socket option value.
+/// Decoded socket option value shared by `setsockopt` and `getsockopt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OptVal {
+    /// Set and get: 32-bit signed integer (`SOL_SOCKET`, `IPPROTO_TCP`, `IPPROTO_IPV6`, `SOL_RAW`).
     Int(i32),
-    /// `IPPROTO_IP` int-or-byte value: retains the 1-byte `do_ip_getsockopt`
-    /// rule when passed to [`write_opt`].
+    /// Set and get: `IPPROTO_IP` int-or-byte value, retaining the 1-byte
+    /// `do_ip_getsockopt` rule when passed to [`write_opt`].
     IntOrByte(i32),
+    /// Set and get: `SO_LINGER` (`struct linger`).
     Linger(Linger),
+    /// Set and get: `SO_RCVTIMEO` / `SO_SNDTIMEO` (`struct timeval` decoded as [`Timeout`]).
     Timeout(Timeout),
+    /// Get only (and decoded wire value): `SO_PEERCRED` (`struct ucred`).
     Ucred(Ucred),
+    /// Set only: `setsockopt(IPPROTO_ICMPV6, ICMPV6_FILTER)` prefix update.
+    Icmp6FilterUpdate(Icmp6FilterUpdate),
+    /// Get only: full 32-byte `getsockopt(IPPROTO_ICMPV6, ICMPV6_FILTER)` mask.
+    Icmp6Filter([u8; ICMP6_FILTER_LEN]),
 }
 
 impl OptVal {
@@ -284,6 +354,7 @@ impl OptVal {
             OptKind::Linger => Self::linger(bytes).map(Self::Linger),
             OptKind::Timeval => Self::timeout(bytes).map(Self::Timeout),
             OptKind::Ucred => Self::ucred(bytes).map(Self::Ucred),
+            OptKind::Icmp6Filter => Ok(Self::Icmp6FilterUpdate(Icmp6FilterUpdate::from_slice(bytes))),
         }
     }
 
@@ -295,6 +366,7 @@ impl OptVal {
             Self::Linger(_) => OptKind::Linger,
             Self::Timeout(_) => OptKind::Timeval,
             Self::Ucred(_) => OptKind::Ucred,
+            Self::Icmp6FilterUpdate(_) | Self::Icmp6Filter(_) => OptKind::Icmp6Filter,
         }
     }
 
@@ -336,6 +408,8 @@ pub fn write_opt(value: OptVal, optlen: usize) -> ([u8; MAX_OPT_LEN], usize) {
         OptVal::Linger(v) => full[0..LINGER_LEN].copy_from_slice(&v.to_bytes()),
         OptVal::Timeout(v) => full[0..TIMEVAL_LEN].copy_from_slice(&v.to_timeval().to_bytes()),
         OptVal::Ucred(v) => full[0..UCRED_LEN].copy_from_slice(&v.to_bytes()),
+        OptVal::Icmp6Filter(bytes) => full[..ICMP6_FILTER_LEN].copy_from_slice(&bytes),
+        OptVal::Icmp6FilterUpdate(update) => full[..update.len()].copy_from_slice(update.as_slice()),
     }
     let written = optlen.min(size);
     full[written..].fill(0);
@@ -394,10 +468,14 @@ pub enum SockOpt {
     IpTos,
     IpTtl,
     IpRecvErr,
-    // IPPROTO_IPV6
+    // IPPROTO_IPV6 / IPPROTO_ICMPV6 / SOL_RAW
     Ipv6UnicastHops,
     Ipv6RecvErr,
     Ipv6V6Only,
+    Icmp6Filter,
+    Ipv6Checksum,
+    Ipv6RecvHopLimit,
+    RawChecksum,
 }
 
 impl SockOpt {
@@ -449,6 +527,14 @@ impl SockOpt {
             (IPPROTO_IPV6, IPV6_RECVERR) => Ok(Self::Ipv6RecvErr),
             (IPPROTO_IPV6, IPV6_V6ONLY) => Ok(Self::Ipv6V6Only),
 
+            // Linux v6.12 net/ipv6/raw.c:944-981 (ICMPV6_FILTER), 1005-1015
+            // (setsockopt IPV6_CHECKSUM: SOL_RAW only; IPPROTO_IPV6 returns
+            // -EINVAL), and 1073-1082 (getsockopt IPV6_CHECKSUM at both
+            // levels). IPV6_HOPLIMIT (52) is a cmsg type only, not a sockopt.
+            (IPPROTO_ICMPV6, ICMPV6_FILTER) => Ok(Self::Icmp6Filter),
+            (IPPROTO_IPV6, IPV6_CHECKSUM) => Ok(Self::Ipv6Checksum),
+            (SOL_RAW, IPV6_CHECKSUM) => Ok(Self::RawChecksum),
+            (IPPROTO_IPV6, IPV6_RECVHOPLIMIT) => Ok(Self::Ipv6RecvHopLimit),
             _ => Err(Errno::ENOPROTOOPT),
         }
     }
@@ -478,6 +564,7 @@ impl SockOpt {
             Self::Linger => OptKind::Linger,
             Self::RcvTimeo | Self::SndTimeo => OptKind::Timeval,
             Self::PeerCred => OptKind::Ucred,
+            Self::Icmp6Filter => OptKind::Icmp6Filter,
             _ => OptKind::Int,
         }
     }
@@ -517,6 +604,63 @@ pub fn decode_opt(level: i32, optname: i32, bytes: &[u8]) -> Result<(SockOpt, Op
             } else {
                 Err(Errno::ENOPROTOOPT)
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod icmp_tests {
+    use super::*;
+
+    #[test]
+    fn icmpv6_option_numbers_and_integer_lengths() {
+        use linux_raw_sys::net::IPV6_HOPLIMIT;
+        assert_ne!(
+            SockOpt::from_raw(IPPROTO_IPV6, IPV6_CHECKSUM).unwrap(),
+            SockOpt::from_raw(SOL_RAW, IPV6_CHECKSUM).unwrap(),
+        );
+        for (level, name, opt) in [
+            (IPPROTO_IPV6, IPV6_CHECKSUM, SockOpt::Ipv6Checksum),
+            (SOL_RAW, IPV6_CHECKSUM, SockOpt::RawChecksum),
+            (IPPROTO_IPV6, IPV6_RECVHOPLIMIT, SockOpt::Ipv6RecvHopLimit),
+        ] {
+            for len in 0..4 {
+                assert_eq!(decode_opt(level, name, &[0; 4][..len]), Err(Errno::EINVAL));
+            }
+            assert_eq!(decode_opt(level, name, &[(-1i32).to_le_bytes(), [9; 4]].concat()), Ok((opt, OptVal::Int(-1))));
+            let (out, len) = write_opt_for(opt, OptVal::Int(0x12345678), 2);
+            assert_eq!(len, 2);
+            assert_eq!(&out[..2], &[0x78, 0x56]);
+            assert!(out[2..].iter().all(|b| *b == 0));
+        }
+        // IPV6_HOPLIMIT (52) is a cmsg type only, not a socket option.
+        assert_eq!(SockOpt::from_raw(IPPROTO_IPV6, IPV6_HOPLIMIT as i32), Err(Errno::ENOPROTOOPT));
+        assert_eq!(decode_opt(IPPROTO_IPV6, IPV6_HOPLIMIT as i32, &37i32.to_le_bytes()), Err(Errno::ENOPROTOOPT));
+        assert_eq!(SockOpt::from_raw(IPPROTO_ICMPV6, ICMPV6_FILTER), Ok(SockOpt::Icmp6Filter));
+        assert_eq!(SockOpt::from_raw(IPPROTO_ICMPV6, IPV6_CHECKSUM), Err(Errno::ENOPROTOOPT));
+    }
+
+    #[test]
+    fn icmpv6_filter_preserves_prefix_length_and_all_256_bits() {
+        // Linux v6.12 net/ipv6/raw.c:944-981 copies min(optlen, 32),
+        // including zero and partial updates; getters truncate to optlen.
+        let bytes: [u8; 40] = core::array::from_fn(|i| i as u8 + 1);
+        for len in 0..=40 {
+            let (opt, value) = decode_opt(IPPROTO_ICMPV6, ICMPV6_FILTER, &bytes[..len]).unwrap();
+            let OptVal::Icmp6FilterUpdate(update) = value else { panic!("filter update shape") };
+            assert_eq!(update.len(), len.min(ICMP6_FILTER_LEN));
+            assert_eq!(update.is_empty(), len == 0);
+            assert_eq!(update.as_slice(), &bytes[..len.min(ICMP6_FILTER_LEN)]);
+            let mut stored = [0xee; ICMP6_FILTER_LEN];
+            update.apply_to(&mut stored);
+            assert_eq!(&stored[..update.len()], &bytes[..update.len()]);
+            assert!(stored[update.len()..].iter().all(|b| *b == 0xee));
+            assert_eq!(opt.kind().size(), ICMP6_FILTER_LEN);
+            let (out, written) =
+                write_opt_for(opt, OptVal::Icmp6Filter(bytes[..ICMP6_FILTER_LEN].try_into().unwrap()), len);
+            assert_eq!(written, len.min(ICMP6_FILTER_LEN));
+            assert_eq!(&out[..written], &bytes[..written]);
+            assert!(out[written..].iter().all(|b| *b == 0));
         }
     }
 }

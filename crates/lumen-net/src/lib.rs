@@ -38,6 +38,8 @@ pub const EPHEMERAL: core::ops::RangeInclusive<u16> = 32768..=60999;
 pub const SOMAXCONN: usize = 4096;
 /// Upper bound on the shared socket buffer budget.
 pub const NET_MEM_CAP: usize = 32 * 1024 * 1024;
+/// Fixed ICMP payload capacity per direction (matches `prepare_icmp`).
+pub const ICMP_PAYLOAD_MAX: usize = 4096;
 
 /// Linux's unsigned backlog comparison, including negative backlogs.
 pub const fn clamp_backlog(backlog: i32) -> usize {
@@ -189,7 +191,8 @@ pub enum NetOpt {
     KeepCnt(u32),
     /// Close linger policy; zero requests a reset.
     Linger(Option<Duration>),
-    /// IP hop limit, in the range 1–255.
+    /// IP hop limit: 1–255 for IPv4; 0–255 for IPv6 (0 is stored and reported,
+    /// transmitted as 1 because smoltcp panics on `set_hop_limit(Some(0))`).
     Ttl(u8),
     /// Recorded and reported only; smoltcp has no per-socket traffic class.
     Tos(u8),
@@ -218,7 +221,7 @@ pub enum OptQuery {
     KeepCnt,
     /// Close linger policy; zero requests a reset.
     Linger,
-    /// IP hop limit, in the range 1–255.
+    /// IP hop limit (1–255 for IPv4; 0–255 for IPv6).
     Ttl,
     /// Recorded traffic class, with no transport effect.
     Tos,

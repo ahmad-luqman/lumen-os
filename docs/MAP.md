@@ -32,7 +32,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   receive fairness, TCP tuple uniqueness and listener precedence,
   UDP recipient specificity and broadcast fan-out, connected-interface send
   readiness, ICMP local/peer filtering, first-send raw identifiers, hop limits,
-  ping owner selection and listener option inheritance. Caller-timed deadlines
+  ping owner selection and listener option inheritance.
+  - #483 exports `ICMP_PAYLOAD_MAX`, adds `Stack::writable_to` (per-destination
+    datagram TX readiness for blocking sends), accepts IPv6 hop limit `0`
+    (clamped to `1` at smoltcp), and extends `disconnect` to ping/raw ICMP
+    (releasing auto-bound ping identifiers unless `SOCK_BINDPORT_LOCK` was set
+    by an explicit nonzero bind, while keeping an explicit local address under
+    `SOCK_BINDADDR_LOCK`). Caller-timed deadlines
   count transmitted keepalive probes and reap unreachable orphans; retired
   TCP transports preserve unread data without duplicate receive buffers.
   Seeded interfaces, typed preparations, explicit `Family`/`V6Only`, ICMP
@@ -605,11 +611,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `DnsServers` and private-field `StaticConfig`/`DhcpLease` with `Display`,
   fixed-size `EthState`/`LeaseChange` tracking DHCPv4 leases without allocation
   under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
-  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474: `InetSocket`, fixed `Proto` delegations for C3/C4/C6,
-  Lock 0 I/O locks, options leaf and `KernelPollHead`, readiness mapping;
+  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #483: `InetSocket`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
+  Lock 0 I/O locks, shared `InetOpts` leaf (buffer sizes, timeouts, flags),
+  `KernelPollHead`, readiness mapping, shared `set_common_opt`/`get_common_opt`,
+  and shared `endpoint`/`address`/`net_errno`/`buffer`/`deadline` helpers;
   `net/tcp.rs`, `udp.rs`, `icmp.rs` own their protocol state and delegated
   operations and constructors; C4/C3/C6 append their family/type/protocol
-  constructor selection only in `sock.rs::create_socket`), and
+  constructor selection only in `sock.rs::create_socket`); `net/icmp.rs` (#483:
+  `socket`, `IcmpState`/`IcmpKind`, fallible preparation outside the stack lock,
+  ticketed datagram I/O with peek/truncation, ping/raw names and ICMPv6-specific
+  options incl. per-level `IPV6_CHECKSUM` (`SOL_RAW` vs `IPPROTO_IPV6`), ICMPv6
+  filter prefix storage, and ping/raw socket creation without `ping_group_range`;
+  lumen-net owns echo identifiers, receive filtering and raw IPv4 headers), and
   `net/sock.rs` (#472: the generic socket file object: `SockKind`,
   `ShutdownHow`, `UserSpan`/`UserIovec`, `InFlightFile`, `SendIo` (with
   `named`), `RecvIo`, `RecvDone`, `SockOps` (with required `disconnect`),
@@ -957,7 +970,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `SockaddrIn`, `SockaddrIn6`, `SockaddrUn`, `Msghdr`, `Cmsghdr`, `RawUcred`,
   `RawLinger`, `RawTimeval`, packed `EpollEvent`, and socket constants
   cross-checked against `linux-raw-sys`) (host-tested, incl. structured
-  fuzzing).
+  fuzzing). #483 appends `Icmp6Filter`, `Ipv6Checksum`, `Ipv6RecvHopLimit` and
+  `RawChecksum` (`IPV6_HOPLIMIT` (52) is a cmsg type only, not a sockopt),
+  pins `SOL_RAW`/`IPPROTO_ICMP`/`IPPROTO_ICMPV6`/`IPV6_CHECKSUM`/
+  `IPV6_RECVHOPLIMIT`/`ICMPV6_FILTER`/`ICMP6_FILTER_LEN` in `abi.rs`, splits
+  set-side `OptVal::Icmp6FilterUpdate(Icmp6FilterUpdate)` (private `len`) from
+  get-side `OptVal::Icmp6Filter([u8; ICMP6_FILTER_LEN])`, derives `MAX_OPT_LEN`
+  from `OptKind` sizes, and accepts filter prefixes in syscall option copying.
+  `opt::icmp_tests` checks wire numbers, level separation, lengths, truncation
+  and filter bytes.
 - `crates/lumen-unix`: `AF_UNIX` stream/datagram queues, listen backlog,
   and ancillary data as logic, after Linux v6.12 `net/unix/af_unix.c` and
   `net/core/sock.c` (M9, #456; ARCHITECTURE section 10): `Ancillary<F>`
@@ -1396,7 +1417,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and `SIGWINCH`, #437), and
   `ptyrun` (D3's PTY runner: `--script <file> -- <program>` scripted PTY
   master and interactive console-to-PTY relay forwarding `SIGWINCH`, #395, #437);
-  `tools/linux-m9/` (#471): M9's test programs, built the same way into
+  `tools/linux-m9/` (#471; #483 moves the shared `Socket` wrapper (with
+  `local_port`), `Iovec`/`Msghdr`, `loopback`, `checksum` and socket errno/
+  flag/ioctl constants into `common.rs` and adds `m9_net icmp` for ping
+  identifiers, raw echo headers, ICMPv6 options, `IPV6_UNICAST_HOPS` 0, IPv4/IPv6
+  `getpeername` port retention, `recvmsg` `MSG_TRUNC`, peek and disconnect): M9's test programs, built the same way into
   `build/linux/` and staged in both images, sharing `common.rs` (the raw
   `syscall`, `say!`, argv, `Fail`, `run_checks`, syscall numbers and
   the sigreturn trampoline): `m9_net`, `m9_unix` (C1
@@ -1407,6 +1432,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   destinations, and `ps`-confirmed blocked `connect`; synchronous checks
   use nonblocking I/O and reap the credential child before accepting so
   failures report a reason),
+  `syscall`, `say!`, argv, `Fail`, `run_checks`, `Socket`): `m9_net`, `m9_unix`,
   `m9_io` (B5 #476: epoll LT/ET/one-shot, nested and fork waits confirmed
   blocked through ps before writes, timeout floors and normal/interrupted
   pwait mask restoration), `m9_proc` and `dnsd` (B0 skeletons; later issues
