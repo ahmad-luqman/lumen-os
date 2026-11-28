@@ -416,7 +416,7 @@ pub static COMMANDS: Table<Run> = Table(&[
         name: "net",
         args: &[&["selftest"]],
         usage: "[selftest]",
-        about: "network device, frame counts and drops; selftest: ARP to 10.0.2.2",
+        about: "network device, addresses, lease, counts and sockets; selftest: ARP to 10.0.2.2",
         run: crate::net::virtio_net::command,
     },
 ]);

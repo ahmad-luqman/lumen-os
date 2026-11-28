@@ -1,5 +1,6 @@
 //! Serialized network stack and its sole polling thread (M9 B3, #474).
 
+use super::config::{self, EthState, NetConfig};
 use super::inet::InetSocket;
 use super::virtio_net::{self, VirtioNet};
 use crate::sched::{self, WaitQueue};
@@ -58,6 +59,7 @@ pub struct NetStack {
 struct NetInner {
     stack: Stack<VirtioNet>,
     entries: Box<[Option<Entry>]>,
+    eth: EthState,
 }
 
 struct Entry {
@@ -131,7 +133,7 @@ impl NetStack {
         let mut entries = reserved(NET_ENTRIES)?;
         entries.resize_with(NET_ENTRIES, || None);
         Ok(Self {
-            inner: SleepMutex::new(NetInner { stack, entries: entries.into_boxed_slice() }),
+            inner: SleepMutex::new(NetInner { stack, entries: entries.into_boxed_slice(), eth: EthState::NoDevice }),
             kicked: AtomicBool::new(true),
             wake: WaitQueue::new(),
             budget,
@@ -250,7 +252,7 @@ impl NetStack {
             // visible at the next wait. B2 also rings after 16 bad RX entries.
             self.kicked.store(false, Ordering::Release);
             let silent_deadline = !woke && started < deadline;
-            let (more, next, time, now_ns, answered, before_poll, after_poll) = {
+            let (more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome) = {
                 let mut inner = self.lock();
                 // Sample immediately before looking at the device, including
                 // IRQs that arrived while acquisition of inner was blocked.
@@ -262,6 +264,11 @@ impl NetStack {
                 let now_ns = crate::time::now_ns();
                 let time = now();
                 let round = inner.stack.poll_round(time);
+                let lease_outcome = match round.lease {
+                    Some(Ok(event)) => inner.eth.apply_lease(event).map(Ok),
+                    Some(Err(err)) => inner.eth.note_dhcp_config_error().then_some(Err(err)),
+                    None => None,
+                };
                 let (usable, full) = inner.stack.device_mut().map_or((true, false), |d| (d.usable(), d.tx_full()));
                 let next = lumen_net::worker_deadline(
                     usable,
@@ -270,7 +277,7 @@ impl NetStack {
                     inner.stack.poll_at_while_eth_blocked(time),
                 );
                 let answered = inner.stack.device_mut().map(|device| device.completions()) != before;
-                let NetInner { stack, entries } = &mut *inner;
+                let NetInner { stack, entries, .. } = &mut *inner;
                 for id in stack.changed() {
                     if let Some(sock) = entries[id.index()].as_ref().and_then(|entry| entry.sock.upgrade()) {
                         let current = sock.id() == *id;
@@ -289,8 +296,13 @@ impl NetStack {
                 // A ring during the round is an answered interrupt, not a
                 // missed one. Keep before_poll as seen so it prompts a recheck.
                 let after_poll = virtio_net::BELL.rings();
-                (round.more, next, time, now_ns, answered, before_poll, after_poll)
+                (round.more, next, time, now_ns, answered, before_poll, after_poll, lease_outcome)
             };
+            match lease_outcome {
+                Some(Ok(change)) => config::log_lease_change(change),
+                Some(Err(error)) => config::log_dhcp_config_error(error),
+                None => {}
+            }
             if silent_deadline && before_poll == seen && after_poll == seen && answered {
                 // The IRQ can still be in flight after the final sample. This
                 // recovery observation must not make a healthy boot warn.
@@ -373,6 +385,28 @@ pub fn init() {
     }
 }
 
+fn eth_addrs<D: lumen_net::NetDevice>(stack: &Stack<D>) -> [Option<lumen_net::IpCidr>; 2] {
+    core::array::from_fn(|i| stack.interface_addresses(IfaceId::Eth0).get(i).copied())
+}
+
+fn attach_eth_config<D: lumen_net::NetDevice>(
+    stack: &mut Stack<D>,
+    device: D,
+    cfg: NetConfig,
+    now: Instant,
+    seed: u64,
+) -> Result<EthState, NetError> {
+    let (lumen_cfg, state) = match cfg {
+        NetConfig::Off => return Ok(EthState::Off),
+        NetConfig::Dhcp => (EthConfig::Dhcp, EthState::dhcp()),
+        NetConfig::Static(static_cfg) => {
+            (EthConfig::Static { addr: static_cfg.addr(), router: static_cfg.router() }, EthState::Static(static_cfg))
+        }
+    };
+    stack.attach_eth(device, lumen_cfg, now, seed)?;
+    Ok(state)
+}
+
 fn start((lo_seed, eth_seed): (u64, u64)) {
     let before = crate::mm::heap::stats().used;
     let result = (|| {
@@ -393,37 +427,42 @@ fn start((lo_seed, eth_seed): (u64, u64)) {
     // delta must never turn successful allocation into an overflow panic.
     let fixed_bytes = crate::mm::heap::stats().used.saturating_sub(before);
     log::info!(target: "net", "fixed boot storage {fixed_bytes} bytes (including worker vectors; excluding thread and NIC DMA)");
+    let (eth_config, explicit) = config::from_cmdline();
     // The closure owns the stack and vectors. If spawn fails it is dropped,
     // leaving DEVICE untouched. Only the successfully spawned owner takes
     // the device and publishes the stack; init waits for that publication.
     if let Err(error) = sched::spawn("net", move || {
-        if let Some(device) = virtio_net::take_device() {
-            // B4 chooses DHCP/static/off. Until then attach an unconfigured NIC;
-            // the ARP diagnostic remains independent of address configuration.
-            // attach_eth cannot fail here: this fresh stack owns both reserved
-            // sets, one IPv4 address fits, and router=None never adds a route.
-            // configure_eth(None, None) cannot fail after the successful attach.
-            let mut inner = net.lock();
-            inner
-                .stack
-                .attach_eth(
-                    VirtioNet::new(device),
-                    EthConfig::Static {
-                        addr: lumen_net::Ipv4Cidr::new(lumen_net::Ipv4Address::UNSPECIFIED, 0),
-                        router: None,
-                    },
-                    now(),
-                    eth_seed,
-                )
-                .expect("attach Ethernet");
-            inner.stack.configure_eth(None, None).expect("unconfigured Ethernet");
-        }
+        let (eth_state, no_device) = match eth_config {
+            NetConfig::Off => {
+                let mut inner = net.lock();
+                inner.eth = EthState::Off;
+                (EthState::Off, None)
+            }
+            NetConfig::Dhcp | NetConfig::Static(_) => match virtio_net::take_device() {
+                Some(device) => {
+                    // attach_eth cannot fail here: this fresh stack owns both reserved
+                    // sets, one IPv4 address fits (iface-max-addr-count-2), and an
+                    // optional default route fits (iface-max-route-count-2).
+                    let mut inner = net.lock();
+                    let state =
+                        attach_eth_config(&mut inner.stack, VirtioNet::new(device), eth_config, now(), eth_seed)
+                            .expect("attach Ethernet");
+                    inner.eth = state;
+                    (state, None)
+                }
+                None => (EthState::NoDevice, Some(eth_config)),
+            },
+        };
         let net = Box::leak(net);
         assert!(STACK.compare_exchange(core::ptr::null_mut(), net, Ordering::Release, Ordering::Relaxed).is_ok());
         let net: &'static NetStack = net;
+        log::info!(target: "net", "lo 127.0.0.1/8 ::1/128; socket sets {SET_STORAGE_BYTES} bytes; memory limit {}", net.budget.limit());
+        eth_state.log_startup();
+        if let Some(cfg) = no_device {
+            config::log_no_device(cfg, explicit);
+        }
         STARTUP.store(Startup::Up as u8, Ordering::Release);
         STARTED.wake_all();
-        log::info!(target: "net", "lo 127.0.0.1/8 ::1/128; socket sets {SET_STORAGE_BYTES} bytes; memory limit {}", net.budget.limit());
         net.run(notifications, shortfalls);
     }) {
         STARTUP.store(Startup::Failed as u8, Ordering::Release);
@@ -437,33 +476,42 @@ fn start((lo_seed, eth_seed): (u64, u64)) {
 /// take console locks, so they happen after the snapshot's guard is gone.
 pub(super) fn command(net: &NetStack, ctx: &mut crate::shell::Ctx<'_>) {
     let mut ports = Vec::with_capacity(NET_ENTRIES);
-    let (device, sockets, entries, addresses) = {
+    let (device, sockets, entries, lo_addrs, eth_addrs, eth_router, eth_state) = {
         let mut inner = net.lock();
         let entries = inner.entries.iter().filter(|entry| entry.is_some()).count();
+        let eth_state = inner.eth;
         let stack = &mut inner.stack;
         for port in stack.time_wait_ports() {
             debug_assert!(ports.len() < ports.capacity());
             ports.push(port);
         }
-        let addresses = [IfaceId::Lo, IfaceId::Eth0]
-            .map(|iface| core::array::from_fn::<_, 2, _>(|i| stack.interface_addresses(iface).get(i).copied()));
-        (stack.device_mut().map(|d| d.snapshot()), stack.socket_count(), entries, addresses)
+        let lo_addrs = core::array::from_fn::<_, 2, _>(|i| stack.interface_addresses(IfaceId::Lo).get(i).copied());
+        let eth_addrs = eth_addrs(stack);
+        let eth_router = stack.eth_default_router();
+        (
+            stack.device_mut().map(|d| d.snapshot()),
+            stack.socket_count(),
+            entries,
+            lo_addrs,
+            eth_addrs,
+            eth_router,
+            eth_state,
+        )
     };
     if let Some(snapshot) = device {
         virtio_net::print_snapshot(ctx, snapshot);
-    } else {
+    } else if eth_state != EthState::Off {
         let _ = writeln!(ctx.out, "net: no device");
     }
-    for (name, addresses) in ["lo", "eth0"].into_iter().zip(addresses) {
-        let _ = write!(ctx.out, "net: {name}");
-        if addresses.iter().all(Option::is_none) {
-            let _ = write!(ctx.out, " unconfigured");
-        }
-        for address in addresses.into_iter().flatten() {
-            let _ = write!(ctx.out, " {address}");
-        }
-        let _ = writeln!(ctx.out);
+    let _ = write!(ctx.out, "net: lo");
+    if lo_addrs.iter().all(Option::is_none) {
+        let _ = write!(ctx.out, " unconfigured");
     }
+    for address in lo_addrs.into_iter().flatten() {
+        let _ = write!(ctx.out, " {address}");
+    }
+    let _ = writeln!(ctx.out);
+    let _ = eth_state.format_status(eth_addrs, eth_router, &mut ctx.out);
     let _ = writeln!(
         ctx.out,
         "net: open sockets {entries}, transport slots {sockets}, refill failures {}, socket memory {}/{}",
@@ -998,7 +1046,7 @@ crate::ktest!(
         }
         for _ in 0..16 {
             net.with(|s| {
-                s.poll_round(now());
+                let _ = s.poll_round(now());
             });
         }
         for _ in 0..2 {
@@ -1031,6 +1079,56 @@ crate::ktest!(
         ] {
             kassert_eq!(lumen_net::worker_deadline(usable, full, Some(egress), Some(timer)), Some(expected));
         }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn static_eth_config_installs_stack_address_and_gateway() {
+        use crate::kassert_eq;
+        use alloc::string::String;
+        use lumen_net::{ETH_FRAME_MAX, IpCidr, Ipv4Address, Ipv4Cidr, NetDevice, NetInfo, TxError};
+
+        struct DummyNic;
+        impl NetDevice for DummyNic {
+            fn info(&self) -> NetInfo {
+                NetInfo { mac: [2, 0, 0, 0, 0, 1], mtu: 1500, link_up: true }
+            }
+            fn tx_ready(&self) -> bool {
+                true
+            }
+            fn receive(&mut self, _out: &mut [u8; ETH_FRAME_MAX]) -> Option<usize> {
+                None
+            }
+            fn reclaim(&mut self) -> usize {
+                0
+            }
+            fn transmit<R>(&mut self, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, TxError> {
+                let mut scratch = [0u8; ETH_FRAME_MAX];
+                Ok(f(&mut scratch[..len]))
+            }
+        }
+
+        let cfg = config::parse_cmdline("lumen.net=10.0.2.20/24,gw=10.0.2.2,dns=10.0.2.3")
+            .map_err(|_| "parse static config")?;
+        let mut stack =
+            Stack::try_new(Loopback::try_new(65535, 16).map_err(|_| "lo")?, now(), 475).map_err(|_| "stack")?;
+        let eth_state = attach_eth_config(&mut stack, DummyNic, cfg, now(), 476).map_err(|_| "attach")?;
+
+        let expected_cidr = Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 20), 24);
+        let expected_gw = Ipv4Address::new(10, 0, 2, 2);
+        kassert_eq!(stack.interface_addresses(IfaceId::Eth0), &[IpCidr::Ipv4(expected_cidr)]);
+        kassert_eq!(stack.eth_default_router(), Some(expected_gw));
+
+        let mut out = String::new();
+        eth_state.format_status(eth_addrs(&stack), stack.eth_default_router(), &mut out).map_err(|_| "format")?;
+        kassert_eq!(out, "net: eth0 static 10.0.2.20/24 router 10.0.2.2 dns 10.0.2.3\n");
+
+        // format_status reflects the stack values passed in.
+        stack.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 99), 24)), None).map_err(|_| "reconfig")?;
+        out.clear();
+        eth_state.format_status(eth_addrs(&stack), stack.eth_default_router(), &mut out).map_err(|_| "format")?;
+        kassert_eq!(out, "net: eth0 static 10.0.2.99/24 router none dns 10.0.2.3\n");
         Ok(())
     }
 );

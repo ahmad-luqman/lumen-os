@@ -4241,8 +4241,9 @@ pub trait NetDevice: Send {
 - **Runs:** the buffers and rings are fixed DMA runs in section 7's table
   (`RUNS = 256`); B2 recounts the table's worst case on its PR and raises
   `RUNS` if it leaves less than a margin of 16.
-- **`net` shell command:** the MAC, link, addresses, the DHCP lease,
-  frame counts and drops, open sockets, refill failures, socket memory
+- **`net` shell command:** the MAC, link, applied stack addresses and default
+  gateway, the DHCP lease (or `eth0 down (off)` when `lumen.net=off` takes no
+  device), frame counts and drops, open sockets, refill failures, socket memory
   (used/limit), and (from B3) the ports held in TIME-WAIT. Its `selftest`
   subcommand (B2) sends an ARP request for
   10.0.2.2 and waits for the reply: until B3 it drives the device
@@ -4881,15 +4882,34 @@ interfaces.
 
 **Address configuration (B4, `kernel/src/net/config.rs`).**
 - **`lumen.net=`** on the kernel command line (`cmdline.rs`'s `key=value`):
-  `off`, `dhcp` (the default when a virtio-net device is present), or
-  `<addr>/<prefix>[,gw=<addr>][,dns=<addr>]`. `lo` is always up.
+  `off` (leaves `eth0` unattached and down, taking no device), `dhcp` (the
+  default when a virtio-net device is present), or
+  `<addr>/<prefix>[,gw=<addr>][,dns=<addr>]` (rejects unusable host/gateway/DNS
+  addresses, subnet network/broadcast host addresses for prefix < 31, and
+  off-link or self gateways; `dns=` is informational, recorded and reported by
+  `net` and startup logs only). Invalid values log one warning and fall back to
+  `dhcp`; a valid static value with no virtio-net device logs one warning that
+  it was ignored, and an explicit `lumen.net=dhcp` with no virtio-net device
+  logs one `INFO` line that it was ignored. `lo` is always up.
 - **DHCPv4** through smoltcp's `dhcpv4` socket in `eth0`'s set, run by the
-  net thread. A lease sets the address, the default route and the DNS
-  list, and a lost lease clears them. Each change logs `INFO  net: eth0
-  dhcp <addr>/<prefix> router <addr> dns <addr>` (an interface tests match;
-  slirp leases 10.0.2.15/24, router 10.0.2.2, DNS 10.0.2.3), and the `net`
-  command shows the lease. No `/proc/net/pnp` in M9: no workload reads it
-  (the census saw no `/proc/net/*` read).
+  net thread. A lease sets the address and default route in `Stack` and records
+  and reports the DNS list (musl's resolver uses `/etc/resolv.conf` from the
+  image); a lost lease clears them. Each effective change logs at `INFO` under
+  `net`:
+  - `INFO  net: eth0 dhcp <addr>/<prefix> router <addr|none> dns <addr,...|none>`
+    (multiple DNS servers comma-separated; `none` when omitted);
+  - `INFO  net: eth0 dhcp deconfigured` (when a previously active lease is lost);
+  - `INFO  net: eth0 static <addr>/<prefix> router <addr|none> dns <addr|none>`
+    and `INFO  net: eth0 off` at startup for non-DHCP modes.
+  Under the `restrict=on` fixture (#453), libslirp (`src/bootp.c`) leaves out
+  DHCP options 3 (router) and 6 (DNS), so the lease is `10.0.2.15/24` with
+  `router none dns none` (server `10.0.2.2`); unrestricted slirp advertises
+  `router 10.0.2.2 dns 10.0.2.3`. The gate fixtures need no router because their
+  `guestfwd` services live on-link at `10.0.2.100` in `10.0.2.0/24` and names
+  come from `/etc/hosts`. The `net` command prints `eth0`'s addresses and
+  default gateway directly from the stack alongside the configured mode and
+  lease. No `/proc/net/pnp` in M9: no workload reads it (the census saw no
+  `/proc/net/*` read).
 - **`/etc/resolv.conf` and `/etc/hosts` come from the image.** The test
   copy (#463's `NetFixture.prepare_image`) puts the gate's names
   (`*.lumen.test`, reached over TCP `guestfwd`) in `/etc/hosts` and
@@ -4996,7 +5016,8 @@ pub enum NetError { WouldBlock, InProgress, Already, IsConn, NotConn, AddrInUse,
     AddrNotAvail, ConnRefused, ConnAborted, ConnReset, TimedOut, HostUnreach, Pipe,
     NetUnreach, MsgSize, NoBufs, NoMem, Inval, OpNotSupp, DestAddrReq, Acces, StaleTicket }
 impl NetError { pub const fn to_errno(self) -> Option<u32>; }
-pub struct Round { pub more: bool }
+#[must_use]
+pub struct Round { pub more: bool, pub lease: Option<Result<Lease, NetError>> }
 pub struct Stack<D: NetDevice> { /* two interfaces/sets; private PortTable and live IDs */ }
 impl<D: NetDevice> Stack<D> {
     pub fn try_new(lo: Loopback, now: Instant, seed: u64) -> Result<Self, NetError>;
@@ -5025,8 +5046,8 @@ impl<D: NetDevice> Stack<D> {
     pub fn set_opt(&mut self, id: SockId, opt: NetOpt, now: Instant) -> Result<(), NetError>;
     pub fn get_opt(&self, id: SockId, q: OptQuery) -> Result<NetOpt, NetError>;
     pub fn changed(&mut self) -> &[SockId];
-    pub fn lease_event(&mut self) -> Option<Lease>;
     pub fn poll_at(&self, now: Instant) -> Option<Instant>;
+    pub fn eth_default_router(&self) -> Option<Ipv4Address>;
     pub fn port_count(&self) -> usize;
     pub fn time_wait_ports(&self) -> impl Iterator<Item = (u16, Instant)> + '_;
     pub fn socket_count(&self) -> usize;
@@ -5087,8 +5108,13 @@ Batches contain typed homogeneous iterators; a wrong `ConnectPrep` kind
 returns `Inval`. `refill` returns `Ok(true)` when installed, `Ok(false)` when
 no longer needed (including a closed listener), or an error for B3 to count
 and warn about. `shortfalls()` contains at most `2 * NET_ENTRIES` tuples;
-copy it before releasing the lock. DHCP configuration failures retain the
-event for retry; only successfully applied leases reach `lease_event`.
+copy it before releasing the lock. `poll_round` returns each DHCP lease
+outcome in `Round::lease` (replacing the earlier `lease_event()` slot so a
+second poller cannot lose a transition): `Some(Ok(lease))` when applied
+(including smoltcp's initial `Deconfigured`, which the owner deduplicates), or
+`Some(Err(err))` when `configure_eth` fails (the pending event is kept and
+retried every 1 s via `poll_at` / `poll_at_while_eth_blocked`, and the kernel
+warns once per failure episode).
 
 B3 supplies independent `lumen_rand` seeds to `try_new`/`attach_eth` for TCP
 ISNs and DHCP transaction IDs; clocks are not random seeds.
@@ -13736,11 +13762,15 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   `-ENOBUFS`; positive controls below each limit succeed.
 - `scenario:test_net::test_dhcp_dns_and_loopback` (B4 creates it; checks
   that need socket syscalls are added by the issues that bring them):
-  - the DHCP log line names 10.0.2.15/24, router 10.0.2.2 and DNS
-    10.0.2.3, and the `net` command shows the lease (B4);
-  - two more boots: `lumen.net=10.0.2.20/24,gw=10.0.2.2` shows that static
-    address in `net` and logs no DHCP line; `lumen.net=off` shows `eth0`
-    down while loopback works (B4);
+  - under the `restrict=on` fixture, slirp omits DHCP options 3 and 6, so the
+    DHCP log line names `10.0.2.15/24 router none dns none` and `net` shows the
+    stack's applied address, gateway, and lease (`server 10.0.2.2`) (B4);
+  - four more boots: `lumen.net=10.0.2.20/24,gw=10.0.2.2` shows that static
+    address and gateway from the stack in `net` and logs no DHCP line;
+    `lumen.net=off` shows `eth0` down in `net`, and a `ktest` boot with
+    `lumen.net=off` proves loopback carries IPv4/IPv6 TCP; and an invalid
+    `lumen.net=10.0.2.20` (missing prefix) logs one warning and falls back to
+    DHCP (B4);
   - a fixture name from `/etc/hosts` resolves through musl without DNS
     (B4);
   - `dnsd` on 127.0.0.1:53 answers musl's `getaddrinfo` for its name, A

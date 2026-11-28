@@ -200,9 +200,9 @@ fn syn_timeouts_distinguish_transmitted_tcp_and_unanswered_arp() {
         let c = connect(&mut a, budget, IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 1234), 0);
         let mut now = 0;
         wire_steps(&mut a, &mut b, &mut now, 20);
-        a.poll_round(Instant::from_millis(126999));
+        let _ = a.poll_round(Instant::from_millis(126999));
         assert_eq!(a.take_error(c), None);
-        a.poll_round(Instant::from_millis(127000));
+        let _ = a.poll_round(Instant::from_millis(127000));
         assert_eq!(a.take_error(c), Some(if arp { NetError::HostUnreach } else { NetError::TimedOut }));
     }
 }
@@ -343,10 +343,10 @@ fn time_wait_releases_buffers_but_preserves_the_port() {
         Err(NetError::AddrInUse)
     );
     s.close(n, false, Instant::from_millis(now));
-    s.poll_round(deadline - Duration::from_millis(1));
+    let _ = s.poll_round(deadline - Duration::from_millis(1));
     let n = s.open(Family::V4, Proto::Tcp).unwrap();
     assert_eq!(s.bind(n, req, Preps::None, Instant::from_millis(now)), Err(NetError::AddrInUse));
-    s.poll_round(deadline);
+    let _ = s.poll_round(deadline);
     s.bind(n, req, Preps::None, Instant::from_millis(now)).unwrap();
     s.close(n, false, Instant::from_millis(now));
     s.close(l, false, Instant::from_millis(now));
@@ -360,9 +360,9 @@ fn orphan_fin_wait_2_is_aborted_at_sixty_seconds() {
     steps(&mut s, &mut now, 1000);
     let deadline = s.poll_at(Instant::from_millis(now)).unwrap();
     assert_eq!(b.used(), before);
-    s.poll_round(deadline - Duration::from_millis(1));
+    let _ = s.poll_round(deadline - Duration::from_millis(1));
     assert_eq!(b.used(), before);
-    s.poll_round(deadline);
+    let _ = s.poll_round(deadline);
     assert_eq!(b.used(), before / 2);
     now = deadline.total_millis() + 1;
     steps(&mut s, &mut now, 8);
@@ -391,7 +391,7 @@ fn keepalive_times_out_and_disabling_it_clears_the_timeout() {
     let (mut s, _, _, c, _, _) = pair(false);
     s.set_opt(c, NetOpt::KeepAlive(true), Instant::from_millis(now)).unwrap();
     s.set_opt(c, NetOpt::KeepAlive(false), Instant::from_millis(now)).unwrap();
-    s.poll_round(Instant::from_millis(8_000_000));
+    let _ = s.poll_round(Instant::from_millis(8_000_000));
     assert_eq!(s.take_error(c), None);
     assert!(!s.readiness(c).hup);
 }
@@ -407,7 +407,7 @@ fn syn_received_times_out_and_requests_a_replacement_pool_socket() {
     wire_steps(&mut a, &mut b, &mut now, 8);
     assert_eq!(b.accept(l), Err(NetError::WouldBlock));
     assert!(b.shortfalls().is_empty());
-    b.poll_round(Instant::from_millis(63002));
+    let _ = b.poll_round(Instant::from_millis(63002));
     assert_eq!(b.shortfalls(), &[(l, IfaceId::Eth0, 1)]);
     refill(&mut b, budget);
     assert!(b.shortfalls().is_empty());
@@ -662,7 +662,7 @@ fn ethernet_address_loss_is_reset_and_loopback_survives() {
     a.set_opt(c, NetOpt::MaxSeg(1000), Instant::from_millis(now)).unwrap();
     assert_eq!(a.get_opt(c, OptQuery::MaxSeg), Ok(NetOpt::MaxSeg(1000)));
     a.configure_eth(None, None).unwrap();
-    a.poll_round(Instant::from_millis(now));
+    let _ = a.poll_round(Instant::from_millis(now));
     // Linux v6.12 net/ipv4/tcp.c, tcp_recvmsg_locked:2626-2669 returns
     // queued bytes before an error, including when a local route disappears.
     let mut received = [0; 4096];
@@ -782,9 +782,9 @@ fn time_wait_keeps_buffers_until_final_ack_reaches_the_device() {
     // the connection. The final ACK must now wait for a new ARP answer.
     a.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 1), 24)), None).unwrap();
     b.close(server, false, Instant::from_millis(now));
-    b.poll_round(Instant::from_millis(now));
+    let _ = b.poll_round(Instant::from_millis(now));
     cb.drop_all.store(true, Ordering::Relaxed);
-    a.poll_round(Instant::from_millis(now));
+    let _ = a.poll_round(Instant::from_millis(now));
     let entered = now;
     assert_eq!(ba.used(), 8192);
     assert!(!a.time_wait_ports().any(|(p, _)| p == port));

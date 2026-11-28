@@ -88,9 +88,9 @@ fn closing_syn_sent_or_closed_releases_all_resources_without_arp() {
         control.drop_all.store(true, Ordering::Relaxed);
         let b = budget();
         let id = connect(&mut s, b, IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 1234), 0);
-        s.poll_round(at(0));
+        let _ = s.poll_round(at(0));
         if timeout {
-            s.poll_round(at(127_000));
+            let _ = s.poll_round(at(127_000));
             assert_eq!(s.take_error(id), Some(NetError::HostUnreach));
         }
         s.close(id, false, at(127_001));
@@ -113,8 +113,8 @@ fn deadline_aborted_orphan_does_not_wait_forever_for_arp_or_tx_capacity() {
         s.send(c, b"pending", None, Preps::None, at(now)).unwrap();
         s.close(c, reset, at(now));
         control.block.store(blocked, Ordering::Relaxed);
-        s.poll_round(at(now + 60_001));
-        s.poll_round(at(now + 60_002));
+        let _ = s.poll_round(at(now + 60_001));
+        let _ = s.poll_round(at(now + 60_002));
         assert_eq!((s.socket_count(), s.port_count(), s.entry_count(), b.used()), (0, 0, 0, 0));
     }
 }
@@ -248,7 +248,7 @@ fn keepalive_timeout_preserves_unread_data_error_eof_and_wake() {
     keep(&mut s, c, 1, 1, 3, now);
     s.changed();
     for _ in 0..5 {
-        s.poll_round(at(now));
+        let _ = s.poll_round(at(now));
         now += 1000;
     }
     assert!(s.changed().contains(&c));
@@ -258,7 +258,7 @@ fn keepalive_timeout_preserves_unread_data_error_eof_and_wake() {
     assert_eq!(&data[..6], b"unread");
     assert_eq!(s.recv(c, &mut data, false), Err(NetError::TimedOut));
     assert_eq!(s.recv(c, &mut data, false).unwrap().copied, 0);
-    s.poll_round(at(now + 10_000));
+    let _ = s.poll_round(at(now + 10_000));
     assert_eq!(s.take_error(c), None);
     assert!(s.poll_at(at(now + 10_000)).is_none_or(|d| d > at(now + 10_000)));
 }
@@ -418,9 +418,9 @@ fn reconnect_after_time_wait_clears_old_connection_deadlines() {
     steps(&mut s, &mut now, 8);
     let deadline = s.time_wait_ports().find(|(p, _)| *p == port).unwrap().1;
     assert!(deadline > at(now) && deadline <= at(now + 10_000));
-    s.poll_round(deadline - Duration::from_millis(1));
+    let _ = s.poll_round(deadline - Duration::from_millis(1));
     assert!(s.time_wait_ports().any(|(p, _)| p == port));
-    s.poll_round(deadline);
+    let _ = s.poll_round(deadline);
     assert!(!s.time_wait_ports().any(|(p, _)| p == port));
 }
 
@@ -471,7 +471,7 @@ fn keepalive_failed_transmissions_do_not_count_as_unanswered_probes() {
     keep(&mut s, c, 1, 1, 1, now);
     for _ in 0..10 {
         now += 1000;
-        s.poll_round(at(now));
+        let _ = s.poll_round(at(now));
         assert_eq!(s.take_error(c), None);
         assert!(!s.readiness(c).hup);
     }
@@ -479,11 +479,11 @@ fn keepalive_failed_transmissions_do_not_count_as_unanswered_probes() {
     control.fail.store(false, Ordering::Relaxed);
     control.drop_all.store(true, Ordering::Relaxed);
     now += 1000;
-    s.poll_round(at(now)); // the first probe actually leaves the device
+    let _ = s.poll_round(at(now)); // the first probe actually leaves the device
     assert_eq!(s.take_error(c), None);
     s.changed();
     now += 1000;
-    s.poll_round(at(now));
+    let _ = s.poll_round(at(now));
     assert!(s.changed().contains(&c));
     assert_eq!(s.take_error(c), Some(NetError::TimedOut));
 }
@@ -573,7 +573,7 @@ fn udp_zero_length_datagrams_free_metadata_and_wake_writers() {
         Err(NetError::WouldBlock)
     );
     s.changed();
-    s.poll_round(at(0));
+    let _ = s.poll_round(at(0));
     assert!(s.readiness(sender).writable);
     assert!(s.changed().contains(&sender), "payload count stays zero, but a metadata slot became free");
     let mut now = 1;
@@ -585,7 +585,7 @@ fn udp_zero_length_datagrams_free_metadata_and_wake_writers() {
     }
     assert_eq!(s.recv(receiver, &mut [], false), Err(NetError::WouldBlock));
     s.changed();
-    s.poll_round(at(now));
+    let _ = s.poll_round(at(now));
     assert!(!s.changed().contains(&sender), "idle writable state is not a new event");
 }
 
@@ -747,7 +747,7 @@ fn connected_udp_writability_ignores_unused_interface() {
     assert_eq!(s.send(id, &[], None, Preps::None, at(0)), Err(NetError::WouldBlock));
     assert!(!s.readiness(id).writable);
     s.changed();
-    s.poll_round(at(0));
+    let _ = s.poll_round(at(0));
     assert!(!s.readiness(id).writable);
     assert!(!s.changed().contains(&id), "unused lo transmit space is not a writable event");
     control.block.store(false, Ordering::Relaxed);
@@ -922,7 +922,7 @@ fn bound_icmp_unresolved_neighbor_keeps_poll_deadline() {
     .unwrap();
     s.send(id, &echo(0x459), None, Preps::None, at(0)).unwrap();
     for now in [0, 1] {
-        s.poll_round(at(now));
+        let _ = s.poll_round(at(now));
         assert!(s.poll_at(at(now)).is_some_and(|deadline| deadline > at(now)));
     }
 }

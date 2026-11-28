@@ -173,7 +173,7 @@ fn tcp_time_wait_tuple_is_reserved_until_expiry_without_timestamps() {
                 Err(NetError::InProgress)
             );
             now += 11_000;
-            s.poll_round(at(now));
+            let _ = s.poll_round(at(now));
             assert_eq!(s.connect(retry, remote, Some(prep(b)), at(now)), Err(NetError::InProgress));
         }
     }

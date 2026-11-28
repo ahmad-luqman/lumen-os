@@ -185,9 +185,9 @@ fn changed_lists_connect_completion_listener_and_syn_timeout() {
     assert!(changed.contains(&l));
     let (mut a, _, _, _) = wire_stacks();
     let c = connect(&mut a, b, IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 1234), 0);
-    a.poll_round(at(0));
+    let _ = a.poll_round(at(0));
     a.changed();
-    a.poll_round(at(127_000));
+    let _ = a.poll_round(at(127_000));
     assert!(a.changed().contains(&c));
 }
 #[test]
@@ -228,7 +228,7 @@ fn changed_lists_udp_and_icmp_send_space_and_survives_consume() {
         let data = if proto == Proto::Udp { &b"data"[..] } else { &packet[..] };
         s.send(id, data, Some(IpEndpoint::new(addr(false), 1000)), Preps::None, at(0)).unwrap();
         s.changed();
-        s.poll_round(at(0));
+        let _ = s.poll_round(at(0));
         assert!(s.changed().contains(&id), "{proto:?} send space");
         let mut now = 1;
         steps(&mut s, &mut now, 8);
@@ -441,18 +441,18 @@ fn fin_wait_2_timeout_starts_at_acknowledged_fin() {
     wire_steps(&mut a, &mut b, &mut now, 16);
     let (peer, _) = b.accept(l).unwrap();
     a.close(c, false, at(1000));
-    a.poll_round(at(1000));
+    let _ = a.poll_round(at(1000));
     assert_eq!(ba.used(), 8192);
     // The peer has not processed the FIN yet. Advance its input explicitly.
     now = 5000;
     wire_steps(&mut a, &mut b, &mut now, 1000);
     let deadline = a.poll_at(at(now)).unwrap();
     assert!(deadline >= at(65_000));
-    a.poll_round(at(61_000));
+    let _ = a.poll_round(at(61_000));
     assert_eq!(ba.used(), 8192);
-    a.poll_round(deadline - Duration::from_millis(1));
+    let _ = a.poll_round(deadline - Duration::from_millis(1));
     assert_eq!(ba.used(), 8192);
-    a.poll_round(deadline);
+    let _ = a.poll_round(deadline);
     // ARP has expired. The deadline abort gets one egress attempt; cleanup
     // must release the slot even when the reset cannot leave.
     now = deadline.total_millis();
