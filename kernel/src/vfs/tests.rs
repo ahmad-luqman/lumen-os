@@ -206,6 +206,29 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn vfs_tmp_quota_check_passes_with_scarce_frames() {
+        // #507: `check_tmp` must not depend on 32 MiB of free physical frames.
+        // Hold frames until at most half `/tmp`'s 32 MiB quota remains so any
+        // regression that tries to fill `/tmp` hits `NoMem` regardless of
+        // `.ktests` link order.
+        use crate::mm::frame;
+        const TARGET_FREE: usize = page_cache::TMPFS_DEFAULT_QUOTA_PAGES / 2;
+        let mut held = Vec::new();
+        while frame::free_frames() > TARGET_FREE {
+            held.try_reserve(1).map_err(|_| "heap out of memory holding frames")?;
+            held.push(frame::alloc_owned().ok_or("frames ran out")?);
+        }
+        let res = check_tmp();
+        drop(held);
+        if let Err(err) = res {
+            log::error!(target: "vfs", "check_tmp under scarce frames: {err}");
+            return Err("check_tmp failed under scarce frames (its reason is logged above)");
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
     fn vfs_dev_answers_namespace_changes_after_lumen_vfs_checks() {
         // `check_dev_namespace` on its own, reporting every mismatch up to
         // a change that goes through (see its doc; #301): with devfs's

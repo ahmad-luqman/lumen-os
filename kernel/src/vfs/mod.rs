@@ -545,30 +545,64 @@ fn run_dev_tmp_proc_checks() -> Result<String, String> {
     check_tmp()?;
     check_dev()?;
     check_proc_static()?;
-    check_proc_of_a_process().map(|summary| format!("{summary} quota_ok"))
+    check_proc_of_a_process()
 }
 
-/// `/tmp`: mode 1777, write, read, open-unlinked, and 32 MiB quota (-ENOSPC).
+/// `/tmp`: mode 1777, 32 MiB quota configured, charged on write and returned
+/// on unlink and the last close, and open-unlinked detach (#507; `-ENOSPC`
+/// enforcement and release on truncate/unlink are covered by the small-mount
+/// tmpfs ktests).
 fn check_tmp() -> Result<(), String> {
     let tmp_mode = resolve_path_from_root("/tmp").and_then(|t| t.stat()).map_err(|e| format!("stat /tmp: {e:?}"))?.mode;
     if tmp_mode & 0o7777 != 0o1777 {
         return Err(format!("/tmp mode {tmp_mode:o}, expected 1777"));
     }
-    let tmp_of = OpenFile::<KernelVfsLock<u64>>::from_opened(
-        open_inode_guarded(
-            &TABLES,
-            None,
-            b"/tmp/hello_tmp.txt",
-            OpenFlags::from_bits_truncate(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC),
-            0o644,
-            0o022,
-        )
-        .map_err(|e| format!("open /tmp/hello_tmp.txt: {e:?}"))?,
+    let tmp_quota = || -> Result<tmpfs::QuotaUse, String> {
+        TABLES
+            .mounts_with_fs()
+            .into_iter()
+            .find(|(m, _)| m.mount_path == "/tmp")
+            .and_then(|(_, fs)| tmpfs::quota_use(fs.as_ref()))
+            .ok_or_else(|| String::from("/tmp is not a tmpfs mount"))
+    };
+    // The exact before/after quota comparison below assumes nothing else writes
+    // `/tmp` during the check (true for the serial ktests; `vfstest
+    // dev-tmp-proc` is a diagnostic).
+    let quota_before = tmp_quota()?;
+    if quota_before.limit_bytes != TMPFS_DEFAULT_QUOTA_BYTES {
+        return Err(format!("/tmp quota limit {}, expected {TMPFS_DEFAULT_QUOTA_BYTES}", quota_before.limit_bytes));
+    }
+
+    let opened = open_inode_guarded(
+        &TABLES,
+        None,
+        b"/tmp/hello_tmp.txt",
+        OpenFlags::from_bits_truncate(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC),
+        0o644,
+        0o022,
     )
-    .map_err(|e| format!("open file /tmp/hello_tmp.txt: {e:?}"))?;
+    .map_err(|e| format!("open /tmp/hello_tmp.txt: {e:?}"))?;
+    let tmp_of = match OpenFile::<KernelVfsLock<u64>>::from_opened(opened) {
+        Ok(of) => of,
+        Err(e) => {
+            let _ = unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false);
+            return Err(format!("open file /tmp/hello_tmp.txt: {e:?}"));
+        }
+    };
     let tmp_f = tmp_of.inode();
-    tmp_f.write_at(0, b"tmpfs-payload").map_err(|e| format!("write /tmp: {e:?}"))?;
-    unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false).map_err(|e| format!("unlink /tmp: {e:?}"))?;
+    let write_res = tmp_f.write_at(0, b"tmpfs-payload").map_err(|e| format!("write /tmp: {e:?}"));
+    let unlink_res = unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false).map_err(|e| format!("unlink /tmp: {e:?}"));
+    write_res?;
+    unlink_res?;
+    // `/tmp/hello_tmp.txt` is unlinked so no error path leaves it behind, while
+    // `tmp_of` still holds the detached inode open so its page stays charged.
+    let quota_written = tmp_quota()?;
+    if quota_written.used_bytes < quota_before.used_bytes + page_cache::PAGE_SIZE {
+        return Err(format!(
+            "/tmp quota did not charge write: before={}, after={}",
+            quota_before.used_bytes, quota_written.used_bytes
+        ));
+    }
     if !tmp_f.is_detached() || tmp_f.stat().map_err(|e| format!("stat detached: {e:?}"))?.nlink != 0 {
         return Err(String::from("/tmp open-unlinked did not detach"));
     }
@@ -577,53 +611,12 @@ fn check_tmp() -> Result<(), String> {
         return Err(String::from("/tmp open-unlinked payload mismatch"));
     }
     drop(tmp_of);
-
-    // Test 32 MiB /tmp quota enforcement (-ENOSPC) and release on unlink.
-    {
-        let (q_f, _) = open_inode(
-            &TABLES,
-            None,
-            b"/tmp/quota.bin",
-            OpenFlags::from_bits_truncate(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC),
-            0o600,
-            0,
-        )
-        .map_err(|e| format!("open /tmp/quota.bin: {e:?}"))?;
-        let chunk = [0x42u8; 4096];
-        let mut hit_nospc = false;
-        for i in 0..(page_cache::TMPFS_DEFAULT_QUOTA_PAGES + 16) {
-            match q_f.write_at((i * 4096) as u64, &chunk) {
-                Ok(_) => {}
-                Err(VfsError::NoSpc) => {
-                    hit_nospc = true;
-                    break;
-                }
-                Err(e) => return Err(format!("unexpected quota err at page {i}: {e:?}")),
-            }
-        }
-        if !hit_nospc {
-            return Err(String::from("/tmp did not enforce 32 MiB -ENOSPC quota"));
-        }
-        drop(q_f);
-        unlink_at(&TABLES, None, b"/tmp/quota.bin", false).map_err(|e| format!("unlink quota.bin: {e:?}"))?;
-
-        // The unlink gave the quota back: a full page fits again.
-        let (after, _) = open_inode(
-            &TABLES,
-            None,
-            b"/tmp/after_quota.bin",
-            OpenFlags::from_bits_truncate(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC),
-            0o600,
-            0,
-        )
-        .map_err(|e| format!("open /tmp/after_quota.bin: {e:?}"))?;
-        let wrote = after.write_at(0, &chunk).map_err(|e| format!("write after quota unlink: {e:?}"))?;
-        if wrote != chunk.len() {
-            return Err(format!("write after quota unlink was short: {wrote}"));
-        }
-        drop(after);
-        unlink_at(&TABLES, None, b"/tmp/after_quota.bin", false)
-            .map_err(|e| format!("unlink after_quota.bin: {e:?}"))?;
+    let quota_after = tmp_quota()?;
+    if quota_after.used_bytes != quota_before.used_bytes {
+        return Err(format!(
+            "/tmp quota did not return on unlink and the last close: before={}, after={}",
+            quota_before.used_bytes, quota_after.used_bytes
+        ));
     }
     Ok(())
 }

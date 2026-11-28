@@ -68,10 +68,11 @@ tests = [
 ]
 
 [[feature]]
-name = "Pseudo-filesystems (/tmp tmpfs, /dev devfs, /proc procfs), boot mount with a tmpfs fallback (quiet for a disk without ext4, a warning for an ext4 disk that won't mount), and mount/sync shell commands"
+name = "Pseudo-filesystems (/tmp tmpfs, /dev devfs, /proc procfs; /tmp's quota check is independent of free frames (#507)), boot mount with a tmpfs fallback (quiet for a disk without ext4, a warning for an ext4 disk that won't mount), and mount/sync shell commands"
 milestone = "M7"
 tests = [
     "ktest:lumen_kernel::vfs::tests::vfs_boot_mounts_tmp_dev_proc_work",
+    "ktest:lumen_kernel::vfs::tests::vfs_tmp_quota_check_passes_with_scarce_frames",
     "ktest:lumen_kernel::vfs::tests::vfs_tmpfs_quota_rmdir_maps_heap_and_procfs_parsing",
     "ktest:lumen_kernel::vfs::tests::vfs_proc_checks_unregister_their_process_on_failure",
     "ktest:lumen_kernel::vfs::tests::vfs_read_all_refuses_a_file_past_its_cap",
