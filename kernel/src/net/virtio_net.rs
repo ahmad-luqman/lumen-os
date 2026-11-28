@@ -516,6 +516,9 @@ pub fn command(ctx: &mut crate::shell::Ctx<'_>, args: &[String]) {
     }
     if !test {
         let _ = writeln!(ctx.out, "net: stack {}", super::stack::startup_status());
+        if let Some(budget) = super::socket_budget() {
+            let _ = writeln!(ctx.out, "net: socket memory {}/{}", budget.used(), budget.limit());
+        }
     }
     let mut guard = DEVICE.lock();
     let Some(device) = guard.as_mut() else {

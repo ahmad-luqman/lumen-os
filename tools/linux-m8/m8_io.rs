@@ -1024,11 +1024,19 @@ fn check_mknodat_and_ext4_fifo() -> R {
         sys(SYS_MKNODAT, [AT_FDCWD, c"/tmp/mknod-blk".as_ptr() as u64, u64::from(S_IFBLK | 0o666), 0, 0, 0]),
         EPERM,
     )?;
+    let sock = c"/tmp/mknod-sock";
+    let _ = sys(SYS_UNLINK, [sock.as_ptr() as u64, 0, 0, 0, 0, 0]);
     eq(
-        "mknodat S_IFSOCK EPERM",
-        sys(SYS_MKNODAT, [AT_FDCWD, c"/tmp/mknod-sock".as_ptr() as u64, u64::from(S_IFSOCK | 0o666), 0, 0, 0]),
-        EPERM,
+        "mknodat S_IFSOCK",
+        sys(SYS_MKNODAT, [AT_FDCWD, sock.as_ptr() as u64, u64::from(S_IFSOCK | 0o666), 0, 0, 0]),
+        0,
     )?;
+    eq(
+        "mknodat S_IFSOCK EEXIST",
+        sys(SYS_MKNODAT, [AT_FDCWD, sock.as_ptr() as u64, u64::from(S_IFSOCK | 0o666), 0, 0, 0]),
+        EEXIST,
+    )?;
+    let _ = sys(SYS_UNLINK, [sock.as_ptr() as u64, 0, 0, 0, 0, 0]);
     eq(
         "mknodat devfs EROFS",
         sys(SYS_MKNODAT, [AT_FDCWD, c"/dev/mknod-fifo".as_ptr() as u64, u64::from(S_IFIFO | 0o666), 0, 0, 0]),

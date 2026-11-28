@@ -410,8 +410,7 @@ fn attach_eth_config<D: lumen_net::NetDevice>(
 fn start((lo_seed, eth_seed): (u64, u64)) {
     let before = crate::mm::heap::stats().used;
     let result = (|| {
-        let budget = boxed(Budget::for_usable_memory(crate::mm::frame::counts().owned * 4096))?;
-        let budget = Box::leak(budget);
+        let budget = super::socket_budget().ok_or(NetError::NoBufs)?;
         let net = boxed(NetStack::new(budget, lo_seed)?)?;
         Ok::<_, NetError>((net, reserved(NET_ENTRIES)?, reserved(2 * NET_ENTRIES)?))
     })();

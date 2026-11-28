@@ -594,6 +594,21 @@ impl<F, A, S> DgramUndelivered<F, A, S> {
         }
         Some(dgram)
     }
+
+    /// Credit every dropped datagram in this batch back to `budget`, returning
+    /// `true` if `budget.writable()` transitioned from `false` to `true`.
+    /// Never allocates.
+    pub(crate) fn credit_all_to(&self, budget: &mut SendBudget) -> bool {
+        let was_writable = budget.writable();
+        for dgram in &self.msgs {
+            let _ = budget.release(dgram.len());
+        }
+        !was_writable && budget.writable()
+    }
+
+    pub(crate) fn set_wake_writers(&mut self, wake: bool) {
+        self.wake_writers = wake;
+    }
 }
 
 impl<F, A, S> Iterator for DgramUndelivered<F, A, S> {
@@ -860,23 +875,46 @@ impl<F, A, S> DgramQueue<F, A, S> {
     ///
     /// Never allocates.
     pub fn recv<'a>(&'a mut self, buf: &mut [u8], peek: bool) -> DgramRecvOutcome<'a, F, A, S> {
+        let Ok(outcome) = self.recv_with(buf.len(), peek, |src| -> Result<(), core::convert::Infallible> {
+            if !src.is_empty() {
+                buf[..src.len()].copy_from_slice(src);
+            }
+            Ok(())
+        });
+        outcome
+    }
+
+    /// Receive or peek the head datagram, invoking `copy` with the slice
+    /// `payload[..max_len.min(full_len)]` before consuming the datagram.
+    ///
+    /// If `copy` returns `Err(e)` (e.g. a user-space page fault `-EFAULT`),
+    /// the datagram remains untouched at the head of the queue. Never allocates.
+    pub fn recv_with<'a, E>(
+        &'a mut self,
+        max_len: usize,
+        peek: bool,
+        copy: impl FnOnce(&[u8]) -> Result<(), E>,
+    ) -> Result<DgramRecvOutcome<'a, F, A, S>, E> {
         if self.reset_pending {
             self.reset_pending = false;
-            return DgramRecvOutcome::Reset;
+            return Ok(DgramRecvOutcome::Reset);
         }
         if self.msgs.is_empty() {
-            return if self.recv_shutdown { DgramRecvOutcome::Eof } else { DgramRecvOutcome::WouldBlock };
+            return Ok(if self.recv_shutdown { DgramRecvOutcome::Eof } else { DgramRecvOutcome::WouldBlock });
+        }
+
+        {
+            let front = self.msgs.front().expect("checked non-empty above");
+            let copied = max_len.min(front.len());
+            copy(&front.payload.as_slice()[..copied])?;
         }
 
         if peek {
             let front = self.msgs.front().expect("checked non-empty above");
             let full_len = front.len();
-            let copied = buf.len().min(full_len);
-            let truncated = full_len > buf.len();
-            if copied > 0 {
-                buf[..copied].copy_from_slice(&front.payload.as_slice()[..copied]);
-            }
-            return DgramRecvOutcome::Data {
+            let copied = max_len.min(full_len);
+            let truncated = full_len > max_len;
+            return Ok(DgramRecvOutcome::Data {
                 copied,
                 full_len,
                 truncated,
@@ -886,24 +924,21 @@ impl<F, A, S> DgramQueue<F, A, S> {
                 ancillary: front.ancillary.as_ref().map(RecvAncillary::Peeked),
                 wake_writers: false,
                 reclaimed: None,
-            };
+            });
         }
 
         let was_full = self.is_full();
         let dgram = self.msgs.pop_front().expect("checked non-empty above");
         let full_len = dgram.len();
-        let copied = buf.len().min(full_len);
-        let truncated = full_len > buf.len();
-        if copied > 0 {
-            buf[..copied].copy_from_slice(&dgram.payload.as_slice()[..copied]);
-        }
+        let copied = max_len.min(full_len);
+        let truncated = full_len > max_len;
         self.bytes_in_flight -= full_len;
         if let Some(ref anc) = dgram.ancillary {
             self.in_flight_fds -= anc.fd_count();
         }
         let wake_writers = was_full && !self.is_full();
 
-        DgramRecvOutcome::Data {
+        Ok(DgramRecvOutcome::Data {
             copied,
             full_len,
             truncated,
@@ -913,7 +948,7 @@ impl<F, A, S> DgramQueue<F, A, S> {
             ancillary: dgram.ancillary.map(RecvAncillary::Owned),
             wake_writers,
             reclaimed: Some(dgram.payload),
-        }
+        })
     }
 
     /// Record a pending `ECONNRESET` error on this datagram socket (e.g. from

@@ -6,10 +6,10 @@ use alloc::vec::Vec;
 use crate::{
     AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, DEFAULT_INITIAL_BUF, DEFAULT_MAX_DGRAM_QLEN, DEFAULT_SNDBUF,
     DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramPayload, DgramPeer, DgramQueue, DgramRecvOutcome, DgramSendOutcome,
-    DgramSlotStorage, DgramTargetError, End, ListenError, Listener, ListenerStorage, MIN_SNDBUF, MIN_STREAM_SNDBUF,
-    Readiness, RecvAncillary, RecvValue, SCM_MAX_FD, SEGMENT_OVERHEAD, SHUT_RD, SHUT_RDWR, SHUT_WR, SOMAXCONN,
-    SegmentStorage, SendBudget, SendBudgetError, SetSndbufError, ShutdownHow, StreamPair, StreamRecvOutcome,
-    StreamSendOutcome, Ucred, clamp_backlog,
+    DgramSlotStorage, DgramTargetError, End, ListenError, Listener, ListenerStorage, MIN_SEQPACKET_SNDBUF, MIN_SNDBUF,
+    MIN_STREAM_SNDBUF, Readiness, RecvAncillary, RecvValue, SCM_MAX_FD, SEGMENT_OVERHEAD, SHUT_RD, SHUT_RDWR, SHUT_WR,
+    SOMAXCONN, SegmentStorage, SendBudget, SendBudgetError, SeqpacketPair, SeqpacketRecvOutcome, SetSndbufError,
+    ShutdownHow, StreamPair, StreamRecvOutcome, StreamSendOutcome, Ucred, clamp_backlog,
 };
 
 struct SplitMix64(u64);
@@ -1574,4 +1574,285 @@ fn listener_backlog_clamping_swap_growth_pending_iter_and_close() {
     assert_eq!(l.accept(), AcceptOutcome::Closed);
     assert_eq!(l.listen(2, SOMAXCONN), Err(ListenError::Closed));
     assert!(l.close().is_empty());
+}
+
+fn seq_msg(data: &[u8], cred: Ucred, anc: Option<Ancillary<u32>>) -> Datagram<u32, (), ()> {
+    Datagram::new(DgramPayload::try_from_slice(data).unwrap(), None, (), cred, anc)
+}
+
+#[test]
+fn seqpacket_record_boundaries_truncation_and_peek() {
+    let mut pair = SeqpacketPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+    let cred = Ucred::new(42, 0, 0);
+
+    // Initially empty and writable on both ends.
+    assert_eq!(pair.fionread(End::A), 0);
+    assert_eq!(pair.fionread(End::B), 0);
+    assert_eq!(
+        pair.readiness(End::A),
+        Readiness { readable: false, writable: true, rdhup: false, hup: false, err: false }
+    );
+
+    // Send three records: non-empty, zero-length, and non-empty with fds.
+    assert_eq!(pair.send(End::A, seq_msg(b"hello world", cred, None)), DgramSendOutcome::Sent(11));
+    assert_eq!(pair.send(End::A, seq_msg(b"", cred, None)), DgramSendOutcome::Sent(0));
+    assert_eq!(
+        pair.send(End::A, seq_msg(b"tail", cred, Some(Ancillary::from_fds(vec![7, 8])))),
+        DgramSendOutcome::Sent(4)
+    );
+    assert_eq!(pair.message_count(End::B), 3);
+    assert_eq!(pair.fionread(End::B), 15);
+    assert_eq!(pair.in_flight_fds(End::A), 2);
+    assert_eq!(pair.recv_in_flight_fds(End::B), 2);
+    assert!(pair.readable(End::B));
+    let used_before = pair.budget_used(End::A);
+    assert_eq!(used_before, 11 + 32 + 32 + 4 + 32);
+
+    // A failing copy in recv_with leaves the record queued and budget intact.
+    let err = pair.recv_with(End::B, 5, false, |_| Err("fault"));
+    assert_eq!(err, Err("fault"));
+    assert_eq!(pair.message_count(End::B), 3);
+    assert_eq!(pair.budget_used(End::A), used_before);
+
+    // MSG_PEEK with a short buffer reports truncation without consuming or refunding.
+    let mut short = [0u8; 5];
+    let SeqpacketRecvOutcome::Data { copied, full_len, truncated, cred: got_cred, wake_writer, reclaimed, .. } =
+        pair.recv(End::B, &mut short, true)
+    else {
+        panic!("expected peek");
+    };
+    assert_eq!((copied, full_len, truncated, got_cred, wake_writer), (5, 11, true, cred, false));
+    assert_eq!(&short, b"hello");
+    assert!(reclaimed.is_none());
+    assert_eq!(pair.message_count(End::B), 3);
+    assert_eq!(pair.budget_used(End::A), used_before);
+
+    // Consuming with a short buffer discards the rest of the first record and refunds its full cost.
+    let SeqpacketRecvOutcome::Data { copied, full_len, truncated, reclaimed, .. } =
+        pair.recv(End::B, &mut short, false)
+    else {
+        panic!("expected truncated recv");
+    };
+    assert_eq!((copied, full_len, truncated), (5, 11, true));
+    assert!(reclaimed.is_some());
+    assert_eq!(pair.budget_used(End::A), used_before - (11 + 32));
+    // A zero-length head record does not hide the following record's bytes.
+    assert_eq!(pair.fionread(End::B), 4);
+
+    // Second record is zero-length: distinct from EOF and WouldBlock.
+    let mut buf = [0u8; 16];
+    let SeqpacketRecvOutcome::Data { copied, full_len, truncated, .. } = pair.recv(End::B, &mut buf, false) else {
+        panic!("expected zero-length record");
+    };
+    assert_eq!((copied, full_len, truncated), (0, 0, false));
+    assert_eq!(pair.fionread(End::B), 4);
+
+    // Third record carries fds; peek borrows them, consume detaches them.
+    let SeqpacketRecvOutcome::Data { copied, ancillary, .. } = pair.recv(End::B, &mut buf, true) else {
+        panic!("expected peek of fd record");
+    };
+    assert_eq!(copied, 4);
+    assert_eq!(ancillary.unwrap().fds(), &[7, 8]);
+    assert_eq!(pair.in_flight_fds(End::A), 2);
+
+    let SeqpacketRecvOutcome::Data { copied, ancillary, .. } = pair.recv(End::B, &mut buf, false) else {
+        panic!("expected consume of fd record");
+    };
+    assert_eq!(copied, 4);
+    assert_eq!(&buf[..4], b"tail");
+    assert_eq!(ancillary.unwrap().into_owned().unwrap().fds, vec![7, 8]);
+    assert_eq!(pair.budget_used(End::A), 0);
+    assert_eq!(pair.in_flight_fds(End::A), 0);
+    assert_eq!(pair.recv(End::B, &mut buf, false), SeqpacketRecvOutcome::WouldBlock);
+}
+
+#[test]
+fn seqpacket_budget_overshoot_slot_growth_and_sndbuf() {
+    assert_eq!(SeqpacketPair::<u32>::try_new(MIN_SEQPACKET_SNDBUF - 1).unwrap_err(), SetSndbufError::Invalid);
+
+    // Small sndbuf: max_msg_len = 256 - 32 = 224.
+    let mut pair = SeqpacketPair::<u32>::try_new(256).unwrap();
+    let cred = Ucred::new(1, 0, 0);
+    assert_eq!(pair.max_msg_len(End::A), 224);
+
+    // Oversized record -> MessageTooLong before WouldBlock.
+    assert!(matches!(pair.send(End::A, seq_msg(&[0u8; 225], cred, None)), DgramSendOutcome::MessageTooLong(_)));
+
+    // Overshoot admission: 100 + 32 = 132 (< 256), then 200 + 32 = 232 -> used = 364 >= 256.
+    assert_eq!(pair.send(End::A, seq_msg(&[1u8; 100], cred, None)), DgramSendOutcome::Sent(100));
+    assert!(pair.can_admit(End::A));
+    assert!(!pair.writable(End::A)); // 132 > 256 / 4 (64)
+    assert_eq!(pair.send(End::A, seq_msg(&[2u8; 200], cred, None)), DgramSendOutcome::Sent(200));
+    assert!(!pair.can_admit(End::A));
+    assert!(matches!(pair.send(End::A, seq_msg(b"x", cred, None)), DgramSendOutcome::WouldBlock(_)));
+
+    // Even while blocked, an oversized record still reports MessageTooLong first.
+    assert!(matches!(pair.send(End::A, seq_msg(&[0u8; 225], cred, None)), DgramSendOutcome::MessageTooLong(_)));
+
+    // Raising sndbuf wakes writable once used <= limit / 4.
+    assert_eq!(pair.set_sndbuf(End::A, MIN_SEQPACKET_SNDBUF - 1), Err(SetSndbufError::Invalid));
+    assert_eq!(pair.set_sndbuf(End::A, 4096), Ok(true));
+    assert!(pair.writable(End::A));
+
+    // Drain both records; lower sndbuf back to 256 and confirm quarter-rule wake_writer.
+    let mut buf = [0u8; 256];
+    let _ = pair.recv(End::B, &mut buf, false);
+    let _ = pair.recv(End::B, &mut buf, false);
+    assert_eq!(pair.set_sndbuf(End::A, 256), Ok(false));
+    assert_eq!(pair.send(End::A, seq_msg(&[3u8; 100], cred, None)), DgramSendOutcome::Sent(100));
+    assert!(!pair.writable(End::A));
+    let SeqpacketRecvOutcome::Data { wake_writer, .. } = pair.recv(End::B, &mut buf, false) else {
+        panic!("expected recv");
+    };
+    assert!(wake_writer);
+    assert!(pair.writable(End::A));
+
+    // Mutually connected seqpacket bypasses max_dgram_qlen (10 + 1 = 11) and requests NeedSlot.
+    assert_eq!(pair.set_sndbuf(End::A, 4096), Ok(false));
+    let cap = pair.slot_capacity(End::A);
+    for i in 0..cap {
+        assert_eq!(pair.send(End::A, seq_msg(&[i as u8], cred, None)), DgramSendOutcome::Sent(1));
+    }
+    let DgramSendOutcome::NeedSlot(msg) = pair.send(End::A, seq_msg(b"grow", cred, None)) else {
+        panic!("expected NeedSlot past initial capacity");
+    };
+    let next_cap = pair.next_slot_capacity(End::A);
+    assert!(next_cap > cap);
+    let spare = DgramSlotStorage::try_with_capacity(next_cap).unwrap();
+    let _old = pair.grow_slots(End::A, spare);
+    assert_eq!(pair.send(End::A, msg), DgramSendOutcome::Sent(4));
+    assert_eq!(pair.message_count(End::B), cap + 1);
+}
+
+#[test]
+fn seqpacket_shutdown_close_reset_and_gc_hooks() {
+    let mut pair = SeqpacketPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+    let cred = Ucred::new(7, 0, 0);
+
+    // Queue a record A -> B, then A shuts down writing: B reads the record then sees EOF.
+    assert_eq!(pair.send(End::A, seq_msg(b"last", cred, None)), DgramSendOutcome::Sent(4));
+    pair.shutdown(End::A, ShutdownHow::Write);
+    assert!(pair.is_send_shutdown(End::A));
+    assert!(pair.rdhup(End::B));
+    assert!(pair.readable(End::B));
+    assert!(!pair.hup(End::B));
+    assert!(matches!(pair.send(End::A, seq_msg(b"nope", cred, None)), DgramSendOutcome::BrokenPipe(_)));
+
+    let mut buf = [0u8; 16];
+    let SeqpacketRecvOutcome::Data { copied, .. } = pair.recv(End::B, &mut buf, false) else {
+        panic!("expected queued record before EOF");
+    };
+    assert_eq!(&buf[..copied], b"last");
+    assert_eq!(pair.recv(End::B, &mut buf, false), SeqpacketRecvOutcome::Eof);
+
+    // B can still send to A; queue an fd-carrying record and verify GC hooks + purge_recv.
+    assert_eq!(
+        pair.send(End::B, seq_msg(b"fd", cred, Some(Ancillary::from_fds(vec![99, 100])))),
+        DgramSendOutcome::Sent(2)
+    );
+    let mut visited = Vec::new();
+    pair.for_each_queued_fd(End::A, |fd| visited.push(*fd));
+    assert_eq!(visited, vec![99, 100]);
+    let mut purged = pair.purge_recv(End::A);
+    assert!(purged.had_dropped());
+    assert_eq!(purged.fd_count(), 2);
+    assert_eq!(pair.budget_used(End::B), 0);
+    assert!(!pair.is_closed(End::A));
+    assert!(!pair.err(End::B));
+    while purged.pop_next().is_some() {}
+
+    // After a non-empty purge_recv swapped out the slot ring, the next send requests NeedSlot.
+    let DgramSendOutcome::NeedSlot(unread) = pair.send(End::B, seq_msg(b"unread", cred, None)) else {
+        panic!("expected NeedSlot after non-empty purge_recv");
+    };
+    let next_cap = pair.next_slot_capacity(End::B);
+    let _old = pair.grow_slots(End::B, DgramSlotStorage::try_with_capacity(next_cap).unwrap());
+    assert_eq!(pair.send(End::B, unread), DgramSendOutcome::Sent(6));
+    let undel = pair.close(End::A);
+    assert!(undel.had_dropped());
+    assert_eq!(pair.budget_used(End::B), 0);
+    assert!(pair.hup(End::B));
+    assert!(pair.err(End::B));
+    assert!(matches!(pair.send(End::B, seq_msg(b"after", cred, None)), DgramSendOutcome::PeerClosed(_)));
+    assert_eq!(pair.recv(End::B, &mut buf, true), SeqpacketRecvOutcome::Reset);
+    assert!(!pair.err(End::B));
+    assert_eq!(pair.recv(End::B, &mut buf, false), SeqpacketRecvOutcome::Eof);
+
+    // close_reset unconditionally sets ECONNRESET even when no unread data was discarded.
+    let mut pair2 = SeqpacketPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+    let undel2 = pair2.close_reset(End::B);
+    assert!(!undel2.had_dropped());
+    assert!(pair2.err(End::A));
+    assert!(pair2.take_error(End::A));
+    assert!(!pair2.err(End::A));
+    assert_eq!(pair2.recv(End::A, &mut buf, false), SeqpacketRecvOutcome::Eof);
+}
+
+#[test]
+fn seqpacket_close_error_precedence_and_refund_wakes() {
+    let cred = Ucred::new(478, 0, 0);
+    let mut clean = SeqpacketPair::<u32>::try_new(256).unwrap();
+    let undel = clean.close(End::B);
+    assert!(!undel.had_dropped());
+    assert!(!undel.wake_writers());
+    assert!(!clean.err(End::A));
+    assert!(!clean.take_error(End::A));
+    // unix_dgram_sendmsg checks EMSGSIZE before a dead peer (af_unix.c:2015,2074).
+    assert!(matches!(clean.send(End::A, seq_msg(&[0; 225], cred, None)), DgramSendOutcome::MessageTooLong(_)));
+    assert!(matches!(clean.send(End::A, seq_msg(b"x", cred, None)), DgramSendOutcome::PeerClosed(_)));
+    assert_eq!(clean.recv(End::A, &mut [0; 1], false), SeqpacketRecvOutcome::Eof);
+
+    for close in [false, true] {
+        let mut pair = SeqpacketPair::<u32>::try_new(256).unwrap();
+        assert_eq!(pair.send(End::A, seq_msg(&[0; 100], cred, None)), DgramSendOutcome::Sent(100));
+        assert!(!pair.writable(End::A));
+        let dropped = if close { pair.close(End::B) } else { pair.purge_recv(End::B) };
+        assert!(dropped.wake_writers());
+        assert!(dropped.had_dropped());
+        assert!(pair.writable(End::A));
+        assert_eq!(pair.budget_used(End::A), 0);
+        assert_eq!(pair.err(End::A), close);
+    }
+}
+
+#[test]
+fn stream_can_admit_matches_coalescing_rules() {
+    let cred1 = Ucred::new(10, 0, 0);
+    let cred2 = Ucred::new(20, 0, 0);
+    let mut pair = StreamPair::<u32>::try_new(192).unwrap();
+    // Empty queue: needs SEGMENT_OVERHEAD + 1 (65 bytes); 192 > 64 -> true for any writer.
+    assert!(pair.can_admit(End::A, cred1, false));
+    assert!(pair.can_admit(End::A, cred1, true));
+
+    // Fill to exact limit: 128 payload + 64 overhead = 192 wmem, send_space == 0.
+    assert_eq!(pair.send(End::A, &[0xAA; 128], cred1, None), StreamSendOutcome::Sent(128));
+    assert_eq!(pair.send_space(End::A), 0);
+    assert!(!pair.can_admit(End::A, cred1, false));
+    assert!(!pair.can_admit(End::A, cred2, false));
+    assert!(!pair.can_admit(End::A, cred1, true));
+
+    // Peer reads 1 byte -> send_space == 1 (<= SEGMENT_OVERHEAD):
+    // same-cred write without fds coalesces and is admitted; different cred or fds cannot.
+    let mut buf = [0u8; 128];
+    assert!(matches!(pair.recv(End::B, &mut buf[..1], false, false), StreamRecvOutcome::Data { bytes: 1, .. }));
+    assert_eq!(pair.send_space(End::A), 1);
+    assert!(pair.can_admit(End::A, cred1, false));
+    assert!(!pair.can_admit(End::A, cred2, false));
+    assert!(!pair.can_admit(End::A, cred1, true));
+    assert_eq!(pair.send(End::A, b"x", cred2, None), StreamSendOutcome::WouldBlock(None));
+    assert_eq!(pair.send(End::A, b"x", cred1, None), StreamSendOutcome::Sent(1));
+
+    // Peer reads 65 bytes -> send_space == 65 (> SEGMENT_OVERHEAD): fresh segment now admitted.
+    assert!(matches!(pair.recv(End::B, &mut buf[..65], false, false), StreamRecvOutcome::Data { bytes: 65, .. }));
+    assert_eq!(pair.send_space(End::A), 65);
+    assert!(pair.can_admit(End::A, cred2, false));
+    assert!(pair.can_admit(End::A, cred1, true));
+
+    // After a segment with fds, even same-cred writes cannot coalesce into it.
+    assert_eq!(pair.send(End::A, b"f", cred1, Some(Ancillary::from_fds(vec![7]))), StreamSendOutcome::Sent(1));
+    assert_eq!(pair.send_space(End::A), 0);
+    assert!(matches!(pair.recv(End::B, &mut buf[..10], false, false), StreamRecvOutcome::Data { bytes: 10, .. }));
+    assert_eq!(pair.send_space(End::A), 10);
+    assert!(!pair.can_admit(End::A, cred1, false));
+    assert_eq!(pair.send(End::A, b"z", cred1, None), StreamSendOutcome::WouldBlock(None));
 }

@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use lumen_unix::{
     AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, Datagram, DgramPayload, DgramQueue, DgramRecvOutcome,
     DgramSendOutcome, DgramSlotStorage, End, ListenError, Listener, ListenerStorage, SOMAXCONN, SegmentStorage,
-    SendBudget, ShutdownHow, StreamPair, StreamRecvOutcome, StreamSendOutcome, Ucred,
+    SendBudget, SeqpacketPair, SeqpacketRecvOutcome, ShutdownHow, StreamPair, StreamRecvOutcome, StreamSendOutcome,
+    Ucred,
 };
 
 struct Counting;
@@ -67,6 +68,9 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
     let (mut listener, list_allocs) = count_allocs(|| Listener::<u32>::try_new(3).unwrap());
     assert!(list_allocs >= 1, "expected Listener construction to allocate");
 
+    let (mut seq, seq_allocs) = count_allocs(|| SeqpacketPair::<u32>::try_new(512).unwrap());
+    assert!(seq_allocs >= 1, "expected SeqpacketPair construction to allocate");
+
     // Pre-allocate ancillary payloads, datagrams, and swap storages outside the zero-alloc region.
     let cred = Ucred::new(100, 1000, 1000);
     let anc_stream_1 = Ancillary::new(vec![1u32, 2, 3, 4], Some(cred));
@@ -74,10 +78,15 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
     let anc_stream_undel = Ancillary::from_fds(vec![7u32, 8]);
     let anc_dgram_1 = Ancillary::new(vec![10u32, 11, 12], Some(cred));
     let anc_dgram_undel = Ancillary::from_fds(vec![13u32, 14]);
+    let anc_seq = Ancillary::from_fds(vec![20u32, 21]);
     let spare_segs = SegmentStorage::<u32>::try_with_capacity(16).unwrap();
     let spare_buf = ByteStorage::try_with_capacity(256).unwrap();
     let spare_slots = DgramSlotStorage::<u32, u32, u32>::try_with_capacity(16).unwrap();
+    let spare_seq_slots = DgramSlotStorage::<u32, (), ()>::try_with_capacity(32).unwrap();
     let spare_listener = ListenerStorage::<u32>::try_for_backlog(10, SOMAXCONN).unwrap();
+
+    let s1 = Datagram::new(DgramPayload::try_from_slice(b"seq-one").unwrap(), None, (), cred, Some(anc_seq));
+    let s2 = Datagram::new(DgramPayload::try_from_slice(b"seq-two").unwrap(), None, (), cred, None);
 
     let d1 = Datagram::new(DgramPayload::try_from_slice(b"hello world").unwrap(), Some(1), 1, cred, Some(anc_dgram_1));
     let d2 = Datagram::new(DgramPayload::try_from_slice(b"22").unwrap(), Some(2), 1, cred, None);
@@ -233,6 +242,27 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
         assert_eq!(closed_conns, 10);
         assert_eq!(listener.connect(100), ConnectOutcome::Refused(100));
         assert_eq!(listener.accept(), AcceptOutcome::Closed);
+
+        // --- SeqpacketPair zero-allocation paths ---
+        assert_eq!(seq.send(End::A, s1), DgramSendOutcome::Sent(7));
+        let mut s_scanned = 0usize;
+        seq.for_each_queued_fd(End::B, |_| s_scanned += 1);
+        assert_eq!(s_scanned, 2);
+        let old_seq_slots = seq.grow_slots(End::A, spare_seq_slots);
+        let _ = seq.readiness(End::B);
+        assert_eq!(seq.fionread(End::B), 7);
+        let SeqpacketRecvOutcome::Data { full_len, reclaimed, .. } = seq.recv(End::B, &mut read_buf, false) else {
+            panic!("expected seqpacket recv");
+        };
+        assert_eq!(full_len, 7);
+        drop(reclaimed);
+        assert_eq!(seq.send(End::B, s2), DgramSendOutcome::Sent(7));
+        assert_eq!(seq.set_sndbuf(End::A, 1024), Ok(false));
+        seq.shutdown(End::A, ShutdownHow::Write);
+        let mut s_undel = seq.close(End::A);
+        assert!(s_undel.had_dropped());
+        while s_undel.pop_next().is_some() {}
+        drop(old_seq_slots);
     });
 
     assert_eq!(io_allocs, 0, "expected zero heap allocations on non-allocating paths, got {io_allocs}");

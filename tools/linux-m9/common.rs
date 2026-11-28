@@ -268,3 +268,21 @@ pub fn exit_group(code: u64) -> ! {
     // SAFETY: fallback termination if exit_group ever returned.
     unsafe { _exit(code as c_int) }
 }
+
+pub const SYS_RT_SIGACTION: u64 = 13;
+pub const SYS_GETPID: u64 = 39;
+pub const SYS_FORK: u64 = 57;
+pub const SYS_WAIT4: u64 = 61;
+pub const SYS_MKNODAT: u64 = 259;
+pub const SYS_NEWFSTATAT: u64 = 262;
+pub const SYS_UNLINKAT: u64 = 263;
+pub const SYS_OPENAT: u64 = 257;
+pub const SYS_LINKAT: u64 = 265;
+
+core::arch::global_asm!(".global m9_sigreturn", "m9_sigreturn:", "mov eax, 15", "syscall", "ud2");
+
+// SAFETY: `m9_sigreturn` is defined in the `global_asm!` block above and
+// implements the Linux x86-64 `rt_sigreturn` trampoline ABI.
+unsafe extern "C" {
+    pub fn m9_sigreturn();
+}

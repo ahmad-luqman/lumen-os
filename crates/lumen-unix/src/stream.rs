@@ -612,6 +612,17 @@ impl<F> StreamPair<F> {
         self.send_dir(sender).send_space()
     }
 
+    /// Whether a non-empty [`StreamPair::send`] with `effective_cred` and
+    /// `has_fds` can admit at least one byte right now (without `WouldBlock`),
+    /// accounting for tail-segment coalescing when `!has_fds` and the tail
+    /// segment has matching credentials and no fds. Never allocates.
+    pub fn can_admit(&self, sender: End, effective_cred: Ucred, has_fds: bool) -> bool {
+        let dir = self.send_dir(sender);
+        let can_coalesce =
+            !has_fds && dir.segments.back().is_some_and(|b| b.sender == effective_cred && b.ancillary.is_none());
+        if can_coalesce { dir.send_space() > 0 } else { dir.send_space() > SEGMENT_OVERHEAD }
+    }
+
     /// Undelivered `SCM_RIGHTS` file references currently queued in the
     /// direction sent by `sender`.
     pub const fn in_flight_fds(&self, sender: End) -> usize {
@@ -931,6 +942,12 @@ impl<F> StreamPair<F> {
     /// [`StreamPair::close_reset`].
     pub const fn is_closed(&self, end: End) -> bool {
         self.end_state(end).closed
+    }
+
+    /// Whether `end`'s write side is shut down (local `SHUT_WR` or peer
+    /// `SHUT_RD` / close).
+    pub const fn is_send_shutdown(&self, end: End) -> bool {
+        self.end_state(end).send_shutdown
     }
 
     /// `POLLIN | POLLRDNORM`: `true` if unread bytes are queued for `end` or

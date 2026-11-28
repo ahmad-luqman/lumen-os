@@ -7,8 +7,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lumen_unix::{
     AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, DEFAULT_INITIAL_BUF, DEFAULT_SNDBUF, DgramPayload,
-    DgramQueue, DgramSlotStorage, End, Listener, ListenerStorage, NoMemory, SOMAXCONN, SegmentStorage, SetSndbufError,
-    StreamPair, StreamRecvOutcome, StreamSendOutcome, Ucred,
+    DgramQueue, DgramSlotStorage, End, Listener, ListenerStorage, NoMemory, SOMAXCONN, SegmentStorage, SeqpacketPair,
+    SetSndbufError, StreamPair, StreamRecvOutcome, StreamSendOutcome, Ucred,
 };
 
 static REFUSE_FROM: AtomicUsize = AtomicUsize::new(0);
@@ -51,6 +51,10 @@ fn refusing_heap_returns_no_memory_and_preserves_state() {
         SetSndbufError::NoMemory
     );
     assert_eq!(with_refusal(1024, || DgramQueue::<u32, u32, u32>::try_new(256)).unwrap_err(), NoMemory);
+    assert_eq!(
+        with_refusal(16, || SeqpacketPair::<u32>::try_new(DEFAULT_SNDBUF)).unwrap_err(),
+        SetSndbufError::NoMemory
+    );
     assert_eq!(with_refusal(1024, || Listener::<u32>::try_new(1024)).unwrap_err(), NoMemory);
     assert_eq!(with_refusal(1024, || ListenerStorage::<u32>::try_for_backlog(1024, SOMAXCONN)).unwrap_err(), NoMemory);
     assert_eq!(with_refusal(1024, || SegmentStorage::<u32>::try_with_capacity(1024)).unwrap_err(), NoMemory);
