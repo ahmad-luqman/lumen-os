@@ -158,6 +158,12 @@ def cmd_status(a: argparse.Namespace) -> int:
     return run_status(write=a.write, check=a.check, tier=a.tier)
 
 
+def cmd_merge_junit(a: argparse.Namespace) -> int:
+    from .status import merge_junit
+
+    return merge_junit(a.output, a.inputs)
+
+
 def main() -> int:
     from .status import SELECTIONS
 
@@ -191,6 +197,11 @@ def main() -> int:
     g.add_argument("--write", action="store_true")
     g.add_argument("--check", action="store_true")
     st.set_defaults(func=cmd_status)
+
+    mj = sub.add_parser("merge-junit", help="merge sharded JUnit XML files into one report")
+    mj.add_argument("output", type=Path)
+    mj.add_argument("inputs", nargs="+", type=Path)
+    mj.set_defaults(func=cmd_merge_junit)
 
     ce = sub.add_parser(
         "census", help="CI's red first attempts and the tests behind them (needs gh)"

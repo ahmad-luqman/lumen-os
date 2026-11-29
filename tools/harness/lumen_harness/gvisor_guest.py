@@ -12,9 +12,10 @@ import math
 import os
 import re
 import secrets
+import sys
 from collections.abc import Callable, Iterable, Mapping
 from pathlib import Path
-from typing import Self
+from typing import Self, TextIO
 
 from . import gvisor
 from .gvisor import (
@@ -195,6 +196,41 @@ def parse_guest_frame(chunk: str, token: str, expected_cmd: str) -> tuple[str, l
     return clean[matches[0].end() :], logs
 
 
+_SHARD_SPEC = re.compile(r"^([1-9]\d*)/([1-9]\d*)$")
+
+
+def parse_shard(raw: str) -> tuple[int, int]:
+    """Parse `i/n` (1-based shard index and shard count, `1 <= i <= n`)."""
+    match = _SHARD_SPEC.fullmatch(raw.strip())
+    if not match:
+        raise ValueError(f"invalid LUMEN_GVISOR_SHARD {raw!r} (expected i/n with 1 <= i <= n)")
+    index, total = int(match.group(1)), int(match.group(2))
+    if index > total:
+        raise ValueError(f"invalid LUMEN_GVISOR_SHARD {raw!r} (shard index {index} > {total})")
+    return index, total
+
+
+def shard_binaries(all_binaries: Iterable[str], shard: tuple[int, int] | None) -> list[str]:
+    """Deterministically split unique binaries into `n` disjoint, complete shards.
+
+    Uses sorted-name round-robin (`sorted(all_binaries)[i - 1 :: n]`), so every
+    shard is independent of input order and their union covers `all_binaries`
+    without overlap. `shard=None` returns all binaries in their given order.
+    """
+    names = list(all_binaries)
+    if not names or len(set(names)) != len(names):
+        raise ValueError("binary list must be non-empty and unique")
+    if shard is None:
+        return names
+    index, total = shard
+    if index < 1 or total < 1 or index > total:
+        raise ValueError(f"invalid shard {shard!r} (expected 1 <= i <= n)")
+    if total > len(names):
+        raise ValueError(f"shard count {total} exceeds binary count {len(names)}")
+    ordered = sorted(names)
+    return [name for pos, name in enumerate(ordered) if pos % total == index - 1]
+
+
 def select_binaries(all_binaries: list[str], env: Mapping[str, str] | None = None) -> list[str]:
     """Select all binaries, or a local-only subset from LUMEN_GVISOR_BINARIES.
 
@@ -219,6 +255,34 @@ def select_binaries(all_binaries: list[str], env: Mapping[str, str] | None = Non
         seen.add(name)
         selected.append(name)
     return selected
+
+
+def resolve_selection(
+    all_binaries: list[str], env: Mapping[str, str] | None = None
+) -> tuple[list[str], tuple[int, int] | None, bool]:
+    """Apply optional `LUMEN_GVISOR_SHARD` (allowed in CI) and `LUMEN_GVISOR_BINARIES` (local only).
+
+    Returns `(selected_binaries, shard, is_subset)`. `is_subset` is True only
+    when `LUMEN_GVISOR_BINARIES` narrowed the run to fewer binaries than the
+    active shard (or full suite when unsharded).
+    """
+    environ = os.environ if env is None else env
+    raw_shard = environ.get("LUMEN_GVISOR_SHARD", "").strip()
+    shard = parse_shard(raw_shard) if raw_shard else None
+    shard_bins = shard_binaries(all_binaries, shard)
+    raw_subset = environ.get("LUMEN_GVISOR_BINARIES", "").strip()
+    if raw_subset and shard is not None and not environ.get("CI"):
+        full_set = set(all_binaries)
+        shard_set = set(shard_bins)
+        for part in raw_subset.split(","):
+            name = part.strip()
+            if name in full_set and name not in shard_set:
+                raise ValueError(
+                    f"LUMEN_GVISOR_BINARIES: {name!r} is not in shard {shard[0]}/{shard[1]}"
+                )
+    selected = select_binaries(shard_bins, environ)
+    is_subset = set(selected) != set(shard_bins)
+    return selected, shard, is_subset
 
 
 class GuestSession:
@@ -399,6 +463,59 @@ def run_guest_binary(
     return Run(results, tuple(errors), frozenset(expected), retries)
 
 
+def format_progress_line(
+    binary: str,
+    run: Run,
+    elapsed_s: float,
+    *,
+    index: int | None = None,
+    total: int | None = None,
+    shard: tuple[int, int] | None = None,
+) -> str:
+    """Format one single-line per-binary progress summary for live CI logs."""
+    counts = {outcome: 0 for outcome in Outcome}
+    for outcome in run.final_results.values():
+        counts[outcome] += 1
+    tag = ["gvisor"]
+    if shard is not None:
+        tag.append(f"shard {shard[0]}/{shard[1]}")
+    if index is not None and total is not None:
+        tag.append(f"{index}/{total}")
+    parts = [
+        f"{counts[Outcome.PASS]} pass",
+        f"{counts[Outcome.FAIL]} fail",
+        f"{counts[Outcome.SKIP]} skip",
+        f"{counts[Outcome.TIMEOUT]} timeout",
+        f"{counts[Outcome.ERROR]} error",
+    ]
+    if run.not_run:
+        parts.append(f"{len(run.not_run)} not_run")
+    if run.errors:
+        parts.append(f"{len(run.errors)} runner_err")
+    return f"[{' '.join(tag)}] {binary}: {', '.join(parts)} ({elapsed_s:.1f}s)"
+
+
+def write_progress(
+    line: str,
+    *,
+    pytestconfig=None,
+    stream: TextIO | None = None,
+) -> None:
+    """Write a progress line to real stderr, bypassing pytest's fd/sys capture."""
+    if stream is not None:
+        print(line, file=stream, flush=True)
+        return
+    capman = (
+        pytestconfig.pluginmanager.getplugin("capturemanager") if pytestconfig is not None else None
+    )
+    if capman is not None:
+        with capman.global_and_fixture_disabled():
+            print(line, file=sys.stderr, flush=True)
+        return
+    target = sys.__stderr__ if sys.__stderr__ is not None else sys.stderr
+    print(line, file=target, flush=True)
+
+
 def format_problems(problems: Iterable[str], report: Mapping, *, limit: int = 40) -> str:
     """Summarize a guest gVisor run and its comparison problems."""
     summary = report["summary"]
@@ -428,8 +545,13 @@ __all__ = [
     "GuestRunnerError",
     "GuestSession",
     "format_problems",
+    "format_progress_line",
     "gvisor",
     "parse_guest_frame",
+    "parse_shard",
+    "resolve_selection",
     "run_guest_binary",
     "select_binaries",
+    "shard_binaries",
+    "write_progress",
 ]

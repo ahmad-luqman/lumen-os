@@ -2028,3 +2028,133 @@ assert callable(gvisor.build_rules) and callable(gvisor.host_identity)
         check=False,
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
+
+
+def test_shard_split_is_deterministic_complete_disjoint_and_separate_from_subset():
+    assert gvisor.CASE_TIMEOUT_S == 60
+    all_bins = sorted({k.split(":", 1)[0] for k in gvisor.read_native(gvisor.NATIVE_FILE)})
+    assert len(all_bins) == 34
+
+    # Deterministic regardless of input order, complete union, pairwise disjoint.
+    reversed_bins = list(reversed(all_bins))
+    for total in (1, 2, 4, 7):
+        shards = [gvisor_guest.shard_binaries(all_bins, (i, total)) for i in range(1, total + 1)]
+        shards_rev = [
+            gvisor_guest.shard_binaries(reversed_bins, (i, total)) for i in range(1, total + 1)
+        ]
+        assert shards == shards_rev
+        assert all(s for s in shards)
+        flat = [b for s in shards for b in s]
+        assert len(flat) == len(set(flat)) == len(all_bins)
+        assert set(flat) == set(all_bins)
+
+    # Unsharded default preserves given order; sharding is allowed under CI,
+    # while LUMEN_GVISOR_BINARIES remains forbidden under CI even with a shard.
+    selected, shard, is_subset = gvisor_guest.resolve_selection(reversed_bins, {})
+    assert (selected, shard, is_subset) == (reversed_bins, None, False)
+
+    selected_ci, shard_ci, is_subset_ci = gvisor_guest.resolve_selection(
+        all_bins, {"CI": "true", "LUMEN_GVISOR_SHARD": "2/4"}
+    )
+    assert shard_ci == (2, 4) and not is_subset_ci
+    assert selected_ci == gvisor_guest.shard_binaries(all_bins, (2, 4))
+
+    with pytest.raises(ValueError, match="forbidden in CI"):
+        gvisor_guest.resolve_selection(
+            all_bins,
+            {"CI": "true", "LUMEN_GVISOR_SHARD": "2/4", "LUMEN_GVISOR_BINARIES": selected_ci[0]},
+        )
+
+    # Local subset inside a shard marks is_subset=True and rejects binaries from another shard.
+    other_shard = gvisor_guest.shard_binaries(all_bins, (1, 4))
+    sub_bins, sub_shard, sub_flag = gvisor_guest.resolve_selection(
+        all_bins, {"LUMEN_GVISOR_SHARD": "2/4", "LUMEN_GVISOR_BINARIES": selected_ci[0]}
+    )
+    assert (sub_bins, sub_shard, sub_flag) == ([selected_ci[0]], (2, 4), True)
+    with pytest.raises(ValueError, match="not in shard 2/4"):
+        gvisor_guest.resolve_selection(
+            all_bins, {"LUMEN_GVISOR_SHARD": "2/4", "LUMEN_GVISOR_BINARIES": other_shard[0]}
+        )
+
+    for bad in ("", "0/4", "5/4", "1/0", "1/2/3", "a/b", "01/4", "1/04"):
+        with pytest.raises(ValueError, match="LUMEN_GVISOR_SHARD"):
+            gvisor_guest.parse_shard(bad)
+    with pytest.raises(ValueError, match="exceeds binary count"):
+        gvisor_guest.shard_binaries(["eventfd_test", "timerfd_test"], (1, 3))
+
+
+def test_compare_binaries_is_shard_aware_and_ignores_other_shards():
+    baseline = {
+        "epoll_test:Ep.A": "pass",
+        "eventfd_test:Ev.A": "pass",
+        "eventfd_test:Ev.B": "pass",
+        "timerfd_test:Tm.A": "pass",
+    }
+    xfail = gvisor.parse_xfail(
+        "eventfd_test:Ev.B # known #490\n"
+        # Stale xfail belonging to another shard must not taint this shard's compare.
+        "timerfd_test:Tm.Gone # stale in other shard #490\n"
+    )
+    runs = {
+        "eventfd_test": gvisor.Run(
+            {"Ev.A": Outcome.PASS, "Ev.B": Outcome.FAIL},
+            listed={"Ev.A", "Ev.B"},
+        )
+    }
+    assert gvisor.compare_binaries(["eventfd_test"], runs, baseline, xfail) == []
+
+    # Missing binary inside the shard fails; extra binary outside the shard fails.
+    problems = gvisor.compare_binaries(["epoll_test", "eventfd_test"], runs, baseline, xfail)
+    assert problems == ["unmeasured binary: epoll_test"]
+    extra_runs = {
+        **runs,
+        "epoll_test": gvisor.Run({"Ep.A": Outcome.PASS}, listed={"Ep.A"}),
+    }
+    assert gvisor.compare_binaries(["eventfd_test"], extra_runs, baseline, xfail) == [
+        "unexpected binary: epoll_test"
+    ]
+
+    # A stale xfail or regression inside the selected shard still fails.
+    bad_xfail = gvisor.parse_xfail("eventfd_test:Ev.Stale # stale #490\n")
+    shard_problems = gvisor.compare_binaries(["eventfd_test"], runs, baseline, bad_xfail)
+    assert "stale xfail: eventfd_test:Ev.Stale" in shard_problems
+    assert "eventfd_test:Ev.B: expected pass, got fail" in shard_problems
+
+
+def test_progress_line_formats_counts_and_bypasses_pytest_capture(tmp_path):
+    run = gvisor.Run(
+        {
+            "E.A": Outcome.PASS,
+            "E.B": Outcome.TIMEOUT,
+            "E.C": Outcome.FAIL,
+            "E.D": Outcome.SKIP,
+            "E.E": Outcome.ERROR,
+        },
+        errors=("frame error",),
+        listed={"E.A", "E.B", "E.C", "E.D", "E.E", "E.F"},
+        retries={"E.B": Outcome.PASS},
+    )
+    line = gvisor_guest.format_progress_line(
+        "eventfd_test", run, 12.34, index=2, total=9, shard=(2, 4)
+    )
+    assert line == (
+        "[gvisor shard 2/4 2/9] eventfd_test: "
+        "2 pass, 1 fail, 1 skip, 0 timeout, 1 error, 1 not_run, 1 runner_err (12.3s)"
+    )
+
+    # Prove write_progress bypasses pytest's real fd capture on a passing test.
+    (tmp_path / "pytest.ini").write_text(f"[pytest]\npythonpath = {REPO_ROOT / 'tools/harness'}\n")
+    (tmp_path / "test_prog.py").write_text(
+        "from lumen_harness import gvisor_guest\n"
+        "def test_emit(pytestconfig):\n"
+        f"    gvisor_guest.write_progress({line!r}, pytestconfig=pytestconfig)\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "-p", "no:xdist", "test_prog.py", "-q"],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert line in proc.stderr.splitlines()

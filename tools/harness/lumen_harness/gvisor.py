@@ -1,6 +1,6 @@
 """Pinned gVisor build helpers and complete, resumable native gtest reports.
 
-Case IDs are binary:Suite.Case/parameter. A 300 s watchdog bounds each case,
+Case IDs are binary:Suite.Case/parameter. A 60 s watchdog bounds each case,
 not the binary. Timeouts and flaky failures retry once; the retry decides.
 Crashes are ERROR outcomes and never excused. Listing has its own 120 s budget.
 Xfails accept an optional fail (default), skip, timeout or flaky kind before
@@ -35,7 +35,10 @@ BUILD = BUILD_DIR / "gvisor-tests"
 IMAGE = BUILD_DIR / "alpine-gvisor.ext4"
 XFAIL_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-xfail.txt"
 NATIVE_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-native.txt"
-CASE_TIMEOUT_S = 300
+# Outer per-case watchdog: still far above any passing case (measured cases in
+# the first KVM run averaged ~0.13 s), while bounding genuinely hung cases
+# (e.g. blocked reads after ENOSYS splice(2)) even with the single retry.
+CASE_TIMEOUT_S = 60
 LISTING_TIMEOUT_S = 120
 RECORD_COMMAND = (
     "PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor "
@@ -280,6 +283,34 @@ def compare(
             problems.append(
                 f"{name}: expected {','.join(sorted(o.value for o in allowed))}, got {got[name].value}"
             )
+    return problems
+
+
+def compare_binaries(
+    selected: Iterable[str],
+    runs: Mapping[str, Run],
+    baseline: Path | Mapping[str, str],
+    xfail: Mapping[str, Xfail],
+) -> list[str]:
+    """Compare only `selected` binaries (e.g. one shard) against baseline and xfail.
+
+    Cases and xfail entries belonging to binaries outside `selected` are
+    neither missing nor unexpected nor stale here; `check_xfail_binary_names`
+    validates every xfail binary name up front against the full suite.
+    """
+    ordered = list(selected)
+    if not ordered or len(set(ordered)) != len(ordered):
+        raise ValueError("selected binaries must be non-empty and unique")
+    reference = read_native(baseline) if isinstance(baseline, Path) else baseline
+    xfail_map = dict(xfail)
+    problems: list[str] = []
+    for binary in ordered:
+        if binary not in runs:
+            problems.append(f"unmeasured binary: {binary}")
+        else:
+            problems.extend(compare(binary, runs[binary], reference, xfail_map))
+    for extra in sorted(runs.keys() - set(ordered)):
+        problems.append(f"unexpected binary: {extra}")
     return problems
 
 

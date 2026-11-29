@@ -16,6 +16,7 @@ on:
       # D4 (#490): the gVisor gate's runner, image, baseline and xfail list.
       - 'tools/*gvisor*'
       - 'tools/harness/lumen_harness/gvisor.py'
+      - 'tools/harness/lumen_harness/gvisor_guest.py'
       - 'tests/conformance/gvisor-*'
   schedule:
     - cron: '23 3 * * *'
@@ -74,6 +75,7 @@ jobs:
                   "tests/conftest.py",
                   "tests/scenarios/test_conformance.py",
                   "tools/harness/lumen_harness/gvisor.py",
+                  "tools/harness/lumen_harness/gvisor_guest.py",
                   "tools/mkrootfs-gvisor.sh",
                   "tools/build-gvisor-tests.sh",
                   "tools/fetch-gvisor-tests.sh",
@@ -104,8 +106,12 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    # gVisor's ~8300 cases run one process each (#490).
-    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    # One shard (~8-9 binaries) of gVisor's ~8300 cases with 60 s watchdog (#490).
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v7
 
@@ -163,28 +169,98 @@ jobs:
       - name: Heavy QEMU scenarios
         id: scenarios
         env:
+          LUMEN_GVISOR_SHARD: ${{ matrix.shard }}/4
           # Kept on success too, so the lead can review every per-case outcome.
-          LUMEN_GVISOR_REPORT: build/test-results/gvisor-report.json
+          LUMEN_GVISOR_REPORT: build/test-results/gvisor-report-${{ matrix.shard }}.json
         run: make test-heavy
 
       # The gVisor gate always writes its report when it runs (#490); a missing
       # report after the scenarios ran means it never got that far.
       - name: Require the gVisor report
         if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
-        run: test -s build/test-results/gvisor-report.json || { echo '::error::gvisor-report.json missing'; exit 1; }
+        run: test -s "build/test-results/gvisor-report-${{ matrix.shard }}.json" || { echo "::error::gvisor-report-${{ matrix.shard }}.json missing"; exit 1; }
 
-      - name: Heavy feature gate
+      - name: Stage shard JUnit for heavy feature gate
+        id: stage-junit
         if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
-        run: PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status --check --tier heavy
+        run: |
+          if [ -f build/test-results/scenarios-heavy.xml ]; then
+            cp build/test-results/scenarios-heavy.xml "build/test-results/scenarios-heavy-${{ matrix.shard }}.xml"
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save shard JUnit for heavy feature gate
+        if: ${{ !cancelled() && steps.stage-junit.outputs.present == 'true' }}
+        uses: actions/cache/save@v6
+        with:
+          path: build/test-results/scenarios-heavy-${{ matrix.shard }}.xml
+          key: heavy-junit-${{ github.run_id }}-shard-${{ matrix.shard }}-${{ github.run_attempt }}
 
       # Keep successful evidence too, for a lead refreshing STATUS at this SHA.
       - name: Upload heavy results and failure artifacts
         if: always()
         uses: actions/upload-artifact@v7
         with:
-          name: heavy-results-${{ github.sha }}
+          name: heavy-results-${{ github.sha }}-shard-${{ matrix.shard }}
           path: |
-            build/test-results/scenarios-heavy.xml
-            build/test-results/gvisor-report.json
+            build/test-results/scenarios-heavy-${{ matrix.shard }}.xml
+            build/test-results/gvisor-report-${{ matrix.shard }}.json
             build/test-artifacts
           if-no-files-found: ignore
+
+  heavy-gate:
+    needs: [changes, heavy]
+    if: ${{ always() && !cancelled() && needs.changes.outputs.run == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.2
+      - name: Restore shard 1 JUnit
+        uses: actions/cache/restore@v6
+        with:
+          path: build/test-results/scenarios-heavy-1.xml
+          key: heavy-junit-${{ github.run_id }}-shard-1-${{ github.run_attempt }}
+          restore-keys: heavy-junit-${{ github.run_id }}-shard-1-
+      - name: Restore shard 2 JUnit
+        uses: actions/cache/restore@v6
+        with:
+          path: build/test-results/scenarios-heavy-2.xml
+          key: heavy-junit-${{ github.run_id }}-shard-2-${{ github.run_attempt }}
+          restore-keys: heavy-junit-${{ github.run_id }}-shard-2-
+      - name: Restore shard 3 JUnit
+        uses: actions/cache/restore@v6
+        with:
+          path: build/test-results/scenarios-heavy-3.xml
+          key: heavy-junit-${{ github.run_id }}-shard-3-${{ github.run_attempt }}
+          restore-keys: heavy-junit-${{ github.run_id }}-shard-3-
+      - name: Restore shard 4 JUnit
+        uses: actions/cache/restore@v6
+        with:
+          path: build/test-results/scenarios-heavy-4.xml
+          key: heavy-junit-${{ github.run_id }}-shard-4-${{ github.run_attempt }}
+          restore-keys: heavy-junit-${{ github.run_id }}-shard-4-
+      - name: Merge shard JUnit reports
+        run: |
+          PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness merge-junit \
+            build/test-results/scenarios-heavy.xml \
+            build/test-results/scenarios-heavy-1.xml \
+            build/test-results/scenarios-heavy-2.xml \
+            build/test-results/scenarios-heavy-3.xml \
+            build/test-results/scenarios-heavy-4.xml
+      - name: Heavy feature gate
+        run: PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status --check --tier heavy
+      - name: Upload combined heavy JUnit
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: heavy-results-${{ github.sha }}
+          path: build/test-results/scenarios-heavy.xml
+          if-no-files-found: ignore
+      - name: Require all heavy shards to succeed
+        if: ${{ needs.heavy.result != 'success' }}
+        run: |
+          echo "::error::heavy matrix result was ${{ needs.heavy.result }}"
+          exit 1

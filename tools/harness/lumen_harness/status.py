@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tomllib
 import xml.etree.ElementTree as ET
+from collections.abc import Sequence
 from pathlib import Path
 
 from . import BUILD_DIR, REPO_ROOT, rerun_dir, tap
@@ -38,6 +39,7 @@ FEATURES_DIR = REPO_ROOT / "tests" / "features"
 FEATURE_TIERS = ("pr", "heavy")
 SELECTIONS = (*FEATURE_TIERS, "all")
 COMMIT_PROPERTY = "commit"
+SHARD_PROPERTY = "shard"
 SCENARIO_REPORTS = {"pr": "scenarios.xml", "heavy": "scenarios-heavy.xml"}
 _PR_SOURCES: dict[str, str] = {
     SCENARIO_REPORTS["pr"]: "scenario",
@@ -47,6 +49,7 @@ _PR_SOURCES: dict[str, str] = {
     "cargo.json": "cargo",
 }
 PR_RESULT_FILES: tuple[str, ...] = tuple(_PR_SOURCES)
+_SHARD_SPEC = re.compile(r"^([1-9]\d*)/([1-9]\d*)$")
 
 ICON = {
     "pass": "passing",
@@ -82,17 +85,88 @@ def report_is_current(path: Path, commit: str) -> bool:
 
 
 def junit_results(path: Path, prefix: str) -> dict[str, bool]:
+    """Read JUnit results, ANDing duplicate cases and requiring every shard 1..n.
+
+    Testcases stamped with `<property name="shard" value="i/n"/>` pass only
+    when every shard `1..n` is present and passed; a failing, duplicate, or
+    inconsistent shard fails, and a proper subset of shards leaves the test
+    absent (not run) so one shard can never satisfy a feature row (hard rule 1).
+    """
     out: dict[str, bool] = {}
+    sharded: dict[str, list[tuple[str, bool]]] = {}
     if not path.exists():
         return out
     for case in ET.parse(path).iter("testcase"):
+        if case.find("skipped") is not None:
+            continue
         module = case.get("classname", "").rsplit(".", 1)[-1]
         name = case.get("name", "")
-        failed = any(case.find(t) is not None for t in ("failure", "error"))
-        skipped = case.find("skipped") is not None
-        if not skipped:
-            out[f"{prefix}:{module}::{name}"] = not failed
+        tid = f"{prefix}:{module}::{name}"
+        ok = not any(case.find(t) is not None for t in ("failure", "error"))
+        shard_props = [
+            p.get("value", "")
+            for p in case.findall(f"./properties/property[@name='{SHARD_PROPERTY}']")
+        ]
+        if shard_props:
+            if len(shard_props) != 1:
+                out[tid] = False
+            else:
+                sharded.setdefault(tid, []).append((shard_props[0], ok))
+        else:
+            out[tid] = out.get(tid, True) and ok
+    for tid, entries in sharded.items():
+        if any(not ok for _, ok in entries):
+            out[tid] = False
+            continue
+        totals: set[int] = set()
+        seen: set[int] = set()
+        invalid = False
+        for spec, _ in entries:
+            match = _SHARD_SPEC.fullmatch(spec)
+            if not match:
+                invalid = True
+                break
+            idx, total = int(match.group(1)), int(match.group(2))
+            if idx > total or idx in seen:
+                invalid = True
+                break
+            totals.add(total)
+            seen.add(idx)
+        if invalid or len(totals) != 1:
+            out[tid] = False
+        elif seen == set(range(1, next(iter(totals)) + 1)):
+            out[tid] = out.get(tid, True)
+        elif out.get(tid) is True:
+            del out[tid]
     return out
+
+
+def merge_junit(output: Path, inputs: Sequence[Path]) -> int:
+    """Combine JUnit `<testsuite>` elements from existing `inputs` into `output`.
+
+    Preserves each suite's commit property and each testcase's shard property
+    so `report_is_current` and `junit_results` verify every shard. Missing
+    inputs are skipped (the resulting incomplete shard set then fails the
+    feature gate); malformed XML fails closed by writing `<testsuites/>`.
+    """
+    root = ET.Element("testsuites")
+    ok = True
+    for path in inputs:
+        if not path.exists():
+            continue
+        try:
+            tree = ET.parse(path)
+        except ET.ParseError as error:
+            print(f"merge-junit: {path}: {error}", file=sys.stderr)
+            ok = False
+            break
+        for suite in tree.iter("testsuite"):
+            root.append(suite)
+    if not ok:
+        root = ET.Element("testsuites")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    ET.ElementTree(root).write(output, encoding="utf-8", xml_declaration=True)
+    return 0 if ok else 1
 
 
 def collect_results(tier: str, *, freshness: dict[str, bool] | None = None) -> dict[str, bool]:

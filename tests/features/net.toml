@@ -297,4 +297,7 @@ tests = [
     "harness:test_gvisor::test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid",
     "harness:test_gvisor::test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build",
     "harness:test_gvisor::test_gvisor_imports_with_stdlib_only_no_pil",
+    "harness:test_gvisor::test_shard_split_is_deterministic_complete_disjoint_and_separate_from_subset",
+    "harness:test_gvisor::test_compare_binaries_is_shard_aware_and_ignores_other_shards",
+    "harness:test_gvisor::test_progress_line_formats_counts_and_bypasses_pytest_capture",
 ]

@@ -114,16 +114,24 @@ def _unexpected_gvisor_logs(logs: list[str], accel: str) -> list[str]:
 
 
 @pytest.mark.heavy
-def test_gvisor_socket_suite(boot, tmp_path, artifacts):
+def test_gvisor_socket_suite(boot, tmp_path, artifacts, record_property, pytestconfig):
     """M9 D4 (#490): gVisor's socket, epoll, eventfd and timerfd subset on Lumen.
 
     Runs each case in its own process (--gtest_filter=<case>) as root on
     build/alpine-gvisor.ext4 with loopback-only networking (no external NIC)
-    and a generous outer per-case watchdog. Every TIMEOUT and every flaky FAIL
-    is retried once; the retry decides while the first attempt stays in
-    gvisor-report.json. Every native baseline pass must pass minus reviewed
-    entries in tests/conformance/gvisor-xfail.txt; ERRORs, missing results and
-    stale xfails are never excused.
+    and a 60 s outer per-case watchdog (`gvisor.CASE_TIMEOUT_S`). Every TIMEOUT
+    and every flaky FAIL is retried once; the retry decides while the first
+    attempt stays in gvisor-report.json. Every native baseline pass must pass
+    minus reviewed entries in tests/conformance/gvisor-xfail.txt; ERRORs,
+    missing results and stale xfails are never excused.
+
+    `LUMEN_GVISOR_SHARD=i/n` (allowed under CI; unsharded is the local default)
+    deterministically splits the 34 binaries by sorted-name round-robin,
+    checks only that shard's binaries against the baseline and xfail list, and
+    stamps `<property name="shard" value="i/n"/>` on the JUnit testcase so
+    `status.py` passes the heavy feature row only when every shard `1..n` ran
+    and passed. After each binary, one progress line with outcome counts and
+    elapsed time is written to real stderr (bypassing pytest capture).
 
     Kernel log lines logged before and during each case are checked for
     unexpected WARN/ERROR lines (excluding host-timed warnings and deliberate
@@ -151,8 +159,9 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
     baseline_binaries = {case.split(":", 1)[0] for case in baseline}
     assert baseline_binaries == set(image_tests), sorted(baseline_binaries ^ set(image_tests))
 
-    selected = gvisor_guest.select_binaries(image_tests)
-    is_subset = set(selected) != set(image_tests)
+    selected, shard, is_subset = gvisor_guest.resolve_selection(image_tests)
+    if shard is not None and not is_subset:
+        record_property("shard", f"{shard[0]}/{shard[1]}")
     runner = tmp_path / "gvisor-runner.sh"
     runner.write_text(gvisor_guest.GUEST_RUNNER_SCRIPT)
     debugfs(disk, f'write "{runner}" {gvisor_guest.GUEST_RUNNER_PATH}', write=True)
@@ -172,6 +181,7 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
         "mode": "per-case",
         "accel": accel,
         "memory": "512M",
+        "shard": f"{shard[0]}/{shard[1]}" if shard is not None else None,
         "subset": is_subset,
         "binaries_selected": len(selected),
         "binaries_total": len(image_tests),
@@ -194,7 +204,8 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
     session = gvisor_guest.GuestSession(m)
     try:
         with session:
-            for binary in selected:
+            for idx, binary in enumerate(selected, 1):
+                bin_started = time.monotonic()
                 runs[binary] = gvisor_guest.run_guest_binary(
                     session.execute,
                     binary,
@@ -202,6 +213,17 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
                     xfail=xfail,
                 )
                 save_report()
+                gvisor_guest.write_progress(
+                    gvisor_guest.format_progress_line(
+                        binary,
+                        runs[binary],
+                        time.monotonic() - bin_started,
+                        index=idx,
+                        total=len(selected),
+                        shard=shard,
+                    ),
+                    pytestconfig=pytestconfig,
+                )
                 if session.broken is not None:
                     break
     except gvisor_guest.GuestRunnerError:
@@ -210,12 +232,7 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
         unexpected_logs = _unexpected_gvisor_logs(session.kernel_logs, accel)
         report = save_report(unexpected_logs)
 
-    problems: list[str] = []
-    for binary in selected:
-        if binary not in runs:
-            problems.append(f"unmeasured binary: {binary}")
-        else:
-            problems.extend(gvisor.compare(binary, runs[binary], baseline, xfail))
+    problems = gvisor.compare_binaries(selected, runs, baseline, xfail)
     if session.broken is not None and not any(session.broken in p for p in problems):
         problems.append(session.broken)
     problems.extend(f"unexpected kernel log: {line}" for line in unexpected_logs)
@@ -229,7 +246,8 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
         e2fsck_check(disk)
     assert not problems, gvisor_guest.format_problems(problems, report)
     if is_subset:
+        scope = f"shard {shard[0]}/{shard[1]} " if shard is not None else ""
         pytest.skip(
-            f"local subset ({len(selected)}/{len(image_tests)} binaries: {', '.join(selected)}); "
-            "report written, not a full heavy-tier pass"
+            f"local subset ({scope}{len(selected)}/{len(image_tests)} binaries: "
+            f"{', '.join(selected)}); report written, not a full heavy-tier pass"
         )

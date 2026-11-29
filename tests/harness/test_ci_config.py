@@ -500,7 +500,7 @@ def assert_heavy_workflow(workflow):
     } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
-    assert re.findall(r"^(\s*)timeout-minutes:", workflow, re.MULTILINE) == ["    ", "    "]
+    assert re.findall(r"^(\s*)timeout-minutes:", workflow, re.MULTILINE) == ["    ", "    ", "    "]
     steps = re.split(r"\n(?=      - )", workflow.split("\njobs:", 1)[1])
     [selection] = [s for s in steps if "id: filter" in s]
     assert steps.index(selection) == 2  # Only checkout precedes the first run step.
@@ -508,33 +508,56 @@ def assert_heavy_workflow(workflow):
     assert "uses: actions/checkout@v7" in steps[1]
     assert "needs: changes" in workflow
     assert "if: needs.changes.outputs.run == 'true'" in workflow
+    assert "needs: [changes, heavy]" in workflow
+    assert "if: ${{ always() && !cancelled() && needs.changes.outputs.run == 'true' }}" in workflow
     assert "run: ${{ steps.filter.outputs.run }}" in workflow
-    assert workflow.index("  changes:") < workflow.index("  heavy:")
+    assert (
+        workflow.index("  changes:") < workflow.index("  heavy:") < workflow.index("  heavy-gate:")
+    )
+    assert "fail-fast: false" in workflow
+    assert "shard: [1, 2, 3, 4]" in workflow
+    assert "LUMEN_GVISOR_SHARD: ${{ matrix.shard }}/4" in workflow
+    assert (
+        "LUMEN_GVISOR_REPORT: build/test-results/gvisor-report-${{ matrix.shard }}.json" in workflow
+    )
     [kvm] = [s for s in steps if "name: Enable and require KVM" in s]
     [scenarios] = [s for s in steps if "run: make test-heavy" in s]
+    [shard_upload] = [s for s in steps if "name: Upload heavy results and failure artifacts" in s]
+    [merge] = [s for s in steps if "name: Merge shard JUnit reports" in s]
     [gate] = [s for s in steps if "status --check --tier heavy" in s]
-    [upload] = [s for s in steps if "actions/upload-artifact" in s]
+    [gate_upload] = [s for s in steps if "name: Upload combined heavy JUnit" in s]
+    [require_shards] = [s for s in steps if "name: Require all heavy shards to succeed" in s]
     assert (
         steps.index(selection)
         < steps.index(kvm)
         < steps.index(scenarios)
+        < steps.index(shard_upload)
+        < steps.index(merge)
         < steps.index(gate)
-        < steps.index(upload)
+        < steps.index(gate_upload)
+        < steps.index(require_shards)
     )
     assert kvm.index("udevadm trigger") < kvm.index("udevadm settle") < kvm.index("test -c")
     assert "test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm" in kvm
     assert "exit 1" in kvm
     assert "id: scenarios" in scenarios
     assert re.search(r"^        run: make test-heavy$", scenarios, re.MULTILINE)
+    for i in range(1, 5):
+        assert f"build/test-results/scenarios-heavy-{i}.xml" in merge
+    assert "merge-junit" in merge
     assert re.search(
         r"^        run: PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status --check --tier heavy$",
         gate,
         re.MULTILINE,
     )
-    assert "if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}" in gate
-    assert "if: always()" in upload
-    assert "build/test-results/scenarios-heavy.xml" in upload
-    assert re.search(r"^            build/test-artifacts$", upload, re.MULTILINE)
+    assert "if: always()" in shard_upload
+    assert "build/test-results/scenarios-heavy-${{ matrix.shard }}.xml" in shard_upload
+    assert "build/test-results/gvisor-report-${{ matrix.shard }}.json" in shard_upload
+    assert re.search(r"^            build/test-artifacts$", shard_upload, re.MULTILINE)
+    assert "if: always()" in gate_upload
+    assert "build/test-results/scenarios-heavy.xml" in gate_upload
+    assert "needs.heavy.result != 'success'" in require_shards
+    assert "exit 1" in require_shards
 
 
 def test_heavy_workflow_is_pinned_and_kvm_only():
@@ -557,6 +580,8 @@ def test_heavy_workflow_is_pinned_and_kvm_only():
         ),
         ("            build/test-artifacts\n", ""),
         ("      - 'tests/features/**'\n", ""),
+        ("      fail-fast: false\n", ""),
+        ("        shard: [1, 2, 3, 4]\n", "        shard: [1, 2]\n"),
     ],
 )
 def test_heavy_workflow_rejects_masked_failures_and_missing_evidence(before, after):
@@ -780,6 +805,7 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tests/scenarios/test_net.py", "-pytestmark = pytest.mark.heavy\n", True),
         ("tests/scenarios/test_net.py", "+    assert tcp_echo()\n", False),
         ("tests/scenarios/test_conformance.py", "+    assert socket_suite()\n", True),
+        ("tools/harness/lumen_harness/gvisor_guest.py", "", True),
         (".github/workflows/heavy.yml", "", True),
         ("tools/harness/lumen_harness/status.py", "", True),
         ("tools/harness/lumen_harness/__main__.py", "", True),

@@ -1484,7 +1484,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   get fresh namespaces. This isolates
   socket state and stress tests' reductions of `ip_local_port_range`; failed
   namespace setup is fatal, with no fallback to the host network. Its watchdog
-  allows 300 s per case, with a separate 120 s listing budget; process groups
+  allows 60 s per case, with a separate 120 s listing budget; process groups
   are killed before reaping. TIMEOUT retries once; FAIL retries once only for
   a `flaky` entry.
   The retry decides, including ERROR or missing output; first attempts stay
@@ -1515,14 +1515,22 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tools/mkrootfs-gvisor.sh` (`make rootfs-gvisor`) builds deterministic
   `build/alpine-gvisor.ext4` (Alpine minirootfs and the 34 static binaries
   under `/gvisor/`); `lumen_harness/gvisor_guest.py` holds the serial-framed
-  per-case guest runner (isolated process groups, per-case watchdog, bounded
-  frame output, single retries on timeout or `flaky` failure, kernel-log
-  collection, and a local-only subset selector forbidden under `CI`) while
-  `lumen_harness/gvisor.py` stays stdlib-only for the build scripts;
+  per-case guest runner (isolated process groups, 60 s per-case watchdog,
+  bounded frame output, single retries on timeout or `flaky` failure, kernel-log
+  collection, deterministic sorted-name round-robin sharding via
+  `LUMEN_GVISOR_SHARD=i/n` allowed in CI, live per-binary progress lines on real
+  stderr, and a local-only `LUMEN_GVISOR_BINARIES` subset selector forbidden
+  under `CI`) while `lumen_harness/gvisor.py` stays stdlib-only for the build
+  scripts and provides shard-aware binary comparison;
   `tests/conformance/gvisor-xfail.txt` holds reviewed expected failures;
   `tests/scenarios/test_conformance.py::test_gvisor_socket_suite` runs the
   heavy-tier gate on loopback only with incremental schema-3 reports and is
   mapped in `tests/features/net.toml` (`tier = "heavy"`).
+  `.github/workflows/heavy.yml` runs 4 parallel matrix shards
+  (`gvisor-report-<i>.json` each) and a downstream `heavy-gate` job merges their
+  JUnit XMLs (`lumen_harness merge-junit`) before running
+  `status --check --tier heavy`, which requires every shard `1..n` to pass
+  (`status.py` shard aggregation).
 - `tools/fetch-zig.sh` (`make deps-zig`, #368): zig 0.15.2 into
   `build/deps/zig`, sha256-pinned per host, ziglang.org then two community
   mirrors, installed under `build/deps/zig.lock`; a C cross-compiler for

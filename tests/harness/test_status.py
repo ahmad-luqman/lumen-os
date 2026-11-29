@@ -425,3 +425,86 @@ def test_status_computes_scenario_freshness_once(results_dir, monkeypatch):
     monkeypatch.setattr(status, "REPO_ROOT", results_dir.parent)
     assert status.run_status(write=True, check=False) == 0
     assert sorted(calls) == [("scenarios-heavy.xml", "head"), ("scenarios.xml", "head")]
+
+
+def _shard_xml(commit: str, shard: str, *, body: str = "") -> str:
+    return (
+        f'<testsuite><properties><property name="commit" value="{commit}"/></properties>'
+        '<testcase classname="tests.scenarios.test_conformance" name="test_gvisor_socket_suite">'
+        f'<properties><property name="shard" value="{shard}"/></properties>{body}'
+        "</testcase></testsuite>"
+    )
+
+
+def test_sharded_heavy_junit_requires_every_shard_to_pass(results_dir, monkeypatch):
+    from lumen_harness.__main__ import main
+
+    (results_dir.parent / "features/heavy.toml").write_text(
+        '[[feature]]\nname = "gVisor"\nmilestone = "M9"\ntier = "heavy"\n'
+        'tests = ["scenario:test_conformance::test_gvisor_socket_suite"]\n'
+    )
+    shard_files = [results_dir / f"scenarios-heavy-{i}.xml" for i in range(1, 5)]
+    for i, path in enumerate(shard_files, 1):
+        path.write_text(_shard_xml("head", f"{i}/4"))
+
+    merged = results_dir / "scenarios-heavy.xml"
+    monkeypatch.setattr(
+        "sys.argv", ["lumen_harness", "merge-junit", str(merged), *(str(p) for p in shard_files)]
+    )
+    assert main() == 0
+    assert status.run_status(write=False, check=True, tier="heavy") == 0
+
+    # Missing one shard (only 3/4 present): must NOT pass (hard rule 1).
+    shard_files[2].unlink()
+    assert status.merge_junit(merged, shard_files) == 0
+    assert status.collect_results("heavy") == {}
+    assert status.run_status(write=False, check=True, tier="heavy") == 1
+
+    # Single shard alone: must NOT pass.
+    assert status.merge_junit(merged, [shard_files[0]]) == 0
+    assert status.collect_results("heavy") == {}
+    assert status.run_status(write=False, check=True, tier="heavy") == 1
+
+    # Any failing shard fails the merged result even when others pass.
+    shard_files[2].write_text(_shard_xml("head", "3/4", body="<failure/>"))
+    assert status.merge_junit(merged, shard_files) == 0
+    assert status.collect_results("heavy") == {
+        "scenario:test_conformance::test_gvisor_socket_suite": False
+    }
+    assert status.run_status(write=False, check=True, tier="heavy") == 1
+
+    # Stale commit stamp on one shard rejects the merged report.
+    shard_files[2].write_text(_shard_xml("old", "3/4"))
+    assert status.merge_junit(merged, shard_files) == 0
+    assert not status.report_is_current(merged, "head")
+    assert status.run_status(write=False, check=True, tier="heavy") == 1
+
+    # Duplicate shard or mismatched shard totals fail closed.
+    shard_files[2].write_text(_shard_xml("head", "2/4"))
+    assert status.merge_junit(merged, shard_files) == 0
+    assert status.collect_results("heavy") == {
+        "scenario:test_conformance::test_gvisor_socket_suite": False
+    }
+    shard_files[2].write_text(_shard_xml("head", "3/3"))
+    assert status.merge_junit(merged, shard_files) == 0
+    assert status.collect_results("heavy") == {
+        "scenario:test_conformance::test_gvisor_socket_suite": False
+    }
+
+    # Malformed shard XML fails closed and writes an empty <testsuites/>.
+    shard_files[2].write_text("not xml")
+    assert status.merge_junit(merged, shard_files) == 1
+    assert not status.report_is_current(merged, "head")
+    assert status.run_status(write=False, check=True, tier="heavy") == 1
+
+    # Duplicate unsharded testcase: a later pass must not overwrite an earlier failure.
+    merged.write_text(
+        '<testsuites><testsuite><properties><property name="commit" value="head"/></properties>'
+        '<testcase classname="tests.scenarios.test_conformance" name="test_gvisor_socket_suite"><failure/></testcase>'
+        '</testsuite><testsuite><properties><property name="commit" value="head"/></properties>'
+        '<testcase classname="tests.scenarios.test_conformance" name="test_gvisor_socket_suite"/>'
+        "</testsuite></testsuites>"
+    )
+    assert status.collect_results("heavy") == {
+        "scenario:test_conformance::test_gvisor_socket_suite": False
+    }
