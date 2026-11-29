@@ -4393,7 +4393,10 @@ its interrupt handler only rings and kicks.
   lock, copies out without it, and consumes what was copied under the
   next hold; a TCP `MSG_PEEK` returns at most one chunk. A UDP or ICMP
   datagram is copied whole: into a heap buffer of its length (at most
-  65507 bytes), allocated before the lock for a send. A receive first
+  65535 bytes for UDP, matching Linux's outer IPv4 length check before
+  destination lookup and `lo`'s MTU, with MTU and `SO_SNDBUF` enforced
+  under the lock; 4096 bytes for ICMP), allocated before the lock for a
+  send. A receive first
   asks the length (a peek that doesn't advance the wildcard socket's set
   alternation and returns a `RecvTicket` naming the set and datagram),
   allocates outside the lock, then takes that same datagram by ticket.
@@ -4769,22 +4772,35 @@ queued payloads are zero length.
   fragmentation feature). A datagram longer than the send buffer is
   `-EMSGSIZE` too, where Linux sends it into an empty queue (a deviation).
 - **Calls:** `MSG_PEEK`, `MSG_TRUNC` (`recv` returns the datagram's full
-  length), and `connect` (the default destination and a source filter;
-  `AF_UNSPEC` disconnects). Broadcast sends require `SO_BROADCAST`,
-  otherwise `EACCES` (Linux **v6.12**, `net/ipv4/udp.c`, `udp_sendmsg`,
-  lines 1247–1250). TTL is applied through `set_hop_limit`; TOS is
-  recorded/reported only. The configured device IP MTU is shared by UDP
-  size checks and TCP_MAXSEG reporting. musl's resolver path (the census: a
-  non-blocking `bind`, `sendto` port 53, `recvmsg`, `poll`) needs exactly
-  these.
-- **Read shutdown:** after `SHUT_RD`/`SHUT_RDWR`, queued and subsequent
-  datagrams are discarded and `recv` returns zero with no source endpoint,
-  agreeing with readable readiness. Linux **v6.12**, `net/ipv4/udp.c`,
-  `udp_recvmsg`, lines 1832–1834, and `net/core/datagram.c`,
-  `__skb_wait_for_more_packets`, lines 104–106 return EOF on the blocking
-  path. **Deviation:** Lumen's unified receive API returns that EOF for all
-  callers; Linux `MSG_DONTWAIT` can instead return `EAGAIN` before reaching
-  the shutdown check (`__skb_recv_udp`, lines 1725, 1733, 1775–1781).
+  length), and `connect` (sets the default destination and filters only
+  later arrivals, keeping datagrams already queued in the receive buffer as
+  Linux's `ip4_datagram_connect`/`__ip6_datagram_connect` and `udp_recvmsg`
+  do; `AF_UNSPEC` disconnects). Disconnecting a UDP socket
+  (Linux **v6.12**, `net/ipv4/udp.c:1950-1960`, `__udp_disconnect`) clears
+  the peer, releases an auto-bound port unless an explicit nonzero port bind
+  set `SOCK_BINDPORT_LOCK` (`net/ipv4/af_inet.c:557`), keeps an explicit
+  explicit local address under `SOCK_BINDADDR_LOCK` (`net/ipv4/af_inet.c:555`)
+  in an address-only state (`LocalBind::AddrOnly`, carrying no port so a
+  subsequent explicit `bind` per `net/ipv4/af_inet.c:528` or implicit
+  `connect`/`send` succeeds), and retains any already-queued datagrams across
+  one or more disconnects in an oldest-first FIFO of detached transports (out
+  of `SocketSet`, so no new packets arrive on the released port) until drained
+  or closed. Broadcast sends require `SO_BROADCAST`, otherwise `EACCES`
+  (Linux **v6.12**, `net/ipv4/udp.c`, `udp_sendmsg`, lines 1247–1250). TTL is
+  applied through `set_hop_limit`; TOS is recorded/reported only. The configured
+  device IP MTU is shared by UDP size checks and TCP_MAXSEG reporting. musl's
+  resolver path (the census: a non-blocking `bind`, `sendto` port 53,
+  `recvmsg`, `poll`) needs exactly these.
+- **Read shutdown:** Linux **v6.12** never checks `RCV_SHUTDOWN` on UDP
+  enqueue — only on the receive wait path (`net/core/datagram.c:105`) and
+  `poll` (`net/ipv4/udp.c:2904`). After `SHUT_RD`/`SHUT_RDWR`, datagrams
+  already queued and later arrivals continue to be queued and delivered; when
+  the queue is empty, `recv` returns zero with no source endpoint, agreeing
+  with readable readiness (Linux `net/ipv4/udp.c`, `udp_recvmsg`, lines
+  1832–1834). **Deviation:** Lumen's unified receive API returns that EOF for
+  all callers; Linux `MSG_DONTWAIT` can instead return `EAGAIN` before reaching
+  the shutdown check (`__skb_recv_udp`, lines 1725, 1733, 1775–1781). Ping and
+  raw ICMP sockets follow the same `SHUT_RD` rule.
 - **A deviation:** an ICMP port unreachable isn't reported. Linux gives a
   connected UDP socket `-ECONNREFUSED`; smoltcp hands ICMP errors only to
   an ICMP socket bound to that UDP port (`Endpoint::Udp`), which Lumen
@@ -4824,10 +4840,12 @@ interfaces.
   `net/ipv4/ping.c`, `ping_get_port`, lines 78–103, and `ping_v4_sendmsg`,
   line 816; `net/ipv6/ping.c`, `ping_v6_sendmsg`). `connect` keeps the caller's
   peer port (`net/ipv4/datagram.c:72`, `net/ipv6/datagram.c:248`) so
-  `getpeername` returns it. `disconnect` (`net/ipv4/ping.c:451-453,1007`,
+  `getpeername` returns it. `disconnect` (`net/ipv4/ping.c:447-454,1007`,
   `net/ipv4/udp.c:1950-1960`) releases the identifier unless an explicit
   nonzero identifier bind (`SOCK_BINDPORT_LOCK`) was made, and keeps an
-  explicitly bound local address (`SOCK_BINDADDR_LOCK`) with port `0`.
+  explicitly bound local address (`SOCK_BINDADDR_LOCK`) in an address-only
+  state (reported as port `0`, permitting a subsequent explicit `bind` or
+  implicit `connect`/`send`).
   **Deviation:** disconnecting a ping socket without `SOCK_BINDPORT_LOCK`
   removes its smoltcp ICMP transport to unbind the identifier, discarding any
   queued replies (Linux keeps `sk_receive_queue`); explicitly nonzero-bound
@@ -13895,7 +13913,9 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     (B4);
   - `dnsd` on 127.0.0.1:53 answers musl's `getaddrinfo` for its name, A
     and AAAA, through the test copy's `resolv.conf` (`nameserver
-    127.0.0.1`) (C3);
+    127.0.0.1`), and its per-reply log confirms `NXDOMAIN unknown.lumen.test`
+    and `NODATA nodata.lumen.test qtype=28` (when started without an IPv6
+    address) (C3);
   - TCP to the fixture's echo service (`echo.lumen.test:7`) over `eth0`
     echoes, and TCP echo over 127.0.0.1 and ::1 works with the NIC present
     (C4).
@@ -13918,16 +13938,24 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   - `listen(fd, 7)` queues 8 connections before any `accept`;
   - the same echo over `eth0` to the fixture.
 - `scenario:test_net::test_udp_datagrams_over_loopback` (C3):
-  - datagrams over 127.0.0.1 and ::1 keep their boundaries;
+  - datagrams over 127.0.0.1 and ::1 keep their boundaries (including
+    dual-stack `::` receiving IPv4 with v4-mapped source);
   - `MSG_PEEK`, then a read of the same datagram; `MSG_TRUNC` returns the
-    full length;
-  - a connected socket filters other senders, and `AF_UNSPEC`
-    disconnects;
-  - a 65507-byte datagram over `lo` arrives, a 65508-byte one is
-    `-EMSGSIZE`;
+    full length; `FIONREAD` with two datagrams queued (16 then 5 bytes)
+    reports 16 then 5;
+  - a connected socket filters later arrivals from other senders while keeping
+    pre-existing queued datagrams, `AF_UNSPEC` disconnects (keeping queued
+    datagrams while releasing an auto-bound port), and `SHUT_RD` returns
+    queued datagrams, EOF when empty, and later arrivals;
+  - MTU and buffer limits: over `lo` 65507 arrives / 65508 is `-EMSGSIZE` on
+    IPv4 and 65487 arrives / 65488 is `-EMSGSIZE` on `::1`; over `eth0`
+    1472 is accepted / 1473 is `-EMSGSIZE`; a lowered `SO_SNDBUF` enforces
+    `-EMSGSIZE` above its capacity;
   - an ephemeral port lies in 32768–60999;
-  - a non-blocking `recvmsg` with no data is `-EAGAIN`, and `poll` wakes
-    when one arrives (musl's resolver pattern).
+  - a non-blocking `recvmsg` with no data is `-EAGAIN`, `poll` reports
+    readiness (`udp_nonblock_eagain_and_poll_ready`), and a forked child
+    observed `blocked` via `ps` in `poll(POLLIN, -1)` wakes on arrival
+    (`udp-poll-blocked`, musl's resolver pattern).
 - `scenario:test_net::test_bsd_socket_options_and_nonblocking` (C5):
   - every option in section 8's list round-trips: `SO_RCVBUF` set to N
     reads 2N, clamped at both ends; read-only options refuse writes as

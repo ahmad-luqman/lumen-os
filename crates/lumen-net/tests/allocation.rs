@@ -56,6 +56,9 @@ fn counted(f: impl FnOnce()) -> usize {
 fn all_stack_operations_after_preparation_allocate_nothing() {
     let (mut s, b, l, c, a, mut now) = pair(false);
     let udp_preps: Vec<_> = (0..2).map(|_| udp(b)).collect();
+    let auto_udp_prep = udp(b);
+    let close_udp_prep = udp(b);
+    let close_icmp_prep = prepare_icmp(b).unwrap();
     let replacement = prepare_tcp(b, sizes()).unwrap();
     assert_eq!(
         counted(|| {
@@ -90,6 +93,38 @@ fn all_stack_operations_after_preparation_allocate_nothing() {
             s.refill(l, IfaceId::Lo, replacement, Instant::from_millis(now)).unwrap();
             s.disconnect(u, Instant::from_millis(now)).unwrap();
             s.close(u, false, Instant::from_millis(now));
+            let auto_u = s.open(Family::V4, Proto::Udp).unwrap();
+            s.send(
+                auto_u,
+                b"retire-tx",
+                Some(IpEndpoint::new(addr(false), 2001)),
+                Preps::Udp(&mut [auto_udp_prep].into_iter()),
+                Instant::from_millis(now),
+            )
+            .unwrap();
+            s.disconnect(auto_u, Instant::from_millis(now)).unwrap();
+            s.close(auto_u, false, Instant::from_millis(now));
+            let close_u = s.open(Family::V4, Proto::Udp).unwrap();
+            s.send(
+                close_u,
+                b"close-tx",
+                Some(IpEndpoint::new(addr(false), 2002)),
+                Preps::Udp(&mut [close_udp_prep].into_iter()),
+                Instant::from_millis(now),
+            )
+            .unwrap();
+            s.close(close_u, false, Instant::from_millis(now));
+            let close_icmp = s.open(Family::V4, Proto::IcmpEcho { raw: false }).unwrap();
+            let echo_req = [8u8, 0, 0, 0, 0, 1, 0, 1];
+            s.send(
+                close_icmp,
+                &echo_req,
+                Some(IpEndpoint::new(addr(false), 0)),
+                Preps::Icmp(&mut [close_icmp_prep].into_iter()),
+                Instant::from_millis(now),
+            )
+            .unwrap();
+            s.close(close_icmp, false, Instant::from_millis(now));
             s.shutdown(c, Shut::RdWr, Instant::from_millis(now)).unwrap();
             s.disconnect(c, Instant::from_millis(now)).unwrap();
             s.disconnect(l, Instant::from_millis(now)).unwrap();

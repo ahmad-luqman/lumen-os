@@ -20,7 +20,7 @@ mod common;
 use common::*;
 use core::ffi::c_int;
 
-const USAGE: &str = "usage: m9_net <icmp|tcp|tcp-echo-lo|tcp-echo <host> <port>|stress [round]>";
+const USAGE: &str = "usage: m9_net <icmp|udp|udp-poll-blocked|tcp|tcp-echo-lo|tcp-echo <host> <port>|stress [round]>";
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
@@ -35,6 +35,19 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             ("icmpv6_options_and_partial_filter", &icmpv6_options),
             ("icmp_errors_peek_truncation_and_disconnect", &icmp_io),
         ]),
+        // C3 (#480).
+        (2, Some(b"udp")) => common::run_checks(&[
+            ("udp_boundaries_ipv4_and_ipv6", &udp_boundaries_ipv4_and_ipv6),
+            ("udp_peek_trunc_and_fionread", &udp_peek_trunc_and_fionread),
+            ("udp_connect_filter_and_unspec_disconnect", &udp_connect_filter_and_unspec_disconnect),
+            ("udp_max_sizes_and_emsgsize", &udp_max_sizes_and_emsgsize),
+            ("udp_ephemeral_port_range", &udp_ephemeral_port_range),
+            ("udp_nonblock_eagain_and_poll_ready", &udp_nonblock_eagain_and_poll_ready),
+            ("udp_child_send_and_exit_delivers", &udp_child_send_and_exit_delivers),
+        ]),
+        (2, Some(b"udp-poll-blocked")) => {
+            common::run_checks(&[("udp_poll_blocked_wakes_on_arrival", &udp_poll_blocked_wakes_on_arrival)])
+        }
         // C4 (#481).
         (2, Some(b"tcp")) => common::run_checks(tcp::CHECKS),
         (2, Some(b"tcp-echo-lo")) => common::run_checks(&[("tcp_echo_loopback", &tcp::echo_loopback)]),
@@ -1190,4 +1203,444 @@ mod stress {
         let _ = set_affinity(cpus);
         res
     }
+}
+
+// --- C3 (#480): UDP over IPv4 and IPv6 checks ---------------------------------
+
+fn udp_socket(v6: bool, extra_flags: u64) -> Result<Socket, Fail> {
+    Socket::open(if v6 { AF_INET6 } else { AF_INET }, SOCK_DGRAM | extra_flags, IPPROTO_UDP)
+}
+
+fn bound_loopback(v6: bool) -> Result<(Socket, u16), Fail> {
+    let sock = udp_socket(v6, 0)?;
+    let (addr, len) = loopback(v6, 0);
+    sock.bind_raw(&addr[..len])?;
+    let port = sock.local_port()?;
+    Ok((sock, port))
+}
+
+fn udp_ephemeral(port: u16) -> bool {
+    (32768..=60999).contains(&port)
+}
+
+fn udp_boundaries_ipv4_and_ipv6() -> R {
+    for v6 in [false, true] {
+        let (srv, srv_port) = bound_loopback(v6)?;
+        let bind_len = if v6 { 28 } else { 16 };
+        ensure("server port nonzero", srv_port != 0, i64::from(srv_port))?;
+
+        let cli = udp_socket(v6, 0)?;
+        let (dst, dst_len) = loopback(v6, srv_port);
+
+        let msgs: [&[u8]; 3] = [b"", b"alpha", b"beta-gamma"];
+        for msg in msgs {
+            eq("sendto boundary", cli.sendto(msg, 0, Some(&dst[..dst_len])), msg.len() as i64)?;
+        }
+        let cli_port = cli.local_port()?;
+        ensure("client auto-bound ephemeral", udp_ephemeral(cli_port), i64::from(cli_port))?;
+
+        for msg in msgs {
+            let mut buf = [0u8; 32];
+            let mut from = [0u8; 28];
+            let (n, from_len) = srv.recvfrom_addr(&mut buf, 0, &mut from);
+            eq("recvfrom boundary len", n, msg.len() as i64)?;
+            ensure("recvfrom payload", &buf[..msg.len()] == msg, n)?;
+            eq("source addrlen", i64::from(from_len), bind_len as i64)?;
+            eq("source port", i64::from(u16::from_be_bytes([from[2], from[3]])), i64::from(cli_port))?;
+        }
+        let mut extra = [0u8; 8];
+        eq("no leftover datagram", srv.recvfrom(&mut extra, MSG_DONTWAIT), EAGAIN)?;
+    }
+
+    // Dual-stack AF_INET6 wildcard receives IPv4 datagram with v4-mapped source.
+    let v6_wild = udp_socket(true, 0)?;
+    let mut unspec6 = [0u8; 28];
+    unspec6[0] = AF_INET6 as u8;
+    v6_wild.bind_raw(&unspec6)?;
+    let wild_port = v6_wild.local_port()?;
+    let v4_cli = udp_socket(false, 0)?;
+    let (v4_dst, v4_len) = loopback(false, wild_port);
+    eq("v4 to dual-stack v6", v4_cli.sendto(b"dual", 0, Some(&v4_dst[..v4_len])), 4)?;
+    let v4_port = v4_cli.local_port()?;
+    let mut buf = [0u8; 16];
+    let mut from = [0u8; 28];
+    let (n, from_len) = v6_wild.recvfrom_addr(&mut buf, 0, &mut from);
+    eq("dual-stack recv len", n, 4)?;
+    ensure("dual-stack payload", &buf[..4] == b"dual", n)?;
+    eq("dual-stack addrlen", i64::from(from_len), 28)?;
+    eq("dual-stack family", i64::from(u16::from_le_bytes([from[0], from[1]])), AF_INET6 as i64)?;
+    eq("dual-stack port", i64::from(u16::from_be_bytes([from[2], from[3]])), i64::from(v4_port))?;
+    let expected_mapped = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 127, 0, 0, 1];
+    ensure("v4-mapped source addr", from[8..24] == expected_mapped, 0)?;
+    Ok(())
+}
+
+fn udp_peek_trunc_and_fionread() -> R {
+    let (srv, port) = bound_loopback(false)?;
+    let cli = udp_socket(false, 0)?;
+    let (dst, dst_len) = loopback(false, port);
+
+    // Queue two datagrams (16 bytes then 5 bytes): FIONREAD must report the
+    // next datagram's length (16), never the sum (21), and then 5 once drained.
+    let msg = b"0123456789abcdef";
+    eq("send 16", cli.sendto(msg, 0, Some(&dst[..dst_len])), 16)?;
+    eq("send 5", cli.sendto(b"short", 0, Some(&dst[..dst_len])), 5)?;
+
+    // Wait for arrival via MSG_PEEK, then check FIONREAD and MSG_TRUNC.
+    let mut small = [0u8; 6];
+    let (peek_n, peek_flags) = srv.recvmsg(&mut small, MSG_PEEK);
+    eq("peek truncated len", peek_n, 6)?;
+    eq("peek sets MSG_TRUNC", i64::from(peek_flags), MSG_TRUNC as i64)?;
+    ensure("peek bytes", &small == b"012345", peek_n)?;
+
+    let mut avail = 0u32;
+    eq("FIONREAD after peek", srv.call(SYS_IOCTL, [FIONREAD, &mut avail as *mut u32 as u64, 0, 0, 0]), 0)?;
+    eq("FIONREAD first datagram len", i64::from(avail), 16)?;
+
+    small.fill(0);
+    let (pt_n, pt_flags) = srv.recvmsg(&mut small, MSG_PEEK | MSG_TRUNC);
+    eq("peek+trunc returns full len", pt_n, 16)?;
+    eq("peek+trunc sets MSG_TRUNC", i64::from(pt_flags), MSG_TRUNC as i64)?;
+    ensure("peek+trunc prefix", &small == b"012345", pt_n)?;
+
+    small.fill(0);
+    let (t_n, t_flags) = srv.recvmsg(&mut small, MSG_TRUNC);
+    eq("trunc returns full len and consumes", t_n, 16)?;
+    eq("trunc sets MSG_TRUNC", i64::from(t_flags), MSG_TRUNC as i64)?;
+    ensure("trunc prefix", &small == b"012345", t_n)?;
+
+    // Wait for the second datagram (5 bytes) and confirm FIONREAD reports 5.
+    let (pret, prev) = srv.poll(POLLIN, -1);
+    eq("poll second datagram", pret, 1)?;
+    ensure("poll second POLLIN", prev & POLLIN != 0, i64::from(prev))?;
+    eq("FIONREAD second datagram", srv.call(SYS_IOCTL, [FIONREAD, &mut avail as *mut u32 as u64, 0, 0, 0]), 0)?;
+    eq("FIONREAD second datagram len", i64::from(avail), 5)?;
+    let mut second = [0u8; 8];
+    let (s_n, s_flags) = srv.recvmsg(&mut second, 0);
+    eq("second datagram len", s_n, 5)?;
+    eq("second datagram flags 0", i64::from(s_flags), 0)?;
+    ensure("second datagram bytes", &second[..5] == b"short", s_n)?;
+
+    let (empty_n, _) = srv.recvmsg(&mut small, MSG_DONTWAIT);
+    eq("consumed queue empty", empty_n, EAGAIN)?;
+    eq("FIONREAD empty", srv.call(SYS_IOCTL, [FIONREAD, &mut avail as *mut u32 as u64, 0, 0, 0]), 0)?;
+    eq("FIONREAD zero", i64::from(avail), 0)?;
+
+    eq("send full 16", cli.sendto(msg, 0, Some(&dst[..dst_len])), 16)?;
+    let mut full = [0u8; 32];
+    let (full_n, full_flags) = srv.recvmsg(&mut full, 0);
+    eq("untruncated recvmsg len", full_n, 16)?;
+    eq("untruncated clears MSG_TRUNC", i64::from(full_flags), 0)?;
+    ensure("untruncated payload", &full[..16] == msg, full_n)?;
+    Ok(())
+}
+
+fn udp_connect_filter_and_unspec_disconnect() -> R {
+    for v6 in [false, true] {
+        let r = udp_socket(v6, 0)?;
+        let (s1, s1_port) = bound_loopback(v6)?;
+        let (s2, _) = bound_loopback(v6)?;
+        let bind_len = if v6 { 28 } else { 16 };
+        // Bind `r` to an explicit nonzero port so SOCK_BINDPORT_LOCK keeps the
+        // port across AF_UNSPEC disconnect (Linux v6.12 net/ipv4/udp.c:1957).
+        let r_explicit = if v6 { 15482 } else { 15481 };
+        let (r_bind, r_bind_len) = loopback(v6, r_explicit);
+        r.bind_raw(&r_bind[..r_bind_len])?;
+        let r_port = r.local_port()?;
+        eq("explicit r port", i64::from(r_port), i64::from(r_explicit))?;
+
+        let (r_dst, r_len) = loopback(v6, r_port);
+        let (s1_dst, s1_len) = loopback(v6, s1_port);
+        eq("connect r to s1", r.connect_raw(&s1_dst[..s1_len]), 0)?;
+
+        let mut peer = [0u8; 28];
+        let (peer_ret, peer_len) = r.getpeername_raw(&mut peer);
+        eq("getpeername connected", peer_ret, 0)?;
+        eq("getpeername len", i64::from(peer_len), bind_len as i64)?;
+        eq("getpeername port", i64::from(u16::from_be_bytes([peer[2], peer[3]])), i64::from(s1_port))?;
+
+        // s2 is filtered out; s1's datagram passes.
+        eq("s2 send filtered", s2.sendto(b"bad", 0, Some(&r_dst[..r_len])), 3)?;
+        eq("s1 send allowed", s1.sendto(b"good", 0, Some(&r_dst[..r_len])), 4)?;
+        let mut buf = [0u8; 32];
+        eq("r receives only s1", r.recvfrom(&mut buf, 0), 4)?;
+        ensure("r payload from s1", &buf[..4] == b"good", 0)?;
+        eq("stranger dropped", r.recvfrom(&mut buf, MSG_DONTWAIT), EAGAIN)?;
+
+        // Connected send without destination goes to s1.
+        eq("connected send", r.sendto(b"reply", 0, None), 5)?;
+        eq("s1 recv reply", s1.recvfrom(&mut buf, 0), 5)?;
+        ensure("reply bytes", &buf[..5] == b"reply", 0)?;
+
+        // AF_UNSPEC disconnects: clears peer and filter.
+        let unspec2 = [0u8; 2];
+        eq("disconnect AF_UNSPEC", r.connect_raw(&unspec2), 0)?;
+        eq("getpeername after disconnect", r.getpeername_raw(&mut peer).0, ENOTCONN)?;
+        eq("send without dest after disconnect", r.sendto(b"x", 0, None), EDESTADDRREQ)?;
+
+        eq("s2 send after disconnect", s2.sendto(b"after", 0, Some(&r_dst[..r_len])), 5)?;
+        eq("r receives s2 after disconnect", r.recvfrom(&mut buf, 0), 5)?;
+        ensure("after payload", &buf[..5] == b"after", 0)?;
+
+        // Connected-only (unbound) socket: disconnect releases its ephemeral
+        // port while keeping already-queued datagrams readable (udp.c:1950-1960).
+        let c = udp_socket(v6, 0)?;
+        eq("connect unbound", c.connect_raw(&s1_dst[..s1_len]), 0)?;
+        let p_before = c.local_port()?;
+        ensure("connected ephemeral", udp_ephemeral(p_before), i64::from(p_before))?;
+        let (c_dst, c_len) = loopback(v6, p_before);
+        eq("s1 send before disconnect", s1.sendto(b"queued-disc", 0, Some(&c_dst[..c_len])), 11)?;
+        let (cret, crev) = c.poll(POLLIN, -1);
+        eq("poll queued before disconnect", cret, 1)?;
+        ensure("POLLIN before disconnect", crev & POLLIN != 0, i64::from(crev))?;
+        let unspec16 = [0u8; 16];
+        eq("disconnect unbound", c.connect_raw(&unspec16), 0)?;
+        eq("unbound port released", i64::from(c.local_port()?), 0)?;
+        eq("recv queued after disconnect", c.recvfrom(&mut buf, MSG_DONTWAIT), 11)?;
+        ensure("queued-disc bytes", &buf[..11] == b"queued-disc", 0)?;
+        eq("send after unbound disconnect", c.sendto(b"ok", 0, Some(&s1_dst[..s1_len])), 2)?;
+        let p_after = c.local_port()?;
+        ensure("ephemeral after disconnect", udp_ephemeral(p_after), i64::from(p_after))?;
+        eq("s1 recv ok", s1.recvfrom(&mut buf, 0), 2)?;
+
+        // connect() keeps already-queued datagrams from another sender and
+        // filters only later arrivals.
+        let (q1, q1_port) = bound_loopback(v6)?;
+        let (q1_dst, q1_len) = loopback(v6, q1_port);
+        eq("s2 send pre-connect", s2.sendto(b"pre-conn", 0, Some(&q1_dst[..q1_len])), 8)?;
+        let (qret, _) = q1.poll(POLLIN, -1);
+        eq("poll pre-connect", qret, 1)?;
+        eq("connect q1 to s1", q1.connect_raw(&s1_dst[..s1_len]), 0)?;
+        eq("s2 send post-connect", s2.sendto(b"post-bad", 0, Some(&q1_dst[..q1_len])), 8)?;
+        eq("s1 send post-connect", s1.sendto(b"post-s1", 0, Some(&q1_dst[..q1_len])), 7)?;
+        eq("recv pre-connect from s2", q1.recvfrom(&mut buf, 0), 8)?;
+        ensure("pre-conn payload", &buf[..8] == b"pre-conn", 0)?;
+        eq("recv post-connect from s1", q1.recvfrom(&mut buf, 0), 7)?;
+        ensure("post-s1 payload", &buf[..7] == b"post-s1", 0)?;
+        eq("post-bad filtered", q1.recvfrom(&mut buf, MSG_DONTWAIT), EAGAIN)?;
+
+        // SHUT_RD keeps already-queued datagrams readable, returns 0 (EOF)
+        // when empty, and still delivers later arrivals (as Linux v6.12).
+        let (q2, q2_port) = bound_loopback(v6)?;
+        let (q2_dst, q2_len) = loopback(v6, q2_port);
+        eq("connect q2 to s1", q2.connect_raw(&s1_dst[..s1_len]), 0)?;
+        eq("s1 send pre-shut", s1.sendto(b"pre-shut", 0, Some(&q2_dst[..q2_len])), 8)?;
+        let (q2ret, _) = q2.poll(POLLIN, -1);
+        eq("poll pre-shut", q2ret, 1)?;
+        q2.shutdown(SHUT_RD)?;
+        eq("recv pre-shut after SHUT_RD", q2.recvfrom(&mut buf, MSG_DONTWAIT), 8)?;
+        ensure("pre-shut payload", &buf[..8] == b"pre-shut", 0)?;
+        eq("EOF after SHUT_RD queue drained", q2.recvfrom(&mut buf, MSG_DONTWAIT), 0)?;
+        eq("s1 send post-shut", s1.sendto(b"post-shut", 0, Some(&q2_dst[..q2_len])), 9)?;
+        let mut avail = 0u32;
+        while avail == 0 {
+            eq("FIONREAD wait post-shut", q2.call(SYS_IOCTL, [FIONREAD, &mut avail as *mut u32 as u64, 0, 0, 0]), 0)?;
+        }
+        eq("recv post-shut after SHUT_RD", q2.recvfrom(&mut buf, MSG_DONTWAIT), 9)?;
+        ensure("post-shut payload", &buf[..9] == b"post-shut", 0)?;
+        eq("EOF again after post-shut drained", q2.recvfrom(&mut buf, MSG_DONTWAIT), 0)?;
+    }
+    Ok(())
+}
+
+fn udp_max_sizes_and_emsgsize() -> R {
+    let buf_len = 2 * 65536usize;
+    let map = sys(SYS_MMAP, [0, buf_len as u64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, u64::MAX, 0]);
+    ok("mmap udp buffers", map)?;
+    let base = map as *mut u8;
+    // SAFETY: `mmap` succeeded and returned a readable/writable private anonymous
+    // mapping of `2 * 65536` bytes; we split it into two non-overlapping 65536-byte
+    // slices and unmap only after both slices go out of scope.
+    let res = (|| -> R {
+        let (tx, rx) = unsafe {
+            (core::slice::from_raw_parts_mut(base, 65536), core::slice::from_raw_parts_mut(base.add(65536), 65536))
+        };
+        for (i, byte) in tx.iter_mut().enumerate() {
+            *byte = ((i.wrapping_mul(131).wrapping_add(17)) & 0xff) as u8;
+        }
+
+        // IPv4 lo: 65507 arrives intact, 65508 -> -EMSGSIZE.
+        let (srv4, p4) = bound_loopback(false)?;
+        let cli4 = udp_socket(false, 0)?;
+        let (d4, d4_len) = loopback(false, p4);
+        eq("send 65507 v4", cli4.sendto(&tx[..65507], 0, Some(&d4[..d4_len])), 65507)?;
+        rx.fill(0);
+        eq("recv 65507 v4", srv4.recvfrom(&mut rx[..65507], 0), 65507)?;
+        ensure("65507 payload matches", rx[..65507] == tx[..65507], 0)?;
+        eq("send 65508 v4 -> EMSGSIZE", cli4.sendto(&tx[..65508], 0, Some(&d4[..d4_len])), EMSGSIZE)?;
+
+        // IPv6 lo: 65487 arrives intact, 65488 -> -EMSGSIZE.
+        let (srv6, p6) = bound_loopback(true)?;
+        let cli6 = udp_socket(true, 0)?;
+        let (d6, d6_len) = loopback(true, p6);
+        eq("send 65487 v6", cli6.sendto(&tx[..65487], 0, Some(&d6[..d6_len])), 65487)?;
+        rx.fill(0);
+        eq("recv 65487 v6", srv6.recvfrom(&mut rx[..65487], 0), 65487)?;
+        ensure("65487 payload matches", rx[..65487] == tx[..65487], 0)?;
+        eq("send 65488 v6 -> EMSGSIZE", cli6.sendto(&tx[..65488], 0, Some(&d6[..d6_len])), EMSGSIZE)?;
+
+        // eth0 (MTU 1500): 1472 accepted, 1473 -> -EMSGSIZE.
+        let mut eth_dst = [0u8; 16];
+        eth_dst[0] = AF_INET as u8;
+        eth_dst[2..4].copy_from_slice(&9999u16.to_be_bytes());
+        eth_dst[4..8].copy_from_slice(&[10, 0, 2, 100]);
+        eq("send 1473 eth0 -> EMSGSIZE", cli4.sendto(&tx[..1473], 0, Some(&eth_dst)), EMSGSIZE)?;
+        eq("send 1472 eth0", cli4.sendto(&tx[..1472], 0, Some(&eth_dst)), 1472)?;
+
+        // Lowered SO_SNDBUF: above send buffer -> -EMSGSIZE even below MTU.
+        let small = udp_socket(false, 0)?;
+        small.set_opt(SOL_SOCKET, SO_SNDBUF, &4096i32.to_le_bytes())?;
+        eq("send 4096 within sndbuf", small.sendto(&tx[..4096], 0, Some(&d4[..d4_len])), 4096)?;
+        eq("recv 4096", srv4.recvfrom(&mut rx[..4096], 0), 4096)?;
+        eq("send 4097 above sndbuf -> EMSGSIZE", small.sendto(&tx[..4097], 0, Some(&d4[..d4_len])), EMSGSIZE)?;
+        Ok(())
+    })();
+    let _ = sys(SYS_MUNMAP, [map as u64, buf_len as u64, 0, 0, 0, 0]);
+    res
+}
+
+fn udp_ephemeral_port_range() -> R {
+    let (_srv4, p4) = bound_loopback(false)?;
+    ensure("explicit bind(:0) v4 ephemeral", udp_ephemeral(p4), i64::from(p4))?;
+
+    let (_srv6, p6) = bound_loopback(true)?;
+    ensure("explicit bind(:0) v6 ephemeral", udp_ephemeral(p6), i64::from(p6))?;
+
+    let (d4, d4_len) = loopback(false, p4);
+    let (d6, d6_len) = loopback(true, p6);
+    let mut prev4 = 0u16;
+    let mut prev6 = 0u16;
+    for _ in 0..4 {
+        let c4 = udp_socket(false, 0)?;
+        eq("autobind send v4", c4.sendto(b"a", 0, Some(&d4[..d4_len])), 1)?;
+        let cp4 = c4.local_port()?;
+        ensure("autobind v4 ephemeral", udp_ephemeral(cp4) && cp4 != prev4, i64::from(cp4))?;
+        prev4 = cp4;
+
+        let c6 = udp_socket(true, 0)?;
+        eq("autobind send v6", c6.sendto(b"b", 0, Some(&d6[..d6_len])), 1)?;
+        let cp6 = c6.local_port()?;
+        ensure("autobind v6 ephemeral", udp_ephemeral(cp6) && cp6 != prev6, i64::from(cp6))?;
+        prev6 = cp6;
+    }
+    Ok(())
+}
+
+fn udp_nonblock_eagain_and_poll_ready() -> R {
+    // musl resolver pattern: non-blocking UDP socket, bind(:0), recvmsg -> EAGAIN,
+    // poll reports POLLIN when a datagram arrives, recvmsg reads it.
+    let rx = udp_socket(false, SOCK_NONBLOCK)?;
+    let (b4, b4_len) = loopback(false, 0);
+    rx.bind_raw(&b4[..b4_len])?;
+    let port = rx.local_port()?;
+
+    let mut buf = [0u8; 32];
+    eq("nonblock empty recvmsg -> EAGAIN", rx.recvmsg(&mut buf, 0).0, EAGAIN)?;
+
+    let (ret0, rev0) = rx.poll(POLLIN, 0);
+    eq("poll empty timeout 0", ret0, 0)?;
+    eq("poll empty revents", i64::from(rev0), 0)?;
+
+    let tx = udp_socket(false, 0)?;
+    let (dst, dst_len) = loopback(false, port);
+    eq("send to wake poll", tx.sendto(b"wake-poll", 0, Some(&dst[..dst_len])), 9)?;
+
+    let (ret1, rev1) = rx.poll(POLLIN, -1);
+    eq("poll wakes on datagram", ret1, 1)?;
+    ensure("POLLIN set", rev1 & POLLIN != 0, i64::from(rev1))?;
+
+    let (n, flags) = rx.recvmsg(&mut buf, 0);
+    eq("recvmsg after poll", n, 9)?;
+    eq("recvmsg flags 0", i64::from(flags), 0)?;
+    ensure("recvmsg payload", &buf[..9] == b"wake-poll", n)?;
+    eq("drained recvmsg -> EAGAIN", rx.recvmsg(&mut buf, 0).0, EAGAIN)?;
+    Ok(())
+}
+
+fn udp_child_send_and_exit_delivers() -> R {
+    // A one-shot sender that transmits one UDP datagram and immediately exits
+    // (or closes its last socket descriptor) must not lose the accepted packet
+    // before the network worker polls egress.
+    for v6 in [false, true] {
+        let (rx, port) = bound_loopback(v6)?;
+        let (dst, dst_len) = loopback(v6, port);
+
+        let pid = ok("fork udp child", sys(SYS_FORK, [0; 6]))?;
+        if pid == 0 {
+            drop(rx);
+            let Ok(tx) = udp_socket(v6, 0) else {
+                exit_group(11);
+            };
+            let msg = b"child-exit-dgram";
+            if tx.sendto(msg, 0, Some(&dst[..dst_len])) != msg.len() as i64 {
+                exit_group(12);
+            }
+            // Exit immediately so process-exit fd teardown closes `tx` right
+            // after sendto returns.
+            exit_group(0);
+        }
+
+        let mut buf = [0u8; 32];
+        let n = rx.recvfrom(&mut buf, 0);
+        eq("parent recvfrom child-exit datagram", n, 16)?;
+        ensure("child-exit payload", &buf[..16] == b"child-exit-dgram", n)?;
+
+        let mut status = 0i32;
+        eq("wait4 udp child", sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), pid)?;
+        eq("udp child exit 0", i64::from(status), 0)?;
+
+        // Also check sendto immediately followed by close() in the same process.
+        {
+            let tx = udp_socket(v6, 0)?;
+            eq("sendto before immediate close", tx.sendto(b"close-shot", 0, Some(&dst[..dst_len])), 10)?;
+        }
+        let n2 = rx.recvfrom(&mut buf, 0);
+        eq("recvfrom after immediate close", n2, 10)?;
+        ensure("close-shot payload", &buf[..10] == b"close-shot", n2)?;
+    }
+    Ok(())
+}
+
+fn udp_poll_blocked_wakes_on_arrival() -> R {
+    let rx = udp_socket(false, SOCK_NONBLOCK)?;
+    let (b4, b4_len) = loopback(false, 0);
+    rx.bind_raw(&b4[..b4_len])?;
+    let port = rx.local_port()?;
+
+    let mut buf = [0u8; 32];
+    eq("nonblock empty recvmsg -> EAGAIN", rx.recvmsg(&mut buf, 0).0, EAGAIN)?;
+    let (ret0, rev0) = rx.poll(POLLIN, 0);
+    eq("poll empty timeout 0", ret0, 0)?;
+    eq("poll empty revents", i64::from(rev0), 0)?;
+
+    let pid = ok("fork", sys(SYS_FORK, [0; 6]))?;
+    if pid == 0 {
+        let (ret, revents) = rx.poll(POLLIN, -1);
+        if ret != 1 || revents & POLLIN == 0 {
+            exit_group(11);
+        }
+        let mut child_buf = [0u8; 32];
+        let (n, flags) = rx.recvmsg(&mut child_buf, 0);
+        if n != 9 || flags != 0 || &child_buf[..9] != b"wake-poll" {
+            exit_group(12);
+        }
+        if rx.recvmsg(&mut child_buf, 0).0 != EAGAIN {
+            exit_group(13);
+        }
+        exit_group(0);
+    }
+
+    // The scenario confirms `pid` is in state `blocked` via `ps` before typing
+    // `go\n`, so `poll` is proven to block and wake on datagram arrival.
+    say!("udp-poll: pid={pid} ready");
+    let mut go = [0u8; 8];
+    let _ = ok("read go", sys(SYS_READ, [0, go.as_mut_ptr() as u64, go.len() as u64, 0, 0, 0]))?;
+
+    let tx = udp_socket(false, 0)?;
+    let (dst, dst_len) = loopback(false, port);
+    eq("send to blocked poller", tx.sendto(b"wake-poll", 0, Some(&dst[..dst_len])), 9)?;
+
+    let mut status = 0i32;
+    eq("wait4 child", sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), pid)?;
+    eq("child exit 0", i64::from(status), 0)
 }

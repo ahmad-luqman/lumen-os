@@ -4,7 +4,7 @@
 //! family/type/protocol match in sock::create_socket; Proto dispatch stays
 //! fixed. Accept constructs children with lumen-net's listener_sizes(id).
 
-use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps};
+use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, block_on};
 use super::stack::{NetStack, now};
 use super::virtio_net::VirtioNet;
 use crate::linux::errno;
@@ -13,24 +13,26 @@ use crate::vfs::KernelPollHead;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
-use lumen_net::{BufSizes, IpAddress, IpEndpoint, NetError, NetOpt, OptQuery, Readiness, SockId};
-use lumen_sockabi::abi::{IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP};
+use lumen_net::{
+    BufSizes, IpAddress, IpEndpoint, NetError, NetOpt, OptQuery, PrepFor, Preps, Readiness, RecvTicket, SockId,
+};
+use lumen_sockabi::abi::{
+    IPPROTO_ICMP, IPPROTO_ICMPV6, IPPROTO_TCP, IPPROTO_UDP, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_PEEK, MSG_TRUNC,
+};
 use lumen_sockabi::{Family, OptVal, SockAddr, SockOpt, Timeout};
 use lumen_vfs::{AccessMode, PollGuard, PollMask, PollWaker, Pollable};
 
 use super::icmp::IcmpState;
-use super::udp::UdpState;
 pub enum Proto {
     Tcp,
-    #[allow(dead_code, reason = "C3 (#480) adds the UDP socket constructor")]
-    Udp(UdpState),
+    Udp,
     Icmp(IcmpState),
 }
 impl Proto {
     fn transport(&self) -> lumen_net::Proto {
         match self {
             Self::Tcp => lumen_net::Proto::Tcp,
-            Self::Udp(_) => lumen_net::Proto::Udp,
+            Self::Udp => lumen_net::Proto::Udp,
             Self::Icmp(state) => lumen_net::Proto::IcmpEcho { raw: state.is_raw() },
         }
     }
@@ -38,14 +40,14 @@ impl Proto {
         // ARCHITECTURE §7 "Memory": reported defaults per protocol.
         match self {
             Self::Tcp => (131_072, 131_072),
-            Self::Udp(_) => (212_992, 212_992),
+            Self::Udp => (212_992, 212_992),
             Self::Icmp(_) => (8192, 8192),
         }
     }
     fn protocol(&self, family: Family) -> i32 {
         match self {
             Self::Tcp => IPPROTO_TCP,
-            Self::Udp(_) => IPPROTO_UDP,
+            Self::Udp => IPPROTO_UDP,
             Self::Icmp(_) => {
                 if family == Family::Inet {
                     IPPROTO_ICMP
@@ -348,7 +350,7 @@ impl SockOps for InetSocket {
     fn kind(&self) -> SockKind {
         match &self.proto {
             Proto::Tcp => SockKind::Stream,
-            Proto::Udp(_) => SockKind::Dgram,
+            Proto::Udp => SockKind::Dgram,
             Proto::Icmp(state) => {
                 if state.is_raw() {
                     SockKind::Raw
@@ -361,91 +363,91 @@ impl SockOps for InetSocket {
     fn bind(&self, addr: &SockAddr) -> Result<(), u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::bind(self, addr),
-            Proto::Udp(state) => state.bind(self, addr),
+            Proto::Udp => super::udp::bind(self, addr),
             Proto::Icmp(state) => state.bind(self, addr),
         }
     }
     fn listen(&self, backlog: i32) -> Result<(), u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::listen(self, backlog),
-            Proto::Udp(state) => state.listen(self, backlog),
+            Proto::Udp => super::udp::listen(self, backlog),
             Proto::Icmp(state) => state.listen(self, backlog),
         }
     }
     fn accept(&self, nonblock: bool) -> Result<(Arc<dyn SockOps>, Option<SockAddr>), u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::accept(self, nonblock),
-            Proto::Udp(state) => state.accept(self, nonblock),
+            Proto::Udp => super::udp::accept(self, nonblock),
             Proto::Icmp(state) => state.accept(self, nonblock),
         }
     }
     fn connect(&self, addr: &SockAddr, nonblock: bool) -> Result<(), u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::connect(self, addr, nonblock),
-            Proto::Udp(state) => state.connect(self, addr, nonblock),
+            Proto::Udp => super::udp::connect(self, addr, nonblock),
             Proto::Icmp(state) => state.connect(self, addr, nonblock),
         }
     }
     fn disconnect(&self) -> Result<(), u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::disconnect(self),
-            Proto::Udp(state) => state.disconnect(self),
+            Proto::Udp => super::udp::disconnect(self),
             Proto::Icmp(state) => state.disconnect(self),
         }
     }
     fn send(&self, io: &mut SendIo<'_>) -> Result<usize, u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::send(self, io),
-            Proto::Udp(state) => state.send(self, io),
+            Proto::Udp => super::udp::send(self, io),
             Proto::Icmp(state) => state.send(self, io),
         }
     }
     fn recv(&self, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::recv(self, io),
-            Proto::Udp(state) => state.recv(self, io),
+            Proto::Udp => super::udp::recv(self, io),
             Proto::Icmp(state) => state.recv(self, io),
         }
     }
     fn shutdown(&self, how: ShutdownHow) -> Result<(), u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::shutdown(self, how),
-            Proto::Udp(state) => state.shutdown(self, how),
+            Proto::Udp => super::udp::shutdown(self, how),
             Proto::Icmp(state) => state.shutdown(self, how),
         }
     }
     fn local_name(&self) -> Result<SockAddr, u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::local_name(self),
-            Proto::Udp(state) => state.local_name(self),
+            Proto::Udp => super::udp::local_name(self),
             Proto::Icmp(state) => state.local_name(self),
         }
     }
     fn peer_name(&self) -> Result<SockAddr, u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::peer_name(self),
-            Proto::Udp(state) => state.peer_name(self),
+            Proto::Udp => super::udp::peer_name(self),
             Proto::Icmp(state) => state.peer_name(self),
         }
     }
     fn set_opt(&self, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::set_opt(self, opt, val),
-            Proto::Udp(state) => state.set_opt(self, opt, val),
+            Proto::Udp => super::udp::set_opt(self, opt, val),
             Proto::Icmp(state) => state.set_opt(self, opt, val),
         }
     }
     fn get_opt(&self, opt: SockOpt) -> Result<OptVal, u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::get_opt(self, opt),
-            Proto::Udp(state) => state.get_opt(self, opt),
+            Proto::Udp => super::udp::get_opt(self, opt),
             Proto::Icmp(state) => state.get_opt(self, opt),
         }
     }
     fn fionread(&self) -> Result<usize, u32> {
         match &self.proto {
             Proto::Tcp => super::tcp::fionread(self),
-            Proto::Udp(state) => state.fionread(self),
+            Proto::Udp => super::udp::fionread(self),
             Proto::Icmp(state) => state.fionread(self),
         }
     }
@@ -575,6 +577,196 @@ pub(super) fn deadline(timeout: Timeout) -> Option<u64> {
         Timeout::Infinite => None,
         Timeout::Immediate => Some(crate::time::now_ns()),
         Timeout::Duration(d) => Some(crate::time::now_ns().saturating_add(d.as_nanos().min(u64::MAX as u128) as u64)),
+    }
+}
+
+/// Map `ShutdownHow` to `lumen-net`'s `Shut`.
+pub(super) const fn shut(how: ShutdownHow) -> lumen_net::Shut {
+    match how {
+        ShutdownHow::Read => lumen_net::Shut::Rd,
+        ShutdownHow::Write => lumen_net::Shut::Wr,
+        ShutdownHow::Both => lumen_net::Shut::RdWr,
+    }
+}
+
+/// Shared `shutdown` for inet sockets (Linux v6.12 `net/ipv4/af_inet.c:893-947`).
+pub(super) fn shutdown(socket: &InetSocket, how: ShutdownHow) -> Result<(), u32> {
+    socket.with(|s, id| s.shutdown(id, shut(how), now())).map_err(net_errno)
+}
+
+/// Shared datagram `disconnect` under `send_lock`.
+pub(super) fn disconnect_datagram(socket: &InetSocket) -> Result<(), u32> {
+    let _send = socket.send_lock.lock();
+    socket.with(|s, id| s.disconnect(id, now())).map_err(net_errno)
+}
+
+/// Shared live `getsockname` for inet sockets; unbound returns the family's
+/// unspecified address and port 0.
+pub(super) fn local_name(socket: &InetSocket) -> Result<SockAddr, u32> {
+    let ep = socket.query(|s, id| s.local_endpoint(id)).unwrap_or_else(|| unspecified_endpoint(socket.family()));
+    Ok(address(socket.family(), ep))
+}
+
+/// Shared live `getpeername` for inet sockets; unconnected returns `ENOTCONN`.
+pub(super) fn peer_name(socket: &InetSocket) -> Result<SockAddr, u32> {
+    socket.query(|s, id| s.remote_endpoint(id)).map(|ep| address(socket.family(), ep)).ok_or(errno::ENOTCONN)
+}
+
+/// Shared `FIONREAD` for UDP and ICMP datagram sockets (next queued datagram's
+/// length, or 0 when empty).
+pub(super) fn fionread_datagram(socket: &InetSocket) -> Result<usize, u32> {
+    match socket.query(|s, id| s.datagram_len(id)) {
+        Ok((len, _)) => Ok(len),
+        Err(NetError::WouldBlock) => Ok(0),
+        Err(e) => Err(net_errno(e)),
+    }
+}
+
+/// Prepare UDP or ICMP transport buffers outside `NetStack::inner`, recheck
+/// coverage under the commit hold via [`prepared`], and drop unused
+/// preparations after unlocking. The transport kind comes from `socket.proto`.
+pub(super) fn prepared_datagram<R>(
+    socket: &InetSocket,
+    mut needed: impl FnMut(&lumen_net::Stack<VirtioNet>, SockId) -> usize,
+    mut commit: impl FnMut(&mut lumen_net::Stack<VirtioNet>, SockId, Preps<'_>) -> Result<R, NetError>,
+) -> Result<R, u32> {
+    let budget = NetStack::get().budget();
+    match &socket.proto {
+        Proto::Udp => {
+            let sizes = socket.buffer_sizes();
+            prepared(
+                socket,
+                |s, id| Ok((needed(s, id), ())),
+                |()| lumen_net::prepare_udp(budget, sizes),
+                |s, id, _, (), iter| commit(s, id, Preps::Udp(iter)),
+            )
+        }
+        Proto::Icmp(_) => prepared(
+            socket,
+            |s, id| Ok((needed(s, id), ())),
+            |()| lumen_net::prepare_icmp(budget),
+            |s, id, _, (), iter| commit(s, id, Preps::Icmp(iter)),
+        ),
+        Proto::Tcp => {
+            debug_assert!(false, "prepared_datagram called on TCP socket");
+            Err(NetError::OpNotSupp)
+        }
+    }
+    .map_err(net_errno)
+}
+
+/// Blocking/nonblocking datagram send loop shared by UDP and ICMP: acquires
+/// `send_lock` only around each prepared commit and releases it across
+/// `block_on`, waiting on `writable_to(id, to, data.len())`.
+pub(super) fn send_datagram(
+    socket: &InetSocket,
+    data: &[u8],
+    to: Option<IpEndpoint>,
+    nonblock: bool,
+    flags: u32,
+) -> Result<usize, u32> {
+    let dl = deadline(socket.opts().lock().sndtimeo);
+    loop {
+        let send = socket.send_lock.lock();
+        let result = prepared_datagram(
+            socket,
+            |s, id| s.preps_needed(id, PrepFor::Send(to)),
+            |s, id, p| s.send(id, data, to, p, now()),
+        );
+        drop(send);
+        match result {
+            Err(errno::EAGAIN) if !nonblock && flags & MSG_DONTWAIT == 0 => {
+                // Wait for capacity on `to`'s routed interface (plus pending
+                // errors, write shutdown, disconnect, or close), not aggregate
+                // POLLOUT across an unused interface of a wildcard socket.
+                block_on(socket, dl, || socket.query(|s, id| s.writable_to(id, to, data.len())))?;
+            }
+            result => return result,
+        }
+    }
+}
+
+enum RecvHead {
+    PendingError,
+    Datagram(usize, RecvTicket),
+    Eof,
+    Empty,
+    Err(NetError),
+}
+
+/// Blocking/nonblocking datagram receive shared by UDP and ICMP: reports
+/// pending `SO_ERROR` first (Linux v6.12 `net/ipv4/udp.c:1729`,
+/// `__skb_recv_udp`), stages outside `NetStack::inner`, retries `StaleTicket`
+/// from `datagram_len`, copies to user memory outside the stack lock, and
+/// waits without holding `recv_lock`.
+pub(super) fn recv_datagram(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
+    if io.flags & MSG_ERRQUEUE != 0 {
+        return Err(errno::EAGAIN);
+    }
+    let dl = deadline(socket.opts().lock().rcvtimeo);
+    loop {
+        let recv = socket.recv_lock.lock();
+        let head = socket.query(|s, id| {
+            if !s.contains(id) {
+                return RecvHead::Err(NetError::Inval);
+            }
+            // Linux v6.12 net/ipv4/udp.c:1729 (__skb_recv_udp): report pending
+            // SO_ERROR before dequeuing or returning EAGAIN/EOF.
+            if s.readiness(id).error {
+                return RecvHead::PendingError;
+            }
+            match s.datagram_len(id) {
+                Ok((len, ticket)) => RecvHead::Datagram(len, ticket),
+                Err(NetError::WouldBlock) => {
+                    if s.readiness(id).rdhup {
+                        RecvHead::Eof
+                    } else {
+                        RecvHead::Empty
+                    }
+                }
+                Err(error) => RecvHead::Err(error),
+            }
+        });
+        match head {
+            RecvHead::PendingError => {
+                if let Some(error) = socket.with(|s, id| s.take_error(id)) {
+                    return Err(net_errno(error));
+                }
+                continue;
+            }
+            RecvHead::Datagram(len, ticket) => {
+                let copy_cap = len.min(io.iov.total_len());
+                let mut data = buffer(copy_cap)?;
+                let received = socket.with(|s, id| s.recv_ticket(id, ticket, &mut data, io.flags & MSG_PEEK != 0));
+                let received = match received {
+                    Err(NetError::StaleTicket) => continue,
+                    other => other.map_err(net_errno)?,
+                };
+                let copied = io.iov.copy_to_user(0, &data[..received.copied])?;
+                return Ok(RecvDone {
+                    bytes: if io.flags & MSG_TRUNC != 0 { received.full_len } else { copied },
+                    msg_flags: if copied < received.full_len { MSG_TRUNC } else { 0 },
+                    from: received.from.map(|ep| address(socket.family(), ep)),
+                    rights: Vec::new(),
+                    creds: None,
+                });
+            }
+            RecvHead::Eof => {
+                return Ok(RecvDone { bytes: 0, msg_flags: 0, from: None, rights: Vec::new(), creds: None });
+            }
+            RecvHead::Err(error) => return Err(net_errno(error)),
+            RecvHead::Empty => {}
+        }
+        drop(recv);
+        if io.nonblock || io.flags & MSG_DONTWAIT != 0 {
+            return Err(errno::EAGAIN);
+        }
+        block_on(socket, dl, || {
+            socket.query(|s, id| {
+                let r = s.readiness(id);
+                r.readable || r.error || r.hup
+            })
+        })?;
     }
 }
 

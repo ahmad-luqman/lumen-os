@@ -3,20 +3,18 @@
 //! Raw sockets receive echo traffic only, selected by the first successfully
 //! sent identifier (ARCHITECTURE §7).
 
-use super::inet::{InetSocket, Proto, address, buffer, deadline, endpoint, net_errno, unspecified_endpoint};
-use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, block_on};
+use super::inet::{
+    InetSocket, Proto, address, buffer, disconnect_datagram, endpoint, fionread_datagram, net_errno,
+    peer_name as inet_peer, prepared_datagram, recv_datagram, send_datagram, shutdown as inet_shutdown,
+    unspecified_endpoint,
+};
+use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps};
 use super::stack::{NetStack, now};
-use super::virtio_net::VirtioNet;
 use crate::linux::errno;
 use crate::sync::SpinLock;
 use alloc::sync::Arc;
-use alloc::vec::Vec;
-use lumen_net::{
-    BindReq, ConnectPrep, ICMP_PAYLOAD_MAX, IpAddress, IpEndpoint, NetError, PrepFor, Preps, SockId, Stack,
-};
-use lumen_sockabi::abi::{
-    ICMP6_FILTER_LEN, IPPROTO_ICMP, IPPROTO_ICMPV6, MSG_DONTWAIT, MSG_ERRQUEUE, MSG_OOB, MSG_PEEK, MSG_TRUNC,
-};
+use lumen_net::{BindReq, ConnectPrep, ICMP_PAYLOAD_MAX, IpAddress, IpEndpoint, PrepFor};
+use lumen_sockabi::abi::{ICMP6_FILTER_LEN, IPPROTO_ICMP, IPPROTO_ICMPV6, MSG_OOB};
 use lumen_sockabi::{Family, OptVal, SockAddr, SockOpt};
 
 /// C6's constructor; identifier reservation and packet allocation are deferred
@@ -74,7 +72,7 @@ impl IcmpState {
             reuse_port: opts.reuse_port,
         };
         drop(opts);
-        prepared(socket, |s, id| s.preps_needed(id, PrepFor::Bind(&req)), |s, id, p| s.bind(id, req, p, now()))
+        prepared_datagram(socket, |s, id| s.preps_needed(id, PrepFor::Bind(&req)), |s, id, p| s.bind(id, req, p, now()))
     }
     pub(super) fn listen(&self, _socket: &InetSocket, _backlog: i32) -> Result<(), u32> {
         Err(errno::EOPNOTSUPP)
@@ -105,8 +103,7 @@ impl IcmpState {
         .map_err(net_errno)
     }
     pub(super) fn disconnect(&self, socket: &InetSocket) -> Result<(), u32> {
-        let _send = socket.send_lock.lock();
-        socket.with(|s, id| s.disconnect(id, now())).map_err(net_errno)
+        disconnect_datagram(socket)
     }
     pub(super) fn send(&self, socket: &InetSocket, io: &mut SendIo<'_>) -> Result<usize, u32> {
         let len = io.iov.total_len();
@@ -132,85 +129,16 @@ impl IcmpState {
             return Err(errno::EINVAL);
         }
         let to = io.to.as_ref().map(|a| icmp_endpoint(socket.family(), a)).transpose()?;
-        let deadline = deadline(socket.opts().lock().sndtimeo);
-        loop {
-            let send = socket.send_lock.lock();
-            let result = prepared(
-                socket,
-                |s, id| s.preps_needed(id, PrepFor::Send(to)),
-                |s, id, p| s.send(id, &data, to, p, now()),
-            );
-            drop(send);
-            match result {
-                Err(errno::EAGAIN) if !io.nonblock && io.flags & MSG_DONTWAIT == 0 => {
-                    // Wait for capacity on the destination's routed interface
-                    // (plus errors/write-shutdown), not aggregate POLLOUT across
-                    // unused interfaces: an unconnected wildcard socket with
-                    // full lo and empty eth0 would otherwise spin here.
-                    block_on(socket, deadline, || socket.query(|s, id| s.writable_to(id, to, data.len())))?;
-                }
-                result => return result,
-            }
-        }
+        send_datagram(socket, &data, to, io.nonblock, io.flags)
     }
     pub(super) fn recv(&self, socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
         if io.flags & MSG_OOB != 0 {
             return Err(errno::EOPNOTSUPP);
         }
-        if io.flags & MSG_ERRQUEUE != 0 {
-            return Err(errno::EAGAIN);
-        }
-        let deadline = deadline(socket.opts().lock().rcvtimeo);
-        loop {
-            let recv = socket.recv_lock.lock();
-            let head = socket.query(|s, id| s.datagram_len(id));
-            match head {
-                Ok((len, ticket)) => {
-                    let mut data = buffer(len)?;
-                    let received = socket.with(|s, id| s.recv_ticket(id, ticket, &mut data, io.flags & MSG_PEEK != 0));
-                    let received = match received {
-                        Err(NetError::StaleTicket) => continue,
-                        other => other.map_err(net_errno)?,
-                    };
-                    let copied = io.iov.copy_to_user(0, &data[..received.copied])?;
-                    return Ok(RecvDone {
-                        bytes: if io.flags & MSG_TRUNC != 0 { received.full_len } else { copied },
-                        msg_flags: if copied < received.full_len { MSG_TRUNC } else { 0 },
-                        from: received.from.map(|ep| address(socket.family(), ep)),
-                        rights: Vec::new(),
-                        creds: None,
-                    });
-                }
-                Err(NetError::WouldBlock) => {
-                    if let Some(error) = socket.with(|s, id| s.take_error(id)) {
-                        return Err(net_errno(error));
-                    }
-                    if socket.query(|s, id| s.readiness(id).rdhup) {
-                        return Ok(RecvDone { bytes: 0, msg_flags: 0, from: None, rights: Vec::new(), creds: None });
-                    }
-                }
-                Err(error) => return Err(net_errno(error)),
-            }
-            drop(recv);
-            if io.nonblock || io.flags & MSG_DONTWAIT != 0 {
-                return Err(errno::EAGAIN);
-            }
-            block_on(socket, deadline, || {
-                socket.query(|s, id| {
-                    let r = s.readiness(id);
-                    r.readable || r.error
-                })
-            })?;
-        }
+        recv_datagram(socket, io)
     }
     pub(super) fn shutdown(&self, socket: &InetSocket, how: ShutdownHow) -> Result<(), u32> {
-        // Linux v6.12 net/ipv4/af_inet.c:893-947, inet_shutdown.
-        let how = match how {
-            ShutdownHow::Read => lumen_net::Shut::Rd,
-            ShutdownHow::Write => lumen_net::Shut::Wr,
-            ShutdownHow::Both => lumen_net::Shut::RdWr,
-        };
-        socket.with(|s, id| s.shutdown(id, how, now())).map_err(net_errno)
+        inet_shutdown(socket, how)
     }
     pub(super) fn local_name(&self, socket: &InetSocket) -> Result<SockAddr, u32> {
         let mut ep =
@@ -221,7 +149,7 @@ impl IcmpState {
         Ok(address(socket.family(), ep))
     }
     pub(super) fn peer_name(&self, socket: &InetSocket) -> Result<SockAddr, u32> {
-        socket.query(|s, id| s.remote_endpoint(id)).map(|ep| address(socket.family(), ep)).ok_or(errno::ENOTCONN)
+        inet_peer(socket)
     }
     pub(super) fn set_opt(&self, socket: &InetSocket, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
         let family = socket.family();
@@ -272,11 +200,7 @@ impl IcmpState {
         socket.get_common_opt(opt).unwrap_or(Err(errno::ENOPROTOOPT))
     }
     pub(super) fn fionread(&self, socket: &InetSocket) -> Result<usize, u32> {
-        match socket.query(|s, id| s.datagram_len(id)) {
-            Ok((len, _)) => Ok(len),
-            Err(NetError::WouldBlock) => Ok(0),
-            Err(e) => Err(net_errno(e)),
-        }
+        fionread_datagram(socket)
     }
 }
 
@@ -294,23 +218,6 @@ fn icmp_endpoint(family: Family, addr: &SockAddr) -> Result<IpEndpoint, u32> {
         return Err(errno::EAFNOSUPPORT);
     }
     Ok(ep)
-}
-
-/// Rechecks coverage in the commit hold via `inet::prepared`; unused
-/// preparations are freed after releasing `NetStack::inner`.
-fn prepared<R>(
-    socket: &InetSocket,
-    needed: impl Fn(&Stack<VirtioNet>, SockId) -> usize,
-    mut commit: impl FnMut(&mut Stack<VirtioNet>, SockId, Preps<'_>) -> Result<R, NetError>,
-) -> Result<R, u32> {
-    let budget = NetStack::get().budget();
-    super::inet::prepared(
-        socket,
-        |s, id| Ok((needed(s, id), ())),
-        |()| lumen_net::prepare_icmp(budget),
-        |s, id, _, (), iter| commit(s, id, Preps::Icmp(iter)),
-    )
-    .map_err(net_errno)
 }
 
 crate::ktest!(
@@ -355,6 +262,8 @@ crate::ktest!(
         kassert_eq!(ping.get_opt(SockOpt::RcvBuf), Ok(OptVal::Int(8192)));
         kassert_eq!(ping.get_opt(SockOpt::Protocol), Ok(OptVal::Int(IPPROTO_ICMPV6)));
         kassert_eq!(v4.get_opt(SockOpt::Protocol), Ok(OptVal::Int(IPPROTO_ICMP)));
+        drop((raw, ping, v4));
+        super::stack::resources_return_to((0, 0));
         Ok(())
     }
 );
@@ -367,6 +276,7 @@ crate::ktest!(
         use crate::linux::signal::raise_for_test;
         use crate::user::copy_to_user;
         use crate::{kassert, kassert_eq};
+        use alloc::vec::Vec;
         use core::time::Duration;
         use lumen_signal::Signal;
         use lumen_sockabi::Timeout;
@@ -374,7 +284,7 @@ crate::ktest!(
         // Requires eth0 attached (test_ktest.py always boots with net=True).
         kassert!(NetStack::get().with(|s| s.device_mut().is_some()));
 
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             let pause = PausedWorker::new();
             let sock =
                 InetSocket::new(Family::Inet, Proto::Icmp(IcmpState::new(IcmpKind::Ping))).map_err(|_| "open ping")?;
@@ -455,6 +365,8 @@ crate::ktest!(
             drop(pause);
             kassert_eq!(drainer.join()?, Ok(echo.len()));
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );

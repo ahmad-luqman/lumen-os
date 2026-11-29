@@ -48,7 +48,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
     (clamped to `1` at smoltcp), and extends `disconnect` to ping/raw ICMP
     (releasing auto-bound ping identifiers unless `SOCK_BINDPORT_LOCK` was set
     by an explicit nonzero bind, while keeping an explicit local address under
-    `SOCK_BINDADDR_LOCK`). Caller-timed deadlines
+    `SOCK_BINDADDR_LOCK`); #480 models `SOCK_BINDADDR_LOCK` after port release
+    explicitly via `LocalBind::AddrOnly` (allowing a later explicit `bind` or
+    implicit rebind on `connect`/`send` for both UDP and ping), extends
+    `disconnect` port release to UDP while preserving queued RX datagrams across
+    repeated disconnects in an oldest-first `retired_udp` FIFO and keeping
+    retired UDP and ICMP transports polling in `SocketSet` across `disconnect`
+    and `close` (without delivering to the closed/disconnected socket) until
+    accepted TX packets drain or `ORPHAN_TIMEOUT` expires, and
+    aligns UDP and ICMP `SHUT_RD` with Linux (keeping queued and later arrivals,
+    returning EOF when empty). Caller-timed deadlines
   count transmitted keepalive probes and reap unreachable orphans; retired
   TCP transports preserve unread data without duplicate receive buffers.
   Seeded interfaces, typed preparations, explicit `Family`/`V6Only`, ICMP
@@ -628,15 +637,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `DnsServers` and private-field `StaticConfig`/`DhcpLease` with `Display`,
   fixed-size `EthState`/`LeaseChange` tracking DHCPv4 leases without allocation
   under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
-  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #481, #483: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
+  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #483: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
   Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, timeouts, flags),
   `KernelPollHead`, readiness mapping, shared `set_common_opt`/`get_common_opt`,
-  and shared `endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` helpers;
+  shared `endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` helpers,
+  and shared datagram helpers `shut`/`shutdown`/`disconnect_datagram`/`local_name`/`peer_name`/`fionread_datagram`/`prepared_datagram`/`send_datagram`/`recv_datagram`;
   `net/tcp.rs`, `udp.rs`, `icmp.rs` own their protocol state and delegated
   operations and constructors; C4/C3/C6 append their family/type/protocol
   constructor selection only in `sock.rs::create_socket`), `net/icmp.rs` (#483:
   `socket`, `IcmpState`/`IcmpKind`, fallible preparation outside the stack lock
-  via `inet::prepared`, ticketed datagram I/O with peek/truncation, ping/raw
+  via `inet::prepared`/`prepared_datagram`, shared datagram send/recv/disconnect/shutdown/fionread, ping/raw
   names and ICMPv6-specific options incl. per-level `IPV6_CHECKSUM` (`SOL_RAW`
   vs `IPPROTO_IPV6`), ICMPv6 filter prefix storage, and ping/raw socket creation
   without `ping_group_range`; lumen-net owns echo identifiers, receive filtering
@@ -674,7 +684,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tcp_msg_waitall_blocks_between_chunks_until_filled`,
   `tcp_options_roundtrip_acceptconn_and_child_inheritance`,
   `tcp_disconnect_racing_recv_never_panics`;
-  `ktest_support` serves `syscall::poll`'s TCP rows), and
+  `ktest_support` serves `syscall::poll`'s TCP rows),
+  `net/udp.rs` (M9 C3, #480: stateless `Proto::Udp` through `lumen-net`:
+  `socket`, fallible `prepare_udp` storage outside `NetStack::inner` via
+  `inet::prepared`, whole-datagram staging outside the stack lock with
+  `RecvTicket` peek/truncation/`FIONREAD`, dual-stack `AF_INET` routing on
+  `AF_INET6` (`-EAFNOSUPPORT` on connect and `-ENETUNREACH` on send under
+  `IPV6_V6ONLY`), per-destination `writable_to` send waits and
+  arrival/shutdown/disconnect/close recv wakes), and
   `net/sock.rs` (#472: the generic socket file object: `SockKind`,
   `ShutdownHow`, `UserSpan`/`UserIovec`, `InFlightFile`, `SendIo` (with
   `named`), `RecvIo`, `RecvDone`, `SockOps` (with required `disconnect`),
@@ -694,6 +711,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (#478), while inet `socketpair` returns `-EOPNOTSUPP` permanently and inet
   `socket` returns `-EAFNOSUPPORT` until C3/C4/C6 plug in),
   `net/unix.rs` (M9 C1/C2, #478, #479: `UnixSocket` behind `SockOps` with immutable
+  (#478), ICMP to `net::icmp` (#483), TCP to `net::tcp` (#481), and UDP to
+  `net::udp` (#480), while inet `socketpair` returns `-EOPNOTSUPP` permanently) and
+  `net/unix.rs` (M9 C1, #478: `UnixSocket` behind `SockOps` with immutable
   `UnixType` and typed `UnixTransport` outside the lock for lock-free
   exhaustive dispatch; each transport holds one level-10c leaf lock with
   `Bind`, `PendingShutdown` surviving pre-connect/`Connecting` shutdowns, and
@@ -1534,12 +1554,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   blocked through ps before writes, timeout floors and normal/interrupted
   pwait mask restoration; C8 #485: mixed TCP socket/eventfd/timerfd epoll
   check and `epoll-stress` for 4 processes x 1000 pipe/eventfd descriptors
-  across all CPUs), `m9_proc` and `dnsd` (B0 skeletons; later issues
-  add their checks and C3 implements `dnsd`).
+  across all CPUs), `m9_proc` (B0 skeleton) and `dnsd` (C3 #480: loopback UDP
+  DNS responder on `127.0.0.1:53` answering A/AAAA for one CLI name, NOERROR
+  NODATA for other types, NXDOMAIN for other names, modeled on
+  `local_server.py`'s `dns_reply`; `m9_net udp` checks IPv4/IPv6 boundaries,
+  dual-stack v4-mapped sources, `MSG_PEEK`/`MSG_TRUNC`/`FIONREAD`, connected
+  filtering and `AF_UNSPEC` disconnect with auto-bound port release,
+  65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
+  `recvmsg`/`poll`, and child send-then-exit delivery).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
-  sockets, `AF_UNIX`, ICMP and stress; B0 skeleton #471, B2
-  `test_virtio_net_frames` #473, C1 `test_af_unix_and_scm_rights` #478,
-  C8 `test_connection_and_epoll_stress` #485),
+  sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
+  `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,
+  C1 `test_af_unix_and_scm_rights` #478, C3 `test_udp_datagrams_over_loopback`
+  #480, C4 `test_ipv4_and_ipv6_tcp_echo` #481, C6 `test_ping_over_loopback`
+  #483, C8 `test_connection_and_epoll_stress` #485),
   `test_linux_user.py` (M6/M7 ring-3
   entry, faults, ABI, busybox and `dlopen`), `test_linux_proc.py`
   (processes, `fork`/`exec`/shebangs, signals/`sigaltstack`, signal waits,
