@@ -31,7 +31,7 @@
 #   entries naming the shared-loopback-stack interference with a tracking issue.
 #
 # Note: the full 34-binary baseline xfail list is populated from the first KVM
-# heavy-tier CI run's gvisor-report.json artifact. Entries below were observed
+# heavy-tier CI run's gvisor-report-<i>.json shard artifacts. Entries below were observed
 # during local TCG subset verification (issue #490 is a placeholder until the
 # lead files dedicated tracking issues).
 eventfd_test:EventfdTest.BigWriteFails skip # test skips when uname release is below 6.9 (Lumen reports 6.6) #490

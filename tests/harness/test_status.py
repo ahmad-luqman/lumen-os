@@ -436,7 +436,7 @@ def _shard_xml(commit: str, shard: str, *, body: str = "") -> str:
     )
 
 
-def test_sharded_heavy_junit_requires_every_shard_to_pass(results_dir, monkeypatch):
+def test_sharded_heavy_junit_requires_every_shard_to_pass(results_dir, monkeypatch, capsys):
     from lumen_harness.__main__ import main
 
     (results_dir.parent / "features/heavy.toml").write_text(
@@ -454,15 +454,42 @@ def test_sharded_heavy_junit_requires_every_shard_to_pass(results_dir, monkeypat
     assert main() == 0
     assert status.run_status(write=False, check=True, tier="heavy") == 0
 
-    # Missing one shard (only 3/4 present): must NOT pass (hard rule 1).
+    # Missing one shard (only 3/4 present): merge_junit names it and fails, and
+    # the merged report must NOT pass (hard rule 1).
     shard_files[2].unlink()
-    assert status.merge_junit(merged, shard_files) == 0
+    assert status.merge_junit(merged, shard_files) == 1
+    assert f"merge-junit: missing input {shard_files[2]}" in capsys.readouterr().err
     assert status.collect_results("heavy") == {}
     assert status.run_status(write=False, check=True, tier="heavy") == 1
 
     # Single shard alone: must NOT pass.
     assert status.merge_junit(merged, [shard_files[0]]) == 0
     assert status.collect_results("heavy") == {}
+    assert status.run_status(write=False, check=True, tier="heavy") == 1
+
+    # 3 sharded passes plus 1 unsharded pass must still read as not run (`{}`).
+    unsharded = results_dir / "unsharded.xml"
+    unsharded.write_text(
+        '<testsuite><properties><property name="commit" value="head"/></properties>'
+        '<testcase classname="tests.scenarios.test_conformance" name="test_gvisor_socket_suite"/>'
+        "</testsuite>"
+    )
+    assert (
+        status.merge_junit(merged, [shard_files[0], shard_files[1], shard_files[3], unsharded]) == 0
+    )
+    assert status.collect_results("heavy") == {}
+    assert status.run_status(write=False, check=True, tier="heavy") == 1
+
+    # A testcase carrying two shard properties must fail closed.
+    merged.write_text(
+        '<testsuite><properties><property name="commit" value="head"/></properties>'
+        '<testcase classname="tests.scenarios.test_conformance" name="test_gvisor_socket_suite">'
+        '<properties><property name="shard" value="1/4"/><property name="shard" value="2/4"/></properties>'
+        "</testcase></testsuite>"
+    )
+    assert status.collect_results("heavy") == {
+        "scenario:test_conformance::test_gvisor_socket_suite": False
+    }
     assert status.run_status(write=False, check=True, tier="heavy") == 1
 
     # Any failing shard fails the merged result even when others pass.

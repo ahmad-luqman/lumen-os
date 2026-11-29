@@ -1433,15 +1433,33 @@ def test_guest_runner_isolates_cases_retries_timeout_and_flaky_and_keeps_errors(
     )
     assert calls == [
         ("LIST", "eventfd_test", "", gvisor.LISTING_TIMEOUT_S),
-        ("CASE", "eventfd_test", "E.A", gvisor.CASE_TIMEOUT_S),
-        ("CASE", "eventfd_test", "E.B", gvisor.CASE_TIMEOUT_S),
-        ("CASE", "eventfd_test", "E.B", gvisor.CASE_TIMEOUT_S),
-        ("CASE", "eventfd_test", "E.C", gvisor.CASE_TIMEOUT_S),
-        ("CASE", "eventfd_test", "E.C", gvisor.CASE_TIMEOUT_S),
-        ("CASE", "eventfd_test", "E.D", gvisor.CASE_TIMEOUT_S),
-        ("CASE", "eventfd_test", "E.E", gvisor.CASE_TIMEOUT_S),
-        ("CASE", "eventfd_test", "E.F", gvisor.CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.A", gvisor.GUEST_CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.B", gvisor.GUEST_CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.B", gvisor.GUEST_CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.C", gvisor.GUEST_CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.C", gvisor.GUEST_CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.D", gvisor.GUEST_CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.E", gvisor.GUEST_CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.F", gvisor.GUEST_CASE_TIMEOUT_S),
     ]
+    assert {k: len(v) for k, v in run.durations.items()} == {
+        "E.A": 1,
+        "E.B": 2,
+        "E.C": 2,
+        "E.D": 1,
+        "E.E": 1,
+        "E.F": 1,
+    }
+    report = gvisor.report_data(["eventfd_test"], {"eventfd_test": run}, 1.0)
+    assert set(report["binaries"]["eventfd_test"]["durations"]) == {
+        "E.A",
+        "E.B",
+        "E.C",
+        "E.D",
+        "E.E",
+        "E.F",
+    }
+    assert len(report["binaries"]["eventfd_test"]["durations"]["E.B"]) == 2
     assert run.results == {
         "E.A": Outcome.PASS,
         "E.B": Outcome.TIMEOUT,
@@ -2031,16 +2049,32 @@ assert callable(gvisor.build_rules) and callable(gvisor.host_identity)
 
 
 def test_shard_split_is_deterministic_complete_disjoint_and_separate_from_subset():
-    assert gvisor.CASE_TIMEOUT_S == 60
+    assert gvisor.CASE_TIMEOUT_S == 300
+    assert gvisor.GUEST_CASE_TIMEOUT_S == 60
+    assert f":-{gvisor_guest.GUEST_OUTPUT_CAP_BYTES}" in gvisor_guest.GUEST_RUNNER_SCRIPT
     all_bins = sorted({k.split(":", 1)[0] for k in gvisor.read_native(gvisor.NATIVE_FILE)})
     assert len(all_bins) == 34
 
+    # Shard value object: frozen, formatted as i/n, bounds-checked.
+    s24 = gvisor.Shard.parse("2/4")
+    assert s24 == gvisor.Shard(2, 4) and str(s24) == "2/4"
+    with pytest.raises(FrozenInstanceError):
+        s24.index = 1  # type: ignore[misc]
+    for bad_args in ((0, 4), (5, 4), (1, 0), (True, 4), (1, True)):
+        with pytest.raises(ValueError, match="invalid shard"):
+            gvisor.Shard(*bad_args)  # type: ignore[arg-type]
+
     # Deterministic regardless of input order, complete union, pairwise disjoint.
     reversed_bins = list(reversed(all_bins))
+    assert gvisor_guest.shard_binaries(reversed_bins, None) == all_bins
     for total in (1, 2, 4, 7):
-        shards = [gvisor_guest.shard_binaries(all_bins, (i, total)) for i in range(1, total + 1)]
+        shards = [
+            gvisor_guest.shard_binaries(all_bins, gvisor.Shard(i, total))
+            for i in range(1, total + 1)
+        ]
         shards_rev = [
-            gvisor_guest.shard_binaries(reversed_bins, (i, total)) for i in range(1, total + 1)
+            gvisor_guest.shard_binaries(reversed_bins, gvisor.Shard(i, total))
+            for i in range(1, total + 1)
         ]
         assert shards == shards_rev
         assert all(s for s in shards)
@@ -2048,39 +2082,46 @@ def test_shard_split_is_deterministic_complete_disjoint_and_separate_from_subset
         assert len(flat) == len(set(flat)) == len(all_bins)
         assert set(flat) == set(all_bins)
 
-    # Unsharded default preserves given order; sharding is allowed under CI,
-    # while LUMEN_GVISOR_BINARIES remains forbidden under CI even with a shard.
-    selected, shard, is_subset = gvisor_guest.resolve_selection(reversed_bins, {})
-    assert (selected, shard, is_subset) == (reversed_bins, None, False)
+    # Unsharded default is sorted and has junit_shard=None; sharding is allowed
+    # under CI, while LUMEN_GVISOR_BINARIES remains forbidden under CI.
+    unsharded = gvisor_guest.resolve_selection(reversed_bins, {})
+    assert unsharded == gvisor_guest.Selection(tuple(all_bins), shard=None, is_subset=False)
+    assert unsharded.junit_shard is None
 
-    selected_ci, shard_ci, is_subset_ci = gvisor_guest.resolve_selection(
-        all_bins, {"CI": "true", "LUMEN_GVISOR_SHARD": "2/4"}
-    )
-    assert shard_ci == (2, 4) and not is_subset_ci
-    assert selected_ci == gvisor_guest.shard_binaries(all_bins, (2, 4))
+    sel_ci = gvisor_guest.resolve_selection(all_bins, {"CI": "true", "LUMEN_GVISOR_SHARD": "2/4"})
+    assert sel_ci.shard == gvisor.Shard(2, 4) and not sel_ci.is_subset
+    assert sel_ci.junit_shard == "2/4"
+    assert list(sel_ci.binaries) == gvisor_guest.shard_binaries(all_bins, gvisor.Shard(2, 4))
 
     with pytest.raises(ValueError, match="forbidden in CI"):
         gvisor_guest.resolve_selection(
             all_bins,
-            {"CI": "true", "LUMEN_GVISOR_SHARD": "2/4", "LUMEN_GVISOR_BINARIES": selected_ci[0]},
+            {
+                "CI": "true",
+                "LUMEN_GVISOR_SHARD": "2/4",
+                "LUMEN_GVISOR_BINARIES": sel_ci.binaries[0],
+            },
         )
 
-    # Local subset inside a shard marks is_subset=True and rejects binaries from another shard.
-    other_shard = gvisor_guest.shard_binaries(all_bins, (1, 4))
-    sub_bins, sub_shard, sub_flag = gvisor_guest.resolve_selection(
-        all_bins, {"LUMEN_GVISOR_SHARD": "2/4", "LUMEN_GVISOR_BINARIES": selected_ci[0]}
+    # Local subset inside a shard marks is_subset=True and never exposes junit_shard.
+    other_shard = gvisor_guest.shard_binaries(all_bins, gvisor.Shard(1, 4))
+    sub = gvisor_guest.resolve_selection(
+        all_bins, {"LUMEN_GVISOR_SHARD": "2/4", "LUMEN_GVISOR_BINARIES": sel_ci.binaries[0]}
     )
-    assert (sub_bins, sub_shard, sub_flag) == ([selected_ci[0]], (2, 4), True)
+    assert sub == gvisor_guest.Selection(
+        (sel_ci.binaries[0],), shard=gvisor.Shard(2, 4), is_subset=True
+    )
+    assert sub.junit_shard is None
     with pytest.raises(ValueError, match="not in shard 2/4"):
         gvisor_guest.resolve_selection(
             all_bins, {"LUMEN_GVISOR_SHARD": "2/4", "LUMEN_GVISOR_BINARIES": other_shard[0]}
         )
 
     for bad in ("", "0/4", "5/4", "1/0", "1/2/3", "a/b", "01/4", "1/04"):
-        with pytest.raises(ValueError, match="LUMEN_GVISOR_SHARD"):
-            gvisor_guest.parse_shard(bad)
+        with pytest.raises(ValueError, match="invalid shard"):
+            gvisor.Shard.parse(bad)
     with pytest.raises(ValueError, match="exceeds binary count"):
-        gvisor_guest.shard_binaries(["eventfd_test", "timerfd_test"], (1, 3))
+        gvisor_guest.shard_binaries(["eventfd_test", "timerfd_test"], gvisor.Shard(1, 3))
 
 
 def test_compare_binaries_is_shard_aware_and_ignores_other_shards():
@@ -2102,6 +2143,12 @@ def test_compare_binaries_is_shard_aware_and_ignores_other_shards():
         )
     }
     assert gvisor.compare_binaries(["eventfd_test"], runs, baseline, xfail) == []
+
+    # Empty or duplicated `selected` must raise ValueError (no vacuous pass).
+    with pytest.raises(ValueError, match="non-empty and unique"):
+        gvisor.compare_binaries([], runs, baseline, xfail)
+    with pytest.raises(ValueError, match="non-empty and unique"):
+        gvisor.compare_binaries(["eventfd_test", "eventfd_test"], runs, baseline, xfail)
 
     # Missing binary inside the shard fails; extra binary outside the shard fails.
     problems = gvisor.compare_binaries(["epoll_test", "eventfd_test"], runs, baseline, xfail)
@@ -2133,13 +2180,21 @@ def test_progress_line_formats_counts_and_bypasses_pytest_capture(tmp_path):
         errors=("frame error",),
         listed={"E.A", "E.B", "E.C", "E.D", "E.E", "E.F"},
         retries={"E.B": Outcome.PASS},
+        durations={
+            "E.A": (0.12,),
+            "E.B": (5.5, 0.2),
+            "E.C": (1.24,),
+            "E.D": (0.05,),
+            "E.E": (0.31,),
+        },
     )
     line = gvisor_guest.format_progress_line(
-        "eventfd_test", run, 12.34, index=2, total=9, shard=(2, 4)
+        "eventfd_test", run, 12.34, index=2, total=9, shard=gvisor.Shard(2, 4)
     )
     assert line == (
         "[gvisor shard 2/4 2/9] eventfd_test: "
-        "2 pass, 1 fail, 1 skip, 0 timeout, 1 error, 1 not_run, 1 runner_err (12.3s)"
+        "2 pass, 1 fail, 1 skip, 0 timeout, 1 error, 1 not_run, 1 runner_err "
+        "(12.3s; slowest: E.B 5.5s, E.C 1.2s, E.E 0.3s)"
     )
 
     # Prove write_progress bypasses pytest's real fd capture on a passing test.

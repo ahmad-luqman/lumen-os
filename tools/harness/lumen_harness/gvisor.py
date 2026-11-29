@@ -1,10 +1,10 @@
 """Pinned gVisor build helpers and complete, resumable native gtest reports.
 
-Case IDs are binary:Suite.Case/parameter. A 60 s watchdog bounds each case,
-not the binary. Timeouts and flaky failures retry once; the retry decides.
-Crashes are ERROR outcomes and never excused. Listing has its own 120 s budget.
-Xfails accept an optional fail (default), skip, timeout or flaky kind before
-the required reason and issue.
+Case IDs are binary:Suite.Case/parameter. A per-case watchdog (300 s native,
+60 s guest) bounds each case, not the binary. Timeouts and flaky failures retry
+once; the retry decides. Crashes are ERROR outcomes and never excused. Listing
+has its own 120 s budget. Xfails accept an optional fail (default), skip,
+timeout or flaky kind before the required reason and issue.
 """
 
 from __future__ import annotations
@@ -35,10 +35,12 @@ BUILD = BUILD_DIR / "gvisor-tests"
 IMAGE = BUILD_DIR / "alpine-gvisor.ext4"
 XFAIL_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-xfail.txt"
 NATIVE_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-native.txt"
-# Outer per-case watchdog: still far above any passing case (measured cases in
-# the first KVM run averaged ~0.13 s), while bounding genuinely hung cases
-# (e.g. blocked reads after ENOSYS splice(2)) even with the single retry.
-CASE_TIMEOUT_S = 60
+CASE_TIMEOUT_S = 300
+# Outer per-case watchdog for the guest runner: ~11x above the slowest measured
+# passes (5.5 s native in reference run 46279011722, 5.0 s KVM in run
+# 46257585086), while bounding genuinely hung cases (e.g. blocked reads after
+# ENOSYS splice(2)) even with the single retry.
+GUEST_CASE_TIMEOUT_S = 60
 LISTING_TIMEOUT_S = 120
 RECORD_COMMAND = (
     "PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor "
@@ -74,6 +76,37 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _XFAIL = re.compile(
     rf"^({_ID.pattern})(?: (fail|skip|timeout|flaky))?\s+#\s*([^#\s][^#]*?)\s+#([1-9]\d*)$"
 )
+_SHARD_SPEC = re.compile(r"^([1-9]\d*)/([1-9]\d*)$")
+
+
+@dataclass(frozen=True)
+class Shard:
+    """1-based shard selector `index/total` (`1 <= index <= total`)."""
+
+    index: int
+    total: int
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.index, bool)
+            or isinstance(self.total, bool)
+            or not isinstance(self.index, int)
+            or not isinstance(self.total, int)
+            or self.index < 1
+            or self.total < 1
+            or self.index > self.total
+        ):
+            raise ValueError(f"invalid shard {self.index!r}/{self.total!r} (expected 1 <= i <= n)")
+
+    @classmethod
+    def parse(cls, raw: str) -> Shard:
+        match = _SHARD_SPEC.fullmatch(raw.strip())
+        if not match:
+            raise ValueError(f"invalid shard {raw!r} (expected i/n with 1 <= i <= n)")
+        return cls(int(match.group(1)), int(match.group(2)))
+
+    def __str__(self) -> str:
+        return f"{self.index}/{self.total}"
 
 
 class Outcome(enum.Enum):
@@ -102,6 +135,8 @@ class Run:
     listed: frozenset[str] = frozenset()
     # First attempts stay in results; a required retry is authoritative, even ERROR.
     retries: Mapping[str, Outcome] = field(default_factory=dict)
+    # Per-case attempt durations in seconds: (first,) or (first, retry).
+    durations: Mapping[str, tuple[float, ...]] = field(default_factory=dict)
 
     def __post_init__(self):
         results = MappingProxyType(dict(self.results))
@@ -109,10 +144,17 @@ class Run:
         orphan = sorted(retries.keys() - results.keys())
         if orphan:
             raise ValueError(f"retries without first attempt: {', '.join(orphan)}")
+        clean_durations: dict[str, tuple[float, ...]] = {}
+        for case, attempts in self.durations.items():
+            vals = tuple(round(float(t), 3) for t in attempts)
+            if not vals or any(not math.isfinite(t) or t < 0 for t in vals):
+                raise ValueError(f"invalid durations for {case}: {attempts!r}")
+            clean_durations[case] = vals
         object.__setattr__(self, "results", results)
         object.__setattr__(self, "errors", tuple(self.errors))
         object.__setattr__(self, "listed", frozenset(self.listed))
         object.__setattr__(self, "retries", retries)
+        object.__setattr__(self, "durations", MappingProxyType(clean_durations))
 
     @property
     def final_results(self) -> dict[str, Outcome]:
@@ -504,13 +546,18 @@ def _retry(
     errors: list[str],
     retries: dict[str, Outcome],
     error_on_exc: tuple[type[Exception], ...] = (),
+    durations: dict[str, list[float]] | None = None,
 ) -> None:
     """Run one exact-case retry; its verdict decides, and any failed launch is ERROR."""
+    started = time.monotonic()
     try:
         text, code, timed_out = run_attempt(case, log)
     except error_on_exc:
         retries[case] = Outcome.ERROR
         raise
+    finally:
+        if durations is not None:
+            durations.setdefault(case, []).append(round(time.monotonic() - started, 3))
     retry = parse(text, exit_code=code, listed={case}, timed_out=timed_out)
     errors.extend(retry.errors)
     # A retry that never reaches RUN must not fall back to the
@@ -544,6 +591,7 @@ def run_binary(
     logs.mkdir(parents=True, exist_ok=True)
     argv = [str((root / "cmake" / binary).resolve()), "--gtest_color=no"]
     results, errors, retries = {}, [], {}
+    durations: dict[str, list[float]] = {}
     expected: set[str] = set()
     try:
         expected = _read_listing(
@@ -570,9 +618,13 @@ def run_binary(
             else:
                 expression = "-" + ":".join(sorted(results)) if results else ""
             args = ["--gtest_filter=" + expression] if expression else []
+            case_started = time.monotonic()
             text, code, timed_out = _execute_case(
                 [*argv, *args], logs / f"{binary}.{attempt}.log", timeout_s, mode=mode
             )
+            if mode == "per-case":
+                only_case = next(iter(selected))
+                durations[only_case] = [round(time.monotonic() - case_started, 3)]
             run = parse(text, exit_code=code, listed=selected, timed_out=timed_out)
             errors.extend(run.errors)
             for case, verdict in run.results.items():
@@ -592,12 +644,13 @@ def run_binary(
                         errors=errors,
                         retries=retries,
                         error_on_exc=(OSError, ValueError) if mode == "per-case" else (),
+                        durations=durations if mode == "per-case" else None,
                     )
             if errors:
                 break
     except (OSError, ValueError) as error:
         errors.append(str(error))
-    return Run(results, tuple(errors), frozenset(expected), retries)
+    return Run(results, tuple(errors), frozenset(expected), retries, durations)
 
 
 def host_identity() -> dict:
@@ -637,6 +690,7 @@ def report_data(
                 "listed": sorted(r.listed),
                 "not_run": sorted(r.not_run),
                 "first_attempts": {c: r.results[c].value for c in r.retries},
+                "durations": {c: list(ds) for c, ds in r.durations.items()},
             }
             for name, r in runs.items()
         },

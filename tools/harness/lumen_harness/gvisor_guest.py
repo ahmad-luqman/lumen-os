@@ -13,17 +13,20 @@ import os
 import re
 import secrets
 import sys
+import time
 from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Self, TextIO
 
 from . import gvisor
 from .gvisor import (
     _BINARY,
-    CASE_TIMEOUT_S,
+    GUEST_CASE_TIMEOUT_S,
     LISTING_TIMEOUT_S,
     Outcome,
     Run,
+    Shard,
     Xfail,
     _check_run_args,
     _needs_retry,
@@ -41,27 +44,34 @@ GUEST_RUNNER_PATH = "/gvisor-runner.sh"
 # gtest's RUN header and terminal verdict/footer intact).
 GUEST_OUTPUT_CAP_BYTES = 524288
 
-# Driven by GuestSession over serial:
+# Driven by GuestSession over serial. Each frame ends with
+# `GVISOR_END <token> <rc> <flag>`, where `<rc>` is the child's exit code and
+# `<flag>` is `0` (normal exit), `1` (watchdog timed out), or `2` (runner
+# setup/isolation failure, including `mktemp` failure or `pgid != pid`, which
+# makes the host raise `GuestRunnerError` rather than falling back):
 # - `set -m` runs BEFORE redirecting stderr so job-control failure is fatal.
 # - Each LIST or CASE runs in a fresh process group verified before `exec`:
 #   field 5 of `/proc/$$/stat` when present (Linux) and `kill -0 -"$$"` on all
-#   targets (Lumen, Linux, macOS). Failed isolation ends the frame with status
-#   code `2` so the host raises `GuestRunnerError` rather than falling back.
+#   targets (Lumen, Linux, macOS).
 # - `killtree` sends SIGKILL to the process group `-pgid` with no single-PID
-#   fallback, terminating both watchdogs and any forked descendants.
+#   fallback, terminating the case's group and its watchdog's group (note: a
+#   descendant that calls `setsid` creates a new session and escapes `-pgid`).
 # - Output is captured outside TEST_TMPDIR and capped at `GVISOR_OUTPUT_CAP`
-#   bytes (default 512 KiB) so one verbose case cannot exhaust the frame timeout.
-GUEST_RUNNER_SCRIPT = r"""#!/bin/sh
+#   bytes (default `GUEST_OUTPUT_CAP_BYTES`) so one verbose case cannot exhaust
+#   the frame timeout.
+GUEST_RUNNER_SCRIPT = (
+    r"""#!/bin/sh
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin
 unset GTEST_FILTER GTEST_ALSO_RUN_DISABLED_TESTS GTEST_REPEAT GTEST_SHUFFLE
 unset TEST_ON_GVISOR GVISOR_PLATFORM TEST_TMPDIR
 BIN_DIR="${GVISOR_BIN_DIR:-/gvisor}"
 TMP_ROOT="${GVISOR_TMP_ROOT:-/tmp}"
 ENV_BIN="${GVISOR_ENV:-env}"
-CAP="${GVISOR_OUTPUT_CAP:-524288}"
+CAP="${GVISOR_OUTPUT_CAP:-__GUEST_OUTPUT_CAP_BYTES__}"
 HALF=$((CAP / 2))
 set -m || exit 3
-exec 2>/dev/null
+exec 2>/dev/null""".replace("__GUEST_OUTPUT_CAP_BYTES__", str(GUEST_OUTPUT_CAP_BYTES))
+    + r"""
 
 killtree() {
     kill -KILL -"$1" 2>/dev/null || true
@@ -159,6 +169,7 @@ while IFS=' ' read -r cmd token bin timeout_s arg; do
     esac
 done
 """
+)
 
 GuestExecutor = Callable[[str, str, str, Path, float], tuple[str, int, bool]]
 
@@ -196,39 +207,38 @@ def parse_guest_frame(chunk: str, token: str, expected_cmd: str) -> tuple[str, l
     return clean[matches[0].end() :], logs
 
 
-_SHARD_SPEC = re.compile(r"^([1-9]\d*)/([1-9]\d*)$")
+@dataclass(frozen=True)
+class Selection:
+    """Resolved binaries, optional shard, and whether a local subset narrowed them."""
+
+    binaries: tuple[str, ...]
+    shard: Shard | None = None
+    is_subset: bool = False
+
+    @property
+    def junit_shard(self) -> str | None:
+        """Shard string to stamp into JUnit, or None for unsharded/subset runs."""
+        if self.shard is None or self.is_subset:
+            return None
+        return str(self.shard)
 
 
-def parse_shard(raw: str) -> tuple[int, int]:
-    """Parse `i/n` (1-based shard index and shard count, `1 <= i <= n`)."""
-    match = _SHARD_SPEC.fullmatch(raw.strip())
-    if not match:
-        raise ValueError(f"invalid LUMEN_GVISOR_SHARD {raw!r} (expected i/n with 1 <= i <= n)")
-    index, total = int(match.group(1)), int(match.group(2))
-    if index > total:
-        raise ValueError(f"invalid LUMEN_GVISOR_SHARD {raw!r} (shard index {index} > {total})")
-    return index, total
-
-
-def shard_binaries(all_binaries: Iterable[str], shard: tuple[int, int] | None) -> list[str]:
+def shard_binaries(all_binaries: Iterable[str], shard: Shard | None) -> list[str]:
     """Deterministically split unique binaries into `n` disjoint, complete shards.
 
     Uses sorted-name round-robin (`sorted(all_binaries)[i - 1 :: n]`), so every
     shard is independent of input order and their union covers `all_binaries`
-    without overlap. `shard=None` returns all binaries in their given order.
+    without overlap. `shard=None` returns all binaries sorted by name.
     """
     names = list(all_binaries)
     if not names or len(set(names)) != len(names):
         raise ValueError("binary list must be non-empty and unique")
-    if shard is None:
-        return names
-    index, total = shard
-    if index < 1 or total < 1 or index > total:
-        raise ValueError(f"invalid shard {shard!r} (expected 1 <= i <= n)")
-    if total > len(names):
-        raise ValueError(f"shard count {total} exceeds binary count {len(names)}")
     ordered = sorted(names)
-    return [name for pos, name in enumerate(ordered) if pos % total == index - 1]
+    if shard is None:
+        return ordered
+    if shard.total > len(ordered):
+        raise ValueError(f"shard count {shard.total} exceeds binary count {len(ordered)}")
+    return [name for pos, name in enumerate(ordered) if pos % shard.total == shard.index - 1]
 
 
 def select_binaries(all_binaries: list[str], env: Mapping[str, str] | None = None) -> list[str]:
@@ -257,18 +267,22 @@ def select_binaries(all_binaries: list[str], env: Mapping[str, str] | None = Non
     return selected
 
 
-def resolve_selection(
-    all_binaries: list[str], env: Mapping[str, str] | None = None
-) -> tuple[list[str], tuple[int, int] | None, bool]:
+def resolve_selection(all_binaries: list[str], env: Mapping[str, str] | None = None) -> Selection:
     """Apply optional `LUMEN_GVISOR_SHARD` (allowed in CI) and `LUMEN_GVISOR_BINARIES` (local only).
 
-    Returns `(selected_binaries, shard, is_subset)`. `is_subset` is True only
-    when `LUMEN_GVISOR_BINARIES` narrowed the run to fewer binaries than the
-    active shard (or full suite when unsharded).
+    `Selection.is_subset` is True only when `LUMEN_GVISOR_BINARIES` narrowed
+    the run to fewer binaries than the active shard (or full suite when
+    unsharded), and `Selection.junit_shard` returns `None` for any subset so a
+    subset run can never be stamped as a complete shard.
     """
     environ = os.environ if env is None else env
     raw_shard = environ.get("LUMEN_GVISOR_SHARD", "").strip()
-    shard = parse_shard(raw_shard) if raw_shard else None
+    shard: Shard | None = None
+    if raw_shard:
+        try:
+            shard = Shard.parse(raw_shard)
+        except ValueError as error:
+            raise ValueError(f"LUMEN_GVISOR_SHARD: {error}") from error
     shard_bins = shard_binaries(all_binaries, shard)
     raw_subset = environ.get("LUMEN_GVISOR_BINARIES", "").strip()
     if raw_subset and shard is not None and not environ.get("CI"):
@@ -277,12 +291,9 @@ def resolve_selection(
         for part in raw_subset.split(","):
             name = part.strip()
             if name in full_set and name not in shard_set:
-                raise ValueError(
-                    f"LUMEN_GVISOR_BINARIES: {name!r} is not in shard {shard[0]}/{shard[1]}"
-                )
+                raise ValueError(f"LUMEN_GVISOR_BINARIES: {name!r} is not in shard {shard}")
     selected = select_binaries(shard_bins, environ)
-    is_subset = set(selected) != set(shard_bins)
-    return selected, shard, is_subset
+    return Selection(tuple(selected), shard=shard, is_subset=set(selected) != set(shard_bins))
 
 
 class GuestSession:
@@ -404,7 +415,7 @@ def run_guest_binary(
     binary: str,
     *,
     logs: Path,
-    timeout_s: float = CASE_TIMEOUT_S,
+    timeout_s: float = GUEST_CASE_TIMEOUT_S,
     listing_timeout_s: float = LISTING_TIMEOUT_S,
     filters: dict[str, set[str]] | None = None,
     xfail: dict[str, Xfail] | None = None,
@@ -413,12 +424,13 @@ def run_guest_binary(
 
     Listing failures are never retried. Every timeout and every flaky failure
     is retried exactly once; the retry decides, while first attempts stay in
-    `Run.results` for the report. Per-case protocol errors are retained in
-    `Run.errors` (and fail `compare`) without hiding the rest of the binary's
-    cases. Transport, framing, or isolation errors (`GuestRunnerError`) abort
-    immediately, are returned in `Run.errors` (recording `Outcome.ERROR` in
-    `retries` if raised mid-retry), and leave the `GuestSession` marked broken
-    so the caller stops sending commands.
+    `Run.results` for the report and each attempt's elapsed time is kept in
+    `Run.durations`. Per-case protocol errors are retained in `Run.errors` (and
+    fail `compare`) without hiding the rest of the binary's cases. Transport,
+    framing, or isolation errors (`GuestRunnerError`) abort immediately, are
+    returned in `Run.errors` (recording `Outcome.ERROR` in `retries` if raised
+    mid-retry), and leave the `GuestSession` marked broken so the caller stops
+    sending commands.
     """
     _check_run_args(
         binary, timeout_s=timeout_s, listing_timeout_s=listing_timeout_s, filters=filters
@@ -427,6 +439,7 @@ def run_guest_binary(
     results: dict[str, Outcome] = {}
     errors: list[str] = []
     retries: dict[str, Outcome] = {}
+    durations: dict[str, list[float]] = {}
     expected: set[str] = set()
     try:
         expected = _read_listing(
@@ -437,9 +450,13 @@ def run_guest_binary(
             filters,
         )
         for attempt, case in enumerate(sorted(expected), 1):
-            text, code, timed_out = executor(
-                "CASE", binary, case, logs / f"{binary}.{attempt}.log", timeout_s
-            )
+            case_started = time.monotonic()
+            try:
+                text, code, timed_out = executor(
+                    "CASE", binary, case, logs / f"{binary}.{attempt}.log", timeout_s
+                )
+            finally:
+                durations[case] = [round(time.monotonic() - case_started, 3)]
             run = parse(text, exit_code=code, listed={case}, timed_out=timed_out)
             errors.extend(run.errors)
             for got_case, verdict in run.results.items():
@@ -457,10 +474,11 @@ def run_guest_binary(
                     errors=errors,
                     retries=retries,
                     error_on_exc=(GuestRunnerError,),
+                    durations=durations,
                 )
     except (GuestRunnerError, OSError, ValueError) as error:
         errors.append(str(error))
-    return Run(results, tuple(errors), frozenset(expected), retries)
+    return Run(results, tuple(errors), frozenset(expected), retries, durations)
 
 
 def format_progress_line(
@@ -470,7 +488,8 @@ def format_progress_line(
     *,
     index: int | None = None,
     total: int | None = None,
-    shard: tuple[int, int] | None = None,
+    shard: Shard | None = None,
+    slowest_limit: int = 3,
 ) -> str:
     """Format one single-line per-binary progress summary for live CI logs."""
     counts = {outcome: 0 for outcome in Outcome}
@@ -478,7 +497,7 @@ def format_progress_line(
         counts[outcome] += 1
     tag = ["gvisor"]
     if shard is not None:
-        tag.append(f"shard {shard[0]}/{shard[1]}")
+        tag.append(f"shard {shard}")
     if index is not None and total is not None:
         tag.append(f"{index}/{total}")
     parts = [
@@ -492,7 +511,14 @@ def format_progress_line(
         parts.append(f"{len(run.not_run)} not_run")
     if run.errors:
         parts.append(f"{len(run.errors)} runner_err")
-    return f"[{' '.join(tag)}] {binary}: {', '.join(parts)} ({elapsed_s:.1f}s)"
+    timing = f"{elapsed_s:.1f}s"
+    if run.durations and slowest_limit > 0:
+        slowest = sorted(
+            ((max(times), case) for case, times in run.durations.items()),
+            key=lambda item: (-item[0], item[1]),
+        )[:slowest_limit]
+        timing += "; slowest: " + ", ".join(f"{case} {sec:.1f}s" for sec, case in slowest)
+    return f"[{' '.join(tag)}] {binary}: {', '.join(parts)} ({timing})"
 
 
 def write_progress(
@@ -501,7 +527,13 @@ def write_progress(
     pytestconfig=None,
     stream: TextIO | None = None,
 ) -> None:
-    """Write a progress line to real stderr, bypassing pytest's fd/sys capture."""
+    """Write a progress line to real stderr, bypassing pytest's fd/sys capture.
+
+    Under pytest (including pytest-xdist workers), disables capture briefly via
+    `capturemanager.global_and_fixture_disabled()` so the line streams live to
+    the CI log. Outside pytest (when `pytestconfig` is None or has no capture
+    manager), falls back to `sys.__stderr__` (or `sys.stderr` if `None`).
+    """
     if stream is not None:
         print(line, file=stream, flush=True)
         return
@@ -537,6 +569,7 @@ def format_problems(problems: Iterable[str], report: Mapping, *, limit: int = 40
 
 
 __all__ = [
+    "GUEST_CASE_TIMEOUT_S",
     "GUEST_HOST_GRACE_S",
     "GUEST_OUTPUT_CAP_BYTES",
     "GUEST_RUNNER_PATH",
@@ -544,11 +577,12 @@ __all__ = [
     "GuestExecutor",
     "GuestRunnerError",
     "GuestSession",
+    "Selection",
+    "Shard",
     "format_problems",
     "format_progress_line",
     "gvisor",
     "parse_guest_frame",
-    "parse_shard",
     "resolve_selection",
     "run_guest_binary",
     "select_binaries",

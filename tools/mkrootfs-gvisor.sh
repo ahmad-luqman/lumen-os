@@ -12,7 +12,7 @@
 # Duplication: the e2fsprogs discovery, the mtime normalization, the mke2fs
 # flags, the signed-hash step, the inode normalization and the final e2fsck
 # below match tools/mkrootfs.sh and tools/mkrootfs-dev.sh. Sharing them via
-# tools/ext4-image.sh is a follow-up; a change to one belongs in all three.
+# tools/ext4-image.sh is a follow-up (#530); a change to one belongs in all three.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

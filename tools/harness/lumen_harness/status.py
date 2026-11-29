@@ -32,6 +32,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from . import BUILD_DIR, REPO_ROOT, rerun_dir, tap
+from .gvisor import Shard
 
 RESULTS = BUILD_DIR / "test-results"
 STATUS_MD = REPO_ROOT / "docs" / "STATUS.md"
@@ -49,7 +50,6 @@ _PR_SOURCES: dict[str, str] = {
     "cargo.json": "cargo",
 }
 PR_RESULT_FILES: tuple[str, ...] = tuple(_PR_SOURCES)
-_SHARD_SPEC = re.compile(r"^([1-9]\d*)/([1-9]\d*)$")
 
 ICON = {
     "pass": "passing",
@@ -122,16 +122,16 @@ def junit_results(path: Path, prefix: str) -> dict[str, bool]:
         seen: set[int] = set()
         invalid = False
         for spec, _ in entries:
-            match = _SHARD_SPEC.fullmatch(spec)
-            if not match:
+            try:
+                shard = Shard.parse(spec)
+            except ValueError:
                 invalid = True
                 break
-            idx, total = int(match.group(1)), int(match.group(2))
-            if idx > total or idx in seen:
+            if shard.index in seen:
                 invalid = True
                 break
-            totals.add(total)
-            seen.add(idx)
+            totals.add(shard.total)
+            seen.add(shard.index)
         if invalid or len(totals) != 1:
             out[tid] = False
         elif seen == set(range(1, next(iter(totals)) + 1)):
@@ -142,31 +142,35 @@ def junit_results(path: Path, prefix: str) -> dict[str, bool]:
 
 
 def merge_junit(output: Path, inputs: Sequence[Path]) -> int:
-    """Combine JUnit `<testsuite>` elements from existing `inputs` into `output`.
+    """Combine JUnit `<testsuite>` elements from `inputs` into `output`.
 
     Preserves each suite's commit property and each testcase's shard property
     so `report_is_current` and `junit_results` verify every shard. Missing
-    inputs are skipped (the resulting incomplete shard set then fails the
-    feature gate); malformed XML fails closed by writing `<testsuites/>`.
+    inputs are named on stderr and return non-zero (while still merging the
+    remaining inputs so `status --check` writes the summary); malformed XML
+    fails closed by writing `<testsuites/>` and returning non-zero.
     """
     root = ET.Element("testsuites")
-    ok = True
+    missing = False
+    corrupt = False
     for path in inputs:
         if not path.exists():
+            print(f"merge-junit: missing input {path}", file=sys.stderr)
+            missing = True
             continue
         try:
             tree = ET.parse(path)
         except ET.ParseError as error:
             print(f"merge-junit: {path}: {error}", file=sys.stderr)
-            ok = False
+            corrupt = True
             break
         for suite in tree.iter("testsuite"):
             root.append(suite)
-    if not ok:
+    if corrupt:
         root = ET.Element("testsuites")
     output.parent.mkdir(parents=True, exist_ok=True)
     ET.ElementTree(root).write(output, encoding="utf-8", xml_declaration=True)
-    return 0 if ok else 1
+    return 0 if not (missing or corrupt) else 1
 
 
 def collect_results(tier: str, *, freshness: dict[str, bool] | None = None) -> dict[str, bool]:

@@ -284,7 +284,7 @@ tier = "heavy"
 tests = ["scenario:test_conformance::test_gvisor_socket_suite"]
 
 [[feature]]
-name = "gVisor guest per-case runner, rootfs-gvisor deterministic image, local subset CI guard and checked-in gvisor-xfail.txt (#490, D4)"
+name = "gVisor guest per-case runner (sharding, live progress lines, per-case durations), rootfs-gvisor deterministic image, local subset CI guard and checked-in gvisor-xfail.txt (#490, D4)"
 milestone = "M9"
 tests = [
     "harness:test_gvisor::test_checked_in_xfail_list_is_well_formed_and_matches_native_baseline",
