@@ -74,7 +74,7 @@ _BEGIN = re.compile(r"^\[==========\] Running (\d+) tests? from \d+ test suites?
 _DONE = re.compile(r"^\[==========\] (\d+) tests? from \d+ test suites? ran\. \(\d+ ms total\)$")
 _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 _XFAIL = re.compile(
-    rf"^({_ID.pattern})(?: (fail|skip|timeout|flaky))?\s+#\s*([^#\s][^#]*?)\s+#([1-9]\d*)$"
+    rf"^({_ID.pattern})(?: (fail|skip|timeout|flaky))?\s+#\s*([^#\s].*?)\s+#([1-9]\d*)$"
 )
 _SHARD_SPEC = re.compile(r"^([1-9]\d*)/([1-9]\d*)$")
 

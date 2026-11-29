@@ -100,6 +100,9 @@ def test_musl_libc_test_core(boot, tmp_path, artifacts):
 
 _GVISOR_ALLOWED_WARN = re.compile(
     r"WARN  user: pid \d+: killed by signal \d+: trap \d+ error=0x[0-9a-f]+ rip=0x[0-9a-f]+ cr2=0x[0-9a-f]+$"
+    # Listener pool exhaustion under socket_stress/backlog cases (logged once
+    # per episode by kernel/src/net/stack.rs; tracked by #545).
+    r"|WARN  net: listener SockId \{ idx: \d+, generation: \d+ \}: pool refill failed: NoBufs \(once per episode\)$"
 )
 
 

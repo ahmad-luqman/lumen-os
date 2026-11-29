@@ -2,6 +2,7 @@
 
 import fcntl
 import hashlib
+import importlib.util
 import json
 import os
 import pty
@@ -126,6 +127,7 @@ def test_broken_runs_never_become_expected_failures(text, code, error):
         "eventfd_test:E.A",
         "eventfd_test:E.A # reason",
         "eventfd_test:E.A # #454",
+        "eventfd_test:E.A # #537 #540",
         "eventfd_test:E.A # reason #0",
         "eventfd_test:E.A # reason #x",
         "eventfd_test:E.* # reason #454",
@@ -137,9 +139,16 @@ def test_xfail_entries_need_a_reason_and_issue(entry, tmp_path):
     with pytest.raises(ValueError, match="line"):
         gvisor.parse_xfail(entry)
     path = tmp_path / "xfail.txt"
-    path.write_text("# comment\n\nsocket_test:All/Suite.Case/0 # unsupported option #454\n")
+    path.write_text(
+        "# comment\n\n"
+        "socket_test:All/Suite.Case/0 # unsupported option #454\n"
+        "socket_test:All/Suite.Case/1 flaky # blocked before #537; tighten later #540\n"
+    )
     assert gvisor.load_xfail(path) == {
-        "socket_test:All/Suite.Case/0": gvisor.Xfail("unsupported option", 454)
+        "socket_test:All/Suite.Case/0": gvisor.Xfail("unsupported option", 454),
+        "socket_test:All/Suite.Case/1": gvisor.Xfail(
+            "blocked before #537; tighten later", 540, "flaky"
+        ),
     }
 
 
@@ -2213,3 +2222,41 @@ def test_progress_line_formats_counts_and_bypasses_pytest_capture(tmp_path):
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert line in proc.stderr.splitlines()
+
+
+def test_unexpected_gvisor_logs_allows_listener_nobufs_only():
+    spec = importlib.util.spec_from_file_location(
+        "test_conformance_under_test", REPO_ROOT / "tests/scenarios/test_conformance.py"
+    )
+    assert spec is not None and spec.loader is not None
+    conformance = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(conformance)
+
+    nobufs = (
+        "[    4.200000] WARN  net: listener SockId { idx: 7, generation: 12 }: "
+        "pool refill failed: NoBufs (once per episode)"
+    )
+    user_trap = (
+        "[    4.300000] WARN  user: pid 42: killed by signal 11: "
+        "trap 14 error=0x4 rip=0x401000 cr2=0x0"
+    )
+    nomem = (
+        "[    4.400000] WARN  net: listener SockId { idx: 7, generation: 12 }: "
+        "pool refill failed: NoMem (once per episode)"
+    )
+    truncated = (
+        "[    4.500000] WARN  net: listener SockId { idx: 7, generation: 12 }: "
+        "pool refill failed: NoBufs"
+    )
+    error_level = (
+        "[    4.600000] ERROR net: listener SockId { idx: 7, generation: 12 }: "
+        "pool refill failed: NoBufs (once per episode)"
+    )
+    info = "[    4.100000] INFO  net: loopback ready"
+
+    assert conformance._unexpected_gvisor_logs([info, nobufs, user_trap], "kvm") == []
+    assert conformance._unexpected_gvisor_logs([nobufs, nomem, truncated, error_level], "kvm") == [
+        nomem,
+        truncated,
+        error_level,
+    ]
