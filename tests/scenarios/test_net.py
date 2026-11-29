@@ -338,14 +338,13 @@ TCP_LOOPBACK_CHECKS = (
 TCP_ECHO_RECORD = re.compile(r"service=echo connection=\d+ echo bytes=1048576 status=EOF")
 
 
-def _m9_net(m, args, checks, timeout=240, *, pad_len=None, program=M9_NET, label=""):
+def _m9_net(m, args, checks, timeout=240, *, pad=False, program=M9_NET, label=""):
     """Run `<program> <args>`; each named check must print `ok`, and it exits 0.
     Returns the serial output captured up to the next prompt."""
     start = len(m.output)
     cmd = f"linux {program} {args}"
-    if pad_len is not None:
-        assert len(cmd) <= pad_len, cmd
-        cmd = cmd.ljust(pad_len)
+    if pad:
+        cmd = _pad_cmd(cmd)
     m.send_line(cmd)
     for check in checks:
         found = m.expect(
@@ -429,16 +428,19 @@ def _pad_cmd(cmd: str) -> str:
     return cmd.ljust(STRESS_CMD_LEN)
 
 
-def _net_idle_diffs(out: str, mem_limit: int) -> list[str]:
-    """Return every `net` summary field that differs from idle, or `[]` when idle."""
+def _net_idle_diffs(out: str, mem_limit: int, round_num: int) -> list[str]:
+    """Return every `net` summary field that differs from idle, or `[]` when
+    idle. Any non-zero refill failure fails immediately instead of waiting out
+    the poll timeout."""
     found = NET_SUMMARY_RE.search(out)
     if not found:
         return ["missing `net: open sockets ...` summary line"]
+    refill = int(found["refill"])
+    assert refill == 0, f"round {round_num}: net refill failures={refill} (expected 0):\n{out}"
     diffs = []
     for key, label, want in (
         ("open", "open sockets", 0),
         ("slots", "transport slots", 0),
-        ("refill", "refill failures", 0),
         ("used", "socket memory used", 0),
         ("limit", "socket memory limit", mem_limit),
     ):
@@ -448,14 +450,15 @@ def _net_idle_diffs(out: str, mem_limit: int) -> list[str]:
     return diffs
 
 
-def _memory_snapshot(m, round_num: int) -> tuple[int, int, int]:
-    """Read exact `(free_frames, heap_mapped, heap_used)` from `mem` and `heap`."""
+def _memory_snapshot(m, round_num: int) -> tuple[int, int, int, int]:
+    """Read exact `(free_frames, heap_mapped, heap_pt_frames, heap_used)` from
+    `mem` and `heap`."""
     mem_out = run(m, _pad_cmd("mem"), timeout=30)
     frames = FREE_FRAMES_RE.search(mem_out)
     assert frames, f"round {round_num}: missing frames line in `mem`:\n{mem_out}"
     heap_out = run(m, _pad_cmd("heap"), timeout=30)
     heap = heap_line(heap_out)
-    return int(frames[1]), int(heap["mapped"]), int(heap["used"])
+    return int(frames[1]), int(heap["mapped"]), int(heap["pt_frames"]), int(heap["used"])
 
 
 def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
@@ -463,9 +466,9 @@ def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
     over IPv4 (backlog 7) and IPv6 (backlog 16) loopback, and 4 processes each
     watching 1000 descriptors (pipes and eventfds) in one epoll set across all
     4 CPUs. Two rounds run under the leak rule: after each round `net` returns
-    to idle socket memory, and `free_frames + heap_mapped / 4096` and heap
-    in-use bytes after round 2 equal those after round 1. Loopback throughput
-    is printed and never asserted."""
+    to idle socket memory, and `free_frames + heap_mapped / 4096 +
+    heap_pt_frames` and heap in-use bytes after round 2 equal those after
+    round 1. Loopback throughput is printed and never asserted."""
     require_user_network()
     with NetFixture(artifacts=artifacts) as net:
         disk = net.prepare_image(tmp_path)
@@ -492,9 +495,9 @@ def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
         # every equal-length command in round 1 and round 2 keeps history's
         # heap footprint constant.
         for i in range(STRESS_HISTORY_SLOTS):
-            run(m, f"# {i:062d}", timeout=10)
+            run(m, _pad_cmd(f"# {i}"), timeout=10)
 
-        snapshots: list[tuple[int, int, int]] = []
+        snapshots: list[tuple[int, int, int, int]] = []
         throughputs: list[str] = []
 
         for round_num in (1, 2):
@@ -504,7 +507,7 @@ def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
                 f"stress {round_num}",
                 STRESS_NET_CHECKS,
                 timeout=300,
-                pad_len=STRESS_CMD_LEN,
+                pad=True,
                 label=label,
             )
             assert "stress: cpus=4\n" in net_out, f"{label}expected 4 CPUs:\n{net_out}"
@@ -517,7 +520,7 @@ def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
                 f"epoll-stress {round_num}",
                 ("epoll_1000_fds_4_procs",),
                 timeout=300,
-                pad_len=STRESS_CMD_LEN,
+                pad=True,
                 program=M9_IO,
                 label=label,
             )
@@ -525,51 +528,48 @@ def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
                 f"{label}missing epoll-stress header:\n{io_out}"
             )
 
-            def net_idle(out: str, r: int = round_num) -> bool:
-                found = NET_SUMMARY_RE.search(out)
-                if found:
-                    refill = int(found["refill"])
-                    assert refill == 0, (
-                        f"round {r}: net refill failures={refill} (expected 0):\n{out}"
-                    )
-                return not _net_idle_diffs(out, mem_limit)
-
             net_state, idle = poll(
                 m,
                 lambda: run(m, _pad_cmd("net"), timeout=30),
-                net_idle,
+                lambda out, r=round_num: not _net_idle_diffs(out, mem_limit, r),
                 timeout=60,
             )
             assert idle, (
                 f"round {round_num}: net did not return to idle "
-                f"({', '.join(_net_idle_diffs(net_state, mem_limit))}):\n{net_state}"
+                f"({', '.join(_net_idle_diffs(net_state, mem_limit, round_num))}):\n{net_state}"
             )
             snapshots.append(_memory_snapshot(m, round_num))
 
-        (frames_r1, mapped_r1, used_r1), (frames_r2, mapped_r2, used_r2) = snapshots
+        (frames_r1, mapped_r1, pt_r1, used_r1), (frames_r2, mapped_r2, pt_r2, used_r2) = snapshots
         assert mapped_r1 % 4096 == 0 and mapped_r2 % 4096 == 0, snapshots
-        total_r1 = frames_r1 + mapped_r1 // 4096
-        total_r2 = frames_r2 + mapped_r2 // 4096
+        total_r1 = frames_r1 + mapped_r1 // 4096 + pt_r1
+        total_r2 = frames_r2 + mapped_r2 // 4096 + pt_r2
         print(
-            f"\nC8 stress: round1(frames={frames_r1}, heap_mapped={mapped_r1}, heap_used={used_r1}, "
-            f"frames+heap={total_r1}) "
-            f"round2(frames={frames_r2}, heap_mapped={mapped_r2}, heap_used={used_r2}, "
-            f"frames+heap={total_r2}) "
+            f"\nC8 stress: round1(frames={frames_r1}, heap_mapped={mapped_r1}, heap_pt={pt_r1}, "
+            f"heap_used={used_r1}, frames+heap={total_r1}) "
+            f"round2(frames={frames_r2}, heap_mapped={mapped_r2}, heap_pt={pt_r2}, "
+            f"heap_used={used_r2}, frames+heap={total_r2}) "
             f"throughputs={throughputs}"
         )
         detail = (
-            f"round 1: free_frames={frames_r1}, heap_mapped={mapped_r1}, heap_used={used_r1}, "
-            f"frames+heap={total_r1}; "
-            f"round 2: free_frames={frames_r2}, heap_mapped={mapped_r2}, heap_used={used_r2}, "
-            f"frames+heap={total_r2}"
+            f"round 1: free_frames={frames_r1}, heap_mapped={mapped_r1}, heap_pt={pt_r1}, "
+            f"heap_used={used_r1}, frames+heap={total_r1}; "
+            f"round 2: free_frames={frames_r2}, heap_mapped={mapped_r2}, heap_pt={pt_r2}, "
+            f"heap_used={used_r2}, frames+heap={total_r2}"
         )
         if total_r2 != total_r1:
-            why = "frames leaked (heap grew too)" if mapped_r2 > mapped_r1 else "frames leaked"
-            raise AssertionError(f"{why} between round 1 and round 2 ({detail})")
-        if used_r2 != used_r1:
-            why = "heap grew" if mapped_r2 > mapped_r1 else "heap leaked (mapped unchanged)"
+            delta = total_r2 - total_r1
+            direction = "lost" if delta < 0 else "gained"
             raise AssertionError(
-                f"heap in-use bytes differed ({why}) between round 1 and round 2 ({detail})"
+                f"frames+heap total differs ({direction} {abs(delta)} frames outside the heap) "
+                f"between round 1 and round 2 ({detail})"
+            )
+        if used_r2 != used_r1:
+            used_delta = used_r2 - used_r1
+            mapped_delta = mapped_r2 - mapped_r1
+            raise AssertionError(
+                f"heap in-use differs by {used_delta:+d} bytes between round 1 and round 2 "
+                f"(heap_mapped delta {mapped_delta:+d} bytes; {detail})"
             )
         assert CRASH_BEGIN not in m.output
         assert unexpected_warnings(m.output) == [], m.output

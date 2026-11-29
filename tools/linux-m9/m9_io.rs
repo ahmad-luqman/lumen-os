@@ -1039,12 +1039,11 @@ fn check_mixed_socket_eventfd_and_timerfd() -> R {
     let (server, _) = listener.accept4(SOCK_CLOEXEC)?;
 
     // eventfd and timerfd.
-    let efd =
-        OwnedFd::from_raw(ok("mixed eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))? as i32);
-    let tfd = OwnedFd::from_raw(ok(
+    let efd = OwnedFd::new("mixed eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))?;
+    let tfd = OwnedFd::new(
         "mixed timerfd_create",
         sys(SYS_TIMERFD_CREATE, [CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC, 0, 0, 0, 0]),
-    )? as i32);
+    )?;
 
     const TAG_SOCK: u64 = 0x10;
     const TAG_EFD: u64 = 0x20;
@@ -1073,19 +1072,11 @@ fn check_mixed_socket_eventfd_and_timerfd() -> R {
     // `Children` SIGKILLs the sender child on any early `?` so it can never
     // remain alive reading the next shell command from stdin.
     let me = ok("getpid", sys(SYS_GETPID, [0; 6]))?;
-    let mut children = Children::new("mixed_socket_eventfd_and_timerfd", 0);
-    let child = ok("fork mixed socket sender", sys(SYS_FORK, [0; 6]))?;
-    if child == 0 {
-        children.disarm();
-        child_exit(
-            "mixed_socket_sender",
-            (|| -> R {
-                read_n(0, &mut [0u8; 2])?;
-                send_all(&client, b"mixed-tcp")
-            })(),
-        );
-    }
-    children.push(child);
+    let mut children = Children::new("mixed_socket_eventfd_and_timerfd", None);
+    children.spawn("mixed_socket_sender", None, || {
+        read_n(0, &mut [0u8; 2])?;
+        send_all(&client, b"mixed-tcp")
+    })?;
     say!("epoll-wake: pid={me} mixed-ready");
     eq("mixed blocked epoll_wait wakes on tcp", ep_wait(ep.fd(), &mut out, -1), 1)?;
     eq("mixed tcp data tag", { out[0].data } as i64, TAG_SOCK as i64)?;
@@ -1216,6 +1207,14 @@ struct EpollStressShared {
     abort: AtomicU32,
 }
 
+fn fd_at(idx: usize, pipe_r: &[Option<OwnedFd>], efds: &[Option<OwnedFd>]) -> i32 {
+    if idx < STRESS_PIPES {
+        pipe_r[idx].as_ref().unwrap().fd()
+    } else {
+        efds[idx - STRESS_PIPES].as_ref().unwrap().fd()
+    }
+}
+
 fn epoll_stress_worker(
     proc_idx: usize,
     cpu: u32,
@@ -1246,8 +1245,9 @@ fn epoll_stress_worker(
         0,
     )?;
     for (j, slot) in efds.iter_mut().enumerate().skip(1) {
-        let fd = ok("stress eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))? as i32;
-        *slot = Some(OwnedFd::from_raw(fd));
+        let efd = OwnedFd::new("stress eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))?;
+        let fd = efd.fd();
+        *slot = Some(efd);
         let idx = STRESS_PIPES + j;
         let events = if idx % 2 == 0 { EPOLLIN } else { EPOLLIN | EPOLLET };
         eq("stress add efd", ep_ctl(ep.fd(), EPOLL_CTL_ADD, fd, Some(&EpollEvent { events, data: idx as u64 })), 0)?;
@@ -1280,13 +1280,14 @@ fn epoll_stress_worker(
             ensure("stress wave1 idx in range", idx < STRESS_FDS, idx as i64)?;
             ensure("stress wave1 no duplicate", !seen[idx], idx as i64)?;
             seen[idx] = true;
+            let fd = fd_at(idx, &pipe_r, &efds);
             if idx < STRESS_PIPES {
                 let mut b = [0u8; 1];
-                read_n(pipe_r[idx].as_ref().unwrap().fd(), &mut b)?;
+                read_n(fd, &mut b)?;
                 eq("stress wave1 pipe byte", i64::from(b[0]), i64::from(((proc_idx << 4) ^ idx) as u8))?;
             } else {
                 let j = idx - STRESS_PIPES;
-                let v = read_u64("stress wave1 read efd", efds[j].as_ref().unwrap().fd())?;
+                let v = read_u64("stress wave1 read efd", fd)?;
                 eq("stress wave1 efd val", v as i64, (1 + (j & 7)) as i64)?;
             }
             got += 1;
@@ -1297,17 +1298,13 @@ fn epoll_stress_worker(
     // Wave 2: MOD every 4th descriptor (250 total: alternating ET and ONESHOT), fire and collect.
     let mut wave2_count = 0usize;
     for idx in (0..STRESS_FDS).step_by(4) {
-        let fd = if idx < STRESS_PIPES {
-            pipe_r[idx].as_ref().unwrap().fd()
-        } else {
-            efds[idx - STRESS_PIPES].as_ref().unwrap().fd()
-        };
+        let fd = fd_at(idx, &pipe_r, &efds);
         let events = if (idx / 4) % 2 == 0 { EPOLLIN | EPOLLET } else { EPOLLIN | EPOLLONESHOT };
         eq("stress wave2 mod", ep_ctl(ep.fd(), EPOLL_CTL_MOD, fd, Some(&EpollEvent { events, data: idx as u64 })), 0)?;
         if idx < STRESS_PIPES {
             write_all(pipe_w[idx].as_ref().unwrap().fd(), &[0xA5])?;
         } else {
-            write_u64("stress wave2 write efd", efds[idx - STRESS_PIPES].as_ref().unwrap().fd(), 3)?;
+            write_u64("stress wave2 write efd", fd, 3)?;
         }
         wave2_count += 1;
     }
@@ -1322,12 +1319,13 @@ fn epoll_stress_worker(
             ensure("stress wave2 strided idx", idx < STRESS_FDS && idx % 4 == 0, idx as i64)?;
             ensure("stress wave2 no duplicate", !seen[idx], idx as i64)?;
             seen[idx] = true;
+            let fd = fd_at(idx, &pipe_r, &efds);
             if idx < STRESS_PIPES {
                 let mut b = [0u8; 1];
-                read_n(pipe_r[idx].as_ref().unwrap().fd(), &mut b)?;
+                read_n(fd, &mut b)?;
                 eq("stress wave2 pipe byte", i64::from(b[0]), 0xA5)?;
             } else {
-                let v = read_u64("stress wave2 read efd", efds[idx - STRESS_PIPES].as_ref().unwrap().fd())?;
+                let v = read_u64("stress wave2 read efd", fd)?;
                 eq("stress wave2 efd val", v as i64, 3)?;
             }
             got2 += 1;
@@ -1393,23 +1391,18 @@ fn epoll_stress_worker(
         efd.close()?;
     }
 
-    for i in STRESS_PIPES / 2..STRESS_PIPES {
-        let rfd = pipe_r[i].as_ref().unwrap().fd();
+    for idx in (STRESS_PIPES / 2..STRESS_PIPES).chain(STRESS_PIPES + STRESS_EFDS / 2..STRESS_FDS) {
+        let fd = fd_at(idx, &pipe_r, &efds);
         eq(
-            "stress wave3 arm pipe LT",
-            ep_ctl(ep.fd(), EPOLL_CTL_MOD, rfd, Some(&EpollEvent { events: EPOLLIN, data: i as u64 })),
+            "stress wave3 arm LT",
+            ep_ctl(ep.fd(), EPOLL_CTL_MOD, fd, Some(&EpollEvent { events: EPOLLIN, data: idx as u64 })),
             0,
         )?;
-        write_all(pipe_w[i].as_ref().unwrap().fd(), &[0xCC])?;
-    }
-    for j in STRESS_EFDS / 2..STRESS_EFDS {
-        let efd = efds[j].as_ref().unwrap().fd();
-        eq(
-            "stress wave3 arm efd LT",
-            ep_ctl(ep.fd(), EPOLL_CTL_MOD, efd, Some(&EpollEvent { events: EPOLLIN, data: (STRESS_PIPES + j) as u64 })),
-            0,
-        )?;
-        write_u64("stress wave3 unread efd", efd, 1)?;
+        if idx < STRESS_PIPES {
+            write_all(pipe_w[idx].as_ref().unwrap().fd(), &[0xCC])?;
+        } else {
+            write_u64("stress wave3 unread efd", fd, 1)?;
+        }
     }
     eq("stress wave3 unread ready before close", ep_wait(ep.fd(), &mut out, 0), out.len() as i64)?;
 
@@ -1423,8 +1416,7 @@ fn epoll_stress_worker(
 
     // Positive control: closing `pipe_r[8]` while registered must drop its read
     // end so a write to `pipe_w[8]` returns `-EPIPE` (fails if epoll pins it).
-    let ign = [SIG_IGN, 0, 0, 0];
-    eq("ignore SIGPIPE", sys(SYS_RT_SIGACTION, [SIGPIPE, ign.as_ptr() as u64, 0, 8, 0, 0]), 0)?;
+    ignore_sig(SIGPIPE)?;
     let byte = 0xCCu8;
     let wret =
         sys(SYS_WRITE, [pipe_w[STRESS_PIPES / 2].as_ref().unwrap().fd() as u64, &byte as *const u8 as u64, 1, 0, 0, 0]);
@@ -1440,7 +1432,7 @@ fn epoll_stress_worker(
 
 /// C8 (#485): 4 processes across all CPUs, each with one epoll set over 1000
 /// descriptors (16 pipes + 984 eventfds).
-fn check_epoll_1000_fds_4_procs(round: u32) -> R {
+fn check_epoll_1000_fds_4_procs(round: Option<u32>) -> R {
     let cpus = online_cpus()?;
     say!("epoll-stress: cpus={} procs={STRESS_PROCS} fds={STRESS_FDS}", cpus.count());
 
@@ -1450,26 +1442,27 @@ fn check_epoll_1000_fds_4_procs(round: u32) -> R {
 
     let mut ring_efds: [Option<OwnedFd>; STRESS_PROCS] = Default::default();
     for slot in &mut ring_efds {
-        let fd = ok("ring eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))? as i32;
-        *slot = Some(OwnedFd::from_raw(fd));
+        *slot = Some(OwnedFd::new("ring eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))?);
     }
 
     let mut children = Children::new("epoll_1000_fds_4_procs", round);
     for p in 0..STRESS_PROCS {
         let cpu = cpus.nth(p as u32);
-        let pid = ok("fork epoll stress worker", sys(SYS_FORK, [0; 6]))?;
-        if pid == 0 {
-            children.disarm();
-            let my_efd = ring_efds[p].take().unwrap();
-            let next_efd = ring_efds[(p + 1) % STRESS_PROCS].take().unwrap();
-            drop(ring_efds);
+        let next = (p + 1) % STRESS_PROCS;
+        children.spawn("epoll_stress_worker", Some(p), || {
+            for (i, slot) in ring_efds.iter().enumerate() {
+                if i != p && i != next {
+                    let _ = close(slot.as_ref().unwrap().fd());
+                }
+            }
+            let my_efd = OwnedFd::from_raw(ring_efds[p].as_ref().unwrap().fd());
+            let next_efd = OwnedFd::from_raw(ring_efds[next].as_ref().unwrap().fd());
             let res = epoll_stress_worker(p, cpu, my_efd, next_efd, shared);
             if res.is_err() {
                 shared.abort.store(1, Ordering::SeqCst);
             }
-            child_exit("epoll_stress_worker", res);
-        }
-        children.push(pid);
+            res
+        })?;
     }
     drop(ring_efds);
 
@@ -1506,9 +1499,9 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             ("mixed_socket_eventfd_and_timerfd", &check_mixed_socket_eventfd_and_timerfd),
         ]),
         b"epoll-pwait-blocked" => run_checks(&[("epoll_pwait_blocked_signal", &run_pwait_blocked)]),
-        b"epoll-stress" if n == 2 => run_checks(&[("epoll_1000_fds_4_procs", &|| check_epoll_1000_fds_4_procs(0))]),
+        b"epoll-stress" if n == 2 => run_checks(&[("epoll_1000_fds_4_procs", &|| check_epoll_1000_fds_4_procs(None))]),
         b"epoll-stress" if n == 3 => match parse_u64(args[2]) {
-            Some(r) => run_checks(&[("epoll_1000_fds_4_procs", &|| check_epoll_1000_fds_4_procs(r as u32))]),
+            Some(r) => run_checks(&[("epoll_1000_fds_4_procs", &|| check_epoll_1000_fds_4_procs(Some(r as u32)))]),
             None => {
                 say!("{USAGE}");
                 common::USAGE_EXIT

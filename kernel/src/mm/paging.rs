@@ -30,7 +30,7 @@
 //! The crash reporter calls [`write_walk`] for a page fault; it takes no lock.
 
 use core::fmt::{self, Write};
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use limine::memory_map::{Entry, EntryType};
 use log::{debug, info};
@@ -264,6 +264,35 @@ impl TableMemoryMut for Hhdm {
 
     fn alloc_table(&mut self) -> Option<PhysFrame> {
         frame::alloc_zeroed()
+    }
+}
+
+/// Page-table frames allocated by [`map`] inside the kernel heap window
+/// (`[HEAP_BASE, HEAP_LIMIT)`). Monotonic: kernel page tables are never freed.
+static HEAP_PT_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+/// Number of page-table frames allocated for the kernel heap window.
+pub fn heap_pt_frames() -> usize {
+    HEAP_PT_FRAMES.load(Ordering::Relaxed)
+}
+
+struct CountingHhdm(&'static AtomicUsize);
+
+impl TableMemory for CountingHhdm {
+    fn read(&self, table: PhysFrame, index: usize) -> Option<u64> {
+        Hhdm.read(table, index)
+    }
+}
+
+impl TableMemoryMut for CountingHhdm {
+    fn write(&mut self, table: PhysFrame, index: usize, value: u64) {
+        Hhdm.write(table, index, value);
+    }
+
+    fn alloc_table(&mut self) -> Option<PhysFrame> {
+        let frame = frame::alloc_zeroed()?;
+        self.0.fetch_add(1, Ordering::Relaxed);
+        Some(frame)
     }
 }
 
@@ -849,7 +878,12 @@ pub fn map(window: &mut Window, virt: VirtAddr, frame: OwnedFrame, attrs: Attrs)
         if !frame::is_allocated(raw) {
             return Err(VmError::NotAllocated(raw));
         }
-        pt::map(&mut Hhdm, s.root, virt, raw, PageSize::Size4K, attrs).map_err(VmError::Map)
+        if (HEAP_BASE..HEAP_LIMIT).contains(&virt.as_u64()) {
+            pt::map(&mut CountingHhdm(&HEAP_PT_FRAMES), s.root, virt, raw, PageSize::Size4K, attrs)
+                .map_err(VmError::Map)
+        } else {
+            pt::map(&mut Hhdm, s.root, virt, raw, PageSize::Size4K, attrs).map_err(VmError::Map)
+        }
     });
     // The frame stays out of the closure, so a refusal can give it back.
     match mapped {

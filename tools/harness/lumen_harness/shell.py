@@ -198,7 +198,8 @@ def wait_for_output(m: Machine, start: int, pattern: str, timeout: float = 10) -
 # "in N blocks" part.
 HEAP_LINE = re.compile(
     r"^heap: (?P<mapped>\d+) bytes mapped at (?P<base>0x[0-9a-f]+), (?P<used>\d+) used in "
-    r"(?P<live>\d+) allocations, (?P<free>\d+) free in (?P<blocks>\d+) blocks \(largest (?P<largest>\d+)\)"
+    r"(?P<live>\d+) allocations, (?P<free>\d+) free in (?P<blocks>\d+) blocks "
+    r"\(largest (?P<largest>\d+)\), (?P<pt_frames>\d+) pt frames"
     r"(?:; last growth failed for (?P<fail_size>\d+) bytes \(align (?P<fail_align>\d+)\): (?P<error>.+))?$",
     re.MULTILINE,
 )
@@ -220,8 +221,8 @@ SCREEN_SHELL_ROW = re.compile(r"^  (?P<name>shell-vt\d) +\d+ +\d+ +(?P<state>\w+
 
 
 def settle_screen_shells(m: Machine, *, attempts: int = 10, timeout: float = 30) -> None:
-    """Wait until every screen shell is blocked for a key (`top 1` shows each
-    `blocked`), so none allocates on the heap during subsequent measurements."""
+    """Wait until every screen shell is blocked for a key, not mid-allocation
+    (`top 1` shows each `blocked`)."""
     seen = []
     for _ in range(attempts):
         out = run(m, "top 1", timeout=timeout)

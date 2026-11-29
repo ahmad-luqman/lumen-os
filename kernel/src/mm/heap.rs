@@ -306,6 +306,7 @@ pub fn last_error() -> Option<GrowError> {
 #[derive(Clone, Copy)]
 struct Snapshot {
     stats: Stats,
+    pt_frames: usize,
     /// The free-list walk, stopped after `max_blocks` blocks.
     list: Result<FreeList, CheckError>,
     max_blocks: usize,
@@ -315,12 +316,18 @@ struct Snapshot {
 impl Snapshot {
     fn of(state: &State, max_blocks: usize) -> Snapshot {
         let list = state.heap.check_bounded(max_blocks);
-        Snapshot { stats: state.heap.stats(), list, max_blocks, last_failure: state.last_failure }
+        Snapshot {
+            stats: state.heap.stats(),
+            pt_frames: paging::heap_pt_frames(),
+            list,
+            max_blocks,
+            last_failure: state.last_failure,
+        }
     }
 
     /// One line for humans (the shell's `heap`, crash reports; parsed by
-    /// `HEAP_LINE` in tests/scenarios/test_mm.py): sizes, the free list and
-    /// the last failed growth.
+    /// `HEAP_LINE` in lumen_harness.shell): sizes, the free list, page-table
+    /// frames, and the last failed growth.
     fn write(&self, w: &mut dyn Write, label: &str) -> fmt::Result {
         let s = self.stats;
         write!(
@@ -338,6 +345,7 @@ impl Snapshot {
             Err(e) if e.is_accounting() => write!(w, " (counters inconsistent: {e})")?,
             Err(e) => write!(w, " (free list broken: {e})")?,
         }
+        write!(w, ", {} pt frames", self.pt_frames)?;
         if let Some(GrowFailure { error, layout }) = self.last_failure {
             write!(w, "; last growth failed for {} bytes (align {}): {error}", layout.size(), layout.align())?;
         }
@@ -537,6 +545,7 @@ crate::ktest!(
         // SAFETY: nothing uses the heap while this runs.
         kassert_eq!(unsafe { write_crash_stats(&mut buf) }, Ok(()));
         kassert!(buf.as_str().starts_with("heap: ") && buf.as_str().contains(" bytes mapped at "));
+        kassert!(buf.as_str().contains(" pt frames"));
         Ok(())
     }
 );
