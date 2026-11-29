@@ -1381,12 +1381,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `check_smoltcp_symbols`/`check_smoltcp_ir`, #459; `emit_kernel_ir` also
   rejects `SMOLTCP_*` environment overrides without Make), `status.py`
   (#486: validated PR/heavy feature tiers, separate scenario evidence, stateless gates;
-  `tests/conftest.py` stamps JUnit commits (tracked changes append `-dirty`);
+  `tests/conftest.py` stamps JUnit commits (tracked changes append `-dirty`) and
+  orders `SLOW_SCENARIOS` first via `order_slow_first` / `pytest_collection_modifyitems`,
+  interleaved with fast scenarios for xdist's `--maxschedchunk=1` initial batches (#533);
   heavy evidence and PR scenario writes must match clean HEAD,
   and status writes include failed/missing rows even without KVM;
-  `__main__.py` owns `status --tier pr|heavy|all`; `make test-heavy` and
+  `__main__.py` owns `status --tier pr|heavy|all`; `.github/workflows/ci.yml`
+  runs `host` (fmt-check, lint, test-host, mirror check; no KVM) in parallel
+  with `build, audit, test` (build, audit, KVM scenarios, TCG re-run) and
+  merges both result artifacts in `status` (`make status-check`, #533); `make test-heavy` and
   `.github/workflows/heavy.yml` run one KVM worker after a cheap PR diff gate; `test_status.py` and
-  `test_ci_config.py` check tier isolation and workflow/Make wiring),
+  `test_ci_config.py` check tier isolation, scenario ordering and workflow/Make wiring),
   `wasm.py` (the built apps checked: `wasmtime` validation with the
   proposals past rustc's defaults that wasmtime-py can switch off
   switched off (`OFF`, each a real `Config` setting), and a reader for custom sections,

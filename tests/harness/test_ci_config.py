@@ -3,6 +3,7 @@ parallel by default, CI's feature gate (which writes the job summary) also
 runs after failed scenarios, and CI's TCG re-run of failed scenarios (its
 step's shell, and the pinned pytest's --last-failed behaviour it relies on)."""
 
+import importlib.util
 import json
 import os
 import re
@@ -37,16 +38,40 @@ def scenario_command(*make_args: str) -> str:
     return lines[0]
 
 
-def ci_steps() -> list[str]:
+def ci_jobs() -> dict[str, str]:
+    """Top-level job blocks in `.github/workflows/ci.yml`, keyed by job id."""
     text = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
-    steps = re.split(r"\n(?=      - )", text)
+    body = text.split("\njobs:\n", 1)[1]
+    blocks = re.split(r"(?:^|\n)(?=  [a-z][a-z0-9_-]*:\n)", body)
+    jobs: dict[str, str] = {}
+    for block in blocks:
+        m = re.match(r"  ([a-z][a-z0-9_-]*):\n", block)
+        if not m:
+            assert not jobs and all(
+                not line.strip() or line.lstrip().startswith("#") for line in block.splitlines()
+            ), f"unexpected text between jobs:\n{block[:120]}"
+            continue
+        jobs[m.group(1)] = block
+    assert jobs, "ci.yml defines no jobs"
+    return jobs
+
+
+def ci_job_steps(job_id: str) -> list[str]:
+    steps = re.split(r"\n(?=      - )", ci_jobs()[job_id])
+    assert len(steps) > 1, f"ci.yml job {job_id!r} steps are no longer indented by 6 spaces"
+    return steps[1:]
+
+
+def ci_steps() -> list[str]:
+    steps = [step for job_id in ci_jobs() for step in ci_job_steps(job_id)]
     assert len(steps) > 5, "ci.yml steps are no longer indented by 6 spaces"
     return steps
 
 
-def ci_step(needle: str) -> str:
-    """The one ci.yml step that contains `needle`."""
-    [step] = [s for s in ci_steps() if needle in s]
+def ci_step(needle: str, job_id: str | None = None) -> str:
+    """The one ci.yml step (optionally scoped to `job_id`) that contains `needle`."""
+    pool = ci_job_steps(job_id) if job_id is not None else ci_steps()
+    [step] = [s for s in pool if needle in s]
     return step
 
 
@@ -54,19 +79,21 @@ def test_scenarios_run_in_parallel_by_default(monkeypatch):
     # Also from inside `make test SCENARIO_JOBS=0`, which must not fail here.
     monkeypatch.setenv("MAKEFLAGS", "-- SCENARIO_JOBS=0")
     monkeypatch.setenv("SCENARIO_JOBS", "7")
-    assert re.search(r" -n auto\b", scenario_command())
+    cmd = scenario_command()
+    assert re.search(r" -n auto\b", cmd)
+    assert "--maxschedchunk=1" in cmd
     assert re.search(r" -n 0\b", scenario_command("SCENARIO_JOBS=0"))
 
 
 def test_tcg_rerun_only_reruns_failed_scenarios():
-    rerun = ci_step("Re-run failed scenarios under TCG")
+    rerun = ci_step("Re-run failed scenarios under TCG", job_id="ci")
     assert "if: ${{ failure() && steps.scenarios.outcome == 'failure' }}" in rerun
     assert '--last-failed --lfnf=none -m "not heavy" -v' in rerun
-    assert "id: scenarios" in ci_step("run: make test-scenarios")
+    assert "id: scenarios" in ci_step("run: make test-scenarios", job_id="ci")
     assert re.search(r"^ +timeout-minutes: 10$", rerun, re.MULTILINE), rerun
-    # The re-run's root is uploaded, after the re-run.
-    steps = ci_steps()
-    upload = ci_step("Upload test artifacts on failure")
+    # The re-run's root is uploaded, after the re-run, inside the `ci` job.
+    steps = ci_job_steps("ci")
+    upload = ci_step("Upload test artifacts on failure", job_id="ci")
     assert "build/test-artifacts-tcg" in upload
     assert steps.index(rerun) < steps.index(upload)
 
@@ -194,11 +221,74 @@ def test_last_failed_behaves_as_the_rerun_step_relies_on(tmp_path):
 
 
 def test_feature_gate_runs_after_failed_scenarios():
-    steps = ci_steps()
-    [scenarios] = [s for s in steps if "run: make test-scenarios" in s]
-    [gate] = [s for s in steps if "run: make status-check" in s]
+    jobs = ci_jobs()
+    scenarios = ci_step("run: make test-scenarios", job_id="ci")
     assert "id: scenarios" in scenarios
-    assert "if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}" in gate
+    assert "scenarios-ran: ${{ steps.scenarios.outcome != 'skipped' }}" in jobs["ci"]
+    ci_upload = ci_step("Upload scenario and audit results for feature gate", job_id="ci")
+    assert "if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}" in ci_upload
+    for name in (
+        "build/test-results/audit.json",
+        "build/test-results/scenarios.xml",
+        "build/test-results/ktest.tap",
+    ):
+        assert name in ci_upload
+    host_upload = ci_step("Upload host test results for feature gate", job_id="host")
+    assert "if: ${{ !cancelled() && steps.host-tests.outcome != 'skipped' }}" in host_upload
+    for name in ("build/test-results/cargo.json", "build/test-results/harness.xml"):
+        assert name in host_upload
+    status_job = jobs["status"]
+    assert "needs: [host, ci]" in status_job
+    assert "if: ${{ !cancelled() && needs.ci.outputs.scenarios-ran == 'true' }}" in status_job
+    download = ci_step("actions/download-artifact@", job_id="status")
+    assert "pattern: '*-test-results'" in download
+    assert "merge-multiple: true" in download
+    assert "path: build/test-results" in download
+    gate = ci_step("run: make status-check", job_id="status")
+    status_steps = ci_job_steps("status")
+    assert status_steps.index(download) < status_steps.index(gate)
+
+
+def test_ci_workflow_runs_host_and_qemu_in_parallel():
+    jobs = ci_jobs()
+    assert set(jobs) == {"host", "ci", "status"}
+    # `host` and `ci` have no `needs:` so they overlap; `ci` keeps the exact name
+    # external scripts and docs expect.
+    assert "needs:" not in jobs["host"]
+    assert "needs:" not in jobs["ci"]
+    assert re.search(r"^    name: build, audit, test$", jobs["ci"], re.MULTILINE)
+    assert re.search(r"^    name: host$", jobs["host"], re.MULTILINE)
+    # `host` needs no KVM, no kernel build, and no bootable ISOs.
+    assert "/dev/kvm" not in jobs["host"]
+    assert "make build" not in jobs["host"]
+    assert "make audit" not in jobs["host"]
+    assert "make test-scenarios" not in jobs["host"]
+    host_steps = ci_job_steps("host")
+    fmt_step = ci_step("run: make fmt-check", job_id="host")
+    lint_step = ci_step("run: make lint", job_id="host")
+    host_tests = ci_step("run: make test-host", job_id="host")
+    host_upload = ci_step("Upload host test results for feature gate", job_id="host")
+    mirror_check = ci_step("tools/mirror-alpine-packages.sh check", job_id="host")
+    mirror_fail = ci_step("Fail if the durable mirror check failed", job_id="host")
+    assert "id: host-tests" in host_tests
+    assert "continue-on-error: true" in mirror_check
+    assert (
+        host_steps.index(fmt_step)
+        < host_steps.index(lint_step)
+        < host_steps.index(host_tests)
+        < host_steps.index(host_upload)
+        < host_steps.index(mirror_fail)
+    )
+    # `ci` runs build, audit, scenarios, and keeps cache saves on its side.
+    assert "make fmt-check" not in jobs["ci"]
+    assert "make lint" not in jobs["ci"]
+    assert "make test-host" not in jobs["ci"]
+    assert "actions/cache/save@" in jobs["ci"]
+    assert "actions/cache/save@" not in jobs["host"]
+    # Every action used in ci.yml is pinned to one consistent ref across all jobs.
+    ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    actions = _workflow_actions(ci_text)
+    assert all(len(pins) == 1 and "" not in pins for pins in actions.values()), actions
 
 
 _USES_RE = re.compile(r"^\s*(?:-\s+)?uses:\s*(\S+)\s*$", re.MULTILINE)
@@ -681,3 +771,139 @@ def test_heavy_pr_filter_git_failure_is_not_a_successful_skip(tmp_path, heavy_gi
     run, output = run_heavy_filter(tmp_path, heavy_git_stub_dir, {}, git_fails=True)
     assert run.returncode != 0
     assert output == ""
+
+
+def _load_root_conftest():
+    path = REPO_ROOT / "tests/conftest.py"
+    spec = importlib.util.spec_from_file_location("_lumen_root_conftest", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_order_slow_first_interleaves_and_preserves_all_items():
+    root_conftest = _load_root_conftest()
+    slow = ("s0", "s1", "s2")
+    fast = ("f0", "f1", "f2", "f3", "f4")
+    # Slow items scattered anywhere in collection move to even slots in `slow`
+    # rank order; non-slow items keep their original relative order.
+    mixed = ["f0", "s2", "f1", "f2", "s0", "f3", "s1", "f4"]
+    ordered = root_conftest.order_slow_first(mixed, key=str, slow=slow)
+    assert ordered == ["s0", "f0", "s1", "f1", "s2", "f2", "f3", "f4"]
+    # Deterministic regardless of where slow items appeared in collection.
+    assert (
+        root_conftest.order_slow_first(
+            ["s1", "f0", "f1", "s2", "f2", "f3", "f4", "s0"], key=str, slow=slow
+        )
+        == ordered
+    )
+    # Fewer fast items than slow items, zero fast items, zero slow items.
+    assert root_conftest.order_slow_first(["s2", "f0", "s0", "s1"], key=str, slow=slow) == [
+        "s0",
+        "f0",
+        "s1",
+        "s2",
+    ]
+    assert root_conftest.order_slow_first(["s2", "s0"], key=str, slow=slow) == ["s0", "s2"]
+    assert root_conftest.order_slow_first(list(fast), key=str, slow=slow) == list(fast)
+    # Parametrized nodeids match their unparametrized entry in collection order.
+    param = ["f0", "s1[b]", "f1", "s1[a]", "s0"]
+    assert root_conftest.order_slow_first(param, key=str, slow=slow) == [
+        "s0",
+        "f0",
+        "s1[b]",
+        "f1",
+        "s1[a]",
+    ]
+
+
+def test_slow_scenarios_list_matches_collected_tests():
+    root_conftest = _load_root_conftest()
+    slow = root_conftest.SLOW_SCENARIOS
+    assert len(slow) == len(set(slow)), "duplicate entry in SLOW_SCENARIOS"
+    for required in (
+        "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
+        "tests/scenarios/test_ktest.py::test_in_kernel_tests_pass",
+        "tests/scenarios/test_alpine.py::test_gcc_gpp_compile_cpp_and_shared_lib",
+        "tests/scenarios/test_alpine.py::test_ruby_http_fibers_and_native_gem",
+        "tests/scenarios/test_alpine.py::test_python3_asyncio_sqlite_and_c_ext",
+        "tests/scenarios/test_alpine.py::test_apk_and_curl_https_local",
+    ):
+        assert required in slow
+    env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "tests/scenarios",
+            "-m",
+            "not heavy",
+            "--collect-only",
+            "-q",
+        ],
+        cwd=REPO_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    collected = [line.strip() for line in run.stdout.splitlines() if "::" in line]
+    assert len(collected) > 2 * len(slow)
+    # Every listed slow scenario exists in the collected PR scenario suite and
+    # sits at its expected even slot (0, 2, 4, ...) ahead of the rest.
+    for i, nodeid in enumerate(slow):
+        assert nodeid in collected, f"{nodeid} not found in collected PR scenarios"
+        assert collected[2 * i] == nodeid, (i, collected[: 2 * len(slow)])
+    # Odd slots in the interleaved prefix are non-slow fillers.
+    slow_set = set(slow)
+    for i in range(len(slow)):
+        assert collected[2 * i + 1] not in slow_set
+
+
+def test_xdist_starts_distinct_slow_scenarios_first_per_worker(tmp_path):
+    """Under `-n 3 --maxschedchunk=1` with the production hook, each worker
+    starts a distinct slow scenario first instead of batching slow scenarios
+    onto gw0."""
+    tests = tmp_path / "tests"
+    scenarios = tests / "scenarios"
+    scenarios.mkdir(parents=True)
+    log_dir = tmp_path / "worker-logs"
+    log_dir.mkdir()
+    (tests / "conftest.py").write_text((REPO_ROOT / "tests/conftest.py").read_text())
+    (tmp_path / "pytest.ini").write_text(f"[pytest]\npythonpath = {REPO_ROOT / 'tools/harness'}\n")
+    # Put fast tests in alphabetically earlier files (test_a..test_b) and slow
+    # tests in their real production module/function names so the unmodified
+    # SLOW_SCENARIOS hook matches them without any test-only override.
+    record = (
+        f"import os\nfrom pathlib import Path\n"
+        f"def _rec(name):\n"
+        f"    w = os.environ['PYTEST_XDIST_WORKER']\n"
+        f"    with open(Path({str(log_dir)!r}) / f'{{w}}.log', 'a') as fh:\n"
+        f"        fh.write(name + '\\n')\n"
+    )
+    (scenarios / "test_aaa_fast.py").write_text(
+        record + "\n".join(f"def test_fast_{i}():\n    _rec('fast_{i}')\n" for i in range(12))
+    )
+    (scenarios / "test_conformance.py").write_text(
+        record + "def test_musl_libc_test_core():\n    _rec('musl')\n"
+    )
+    (scenarios / "test_alpine.py").write_text(
+        record
+        + "def test_ruby_http_fibers_and_native_gem():\n    _rec('ruby')\n"
+        + "def test_python3_asyncio_sqlite_and_c_ext():\n    _rec('python')\n"
+        + "def test_gcc_gpp_compile_cpp_and_shared_lib():\n    _rec('gcc')\n"
+    )
+    run = pytest_in(tmp_path, "tests/scenarios", "-n", "3", "--maxschedchunk=1", "-q")
+    assert run.returncode == 0, run.stdout + run.stderr
+    logs = sorted(log_dir.glob("gw*.log"))
+    assert len(logs) == 3
+    first_per_worker = [p.read_text().splitlines()[0] for p in logs]
+    # Top 3 slow scenarios start first, one on each of the 3 workers.
+    assert set(first_per_worker) == {"musl", "ruby", "python"}, first_per_worker
+    # And the 4th slow scenario (`gcc`) is never stuck behind another slow
+    # scenario in the initial 2-item chunk: every worker's 2nd item is a fast filler.
+    second_per_worker = [p.read_text().splitlines()[1] for p in logs]
+    assert all(name.startswith("fast_") for name in second_per_worker), second_per_worker

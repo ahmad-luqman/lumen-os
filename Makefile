@@ -222,7 +222,7 @@ SCENARIO_JOBS ?= auto
 
 test-scenarios: iso rootfs ## Boot QEMU headless and run every scenario (incl. in-kernel tests; SCENARIO_JOBS=0: serially)
 	@mkdir -p $(RESULTS) && rm -f $(RESULTS)/scenarios.xml $(RESULTS)/ktest.tap
-	uv run --frozen pytest tests/scenarios -m "not heavy" -v -n $(SCENARIO_JOBS) --junitxml=$(RESULTS)/scenarios.xml
+	uv run --frozen pytest tests/scenarios -m "not heavy" -v -n $(SCENARIO_JOBS) --maxschedchunk=1 --junitxml=$(RESULTS)/scenarios.xml
 
 audit: build ## Prove kernel codegen flags and image layout (no SSE/AVX, no red zone, stack probes, kernel code model, sections in place)
 	@mkdir -p $(RESULTS) && rm -f $(RESULTS)/audit.json

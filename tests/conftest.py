@@ -12,6 +12,7 @@ environment.txt and any screenshots, and CI uploads them.
 
 from __future__ import annotations
 
+import operator
 import re
 import shutil
 import subprocess
@@ -45,6 +46,66 @@ ISO_CMDLINE = "lumen.qemu_exit"
 GOLDEN_DIR = Path(__file__).parent / "golden"
 
 _JUNIT_COMMIT = pytest.StashKey[str]()
+
+# Known longest-running PR scenarios, longest first (#533).
+# pytest_collection_modifyitems moves these to the front of collection,
+# interleaved one-for-one with faster scenarios so pytest-xdist's 2-item
+# initial worker chunk (`--dist load --maxschedchunk=1`) starts each worker
+# on a distinct slow scenario at t=0 instead of pairing two slow scenarios
+# on the same worker.
+SLOW_SCENARIOS: tuple[str, ...] = (
+    "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
+    "tests/scenarios/test_alpine.py::test_ruby_http_fibers_and_native_gem",
+    "tests/scenarios/test_alpine.py::test_python3_asyncio_sqlite_and_c_ext",
+    "tests/scenarios/test_alpine.py::test_gcc_gpp_compile_cpp_and_shared_lib",
+    "tests/scenarios/test_ktest.py::test_in_kernel_tests_pass",
+    "tests/scenarios/test_alpine.py::test_apk_and_curl_https_local",
+    "tests/scenarios/test_alpine.py::test_local_git_and_sqlite3",
+    "tests/scenarios/test_net.py::test_connection_and_epoll_stress",
+    "tests/scenarios/test_alpine.py::test_vim_edits_a_file_over_pty",
+    "tests/scenarios/test_alpine.py::test_ash_scripts_and_pipelines",
+    "tests/scenarios/test_alpine.py::test_alpine_minirootfs_coreutils",
+)
+
+
+def _slow_rank(nodeid: str, ranks: dict[str, int]) -> int | None:
+    if (rank := ranks.get(nodeid)) is not None:
+        return rank
+    return ranks.get(nodeid.split("[", 1)[0])
+
+
+def order_slow_first[T](
+    items: Sequence[T],
+    *,
+    key: Callable[[T], str] = operator.attrgetter("nodeid"),
+    slow: Sequence[str] = SLOW_SCENARIOS,
+) -> list[T]:
+    """Order known-slow items first (in `slow` rank order), interleaved with
+    remaining items (`[S0, F0, S1, F1, ...]`) so xdist's 2-item initial worker
+    batch starts a distinct slow test on each worker."""
+    ranks = {name: i for i, name in enumerate(slow)}
+    ranked: list[tuple[int, int, T]] = []
+    rest: list[T] = []
+    for idx, item in enumerate(items):
+        if (rank := _slow_rank(key(item), ranks)) is not None:
+            ranked.append((rank, idx, item))
+        else:
+            rest.append(item)
+    if not ranked:
+        return list(items)
+    ranked.sort(key=lambda entry: (entry[0], entry[1]))
+    ordered: list[T] = []
+    rest_iter = iter(rest)
+    for _, _, item in ranked:
+        ordered.append(item)
+        if (filler := next(rest_iter, None)) is not None:
+            ordered.append(filler)
+    ordered.extend(rest_iter)
+    return ordered
+
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    items[:] = order_slow_first(items)
 
 
 def pytest_sessionstart(session: pytest.Session):
