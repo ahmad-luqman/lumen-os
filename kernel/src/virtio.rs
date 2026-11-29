@@ -1565,53 +1565,52 @@ crate::ktest!(
         use crate::pci::{self, Binding, ClaimError, Probed, ktest_command};
         use crate::{kassert, kassert_eq};
         // #473: virtio-net is bound at boot now. Q35 SATA has both I/O and
-        // memory BARs, but holds the boot ISO: restore its command register
-        // on every exit, including a failed assertion, after the claim drops.
+        // memory BARs, and holds the boot ISO: restore its command register
+        // and registry binding on every exit, including a failed assertion,
+        // after the claim drops (BAR mappings persist by design).
         let d =
             pci::devices().iter().find(|d| (d.vendor, d.device) == (0x8086, 0x2922)).ok_or("no q35 SATA controller")?;
-        let nowhere = lumen_pci::PciAddr::new(0, 0x80, 31, 7).ok_or("addr")?;
-        kassert_eq!(pci::claim(nowhere, "ktest").map(|_| ()), Err(ClaimError::NoSuchFunction));
-        let bits = MEMORY_SPACE | BUS_MASTER | IO_SPACE;
-        struct RestoreCommand(PciAddr, u16);
-        impl Drop for RestoreCommand {
-            fn drop(&mut self) {
-                ktest_command(self.0, Some(self.1));
+        pci::ktest_check_restored(&[d.addr], || {
+            let nowhere = lumen_pci::PciAddr::new(0, 0x80, 31, 7).ok_or("addr")?;
+            kassert_eq!(pci::claim(nowhere, "ktest").map(|_| ()), Err(ClaimError::NoSuchFunction));
+            let bits = MEMORY_SPACE | BUS_MASTER | IO_SPACE;
+            let _restore = pci::KtestSlotGuard::save(d.addr)?;
+            // Deliberately set an adverse initial state; this is not a claim
+            // about what firmware left in the command register.
+            kassert_eq!(ktest_command(d.addr, Some(IO_SPACE)) & bits, IO_SPACE);
+            let res = pci::claim(d.addr, "ktest").map_err(|_| "the claim failed")?;
+            kassert_eq!(pci::binding(d.addr), Some(Binding::Probing("ktest")));
+            kassert!(pci::KtestSlotGuard::save(d.addr).is_err());
+            kassert_eq!(res.config().read16(d.addr, reg::COMMAND) & bits, MEMORY_SPACE | BUS_MASTER);
+            // Every memory BAR is mapped, nothing else.
+            for (i, bar) in d.bars.iter().enumerate() {
+                kassert_eq!(res.bar(i).is_some(), matches!(bar, Some(pci::Bar::Memory { .. })));
             }
-        }
-        let restore = RestoreCommand(d.addr, ktest_command(d.addr, None));
-        // Deliberately set an adverse initial state; this is not a claim
-        // about what firmware left in the command register.
-        kassert_eq!(ktest_command(d.addr, Some(IO_SPACE)) & bits, IO_SPACE);
-        let res = pci::claim(d.addr, "ktest").map_err(|_| "the claim failed")?;
-        kassert_eq!(pci::binding(d.addr), Some(Binding::Probing("ktest")));
-        kassert_eq!(res.config().read16(d.addr, reg::COMMAND) & bits, MEMORY_SPACE | BUS_MASTER);
-        // Every memory BAR is mapped, nothing else.
-        for (i, bar) in d.bars.iter().enumerate() {
-            kassert_eq!(res.bar(i).is_some(), matches!(bar, Some(pci::Bar::Memory { .. })));
-        }
-        kassert_eq!(res.bar(6), None);
-        // Once per function, whoever asks.
-        kassert_eq!(pci::claim(d.addr, "ktest-again").map(|_| ()), Err(ClaimError::Taken(Binding::Probing("ktest"))));
-        pci::probed(d.addr, "ktest", Probed::Bound);
-        kassert_eq!(pci::binding(d.addr), Some(Binding::Bound("ktest")));
-        kassert!(matches!(pci::claim(d.addr, "ktest"), Err(ClaimError::Taken(Binding::Bound("ktest")))));
-        // How `lspci` shows each binding.
-        let shown = [
-            (Binding::Free { declined_by: None }, "no driver"),
-            (Binding::Free { declined_by: Some("kbd") }, "no driver (kbd declined it)"),
-            (Binding::NotProbed("rng", "why".into()), "rng: not probed: why"),
-            (Binding::Probing("rng"), "rng: probing"),
-            (Binding::Bound("rng"), "rng: bound"),
-            (Binding::Failed("rng", "why".into()), "rng: failed: why"),
-        ];
-        for (b, text) in shown {
-            kassert_eq!(alloc::format!("{b}"), text);
-        }
-        drop(res);
-        let original = restore.1;
-        drop(restore);
-        kassert_eq!(ktest_command(d.addr, None), original);
-        Ok(())
+            kassert_eq!(res.bar(6), None);
+            // Once per function, whoever asks.
+            kassert_eq!(
+                pci::claim(d.addr, "ktest-again").map(|_| ()),
+                Err(ClaimError::Taken(Binding::Probing("ktest")))
+            );
+            pci::probed(d.addr, "ktest", Probed::Bound);
+            kassert_eq!(pci::binding(d.addr), Some(Binding::Bound("ktest")));
+            kassert!(pci::KtestSlotGuard::save(d.addr).is_err());
+            kassert!(matches!(pci::claim(d.addr, "ktest"), Err(ClaimError::Taken(Binding::Bound("ktest")))));
+            // How `lspci` shows each binding.
+            let shown = [
+                (Binding::Free { declined_by: None }, "no driver"),
+                (Binding::Free { declined_by: Some("kbd") }, "no driver (kbd declined it)"),
+                (Binding::NotProbed("rng", "why".into()), "rng: not probed: why"),
+                (Binding::Probing("rng"), "rng: probing"),
+                (Binding::Bound("rng"), "rng: bound"),
+                (Binding::Failed("rng", "why".into()), "rng: failed: why"),
+            ];
+            for (b, text) in shown {
+                kassert_eq!(alloc::format!("{b}"), text);
+            }
+            drop(res);
+            Ok(())
+        })
     }
 );
 
@@ -1622,17 +1621,22 @@ crate::ktest!(
         use crate::pci::{self, BarWhy, Binding, ClaimError};
         use crate::{kassert, kassert_eq};
         let vga = pci::devices().iter().find(|d| (d.vendor, d.device) == (0x1234, 0x1111)).ok_or("no VGA")?;
-        let Err(ClaimError::Bar(e)) = pci::claim(vga.addr, "ktest") else { return Err("the VGA claim wasn't refused") };
-        kassert_eq!((e.addr, e.index), (vga.addr, 0));
-        kassert!(matches!(e.why, BarWhy::Mmio { error: crate::mm::paging::MmioError::Ram { .. }, .. }));
-        let Some(Binding::NotProbed(driver, why)) = pci::binding(vga.addr) else {
-            return Err("not recorded as not probed");
-        };
-        kassert_eq!((driver, why.clone()), ("ktest", alloc::format!("{e}")));
-        kassert!(why.starts_with("0000:00:01.0 BAR 0: mapping 0x"));
-        // `lspci`'s driver column.
-        kassert_eq!(crate::shell::sysinfo::driver_text(vga.addr), alloc::format!("ktest: not probed: {why}"));
-        Ok(())
+        pci::ktest_check_restored(&[vga.addr], || {
+            let _restore = pci::KtestSlotGuard::save(vga.addr)?;
+            let Err(ClaimError::Bar(e)) = pci::claim(vga.addr, "ktest") else {
+                return Err("the VGA claim wasn't refused");
+            };
+            kassert_eq!((e.addr, e.index), (vga.addr, 0));
+            kassert!(matches!(e.why, BarWhy::Mmio { error: crate::mm::paging::MmioError::Ram { .. }, .. }));
+            let Some(Binding::NotProbed(driver, why)) = pci::binding(vga.addr) else {
+                return Err("not recorded as not probed");
+            };
+            kassert_eq!((driver, why.clone()), ("ktest", alloc::format!("{e}")));
+            kassert!(why.starts_with("0000:00:01.0 BAR 0: mapping 0x"));
+            // `lspci`'s driver column.
+            kassert_eq!(crate::shell::sysinfo::driver_text(vga.addr), alloc::format!("ktest: not probed: {why}"));
+            Ok(())
+        })
     }
 );
 
@@ -1641,164 +1645,169 @@ crate::ktest!(
         use crate::pci::{self, Probed};
         use crate::{kassert, kassert_eq};
         let d = ktest_device(16)?;
-        let res = pci::claim(d.addr, "ktest").map_err(|_| "the claim failed")?;
-        let runs = outstanding_runs();
-        let mut t = transport(res, || {}).map_err(|e| {
-            crate::ktest::diag(format_args!("{e}"));
-            "transport failed"
-        })?;
-        kassert!(PROBING.lock().is_none());
-        kassert_eq!(t.device_type(), DeviceType::GPU);
-        kassert_eq!(t.info().addr, d.addr);
-        // The status handle reads what the transport does.
-        let status = t.status();
-        kassert_eq!(status.get(), t.get_status());
-        t.set_status(DeviceStatus::ACKNOWLEDGE);
-        kassert_eq!(status.raw(), 0x01);
-        // Not ready until FEATURES_OK and DRIVER_OK, without NEEDS_RESET or
-        // FAILED (values written here as the device would show them).
-        kassert!(matches!(status.check_ready(), Err(ProbeError::NotReady { status: 0x01 })));
-        let ok = DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FEATURES_OK | DeviceStatus::DRIVER_OK;
-        t.set_status(ok);
-        kassert!(status.check_ready().is_ok());
-        t.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::DRIVER_OK);
-        kassert!(matches!(status.check_ready(), Err(ProbeError::NotReady { status: 0x07 })));
-        t.set_status(ok | DeviceStatus::DEVICE_NEEDS_RESET);
-        kassert!(status.check_ready().is_err());
-        t.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FEATURES_OK);
-        kassert!(matches!(status.check_ready(), Err(ProbeError::NotReady { status: 0x0b })));
-        t.set_status(ok | DeviceStatus::FAILED);
-        kassert!(matches!(status.check_ready(), Err(ProbeError::NotReady { status: 0x8f })));
-        // The message names what is missing.
-        let why = |status| alloc::format!("{}", ProbeError::NotReady { status });
-        kassert_eq!(
-            why(0xff),
-            "the device status reads 0xff after setup: all ones, the device is gone or not decoding"
-        );
-        kassert_eq!(why(0x8f), "the device status reads 0x8f after setup: FAILED set");
-        kassert_eq!(
-            why(0x4f),
-            "the device status reads 0x4f after setup: DEVICE_NEEDS_RESET set: the device needs a reset"
-        );
-        kassert_eq!(
-            why(0x07),
-            "the device status reads 0x07 after setup: FEATURES_OK clear: the device refused the negotiated features"
-        );
-        kassert_eq!(why(0x0b), "the device status reads 0x0b after setup: DRIVER_OK clear");
-        // A bounded wait gives up on time (at least the timeout; how much
-        // more is the host's to decide), re-polling `ready`; or when the
-        // status shows DEVICE_NEEDS_RESET (which the device sets) or FAILED
-        // (a driver).
-        t.set_status(DeviceStatus::ACKNOWLEDGE);
-        let t0 = crate::time::now_ns();
-        let Err(WaitError::Timeout { waited_ns, status: 0x01 }) = status.wait_until(2_000_000, || false) else {
-            return Err("no timeout");
-        };
-        let took = crate::time::now_ns() - t0;
-        kassert!(waited_ns >= 2_000_000 && took >= 2_000_000);
-        let mut polls = 0;
-        kassert_eq!(
-            status.wait_until(1_000_000_000, || {
-                polls += 1;
-                polls >= 3
-            }),
-            Ok(())
-        );
-        kassert_eq!(polls, 3);
-        // `wait_for` gives up the same way, blocking between looks until its
-        // bell rings: a 20 ms wait nobody rings looks a few times, not
-        // thousands (and isn't a missed interrupt: the device never
-        // answered); a ring from a thread on another CPU ends a wait blocked
-        // on it; a wait whose device answers only at the deadline, with no
-        // ring, counts a missed interrupt.
-        static BELL: Doorbell = Doorbell::new();
-        let (t0, mut looks) = (crate::time::now_ns(), 0);
-        let (got, timer_ended) = crate::sched::deadline_wakes_in(|| {
-            status.wait_for(&BELL, 20_000_000, || {
-                looks += 1;
-                false
+        pci::ktest_check_restored(&[d.addr], || {
+            let _restore = pci::KtestSlotGuard::save(d.addr)?;
+            let res = pci::claim(d.addr, "ktest").map_err(|_| "the claim failed")?;
+            let runs = outstanding_runs();
+            let mut t = transport(res, || {}).map_err(|e| {
+                crate::ktest::diag(format_args!("{e}"));
+                "transport failed"
+            })?;
+            kassert!(PROBING.lock().is_none());
+            kassert_eq!(t.device_type(), DeviceType::GPU);
+            kassert_eq!(t.info().addr, d.addr);
+            // The status handle reads what the transport does.
+            let status = t.status();
+            kassert_eq!(status.get(), t.get_status());
+            t.set_status(DeviceStatus::ACKNOWLEDGE);
+            kassert_eq!(status.raw(), 0x01);
+            // Not ready until FEATURES_OK and DRIVER_OK, without NEEDS_RESET or
+            // FAILED (values written here as the device would show them).
+            kassert!(matches!(status.check_ready(), Err(ProbeError::NotReady { status: 0x01 })));
+            let ok =
+                DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FEATURES_OK | DeviceStatus::DRIVER_OK;
+            t.set_status(ok);
+            kassert!(status.check_ready().is_ok());
+            t.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::DRIVER_OK);
+            kassert!(matches!(status.check_ready(), Err(ProbeError::NotReady { status: 0x07 })));
+            t.set_status(ok | DeviceStatus::DEVICE_NEEDS_RESET);
+            kassert!(status.check_ready().is_err());
+            t.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DRIVER | DeviceStatus::FEATURES_OK);
+            kassert!(matches!(status.check_ready(), Err(ProbeError::NotReady { status: 0x0b })));
+            t.set_status(ok | DeviceStatus::FAILED);
+            kassert!(matches!(status.check_ready(), Err(ProbeError::NotReady { status: 0x8f })));
+            // The message names what is missing.
+            let why = |status| alloc::format!("{}", ProbeError::NotReady { status });
+            kassert_eq!(
+                why(0xff),
+                "the device status reads 0xff after setup: all ones, the device is gone or not decoding"
+            );
+            kassert_eq!(why(0x8f), "the device status reads 0x8f after setup: FAILED set");
+            kassert_eq!(
+                why(0x4f),
+                "the device status reads 0x4f after setup: DEVICE_NEEDS_RESET set: the device needs a reset"
+            );
+            kassert_eq!(
+                why(0x07),
+                "the device status reads 0x07 after setup: FEATURES_OK clear: the device refused the negotiated features"
+            );
+            kassert_eq!(why(0x0b), "the device status reads 0x0b after setup: DRIVER_OK clear");
+            // A bounded wait gives up on time (at least the timeout; how much
+            // more is the host's to decide), re-polling `ready`; or when the
+            // status shows DEVICE_NEEDS_RESET (which the device sets) or FAILED
+            // (a driver).
+            t.set_status(DeviceStatus::ACKNOWLEDGE);
+            let t0 = crate::time::now_ns();
+            let Err(WaitError::Timeout { waited_ns, status: 0x01 }) = status.wait_until(2_000_000, || false) else {
+                return Err("no timeout");
+            };
+            let took = crate::time::now_ns() - t0;
+            kassert!(waited_ns >= 2_000_000 && took >= 2_000_000);
+            let mut polls = 0;
+            kassert_eq!(
+                status.wait_until(1_000_000_000, || {
+                    polls += 1;
+                    polls >= 3
+                }),
+                Ok(())
+            );
+            kassert_eq!(polls, 3);
+            // `wait_for` gives up the same way, blocking between looks until its
+            // bell rings: a 20 ms wait nobody rings looks a few times, not
+            // thousands (and isn't a missed interrupt: the device never
+            // answered); a ring from a thread on another CPU ends a wait blocked
+            // on it; a wait whose device answers only at the deadline, with no
+            // ring, counts a missed interrupt.
+            static BELL: Doorbell = Doorbell::new();
+            let (t0, mut looks) = (crate::time::now_ns(), 0);
+            let (got, timer_ended) = crate::sched::deadline_wakes_in(|| {
+                status.wait_for(&BELL, 20_000_000, || {
+                    looks += 1;
+                    false
+                })
+            });
+            let Err(WaitError::Timeout { waited_ns, status: 0x01 }) = got else {
+                return Err("no timeout blocking");
+            };
+            let took = crate::time::now_ns() - t0;
+            kassert!(waited_ns >= 20_000_000 && took >= 20_000_000);
+            // Looks come at the start, after each wake and once more at the
+            // deadline (normally 3), not with time passing: a stall can only skip
+            // the block, never add a look.
+            kassert!((2..=4).contains(&looks));
+            // The timer ended its block, if it blocked (a stall past 20 ms
+            // before it skips the block: 2 looks, none counted); that the count
+            // works is sched's `a_lost_wake_is_ended_by_the_timer_and_counted`.
+            kassert!(BELL.missed() == 0 && timer_ended <= 1 && (looks == 2) == (timer_ended == 0));
+            let rung = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
+            let r = rung.clone();
+            let other = if crate::arch::cpu_index() == 0 { 1 } else { 0 };
+            let me = crate::sched::current().ok_or("no thread")?;
+            let ringer = crate::sched::spawn_on(other, "ringer", move || {
+                // Once the wait blocks (a ring before it proves nothing).
+                let _ = crate::sched::yield_until(|| me.state() == crate::sched::State::Blocked);
+                r.store(true, Ordering::Release);
+                BELL.ring();
             })
-        });
-        let Err(WaitError::Timeout { waited_ns, status: 0x01 }) = got else {
-            return Err("no timeout blocking");
-        };
-        let took = crate::time::now_ns() - t0;
-        kassert!(waited_ns >= 20_000_000 && took >= 20_000_000);
-        // Looks come at the start, after each wake and once more at the
-        // deadline (normally 3), not with time passing: a stall can only skip
-        // the block, never add a look.
-        kassert!((2..=4).contains(&looks));
-        // The timer ended its block, if it blocked (a stall past 20 ms
-        // before it skips the block: 2 looks, none counted); that the count
-        // works is sched's `a_lost_wake_is_ended_by_the_timer_and_counted`.
-        kassert!(BELL.missed() == 0 && timer_ended <= 1 && (looks == 2) == (timer_ended == 0));
-        let rung = alloc::sync::Arc::new(core::sync::atomic::AtomicBool::new(false));
-        let r = rung.clone();
-        let other = if crate::arch::cpu_index() == 0 { 1 } else { 0 };
-        let me = crate::sched::current().ok_or("no thread")?;
-        let ringer = crate::sched::spawn_on(other, "ringer", move || {
-            // Once the wait blocks (a ring before it proves nothing).
-            let _ = crate::sched::yield_until(|| me.state() == crate::sched::State::Blocked);
-            r.store(true, Ordering::Release);
-            BELL.ring();
-        })
-        .map_err(|_| "no ringer thread")?;
-        // The ring ended it, not the timer at its 5 s deadline.
-        let got =
-            crate::sched::deadline_wakes_in(|| status.wait_for(&BELL, 5_000_000_000, || rung.load(Ordering::Acquire)));
-        kassert_eq!(got, (Ok(()), 0));
-        ringer.join();
-        kassert_eq!(BELL.missed(), 0);
-        // An answer only at the deadline, with no ring: a missed interrupt
-        // (if the wait blocked: a stall past 5 ms before it skips the block,
-        // and the try is taken again, up to 5 times).
-        let mut counted = false;
-        for _ in 0..5 {
-            let t1 = crate::time::now_ns();
-            kassert_eq!(status.wait_for(&BELL, 5_000_000, || crate::time::now_ns() >= t1 + 5_000_000), Ok(()));
-            kassert!(BELL.missed() <= 1);
-            if BELL.missed() == 1 {
-                counted = true;
-                break;
-            }
-        }
-        kassert!(counted);
-        // A ring during the first look (rung by `ready` itself): the wait
-        // read the ring count before looking, so the timer ends no wait at
-        // its deadline, and `ready` is asked twice, with no miss.
-        static EARLY: Doorbell = Doorbell::new();
-        let mut calls = 0;
-        let early = crate::sched::deadline_wakes_in(|| {
-            status.wait_for(&EARLY, 5_000_000_000, || {
-                calls += 1;
-                if calls == 1 {
-                    EARLY.ring();
+            .map_err(|_| "no ringer thread")?;
+            // The ring ended it, not the timer at its 5 s deadline.
+            let got = crate::sched::deadline_wakes_in(|| {
+                status.wait_for(&BELL, 5_000_000_000, || rung.load(Ordering::Acquire))
+            });
+            kassert_eq!(got, (Ok(()), 0));
+            ringer.join();
+            kassert_eq!(BELL.missed(), 0);
+            // An answer only at the deadline, with no ring: a missed interrupt
+            // (if the wait blocked: a stall past 5 ms before it skips the block,
+            // and the try is taken again, up to 5 times).
+            let mut counted = false;
+            for _ in 0..5 {
+                let t1 = crate::time::now_ns();
+                kassert_eq!(status.wait_for(&BELL, 5_000_000, || crate::time::now_ns() >= t1 + 5_000_000), Ok(()));
+                kassert!(BELL.missed() <= 1);
+                if BELL.missed() == 1 {
+                    counted = true;
+                    break;
                 }
-                calls > 1
-            })
-        });
-        kassert_eq!(early, (Ok(()), 0));
-        kassert_eq!((calls, EARLY.missed()), (2, 0));
-        kassert_eq!(status.wait_until(1_000_000, || true), Ok(()));
-        // `ready` is asked once more at the deadline.
-        let t1 = crate::time::now_ns();
-        kassert_eq!(status.wait_until(2_000_000, || crate::time::now_ns() >= t1 + 2_000_000), Ok(()));
-        t.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DEVICE_NEEDS_RESET);
-        kassert_eq!(status.wait_until(10_000_000_000, || false), Err(WaitError::NeedsReset { status: 0x41 }));
-        t.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::FAILED);
-        kassert_eq!(status.wait_until(10_000_000_000, || false), Err(WaitError::Failed { status: 0x81 }));
-        // A reset; nothing was handed out for DMA.
-        t.set_status(DeviceStatus::empty());
-        kassert_eq!(t.get_status(), DeviceStatus::empty());
-        kassert_eq!(outstanding_runs(), runs);
-        pci::probed(d.addr, "ktest", Probed::Bound);
-        // Dropping it resets a running device: writes 0, waits for the status
-        // to read 0, then `PciTransport`'s `Drop` (test_ktest.py checks no
-        // reset failure is logged).
-        t.set_status(DeviceStatus::ACKNOWLEDGE);
-        drop(t);
-        kassert_eq!(status.raw(), 0);
-        Ok(())
+            }
+            kassert!(counted);
+            // A ring during the first look (rung by `ready` itself): the wait
+            // read the ring count before looking, so the timer ends no wait at
+            // its deadline, and `ready` is asked twice, with no miss.
+            static EARLY: Doorbell = Doorbell::new();
+            let mut calls = 0;
+            let early = crate::sched::deadline_wakes_in(|| {
+                status.wait_for(&EARLY, 5_000_000_000, || {
+                    calls += 1;
+                    if calls == 1 {
+                        EARLY.ring();
+                    }
+                    calls > 1
+                })
+            });
+            kassert_eq!(early, (Ok(()), 0));
+            kassert_eq!((calls, EARLY.missed()), (2, 0));
+            kassert_eq!(status.wait_until(1_000_000, || true), Ok(()));
+            // `ready` is asked once more at the deadline.
+            let t1 = crate::time::now_ns();
+            kassert_eq!(status.wait_until(2_000_000, || crate::time::now_ns() >= t1 + 2_000_000), Ok(()));
+            t.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::DEVICE_NEEDS_RESET);
+            kassert_eq!(status.wait_until(10_000_000_000, || false), Err(WaitError::NeedsReset { status: 0x41 }));
+            t.set_status(DeviceStatus::ACKNOWLEDGE | DeviceStatus::FAILED);
+            kassert_eq!(status.wait_until(10_000_000_000, || false), Err(WaitError::Failed { status: 0x81 }));
+            // A reset; nothing was handed out for DMA.
+            t.set_status(DeviceStatus::empty());
+            kassert_eq!(t.get_status(), DeviceStatus::empty());
+            kassert_eq!(outstanding_runs(), runs);
+            pci::probed(d.addr, "ktest", Probed::Bound);
+            // Dropping it resets a running device: writes 0, waits for the status
+            // to read 0, then `PciTransport`'s `Drop` (test_ktest.py checks no
+            // reset failure is logged).
+            t.set_status(DeviceStatus::ACKNOWLEDGE);
+            drop(t);
+            kassert_eq!(status.raw(), 0);
+            Ok(())
+        })
     }
 );
 

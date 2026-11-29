@@ -191,8 +191,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   functions found over ECAM at boot (`pci::devices`, which `lspci` lists,
   and `pci::status`), the registry (one slot per function: its BARs'
   mappings and who claimed it), `pci::claim`, `DeviceResources`,
-  `FunctionConfig`, and `pci::failed_after_bind` (a driver giving its
-  device up after binding); `pci/msix.rs`: a claimed function's MSI-X
+  `FunctionConfig`, `pci::failed_after_bind` (a driver giving its
+  device up after binding), and `pci::KtestSlotGuard` / `pci::ktest_check_restored`
+  (ktests: restores a function's binding and command register on drop while
+  leaving permanent BAR mappings recorded for the kernel's life, and asserts
+  owned slots match before/after except newly added mappings, #517); `pci/msix.rs`: a claimed function's MSI-X
   vector (`DeviceResources::msix`, `MsiVector`). `drivers.rs`: the driver table (`DRIVERS`) and
   `probe_all` (declines, the MSI-X vector and readiness checks). `virtio.rs`: the adapter for
   `virtio-drivers` (the `Hal`: DMA runs from the frame allocator, bounce
