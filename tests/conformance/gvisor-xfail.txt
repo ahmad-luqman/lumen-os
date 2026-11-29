@@ -22,6 +22,14 @@
 # requirement (they may pass, fail, or skip without an entry), but must still
 # produce a non-error, non-timeout verdict.
 #
+# Known difference from the native reference (gvisor-native.txt):
+#   The native baseline runs each case in a fresh network namespace
+#   (`unshare --net`), whereas Lumen runs all cases against one shared loopback
+#   stack in a single boot (one boot per case is too slow). Cases that fail
+#   only because of loopback state left behind by an earlier case (such as
+#   occupied ports or TIME_WAIT sockets) belong here as `flaky` or `fail`
+#   entries naming the shared-loopback-stack interference with a tracking issue.
+#
 # Note: the full 34-binary baseline xfail list is populated from the first KVM
 # heavy-tier CI run's gvisor-report.json artifact. Entries below were observed
 # during local TCG subset verification (issue #490 is a placeholder until the

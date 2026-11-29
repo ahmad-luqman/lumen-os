@@ -56,6 +56,7 @@ unset GTEST_FILTER GTEST_ALSO_RUN_DISABLED_TESTS GTEST_REPEAT GTEST_SHUFFLE
 unset TEST_ON_GVISOR GVISOR_PLATFORM TEST_TMPDIR
 BIN_DIR="${GVISOR_BIN_DIR:-/gvisor}"
 TMP_ROOT="${GVISOR_TMP_ROOT:-/tmp}"
+ENV_BIN="${GVISOR_ENV:-env}"
 CAP="${GVISOR_OUTPUT_CAP:-524288}"
 HALF=$((CAP / 2))
 set -m || exit 3
@@ -93,7 +94,7 @@ run_cmd() {
     rm -f "$out" "$marker" "$pgid_err"
     (
         cd "$tmp" || exit 125
-        exec env -i PATH="$PATH" HOME=/root TEST_TMPDIR="$tmp" \
+        exec "$ENV_BIN" -i PATH="$PATH" HOME=/root TEST_TMPDIR="$tmp" \
             /bin/sh -c '
                 if [ -r "/proc/$$/stat" ]; then
                     pgrp=$(sed "s/.*) //" "/proc/$$/stat" | awk "{print \$3}")

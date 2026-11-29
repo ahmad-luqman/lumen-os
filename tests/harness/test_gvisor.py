@@ -1,12 +1,17 @@
 """#454: gtest transcripts, strict xfails, bounded runners and the Linux reference."""
 
+import fcntl
 import hashlib
 import json
 import os
+import pty
+import re
 import shutil
+import signal
 import struct
 import subprocess
 import sys
+import termios
 import time
 from dataclasses import FrozenInstanceError
 from pathlib import Path
@@ -1498,8 +1503,6 @@ def test_guest_runner_turns_broken_retry_into_error_and_validates_inputs(tmp_pat
 
 
 def test_guest_session_protocol_and_error_handling(tmp_path):
-    import re as _re
-
     class FakeMachine:
         def __init__(
             self,
@@ -1507,6 +1510,9 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
             exit_code: int = 0,
             hang_on_case: bool = False,
             isolation_fail: bool = False,
+            bad_frame: bool = False,
+            case_rc: int = 0,
+            case_timed_out: int = 0,
         ):
             self.buf = ""
             self.pos = 0
@@ -1514,6 +1520,9 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
             self.exit_code = exit_code
             self.hang_on_case = hang_on_case
             self.isolation_fail = isolation_fail
+            self.bad_frame = bad_frame
+            self.case_rc = case_rc
+            self.case_timed_out = case_timed_out
 
         @property
         def output(self) -> str:
@@ -1531,6 +1540,12 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
                 if self.hang_on_case:
                     return
                 _, tok, _bin, _to, _case = line.split(" ", 4)
+                if self.bad_frame:
+                    self.buf += (
+                        "stray noise before begin\n"
+                        f"GVISOR_BEGIN {tok}\n" + GOOD + f"\nGVISOR_END {tok} 0 0\n"
+                    )
+                    return
                 if self.isolation_fail:
                     self.buf += (
                         f"\nGVISOR_BEGIN {tok}\n"
@@ -1542,7 +1557,9 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
                 self.buf += (
                     "[    0.400000] WARN  net: logged during case\n"
                     f"\nGVISOR_BEGIN {tok}\n"
-                    "[    0.500000] INFO  net: packet\n" + GOOD + f"\nGVISOR_END {tok} 0 0\n"
+                    "[    0.500000] INFO  net: packet\n"
+                    + GOOD
+                    + f"\nGVISOR_END {tok} {self.case_rc} {self.case_timed_out}\n"
                 )
             elif line == "QUIT":
                 self.buf += (
@@ -1552,7 +1569,7 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
                 )
 
         def expect(self, pattern: str, timeout: float = 30.0):
-            full = _re.compile(pattern).search(self.buf, self.pos)
+            full = re.compile(pattern).search(self.buf, self.pos)
             if full is None:
                 raise ExpectTimeout(f"timeout after {timeout}s waiting for {pattern}")
             self.pos = full.end()
@@ -1578,22 +1595,70 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
             "[    0.400000] WARN  net: logged during case",
             "[    0.500000] INFO  net: packet",
         ]
+        # Whitespace in arg must be rejected before sending anything over serial.
+        sent_before = len(m.sent)
+        for bad_arg in ("E.A E.B", "E.A\tE.B", "E.A\nQUIT"):
+            with pytest.raises(ValueError, match="invalid guest runner argument"):
+                session.execute("CASE", "eventfd_test", bad_arg, tmp_path / "badarg.log", 10)
+        assert len(m.sent) == sent_before
     assert session.broken is None
     assert (tmp_path / "case.log").read_text() == body
     with pytest.raises(gvisor_guest.GuestRunnerError, match="closed"):
         session.execute("LIST", "eventfd_test", "", tmp_path / "late.log", 10)
+
+    # Non-zero exit code and timed_out flag must propagate faithfully, so a case
+    # printing `[ OK ]` then dying with 139 cannot pass.
+    to_machine = FakeMachine(case_rc=139, case_timed_out=1)
+    with gvisor_guest.GuestSession(to_machine) as session_to:
+        _, rc, was_to = session_to.execute("CASE", "eventfd_test", "E.A", tmp_path / "to.log", 10)
+        assert (rc, was_to) == (139, True)
+    # Two sessions must generate distinct random nonces.
+    nonce1 = m.sent[1].split()[1].split("-", 1)[0]
+    nonce2 = to_machine.sent[1].split()[1].split("-", 1)[0]
+    assert nonce1 != nonce2
+
+    sig_machine = FakeMachine(case_rc=139, case_timed_out=0)
+    with gvisor_guest.GuestSession(sig_machine) as session_sig:
+        run_sig = gvisor_guest.run_guest_binary(
+            session_sig.execute, "eventfd_test", logs=tmp_path / "sig_logs"
+        )
+    assert "exit 139 disagrees with verdicts (expected 0)" in run_sig.errors
+    assert gvisor.compare("eventfd_test", run_sig, {"eventfd_test:E.A": "pass"}, {})
+
+    # Framing error must mark the session broken and refuse later commands without sending.
+    frame_fail = FakeMachine(bad_frame=True)
+    session_frame = gvisor_guest.GuestSession(frame_fail).start()
+    with pytest.raises(
+        gvisor_guest.GuestRunnerError, match="unexpected output before GVISOR_BEGIN"
+    ):
+        session_frame.execute("CASE", "eventfd_test", "E.A", tmp_path / "frame.log", 10)
+    assert session_frame.broken is not None
+    sent_after_frame = len(frame_fail.sent)
+    with pytest.raises(
+        gvisor_guest.GuestRunnerError, match="unexpected output before GVISOR_BEGIN"
+    ):
+        session_frame.execute("CASE", "eventfd_test", "E.A", tmp_path / "frame2.log", 10)
+    assert len(frame_fail.sent) == sent_after_frame
 
     iso_fail = FakeMachine(isolation_fail=True)
     session_iso = gvisor_guest.GuestSession(iso_fail).start()
     with pytest.raises(gvisor_guest.GuestRunnerError, match="isolation error"):
         session_iso.execute("CASE", "eventfd_test", "E.A", tmp_path / "iso.log", 10)
     assert session_iso.broken is not None
+    sent_after_iso = len(iso_fail.sent)
+    with pytest.raises(gvisor_guest.GuestRunnerError, match="isolation error"):
+        session_iso.execute("CASE", "eventfd_test", "E.A", tmp_path / "iso2.log", 10)
+    assert len(iso_fail.sent) == sent_after_iso
 
     hung = FakeMachine(hang_on_case=True)
     session_hung = gvisor_guest.GuestSession(hung, host_grace_s=1.0).start()
     with pytest.raises(gvisor_guest.GuestRunnerError, match="hung or exited"):
         session_hung.execute("CASE", "eventfd_test", "E.A", tmp_path / "hung.log", 1)
     assert session_hung.broken is not None
+    sent_after_hung = len(hung.sent)
+    with pytest.raises(gvisor_guest.GuestRunnerError, match="hung or exited"):
+        session_hung.execute("CASE", "eventfd_test", "E.A", tmp_path / "hung2.log", 1)
+    assert len(hung.sent) == sent_after_hung
 
     bad_exit = FakeMachine(exit_code=2)
     session_bad = gvisor_guest.GuestSession(bad_exit).start()
@@ -1628,37 +1693,45 @@ def test_xfail_and_run_invariants_and_compare_not_run():
 
 def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(tmp_path):
     shell = ["busybox", "ash"] if shutil.which("busybox") else [shutil.which("dash") or "/bin/sh"]
-    bin_dir = tmp_path / "gvisor"
-    tmp_root = tmp_path / "tmp"
+    root = tmp_path.resolve()
+    bin_dir = root / "gvisor"
+    tmp_root = root / "tmp"
     bin_dir.mkdir()
     tmp_root.mkdir()
-    pidfile = tmp_path / "child.pid"
-    next_saw = tmp_path / "next_saw_child"
-    ran_marker = tmp_path / "ran_without_pgid"
+    pidfile = root / "child.pid"
+    next_saw = root / "next_saw_child"
+    hang_pidfile = root / "hang_child.pid"
+    after_hang_saw = root / "after_hang_saw_child"
+    ran_marker = root / "ran_without_pgid"
+
+    def _poll_dead_snippet(target_pidfile: Path, out_file: Path) -> str:
+        return (
+            f'    child=$(cat "{target_pidfile}")\n'
+            "    # Poll briefly for async host reaping after SIGKILL.\n"
+            "    alive=0\n"
+            "    for _ in 1 2 3 4 5 6 7 8 9 10; do\n"
+            '      if ! kill -0 "$child" 2>/dev/null; then alive=0; break; fi\n'
+            '      if [ -r "/proc/$child/stat" ] && sed "s/.*) //" "/proc/$child/stat" | awk \'{exit ($1 != "Z")}\'; then alive=0; break; fi\n'
+            "      alive=1; sleep 0.05\n"
+            "    done\n"
+            f'    echo "$alive" > "{out_file}"\n'
+        )
 
     fake = bin_dir / "eventfd_test"
     fake.write_text(
         "#!/bin/sh\n"
         f'if [ "$FAKE_RECORD_RUN" = 1 ]; then : > "{ran_marker}"; fi\n'
         'case "$*" in\n'
-        '  *--gtest_list_tests*) printf "E.\\n  Forks\\n  Next\\n  Verbose\\n"; exit 0;;\n'
+        '  *--gtest_list_tests*) printf "E.\\n  Forks\\n  Next\\n  Verbose\\n  Hang\\n  AfterHang\\n  Env\\n"; exit 0;;\n'
         "  *--gtest_filter=E.Forks)\n"
-        f'    sleep 30 &\n    echo $! > "{pidfile}"\n'
+        f'    sleep 60 &\n    echo $! > "{pidfile}"\n'
         '    printf "[==========] Running 1 test from 1 test suite.\\n"\n'
         '    printf "[ RUN      ] E.Forks\\n[       OK ] E.Forks (0 ms)\\n"\n'
         '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
         "    exit 0;;\n"
         "  *--gtest_filter=E.Next)\n"
-        f'    child=$(cat "{pidfile}")\n'
-        "    # Poll briefly for async host reaping after SIGKILL.\n"
-        "    alive=0\n"
-        "    for _ in 1 2 3 4 5 6 7 8 9 10; do\n"
-        '      if ! kill -0 "$child" 2>/dev/null; then alive=0; break; fi\n'
-        '      if [ -r "/proc/$child/stat" ] && sed "s/.*) //" "/proc/$child/stat" | awk \'{exit ($1 != "Z")}\'; then alive=0; break; fi\n'
-        "      alive=1; sleep 0.05\n"
-        "    done\n"
-        f'    echo "$alive" > "{next_saw}"\n'
-        '    printf "[==========] Running 1 test from 1 test suite.\\n"\n'
+        + _poll_dead_snippet(pidfile, next_saw)
+        + '    printf "[==========] Running 1 test from 1 test suite.\\n"\n'
         '    printf "[ RUN      ] E.Next\\n[       OK ] E.Next (0 ms)\\n"\n'
         '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
         "    exit 0;;\n"
@@ -1673,39 +1746,115 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
         '    printf "[       OK ] E.Verbose (0 ms)\\n"\n'
         '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
         "    exit 0;;\n"
+        "  *--gtest_filter=E.Hang)\n"
+        f'    sleep 60 &\n    echo $! > "{hang_pidfile}"\n'
+        '    printf "[==========] Running 1 test from 1 test suite.\\n"\n'
+        '    printf "[ RUN      ] E.Hang\\n"\n'
+        "    sleep 60\n"
+        "    exit 0;;\n"
+        "  *--gtest_filter=E.AfterHang)\n"
+        + _poll_dead_snippet(hang_pidfile, after_hang_saw)
+        + '    printf "[==========] Running 1 test from 1 test suite.\\n"\n'
+        '    printf "[ RUN      ] E.AfterHang\\n[       OK ] E.AfterHang (0 ms)\\n"\n'
+        '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
+        "    exit 0;;\n"
+        "  *--gtest_filter=E.Env)\n"
+        '    printf "[==========] Running 1 test from 1 test suite.\\n"\n'
+        '    printf "[ RUN      ] E.Env\\n"\n'
+        "    env | sort\n"
+        '    if [ -n "${LUMEN_LEAK_SENTINEL+x}" ] || [ -n "${GTEST_FILTER+x}" ] || '
+        '[ -n "${TEST_ON_GVISOR+x}" ] || [ -n "${GVISOR_PLATFORM+x}" ] || '
+        '[ -z "$TEST_TMPDIR" ] || [ "$(pwd)" != "$TEST_TMPDIR" ]; then\n'
+        '      printf "[  FAILED  ] E.Env (0 ms)\\n"\n'
+        "      exit 1\n"
+        "    fi\n"
+        '    printf "[       OK ] E.Env (0 ms)\\n"\n'
+        '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
+        "    exit 0;;\n"
         "esac\n"
         "exit 9\n"
     )
     fake.chmod(0o755)
 
-    script = tmp_path / "runner.sh"
+    script = root / "runner.sh"
     script.write_text(gvisor_guest.GUEST_RUNNER_SCRIPT)
     env = {
         **os.environ,
         "GVISOR_BIN_DIR": str(bin_dir),
         "GVISOR_TMP_ROOT": str(tmp_root),
+        "GVISOR_ENV": shutil.which("env") or "/usr/bin/env",
         "GVISOR_OUTPUT_CAP": "4096",
+        # Dirty vars (including one outside the script's top-level unset list)
+        # that `env -i` must strip before executing each case.
+        "LUMEN_LEAK_SENTINEL": "must_not_leak",
+        "GTEST_FILTER": "dirty",
+        "TEST_ON_GVISOR": "1",
+        "GVISOR_PLATFORM": "dirty",
     }
     commands = (
         "LIST tok-1 eventfd_test 10\n"
         "CASE tok-2 eventfd_test 10 E.Forks\n"
         "CASE tok-3 eventfd_test 10 E.Next\n"
         "CASE tok-4 eventfd_test 10 E.Verbose\n"
+        "CASE tok-5 eventfd_test 1 E.Hang\n"
+        "CASE tok-6 eventfd_test 10 E.AfterHang\n"
+        "CASE tok-7 eventfd_test 10 E.Env\n"
         "QUIT\n"
     )
-    proc = subprocess.run(
-        [*shell, str(script)],
-        input=commands,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
+
+    def _run_with_ctty(
+        args: list[str], *, input_text: str, run_env: dict[str, str], timeout: float
+    ) -> subprocess.CompletedProcess[str]:
+        # Give the shell its own session + controlling tty (like Lumen's
+        # /dev/console) so `set -m` works under dash/busybox ash on headless CI
+        # and background runners without blocking on the caller's tty.
+        master, slave = pty.openpty()
+
+        def _setup_ctty() -> None:
+            os.setsid()
+            fcntl.ioctl(slave, termios.TIOCSCTTY, 0)
+            os.close(slave)
+
+        try:
+            return subprocess.run(
+                args,
+                input=input_text,
+                env=run_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+                preexec_fn=_setup_ctty,
+                pass_fds=(slave,),
+                check=False,
+            )
+        finally:
+            os.close(master)
+            os.close(slave)
+
+    try:
+        proc = _run_with_ctty(
+            [*shell, str(script)],
+            input_text=commands,
+            run_env=env,
+            timeout=20,
+        )
+    finally:
+        for pf in (pidfile, hang_pidfile):
+            if pf.exists():
+                try:
+                    pid = int(pf.read_text().strip())
+                    try:
+                        os.killpg(os.getpgid(pid), signal.SIGKILL)
+                    except OSError:
+                        os.kill(pid, signal.SIGKILL)
+                except (OSError, ValueError):
+                    pass
     assert proc.returncode == 0, proc.stdout + proc.stderr
     assert "GVISOR_END tok-2 0 0" in proc.stdout
     assert "GVISOR_END tok-3 0 0" in proc.stdout
     assert "GVISOR_END tok-4 0 0" in proc.stdout
+    assert "GVISOR_END tok-6 0 0" in proc.stdout
+    assert "GVISOR_END tok-7 0 0" in proc.stdout
     assert next_saw.read_text().strip() == "0", "forked child survived into E.Next"
 
     # Extract E.Verbose's frame and prove output was capped yet gtest still parses PASS.
@@ -1717,17 +1866,34 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     parsed = gvisor.parse(verbose_body, exit_code=0, listed={"E.Verbose"})
     assert parsed.results == {"E.Verbose": Outcome.PASS} and not parsed.errors
 
+    # E.Hang: watchdog must kill the hung case's process group and set timed_out=1.
+    hang_match = re.search(
+        r"GVISOR_BEGIN tok-5\n(.*?)\nGVISOR_END tok-5 (\d+) 1\b", proc.stdout, re.DOTALL
+    )
+    assert hang_match is not None, f"expected timed-out frame for E.Hang:\n{proc.stdout}"
+    hang_parsed = gvisor.parse(
+        hang_match.group(1), exit_code=int(hang_match.group(2)), listed={"E.Hang"}, timed_out=True
+    )
+    assert hang_parsed.results == {"E.Hang": Outcome.TIMEOUT} and not hang_parsed.errors
+    assert after_hang_saw.read_text().strip() == "0", "watchdog left E.Hang's forked child alive"
+
+    # E.Env: `env -i` must strip arbitrary inherited env vars and set HOME/TEST_TMPDIR.
+    env_body = proc.stdout.split("GVISOR_BEGIN tok-7\n", 1)[1].split("\nGVISOR_END tok-7 0 0", 1)[0]
+    for leaked in ("LUMEN_LEAK_SENTINEL", "GTEST_FILTER", "TEST_ON_GVISOR", "GVISOR_PLATFORM"):
+        assert leaked not in env_body
+    assert "HOME=/root" in env_body
+    assert f"TEST_TMPDIR={tmp_root}/gvisor." in env_body
+    env_parsed = gvisor.parse(env_body, exit_code=0, listed={"E.Env"})
+    assert env_parsed.results == {"E.Env": Outcome.PASS} and not env_parsed.errors
+
     # Disabling `set -m` must trigger the pgid check and return status 2 without running the test.
-    bad_script = tmp_path / "runner-nom.sh"
+    bad_script = root / "runner-nom.sh"
     bad_script.write_text(gvisor_guest.GUEST_RUNNER_SCRIPT.replace("set -m || exit 3", "set +m"))
-    bad = subprocess.run(
+    bad = _run_with_ctty(
         [*shell, str(bad_script)],
-        input="CASE tok-bad eventfd_test 10 E.Next\nQUIT\n",
-        env={**env, "FAKE_RECORD_RUN": "1"},
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
+        input_text="CASE tok-bad eventfd_test 1 E.Next\nQUIT\n",
+        run_env={**env, "FAKE_RECORD_RUN": "1"},
+        timeout=20,
     )
     assert bad.returncode == 0, bad.stdout + bad.stderr
     assert "GVISOR_END tok-bad 125 2" in bad.stdout
