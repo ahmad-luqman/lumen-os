@@ -5864,6 +5864,8 @@ pub trait SockOps: Pollable + Send + Sync {
     fn fionread(&self) -> Result<usize, u32>;
     /// The description's last end reference (section 10's end release).
     fn release(&self);
+    /// Downcast to [`UnixSocket`] for the `AF_UNIX` collector (`unix_gc`, C2).
+    fn as_unix(&self) -> Option<&UnixSocket> { None }
 }
 /// The one blocking wait: a `PollWait` on `src`'s `PollHead` until
 /// `ready()` holds or the absolute `deadline` (from `SO_RCVTIMEO`/
@@ -5889,8 +5891,14 @@ The rules every implementor keeps:
   `InFlightFile` the family already took or dequeued is dropped only after
   its locks are released (section 9's end-release rule). The handler checks
   the `-ETOOMANYREFS` cap and runs the collector (section 10) before it takes
-  any socket lock. On receive, an `-EMFILE` installs the descriptors that
-  fit, sets `MSG_CTRUNC` and drops the rest, as Linux's `scm_detach_fds`.
+  any socket lock (Lumen's order: `-ETOOMANYREFS` is checked before peer and
+  socket-state checks, whereas Linux v6.12 checks `too_many_unix_fds` later in
+  `unix_scm_to_skb` / `unix_attach_fds` after resolving the peer; additionally,
+  `collect_sync` stops after one capped pass of `MAX_GC_RESTARTS` restarts, so
+  under sustained concurrent `AF_UNIX` `SCM_RIGHTS` traffic `-ETOOMANYREFS` can
+  be returned before a full collection completes). On receive, an `-EMFILE`
+  installs the descriptors that fit, sets `MSG_CTRUNC` and drops the rest, as
+  Linux's `scm_detach_fds`.
 - **`SCM_CREDENTIALS`:** any values pass, as Linux's `scm_check_creds`
   lets a caller with `CAP_SYS_ADMIN`, `CAP_SETUID` and `CAP_SETGID` (root);
   a pid naming no process is `-ESRCH`.
@@ -10306,13 +10314,19 @@ and `ktest:lumen_kernel::linux::syscall::lock::setlkw_records_each_waiting_threa
   `Arc<AddressSpace>` (`Process::mm`), an `Arc<Process>` leaving `PROCS`,
   and the `Weak<Process>` entries leaving `TIMERS` (upgraded, and the
   `Arc` dropped, only after `TIMERS` is released).
-- Dropping an `IoFile` or the last `FileRef`, or calling `dec_fd_ref`,
-  may release a pipe end and take Lock 0, and from M9 runs the epoll
-  release hook (level 00) and a socket's release. Never do these while
-  holding any lock 00–10, Lock 0 included. A queue's in-flight `FileRef`s
-  (`SCM_RIGHTS`) are drained under its lock onto the thread's
-  deferred-release list and dropped after it, one at a time by the
-  outermost release (section 10's AF_UNIX); the collector's purge feeds
+- Dropping an `IoFile`, an `InFlightFile`, or the last `FileRef`, or calling
+  `release_fd` or `dec_fd_ref`, may release a pipe end and take Lock 0, and
+  from M9 runs the epoll release hook (level 00a/00b), a socket's release,
+  and a full `unix_gc` collection (`UNIX_GC` level 00c, Lock 0s, and
+  `Thread::deferred_release`). Never do these while holding any 00a/00b/00c
+  lock, Lock 0, or spinlock (locks 00–10 included). Outside the numbered table,
+  `Files::close_access` is a per-table reader/writer gate above level 00
+  (`Files::close` calls `release_fd` under `close_access.read()` and
+  `Files::leave` under `close_access.write()`; `UNIX_GC` never acquires
+  `close_access` or touches `Files`, so collecting under either is acyclic).
+  A queue's in-flight `FileRef`s (`SCM_RIGHTS`) are drained under its lock
+  onto the thread's deferred-release list and dropped after it, one at a time
+  by the outermost release (section 10's AF_UNIX); the collector's purge feeds
   the same list after `UNIX_GC` is released.
 - Never hold locks 2–9, 9a or 9b across `copy_from_user` / `copy_to_user`
   (which may trigger `#PF` and acquire Lock 1). Locks 00 and 0 are the
@@ -10883,21 +10897,23 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     section 8's truncation and `-EMFILE` rules. `MSG_PEEK` clones the
     rights (new `InFlightFile`s), as Linux's peek duplicates them.
   - **Releasing without recursion (C2):** C1 funnels detached data through
-    `dispose` after unlocking; C2 replaces this boundary with deferred
-    disposal. A unix socket's release never drops
-    queued rights itself. It drains them under its queue lock and moves
-    them onto the current thread's deferred-release list (a `Vec` on the
-    kernel `Thread`). The outermost release on that thread then drops the
-    list one entry at a time; a release reached from inside that loop (a
-    dropped right that was the last reference to another unix socket)
-    only appends, and a collector request inside it only sets `rerun`. So
+    `dispose` after unlocking; C2 keeps `dispose` for rights-free payloads
+    and routes every `InFlightFile`-carrying drain through deferred disposal.
+    A unix socket's release never drops queued rights itself. It drains them
+    under its queue lock and moves them onto the current thread's
+    deferred-release list (a `Vec` on the kernel `Thread`). The outermost
+    release on that thread then drops the list one entry at a time; a release
+    reached from inside that loop (a dropped right that was the last reference
+    to another unix socket) only appends, and a collector request inside it
+    only sets the thread-local `gc_requested` flag (distinct from the global
+    `GC_RERUN` state set when another thread already owns the collector). So
     a chain of sockets in flight in one another unwinds in a loop, not on
     the stack (section 9's end-release rule holds throughout: nothing is
     dropped under a lock).
-  - **The cap:** as Linux's `too_many_unix_fds`, checked before adding: a
-    send is refused with `-ETOOMANYREFS` when the global in-flight count
-    (one uid, 0, in Lumen) already exceeds the sender's soft
-    `RLIMIT_NOFILE`. With the limit at 8 and one descriptor a message, the
+  - **The cap:** as Linux's `too_many_unix_fds` (`net/unix/af_unix.c:1836-1843`),
+    checked before adding: a send is refused with `-ETOOMANYREFS` when the
+    global in-flight count (one uid, 0, in Lumen) already exceeds the sender's
+    soft `RLIMIT_NOFILE`. With the limit at 8 and one descriptor a message, the
     ninth send succeeds and the tenth is refused. Linux exempts
     `CAP_SYS_ADMIN` and `CAP_SYS_RESOURCE`; Lumen doesn't, as #435 decided for
     `RLIMIT_NPROC`: everyone is root, so an exemption would leave no cap.
@@ -10912,9 +10928,11 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
   - **The registry:** `UNIX_INFLIGHT` (10c leaf) maps each unix socket with
     a descriptor in flight to its in-flight count, and holds a `gc_seq`.
     Every increment and decrement (a send queuing rights, a receive
-    taking them, a peek cloning them, a queue dropping them) happens under
-    it and bumps `gc_seq`. A socket is a candidate when every one of its
-    description's end references is in flight (`end_refs` equals that
+    taking them, a peek cloning them through `unix_gc::peek_clone`, a queue
+    dropping them) happens under it and bumps `gc_seq` only when an `AF_UNIX`
+    socket enters, leaves, or is peek-cloned (so non-unix `SCM_RIGHTS`
+    traffic cannot perturb the walk). A socket is a candidate when every one
+    of its description's end references is in flight (`end_refs` equals that
     count): only a queue can reach it.
   - **The walk:** under `UNIX_GC` (section 9's level 00c) it takes each
     candidate's queue lock in turn, one Lock 0 at a time, and, for every
@@ -10925,16 +10943,33 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     positive count is reachable from outside, as is everything its queue
     holds, transitively; the rest are garbage.
   - **The purge:** before purging it re-reads `gc_seq`; if it moved, the
-    walk runs again. Each garbage socket's queue is emptied under its
-    queue lock (`StreamPair::purge_recv` or `DgramQueue::purge`, which
-    change no shutdown, close or reset state), and the rights they return
-    go onto the thread's deferred-release list (above),
-    which is dropped one entry at a time after `UNIX_GC` is released.
-  - **When it runs** (Lumen's choice): on the close of a unix socket while
-    the global in-flight count is non-zero, and once in a `sendmsg` about
-    to fail with `-ETOOMANYREFS` (in the handler, before any socket lock),
-    which then checks the cap again. A request while a collection runs
-    sets `rerun`, and the running one goes round again before it returns.
+    walk runs again up to a small per-caller retry budget (`MAX_GC_RESTARTS`,
+    shared across inner `gc_seq` restarts and outer reruns), then releases
+    `UNIX_GC`, logs one `WARN unix_gc:` line, leaves a sticky `GC_PENDING`
+    state (preserving any concurrent `GC_RERUN`), and returns so the next
+    trigger retries without livelocking the caller (starvation under sustained
+    concurrent `AF_UNIX` `SCM_RIGHTS` traffic or close churn is possible and
+    tracked in #514). Each garbage socket's queue is emptied under its queue
+    lock (`StreamPair::purge_recv` or `DgramQueue::purge`, which change no
+    shutdown, close or reset state), recording peer write-space wakes
+    (`POLLOUT | POLLWRNORM`), and the rights they return go onto the thread's
+    deferred-release list (above), which is dropped one entry at a time after
+    `UNIX_GC` is released, followed by sender refunds and wakes.
+  - **When it runs** (Lumen's choice): (1) on the close of a unix socket or
+    drop of an uninstalled unix `InFlightFile` while `UNIX_INFLIGHT_COUNT > 0`,
+    (2) in `KernelFile::dec_io_ref` when a unix socket's remaining `end_refs`
+    drops to its in-flight count, and (3) once in a `sendmsg` about to fail
+    with `-ETOOMANYREFS` (in the handler, before any socket lock), which then
+    checks the cap again (`collect_sync` stops once the caller's retry budget
+    is exhausted, logging a warning and recording `GC_PENDING`, so
+    `-ETOOMANYREFS` can be returned before a full collection under sustained
+    traffic — section 8). A request while another thread runs a collection
+    sets `GC_RERUN`, and the running one goes round again within its
+    `MAX_GC_RESTARTS` retry budget before it returns (or converts it into
+    sticky `GC_PENDING` and logs once when the budget is exhausted). While
+    `GC_PENDING` is set, the next `request_or_collect`,
+    descriptor/in-flight drop, `dec_io_ref` check, or `check_inflight_cap` runs
+    the collector before anything else.
   - The walk visits queued descriptors without draining them through
     `StreamPair::for_each_queued_fd`, `DgramQueue::for_each_queued_fd`
     and `Listener::pending`.

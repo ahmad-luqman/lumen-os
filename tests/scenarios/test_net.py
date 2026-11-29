@@ -242,6 +242,55 @@ def test_af_unix_and_scm_rights(boot, tmp_path):
     assert "FAIL" not in screen, screen
     expect_screen(m, rf"linux: {re.escape(M9_UNIX)} exit=0", 30)
 
+    # C2 checks (#479): SCM_RIGHTS across fork (pipe + socket), MSG_CMSG_CLOEXEC,
+    # short control buffer MSG_CTRUNC + extra fd closed, SCM_CREDENTIALS +
+    # SO_PASSCRED + autobind, and RLIMIT_NOFILE=8 ninth/tenth -ETOOMANYREFS.
+    m.send_line(f"linux {M9_UNIX} c2")
+    for check in (
+        "scm_rights_across_fork",
+        "scm_rights_cloexec_and_truncation",
+        "scm_credentials_passcred_and_autobind",
+        "scm_rights_inflight_cap_etoomanyrefs",
+    ):
+        match = m.expect(re.compile(rf"^(ok|FAIL) {check}[^\r\n]*\r?\n", re.MULTILINE), 60)
+        assert match.group(1) == "ok", f"{match.group(0).strip()}\n{m.output[start:]}"
+    m.expect(rf"linux: {re.escape(M9_UNIX)} exit=0 leaked_frames=-?\d+\n", 30)
+    m.expect(PROMPT, 10)
+
+    # C2 unreachable cycle leak check: two rounds under section 15's leak rule
+    # (socket memory back to idle; free frames and heap in-use bytes equal after round 2).
+    # Fill the 100-line shell history with the same 4-command length pattern as each
+    # round so replacing history entries leaves heap in-use bytes unchanged.
+    cycle_cmd = f"linux {M9_UNIX} c2-cycle"
+    for i in range(25):
+        run(m, f"echo {i:02d} " + "x" * (len(cycle_cmd) - 8))
+        run(m, f"echo a{i:02d}")
+        run(m, f"echo b{i:02d}")
+        run(m, f"echo c{i:02d}")
+    round_mem = []
+    for _ in range(2):
+        m.send_line(cycle_cmd)
+        match = m.expect(
+            re.compile(r"^(ok|FAIL) scm_rights_unreachable_cycle[^\r\n]*\r?\n", re.MULTILINE),
+            60,
+        )
+        assert match.group(1) == "ok", f"{match.group(0).strip()}\n{m.output[start:]}"
+        m.expect(rf"linux: {re.escape(M9_UNIX)} exit=0 leaked_frames=-?\d+\n", 30)
+        m.expect(PROMPT, 10)
+        out, idle = poll(
+            m,
+            lambda: run(m, "net"),
+            lambda s: bool(re.search(r"socket memory 0/[1-9]\d*", s)),
+            timeout=30,
+        )
+        assert idle, f"socket memory did not return to idle: {out}"
+        mem_out = run(m, "mem")
+        free_match = re.search(r"(\d+) frames of \d+ free", mem_out)
+        assert free_match, mem_out
+        heap_used = int(heap_line(run(m, "heap"))["used"])
+        round_mem.append((int(free_match.group(1)), heap_used))
+    assert round_mem[1] == round_mem[0], f"C2 cycle leaked across rounds: {round_mem}"
+
     assert CRASH_BEGIN not in m.output[start:]
     run(m, "sync")
     m.send_line("exit")

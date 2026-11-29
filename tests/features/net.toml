@@ -219,3 +219,20 @@ tests = [
     "scenario:test_net::test_connection_and_epoll_stress",
     "scenario:test_linux_io::test_epoll_edge_and_level_triggered",
 ]
+
+[[feature]]
+name = "AF_UNIX SCM_RIGHTS, SCM_CREDENTIALS, SO_PASSCRED, in-flight cap and cycle collector (#479, C2): descriptor passing across fork, MSG_CMSG_CLOEXEC, MSG_CTRUNC extra-fd close, epoll interest survival in flight, MSG_PEEK right cloning and rights-boundary stream reads, SO_PASSCRED stream splitting and autobind, RLIMIT_NOFILE -ETOOMANYREFS cap, non-recursive deferred release of 1000-deep chains, purge waking blocked writers, bounded restart cap against livelock, and unreachable cycle collection with gc_seq restart and rescue"
+milestone = "M9"
+tests = [
+    "ktest:lumen_kernel::net::unix_gc::collects_an_unreachable_in_flight_cycle",
+    "ktest:lumen_kernel::net::unix_gc::in_flight_cap_gives_etoomanyrefs",
+    "ktest:lumen_kernel::net::unix_gc::closing_a_long_in_flight_chain_doesnt_recurse",
+    "ktest:lumen_kernel::net::unix_gc::scm_rights_keeps_epoll_interest_and_peek_clones",
+    "ktest:lumen_kernel::net::unix_gc::scm_credentials_passcred_split_and_autobind",
+    "ktest:lumen_kernel::net::unix_gc::listener_pending_cycle_and_gc_seq_restart",
+    "ktest:lumen_kernel::net::unix_gc::purge_wakes_a_blocked_writer",
+    "ktest:lumen_kernel::net::unix_gc::restart_cap_prevents_livelock_and_non_unix_doesnt_bump_seq",
+    "ktest:lumen_kernel::net::unix_gc::snapshot_grows_vec_past_small_capacity",
+    "ktest:lumen_kernel::net::unix_gc::outer_rerun_budget_prevents_close_hang",
+    "scenario:test_net::test_af_unix_and_scm_rights",
+]

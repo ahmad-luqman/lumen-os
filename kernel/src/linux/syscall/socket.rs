@@ -584,6 +584,13 @@ fn do_sendmsg(fd: Fd, msg: UserPtr, flags: u32) -> Result<u64, u32> {
         return Err(errno::EOPNOTSUPP);
     }
     let to = if named { decode_addr(&*sock, Call::SendMsg, &raw_name[..namelen])? } else { None };
+    if sock.family() == Family::Unix
+        && !rights.is_empty()
+        && let Err(e) = crate::net::unix_gc::check_inflight_cap()
+    {
+        crate::net::unix_gc::defer_drop_without_gc(rights, file);
+        return Err(e);
+    }
     let mut io =
         SendIo { iov: UserIovec::new(&spans), to, named, rights, creds, flags, nonblock: nonblock(&file, flags) };
     let sent = sock.send(&mut io)?;
