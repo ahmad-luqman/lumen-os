@@ -455,3 +455,77 @@ fn udp_broadcast_fanout_preserves_charges_wakes_and_unicast_without_allocation()
         0
     );
 }
+
+#[test]
+fn inline_loopback_poll_delivers_udp_and_icmp_without_allocation() {
+    let mut s = stack();
+    let b = budget();
+    let mut preps: Vec<_> = (0..4).map(|_| udp(b)).collect();
+    let icmp_prep = prepare_icmp(b).unwrap();
+    let now = Instant::from_millis(10);
+
+    assert_eq!(
+        counted(|| {
+            // IPv4 and IPv6 UDP receivers + senders on loopback.
+            for v6 in [false, true] {
+                let fam = if v6 { Family::V6 } else { Family::V4 };
+                let rx = s.open(fam, Proto::Udp).unwrap();
+                let tx = s.open(fam, Proto::Udp).unwrap();
+                let lo = addr(v6);
+                let mut rx_prep = [preps.pop().unwrap()].into_iter();
+                s.bind(
+                    rx,
+                    BindReq { addr: Some(lo), port: 4100 + u16::from(v6), ..BindReq::default() },
+                    Preps::Udp(&mut rx_prep),
+                    now,
+                )
+                .unwrap();
+                let dst = IpEndpoint::new(lo, 4100 + u16::from(v6));
+                assert!(s.routes_to_loopback(tx, Some(dst)));
+                assert!(!s.routes_to_loopback(tx, Some(IpEndpoint::new(IpAddress::v4(192, 0, 2, 1), 80))));
+
+                let mut tx_prep = [preps.pop().unwrap()].into_iter();
+                let payload = if v6 { b"lo6" } else { b"lo4" };
+                s.send(tx, payload, Some(dst), Preps::Udp(&mut tx_prep), now).unwrap();
+                // Single bounded inline loopback poll delivers immediately without poll_round.
+                let more = s.poll_loopback(now);
+                assert!(!more);
+
+                // Drain dirty notifications in a tiny 1-slot batch to prove batching never loses a wake.
+                let mut saw_rx = false;
+                let mut batch = [None; 1];
+                while s.has_changed() {
+                    let n = s.drain_changed(&mut batch);
+                    assert_eq!(n, 1);
+                    if batch[0] == Some(rx) {
+                        saw_rx = true;
+                    }
+                }
+                assert!(saw_rx, "receiver must be marked dirty by poll_loopback");
+
+                let mut buf = [0u8; 8];
+                let got = s.recv(rx, &mut buf, false).unwrap();
+                assert_eq!(&buf[..got.copied], payload);
+                s.close(tx, false, now);
+                s.close(rx, false, now);
+            }
+
+            // ICMP echo ping on loopback also receives its reply in one poll_loopback pass.
+            let ping = s.open(Family::V4, Proto::IcmpEcho { raw: false }).unwrap();
+            let mut iprep = [icmp_prep].into_iter();
+            let req = [8u8, 0, 0, 0, 0, 1, 0, 7];
+            s.send(ping, &req, Some(IpEndpoint::new(addr(false), 0)), Preps::Icmp(&mut iprep), now).unwrap();
+            assert!(!s.poll_loopback(now));
+            let mut reply = [0u8; 16];
+            let got = s.recv(ping, &mut reply, false).unwrap();
+            assert_eq!(got.copied, 8);
+            assert_eq!(reply[0], 0); // Echo Reply
+            assert_eq!(reply[7], 7);
+            s.close(ping, false, now);
+            // Reap any retired UDP/ICMP transports cleanly.
+            s.poll_loopback(now + Duration::from_millis(1));
+        }),
+        0
+    );
+    assert_eq!(b.used(), 0);
+}

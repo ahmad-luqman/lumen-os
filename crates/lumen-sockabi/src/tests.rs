@@ -11,12 +11,13 @@ use crate::abi::{
 };
 use crate::{
     AF_INET, AF_INET6, AF_UNIX, AF_UNSPEC, CMSG_ALIGN_SIZE, CMSG_HDRLEN, Call, Cmsg, CmsgIter, CmsgWriter,
-    EPOLL_EVENT_LEN, Errno, Family, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, Ipv4Addr, Ipv6Addr, LINGER_LEN, Linger,
-    MAX_OPT_LEN, MAX_TIMEOUT_SECS, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSGHDR_LEN, OptKind, OptVal, SCM_CREDENTIALS,
-    SCM_MAX_FD, SCM_RIGHTS, SIN6_LEN_RFC2133, SOCKADDR_IN_LEN, SOCKADDR_IN6_LEN, SOCKADDR_STORAGE_LEN, SOCKADDR_UN_LEN,
-    SOL_SOCKET, SockAddr, SockOpt, SocketAddrV4, TIMEOUT_HZ, TIMEVAL_LEN, Timeout, Timeval, UCRED_LEN, UNIX_PATH_MAX,
-    Ucred, UnixName, check_optlen, clamp_msg_namelen, cmsg_align, cmsg_len, cmsg_space, count_rights_fds, decode_opt,
-    peek_family, write_opt, write_opt_for,
+    EPOLL_EVENT_LEN, EchoedSockOpts, Errno, Family, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, Ipv4Addr, Ipv6Addr,
+    LINGER_LEN, Linger, LingerState, MAX_OPT_LEN, MAX_TIMEOUT_SECS, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSGHDR_LEN, OptKind,
+    OptVal, SCM_CREDENTIALS, SCM_MAX_FD, SCM_RIGHTS, SIN6_LEN_RFC2133, SOCKADDR_IN_LEN, SOCKADDR_IN6_LEN,
+    SOCKADDR_STORAGE_LEN, SOCKADDR_UN_LEN, SOL_SOCKET, SockAddr, SockOpt, SocketAddrV4, TIMEOUT_HZ, TIMEVAL_LEN,
+    Timeout, Timeval, UCRED_LEN, UNIX_PATH_MAX, Ucred, UnixName, check_optlen, clamp_msg_namelen, cmsg_align, cmsg_len,
+    cmsg_space, count_rights_fds, decode_opt, normalize_rcvlowat, normalize_tcp_rcvlowat, peek_family, write_opt,
+    write_opt_for,
 };
 
 const ALL_CALLS: [Call; 4] = [Call::Bind, Call::Connect, Call::SendTo, Call::SendMsg];
@@ -819,18 +820,20 @@ fn option_value_lengths_and_timeout_semantics() {
     assert_eq!(OptVal::timeout(&tv_dur.to_bytes()), Ok(Timeout::Duration(Duration::new(1, 500_000_000))));
     assert_eq!(Timeout::Duration(Duration::new(1, 500_000_000)).to_timeval(), tv_dur);
 
+    // Positive finite timeouts quantize up to whole ticks (TIMEOUT_HZ = 1000 -> 1 ms).
     let tv_micro = Timeval { tv_sec: 0, tv_usec: 1 };
-    assert_eq!(tv_micro.to_timeout(), Ok(Timeout::Duration(Duration::from_micros(1))));
+    assert_eq!(tv_micro.to_timeout(), Ok(Timeout::Duration(Duration::from_millis(1))));
+    assert_eq!(tv_micro.to_timeout().unwrap().to_timeval(), Timeval { tv_sec: 0, tv_usec: 1_000 });
+    assert_eq!(Timeval { tv_sec: 0, tv_usec: 1_000 }.to_timeout(), Ok(Timeout::Duration(Duration::from_millis(1))));
+    assert_eq!(Timeval { tv_sec: 0, tv_usec: 1_001 }.to_timeout(), Ok(Timeout::Duration(Duration::from_millis(2))));
+    assert_eq!(Timeval { tv_sec: 0, tv_usec: 999_999 }.to_timeout(), Ok(Timeout::Duration(Duration::from_secs(1))));
     // Sub-microsecond nanoseconds round up (DIV_ROUND_UP), carrying across 1e6.
     assert_eq!(Timeout::Duration(Duration::from_nanos(1)).to_timeval(), Timeval { tv_sec: 0, tv_usec: 1 });
     assert_eq!(Timeout::Duration(Duration::new(2, 999_999_001)).to_timeval(), Timeval { tv_sec: 3, tv_usec: 0 });
 
     // Cap boundary (sock_set_timeout: tv_sec < MAX_SCHEDULE_TIMEOUT/HZ - 1 -> finite, else Infinite).
     let at_cap_minus_1 = Timeval { tv_sec: MAX_TIMEOUT_SECS - 1, tv_usec: 999_999 };
-    assert_eq!(
-        at_cap_minus_1.to_timeout(),
-        Ok(Timeout::Duration(Duration::new((MAX_TIMEOUT_SECS - 1) as u64, 999_999_000)))
-    );
+    assert_eq!(at_cap_minus_1.to_timeout(), Ok(Timeout::Duration(Duration::from_secs(MAX_TIMEOUT_SECS as u64))));
     let at_cap = Timeval { tv_sec: MAX_TIMEOUT_SECS, tv_usec: 0 };
     assert_eq!(at_cap.to_timeout(), Ok(Timeout::Infinite));
     assert_eq!(Timeval { tv_sec: i64::MAX, tv_usec: 0 }.to_timeout(), Ok(Timeout::Infinite));
@@ -1183,4 +1186,67 @@ fn random_bytes_never_panic_and_exercise_success_paths() {
     assert!(cmsg_ok >= 2000, "cmsg_ok={cmsg_ok}");
     assert!(cmsg_err >= 300, "cmsg_err={cmsg_err}");
     assert!(opt_ok >= 300, "opt_ok={opt_ok}");
+}
+
+#[test]
+fn linger_state_rcvlowat_and_echoed_sock_opts() {
+    // LingerState preserves stored seconds when onoff == 0 (Linux sk_setsockopt/sk_getsockopt).
+    let mut ls = LingerState::default();
+    assert_eq!(ls.to_linger(), Linger { onoff: 0, linger: 0 });
+    assert_eq!(ls.active_secs(), None);
+
+    ls.apply(Linger { onoff: 1, linger: 5 });
+    assert_eq!(ls.to_linger(), Linger { onoff: 1, linger: 5 });
+    assert_eq!(ls.active_secs(), Some(5));
+
+    // Disabling keeps previously stored 5 seconds, ignoring wire linger=9.
+    ls.apply(Linger { onoff: 0, linger: 9 });
+    assert_eq!(ls.to_linger(), Linger { onoff: 0, linger: 5 });
+    assert_eq!(ls.active_secs(), None);
+
+    // Negative linger when enabled clamps to i32::MAX (graceful close).
+    ls.apply(Linger { onoff: 7, linger: -1 });
+    assert_eq!(ls.to_linger(), Linger { onoff: 1, linger: i32::MAX });
+    assert_eq!(ls.active_secs(), Some(i32::MAX as u64));
+
+    // Explicit 0 seconds when enabled is active Some(0) (abortive RST).
+    ls.apply(Linger { onoff: 1, linger: 0 });
+    assert_eq!(ls.to_linger(), Linger { onoff: 1, linger: 0 });
+    assert_eq!(ls.active_secs(), Some(0));
+
+    // normalize_rcvlowat (sk_setsockopt) and normalize_tcp_rcvlowat (tcp_set_rcvlowat).
+    assert_eq!(normalize_rcvlowat(0), 1);
+    assert_eq!(normalize_rcvlowat(-1), i32::MAX);
+    assert_eq!(normalize_rcvlowat(i32::MIN), i32::MAX);
+    assert_eq!(normalize_rcvlowat(64), 64);
+
+    assert_eq!(normalize_tcp_rcvlowat(0, 131_072), 1);
+    assert_eq!(normalize_tcp_rcvlowat(-5, 131_072), 65_536);
+    assert_eq!(normalize_tcp_rcvlowat(100_000, 131_072), 65_536);
+    assert_eq!(normalize_tcp_rcvlowat(64, 131_072), 64);
+    assert_eq!(normalize_tcp_rcvlowat(-1, 32_768), 16_384);
+    assert_eq!(normalize_tcp_rcvlowat(-1, 425_984), 212_992);
+    assert_eq!(normalize_tcp_rcvlowat(10, 0), 1);
+
+    // EchoedSockOpts defaults and round-trip.
+    let mut e = EchoedSockOpts::default();
+    assert_eq!(e.get(SockOpt::Debug), Some(OptVal::Int(0)));
+    assert_eq!(e.get(SockOpt::DontRoute), Some(OptVal::Int(0)));
+    assert_eq!(e.get(SockOpt::OobInline), Some(OptVal::Int(0)));
+    assert_eq!(e.get(SockOpt::RcvLowat), Some(OptVal::Int(1)));
+    assert_eq!(e.get(SockOpt::SndLowat), Some(OptVal::Int(1)));
+    assert_eq!(e.get(SockOpt::ReuseAddr), None);
+
+    for opt in [SockOpt::Debug, SockOpt::DontRoute, SockOpt::OobInline] {
+        assert_eq!(e.set(opt, &OptVal::Int(42)), Some(Ok(())));
+        assert_eq!(e.get(opt), Some(OptVal::Int(1)));
+        assert_eq!(e.set(opt, &OptVal::Int(0)), Some(Ok(())));
+        assert_eq!(e.get(opt), Some(OptVal::Int(0)));
+    }
+    assert_eq!(e.set(SockOpt::RcvLowat, &OptVal::Int(-3)), Some(Ok(())));
+    assert_eq!(e.get(SockOpt::RcvLowat), Some(OptVal::Int(i32::MAX)));
+    e.set_tcp_rcvlowat(-3, 32_768);
+    assert_eq!(e.get(SockOpt::RcvLowat), Some(OptVal::Int(16_384)));
+    assert_eq!(e.set(SockOpt::SndLowat, &OptVal::Int(1)), None);
+    assert_eq!(e.set(SockOpt::Debug, &OptVal::Timeout(Timeout::Infinite)), Some(Err(Errno::EINVAL)));
 }

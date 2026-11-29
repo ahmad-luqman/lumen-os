@@ -23,8 +23,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use lumen_net::{Charge, buffer_size};
 use lumen_sockabi::{
-    AF_UNIX, Family, Linger, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr, SockOpt, Timeout,
-    Ucred as AbiUcred, UnixBytes, UnixName,
+    AF_UNIX, EchoedSockOpts, Family, LingerState, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr,
+    SockOpt, Timeout, Ucred as AbiUcred, UnixBytes, UnixName,
 };
 use lumen_unix::{
     AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, DEFAULT_INITIAL_BUF, DEFAULT_MAX_DGRAM_QLEN,
@@ -992,16 +992,14 @@ struct UnixCommon {
     rcvtimeo: Timeout,
     sndtimeo: Timeout,
     passcred: bool,
-    // C5 (#482): stored-only SOL_SOCKET options per Linux v6.12 `net/core/sock.c`.
+    // C5 (#482): stored-only SOL_SOCKET options per Linux v6.12 `net/core/sock.c`
+    // (`sk_setsockopt`/`sk_getsockopt`).
     reuse_addr: bool,
     reuse_port: bool,
     keepalive: bool,
     broadcast: bool,
-    debug: bool,
-    dont_route: bool,
-    oob_inline: bool,
-    linger: Option<i32>,
-    rcvlowat: i32,
+    linger: LingerState,
+    echoed: EchoedSockOpts,
 }
 
 impl UnixCommon {
@@ -1017,11 +1015,8 @@ impl UnixCommon {
             reuse_port: false,
             keepalive: false,
             broadcast: false,
-            debug: false,
-            dont_route: false,
-            oob_inline: false,
-            linger: None,
-            rcvlowat: 1,
+            linger: LingerState::default(),
+            echoed: EchoedSockOpts::default(),
         }
     }
 }
@@ -3479,29 +3474,14 @@ impl SockOps for UnixSocket {
                 self.with_common_mut(|c, _| c.broadcast = v != 0);
                 Ok(())
             }
-            (SockOpt::Debug, OptVal::Int(v)) => {
-                self.with_common_mut(|c, _| c.debug = v != 0);
-                Ok(())
-            }
-            (SockOpt::DontRoute, OptVal::Int(v)) => {
-                self.with_common_mut(|c, _| c.dont_route = v != 0);
-                Ok(())
-            }
-            (SockOpt::OobInline, OptVal::Int(v)) => {
-                self.with_common_mut(|c, _| c.oob_inline = v != 0);
-                Ok(())
-            }
             (SockOpt::Linger, OptVal::Linger(l)) => {
-                let linger = (l.onoff != 0).then_some(if l.linger < 0 { i32::MAX } else { l.linger });
-                self.with_common_mut(|c, _| c.linger = linger);
+                self.with_common_mut(|c, _| c.linger.apply(l));
                 Ok(())
             }
-            (SockOpt::RcvLowat, OptVal::Int(v)) => {
-                let lowat = super::inet::normalize_rcvlowat(v);
-                self.with_common_mut(|c, _| c.rcvlowat = lowat);
-                Ok(())
-            }
-            _ => Err(errno::ENOPROTOOPT),
+            _ => match self.with_common_mut(|c, _| c.echoed.set(opt, val)) {
+                Some(res) => res.map_err(|e| e.to_errno()),
+                None => Err(errno::ENOPROTOOPT),
+            },
         }
     }
 
@@ -3547,16 +3527,8 @@ impl SockOps for UnixSocket {
             SockOpt::ReusePort => Ok(OptVal::Int(i32::from(self.with_common(|c, _| c.reuse_port)))),
             SockOpt::KeepAlive => Ok(OptVal::Int(i32::from(self.with_common(|c, _| c.keepalive)))),
             SockOpt::Broadcast => Ok(OptVal::Int(i32::from(self.with_common(|c, _| c.broadcast)))),
-            SockOpt::Debug => Ok(OptVal::Int(i32::from(self.with_common(|c, _| c.debug)))),
-            SockOpt::DontRoute => Ok(OptVal::Int(i32::from(self.with_common(|c, _| c.dont_route)))),
-            SockOpt::OobInline => Ok(OptVal::Int(i32::from(self.with_common(|c, _| c.oob_inline)))),
-            SockOpt::Linger => {
-                let linger = self.with_common(|c, _| c.linger);
-                Ok(OptVal::Linger(Linger { onoff: i32::from(linger.is_some()), linger: linger.unwrap_or(0) }))
-            }
-            SockOpt::RcvLowat => Ok(OptVal::Int(self.with_common(|c, _| c.rcvlowat))),
-            SockOpt::SndLowat => Ok(OptVal::Int(1)),
-            _ => Err(errno::ENOPROTOOPT),
+            SockOpt::Linger => Ok(OptVal::Linger(self.with_common(|c, _| c.linger.to_linger()))),
+            _ => self.with_common(|c, _| c.echoed.get(opt)).ok_or(errno::ENOPROTOOPT),
         }
     }
 
@@ -5230,6 +5202,7 @@ mod ktests {
     }
 
     pub(super) fn unix_c5_options_roundtrip() -> crate::ktest::TestResult {
+        use lumen_sockabi::Linger;
         process::in_test_process(|_| -> crate::ktest::TestResult {
             for kind in [SockKind::Stream, SockKind::Dgram, SockKind::Seqpacket] {
                 let s = UnixSocket::new_unbound(kind).map_err(|_| "unix socket")?;
@@ -5260,10 +5233,12 @@ mod ktests {
                 }
                 kassert_eq!(s.set_opt(SockOpt::Linger, &OptVal::Linger(Linger { onoff: 1, linger: 3 })), Ok(()));
                 kassert_eq!(s.get_opt(SockOpt::Linger), Ok(OptVal::Linger(Linger { onoff: 1, linger: 3 })));
+                kassert_eq!(s.set_opt(SockOpt::Linger, &OptVal::Linger(Linger { onoff: 0, linger: 7 })), Ok(()));
+                kassert_eq!(s.get_opt(SockOpt::Linger), Ok(OptVal::Linger(Linger { onoff: 0, linger: 3 })));
                 kassert_eq!(s.set_opt(SockOpt::Linger, &OptVal::Linger(Linger { onoff: 1, linger: -2 })), Ok(()));
                 kassert_eq!(s.get_opt(SockOpt::Linger), Ok(OptVal::Linger(Linger { onoff: 1, linger: i32::MAX })));
-                kassert_eq!(s.set_opt(SockOpt::Linger, &OptVal::Linger(Linger { onoff: 0, linger: 7 })), Ok(()));
-                kassert_eq!(s.get_opt(SockOpt::Linger), Ok(OptVal::Linger(Linger { onoff: 0, linger: 0 })));
+                kassert_eq!(s.set_opt(SockOpt::Linger, &OptVal::Linger(Linger { onoff: 0, linger: 0 })), Ok(()));
+                kassert_eq!(s.get_opt(SockOpt::Linger), Ok(OptVal::Linger(Linger { onoff: 0, linger: i32::MAX })));
 
                 kassert_eq!(s.set_opt(SockOpt::RcvLowat, &OptVal::Int(0)), Ok(()));
                 kassert_eq!(s.get_opt(SockOpt::RcvLowat), Ok(OptVal::Int(1)));

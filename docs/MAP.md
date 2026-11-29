@@ -57,7 +57,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
     and `close` (without delivering to the closed/disconnected socket) until
     accepted TX packets drain or `ORPHAN_TIMEOUT` expires, and
     aligns UDP and ICMP `SHUT_RD` with Linux (keeping queued and later arrivals,
-    returning EOF when empty). Caller-timed deadlines
+    returning EOF when empty). #482 adds `Stack::poll_loopback` (bounded
+    zero-allocation `lo` egress-then-ingress poll), `Stack::routes_to_loopback`,
+    `Stack::drain_changed`, and `Stack::has_changed` for synchronous loopback
+    datagram delivery. Caller-timed deadlines
   count transmitted keepalive probes and reap unreachable orphans; retired
   TCP transports preserve unread data without duplicate receive buffers.
   Seeded interfaces, typed preparations, explicit `Family`/`V6Only`, ICMP
@@ -630,7 +633,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   registrations, whole-shortfall refill failure episodes, and
   stack-backed socket/lease/TIME-WAIT diagnostics, with ktests for nonzero
   listener counts/memory, partial refill recovery, relative waits, device-state
-  deadline selection and static `eth0` stack installation), `net/config.rs` (#475:
+  deadline selection and static `eth0` stack installation; #482 adds
+  `NetStack::poll_loopback_inline` (fixed-batch zero-allocation inline `lo`
+  poll with post-lock notifications/drops), `NetStack::rounds`, and
+  `PausedWorker::worker_only`), `net/config.rs` (#475:
   `lumen.net=` command-line parser `NetConfig`/`StaticConfig`/`ConfigError`
   (`off`, `dhcp`, `<addr>/<prefix>[,gw=<addr>][,dns=<addr>]` with subnet
   network/broadcast and on-link/non-self gateway checks), contiguous
@@ -638,11 +644,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   fixed-size `EthState`/`LeaseChange` tracking DHCPv4 leases without allocation
   under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
   command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
-  Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, timeouts, `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`, `IP*_RECVERR`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, bind reuse flags),
-  `KernelPollHead`, readiness mapping, shared `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER`, `SO_KEEPALIVE`, `SO_DEBUG`, `SO_OOBINLINE`, `SO_RCVLOWAT`, `SO_SNDLOWAT`),
-  shared `normalize_rcvlowat`/`endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` (1 ms tick `DIV_ROUND_UP` per Linux `sock_set_timeout`, #482) helpers,
-  and shared datagram helpers `shut`/`shutdown`/`disconnect_datagram`/`local_name`/`peer_name`/`fionread_datagram`/`prepared_datagram`/`send_datagram`/`recv_datagram`;
-  ktest `inet_options_table_and_tcp_fionread`;
+  Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, `rcvbuf_locked`, timeouts, `LingerState`, `EchoedSockOpts`, separate `IP_RECVERR`/`IPV6_RECVERR`, bind reuse flags),
+  `KernelPollHead`, readiness mapping, shared `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER` preserving stored seconds when toggled off — negative `l_linger` clamps to `i32::MAX` as a documented deviation from Linux's HZ-dependent `int` truncation — `SO_KEEPALIVE`, `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`, get-only `SO_SNDLOWAT`, and `SOL_IP` forwarding on non-raw `AF_INET6` per `ipv6_setsockopt`/`ipv6_getsockopt`; logs `log::error!` before `-EIO` on unexpected `NetOpt`),
+  shared `endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` (timeouts already tick-quantized in `lumen-sockabi`, #482) helpers,
+  and shared datagram helpers `shut`/`shutdown`/`disconnect_datagram`/`local_name`/`peer_name`/`fionread_datagram`/`prepared_datagram`/`send_datagram` (running `poll_loopback_inline` after loopback sends, #482)/`recv_datagram`;
+  ktests `inet_options_table_and_tcp_fionread` and `udp_loopback_delivers_inline_with_worker_paused`;
   `net/tcp.rs`, `udp.rs`, `icmp.rs` own their protocol state and delegated
   operations and constructors; C4/C3/C6 append their family/type/protocol
   constructor selection only in `sock.rs::create_socket`), `net/icmp.rs` (#483:
@@ -651,17 +657,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   names and ICMPv6-specific options incl. per-level `IPV6_CHECKSUM` (`SOL_RAW`
   vs `IPPROTO_IPV6`), ICMPv6 filter prefix storage, and ping/raw socket creation
   without `ping_group_range`; lumen-net owns echo identifiers, receive filtering
-  and raw IPv4 headers), `net/tcp.rs` (#481: stateless `Proto::Tcp` through
+  and raw IPv4 headers), `net/tcp.rs` (#481, #482: `Proto::Tcp(TcpState)` through
   lumen-net: `create` (`socket()` constructor; smoltcp socket comes at
   `connect`/`listen`); `bind` reading `SO_REUSEADDR`/`SO_REUSEPORT` from
   `InetOpts`; `listen` and `start_connect` preparing buffers outside
   `NetStack::inner` via `inet::prepared` (freeing unused preps outside the
-  lock); `accept` copying listener `InetOpts` after `s.accept` returns
+  lock); `accept` copying listener `InetOpts` and `TcpState` after `s.accept` returns
   (`sk_clone_lock`/`sock_copy`), with `listener_sizes` and v4-mapped peer names;
   `connect` (`-EINPROGRESS`/`-EALREADY`/`-EISCONN`, blocking wait whose
   predicate is the retried connect consuming `take_error` on disconnect or
   falling back to `ECONNABORTED`, `SO_SNDTIMEO` expiry -> `-EINPROGRESS`, Linux
-  `net/ipv4/af_inet.c:690-706`);
+  `__inet_stream_connect`);
   `disconnect` under `recv_lock` then `send_lock` (matching Linux `lock_sock`
   serialization with `recv`/`send`) via `Stack::disconnect(id, now)`; `send`/`recv` (4 KiB stack
   chunks under Lock 0 locks released across `wait_ready`; `recv` drains the
@@ -670,13 +676,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `MSG_TRUNC`; `-EPIPE` raises `SIGPIPE` once after releasing locks unless
   `MSG_NOSIGNAL`); `shutdown`, live names (`unspecified_endpoint`/`address`);
   options: `IPPROTO_TCP` options (`TCP_NODELAY`, `TCP_CORK`, `TCP_MAXSEG` (0 or
-  88–32767), `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (1–32767), `TCP_KEEPCNT` (1–127),
-  `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, #482), `SO_ACCEPTCONN` (1 while
+  88–32767 via `u16::try_from`), `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (1–32767),
+  `TCP_KEEPCNT` (1–127), `TcpState`-owned `TCP_QUICKACK` and `TCP_USER_TIMEOUT`,
+  #482), `SO_RCVLOWAT` capped per `tcp_set_rcvlowat` (`sk_rcvbuf >> 1` once
+  `SO_RCVBUF` is set, else `DEFAULT_TCP_RCVBUF >> 1`), `SO_ACCEPTCONN` (1 while
   listening), and shared inet options (`SO_LINGER`, `SO_KEEPALIVE`, `SO_ERROR`,
   `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`, timeouts,
-  `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`, `SO_SNDLOWAT`,
+  `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, get-only `SO_SNDLOWAT`,
   etc.) via `set_common_opt`/`get_common_opt`; `fionread` (`-EINVAL` on
-  listeners, queued bytes via `tcp_recv_queue`, #482); ktests:
+  listeners, queued bytes via `tcp_recv_queue`, returning `0` after `SHUT_RD`
+  as Lumen behaviour vs Linux `tcp_inq`, #482); ktests:
   `tcp_echo_names_and_dual_stack_through_sockops`,
   `tcp_connect_states_and_refusal_follow_linux`,
   `tcp_blocked_waits_wake_on_every_unblocking_event`,
@@ -737,10 +746,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   stream, seqpacket and datagram receives (bound path/abstract names, length 0
   for unbound senders and EOF),
   `SO_PEERCRED`/`SO_SNDBUF` (reconciled atomically under Lock 0 + state lock
-  on `Connecting -> Connected`), C5's `SOL_SOCKET` options (`SO_DEBUG`,
-  `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_BROADCAST`,
-  `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_LINGER`, `SO_RCVLOWAT`, `SO_SNDLOWAT`,
-  and set-only `SO_*BUFFORCE`; ktest `unix_c5_options_roundtrip`, #482), `SO_PASSCRED` with stream writer-change
+  on `Connecting -> Connected`), C5's `SOL_SOCKET` options (`SO_REUSEADDR`,
+  `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_BROADCAST`, shared `LingerState` and
+  `EchoedSockOpts` covering `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`,
+  `SO_RCVLOWAT`, and get-only `SO_SNDLOWAT`, plus set-only `SO_*BUFFORCE`;
+  ktest `unix_c5_options_roundtrip`, #482), `SO_PASSCRED` with stream writer-change
   splitting and `SCM_CREDENTIALS` override, `SCM_RIGHTS` send/receive/`MSG_PEEK`
   registered with `unix_gc` under Lock 0, `PurgeBatch`/`gc_for_each_queued_fd`/
   `gc_purge` hooks for the collector, `PeerClosed` mapped to `-EPIPE` without
@@ -1091,7 +1101,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   get-side `OptVal::Icmp6Filter([u8; ICMP6_FILTER_LEN])`, derives `MAX_OPT_LEN`
   from `OptKind` sizes, and accepts filter prefixes in syscall option copying.
   `opt::icmp_tests` checks wire numbers, level separation, lengths, truncation
-  and filter bytes.
+  and filter bytes. #482 quantizes finite positive `Timeval::to_timeout`
+  durations up to whole ticks derived from `TIMEOUT_HZ` (so `{0, 1}` stores
+  1 ms and reads back `{0, 1000}`), and adds host-tested `LingerState`
+  (preserving seconds when toggled off; negative `l_linger` clamps to
+  `i32::MAX` as a documented deviation from Linux's HZ-dependent truncation),
+  `normalize_rcvlowat`, `normalize_tcp_rcvlowat`, and `EchoedSockOpts`
+  (`SO_SNDLOWAT` get-only, reading `1`).
 - `crates/lumen-unix`: `AF_UNIX` stream/datagram queues, listen backlog,
   and ancillary data as logic, after Linux v6.12 `net/unix/af_unix.c` and
   `net/core/sock.c` (M9, #456; ARCHITECTURE section 10): `Ancillary<F>`

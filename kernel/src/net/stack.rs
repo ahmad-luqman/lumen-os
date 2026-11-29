@@ -59,6 +59,8 @@ pub struct NetStack {
     #[cfg(feature = "ktest")]
     paused: AtomicBool,
     #[cfg(feature = "ktest")]
+    suppress_inline_lo: AtomicBool,
+    #[cfg(feature = "ktest")]
     pause_wq: WaitQueue,
 }
 
@@ -153,6 +155,8 @@ impl NetStack {
             #[cfg(feature = "ktest")]
             paused: AtomicBool::new(false),
             #[cfg(feature = "ktest")]
+            suppress_inline_lo: AtomicBool::new(false),
+            #[cfg(feature = "ktest")]
             pause_wq: WaitQueue::new(),
         })
     }
@@ -221,6 +225,77 @@ impl NetStack {
         if inner.entries[id.index()].as_ref().is_some_and(|entry| entry.id == id) {
             inner.entries[id.index()] = None;
         }
+    }
+    /// Runs one bounded loopback (`lo`) delivery pass in the sender's context
+    /// after a UDP/ICMP loopback send (matching Linux's inline `loopback_xmit`
+    /// -> `netif_rx` -> softirq delivery).
+    ///
+    /// Performs zero heap allocations and zero user copies while `NetStack::inner`
+    /// is held, drains dirty socket notifications onto a fixed stack batch, and
+    /// notifies/drops every `Arc<InetSocket>` only after releasing `inner`.
+    /// Must be called with no socket I/O lock (Lock 0) held.
+    pub fn poll_loopback_inline(&self) {
+        #[cfg(feature = "ktest")]
+        if self.suppress_inline_lo.load(Ordering::Acquire) {
+            return;
+        }
+        const BATCH: usize = 32;
+        let mut ids: [Option<SockId>; BATCH] = [None; BATCH];
+        let mut batch: [Option<(Arc<InetSocket>, bool)>; BATCH] = [const { None }; BATCH];
+        let (more, mut remaining) = {
+            let mut inner = self.lock();
+            let more = inner.stack.poll_loopback(now());
+            let count = inner.stack.drain_changed(&mut ids);
+            let NetInner { entries, .. } = &*inner;
+            for (dst, slot) in batch.iter_mut().zip(&mut ids[..count]) {
+                if let Some(id) = slot.take()
+                    && let Some(sock) = entries[id.index()].as_ref().and_then(|entry| entry.sock.upgrade())
+                {
+                    let current = sock.id() == id;
+                    // Even a mismatched last Arc must drop outside `inner`:
+                    // `InetSocket::drop` takes this lock again.
+                    *dst = Some((sock, current));
+                }
+            }
+            (more, inner.stack.has_changed())
+        };
+        for item in &mut batch {
+            if let Some((sock, current)) = item.take()
+                && current
+            {
+                sock.notify();
+            }
+        }
+        while remaining {
+            remaining = {
+                let mut inner = self.lock();
+                let count = inner.stack.drain_changed(&mut ids);
+                let NetInner { entries, .. } = &*inner;
+                for (dst, slot) in batch.iter_mut().zip(&mut ids[..count]) {
+                    if let Some(id) = slot.take()
+                        && let Some(sock) = entries[id.index()].as_ref().and_then(|entry| entry.sock.upgrade())
+                    {
+                        let current = sock.id() == id;
+                        *dst = Some((sock, current));
+                    }
+                }
+                inner.stack.has_changed()
+            };
+            for item in &mut batch {
+                if let Some((sock, current)) = item.take()
+                    && current
+                {
+                    sock.notify();
+                }
+            }
+        }
+        if more {
+            self.kick();
+        }
+    }
+    #[cfg(feature = "ktest")]
+    pub fn rounds(&self) -> u64 {
+        self.rounds.load(Ordering::Acquire)
     }
     #[cfg(feature = "ktest")]
     pub fn held_by_me(&self) -> bool {
@@ -564,11 +639,22 @@ pub(super) fn device_test_guard() -> Option<DeviceTestGuard> {
 pub(super) struct PausedWorker;
 #[cfg(feature = "ktest")]
 impl PausedWorker {
-    /// Parks the `net` polling thread outside `NetStack::inner` until dropped,
-    /// allowing ktests to fill a transport queue without racing the worker.
+    /// Parks the `net` polling thread outside `NetStack::inner` and suppresses
+    /// inline loopback polling until dropped, allowing ktests to fill a
+    /// loopback transport queue without racing either path.
     pub fn new() -> Self {
+        Self::pause(true)
+    }
+    /// Parks only the `net` polling thread outside `NetStack::inner` while
+    /// keeping inline loopback delivery enabled, allowing ktests to prove a
+    /// loopback send delivers without the worker running a single round.
+    pub fn worker_only() -> Self {
+        Self::pause(false)
+    }
+    fn pause(suppress_inline_lo: bool) -> Self {
         let net = NetStack::get();
         assert!(!net.pause.swap(true, Ordering::SeqCst), "nested PausedWorker");
+        net.suppress_inline_lo.store(suppress_inline_lo, Ordering::Release);
         net.kick();
         net.pause_wq.wait_until(|| net.paused.load(Ordering::Acquire));
         Self
@@ -578,6 +664,7 @@ impl PausedWorker {
 impl Drop for PausedWorker {
     fn drop(&mut self) {
         let net = NetStack::get();
+        net.suppress_inline_lo.store(false, Ordering::Release);
         net.pause.store(false, Ordering::Release);
         net.pause_wq.wake_all();
         net.pause_wq.wait_until(|| !net.paused.load(Ordering::Acquire));
@@ -676,7 +763,7 @@ mod test_support {
         }
     }
     pub fn socket(v6: bool) -> Result<Arc<InetSocket>, &'static str> {
-        InetSocket::new(family(v6), Proto::Tcp).map_err(|_| "open TCP")
+        InetSocket::new(family(v6), Proto::tcp()).map_err(|_| "open TCP")
     }
     pub fn address(v6: bool) -> IpAddress {
         if v6 { IpAddress::Ipv6(lumen_net::Ipv6Address::LOCALHOST) } else { IpAddress::v4(127, 0, 0, 1) }
@@ -710,7 +797,7 @@ mod test_support {
         Ok(InetSocket::from_id(
             id,
             family(v6),
-            Proto::Tcp,
+            Proto::tcp(),
             listener.query(|s, id| s.listener_sizes(id)).ok_or("listener sizes")?,
         ))
     }

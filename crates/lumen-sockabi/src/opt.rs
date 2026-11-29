@@ -79,6 +79,14 @@ const USEC_PER_SEC: i64 = 1_000_000;
 /// scheduler tick (`HZ = 1000`).
 pub const TIMEOUT_HZ: i64 = 1_000;
 
+/// Microseconds per scheduler tick, derived from [`TIMEOUT_HZ`].
+const TICK_USECS: u64 = (USEC_PER_SEC as u64) / (TIMEOUT_HZ as u64);
+
+const _: () = {
+    assert!(TIMEOUT_HZ > 0);
+    assert!((USEC_PER_SEC as u64).is_multiple_of(TIMEOUT_HZ as u64));
+};
+
 /// Upper bound on finite `tv_sec` (`i64::MAX / TIMEOUT_HZ - 1`, matching Linux
 /// `net/core/sock.c` `sock_set_timeout`'s `MAX_SCHEDULE_TIMEOUT / HZ - 1` at
 /// `HZ = 1000`).
@@ -114,6 +122,118 @@ impl Linger {
     }
 }
 
+/// Stored `SO_LINGER` state (`SOCK_LINGER` flag and `sk_lingertime` seconds,
+/// Linux v6.12 `net/core/sock.c` `sk_setsockopt`/`sk_getsockopt`).
+///
+/// Setting `onoff == 0` clears only the enabled flag and preserves previously
+/// stored seconds (`(1, 5)` followed by `(0, 9)` reads back `(0, 5)`). A
+/// negative `l_linger` when enabled clamps to `i32::MAX` seconds (graceful
+/// close; deviation from Linux's HZ-dependent `sk_lingertime / HZ` signed
+/// `int` truncation).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LingerState {
+    on: bool,
+    secs: i32,
+}
+
+impl LingerState {
+    /// Update state from a decoded wire [`Linger`].
+    pub const fn apply(&mut self, wire: Linger) {
+        if wire.onoff == 0 {
+            self.on = false;
+        } else {
+            self.on = true;
+            self.secs = if wire.linger < 0 { i32::MAX } else { wire.linger };
+        }
+    }
+
+    /// Format stored state back to wire [`Linger`] for `getsockopt`.
+    pub const fn to_linger(self) -> Linger {
+        Linger { onoff: self.on as i32, linger: self.secs }
+    }
+
+    /// Active linger duration in seconds when enabled, or `None` when disabled.
+    pub const fn active_secs(self) -> Option<u64> {
+        if self.on { Some(self.secs as u64) } else { None }
+    }
+}
+
+/// Normalize a `SO_RCVLOWAT` integer per Linux v6.12 `net/core/sock.c`
+/// (`sk_setsockopt`): negative clamps to `i32::MAX`, `0` becomes `1`.
+pub const fn normalize_rcvlowat(value: i32) -> i32 {
+    if value < 0 {
+        i32::MAX
+    } else if value == 0 {
+        1
+    } else {
+        value
+    }
+}
+
+/// Normalize a TCP `SO_RCVLOWAT` integer per Linux v6.12 `net/core/sock.c`
+/// (`sk_setsockopt`) and `net/ipv4/tcp.c` (`tcp_set_rcvlowat`): applies
+/// [`normalize_rcvlowat`], caps at `rcvbuf_or_rmem_max >> 1`, and clamps
+/// `<= 0` to `1`.
+pub const fn normalize_tcp_rcvlowat(value: i32, rcvbuf_or_rmem_max: i32) -> i32 {
+    let v = normalize_rcvlowat(value);
+    let cap = rcvbuf_or_rmem_max >> 1;
+    let capped = if v > cap { cap } else { v };
+    if capped <= 0 { 1 } else { capped }
+}
+
+/// Stored echoed-only `SOL_SOCKET` options shared by inet and `AF_UNIX`
+/// sockets (`SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`;
+/// `SO_SNDLOWAT` is get-only and always reads `1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EchoedSockOpts {
+    pub debug: bool,
+    pub dont_route: bool,
+    pub oob_inline: bool,
+    pub rcvlowat: i32,
+}
+
+impl Default for EchoedSockOpts {
+    fn default() -> Self {
+        Self { debug: false, dont_route: false, oob_inline: false, rcvlowat: 1 }
+    }
+}
+
+impl EchoedSockOpts {
+    /// Apply one of `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, or non-TCP
+    /// `SO_RCVLOWAT`; returns `None` for any other option.
+    pub fn set(&mut self, opt: SockOpt, val: &OptVal) -> Option<Result<(), Errno>> {
+        let int = || match *val {
+            OptVal::Int(v) => Ok(v),
+            _ => Err(Errno::EINVAL),
+        };
+        match opt {
+            SockOpt::Debug => Some(int().map(|v| self.debug = v != 0)),
+            SockOpt::DontRoute => Some(int().map(|v| self.dont_route = v != 0)),
+            SockOpt::OobInline => Some(int().map(|v| self.oob_inline = v != 0)),
+            SockOpt::RcvLowat => Some(int().map(|v| self.rcvlowat = normalize_rcvlowat(v))),
+            _ => None,
+        }
+    }
+
+    /// Set `SO_RCVLOWAT` with TCP's `tcp_set_rcvlowat` cap.
+    pub const fn set_tcp_rcvlowat(&mut self, value: i32, rcvbuf_or_rmem_max: i32) {
+        self.rcvlowat = normalize_tcp_rcvlowat(value, rcvbuf_or_rmem_max);
+    }
+
+    /// Read one of `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`,
+    /// or `SO_SNDLOWAT` (`1`); returns `None` for any other option.
+    pub const fn get(&self, opt: SockOpt) -> Option<OptVal> {
+        Some(match opt {
+            SockOpt::Debug => OptVal::Int(self.debug as i32),
+            SockOpt::DontRoute => OptVal::Int(self.dont_route as i32),
+            SockOpt::OobInline => OptVal::Int(self.oob_inline as i32),
+            SockOpt::RcvLowat => OptVal::Int(self.rcvlowat),
+            SockOpt::SndLowat => OptVal::Int(1),
+            _ => return None,
+        })
+    }
+}
+
 /// Socket timeout semantics decoded from a [`Timeval`]
 /// (`net/core/sock.c` `sock_set_timeout` / `sock_get_timeout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -125,8 +245,8 @@ pub enum Timeout {
     /// blocking operations return `EAGAIN` immediately).
     Immediate,
     /// Positive finite timeout duration (`0 < tv_sec < MAX_TIMEOUT_SECS` or
-    /// `tv_sec == 0 && tv_usec > 0`). Callers converting to ticks round
-    /// microseconds up (`DIV_ROUND_UP`).
+    /// `tv_sec == 0 && tv_usec > 0`), already quantized up to whole ticks
+    /// derived from [`TIMEOUT_HZ`] by [`Timeval::to_timeout`].
     Duration(Duration),
 }
 
@@ -185,13 +305,16 @@ impl Timeval {
         out
     }
 
-    /// Interpret this `timeval` per Linux `net/core/sock.c` `sock_set_timeout`.
+    /// Interpret this `timeval` per Linux v6.12 `net/core/sock.c`
+    /// (`sock_set_timeout`):
     ///
     /// - `tv_usec < 0 || tv_usec >= 1_000_000` -> `Err(Errno::EDOM)`;
     /// - `tv_sec < 0` -> `Ok(Timeout::Immediate)` (timeout 0, `EAGAIN` at once);
     /// - `(tv_sec == 0 && tv_usec == 0) || tv_sec >= MAX_TIMEOUT_SECS` ->
     ///   `Ok(Timeout::Infinite)`;
-    /// - otherwise -> `Ok(Timeout::Duration(..))`.
+    /// - otherwise -> `Ok(Timeout::Duration(..))` quantized up to whole ticks
+    ///   derived from [`TIMEOUT_HZ`] (`DIV_ROUND_UP(tv_usec, USEC_PER_SEC / HZ)`),
+    ///   so `{0, 1}` stores 1 ms and reads back `{0, 1000}` via `to_timeval`.
     pub fn to_timeout(self) -> Result<Timeout, Errno> {
         if self.tv_usec < 0 || self.tv_usec >= USEC_PER_SEC {
             return Err(Errno::EDOM);
@@ -201,7 +324,13 @@ impl Timeval {
         } else if (self.tv_sec == 0 && self.tv_usec == 0) || self.tv_sec >= MAX_TIMEOUT_SECS {
             Ok(Timeout::Infinite)
         } else {
-            Ok(Timeout::Duration(Duration::new(self.tv_sec as u64, (self.tv_usec as u32) * 1_000)))
+            let rounded_usec = (self.tv_usec as u64).div_ceil(TICK_USECS) * TICK_USECS;
+            let (secs, usec) = if rounded_usec >= USEC_PER_SEC as u64 {
+                ((self.tv_sec as u64) + 1, 0)
+            } else {
+                (self.tv_sec as u64, rounded_usec as u32)
+            };
+            Ok(Timeout::Duration(Duration::new(secs, usec * 1_000)))
         }
     }
 }

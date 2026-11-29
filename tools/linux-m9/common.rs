@@ -219,6 +219,7 @@ pub const SYS_GETPEERNAME: u64 = 52;
 pub const SYS_SOCKETPAIR: u64 = 53;
 pub const SYS_SETSOCKOPT: u64 = 54;
 pub const SYS_GETSOCKOPT: u64 = 55;
+pub const SYS_FCNTL: u64 = 72;
 pub const SYS_GETRESUID: u64 = 118;
 pub const SYS_GETRESGID: u64 = 120;
 pub const SYS_EPOLL_CREATE: u64 = 213;
@@ -248,6 +249,7 @@ pub const EFAULT: i64 = -14;
 pub const EXDEV: i64 = -18;
 pub const EINVAL: i64 = -22;
 pub const EPIPE: i64 = -32;
+pub const EDOM: i64 = -33;
 pub const ENOSYS: i64 = -38;
 pub const ELOOP: i64 = -40;
 pub const EDESTADDRREQ: i64 = -89;
@@ -256,6 +258,7 @@ pub const ENOPROTOOPT: i64 = -92;
 pub const EPROTONOSUPPORT: i64 = -93;
 pub const EOPNOTSUPP: i64 = -95;
 pub const EAFNOSUPPORT: i64 = -97;
+pub const EADDRINUSE: i64 = -98;
 pub const ECONNRESET: i64 = -104;
 pub const EISCONN: i64 = -106;
 pub const ENOTCONN: i64 = -107;
@@ -286,22 +289,54 @@ pub const IPPROTO_ICMPV6: u64 = 58;
 pub const SOL_SOCKET: u64 = 1;
 pub const SOL_RAW: u64 = 255;
 
+pub const SO_DEBUG: u64 = 1;
 pub const SO_REUSEADDR: u64 = 2;
+pub const SO_TYPE: u64 = 3;
 pub const SO_ERROR: u64 = 4;
+pub const SO_DONTROUTE: u64 = 5;
+pub const SO_BROADCAST: u64 = 6;
 pub const SO_SNDBUF: u64 = 7;
+pub const SO_RCVBUF: u64 = 8;
+pub const SO_KEEPALIVE: u64 = 9;
+pub const SO_OOBINLINE: u64 = 10;
 pub const SO_LINGER: u64 = 13;
 pub const SO_REUSEPORT: u64 = 15;
+pub const SO_PASSCRED: u64 = 16;
+pub const SO_PEERCRED: u64 = 17;
+pub const SO_RCVLOWAT: u64 = 18;
+pub const SO_SNDLOWAT: u64 = 19;
+pub const SO_RCVTIMEO_OLD: u64 = 20;
+pub const SO_SNDTIMEO_OLD: u64 = 21;
 pub const SO_ACCEPTCONN: u64 = 30;
+pub const SO_SNDBUFFORCE: u64 = 32;
+pub const SO_RCVBUFFORCE: u64 = 33;
+pub const SO_PROTOCOL: u64 = 38;
+pub const SO_DOMAIN: u64 = 39;
+pub const SO_RCVTIMEO_NEW: u64 = 66;
+pub const SO_SNDTIMEO_NEW: u64 = 67;
+
+pub const TCP_NODELAY: u64 = 1;
+pub const TCP_MAXSEG: u64 = 2;
+pub const TCP_CORK: u64 = 3;
+pub const TCP_KEEPIDLE: u64 = 4;
+pub const TCP_KEEPINTVL: u64 = 5;
+pub const TCP_KEEPCNT: u64 = 6;
+pub const TCP_QUICKACK: u64 = 12;
+pub const TCP_USER_TIMEOUT: u64 = 18;
 
 pub const PROT_READ: u64 = 1;
 pub const PROT_WRITE: u64 = 2;
 pub const MAP_PRIVATE: u64 = 0x02;
 pub const MAP_ANONYMOUS: u64 = 0x20;
 
+pub const IP_TOS: u64 = 1;
 pub const IP_TTL: u64 = 2;
+pub const IP_RECVERR: u64 = 11;
 pub const ICMPV6_FILTER: u64 = 1;
 pub const IPV6_CHECKSUM: u64 = 7;
 pub const IPV6_UNICAST_HOPS: u64 = 16;
+pub const IPV6_RECVERR: u64 = 25;
+pub const IPV6_V6ONLY: u64 = 26;
 pub const IPV6_RECVHOPLIMIT: u64 = 51;
 pub const IPV6_HOPLIMIT: u64 = 52;
 
@@ -310,10 +345,13 @@ pub const SHUT_WR: u64 = 1;
 pub const SHUT_RDWR: u64 = 2;
 
 pub const MSG_PEEK: u64 = 0x0002;
+pub const MSG_CTRUNC: u64 = 0x0008;
 pub const MSG_TRUNC: u64 = 0x0020;
 pub const MSG_DONTWAIT: u64 = 0x0040;
 pub const MSG_WAITALL: u64 = 0x0100;
 pub const MSG_NOSIGNAL: u64 = 0x4000;
+pub const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
+pub const SCM_RIGHTS: i32 = 1;
 
 pub const POLLIN: i16 = 0x0001;
 pub const POLLOUT: i16 = 0x0004;
@@ -330,7 +368,13 @@ pub const SIG_IGN: u64 = 1;
 pub const SA_RESTORER: u64 = 0x0400_0000;
 pub const SA_RESTART: u64 = 0x1000_0000;
 
+pub const F_GETFD: u64 = 1;
+pub const F_GETFL: u64 = 3;
+pub const F_SETFL: u64 = 4;
+pub const FD_CLOEXEC: u64 = 1;
+pub const O_NONBLOCK: u64 = 0o4000;
 pub const FIONREAD: u64 = 0x541b;
+pub const FIONBIO: u64 = 0x5421;
 
 /// A `sockaddr_in`, `sockaddr_in6`, or `AF_UNSPEC` socket address as raw bytes.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -381,6 +425,16 @@ pub struct Iovec {
     pub iov_len: u64,
 }
 
+impl Iovec {
+    pub fn of(buf: &[u8]) -> Self {
+        Self { iov_base: buf.as_ptr() as u64, iov_len: buf.len() as u64 }
+    }
+
+    pub fn of_mut(buf: &mut [u8]) -> Self {
+        Self { iov_base: buf.as_mut_ptr() as u64, iov_len: buf.len() as u64 }
+    }
+}
+
 #[repr(C)]
 pub struct Msghdr {
     pub msg_name: u64,
@@ -392,6 +446,34 @@ pub struct Msghdr {
     pub msg_controllen: u64,
     pub msg_flags: u32,
     pub _pad1: u32,
+}
+
+impl Msghdr {
+    pub fn new(iov: &[Iovec]) -> Self {
+        Self {
+            msg_name: 0,
+            msg_namelen: 0,
+            _pad0: 0,
+            msg_iov: iov.as_ptr() as u64,
+            msg_iovlen: iov.len() as u64,
+            msg_control: 0,
+            msg_controllen: 0,
+            msg_flags: 0,
+            _pad1: 0,
+        }
+    }
+
+    pub fn with_name(mut self, ptr: u64, len: u32) -> Self {
+        self.msg_name = ptr;
+        self.msg_namelen = len;
+        self
+    }
+
+    pub fn with_control(mut self, ptr: u64, len: u64) -> Self {
+        self.msg_control = ptr;
+        self.msg_controllen = len;
+        self
+    }
 }
 
 /// Owned socket file descriptor closed on drop.
@@ -464,6 +546,29 @@ impl Socket {
         let mut len = bytes.len() as u32;
         let ret = self.call(SYS_GETSOCKOPT, [level, name, bytes.as_mut_ptr() as u64, &mut len as *mut u32 as u64, 0]);
         (ret, len)
+    }
+
+    pub fn set_int_opt(&self, level: u64, name: u64, val: i32) -> R {
+        self.set_opt(level, name, &val.to_le_bytes())
+    }
+
+    pub fn get_int_opt(&self, level: u64, name: u64) -> Result<i64, Fail> {
+        let mut bytes = [0u8; 4];
+        eq("int opt len", self.get_opt(level, name, &mut bytes)? as i64, 4)?;
+        Ok(i64::from(i32::from_le_bytes(bytes)))
+    }
+
+    pub fn set_linger(&self, onoff: i32, linger: i32) -> R {
+        let mut bytes = [0u8; 8];
+        bytes[..4].copy_from_slice(&onoff.to_le_bytes());
+        bytes[4..8].copy_from_slice(&linger.to_le_bytes());
+        self.set_opt(SOL_SOCKET, SO_LINGER, &bytes)
+    }
+
+    pub fn fionread(&self) -> Result<i32, Fail> {
+        let mut n: i32 = -1;
+        eq("ioctl(FIONREAD)", self.call(SYS_IOCTL, [FIONREAD, &mut n as *mut i32 as u64, 0, 0, 0]), 0)?;
+        Ok(n)
     }
 
     pub fn bind_raw(&self, addr: &[u8]) -> R {
@@ -1049,54 +1154,3 @@ pub fn pin_and_confirm(cpu: u32) -> R {
         }
     }
 }
-
-// C5 (#482): socket option, fcntl, ioctl and message constants.
-pub const SYS_FCNTL: u64 = 72;
-
-pub const EDOM: i64 = -33;
-pub const EADDRINUSE: i64 = -98;
-
-pub const F_GETFD: u64 = 1;
-pub const F_GETFL: u64 = 3;
-pub const F_SETFL: u64 = 4;
-pub const FD_CLOEXEC: u64 = 1;
-pub const O_NONBLOCK: u64 = 0o4000;
-pub const FIONBIO: u64 = 0x5421;
-
-pub const SO_DEBUG: u64 = 1;
-pub const SO_TYPE: u64 = 3;
-pub const SO_DONTROUTE: u64 = 5;
-pub const SO_BROADCAST: u64 = 6;
-pub const SO_RCVBUF: u64 = 8;
-pub const SO_KEEPALIVE: u64 = 9;
-pub const SO_OOBINLINE: u64 = 10;
-pub const SO_PASSCRED: u64 = 16;
-pub const SO_PEERCRED: u64 = 17;
-pub const SO_RCVLOWAT: u64 = 18;
-pub const SO_SNDLOWAT: u64 = 19;
-pub const SO_RCVTIMEO_OLD: u64 = 20;
-pub const SO_SNDTIMEO_OLD: u64 = 21;
-pub const SO_SNDBUFFORCE: u64 = 32;
-pub const SO_RCVBUFFORCE: u64 = 33;
-pub const SO_PROTOCOL: u64 = 38;
-pub const SO_DOMAIN: u64 = 39;
-pub const SO_RCVTIMEO_NEW: u64 = 66;
-pub const SO_SNDTIMEO_NEW: u64 = 67;
-
-pub const TCP_NODELAY: u64 = 1;
-pub const TCP_MAXSEG: u64 = 2;
-pub const TCP_CORK: u64 = 3;
-pub const TCP_KEEPIDLE: u64 = 4;
-pub const TCP_KEEPINTVL: u64 = 5;
-pub const TCP_KEEPCNT: u64 = 6;
-pub const TCP_QUICKACK: u64 = 12;
-pub const TCP_USER_TIMEOUT: u64 = 18;
-
-pub const IP_TOS: u64 = 1;
-pub const IP_RECVERR: u64 = 11;
-pub const IPV6_RECVERR: u64 = 25;
-pub const IPV6_V6ONLY: u64 = 26;
-
-pub const MSG_CTRUNC: u32 = 0x0008;
-pub const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
-pub const SCM_RIGHTS: i32 = 1;
