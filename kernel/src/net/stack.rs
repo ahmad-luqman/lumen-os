@@ -586,6 +586,9 @@ impl Drop for PausedWorker {
 }
 
 #[cfg(feature = "ktest")]
+pub(super) use test_support::resources_return_to;
+
+#[cfg(feature = "ktest")]
 mod test_support {
     use super::super::inet::Proto;
     use super::*;
@@ -767,7 +770,7 @@ crate::ktest!(
         let net = NetStack::get();
         let listener = listener(false)?;
         let waiter = Waker::new();
-        let _guard = subscribe(&listener, &waiter);
+        let listener_guard = subscribe(&listener, &waiter);
         // Positive control: held_by_me observes the actual acquiring thread.
         net.with(|_| {
             assert!(net.held_by_me());
@@ -780,7 +783,7 @@ crate::ktest!(
         kassert!(waiter.sequence.load(Ordering::SeqCst) != 0);
         // Inline shutdown must notify in this caller after dropping inner too.
         let inline = Waker::new();
-        let _guard = subscribe(&client, &inline);
+        let inline_guard = subscribe(&client, &inline);
         let before_query = inline.caller_wakes.load(Ordering::SeqCst);
         client.query(|s, id| s.readiness(id));
         kassert_eq!(inline.caller_wakes.load(Ordering::SeqCst), before_query);
@@ -794,6 +797,8 @@ crate::ktest!(
         kassert_eq!(inline.caller_wakes.load(Ordering::SeqCst), before + 1);
         client.release();
         kassert_eq!(inline.caller_wakes.load(Ordering::SeqCst), before + 1);
+        drop((listener_guard, inline_guard, accepted, client, listener));
+        resources_return_to((0, 0));
         Ok(())
     }
 );
@@ -901,6 +906,8 @@ crate::ktest!(
         kassert!(!entry.warned);
         kassert_eq!(entry.sock.strong_count(), 1);
         drop(inner);
+        drop((new, old));
+        resources_return_to((0, 0));
         Ok(())
     }
 );

@@ -67,11 +67,115 @@ struct Snapshot {
     can_send: bool,
     tuple: Option<Tuple>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AddrBind {
+    addr: IpAddress,
+    reuse_addr: bool,
+    reuse_port: bool,
+}
+impl AddrBind {
+    fn request(self) -> BindReq {
+        BindReq { addr: Some(self.addr), port: 0, reuse_addr: self.reuse_addr, reuse_port: self.reuse_port }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LocalBind {
+    /// Neither local address nor local port/identifier is locked.
+    None,
+    /// `SOCK_BINDADDR_LOCK` preserved across a `disconnect` that released an
+    /// ephemeral port/identifier: carries the locked address only (no port),
+    /// permitting a later explicit `bind` or implicit `connect`/`send`.
+    AddrOnly(AddrBind),
+    /// A port/identifier (or raw ICMP transport) is bound in `PortTable`.
+    /// `addr_locked` is Linux `SOCK_BINDADDR_LOCK` (set by an explicit `bind`
+    /// with a nonzero local address; `net/ipv4/af_inet.c:555`,
+    /// `net/ipv4/ping.c:447-454`).
+    Port { bound: Bound, addr_locked: bool },
+}
+impl LocalBind {
+    fn is_none(self) -> bool {
+        matches!(self, Self::None)
+    }
+    fn is_port(self) -> bool {
+        matches!(self, Self::Port { .. })
+    }
+    fn port_bound(self) -> Option<Bound> {
+        match self {
+            Self::Port { bound, .. } => Some(bound),
+            Self::None | Self::AddrOnly(_) => None,
+        }
+    }
+    fn addr(self) -> Option<IpAddress> {
+        match self {
+            Self::None => None,
+            Self::AddrOnly(a) => Some(a.addr),
+            Self::Port { bound, .. } => bound.addr,
+        }
+    }
+    fn iface(self) -> Option<IfaceId> {
+        self.addr().map(|a| if loopback(a) { IfaceId::Lo } else { IfaceId::Eth0 })
+    }
+}
+
+enum RetiredUdpSocket {
+    /// Kept in `interfaces[iface].sockets` while outgoing datagrams await
+    /// `poll_egress` (preserving smoltcp's `eth0` neighbor backoff metadata and
+    /// `poll_at` scheduling, including for zero-length datagrams). Never
+    /// receives new packets because `udp_action` only consults `live_entries()`.
+    Polling { handle: SocketHandle, deadline: Instant, zero_len: bool },
+    /// Removed from `SocketSet` (`count` freed); retained only while unread
+    /// RX datagrams remain for `owner`.
+    Detached(udp::Socket<'static>),
+}
+
+/// UDP transport whose ephemeral port was released by `disconnect`, retained
+/// in oldest-first FIFO order while pending TX awaits egress (`Polling`) or
+/// unread RX datagrams remain for `owner` (`Polling` or `Detached`).
+struct RetiredUdp {
+    owner: Option<SockId>,
+    iface: usize,
+    socket: RetiredUdpSocket,
+    _charge: Charge,
+}
+
+fn retired_udp_socket_mut<'a>(
+    interfaces: &'a mut [Option<InterfaceState>; 2],
+    r: &'a mut RetiredUdp,
+) -> &'a mut udp::Socket<'static> {
+    match &mut r.socket {
+        RetiredUdpSocket::Polling { handle, .. } => {
+            interfaces[r.iface].as_mut().unwrap().sockets.get_mut::<udp::Socket>(*handle)
+        }
+        RetiredUdpSocket::Detached(sock) => sock,
+    }
+}
+
+/// ICMP transport detached by `close` or `disconnect` while outgoing echo
+/// requests still await `poll_egress`. Kept in `SocketSet` until TX empties or
+/// `ORPHAN_TIMEOUT` expires; never read by any live entry (`observe` and
+/// `ping_recipient` consult `live_entries()` only, and smoltcp fans ICMP
+/// ingress out to every matching socket).
+struct RetiredIcmpTx {
+    iface: usize,
+    handle: SocketHandle,
+    /// Loopback AnyIP alias source override (`i == 0` only) for `poll_egress`.
+    source: Option<IpAddress>,
+    deadline: Instant,
+    _charge: Charge,
+}
+
+#[derive(Clone, Copy)]
+enum HeldIcmpOwner {
+    Live(usize),
+    Retired(usize),
+}
+
 struct Entry {
     id: SockId,
     proto: Proto,
     role: Role,
-    bound: Option<Bound>,
+    bound: LocalBind,
     options: Options,
     handles: [Option<SocketHandle>; 2],
     charges: [Option<Charge>; 2],
@@ -89,13 +193,9 @@ struct Entry {
     icmp_head: [Option<Vec<u8>>; 2],
     connect_reported: bool,
     auto_bound: bool,
-    /// Linux `SOCK_BINDADDR_LOCK`: set only by an explicit `bind` with a
-    /// nonzero local address (`net/ipv4/ping.c:451`). Shared with UDP, which
-    /// ignores it today (C3's bug, noted on #480).
-    bind_addr_lock: bool,
     /// Linux `SOCK_BINDPORT_LOCK`: set only by an explicit `bind` with a
-    /// nonzero port/identifier (`net/ipv4/ping.c:453`). Shared with UDP, which
-    /// ignores it today (C3's bug, noted on #480).
+    /// nonzero port/identifier (Linux v6.12 `net/ipv4/af_inet.c:557`,
+    /// `net/ipv4/ping.c:447-454`).
     bind_port_lock: bool,
     bind_order: u64,
     remote_mss: u16,
@@ -103,8 +203,8 @@ struct Entry {
     time_wait_acked: bool,
     last_arrival: Instant,
     keep_deadline: Option<Instant>,
-    // Closed sockets removed before a destructive smoltcp reset keep their
-    // original buffers here. Storage for this enum is reserved with entries.
+    // Closed TCP sockets removed before a destructive smoltcp reset keep their
+    // original buffers here. Storage is reserved with entries.
     retired: Option<tcp::Socket<'static>>,
     fin_wait_since: Option<Instant>,
     fin_received: bool,
@@ -113,6 +213,9 @@ struct Entry {
     keep_probes: u32,
     icmp_destinations: [Destinations; 2],
     raw_ident: Option<u16>,
+    /// Tracks whether a zero-length UDP datagram was queued on each interface
+    /// since the last disconnect (`send_queue()` reports 0 payload bytes for it).
+    udp_zero_tx: [bool; 2],
 }
 // ICMP metadata in smoltcp contains only the source. Keep one destination
 // alongside each of its eight receive slots, including queued alias traffic.
@@ -157,7 +260,7 @@ impl Entry {
             id,
             proto,
             role: Role::Fresh,
-            bound: None,
+            bound: LocalBind::None,
             options: Options::default(),
             handles: [None; 2],
             charges: [None, None],
@@ -175,7 +278,6 @@ impl Entry {
             icmp_head: [None, None],
             connect_reported: false,
             auto_bound: false,
-            bind_addr_lock: false,
             bind_port_lock: false,
             bind_order: 0,
             remote_mss: 536,
@@ -191,6 +293,7 @@ impl Entry {
             keep_probes: 0,
             icmp_destinations: [Destinations::default(); 2],
             raw_ident: None,
+            udp_zero_tx: [false; 2],
         }
     }
 }
@@ -259,10 +362,17 @@ pub struct Stack<D: NetDevice> {
     frame: Vec<u8>,
     empty: SocketSet<'static>,
     // Loopback alias ICMP sockets need a source override during egress.
-    held_icmp: Vec<(usize, icmp::Socket<'static>)>,
+    held_icmp: Vec<(HeldIcmpOwner, IpAddress, icmp::Socket<'static>)>,
     // Aborted TCP handles detached by `disconnect`, kept until their RST leaves
     // on `poll_egress` or `ORPHAN_TIMEOUT` expires (bounded by total transport slots).
     rst_orphans: Vec<RstOrphan>,
+    // ICMP handles detached by `close` or `disconnect` while echo requests
+    // await `poll_egress`, bounded by total transport slots (`2 * NET_SOCKETS`).
+    retired_icmp: Vec<RetiredIcmpTx>,
+    // Preallocated FIFO of UDP transports whose ephemeral port was released by
+    // `disconnect` or `close`: up to `2 * NET_SOCKETS` `Polling` handles
+    // draining TX plus up to `NET_SOCKETS` `Detached` RX-only queues, read oldest first.
+    retired_udp: Vec<RetiredUdp>,
     now: Instant,
     next_poll: [Option<Instant>; 2],
     socket_deadline: Option<Instant>,
@@ -306,6 +416,8 @@ impl<D: NetDevice> Stack<D> {
             empty: SocketSet::new(filled(1, || SocketStorage::EMPTY)?),
             held_icmp: reserved(NET_SOCKETS)?,
             rst_orphans: reserved(2 * NET_SOCKETS)?,
+            retired_icmp: reserved(2 * NET_SOCKETS)?,
+            retired_udp: reserved(3 * NET_SOCKETS)?,
             now,
             next_poll: [None; 2],
             socket_deadline: None,
@@ -450,7 +562,7 @@ impl<D: NetDevice> Stack<D> {
             return Err(NetError::NetUnreach);
         }
         let iface = self.route(remote.addr)?;
-        if e.bound.is_some_and(|b| b.addr.is_some()) && e.iface.is_some_and(|f| f != iface) {
+        if e.bound.addr().is_some() && e.iface.is_some_and(|f| f != iface) {
             return Err(NetError::NetUnreach);
         }
         Ok((remote, iface))
@@ -510,7 +622,7 @@ impl<D: NetDevice> Stack<D> {
         };
         match operation {
             PrepFor::Bind(req) => {
-                if e.proto == Proto::Tcp || e.bound.is_some() {
+                if e.proto == Proto::Tcp || e.bound.is_port() {
                     0
                 } else {
                     self.coverage_count(req.addr)
@@ -559,10 +671,13 @@ impl<D: NetDevice> Stack<D> {
         self.ports.expire(now);
         let explicit_port = req.port != 0;
         let e = self.entry(id)?;
+        let was_addr_only = matches!(e.bound, LocalBind::AddrOnly(_));
         let mut req = Bound::new(req, e.options.v6, e.options.v6only);
-        let rebind_ping_ident =
-            !explicit && e.proto == (Proto::IcmpEcho { raw: false }) && e.bound.is_some_and(|b| b.port == 0);
-        if e.bound.is_some() && !rebind_ping_ident {
+        // Linux v6.12 net/ipv4/af_inet.c:528 (`__inet_bind`) rejects only when
+        // `inet_num != 0`; after `disconnect` unhashes a port/identifier while
+        // keeping `SOCK_BINDADDR_LOCK` (`LocalBind::AddrOnly`), both an
+        // explicit `bind` and an implicit `connect`/`send` may bind a port.
+        if e.bound.is_port() {
             return Err(NetError::Inval);
         }
         if let Some(addr) = req.addr {
@@ -612,15 +727,15 @@ impl<D: NetDevice> Stack<D> {
         self.bind_order += 1;
         let order = self.bind_order;
         let e = self.entry_mut(id)?;
-        e.bound = Some(bound);
+        let addr_locked = if explicit { bound.addr.is_some() } else { was_addr_only };
+        e.bound = LocalBind::Port { bound, addr_locked };
         if explicit {
-            e.bind_addr_lock = bound.addr.is_some();
             e.bind_port_lock = explicit_port;
         }
         e.bind_order = order;
         e.options.v6 = bound.v6;
         e.options.v6only = bound.v6only;
-        e.iface = bound_iface(Some(bound));
+        e.iface = e.bound.iface();
         self.touch(id);
         Ok(())
     }
@@ -645,7 +760,7 @@ impl<D: NetDevice> Stack<D> {
     }
     fn missing_datagram(&mut self, id: SockId, i: usize, mut prep: ConnectPrep) -> Result<(), NetError> {
         let e = self.entry(id)?;
-        let req = e.bound.ok_or(NetError::Inval)?;
+        let req = e.bound.port_bound().ok_or(NetError::Inval)?;
         configure_datagram(&mut prep, e.proto, req, i, e.options.ttl)?;
         self.install_datagram(id, i, prep)
     }
@@ -705,14 +820,14 @@ impl<D: NetDevice> Stack<D> {
             if self.interfaces[i].as_ref().unwrap().count == NET_SOCKETS {
                 return Err(NetError::NoBufs);
             }
-            let req = match bound {
+            let req = match bound.port_bound() {
                 Some(b) => b,
                 None => self.ports.bind(id, proto, Bound::new(BindReq::default(), v6, e.options.v6only))?,
             };
             let s = self.interfaces[i].as_mut().unwrap();
             let endpoint = IpListenEndpoint { addr: req.addr, port: req.port };
             if p.socket.connect(s.iface.context(), remote, endpoint).is_err() {
-                if bound.is_none() {
+                if !bound.is_port() {
                     self.ports.release(id);
                 }
                 return Err(NetError::AddrNotAvail);
@@ -721,7 +836,7 @@ impl<D: NetDevice> Stack<D> {
             // do not install or transmit the prepared SYN until it is unique.
             let tuple = Tuple { local: p.socket.local_endpoint().unwrap(), remote };
             if self.tcp_tuple_in_use(i, tuple, now) {
-                if bound.is_none() {
+                if !bound.is_port() {
                     self.ports.release(id);
                 }
                 return Err(NetError::AddrNotAvail);
@@ -730,12 +845,12 @@ impl<D: NetDevice> Stack<D> {
             let e = self.entry_mut(id)?;
             e.handles[i] = Some(h);
             e.charges[i] = Some(c);
-            e.bound = Some(req);
+            e.bound = LocalBind::Port { bound: req, addr_locked: false };
             e.last_arrival = now;
             e.rd = false;
             e.wr = false;
             e.error = None;
-            e.auto_bound = bound.is_none();
+            e.auto_bound = !bound.is_port();
             e.peer = Some(remote);
             e.iface = Some(iface);
             e.options.v6 = v6;
@@ -745,31 +860,36 @@ impl<D: NetDevice> Stack<D> {
             self.touch(id);
             return Err(NetError::InProgress);
         }
-        if let Some(b) = bound {
-            if proto == (Proto::IcmpEcho { raw: false }) && b.port == 0 {
+        match bound {
+            LocalBind::AddrOnly(a) => match (proto, prep) {
+                (Proto::Udp, Some(ConnectPrep::Udp(p))) => {
+                    self.bind_inner(id, a.request(), Preps::Udp(&mut core::iter::once(p)), now, false)?
+                }
+                (Proto::IcmpEcho { raw: false }, Some(ConnectPrep::Icmp(p))) => {
+                    self.bind_inner(id, a.request(), Preps::Icmp(&mut core::iter::once(p)), now, false)?
+                }
+                (_, Some(_)) => return Err(NetError::Inval),
+                (_, None) => return Err(NetError::NoBufs),
+            },
+            LocalBind::Port { .. } => {
+                if self.entry(id)?.handles[i].is_none() {
+                    self.missing_datagram(id, i, prep.ok_or(NetError::NoBufs)?)?;
+                }
+            }
+            LocalBind::None => {
+                // Connecting selects one interface, unlike a wildcard bind.
+                let local = self.iface_addr(iface, remote.addr.is_ipv6()).ok_or(NetError::AddrNotAvail)?;
+                let req = BindReq { addr: Some(local), ..BindReq::default() };
                 match prep {
+                    Some(ConnectPrep::Udp(p)) => {
+                        self.bind_inner(id, req, Preps::Udp(&mut core::iter::once(p)), now, false)?
+                    }
                     Some(ConnectPrep::Icmp(p)) => {
-                        self.bind_inner(id, b.request(), Preps::Icmp(&mut core::iter::once(p)), now, false)?
+                        self.bind_inner(id, req, Preps::Icmp(&mut core::iter::once(p)), now, false)?
                     }
                     Some(_) => return Err(NetError::Inval),
                     None => return Err(NetError::NoBufs),
                 }
-            } else if self.entry(id)?.handles[i].is_none() {
-                self.missing_datagram(id, i, prep.ok_or(NetError::NoBufs)?)?;
-            }
-        } else {
-            // Connecting selects one interface, unlike a wildcard bind.
-            let local = self.iface_addr(iface, remote.addr.is_ipv6()).ok_or(NetError::AddrNotAvail)?;
-            let req = BindReq { addr: Some(local), ..BindReq::default() };
-            match prep {
-                Some(ConnectPrep::Udp(p)) => {
-                    self.bind_inner(id, req, Preps::Udp(&mut core::iter::once(p)), now, false)?
-                }
-                Some(ConnectPrep::Icmp(p)) => {
-                    self.bind_inner(id, req, Preps::Icmp(&mut core::iter::once(p)), now, false)?
-                }
-                Some(_) => return Err(NetError::Inval),
-                None => return Err(NetError::NoBufs),
             }
         }
         let e = self.entry_mut(id)?;
@@ -808,12 +928,15 @@ impl<D: NetDevice> Stack<D> {
     ///   sending a RST; `TimeWait`, `Closed`, and clean `Closing`/`LastAck`
     ///   send no RST and preserve any pending error. Explicit binds are kept,
     ///   auto-binds are released, and peer/connected/shutdown flags are reset.
-    /// - UDP / ICMP: clears the peer filter. For ping sockets without an
-    ///   explicit nonzero identifier bind (`SOCK_BINDPORT_LOCK`, Linux v6.12
-    ///   `net/ipv4/ping.c:451-453,1007`, `net/ipv4/udp.c:1950-1960`), also
-    ///   releases the auto-bound identifier and its transport storage while
-    ///   preserving an explicitly bound local address (`SOCK_BINDADDR_LOCK`)
-    ///   with port 0.
+    /// - UDP / ICMP: clears the peer filter. For UDP and ping sockets without an
+    ///   explicit nonzero port/identifier bind (`SOCK_BINDPORT_LOCK`, Linux v6.12
+    ///   `net/ipv4/udp.c:1950-1960`, `net/ipv4/ping.c:447-454,1007`), also
+    ///   releases the auto-bound port/identifier while preserving an explicitly
+    ///   bound local address (`SOCK_BINDADDR_LOCK`, `LocalBind::AddrOnly`). UDP
+    ///   keeps any already-queued RX datagrams in an oldest-first FIFO after
+    ///   releasing the port so `recv` still returns them, and keeps the
+    ///   transport polling for egress (while blocking new ingress) until any
+    ///   already-accepted outgoing datagrams drain or `ORPHAN_TIMEOUT` expires.
     pub fn disconnect(&mut self, id: SockId, now: Instant) -> Result<(), NetError> {
         self.now = now;
         let e = self.entry(id)?;
@@ -876,12 +999,22 @@ impl<D: NetDevice> Stack<D> {
             self.touch(id);
             return Ok(());
         }
-        let release_ping_binding = e.proto == (Proto::IcmpEcho { raw: false }) && !e.bind_port_lock;
+        let proto = e.proto;
+        let release_binding = proto.releases_ephemeral_on_disconnect() && !e.bind_port_lock;
         let handles = e.handles;
-        if release_ping_binding {
+        let bound_addr = e.bound.addr();
+        let zero_tx = e.udp_zero_tx;
+        if release_binding {
             for (i, h) in handles.into_iter().enumerate() {
                 if let Some(h) = h {
-                    self.interfaces[i].as_mut().unwrap().remove(h);
+                    let charge = self.entry_mut(id)?.charges[i].take().unwrap();
+                    if proto == Proto::Udp {
+                        self.retire_udp_handle(i, h, charge, Some(id), zero_tx[i], now);
+                    } else {
+                        let source =
+                            (i == 0).then(|| bound_addr.filter(|a| *a != loopback_addr(a.is_ipv6()))).flatten();
+                        self.retire_icmp_handle(i, h, charge, source, now);
+                    }
                 }
             }
             self.ports.release(id);
@@ -889,18 +1022,31 @@ impl<D: NetDevice> Stack<D> {
         let e = self.entry_mut(id)?;
         e.peer = None;
         e.connected = false;
-        if release_ping_binding {
-            e.bound = if e.bind_addr_lock { e.bound.map(|b| Bound { port: 0, ..b }) } else { None };
+        if release_binding {
+            e.bound = match e.bound {
+                LocalBind::Port { bound: b, addr_locked: true } => match b.addr {
+                    Some(addr) => {
+                        LocalBind::AddrOnly(AddrBind { addr, reuse_addr: b.reuse_addr, reuse_port: b.reuse_port })
+                    }
+                    None => LocalBind::None,
+                },
+                LocalBind::AddrOnly(a) => LocalBind::AddrOnly(a),
+                _ => LocalBind::None,
+            };
             e.handles = [None; 2];
             e.charges = [None, None];
-            e.iface = bound_iface(e.bound);
+            e.iface = e.bound.iface();
             e.heads = [Head::default(); 2];
             e.sequence = e.sequence.map(|n| n.wrapping_add(1));
             e.icmp_head = [None, None];
             e.icmp_destinations = [Destinations::default(); 2];
             e.bind_order = 0;
+            e.udp_zero_tx = [false; 2];
+            if proto == Proto::Udp {
+                self.filter_datagrams(id);
+            }
         } else {
-            e.iface = bound_iface(e.bound);
+            e.iface = e.bound.iface();
         }
         self.touch(id);
         Ok(())
@@ -1094,13 +1240,14 @@ impl<D: NetDevice> Stack<D> {
                     && e.handles[i]
                         .is_some_and(|h| sockets.get::<icmp::Socket>(h).recv_queue() > self.snapshots[e.id.index()].rx)
             })?
-            .bound?
+            .bound
+            .port_bound()?
             .port;
         self.live_entries()
             .filter(|e| {
                 e.proto == (Proto::IcmpEcho { raw: false })
                     && e.handles[i].is_some()
-                    && e.bound.is_some_and(|b| b.port == ident && b.addr.is_none_or(|a| a == destination))
+                    && e.bound.port_bound().is_some_and(|b| b.port == ident && b.addr.is_none_or(|a| a == destination))
                     && family_ok(e.options.v6, e.options.v6only, destination)
             })
             .max_by_key(|e| e.bind_order)
@@ -1135,13 +1282,13 @@ impl<D: NetDevice> Stack<D> {
                 if !matches!(e.role, Role::Listener { .. }) {
                     return false;
                 }
-                let req = e.bound.unwrap();
+                let req = e.bound.port_bound().unwrap();
                 req.port == tuple.local.port
                     && self.coverage(req.addr)[i]
                     && req.addr.is_none_or(|a| a == tuple.local.addr)
                     && family_ok(req.v6, req.v6only, tuple.local.addr)
             })
-            .min_by_key(|e| (e.bound.unwrap().addr.is_none(), e.bind_order));
+            .min_by_key(|e| (e.bound.port_bound().unwrap().addr.is_none(), e.bind_order));
         let Some(e) = listener else {
             return Syn::NoOwner;
         };
@@ -1252,6 +1399,27 @@ impl<D: NetDevice> Stack<D> {
                     pos += 1;
                 }
             }
+            let mut pos = 0;
+            while pos < self.retired_icmp.len() {
+                if self.retired_icmp[pos].iface == i {
+                    let o = self.retired_icmp.swap_remove(pos);
+                    self.interfaces[i].as_mut().unwrap().remove(o.handle);
+                } else {
+                    pos += 1;
+                }
+            }
+            let mut pos = 0;
+            while pos < self.retired_udp.len() {
+                if self.retired_udp[pos].iface == i
+                    && matches!(self.retired_udp[pos].socket, RetiredUdpSocket::Polling { .. })
+                {
+                    if self.detach_or_drop_polling_udp(pos) {
+                        pos += 1;
+                    }
+                } else {
+                    pos += 1;
+                }
+            }
         }
         for pos in (0..self.live.len()).rev() {
             let idx = self.live[pos];
@@ -1293,14 +1461,12 @@ impl<D: NetDevice> Stack<D> {
     }
     /// Effective local receive address, including a wildcard connect's source.
     fn udp_local_addr(&self, e: &Entry) -> Option<IpAddress> {
-        e.bound
-            .and_then(|b| b.addr)
-            .or_else(|| e.peer.and_then(|p| e.iface.and_then(|i| self.iface_addr(i, p.addr.is_ipv6()))))
+        e.bound.addr().or_else(|| e.peer.and_then(|p| e.iface.and_then(|i| self.iface_addr(i, p.addr.is_ipv6()))))
     }
     fn udp_accepts(&self, e: &Entry, i: usize, tuple: Tuple) -> bool {
         e.proto == Proto::Udp
             && e.handles[i].is_some()
-            && e.bound.is_some_and(|b| b.port == tuple.local.port)
+            && e.bound.port_bound().is_some_and(|b| b.port == tuple.local.port)
             && self.udp_local_addr(e).is_none_or(|a| a == tuple.local.addr)
             && family_ok(e.options.v6, e.options.v6only, tuple.local.addr)
             && e.peer.is_none_or(|p| p == tuple.remote)
@@ -1392,6 +1558,131 @@ impl<D: NetDevice> Stack<D> {
             }
         }
     }
+    fn detached_udp_count(&self) -> usize {
+        self.retired_udp.iter().filter(|r| matches!(r.socket, RetiredUdpSocket::Detached(_))).count()
+    }
+    /// Retires a UDP handle released by `disconnect` (`keep_rx_owner = Some(id)`)
+    /// or `close` (`keep_rx_owner = None`). Keeps the handle in `SocketSet`
+    /// (`Polling`) while any accepted outgoing datagram awaits `poll_egress`
+    /// (including zero-length datagrams), never receiving new packets because
+    /// `udp_action` consults `live_entries()` only; otherwise detaches for
+    /// unread RX (when `keep_rx_owner` is `Some`) or drops immediately.
+    fn retire_udp_handle(
+        &mut self,
+        i: usize,
+        h: SocketHandle,
+        charge: Charge,
+        keep_rx_owner: Option<SockId>,
+        zero_len: bool,
+        now: Instant,
+    ) {
+        let (tx_pending, h) = self.udp_handle_has_tx(i, h, zero_len, now);
+        if tx_pending {
+            let owner =
+                keep_rx_owner.filter(|_| self.interfaces[i].as_ref().unwrap().sockets.get::<udp::Socket>(h).can_recv());
+            // Capacity is `3 * NET_SOCKETS` (`2 * NET_SOCKETS` polling slots +
+            // `NET_SOCKETS` detached), so this push never allocates or drops TX.
+            self.retired_udp.push(RetiredUdp {
+                owner,
+                iface: i,
+                socket: RetiredUdpSocket::Polling { handle: h, deadline: now + ORPHAN_TIMEOUT, zero_len },
+                _charge: charge,
+            });
+        } else {
+            let state = self.interfaces[i].as_mut().unwrap();
+            let smoltcp::socket::Socket::Udp(sock) = state.sockets.remove(h) else {
+                unreachable!();
+            };
+            state.count -= 1;
+            if let Some(owner) = keep_rx_owner
+                && sock.can_recv()
+                && self.detached_udp_count() < NET_SOCKETS
+            {
+                self.retired_udp.push(RetiredUdp {
+                    owner: Some(owner),
+                    iface: i,
+                    socket: RetiredUdpSocket::Detached(sock),
+                    _charge: charge,
+                });
+            }
+        }
+    }
+    /// Retires an ICMP handle released by `close` or `disconnect`: keeps it in
+    /// `SocketSet` until any queued echo request (`send_queue() > 0`) leaves on
+    /// `poll_egress` or `ORPHAN_TIMEOUT` expires, otherwise removes immediately.
+    fn retire_icmp_handle(
+        &mut self,
+        i: usize,
+        h: SocketHandle,
+        charge: Charge,
+        source: Option<IpAddress>,
+        now: Instant,
+    ) {
+        let has_tx = self.interfaces[i].as_ref().unwrap().sockets.get::<icmp::Socket>(h).send_queue() > 0;
+        if has_tx {
+            // Bounded by total transport slots (`2 * NET_SOCKETS`), so pushing
+            // never allocates and never drops an accepted echo request.
+            self.retired_icmp.push(RetiredIcmpTx {
+                iface: i,
+                handle: h,
+                source,
+                deadline: now + ORPHAN_TIMEOUT,
+                _charge: charge,
+            });
+        } else {
+            self.interfaces[i].as_mut().unwrap().remove(h);
+        }
+    }
+    /// Reports whether UDP handle `h` on interface `i` still has a queued TX
+    /// packet (including zero-length datagrams, which `send_queue()` reports as
+    /// `0`). Leaves `h` untouched in `state.sockets` unless `zero_len` is set
+    /// and `send_queue() == 0`.
+    fn udp_handle_has_tx(&mut self, i: usize, h: SocketHandle, zero_len: bool, now: Instant) -> (bool, SocketHandle) {
+        let state = self.interfaces[i].as_mut().unwrap();
+        if state.sockets.get::<udp::Socket>(h).send_queue() > 0 {
+            return (true, h);
+        }
+        if !zero_len {
+            return (false, h);
+        }
+        let temp = self.empty.add(state.sockets.remove(h));
+        let pending = state.iface.poll_at(now, &self.empty).is_some();
+        let h = state.sockets.add(self.empty.remove(temp));
+        (pending, h)
+    }
+    /// Removes a `Polling` retired UDP transport from its `SocketSet` and
+    /// either transitions it in place to `Detached` (returning `true`) when
+    /// unread RX remains for its live owner, or removes and drops it (returning
+    /// `false`) to refund its charge immediately.
+    fn detach_or_drop_polling_udp(&mut self, pos: usize) -> bool {
+        let i = self.retired_udp[pos].iface;
+        let RetiredUdpSocket::Polling { handle, .. } = self.retired_udp[pos].socket else {
+            unreachable!();
+        };
+        let state = self.interfaces[i].as_mut().unwrap();
+        let smoltcp::socket::Socket::Udp(sock) = state.sockets.remove(handle) else {
+            unreachable!();
+        };
+        state.count -= 1;
+        let owner = self.retired_udp[pos].owner;
+        let has_rx = sock.can_recv();
+        if owner.is_some() && has_rx && self.detached_udp_count() < NET_SOCKETS {
+            self.retired_udp[pos].socket = RetiredUdpSocket::Detached(sock);
+            true
+        } else {
+            self.retired_udp.remove(pos);
+            if let Some(owner) = owner
+                && has_rx
+            {
+                if let Ok(e) = self.entry_mut(owner) {
+                    e.sequence[i] = e.sequence[i].wrapping_add(1);
+                }
+                self.filter_udp(owner);
+                self.mark(owner);
+            }
+            false
+        }
+    }
     fn reap_orphans(&mut self, i: usize, now: Instant) {
         let egress_ok = if i == 0 { !self.lo.full() } else { self.eth.as_ref().unwrap().tx_ready() };
         {
@@ -1428,6 +1719,55 @@ impl<D: NetDevice> Stack<D> {
                 {
                     let o = self.rst_orphans.swap_remove(pos);
                     self.interfaces[i].as_mut().unwrap().remove(o.handle);
+                } else {
+                    pos += 1;
+                }
+            }
+            let mut pos = 0;
+            while pos < self.retired_icmp.len() {
+                let o = &self.retired_icmp[pos];
+                if o.iface != i {
+                    pos += 1;
+                    continue;
+                }
+                let empty_tx =
+                    self.interfaces[i].as_ref().unwrap().sockets.get::<icmp::Socket>(o.handle).send_queue() == 0;
+                if now >= o.deadline || empty_tx {
+                    let o = self.retired_icmp.swap_remove(pos);
+                    self.interfaces[i].as_mut().unwrap().remove(o.handle);
+                } else {
+                    pos += 1;
+                }
+            }
+            let mut pos = 0;
+            while pos < self.retired_udp.len() {
+                let (iface, handle, deadline, zero_len) = match self.retired_udp[pos].socket {
+                    RetiredUdpSocket::Polling { handle, deadline, zero_len } => {
+                        (self.retired_udp[pos].iface, handle, deadline, zero_len)
+                    }
+                    RetiredUdpSocket::Detached(_) => {
+                        pos += 1;
+                        continue;
+                    }
+                };
+                if iface != i {
+                    pos += 1;
+                    continue;
+                }
+                let (still_pending, handle) = if now >= deadline {
+                    (false, handle)
+                } else if zero_len && !egress_ok {
+                    (true, handle)
+                } else {
+                    self.udp_handle_has_tx(i, handle, zero_len, now)
+                };
+                if let RetiredUdpSocket::Polling { handle: ref mut slot, .. } = self.retired_udp[pos].socket {
+                    *slot = handle;
+                }
+                if !still_pending {
+                    if self.detach_or_drop_polling_udp(pos) {
+                        pos += 1;
+                    }
                 } else {
                     pos += 1;
                 }
@@ -1510,6 +1850,11 @@ impl<D: NetDevice> Stack<D> {
             .live_entries()
             .flat_map(|e| e.deadline.into_iter().chain(e.keep_deadline))
             .chain(self.rst_orphans.iter().map(|o| o.deadline))
+            .chain(self.retired_icmp.iter().map(|o| o.deadline))
+            .chain(self.retired_udp.iter().filter_map(|r| match r.socket {
+                RetiredUdpSocket::Polling { deadline, .. } => Some(deadline),
+                RetiredUdpSocket::Detached(_) => None,
+            }))
             .min();
         self.next_poll = self.interfaces.each_mut().map(|s| s.as_mut().and_then(|s| s.iface.poll_at(now, &s.sockets)));
         // Egress can enqueue loopback packets after the ingress budget ran.
@@ -1531,20 +1876,34 @@ impl<D: NetDevice> Stack<D> {
         for &idx in &self.live {
             let e = self.entries[idx].as_ref().unwrap();
             if matches!(e.proto, Proto::IcmpEcho { .. })
-                && e.bound.and_then(|b| b.addr).is_some_and(|a| a != loopback_addr(a.is_ipv6()))
+                && let Some(source) = e.bound.addr().filter(|a| *a != loopback_addr(a.is_ipv6()))
                 && let Some(h) = e.handles[i]
             {
                 let smoltcp::socket::Socket::Icmp(socket) = state.sockets.remove(h) else { unreachable!() };
-                self.held_icmp.push((idx, socket));
+                self.held_icmp.push((HeldIcmpOwner::Live(idx), source, socket));
+            }
+        }
+        for (pos, r) in self.retired_icmp.iter().enumerate() {
+            if r.iface == i
+                && let Some(source) = r.source
+            {
+                let smoltcp::socket::Socket::Icmp(socket) = state.sockets.remove(r.handle) else { unreachable!() };
+                self.held_icmp.push((HeldIcmpOwner::Retired(pos), source, socket));
             }
         }
         state.iface.poll_egress(now, &mut self.lo, &mut state.sockets);
-        while let Some((idx, socket)) = self.held_icmp.pop() {
-            let e = self.entries[idx].as_mut().unwrap();
-            let source = e.bound.unwrap().addr.unwrap();
+        while let Some((owner, source, socket)) = self.held_icmp.pop() {
             let h = self.empty.add(socket);
             state.iface.poll_egress(now, &mut IcmpSource { device: &mut self.lo, source }, &mut self.empty);
-            e.handles[i] = Some(state.sockets.add(self.empty.remove(h)));
+            let h = state.sockets.add(self.empty.remove(h));
+            match owner {
+                HeldIcmpOwner::Live(idx) => {
+                    self.entries[idx].as_mut().unwrap().handles[i] = Some(h);
+                }
+                HeldIcmpOwner::Retired(pos) => {
+                    self.retired_icmp[pos].handle = h;
+                }
+            }
         }
     }
     fn note_sent(&mut self, i: usize) {
@@ -1636,7 +1995,9 @@ impl<D: NetDevice> Stack<D> {
         self.touch(id);
         Ok(())
     }
-    /// Closes an identity or transfers its TCP transport to bounded orphan cleanup; stale IDs do nothing.
+    /// Closes an identity or transfers its active transport to bounded orphan
+    /// cleanup (TCP FIN/RST orphans, or UDP/ICMP handles with accepted outgoing
+    /// packets awaiting egress); stale IDs do nothing.
     pub fn close(&mut self, id: SockId, linger_zero: bool, now: Instant) {
         self.now = now;
         let Ok(e) = self.entry(id) else {
@@ -1665,6 +2026,25 @@ impl<D: NetDevice> Stack<D> {
             e.deadline = Some(now + ORPHAN_TIMEOUT);
             self.touch(id);
         } else {
+            let e = self.entry_mut(id).unwrap();
+            let proto = e.proto;
+            let handles = core::mem::take(&mut e.handles);
+            let charges = core::mem::take(&mut e.charges);
+            let zero_tx = e.udp_zero_tx;
+            let bound_addr = e.bound.addr();
+            for (i, (h, c)) in handles.into_iter().zip(charges).enumerate() {
+                if let (Some(h), Some(charge)) = (h, c) {
+                    if proto == Proto::Udp {
+                        self.retire_udp_handle(i, h, charge, None, zero_tx[i], now);
+                    } else if matches!(proto, Proto::IcmpEcho { .. }) {
+                        let source =
+                            (i == 0).then(|| bound_addr.filter(|a| *a != loopback_addr(a.is_ipv6()))).flatten();
+                        self.retire_icmp_handle(i, h, charge, source, now);
+                    } else {
+                        self.interfaces[i].as_mut().unwrap().remove(h);
+                    }
+                }
+            }
             self.remove(id, false, self.now);
         }
         self.update_shortfalls();
@@ -1703,6 +2083,22 @@ impl<D: NetDevice> Stack<D> {
         }
         if e.retired.is_some() {
             self.interfaces[e.iface.unwrap().index()].as_mut().unwrap().count -= 1;
+        }
+        let mut pos = 0;
+        while pos < self.retired_udp.len() {
+            if self.retired_udp[pos].owner == Some(id) {
+                match self.retired_udp[pos].socket {
+                    RetiredUdpSocket::Polling { .. } => {
+                        self.retired_udp[pos].owner = None;
+                        pos += 1;
+                    }
+                    RetiredUdpSocket::Detached(_) => {
+                        self.retired_udp.remove(pos);
+                    }
+                }
+            } else {
+                pos += 1;
+            }
         }
         if time_wait {
             self.ports.time_wait(id, e.time_wait_until.unwrap_or(now + TIME_WAIT), tuple);
@@ -1812,19 +2208,21 @@ impl<D: NetDevice> Stack<D> {
     pub fn local_endpoint(&self, id: SockId) -> Option<IpEndpoint> {
         let e = self.entry(id).ok()?;
         let ep = if e.proto == Proto::Tcp { self.tcp_ref(id).ok().and_then(tcp::Socket::local_endpoint) } else { None };
-        ep.or_else(|| {
-            e.bound.map(|b| {
+        ep.or_else(|| match e.bound {
+            LocalBind::None => None,
+            LocalBind::AddrOnly(a) => Some(IpEndpoint::new(a.addr, 0)),
+            LocalBind::Port { bound: b, .. } => {
                 let connected_addr =
                     e.peer.and_then(|p| e.iface.and_then(|iface| self.iface_addr(iface, p.addr.is_ipv6())));
-                IpEndpoint::new(
+                Some(IpEndpoint::new(
                     b.addr.or(connected_addr).unwrap_or(if b.v6 {
                         IpAddress::Ipv6(Ipv6Address::UNSPECIFIED)
                     } else {
                         IpAddress::Ipv4(Ipv4Address::UNSPECIFIED)
                     }),
                     b.port,
-                )
-            })
+                ))
+            }
         })
         .map(|p| reported(p, e.options.v6))
     }
@@ -2059,7 +2457,7 @@ impl<D: NetDevice> Stack<D> {
 impl<D: NetDevice> Stack<D> {
     fn pool_needed(&self, id: SockId, backlog: usize) -> [usize; 2] {
         let e = self.entry(id).unwrap();
-        let coverage = self.coverage(e.bound.and_then(|b| b.addr));
+        let coverage = self.coverage(e.bound.addr());
         core::array::from_fn(
             |i| if coverage[i] { pool_target(backlog).saturating_sub(self.pool_count(id, i)) } else { 0 },
         )
@@ -2086,7 +2484,7 @@ impl<D: NetDevice> Stack<D> {
         if !matches!(e.role, Role::Fresh | Role::Listener { .. }) {
             return Err(NetError::Inval);
         }
-        let req = e.bound.unwrap_or(self.unbound_req(id)?);
+        let req = e.bound.port_bound().unwrap_or(self.unbound_req(id)?);
         let backlog = backlog.min(SOMAXCONN);
         let target = pool_target(backlog);
         let needed = self.pool_needed(id, backlog);
@@ -2129,7 +2527,7 @@ impl<D: NetDevice> Stack<D> {
         if let Err(err) = self.ports.listen(id) {
             if autobind {
                 self.ports.release(id);
-                self.entry_mut(id)?.bound = None;
+                self.entry_mut(id)?.bound = LocalBind::None;
             }
             return Err(err);
         }
@@ -2160,7 +2558,7 @@ impl<D: NetDevice> Stack<D> {
     }
     fn install_pool(&mut self, id: SockId, iface: IfaceId, mut prep: TcpPrep, now: Instant) -> Result<(), NetError> {
         let parent = self.entry(id)?;
-        let req = parent.bound.ok_or(NetError::Inval)?;
+        let req = parent.bound.port_bound().ok_or(NetError::Inval)?;
         let options = parent.options;
         let i = iface.index();
         if self.interfaces[i].as_ref().is_none_or(|s| s.count == NET_SOCKETS) {
@@ -2182,7 +2580,7 @@ impl<D: NetDevice> Stack<D> {
             }
         };
         let e = self.entry_mut(child)?;
-        e.bound = Some(req);
+        e.bound = LocalBind::Port { bound: req, addr_locked: false };
         e.options = options;
         e.last_arrival = now;
         e.role = Role::Pool(id);
@@ -2211,7 +2609,7 @@ impl<D: NetDevice> Stack<D> {
         let Role::Listener { backlog, .. } = e.role else {
             return 0;
         };
-        if self.queued(id) > backlog || !self.coverage(e.bound.unwrap().addr)[iface.index()] {
+        if self.queued(id) > backlog || !self.coverage(e.bound.addr())[iface.index()] {
             return 0;
         }
         pool_target(backlog).saturating_sub(self.pool_count(id, iface.index()))
@@ -2273,7 +2671,7 @@ impl<D: NetDevice> Stack<D> {
             self.interfaces[i].as_mut().unwrap().count -= 1;
         }
         let e = self.entry_mut(id)?;
-        let bound = (!e.auto_bound).then_some(e.bound).flatten();
+        let bound = if e.auto_bound { LocalBind::None } else { e.bound };
         let options = e.options;
         let order = e.bind_order;
         let sequence = e.sequence.map(|n| n.wrapping_add(1));
@@ -2282,7 +2680,7 @@ impl<D: NetDevice> Stack<D> {
         e.options = options;
         e.bound = bound;
         e.bind_order = order;
-        e.iface = bound_iface(bound);
+        e.iface = bound.iface();
         if bound.is_none() {
             self.ports.release(id);
         }
@@ -2345,7 +2743,7 @@ impl<D: NetDevice> Stack<D> {
             self.touch(id);
             return Ok(n);
         }
-        // Linux net/ipv4/udp.c:1059 checks the absolute IPv4 length before
+        // Linux v6.12 net/ipv4/udp.c:1081 checks the absolute IPv4 length before
         // looking for a destination (the IPv6 path has a larger outer limit).
         if e.proto == Proto::Udp && !e.options.v6 && data.len() > 65535 {
             return Err(NetError::MsgSize);
@@ -2368,24 +2766,24 @@ impl<D: NetDevice> Stack<D> {
             return Err(NetError::Inval);
         }
         match self.entry(id)?.bound {
-            None => {
+            LocalBind::None => {
                 let mut req = self.unbound_req(id)?;
                 if proto == (Proto::IcmpEcho { raw: true }) {
                     req.port = u16::from_be_bytes([data[4], data[5]]);
                 }
                 self.bind_inner(id, req.request(), preps, now, false)?;
             }
-            Some(b) if proto == (Proto::IcmpEcho { raw: false }) && b.port == 0 => {
-                self.bind_inner(id, b.request(), preps, now, false)?;
+            LocalBind::AddrOnly(a) => {
+                self.bind_inner(id, a.request(), preps, now, false)?;
             }
-            Some(_) if self.entry(id)?.handles[i].is_none() => {
+            LocalBind::Port { .. } if self.entry(id)?.handles[i].is_none() => {
                 self.missing_datagram(id, i, preps.next().ok_or(NetError::NoBufs)?)?;
             }
-            Some(_) => {}
+            LocalBind::Port { .. } => {}
         }
         let e = self.entry(id)?;
         let h = e.handles[i].ok_or(NetError::NoBufs)?;
-        let ident = e.bound.unwrap().port;
+        let ident = e.bound.port_bound().unwrap().port;
         match e.proto {
             Proto::Udp => {
                 let s = self.interfaces[i].as_mut().unwrap().sockets.get_mut::<udp::Socket>(h);
@@ -2396,6 +2794,9 @@ impl<D: NetDevice> Stack<D> {
                     udp::SendError::BufferFull => NetError::WouldBlock,
                     udp::SendError::Unaddressable => NetError::AddrNotAvail,
                 })?;
+                if data.is_empty() {
+                    self.entry_mut(id)?.udp_zero_tx[i] = true;
+                }
             }
             Proto::IcmpEcho { raw } => {
                 let s = self.interfaces[i].as_mut().unwrap().sockets.get_mut::<icmp::Socket>(h);
@@ -2434,7 +2835,9 @@ impl<D: NetDevice> Stack<D> {
             }
             let e = self.entry_mut(id)?;
             e.raw_ident = Some(ident);
-            e.bound.as_mut().unwrap().port = ident;
+            if let LocalBind::Port { bound: ref mut b, .. } = e.bound {
+                b.port = ident;
+            }
         }
         self.touch(id);
         Ok(data.len())
@@ -2447,32 +2850,63 @@ impl<D: NetDevice> Stack<D> {
         }
     }
     fn filter_udp(&mut self, id: SockId) {
-        let e = self.entries[id.index()].as_mut().unwrap();
-        for i in 0..2 {
-            e.heads[i] = Head::default();
-            let Some(h) = e.handles[i] else {
-                continue;
-            };
-            let socket = self.interfaces[i].as_mut().unwrap().sockets.get_mut::<udp::Socket>(h);
+        fn peek_head(socket: &mut udp::Socket<'static>, v6: bool, v6only: bool, head: &mut Head, sequence: &mut u64) {
             while let Ok((data, m)) = socket.peek() {
                 let from = m.endpoint;
-                if family_ok(e.options.v6, e.options.v6only, from.addr)
-                    && e.peer.is_none_or(|p| p == from)
-                    && (e.peer.is_none() || e.iface.is_none_or(|f| f.index() == i))
-                    && !e.rd
-                {
-                    e.heads[i] = Head { len: data.len(), from: Some(from), present: true };
+                if family_ok(v6, v6only, from.addr) {
+                    *head = Head { len: data.len(), from: Some(from), present: true };
                     break;
                 }
                 let _ = socket.recv();
-                e.sequence[i] = e.sequence[i].wrapping_add(1);
+                *sequence = sequence.wrapping_add(1);
             }
+        }
+        let e = self.entries[id.index()].as_ref().unwrap();
+        let v6 = e.options.v6;
+        let v6only = e.options.v6only;
+        // Peer filtering happens at ingress (`udp_accepts`), and Linux v6.12
+        // never checks `RCV_SHUTDOWN` on UDP enqueue (only on the wait path at
+        // `net/core/datagram.c:105` and `poll` at `net/ipv4/udp.c:2904`). Both
+        // pre-existing and post-`SHUT_RD` datagrams stay readable in oldest-first
+        // FIFO order: retired pre-disconnect transports first, then active handle.
+        for i in 0..2 {
+            let mut head = Head::default();
+            let mut seq = self.entries[id.index()].as_ref().unwrap().sequence[i];
+            while let Some(pos) = self.retired_udp.iter().position(|r| r.owner == Some(id) && r.iface == i) {
+                let sock = retired_udp_socket_mut(&mut self.interfaces, &mut self.retired_udp[pos]);
+                peek_head(sock, v6, v6only, &mut head, &mut seq);
+                if !sock.can_recv() {
+                    match self.retired_udp[pos].socket {
+                        RetiredUdpSocket::Detached(_) => {
+                            self.retired_udp.remove(pos);
+                        }
+                        RetiredUdpSocket::Polling { .. } => {
+                            self.retired_udp[pos].owner = None;
+                        }
+                    }
+                }
+                if head.present {
+                    break;
+                }
+            }
+            if !head.present
+                && let Some(h) = self.entries[id.index()].as_ref().unwrap().handles[i]
+            {
+                let socket = self.interfaces[i].as_mut().unwrap().sockets.get_mut::<udp::Socket>(h);
+                peek_head(socket, v6, v6only, &mut head, &mut seq);
+            }
+            let e = self.entries[id.index()].as_mut().unwrap();
+            e.heads[i] = head;
+            e.sequence[i] = seq;
         }
     }
     fn filter_icmp(&mut self, id: SockId, raw: bool) {
         let e = self.entries[id.index()].as_mut().unwrap();
+        // Linux v6.12 never checks `RCV_SHUTDOWN` on ping/raw ICMP enqueue
+        // (`net/core/datagram.c:105`); queued and later replies stay readable
+        // and EOF is returned only when the queue is empty.
         for i in 0..2 {
-            if e.heads[i].present && !e.rd {
+            if e.heads[i].present {
                 continue;
             }
             e.heads[i] = Head::default();
@@ -2484,12 +2918,11 @@ impl<D: NetDevice> Stack<D> {
             while let Ok((data, from)) = socket.recv() {
                 let destination = e.icmp_destinations[i].pop();
                 let local = destination.map(|(addr, _)| addr);
-                if e.rd
-                    || destination.is_some_and(|(_, deliver)| !deliver)
+                if destination.is_some_and(|(_, deliver)| !deliver)
                     || !matches!(data.first(), Some(0 | 8 | 128 | 129))
                     || !raw && matches!(data.first(), Some(8 | 128))
                     || !family_ok(e.options.v6, e.options.v6only, from)
-                    || e.bound.and_then(|b| b.addr).is_some_and(|addr| local != Some(addr))
+                    || e.bound.addr().is_some_and(|addr| local != Some(addr))
                     || raw && e.peer.is_some_and(|p| p.addr != from)
                 {
                     continue;
@@ -2547,20 +2980,31 @@ impl<D: NetDevice> Stack<D> {
         }
         let head = e.heads[i];
         let from = head.from.map(|p| reported(p, e.options.v6));
-        let h = e.handles[i].ok_or(NetError::Inval)?;
+        let proto = e.proto;
+        let h = e.handles[i];
         let copied = buf.len().min(head.len);
-        if e.proto == Proto::Udp {
-            let data = self.interfaces[i]
-                .as_mut()
-                .unwrap()
-                .sockets
-                .get_mut::<udp::Socket>(h)
-                .peek()
-                .map(|(d, _)| d)
-                .map_err(|_| NetError::WouldBlock)?;
+        if proto == Proto::Udp {
+            let data = if let Some(r) = self.retired_udp.iter_mut().find(|r| r.owner == Some(id) && r.iface == i) {
+                retired_udp_socket_mut(&mut self.interfaces, r)
+                    .peek()
+                    .map(|(d, _)| d)
+                    .map_err(|_| NetError::WouldBlock)?
+            } else {
+                let h = h.ok_or(NetError::Inval)?;
+                self.interfaces[i]
+                    .as_mut()
+                    .unwrap()
+                    .sockets
+                    .get_mut::<udp::Socket>(h)
+                    .peek()
+                    .map(|(d, _)| d)
+                    .map_err(|_| NetError::WouldBlock)?
+            };
             buf[..copied].copy_from_slice(&data[..copied]);
         } else {
-            buf[..copied].copy_from_slice(&e.icmp_head[i].as_ref().unwrap()[..copied]);
+            let _ = h.ok_or(NetError::Inval)?;
+            buf[..copied]
+                .copy_from_slice(&self.entries[id.index()].as_ref().unwrap().icmp_head[i].as_ref().unwrap()[..copied]);
         }
         if !peek {
             self.consume(id, ticket)?;
@@ -2586,7 +3030,7 @@ impl<D: NetDevice> Stack<D> {
                 return Err(err);
             }
             let e = self.entry(id)?;
-            if e.proto == Proto::Udp && e.rd && !e.heads.iter().any(|h| h.present) {
+            if e.rd && !e.heads.iter().any(|h| h.present) {
                 let iface = e.iface.unwrap_or(IfaceId::Lo);
                 let ticket = RecvTicket { id, iface, sequence: e.sequence[iface.index()], bytes: 0 };
                 return Ok(Received { copied: 0, full_len: 0, from: None, ticket });
@@ -2648,12 +3092,27 @@ impl<D: NetDevice> Stack<D> {
                 }
             }
             Proto::Udp => {
-                let _ = self.interfaces[i]
-                    .as_mut()
-                    .unwrap()
-                    .sockets
-                    .get_mut::<udp::Socket>(h.ok_or(NetError::StaleTicket)?)
-                    .recv();
+                if let Some(pos) = self.retired_udp.iter().position(|r| r.owner == Some(id) && r.iface == i) {
+                    let sock = retired_udp_socket_mut(&mut self.interfaces, &mut self.retired_udp[pos]);
+                    let _ = sock.recv();
+                    if !sock.can_recv() {
+                        match self.retired_udp[pos].socket {
+                            RetiredUdpSocket::Detached(_) => {
+                                self.retired_udp.remove(pos);
+                            }
+                            RetiredUdpSocket::Polling { .. } => {
+                                self.retired_udp[pos].owner = None;
+                            }
+                        }
+                    }
+                } else {
+                    let _ = self.interfaces[i]
+                        .as_mut()
+                        .unwrap()
+                        .sockets
+                        .get_mut::<udp::Socket>(h.ok_or(NetError::StaleTicket)?)
+                        .recv();
+                }
             }
             Proto::IcmpEcho { .. } => {
                 self.entry_mut(id).unwrap().heads[i] = Head::default();
@@ -2697,10 +3156,6 @@ fn receive_frame<D: Device>(device: &mut D, frame: &mut [u8], now: Instant) -> O
 #[cfg(test)]
 #[path = "tests.rs"]
 mod tests;
-
-fn bound_iface(req: Option<Bound>) -> Option<IfaceId> {
-    req.and_then(|b| b.addr.map(|a| if loopback(a) { IfaceId::Lo } else { IfaceId::Eth0 }))
-}
 
 /// smoltcp 0.14 `set_hop_limit(Some(0))` panics even for IPv6 sockets
 /// (`socket/{icmp,udp,tcp}.rs`). Store and report 0 for `IPV6_UNICAST_HOPS`
@@ -2856,6 +3311,8 @@ mod diagnostic_tests {
             assert_ne!(second_ident, 0);
             assert_ne!(second_ident, first_ident);
             stack.close(id, false, Instant::ZERO);
+            assert!(budget.used() > 0, "accepted echo request stays charged until polled");
+            let _ = stack.poll_round(Instant::ZERO);
             assert_eq!(budget.used(), 0);
 
             // 2. Explicit zero-port bind with wildcard address: neither lock
@@ -2902,15 +3359,6 @@ mod diagnostic_tests {
             assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 0)));
             assert_eq!(stack.port_count(), 0);
             assert_eq!(budget.used(), 0);
-            assert_eq!(
-                stack.bind(
-                    id,
-                    BindReq { addr: Some(explicit_addr), port: 0, ..BindReq::default() },
-                    Preps::None,
-                    Instant::ZERO
-                ),
-                Err(NetError::Inval)
-            );
             assert_eq!(stack.preps_needed(id, PrepFor::Send(Some(peer))), 1);
             stack
                 .send(
@@ -2929,12 +3377,29 @@ mod diagnostic_tests {
             // identifier while preserving the explicitly bound address.
             stack.disconnect(id, Instant::ZERO).unwrap();
             assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 0)));
+            assert!(budget.used() > 0, "accepted echo request stays charged until polled");
+            let _ = stack.poll_round(Instant::ZERO);
+            assert_eq!(budget.used(), 0);
             assert_eq!(stack.preps_needed(id, PrepFor::Connect(peer)), 1);
             stack.connect(id, peer, Some(ConnectPrep::Icmp(prepare_icmp(budget).unwrap())), Instant::ZERO).unwrap();
             let reconnected = stack.local_endpoint(id).unwrap();
             assert_eq!(reconnected.addr, explicit_addr);
             assert_ne!(reconnected.port, 0);
             assert_ne!(reconnected.port, reallocated.port);
+            // Re-disconnect into AddrOnly state, then explicit bind with a
+            // nonzero identifier succeeds (Linux sets inet_num = 0 on unhash).
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            let explicit_req = BindReq { addr: Some(explicit_addr), port: 5000, ..BindReq::default() };
+            assert_eq!(stack.preps_needed(id, PrepFor::Bind(&explicit_req)), 1);
+            stack
+                .bind(id, explicit_req, Preps::Icmp(&mut [prepare_icmp(budget).unwrap()].into_iter()), Instant::ZERO)
+                .unwrap();
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 5000)));
+            // Now port-locked: a second explicit bind fails with EINVAL, and
+            // disconnect preserves the explicit identifier.
+            assert_eq!(stack.bind(id, explicit_req, Preps::None, Instant::ZERO), Err(NetError::Inval));
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 5000)));
             stack.close(id, false, Instant::ZERO);
             assert_eq!(budget.used(), 0);
 
@@ -3044,5 +3509,172 @@ mod diagnostic_tests {
         assert!(stack.changed().contains(&l));
         stack.close(l, false, Instant::ZERO);
         assert_eq!(budget.used(), 0);
+    }
+
+    #[test]
+    fn udp_disconnect_releases_unbound_port_and_keeps_explicit_bind() {
+        // Linux v6.12 net/ipv4/udp.c:1950-1960 (__udp_disconnect):
+        // release the auto-bound port unless SOCK_BINDPORT_LOCK was set by an
+        // explicit nonzero port bind, and keep an explicit nonzero local
+        // address under SOCK_BINDADDR_LOCK.
+        let sizes = BufSizes { rx: 4096, tx: 4096 };
+        for family in [Family::V4, Family::V6] {
+            let v6 = family == Family::V6;
+            let peer = IpEndpoint::new(loopback_addr(v6), 4321);
+
+            // 1. Connected-only UDP socket: disconnect releases the ephemeral port.
+            let mut stack =
+                Stack::<Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 480).unwrap();
+            let budget = Box::leak(Box::new(Budget::new(256_000)));
+            let id = stack.open(family, Proto::Udp).unwrap();
+            stack
+                .connect(id, peer, Some(ConnectPrep::Udp(prepare_udp(budget, sizes).unwrap())), Instant::ZERO)
+                .unwrap();
+            let first_port = stack.local_endpoint(id).unwrap().port;
+            assert!(EPHEMERAL.contains(&first_port), "{first_port}");
+            assert_eq!(stack.remote_endpoint(id), Some(peer));
+            assert_eq!(stack.port_count(), 1);
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            assert_eq!(stack.remote_endpoint(id), None);
+            assert_eq!(stack.local_endpoint(id), None);
+            assert_eq!(stack.port_count(), 0);
+            assert_eq!(budget.used(), 0);
+            assert_eq!(stack.send(id, b"hi", None, Preps::None, Instant::ZERO), Err(NetError::DestAddrReq));
+            assert_eq!(stack.preps_needed(id, PrepFor::Send(Some(peer))), 1);
+            stack
+                .send(
+                    id,
+                    b"hi",
+                    Some(peer),
+                    Preps::Udp(&mut [prepare_udp(budget, sizes).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            let second_port = stack.local_endpoint(id).unwrap().port;
+            assert!(EPHEMERAL.contains(&second_port), "{second_port}");
+            // Disconnect an unconnected send-auto-bound socket: releases its port
+            // immediately while keeping the transport charge until poll_round
+            // transmits the accepted datagram.
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            assert_eq!(stack.local_endpoint(id), None);
+            assert_eq!(stack.port_count(), 0);
+            assert!(budget.used() > 0);
+            assert_eq!(stack.socket_count(), 1);
+            let _ = stack.poll_round(Instant::ZERO);
+            assert_eq!(budget.used(), 0);
+            assert_eq!(stack.socket_count(), 0);
+            stack.close(id, false, Instant::ZERO);
+
+            // 2. Explicit zero-port wildcard bind: neither lock is set, so
+            //    disconnect releases the port and clears local_endpoint.
+            let id = stack.open(family, Proto::Udp).unwrap();
+            stack
+                .bind(
+                    id,
+                    BindReq { port: 0, ..BindReq::default() },
+                    Preps::Udp(&mut [prepare_udp(budget, sizes).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            assert!(EPHEMERAL.contains(&stack.local_endpoint(id).unwrap().port));
+            stack.connect(id, peer, None, Instant::ZERO).unwrap();
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            assert_eq!(stack.local_endpoint(id), None);
+            assert_eq!(stack.port_count(), 0);
+            assert_eq!(budget.used(), 0);
+            stack.close(id, false, Instant::ZERO);
+
+            // 3. Explicit nonzero address with zero port: SOCK_BINDADDR_LOCK
+            //    keeps the address with port 0 while releasing the port; the
+            //    next send or connect re-allocates a fresh ephemeral port on it.
+            let explicit_addr = if v6 { IpAddress::Ipv6(Ipv6Address::LOCALHOST) } else { IpAddress::v4(127, 0, 0, 2) };
+            let id = stack.open(family, Proto::Udp).unwrap();
+            stack
+                .bind(
+                    id,
+                    BindReq { addr: Some(explicit_addr), port: 0, ..BindReq::default() },
+                    Preps::Udp(&mut [prepare_udp(budget, sizes).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            let addr_port_before = stack.local_endpoint(id).unwrap().port;
+            assert!(EPHEMERAL.contains(&addr_port_before));
+            stack.connect(id, peer, None, Instant::ZERO).unwrap();
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            assert_eq!(stack.remote_endpoint(id), None);
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 0)));
+            assert_eq!(stack.port_count(), 0);
+            assert_eq!(budget.used(), 0);
+            assert_eq!(stack.preps_needed(id, PrepFor::Send(Some(peer))), 1);
+            stack
+                .send(
+                    id,
+                    b"ok",
+                    Some(peer),
+                    Preps::Udp(&mut [prepare_udp(budget, sizes).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            let reallocated = stack.local_endpoint(id).unwrap();
+            assert_eq!(reallocated.addr, explicit_addr);
+            assert!(EPHEMERAL.contains(&reallocated.port));
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 0)));
+            assert!(budget.used() > 0);
+            let _ = stack.poll_round(Instant::ZERO);
+            assert_eq!(budget.used(), 0);
+            assert_eq!(stack.preps_needed(id, PrepFor::Connect(peer)), 1);
+            stack
+                .connect(id, peer, Some(ConnectPrep::Udp(prepare_udp(budget, sizes).unwrap())), Instant::ZERO)
+                .unwrap();
+            let reconnected = stack.local_endpoint(id).unwrap();
+            assert_eq!(reconnected.addr, explicit_addr);
+            assert!(EPHEMERAL.contains(&reconnected.port));
+            // Re-disconnect into AddrOnly state, then explicit bind with a
+            // nonzero port succeeds (Linux sets inet_num = 0 on unhash).
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            let explicit_req = BindReq { addr: Some(explicit_addr), port: 5000, ..BindReq::default() };
+            assert_eq!(stack.preps_needed(id, PrepFor::Bind(&explicit_req)), 1);
+            stack
+                .bind(
+                    id,
+                    explicit_req,
+                    Preps::Udp(&mut [prepare_udp(budget, sizes).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 5000)));
+            assert_eq!(stack.bind(id, explicit_req, Preps::None, Instant::ZERO), Err(NetError::Inval));
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(explicit_addr, 5000)));
+            stack.close(id, false, Instant::ZERO);
+            assert_eq!(budget.used(), 0);
+
+            // 4. Explicit nonzero port bind: SOCK_BINDPORT_LOCK keeps port and
+            //    transport storage across disconnect.
+            let id = stack.open(family, Proto::Udp).unwrap();
+            stack
+                .bind(
+                    id,
+                    BindReq { port: 5480, ..BindReq::default() },
+                    Preps::Udp(&mut [prepare_udp(budget, sizes).unwrap()].into_iter()),
+                    Instant::ZERO,
+                )
+                .unwrap();
+            stack.connect(id, peer, None, Instant::ZERO).unwrap();
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(loopback_addr(v6), 5480)));
+            let used = budget.used();
+            stack.disconnect(id, Instant::ZERO).unwrap();
+            assert_eq!(stack.remote_endpoint(id), None);
+            let unspec =
+                if v6 { IpAddress::Ipv6(Ipv6Address::UNSPECIFIED) } else { IpAddress::Ipv4(Ipv4Address::UNSPECIFIED) };
+            assert_eq!(stack.local_endpoint(id), Some(IpEndpoint::new(unspec, 5480)));
+            assert_eq!(budget.used(), used);
+            assert_eq!(stack.send(id, b"hi", None, Preps::None, Instant::ZERO), Err(NetError::DestAddrReq));
+            stack.connect(id, peer, None, Instant::ZERO).unwrap();
+            assert_eq!(stack.local_endpoint(id).unwrap().port, 5480);
+            stack.close(id, false, Instant::ZERO);
+            assert_eq!(budget.used(), 0);
+        }
     }
 }

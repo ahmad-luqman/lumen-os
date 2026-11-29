@@ -288,9 +288,15 @@ pub const SOL_RAW: u64 = 255;
 
 pub const SO_REUSEADDR: u64 = 2;
 pub const SO_ERROR: u64 = 4;
+pub const SO_SNDBUF: u64 = 7;
 pub const SO_LINGER: u64 = 13;
 pub const SO_REUSEPORT: u64 = 15;
 pub const SO_ACCEPTCONN: u64 = 30;
+
+pub const PROT_READ: u64 = 1;
+pub const PROT_WRITE: u64 = 2;
+pub const MAP_PRIVATE: u64 = 0x02;
+pub const MAP_ANONYMOUS: u64 = 0x20;
 
 pub const IP_TTL: u64 = 2;
 pub const ICMPV6_FILTER: u64 = 1;
@@ -502,11 +508,27 @@ impl Socket {
         self.call(SYS_RECVFROM, [bytes.as_mut_ptr() as u64, bytes.len() as u64, flags, 0, 0])
     }
 
-    pub fn recvmsg(&self, bytes: &mut [u8], flags: u64) -> (i64, u32) {
+    pub fn recvfrom_addr(&self, bytes: &mut [u8], flags: u64, from: &mut [u8; 28]) -> (i64, u32) {
+        let mut from_len = from.len() as u32;
+        let ret = self.call(
+            SYS_RECVFROM,
+            [
+                bytes.as_mut_ptr() as u64,
+                bytes.len() as u64,
+                flags,
+                from.as_mut_ptr() as u64,
+                &mut from_len as *mut u32 as u64,
+            ],
+        );
+        (ret, from_len)
+    }
+
+    fn recvmsg_inner(&self, bytes: &mut [u8], flags: u64, from: Option<&mut [u8; 28]>) -> (i64, u32, u32) {
         let mut iov = Iovec { iov_base: bytes.as_mut_ptr() as u64, iov_len: bytes.len() as u64 };
+        let (msg_name, msg_namelen) = from.map_or((0, 0), |buf| (buf.as_mut_ptr() as u64, buf.len() as u32));
         let mut hdr = Msghdr {
-            msg_name: 0,
-            msg_namelen: 0,
+            msg_name,
+            msg_namelen,
             _pad0: 0,
             msg_iov: &mut iov as *mut Iovec as u64,
             msg_iovlen: 1,
@@ -516,7 +538,16 @@ impl Socket {
             _pad1: 0,
         };
         let ret = self.call(SYS_RECVMSG, [&mut hdr as *mut Msghdr as u64, flags, 0, 0, 0]);
-        (ret, hdr.msg_flags)
+        (ret, hdr.msg_flags, hdr.msg_namelen)
+    }
+
+    pub fn recvmsg(&self, bytes: &mut [u8], flags: u64) -> (i64, u32) {
+        let (ret, msg_flags, _) = self.recvmsg_inner(bytes, flags, None);
+        (ret, msg_flags)
+    }
+
+    pub fn recvmsg_addr(&self, bytes: &mut [u8], flags: u64, from: &mut [u8; 28]) -> (i64, u32, u32) {
+        self.recvmsg_inner(bytes, flags, Some(from))
     }
 }
 

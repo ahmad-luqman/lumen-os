@@ -107,6 +107,54 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
         assert f"{SERVICE_ADDRESS} " in hosts_out and "echo.lumen.test" in hosts_out, hosts_out
         assert "linux: /usr/bin/getent exit=0 " in hosts_out, hosts_out
         _tcp_over_eth0_and_loopback(m, net)  # C4 (#481)
+        # C3 (#480): dnsd on 127.0.0.1:53 answers musl's getaddrinfo (A, AAAA,
+        # NXDOMAIN, and NODATA) through the test copy's /etc/resolv.conf.
+        # Keep fd 3 open on the FIFO while dnsd runs so its per-reply stdout
+        # logs buffer cleanly without EPIPE and drain via `cat <&3` after exit.
+        dns_start = len(m.output)
+        m.send_line("linux /bin/busybox ash -s")
+        for line in (
+            "mkfifo /tmp/dnsd.fifo",
+            "/usr/local/bin/dnsd dns.lumen.test 127.0.0.42 2001:db8::42 > /tmp/dnsd.fifo &",
+            "pid=$!",
+            "exec 3</tmp/dnsd.fifo",
+            "read ready <&3",
+            'printf "DNSD:%s\\n" "$ready"',
+            "/usr/bin/getent ahosts dns.lumen.test; rc=$?",
+            "if /usr/bin/getent ahosts unknown.lumen.test >/dev/null 2>&1; then rc=99; else printf 'NX_%s\\n' OK; fi",
+            "kill $pid; wait $pid; cat <&3; exec 3<&-; rm -f /tmp/dnsd.fifo",
+            "mkfifo /tmp/dnsd2.fifo",
+            "/usr/local/bin/dnsd nodata.lumen.test 127.0.0.43 > /tmp/dnsd2.fifo &",
+            "pid2=$!",
+            "exec 3</tmp/dnsd2.fifo",
+            "read ready2 <&3",
+            'printf "DNSD2:%s\\n" "$ready2"',
+            "/usr/bin/getent ahosts nodata.lumen.test || rc=98",
+            "kill $pid2; wait $pid2; cat <&3; exec 3<&-; rm -f /tmp/dnsd2.fifo",
+            "exit $rc",
+        ):
+            m.send_line(line)
+        m.expect(r"linux: /bin/busybox exit=0 leaked_frames=-?\d+\n", 60)
+        m.expect(PROMPT, 10)
+        dns_out = m.output[dns_start:]
+        assert re.search(r"^DNSD:ready 127\.0\.0\.1:53\r?$", dns_out, re.MULTILINE), dns_out
+        assert re.search(r"^127\.0\.0\.42\s+", dns_out, re.MULTILINE), dns_out
+        assert re.search(r"^2001:db8::42\s+", dns_out, re.MULTILINE), dns_out
+        assert re.search(r"^NX_OK\r?$", dns_out, re.MULTILINE), dns_out
+        assert re.search(
+            r"^dnsd: reply NXDOMAIN unknown\.lumen\.test qtype=\d+\r?$", dns_out, re.MULTILINE
+        ), dns_out
+        assert re.search(r"^DNSD2:ready 127\.0\.0\.1:53\r?$", dns_out, re.MULTILINE), dns_out
+        assert re.search(r"^127\.0\.0\.43\s+", dns_out, re.MULTILINE), dns_out
+        assert not re.search(
+            r"^[0-9a-fA-F:]+:[0-9a-fA-F:]+\s+.*nodata\.lumen\.test\r?$", dns_out, re.MULTILINE
+        ), dns_out
+        assert re.search(
+            r"^dnsd: reply NOERROR nodata\.lumen\.test qtype=1\r?$", dns_out, re.MULTILINE
+        ), dns_out
+        assert re.search(
+            r"^dnsd: reply NODATA nodata\.lumen\.test qtype=28\r?$", dns_out, re.MULTILINE
+        ), dns_out
         assert unexpected_warnings(m.output) == [], m.output
         m.send_line("exit")
         assert m.wait_exit(10) == EXIT_SUCCESS
@@ -625,3 +673,62 @@ def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
         m.send_line("exit")
         assert m.wait_exit(10) == EXIT_SUCCESS
         m.close()
+
+
+def test_udp_datagrams_over_loopback(boot, artifacts, tmp_path):
+    """UDP over IPv4 and IPv6 loopback and eth0 MTU checks (M9 C3, #480)."""
+    require_user_network()
+    with NetFixture(artifacts=artifacts) as net:
+        disk = net.prepare_image(tmp_path)
+        m = boot("qemutest", devices=Devices(blk_image=disk, services=net.services, rng=True))
+        m.expect(SHELLS, 60)
+        m.expect(PROMPT, 60)
+        dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
+        if dhcp_line not in m.output:
+            m.expect(re.escape(dhcp_line), 60)
+        out = run(m, "linux /usr/local/bin/m9_net udp", timeout=120)
+        for check in (
+            "udp_boundaries_ipv4_and_ipv6",
+            "udp_peek_trunc_and_fionread",
+            "udp_connect_filter_and_unspec_disconnect",
+            "udp_max_sizes_and_emsgsize",
+            "udp_ephemeral_port_range",
+            "udp_nonblock_eagain_and_poll_ready",
+            "udp_child_send_and_exit_delivers",
+        ):
+            assert f"ok {check}\n" in out, out
+        assert "linux: /usr/local/bin/m9_net exit=0 " in out, out
+        assert "FAIL " not in out, out
+
+        # Busy-host check: confirm a child polling a non-blocking UDP socket
+        # with infinite timeout enters `blocked` in serial `ps` before sending
+        # the datagram that wakes it with POLLIN.
+        confirmed_keys(m, ["alt", "f2"])
+        type_confirmed(m, "clear\n")
+        expect_screen(m, r"\Alumen>\s*\Z")
+        type_confirmed(m, f"linux {M9_NET} udp-poll-blocked\n")
+        ready = expect_screen(
+            m,
+            r"^(?:udp-poll: pid=(\d+) ready|(FAIL udp_poll_blocked_wakes_on_arrival[^\n]*))$",
+            60,
+        )
+        assert ready.group(1), ready.group(2)
+        pid = int(ready.group(1))
+        for _ in range(ATTEMPTS):
+            ps_out = run(m, "ps")
+            if re.search(rf"^\s*{pid}\s+\d+\s+{pid}\s+blocked\s", ps_out, re.MULTILINE):
+                break
+        else:
+            raise AssertionError(f"blocked UDP poll child {pid} never blocked: {ps_out}")
+        type_confirmed(m, "go\n")
+        res = expect_screen(m, r"^(ok|FAIL) udp_poll_blocked_wakes_on_arrival[^\n]*$", 60)
+        assert res.group(1) == "ok", res.group(0)
+        screen = read_screen(m).text
+        assert "FAIL" not in screen, screen
+        expect_screen(m, rf"linux: {re.escape(M9_NET)} exit=0", 30)
+
+        assert unexpected_warnings(m.output) == [], m.output
+        run(m, "sync")
+        m.send_line("exit")
+        assert m.wait_exit(10) == EXIT_SUCCESS
+    e2fsck_check(disk)

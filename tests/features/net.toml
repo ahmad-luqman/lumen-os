@@ -175,7 +175,8 @@ milestone = "M9"
 # opt::icmp_tests::icmpv6_filter_preserves_prefix_length_and_all_256_bits.
 # lumen-net: stack::diagnostic_tests::icmp_disconnect_releases_unbound_identifier_and_keeps_explicit_bind,
 # stack::tests::ping_transmitted_echo_has_valid_checksum_after_identifier_rewrite,
-# tests::writable_to_tracks_destination_interface_and_payload_capacity.
+# tests::writable_to_tracks_destination_interface_and_payload_capacity,
+# transport_regressions::icmp_read_shutdown_keeps_queued_and_later_replies_and_returns_eof_when_empty.
 tests = [
     "scenario:test_net::test_ping_over_loopback",
     "cargo:lumen-sockabi",
@@ -235,4 +236,27 @@ tests = [
     "ktest:lumen_kernel::net::unix_gc::snapshot_grows_vec_past_small_capacity",
     "ktest:lumen_kernel::net::unix_gc::outer_rerun_budget_prevents_close_hang",
     "scenario:test_net::test_af_unix_and_scm_rights",
+]
+
+[[feature]]
+name = "UDP over IPv4 and IPv6: boundaries, MSG_PEEK/MSG_TRUNC/FIONREAD, connect filtering and AF_UNSPEC disconnect (with auto-bound port release), MTU/SO_SNDBUF EMSGSIZE, ephemeral ports, poll wake, dual-stack v6only, and dnsd answering musl getaddrinfo (#480, C3)"
+milestone = "M9"
+# lumen-net: stack::diagnostic_tests::udp_disconnect_releases_unbound_port_and_keeps_explicit_bind,
+# transport_regressions::udp_disconnect_keeps_queued_datagrams_while_releasing_port,
+# transport_regressions::udp_repeated_disconnects_keep_all_queued_datagrams_fifo,
+# transport_regressions::udp_send_then_disconnect_delivers_datagram_before_reaping,
+# transport_regressions::udp_released_port_rebind_while_retired_tx_drains,
+# transport_regressions::udp_retired_tx_reaps_at_orphan_timeout_when_eth_unreachable,
+# transport_regressions::udp_send_then_close_delivers_datagram_before_reaping,
+# transport_regressions::udp_send_then_close_reaps_at_orphan_timeout_when_eth_unreachable,
+# transport_regressions::icmp_send_then_close_delivers_echo_and_reaps_eth_timeout,
+# transport_regressions::udp_connect_keeps_preexisting_datagrams_and_filters_later_arrivals,
+# transport_regressions::udp_read_shutdown_returns_eof_consistent_with_readiness.
+tests = [
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::udp::udp_blocked_recv_wakes_on_arrival_shutdown_and_disconnect_retarget",
+    "ktest:lumen_kernel::net::udp::udp_wildcard_send_blocks_when_lo_full_and_wakes_on_drain_shutdown_or_disconnect",
+    "ktest:lumen_kernel::net::udp::udp_dual_stack_v6only_and_live_names_and_options",
+    "scenario:test_net::test_udp_datagrams_over_loopback",
+    "scenario:test_net::test_dhcp_dns_and_loopback",
 ]

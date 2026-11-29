@@ -760,6 +760,8 @@ pub fn create_socket(family: Family, kind: SockKind, protocol: i32) -> Result<Ar
         }
         // C4 (#481): TCP; `validate_socket_spec` has checked the protocol.
         (Family::Inet | Family::Inet6, SockKind::Stream, _) => super::tcp::create(family),
+        // C3 (#480): UDP.
+        (Family::Inet | Family::Inet6, SockKind::Dgram, 0 | lumen_sockabi::IPPROTO_UDP) => super::udp::socket(family),
         (Family::Inet | Family::Inet6, _, _) => Err(errno::EAFNOSUPPORT),
     }
 }

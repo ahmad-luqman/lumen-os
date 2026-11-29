@@ -490,10 +490,12 @@ fn keepalive_failed_transmissions_do_not_count_as_unanswered_probes() {
 
 #[test]
 fn udp_read_shutdown_returns_eof_consistent_with_readiness() {
-    // Linux v6.12 net/ipv4/udp.c, udp_recvmsg:1832-1834 and __skb_recv_udp:
-    // 1775-1781; net/core/datagram.c, __skb_wait_for_more_packets:104-106.
-    // Lumen exposes this blocking-path EOF through its unified recv API;
-    // Linux MSG_DONTWAIT can instead return EAGAIN (udp.c:1725,1733,1775).
+    // Linux v6.12 net/ipv4/udp.c, udp_recvmsg:1832-1834, udp_poll:2904 and
+    // __skb_recv_udp:1775-1781; net/core/datagram.c:104-106: Linux never checks
+    // RCV_SHUTDOWN on UDP enqueue, so both pre-existing and post-SHUT_RD
+    // datagrams are queued and delivered; recv returns EOF (0) only when the
+    // queue is empty. Lumen exposes this blocking-path EOF through its unified
+    // recv API (Linux MSG_DONTWAIT can instead return EAGAIN).
     for v6 in [false, true] {
         for how in [Shut::Rd, Shut::RdWr] {
             let mut s = stack();
@@ -506,14 +508,25 @@ fn udp_read_shutdown_returns_eof_consistent_with_readiness() {
             steps(&mut s, &mut now, 8);
             assert_eq!(s.datagram_len(receiver).unwrap().0, 6);
             s.shutdown(receiver, how, at(now)).unwrap();
-            assert_eq!(s.datagram_len(receiver), Err(NetError::WouldBlock), "shutdown discards queued packets");
+            assert!(s.readiness(receiver).readable);
+            assert_eq!(s.datagram_len(receiver).unwrap().0, 6, "SHUT_RD keeps already-queued datagrams");
+            let mut buf = [0u8; 8];
+            let r = s.recv(receiver, &mut buf, false).unwrap();
+            assert_eq!((r.copied, r.full_len, &buf[..r.copied]), (6, 6, b"queued".as_slice()));
+            assert_eq!(r.from, Some(IpEndpoint::new(addr(v6), 4001)));
+            assert_eq!(s.datagram_len(receiver), Err(NetError::WouldBlock));
             for peek in [false, true] {
                 let r = s.recv(receiver, &mut [0; 8], peek).unwrap();
                 assert_eq!((r.copied, r.full_len, r.from), (0, 0, None));
                 assert!(s.readiness(receiver).readable);
             }
+            // Later arrivals after SHUT_RD are still queued and delivered, as Linux.
             s.send(sender, b"later", Some(IpEndpoint::new(addr(v6), 4000)), Preps::None, at(now)).unwrap();
             steps(&mut s, &mut now, 8);
+            assert_eq!(s.datagram_len(receiver).unwrap().0, 5, "arrivals after SHUT_RD are queued");
+            let r = s.recv(receiver, &mut buf, false).unwrap();
+            assert_eq!((r.copied, r.full_len, &buf[..r.copied]), (5, 5, b"later".as_slice()));
+            assert_eq!(r.from, Some(IpEndpoint::new(addr(v6), 4001)));
             assert_eq!(s.recv(receiver, &mut [0; 8], false).unwrap().copied, 0);
             assert_eq!(s.datagram_len(receiver), Err(NetError::WouldBlock));
         }
@@ -522,6 +535,231 @@ fn udp_read_shutdown_returns_eof_consistent_with_readiness() {
     let u = s.open(Family::V4, Proto::Udp).unwrap();
     assert_eq!(s.shutdown(u, Shut::Rd, at(0)), Err(NetError::NotConn));
     assert_eq!(s.recv(u, &mut [0; 8], false).unwrap().copied, 0, "no transport slot is required for EOF");
+}
+
+#[test]
+fn udp_repeated_disconnects_keep_all_queued_datagrams_fifo() {
+    // Linux v6.12 keeps one `sk_receive_queue` across repeated `__udp_disconnect`
+    // calls; disconnecting a second time while unread datagrams sit in a prior
+    // retired transport must preserve both queues in oldest-first FIFO order.
+    for v6 in [false, true] {
+        let mut s = stack();
+        let b = budget();
+        let peer = bind_udp(&mut s, b, Some(addr(v6)), 4150, v6);
+        let client = s.open(if v6 { Family::V6 } else { Family::V4 }, Proto::Udp).unwrap();
+        let mut now = 0;
+
+        // First connect -> peer sends "one" -> disconnect (retires first queue).
+        s.connect(client, IpEndpoint::new(addr(v6), 4150), Some(ConnectPrep::Udp(udp(b))), at(now)).unwrap();
+        let ep1 = s.local_endpoint(client).unwrap();
+        s.send(peer, b"one", Some(ep1), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 8);
+        s.disconnect(client, at(now)).unwrap();
+
+        // Reconnect without reading -> peer sends "two" -> disconnect (retires second queue).
+        s.connect(client, IpEndpoint::new(addr(v6), 4150), Some(ConnectPrep::Udp(udp(b))), at(now)).unwrap();
+        let ep2 = s.local_endpoint(client).unwrap();
+        s.send(peer, b"two", Some(ep2), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 8);
+        s.disconnect(client, at(now)).unwrap();
+
+        let mut buf = [0u8; 16];
+        let r1 = s.recv(client, &mut buf, false).unwrap();
+        assert_eq!(&buf[..r1.copied], b"one");
+        let r2 = s.recv(client, &mut buf, false).unwrap();
+        assert_eq!(&buf[..r2.copied], b"two");
+        assert_eq!(s.recv(client, &mut buf, false), Err(NetError::WouldBlock));
+
+        // Closing while multiple retired transports hold unread datagrams refunds all budget.
+        for msg in [b"a1".as_slice(), b"a2".as_slice()] {
+            s.connect(client, IpEndpoint::new(addr(v6), 4150), Some(ConnectPrep::Udp(udp(b))), at(now)).unwrap();
+            let ep = s.local_endpoint(client).unwrap();
+            s.send(peer, msg, Some(ep), Preps::None, at(now)).unwrap();
+            steps(&mut s, &mut now, 8);
+            s.disconnect(client, at(now)).unwrap();
+        }
+        s.close(client, false, at(now));
+        s.close(peer, false, at(now));
+        assert_eq!(b.used(), 0);
+    }
+}
+
+#[test]
+fn icmp_read_shutdown_keeps_queued_and_later_replies_and_returns_eof_when_empty() {
+    // Linux v6.12 net/core/datagram.c:104-106 (`__skb_wait_for_more_packets`):
+    // ping and raw ICMP sockets keep already-queued replies and still accept
+    // later arrivals after SHUT_RD, returning EOF (0) only when empty.
+    for v6 in [false, true] {
+        for raw in [false, true] {
+            let mut s = stack();
+            let b = budget();
+            let id = s.open(if v6 { Family::V6 } else { Family::V4 }, Proto::IcmpEcho { raw }).unwrap();
+            let peer = IpEndpoint::new(addr(v6), 0);
+            s.connect(id, peer, Some(ConnectPrep::Icmp(prepare_icmp(b).unwrap())), at(0)).unwrap();
+
+            let mut req1 = [if v6 { 128 } else { 8 }, 0, 0, 0, 0x12, 0x34, 0, 1];
+            let mut req2 = [if v6 { 128 } else { 8 }, 0, 0, 0, 0x12, 0x34, 0, 2];
+            if !v6 {
+                for r in [&mut req1, &mut req2] {
+                    let sum: u32 = r.chunks(2).map(|c| u32::from(u16::from_be_bytes([c[0], c[1]]))).sum();
+                    let sum = !(((sum & 0xffff) + (sum >> 16)) as u16);
+                    r[2..4].copy_from_slice(&sum.to_be_bytes());
+                }
+            }
+            let ip_hdr = if raw && !v6 { 20 } else { 0 };
+            let reply_type = if v6 { 129 } else { 0 };
+
+            // Queue first echo reply before SHUT_RD.
+            s.send(id, &req1, None, Preps::None, at(0)).unwrap();
+            let mut now = 0;
+            steps(&mut s, &mut now, 8);
+            assert!(s.datagram_len(id).is_ok());
+
+            s.shutdown(id, Shut::Rd, at(now)).unwrap();
+            assert!(s.readiness(id).readable);
+            assert!(s.datagram_len(id).is_ok(), "SHUT_RD keeps queued ICMP packets");
+
+            // Drain pre-shutdown packet(s) (raw sees both request and reply; ping sees reply).
+            let mut buf = [0u8; 64];
+            let mut saw_reply1 = false;
+            while s.datagram_len(id).is_ok() {
+                let r = s.recv(id, &mut buf, false).unwrap();
+                assert!(r.copied >= ip_hdr + 8);
+                if buf[ip_hdr] == reply_type && buf[ip_hdr + 7] == 1 {
+                    saw_reply1 = true;
+                }
+            }
+            assert!(saw_reply1, "pre-SHUT_RD reply must be delivered (v6={v6}, raw={raw})");
+
+            // Empty queue after SHUT_RD returns EOF (0, 0, None) consistent with readable.
+            let eof = s.recv(id, &mut buf, false).unwrap();
+            assert_eq!((eof.copied, eof.full_len, eof.from), (0, 0, None));
+            assert!(s.readiness(id).readable);
+
+            // Later echo reply arriving after SHUT_RD is still delivered.
+            s.send(id, &req2, None, Preps::None, at(now)).unwrap();
+            steps(&mut s, &mut now, 8);
+            assert!(s.datagram_len(id).is_ok(), "post-SHUT_RD ICMP reply must be queued");
+            let mut saw_reply2 = false;
+            while s.datagram_len(id).is_ok() {
+                let r = s.recv(id, &mut buf, false).unwrap();
+                assert!(r.copied >= ip_hdr + 8);
+                if buf[ip_hdr] == reply_type && buf[ip_hdr + 7] == 2 {
+                    saw_reply2 = true;
+                }
+            }
+            assert!(saw_reply2, "post-SHUT_RD reply must be delivered (v6={v6}, raw={raw})");
+
+            // Empty again -> EOF.
+            assert_eq!(s.recv(id, &mut buf, false).unwrap().copied, 0);
+            s.close(id, false, at(now));
+            assert_eq!(b.used(), 0);
+        }
+    }
+}
+
+#[test]
+fn udp_disconnect_keeps_queued_datagrams_while_releasing_port() {
+    // Linux v6.12 net/ipv4/udp.c:1950-1960 (`__udp_disconnect`): unhashes an
+    // auto-bound socket without flushing `sk_receive_queue`, so datagrams
+    // queued before disconnect stay readable while later packets to the old
+    // port are no longer delivered.
+    for v6 in [false, true] {
+        let mut s = stack();
+        let b = budget();
+        let peer = bind_udp(&mut s, b, Some(addr(v6)), 4100, v6);
+        let client = s.open(if v6 { Family::V6 } else { Family::V4 }, Proto::Udp).unwrap();
+        s.connect(client, IpEndpoint::new(addr(v6), 4100), Some(ConnectPrep::Udp(udp(b))), at(0)).unwrap();
+        let old_ep = s.local_endpoint(client).unwrap();
+        assert_ne!(old_ep.port, 0);
+        assert_eq!(s.port_count(), 2);
+
+        // Peer replies to the connect-only socket, then client disconnects.
+        s.send(peer, b"before", Some(old_ep), Preps::None, at(0)).unwrap();
+        let mut now = 0;
+        steps(&mut s, &mut now, 8);
+        assert_eq!(s.datagram_len(client).unwrap().0, 6);
+
+        s.disconnect(client, at(now)).unwrap();
+        assert_eq!(s.remote_endpoint(client), None);
+        assert_eq!(s.local_endpoint(client), None);
+        assert_eq!(s.port_count(), 1, "client's ephemeral port was released");
+        assert!(s.readiness(client).readable, "pre-disconnect datagram stays readable");
+
+        // A packet sent to the released port after disconnect is NOT delivered.
+        s.send(peer, b"after", Some(old_ep), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 8);
+
+        let mut buf = [0u8; 16];
+        let r = s.recv(client, &mut buf, false).unwrap();
+        assert_eq!((r.copied, r.full_len, &buf[..r.copied]), (6, 6, b"before".as_slice()));
+        assert_eq!(r.from, Some(IpEndpoint::new(addr(v6), 4100)));
+        assert_eq!(s.recv(client, &mut buf, false), Err(NetError::WouldBlock));
+        assert!(!s.readiness(client).readable);
+
+        // Reconnect while a pre-disconnect datagram is still queued: FIFO
+        // delivers the pre-disconnect datagram before post-reconnect arrivals.
+        s.connect(client, IpEndpoint::new(addr(v6), 4100), Some(ConnectPrep::Udp(udp(b))), at(now)).unwrap();
+        let mid_ep = s.local_endpoint(client).unwrap();
+        s.send(peer, b"first", Some(mid_ep), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 8);
+        s.disconnect(client, at(now)).unwrap();
+        s.connect(client, IpEndpoint::new(addr(v6), 4100), Some(ConnectPrep::Udp(udp(b))), at(now)).unwrap();
+        let new_ep = s.local_endpoint(client).unwrap();
+        s.send(peer, b"second", Some(new_ep), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 8);
+        let r1 = s.recv(client, &mut buf, false).unwrap();
+        assert_eq!(&buf[..r1.copied], b"first");
+        let r2 = s.recv(client, &mut buf, false).unwrap();
+        assert_eq!(&buf[..r2.copied], b"second");
+        assert_eq!(s.recv(client, &mut buf, false), Err(NetError::WouldBlock));
+
+        // Closing while a retired queue still holds data refunds all budget.
+        s.send(peer, b"unseen", Some(new_ep), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 8);
+        s.disconnect(client, at(now)).unwrap();
+        s.close(client, false, at(now));
+        s.close(peer, false, at(now));
+        assert_eq!(b.used(), 0);
+    }
+}
+
+#[test]
+fn udp_connect_keeps_preexisting_datagrams_and_filters_later_arrivals() {
+    // Linux v6.12 net/ipv4/datagram.c (`ip4_datagram_connect`) and
+    // net/ipv6/datagram.c (`__ip6_datagram_connect`) set the destination filter
+    // without flushing already-queued datagrams in `sk_receive_queue`.
+    for v6 in [false, true] {
+        let mut s = stack();
+        let b = budget();
+        let s1 = bind_udp(&mut s, b, Some(addr(v6)), 4200, v6);
+        let s2 = bind_udp(&mut s, b, Some(addr(v6)), 4201, v6);
+        let s3 = bind_udp(&mut s, b, Some(addr(v6)), 4202, v6);
+        let dst = IpEndpoint::new(addr(v6), 4200);
+
+        s.send(s2, b"from-s2-before", Some(dst), Preps::None, at(0)).unwrap();
+        let mut now = 0;
+        steps(&mut s, &mut now, 8);
+        assert_eq!(s.datagram_len(s1).unwrap().0, 14);
+
+        // Connect s1 to s3 after s2's datagram is already queued.
+        s.connect(s1, IpEndpoint::new(addr(v6), 4202), None, at(now)).unwrap();
+        // Later arrival from s2 must be filtered; later arrival from s3 passes.
+        s.send(s2, b"from-s2-after", Some(dst), Preps::None, at(now)).unwrap();
+        s.send(s3, b"from-s3-after", Some(dst), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 8);
+
+        let mut buf = [0u8; 32];
+        let r1 = s.recv(s1, &mut buf, false).unwrap();
+        assert_eq!(&buf[..r1.copied], b"from-s2-before");
+        assert_eq!(r1.from, Some(IpEndpoint::new(addr(v6), 4201)));
+
+        let r2 = s.recv(s1, &mut buf, false).unwrap();
+        assert_eq!(&buf[..r2.copied], b"from-s3-after");
+        assert_eq!(r2.from, Some(IpEndpoint::new(addr(v6), 4202)));
+
+        assert_eq!(s.recv(s1, &mut buf, false), Err(NetError::WouldBlock));
+    }
 }
 
 #[test]
@@ -924,5 +1162,443 @@ fn bound_icmp_unresolved_neighbor_keeps_poll_deadline() {
     for now in [0, 1] {
         let _ = s.poll_round(at(now));
         assert!(s.poll_at(at(now)).is_some_and(|deadline| deadline > at(now)));
+    }
+}
+
+#[test]
+fn udp_send_then_disconnect_delivers_datagram_before_reaping() {
+    // Linux v6.12 net/ipv4/udp.c:1950-1960 (`__udp_disconnect`): a datagram
+    // accepted by sendmsg is already on its way and must not be discarded by
+    // an immediate AF_UNSPEC disconnect before poll_egress runs.
+    for v6 in [false, true] {
+        let family = if v6 { Family::V6 } else { Family::V4 };
+        let mut s = stack();
+        let b = budget();
+        let peer = bind_udp(&mut s, b, Some(addr(v6)), 4300, v6);
+        let peer_ep = IpEndpoint::new(addr(v6), 4300);
+        let peer_used = b.used();
+        let mut now = 0;
+
+        // 1. Non-empty datagram: send -> disconnect -> poll_round delivers it
+        //    while keeping the transport charged until transmitted.
+        let client = s.open(family, Proto::Udp).unwrap();
+        s.send(client, b"accepted", Some(peer_ep), Preps::Udp(&mut [udp(b)].into_iter()), at(now)).unwrap();
+        let ep1 = s.local_endpoint(client).unwrap();
+        s.disconnect(client, at(now)).unwrap();
+        assert_eq!(s.local_endpoint(client), None);
+        assert_eq!(s.port_count(), 1, "ephemeral port released immediately");
+        assert!(b.used() > peer_used, "charge stays held until TX drains");
+        assert_eq!(s.socket_count(), 2);
+        assert_eq!(s.poll_at(at(now)), Some(at(now)));
+
+        let r1 = s.poll_round(at(now));
+        assert!(r1.more, "loopback frame awaits ingress delivery");
+        assert_eq!(b.used(), peer_used, "charge refunded once TX leaves");
+        assert_eq!(s.socket_count(), 1);
+        let _ = s.poll_round(at(now));
+
+        let mut buf = [0u8; 32];
+        let got = s.recv(peer, &mut buf, false).unwrap();
+        assert_eq!((got.copied, got.full_len, &buf[..got.copied]), (8, 8, b"accepted".as_slice()));
+        assert_eq!(got.from, Some(IpEndpoint::new(addr(v6), ep1.port)));
+
+        // 2. Zero-length datagram: send_queue() is 0, yet the queued packet
+        //    must still be preserved across disconnect and delivered.
+        s.send(client, b"", Some(peer_ep), Preps::Udp(&mut [udp(b)].into_iter()), at(now)).unwrap();
+        let ep2 = s.local_endpoint(client).unwrap();
+        s.disconnect(client, at(now)).unwrap();
+        assert_eq!(s.port_count(), 1);
+        assert!(b.used() > peer_used, "zero-length TX stays charged until sent");
+        assert_eq!(s.socket_count(), 2);
+        steps(&mut s, &mut now, 4);
+        assert_eq!(b.used(), peer_used);
+        assert_eq!(s.socket_count(), 1);
+        let got = s.recv(peer, &mut buf, false).unwrap();
+        assert_eq!((got.copied, got.full_len, got.from), (0, 0, Some(IpEndpoint::new(addr(v6), ep2.port))));
+
+        // 3. send -> disconnect -> close before poll_round still delivers the
+        //    accepted datagram and refunds budget/slots once drained.
+        s.send(client, b"after-close", Some(peer_ep), Preps::Udp(&mut [udp(b)].into_iter()), at(now)).unwrap();
+        let ep3 = s.local_endpoint(client).unwrap();
+        s.disconnect(client, at(now)).unwrap();
+        s.close(client, false, at(now));
+        assert!(b.used() > peer_used);
+        assert_eq!(s.socket_count(), 2);
+        steps(&mut s, &mut now, 4);
+        assert_eq!(b.used(), peer_used);
+        assert_eq!(s.socket_count(), 1);
+        let got = s.recv(peer, &mut buf, false).unwrap();
+        assert_eq!((got.copied, got.full_len, &buf[..got.copied]), (11, 11, b"after-close".as_slice()));
+        assert_eq!(got.from, Some(IpEndpoint::new(addr(v6), ep3.port)));
+
+        // 4. Simultaneous unread RX + pending TX across disconnect in both
+        //    orders: (a) recv before poll_round must not discard pending TX;
+        //    (b) poll_round before recv must preserve unread RX.
+        let both = s.open(family, Proto::Udp).unwrap();
+        s.connect(both, peer_ep, Some(ConnectPrep::Udp(udp(b))), at(now)).unwrap();
+        let ep4 = s.local_endpoint(both).unwrap();
+        s.send(peer, b"rx-1", Some(ep4), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 4);
+        s.send(both, b"tx-1", None, Preps::None, at(now)).unwrap();
+        s.disconnect(both, at(now)).unwrap();
+        // (a) Drain RX before poll_round; TX must still be delivered.
+        let got_rx = s.recv(both, &mut buf, false).unwrap();
+        assert_eq!(&buf[..got_rx.copied], b"rx-1");
+        assert!(b.used() > peer_used, "TX still pending after RX drained");
+        steps(&mut s, &mut now, 4);
+        let got_tx = s.recv(peer, &mut buf, false).unwrap();
+        assert_eq!(&buf[..got_tx.copied], b"tx-1");
+        assert_eq!((b.used(), s.socket_count()), (peer_used, 1));
+
+        // (b) Drain TX via poll_round before recv; RX must stay queued in Detached.
+        s.connect(both, peer_ep, Some(ConnectPrep::Udp(udp(b))), at(now)).unwrap();
+        let ep5 = s.local_endpoint(both).unwrap();
+        s.send(peer, b"rx-2", Some(ep5), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 4);
+        s.send(both, b"tx-2", None, Preps::None, at(now)).unwrap();
+        s.disconnect(both, at(now)).unwrap();
+        steps(&mut s, &mut now, 4);
+        let got_tx = s.recv(peer, &mut buf, false).unwrap();
+        assert_eq!(&buf[..got_tx.copied], b"tx-2");
+        assert_eq!(s.socket_count(), 1, "SocketSet slot freed once TX drained");
+        assert!(b.used() > peer_used, "charge held while unread RX remains");
+        let got_rx = s.recv(both, &mut buf, false).unwrap();
+        assert_eq!(&buf[..got_rx.copied], b"rx-2");
+        assert_eq!(b.used(), peer_used, "charge refunded once RX drained");
+
+        s.close(both, false, at(now));
+        s.close(peer, false, at(now));
+        assert_eq!((s.socket_count(), s.port_count(), s.entry_count(), b.used()), (0, 0, 0, 0));
+    }
+}
+
+#[test]
+fn udp_released_port_rebind_while_retired_tx_drains() {
+    // While a retired auto-bound UDP socket still holds pending TX in
+    // SocketSet, its port is immediately free for another socket to bind, and
+    // any packet arriving for that port must be delivered only to the new
+    // owner — never to the retired socket.
+    for v6 in [false, true] {
+        let family = if v6 { Family::V6 } else { Family::V4 };
+        let mut s = stack();
+        let b = budget();
+        let peer = bind_udp(&mut s, b, Some(addr(v6)), 4310, v6);
+        let other = bind_udp(&mut s, b, Some(addr(v6)), 4311, v6);
+        let peer_ep = IpEndpoint::new(addr(v6), 4310);
+        let other_ep = IpEndpoint::new(addr(v6), 4311);
+        let base_used = b.used();
+        let mut now = 0;
+
+        let client_a = s.open(family, Proto::Udp).unwrap();
+        s.send(client_a, b"from-a", Some(peer_ep), Preps::Udp(&mut [udp(b)].into_iter()), at(now)).unwrap();
+        let released_port = s.local_endpoint(client_a).unwrap().port;
+        let released_ep = IpEndpoint::new(addr(v6), released_port);
+        s.disconnect(client_a, at(now)).unwrap();
+        assert_eq!(s.port_count(), 2, "client_a's port was released");
+        assert_eq!(s.socket_count(), 3, "retired TX transport stays polled");
+        assert!(b.used() > base_used);
+
+        // Immediately bind the released port to a new socket while client_a's
+        // retired TX is still queued and unpolled.
+        let client_b = bind_udp(&mut s, b, Some(addr(v6)), released_port, v6);
+        assert_eq!(s.local_endpoint(client_b), Some(released_ep));
+        assert_eq!(s.port_count(), 3);
+        assert_eq!(s.socket_count(), 4);
+
+        // Send traffic to the re-bound port before client_a's retired TX drains.
+        s.send(other, b"for-b", Some(released_ep), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 6);
+
+        // 1. client_a's retired TX reached peer with its original source port.
+        let mut buf = [0u8; 32];
+        let got_peer = s.recv(peer, &mut buf, false).unwrap();
+        assert_eq!((got_peer.copied, &buf[..got_peer.copied]), (6, b"from-a".as_slice()));
+        assert_eq!(got_peer.from, Some(released_ep));
+
+        // 2. Traffic to the re-bound port went only to client_b, never client_a.
+        let got_b = s.recv(client_b, &mut buf, false).unwrap();
+        assert_eq!((got_b.copied, &buf[..got_b.copied]), (5, b"for-b".as_slice()));
+        assert_eq!(got_b.from, Some(other_ep));
+        assert_eq!(s.recv(client_a, &mut buf, false), Err(NetError::WouldBlock));
+        assert!(!s.readiness(client_a).readable);
+
+        // 3. Retired TX transport has been reaped and refunded; peer replies to
+        //    released_ep continue going exclusively to client_b.
+        assert_eq!(s.socket_count(), 3);
+        s.send(peer, b"reply-to-b", Some(released_ep), Preps::None, at(now)).unwrap();
+        steps(&mut s, &mut now, 4);
+        let got_reply = s.recv(client_b, &mut buf, false).unwrap();
+        assert_eq!((got_reply.copied, &buf[..got_reply.copied]), (10, b"reply-to-b".as_slice()));
+        assert_eq!(s.recv(client_a, &mut buf, false), Err(NetError::WouldBlock));
+
+        s.close(client_a, false, at(now));
+        s.close(client_b, false, at(now));
+        s.close(other, false, at(now));
+        s.close(peer, false, at(now));
+        assert_eq!((s.socket_count(), s.port_count(), s.entry_count(), b.used()), (0, 0, 0, 0));
+    }
+}
+
+#[test]
+fn udp_retired_tx_reaps_at_orphan_timeout_when_eth_unreachable() {
+    // A retired UDP TX transport whose Ethernet neighbor never answers ARP must
+    // not hold its SocketSet slot or memory charge forever: ORPHAN_TIMEOUT
+    // bounds its lifetime and poll_at schedules the reap.
+    let (mut s, _unpolled_peer, _, _) = wire_stacks();
+    let b = budget();
+    let client = s.open(Family::V4, Proto::Udp).unwrap();
+    let dst = IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 9999);
+    // Wildcard auto-bind installs both lo and eth0; disconnecting releases the
+    // idle lo handle immediately and retains only eth0's pending TX transport.
+    s.send(client, b"no-arp", Some(dst), Preps::Udp(&mut [udp(b), udp(b)].into_iter()), at(0)).unwrap();
+    s.disconnect(client, at(0)).unwrap();
+    assert_eq!(s.port_count(), 0);
+    assert_eq!(s.socket_count(), 1);
+    assert!(b.used() > 0);
+
+    let _ = s.poll_round(at(0));
+    assert_eq!(s.socket_count(), 1, "still waiting for ARP before deadline");
+    assert!(b.used() > 0);
+    assert!(s.poll_at(at(0)).is_some_and(|d| d > at(0) && d <= at(60_000)));
+
+    let _ = s.poll_round(at(60_000));
+    assert_eq!(s.socket_count(), 0, "reaped at ORPHAN_TIMEOUT");
+    assert_eq!(b.used(), 0, "charge refunded at ORPHAN_TIMEOUT");
+    s.close(client, false, at(60_000));
+    assert_eq!((s.socket_count(), s.port_count(), s.entry_count(), b.used()), (0, 0, 0, 0));
+}
+
+#[test]
+fn udp_send_then_close_delivers_datagram_before_reaping() {
+    // Closing a UDP socket (or exiting) immediately after send() before the
+    // worker polls egress must still transmit the accepted datagram, release
+    // the port immediately so another socket can bind it without the closed
+    // transport receiving anything, and refund budget/slots once TX drains.
+    for v6 in [false, true] {
+        let family = if v6 { Family::V6 } else { Family::V4 };
+        let mut s = stack();
+        let b = budget();
+        let peer = bind_udp(&mut s, b, Some(addr(v6)), 4320, v6);
+        let other = bind_udp(&mut s, b, Some(addr(v6)), 4321, v6);
+        let peer_ep = IpEndpoint::new(addr(v6), 4320);
+        let other_ep = IpEndpoint::new(addr(v6), 4321);
+        let base_used = b.used();
+        let mut now = 0;
+
+        // 1. Non-empty datagram: send -> close -> rebind released port -> poll_round.
+        let client = s.open(family, Proto::Udp).unwrap();
+        s.send(client, b"one-shot", Some(peer_ep), Preps::Udp(&mut [udp(b)].into_iter()), at(now)).unwrap();
+        let released_port = s.local_endpoint(client).unwrap().port;
+        let released_ep = IpEndpoint::new(addr(v6), released_port);
+        s.close(client, false, at(now));
+        assert_eq!(s.entry_count(), 2, "closed entry removed immediately");
+        assert_eq!(s.port_count(), 2, "closed port released immediately");
+        assert_eq!(s.socket_count(), 3, "draining TX handle stays polled");
+        assert!(b.used() > base_used, "charge stays held until TX drains");
+        assert_eq!(s.poll_at(at(now)), Some(at(now)));
+
+        // Rebind the released port immediately before poll_round runs.
+        let replacement = bind_udp(&mut s, b, Some(addr(v6)), released_port, v6);
+        s.send(other, b"to-new", Some(released_ep), Preps::None, at(now)).unwrap();
+
+        let r1 = s.poll_round(at(now));
+        assert!(r1.more);
+        assert_eq!(s.socket_count(), 3, "retired TX handle reaped after egress");
+        let _ = s.poll_round(at(now));
+
+        let mut buf = [0u8; 32];
+        let got_peer = s.recv(peer, &mut buf, false).unwrap();
+        assert_eq!((got_peer.copied, &buf[..got_peer.copied]), (8, b"one-shot".as_slice()));
+        assert_eq!(got_peer.from, Some(released_ep));
+
+        let got_new = s.recv(replacement, &mut buf, false).unwrap();
+        assert_eq!((got_new.copied, &buf[..got_new.copied]), (6, b"to-new".as_slice()));
+        assert_eq!(got_new.from, Some(other_ep));
+        s.close(replacement, false, at(now));
+        assert_eq!((s.socket_count(), s.port_count(), b.used()), (2, 2, base_used));
+
+        // 2. Zero-length datagram: send(b"") -> close -> poll_round.
+        let zero = s.open(family, Proto::Udp).unwrap();
+        s.send(zero, b"", Some(peer_ep), Preps::Udp(&mut [udp(b)].into_iter()), at(now)).unwrap();
+        let zero_port = s.local_endpoint(zero).unwrap().port;
+        s.close(zero, false, at(now));
+        assert_eq!(s.socket_count(), 3);
+        assert!(b.used() > base_used, "zero-length TX stays charged until sent");
+        steps(&mut s, &mut now, 4);
+        assert_eq!((s.socket_count(), b.used()), (2, base_used));
+        let got_zero = s.recv(peer, &mut buf, false).unwrap();
+        assert_eq!(
+            (got_zero.copied, got_zero.full_len, got_zero.from),
+            (0, 0, Some(IpEndpoint::new(addr(v6), zero_port)))
+        );
+
+        s.close(other, false, at(now));
+        s.close(peer, false, at(now));
+        assert_eq!((s.socket_count(), s.port_count(), s.entry_count(), b.used()), (0, 0, 0, 0));
+    }
+}
+
+#[test]
+fn udp_send_then_close_reaps_at_orphan_timeout_when_eth_unreachable() {
+    // send -> close toward an Ethernet peer that never answers ARP releases
+    // the entry, port, and idle lo transport immediately, keeps eth0's TX
+    // transport charged until ORPHAN_TIMEOUT, and reaps + refunds it then.
+    let (mut s, _unpolled_peer, _, _) = wire_stacks();
+    let b = budget();
+    let client = s.open(Family::V4, Proto::Udp).unwrap();
+    let dst = IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 9999);
+    s.send(client, b"no-arp-close", Some(dst), Preps::Udp(&mut [udp(b), udp(b)].into_iter()), at(0)).unwrap();
+    s.close(client, false, at(0));
+    assert_eq!((s.entry_count(), s.port_count(), s.socket_count()), (0, 0, 1));
+    assert!(b.used() > 0);
+
+    let _ = s.poll_round(at(0));
+    assert_eq!(s.socket_count(), 1);
+    assert!(b.used() > 0);
+    assert!(s.poll_at(at(0)).is_some_and(|d| d > at(0) && d <= at(60_000)));
+
+    let _ = s.poll_round(at(60_000));
+    assert_eq!((s.socket_count(), s.port_count(), s.entry_count(), b.used()), (0, 0, 0, 0));
+}
+
+#[test]
+fn icmp_send_then_close_delivers_echo_and_reaps_eth_timeout() {
+    // Ping and raw ICMP sockets also enqueue TX into smoltcp before poll_egress:
+    // send -> close must still transmit the echo request (including loopback
+    // alias source overrides) and bound unreachable eth0 TX by ORPHAN_TIMEOUT.
+    let build_echo = |v6: bool, ident: u16, seq: u16| -> [u8; 8] {
+        let mut req = [if v6 { 128 } else { 8 }, 0, 0, 0, 0, 0, 0, 0];
+        req[4..6].copy_from_slice(&ident.to_be_bytes());
+        req[6..8].copy_from_slice(&seq.to_be_bytes());
+        if !v6 {
+            let sum: u32 = req.chunks(2).map(|c| u32::from(u16::from_be_bytes([c[0], c[1]]))).sum();
+            let sum = !(((sum & 0xffff) + (sum >> 16)) as u16);
+            req[2..4].copy_from_slice(&sum.to_be_bytes());
+        }
+        req
+    };
+
+    for v6 in [false, true] {
+        let family = if v6 { Family::V6 } else { Family::V4 };
+        for raw in [false, true] {
+            let mut s = stack();
+            let b = budget();
+            let ident = 0x515u16;
+            // Live unconnected raw observer on `ident` confirms the closed
+            // socket's echo request actually crossed loopback (including alias
+            // source `127.0.0.2`, which a connected observer would filter out).
+            let obs = s.open(family, Proto::IcmpEcho { raw: true }).unwrap();
+            let prime = build_echo(v6, ident, 1);
+            s.send(
+                obs,
+                &prime,
+                Some(IpEndpoint::new(addr(v6), 0)),
+                Preps::Icmp(&mut [prepare_icmp(b).unwrap()].into_iter()),
+                at(0),
+            )
+            .unwrap();
+            let mut now = 0;
+            steps(&mut s, &mut now, 6);
+            while s.recv(obs, &mut [0; 64], false).is_ok() {}
+            let obs_used = b.used();
+
+            let sender = s.open(family, Proto::IcmpEcho { raw }).unwrap();
+            let bind_addr = if !v6 && !raw { Some(IpAddress::v4(127, 0, 0, 2)) } else { Some(addr(v6)) };
+            if !raw {
+                s.bind(
+                    sender,
+                    BindReq { addr: bind_addr, port: ident, ..BindReq::default() },
+                    Preps::Icmp(&mut [prepare_icmp(b).unwrap()].into_iter()),
+                    at(now),
+                )
+                .unwrap();
+            } else {
+                s.connect(
+                    sender,
+                    IpEndpoint::new(addr(v6), 0),
+                    Some(ConnectPrep::Icmp(prepare_icmp(b).unwrap())),
+                    at(now),
+                )
+                .unwrap();
+            }
+            let req = build_echo(v6, ident, 42);
+            s.send(sender, &req, Some(IpEndpoint::new(addr(v6), 0)), Preps::None, at(now)).unwrap();
+            s.close(sender, false, at(now));
+            assert_eq!(s.entry_count(), 1);
+            assert_eq!(s.port_count(), 0, "closed ICMP ident released immediately");
+            assert_eq!(s.socket_count(), 2, "retired ICMP TX stays polled");
+            assert!(b.used() > obs_used);
+
+            // Re-bind the same ping identifier immediately while retired TX drains.
+            let repl = s.open(family, Proto::IcmpEcho { raw: false }).unwrap();
+            s.bind(
+                repl,
+                BindReq { addr: Some(addr(v6)), port: ident, ..BindReq::default() },
+                Preps::Icmp(&mut [prepare_icmp(b).unwrap()].into_iter()),
+                at(now),
+            )
+            .unwrap();
+
+            steps(&mut s, &mut now, 6);
+            assert_eq!(s.socket_count(), 2, "retired ICMP TX reaped after egress");
+
+            // Observer saw seq 42 (and for v4 ping alias, the echo request carried 127.0.0.2).
+            let ip_hdr = if !v6 { 20 } else { 0 };
+            let mut saw_seq42_req = false;
+            let mut buf = [0u8; 64];
+            while let Ok(r) = s.recv(obs, &mut buf, false) {
+                if r.copied >= ip_hdr + 8
+                    && buf[ip_hdr] == if v6 { 128 } else { 8 }
+                    && u16::from_be_bytes([buf[ip_hdr + 6], buf[ip_hdr + 7]]) == 42
+                {
+                    if !v6 && !raw {
+                        assert_eq!(&buf[12..16], &[127, 0, 0, 2], "loopback alias source preserved across close");
+                    }
+                    saw_seq42_req = true;
+                }
+            }
+            assert!(saw_seq42_req, "closed ICMP socket's echo request must be transmitted (v6={v6}, raw={raw})");
+
+            // Replacement ping socket receives its own echo reply normally.
+            let repl_req = build_echo(v6, ident, 99);
+            s.send(repl, &repl_req, Some(IpEndpoint::new(addr(v6), 0)), Preps::None, at(now)).unwrap();
+            steps(&mut s, &mut now, 6);
+            let mut saw_repl = false;
+            while let Ok(r) = s.recv(repl, &mut buf, false) {
+                if r.copied >= 8 && u16::from_be_bytes([buf[6], buf[7]]) == 99 {
+                    saw_repl = true;
+                }
+            }
+            assert!(saw_repl, "re-bound ping socket receives replies cleanly (v6={v6}, raw={raw})");
+
+            s.close(repl, false, at(now));
+            s.close(obs, false, at(now));
+            assert_eq!((s.socket_count(), s.port_count(), s.entry_count(), b.used()), (0, 0, 0, 0));
+        }
+    }
+
+    // Unreachable eth0 peer: retired ICMP TX (ping and raw) reaps at ORPHAN_TIMEOUT.
+    for raw in [false, true] {
+        let (mut s, _unpolled_peer, _, _) = wire_stacks();
+        let b = budget();
+        let id = s.open(Family::V4, Proto::IcmpEcho { raw }).unwrap();
+        let dst = IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 0);
+        let req = build_echo(false, 0x516, 1);
+        s.send(
+            id,
+            &req,
+            Some(dst),
+            Preps::Icmp(&mut [prepare_icmp(b).unwrap(), prepare_icmp(b).unwrap()].into_iter()),
+            at(0),
+        )
+        .unwrap();
+        s.close(id, false, at(0));
+        assert_eq!((s.entry_count(), s.port_count(), s.socket_count()), (0, 0, 1));
+        assert!(b.used() > 0);
+        let _ = s.poll_round(at(0));
+        assert_eq!(s.socket_count(), 1);
+        assert!(s.poll_at(at(0)).is_some_and(|d| d > at(0) && d <= at(60_000)));
+        let _ = s.poll_round(at(60_000));
+        assert_eq!((s.socket_count(), s.port_count(), s.entry_count(), b.used()), (0, 0, 0, 0));
     }
 }

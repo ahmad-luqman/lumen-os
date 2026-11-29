@@ -138,6 +138,13 @@ pub enum Proto {
         raw: bool,
     },
 }
+impl Proto {
+    /// Whether `disconnect` releases an ephemeral port/identifier when no
+    /// explicit nonzero port bind locked it (`SOCK_BINDPORT_LOCK`).
+    pub(crate) const fn releases_ephemeral_on_disconnect(self) -> bool {
+        matches!(self, Self::Udp | Self::IcmpEcho { raw: false })
+    }
+}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 /// Requested local address, port and sharing flags; family policy comes from the socket.
 pub struct BindReq {

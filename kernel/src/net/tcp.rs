@@ -10,15 +10,15 @@
 //! blocking waits (`block_on`, with no socket lock held), errno mapping and
 //! `SIGPIPE`.
 
-use super::inet::{InetSocket, Proto, address, deadline, endpoint, net_errno, prepared, unspecified_endpoint};
+use super::inet::{InetSocket, Proto, address, deadline, endpoint, net_errno, prepared};
 use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockOps, block_on};
 use super::stack::{NetStack, now};
 use crate::linux::errno;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use lumen_net::{
-    BindReq, ConnectPrep, Duration, IpEndpoint, NetError, NetOpt, OptQuery, PrepFor, Preps, Readiness, Shut,
-    clamp_backlog, prepare_tcp,
+    BindReq, ConnectPrep, Duration, IpEndpoint, NetError, NetOpt, OptQuery, PrepFor, Preps, Readiness, clamp_backlog,
+    prepare_tcp,
 };
 use lumen_sockabi::{Family, Linger, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr, SockOpt};
 
@@ -281,26 +281,18 @@ pub(super) fn recv(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<RecvDone,
 }
 
 pub(super) fn shutdown(socket: &InetSocket, how: ShutdownHow) -> Result<(), u32> {
-    let how = match how {
-        ShutdownHow::Read => Shut::Rd,
-        ShutdownHow::Write => Shut::Wr,
-        ShutdownHow::Both => Shut::RdWr,
-    };
-    socket.with(|s, id| s.shutdown(id, how, now())).map_err(net_errno)
+    super::inet::shutdown(socket, how)
 }
 
 /// The bound or connected local name, read live; an unbound socket is
 /// the family's unspecified address, port 0 (`inet_getname`).
 pub(super) fn local_name(socket: &InetSocket) -> Result<SockAddr, u32> {
-    let family = socket.family();
-    let ep = socket.query(|s, id| s.local_endpoint(id)).unwrap_or_else(|| unspecified_endpoint(family));
-    Ok(address(family, ep))
+    super::inet::local_name(socket)
 }
 
 /// The peer's name, read live; none is `-ENOTCONN`.
 pub(super) fn peer_name(socket: &InetSocket) -> Result<SockAddr, u32> {
-    let family = socket.family();
-    socket.query(|s, id| s.remote_endpoint(id)).map(|ep| address(family, ep)).ok_or(errno::ENOTCONN)
+    super::inet::peer_name(socket)
 }
 
 /// TCP socket options: `SO_LINGER` (0 resets at close; negative maps to the
@@ -582,7 +574,7 @@ crate::ktest!(
         use crate::linux::process;
         use crate::{kassert, kassert_eq};
         use ktest_support::*;
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             let base = process::KTEST_USER_VA;
             for v6 in [false, true] {
                 let (l, addr) = listener(v6, 4)?;
@@ -605,6 +597,7 @@ crate::ktest!(
                 kassert_eq!(recv(&c, base + 8192, &mut four, 0, true), Ok(4));
                 kassert_eq!(&four, b"peek");
                 kassert_eq!(recv(&c, base + 8192, &mut four, 0, true), Err(errno::EAGAIN));
+                linger_zero(&c)?;
             }
             // A dual-stack `::` listener takes both families and names an
             // IPv4 peer v4-mapped.
@@ -629,8 +622,12 @@ crate::ktest!(
             kassert_eq!(c6.connect(&loopback(true, port), false), Ok(()));
             let (_s6, peer6) = accept(&wild)?;
             kassert_eq!(peer6, c6.local_name().map_err(|_| "v6 client name")?);
+            linger_zero(&c4)?;
+            linger_zero(&c6)?;
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );
 
@@ -639,7 +636,7 @@ crate::ktest!(
         use crate::linux::process;
         use crate::{kassert, kassert_eq};
         use ktest_support::*;
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             // backlog 0 queues one connection; the first fills the queue, so
             // the second's SYN is dropped and it stays in SYN-SENT.
             let (l, addr) = listener(false, 0)?;
@@ -682,8 +679,13 @@ crate::ktest!(
             kassert_eq!(recv(&fresh, process::KTEST_USER_VA, &mut [], 0, false), Err(errno::ENOTCONN));
             kassert_eq!(fresh.peer_name(), Err(errno::ENOTCONN));
             kassert_eq!(fresh.shutdown(ShutdownHow::Write), Err(errno::ENOTCONN));
+            linger_zero(&first)?;
+            linger_zero(&second)?;
+            linger_zero(&blocking)?;
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );
 
@@ -692,7 +694,7 @@ crate::ktest!(
         use crate::linux::process;
         use crate::{kassert, kassert_eq};
         use ktest_support::*;
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             let base = process::KTEST_USER_VA;
             let thread_va = base + 2 * 4096;
             const BIG: usize = 256 * 1024;
@@ -714,6 +716,7 @@ crate::ktest!(
             blocked_on(&t, &l)?;
             kassert_eq!(l.shutdown(ShutdownHow::Read), Ok(()));
             kassert_eq!(t.join()?, Err(errno::EINVAL));
+            linger_zero(&c)?;
             drop((c, l));
             let (l_disc, _) = listener(false, 1)?;
             let t = process::spawn_test_thread({
@@ -752,6 +755,7 @@ crate::ktest!(
                         kassert_eq!(t.join()?, Ok(()));
                         kassert_eq!(second.connect(&addr, true), Err(errno::EISCONN));
                         let (_child2, _) = accept(&l)?;
+                        linger_zero(&second)?;
                     }
                     1 => {
                         drop(l);
@@ -763,6 +767,7 @@ crate::ktest!(
                         kassert_eq!(so_error(&second), Ok(0));
                     }
                 }
+                linger_zero(&first)?;
             }
 
             // recv: data, the peer's FIN, a reset, this socket's SHUT_RD, and disconnect.
@@ -805,6 +810,7 @@ crate::ktest!(
                         kassert_eq!(t.join()?.map(|(n, _)| n), Err(errno::ECONNRESET));
                     }
                 }
+                linger_zero(&c)?;
                 drop((c, s));
             }
 
@@ -858,7 +864,9 @@ crate::ktest!(
                 drop((c, s));
             }
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );
 
@@ -868,7 +876,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use ktest_support::*;
         use lumen_signal::{Blocked, SigSet, Signal};
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             let thread_va = process::KTEST_USER_VA + 2 * 4096;
             let (l, addr) = listener(false, 2)?;
             // A write-shut stream, then a stream whose peer reset (its
@@ -904,7 +912,9 @@ crate::ktest!(
             kassert_eq!(sent, Ok(1));
             kassert!(!pending);
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );
 
@@ -913,7 +923,7 @@ crate::ktest!(
         use crate::linux::process;
         use crate::{kassert, kassert_eq};
         use ktest_support::*;
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             let base = process::KTEST_USER_VA;
             // A burst of LISTEN_POOL_MAX connects against a backlog of 7.
             let (l, addr) = listener(false, 7)?;
@@ -951,8 +961,13 @@ crate::ktest!(
                 drop(child);
                 kassert_eq!(recv(&clients[i], base + 4096, &mut [0; 8], 0, false), Err(errno::ECONNRESET));
             }
+            for (child, _) in &children {
+                linger_zero(child)?;
+            }
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );
 
@@ -961,7 +976,7 @@ crate::ktest!(
         use crate::linux::process;
         use crate::{kassert, kassert_eq};
         use ktest_support::*;
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             let base = process::KTEST_USER_VA;
             let (l, addr) = listener(false, 1)?;
             let (c, s) = connected(&l, &addr, false)?;
@@ -983,7 +998,9 @@ crate::ktest!(
             kassert_eq!(recv(&s, base + 8192, &mut [0; 16], 0, false), Err(errno::ECONNRESET));
             kassert_eq!(recv(&s, base + 8192, &mut [0; 16], 0, false), Ok(0));
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );
 
@@ -993,7 +1010,7 @@ crate::ktest!(
         use crate::user::{copy_from_user, copy_to_user};
         use crate::{kassert, kassert_eq};
         use ktest_support::*;
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             let base = process::KTEST_USER_VA;
             let rx_va = base + 2 * 4096;
             let (l, addr) = listener(false, 1)?;
@@ -1028,8 +1045,11 @@ crate::ktest!(
             let (n, out) = t.join()?.map_err(|_| "MSG_WAITALL join")?;
             kassert_eq!(n, payload.len());
             kassert!(out == payload);
+            linger_zero(&c)?;
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );
 
@@ -1040,7 +1060,7 @@ crate::ktest!(
         use core::time::Duration as StdDuration;
         use ktest_support::*;
         use lumen_sockabi::Timeout;
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             let l = tcp(false)?;
             kassert_eq!(l.get_opt(SockOpt::AcceptConn), Ok(OptVal::Int(0)));
             kassert_eq!(l.get_opt(SockOpt::ReuseAddr), Ok(OptVal::Int(0)));
@@ -1087,8 +1107,11 @@ crate::ktest!(
             kassert_eq!(l.local_name(), Ok(addr));
             kassert_eq!(l.listen(1), Ok(()));
             kassert_eq!(l.get_opt(SockOpt::AcceptConn), Ok(OptVal::Int(1)));
+            linger_zero(&c)?;
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );
 
@@ -1097,7 +1120,7 @@ crate::ktest!(
         use crate::linux::process;
         use crate::{kassert, kassert_eq};
         use ktest_support::*;
-        process::in_test_process(|_| -> crate::ktest::TestResult {
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
             let base = process::KTEST_USER_VA;
             let rx_va = base + 2 * 4096;
             let (l, addr) = listener(false, 1)?;
@@ -1139,6 +1162,8 @@ crate::ktest!(
             kassert_eq!(disconnector.join()?, Ok(()));
             kassert_eq!(recv(&s, rx_va, &mut [0; 8], 0, false), Err(errno::ECONNRESET));
             Ok(())
-        })?
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );
