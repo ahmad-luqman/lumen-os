@@ -1124,16 +1124,21 @@ def _fetch_tree(tmp_path: Path):
 
 
 CURL_STUB = """#!/bin/sh
-# The tests' curl: every call's arguments logged to `args`; the real curl
-# (-q first, so no ~/.curlrc applies) for file:// and 127.0.0.1 URLs; any
-# other URL logged to `urls` and answered as the file `answer` says (the
-# HTTP code curl prints, then its exit), by default `404 22`, curl -f's on a
-# 404: no test reaches the network.
-here=$(dirname "$0")
+# The tests' shared curl stub. Per-test state (`args`, `urls`, optional
+# `answer`) lives in `$LUMEN_CURL_STUB_DIR`, which must be set (unset fails so
+# calls can never leak into the shared stub directory). Every call's arguments
+# are logged to `$LUMEN_CURL_STUB_DIR/args`; the real curl (-q first, so no
+# ~/.curlrc applies) handles file:// and 127.0.0.1 URLs (with --retry 0
+# appended so dead/503 test endpoints fail immediately instead of sleeping
+# 1+2+4 s, while `args` still records the real flags passed by the script);
+# any other URL is logged to `$LUMEN_CURL_STUB_DIR/urls` and answered as
+# `$LUMEN_CURL_STUB_DIR/answer` says (the HTTP code curl prints, then its
+# exit), by default `404 22`, curl -f's on a 404: no test reaches the network.
+here=${{LUMEN_CURL_STUB_DIR:?LUMEN_CURL_STUB_DIR must be set}}
 echo "$*" >> "$here/args"
 for a in "$@"; do url=$a; done
 case "$url" in
-file://* | http://127.0.0.1:*) exec {real} -q "$@" ;;
+file://* | http://127.0.0.1:*) exec {real} -q "$@" --retry 0 ;;
 esac
 echo "$url" >> "$here/urls"
 set -- $(cat "$here/answer" 2>/dev/null || echo 404 22)
@@ -1154,15 +1159,51 @@ PROXY_VARS = (
     "NO_PROXY",
 )
 
+_STUB_BIN_DIR: Path | None = None
 
-def _install_curl_stub(bin_dir: Path, answer: str | None = None) -> None:
-    bin_dir.mkdir(exist_ok=True)
+
+@pytest.fixture(scope="module", autouse=True)
+def _rootfs_dev_stub_bin(tmp_path_factory):
+    """Shared executable directory for static curl/gh stubs (written once per
+    module so macOS syspolicyd scans each stub once rather than per test)."""
+    global _STUB_BIN_DIR
+    root = tmp_path_factory.mktemp("rootfs-dev-stubs")
     real = shutil.which("curl")
     assert real, "no curl on PATH"
-    (bin_dir / "curl").write_text(CURL_STUB.format(real=real))
-    (bin_dir / "curl").chmod(0o755)
+    curl = root / "curl"
+    curl.write_text(CURL_STUB.format(real=real))
+    curl.chmod(0o755)
+    guard = root / "guard"
+    guard.mkdir()
+    (guard / "curl").symlink_to(curl)
+    (guard / "gh").write_text(_GH_GUARD)
+    (guard / "gh").chmod(0o755)
+    gh = root / "gh-stub"
+    stub = _GH_STUB.replace("@PYTHON@", sys.executable)
+    gh.write_text(stub.replace("@REPO@", MIRROR_REPO).replace("@TAG@", MIRROR_TAG))
+    gh.chmod(0o755)
+    _STUB_BIN_DIR = root
+    try:
+        yield root
+    finally:
+        _STUB_BIN_DIR = None
+
+
+def _stub_bin_dir() -> Path:
+    assert _STUB_BIN_DIR is not None, "_rootfs_dev_stub_bin fixture did not run"
+    return _STUB_BIN_DIR
+
+
+def _curl_stub_state(tmp_path: Path) -> Path:
+    """Per-test state directory passed to CURL_STUB via `$LUMEN_CURL_STUB_DIR`."""
+    return tmp_path / "curl-stub"
+
+
+def _prepare_curl_stub_state(state_dir: Path, answer: str | None = None) -> None:
+    """Create the per-test state directory read via `$LUMEN_CURL_STUB_DIR`."""
+    state_dir.mkdir(exist_ok=True)
     if answer is not None:
-        (bin_dir / "answer").write_text(answer)
+        (state_dir / "answer").write_text(answer)
 
 
 def _run_fetch(
@@ -1180,11 +1221,13 @@ def _run_fetch(
     `fallback` of None leaves LUMEN_APK_FALLBACK unset (the real durable
     mirror, which only CURL_STUB answers, as `answer` says), and `unset`
     takes variables out."""
-    bin_dir = tmp_path / "bin"
-    _install_curl_stub(bin_dir, answer)
+    stub_state = _curl_stub_state(tmp_path)
+    _prepare_curl_stub_state(stub_state, answer)
+    stub_dir = _stub_bin_dir()
     env = {
         **os.environ,
-        "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+        "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}",
+        "LUMEN_CURL_STUB_DIR": str(stub_state),
         "LUMEN_APK_CDN": f"file://{tmp_path}/cdn" if cdn is None else cdn,
         "LUMEN_APK_MIRROR": mirror,
         "LUMEN_PYTHON": sys.executable,
@@ -1216,13 +1259,13 @@ def _assert_fetched(out: Path) -> None:
 
 def _curl_args(tmp_path: Path) -> list[str]:
     """Each curl call's arguments, as CURL_STUB logged them."""
-    log = tmp_path / "bin/args"
+    log = _curl_stub_state(tmp_path) / "args"
     return log.read_text().splitlines() if log.exists() else []
 
 
 def _offline_urls(tmp_path: Path) -> list[str]:
     """The URLs CURL_STUB answered instead of the network."""
-    log = tmp_path / "bin/urls"
+    log = _curl_stub_state(tmp_path) / "urls"
     return log.read_text().splitlines() if log.exists() else []
 
 
@@ -1329,7 +1372,9 @@ class _Mirror(http.server.BaseHTTPRequestHandler):
 def _http_mirror(status: int, body: bytes = b""):
     handler = type("Handler", (_Mirror,), {"status": status, "body": body})
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), handler)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
     thread.start()
     try:
         yield f"http://127.0.0.1:{server.server_address[1]}"
@@ -1372,6 +1417,8 @@ def test_fetch_tells_a_dropped_file_from_a_broken_mirror_over_http(
     assert advice in proc.stderr
     assert not_advice not in proc.stderr
     assert not list(out.glob("*.apk"))
+    args = _curl_args(tmp_path)
+    assert args and all("--retry 3 --retry-connrefused" in a for a in args)
 
 
 def _serve_dir(root: Path, redirect: dict[str, str] | None = None):
@@ -1391,7 +1438,7 @@ def _serve_dir(root: Path, redirect: dict[str, str] | None = None):
             super().do_GET()
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
-    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True).start()
     return srv
 
 
@@ -1440,6 +1487,8 @@ def test_fetch_prints_every_advice_line_that_applies(tmp_path):
     assert "served other bytes" in proc.stderr
     assert "couldn't be reached" in proc.stderr
     assert "Re-run tools/alpine-lock.py" not in proc.stderr
+    args = _curl_args(tmp_path)
+    assert args and all("--retry 3 --retry-connrefused" in a for a in args)
 
 
 def test_fetch_stops_at_the_first_good_mirror(tmp_path):
@@ -1479,6 +1528,8 @@ def test_fetch_says_an_unreachable_mirror_is_no_reason_to_relock(tmp_path):
     ]
     assert "couldn't be reached" in proc.stderr
     assert "Re-run tools/alpine-lock.py" not in proc.stderr
+    args = _curl_args(tmp_path)
+    assert args and all("--retry 3 --retry-connrefused" in a for a in args)
 
 
 def test_fetch_takes_a_sha256_template_and_refuses_other_braces(tmp_path):
@@ -1697,6 +1748,8 @@ def test_fetch_a_skipped_dead_cdn_still_counts_as_unreachable(tmp_path):
     ]
     assert "couldn't be reached" in proc.stderr
     assert "Re-run tools/alpine-lock.py" not in proc.stderr
+    args = _curl_args(tmp_path)
+    assert args and all("--retry 3 --retry-connrefused" in a for a in args)
 
 
 def test_fetch_advice_comes_from_the_failing_files_answers_alone(tmp_path):
@@ -1774,7 +1827,7 @@ def test_fetch_caps_each_try_with_lumen_apk_max_time(tmp_path):
     assert proc.returncode == 0, proc.stderr
     args = _curl_args(tmp_path)
     assert len(args) == 2 and all(" --max-time 7 " in a for a in args)
-    (tmp_path / "bin/args").unlink()
+    (_curl_stub_state(tmp_path) / "args").unlink()
     shutil.rmtree(tmp_path / "repo/build")
     assert _run_fetch(script, tmp_path, env_extra={"LUMEN_APK_MAX_TIME": ""}).returncode == 0
     assert not any("--max-time" in a for a in _curl_args(tmp_path))
@@ -1982,11 +2035,7 @@ def _mirror_tree(tmp_path: Path, *, release: bool = True, fetched: bool = True):
     (state / "tmp").mkdir()
     if release:
         (state / "assets").mkdir()
-    gh = tmp_path / "gh-stub"
-    stub = _GH_STUB.replace("@PYTHON@", sys.executable)
-    gh.write_text(stub.replace("@REPO@", MIRROR_REPO).replace("@TAG@", MIRROR_TAG))
-    gh.chmod(0o755)
-    return tools / "mirror-alpine-packages.sh", state, gh
+    return tools / "mirror-alpine-packages.sh", state, _stub_bin_dir() / "gh-stub"
 
 
 def _set_durable_mirror(tools: Path, template: str) -> None:
@@ -2008,12 +2057,12 @@ def _run_mirror(
     out, and its retries don't sleep. `env` overrides entries last."""
     extra = env or {}
     guard = state.parent / "guard"
-    _install_curl_stub(guard)
-    (guard / "gh").write_text(_GH_GUARD)
-    (guard / "gh").chmod(0o755)
+    guard.mkdir(exist_ok=True)
+    guard_bin = _stub_bin_dir() / "guard"
     env = {
         **os.environ,
-        "PATH": f"{guard}{os.pathsep}{os.environ['PATH']}",
+        "PATH": f"{guard_bin}{os.pathsep}{os.environ['PATH']}",
+        "LUMEN_CURL_STUB_DIR": str(guard),
         "GH_TOKEN": "",
         "GITHUB_TOKEN": "",
         "GH_CONFIG_DIR": str(state / "gh-config"),

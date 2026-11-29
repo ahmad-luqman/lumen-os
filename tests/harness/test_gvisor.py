@@ -196,6 +196,68 @@ def test_native_runner_checks_listing_exit_and_cleans_environment(tmp_path, monk
     assert not (tmp_path / "logs/eventfd_test.2.log").exists()
 
 
+class _WatchdogClock:
+    """Partial `gvisor.time` stand-in for `gvisor._execute` watchdog tests.
+
+    Replaces only `monotonic` and `sleep`. Real wall-clock time never expires a
+    watchdog: `monotonic()` returns `now`, and `sleep()` calls `on_sleep(self)`
+    to advance `now` only after the child has written its expected
+    output/marker. While waiting for that marker, `sleep()` yields to the OS
+    scheduler via a short real `time.sleep(0.005)`, and raises `AssertionError`
+    after `real_limit_s` (default 30 s real-time cap) without progress so a
+    regression fails instead of hanging.
+    """
+
+    def __init__(self, on_sleep, *, where: Path | str, real_limit_s: float = 30.0):
+        self.now = 0.0
+        self._on_sleep = on_sleep
+        self._where = where
+        self._real_sleep = time.sleep
+        self._real_monotonic = time.monotonic
+        self._real_limit_s = real_limit_s
+        self._real_deadline = self._real_monotonic() + real_limit_s
+
+    def monotonic(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        if self._on_sleep(self):
+            self._real_deadline = self._real_monotonic() + self._real_limit_s
+            return
+        if self._real_monotonic() >= self._real_deadline:
+            raise AssertionError(
+                f"no progress for {self._real_limit_s}s of real time (watching {self._where})"
+            )
+        self._real_sleep(0.005)
+
+
+def _clock_advancing_when(path: Path, by: float) -> _WatchdogClock:
+    """Return a `_WatchdogClock` that adds `by` on every sleep once `path` exists."""
+
+    def advance(clock: _WatchdogClock) -> bool:
+        if path.exists():
+            clock.now += by
+            return True
+        return False
+
+    return _WatchdogClock(advance, where=path)
+
+
+def _patch_execute_clock(monkeypatch, clock_for):
+    """Run `gvisor._execute` with the fake clock returned by `clock_for(argv, log, timeout_s)`."""
+    execute = gvisor._execute
+
+    def wrapped(argv, log, timeout_s, **kwargs):
+        clock = clock_for(argv, log, timeout_s)
+        if clock is None:
+            return execute(argv, log, timeout_s, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(gvisor, "time", clock)
+            return execute(argv, log, timeout_s, **kwargs)
+
+    monkeypatch.setattr(gvisor, "_execute", wrapped)
+
+
 @pytest.mark.parametrize("filtered", [False, True])
 def test_native_runner_resumes_after_timeout_without_replacing_verdicts(
     tmp_path, monkeypatch, filtered
@@ -216,12 +278,20 @@ def test_native_runner_resumes_after_timeout_without_replacing_verdicts(
         + "cat <<'EOF'\n[==========] Running 3 tests from 1 test suite.\n"
         + "[ RUN      ] E.A\n[       OK ] E.A (0 ms)\n[ RUN      ] E.B\nEOF\nsleep 30\n",
     )
-    execute = gvisor._execute
 
-    def short_hanging_attempt(argv, log, timeout_s, **kwargs):
-        return execute(argv, log, 0.5 if log.name == "eventfd_test.1.log" else timeout_s, **kwargs)
+    def clock_for(argv, log, timeout_s):
+        if log.name != "eventfd_test.1.log":
+            return None
 
-    monkeypatch.setattr(gvisor, "_execute", short_hanging_attempt)
+        def advance(clock: _WatchdogClock) -> bool:
+            if log.exists() and "[ RUN      ] E.B\n" in log.read_text(errors="replace"):
+                clock.now += timeout_s + 1.0
+                return True
+            return False
+
+        return _WatchdogClock(advance, where=log)
+
+    _patch_execute_clock(monkeypatch, clock_for)
     filters = {"eventfd_test": {"E.A", "E.B", "E.C"}} if filtered else None
     run = gvisor.run_binary(
         tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=5, filters=filters
@@ -252,9 +322,14 @@ def test_native_runner_resumes_after_timeout_without_replacing_verdicts(
 
 
 @pytest.mark.parametrize("prefix", ["", GOOD, GOOD.split("[==========] 1 test")[0]])
-def test_native_runner_watchdog_outside_case_is_error(tmp_path, prefix):
-    _fake(tmp_path, LISTING + "cat <<'EOF'\n" + prefix + "EOF\nsleep 30\n")
-    run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=0.5)
+def test_native_runner_watchdog_outside_case_is_error(tmp_path, monkeypatch, prefix):
+    ready = tmp_path / "ready"
+    _fake(
+        tmp_path,
+        LISTING + "cat <<'EOF'\n" + prefix + f'EOF\n: > "{ready}"\nsleep 30\n',
+    )
+    monkeypatch.setattr(gvisor, "time", _clock_advancing_when(ready, 10.0))
+    run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=5)
     assert "watchdog expired outside a case" in run.errors
     assert not any("exit " in e for e in run.errors)
     assert not (tmp_path / "logs/eventfd_test.2.log").exists()
@@ -263,13 +338,16 @@ def test_native_runner_watchdog_outside_case_is_error(tmp_path, prefix):
 @pytest.mark.parametrize(
     "tail,error", [("exit 1", "listing failed: exit 1"), ("sleep 30", "listing timed out")]
 )
-def test_native_runner_rejects_partial_listing(tmp_path, tail, error):
-    _fake(tmp_path, 'printf "E.\\n  A\\n"\n' + tail + "\n")
+def test_native_runner_rejects_partial_listing(tmp_path, monkeypatch, tail, error):
+    ready = tmp_path / "ready"
+    _fake(tmp_path, f'printf "E.\\n  A\\n"\n: > "{ready}"\n{tail}\n')
+    if tail == "sleep 30":
+        monkeypatch.setattr(gvisor, "time", _clock_advancing_when(ready, 10.0))
     run = gvisor.run_binary(
         tmp_path,
         "eventfd_test",
         logs=tmp_path / "logs",
-        listing_timeout_s=0.5 if tail == "sleep 30" else 5,
+        listing_timeout_s=5,
     )
     assert run.errors == (error,)
     assert run.results == {}
@@ -277,21 +355,37 @@ def test_native_runner_rejects_partial_listing(tmp_path, tail, error):
 
 
 def test_native_runner_listing_has_its_own_timeout(tmp_path, monkeypatch):
+    go = tmp_path / "list-go"
     _fake(
         tmp_path,
-        'case "$*" in *--gtest_list_tests*) sleep 0.7; printf "E.\\n  A\\n"; exit 0;; esac\n'
+        f'case "$*" in *--gtest_list_tests*) while [ ! -e "{go}" ]; do sleep 0.01; done; '
+        + 'printf "E.\\n  A\\n"; exit 0;; esac\n'
         + "cat <<'EOF'\n"
         + GOOD
         + "EOF\n",
     )
-    execute, timeouts = gvisor._execute, []
+    timeouts: list[float] = []
+    released = False
 
-    def record_timeouts(argv, log, timeout_s, **kwargs):
+    def advance(clock: _WatchdogClock) -> bool:
+        nonlocal released
+        if not released:
+            # Exceed timeout_s=5 while staying under LISTING_TIMEOUT_S=120.
+            clock.now += 10.0
+            released = True
+            go.touch()
+            return True
+        return False
+
+    clock = _WatchdogClock(advance, where=tmp_path / "logs/eventfd_test.list.log")
+
+    def clock_for(argv, log, timeout_s):
         timeouts.append(timeout_s)
-        return execute(argv, log, timeout_s, **kwargs)
+        return clock if "--gtest_list_tests" in argv else None
 
-    monkeypatch.setattr(gvisor, "_execute", record_timeouts)
+    _patch_execute_clock(monkeypatch, clock_for)
     run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=5)
+    assert clock.now == 10.0
     assert run.results == {"E.A": Outcome.PASS} and not run.errors
     assert timeouts == [gvisor.LISTING_TIMEOUT_S, 5]
 
@@ -634,19 +728,50 @@ def test_elf_dynamic_segment_without_interpreter_is_detected(tmp_path):
     assert elf.interp is None and elf.dynamic
 
 
-def test_watchdog_has_no_whole_binary_ceiling(tmp_path):
+def test_watchdog_has_no_whole_binary_ceiling(tmp_path, monkeypatch):
+    gate = tmp_path / "gate"
+    gate.mkdir()
     _fake(
         tmp_path,
-        'case "$*" in *--gtest_list_tests*) printf "E.\n  A\n  B\n  C\n"; exit 0;; esac\n'
+        'case "$*" in *--gtest_list_tests*) printf "E.\\n  A\\n  B\\n  C\\n"; exit 0;; esac\n'
         + 'echo "[==========] Running 3 tests from 1 test suite."\n'
         + "for name in A B C; do\n"
-        + 'echo "[ RUN      ] E.$name"; sleep 1; echo "[       OK ] E.$name (1000 ms)"\n'
+        + 'echo "[ RUN      ] E.$name"\n'
+        + f'while [ ! -e "{gate}/$name" ]; do sleep 0.01; done\n'
+        + 'echo "[       OK ] E.$name (1000 ms)"\n'
         + 'done\necho "[==========] 3 tests from 1 test suite ran. (3000 ms total)"\n',
     )
-    run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=2.5)
+    clocks: list[_WatchdogClock] = []
+
+    def clock_for(argv, log, timeout_s):
+        if "--gtest_list_tests" in argv:
+            return None
+        released: set[str] = set()
+
+        def advance(clock: _WatchdogClock) -> bool:
+            if not log.exists():
+                return False
+            text = log.read_text(errors="replace")
+            for name in ("A", "B", "C"):
+                if name not in released and f"[ RUN      ] E.{name}\n" in text:
+                    # 6s per case (< timeout_s=10), 18s total (> timeout_s=10):
+                    # passes only because _execute resets the deadline per case.
+                    clock.now += 6.0
+                    released.add(name)
+                    (gate / name).touch()
+                    return True
+            return False
+
+        clock = _WatchdogClock(advance, where=log)
+        clocks.append(clock)
+        return clock
+
+    _patch_execute_clock(monkeypatch, clock_for)
+    run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=10)
     assert run.results == dict.fromkeys(("E.A", "E.B", "E.C"), Outcome.PASS)
     assert not run.errors
     assert not (tmp_path / "logs/eventfd_test.2.log").exists()
+    assert len(clocks) == 1 and clocks[0].now == 18.0
 
 
 def test_native_runner_kills_group_before_reaping(tmp_path, monkeypatch):
@@ -1054,17 +1179,16 @@ def test_host_identity_records_linux_capability_masks(tmp_path, monkeypatch):
     }
 
 
-@pytest.fixture
-def fake_netns(tmp_path, monkeypatch):
-    """Exercise the real wrapper on macOS without changing any host networking."""
-    tools = tmp_path / "netns-tools"
-    tools.mkdir()
-    trace, counter = tmp_path / "netns.trace", tmp_path / "netns.counter"
+@pytest.fixture(scope="module")
+def fake_netns_bin(tmp_path_factory):
+    """Static unshare/ip stubs built once per module (reading per-test trace/counter
+    paths from the environment)."""
+    tools = tmp_path_factory.mktemp("netns-tools")
     unshare = tools / "unshare"
     unshare.write_text(
         '#!/bin/sh\n[ "$1" = --net ] && [ "$2" = -- ] || exit 99\n'
-        + f'n=0; if [ -f "{counter}" ]; then n=$(cat "{counter}"); fi\n'
-        + f'n=$((n + 1)); echo "$n" > "{counter}"; echo "unshare $n" >> "{trace}"\n'
+        + 'n=0; if [ -f "$FAKE_NETNS_COUNTER" ]; then n=$(cat "$FAKE_NETNS_COUNTER"); fi\n'
+        + 'n=$((n + 1)); echo "$n" > "$FAKE_NETNS_COUNTER"; echo "unshare $n" >> "$FAKE_NETNS_TRACE"\n'
         + 'if [ "$FAKE_NETNS_DENY" = "$n" ]; then\n'
         + 'echo "unshare: unshare failed: Operation not permitted" >&2; exit 1; fi\n'
         + 'export FAKE_NETNS_TOKEN="$n"\nshift 2\nexec "$@"\n'
@@ -1073,11 +1197,20 @@ def fake_netns(tmp_path, monkeypatch):
     ip = tools / "ip"
     ip.write_text(
         '#!/bin/sh\n[ -n "$FAKE_NETNS_TOKEN" ] && [ "$*" = "link set dev lo up" ] || exit 99\n'
-        + f'echo "ip $FAKE_NETNS_TOKEN $*" >> "{trace}"\n'
+        + 'echo "ip $FAKE_NETNS_TOKEN $*" >> "$FAKE_NETNS_TRACE"\n'
         + '[ "$FAKE_LO_FAIL" != 1 ] || { echo "ip: permission denied" >&2; exit 1; }\n'
     )
     ip.chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tools}:{os.environ['PATH']}")
+    return tools
+
+
+@pytest.fixture
+def fake_netns(tmp_path, monkeypatch, fake_netns_bin):
+    """Exercise the real wrapper on macOS without changing any host networking."""
+    trace, counter = tmp_path / "netns.trace", tmp_path / "netns.counter"
+    monkeypatch.setenv("FAKE_NETNS_TRACE", str(trace))
+    monkeypatch.setenv("FAKE_NETNS_COUNTER", str(counter))
+    monkeypatch.setenv("PATH", f"{fake_netns_bin}:{os.environ['PATH']}")
     return trace
 
 

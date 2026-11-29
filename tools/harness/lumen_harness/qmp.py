@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import socket
 import time
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -122,7 +122,19 @@ class QmpClient:
         self._broken: str | None = None
 
     @classmethod
-    def connect(cls, path: Path, timeout: float = 10) -> QmpClient:
+    def connect(
+        cls,
+        path: Path,
+        timeout: float = 10,
+        *,
+        stop: Callable[[], bool] | None = None,
+    ) -> QmpClient:
+        """Connect to a QMP Unix socket, polling every 0.05 s until `timeout`.
+
+        If `stop` is given, it is checked only between failed connect attempts
+        (`FileNotFoundError` or `ConnectionRefusedError`); when it returns true,
+        connect stops polling and raises `QmpError` with the reason in the message.
+        """
         deadline = time.monotonic() + timeout
         while True:
             try:
@@ -132,6 +144,8 @@ class QmpClient:
                 break
             except (FileNotFoundError, ConnectionRefusedError):
                 s.close()
+                if stop is not None and stop():
+                    raise QmpError(f"QMP socket {path} connect aborted (stop requested)") from None
                 if time.monotonic() > deadline:
                     raise QmpError(f"QMP socket {path} not available after {timeout}s") from None
                 time.sleep(0.05)

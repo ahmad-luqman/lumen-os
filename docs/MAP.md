@@ -1375,7 +1375,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   loopback, not host UDP forwarding; host tests in `tests/harness/test_netfix.py`,
   synthetic APK inputs shared with the probe in `tests/harness/conftest.py`
   and the archive helper in `tests/harness/netfix_fakes.py`),
-  `qmp.py`, `tap.py`, `image.py`,
+  `qmp.py` (`QmpClient.connect`'s `stop` abort hook for early-exit probes, #533), `tap.py`, `image.py`,
   `audit.py` (also checks `.lumen_fixup_nofault`, #373, and requires smoltcp
   crate-root definitions in each ELF and the kernel-crate IR through
   `check_smoltcp_symbols`/`check_smoltcp_ir`, #459; `emit_kernel_ir` also

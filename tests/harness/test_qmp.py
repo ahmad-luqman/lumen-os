@@ -4,6 +4,8 @@ absolute pointer (pixels to QEMU's 0-32767 axes) and its buttons."""
 
 import json
 import socket
+import tempfile
+from pathlib import Path
 
 import pytest
 from lumen_harness.qmp import (
@@ -134,8 +136,8 @@ def test_waiting_for_an_event_ends():
     # After a timeout the client refuses to be used (its socket's file is
     # unusable), rather than misreading what comes next, and sends nothing.
     client, qemu = _client()
-    with pytest.raises(QmpError, match="no SHUTDOWN event after 0.2s"):
-        client.wait_event("SHUTDOWN", 0.2)
+    with pytest.raises(QmpError, match="no SHUTDOWN event after 0.02s"):
+        client.wait_event("SHUTDOWN", 0.02)
     qemu.sendall(b'{"return": {}}\n')
     with pytest.raises(QmpError, match="unusable: a read timed out"):
         client.command("stop")
@@ -158,13 +160,30 @@ def test_a_command_that_times_out_breaks_the_client():
     # A command whose reply never comes: the client is unusable afterwards
     # and sends no second command.
     client, qemu = _client()
-    client._sock.settimeout(0.2)
+    client._sock.settimeout(0.02)
     with pytest.raises(QmpError, match="timed out"):
         client.command("stop")
     assert json.loads(_sent(qemu)) == {"execute": "stop"}
     with pytest.raises(QmpError, match="unusable"):
         client.command("cont")
     assert _sent(qemu) == b""
+
+
+def test_connect_aborts_when_stop_is_set():
+    checks = 0
+
+    def stop() -> bool:
+        nonlocal checks
+        checks += 1
+        return checks >= 2
+
+    # macOS AF_UNIX paths are capped at 104 bytes; pytest's tmp_path is too long.
+    with (
+        tempfile.TemporaryDirectory(prefix="lumen-qmp-", dir="/tmp") as short,
+        pytest.raises(QmpError, match=r"connect aborted \(stop requested\)"),
+    ):
+        QmpClient.connect(Path(short) / "missing.sock", timeout=10, stop=stop)
+    assert checks == 2
 
 
 def _sent(qemu: socket.socket) -> bytes:

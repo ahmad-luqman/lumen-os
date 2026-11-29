@@ -841,17 +841,20 @@ class Machine:
         is closed again: `qmp()` makes its own, with its usual timeouts. A
         failed QEMU exits within milliseconds but may leave its socket file
         behind, so this watches the process too, not only the socket."""
-        assert self.proc
+        proc = self.proc
+        assert proc
         wait, _ = self._scaled(timeout)
         deadline = time.monotonic() + wait
-        while time.monotonic() < deadline and self.proc.poll() is None:
+        while time.monotonic() < deadline and proc.poll() is None:
             try:
-                probe = QmpClient.connect(self.qmp_path, timeout=2)
+                probe = QmpClient.connect(
+                    self.qmp_path, timeout=2, stop=lambda: proc.poll() is not None
+                )
             except (QmpError, OSError):
                 continue
             probe.close()
             return False
-        if self.proc.poll() is None:
+        if proc.poll() is None:
             return False  # still starting: let the test's own waits report it
         self._join_readers()
         return HOSTFWD_FAILED in self.output

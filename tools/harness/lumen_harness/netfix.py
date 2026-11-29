@@ -58,6 +58,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 from collections.abc import Mapping
 from contextlib import ExitStack
 from functools import lru_cache
@@ -176,8 +177,15 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.stopping = False
         self.active: set[socket.socket] = set()
         self.lock = threading.Lock()
+        self._state = threading.Condition(self.lock)
+        self.accepted = 0
+        self._inflight = 0
         super().__init__(str(service.path), _Connection)
-        self.worker = threading.Thread(target=self.serve_forever, daemon=True)
+        # 0.05 s (instead of socketserver's 0.5 s default) keeps idle wakeups
+        # low while cutting teardown across the three servers from ~1.5 s to ~0.15 s.
+        self.worker = threading.Thread(
+            target=self.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
 
     def record(self, message: str, *args: object) -> None:
         self.log.info("service=%s " + message, self.names, *args)
@@ -190,7 +198,27 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         client, address = super().get_request()
         with self.lock:
             self.active.add(client)
+            self.accepted += 1
+            self._inflight += 1
+            self._state.notify_all()
         return client, address
+
+    def shutdown_request(self, request) -> None:
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self.lock:
+                self._inflight -= 1
+                self._state.notify_all()
+
+    def wait_idle(self, timeout: float = 10, *, min_accepted: int = 0) -> bool:
+        """Wait until at least ``min_accepted`` requests have been accepted and
+        every accepted handler (including ``handle_error``) has finished."""
+        with self._state:
+            return self._state.wait_for(
+                lambda: self.accepted >= min_accepted and self._inflight == 0,
+                timeout=timeout,
+            )
 
     def close_clients(self) -> None:
         with self.lock:
@@ -346,6 +374,40 @@ class NetFixture:
         """The private socket for a named service; repo and https share one."""
         port = SERVICE_PORTS[name]
         return next(service.path for service in self.services if service.port == port)
+
+    def _server(self, name: str) -> _Server:
+        port = SERVICE_PORTS[name]
+        return next(server for server in self._servers if server.service.port == port)
+
+    def accepted(self, name: str) -> int:
+        """Connections accepted so far by the named service."""
+        server = self._server(name)
+        with server.lock:
+            return server.accepted
+
+    def wait_idle(
+        self,
+        timeout: float = 10,
+        *,
+        service: str | None = None,
+        min_accepted: int = 0,
+    ) -> bool:
+        """Wait until service handlers finish (optionally after ``min_accepted`` accepts).
+
+        When ``service`` is given, waits on that service until at least
+        ``min_accepted`` connections have been accepted and no handler is in
+        flight. Otherwise waits until every service server has no active
+        connection handlers (``min_accepted`` requires ``service``).
+        """
+        if service is not None:
+            return self._server(service).wait_idle(timeout, min_accepted=min_accepted)
+        if min_accepted:
+            raise ValueError("min_accepted requires a service name")
+        deadline = time.monotonic() + timeout
+        for server in self._servers:
+            if not server.wait_idle(max(0.0, deadline - time.monotonic())):
+                return False
+        return True
 
     def _certificates(self) -> None:
         root = self.directory
