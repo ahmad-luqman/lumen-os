@@ -58,6 +58,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+from collections.abc import Mapping
 from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
@@ -268,6 +269,7 @@ class NetFixture:
     body exception without replacing it. A fixture
     is single-use; compose ``Devices`` with its ``services`` tuple of ``Service``
     values. ``SERVICE_PORTS`` maps names to ports (repo and https share 443).
+    ``versions`` maps each pinned package name in the lockfile to its version.
     """
 
     def __init__(
@@ -281,6 +283,10 @@ class NetFixture:
         self.packages = packages or BUILD_DIR / "deps/alpine-packages"
         self.artifacts = artifacts
         self.errors: list[str] = []
+        self._lock_packages = tuple(_alpine().parse_lock(self.lockfile.read_text()).packages)
+        self.versions: Mapping[str, str] = MappingProxyType(
+            {package.name: package.version for package in self._lock_packages}
+        )
         self._servers: list[_Server] = []
         self._stack = ExitStack()
         self._entered = False
@@ -372,8 +378,7 @@ class NetFixture:
             (root / name).chmod(0o600)
 
     def _repository(self) -> None:
-        al = _alpine()
-        packages = al.parse_lock(self.lockfile.read_text()).packages
+        packages = self._lock_packages
         repo = self.web / "repo/x86_64"
         repo.mkdir(parents=True)
         entries = []
@@ -515,6 +520,48 @@ class NetFixture:
                 log = self.directory / name
                 if log.exists():
                     shutil.copyfile(log, self.artifacts / log.name)
+
+
+def package_member(
+    name: str,
+    member: str,
+    *,
+    lock: Path | None = None,
+    packages: Path | None = None,
+) -> bytes:
+    """Return the bytes of regular file ``member`` inside pinned package ``name``.
+
+    Reads from the fixture's package cache and lockfile (defaulting to
+    ``tools/alpine-packages.lock`` and ``build/deps/alpine-packages``), verifies
+    the archive sha256 against the lockfile and ``.PKGINFO`` datahash, and raises
+    ``KeyError`` if ``name`` is not in the lockfile or ``member`` is not a
+    regular file in its data segment.
+    """
+    al = _alpine()
+    lockfile = lock or REPO_ROOT / "tools/alpine-packages.lock"
+    cache = packages or BUILD_DIR / "deps/alpine-packages"
+    locked = {pkg.name: pkg for pkg in al.parse_lock(lockfile.read_text()).packages}
+    if name not in locked:
+        raise KeyError(name)
+    package = locked[name]
+    source = cache / package.filename
+    try:
+        blob = source.read_bytes()
+    except FileNotFoundError as error:
+        raise FileNotFoundError(f"{source}: missing package cache; run make deps-dev") from error
+    if hashlib.sha256(blob).hexdigest() != package.sha256:
+        raise ValueError(f"{source}: sha256 disagrees with {lockfile}")
+    data_segment = al.split_apk(blob).data
+    with tarfile.open(fileobj=io.BytesIO(data_segment), mode="r:gz") as archive:
+        try:
+            info = archive.getmember(member)
+        except KeyError as error:
+            raise KeyError(f"{package.filename}: missing member {member!r}") from error
+        if not info.isreg():
+            raise KeyError(f"{package.filename}: member {member!r} is not a regular file")
+        stream = archive.extractfile(info)
+        assert stream is not None
+        return stream.read()
 
 
 def relay(path: str, *, input_fd: int = 0, output_fd: int = 1) -> int:

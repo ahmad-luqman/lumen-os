@@ -60,6 +60,27 @@ EXIT_CRASH = (0x12 << 1) | 1  # 37
 
 # Outside slirp's gateway, DNS proxy, and default DHCP leases.
 SERVICE_ADDRESS = "10.0.2.100"
+RESTRICTED_DHCP_LEASE_LINE = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
+
+
+def wait_restricted_dhcp_lease(m: Machine, timeout: float = 60) -> None:
+    """Wait for `eth0` to log slirp's restricted-network (`restrict=on`) DHCPv4 lease.
+
+    Requires QEMU user networking with `restrict=on` (where libslirp omits
+    router/DNS options and assigns `10.0.2.15/24`). Returns at once if
+    `RESTRICTED_DHCP_LEASE_LINE` is already in `m.output`; otherwise waits up
+    to `timeout` seconds (an outer hang guard, not a timing bound). Raises
+    `ExpectTimeout` naming the eth0 DHCP lease and the expected line on timeout.
+    """
+    if RESTRICTED_DHCP_LEASE_LINE in m.output:
+        return
+    try:
+        m.expect(re.escape(RESTRICTED_DHCP_LEASE_LINE), timeout)
+    except ExpectTimeout as error:
+        raise ExpectTimeout(
+            f"timed out waiting for eth0 DHCP lease "
+            f"({RESTRICTED_DHCP_LEASE_LINE.strip()!r}): {error}"
+        ) from error
 
 
 class Service(NamedTuple):

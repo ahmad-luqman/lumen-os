@@ -4,16 +4,24 @@ M7 checks individual applets and ash built-ins; M8's D1 gate runs ash
 scripts, external commands, pipelines and background jobs (#393).
 """
 
+import hashlib
 import os
 import re
 import sqlite3
 import sys
 
 import pytest
-from lumen_harness import BUILD_DIR
+from lumen_harness import BUILD_DIR, netfix
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
 from lumen_harness.klog import unexpected_warnings
-from lumen_harness.qemu import EXIT_SUCCESS, Devices
+from lumen_harness.netfix import NetFixture
+from lumen_harness.qemu import (
+    EXIT_SUCCESS,
+    SERVICE_ADDRESS,
+    Devices,
+    Machine,
+    wait_restricted_dhcp_lease,
+)
 from lumen_harness.rootfs import (
     BUSYBOX_EXIT,
     copy_dev_rootfs,
@@ -1004,3 +1012,248 @@ def test_alpine_allocation_check_has_no_leaks(boot, tmp_path, dev_image, record_
     assert re.search(r"^\s*/\s+ext4\s+\S+\s+rw\s+", mounts, re.MULTILINE), mounts
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+_LOG_PREFIX = r"^\d{4}-\d\d-\d\d \d\d:\d\d:\d\d,\d{3} \d+ INFO "
+
+
+def _ash_script_lines(m: Machine, path: str, timeout: float) -> list[str]:
+    """Run `/bin/busybox ash <path>` over serial, assert exit 0, and return the
+    output lines with the trailing `linux: /bin/busybox exit=...` line dropped."""
+    raw = run(m, f"linux /bin/busybox ash {path}", timeout)
+    lines = raw.splitlines()
+    done = BUSYBOX_EXIT.fullmatch(lines[-1]) if lines else None
+    assert done, f"no `linux: /bin/busybox exit=...` line last:\n{raw}"
+    assert int(done.group(1)) == 0, raw
+    return lines[:-1]
+
+
+def test_apk_and_curl_https_local(boot, artifacts, tmp_path):
+    """M9 D1 (#487): unmodified Alpine `apk` and `curl` over TCP and userspace TLS.
+
+    Boots a per-test copy of the developer image at 512 MiB prepared by
+    `NetFixture` (only the per-run CA, per-run apk signing key, `/etc/hosts`
+    for `*.lumen.test`, loopback `/etc/resolv.conf`, and `repo.lumen.test`
+    repository; no internet). Removes `/usr/bin/xxd` from the copy, verifies
+    `xxd` is absent and that `apk` rejects the repository without the run's
+    signing key (`UNTRUSTED signature`), then runs `apk add --no-cache xxd`
+    over HTTPS from `repo.lumen.test` (verifying both TLS and the run's apk
+    index signature) and confirms `/usr/bin/xxd` is vim's regular binary (not a
+    busybox applet symlink) and executes cleanly. Then fetches both `/` (system
+    bundle: only the run CA) and a 144,384-byte (~141 KiB) binary payload
+    (explicit `--cacert`) from `https.lumen.test` with `curl`, checks the exact
+    bytes, and verifies TLS rejects a hostname absent from the server
+    certificate's SAN. Confirms `services.log` records each expected HTTPS
+    request and a final connection with no HTTP request (curl rejects the name
+    after the handshake), `sync`s, passes `e2fsck -fn`, and verifies the
+    installed `xxd` binary against the pinned `.apk` and the downloaded bytes
+    on ext4 via `debugfs`.
+    """
+    _require_dev_rootfs()
+
+    payload = (bytes(range(256)) + b"lumen-m9-d1-https-payload\n") * 512
+    assert len(payload) == 144_384
+    payload_sha256 = hashlib.sha256(payload).hexdigest()
+
+    with NetFixture(artifacts=artifacts) as net:
+        xxd_version = net.versions["xxd"]
+        (net.web / "payload.bin").write_bytes(payload)
+        disk = net.prepare_image(tmp_path, src=BUILD_DIR / "alpine-dev.ext4")
+        # Remove the pre-extracted binary so `/usr/bin/xxd` existing afterwards proves the install.
+        debugfs(disk, "rm /usr/bin/xxd", write=True)
+
+        script = tmp_path / "d1-apk-curl.sh"
+        script.write_text(
+            rf"""set -eu
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin
+export HOME=/root
+mkdir /d1-net
+cd /d1-net
+
+[ ! -e /usr/bin/xxd ] || {{
+    printf 'step=precondition-xxd-exists\n'
+    ls -la /usr/bin/xxd 2>&1 || true
+    exit 11
+}}
+
+rc=0
+apk info --no-cache -e xxd > /d1-net/pre-info.log 2>&1 || rc=$?
+if [ "$rc" -ne 1 ] || [ -s /d1-net/pre-info.log ]; then
+    printf 'step=precondition-apk-info rc=%s\n' "$rc"
+    cat /d1-net/pre-info.log
+    exit 12
+fi
+
+mkdir /tmp/empty-keys
+if apk add --no-cache --keys-dir /tmp/empty-keys --simulate xxd > /d1-net/apk-untrusted.log 2>&1; then
+    printf 'step=apk-untrusted-succeeded\n'
+    cat /d1-net/apk-untrusted.log
+    exit 13
+fi
+grep -qi 'UNTRUSTED signature' /d1-net/apk-untrusted.log || {{
+    printf 'step=apk-untrusted-missing-reason\n'
+    cat /d1-net/apk-untrusted.log
+    exit 14
+}}
+printf 'apk-untrusted=rejected\n'
+
+apk add --no-cache xxd > /d1-net/apk.log 2>&1 || {{
+    printf 'step=apk-add\n'
+    cat /d1-net/apk.log
+    exit 15
+}}
+grep -q '^OK:' /d1-net/apk.log || {{
+    printf 'step=apk-add-missing-ok\n'
+    cat /d1-net/apk.log
+    exit 16
+}}
+if grep -q 'ERROR' /d1-net/apk.log; then
+    printf 'step=apk-add-has-error\n'
+    cat /d1-net/apk.log
+    exit 17
+fi
+
+apk info --no-cache -e xxd > /d1-net/post-info.log 2>&1 || {{
+    printf 'step=apk-info-installed\n'
+    cat /d1-net/post-info.log
+    exit 18
+}}
+apk_ver=$(apk info --no-cache -ev xxd 2> /d1-net/apk-ver.err) || {{
+    printf 'step=apk-info-ver\n'
+    cat /d1-net/apk-ver.err
+    exit 19
+}}
+printf 'apk-ver=%s\n' "$apk_ver"
+
+( [ -f /usr/bin/xxd ] && [ ! -L /usr/bin/xxd ] && [ -x /usr/bin/xxd ] ) || {{
+    printf 'step=xxd-not-regular-file\n'
+    ls -la /usr/bin/xxd 2>&1 || true
+    exit 20
+}}
+/usr/bin/xxd -v > /d1-net/xxd-ver.log 2>&1 || {{
+    printf 'step=xxd-version\n'
+    cat /d1-net/xxd-ver.log
+    exit 21
+}}
+grep -q 'by Juergen Weigert' /d1-net/xxd-ver.log || {{
+    printf 'step=xxd-not-vim\n'
+    cat /d1-net/xxd-ver.log
+    exit 22
+}}
+xxd_hex=$(printf 'Lumen\n' | /usr/bin/xxd -p 2> /d1-net/xxd-hex.err) || {{
+    printf 'step=xxd-hex\n'
+    cat /d1-net/xxd-hex.err
+    exit 23
+}}
+printf 'xxd-hex=%s\n' "$xxd_hex"
+
+curl -fsS -o /d1-net/index.html https://https.lumen.test/ 2> /d1-net/curl-index.err || {{
+    printf 'step=curl-index\n'
+    cat /d1-net/curl-index.err
+    exit 24
+}}
+curl -fsS --cacert /etc/ssl/certs/ca-cert-lumen-run.pem -o /d1-net/payload.bin https://https.lumen.test/payload.bin 2> /d1-net/curl-payload.err || {{
+    printf 'step=curl-payload\n'
+    cat /d1-net/curl-payload.err
+    exit 25
+}}
+printf 'curl-index=%s\n' "$(cat /d1-net/index.html)"
+printf 'curl-sha256=%s\n' "$(sha256sum /d1-net/payload.bin | awk '{{print $1}}')"
+
+rc=0
+curl -fsS --resolve wrong.lumen.test:443:{SERVICE_ADDRESS} -o /d1-net/wrong.out https://wrong.lumen.test/ > /d1-net/curl-wrong.log 2>&1 || rc=$?
+if [ "$rc" -ne 60 ]; then
+    printf 'step=curl-wrong-host rc=%s\n' "$rc"
+    cat /d1-net/curl-wrong.log
+    exit 26
+fi
+grep -qiE 'subject alt name|subject name|does not match' /d1-net/curl-wrong.log || {{
+    printf 'step=curl-wrong-host-reason\n'
+    cat /d1-net/curl-wrong.log
+    exit 27
+}}
+[ ! -e /d1-net/wrong.out ] || {{
+    printf 'step=curl-wrong-out-exists\n'
+    ls -la /d1-net/wrong.out 2>&1 || true
+    exit 28
+}}
+printf 'tls-reject-rc=%s\n' "$rc"
+""",
+            encoding="utf-8",
+        )
+        debugfs(disk, f'write "{script}" /d1-apk-curl.sh', write=True)
+
+        m = boot(
+            "qemutest",
+            memory="512M",
+            devices=Devices(blk_image=disk, services=net.services, rng=True),
+        )
+        try:
+            m.expect(PROMPT, BOOT_TIMEOUT)
+            wait_restricted_dhcp_lease(m)
+
+            # Generous outer timeout for TCG on a busy host (no timing ceilings).
+            out = _ash_script_lines(m, "/d1-apk-curl.sh", 300)
+            assert out == [
+                "apk-untrusted=rejected",
+                f"apk-ver=xxd-{xxd_version}",
+                "xxd-hex=4c756d656e0a",
+                "curl-index=Lumen offline network fixture",
+                f"curl-sha256={payload_sha256}",
+                "tls-reject-rc=60",
+            ], out
+            assert CRASH_BEGIN not in m.output
+            assert unexpected_warnings(m.output) == [], m.output
+
+            assert run(m, "sync", 60) == "sync: ok\n"
+            m.send_line("exit")
+            assert m.wait_exit(10) == EXIT_SUCCESS
+        finally:
+            m.close()
+
+        services_log = net.services_log.read_text()
+        assert "service=http " not in services_log, services_log
+        # Ordered HTTPS requests on the shared `https/repo` TLS listener (port 443).
+        # `SimpleHTTPRequestHandler` speaks HTTP/1.0 (one request per connection),
+        # so the five positive requests occupy connections 1..5 in order:
+        # 1. `apk add --no-cache --keys-dir /tmp/empty-keys --simulate xxd` (index)
+        # 2. `apk add --no-cache xxd` (index, strictly before package download)
+        # 3. `apk add --no-cache xxd` (pinned xxd package)
+        # 4. `curl https://https.lumen.test/` (system bundle, only the run CA)
+        # 5. `curl --cacert ... https://https.lumen.test/payload.bin` (explicit run CA)
+        # Connection 6 is a final connection with no HTTP request (`curl`
+        # rejects `wrong.lumen.test` after the handshake with exit 60).
+        requests = re.findall(
+            rf'{_LOG_PREFIX}service=https/repo connection=(\d+) "GET (\S+) HTTP/1\.1" (\d+) -$',
+            services_log,
+            re.MULTILINE,
+        )
+        assert requests == [
+            ("1", "/repo/x86_64/APKINDEX.tar.gz", "200"),
+            ("2", "/repo/x86_64/APKINDEX.tar.gz", "200"),
+            ("3", f"/repo/x86_64/xxd-{xxd_version}.apk", "200"),
+            ("4", "/", "200"),
+            ("5", "/payload.bin", "200"),
+        ], services_log
+        connected = re.findall(
+            rf"{_LOG_PREFIX}service=https/repo connection=(\d+) connected$",
+            services_log,
+            re.MULTILINE,
+        )
+        assert connected == ["1", "2", "3", "4", "5", "6"], services_log
+        assert not re.search(r'service=https/repo connection=6 "', services_log), services_log
+
+    e2fsck_check(disk)
+    xxd_stat = debugfs(disk, "stat /usr/bin/xxd")
+    assert "Type: regular" in xxd_stat, xxd_stat
+    dumped_xxd = tmp_path / "dumped-xxd"
+    debugfs(disk, f'dump /usr/bin/xxd "{dumped_xxd}"')
+    assert dumped_xxd.read_bytes() == netfix.package_member("xxd", "usr/bin/xxd")
+
+    assert "xxd" in debugfs(disk, "cat /etc/apk/world").splitlines()
+    installed = debugfs(disk, "cat /lib/apk/db/installed")
+    assert f"P:xxd\nV:{xxd_version}\n" in installed, installed
+    assert debugfs(disk, "cat /d1-net/index.html") == "Lumen offline network fixture\n"
+    dumped_payload = tmp_path / "dumped-payload.bin"
+    debugfs(disk, f'dump /d1-net/payload.bin "{dumped_payload}"')
+    assert dumped_payload.read_bytes() == payload
