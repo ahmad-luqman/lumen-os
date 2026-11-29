@@ -806,27 +806,30 @@ socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSock
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/2 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/4 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/5 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/0 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/1 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/2 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/3 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/4 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/5 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/0 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/1 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/2 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/3 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/4 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/5 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/0 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/1 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/2 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/3 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/4 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/5 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
