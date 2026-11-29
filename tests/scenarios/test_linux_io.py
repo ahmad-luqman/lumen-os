@@ -397,8 +397,13 @@ def test_epoll_edge_and_level_triggered(boot, tmp_path):
         "nested_epoll_and_poll",
         "timeouts_and_pwait_pending",
         "pwait_restores_mask_on_success",
+        "mixed_socket_eventfd_and_timerfd",  # C8 (#485)
     ):
-        tag = {"dup_fork_and_proc_fd": "fork", "nested_epoll_and_poll": "nested"}.get(check)
+        tag = {
+            "dup_fork_and_proc_fd": "fork",
+            "nested_epoll_and_poll": "nested",
+            "mixed_socket_eventfd_and_timerfd": "mixed",
+        }.get(check)
         if tag:
             ready = expect_screen(
                 m, rf"^(?:epoll-wake: pid=(\d+) {tag}-ready|(FAIL {check}[^\n]*))$", 60

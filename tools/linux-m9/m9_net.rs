@@ -5,7 +5,9 @@
 //! their modes and checks. C4 (#481): `tcp` (every loopback TCP check of
 //! `test_ipv4_and_ipv6_tcp_echo`), `tcp-echo-lo` (1 MiB echoed over
 //! 127.0.0.1 and ::1) and `tcp-echo <host> <port>` (1 MiB echoed by a remote
-//! echo service, the name resolved by musl's `getaddrinfo`).
+//! echo service, the name resolved by musl's `getaddrinfo`). C8 (#485):
+//! `stress` (500 sequential loopback TCP connections, 50 bursts of 8 over
+//! IPv4/IPv6 loopback across all CPUs, and loopback throughput measurement).
 
 #![no_std]
 #![no_main]
@@ -17,7 +19,7 @@ mod common;
 use common::*;
 use core::ffi::c_int;
 
-const USAGE: &str = "usage: m9_net <icmp|tcp|tcp-echo-lo|tcp-echo <host> <port>>";
+const USAGE: &str = "usage: m9_net <icmp|tcp|tcp-echo-lo|tcp-echo <host> <port>|stress>";
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
@@ -40,6 +42,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             let (host, port) = (args[2], args[3]);
             common::run_checks(&[("tcp_echo_remote", &|| tcp::echo_remote(host, port))])
         }
+        // C8 (#485).
+        (2, Some(b"stress")) => common::run_checks(stress::CHECKS),
         _ => {
             say!("{USAGE}");
             common::USAGE_EXIT
@@ -813,4 +817,459 @@ fn icmp_io() -> R {
     expected_v6[15] = 1;
     ensure("getpeername v6 addr", peer[8..24] == expected_v6, 0)?;
     Ok(())
+}
+
+/// C8 (#485): SMP loopback TCP stress (500 sequential connections, 50 bursts
+/// of 8 over IPv4 and IPv6, and loopback throughput measurement).
+mod stress {
+    use super::common::*;
+
+    const O_CLOEXEC: u64 = 0o2_000_000;
+    const CLOCK_MONOTONIC: u64 = 1;
+    const NS_PER_SEC: u64 = 1_000_000_000;
+    const LOOP4: [u8; 4] = [127, 0, 0, 1];
+    const LOOP6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const SEQ_CONNS: usize = 500;
+    const BURSTS_PER_FAMILY: usize = 25;
+    const BURST_WORKERS: usize = 4;
+    const CONNS_PER_WORKER: usize = 2;
+    const BURST_SIZE: usize = BURST_WORKERS * CONNS_PER_WORKER;
+    const THROUGHPUT_BYTES: usize = 4 * 1024 * 1024;
+    const CHUNK: usize = 16 * 1024;
+
+    pub const CHECKS: &[(&str, &dyn Fn() -> R)] = &[
+        ("tcp_500_sequential", &tcp_500_sequential),
+        ("tcp_50_bursts_of_8", &tcp_50_bursts_of_8),
+        ("tcp_loopback_throughput", &tcp_loopback_throughput),
+    ];
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    fn mono_ns() -> Result<u64, Fail> {
+        let mut ts = Timespec::default();
+        eq("clock_gettime", sys(SYS_CLOCK_GETTIME, [CLOCK_MONOTONIC, &mut ts as *mut Timespec as u64, 0, 0, 0, 0]), 0)?;
+        Ok((ts.tv_sec as u64).saturating_mul(NS_PER_SEC).saturating_add(ts.tv_nsec as u64))
+    }
+
+    fn pipe_cloexec() -> Result<[i32; 2], Fail> {
+        let mut fds = [0i32; 2];
+        eq("pipe2", sys(SYS_PIPE2, [fds.as_mut_ptr() as u64, O_CLOEXEC, 0, 0, 0, 0]), 0)?;
+        Ok(fds)
+    }
+
+    fn write_byte(fd: i32, b: u8) -> R {
+        eq("pipe write byte", sys(SYS_WRITE, [fd as u64, &b as *const u8 as u64, 1, 0, 0, 0]), 1)
+    }
+
+    fn read_byte(fd: i32) -> Result<u8, Fail> {
+        let mut b = 0u8;
+        eq("pipe read byte", sys(SYS_READ, [fd as u64, &mut b as *mut u8 as u64, 1, 0, 0, 0]), 1)?;
+        Ok(b)
+    }
+
+    fn wait_child(pid: i64) -> R {
+        let mut status: i32 = -1;
+        eq("wait4", sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), pid)?;
+        eq("child exit status", i64::from(status), 0)
+    }
+
+    fn listener(sa: &Sa, backlog: u64) -> Result<(Socket, Sa), Fail> {
+        let fd = Socket::open(sa.family(), SOCK_STREAM | SOCK_CLOEXEC, 0)?;
+        fd.bind_raw(sa.as_bytes())?;
+        fd.listen(backlog)?;
+        let port = fd.local_port()?;
+        Ok((fd, sa.with_port(port)))
+    }
+
+    fn so_error(fd: &Socket) -> Result<i64, Fail> {
+        let mut bytes = [0u8; 4];
+        eq("SO_ERROR len", fd.get_opt(SOL_SOCKET, SO_ERROR, &mut bytes)? as i64, 4)?;
+        Ok(-i64::from(i32::from_le_bytes(bytes)))
+    }
+
+    fn send_all(fd: &Socket, mut buf: &[u8]) -> R {
+        while !buf.is_empty() {
+            let ret = fd.sendto(buf, 0, None);
+            if ret == EAGAIN {
+                eq("poll(POLLOUT)", fd.poll(POLLOUT, -1).0, 1)?;
+                continue;
+            }
+            let n = ok("send", ret)? as usize;
+            ensure("send made progress", n > 0, 0)?;
+            buf = &buf[n..];
+        }
+        Ok(())
+    }
+
+    fn recv_exact(fd: &Socket, mut buf: &mut [u8]) -> R {
+        while !buf.is_empty() {
+            let ret = fd.recvfrom(buf, 0);
+            if ret == EAGAIN {
+                eq("poll(POLLIN)", fd.poll(POLLIN, -1).0, 1)?;
+                continue;
+            }
+            let n = ok("recv", ret)? as usize;
+            ensure("recv before EOF", n > 0, 0)?;
+            buf = &mut buf[n..];
+        }
+        Ok(())
+    }
+
+    fn fill(buf: &mut [u8], seed: u32, offset: usize) {
+        for (i, b) in buf.iter_mut().enumerate() {
+            let x = (offset + i) as u32;
+            *b = (x.wrapping_mul(2_654_435_761) >> 13) as u8 ^ seed as u8;
+        }
+    }
+
+    fn seq_tag(i: usize) -> [u8; 64] {
+        let mut buf = [0u8; 64];
+        for (k, slot) in buf.iter_mut().enumerate() {
+            *slot = ((i.wrapping_mul(31) ^ k.wrapping_mul(17)) & 0xff) as u8;
+        }
+        buf
+    }
+
+    fn burst_tag(burst: usize, worker: usize, slot: usize) -> [u8; 32] {
+        let mut buf = [0u8; 32];
+        buf[0] = burst as u8;
+        buf[1] = worker as u8;
+        buf[2] = slot as u8;
+        for (k, b) in buf[3..].iter_mut().enumerate() {
+            *b = ((burst ^ (worker << 3) ^ (slot << 6) ^ k) & 0xff) as u8;
+        }
+        buf
+    }
+
+    /// 500 sequential loopback TCP connections across all online CPUs, each
+    /// exchanging a 64-byte tagged echo and closing cleanly (exercising
+    /// TIME-WAIT port reservation without buffer retention).
+    fn tcp_500_sequential() -> R {
+        let (cpu_mask, n_cpus) = online_cpus()?;
+        say!("stress: cpus={n_cpus}");
+
+        let (l, bound) = listener(&Sa::v4(LOOP4, 0), 8)?;
+        let srv_cpu = nth_cpu(cpu_mask, 0);
+
+        let srv_pid = ok("fork seq server", sys(SYS_FORK, [0; 6]))?;
+        if srv_pid == 0 {
+            let run = (|| -> R {
+                pin_and_confirm(srv_cpu)?;
+                for i in 0..SEQ_CONNS {
+                    let (conn, _) = l.accept4(SOCK_CLOEXEC)?;
+                    let want = seq_tag(i);
+                    let mut got = [0u8; 64];
+                    recv_exact(&conn, &mut got)?;
+                    ensure("seq server payload", got == want, i as i64)?;
+                    send_all(&conn, &got)?;
+                    eq("seq server EOF", conn.recvfrom(&mut [0u8; 8], 0), 0)?;
+                }
+                Ok(())
+            })();
+            match run {
+                Ok(()) => exit_group(0),
+                Err(Fail { what, got }) => {
+                    say!("FAIL seq_server: {what} (got {got})");
+                    exit_group(1);
+                }
+            }
+        }
+        drop(l);
+
+        let client_res = (|| -> R {
+            let batch = SEQ_CONNS / 4;
+            for i in 0..SEQ_CONNS {
+                if i % batch == 0 {
+                    let phase = (i / batch) as u32;
+                    pin_and_confirm(nth_cpu(cpu_mask, phase + 1))?;
+                }
+                let c = Socket::open(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)?;
+                eq("seq connect", c.connect_raw(bound.as_bytes()), 0)?;
+                let want = seq_tag(i);
+                send_all(&c, &want)?;
+                let mut back = [0u8; 64];
+                recv_exact(&c, &mut back)?;
+                ensure("seq echo intact", back == want, i as i64)?;
+            }
+            Ok(())
+        })();
+
+        let srv_res = wait_child(srv_pid);
+        client_res?;
+        srv_res
+    }
+
+    fn run_bursts(sa: Sa, backlog: u64, bursts: usize, cpu_mask: u64) -> R {
+        // Section 15: at most LISTEN_POOL_MAX (8) connects against a backlog
+        // of at least burst - 1 (7), each burst started only after the
+        // previous one is accepted and drained.
+        let (l, bound) = listener(&sa, backlog)?;
+        let mut go_pipes = [[0i32; 2]; BURST_WORKERS];
+        let mut done_pipes = [[0i32; 2]; BURST_WORKERS];
+        for w in 0..BURST_WORKERS {
+            go_pipes[w] = pipe_cloexec()?;
+            done_pipes[w] = pipe_cloexec()?;
+        }
+        let srv_done = pipe_cloexec()?;
+
+        let srv_cpu = nth_cpu(cpu_mask, 0);
+        let srv_pid = ok("fork burst server", sys(SYS_FORK, [0; 6]))?;
+        if srv_pid == 0 {
+            for w in 0..BURST_WORKERS {
+                let _ = close(go_pipes[w][0]);
+                let _ = close(go_pipes[w][1]);
+                let _ = close(done_pipes[w][0]);
+                let _ = close(done_pipes[w][1]);
+            }
+            let _ = close(srv_done[0]);
+            let run = (|| -> R {
+                pin_and_confirm(srv_cpu)?;
+                for b in 0..bursts {
+                    let mut conns: [Option<Socket>; BURST_SIZE] = Default::default();
+                    for slot in conns.iter_mut() {
+                        *slot = Some(l.accept4(SOCK_CLOEXEC)?.0);
+                    }
+                    for conn in conns.iter().flatten() {
+                        let mut buf = [0u8; 32];
+                        recv_exact(conn, &mut buf)?;
+                        send_all(conn, &buf)?;
+                    }
+                    for conn in conns.iter().flatten() {
+                        eq("burst server EOF", conn.recvfrom(&mut [0u8; 8], 0), 0)?;
+                    }
+                    drop(conns);
+                    write_byte(srv_done[1], b as u8)?;
+                }
+                Ok(())
+            })();
+            let _ = close(srv_done[1]);
+            match run {
+                Ok(()) => exit_group(0),
+                Err(Fail { what, got }) => {
+                    say!("FAIL burst_server: {what} (got {got})");
+                    exit_group(1);
+                }
+            }
+        }
+        drop(l);
+
+        let mut worker_pids = [0i64; BURST_WORKERS];
+        for w in 0..BURST_WORKERS {
+            let cpu = nth_cpu(cpu_mask, w as u32);
+            let pid = ok("fork burst client", sys(SYS_FORK, [0; 6]))?;
+            if pid == 0 {
+                let _ = close(srv_done[0]);
+                let _ = close(srv_done[1]);
+                for j in 0..BURST_WORKERS {
+                    if j != w {
+                        let _ = close(go_pipes[j][0]);
+                        let _ = close(done_pipes[j][1]);
+                    }
+                    let _ = close(go_pipes[j][1]);
+                    let _ = close(done_pipes[j][0]);
+                }
+                let run = (|| -> R {
+                    pin_and_confirm(cpu)?;
+                    for b in 0..bursts {
+                        let token = read_byte(go_pipes[w][0])?;
+                        eq("burst go token", i64::from(token), i64::from(b as u8))?;
+                        let mut socks: [Option<Socket>; CONNS_PER_WORKER] = Default::default();
+                        let mut pending = [false; CONNS_PER_WORKER];
+                        for k in 0..CONNS_PER_WORKER {
+                            let c = Socket::open(bound.family(), SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0)?;
+                            let ret = c.connect_raw(bound.as_bytes());
+                            ensure("burst non-blocking connect", ret == 0 || ret == EINPROGRESS, ret)?;
+                            pending[k] = ret == EINPROGRESS;
+                            socks[k] = Some(c);
+                        }
+                        for k in 0..CONNS_PER_WORKER {
+                            let c = socks[k].as_ref().unwrap();
+                            if pending[k] {
+                                eq("burst connect POLLOUT", c.poll(POLLOUT, -1).0, 1)?;
+                                eq("burst connect SO_ERROR", so_error(c)?, 0)?;
+                            }
+                            let tag = burst_tag(b, w, k);
+                            send_all(c, &tag)?;
+                        }
+                        for k in 0..CONNS_PER_WORKER {
+                            let c = socks[k].as_ref().unwrap();
+                            let want = burst_tag(b, w, k);
+                            let mut back = [0u8; 32];
+                            recv_exact(c, &mut back)?;
+                            ensure(
+                                "burst echo intact",
+                                back == want,
+                                (b * BURST_SIZE + w * CONNS_PER_WORKER + k) as i64,
+                            )?;
+                        }
+                        drop(socks);
+                        write_byte(done_pipes[w][1], b as u8)?;
+                    }
+                    Ok(())
+                })();
+                let _ = close(go_pipes[w][0]);
+                let _ = close(done_pipes[w][1]);
+                match run {
+                    Ok(()) => exit_group(0),
+                    Err(Fail { what, got }) => {
+                        say!("FAIL burst_client_{w}: {what} (got {got})");
+                        exit_group(1);
+                    }
+                }
+            }
+            worker_pids[w] = pid;
+        }
+
+        // Parent coordinator: close unused ends, run each burst strictly after the last.
+        let _ = close(srv_done[1]);
+        for w in 0..BURST_WORKERS {
+            let _ = close(go_pipes[w][0]);
+            let _ = close(done_pipes[w][1]);
+        }
+
+        let mut coord_res: R = Ok(());
+        for b in 0..bursts {
+            for w in 0..BURST_WORKERS {
+                if let Err(e) = write_byte(go_pipes[w][1], b as u8) {
+                    coord_res = Err(e);
+                    break;
+                }
+            }
+            if coord_res.is_err() {
+                break;
+            }
+            for w in 0..BURST_WORKERS {
+                match read_byte(done_pipes[w][0]) {
+                    Ok(tok) if tok == b as u8 => {}
+                    Ok(tok) => {
+                        coord_res = Err(Fail { what: "burst done token", got: i64::from(tok) });
+                        break;
+                    }
+                    Err(e) => {
+                        coord_res = Err(e);
+                        break;
+                    }
+                }
+            }
+            if coord_res.is_err() {
+                break;
+            }
+            match read_byte(srv_done[0]) {
+                Ok(tok) if tok == b as u8 => {}
+                Ok(tok) => {
+                    coord_res = Err(Fail { what: "burst srv token", got: i64::from(tok) });
+                    break;
+                }
+                Err(e) => {
+                    coord_res = Err(e);
+                    break;
+                }
+            }
+        }
+
+        let _ = close(srv_done[0]);
+        for w in 0..BURST_WORKERS {
+            let _ = close(go_pipes[w][1]);
+            let _ = close(done_pipes[w][0]);
+        }
+
+        let mut child_res: R = Ok(());
+        for pid in worker_pids {
+            if let Err(e) = wait_child(pid)
+                && child_res.is_ok()
+            {
+                child_res = Err(e);
+            }
+        }
+        if let Err(e) = wait_child(srv_pid)
+            && child_res.is_ok()
+        {
+            child_res = Err(e);
+        }
+        coord_res?;
+        child_res
+    }
+
+    /// 50 bursts of 8 connections over loopback (25 IPv4 with exact backlog 7
+    /// + 25 IPv6 with backlog 16) across all CPUs.
+    fn tcp_50_bursts_of_8() -> R {
+        let (cpu_mask, _) = online_cpus()?;
+        run_bursts(Sa::v4(LOOP4, 0), 7, BURSTS_PER_FAMILY, cpu_mask)?;
+        run_bursts(Sa::v6(LOOP6, 0), 16, BURSTS_PER_FAMILY, cpu_mask)
+    }
+
+    /// Stream 4 MiB over loopback across two CPUs, check every byte, and print
+    /// throughput (never asserted).
+    fn tcp_loopback_throughput() -> R {
+        let (cpu_mask, _) = online_cpus()?;
+        let (l, bound) = listener(&Sa::v4(LOOP4, 0), 1)?;
+        let srv_cpu = nth_cpu(cpu_mask, 0);
+        let cli_cpu = nth_cpu(cpu_mask, 1);
+
+        let srv_pid = ok("fork throughput server", sys(SYS_FORK, [0; 6]))?;
+        if srv_pid == 0 {
+            let run = (|| -> R {
+                pin_and_confirm(srv_cpu)?;
+                let (conn, _) = l.accept4(SOCK_CLOEXEC)?;
+                let mut got = [0u8; CHUNK];
+                let mut want = [0u8; CHUNK];
+                let mut done = 0usize;
+                while done < THROUGHPUT_BYTES {
+                    let n = CHUNK.min(THROUGHPUT_BYTES - done);
+                    recv_exact(&conn, &mut got[..n])?;
+                    fill(&mut want[..n], 0x485, done);
+                    ensure("throughput bytes intact", got[..n] == want[..n], done as i64)?;
+                    done += n;
+                }
+                send_all(&conn, b"DONE")?;
+                eq("throughput server EOF", conn.recvfrom(&mut [0u8; 8], 0), 0)?;
+                Ok(())
+            })();
+            match run {
+                Ok(()) => exit_group(0),
+                Err(Fail { what, got }) => {
+                    say!("FAIL throughput_server: {what} (got {got})");
+                    exit_group(1);
+                }
+            }
+        }
+        drop(l);
+
+        let cli_res = (|| -> R {
+            pin_and_confirm(cli_cpu)?;
+            let c = Socket::open(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)?;
+            eq("throughput connect", c.connect_raw(bound.as_bytes()), 0)?;
+            let mut buf = [0u8; CHUNK];
+            let t0 = mono_ns()?;
+            let mut done = 0usize;
+            while done < THROUGHPUT_BYTES {
+                let n = CHUNK.min(THROUGHPUT_BYTES - done);
+                fill(&mut buf[..n], 0x485, done);
+                send_all(&c, &buf[..n])?;
+                done += n;
+            }
+            let mut ack = [0u8; 4];
+            recv_exact(&c, &mut ack)?;
+            let t1 = mono_ns()?;
+            ensure("throughput ack", &ack == b"DONE", 0)?;
+            let elapsed_ns = t1.saturating_sub(t0).max(1);
+            let mib_s_x100 = (u128::from(THROUGHPUT_BYTES as u64) * 100 * u128::from(NS_PER_SEC))
+                / (u128::from(elapsed_ns) * 1_048_576);
+            say!(
+                "throughput: tcp-loopback bytes={THROUGHPUT_BYTES} ns={elapsed_ns} mib_s={}.{:02}",
+                mib_s_x100 / 100,
+                mib_s_x100 % 100
+            );
+            Ok(())
+        })();
+
+        let srv_res = wait_child(srv_pid);
+        cli_res?;
+        srv_res
+    }
 }

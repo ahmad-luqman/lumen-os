@@ -580,3 +580,49 @@ pub fn restore_default(sig: u64) -> R {
     let dfl = [SIG_DFL, 0, 0, 0];
     eq("rt_sigaction(SIG_DFL)", sys(SYS_RT_SIGACTION, [sig, dfl.as_ptr() as u64, 0, 8, 0, 0]), 0)
 }
+
+pub const SYS_SCHED_YIELD: u64 = 24;
+pub const SYS_SCHED_SETAFFINITY: u64 = 203;
+pub const SYS_SCHED_GETAFFINITY: u64 = 204;
+pub const SYS_GETCPU: u64 = 309;
+
+/// Online CPU affinity mask and count from `sched_getaffinity(0)`.
+pub fn online_cpus() -> Result<(u64, u32), Fail> {
+    let mut mask = 0u64;
+    let n = ok("sched_getaffinity", sys(SYS_SCHED_GETAFFINITY, [0, 8, &mut mask as *mut u64 as u64, 0, 0, 0]))?;
+    ensure("sched_getaffinity returned bytes", n >= 8, n)?;
+    let count = mask.count_ones();
+    ensure("at least one online CPU", count >= 1, i64::from(count))?;
+    Ok((mask, count))
+}
+
+/// Pick the `idx`-th set CPU bit in `mask` (wrapping around `mask.count_ones()`).
+pub fn nth_cpu(mask: u64, idx: u32) -> u32 {
+    let target = idx % mask.count_ones().max(1);
+    let mut seen = 0u32;
+    for cpu in 0..64u32 {
+        if (mask & (1u64 << cpu)) != 0 {
+            if seen == target {
+                return cpu;
+            }
+            seen += 1;
+        }
+    }
+    0
+}
+
+/// Pin the current thread to `cpu` and yield until `getcpu` confirms placement.
+pub fn pin_and_confirm(cpu: u32) -> R {
+    let mask = 1u64 << cpu;
+    eq("sched_setaffinity", sys(SYS_SCHED_SETAFFINITY, [0, 8, &mask as *const u64 as u64, 0, 0, 0]), 0)?;
+    loop {
+        eq("sched_yield", sys(SYS_SCHED_YIELD, [0; 6]), 0)?;
+        let mut here = u32::MAX;
+        let mut node = u32::MAX;
+        eq("getcpu", sys(SYS_GETCPU, [&mut here as *mut u32 as u64, &mut node as *mut u32 as u64, 0, 0, 0, 0]), 0)?;
+        eq("getcpu node zero", i64::from(node), 0)?;
+        if here == cpu {
+            return Ok(());
+        }
+    }
+}
