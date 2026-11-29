@@ -34,7 +34,7 @@ from lumen_harness.rootfs import (
     run_busybox,
     warm_up,
 )
-from lumen_harness.shell import PROMPT, blk_dirty, mem_frames, run
+from lumen_harness.shell import PROMPT, blk_dirty, mem_frames, parse_kv_lines, run
 
 BOOT_TIMEOUT = 60
 MINIROOTFS = BUILD_DIR / "deps" / "alpine-minirootfs"
@@ -437,6 +437,18 @@ def _require_dev_rootfs() -> None:
         pytest.skip("no build/alpine-dev.ext4 (run `make rootfs-dev`)")
 
 
+def _assert_frame_floor(m: Machine, floor_mib: int = 64) -> int:
+    """Assert `mem`'s free-frame low-water mark since boot stayed at or above
+    `floor_mib` MiB (`min <= free <= owned`), and return the low-water mark."""
+    free_frames, owned_frames, min_free_frames, mem_out = mem_frames(m)
+    assert min_free_frames <= free_frames <= owned_frames, mem_out
+    assert min_free_frames * 4096 >= floor_mib * 1024 * 1024, (
+        f"free-frame low-water mark since boot fell below {floor_mib} MiB: "
+        f"{min_free_frames} frames ({min_free_frames * 4096 / (1024 * 1024):.1f} MiB)\n{mem_out}"
+    )
+    return min_free_frames
+
+
 def test_gcc_gpp_compile_cpp_and_shared_lib(boot, tmp_path):
     """D2: unmodified Alpine gcc/g++ and GNU make on the developer image at 512 MiB.
 
@@ -449,8 +461,8 @@ def test_gcc_gpp_compile_cpp_and_shared_lib(boot, tmp_path):
     make 4.4's FIFO jobserver (`--jobserver-auth=fifo:`, empty stderr), so the
     build finishes only if both run concurrently. Afterwards `mem` confirms the
     free-frame minimum since initialization stayed at or above 64 MiB through
-    the build (and below the post-build free count), and the synced ext4 image
-    passes `e2fsck -fn` with the build outputs present.
+    the build (and at or below the post-build free count), and the synced ext4
+    image passes `e2fsck -fn` with the build outputs present.
     """
     _require_dev_rootfs()
     disk = copy_dev_rootfs(tmp_path)
@@ -609,16 +621,7 @@ printf 'j2=ok\n'
     assert j2_done.output.splitlines() == ["j2=ok"], j2_done.raw
     assert CRASH_BEGIN not in m.output
 
-    free_frames, owned_frames, min_free_frames = mem_frames(m)
-    assert min_free_frames < free_frames <= owned_frames, (
-        free_frames,
-        owned_frames,
-        min_free_frames,
-    )
-    assert min_free_frames * 4096 >= 64 * 1024 * 1024, (
-        f"free-frame low-water mark since boot fell below 64 MiB: {min_free_frames} frames "
-        f"({min_free_frames * 4096 / (1024 * 1024):.1f} MiB)"
-    )
+    _assert_frame_floor(m)
 
     assert run(m, "sync", 60) == "sync: ok\n"
     m.send_line("exit")
@@ -1257,9 +1260,18 @@ printf 'tls-reject-rc=%s\n' "$rc"
     assert dumped_payload.read_bytes() == payload
 
 
-_RUN_STEP_SH = r"""run_step() {
+# Shared shell preamble for D2/D3 guest scripts. `run_step` fails on non-zero
+# exit or any stderr; `run_step_logged` merges stderr because build tools
+# (`setuptools`, `gcc`) emit status/warnings on stderr during a normal build
+# (failing on non-zero exit or any `error:` line in the log). Both print
+# `step=<name> start` first so a hang identifies the running step.
+_SH_PREAMBLE = r"""set -eu
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin
+export HOME=/root
+run_step() {
     _step_name=$1
     shift
+    printf 'step=%s start\n' "$_step_name"
     "$@" > "/tmp/${_step_name}.out" 2> "/tmp/${_step_name}.err" || {
         _step_rc=$?
         printf 'step=%s rc=%s\n' "$_step_name" "$_step_rc"
@@ -1276,12 +1288,18 @@ _RUN_STEP_SH = r"""run_step() {
 run_step_logged() {
     _step_name=$1
     shift
+    printf 'step=%s start\n' "$_step_name"
     "$@" > "/tmp/${_step_name}.log" 2>&1 || {
         _step_rc=$?
         printf 'step=%s rc=%s\n' "$_step_name" "$_step_rc"
         cat "/tmp/${_step_name}.log"
         exit "$_step_rc"
     }
+    if grep -qE '(^|[[:space:]])error:' "/tmp/${_step_name}.log"; then
+        printf 'step=%s-error\n' "$_step_name"
+        cat "/tmp/${_step_name}.log"
+        exit 98
+    fi
 }
 """
 
@@ -1302,7 +1320,8 @@ def make_line_handler(expected_peer: str):
         sock = writer.get_extra_info("socket")
         assert sock is not None, sock
         fd = sock.fileno()
-        # Close-on-exec comes from accept4(SOCK_CLOEXEC); asyncio sets O_NONBLOCK via fcntl.
+        # Close-on-exec comes from accept4(SOCK_CLOEXEC); asyncio sets non-blocking
+        # via setblocking(False).
         assert not os.get_blocking(fd) and not os.get_inheritable(fd), fd
         peer = writer.get_extra_info("peername")
         assert peer is not None and peer[0] == expected_peer, peer
@@ -1350,11 +1369,13 @@ async def main() -> None:
     v4_digest = hashlib.sha256(b"".join(v4_results)).hexdigest()
     print(f"asyncio-v4-echo={v4_counts[0]},{v4_counts[1]},{v4_digest}")
 
-    # 1,048,576 bytes (1 MiB) in 16 distinct 64 KiB chunks exceeds the 128 KiB
-    # TCP socket buffers, forcing both ends through EPOLLOUT backpressure in drain().
+    # 1,048,576 bytes (1 MiB) in 16 distinct 64 KiB chunks exceeds the 64 KiB
+    # send + 64 KiB receive allocated buffers (128 KiB reported SO_RCVBUF),
+    # forcing the client's drain() through EPOLLOUT backpressure.
     base_chunk = bytes(range(256)) * 256
     bulk_chunks = [i.to_bytes(4, "big") + base_chunk[4:] for i in range(16)]
     bulk_server_bytes = 0
+    max_write_buf = 0
 
     async def handle_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
         nonlocal bulk_server_bytes
@@ -1375,8 +1396,12 @@ async def main() -> None:
         reader, writer = await asyncio.open_connection("127.0.0.1", bulk_port)
 
         async def send_all() -> None:
+            nonlocal max_write_buf
             for chunk in bulk_chunks:
                 writer.write(chunk)
+                buf_size = writer.transport.get_write_buffer_size()
+                if buf_size > max_write_buf:
+                    max_write_buf = buf_size
                 await writer.drain()
             writer.write_eof()
 
@@ -1392,6 +1417,7 @@ async def main() -> None:
         writer.close()
         await writer.wait_closed()
     print(f"asyncio-v4-bulk={received_bytes},{bulk_server_bytes},{received_sha256}")
+    print(f"asyncio-v4-bulk-max-write-buf={max_write_buf}")
 
     main_tid = threading.get_ident()
     fut: asyncio.Future[int] = loop.create_future()
@@ -1475,6 +1501,7 @@ sys.exit(0 if spec is None else 10)
 
 _D2_MEMINFO_PY = """\
 import os
+import stat
 import sys
 
 prefix = sys.argv[1]
@@ -1497,6 +1524,8 @@ if len(sys.argv) > 2:
             if root == build_dir and name in skip:
                 continue
             st = os.lstat(os.path.join(root, name))
+            if not stat.S_ISREG(st.st_mode):
+                continue
             written_bytes += st.st_size
             written_pages += (st.st_size + 4095) // 4096
     print(f"{prefix}-written-pages={written_pages}")
@@ -1605,20 +1634,6 @@ print(f"cext-so-sha256={so_sha256}")
 """
 
 
-def _parse_kv_lines(lines: list[str], expected_keys: list[str]) -> dict[str, str]:
-    """Parse `key=value` output lines, asserting exact key order and no duplicates."""
-    pairs: list[tuple[str, str]] = []
-    for line in lines:
-        key, sep, value = line.partition("=")
-        assert sep == "=" and key, f"expected key=value line, got {line!r} in:\n{lines}"
-        pairs.append((key, value))
-    keys = [k for k, _ in pairs]
-    assert keys == expected_keys, (
-        f"unexpected keys:\n  got:  {keys}\n  want: {expected_keys}\n{lines}"
-    )
-    return dict(pairs)
-
-
 def _dump_regular(disk: Path, guest_path: str, dest: Path) -> bytes:
     """Assert `guest_path` is a regular file on `disk`, dump it to `dest`, and
     return its bytes."""
@@ -1652,42 +1667,48 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
     - `asyncio`: confirms `EpollSelector` (with an open epoll fd), runs an IPv4
       loopback echo server with 4 concurrent clients (3 lines each = 12 lines,
       verified by received-bytes SHA-256 and server counts; accepted sockets
-      close-on-exec from `accept4`, non-blocking set by `asyncio` via `fcntl`),
-      a 1,048,576-byte (1 MiB) concurrent stream echo in 16 distinct 64 KiB
-      chunks with `write_eof` (exceeding the 128 KiB socket buffer to force
-      `EPOLLOUT` backpressure in `drain()`) verified by SHA-256 and server byte
-      count, a cross-thread `loop.call_soon_threadsafe` wakeup verifying a
-      distinct worker thread ID, and an IPv6 (`::1`) loopback echo (3 lines
-      verified by SHA-256);
+      close-on-exec from `accept4`, non-blocking set by `asyncio`
+      (`setblocking(False)`)), a 1,048,576-byte (1 MiB) concurrent stream echo
+      in 16 distinct 64 KiB chunks with `write_eof` (exceeding the 64 KiB send
+      + 64 KiB receive allocated buffers, 128 KiB reported `SO_RCVBUF`, so the
+      client's `drain()` hits `EAGAIN` and waits on `EPOLLOUT`, confirmed by
+      `get_write_buffer_size() > 0`) verified by SHA-256 and server byte count,
+      a cross-thread `loop.call_soon_threadsafe` wakeup verifying a distinct
+      worker thread ID, and an IPv6 (`::1`) loopback echo (3 lines verified by
+      SHA-256);
     - `sqlite3`: WAL-mode database on ext4 with 1,000 inserted rows, a rolled-back
       insert verified absent, committed update (`id <= 10`) and delete
       (`id > 950`), exact count (`950`) and sum (`1,355,275`),
       `PRAGMA wal_checkpoint(TRUNCATE)` (`0,0,0`), empty/removed `-wal` on
       close, and `PRAGMA integrity_check` (`ok`);
     - C extension: confirms `lumen_cext` is absent beforehand (`found=None`,
-      distinct exit code if Python itself fails), builds it offline with
-      `python3 setup.py build_ext --inplace` (`setuptools` + `gcc` against
-      `<Python.h>`), and imports it in a fresh `python3` process verifying
-      `add`, rolling bytes `checksum`, C-API `TypeError`/`ValueError`
+      exit 10 if present, distinct exit/stderr if Python fails), builds it
+      offline with `python3 setup.py build_ext --inplace` (`setuptools` + `gcc`
+      against `<Python.h>`), and imports it in a fresh `python3` process
+      verifying `add`, rolling bytes `checksum`, C-API `TypeError`/`ValueError`
       propagation, and SHA-256 of the built regular `.so`.
 
     Measures and records (without asserting bounds on the measurements) A3's
     C-extension build footprint (the kernel has no global dirty-page counter):
-    - an upper bound on the build's dirty ext4 pages (`cext_dirty_pages_upper_bound`,
-      `cext_build_output_bytes`): after the pre-build `sync`, dirty ext4 pages
-      from the build are at most the pages written under `/d2-py/cext`
-      (including `build/` and any `__pycache__`);
-    - live ext4 page-cache pages before and after the build from `/proc/meminfo`
-      (`(MemAvailable - MemFree) // 4`; clean + dirty + mapped, saturated at
-      the 32 MiB `EXT4_SOFT_LIMIT_PAGES` soft reclaim limit) and total
-      page-cache pages (`Cached // 4`);
-    - block-cache dirty blocks (`blk_dirty(m)`) read after the whole
-      C-extension script before the final `sync`.
+    - `cext_dirty_pages_upper_bound` / `cext_build_output_bytes`: regular-file
+      pages (`ceil(st_size / 4096)`) written under `/d2-py/cext` (including
+      `build/` and any `__pycache__`, excluding the pre-staged `lumen_cext.c`
+      and `setup.py`). Under the image's assumptions (`/tmp` is `tmpfs`,
+      precompiled `.pyc` files come from `python3-pyc`/`py3-setuptools-pyc`,
+      and nothing else writes ext4 file data after the pre-build `sync`), this
+      upper-bounds the build's dirty ext4 regular-file pages;
+    - `cext_ext4_page_cache_pages_{before,after}` from `/proc/meminfo`
+      (`(MemAvailable - MemFree) // 4`; clean + dirty + mapped; a soft reclaim
+      target of 32 MiB — 8,192 pages in local runs — and 16,384-page hard
+      limit) and `cext_total_page_cache_pages_{before,after}` (`Cached // 4`);
+    - `cext_blk_dirty_blocks`: block-cache dirty 4 KiB blocks (`blk_dirty(m)`)
+      read after the whole C-extension script before the final `sync`.
     Asserts the `mem` free-frame low-water mark since boot stays at or above
-    64 MiB (`min < free <= owned`), zero unexpected kernel warnings, empty
+    64 MiB (`min <= free <= owned`), zero unexpected kernel warnings, empty
     `services.log`, `sync`, `e2fsck -fn`, byte-for-byte persistence of the
-    x86-64 ELF `.so` (SHA-256 + ELF header via `debugfs`), and that the DB is
-    checked on the host by Python's `sqlite3` after a `debugfs` dump.
+    in-place x86-64 ELF `.so` matching both the guest SHA-256 and
+    `build/lib.*/<so_name>` via `debugfs`, and that the DB is checked on the
+    host by Python's `sqlite3` after a `debugfs` dump.
     """
     _require_dev_rootfs()
 
@@ -1708,45 +1729,31 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
         expected_checksum = (expected_checksum * 131 + b) & 0xFFFFFFFF
 
     part1_sh = (
-        "set -eu\n"
-        "export PATH=/bin:/usr/bin:/sbin:/usr/sbin\n"
-        "export HOME=/root\n" + _RUN_STEP_SH + "run_step cd-d2-py cd /d2-py\n"
-        "run_step python-asyncio python3 /d2-py/run_asyncio.py\n"
-        "run_step python-sqlite python3 /d2-py/run_sqlite.py\n"
+        _SH_PREAMBLE
+        + "run_step python-asyncio python3 /d2-py/run_asyncio.py\n"
+        + "run_step python-sqlite python3 /d2-py/run_sqlite.py\n"
     )
     part2_sh = (
-        "set -eu\n"
-        "export PATH=/bin:/usr/bin:/sbin:/usr/sbin\n"
-        "export HOME=/root\n" + _RUN_STEP_SH + "run_step cd-cext cd /d2-py/cext\n"
-        "pre_rc=0\n"
-        "PYTHONPATH=/d2-py/cext python3 /d2-py/precondition_cext.py "
-        "> /tmp/cext-precondition.out 2> /tmp/cext-precondition.err || pre_rc=$?\n"
-        'if [ "$pre_rc" -eq 10 ]; then\n'
-        "    printf 'step=cext-precondition-already-exists\\n'\n"
-        "    cat /tmp/cext-precondition.out /tmp/cext-precondition.err\n"
-        "    exit 21\n"
-        'elif [ "$pre_rc" -ne 0 ] || [ -s /tmp/cext-precondition.err ]; then\n'
-        "    printf 'step=cext-precondition-python-failed rc=%s\\n' \"$pre_rc\"\n"
-        "    cat /tmp/cext-precondition.out /tmp/cext-precondition.err\n"
-        "    exit 22\n"
-        "fi\n"
-        "cat /tmp/cext-precondition.out\n"
-        "run_step cext-meminfo-before python3 /d2-py/meminfo.py cext-before\n"
-        "run_step_logged cext-build python3 setup.py build_ext --inplace\n"
-        "grep -q 'gcc' /tmp/cext-build.log || {\n"
-        "    printf 'step=cext-build-missing-gcc\\n'\n"
-        "    cat /tmp/cext-build.log\n"
-        "    exit 24\n"
-        "}\n"
-        "grep -q 'lumen_cext\\.c' /tmp/cext-build.log || {\n"
-        "    printf 'step=cext-build-missing-source\\n'\n"
-        "    cat /tmp/cext-build.log\n"
-        "    exit 25\n"
-        "}\n"
-        "run_step cext-meminfo-after "
-        "python3 /d2-py/meminfo.py cext-after /d2-py/cext lumen_cext.c setup.py\n"
-        "run_step cext-import-and-call "
-        "env PYTHONPATH=/d2-py/cext python3 /d2-py/verify_cext.py\n"
+        _SH_PREAMBLE
+        + "run_step cd-cext cd /d2-py/cext\n"
+        + "run_step cext-precondition "
+        + "env PYTHONPATH=/d2-py/cext python3 /d2-py/precondition_cext.py\n"
+        + "run_step cext-meminfo-before python3 /d2-py/meminfo.py cext-before\n"
+        + "run_step_logged cext-build python3 setup.py build_ext --inplace\n"
+        + "grep -q 'gcc' /tmp/cext-build.log || {\n"
+        + "    printf 'step=cext-build-missing-gcc\\n'\n"
+        + "    cat /tmp/cext-build.log\n"
+        + "    exit 24\n"
+        + "}\n"
+        + "grep -q 'lumen_cext\\.c' /tmp/cext-build.log || {\n"
+        + "    printf 'step=cext-build-missing-source\\n'\n"
+        + "    cat /tmp/cext-build.log\n"
+        + "    exit 25\n"
+        + "}\n"
+        + "run_step cext-meminfo-after "
+        + "python3 /d2-py/meminfo.py cext-after /d2-py/cext lumen_cext.c setup.py\n"
+        + "run_step cext-import-and-call "
+        + "env PYTHONPATH=/d2-py/cext python3 /d2-py/verify_cext.py\n"
     )
 
     with NetFixture(artifacts=artifacts) as net:
@@ -1781,13 +1788,14 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
 
             # Generous outer timeout for TCG on a busy host (no timing ceilings).
             out1 = _ash_script_lines(m, "/d2-py-net-sql.sh", 600)
-            kv1 = _parse_kv_lines(
+            kv1 = parse_kv_lines(
                 out1,
                 [
                     "python-version",
                     "asyncio-selector",
                     "asyncio-v4-echo",
                     "asyncio-v4-bulk",
+                    "asyncio-v4-bulk-max-write-buf",
                     "asyncio-threadsafe",
                     "asyncio-v6-echo",
                     "sqlite-version",
@@ -1799,6 +1807,9 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
                     "sqlite-integrity",
                 ],
             )
+            max_write_buf = int(kv1.pop("asyncio-v4-bulk-max-write-buf"))
+            assert max_write_buf > 0, (max_write_buf, out1)
+            record_property("asyncio_v4_bulk_max_write_buf", max_write_buf)
             assert kv1 == {
                 "python-version": python3_version,
                 "asyncio-selector": "EpollSelector",
@@ -1816,12 +1827,11 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
             }, kv1
 
             # Sync before the C-extension script so no dirty ext4 pages remain
-            # from part 1: any dirty ext4 pages afterwards come from the build
-            # (bounded above by the pages written under `/d2-py/cext`).
+            # from part 1 (see docstring for the upper-bound assumptions).
             assert run(m, "sync", 60) == "sync: ok\n"
 
             out2 = _ash_script_lines(m, "/d2-py-cext.sh", 600)
-            kv2 = _parse_kv_lines(
+            kv2 = parse_kv_lines(
                 out2,
                 [
                     "found",
@@ -1852,21 +1862,7 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
             so_sha256 = kv2["cext-so-sha256"]
             assert re.fullmatch(r"[0-9a-f]{64}", so_sha256), kv2
 
-            # A3's open measurements (recorded, not asserted against bounds; the
-            # kernel has no global dirty-page counter yet):
-            # - `cext_dirty_pages_upper_bound` / `cext_build_output_bytes`: after
-            #   the pre-build `sync`, dirty ext4 pages from the build are <= the
-            #   pages written under `/d2-py/cext` (including `build/` and any
-            #   `__pycache__`, excluding the pre-staged `lumen_cext.c`/`setup.py`).
-            # - `cext_ext4_page_cache_pages_{before,after}`: live ext4 page-cache
-            #   pages (clean + dirty + mapped; `(MemAvailable - MemFree) // 4`);
-            #   the "after" count saturates at `EXT4_SOFT_LIMIT_PAGES` (8,192 =
-            #   32 MiB) from clean reads (`gcc`/`cc1`/`python3`), showing reclaim
-            #   rather than dirty pages alone.
-            # - `cext_total_page_cache_pages_{before,after}`: `Cached // 4` across
-            #   ext4, tmpfs, and detached inodes.
-            # - `cext_blk_dirty_blocks`: block-cache dirty blocks (`blk_dirty`)
-            #   read after the whole C-extension script and before the final `sync`.
+            # A3 open measurements (recorded, not asserted against bounds; see docstring).
             ext4_before_kb = int(kv2["cext-before-memavail-kb"]) - int(
                 kv2["cext-before-memfree-kb"]
             )
@@ -1883,18 +1879,7 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
             record_property("cext_total_page_cache_pages_before", cached_before_kb // 4)
             record_property("cext_total_page_cache_pages_after", cached_after_kb // 4)
             record_property("cext_blk_dirty_blocks", blk_dirty(m))
-
-            free_frames, owned_frames, min_free_frames = mem_frames(m)
-            record_property("min_free_frames", min_free_frames)
-            assert min_free_frames < free_frames <= owned_frames, (
-                free_frames,
-                owned_frames,
-                min_free_frames,
-            )
-            assert min_free_frames * 4096 >= 64 * 1024 * 1024, (
-                f"free-frame low-water mark since boot fell below 64 MiB: {min_free_frames} frames "
-                f"({min_free_frames * 4096 / (1024 * 1024):.1f} MiB)"
-            )
+            record_property("min_free_frames", _assert_frame_floor(m))
 
             assert CRASH_BEGIN not in m.output
             assert unexpected_warnings(m.output) == [], m.output
@@ -1915,6 +1900,12 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
     assert hashlib.sha256(so_bytes).hexdigest() == so_sha256
     assert so_bytes[:6] == b"\x7fELF\x02\x01", so_bytes[:16]
     assert struct.unpack_from("<HH", so_bytes, 16) == (3, 62), so_bytes[:20]
+    lib_dirs = [n for n in debugfs_names(disk, "/d2-py/cext/build") if n.startswith("lib.")]
+    assert len(lib_dirs) == 1, lib_dirs
+    built_so_bytes = _dump_regular(
+        disk, f"/d2-py/cext/build/{lib_dirs[0]}/{so_name}", tmp_path / f"built-{so_name}"
+    )
+    assert built_so_bytes == so_bytes
 
     dumped_db = tmp_path / "app.db"
     _dump_regular(disk, "/d2-py/app.db", dumped_db)

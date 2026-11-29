@@ -222,24 +222,51 @@ MEM_FRAMES_LINE = re.compile(
 )
 
 
-def mem_frames(m: Machine, *, timeout: float = 10) -> tuple[int, int, int]:
-    """Read `(free, owned, low)` physical frame counts from the shell's `mem`
-    command (`low` is the free-frame low-water mark since boot)."""
+def mem_frames(m: Machine, *, timeout: float = 10) -> tuple[int, int, int, str]:
+    """Read `(free, owned, low, raw_output)` physical frame counts from the
+    shell's `mem` command (`low` is the free-frame low-water mark since boot;
+    `raw_output` is returned for failure diagnostics)."""
     out = run(m, "mem", timeout=timeout)
     match = MEM_FRAMES_LINE.search(out)
     assert match, f"no frames line in `mem`:\n{out}"
-    return int(match["free"]), int(match["owned"]), int(match["low"])
+    return int(match["free"]), int(match["owned"]), int(match["low"]), out
 
 
 def blk_dirty(m: Machine, *, timeout: float = 10) -> int:
-    """How many blocks the block cache holds dirty (`blk | select dirty`,
-    the last device row's `dirty` column)."""
+    """How many 4 KiB blocks the block cache holds dirty (`blk | select dirty`,
+    requiring a single block device row)."""
     out = run(m, "blk | select dirty", timeout=timeout)
     lines = [line.strip() for line in out.splitlines() if line.strip()]
-    assert len(lines) >= 2 and lines[0] == "dirty" and all(v.isdigit() for v in lines[1:]), (
+    assert len(lines) == 2 and lines[0] == "dirty" and lines[1].isdigit(), (
         f"unexpected `blk | select dirty` output:\n{out}"
     )
-    return int(lines[-1])
+    return int(lines[1])
+
+
+_STEP_START_RE = re.compile(r"^step=\S+ start$")
+
+
+def parse_kv_lines(lines: list[str], expected_keys: list[str]) -> dict[str, str]:
+    """Parse `key=value` output lines, dropping exact `step=<name> start`
+    progress markers and asserting exact key order with no duplicates."""
+    assert len(set(expected_keys)) == len(expected_keys), (
+        f"duplicate expected keys: {expected_keys}"
+    )
+    pairs: list[tuple[str, str]] = []
+    seen: set[str] = set()
+    for line in lines:
+        if _STEP_START_RE.fullmatch(line):
+            continue
+        key, sep, value = line.partition("=")
+        assert sep == "=" and key, f"expected key=value line, got {line!r} in:\n{lines}"
+        assert key not in seen, f"duplicate key {key!r} in:\n{lines}"
+        seen.add(key)
+        pairs.append((key, value))
+    keys = [k for k, _ in pairs]
+    assert keys == expected_keys, (
+        f"unexpected keys:\n  got:  {keys}\n  want: {expected_keys}\n{lines}"
+    )
+    return dict(pairs)
 
 
 # The screen shells' threads (`SCREEN_THREADS` in kernel/src/shell/mod.rs).
