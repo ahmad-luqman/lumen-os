@@ -1879,6 +1879,8 @@ struct InflightGuard {
 
 #[cfg(feature = "ktest")]
 impl InflightGuard {
+    /// Returns `Some` holding interrupts off and counting this pass in flight,
+    /// or `None` when automatic balancing is paused.
     fn enter() -> Option<Self> {
         // Mask interrupts before raising the count so this CPU cannot be
         // preempted while counted in-flight.
@@ -2925,36 +2927,72 @@ pub(crate) fn join_bounded(h: JoinHandle) -> crate::ktest::TestResult {
     Ok(())
 }
 
-/// Visit `(seq, Switch)` for each switch event this CPU's ring holds from
-/// `start` up to `ring.written()`. Fails with an error if the ring wrapped
-/// past `start` before or during the scan, if any sequence number in
-/// `start..head` is unreadable (`Overwritten`, `NotRecorded`, `BeingWritten`,
-/// or `NotClaimed`, e.g. from a dropped or mid-write event), or if a
-/// `Kind::Switch` event fails `Switch::decode`.
+/// Snapshot of this CPU's trace ring head and drop count before a test window.
 #[cfg(feature = "ktest")]
-fn for_each_switch_since(start: u64, mut f: impl FnMut(u64, Switch)) -> Result<(), &'static str> {
+#[derive(Clone, Copy)]
+struct TraceMark {
+    written: u64,
+    dropped: u64,
+}
+
+#[cfg(feature = "ktest")]
+fn trace_mark() -> TraceMark {
+    let ring = crate::trace::ring();
+    // Read `dropped` before `written`: any event with `seq >= written` claims
+    // its sequence number after this snapshot, so if it is later dropped,
+    // `ring.dropped()` is strictly greater than `dropped`.
+    let dropped = ring.dropped();
+    let written = ring.written();
+    TraceMark { written, dropped }
+}
+
+/// Visit `(seq, Switch)` for each switch event this CPU's ring holds from
+/// `start.written` up to `ring.written()`.
+///
+/// Fails with an error if:
+/// - the ring wrapped past `start.written` (`head - start.written > capacity`
+///   or `Missing::Overwritten`);
+/// - a `Kind::Switch` event fails `Switch::decode`;
+/// - `Missing::NotRecorded` or `Missing::BeingWritten` is observed after
+///   `ring.dropped()` grew past `start.dropped` (an event was actually lost);
+/// - `Missing::NotClaimed` is observed (unreachable for `seq < head` since
+///   `head` is monotonic, so treated as an unexpected ring error).
+///
+/// A `NotRecorded` or `BeingWritten` slot with unchanged `ring.dropped()` is
+/// skipped: `klog` records `Kind::Log` with interrupts on, so a thread
+/// preempted between `head.fetch_add` and stamping its slot leaves a transient
+/// in-flight log event, whereas `record_switch` runs inside `schedule` with
+/// interrupts off on this CPU and can never be preempted mid-write (it either
+/// publishes `complete(seq)` or increments `dropped()`).
+#[cfg(feature = "ktest")]
+fn for_each_switch_since(
+    start: TraceMark,
+    mut f: impl FnMut(u64, Switch) -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
     let ring = crate::trace::ring();
     let head = ring.written();
     let cap = ring.capacity() as u64;
-    if head.saturating_sub(start) > cap {
-        crate::ktest::diag(format_args!("trace ring wrapped: start={start}, written={head}, capacity={cap}"));
+    if head.saturating_sub(start.written) > cap {
+        crate::ktest::diag(format_args!("trace ring wrapped: start={}, written={head}, capacity={cap}", start.written));
         return Err("trace ring wrapped during test");
     }
-    for seq in start..head {
+    for seq in start.written..head {
         let e = match ring.try_read(seq) {
             Ok(e) => e,
+            Err(lumen_trace::Missing::NotRecorded | lumen_trace::Missing::BeingWritten)
+                if ring.dropped() == start.dropped =>
+            {
+                continue;
+            }
             Err(why) => {
                 crate::ktest::diag(format_args!(
-                    "trace ring event seq={seq} unreadable ({why:?}; start={start}, head={head}, now={}, dropped={})",
+                    "trace ring event seq={seq} unreadable ({why:?}; start={}, head={head}, now={}, dropped={}->{})",
+                    start.written,
                     ring.written(),
+                    start.dropped,
                     ring.dropped(),
                 ));
-                return Err(match why {
-                    lumen_trace::Missing::Overwritten => "trace ring wrapped while reading switches",
-                    lumen_trace::Missing::BeingWritten => "trace ring event still being written",
-                    lumen_trace::Missing::NotRecorded => "trace ring event was dropped or not recorded",
-                    lumen_trace::Missing::NotClaimed => "trace ring event not claimed",
-                });
+                return Err("trace ring event lost or overwritten while reading switches");
             }
         };
         if e.kind == trace::Kind::Switch as u16 {
@@ -2962,22 +3000,22 @@ fn for_each_switch_since(start: u64, mut f: impl FnMut(u64, Switch)) -> Result<(
                 crate::ktest::diag(format_args!("corrupt switch trace event seq={seq}: args={:?}", e.args));
                 return Err("undecodable switch event in trace ring");
             };
-            f(seq, sw);
+            f(seq, sw)?;
         }
     }
     Ok(())
 }
 
 /// Whether this CPU's ring holds a switch event from `start` on matching
-/// `pred`, or an error if [`for_each_switch_since`] fails (wrap, missing/dropped
-/// event, or undecodable switch).
+/// `pred`, or an error if [`for_each_switch_since`] fails.
 #[cfg(feature = "ktest")]
-fn any_switch_since(start: u64, mut pred: impl FnMut(Switch) -> bool) -> Result<bool, &'static str> {
+fn any_switch_since(start: TraceMark, mut pred: impl FnMut(Switch) -> bool) -> Result<bool, &'static str> {
     let mut found = false;
     for_each_switch_since(start, |_, sw| {
         if pred(sw) {
             found = true;
         }
+        Ok(())
     })?;
     Ok(found)
 }
@@ -2985,7 +3023,7 @@ fn any_switch_since(start: u64, mut pred: impl FnMut(Switch) -> bool) -> Result<
 /// Whether the current CPU's ring has, from `start` on, a switch away from
 /// thread `id` in state `state`, or an error if [`for_each_switch_since`] fails.
 #[cfg(feature = "ktest")]
-fn switched_away(start: u64, id: u64, state: State) -> Result<bool, &'static str> {
+fn switched_away(start: TraceMark, id: u64, state: State) -> Result<bool, &'static str> {
     let want: ThreadState = state.into();
     any_switch_since(start, |sw| sw.from == id && sw.state == want)
 }
@@ -3276,7 +3314,7 @@ crate::ktest!(
         // A thread sleeping 20 ms blocks (its CPU switches away from it,
         // sleeping) and wakes no earlier than its deadline.
         use crate::kassert;
-        let start = crate::trace::ring().written();
+        let start = trace_mark();
         let elapsed = Arc::new(AtomicU64::new(0));
         let out = elapsed.clone();
         let h = spawn_test(arch::cpu_index(), "sleeper", move || {
@@ -3305,16 +3343,15 @@ crate::ktest!(
         static LOCK: SpinLock<()> = SpinLock::new(());
         static ELAPSED: AtomicU64 = AtomicU64::new(0);
         const NS: u64 = 2_000_000;
-        let ring = crate::trace::ring();
-        let switched = |from: u64| any_switch_since(from, |_| true);
-        let (w0, t0) = (ring.written(), time::now_ns());
+        let switched = |from: TraceMark| any_switch_since(from, |_| true);
+        let (w0, t0) = (trace_mark(), time::now_ns());
         {
             let _held = LOCK.lock();
             time::sleep(NS);
         }
         kassert!(time::now_ns() - t0 >= NS && !switched(w0)?);
         let were_on = arch::irq::disable();
-        let (w1, t1) = (ring.written(), time::now_ns());
+        let (w1, t1) = (trace_mark(), time::now_ns());
         time::sleep(NS);
         let spun = time::now_ns() - t1 >= NS;
         // Read before restoring interrupts (a tick could switch immediately
@@ -3456,7 +3493,7 @@ crate::ktest!(
         // it (background kernel threads such as `net` or `timers` may run on
         // this CPU in between).
         use crate::kassert;
-        let start = crate::trace::ring().written();
+        let start = trace_mark();
         let h = spawn_test(arch::cpu_index(), "traced", || {})?;
         let id = h.thread().id();
         join_bounded(h)?;
@@ -3470,7 +3507,8 @@ crate::ktest!(
             // moves between two distinct threads, and `schedule` always moves
             // the outgoing thread out of `Running` before tracing the switch.
             if sw.from == 0 || sw.to == 0 || sw.from == sw.to || sw.state == ThreadState::Running {
-                return;
+                crate::ktest::diag(format_args!("corrupt switch at seq={seq}: {sw:?}"));
+                return Err("corrupt switch event in trace ring");
             }
             if sw.from == me {
                 left_me.get_or_insert(seq);
@@ -3486,6 +3524,7 @@ crate::ktest!(
             if dead_from_traced.is_some() && sw.to == me {
                 back_to_me.get_or_insert(seq);
             }
+            Ok(())
         })?;
         let (Some(left), Some(entered), Some(dead), Some(returned)) =
             (left_me, to_traced, dead_from_traced, back_to_me)
@@ -3550,7 +3589,7 @@ crate::ktest!(
         use crate::kassert;
         let mut seen = false;
         for _ in 0..20 {
-            let start = crate::trace::ring().written();
+            let start = trace_mark();
             let a = spawn_test(arch::cpu_index(), "brief-a", || {})?;
             let b = spawn_test(arch::cpu_index(), "brief-b", || {})?;
             let (ia, ib) = (a.thread().id(), b.thread().id());
@@ -3575,7 +3614,7 @@ crate::ktest!(
         use crate::kassert;
         let cpus = running_cpus();
         kassert!(cpus.len() >= 3);
-        let start = crate::trace::ring().written();
+        let start = trace_mark();
         let me = current().ok_or("no current thread")?.id();
         for cpu in [arch::cpu_index(), cpus[1]] {
             let h = spawn_test(cpu, "slow", || time::sleep(5_000_000))?;
@@ -5035,17 +5074,17 @@ static AUTO_BALANCE: AtomicBool = AtomicBool::new(true);
 #[cfg(feature = "ktest")]
 static AUTO_BALANCE_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
 
+/// Pauses automatic balancing, waits out passes in flight up to
+/// [`TEST_DEADLINE_NS`] (failing with a diag on timeout), and resumes on drop.
 #[cfg(feature = "ktest")]
 struct ManualBalance;
 
 #[cfg(feature = "ktest")]
 impl ManualBalance {
     fn new() -> Result<Self, &'static str> {
-        // Dekker handshake (paired with `InflightGuard::enter`):
-        // `SeqCst` swap publishes `AUTO_BALANCE = false` before the `SeqCst`
-        // load of `AUTO_BALANCE_INFLIGHT`. Both sides require `SeqCst` to
-        // forbid store-load reordering across the two atomics, so no CPU can
-        // observe `true` after this swap while we observe `0` here.
+        // Dekker handshake (paired with `InflightGuard::enter`): `SeqCst` swap
+        // before `SeqCst` load ensures either this load sees a pass's
+        // increment, or that pass's load sees `false`.
         assert!(AUTO_BALANCE.swap(false, Ordering::SeqCst));
         let guard = Self;
         let deadline = time::now_ns() + TEST_DEADLINE_NS;
@@ -5126,41 +5165,38 @@ crate::ktest!(
 crate::ktest!(
     fn threads_migrate_to_idle_cpus() {
         use crate::{kassert, kassert_eq};
-        /// Releases workers on every exit path, including an early spawn error
-        /// or inconclusive retry, so workers never need a wall-clock timeout
-        /// that a host stall could trip.
+        /// Releases (not joins) workers on every exit path, so workers never
+        /// need a wall-clock timeout that a host stall could trip.
         struct StopOnDrop(Arc<AtomicBool>);
-        impl StopOnDrop {
-            fn new() -> Self {
-                Self(Arc::new(AtomicBool::new(false)))
-            }
-            fn flag(&self) -> Arc<AtomicBool> {
-                self.0.clone()
-            }
-        }
         impl Drop for StopOnDrop {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
             }
         }
+        enum Inconclusive {
+            ForeignOnHere(Arc<Thread>),
+            UnexpectedHereReady(usize),
+            ApMissingWorker(usize),
+            TargetDisturbed { runnable: usize, foreign: Option<Arc<Thread>> },
+            OtherApOverloaded { cpu: usize, runnable: usize },
+        }
         const MAX_TRIALS: usize = 5;
         let _manual = ManualBalance::new()?;
         let here = arch::cpu_index();
-        let me_id = current().ok_or("no current thread")?.id();
         let cpus = running_cpus();
         kassert!(cpus.len() > 1);
         let target = *cpus.iter().find(|&&cpu| cpu != here).unwrap();
         let mut inconclusive = 0usize;
-        let mut last_foreign: Option<(usize, u64, ThreadName)> = None;
-        for _ in 0..MAX_TRIALS {
+        for trial in 1..=MAX_TRIALS {
             let results = Arc::new([const { AtomicUsize::new(usize::MAX) }; MAX_CPUS]);
             let mut handles = Vec::with_capacity(cpus.len());
             let mut passes = 0;
-            let stop = StopOnDrop::new();
+            let stop = StopOnDrop(Arc::new(AtomicBool::new(false)));
             let mut balanced = true;
-            let target_started;
+            let mut target_started = false;
             let mut refused = false;
-            let mut foreign;
+            let mut spawn_err = None;
+            let mut inconclusive_why = None;
             let mut counts_at_check = [0usize; MAX_CPUS];
             {
                 // Wait for any background kernel threads (e.g. `net`, `timers`)
@@ -5206,72 +5242,161 @@ crate::ktest!(
                 // passes. A remote CPU may execute a stolen thread immediately.
                 for i in 0..cpus.len() {
                     let out = results.clone();
-                    let stop_flag = stop.flag();
-                    handles.push(spawn_test_migratable("migrate", move || {
+                    let stop_flag = stop.0.clone();
+                    match spawn_test_migratable("migrate", move || {
                         out[i].store(arch::cpu_index(), Ordering::Release);
                         while !stop_flag.load(Ordering::Acquire) {
                             core::hint::spin_loop();
                         }
-                    })?);
-                }
-                for &cpu in cpus.iter().filter(|&&cpu| cpu != here) {
-                    if balance_pass(cpu) {
-                        passes += 1;
-                    } else {
-                        balanced = false;
+                    }) {
+                        Ok(h) => handles.push(h),
+                        Err(e) => {
+                            spawn_err = Some(e);
+                            break;
+                        }
                     }
                 }
-                let target_ran = || results.iter().any(|v| v.load(Ordering::Acquire) == target);
-                let end = time::now_ns() + TEST_DEADLINE_NS;
-                while !target_ran() && time::now_ns() < end {
-                    core::hint::spin_loop();
-                }
-                target_started = target_ran();
-                // `push_off` masks only `here`; a remote `wake()` can still
-                // enqueue a foreign thread homed on `here` after the settle
-                // check. Inspect runnable threads before and after
-                // `balance_pass(target)`: if any runnable thread is not `me`
-                // or one of our workers, this trial is inconclusive and is
-                // undone and retried; only a steal with exactly the test's
-                // threads present fails.
-                let find_foreign = || -> Option<(usize, Arc<Thread>)> {
+                if spawn_err.is_none() {
+                    for &cpu in cpus.iter().filter(|&&cpu| cpu != here) {
+                        if balance_pass(cpu) {
+                            passes += 1;
+                        } else {
+                            balanced = false;
+                        }
+                    }
+                    let target_ran = || results.iter().any(|v| v.load(Ordering::Acquire) == target);
+                    let end = time::now_ns() + TEST_DEADLINE_NS;
+                    while !target_ran() && time::now_ns() < end {
+                        core::hint::spin_loop();
+                    }
+                    target_started = target_ran();
+                    let ours = |id: u64| handles.iter().any(|h| h.thread.id == id);
+                    // Decide whether foreign runnable work interfered before
+                    // `balance_pass(target)`:
+                    // - `CPUS[here].ready` must contain no foreign thread, and
+                    //   when all AP passes succeeded it must hold exactly the 1
+                    //   remaining test worker (catching a foreign thread stolen
+                    //   by an AP pass and then blocked);
+                    // - every AP covered by the passes must hold one of our
+                    //   workers as `current` or `ready`;
+                    // - `target` must have `runnable() == 1` (just its stolen
+                    //   worker) with no foreign thread;
+                    // - another AP (`c != target`) with at most 2 runnable
+                    //   threads (our worker plus 1 foreign thread) stays below
+                    //   `target`'s steal threshold (`dest.runnable() + 2 = 1 + 2 = 3`)
+                    //   and cannot donate to `target`, so only `runnable() >= 3`
+                    //   makes the trial inconclusive.
+                    let foreign_on = |q: &Cpu| -> Option<Arc<Thread>> {
+                        q.current
+                            .as_ref()
+                            .filter(|cur| !q.is_idle_thread(cur) && cur.state() == State::Running && !ours(cur.id))
+                            .or_else(|| q.ready.iter().find(|t| !ours(t.id)))
+                            .cloned()
+                    };
+                    inconclusive_why = (|| {
+                        {
+                            let q = CPUS[here].lock();
+                            if let Some(t) = q.ready.iter().find(|t| !ours(t.id)) {
+                                return Some(Inconclusive::ForeignOnHere(t.clone()));
+                            }
+                            if balanced && q.ready.len() != 1 {
+                                return Some(Inconclusive::UnexpectedHereReady(q.ready.len()));
+                            }
+                        }
+                        for &c in cpus.iter().filter(|&&c| c != here) {
+                            let q = CPUS[c].lock();
+                            let has_ours = q.current.as_ref().is_some_and(|cur| !q.is_idle_thread(cur) && ours(cur.id))
+                                || q.ready.iter().any(|t| ours(t.id));
+                            if balanced && !has_ours {
+                                return Some(Inconclusive::ApMissingWorker(c));
+                            }
+                            let r = q.runnable();
+                            if c == target {
+                                let foreign = foreign_on(&q);
+                                if foreign.is_some() || (balanced && r != 1) {
+                                    return Some(Inconclusive::TargetDisturbed { runnable: r, foreign });
+                                }
+                            } else if r >= 3 {
+                                return Some(Inconclusive::OtherApOverloaded { cpu: c, runnable: r });
+                            }
+                        }
+                        None
+                    })();
+                    if inconclusive_why.is_none() {
+                        // Source: this runner plus one ready thread. Destination:
+                        // one running worker. A runnable difference of one must
+                        // not steal.
+                        refused = !balance_pass(target);
+                        if !refused {
+                            // Re-check for a remote `wake()` that landed between
+                            // the pre-check and `balance_pass(target)`.
+                            if let Some(t) = CPUS[here].lock().ready.iter().find(|t| !ours(t.id)).cloned() {
+                                inconclusive_why = Some(Inconclusive::ForeignOnHere(t));
+                            } else {
+                                for &c in cpus.iter().filter(|&&c| c != here) {
+                                    let q = CPUS[c].lock();
+                                    let foreign = foreign_on(&q);
+                                    if c == target {
+                                        if foreign.is_some() {
+                                            inconclusive_why =
+                                                Some(Inconclusive::TargetDisturbed { runnable: q.runnable(), foreign });
+                                            break;
+                                        }
+                                    } else if foreign.is_some() && q.runnable() >= 2 {
+                                        // After donating one thread to `target`,
+                                        // a donor that had `>= 3` runnable still
+                                        // has `>= 2`.
+                                        inconclusive_why =
+                                            Some(Inconclusive::OtherApOverloaded { cpu: c, runnable: q.runnable() });
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     for &c in &cpus {
-                        let q = CPUS[c].lock();
-                        if let Some(cur) = q.current.as_ref()
-                            && !q.is_idle_thread(cur)
-                            && cur.state() == State::Running
-                            && cur.id != me_id
-                            && !handles.iter().any(|h| h.thread.id == cur.id)
-                        {
-                            return Some((c, cur.clone()));
-                        }
-                        if let Some(t) =
-                            q.ready.iter().find(|t| t.id != me_id && !handles.iter().any(|h| h.thread.id == t.id))
-                        {
-                            return Some((c, t.clone()));
-                        }
+                        counts_at_check[c] = CPUS[c].lock().runnable();
                     }
-                    None
-                };
-                foreign = find_foreign();
-                if foreign.is_none() {
-                    // Source: this runner plus one ready thread. Destination:
-                    // one running worker. A runnable difference of one must
-                    // not steal.
-                    refused = !balance_pass(target);
-                    foreign = find_foreign();
-                }
-                for &c in &cpus {
-                    counts_at_check[c] = CPUS[c].lock().runnable();
                 }
             }
             drop(stop);
             for h in handles {
                 join_bounded(h)?;
             }
-            if let Some((cpu, thread)) = foreign {
+            if let Some(err) = spawn_err {
+                return Err(err);
+            }
+            if let Some(why) = inconclusive_why {
                 inconclusive += 1;
-                last_foreign = Some((cpu, thread.id, thread.name()));
+                match why {
+                    Inconclusive::ForeignOnHere(t) => crate::ktest::diag(format_args!(
+                        "threads_migrate_to_idle_cpus: trial {trial} inconclusive: foreign thread on cpu {here}: {} (id {})",
+                        t.name(),
+                        t.id
+                    )),
+                    Inconclusive::UnexpectedHereReady(len) => crate::ktest::diag(format_args!(
+                        "threads_migrate_to_idle_cpus: trial {trial} inconclusive: cpu {here} ready.len()={len} (expected 1)"
+                    )),
+                    Inconclusive::ApMissingWorker(cpu) => crate::ktest::diag(format_args!(
+                        "threads_migrate_to_idle_cpus: trial {trial} inconclusive: cpu {cpu} has none of our workers"
+                    )),
+                    Inconclusive::TargetDisturbed { runnable, foreign } => {
+                        if let Some(t) = foreign {
+                            crate::ktest::diag(format_args!(
+                                "threads_migrate_to_idle_cpus: trial {trial} inconclusive: target cpu {target} runnable={runnable}, foreign {} (id {})",
+                                t.name(),
+                                t.id
+                            ));
+                        } else {
+                            crate::ktest::diag(format_args!(
+                                "threads_migrate_to_idle_cpus: trial {trial} inconclusive: target cpu {target} runnable={runnable} (expected 1)"
+                            ));
+                        }
+                    }
+                    Inconclusive::OtherApOverloaded { cpu, runnable } => crate::ktest::diag(format_args!(
+                        "threads_migrate_to_idle_cpus: trial {trial} inconclusive: cpu {cpu} runnable={runnable} (>= 3)"
+                    )),
+                }
                 continue;
             }
             if !target_started || !balanced || !refused {
@@ -5289,12 +5414,6 @@ crate::ktest!(
             kassert_eq!(seen, cpus);
             crate::ktest::diag(format_args!("threads_migrate_to_idle_cpus: inconclusive trials: {inconclusive}"));
             return Ok(());
-        }
-        if let Some((cpu, id, name)) = last_foreign {
-            crate::ktest::diag(format_args!(
-                "threads_migrate_to_idle_cpus: {inconclusive} inconclusive trials; \
-                 last foreign runnable thread on cpu {cpu}: {name} (id {id})"
-            ));
         }
         Err("foreign runnable thread interfered in every migration trial")
     }
