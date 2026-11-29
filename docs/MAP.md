@@ -1612,8 +1612,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `test_linux_vm.py` (cross-CPU `munmap`/`mprotect` TLB shootdowns),
   `test_alpine.py` (Alpine minirootfs coreutils plus M8's D1 `ash` #393,
   D2 `gcc`/`g++`/`make` #394, D3 `git`/`sqlite3` and `vim` over `ptyrun`
-  #395 gates, M9's D1 `apk`/`curl` HTTPS gate #487, and #355's allocation
-  check on both images, no leaked blocks), `test_conformance.py` (D4 musl
+  #395 gates, M9's D1 `apk`/`curl` HTTPS gate #487 and D2 `python3`
+  `asyncio`/`sqlite3`/setuptools C-extension gate #488, sharing
+  `_ash_script_lines`, and #355's allocation check on both images, no leaked
+  blocks), `test_conformance.py` (D4 musl
   `libc-test` core against `tests/conformance/libc-test-xfail.txt`, #396),
   and `test_smp.py` (incl. MT stress, #390). `tests/harness/`: harness
   self-tests (incl. `test_rootfs.py`, `test_rootfs_dev.py`, `test_libctest.py`,
