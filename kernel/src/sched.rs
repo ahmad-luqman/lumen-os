@@ -1868,10 +1868,24 @@ fn move_ready(from: usize, source: &mut Cpu, to: usize, dest: &mut Cpu, at: usiz
 /// saved thread, only when it has at least two more runnable threads.
 fn balance(cpu: usize) -> bool {
     #[cfg(feature = "ktest")]
-    if !AUTO_BALANCE.load(Ordering::Relaxed) {
-        return false;
+    {
+        AUTO_BALANCE_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+        struct Guard;
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                AUTO_BALANCE_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        let _guard = Guard;
+        if !AUTO_BALANCE.load(Ordering::SeqCst) {
+            return false;
+        }
+        balance_pass(cpu)
     }
-    balance_pass(cpu)
+    #[cfg(not(feature = "ktest"))]
+    {
+        balance_pass(cpu)
+    }
 }
 
 fn balance_pass(cpu: usize) -> bool {
@@ -2882,22 +2896,54 @@ pub(crate) fn join_bounded(h: JoinHandle) -> crate::ktest::TestResult {
     Ok(())
 }
 
-/// The `args` (previous id, next id, previous state) of each switch this
-/// CPU's ring holds from `start` on.
+/// Visit `(seq, args)` for each switch event this CPU's ring holds from
+/// `start` up to `ring.written()`. Fails if the ring wrapped past `start`
+/// before or during the scan, so an overwritten switch never passes or fails
+/// silently.
 #[cfg(feature = "ktest")]
-fn switches_since(start: u64) -> impl Iterator<Item = [u64; 4]> {
+fn for_each_switch_since(start: u64, mut f: impl FnMut(u64, [u64; 4])) -> Result<(), &'static str> {
     let ring = crate::trace::ring();
-    (start..ring.written())
-        .filter_map(|seq| ring.read(seq))
-        .filter(|e| e.kind == trace::Kind::Switch as u16)
-        .map(|e| e.args)
+    let head = ring.written();
+    let cap = ring.capacity() as u64;
+    if head.saturating_sub(start) > cap {
+        crate::ktest::diag(format_args!("trace ring wrapped: start={start}, written={head}, capacity={cap}"));
+        return Err("trace ring wrapped during test");
+    }
+    for seq in start..head {
+        match ring.try_read(seq) {
+            Ok(e) if e.kind == trace::Kind::Switch as u16 => f(seq, e.args),
+            Ok(_) => {}
+            Err(lumen_trace::Missing::Overwritten) => {
+                crate::ktest::diag(format_args!(
+                    "trace ring wrapped while reading seq={seq} (start={start}, head={head}, now={})",
+                    ring.written()
+                ));
+                return Err("trace ring wrapped while reading switches");
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(())
+}
+
+/// Whether this CPU's ring holds a switch event from `start` on matching
+/// `pred`, or an error if the ring wrapped.
+#[cfg(feature = "ktest")]
+fn any_switch_since(start: u64, mut pred: impl FnMut([u64; 4]) -> bool) -> Result<bool, &'static str> {
+    let mut found = false;
+    for_each_switch_since(start, |_, a| {
+        if pred(a) {
+            found = true;
+        }
+    })?;
+    Ok(found)
 }
 
 /// Whether the current CPU's ring has, from `start` on, a switch away from
-/// thread `id` in state `state`.
+/// thread `id` in state `state`, or an error if the ring wrapped.
 #[cfg(feature = "ktest")]
-fn switched_away(start: u64, id: u64, state: State) -> bool {
-    switches_since(start).any(|a| a[0] == id && a[2] == state as u64)
+fn switched_away(start: u64, id: u64, state: State) -> Result<bool, &'static str> {
+    any_switch_since(start, |a| a[0] == id && a[2] == state as u64)
 }
 
 /// The last CPU whose scheduler runs (an AP, in the ktests' 4-CPU boot).
@@ -3198,7 +3244,7 @@ crate::ktest!(
         join_bounded(h)?;
         let ns = elapsed.load(Ordering::Relaxed);
         crate::ktest::diag(format_args!("slept {ns} ns"));
-        kassert!(switched_away(start, id, State::Sleeping));
+        kassert!(switched_away(start, id, State::Sleeping)?);
         kassert!(ns >= 20_000_000);
         Ok(())
     }
@@ -3216,19 +3262,20 @@ crate::ktest!(
         static ELAPSED: AtomicU64 = AtomicU64::new(0);
         const NS: u64 = 2_000_000;
         let ring = crate::trace::ring();
-        let switched = |from: u64| switches_since(from).next().is_some();
+        let switched = |from: u64| any_switch_since(from, |_| true);
         let (w0, t0) = (ring.written(), time::now_ns());
         {
             let _held = LOCK.lock();
             time::sleep(NS);
         }
-        kassert!(time::now_ns() - t0 >= NS && !switched(w0));
+        kassert!(time::now_ns() - t0 >= NS && !switched(w0)?);
         let were_on = arch::irq::disable();
         let (w1, t1) = (ring.written(), time::now_ns());
         time::sleep(NS);
-        let spun = time::now_ns() - t1 >= NS && !switched(w1);
+        let spun = time::now_ns() - t1 >= NS;
+        let saw_switch = switched(w1);
         arch::irq::restore(were_on);
-        kassert!(spun);
+        kassert!(spun && !saw_switch?);
         let cpu = last_cpu()?;
         ELAPSED.store(0, Ordering::Relaxed);
         smp::run_on_test(cpu, || {
@@ -3357,15 +3404,49 @@ crate::ktest!(
 
 crate::ktest!(
     fn switches_are_traced() {
-        // Switching to a thread and from it (dead) are both in the ring.
+        // Switching to a thread and from it (dead) are both in the ring, in
+        // order, without assuming which thread ran immediately before or after
+        // it (background kernel threads such as `net` or `timers` may run on
+        // this CPU in between).
         use crate::kassert;
         let start = crate::trace::ring().written();
         let h = spawn_test(arch::cpu_index(), "traced", || {})?;
         let id = h.thread().id();
         join_bounded(h)?;
         let me = current().ok_or("no current thread")?.id();
-        kassert!(switches_since(start).any(|a| a[0] == me && a[1] == id));
-        kassert!(switched_away(start, id, State::Dead));
+        let mut left_me = None;
+        let mut to_traced = None;
+        let mut dead_from_traced = None;
+        let mut back_to_me = None;
+        for_each_switch_since(start, |seq, a| {
+            if a[0] == me && a[1] != me && a[1] != 0 {
+                left_me.get_or_insert(seq);
+            }
+            if a[1] == id && a[0] != id && a[0] != 0 && a[2] != State::Running as u64 {
+                to_traced.get_or_insert(seq);
+            }
+            if a[0] == id && a[1] != id && a[1] != 0 && a[2] == State::Dead as u64 {
+                dead_from_traced.get_or_insert(seq);
+            }
+            if let Some(dead) = dead_from_traced
+                && seq >= dead
+                && a[1] == me
+                && a[0] != me
+                && a[0] != 0
+            {
+                back_to_me.get_or_insert(seq);
+            }
+        })?;
+        let (Some(left), Some(entered), Some(dead), Some(returned)) =
+            (left_me, to_traced, dead_from_traced, back_to_me)
+        else {
+            crate::ktest::diag(format_args!(
+                "me={me} traced={id} left={left_me:?} entered={to_traced:?} \
+                 dead={dead_from_traced:?} returned={back_to_me:?}"
+            ));
+            return Err("expected switch events missing from trace ring");
+        };
+        kassert!(left <= entered && entered < dead && dead <= returned);
         Ok(())
     }
 );
@@ -3425,7 +3506,7 @@ crate::ktest!(
             let (ia, ib) = (a.thread().id(), b.thread().id());
             join_bounded(a)?;
             join_bounded(b)?;
-            if switches_since(start).any(|s| s == [ia, ib, State::Dead as u64, 0]) {
+            if any_switch_since(start, |s| s == [ia, ib, State::Dead as u64, 0])? {
                 seen = true;
                 break;
             }
@@ -3468,7 +3549,7 @@ crate::ktest!(
             kassert!(!fired.load(Ordering::Acquire));
             kassert!(t.reaped.load(Ordering::Acquire) && t.stack().is_none());
         }
-        kassert!(switched_away(start, me, State::Blocked));
+        kassert!(switched_away(start, me, State::Blocked)?);
         Ok(())
     }
 );
@@ -4899,6 +4980,11 @@ crate::ktest!(
 #[cfg(feature = "ktest")]
 static AUTO_BALANCE: AtomicBool = AtomicBool::new(true);
 
+/// Automatic `balance()` calls currently executing on any CPU; [`ManualBalance`]
+/// waits for this to reach zero so an already-started pass cannot race a test.
+#[cfg(feature = "ktest")]
+static AUTO_BALANCE_INFLIGHT: AtomicUsize = AtomicUsize::new(0);
+
 #[cfg(feature = "ktest")]
 struct ManualBalance;
 
@@ -4906,6 +4992,9 @@ struct ManualBalance;
 impl ManualBalance {
     fn new() -> Self {
         assert!(AUTO_BALANCE.swap(false, Ordering::SeqCst));
+        while AUTO_BALANCE_INFLIGHT.load(Ordering::SeqCst) != 0 {
+            core::hint::spin_loop();
+        }
         Self
     }
 }
@@ -4971,6 +5060,14 @@ crate::ktest!(
 crate::ktest!(
     fn threads_migrate_to_idle_cpus() {
         use crate::{kassert, kassert_eq};
+        /// Releases workers on every exit path, including an early spawn error,
+        /// so workers never need a wall-clock timeout that a host stall could trip.
+        struct StopOnDrop(Arc<AtomicBool>);
+        impl Drop for StopOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
         let _manual = ManualBalance::new();
         let here = arch::cpu_index();
         let cpus = running_cpus();
@@ -4979,19 +5076,37 @@ crate::ktest!(
         let mut handles = Vec::with_capacity(cpus.len());
         let mut passes = 0;
         let stop = Arc::new(AtomicBool::new(false));
+        let release = StopOnDrop(stop.clone());
         let mut balanced = true;
+        let target_started;
         let refused;
         {
+            // Drain any background kernel threads (e.g. `net`, `timers`) already
+            // queued on this CPU and confirm other CPUs are idle before keeping
+            // interrupts off: an extra ready thread here would raise `source`'s
+            // runnable count and legitimately allow a steal on the final check.
+            let settle_end = time::now_ns() + TEST_DEADLINE_NS;
+            let _irq = loop {
+                let irq = arch::irq::push_off();
+                let quiet = CPUS[here].lock().ready.is_empty()
+                    && cpus.iter().filter(|&&c| c != here).all(|&c| CPUS[c].lock().runnable() == 0);
+                if quiet {
+                    break irq;
+                }
+                drop(irq);
+                if time::now_ns() >= settle_end {
+                    return Err("other runnable threads did not settle before balance passes");
+                }
+                yield_now();
+            };
             // Keep every new thread queued on this CPU until the explicit
             // passes. A remote CPU may execute a stolen thread immediately.
-            let _irq = arch::irq::push_off();
             for i in 0..cpus.len() {
                 let out = results.clone();
                 let stop = stop.clone();
                 handles.push(spawn_test_migratable("migrate", move || {
                     out[i].store(arch::cpu_index(), Ordering::Release);
-                    let end = time::now_ns() + TEST_DEADLINE_NS;
-                    while !stop.load(Ordering::Acquire) && time::now_ns() < end {
+                    while !stop.load(Ordering::Acquire) {
                         core::hint::spin_loop();
                     }
                 })?);
@@ -5008,14 +5123,16 @@ crate::ktest!(
             while !results.iter().any(|v| v.load(Ordering::Acquire) == target) && time::now_ns() < end {
                 core::hint::spin_loop();
             }
+            target_started = results.iter().any(|v| v.load(Ordering::Acquire) == target);
             // Source: this runner plus one ready thread. Destination: one
             // running worker. A runnable difference of one must not steal.
             refused = !balance_pass(target);
         }
-        stop.store(true, Ordering::Release);
+        drop(release);
         for h in handles {
             join_bounded(h)?;
         }
+        kassert!(target_started);
         kassert!(balanced && refused);
         kassert_eq!(passes, cpus.len() - 1);
         let mut seen: Vec<_> = results[..cpus.len()].iter().map(|v| v.load(Ordering::Acquire)).collect();
