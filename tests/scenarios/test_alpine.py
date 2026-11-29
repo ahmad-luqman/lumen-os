@@ -1262,9 +1262,11 @@ printf 'tls-reject-rc=%s\n' "$rc"
 
 # Shared shell preamble for D2/D3 guest scripts. `run_step` fails on non-zero
 # exit or any stderr; `run_step_logged` merges stderr because build tools
-# (`setuptools`, `gcc`) emit status/warnings on stderr during a normal build
-# (failing on non-zero exit or any `error:` line in the log). Both print
-# `step=<name> start` first so a hang identifies the running step.
+# (`setuptools`, `gcc`, `gem`) emit status/warnings on stderr during a normal
+# build (failing on non-zero exit or any `error:` line in the log);
+# `require_in_log` asserts an extended regex matched `/tmp/<step>.log`. Both
+# step runners print `step=<name> start` first so a hang identifies the
+# running step.
 _SH_PREAMBLE = r"""set -eu
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin
 export HOME=/root
@@ -1300,6 +1302,15 @@ run_step_logged() {
         cat "/tmp/${_step_name}.log"
         exit 98
     fi
+}
+require_in_log() {
+    _step_name=$1
+    _step_pattern=$2
+    grep -qE "$_step_pattern" "/tmp/${_step_name}.log" || {
+        printf 'step=%s-missing pattern=%s\n' "$_step_name" "$_step_pattern"
+        cat "/tmp/${_step_name}.log"
+        exit 97
+    }
 }
 """
 
@@ -1643,15 +1654,84 @@ def _dump_regular(disk: Path, guest_path: str, dest: Path) -> bytes:
     return dest.read_bytes()
 
 
-def _stage_guest_files(
-    disk: Path, tmp_path: Path, dirs: tuple[str, ...], files: dict[str, str]
+def _assert_persisted_elf_so(
+    disk: Path,
+    guest_path: str,
+    dest: Path,
+    *,
+    expected_size: int,
+    expected_sha256: str,
+    copy_path: str | None = None,
+    copy_dest: Path | None = None,
+) -> bytes:
+    """Assert `guest_path` is a persisted regular x86-64 ELF shared object on
+    `disk` matching `expected_size` and `expected_sha256`, and (when given)
+    byte-for-byte equal to `copy_path`."""
+    so_bytes = _dump_regular(disk, guest_path, dest)
+    assert len(so_bytes) == expected_size, (len(so_bytes), expected_size)
+    assert hashlib.sha256(so_bytes).hexdigest() == expected_sha256
+    assert so_bytes[:6] == b"\x7fELF\x02\x01", so_bytes[:16]
+    assert struct.unpack_from("<HH", so_bytes, 16) == (3, 62), so_bytes[:20]
+    if copy_path is not None:
+        assert copy_dest is not None
+        other_bytes = _dump_regular(disk, copy_path, copy_dest)
+        assert other_bytes == so_bytes, (
+            f"{copy_path} ({len(other_bytes)} B) != {guest_path} ({len(so_bytes)} B)"
+        )
+    return so_bytes
+
+
+def _record_a3_footprint(
+    m: Machine,
+    kv: dict[str, str],
+    prefix: str,
+    record_property,
+    *,
+    extra_pages: int = 0,
+    extra_bytes: int = 0,
 ) -> None:
-    """Create `dirs` and write each `guest_path -> content` file into `disk`
-    before QEMU opens it."""
+    """Validate and record A3's build footprint properties from `kv` (`prefix`)
+    plus `blk_dirty(m)` and `_assert_frame_floor(m)` (without asserting bounds
+    on the recorded measurements)."""
+    ext4_before_kb = int(kv[f"{prefix}-before-memavail-kb"]) - int(
+        kv[f"{prefix}-before-memfree-kb"]
+    )
+    ext4_after_kb = int(kv[f"{prefix}-after-memavail-kb"]) - int(kv[f"{prefix}-after-memfree-kb"])
+    cached_before_kb = int(kv[f"{prefix}-before-cached-kb"])
+    cached_after_kb = int(kv[f"{prefix}-after-cached-kb"])
+    for kb in (ext4_before_kb, ext4_after_kb, cached_before_kb, cached_after_kb):
+        assert kb >= 0 and kb % 4 == 0, kv
+
+    record_property(
+        f"{prefix}_dirty_pages_upper_bound",
+        int(kv[f"{prefix}-after-written-pages"]) + extra_pages,
+    )
+    record_property(
+        f"{prefix}_build_output_bytes",
+        int(kv[f"{prefix}-after-written-bytes"]) + extra_bytes,
+    )
+    record_property(f"{prefix}_ext4_page_cache_pages_before", ext4_before_kb // 4)
+    record_property(f"{prefix}_ext4_page_cache_pages_after", ext4_after_kb // 4)
+    record_property(f"{prefix}_total_page_cache_pages_before", cached_before_kb // 4)
+    record_property(f"{prefix}_total_page_cache_pages_after", cached_after_kb // 4)
+    record_property(f"{prefix}_blk_dirty_blocks", blk_dirty(m))
+    record_property("min_free_frames", _assert_frame_floor(m))
+
+
+def _stage_guest_files(disk: Path, tmp_path: Path, files: dict[str, str]) -> None:
+    """Write each `guest_path -> content` file into `disk` before QEMU opens it,
+    creating any missing parent directories first."""
     stage_dir = tmp_path / "guest-stage"
     stage_dir.mkdir(exist_ok=True)
-    for d in dirs:
-        debugfs(disk, f"mkdir {d}", write=True)
+    created: set[str] = {"/"}
+    for guest_path in files:
+        for parent in reversed(Path(guest_path).parents):
+            parent_str = str(parent)
+            if parent_str in created:
+                continue
+            if parent.name not in debugfs_names(disk, str(parent.parent)):
+                debugfs(disk, f"mkdir {parent_str}", write=True)
+            created.add(parent_str)
     for idx, (guest_path, content) in enumerate(files.items()):
         local = stage_dir / f"{idx}-{Path(guest_path).name}"
         local.write_text(content, encoding="utf-8")
@@ -1740,16 +1820,8 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
         + "env PYTHONPATH=/d2-py/cext python3 /d2-py/precondition_cext.py\n"
         + "run_step cext-meminfo-before python3 /d2-py/meminfo.py cext-before\n"
         + "run_step_logged cext-build python3 setup.py build_ext --inplace\n"
-        + "grep -q 'gcc' /tmp/cext-build.log || {\n"
-        + "    printf 'step=cext-build-missing-gcc\\n'\n"
-        + "    cat /tmp/cext-build.log\n"
-        + "    exit 24\n"
-        + "}\n"
-        + "grep -q 'lumen_cext\\.c' /tmp/cext-build.log || {\n"
-        + "    printf 'step=cext-build-missing-source\\n'\n"
-        + "    cat /tmp/cext-build.log\n"
-        + "    exit 25\n"
-        + "}\n"
+        + "require_in_log cext-build 'gcc'\n"
+        + "require_in_log cext-build 'lumen_cext\\.c'\n"
         + "run_step cext-meminfo-after "
         + "python3 /d2-py/meminfo.py cext-after /d2-py/cext lumen_cext.c setup.py\n"
         + "run_step cext-import-and-call "
@@ -1763,7 +1835,6 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
         _stage_guest_files(
             disk,
             tmp_path,
-            ("/d2-py", "/d2-py/cext"),
             {
                 "/d2-py/run_asyncio.py": _D2_ASYNCIO_PY,
                 "/d2-py/run_sqlite.py": _D2_SQLITE_PY,
@@ -1863,23 +1934,7 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
             assert re.fullmatch(r"[0-9a-f]{64}", so_sha256), kv2
 
             # A3 open measurements (recorded, not asserted against bounds; see docstring).
-            ext4_before_kb = int(kv2["cext-before-memavail-kb"]) - int(
-                kv2["cext-before-memfree-kb"]
-            )
-            ext4_after_kb = int(kv2["cext-after-memavail-kb"]) - int(kv2["cext-after-memfree-kb"])
-            cached_before_kb = int(kv2["cext-before-cached-kb"])
-            cached_after_kb = int(kv2["cext-after-cached-kb"])
-            for kb in (ext4_before_kb, ext4_after_kb, cached_before_kb, cached_after_kb):
-                assert kb >= 0 and kb % 4 == 0, kv2
-
-            record_property("cext_dirty_pages_upper_bound", int(kv2["cext-after-written-pages"]))
-            record_property("cext_build_output_bytes", int(kv2["cext-after-written-bytes"]))
-            record_property("cext_ext4_page_cache_pages_before", ext4_before_kb // 4)
-            record_property("cext_ext4_page_cache_pages_after", ext4_after_kb // 4)
-            record_property("cext_total_page_cache_pages_before", cached_before_kb // 4)
-            record_property("cext_total_page_cache_pages_after", cached_after_kb // 4)
-            record_property("cext_blk_dirty_blocks", blk_dirty(m))
-            record_property("min_free_frames", _assert_frame_floor(m))
+            _record_a3_footprint(m, kv2, "cext", record_property)
 
             assert CRASH_BEGIN not in m.output
             assert unexpected_warnings(m.output) == [], m.output
@@ -1895,17 +1950,17 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
 
     e2fsck_check(disk)
     assert so_name in debugfs_names(disk, "/d2-py/cext")
-    so_bytes = _dump_regular(disk, f"/d2-py/cext/{so_name}", tmp_path / so_name)
-    assert len(so_bytes) == so_size, (len(so_bytes), so_size)
-    assert hashlib.sha256(so_bytes).hexdigest() == so_sha256
-    assert so_bytes[:6] == b"\x7fELF\x02\x01", so_bytes[:16]
-    assert struct.unpack_from("<HH", so_bytes, 16) == (3, 62), so_bytes[:20]
     lib_dirs = [n for n in debugfs_names(disk, "/d2-py/cext/build") if n.startswith("lib.")]
     assert len(lib_dirs) == 1, lib_dirs
-    built_so_bytes = _dump_regular(
-        disk, f"/d2-py/cext/build/{lib_dirs[0]}/{so_name}", tmp_path / f"built-{so_name}"
+    _assert_persisted_elf_so(
+        disk,
+        f"/d2-py/cext/{so_name}",
+        tmp_path / so_name,
+        expected_size=so_size,
+        expected_sha256=so_sha256,
+        copy_path=f"/d2-py/cext/build/{lib_dirs[0]}/{so_name}",
+        copy_dest=tmp_path / f"built-{so_name}",
     )
-    assert built_so_bytes == so_bytes
 
     dumped_db = tmp_path / "app.db"
     _dump_regular(disk, "/d2-py/app.db", dumped_db)
@@ -2010,8 +2065,9 @@ puts "fiber-interleave=#{vals.join(',')}"
 
 outer = Fiber.new do
   out = ["outer-start"]
+  inner = nil
   inner = Fiber.new do
-    raise "wrong inner current" if Fiber.current == outer
+    raise "wrong inner current" unless Fiber.current == inner
     Fiber.yield "inner-1"
     "inner-2"
   end
@@ -2045,16 +2101,23 @@ def rec_sum(n)
   n + rec_sum(n - 1)
 end
 
-pool_total = 0
-pool_count = 32
-pool_count.times do
-  f = Fiber.new do
-    Fiber.yield rec_sum(20)
-    rec_sum(40) - rec_sum(20)
+pool_count = 40
+fibers = Array.new(pool_count) do |i|
+  Fiber.new do
+    part1 = rec_sum(20 + (i % 5))
+    Fiber.yield part1
+    rec_sum(40) - part1
   end
+end
+pool_total = 0
+fibers.each do |f|
   pool_total += f.resume
+  raise "fiber not alive after first yield" unless f.alive?
+end
+raise "wrong live fiber count" unless fibers.count(&:alive?) == pool_count
+fibers.each do |f|
   pool_total += f.resume
-  raise "fiber still alive" if f.alive?
+  raise "fiber still alive after completion" if f.alive?
 end
 puts "fiber-pool=#{pool_count},#{pool_total}"
 
@@ -2107,7 +2170,7 @@ unless ARGV.empty?
   written_pages = 0
   written_bytes = 0
   roots.each do |root|
-    next unless File.exist?(root)
+    raise "missing root directory: #{root}" unless File.directory?(root)
     Find.find(root) do |path|
       next if skip[path]
       st = File.lstat(path)
@@ -2236,50 +2299,61 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
       `Net::HTTP` GET (`/ping`) and POST (`/echo`) against a local Ruby
       `TCPServer` on `127.0.0.1` (2 handled requests, peer `127.0.0.1`,
       response header `X-Lumen-Server: tcpserver`, bodies verified by exact
-      byte length and SHA-256) and GET against `http.lumen.test` (`/` index,
-      a 24,000-byte `/ruby-d3.txt` payload verified by length and SHA-256, and
-      `/missing-d3` returning `404`), plus `Fiber` interleaved yield/resume
-      with arguments, nested fibers (`Fiber.current`), symmetric
-      `Fiber#transfer`, a 32-fiber recursive stack pool (`26,240`, exercising
-      `madvise(MADV_FREE)`), and exception propagation out of a fiber;
+      byte length and SHA-256) and GET against `http.lumen.test` (`/` index
+      read from `net.web / "index.html"` and a 24,000-byte `/ruby-d3.txt`
+      payload verified by length and SHA-256; `/missing-d3` checked by its
+      `404` status only), plus `Fiber` interleaved yield/resume with
+      arguments, nested fibers (`Fiber.current == inner`), symmetric
+      `Fiber#transfer`, 40 concurrently alive fibers in a recursive stack pool
+      (`32,800`), and exception propagation out of a fiber;
     - Native C extension gem (after a pre-build `sync`): confirms
       `lumen_native` is absent beforehand (`gem-found=none`, exit 10 if
       present, distinct failure/stderr if Ruby fails), builds
       `lumen_native-0.1.0.gem` offline (`gem build`, checking the
       `Successfully built RubyGem` banner and `.gem` file), installs it
-      offline (`MAKEFLAGS=V=1 gem install --local --verbose --no-document
+      offline (`MAKEFLAGS=V=1 gem install --local --no-document
       --ignore-dependencies` via `extconf.rb`, `make` and `gcc` against
-      `<ruby.h>`, failing on non-zero exit, any `error:` line, or missing
-      `gcc`/`lumen_native.c` in `/tmp/gem-install.log`, printing the build log
-      on failure), and requires it in a fresh `ruby` process verifying
-      `Gem::Specification` version `0.1.0`, `add`, FNV-1a bytes `checksum`,
-      `describe`, C-API `TypeError`/`ArgumentError` propagation, and the
-      loaded regular `.so`'s path, size and SHA-256.
+      `<ruby.h>`, appending `gem_make.out` to `/tmp/gem-install.log`, failing
+      on non-zero exit, any `error:` line, or missing `gcc ... -c ...
+      lumen_native.c` / `gcc ... -shared ... -o lumen_native.so` lines,
+      printing the build log on failure), and requires it in a fresh `ruby`
+      process verifying `Gem::Specification` version `0.1.0`, `add`, FNV-1a
+      bytes `checksum`, `describe`, C-API `TypeError`/`ArgumentError`
+      propagation, and the loaded regular `.so`'s path, size and SHA-256.
 
     Measures and records (without asserting bounds on the measurements) A3's
     gem build footprint (the kernel has no global dirty-page counter; #529 is
     the follow-up for `/proc/meminfo` `Dirty:`):
-    - `gem_dirty_pages_upper_bound` / `gem_build_output_bytes`: regular-file
-      4 KiB pages (`ceil(st_size / 4096)`) written under `/d3-ruby/gem_src`,
-      `/d3-ruby/gems` and `/root` (excluding the 4 pre-staged source files).
-      Under the image's assumptions (`/tmp` is `tmpfs`, `/root` starts empty,
-      Ruby writes no bytecode caches to disk, and nothing else writes ext4
-      file data after the pre-build `sync`), this upper-bounds the build's
-      dirty ext4 regular-file pages;
+    - `gem_dirty_pages_upper_bound` / `gem_build_output_bytes`: pages of files
+      the build wrote and left behind under `/d3-ruby/gem_src`, `/d3-ruby/gems`
+      and `/root` (regular-file 4 KiB pages `ceil(st_size / 4096)`, excluding
+      the 4 pre-staged source files), plus the deleted build-dir `.so`
+      (`ceil(so_size / 4096)`). Taken at the end of `/d3-ruby-gem.sh` right
+      after the read-only `gem-verify` step (at the same point as
+      `gem_blk_dirty_blocks`). Assumptions: `/tmp` is `tmpfs`, Ruby writes no
+      bytecode caches to disk, any pre-existing files under `/root` would only
+      make the bound larger, and other files written then deleted during the
+      build (`mkmf`'s `conftest.*`, `make clean`'s `lumen_native.o`, RubyGems'
+      `.gem.*` staging directory) are not counted, so the bound holds for live
+      dirty pages only if Lumen's ext4 drops dirty pages on unlink;
     - `gem_ext4_page_cache_pages_{before,after}` from `/proc/meminfo`
-      (`(MemAvailable - MemFree) // 4`; clean + dirty + mapped; a soft reclaim
-      target of 32 MiB — 8,192 pages in local runs — and 16,384-page hard
-      limit) and `gem_total_page_cache_pages_{before,after}` (`Cached // 4`);
+      (`(MemAvailable - MemFree) // 4`; clean + dirty + mapped; soft reclaim
+      target 32 MiB = 8,192 pages, 16,384-page hard limit; 8,192 pages
+      measured locally) and `gem_total_page_cache_pages_{before,after}`
+      (`Cached // 4`);
     - `gem_blk_dirty_blocks`: block-cache dirty 4 KiB blocks (`blk_dirty(m)`)
-      read after the whole gem script before the final `sync`.
+      read right after `/d3-ruby-gem.sh` (at the same point as the post-build
+      `/proc/meminfo` snapshot) before the final `sync`.
 
     Asserts `net` reports 0 open sockets and 0 refill failures, `mem` free-frame
     low-water mark since boot stays at or above 64 MiB (`min <= free <= owned`),
     zero unexpected kernel warnings, `services.log` records the 3 ordered HTTP
     requests on `service=http` (connections `1..3`, none on `https/repo` or
-    `echo`), `sync`, `e2fsck -fn`, and byte-for-byte persistence via `debugfs`
-    of the built and cached `.gem`, `.gemspec`, `gem_make.out` (`extconf.rb`
-    and `make`, no `error:`), and the compiled x86-64 ELF `.so` matching both
+    `echo`), `sync`, `e2fsck -fn`, and persistence via `debugfs`: the `.gem`
+    equals its cached copy, the `.gemspec` names `lumen_native` `0.1.0`,
+    `gem_make.out` shows `extconf.rb`, the `gcc` compile and link lines, both
+    `make clean` runs (including the second `make clean` after `install`) with
+    no `error:`, and the compiled x86-64 ELF `.so` matches byte-for-byte both
     the guest SHA-256 and the copy installed under `extensions/`.
     """
     _require_dev_rootfs()
@@ -2289,14 +2363,12 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
     loopback_post_body = b"echo:" + b"ruby-net-http-d3-payload"[::-1] + b"\n"
     loopback_post_sha256 = hashlib.sha256(loopback_post_body).hexdigest()
 
-    fixture_index_body = b"Lumen offline network fixture\n"
-    fixture_index_sha256 = hashlib.sha256(fixture_index_body).hexdigest()
     fixture_body = "".join(f"lumen-ruby-d3-line-{i:04d}\n" for i in range(1000)).encode()
     assert len(fixture_body) == 24_000
     fixture_sha256 = hashlib.sha256(fixture_body).hexdigest()
 
-    fiber_pool_expected = 32 * sum(range(1, 41))
-    assert fiber_pool_expected == 26_240
+    fiber_pool_expected = 40 * sum(range(1, 41))
+    assert fiber_pool_expected == 32_800
 
     sample_text = "Lumen-M9-D3"
     expected_ck = 2166136261
@@ -2315,48 +2387,34 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
         + "env GEM_PATH=/d3-ruby/gems ruby /d3-ruby/precondition_gem.rb\n"
         + "run_step gem-meminfo-before ruby /d3-ruby/meminfo.rb gem-before\n"
         + "run_step_logged gem-build gem build lumen_native.gemspec\n"
-        + "grep -q 'Successfully built RubyGem' /tmp/gem-build.log || {\n"
-        + "    printf 'step=gem-build-missing-banner\\n'\n"
-        + "    cat /tmp/gem-build.log\n"
-        + "    exit 61\n"
-        + "}\n"
+        + "require_in_log gem-build 'Successfully built RubyGem'\n"
         + "run_step gem-built-file test -f /d3-ruby/gem_src/lumen_native-0.1.0.gem\n"
-        + "run_step_logged gem-install env MAKEFLAGS=V=1 gem install --local --verbose "
-        + "--no-document --ignore-dependencies --install-dir /d3-ruby/gems "
-        + "./lumen_native-0.1.0.gem\n"
-        + "grep -q 'gcc' /tmp/gem-install.log || {\n"
-        + "    printf 'step=gem-install-missing-gcc\\n'\n"
-        + "    cat /tmp/gem-install.log\n"
-        + "    exit 62\n"
-        + "}\n"
-        + "grep -q 'lumen_native\\.c' /tmp/gem-install.log || {\n"
-        + "    printf 'step=gem-install-missing-source\\n'\n"
-        + "    cat /tmp/gem-install.log\n"
-        + "    exit 63\n"
-        + "}\n"
+        + "run_step_logged gem-install sh -c '"
+        + "MAKEFLAGS=V=1 gem install --local --no-document --ignore-dependencies "
+        + "--install-dir /d3-ruby/gems ./lumen_native-0.1.0.gem "
+        + "&& set -- /d3-ruby/gems/extensions/*/*/lumen_native-0.1.0/gem_make.out "
+        + '&& [ "$#" -eq 1 ] && cat "$1"'
+        + "'\n"
+        + "require_in_log gem-install '^gcc .* -c .*lumen_native\\.c([[:space:]]|$)'\n"
+        + "require_in_log gem-install '^gcc (.* )?-shared (.* )?-o lumen_native\\.so([[:space:]]|$)'\n"
+        + "run_step gem-verify env GEM_PATH=/d3-ruby/gems ruby /d3-ruby/verify_gem.rb\n"
         + "run_step gem-meminfo-after ruby /d3-ruby/meminfo.rb gem-after "
         + "/d3-ruby/gem_src /d3-ruby/gems /root --skip "
         + "/d3-ruby/gem_src/lumen_native.gemspec "
         + "/d3-ruby/gem_src/lib/lumen_native.rb "
         + "/d3-ruby/gem_src/ext/lumen_native/extconf.rb "
         + "/d3-ruby/gem_src/ext/lumen_native/lumen_native.c\n"
-        + "run_step gem-verify env GEM_PATH=/d3-ruby/gems ruby /d3-ruby/verify_gem.rb\n"
     )
 
     with NetFixture(artifacts=artifacts) as net:
         ruby_version = net.versions["ruby"].split("-", 1)[0]
+        fixture_index_body = (net.web / "index.html").read_bytes()
+        fixture_index_sha256 = hashlib.sha256(fixture_index_body).hexdigest()
         (net.web / "ruby-d3.txt").write_bytes(fixture_body)
         disk = net.prepare_image(tmp_path, src=BUILD_DIR / "alpine-dev.ext4")
         _stage_guest_files(
             disk,
             tmp_path,
-            (
-                "/d3-ruby",
-                "/d3-ruby/gem_src",
-                "/d3-ruby/gem_src/lib",
-                "/d3-ruby/gem_src/ext",
-                "/d3-ruby/gem_src/ext/lumen_native",
-            ),
             {
                 "/d3-ruby/http_check.rb": _D3_HTTP_RB,
                 "/d3-ruby/fiber_check.rb": _D3_FIBER_RB,
@@ -2413,7 +2471,7 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
                 "fiber-interleave": "10,10,20,15,false,false",
                 "fiber-nested": "outer-start,inner-1,inner-2,outer-end",
                 "fiber-transfer": "a1,b1,a2,b2",
-                "fiber-pool": f"32,{fiber_pool_expected}",
+                "fiber-pool": f"40,{fiber_pool_expected}",
                 "fiber-rescue": "boom-from-fiber,false",
             }, kv1
 
@@ -2429,11 +2487,6 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
                     "gem-before-memfree-kb",
                     "gem-before-memavail-kb",
                     "gem-before-cached-kb",
-                    "gem-after-memfree-kb",
-                    "gem-after-memavail-kb",
-                    "gem-after-cached-kb",
-                    "gem-after-written-pages",
-                    "gem-after-written-bytes",
                     "gem-version",
                     "gem-add",
                     "gem-checksum",
@@ -2443,6 +2496,11 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
                     "gem-so-path",
                     "gem-so-size",
                     "gem-so-sha256",
+                    "gem-after-memfree-kb",
+                    "gem-after-memavail-kb",
+                    "gem-after-cached-kb",
+                    "gem-after-written-pages",
+                    "gem-after-written-bytes",
                 ],
             )
             assert kv2["gem-found"] == "none", kv2
@@ -2465,22 +2523,18 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
             so_sha256 = kv2["gem-so-sha256"]
             assert re.fullmatch(r"[0-9a-f]{64}", so_sha256), kv2
 
-            # A3 open measurements (recorded, not asserted against bounds; see docstring).
-            ext4_before_kb = int(kv2["gem-before-memavail-kb"]) - int(kv2["gem-before-memfree-kb"])
-            ext4_after_kb = int(kv2["gem-after-memavail-kb"]) - int(kv2["gem-after-memfree-kb"])
-            cached_before_kb = int(kv2["gem-before-cached-kb"])
-            cached_after_kb = int(kv2["gem-after-cached-kb"])
-            for kb in (ext4_before_kb, ext4_after_kb, cached_before_kb, cached_after_kb):
-                assert kb >= 0 and kb % 4 == 0, kv2
-
-            record_property("gem_dirty_pages_upper_bound", int(kv2["gem-after-written-pages"]))
-            record_property("gem_build_output_bytes", int(kv2["gem-after-written-bytes"]))
-            record_property("gem_ext4_page_cache_pages_before", ext4_before_kb // 4)
-            record_property("gem_ext4_page_cache_pages_after", ext4_after_kb // 4)
-            record_property("gem_total_page_cache_pages_before", cached_before_kb // 4)
-            record_property("gem_total_page_cache_pages_after", cached_after_kb // 4)
-            record_property("gem_blk_dirty_blocks", blk_dirty(m))
-            record_property("min_free_frames", _assert_frame_floor(m))
+            # A3 open measurements (recorded, not asserted against bounds; see
+            # docstring). Add the deleted build-dir `.so` (equal in size to the
+            # installed `.so`) because RubyGems' second `make clean` removes it
+            # before the post-build walk.
+            _record_a3_footprint(
+                m,
+                kv2,
+                "gem",
+                record_property,
+                extra_pages=(so_size + 4095) // 4096,
+                extra_bytes=so_size,
+            )
 
             net_after = run(m, "net")
             assert re.search(
@@ -2501,8 +2555,10 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
         services_log = net.services_log.read_text()
         assert "service=https/repo " not in services_log, services_log
         assert "service=echo " not in services_log, services_log
-        # Ordered HTTP requests on the `http` listener (port 80).
-        # `SimpleHTTPRequestHandler` speaks HTTP/1.0 (one request per connection):
+        # Ordered HTTP requests on the `http` listener (port 80). `Net::HTTP`
+        # sends `HTTP/1.1` request lines; `SimpleHTTPRequestHandler` answers
+        # with `HTTP/1.0` and closes after each response (one request per
+        # connection):
         # 1. `Net::HTTP.get_response("http://http.lumen.test/")` (index)
         # 2. `Net::HTTP.get_response("http://http.lumen.test/ruby-d3.txt")` (24,000 B)
         # 3. `Net::HTTP.get_response("http://http.lumen.test/missing-d3")` (404)
@@ -2530,7 +2586,10 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
     cached_gem = _dump_regular(
         disk, "/d3-ruby/gems/cache/lumen_native-0.1.0.gem", tmp_path / "cached.gem"
     )
-    assert len(built_gem) > 0 and cached_gem == built_gem
+    assert len(built_gem) > 0, "built .gem is empty"
+    assert cached_gem == built_gem, (
+        f"cached .gem ({len(cached_gem)} B) != built .gem ({len(built_gem)} B)"
+    )
 
     gemspec_bytes = _dump_regular(
         disk,
@@ -2545,16 +2604,25 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
     make_out = _dump_regular(disk, f"{ext_dir}/gem_make.out", tmp_path / "gem_make.out").decode(
         "utf-8"
     )
-    assert "extconf.rb" in make_out and "make " in make_out, make_out
+    assert re.search(r"^/usr/bin/ruby extconf\.rb$", make_out, re.MULTILINE), make_out
+    assert re.search(r"^gcc .* -c .*lumen_native\.c(?:\s|$)", make_out, re.MULTILINE), make_out
+    assert re.search(
+        r"^gcc (?:.* )?-shared (?:.* )?-o lumen_native\.so(?:\s|$)", make_out, re.MULTILINE
+    ), make_out
+    make_cmds = re.findall(r"^make .*$", make_out, re.MULTILINE)
+    assert len(make_cmds) == 4, make_out
+    assert make_cmds[0].endswith(" clean"), make_cmds
+    assert not make_cmds[1].endswith((" clean", " install")), make_cmds
+    assert make_cmds[2].endswith(" install"), make_cmds
+    assert make_cmds[3].endswith(" clean"), make_cmds
     assert not re.search(r"(^|\s)error:", make_out, re.MULTILINE), make_out
 
-    so_bytes = _dump_regular(disk, so_path, tmp_path / "lib-lumen_native.so")
-    assert len(so_bytes) == so_size, (len(so_bytes), so_size)
-    assert hashlib.sha256(so_bytes).hexdigest() == so_sha256
-    assert so_bytes[:6] == b"\x7fELF\x02\x01", so_bytes[:16]
-    assert struct.unpack_from("<HH", so_bytes, 16) == (3, 62), so_bytes[:20]
-
-    ext_so_bytes = _dump_regular(
-        disk, f"{ext_dir}/lumen_native/lumen_native.so", tmp_path / "ext-lumen_native.so"
+    _assert_persisted_elf_so(
+        disk,
+        so_path,
+        tmp_path / "lib-lumen_native.so",
+        expected_size=so_size,
+        expected_sha256=so_sha256,
+        copy_path=f"{ext_dir}/lumen_native/lumen_native.so",
+        copy_dest=tmp_path / "ext-lumen_native.so",
     )
-    assert ext_so_bytes == so_bytes

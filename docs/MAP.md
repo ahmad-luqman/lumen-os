@@ -1617,9 +1617,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   D2 `gcc`/`g++`/`make` #394, D3 `git`/`sqlite3` and `vim` over `ptyrun`
   #395 gates, M9's D1 `apk`/`curl` HTTPS gate #487, D2 `python3`
   `asyncio`/`sqlite3`/setuptools C-extension gate #488 and D3 `ruby`/`gem`
-  gate #489, with D2/D3 helpers `_ash_script_lines`, `_SH_PREAMBLE`,
-  `_stage_guest_files`, `_assert_frame_floor` and `_dump_regular`, and #355's
-  allocation check on both images, no leaked blocks), `test_conformance.py` (D4 musl
+  gate #489, with M8 D2/D3 and M9 D2/D3 helpers `_ash_script_lines`,
+  `_SH_PREAMBLE` (incl. `require_in_log`), `_stage_guest_files`,
+  `_assert_frame_floor`, `_record_a3_footprint`, `_dump_regular` and
+  `_assert_persisted_elf_so`, and #355's allocation check on both images, no
+  leaked blocks), `test_conformance.py` (D4 musl
   `libc-test` core against `tests/conformance/libc-test-xfail.txt`, #396),
   and `test_smp.py` (incl. MT stress, #390). `tests/harness/`: harness
   self-tests (incl. `test_rootfs.py`, `test_rootfs_dev.py`, `test_libctest.py`,
