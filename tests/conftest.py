@@ -12,6 +12,7 @@ environment.txt and any screenshots, and CI uploads them.
 
 from __future__ import annotations
 
+import operator
 import re
 import shutil
 import subprocess
@@ -45,6 +46,59 @@ ISO_CMDLINE = "lumen.qemu_exit"
 GOLDEN_DIR = Path(__file__).parent / "golden"
 
 _JUNIT_COMMIT = pytest.StashKey[str]()
+
+# Longest-running PR scenarios, slowest first (#533; ranked from CI KVM
+# run 46280898342's `scenarios.xml`: 65 s down to 21 s).
+SLOW_SCENARIOS: tuple[str, ...] = (
+    "tests/scenarios/test_ktest.py::test_in_kernel_tests_pass",
+    "tests/scenarios/test_linux_proc.py::test_sigchld_and_sigint_interrupt_wait",
+    "tests/scenarios/test_net.py::test_dhcp_dns_and_loopback",
+    "tests/scenarios/test_alpine.py::test_ruby_http_fibers_and_native_gem",
+    "tests/scenarios/test_alpine.py::test_python3_asyncio_sqlite_and_c_ext",
+    "tests/scenarios/test_net.py::test_connection_and_epoll_stress",
+    "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
+    "tests/scenarios/test_alpine.py::test_gcc_gpp_compile_cpp_and_shared_lib",
+)
+
+
+def order_slow_first[T](
+    items: Sequence[T],
+    *,
+    key: Callable[[T], str] = operator.attrgetter("nodeid"),
+    slow: Sequence[str] = SLOW_SCENARIOS,
+) -> list[T]:
+    """Order known-slow items first (in `slow` rank order), interleaved with
+    remaining items (`[S0, F0, S1, F1, ...]`) so pytest-xdist's 2-item initial
+    worker chunk (`--dist load --maxschedchunk=1`) starts a distinct slow test
+    on each worker at t=0 instead of pairing two slow tests on gw0. Only the
+    first wave of slow tests is guaranteed to spread across workers, because
+    xdist keeps one queued item per worker and feeds subsequent items as
+    workers finish."""
+    ranks = {name: i for i, name in enumerate(slow)}
+    ranked: list[tuple[int, T]] = []
+    rest: list[T] = []
+    for item in items:
+        if (rank := ranks.get(key(item))) is not None:
+            ranked.append((rank, item))
+        else:
+            rest.append(item)
+    ranked.sort(key=operator.itemgetter(0))
+    ordered: list[T] = []
+    rest_iter = iter(rest)
+    for _, item in ranked:
+        ordered.append(item)
+        if (filler := next(rest_iter, None)) is not None:
+            ordered.append(filler)
+    ordered.extend(rest_iter)
+    return ordered
+
+
+# Run after pytest's built-in `-m`/`-k` deselection so dropped fillers never
+# leave two slow scenarios adjacent; `--last-failed` wraps the hook and still
+# filters after this returns.
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    items[:] = order_slow_first(items)
 
 
 def pytest_sessionstart(session: pytest.Session):

@@ -15,10 +15,139 @@ permissions:
   contents: read
 
 jobs:
+  # Host-side checks and tests (#533): runs in parallel with `build, audit, test`
+  # without KVM, kernel builds, or bootable ISOs, then hands cargo.json and
+  # harness.xml to the feature gate job.
+  host:
+    name: host
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      host-results-uploaded: ${{ steps.host-upload.outcome == 'success' }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # e2fsprogs for test_rootfs/test_rootfs_dev/test_netfix/make rootfs-dev;
+      # qemu-system-x86 (no KVM) for test_qemu's slirp check and -machine none probe.
+      - name: Install e2fsprogs and QEMU (no KVM)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 e2fsprogs
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustc --version
+
+      # setup-uv publishes no floating major tags; pin an exact release.
+      - uses: astral-sh/setup-uv@v10.3.2
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          # Same root and apps/ workspaces as in `build, audit, test`.
+          workspaces: |
+            . -> target
+            apps -> ../target-apps
+
+      # Same boot/userspace cache entry and exclusions as in `build, audit, test`.
+      - name: Cache boot and userspace dependencies (Limine, OVMF, busybox, Alpine minirootfs)
+        uses: actions/cache@v6
+        with:
+          path: |
+            build/deps/*
+            !build/deps/zig
+            !build/deps/zig.lock
+            !build/deps/zig.tmp.*
+            !build/deps/libc-test
+            !build/deps/alpine-packages
+          key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
+
+      - run: make deps
+      - run: make fmt-check
+      - run: make lint
+
+      # musl libc-test (#345): tests/harness/test_libctest.py checks the built
+      # binaries and runs the native reference suite on CI Linux. Restores the
+      # same keys as `build, audit, test`; explicit actions/cache/save steps for
+      # zig/libc-test and alpine-packages live only there so the parallel jobs
+      # never race to save those cold keys (`build/deps/*` and `rust-cache`
+      # still save from both).
+      - name: Restore the pinned zig and libc-test sources
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/deps/zig
+            build/deps/libc-test
+          key: zig-libc-test-${{ runner.os }}-${{ hashFiles('tools/fetch-zig.sh', 'tools/fetch-libc-test.sh') }}
+      - name: Fetch the pinned zig and libc-test sources
+        timeout-minutes: 15
+        run: make deps-zig && tools/fetch-libc-test.sh
+      - name: Build musl libc-test with the pinned zig
+        timeout-minutes: 10
+        run: make libc-test
+
+      # The durable mirror's check reads the release's asset list and one file's
+      # headers (under 10 s): CI fails a lock change until its files are mirrored
+      # (tools/mirror-alpine-packages.sh upload). It doesn't stop the job: the
+      # last step fails it, so the other results are still there to read.
+      - name: Check the durable mirror holds every locked package
+        id: mirror-check
+        continue-on-error: true
+        timeout-minutes: 2
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: tools/mirror-alpine-packages.sh check
+
+      # Alpine developer image (#344): tests/harness/test_rootfs_dev.py and
+      # tests/harness/test_netfix.py check the locked packages and built image.
+      - name: Restore the Alpine developer image's packages
+        uses: actions/cache/restore@v6
+        with:
+          path: build/deps/alpine-packages
+          key: alpine-packages-${{ hashFiles('tools/alpine-packages.lock') }}
+          restore-keys: alpine-packages-
+      - name: Fetch the Alpine developer image's packages
+        timeout-minutes: 15
+        env:
+          LUMEN_APK_MAX_TIME: 300
+        run: make deps-dev
+      - name: Build the Alpine developer image
+        timeout-minutes: 5
+        run: make rootfs-dev
+
+      - name: Host tests (Rust crates and harness self-tests)
+        id: host-tests
+        run: make test-host
+
+      # Also after a host-test failure so the feature gate still renders the
+      # full table with whatever results were written.
+      - name: Upload host test results for feature gate
+        id: host-upload
+        if: ${{ !cancelled() && steps.host-tests.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: host-test-results
+          path: |
+            build/test-results/cargo.json
+            build/test-results/harness.xml
+          overwrite: true
+          if-no-files-found: ignore
+
+      # The durable mirror's check (above) runs with continue-on-error so
+      # that the steps after it still run; its failure fails the job here,
+      # and so does a check cut off by its timeout (outcome `cancelled`).
+      - name: Fail if the durable mirror check failed
+        if: ${{ !cancelled() && (steps.mirror-check.outcome == 'failure' || steps.mirror-check.outcome == 'cancelled') }}
+        run: |
+          echo "::error::the durable mirror check failed (a locked package missing, broken or not downloadable): see that step"
+          exit 1
+
   ci:
     name: build, audit, test
     runs-on: ubuntu-24.04
     timeout-minutes: 45
+    outputs:
+      ci-results-uploaded: ${{ steps.ci-upload.outcome == 'success' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -69,15 +198,10 @@ jobs:
           key: deps-${{ hashFiles('tools/fetch-deps.sh') }}
 
       - run: make deps
-      - run: make fmt-check
-      - run: make lint
-      - run: make build
-      - name: Flag audit (no SSE/AVX, no red zone, kernel code model)
-        run: make audit
+
       # musl libc-test (#345): the pinned zig and libc-test checkout, keyed on
-      # the scripts that pin them (each also checks its own stamp), then the
-      # build, which tests/harness/test_libctest.py checks and runs natively.
-      # Restore, fetch, save, build: the save follows the fetch alone, so a
+      # the scripts that pin them (each also checks its own stamp). Restore,
+      # fetch, save before `make build`: the save follows the fetch alone, so a
       # slow but complete download is kept even if the build or a later step
       # fails (actions/cache's own save runs only at the end of a successful
       # job). Never after a failed fetch: a cache key is written once, and a
@@ -102,29 +226,14 @@ jobs:
             build/deps/zig
             build/deps/libc-test
           key: ${{ steps.libc-test-cache.outputs.cache-primary-key }}
-      - name: Build musl libc-test with the pinned zig
-        timeout-minutes: 10
-        run: make libc-test
-      # The Alpine developer image (#344) for M8's gates, in five steps.
-      # First the durable mirror's check, which reads the release's asset
-      # list and one file's headers (under 10 s): CI fails a lock change
-      # until its files are mirrored (tools/mirror-alpine-packages.sh
-      # upload). It doesn't stop the job: the last step fails it, so the
-      # other results are still there to read. Then the packages
-      # (tools/alpine-packages.lock) in the same restore, fetch, save, build
-      # steps as above, keyed on the lock (the fetch keeps exactly the lock's
-      # files; an older lock's entry restores what the two share); the image
-      # itself is rebuilt from them every run (about 5 s), not cached. A cold
-      # cache fetches from dl-cdn, and the durable mirror serves any file
-      # dl-cdn doesn't give (a dropped build, or dl-cdn down;
-      # tools/fetch-alpine-packages.sh), each try capped at 300 s.
-      - name: Check the durable mirror holds every locked package
-        id: mirror-check
-        continue-on-error: true
-        timeout-minutes: 2
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: tools/mirror-alpine-packages.sh check
+
+      # The Alpine developer image's packages (#344) for M8/M9's gates, in the
+      # same restore, fetch, save steps as above, keyed on tools/alpine-packages.lock
+      # (the fetch keeps exactly the lock's files; an older lock's entry restores
+      # what the two share); the image itself is rebuilt from them every run
+      # (about 5 s), not cached. A cold cache fetches from dl-cdn, and the durable
+      # mirror serves any file dl-cdn doesn't give (a dropped build, or dl-cdn
+      # down; tools/fetch-alpine-packages.sh), each try capped at 300 s.
       - name: Restore the Alpine developer image's packages
         id: apk-cache
         uses: actions/cache/restore@v6
@@ -144,33 +253,50 @@ jobs:
         with:
           path: build/deps/alpine-packages
           key: ${{ steps.apk-cache.outputs.cache-primary-key }}
+
+      - run: make build
+      - name: Flag audit (no SSE/AVX, no red zone, kernel code model)
+        run: make audit
+      - name: Build musl libc-test with the pinned zig
+        timeout-minutes: 10
+        run: make libc-test
       - name: Build the Alpine developer image
         timeout-minutes: 5
         run: make rootfs-dev
-      - run: make test-host
       - name: QEMU scenarios (boot, crash reports, in-kernel tests, golden images)
         id: scenarios
         run: make test-scenarios
-      # Also after failed scenarios: the gate writes the feature table to the
-      # job summary, and that is where a failing run is most useful to read.
-      - name: Feature gate (every feature in tests/features/ passes)
+
+      # Upload directly after scenarios (before the TCG re-run), so a job
+      # timeout during the TCG re-run cannot lose the results the feature gate
+      # needs. Also after failed scenarios: the `feature gate` job writes the
+      # feature table to its job summary, where a failing run is most useful.
+      - name: Upload scenario and audit results for feature gate
+        id: ci-upload
         if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
-        run: make status-check
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-test-results
+          path: |
+            build/test-results/audit.json
+            build/test-results/scenarios.xml
+            build/test-results/ktest.tap
+          overwrite: true
+          if-no-files-found: ignore
 
       # KVM is fast but QEMU's `-d int` interrupt trace only works under TCG:
       # re-run the scenarios that failed under TCG so the uploaded artifacts
-      # include it. Only after a failed scenarios step: after another step's
-      # failure (a harness test, say), --last-failed sees that failure outside
-      # tests/scenarios and re-runs every scenario, --lfnf or not. --lfnf=none:
-      # if pytest recorded no failure at all (an ISO build error, a killed
-      # run), re-run nothing, where the default re-runs everything.
-      # A separate artifact root, so the KVM run's evidence survives, and its own
-      # junit file, so the upload shows how the re-run went. Its own timeout,
-      # so a long re-run fails this step rather than the job (a job timeout
-      # would skip the upload below). Every outcome is annotated, none fatal:
-      # passed under TCG (0: KVM-only or flaky), failed again (1; flagged if
-      # it was setup errors), nothing recorded to re-run (5), or a broken
-      # re-run (anything else).
+      # include it. Guarded on a failed scenarios step so a build or audit error
+      # skips this step outright (harness tests run in `host`, so no earlier
+      # pytest ran in this job). `--lfnf=none`: if pytest recorded no failure at
+      # all (an ISO build error, a killed run), re-run nothing, where the default
+      # re-runs everything. A separate artifact root, so the KVM run's evidence
+      # survives, and its own junit file, so the upload shows how the re-run
+      # went. Its own timeout, so a long re-run fails this step rather than the
+      # job (a job timeout would skip the upload below). Every outcome is
+      # annotated, none fatal: passed under TCG (0: KVM-only or flaky), failed
+      # again (1; flagged if it was setup errors), nothing recorded to re-run
+      # (5), or a broken re-run (anything else).
       - name: Re-run failed scenarios under TCG for interrupt traces
         if: ${{ failure() && steps.scenarios.outcome == 'failure' }}
         timeout-minutes: 10
@@ -199,11 +325,33 @@ jobs:
             build/test-results
           if-no-files-found: ignore
 
-      # The durable mirror's check (above) runs with continue-on-error so
-      # that the steps after it still run; its failure fails the job here,
-      # and so does a check cut off by its timeout (outcome `cancelled`).
-      - name: Fail if the durable mirror check failed
-        if: ${{ !cancelled() && (steps.mirror-check.outcome == 'failure' || steps.mirror-check.outcome == 'cancelled') }}
+  # Feature gate (#533): merges host-test-results (cargo.json, harness.xml) and
+  # ci-test-results (audit.json, scenarios.xml, ktest.tap) so `make status-check`
+  # sees every PR feature. Runs whenever ci uploaded scenario results (passing
+  # or failing), so the job summary shows the full feature table even on a
+  # failing run.
+  status:
+    name: feature gate
+    needs: [host, ci]
+    if: ${{ !cancelled() && needs.ci.outputs.ci-results-uploaded == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.2
+      - name: Download test results from host and build, audit, test
+        uses: actions/download-artifact@v7
+        with:
+          pattern: '*-test-results'
+          merge-multiple: true
+          path: build/test-results
+      - name: Note if host results were not uploaded
+        if: ${{ needs.host.outputs.host-results-uploaded != 'true' }}
+        env:
+          HOST_RESULT: ${{ needs.host.result }}
         run: |
-          echo "::error::the durable mirror check failed (a locked package missing, broken or not downloadable): see that step"
-          exit 1
+          msg="The host job ($HOST_RESULT) did not upload test results: host results (cargo and harness) are missing, or from an earlier attempt of this run."
+          echo "::warning::$msg"
+          printf '> %s\n\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
+      - name: Feature gate (every feature in tests/features/ passes)
+        run: make status-check

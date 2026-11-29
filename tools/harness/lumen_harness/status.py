@@ -39,6 +39,14 @@ FEATURE_TIERS = ("pr", "heavy")
 SELECTIONS = (*FEATURE_TIERS, "all")
 COMMIT_PROPERTY = "commit"
 SCENARIO_REPORTS = {"pr": "scenarios.xml", "heavy": "scenarios-heavy.xml"}
+_PR_SOURCES: dict[str, str] = {
+    SCENARIO_REPORTS["pr"]: "scenario",
+    "harness.xml": "harness",
+    "ktest.tap": "ktest",
+    "audit.json": "audit",
+    "cargo.json": "cargo",
+}
+PR_RESULT_FILES: tuple[str, ...] = tuple(_PR_SOURCES)
 
 ICON = {
     "pass": "passing",
@@ -98,23 +106,26 @@ def collect_results(tier: str, *, freshness: dict[str, bool] | None = None) -> d
                 RESULTS / SCENARIO_REPORTS["heavy"], current_commit()
             )
     results: dict[str, bool] = {}
-    if tier in ("pr", "all") and freshness.get("pr", True):
-        results |= junit_results(RESULTS / "scenarios.xml", "scenario")
+    if tier in ("pr", "all"):
+        for filename in PR_RESULT_FILES:
+            prefix = _PR_SOURCES[filename]
+            if prefix == "scenario" and not freshness.get("pr", True):
+                continue
+            path = RESULTS / filename
+            if filename.endswith(".xml"):
+                results |= junit_results(path, prefix)
+            elif filename.endswith(".tap"):
+                if path.exists():
+                    for c in tap.parse(path.read_text()).cases:
+                        results[f"{prefix}:{c.name}"] = c.ok
+            elif filename.endswith(".json"):
+                if path.exists():
+                    for key, ok in json.loads(path.read_text()).items():
+                        results[f"{prefix}:{key}"] = bool(ok)
+            else:
+                raise ValueError(f"unsupported result file {filename!r}")
     if tier in ("heavy", "all") and freshness["heavy"]:
-        results |= junit_results(RESULTS / "scenarios-heavy.xml", "scenario")
-    if tier == "heavy":
-        return results
-    results |= junit_results(RESULTS / "harness.xml", "harness")
-    tap_file = RESULTS / "ktest.tap"
-    if tap_file.exists():
-        report = tap.parse(tap_file.read_text())
-        for c in report.cases:
-            results[f"ktest:{c.name}"] = c.ok
-    for name, file in (("audit", "audit.json"), ("cargo", "cargo.json")):
-        f = RESULTS / file
-        if f.exists():
-            for key, ok in json.loads(f.read_text()).items():
-                results[f"{name}:{key}"] = bool(ok)
+        results |= junit_results(RESULTS / SCENARIO_REPORTS["heavy"], "scenario")
     return results
 
 
