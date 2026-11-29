@@ -1,8 +1,11 @@
 """The build and CI wiring that no other test exercises: scenarios run in
-parallel by default, CI's feature gate (which writes the job summary) also
-runs after failed scenarios, and CI's TCG re-run of failed scenarios (its
-step's shell, and the pinned pytest's --last-failed behaviour it relies on)."""
+parallel by default with slow-first interleaved ordering, CI splits host checks
+from KVM scenarios and merges both in the feature gate (which also runs after
+failed scenarios to write the job summary), and CI's TCG re-run of failed
+scenarios (its step's shell, and the pinned pytest's --last-failed behaviour it
+relies on)."""
 
+import functools
 import importlib.util
 import json
 import os
@@ -171,15 +174,19 @@ def test_tcg_rerun_step_annotates_every_outcome(tmp_path, rerun_uv_stub_dir):
     ]
 
 
-def pytest_in(directory: Path, *args: str) -> subprocess.CompletedProcess[str]:
+def pytest_in(
+    directory: Path, *args: str, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
     """This environment's pytest, run in `directory` with its own root and
     cache (an empty pytest.ini there) and no inherited PYTEST_ADDOPTS."""
     (directory / "pytest.ini").touch()
-    env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    run_env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+    if env:
+        run_env.update(env)
     return subprocess.run(
         [sys.executable, "-m", "pytest", *args],
         cwd=directory,
-        env=env,
+        env=run_env,
         capture_output=True,
         text=True,
         check=False,
@@ -216,46 +223,76 @@ def test_last_failed_behaves_as_the_rerun_step_relies_on(tmp_path):
     assert "1 failed" in only.stdout and "passed" not in only.stdout, only.stdout + only.stderr
 
 
-def test_feature_gate_runs_after_failed_scenarios(tmp_path):
+def _upload_paths(step: str) -> list[str]:
+    """Entries in a `path: |` block of an `actions/upload-artifact` step."""
+    block = step.split("path: |\n", 1)[1]
+    paths: list[str] = []
+    for line in block.splitlines():
+        if not line.startswith("            "):
+            break
+        paths.append(line.strip())
+    assert paths, step
+    return paths
+
+
+def test_feature_gate_runs_after_failed_scenarios():
     jobs = ci_jobs()
     ci_steps = ci_job_steps("ci")
     scenarios = ci_step("run: make test-scenarios", job_id="ci")
     rerun = ci_step("Re-run failed scenarios under TCG", job_id="ci")
     ci_upload = ci_step("Upload scenario and audit results for feature gate", job_id="ci")
     assert "id: scenarios" in scenarios
-    assert "scenarios-ran: ${{ steps.scenarios.outcome != 'skipped' }}" in jobs["ci"]
+    assert "id: ci-upload" in ci_upload
+    assert "ci-results-uploaded: ${{ steps.ci-upload.outcome == 'success' }}" in jobs["ci"]
     # Results upload happens right after scenarios, before the TCG re-run, so a
     # job timeout during the re-run cannot lose the evidence the gate needs.
     assert ci_steps.index(scenarios) < ci_steps.index(ci_upload) < ci_steps.index(rerun)
     assert "if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}" in ci_upload
     assert re.search(r"^          overwrite: true$", ci_upload, re.MULTILINE), ci_upload
-    for name in (
-        "build/test-results/audit.json",
-        "build/test-results/scenarios.xml",
-        "build/test-results/ktest.tap",
-    ):
-        assert name in ci_upload
+
+    host_steps = ci_job_steps("host")
+    host_tests = ci_step("run: make test-host", job_id="host")
     host_upload = ci_step("Upload host test results for feature gate", job_id="host")
-    assert "host-tests-ran: ${{ steps.host-tests.outcome != 'skipped' }}" in jobs["host"]
+    mirror_fail = ci_step("Fail if the durable mirror check failed", job_id="host")
+    assert "id: host-tests" in host_tests
+    assert "id: host-upload" in host_upload
+    assert "host-results-uploaded: ${{ steps.host-upload.outcome == 'success' }}" in jobs["host"]
+    assert (
+        host_steps.index(host_tests) < host_steps.index(host_upload) < host_steps.index(mirror_fail)
+    )
     assert "if: ${{ !cancelled() && steps.host-tests.outcome != 'skipped' }}" in host_upload
     assert re.search(r"^          overwrite: true$", host_upload, re.MULTILINE), host_upload
-    for name in ("build/test-results/cargo.json", "build/test-results/harness.xml"):
-        assert name in host_upload
+
+    # Together the two uploads cover status.PR_RESULT_FILES with no overlap.
+    host_paths = _upload_paths(host_upload)
+    ci_paths = _upload_paths(ci_upload)
+    assert set(host_paths).isdisjoint(ci_paths), (host_paths, ci_paths)
+    assert set(host_paths) | set(ci_paths) == {
+        f"build/test-results/{name}" for name in status.PR_RESULT_FILES
+    }
+
     status_job = jobs["status"]
-    assert "continue-on-error" not in status_job
     assert "needs: [host, ci]" in status_job
-    assert "if: ${{ !cancelled() && needs.ci.outputs.scenarios-ran == 'true' }}" in status_job
+    assert "if: ${{ !cancelled() && needs.ci.outputs.ci-results-uploaded == 'true' }}" in status_job
     download = ci_step("actions/download-artifact@", job_id="status")
     assert "pattern: '*-test-results'" in download
     assert "merge-multiple: true" in download
     assert "path: build/test-results" in download
-    host_note = ci_step("Note if host failed before running host tests", job_id="status")
-    assert "if: ${{ needs.host.outputs.host-tests-ran != 'true' }}" in host_note
+    host_note = ci_step("Note if host results were not uploaded", job_id="status")
+    assert "if: ${{ needs.host.outputs.host-results-uploaded != 'true' }}" in host_note
+    assert re.search(
+        r"^        env:\n          HOST_RESULT: \$\{\{ needs\.host\.result \}\}$",
+        host_note,
+        re.MULTILINE,
+    ), host_note
     gate = ci_step("run: make status-check", job_id="status")
     assert re.search(r"^        run: make status-check$", gate, re.MULTILINE), gate
     status_steps = ci_job_steps("status")
     assert status_steps.index(download) < status_steps.index(host_note) < status_steps.index(gate)
-    # Run the host-failure notice script to confirm it warns and writes the summary.
+
+
+def test_host_failure_note_script_warns_and_writes_summary(tmp_path):
+    host_note = ci_step("Note if host results were not uploaded", job_id="status")
     summary = tmp_path / "summary.md"
     script = textwrap.dedent(host_note.split("run: |\n", 1)[1])
     note_run = subprocess.run(
@@ -267,8 +304,12 @@ def test_feature_gate_runs_after_failed_scenarios(tmp_path):
         check=False,
     )
     assert note_run.returncode == 0, note_run.stderr
-    assert "::warning::" in note_run.stdout and "before make test-host ran" in note_run.stdout
-    assert "ended (failure) before make test-host ran" in summary.read_text()
+    assert "::warning::" in note_run.stdout
+    assert "(failure)" in note_run.stdout
+    assert "missing, or from an earlier attempt of this run" in note_run.stdout
+    summary_text = summary.read_text()
+    assert "(failure)" in summary_text
+    assert "missing, or from an earlier attempt of this run" in summary_text
 
 
 def test_ci_workflow_runs_host_and_qemu_in_parallel():
@@ -289,18 +330,19 @@ def test_ci_workflow_runs_host_and_qemu_in_parallel():
     fmt_step = ci_step("run: make fmt-check", job_id="host")
     lint_step = ci_step("run: make lint", job_id="host")
     host_tests = ci_step("run: make test-host", job_id="host")
-    host_upload = ci_step("Upload host test results for feature gate", job_id="host")
     mirror_check = ci_step("tools/mirror-alpine-packages.sh check", job_id="host")
     mirror_fail = ci_step("Fail if the durable mirror check failed", job_id="host")
-    assert "id: host-tests" in host_tests
-    assert "continue-on-error: true" in mirror_check
     assert (
         host_steps.index(fmt_step)
         < host_steps.index(lint_step)
         < host_steps.index(host_tests)
-        < host_steps.index(host_upload)
         < host_steps.index(mirror_fail)
     )
+    # `continue-on-error` appears in ci.yml only on the mirror-check step.
+    ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+    continue_lines = re.findall(r"^\s*continue-on-error:.*$", ci_text, re.MULTILINE)
+    assert continue_lines == ["        continue-on-error: true"], continue_lines
+    assert re.search(r"^\s*continue-on-error: true$", mirror_check, re.MULTILINE), mirror_check
     # `ci` runs build, audit, scenarios, and keeps cache saves on its side.
     assert "make fmt-check" not in jobs["ci"]
     assert "make lint" not in jobs["ci"]
@@ -308,7 +350,6 @@ def test_ci_workflow_runs_host_and_qemu_in_parallel():
     assert "actions/cache/save@" in jobs["ci"]
     assert "actions/cache/save@" not in jobs["host"]
     # Every action used in ci.yml is pinned to one consistent ref across all jobs.
-    ci_text = (REPO_ROOT / ".github/workflows/ci.yml").read_text()
     actions = _workflow_actions(ci_text)
     assert all(len(pins) == 1 and "" not in pins for pins in actions.values()), actions
 
@@ -808,27 +849,19 @@ def test_order_slow_first_interleaves_and_preserves_all_items():
     root_conftest = _load_root_conftest()
     slow = ("s0", "s1", "s2")
     fast = ("f0", "f1", "f2", "f3", "f4")
-    # Slow items scattered anywhere in collection move to even slots in `slow`
-    # rank order; non-slow items keep their original relative order.
+    order = functools.partial(root_conftest.order_slow_first, key=str, slow=slow)
+    # Slow items scattered anywhere in collection move to even slots while
+    # fillers last, in `slow` rank order; non-slow items keep their original
+    # relative order.
     mixed = ["f0", "s2", "f1", "f2", "s0", "f3", "s1", "f4"]
-    ordered = root_conftest.order_slow_first(mixed, key=str, slow=slow)
+    ordered = order(mixed)
     assert ordered == ["s0", "f0", "s1", "f1", "s2", "f2", "f3", "f4"]
     # Deterministic regardless of where slow items appeared in collection.
-    assert (
-        root_conftest.order_slow_first(
-            ["s1", "f0", "f1", "s2", "f2", "f3", "f4", "s0"], key=str, slow=slow
-        )
-        == ordered
-    )
+    assert order(["s1", "f0", "f1", "s2", "f2", "f3", "f4", "s0"]) == ordered
     # Fewer fast items than slow items, zero fast items, zero slow items.
-    assert root_conftest.order_slow_first(["s2", "f0", "s0", "s1"], key=str, slow=slow) == [
-        "s0",
-        "f0",
-        "s1",
-        "s2",
-    ]
-    assert root_conftest.order_slow_first(["s2", "s0"], key=str, slow=slow) == ["s0", "s2"]
-    assert root_conftest.order_slow_first(list(fast), key=str, slow=slow) == list(fast)
+    assert order(["s2", "f0", "s0", "s1"]) == ["s0", "f0", "s1", "s2"]
+    assert order(["s2", "s0"]) == ["s0", "s2"]
+    assert order(list(fast)) == list(fast)
 
 
 def test_slow_scenarios_list_matches_collected_tests():
@@ -907,11 +940,11 @@ def test_slow_ordering_holds_after_deselection_and_last_failed_still_wins(tmp_pa
     assert by_mark.returncode == 0, by_mark.stdout + by_mark.stderr
     mark_items = [line.strip() for line in by_mark.stdout.splitlines() if "::" in line]
     assert mark_items == [
-        "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
-        "tests/scenarios/test_bbb_fast.py::test_drop_filler",
         "tests/scenarios/test_alpine.py::test_ruby_http_fibers_and_native_gem",
-        "tests/scenarios/test_bbb_fast.py::test_keep_0",
+        "tests/scenarios/test_bbb_fast.py::test_drop_filler",
         "tests/scenarios/test_alpine.py::test_python3_asyncio_sqlite_and_c_ext",
+        "tests/scenarios/test_bbb_fast.py::test_keep_0",
+        "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
         "tests/scenarios/test_bbb_fast.py::test_keep_1",
         "tests/scenarios/test_bbb_fast.py::test_keep_2",
     ]
@@ -931,11 +964,11 @@ def test_slow_ordering_holds_after_deselection_and_last_failed_still_wins(tmp_pa
     assert by_kw.returncode == 0, by_kw.stdout + by_kw.stderr
     kw_items = [line.strip() for line in by_kw.stdout.splitlines() if "::" in line]
     assert kw_items == [
-        "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
-        "tests/scenarios/test_bbb_fast.py::test_keep_0",
         "tests/scenarios/test_alpine.py::test_ruby_http_fibers_and_native_gem",
-        "tests/scenarios/test_bbb_fast.py::test_keep_1",
+        "tests/scenarios/test_bbb_fast.py::test_keep_0",
         "tests/scenarios/test_alpine.py::test_python3_asyncio_sqlite_and_c_ext",
+        "tests/scenarios/test_bbb_fast.py::test_keep_1",
+        "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
         "tests/scenarios/test_bbb_fast.py::test_keep_2",
     ]
     # `--last-failed --lfnf=none -m "not heavy"` still runs only the one failed test.
@@ -992,15 +1025,14 @@ def test_xdist_starts_distinct_slow_scenarios_first_per_worker(tmp_path):
     def run_xdist(name: str, *extra_args: str) -> list[list[str]]:
         log_dir = tmp_path / name
         log_dir.mkdir()
-        env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
-        env["LOG_DIR"] = str(log_dir)
-        run = subprocess.run(
-            [sys.executable, "-m", "pytest", "tests/scenarios", "-n", "3", *extra_args, "-q"],
-            cwd=tmp_path,
-            env=env,
-            capture_output=True,
-            text=True,
-            check=False,
+        run = pytest_in(
+            tmp_path,
+            "tests/scenarios",
+            "-n",
+            "3",
+            *extra_args,
+            "-q",
+            env={"LOG_DIR": str(log_dir)},
         )
         assert run.returncode == 0, run.stdout + run.stderr
         logs = sorted(log_dir.glob("gw*.log"))
@@ -1012,11 +1044,11 @@ def test_xdist_starts_distinct_slow_scenarios_first_per_worker(tmp_path):
     chunked = run_xdist("with-maxschedchunk", "--maxschedchunk=1")
     first_per_worker = [lines[0] for lines in chunked]
     second_per_worker = [lines[1] for lines in chunked]
-    assert set(first_per_worker) == {"musl", "ruby", "python"}, first_per_worker
+    assert set(first_per_worker) == {"ruby", "python", "musl"}, first_per_worker
     assert all(name.startswith("fast_") for name in second_per_worker), second_per_worker
 
     # Negative control without `--maxschedchunk=1`: initial chunk size is 3, so
-    # gw0 receives `[musl, fast_0, ruby]` and the top 3 slow scenarios do not
+    # gw0 receives `[ruby, fast_0, python]` and the top 3 slow scenarios do not
     # start on 3 distinct workers.
     unchunked = run_xdist("without-maxschedchunk")
-    assert {lines[0] for lines in unchunked} != {"musl", "ruby", "python"}, unchunked
+    assert {lines[0] for lines in unchunked} != {"ruby", "python", "musl"}, unchunked

@@ -47,20 +47,17 @@ GOLDEN_DIR = Path(__file__).parent / "golden"
 
 _JUNIT_COMMIT = pytest.StashKey[str]()
 
-# Known longest-running PR scenarios, longest first (#533; ranked from CI KVM
-# runs and the local TCG `make test-scenarios` run on 26a7a629).
+# Longest-running PR scenarios, slowest first (#533; ranked from CI KVM
+# run 46280898342's `scenarios.xml`: 65 s down to 21 s).
 SLOW_SCENARIOS: tuple[str, ...] = (
-    "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
+    "tests/scenarios/test_ktest.py::test_in_kernel_tests_pass",
+    "tests/scenarios/test_linux_proc.py::test_sigchld_and_sigint_interrupt_wait",
+    "tests/scenarios/test_net.py::test_dhcp_dns_and_loopback",
     "tests/scenarios/test_alpine.py::test_ruby_http_fibers_and_native_gem",
     "tests/scenarios/test_alpine.py::test_python3_asyncio_sqlite_and_c_ext",
-    "tests/scenarios/test_alpine.py::test_gcc_gpp_compile_cpp_and_shared_lib",
-    "tests/scenarios/test_ktest.py::test_in_kernel_tests_pass",
-    "tests/scenarios/test_alpine.py::test_apk_and_curl_https_local",
-    "tests/scenarios/test_alpine.py::test_local_git_and_sqlite3",
     "tests/scenarios/test_net.py::test_connection_and_epoll_stress",
-    "tests/scenarios/test_alpine.py::test_vim_edits_a_file_over_pty",
-    "tests/scenarios/test_alpine.py::test_ash_scripts_and_pipelines",
-    "tests/scenarios/test_alpine.py::test_alpine_minirootfs_coreutils",
+    "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
+    "tests/scenarios/test_alpine.py::test_gcc_gpp_compile_cpp_and_shared_lib",
 )
 
 
@@ -73,7 +70,10 @@ def order_slow_first[T](
     """Order known-slow items first (in `slow` rank order), interleaved with
     remaining items (`[S0, F0, S1, F1, ...]`) so pytest-xdist's 2-item initial
     worker chunk (`--dist load --maxschedchunk=1`) starts a distinct slow test
-    on each worker at t=0 instead of pairing two slow tests on gw0."""
+    on each worker at t=0 instead of pairing two slow tests on gw0. Only the
+    first wave of slow tests is guaranteed to spread across workers, because
+    xdist keeps one queued item per worker and feeds subsequent items as
+    workers finish."""
     ranks = {name: i for i, name in enumerate(slow)}
     ranked: list[tuple[int, T]] = []
     rest: list[T] = []
