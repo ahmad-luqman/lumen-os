@@ -219,3 +219,18 @@ tests = [
     "ktest:lumen_kernel::linux::syscall::time::cpu_clock_ticks_arithmetic_and_syscalls",
     "ktest:lumen_kernel::linux::syscall::sys::tests::small_syscalls_copyout_and_errors",
 ]
+
+[[feature]]
+name = "Minimal capget and capset (#537): Linux v6.12 header version negotiation, NULL-data version probe, fixed root capabilities until M11, capset same-set acceptance / -EPERM on drops, and initial-namespace /proc/<pid>/{uid_map,gid_map,ns/net}"
+milestone = "M9"
+tests = [
+    "cargo:lumen-vfs",
+    "ktest:lumen_kernel::linux::syscall::sys::tests::capget_versions_probe_pids_and_errors",
+    "ktest:lumen_kernel::linux::syscall::sys::tests::capset_same_set_drop_and_errors",
+    "ktest:lumen_kernel::linux::m9_abi_constants_match_spec",
+    "ktest:lumen_kernel::vfs::procfs::procfs_uid_gid_map_and_net_ns",
+    "ktest:lumen_kernel::vfs::procfs::procfs_per_process_nodes_are_never_cached",
+    "scenario:test_linux_proc::test_m9_small_syscalls",
+    "harness:test_syscalls::test_m9_table_covers_the_census",
+    "harness:test_syscalls::test_each_m9_stub_returns_enosys_and_names_its_issue",
+]

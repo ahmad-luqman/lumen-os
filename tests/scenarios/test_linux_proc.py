@@ -572,6 +572,8 @@ def test_m9_small_syscalls(boot, tmp_path):
             "madvise-free",
             "cputime-clocks",
             "membarrier-enosys",
+            "capget-capset",
+            "proc-id-map-ns",
         ], out
         assert "FAIL" not in out, out
         if attempt == 0:

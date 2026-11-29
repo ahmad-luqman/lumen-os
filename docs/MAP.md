@@ -423,7 +423,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `noop_llseek` and `/proc/<pid>/fd/N` reopen `-ENXIO` unless `O_PATH` live in
   `linux/syscall/fd.rs`, `pread64`/`pwrite64` `-ESPIPE` in `linux/syscall/io.rs`,
   and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`)
-  and `vfs/procfs.rs` (`self`, `<pid>/{exe,fd,maps,mounts}`, `cpuinfo`,
+  and `vfs/procfs.rs` (`self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,uid_map}`, `cpuinfo`,
   `meminfo`, `mounts`, `version`; `mounts`: an errored ext4 volume
   `ro,errors=remount-ro`, `format_mounts_of`, #349; `/proc/<pid>/maps` from
   `AddressSpace::format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/exe`
@@ -431,8 +431,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   kinds, inode numbers, fds and numeric names `lumen_vfs::procfs`'s).
   `linux/` (M6–M9; ARCHITECTURE section 8): `linux/mod.rs` the
   `linux-raw-sys` re-exports (incl. `net` declared in `kernel/Cargo.toml`, #471),
-  `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (32 new M9
-  numbers, #471) (the numbers, `syscall_name`; pinned by the
+  `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (34 new M9
+  numbers, #471, #537) (the numbers, `syscall_name`; pinned by the
   `abi_constants_match_spec`, `m7_abi_constants_match_spec`,
   `m8_abi_constants_match_spec` and `m9_abi_constants_match_spec` ktests,
   the latter three with their flags and struct layouts, #371, #471), `uname`'s payload, `pub use process::timer`, and the `linux` command (`linux /path`
@@ -548,7 +548,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `epoll_pwait`/`epoll_pwait2`, and C7 (#484) implements `sendfile` and
   `copy_file_range` in `io.rs`, `madvise(MADV_FREE)` in `mem.rs` (using
   `AddressSpace::check_madvise_free` in `mm/user_vm.rs`), `getresuid`/
-  `getresgid` and CPU-time `clock_getres` in `sys.rs`, and CPU-time
+  `getresgid`, `capget`/`capset` (#537: `cap_validate_magic`, fixed root `CAP_FULL_SET` until M11, NULL-data version probe, `-EPERM` on drops/other pids) and CPU-time `clock_getres` in `sys.rs`, and CPU-time
   `clock_gettime` helpers (`CLOCK_PROCESS_CPUTIME_ID`/`CLOCK_THREAD_CPUTIME_ID`)
   in `time.rs` called from `proc.rs`; `sendmmsg`, `recvmmsg`, `membarrier`, `clone3`, `execveat`,
   `futex_waitv`, the scheduler-policy calls, `signalfd*` and `times` make

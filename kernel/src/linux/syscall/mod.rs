@@ -927,6 +927,14 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
             frame.rax = sys::sys_getresgid(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
             SyscallReturn::Sysret
         }
+        Ok(general::__NR_capget) => {
+            frame.rax = sys::sys_capget(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_capset) => {
+            frame.rax = sys::sys_capset(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
 
         _ => {
             if current_process().allow_test_syscalls()
