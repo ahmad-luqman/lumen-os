@@ -10,7 +10,10 @@ from lumen_harness.qemu import ExpectTimeout
 from lumen_harness.shell import (
     Output,
     allowed,
+    blk_dirty,
     echo_pattern,
+    mem_frames,
+    parse_kv_lines,
     read_output,
     run,
     run_dmesg,
@@ -219,3 +222,100 @@ def test_stamp_capturing_takes_the_seconds_without_padding():
     assert rx.fullmatch("[12345.000001]")["s"] == "12345.000001"
     assert rx.fullmatch("[    ?.??????]")["s"] is None
     assert not rx.fullmatch("[0.224043]")
+
+
+@pytest.mark.parametrize(
+    ("body", "want"),
+    [
+        ("  dirty\n      0\n", 0),
+        ("  dirty\n      6\n", 6),
+    ],
+)
+def test_blk_dirty_reads_single_row(body, want):
+    m = FakeMachine(f"lumen> blk | select dirty\n{body}lumen> ")
+    assert blk_dirty(m) == want
+    assert m.sent == ["blk | select dirty"]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "blk: no block devices\n",
+        "  dirty\n",
+        "  dirty\n      2\n     11\n",
+        "  other\n      0\n",
+        "  dirty\n      -\n",
+    ],
+)
+def test_blk_dirty_rejects_unexpected_output(body):
+    m = FakeMachine(f"lumen> blk | select dirty\n{body}lumen> ")
+    with pytest.raises(AssertionError, match="unexpected `blk | select dirty` output"):
+        blk_dirty(m)
+
+
+@pytest.mark.parametrize(
+    ("line", "want"),
+    [
+        (
+            (
+                "  frames  180.0 MiB of 511.0 MiB used "
+                "(84736 frames of 130816 free, 4 KiB each; low 271.5 MiB, 69499 frames)"
+            ),
+            (84736, 130816, 69499),
+        ),
+        (
+            (
+                "  frames  4.0 KiB of 1.0 GiB used "
+                "(262143 frames of 262144 free, 4 KiB each; low 1020.0 KiB, 255 frames)"
+            ),
+            (262143, 262144, 255),
+        ),
+        (
+            (
+                "  frames  0 B of 1.0 GiB used "
+                "(262144 frames of 262144 free, 4 KiB each; low 0 B, 0 frames)"
+            ),
+            (262144, 262144, 0),
+        ),
+    ],
+)
+def test_mem_frames_parses_counts(line, want):
+    body = f"mem: frames, heap and kernel stacks\n{line}\n  heap    1.0 MiB of 2.0 MiB used\n"
+    m = FakeMachine(f"lumen> mem\n{body}lumen> ")
+    free, owned, low, raw = mem_frames(m)
+    assert (free, owned, low) == want
+    assert raw == body
+    assert m.sent == ["mem"]
+
+
+def test_mem_frames_rejects_missing_frames_line():
+    m = FakeMachine("lumen> mem\nmem: frames, heap and kernel stacks\nlumen> ")
+    with pytest.raises(AssertionError, match="no frames line in `mem`"):
+        mem_frames(m)
+
+
+def test_parse_kv_lines_accepts_values_and_drops_step_starts():
+    lines = [
+        "step=one start",
+        "a=1",
+        "step=two start",
+        "b=x=y",
+    ]
+    assert parse_kv_lines(lines, ["a", "b"]) == {"a": "1", "b": "x=y"}
+
+
+@pytest.mark.parametrize(
+    ("lines", "expected", "match"),
+    [
+        (["a=1"], ["a", "b"], "unexpected keys"),  # missing
+        (["a=1", "b=2", "c=3"], ["a", "b"], "unexpected keys"),  # extra
+        (["a=1", "a=2"], ["a", "b"], "duplicate key 'a'"),  # duplicate
+        (["b=2", "a=1"], ["a", "b"], "unexpected keys"),  # out of order
+        (["not-kv"], ["a"], "expected key=value line"),  # malformed
+        (["step=bad", "a=1"], ["a"], "unexpected keys"),  # non-start step line stays
+        (["step=a start extra", "a=1"], ["a"], "unexpected keys"),  # extra token not dropped
+    ],
+)
+def test_parse_kv_lines_rejects_bad_inputs(lines, expected, match):
+    with pytest.raises(AssertionError, match=match):
+        parse_kv_lines(lines, expected)

@@ -8,7 +8,9 @@ import hashlib
 import os
 import re
 import sqlite3
+import struct
 import sys
+from pathlib import Path
 
 import pytest
 from lumen_harness import BUILD_DIR, netfix
@@ -32,7 +34,7 @@ from lumen_harness.rootfs import (
     run_busybox,
     warm_up,
 )
-from lumen_harness.shell import PROMPT, run
+from lumen_harness.shell import PROMPT, blk_dirty, mem_frames, parse_kv_lines, run
 
 BOOT_TIMEOUT = 60
 MINIROOTFS = BUILD_DIR / "deps" / "alpine-minirootfs"
@@ -435,6 +437,18 @@ def _require_dev_rootfs() -> None:
         pytest.skip("no build/alpine-dev.ext4 (run `make rootfs-dev`)")
 
 
+def _assert_frame_floor(m: Machine, floor_mib: int = 64) -> int:
+    """Assert `mem`'s free-frame low-water mark since boot stayed at or above
+    `floor_mib` MiB (`min <= free <= owned`), and return the low-water mark."""
+    free_frames, owned_frames, min_free_frames, mem_out = mem_frames(m)
+    assert min_free_frames <= free_frames <= owned_frames, mem_out
+    assert min_free_frames * 4096 >= floor_mib * 1024 * 1024, (
+        f"free-frame low-water mark since boot fell below {floor_mib} MiB: "
+        f"{min_free_frames} frames ({min_free_frames * 4096 / (1024 * 1024):.1f} MiB)\n{mem_out}"
+    )
+    return min_free_frames
+
+
 def test_gcc_gpp_compile_cpp_and_shared_lib(boot, tmp_path):
     """D2: unmodified Alpine gcc/g++ and GNU make on the developer image at 512 MiB.
 
@@ -447,8 +461,8 @@ def test_gcc_gpp_compile_cpp_and_shared_lib(boot, tmp_path):
     make 4.4's FIFO jobserver (`--jobserver-auth=fifo:`, empty stderr), so the
     build finishes only if both run concurrently. Afterwards `mem` confirms the
     free-frame minimum since initialization stayed at or above 64 MiB through
-    the build (and below the post-build free count), and the synced ext4 image
-    passes `e2fsck -fn` with the build outputs present.
+    the build (and at or below the post-build free count), and the synced ext4
+    image passes `e2fsck -fn` with the build outputs present.
     """
     _require_dev_rootfs()
     disk = copy_dev_rootfs(tmp_path)
@@ -607,20 +621,7 @@ printf 'j2=ok\n'
     assert j2_done.output.splitlines() == ["j2=ok"], j2_done.raw
     assert CRASH_BEGIN not in m.output
 
-    mem_out = run(m, "mem")
-    low_match = re.search(
-        r"^  frames  [\d.]+ (?:[KMG]i)?B of [\d.]+ (?:[KMG]i)?B used "
-        r"\((\d+) frames of (\d+) free, 4 KiB each; low [\d.]+ (?:[KMG]i)?B, (\d+) frames\)$",
-        mem_out,
-        re.MULTILINE,
-    )
-    assert low_match, mem_out
-    free_frames, owned_frames, min_free_frames = (int(g) for g in low_match.groups())
-    assert min_free_frames < free_frames <= owned_frames, mem_out
-    assert min_free_frames * 4096 >= 64 * 1024 * 1024, (
-        f"free-frame low-water mark fell below 64 MiB: {min_free_frames} frames "
-        f"({min_free_frames * 4096 / (1024 * 1024):.1f} MiB)\n{mem_out}"
-    )
+    _assert_frame_floor(m)
 
     assert run(m, "sync", 60) == "sync: ok\n"
     m.send_line("exit")
@@ -1257,3 +1258,667 @@ printf 'tls-reject-rc=%s\n' "$rc"
     dumped_payload = tmp_path / "dumped-payload.bin"
     debugfs(disk, f'dump /d1-net/payload.bin "{dumped_payload}"')
     assert dumped_payload.read_bytes() == payload
+
+
+# Shared shell preamble for D2/D3 guest scripts. `run_step` fails on non-zero
+# exit or any stderr; `run_step_logged` merges stderr because build tools
+# (`setuptools`, `gcc`) emit status/warnings on stderr during a normal build
+# (failing on non-zero exit or any `error:` line in the log). Both print
+# `step=<name> start` first so a hang identifies the running step.
+_SH_PREAMBLE = r"""set -eu
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin
+export HOME=/root
+run_step() {
+    _step_name=$1
+    shift
+    printf 'step=%s start\n' "$_step_name"
+    "$@" > "/tmp/${_step_name}.out" 2> "/tmp/${_step_name}.err" || {
+        _step_rc=$?
+        printf 'step=%s rc=%s\n' "$_step_name" "$_step_rc"
+        cat "/tmp/${_step_name}.out" "/tmp/${_step_name}.err"
+        exit "$_step_rc"
+    }
+    if [ -s "/tmp/${_step_name}.err" ]; then
+        printf 'step=%s-stderr\n' "$_step_name"
+        cat "/tmp/${_step_name}.err"
+        exit 99
+    fi
+    cat "/tmp/${_step_name}.out"
+}
+run_step_logged() {
+    _step_name=$1
+    shift
+    printf 'step=%s start\n' "$_step_name"
+    "$@" > "/tmp/${_step_name}.log" 2>&1 || {
+        _step_rc=$?
+        printf 'step=%s rc=%s\n' "$_step_name" "$_step_rc"
+        cat "/tmp/${_step_name}.log"
+        exit "$_step_rc"
+    }
+    if grep -qE '(^|[[:space:]])error:' "/tmp/${_step_name}.log"; then
+        printf 'step=%s-error\n' "$_step_name"
+        cat "/tmp/${_step_name}.log"
+        exit 98
+    fi
+}
+"""
+
+_D2_ASYNCIO_PY = """\
+import asyncio
+import hashlib
+import os
+import platform
+import selectors
+import threading
+
+
+def make_line_handler(expected_peer: str):
+    counts = [0, 0]
+
+    async def handle(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        counts[0] += 1
+        sock = writer.get_extra_info("socket")
+        assert sock is not None, sock
+        fd = sock.fileno()
+        # Close-on-exec comes from accept4(SOCK_CLOEXEC); asyncio sets non-blocking
+        # via setblocking(False).
+        assert not os.get_blocking(fd) and not os.get_inheritable(fd), fd
+        peer = writer.get_extra_info("peername")
+        assert peer is not None and peer[0] == expected_peer, peer
+        try:
+            while data := await reader.readline():
+                counts[1] += 1
+                writer.write(data)
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    return handle, counts
+
+
+async def line_client(host: str, port: int, idx: int) -> bytes:
+    reader, writer = await asyncio.open_connection(host, port)
+    chunks = []
+    try:
+        for n in range(3):
+            msg = f"ping-{idx}-{n}\\n".encode()
+            writer.write(msg)
+            await writer.drain()
+            got = await reader.readline()
+            assert got == msg, (got, msg)
+            chunks.append(got)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+    return b"".join(chunks)
+
+
+async def main() -> None:
+    print(f"python-version={platform.python_version()}")
+    loop = asyncio.get_running_loop()
+    assert isinstance(loop._selector, selectors.EpollSelector), type(loop._selector)
+    assert loop._selector.fileno() >= 0, loop._selector.fileno()
+    print(f"asyncio-selector={type(loop._selector).__name__}")
+
+    v4_handler, v4_counts = make_line_handler("127.0.0.1")
+    server = await asyncio.start_server(v4_handler, "127.0.0.1", 0)
+    port = server.sockets[0].getsockname()[1]
+    async with server:
+        v4_results = await asyncio.gather(*(line_client("127.0.0.1", port, i) for i in range(4)))
+    v4_digest = hashlib.sha256(b"".join(v4_results)).hexdigest()
+    print(f"asyncio-v4-echo={v4_counts[0]},{v4_counts[1]},{v4_digest}")
+
+    # 1,048,576 bytes (1 MiB) in 16 distinct 64 KiB chunks exceeds the 64 KiB
+    # send + 64 KiB receive allocated buffers (128 KiB reported SO_RCVBUF),
+    # forcing the client's drain() through EPOLLOUT backpressure.
+    base_chunk = bytes(range(256)) * 256
+    bulk_chunks = [i.to_bytes(4, "big") + base_chunk[4:] for i in range(16)]
+    bulk_server_bytes = 0
+    max_write_buf = 0
+
+    async def handle_stream(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        nonlocal bulk_server_bytes
+        try:
+            while chunk := await reader.read(16384):
+                bulk_server_bytes += len(chunk)
+                writer.write(chunk)
+                await writer.drain()
+            assert writer.can_write_eof()
+            writer.write_eof()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    bulk_server = await asyncio.start_server(handle_stream, "127.0.0.1", 0)
+    bulk_port = bulk_server.sockets[0].getsockname()[1]
+    async with bulk_server:
+        reader, writer = await asyncio.open_connection("127.0.0.1", bulk_port)
+
+        async def send_all() -> None:
+            nonlocal max_write_buf
+            for chunk in bulk_chunks:
+                writer.write(chunk)
+                buf_size = writer.transport.get_write_buffer_size()
+                if buf_size > max_write_buf:
+                    max_write_buf = buf_size
+                await writer.drain()
+            writer.write_eof()
+
+        async def recv_all() -> tuple[int, str]:
+            digest = hashlib.sha256()
+            total = 0
+            while chunk := await reader.read(16384):
+                total += len(chunk)
+                digest.update(chunk)
+            return total, digest.hexdigest()
+
+        _, (received_bytes, received_sha256) = await asyncio.gather(send_all(), recv_all())
+        writer.close()
+        await writer.wait_closed()
+    print(f"asyncio-v4-bulk={received_bytes},{bulk_server_bytes},{received_sha256}")
+    print(f"asyncio-v4-bulk-max-write-buf={max_write_buf}")
+
+    main_tid = threading.get_ident()
+    fut: asyncio.Future[int] = loop.create_future()
+    started = threading.Event()
+
+    def worker() -> None:
+        started.wait()
+        loop.call_soon_threadsafe(fut.set_result, threading.get_ident())
+
+    thread = threading.Thread(target=worker)
+    thread.start()
+    loop.call_soon(started.set)
+    worker_tid = await fut
+    thread.join()
+    assert worker_tid != main_tid, (worker_tid, main_tid)
+    print("asyncio-threadsafe=ok")
+
+    v6_handler, v6_counts = make_line_handler("::1")
+    v6_server = await asyncio.start_server(v6_handler, "::1", 0)
+    v6_port = v6_server.sockets[0].getsockname()[1]
+    async with v6_server:
+        v6_got = await line_client("::1", v6_port, 9)
+    v6_digest = hashlib.sha256(v6_got).hexdigest()
+    print(f"asyncio-v6-echo={v6_counts[0]},{v6_counts[1]},{v6_digest}")
+
+
+asyncio.run(main())
+"""
+
+_D2_SQLITE_PY = """\
+import os
+import sqlite3
+
+db_path = "/d2-py/app.db"
+con = sqlite3.connect(db_path)
+try:
+    mode = con.execute("PRAGMA journal_mode=WAL;").fetchone()[0]
+    con.execute(
+        "CREATE TABLE items (id INTEGER PRIMARY KEY, name TEXT NOT NULL, val INTEGER NOT NULL)"
+    )
+    con.executemany(
+        "INSERT INTO items (id, name, val) VALUES (?, ?, ?)",
+        [(i, f"item-{i}", i * 3) for i in range(1, 1001)],
+    )
+    con.commit()
+
+    con.execute("INSERT INTO items (id, name, val) VALUES (?, ?, ?)", (9999, "rolled-back", 1))
+    con.rollback()
+    rolled_back_rows = con.execute("SELECT COUNT(*) FROM items WHERE id = 9999").fetchone()[0]
+
+    con.execute("UPDATE items SET val = val + 10 WHERE id <= 10")
+    con.execute("DELETE FROM items WHERE id > 950")
+    con.commit()
+
+    count, total = con.execute("SELECT COUNT(*), SUM(val) FROM items").fetchone()
+    ckpt = con.execute("PRAGMA wal_checkpoint(TRUNCATE);").fetchone()
+    integrity = con.execute("PRAGMA integrity_check;").fetchone()[0]
+
+    print(f"sqlite-version={sqlite3.sqlite_version}")
+    print(f"sqlite-wal={mode}")
+    print(f"sqlite-rolled-back={rolled_back_rows}")
+    print(f"sqlite-count={count}")
+    print(f"sqlite-sum={total}")
+    print(f"sqlite-ckpt={','.join(str(x) for x in ckpt)}")
+    print(f"sqlite-integrity={integrity}")
+finally:
+    con.close()
+
+wal_path = db_path + "-wal"
+assert not os.path.exists(wal_path) or os.path.getsize(wal_path) == 0, wal_path
+"""
+
+_D2_PRECONDITION_PY = """\
+import importlib.util
+import sys
+
+spec = importlib.util.find_spec("lumen_cext")
+print(f"found={spec.origin if spec else None}")
+sys.exit(0 if spec is None else 10)
+"""
+
+_D2_MEMINFO_PY = """\
+import os
+import stat
+import sys
+
+prefix = sys.argv[1]
+mem = {}
+with open("/proc/meminfo", encoding="utf-8") as f:
+    for line in f:
+        k, rest = line.split(":", 1)
+        mem[k] = int(rest.strip().split()[0])
+print(f"{prefix}-memfree-kb={mem['MemFree']}")
+print(f"{prefix}-memavail-kb={mem['MemAvailable']}")
+print(f"{prefix}-cached-kb={mem['Cached']}")
+
+if len(sys.argv) > 2:
+    build_dir = sys.argv[2]
+    skip = set(sys.argv[3:])
+    written_pages = 0
+    written_bytes = 0
+    for root, _, names in os.walk(build_dir):
+        for name in names:
+            if root == build_dir and name in skip:
+                continue
+            st = os.lstat(os.path.join(root, name))
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            written_bytes += st.st_size
+            written_pages += (st.st_size + 4095) // 4096
+    print(f"{prefix}-written-pages={written_pages}")
+    print(f"{prefix}-written-bytes={written_bytes}")
+"""
+
+_D2_CEXT_C = """\
+#define PY_SSIZE_T_CLEAN
+#include <Python.h>
+
+static PyObject *py_add(PyObject *self, PyObject *args) {
+    (void)self;
+    long a, b;
+    if (!PyArg_ParseTuple(args, "ll", &a, &b)) {
+        return NULL;
+    }
+    return PyLong_FromLong(a + b);
+}
+
+static PyObject *py_checksum(PyObject *self, PyObject *args) {
+    (void)self;
+    const char *buf = NULL;
+    Py_ssize_t len = 0;
+    if (!PyArg_ParseTuple(args, "y#", &buf, &len)) {
+        return NULL;
+    }
+    if (len == 0) {
+        PyErr_SetString(PyExc_ValueError, "empty input");
+        return NULL;
+    }
+    unsigned long acc = 0;
+    for (Py_ssize_t i = 0; i < len; ++i) {
+        acc = (acc * 131UL + (unsigned char)buf[i]) & 0xffffffffUL;
+    }
+    return PyLong_FromUnsignedLong(acc);
+}
+
+static PyMethodDef methods[] = {
+    {"add", py_add, METH_VARARGS, "add two integers"},
+    {"checksum", py_checksum, METH_VARARGS, "compute a rolling checksum of bytes"},
+    {NULL, NULL, 0, NULL},
+};
+
+static struct PyModuleDef mod = {
+    PyModuleDef_HEAD_INIT,
+    "lumen_cext",
+    "Lumen M9 D2 C extension",
+    -1,
+    methods,
+};
+
+PyMODINIT_FUNC PyInit_lumen_cext(void) {
+    return PyModule_Create(&mod);
+}
+"""
+
+_D2_SETUP_PY = """\
+from setuptools import Extension, setup
+
+setup(
+    name="lumen_cext",
+    version="0.1.0",
+    ext_modules=[Extension("lumen_cext", ["lumen_cext.c"])],
+)
+"""
+
+_D2_VERIFY_CEXT_PY = """\
+import hashlib
+import os
+import stat
+import lumen_cext
+
+add_pos = lumen_cext.add(20, 22)
+add_neg = lumen_cext.add(-17, 5)
+got = lumen_cext.checksum(b"Lumen-M9-D2")
+
+try:
+    lumen_cext.add("bad", 1)
+except TypeError:
+    pass
+else:
+    raise AssertionError("expected TypeError")
+
+try:
+    lumen_cext.checksum(b"")
+except ValueError as exc:
+    assert str(exc) == "empty input", str(exc)
+else:
+    raise AssertionError("expected ValueError")
+
+so_path = lumen_cext.__file__
+assert os.path.dirname(so_path) == "/d2-py/cext", so_path
+so_st = os.lstat(so_path)
+assert stat.S_ISREG(so_st.st_mode), so_st.st_mode
+so_file = os.path.basename(so_path)
+assert so_file.startswith("lumen_cext.") and so_file.endswith(".so"), so_file
+with open(so_path, "rb") as f:
+    so_sha256 = hashlib.sha256(f.read()).hexdigest()
+
+print(f"cext-add={add_pos},{add_neg}")
+print(f"cext-checksum={got}")
+print("cext-errors=ok")
+print(f"cext-so={so_file}")
+print(f"cext-so-size={so_st.st_size}")
+print(f"cext-so-sha256={so_sha256}")
+"""
+
+
+def _dump_regular(disk: Path, guest_path: str, dest: Path) -> bytes:
+    """Assert `guest_path` is a regular file on `disk`, dump it to `dest`, and
+    return its bytes."""
+    stat_out = debugfs(disk, f"stat {guest_path}")
+    assert "Type: regular" in stat_out, stat_out
+    debugfs(disk, f'dump {guest_path} "{dest}"')
+    return dest.read_bytes()
+
+
+def _stage_guest_files(
+    disk: Path, tmp_path: Path, dirs: tuple[str, ...], files: dict[str, str]
+) -> None:
+    """Create `dirs` and write each `guest_path -> content` file into `disk`
+    before QEMU opens it."""
+    stage_dir = tmp_path / "guest-stage"
+    stage_dir.mkdir(exist_ok=True)
+    for d in dirs:
+        debugfs(disk, f"mkdir {d}", write=True)
+    for idx, (guest_path, content) in enumerate(files.items()):
+        local = stage_dir / f"{idx}-{Path(guest_path).name}"
+        local.write_text(content, encoding="utf-8")
+        debugfs(disk, f'write "{local}" {guest_path}', write=True)
+
+
+def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_property):
+    """M9 D2 (#488): unmodified Alpine `python3` asyncio, `sqlite3` and C extension build.
+
+    Boots a per-test copy of the developer image with 512 MiB of guest RAM
+    prepared by `NetFixture` (`restrict=on`, no internet). Runs three workloads
+    with the pinned unmodified Alpine `python3` and `sqlite-libs`:
+    - `asyncio`: confirms `EpollSelector` (with an open epoll fd), runs an IPv4
+      loopback echo server with 4 concurrent clients (3 lines each = 12 lines,
+      verified by received-bytes SHA-256 and server counts; accepted sockets
+      close-on-exec from `accept4`, non-blocking set by `asyncio`
+      (`setblocking(False)`)), a 1,048,576-byte (1 MiB) concurrent stream echo
+      in 16 distinct 64 KiB chunks with `write_eof` (exceeding the 64 KiB send
+      + 64 KiB receive allocated buffers, 128 KiB reported `SO_RCVBUF`, so the
+      client's `drain()` hits `EAGAIN` and waits on `EPOLLOUT`, confirmed by
+      `get_write_buffer_size() > 0`) verified by SHA-256 and server byte count,
+      a cross-thread `loop.call_soon_threadsafe` wakeup verifying a distinct
+      worker thread ID, and an IPv6 (`::1`) loopback echo (3 lines verified by
+      SHA-256);
+    - `sqlite3`: WAL-mode database on ext4 with 1,000 inserted rows, a rolled-back
+      insert verified absent, committed update (`id <= 10`) and delete
+      (`id > 950`), exact count (`950`) and sum (`1,355,275`),
+      `PRAGMA wal_checkpoint(TRUNCATE)` (`0,0,0`), empty/removed `-wal` on
+      close, and `PRAGMA integrity_check` (`ok`);
+    - C extension: confirms `lumen_cext` is absent beforehand (`found=None`,
+      exit 10 if present, distinct exit/stderr if Python fails), builds it
+      offline with `python3 setup.py build_ext --inplace` (`setuptools` + `gcc`
+      against `<Python.h>`), and imports it in a fresh `python3` process
+      verifying `add`, rolling bytes `checksum`, C-API `TypeError`/`ValueError`
+      propagation, and SHA-256 of the built regular `.so`.
+
+    Measures and records (without asserting bounds on the measurements) A3's
+    C-extension build footprint (the kernel has no global dirty-page counter):
+    - `cext_dirty_pages_upper_bound` / `cext_build_output_bytes`: regular-file
+      pages (`ceil(st_size / 4096)`) written under `/d2-py/cext` (including
+      `build/` and any `__pycache__`, excluding the pre-staged `lumen_cext.c`
+      and `setup.py`). Under the image's assumptions (`/tmp` is `tmpfs`,
+      precompiled `.pyc` files come from `python3-pyc`/`py3-setuptools-pyc`,
+      and nothing else writes ext4 file data after the pre-build `sync`), this
+      upper-bounds the build's dirty ext4 regular-file pages;
+    - `cext_ext4_page_cache_pages_{before,after}` from `/proc/meminfo`
+      (`(MemAvailable - MemFree) // 4`; clean + dirty + mapped; a soft reclaim
+      target of 32 MiB — 8,192 pages in local runs — and 16,384-page hard
+      limit) and `cext_total_page_cache_pages_{before,after}` (`Cached // 4`);
+    - `cext_blk_dirty_blocks`: block-cache dirty 4 KiB blocks (`blk_dirty(m)`)
+      read after the whole C-extension script before the final `sync`.
+    Asserts the `mem` free-frame low-water mark since boot stays at or above
+    64 MiB (`min <= free <= owned`), zero unexpected kernel warnings, empty
+    `services.log`, `sync`, `e2fsck -fn`, byte-for-byte persistence of the
+    in-place x86-64 ELF `.so` matching both the guest SHA-256 and
+    `build/lib.*/<so_name>` via `debugfs`, and that the DB is checked on the
+    host by Python's `sqlite3` after a `debugfs` dump.
+    """
+    _require_dev_rootfs()
+
+    v4_echo_transcript = b"".join(
+        f"ping-{idx}-{n}\n".encode() for idx in range(4) for n in range(3)
+    )
+    v4_echo_sha256 = hashlib.sha256(v4_echo_transcript).hexdigest()
+    v6_echo_transcript = b"".join(f"ping-9-{n}\n".encode() for n in range(3))
+    v6_echo_sha256 = hashlib.sha256(v6_echo_transcript).hexdigest()
+    base_chunk = bytes(range(256)) * 256
+    bulk_chunks = [i.to_bytes(4, "big") + base_chunk[4:] for i in range(16)]
+    assert sum(len(c) for c in bulk_chunks) == 1_048_576
+    bulk_sha256 = hashlib.sha256(b"".join(bulk_chunks)).hexdigest()
+    expected_sum = sum(i * 3 for i in range(1, 951)) + 100
+    assert expected_sum == 1_355_275
+    expected_checksum = 0
+    for b in b"Lumen-M9-D2":
+        expected_checksum = (expected_checksum * 131 + b) & 0xFFFFFFFF
+
+    part1_sh = (
+        _SH_PREAMBLE
+        + "run_step python-asyncio python3 /d2-py/run_asyncio.py\n"
+        + "run_step python-sqlite python3 /d2-py/run_sqlite.py\n"
+    )
+    part2_sh = (
+        _SH_PREAMBLE
+        + "run_step cd-cext cd /d2-py/cext\n"
+        + "run_step cext-precondition "
+        + "env PYTHONPATH=/d2-py/cext python3 /d2-py/precondition_cext.py\n"
+        + "run_step cext-meminfo-before python3 /d2-py/meminfo.py cext-before\n"
+        + "run_step_logged cext-build python3 setup.py build_ext --inplace\n"
+        + "grep -q 'gcc' /tmp/cext-build.log || {\n"
+        + "    printf 'step=cext-build-missing-gcc\\n'\n"
+        + "    cat /tmp/cext-build.log\n"
+        + "    exit 24\n"
+        + "}\n"
+        + "grep -q 'lumen_cext\\.c' /tmp/cext-build.log || {\n"
+        + "    printf 'step=cext-build-missing-source\\n'\n"
+        + "    cat /tmp/cext-build.log\n"
+        + "    exit 25\n"
+        + "}\n"
+        + "run_step cext-meminfo-after "
+        + "python3 /d2-py/meminfo.py cext-after /d2-py/cext lumen_cext.c setup.py\n"
+        + "run_step cext-import-and-call "
+        + "env PYTHONPATH=/d2-py/cext python3 /d2-py/verify_cext.py\n"
+    )
+
+    with NetFixture(artifacts=artifacts) as net:
+        python3_version = net.versions["python3"].split("-", 1)[0]
+        sqlite_version = net.versions["sqlite-libs"].split("-", 1)[0]
+        disk = net.prepare_image(tmp_path, src=BUILD_DIR / "alpine-dev.ext4")
+        _stage_guest_files(
+            disk,
+            tmp_path,
+            ("/d2-py", "/d2-py/cext"),
+            {
+                "/d2-py/run_asyncio.py": _D2_ASYNCIO_PY,
+                "/d2-py/run_sqlite.py": _D2_SQLITE_PY,
+                "/d2-py/precondition_cext.py": _D2_PRECONDITION_PY,
+                "/d2-py/meminfo.py": _D2_MEMINFO_PY,
+                "/d2-py/verify_cext.py": _D2_VERIFY_CEXT_PY,
+                "/d2-py/cext/lumen_cext.c": _D2_CEXT_C,
+                "/d2-py/cext/setup.py": _D2_SETUP_PY,
+                "/d2-py-net-sql.sh": part1_sh,
+                "/d2-py-cext.sh": part2_sh,
+            },
+        )
+
+        m = boot(
+            "qemutest",
+            memory="512M",
+            devices=Devices(blk_image=disk, services=net.services, rng=True),
+        )
+        try:
+            m.expect(PROMPT, BOOT_TIMEOUT)
+            wait_restricted_dhcp_lease(m)
+
+            # Generous outer timeout for TCG on a busy host (no timing ceilings).
+            out1 = _ash_script_lines(m, "/d2-py-net-sql.sh", 600)
+            kv1 = parse_kv_lines(
+                out1,
+                [
+                    "python-version",
+                    "asyncio-selector",
+                    "asyncio-v4-echo",
+                    "asyncio-v4-bulk",
+                    "asyncio-v4-bulk-max-write-buf",
+                    "asyncio-threadsafe",
+                    "asyncio-v6-echo",
+                    "sqlite-version",
+                    "sqlite-wal",
+                    "sqlite-rolled-back",
+                    "sqlite-count",
+                    "sqlite-sum",
+                    "sqlite-ckpt",
+                    "sqlite-integrity",
+                ],
+            )
+            max_write_buf = int(kv1.pop("asyncio-v4-bulk-max-write-buf"))
+            assert max_write_buf > 0, (max_write_buf, out1)
+            record_property("asyncio_v4_bulk_max_write_buf", max_write_buf)
+            assert kv1 == {
+                "python-version": python3_version,
+                "asyncio-selector": "EpollSelector",
+                "asyncio-v4-echo": f"4,12,{v4_echo_sha256}",
+                "asyncio-v4-bulk": f"1048576,1048576,{bulk_sha256}",
+                "asyncio-threadsafe": "ok",
+                "asyncio-v6-echo": f"1,3,{v6_echo_sha256}",
+                "sqlite-version": sqlite_version,
+                "sqlite-wal": "wal",
+                "sqlite-rolled-back": "0",
+                "sqlite-count": "950",
+                "sqlite-sum": str(expected_sum),
+                "sqlite-ckpt": "0,0,0",
+                "sqlite-integrity": "ok",
+            }, kv1
+
+            # Sync before the C-extension script so no dirty ext4 pages remain
+            # from part 1 (see docstring for the upper-bound assumptions).
+            assert run(m, "sync", 60) == "sync: ok\n"
+
+            out2 = _ash_script_lines(m, "/d2-py-cext.sh", 600)
+            kv2 = parse_kv_lines(
+                out2,
+                [
+                    "found",
+                    "cext-before-memfree-kb",
+                    "cext-before-memavail-kb",
+                    "cext-before-cached-kb",
+                    "cext-after-memfree-kb",
+                    "cext-after-memavail-kb",
+                    "cext-after-cached-kb",
+                    "cext-after-written-pages",
+                    "cext-after-written-bytes",
+                    "cext-add",
+                    "cext-checksum",
+                    "cext-errors",
+                    "cext-so",
+                    "cext-so-size",
+                    "cext-so-sha256",
+                ],
+            )
+            assert kv2["found"] == "None", kv2
+            assert kv2["cext-add"] == "42,-12", kv2
+            assert kv2["cext-checksum"] == str(expected_checksum), kv2
+            assert kv2["cext-errors"] == "ok", kv2
+            so_name = kv2["cext-so"]
+            assert re.fullmatch(r"lumen_cext\.[^/]+\.so", so_name), kv2
+            so_size = int(kv2["cext-so-size"])
+            assert so_size > 0, kv2
+            so_sha256 = kv2["cext-so-sha256"]
+            assert re.fullmatch(r"[0-9a-f]{64}", so_sha256), kv2
+
+            # A3 open measurements (recorded, not asserted against bounds; see docstring).
+            ext4_before_kb = int(kv2["cext-before-memavail-kb"]) - int(
+                kv2["cext-before-memfree-kb"]
+            )
+            ext4_after_kb = int(kv2["cext-after-memavail-kb"]) - int(kv2["cext-after-memfree-kb"])
+            cached_before_kb = int(kv2["cext-before-cached-kb"])
+            cached_after_kb = int(kv2["cext-after-cached-kb"])
+            for kb in (ext4_before_kb, ext4_after_kb, cached_before_kb, cached_after_kb):
+                assert kb >= 0 and kb % 4 == 0, kv2
+
+            record_property("cext_dirty_pages_upper_bound", int(kv2["cext-after-written-pages"]))
+            record_property("cext_build_output_bytes", int(kv2["cext-after-written-bytes"]))
+            record_property("cext_ext4_page_cache_pages_before", ext4_before_kb // 4)
+            record_property("cext_ext4_page_cache_pages_after", ext4_after_kb // 4)
+            record_property("cext_total_page_cache_pages_before", cached_before_kb // 4)
+            record_property("cext_total_page_cache_pages_after", cached_after_kb // 4)
+            record_property("cext_blk_dirty_blocks", blk_dirty(m))
+            record_property("min_free_frames", _assert_frame_floor(m))
+
+            assert CRASH_BEGIN not in m.output
+            assert unexpected_warnings(m.output) == [], m.output
+
+            assert run(m, "sync", 60) == "sync: ok\n"
+            m.send_line("exit")
+            assert m.wait_exit(10) == EXIT_SUCCESS
+        finally:
+            m.close()
+
+        # The workload runs strictly offline: no fixture service is contacted.
+        assert net.services_log.read_text() == "", net.services_log.read_text()
+
+    e2fsck_check(disk)
+    assert so_name in debugfs_names(disk, "/d2-py/cext")
+    so_bytes = _dump_regular(disk, f"/d2-py/cext/{so_name}", tmp_path / so_name)
+    assert len(so_bytes) == so_size, (len(so_bytes), so_size)
+    assert hashlib.sha256(so_bytes).hexdigest() == so_sha256
+    assert so_bytes[:6] == b"\x7fELF\x02\x01", so_bytes[:16]
+    assert struct.unpack_from("<HH", so_bytes, 16) == (3, 62), so_bytes[:20]
+    lib_dirs = [n for n in debugfs_names(disk, "/d2-py/cext/build") if n.startswith("lib.")]
+    assert len(lib_dirs) == 1, lib_dirs
+    built_so_bytes = _dump_regular(
+        disk, f"/d2-py/cext/build/{lib_dirs[0]}/{so_name}", tmp_path / f"built-{so_name}"
+    )
+    assert built_so_bytes == so_bytes
+
+    dumped_db = tmp_path / "app.db"
+    _dump_regular(disk, "/d2-py/app.db", dumped_db)
+    with sqlite3.connect(dumped_db) as conn:
+        assert conn.execute("PRAGMA integrity_check;").fetchall() == [("ok",)]
+        assert conn.execute("SELECT COUNT(*), SUM(val) FROM items;").fetchall() == [
+            (950, expected_sum)
+        ]
+        assert conn.execute(
+            "SELECT id, name, val FROM items WHERE id IN (1, 10, 11, 950) ORDER BY id;"
+        ).fetchall() == [
+            (1, "item-1", 13),
+            (10, "item-10", 40),
+            (11, "item-11", 33),
+            (950, "item-950", 2850),
+        ]
