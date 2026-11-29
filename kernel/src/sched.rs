@@ -1864,28 +1864,57 @@ fn move_ready(from: usize, source: &mut Cpu, to: usize, dest: &mut Cpu, at: usiz
     dest.push_ready(to, thread);
 }
 
+/// RAII guard tracking an in-flight automatic `balance()` pass in ktest builds.
+///
+/// A counted pass must not be preemptible: `idle_loop` calls `balance()` with
+/// interrupts enabled, so if a timer tick or wakeup switched `idle` out while
+/// `AUTO_BALANCE_INFLIGHT` was raised, a ktest thread spinning in
+/// `ManualBalance::new` on the same CPU would livelock (the idle thread never
+/// runs while a non-idle thread is runnable). Holding `IrqOff` across the
+/// entire elevated count guarantees no context switch can occur while counted.
+#[cfg(feature = "ktest")]
+struct InflightGuard {
+    _irq: arch::irq::IrqOff,
+}
+
+#[cfg(feature = "ktest")]
+impl InflightGuard {
+    fn enter() -> Option<Self> {
+        // Mask interrupts before raising the count so this CPU cannot be
+        // preempted while counted in-flight.
+        let _irq = arch::irq::push_off();
+        // Dekker handshake (paired with `ManualBalance::new`):
+        // `SeqCst` `fetch_add` publishes this pass before the `SeqCst` load of
+        // `AUTO_BALANCE`, while `ManualBalance::new` does a `SeqCst` swap to
+        // `false` before its `SeqCst` load of `AUTO_BALANCE_INFLIGHT`. Both
+        // sides require `SeqCst` to forbid store-load reordering across the
+        // two atomics (otherwise this CPU could read `true` while `new` reads `0`).
+        AUTO_BALANCE_INFLIGHT.fetch_add(1, Ordering::SeqCst);
+        let guard = Self { _irq };
+        if !AUTO_BALANCE.load(Ordering::SeqCst) {
+            return None;
+        }
+        Some(guard)
+    }
+}
+
+#[cfg(feature = "ktest")]
+impl Drop for InflightGuard {
+    fn drop(&mut self) {
+        // Runs before field `_irq` drops, keeping interrupts off until the
+        // in-flight count is decremented.
+        AUTO_BALANCE_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One balancing pass: the busiest online queue donates its last eligible
 /// saved thread, only when it has at least two more runnable threads.
 fn balance(cpu: usize) -> bool {
     #[cfg(feature = "ktest")]
-    {
-        AUTO_BALANCE_INFLIGHT.fetch_add(1, Ordering::SeqCst);
-        struct Guard;
-        impl Drop for Guard {
-            fn drop(&mut self) {
-                AUTO_BALANCE_INFLIGHT.fetch_sub(1, Ordering::SeqCst);
-            }
-        }
-        let _guard = Guard;
-        if !AUTO_BALANCE.load(Ordering::SeqCst) {
-            return false;
-        }
-        balance_pass(cpu)
-    }
-    #[cfg(not(feature = "ktest"))]
-    {
-        balance_pass(cpu)
-    }
+    let Some(_guard) = InflightGuard::enter() else {
+        return false;
+    };
+    balance_pass(cpu)
 }
 
 fn balance_pass(cpu: usize) -> bool {
@@ -2896,12 +2925,14 @@ pub(crate) fn join_bounded(h: JoinHandle) -> crate::ktest::TestResult {
     Ok(())
 }
 
-/// Visit `(seq, args)` for each switch event this CPU's ring holds from
-/// `start` up to `ring.written()`. Fails if the ring wrapped past `start`
-/// before or during the scan, so an overwritten switch never passes or fails
-/// silently.
+/// Visit `(seq, Switch)` for each switch event this CPU's ring holds from
+/// `start` up to `ring.written()`. Fails with an error if the ring wrapped
+/// past `start` before or during the scan, if any sequence number in
+/// `start..head` is unreadable (`Overwritten`, `NotRecorded`, `BeingWritten`,
+/// or `NotClaimed`, e.g. from a dropped or mid-write event), or if a
+/// `Kind::Switch` event fails `Switch::decode`.
 #[cfg(feature = "ktest")]
-fn for_each_switch_since(start: u64, mut f: impl FnMut(u64, [u64; 4])) -> Result<(), &'static str> {
+fn for_each_switch_since(start: u64, mut f: impl FnMut(u64, Switch)) -> Result<(), &'static str> {
     let ring = crate::trace::ring();
     let head = ring.written();
     let cap = ring.capacity() as u64;
@@ -2910,29 +2941,41 @@ fn for_each_switch_since(start: u64, mut f: impl FnMut(u64, [u64; 4])) -> Result
         return Err("trace ring wrapped during test");
     }
     for seq in start..head {
-        match ring.try_read(seq) {
-            Ok(e) if e.kind == trace::Kind::Switch as u16 => f(seq, e.args),
-            Ok(_) => {}
-            Err(lumen_trace::Missing::Overwritten) => {
+        let e = match ring.try_read(seq) {
+            Ok(e) => e,
+            Err(why) => {
                 crate::ktest::diag(format_args!(
-                    "trace ring wrapped while reading seq={seq} (start={start}, head={head}, now={})",
-                    ring.written()
+                    "trace ring event seq={seq} unreadable ({why:?}; start={start}, head={head}, now={}, dropped={})",
+                    ring.written(),
+                    ring.dropped(),
                 ));
-                return Err("trace ring wrapped while reading switches");
+                return Err(match why {
+                    lumen_trace::Missing::Overwritten => "trace ring wrapped while reading switches",
+                    lumen_trace::Missing::BeingWritten => "trace ring event still being written",
+                    lumen_trace::Missing::NotRecorded => "trace ring event was dropped or not recorded",
+                    lumen_trace::Missing::NotClaimed => "trace ring event not claimed",
+                });
             }
-            Err(_) => {}
+        };
+        if e.kind == trace::Kind::Switch as u16 {
+            let Some(sw) = Switch::decode(&e) else {
+                crate::ktest::diag(format_args!("corrupt switch trace event seq={seq}: args={:?}", e.args));
+                return Err("undecodable switch event in trace ring");
+            };
+            f(seq, sw);
         }
     }
     Ok(())
 }
 
 /// Whether this CPU's ring holds a switch event from `start` on matching
-/// `pred`, or an error if the ring wrapped.
+/// `pred`, or an error if [`for_each_switch_since`] fails (wrap, missing/dropped
+/// event, or undecodable switch).
 #[cfg(feature = "ktest")]
-fn any_switch_since(start: u64, mut pred: impl FnMut([u64; 4]) -> bool) -> Result<bool, &'static str> {
+fn any_switch_since(start: u64, mut pred: impl FnMut(Switch) -> bool) -> Result<bool, &'static str> {
     let mut found = false;
-    for_each_switch_since(start, |_, a| {
-        if pred(a) {
+    for_each_switch_since(start, |_, sw| {
+        if pred(sw) {
             found = true;
         }
     })?;
@@ -2940,10 +2983,11 @@ fn any_switch_since(start: u64, mut pred: impl FnMut([u64; 4]) -> bool) -> Resul
 }
 
 /// Whether the current CPU's ring has, from `start` on, a switch away from
-/// thread `id` in state `state`, or an error if the ring wrapped.
+/// thread `id` in state `state`, or an error if [`for_each_switch_since`] fails.
 #[cfg(feature = "ktest")]
 fn switched_away(start: u64, id: u64, state: State) -> Result<bool, &'static str> {
-    any_switch_since(start, |a| a[0] == id && a[2] == state as u64)
+    let want: ThreadState = state.into();
+    any_switch_since(start, |sw| sw.from == id && sw.state == want)
 }
 
 /// The last CPU whose scheduler runs (an AP, in the ktests' 4-CPU boot).
@@ -3273,6 +3317,9 @@ crate::ktest!(
         let (w1, t1) = (ring.written(), time::now_ns());
         time::sleep(NS);
         let spun = time::now_ns() - t1 >= NS;
+        // Read before restoring interrupts (a tick could switch immediately
+        // after `restore`), and apply `?` after `restore` so a trace error
+        // never returns with interrupts disabled.
         let saw_switch = switched(w1);
         arch::irq::restore(were_on);
         kassert!(spun && !saw_switch?);
@@ -3418,22 +3465,25 @@ crate::ktest!(
         let mut to_traced = None;
         let mut dead_from_traced = None;
         let mut back_to_me = None;
-        for_each_switch_since(start, |seq, a| {
-            if a[0] == me && a[1] != me && a[1] != 0 {
+        for_each_switch_since(start, |seq, sw| {
+            // Thread IDs start at 1 (0 is never a thread), a switch always
+            // moves between two distinct threads, and `schedule` always moves
+            // the outgoing thread out of `Running` before tracing the switch.
+            if sw.from == 0 || sw.to == 0 || sw.from == sw.to || sw.state == ThreadState::Running {
+                return;
+            }
+            if sw.from == me {
                 left_me.get_or_insert(seq);
             }
-            if a[1] == id && a[0] != id && a[0] != 0 && a[2] != State::Running as u64 {
+            if sw.to == id {
                 to_traced.get_or_insert(seq);
             }
-            if a[0] == id && a[1] != id && a[1] != 0 && a[2] == State::Dead as u64 {
+            if sw.from == id && sw.state == ThreadState::Dead {
                 dead_from_traced.get_or_insert(seq);
             }
-            if let Some(dead) = dead_from_traced
-                && seq >= dead
-                && a[1] == me
-                && a[0] != me
-                && a[0] != 0
-            {
+            // `for_each_switch_since` visits events in increasing `seq` order,
+            // so once `dead_from_traced` is set, this event has `seq >= dead`.
+            if dead_from_traced.is_some() && sw.to == me {
                 back_to_me.get_or_insert(seq);
             }
         })?;
@@ -3506,7 +3556,7 @@ crate::ktest!(
             let (ia, ib) = (a.thread().id(), b.thread().id());
             join_bounded(a)?;
             join_bounded(b)?;
-            if any_switch_since(start, |s| s == [ia, ib, State::Dead as u64, 0])? {
+            if any_switch_since(start, |sw| sw == Switch { from: ia, to: ib, state: ThreadState::Dead })? {
                 seen = true;
                 break;
             }
@@ -4990,12 +5040,28 @@ struct ManualBalance;
 
 #[cfg(feature = "ktest")]
 impl ManualBalance {
-    fn new() -> Self {
+    fn new() -> Result<Self, &'static str> {
+        // Dekker handshake (paired with `InflightGuard::enter`):
+        // `SeqCst` swap publishes `AUTO_BALANCE = false` before the `SeqCst`
+        // load of `AUTO_BALANCE_INFLIGHT`. Both sides require `SeqCst` to
+        // forbid store-load reordering across the two atomics, so no CPU can
+        // observe `true` after this swap while we observe `0` here.
         assert!(AUTO_BALANCE.swap(false, Ordering::SeqCst));
-        while AUTO_BALANCE_INFLIGHT.load(Ordering::SeqCst) != 0 {
+        let guard = Self;
+        let deadline = time::now_ns() + TEST_DEADLINE_NS;
+        loop {
+            let inflight = AUTO_BALANCE_INFLIGHT.load(Ordering::SeqCst);
+            if inflight == 0 {
+                return Ok(guard);
+            }
+            if time::now_ns() >= deadline {
+                crate::ktest::diag(format_args!(
+                    "ManualBalance::new timed out waiting for automatic balance passes (inflight={inflight})"
+                ));
+                return Err("in-flight automatic balance pass did not finish");
+            }
             core::hint::spin_loop();
         }
-        Self
     }
 }
 
@@ -5009,7 +5075,7 @@ impl Drop for ManualBalance {
 crate::ktest!(
     fn nice_scales_slices() {
         use crate::kassert_eq;
-        let _manual = ManualBalance::new();
+        let _manual = ManualBalance::new()?;
         let observed = Arc::new(SpinLock::new(Vec::with_capacity(40)));
         let out = observed.clone();
         let cpu = last_cpu()?;
@@ -5060,92 +5126,184 @@ crate::ktest!(
 crate::ktest!(
     fn threads_migrate_to_idle_cpus() {
         use crate::{kassert, kassert_eq};
-        /// Releases workers on every exit path, including an early spawn error,
-        /// so workers never need a wall-clock timeout that a host stall could trip.
+        /// Releases workers on every exit path, including an early spawn error
+        /// or inconclusive retry, so workers never need a wall-clock timeout
+        /// that a host stall could trip.
         struct StopOnDrop(Arc<AtomicBool>);
+        impl StopOnDrop {
+            fn new() -> Self {
+                Self(Arc::new(AtomicBool::new(false)))
+            }
+            fn flag(&self) -> Arc<AtomicBool> {
+                self.0.clone()
+            }
+        }
         impl Drop for StopOnDrop {
             fn drop(&mut self) {
                 self.0.store(true, Ordering::Release);
             }
         }
-        let _manual = ManualBalance::new();
+        const MAX_TRIALS: usize = 5;
+        let _manual = ManualBalance::new()?;
         let here = arch::cpu_index();
+        let me_id = current().ok_or("no current thread")?.id();
         let cpus = running_cpus();
         kassert!(cpus.len() > 1);
-        let results = Arc::new([const { AtomicUsize::new(usize::MAX) }; MAX_CPUS]);
-        let mut handles = Vec::with_capacity(cpus.len());
-        let mut passes = 0;
-        let stop = Arc::new(AtomicBool::new(false));
-        let release = StopOnDrop(stop.clone());
-        let mut balanced = true;
-        let target_started;
-        let refused;
-        {
-            // Drain any background kernel threads (e.g. `net`, `timers`) already
-            // queued on this CPU and confirm other CPUs are idle before keeping
-            // interrupts off: an extra ready thread here would raise `source`'s
-            // runnable count and legitimately allow a steal on the final check.
-            let settle_end = time::now_ns() + TEST_DEADLINE_NS;
-            let _irq = loop {
-                let irq = arch::irq::push_off();
-                let quiet = CPUS[here].lock().ready.is_empty()
-                    && cpus.iter().filter(|&&c| c != here).all(|&c| CPUS[c].lock().runnable() == 0);
-                if quiet {
-                    break irq;
-                }
-                drop(irq);
-                if time::now_ns() >= settle_end {
-                    return Err("other runnable threads did not settle before balance passes");
-                }
-                yield_now();
-            };
-            // Keep every new thread queued on this CPU until the explicit
-            // passes. A remote CPU may execute a stolen thread immediately.
-            for i in 0..cpus.len() {
-                let out = results.clone();
-                let stop = stop.clone();
-                handles.push(spawn_test_migratable("migrate", move || {
-                    out[i].store(arch::cpu_index(), Ordering::Release);
-                    while !stop.load(Ordering::Acquire) {
-                        core::hint::spin_loop();
+        let target = *cpus.iter().find(|&&cpu| cpu != here).unwrap();
+        let mut inconclusive = 0usize;
+        let mut last_foreign: Option<(usize, u64, ThreadName)> = None;
+        for _ in 0..MAX_TRIALS {
+            let results = Arc::new([const { AtomicUsize::new(usize::MAX) }; MAX_CPUS]);
+            let mut handles = Vec::with_capacity(cpus.len());
+            let mut passes = 0;
+            let stop = StopOnDrop::new();
+            let mut balanced = true;
+            let target_started;
+            let mut refused = false;
+            let mut foreign;
+            let mut counts_at_check = [0usize; MAX_CPUS];
+            {
+                // Wait for any background kernel threads (e.g. `net`, `timers`)
+                // already queued on `here` to block, and confirm every other
+                // CPU is idle (`runnable() == 0`), before keeping interrupts
+                // off:
+                // - an extra ready thread on `here` raises `source.runnable()`
+                //   and can legitimately allow a steal on `balance_pass(target)`;
+                // - other CPUs must be idle so each `balance_pass(cpu)` starts
+                //   with `dest.runnable() == 0` (guaranteeing one steal onto
+                //   each AP) and `target` has `runnable() == 1` (its single
+                //   stolen worker) at the final refusal check.
+                let settle_end = time::now_ns() + TEST_DEADLINE_NS;
+                let _irq = loop {
+                    let irq = arch::irq::push_off();
+                    let mut counts = [0usize; MAX_CPUS];
+                    let mut quiet = {
+                        let q = CPUS[here].lock();
+                        counts[here] = q.runnable();
+                        q.ready.is_empty()
+                    };
+                    for &c in cpus.iter().filter(|&&c| c != here) {
+                        let r = CPUS[c].lock().runnable();
+                        counts[c] = r;
+                        if r != 0 {
+                            quiet = false;
+                        }
                     }
-                })?);
-            }
-            for &cpu in cpus.iter().filter(|&&cpu| cpu != here) {
-                if balance_pass(cpu) {
-                    passes += 1;
-                } else {
-                    balanced = false;
+                    if quiet {
+                        break irq;
+                    }
+                    drop(irq);
+                    if time::now_ns() >= settle_end {
+                        let summary: Vec<_> = cpus.iter().map(|&c| (c, counts[c])).collect();
+                        crate::ktest::diag(format_args!(
+                            "threads_migrate_to_idle_cpus: settle timed out (here={here}, runnable={summary:?})"
+                        ));
+                        return Err("other runnable threads did not settle before balance passes");
+                    }
+                    yield_now();
+                };
+                // Keep every new thread queued on this CPU until the explicit
+                // passes. A remote CPU may execute a stolen thread immediately.
+                for i in 0..cpus.len() {
+                    let out = results.clone();
+                    let stop_flag = stop.flag();
+                    handles.push(spawn_test_migratable("migrate", move || {
+                        out[i].store(arch::cpu_index(), Ordering::Release);
+                        while !stop_flag.load(Ordering::Acquire) {
+                            core::hint::spin_loop();
+                        }
+                    })?);
+                }
+                for &cpu in cpus.iter().filter(|&&cpu| cpu != here) {
+                    if balance_pass(cpu) {
+                        passes += 1;
+                    } else {
+                        balanced = false;
+                    }
+                }
+                let target_ran = || results.iter().any(|v| v.load(Ordering::Acquire) == target);
+                let end = time::now_ns() + TEST_DEADLINE_NS;
+                while !target_ran() && time::now_ns() < end {
+                    core::hint::spin_loop();
+                }
+                target_started = target_ran();
+                // `push_off` masks only `here`; a remote `wake()` can still
+                // enqueue a foreign thread homed on `here` after the settle
+                // check. Inspect runnable threads before and after
+                // `balance_pass(target)`: if any runnable thread is not `me`
+                // or one of our workers, this trial is inconclusive and is
+                // undone and retried; only a steal with exactly the test's
+                // threads present fails.
+                let find_foreign = || -> Option<(usize, Arc<Thread>)> {
+                    for &c in &cpus {
+                        let q = CPUS[c].lock();
+                        if let Some(cur) = q.current.as_ref()
+                            && !q.is_idle_thread(cur)
+                            && cur.state() == State::Running
+                            && cur.id != me_id
+                            && !handles.iter().any(|h| h.thread.id == cur.id)
+                        {
+                            return Some((c, cur.clone()));
+                        }
+                        if let Some(t) =
+                            q.ready.iter().find(|t| t.id != me_id && !handles.iter().any(|h| h.thread.id == t.id))
+                        {
+                            return Some((c, t.clone()));
+                        }
+                    }
+                    None
+                };
+                foreign = find_foreign();
+                if foreign.is_none() {
+                    // Source: this runner plus one ready thread. Destination:
+                    // one running worker. A runnable difference of one must
+                    // not steal.
+                    refused = !balance_pass(target);
+                    foreign = find_foreign();
+                }
+                for &c in &cpus {
+                    counts_at_check[c] = CPUS[c].lock().runnable();
                 }
             }
-            let target = *cpus.iter().find(|&&cpu| cpu != here).unwrap();
-            let end = time::now_ns() + TEST_DEADLINE_NS;
-            while !results.iter().any(|v| v.load(Ordering::Acquire) == target) && time::now_ns() < end {
-                core::hint::spin_loop();
+            drop(stop);
+            for h in handles {
+                join_bounded(h)?;
             }
-            target_started = results.iter().any(|v| v.load(Ordering::Acquire) == target);
-            // Source: this runner plus one ready thread. Destination: one
-            // running worker. A runnable difference of one must not steal.
-            refused = !balance_pass(target);
+            if let Some((cpu, thread)) = foreign {
+                inconclusive += 1;
+                last_foreign = Some((cpu, thread.id, thread.name()));
+                continue;
+            }
+            if !target_started || !balanced || !refused {
+                let summary: Vec<_> = cpus.iter().map(|&c| (c, counts_at_check[c])).collect();
+                crate::ktest::diag(format_args!(
+                    "threads_migrate_to_idle_cpus: here={here} target={target} target_started={target_started} \
+                     balanced={balanced} refused={refused} passes={passes} runnable={summary:?}"
+                ));
+            }
+            kassert!(target_started);
+            kassert!(balanced && refused);
+            kassert_eq!(passes, cpus.len() - 1);
+            let mut seen: Vec<_> = results[..cpus.len()].iter().map(|v| v.load(Ordering::Acquire)).collect();
+            seen.sort_unstable();
+            kassert_eq!(seen, cpus);
+            crate::ktest::diag(format_args!("threads_migrate_to_idle_cpus: inconclusive trials: {inconclusive}"));
+            return Ok(());
         }
-        drop(release);
-        for h in handles {
-            join_bounded(h)?;
+        if let Some((cpu, id, name)) = last_foreign {
+            crate::ktest::diag(format_args!(
+                "threads_migrate_to_idle_cpus: {inconclusive} inconclusive trials; \
+                 last foreign runnable thread on cpu {cpu}: {name} (id {id})"
+            ));
         }
-        kassert!(target_started);
-        kassert!(balanced && refused);
-        kassert_eq!(passes, cpus.len() - 1);
-        let mut seen: Vec<_> = results[..cpus.len()].iter().map(|v| v.load(Ordering::Acquire)).collect();
-        seen.sort_unstable();
-        kassert_eq!(seen, cpus);
-        Ok(())
+        Err("foreign runnable thread interfered in every migration trial")
     }
 );
 
 crate::ktest!(
     fn balancing_skips_pinned_donor_and_moves_user_roots() {
         use crate::{kassert, kassert_eq};
-        let _manual = ManualBalance::new();
+        let _manual = ManualBalance::new()?;
         let here = arch::cpu_index();
         let cpus = running_cpus();
         let mut others = cpus.iter().copied().filter(|&cpu| cpu != here);
@@ -5207,7 +5365,7 @@ crate::ktest!(
 crate::ktest!(
     fn pinned_threads_never_migrate() {
         use crate::{kassert, kassert_eq};
-        let _manual = ManualBalance::new();
+        let _manual = ManualBalance::new()?;
         let here = arch::cpu_index();
         let there = last_cpu()?;
         kassert!(here != there);
@@ -5244,7 +5402,7 @@ crate::ktest!(
 crate::ktest!(
     fn affinity_wakes_and_kicks_follow_migration() {
         use crate::{kassert, kassert_eq};
-        let _manual = ManualBalance::new();
+        let _manual = ManualBalance::new()?;
         let here = arch::cpu_index();
         let there = last_cpu()?;
         let waiting = Arc::new(Waiting::default());
@@ -5361,7 +5519,7 @@ crate::ktest!(
         const CODE: u64 = 0x40_0000;
         const STACK: u64 = 0x50_0000;
         const DATA: u64 = 0x60_0000;
-        let _manual = ManualBalance::new();
+        let _manual = ManualBalance::new()?;
         let cpus = running_cpus();
         kassert!(cpus.len() > 1);
         let (code, data, gprs) = migration_program();
@@ -5437,7 +5595,7 @@ crate::ktest!(
     fn migration_keeps_deferred_state() {
         use crate::{kassert, kassert_eq};
         use arch::percpu::{DebugCode, DebugOrigin, DebugTrap};
-        let _manual = ManualBalance::new();
+        let _manual = ManualBalance::new()?;
         let cpus = running_cpus();
         let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
         let mm = space.clone();
@@ -5538,7 +5696,7 @@ crate::ktest!(
 #[cfg(feature = "ktest")]
 fn deadline_follows_affinity(on_queue: bool) -> crate::ktest::TestResult {
     use crate::{kassert, kassert_eq};
-    let _manual = ManualBalance::new();
+    let _manual = ManualBalance::new()?;
     let here = arch::cpu_index();
     let there = last_cpu()?;
     for _ in 0..5 {
@@ -5668,7 +5826,7 @@ crate::ktest!(
 crate::ktest!(
     fn migration_waits_for_complete_switch() {
         use crate::{kassert, kassert_eq};
-        let _manual = ManualBalance::new();
+        let _manual = ManualBalance::new()?;
         let source = last_cpu()?;
         let target = running_cpus()
             .into_iter()
