@@ -1425,7 +1425,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Machine.screenshot_via_serial`),
   `shell.py` (`run`: a serial command's output, the log's lines taken out
   and kept, a WARN or ERROR failing it unless allowed or host-timed;
-  `PROMPT`), `klog.py` (the kernel log line's format, as kernel/src/klog.rs
+  `PROMPT`; `heap_line`, `mem_frames`, `blk_dirty`, `settle_screen_shells`), `klog.py` (the kernel log line's format, as kernel/src/klog.rs
   prints it; `HOST_TIMED`, the warnings a loaded host can cause on its own,
   each tied to the kernel's text — incl. the 2 s TLB shootdown stall warning, #376 — and `unexpected_warnings`, a run's "no
   warning" check without them; `HOLDING`, `HELD_BACK`, `HELD_ALL`: a
@@ -1614,8 +1614,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   D2 `gcc`/`g++`/`make` #394, D3 `git`/`sqlite3` and `vim` over `ptyrun`
   #395 gates, M9's D1 `apk`/`curl` HTTPS gate #487 and D2 `python3`
   `asyncio`/`sqlite3`/setuptools C-extension gate #488, sharing
-  `_ash_script_lines`, and #355's allocation check on both images, no leaked
-  blocks), `test_conformance.py` (D4 musl
+  `_ash_script_lines`, `_RUN_STEP_SH`, `_parse_kv_lines` and `_dump_regular`,
+  and #355's allocation check on both images, no leaked blocks), `test_conformance.py` (D4 musl
   `libc-test` core against `tests/conformance/libc-test-xfail.txt`, #396),
   and `test_smp.py` (incl. MT stress, #390). `tests/harness/`: harness
   self-tests (incl. `test_rootfs.py`, `test_rootfs_dev.py`, `test_libctest.py`,

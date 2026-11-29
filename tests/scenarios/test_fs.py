@@ -20,7 +20,7 @@ from lumen_harness.rootfs import (
     warm_up,
 )
 from lumen_harness.screen import expect_screen
-from lumen_harness.shell import PROMPT, run
+from lumen_harness.shell import PROMPT, blk_dirty, run
 
 SHELLS = r"INFO  shell: shells? on serial.*; type 'help'\n"
 
@@ -85,12 +85,6 @@ def stat_fields(m, path):
     fields = dict(f.split("=", 1) for f in out.split() if "=" in f)
     assert "ino" in fields, out
     return fields
-
-
-def blk_dirty(m):
-    """How many blocks the block cache holds dirty (`blk`'s dirty column,
-    the last row's)."""
-    return int(run(m, "blk | select dirty").strip().splitlines()[-1])
 
 
 def test_ext4_read_write_persists_across_reboot(boot, tmp_path):

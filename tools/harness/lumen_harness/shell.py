@@ -213,6 +213,35 @@ def heap_line(text: str) -> dict[str, str]:
     return m.groupdict()
 
 
+# `mem`'s frames line (`mem` in kernel/src/shell/sysinfo.rs).
+MEM_FRAMES_LINE = re.compile(
+    r"^  frames  [\d.]+ (?:[KMG]i)?B of [\d.]+ (?:[KMG]i)?B used "
+    r"\((?P<free>\d+) frames of (?P<owned>\d+) free, 4 KiB each; "
+    r"low [\d.]+ (?:[KMG]i)?B, (?P<low>\d+) frames\)$",
+    re.MULTILINE,
+)
+
+
+def mem_frames(m: Machine, *, timeout: float = 10) -> tuple[int, int, int]:
+    """Read `(free, owned, low)` physical frame counts from the shell's `mem`
+    command (`low` is the free-frame low-water mark since boot)."""
+    out = run(m, "mem", timeout=timeout)
+    match = MEM_FRAMES_LINE.search(out)
+    assert match, f"no frames line in `mem`:\n{out}"
+    return int(match["free"]), int(match["owned"]), int(match["low"])
+
+
+def blk_dirty(m: Machine, *, timeout: float = 10) -> int:
+    """How many blocks the block cache holds dirty (`blk | select dirty`,
+    the last device row's `dirty` column)."""
+    out = run(m, "blk | select dirty", timeout=timeout)
+    lines = [line.strip() for line in out.splitlines() if line.strip()]
+    assert len(lines) >= 2 and lines[0] == "dirty" and all(v.isdigit() for v in lines[1:]), (
+        f"unexpected `blk | select dirty` output:\n{out}"
+    )
+    return int(lines[-1])
+
+
 # The screen shells' threads (`SCREEN_THREADS` in kernel/src/shell/mod.rs).
 SCREEN_SHELLS = ("shell-vt1", "shell-vt2", "shell-vt3", "shell-vt4")
 # `top`'s row for a screen shell (`render` in kernel/src/shell/sysinfo.rs:
