@@ -1347,13 +1347,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `move_pointer`/`click` for the tablet; #453: restricted IPv4 user networking,
   `Devices.services` TCP guest forwards to per-run Unix sockets (`Service`
   port/path tuples), `_user_netdev` shared option builder,
-  `require_user_network` slirp capability check, `wait_dhcp_lease` /
-  `DHCP_LEASE_LINE` (#487), `user_network_probe_args`
+  `require_user_network` slirp capability check, `wait_restricted_dhcp_lease`
+  / `RESTRICTED_DHCP_LEASE_LINE` (#487), `user_network_probe_args`
   for CPU-free Ethernet injection tests: UDP is dropped; TCP outside guestfwd
   is reset), `netfix.py` (#453: `NetFixture`,
   HTTP/HTTPS/TCP echo on private Unix sockets, `SERVICE_PORTS` names the ports
   (repo shares HTTPS), `net.socket(name)` looks up a socket, `net.versions`
-  exposes pinned lockfile package versions (#487), and `net.services`
+  exposes pinned lockfile package versions from `__init__` and `package_member`
+  reads verified files from the package cache (#487), and `net.services`
   composes with a scenario's `Devices`;
   one relay per connection, no idle deadlines; guest EOF drains replies,
   service EOF drains/drops late guest bytes; expected disconnects are informational;

@@ -25,11 +25,12 @@ import pytest
 from lumen_harness import BUILD_DIR, REPO_ROOT, netfix, rootfs
 from lumen_harness.netfix import APK_KEY_NAME, SERVICE_PORTS, NetFixture
 from lumen_harness.qemu import (
-    DHCP_LEASE_LINE,
+    RESTRICTED_DHCP_LEASE_LINE,
     SERVICE_ADDRESS,
     Devices,
+    ExpectTimeout,
     qemu_binary,
-    wait_dhcp_lease,
+    wait_restricted_dhcp_lease,
 )
 from netfix_fakes import archive
 
@@ -860,29 +861,65 @@ def test_fixture_missing_openssl_override_is_actionable(packages, tmp_path, monk
     assert not net.directory.exists()
 
 
-def test_fixture_versions_exposes_immutable_lock_mapping(packages):
+def test_fixture_versions_is_populated_at_init_and_immutable(packages):
     net = NetFixture(**packages)
-    assert dict(net.versions) == {}
+    assert dict(net.versions) == {"hello": "1.0-r0"}
+    assert net.versions["hello"] == "1.0-r0"
+    with pytest.raises(TypeError):
+        net.versions["hello"] = "2.0-r0"  # type: ignore[index]
     with net:
         assert dict(net.versions) == {"hello": "1.0-r0"}
-        assert net.versions["hello"] == "1.0-r0"
-        with pytest.raises(TypeError):
-            net.versions["hello"] = "2.0-r0"  # type: ignore[index]
+
+    # Real lockfile: parsed at __init__, matching every entry in alpine-packages.lock.
+    real = NetFixture()
+    expected = {
+        line.split()[0]: line.split()[1]
+        for line in (REPO_ROOT / "tools/alpine-packages.lock").read_text().splitlines()
+        if line and not line.startswith("#")
+    }
+    assert expected and dict(real.versions) == expected
 
 
-def test_wait_dhcp_lease_skips_expect_when_present_and_waits_otherwise():
+def test_package_member_reads_verified_data_file_and_rejects_bad_inputs(packages):
+    assert netfix.package_member("hello", "usr/bin/hello", **packages) == b"hello\n"
+    with pytest.raises(KeyError, match="missing-pkg"):
+        netfix.package_member("missing-pkg", "usr/bin/hello", **packages)
+    with pytest.raises(KeyError, match="missing member"):
+        netfix.package_member("hello", "usr/bin/missing", **packages)
+
+    # Real pinned cache check against the default lockfile and deps cache.
+    xxd_bytes = netfix.package_member("xxd", "usr/bin/xxd")
+    assert xxd_bytes.startswith(b"\x7fELF")
+
+    # Corrupted package archive fails sha256 verification.
+    (packages["packages"] / "hello-1.0-r0.apk").write_bytes(b"corrupted")
+    with pytest.raises(ValueError, match="sha256 disagrees"):
+        netfix.package_member("hello", "usr/bin/hello", **packages)
+
+
+def test_wait_restricted_dhcp_lease_checks_output_waits_and_names_timeout():
     class FakeMachine:
-        def __init__(self, output: str):
+        def __init__(self, output: str, *, fail_timeout: bool = False):
             self.output = output
+            self.fail_timeout = fail_timeout
             self.calls: list[tuple[str, float]] = []
 
         def expect(self, pattern: str, timeout: float) -> None:
             self.calls.append((pattern, timeout))
+            if self.fail_timeout:
+                raise ExpectTimeout("timeout after 45s")
 
-    already = FakeMachine(f"[    0.40] {DHCP_LEASE_LINE}lumen> ")
-    wait_dhcp_lease(already, timeout=45)
+    already = FakeMachine(f"[    0.40] {RESTRICTED_DHCP_LEASE_LINE}lumen> ")
+    wait_restricted_dhcp_lease(already, timeout=45)
     assert already.calls == []
 
     pending = FakeMachine("lumen> ")
-    wait_dhcp_lease(pending, timeout=45)
-    assert pending.calls == [(re.escape(DHCP_LEASE_LINE), 45)]
+    wait_restricted_dhcp_lease(pending, timeout=45)
+    assert pending.calls == [(re.escape(RESTRICTED_DHCP_LEASE_LINE), 45)]
+
+    timed_out = FakeMachine("lumen> ", fail_timeout=True)
+    with pytest.raises(ExpectTimeout) as caught:
+        wait_restricted_dhcp_lease(timed_out, timeout=45)
+    msg = str(caught.value)
+    assert "eth0 DHCP lease" in msg
+    assert RESTRICTED_DHCP_LEASE_LINE.strip() in msg
