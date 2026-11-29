@@ -13,6 +13,10 @@ on:
       - 'tests/conftest.py'
       - 'Makefile'
       - 'pyproject.toml'
+      # D4 (#490): the gVisor gate's runner, image, baseline and xfail list.
+      - 'tools/*gvisor*'
+      - 'tools/harness/lumen_harness/gvisor.py'
+      - 'tests/conformance/gvisor-*'
   schedule:
     - cron: '23 3 * * *'
 
@@ -69,6 +73,12 @@ jobs:
                   "tools/harness/lumen_harness/__main__.py",
                   "tests/conftest.py",
                   "tests/scenarios/test_conformance.py",
+                  "tools/harness/lumen_harness/gvisor.py",
+                  "tools/mkrootfs-gvisor.sh",
+                  "tools/build-gvisor-tests.sh",
+                  "tools/fetch-gvisor-tests.sh",
+                  "tests/conformance/gvisor-native.txt",
+                  "tests/conformance/gvisor-xfail.txt",
               }
               needed = bool(whole_files.intersection(paths))
               for path in filter(None, paths):
@@ -94,7 +104,8 @@ jobs:
     needs: changes
     if: needs.changes.outputs.run == 'true'
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    # gVisor's ~8300 cases run one process each (#490).
+    timeout-minutes: 240
     steps:
       - uses: actions/checkout@v7
 
@@ -111,10 +122,10 @@ jobs:
             exit 1
           }
 
-      - name: Install QEMU, xorriso, and e2fsprogs
+      - name: Install QEMU, xorriso, e2fsprogs, and the gVisor build tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso e2fsprogs
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 xorriso e2fsprogs cmake ninja-build
 
       - name: Install the pinned Rust toolchain
         run: rustup toolchain install
@@ -127,9 +138,33 @@ jobs:
             apps -> ../target-apps
 
       - run: make deps
-      # D4 adds its rootfs-gvisor build here alongside its scenario.
+      # D4 (#490): the pinned gVisor subset, cross-built as in
+      # gvisor-reference.yml, and its own image for test_gvisor_socket_suite.
+      - name: Restore gVisor source objects and pinned zig
+        id: gvisor-sources
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/gvisor-sources/
+            build/deps/zig
+          key: gvisor-${{ runner.os }}-${{ hashFiles('tools/fetch-gvisor-tests.sh', 'tools/fetch-zig.sh') }}
+      - name: Fetch and verify pinned gVisor sources
+        run: make deps-zig && tools/fetch-gvisor-tests.sh
+      - name: Save verified gVisor sources before building
+        if: steps.gvisor-sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/gvisor-sources/
+            build/deps/zig
+          key: ${{ steps.gvisor-sources.outputs.cache-primary-key }}
+      - name: Cross-build the gVisor subset and its image
+        run: make gvisor-tests rootfs-gvisor
       - name: Heavy QEMU scenarios
         id: scenarios
+        env:
+          # Kept on success too, so the lead can review every per-case outcome.
+          LUMEN_GVISOR_REPORT: build/test-results/gvisor-report.json
         run: make test-heavy
 
       - name: Heavy feature gate
@@ -144,5 +179,6 @@ jobs:
           name: heavy-results-${{ github.sha }}
           path: |
             build/test-results/scenarios-heavy.xml
+            build/test-results/gvisor-report.json
             build/test-artifacts
           if-no-files-found: ignore
