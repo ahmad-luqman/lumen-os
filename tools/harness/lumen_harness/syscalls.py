@@ -233,6 +233,7 @@ PLANNED: dict[str, frozenset[str]] = {
         "getsockopt", "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait", "epoll_pwait",
         "epoll_pwait2", "eventfd", "eventfd2", "timerfd_create", "timerfd_settime",
         "timerfd_gettime", "sendfile", "copy_file_range", "getresuid", "getresgid", "madvise",
+        "capget", "capset",
     }),
     "M10": frozenset({
         "mremap", "memfd_create", "inotify_init", "inotify_init1", "inotify_add_watch",
@@ -664,6 +665,8 @@ M9_ARGS: dict[str, int] = {
     "timerfd_create": 2, "eventfd": 1, "timerfd_settime": 4, "timerfd_gettime": 2, "eventfd2": 2,
     # C7
     "madvise": 3, "sendfile": 4, "copy_file_range": 6, "getresuid": 3, "getresgid": 3,
+    # #537
+    "capget": 2, "capset": 2,
 }
 # fmt: on
 

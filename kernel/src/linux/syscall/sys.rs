@@ -198,10 +198,122 @@ pub(super) fn sys_getresgid(rgid: UserPtr, egid: UserPtr, sgid: UserPtr) -> u64 
     finish(write_res_ids(rgid, egid, sgid))
 }
 
+/// Full capability mask for Linux v6.12 (`CAP_FULL_SET`: bits `0..=CAP_LAST_CAP`).
+const CAP_FULL_SET: u64 = (1u64 << (general::CAP_LAST_CAP + 1)) - 1;
+
+/// Validate `header->version` per Linux v6.12 `kernel/capability.c::cap_validate_magic`.
+///
+/// Returns the number of `__user_cap_data_struct` entries (`1` for v1, `2` for
+/// v2/v3). For an unrecognized version, writes `_LINUX_CAPABILITY_VERSION_3`
+/// back to `header->version` (`-EFAULT` if unwritable) and returns `Err(EINVAL)`.
+fn cap_validate_magic(header: UserPtr) -> Result<usize, u32> {
+    let mut ver_bytes = [0u8; 4];
+    user::copy_from_user(&mut ver_bytes, header.addr()).map_err(|_| errno::EFAULT)?;
+    match u32::from_ne_bytes(ver_bytes) {
+        general::_LINUX_CAPABILITY_VERSION_1 => Ok(general::_LINUX_CAPABILITY_U32S_1 as usize),
+        general::_LINUX_CAPABILITY_VERSION_2 | general::_LINUX_CAPABILITY_VERSION_3 => {
+            Ok(general::_LINUX_CAPABILITY_U32S_3 as usize)
+        }
+        _ => {
+            user::copy_to_user(header.addr(), &general::_LINUX_CAPABILITY_VERSION_3.to_ne_bytes())
+                .map_err(|_| errno::EFAULT)?;
+            Err(errno::EINVAL)
+        }
+    }
+}
+
+/// Read `header->pid` (offset 4 of `__user_cap_header_struct`).
+fn read_cap_pid(header: UserPtr) -> Result<i32, u32> {
+    let pid_addr = header.addr().checked_add(4).ok_or(errno::EFAULT)?;
+    let mut pid_bytes = [0u8; 4];
+    user::copy_from_user(&mut pid_bytes, pid_addr).map_err(|_| errno::EFAULT)?;
+    Ok(i32::from_ne_bytes(pid_bytes))
+}
+
+/// `capget(hdrp, datap)` (125): Linux v6.12 `kernel/capability.c::capget`.
+///
+/// Every process in Lumen is root until M11 and reports fixed root capability
+/// sets (`effective` = `permitted` = `CAP_FULL_SET`, `inheritable` = 0).
+pub(super) fn sys_capget(header: UserPtr, dataptr: UserPtr) -> u64 {
+    finish((|| {
+        let tocopy = match cap_validate_magic(header) {
+            Ok(_) if dataptr.is_null() => return Ok(0),
+            Ok(n) => n,
+            Err(errno::EINVAL) if dataptr.is_null() => return Ok(0),
+            Err(e) => return Err(e),
+        };
+        let pid = read_cap_pid(header)?;
+        if pid != 0 {
+            let target = u32::try_from(pid).map_err(|_| errno::ESRCH)?;
+            if target != process::current_thread().tid()
+                && process::lookup_thread(target).is_none()
+                && process::lookup(target).is_none()
+            {
+                return Err(errno::ESRCH);
+            }
+        }
+        let mut out = [0u8; 24];
+        for i in 0..tocopy {
+            let word = (CAP_FULL_SET >> (i * 32)) as u32;
+            let base = i * 12;
+            out[base..base + 4].copy_from_slice(&word.to_ne_bytes());
+            out[base + 4..base + 8].copy_from_slice(&word.to_ne_bytes());
+            out[base + 8..base + 12].copy_from_slice(&0u32.to_ne_bytes());
+        }
+        user::copy_to_user(dataptr.addr(), &out[..tocopy * 12]).map_err(|_| errno::EFAULT)?;
+        Ok(0)
+    })())
+}
+
+/// `capset(hdrp, datap)` (126): Linux v6.12 `kernel/capability.c::capset`.
+///
+/// Every process in Lumen has fixed root capabilities until M11. Accepts the
+/// current root set (`effective` = `permitted` = `CAP_FULL_SET`, `inheritable`
+/// = 0, after masking unknown bits above `CAP_LAST_CAP`) for `pid == 0` or the
+/// calling thread's TID, and refuses any other target or capability change
+/// (including v1's implicit drop of caps 32..=40) with `-EPERM`.
+pub(super) fn sys_capset(header: UserPtr, dataptr: UserPtr) -> u64 {
+    finish((|| {
+        let tocopy = cap_validate_magic(header)?;
+        let pid = read_cap_pid(header)?;
+        if pid != 0 && u32::try_from(pid).ok() != Some(process::current_thread().tid()) {
+            return Err(errno::EPERM);
+        }
+        let mut raw = [0u8; 24];
+        user::copy_from_user(&mut raw[..tocopy * 12], dataptr.addr()).map_err(|_| errno::EFAULT)?;
+        let mut effective = 0u64;
+        let mut permitted = 0u64;
+        let mut inheritable = 0u64;
+        for i in 0..tocopy {
+            let base = i * 12;
+            let eff = u32::from_ne_bytes(raw[base..base + 4].try_into().unwrap());
+            let perm = u32::from_ne_bytes(raw[base + 4..base + 8].try_into().unwrap());
+            let inh = u32::from_ne_bytes(raw[base + 8..base + 12].try_into().unwrap());
+            effective |= u64::from(eff) << (i * 32);
+            permitted |= u64::from(perm) << (i * 32);
+            inheritable |= u64::from(inh) << (i * 32);
+        }
+        effective &= CAP_FULL_SET;
+        permitted &= CAP_FULL_SET;
+        inheritable &= CAP_FULL_SET;
+        if effective == CAP_FULL_SET && permitted == CAP_FULL_SET && inheritable == 0 {
+            Ok(0)
+        } else {
+            Err(errno::EPERM)
+        }
+    })())
+}
+
 const _: () = {
     assert!(core::mem::size_of::<general::rusage>() == 18 * 8);
     assert!(core::mem::size_of::<general::statfs>() == 15 * 8);
     assert!(core::mem::size_of::<crate::linux::system::sysinfo>() == 14 * 8);
+    assert!(core::mem::size_of::<general::__user_cap_header_struct>() == 8);
+    assert!(core::mem::size_of::<general::__user_cap_data_struct>() == 12);
+    assert!(general::_LINUX_CAPABILITY_U32S_1 == 1);
+    assert!(general::_LINUX_CAPABILITY_U32S_2 == 2);
+    assert!(general::_LINUX_CAPABILITY_U32S_3 == 2);
+    assert!(CAP_FULL_SET == 0x0000_01ff_ffff_ffff);
 };
 
 #[cfg(feature = "ktest")]
@@ -650,6 +762,219 @@ mod tests {
                 );
                 kassert_eq!(proc::sys_prlimit64(0, u64::from(general::RLIMIT_NPROC), 0, KTEST_USER_VA), 0);
                 kassert_eq!(words::<2>()?, [0, 3]);
+                Ok(())
+            })?
+        }
+    );
+
+    fn write_cap_hdr(va: u64, version: u32, pid: i32) -> Result<(), &'static str> {
+        let mut buf = [0u8; 8];
+        buf[0..4].copy_from_slice(&version.to_ne_bytes());
+        buf[4..8].copy_from_slice(&pid.to_ne_bytes());
+        user::copy_to_user(va, &buf).map_err(|_| "write cap header")
+    }
+
+    fn read_cap_hdr(va: u64) -> Result<(u32, i32), &'static str> {
+        let mut buf = [0u8; 8];
+        user::copy_from_user(&mut buf, va).map_err(|_| "read cap header")?;
+        Ok((u32::from_ne_bytes(buf[0..4].try_into().unwrap()), i32::from_ne_bytes(buf[4..8].try_into().unwrap())))
+    }
+
+    fn write_cap_data(va: u64, data: &[[u32; 3]; 2]) -> Result<(), &'static str> {
+        let mut buf = [0u8; 24];
+        for (i, entry) in data.iter().enumerate() {
+            for (j, word) in entry.iter().enumerate() {
+                let off = i * 12 + j * 4;
+                buf[off..off + 4].copy_from_slice(&word.to_ne_bytes());
+            }
+        }
+        user::copy_to_user(va, &buf).map_err(|_| "write cap data")
+    }
+
+    fn read_cap_data(va: u64) -> Result<[[u32; 3]; 2], &'static str> {
+        let mut buf = [0u8; 24];
+        user::copy_from_user(&mut buf, va).map_err(|_| "read cap data")?;
+        let mut out = [[0u32; 3]; 2];
+        for (i, entry) in out.iter_mut().enumerate() {
+            for (j, word) in entry.iter_mut().enumerate() {
+                let off = i * 12 + j * 4;
+                *word = u32::from_ne_bytes(buf[off..off + 4].try_into().unwrap());
+            }
+        }
+        Ok(out)
+    }
+
+    crate::ktest!(
+        fn capget_versions_probe_pids_and_errors() {
+            const FULL_LO: u32 = 0xffff_ffff;
+            const FULL_HI: u32 = 0x0000_01ff;
+            const ROOT_DATA: [[u32; 3]; 2] = [[FULL_LO, FULL_LO, 0], [FULL_HI, FULL_HI, 0]];
+
+            in_test_process(|pid| {
+                let hdr_va = KTEST_USER_VA;
+                let data_va = KTEST_USER_VA + 16;
+                let hdr = reg(hdr_va);
+                let data = reg(data_va);
+
+                // Version 1 writes only 12 bytes (1 __user_cap_data_struct), leaving bytes 12..24 untouched.
+                user::copy_to_user(data_va, &[0xa5u8; 24]).map_err(|_| "fill v1 sentinel")?;
+                write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_1, 0)?;
+                kassert_eq!(sys_capget(hdr, data), 0);
+                kassert_eq!(read_cap_hdr(hdr_va)?, (general::_LINUX_CAPABILITY_VERSION_1, 0));
+                let mut raw = [0u8; 24];
+                user::copy_from_user(&mut raw, data_va).map_err(|_| "read v1 data")?;
+                kassert_eq!(read_cap_data(data_va)?[0], [FULL_LO, FULL_LO, 0]);
+                kassert_eq!(&raw[12..24], &[0xa5u8; 12]);
+
+                // Version 2 and version 3 both write 24 bytes (64-bit root sets).
+                for ver in [general::_LINUX_CAPABILITY_VERSION_2, general::_LINUX_CAPABILITY_VERSION_3] {
+                    user::copy_to_user(data_va, &[0xa5u8; 24]).map_err(|_| "fill v2/v3 sentinel")?;
+                    write_cap_hdr(hdr_va, ver, 0)?;
+                    kassert_eq!(sys_capget(hdr, data), 0);
+                    kassert_eq!(read_cap_hdr(hdr_va)?, (ver, 0));
+                    kassert_eq!(read_cap_data(data_va)?, ROOT_DATA);
+                }
+
+                // Unknown version with non-NULL data writes VERSION_3 back and returns -EINVAL without touching data.
+                for bad_ver in [0u32, 0xdead_beef] {
+                    user::copy_to_user(data_va, &[0x5au8; 24]).map_err(|_| "fill bad-ver sentinel")?;
+                    write_cap_hdr(hdr_va, bad_ver, 7)?;
+                    kassert_eq!(sys_capget(hdr, data), neg_errno(errno::EINVAL));
+                    kassert_eq!(read_cap_hdr(hdr_va)?, (general::_LINUX_CAPABILITY_VERSION_3, 7));
+                    user::copy_from_user(&mut raw, data_va).map_err(|_| "read bad-ver data")?;
+                    kassert_eq!(raw, [0x5au8; 24]);
+                }
+
+                // NULL data probe: unknown version writes VERSION_3 and returns 0 (ignoring pid);
+                // valid version keeps header.version unchanged and returns 0.
+                write_cap_hdr(hdr_va, 0, -123)?;
+                kassert_eq!(sys_capget(hdr, reg(0)), 0);
+                kassert_eq!(read_cap_hdr(hdr_va)?, (general::_LINUX_CAPABILITY_VERSION_3, -123));
+
+                for ver in [general::_LINUX_CAPABILITY_VERSION_1, general::_LINUX_CAPABILITY_VERSION_3] {
+                    write_cap_hdr(hdr_va, ver, -123)?;
+                    kassert_eq!(sys_capget(hdr, reg(0)), 0);
+                    kassert_eq!(read_cap_hdr(hdr_va)?, (ver, -123));
+                }
+
+                // pid variants: self, init (pid 1), another live process, sibling thread, missing/negative.
+                for target in [0i32, pid as i32, 1] {
+                    user::copy_to_user(data_va, &[0u8; 24]).map_err(|_| "zero data")?;
+                    write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_3, target)?;
+                    kassert_eq!(sys_capget(hdr, data), 0);
+                    kassert_eq!(read_cap_data(data_va)?, ROOT_DATA);
+                }
+
+                // Another live process (nested test process querying outer pid).
+                let outer_pid = pid as i32;
+                in_test_process(move |_| {
+                    let inner_hdr = KTEST_USER_VA;
+                    let inner_data = KTEST_USER_VA + 16;
+                    write_cap_hdr(inner_hdr, general::_LINUX_CAPABILITY_VERSION_3, outer_pid)?;
+                    kassert_eq!(sys_capget(reg(inner_hdr), reg(inner_data)), 0);
+                    kassert_eq!(read_cap_data(inner_data)?, ROOT_DATA);
+                    Ok(())
+                })??;
+
+                // Sibling non-leader thread: found while live, -ESRCH once removed.
+                let sibling = process::add_ktest_thread(&process::current_process())?;
+                let sibling_tid = sibling.tid() as i32;
+                write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_3, sibling_tid)?;
+                let live_ret = sys_capget(hdr, data);
+                process::remove_ktest_thread(&sibling);
+                kassert_eq!(live_ret, 0);
+                kassert_eq!(read_cap_data(data_va)?, ROOT_DATA);
+                user::copy_to_user(data_va, &[0x3cu8; 24]).map_err(|_| "fill dead-tid sentinel")?;
+                kassert_eq!(sys_capget(hdr, data), neg_errno(errno::ESRCH));
+                user::copy_from_user(&mut raw, data_va).map_err(|_| "read dead-tid data")?;
+                kassert_eq!(raw, [0x3cu8; 24]);
+
+                // Negative and nonexistent pids -> -ESRCH.
+                for missing in [-1i32, 999_999] {
+                    write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_3, missing)?;
+                    kassert_eq!(sys_capget(hdr, data), neg_errno(errno::ESRCH));
+                }
+
+                // Faulting pointers -> -EFAULT.
+                kassert_eq!(sys_capget(reg(0), reg(0)), neg_errno(errno::EFAULT));
+                kassert_eq!(sys_capget(reg(1), data), neg_errno(errno::EFAULT));
+                write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_3, 0)?;
+                kassert_eq!(sys_capget(hdr, reg(1)), neg_errno(errno::EFAULT));
+                Ok(())
+            })?
+        }
+    );
+
+    crate::ktest!(
+        fn capset_same_set_drop_and_errors() {
+            const FULL_LO: u32 = 0xffff_ffff;
+            const FULL_HI: u32 = 0x0000_01ff;
+            const ROOT_DATA: [[u32; 3]; 2] = [[FULL_LO, FULL_LO, 0], [FULL_HI, FULL_HI, 0]];
+
+            in_test_process(|pid| {
+                let hdr_va = KTEST_USER_VA;
+                let data_va = KTEST_USER_VA + 16;
+                let hdr = reg(hdr_va);
+                let data = reg(data_va);
+
+                // Same set accepted for v2/v3 with pid 0 and self tid.
+                write_cap_data(data_va, &ROOT_DATA)?;
+                for ver in [general::_LINUX_CAPABILITY_VERSION_2, general::_LINUX_CAPABILITY_VERSION_3] {
+                    for target in [0i32, pid as i32] {
+                        write_cap_hdr(hdr_va, ver, target)?;
+                        kassert_eq!(sys_capset(hdr, data), 0);
+                    }
+                }
+
+                // Unused bits above CAP_LAST_CAP (bits 41..=63) are masked off as in Linux.
+                write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_3, 0)?;
+                write_cap_data(data_va, &[[FULL_LO, FULL_LO, 0], [0xffff_ffff, 0xffff_ffff, 0xffff_fe00]])?;
+                kassert_eq!(sys_capset(hdr, data), 0);
+
+                // Dropping any effective or permitted cap, or raising a valid inheritable cap -> -EPERM.
+                let drops: [[[u32; 3]; 2]; 5] = [
+                    [[FULL_LO & !(1 << general::CAP_NET_RAW), FULL_LO, 0], [FULL_HI, FULL_HI, 0]],
+                    [[FULL_LO, FULL_LO, 0], [FULL_HI & !(1 << (general::CAP_CHECKPOINT_RESTORE - 32)), FULL_HI, 0]],
+                    [[FULL_LO, FULL_LO & !1, 0], [FULL_HI, FULL_HI, 0]],
+                    [[FULL_LO, FULL_LO, 1], [FULL_HI, FULL_HI, 0]],
+                    [[FULL_LO, FULL_LO, 0], [FULL_HI, FULL_HI, 1 << (general::CAP_CHECKPOINT_RESTORE - 32)]],
+                ];
+                for dropped in &drops {
+                    write_cap_data(data_va, dropped)?;
+                    kassert_eq!(sys_capset(hdr, data), neg_errno(errno::EPERM));
+                }
+
+                // Version 1 implicitly drops caps 32..=40 -> -EPERM.
+                write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_1, 0)?;
+                write_cap_data(data_va, &ROOT_DATA)?;
+                kassert_eq!(sys_capset(hdr, data), neg_errno(errno::EPERM));
+
+                // Targeting any pid other than 0 or self tid -> -EPERM (checked before data copy).
+                for other in [1i32, -1, 999_999] {
+                    write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_3, other)?;
+                    kassert_eq!(sys_capset(hdr, reg(0)), neg_errno(errno::EPERM));
+                }
+                let sibling = process::add_ktest_thread(&process::current_process())?;
+                write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_3, sibling.tid() as i32)?;
+                let sib_ret = sys_capset(hdr, data);
+                process::remove_ktest_thread(&sibling);
+                kassert_eq!(sib_ret, neg_errno(errno::EPERM));
+
+                // Bad header version writes VERSION_3 back and returns -EINVAL (even with NULL data).
+                for datap in [data, reg(0)] {
+                    write_cap_hdr(hdr_va, 0x1234_5678, 0)?;
+                    kassert_eq!(sys_capset(hdr, datap), neg_errno(errno::EINVAL));
+                    kassert_eq!(read_cap_hdr(hdr_va)?, (general::_LINUX_CAPABILITY_VERSION_3, 0));
+                }
+
+                // Faulting header or data pointers -> -EFAULT.
+                kassert_eq!(sys_capset(reg(0), data), neg_errno(errno::EFAULT));
+                kassert_eq!(sys_capset(reg(1), data), neg_errno(errno::EFAULT));
+                write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_3, 0)?;
+                kassert_eq!(sys_capset(hdr, reg(0)), neg_errno(errno::EFAULT));
+                kassert_eq!(sys_capset(hdr, reg(1)), neg_errno(errno::EFAULT));
+                write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_1, 0)?;
+                kassert_eq!(sys_capset(hdr, reg(0)), neg_errno(errno::EFAULT));
                 Ok(())
             })?
         }

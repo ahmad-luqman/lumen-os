@@ -18,7 +18,18 @@ use common::*;
 const USAGE: &str = "usage: m9_proc <small-syscalls>";
 
 const SYS_LSEEK: u64 = 8;
+const SYS_CAPGET: u64 = 125;
+const SYS_CAPSET: u64 = 126;
+const SYS_GETTID: u64 = 186;
 const SYS_CLOCK_GETRES: u64 = 229;
+
+const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
+const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
+const CAP_NET_RAW: u32 = 13;
+const CAP_CHECKPOINT_RESTORE: u32 = 40;
+const CAP_FULL_LO: u32 = 0xffff_ffff;
+const CAP_FULL_HI: u32 = 0x0000_01ff;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const O_RDONLY: u64 = 0;
@@ -48,6 +59,7 @@ const CLOCK_MONOTONIC: u64 = 1;
 const CLOCK_PROCESS_CPUTIME_ID: u64 = 2;
 const CLOCK_THREAD_CPUTIME_ID: u64 = 3;
 
+const ESRCH: i64 = -3;
 const EISDIR: i64 = -21;
 
 const PAGE_SIZE: usize = 4096;
@@ -57,6 +69,21 @@ const PAGE_SIZE: usize = 4096;
 struct Timespec {
     tv_sec: i64,
     tv_nsec: i64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapHeader {
+    version: u32,
+    pid: i32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct CapData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
 }
 
 fn fill_pattern(buf: &mut [u8], seed: u8) {
@@ -550,6 +577,116 @@ fn check_membarrier_enosys() -> R {
     eq("membarrier(0x10)", sys(SYS_MEMBARRIER, [0x10, 0, 0, 0, 0, 0]), ENOSYS)
 }
 
+fn check_capget_capset() -> R {
+    let tid = ok("gettid", sys(SYS_GETTID, [0; 6]))? as i32;
+
+    // 1. NULL-data version probe writes VERSION_3 back and returns 0.
+    let mut hdr = CapHeader { version: 0, pid: -77 };
+    eq("capget null probe", sys(SYS_CAPGET, [&mut hdr as *mut CapHeader as u64, 0, 0, 0, 0, 0]), 0)?;
+    eq("capget probe version", i64::from(hdr.version), i64::from(LINUX_CAPABILITY_VERSION_3))?;
+    eq("capget probe pid intact", i64::from(hdr.pid), -77)?;
+
+    // 2. Unknown version with non-NULL data writes VERSION_3 and returns -EINVAL.
+    let mut data = [CapData { effective: 0x5555_5555, permitted: 0x5555_5555, inheritable: 0x5555_5555 }; 2];
+    hdr = CapHeader { version: 0xdead_beef, pid: 0 };
+    eq(
+        "capget bad version",
+        sys(SYS_CAPGET, [&mut hdr as *mut CapHeader as u64, data.as_mut_ptr() as u64, 0, 0, 0, 0]),
+        EINVAL,
+    )?;
+    eq("capget bad version updated", i64::from(hdr.version), i64::from(LINUX_CAPABILITY_VERSION_3))?;
+    ensure("capget bad version leaves data", data[0].effective == 0x5555_5555, i64::from(data[0].effective))?;
+
+    // 3. v1 writes only data[0] (12 bytes), leaving data[1] untouched.
+    data = [CapData { effective: 0xa5a5_a5a5, permitted: 0xa5a5_a5a5, inheritable: 0xa5a5_a5a5 }; 2];
+    hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_1, pid: 0 };
+    eq("capget v1", sys(SYS_CAPGET, [&mut hdr as *mut CapHeader as u64, data.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
+    ensure(
+        "capget v1 data[0]",
+        data[0] == CapData { effective: CAP_FULL_LO, permitted: CAP_FULL_LO, inheritable: 0 },
+        i64::from(data[0].effective),
+    )?;
+    ensure("capget v1 data[1] untouched", data[1].effective == 0xa5a5_a5a5, i64::from(data[1].effective))?;
+
+    // 4. v2 and v3 return 64-bit root sets (HaveCapability(CAP_NET_RAW / CAP_CHECKPOINT_RESTORE) true).
+    let expected = [
+        CapData { effective: CAP_FULL_LO, permitted: CAP_FULL_LO, inheritable: 0 },
+        CapData { effective: CAP_FULL_HI, permitted: CAP_FULL_HI, inheritable: 0 },
+    ];
+    for ver in [LINUX_CAPABILITY_VERSION_2, LINUX_CAPABILITY_VERSION_3] {
+        for target in [0, tid, 1] {
+            data = [CapData::default(); 2];
+            hdr = CapHeader { version: ver, pid: target };
+            eq(
+                "capget v2/v3",
+                sys(SYS_CAPGET, [&mut hdr as *mut CapHeader as u64, data.as_mut_ptr() as u64, 0, 0, 0, 0]),
+                0,
+            )?;
+            ensure("capget v2/v3 payload", data == expected, i64::from(data[1].effective))?;
+        }
+    }
+    ensure("have CAP_NET_RAW", (data[0].effective & (1 << CAP_NET_RAW)) != 0, i64::from(data[0].effective))?;
+    ensure(
+        "have CAP_CHECKPOINT_RESTORE",
+        (data[1].effective & (1 << (CAP_CHECKPOINT_RESTORE - 32))) != 0,
+        i64::from(data[1].effective),
+    )?;
+
+    // 5. Missing and negative pid -> -ESRCH; bad pointers -> -EFAULT.
+    for missing in [-1, 999_999] {
+        hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: missing };
+        eq(
+            "capget missing pid",
+            sys(SYS_CAPGET, [&mut hdr as *mut CapHeader as u64, data.as_mut_ptr() as u64, 0, 0, 0, 0]),
+            ESRCH,
+        )?;
+    }
+    eq("capget null hdr", sys(SYS_CAPGET, [0, 0, 0, 0, 0, 0]), EFAULT)?;
+    hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    eq("capget bad data", sys(SYS_CAPGET, [&mut hdr as *mut CapHeader as u64, 1, 0, 0, 0, 0]), EFAULT)?;
+
+    // 6. capset: same set accepted (gVisor SetCapability(cap, true) pattern).
+    for target in [0, tid] {
+        hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: target };
+        eq(
+            "capset same set",
+            sys(SYS_CAPSET, [&mut hdr as *mut CapHeader as u64, expected.as_ptr() as u64, 0, 0, 0, 0]),
+            0,
+        )?;
+    }
+
+    // 7. capset: dropping a capability returns -EPERM (gVisor SetCapability(cap, false) pattern).
+    let mut dropped = expected;
+    dropped[0].effective &= !(1 << CAP_NET_RAW);
+    hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    eq(
+        "capset drop CAP_NET_RAW",
+        sys(SYS_CAPSET, [&mut hdr as *mut CapHeader as u64, dropped.as_ptr() as u64, 0, 0, 0, 0]),
+        EPERM,
+    )?;
+
+    dropped = expected;
+    dropped[1].effective &= !(1 << (CAP_CHECKPOINT_RESTORE - 32));
+    eq(
+        "capset drop CAP_CHECKPOINT_RESTORE",
+        sys(SYS_CAPSET, [&mut hdr as *mut CapHeader as u64, dropped.as_ptr() as u64, 0, 0, 0, 0]),
+        EPERM,
+    )?;
+
+    // 8. capset: non-self pid -> -EPERM; bad version -> writes VERSION_3 & -EINVAL; NULL data -> -EFAULT.
+    hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 1 };
+    eq(
+        "capset other pid",
+        sys(SYS_CAPSET, [&mut hdr as *mut CapHeader as u64, expected.as_ptr() as u64, 0, 0, 0, 0]),
+        EPERM,
+    )?;
+    hdr = CapHeader { version: 0, pid: 0 };
+    eq("capset bad version null data", sys(SYS_CAPSET, [&mut hdr as *mut CapHeader as u64, 0, 0, 0, 0, 0]), EINVAL)?;
+    eq("capset bad version updated", i64::from(hdr.version), i64::from(LINUX_CAPABILITY_VERSION_3))?;
+    hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
+    eq("capset null data", sys(SYS_CAPSET, [&mut hdr as *mut CapHeader as u64, 0, 0, 0, 0, 0]), EFAULT)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
     // SAFETY: the C runtime passes `argc` NUL-terminated strings in `argv`.
@@ -567,6 +704,7 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             ("madvise-free", &check_madvise_free),
             ("cputime-clocks", &check_cputime_clocks),
             ("membarrier-enosys", &check_membarrier_enosys),
+            ("capget-capset", &check_capget_capset),
         ]),
         _ => {
             say!("{USAGE}");

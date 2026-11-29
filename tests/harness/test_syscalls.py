@@ -888,6 +888,7 @@ M9_REPLACED = {
         "epoll_pwait2",
     },
     "C7 #484": {"madvise", "sendfile", "copy_file_range", "getresuid", "getresgid"},
+    "#537": {"capget", "capset"},
 }  # fmt: skip
 
 
@@ -1246,7 +1247,7 @@ def test_m9_table_covers_the_census():
         30,
         47,
         60,
-        32,
+        34,
     )
 
     census_names = tomllib.loads(M9_CENSUS.read_text())["syscalls"].keys()

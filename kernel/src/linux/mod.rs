@@ -207,7 +207,7 @@ pub const M8_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_getcpu, "getcpu"),
 ];
 
-/// The 32 Linux x86-64 syscalls M9 adds (`docs/ARCHITECTURE.md` section 8's
+/// The 34 Linux x86-64 syscalls M9 adds (`docs/ARCHITECTURE.md` section 8's
 /// M9 table, less `clock_gettime` (228), which M6 already has and C7 extends).
 /// Each has its own arm in `syscall::dispatch`; B0 (#471) wires typed `-ENOSYS`
 /// stubs until the issue the design names for each replaces it.
@@ -231,6 +231,8 @@ pub const M9_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_getsockopt, "getsockopt"),
     (general::__NR_getresuid, "getresuid"),
     (general::__NR_getresgid, "getresgid"),
+    (general::__NR_capget, "capget"),
+    (general::__NR_capset, "capset"),
     (general::__NR_epoll_create, "epoll_create"),
     (general::__NR_epoll_wait, "epoll_wait"),
     (general::__NR_epoll_ctl, "epoll_ctl"),
@@ -1227,7 +1229,7 @@ crate::ktest!(
 
         // 1. Every row of ARCHITECTURE.md section 8's M9 syscall table, by
         //    number. `clock_gettime` (228) is M6's (extended in C7); the other
-        //    32 are `M9_SYSCALLS`.
+        //    34 are `M9_SYSCALLS`.
         let m9_rows: &[(u32, &str)] = &[
             (28, "madvise"),
             (40, "sendfile"),
@@ -1248,6 +1250,8 @@ crate::ktest!(
             (55, "getsockopt"),
             (118, "getresuid"),
             (120, "getresgid"),
+            (125, "capget"),
+            (126, "capset"),
             (213, "epoll_create"),
             (232, "epoll_wait"),
             (233, "epoll_ctl"),
@@ -1262,7 +1266,7 @@ crate::ktest!(
             (326, "copy_file_range"),
             (441, "epoll_pwait2"),
         ];
-        crate::kassert_eq!(M9_SYSCALLS.len(), 32);
+        crate::kassert_eq!(M9_SYSCALLS.len(), 34);
         crate::kassert_eq!(m9_rows.len(), M9_SYSCALLS.len());
         crate::kassert_eq!(tables_of(228), (true, false, false, false));
         crate::kassert_eq!(syscall_name(228), Some("clock_gettime"));
@@ -1413,6 +1417,14 @@ crate::ktest!(
         crate::kassert_eq!(ioctl::FIOCLEX, 0x5451);
         crate::kassert_eq!(general::CLOCK_PROCESS_CPUTIME_ID, 2);
         crate::kassert_eq!(general::CLOCK_THREAD_CPUTIME_ID, 3);
+        //    Linux capability ABI versions and upper cap bound (`capget`/`capset`, #537).
+        crate::kassert_eq!(general::_LINUX_CAPABILITY_VERSION_1, 0x1998_0330);
+        crate::kassert_eq!(general::_LINUX_CAPABILITY_VERSION_2, 0x2007_1026);
+        crate::kassert_eq!(general::_LINUX_CAPABILITY_VERSION_3, 0x2008_0522);
+        crate::kassert_eq!(general::_LINUX_CAPABILITY_U32S_1, 1);
+        crate::kassert_eq!(general::_LINUX_CAPABILITY_U32S_2, 2);
+        crate::kassert_eq!(general::_LINUX_CAPABILITY_U32S_3, 2);
+        crate::kassert_eq!(general::CAP_LAST_CAP, 40);
 
         // 3. The errnos the M9 table returns.
         let errnos: &[(u32, u32)] = &[
@@ -1532,6 +1544,14 @@ crate::ktest!(
         crate::kassert_eq!(size_of::<general::__kernel_itimerspec>(), 32);
         crate::kassert_eq!(offset_of!(general::__kernel_itimerspec, it_interval), 0);
         crate::kassert_eq!(offset_of!(general::__kernel_itimerspec, it_value), 16);
+
+        crate::kassert_eq!(size_of::<general::__user_cap_header_struct>(), 8);
+        crate::kassert_eq!(offset_of!(general::__user_cap_header_struct, version), 0);
+        crate::kassert_eq!(offset_of!(general::__user_cap_header_struct, pid), 4);
+        crate::kassert_eq!(size_of::<general::__user_cap_data_struct>(), 12);
+        crate::kassert_eq!(offset_of!(general::__user_cap_data_struct, effective), 0);
+        crate::kassert_eq!(offset_of!(general::__user_cap_data_struct, permitted), 4);
+        crate::kassert_eq!(offset_of!(general::__user_cap_data_struct, inheritable), 8);
 
         Ok(())
     }
