@@ -394,6 +394,9 @@ pub struct Thread {
     /// is set `Blocked` (so a [`kick`] that sees it blocked sees this
     /// wait's kind, or a later one's).
     wait_kind: AtomicU8,
+    /// Deferred `SCM_RIGHTS` descriptor drops for non-recursive `AF_UNIX`
+    /// socket release (M9 C2, #479; ARCHITECTURE section 10).
+    deferred_release: crate::sync::SleepMutex<crate::net::unix_gc::DeferredRelease>,
 }
 
 /// Placement and priority installed before a thread is published.
@@ -503,12 +506,18 @@ impl Thread {
             sigpending: AtomicBool::new(false),
             fatal_pending: AtomicBool::new(false),
             wait_kind: AtomicU8::new(WaitKind::Uninterruptible as u8),
+            deferred_release: crate::sync::SleepMutex::new(crate::net::unix_gc::DeferredRelease::new()),
         }
     }
 
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first users: ktests
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// This thread's deferred `SCM_RIGHTS` release list (M9 C2, #479).
+    pub(crate) fn deferred_release(&self) -> &crate::sync::SleepMutex<crate::net::unix_gc::DeferredRelease> {
+        &self.deferred_release
     }
 
     /// Both name representations, copied together for fork.

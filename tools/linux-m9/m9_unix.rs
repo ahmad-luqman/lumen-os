@@ -21,10 +21,17 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use common::*;
 
-const USAGE: &str = "usage: m9_unix <c1|c1-blocked>";
+const USAGE: &str = "usage: m9_unix <c1|c1-blocked|c2|c2-cycle>";
+
+const SYS_FCNTL: u64 = 72;
+const SYS_PRLIMIT64: u64 = 302;
+const F_GETFD: u64 = 1;
+const FD_CLOEXEC: i64 = 1;
+const RLIMIT_NOFILE: u64 = 7;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
 const O_RDONLY: u64 = 0;
+const O_NONBLOCK: u64 = 0o4000;
 const O_PATH: u64 = 0o1000_0000;
 const S_IFMT: u32 = 0o170_000;
 const S_IFSOCK: u32 = 0o140_000;
@@ -39,19 +46,26 @@ const SOCK_NONBLOCK: u64 = 0o4000;
 const SOL_SOCKET: u64 = 1;
 const SO_ERROR: u64 = 4;
 const SO_SNDBUF: u64 = 7;
+const SO_PASSCRED: u64 = 16;
 const SO_PEERCRED: u64 = 17;
+
+const SCM_RIGHTS: i32 = 1;
+const SCM_CREDENTIALS: i32 = 2;
 
 const SHUT_RD: u64 = 0;
 const SHUT_WR: u64 = 1;
 
 const MSG_PEEK: u64 = 0x02;
+const MSG_CTRUNC: u32 = 0x08;
 const MSG_TRUNC: u64 = 0x20;
 const MSG_DONTWAIT: u64 = 0x40;
 const MSG_NOSIGNAL: u64 = 0x4000;
+const MSG_CMSG_CLOEXEC: u64 = 0x4000_0000;
 
 const FIONREAD: u64 = 0x541B;
 
 const ENOENT: i64 = -2;
+const ESRCH: i64 = -3;
 const ENXIO: i64 = -6;
 const EADDRINUSE: i64 = -98;
 
@@ -1352,6 +1366,379 @@ fn run_c1_blocked() -> c_int {
     run_checks(checks)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Rlimit64 {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+fn pipe_nb() -> Result<[i32; 2], Fail> {
+    let mut fds = [-1i32; 2];
+    eq("pipe2", sys(SYS_PIPE2, [fds.as_mut_ptr() as u64, O_NONBLOCK, 0, 0, 0, 0]), 0)?;
+    Ok(fds)
+}
+
+fn cmsg_align(n: usize) -> usize {
+    (n + 7) & !7
+}
+
+fn cmsg_space(data_len: usize) -> usize {
+    16 + cmsg_align(data_len)
+}
+
+fn write_cmsg_hdr(buf: &mut [u8], cmsg_len: usize, level: i32, ty: i32) {
+    buf[0..8].copy_from_slice(&(cmsg_len as u64).to_le_bytes());
+    buf[8..12].copy_from_slice(&level.to_le_bytes());
+    buf[12..16].copy_from_slice(&ty.to_le_bytes());
+}
+
+fn send_rights(sock_fd: i32, data: &[u8], fds: &[i32]) -> i64 {
+    let mut ctl = [0u8; 128];
+    let data_len = fds.len() * 4;
+    let clen = 16 + data_len;
+    let cspace = cmsg_space(data_len);
+    write_cmsg_hdr(&mut ctl, clen, SOL_SOCKET as i32, SCM_RIGHTS);
+    for (i, &fd) in fds.iter().enumerate() {
+        ctl[16 + i * 4..16 + (i + 1) * 4].copy_from_slice(&fd.to_le_bytes());
+    }
+    let iov = Iovec { base: data.as_ptr() as u64, len: data.len() as u64 };
+    let hdr = Msghdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &iov as *const Iovec as u64,
+        msg_iovlen: 1,
+        msg_control: ctl.as_ptr() as u64,
+        msg_controllen: cspace as u64,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    sys(SYS_SENDMSG, [sock_fd as u64, &hdr as *const Msghdr as u64, 0, 0, 0, 0])
+}
+
+fn send_creds(sock_fd: i32, data: &[u8], cred: Ucred) -> i64 {
+    let mut ctl = [0u8; 64];
+    let clen = 16 + 12;
+    let cspace = cmsg_space(12);
+    write_cmsg_hdr(&mut ctl, clen, SOL_SOCKET as i32, SCM_CREDENTIALS);
+    ctl[16..20].copy_from_slice(&cred.pid.to_le_bytes());
+    ctl[20..24].copy_from_slice(&cred.uid.to_le_bytes());
+    ctl[24..28].copy_from_slice(&cred.gid.to_le_bytes());
+    let iov = Iovec { base: data.as_ptr() as u64, len: data.len() as u64 };
+    let hdr = Msghdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &iov as *const Iovec as u64,
+        msg_iovlen: 1,
+        msg_control: ctl.as_ptr() as u64,
+        msg_controllen: cspace as u64,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    sys(SYS_SENDMSG, [sock_fd as u64, &hdr as *const Msghdr as u64, 0, 0, 0, 0])
+}
+
+fn recv_msg(sock_fd: i32, buf: &mut [u8], ctl: &mut [u8], flags: u64) -> (i64, Msghdr) {
+    let mut iov = Iovec { base: buf.as_mut_ptr() as u64, len: buf.len() as u64 };
+    let mut hdr = Msghdr {
+        msg_name: 0,
+        msg_namelen: 0,
+        _pad0: 0,
+        msg_iov: &mut iov as *mut Iovec as u64,
+        msg_iovlen: 1,
+        msg_control: if ctl.is_empty() { 0 } else { ctl.as_mut_ptr() as u64 },
+        msg_controllen: ctl.len() as u64,
+        msg_flags: 0,
+        _pad1: 0,
+    };
+    let rc = sys(SYS_RECVMSG, [sock_fd as u64, &mut hdr as *mut Msghdr as u64, flags, 0, 0, 0]);
+    (rc, hdr)
+}
+
+fn set_passcred(fd: i32, on: i32) -> R {
+    eq(
+        "setsockopt SO_PASSCRED",
+        sys(SYS_SETSOCKOPT, [fd as u64, SOL_SOCKET, SO_PASSCRED, &on as *const i32 as u64, 4, 0]),
+        0,
+    )
+}
+
+fn get_passcred(fd: i32) -> Result<i32, Fail> {
+    let mut val = -1i32;
+    let mut len = 4i32;
+    eq(
+        "getsockopt SO_PASSCRED",
+        sys(
+            SYS_GETSOCKOPT,
+            [fd as u64, SOL_SOCKET, SO_PASSCRED, &mut val as *mut i32 as u64, &mut len as *mut i32 as u64, 0],
+        ),
+        0,
+    )?;
+    Ok(val)
+}
+
+/// C2: pass a pipe end and a unix socket across `fork`ed processes via
+/// `SCM_RIGHTS` and read through the received descriptors.
+fn check_c2_rights_across_fork() -> R {
+    let sv = socketpair(SOCK_STREAM)?;
+    let pid = ok("fork rights", sys(SYS_FORK, [0; 6]))? as i32;
+    if pid == 0 {
+        let _ = close(sv[0]);
+        let Ok(p) = pipe_nb() else {
+            exit_group(2);
+        };
+        if sys(SYS_WRITE, [p[1] as u64, b"pipe-msg".as_ptr() as u64, 8, 0, 0, 0]) != 8 {
+            exit_group(3);
+        }
+        let Ok(ds) = socketpair(SOCK_DGRAM) else {
+            exit_group(4);
+        };
+        if sys(SYS_SENDTO, [ds[0] as u64, b"sock-msg".as_ptr() as u64, 8, 0, 0, 0]) != 8 {
+            exit_group(5);
+        }
+        if send_rights(sv[1], b"F", &[p[0], ds[1]]) != 1 {
+            exit_group(6);
+        }
+        let _ = close(p[0]);
+        let _ = close(p[1]);
+        let _ = close(ds[0]);
+        let _ = close(ds[1]);
+        let _ = close(sv[1]);
+        exit_group(0);
+    }
+
+    let _ = close(sv[1]);
+    let mut status = 0i32;
+    eq("wait4 rights child", sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), i64::from(pid))?;
+    eq("rights child exit 0", i64::from(status), 0)?;
+
+    let mut data = [0u8; 8];
+    let mut ctl = [0u8; 64];
+    let (rc, hdr) = recv_msg(sv[0], &mut data, &mut ctl, 0);
+    eq("recvmsg rights across fork", rc, 1)?;
+    ensure("rights payload F", data[0] == b'F', i64::from(data[0]))?;
+    eq("rights no MSG_CTRUNC", i64::from(hdr.msg_flags & MSG_CTRUNC), 0)?;
+    eq("rights controllen", hdr.msg_controllen as i64, cmsg_space(8) as i64)?;
+    let cmsg_len = u64::from_le_bytes(ctl[0..8].try_into().unwrap());
+    let cmsg_level = i32::from_le_bytes(ctl[8..12].try_into().unwrap());
+    let cmsg_type = i32::from_le_bytes(ctl[12..16].try_into().unwrap());
+    eq("cmsg_len 24", cmsg_len as i64, 24)?;
+    eq("cmsg_level SOL_SOCKET", i64::from(cmsg_level), SOL_SOCKET as i64)?;
+    eq("cmsg_type SCM_RIGHTS", i64::from(cmsg_type), i64::from(SCM_RIGHTS))?;
+    let rx_pipe = i32::from_le_bytes(ctl[16..20].try_into().unwrap());
+    let rx_sock = i32::from_le_bytes(ctl[20..24].try_into().unwrap());
+
+    let mut buf = [0u8; 16];
+    eq("read received pipe", sys(SYS_READ, [rx_pipe as u64, buf.as_mut_ptr() as u64, 16, 0, 0, 0]), 8)?;
+    ensure("received pipe bytes", &buf[..8] == b"pipe-msg", 0)?;
+    // Child closed p[1], so next read sees EOF.
+    eq("received pipe EOF", sys(SYS_READ, [rx_pipe as u64, buf.as_mut_ptr() as u64, 16, 0, 0, 0]), 0)?;
+
+    eq("recv received sock", sys(SYS_RECVFROM, [rx_sock as u64, buf.as_mut_ptr() as u64, 16, 0, 0, 0]), 8)?;
+    ensure("received sock bytes", &buf[..8] == b"sock-msg", 0)?;
+
+    for fd in [rx_pipe, rx_sock, sv[0]] {
+        close(fd)?;
+    }
+    Ok(())
+}
+
+/// C2: `MSG_CMSG_CLOEXEC` sets `FD_CLOEXEC` on received descriptors (and
+/// omitting it leaves `FD_CLOEXEC` clear); a short control buffer sets
+/// `MSG_CTRUNC` and closes the extra descriptor (confirming pipe EOF).
+fn check_c2_cloexec_and_truncation() -> R {
+    let sv = socketpair(SOCK_SEQPACKET)?;
+    let p = pipe_nb()?;
+
+    // 1. MSG_CMSG_CLOEXEC vs plain recvmsg.
+    eq("send cloexec fd", send_rights(sv[0], b"A", &[p[0]]), 1)?;
+    eq("send plain fd", send_rights(sv[0], b"B", &[p[0]]), 1)?;
+
+    let mut data = [0u8; 8];
+    let mut ctl = [0u8; 64];
+    let (rc1, hdr1) = recv_msg(sv[1], &mut data, &mut ctl, MSG_CMSG_CLOEXEC);
+    eq("recv cloexec", rc1, 1)?;
+    eq("MSG_CMSG_CLOEXEC echoed", i64::from(hdr1.msg_flags & MSG_CMSG_CLOEXEC as u32), MSG_CMSG_CLOEXEC as i64)?;
+    let fd_clo = i32::from_le_bytes(ctl[16..20].try_into().unwrap());
+    eq("F_GETFD == FD_CLOEXEC", sys(SYS_FCNTL, [fd_clo as u64, F_GETFD, 0, 0, 0, 0]), FD_CLOEXEC)?;
+
+    let (rc2, hdr2) = recv_msg(sv[1], &mut data, &mut ctl, 0);
+    eq("recv plain", rc2, 1)?;
+    eq("no MSG_CMSG_CLOEXEC", i64::from(hdr2.msg_flags & MSG_CMSG_CLOEXEC as u32), 0)?;
+    let fd_plain = i32::from_le_bytes(ctl[16..20].try_into().unwrap());
+    eq("F_GETFD == 0", sys(SYS_FCNTL, [fd_plain as u64, F_GETFD, 0, 0, 0, 0]), 0)?;
+    for fd in [fd_clo, fd_plain, p[0], p[1]] {
+        close(fd)?;
+    }
+
+    // 2. Short control buffer: send [q[1], r[1]] into 20-byte ctl buffer (fits 1 fd + 16-byte header).
+    //    q[1] is delivered; r[1] is truncated and closed -> r[0] sees EOF once sender closes r[1].
+    let q = pipe_nb()?;
+    let r = pipe_nb()?;
+    eq("send 2 fds for trunc", send_rights(sv[0], b"T", &[q[1], r[1]]), 1)?;
+    close(q[1])?;
+    close(r[1])?;
+    // Before recvmsg, r[1] is still in flight -> r[0] sees EAGAIN (positive control).
+    let mut buf = [0u8; 8];
+    eq("r[0] alive while in flight", sys(SYS_READ, [r[0] as u64, buf.as_mut_ptr() as u64, 8, 0, 0, 0]), EAGAIN)?;
+
+    let mut short_ctl = [0u8; 20];
+    let (rc3, hdr3) = recv_msg(sv[1], &mut data, &mut short_ctl, 0);
+    eq("recvmsg short ctl", rc3, 1)?;
+    eq("short ctl sets MSG_CTRUNC", i64::from(hdr3.msg_flags & MSG_CTRUNC), i64::from(MSG_CTRUNC))?;
+    eq("short ctl len == 20", hdr3.msg_controllen as i64, 20)?;
+    let rx_q1 = i32::from_le_bytes(short_ctl[16..20].try_into().unwrap());
+    // Delivered descriptor q[1] works:
+    eq("write delivered q[1]", sys(SYS_WRITE, [rx_q1 as u64, b"ok".as_ptr() as u64, 2, 0, 0, 0]), 2)?;
+    eq("read q[0]", sys(SYS_READ, [q[0] as u64, buf.as_mut_ptr() as u64, 8, 0, 0, 0]), 2)?;
+    ensure("q bytes", &buf[..2] == b"ok", 0)?;
+    // Truncated extra descriptor r[1] was closed -> r[0] now sees EOF!
+    eq("truncated r[1] closed -> EOF", sys(SYS_READ, [r[0] as u64, buf.as_mut_ptr() as u64, 8, 0, 0, 0]), 0)?;
+
+    for fd in [rx_q1, q[0], r[0], sv[0], sv[1]] {
+        close(fd)?;
+    }
+    Ok(())
+}
+
+/// C2: `SCM_CREDENTIALS` with `SO_PASSCRED` (stream split on writer change,
+/// explicit override, `-ESRCH` for nonexistent pid, and autobind on `connect`/
+/// `send` with `SO_PASSCRED`).
+fn check_c2_credentials_passcred_and_autobind() -> R {
+    let my_pid = getpid();
+    let sv = socketpair(SOCK_STREAM)?;
+    eq("SO_PASSCRED default 0", i64::from(get_passcred(sv[1])?), 0)?;
+    set_passcred(sv[1], 1)?;
+    eq("SO_PASSCRED set 1", i64::from(get_passcred(sv[1])?), 1)?;
+
+    // Nonexistent pid in SCM_CREDENTIALS returns -ESRCH.
+    eq("bad pid -> ESRCH", send_creds(sv[0], b"no", Ucred { pid: 999_999, uid: 0, gid: 0 }), ESRCH)?;
+
+    // Queue three writes with changing credentials: default, explicit, default.
+    eq("write default 1", sys(SYS_WRITE, [sv[0] as u64, b"one".as_ptr() as u64, 3, 0, 0, 0]), 3)?;
+    eq("send explicit creds", send_creds(sv[0], b"two", Ucred { pid: my_pid, uid: 7, gid: 13 }), 3)?;
+    eq("write default 2", sys(SYS_WRITE, [sv[0] as u64, b"thr".as_ptr() as u64, 3, 0, 0, 0]), 3)?;
+
+    let mut data = [0u8; 16];
+    let mut ctl = [0u8; 64];
+    for (want_bytes, want_uid, want_gid) in [(b"one", 0u32, 0u32), (b"two", 7, 13), (b"thr", 0, 0)] {
+        let (rc, hdr) = recv_msg(sv[1], &mut data, &mut ctl, 0);
+        eq("passcred split read len", rc, 3)?;
+        ensure("passcred split bytes", &data[..3] == want_bytes, 0)?;
+        eq("passcred no MSG_CTRUNC", i64::from(hdr.msg_flags & MSG_CTRUNC), 0)?;
+        let cmsg_type = i32::from_le_bytes(ctl[12..16].try_into().unwrap());
+        eq("cmsg SCM_CREDENTIALS", i64::from(cmsg_type), i64::from(SCM_CREDENTIALS))?;
+        let pid = i32::from_le_bytes(ctl[16..20].try_into().unwrap());
+        let uid = u32::from_le_bytes(ctl[20..24].try_into().unwrap());
+        let gid = u32::from_le_bytes(ctl[24..28].try_into().unwrap());
+        eq("cred pid", i64::from(pid), i64::from(my_pid))?;
+        eq("cred uid", i64::from(uid), i64::from(want_uid))?;
+        eq("cred gid", i64::from(gid), i64::from(want_gid))?;
+    }
+    close(sv[0])?;
+    close(sv[1])?;
+
+    // Autobind on connect (stream) and sendto (dgram) with SO_PASSCRED.
+    let (sa, sa_len) = SockaddrUn::abstract_name(b"m9-c2-passcred-srv");
+    let srv = socket(SOCK_STREAM)?;
+    eq("bind passcred srv", bind(srv, &sa, sa_len), 0)?;
+    eq("listen passcred srv", listen(srv, 4), 0)?;
+    let cli = socket(SOCK_STREAM)?;
+    set_passcred(cli, 1)?;
+    eq("connect passcred cli", connect(cli, &sa, sa_len), 0)?;
+    let mut got_sa = SockaddrUn::unnamed();
+    let mut got_len = core::mem::size_of::<SockaddrUn>() as i32;
+    eq(
+        "getsockname passcred cli",
+        sys(
+            SYS_GETSOCKNAME,
+            [cli as u64, &mut got_sa as *mut SockaddrUn as u64, &mut got_len as *mut i32 as u64, 0, 0, 0],
+        ),
+        0,
+    )?;
+    eq("passcred connect autobind len 8", i64::from(got_len), 8)?;
+    eq("passcred connect leading NUL", i64::from(got_sa.sun_path[0]), 0)?;
+    close(cli)?;
+    close(srv)?;
+
+    let (dsa, dsa_len) = SockaddrUn::abstract_name(b"m9-c2-passcred-dg");
+    let dsrv = socket(SOCK_DGRAM)?;
+    eq("bind passcred dsrv", bind(dsrv, &dsa, dsa_len), 0)?;
+    let dcli = socket(SOCK_DGRAM)?;
+    set_passcred(dcli, 1)?;
+    eq(
+        "sendto passcred dcli",
+        sys(SYS_SENDTO, [dcli as u64, b"hi".as_ptr() as u64, 2, 0, &dsa as *const SockaddrUn as u64, dsa_len]),
+        2,
+    )?;
+    got_sa = SockaddrUn::unnamed();
+    got_len = core::mem::size_of::<SockaddrUn>() as i32;
+    eq(
+        "getsockname passcred dcli",
+        sys(
+            SYS_GETSOCKNAME,
+            [dcli as u64, &mut got_sa as *mut SockaddrUn as u64, &mut got_len as *mut i32 as u64, 0, 0, 0],
+        ),
+        0,
+    )?;
+    eq("passcred dgram autobind len 8", i64::from(got_len), 8)?;
+    close(dcli)?;
+    close(dsrv)?;
+    Ok(())
+}
+
+/// C2: with `RLIMIT_NOFILE` lowered to 8 and one descriptor a message, the
+/// ninth send succeeds and the tenth returns `-ETOOMANYREFS`.
+fn check_c2_inflight_cap_etoomanyrefs() -> R {
+    let mut orig = Rlimit64 { rlim_cur: 0, rlim_max: 0 };
+    eq("prlimit64 get NOFILE", sys(SYS_PRLIMIT64, [0, RLIMIT_NOFILE, 0, &mut orig as *mut Rlimit64 as u64, 0, 0]), 0)?;
+    let sv = socketpair(SOCK_DGRAM)?;
+    let p = pipe_nb()?;
+
+    let low = Rlimit64 { rlim_cur: 8, rlim_max: orig.rlim_max };
+    eq("prlimit64 set NOFILE=8", sys(SYS_PRLIMIT64, [0, RLIMIT_NOFILE, &low as *const Rlimit64 as u64, 0, 0, 0]), 0)?;
+
+    let res = (|| -> R {
+        for _ in 0..9 {
+            eq("send under/at cap (1..=9)", send_rights(sv[0], b"x", &[p[1]]), 1)?;
+        }
+        eq("10th send -> ETOOMANYREFS", send_rights(sv[0], b"x", &[p[1]]), ETOOMANYREFS)?;
+        Ok(())
+    })();
+
+    let _ = sys(SYS_PRLIMIT64, [0, RLIMIT_NOFILE, &orig as *const Rlimit64 as u64, 0, 0, 0]);
+    for fd in [sv[1], sv[0], p[0], p[1]] {
+        close(fd)?;
+    }
+    res
+}
+
+/// C2: unreachable in-flight cycle holding a pipe's write end is collected
+/// (positive control keeps one socket open -> EAGAIN; closing it collects the
+/// cycle -> EOF). Run in two rounds by `test_net.py` under section 15's leak rule.
+fn check_c2_unreachable_cycle() -> R {
+    let a = socketpair(SOCK_STREAM)?;
+    let b = socketpair(SOCK_STREAM)?;
+    let p = pipe_nb()?;
+
+    eq("send b[1]+p[1] into a[1]", send_rights(a[0], b"1", &[b[1], p[1]]), 1)?;
+    eq("send a[1] into b[1]", send_rights(b[0], b"2", &[a[1]]), 1)?;
+
+    for fd in [a[0], b[0], p[1], a[1]] {
+        close(fd)?;
+    }
+    let mut buf = [0u8; 8];
+    // Positive control: b[1] is still open -> cycle is reachable -> no EOF.
+    eq("reachable cycle -> EAGAIN", sys(SYS_READ, [p[0] as u64, buf.as_mut_ptr() as u64, 8, 0, 0, 0]), EAGAIN)?;
+    // Closing b[1] makes the cycle unreachable -> collector breaks it -> pipe sees EOF.
+    close(b[1])?;
+    eq("collected cycle -> EOF", sys(SYS_READ, [p[0] as u64, buf.as_mut_ptr() as u64, 8, 0, 0, 0]), 0)?;
+    close(p[0])?;
+    Ok(())
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
     // SAFETY: `argc`/`argv` come from the musl startup entry point.
@@ -1374,6 +1761,13 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             ("connected_recv_source_address", &check_connected_recv_source_address),
         ]),
         b"c1-blocked" => run_c1_blocked(),
+        b"c2" => run_checks(&[
+            ("scm_rights_across_fork", &check_c2_rights_across_fork),
+            ("scm_rights_cloexec_and_truncation", &check_c2_cloexec_and_truncation),
+            ("scm_credentials_passcred_and_autobind", &check_c2_credentials_passcred_and_autobind),
+            ("scm_rights_inflight_cap_etoomanyrefs", &check_c2_inflight_cap_etoomanyrefs),
+        ]),
+        b"c2-cycle" => run_checks(&[("scm_rights_unreachable_cycle", &check_c2_unreachable_cycle)]),
         _ => {
             say!("{USAGE}");
             USAGE_EXIT

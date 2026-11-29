@@ -366,7 +366,7 @@ impl KernelFile {
 
     /// Count of descriptors sharing this description, raising both `fd_refs`
     /// and the combined end-lifetime count (`dup`, `fork`, `exec`, and
-    /// `InFlightFile::clone`).
+    /// `InFlightFile::clone_for_peek`).
     /// Caller either holds the FD table lock with an existing counted
     /// descriptor, or already owns a counted `InFlightFile` (whose
     /// `fd_refs`/`end_refs` are guaranteed `> 0`).
@@ -378,13 +378,21 @@ impl KernelFile {
 
     /// Release one descriptor reference; if neither descriptors nor in-flight
     /// syscalls remain, runs [`Self::release_end`] once in thread context.
-    /// May take Lock 0: never hold locks 1–10 or OpenFile::pos here.
+    /// May take Lock 00/0: never hold locks 00–10 or OpenFile::pos here.
     pub fn dec_fd_ref(&self) -> u32 {
         let rem = self.inner.dec_fd_ref();
         if self.end_refs.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.release_end();
         }
         rem
+    }
+
+    /// Current combined end-lifetime reference count: open FD-table
+    /// descriptors, queued `SCM_RIGHTS` (`InFlightFile`) references, and
+    /// in-flight syscall (`IoFile`) references (used by `net::unix_gc` to
+    /// identify unix-socket GC candidates where `end_refs == inflight_count`).
+    pub fn end_refs(&self) -> u32 {
+        self.end_refs.load(Ordering::Acquire)
     }
 
     /// Current in-flight syscall reference count.
@@ -403,8 +411,13 @@ impl KernelFile {
     fn dec_io_ref(&self) {
         #[cfg(feature = "ktest")]
         self.io_refs.fetch_sub(1, Ordering::Relaxed);
-        if self.end_refs.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let prev = self.end_refs.fetch_sub(1, Ordering::AcqRel);
+        if prev == 1 {
             self.release_end();
+        } else if crate::net::unix_gc::has_inflight_unix()
+            && let Some(unix) = self.sock().and_then(|s| s.as_unix())
+        {
+            crate::net::unix_gc::maybe_collect_if_candidate(unix, prev - 1);
         }
     }
 
@@ -503,7 +516,9 @@ impl core::ops::Deref for IoFile {
     }
 }
 
-// Dropping may take Lock 0: no locks 1–10 or OpenFile::pos may be held.
+// Dropping may run `release_end` (Lock 00/0) and a full `unix_gc` collection
+// (`UNIX_GC` level 00c, Lock 0s, `Thread::deferred_release`): never hold any
+// 00a/00b/00c lock, Lock 0, `OpenFile::pos`, or any spinlock (locks 1–10).
 impl Drop for IoFile {
     fn drop(&mut self) {
         self.0.dec_io_ref();
@@ -1885,23 +1900,42 @@ impl Drop for RegisteredProcess {
     }
 }
 
-/// Release a removed/displaced descriptor from its original Files table.
+/// Release a removed/displaced descriptor from its original `Files` table.
 /// Every current member loses its POSIX locks on this inode; the last FD
-/// reference also releases flock. Exit separately sweeps its departing pid
-/// before leave drains the last table user's descriptors. No spinlock may
-/// be held: the inode lock precedes the Files leaf used to read members.
+/// reference also releases `flock`. Exit separately sweeps its departing pid
+/// before `leave` drains the last table user's descriptors.
+///
+/// May run `release_end` and a full `unix_gc` collection (`UNIX_GC` level 00c,
+/// Lock 0s, `Thread::deferred_release`): no 00a/00b/00c lock, Lock 0, or
+/// spinlock may be held. `Files::close` calls this under `close_access.read()`
+/// and `Files::leave` under `close_access.write()`, both of which precede 00c
+/// (`UNIX_GC` never touches `Files` or `close_access`).
 fn release_fd(files: &Files, file: FileRef) {
     let last = file.dec_fd_ref() == 0;
     release_locks(&file, LockOwners::Members(files), last);
+    if crate::net::unix_gc::has_inflight_unix()
+        && (crate::net::unix_gc::has_pending_gc() || file.sock().is_some_and(|s| s.as_unix().is_some()))
+    {
+        crate::net::unix_gc::request_or_collect();
+    }
 }
 
 /// Release one counted FD/end reference held by an [`crate::net::sock::InFlightFile`]
 /// dropped without being installed into a descriptor table (Linux v6.12 final
 /// `fput` -> `locks_remove_file`). When this was the last FD reference, releases
 /// description-owned `flock` locks outside every lock.
+///
+/// May run `release_end` and a full `unix_gc` collection (`UNIX_GC` level 00c,
+/// Lock 0s, `Thread::deferred_release`): no 00a/00b/00c lock, Lock 0, or
+/// spinlock may be held.
 pub fn release_inflight_file(file: FileRef) {
     if file.dec_fd_ref() == 0 {
         release_locks(&file, LockOwners::None, true);
+    }
+    if crate::net::unix_gc::has_inflight_unix()
+        && (crate::net::unix_gc::has_pending_gc() || file.sock().is_some_and(|s| s.as_unix().is_some()))
+    {
+        crate::net::unix_gc::request_or_collect();
     }
 }
 

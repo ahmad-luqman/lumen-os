@@ -10,6 +10,7 @@
 
 pub mod sock;
 pub mod unix;
+pub mod unix_gc;
 
 use alloc::boxed::Box;
 use lumen_net::Budget;

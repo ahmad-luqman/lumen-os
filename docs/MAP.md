@@ -678,12 +678,22 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `net/sock.rs` (#472: the generic socket file object: `SockKind`,
   `ShutdownHow`, `UserSpan`/`UserIovec`, `InFlightFile`, `SendIo` (with
   `named`), `RecvIo`, `RecvDone`, `SockOps` (with required `disconnect`),
+  constructor selection only in `sock.rs::create_socket`); `net/icmp.rs` (#483:
+  `socket`, `IcmpState`/`IcmpKind`, fallible preparation outside the stack lock,
+  ticketed datagram I/O with peek/truncation, ping/raw names and ICMPv6-specific
+  options incl. per-level `IPV6_CHECKSUM` (`SOL_RAW` vs `IPPROTO_IPV6`), ICMPv6
+  filter prefix storage, and ping/raw socket creation without `ping_group_range`;
+  lumen-net owns echo identifiers, receive filtering and raw IPv4 headers), and
+  `net/sock.rs` (#472, #479: the generic socket file object: `SockKind`,
+  `ShutdownHow`, `UserSpan`/`UserIovec`, `InFlightFile` (with `downgrade` and
+  `net`-private `clone_for_peek`), `SendIo` (with `named`), `RecvIo`,
+  `RecvDone`, `SockOps` (with required `disconnect` and defaulted `as_unix`),
   `block_on`, `sockfs` on `SOCK_DEV` `0:8` with `SockInode` reporting
   `S_IFSOCK` and `socket:[ino]`, `new_socket_file`, and
   `create_socket`/`create_socketpair` dispatching `AF_UNIX` to `net::unix`
   (#478), while inet `socketpair` returns `-EOPNOTSUPP` permanently and inet
-  `socket` returns `-EAFNOSUPPORT` until C3/C4/C6 plug in) and
-  `net/unix.rs` (M9 C1, #478: `UnixSocket` behind `SockOps` with immutable
+  `socket` returns `-EAFNOSUPPORT` until C3/C4/C6 plug in),
+  `net/unix.rs` (M9 C1/C2, #478, #479: `UnixSocket` behind `SockOps` with immutable
   `UnixType` and typed `UnixTransport` outside the lock for lock-free
   exhaustive dispatch; each transport holds one level-10c leaf lock with
   `Bind`, `PendingShutdown` surviving pre-connect/`Connecting` shutdowns, and
@@ -691,7 +701,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   Lock 0 `StreamPair`/`SeqpacketPair`/`DgramQueue`/`Listener`,
   level-10c `UNIX_BOUND` keyed by `(DevId, Ino)` with `BoundSocket` pins
   and `lock_id` checks against ext4 inode reuse; `UNIX_ABSTRACT` keyed
-  by `AbstractKey` (bytes and type), 5-hex-digit autobind locking per attempt,
+  by `AbstractKey` (bytes and type), 5-hex-digit autobind locking per attempt
+  (including `SO_PASSCRED` autobind on `connect`/`send`, #479),
   a shared listener accept loop releasing Lock 0 before wait/notify and
   ending blocked accepts on receive shutdown,
   deferred datagram peer queue-space relays, admission wakeups independent
@@ -704,12 +715,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   stream, seqpacket and datagram receives (bound path/abstract names, length 0
   for unbound senders and EOF),
   `SO_PEERCRED`/`SO_SNDBUF` (reconciled atomically under Lock 0 + state lock
-  on `Connecting -> Connected`), `PeerClosed` mapped to `-EPIPE` without
+  on `Connecting -> Connected`), `SO_PASSCRED` with stream writer-change
+  splitting and `SCM_CREDENTIALS` override, `SCM_RIGHTS` send/receive/`MSG_PEEK`
+  registered with `unix_gc` under Lock 0, `PurgeBatch`/`gc_for_each_queued_fd`/
+  `gc_purge` hooks for the collector, `PeerClosed` mapped to `-EPIPE` without
   `SIGPIPE` for seqpacket and `-ECONNREFUSED` (disconnecting the connected
   peer regardless of lookup path) for datagrams, `EMSGSIZE`/pending-reset/
   `SEND_SHUTDOWN`/sender-budget wait before datagram destination lookup
-  (re-resolving destination across every wait), a single
-  `dispose(impl Disposable)` boundary for C2 deferred disposal, and shared
+  (re-resolving destination across every wait), deferred disposal onto
+  `Thread::deferred_release`, and shared
   boot-sized socket memory charging via `charge_net_mem`. Regression ktests
   exercise blocked readers/writers/connect with lock-free assertions and
   state-change wakes, budget-before-peer-lookup and wait-loop revalidation,
@@ -717,7 +731,29 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   receive source-address reporting, unlocked drop disposal,
   credentials, error order, explicit dead-peer disconnect, datagram send
   resets and live peer names, abstract release with a live Arc and shared
-  budget diagnostics).
+  budget diagnostics), and
+  `net/unix_gc.rs` (M9 C2, #479: level-10c `UNIX_INFLIGHT` slab registry with
+  zero spinlock allocations, opaque `GcSlot`, `total_inflight`/`unix_inflight`
+  counters, and `gc_seq` bumped only when an `AF_UNIX` socket enters, leaves,
+  or is peek-cloned via `peek_clone`; `check_inflight_cap` enforcing soft
+  `RLIMIT_NOFILE` -> `-ETOOMANYREFS` after one synchronous GC pass;
+  `DeferredRelease` on `sched::Thread` unwinding deep chains iteratively
+  outside locks; level-00c `UNIX_GC` mark-and-sweep cycle collector with
+  `KernelFile::end_refs() == inflight_count` candidates, one Lock 0 at a time,
+  `gc_seq` recheck against CVE-2021-0920, bounded per-caller `MAX_GC_RESTARTS`
+  retry budget covering both inner `gc_seq` restarts and outer reruns with
+  warning and sticky `GC_PENDING` preserving concurrent `GC_RERUN`; ktests
+  cover unreachable cycles with positive control, per-fd counting and exact
+  heap return, `RLIMIT_NOFILE=8` ninth/tenth `-ETOOMANYREFS` and GC-rescue +
+  capped sendmsg path, 1000-socket chain non-recursive release drained before
+  `close` returns on a 64 KiB stack, epoll interest survival + `MSG_PEEK`
+  cloning + `gc_seq` movement + rights-boundary stream reads, `SO_PASSCRED`
+  splitting/autobind and listener inheritance across `accept`, listener
+  pending cycles + `gc_seq` restart/rescue, `purge_wakes_a_blocked_writer`
+  across stream/seqpacket/dgram/listener,
+  `restart_cap_prevents_livelock_and_non_unix_doesnt_bump_seq` incl.
+  `GC_PENDING` preservation, `snapshot_grows_vec_past_small_capacity`, and
+  `outer_rerun_budget_prevents_close_hang`).
 - `crates/lumen-demo`: fixed-point Mandelbrot, dealing image rows to CPUs
   in bands, and Game of Life with its patterns (host-tested; the `life`
   command's and the Life app's, a path dependency of `apps/`, #202).

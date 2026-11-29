@@ -41,6 +41,7 @@ use lumen_vfs::{
 use crate::linux::pipe::deliver_sigpipe;
 use crate::linux::{errno, process};
 use crate::net::sock::{InFlightFile, RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, SockPair, block_on};
+use crate::net::unix_gc;
 use crate::sync::{SleepMutex, SpinLock};
 use crate::time;
 use crate::vfs::{KernelLocks, KernelPollHead, tables};
@@ -84,19 +85,140 @@ impl<T: Disposable> Disposable for Option<T> {}
 impl<A: Disposable, B: Disposable> Disposable for (A, B) {}
 
 /// Dispose of detached payloads/control data outside every socket lock.
-/// C2 replaces this boundary with deferred disposal onto the current
-/// thread's deferred-release list (ARCHITECTURE section 10).
+/// For `InFlightFile`-carrying batches, use [`drain_undelivered`] or
+/// `unix_gc::defer_and_drain` so descriptor drops unwind iteratively on the
+/// current thread's deferred-release list (ARCHITECTURE section 10).
 fn dispose(undelivered: impl Disposable) {
     drop(undelivered);
 }
 
 fn drain_undelivered(mut undelivered: lumen_unix::DgramUndelivered<InFlightFile, (), DgramSender>) {
-    while let Some(item) = undelivered.pop_next() {
+    let mut rights = Vec::new();
+    while let Some(mut item) = undelivered.pop_next() {
         let len = item.len();
+        if let Some(mut anc) = item.ancillary.take() {
+            rights.extend(anc.drain_fds());
+        }
         item.sender.refund(len);
         dispose((item.payload, item.ancillary));
     }
     dispose(undelivered);
+    unix_gc::defer_and_drain(rights, true);
+}
+
+/// Detached rights, datagram budget refunds, and poll notifications collected
+/// during a `unix_gc` purge while `UNIX_GC` is held, to be applied and dropped
+/// strictly after `UNIX_GC` is released.
+pub(super) struct PurgeBatch {
+    rights: Vec<InFlightFile>,
+    dgram_refunds: Vec<(DgramSender, usize)>,
+    wakes: Vec<(KernelPollHead, PollMask)>,
+}
+
+impl PurgeBatch {
+    pub(super) const fn new() -> Self {
+        Self { rights: Vec::new(), dgram_refunds: Vec::new(), wakes: Vec::new() }
+    }
+
+    /// Take detached `InFlightFile`s for deferred drop outside `UNIX_GC`.
+    pub(super) fn take_rights(&mut self) -> Vec<InFlightFile> {
+        core::mem::take(&mut self.rights)
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(super) fn wake_count(&self) -> usize {
+        self.wakes.len()
+    }
+
+    /// Run all datagram sender refunds and readiness notifications outside
+    /// `UNIX_GC` and after purged rights have been closed/dropped.
+    pub(super) fn finish_notifications(self) {
+        for (sender, len) in self.dgram_refunds {
+            sender.refund(len);
+        }
+        for (poll, mask) in self.wakes {
+            poll.notify(mask);
+        }
+    }
+}
+
+/// Extract received `SCM_RIGHTS` on a consuming receive under Lock 0,
+/// unregistering fds from `UNIX_INFLIGHT` without allocating. Drop any
+/// returned [`unix_gc::OldRegistryStorage`] outside Lock 0.
+fn take_inflight_rights(anc: Ancillary<InFlightFile>) -> (Vec<InFlightFile>, Option<unix_gc::OldRegistryStorage>) {
+    if anc.fds.is_empty() {
+        return (Vec::new(), None);
+    }
+    let old_reg = unix_gc::unregister_inflight(&anc.fds);
+    (anc.fds, old_reg)
+}
+
+/// Clone `SCM_RIGHTS` on a `MSG_PEEK` receive under Lock 0 through
+/// `unix_gc::peek_clone` (which bumps `gc_seq` for unix sockets, preventing
+/// CVE-2021-0920). Never returns an `OldRegistryStorage`.
+fn peek_inflight_rights(anc: &Ancillary<InFlightFile>) -> Result<Vec<InFlightFile>, u32> {
+    if anc.fds.is_empty() {
+        return Ok(Vec::new());
+    }
+    unix_gc::peek_clone(&anc.fds)
+}
+
+/// Extract received `SCM_RIGHTS` under Lock 0 for helpers that serve both
+/// consuming and `MSG_PEEK` receives (the caller always drops any returned
+/// `OldRegistryStorage` outside Lock 0).
+fn extract_inflight_rights(
+    anc: Option<RecvAncillary<'_, InFlightFile>>,
+) -> Result<(Vec<InFlightFile>, Option<unix_gc::OldRegistryStorage>), u32> {
+    match anc {
+        None => Ok((Vec::new(), None)),
+        Some(RecvAncillary::Owned(anc)) => Ok(take_inflight_rights(anc)),
+        Some(RecvAncillary::Peeked(anc)) => Ok((peek_inflight_rights(anc)?, None)),
+    }
+}
+
+/// Reserve `UNIX_INFLIGHT` capacity outside Lock 0 for `fds` about to be sent.
+fn reserve_for_fds(fds: &[InFlightFile]) {
+    if !fds.is_empty() {
+        unix_gc::reserve_inflight(unix_gc::count_unix_files(fds));
+    }
+}
+
+enum RegisteredSend<T, O> {
+    Done(O, Option<unix_gc::OldRegistryStorage>),
+    NeedGcCap(T, usize),
+}
+
+/// Under Lock 0, register `fds_of(&payload)` in `UNIX_INFLIGHT`, run
+/// `do_send(payload)`, and roll back `UNIX_INFLIGHT` if `do_send` did not
+/// queue the message (`rollback_fds` returns the unqueued fds). Drop any
+/// returned `OldRegistryStorage` after releasing Lock 0.
+fn send_with_inflight<T, O>(
+    payload: T,
+    fds_of: impl FnOnce(&T) -> &[InFlightFile],
+    do_send: impl FnOnce(T) -> O,
+    rollback_fds: impl FnOnce(&O) -> Option<&[InFlightFile]>,
+) -> RegisteredSend<T, O> {
+    let fds = fds_of(&payload);
+    if fds.is_empty() {
+        return RegisteredSend::Done(do_send(payload), None);
+    }
+    if let Err(need) = unix_gc::try_register_inflight(fds) {
+        return RegisteredSend::NeedGcCap(payload, need);
+    }
+    let outcome = do_send(payload);
+    let old_reg = rollback_fds(&outcome).and_then(unix_gc::unregister_inflight);
+    RegisteredSend::Done(outcome, old_reg)
+}
+
+fn dgram_send_returned_fds<A, S>(outcome: &DgramSendOutcome<InFlightFile, A, S>) -> Option<&[InFlightFile]> {
+    match outcome {
+        DgramSendOutcome::Sent(_) => None,
+        DgramSendOutcome::MessageTooLong(d)
+        | DgramSendOutcome::BrokenPipe(d)
+        | DgramSendOutcome::PeerClosed(d)
+        | DgramSendOutcome::NeedSlot(d)
+        | DgramSendOutcome::WouldBlock(d) => d.ancillary.as_ref().map(|a| a.fds.as_slice()),
+    }
 }
 
 fn partial(bytes: usize, error: u32) -> Result<usize, u32> {
@@ -692,6 +814,14 @@ impl DgramQueueCharged {
         let charge = swap_if_grew(self.queue.slot_capacity() != before, &mut self.slot_charge, charge);
         (old, charge)
     }
+
+    fn unregister_inflight(&self) -> Option<unix_gc::OldRegistryStorage> {
+        if self.queue.in_flight_fds() > 0 {
+            unix_gc::unregister_inflight_with(|unreg| self.queue.for_each_queued_fd(unreg))
+        } else {
+            None
+        }
+    }
 }
 
 impl AsMut<DgramQueue<InFlightFile, (), DgramSender>> for DgramQueueCharged {
@@ -866,11 +996,19 @@ struct UnixCommon {
     rcvbuf: usize,
     rcvtimeo: Timeout,
     sndtimeo: Timeout,
+    passcred: bool,
 }
 
 impl UnixCommon {
     fn new(bind: Bind, sndbuf: usize) -> Self {
-        Self { bind, sndbuf, rcvbuf: DEFAULT_SNDBUF, rcvtimeo: Timeout::Infinite, sndtimeo: Timeout::Infinite }
+        Self {
+            bind,
+            sndbuf,
+            rcvbuf: DEFAULT_SNDBUF,
+            rcvtimeo: Timeout::Infinite,
+            sndtimeo: Timeout::Infinite,
+            passcred: false,
+        }
     }
 }
 
@@ -912,10 +1050,13 @@ pub struct UnixSocket {
     poll: KernelPollHead,
     transport: UnixTransport,
     self_weak: Weak<UnixSocket>,
+    /// Opaque `UNIX_INFLIGHT` slot index managed strictly by `unix_gc`.
+    gc_slot: unix_gc::GcSlot,
 }
 
 /// The common lifecycle of a connected transport. Protocol data I/O stays
-/// in the stream/seqpacket routines; C2 can share teardown and rights disposal.
+/// in the stream/seqpacket routines; C2 shares teardown, GC traversal/purge,
+/// and deferred rights disposal.
 trait ConnPair: Sized + Send + 'static {
     type Undelivered: Disposable;
     const UNIX_TYPE: UnixType;
@@ -928,7 +1069,33 @@ trait ConnPair: Sized + Send + 'static {
     fn set_sndbuf(&mut self, end: End, size: usize) -> Result<bool, u32>;
     fn take_error(&mut self, end: End) -> bool;
     fn fionread(&self, end: End) -> usize;
-    fn close(&mut self, end: End, reset: bool) -> (Self::Undelivered, bool);
+    fn is_closed(&self, end: End) -> bool;
+    fn recv_in_flight_fds(&self, end: End) -> usize;
+    fn close_raw(&mut self, end: End, reset: bool) -> (Self::Undelivered, bool);
+    fn drain_undelivered_rights(undel: Self::Undelivered, out: &mut Vec<InFlightFile>);
+    fn for_each_queued_fd(&self, end: End, f: &mut dyn FnMut(&InFlightFile));
+    /// Empty `end`'s receive queue and return `(undelivered, wake_peer)`.
+    fn purge_recv_raw(&mut self, end: End) -> (Self::Undelivered, bool);
+
+    fn unregister_recv_inflight(&self, end: End) -> Option<unix_gc::OldRegistryStorage> {
+        if self.recv_in_flight_fds(end) > 0 {
+            unix_gc::unregister_inflight_with(|unreg| self.for_each_queued_fd(end, unreg))
+        } else {
+            None
+        }
+    }
+
+    fn close(&mut self, end: End, reset: bool) -> (Self::Undelivered, bool, Option<unix_gc::OldRegistryStorage>) {
+        let old_reg = if !self.is_closed(end) { self.unregister_recv_inflight(end) } else { None };
+        let (undel, error) = self.close_raw(end, reset);
+        (undel, error, old_reg)
+    }
+
+    fn purge_recv(&mut self, end: End) -> (Self::Undelivered, bool, Option<unix_gc::OldRegistryStorage>) {
+        let old_reg = self.unregister_recv_inflight(end);
+        let (undel, wake_peer) = self.purge_recv_raw(end);
+        (undel, wake_peer, old_reg)
+    }
 }
 
 impl ConnPair for StreamPairCharged {
@@ -964,10 +1131,35 @@ impl ConnPair for StreamPairCharged {
     fn fionread(&self, end: End) -> usize {
         self.pair.readable_bytes(end)
     }
-    fn close(&mut self, end: End, reset: bool) -> (Self::Undelivered, bool) {
+    fn is_closed(&self, end: End) -> bool {
+        self.pair.is_closed(end)
+    }
+    fn recv_in_flight_fds(&self, end: End) -> usize {
+        self.pair.recv_in_flight_fds(end)
+    }
+    fn close_raw(&mut self, end: End, reset: bool) -> (Self::Undelivered, bool) {
         let undel = if reset { self.pair.close_reset(end) } else { self.pair.close(end) };
         let error = reset || undel.had_unread_bytes();
         (undel, error)
+    }
+    fn drain_undelivered_rights(mut undel: Self::Undelivered, out: &mut Vec<InFlightFile>) {
+        while let Some(fd) = undel.pop_fd() {
+            out.push(fd);
+        }
+        dispose(undel);
+    }
+    fn for_each_queued_fd(&self, end: End, f: &mut dyn FnMut(&InFlightFile)) {
+        self.pair.for_each_queued_fd(end, f);
+    }
+    fn purge_recv_raw(&mut self, end: End) -> (Self::Undelivered, bool) {
+        let peer = end.peer();
+        let before_space = self.pair.send_space(peer);
+        let was_writable = self.pair.readiness(peer).writable;
+        let undel = self.pair.purge_recv(end);
+        let after_space = self.pair.send_space(peer);
+        let wake_peer =
+            (!was_writable && self.pair.readiness(peer).writable) || stream_space_opened(before_space, after_space);
+        (undel, wake_peer)
     }
 }
 
@@ -1003,18 +1195,46 @@ impl ConnPair for SeqpacketPairCharged {
     fn fionread(&self, end: End) -> usize {
         self.pair.fionread(end)
     }
-    fn close(&mut self, end: End, reset: bool) -> (Self::Undelivered, bool) {
+    fn is_closed(&self, end: End) -> bool {
+        self.pair.is_closed(end)
+    }
+    fn recv_in_flight_fds(&self, end: End) -> usize {
+        self.pair.recv_in_flight_fds(end)
+    }
+    fn close_raw(&mut self, end: End, reset: bool) -> (Self::Undelivered, bool) {
         let undel = if reset { self.pair.close_reset(end) } else { self.pair.close(end) };
         let error = reset || undel.had_dropped();
         (undel, error)
+    }
+    fn drain_undelivered_rights(mut undel: Self::Undelivered, out: &mut Vec<InFlightFile>) {
+        while let Some(mut item) = undel.pop_next() {
+            if let Some(mut anc) = item.ancillary.take() {
+                out.extend(anc.drain_fds());
+            }
+            dispose(item);
+        }
+        dispose(undel);
+    }
+    fn for_each_queued_fd(&self, end: End, f: &mut dyn FnMut(&InFlightFile)) {
+        self.pair.for_each_queued_fd(end, f);
+    }
+    fn purge_recv_raw(&mut self, end: End) -> (Self::Undelivered, bool) {
+        let peer = end.peer();
+        let was_blocked = !self.pair.can_admit(peer);
+        let undel = self.pair.purge_recv(end);
+        let wake_peer = undel.wake_writers() || (was_blocked && self.pair.can_admit(peer));
+        (undel, wake_peer)
     }
 }
 
 impl<P: ConnPair> UnixConn<P> {
     fn release(&self, end: End, reset: bool) {
-        let (undel, error) = self.pair.lock().close(end, reset);
+        let (undel, error, old_reg) = self.pair.lock().close(end, reset);
+        drop(old_reg);
         self.poll_for(end.peer()).notify(if error { PEER_HUP | PollMask::ERR } else { PEER_HUP });
-        dispose(undel);
+        let mut rights = Vec::new();
+        P::drain_undelivered_rights(undel, &mut rights);
+        unix_gc::defer_and_drain(rights, true);
     }
 }
 
@@ -1071,47 +1291,63 @@ fn recv_from_name(name: UnixName) -> Option<SockAddr> {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-enum StreamZero {
+enum StreamZero<R = ()> {
     /// A queued head segment was observed (`unix_copy_addr` runs).
-    Data,
+    Data { sender: UnixUcred, rights: R },
     /// Queue empty and at EOF or zero-buffer short-circuit (no skb read).
     Eof,
     /// Queue empty and peer may still write.
     WouldBlock,
 }
 
-enum StreamStep {
-    Copied { copied: usize, faulted_short: bool, wake_peer: bool },
+enum StreamStep<R = ()> {
+    Copied {
+        copied: usize,
+        faulted_short: bool,
+        wake_peer: bool,
+        sender: UnixUcred,
+        rights: R,
+    },
+    /// Stopped before consuming because the next segment's writer changed
+    /// under `SO_PASSCRED`.
+    CredChanged,
     Eof,
 }
 
-fn recv_stream_zero_once<F>(
+fn recv_stream_zero_once<F, R, G>(
     pair: &SleepMutex<impl AsMut<StreamPair<F>>>,
     end: End,
     peek: bool,
-) -> Result<StreamZero, u32> {
-    let (done, owned_anc) = {
+    check_creds: bool,
+    on_ancillary: impl FnOnce(Option<RecvAncillary<'_, F>>) -> Result<(R, G), u32>,
+) -> Result<StreamZero<R>, u32> {
+    let (done, guard_drop) = {
         let mut g = pair.lock();
-        match g.as_mut().recv(end, &mut [], peek, false) {
-            StreamRecvOutcome::Data { ancillary, .. } => {
-                Ok((StreamZero::Data, ancillary.and_then(RecvAncillary::into_owned)))
+        match g.as_mut().recv(end, &mut [], peek, check_creds) {
+            StreamRecvOutcome::Data { sender, ancillary, .. } => {
+                let (rights, guard_drop) = on_ancillary(ancillary)?;
+                Ok((StreamZero::Data { sender, rights }, Some(guard_drop)))
             }
             StreamRecvOutcome::ZeroBuffer | StreamRecvOutcome::Eof => Ok((StreamZero::Eof, None)),
             StreamRecvOutcome::Reset => Err(errno::ECONNRESET),
             StreamRecvOutcome::WouldBlock => Ok((StreamZero::WouldBlock, None)),
         }
     }?;
-    dispose(owned_anc);
+    drop(guard_drop);
     Ok(done)
 }
 
-fn recv_stream_consume_once<F>(
+#[allow(clippy::too_many_arguments)]
+fn recv_stream_consume_once<F, R, G>(
     pair: &SleepMutex<impl AsMut<StreamPair<F>>>,
     end: End,
     kbuf: &mut [u8],
     stop_when_empty: bool,
+    check_creds: bool,
+    expected_sender: Option<UnixUcred>,
     copy_out: impl FnOnce(&[u8]) -> usize,
-) -> Result<StreamStep, u32> {
+    on_ancillary: impl FnOnce(Option<RecvAncillary<'_, F>>) -> Result<(R, G), u32>,
+) -> Result<StreamStep<R>, u32> {
     let step = {
         let mut g = pair.lock();
         let p = g.as_mut();
@@ -1123,29 +1359,39 @@ fn recv_stream_consume_once<F>(
         }
         let peer = end.peer();
         let before_space = p.send_space(peer);
-        let peeked = match p.recv(end, kbuf, true, false) {
-            StreamRecvOutcome::Data { bytes, .. } => Ok(Some(bytes)),
+        let peeked = match p.recv(end, kbuf, true, check_creds) {
+            StreamRecvOutcome::Data { bytes, sender, .. } => Ok(Some((bytes, sender))),
             StreamRecvOutcome::Eof | StreamRecvOutcome::ZeroBuffer => Ok(None),
             StreamRecvOutcome::Reset => Err(errno::ECONNRESET),
             StreamRecvOutcome::WouldBlock => Err(errno::EAGAIN),
         };
         match peeked {
-            Ok(Some(n)) if n > 0 => {
+            Ok(Some((n, peek_sender))) if n > 0 => {
+                if check_creds && expected_sender.is_some_and(|exp| exp != peek_sender) {
+                    return Ok(StreamStep::CredChanged);
+                }
                 let copied = copy_out(&kbuf[..n]);
                 if copied == 0 {
                     Err(errno::EFAULT)
                 } else {
-                    let (wake_writer, owned_anc) = match p.recv(end, &mut kbuf[..copied], false, false) {
-                        StreamRecvOutcome::Data { wake_writer, ancillary, .. } => {
-                            (wake_writer, ancillary.and_then(RecvAncillary::into_owned))
+                    let (wake_writer, sender, anc) = match p.recv(end, &mut kbuf[..copied], false, check_creds) {
+                        StreamRecvOutcome::Data { wake_writer, sender, ancillary, .. } => {
+                            (wake_writer, sender, ancillary)
                         }
-                        _ => (false, None),
+                        _ => (false, peek_sender, None),
                     };
+                    let (rights, guard_drop) = on_ancillary(anc)?;
                     let after_space = p.send_space(peer);
                     let unblocked = stream_space_opened(before_space, after_space);
                     Ok((
-                        StreamStep::Copied { copied, faulted_short: copied < n, wake_peer: wake_writer || unblocked },
-                        owned_anc,
+                        StreamStep::Copied {
+                            copied,
+                            faulted_short: copied < n,
+                            wake_peer: wake_writer || unblocked,
+                            sender,
+                            rights,
+                        },
+                        Some(guard_drop),
                     ))
                 }
             }
@@ -1154,30 +1400,33 @@ fn recv_stream_consume_once<F>(
         }
     };
     match step {
-        Ok((done, owned_anc)) => {
-            dispose(owned_anc);
+        Ok((done, guard_drop)) => {
+            drop(guard_drop);
             Ok(done)
         }
         Err(e) => Err(e),
     }
 }
 
-struct SeqpacketDequeue<S> {
+struct SeqpacketDequeue<S, R> {
     copied: usize,
     full_len: usize,
     truncated: bool,
+    cred: UnixUcred,
     sender: Option<S>,
+    rights: R,
     wake_writer: bool,
     unblocked: bool,
 }
 
-fn recv_seqpacket_once<F, S>(
+fn recv_seqpacket_once<F, S, R, G>(
     pair: &SleepMutex<impl AsMut<SeqpacketPair<F, S>>>,
     end: End,
     max_len: usize,
     peek: bool,
     copy: impl FnOnce(&[u8]) -> Result<(), u32>,
-) -> Result<Option<SeqpacketDequeue<S>>, u32> {
+    on_ancillary: impl FnOnce(Option<RecvAncillary<'_, F>>) -> Result<(R, G), u32>,
+) -> Result<Option<SeqpacketDequeue<S, R>>, u32> {
     let step = {
         let mut g = pair.lock();
         let p = g.as_mut();
@@ -1187,19 +1436,28 @@ fn recv_seqpacket_once<F, S>(
                 copied,
                 full_len,
                 truncated,
+                cred,
                 sender,
                 ancillary,
                 wake_writer,
                 reclaimed,
-                ..
             } => {
                 let owned_sender = sender.into_owned();
-                let owned_anc = ancillary.and_then(RecvAncillary::into_owned);
+                let (rights, guard_drop) = on_ancillary(ancillary)?;
                 let unblocked = !peek && was_blocked && p.can_admit(end.peer());
                 Ok(Some((
-                    SeqpacketDequeue { copied, full_len, truncated, sender: owned_sender, wake_writer, unblocked },
+                    SeqpacketDequeue {
+                        copied,
+                        full_len,
+                        truncated,
+                        cred,
+                        sender: owned_sender,
+                        rights,
+                        wake_writer,
+                        unblocked,
+                    },
                     reclaimed,
-                    owned_anc,
+                    guard_drop,
                 )))
             }
             SeqpacketRecvOutcome::Reset => Err(errno::ECONNRESET),
@@ -1208,8 +1466,9 @@ fn recv_seqpacket_once<F, S>(
         }
     };
     match step {
-        Ok(Some((done, reclaimed, owned_anc))) => {
-            dispose((reclaimed, owned_anc));
+        Ok(Some((done, reclaimed, guard_drop))) => {
+            dispose(reclaimed);
+            drop(guard_drop);
             Ok(Some(done))
         }
         Ok(None) => Ok(None),
@@ -1217,37 +1476,59 @@ fn recv_seqpacket_once<F, S>(
     }
 }
 
-struct DgramDequeue<S> {
+struct DgramDequeue<S, R> {
     copied: usize,
     full_len: usize,
     truncated: bool,
     from: Option<SockAddr>,
+    cred: UnixUcred,
     sender: Option<S>,
+    rights: R,
     wake_writers: bool,
 }
 
-fn recv_dgram_once<F, A, S>(
+fn recv_dgram_once<F, A, S, R, G>(
     queue: &SleepMutex<impl AsMut<DgramQueue<F, A, S>>>,
     max_len: usize,
     peek: bool,
     nonblock: bool,
     sender_from: impl FnOnce(&S) -> Option<SockAddr>,
     copy: impl FnOnce(&[u8]) -> Result<(), u32>,
-) -> Result<Option<DgramDequeue<S>>, u32> {
+    on_ancillary: impl FnOnce(Option<RecvAncillary<'_, F>>) -> Result<(R, G), u32>,
+) -> Result<Option<DgramDequeue<S, R>>, u32> {
     let step = {
         let mut g = queue.lock();
         match g.as_mut().recv_with(max_len, peek, copy)? {
             DgramRecvOutcome::Data {
-                copied, full_len, truncated, sender, ancillary, wake_writers, reclaimed, ..
+                copied,
+                full_len,
+                truncated,
+                sender,
+                cred,
+                ancillary,
+                wake_writers,
+                reclaimed,
+                ..
             } => {
                 // Read the sender's live bound address under Lock 0 (Lock 0 ->
                 // level-10c leaf), matching `unix_copy_addr(msg, skb->sk)`
                 // (Linux v6.12 net/unix/af_unix.c:2402-2410,2474-2478).
                 let from = sender_from(sender.as_ref());
+                let owned_sender = sender.into_owned();
+                let (rights, guard_drop) = on_ancillary(ancillary)?;
                 Ok(Some((
-                    DgramDequeue { copied, full_len, truncated, from, sender: sender.into_owned(), wake_writers },
+                    DgramDequeue {
+                        copied,
+                        full_len,
+                        truncated,
+                        from,
+                        cred,
+                        sender: owned_sender,
+                        rights,
+                        wake_writers,
+                    },
                     reclaimed,
-                    ancillary.and_then(RecvAncillary::into_owned),
+                    guard_drop,
                 )))
             }
             DgramRecvOutcome::Reset => Err(errno::ECONNRESET),
@@ -1263,8 +1544,9 @@ fn recv_dgram_once<F, A, S>(
         }
     };
     match step {
-        Ok(Some((done, reclaimed, owned_anc))) => {
-            dispose((reclaimed, owned_anc));
+        Ok(Some((done, reclaimed, guard_drop))) => {
+            dispose(reclaimed);
+            drop(guard_drop);
             Ok(Some(done))
         }
         Ok(None) => Ok(None),
@@ -1281,7 +1563,155 @@ impl UnixSocket {
             poll,
             transport,
             self_weak: Weak::clone(weak),
+            gc_slot: unix_gc::GcSlot::new(),
         })
+    }
+
+    pub(super) fn gc_slot(&self) -> &unix_gc::GcSlot {
+        &self.gc_slot
+    }
+
+    /// Clone a listener's pending connections into `conns`, pre-allocating
+    /// outside the listener's Lock 0 so no allocation happens under Lock 0.
+    fn snapshot_listener_conns_into<P: ConnPair>(
+        l: &UnixListener<Arc<UnixConn<P>>>,
+        conns: &mut Vec<Arc<UnixConn<P>>>,
+    ) {
+        loop {
+            conns.clear();
+            let need = l.inner.lock().listener.pending_len();
+            if need == 0 {
+                return;
+            }
+            if conns.capacity() < need {
+                conns.reserve(need);
+            }
+            let g = l.inner.lock();
+            if g.listener.pending_len() <= conns.capacity() {
+                conns.extend(g.listener.pending().cloned());
+                return;
+            }
+        }
+    }
+
+    fn snapshot_listener_conns<P: ConnPair>(l: &UnixListener<Arc<UnixConn<P>>>) -> Vec<Arc<UnixConn<P>>> {
+        let mut conns = Vec::new();
+        Self::snapshot_listener_conns_into(l, &mut conns);
+        conns
+    }
+
+    /// Test seam exercising [`Self::snapshot_listener_conns_into`] with a
+    /// caller-supplied initial capacity.
+    #[cfg(feature = "ktest")]
+    pub(super) fn ktest_snapshot_listener_with_cap(&self, initial_cap: usize) -> Option<(usize, usize)> {
+        let UnixTransport::Stream(st) = &self.transport else {
+            return None;
+        };
+        let ConnPhase::Listening(l) = Self::phase_of(st) else {
+            return None;
+        };
+        let mut conns = Vec::with_capacity(initial_cap);
+        Self::snapshot_listener_conns_into(&l, &mut conns);
+        Some((conns.len(), conns.capacity()))
+    }
+
+    fn gc_walk_pair<P: ConnPair>(state: &SpinLock<ConnState<P>>, f: &mut dyn FnMut(&InFlightFile)) {
+        match Self::phase_of(state) {
+            ConnPhase::Connected { conn, end } => conn.pair.lock().for_each_queued_fd(end, f),
+            ConnPhase::Listening(l) => {
+                let conns = Self::snapshot_listener_conns(&l);
+                for conn in &conns {
+                    conn.pair.lock().for_each_queued_fd(End::B, f);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn purge_conn_end<P: ConnPair>(conn: &UnixConn<P>, end: End, batch: &mut PurgeBatch) {
+        let (undel, wake_peer, old_reg) = conn.pair.lock().purge_recv(end);
+        drop(old_reg);
+        if wake_peer {
+            // Linux v6.12 net/unix/af_unix.c:1872-1885 (`unix_destruct_scm` ->
+            // `sock_wfree` -> `unix_write_space` at 559) wakes peer writers
+            // when purged skbs free send space.
+            batch.wakes.push((conn.poll_for(end.peer()).clone(), PollMask::OUT | PollMask::WRNORM));
+        }
+        P::drain_undelivered_rights(undel, &mut batch.rights);
+    }
+
+    fn gc_purge_pair<P: ConnPair>(state: &SpinLock<ConnState<P>>, batch: &mut PurgeBatch) {
+        match Self::phase_of(state) {
+            ConnPhase::Connected { conn, end } => Self::purge_conn_end(&conn, end, batch),
+            ConnPhase::Listening(l) => {
+                let conns = Self::snapshot_listener_conns(&l);
+                for conn in &conns {
+                    Self::purge_conn_end(conn, End::B, batch);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Visit every in-flight `SCM_RIGHTS` file reference queued in this
+    /// socket's receive queue (or in a listener's pending connections' server
+    /// receive queues), taking one Lock 0 at a time (for `unix_gc`).
+    pub(super) fn gc_for_each_queued_fd(&self, mut f: impl FnMut(&InFlightFile)) {
+        match &self.transport {
+            UnixTransport::Stream(st) => Self::gc_walk_pair(st, &mut f),
+            UnixTransport::Seqpacket(st) => Self::gc_walk_pair(st, &mut f),
+            UnixTransport::Dgram { ep, .. } => ep.queue.lock().queue.for_each_queued_fd(f),
+        }
+    }
+
+    /// Empty this socket's receive queue(s) without altering shutdown, close,
+    /// or reset state, unregistering drained fds from `UNIX_INFLIGHT` under
+    /// Lock 0 and collecting detached rights/refunds into `batch` to be
+    /// applied and dropped after `UNIX_GC` is released.
+    pub(super) fn gc_purge(&self, batch: &mut PurgeBatch) {
+        match &self.transport {
+            UnixTransport::Stream(st) => Self::gc_purge_pair(st, batch),
+            UnixTransport::Seqpacket(st) => Self::gc_purge_pair(st, batch),
+            UnixTransport::Dgram { ep, .. } => {
+                let (mut purged, old_reg) = {
+                    let mut g = ep.queue.lock();
+                    let old_reg = g.unregister_inflight();
+                    (g.queue.purge(), old_reg)
+                };
+                drop(old_reg);
+                if purged.wake_writers() {
+                    batch.wakes.push((ep.write_waiter.0.clone(), PollMask::OUT));
+                }
+                while let Some(mut item) = purged.pop_next() {
+                    let len = item.len();
+                    if let Some(mut anc) = item.ancillary.take() {
+                        batch.rights.extend(anc.drain_fds());
+                    }
+                    batch.dgram_refunds.push((item.sender, len));
+                    dispose((item.payload, item.ancillary));
+                }
+                dispose(purged);
+            }
+        }
+    }
+
+    /// Autobind an unbound socket when `SO_PASSCRED` is set (Linux v6.12
+    /// `net/unix/af_unix.c`: `unix_dgram_connect` 1434-1438,
+    /// `unix_stream_connect` 1555-1559, `unix_dgram_sendmsg` 2006-2010, and
+    /// `unix_seqpacket_sendmsg` handing off to `unix_dgram_sendmsg` at 2390).
+    fn autobind_if_passcred(&self) -> Result<(), u32> {
+        let need = self.with_common_mut(|common, closed| {
+            if common.passcred && matches!(common.bind, Bind::Unbound) && !closed {
+                common.bind = Bind::Binding;
+                true
+            } else {
+                false
+            }
+        });
+        if need {
+            self.finish_bind(self.bind_autobind())?;
+        }
+        Ok(())
     }
 
     fn new_unbound(kind: SockKind) -> Result<Arc<Self>, u32> {
@@ -1305,12 +1735,23 @@ impl UnixSocket {
         Ok(Self::build(transport, KernelPollHead::new()))
     }
 
-    fn new_accepted<P: ConnPair>(conn: Arc<UnixConn<P>>, local_name: UnixName, sndbuf: usize) -> Arc<Self> {
+    /// Build the accepted server-side socket for `conn`, inheriting the
+    /// listener's `SO_PASSCRED` flag as Linux v6.12 `unix_accept`
+    /// (`net/unix/af_unix.c:1782`) does via `unix_sock_inherit_flags`
+    /// (`net/unix/af_unix.c:1735-1744`).
+    fn new_accepted<P: ConnPair>(
+        conn: Arc<UnixConn<P>>,
+        local_name: UnixName,
+        sndbuf: usize,
+        passcred: bool,
+    ) -> Arc<Self> {
         let poll = conn.poll_for(End::B).clone();
         let bind =
             if local_name == UnixName::Unnamed { Bind::Unbound } else { Bind::Bound(BoundAddr::Inherited(local_name)) };
+        let mut common = UnixCommon::new(bind, sndbuf);
+        common.passcred = passcred;
         let transport = P::transport(SpinLock::new(ConnState {
-            common: UnixCommon::new(bind, sndbuf),
+            common,
             pending_shutdown: PendingShutdown::default(),
             phase: ConnPhase::Connected { conn, end: End::B },
         }));
@@ -1428,7 +1869,12 @@ impl UnixSocket {
     /// Reconnect/AF_UNSPEC cleanup, distinct from close:
     /// Linux v6.12 `net/unix/af_unix.c:623-642` (`unix_dgram_disconnected`).
     fn dgram_disconnected(&self, ep: &UnixDgramEndpoint, old_peer: &Arc<UnixSocket>) {
-        let purged = ep.queue.lock().queue.purge();
+        let (purged, old_reg) = {
+            let mut g = ep.queue.lock();
+            let old_reg = g.unregister_inflight();
+            (g.queue.purge(), old_reg)
+        };
+        drop(old_reg);
         if purged.wake_writers() {
             ep.write_waiter.0.notify(PollMask::OUT);
         }
@@ -1586,6 +2032,8 @@ impl UnixSocket {
         };
         let deadline = timeout_to_deadline(sndtimeo);
         let result = (|| {
+            // Linux v6.12 net/unix/af_unix.c:1555-1559: autobind if SO_PASSCRED.
+            self.autobind_if_passcred()?;
             // Linux v6.12 net/unix/af_unix.c:1581,1614 restarts `unix_find_other`
             // after `unix_wait_for_peer`, never carrying a stale listener across a wait.
             let mut pending: Option<Arc<UnixConn<P>>> = None;
@@ -1705,6 +2153,8 @@ impl UnixSocket {
         state: &SpinLock<DgramSockState>,
         target_name: &UnixName,
     ) -> Result<(), u32> {
+        // Linux v6.12 net/unix/af_unix.c:1434-1438: autobind if SO_PASSCRED.
+        self.autobind_if_passcred()?;
         let target = lookup_unix_target(target_name, UnixType::Dgram)?;
         let UnixTransport::Dgram { ep: target_ep, .. } = &target.transport else {
             return Err(errno::EPROTOTYPE);
@@ -1781,7 +2231,11 @@ impl UnixSocket {
         let conn = listener.accept(nonblock, || self.wait_for_accept(state, &listener, deadline))?;
         let peer_name = conn.peer_name_for(End::B);
         let sndbuf = conn.pair.lock().sndbuf(End::B);
-        Ok((Self::new_accepted(conn, listener.local_name, sndbuf), Some(SockAddr::Unix(peer_name))))
+        // Linux v6.12 `unix_accept` (net/unix/af_unix.c:1782) calls
+        // `unix_sock_inherit_flags` (af_unix.c:1735-1744) after dequeuing the
+        // connection, copying `SOCK_PASSCRED` live from the listener.
+        let passcred = state.lock().common.passcred;
+        Ok((Self::new_accepted(conn, listener.local_name, sndbuf, passcred), Some(SockAddr::Unix(peer_name))))
     }
 
     fn wait_for_accept<P: ConnPair>(
@@ -1939,12 +2393,12 @@ impl UnixSocket {
                 }
             }
         };
-        if !io.rights.is_empty() {
-            return Err(errno::EOPNOTSUPP);
-        }
 
-        let cred = current_ucred();
-        let mut anc = io.creds.map(|c| Ancillary::from_cred(to_unix_cred(c)));
+        // Explicit `SCM_CREDENTIALS` replaces the recorded writer credentials
+        // on every chunk of this send (Linux v6.12 `unix_scm_to_skb`).
+        let cred = io.creds.map_or_else(current_ucred, to_unix_cred);
+        let rights = core::mem::take(&mut io.rights);
+        let mut anc = if rights.is_empty() { None } else { Some(Ancillary::from_fds(rights)) };
         let res = (|| {
             if io.iov.is_empty() {
                 let outcome = conn.pair.lock().pair.send(end, &[], cred, anc.take());
@@ -1985,7 +2439,34 @@ impl UnixSocket {
                 let mut off = 0usize;
                 while off < n_copied {
                     let slice = &kbuf[off..n_copied];
-                    let outcome = conn.pair.lock().pair.send(end, slice, cred, anc.take());
+                    reserve_for_fds(anc.as_ref().map_or(&[][..], |a| a.fds.as_slice()));
+                    let reg_send = {
+                        let mut g = conn.pair.lock();
+                        send_with_inflight(
+                            anc.take(),
+                            |a| a.as_ref().map_or(&[][..], |a| a.fds.as_slice()),
+                            |a| g.pair.send(end, slice, cred, a),
+                            |outcome| match outcome {
+                                StreamSendOutcome::Sent(_) => None,
+                                StreamSendOutcome::NeedBuffer(ret)
+                                | StreamSendOutcome::NeedSegment(ret)
+                                | StreamSendOutcome::WouldBlock(ret)
+                                | StreamSendOutcome::BrokenPipe(ret) => ret.as_ref().map(|a| a.fds.as_slice()),
+                                StreamSendOutcome::EmptyWithAncillary(ret) => Some(ret.fds.as_slice()),
+                            },
+                        )
+                    };
+                    let outcome = match reg_send {
+                        RegisteredSend::NeedGcCap(ret_anc, need) => {
+                            anc = ret_anc;
+                            unix_gc::grow_inflight(need);
+                            continue;
+                        }
+                        RegisteredSend::Done(outcome, old_reg) => {
+                            drop(old_reg);
+                            outcome
+                        }
+                    };
                     match outcome {
                         StreamSendOutcome::Sent(n) => {
                             off += n;
@@ -2027,10 +2508,9 @@ impl UnixSocket {
                             if io.nonblock {
                                 return partial(total, errno::EAGAIN);
                             }
-                            let eff_cred = anc.as_ref().and_then(|a| a.cred).unwrap_or(cred);
                             let has_fds = anc.as_ref().is_some_and(Ancillary::has_fds);
                             if let Err(e) =
-                                block_on(&waiter, deadline, || conn.pair.lock().can_send_now(end, eff_cred, has_fds))
+                                block_on(&waiter, deadline, || conn.pair.lock().can_send_now(end, cred, has_fds))
                             {
                                 return partial(total, e);
                             }
@@ -2048,7 +2528,13 @@ impl UnixSocket {
             }
             Ok(total)
         })();
-        dispose(anc);
+        // Return any unqueued rights to `io.rights` so the handler drops them
+        // outside every lock (ARCHITECTURE section 8).
+        if let Some(a) = anc
+            && !a.fds.is_empty()
+        {
+            io.rights = a.fds;
+        }
         res
     }
 
@@ -2074,10 +2560,12 @@ impl UnixSocket {
         // Zero-length `recv`/`recvfrom`/`recvmsg`: target 1 (reset, EOF, EAGAIN, or 0 bytes).
         if io.iov.is_empty() {
             loop {
-                match recv_stream_zero_once(&conn.pair, end, peek)? {
-                    StreamZero::Data => {
+                let passcred = state.lock().common.passcred;
+                match recv_stream_zero_once(&conn.pair, end, peek, passcred, extract_inflight_rights)? {
+                    StreamZero::Data { sender, rights } => {
                         let from = recv_from_name(conn.peer_name_for(end));
-                        return Ok(RecvDone { bytes: 0, msg_flags: 0, from, rights: Vec::new(), creds: None });
+                        let creds = passcred.then(|| to_abi_cred(sender));
+                        return Ok(RecvDone { bytes: 0, msg_flags: 0, from, rights, creds });
                     }
                     StreamZero::Eof => return Ok(RecvDone::bytes(0)),
                     StreamZero::WouldBlock => {}
@@ -2132,27 +2620,43 @@ impl UnixSocket {
                     heap_buf.resize(take, 0);
                     &mut heap_buf[..take]
                 };
-                let bytes = {
+                let passcred = state.lock().common.passcred;
+                let (bytes, sender, rights) = {
                     let mut g = conn.pair.lock();
-                    let bytes = match g.pair.recv(end, dst, true, false) {
-                        StreamRecvOutcome::Data { bytes, .. } => bytes,
+                    let (bytes, sender, has_fds) = match g.pair.recv(end, dst, true, passcred) {
+                        StreamRecvOutcome::Data { bytes, sender, ancillary, .. } => {
+                            (bytes, Some(sender), ancillary.is_some_and(|a| !a.fds().is_empty()))
+                        }
                         StreamRecvOutcome::Reset => return Err(errno::ECONNRESET),
-                        StreamRecvOutcome::Eof => 0,
+                        StreamRecvOutcome::Eof => (0, None, false),
                         StreamRecvOutcome::WouldBlock => continue,
-                        StreamRecvOutcome::ZeroBuffer => 0,
+                        StreamRecvOutcome::ZeroBuffer => (0, None, false),
                     };
                     if bytes > 0 {
                         let copied = io.iov.copy_to_user_partial(0, &dst[..bytes]);
                         if copied == 0 {
                             return Err(errno::EFAULT);
                         }
-                        copied
+                        let rights = if has_fds {
+                            // Re-borrow the exact `copied` prefix under the same Lock 0 hold.
+                            if let StreamRecvOutcome::Data { ancillary: Some(RecvAncillary::Peeked(anc)), .. } =
+                                g.pair.recv(end, &mut dst[..copied], true, passcred)
+                            {
+                                peek_inflight_rights(anc)?
+                            } else {
+                                Vec::new()
+                            }
+                        } else {
+                            Vec::new()
+                        };
+                        (copied, sender, rights)
                     } else {
-                        0
+                        (0, None, Vec::new())
                     }
                 };
                 let from = if bytes > 0 { recv_from_name(conn.peer_name_for(end)) } else { None };
-                return Ok(RecvDone { bytes, msg_flags: 0, from, rights: Vec::new(), creds: None });
+                let creds = if bytes > 0 && passcred { sender.map(to_abi_cred) } else { None };
+                return Ok(RecvDone { bytes, msg_flags: 0, from, rights, creds });
             }
         }
 
@@ -2160,55 +2664,78 @@ impl UnixSocket {
         let target_len = io.iov.total_len();
         let mut total = 0usize;
         let mut from: Option<SockAddr> = None;
-        let mut copied_addr = false;
+        let mut first_sender: Option<UnixUcred> = None;
+        let mut rights: Vec<InFlightFile> = Vec::new();
         let mut kbuf = [0u8; 4096];
-        let finish_partial = |total: usize, from: Option<SockAddr>, err: u32| -> Result<RecvDone, u32> {
-            partial(total, err).map(|bytes| RecvDone { bytes, msg_flags: 0, from, rights: Vec::new(), creds: None })
+
+        let finish = |total: usize, err: Option<u32>, from, rights, first_sender: Option<UnixUcred>| {
+            let bytes = match err {
+                Some(e) => partial(total, e)?,
+                None => total,
+            };
+            let creds = if bytes > 0 && state.lock().common.passcred { first_sender.map(to_abi_cred) } else { None };
+            Ok(RecvDone { bytes, msg_flags: 0, from, rights, creds })
         };
 
         while total < target_len {
             let chunk_want = (target_len - total).min(kbuf.len());
-            let step =
-                recv_stream_consume_once(&conn.pair, end, &mut kbuf[..chunk_want], total > 0 && !waitall, |src| {
-                    io.iov.copy_to_user_partial(total, src)
-                });
+            let passcred = state.lock().common.passcred;
+            let step = recv_stream_consume_once(
+                &conn.pair,
+                end,
+                &mut kbuf[..chunk_want],
+                total > 0 && !waitall,
+                passcred,
+                first_sender,
+                |src| io.iov.copy_to_user_partial(total, src),
+                |anc| match anc {
+                    None => Ok((Vec::new(), None)),
+                    Some(RecvAncillary::Owned(anc)) => Ok(take_inflight_rights(anc)),
+                    Some(RecvAncillary::Peeked(_)) => unreachable!("consuming stream recv never peeks"),
+                },
+            );
 
             match step {
-                Ok(StreamStep::Copied { copied, faulted_short, wake_peer }) => {
-                    if !copied_addr {
+                Ok(StreamStep::Copied { copied, faulted_short, wake_peer, sender, rights: step_rights }) => {
+                    if first_sender.is_none() {
                         // Linux v6.12 net/unix/af_unix.c:2855-2860 (`unix_stream_read_generic`):
                         // copy the sender's address once, on the first skb read.
                         from = recv_from_name(conn.peer_name_for(end));
-                        copied_addr = true;
+                        first_sender = Some(sender);
                     }
                     if wake_peer {
                         conn.poll_for(end.peer()).notify(PollMask::OUT | PollMask::WRNORM);
                     }
                     total += copied;
+                    if !step_rights.is_empty() {
+                        // Linux v6.12 `unix_stream_read_generic`: `if (scm.fp) break;`
+                        rights = step_rights;
+                        break;
+                    }
                     if faulted_short {
                         break;
                     }
                 }
-                Ok(StreamStep::Eof) => break,
+                Ok(StreamStep::CredChanged | StreamStep::Eof) => break,
                 Err(errno::EAGAIN) => {
                     if total > 0 && !waitall {
                         break;
                     }
                     if io.nonblock {
-                        return finish_partial(total, from, errno::EAGAIN);
+                        return finish(total, Some(errno::EAGAIN), from, rights, first_sender);
                     }
                     if let Err(e) = block_on(&waiter, deadline, || {
                         let g = conn.pair.lock();
                         g.pair.readable(end) || g.pair.err(end)
                     }) {
-                        return finish_partial(total, from, e);
+                        return finish(total, Some(e), from, rights, first_sender);
                     }
                 }
-                Err(e) => return finish_partial(total, from, e),
+                Err(e) => return finish(total, Some(e), from, rights, first_sender),
             }
         }
 
-        Ok(RecvDone { bytes: total, msg_flags: 0, from, rights: Vec::new(), creds: None })
+        finish(total, None, from, rights, first_sender)
     }
 
     fn send_seqpacket(
@@ -2228,9 +2755,9 @@ impl UnixSocket {
         if conn.pair.lock().pair.take_error(end) {
             return Err(errno::ECONNRESET);
         }
-        if !io.rights.is_empty() {
-            return Err(errno::EOPNOTSUPP);
-        }
+        // Linux v6.12 `unix_seqpacket_sendmsg` (af_unix.c:2390) -> `unix_dgram_sendmsg`
+        // (af_unix.c:2006-2010): autobind if SO_PASSCRED is enabled on an unbound socket.
+        self.autobind_if_passcred()?;
 
         let len = io.iov.total_len();
         // Pre-check `-EMSGSIZE` before allocating payload.
@@ -2247,8 +2774,9 @@ impl UnixSocket {
                 return Err(e);
             }
         }
-        let cred = current_ucred();
-        let anc = io.creds.map(|c| Ancillary::from_cred(to_unix_cred(c)));
+        let cred = io.creds.map_or_else(current_ucred, to_unix_cred);
+        let rights = core::mem::take(&mut io.rights);
+        let anc = if rights.is_empty() { None } else { Some(Ancillary::from_fds(rights)) };
         let mut dgram = Some(Datagram::new(payload, None, payload_charge, cred, anc));
 
         let res = (|| {
@@ -2260,7 +2788,29 @@ impl UnixSocket {
                 if conn.pair.lock().pair.take_error(end) {
                     return Err(errno::ECONNRESET);
                 }
-                let outcome = conn.pair.lock().pair.send(end, dgram.take().expect("dgram present"));
+                reserve_for_fds(
+                    dgram.as_ref().and_then(|d| d.ancillary.as_ref()).map_or(&[][..], |a| a.fds.as_slice()),
+                );
+                let reg_send = {
+                    let mut g = conn.pair.lock();
+                    send_with_inflight(
+                        dgram.take().expect("dgram present"),
+                        |d| d.ancillary.as_ref().map_or(&[][..], |a| a.fds.as_slice()),
+                        |d| g.pair.send(end, d),
+                        dgram_send_returned_fds,
+                    )
+                };
+                let outcome = match reg_send {
+                    RegisteredSend::NeedGcCap(d, need) => {
+                        dgram = Some(d);
+                        unix_gc::grow_inflight(need);
+                        continue;
+                    }
+                    RegisteredSend::Done(outcome, old_reg) => {
+                        drop(old_reg);
+                        outcome
+                    }
+                };
                 match outcome {
                     DgramSendOutcome::Sent(n) => {
                         conn.poll_for(end.peer()).notify(PollMask::IN | PollMask::RDNORM);
@@ -2295,7 +2845,14 @@ impl UnixSocket {
                 }
             }
         })();
-        dispose(dgram);
+        if let Some(mut d) = dgram {
+            if let Some(a) = d.ancillary.take()
+                && !a.fds.is_empty()
+            {
+                io.rights = a.fds;
+            }
+            dispose(d);
+        }
         res
     }
 
@@ -2319,12 +2876,19 @@ impl UnixSocket {
         let max_len = io.iov.total_len();
 
         loop {
-            match recv_seqpacket_once(&conn.pair, end, max_len, peek, |slice| {
-                if !slice.is_empty() {
-                    io.iov.copy_to_user(0, slice)?;
-                }
-                Ok(())
-            }) {
+            match recv_seqpacket_once(
+                &conn.pair,
+                end,
+                max_len,
+                peek,
+                |slice| {
+                    if !slice.is_empty() {
+                        io.iov.copy_to_user(0, slice)?;
+                    }
+                    Ok(())
+                },
+                extract_inflight_rights,
+            ) {
                 Ok(Some(done)) => {
                     drop(done.sender);
                     if done.wake_writer || done.unblocked {
@@ -2336,7 +2900,8 @@ impl UnixSocket {
                     // (`unix_copy_addr(msg, skb->sk)`): report peer's live bound name,
                     // or `None` (`msg_namelen = 0`) if the peer is unbound.
                     let from = recv_from_name(conn.peer_name_for(end));
-                    return Ok(RecvDone { bytes, msg_flags, from, rights: Vec::new(), creds: None });
+                    let creds = state.lock().common.passcred.then(|| to_abi_cred(done.cred));
+                    return Ok(RecvDone { bytes, msg_flags, from, rights: done.rights, creds });
                 }
                 Ok(None) => return Ok(RecvDone::bytes(0)),
                 Err(errno::EAGAIN) => {
@@ -2359,9 +2924,8 @@ impl UnixSocket {
         state: &SpinLock<DgramSockState>,
         io: &mut SendIo<'_>,
     ) -> Result<usize, u32> {
-        if !io.rights.is_empty() {
-            return Err(errno::EOPNOTSUPP);
-        }
+        // Linux v6.12 net/unix/af_unix.c:2006-2010: autobind if SO_PASSCRED.
+        self.autobind_if_passcred()?;
         let dest_name = match &io.to {
             Some(SockAddr::Unix(name)) => Some(*name),
             Some(_) => return Err(errno::EINVAL),
@@ -2413,8 +2977,9 @@ impl UnixSocket {
                 return Err(e);
             }
         }
-        let cred = current_ucred();
-        let anc = io.creds.map(|c| Ancillary::from_cred(to_unix_cred(c)));
+        let cred = io.creds.map_or_else(current_ucred, to_unix_cred);
+        let rights = core::mem::take(&mut io.rights);
+        let anc = if rights.is_empty() { None } else { Some(Ancillary::from_fds(rights)) };
         let sender_handle = DgramSender {
             budget: Arc::clone(&ep.budget),
             bound_name: Arc::clone(&ep.bound_name),
@@ -2471,17 +3036,42 @@ impl UnixSocket {
                     return Err(errno::EPROTOTYPE);
                 };
 
-                // Lock order: target's Lock 0 queue -> target's level-10c peer check
-                // (released) -> sender's level-10c SendBudget. Rechecking under Lock 0
-                // keeps unix_may_send (af_unix.c:2070-2072) synchronized with admission.
-                let outcome = {
+                reserve_for_fds(
+                    dgram.as_ref().and_then(|d| d.ancillary.as_ref()).map_or(&[][..], |a| a.fds.as_slice()),
+                );
+
+                // Lock order: target's Lock 0 queue -> one level-10c leaf at a time
+                // (`target.state`, `UNIX_INFLIGHT`, `ep.budget`, `UNIX_INFLIGHT` on
+                // rollback — never two level-10c leaves simultaneously).
+                // Linux v6.12 `unix_may_send` (`net/unix/af_unix.c:2070-2072`):
+                // refuse with `-EPERM` when the receiver is connected to someone
+                // else, before queuing or touching the sender's budget.
+                let reg_send = {
                     let mut q = target_ep.queue.lock();
                     let (allowed, peer_is_sender) = target.dgram_may_accept_from(self.id);
                     if !allowed {
                         return Err(errno::EPERM);
                     }
-                    let mut b = ep.budget.lock();
-                    q.queue.send_charged(&mut b, dgram.take().expect("dgram present"), peer_is_sender)
+                    send_with_inflight(
+                        dgram.take().expect("dgram present"),
+                        |d| d.ancillary.as_ref().map_or(&[][..], |a| a.fds.as_slice()),
+                        |d| {
+                            let mut b = ep.budget.lock();
+                            q.queue.send_charged(&mut b, d, peer_is_sender)
+                        },
+                        dgram_send_returned_fds,
+                    )
+                };
+                let outcome = match reg_send {
+                    RegisteredSend::NeedGcCap(d, need) => {
+                        dgram = Some(d);
+                        unix_gc::grow_inflight(need);
+                        continue;
+                    }
+                    RegisteredSend::Done(outcome, old_reg) => {
+                        drop(old_reg);
+                        outcome
+                    }
                 };
                 match outcome {
                     DgramSendOutcome::Sent(n) => {
@@ -2497,7 +3087,7 @@ impl UnixSocket {
                         return Err(errno::EPIPE);
                     }
                     DgramSendOutcome::PeerClosed(d) => {
-                        dispose(d);
+                        dgram = Some(d);
                         // Linux v6.12 net/unix/af_unix.c:2116-2142 disconnects
                         // whenever `unix_peer(sk) == other`, however `other` was found.
                         let detached = {
@@ -2574,7 +3164,14 @@ impl UnixSocket {
                 }
             }
         })();
-        dispose(dgram);
+        if let Some(mut d) = dgram {
+            if let Some(a) = d.ancillary.take()
+                && !a.fds.is_empty()
+            {
+                io.rights = a.fds;
+            }
+            dispose(d);
+        }
         res
     }
 
@@ -2603,6 +3200,7 @@ impl UnixSocket {
                     }
                     Ok(())
                 },
+                extract_inflight_rights,
             ) {
                 Ok(Some(done)) => {
                     if let Some(sender) = done.sender {
@@ -2613,7 +3211,8 @@ impl UnixSocket {
                     }
                     let bytes = if io.flags & MSG_TRUNC != 0 { done.full_len } else { done.copied };
                     let msg_flags = if done.truncated { MSG_TRUNC } else { 0 };
-                    return Ok(RecvDone { bytes, msg_flags, from: done.from, rights: Vec::new(), creds: None });
+                    let creds = state.lock().common.passcred.then(|| to_abi_cred(done.cred));
+                    return Ok(RecvDone { bytes, msg_flags, from: done.from, rights: done.rights, creds });
                 }
                 Ok(None) => return Ok(RecvDone::bytes(0)),
                 Err(errno::EAGAIN) => {
@@ -2844,7 +3443,11 @@ impl SockOps for UnixSocket {
                 self.with_common_mut(|c, _| c.sndtimeo = t);
                 Ok(())
             }
-            _ => Err(errno::ENOPROTOOPT), // C2 adds PASSCRED; C5 completes the options.
+            (SockOpt::PassCred, OptVal::Int(v)) => {
+                self.with_common_mut(|c, _| c.passcred = v != 0);
+                Ok(())
+            }
+            _ => Err(errno::ENOPROTOOPT), // C5 completes the options.
         }
     }
 
@@ -2860,6 +3463,7 @@ impl SockOps for UnixSocket {
                 };
                 Ok(OptVal::Ucred(cred))
             }
+            SockOpt::PassCred => Ok(OptVal::Int(i32::from(self.with_common(|c, _| c.passcred)))),
             SockOpt::SndBuf | SockOpt::SndBufForce => Ok(OptVal::Int(self.with_common(|c, _| c.sndbuf as i32))),
             SockOpt::RcvBuf | SockOpt::RcvBufForce => Ok(OptVal::Int(self.with_common(|c, _| c.rcvbuf as i32))),
             SockOpt::RcvTimeo => Ok(OptVal::Timeout(self.with_common(|c, _| c.rcvtimeo))),
@@ -2910,7 +3514,12 @@ impl SockOps for UnixSocket {
                     unregister_bound(bound, &self.self_weak);
                 }
                 if !old_state.closed {
-                    let undel = ep.queue.lock().queue.close();
+                    let (undel, old_reg) = {
+                        let mut g = ep.queue.lock();
+                        let old_reg = if !g.queue.is_closed() { g.unregister_inflight() } else { None };
+                        (g.queue.close(), old_reg)
+                    };
+                    drop(old_reg);
                     ep.write_waiter.0.notify(PollMask::OUT | PollMask::HUP);
                     // unix_release_sock sets sk_err only for STREAM/SEQPACKET
                     // (Linux v6.12 net/unix/af_unix.c:702-709). No peer reset here.
@@ -2920,6 +3529,10 @@ impl SockOps for UnixSocket {
             }
         }
         self.poll.notify(PEER_HUP);
+    }
+
+    fn as_unix(&self) -> Option<&UnixSocket> {
+        Some(self)
     }
 }
 
@@ -3795,6 +4408,7 @@ mod ktests {
                 got[..s.len()].copy_from_slice(s);
                 Ok(())
             },
+            |anc| Ok(((), anc.and_then(RecvAncillary::into_owned))),
         )
         .map_err(|_| "recv_dgram_once")?
         .ok_or("expected datagram")?;
@@ -3814,10 +4428,17 @@ mod ktests {
         let dgram = Datagram::new(payload, None, (), cred, Some(Ancillary::from_fds(alloc::vec![probe])));
         let outcome = seq_p.lock().0.send(End::A, dgram);
         kassert!(matches!(outcome, DgramSendOutcome::Sent(2)));
-        let done = recv_seqpacket_once(&seq_p, End::B, 4, false, |s| {
-            got[..s.len()].copy_from_slice(s);
-            Ok(())
-        })
+        let done = recv_seqpacket_once(
+            &seq_p,
+            End::B,
+            4,
+            false,
+            |s| {
+                got[..s.len()].copy_from_slice(s);
+                Ok(())
+            },
+            |anc| Ok(((), anc.and_then(RecvAncillary::into_owned))),
+        )
         .map_err(|_| "recv_seqpacket_once")?
         .ok_or("expected record")?;
         kassert_eq!(done.copied, 2);
@@ -3838,10 +4459,19 @@ mod ktests {
             StreamSendOutcome::Sent(2)
         ));
         let mut kbuf = [0u8; 8];
-        let step = recv_stream_consume_once(&stream_p, End::B, &mut kbuf, false, |s| {
-            got[..s.len()].copy_from_slice(s);
-            s.len()
-        })
+        let step = recv_stream_consume_once(
+            &stream_p,
+            End::B,
+            &mut kbuf,
+            false,
+            false,
+            None,
+            |s| {
+                got[..s.len()].copy_from_slice(s);
+                s.len()
+            },
+            |anc| Ok(((), anc.and_then(RecvAncillary::into_owned))),
+        )
         .map_err(|_| "recv_stream_consume_once")?;
         kassert!(matches!(step, StreamStep::Copied { copied: 2, .. }));
         kassert_eq!(total.load(Ordering::SeqCst), 1);
@@ -3851,7 +4481,13 @@ mod ktests {
             stream_p.lock().0.send(End::A, b"z", cred, Some(Ancillary::from_fds(alloc::vec![probe2]))),
             StreamSendOutcome::Sent(1)
         ));
-        kassert_eq!(recv_stream_zero_once(&stream_p, End::B, false), Ok(StreamZero::Data));
+        kassert!(matches!(
+            recv_stream_zero_once(&stream_p, End::B, false, false, |anc| Ok((
+                (),
+                anc.and_then(RecvAncillary::into_owned)
+            ))),
+            Ok(StreamZero::Data { .. })
+        ));
         kassert_eq!(total.load(Ordering::SeqCst), 2);
         kassert_eq!(unlocked.load(Ordering::SeqCst), 2);
         Ok(())

@@ -251,8 +251,10 @@ impl<'a> UserIovec<'a> {
 /// A descriptor in flight in `SCM_RIGHTS`: its end reference is counted
 /// (`inc_fd_ref`) while it lives, and `Drop` runs `release_inflight_file`
 /// (releasing `flock` and `end_refs` on the last reference, as Linux's final
-/// `fput`), so it is dropped only outside every lock (ARCHITECTURE section 9's
-/// end-release rule).
+/// `fput`, and potentially running a full `unix_gc` collection — `UNIX_GC`
+/// level 00c, Lock 0s, and `Thread::deferred_release`). Never drop an
+/// `InFlightFile` while holding any 00a/00b/00c lock, Lock 0, or spinlock
+/// (ARCHITECTURE section 9's end-release rule).
 pub struct InFlightFile(ManuallyDrop<FileRef>);
 
 impl InFlightFile {
@@ -275,6 +277,12 @@ impl InFlightFile {
         &self.0
     }
 
+    /// Create a metadata-only [`alloc::sync::Weak`] handle to the underlying
+    /// description (does not count in `end_refs`; used by `net::unix_gc`).
+    pub(crate) fn downgrade(&self) -> alloc::sync::Weak<KernelFile> {
+        Arc::downgrade(&self.0)
+    }
+
     /// Move this in-flight object's counted FD/end reference out for
     /// installation via `ReservedFd::install_inflight` without touching any
     /// reference counter.
@@ -284,18 +292,20 @@ impl InFlightFile {
         // will not run; ownership of the counted `FileRef` moves to the caller.
         unsafe { ManuallyDrop::take(&mut this.0) }
     }
-}
-
-impl Clone for InFlightFile {
-    fn clone(&self) -> Self {
+    /// Duplicate this in-flight descriptor's counted FD/end reference.
+    /// Private to `crate::net`: production callers must go through
+    /// `unix_gc::peek_clone` so raising `end_refs` on a queued `AF_UNIX`
+    /// socket bumps `gc_seq` (CVE-2021-0920 guard).
+    pub(super) fn clone_for_peek(&self) -> Self {
         self.0.inc_fd_ref();
         Self(ManuallyDrop::new(Arc::clone(&self.0)))
     }
 }
 
-// Dropping runs `release_inflight_file`, which may release `flock` (Lock 4)
-// and trigger `release_end` (Lock 00/0): never drop an `InFlightFile` while
-// holding any lock 00–10.
+// Dropping runs `release_inflight_file`, which may release `flock` (Lock 4),
+// trigger `release_end` (Lock 00/0), and run a full `unix_gc` collection
+// (`UNIX_GC` level 00c, Lock 0s, `Thread::deferred_release`): never drop an
+// `InFlightFile` while holding any 00a/00b/00c lock, Lock 0, or spinlock.
 impl Drop for InFlightFile {
     fn drop(&mut self) {
         // SAFETY: `self.0` is never read again after `Drop` (`into_file_ref`
@@ -398,6 +408,10 @@ pub trait SockOps: Pollable + Send + Sync {
     fn fionread(&self) -> Result<usize, u32>;
     /// The description's last end reference (ARCHITECTURE section 10).
     fn release(&self);
+    /// Downcast to [`super::unix::UnixSocket`] for the `AF_UNIX` collector (`unix_gc`, C2).
+    fn as_unix(&self) -> Option<&super::unix::UnixSocket> {
+        None
+    }
 }
 
 /// Per-wait [`PollWaker`] for [`block_on`]: sets `fired` and wakes its calling
@@ -2362,11 +2376,11 @@ crate::ktest!(
             kassert_eq!(syscall(general::__NR_close, [good_fd_u64, 0, 0, 0, 0, 0]), 0);
             kassert_eq!(good_sock.releases.load(Ordering::SeqCst), 1);
 
-            // 5. InFlightFile::file() and InFlightFile::clone refcount lifecycle.
+            // 5. InFlightFile::file() and InFlightFile::clone_for_peek refcount lifecycle.
             let (clone_sock, clone_fd, clone_id) = install_mock(Family::Unix, SockKind::Dgram, 0)?;
             let if1 = InFlightFile::from_fd(clone_fd as i32).map_err(|_| "if1")?;
             kassert_eq!(if1.file().id(), clone_id);
-            let if2 = if1.clone();
+            let if2 = if1.clone_for_peek();
             kassert_eq!(syscall(general::__NR_close, [clone_fd, 0, 0, 0, 0, 0]), 0);
             kassert_eq!(clone_sock.releases.load(Ordering::SeqCst), 0);
             drop(if1);
