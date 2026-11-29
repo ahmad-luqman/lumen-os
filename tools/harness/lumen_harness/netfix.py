@@ -177,7 +177,9 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.active: set[socket.socket] = set()
         self.lock = threading.Lock()
         super().__init__(str(service.path), _Connection)
-        self.worker = threading.Thread(target=self.serve_forever, daemon=True)
+        self.worker = threading.Thread(
+            target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+        )
 
     def record(self, message: str, *args: object) -> None:
         self.log.info("service=%s " + message, self.names, *args)

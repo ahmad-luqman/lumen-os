@@ -3,12 +3,16 @@ parallel by default, CI's feature gate (which writes the job summary) also
 runs after failed scenarios, and CI's TCG re-run of failed scenarios (its
 step's shell, and the pinned pytest's --last-failed behaviour it relies on)."""
 
+import atexit
+import functools
 import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import tempfile
 import textwrap
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -71,6 +75,22 @@ def test_tcg_rerun_only_reruns_failed_scenarios():
     assert steps.index(rerun) < steps.index(upload)
 
 
+@functools.lru_cache(maxsize=1)
+def _rerun_uv_stub_dir() -> Path:
+    root = Path(tempfile.mkdtemp(prefix="lumen-ci-uv-stub-"))
+    atexit.register(shutil.rmtree, root, True)
+    stub = root / "uv"
+    stub.write_text(
+        "#!/bin/sh\n"
+        'echo "LUMEN_ACCEL=$LUMEN_ACCEL LUMEN_ARTIFACTS_DIR=$LUMEN_ARTIFACTS_DIR uv $*" > uv.args\n'
+        'if [ -n "$JUNIT" ]; then mkdir -p build/test-artifacts-tcg; '
+        'printf %s "$JUNIT" > build/test-artifacts-tcg/scenarios.xml; fi\n'
+        'exit "$UV_EXIT"\n'
+    )
+    stub.chmod(0o755)
+    return root
+
+
 def run_rerun_step(
     tmp_path: Path, uv_exit: int, junit: str = ""
 ) -> subprocess.CompletedProcess[str]:
@@ -78,17 +98,12 @@ def run_rerun_step(
     that records its environment and arguments and exits with `uv_exit` (after
     writing `junit` as the re-run's scenarios.xml, if given)."""
     script = textwrap.dedent(ci_step("Re-run failed scenarios under TCG").split("run: |\n", 1)[1])
-    stub = tmp_path / "bin/uv"
-    stub.parent.mkdir(exist_ok=True)
-    stub.write_text(
-        "#!/bin/sh\n"
-        'echo "LUMEN_ACCEL=$LUMEN_ACCEL LUMEN_ARTIFACTS_DIR=$LUMEN_ARTIFACTS_DIR uv $*" > uv.args\n'
-        'if [ -n "$JUNIT" ]; then mkdir -p build/test-artifacts-tcg; '
-        'printf %s "$JUNIT" > build/test-artifacts-tcg/scenarios.xml; fi\n'
-        f"exit {uv_exit}\n"
-    )
-    stub.chmod(0o755)
-    env = {**os.environ, "PATH": f"{stub.parent}:{os.environ['PATH']}", "JUNIT": junit}
+    env = {
+        **os.environ,
+        "PATH": f"{_rerun_uv_stub_dir()}:{os.environ['PATH']}",
+        "JUNIT": junit,
+        "UV_EXIT": str(uv_exit),
+    }
     return subprocess.run(
         ["bash", "-e", "-c", script],
         cwd=tmp_path,
@@ -565,10 +580,11 @@ def test_junit_commit_stamp_covers_failed_empty_and_xdist_runs(tmp_path, workers
     assert any(case.find("failure") is not None for case in cases) == (outcome == "fail")
 
 
-def run_heavy_filter(tmp_path, responses, event="pull_request", git_fails=False):
-    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
-    script = textwrap.dedent(workflow.split("        run: |\n", 1)[1].split("\n  heavy:", 1)[0])
-    stub = tmp_path / "git"
+@functools.lru_cache(maxsize=1)
+def _heavy_git_stub_dir() -> Path:
+    root = Path(tempfile.mkdtemp(prefix="lumen-ci-git-stub-"))
+    atexit.register(shutil.rmtree, root, True)
+    stub = root / "git"
     stub.write_text(
         f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
         "args = json.dumps(sys.argv[1:])\n"
@@ -577,6 +593,12 @@ def run_heavy_filter(tmp_path, responses, event="pull_request", git_fails=False)
         "sys.stdout.write(json.loads(os.environ['GIT_RESPONSES'])[args])\n"
     )
     stub.chmod(0o755)
+    return root
+
+
+def run_heavy_filter(tmp_path, responses, event="pull_request", git_fails=False):
+    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
+    script = textwrap.dedent(workflow.split("        run: |\n", 1)[1].split("\n  heavy:", 1)[0])
     output = tmp_path / "output"
     output.touch()
     run = subprocess.run(
@@ -587,7 +609,7 @@ def run_heavy_filter(tmp_path, responses, event="pull_request", git_fails=False)
         check=False,
         env={
             **os.environ,
-            "PATH": f"{tmp_path}:{os.environ['PATH']}",
+            "PATH": f"{_heavy_git_stub_dir()}:{os.environ['PATH']}",
             "EVENT_NAME": event,
             "BASE_REF": "main",
             "GITHUB_OUTPUT": str(output),

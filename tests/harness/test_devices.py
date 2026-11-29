@@ -438,16 +438,17 @@ def test_a_forwarding_qemu_that_answers_qmp_starts_once(tmp_path, fake_env, monk
     clients = []
 
     class FakeClient:
-        def __init__(self, timeout):
+        def __init__(self, timeout, stop):
             self.timeout = timeout
+            self.stop = stop
             self.closed = False
 
         @classmethod
-        def connect(cls, path, timeout=10):
+        def connect(cls, path, timeout=10, *, stop=None):
             deadline = time.monotonic() + 5
             while launches(count) < 1 and time.monotonic() < deadline:
                 time.sleep(0.01)  # answers once this QEMU is up
-            clients.append(cls(timeout))
+            clients.append(cls(timeout, stop))
             return clients[-1]
 
         def close(self):
@@ -458,6 +459,8 @@ def test_a_forwarding_qemu_that_answers_qmp_starts_once(tmp_path, fake_env, monk
         assert m._qmp is None
         assert m.qmp().timeout == Machine(Path("x.iso"), tmp_path).qmp().timeout == 10
     assert clients[0].closed
+    assert clients[0].stop is not None
+    assert clients[1].stop is None
     assert launches(count) == 1
 
 
@@ -519,15 +522,36 @@ def sound_machine(tmp_path, proc, qmp) -> Machine:
     return m
 
 
-def test_close_waits_for_the_quit(tmp_path):
+def test_close_waits_for_the_quit(tmp_path, monkeypatch):
     proc = subprocess.Popen(["sleep", "30"])
-    qmp = RecordingQmp(on_command=lambda: threading.Timer(0.3, proc.terminate).start())
+    wait_entered = threading.Event()
+    orig_wait = proc.wait
+
+    def tracked_wait(timeout=None):
+        wait_entered.set()
+        return orig_wait(timeout=timeout)
+
+    monkeypatch.setattr(proc, "wait", tracked_wait)
+    terminator: list[threading.Thread] = []
+
+    def terminate_once_waiting():
+        t = threading.Thread(
+            target=lambda: wait_entered.wait(5) and proc.terminate(),
+            daemon=True,
+        )
+        t.start()
+        terminator.append(t)
+
+    qmp = RecordingQmp(on_command=terminate_once_waiting)
     sound_machine(tmp_path, proc, qmp).close()
+    assert len(terminator) == 1
+    terminator[0].join(timeout=5)
+    assert wait_entered.is_set()
     assert proc.returncode == -15
 
 
 def test_close_kills_when_quit_fails(tmp_path, monkeypatch):
-    monkeypatch.setattr(Machine._quit, "__defaults__", (0.2,))
+    monkeypatch.setattr(Machine._quit, "__defaults__", (0.02,))
     proc = subprocess.Popen(["sleep", "30"])
 
     def broken():
@@ -537,18 +561,19 @@ def test_close_kills_when_quit_fails(tmp_path, monkeypatch):
         sound_machine(tmp_path, proc, RecordingQmp(on_command=broken)).close()
     assert proc.returncode == -9
     # It still waited for QEMU to exit before the kill.
-    assert [str(w.message).split(":")[0] for w in said] == [
+    user_warnings = [w for w in said if issubclass(w.category, UserWarning)]
+    assert [str(w.message).split(":")[0] for w in user_warnings] == [
         "QMP quit failed (QMP connection unusable)",
-        "QEMU did not quit within 0.2s",
+        "QEMU did not quit within 0.02s",
     ]
-    assert "audio.wav may be truncated" in str(said[0].message)
+    assert "audio.wav may be truncated" in str(user_warnings[0].message)
 
 
 def test_close_kills_when_quit_is_ignored(tmp_path, monkeypatch):
-    monkeypatch.setattr(Machine._quit, "__defaults__", (0.2,))
+    monkeypatch.setattr(Machine._quit, "__defaults__", (0.02,))
     proc = subprocess.Popen(["sleep", "30"])
     qmp = RecordingQmp()
-    with pytest.warns(UserWarning, match="did not quit within 0.2s"):
+    with pytest.warns(UserWarning, match="did not quit within 0.02s"):
         sound_machine(tmp_path, proc, qmp).close()
     assert qmp.sent == ["quit"] and proc.returncode == -9
 

@@ -802,19 +802,36 @@ HANGING_RUNTEST = """\
 sleep 300 &
 echo $! > {pidfile}
 echo "src/functional/a.c:3: stuck"
+: > {ready}
 wait
 """
 
 
-def test_run_native_counts_a_runtest_that_never_ends_as_an_error(tmp_path):
+def test_run_native_counts_a_runtest_that_never_ends_as_an_error(tmp_path, monkeypatch):
     (tmp_path / "src" / "common").mkdir(parents=True)
     runtest = tmp_path / libctest.RUNTEST
     pidfile = tmp_path / "test.pid"
-    runtest.write_text(HANGING_RUNTEST.format(pidfile=pidfile))
+    ready = tmp_path / "ready"
+    runtest.write_text(HANGING_RUNTEST.format(pidfile=pidfile, ready=ready))
     runtest.chmod(0o755)
+    orig_communicate = subprocess.Popen.communicate
+    seen_timeouts: list[float | None] = []
+
+    def synced_communicate(self, input=None, timeout=None):
+        seen_timeouts.append(timeout)
+        if timeout is not None:
+            deadline = time.monotonic() + 30
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.005)
+            assert ready.exists(), "hanging runtest never became ready"
+            return orig_communicate(self, input=input, timeout=0.01)
+        return orig_communicate(self, input=input, timeout=None)
+
+    monkeypatch.setattr(subprocess.Popen, "communicate", synced_communicate)
     transcript = libctest.run_native(
         tmp_path, ["src/functional/a-static.exe"], loader=None, timeout_s=1, grace_s=1
     )
+    assert seen_timeouts == [2, None]
     assert transcript == (
         "src/functional/a.c:3: stuck\n"
         "runtest did not end within 2 s\nEXIT src/functional/a-static.exe 124\n"
@@ -828,7 +845,7 @@ def test_run_native_counts_a_runtest_that_never_ends_as_an_error(tmp_path):
     for _ in range(100):
         if not _running(pid):
             break
-        time.sleep(0.05)
+        time.sleep(0.01)
     else:
         os.kill(pid, signal.SIGKILL)
         pytest.fail(f"the hung test (pid {pid}) outlived run_native")
@@ -852,9 +869,28 @@ def test_run_native_refuses_a_dynamic_test_without_a_loader(tmp_path):
         libctest.run_native(tmp_path, ["src/functional/a.exe"], loader=None)
 
 
+@pytest.fixture(scope="module")
+def _ipc_runtest(tmp_path_factory) -> Path:
+    runtest = tmp_path_factory.mktemp("ipc-runtest") / "runtest"
+    runtest.write_text(
+        '#!/bin/sh\nfor test in "$@"; do :; done\n'
+        'echo "$test" >> "$IPC_LOG"\n'
+        'mark=$(printf "%s" "$test" | tr / _)\n'
+        'if [ -e "$mark" ]; then why="$IPC_SECOND"; else why="$IPC_FIRST"; fi\n'
+        ': > "$mark"\n'
+        '[ "$why" = pass ] && exit 0\n'
+        'echo "FAIL $test [$why]"\n'
+        '[ "$why" = internal ] && exit 255\nexit 1\n'
+    )
+    runtest.chmod(0o755)
+    return runtest
+
+
 @pytest.mark.parametrize("first", ["status 1", "timed out", "internal"])
 @pytest.mark.parametrize("second", ["pass", "status 1", "timed out", "internal"])
-def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(tmp_path, first, second):
+def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
+    tmp_path, monkeypatch, _ipc_runtest, first, second
+):
     ipc = {
         f"src/functional/ipc_{kind}{suffix}.exe"
         for kind in ("shm", "msg", "sem")
@@ -865,17 +901,10 @@ def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(tmp_pa
     runtest = tmp_path / libctest.RUNTEST
     runtest.parent.mkdir(parents=True)
     log = tmp_path / "calls"
-    runtest.write_text(
-        '#!/bin/sh\nfor test in "$@"; do :; done\n'
-        f'echo "$test" >> "{log}"\n'
-        'mark=$(printf "%s" "$test" | tr / _)\n'
-        f'if [ -e "$mark" ]; then why="{second}"; else why="{first}"; fi\n'
-        ': > "$mark"\n'
-        '[ "$why" = pass ] && exit 0\n'
-        'echo "FAIL $test [$why]"\n'
-        '[ "$why" = internal ] && exit 255\nexit 1\n'
-    )
-    runtest.chmod(0o755)
+    runtest.symlink_to(_ipc_runtest)
+    monkeypatch.setenv("IPC_FIRST", first)
+    monkeypatch.setenv("IPC_SECOND", second)
+    monkeypatch.setenv("IPC_LOG", str(log))
     transcript = libctest.run_native(tmp_path, tests, loader=tmp_path / "loader")
     results = libctest.parse(transcript).results
     calls = log.read_text().splitlines()

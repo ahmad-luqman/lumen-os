@@ -7,8 +7,7 @@ import pytest
 from netfix_fakes import archive
 
 
-@pytest.fixture
-def packages(tmp_path):
+def _make_packages(root):
     payload = gzip.compress(archive({"usr/bin/hello": b"hello\n"}) + bytes(1024), mtime=0)
     info = (
         "pkgname = hello\npkgver = 1.0-r0\narch = x86_64\nsize = 6\n"
@@ -21,8 +20,18 @@ def packages(tmp_path):
     blob = (
         gzip.compress(archive({".SIGN.RSA.upstream.pub": b"upstream"}), mtime=0) + control + payload
     )
-    package = tmp_path / "hello-1.0-r0.apk"
+    package = root / "hello-1.0-r0.apk"
     package.write_bytes(blob)
-    lock = tmp_path / "packages.lock"
+    lock = root / "packages.lock"
     lock.write_text(f"# minirootfs 3.21.10\nhello 1.0-r0 main {hashlib.sha256(blob).hexdigest()}\n")
-    return {"lock": lock, "packages": tmp_path}
+    return {"lock": lock, "packages": root}
+
+
+@pytest.fixture
+def packages(tmp_path):
+    return _make_packages(tmp_path)
+
+
+@pytest.fixture(scope="module")
+def packages_readonly(tmp_path_factory):
+    return _make_packages(tmp_path_factory.mktemp("packages"))
