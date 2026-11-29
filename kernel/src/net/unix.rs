@@ -3478,7 +3478,7 @@ impl SockOps for UnixSocket {
                 self.with_common_mut(|c, _| c.linger.apply(l));
                 Ok(())
             }
-            _ => match self.with_common_mut(|c, _| c.echoed.set(opt, val)) {
+            _ => match self.with_common_mut(|c, _| c.echoed.set(opt, val, None)) {
                 Some(res) => res.map_err(|e| e.to_errno()),
                 None => Err(errno::ENOPROTOOPT),
             },

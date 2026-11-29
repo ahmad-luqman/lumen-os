@@ -10,7 +10,7 @@
 //! blocking waits (`block_on`, with no socket lock held), errno mapping and
 //! `SIGPIPE`.
 
-use super::inet::{DEFAULT_TCP_RCVBUF, InetSocket, Proto, address, deadline, endpoint, net_errno, prepared};
+use super::inet::{InetSocket, Proto, address, deadline, endpoint, net_errno, prepared};
 use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockOps, block_on};
 use super::stack::{NetStack, now};
 use crate::linux::errno;
@@ -111,8 +111,12 @@ pub(super) fn listen(socket: &InetSocket, backlog: i32) -> Result<(), u32> {
 /// listener's family and inherited `InetOpts`, with its peer's name; an
 /// empty queue is `-EAGAIN` or a wait that ends when one is queued or the
 /// socket stops listening (`-EINVAL`, as `inet_csk_wait_for_connect`).
-pub(super) fn accept(socket: &InetSocket, nonblock: bool) -> Result<(Arc<dyn SockOps>, Option<SockAddr>), u32> {
-    let (child, peer) = accept_inet(socket, nonblock)?;
+pub(super) fn accept(
+    socket: &InetSocket,
+    state: &TcpState,
+    nonblock: bool,
+) -> Result<(Arc<dyn SockOps>, Option<SockAddr>), u32> {
+    let (child, peer) = accept_inet(socket, state, nonblock)?;
     let child: Arc<dyn SockOps> = child;
     Ok((child, Some(peer)))
 }
@@ -320,13 +324,6 @@ pub(super) fn peer_name(socket: &InetSocket) -> Result<SockAddr, u32> {
     super::inet::peer_name(socket)
 }
 
-fn int_val(val: &OptVal) -> Result<i32, u32> {
-    match *val {
-        OptVal::Int(v) => Ok(v),
-        _ => Err(errno::EINVAL),
-    }
-}
-
 fn in_range(value: i32, range: core::ops::RangeInclusive<i32>) -> Result<i32, u32> {
     range.contains(&value).then_some(value).ok_or(errno::EINVAL)
 }
@@ -334,43 +331,34 @@ fn in_range(value: i32, range: core::ops::RangeInclusive<i32>) -> Result<i32, u3
 /// TCP socket options: `IPPROTO_TCP` options per Linux v6.12 `net/ipv4/tcp.c`
 /// (`do_tcp_setsockopt`: `TCP_NODELAY`, `TCP_CORK`, `TCP_MAXSEG` (0 or
 /// 88..=32767), `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (1..=32767), `TCP_KEEPCNT`
-/// (1..=127), `TCP_QUICKACK`, `TCP_USER_TIMEOUT` (`>= 0`)), TCP `SO_RCVLOWAT`
-/// capping (`tcp_set_rcvlowat`), and shared inet options (including
-/// `SO_LINGER` and `SO_KEEPALIVE`) via `set_common_opt`.
+/// (1..=127), `TCP_QUICKACK`, `TCP_USER_TIMEOUT` (`>= 0`)), and shared inet
+/// options (including TCP-capped `SO_RCVLOWAT` per `tcp_set_rcvlowat`,
+/// `SO_LINGER`, and `SO_KEEPALIVE`) via `set_common_opt`.
 pub(super) fn set_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
+    let int = || val.as_int().ok_or(errno::EINVAL);
     let net_opt = match opt {
-        SockOpt::TcpNoDelay => NetOpt::NoDelay(int_val(val)? != 0),
-        SockOpt::TcpCork => NetOpt::Cork(int_val(val)? != 0),
+        SockOpt::TcpNoDelay => NetOpt::NoDelay(int()? != 0),
+        SockOpt::TcpCork => NetOpt::Cork(int()? != 0),
         // Linux v6.12 net/ipv4/tcp.c (`do_tcp_setsockopt`, `TCP_MAXSEG`):
         // 0 removes the user clamp; otherwise 88..=32767, else -EINVAL.
         SockOpt::TcpMaxSeg => {
-            let value = int_val(val)?;
+            let value = int()?;
             let seg = if value == 0 { 0 } else { in_range(value, 88..=32767)? };
             NetOpt::MaxSeg(u16::try_from(seg).map_err(|_| errno::EINVAL)?)
         }
         // Linux v6.12 net/ipv4/tcp.c (`do_tcp_setsockopt`, keepalive ranges).
-        SockOpt::TcpKeepIdle => NetOpt::KeepIdle(Duration::from_secs(in_range(int_val(val)?, 1..=32767)? as u64)),
-        SockOpt::TcpKeepIntvl => NetOpt::KeepIntvl(Duration::from_secs(in_range(int_val(val)?, 1..=32767)? as u64)),
-        SockOpt::TcpKeepCnt => NetOpt::KeepCnt(in_range(int_val(val)?, 1..=127)? as u32),
+        SockOpt::TcpKeepIdle => NetOpt::KeepIdle(Duration::from_secs(in_range(int()?, 1..=32767)? as u64)),
+        SockOpt::TcpKeepIntvl => NetOpt::KeepIntvl(Duration::from_secs(in_range(int()?, 1..=32767)? as u64)),
+        SockOpt::TcpKeepCnt => NetOpt::KeepCnt(in_range(int()?, 1..=127)? as u32),
         // Linux v6.12 net/ipv4/tcp.c (`do_tcp_setsockopt`, `TCP_QUICKACK`): stored; no effect.
         SockOpt::TcpQuickAck => {
-            state.opts.lock().quickack = int_val(val)? != 0;
+            state.opts.lock().quickack = int()? != 0;
             return Ok(());
         }
         // Linux v6.12 net/ipv4/tcp.c (`do_tcp_setsockopt`, `TCP_USER_TIMEOUT`): `< 0` -> -EINVAL.
         SockOpt::TcpUserTimeout => {
-            let value = u32::try_from(int_val(val)?).map_err(|_| errno::EINVAL)?;
+            let value = u32::try_from(int()?).map_err(|_| errno::EINVAL)?;
             state.opts.lock().user_timeout = value;
-            return Ok(());
-        }
-        // Linux v6.12 net/ipv4/tcp.c (`tcp_set_rcvlowat`): cap at
-        // `sk_rcvbuf >> 1` once `SO_RCVBUF` is set (`SOCK_RCVBUF_LOCK`), else
-        // `tcp_rmem[2] >> 1` (Lumen's default `DEFAULT_TCP_RCVBUF >> 1`).
-        SockOpt::RcvLowat => {
-            let value = int_val(val)?;
-            let mut opts = socket.opts().lock();
-            let cap_base = if opts.rcvbuf_locked { opts.rcvbuf } else { DEFAULT_TCP_RCVBUF };
-            opts.echoed.set_tcp_rcvlowat(value, cap_base);
             return Ok(());
         }
         _ => return socket.set_common_opt(opt, val).unwrap_or(Err(errno::ENOPROTOOPT)),
@@ -489,7 +477,7 @@ fn wait_connected(socket: &InetSocket, remote: IpEndpoint) -> Result<(), u32> {
 }
 
 /// `accept`'s work, returning the child as an `InetSocket`.
-fn accept_inet(socket: &InetSocket, nonblock: bool) -> Result<(Arc<InetSocket>, SockAddr), u32> {
+fn accept_inet(socket: &InetSocket, state: &TcpState, nonblock: bool) -> Result<(Arc<InetSocket>, SockAddr), u32> {
     let family = socket.family();
     let dl = deadline(socket.opts().lock().rcvtimeo);
     loop {
@@ -503,10 +491,7 @@ fn accept_inet(socket: &InetSocket, nonblock: bool) -> Result<(Arc<InetSocket>, 
                 if let Some(fixed) = sizes {
                     opts.sizes = fixed;
                 }
-                let tcp_state = match socket.proto() {
-                    Proto::Tcp(state) => state.clone_state(),
-                    _ => TcpState::new(),
-                };
+                let tcp_state = state.clone_state();
                 // Registered outside the stack lock, as from_id_with_opts requires.
                 let child = InetSocket::from_id_with_opts(child, family, Proto::Tcp(tcp_state), opts);
                 return Ok((child, address(family, peer)));
@@ -586,8 +571,14 @@ pub(crate) mod ktest_support {
         let name = sock.local_name().map_err(|_| "the listener's name")?;
         Ok((sock, name))
     }
+    pub(super) fn accept_raw(listener: &InetSocket, nonblock: bool) -> Result<(Arc<InetSocket>, SockAddr), u32> {
+        let Proto::Tcp(state) = listener.proto() else {
+            panic!("ktest accept_raw requires Proto::Tcp");
+        };
+        accept_inet(listener, state, nonblock)
+    }
     pub fn accept(listener: &InetSocket) -> Result<(Arc<InetSocket>, SockAddr), &'static str> {
-        accept_inet(listener, false).map_err(|_| "accept")
+        accept_raw(listener, false).map_err(|_| "accept")
     }
     /// A client connected by a blocking connect, and its accepted peer.
     pub fn connected(
@@ -796,7 +787,7 @@ crate::ktest!(
             let (l, addr) = listener(false, 1)?;
             let t = process::spawn_test_thread({
                 let l = l.clone();
-                move |_| accept_inet(&l, false).map(|(_, peer)| peer)
+                move |_| accept_raw(&l, false).map(|(_, peer)| peer)
             })?;
             blocked_on(&t, &l)?;
             let c = tcp(false)?;
@@ -804,7 +795,7 @@ crate::ktest!(
             kassert_eq!(t.join()?.ok(), Some(c.local_name().map_err(|_| "client name")?));
             let t = process::spawn_test_thread({
                 let l = l.clone();
-                move |_| accept_inet(&l, false).map(|_| ())
+                move |_| accept_raw(&l, false).map(|_| ())
             })?;
             blocked_on(&t, &l)?;
             kassert_eq!(l.shutdown(ShutdownHow::Read), Ok(()));
@@ -814,7 +805,7 @@ crate::ktest!(
             let (l_disc, _) = listener(false, 1)?;
             let t = process::spawn_test_thread({
                 let l_disc = l_disc.clone();
-                move |_| accept_inet(&l_disc, false).map(|_| ())
+                move |_| accept_raw(&l_disc, false).map(|_| ())
             })?;
             blocked_on(&t, &l_disc)?;
             kassert_eq!(l_disc.disconnect(), Ok(()));
@@ -823,7 +814,7 @@ crate::ktest!(
             let (l2, _) = listener(false, 1)?;
             let t = process::spawn_test_thread({
                 let l2 = l2.clone();
-                move |_| accept_inet(&l2, false).map(|_| ())
+                move |_| accept_raw(&l2, false).map(|_| ())
             })?;
             blocked_on(&t, &l2)?;
             l2.release();
@@ -1161,7 +1152,7 @@ crate::ktest!(
             kassert_eq!(l.set_opt(SockOpt::ReuseAddr, &OptVal::Int(1)), Ok(()));
             kassert_eq!(l.set_opt(SockOpt::ReusePort, &OptVal::Int(1)), Ok(()));
             kassert_eq!(
-                l.set_opt(SockOpt::RcvTimeo, &OptVal::Timeout(Timeout::Duration(StdDuration::from_secs(5)))),
+                l.set_opt(SockOpt::RcvTimeo, &OptVal::Timeout(Timeout::from_duration(StdDuration::from_secs(5)))),
                 Ok(())
             );
             kassert_eq!(l.get_opt(SockOpt::ReuseAddr), Ok(OptVal::Int(1)));
@@ -1176,7 +1167,7 @@ crate::ktest!(
             // sleeps: the child must inherit the post-accept InetOpts.
             let t = process::spawn_test_thread({
                 let l = l.clone();
-                move |_| accept_inet(&l, false).map(|(child, _)| child)
+                move |_| accept_raw(&l, false).map(|(child, _)| child)
             })?;
             blocked_on(&t, &l)?;
             kassert_eq!(l.set_opt(SockOpt::ReuseAddr, &OptVal::Int(0)), Ok(()));
@@ -1194,7 +1185,7 @@ crate::ktest!(
             kassert_eq!(child.get_opt(SockOpt::TcpUserTimeout), Ok(OptVal::Int(2500)));
             kassert_eq!(
                 child.get_opt(SockOpt::RcvTimeo),
-                Ok(OptVal::Timeout(Timeout::Duration(StdDuration::from_secs(5))))
+                Ok(OptVal::Timeout(Timeout::from_duration(StdDuration::from_secs(5))))
             );
             kassert_eq!(child.get_opt(SockOpt::AcceptConn), Ok(OptVal::Int(0)));
 

@@ -270,6 +270,7 @@ tests = [
     "cargo:lumen-net",
     "ktest:lumen_kernel::net::inet::inet_options_table_and_tcp_fionread",
     "ktest:lumen_kernel::net::inet::udp_loopback_delivers_inline_with_worker_paused",
+    "ktest:lumen_kernel::net::stack::inline_loopback_wakes_over_32_dirty_receivers",
     "ktest:lumen_kernel::net::unix::unix_c5_options_roundtrip",
     "scenario:test_net::test_bsd_socket_options_and_nonblocking",
     "scenario:test_conformance::test_musl_libc_test_core",

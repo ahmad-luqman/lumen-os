@@ -82,6 +82,9 @@ pub const TIMEOUT_HZ: i64 = 1_000;
 /// Microseconds per scheduler tick, derived from [`TIMEOUT_HZ`].
 const TICK_USECS: u64 = (USEC_PER_SEC as u64) / (TIMEOUT_HZ as u64);
 
+/// Nanoseconds per scheduler tick, derived from [`TIMEOUT_HZ`].
+const TICK_NANOS: u64 = TICK_USECS * 1_000;
+
 const _: () = {
     assert!(TIMEOUT_HZ > 0);
     assert!((USEC_PER_SEC as u64).is_multiple_of(TIMEOUT_HZ as u64));
@@ -156,6 +159,12 @@ impl LingerState {
     pub const fn active_secs(self) -> Option<u64> {
         if self.on { Some(self.secs as u64) } else { None }
     }
+
+    /// Active linger duration in seconds for a decoded wire [`Linger`] without
+    /// mutating stored state (useful before committing transport-layer updates).
+    pub const fn active_secs_for(wire: Linger) -> Option<u64> {
+        if wire.onoff == 0 { None } else { Some(if wire.linger < 0 { i32::MAX as u64 } else { wire.linger as u64 }) }
+    }
 }
 
 /// Normalize a `SO_RCVLOWAT` integer per Linux v6.12 `net/core/sock.c`
@@ -186,10 +195,10 @@ pub const fn normalize_tcp_rcvlowat(value: i32, rcvbuf_or_rmem_max: i32) -> i32 
 /// `SO_SNDLOWAT` is get-only and always reads `1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EchoedSockOpts {
-    pub debug: bool,
-    pub dont_route: bool,
-    pub oob_inline: bool,
-    pub rcvlowat: i32,
+    debug: bool,
+    dont_route: bool,
+    oob_inline: bool,
+    rcvlowat: i32,
 }
 
 impl Default for EchoedSockOpts {
@@ -199,25 +208,42 @@ impl Default for EchoedSockOpts {
 }
 
 impl EchoedSockOpts {
-    /// Apply one of `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, or non-TCP
+    pub const fn debug(&self) -> bool {
+        self.debug
+    }
+
+    pub const fn dont_route(&self) -> bool {
+        self.dont_route
+    }
+
+    pub const fn oob_inline(&self) -> bool {
+        self.oob_inline
+    }
+
+    pub const fn rcvlowat(&self) -> i32 {
+        self.rcvlowat
+    }
+
+    /// Apply one of `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, or
     /// `SO_RCVLOWAT`; returns `None` for any other option.
-    pub fn set(&mut self, opt: SockOpt, val: &OptVal) -> Option<Result<(), Errno>> {
-        let int = || match *val {
-            OptVal::Int(v) => Ok(v),
-            _ => Err(Errno::EINVAL),
-        };
+    ///
+    /// Pass `rcvlowat_cap_base = Some(sk_rcvbuf_or_rmem_max)` on TCP sockets so
+    /// `SO_RCVLOWAT` applies `tcp_set_rcvlowat`'s `>> 1` cap and can never
+    /// bypass it, or `None` on non-TCP sockets (UDP, ICMP, `AF_UNIX`).
+    pub fn set(&mut self, opt: SockOpt, val: &OptVal, rcvlowat_cap_base: Option<i32>) -> Option<Result<(), Errno>> {
+        let int = || val.as_int().ok_or(Errno::EINVAL);
         match opt {
             SockOpt::Debug => Some(int().map(|v| self.debug = v != 0)),
             SockOpt::DontRoute => Some(int().map(|v| self.dont_route = v != 0)),
             SockOpt::OobInline => Some(int().map(|v| self.oob_inline = v != 0)),
-            SockOpt::RcvLowat => Some(int().map(|v| self.rcvlowat = normalize_rcvlowat(v))),
+            SockOpt::RcvLowat => Some(int().map(|v| {
+                self.rcvlowat = match rcvlowat_cap_base {
+                    Some(base) => normalize_tcp_rcvlowat(v, base),
+                    None => normalize_rcvlowat(v),
+                };
+            })),
             _ => None,
         }
-    }
-
-    /// Set `SO_RCVLOWAT` with TCP's `tcp_set_rcvlowat` cap.
-    pub const fn set_tcp_rcvlowat(&mut self, value: i32, rcvbuf_or_rmem_max: i32) {
-        self.rcvlowat = normalize_tcp_rcvlowat(value, rcvbuf_or_rmem_max);
     }
 
     /// Read one of `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`,
@@ -234,6 +260,41 @@ impl EchoedSockOpts {
     }
 }
 
+/// Positive finite timeout duration guaranteed to be a nonzero whole multiple
+/// of one scheduler tick (`1 / TIMEOUT_HZ`, 1 ms).
+///
+/// The inner `Duration` is private so unquantized durations cannot be
+/// constructed into [`Timeout::Duration`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct QuantizedDuration(Duration);
+
+impl QuantizedDuration {
+    /// Quantize a positive duration up to whole ticks derived from
+    /// [`TIMEOUT_HZ`] (`DIV_ROUND_UP`); returns `None` if `d` is zero.
+    pub const fn from_duration_ceil(d: Duration) -> Option<Self> {
+        if d.is_zero() {
+            return None;
+        }
+        let ticks = (d.subsec_nanos() as u64).div_ceil(TICK_NANOS);
+        let (secs, sub_ns) = if ticks >= TIMEOUT_HZ as u64 {
+            (d.as_secs().saturating_add(1), 0)
+        } else {
+            (d.as_secs(), (ticks * TICK_NANOS) as u32)
+        };
+        Some(Self(Duration::new(secs, sub_ns)))
+    }
+
+    /// Underlying quantized `Duration`.
+    pub const fn as_duration(self) -> Duration {
+        self.0
+    }
+
+    /// Total duration in nanoseconds (always a positive multiple of one tick).
+    pub const fn as_nanos(self) -> u128 {
+        self.0.as_nanos()
+    }
+}
+
 /// Socket timeout semantics decoded from a [`Timeval`]
 /// (`net/core/sock.c` `sock_set_timeout` / `sock_get_timeout`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -245,30 +306,35 @@ pub enum Timeout {
     /// blocking operations return `EAGAIN` immediately).
     Immediate,
     /// Positive finite timeout duration (`0 < tv_sec < MAX_TIMEOUT_SECS` or
-    /// `tv_sec == 0 && tv_usec > 0`), already quantized up to whole ticks
-    /// derived from [`TIMEOUT_HZ`] by [`Timeval::to_timeout`].
-    Duration(Duration),
+    /// `tv_sec == 0 && tv_usec > 0`), guaranteed quantized to whole ticks
+    /// derived from [`TIMEOUT_HZ`].
+    Duration(QuantizedDuration),
 }
 
 impl Timeout {
+    /// Construct a quantized positive finite timeout (`Duration::ZERO` yields
+    /// [`Self::Infinite`]).
+    pub const fn from_duration(d: Duration) -> Self {
+        match QuantizedDuration::from_duration_ceil(d) {
+            Some(q) => Self::Duration(q),
+            None => Self::Infinite,
+        }
+    }
+
     /// Encode back to a `struct timeval` for `getsockopt` (`net/core/sock.c`
     /// `sock_get_timeout`).
     ///
     /// Both [`Self::Infinite`] and [`Self::Immediate`] produce `{0, 0}`.
-    /// Sub-microsecond nanoseconds in [`Self::Duration`] round up
-    /// (`DIV_ROUND_UP`), carrying into seconds if needed.
+    /// [`Self::Duration`] is already quantized to whole ticks (whole
+    /// microseconds).
     pub const fn to_timeval(self) -> Timeval {
         match self {
             Self::Infinite | Self::Immediate => Timeval { tv_sec: 0, tv_usec: 0 },
-            Self::Duration(d) => {
-                let mut secs = d.as_secs();
-                let mut usec = (d.subsec_nanos() as u64).div_ceil(1_000);
-                if usec >= USEC_PER_SEC as u64 {
-                    secs = secs.saturating_add(1);
-                    usec = 0;
-                }
+            Self::Duration(q) => {
+                let d = q.as_duration();
+                let secs = d.as_secs();
                 let tv_sec = if secs > i64::MAX as u64 { i64::MAX } else { secs as i64 };
-                Timeval { tv_sec, tv_usec: usec as i64 }
+                Timeval { tv_sec, tv_usec: d.subsec_micros() as i64 }
             }
         }
     }
@@ -330,7 +396,7 @@ impl Timeval {
             } else {
                 (self.tv_sec as u64, rounded_usec as u32)
             };
-            Ok(Timeout::Duration(Duration::new(secs, usec * 1_000)))
+            Ok(Timeout::Duration(QuantizedDuration(Duration::new(secs, usec * 1_000))))
         }
     }
 }
@@ -496,6 +562,14 @@ impl OptVal {
             Self::Timeout(_) => OptKind::Timeval,
             Self::Ucred(_) => OptKind::Ucred,
             Self::Icmp6FilterUpdate(_) | Self::Icmp6Filter(_) => OptKind::Icmp6Filter,
+        }
+    }
+
+    /// Extract an integer option value (`OptVal::Int` or `OptVal::IntOrByte`).
+    pub const fn as_int(&self) -> Option<i32> {
+        match *self {
+            Self::Int(v) | Self::IntOrByte(v) => Some(v),
+            _ => None,
         }
     }
 

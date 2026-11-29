@@ -1992,7 +1992,7 @@ crate::ktest!(
                 ),
                 0
             );
-            kassert_eq!(stream.state.lock().opt_rcvtimeo, Some(Timeout::Duration(Duration::from_millis(2_500))));
+            kassert_eq!(stream.state.lock().opt_rcvtimeo, Some(Timeout::from_duration(Duration::from_millis(2_500))));
             copy_to_user(len_va, &16i32.to_le_bytes()).map_err(|_| "copy len 16")?;
             kassert_eq!(
                 syscall(

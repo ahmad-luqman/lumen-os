@@ -813,27 +813,38 @@ fn option_value_lengths_and_timeout_semantics() {
 
     // Whole-second timeout `{5, 0}` must be Duration(5s), never Infinite.
     let tv_five = Timeval { tv_sec: 5, tv_usec: 0 };
-    assert_eq!(OptVal::timeout(&tv_five.to_bytes()), Ok(Timeout::Duration(Duration::from_secs(5))));
-    assert_eq!(Timeout::Duration(Duration::from_secs(5)).to_timeval(), tv_five);
+    assert_eq!(OptVal::timeout(&tv_five.to_bytes()), Ok(Timeout::from_duration(Duration::from_secs(5))));
+    assert_eq!(Timeout::from_duration(Duration::from_secs(5)).to_timeval(), tv_five);
 
     let tv_dur = Timeval { tv_sec: 1, tv_usec: 500_000 };
-    assert_eq!(OptVal::timeout(&tv_dur.to_bytes()), Ok(Timeout::Duration(Duration::new(1, 500_000_000))));
-    assert_eq!(Timeout::Duration(Duration::new(1, 500_000_000)).to_timeval(), tv_dur);
+    assert_eq!(OptVal::timeout(&tv_dur.to_bytes()), Ok(Timeout::from_duration(Duration::new(1, 500_000_000))));
+    assert_eq!(Timeout::from_duration(Duration::new(1, 500_000_000)).to_timeval(), tv_dur);
 
     // Positive finite timeouts quantize up to whole ticks (TIMEOUT_HZ = 1000 -> 1 ms).
     let tv_micro = Timeval { tv_sec: 0, tv_usec: 1 };
-    assert_eq!(tv_micro.to_timeout(), Ok(Timeout::Duration(Duration::from_millis(1))));
+    assert_eq!(tv_micro.to_timeout(), Ok(Timeout::from_duration(Duration::from_millis(1))));
     assert_eq!(tv_micro.to_timeout().unwrap().to_timeval(), Timeval { tv_sec: 0, tv_usec: 1_000 });
-    assert_eq!(Timeval { tv_sec: 0, tv_usec: 1_000 }.to_timeout(), Ok(Timeout::Duration(Duration::from_millis(1))));
-    assert_eq!(Timeval { tv_sec: 0, tv_usec: 1_001 }.to_timeout(), Ok(Timeout::Duration(Duration::from_millis(2))));
-    assert_eq!(Timeval { tv_sec: 0, tv_usec: 999_999 }.to_timeout(), Ok(Timeout::Duration(Duration::from_secs(1))));
-    // Sub-microsecond nanoseconds round up (DIV_ROUND_UP), carrying across 1e6.
-    assert_eq!(Timeout::Duration(Duration::from_nanos(1)).to_timeval(), Timeval { tv_sec: 0, tv_usec: 1 });
-    assert_eq!(Timeout::Duration(Duration::new(2, 999_999_001)).to_timeval(), Timeval { tv_sec: 3, tv_usec: 0 });
+    assert_eq!(
+        Timeval { tv_sec: 0, tv_usec: 1_000 }.to_timeout(),
+        Ok(Timeout::from_duration(Duration::from_millis(1)))
+    );
+    assert_eq!(
+        Timeval { tv_sec: 0, tv_usec: 1_001 }.to_timeout(),
+        Ok(Timeout::from_duration(Duration::from_millis(2)))
+    );
+    assert_eq!(
+        Timeval { tv_sec: 0, tv_usec: 999_999 }.to_timeout(),
+        Ok(Timeout::from_duration(Duration::from_secs(1)))
+    );
+    // QuantizedDuration::from_duration_ceil quantizes sub-tick durations up to 1 ms
+    // and carries across 1 s; zero returns Infinite.
+    assert_eq!(Timeout::from_duration(Duration::ZERO), Timeout::Infinite);
+    assert_eq!(Timeout::from_duration(Duration::from_nanos(1)).to_timeval(), Timeval { tv_sec: 0, tv_usec: 1_000 });
+    assert_eq!(Timeout::from_duration(Duration::new(2, 999_000_001)).to_timeval(), Timeval { tv_sec: 3, tv_usec: 0 });
 
     // Cap boundary (sock_set_timeout: tv_sec < MAX_SCHEDULE_TIMEOUT/HZ - 1 -> finite, else Infinite).
     let at_cap_minus_1 = Timeval { tv_sec: MAX_TIMEOUT_SECS - 1, tv_usec: 999_999 };
-    assert_eq!(at_cap_minus_1.to_timeout(), Ok(Timeout::Duration(Duration::from_secs(MAX_TIMEOUT_SECS as u64))));
+    assert_eq!(at_cap_minus_1.to_timeout(), Ok(Timeout::from_duration(Duration::from_secs(MAX_TIMEOUT_SECS as u64))));
     let at_cap = Timeval { tv_sec: MAX_TIMEOUT_SECS, tv_usec: 0 };
     assert_eq!(at_cap.to_timeout(), Ok(Timeout::Infinite));
     assert_eq!(Timeval { tv_sec: i64::MAX, tv_usec: 0 }.to_timeout(), Ok(Timeout::Infinite));
@@ -922,7 +933,7 @@ fn option_table_decodes_m9_census_get_only_string_and_ip_byte_options() {
 
     // SO_RCVTIMEO / SO_SNDTIMEO old (20/21) and new (66/67) decode to OptVal::Timeout.
     let tv = Timeval { tv_sec: 2, tv_usec: 250_000 };
-    let want_to = Timeout::Duration(Duration::new(2, 250_000_000));
+    let want_to = Timeout::from_duration(Duration::new(2, 250_000_000));
     let tv_bytes = tv.to_bytes();
     assert_eq!(
         decode_opt(SOL_SOCKET, abi::SO_RCVTIMEO_OLD, &tv_bytes),
@@ -998,8 +1009,8 @@ fn write_opt_and_ip_byte_getsockopt_truncation() {
         (OptVal::Linger(Linger { onoff: 1, linger: 10 }), Linger { onoff: 1, linger: 10 }.to_bytes().to_vec()),
         (OptVal::Ucred(Ucred { pid: 7, uid: 8, gid: 9 }), Ucred { pid: 7, uid: 8, gid: 9 }.to_bytes().to_vec()),
         (
-            OptVal::Timeout(Timeout::Duration(Duration::new(12, 345_000))),
-            Timeval { tv_sec: 12, tv_usec: 345 }.to_bytes().to_vec(),
+            OptVal::Timeout(Timeout::from_duration(Duration::new(12, 345_000_000))),
+            Timeval { tv_sec: 12, tv_usec: 345_000 }.to_bytes().to_vec(),
         ),
         (OptVal::Timeout(Timeout::Infinite), Timeval { tv_sec: 0, tv_usec: 0 }.to_bytes().to_vec()),
         (OptVal::Timeout(Timeout::Immediate), Timeval { tv_sec: 0, tv_usec: 0 }.to_bytes().to_vec()),
@@ -1228,8 +1239,18 @@ fn linger_state_rcvlowat_and_echoed_sock_opts() {
     assert_eq!(normalize_tcp_rcvlowat(-1, 425_984), 212_992);
     assert_eq!(normalize_tcp_rcvlowat(10, 0), 1);
 
-    // EchoedSockOpts defaults and round-trip.
+    // active_secs_for computes wire linger seconds without mutating stored state.
+    assert_eq!(LingerState::active_secs_for(Linger { onoff: 0, linger: 9 }), None);
+    assert_eq!(LingerState::active_secs_for(Linger { onoff: 1, linger: 0 }), Some(0));
+    assert_eq!(LingerState::active_secs_for(Linger { onoff: 1, linger: 5 }), Some(5));
+    assert_eq!(LingerState::active_secs_for(Linger { onoff: 1, linger: -1 }), Some(i32::MAX as u64));
+
+    // EchoedSockOpts defaults, getters, and round-trip (uncapped vs TCP-capped).
     let mut e = EchoedSockOpts::default();
+    assert!(!e.debug());
+    assert!(!e.dont_route());
+    assert!(!e.oob_inline());
+    assert_eq!(e.rcvlowat(), 1);
     assert_eq!(e.get(SockOpt::Debug), Some(OptVal::Int(0)));
     assert_eq!(e.get(SockOpt::DontRoute), Some(OptVal::Int(0)));
     assert_eq!(e.get(SockOpt::OobInline), Some(OptVal::Int(0)));
@@ -1238,15 +1259,20 @@ fn linger_state_rcvlowat_and_echoed_sock_opts() {
     assert_eq!(e.get(SockOpt::ReuseAddr), None);
 
     for opt in [SockOpt::Debug, SockOpt::DontRoute, SockOpt::OobInline] {
-        assert_eq!(e.set(opt, &OptVal::Int(42)), Some(Ok(())));
+        assert_eq!(e.set(opt, &OptVal::Int(42), None), Some(Ok(())));
         assert_eq!(e.get(opt), Some(OptVal::Int(1)));
-        assert_eq!(e.set(opt, &OptVal::Int(0)), Some(Ok(())));
+        assert_eq!(e.set(opt, &OptVal::Int(0), None), Some(Ok(())));
         assert_eq!(e.get(opt), Some(OptVal::Int(0)));
     }
-    assert_eq!(e.set(SockOpt::RcvLowat, &OptVal::Int(-3)), Some(Ok(())));
+    assert_eq!(e.set(SockOpt::RcvLowat, &OptVal::Int(-3), None), Some(Ok(())));
+    assert_eq!(e.rcvlowat(), i32::MAX);
     assert_eq!(e.get(SockOpt::RcvLowat), Some(OptVal::Int(i32::MAX)));
-    e.set_tcp_rcvlowat(-3, 32_768);
+    assert_eq!(e.set(SockOpt::RcvLowat, &OptVal::Int(-3), Some(32_768)), Some(Ok(())));
+    assert_eq!(e.rcvlowat(), 16_384);
     assert_eq!(e.get(SockOpt::RcvLowat), Some(OptVal::Int(16_384)));
-    assert_eq!(e.set(SockOpt::SndLowat, &OptVal::Int(1)), None);
-    assert_eq!(e.set(SockOpt::Debug, &OptVal::Timeout(Timeout::Infinite)), Some(Err(Errno::EINVAL)));
+    assert_eq!(e.set(SockOpt::SndLowat, &OptVal::Int(1), None), None);
+    assert_eq!(e.set(SockOpt::Debug, &OptVal::Timeout(Timeout::Infinite), None), Some(Err(Errno::EINVAL)));
+    assert_eq!(OptVal::Int(7).as_int(), Some(7));
+    assert_eq!(OptVal::IntOrByte(9).as_int(), Some(9));
+    assert_eq!(OptVal::Timeout(Timeout::Infinite).as_int(), None);
 }

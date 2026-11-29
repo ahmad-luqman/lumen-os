@@ -57,10 +57,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
     and `close` (without delivering to the closed/disconnected socket) until
     accepted TX packets drain or `ORPHAN_TIMEOUT` expires, and
     aligns UDP and ICMP `SHUT_RD` with Linux (keeping queued and later arrivals,
-    returning EOF when empty). #482 adds `Stack::poll_loopback` (bounded
-    zero-allocation `lo` egress-then-ingress poll), `Stack::routes_to_loopback`,
-    `Stack::drain_changed`, and `Stack::has_changed` for synchronous loopback
-    datagram delivery. Caller-timed deadlines
+    returning EOF when empty). #482 adds `Stack::poll_loopback` returning
+    `LoopbackPoll` (bounded zero-allocation `lo` egress-then-ingress poll with
+    separate `lo_needs_poll` and tightened-deadline detection),
+    `Stack::routes_to_loopback` (sharing `resolve`/`route` with `send`),
+    `Stack::lo_tx_pending`/`lo_capacity`/`lo_queued`/`is_icmp`, and
+    `Stack::drain_changed -> (usize, bool)` for synchronous loopback datagram
+    delivery. Caller-timed deadlines
   count transmitted keepalive probes and reap unreachable orphans; retired
   TCP transports preserve unread data without duplicate receive buffers.
   Seeded interfaces, typed preparations, explicit `Family`/`V6Only`, ICMP
@@ -634,9 +637,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   stack-backed socket/lease/TIME-WAIT diagnostics, with ktests for nonzero
   listener counts/memory, partial refill recovery, relative waits, device-state
   deadline selection and static `eth0` stack installation; #482 adds
-  `NetStack::poll_loopback_inline` (fixed-batch zero-allocation inline `lo`
-  poll with post-lock notifications/drops), `NetStack::rounds`, and
-  `PausedWorker::worker_only`), `net/config.rs` (#475:
+  `NetStack::poll_loopback_inline` (bounded multi-pass zero-allocation inline
+  `lo` delivery with 2-batch post-lock notifications/drops and worker handoff
+  on overflow or tightened deadlines), ktest-only `NetStack::rounds`,
+  `PausedWorker::worker_only`, `PausedWorker::enable_inline_lo`, and ktest
+  `inline_loopback_wakes_over_32_dirty_receivers`), `net/config.rs` (#475:
   `lumen.net=` command-line parser `NetConfig`/`StaticConfig`/`ConfigError`
   (`off`, `dhcp`, `<addr>/<prefix>[,gw=<addr>][,dns=<addr>]` with subnet
   network/broadcast and on-link/non-self gateway checks), contiguous
@@ -644,8 +649,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   fixed-size `EthState`/`LeaseChange` tracking DHCPv4 leases without allocation
   under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
   command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
-  Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, `rcvbuf_locked`, timeouts, `LingerState`, `EchoedSockOpts`, separate `IP_RECVERR`/`IPV6_RECVERR`, bind reuse flags),
-  `KernelPollHead`, readiness mapping, shared `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER` preserving stored seconds when toggled off — negative `l_linger` clamps to `i32::MAX` as a documented deviation from Linux's HZ-dependent `int` truncation — `SO_KEEPALIVE`, `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`, get-only `SO_SNDLOWAT`, and `SOL_IP` forwarding on non-raw `AF_INET6` per `ipv6_setsockopt`/`ipv6_getsockopt`; logs `log::error!` before `-EIO` on unexpected `NetOpt`),
+  Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, `rcvbuf_locked`, timeouts, `LingerState`, `EchoedSockOpts`, separate `IP_RECVERR`/`IPV6_RECVERR`, separate `AF_INET6` `IP_TTL` (`inet->uc_ttl`, echoed-only deviation because smoltcp has one `hop_limit` per socket, used by `IPV6_UNICAST_HOPS`), bind reuse flags),
+  `KernelPollHead`, readiness mapping, shared `accepts_sol_ip` and `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER` preserving stored seconds when toggled off — negative `l_linger` clamps to `i32::MAX` as a documented deviation from Linux's HZ-dependent `int` truncation — `SO_KEEPALIVE`, `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT` with TCP capped via `tcp_set_rcvlowat` using Lumen's default buffer `131_072 >> 1 = 65_536` and Lumen's `SO_RCVBUFFORCE` clamp `425_984 >> 1 = 212_992` (deviations from Linux's 3 MiB default cap and uncapped `*FORCE`), get-only `SO_SNDLOWAT`, and `SOL_IP` forwarding on non-raw `AF_INET6` per `ipv6_setsockopt`/`ipv6_getsockopt`; logs `log::error!` before `-EIO` on unexpected `NetOpt`),
   shared `endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` (timeouts already tick-quantized in `lumen-sockabi`, #482) helpers,
   and shared datagram helpers `shut`/`shutdown`/`disconnect_datagram`/`local_name`/`peer_name`/`fionread_datagram`/`prepared_datagram`/`send_datagram` (running `poll_loopback_inline` after loopback sends, #482)/`recv_datagram`;
   ktests `inet_options_table_and_tcp_fionread` and `udp_loopback_delivers_inline_with_worker_paused`;
@@ -1101,13 +1106,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   get-side `OptVal::Icmp6Filter([u8; ICMP6_FILTER_LEN])`, derives `MAX_OPT_LEN`
   from `OptKind` sizes, and accepts filter prefixes in syscall option copying.
   `opt::icmp_tests` checks wire numbers, level separation, lengths, truncation
-  and filter bytes. #482 quantizes finite positive `Timeval::to_timeout`
-  durations up to whole ticks derived from `TIMEOUT_HZ` (so `{0, 1}` stores
-  1 ms and reads back `{0, 1000}`), and adds host-tested `LingerState`
-  (preserving seconds when toggled off; negative `l_linger` clamps to
-  `i32::MAX` as a documented deviation from Linux's HZ-dependent truncation),
-  `normalize_rcvlowat`, `normalize_tcp_rcvlowat`, and `EchoedSockOpts`
-  (`SO_SNDLOWAT` get-only, reading `1`).
+  and filter bytes. #482 quantizes finite positive timeouts via private-field
+  `QuantizedDuration` (`Timeout::from_duration` and `Timeval::to_timeout`,
+  rounding up to whole ticks derived from `TIMEOUT_HZ` so `{0, 1}` stores 1 ms
+  and reads back `{0, 1000}`), adds `OptVal::as_int`, host-tested `LingerState`
+  (`active_secs_for`; preserving seconds when toggled off; negative `l_linger`
+  clamps to `i32::MAX` as a documented deviation from Linux's HZ-dependent
+  truncation), `normalize_rcvlowat`, `normalize_tcp_rcvlowat`, and
+  private-field `EchoedSockOpts` (explicit `rcvlowat_cap_base` parameter on
+  `set`; `SO_SNDLOWAT` get-only, reading `1`).
 - `crates/lumen-unix`: `AF_UNIX` stream/datagram queues, listen backlog,
   and ancillary data as logic, after Linux v6.12 `net/unix/af_unix.c` and
   `net/core/sock.c` (M9, #456; ARCHITECTURE section 10): `Ancillary<F>`

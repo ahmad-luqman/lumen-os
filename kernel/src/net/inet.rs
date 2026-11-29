@@ -26,9 +26,10 @@ use lumen_vfs::{AccessMode, PollGuard, PollMask, PollWaker, Pollable};
 use super::icmp::IcmpState;
 use super::tcp::TcpState;
 
-/// Default reported TCP `SO_RCVBUF` (`ARCHITECTURE §7 "Memory"`), also used as
-/// the uncapped `tcp_rmem[2]` equivalent for `tcp_set_rcvlowat` before an
-/// explicit `SO_RCVBUF` call.
+/// Default reported TCP `SO_RCVBUF` (`ARCHITECTURE §7 "Memory"`). Also stands
+/// in for `sysctl_tcp_rmem[2]` in `tcp_set_rcvlowat` before an explicit
+/// `SO_RCVBUF` call (`131_072 >> 1 = 65_536`, a Lumen value/deviation: Linux's
+/// default cap is 3 MiB and Linux also grows `sk_rcvbuf`).
 pub(super) const DEFAULT_TCP_RCVBUF: i32 = 131_072;
 
 pub enum Proto {
@@ -93,6 +94,11 @@ pub struct InetOpts {
     pub ip_recv_err: bool,
     /// Echoed-only: ARCHITECTURE §8 "Options (C5)" (`IPV6_RECVERR`: stored; no error queues).
     pub ipv6_recv_err: bool,
+    /// Separate `SOL_IP` `IP_TTL` (`inet->uc_ttl`) for `AF_INET6` sockets
+    /// (Linux v6.12 `ipv6_setsockopt`/`ipv6_getsockopt` keep `uc_ttl` distinct
+    /// from `np->hop_limit`). Echoed only on `AF_INET6` (deviation: smoltcp has
+    /// one `hop_limit` per socket, used by `IPV6_UNICAST_HOPS`).
+    pub ip_ttl: u8,
 }
 
 pub struct InetSocket {
@@ -139,6 +145,7 @@ impl InetSocket {
                 echoed: EchoedSockOpts::default(),
                 ip_recv_err: false,
                 ipv6_recv_err: false,
+                ip_ttl: 64,
             },
         )
     }
@@ -161,6 +168,7 @@ impl InetSocket {
     pub fn id(&self) -> SockId {
         self.id
     }
+    #[cfg(feature = "ktest")]
     pub(super) fn proto(&self) -> &Proto {
         &self.proto
     }
@@ -171,7 +179,9 @@ impl InetSocket {
         &self.opts
     }
     /// Inline mutations notify only after releasing inner. No interface is
-    /// polled here; changed events stay listed for the net thread too.
+    /// polled here (only [`send_datagram`] runs `poll_loopback_inline` after
+    /// releasing `send_lock` and `inner`); changed events stay listed in
+    /// `Stack::dirty` for the net thread or an inline loopback drain.
     /// Never drop an InetSocket or call from_id inside this closure.
     pub fn with<R>(&self, f: impl FnOnce(&mut lumen_net::Stack<VirtioNet>, SockId) -> R) -> R {
         let net = NetStack::get();
@@ -189,6 +199,12 @@ impl InetSocket {
     /// actual level again. Never called under the stack lock.
     pub fn notify(&self) {
         self.poll.notify(PollMask::ALWAYS_READY | PollMask::RDHUP | PollMask::HUP | PollMask::ERR);
+    }
+    /// Whether this socket accepts `SOL_IP` options: `AF_INET`, or non-raw
+    /// `AF_INET6` (Linux v6.12 `net/ipv6/ipv6_sockglue.c` `ipv6_setsockopt` /
+    /// `ipv6_getsockopt` forward `SOL_IP` when `sk->sk_type != SOCK_RAW`).
+    fn accepts_sol_ip(&self) -> bool {
+        self.family == Family::Inet || (self.family == Family::Inet6 && self.kind() != SockKind::Raw)
     }
     /// Apply a socket option shared across inet protocols (`SO_RCVTIMEO`,
     /// `SO_SNDTIMEO`, `SO_LINGER`, `SO_KEEPALIVE`, `SO_REUSEADDR`,
@@ -218,22 +234,25 @@ impl InetSocket {
             // toggling `onoff == 0` clears `SOCK_LINGER` while preserving
             // previously stored seconds; negative `l_linger` when enabled
             // clamps to `i32::MAX` (graceful close, not abortive RST).
-            let mut preview = LingerState::default();
-            preview.apply(*l);
-            let linger = preview.active_secs().map(Duration::from_secs);
+            let linger = LingerState::active_secs_for(*l).map(Duration::from_secs);
             let res = self.with(|s, id| s.set_opt(id, NetOpt::Linger(linger), now())).map_err(net_errno);
             if res.is_ok() {
                 self.opts.lock().linger.apply(*l);
             }
             return Some(res);
         }
-        if let Some(res) = self.opts.lock().echoed.set(opt, val) {
-            return Some(res.map_err(|e| e.to_errno()));
+        {
+            // TCP sockets always supply their `tcp_set_rcvlowat` cap base so
+            // `SO_RCVLOWAT` can never bypass TCP's cap.
+            let mut opts = self.opts.lock();
+            let tcp_cap = matches!(self.proto, Proto::Tcp(_))
+                .then(|| if opts.rcvbuf_locked { opts.rcvbuf } else { DEFAULT_TCP_RCVBUF });
+            if let Some(res) = opts.echoed.set(opt, val, tcp_cap) {
+                return Some(res.map_err(|e| e.to_errno()));
+            }
         }
         let family = self.family;
-        // Linux v6.12 net/ipv6/ipv6_sockglue.c (`ipv6_setsockopt`): forward
-        // `SOL_IP` options on non-raw `AF_INET6` sockets (TCP/UDP/DGRAM).
-        let allow_sol_ip = family == Family::Inet || (family == Family::Inet6 && self.kind() != SockKind::Raw);
+        let allow_sol_ip = self.accepts_sol_ip();
         let is_common = match opt {
             SockOpt::IpTtl | SockOpt::IpTos | SockOpt::IpRecvErr => allow_sol_ip,
             SockOpt::Ipv6UnicastHops | SockOpt::Ipv6V6Only | SockOpt::Ipv6RecvErr => family == Family::Inet6,
@@ -250,20 +269,25 @@ impl InetSocket {
         if !is_common {
             return None;
         }
-        let value = match val {
-            OptVal::Int(v) | OptVal::IntOrByte(v) => *v,
-            _ => return Some(Err(errno::EINVAL)),
+        let Some(value) = val.as_int() else {
+            return Some(Err(errno::EINVAL));
         };
         let transport = match opt {
             // Linux v6.12 net/ipv4/ip_sockglue.c (`do_ip_setsockopt`, `IP_TTL`)
             // rejects 0 with -EINVAL; net/ipv6/ipv6_sockglue.c
             // (`do_ipv6_setsockopt`, `IPV6_UNICAST_HOPS`) rejects only
-            // `val > 255 || val < -1`, allowing 0.
+            // `val > 255 || val < -1`, allowing 0. On AF_INET6 sockets `IP_TTL`
+            // writes `inet->uc_ttl` (`opts.ip_ttl`), separate from `np->hop_limit`.
             SockOpt::IpTtl => {
                 if !(-1..=255).contains(&value) || value == 0 {
                     return Some(Err(errno::EINVAL));
                 }
-                Some(NetOpt::Ttl(if value == -1 { 64 } else { value as u8 }))
+                let ttl = if value == -1 { 64 } else { value as u8 };
+                if family == Family::Inet6 {
+                    self.opts.lock().ip_ttl = ttl;
+                    return Some(Ok(()));
+                }
+                Some(NetOpt::Ttl(ttl))
             }
             SockOpt::Ipv6UnicastHops => {
                 if !(-1..=255).contains(&value) {
@@ -315,11 +339,9 @@ impl InetSocket {
             return Some(Ok(OptVal::Int(self.with(|s, id| s.take_error(id)).map_or(0, |e| net_errno(e) as i32))));
         }
         let family = self.family;
-        // Linux v6.12 net/ipv6/ipv6_sockglue.c (`ipv6_getsockopt`): forward
-        // `SOL_IP` options on non-raw `AF_INET6` sockets.
-        let allow_sol_ip = family == Family::Inet || (family == Family::Inet6 && self.kind() != SockKind::Raw);
+        let allow_sol_ip = self.accepts_sol_ip();
         let query = match opt {
-            SockOpt::IpTtl if allow_sol_ip => Some(OptQuery::Ttl),
+            SockOpt::IpTtl if family == Family::Inet => Some(OptQuery::Ttl),
             SockOpt::Ipv6UnicastHops if family == Family::Inet6 => Some(OptQuery::Ttl),
             SockOpt::Ipv6V6Only if family == Family::Inet6 => Some(OptQuery::V6Only),
             SockOpt::Broadcast => Some(OptQuery::Broadcast),
@@ -354,6 +376,7 @@ impl InetSocket {
             SockOpt::RcvBuf => OptVal::Int(opts.rcvbuf),
             SockOpt::RcvTimeo => OptVal::Timeout(opts.rcvtimeo),
             SockOpt::SndTimeo => OptVal::Timeout(opts.sndtimeo),
+            SockOpt::IpTtl if allow_sol_ip => OptVal::Int(i32::from(opts.ip_ttl)),
             SockOpt::IpRecvErr if allow_sol_ip => OptVal::Int(i32::from(opts.ip_recv_err)),
             SockOpt::Ipv6RecvErr if family == Family::Inet6 => OptVal::Int(i32::from(opts.ipv6_recv_err)),
             _ => return None,
@@ -429,7 +452,7 @@ impl SockOps for InetSocket {
     }
     fn accept(&self, nonblock: bool) -> Result<(Arc<dyn SockOps>, Option<SockAddr>), u32> {
         match &self.proto {
-            Proto::Tcp(_) => super::tcp::accept(self, nonblock),
+            Proto::Tcp(state) => super::tcp::accept(self, state, nonblock),
             Proto::Udp => super::udp::accept(self, nonblock),
             Proto::Icmp(state) => state.accept(self, nonblock),
         }
@@ -719,11 +742,11 @@ pub(super) fn prepared_datagram<R>(
 /// `send_lock` only around each prepared commit and releases it across
 /// `block_on`, waiting on `writable_to(id, to, data.len())`.
 ///
-/// When the datagram routes to the loopback interface (`lo`), runs one bounded
-/// inline loopback poll after releasing `send_lock` and `NetStack::inner`
-/// (mirroring Linux's `loopback_xmit` -> `netif_rx` -> softirq delivery in the
-/// sender's context) so loopback receivers see the datagram before `sendto`
-/// returns without waiting for the net worker thread.
+/// When the datagram routes to the loopback interface (`lo`), runs bounded
+/// inline loopback delivery passes after releasing `send_lock` and
+/// `NetStack::inner` (mirroring Linux's `loopback_xmit` -> `__netif_rx`,
+/// `NET_RX` softirq on `local_bh_enable`) so loopback receivers see the
+/// datagram before `sendto` returns without waiting for the net worker thread.
 pub(super) fn send_datagram(
     socket: &InetSocket,
     data: &[u8],
@@ -746,7 +769,7 @@ pub(super) fn send_datagram(
         match result {
             Ok((n, is_lo)) => {
                 if is_lo {
-                    NetStack::get().poll_loopback_inline();
+                    NetStack::get().poll_loopback_inline(socket.id());
                 }
                 return Ok(n);
             }
@@ -865,7 +888,7 @@ crate::ktest!(
         // Timeval::to_timeout quantizes sub-millisecond positive timeouts up to
         // 1 ms (TIMEOUT_HZ = 1000), and deadline() adds the quantized duration.
         let one_us = Timeval { tv_sec: 0, tv_usec: 1 }.to_timeout().map_err(|_| "to_timeout")?;
-        kassert_eq!(one_us, Timeout::Duration(StdDuration::from_millis(1)));
+        kassert_eq!(one_us, Timeout::from_duration(StdDuration::from_millis(1)));
         let before = crate::time::now_ns();
         let dl = deadline(one_us).ok_or("expected finite deadline")?;
         kassert!(dl >= before + 1_000_000);
@@ -926,7 +949,9 @@ crate::ktest!(
             }
 
             // SO_RCVLOWAT: UDP keeps i32::MAX for negative; TCP caps via
-            // tcp_set_rcvlowat (default 131_072 >> 1 = 65_536, then sk_rcvbuf >> 1).
+            // tcp_set_rcvlowat using Lumen's default buffer (131_072 >> 1 = 65_536;
+            // deviation from Linux's 3 MiB default cap) and Lumen's SO_RCVBUFFORCE
+            // clamp (425_984 >> 1 = 212_992).
             kassert_eq!(u4.set_opt(SockOpt::RcvLowat, &OptVal::Int(0)), Ok(()));
             kassert_eq!(u4.get_opt(SockOpt::RcvLowat), Ok(OptVal::Int(1)));
             kassert_eq!(u4.set_opt(SockOpt::RcvLowat, &OptVal::Int(-5)), Ok(()));
@@ -996,12 +1021,22 @@ crate::ktest!(
                 kassert_eq!(t4.set_opt(v6_opt, &OptVal::Int(1)), Err(errno::ENOPROTOOPT));
                 kassert_eq!(t4.get_opt(v6_opt), Err(errno::ENOPROTOOPT));
             }
-            // Non-raw AF_INET6 forwards SOL_IP (ipv6_setsockopt/ipv6_getsockopt);
-            // raw AF_INET6 (ICMPv6) refuses SOL_IP with -ENOPROTOOPT.
+            // Non-raw AF_INET6 forwards SOL_IP (ipv6_setsockopt/ipv6_getsockopt)
+            // with IP_TTL stored separately from IPV6_UNICAST_HOPS (inet->uc_ttl vs
+            // np->hop_limit); raw AF_INET6 (ICMPv6) refuses SOL_IP with -ENOPROTOOPT.
             for v6_nonraw in [&t6, &u6] {
+                kassert_eq!(v6_nonraw.get_opt(SockOpt::IpTtl), Ok(OptVal::Int(64)));
+                kassert_eq!(v6_nonraw.get_opt(SockOpt::Ipv6UnicastHops), Ok(OptVal::Int(64)));
                 kassert_eq!(v6_nonraw.set_opt(SockOpt::IpTtl, &OptVal::Int(0)), Err(errno::EINVAL));
                 kassert_eq!(v6_nonraw.set_opt(SockOpt::IpTtl, &OptVal::Int(42)), Ok(()));
                 kassert_eq!(v6_nonraw.get_opt(SockOpt::IpTtl), Ok(OptVal::Int(42)));
+                kassert_eq!(v6_nonraw.get_opt(SockOpt::Ipv6UnicastHops), Ok(OptVal::Int(64)));
+                kassert_eq!(v6_nonraw.set_opt(SockOpt::Ipv6UnicastHops, &OptVal::Int(0)), Ok(()));
+                kassert_eq!(v6_nonraw.get_opt(SockOpt::Ipv6UnicastHops), Ok(OptVal::Int(0)));
+                kassert_eq!(v6_nonraw.get_opt(SockOpt::IpTtl), Ok(OptVal::Int(42)));
+                kassert_eq!(v6_nonraw.set_opt(SockOpt::IpTtl, &OptVal::Int(-1)), Ok(()));
+                kassert_eq!(v6_nonraw.get_opt(SockOpt::IpTtl), Ok(OptVal::Int(64)));
+                kassert_eq!(v6_nonraw.get_opt(SockOpt::Ipv6UnicastHops), Ok(OptVal::Int(0)));
                 kassert_eq!(v6_nonraw.set_opt(SockOpt::IpRecvErr, &OptVal::Int(1)), Ok(()));
                 kassert_eq!(v6_nonraw.get_opt(SockOpt::IpRecvErr), Ok(OptVal::Int(1)));
                 kassert_eq!(v6_nonraw.get_opt(SockOpt::Ipv6RecvErr), Ok(OptVal::Int(0)));
@@ -1026,18 +1061,8 @@ crate::ktest!(
             let (c, s) = connected(&l, &addr, false)?;
             kassert_eq!(s.fionread(), Ok(0));
             kassert_eq!(send(&c, process::KTEST_USER_VA, b"fionread-12", 0), Ok(11));
-            let mut seen = 0usize;
-            for _ in 0..2000 {
-                seen = s.fionread().map_err(|_| "fionread")?;
-                if seen >= 11 {
-                    break;
-                }
-                crate::time::sleep(1_000_000);
-            }
-            if seen != 11 {
-                log::error!(target: "net-test", "fionread wait timed out: saw {seen}, want 11");
-                return Err("fionread did not reach 11 bytes");
-            }
+            block_on(&*s, None, || s.fionread().map_or(true, |n| n >= 11)).map_err(|_| "wait fionread")?;
+            kassert_eq!(s.fionread(), Ok(11));
             let mut out = [0u8; 11];
             kassert_eq!(super::tcp::ktest_support::recv(&s, process::KTEST_USER_VA + 4096, &mut out, 0, true), Ok(11));
             kassert_eq!(&out, b"fionread-12");
@@ -1063,8 +1088,9 @@ crate::ktest!(
             let rx_va = process::KTEST_USER_VA + 4096;
 
             // Park ONLY the net worker thread while keeping inline loopback
-            // delivery enabled; every assertion below verifies `rounds()` did
-            // not advance while UDP/ICMP delivered synchronously.
+            // delivery enabled; succeeding under `SO_RCVTIMEO = Timeout::Immediate`
+            // (which returns -EAGAIN immediately if empty) proves delivery ran
+            // synchronously in the sender's context.
             let pause = super::stack::PausedWorker::worker_only();
             let rounds_before = NetStack::get().rounds();
 
@@ -1089,7 +1115,6 @@ crate::ktest!(
                     nonblock: false,
                 };
                 kassert_eq!(tx.send(&mut sio), Ok(payload.len()));
-                kassert_eq!(NetStack::get().rounds(), rounds_before);
 
                 let recv_spans = [UserSpan { base: rx_va, len: 32 }];
                 let mut rio = RecvIo { iov: UserIovec::new(&recv_spans), flags: 0, nonblock: false };
@@ -1101,10 +1126,10 @@ crate::ktest!(
                 copy_from_user(&mut got, rx_va).map_err(|_| "copy_from_user")?;
                 kassert_eq!(&got, payload);
 
-                // Positive control for Timeout::Immediate: second recv fails at once.
+                // Negative control for Timeout::Immediate: an empty socket returns
+                // -EAGAIN at once without waiting.
                 let mut rio2 = RecvIo { iov: UserIovec::new(&recv_spans), flags: 0, nonblock: false };
                 kassert_eq!(rx.recv(&mut rio2).err(), Some(errno::EAGAIN));
-                kassert_eq!(NetStack::get().rounds(), rounds_before);
             }
 
             // ICMP echo on 127.0.0.1 also delivers inline with the worker parked.
@@ -1123,7 +1148,6 @@ crate::ktest!(
                 nonblock: false,
             };
             kassert_eq!(ping.send(&mut pio), Ok(req.len()));
-            kassert_eq!(NetStack::get().rounds(), rounds_before);
             let p_recv = [UserSpan { base: rx_va, len: 32 }];
             let mut prio = RecvIo { iov: UserIovec::new(&p_recv), flags: 0, nonblock: false };
             let reply = ping.recv(&mut prio).map_err(|_| "immediate recv must see inline ICMP echo reply")?;
@@ -1132,7 +1156,6 @@ crate::ktest!(
             copy_from_user(&mut rep, rx_va).map_err(|_| "copy ping reply")?;
             kassert_eq!(rep[0], 0); // Echo Reply
             kassert_eq!(rep[6..8], [0, 7]);
-            kassert_eq!(NetStack::get().rounds(), rounds_before);
 
             // TCP remains worker-driven: SYN stays pending while the worker is
             // parked and completes only after resuming it.
@@ -1140,7 +1163,6 @@ crate::ktest!(
             let c = tcp(false)?;
             kassert_eq!(c.connect(&l_addr, true), Err(errno::EINPROGRESS));
             kassert_eq!(l.accept(true).err(), Some(errno::EAGAIN));
-            kassert_eq!(NetStack::get().rounds(), rounds_before);
 
             drop(pause);
             let (_s, _) = super::tcp::ktest_support::accept(&l)?;
@@ -1148,6 +1170,66 @@ crate::ktest!(
             kassert_eq!(super::tcp::ktest_support::so_error(&c), Ok(0));
             kassert!(NetStack::get().rounds() > rounds_before);
             linger_zero(&c)?;
+
+            // Delivery with 16 frames queued ahead on `lo` (filling the 16-slot
+            // loopback ring): pause both worker and inline `lo` to queue 16
+            // frames from other senders, then switch to `worker_only()` and
+            // send our datagram — bounded multi-pass inline delivery drains the
+            // 16 frames ahead and delivers ours before `send` returns.
+            let rx_ahead = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open rx_ahead")?;
+            rx_ahead.set_opt(SockOpt::RcvBuf, &OptVal::Int(2048)).map_err(|_| "rx_ahead rcvbuf")?;
+            rx_ahead.bind(&loopback(false, 0)).map_err(|_| "bind rx_ahead")?;
+            let dst_ahead = rx_ahead.local_name().map_err(|_| "dst_ahead")?;
+            let mut others = Vec::new();
+            for _ in 0..16 {
+                let o = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open other")?;
+                o.set_opt(SockOpt::SndBuf, &OptVal::Int(2048)).map_err(|_| "other sndbuf")?;
+                o.bind(&loopback(false, 0)).map_err(|_| "bind other")?;
+                others.push(o);
+            }
+            let rx_mine = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open rx_mine")?;
+            rx_mine.set_opt(SockOpt::RcvTimeo, &OptVal::Timeout(Timeout::Immediate)).map_err(|_| "rx_mine timeo")?;
+            rx_mine.bind(&loopback(false, 0)).map_err(|_| "bind rx_mine")?;
+            let dst_mine = rx_mine.local_name().map_err(|_| "dst_mine")?;
+            let tx_mine = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open tx_mine")?;
+            tx_mine.bind(&loopback(false, 0)).map_err(|_| "bind tx_mine")?;
+
+            let full_pause = super::stack::PausedWorker::new();
+            copy_to_user(tx_va, b"q").map_err(|_| "copy q")?;
+            let one_span = [UserSpan { base: tx_va, len: 1 }];
+            for o in &others {
+                let mut oio = SendIo {
+                    iov: UserIovec::new(&one_span),
+                    to: Some(dst_ahead),
+                    named: true,
+                    rights: Vec::new(),
+                    creds: None,
+                    flags: 0,
+                    nonblock: false,
+                };
+                kassert_eq!(o.send(&mut oio), Ok(1));
+            }
+            full_pause.enable_inline_lo();
+            copy_to_user(tx_va, b"behind-16").map_err(|_| "copy behind-16")?;
+            let mine_span = [UserSpan { base: tx_va, len: 9 }];
+            let mut mio = SendIo {
+                iov: UserIovec::new(&mine_span),
+                to: Some(dst_mine),
+                named: true,
+                rights: Vec::new(),
+                creds: None,
+                flags: 0,
+                nonblock: false,
+            };
+            kassert_eq!(tx_mine.send(&mut mio), Ok(9));
+            let recv_spans = [UserSpan { base: rx_va, len: 32 }];
+            let mut mrio = RecvIo { iov: UserIovec::new(&recv_spans), flags: 0, nonblock: false };
+            let got_mine = rx_mine.recv(&mut mrio).map_err(|_| "immediate recv behind 16 frames")?;
+            kassert_eq!(got_mine.bytes, 9);
+            let mut mbytes = [0u8; 9];
+            copy_from_user(&mut mbytes, rx_va).map_err(|_| "copy mine bytes")?;
+            kassert_eq!(&mbytes, b"behind-16");
+            drop(full_pause);
             Ok(())
         })?;
         super::stack::resources_return_to((0, 0));

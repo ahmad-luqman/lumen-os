@@ -182,7 +182,9 @@ impl NetStack {
         }
     }
     /// Runs bounded, allocation-free work with exclusive stack access.
-    /// Callers must not copy user memory or poll interfaces. After mutations,
+    /// Callers must not copy user memory; interface polling belongs to the
+    /// `net` thread, with the sole exception of [`Self::poll_loopback_inline`]
+    /// for loopback UDP/ICMP sends (ARCHITECTURE section 7). After mutations,
     /// call kick; socket operations use InetSocket::with to also notify inline.
     /// Never drop an InetSocket or call InetSocket::from_id inside this closure.
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut Stack<VirtioNet>) -> R) -> R {
@@ -226,70 +228,126 @@ impl NetStack {
             inner.entries[id.index()] = None;
         }
     }
-    /// Runs one bounded loopback (`lo`) delivery pass in the sender's context
-    /// after a UDP/ICMP loopback send (matching Linux's inline `loopback_xmit`
-    /// -> `netif_rx` -> softirq delivery).
-    ///
-    /// Performs zero heap allocations and zero user copies while `NetStack::inner`
-    /// is held, drains dirty socket notifications onto a fixed stack batch, and
-    /// notifies/drops every `Arc<InetSocket>` only after releasing `inner`.
-    /// Must be called with no socket I/O lock (Lock 0) held.
-    pub fn poll_loopback_inline(&self) {
-        #[cfg(feature = "ktest")]
-        if self.suppress_inline_lo.load(Ordering::Acquire) {
-            return;
-        }
-        const BATCH: usize = 32;
-        let mut ids: [Option<SockId>; BATCH] = [None; BATCH];
-        let mut batch: [Option<(Arc<InetSocket>, bool)>; BATCH] = [const { None }; BATCH];
-        let (more, mut remaining) = {
-            let mut inner = self.lock();
-            let more = inner.stack.poll_loopback(now());
-            let count = inner.stack.drain_changed(&mut ids);
-            let NetInner { entries, .. } = &*inner;
-            for (dst, slot) in batch.iter_mut().zip(&mut ids[..count]) {
-                if let Some(id) = slot.take()
-                    && let Some(sock) = entries[id.index()].as_ref().and_then(|entry| entry.sock.upgrade())
-                {
-                    let current = sock.id() == id;
-                    // Even a mismatched last Arc must drop outside `inner`:
-                    // `InetSocket::drop` takes this lock again.
-                    *dst = Some((sock, current));
-                }
+    /// Drains up to `ids.len()` dirty socket IDs under `inner` into a fixed
+    /// stack batch (zero allocation), returning whether more dirty IDs remain.
+    /// Caller MUST release `inner` before calling [`Self::notify_batch`] so
+    /// `Arc<InetSocket>` drops and `PollHead::notify` run unlocked.
+    fn drain_batch(
+        inner: &mut NetInner,
+        ids: &mut [Option<SockId>],
+        batch: &mut [Option<(Arc<InetSocket>, bool)>],
+    ) -> bool {
+        let (count, more) = inner.stack.drain_changed(ids);
+        let NetInner { entries, .. } = &*inner;
+        for (dst, slot) in batch.iter_mut().zip(&mut ids[..count]) {
+            if let Some(id) = slot.take()
+                && let Some(sock) = entries[id.index()].as_ref().and_then(|entry| entry.sock.upgrade())
+            {
+                let current = sock.id() == id;
+                // Even a mismatched last Arc must drop outside `inner`:
+                // `InetSocket::drop` takes this lock again.
+                *dst = Some((sock, current));
             }
-            (more, inner.stack.has_changed())
-        };
-        for item in &mut batch {
+        }
+        more
+    }
+    fn notify_batch(batch: &mut [Option<(Arc<InetSocket>, bool)>]) {
+        for item in batch {
             if let Some((sock, current)) = item.take()
                 && current
             {
                 sock.notify();
             }
         }
-        while remaining {
-            remaining = {
+    }
+    /// Runs bounded loopback (`lo`) delivery passes in the sender's context
+    /// after a UDP/ICMP loopback send (mirroring Linux's inline `loopback_xmit`
+    /// -> `__netif_rx`, `NET_RX` softirq on `local_bh_enable`).
+    ///
+    /// Loops bounded `RX_BUDGET` passes until `sender`'s datagram is emitted
+    /// and consumed from `lo`'s finite ring (at most `lo_capacity.div_ceil(RX_BUDGET) + 2`
+    /// passes), releasing `NetStack::inner` after every pass so no pass holds
+    /// `inner` across more than one `RX_BUDGET`, with zero heap allocations and
+    /// zero user copies under `inner`. Drains at most two 32-socket batches per
+    /// pass and hands any leftover `lo` frames, undrained notifications, or
+    /// tightened timer deadlines to the `net` worker via `kick()`. Must be
+    /// called with no socket I/O lock (Lock 0) held.
+    pub fn poll_loopback_inline(&self, sender: SockId) {
+        #[cfg(feature = "ktest")]
+        if self.suppress_inline_lo.load(Ordering::Acquire) {
+            return;
+        }
+        const BATCH: usize = 32;
+        const EXTRA_DRAIN_BATCHES: usize = 1;
+        let mut ids: [Option<SockId>; BATCH] = [None; BATCH];
+        let mut batch: [Option<(Arc<InetSocket>, bool)>; BATCH] = [const { None }; BATCH];
+
+        let mut frames_to_consume: Option<usize> = None;
+        let mut reply_tracked = false;
+        let mut kick = false;
+        let mut pass = 0usize;
+        let mut max_passes = 1usize;
+
+        loop {
+            let (poll, tx_pending, is_icmp, lo_queued, mut remaining) = {
                 let mut inner = self.lock();
-                let count = inner.stack.drain_changed(&mut ids);
-                let NetInner { entries, .. } = &*inner;
-                for (dst, slot) in batch.iter_mut().zip(&mut ids[..count]) {
-                    if let Some(id) = slot.take()
-                        && let Some(sock) = entries[id.index()].as_ref().and_then(|entry| entry.sock.upgrade())
-                    {
-                        let current = sock.id() == id;
-                        *dst = Some((sock, current));
+                if pass == 0 {
+                    max_passes = inner.stack.lo_capacity().div_ceil(lumen_net::RX_BUDGET) + 2;
+                }
+                let poll = inner.stack.poll_loopback(now());
+                let tx_pending = inner.stack.lo_tx_pending(sender);
+                let is_icmp = inner.stack.is_icmp(sender);
+                let lo_queued = inner.stack.lo_queued();
+                let remaining = Self::drain_batch(&mut inner, &mut ids, &mut batch);
+                (poll, tx_pending, is_icmp, lo_queued, remaining)
+            };
+            Self::notify_batch(&mut batch);
+            let mut extra = 0;
+            while remaining && extra < EXTRA_DRAIN_BATCHES {
+                remaining = {
+                    let mut inner = self.lock();
+                    Self::drain_batch(&mut inner, &mut ids, &mut batch)
+                };
+                Self::notify_batch(&mut batch);
+                extra += 1;
+            }
+            kick |= poll.more || poll.earlier_deadline || remaining;
+
+            let delivered = match frames_to_consume {
+                None if tx_pending => false,
+                None => {
+                    let left = poll.queued_after_egress.saturating_sub(poll.popped);
+                    if left == 0 && is_icmp && !reply_tracked && lo_queued > 0 {
+                        reply_tracked = true;
+                        frames_to_consume = Some(lo_queued);
+                        false
+                    } else if left == 0 {
+                        true
+                    } else {
+                        frames_to_consume = Some(left);
+                        false
                     }
                 }
-                inner.stack.has_changed()
-            };
-            for item in &mut batch {
-                if let Some((sock, current)) = item.take()
-                    && current
-                {
-                    sock.notify();
+                Some(left) => {
+                    let next = left.saturating_sub(poll.popped);
+                    if next == 0 && is_icmp && !reply_tracked && lo_queued > 0 {
+                        reply_tracked = true;
+                        frames_to_consume = Some(lo_queued);
+                        false
+                    } else if next == 0 {
+                        true
+                    } else {
+                        frames_to_consume = Some(next);
+                        false
+                    }
                 }
+            };
+            pass += 1;
+            if delivered || pass >= max_passes {
+                break;
             }
         }
-        if more {
+        if kick {
             self.kick();
         }
     }
@@ -650,6 +708,10 @@ impl PausedWorker {
     /// loopback send delivers without the worker running a single round.
     pub fn worker_only() -> Self {
         Self::pause(false)
+    }
+    /// Re-enables inline loopback delivery while keeping the worker parked.
+    pub fn enable_inline_lo(&self) {
+        NetStack::get().suppress_inline_lo.store(false, Ordering::Release);
     }
     fn pause(suppress_inline_lo: bool) -> Self {
         let net = NetStack::get();
@@ -1272,5 +1334,150 @@ crate::ktest!(
         eth_state.format_status(eth_addrs(&stack), stack.eth_default_router(), &mut out).map_err(|_| "format")?;
         kassert_eq!(out, "net: eth0 static 10.0.2.99/24 router none dns 10.0.2.3\n");
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn inline_loopback_wakes_over_32_dirty_receivers() {
+        use super::inet::Proto;
+        use super::sock::{RecvIo, SendIo, SockOps, UserIovec, UserSpan};
+        use super::tcp::ktest_support::loopback;
+        use crate::linux::process;
+        use crate::user::copy_to_user;
+        use crate::{kassert, kassert_eq};
+        use lumen_sockabi::{Family, OptVal, SockOpt, Timeout};
+        use test_support::{Waker, subscribe};
+
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let tx_va = process::KTEST_USER_VA;
+            let rx_va = process::KTEST_USER_VA + 4096;
+            copy_to_user(tx_va, b"w").map_err(|_| "copy_to_user")?;
+
+            // Open 70 small UDP sockets first so their SockIds sit ahead of the
+            // target receivers in `Stack::dirty`.
+            const DUMMIES: usize = 70;
+            let mut dummies = Vec::new();
+            for _ in 0..DUMMIES {
+                let s = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open dummy")?;
+                s.set_opt(SockOpt::RcvBuf, &OptVal::Int(2048)).map_err(|_| "rcvbuf")?;
+                s.set_opt(SockOpt::SndBuf, &OptVal::Int(2048)).map_err(|_| "sndbuf")?;
+                dummies.push(s);
+            }
+
+            // 1. Batch-2 inline drain (> 32, <= 64 dirty sockets): 35 dirty
+            //    dummies ahead of `rx_b2` must still wake `rx_b2` inline while
+            //    the worker is parked.
+            let rx_b2 = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open rx_b2")?;
+            rx_b2.set_opt(SockOpt::RcvBuf, &OptVal::Int(2048)).map_err(|_| "rx_b2 rcvbuf")?;
+            rx_b2.set_opt(SockOpt::RcvTimeo, &OptVal::Timeout(Timeout::Immediate)).map_err(|_| "rx_b2 timeo")?;
+            rx_b2.bind(&loopback(false, 0)).map_err(|_| "bind rx_b2")?;
+            let dst_b2 = rx_b2.local_name().map_err(|_| "rx_b2 name")?;
+            let tx = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open tx")?;
+            tx.set_opt(SockOpt::SndBuf, &OptVal::Int(2048)).map_err(|_| "tx sndbuf")?;
+            tx.bind(&loopback(false, 0)).map_err(|_| "bind tx")?;
+
+            // Let any bind notifications settle before subscribing our Waker.
+            let waker_b2 = Waker::new();
+            let _guard_b2 = subscribe(&rx_b2, &waker_b2);
+            let before_b2 = waker_b2.sequence.load(Ordering::SeqCst);
+
+            let pause_b2 = PausedWorker::worker_only();
+            for d in &dummies[..35] {
+                d.set_opt(SockOpt::KeepAlive, &OptVal::Int(1)).map_err(|_| "touch dummy")?;
+            }
+            let send_spans = [UserSpan { base: tx_va, len: 1 }];
+            let mut sio = SendIo {
+                iov: UserIovec::new(&send_spans),
+                to: Some(dst_b2),
+                named: true,
+                rights: Vec::new(),
+                creds: None,
+                flags: 0,
+                nonblock: false,
+            };
+            kassert_eq!(tx.send(&mut sio), Ok(1));
+            kassert!(waker_b2.sequence.load(Ordering::SeqCst) > before_b2);
+            let recv_spans = [UserSpan { base: rx_va, len: 4 }];
+            let mut rio = RecvIo { iov: UserIovec::new(&recv_spans), flags: 0, nonblock: false };
+            kassert_eq!(rx_b2.recv(&mut rio).map_err(|_| "rx_b2 immediate recv")?.bytes, 1);
+            drop(pause_b2);
+
+            // 2. Overflow past 2 inline batches (> 64 dirty sockets): 70 dirty
+            //    dummies ahead of `rx_ov` leave `rx_ov` for the worker after
+            //    2 batches (64 sockets) + kick; resuming the worker wakes it.
+            let rx_ov = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open rx_ov")?;
+            rx_ov.set_opt(SockOpt::RcvBuf, &OptVal::Int(2048)).map_err(|_| "rx_ov rcvbuf")?;
+            rx_ov.set_opt(SockOpt::RcvTimeo, &OptVal::Timeout(Timeout::Immediate)).map_err(|_| "rx_ov timeo")?;
+            rx_ov.bind(&loopback(false, 0)).map_err(|_| "bind rx_ov")?;
+            let dst_ov = rx_ov.local_name().map_err(|_| "rx_ov name")?;
+            let waker_ov = Waker::new();
+            let _guard_ov = subscribe(&rx_ov, &waker_ov);
+            let before_ov = waker_ov.sequence.load(Ordering::SeqCst);
+
+            let pause_ov = PausedWorker::worker_only();
+            for d in &dummies {
+                d.set_opt(SockOpt::KeepAlive, &OptVal::Int(0)).map_err(|_| "touch dummy 2")?;
+            }
+            let mut sio2 = SendIo {
+                iov: UserIovec::new(&send_spans),
+                to: Some(dst_ov),
+                named: true,
+                rights: Vec::new(),
+                creds: None,
+                flags: 0,
+                nonblock: false,
+            };
+            kassert_eq!(tx.send(&mut sio2), Ok(1));
+            // Datagram is already queued inline; resuming the worker delivers
+            // the remaining notification from `changed()`.
+            drop(pause_ov);
+            waker_ov.wait.wait_until(|| waker_ov.sequence.load(Ordering::SeqCst) > before_ov);
+            let mut rio2 = RecvIo { iov: UserIovec::new(&recv_spans), flags: 0, nonblock: false };
+            kassert_eq!(rx_ov.recv(&mut rio2).map_err(|_| "rx_ov immediate recv")?.bytes, 1);
+
+            // 3. 36 distinct loopback receivers (> 32) all receive and wake.
+            let mut receivers = Vec::new();
+            let mut wakers = Vec::new();
+            let mut guards = Vec::new();
+            let mut baselines = Vec::new();
+            let mut dsts = Vec::new();
+            for _ in 0..36 {
+                let r = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open rx")?;
+                r.set_opt(SockOpt::RcvBuf, &OptVal::Int(2048)).map_err(|_| "rx rcvbuf")?;
+                r.set_opt(SockOpt::RcvTimeo, &OptVal::Timeout(Timeout::Immediate)).map_err(|_| "rx timeo")?;
+                r.bind(&loopback(false, 0)).map_err(|_| "bind rx")?;
+                let dst = r.local_name().map_err(|_| "rx name")?;
+                let w = Waker::new();
+                let g = subscribe(&r, &w);
+                baselines.push(w.sequence.load(Ordering::SeqCst));
+                receivers.push(r);
+                wakers.push(w);
+                guards.push(g);
+                dsts.push(dst);
+            }
+            let pause_all = PausedWorker::worker_only();
+            for dst in dsts {
+                let mut s_io = SendIo {
+                    iov: UserIovec::new(&send_spans),
+                    to: Some(dst),
+                    named: true,
+                    rights: Vec::new(),
+                    creds: None,
+                    flags: 0,
+                    nonblock: false,
+                };
+                kassert_eq!(tx.send(&mut s_io), Ok(1));
+            }
+            drop(pause_all);
+            for (i, r) in receivers.iter().enumerate() {
+                wakers[i].wait.wait_until(|| wakers[i].sequence.load(Ordering::SeqCst) > baselines[i]);
+                let mut r_io = RecvIo { iov: UserIovec::new(&recv_spans), flags: 0, nonblock: false };
+                kassert_eq!(r.recv(&mut r_io).map_err(|_| "receiver recv")?.bytes, 1);
+            }
+            drop(guards);
+            Ok(())
+        })?;
+        resources_return_to((0, 0));
+        res
     }
 );

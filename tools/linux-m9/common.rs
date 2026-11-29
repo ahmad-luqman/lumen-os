@@ -203,6 +203,7 @@ pub const SYS_MMAP: u64 = 9;
 pub const SYS_MUNMAP: u64 = 11;
 pub const SYS_IOCTL: u64 = 16;
 pub const SYS_MADVISE: u64 = 28;
+pub const SYS_NANOSLEEP: u64 = 35;
 pub const SYS_SENDFILE: u64 = 40;
 pub const SYS_SOCKET: u64 = 41;
 pub const SYS_CONNECT: u64 = 42;
@@ -552,6 +553,10 @@ impl Socket {
         self.set_opt(level, name, &val.to_le_bytes())
     }
 
+    pub fn set_int_opt_raw(&self, level: u64, name: u64, val: i32) -> i64 {
+        self.set_opt_raw(level, name, &val.to_le_bytes())
+    }
+
     pub fn get_int_opt(&self, level: u64, name: u64) -> Result<i64, Fail> {
         let mut bytes = [0u8; 4];
         eq("int opt len", self.get_opt(level, name, &mut bytes)? as i64, 4)?;
@@ -563,6 +568,14 @@ impl Socket {
         bytes[..4].copy_from_slice(&onoff.to_le_bytes());
         bytes[4..8].copy_from_slice(&linger.to_le_bytes());
         self.set_opt(SOL_SOCKET, SO_LINGER, &bytes)
+    }
+
+    pub fn get_linger(&self) -> Result<(i32, i32), Fail> {
+        let mut bytes = [0u8; 8];
+        eq("SO_LINGER len", self.get_opt(SOL_SOCKET, SO_LINGER, &mut bytes)? as i64, 8)?;
+        let onoff = i32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+        let linger = i32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]);
+        Ok((onoff, linger))
     }
 
     pub fn fionread(&self) -> Result<i32, Fail> {
@@ -629,19 +642,11 @@ impl Socket {
     }
 
     fn recvmsg_inner(&self, bytes: &mut [u8], flags: u64, from: Option<&mut [u8; 28]>) -> (i64, u32, u32) {
-        let mut iov = Iovec { iov_base: bytes.as_mut_ptr() as u64, iov_len: bytes.len() as u64 };
-        let (msg_name, msg_namelen) = from.map_or((0, 0), |buf| (buf.as_mut_ptr() as u64, buf.len() as u32));
-        let mut hdr = Msghdr {
-            msg_name,
-            msg_namelen,
-            _pad0: 0,
-            msg_iov: &mut iov as *mut Iovec as u64,
-            msg_iovlen: 1,
-            msg_control: 0,
-            msg_controllen: 0,
-            msg_flags: 0,
-            _pad1: 0,
-        };
+        let iov = [Iovec::of_mut(bytes)];
+        let mut hdr = Msghdr::new(&iov);
+        if let Some(buf) = from {
+            hdr = hdr.with_name(buf.as_mut_ptr() as u64, buf.len() as u32);
+        }
         let ret = self.call(SYS_RECVMSG, [&mut hdr as *mut Msghdr as u64, flags, 0, 0, 0]);
         (ret, hdr.msg_flags, hdr.msg_namelen)
     }
