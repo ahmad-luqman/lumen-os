@@ -22,6 +22,8 @@ jobs:
     name: host
     runs-on: ubuntu-24.04
     timeout-minutes: 30
+    outputs:
+      host-tests-ran: ${{ steps.host-tests.outcome != 'skipped' }}
     steps:
       - uses: actions/checkout@v7
 
@@ -70,9 +72,11 @@ jobs:
       - run: make lint
 
       # musl libc-test (#345): tests/harness/test_libctest.py checks the built
-      # binaries and runs the native reference suite on CI Linux. Cache saves
-      # live in `build, audit, test` so the two parallel jobs never race on a
-      # cold cache key.
+      # binaries and runs the native reference suite on CI Linux. Explicit
+      # actions/cache/save steps for the zig/libc-test and alpine-packages
+      # entries live only in `build, audit, test` so the two parallel jobs
+      # never race to save those cold keys (`build/deps/*` and `rust-cache`
+      # still save from both jobs).
       - name: Restore the pinned zig and libc-test sources
         uses: actions/cache/restore@v6
         with:
@@ -101,6 +105,8 @@ jobs:
 
       # Alpine developer image (#344): tests/harness/test_rootfs_dev.py and
       # tests/harness/test_netfix.py check the locked packages and built image.
+      # As with zig/libc-test above, alpine-packages cache saves live only in
+      # `build, audit, test`.
       - name: Restore the Alpine developer image's packages
         uses: actions/cache/restore@v6
         with:
@@ -130,6 +136,7 @@ jobs:
           path: |
             build/test-results/cargo.json
             build/test-results/harness.xml
+          overwrite: true
           if-no-files-found: ignore
 
       # The durable mirror's check (above) runs with continue-on-error so
@@ -266,20 +273,36 @@ jobs:
         id: scenarios
         run: make test-scenarios
 
+      # Upload directly after scenarios (before the TCG re-run), so a job
+      # timeout during the TCG re-run cannot lose the results the feature gate
+      # needs. Also after failed scenarios: the gate writes the feature table
+      # to the job summary, and that is where a failing run is most useful.
+      - name: Upload scenario and audit results for feature gate
+        if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: ci-test-results
+          path: |
+            build/test-results/audit.json
+            build/test-results/scenarios.xml
+            build/test-results/ktest.tap
+          overwrite: true
+          if-no-files-found: ignore
+
       # KVM is fast but QEMU's `-d int` interrupt trace only works under TCG:
       # re-run the scenarios that failed under TCG so the uploaded artifacts
-      # include it. Only after a failed scenarios step: after another step's
-      # failure (a build or audit error, say), --last-failed sees nothing or
-      # stale entries outside tests/scenarios and re-runs every scenario, --lfnf
-      # or not. --lfnf=none: if pytest recorded no failure at all (an ISO build
-      # error, a killed run), re-run nothing, where the default re-runs
-      # everything. A separate artifact root, so the KVM run's evidence survives,
-      # and its own junit file, so the upload shows how the re-run went. Its own
-      # timeout, so a long re-run fails this step rather than the job (a job
-      # timeout would skip the upload below). Every outcome is annotated, none
-      # fatal: passed under TCG (0: KVM-only or flaky), failed again (1; flagged
-      # if it was setup errors), nothing recorded to re-run (5), or a broken
-      # re-run (anything else).
+      # include it. Only after a failed scenarios step: after a build or audit
+      # error no pytest has run in this job (harness tests moved to `host`), so
+      # `--last-failed --lfnf=none` would re-run nothing; the guard skips the
+      # step outright unless scenarios failed. `--lfnf=none`: if pytest recorded
+      # no failure at all (an ISO build error, a killed run), re-run nothing,
+      # where the default re-runs everything. A separate artifact root, so the
+      # KVM run's evidence survives, and its own junit file, so the upload shows
+      # how the re-run went. Its own timeout, so a long re-run fails this step
+      # rather than the job (a job timeout would skip the upload below). Every
+      # outcome is annotated, none fatal: passed under TCG (0: KVM-only or
+      # flaky), failed again (1; flagged if it was setup errors), nothing
+      # recorded to re-run (5), or a broken re-run (anything else).
       - name: Re-run failed scenarios under TCG for interrupt traces
         if: ${{ failure() && steps.scenarios.outcome == 'failure' }}
         timeout-minutes: 10
@@ -308,24 +331,10 @@ jobs:
             build/test-results
           if-no-files-found: ignore
 
-      # Also after failed scenarios: the feature gate job renders the feature
-      # table to the job summary, and that is where a failing run is most useful
-      # to read.
-      - name: Upload scenario and audit results for feature gate
-        if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ci-test-results
-          path: |
-            build/test-results/audit.json
-            build/test-results/scenarios.xml
-            build/test-results/ktest.tap
-          if-no-files-found: ignore
-
   # Feature gate (#533): merges host-test-results (cargo.json, harness.xml) and
   # ci-test-results (audit.json, scenarios.xml, ktest.tap) so `make status-check`
-  # sees every PR feature. Runs after failed scenarios too, so the job summary
-  # always shows which features failed.
+  # sees every PR feature. Runs whenever scenarios ran (passing or failing), so
+  # the job summary shows the full feature table even on a failing run.
   status:
     name: feature gate
     needs: [host, ci]
@@ -341,5 +350,13 @@ jobs:
           pattern: '*-test-results'
           merge-multiple: true
           path: build/test-results
+      - name: Note if host failed before running host tests
+        if: ${{ needs.host.outputs.host-tests-ran != 'true' }}
+        env:
+          HOST_RESULT: ${{ needs.host.result }}
+        run: |
+          msg="The host job ended ($HOST_RESULT) before make test-host ran, so cargo and harness features below appear as not run."
+          echo "::warning::$msg"
+          printf '> %s\n\n' "$msg" >> "$GITHUB_STEP_SUMMARY"
       - name: Feature gate (every feature in tests/features/ passes)
         run: make status-check

@@ -1387,7 +1387,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   heavy evidence and PR scenario writes must match clean HEAD,
   and status writes include failed/missing rows even without KVM;
   `__main__.py` owns `status --tier pr|heavy|all`; `.github/workflows/ci.yml`
-  runs `host` (fmt-check, lint, test-host, mirror check; no KVM) in parallel
+  runs `host` (fmt-check, lint, libc-test, rootfs-dev, test-host, mirror check; no KVM) in parallel
   with `build, audit, test` (build, audit, KVM scenarios, TCG re-run) and
   merges both result artifacts in `status` (`make status-check`, #533); `make test-heavy` and
   `.github/workflows/heavy.yml` run one KVM worker after a cheap PR diff gate; `test_status.py` and

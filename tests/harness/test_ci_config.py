@@ -62,16 +62,9 @@ def ci_job_steps(job_id: str) -> list[str]:
     return steps[1:]
 
 
-def ci_steps() -> list[str]:
-    steps = [step for job_id in ci_jobs() for step in ci_job_steps(job_id)]
-    assert len(steps) > 5, "ci.yml steps are no longer indented by 6 spaces"
-    return steps
-
-
-def ci_step(needle: str, job_id: str | None = None) -> str:
-    """The one ci.yml step (optionally scoped to `job_id`) that contains `needle`."""
-    pool = ci_job_steps(job_id) if job_id is not None else ci_steps()
-    [step] = [s for s in pool if needle in s]
+def ci_step(needle: str, job_id: str) -> str:
+    """The one step in `ci.yml` job `job_id` that contains `needle`."""
+    [step] = [s for s in ci_job_steps(job_id) if needle in s]
     return step
 
 
@@ -91,9 +84,10 @@ def test_tcg_rerun_only_reruns_failed_scenarios():
     assert '--last-failed --lfnf=none -m "not heavy" -v' in rerun
     assert "id: scenarios" in ci_step("run: make test-scenarios", job_id="ci")
     assert re.search(r"^ +timeout-minutes: 10$", rerun, re.MULTILINE), rerun
-    # The re-run's root is uploaded, after the re-run, inside the `ci` job.
+    # The re-run's root is uploaded only on failure, after the re-run, inside `ci`.
     steps = ci_job_steps("ci")
     upload = ci_step("Upload test artifacts on failure", job_id="ci")
+    assert re.search(r"^        if: failure\(\)$", upload, re.MULTILINE), upload
     assert "build/test-artifacts-tcg" in upload
     assert steps.index(rerun) < steps.index(upload)
 
@@ -119,7 +113,9 @@ def run_rerun_step(
     """The re-run step's shell, as GitHub runs it (bash -e), with a stub `uv`
     that records its environment and arguments and exits with `uv_exit` (after
     writing `junit` as the re-run's scenarios.xml, if given)."""
-    script = textwrap.dedent(ci_step("Re-run failed scenarios under TCG").split("run: |\n", 1)[1])
+    script = textwrap.dedent(
+        ci_step("Re-run failed scenarios under TCG", job_id="ci").split("run: |\n", 1)[1]
+    )
     env = {
         **os.environ,
         "PATH": f"{uv_stub_dir}:{os.environ['PATH']}",
@@ -220,13 +216,19 @@ def test_last_failed_behaves_as_the_rerun_step_relies_on(tmp_path):
     assert "1 failed" in only.stdout and "passed" not in only.stdout, only.stdout + only.stderr
 
 
-def test_feature_gate_runs_after_failed_scenarios():
+def test_feature_gate_runs_after_failed_scenarios(tmp_path):
     jobs = ci_jobs()
+    ci_steps = ci_job_steps("ci")
     scenarios = ci_step("run: make test-scenarios", job_id="ci")
+    rerun = ci_step("Re-run failed scenarios under TCG", job_id="ci")
+    ci_upload = ci_step("Upload scenario and audit results for feature gate", job_id="ci")
     assert "id: scenarios" in scenarios
     assert "scenarios-ran: ${{ steps.scenarios.outcome != 'skipped' }}" in jobs["ci"]
-    ci_upload = ci_step("Upload scenario and audit results for feature gate", job_id="ci")
+    # Results upload happens right after scenarios, before the TCG re-run, so a
+    # job timeout during the re-run cannot lose the evidence the gate needs.
+    assert ci_steps.index(scenarios) < ci_steps.index(ci_upload) < ci_steps.index(rerun)
     assert "if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}" in ci_upload
+    assert re.search(r"^          overwrite: true$", ci_upload, re.MULTILINE), ci_upload
     for name in (
         "build/test-results/audit.json",
         "build/test-results/scenarios.xml",
@@ -234,26 +236,46 @@ def test_feature_gate_runs_after_failed_scenarios():
     ):
         assert name in ci_upload
     host_upload = ci_step("Upload host test results for feature gate", job_id="host")
+    assert "host-tests-ran: ${{ steps.host-tests.outcome != 'skipped' }}" in jobs["host"]
     assert "if: ${{ !cancelled() && steps.host-tests.outcome != 'skipped' }}" in host_upload
+    assert re.search(r"^          overwrite: true$", host_upload, re.MULTILINE), host_upload
     for name in ("build/test-results/cargo.json", "build/test-results/harness.xml"):
         assert name in host_upload
     status_job = jobs["status"]
+    assert "continue-on-error" not in status_job
     assert "needs: [host, ci]" in status_job
     assert "if: ${{ !cancelled() && needs.ci.outputs.scenarios-ran == 'true' }}" in status_job
     download = ci_step("actions/download-artifact@", job_id="status")
     assert "pattern: '*-test-results'" in download
     assert "merge-multiple: true" in download
     assert "path: build/test-results" in download
+    host_note = ci_step("Note if host failed before running host tests", job_id="status")
+    assert "if: ${{ needs.host.outputs.host-tests-ran != 'true' }}" in host_note
     gate = ci_step("run: make status-check", job_id="status")
+    assert re.search(r"^        run: make status-check$", gate, re.MULTILINE), gate
     status_steps = ci_job_steps("status")
-    assert status_steps.index(download) < status_steps.index(gate)
+    assert status_steps.index(download) < status_steps.index(host_note) < status_steps.index(gate)
+    # Run the host-failure notice script to confirm it warns and writes the summary.
+    summary = tmp_path / "summary.md"
+    script = textwrap.dedent(host_note.split("run: |\n", 1)[1])
+    note_run = subprocess.run(
+        ["bash", "-e", "-c", script],
+        cwd=tmp_path,
+        env={**os.environ, "HOST_RESULT": "failure", "GITHUB_STEP_SUMMARY": str(summary)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert note_run.returncode == 0, note_run.stderr
+    assert "::warning::" in note_run.stdout and "before make test-host ran" in note_run.stdout
+    assert "ended (failure) before make test-host ran" in summary.read_text()
 
 
 def test_ci_workflow_runs_host_and_qemu_in_parallel():
     jobs = ci_jobs()
     assert set(jobs) == {"host", "ci", "status"}
-    # `host` and `ci` have no `needs:` so they overlap; `ci` keeps the exact name
-    # external scripts and docs expect.
+    # `host` and `ci` have no `needs:` so they overlap; `ci` keeps the
+    # `build, audit, test` name for continuity in the Actions UI and the census.
     assert "needs:" not in jobs["host"]
     assert "needs:" not in jobs["ci"]
     assert re.search(r"^    name: build, audit, test$", jobs["ci"], re.MULTILINE)
@@ -807,30 +829,13 @@ def test_order_slow_first_interleaves_and_preserves_all_items():
     ]
     assert root_conftest.order_slow_first(["s2", "s0"], key=str, slow=slow) == ["s0", "s2"]
     assert root_conftest.order_slow_first(list(fast), key=str, slow=slow) == list(fast)
-    # Parametrized nodeids match their unparametrized entry in collection order.
-    param = ["f0", "s1[b]", "f1", "s1[a]", "s0"]
-    assert root_conftest.order_slow_first(param, key=str, slow=slow) == [
-        "s0",
-        "f0",
-        "s1[b]",
-        "f1",
-        "s1[a]",
-    ]
 
 
 def test_slow_scenarios_list_matches_collected_tests():
     root_conftest = _load_root_conftest()
     slow = root_conftest.SLOW_SCENARIOS
+    assert slow
     assert len(slow) == len(set(slow)), "duplicate entry in SLOW_SCENARIOS"
-    for required in (
-        "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
-        "tests/scenarios/test_ktest.py::test_in_kernel_tests_pass",
-        "tests/scenarios/test_alpine.py::test_gcc_gpp_compile_cpp_and_shared_lib",
-        "tests/scenarios/test_alpine.py::test_ruby_http_fibers_and_native_gem",
-        "tests/scenarios/test_alpine.py::test_python3_asyncio_sqlite_and_c_ext",
-        "tests/scenarios/test_alpine.py::test_apk_and_curl_https_local",
-    ):
-        assert required in slow
     env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
     run = subprocess.run(
         [
@@ -863,29 +868,116 @@ def test_slow_scenarios_list_matches_collected_tests():
         assert collected[2 * i + 1] not in slow_set
 
 
-def test_xdist_starts_distinct_slow_scenarios_first_per_worker(tmp_path):
-    """Under `-n 3 --maxschedchunk=1` with the production hook, each worker
-    starts a distinct slow scenario first instead of batching slow scenarios
-    onto gw0."""
+def test_slow_ordering_holds_after_deselection_and_last_failed_still_wins(tmp_path):
+    """`trylast=True` runs after `-m`/`-k` deselection so dropped fillers never
+    leave two slow scenarios adjacent, while `--last-failed` (the TCG re-run)
+    still filters after ordering."""
     tests = tmp_path / "tests"
     scenarios = tests / "scenarios"
     scenarios.mkdir(parents=True)
-    log_dir = tmp_path / "worker-logs"
-    log_dir.mkdir()
+    (tests / "conftest.py").write_text((REPO_ROOT / "tests/conftest.py").read_text())
+    (tmp_path / "pytest.ini").write_text(
+        f"[pytest]\npythonpath = {REPO_ROOT / 'tools/harness'}\nmarkers = heavy: heavy scenario\n"
+    )
+    # Alphabetically first fillers are heavy or `-k`-dropped: without
+    # `trylast=True`, ordering before deselection would pair slow scenarios
+    # with these fillers and leave the slow scenarios adjacent after filtering.
+    (scenarios / "test_aaa_heavy.py").write_text(
+        "import pytest\n"
+        "@pytest.mark.heavy\n"
+        "def test_heavy_filler_0():\n    pass\n"
+        "@pytest.mark.heavy\n"
+        "def test_heavy_filler_1():\n    pass\n"
+    )
+    (scenarios / "test_bbb_fast.py").write_text(
+        "def test_drop_filler():\n    pass\n"
+        "def test_keep_0():\n    pass\n"
+        "def test_keep_1():\n    pass\n"
+        "def test_keep_2():\n    pass\n"
+    )
+    (scenarios / "test_conformance.py").write_text("def test_musl_libc_test_core():\n    pass\n")
+    (scenarios / "test_alpine.py").write_text(
+        "def test_ruby_http_fibers_and_native_gem():\n    assert False\n"
+        "def test_python3_asyncio_sqlite_and_c_ext():\n    pass\n"
+    )
+    # Deselection by `-m "not heavy"` preserves interleaving.
+    by_mark = pytest_in(
+        tmp_path, "tests/scenarios", "-p", "no:xdist", "-m", "not heavy", "--collect-only", "-q"
+    )
+    assert by_mark.returncode == 0, by_mark.stdout + by_mark.stderr
+    mark_items = [line.strip() for line in by_mark.stdout.splitlines() if "::" in line]
+    assert mark_items == [
+        "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
+        "tests/scenarios/test_bbb_fast.py::test_drop_filler",
+        "tests/scenarios/test_alpine.py::test_ruby_http_fibers_and_native_gem",
+        "tests/scenarios/test_bbb_fast.py::test_keep_0",
+        "tests/scenarios/test_alpine.py::test_python3_asyncio_sqlite_and_c_ext",
+        "tests/scenarios/test_bbb_fast.py::test_keep_1",
+        "tests/scenarios/test_bbb_fast.py::test_keep_2",
+    ]
+    # Deselection by `-m "not heavy" -k "not drop"` also preserves interleaving.
+    by_kw = pytest_in(
+        tmp_path,
+        "tests/scenarios",
+        "-p",
+        "no:xdist",
+        "-m",
+        "not heavy",
+        "-k",
+        "not drop",
+        "--collect-only",
+        "-q",
+    )
+    assert by_kw.returncode == 0, by_kw.stdout + by_kw.stderr
+    kw_items = [line.strip() for line in by_kw.stdout.splitlines() if "::" in line]
+    assert kw_items == [
+        "tests/scenarios/test_conformance.py::test_musl_libc_test_core",
+        "tests/scenarios/test_bbb_fast.py::test_keep_0",
+        "tests/scenarios/test_alpine.py::test_ruby_http_fibers_and_native_gem",
+        "tests/scenarios/test_bbb_fast.py::test_keep_1",
+        "tests/scenarios/test_alpine.py::test_python3_asyncio_sqlite_and_c_ext",
+        "tests/scenarios/test_bbb_fast.py::test_keep_2",
+    ]
+    # `--last-failed --lfnf=none -m "not heavy"` still runs only the one failed test.
+    first = pytest_in(tmp_path, "tests/scenarios", "-p", "no:xdist", "-m", "not heavy", "-q")
+    assert "1 failed, 6 passed" in first.stdout, first.stdout + first.stderr
+    rerun = pytest_in(
+        tmp_path,
+        "tests/scenarios",
+        "-p",
+        "no:xdist",
+        "--last-failed",
+        "--lfnf=none",
+        "-m",
+        "not heavy",
+        "-q",
+    )
+    assert "1 failed" in rerun.stdout and "passed" not in rerun.stdout, rerun.stdout + rerun.stderr
+
+
+def test_xdist_starts_distinct_slow_scenarios_first_per_worker(tmp_path):
+    """Under `-n 3 --maxschedchunk=1` with the production hook, each worker
+    starts a distinct slow scenario first; without `--maxschedchunk=1` on the
+    same 40-test suite (`items_per_node // 4 == 3 > 2`), xdist's default chunk
+    batches two slow scenarios onto gw0."""
+    tests = tmp_path / "tests"
+    scenarios = tests / "scenarios"
+    scenarios.mkdir(parents=True)
     (tests / "conftest.py").write_text((REPO_ROOT / "tests/conftest.py").read_text())
     (tmp_path / "pytest.ini").write_text(f"[pytest]\npythonpath = {REPO_ROOT / 'tools/harness'}\n")
-    # Put fast tests in alphabetically earlier files (test_a..test_b) and slow
-    # tests in their real production module/function names so the unmodified
-    # SLOW_SCENARIOS hook matches them without any test-only override.
+    # Put 36 fast tests in an alphabetically earlier file so total=40 and
+    # `items_per_node // 4 = (40 // 3) // 4 = 3 > 2`, making `--maxschedchunk=1`
+    # load-bearing. Slow tests use their real production names so the unmodified
+    # SLOW_SCENARIOS hook matches them.
     record = (
-        f"import os\nfrom pathlib import Path\n"
-        f"def _rec(name):\n"
-        f"    w = os.environ['PYTEST_XDIST_WORKER']\n"
-        f"    with open(Path({str(log_dir)!r}) / f'{{w}}.log', 'a') as fh:\n"
-        f"        fh.write(name + '\\n')\n"
+        "import os\nfrom pathlib import Path\n"
+        "def _rec(name):\n"
+        "    w = os.environ['PYTEST_XDIST_WORKER']\n"
+        "    with open(Path(os.environ['LOG_DIR']) / f'{w}.log', 'a') as fh:\n"
+        "        fh.write(name + '\\n')\n"
     )
     (scenarios / "test_aaa_fast.py").write_text(
-        record + "\n".join(f"def test_fast_{i}():\n    _rec('fast_{i}')\n" for i in range(12))
+        record + "\n".join(f"def test_fast_{i}():\n    _rec('fast_{i}')\n" for i in range(36))
     )
     (scenarios / "test_conformance.py").write_text(
         record + "def test_musl_libc_test_core():\n    _rec('musl')\n"
@@ -896,14 +988,35 @@ def test_xdist_starts_distinct_slow_scenarios_first_per_worker(tmp_path):
         + "def test_python3_asyncio_sqlite_and_c_ext():\n    _rec('python')\n"
         + "def test_gcc_gpp_compile_cpp_and_shared_lib():\n    _rec('gcc')\n"
     )
-    run = pytest_in(tmp_path, "tests/scenarios", "-n", "3", "--maxschedchunk=1", "-q")
-    assert run.returncode == 0, run.stdout + run.stderr
-    logs = sorted(log_dir.glob("gw*.log"))
-    assert len(logs) == 3
-    first_per_worker = [p.read_text().splitlines()[0] for p in logs]
-    # Top 3 slow scenarios start first, one on each of the 3 workers.
+
+    def run_xdist(name: str, *extra_args: str) -> list[list[str]]:
+        log_dir = tmp_path / name
+        log_dir.mkdir()
+        env = {k: v for k, v in os.environ.items() if k != "PYTEST_ADDOPTS"}
+        env["LOG_DIR"] = str(log_dir)
+        run = subprocess.run(
+            [sys.executable, "-m", "pytest", "tests/scenarios", "-n", "3", *extra_args, "-q"],
+            cwd=tmp_path,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert run.returncode == 0, run.stdout + run.stderr
+        logs = sorted(log_dir.glob("gw*.log"))
+        assert len(logs) == 3
+        return [p.read_text().splitlines() for p in logs]
+
+    # With `--maxschedchunk=1`, each worker gets a 2-item initial batch: one of
+    # the top 3 slow scenarios first, followed by a fast filler.
+    chunked = run_xdist("with-maxschedchunk", "--maxschedchunk=1")
+    first_per_worker = [lines[0] for lines in chunked]
+    second_per_worker = [lines[1] for lines in chunked]
     assert set(first_per_worker) == {"musl", "ruby", "python"}, first_per_worker
-    # And the 4th slow scenario (`gcc`) is never stuck behind another slow
-    # scenario in the initial 2-item chunk: every worker's 2nd item is a fast filler.
-    second_per_worker = [p.read_text().splitlines()[1] for p in logs]
     assert all(name.startswith("fast_") for name in second_per_worker), second_per_worker
+
+    # Negative control without `--maxschedchunk=1`: initial chunk size is 3, so
+    # gw0 receives `[musl, fast_0, ruby]` and the top 3 slow scenarios do not
+    # start on 3 distinct workers.
+    unchunked = run_xdist("without-maxschedchunk")
+    assert {lines[0] for lines in unchunked} != {"musl", "ruby", "python"}, unchunked
