@@ -637,11 +637,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `DnsServers` and private-field `StaticConfig`/`DhcpLease` with `Display`,
   fixed-size `EthState`/`LeaseChange` tracking DHCPv4 leases without allocation
   under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
-  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #483: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
-  Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, timeouts, flags),
-  `KernelPollHead`, readiness mapping, shared `set_common_opt`/`get_common_opt`,
-  shared `endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` helpers,
+  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
+  Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, timeouts, `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`, `IP*_RECVERR`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, bind reuse flags),
+  `KernelPollHead`, readiness mapping, shared `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER`, `SO_KEEPALIVE`, `SO_DEBUG`, `SO_OOBINLINE`, `SO_RCVLOWAT`, `SO_SNDLOWAT`),
+  shared `normalize_rcvlowat`/`endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` (1 ms tick `DIV_ROUND_UP` per Linux `sock_set_timeout`, #482) helpers,
   and shared datagram helpers `shut`/`shutdown`/`disconnect_datagram`/`local_name`/`peer_name`/`fionread_datagram`/`prepared_datagram`/`send_datagram`/`recv_datagram`;
+  ktest `inet_options_table_and_tcp_fionread`;
   `net/tcp.rs`, `udp.rs`, `icmp.rs` own their protocol state and delegated
   operations and constructors; C4/C3/C6 append their family/type/protocol
   constructor selection only in `sock.rs::create_socket`), `net/icmp.rs` (#483:
@@ -668,13 +669,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the next call, `debug_assert!` on `consume`; `MSG_PEEK`, `MSG_WAITALL`,
   `MSG_TRUNC`; `-EPIPE` raises `SIGPIPE` once after releasing locks unless
   `MSG_NOSIGNAL`); `shutdown`, live names (`unspecified_endpoint`/`address`);
-  options: `SO_LINGER` (0 resets at close, negative maps to `i32::MAX` seconds
-  for graceful close per Linux `net/core/sock.c:1391`; Lumen deviation:
-  `getsockopt` reads back `i32::MAX` rather than Linux's HZ-dependent negative
-  `sk_lingertime / HZ` int truncation), `SO_ACCEPTCONN` (1 while
-  listening), and shared inet options (`SO_ERROR`, `SO_REUSEADDR`,
-  `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`, timeouts, `SO_DONTROUTE`, etc.) via
-  `set_common_opt`/`get_common_opt`; ktests:
+  options: `IPPROTO_TCP` options (`TCP_NODELAY`, `TCP_CORK`, `TCP_MAXSEG` (0 or
+  88–32767), `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (1–32767), `TCP_KEEPCNT` (1–127),
+  `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, #482), `SO_ACCEPTCONN` (1 while
+  listening), and shared inet options (`SO_LINGER`, `SO_KEEPALIVE`, `SO_ERROR`,
+  `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`, timeouts,
+  `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`, `SO_SNDLOWAT`,
+  etc.) via `set_common_opt`/`get_common_opt`; `fionread` (`-EINVAL` on
+  listeners, queued bytes via `tcp_recv_queue`, #482); ktests:
   `tcp_echo_names_and_dual_stack_through_sockops`,
   `tcp_connect_states_and_refusal_follow_linux`,
   `tcp_blocked_waits_wake_on_every_unblocking_event`,
@@ -735,7 +737,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   stream, seqpacket and datagram receives (bound path/abstract names, length 0
   for unbound senders and EOF),
   `SO_PEERCRED`/`SO_SNDBUF` (reconciled atomically under Lock 0 + state lock
-  on `Connecting -> Connected`), `SO_PASSCRED` with stream writer-change
+  on `Connecting -> Connected`), C5's `SOL_SOCKET` options (`SO_DEBUG`,
+  `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_BROADCAST`,
+  `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_LINGER`, `SO_RCVLOWAT`, `SO_SNDLOWAT`,
+  and set-only `SO_*BUFFORCE`; ktest `unix_c5_options_roundtrip`, #482), `SO_PASSCRED` with stream writer-change
   splitting and `SCM_CREDENTIALS` override, `SCM_RIGHTS` send/receive/`MSG_PEEK`
   registered with `unix_gc` under Lock 0, `PurgeBatch`/`gc_for_each_queued_fd`/
   `gc_purge` hooks for the collector, `PeerClosed` mapped to `-EPIPE` without

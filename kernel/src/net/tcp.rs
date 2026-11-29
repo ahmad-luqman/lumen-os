@@ -20,7 +20,7 @@ use lumen_net::{
     BindReq, ConnectPrep, Duration, IpEndpoint, NetError, NetOpt, OptQuery, PrepFor, Preps, Readiness, clamp_backlog,
     prepare_tcp,
 };
-use lumen_sockabi::{Family, Linger, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr, SockOpt};
+use lumen_sockabi::{Family, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr, SockOpt};
 
 /// Largest stream chunk copied per stack-lock hold (section 7: "a kernel
 /// buffer of at most 4 KiB on the caller's stack, a chunk per hold").
@@ -295,46 +295,116 @@ pub(super) fn peer_name(socket: &InetSocket) -> Result<SockAddr, u32> {
     super::inet::peer_name(socket)
 }
 
-/// TCP socket options: `SO_LINGER` (0 resets at close; negative maps to the
-/// maximum linger time for a graceful close per Linux v6.12
-/// `net/core/sock.c:1391`; Lumen deviation: `getsockopt(SO_LINGER)` reads back
-/// `i32::MAX` rather than Linux's HZ-dependent negative `sk_lingertime / HZ`
-/// truncation) and shared inet options via `set_common_opt`. C5 adds the
-/// TCP-level options.
+/// TCP socket options: `IPPROTO_TCP` options per Linux v6.12 `net/ipv4/tcp.c`
+/// (`do_tcp_setsockopt`: `TCP_NODELAY`, `TCP_CORK`, `TCP_MAXSEG` (0 or
+/// 88..=32767), `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (1..=32767), `TCP_KEEPCNT`
+/// (1..=127), `TCP_QUICKACK`, `TCP_USER_TIMEOUT` (`>= 0`)), and shared inet
+/// options (including `SO_LINGER` and `SO_KEEPALIVE`) via `set_common_opt`.
 pub(super) fn set_opt(socket: &InetSocket, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
-    if let (SockOpt::Linger, OptVal::Linger(l)) = (opt, val) {
-        // Linux v6.12 net/core/sock.c:1391 (`unsigned long t_sec = ling.l_linger`)
-        // treats a negative linger as the maximum linger time (graceful close),
-        // not as linger 0 (abortive RST).
-        let secs = if l.linger < 0 { i32::MAX as u64 } else { l.linger as u64 };
-        let linger = (l.onoff != 0).then(|| Duration::from_secs(secs));
-        return socket.with(|s, id| s.set_opt(id, NetOpt::Linger(linger), now())).map_err(net_errno);
+    if matches!(
+        opt,
+        SockOpt::TcpNoDelay
+            | SockOpt::TcpCork
+            | SockOpt::TcpMaxSeg
+            | SockOpt::TcpKeepIdle
+            | SockOpt::TcpKeepIntvl
+            | SockOpt::TcpKeepCnt
+            | SockOpt::TcpQuickAck
+            | SockOpt::TcpUserTimeout
+    ) {
+        let OptVal::Int(value) = *val else {
+            return Err(errno::EINVAL);
+        };
+        let net_opt = match opt {
+            SockOpt::TcpNoDelay => NetOpt::NoDelay(value != 0),
+            SockOpt::TcpCork => NetOpt::Cork(value != 0),
+            // Linux v6.12 net/ipv4/tcp.c:3809-3818 (do_tcp_setsockopt, TCP_MAXSEG):
+            // 0 removes the user clamp; otherwise 88..=32767, else -EINVAL.
+            SockOpt::TcpMaxSeg => {
+                if value != 0 && !(88..=32767).contains(&value) {
+                    return Err(errno::EINVAL);
+                }
+                NetOpt::MaxSeg(value as u16)
+            }
+            // Linux v6.12 net/ipv4/tcp.c:3616,3637,3651 (keepalive ranges).
+            SockOpt::TcpKeepIdle => {
+                if !(1..=32767).contains(&value) {
+                    return Err(errno::EINVAL);
+                }
+                NetOpt::KeepIdle(Duration::from_secs(value as u64))
+            }
+            SockOpt::TcpKeepIntvl => {
+                if !(1..=32767).contains(&value) {
+                    return Err(errno::EINVAL);
+                }
+                NetOpt::KeepIntvl(Duration::from_secs(value as u64))
+            }
+            SockOpt::TcpKeepCnt => {
+                if !(1..=127).contains(&value) {
+                    return Err(errno::EINVAL);
+                }
+                NetOpt::KeepCnt(value as u32)
+            }
+            // Linux v6.12 net/ipv4/tcp.c:3980 (TCP_QUICKACK): stored; no effect.
+            SockOpt::TcpQuickAck => {
+                socket.opts().lock().tcp_quickack = value != 0;
+                return Ok(());
+            }
+            // Linux v6.12 net/ipv4/tcp.c:3666 (TCP_USER_TIMEOUT): `< 0` -> -EINVAL.
+            SockOpt::TcpUserTimeout => {
+                if value < 0 {
+                    return Err(errno::EINVAL);
+                }
+                socket.opts().lock().tcp_user_timeout = value as u32;
+                return Ok(());
+            }
+            _ => unreachable!(),
+        };
+        return socket.with(|s, id| s.set_opt(id, net_opt, now())).map_err(net_errno);
     }
     socket.set_common_opt(opt, val).unwrap_or(Err(errno::ENOPROTOOPT))
 }
 
-/// TCP socket options: `SO_LINGER` (Lumen deviation: clamped to `i32::MAX`
-/// rather than Linux's HZ-dependent `sk_lingertime / HZ` int truncation),
-/// `SO_ACCEPTCONN` (1 while listening), and shared inet options (including
-/// `SO_ERROR`, `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`,
-/// timeouts) via `get_common_opt`. C5 adds the TCP-level options.
+/// TCP socket options: `IPPROTO_TCP` options (`TCP_NODELAY`, `TCP_CORK`,
+/// `TCP_MAXSEG`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`,
+/// `TCP_QUICKACK`, `TCP_USER_TIMEOUT`), `SO_ACCEPTCONN` (1 while listening),
+/// and shared inet options (including `SO_LINGER`, `SO_KEEPALIVE`, `SO_ERROR`,
+/// `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`, timeouts) via
+/// `get_common_opt`.
 pub(super) fn get_opt(socket: &InetSocket, opt: SockOpt) -> Result<OptVal, u32> {
-    match opt {
-        SockOpt::Linger => match socket.query(|s, id| s.get_opt(id, OptQuery::Linger)) {
-            Ok(NetOpt::Linger(l)) => Ok(OptVal::Linger(Linger {
-                onoff: i32::from(l.is_some()),
-                linger: l.map_or(0, |d| d.secs().min(i32::MAX as u64) as i32),
-            })),
-            Ok(_) => Err(errno::EINVAL),
-            Err(e) => Err(net_errno(e)),
-        },
-        SockOpt::AcceptConn => Ok(OptVal::Int(i32::from(socket.query(|s, id| s.listener_sizes(id).is_some())))),
-        _ => socket.get_common_opt(opt).unwrap_or(Err(errno::ENOPROTOOPT)),
+    let query = match opt {
+        SockOpt::AcceptConn => return Ok(OptVal::Int(i32::from(socket.query(|s, id| s.listener_sizes(id).is_some())))),
+        SockOpt::TcpNoDelay => Some(OptQuery::NoDelay),
+        SockOpt::TcpCork => Some(OptQuery::Cork),
+        SockOpt::TcpMaxSeg => Some(OptQuery::MaxSeg),
+        SockOpt::TcpKeepIdle => Some(OptQuery::KeepIdle),
+        SockOpt::TcpKeepIntvl => Some(OptQuery::KeepIntvl),
+        SockOpt::TcpKeepCnt => Some(OptQuery::KeepCnt),
+        SockOpt::TcpQuickAck => return Ok(OptVal::Int(i32::from(socket.opts().lock().tcp_quickack))),
+        SockOpt::TcpUserTimeout => return Ok(OptVal::Int(socket.opts().lock().tcp_user_timeout as i32)),
+        _ => None,
+    };
+    if let Some(query) = query {
+        return socket.query(|s, id| s.get_opt(id, query)).map_err(net_errno).and_then(|v| match v {
+            NetOpt::NoDelay(b) | NetOpt::Cork(b) => Ok(OptVal::Int(i32::from(b))),
+            NetOpt::MaxSeg(m) => Ok(OptVal::Int(i32::from(m))),
+            NetOpt::KeepIdle(d) | NetOpt::KeepIntvl(d) => Ok(OptVal::Int(d.secs() as i32)),
+            NetOpt::KeepCnt(c) => Ok(OptVal::Int(c as i32)),
+            _ => {
+                debug_assert!(false, "unexpected NetOpt for {query:?}: {v:?}");
+                Err(errno::EIO)
+            }
+        });
     }
+    socket.get_common_opt(opt).unwrap_or(Err(errno::ENOPROTOOPT))
 }
 
-pub(super) fn fionread(_socket: &InetSocket) -> Result<usize, u32> {
-    Err(errno::EOPNOTSUPP)
+/// Queued unread receive bytes (`SIOCINQ` / `FIONREAD`, Linux v6.12
+/// `net/ipv4/tcp.c:663-678`): a listening socket returns `-EINVAL`, and any
+/// other TCP socket returns its queued receive bytes (`0` when empty,
+/// unconnected, or shut for reading).
+pub(super) fn fionread(socket: &InetSocket) -> Result<usize, u32> {
+    socket.query(|s, id| if s.listener_sizes(id).is_some() { Err(errno::EINVAL) } else { Ok(s.tcp_recv_queue(id)) })
 }
 
 /// One connect attempt: prepares the transport outside the stack lock when
@@ -546,7 +616,8 @@ pub(crate) mod ktest_support {
         Ok(n)
     }
     pub fn linger_zero(sock: &InetSocket) -> Result<(), &'static str> {
-        sock.set_opt(SockOpt::Linger, &OptVal::Linger(Linger { onoff: 1, linger: 0 })).map_err(|_| "SO_LINGER")
+        sock.set_opt(SockOpt::Linger, &OptVal::Linger(lumen_sockabi::Linger { onoff: 1, linger: 0 }))
+            .map_err(|_| "SO_LINGER")
     }
     pub fn so_error(sock: &InetSocket) -> Result<i32, &'static str> {
         match sock.get_opt(SockOpt::Error) {

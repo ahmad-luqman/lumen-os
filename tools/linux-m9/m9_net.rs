@@ -20,7 +20,7 @@ mod common;
 use common::*;
 use core::ffi::c_int;
 
-const USAGE: &str = "usage: m9_net <icmp|udp|udp-poll-blocked|tcp|tcp-echo-lo|tcp-echo <host> <port>|stress [round]>";
+const USAGE: &str = "usage: m9_net <icmp|udp|udp-poll-blocked|tcp|tcp-echo-lo|tcp-echo <host> <port>|opts|opts-timewait|opts-signal|stress [round]>";
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
@@ -56,6 +56,15 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             let (host, port) = (args[2], args[3]);
             common::run_checks(&[("tcp_echo_remote", &|| tcp::echo_remote(host, port))])
         }
+        // C5 (#482).
+        (2, Some(b"opts")) => common::run_checks(opts::CHECKS),
+        (2, Some(b"opts-timewait")) => {
+            common::run_checks(&[("timewait_rebind_with_reuseaddr", &opts::timewait_rebind_with_reuseaddr)])
+        }
+        (2, Some(b"opts-signal")) => common::run_checks(&[(
+            "signal_eintr_timed_and_restart_untimed",
+            &opts::signal_eintr_timed_and_restart_untimed,
+        )]),
         // C8 (#485).
         (2, Some(b"stress")) => stress::run(None),
         (3, Some(b"stress")) => match common::parse_u64(args[2]) {
@@ -1643,4 +1652,961 @@ fn udp_poll_blocked_wakes_on_arrival() -> R {
     let mut status = 0i32;
     eq("wait4 child", sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), pid)?;
     eq("child exit 0", i64::from(status), 0)
+}
+
+/// C5 (#482): socket options, names, non-blocking modes, timeouts, signals,
+/// and multi-span `sendmsg`/`recvmsg` checks. Every timed check asserts a
+/// floor only; blocked waits and full peer windows are confirmed via `ps` /
+/// `FIONREAD` before triggering the next step.
+mod opts {
+    use core::ffi::c_int;
+    use core::sync::atomic::{AtomicU32, Ordering};
+
+    use super::common::*;
+
+    const LOOP4: [u8; 4] = [127, 0, 0, 1];
+    const LOOP6: [u8; 16] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+    const ANY4: [u8; 4] = [0; 4];
+    const ANY6: [u8; 16] = [0; 16];
+    const TEST_NET_1: [u8; 4] = [192, 0, 2, 1];
+
+    pub const CHECKS: &[(&str, &dyn Fn() -> R)] = &[
+        ("opts_roundtrip_and_errors", &opts_roundtrip_and_errors),
+        ("reuseport_and_v6only_bind_conflicts", &reuseport_and_v6only_bind_conflicts),
+        ("nonblocking_modes_eagain", &nonblocking_modes_eagain),
+        ("rcvtimeo_eagain_and_connect_sndtimeo_einprogress", &rcvtimeo_eagain_and_connect_sndtimeo_einprogress),
+        ("full_peer_timed_send_eagain", &full_peer_timed_send_eagain),
+        ("names_truncation_as_linux", &names_truncation_as_linux),
+        ("sendmsg_recvmsg_spans_waitall_and_flags", &sendmsg_recvmsg_spans_waitall_and_flags),
+    ];
+
+    static SIG_COUNT: AtomicU32 = AtomicU32::new(0);
+
+    extern "C" fn on_sigusr1(_sig: c_int) {
+        SIG_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn set_i32(s: &Socket, level: u64, name: u64, val: i32) -> R {
+        s.set_opt(level, name, &val.to_le_bytes())
+    }
+
+    fn get_i32(s: &Socket, level: u64, name: u64) -> Result<i32, Fail> {
+        let mut buf = [0u8; 4];
+        eq("getsockopt int len", s.get_opt(level, name, &mut buf)? as i64, 4)?;
+        Ok(i32::from_le_bytes(buf))
+    }
+
+    fn timeval_bytes(sec: i64, usec: i64) -> [u8; 16] {
+        let mut out = [0u8; 16];
+        out[..8].copy_from_slice(&sec.to_le_bytes());
+        out[8..16].copy_from_slice(&usec.to_le_bytes());
+        out
+    }
+
+    fn parse_timeval(bytes: &[u8; 16]) -> (i64, i64) {
+        let sec = i64::from_le_bytes(bytes[..8].try_into().unwrap());
+        let usec = i64::from_le_bytes(bytes[8..16].try_into().unwrap());
+        (sec, usec)
+    }
+
+    fn linger_bytes(onoff: i32, linger: i32) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&onoff.to_le_bytes());
+        out[4..8].copy_from_slice(&linger.to_le_bytes());
+        out
+    }
+
+    fn parse_linger(bytes: &[u8; 8]) -> (i32, i32) {
+        let onoff = i32::from_le_bytes(bytes[..4].try_into().unwrap());
+        let linger = i32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        (onoff, linger)
+    }
+
+    fn set_linger_zero(s: &Socket) -> R {
+        s.set_opt(SOL_SOCKET, SO_LINGER, &linger_bytes(1, 0))
+    }
+
+    fn fionread(s: &Socket) -> Result<i32, Fail> {
+        let mut n: i32 = -1;
+        eq("ioctl(FIONREAD)", s.call(SYS_IOCTL, [FIONREAD, &mut n as *mut i32 as u64, 0, 0, 0]), 0)?;
+        Ok(n)
+    }
+
+    fn tcp_pair_with_bufs(
+        v6: bool,
+        rcvbuf: Option<i32>,
+        sndbuf: Option<i32>,
+    ) -> Result<(Socket, Socket, Socket), Fail> {
+        let domain = if v6 { AF_INET6 } else { AF_INET };
+        let l = Socket::open(domain, SOCK_STREAM, 0)?;
+        if let Some(rb) = rcvbuf {
+            set_i32(&l, SOL_SOCKET, SO_RCVBUF, rb)?;
+        }
+        let bind_sa = if v6 { Sa::v6(LOOP6, 0) } else { Sa::v4(LOOP4, 0) };
+        l.bind_raw(bind_sa.as_bytes())?;
+        l.listen(4)?;
+        let port = l.local_port()?;
+        let dst = bind_sa.with_port(port);
+
+        let c = Socket::open(domain, SOCK_STREAM, 0)?;
+        if let Some(sb) = sndbuf {
+            set_i32(&c, SOL_SOCKET, SO_SNDBUF, sb)?;
+        }
+        eq("tcp connect", c.connect_raw(dst.as_bytes()), 0)?;
+        let (s, _) = l.accept4(0)?;
+        Ok((l, c, s))
+    }
+
+    fn opts_roundtrip_and_errors() -> R {
+        let t4 = Socket::open(AF_INET, SOCK_STREAM, 0)?;
+        let t6 = Socket::open(AF_INET6, SOCK_STREAM, 0)?;
+        let u4 = Socket::open(AF_INET, SOCK_DGRAM, 0)?;
+        let u6 = Socket::open(AF_INET6, SOCK_DGRAM, 0)?;
+        let ux = Socket::open(AF_UNIX, SOCK_STREAM, 0)?;
+
+        // Identity / read-only defaults.
+        eq("t4 SO_TYPE", i64::from(get_i32(&t4, SOL_SOCKET, SO_TYPE)?), SOCK_STREAM as i64)?;
+        eq("t4 SO_DOMAIN", i64::from(get_i32(&t4, SOL_SOCKET, SO_DOMAIN)?), AF_INET as i64)?;
+        eq("t4 SO_PROTOCOL", i64::from(get_i32(&t4, SOL_SOCKET, SO_PROTOCOL)?), IPPROTO_TCP as i64)?;
+        eq("t4 SO_ACCEPTCONN", i64::from(get_i32(&t4, SOL_SOCKET, SO_ACCEPTCONN)?), 0)?;
+        eq("t4 SO_ERROR", i64::from(get_i32(&t4, SOL_SOCKET, SO_ERROR)?), 0)?;
+        eq("u4 SO_PROTOCOL", i64::from(get_i32(&u4, SOL_SOCKET, SO_PROTOCOL)?), IPPROTO_UDP as i64)?;
+        eq("ux SO_DOMAIN", i64::from(get_i32(&ux, SOL_SOCKET, SO_DOMAIN)?), AF_UNIX as i64)?;
+        eq("ux SO_PROTOCOL", i64::from(get_i32(&ux, SOL_SOCKET, SO_PROTOCOL)?), 0)?;
+
+        // Read-only options refuse writes: len < 4 -> EINVAL before len >= 4 -> ENOPROTOOPT.
+        for ro in [SO_TYPE, SO_DOMAIN, SO_PROTOCOL, SO_ACCEPTCONN, SO_ERROR, SO_SNDLOWAT, SO_PEERCRED] {
+            eq("ro len=2 EINVAL", t4.set_opt_raw(SOL_SOCKET, ro, &[0u8; 2]), EINVAL)?;
+            eq("ro len=4 ENOPROTOOPT", t4.set_opt_raw(SOL_SOCKET, ro, &1i32.to_le_bytes()), ENOPROTOOPT)?;
+        }
+        eq("unknown len=2 EINVAL", t4.set_opt_raw(SOL_SOCKET, 999, &[0u8; 2]), EINVAL)?;
+        eq("unknown len=4 ENOPROTOOPT", t4.set_opt_raw(SOL_SOCKET, 999, &1i32.to_le_bytes()), ENOPROTOOPT)?;
+
+        // getsockopt negative *len -> EINVAL; short *len truncates and stores written len.
+        let mut neg_len: i32 = -1;
+        let mut val_buf = [0xAAu8; 4];
+        eq(
+            "getsockopt neg len EINVAL",
+            t4.call(
+                SYS_GETSOCKOPT,
+                [SOL_SOCKET, SO_TYPE, val_buf.as_mut_ptr() as u64, &mut neg_len as *mut i32 as u64, 0],
+            ),
+            EINVAL,
+        )?;
+        let (ret, out_len) = t4.get_opt_raw(SOL_SOCKET, SO_RCVBUF, &mut val_buf[..2]);
+        eq("getsockopt trunc ret", ret, 0)?;
+        eq("getsockopt trunc len", i64::from(out_len), 2)?;
+        let expected_le = 131_072i32.to_le_bytes();
+        ensure("getsockopt trunc prefix", val_buf[..2] == expected_le[..2], i64::from(out_len))?;
+        ensure("getsockopt trunc tail untouched", val_buf[2..] == [0xAA, 0xAA], 0)?;
+
+        // SO_RCVBUF / SO_SNDBUF / *FORCE doubling and clamping at both ends.
+        eq("tcp default rcvbuf", i64::from(get_i32(&t4, SOL_SOCKET, SO_RCVBUF)?), 131_072)?;
+        eq("tcp default sndbuf", i64::from(get_i32(&t4, SOL_SOCKET, SO_SNDBUF)?), 131_072)?;
+        eq("udp default rcvbuf", i64::from(get_i32(&u4, SOL_SOCKET, SO_RCVBUF)?), 212_992)?;
+        eq("unix default sndbuf", i64::from(get_i32(&ux, SOL_SOCKET, SO_SNDBUF)?), 212_992)?;
+
+        for sock in [&t4, &u4, &ux] {
+            set_i32(sock, SOL_SOCKET, SO_RCVBUF, 0)?;
+            eq("rcvbuf min clamp", i64::from(get_i32(sock, SOL_SOCKET, SO_RCVBUF)?), 2304)?;
+            set_i32(sock, SOL_SOCKET, SO_RCVBUF, 16_384)?;
+            eq("rcvbuf 2N", i64::from(get_i32(sock, SOL_SOCKET, SO_RCVBUF)?), 32_768)?;
+            set_i32(sock, SOL_SOCKET, SO_RCVBUFFORCE, 1_000_000)?;
+            eq("rcvbuf max clamp", i64::from(get_i32(sock, SOL_SOCKET, SO_RCVBUF)?), 425_984)?;
+            eq(
+                "get rcvbufforce ENOPROTOOPT",
+                sock.get_opt_raw(SOL_SOCKET, SO_RCVBUFFORCE, &mut [0u8; 4]).0,
+                ENOPROTOOPT,
+            )?;
+
+            set_i32(sock, SOL_SOCKET, SO_SNDBUF, 0)?;
+            eq("sndbuf min clamp", i64::from(get_i32(sock, SOL_SOCKET, SO_SNDBUF)?), 4608)?;
+            set_i32(sock, SOL_SOCKET, SO_SNDBUF, 16_384)?;
+            eq("sndbuf 2N", i64::from(get_i32(sock, SOL_SOCKET, SO_SNDBUF)?), 32_768)?;
+            set_i32(sock, SOL_SOCKET, SO_SNDBUFFORCE, 1_000_000)?;
+            eq("sndbuf max clamp", i64::from(get_i32(sock, SOL_SOCKET, SO_SNDBUF)?), 425_984)?;
+            eq(
+                "get sndbufforce ENOPROTOOPT",
+                sock.get_opt_raw(SOL_SOCKET, SO_SNDBUFFORCE, &mut [0u8; 4]).0,
+                ENOPROTOOPT,
+            )?;
+        }
+
+        // Common SOL_SOCKET boolean/int/linger/timeval options across TCP, UDP and AF_UNIX.
+        for sock in [&t4, &u4, &ux] {
+            for opt in [SO_DEBUG, SO_REUSEADDR, SO_REUSEPORT, SO_KEEPALIVE, SO_BROADCAST, SO_DONTROUTE, SO_OOBINLINE] {
+                eq("bool opt default 0", i64::from(get_i32(sock, SOL_SOCKET, opt)?), 0)?;
+                set_i32(sock, SOL_SOCKET, opt, 42)?;
+                eq("bool opt set 1", i64::from(get_i32(sock, SOL_SOCKET, opt)?), 1)?;
+                set_i32(sock, SOL_SOCKET, opt, 0)?;
+                eq("bool opt clear 0", i64::from(get_i32(sock, SOL_SOCKET, opt)?), 0)?;
+            }
+            // SO_RCVLOWAT / SO_SNDLOWAT.
+            eq("rcvlowat default 1", i64::from(get_i32(sock, SOL_SOCKET, SO_RCVLOWAT)?), 1)?;
+            set_i32(sock, SOL_SOCKET, SO_RCVLOWAT, 0)?;
+            eq("rcvlowat 0 -> 1", i64::from(get_i32(sock, SOL_SOCKET, SO_RCVLOWAT)?), 1)?;
+            set_i32(sock, SOL_SOCKET, SO_RCVLOWAT, -5)?;
+            eq("rcvlowat neg -> i32::MAX", i64::from(get_i32(sock, SOL_SOCKET, SO_RCVLOWAT)?), i64::from(i32::MAX))?;
+            set_i32(sock, SOL_SOCKET, SO_RCVLOWAT, 64)?;
+            eq("rcvlowat 64", i64::from(get_i32(sock, SOL_SOCKET, SO_RCVLOWAT)?), 64)?;
+            eq("sndlowat always 1", i64::from(get_i32(sock, SOL_SOCKET, SO_SNDLOWAT)?), 1)?;
+
+            // SO_LINGER.
+            let mut lb = [0u8; 8];
+            eq("linger len", sock.get_opt(SOL_SOCKET, SO_LINGER, &mut lb)? as i64, 8)?;
+            ensure("linger default", parse_linger(&lb) == (0, 0), 0)?;
+            sock.set_opt(SOL_SOCKET, SO_LINGER, &linger_bytes(1, 5))?;
+            eq("linger len 2", sock.get_opt(SOL_SOCKET, SO_LINGER, &mut lb)? as i64, 8)?;
+            ensure("linger (1,5)", parse_linger(&lb) == (1, 5), 0)?;
+            sock.set_opt(SOL_SOCKET, SO_LINGER, &linger_bytes(1, -1))?;
+            eq("linger len 3", sock.get_opt(SOL_SOCKET, SO_LINGER, &mut lb)? as i64, 8)?;
+            ensure("linger neg -> i32::MAX", parse_linger(&lb) == (1, i32::MAX), 0)?;
+            sock.set_opt(SOL_SOCKET, SO_LINGER, &linger_bytes(0, 9))?;
+            eq("linger len 4", sock.get_opt(SOL_SOCKET, SO_LINGER, &mut lb)? as i64, 8)?;
+            ensure("linger off -> (0,0)", parse_linger(&lb) == (0, 0), 0)?;
+
+            // SO_RCVTIMEO / SO_SNDTIMEO old and new numbers.
+            let mut tv = [0u8; 16];
+            sock.set_opt(SOL_SOCKET, SO_RCVTIMEO_OLD, &timeval_bytes(2, 250_000))?;
+            eq("rcvtimeo_new len", sock.get_opt(SOL_SOCKET, SO_RCVTIMEO_NEW, &mut tv)? as i64, 16)?;
+            ensure("rcvtimeo old->new", parse_timeval(&tv) == (2, 250_000), 0)?;
+            sock.set_opt(SOL_SOCKET, SO_SNDTIMEO_NEW, &timeval_bytes(3, 500_000))?;
+            eq("sndtimeo_old len", sock.get_opt(SOL_SOCKET, SO_SNDTIMEO_OLD, &mut tv)? as i64, 16)?;
+            ensure("sndtimeo new->old", parse_timeval(&tv) == (3, 500_000), 0)?;
+            eq(
+                "rcvtimeo bad usec EDOM",
+                sock.set_opt_raw(SOL_SOCKET, SO_RCVTIMEO_OLD, &timeval_bytes(0, 1_000_000)),
+                EDOM,
+            )?;
+            sock.set_opt(SOL_SOCKET, SO_RCVTIMEO_OLD, &timeval_bytes(-1, 0))?;
+            eq("rcvtimeo neg readback", sock.get_opt(SOL_SOCKET, SO_RCVTIMEO_OLD, &mut tv)? as i64, 16)?;
+            ensure("rcvtimeo neg -> (0,0)", parse_timeval(&tv) == (0, 0), 0)?;
+            sock.set_opt(SOL_SOCKET, SO_RCVTIMEO_OLD, &timeval_bytes(0, 0))?;
+            sock.set_opt(SOL_SOCKET, SO_SNDTIMEO_OLD, &timeval_bytes(0, 0))?;
+        }
+
+        // TCP-level options.
+        set_i32(&t4, IPPROTO_TCP, TCP_NODELAY, 1)?;
+        eq("TCP_NODELAY", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_NODELAY)?), 1)?;
+        set_i32(&t4, IPPROTO_TCP, TCP_CORK, 1)?;
+        eq("TCP_CORK", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_CORK)?), 1)?;
+        eq("TCP_MAXSEG 87 EINVAL", t4.set_opt_raw(IPPROTO_TCP, TCP_MAXSEG, &87i32.to_le_bytes()), EINVAL)?;
+        eq("TCP_MAXSEG 65536 EINVAL", t4.set_opt_raw(IPPROTO_TCP, TCP_MAXSEG, &65536i32.to_le_bytes()), EINVAL)?;
+        set_i32(&t4, IPPROTO_TCP, TCP_MAXSEG, 1024)?;
+        eq("TCP_MAXSEG 1024", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_MAXSEG)?), 1024)?;
+        set_i32(&t4, IPPROTO_TCP, TCP_MAXSEG, 0)?;
+
+        eq("TCP_KEEPIDLE def", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_KEEPIDLE)?), 7200)?;
+        eq("TCP_KEEPIDLE 0 EINVAL", t4.set_opt_raw(IPPROTO_TCP, TCP_KEEPIDLE, &0i32.to_le_bytes()), EINVAL)?;
+        set_i32(&t4, IPPROTO_TCP, TCP_KEEPIDLE, 120)?;
+        eq("TCP_KEEPIDLE 120", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_KEEPIDLE)?), 120)?;
+
+        eq("TCP_KEEPINTVL def", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_KEEPINTVL)?), 75)?;
+        eq("TCP_KEEPINTVL 0 EINVAL", t4.set_opt_raw(IPPROTO_TCP, TCP_KEEPINTVL, &0i32.to_le_bytes()), EINVAL)?;
+        set_i32(&t4, IPPROTO_TCP, TCP_KEEPINTVL, 15)?;
+        eq("TCP_KEEPINTVL 15", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_KEEPINTVL)?), 15)?;
+
+        eq("TCP_KEEPCNT def", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_KEEPCNT)?), 9)?;
+        eq("TCP_KEEPCNT 128 EINVAL", t4.set_opt_raw(IPPROTO_TCP, TCP_KEEPCNT, &128i32.to_le_bytes()), EINVAL)?;
+        set_i32(&t4, IPPROTO_TCP, TCP_KEEPCNT, 5)?;
+        eq("TCP_KEEPCNT 5", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_KEEPCNT)?), 5)?;
+
+        eq("TCP_QUICKACK def 1", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_QUICKACK)?), 1)?;
+        set_i32(&t4, IPPROTO_TCP, TCP_QUICKACK, 0)?;
+        eq("TCP_QUICKACK 0", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_QUICKACK)?), 0)?;
+
+        eq("TCP_USER_TIMEOUT def 0", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_USER_TIMEOUT)?), 0)?;
+        eq(
+            "TCP_USER_TIMEOUT -1 EINVAL",
+            t4.set_opt_raw(IPPROTO_TCP, TCP_USER_TIMEOUT, &(-1i32).to_le_bytes()),
+            EINVAL,
+        )?;
+        set_i32(&t4, IPPROTO_TCP, TCP_USER_TIMEOUT, 5000)?;
+        eq("TCP_USER_TIMEOUT 5000", i64::from(get_i32(&t4, IPPROTO_TCP, TCP_USER_TIMEOUT)?), 5000)?;
+
+        // IP_TOS (incl. 1-byte rule), IP_TTL, IP_RECVERR, IPV6_UNICAST_HOPS, IPV6_RECVERR, IPV6_V6ONLY.
+        set_i32(&t4, IPPROTO_IP, IP_TOS, 0x28)?;
+        let mut tos1 = [0u8; 2];
+        let (r_tos, l_tos) = t4.get_opt_raw(IPPROTO_IP, IP_TOS, &mut tos1);
+        eq("IP_TOS 1-byte get ret", r_tos, 0)?;
+        eq("IP_TOS 1-byte get len", i64::from(l_tos), 1)?;
+        eq("IP_TOS 1-byte get val", i64::from(tos1[0]), 0x28)?;
+
+        eq("IP_TTL def 64", i64::from(get_i32(&t4, IPPROTO_IP, IP_TTL)?), 64)?;
+        eq("IP_TTL 0 EINVAL", t4.set_opt_raw(IPPROTO_IP, IP_TTL, &0i32.to_le_bytes()), EINVAL)?;
+        set_i32(&t4, IPPROTO_IP, IP_TTL, 128)?;
+        eq("IP_TTL 128", i64::from(get_i32(&t4, IPPROTO_IP, IP_TTL)?), 128)?;
+        set_i32(&t4, IPPROTO_IP, IP_TTL, -1)?;
+        eq("IP_TTL -1 -> 64", i64::from(get_i32(&t4, IPPROTO_IP, IP_TTL)?), 64)?;
+
+        set_i32(&t4, IPPROTO_IP, IP_RECVERR, 1)?;
+        eq("IP_RECVERR 1", i64::from(get_i32(&t4, IPPROTO_IP, IP_RECVERR)?), 1)?;
+
+        eq("IPV6_UNICAST_HOPS def 64", i64::from(get_i32(&t6, IPPROTO_IPV6, IPV6_UNICAST_HOPS)?), 64)?;
+        set_i32(&t6, IPPROTO_IPV6, IPV6_UNICAST_HOPS, 0)?;
+        eq("IPV6_UNICAST_HOPS 0", i64::from(get_i32(&t6, IPPROTO_IPV6, IPV6_UNICAST_HOPS)?), 0)?;
+        set_i32(&t6, IPPROTO_IPV6, IPV6_UNICAST_HOPS, 99)?;
+        eq("IPV6_UNICAST_HOPS 99", i64::from(get_i32(&t6, IPPROTO_IPV6, IPV6_UNICAST_HOPS)?), 99)?;
+        eq(
+            "IPV6_UNICAST_HOPS 256 EINVAL",
+            t6.set_opt_raw(IPPROTO_IPV6, IPV6_UNICAST_HOPS, &256i32.to_le_bytes()),
+            EINVAL,
+        )?;
+        set_i32(&t6, IPPROTO_IPV6, IPV6_RECVERR, 1)?;
+        eq("IPV6_RECVERR 1", i64::from(get_i32(&t6, IPPROTO_IPV6, IPV6_RECVERR)?), 1)?;
+        eq("IPV6_V6ONLY def 0", i64::from(get_i32(&t6, IPPROTO_IPV6, IPV6_V6ONLY)?), 0)?;
+        set_i32(&t6, IPPROTO_IPV6, IPV6_V6ONLY, 1)?;
+        eq("IPV6_V6ONLY 1", i64::from(get_i32(&t6, IPPROTO_IPV6, IPV6_V6ONLY)?), 1)?;
+
+        // Cross-family and cross-protocol refusals.
+        eq("UDP TCP_NODELAY ENOPROTOOPT", u4.set_opt_raw(IPPROTO_TCP, TCP_NODELAY, &1i32.to_le_bytes()), ENOPROTOOPT)?;
+        eq("v4 IPV6_V6ONLY ENOPROTOOPT", t4.set_opt_raw(IPPROTO_IPV6, IPV6_V6ONLY, &1i32.to_le_bytes()), ENOPROTOOPT)?;
+        eq("v6 IP_TTL ENOPROTOOPT", u6.set_opt_raw(IPPROTO_IP, IP_TTL, &64i32.to_le_bytes()), ENOPROTOOPT)?;
+        eq("inet SO_PASSCRED ENOPROTOOPT", t4.set_opt_raw(SOL_SOCKET, SO_PASSCRED, &1i32.to_le_bytes()), ENOPROTOOPT)?;
+        eq("inet SO_PEERCRED ENOPROTOOPT", t4.get_opt_raw(SOL_SOCKET, SO_PEERCRED, &mut [0u8; 12]).0, ENOPROTOOPT)?;
+        eq("unix IPPROTO_TCP EOPNOTSUPP", ux.set_opt_raw(IPPROTO_TCP, TCP_NODELAY, &1i32.to_le_bytes()), EOPNOTSUPP)?;
+        eq("unix IPPROTO_IP EOPNOTSUPP", ux.get_opt_raw(IPPROTO_IP, IP_TTL, &mut [0u8; 4]).0, EOPNOTSUPP)?;
+        Ok(())
+    }
+
+    fn reuseport_and_v6only_bind_conflicts() -> R {
+        // Two SO_REUSEPORT binds on the same IPv4 port succeed (TCP and UDP).
+        for ty in [SOCK_STREAM, SOCK_DGRAM] {
+            let a = Socket::open(AF_INET, ty, 0)?;
+            set_i32(&a, SOL_SOCKET, SO_REUSEPORT, 1)?;
+            a.bind_raw(Sa::v4(LOOP4, 0).as_bytes())?;
+            let port = a.local_port()?;
+            let b = Socket::open(AF_INET, ty, 0)?;
+            set_i32(&b, SOL_SOCKET, SO_REUSEPORT, 1)?;
+            b.bind_raw(Sa::v4(LOOP4, port).as_bytes())?;
+        }
+
+        // IPV6_V6ONLY = 0 (dual-stack): `::` conflicts with `0.0.0.0` on the same port.
+        let dual = Socket::open(AF_INET6, SOCK_STREAM, 0)?;
+        set_i32(&dual, IPPROTO_IPV6, IPV6_V6ONLY, 0)?;
+        dual.bind_raw(Sa::v6(ANY6, 0).as_bytes())?;
+        let p_dual = dual.local_port()?;
+        eq("IPV6_V6ONLY after bind EINVAL", dual.set_opt_raw(IPPROTO_IPV6, IPV6_V6ONLY, &1i32.to_le_bytes()), EINVAL)?;
+        let v4_conflict = Socket::open(AF_INET, SOCK_STREAM, 0)?;
+        eq(
+            "dual :: conflicts with 0.0.0.0",
+            v4_conflict.call(SYS_BIND, [Sa::v4(ANY4, p_dual).ptr(), 16, 0, 0, 0]),
+            EADDRINUSE,
+        )?;
+
+        // IPV6_V6ONLY = 1: `::` does NOT conflict with `0.0.0.0` on the same port.
+        let v6only = Socket::open(AF_INET6, SOCK_STREAM, 0)?;
+        set_i32(&v6only, IPPROTO_IPV6, IPV6_V6ONLY, 1)?;
+        v6only.bind_raw(Sa::v6(ANY6, 0).as_bytes())?;
+        let p_only = v6only.local_port()?;
+        let v4_ok = Socket::open(AF_INET, SOCK_STREAM, 0)?;
+        v4_ok.bind_raw(Sa::v4(ANY4, p_only).as_bytes())?;
+        Ok(())
+    }
+
+    fn nonblocking_modes_eagain() -> R {
+        let mut buf = [0u8; 16];
+        // 1. SOCK_NONBLOCK at socket() creation.
+        {
+            let l = Socket::open(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0)?;
+            l.bind_raw(Sa::v4(LOOP4, 0).as_bytes())?;
+            l.listen(2)?;
+            let sa = Sa::unspec();
+            let mut len = 16u32;
+            eq(
+                "SOCK_NONBLOCK accept EAGAIN",
+                l.call(SYS_ACCEPT4, [sa.ptr(), &mut len as *mut u32 as u64, 0, 0, 0]),
+                EAGAIN,
+            )?;
+            let port = l.local_port()?;
+            let c = Socket::open(AF_INET, SOCK_STREAM, 0)?;
+            eq("connect", c.connect_raw(Sa::v4(LOOP4, port).as_bytes()), 0)?;
+            let (s, _) = l.accept4(SOCK_NONBLOCK)?;
+            eq("SOCK_NONBLOCK recv EAGAIN", s.recvfrom(&mut buf, 0), EAGAIN)?;
+            set_linger_zero(&c)?;
+        }
+
+        // 2. fcntl(F_SETFL, O_NONBLOCK).
+        {
+            let (l, c, s) = tcp_pair_with_bufs(false, None, None)?;
+            for sock in [&l, &s] {
+                let fl = ok("F_GETFL", sys(SYS_FCNTL, [sock.fd() as u64, F_GETFL, 0, 0, 0, 0]))? as u64;
+                eq("F_SETFL O_NONBLOCK", sys(SYS_FCNTL, [sock.fd() as u64, F_SETFL, fl | O_NONBLOCK, 0, 0, 0]), 0)?;
+                let fl2 = ok("F_GETFL 2", sys(SYS_FCNTL, [sock.fd() as u64, F_GETFL, 0, 0, 0, 0]))? as u64;
+                ensure("O_NONBLOCK visible in F_GETFL", fl2 & O_NONBLOCK != 0, fl2 as i64)?;
+            }
+            let sa = Sa::unspec();
+            let mut len = 16u32;
+            eq("fcntl accept EAGAIN", l.call(SYS_ACCEPT4, [sa.ptr(), &mut len as *mut u32 as u64, 0, 0, 0]), EAGAIN)?;
+            eq("fcntl recv EAGAIN", s.recvfrom(&mut buf, 0), EAGAIN)?;
+            set_linger_zero(&c)?;
+        }
+
+        // 3. ioctl(FIONBIO).
+        {
+            let (l, c, s) = tcp_pair_with_bufs(false, None, None)?;
+            let on: i32 = 1;
+            let off: i32 = 0;
+            eq("FIONBIO on l", l.call(SYS_IOCTL, [FIONBIO, &on as *const i32 as u64, 0, 0, 0]), 0)?;
+            eq("FIONBIO on s", s.call(SYS_IOCTL, [FIONBIO, &on as *const i32 as u64, 0, 0, 0]), 0)?;
+            let sa = Sa::unspec();
+            let mut len = 16u32;
+            eq("FIONBIO accept EAGAIN", l.call(SYS_ACCEPT4, [sa.ptr(), &mut len as *mut u32 as u64, 0, 0, 0]), EAGAIN)?;
+            eq("FIONBIO recv EAGAIN", s.recvfrom(&mut buf, 0), EAGAIN)?;
+            eq("FIONBIO off s", s.call(SYS_IOCTL, [FIONBIO, &off as *const i32 as u64, 0, 0, 0]), 0)?;
+            let fl = ok("F_GETFL after FIONBIO off", sys(SYS_FCNTL, [s.fd() as u64, F_GETFL, 0, 0, 0, 0]))? as u64;
+            ensure("O_NONBLOCK cleared by FIONBIO 0", fl & O_NONBLOCK == 0, fl as i64)?;
+            set_linger_zero(&c)?;
+        }
+        Ok(())
+    }
+
+    fn rcvtimeo_eagain_and_connect_sndtimeo_einprogress() -> R {
+        const WAIT_MS: u64 = 150;
+        const WAIT_US: i64 = (WAIT_MS * 1000) as i64;
+        let mut buf = [0u8; 16];
+
+        // TCP SO_RCVTIMEO waits at least its floor and returns -EAGAIN.
+        {
+            let (_l, c, s) = tcp_pair_with_bufs(false, None, None)?;
+            s.set_opt(SOL_SOCKET, SO_RCVTIMEO_OLD, &timeval_bytes(0, WAIT_US))?;
+            let t0 = clock_ns(CLOCK_MONOTONIC)?;
+            eq("tcp SO_RCVTIMEO EAGAIN", s.recvfrom(&mut buf, 0), EAGAIN)?;
+            let elapsed = clock_ns(CLOCK_MONOTONIC)?.saturating_sub(t0);
+            ensure("tcp SO_RCVTIMEO floor", elapsed >= WAIT_MS * NS_PER_MS, elapsed as i64)?;
+
+            // Negative tv_sec is immediate -EAGAIN.
+            s.set_opt(SOL_SOCKET, SO_RCVTIMEO_OLD, &timeval_bytes(-1, 0))?;
+            eq("tcp neg SO_RCVTIMEO EAGAIN", s.recvfrom(&mut buf, 0), EAGAIN)?;
+            set_linger_zero(&c)?;
+        }
+
+        // UDP SO_RCVTIMEO waits at least its floor and returns -EAGAIN.
+        {
+            let u = Socket::open(AF_INET, SOCK_DGRAM, 0)?;
+            u.bind_raw(Sa::v4(LOOP4, 0).as_bytes())?;
+            u.set_opt(SOL_SOCKET, SO_RCVTIMEO_NEW, &timeval_bytes(0, WAIT_US))?;
+            let t0 = clock_ns(CLOCK_MONOTONIC)?;
+            eq("udp SO_RCVTIMEO EAGAIN", u.recvfrom(&mut buf, 0), EAGAIN)?;
+            let elapsed = clock_ns(CLOCK_MONOTONIC)?.saturating_sub(t0);
+            ensure("udp SO_RCVTIMEO floor", elapsed >= WAIT_MS * NS_PER_MS, elapsed as i64)?;
+        }
+
+        // Blocking connect to 192.0.2.1 over eth0 with short SO_SNDTIMEO returns -EINPROGRESS
+        // after at least SO_SNDTIMEO (floor only).
+        {
+            let c = Socket::open(AF_INET, SOCK_STREAM, 0)?;
+            c.set_opt(SOL_SOCKET, SO_SNDTIMEO_OLD, &timeval_bytes(0, WAIT_US))?;
+            let t0 = clock_ns(CLOCK_MONOTONIC)?;
+            eq("connect 192.0.2.1 EINPROGRESS", c.connect_raw(Sa::v4(TEST_NET_1, 80).as_bytes()), EINPROGRESS)?;
+            let elapsed = clock_ns(CLOCK_MONOTONIC)?.saturating_sub(t0);
+            ensure("connect SO_SNDTIMEO floor", elapsed >= WAIT_MS * NS_PER_MS, elapsed as i64)?;
+            set_linger_zero(&c)?;
+        }
+        Ok(())
+    }
+
+    fn full_peer_timed_send_eagain() -> R {
+        const BUF_CAP: i32 = 4096;
+        const WAIT_MS: u64 = 150;
+        let (l, c, peer) = tcp_pair_with_bufs(false, Some(BUF_CAP), Some(BUF_CAP))?;
+
+        // Listener FIONREAD returns -EINVAL per Linux net/ipv4/tcp.c:666.
+        let mut dummy: i32 = 0;
+        eq("listener FIONREAD EINVAL", l.call(SYS_IOCTL, [FIONREAD, &mut dummy as *mut i32 as u64, 0, 0, 0]), EINVAL)?;
+        // Verify SO_RCVBUF/SO_SNDBUF report doubled values; changing them after connect
+        // updates readback without resizing the live transport.
+        eq("peer rcvbuf 2*4096", i64::from(get_i32(&peer, SOL_SOCKET, SO_RCVBUF)?), 8192)?;
+        eq("client sndbuf 2*4096", i64::from(get_i32(&c, SOL_SOCKET, SO_SNDBUF)?), 8192)?;
+
+        // Push non-blocking until BOTH:
+        // 1. `FIONREAD` on `peer` confirms its 4096-byte RX buffer is full (window == 0), AND
+        // 2. `c` has accepted at least `2 * BUF_CAP` bytes total (4096 in `peer`'s RX buffer
+        //    + 4096 in `c`'s own TX buffer after `peer`'s ACKs have arrived at `c`), AND
+        // 3. a 1-byte non-blocking send on `c` returns -EAGAIN.
+        let chunk = [0x5Au8; 1024];
+        let mut total_sent = 0usize;
+        let full_target = (BUF_CAP as usize) * 2;
+        loop {
+            loop {
+                let r = c.sendto(&chunk, MSG_DONTWAIT | MSG_NOSIGNAL, None);
+                if r == EAGAIN {
+                    break;
+                }
+                total_sent += ok("fill send", r)? as usize;
+            }
+            if fionread(&peer)? >= BUF_CAP && total_sent >= full_target {
+                let r = c.sendto(&chunk[..1], MSG_DONTWAIT | MSG_NOSIGNAL, None);
+                if r == EAGAIN {
+                    break;
+                }
+                total_sent += ok("fill send 1b", r)? as usize;
+            }
+            let _ = sys(SYS_SCHED_YIELD, [0; 6]);
+        }
+        eq("peer window closed FIONREAD", i64::from(fionread(&peer)?), i64::from(BUF_CAP))?;
+        ensure("tx and rx both filled", total_sent >= full_target, total_sent as i64)?;
+
+        // Now a blocking send with SO_SNDTIMEO must wait at least WAIT_MS and return -EAGAIN.
+        c.set_opt(SOL_SOCKET, SO_SNDTIMEO_OLD, &timeval_bytes(0, (WAIT_MS * 1000) as i64))?;
+        let t0 = clock_ns(CLOCK_MONOTONIC)?;
+        eq("timed send into full peer EAGAIN", c.sendto(&chunk[..1], MSG_NOSIGNAL, None), EAGAIN)?;
+        let elapsed = clock_ns(CLOCK_MONOTONIC)?.saturating_sub(t0);
+        ensure("timed send SO_SNDTIMEO floor", elapsed >= WAIT_MS * NS_PER_MS, elapsed as i64)?;
+
+        // Changing SO_RCVBUF/SO_SNDBUF after connect/listen is recorded and reported (deviation: buffer unchanged).
+        set_i32(&peer, SOL_SOCKET, SO_RCVBUF, 32_768)?;
+        eq("post-connect peer rcvbuf 2*32768", i64::from(get_i32(&peer, SOL_SOCKET, SO_RCVBUF)?), 65_536)?;
+        set_i32(&c, SOL_SOCKET, SO_SNDBUF, 32_768)?;
+        eq("post-connect client sndbuf 2*32768", i64::from(get_i32(&c, SOL_SOCKET, SO_SNDBUF)?), 65_536)?;
+        eq("post-connect peer FIONREAD unchanged", i64::from(fionread(&peer)?), i64::from(BUF_CAP))?;
+
+        set_linger_zero(&c)?;
+        set_linger_zero(&peer)?;
+        Ok(())
+    }
+
+    fn check_name_truncation(sock: &Socket, peer: bool, expected: &[u8]) -> R {
+        let nr = if peer { SYS_GETPEERNAME } else { SYS_GETSOCKNAME };
+        // Full read.
+        let mut full = [0xAAu8; 64];
+        let mut len = full.len() as u32;
+        eq("full name ret", sock.call(nr, [full.as_mut_ptr() as u64, &mut len as *mut u32 as u64, 0, 0, 0]), 0)?;
+        eq("full name len", i64::from(len), expected.len() as i64)?;
+        ensure("full name bytes", &full[..expected.len()] == expected, i64::from(len))?;
+
+        // Truncated to 4 bytes: prefix written, tail untouched, full length stored in *addrlen.
+        let mut trunc = [0xAAu8; 32];
+        let mut tlen = 4u32;
+        eq("trunc name ret", sock.call(nr, [trunc.as_mut_ptr() as u64, &mut tlen as *mut u32 as u64, 0, 0, 0]), 0)?;
+        eq("trunc stores full len", i64::from(tlen), expected.len() as i64)?;
+        ensure("trunc prefix", trunc[..4] == expected[..4], 0)?;
+        ensure("trunc tail untouched", trunc[4..].iter().all(|&b| b == 0xAA), 0)?;
+
+        // Zero-length buffer: writes nothing, stores full length in *addrlen.
+        let mut zbuf = [0x55u8; 8];
+        let mut zlen = 0u32;
+        eq("zero name ret", sock.call(nr, [zbuf.as_mut_ptr() as u64, &mut zlen as *mut u32 as u64, 0, 0, 0]), 0)?;
+        eq("zero stores full len", i64::from(zlen), expected.len() as i64)?;
+        ensure("zero buf untouched", zbuf.iter().all(|&b| b == 0x55), 0)?;
+
+        // Negative *addrlen -> -EINVAL.
+        let mut neg: i32 = -1;
+        eq(
+            "neg addrlen EINVAL",
+            sock.call(nr, [zbuf.as_mut_ptr() as u64, &mut neg as *mut i32 as u64, 0, 0, 0]),
+            EINVAL,
+        )?;
+        Ok(())
+    }
+
+    fn names_truncation_as_linux() -> R {
+        // Unconnected getpeername -> -ENOTCONN across families.
+        for (dom, ty) in [(AF_INET, SOCK_STREAM), (AF_INET6, SOCK_DGRAM), (AF_UNIX, SOCK_STREAM)] {
+            let s = Socket::open(dom, ty, 0)?;
+            let mut buf = [0u8; 32];
+            eq("unconnected getpeername ENOTCONN", s.getpeername_raw(&mut buf).0, ENOTCONN)?;
+        }
+
+        // IPv4 and IPv6 connected TCP getsockname/getpeername truncation.
+        for v6 in [false, true] {
+            let (_l, c, s) = tcp_pair_with_bufs(v6, None, None)?;
+            let want_len = if v6 { 28 } else { 16 };
+            let mut c_local = [0u8; 28];
+            let mut s_local = [0u8; 28];
+            eq("c local len", c.getsockname(&mut c_local)? as i64, want_len as i64)?;
+            eq("s local len", s.getsockname(&mut s_local)? as i64, want_len as i64)?;
+            check_name_truncation(&c, false, &c_local[..want_len])?;
+            check_name_truncation(&c, true, &s_local[..want_len])?;
+            check_name_truncation(&s, true, &c_local[..want_len])?;
+            set_linger_zero(&c)?;
+        }
+
+        // AF_UNIX abstract name truncation (length > 4).
+        let u_srv = Socket::open(AF_UNIX, SOCK_STREAM, 0)?;
+        let mut uaddr = [0u8; 16];
+        uaddr[..2].copy_from_slice(&(AF_UNIX as u16).to_le_bytes());
+        uaddr[2] = 0; // abstract
+        uaddr[3..15].copy_from_slice(b"c5-name-test");
+        u_srv.bind_raw(&uaddr[..15])?;
+        u_srv.listen(2)?;
+        let u_cli = Socket::open(AF_UNIX, SOCK_STREAM, 0)?;
+        eq("unix connect", u_cli.connect_raw(&uaddr[..15]), 0)?;
+        let (_u_acc, _) = u_srv.accept4(0)?;
+        check_name_truncation(&u_srv, false, &uaddr[..15])?;
+        check_name_truncation(&u_cli, true, &uaddr[..15])?;
+        Ok(())
+    }
+
+    fn sendmsg_recvmsg_spans_waitall_and_flags() -> R {
+        // 1. UDP multi-span sendmsg (incl. empty span) + multi-span recvmsg + MSG_TRUNC flag.
+        {
+            let srv = Socket::open(AF_INET, SOCK_DGRAM, 0)?;
+            srv.bind_raw(Sa::v4(LOOP4, 0).as_bytes())?;
+            let port = srv.local_port()?;
+            let dst = Sa::v4(LOOP4, port);
+            let cli = Socket::open(AF_INET, SOCK_DGRAM, 0)?;
+
+            let p0 = b"hello-";
+            let p1: &[u8] = b"";
+            let p2 = b"scatter-";
+            let p3 = b"gather";
+            let iovs = [
+                Iovec { iov_base: p0.as_ptr() as u64, iov_len: p0.len() as u64 },
+                Iovec { iov_base: p1.as_ptr() as u64, iov_len: 0 },
+                Iovec { iov_base: p2.as_ptr() as u64, iov_len: p2.len() as u64 },
+                Iovec { iov_base: p3.as_ptr() as u64, iov_len: p3.len() as u64 },
+            ];
+            let hdr = Msghdr {
+                msg_name: dst.ptr(),
+                msg_namelen: dst.len as u32,
+                _pad0: 0,
+                msg_iov: iovs.as_ptr() as u64,
+                msg_iovlen: iovs.len() as u64,
+                msg_control: 0,
+                msg_controllen: 0,
+                msg_flags: 0,
+                _pad1: 0,
+            };
+            eq("udp sendmsg 4 spans", cli.call(SYS_SENDMSG, [&hdr as *const Msghdr as u64, 0, 0, 0, 0]), 20)?;
+
+            // Receive truncated into 3 spans totaling 10 bytes: returns 10, sets MSG_TRUNC.
+            let mut r0 = [0u8; 4];
+            let mut r1 = [0u8; 0];
+            let mut r2 = [0u8; 6];
+            let mut riovs = [
+                Iovec { iov_base: r0.as_mut_ptr() as u64, iov_len: r0.len() as u64 },
+                Iovec { iov_base: r1.as_mut_ptr() as u64, iov_len: 0 },
+                Iovec { iov_base: r2.as_mut_ptr() as u64, iov_len: r2.len() as u64 },
+            ];
+            let mut from = [0u8; 28];
+            let mut rhdr = Msghdr {
+                msg_name: from.as_mut_ptr() as u64,
+                msg_namelen: from.len() as u32,
+                _pad0: 0,
+                msg_iov: riovs.as_mut_ptr() as u64,
+                msg_iovlen: riovs.len() as u64,
+                msg_control: 0,
+                msg_controllen: 0,
+                msg_flags: 0,
+                _pad1: 0,
+            };
+            eq("udp recvmsg trunc", srv.call(SYS_RECVMSG, [&mut rhdr as *mut Msghdr as u64, 0, 0, 0, 0]), 10)?;
+            ensure("udp recvmsg r0", &r0 == b"hell", 0)?;
+            ensure("udp recvmsg r2", &r2 == b"o-scat", 0)?;
+            ensure("udp recvmsg MSG_TRUNC", rhdr.msg_flags & (MSG_TRUNC as u32) != 0, i64::from(rhdr.msg_flags))?;
+            eq("udp recvmsg namelen", i64::from(rhdr.msg_namelen), 16)?;
+
+            // Second datagram with MSG_TRUNC input flag returns full length (20) and sets MSG_TRUNC.
+            eq("udp sendmsg 2", cli.call(SYS_SENDMSG, [&hdr as *const Msghdr as u64, 0, 0, 0, 0]), 20)?;
+            rhdr.msg_namelen = from.len() as u32;
+            rhdr.msg_flags = 0;
+            eq(
+                "udp recvmsg MSG_TRUNC full len",
+                srv.call(SYS_RECVMSG, [&mut rhdr as *mut Msghdr as u64, MSG_TRUNC, 0, 0, 0]),
+                20,
+            )?;
+            ensure("udp recvmsg 2 MSG_TRUNC", rhdr.msg_flags & (MSG_TRUNC as u32) != 0, i64::from(rhdr.msg_flags))?;
+        }
+
+        // 2. TCP multi-span sendmsg + recvmsg(MSG_WAITALL) across 2 separate sends.
+        {
+            const PART1: usize = 3000;
+            const PART2: usize = 5192;
+            const TOTAL: usize = PART1 + PART2;
+            let (_l, c, s) = tcp_pair_with_bufs(false, None, None)?;
+            let mut pipe_fds = [0i32; 2];
+            eq("pipe2", sys(SYS_PIPE2, [pipe_fds.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0)?;
+            let (pr, pw) = (OwnedFd::from_raw(pipe_fds[0]), OwnedFd::from_raw(pipe_fds[1]));
+
+            let mut children = Children::new("sendmsg_recvmsg_waitall", None);
+            children.spawn("waitall_reader", None, || {
+                let mut go = [0u8; 1];
+                eq("reader wait pipe", sys(SYS_READ, [pr.fd() as u64, go.as_mut_ptr() as u64, 1, 0, 0, 0]), 1)?;
+                let mut b0 = [0u8; 2000];
+                let mut b1 = [0u8; 3000];
+                let mut b2 = [0u8; 3192];
+                let mut iovs = [
+                    Iovec { iov_base: b0.as_mut_ptr() as u64, iov_len: b0.len() as u64 },
+                    Iovec { iov_base: b1.as_mut_ptr() as u64, iov_len: b1.len() as u64 },
+                    Iovec { iov_base: b2.as_mut_ptr() as u64, iov_len: b2.len() as u64 },
+                ];
+                let mut hdr = Msghdr {
+                    msg_name: 0,
+                    msg_namelen: 0,
+                    _pad0: 0,
+                    msg_iov: iovs.as_mut_ptr() as u64,
+                    msg_iovlen: iovs.len() as u64,
+                    msg_control: 0,
+                    msg_controllen: 0,
+                    msg_flags: 0xDEAD,
+                    _pad1: 0,
+                };
+                let n = s.call(SYS_RECVMSG, [&mut hdr as *mut Msghdr as u64, MSG_WAITALL, 0, 0, 0]);
+                eq("tcp recvmsg MSG_WAITALL total", n, TOTAL as i64)?;
+                eq("tcp recvmsg msg_flags 0", i64::from(hdr.msg_flags), 0)?;
+                for (i, &byte) in b0.iter().chain(b1.iter()).chain(b2.iter()).enumerate() {
+                    if byte != ((i * 13 + 5) & 0xff) as u8 {
+                        return Err(Fail { what: "waitall payload mismatch", got: i as i64 });
+                    }
+                }
+                Ok(())
+            })?;
+
+            let mut full_data = [0u8; TOTAL];
+            for (i, slot) in full_data.iter_mut().enumerate() {
+                *slot = ((i * 13 + 5) & 0xff) as u8;
+            }
+            // Send part 1 and confirm it arrived in `s`'s RX buffer, then release child.
+            send_all(&c, &full_data[..PART1])?;
+            while fionread(&s)? < PART1 as i32 {
+                let _ = sys(SYS_SCHED_YIELD, [0; 6]);
+            }
+            eq("release waitall reader", sys(SYS_WRITE, [pw.fd() as u64, b"g".as_ptr() as u64, 1, 0, 0, 0]), 1)?;
+            // Wait until the child consumes part 1 (`FIONREAD == 0`): proves it entered
+            // `recvmsg(MSG_WAITALL)`, drained part 1, and is now waiting for part 2.
+            while fionread(&s)? > 0 {
+                let _ = sys(SYS_SCHED_YIELD, [0; 6]);
+            }
+            // Send part 2 via multi-span sendmsg.
+            let mut off = 0usize;
+            while off < PART2 {
+                let n = if off < 2000 {
+                    let spans = [
+                        Iovec {
+                            iov_base: full_data[PART1 + off..PART1 + 2000].as_ptr() as u64,
+                            iov_len: (2000 - off) as u64,
+                        },
+                        Iovec { iov_base: full_data[PART1 + 2000..].as_ptr() as u64, iov_len: (PART2 - 2000) as u64 },
+                    ];
+                    let hdr = Msghdr {
+                        msg_name: 0,
+                        msg_namelen: 0,
+                        _pad0: 0,
+                        msg_iov: spans.as_ptr() as u64,
+                        msg_iovlen: 2,
+                        msg_control: 0,
+                        msg_controllen: 0,
+                        msg_flags: 0,
+                        _pad1: 0,
+                    };
+                    ok("tcp sendmsg part2", c.call(SYS_SENDMSG, [&hdr as *const Msghdr as u64, MSG_NOSIGNAL, 0, 0, 0]))?
+                        as usize
+                } else {
+                    let span =
+                        [Iovec { iov_base: full_data[PART1 + off..].as_ptr() as u64, iov_len: (PART2 - off) as u64 }];
+                    let hdr = Msghdr {
+                        msg_name: 0,
+                        msg_namelen: 0,
+                        _pad0: 0,
+                        msg_iov: span.as_ptr() as u64,
+                        msg_iovlen: 1,
+                        msg_control: 0,
+                        msg_controllen: 0,
+                        msg_flags: 0,
+                        _pad1: 0,
+                    };
+                    ok("tcp sendmsg tail", c.call(SYS_SENDMSG, [&hdr as *const Msghdr as u64, MSG_NOSIGNAL, 0, 0, 0]))?
+                        as usize
+                };
+                off += n;
+            }
+            children.finish(Ok(()))?;
+            set_linger_zero(&c)?;
+        }
+
+        // 3. AF_UNIX recvmsg MSG_CTRUNC + MSG_CMSG_CLOEXEC in msg_flags.
+        {
+            let mut sv = [0i32; 2];
+            eq("socketpair", sys(SYS_SOCKETPAIR, [AF_UNIX, SOCK_DGRAM, 0, sv.as_mut_ptr() as u64, 0, 0]), 0)?;
+            let (ua, ub) = (Socket::from_raw(sv[0]), Socket::from_raw(sv[1]));
+            let mut pfds = [0i32; 2];
+            eq("pipe2 cmsg", sys(SYS_PIPE2, [pfds.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0)?;
+            let (pr, pw) = (OwnedFd::from_raw(pfds[0]), OwnedFd::from_raw(pfds[1]));
+
+            let mut cmsg = [0u8; 24];
+            cmsg[0..8].copy_from_slice(&20u64.to_le_bytes()); // cmsg_len = 16 + 4
+            cmsg[8..12].copy_from_slice(&(SOL_SOCKET as i32).to_le_bytes());
+            cmsg[12..16].copy_from_slice(&SCM_RIGHTS.to_le_bytes());
+            cmsg[16..20].copy_from_slice(&pr.fd().to_le_bytes());
+            let mut siov = [Iovec { iov_base: b"r".as_ptr() as u64, iov_len: 1 }];
+            let shdr = Msghdr {
+                msg_name: 0,
+                msg_namelen: 0,
+                _pad0: 0,
+                msg_iov: siov.as_mut_ptr() as u64,
+                msg_iovlen: 1,
+                msg_control: cmsg.as_ptr() as u64,
+                msg_controllen: 24,
+                msg_flags: 0,
+                _pad1: 0,
+            };
+
+            // Short control buffer (8 bytes) -> MSG_CTRUNC | MSG_CMSG_CLOEXEC, controllen = 0.
+            eq("unix sendmsg 1", ua.call(SYS_SENDMSG, [&shdr as *const Msghdr as u64, 0, 0, 0, 0]), 1)?;
+            let mut rbyte = [0u8; 1];
+            let mut riov = [Iovec { iov_base: rbyte.as_mut_ptr() as u64, iov_len: 1 }];
+            let mut small_ctl = [0u8; 8];
+            let mut rhdr = Msghdr {
+                msg_name: 0,
+                msg_namelen: 0,
+                _pad0: 0,
+                msg_iov: riov.as_mut_ptr() as u64,
+                msg_iovlen: 1,
+                msg_control: small_ctl.as_mut_ptr() as u64,
+                msg_controllen: 8,
+                msg_flags: 0,
+                _pad1: 0,
+            };
+            eq(
+                "unix recvmsg ctrunc",
+                ub.call(SYS_RECVMSG, [&mut rhdr as *mut Msghdr as u64, u64::from(MSG_CMSG_CLOEXEC), 0, 0, 0]),
+                1,
+            )?;
+            eq("unix ctrunc controllen 0", rhdr.msg_controllen as i64, 0)?;
+            eq("unix ctrunc msg_flags", i64::from(rhdr.msg_flags), i64::from(MSG_CTRUNC | MSG_CMSG_CLOEXEC))?;
+
+            // Full control buffer (24 bytes) -> MSG_CMSG_CLOEXEC only, received fd has FD_CLOEXEC.
+            eq("unix sendmsg 2", ua.call(SYS_SENDMSG, [&shdr as *const Msghdr as u64, 0, 0, 0, 0]), 1)?;
+            let mut full_ctl = [0u8; 24];
+            rhdr.msg_control = full_ctl.as_mut_ptr() as u64;
+            rhdr.msg_controllen = 24;
+            rhdr.msg_flags = 0;
+            eq(
+                "unix recvmsg cloexec",
+                ub.call(SYS_RECVMSG, [&mut rhdr as *mut Msghdr as u64, u64::from(MSG_CMSG_CLOEXEC), 0, 0, 0]),
+                1,
+            )?;
+            eq("unix cloexec msg_flags", i64::from(rhdr.msg_flags), i64::from(MSG_CMSG_CLOEXEC))?;
+            ensure("unix cloexec controllen >= 20", rhdr.msg_controllen >= 20, rhdr.msg_controllen as i64)?;
+            let rfd = OwnedFd::from_raw(i32::from_le_bytes(full_ctl[16..20].try_into().unwrap()));
+            let fd_flags = ok("F_GETFD", sys(SYS_FCNTL, [rfd.fd() as u64, F_GETFD, 0, 0, 0, 0]))? as u64;
+            ensure("received fd has FD_CLOEXEC", fd_flags & FD_CLOEXEC != 0, fd_flags as i64)?;
+            drop(pw);
+            drop(pr);
+            drop(rfd);
+        }
+        Ok(())
+    }
+
+    /// Rebind over TIME-WAIT with `SO_REUSEADDR` on both sockets: prints
+    /// `timewait-ready: port=<P>` once the active-closed child has finished
+    /// its FIN handshake, waits for the scenario to confirm `P` appears in
+    /// the kernel shell's `net` TIME-WAIT list and type `go\n`, then rebinds
+    /// `P` with `SO_REUSEADDR = 1`.
+    pub fn timewait_rebind_with_reuseaddr() -> R {
+        let l = Socket::open(AF_INET, SOCK_STREAM, 0)?;
+        set_i32(&l, SOL_SOCKET, SO_REUSEADDR, 1)?;
+        l.bind_raw(Sa::v4(LOOP4, 0).as_bytes())?;
+        l.listen(2)?;
+        let port = l.local_port()?;
+        let dst = Sa::v4(LOOP4, port);
+
+        let c = Socket::open(AF_INET, SOCK_STREAM, 0)?;
+        eq("tw connect", c.connect_raw(dst.as_bytes()), 0)?;
+        let (s, _) = l.accept4(0)?;
+        // Drop listener before active close on accepted child `s`.
+        drop(l);
+        // Exchange one byte so the connection is cleanly established with 0 unread bytes.
+        send_all(&c, b"x")?;
+        let mut one = [0u8; 1];
+        recv_exact(&s, &mut one)?;
+        eq("tw byte", i64::from(one[0]), i64::from(b'x'))?;
+
+        // Active close on `s` (port `port`): sends FIN -> client sees EOF -> client closes -> `s` enters TIME-WAIT.
+        drop(s);
+        eq("tw client sees EOF", c.recvfrom(&mut one, 0), 0)?;
+        drop(c);
+
+        say!("timewait-ready: port={port}");
+        let mut go = [0u8; 8];
+        let _ = ok("read go", sys(SYS_READ, [0, go.as_mut_ptr() as u64, go.len() as u64, 0, 0, 0]))?;
+
+        let l2 = Socket::open(AF_INET, SOCK_STREAM, 0)?;
+        set_i32(&l2, SOL_SOCKET, SO_REUSEADDR, 1)?;
+        l2.bind_raw(Sa::v4(LOOP4, port).as_bytes())?;
+        l2.listen(1)?;
+        Ok(())
+    }
+
+    /// Busy-host signal checks:
+    /// 1. 1-hour `SO_RCVTIMEO` + `SA_RESTART` handler: once `ps` confirms the
+    ///    reader is `blocked`, `SIGUSR1` returns `-EINTR` (never restarted).
+    /// 2. Untimed wait (`SO_RCVTIMEO = {0, 0}`) + `SA_RESTART` handler: once
+    ///    `ps` confirms `blocked`, `SIGUSR1` runs the handler and restarts the
+    ///    wait (confirmed `blocked` again via `ps`), then data completes it.
+    pub fn signal_eintr_timed_and_restart_untimed() -> R {
+        install_handler(SIGUSR1, on_sigusr1, SA_RESTART)?;
+        let (_l, c, s) = tcp_pair_with_bufs(false, None, None)?;
+
+        // Phase 1: 1-hour SO_RCVTIMEO -> -EINTR even with SA_RESTART.
+        s.set_opt(SOL_SOCKET, SO_RCVTIMEO_OLD, &timeval_bytes(3600, 0))?;
+        let mut p1 = [0i32; 2];
+        eq("pipe2 p1", sys(SYS_PIPE2, [p1.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0)?;
+        let (p1r, p1w) = (OwnedFd::from_raw(p1[0]), OwnedFd::from_raw(p1[1]));
+        SIG_COUNT.store(0, Ordering::SeqCst);
+        let pid1 = ok("fork sig1", sys(SYS_FORK, [0; 6]))?;
+        if pid1 == 0 {
+            drop(p1r);
+            let mut buf = [0u8; 16];
+            let ret = s.recvfrom(&mut buf, 0);
+            let cnt = SIG_COUNT.load(Ordering::SeqCst) as i64;
+            let mut out = [0u8; 16];
+            out[..8].copy_from_slice(&ret.to_le_bytes());
+            out[8..16].copy_from_slice(&cnt.to_le_bytes());
+            let _ = sys(SYS_WRITE, [p1w.fd() as u64, out.as_ptr() as u64, 16, 0, 0, 0]);
+            exit_group(0);
+        }
+        drop(p1w);
+        say!("opts-sig1: pid={pid1} ready");
+        let mut go = [0u8; 8];
+        let _ = ok("read go1", sys(SYS_READ, [0, go.as_mut_ptr() as u64, go.len() as u64, 0, 0, 0]))?;
+        eq("kill pid1 SIGUSR1", sys(SYS_KILL, [pid1 as u64, SIGUSR1, 0, 0, 0, 0]), 0)?;
+        let mut res1 = [0u8; 16];
+        eq("read res1", sys(SYS_READ, [p1r.fd() as u64, res1.as_mut_ptr() as u64, 16, 0, 0, 0]), 16)?;
+        wait_child(pid1)?;
+        let ret1 = i64::from_le_bytes(res1[..8].try_into().unwrap());
+        let cnt1 = i64::from_le_bytes(res1[8..16].try_into().unwrap());
+        eq("timed wait signal -> EINTR", ret1, EINTR)?;
+        eq("timed wait handler count", cnt1, 1)?;
+
+        // Phase 2: untimed wait + SA_RESTART -> restarts and completes.
+        s.set_opt(SOL_SOCKET, SO_RCVTIMEO_OLD, &timeval_bytes(0, 0))?;
+        let mut p2 = [0i32; 2];
+        eq("pipe2 p2", sys(SYS_PIPE2, [p2.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0)?;
+        let (p2r, p2w) = (OwnedFd::from_raw(p2[0]), OwnedFd::from_raw(p2[1]));
+        SIG_COUNT.store(0, Ordering::SeqCst);
+        let pid2 = ok("fork sig2", sys(SYS_FORK, [0; 6]))?;
+        if pid2 == 0 {
+            drop(p2r);
+            let mut buf = [0u8; 16];
+            let ret = s.recvfrom(&mut buf, 0);
+            let cnt = SIG_COUNT.load(Ordering::SeqCst) as i64;
+            let mut out = [0u8; 32];
+            out[..8].copy_from_slice(&ret.to_le_bytes());
+            out[8..16].copy_from_slice(&cnt.to_le_bytes());
+            out[16..32].copy_from_slice(&buf);
+            let _ = sys(SYS_WRITE, [p2w.fd() as u64, out.as_ptr() as u64, 32, 0, 0, 0]);
+            exit_group(0);
+        }
+        drop(p2w);
+        say!("opts-sig2: pid={pid2} ready");
+        let _ = ok("read go2", sys(SYS_READ, [0, go.as_mut_ptr() as u64, go.len() as u64, 0, 0, 0]))?;
+        eq("kill pid2 SIGUSR1", sys(SYS_KILL, [pid2 as u64, SIGUSR1, 0, 0, 0, 0]), 0)?;
+        say!("opts-sig2-sent: pid={pid2}");
+        let _ = ok("read go3", sys(SYS_READ, [0, go.as_mut_ptr() as u64, go.len() as u64, 0, 0, 0]))?;
+        send_all(&c, b"restarted")?;
+        let mut res2 = [0u8; 32];
+        eq("read res2", sys(SYS_READ, [p2r.fd() as u64, res2.as_mut_ptr() as u64, 32, 0, 0, 0]), 32)?;
+        wait_child(pid2)?;
+        let ret2 = i64::from_le_bytes(res2[..8].try_into().unwrap());
+        let cnt2 = i64::from_le_bytes(res2[8..16].try_into().unwrap());
+        eq("restarted recv len", ret2, 9)?;
+        eq("restarted handler count", cnt2, 1)?;
+        ensure("restarted recv bytes", &res2[16..25] == b"restarted", ret2)?;
+
+        let _ = restore_default(SIGUSR1);
+        set_linger_zero(&c)?;
+        Ok(())
+    }
 }

@@ -260,3 +260,16 @@ tests = [
     "scenario:test_net::test_udp_datagrams_over_loopback",
     "scenario:test_net::test_dhcp_dns_and_loopback",
 ]
+
+# C5 (#482, #434): socket options, names, non-blocking modes, timeouts, signals and message calls.
+[[feature]]
+name = "Socket options (SOL_SOCKET/IPPROTO_TCP/IPPROTO_IP/IPPROTO_IPV6 on inet and AF_UNIX), getsockname/getpeername truncation, SOCK_NONBLOCK/fcntl/FIONBIO, SO_RCVTIMEO/SO_SNDTIMEO deadlines (EAGAIN/EINPROGRESS/EINTR vs SA_RESTART), TCP FIONREAD, multi-span sendmsg/recvmsg (MSG_WAITALL/MSG_TRUNC/MSG_CTRUNC), and libc-test socket (#482, #434, C5)"
+milestone = "M9"
+tests = [
+    "cargo:lumen-sockabi",
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::inet::inet_options_table_and_tcp_fionread",
+    "ktest:lumen_kernel::net::unix::unix_c5_options_roundtrip",
+    "scenario:test_net::test_bsd_socket_options_and_nonblocking",
+    "scenario:test_conformance::test_musl_libc_test_core",
+]

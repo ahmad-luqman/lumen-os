@@ -1049,3 +1049,54 @@ pub fn pin_and_confirm(cpu: u32) -> R {
         }
     }
 }
+
+// C5 (#482): socket option, fcntl, ioctl and message constants.
+pub const SYS_FCNTL: u64 = 72;
+
+pub const EDOM: i64 = -33;
+pub const EADDRINUSE: i64 = -98;
+
+pub const F_GETFD: u64 = 1;
+pub const F_GETFL: u64 = 3;
+pub const F_SETFL: u64 = 4;
+pub const FD_CLOEXEC: u64 = 1;
+pub const O_NONBLOCK: u64 = 0o4000;
+pub const FIONBIO: u64 = 0x5421;
+
+pub const SO_DEBUG: u64 = 1;
+pub const SO_TYPE: u64 = 3;
+pub const SO_DONTROUTE: u64 = 5;
+pub const SO_BROADCAST: u64 = 6;
+pub const SO_RCVBUF: u64 = 8;
+pub const SO_KEEPALIVE: u64 = 9;
+pub const SO_OOBINLINE: u64 = 10;
+pub const SO_PASSCRED: u64 = 16;
+pub const SO_PEERCRED: u64 = 17;
+pub const SO_RCVLOWAT: u64 = 18;
+pub const SO_SNDLOWAT: u64 = 19;
+pub const SO_RCVTIMEO_OLD: u64 = 20;
+pub const SO_SNDTIMEO_OLD: u64 = 21;
+pub const SO_SNDBUFFORCE: u64 = 32;
+pub const SO_RCVBUFFORCE: u64 = 33;
+pub const SO_PROTOCOL: u64 = 38;
+pub const SO_DOMAIN: u64 = 39;
+pub const SO_RCVTIMEO_NEW: u64 = 66;
+pub const SO_SNDTIMEO_NEW: u64 = 67;
+
+pub const TCP_NODELAY: u64 = 1;
+pub const TCP_MAXSEG: u64 = 2;
+pub const TCP_CORK: u64 = 3;
+pub const TCP_KEEPIDLE: u64 = 4;
+pub const TCP_KEEPINTVL: u64 = 5;
+pub const TCP_KEEPCNT: u64 = 6;
+pub const TCP_QUICKACK: u64 = 12;
+pub const TCP_USER_TIMEOUT: u64 = 18;
+
+pub const IP_TOS: u64 = 1;
+pub const IP_RECVERR: u64 = 11;
+pub const IPV6_RECVERR: u64 = 25;
+pub const IPV6_V6ONLY: u64 = 26;
+
+pub const MSG_CTRUNC: u32 = 0x0008;
+pub const MSG_CMSG_CLOEXEC: u32 = 0x4000_0000;
+pub const SCM_RIGHTS: i32 = 1;
