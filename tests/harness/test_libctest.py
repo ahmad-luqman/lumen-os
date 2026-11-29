@@ -842,11 +842,10 @@ def test_run_native_counts_a_runtest_that_never_ends_as_an_error(tmp_path, monke
     # The hung test itself is dead too, not just runtest. Dead, not gone: in
     # a container whose PID 1 doesn't reap orphans it stays a zombie.
     pid = int(pidfile.read_text())
-    for _ in range(100):
-        if not _running(pid):
-            break
+    deadline = time.monotonic() + 10
+    while _running(pid) and time.monotonic() < deadline:
         time.sleep(0.01)
-    else:
+    if _running(pid):
         os.kill(pid, signal.SIGKILL)
         pytest.fail(f"the hung test (pid {pid}) outlived run_native")
 

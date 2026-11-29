@@ -58,6 +58,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+import time
 from collections.abc import Mapping
 from contextlib import ExitStack
 from functools import lru_cache
@@ -176,9 +177,14 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.stopping = False
         self.active: set[socket.socket] = set()
         self.lock = threading.Lock()
+        self._inflight = 0
+        self._idle = threading.Event()
+        self._idle.set()
         super().__init__(str(service.path), _Connection)
+        # 0.05 s (instead of socketserver's 0.5 s default) keeps idle wakeups
+        # low while cutting teardown across the three servers from ~1.5 s to ~0.15 s.
         self.worker = threading.Thread(
-            target=self.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+            target=self.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
         )
 
     def record(self, message: str, *args: object) -> None:
@@ -192,7 +198,22 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         client, address = super().get_request()
         with self.lock:
             self.active.add(client)
+            self._inflight += 1
+            self._idle.clear()
         return client, address
+
+    def shutdown_request(self, request) -> None:
+        try:
+            super().shutdown_request(request)
+        finally:
+            with self.lock:
+                self._inflight -= 1
+                if self._inflight == 0:
+                    self._idle.set()
+
+    def wait_idle(self, timeout: float = 10) -> bool:
+        """Wait until all accepted request handlers (including handle_error) finish."""
+        return self._idle.wait(timeout)
 
     def close_clients(self) -> None:
         with self.lock:
@@ -348,6 +369,14 @@ class NetFixture:
         """The private socket for a named service; repo and https share one."""
         port = SERVICE_PORTS[name]
         return next(service.path for service in self.services if service.port == port)
+
+    def wait_idle(self, timeout: float = 10) -> bool:
+        """Wait until every service server has no active connection handlers."""
+        deadline = time.monotonic() + timeout
+        for server in self._servers:
+            if not server.wait_idle(max(0.0, deadline - time.monotonic())):
+                return False
+        return True
 
     def _certificates(self) -> None:
         root = self.directory

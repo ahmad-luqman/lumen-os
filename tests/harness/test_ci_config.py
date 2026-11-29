@@ -3,16 +3,12 @@ parallel by default, CI's feature gate (which writes the job summary) also
 runs after failed scenarios, and CI's TCG re-run of failed scenarios (its
 step's shell, and the pinned pytest's --last-failed behaviour it relies on)."""
 
-import atexit
-import functools
 import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
-import tempfile
 import textwrap
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -75,10 +71,9 @@ def test_tcg_rerun_only_reruns_failed_scenarios():
     assert steps.index(rerun) < steps.index(upload)
 
 
-@functools.lru_cache(maxsize=1)
-def _rerun_uv_stub_dir() -> Path:
-    root = Path(tempfile.mkdtemp(prefix="lumen-ci-uv-stub-"))
-    atexit.register(shutil.rmtree, root, True)
+@pytest.fixture(scope="module")
+def _rerun_uv_stub_dir(tmp_path_factory) -> Path:
+    root = tmp_path_factory.mktemp("ci-uv-stub")
     stub = root / "uv"
     stub.write_text(
         "#!/bin/sh\n"
@@ -92,7 +87,7 @@ def _rerun_uv_stub_dir() -> Path:
 
 
 def run_rerun_step(
-    tmp_path: Path, uv_exit: int, junit: str = ""
+    tmp_path: Path, uv_stub_dir: Path, uv_exit: int, junit: str = ""
 ) -> subprocess.CompletedProcess[str]:
     """The re-run step's shell, as GitHub runs it (bash -e), with a stub `uv`
     that records its environment and arguments and exits with `uv_exit` (after
@@ -100,7 +95,7 @@ def run_rerun_step(
     script = textwrap.dedent(ci_step("Re-run failed scenarios under TCG").split("run: |\n", 1)[1])
     env = {
         **os.environ,
-        "PATH": f"{_rerun_uv_stub_dir()}:{os.environ['PATH']}",
+        "PATH": f"{uv_stub_dir}:{os.environ['PATH']}",
         "JUNIT": junit,
         "UV_EXIT": str(uv_exit),
     }
@@ -114,7 +109,7 @@ def run_rerun_step(
     )
 
 
-def test_tcg_rerun_step_annotates_every_outcome(tmp_path):
+def test_tcg_rerun_step_annotates_every_outcome(tmp_path, _rerun_uv_stub_dir):
     outcomes = {
         0: "::notice::the scenarios that failed under KVM passed under TCG",
         1: "",
@@ -123,14 +118,16 @@ def test_tcg_rerun_step_annotates_every_outcome(tmp_path):
         127: "::warning::TCG re-run broke (pytest exit 127)",
     }
     for code, annotation in outcomes.items():
-        step = run_rerun_step(tmp_path, code)
+        step = run_rerun_step(tmp_path, _rerun_uv_stub_dir, code)
         # Never fatal: the job is red already; the step only adds evidence.
         assert step.returncode == 0, (code, step.stdout, step.stderr)
         assert step.stdout.startswith(annotation) if annotation else step.stdout == "", (
             code,
             step.stdout,
         )
-    errors = run_rerun_step(tmp_path, 1, junit='<testsuite errors="2" failures="0"></testsuite>')
+    errors = run_rerun_step(
+        tmp_path, _rerun_uv_stub_dir, 1, junit='<testsuite errors="2" failures="0"></testsuite>'
+    )
     assert "::warning::the TCG re-run had setup errors" in errors.stdout, errors.stdout
     # The command it ran: the failed scenarios only, under TCG, into its own root.
     assert (tmp_path / "uv.args").read_text().split() == [
@@ -580,10 +577,9 @@ def test_junit_commit_stamp_covers_failed_empty_and_xdist_runs(tmp_path, workers
     assert any(case.find("failure") is not None for case in cases) == (outcome == "fail")
 
 
-@functools.lru_cache(maxsize=1)
-def _heavy_git_stub_dir() -> Path:
-    root = Path(tempfile.mkdtemp(prefix="lumen-ci-git-stub-"))
-    atexit.register(shutil.rmtree, root, True)
+@pytest.fixture(scope="module")
+def _heavy_git_stub_dir(tmp_path_factory) -> Path:
+    root = tmp_path_factory.mktemp("ci-git-stub")
     stub = root / "git"
     stub.write_text(
         f"#!{sys.executable}\nimport json, os, sys\nfrom pathlib import Path\n"
@@ -596,7 +592,7 @@ def _heavy_git_stub_dir() -> Path:
     return root
 
 
-def run_heavy_filter(tmp_path, responses, event="pull_request", git_fails=False):
+def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", git_fails=False):
     workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
     script = textwrap.dedent(workflow.split("        run: |\n", 1)[1].split("\n  heavy:", 1)[0])
     output = tmp_path / "output"
@@ -609,7 +605,7 @@ def run_heavy_filter(tmp_path, responses, event="pull_request", git_fails=False)
         check=False,
         env={
             **os.environ,
-            "PATH": f"{_heavy_git_stub_dir()}:{os.environ['PATH']}",
+            "PATH": f"{git_stub_dir}:{os.environ['PATH']}",
             "EVENT_NAME": event,
             "BASE_REF": "main",
             "GITHUB_OUTPUT": str(output),
@@ -639,13 +635,15 @@ def run_heavy_filter(tmp_path, responses, event="pull_request", git_fails=False)
         ("tests/scenarios/test_net.py", " @pytest.mark.heavy\n+    pass\n", False),
     ],
 )
-def test_heavy_pr_filter_selects_only_relevant_changes(tmp_path, path, patch, needed):
+def test_heavy_pr_filter_selects_only_relevant_changes(
+    tmp_path, _heavy_git_stub_dir, path, patch, needed
+):
     revision = "origin/main...HEAD"
     responses = {
         ("diff", "--no-ext-diff", "--name-only", "-z", revision, "--"): path + "\0",
         ("diff", "--no-ext-diff", "--unified=0", revision, "--", path): patch,
     }
-    run, output = run_heavy_filter(tmp_path, responses)
+    run, output = run_heavy_filter(tmp_path, _heavy_git_stub_dir, responses)
     assert run.returncode == 0, run.stdout + run.stderr
     assert output == f"run={str(needed).lower()}\n"
     if not needed:
@@ -653,7 +651,9 @@ def test_heavy_pr_filter_selects_only_relevant_changes(tmp_path, path, patch, ne
 
 
 @pytest.mark.parametrize("target", ["test-heavy", "status", "status-check", "test-host", "build"])
-def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(tmp_path, target):
+def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
+    tmp_path, _heavy_git_stub_dir, target
+):
     before = "build:\n\tbuild\ntest-host:\n\thost\nstatus:\n\twrite\nstatus-check:\n\tcheck\ntest-heavy:\n\theavy\n"
     after = before.replace(target + ":\n\t", target + ":\n\tchanged ")
     revision = "origin/main...HEAD"
@@ -664,20 +664,20 @@ def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(tmp_path, t
         ("show", "HEAD:Makefile"): after,
         ("diff", "--no-ext-diff", "--unified=0", revision, "--", "Makefile"): "",
     }
-    run, output = run_heavy_filter(tmp_path, responses)
+    run, output = run_heavy_filter(tmp_path, _heavy_git_stub_dir, responses)
     assert run.returncode == 0, run.stdout + run.stderr
     assert output == f"run={str(target in ('test-heavy', 'status', 'status-check')).lower()}\n"
 
 
 @pytest.mark.parametrize("event", ["workflow_dispatch", "schedule"])
-def test_heavy_manual_and_nightly_runs_bypass_the_diff(tmp_path, event):
-    run, output = run_heavy_filter(tmp_path, {}, event=event, git_fails=True)
+def test_heavy_manual_and_nightly_runs_bypass_the_diff(tmp_path, _heavy_git_stub_dir, event):
+    run, output = run_heavy_filter(tmp_path, _heavy_git_stub_dir, {}, event=event, git_fails=True)
     assert run.returncode == 0, run.stdout + run.stderr
     assert output == "run=true\n"
     assert not (tmp_path / "git.calls").exists()
 
 
-def test_heavy_pr_filter_git_failure_is_not_a_successful_skip(tmp_path):
-    run, output = run_heavy_filter(tmp_path, {}, git_fails=True)
+def test_heavy_pr_filter_git_failure_is_not_a_successful_skip(tmp_path, _heavy_git_stub_dir):
+    run, output = run_heavy_filter(tmp_path, _heavy_git_stub_dir, {}, git_fails=True)
     assert run.returncode != 0
     assert output == ""

@@ -129,8 +129,13 @@ class QmpClient:
         *,
         stop: Callable[[], bool] | None = None,
     ) -> QmpClient:
+        """Connect to a QMP Unix socket, polling every 0.05 s until `timeout`.
+
+        If `stop` is given, it is checked only between failed connect attempts
+        (`FileNotFoundError` or `ConnectionRefusedError`); when it returns true,
+        connect stops polling and raises `QmpError` with the reason in the message.
+        """
         deadline = time.monotonic() + timeout
-        poll = 0.01 if stop is not None else 0.05
         while True:
             try:
                 s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -140,10 +145,10 @@ class QmpClient:
             except (FileNotFoundError, ConnectionRefusedError):
                 s.close()
                 if stop is not None and stop():
-                    raise QmpError(f"QMP socket {path} connect aborted") from None
+                    raise QmpError(f"QMP socket {path} connect aborted (stop requested)") from None
                 if time.monotonic() > deadline:
                     raise QmpError(f"QMP socket {path} not available after {timeout}s") from None
-                time.sleep(poll)
+                time.sleep(0.05)
         client = cls(s)
         greeting = client._recv()
         if "QMP" not in greeting:

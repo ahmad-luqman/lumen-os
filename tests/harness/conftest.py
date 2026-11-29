@@ -34,4 +34,5 @@ def packages(tmp_path):
 
 @pytest.fixture(scope="module")
 def packages_readonly(tmp_path_factory):
+    """Module-scoped synthetic APK fixture; callers must not mutate its files."""
     return _make_packages(tmp_path_factory.mktemp("packages"))

@@ -197,24 +197,48 @@ def test_native_runner_checks_listing_exit_and_cleans_environment(tmp_path, monk
 
 
 class _WatchdogClock:
-    """Deterministic clock for `gvisor._execute` watchdog tests.
+    """Drop-in replacement for `gvisor.time` in `gvisor._execute` watchdog tests.
 
-    Real wall-clock time never expires a watchdog; `on_sleep` advances `now`
-    only after the child has written its expected output/marker, and yields
-    briefly to the real scheduler while waiting for the child.
+    Real wall-clock time never expires a watchdog: `monotonic()` returns `now`,
+    and `sleep()` calls `on_sleep(self)` to advance `now` only after the child
+    has written its expected output/marker. While waiting for that marker,
+    `sleep()` yields to the OS scheduler via a short real `time.sleep(0.005)`,
+    and raises `AssertionError` after `real_limit_s` (30 s floor) of real time
+    without progress so a regression fails instead of hanging.
     """
 
-    def __init__(self, on_sleep):
+    def __init__(self, on_sleep, *, real_limit_s: float = 30.0):
         self.now = 0.0
         self._on_sleep = on_sleep
         self._real_sleep = time.sleep
+        self._real_monotonic = time.monotonic
+        self._real_limit_s = real_limit_s
+        self._real_deadline = self._real_monotonic() + real_limit_s
 
     def monotonic(self) -> float:
         return self.now
 
     def sleep(self, seconds: float) -> None:
-        if not self._on_sleep(self):
-            self._real_sleep(0.005)
+        if self._on_sleep(self):
+            self._real_deadline = self._real_monotonic() + self._real_limit_s
+            return
+        if self._real_monotonic() >= self._real_deadline:
+            raise AssertionError(
+                f"_WatchdogClock waited {self._real_limit_s}s of real time without expected marker"
+            )
+        self._real_sleep(0.005)
+
+
+def _advance_when(path: Path, by: float):
+    """Return a `_WatchdogClock` callback that advances `now` once `path` exists."""
+
+    def advance(clock: _WatchdogClock) -> bool:
+        if path.exists():
+            clock.now += by
+            return True
+        return False
+
+    return advance
 
 
 @pytest.mark.parametrize("filtered", [False, True])
@@ -290,14 +314,7 @@ def test_native_runner_watchdog_outside_case_is_error(tmp_path, monkeypatch, pre
         tmp_path,
         LISTING + "cat <<'EOF'\n" + prefix + f'EOF\n: > "{ready}"\nsleep 30\n',
     )
-
-    def advance(clock: _WatchdogClock) -> bool:
-        if ready.exists():
-            clock.now += 10.0
-            return True
-        return False
-
-    monkeypatch.setattr(gvisor, "time", _WatchdogClock(advance))
+    monkeypatch.setattr(gvisor, "time", _WatchdogClock(_advance_when(ready, 10.0)))
     run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=5)
     assert "watchdog expired outside a case" in run.errors
     assert not any("exit " in e for e in run.errors)
@@ -311,14 +328,7 @@ def test_native_runner_rejects_partial_listing(tmp_path, monkeypatch, tail, erro
     ready = tmp_path / "ready"
     _fake(tmp_path, f'printf "E.\\n  A\\n"\n: > "{ready}"\n{tail}\n')
     if tail == "sleep 30":
-
-        def advance(clock: _WatchdogClock) -> bool:
-            if ready.exists():
-                clock.now += 10.0
-                return True
-            return False
-
-        monkeypatch.setattr(gvisor, "time", _WatchdogClock(advance))
+        monkeypatch.setattr(gvisor, "time", _WatchdogClock(_advance_when(ready, 10.0)))
     run = gvisor.run_binary(
         tmp_path,
         "eventfd_test",

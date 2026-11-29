@@ -177,9 +177,10 @@ def test_connect_aborts_when_stop_is_set():
         checks += 1
         return checks >= 2
 
+    # macOS AF_UNIX paths are capped at 104 bytes; pytest's tmp_path is too long.
     with (
         tempfile.TemporaryDirectory(prefix="lumen-qmp-", dir="/tmp") as short,
-        pytest.raises(QmpError, match="connect aborted"),
+        pytest.raises(QmpError, match=r"connect aborted \(stop requested\)"),
     ):
         QmpClient.connect(Path(short) / "missing.sock", timeout=10, stop=stop)
     assert checks == 2

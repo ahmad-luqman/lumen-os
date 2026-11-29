@@ -457,9 +457,11 @@ def test_a_forwarding_qemu_that_answers_qmp_starts_once(tmp_path, fake_env, monk
     monkeypatch.setattr(qemu, "QmpClient", FakeClient)
     with Machine(Path("x.iso"), tmp_path / "run", devices=Devices(forward=(80,))) as m:
         assert m._qmp is None
+        assert clients[0].stop is not None
+        assert clients[0].stop() is False
         assert m.qmp().timeout == Machine(Path("x.iso"), tmp_path).qmp().timeout == 10
     assert clients[0].closed
-    assert clients[0].stop is not None
+    assert clients[0].stop() is True
     assert clients[1].stop is None
     assert launches(count) == 1
 
@@ -561,12 +563,14 @@ def test_close_kills_when_quit_fails(tmp_path, monkeypatch):
         sound_machine(tmp_path, proc, RecordingQmp(on_command=broken)).close()
     assert proc.returncode == -9
     # It still waited for QEMU to exit before the kill.
-    user_warnings = [w for w in said if issubclass(w.category, UserWarning)]
-    assert [str(w.message).split(":")[0] for w in user_warnings] == [
+    # GC finalizing an earlier test's Popen pipes during wait() can emit
+    # ResourceWarning; filter only that so any other unexpected warning fails.
+    warnings = [w for w in said if not issubclass(w.category, ResourceWarning)]
+    assert [str(w.message).split(":")[0] for w in warnings] == [
         "QMP quit failed (QMP connection unusable)",
         "QEMU did not quit within 0.02s",
     ]
-    assert "audio.wav may be truncated" in str(user_warnings[0].message)
+    assert "audio.wav may be truncated" in str(warnings[0].message)
 
 
 def test_close_kills_when_quit_is_ignored(tmp_path, monkeypatch):
