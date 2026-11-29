@@ -151,7 +151,7 @@ crate::ktest!(
         use virtio_drivers::transport::{DeviceStatus, Transport};
         use virtio_drivers::{BufferDirection, Hal};
 
-        use crate::pci::{ClaimError, ktest_command};
+        use crate::pci::{ClaimError, KtestSlotGuard, ktest_command};
         use crate::sync::SpinLock;
         use crate::virtio::{self, VirtioHal, VirtioTransport, WaitError};
         use crate::{kassert, kassert_eq};
@@ -161,147 +161,208 @@ crate::ktest!(
         let is_scsi: fn(&DeviceInfo) -> bool = |d| d.virtio_type() == Some(8);
         let addr = |kind| virtio::ktest_device(kind).map(|d| d.addr);
         let (p9, balloon, console, scsi) = (addr(9)?, addr(5)?, addr(3)?, addr(8)?);
-        kassert_eq!(pci::binding(p9), Some(Binding::Free { declined_by: None }));
+        pci::ktest_check_restored(&[p9, balloon, console, scsi], || {
+            let _restore = [
+                KtestSlotGuard::save(p9)?,
+                KtestSlotGuard::save(balloon)?,
+                KtestSlotGuard::save(console)?,
+                KtestSlotGuard::save(scsi)?,
+            ];
+            kassert_eq!(pci::binding(p9), Some(Binding::Free { declined_by: None }));
 
-        // A row that declines: the function is free again (declined, which
-        // `lspci` says), its command register as before the claim.
-        let before = ktest_command(p9, None);
-        probe_with(&[Driver { name: "ktest-decline", matches: is_9p, probe: |_| Err(ProbeError::NotMine) }]);
-        kassert_eq!(pci::binding(p9), Some(Binding::Free { declined_by: Some("ktest-decline") }));
-        kassert_eq!(crate::shell::sysinfo::driver_text(p9), "no driver (ktest-decline declined it)");
-        kassert_eq!(ktest_command(p9, None), before);
+            // A row that declines: the function is free again (declined, which
+            // `lspci` says), its command register as before the claim.
+            let before = ktest_command(p9, None);
+            probe_with(&[Driver { name: "ktest-decline", matches: is_9p, probe: |_| Err(ProbeError::NotMine) }]);
+            kassert_eq!(pci::binding(p9), Some(Binding::Free { declined_by: Some("ktest-decline") }));
+            kassert_eq!(crate::shell::sysinfo::driver_text(p9), "no driver (ktest-decline declined it)");
+            kassert_eq!(ktest_command(p9, None), before);
 
-        // The runs each probe hands out, and the transport and resources
-        // the probes keep.
-        static RUNS: SpinLock<Vec<u64>> = SpinLock::new(Vec::new());
-        static KEPT: SpinLock<Option<VirtioTransport>> = SpinLock::new(None);
-        static KEPT_RES: SpinLock<Option<DeviceResources>> = SpinLock::new(None);
-        fn leave_a_run() {
-            let (p, _) = VirtioHal::dma_alloc(1, BufferDirection::DriverToDevice);
-            RUNS.lock().push(p);
-        }
-        // A run outside any probe isn't charged to one.
-        let (unowned, unowned_v) = VirtioHal::dma_alloc(1, BufferDirection::DriverToDevice);
-        let table = [
-            // Declines 9p after bringing up its transport (which allocates
-            // no vector before a queue is set up), leaving a run (not
-            // charged to the next row)...
-            Driver {
-                name: "ktest-decline",
-                matches: is_9p,
-                probe: |res| {
-                    drop(virtio::transport(res, || {})?);
-                    leave_a_run();
-                    Err(ProbeError::NotMine)
-                },
-            },
-            // ... which fails, leaving one of its own; the next row is
-            // never offered it.
-            Driver {
-                name: "ktest-9p",
-                matches: is_9p,
-                probe: |_| {
-                    leave_a_run();
-                    Err(ProbeError::Wait(WaitError::Timeout { waited_ns: 0, status: 0 }))
-                },
-            },
-            Driver { name: "never", matches: is_9p, probe: |_| panic!("offered a device a row before it took") },
-            // Brings up a transport and returns Ok, but the device isn't
-            // ready (dropping the transport reset it): failed.
-            Driver {
-                name: "ktest-unready",
-                matches: is_balloon,
-                probe: |res| {
-                    virtio::transport(res, || {})?;
-                    Ok(())
-                },
-            },
-            // Keeps a running transport: bound.
-            Driver {
-                name: "ktest-console",
-                matches: is_console,
-                probe: |res| {
-                    let mut t = virtio::transport(res, || {})?;
-                    t.set_status(
-                        DeviceStatus::ACKNOWLEDGE
-                            | DeviceStatus::DRIVER
-                            | DeviceStatus::FEATURES_OK
-                            | DeviceStatus::DRIVER_OK,
-                    );
-                    *KEPT.lock() = Some(t);
-                    Ok(())
-                },
-            },
-            // Declines but keeps its resources: refused, recorded failed.
-            Driver {
-                name: "ktest-keeper",
-                matches: is_scsi,
-                probe: |res| {
-                    *KEPT_RES.lock() = Some(res);
-                    Err(ProbeError::NotMine)
-                },
-            },
-            Driver { name: "never", matches: is_scsi, probe: |_| panic!("offered a device a row before it took") },
-        ];
-        probe_with(&table);
-        // The decline after a transport left no MSI-X vector behind (it is
-        // allocated at the first queue set up).
-        kassert!(crate::pci::msix_vectors().iter().all(|r| r.pci != p9));
-        let why = "the device didn't answer in 0 ms (status 0x00) (1 DMA runs left outstanding)";
-        kassert_eq!(pci::binding(p9), Some(Binding::Failed("ktest-9p", why.into())));
-        kassert_eq!(alloc::format!("{}", pci::binding(p9).ok_or("gone")?), alloc::format!("ktest-9p: failed: {why}"));
-        kassert_eq!(virtio::outstanding_runs_of_function(p9), 2);
-        // A failed device's bus mastering is off, its memory space still on.
-        kassert_eq!(ktest_command(p9, None) & (MEMORY_SPACE | BUS_MASTER), MEMORY_SPACE);
-        kassert_eq!(
-            pci::binding(balloon),
-            Some(Binding::Failed(
-                "ktest-unready",
-                "the device status reads 0x00 after setup: FEATURES_OK clear: the device refused the negotiated \
-                 features"
-                    .into()
-            ))
-        );
-        kassert_eq!(pci::binding(console), Some(Binding::Bound("ktest-console")));
-        kassert_eq!(ktest_command(console, None) & (MEMORY_SPACE | BUS_MASTER), MEMORY_SPACE | BUS_MASTER);
-        // Given up after binding (`pci::failed_after_bind`; the ktest keeps
-        // the transport, so its resources are still live: warned about):
-        // failed, bus mastering off; not again, and not for another driver.
-        kassert!(pci::failed_after_bind(console, "ktest-console", "gave up".into()));
-        kassert_eq!(pci::binding(console), Some(Binding::Failed("ktest-console", "gave up".into())));
-        kassert_eq!(ktest_command(console, None) & (MEMORY_SPACE | BUS_MASTER), MEMORY_SPACE);
-        kassert!(!pci::failed_after_bind(console, "ktest-console", "again".into()));
-        kassert_eq!(pci::binding(console), Some(Binding::Failed("ktest-console", "gave up".into())));
-        kassert!(!pci::failed_after_bind(balloon, "ktest-console", "not mine".into()));
-        kassert_eq!(
-            pci::binding(scsi),
-            Some(Binding::Failed("ktest-keeper", "declined the device but kept its resources".into()))
-        );
-        // A run handed out after the probes isn't any function's.
-        let (after, after_v) = VirtioHal::dma_alloc(1, BufferDirection::DriverToDevice);
-        kassert_eq!(virtio::outstanding_runs_of_function(p9), 2);
-        // SAFETY: runs this test allocated, unused.
-        unsafe {
-            kassert_eq!(VirtioHal::dma_dealloc(after, after_v, 1), 0);
-            kassert_eq!(VirtioHal::dma_dealloc(unowned, unowned_v, 1), 0);
-            for p in RUNS.lock().drain(..) {
-                let v = core::ptr::NonNull::new(
-                    crate::mm::phys_to_virt(lumen_mm::PhysAddr::new(p).ok_or("phys")?).as_mut_ptr::<u8>(),
-                )
-                .ok_or("null")?;
-                kassert_eq!(VirtioHal::dma_dealloc(p, v, 1), 0);
+            // The runs each probe hands out, and the transport and resources
+            // the probes keep.
+            static RUNS: SpinLock<Vec<u64>> = SpinLock::new(Vec::new());
+            static KEPT: SpinLock<Option<VirtioTransport>> = SpinLock::new(None);
+            static KEPT_RES: SpinLock<Option<DeviceResources>> = SpinLock::new(None);
+            // Drain `RUNS` and free every run without stopping mid-loop if one
+            // check fails, shared by the test tail and `ClearKept::drop`.
+            fn free_runs() -> Result<(), &'static str> {
+                let runs: Vec<u64> = RUNS.lock().drain(..).collect();
+                let mut err: Option<&'static str> = None;
+                for p in runs {
+                    let Some(phys) = lumen_mm::PhysAddr::new(p) else {
+                        err.get_or_insert("phys");
+                        continue;
+                    };
+                    let Some(v) = core::ptr::NonNull::new(crate::mm::phys_to_virt(phys).as_mut_ptr::<u8>()) else {
+                        err.get_or_insert("null");
+                        continue;
+                    };
+                    // SAFETY: one-page DMA runs `leave_a_run` allocated, unused.
+                    if unsafe { VirtioHal::dma_dealloc(p, v, 1) } != 0 {
+                        err.get_or_insert("dma_dealloc failed");
+                    }
+                }
+                err.map_or(Ok(()), Err)
             }
-        }
-        kassert_eq!(virtio::outstanding_runs_of_function(p9), 0);
+            // A 1-page DMA run freed on every path (normal or early error).
+            struct DmaRunGuard(Option<(u64, core::ptr::NonNull<u8>)>);
+            impl DmaRunGuard {
+                fn alloc() -> Self {
+                    Self(Some(VirtioHal::dma_alloc(1, BufferDirection::DriverToDevice)))
+                }
+                fn free(mut self) -> i32 {
+                    let Some((p, v)) = self.0.take() else { return -1 };
+                    // SAFETY: run this test allocated, unused.
+                    unsafe { VirtioHal::dma_dealloc(p, v, 1) }
+                }
+            }
+            impl Drop for DmaRunGuard {
+                fn drop(&mut self) {
+                    if let Some((p, v)) = self.0.take() {
+                        // SAFETY: run this test allocated, unused.
+                        unsafe { VirtioHal::dma_dealloc(p, v, 1) };
+                    }
+                }
+            }
+            // Declared after `_restore` so the kept transport (resetting console),
+            // kept resources, and any remaining DMA runs drop before `_restore`
+            // restores the four slots on every exit (including early assertion
+            // failures).
+            struct ClearKept;
+            impl Drop for ClearKept {
+                fn drop(&mut self) {
+                    // Take out of each lock before dropping so `VirtioTransport`'s
+                    // reset wait and `DeviceResources`'s registry lock never run
+                    // while holding `KEPT` or `KEPT_RES`.
+                    let kept = KEPT.lock().take();
+                    drop(kept);
+                    let kept_res = KEPT_RES.lock().take();
+                    drop(kept_res);
+                    let _ = free_runs();
+                }
+            }
+            let _clear_kept = ClearKept;
+            fn leave_a_run() {
+                let (p, _) = VirtioHal::dma_alloc(1, BufferDirection::DriverToDevice);
+                RUNS.lock().push(p);
+            }
+            // A run outside any probe isn't charged to one.
+            let unowned = DmaRunGuard::alloc();
+            let table = [
+                // Declines 9p after bringing up its transport (which allocates
+                // no vector before a queue is set up), leaving a run (not
+                // charged to the next row)...
+                Driver {
+                    name: "ktest-decline",
+                    matches: is_9p,
+                    probe: |res| {
+                        drop(virtio::transport(res, || {})?);
+                        leave_a_run();
+                        Err(ProbeError::NotMine)
+                    },
+                },
+                // ... which fails, leaving one of its own; the next row is
+                // never offered it.
+                Driver {
+                    name: "ktest-9p",
+                    matches: is_9p,
+                    probe: |_| {
+                        leave_a_run();
+                        Err(ProbeError::Wait(WaitError::Timeout { waited_ns: 0, status: 0 }))
+                    },
+                },
+                Driver { name: "never", matches: is_9p, probe: |_| panic!("offered a device a row before it took") },
+                // Brings up a transport and returns Ok, but the device isn't
+                // ready (dropping the transport reset it): failed.
+                Driver {
+                    name: "ktest-unready",
+                    matches: is_balloon,
+                    probe: |res| {
+                        virtio::transport(res, || {})?;
+                        Ok(())
+                    },
+                },
+                // Keeps a running transport: bound.
+                Driver {
+                    name: "ktest-console",
+                    matches: is_console,
+                    probe: |res| {
+                        let mut t = virtio::transport(res, || {})?;
+                        t.set_status(
+                            DeviceStatus::ACKNOWLEDGE
+                                | DeviceStatus::DRIVER
+                                | DeviceStatus::FEATURES_OK
+                                | DeviceStatus::DRIVER_OK,
+                        );
+                        *KEPT.lock() = Some(t);
+                        Ok(())
+                    },
+                },
+                // Declines but keeps its resources: refused, recorded failed.
+                Driver {
+                    name: "ktest-keeper",
+                    matches: is_scsi,
+                    probe: |res| {
+                        *KEPT_RES.lock() = Some(res);
+                        Err(ProbeError::NotMine)
+                    },
+                },
+                Driver { name: "never", matches: is_scsi, probe: |_| panic!("offered a device a row before it took") },
+            ];
+            probe_with(&table);
+            // The decline after a transport left no MSI-X vector behind (it is
+            // allocated at the first queue set up).
+            kassert!(crate::pci::msix_vectors().iter().all(|r| r.pci != p9));
+            let why = "the device didn't answer in 0 ms (status 0x00) (1 DMA runs left outstanding)";
+            kassert_eq!(pci::binding(p9), Some(Binding::Failed("ktest-9p", why.into())));
+            kassert_eq!(
+                alloc::format!("{}", pci::binding(p9).ok_or("gone")?),
+                alloc::format!("ktest-9p: failed: {why}")
+            );
+            kassert_eq!(virtio::outstanding_runs_of_function(p9), 2);
+            // A failed device's bus mastering is off, its memory space still on.
+            kassert_eq!(ktest_command(p9, None) & (MEMORY_SPACE | BUS_MASTER), MEMORY_SPACE);
+            kassert_eq!(
+                pci::binding(balloon),
+                Some(Binding::Failed(
+                    "ktest-unready",
+                    "the device status reads 0x00 after setup: FEATURES_OK clear: the device refused the negotiated \
+                 features"
+                        .into()
+                ))
+            );
+            kassert_eq!(pci::binding(console), Some(Binding::Bound("ktest-console")));
+            kassert_eq!(ktest_command(console, None) & (MEMORY_SPACE | BUS_MASTER), MEMORY_SPACE | BUS_MASTER);
+            // Given up after binding (`pci::failed_after_bind`; the ktest keeps
+            // the transport, so its resources are still live: warned about):
+            // failed, bus mastering off; not again, and not for another driver.
+            kassert!(pci::failed_after_bind(console, "ktest-console", "gave up".into()));
+            kassert_eq!(pci::binding(console), Some(Binding::Failed("ktest-console", "gave up".into())));
+            kassert_eq!(ktest_command(console, None) & (MEMORY_SPACE | BUS_MASTER), MEMORY_SPACE);
+            kassert!(!pci::failed_after_bind(console, "ktest-console", "again".into()));
+            kassert_eq!(pci::binding(console), Some(Binding::Failed("ktest-console", "gave up".into())));
+            kassert!(!pci::failed_after_bind(balloon, "ktest-console", "not mine".into()));
+            kassert_eq!(
+                pci::binding(scsi),
+                Some(Binding::Failed("ktest-keeper", "declined the device but kept its resources".into()))
+            );
+            // A run handed out after the probes isn't any function's.
+            let after = DmaRunGuard::alloc();
+            kassert_eq!(virtio::outstanding_runs_of_function(p9), 2);
+            kassert_eq!(after.free(), 0);
+            kassert_eq!(unowned.free(), 0);
+            free_runs()?;
+            kassert_eq!(virtio::outstanding_runs_of_function(p9), 0);
 
-        // Claimed once: offered again (by any table), it isn't probed.
-        let again = [Driver { name: "ktest-9p-again", matches: is_9p, probe: |_| panic!("probed twice") }];
-        probe_with(&again);
-        kassert!(matches!(pci::claim(p9, "ktest"), Err(ClaimError::Taken(Binding::Failed(..)))));
-        // The bound transport and kept resources stay (their devices are
-        // the ktests').
-        kassert!(KEPT.lock().is_some() && KEPT_RES.lock().is_some());
-        Ok(())
+            // Claimed once: offered again (by any table), it isn't probed.
+            let again = [Driver { name: "ktest-9p-again", matches: is_9p, probe: |_| panic!("probed twice") }];
+            probe_with(&again);
+            kassert!(matches!(pci::claim(p9, "ktest"), Err(ClaimError::Taken(Binding::Failed(..)))));
+            // The bound transport and kept resources stay until exit, when
+            // `_clear_kept` drops them and `_restore` restores the four slots.
+            kassert!(KEPT.lock().is_some() && KEPT_RES.lock().is_some());
+            Ok(())
+        })
     }
 );
 
@@ -430,17 +491,20 @@ crate::ktest!(
 
         use crate::{kassert, kassert_eq};
         let d = spare_input(3)?;
-        let res = pci::claim(d.addr, "ktest-event-idx").map_err(|_| "claim refused")?;
-        let mut t = crate::virtio::transport(res, || {}).map_err(|_| "no transport")?;
-        let event_idx = Feature::RING_EVENT_IDX.bits();
-        kassert_eq!(event_idx, 1 << 29);
-        kassert!(t.ktest_inner_features() & event_idx != 0); // QEMU offers it
-        kassert!(t.read_device_features() & event_idx == 0);
-        let negotiated = t.begin_init(Feature::VERSION_1 | Feature::RING_EVENT_IDX);
-        kassert!(negotiated.contains(Feature::VERSION_1));
-        kassert!(!negotiated.contains(Feature::RING_EVENT_IDX));
-        drop(t);
-        pci::probed(d.addr, "ktest-event-idx", Probed::Failed(String::from("ktest: done")));
-        Ok(())
+        pci::ktest_check_restored(&[d.addr], || {
+            let _restore = pci::KtestSlotGuard::save(d.addr)?;
+            let res = pci::claim(d.addr, "ktest-event-idx").map_err(|_| "claim refused")?;
+            let mut t = crate::virtio::transport(res, || {}).map_err(|_| "no transport")?;
+            let event_idx = Feature::RING_EVENT_IDX.bits();
+            kassert_eq!(event_idx, 1 << 29);
+            kassert!(t.ktest_inner_features() & event_idx != 0); // QEMU offers it
+            kassert!(t.read_device_features() & event_idx == 0);
+            let negotiated = t.begin_init(Feature::VERSION_1 | Feature::RING_EVENT_IDX);
+            kassert!(negotiated.contains(Feature::VERSION_1));
+            kassert!(!negotiated.contains(Feature::RING_EVENT_IDX));
+            drop(t);
+            pci::probed(d.addr, "ktest-event-idx", Probed::Failed(String::from("ktest: done")));
+            Ok(())
+        })
     }
 );

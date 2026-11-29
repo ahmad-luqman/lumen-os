@@ -887,6 +887,153 @@ pub fn ktest_command(addr: PciAddr, set: Option<u16>) -> u16 {
     })
 }
 
+/// Ktests: snapshot `addr`'s registry binding (`state`) and hardware command
+/// register, and restore them on drop.
+///
+/// BAR mappings (`slot.bars`) are deliberately **not** restored: `map_mmio`
+/// never unmaps, so keeping each `BarMapping` recorded preserves the registry
+/// as the sole record of BAR mappings for the kernel's life and prevents a
+/// second claim from creating a duplicate uncached alias.
+///
+/// Any ktest that claims, probes, or declines a function without permanently
+/// programming MSI-X holds this guard across the test (declared before any
+/// `DeviceResources` or `VirtioTransport`, so those drop first on every exit),
+/// leaving the function's binding and command register as it found them
+/// regardless of `.ktests` link order. A `Bound` outcome produced during the
+/// test is reset back to the saved state by design once its `DeviceResources`
+/// have dropped.
+///
+/// **MSI-X exception:** ktests that program a permanent MSI-X vector on their
+/// dedicated virtio-input devices (`pci::msix::msix_is_programmed_masked_once_per_function`,
+/// `drivers::a_refused_vector_fails_the_probe`, and
+/// `drivers::a_probe_failing_otherwise_keeps_the_vector_problem_in_its_reason`)
+/// cannot use this guard because IDT MSI vectors and MSI-X enablement are
+/// permanent; those functions remain `Failed` by design and are excluded by the
+/// registry test's `not_virtio` filter.
+///
+/// [`save`](Self::save) checks under `REGISTRY`'s lock and refuses (`Err`) a
+/// function that already has live `DeviceResources`, programmed MSI-X, or a
+/// `Bound`/`Probing` state. On drop, the preconditions and `slot.state`
+/// restore run atomically under `REGISTRY`'s lock before writing the hardware
+/// command register; on a violation `Drop` logs an error outside the lock and
+/// skips both restores rather than panicking, so a test's own failure is never
+/// hidden and no silent half-restore can occur.
+#[cfg(feature = "ktest")]
+#[must_use]
+pub struct KtestSlotGuard {
+    addr: PciAddr,
+    command: u16,
+    state: SlotState,
+}
+
+#[cfg(feature = "ktest")]
+impl KtestSlotGuard {
+    /// Snapshot `addr`'s current registry binding and command register.
+    /// Checks under `REGISTRY`'s lock and refuses a slot with live resources,
+    /// programmed MSI-X, or `Bound`/`Probing` state before touching any
+    /// hardware or registry state.
+    pub fn save(addr: PciAddr) -> Result<Self, &'static str> {
+        let state = with_slot(addr, |s| {
+            if s.resources_live {
+                return Err("PCI function has live DeviceResources");
+            }
+            if s.msix != msix::MsixState::None {
+                return Err("PCI function already has MSI-X programmed");
+            }
+            if matches!(s.state, SlotState::Bound(_) | SlotState::Probing { .. }) {
+                return Err("PCI function is already bound or probing");
+            }
+            Ok(s.state.clone())
+        })
+        .ok_or("no such PCI function")??;
+        let command = ktest_command(addr, None);
+        Ok(Self { addr, command, state })
+    }
+}
+
+#[cfg(feature = "ktest")]
+impl Drop for KtestSlotGuard {
+    fn drop(&mut self) {
+        let err = match with_slot(self.addr, |s| {
+            if s.resources_live {
+                return Err("still has live DeviceResources on drop");
+            }
+            if s.msix != msix::MsixState::None {
+                return Err("had MSI-X programmed");
+            }
+            s.state = self.state.clone();
+            Ok(())
+        }) {
+            None => Some("vanished from registry"),
+            Some(Err(why)) => Some(why),
+            Some(Ok(())) => None,
+        };
+        if let Some(why) = err {
+            log::error!(target: "pci", "KtestSlotGuard: {} {why}; skipping restore", self.addr);
+            return;
+        }
+        ktest_command(self.addr, Some(self.command));
+    }
+}
+
+/// Ktests: one slot's state for [`ktest_check_restored`].
+#[cfg(feature = "ktest")]
+#[derive(Clone, Debug)]
+struct SlotSnapshot {
+    addr: PciAddr,
+    state: SlotState,
+    resources_live: bool,
+    msix: msix::MsixState,
+    command: u16,
+    mapped: [Option<BarMapping>; 6],
+}
+
+/// Ktests: snapshot the `owned` PCI slots' binding, `resources_live`, MSI-X
+/// state, hardware command register, and recorded BAR mappings before `body`,
+/// then assert after `body` returns `Ok(())` (once its `KtestSlotGuard`s have
+/// dropped) that every owned slot matches except for newly added permanent BAR
+/// mappings, and that no previously recorded BAR mapping was forgotten or
+/// replaced. Compares only `owned` (never unrelated boot-bound devices that
+/// may fail in the background). Nothing is checked when `body` returns `Err`.
+#[cfg(feature = "ktest")]
+pub fn ktest_check_restored(
+    owned: &[PciAddr],
+    body: impl FnOnce() -> crate::ktest::TestResult,
+) -> crate::ktest::TestResult {
+    let capture = || -> Result<Vec<SlotSnapshot>, &'static str> {
+        let mut out = Vec::with_capacity(owned.len());
+        for &addr in owned {
+            let slot = with_slot(addr, |s| s.clone()).ok_or("no such PCI function")?;
+            out.push(SlotSnapshot {
+                addr: slot.addr,
+                state: slot.state,
+                resources_live: slot.resources_live,
+                msix: slot.msix,
+                command: ktest_command(slot.addr, None),
+                mapped: slot.bars.map(|b| b.and_then(|e| e.mapped)),
+            });
+        }
+        Ok(out)
+    };
+    let before = capture()?;
+    body()?;
+    let after = capture()?;
+    crate::kassert_eq!(after.len(), before.len());
+    for (b, a) in before.iter().zip(&after) {
+        crate::kassert_eq!(a.addr, b.addr);
+        crate::kassert_eq!(a.state, b.state);
+        crate::kassert_eq!(a.resources_live, b.resources_live);
+        crate::kassert_eq!(a.msix, b.msix);
+        crate::kassert_eq!(a.command, b.command);
+        for (prev, now) in b.mapped.iter().zip(&a.mapped) {
+            if let Some(m) = prev {
+                crate::kassert_eq!(*now, Some(*m));
+            }
+        }
+    }
+    Ok(())
+}
+
 crate::ktest!(
     fn q35s_chipset_is_found() {
         // QEMU q35: the host bridge at 00:00.0, and at 00:1f the ICH9's LPC
@@ -935,70 +1082,92 @@ crate::ktest!(
 
 crate::ktest!(
     fn the_registry_records_every_memory_bar_and_maps_each_once() {
-        use lumen_mm::paging::Cache;
-
-        use crate::{kassert, kassert_eq};
-        let memory_bars = devices().iter().flat_map(|d| d.bars.iter()).flatten().filter(|b| b.is_memory()).count();
-        let slots: Vec<Slot> = REGISTRY.lock().clone();
-        kassert_eq!(slots.len(), devices().len());
-        kassert!(slots.iter().zip(devices()).all(|(s, d)| s.addr == d.addr));
-        let entries: Vec<(PciAddr, usize, BarEntry)> = slots
+        let owned: Vec<PciAddr> = REGISTRY
+            .lock()
             .iter()
-            .filter(|s| s.state == SlotState::Free { declined_by: None })
-            .flat_map(|s| s.bars.iter().enumerate().filter_map(move |(i, e)| Some((s.addr, i, (*e)?))))
+            .filter(|s| matches!(s.state, SlotState::Free { .. } | SlotState::NotProbed(..)))
+            .map(|s| s.addr)
             .collect();
-        kassert_eq!(slots.iter().map(|s| s.bars.iter().flatten().count()).sum::<usize>(), memory_bars);
-        kassert!(memory_bars > 0);
-        // A function never claimed has nothing mapped (the virtio ktests
-        // claim theirs, and other ktests may run first; a declined one keeps
-        // its BARs mapped).
-        kassert!(entries.iter().all(|(_, _, e)| e.mapped.is_none()));
-        // A BAR with no page in the HHDM (the VGA BAR holding the
-        // framebuffer has some: `map_mmio` refuses it), of a function no
-        // ktest claims: mapped once, uncached, to its physical address.
-        let outside_hhdm = |e: &BarEntry| {
-            (e.phys..e.phys + e.size)
-                .step_by(lumen_mm::FRAME_SIZE as usize)
-                .all(|p| PhysAddr::new(p).is_some_and(|p| !paging::hhdm_covers(p, 1)))
-        };
-        let not_virtio =
-            |a: &PciAddr| devices().iter().any(|d| d.addr == *a && d.vendor != lumen_pci::names::VIRTIO_VENDOR);
-        let (addr, index, e) = entries
-            .iter()
-            .find(|(a, _, e)| not_virtio(a) && outside_hhdm(e))
-            .copied()
-            .ok_or("no memory BAR outside the HHDM")?;
-        let mapped_now =
-            || REGISTRY.lock().iter().flat_map(|s| s.bars.iter().flatten()).filter(|e| e.mapped.is_some()).count();
-        let before = mapped_now();
-        let err = |why| Err(BarError { addr, index, why });
-        kassert_eq!(mapped_bar(addr, index), err(BarWhy::NotMapped));
-        let m = map_bar(addr, index).map_err(|err| {
-            crate::ktest::diag(format_args!("{err}"));
-            "mapping failed"
-        })?;
-        kassert_eq!((m.phys().as_u64(), m.size()), (e.phys, e.size));
-        kassert_eq!(map_bar(addr, index), Ok(m));
-        kassert_eq!(mapped_bar(addr, index), Ok(m));
-        kassert_eq!(mapped_now(), before + 1);
-        let walk = paging::walk(m.virt()).mapping().ok_or("not mapped")?;
-        kassert_eq!(walk.phys_of(m.virt()), Some(m.phys()));
-        kassert_eq!(walk.cache(), Some(Cache::Uncached));
-        // What isn't a memory BAR is refused, saying why.
-        let fail = |addr, index, why| Err(BarError { addr, index, why });
-        kassert_eq!(map_bar(addr, 6), fail(addr, 6, BarWhy::OutOfRange));
-        let nowhere = PciAddr::new(0, 0x80, 31, 7).expect("valid");
-        kassert_eq!(map_bar(nowhere, 0), fail(nowhere, 0, BarWhy::NoSuchFunction));
-        // q35's ICH9 SATA controller: BAR 4 is I/O, BAR 0 isn't implemented
-        // (AHCI mode).
-        let sata = PciAddr::new(0, 0, 0x1f, 2).expect("valid");
-        kassert_eq!(map_bar(sata, 4), fail(sata, 4, BarWhy::Io));
-        kassert_eq!(map_bar(sata, 0), fail(sata, 0, BarWhy::NotImplemented));
-        kassert_eq!(
-            alloc::format!("{}", BarError { addr: sata, index: 4, why: BarWhy::Io }),
-            "0000:00:1f.2 BAR 4: an I/O BAR"
-        );
-        Ok(())
+        ktest_check_restored(&owned, || {
+            use lumen_mm::paging::Cache;
+
+            use crate::{kassert, kassert_eq};
+            let memory_bars = devices().iter().flat_map(|d| d.bars.iter()).flatten().filter(|b| b.is_memory()).count();
+            let slots: Vec<Slot> = REGISTRY.lock().clone();
+            kassert_eq!(slots.len(), devices().len());
+            kassert!(slots.iter().zip(devices()).all(|(s, d)| s.addr == d.addr));
+            let entries: Vec<(PciAddr, usize, BarEntry)> = slots
+                .iter()
+                .filter(|s| s.state == SlotState::Free { declined_by: None })
+                .flat_map(|s| s.bars.iter().enumerate().filter_map(move |(i, e)| Some((s.addr, i, (*e)?))))
+                .collect();
+            kassert_eq!(slots.iter().map(|s| s.bars.iter().flatten().count()).sum::<usize>(), memory_bars);
+            kassert!(memory_bars > 0);
+            // BAR mappings persist for the kernel's life by design (`map_mmio`
+            // never unmaps), so earlier ktests that claimed functions leave
+            // their BARs mapped even after `KtestSlotGuard` restores their
+            // bindings. Prefer an unmapped free, non-virtio memory BAR outside
+            // the HHDM; if every candidate is already mapped, verify `map_bar`
+            // returns the existing mapping without creating a second one.
+            let outside_hhdm = |e: &BarEntry| {
+                (e.phys..e.phys + e.size)
+                    .step_by(lumen_mm::FRAME_SIZE as usize)
+                    .all(|p| PhysAddr::new(p).is_some_and(|p| !paging::hhdm_covers(p, 1)))
+            };
+            let not_virtio =
+                |a: &PciAddr| devices().iter().any(|d| d.addr == *a && d.vendor != lumen_pci::names::VIRTIO_VENDOR);
+            let mapped_now =
+                || REGISTRY.lock().iter().flat_map(|s| s.bars.iter().flatten()).filter(|e| e.mapped.is_some()).count();
+            let before = mapped_now();
+            let (addr, m) = if let Some((addr, index, e)) =
+                entries.iter().find(|(a, _, e)| not_virtio(a) && outside_hhdm(e) && e.mapped.is_none()).copied()
+            {
+                let err = |why| Err(BarError { addr, index, why });
+                kassert_eq!(mapped_bar(addr, index), err(BarWhy::NotMapped));
+                let m = map_bar(addr, index).map_err(|err| {
+                    crate::ktest::diag(format_args!("{err}"));
+                    "mapping failed"
+                })?;
+                kassert_eq!((m.phys().as_u64(), m.size()), (e.phys, e.size));
+                kassert_eq!(map_bar(addr, index), Ok(m));
+                kassert_eq!(mapped_bar(addr, index), Ok(m));
+                kassert_eq!(mapped_now(), before + 1);
+                (addr, m)
+            } else {
+                let (addr, index, e) = entries
+                    .iter()
+                    .find(|(a, _, e)| not_virtio(a) && outside_hhdm(e))
+                    .copied()
+                    .ok_or("no memory BAR outside the HHDM")?;
+                crate::ktest::diag(format_args!(
+                    "pci registry: all free non-virtio outside-HHDM BARs already mapped; checking {addr} BAR {index}"
+                ));
+                let existing = e.mapped.ok_or("expected mapped BAR")?;
+                kassert_eq!((existing.phys().as_u64(), existing.size()), (e.phys, e.size));
+                kassert_eq!(mapped_bar(addr, index), Ok(existing));
+                kassert_eq!(map_bar(addr, index), Ok(existing));
+                kassert_eq!(mapped_now(), before);
+                (addr, existing)
+            };
+            let walk = paging::walk(m.virt()).mapping().ok_or("not mapped")?;
+            kassert_eq!(walk.phys_of(m.virt()), Some(m.phys()));
+            kassert_eq!(walk.cache(), Some(Cache::Uncached));
+            // What isn't a memory BAR is refused, saying why.
+            let fail = |addr, index, why| Err(BarError { addr, index, why });
+            kassert_eq!(map_bar(addr, 6), fail(addr, 6, BarWhy::OutOfRange));
+            let nowhere = PciAddr::new(0, 0x80, 31, 7).expect("valid");
+            kassert_eq!(map_bar(nowhere, 0), fail(nowhere, 0, BarWhy::NoSuchFunction));
+            // q35's ICH9 SATA controller: BAR 4 is I/O, BAR 0 isn't implemented
+            // (AHCI mode).
+            let sata = PciAddr::new(0, 0, 0x1f, 2).expect("valid");
+            kassert_eq!(map_bar(sata, 4), fail(sata, 4, BarWhy::Io));
+            kassert_eq!(map_bar(sata, 0), fail(sata, 0, BarWhy::NotImplemented));
+            kassert_eq!(
+                alloc::format!("{}", BarError { addr: sata, index: 4, why: BarWhy::Io }),
+                "0000:00:1f.2 BAR 4: an I/O BAR"
+            );
+            Ok(())
+        })
     }
 );
 
