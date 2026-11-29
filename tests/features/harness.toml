@@ -404,6 +404,7 @@ tests = [
     "harness:test_status::test_unknown_feature_keys_are_rejected[*]",
     "harness:test_status::test_all_gate_requires_both_reports_but_writing_does_not",
     "harness:test_status::test_status_write_requires_all_tier_selection",
+    "harness:test_status::test_sharded_heavy_junit_requires_every_shard_to_pass",
     "harness:test_ci_config::test_heavy_workflow_rejects_masked_failures_and_missing_evidence[*]",
     "harness:test_ci_config::test_junit_commit_stamp_covers_failed_empty_and_xdist_runs[*]",
     "harness:test_ci_config::test_heavy_workflow_is_pinned_and_kvm_only",

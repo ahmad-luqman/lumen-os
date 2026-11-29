@@ -1,0 +1,1317 @@
+# gVisor socket, epoll, eventfd and timerfd subset: cases expected not to pass
+# on Lumen (ARCHITECTURE section 15, "The gVisor subset (D4; A5, #454, #465)").
+#
+# One case per line: its exact ID (<binary>:<Suite.Case>[/<param>]), an
+# optional expectation kind (`fail` by default, `skip`, `timeout`, or `flaky`),
+# then `# <reason> #<issue>`, the issue tracking the deviation or fix:
+#
+#   <binary:Suite.Case> [fail|skip|timeout|flaky] # <why> #<issue number>
+#
+# Kinds:
+#   - fail (default): allows FAIL only (a pass fails so fixed cases are removed)
+#   - skip: allows SKIP only
+#   - timeout: allows TIMEOUT after the mandatory single retry (deterministic hang)
+#   - flaky: allows PASS, FAIL, or TIMEOUT (after the mandatory single retry)
+#
+# No kind excuses an ERROR (crash, unfinished case, or runner/protocol error) or
+# a missing result. Every binary named here must exist in tests.txt
+# (`check_xfail_binaries`), and every case must appear in
+# tests/conformance/gvisor-native.txt (stale entries fail the comparison).
+# Cases annotated `# skip:` in gvisor-native.txt may skip or pass without an
+# entry here. Cases annotated `# fail:` in gvisor-native.txt impose no pass
+# requirement (they may pass, fail, or skip without an entry), but must still
+# produce a non-error, non-timeout verdict.
+#
+# Known difference from the native reference (gvisor-native.txt):
+#   The native baseline runs each case in a fresh network namespace
+#   (`unshare --net`), whereas Lumen runs all cases against one shared loopback
+#   stack in a single boot (one boot per case is too slow). Cases that fail
+#   only because of loopback state left behind by an earlier case (such as
+#   occupied ports or TIME_WAIT sockets) belong here as `flaky` or `fail`
+#   entries naming the shared-loopback-stack interference with a tracking issue.
+#
+# Entries below come from KVM heavy run 46280642686 (all four shards), each
+# pointing at its tracking issue; a fixed case passing fails the gate, so its
+# line is deleted in the fix's PR.
+epoll_test:EpollTest.ReadyMutexCircularity # misc deviation #547
+epoll_test:EpollTest.WatchOpenRandomDevice # misc deviation #547
+eventfd_test:EventfdTest.BigWriteFails skip # test skips when uname release is below 6.9 (Lumen reports 6.6) #547
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/10 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/11 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/6 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/7 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/8 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/9 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/10 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/11 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/6 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/7 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/8 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/9 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/11 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/6 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/7 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/8 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/9 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/11 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/6 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/7 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/8 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/9 # generic SOL_SOCKET option #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/0 # SCM_RIGHTS EFAULT #546
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/1 # SCM_RIGHTS EFAULT #546
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/6 # SCM_RIGHTS EFAULT #546
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/7 # SCM_RIGHTS EFAULT #546
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/0 # SCM_RIGHTS EFAULT #546
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/1 # SCM_RIGHTS EFAULT #546
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/6 # SCM_RIGHTS EFAULT #546
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/7 # SCM_RIGHTS EFAULT #546
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/0 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/1 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/10 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/11 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/2 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/3 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/4 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/5 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/6 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/7 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/8 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/9 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/0 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/1 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/10 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/11 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/2 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/3 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/4 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/5 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/6 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/7 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/8 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/9 # recvmmsg #539
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/0 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/1 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/10 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/11 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/2 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/3 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/4 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/5 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/6 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/7 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/8 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/9 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/0 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/1 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/10 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/11 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/2 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/3 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/4 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/5 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/6 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/7 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/8 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/9 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/10 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/11 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/6 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/7 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/8 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/9 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/10 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/11 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/6 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/7 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/8 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/9 # recvmmsg #539
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/11 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/6 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/7 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/8 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/9 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/11 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/6 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/7 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/8 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/9 # generic SOL_SOCKET option #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/10 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/11 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/6 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/7 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/8 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/9 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/10 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/11 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/6 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/7 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/8 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/9 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/11 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/6 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/7 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/8 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/9 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/11 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/6 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/7 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/8 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/9 # generic SOL_SOCKET option #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/0 # SCM_RIGHTS EFAULT #546
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/1 # SCM_RIGHTS EFAULT #546
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/6 # SCM_RIGHTS EFAULT #546
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/7 # SCM_RIGHTS EFAULT #546
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/0 # SCM_RIGHTS EFAULT #546
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/1 # SCM_RIGHTS EFAULT #546
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/6 # SCM_RIGHTS EFAULT #546
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/7 # SCM_RIGHTS EFAULT #546
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/0 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/1 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/10 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/11 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/2 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/3 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/4 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/5 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/6 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/7 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/8 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/9 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/0 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/1 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/10 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/11 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/2 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/3 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/4 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/5 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/6 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/7 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/8 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/9 # recvmmsg #539
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/0 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/1 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/10 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/11 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/2 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/3 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/4 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/5 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/6 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/7 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/8 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/9 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/0 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/1 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/10 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/11 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/2 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/3 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/4 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/5 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/6 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/7 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/8 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/9 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/0 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/1 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/10 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/11 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/2 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/3 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/4 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/5 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/6 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/7 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/8 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/9 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/0 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/1 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/10 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/11 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/2 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/3 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/4 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/5 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/6 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/7 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/8 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/9 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/0 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/1 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/10 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/11 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/2 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/3 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/4 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/5 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/6 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/7 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/8 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/9 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountAboveMax/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToMax/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToNegative/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountToOne/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepcountZero/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleAboveMax/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleToMax/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepidleZero/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlAboveMax/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlToMax/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/0 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/1 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/10 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/11 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/2 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/3 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/4 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/5 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/6 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/7 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/8 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPKeepintvlZero/9 flaky # TCP_KEEP* set/get passes or fails per run and parameter on Lumen #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeout/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutAboveMax/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutLessThanZero/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPLingerTimeoutZero/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetTCPWindowClampBelowMinRcvBufConnectedSocket/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/0 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/1 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/10 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/11 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/2 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/3 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/4 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/5 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/6 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/7 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/8 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/9 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/0 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/1 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/10 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/11 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/2 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/3 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/4 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/5 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/6 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/7 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/8 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/9 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/0 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/1 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/10 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/11 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/2 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/3 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/4 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/5 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/6 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/7 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/8 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/9 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/0 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/1 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/10 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/11 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/2 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/3 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/4 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/5 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/6 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/7 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/8 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/9 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/0 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/1 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/10 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/11 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/2 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/3 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/4 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/5 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/6 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/7 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/8 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/9 timeout # splice(2) is ENOSYS #535
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPLingerTimeoutDefault/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/0 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/1 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/10 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/11 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/2 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/3 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/4 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/5 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/6 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/7 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/8 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/9 # TCP shutdown/linger/reset semantics #543
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/0 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/1 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/10 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/11 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/2 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/3 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/4 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/5 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/6 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/7 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/8 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/9 # TCP-level option #542
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/0 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/1 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/2 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/3 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/4 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/5 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/0 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/1 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/2 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/3 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/4 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/5 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TClassRecvMismatch/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TClassRecvMismatch/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/0 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/1 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/2 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/3 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/4 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/5 # datagram IP option #544
+socket_stress_test:AllConnectedSockets/ConnectStressTest.Reset/0 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.Reset/1 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.Reset/2 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.Reset/3 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.Reset/4 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.Reset/5 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.TooManyOpen/0 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.TooManyOpen/1 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.TooManyOpen/2 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.TooManyOpen/3 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.TooManyOpen/4 # socket stress #545
+socket_stress_test:AllConnectedSockets/ConnectStressTest.TooManyOpen/5 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Close/0 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Close/1 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Close/2 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Close/3 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Close/4 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Close/5 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/0 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/1 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/2 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/3 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/4 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/5 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/0 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/1 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/2 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/3 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/4 # socket stress #545
+socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/5 # socket stress #545
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/0 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/1 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/10 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/11 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/12 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/13 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/14 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/15 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/16 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/17 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/18 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/19 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/2 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/20 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/21 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/22 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/23 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/3 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/4 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/5 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/6 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/7 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/8 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/9 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/0 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/1 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/10 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/11 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/12 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/13 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/14 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/15 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/16 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/17 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/18 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/19 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/2 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/20 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/21 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/22 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/23 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/3 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/4 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/5 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/6 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/7 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/8 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/9 skip # skips on Lumen, passes natively #547
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/0 # SCM_RIGHTS EFAULT #546
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/1 # SCM_RIGHTS EFAULT #546
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/6 # SCM_RIGHTS EFAULT #546
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassPeekEFAULTNoControl/7 # SCM_RIGHTS EFAULT #546
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/0 # SCM_RIGHTS EFAULT #546
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/1 # SCM_RIGHTS EFAULT #546
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/6 # SCM_RIGHTS EFAULT #546
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassRecvEFAULT/7 # SCM_RIGHTS EFAULT #546
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/0 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/1 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/10 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/11 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/2 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/3 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/4 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/5 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/6 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/7 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/8 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/9 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/0 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/1 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/10 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/11 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/2 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/3 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/4 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/5 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/6 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/7 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/8 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/9 # recvmmsg #539
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/0 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/1 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/10 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/11 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/2 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/3 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/4 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/5 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/6 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/7 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/8 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/9 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/0 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/1 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/10 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/11 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/2 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/3 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/4 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/5 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/6 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/7 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/8 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/9 # socket ioctl (TIOCOUTQ/netdevice) #541
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_pair_test:UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap timeout # 5000 forks across 4 threads outrun the 60 s case watchdog now that capget lets it run #538
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/0 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/1 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/10 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/11 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/2 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/3 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/4 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/5 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/6 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/7 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/8 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/9 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/0 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/1 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/10 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/11 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/2 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/3 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/4 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/5 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/6 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/7 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/8 skip # skips on Lumen, passes natively #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/9 skip # skips on Lumen, passes natively #547
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/0 # misc deviation #547
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/1 # misc deviation #547
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/2 # misc deviation #547
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/3 # misc deviation #547
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/4 # misc deviation #547
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/5 # misc deviation #547
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538

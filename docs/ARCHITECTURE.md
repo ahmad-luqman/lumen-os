@@ -14125,25 +14125,32 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   `tests/conformance/gvisor-native.txt` (the pass IDs, and the skips as
   `# skip:` lines; `# fail:` lines are allowed, none today), and
   `gvisor-reference.yml` gates on it.
-  - **The native reference is measured as D4 runs on Lumen:** one case per
-    process (`--gtest_filter=<case>`), each in a fresh network namespace
-    with `lo` up, as root (as gVisor's runner does, and as a Lumen boot
-    starts clean). A shared namespace isn't enough: gVisor's stress tests,
-    run as root, shrink `ip_local_port_range` to about 50 ports and never
-    restore it (`socket_util.cc`'s `MaybeLimitEphemeralPorts`), and in run
-    46084838419 that failed 1,028 later TCP cases' `bind` with
-    `EADDRINUSE`. The report records the uid, euid and capability masks,
-    the mode, the netns, the zig version and the kernel, and `gvisor
-    record` refuses a run that isn't complete, per-case (a process and a
-    network namespace each) and root.
+  - **The native reference and Lumen's single-boot loopback stack:** the
+    native reference runs one case per process (`--gtest_filter=<case>`), each
+    in a fresh network namespace with `lo` up, as root (as gVisor's runner
+    does, and as a Lumen boot starts clean). A shared namespace isn't enough on
+    Linux: gVisor's stress tests, run as root, shrink `ip_local_port_range` to
+    about 50 ports and never restore it (`socket_util.cc`'s
+    `MaybeLimitEphemeralPorts`), and in run 46084838419 that failed 1,028 later
+    TCP cases' `bind` with `EADDRINUSE`. The report records the uid, euid and
+    capability masks, the mode, the netns, the zig version and the kernel, and
+    `gvisor record` refuses a run that isn't complete, per-case (a process and
+    a network namespace each) and root. On Lumen, booting once per case is too
+    slow, so D4 runs all cases of a shard in one boot against one shared
+    loopback stack; cases that fail only from cross-case loopback state (ports,
+    `TIME_WAIT`) take `flaky` or `fail` entries in `gvisor-xfail.txt` naming
+    that interference with a tracking issue.
   - **The image:** D4 runs on its own small image, `make rootfs-gvisor`
     (`build/alpine-gvisor.ext4`: the minirootfs and the binaries). The
     binaries would fit the developer image's 65.6 MiB free space with
     only about 5 MiB to spare.
   - **The runner** runs each case in its own process
     (`--gtest_filter=<case>`), with a watchdog per case (300 s in the
-    native runner): an outer limit on a hang, generous enough that no slow
-    pass meets it.
+    native runner, 60 s in the guest runner — ~11x above the slowest measured
+    passes, 5.5 s native and 5.0 s KVM): an outer limit on a hang, generous
+    enough that no slow pass meets it while bounding hung cases even with the
+    retry. Each attempt's duration is recorded in `gvisor-report.json` (and the
+    slowest cases per binary are printed on the live progress line).
     - **Outcomes:** PASS, FAIL, SKIP, TIMEOUT and ERROR (a crash, or a
       case that started and never finished).
     - **Reruns:** every TIMEOUT runs once more, and so does a FAIL under a
@@ -14156,10 +14163,18 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     TIMEOUT). No kind excuses an ERROR or a missing result. Every entry's
     binary must exist in the build (`check_xfail_binaries`), and an entry
     for a case the baseline doesn't list fails as stale.
-  - **D4's bar:** every baseline pass (`gvisor-native.txt`) passes on
-    Lumen, minus the reviewed xfail entries. A case the baseline marks
+  - **D4's bar and sharding:** every baseline pass (`gvisor-native.txt`) passes
+    on Lumen, minus the reviewed xfail entries. A case the baseline marks
     `# skip:` may skip or pass without an entry. A missing result, or a
-    case the baseline doesn't list, fails the test. The self-tests are
+    case the baseline doesn't list, fails the test. In CI, `heavy.yml` shards
+    the 34 binaries 4 ways (`LUMEN_GVISOR_SHARD=i/4`, sorted-name round-robin;
+    unsharded stays the local default), comparing only the active shard's
+    binaries and uploading `gvisor-report-<i>.json` plus a shard JUnit XML
+    carrying `<property name="shard" value="i/4"/>` on the testcase. A
+    downstream `heavy-gate` job downloads and merges the shard JUnit XMLs
+    (`merge-junit`, failing on any missing shard) and runs
+    `status --check --tier heavy`, which passes the heavy row only when every
+    shard `1..n` ran on clean HEAD and passed. The self-tests are
     `harness:test_gvisor::test_a_timed_out_case_is_run_once_more` and
     `harness:test_gvisor::test_a_flaky_entry_covers_a_fail_or_timeout_never_an_error`.
 - **Which gates need the heavy tier (D0).** The tier (`tier = "heavy"`,

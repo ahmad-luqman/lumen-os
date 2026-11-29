@@ -312,12 +312,21 @@ gvisor-tests: deps-zig ## Fetch pinned gVisor/gtest/Abseil; cross-build static x
 	tools/fetch-gvisor-tests.sh
 	tools/build-gvisor-tests.sh
 
+# #490: deterministic Alpine minirootfs + pinned gVisor socket binaries
+# (build/alpine-gvisor.ext4). Separate from `rootfs`/`rootfs-dev` and `test`.
+.PHONY: rootfs-gvisor
+$(BUILD)/alpine-gvisor.ext4: tools/mkrootfs-gvisor.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version $(wildcard $(BUILD)/gvisor-tests/tests.txt $(BUILD)/gvisor-tests/build-report.json)
+	tools/mkrootfs-gvisor.sh $@
+
+rootfs-gvisor: $(BUILD)/alpine-gvisor.ext4 ## Build deterministic Alpine gVisor test image (build/alpine-gvisor.ext4)
+
 # Clear this tier's evidence before any preflight/build can fail. KVM is
 # mandatory even when no heavy scenarios have been added yet (#486).
 .PHONY: test-heavy
+HEAVY_JUNIT ?= $(RESULTS)/scenarios-heavy.xml
 test-heavy: ## Run heavy scenarios serially on KVM (no TCG fallback)
-	@mkdir -p $(RESULTS) && rm -f $(RESULTS)/scenarios-heavy.xml
+	@mkdir -p $(RESULTS) && rm -f $(HEAVY_JUNIT)
 	@test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm || { echo 'test-heavy requires readable/writable /dev/kvm; no TCG fallback' >&2; exit 1; }
 	$(MAKE) --no-print-directory iso rootfs
-	@rc=0; LUMEN_ACCEL=kvm uv run --frozen pytest tests/scenarios -m heavy -v -n 1 --junitxml=$(RESULTS)/scenarios-heavy.xml || rc=$$?; \
+	@rc=0; LUMEN_ACCEL=kvm uv run --frozen pytest tests/scenarios -m heavy -v -n 1 --junitxml=$(HEAVY_JUNIT) || rc=$$?; \
 		case $$rc in 0) exit 0 ;; 5) $(HARNESS) status --check --tier heavy ;; *) exit $$rc ;; esac

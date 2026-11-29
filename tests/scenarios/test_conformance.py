@@ -3,14 +3,19 @@ core in M8 (D4, #396), gVisor's syscall suites in M9 and M10.
 
 The core runs every built static and dynamic test under its own runtest."""
 
+import json
 import os
+import re
 import sys
+import time
+from pathlib import Path
 
 import pytest
-from lumen_harness import libctest
+from lumen_harness import gvisor, gvisor_guest, libctest
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
-from lumen_harness.qemu import EXIT_SUCCESS, Devices
-from lumen_harness.rootfs import BUSYBOX_EXIT, copy_rootfs, debugfs, e2fsck_check
+from lumen_harness.klog import LOUD, is_host_timed, level_of, without_stamp
+from lumen_harness.qemu import EXIT_SUCCESS, Devices, default_accel
+from lumen_harness.rootfs import BUSYBOX_EXIT, copy_dev_rootfs, copy_rootfs, debugfs, e2fsck_check
 from lumen_harness.shell import PROMPT, run
 
 
@@ -91,3 +96,168 @@ def test_musl_libc_test_core(boot, tmp_path, artifacts):
     assert m.wait_exit(10) == EXIT_SUCCESS
     e2fsck_check(disk)
     assert verdict.ok, verdict.summary()
+
+
+_GVISOR_ALLOWED_WARN = re.compile(
+    r"WARN  user: pid \d+: killed by signal \d+: trap \d+ error=0x[0-9a-f]+ rip=0x[0-9a-f]+ cr2=0x[0-9a-f]+$"
+    # Listener pool exhaustion under socket_stress/backlog cases (logged once
+    # per episode by kernel/src/net/stack.rs; tracked by #545).
+    r"|WARN  net: listener SockId \{ idx: \d+, generation: \d+ \}: pool refill failed: NoBufs \(once per episode\)$"
+)
+
+
+def _unexpected_gvisor_logs(logs: list[str], accel: str) -> list[str]:
+    return [
+        line
+        for line in logs
+        if level_of(line) in LOUD
+        and not is_host_timed(line, accel)
+        and _GVISOR_ALLOWED_WARN.match(without_stamp(line)) is None
+    ]
+
+
+@pytest.mark.heavy
+def test_gvisor_socket_suite(boot, tmp_path, artifacts, request, pytestconfig):
+    """M9 D4 (#490): gVisor's socket, epoll, eventfd and timerfd subset on Lumen.
+
+    Runs each case in its own process (--gtest_filter=<case>) as root on
+    build/alpine-gvisor.ext4 with loopback-only networking (no external NIC)
+    and a 60 s outer per-case watchdog (`gvisor.GUEST_CASE_TIMEOUT_S`; the
+    native reference runner keeps 300 s in `gvisor.CASE_TIMEOUT_S`). Every
+    TIMEOUT and every flaky FAIL is retried once; the retry decides while the
+    first attempt and per-case attempt durations stay in gvisor-report.json.
+    Every native baseline pass must pass minus reviewed entries in
+    tests/conformance/gvisor-xfail.txt; ERRORs, missing results and stale
+    xfails are never excused.
+
+    `LUMEN_GVISOR_SHARD=i/n` (allowed under CI; unsharded is the local default)
+    deterministically splits the 34 binaries by sorted-name round-robin,
+    checks only that shard's binaries against the baseline and xfail list, and
+    stamps `<property name="shard" value="i/n"/>` on the JUnit testcase so
+    `status.py` passes the heavy feature row only when every shard `1..n` ran
+    and passed. After each binary, one progress line with outcome counts,
+    elapsed time, and the slowest cases is written to real stderr (bypassing
+    pytest capture).
+
+    Kernel log lines logged before and during each case are checked for
+    unexpected WARN/ERROR lines (excluding host-timed warnings and deliberate
+    `WARN  user: pid ...: killed by signal ...` lines from tests that provoke
+    user traps, where gtest's own verdict decides whether the signal was
+    expected). Local subset runs (`LUMEN_GVISOR_BINARIES`, forbidden in CI)
+    write their report and check the selected binaries, then skip so they
+    cannot record a green heavy-tier pass.
+    """
+    if not gvisor.IMAGE.is_file():
+        if os.environ.get("CI") and sys.platform == "linux":
+            pytest.fail("build/alpine-gvisor.ext4 is missing: CI runs `make rootfs-gvisor` first")
+        pytest.skip("no build/alpine-gvisor.ext4 (run `make gvisor-tests rootfs-gvisor`)")
+
+    baseline = gvisor.read_native(gvisor.NATIVE_FILE)
+    xfail = gvisor.load_xfail(gvisor.XFAIL_FILE)
+    disk = copy_dev_rootfs(tmp_path, src=gvisor.IMAGE, name="alpine-gvisor.ext4")
+    image_tests = [
+        line.strip() for line in debugfs(disk, "cat /gvisor/tests.txt").splitlines() if line.strip()
+    ]
+    assert len(image_tests) == len(set(image_tests)) == 34, image_tests
+    if (gvisor.BUILD / "tests.txt").is_file():
+        assert image_tests == gvisor.read_tests()
+    gvisor.check_xfail_binary_names(image_tests, xfail)
+    baseline_binaries = {case.split(":", 1)[0] for case in baseline}
+    assert baseline_binaries == set(image_tests), sorted(baseline_binaries ^ set(image_tests))
+
+    selection = gvisor_guest.resolve_selection(image_tests)
+    selected = list(selection.binaries)
+    if selection.junit_shard is not None:
+        # Append directly to user_properties rather than calling `record_property`
+        # to avoid pytest's xunit2 PytestWarning while still writing `<property>`
+        # on `<testcase>` under both direct and pytest-xdist `-n 1` runs.
+        request.node.user_properties.append(("shard", selection.junit_shard))
+    runner = tmp_path / "gvisor-runner.sh"
+    runner.write_text(gvisor_guest.GUEST_RUNNER_SCRIPT)
+    debugfs(disk, f'write "{runner}" {gvisor_guest.GUEST_RUNNER_PATH}', write=True)
+    e2fsck_check(disk)
+
+    accel = default_accel()
+    m = boot("qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True))
+    m.expect(PROMPT, 60)
+
+    logs_dir = artifacts / "logs"
+    report_path = artifacts / "gvisor-report.json"
+    problems_path = artifacts / "gvisor-problems.txt"
+    extra_report = os.environ.get("LUMEN_GVISOR_REPORT", "").strip()
+    runs: dict[str, gvisor.Run] = {}
+    started = time.monotonic()
+    env_info = {
+        "mode": "per-case",
+        "accel": accel,
+        "memory": "512M",
+        "shard": str(selection.shard) if selection.shard is not None else None,
+        "subset": selection.is_subset,
+        "binaries_selected": len(selected),
+        "binaries_total": len(image_tests),
+    }
+
+    def save_report(kernel_warnings: list[str] | None = None) -> dict:
+        info = dict(env_info)
+        if kernel_warnings is not None:
+            info["unexpected_kernel_logs"] = kernel_warnings
+        data = gvisor.report_data(selected, runs, time.monotonic() - started, environment=info)
+        text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+        report_path.write_text(text)
+        if extra_report:
+            target = Path(extra_report)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        return data
+
+    save_report()
+    session = gvisor_guest.GuestSession(m)
+    try:
+        with session:
+            for idx, binary in enumerate(selected, 1):
+                bin_started = time.monotonic()
+                runs[binary] = gvisor_guest.run_guest_binary(
+                    session.execute,
+                    binary,
+                    logs=logs_dir,
+                    xfail=xfail,
+                )
+                save_report()
+                gvisor_guest.write_progress(
+                    gvisor_guest.format_progress_line(
+                        binary,
+                        runs[binary],
+                        time.monotonic() - bin_started,
+                        index=idx,
+                        total=len(selected),
+                        shard=selection.shard,
+                    ),
+                    pytestconfig=pytestconfig,
+                )
+                if session.broken is not None:
+                    break
+    except gvisor_guest.GuestRunnerError:
+        assert session.broken is not None
+    finally:
+        unexpected_logs = _unexpected_gvisor_logs(session.kernel_logs, accel)
+        report = save_report(unexpected_logs)
+
+    problems = gvisor.compare_binaries(selected, runs, baseline, xfail)
+    if session.broken is not None and not any(session.broken in p for p in problems):
+        problems.append(session.broken)
+    problems.extend(f"unexpected kernel log: {line}" for line in unexpected_logs)
+    problems_path.write_text("\n".join(problems) + ("\n" if problems else ""))
+
+    assert CRASH_BEGIN not in m.output
+    if session.broken is None:
+        assert run(m, "sync", 60) == "sync: ok\n"
+        m.send_line("exit")
+        assert m.wait_exit(10) == EXIT_SUCCESS
+        e2fsck_check(disk)
+    assert not problems, gvisor_guest.format_problems(problems, report)
+    if selection.is_subset:
+        scope = f"shard {selection.shard} " if selection.shard is not None else ""
+        pytest.skip(
+            f"local subset ({scope}{len(selected)}/{len(image_tests)} binaries: "
+            f"{', '.join(selected)}); report written, not a full heavy-tier pass"
+        )
