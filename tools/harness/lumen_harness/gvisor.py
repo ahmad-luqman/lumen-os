@@ -17,23 +17,31 @@ import math
 import os
 import platform
 import re
+import secrets
 import select
 import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple
+from typing import NamedTuple, Self
 
-from . import BUILD_DIR
+from . import BUILD_DIR, REPO_ROOT
 from .libctest import kill_group
+from .rootfs import BUSYBOX_EXIT
+from .shell import PROMPT, split_logs
 
 BUILD = BUILD_DIR / "gvisor-tests"
+IMAGE = BUILD_DIR / "alpine-gvisor.ext4"
+XFAIL_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-xfail.txt"
+NATIVE_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-native.txt"
 CASE_TIMEOUT_S = 300
 LISTING_TIMEOUT_S = 120
+GUEST_HOST_GRACE_S = 60.0
+GUEST_RUNNER_PATH = "/gvisor-runner.sh"
 RECORD_COMMAND = (
     "PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor "
     "record <downloaded gvisor-reference artifact dir> "
@@ -199,15 +207,20 @@ def parse_xfail(text: str) -> dict[str, Xfail]:
     return entries
 
 
-def load_xfail(path: Path) -> dict[str, Xfail]:
+def load_xfail(path: Path = XFAIL_FILE) -> dict[str, Xfail]:
     return parse_xfail(path.read_text())
+
+
+def _check_xfail_binary_names(known: Iterable[str], xfail: Mapping[str, Xfail]) -> None:
+    """Reject entries whose binary cannot run, before splitting the xfail list."""
+    unknown = sorted({name.split(":", 1)[0] for name in xfail} - set(known))
+    if unknown:
+        raise ValueError(f"xfail binaries absent from tests.txt: {', '.join(unknown)}")
 
 
 def check_xfail_binaries(root: Path, xfail: Mapping[str, Xfail]) -> None:
     """Reject entries whose binary cannot run, before splitting the xfail list."""
-    unknown = sorted({name.split(":", 1)[0] for name in xfail} - set(read_tests(root)))
-    if unknown:
-        raise ValueError(f"xfail binaries absent from tests.txt: {', '.join(unknown)}")
+    _check_xfail_binary_names(read_tests(root), xfail)
 
 
 def _needs_retry(outcome: Outcome, entry: Xfail | None) -> bool:
@@ -786,6 +799,327 @@ def main(argv: list[str] | None = None) -> int:
             for r in runs.values()
         )
     )
+
+
+# --- Guest per-case runner (#490, M9 D4) --------------------------------------
+
+# Driven by GuestSession over serial: each LIST or CASE runs in a fresh process
+# group with a clean environment, a fresh TEST_TMPDIR under /tmp (deleted right
+# after the attempt), and a per-case watchdog that kills the whole process group.
+# Output is captured into a temp file outside TEST_TMPDIR so ash's job-control
+# lines and dying children never interleave with gtest records.
+GUEST_RUNNER_SCRIPT = r"""#!/bin/sh
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin
+unset GTEST_FILTER GTEST_ALSO_RUN_DISABLED_TESTS GTEST_REPEAT GTEST_SHUFFLE
+unset TEST_ON_GVISOR GVISOR_PLATFORM TEST_TMPDIR
+exec 2>/dev/null
+set -m
+
+run_cmd() {
+    token="$1"
+    timeout_s="$2"
+    shift 2
+    tmp=$(mktemp -d /tmp/gvisor.XXXXXX) || {
+        printf '\nGVISOR_BEGIN %s\nmktemp failed\nGVISOR_END %s 125 0\n' "$token" "$token"
+        return 0
+    }
+    out="/tmp/gvisor-out.${token}"
+    marker="/tmp/gvisor-to.${token}"
+    rm -f "$out" "$marker"
+    ( cd "$tmp" && exec /bin/busybox env -i PATH=/bin:/usr/bin:/sbin:/usr/sbin HOME=/root TEST_TMPDIR="$tmp" "$@" ) </dev/null >"$out" 2>&1 &
+    pid=$!
+    (
+        sleep "$timeout_s"
+        if kill -0 "$pid" 2>/dev/null; then
+            : > "$marker"
+            kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null
+        fi
+    ) </dev/null >/dev/null 2>&1 &
+    wd=$!
+    wait "$pid" 2>/dev/null
+    rc=$?
+    kill -KILL -- -"$wd" 2>/dev/null || kill -KILL "$wd" 2>/dev/null || true
+    wait "$wd" 2>/dev/null || true
+    kill -KILL -- -"$pid" 2>/dev/null || kill -KILL "$pid" 2>/dev/null || true
+    timed_out=0
+    if [ -f "$marker" ]; then
+        timed_out=1
+    fi
+    printf '\nGVISOR_BEGIN %s\n' "$token"
+    if [ -f "$out" ]; then
+        cat "$out"
+    fi
+    printf '\nGVISOR_END %s %s %s\n' "$token" "$rc" "$timed_out"
+    rm -rf "$tmp" "$out" "$marker"
+}
+
+printf '\nGVISOR_READY\n'
+while IFS=' ' read -r cmd token bin timeout_s arg; do
+    case "$cmd" in
+        LIST)
+            if [ -n "$arg" ]; then
+                run_cmd "$token" "$timeout_s" "/gvisor/$bin" --gtest_color=no "--gtest_filter=$arg" --gtest_list_tests
+            else
+                run_cmd "$token" "$timeout_s" "/gvisor/$bin" --gtest_color=no --gtest_list_tests
+            fi
+            ;;
+        CASE)
+            run_cmd "$token" "$timeout_s" "/gvisor/$bin" --gtest_color=no "--gtest_filter=$arg"
+            ;;
+        QUIT)
+            printf '\nGVISOR_BYE\n'
+            exit 0
+            ;;
+        *)
+            printf '\nGVISOR_BAD %s\n' "$cmd"
+            exit 2
+            ;;
+    esac
+done
+"""
+
+GuestExecutor = Callable[[str, str, str, Path, float], tuple[str, int, bool]]
+
+
+class GuestRunnerError(RuntimeError):
+    """Transport, framing, or guest-hang error in the serial gVisor runner."""
+
+
+def parse_guest_frame(chunk: str, token: str) -> tuple[str, list[str]]:
+    """Extract the gtest output after `GVISOR_BEGIN <token>`, stripping kernel logs."""
+    begin_rx = re.compile(rf"(?:^|\n)GVISOR_BEGIN {re.escape(token)}\n")
+    matches = list(begin_rx.finditer(chunk))
+    if len(matches) != 1:
+        raise GuestRunnerError(f"expected 1 GVISOR_BEGIN {token} marker, found {len(matches)}")
+    return split_logs(chunk[matches[0].end() :])
+
+
+def select_binaries(all_binaries: list[str], env: Mapping[str, str] | None = None) -> list[str]:
+    """Select all binaries, or a local-only subset from LUMEN_GVISOR_BINARIES.
+
+    CI runs never permit a subset: setting LUMEN_GVISOR_BINARIES alongside CI
+    raises ValueError so the heavy gate cannot silently shrink.
+    """
+    environ = os.environ if env is None else env
+    raw = environ.get("LUMEN_GVISOR_BINARIES", "").strip()
+    if not raw:
+        return list(all_binaries)
+    if environ.get("CI"):
+        raise ValueError("LUMEN_GVISOR_BINARIES is for local runs only and forbidden in CI")
+    known = set(all_binaries)
+    selected: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        name = part.strip()
+        if not name or name not in known:
+            raise ValueError(f"LUMEN_GVISOR_BINARIES: unknown binary {name!r}")
+        if name in seen:
+            raise ValueError(f"LUMEN_GVISOR_BINARIES: duplicate binary {name!r}")
+        seen.add(name)
+        selected.append(name)
+    return selected
+
+
+class GuestSession:
+    """Drive `/gvisor-runner.sh` inside a booted Lumen guest over serial."""
+
+    def __init__(
+        self,
+        machine,
+        *,
+        runner_path: str = GUEST_RUNNER_PATH,
+        host_grace_s: float = GUEST_HOST_GRACE_S,
+        start_timeout_s: float = 60.0,
+    ) -> None:
+        self._machine = machine
+        self._runner_path = runner_path
+        self._host_grace_s = host_grace_s
+        self._start_timeout_s = start_timeout_s
+        self._nonce = secrets.token_hex(4)
+        self._seq = 0
+        self._cursor = 0
+        self._started = False
+        self.broken: str | None = None
+        self.kernel_logs: list[str] = []
+
+    def start(self) -> Self:
+        self._machine.send_line(f"linux /bin/busybox ash {self._runner_path}")
+        try:
+            ready = self._machine.expect(r"(?:^|\n)GVISOR_READY\n", self._start_timeout_s)
+        except AssertionError as error:
+            self.broken = f"guest runner did not start: {error}"
+            raise GuestRunnerError(self.broken) from error
+        self._cursor = ready.end()
+        self._started = True
+        return self
+
+    def execute(
+        self, cmd: str, binary: str, arg: str, log: Path, timeout_s: float
+    ) -> tuple[str, int, bool]:
+        if not self._started:
+            raise GuestRunnerError("guest runner session not started")
+        if self.broken is not None:
+            raise GuestRunnerError(self.broken)
+        if cmd not in ("LIST", "CASE"):
+            raise ValueError(f"unknown guest runner command: {cmd!r}")
+        if not _BINARY.fullmatch(binary):
+            raise ValueError(f"invalid binary name: {binary!r}")
+        if timeout_s <= 0 or not math.isfinite(timeout_s):
+            raise ValueError("timeout_s must be finite and positive")
+        if any(ch.isspace() for ch in arg):
+            raise ValueError(f"invalid guest runner argument: {arg!r}")
+        self._seq += 1
+        token = f"{self._nonce}-{self._seq}"
+        timeout_arg = str(max(1, math.ceil(timeout_s)))
+        line = f"{cmd} {token} {binary} {timeout_arg}" + (f" {arg}" if arg else "")
+        self._machine.send_line(line)
+        end_rx = rf"(?:^|\n)GVISOR_END {re.escape(token)} (\d+) ([01])\n"
+        try:
+            end = self._machine.expect(end_rx, timeout_s + self._host_grace_s)
+        except AssertionError as error:
+            self.broken = f"guest runner hung or exited during {cmd} {binary} {arg}: {error}"
+            raise GuestRunnerError(self.broken) from error
+        raw_chunk = end.string[self._cursor : end.start()]
+        self._cursor = end.end()
+        try:
+            text, logs = parse_guest_frame(raw_chunk, token)
+        except GuestRunnerError as error:
+            self.broken = str(error)
+            raise
+        self.kernel_logs.extend(logs)
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(text)
+        return text, int(end.group(1)), end.group(2) == "1"
+
+    def close(self) -> None:
+        if not self._started or self.broken is not None:
+            return
+        self._started = False
+        self._machine.send_line("QUIT")
+        try:
+            bye = self._machine.expect(r"(?:^|\n)GVISOR_BYE\n", 30.0)
+            prompt = self._machine.expect(PROMPT, 30.0)
+        except AssertionError as error:
+            self.broken = f"guest runner did not exit cleanly: {error}"
+            raise GuestRunnerError(self.broken) from error
+        tail, logs = split_logs(prompt.string[bye.end() : prompt.start()])
+        self.kernel_logs.extend(logs)
+        lines = [ln for ln in tail.splitlines() if ln]
+        done = BUSYBOX_EXIT.fullmatch(lines[-1]) if lines else None
+        if not done or int(done.group(1)) != 0:
+            self.broken = f"guest runner exited unexpectedly: {tail!r}"
+            raise GuestRunnerError(self.broken)
+
+    def __enter__(self) -> Self:
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is None and self.broken is None:
+            self.close()
+
+
+def run_guest_binary(
+    executor: GuestExecutor,
+    binary: str,
+    *,
+    logs: Path,
+    timeout_s: float = CASE_TIMEOUT_S,
+    listing_timeout_s: float = LISTING_TIMEOUT_S,
+    filters: dict[str, set[str]] | None = None,
+    xfail: dict[str, Xfail] | None = None,
+    known_binaries: Iterable[str] | None = None,
+) -> Run:
+    """Run one gVisor binary in the guest, strictly one case per process.
+
+    Every timeout and every flaky failure is retried exactly once; the retry
+    decides, while first attempts stay in `Run.results` for the report.
+    Per-case protocol errors are retained (and fail `compare`) without hiding
+    the rest of the binary's cases; transport errors (`GuestRunnerError`) abort
+    immediately.
+    """
+    if xfail and known_binaries is not None:
+        _check_xfail_binary_names(known_binaries, xfail)
+    for name, seconds in (("timeout_s", timeout_s), ("listing_timeout_s", listing_timeout_s)):
+        if seconds <= 0 or not math.isfinite(seconds):
+            raise ValueError(f"{name} must be finite and positive")
+    if not _BINARY.fullmatch(binary):
+        raise ValueError("invalid binary name")
+    if filters is not None and (
+        binary not in filters
+        or not filters[binary]
+        or any(not re.fullmatch(_NAME, c) for c in filters[binary])
+    ):
+        raise ValueError("filter must contain exact nonempty case names for the binary")
+    logs.mkdir(parents=True, exist_ok=True)
+    positive = ":".join(sorted(filters[binary])) if filters is not None else ""
+    results: dict[str, Outcome] = {}
+    errors: list[str] = []
+    retries: dict[str, Outcome] = {}
+    expected: set[str] = set()
+    try:
+        listing, code, timed_out = executor(
+            "LIST", binary, positive, logs / f"{binary}.list.log", listing_timeout_s
+        )
+        if timed_out:
+            raise ValueError("listing timed out")
+        if code:
+            raise ValueError(f"listing failed: exit {code}")
+        expected = parse_list(listing)
+        if filters is not None and expected != filters[binary]:
+            raise ValueError("listing does not match the exact requested filter")
+        for attempt, case in enumerate(sorted(expected), 1):
+            text, code, timed_out = executor(
+                "CASE", binary, case, logs / f"{binary}.{attempt}.log", timeout_s
+            )
+            run = parse(text, exit_code=code, listed={case}, timed_out=timed_out)
+            errors.extend(run.errors)
+            for got_case, verdict in run.results.items():
+                if got_case in results:
+                    errors.append(f"resumed case repeated: {got_case}")
+                results.setdefault(got_case, verdict)
+            if run.errors or case not in run.results:
+                continue
+            verdict = run.results[case]
+            if _needs_retry(verdict, (xfail or {}).get(f"{binary}:{case}")):
+                try:
+                    text, code, timed_out = executor(
+                        "CASE",
+                        binary,
+                        case,
+                        logs / f"{binary}.retry-{len(retries) + 1}.log",
+                        timeout_s,
+                    )
+                except GuestRunnerError:
+                    retries[case] = Outcome.ERROR
+                    raise
+                retry = parse(text, exit_code=code, listed={case}, timed_out=timed_out)
+                errors.extend(retry.errors)
+                # A retry that never reaches RUN must not fall back to the
+                # original outcome (or become an excusable missing result).
+                retries[case] = retry.results.get(case, Outcome.ERROR)
+    except (GuestRunnerError, OSError, ValueError) as error:
+        errors.append(str(error))
+    return Run(results, tuple(errors), frozenset(expected), retries)
+
+
+def format_problems(problems: Iterable[str], report: Mapping, *, limit: int = 40) -> str:
+    """Summarize a guest gVisor run and its comparison problems."""
+    summary = report["summary"]
+    items = list(problems)
+    lines = [
+        (
+            f"gvisor: {summary['pass']} pass, {summary['fail']} fail, "
+            f"{summary['skip']} skip, {summary['timeout']} timeout, "
+            f"{summary['error']} error, {summary['not_run']} not_run, "
+            f"{summary['errors']} runner errors, {len(items)} comparison problem(s)"
+        )
+    ]
+    if summary["unmeasured"]:
+        lines.append("  unmeasured binaries: " + ", ".join(summary["unmeasured"]))
+    lines += [f"  {item}" for item in items[:limit]]
+    if len(items) > limit:
+        lines.append(f"  ... and {len(items) - limit} more (see gvisor-problems.txt)")
+    return "\n".join(lines)
 
 
 if __name__ == "__main__":

@@ -312,6 +312,14 @@ gvisor-tests: deps-zig ## Fetch pinned gVisor/gtest/Abseil; cross-build static x
 	tools/fetch-gvisor-tests.sh
 	tools/build-gvisor-tests.sh
 
+# #490: deterministic Alpine minirootfs + pinned gVisor socket binaries
+# (build/alpine-gvisor.ext4). Separate from `rootfs`/`rootfs-dev` and `test`.
+.PHONY: rootfs-gvisor
+$(BUILD)/alpine-gvisor.ext4: tools/mkrootfs-gvisor.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version $(wildcard $(BUILD)/gvisor-tests/tests.txt $(BUILD)/gvisor-tests/build-report.json)
+	tools/mkrootfs-gvisor.sh $@
+
+rootfs-gvisor: $(BUILD)/alpine-gvisor.ext4 ## Build deterministic Alpine gVisor test image (build/alpine-gvisor.ext4)
+
 # Clear this tier's evidence before any preflight/build can fail. KVM is
 # mandatory even when no heavy scenarios have been added yet (#486).
 .PHONY: test-heavy

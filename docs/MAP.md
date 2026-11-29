@@ -1511,8 +1511,21 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   separately from ci.yml's feature gate. Run 46096200249 (per case, root,
   a netns per case) measured 8,324 cases: 8,031 pass, 293 skip, none failing;
   native 552 s, job 14m11s (a cold build 434 s, run 46062869835); limits are
-  15/30/45 minutes, >2x headroom each. No Lumen execution is
-  wired here.
+  15/30/45 minutes, >2x headroom each. M9 D4 (#490) wires Lumen execution:
+  `tools/mkrootfs-gvisor.sh` (`make rootfs-gvisor`) builds deterministic
+  `build/alpine-gvisor.ext4` (Alpine minirootfs + `/gvisor/<binary>` and
+  `/gvisor/tests.txt`, UUID `4c756d65-6e2d-4d39-8000-000000000001`, label
+  `lumen-gvisor`); `lumen_harness/gvisor.py` adds `GUEST_RUNNER_SCRIPT`,
+  `parse_guest_frame`, `GuestSession`, `GuestRunnerError`, `run_guest_binary`,
+  `select_binaries` (`LUMEN_GVISOR_BINARIES` local-only subset guard, refused
+  under `CI`) and `format_problems`, running each case in its own process group
+  with fresh `TEST_TMPDIR` and per-case watchdog, single retry on TIMEOUT or
+  `flaky` FAIL, incremental `gvisor-report.json` (schema 3, first attempts
+  preserved) and `gvisor-problems.txt`; `tests/conformance/gvisor-xfail.txt`
+  holds reviewed expected failures (`fail`/`skip`/`timeout`/`flaky`);
+  `tests/scenarios/test_conformance.py::test_gvisor_socket_suite` is
+  `@pytest.mark.heavy` (loopback-only, 512 MiB) and mapped in
+  `tests/features/net.toml` (`tier = "heavy"`).
 - `tools/fetch-zig.sh` (`make deps-zig`, #368): zig 0.15.2 into
   `build/deps/zig`, sha256-pinned per host, ziglang.org then two community
   mirrors, installed under `build/deps/zig.lock`; a C cross-compiler for
@@ -1626,10 +1639,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `_SH_PREAMBLE` (incl. `require_in_log`), `_stage_guest_files`,
   `_assert_frame_floor`, `_record_a3_footprint`, `_dump_regular` and
   `_assert_persisted_elf_so`, and #355's allocation check on both images, no
-  leaked blocks), `test_conformance.py` (D4 musl
-  `libc-test` core against `tests/conformance/libc-test-xfail.txt`, #396),
-  and `test_smp.py` (incl. MT stress, #390). `tests/harness/`: harness
-  self-tests (incl. `test_rootfs.py`, `test_rootfs_dev.py`, `test_libctest.py`,
+  leaked blocks), `test_conformance.py` (M8 D4 musl `libc-test` core against
+  `tests/conformance/libc-test-xfail.txt`, #396; M9 D4 `@pytest.mark.heavy`
+  `test_gvisor_socket_suite` against `gvisor-native.txt` and
+  `gvisor-xfail.txt`, #490), and `test_smp.py` (incl. MT stress, #390).
+  `tests/harness/`: harness self-tests (incl. `test_rootfs.py`,
+  `test_rootfs_dev.py`, `test_libctest.py`,
   `test_syscalls.py`, `test_census_dns.py`, `test_ci_config.py`),
   and `test_scenario_typing.py`, a lint: a raw key in a scenario needs
   `# unconfirmed: <why>`, and lumen_harness types raw only where it

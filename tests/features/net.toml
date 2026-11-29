@@ -275,3 +275,23 @@ tests = [
     "scenario:test_net::test_bsd_socket_options_and_nonblocking",
     "scenario:test_conformance::test_musl_libc_test_core",
 ]
+
+# D4 (#490): gVisor socket/epoll/eventfd/timerfd heavy-tier conformance gate.
+[[feature]]
+name = "gVisor socket, epoll, eventfd and timerfd subset (per-case heavy-tier conformance gate against gvisor-native.txt and gvisor-xfail.txt, #490, D4)"
+milestone = "M9"
+tier = "heavy"
+tests = ["scenario:test_conformance::test_gvisor_socket_suite"]
+
+[[feature]]
+name = "gVisor guest per-case runner, rootfs-gvisor deterministic image, local subset CI guard and checked-in gvisor-xfail.txt (#490, D4)"
+milestone = "M9"
+tests = [
+    "harness:test_gvisor::test_checked_in_xfail_list_is_well_formed_and_matches_native_baseline",
+    "harness:test_gvisor::test_select_binaries_allows_local_subset_and_refuses_subset_in_ci",
+    "harness:test_gvisor::test_parse_guest_frame_strips_kernel_logs_and_rejects_bad_framing",
+    "harness:test_gvisor::test_guest_runner_isolates_cases_retries_timeout_and_flaky_and_keeps_errors",
+    "harness:test_gvisor::test_guest_runner_turns_broken_retry_into_error_and_validates_inputs",
+    "harness:test_gvisor::test_guest_session_protocol_and_error_handling",
+    "harness:test_gvisor::test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build",
+]

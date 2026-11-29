@@ -1,0 +1,27 @@
+# gVisor socket, epoll, eventfd and timerfd subset: cases expected not to pass
+# on Lumen (ARCHITECTURE section 15, "The gVisor subset (D4; A5, #454, #465)").
+#
+# One case per line: its exact ID (<binary>:<Suite.Case>[/<param>]), an
+# optional expectation kind (`fail` by default, `skip`, `timeout`, or `flaky`),
+# then `# <reason> #<issue>`, the issue tracking the deviation or fix:
+#
+#   <binary:Suite.Case> [fail|skip|timeout|flaky] # <why> #<issue number>
+#
+# Kinds:
+#   - fail (default): allows FAIL only (a pass fails so fixed cases are removed)
+#   - skip: allows SKIP only
+#   - timeout: allows TIMEOUT after the mandatory single retry (deterministic hang)
+#   - flaky: allows PASS, FAIL, or TIMEOUT (after the mandatory single retry)
+#
+# No kind excuses an ERROR (crash, unfinished case, or runner/protocol error) or
+# a missing result. Every binary named here must exist in tests.txt
+# (`check_xfail_binaries`), and every case must appear in
+# tests/conformance/gvisor-native.txt (stale entries fail the comparison).
+# Cases annotated `# skip:` in gvisor-native.txt may skip or pass without an
+# entry here.
+#
+# Note: the full 34-binary baseline xfail list is populated from the first KVM
+# heavy-tier CI run's gvisor-report.json artifact. Entries below were observed
+# during local TCG subset verification (issue #490 is a placeholder until the
+# lead files dedicated tracking issues).
+eventfd_test:EventfdTest.BigWriteFails skip # test skips when uname release is below 6.9 (Lumen reports 6.6) #490

@@ -3,14 +3,19 @@ core in M8 (D4, #396), gVisor's syscall suites in M9 and M10.
 
 The core runs every built static and dynamic test under its own runtest."""
 
+import json
 import os
+import re
 import sys
+import time
+from pathlib import Path
 
 import pytest
-from lumen_harness import libctest
+from lumen_harness import gvisor, libctest
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
-from lumen_harness.qemu import EXIT_SUCCESS, Devices
-from lumen_harness.rootfs import BUSYBOX_EXIT, copy_rootfs, debugfs, e2fsck_check
+from lumen_harness.klog import LOUD, is_host_timed, level_of, without_stamp
+from lumen_harness.qemu import EXIT_SUCCESS, Devices, default_accel
+from lumen_harness.rootfs import BUSYBOX_EXIT, copy_dev_rootfs, copy_rootfs, debugfs, e2fsck_check
 from lumen_harness.shell import PROMPT, run
 
 
@@ -91,3 +96,129 @@ def test_musl_libc_test_core(boot, tmp_path, artifacts):
     assert m.wait_exit(10) == EXIT_SUCCESS
     e2fsck_check(disk)
     assert verdict.ok, verdict.summary()
+
+
+_GVISOR_ALLOWED_WARN = re.compile(
+    r"WARN  user: pid \d+: killed by signal \d+: trap \d+ error=0x[0-9a-f]+ rip=0x[0-9a-f]+ cr2=0x[0-9a-f]+$"
+)
+
+
+def _unexpected_gvisor_logs(logs: list[str], accel: str) -> list[str]:
+    return [
+        line
+        for line in logs
+        if level_of(line) in LOUD
+        and not is_host_timed(line, accel)
+        and _GVISOR_ALLOWED_WARN.match(without_stamp(line)) is None
+    ]
+
+
+@pytest.mark.heavy
+def test_gvisor_socket_suite(boot, tmp_path, artifacts):
+    """M9 D4 (#490): gVisor's socket, epoll, eventfd and timerfd subset on Lumen.
+
+    Runs each case in its own process (--gtest_filter=<case>) as root on
+    build/alpine-gvisor.ext4 with loopback-only networking (no external NIC)
+    and a generous outer per-case watchdog. Every TIMEOUT and every flaky FAIL
+    is retried once; the retry decides while the first attempt stays in
+    gvisor-report.json. Every native baseline pass must pass minus reviewed
+    entries in tests/conformance/gvisor-xfail.txt; ERRORs, missing results and
+    stale xfails are never excused.
+    """
+    if not gvisor.IMAGE.is_file():
+        if os.environ.get("CI") and sys.platform == "linux":
+            pytest.fail("build/alpine-gvisor.ext4 is missing: CI runs `make rootfs-gvisor` first")
+        pytest.skip("no build/alpine-gvisor.ext4 (run `make gvisor-tests rootfs-gvisor`)")
+
+    baseline = gvisor.read_native(gvisor.NATIVE_FILE)
+    xfail = gvisor.load_xfail(gvisor.XFAIL_FILE)
+    disk = copy_dev_rootfs(tmp_path, src=gvisor.IMAGE, name="alpine-gvisor.ext4")
+    image_tests = [
+        line.strip() for line in debugfs(disk, "cat /gvisor/tests.txt").splitlines() if line.strip()
+    ]
+    assert len(image_tests) == len(set(image_tests)) == 34, image_tests
+    if (gvisor.BUILD / "tests.txt").is_file():
+        assert image_tests == gvisor.read_tests()
+    gvisor._check_xfail_binary_names(image_tests, xfail)
+    baseline_binaries = {case.split(":", 1)[0] for case in baseline}
+    assert baseline_binaries == set(image_tests), sorted(baseline_binaries ^ set(image_tests))
+
+    selected = gvisor.select_binaries(image_tests)
+    runner = tmp_path / "gvisor-runner.sh"
+    runner.write_text(gvisor.GUEST_RUNNER_SCRIPT)
+    debugfs(disk, f'write "{runner}" {gvisor.GUEST_RUNNER_PATH}', write=True)
+    e2fsck_check(disk)
+
+    accel = default_accel()
+    m = boot("qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True))
+    m.expect(PROMPT, 60)
+
+    logs_dir = artifacts / "logs"
+    report_path = artifacts / "gvisor-report.json"
+    problems_path = artifacts / "gvisor-problems.txt"
+    extra_report = os.environ.get("LUMEN_GVISOR_REPORT", "").strip()
+    runs: dict[str, gvisor.Run] = {}
+    started = time.monotonic()
+    env_info = {
+        "mode": "per-case",
+        "accel": accel,
+        "memory": "512M",
+        "subset": selected != image_tests,
+        "binaries_selected": len(selected),
+        "binaries_total": len(image_tests),
+    }
+
+    def save_report(kernel_warnings: list[str] | None = None) -> dict:
+        info = dict(env_info)
+        if kernel_warnings is not None:
+            info["unexpected_kernel_logs"] = kernel_warnings
+        data = gvisor.report_data(selected, runs, time.monotonic() - started, environment=info)
+        text = json.dumps(data, indent=2, sort_keys=True) + "\n"
+        report_path.write_text(text)
+        if extra_report:
+            target = Path(extra_report)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(text)
+        return data
+
+    save_report()
+    session = gvisor.GuestSession(m)
+    try:
+        session.start()
+        for binary in selected:
+            runs[binary] = gvisor.run_guest_binary(
+                session.execute,
+                binary,
+                logs=logs_dir,
+                timeout_s=gvisor.CASE_TIMEOUT_S,
+                listing_timeout_s=gvisor.LISTING_TIMEOUT_S,
+                xfail=xfail,
+                known_binaries=image_tests,
+            )
+            save_report()
+            if session.broken is not None:
+                break
+        if session.broken is None:
+            session.close()
+    finally:
+        unexpected_logs = _unexpected_gvisor_logs(session.kernel_logs, accel)
+        report = save_report(unexpected_logs)
+
+    problems: list[str] = []
+    for binary in selected:
+        if binary not in runs:
+            problems.append(f"unmeasured binary: {binary}")
+        else:
+            problems.extend(gvisor.compare(binary, runs[binary], baseline, xfail))
+    if session.broken is not None and not any(session.broken in p for p in problems):
+        problems.append(session.broken)
+    problems.extend(f"unexpected kernel log: {line}" for line in unexpected_logs)
+    problems_path.write_text("\n".join(problems) + ("\n" if problems else ""))
+
+    assert CRASH_BEGIN not in m.output
+    if session.broken is None:
+        assert run(m, "sync", 60) == "sync: ok\n"
+        m.send_line("exit")
+        assert m.wait_exit(10) == EXIT_SUCCESS
+        e2fsck_check(disk)
+    assert not problems, gvisor.format_problems(problems, report)
