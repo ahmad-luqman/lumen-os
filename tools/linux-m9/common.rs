@@ -544,6 +544,34 @@ pub fn close(fd: i32) -> R {
     eq("close", sys(SYS_CLOSE, [fd as u64, 0, 0, 0, 0, 0]), 0)
 }
 
+/// Owned file descriptor closed on drop unless explicitly closed via [`Self::close`].
+pub struct OwnedFd(i32);
+
+impl Drop for OwnedFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            let _ = close(self.0);
+        }
+    }
+}
+
+impl OwnedFd {
+    pub fn from_raw(fd: i32) -> Self {
+        Self(fd)
+    }
+
+    pub fn fd(&self) -> i32 {
+        self.0
+    }
+
+    /// Close the descriptor now and check the `close` syscall return value.
+    pub fn close(mut self) -> R {
+        let fd = self.0;
+        self.0 = -1;
+        close(fd)
+    }
+}
+
 /// Terminate every thread of the process immediately.
 pub fn exit_group(code: u64) -> ! {
     sys(SYS_EXIT_GROUP, [code, 0, 0, 0, 0, 0]);
@@ -551,15 +579,254 @@ pub fn exit_group(code: u64) -> ! {
     unsafe { _exit(code as c_int) }
 }
 
+/// Print `FAIL <who>: ...` on `Err` and terminate the child process (0 on `Ok`, 1 on `Err`).
+pub fn child_exit(who: &str, r: R) -> ! {
+    match r {
+        Ok(()) => exit_group(0),
+        Err(Fail { what, got }) => {
+            say!("FAIL {who}: {what} (got {got})");
+            exit_group(1);
+        }
+    }
+}
+
 pub const SYS_RT_SIGACTION: u64 = 13;
 pub const SYS_GETPID: u64 = 39;
 pub const SYS_FORK: u64 = 57;
 pub const SYS_WAIT4: u64 = 61;
+pub const SYS_KILL: u64 = 62;
 pub const SYS_MKNODAT: u64 = 259;
 pub const SYS_NEWFSTATAT: u64 = 262;
 pub const SYS_UNLINKAT: u64 = 263;
 pub const SYS_OPENAT: u64 = 257;
 pub const SYS_LINKAT: u64 = 265;
+
+pub const SIGKILL: u64 = 9;
+pub const WNOHANG: u64 = 1;
+
+pub const CLOCK_REALTIME: u64 = 0;
+pub const CLOCK_MONOTONIC: u64 = 1;
+pub const NS_PER_MS: u64 = 1_000_000;
+pub const NS_PER_SEC: u64 = 1_000_000_000;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Timespec {
+    pub tv_sec: i64,
+    pub tv_nsec: i64,
+}
+
+impl Timespec {
+    pub const fn from_ns(ns: u64) -> Self {
+        Self { tv_sec: (ns / NS_PER_SEC) as i64, tv_nsec: (ns % NS_PER_SEC) as i64 }
+    }
+
+    pub fn ns(self) -> u64 {
+        (self.tv_sec as u64).saturating_mul(NS_PER_SEC).saturating_add(self.tv_nsec as u64)
+    }
+}
+
+/// Read `clock` via `clock_gettime`, returned as nanoseconds.
+pub fn clock_ns(clock: u64) -> Result<u64, Fail> {
+    let mut ts = Timespec::default();
+    eq("clock_gettime", sys(SYS_CLOCK_GETTIME, [clock, &mut ts as *mut Timespec as u64, 0, 0, 0, 0]), 0)?;
+    Ok(ts.ns())
+}
+
+/// Send all of `buf` on `fd`, waiting on `POLLOUT` on `EAGAIN` for non-blocking sockets.
+pub fn send_all(fd: &Socket, mut buf: &[u8]) -> R {
+    while !buf.is_empty() {
+        let ret = fd.sendto(buf, 0, None);
+        if ret == EAGAIN {
+            eq("poll(POLLOUT)", fd.poll(POLLOUT, -1).0, 1)?;
+            continue;
+        }
+        let n = ok("send", ret)? as usize;
+        ensure("send made progress", n > 0, 0)?;
+        buf = &buf[n..];
+    }
+    Ok(())
+}
+
+/// Receive exactly `buf.len()` bytes from `fd`, waiting on `POLLIN` on `EAGAIN` for non-blocking sockets.
+pub fn recv_exact(fd: &Socket, mut buf: &mut [u8]) -> R {
+    while !buf.is_empty() {
+        let ret = fd.recvfrom(buf, 0);
+        if ret == EAGAIN {
+            eq("poll(POLLIN)", fd.poll(POLLIN, -1).0, 1)?;
+            continue;
+        }
+        let n = ok("recv", ret)? as usize;
+        ensure("recv before EOF", n > 0, 0)?;
+        buf = &mut buf[n..];
+    }
+    Ok(())
+}
+
+/// Read and clear `SO_ERROR`, returned as negative `-errno` (0 when clear).
+pub fn so_error(fd: &Socket) -> Result<i64, Fail> {
+    let mut bytes = [0u8; 4];
+    eq("SO_ERROR len", fd.get_opt(SOL_SOCKET, SO_ERROR, &mut bytes)? as i64, 4)?;
+    Ok(-i64::from(i32::from_le_bytes(bytes)))
+}
+
+/// Wait for `pid` to exit with status 0, retrying on `EINTR`.
+pub fn wait_child(pid: i64) -> R {
+    let mut status: i32 = -1;
+    loop {
+        let ret = sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]);
+        if ret == EINTR {
+            continue;
+        }
+        eq("wait4", ret, pid)?;
+        return eq("child exit status", i64::from(status), 0);
+    }
+}
+
+/// Tracks forked children for a check and ensures no failure becomes a hang:
+/// on drop with live children, on a parent error via [`Self::finish`], or on
+/// the first non-zero child reaped by `wait4(-1)` in [`Self::wait_all`], it
+/// logs the failure with check name and round, `SIGKILL`s every remaining
+/// child, and reaps them all before returning the first [`Fail`].
+pub struct Children {
+    check: &'static str,
+    round: u32,
+    pids: [i64; 8],
+    len: usize,
+}
+
+impl Drop for Children {
+    fn drop(&mut self) {
+        if self.len > 0 {
+            self.kill_and_reap();
+        }
+    }
+}
+
+impl Children {
+    pub fn new(check: &'static str, round: u32) -> Self {
+        Self { check, round, pids: [0; 8], len: 0 }
+    }
+
+    pub fn push(&mut self, pid: i64) {
+        assert!(self.len < self.pids.len(), "Children capacity exceeded");
+        self.pids[self.len] = pid;
+        self.len += 1;
+    }
+
+    /// Clear tracked pids in a freshly forked child so it never signals its siblings.
+    pub fn disarm(&mut self) {
+        self.len = 0;
+    }
+
+    fn remove(&mut self, pid: i64) -> bool {
+        for i in 0..self.len {
+            if self.pids[i] == pid {
+                self.len -= 1;
+                self.pids[i] = self.pids[self.len];
+                self.pids[self.len] = 0;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// `SIGKILL` every still-tracked child and reap each one.
+    pub fn kill_and_reap(&mut self) {
+        for i in 0..self.len {
+            let pid = self.pids[i];
+            if pid > 0 {
+                let _ = sys(SYS_KILL, [pid as u64, SIGKILL, 0, 0, 0, 0]);
+            }
+        }
+        for i in 0..self.len {
+            let pid = self.pids[i];
+            if pid > 0 {
+                let mut status: i32 = 0;
+                while sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]) == EINTR {}
+            }
+        }
+        self.len = 0;
+    }
+
+    /// Reap all tracked children with `wait4(-1)`. On the first non-zero exit
+    /// or signal status, log with check name and round, `SIGKILL` and reap all
+    /// remaining children, and return that [`Fail`].
+    pub fn wait_all(&mut self) -> R {
+        while self.len > 0 {
+            let mut status: i32 = 0;
+            let ret = sys(SYS_WAIT4, [(-1i64) as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]);
+            if ret == EINTR {
+                continue;
+            }
+            if ret < 0 {
+                say!("FAIL {} (round {}): wait4(-1) failed (got {ret})", self.check, self.round);
+                self.kill_and_reap();
+                return Err(Fail { what: "wait4(-1)", got: ret });
+            }
+            if !self.remove(ret) {
+                continue;
+            }
+            if status != 0 {
+                say!("FAIL {} (round {}): child pid={ret} exited status={status}", self.check, self.round);
+                self.kill_and_reap();
+                return Err(Fail { what: "child exit status", got: i64::from(status) });
+            }
+        }
+        Ok(())
+    }
+
+    /// Finish a check whose parent body produced `parent_res`. On `Err`, log
+    /// with check name and round, `SIGKILL` and reap all remaining children
+    /// (preferring an already-failed child's status if one exited first? No,
+    /// always returns the first `Fail` — parent's error if parent failed first),
+    /// and return `Err`. On `Ok`, wait for all children via [`Self::wait_all`].
+    pub fn finish(&mut self, parent_res: R) -> R {
+        match parent_res {
+            Ok(()) => self.wait_all(),
+            Err(e) => {
+                // Reap any child that already exited before killing the rest.
+                loop {
+                    let mut status: i32 = 0;
+                    let ret = sys(SYS_WAIT4, [(-1i64) as u64, &mut status as *mut i32 as u64, WNOHANG, 0, 0, 0]);
+                    if ret <= 0 {
+                        break;
+                    }
+                    let _ = self.remove(ret);
+                }
+                say!("FAIL {} (round {}): {} (got {})", self.check, self.round, e.what, e.got);
+                self.kill_and_reap();
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Wait for `expected` participants to arrive at `arrived`, yielding until all
+/// arrive or `abort` becomes non-zero.
+pub fn barrier(arrived: &core::sync::atomic::AtomicU32, expected: u32, abort: &core::sync::atomic::AtomicU32) -> R {
+    use core::sync::atomic::Ordering::SeqCst;
+    arrived.fetch_add(1, SeqCst);
+    while arrived.load(SeqCst) < expected && abort.load(SeqCst) == 0 {
+        let _ = sys(SYS_SCHED_YIELD, [0; 6]);
+    }
+    ensure("peer worker aborted at barrier", abort.load(SeqCst) == 0, 1)
+}
+
+/// Parse an unsigned decimal integer from ASCII bytes.
+pub fn parse_u64(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
+    }
+    Some(val)
+}
 
 core::arch::global_asm!(".global m9_sigreturn", "m9_sigreturn:", "mov eax, 15", "syscall", "ud2");
 
@@ -586,35 +853,49 @@ pub const SYS_SCHED_SETAFFINITY: u64 = 203;
 pub const SYS_SCHED_GETAFFINITY: u64 = 204;
 pub const SYS_GETCPU: u64 = 309;
 
-/// Online CPU affinity mask and count from `sched_getaffinity(0)`.
-pub fn online_cpus() -> Result<(u64, u32), Fail> {
+/// Non-empty set of up to 64 CPUs (bits 0..64) returned by [`online_cpus`].
+#[derive(Clone, Copy)]
+pub struct CpuSet(u64);
+
+impl CpuSet {
+    /// Number of CPUs in this set (always >= 1).
+    pub fn count(self) -> u32 {
+        self.0.count_ones()
+    }
+
+    /// Pick the `idx`-th set CPU bit, wrapping modulo `self.count()`.
+    pub fn nth(self, idx: u32) -> u32 {
+        let target = idx % self.count();
+        let mut seen = 0u32;
+        for cpu in 0..64u32 {
+            if (self.0 & (1u64 << cpu)) != 0 {
+                if seen == target {
+                    return cpu;
+                }
+                seen += 1;
+            }
+        }
+        unreachable!("CpuSet is constructed non-empty")
+    }
+}
+
+/// Caller's CPU affinity mask from `sched_getaffinity(0)` (the online CPUs
+/// while unpinned, first 64 only).
+pub fn online_cpus() -> Result<CpuSet, Fail> {
     let mut mask = 0u64;
     let n = ok("sched_getaffinity", sys(SYS_SCHED_GETAFFINITY, [0, 8, &mut mask as *mut u64 as u64, 0, 0, 0]))?;
     ensure("sched_getaffinity returned bytes", n >= 8, n)?;
-    let count = mask.count_ones();
-    ensure("at least one online CPU", count >= 1, i64::from(count))?;
-    Ok((mask, count))
-}
-
-/// Pick the `idx`-th set CPU bit in `mask` (wrapping around `mask.count_ones()`).
-pub fn nth_cpu(mask: u64, idx: u32) -> u32 {
-    let target = idx % mask.count_ones().max(1);
-    let mut seen = 0u32;
-    for cpu in 0..64u32 {
-        if (mask & (1u64 << cpu)) != 0 {
-            if seen == target {
-                return cpu;
-            }
-            seen += 1;
-        }
-    }
-    0
+    ensure("at least one online CPU", mask != 0, 0)?;
+    Ok(CpuSet(mask))
 }
 
 /// Pin the current thread to `cpu` and yield until `getcpu` confirms placement.
+/// Prints `pin: cpu=<cpu>` before the confirmation loop so a stuck migration
+/// names the CPU without asserting a timing or yield ceiling.
 pub fn pin_and_confirm(cpu: u32) -> R {
     let mask = 1u64 << cpu;
     eq("sched_setaffinity", sys(SYS_SCHED_SETAFFINITY, [0, 8, &mask as *const u64 as u64, 0, 0, 0]), 0)?;
+    say!("pin: cpu={cpu}");
     loop {
         eq("sched_yield", sys(SYS_SCHED_YIELD, [0; 6]), 0)?;
         let mut here = u32::MAX;

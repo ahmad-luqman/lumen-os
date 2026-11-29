@@ -13,7 +13,7 @@ import re
 
 from lumen_harness.crash import BEGIN, END, backtrace, page_walk
 from lumen_harness.qemu import EXIT_CRASH
-from lumen_harness.shell import heap_line
+from lumen_harness.shell import heap_line, settle_screen_shells
 
 BOOT_TIMEOUT = 60
 MIB = 1024 * 1024
@@ -86,11 +86,6 @@ def test_nx_data_crashes_cleanly(crash_report):
 # the serial one: "shells on serial and the screen", or "shell on serial
 # (none on the screen: <why>)".
 SHELLS_STARTED = r"INFO  shell: shells? on serial[^\n]*\n"
-# The screen shells' threads (`SCREEN_THREADS` in kernel/src/shell/mod.rs).
-SCREEN_SHELLS = ("shell-vt1", "shell-vt2", "shell-vt3", "shell-vt4")
-# `top`'s row for a screen shell (`render` in kernel/src/shell/sysinfo.rs:
-# name, id, CPU, state).
-SCREEN_SHELL_ROW = re.compile(r"^  (?P<name>shell-vt\d) +\d+ +\d+ +(?P<state>\w+) ", re.MULTILINE)
 
 HEAP_NUMBERS = ("mapped", "base", "used", "live", "free", "blocks", "largest")
 
@@ -130,20 +125,8 @@ def boot_settled(boot):
     started = m.expect(SHELLS_STARTED, BOOT_TIMEOUT).group(0)
     assert "shells on serial and the screen" in started, f"no shell on the screen: {started}"
     m.expect(r"lumen> ", BOOT_TIMEOUT)
-    seen = []
-    for _ in range(10):
-        start = len(m.output)
-        m.send_line("top 1")
-        done = m.expect(r"top: done after 1 frames\n", 10)
-        states = {
-            row["name"]: row["state"]
-            for row in SCREEN_SHELL_ROW.finditer(m.output, start, done.start())
-        }
-        m.expect(r"lumen> ")
-        seen.append(states)
-        if all(states.get(name) == "blocked" for name in SCREEN_SHELLS):
-            return m
-    raise AssertionError(f"the screen shells weren't all blocked for a key in 10 `top 1`s: {seen}")
+    settle_screen_shells(m, timeout=10)
+    return m
 
 
 def crash_after_heap_summary(boot, kind: str) -> tuple[dict[str, int], str]:

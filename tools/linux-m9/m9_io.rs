@@ -3,7 +3,7 @@
 //!
 //! B5 (#476) supplies `epoll`, `epoll-pwait-blocked` and `send-sig`;
 //! B6 (#477) supplies `evfd`, including signal interruption and POLLOUT wakes;
-//! C8 (#485) adds `mixed_socket_eventfd_and_timerfd` to `epoll` and `epoll-stress`.
+//! C8 (#485) adds the mixed check to `epoll`, and the `epoll-stress` mode.
 
 #![no_std]
 #![no_main]
@@ -19,7 +19,7 @@ use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
 
 use common::*;
 
-const USAGE: &str = "usage: m9_io <evfd|epoll|epoll-pwait-blocked|epoll-stress|send-sig>";
+const USAGE: &str = "usage: m9_io <evfd|epoll|epoll-pwait-blocked|epoll-stress [round]|send-sig>";
 
 const SYS_RT_SIGACTION: u64 = 13;
 const SYS_RT_SIGPROCMASK: u64 = 14;
@@ -29,7 +29,6 @@ const SYS_DUP: u64 = 32;
 const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
 const SYS_FORK: u64 = 57;
-const SYS_WAIT4: u64 = 61;
 const SYS_KILL: u64 = 62;
 const SYS_FCNTL: u64 = 72;
 const SYS_RT_SIGPENDING: u64 = 127;
@@ -127,32 +126,9 @@ struct PollFd {
 
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct Timespec {
-    tv_sec: i64,
-    tv_nsec: i64,
-}
-
-impl Timespec {
-    const fn from_ns(ns: u64) -> Self {
-        Self { tv_sec: (ns / NS_PER_SEC) as i64, tv_nsec: (ns % NS_PER_SEC) as i64 }
-    }
-
-    fn ns(self) -> u64 {
-        (self.tv_sec as u64).saturating_mul(NS_PER_SEC).saturating_add(self.tv_nsec as u64)
-    }
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Default)]
 struct Itimerspec {
     it_interval: Timespec,
     it_value: Timespec,
-}
-
-fn clock_ns(clock: u64) -> Result<u64, Fail> {
-    let mut ts = Timespec::default();
-    eq("clock_gettime", sys(SYS_CLOCK_GETTIME, [clock, &mut ts as *mut Timespec as u64, 0, 0, 0, 0]), 0)?;
-    Ok(ts.ns())
 }
 
 fn sleep_ms(ms: u64) -> R {
@@ -191,12 +167,6 @@ fn check_proc_fd_link(fd: i32, want: &[u8]) -> R {
         sys(SYS_READLINKAT, [AT_FDCWD, p.buf.as_ptr() as u64, target.as_mut_ptr() as u64, target.len() as u64, 0, 0]),
     )? as usize;
     ensure("proc fd target", &target[..n] == want, n as i64)
-}
-
-fn wait_child(pid: i64) -> R {
-    let mut status: i32 = -1;
-    eq("wait4", sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), pid)?;
-    eq("child exit status", i64::from(status), 0)
 }
 
 fn set_usr1_action(handler: u64, flags: u64) -> R {
@@ -1054,18 +1024,9 @@ fn run_pwait_blocked() -> R {
     close(ep)
 }
 
-fn recv_exact_sock(sock: &Socket, mut buf: &mut [u8]) -> R {
-    while !buf.is_empty() {
-        let n = ok("mixed sock recv", sock.recvfrom(buf, 0))? as usize;
-        ensure("mixed sock recv before EOF", n > 0, 0)?;
-        buf = &mut buf[n..];
-    }
-    Ok(())
-}
-
 /// C8 (#485): a TCP loopback socket, an eventfd and a timerfd in one epoll set.
 fn check_mixed_socket_eventfd_and_timerfd() -> R {
-    let ep = ep_create1(EPOLL_CLOEXEC)?;
+    let ep = OwnedFd::from_raw(ep_create1(EPOLL_CLOEXEC)?);
 
     // TCP loopback pair.
     let listener = Socket::open(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)?;
@@ -1078,10 +1039,12 @@ fn check_mixed_socket_eventfd_and_timerfd() -> R {
     let (server, _) = listener.accept4(SOCK_CLOEXEC)?;
 
     // eventfd and timerfd.
-    let efd = ok("mixed eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))? as i32;
-    let tfd =
-        ok("mixed timerfd_create", sys(SYS_TIMERFD_CREATE, [CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC, 0, 0, 0, 0]))?
-            as i32;
+    let efd =
+        OwnedFd::from_raw(ok("mixed eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))? as i32);
+    let tfd = OwnedFd::from_raw(ok(
+        "mixed timerfd_create",
+        sys(SYS_TIMERFD_CREATE, [CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC, 0, 0, 0, 0]),
+    )? as i32);
 
     const TAG_SOCK: u64 = 0x10;
     const TAG_EFD: u64 = 0x20;
@@ -1089,62 +1052,74 @@ fn check_mixed_socket_eventfd_and_timerfd() -> R {
 
     eq(
         "add sock to mixed epoll",
-        ep_ctl(ep, EPOLL_CTL_ADD, server.fd(), Some(&EpollEvent { events: EPOLLIN | EPOLLRDHUP, data: TAG_SOCK })),
+        ep_ctl(ep.fd(), EPOLL_CTL_ADD, server.fd(), Some(&EpollEvent { events: EPOLLIN | EPOLLRDHUP, data: TAG_SOCK })),
         0,
     )?;
     eq(
         "add efd to mixed epoll",
-        ep_ctl(ep, EPOLL_CTL_ADD, efd, Some(&EpollEvent { events: EPOLLIN, data: TAG_EFD })),
+        ep_ctl(ep.fd(), EPOLL_CTL_ADD, efd.fd(), Some(&EpollEvent { events: EPOLLIN, data: TAG_EFD })),
         0,
     )?;
     eq(
         "add tfd to mixed epoll",
-        ep_ctl(ep, EPOLL_CTL_ADD, tfd, Some(&EpollEvent { events: EPOLLIN, data: TAG_TFD })),
+        ep_ctl(ep.fd(), EPOLL_CTL_ADD, tfd.fd(), Some(&EpollEvent { events: EPOLLIN, data: TAG_TFD })),
         0,
     )?;
 
     let mut out = [EpollEvent::default(); 4];
-    eq("mixed epoll initially empty", ep_wait(ep, &mut out, 0), 0)?;
+    eq("mixed epoll initially empty", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
     // 1. Blocked `epoll_wait(-1)` woken by the TCP socket once ps confirms blocked.
+    // `Children` SIGKILLs the sender child on any early `?` so it can never
+    // remain alive reading the next shell command from stdin.
     let me = ok("getpid", sys(SYS_GETPID, [0; 6]))?;
+    let mut children = Children::new("mixed_socket_eventfd_and_timerfd", 0);
     let child = ok("fork mixed socket sender", sys(SYS_FORK, [0; 6]))?;
     if child == 0 {
-        if read_n(0, &mut [0u8; 2]).is_err() || client.sendto(b"mixed-tcp", 0, None) != 9 {
-            exit_group(21);
-        }
-        exit_group(0);
+        children.disarm();
+        child_exit(
+            "mixed_socket_sender",
+            (|| -> R {
+                read_n(0, &mut [0u8; 2])?;
+                send_all(&client, b"mixed-tcp")
+            })(),
+        );
     }
+    children.push(child);
     say!("epoll-wake: pid={me} mixed-ready");
-    eq("mixed blocked epoll_wait wakes on tcp", ep_wait(ep, &mut out, -1), 1)?;
+    eq("mixed blocked epoll_wait wakes on tcp", ep_wait(ep.fd(), &mut out, -1), 1)?;
     eq("mixed tcp data tag", { out[0].data } as i64, TAG_SOCK as i64)?;
     ensure("mixed tcp EPOLLIN", ({ out[0].events } & EPOLLIN) != 0, { out[0].events } as i64)?;
     let mut sbuf = [0u8; 9];
-    recv_exact_sock(&server, &mut sbuf)?;
+    recv_exact(&server, &mut sbuf)?;
     ensure("mixed tcp payload", &sbuf == b"mixed-tcp", 0)?;
-    wait_child(child)?;
-    eq("mixed epoll quiet after tcp drain", ep_wait(ep, &mut out, 0), 0)?;
+    children.wait_all()?;
+    eq("mixed epoll quiet after tcp drain", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
     // 2. Blocked `epoll_wait(-1)` woken by timerfd (busy-host floor >= 25 ms).
     let t0 = clock_ns(CLOCK_MONOTONIC)?;
     let shot = Itimerspec { it_interval: Timespec::default(), it_value: Timespec::from_ns(25 * NS_PER_MS) };
-    eq("mixed arm tfd", sys(SYS_TIMERFD_SETTIME, [tfd as u64, 0, &shot as *const Itimerspec as u64, 0, 0, 0]), 0)?;
-    eq("mixed epoll_wait wakes on tfd", ep_wait(ep, &mut out, -1), 1)?;
+    eq("mixed arm tfd", sys(SYS_TIMERFD_SETTIME, [tfd.fd() as u64, 0, &shot as *const Itimerspec as u64, 0, 0, 0]), 0)?;
+    eq("mixed epoll_wait wakes on tfd", ep_wait(ep.fd(), &mut out, -1), 1)?;
     let elapsed = clock_ns(CLOCK_MONOTONIC)?.saturating_sub(t0);
     eq("mixed tfd data tag", { out[0].data } as i64, TAG_TFD as i64)?;
     ensure("mixed tfd EPOLLIN", ({ out[0].events } & EPOLLIN) != 0, { out[0].events } as i64)?;
     ensure("mixed tfd floor >= 25ms", elapsed >= 25 * NS_PER_MS, elapsed as i64)?;
-    eq("mixed tfd expiry count", read_u64("read mixed tfd", tfd)? as i64, 1)?;
-    eq("mixed epoll quiet after tfd drain", ep_wait(ep, &mut out, 0), 0)?;
+    eq("mixed tfd expiry count", read_u64("read mixed tfd", tfd.fd())? as i64, 1)?;
+    eq("mixed epoll quiet after tfd drain", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
     // 3. All three sources firing together in the same epoll set.
-    eq("mixed send all3", client.sendto(b"all3", 0, None), 4)?;
-    write_u64("mixed write efd", efd, 7)?;
+    send_all(&client, b"all3")?;
+    write_u64("mixed write efd", efd.fd(), 7)?;
     let shot2 = Itimerspec { it_interval: Timespec::default(), it_value: Timespec::from_ns(20 * NS_PER_MS) };
-    eq("mixed arm tfd 2", sys(SYS_TIMERFD_SETTIME, [tfd as u64, 0, &shot2 as *const Itimerspec as u64, 0, 0, 0]), 0)?;
+    eq(
+        "mixed arm tfd 2",
+        sys(SYS_TIMERFD_SETTIME, [tfd.fd() as u64, 0, &shot2 as *const Itimerspec as u64, 0, 0, 0]),
+        0,
+    )?;
     let mut seen_bits = 0u8;
     while seen_bits != 0b111 {
-        let n = ok("mixed epoll_wait all3", ep_wait(ep, &mut out, -1))? as usize;
+        let n = ok("mixed epoll_wait all3", ep_wait(ep.fd(), &mut out, -1))? as usize;
         ensure("mixed all3 positive count", n >= 1 && n <= out.len(), n as i64)?;
         for ev in &out[..n] {
             let tag = { ev.data };
@@ -1154,55 +1129,76 @@ fn check_mixed_socket_eventfd_and_timerfd() -> R {
                 TAG_SOCK => {
                     ensure("sock reported once", (seen_bits & 1) == 0, i64::from(seen_bits))?;
                     let mut b4 = [0u8; 4];
-                    recv_exact_sock(&server, &mut b4)?;
+                    recv_exact(&server, &mut b4)?;
                     ensure("mixed all3 sock payload", &b4 == b"all3", 0)?;
                     seen_bits |= 1;
                 }
                 TAG_EFD => {
                     ensure("efd reported once", (seen_bits & 2) == 0, i64::from(seen_bits))?;
-                    eq("mixed all3 efd value", read_u64("read all3 efd", efd)? as i64, 7)?;
+                    eq("mixed all3 efd value", read_u64("read all3 efd", efd.fd())? as i64, 7)?;
                     seen_bits |= 2;
                 }
                 TAG_TFD => {
                     ensure("tfd reported once", (seen_bits & 4) == 0, i64::from(seen_bits))?;
-                    eq("mixed all3 tfd value", read_u64("read all3 tfd", tfd)? as i64, 1)?;
+                    eq("mixed all3 tfd value", read_u64("read all3 tfd", tfd.fd())? as i64, 1)?;
                     seen_bits |= 4;
                 }
                 other => return Err(Fail { what: "unexpected mixed tag", got: other as i64 }),
             }
         }
     }
-    eq("mixed epoll quiet after all3 drain", ep_wait(ep, &mut out, 0), 0)?;
+    eq("mixed epoll quiet after all3 drain", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
     // 4. ET on eventfd and TCP peer SHUT_WR (EPOLLRDHUP) in the same set.
     eq(
         "mixed mod efd ET",
-        ep_ctl(ep, EPOLL_CTL_MOD, efd, Some(&EpollEvent { events: EPOLLIN | EPOLLET, data: TAG_EFD })),
+        ep_ctl(ep.fd(), EPOLL_CTL_MOD, efd.fd(), Some(&EpollEvent { events: EPOLLIN | EPOLLET, data: TAG_EFD })),
         0,
     )?;
-    write_u64("mixed efd ET write 1", efd, 1)?;
-    eq("mixed efd ET report 1", ep_wait(ep, &mut out, 0), 1)?;
+    write_u64("mixed efd ET write 1", efd.fd(), 1)?;
+    eq("mixed efd ET report 1", ep_wait(ep.fd(), &mut out, 0), 1)?;
     eq("mixed efd ET tag 1", { out[0].data } as i64, TAG_EFD as i64)?;
-    eq("mixed efd ET quiet before new write", ep_wait(ep, &mut out, 0), 0)?;
-    write_u64("mixed efd ET write 2", efd, 1)?;
-    eq("mixed efd ET report 2", ep_wait(ep, &mut out, 0), 1)?;
-    eq("mixed efd ET drained sum", read_u64("read efd ET", efd)? as i64, 2)?;
-    eq("mixed epoll quiet after efd ET", ep_wait(ep, &mut out, 0), 0)?;
+    eq("mixed efd ET quiet before new write", ep_wait(ep.fd(), &mut out, 0), 0)?;
+    write_u64("mixed efd ET write 2", efd.fd(), 1)?;
+    eq("mixed efd ET report 2", ep_wait(ep.fd(), &mut out, 0), 1)?;
+    eq("mixed efd ET drained sum", read_u64("read efd ET", efd.fd())? as i64, 2)?;
+    eq("mixed epoll quiet after efd ET", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
     client.shutdown(SHUT_WR)?;
-    eq("mixed epoll_wait tcp FIN", ep_wait(ep, &mut out, -1), 1)?;
+    eq("mixed epoll_wait tcp FIN", ep_wait(ep.fd(), &mut out, -1), 1)?;
     eq("mixed tcp FIN tag", { out[0].data } as i64, TAG_SOCK as i64)?;
     ensure("mixed tcp FIN EPOLLRDHUP", ({ out[0].events } & EPOLLRDHUP) != 0, { out[0].events } as i64)?;
     eq("mixed tcp peer EOF", server.recvfrom(&mut sbuf, 0), 0)?;
 
-    // 5. Closing all targets removes their interests via the last-close hook.
+    // 5. Make all three targets unread/ready before closing them while still
+    // registered so `ep_wait(0) == 0` proves the last-close hook removed them.
+    eq(
+        "mixed mod efd LT for teardown",
+        ep_ctl(ep.fd(), EPOLL_CTL_MOD, efd.fd(), Some(&EpollEvent { events: EPOLLIN, data: TAG_EFD })),
+        0,
+    )?;
+    write_u64("mixed teardown efd unread", efd.fd(), 1)?;
+    let shot3 = Itimerspec { it_interval: Timespec::default(), it_value: Timespec::from_ns(10 * NS_PER_MS) };
+    eq(
+        "mixed arm tfd for teardown",
+        sys(SYS_TIMERFD_SETTIME, [tfd.fd() as u64, 0, &shot3 as *const Itimerspec as u64, 0, 0, 0]),
+        0,
+    )?;
+    let mut tfd_pfd = PollFd { fd: tfd.fd(), events: POLLIN, revents: 0 };
+    eq(
+        "mixed wait tfd fired without draining",
+        sys(SYS_POLL, [&mut tfd_pfd as *mut PollFd as u64, 1, POLL_INF, 0, 0, 0]),
+        1,
+    )?;
+    eq("mixed all 3 unread ready before close", ep_wait(ep.fd(), &mut out, 0), 3)?;
+
     drop(server);
     drop(client);
     drop(listener);
-    close(efd)?;
-    close(tfd)?;
-    eq("mixed epoll empty after target close", ep_wait(ep, &mut out, 0), 0)?;
-    close(ep)
+    efd.close()?;
+    tfd.close()?;
+    eq("mixed epoll empty after target close", ep_wait(ep.fd(), &mut out, 0), 0)?;
+    ep.close()
 }
 
 const PROT_READ_WRITE: u64 = 1 | 2;
@@ -1223,62 +1219,59 @@ struct EpollStressShared {
 fn epoll_stress_worker(
     proc_idx: usize,
     cpu: u32,
-    my_ring_efd: i32,
-    next_ring_efd: i32,
+    my_ring_efd: OwnedFd,
+    next_ring_efd: OwnedFd,
     shared: &EpollStressShared,
 ) -> R {
     pin_and_confirm(cpu)?;
-    let ep = ep_create1(EPOLL_CLOEXEC)?;
+    let ep = OwnedFd::from_raw(ep_create1(EPOLL_CLOEXEC)?);
 
-    let mut pipe_r = [-1i32; STRESS_PIPES];
-    let mut pipe_w = [-1i32; STRESS_PIPES];
+    let mut pipe_r: [Option<OwnedFd>; STRESS_PIPES] = Default::default();
+    let mut pipe_w: [Option<OwnedFd>; STRESS_PIPES] = Default::default();
     for i in 0..STRESS_PIPES {
         let mut fds = [0i32; 2];
         eq("stress pipe2", sys(SYS_PIPE2, [fds.as_mut_ptr() as u64, O_NONBLOCK | O_CLOEXEC, 0, 0, 0, 0]), 0)?;
-        pipe_r[i] = fds[0];
-        pipe_w[i] = fds[1];
+        pipe_r[i] = Some(OwnedFd::from_raw(fds[0]));
+        pipe_w[i] = Some(OwnedFd::from_raw(fds[1]));
         let events = if i % 2 == 0 { EPOLLIN } else { EPOLLIN | EPOLLET };
-        eq("stress add pipe", ep_ctl(ep, EPOLL_CTL_ADD, pipe_r[i], Some(&EpollEvent { events, data: i as u64 })), 0)?;
+        eq("stress add pipe", ep_ctl(ep.fd(), EPOLL_CTL_ADD, fds[0], Some(&EpollEvent { events, data: i as u64 })), 0)?;
     }
 
-    let mut efds = [-1i32; STRESS_EFDS];
-    efds[0] = my_ring_efd;
+    let mut efds: [Option<OwnedFd>; STRESS_EFDS] = [const { None }; STRESS_EFDS];
+    let my_ring_fd = my_ring_efd.fd();
+    efds[0] = Some(my_ring_efd);
     eq(
         "stress add ring efd",
-        ep_ctl(ep, EPOLL_CTL_ADD, my_ring_efd, Some(&EpollEvent { events: EPOLLIN, data: STRESS_PIPES as u64 })),
+        ep_ctl(ep.fd(), EPOLL_CTL_ADD, my_ring_fd, Some(&EpollEvent { events: EPOLLIN, data: STRESS_PIPES as u64 })),
         0,
     )?;
     for (j, slot) in efds.iter_mut().enumerate().skip(1) {
         let fd = ok("stress eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))? as i32;
-        *slot = fd;
+        *slot = Some(OwnedFd::from_raw(fd));
         let idx = STRESS_PIPES + j;
         let events = if idx % 2 == 0 { EPOLLIN } else { EPOLLIN | EPOLLET };
-        eq("stress add efd", ep_ctl(ep, EPOLL_CTL_ADD, fd, Some(&EpollEvent { events, data: idx as u64 })), 0)?;
+        eq("stress add efd", ep_ctl(ep.fd(), EPOLL_CTL_ADD, fd, Some(&EpollEvent { events, data: idx as u64 })), 0)?;
     }
 
     let mut out = [EpollEvent::default(); 64];
-    eq("stress initial empty", ep_wait(ep, &mut out, 0), 0)?;
+    eq("stress initial empty", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
     // Hold all 4 x 1000 descriptors simultaneously across all CPUs before firing waves.
-    shared.ready.fetch_add(1, Ordering::SeqCst);
-    while shared.ready.load(Ordering::SeqCst) < STRESS_PROCS as u32 && shared.abort.load(Ordering::SeqCst) == 0 {
-        let _ = sys(SYS_SCHED_YIELD, [0; 6]);
-    }
-    ensure("no peer worker aborted", shared.abort.load(Ordering::SeqCst) == 0, 1)?;
+    barrier(&shared.ready, STRESS_PROCS as u32, &shared.abort)?;
 
     // Wave 1: trigger all 1000 descriptors and collect every event across batches of 64.
-    for (i, &wfd) in pipe_w.iter().enumerate() {
+    for (i, wfd) in pipe_w.iter().enumerate() {
         let b = [((proc_idx << 4) ^ i) as u8];
-        write_all(wfd, &b)?;
+        write_all(wfd.as_ref().unwrap().fd(), &b)?;
     }
-    for (j, &efd) in efds.iter().enumerate() {
-        write_u64("stress wave1 write efd", efd, (1 + (j & 7)) as u64)?;
+    for (j, efd) in efds.iter().enumerate() {
+        write_u64("stress wave1 write efd", efd.as_ref().unwrap().fd(), (1 + (j & 7)) as u64)?;
     }
 
     let mut seen = [false; STRESS_FDS];
     let mut got = 0usize;
     while got < STRESS_FDS {
-        let n = ok("stress wave1 epoll_wait", ep_wait(ep, &mut out, -1))? as usize;
+        let n = ok("stress wave1 epoll_wait", ep_wait(ep.fd(), &mut out, -1))? as usize;
         ensure("stress wave1 batch bounds", n >= 1 && n <= out.len(), n as i64)?;
         for ev in &out[..n] {
             let idx = { ev.data } as usize;
@@ -1289,28 +1282,32 @@ fn epoll_stress_worker(
             seen[idx] = true;
             if idx < STRESS_PIPES {
                 let mut b = [0u8; 1];
-                read_n(pipe_r[idx], &mut b)?;
+                read_n(pipe_r[idx].as_ref().unwrap().fd(), &mut b)?;
                 eq("stress wave1 pipe byte", i64::from(b[0]), i64::from(((proc_idx << 4) ^ idx) as u8))?;
             } else {
                 let j = idx - STRESS_PIPES;
-                let v = read_u64("stress wave1 read efd", efds[j])?;
+                let v = read_u64("stress wave1 read efd", efds[j].as_ref().unwrap().fd())?;
                 eq("stress wave1 efd val", v as i64, (1 + (j & 7)) as i64)?;
             }
             got += 1;
         }
     }
-    eq("stress wave1 drained", ep_wait(ep, &mut out, 0), 0)?;
+    eq("stress wave1 drained", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
     // Wave 2: MOD every 4th descriptor (250 total: alternating ET and ONESHOT), fire and collect.
     let mut wave2_count = 0usize;
     for idx in (0..STRESS_FDS).step_by(4) {
-        let fd = if idx < STRESS_PIPES { pipe_r[idx] } else { efds[idx - STRESS_PIPES] };
-        let events = if (idx / 4) % 2 == 0 { EPOLLIN | EPOLLET } else { EPOLLIN | EPOLLONESHOT };
-        eq("stress wave2 mod", ep_ctl(ep, EPOLL_CTL_MOD, fd, Some(&EpollEvent { events, data: idx as u64 })), 0)?;
-        if idx < STRESS_PIPES {
-            write_all(pipe_w[idx], &[0xA5])?;
+        let fd = if idx < STRESS_PIPES {
+            pipe_r[idx].as_ref().unwrap().fd()
         } else {
-            write_u64("stress wave2 write efd", efds[idx - STRESS_PIPES], 3)?;
+            efds[idx - STRESS_PIPES].as_ref().unwrap().fd()
+        };
+        let events = if (idx / 4) % 2 == 0 { EPOLLIN | EPOLLET } else { EPOLLIN | EPOLLONESHOT };
+        eq("stress wave2 mod", ep_ctl(ep.fd(), EPOLL_CTL_MOD, fd, Some(&EpollEvent { events, data: idx as u64 })), 0)?;
+        if idx < STRESS_PIPES {
+            write_all(pipe_w[idx].as_ref().unwrap().fd(), &[0xA5])?;
+        } else {
+            write_u64("stress wave2 write efd", efds[idx - STRESS_PIPES].as_ref().unwrap().fd(), 3)?;
         }
         wave2_count += 1;
     }
@@ -1318,7 +1315,7 @@ fn epoll_stress_worker(
     seen.fill(false);
     let mut got2 = 0usize;
     while got2 < wave2_count {
-        let n = ok("stress wave2 epoll_wait", ep_wait(ep, &mut out[..32], -1))? as usize;
+        let n = ok("stress wave2 epoll_wait", ep_wait(ep.fd(), &mut out[..32], -1))? as usize;
         ensure("stress wave2 batch bounds", n >= 1 && n <= 32, n as i64)?;
         for ev in &out[..n] {
             let idx = { ev.data } as usize;
@@ -1327,149 +1324,159 @@ fn epoll_stress_worker(
             seen[idx] = true;
             if idx < STRESS_PIPES {
                 let mut b = [0u8; 1];
-                read_n(pipe_r[idx], &mut b)?;
+                read_n(pipe_r[idx].as_ref().unwrap().fd(), &mut b)?;
                 eq("stress wave2 pipe byte", i64::from(b[0]), 0xA5)?;
             } else {
-                let v = read_u64("stress wave2 read efd", efds[idx - STRESS_PIPES])?;
+                let v = read_u64("stress wave2 read efd", efds[idx - STRESS_PIPES].as_ref().unwrap().fd())?;
                 eq("stress wave2 efd val", v as i64, 3)?;
             }
             got2 += 1;
         }
     }
-    eq("stress wave2 drained", ep_wait(ep, &mut out, 0), 0)?;
+    eq("stress wave2 drained", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
     // Confirm a ONESHOT interest (idx = 4, pipe_r[4]) stays disarmed until MOD.
-    write_all(pipe_w[4], &[0x5A])?;
-    eq("stress oneshot stays disarmed", ep_wait(ep, &mut out, 0), 0)?;
+    write_all(pipe_w[4].as_ref().unwrap().fd(), &[0x5A])?;
+    eq("stress oneshot stays disarmed", ep_wait(ep.fd(), &mut out, 0), 0)?;
     eq(
         "stress oneshot rearm",
-        ep_ctl(ep, EPOLL_CTL_MOD, pipe_r[4], Some(&EpollEvent { events: EPOLLIN, data: 4 })),
+        ep_ctl(
+            ep.fd(),
+            EPOLL_CTL_MOD,
+            pipe_r[4].as_ref().unwrap().fd(),
+            Some(&EpollEvent { events: EPOLLIN, data: 4 }),
+        ),
         0,
     )?;
-    eq("stress oneshot rearmed report", ep_wait(ep, &mut out, 0), 1)?;
+    eq("stress oneshot rearmed report", ep_wait(ep.fd(), &mut out, 0), 1)?;
     eq("stress oneshot rearmed data", { out[0].data } as i64, 4)?;
     let mut b = [0u8; 1];
-    read_n(pipe_r[4], &mut b)?;
+    read_n(pipe_r[4].as_ref().unwrap().fd(), &mut b)?;
     eq("stress oneshot byte", i64::from(b[0]), 0x5A)?;
-    eq("stress oneshot drained", ep_wait(ep, &mut out, 0), 0)?;
+    eq("stress oneshot drained", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
     // Wave 2b: cross-CPU blocked `epoll_wait(-1)` token ring across all 4
     // processes while all 1000 descriptors remain registered in each epoll set.
     eq(
         "stress reset ring efd LT",
-        ep_ctl(ep, EPOLL_CTL_MOD, my_ring_efd, Some(&EpollEvent { events: EPOLLIN, data: STRESS_PIPES as u64 })),
+        ep_ctl(ep.fd(), EPOLL_CTL_MOD, my_ring_fd, Some(&EpollEvent { events: EPOLLIN, data: STRESS_PIPES as u64 })),
         0,
     )?;
-    shared.ring_ready.fetch_add(1, Ordering::SeqCst);
-    while shared.ring_ready.load(Ordering::SeqCst) < STRESS_PROCS as u32 && shared.abort.load(Ordering::SeqCst) == 0 {
-        let _ = sys(SYS_SCHED_YIELD, [0; 6]);
-    }
-    ensure("no peer aborted before ring", shared.abort.load(Ordering::SeqCst) == 0, 1)?;
-    for lap in 0..STRESS_RING_LAPS {
+    barrier(&shared.ring_ready, STRESS_PROCS as u32, &shared.abort)?;
+    for _ in 0..STRESS_RING_LAPS {
         if proc_idx == 0 {
-            write_u64("stress ring kick", next_ring_efd, 1)?;
-            eq("stress ring wait p0", ep_wait(ep, &mut out[..1], -1), 1)?;
+            write_u64("stress ring kick", next_ring_efd.fd(), 1)?;
+            eq("stress ring wait p0", ep_wait(ep.fd(), &mut out[..1], -1), 1)?;
             eq("stress ring data p0", { out[0].data } as i64, STRESS_PIPES as i64)?;
-            eq("stress ring val p0", read_u64("stress ring read p0", my_ring_efd)? as i64, 1)?;
+            eq("stress ring val p0", read_u64("stress ring read p0", my_ring_fd)? as i64, 1)?;
         } else {
-            eq("stress ring wait", ep_wait(ep, &mut out[..1], -1), 1)?;
+            eq("stress ring wait", ep_wait(ep.fd(), &mut out[..1], -1), 1)?;
             eq("stress ring data", { out[0].data } as i64, STRESS_PIPES as i64)?;
-            eq("stress ring val", read_u64("stress ring read", my_ring_efd)? as i64, 1)?;
-            write_u64("stress ring forward", next_ring_efd, 1)?;
+            eq("stress ring val", read_u64("stress ring read", my_ring_fd)? as i64, 1)?;
+            write_u64("stress ring forward", next_ring_efd.fd(), 1)?;
         }
-        let _ = lap;
     }
-    eq("stress ring drained", ep_wait(ep, &mut out, 0), 0)?;
+    eq("stress ring drained", ep_wait(ep.fd(), &mut out, 0), 0)?;
 
-    // Wave 3: explicit DEL + close on first half; close-while-registered on second half.
+    // Wave 3: explicit DEL + close on first half; arm and leave unread every
+    // second-half pipe and eventfd before closing while registered so
+    // `ep_wait(0) == 0` proves removal and writing `pipe_w[8]` proves `-EPIPE`
+    // (the interest did not pin the closed read end).
     for i in 0..STRESS_PIPES / 2 {
-        eq("stress del pipe", ep_ctl(ep, EPOLL_CTL_DEL, pipe_r[i], None), 0)?;
-        close(pipe_r[i])?;
+        let rfd = pipe_r[i].take().unwrap();
+        eq("stress del pipe", ep_ctl(ep.fd(), EPOLL_CTL_DEL, rfd.fd(), None), 0)?;
+        rfd.close()?;
     }
-    for &efd in &efds[..STRESS_EFDS / 2] {
-        eq("stress del efd", ep_ctl(ep, EPOLL_CTL_DEL, efd, None), 0)?;
-        close(efd)?;
+    for slot in &mut efds[..STRESS_EFDS / 2] {
+        let efd = slot.take().unwrap();
+        eq("stress del efd", ep_ctl(ep.fd(), EPOLL_CTL_DEL, efd.fd(), None), 0)?;
+        efd.close()?;
     }
-    for &rfd in &pipe_r[STRESS_PIPES / 2..] {
-        close(rfd)?;
+
+    for i in STRESS_PIPES / 2..STRESS_PIPES {
+        let rfd = pipe_r[i].as_ref().unwrap().fd();
+        eq(
+            "stress wave3 arm pipe LT",
+            ep_ctl(ep.fd(), EPOLL_CTL_MOD, rfd, Some(&EpollEvent { events: EPOLLIN, data: i as u64 })),
+            0,
+        )?;
+        write_all(pipe_w[i].as_ref().unwrap().fd(), &[0xCC])?;
     }
-    for &efd in &efds[STRESS_EFDS / 2..] {
-        close(efd)?;
+    for j in STRESS_EFDS / 2..STRESS_EFDS {
+        let efd = efds[j].as_ref().unwrap().fd();
+        eq(
+            "stress wave3 arm efd LT",
+            ep_ctl(ep.fd(), EPOLL_CTL_MOD, efd, Some(&EpollEvent { events: EPOLLIN, data: (STRESS_PIPES + j) as u64 })),
+            0,
+        )?;
+        write_u64("stress wave3 unread efd", efd, 1)?;
     }
-    eq("stress empty after teardown", ep_wait(ep, &mut out, 0), 0)?;
-    for &wfd in &pipe_w {
-        close(wfd)?;
+    eq("stress wave3 unread ready before close", ep_wait(ep.fd(), &mut out, 0), out.len() as i64)?;
+
+    for slot in &mut pipe_r[STRESS_PIPES / 2..] {
+        slot.take().unwrap().close()?;
     }
-    close(next_ring_efd)?;
-    close(ep)
+    for slot in &mut efds[STRESS_EFDS / 2..] {
+        slot.take().unwrap().close()?;
+    }
+    eq("stress empty after teardown", ep_wait(ep.fd(), &mut out, 0), 0)?;
+
+    // Positive control: closing `pipe_r[8]` while registered must drop its read
+    // end so a write to `pipe_w[8]` returns `-EPIPE` (fails if epoll pins it).
+    let ign = [SIG_IGN, 0, 0, 0];
+    eq("ignore SIGPIPE", sys(SYS_RT_SIGACTION, [SIGPIPE, ign.as_ptr() as u64, 0, 8, 0, 0]), 0)?;
+    let byte = 0xCCu8;
+    let wret =
+        sys(SYS_WRITE, [pipe_w[STRESS_PIPES / 2].as_ref().unwrap().fd() as u64, &byte as *const u8 as u64, 1, 0, 0, 0]);
+    restore_default(SIGPIPE)?;
+    eq("write to closed-while-registered pipe EPIPE", wret, EPIPE)?;
+
+    for slot in &mut pipe_w {
+        slot.take().unwrap().close()?;
+    }
+    next_ring_efd.close()?;
+    ep.close()
 }
 
 /// C8 (#485): 4 processes across all CPUs, each with one epoll set over 1000
 /// descriptors (16 pipes + 984 eventfds).
-fn check_epoll_1000_fds_4_procs() -> R {
-    let (cpu_mask, n_cpus) = online_cpus()?;
-    say!("epoll-stress: cpus={n_cpus} procs={STRESS_PROCS} fds={STRESS_FDS}");
+fn check_epoll_1000_fds_4_procs(round: u32) -> R {
+    let cpus = online_cpus()?;
+    say!("epoll-stress: cpus={} procs={STRESS_PROCS} fds={STRESS_FDS}", cpus.count());
 
     let raw = ok("mmap stress shared", sys(SYS_MMAP, [0, 4096, PROT_READ_WRITE, MAP_SHARED_ANON, (-1i64) as u64, 0]))?;
     // SAFETY: `mmap` succeeded and returned a 4096-byte zeroed shared page.
     let shared = unsafe { &*(raw as *const EpollStressShared) };
 
-    let mut ring_efds = [-1i32; STRESS_PROCS];
+    let mut ring_efds: [Option<OwnedFd>; STRESS_PROCS] = Default::default();
     for slot in &mut ring_efds {
-        *slot = ok("ring eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))? as i32;
+        let fd = ok("ring eventfd2", sys(SYS_EVENTFD2, [0, EFD_NONBLOCK | EFD_CLOEXEC, 0, 0, 0, 0]))? as i32;
+        *slot = Some(OwnedFd::from_raw(fd));
     }
 
-    let mut pids = [0i64; STRESS_PROCS];
-    for (p, slot) in pids.iter_mut().enumerate() {
-        let cpu = nth_cpu(cpu_mask, p as u32);
-        let my_efd = ring_efds[p];
-        let next_efd = ring_efds[(p + 1) % STRESS_PROCS];
+    let mut children = Children::new("epoll_1000_fds_4_procs", round);
+    for p in 0..STRESS_PROCS {
+        let cpu = cpus.nth(p as u32);
         let pid = ok("fork epoll stress worker", sys(SYS_FORK, [0; 6]))?;
         if pid == 0 {
-            for (k, &fd) in ring_efds.iter().enumerate() {
-                if k != p && k != (p + 1) % STRESS_PROCS {
-                    let _ = close(fd);
-                }
+            children.disarm();
+            let my_efd = ring_efds[p].take().unwrap();
+            let next_efd = ring_efds[(p + 1) % STRESS_PROCS].take().unwrap();
+            drop(ring_efds);
+            let res = epoll_stress_worker(p, cpu, my_efd, next_efd, shared);
+            if res.is_err() {
+                shared.abort.store(1, Ordering::SeqCst);
             }
-            match epoll_stress_worker(p, cpu, my_efd, next_efd, shared) {
-                Ok(()) => exit_group(0),
-                Err(Fail { what, got }) => {
-                    shared.abort.store(1, Ordering::SeqCst);
-                    say!("FAIL epoll_stress_worker_{p}: {what} (got {got})");
-                    exit_group(1);
-                }
-            }
+            child_exit("epoll_stress_worker", res);
         }
-        *slot = pid;
+        children.push(pid);
     }
-    for &fd in &ring_efds {
-        close(fd)?;
-    }
+    drop(ring_efds);
 
-    let mut first_err: R = Ok(());
-    for pid in pids {
-        if let Err(e) = wait_child(pid)
-            && first_err.is_ok()
-        {
-            first_err = Err(e);
-        }
-    }
-    eq("munmap stress shared", sys(SYS_MUNMAP, [raw as u64, 4096, 0, 0, 0, 0]), 0)?;
-    first_err
-}
-
-fn parse_u64(bytes: &[u8]) -> Option<u64> {
-    if bytes.is_empty() {
-        return None;
-    }
-    let mut val = 0u64;
-    for &b in bytes {
-        if !b.is_ascii_digit() {
-            return None;
-        }
-        val = val.checked_mul(10)?.checked_add(u64::from(b - b'0'))?;
-    }
-    Some(val)
+    let wait_res = children.wait_all();
+    let unmap_res = eq("munmap stress shared", sys(SYS_MUNMAP, [raw as u64, 4096, 0, 0, 0, 0]), 0);
+    wait_res?;
+    unmap_res
 }
 
 #[unsafe(no_mangle)]
@@ -1499,7 +1506,14 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             ("mixed_socket_eventfd_and_timerfd", &check_mixed_socket_eventfd_and_timerfd),
         ]),
         b"epoll-pwait-blocked" => run_checks(&[("epoll_pwait_blocked_signal", &run_pwait_blocked)]),
-        b"epoll-stress" => run_checks(&[("epoll_1000_fds_4_procs", &check_epoll_1000_fds_4_procs)]),
+        b"epoll-stress" if n == 2 => run_checks(&[("epoll_1000_fds_4_procs", &|| check_epoll_1000_fds_4_procs(0))]),
+        b"epoll-stress" if n == 3 => match parse_u64(args[2]) {
+            Some(r) => run_checks(&[("epoll_1000_fds_4_procs", &|| check_epoll_1000_fds_4_procs(r as u32))]),
+            None => {
+                say!("{USAGE}");
+                common::USAGE_EXIT
+            }
+        },
         b"send-sig" if n == 4 => {
             let (Some(pid), Some(sig)) = (parse_u64(args[2]), parse_u64(args[3])) else {
                 say!("usage: m9_io send-sig <pid> <sig>");

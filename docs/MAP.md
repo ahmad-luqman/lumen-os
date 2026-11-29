@@ -1481,7 +1481,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   masks, resets and negative `SO_LINGER` graceful EOF, `AF_UNSPEC`
   disconnect/reconnect on established sockets and listeners, half-close,
   `SIGPIPE`, and remote echo over `eth0`; C8 #485 `stress` for 500 sequential
-  loopback TCP connections, 50 bursts of 8 over IPv4/IPv6 across all CPUs, and
+  loopback TCP connections, 25 bursts of 8 each over IPv4 (backlog 7) and IPv6
+  (backlog 16) across all CPUs, and
   loopback throughput measurement), `m9_unix` (C1
   #478: `c1` and `c1-blocked` checks for stream/datagram/seqpacket over
   `socketpair`, `/tmp`/ext4 paths, abstract/autobind, `unlink` while bound,
