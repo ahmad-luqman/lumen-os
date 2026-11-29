@@ -8,6 +8,11 @@
 # /gvisor/, normalizes timestamps and inodes, builds the ext4 filesystem with
 # the exact #248-pinned mke2fs -O mask, sets signed directory hashes
 # (tools/ext4-signed-hash.sh, #308), and verifies it with e2fsck -fn.
+#
+# Duplication: the e2fsprogs discovery, the mtime normalization, the mke2fs
+# flags, the signed-hash step, the inode normalization and the final e2fsck
+# below match tools/mkrootfs.sh and tools/mkrootfs-dev.sh. Sharing them via
+# tools/ext4-image.sh is a follow-up; a change to one belongs in all three.
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -41,7 +46,12 @@ if [[ -s "$GVISOR_DIR/not-built.txt" ]]; then
     exit 1
 fi
 
-if [[ -f "$GVISOR_DIR/targets.txt" ]] && ! cmp -s "$GVISOR_DIR/targets.txt" "$GVISOR_DIR/tests.txt"; then
+if [[ ! -f "$GVISOR_DIR/targets.txt" ]]; then
+    echo "mkrootfs-gvisor: $GVISOR_DIR/targets.txt missing; run \`make gvisor-tests\` first" >&2
+    exit 1
+fi
+
+if ! cmp -s "$GVISOR_DIR/targets.txt" "$GVISOR_DIR/tests.txt"; then
     echo "mkrootfs-gvisor: refusing incomplete gVisor build (tests.txt does not match targets.txt)" >&2
     exit 1
 fi
@@ -222,8 +232,9 @@ if grep -qvE '^(debugfs [0-9]|$)' "$DBG_DIR/sif.err"; then
     exit 1
 fi
 
-if ! "$E2FSCK" -fn "$TMP_IMG" >/dev/null; then
-    echo "mkrootfs-gvisor: e2fsck -fn failed on the image" >&2
+if ! "$E2FSCK" -fn "$TMP_IMG" > "$DBG_DIR/fsck.out" 2>&1; then
+    cat "$DBG_DIR/fsck.out" >&2
+    echo "mkrootfs-gvisor: e2fsck -fn failed on the image (one cause: an indexed directory, left in unsigned-hash order by ext4-signed-hash.sh's switch, holding a name with a byte of 0x80 or above: #308)" >&2
     exit 1
 fi
 mv -f "$TMP_IMG" "$OUT"

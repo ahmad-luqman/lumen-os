@@ -1513,19 +1513,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   native 552 s, job 14m11s (a cold build 434 s, run 46062869835); limits are
   15/30/45 minutes, >2x headroom each. M9 D4 (#490) wires Lumen execution:
   `tools/mkrootfs-gvisor.sh` (`make rootfs-gvisor`) builds deterministic
-  `build/alpine-gvisor.ext4` (Alpine minirootfs + `/gvisor/<binary>` and
-  `/gvisor/tests.txt`, UUID `4c756d65-6e2d-4d39-8000-000000000001`, label
-  `lumen-gvisor`); `lumen_harness/gvisor.py` adds `GUEST_RUNNER_SCRIPT`,
-  `parse_guest_frame`, `GuestSession`, `GuestRunnerError`, `run_guest_binary`,
-  `select_binaries` (`LUMEN_GVISOR_BINARIES` local-only subset guard, refused
-  under `CI`) and `format_problems`, running each case in its own process group
-  with fresh `TEST_TMPDIR` and per-case watchdog, single retry on TIMEOUT or
-  `flaky` FAIL, incremental `gvisor-report.json` (schema 3, first attempts
-  preserved) and `gvisor-problems.txt`; `tests/conformance/gvisor-xfail.txt`
-  holds reviewed expected failures (`fail`/`skip`/`timeout`/`flaky`);
-  `tests/scenarios/test_conformance.py::test_gvisor_socket_suite` is
-  `@pytest.mark.heavy` (loopback-only, 512 MiB) and mapped in
-  `tests/features/net.toml` (`tier = "heavy"`).
+  `build/alpine-gvisor.ext4` (Alpine minirootfs and the 34 static binaries
+  under `/gvisor/`); `lumen_harness/gvisor_guest.py` holds the serial-framed
+  per-case guest runner (isolated process groups, per-case watchdog, bounded
+  frame output, single retries on timeout or `flaky` failure, kernel-log
+  collection, and a local-only subset selector forbidden under `CI`) while
+  `lumen_harness/gvisor.py` stays stdlib-only for the build scripts;
+  `tests/conformance/gvisor-xfail.txt` holds reviewed expected failures;
+  `tests/scenarios/test_conformance.py::test_gvisor_socket_suite` runs the
+  heavy-tier gate on loopback only with incremental schema-3 reports and is
+  mapped in `tests/features/net.toml` (`tier = "heavy"`).
 - `tools/fetch-zig.sh` (`make deps-zig`, #368): zig 0.15.2 into
   `build/deps/zig`, sha256-pinned per host, ziglang.org then two community
   mirrors, installed under `build/deps/zig.lock`; a C cross-compiler for

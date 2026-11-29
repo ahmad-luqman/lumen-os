@@ -13,7 +13,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-from lumen_harness import REPO_ROOT, gvisor, libctest, rootfs
+from lumen_harness import REPO_ROOT, gvisor, gvisor_guest, libctest, rootfs
 from lumen_harness.gvisor import Outcome
 from lumen_harness.qemu import ExpectTimeout
 
@@ -1332,24 +1332,31 @@ def test_checked_in_xfail_list_is_well_formed_and_matches_native_baseline():
 
 def test_select_binaries_allows_local_subset_and_refuses_subset_in_ci():
     all_bins = ["epoll_test", "eventfd_test", "timerfd_test"]
-    assert gvisor.select_binaries(all_bins, {}) == all_bins
-    assert gvisor.select_binaries(all_bins, {"CI": "true"}) == all_bins
-    assert gvisor.select_binaries(
+    assert gvisor_guest.select_binaries(all_bins, {}) == all_bins
+    assert gvisor_guest.select_binaries(all_bins, {"CI": "true"}) == all_bins
+    assert gvisor_guest.select_binaries(
         all_bins, {"LUMEN_GVISOR_BINARIES": "eventfd_test, timerfd_test"}
     ) == [
         "eventfd_test",
         "timerfd_test",
     ]
     with pytest.raises(ValueError, match="forbidden in CI"):
-        gvisor.select_binaries(all_bins, {"CI": "true", "LUMEN_GVISOR_BINARIES": "eventfd_test"})
+        gvisor_guest.select_binaries(
+            all_bins, {"CI": "true", "LUMEN_GVISOR_BINARIES": "eventfd_test"}
+        )
     for bad in ("unknown_test", "eventfd_test,", "eventfd_test,eventfd_test"):
         with pytest.raises(ValueError, match="LUMEN_GVISOR_BINARIES"):
-            gvisor.select_binaries(all_bins, {"LUMEN_GVISOR_BINARIES": bad})
+            gvisor_guest.select_binaries(all_bins, {"LUMEN_GVISOR_BINARIES": bad})
 
 
 def test_parse_guest_frame_strips_kernel_logs_and_rejects_bad_framing():
+    cmd = "CASE tok-1 eventfd_test 300 E.A"
+    # WARN logged while the case ran lands BEFORE GVISOR_BEGIN; INFO logged
+    # while emitting output lands AFTER. Both must be captured, leaving only
+    # the echoed command before BEGIN and clean gtest output after BEGIN.
     chunk = (
-        "CASE tok-1 eventfd_test 300 E.A\n"
+        f"{cmd}\n"
+        "[    1.100000] WARN  net: unexpected socket warning during case\n"
         "\nGVISOR_BEGIN tok-1\n"
         "[==========] Running 1 test from 1 test suite.\n"
         "[    1.234567] INFO  net: loopback ready\n"
@@ -1357,13 +1364,22 @@ def test_parse_guest_frame_strips_kernel_logs_and_rejects_bad_framing():
         "[       OK ] E.A (0 ms)\n"
         "[==========] 1 test from 1 test suite ran. (0 ms total)\n"
     )
-    text, logs = gvisor.parse_guest_frame(chunk, "tok-1")
-    assert logs == ["[    1.234567] INFO  net: loopback ready"]
-    assert "INFO  net" not in text
+    text, logs = gvisor_guest.parse_guest_frame(chunk, "tok-1", cmd)
+    assert logs == [
+        "[    1.100000] WARN  net: unexpected socket warning during case",
+        "[    1.234567] INFO  net: loopback ready",
+    ]
+    assert "WARN  net" not in text and "INFO  net" not in text
     assert "[       OK ] E.A (0 ms)" in text
-    for broken in ("no marker\n", "GVISOR_BEGIN tok-1\na\nGVISOR_BEGIN tok-1\nb\n"):
-        with pytest.raises(gvisor.GuestRunnerError, match="GVISOR_BEGIN"):
-            gvisor.parse_guest_frame(broken, "tok-1")
+    for broken in (
+        f"{cmd}\nno marker\n",
+        f"{cmd}\nGVISOR_BEGIN tok-1\na\nGVISOR_BEGIN tok-1\nb\n",
+        f"{cmd}\nstray shell error\nGVISOR_BEGIN tok-1\n{GOOD}",
+        f"CASE tok-1 other_test 300 E.A\nGVISOR_BEGIN tok-1\n{GOOD}",
+        f"\nGVISOR_BEGIN tok-1\n{GOOD}",
+    ):
+        with pytest.raises(gvisor_guest.GuestRunnerError):
+            gvisor_guest.parse_guest_frame(broken, "tok-1", cmd)
 
 
 def test_guest_runner_isolates_cases_retries_timeout_and_flaky_and_keeps_errors(tmp_path):
@@ -1404,25 +1420,22 @@ def test_guest_runner_isolates_cases_retries_timeout_and_flaky_and_keeps_errors(
     xfail = gvisor.parse_xfail(
         "eventfd_test:E.C flaky # timing #490\neventfd_test:E.D flaky # crash must not retry #490\n"
     )
-    run = gvisor.run_guest_binary(
+    run = gvisor_guest.run_guest_binary(
         fake_exec,
         "eventfd_test",
         logs=tmp_path / "logs",
-        timeout_s=300,
-        listing_timeout_s=120,
         xfail=xfail,
-        known_binaries=["eventfd_test"],
     )
     assert calls == [
-        ("LIST", "eventfd_test", "", 120),
-        ("CASE", "eventfd_test", "E.A", 300),
-        ("CASE", "eventfd_test", "E.B", 300),
-        ("CASE", "eventfd_test", "E.B", 300),
-        ("CASE", "eventfd_test", "E.C", 300),
-        ("CASE", "eventfd_test", "E.C", 300),
-        ("CASE", "eventfd_test", "E.D", 300),
-        ("CASE", "eventfd_test", "E.E", 300),
-        ("CASE", "eventfd_test", "E.F", 300),
+        ("LIST", "eventfd_test", "", gvisor.LISTING_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.A", gvisor.CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.B", gvisor.CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.B", gvisor.CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.C", gvisor.CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.C", gvisor.CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.D", gvisor.CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.E", gvisor.CASE_TIMEOUT_S),
+        ("CASE", "eventfd_test", "E.F", gvisor.CASE_TIMEOUT_S),
     ]
     assert run.results == {
         "E.A": Outcome.PASS,
@@ -1464,9 +1477,9 @@ def test_guest_runner_turns_broken_retry_into_error_and_validates_inputs(tmp_pat
         try:
             return next(responses)
         except StopIteration as err:
-            raise gvisor.GuestRunnerError("guest hung on retry") from err
+            raise gvisor_guest.GuestRunnerError("guest hung on retry") from err
 
-    run = gvisor.run_guest_binary(fail_on_retry, "eventfd_test", logs=tmp_path / "logs")
+    run = gvisor_guest.run_guest_binary(fail_on_retry, "eventfd_test", logs=tmp_path / "logs")
     assert run.results == {"E.A": Outcome.TIMEOUT}
     assert run.retries == {"E.A": Outcome.ERROR}
     assert run.final_results == {"E.A": Outcome.ERROR}
@@ -1474,28 +1487,37 @@ def test_guest_runner_turns_broken_retry_into_error_and_validates_inputs(tmp_pat
     assert "guest hung on retry" in run.errors
 
     with pytest.raises(ValueError, match="xfail binaries absent"):
-        gvisor.run_guest_binary(
-            fail_on_retry,
-            "eventfd_test",
-            logs=tmp_path / "logs",
-            xfail=gvisor.parse_xfail("other_test:E.A # bad #490"),
-            known_binaries=["eventfd_test"],
+        gvisor.check_xfail_binary_names(
+            ["eventfd_test"], gvisor.parse_xfail("other_test:E.A # bad #490")
         )
     for bad in ({"timeout_s": 0}, {"listing_timeout_s": float("nan")}, {"filters": {}}):
         with pytest.raises(ValueError):
-            gvisor.run_guest_binary(fail_on_retry, "eventfd_test", logs=tmp_path / "logs", **bad)
+            gvisor_guest.run_guest_binary(
+                fail_on_retry, "eventfd_test", logs=tmp_path / "logs", **bad
+            )
 
 
 def test_guest_session_protocol_and_error_handling(tmp_path):
     import re as _re
 
     class FakeMachine:
-        def __init__(self, *, exit_code: int = 0, hang_on_case: bool = False):
+        def __init__(
+            self,
+            *,
+            exit_code: int = 0,
+            hang_on_case: bool = False,
+            isolation_fail: bool = False,
+        ):
             self.buf = ""
             self.pos = 0
             self.sent: list[str] = []
             self.exit_code = exit_code
             self.hang_on_case = hang_on_case
+            self.isolation_fail = isolation_fail
+
+        @property
+        def output(self) -> str:
+            return self.buf
 
         def send_line(self, line: str) -> None:
             self.sent.append(line)
@@ -1509,7 +1531,16 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
                 if self.hang_on_case:
                     return
                 _, tok, _bin, _to, _case = line.split(" ", 4)
+                if self.isolation_fail:
+                    self.buf += (
+                        f"\nGVISOR_BEGIN {tok}\n"
+                        "process-group isolation failed (pgid != pid)\n"
+                        f"\nGVISOR_END {tok} 125 2\n"
+                    )
+                    return
+                # Kernel WARN emitted while the case ran lands BEFORE GVISOR_BEGIN.
                 self.buf += (
+                    "[    0.400000] WARN  net: logged during case\n"
                     f"\nGVISOR_BEGIN {tok}\n"
                     "[    0.500000] INFO  net: packet\n" + GOOD + f"\nGVISOR_END {tok} 0 0\n"
                 )
@@ -1521,17 +1552,19 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
                 )
 
         def expect(self, pattern: str, timeout: float = 30.0):
-            m = _re.search(pattern, self.buf[self.pos :])
-            if m is None:
-                raise ExpectTimeout(f"timeout after {timeout}s waiting for {pattern}")
-            # Re-match against full string at self.pos so m.string/m.start()/m.end() match Machine.
             full = _re.compile(pattern).search(self.buf, self.pos)
-            assert full is not None
+            if full is None:
+                raise ExpectTimeout(f"timeout after {timeout}s waiting for {pattern}")
             self.pos = full.end()
             return full
 
     m = FakeMachine()
-    with gvisor.GuestSession(m) as session:
+    session = gvisor_guest.GuestSession(m)
+    with pytest.raises(AttributeError):
+        session.broken = "mutated"  # type: ignore[misc]
+    with pytest.raises(gvisor_guest.GuestRunnerError, match="new"):
+        session.execute("LIST", "eventfd_test", "", tmp_path / "early.log", 10)
+    with session:
         listing, code, timed_out = session.execute(
             "LIST", "eventfd_test", "", tmp_path / "list.log", 10
         )
@@ -1541,20 +1574,165 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
         )
         assert code == 0 and not timed_out
         assert "[       OK ] E.A (0 ms)" in body
-        assert session.kernel_logs == ["[    0.500000] INFO  net: packet"]
+        assert session.kernel_logs == [
+            "[    0.400000] WARN  net: logged during case",
+            "[    0.500000] INFO  net: packet",
+        ]
     assert session.broken is None
     assert (tmp_path / "case.log").read_text() == body
+    with pytest.raises(gvisor_guest.GuestRunnerError, match="closed"):
+        session.execute("LIST", "eventfd_test", "", tmp_path / "late.log", 10)
+
+    iso_fail = FakeMachine(isolation_fail=True)
+    session_iso = gvisor_guest.GuestSession(iso_fail).start()
+    with pytest.raises(gvisor_guest.GuestRunnerError, match="isolation error"):
+        session_iso.execute("CASE", "eventfd_test", "E.A", tmp_path / "iso.log", 10)
+    assert session_iso.broken is not None
 
     hung = FakeMachine(hang_on_case=True)
-    session_hung = gvisor.GuestSession(hung, host_grace_s=1.0).start()
-    with pytest.raises(gvisor.GuestRunnerError, match="hung or exited"):
+    session_hung = gvisor_guest.GuestSession(hung, host_grace_s=1.0).start()
+    with pytest.raises(gvisor_guest.GuestRunnerError, match="hung or exited"):
         session_hung.execute("CASE", "eventfd_test", "E.A", tmp_path / "hung.log", 1)
     assert session_hung.broken is not None
 
     bad_exit = FakeMachine(exit_code=2)
-    session_bad = gvisor.GuestSession(bad_exit).start()
-    with pytest.raises(gvisor.GuestRunnerError, match="exited unexpectedly"):
+    session_bad = gvisor_guest.GuestSession(bad_exit).start()
+    with pytest.raises(gvisor_guest.GuestRunnerError, match="exited unexpectedly"):
         session_bad.close()
+    assert session_bad.broken is not None
+
+
+def test_xfail_and_run_invariants_and_compare_not_run():
+    for kind in ("fail", "skip", "timeout", "flaky"):
+        assert gvisor.Xfail("reason", 490, kind).kind == kind
+    for args in (
+        ("reason", 490, "bogus"),
+        ("reason", 490, ""),
+        ("", 490, "fail"),
+        ("   ", 490, "fail"),
+        ("reason", 0, "fail"),
+        ("reason", -5, "fail"),
+        ("reason", True, "fail"),
+    ):
+        with pytest.raises(ValueError):
+            gvisor.Xfail(*args)  # type: ignore[arg-type]
+
+    with pytest.raises(ValueError, match="retries without first attempt"):
+        gvisor.Run({}, retries={"E.A": Outcome.PASS})
+
+    # compare reports run.not_run directly even when a listed case is absent from baseline.
+    run = gvisor.Run({"E.A": Outcome.PASS}, listed={"E.A", "E.Unrun"})
+    problems = gvisor.compare("eventfd_test", run, {"eventfd_test:E.A": "pass"}, {})
+    assert "not run: eventfd_test:E.Unrun" in problems
+
+
+def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(tmp_path):
+    shell = ["busybox", "ash"] if shutil.which("busybox") else [shutil.which("dash") or "/bin/sh"]
+    bin_dir = tmp_path / "gvisor"
+    tmp_root = tmp_path / "tmp"
+    bin_dir.mkdir()
+    tmp_root.mkdir()
+    pidfile = tmp_path / "child.pid"
+    next_saw = tmp_path / "next_saw_child"
+    ran_marker = tmp_path / "ran_without_pgid"
+
+    fake = bin_dir / "eventfd_test"
+    fake.write_text(
+        "#!/bin/sh\n"
+        f'if [ "$FAKE_RECORD_RUN" = 1 ]; then : > "{ran_marker}"; fi\n'
+        'case "$*" in\n'
+        '  *--gtest_list_tests*) printf "E.\\n  Forks\\n  Next\\n  Verbose\\n"; exit 0;;\n'
+        "  *--gtest_filter=E.Forks)\n"
+        f'    sleep 30 &\n    echo $! > "{pidfile}"\n'
+        '    printf "[==========] Running 1 test from 1 test suite.\\n"\n'
+        '    printf "[ RUN      ] E.Forks\\n[       OK ] E.Forks (0 ms)\\n"\n'
+        '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
+        "    exit 0;;\n"
+        "  *--gtest_filter=E.Next)\n"
+        f'    child=$(cat "{pidfile}")\n'
+        "    # Poll briefly for async host reaping after SIGKILL.\n"
+        "    alive=0\n"
+        "    for _ in 1 2 3 4 5 6 7 8 9 10; do\n"
+        '      if ! kill -0 "$child" 2>/dev/null; then alive=0; break; fi\n'
+        '      if [ -r "/proc/$child/stat" ] && sed "s/.*) //" "/proc/$child/stat" | awk \'{exit ($1 != "Z")}\'; then alive=0; break; fi\n'
+        "      alive=1; sleep 0.05\n"
+        "    done\n"
+        f'    echo "$alive" > "{next_saw}"\n'
+        '    printf "[==========] Running 1 test from 1 test suite.\\n"\n'
+        '    printf "[ RUN      ] E.Next\\n[       OK ] E.Next (0 ms)\\n"\n'
+        '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
+        "    exit 0;;\n"
+        "  *--gtest_filter=E.Verbose)\n"
+        '    printf "[==========] Running 1 test from 1 test suite.\\n"\n'
+        '    printf "[ RUN      ] E.Verbose\\n"\n'
+        "    i=0\n"
+        '    while [ "$i" -lt 200 ]; do\n'
+        '      printf "noise line %04d xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n" "$i"\n'
+        "      i=$((i + 1))\n"
+        "    done\n"
+        '    printf "[       OK ] E.Verbose (0 ms)\\n"\n'
+        '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
+        "    exit 0;;\n"
+        "esac\n"
+        "exit 9\n"
+    )
+    fake.chmod(0o755)
+
+    script = tmp_path / "runner.sh"
+    script.write_text(gvisor_guest.GUEST_RUNNER_SCRIPT)
+    env = {
+        **os.environ,
+        "GVISOR_BIN_DIR": str(bin_dir),
+        "GVISOR_TMP_ROOT": str(tmp_root),
+        "GVISOR_OUTPUT_CAP": "4096",
+    }
+    commands = (
+        "LIST tok-1 eventfd_test 10\n"
+        "CASE tok-2 eventfd_test 10 E.Forks\n"
+        "CASE tok-3 eventfd_test 10 E.Next\n"
+        "CASE tok-4 eventfd_test 10 E.Verbose\n"
+        "QUIT\n"
+    )
+    proc = subprocess.run(
+        [*shell, str(script)],
+        input=commands,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "GVISOR_END tok-2 0 0" in proc.stdout
+    assert "GVISOR_END tok-3 0 0" in proc.stdout
+    assert "GVISOR_END tok-4 0 0" in proc.stdout
+    assert next_saw.read_text().strip() == "0", "forked child survived into E.Next"
+
+    # Extract E.Verbose's frame and prove output was capped yet gtest still parses PASS.
+    verbose_body = proc.stdout.split("GVISOR_BEGIN tok-4\n", 1)[1].split(
+        "\nGVISOR_END tok-4 0 0", 1
+    )[0]
+    assert "[gvisor-runner: output truncated; total " in verbose_body
+    assert len(verbose_body) < 4600
+    parsed = gvisor.parse(verbose_body, exit_code=0, listed={"E.Verbose"})
+    assert parsed.results == {"E.Verbose": Outcome.PASS} and not parsed.errors
+
+    # Disabling `set -m` must trigger the pgid check and return status 2 without running the test.
+    bad_script = tmp_path / "runner-nom.sh"
+    bad_script.write_text(gvisor_guest.GUEST_RUNNER_SCRIPT.replace("set -m || exit 3", "set +m"))
+    bad = subprocess.run(
+        [*shell, str(bad_script)],
+        input="CASE tok-bad eventfd_test 10 E.Next\nQUIT\n",
+        env={**env, "FAKE_RECORD_RUN": "1"},
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert bad.returncode == 0, bad.stdout + bad.stderr
+    assert "GVISOR_END tok-bad 125 2" in bad.stdout
+    assert "process-group isolation failed" in bad.stdout
+    assert not ran_marker.exists()
 
 
 def test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build(tmp_path):
@@ -1609,7 +1787,7 @@ def test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build
     assert rootfs.debugfs_names(img1, "/gvisor") == {"tests.txt", "eventfd_test", "timerfd_test"}
     assert rootfs.debugfs(img1, "cat /gvisor/tests.txt") == "eventfd_test\ntimerfd_test\n"
 
-    # Non-empty not-built.txt or missing binary must be refused.
+    # Non-empty not-built.txt or missing targets.txt must be refused.
     (gdir / "not-built.txt").write_text("epoll_test # failed\n")
     bad = subprocess.run(
         ["bash", str(REPO_ROOT / "tools/mkrootfs-gvisor.sh"), str(tmp_path / "bad.ext4")],
@@ -1620,6 +1798,18 @@ def test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build
     )
     assert bad.returncode != 0
     assert "incomplete gVisor build" in bad.stderr
+
+    (gdir / "not-built.txt").write_text("")
+    (gdir / "targets.txt").unlink()
+    no_targets = subprocess.run(
+        ["bash", str(REPO_ROOT / "tools/mkrootfs-gvisor.sh"), str(tmp_path / "notargets.ext4")],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert no_targets.returncode != 0
+    assert "targets.txt missing" in no_targets.stderr
 
     # Makefile wiring: rootfs-gvisor builds alpine-gvisor.ext4; `make test` leaves it out.
     dry = subprocess.run(

@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import pytest
-from lumen_harness import gvisor, libctest
+from lumen_harness import gvisor, gvisor_guest, libctest
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
 from lumen_harness.klog import LOUD, is_host_timed, level_of, without_stamp
 from lumen_harness.qemu import EXIT_SUCCESS, Devices, default_accel
@@ -124,6 +124,14 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
     gvisor-report.json. Every native baseline pass must pass minus reviewed
     entries in tests/conformance/gvisor-xfail.txt; ERRORs, missing results and
     stale xfails are never excused.
+
+    Kernel log lines logged before and during each case are checked for
+    unexpected WARN/ERROR lines (excluding host-timed warnings and deliberate
+    `WARN  user: pid ...: killed by signal ...` lines from tests that provoke
+    user traps, where gtest's own verdict decides whether the signal was
+    expected). Local subset runs (`LUMEN_GVISOR_BINARIES`, forbidden in CI)
+    write their report and check the selected binaries, then skip so they
+    cannot record a green heavy-tier pass.
     """
     if not gvisor.IMAGE.is_file():
         if os.environ.get("CI") and sys.platform == "linux":
@@ -139,14 +147,15 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
     assert len(image_tests) == len(set(image_tests)) == 34, image_tests
     if (gvisor.BUILD / "tests.txt").is_file():
         assert image_tests == gvisor.read_tests()
-    gvisor._check_xfail_binary_names(image_tests, xfail)
+    gvisor.check_xfail_binary_names(image_tests, xfail)
     baseline_binaries = {case.split(":", 1)[0] for case in baseline}
     assert baseline_binaries == set(image_tests), sorted(baseline_binaries ^ set(image_tests))
 
-    selected = gvisor.select_binaries(image_tests)
+    selected = gvisor_guest.select_binaries(image_tests)
+    is_subset = set(selected) != set(image_tests)
     runner = tmp_path / "gvisor-runner.sh"
-    runner.write_text(gvisor.GUEST_RUNNER_SCRIPT)
-    debugfs(disk, f'write "{runner}" {gvisor.GUEST_RUNNER_PATH}', write=True)
+    runner.write_text(gvisor_guest.GUEST_RUNNER_SCRIPT)
+    debugfs(disk, f'write "{runner}" {gvisor_guest.GUEST_RUNNER_PATH}', write=True)
     e2fsck_check(disk)
 
     accel = default_accel()
@@ -163,7 +172,7 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
         "mode": "per-case",
         "accel": accel,
         "memory": "512M",
-        "subset": selected != image_tests,
+        "subset": is_subset,
         "binaries_selected": len(selected),
         "binaries_total": len(image_tests),
     }
@@ -182,24 +191,21 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
         return data
 
     save_report()
-    session = gvisor.GuestSession(m)
+    session = gvisor_guest.GuestSession(m)
     try:
-        session.start()
-        for binary in selected:
-            runs[binary] = gvisor.run_guest_binary(
-                session.execute,
-                binary,
-                logs=logs_dir,
-                timeout_s=gvisor.CASE_TIMEOUT_S,
-                listing_timeout_s=gvisor.LISTING_TIMEOUT_S,
-                xfail=xfail,
-                known_binaries=image_tests,
-            )
-            save_report()
-            if session.broken is not None:
-                break
-        if session.broken is None:
-            session.close()
+        with session:
+            for binary in selected:
+                runs[binary] = gvisor_guest.run_guest_binary(
+                    session.execute,
+                    binary,
+                    logs=logs_dir,
+                    xfail=xfail,
+                )
+                save_report()
+                if session.broken is not None:
+                    break
+    except gvisor_guest.GuestRunnerError:
+        assert session.broken is not None
     finally:
         unexpected_logs = _unexpected_gvisor_logs(session.kernel_logs, accel)
         report = save_report(unexpected_logs)
@@ -221,4 +227,9 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts):
         m.send_line("exit")
         assert m.wait_exit(10) == EXIT_SUCCESS
         e2fsck_check(disk)
-    assert not problems, gvisor.format_problems(problems, report)
+    assert not problems, gvisor_guest.format_problems(problems, report)
+    if is_subset:
+        pytest.skip(
+            f"local subset ({len(selected)}/{len(image_tests)} binaries: {', '.join(selected)}); "
+            "report written, not a full heavy-tier pass"
+        )

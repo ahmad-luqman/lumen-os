@@ -293,6 +293,8 @@ tests = [
     "harness:test_gvisor::test_guest_runner_isolates_cases_retries_timeout_and_flaky_and_keeps_errors",
     "harness:test_gvisor::test_guest_runner_turns_broken_retry_into_error_and_validates_inputs",
     "harness:test_gvisor::test_guest_session_protocol_and_error_handling",
+    "harness:test_gvisor::test_xfail_and_run_invariants_and_compare_not_run",
+    "harness:test_gvisor::test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid",
     "harness:test_gvisor::test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build",
     "harness:test_gvisor::test_gvisor_imports_with_stdlib_only_no_pil",
 ]

@@ -1,0 +1,434 @@
+"""Guest-side per-case gVisor runner over Lumen's serial console (#490, M9 D4).
+
+Kept separate from `lumen_harness.gvisor` so build scripts running under the
+system Python (outside the project venv, without Pillow) can import `gvisor`
+without reaching `shell`/`klog`/`qemu`.
+"""
+
+from __future__ import annotations
+
+import enum
+import math
+import os
+import re
+import secrets
+from collections.abc import Callable, Iterable, Mapping
+from pathlib import Path
+from typing import Self
+
+from . import gvisor
+from .gvisor import (
+    _BINARY,
+    CASE_TIMEOUT_S,
+    LISTING_TIMEOUT_S,
+    Outcome,
+    Run,
+    Xfail,
+    _check_run_args,
+    _needs_retry,
+    _read_listing,
+    _retry,
+    parse,
+)
+from .rootfs import BUSYBOX_EXIT
+from .shell import PROMPT, split_logs
+
+GUEST_HOST_GRACE_S = 60.0
+GUEST_RUNNER_PATH = "/gvisor-runner.sh"
+# Bound each frame's output so one runaway case cannot saturate serial past the
+# host's grace window (first half + truncation notice + last half keeps both
+# gtest's RUN header and terminal verdict/footer intact).
+GUEST_OUTPUT_CAP_BYTES = 524288
+
+# Driven by GuestSession over serial:
+# - `set -m` runs BEFORE redirecting stderr so job-control failure is fatal.
+# - Each LIST or CASE runs in a fresh process group verified before `exec`:
+#   field 5 of `/proc/$$/stat` when present (Linux) and `kill -0 -"$$"` on all
+#   targets (Lumen, Linux, macOS). Failed isolation ends the frame with status
+#   code `2` so the host raises `GuestRunnerError` rather than falling back.
+# - `killtree` sends SIGKILL to the process group `-pgid` with no single-PID
+#   fallback, terminating both watchdogs and any forked descendants.
+# - Output is captured outside TEST_TMPDIR and capped at `GVISOR_OUTPUT_CAP`
+#   bytes (default 512 KiB) so one verbose case cannot exhaust the frame timeout.
+GUEST_RUNNER_SCRIPT = r"""#!/bin/sh
+export PATH=/bin:/usr/bin:/sbin:/usr/sbin
+unset GTEST_FILTER GTEST_ALSO_RUN_DISABLED_TESTS GTEST_REPEAT GTEST_SHUFFLE
+unset TEST_ON_GVISOR GVISOR_PLATFORM TEST_TMPDIR
+BIN_DIR="${GVISOR_BIN_DIR:-/gvisor}"
+TMP_ROOT="${GVISOR_TMP_ROOT:-/tmp}"
+CAP="${GVISOR_OUTPUT_CAP:-524288}"
+HALF=$((CAP / 2))
+set -m || exit 3
+exec 2>/dev/null
+
+killtree() {
+    kill -KILL -"$1" 2>/dev/null || true
+}
+
+emit_output() {
+    file="$1"
+    [ -f "$file" ] || return 0
+    size=$(wc -c < "$file")
+    size=$((size + 0))
+    if [ "$size" -le "$CAP" ]; then
+        cat "$file"
+    else
+        head -c "$HALF" "$file"
+        printf '\n[gvisor-runner: output truncated; total %s bytes]\n' "$size"
+        tail -c "$HALF" "$file"
+    fi
+}
+
+run_cmd() {
+    token="$1"
+    timeout_s="$2"
+    shift 2
+    tmp=$(mktemp -d "${TMP_ROOT}/gvisor.XXXXXX") || {
+        printf '\nGVISOR_BEGIN %s\nmktemp failed\nGVISOR_END %s 125 2\n' "$token" "$token"
+        return 0
+    }
+    out="${TMP_ROOT}/gvisor-out.${token}"
+    marker="${TMP_ROOT}/gvisor-to.${token}"
+    pgid_err="${TMP_ROOT}/gvisor-pgid.${token}"
+    rm -f "$out" "$marker" "$pgid_err"
+    (
+        cd "$tmp" || exit 125
+        exec env -i PATH="$PATH" HOME=/root TEST_TMPDIR="$tmp" \
+            /bin/sh -c '
+                if [ -r "/proc/$$/stat" ]; then
+                    pgrp=$(sed "s/.*) //" "/proc/$$/stat" | awk "{print \$3}")
+                    [ "$pgrp" = "$$" ] || { : > "$1"; exit 125; }
+                fi
+                kill -0 -"$$" 2>/dev/null || { : > "$1"; exit 125; }
+                shift
+                exec "$@"
+            ' gvisor-pgid "$pgid_err" "$@"
+    ) </dev/null >"$out" 2>&1 &
+    pid=$!
+    (
+        sleep "$timeout_s"
+        if kill -0 "$pid" 2>/dev/null; then
+            : > "$marker"
+            killtree "$pid"
+        fi
+    ) </dev/null >/dev/null 2>&1 &
+    wd=$!
+    wait "$pid" 2>/dev/null
+    rc=$?
+    killtree "$wd"
+    wait "$wd" 2>/dev/null || true
+    killtree "$pid"
+    if [ -f "$pgid_err" ]; then
+        printf '\nGVISOR_BEGIN %s\nprocess-group isolation failed (pgid != pid)\nGVISOR_END %s 125 2\n' "$token" "$token"
+        rm -rf "$tmp" "$out" "$marker" "$pgid_err"
+        return 0
+    fi
+    timed_out=0
+    if [ -f "$marker" ]; then
+        timed_out=1
+    fi
+    printf '\nGVISOR_BEGIN %s\n' "$token"
+    emit_output "$out"
+    printf '\nGVISOR_END %s %s %s\n' "$token" "$rc" "$timed_out"
+    rm -rf "$tmp" "$out" "$marker" "$pgid_err"
+}
+
+printf '\nGVISOR_READY\n'
+while IFS=' ' read -r cmd token bin timeout_s arg; do
+    case "$cmd" in
+        LIST)
+            if [ -n "$arg" ]; then
+                run_cmd "$token" "$timeout_s" "${BIN_DIR}/${bin}" --gtest_color=no "--gtest_filter=$arg" --gtest_list_tests
+            else
+                run_cmd "$token" "$timeout_s" "${BIN_DIR}/${bin}" --gtest_color=no --gtest_list_tests
+            fi
+            ;;
+        CASE)
+            run_cmd "$token" "$timeout_s" "${BIN_DIR}/${bin}" --gtest_color=no "--gtest_filter=$arg"
+            ;;
+        QUIT)
+            printf '\nGVISOR_BYE\n'
+            exit 0
+            ;;
+        *)
+            printf '\nGVISOR_BAD %s\n' "$cmd"
+            exit 2
+            ;;
+    esac
+done
+"""
+
+GuestExecutor = Callable[[str, str, str, Path, float], tuple[str, int, bool]]
+
+
+class GuestRunnerError(RuntimeError):
+    """Transport, framing, isolation, or guest-hang error in the serial gVisor runner."""
+
+
+class _SessionState(enum.Enum):
+    NEW = "new"
+    READY = "ready"
+    BROKEN = "broken"
+    CLOSED = "closed"
+
+
+def parse_guest_frame(chunk: str, token: str, expected_cmd: str) -> tuple[str, list[str]]:
+    """Strip kernel logs across the full frame (both sides of BEGIN) and validate the echo.
+
+    Because the guest prints `GVISOR_BEGIN` only after the case exits, kernel
+    logs emitted while the case ran land before `GVISOR_BEGIN`. Stripping logs
+    across the entire chunk captures every WARN/ERROR, and requiring that only
+    `expected_cmd` remains before `GVISOR_BEGIN` rejects unexpected shell noise
+    or desynced output.
+    """
+    clean, logs = split_logs(chunk)
+    begin_rx = re.compile(rf"(?:^|\n)GVISOR_BEGIN {re.escape(token)}\n")
+    matches = list(begin_rx.finditer(clean))
+    if len(matches) != 1:
+        raise GuestRunnerError(f"expected 1 GVISOR_BEGIN {token} marker, found {len(matches)}")
+    before = [line for line in clean[: matches[0].start()].splitlines() if line]
+    if before != [expected_cmd]:
+        raise GuestRunnerError(
+            f"unexpected output before GVISOR_BEGIN {token}: {before!r} (expected [{expected_cmd!r}])"
+        )
+    return clean[matches[0].end() :], logs
+
+
+def select_binaries(all_binaries: list[str], env: Mapping[str, str] | None = None) -> list[str]:
+    """Select all binaries, or a local-only subset from LUMEN_GVISOR_BINARIES.
+
+    CI runs never permit a subset: setting LUMEN_GVISOR_BINARIES alongside CI
+    raises ValueError so the heavy gate cannot silently shrink.
+    """
+    environ = os.environ if env is None else env
+    raw = environ.get("LUMEN_GVISOR_BINARIES", "").strip()
+    if not raw:
+        return list(all_binaries)
+    if environ.get("CI"):
+        raise ValueError("LUMEN_GVISOR_BINARIES is for local runs only and forbidden in CI")
+    known = set(all_binaries)
+    selected: list[str] = []
+    seen: set[str] = set()
+    for part in raw.split(","):
+        name = part.strip()
+        if not name or name not in known:
+            raise ValueError(f"LUMEN_GVISOR_BINARIES: unknown binary {name!r}")
+        if name in seen:
+            raise ValueError(f"LUMEN_GVISOR_BINARIES: duplicate binary {name!r}")
+        seen.add(name)
+        selected.append(name)
+    return selected
+
+
+class GuestSession:
+    """Drive `/gvisor-runner.sh` inside a booted Lumen guest over serial."""
+
+    def __init__(
+        self,
+        machine,
+        *,
+        runner_path: str = GUEST_RUNNER_PATH,
+        host_grace_s: float = GUEST_HOST_GRACE_S,
+        start_timeout_s: float = 60.0,
+    ) -> None:
+        self._machine = machine
+        self._runner_path = runner_path
+        self._host_grace_s = host_grace_s
+        self._start_timeout_s = start_timeout_s
+        self._nonce = secrets.token_hex(4)
+        self._seq = 0
+        self._cursor = 0
+        self._state = _SessionState.NEW
+        self._broken: str | None = None
+        self.kernel_logs: list[str] = []
+
+    @property
+    def broken(self) -> str | None:
+        return self._broken
+
+    def _fail(self, reason: str) -> GuestRunnerError:
+        self._state = _SessionState.BROKEN
+        self._broken = reason
+        return GuestRunnerError(reason)
+
+    def start(self) -> Self:
+        if self._state is not _SessionState.NEW:
+            raise GuestRunnerError(f"cannot start guest session in state {self._state.value}")
+        before = len(self._machine.output)
+        self._machine.send_line(f"linux /bin/busybox ash {self._runner_path}")
+        try:
+            ready = self._machine.expect(r"(?:^|\n)GVISOR_READY\n", self._start_timeout_s)
+        except AssertionError as error:
+            raise self._fail(f"guest runner did not start: {error}") from error
+        _, logs = split_logs(ready.string[before : ready.start()])
+        self.kernel_logs.extend(logs)
+        self._cursor = ready.end()
+        self._state = _SessionState.READY
+        return self
+
+    def execute(
+        self, cmd: str, binary: str, arg: str, log: Path, timeout_s: float
+    ) -> tuple[str, int, bool]:
+        if self._state is _SessionState.BROKEN:
+            assert self._broken is not None
+            raise GuestRunnerError(self._broken)
+        if self._state is not _SessionState.READY:
+            raise GuestRunnerError(f"guest runner session is {self._state.value}")
+        if cmd not in ("LIST", "CASE"):
+            raise ValueError(f"unknown guest runner command: {cmd!r}")
+        if not _BINARY.fullmatch(binary):
+            raise ValueError(f"invalid binary name: {binary!r}")
+        if timeout_s <= 0 or not math.isfinite(timeout_s):
+            raise ValueError("timeout_s must be finite and positive")
+        if any(ch.isspace() for ch in arg):
+            raise ValueError(f"invalid guest runner argument: {arg!r}")
+        self._seq += 1
+        token = f"{self._nonce}-{self._seq}"
+        timeout_arg = str(max(1, math.ceil(timeout_s)))
+        line = f"{cmd} {token} {binary} {timeout_arg}" + (f" {arg}" if arg else "")
+        self._machine.send_line(line)
+        end_rx = rf"(?:^|\n)GVISOR_END {re.escape(token)} (\d+) ([012])\n"
+        try:
+            end = self._machine.expect(end_rx, timeout_s + self._host_grace_s)
+        except AssertionError as error:
+            raise self._fail(
+                f"guest runner hung or exited during {cmd} {binary} {arg}: {error}"
+            ) from error
+        raw_chunk = end.string[self._cursor : end.start()]
+        self._cursor = end.end()
+        try:
+            text, logs = parse_guest_frame(raw_chunk, token, line)
+        except GuestRunnerError as error:
+            raise self._fail(str(error)) from error
+        self.kernel_logs.extend(logs)
+        if end.group(2) == "2":
+            raise self._fail(
+                f"guest runner isolation error during {cmd} {binary} {arg}: {text.strip()}"
+            )
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(text)
+        return text, int(end.group(1)), end.group(2) == "1"
+
+    def close(self) -> None:
+        if self._state is not _SessionState.READY:
+            return
+        self._machine.send_line("QUIT")
+        try:
+            bye = self._machine.expect(r"(?:^|\n)GVISOR_BYE\n", 30.0)
+            prompt = self._machine.expect(PROMPT, 30.0)
+        except AssertionError as error:
+            raise self._fail(f"guest runner did not exit cleanly: {error}") from error
+        tail, logs = split_logs(prompt.string[bye.end() : prompt.start()])
+        self.kernel_logs.extend(logs)
+        lines = [ln for ln in tail.splitlines() if ln]
+        done = BUSYBOX_EXIT.fullmatch(lines[-1]) if lines else None
+        if not done or int(done.group(1)) != 0:
+            raise self._fail(f"guest runner exited unexpectedly: {tail!r}")
+        self._state = _SessionState.CLOSED
+
+    def __enter__(self) -> Self:
+        return self.start()
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        if exc_type is None and self._state is _SessionState.READY:
+            self.close()
+
+
+def run_guest_binary(
+    executor: GuestExecutor,
+    binary: str,
+    *,
+    logs: Path,
+    timeout_s: float = CASE_TIMEOUT_S,
+    listing_timeout_s: float = LISTING_TIMEOUT_S,
+    filters: dict[str, set[str]] | None = None,
+    xfail: dict[str, Xfail] | None = None,
+) -> Run:
+    """Run one gVisor binary in the guest, strictly one case per process.
+
+    Listing failures are never retried. Every timeout and every flaky failure
+    is retried exactly once; the retry decides, while first attempts stay in
+    `Run.results` for the report. Per-case protocol errors are retained in
+    `Run.errors` (and fail `compare`) without hiding the rest of the binary's
+    cases. Transport, framing, or isolation errors (`GuestRunnerError`) abort
+    immediately, are returned in `Run.errors` (recording `Outcome.ERROR` in
+    `retries` if raised mid-retry), and leave the `GuestSession` marked broken
+    so the caller stops sending commands.
+    """
+    _check_run_args(
+        binary, timeout_s=timeout_s, listing_timeout_s=listing_timeout_s, filters=filters
+    )
+    logs.mkdir(parents=True, exist_ok=True)
+    results: dict[str, Outcome] = {}
+    errors: list[str] = []
+    retries: dict[str, Outcome] = {}
+    expected: set[str] = set()
+    try:
+        expected = _read_listing(
+            lambda positive: executor(
+                "LIST", binary, positive, logs / f"{binary}.list.log", listing_timeout_s
+            ),
+            binary,
+            filters,
+        )
+        for attempt, case in enumerate(sorted(expected), 1):
+            text, code, timed_out = executor(
+                "CASE", binary, case, logs / f"{binary}.{attempt}.log", timeout_s
+            )
+            run = parse(text, exit_code=code, listed={case}, timed_out=timed_out)
+            errors.extend(run.errors)
+            for got_case, verdict in run.results.items():
+                if got_case in results:
+                    errors.append(f"resumed case repeated: {got_case}")
+                results.setdefault(got_case, verdict)
+            if run.errors or case not in run.results:
+                continue
+            verdict = run.results[case]
+            if _needs_retry(verdict, (xfail or {}).get(f"{binary}:{case}")):
+                _retry(
+                    lambda c, log_path: executor("CASE", binary, c, log_path, timeout_s),
+                    case,
+                    log=logs / f"{binary}.retry-{len(retries) + 1}.log",
+                    errors=errors,
+                    retries=retries,
+                    error_on_exc=(GuestRunnerError,),
+                )
+    except (GuestRunnerError, OSError, ValueError) as error:
+        errors.append(str(error))
+    return Run(results, tuple(errors), frozenset(expected), retries)
+
+
+def format_problems(problems: Iterable[str], report: Mapping, *, limit: int = 40) -> str:
+    """Summarize a guest gVisor run and its comparison problems."""
+    summary = report["summary"]
+    items = list(problems)
+    lines = [
+        (
+            f"gvisor: {summary['pass']} pass, {summary['fail']} fail, "
+            f"{summary['skip']} skip, {summary['timeout']} timeout, "
+            f"{summary['error']} error, {summary['not_run']} not_run, "
+            f"{summary['errors']} runner errors, {len(items)} comparison problem(s)"
+        )
+    ]
+    if summary["unmeasured"]:
+        lines.append("  unmeasured binaries: " + ", ".join(summary["unmeasured"]))
+    lines += [f"  {item}" for item in items[:limit]]
+    if len(items) > limit:
+        lines.append(f"  ... and {len(items) - limit} more (see gvisor-problems.txt)")
+    return "\n".join(lines)
+
+
+__all__ = [
+    "GUEST_HOST_GRACE_S",
+    "GUEST_OUTPUT_CAP_BYTES",
+    "GUEST_RUNNER_PATH",
+    "GUEST_RUNNER_SCRIPT",
+    "GuestExecutor",
+    "GuestRunnerError",
+    "GuestSession",
+    "format_problems",
+    "gvisor",
+    "parse_guest_frame",
+    "run_guest_binary",
+    "select_binaries",
+]

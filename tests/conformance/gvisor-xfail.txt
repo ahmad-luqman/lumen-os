@@ -18,7 +18,9 @@
 # (`check_xfail_binaries`), and every case must appear in
 # tests/conformance/gvisor-native.txt (stale entries fail the comparison).
 # Cases annotated `# skip:` in gvisor-native.txt may skip or pass without an
-# entry here.
+# entry here. Cases annotated `# fail:` in gvisor-native.txt impose no pass
+# requirement (they may pass, fail, or skip without an entry), but must still
+# produce a non-error, non-timeout verdict.
 #
 # Note: the full 34-binary baseline xfail list is populated from the first KVM
 # heavy-tier CI run's gvisor-report.json artifact. Entries below were observed

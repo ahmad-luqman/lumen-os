@@ -13,7 +13,8 @@
 # checks, the mtime normalization, the mke2fs flags, the signed-hash step, the
 # inode normalization and the final e2fsck below are tools/mkrootfs.sh's,
 # copied rather than shared because M7 still used that script when #344 was
-# written. Sharing them is a follow-up; a change to one belongs in both.
+# written. Sharing them is a follow-up; a change to one belongs in all three
+# (mkrootfs.sh, mkrootfs-dev.sh and mkrootfs-gvisor.sh).
 # What differs: the packages' data, the size (worked out from the content
 # rather than a fixed 64M), the label and the UUID.
 #
