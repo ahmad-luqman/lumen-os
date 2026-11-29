@@ -1496,6 +1496,13 @@ pub fn lookup_thread(tid: u32) -> Option<Arc<UserThread>> {
     PROCS.lock().lookup_thread(tid)
 }
 
+/// True if `id` is a process (live or unreaped zombie) or a live thread in
+/// `PROCS`.
+pub fn id_exists(id: u32) -> bool {
+    let procs = PROCS.lock();
+    procs.lookup(id).is_some() || procs.lookup_thread(id).is_some()
+}
+
 /// The tree's exit status, with fault diagnostics using the delivery mapping.
 fn exit_status(exit: &UserExit) -> ExitStatus {
     match *exit {

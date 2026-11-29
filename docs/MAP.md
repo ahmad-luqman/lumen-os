@@ -423,7 +423,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `noop_llseek` and `/proc/<pid>/fd/N` reopen `-ENXIO` unless `O_PATH` live in
   `linux/syscall/fd.rs`, `pread64`/`pwrite64` `-ESPIPE` in `linux/syscall/io.rs`,
   and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`)
-  and `vfs/procfs.rs` (`self`, `<pid>/{exe,fd,maps,mounts}`, `cpuinfo`,
+  and `vfs/procfs.rs` (`self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,uid_map}`, `cpuinfo`,
   `meminfo`, `mounts`, `version`; `mounts`: an errored ext4 volume
   `ro,errors=remount-ro`, `format_mounts_of`, #349; `/proc/<pid>/maps` from
   `AddressSpace::format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/exe`

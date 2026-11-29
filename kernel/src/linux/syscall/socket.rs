@@ -312,15 +312,7 @@ fn check_cred_pid(pid: i32) -> Result<(), u32> {
     if pid <= 0 {
         return Err(errno::ESRCH);
     }
-    let pid = pid as u32;
-    if pid == process::current_process().pid()
-        || process::lookup(pid).is_some()
-        || process::lookup_thread(pid).is_some()
-    {
-        Ok(())
-    } else {
-        Err(errno::ESRCH)
-    }
+    if process::id_exists(pid as u32) { Ok(()) } else { Err(errno::ESRCH) }
 }
 
 /// Copy and parse `sendmsg`'s control buffer into `(rights, creds)` outside

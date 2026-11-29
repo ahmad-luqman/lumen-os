@@ -209,8 +209,9 @@ pub const M8_SYSCALLS: &[(u32, &str)] = &[
 
 /// The 34 Linux x86-64 syscalls M9 adds (`docs/ARCHITECTURE.md` section 8's
 /// M9 table, less `clock_gettime` (228), which M6 already has and C7 extends).
-/// Each has its own arm in `syscall::dispatch`; B0 (#471) wires typed `-ENOSYS`
-/// stubs until the issue the design names for each replaces it.
+/// Each has its own arm in `syscall::dispatch`; B0 (#471) wired typed `-ENOSYS`
+/// stubs for its initial 32 entries until their implementing issues replaced
+/// them, and #537 added `capget`/`capset` directly without a stub phase.
 pub const M9_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_madvise, "madvise"),
     (general::__NR_sendfile, "sendfile"),

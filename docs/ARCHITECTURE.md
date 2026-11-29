@@ -5776,7 +5776,8 @@ number, flag, errno and struct layout below from `linux-raw-sys` (its
 `net` feature, which lumen-sockabi turns on): `sockaddr_in` 16 bytes,
 `sockaddr_in6` 28, `sockaddr_un` 110, `sockaddr_storage` 128, `msghdr`
 56, `cmsghdr` 16, `ucred` 12, `linger` 8, `timeval` 16, `epoll_event` 12
-(packed: `u32` events, then `u64` data at offset 4), `itimerspec` 32. In
+(packed: `u32` events, then `u64` data at offset 4), `itimerspec` 32,
+`__user_cap_header_struct` 8 and `__user_cap_data_struct` 12 (#537). In
 `syscalls.py`, `PLANNED["M9"]` gains `sendfile` (from
 `ENOSYS_BY_DECISION`), `copy_file_range`, `getresuid`, `getresgid` and
 `madvise` (from `PLANNED["M10"]`: C7 takes `MADV_FREE`, M10 the rest);
@@ -5805,7 +5806,7 @@ syscall is in neither `M6_SYSCALLS`–`M9_SYSCALLS` nor that list.
 | 55 | `getsockopt(fd, level, name, val, len)` | the same table; a negative `*len` `-EINVAL` (`check_optlen`, at `SOL_SOCKET`, `IPPROTO_IP` and `IPPROTO_TCP`, as Linux 6.12's `do_tcp_getsockopt`); `write_opt_for` truncates to `*len` and stores the length written | C5 |
 | 118 | `getresuid(ruid, euid, suid)` | writes 0 three times (every process is root until M11); `-EFAULT` (ruby-gem: the census) | C7 |
 | 120 | `getresgid(rgid, egid, sgid)` | the same | C7 |
-| 125 | `capget(hdrp, datap)` | Linux v6.12 `kernel/capability.c` (`cap_validate_magic`, `capget`) and `include/uapi/linux/capability.h`: validates `hdrp->version` (`_LINUX_CAPABILITY_VERSION_1` = 1 `__user_cap_data_struct` / 32-bit, `_LINUX_CAPABILITY_VERSION_2` and `_LINUX_CAPABILITY_VERSION_3` = 2 structs / 64-bit; an unknown version writes `_LINUX_CAPABILITY_VERSION_3` back to `hdrp->version` and returns `-EINVAL`, or `0` when `datap` is `NULL` as Linux's version probe); a valid header with `datap == NULL` returns `0` without reading `hdrp->pid`; otherwise reads `hdrp->pid` (`0`, the calling TID, or any live process, thread or unreaped zombie in `PROCS`, else `-ESRCH`) and writes the fixed root sets (`effective` = `permitted` = `CAP_FULL_SET` = `(1 << (CAP_LAST_CAP + 1)) - 1` = `0x1ff_ffff_ffff`, `inheritable` = `0`; v1 truncates to the low 32 bits); `-EFAULT` on any faulting copy. Deviation until M11: no per-process capability sets exist, so every process reports the fixed root sets | #537 |
+| 125 | `capget(hdrp, datap)` | Linux v6.12 `kernel/capability.c` (`cap_validate_magic`, `capget`) and `include/uapi/linux/capability.h`: validates `hdrp->version` (`_LINUX_CAPABILITY_VERSION_1` = 1 `__user_cap_data_struct` / 32-bit, `_LINUX_CAPABILITY_VERSION_2` and `_LINUX_CAPABILITY_VERSION_3` = 2 structs / 64-bit; an unknown version writes `_LINUX_CAPABILITY_VERSION_3` back to `hdrp->version` and returns `-EINVAL`, or `0` when `datap` is `NULL` as Linux's version probe); a valid header with `datap == NULL` returns `0` without reading `hdrp->pid`; otherwise reads `hdrp->pid` (negative `-EINVAL`; `0`, the calling TID, or any live process, thread or unreaped zombie in `PROCS`, else `-ESRCH`) and writes the fixed root sets (`effective` = `permitted` = `CAP_FULL_SET` = `(1 << (CAP_LAST_CAP + 1)) - 1` = `0x1ff_ffff_ffff`, `inheritable` = `0`; v1 truncates to the low 32 bits); `-EFAULT` on any faulting copy. Deviation until M11: no per-process capability sets exist, so every process reports the fixed root sets | #537 |
 | 126 | `capset(hdrp, datap)` | Linux v6.12 `kernel/capability.c` (`cap_validate_magic`, `capset`) and `include/uapi/linux/capability.h`: validates `hdrp->version` via `cap_validate_magic` (writing `_LINUX_CAPABILITY_VERSION_3` and returning `-EINVAL` on an unknown version, never probing on `datap == NULL`), reads `hdrp->pid` (`0` or the calling thread's TID only, else `-EPERM`), copies `1` (v1) or `2` (v2/v3) `__user_cap_data_struct`s from `datap` (`-EFAULT` on fault), masks the unpacked 64-bit `effective`/`permitted`/`inheritable` sets with `CAP_FULL_SET` (high 32 bits 0 for v1), and returns `0` iff they equal the fixed root sets (`effective == CAP_FULL_SET`, `permitted == CAP_FULL_SET`, `inheritable == 0`), else `-EPERM`. Deviation until M11: capabilities cannot be dropped or modified (including v1's implicit drop of caps 32..=40), so any requested change returns `-EPERM` rather than silently succeeding | #537 |
 | 213 | `epoll_create(size)` | `size <= 0` `-EINVAL`, else `epoll_create1(0)` | B5 |
 | 228 | `clock_gettime(clockid, tp)` | M6's clocks, plus `CLOCK_PROCESS_CPUTIME_ID` (2: the process's threads' ticks, as `getrusage(RUSAGE_SELF)`'s user and system time) and `CLOCK_THREAD_CPUTIME_ID` (3: the caller's), at the tick's 1 ms granularity (ruby, 772 calls: the census); `clock_getres` reports 1 ns for both, as Linux; `timer_create` and `clock_nanosleep` keep M8's refusals | C7 |
@@ -10060,6 +10061,22 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
   - `/proc/cpuinfo`, `/proc/meminfo` (live `MemTotal`/`MemFree`/`MemAvailable`/
     `Cached` in kB from `mm::frame` + `PageCache`), `/proc/mounts` (and
     `/proc/self/mounts`), and `/proc/version`.
+  - `/proc/<pid>/uid_map` and `/proc/<pid>/gid_map` (and via `/proc/self`,
+    #537) → read-only virtual files (`0444`, `st_size == 0`, writes `-EROFS`)
+    reporting Linux's initial user-namespace identity mapping
+    `"         0          0 4294967295\n"` (`%10u %10u %10u\n`, matching
+    `kernel/user_namespace.c::uid_m_show`). Deviation: Lumen has one initial
+    user namespace with no `unshare`/`setns`, so every process reports the
+    fixed initial identity map read-only.
+  - `/proc/<pid>/ns` and `/proc/<pid>/ns/net` (and via `/proc/self`, #537) →
+    directory (`0555`) containing the magic symlink `net` (`0777`), whose
+    `readlink` returns `net:[4026531840]` (Linux's `PROC_NET_INIT_INO`) and
+    whose traversal (`open(..., O_RDONLY)` / `stat`) resolves to a shared
+    read-only initial-network-namespace inode (`0444`, `ino == 4026531840`,
+    empty read, writes `-EROFS`). Deviation: Lumen has one initial network
+    namespace with no `unshare`/`setns` and no separate `nsfs` filesystem, so
+    `/proc/<pid>/ns/net` lives on `procfs` and every process resolves to the
+    same initial net-namespace inode.
 
 ### Boot mount sequence and shell commands (M7)
 
