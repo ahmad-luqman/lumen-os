@@ -167,6 +167,12 @@ jobs:
           LUMEN_GVISOR_REPORT: build/test-results/gvisor-report.json
         run: make test-heavy
 
+      # The gVisor gate always writes its report when it runs (#490); a missing
+      # report after the scenarios ran means it never got that far.
+      - name: Require the gVisor report
+        if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
+        run: test -s build/test-results/gvisor-report.json || { echo '::error::gvisor-report.json missing'; exit 1; }
+
       - name: Heavy feature gate
         if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
         run: PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness status --check --tier heavy
