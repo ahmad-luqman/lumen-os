@@ -9,6 +9,7 @@ import socket
 import subprocess
 import threading
 import time
+import warnings
 from pathlib import Path
 
 import pytest
@@ -527,9 +528,11 @@ def sound_machine(tmp_path, proc, qmp) -> Machine:
 def test_close_waits_for_the_quit(tmp_path, monkeypatch):
     proc = subprocess.Popen(["sleep", "30"])
     wait_entered = threading.Event()
+    waited: list[float | None] = []
     orig_wait = proc.wait
 
     def tracked_wait(timeout=None):
+        waited.append(timeout)
         wait_entered.set()
         return orig_wait(timeout=timeout)
 
@@ -545,10 +548,15 @@ def test_close_waits_for_the_quit(tmp_path, monkeypatch):
         terminator.append(t)
 
     qmp = RecordingQmp(on_command=terminate_once_waiting)
-    sound_machine(tmp_path, proc, qmp).close()
+    m = sound_machine(tmp_path, proc, qmp)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        m.close()
     assert len(terminator) == 1
     terminator[0].join(timeout=5)
     assert wait_entered.is_set()
+    assert waited == [m._scaled(5)[0]]
+    assert not [w for w in caught if "did not quit" in str(w.message)]
     assert proc.returncode == -15
 
 

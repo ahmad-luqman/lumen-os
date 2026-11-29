@@ -207,9 +207,10 @@ class _WatchdogClock:
     without progress so a regression fails instead of hanging.
     """
 
-    def __init__(self, on_sleep, *, real_limit_s: float = 30.0):
+    def __init__(self, on_sleep, *, where: Path | str = "log", real_limit_s: float = 30.0):
         self.now = 0.0
         self._on_sleep = on_sleep
+        self._where = where
         self._real_sleep = time.sleep
         self._real_monotonic = time.monotonic
         self._real_limit_s = real_limit_s
@@ -224,7 +225,7 @@ class _WatchdogClock:
             return
         if self._real_monotonic() >= self._real_deadline:
             raise AssertionError(
-                f"_WatchdogClock waited {self._real_limit_s}s of real time without expected marker"
+                f"marker never appeared in {self._where} after {self._real_limit_s}s of real time"
             )
         self._real_sleep(0.005)
 
@@ -274,7 +275,7 @@ def test_native_runner_resumes_after_timeout_without_replacing_verdicts(
             return False
 
         with monkeypatch.context() as patch:
-            patch.setattr(gvisor, "time", _WatchdogClock(advance))
+            patch.setattr(gvisor, "time", _WatchdogClock(advance, where=log))
             return execute(argv, log, timeout_s, **kwargs)
 
     monkeypatch.setattr(gvisor, "_execute", hanging_attempt_on_fake_clock)
@@ -314,7 +315,7 @@ def test_native_runner_watchdog_outside_case_is_error(tmp_path, monkeypatch, pre
         tmp_path,
         LISTING + "cat <<'EOF'\n" + prefix + f'EOF\n: > "{ready}"\nsleep 30\n',
     )
-    monkeypatch.setattr(gvisor, "time", _WatchdogClock(_advance_when(ready, 10.0)))
+    monkeypatch.setattr(gvisor, "time", _WatchdogClock(_advance_when(ready, 10.0), where=ready))
     run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=5)
     assert "watchdog expired outside a case" in run.errors
     assert not any("exit " in e for e in run.errors)
@@ -328,7 +329,7 @@ def test_native_runner_rejects_partial_listing(tmp_path, monkeypatch, tail, erro
     ready = tmp_path / "ready"
     _fake(tmp_path, f'printf "E.\\n  A\\n"\n: > "{ready}"\n{tail}\n')
     if tail == "sleep 30":
-        monkeypatch.setattr(gvisor, "time", _WatchdogClock(_advance_when(ready, 10.0)))
+        monkeypatch.setattr(gvisor, "time", _WatchdogClock(_advance_when(ready, 10.0), where=ready))
     run = gvisor.run_binary(
         tmp_path,
         "eventfd_test",
@@ -363,7 +364,7 @@ def test_native_runner_listing_has_its_own_timeout(tmp_path, monkeypatch):
             return True
         return False
 
-    clock = _WatchdogClock(advance)
+    clock = _WatchdogClock(advance, where=tmp_path / "logs/eventfd_test.list.log")
 
     def record_timeouts(argv, log, timeout_s, **kwargs):
         timeouts.append(timeout_s)
@@ -731,30 +732,40 @@ def test_watchdog_has_no_whole_binary_ceiling(tmp_path, monkeypatch):
         + 'echo "[       OK ] E.$name (1000 ms)"\n'
         + 'done\necho "[==========] 3 tests from 1 test suite ran. (3000 ms total)"\n',
     )
-    log = tmp_path / "logs/eventfd_test.1.log"
-    released: set[str] = set()
+    execute = gvisor._execute
+    clocks: list[_WatchdogClock] = []
 
-    def advance(clock: _WatchdogClock) -> bool:
-        if not log.exists():
+    def run_on_fake_clock(argv, log, timeout_s, **kwargs):
+        if "--gtest_list_tests" in argv:
+            return execute(argv, log, timeout_s, **kwargs)
+        released: set[str] = set()
+
+        def advance(clock: _WatchdogClock) -> bool:
+            if not log.exists():
+                return False
+            text = log.read_text(errors="replace")
+            for name in ("A", "B", "C"):
+                if name not in released and f"[ RUN      ] E.{name}\n" in text:
+                    # 6s per case (< timeout_s=10), 18s total (> timeout_s=10):
+                    # passes only because _execute resets the deadline per case.
+                    clock.now += 6.0
+                    released.add(name)
+                    (gate / name).touch()
+                    return True
             return False
-        text = log.read_text(errors="replace")
-        for name in ("A", "B", "C"):
-            if name not in released and f"[ RUN      ] E.{name}\n" in text:
-                # 6s per case (< timeout_s=10), 18s total (> timeout_s=10):
-                # passes only because _execute resets the deadline per case.
-                clock.now += 6.0
-                released.add(name)
-                (gate / name).touch()
-                return True
-        return False
 
-    clock = _WatchdogClock(advance)
-    monkeypatch.setattr(gvisor, "time", clock)
+        clock = _WatchdogClock(advance, where=log)
+        clocks.append(clock)
+        with monkeypatch.context() as patch:
+            patch.setattr(gvisor, "time", clock)
+            return execute(argv, log, timeout_s, **kwargs)
+
+    monkeypatch.setattr(gvisor, "_execute", run_on_fake_clock)
     run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=10)
-    assert clock.now == 18.0
     assert run.results == dict.fromkeys(("E.A", "E.B", "E.C"), Outcome.PASS)
     assert not run.errors
     assert not (tmp_path / "logs/eventfd_test.2.log").exists()
+    assert len(clocks) == 1 and clocks[0].now == 18.0
 
 
 def test_native_runner_kills_group_before_reaping(tmp_path, monkeypatch):
