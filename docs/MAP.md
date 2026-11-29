@@ -1480,7 +1480,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   queueing 8 with a 9th waiting, refusal, non-blocking connect states, `poll`
   masks, resets and negative `SO_LINGER` graceful EOF, `AF_UNSPEC`
   disconnect/reconnect on established sockets and listeners, half-close,
-  `SIGPIPE`, and remote echo over `eth0`), `m9_unix` (C1
+  `SIGPIPE`, and remote echo over `eth0`; C8 #485 `stress` for 500 sequential
+  loopback TCP connections, 25 bursts of 8 each over IPv4 (backlog 7) and IPv6
+  (backlog 16) across all CPUs, and
+  loopback throughput measurement), `m9_unix` (C1
   #478: `c1` and `c1-blocked` checks for stream/datagram/seqpacket over
   `socketpair`, `/tmp`/ext4 paths, abstract/autobind, `unlink` while bound,
   `SO_PEERCRED`, stale-node `ECONNREFUSED`, shutdown/EOF/`SIGPIPE`,
@@ -1490,11 +1493,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   failures report a reason),
   `m9_io` (B5 #476: epoll LT/ET/one-shot, nested and fork waits confirmed
   blocked through ps before writes, timeout floors and normal/interrupted
-  pwait mask restoration), `m9_proc` and `dnsd` (B0 skeletons; later issues
+  pwait mask restoration; C8 #485: mixed TCP socket/eventfd/timerfd epoll
+  check and `epoll-stress` for 4 processes x 1000 pipe/eventfd descriptors
+  across all CPUs), `m9_proc` and `dnsd` (B0 skeletons; later issues
   add their checks and C3 implements `dnsd`).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, ICMP and stress; B0 skeleton #471, B2
-  `test_virtio_net_frames` #473, C1 `test_af_unix_and_scm_rights` #478),
+  `test_virtio_net_frames` #473, C1 `test_af_unix_and_scm_rights` #478,
+  C8 `test_connection_and_epoll_stress` #485),
   `test_linux_user.py` (M6/M7 ring-3
   entry, faults, ABI, busybox and `dlopen`), `test_linux_proc.py`
   (processes, `fork`/`exec`/shebangs, signals/`sigaltstack`, signal waits,

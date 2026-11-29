@@ -2594,17 +2594,22 @@ impl WaitQueue {
             // blocked on something else. `cpu` deliberately names the old
             // queue: migration already removed its deadline before moving
             // us. Without migration its timer still cannot run (IRQs off).
-            self.forget(&me);
+            let empty = self.forget(&me);
             if deadline.is_some() {
                 CPUS[cpu].lock().forget_deadline(&me);
             }
             arch::irq::restore(were_on);
+            drop(empty);
         }
     }
 
-    /// Take `me` off the queue, if it is still on.
-    fn forget(&self, me: &Arc<Thread>) {
-        self.waiters.lock().retain(|w| !Arc::ptr_eq(w, me));
+    /// Take `me` off the queue, if it is still on, and return the emptied
+    /// buffer to drop once interrupts are restored (matching `wake_all`, so a
+    /// queue woken via `wake_one` does not keep an empty allocation).
+    fn forget(&self, me: &Arc<Thread>) -> VecDeque<Arc<Thread>> {
+        let mut waiters = self.waiters.lock();
+        waiters.retain(|w| !Arc::ptr_eq(w, me));
+        if waiters.is_empty() && waiters.capacity() > 0 { core::mem::take(&mut *waiters) } else { VecDeque::new() }
     }
 
     /// Wake the longest-waiting thread; whether there was one (a thread

@@ -10,7 +10,7 @@ from lumen_harness.netfix import NetFixture
 from lumen_harness.qemu import EXIT_SUCCESS, SERVICE_ADDRESS, Devices, require_user_network
 from lumen_harness.rootfs import copy_rootfs, debugfs, debugfs_names, e2fsck_check
 from lumen_harness.screen import expect_screen, read_screen
-from lumen_harness.shell import PROMPT, run
+from lumen_harness.shell import PROMPT, heap_line, run, settle_screen_shells
 
 SHELLS = r"INFO  shell: shells? on serial.*; type 'help'\n"
 M9_UNIX = "/usr/local/bin/m9_unix"
@@ -338,15 +338,27 @@ TCP_LOOPBACK_CHECKS = (
 TCP_ECHO_RECORD = re.compile(r"service=echo connection=\d+ echo bytes=1048576 status=EOF")
 
 
-def _m9_net(m, args, checks, timeout=240):
-    """Run `m9_net <args>`; each named check must print `ok`, and it exits 0."""
+def _m9_net(m, args, checks, timeout=240, *, pad=False, program=M9_NET, label=""):
+    """Run `<program> <args>`; each named check must print `ok`, and it exits 0.
+    Returns the serial output captured up to the next prompt."""
     start = len(m.output)
-    m.send_line(f"linux {M9_NET} {args}")
+    cmd = f"linux {program} {args}"
+    if pad:
+        cmd = _pad_cmd(cmd)
+    m.send_line(cmd)
     for check in checks:
-        found = m.expect(re.compile(rf"^(ok|FAIL) {check}[^\r\n]*\r?\n", re.MULTILINE), timeout)
-        assert found.group(1) == "ok", f"{found.group(0).strip()}\n{m.output[start:]}"
-    m.expect(rf"linux: {re.escape(M9_NET)} exit=0 leaked_frames=-?\d+\n", 60)
-    m.expect(PROMPT, 10)
+        found = m.expect(
+            re.compile(
+                rf"^(?:(ok|FAIL) {check}[^\r\n]*|PANIC[^\r\n]*|"
+                rf"linux: {re.escape(program)} exit=(?!0\b)[^\r\n]*)\r?\n",
+                re.MULTILINE,
+            ),
+            timeout,
+        )
+        assert found.group(1) == "ok", f"{label}{found.group(0).strip()}\n{m.output[start:]}"
+    m.expect(rf"linux: {re.escape(program)} exit=0 leaked_frames=-?\d+\n", 60)
+    end = m.expect(PROMPT, 10)
+    return m.output[start : end.start()]
 
 
 def _tcp_over_eth0_and_loopback(m, net):
@@ -382,6 +394,184 @@ def test_ipv4_and_ipv6_tcp_echo(boot, artifacts, tmp_path):
         m.expect(PROMPT, 60)
         _m9_net(m, "tcp", TCP_LOOPBACK_CHECKS)
         _tcp_over_eth0_and_loopback(m, net)
+        assert unexpected_warnings(m.output) == [], m.output
+        m.send_line("exit")
+        assert m.wait_exit(10) == EXIT_SUCCESS
+        m.close()
+
+
+# C8 (#485): SMP network and epoll stress with two-round leak check.
+M9_IO = "/usr/local/bin/m9_io"
+STRESS_NET_CHECKS = (
+    "tcp_500_sequential",
+    "tcp_50_bursts_of_8",
+    "tcp_loopback_throughput",
+)
+STRESS_HISTORY_SLOTS = 100
+STRESS_CMD_LEN = 64
+FREE_FRAMES_RE = re.compile(r"\((\d+) frames of (\d+) free, 4 KiB each;")
+NET_SUMMARY_RE = re.compile(
+    r"^net: open sockets (?P<open>\d+), transport slots (?P<slots>\d+), "
+    r"refill failures (?P<refill>\d+), socket memory (?P<used>\d+)/(?P<limit>\d+)$",
+    re.MULTILINE,
+)
+THROUGHPUT_RE = re.compile(
+    r"^throughput: tcp-loopback bytes=(\d+) ns=(\d+) mib_s=(\d+\.\d+)\r?$", re.MULTILINE
+)
+
+
+def _pad_cmd(cmd: str) -> str:
+    """Pad `cmd` to `STRESS_CMD_LEN` so every distinct line pushed into the
+    full 100-slot serial history ring replaces an identical-size `String`
+    (`History::push` deduplicates consecutive repeated lines)."""
+    assert len(cmd) <= STRESS_CMD_LEN, cmd
+    return cmd.ljust(STRESS_CMD_LEN)
+
+
+def _net_idle_diffs(out: str, mem_limit: int, round_num: int) -> list[str]:
+    """Return every `net` summary field that differs from idle, or `[]` when
+    idle. Any non-zero refill failure fails immediately instead of waiting out
+    the poll timeout."""
+    found = NET_SUMMARY_RE.search(out)
+    if not found:
+        return ["missing `net: open sockets ...` summary line"]
+    refill = int(found["refill"])
+    assert refill == 0, f"round {round_num}: net refill failures={refill} (expected 0):\n{out}"
+    diffs = []
+    for key, label, want in (
+        ("open", "open sockets", 0),
+        ("slots", "transport slots", 0),
+        ("used", "socket memory used", 0),
+        ("limit", "socket memory limit", mem_limit),
+    ):
+        got = int(found[key])
+        if got != want:
+            diffs.append(f"{label}={got} (expected {want})")
+    return diffs
+
+
+def _memory_snapshot(m, round_num: int) -> tuple[int, int, int, int]:
+    """Read exact `(free_frames, heap_mapped, heap_pt_frames, heap_used)` from
+    `mem` and `heap`."""
+    mem_out = run(m, _pad_cmd("mem"), timeout=30)
+    frames = FREE_FRAMES_RE.search(mem_out)
+    assert frames, f"round {round_num}: missing frames line in `mem`:\n{mem_out}"
+    heap_out = run(m, _pad_cmd("heap"), timeout=30)
+    heap = heap_line(heap_out)
+    return int(frames[1]), int(heap["mapped"]), int(heap["pt_frames"]), int(heap["used"])
+
+
+def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
+    """C8 (#485): 500 sequential loopback TCP connections, 25 bursts of 8 each
+    over IPv4 (backlog 7) and IPv6 (backlog 16) loopback, and 4 processes each
+    watching 1000 descriptors (pipes and eventfds) in one epoll set across all
+    4 CPUs. Two rounds run under the leak rule: after each round `net` returns
+    to idle socket memory, and `free_frames + heap_mapped / 4096 +
+    heap_pt_frames` and heap in-use bytes after round 2 equal those after
+    round 1. Loopback throughput is printed and never asserted."""
+    require_user_network()
+    with NetFixture(artifacts=artifacts) as net:
+        disk = net.prepare_image(tmp_path)
+        m = boot(
+            "qemutest",
+            extra=["-smp", "4"],
+            devices=Devices(blk_image=disk, services=net.services, rng=True),
+        )
+        m.expect(SHELLS, 60)
+        m.expect(PROMPT, 60)
+        assert "INFO  smp: 4 CPUs online\n" in m.output, m.output
+        limit_match = re.search(r"INFO  net: lo .*; memory limit (\d+)\n", m.output)
+        assert limit_match, m.output
+        mem_limit = int(limit_match[1])
+
+        # Wait for DHCP and screen shells to settle before round 1 so neither
+        # performs a one-time heap allocation between round 1 and round 2.
+        dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
+        if dhcp_line not in m.output:
+            m.expect(re.escape(dhcp_line), 60)
+        settle_screen_shells(m)
+
+        # Fill the 100-slot serial history ring with fixed-size comments so
+        # every equal-length command in round 1 and round 2 keeps history's
+        # heap footprint constant.
+        for i in range(STRESS_HISTORY_SLOTS):
+            run(m, _pad_cmd(f"# {i}"), timeout=10)
+
+        snapshots: list[tuple[int, int, int, int]] = []
+        throughputs: list[str] = []
+
+        for round_num in (1, 2):
+            label = f"round {round_num}: "
+            net_out = _m9_net(
+                m,
+                f"stress {round_num}",
+                STRESS_NET_CHECKS,
+                timeout=300,
+                pad=True,
+                label=label,
+            )
+            assert "stress: cpus=4\n" in net_out, f"{label}expected 4 CPUs:\n{net_out}"
+            tp = THROUGHPUT_RE.search(net_out)
+            assert tp, f"{label}missing throughput line:\n{net_out}"
+            throughputs.append(tp.group(0).strip())
+
+            io_out = _m9_net(
+                m,
+                f"epoll-stress {round_num}",
+                ("epoll_1000_fds_4_procs",),
+                timeout=300,
+                pad=True,
+                program=M9_IO,
+                label=label,
+            )
+            assert "epoll-stress: cpus=4 procs=4 fds=1000\n" in io_out, (
+                f"{label}missing epoll-stress header:\n{io_out}"
+            )
+
+            net_state, idle = poll(
+                m,
+                lambda: run(m, _pad_cmd("net"), timeout=30),
+                lambda out, r=round_num: not _net_idle_diffs(out, mem_limit, r),
+                timeout=60,
+            )
+            assert idle, (
+                f"round {round_num}: net did not return to idle "
+                f"({', '.join(_net_idle_diffs(net_state, mem_limit, round_num))}):\n{net_state}"
+            )
+            snapshots.append(_memory_snapshot(m, round_num))
+
+        (frames_r1, mapped_r1, pt_r1, used_r1), (frames_r2, mapped_r2, pt_r2, used_r2) = snapshots
+        assert mapped_r1 % 4096 == 0 and mapped_r2 % 4096 == 0, snapshots
+        total_r1 = frames_r1 + mapped_r1 // 4096 + pt_r1
+        total_r2 = frames_r2 + mapped_r2 // 4096 + pt_r2
+        print(
+            f"\nC8 stress: round1(frames={frames_r1}, heap_mapped={mapped_r1}, heap_pt={pt_r1}, "
+            f"heap_used={used_r1}, frames+heap={total_r1}) "
+            f"round2(frames={frames_r2}, heap_mapped={mapped_r2}, heap_pt={pt_r2}, "
+            f"heap_used={used_r2}, frames+heap={total_r2}) "
+            f"throughputs={throughputs}"
+        )
+        detail = (
+            f"round 1: free_frames={frames_r1}, heap_mapped={mapped_r1}, heap_pt={pt_r1}, "
+            f"heap_used={used_r1}, frames+heap={total_r1}; "
+            f"round 2: free_frames={frames_r2}, heap_mapped={mapped_r2}, heap_pt={pt_r2}, "
+            f"heap_used={used_r2}, frames+heap={total_r2}"
+        )
+        if total_r2 != total_r1:
+            delta = total_r2 - total_r1
+            direction = "lost" if delta < 0 else "gained"
+            raise AssertionError(
+                f"frames+heap total differs ({direction} {abs(delta)} frames outside the heap) "
+                f"between round 1 and round 2 ({detail})"
+            )
+        if used_r2 != used_r1:
+            used_delta = used_r2 - used_r1
+            mapped_delta = mapped_r2 - mapped_r1
+            raise AssertionError(
+                f"heap in-use differs by {used_delta:+d} bytes between round 1 and round 2 "
+                f"(heap_mapped delta {mapped_delta:+d} bytes; {detail})"
+            )
+        assert CRASH_BEGIN not in m.output
         assert unexpected_warnings(m.output) == [], m.output
         m.send_line("exit")
         assert m.wait_exit(10) == EXIT_SUCCESS

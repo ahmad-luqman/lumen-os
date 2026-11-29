@@ -13794,9 +13794,11 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     blocked; a "pending before the call" check blocks it first and sends
     it before the call.
   - A leak check runs two rounds of the same load: after each, it polls
-    the `net` command until socket memory is back to idle, and then the
-    free-frame count and the heap's in-use bytes after round 2 must equal
-    those after round 1 (round 1 absorbs one-time growth).
+    the `net` command until socket memory is back to idle, and then
+    `free_frames + heap_mapped / 4096 + heap_pt_frames` (accounting for
+    on-demand heap growth and its page-table frames) and the heap's
+    in-use bytes after round 2 must equal those after round 1 (round 1
+    absorbs one-time growth).
   - A negative check has a positive control.
 
 **What each test checks** (each check tagged with the issue that adds it):
@@ -13998,7 +14000,8 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   - one epoll set over 1000 descriptors (pipes and eventfds) per process
     in 4 processes;
   - two rounds of that load under the leak rule above (socket memory back
-    to idle; frames and heap in-use bytes equal after both rounds);
+    to idle; `free_frames + heap_mapped / 4096 + heap_pt_frames` and heap
+    in-use bytes equal after both rounds);
   - loopback throughput is printed and recorded in the PR, never
     asserted.
 - The gates (D1–D4):

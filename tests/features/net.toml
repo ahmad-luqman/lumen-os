@@ -210,3 +210,12 @@ tests = [
     "ktest:lumen_kernel::net::tcp::tcp_epipe_raises_sigpipe_unless_msg_nosignal",
     "scenario:test_net::test_ipv4_and_ipv6_tcp_echo",
 ]
+
+# C8 (#485): SMP network and epoll stress, and mixed epoll set.
+[[feature]]
+name = "Network and epoll SMP stress (500 sequential loopback connections, 50 bursts of 8, 4 processes x 1000 epoll descriptors, two-round leak check) and mixed socket/eventfd/timerfd epoll set (#485, C8)"
+milestone = "M9"
+tests = [
+    "scenario:test_net::test_connection_and_epoll_stress",
+    "scenario:test_linux_io::test_epoll_edge_and_level_triggered",
+]

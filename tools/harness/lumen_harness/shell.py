@@ -198,7 +198,8 @@ def wait_for_output(m: Machine, start: int, pattern: str, timeout: float = 10) -
 # "in N blocks" part.
 HEAP_LINE = re.compile(
     r"^heap: (?P<mapped>\d+) bytes mapped at (?P<base>0x[0-9a-f]+), (?P<used>\d+) used in "
-    r"(?P<live>\d+) allocations, (?P<free>\d+) free in (?P<blocks>\d+) blocks \(largest (?P<largest>\d+)\)"
+    r"(?P<live>\d+) allocations, (?P<free>\d+) free in (?P<blocks>\d+) blocks "
+    r"\(largest (?P<largest>\d+)\), (?P<pt_frames>\d+) pt frames"
     r"(?:; last growth failed for (?P<fail_size>\d+) bytes \(align (?P<fail_align>\d+)\): (?P<error>.+))?$",
     re.MULTILINE,
 )
@@ -210,3 +211,25 @@ def heap_line(text: str) -> dict[str, str]:
     m = HEAP_LINE.search(text)
     assert m, f"no heap line in:\n{text}"
     return m.groupdict()
+
+
+# The screen shells' threads (`SCREEN_THREADS` in kernel/src/shell/mod.rs).
+SCREEN_SHELLS = ("shell-vt1", "shell-vt2", "shell-vt3", "shell-vt4")
+# `top`'s row for a screen shell (`render` in kernel/src/shell/sysinfo.rs:
+# name, id, CPU, state).
+SCREEN_SHELL_ROW = re.compile(r"^  (?P<name>shell-vt\d) +\d+ +\d+ +(?P<state>\w+) ", re.MULTILINE)
+
+
+def settle_screen_shells(m: Machine, *, attempts: int = 10, timeout: float = 30) -> None:
+    """Wait until every screen shell is blocked for a key, not mid-allocation
+    (`top 1` shows each `blocked`)."""
+    seen = []
+    for _ in range(attempts):
+        out = run(m, "top 1", timeout=timeout)
+        states = {row["name"]: row["state"] for row in SCREEN_SHELL_ROW.finditer(out)}
+        seen.append(states)
+        if all(states.get(name) == "blocked" for name in SCREEN_SHELLS):
+            return
+    raise AssertionError(
+        f"the screen shells weren't all blocked for a key in {attempts} `top 1`s: {seen}"
+    )
