@@ -60,6 +60,13 @@ EXIT_CRASH = (0x12 << 1) | 1  # 37
 
 # Outside slirp's gateway, DNS proxy, and default DHCP leases.
 SERVICE_ADDRESS = "10.0.2.100"
+DHCP_LEASE_LINE = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
+
+
+def wait_dhcp_lease(m: Machine, timeout: float = 60) -> None:
+    """Wait until `eth0` logs its restricted-slirp DHCPv4 lease on serial."""
+    if DHCP_LEASE_LINE not in m.output:
+        m.expect(re.escape(DHCP_LEASE_LINE), timeout)
 
 
 class Service(NamedTuple):

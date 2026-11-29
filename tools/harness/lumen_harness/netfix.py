@@ -58,6 +58,7 @@ import subprocess
 import tarfile
 import tempfile
 import threading
+from collections.abc import Mapping
 from contextlib import ExitStack
 from functools import lru_cache
 from pathlib import Path
@@ -268,6 +269,7 @@ class NetFixture:
     body exception without replacing it. A fixture
     is single-use; compose ``Devices`` with its ``services`` tuple of ``Service``
     values. ``SERVICE_PORTS`` maps names to ports (repo and https share 443).
+    ``versions`` maps each pinned package name in the lockfile to its version.
     """
 
     def __init__(
@@ -281,6 +283,7 @@ class NetFixture:
         self.packages = packages or BUILD_DIR / "deps/alpine-packages"
         self.artifacts = artifacts
         self.errors: list[str] = []
+        self.versions: Mapping[str, str] = MappingProxyType({})
         self._servers: list[_Server] = []
         self._stack = ExitStack()
         self._entered = False
@@ -374,6 +377,7 @@ class NetFixture:
     def _repository(self) -> None:
         al = _alpine()
         packages = al.parse_lock(self.lockfile.read_text()).packages
+        self.versions = MappingProxyType({package.name: package.version for package in packages})
         repo = self.web / "repo/x86_64"
         repo.mkdir(parents=True)
         entries = []

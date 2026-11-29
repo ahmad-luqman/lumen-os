@@ -1347,11 +1347,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `move_pointer`/`click` for the tablet; #453: restricted IPv4 user networking,
   `Devices.services` TCP guest forwards to per-run Unix sockets (`Service`
   port/path tuples), `_user_netdev` shared option builder,
-  `require_user_network` slirp capability check, `user_network_probe_args`
+  `require_user_network` slirp capability check, `wait_dhcp_lease` /
+  `DHCP_LEASE_LINE` (#487), `user_network_probe_args`
   for CPU-free Ethernet injection tests: UDP is dropped; TCP outside guestfwd
   is reset), `netfix.py` (#453: `NetFixture`,
   HTTP/HTTPS/TCP echo on private Unix sockets, `SERVICE_PORTS` names the ports
-  (repo shares HTTPS), `net.socket(name)` looks up a socket, and `net.services`
+  (repo shares HTTPS), `net.socket(name)` looks up a socket, `net.versions`
+  exposes pinned lockfile package versions (#487), and `net.services`
   composes with a scenario's `Devices`;
   one relay per connection, no idle deadlines; guest EOF drains replies,
   service EOF drains/drops late guest bytes; expected disconnects are informational;
@@ -1610,10 +1612,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `test_alpine.py` (Alpine minirootfs coreutils plus M8's D1 `ash` #393,
   D2 `gcc`/`g++`/`make` #394, D3 `git`/`sqlite3` and `vim` over `ptyrun`
   #395 gates, M9's D1 `apk`/`curl` HTTPS gate #487, and #355's allocation
-  check on both images, no leaked blocks), `test_conformance.py` (D4 musl `libc-test` core against
-  `tests/conformance/libc-test-xfail.txt`, #396), and `test_smp.py`
-  (incl. MT stress, #390). `tests/harness/`: harness self-tests
-  (incl. `test_rootfs.py`, `test_rootfs_dev.py`, `test_libctest.py`,
+  check on both images, no leaked blocks), `test_conformance.py` (D4 musl
+  `libc-test` core against `tests/conformance/libc-test-xfail.txt`, #396),
+  and `test_smp.py` (incl. MT stress, #390). `tests/harness/`: harness
+  self-tests (incl. `test_rootfs.py`, `test_rootfs_dev.py`, `test_libctest.py`,
   `test_syscalls.py`, `test_census_dns.py`, `test_ci_config.py`),
   and `test_scenario_typing.py`, a lint: a raw key in a scenario needs
   `# unconfirmed: <why>`, and lumen_harness types raw only where it

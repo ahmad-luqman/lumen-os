@@ -24,7 +24,13 @@ from pathlib import Path
 import pytest
 from lumen_harness import BUILD_DIR, REPO_ROOT, netfix, rootfs
 from lumen_harness.netfix import APK_KEY_NAME, SERVICE_PORTS, NetFixture
-from lumen_harness.qemu import SERVICE_ADDRESS, Devices, qemu_binary
+from lumen_harness.qemu import (
+    DHCP_LEASE_LINE,
+    SERVICE_ADDRESS,
+    Devices,
+    qemu_binary,
+    wait_dhcp_lease,
+)
 from netfix_fakes import archive
 
 
@@ -405,10 +411,12 @@ def test_repository_serves_the_pinned_package_cache():
         with tarfile.open(net.apk_index, "r:gz") as tar:
             index = tar.extractfile("APKINDEX").read().decode()
         lines = (REPO_ROOT / "tools/alpine-packages.lock").read_text().splitlines()
+        expected_versions = {}
         for line in lines:
             if line.startswith("#"):
                 continue
             name, version, _, checksum = line.split()
+            expected_versions[name] = version
             assert f"P:{name}\nV:{version}\n" in index
             package = f"{name}-{version}.apk"
             assert (net.web / "repo/x86_64" / package).samefile(
@@ -417,6 +425,7 @@ def test_repository_serves_the_pinned_package_cache():
             status, data = get(net, "/repo/x86_64/" + package)
             assert status == 200 and hashlib.sha256(data).hexdigest() == checksum
             assert data == (BUILD_DIR / "deps/alpine-packages" / package).read_bytes()
+        assert dict(net.versions) == expected_versions
 
 
 def test_relay_drains_guest_after_server_eof(tmp_path):
@@ -849,3 +858,31 @@ def test_fixture_missing_openssl_override_is_actionable(packages, tmp_path, monk
     assert "install openssl@3 or set LUMEN_OPENSSL" in message
     assert str(missing) in message
     assert not net.directory.exists()
+
+
+def test_fixture_versions_exposes_immutable_lock_mapping(packages):
+    net = NetFixture(**packages)
+    assert dict(net.versions) == {}
+    with net:
+        assert dict(net.versions) == {"hello": "1.0-r0"}
+        assert net.versions["hello"] == "1.0-r0"
+        with pytest.raises(TypeError):
+            net.versions["hello"] = "2.0-r0"  # type: ignore[index]
+
+
+def test_wait_dhcp_lease_skips_expect_when_present_and_waits_otherwise():
+    class FakeMachine:
+        def __init__(self, output: str):
+            self.output = output
+            self.calls: list[tuple[str, float]] = []
+
+        def expect(self, pattern: str, timeout: float) -> None:
+            self.calls.append((pattern, timeout))
+
+    already = FakeMachine(f"[    0.40] {DHCP_LEASE_LINE}lumen> ")
+    wait_dhcp_lease(already, timeout=45)
+    assert already.calls == []
+
+    pending = FakeMachine("lumen> ")
+    wait_dhcp_lease(pending, timeout=45)
+    assert pending.calls == [(re.escape(DHCP_LEASE_LINE), 45)]
