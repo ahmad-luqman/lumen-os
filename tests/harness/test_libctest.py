@@ -869,7 +869,7 @@ def test_run_native_refuses_a_dynamic_test_without_a_loader(tmp_path):
 
 
 @pytest.fixture(scope="module")
-def _ipc_runtest(tmp_path_factory) -> Path:
+def ipc_runtest(tmp_path_factory) -> Path:
     runtest = tmp_path_factory.mktemp("ipc-runtest") / "runtest"
     runtest.write_text(
         '#!/bin/sh\nfor test in "$@"; do :; done\n'
@@ -888,7 +888,7 @@ def _ipc_runtest(tmp_path_factory) -> Path:
 @pytest.mark.parametrize("first", ["status 1", "timed out", "internal"])
 @pytest.mark.parametrize("second", ["pass", "status 1", "timed out", "internal"])
 def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
-    tmp_path, monkeypatch, _ipc_runtest, first, second
+    tmp_path, monkeypatch, ipc_runtest, first, second
 ):
     ipc = {
         f"src/functional/ipc_{kind}{suffix}.exe"
@@ -900,7 +900,7 @@ def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
     runtest = tmp_path / libctest.RUNTEST
     runtest.parent.mkdir(parents=True)
     log = tmp_path / "calls"
-    runtest.symlink_to(_ipc_runtest)
+    runtest.symlink_to(ipc_runtest)
     monkeypatch.setenv("IPC_FIRST", first)
     monkeypatch.setenv("IPC_SECOND", second)
     monkeypatch.setenv("IPC_LOG", str(log))

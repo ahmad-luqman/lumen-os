@@ -72,7 +72,7 @@ def test_tcg_rerun_only_reruns_failed_scenarios():
 
 
 @pytest.fixture(scope="module")
-def _rerun_uv_stub_dir(tmp_path_factory) -> Path:
+def rerun_uv_stub_dir(tmp_path_factory) -> Path:
     root = tmp_path_factory.mktemp("ci-uv-stub")
     stub = root / "uv"
     stub.write_text(
@@ -109,7 +109,7 @@ def run_rerun_step(
     )
 
 
-def test_tcg_rerun_step_annotates_every_outcome(tmp_path, _rerun_uv_stub_dir):
+def test_tcg_rerun_step_annotates_every_outcome(tmp_path, rerun_uv_stub_dir):
     outcomes = {
         0: "::notice::the scenarios that failed under KVM passed under TCG",
         1: "",
@@ -118,7 +118,7 @@ def test_tcg_rerun_step_annotates_every_outcome(tmp_path, _rerun_uv_stub_dir):
         127: "::warning::TCG re-run broke (pytest exit 127)",
     }
     for code, annotation in outcomes.items():
-        step = run_rerun_step(tmp_path, _rerun_uv_stub_dir, code)
+        step = run_rerun_step(tmp_path, rerun_uv_stub_dir, code)
         # Never fatal: the job is red already; the step only adds evidence.
         assert step.returncode == 0, (code, step.stdout, step.stderr)
         assert step.stdout.startswith(annotation) if annotation else step.stdout == "", (
@@ -126,7 +126,7 @@ def test_tcg_rerun_step_annotates_every_outcome(tmp_path, _rerun_uv_stub_dir):
             step.stdout,
         )
     errors = run_rerun_step(
-        tmp_path, _rerun_uv_stub_dir, 1, junit='<testsuite errors="2" failures="0"></testsuite>'
+        tmp_path, rerun_uv_stub_dir, 1, junit='<testsuite errors="2" failures="0"></testsuite>'
     )
     assert "::warning::the TCG re-run had setup errors" in errors.stdout, errors.stdout
     # The command it ran: the failed scenarios only, under TCG, into its own root.
@@ -578,7 +578,7 @@ def test_junit_commit_stamp_covers_failed_empty_and_xdist_runs(tmp_path, workers
 
 
 @pytest.fixture(scope="module")
-def _heavy_git_stub_dir(tmp_path_factory) -> Path:
+def heavy_git_stub_dir(tmp_path_factory) -> Path:
     root = tmp_path_factory.mktemp("ci-git-stub")
     stub = root / "git"
     stub.write_text(
@@ -636,14 +636,14 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
     ],
 )
 def test_heavy_pr_filter_selects_only_relevant_changes(
-    tmp_path, _heavy_git_stub_dir, path, patch, needed
+    tmp_path, heavy_git_stub_dir, path, patch, needed
 ):
     revision = "origin/main...HEAD"
     responses = {
         ("diff", "--no-ext-diff", "--name-only", "-z", revision, "--"): path + "\0",
         ("diff", "--no-ext-diff", "--unified=0", revision, "--", path): patch,
     }
-    run, output = run_heavy_filter(tmp_path, _heavy_git_stub_dir, responses)
+    run, output = run_heavy_filter(tmp_path, heavy_git_stub_dir, responses)
     assert run.returncode == 0, run.stdout + run.stderr
     assert output == f"run={str(needed).lower()}\n"
     if not needed:
@@ -652,7 +652,7 @@ def test_heavy_pr_filter_selects_only_relevant_changes(
 
 @pytest.mark.parametrize("target", ["test-heavy", "status", "status-check", "test-host", "build"])
 def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
-    tmp_path, _heavy_git_stub_dir, target
+    tmp_path, heavy_git_stub_dir, target
 ):
     before = "build:\n\tbuild\ntest-host:\n\thost\nstatus:\n\twrite\nstatus-check:\n\tcheck\ntest-heavy:\n\theavy\n"
     after = before.replace(target + ":\n\t", target + ":\n\tchanged ")
@@ -664,20 +664,20 @@ def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
         ("show", "HEAD:Makefile"): after,
         ("diff", "--no-ext-diff", "--unified=0", revision, "--", "Makefile"): "",
     }
-    run, output = run_heavy_filter(tmp_path, _heavy_git_stub_dir, responses)
+    run, output = run_heavy_filter(tmp_path, heavy_git_stub_dir, responses)
     assert run.returncode == 0, run.stdout + run.stderr
     assert output == f"run={str(target in ('test-heavy', 'status', 'status-check')).lower()}\n"
 
 
 @pytest.mark.parametrize("event", ["workflow_dispatch", "schedule"])
-def test_heavy_manual_and_nightly_runs_bypass_the_diff(tmp_path, _heavy_git_stub_dir, event):
-    run, output = run_heavy_filter(tmp_path, _heavy_git_stub_dir, {}, event=event, git_fails=True)
+def test_heavy_manual_and_nightly_runs_bypass_the_diff(tmp_path, heavy_git_stub_dir, event):
+    run, output = run_heavy_filter(tmp_path, heavy_git_stub_dir, {}, event=event, git_fails=True)
     assert run.returncode == 0, run.stdout + run.stderr
     assert output == "run=true\n"
     assert not (tmp_path / "git.calls").exists()
 
 
-def test_heavy_pr_filter_git_failure_is_not_a_successful_skip(tmp_path, _heavy_git_stub_dir):
-    run, output = run_heavy_filter(tmp_path, _heavy_git_stub_dir, {}, git_fails=True)
+def test_heavy_pr_filter_git_failure_is_not_a_successful_skip(tmp_path, heavy_git_stub_dir):
+    run, output = run_heavy_filter(tmp_path, heavy_git_stub_dir, {}, git_fails=True)
     assert run.returncode != 0
     assert output == ""

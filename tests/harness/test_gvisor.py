@@ -197,17 +197,18 @@ def test_native_runner_checks_listing_exit_and_cleans_environment(tmp_path, monk
 
 
 class _WatchdogClock:
-    """Drop-in replacement for `gvisor.time` in `gvisor._execute` watchdog tests.
+    """Partial `gvisor.time` stand-in for `gvisor._execute` watchdog tests.
 
-    Real wall-clock time never expires a watchdog: `monotonic()` returns `now`,
-    and `sleep()` calls `on_sleep(self)` to advance `now` only after the child
-    has written its expected output/marker. While waiting for that marker,
-    `sleep()` yields to the OS scheduler via a short real `time.sleep(0.005)`,
-    and raises `AssertionError` after `real_limit_s` (30 s floor) of real time
-    without progress so a regression fails instead of hanging.
+    Replaces only `monotonic` and `sleep`. Real wall-clock time never expires a
+    watchdog: `monotonic()` returns `now`, and `sleep()` calls `on_sleep(self)`
+    to advance `now` only after the child has written its expected
+    output/marker. While waiting for that marker, `sleep()` yields to the OS
+    scheduler via a short real `time.sleep(0.005)`, and raises `AssertionError`
+    after `real_limit_s` (default 30 s real-time cap) without progress so a
+    regression fails instead of hanging.
     """
 
-    def __init__(self, on_sleep, *, where: Path | str = "log", real_limit_s: float = 30.0):
+    def __init__(self, on_sleep, *, where: Path | str, real_limit_s: float = 30.0):
         self.now = 0.0
         self._on_sleep = on_sleep
         self._where = where
@@ -225,13 +226,13 @@ class _WatchdogClock:
             return
         if self._real_monotonic() >= self._real_deadline:
             raise AssertionError(
-                f"marker never appeared in {self._where} after {self._real_limit_s}s of real time"
+                f"no progress for {self._real_limit_s}s of real time (watching {self._where})"
             )
         self._real_sleep(0.005)
 
 
-def _advance_when(path: Path, by: float):
-    """Return a `_WatchdogClock` callback that advances `now` once `path` exists."""
+def _clock_advancing_when(path: Path, by: float) -> _WatchdogClock:
+    """Return a `_WatchdogClock` that adds `by` on every sleep once `path` exists."""
 
     def advance(clock: _WatchdogClock) -> bool:
         if path.exists():
@@ -239,7 +240,22 @@ def _advance_when(path: Path, by: float):
             return True
         return False
 
-    return advance
+    return _WatchdogClock(advance, where=path)
+
+
+def _patch_execute_clock(monkeypatch, clock_for):
+    """Run `gvisor._execute` with the fake clock returned by `clock_for(argv, log, timeout_s)`."""
+    execute = gvisor._execute
+
+    def wrapped(argv, log, timeout_s, **kwargs):
+        clock = clock_for(argv, log, timeout_s)
+        if clock is None:
+            return execute(argv, log, timeout_s, **kwargs)
+        with monkeypatch.context() as patch:
+            patch.setattr(gvisor, "time", clock)
+            return execute(argv, log, timeout_s, **kwargs)
+
+    monkeypatch.setattr(gvisor, "_execute", wrapped)
 
 
 @pytest.mark.parametrize("filtered", [False, True])
@@ -262,11 +278,10 @@ def test_native_runner_resumes_after_timeout_without_replacing_verdicts(
         + "cat <<'EOF'\n[==========] Running 3 tests from 1 test suite.\n"
         + "[ RUN      ] E.A\n[       OK ] E.A (0 ms)\n[ RUN      ] E.B\nEOF\nsleep 30\n",
     )
-    execute = gvisor._execute
 
-    def hanging_attempt_on_fake_clock(argv, log, timeout_s, **kwargs):
+    def clock_for(argv, log, timeout_s):
         if log.name != "eventfd_test.1.log":
-            return execute(argv, log, timeout_s, **kwargs)
+            return None
 
         def advance(clock: _WatchdogClock) -> bool:
             if log.exists() and "[ RUN      ] E.B\n" in log.read_text(errors="replace"):
@@ -274,11 +289,9 @@ def test_native_runner_resumes_after_timeout_without_replacing_verdicts(
                 return True
             return False
 
-        with monkeypatch.context() as patch:
-            patch.setattr(gvisor, "time", _WatchdogClock(advance, where=log))
-            return execute(argv, log, timeout_s, **kwargs)
+        return _WatchdogClock(advance, where=log)
 
-    monkeypatch.setattr(gvisor, "_execute", hanging_attempt_on_fake_clock)
+    _patch_execute_clock(monkeypatch, clock_for)
     filters = {"eventfd_test": {"E.A", "E.B", "E.C"}} if filtered else None
     run = gvisor.run_binary(
         tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=5, filters=filters
@@ -315,7 +328,7 @@ def test_native_runner_watchdog_outside_case_is_error(tmp_path, monkeypatch, pre
         tmp_path,
         LISTING + "cat <<'EOF'\n" + prefix + f'EOF\n: > "{ready}"\nsleep 30\n',
     )
-    monkeypatch.setattr(gvisor, "time", _WatchdogClock(_advance_when(ready, 10.0), where=ready))
+    monkeypatch.setattr(gvisor, "time", _clock_advancing_when(ready, 10.0))
     run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=5)
     assert "watchdog expired outside a case" in run.errors
     assert not any("exit " in e for e in run.errors)
@@ -329,7 +342,7 @@ def test_native_runner_rejects_partial_listing(tmp_path, monkeypatch, tail, erro
     ready = tmp_path / "ready"
     _fake(tmp_path, f'printf "E.\\n  A\\n"\n: > "{ready}"\n{tail}\n')
     if tail == "sleep 30":
-        monkeypatch.setattr(gvisor, "time", _WatchdogClock(_advance_when(ready, 10.0), where=ready))
+        monkeypatch.setattr(gvisor, "time", _clock_advancing_when(ready, 10.0))
     run = gvisor.run_binary(
         tmp_path,
         "eventfd_test",
@@ -351,7 +364,7 @@ def test_native_runner_listing_has_its_own_timeout(tmp_path, monkeypatch):
         + GOOD
         + "EOF\n",
     )
-    execute, timeouts = gvisor._execute, []
+    timeouts: list[float] = []
     released = False
 
     def advance(clock: _WatchdogClock) -> bool:
@@ -366,15 +379,11 @@ def test_native_runner_listing_has_its_own_timeout(tmp_path, monkeypatch):
 
     clock = _WatchdogClock(advance, where=tmp_path / "logs/eventfd_test.list.log")
 
-    def record_timeouts(argv, log, timeout_s, **kwargs):
+    def clock_for(argv, log, timeout_s):
         timeouts.append(timeout_s)
-        if "--gtest_list_tests" in argv:
-            with monkeypatch.context() as patch:
-                patch.setattr(gvisor, "time", clock)
-                return execute(argv, log, timeout_s, **kwargs)
-        return execute(argv, log, timeout_s, **kwargs)
+        return clock if "--gtest_list_tests" in argv else None
 
-    monkeypatch.setattr(gvisor, "_execute", record_timeouts)
+    _patch_execute_clock(monkeypatch, clock_for)
     run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=5)
     assert clock.now == 10.0
     assert run.results == {"E.A": Outcome.PASS} and not run.errors
@@ -732,12 +741,11 @@ def test_watchdog_has_no_whole_binary_ceiling(tmp_path, monkeypatch):
         + 'echo "[       OK ] E.$name (1000 ms)"\n'
         + 'done\necho "[==========] 3 tests from 1 test suite ran. (3000 ms total)"\n',
     )
-    execute = gvisor._execute
     clocks: list[_WatchdogClock] = []
 
-    def run_on_fake_clock(argv, log, timeout_s, **kwargs):
+    def clock_for(argv, log, timeout_s):
         if "--gtest_list_tests" in argv:
-            return execute(argv, log, timeout_s, **kwargs)
+            return None
         released: set[str] = set()
 
         def advance(clock: _WatchdogClock) -> bool:
@@ -756,11 +764,9 @@ def test_watchdog_has_no_whole_binary_ceiling(tmp_path, monkeypatch):
 
         clock = _WatchdogClock(advance, where=log)
         clocks.append(clock)
-        with monkeypatch.context() as patch:
-            patch.setattr(gvisor, "time", clock)
-            return execute(argv, log, timeout_s, **kwargs)
+        return clock
 
-    monkeypatch.setattr(gvisor, "_execute", run_on_fake_clock)
+    _patch_execute_clock(monkeypatch, clock_for)
     run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=10)
     assert run.results == dict.fromkeys(("E.A", "E.B", "E.C"), Outcome.PASS)
     assert not run.errors
@@ -1174,7 +1180,7 @@ def test_host_identity_records_linux_capability_masks(tmp_path, monkeypatch):
 
 
 @pytest.fixture(scope="module")
-def _fake_netns_bin(tmp_path_factory):
+def fake_netns_bin(tmp_path_factory):
     """Static unshare/ip stubs built once per module (reading per-test trace/counter
     paths from the environment)."""
     tools = tmp_path_factory.mktemp("netns-tools")
@@ -1199,12 +1205,12 @@ def _fake_netns_bin(tmp_path_factory):
 
 
 @pytest.fixture
-def fake_netns(tmp_path, monkeypatch, _fake_netns_bin):
+def fake_netns(tmp_path, monkeypatch, fake_netns_bin):
     """Exercise the real wrapper on macOS without changing any host networking."""
     trace, counter = tmp_path / "netns.trace", tmp_path / "netns.counter"
     monkeypatch.setenv("FAKE_NETNS_TRACE", str(trace))
     monkeypatch.setenv("FAKE_NETNS_COUNTER", str(counter))
-    monkeypatch.setenv("PATH", f"{_fake_netns_bin}:{os.environ['PATH']}")
+    monkeypatch.setenv("PATH", f"{fake_netns_bin}:{os.environ['PATH']}")
     return trace
 
 

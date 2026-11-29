@@ -1194,6 +1194,11 @@ def _stub_bin_dir() -> Path:
     return _STUB_BIN_DIR
 
 
+def _curl_stub_state(tmp_path: Path) -> Path:
+    """Per-test state directory passed to CURL_STUB via `$LUMEN_CURL_STUB_DIR`."""
+    return tmp_path / "curl-stub"
+
+
 def _prepare_curl_stub_state(state_dir: Path, answer: str | None = None) -> None:
     """Create the per-test state directory read via `$LUMEN_CURL_STUB_DIR`."""
     state_dir.mkdir(exist_ok=True)
@@ -1216,13 +1221,13 @@ def _run_fetch(
     `fallback` of None leaves LUMEN_APK_FALLBACK unset (the real durable
     mirror, which only CURL_STUB answers, as `answer` says), and `unset`
     takes variables out."""
-    bin_dir = tmp_path / "bin"
-    _prepare_curl_stub_state(bin_dir, answer)
+    stub_state = _curl_stub_state(tmp_path)
+    _prepare_curl_stub_state(stub_state, answer)
     stub_dir = _stub_bin_dir()
     env = {
         **os.environ,
         "PATH": f"{stub_dir}{os.pathsep}{os.environ['PATH']}",
-        "LUMEN_CURL_STUB_DIR": str(bin_dir),
+        "LUMEN_CURL_STUB_DIR": str(stub_state),
         "LUMEN_APK_CDN": f"file://{tmp_path}/cdn" if cdn is None else cdn,
         "LUMEN_APK_MIRROR": mirror,
         "LUMEN_PYTHON": sys.executable,
@@ -1254,13 +1259,13 @@ def _assert_fetched(out: Path) -> None:
 
 def _curl_args(tmp_path: Path) -> list[str]:
     """Each curl call's arguments, as CURL_STUB logged them."""
-    log = tmp_path / "bin/args"
+    log = _curl_stub_state(tmp_path) / "args"
     return log.read_text().splitlines() if log.exists() else []
 
 
 def _offline_urls(tmp_path: Path) -> list[str]:
     """The URLs CURL_STUB answered instead of the network."""
-    log = tmp_path / "bin/urls"
+    log = _curl_stub_state(tmp_path) / "urls"
     return log.read_text().splitlines() if log.exists() else []
 
 
@@ -1822,7 +1827,7 @@ def test_fetch_caps_each_try_with_lumen_apk_max_time(tmp_path):
     assert proc.returncode == 0, proc.stderr
     args = _curl_args(tmp_path)
     assert len(args) == 2 and all(" --max-time 7 " in a for a in args)
-    (tmp_path / "bin/args").unlink()
+    (_curl_stub_state(tmp_path) / "args").unlink()
     shutil.rmtree(tmp_path / "repo/build")
     assert _run_fetch(script, tmp_path, env_extra={"LUMEN_APK_MAX_TIME": ""}).returncode == 0
     assert not any("--max-time" in a for a in _curl_args(tmp_path))

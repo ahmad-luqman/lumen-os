@@ -1,7 +1,6 @@
 """Offline service, trust, package and lifetime checks for #453 (no guest driver)."""
 
 import base64
-import contextlib
 import errno
 import gzip
 import hashlib
@@ -636,41 +635,27 @@ def test_relay_with_unwritable_log_still_carries_traffic(packages, tmp_path):
 def echo_net(packages_readonly):
     """Shared NetFixture for parametrized relay disconnect tests.
 
-    Not read-only: tests connect to its echo service and mutate its logs and
-    ``errors`` list. Each test clears ``errors`` at start (after waiting for any
-    previous handler to finish) so a failure cannot cascade to later cases, and
-    waits for ``echo_net.wait_idle()`` before asserting ``not echo_net.errors``
-    so late handler errors land on the test that caused them. Error-path (EIO)
-    cases use a per-test ``NetFixture`` instead for full isolation.
+    Not read-only: tests connect to its echo service and append to its logs and
+    ``errors`` list. Each test records ``before = echo_net.accepted("echo")``
+    and ``start = len(echo_net.errors)`` at start, waits on
+    ``echo_net.wait_idle(service="echo", min_accepted=before + 1)`` so its own
+    connection has been accepted and finished before checking
+    ``echo_net.errors[start:] == []`` (never clearing ``errors``, so anything
+    later still fails teardown). Error-path (EIO) cases run in their own test
+    with a per-test ``NetFixture`` for full isolation.
     """
     with NetFixture(**packages_readonly) as net:
         yield net
 
 
-@pytest.mark.parametrize("operation", ["recv", "sendall", "shutdown"])
-@pytest.mark.parametrize(
-    "code", [errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN, errno.EINVAL, errno.EIO]
-)
-def test_relay_receiver_disconnects_and_failures(
-    packages_readonly, echo_net, monkeypatch, caplog, operation, code
-):
-    caplog.set_level(logging.INFO, logger="lumen_harness.netfix.relay")
-    with contextlib.ExitStack() as stack:
-        if code == errno.EIO:
-            # Error-path cases get an isolated per-test fixture.
-            net = stack.enter_context(NetFixture(**packages_readonly))
-        else:
-            net = echo_net
-            assert net.wait_idle()
-            net.errors.clear()
-        guest, peer = socket.socketpair()
-        stack.enter_context(guest)
-        stack.enter_context(peer)
+def _inject_receiver_error(net, monkeypatch, operation: str, code: int) -> tuple[int, list[int]]:
+    guest, peer = socket.socketpair()
+    with guest, peer:
         guest.settimeout(60)
         guest.sendall(b"reply to trigger receiver sendall")
         guest.shutdown(socket.SHUT_WR)
         original = getattr(socket.socket, operation)
-        injected = []
+        injected: list[int] = []
         receiver = None
 
         def fail(client, *args):
@@ -693,16 +678,66 @@ def test_relay_receiver_disconnects_and_failures(
         with monkeypatch.context() as patch:
             patch.setattr(socket.socket, operation, fail)
             result = guarded(run_relay)
+    return result, injected
+
+
+@pytest.mark.parametrize("operation", ["recv", "sendall", "shutdown"])
+@pytest.mark.parametrize("code", [errno.EPIPE, errno.ECONNRESET, errno.ENOTCONN, errno.EINVAL])
+def test_relay_receiver_disconnects_and_failures(echo_net, monkeypatch, caplog, operation, code):
+    caplog.set_level(logging.INFO, logger="lumen_harness.netfix.relay")
+    before = echo_net.accepted("echo")
+    start = len(echo_net.errors)
+    result, injected = _inject_receiver_error(echo_net, monkeypatch, operation, code)
+    assert injected
+    assert result == 0
+    assert "relay sender failed" not in caplog.text
+    assert "relay receiver disconnected" in caplog.text
+    assert "ERROR" not in caplog.text
+    assert echo_net.wait_idle(service="echo", min_accepted=before + 1)
+    assert echo_net.errors[start:] == []
+
+
+@pytest.mark.parametrize("operation", ["recv", "sendall", "shutdown"])
+def test_relay_receiver_io_errors_return_nonzero(packages_readonly, monkeypatch, caplog, operation):
+    caplog.set_level(logging.INFO, logger="lumen_harness.netfix.relay")
+    with NetFixture(**packages_readonly) as net:
+        before = net.accepted("echo")
+        result, injected = _inject_receiver_error(net, monkeypatch, operation, errno.EIO)
         assert injected
-        assert result == (1 if code == errno.EIO else 0)
+        assert result == 1
         assert "relay sender failed" not in caplog.text
-        if code == errno.EIO:
-            assert "relay receiver failed" in caplog.text
-        else:
-            assert "relay receiver disconnected" in caplog.text
-            assert "ERROR" not in caplog.text
-        assert net.wait_idle()
+        assert "relay receiver failed" in caplog.text
+        assert net.wait_idle(service="echo", min_accepted=before + 1)
         assert not net.errors
+
+
+def test_wait_idle_waits_for_active_and_pending_accepts(packages_readonly, monkeypatch):
+    entered, release = threading.Event(), threading.Event()
+    original_handle = netfix._Connection.handle
+
+    def held_handle(connection):
+        if connection.server.web is None and not release.is_set():
+            entered.set()
+            assert release.wait(10), "test never released echo handler"
+        original_handle(connection)
+
+    monkeypatch.setattr(netfix._Connection, "handle", held_handle)
+    with NetFixture(**packages_readonly) as net:
+        with pytest.raises(ValueError, match="min_accepted requires a service name"):
+            net.wait_idle(min_accepted=1)
+        with connect(net, "echo") as client:
+            assert entered.wait(10), "echo handler never started"
+            assert not net.wait_idle(0.05)
+            assert not net.wait_idle(0.05, service="echo")
+            release.set()
+            client.shutdown(socket.SHUT_WR)
+        assert net.wait_idle()
+        before = net.accepted("echo")
+        assert not net.wait_idle(0.05, service="echo", min_accepted=before + 1)
+        with connect(net, "echo"):
+            pass
+        assert net.wait_idle(service="echo", min_accepted=before + 1)
+        assert net.accepted("echo") == before + 1
 
 
 @pytest.mark.parametrize("race", ["wrap", "handshake", "read"])
@@ -788,8 +823,8 @@ def test_relay_sender_expected_disconnects_are_informational(
     echo_net, monkeypatch, caplog, operation, code
 ):
     caplog.set_level(logging.INFO, logger="lumen_harness.netfix.relay")
-    assert echo_net.wait_idle()
-    echo_net.errors.clear()
+    before = echo_net.accepted("echo")
+    start = len(echo_net.errors)
     guest, peer = socket.socketpair()
     with guest, peer:
         guest.settimeout(60)
@@ -832,8 +867,8 @@ def test_relay_sender_expected_disconnects_are_informational(
         assert injected
         assert "relay sender disconnected" in caplog.text
         assert "ERROR" not in caplog.text
-        assert echo_net.wait_idle()
-        assert not echo_net.errors
+        assert echo_net.wait_idle(service="echo", min_accepted=before + 1)
+        assert echo_net.errors[start:] == []
 
 
 def test_fixture_honors_openssl_override_without_path(packages, tmp_path, monkeypatch):

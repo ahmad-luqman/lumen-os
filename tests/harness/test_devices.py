@@ -555,6 +555,8 @@ def test_close_waits_for_the_quit(tmp_path, monkeypatch):
     assert len(terminator) == 1
     terminator[0].join(timeout=5)
     assert wait_entered.is_set()
+    # Assert the full scaled timeout (kills short-wait mutants where SIGTERM
+    # still yields -15 despite _quit timing out early).
     assert waited == [m._scaled(5)[0]]
     assert not [w for w in caught if "did not quit" in str(w.message)]
     assert proc.returncode == -15
@@ -571,14 +573,14 @@ def test_close_kills_when_quit_fails(tmp_path, monkeypatch):
         sound_machine(tmp_path, proc, RecordingQmp(on_command=broken)).close()
     assert proc.returncode == -9
     # It still waited for QEMU to exit before the kill.
-    # GC finalizing an earlier test's Popen pipes during wait() can emit
+    # An unclosed resource can be collected anywhere in the block and emit
     # ResourceWarning; filter only that so any other unexpected warning fails.
-    warnings = [w for w in said if not issubclass(w.category, ResourceWarning)]
-    assert [str(w.message).split(":")[0] for w in warnings] == [
+    quit_warnings = [w for w in said if not issubclass(w.category, ResourceWarning)]
+    assert [str(w.message).split(":")[0] for w in quit_warnings] == [
         "QMP quit failed (QMP connection unusable)",
         "QEMU did not quit within 0.02s",
     ]
-    assert "audio.wav may be truncated" in str(warnings[0].message)
+    assert "audio.wav may be truncated" in str(quit_warnings[0].message)
 
 
 def test_close_kills_when_quit_is_ignored(tmp_path, monkeypatch):

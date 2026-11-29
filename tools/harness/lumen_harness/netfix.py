@@ -177,9 +177,9 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.stopping = False
         self.active: set[socket.socket] = set()
         self.lock = threading.Lock()
+        self._state = threading.Condition(self.lock)
+        self.accepted = 0
         self._inflight = 0
-        self._idle = threading.Event()
-        self._idle.set()
         super().__init__(str(service.path), _Connection)
         # 0.05 s (instead of socketserver's 0.5 s default) keeps idle wakeups
         # low while cutting teardown across the three servers from ~1.5 s to ~0.15 s.
@@ -198,8 +198,9 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         client, address = super().get_request()
         with self.lock:
             self.active.add(client)
+            self.accepted += 1
             self._inflight += 1
-            self._idle.clear()
+            self._state.notify_all()
         return client, address
 
     def shutdown_request(self, request) -> None:
@@ -208,12 +209,16 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         finally:
             with self.lock:
                 self._inflight -= 1
-                if self._inflight == 0:
-                    self._idle.set()
+                self._state.notify_all()
 
-    def wait_idle(self, timeout: float = 10) -> bool:
-        """Wait until all accepted request handlers (including handle_error) finish."""
-        return self._idle.wait(timeout)
+    def wait_idle(self, timeout: float = 10, *, min_accepted: int = 0) -> bool:
+        """Wait until at least ``min_accepted`` requests have been accepted and
+        every accepted handler (including ``handle_error``) has finished."""
+        with self._state:
+            return self._state.wait_for(
+                lambda: self.accepted >= min_accepted and self._inflight == 0,
+                timeout=timeout,
+            )
 
     def close_clients(self) -> None:
         with self.lock:
@@ -370,8 +375,34 @@ class NetFixture:
         port = SERVICE_PORTS[name]
         return next(service.path for service in self.services if service.port == port)
 
-    def wait_idle(self, timeout: float = 10) -> bool:
-        """Wait until every service server has no active connection handlers."""
+    def _server(self, name: str) -> _Server:
+        port = SERVICE_PORTS[name]
+        return next(server for server in self._servers if server.service.port == port)
+
+    def accepted(self, name: str) -> int:
+        """Connections accepted so far by the named service."""
+        server = self._server(name)
+        with server.lock:
+            return server.accepted
+
+    def wait_idle(
+        self,
+        timeout: float = 10,
+        *,
+        service: str | None = None,
+        min_accepted: int = 0,
+    ) -> bool:
+        """Wait until service handlers finish (optionally after ``min_accepted`` accepts).
+
+        When ``service`` is given, waits on that service until at least
+        ``min_accepted`` connections have been accepted and no handler is in
+        flight. Otherwise waits until every service server has no active
+        connection handlers (``min_accepted`` requires ``service``).
+        """
+        if service is not None:
+            return self._server(service).wait_idle(timeout, min_accepted=min_accepted)
+        if min_accepted:
+            raise ValueError("min_accepted requires a service name")
         deadline = time.monotonic() + timeout
         for server in self._servers:
             if not server.wait_idle(max(0.0, deadline - time.monotonic())):
