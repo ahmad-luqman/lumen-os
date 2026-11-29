@@ -1638,3 +1638,37 @@ def test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build
     )
     assert dry_test.returncode == 0, dry_test.stderr
     assert "mkrootfs-gvisor.sh" not in dry_test.stdout
+
+
+def test_gvisor_imports_with_stdlib_only_no_pil():
+    """tools/build-gvisor-tests.sh imports lumen_harness.gvisor under system python3
+    (no venv / no Pillow). Keep module-level imports stdlib-only."""
+    harness_dir = str(REPO_ROOT / "tools/harness")
+    code = f"""
+import sys
+
+class _BlockThirdParty:
+    def find_spec(self, fullname, path=None, target=None):
+        top = fullname.split(".", 1)[0]
+        if top == "PIL" or (
+            top != "lumen_harness"
+            and top not in sys.stdlib_module_names
+            and top not in sys.builtin_module_names
+        ):
+            raise ModuleNotFoundError(f"blocked non-stdlib import: {{fullname}}")
+        return None
+
+sys.meta_path.insert(0, _BlockThirdParty())
+sys.path.insert(0, {harness_dir!r})
+import lumen_harness.gvisor as gvisor
+
+assert not any(m == "PIL" or m.startswith("PIL.") for m in sys.modules)
+assert callable(gvisor.build_rules) and callable(gvisor.host_identity)
+"""
+    proc = subprocess.run(
+        [sys.executable, "-I", "-c", code],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr

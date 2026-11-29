@@ -31,8 +31,6 @@ from typing import NamedTuple, Self
 
 from . import BUILD_DIR, REPO_ROOT
 from .libctest import kill_group
-from .rootfs import BUSYBOX_EXIT
-from .shell import PROMPT, split_logs
 
 BUILD = BUILD_DIR / "gvisor-tests"
 IMAGE = BUILD_DIR / "alpine-gvisor.ext4"
@@ -887,6 +885,8 @@ class GuestRunnerError(RuntimeError):
 
 def parse_guest_frame(chunk: str, token: str) -> tuple[str, list[str]]:
     """Extract the gtest output after `GVISOR_BEGIN <token>`, stripping kernel logs."""
+    from .shell import split_logs
+
     begin_rx = re.compile(rf"(?:^|\n)GVISOR_BEGIN {re.escape(token)}\n")
     matches = list(begin_rx.finditer(chunk))
     if len(matches) != 1:
@@ -994,6 +994,9 @@ class GuestSession:
     def close(self) -> None:
         if not self._started or self.broken is not None:
             return
+        from .rootfs import BUSYBOX_EXIT
+        from .shell import PROMPT, split_logs
+
         self._started = False
         self._machine.send_line("QUIT")
         try:

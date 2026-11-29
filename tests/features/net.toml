@@ -294,4 +294,5 @@ tests = [
     "harness:test_gvisor::test_guest_runner_turns_broken_retry_into_error_and_validates_inputs",
     "harness:test_gvisor::test_guest_session_protocol_and_error_handling",
     "harness:test_gvisor::test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build",
+    "harness:test_gvisor::test_gvisor_imports_with_stdlib_only_no_pil",
 ]
