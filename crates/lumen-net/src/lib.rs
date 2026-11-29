@@ -418,6 +418,22 @@ pub struct Round {
     /// is kept and retried every 1 s).
     pub lease: Option<Result<Lease, NetError>>,
 }
+#[must_use = "handle any remaining work or tightened timer deadline"]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// Outcome of one bounded inline loopback (`lo`) poll pass.
+pub struct LoopbackPoll {
+    /// Further `lo` frames, full-ring egress, or listener shortfalls remain for
+    /// another pass or the polling worker.
+    pub more: bool,
+    /// This pass armed or moved a timer deadline earlier (e.g. a TCP delayed
+    /// ACK), so the polling worker must be kicked to recompute its wait.
+    pub earlier_deadline: bool,
+    /// Number of `lo` ingress frames popped and processed (`0..=RX_BUDGET`).
+    pub popped: usize,
+    /// Number of frames queued in `lo` right after `poll_egress` (before
+    /// ingress popped `popped` frames).
+    pub queued_after_egress: usize,
+}
 
 pub(crate) fn canonical(addr: IpAddress) -> IpAddress {
     match addr {

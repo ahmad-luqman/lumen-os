@@ -732,3 +732,117 @@ def test_udp_datagrams_over_loopback(boot, artifacts, tmp_path):
         m.send_line("exit")
         assert m.wait_exit(10) == EXIT_SUCCESS
     e2fsck_check(disk)
+
+
+# C5 (#482): socket options, names, non-blocking modes, timeouts, signals and sendmsg/recvmsg.
+C5_OPTS_CHECKS = (
+    "opts_roundtrip_and_errors",
+    "reuseport_and_v6only_bind_conflicts",
+    "nonblocking_modes_eagain",
+    "rcvtimeo_eagain_and_connect_sndtimeo_einprogress",
+    "full_peer_timed_send_eagain",
+    "names_truncation_as_linux",
+    "sendmsg_recvmsg_spans_waitall_and_flags",
+)
+
+
+def _wait_blocked(m, pid: int, label: str) -> None:
+    """Poll `ps` on serial until `pid` is observed in state `blocked`."""
+    ps_out = ""
+    for _ in range(ATTEMPTS):
+        ps_out = run(m, "ps")
+        if re.search(rf"^\s*{pid}\s+\d+\s+{pid}\s+blocked\s", ps_out, re.MULTILINE):
+            return
+    raise AssertionError(f"{label} (pid={pid}) never entered blocked state:\n{ps_out}")
+
+
+def test_bsd_socket_options_and_nonblocking(boot, tmp_path):
+    """M9 C5 (#482): every section 8 option round-trips (SO_*BUF doubling and
+    clamps, read-only refusals, len < 4 EINVAL before ENOPROTOOPT), TIME-WAIT
+    rebind with SO_REUSEADDR after seeing the port in `net`'s TIME-WAIT list,
+    SO_REUSEPORT binds, IPV6_V6ONLY deciding `::`/0.0.0.0 conflict, non-blocking
+    by SOCK_NONBLOCK/fcntl/FIONBIO, SO_RCVTIMEO/SO_SNDTIMEO floors (EAGAIN and
+    connect to 192.0.2.1 -> EINPROGRESS), full-peer FIONREAD-confirmed timed
+    send, ps-confirmed blocked signal EINTR (timed) vs SA_RESTART (untimed),
+    name truncation, and multi-span sendmsg/recvmsg with MSG_WAITALL and
+    msg_flags (MSG_TRUNC, MSG_CTRUNC, MSG_CMSG_CLOEXEC)."""
+    require_user_network()
+    disk = copy_rootfs(tmp_path)
+    # Static eth0 with an unanswered on-link gateway (10.0.2.99) routes
+    # 192.0.2.1 over eth0 without slirp sending an immediate restricted-mode RST.
+    m = boot(
+        "qemutest",
+        cmdline="lumen.net=10.0.2.20/24,gw=10.0.2.99",
+        devices=Devices(blk_image=disk, net=True, rng=True),
+    )
+    m.expect(SHELLS, 60)
+    m.expect(PROMPT, 60)
+    assert "INFO  net: eth0 static 10.0.2.20/24 router 10.0.2.99 dns none\n" in m.output, m.output
+
+    # 1. Self-contained option, non-blocking, timeout, FIONREAD, name and message checks.
+    _m9_net(m, "opts", C5_OPTS_CHECKS)
+
+    # 2. TIME-WAIT rebind with SO_REUSEADDR: confirm port in `net`'s TIME-WAIT list first.
+    confirmed_keys(m, ["alt", "f2"])
+    type_confirmed(m, "clear\n")
+    expect_screen(m, r"\Alumen>\s*\Z")
+    type_confirmed(m, f"linux {M9_NET} opts-timewait\n")
+    tw_ready = expect_screen(
+        m,
+        r"^(?:timewait-ready: port=(\d+)|(FAIL timewait_rebind_with_reuseaddr[^\n]*))$",
+        60,
+    )
+    assert tw_ready.group(1), tw_ready.group(2)
+    tw_port = int(tw_ready.group(1))
+    tw_pattern = re.compile(rf"^net: TIME-WAIT port {tw_port} until \d+ us$", re.MULTILINE)
+    net_out, saw_tw = poll(
+        m, lambda: run(m, "net"), lambda s: bool(tw_pattern.search(s)), timeout=30
+    )
+    assert saw_tw, f"port {tw_port} never appeared in `net` TIME-WAIT list:\n{net_out}"
+    type_confirmed(m, "go\n")
+    tw_res = expect_screen(m, r"^(ok|FAIL) timewait_rebind_with_reuseaddr[^\n]*$", 60)
+    assert tw_res.group(1) == "ok", tw_res.group(0)
+    expect_screen(m, rf"linux: {re.escape(M9_NET)} exit=0", 30)
+
+    # 3. Signal during timed (1 h SO_RCVTIMEO -> EINTR) vs untimed (SA_RESTART -> completes) wait.
+    type_confirmed(m, "clear\n")
+    expect_screen(m, r"\Alumen>\s*\Z")
+    type_confirmed(m, f"linux {M9_NET} opts-signal\n")
+    sig1 = expect_screen(
+        m,
+        r"^(?:opts-sig1: pid=(\d+) ready|(FAIL signal_eintr_timed_and_restart_untimed[^\n]*))$",
+        60,
+    )
+    assert sig1.group(1), sig1.group(2)
+    _wait_blocked(m, int(sig1.group(1)), "timed SO_RCVTIMEO reader")
+    type_confirmed(m, "go1\n")
+
+    sig2 = expect_screen(
+        m,
+        r"^(?:opts-sig2: pid=(\d+) ready|(FAIL signal_eintr_timed_and_restart_untimed[^\n]*))$",
+        60,
+    )
+    assert sig2.group(1), sig2.group(2)
+    pid2 = int(sig2.group(1))
+    _wait_blocked(m, pid2, "untimed SA_RESTART reader (before signal)")
+    type_confirmed(m, "go2\n")
+    sig2_sent = expect_screen(
+        m,
+        rf"^(?:opts-sig2-sent: pid={pid2}|(FAIL signal_eintr_timed_and_restart_untimed[^\n]*))$",
+        60,
+    )
+    assert not sig2_sent.group(1), sig2_sent.group(1)
+    _wait_blocked(m, pid2, "untimed SA_RESTART reader (restarted)")
+    type_confirmed(m, "go3\n")
+
+    sig_res = expect_screen(m, r"^(ok|FAIL) signal_eintr_timed_and_restart_untimed[^\n]*$", 60)
+    assert sig_res.group(1) == "ok", sig_res.group(0)
+    screen = read_screen(m).text
+    assert "FAIL" not in screen, screen
+    expect_screen(m, rf"linux: {re.escape(M9_NET)} exit=0", 30)
+
+    assert unexpected_warnings(m.output) == [], m.output
+    run(m, "sync")
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+    e2fsck_check(disk)

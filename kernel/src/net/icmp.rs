@@ -320,7 +320,7 @@ crate::ktest!(
             // Blocking send with SO_SNDTIMEO enters Blocked (not spinning) and
             // returns -EINTR when interrupted by a signal.
             kassert_eq!(
-                sock.set_opt(SockOpt::SndTimeo, &OptVal::Timeout(Timeout::Duration(Duration::from_secs(60)))),
+                sock.set_opt(SockOpt::SndTimeo, &OptVal::Timeout(Timeout::from_duration(Duration::from_secs(60)))),
                 Ok(())
             );
             let sock_sig = Arc::clone(&sock);

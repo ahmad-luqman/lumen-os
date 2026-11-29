@@ -455,3 +455,377 @@ fn udp_broadcast_fanout_preserves_charges_wakes_and_unicast_without_allocation()
         0
     );
 }
+
+#[test]
+fn inline_loopback_poll_delivers_udp_and_icmp_without_allocation() {
+    let mut s = stack();
+    let b = budget();
+    let mut preps: Vec<_> = (0..6).map(|_| udp(b)).collect();
+    let icmp_prep = prepare_icmp(b).unwrap();
+    let now = Instant::from_millis(10);
+
+    assert_eq!(
+        counted(|| {
+            // IPv4 and IPv6 UDP receivers + senders on loopback (both explicit `to`
+            // and connected `to = None`).
+            for v6 in [false, true] {
+                let fam = if v6 { Family::V6 } else { Family::V4 };
+                let rx = s.open(fam, Proto::Udp).unwrap();
+                let tx = s.open(fam, Proto::Udp).unwrap();
+                let lo = addr(v6);
+                let mut rx_prep = [preps.pop().unwrap()].into_iter();
+                s.bind(
+                    rx,
+                    BindReq { addr: Some(lo), port: 4100 + u16::from(v6), ..BindReq::default() },
+                    Preps::Udp(&mut rx_prep),
+                    now,
+                )
+                .unwrap();
+                let dst = IpEndpoint::new(lo, 4100 + u16::from(v6));
+                assert!(s.routes_to_loopback(tx, Some(dst)));
+                assert!(!s.routes_to_loopback(tx, Some(IpEndpoint::new(IpAddress::v4(192, 0, 2, 1), 80))));
+                assert!(!s.routes_to_loopback(tx, None));
+
+                let mut tx_prep = [preps.pop().unwrap()].into_iter();
+                let payload = if v6 { b"lo6" } else { b"lo4" };
+                s.send(tx, payload, Some(dst), Preps::Udp(&mut tx_prep), now).unwrap();
+                // Single bounded inline loopback poll delivers immediately without poll_round.
+                let poll = s.poll_loopback(now);
+                assert!(!poll.more);
+                assert!(!poll.earlier_deadline);
+                assert_eq!(poll.popped, 1);
+
+                // Drain dirty notifications in a tiny 1-slot batch to prove batching never loses a wake.
+                let mut saw_rx = false;
+                let mut batch = [None; 1];
+                loop {
+                    let (n, more) = s.drain_changed(&mut batch);
+                    if n == 0 {
+                        assert!(!more);
+                        break;
+                    }
+                    assert_eq!(n, 1);
+                    if batch[0] == Some(rx) {
+                        saw_rx = true;
+                    }
+                    if !more {
+                        break;
+                    }
+                }
+                assert!(saw_rx, "receiver must be marked dirty by poll_loopback");
+
+                let mut buf = [0u8; 8];
+                let got = s.recv(rx, &mut buf, false).unwrap();
+                assert_eq!(&buf[..got.copied], payload);
+
+                // Connected UDP send (`to = None`): routes_to_loopback must resolve `e.peer`.
+                let conn_tx = s.open(fam, Proto::Udp).unwrap();
+                let c_prep = ConnectPrep::Udp(preps.pop().unwrap());
+                s.connect(conn_tx, dst, Some(c_prep), now).unwrap();
+                assert!(s.routes_to_loopback(conn_tx, None));
+                let payload2 = if v6 { b"cn6" } else { b"cn4" };
+                s.send(conn_tx, payload2, None, Preps::None, now).unwrap();
+                let poll2 = s.poll_loopback(now);
+                assert!(!poll2.more);
+                let got2 = s.recv(rx, &mut buf, false).unwrap();
+                assert_eq!(&buf[..got2.copied], payload2);
+
+                s.close(conn_tx, false, now);
+                s.close(tx, false, now);
+                s.close(rx, false, now);
+            }
+
+            // ICMP echo ping on loopback also receives its reply in one poll_loopback pass.
+            let ping = s.open(Family::V4, Proto::IcmpEcho { raw: false }).unwrap();
+            let mut iprep = [icmp_prep].into_iter();
+            let req = [8u8, 0, 0, 0, 0, 1, 0, 7];
+            s.send(ping, &req, Some(IpEndpoint::new(addr(false), 0)), Preps::Icmp(&mut iprep), now).unwrap();
+            let ipoll = s.poll_loopback(now);
+            assert!(!ipoll.more);
+            let mut reply = [0u8; 16];
+            let got = s.recv(ping, &mut reply, false).unwrap();
+            assert_eq!(got.copied, 8);
+            assert_eq!(reply[0], 0); // Echo Reply
+            assert_eq!(reply[7], 7);
+            s.close(ping, false, now);
+            // Reap any retired UDP/ICMP transports cleanly.
+            let _ = s.poll_loopback(now + Duration::from_millis(1));
+        }),
+        0
+    );
+    assert_eq!(b.used(), 0);
+}
+
+#[test]
+fn inline_loopback_leftover_work_and_earlier_deadline() {
+    let b = budget();
+    let now = Instant::from_millis(100);
+
+    // 1. Exact RX_BUDGET (16) frames from 16 senders: `poll_loopback` pops all 16
+    //    (`lo_queued == 0`), returns `more == true`, and sets `lo_needs_poll = true`
+    //    so `poll_at(now) == Some(now)`. (Kills any mutant that drops
+    //    `if more { self.lo_needs_poll = true; }`.)
+    {
+        let mut s = Stack::<Wire>::try_new(Loopback::try_new(65535, 32).unwrap(), Instant::ZERO, 4821).unwrap();
+        let rx = s.open(Family::V4, Proto::Udp).unwrap();
+        let dst = IpEndpoint::new(addr(false), 4200);
+        s.bind(
+            rx,
+            BindReq { addr: Some(addr(false)), port: 4200, ..BindReq::default() },
+            Preps::Udp(&mut [udp(b)].into_iter()),
+            now,
+        )
+        .unwrap();
+        let mut senders = Vec::new();
+        for i in 0..(RX_BUDGET + 2) {
+            let tx = s.open(Family::V4, Proto::Udp).unwrap();
+            s.bind(
+                tx,
+                BindReq { addr: Some(addr(false)), port: 4201 + i as u16, ..BindReq::default() },
+                Preps::Udp(&mut [udp(b)].into_iter()),
+                now,
+            )
+            .unwrap();
+            senders.push(tx);
+        }
+        let _ = s.poll_round(now);
+        assert_eq!(s.poll_at(now), None);
+
+        for (i, &tx) in senders[..RX_BUDGET].iter().enumerate() {
+            s.send(tx, &[i as u8], Some(dst), Preps::None, now).unwrap();
+        }
+        let poll = s.poll_loopback(now);
+        assert!(poll.more);
+        assert_eq!(poll.popped, RX_BUDGET);
+        assert_eq!(s.lo_queued(), 0);
+        assert_eq!(s.poll_at(now), Some(now));
+        let _ = s.poll_round(now);
+        assert_eq!(s.poll_at(now), None);
+
+        // Drain the 16 received datagrams.
+        let mut buf = [0u8; 4];
+        for _ in 0..RX_BUDGET {
+            let got = s.recv(rx, &mut buf, false).unwrap();
+            assert_eq!(got.copied, 1);
+        }
+
+        // 2. 18 (> RX_BUDGET) queued `lo` frames: single `poll_loopback` delivers 16,
+        //    returns `more == true`, `poll_at(now) == Some(now)`, and a later `poll_round`
+        //    delivers the remaining 2.
+        for (i, &tx) in senders.iter().enumerate() {
+            s.send(tx, &[i as u8], Some(dst), Preps::None, now).unwrap();
+        }
+        let poll = s.poll_loopback(now);
+        assert!(poll.more);
+        assert_eq!(poll.popped, RX_BUDGET);
+        assert_eq!(s.lo_queued(), 2);
+        assert_eq!(s.poll_at(now), Some(now));
+        let mut got_count = 0;
+        while s.recv(rx, &mut buf, false).is_ok() {
+            got_count += 1;
+        }
+        assert_eq!(got_count, RX_BUDGET);
+
+        let r = s.poll_round(now);
+        assert!(!r.more);
+        assert_eq!(s.lo_queued(), 0);
+        assert_eq!(s.poll_at(now), None);
+        while s.recv(rx, &mut buf, false).is_ok() {
+            got_count += 1;
+        }
+        assert_eq!(got_count, RX_BUDGET + 2);
+
+        for tx in senders {
+            s.close(tx, false, now);
+        }
+        s.close(rx, false, now);
+        let _ = s.poll_round(now + Duration::from_millis(1));
+    }
+
+    // 3. Sender's datagram is delivered when 16 frames from other sockets are
+    //    queued ahead of it on a 16-slot loopback ring (2 bounded `poll_loopback` passes).
+    {
+        let mut s = Stack::<Wire>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 4822).unwrap();
+        let rx_other = s.open(Family::V4, Proto::Udp).unwrap();
+        let rx = s.open(Family::V4, Proto::Udp).unwrap();
+        let dst_other = IpEndpoint::new(addr(false), 4300);
+        let dst = IpEndpoint::new(addr(false), 4301);
+        for (sock, port) in [(rx_other, 4300), (rx, 4301)] {
+            s.bind(
+                sock,
+                BindReq { addr: Some(addr(false)), port, ..BindReq::default() },
+                Preps::Udp(&mut [udp(b)].into_iter()),
+                now,
+            )
+            .unwrap();
+        }
+        let mut others = Vec::new();
+        for i in 0..16u16 {
+            let tx_o = s.open(Family::V4, Proto::Udp).unwrap();
+            s.bind(
+                tx_o,
+                BindReq { addr: Some(addr(false)), port: 4310 + i, ..BindReq::default() },
+                Preps::Udp(&mut [udp(b)].into_iter()),
+                now,
+            )
+            .unwrap();
+            others.push(tx_o);
+        }
+        let tx = s.open(Family::V4, Proto::Udp).unwrap();
+        s.bind(
+            tx,
+            BindReq { addr: Some(addr(false)), port: 4350, ..BindReq::default() },
+            Preps::Udp(&mut [udp(b)].into_iter()),
+            now,
+        )
+        .unwrap();
+        let _ = s.poll_round(now);
+        // Queue 16 frames from `others` (earlier SocketSet slots) ahead of `tx`.
+        for (i, &tx_o) in others.iter().enumerate() {
+            s.send(tx_o, &[i as u8], Some(dst_other), Preps::None, now).unwrap();
+        }
+        s.send(tx, b"mine", Some(dst), Preps::None, now).unwrap();
+        // Pass 1 fills and drains the 16 frames ahead; `tx`'s datagram is still pending TX.
+        let p1 = s.poll_loopback(now);
+        assert!(p1.more);
+        assert!(s.lo_tx_pending(tx));
+        // Pass 2 transmits and pops `tx`'s datagram.
+        let p2 = s.poll_loopback(now);
+        assert!(!p2.more);
+        assert!(!s.lo_tx_pending(tx));
+        let mut buf = [0u8; 8];
+        let got = s.recv(rx, &mut buf, false).unwrap();
+        assert_eq!(&buf[..got.copied], b"mine");
+
+        for sock in others.into_iter().chain([tx, rx, rx_other]) {
+            s.close(sock, false, now);
+        }
+        let _ = s.poll_round(now + Duration::from_millis(1));
+    }
+
+    // 4. Inline `poll_loopback` processing a TCP segment that arms a delayed ACK
+    //    reports `earlier_deadline == true` so the worker is kicked.
+    {
+        let mut s = Stack::<Wire>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 4823).unwrap();
+        let l = s.open(Family::V4, Proto::Tcp).unwrap();
+        s.bind(l, BindReq { addr: Some(addr(false)), port: 4400, ..BindReq::default() }, Preps::None, now).unwrap();
+        let mut pool = [prepare_tcp(b, sizes()).unwrap(), prepare_tcp(b, sizes()).unwrap()].into_iter();
+        s.listen(l, 1, sizes(), &mut pool, now).unwrap();
+        let c = s.open(Family::V4, Proto::Tcp).unwrap();
+        let dst = IpEndpoint::new(addr(false), 4400);
+        assert_eq!(s.connect(c, dst, Some(prep(b)), now), Err(NetError::InProgress));
+        for step in 0..8 {
+            let _ = s.poll_round(now + Duration::from_millis(step));
+        }
+        let (srv, _) = s.accept(l).unwrap();
+        let settled = now + Duration::from_millis(50);
+        let _ = s.poll_round(settled);
+        assert_eq!(s.poll_at(settled), None);
+
+        // Queue 1 TCP byte and let `poll_loopback` deliver it (simulating a
+        // concurrent UDP loopback send while a TCP segment is pending on `lo`).
+        assert_eq!(s.send(c, b"a", None, Preps::None, settled), Ok(1));
+        let poll = s.poll_loopback(settled);
+        assert!(poll.earlier_deadline, "TCP delayed ACK timer must move deadline earlier");
+        assert!(s.poll_at(settled).is_some());
+
+        s.close(c, true, settled);
+        s.close(srv, true, settled);
+        s.close(l, false, settled);
+        let _ = s.poll_round(settled + Duration::from_millis(1));
+    }
+
+    assert_eq!(b.used(), 0);
+}
+
+#[test]
+fn inline_loopback_preserves_expiring_time_wait_tcp_rx() {
+    let b = budget();
+    let mut s = Stack::<Wire>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 4824).unwrap();
+    let mut now = Instant::from_millis(100);
+
+    // 1. Establish a loopback TCP pair and queue unread data at `c`.
+    let l = s.open(Family::V4, Proto::Tcp).unwrap();
+    s.bind(l, BindReq { addr: Some(addr(false)), port: 4500, ..BindReq::default() }, Preps::None, now).unwrap();
+    let mut pool = [prepare_tcp(b, sizes()).unwrap(), prepare_tcp(b, sizes()).unwrap()].into_iter();
+    s.listen(l, 1, sizes(), &mut pool, now).unwrap();
+    let c = s.open(Family::V4, Proto::Tcp).unwrap();
+    let dst = IpEndpoint::new(addr(false), 4500);
+    assert_eq!(s.connect(c, dst, Some(prep(b)), now), Err(NetError::InProgress));
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        let _ = s.poll_round(now);
+    }
+    let (srv, _) = s.accept(l).unwrap();
+    s.close(l, false, now);
+    let payload = b"preserved-across-tw";
+    assert_eq!(s.send(srv, payload, None, Preps::None, now), Ok(payload.len()));
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        let _ = s.poll_round(now);
+    }
+
+    // 2. Drive `c` into TIME-WAIT while keeping its unread RX bytes buffered.
+    s.shutdown(c, Shut::Wr, now).unwrap();
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        let _ = s.poll_round(now);
+    }
+    s.close(srv, false, now);
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        let _ = s.poll_round(now);
+    }
+    assert!(s.poll_at(now).is_some(), "TIME-WAIT timer must be armed");
+
+    // 3. Open an unrelated loopback UDP pair.
+    let udp_rx = s.open(Family::V4, Proto::Udp).unwrap();
+    let udp_tx = s.open(Family::V4, Proto::Udp).unwrap();
+    let udp_dst = IpEndpoint::new(addr(false), 4501);
+    s.bind(
+        udp_rx,
+        BindReq { addr: Some(addr(false)), port: 4501, ..BindReq::default() },
+        Preps::Udp(&mut [udp(b)].into_iter()),
+        now,
+    )
+    .unwrap();
+    s.bind(
+        udp_tx,
+        BindReq { addr: Some(addr(false)), port: 4502, ..BindReq::default() },
+        Preps::Udp(&mut [udp(b)].into_iter()),
+        now,
+    )
+    .unwrap();
+    let _ = s.poll_round(now);
+
+    // 4. Advance past TIME-WAIT expiry (10 s) and run an unrelated UDP
+    //    `poll_loopback` with no preceding `poll_round`.
+    let expired = now + Duration::from_secs(11);
+    assert_eq!(s.send(udp_tx, b"ping", Some(udp_dst), Preps::None, expired), Ok(4));
+    let mut poll = LoopbackPoll::default();
+    assert_eq!(
+        counted(|| {
+            poll = s.poll_loopback(expired);
+        }),
+        0
+    );
+    assert!(!poll.more);
+
+    // UDP datagram was delivered inline.
+    let mut ubuf = [0u8; 8];
+    let ugot = s.recv(udp_rx, &mut ubuf, false).unwrap();
+    assert_eq!(&ubuf[..ugot.copied], b"ping");
+
+    // TCP receiver's unread RX bytes were retained before `poll_egress`, not lost.
+    let mut tbuf = [0u8; 32];
+    let tgot = s.recv(c, &mut tbuf, false).unwrap();
+    assert_eq!(&tbuf[..tgot.copied], payload);
+    assert_eq!(s.recv(c, &mut tbuf, false).unwrap().copied, 0);
+    assert_eq!(s.take_error(c), None);
+
+    s.close(c, false, expired);
+    s.close(udp_tx, false, expired);
+    s.close(udp_rx, false, expired);
+    let _ = s.poll_round(expired + Duration::from_millis(1));
+    assert_eq!(b.used(), 0);
+}

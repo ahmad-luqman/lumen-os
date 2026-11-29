@@ -4372,11 +4372,18 @@ runs every poll. Its loop:
 
 Syscalls work on smoltcp sockets inline, under the stack lock: they queue
 and dequeue data, connect, listen, shut down and close, then kick the
-thread (an `AtomicBool` and a wake). They never poll an interface. So the
-device has one user (section 7's rule for a device waited on at length:
-one owner thread), timers are one thread's business, and no syscall pays
-for another socket's packets. Time is `time::now_ns` (monotonic), in
-smoltcp's microsecond `Instant`.
+thread (an `AtomicBool` and a wake). The `net` thread remains the sole
+owner of `eth0` and of timers, with one exception (#482): a UDP or ICMP
+send routed to `lo` runs bounded inline `lo` delivery passes in the
+sender's context (mirroring Linux's `loopback_xmit` -> `__netif_rx`,
+`NET_RX` softirq on `local_bh_enable`). That inline poll runs only after
+the socket's Lock 0 send lock is dropped, under `NetStack::inner`, with
+no heap allocation or user copy while `inner` is held, and notifies
+dirty sockets and drops socket `Arc`s only after releasing `inner`; it
+may process other sockets' queued `lo` frames (including TCP) and hands
+any leftover `lo` work, undrained notifications, or tightened timer
+deadlines to the worker (`lo_needs_poll` + kick). Time is `time::now_ns`
+(monotonic), in smoltcp's microsecond `Instant`.
 
 **The stack lock, `NetStack::inner` (B3; section 9's level 9b).** A
 `SleepMutex` over both interfaces, both sets, lumen-net's `Stack` (ports,
@@ -5087,6 +5094,12 @@ impl<D: NetDevice> Stack<D> {
     ) -> Result<(), NetError>;
     pub fn disconnect(&mut self, id: SockId, now: Instant) -> Result<(), NetError>;
     pub fn poll_round(&mut self, now: Instant) -> Round;
+    pub fn poll_loopback(&mut self, now: Instant) -> LoopbackPoll;
+    pub fn routes_to_loopback(&self, id: SockId, to: Option<IpEndpoint>) -> bool;
+    pub fn lo_tx_pending(&self, id: SockId) -> bool;
+    pub fn lo_capacity(&self) -> usize;
+    pub fn lo_queued(&self) -> usize;
+    pub fn is_icmp(&self, id: SockId) -> bool;
     pub fn shutdown(&mut self, id: SockId, how: Shut, now: Instant) -> Result<(), NetError>;
     pub fn abort(&mut self, id: SockId, now: Instant) -> Result<(), NetError>;
     pub fn close(&mut self, id: SockId, linger_zero: bool, now: Instant);
@@ -5098,6 +5111,7 @@ impl<D: NetDevice> Stack<D> {
     pub fn set_opt(&mut self, id: SockId, opt: NetOpt, now: Instant) -> Result<(), NetError>;
     pub fn get_opt(&self, id: SockId, q: OptQuery) -> Result<NetOpt, NetError>;
     pub fn changed(&mut self) -> &[SockId];
+    pub fn drain_changed(&mut self, out: &mut [Option<SockId>]) -> (usize, bool);
     pub fn poll_at(&self, now: Instant) -> Option<Instant>;
     pub fn eth_default_router(&self) -> Option<Ipv4Address>;
     pub fn port_count(&self) -> usize;
@@ -5974,7 +5988,7 @@ the rest:
 | `Linger` | stored; `l_linger` 0 aborts at close (section 7); negative `l_linger` closes gracefully and reads back clamped to `i32::MAX` (deviation from Linux's `sk_lingertime / HZ` truncation) |
 | `PassCred` | unix (C2): attach credentials on receive |
 | `PeerCred` | unix, read-only (C1) |
-| `RcvLowat` | 1 only; another value stored and reported, no effect (a deviation) |
+| `RcvLowat` | negative clamps to `i32::MAX`, `0` becomes `1`; TCP additionally caps per `tcp_set_rcvlowat` (`sk_rcvbuf >> 1` once `SO_RCVBUF` is set, else Lumen's default TCP receive buffer `131_072 >> 1 = 65_536` standing in for `tcp_rmem[2]` — a deviation: Linux's default cap is 3 MiB and Linux also grows `sk_rcvbuf`); stored and reported, no wakeup threshold effect (a deviation) |
 | `SndLowat` | not settable (`decode_opt` `-ENOPROTOOPT`, as Linux); `getsockopt` 1 |
 | `Error` | read-only, read and clear |
 | `Type`, `Domain`, `Protocol`, `AcceptConn` | read-only |
@@ -10162,8 +10176,11 @@ order: a lock may be taken while holding only locks above it.
     socket sets, lumen-net's Stack and the virtio-net device; taken under
     a Lock 0 socket lock, `net::virtio_net::SELFTEST_SERIAL` (a Lock 0
     sleep mutex serializing shell diagnostic requests), or an epoll mutex,
-    never held across a user copy
-    or with any lock 1–9a, and nothing allocates under it
+    or standalone by `NetStack::poll_loopback_inline` after releasing
+    Lock 0 (no Lock 0 held across inline `lo` delivery), never held across
+    a user copy or with any lock 1–9a, and nothing allocates under it;
+    socket `notify` and `Arc<InetSocket>` drops run only after it is
+    released
 10. IRQ-off SpinLocks, in this sub-order:
     a. PROCS (the process table: lumen-proc's ProcTree, processes and
        threads; not a leaf: Process::signal and the locks below nest

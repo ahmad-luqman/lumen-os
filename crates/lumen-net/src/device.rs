@@ -116,6 +116,10 @@ impl LoopDevice {
     pub fn queued(&self) -> usize {
         self.ring.len
     }
+    /// Fixed slot capacity of the loopback ring.
+    pub fn capacity(&self) -> usize {
+        self.ring.lengths.len()
+    }
     /// Whether the fixed loopback ring has no free frame slot.
     pub fn full(&self) -> bool {
         self.ring.is_full()

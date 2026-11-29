@@ -1360,7 +1360,7 @@ crate::ktest!(
             // net/ipv4/tcp.c:558-611 (tcp_poll); C4 exercises live TCP states.
             use crate::net::inet::{InetSocket, Proto};
             use lumen_net::Readiness;
-            let socket = InetSocket::new(lumen_sockabi::Family::Inet, Proto::Tcp).map_err(|_| "inet socket")?;
+            let socket = InetSocket::new(lumen_sockabi::Family::Inet, Proto::tcp()).map_err(|_| "inet socket")?;
             let file = crate::net::sock::new_socket_file(socket.clone(), false).map_err(|_| "inet file")?;
             let fd = ktest_install_file(file)?;
             let inet_cases = [
