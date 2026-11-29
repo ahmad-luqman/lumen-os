@@ -58,9 +58,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
     accepted TX packets drain or `ORPHAN_TIMEOUT` expires, and
     aligns UDP and ICMP `SHUT_RD` with Linux (keeping queued and later arrivals,
     returning EOF when empty). #482 adds `Stack::poll_loopback` returning
-    `LoopbackPoll` (bounded zero-allocation `lo` egress-then-ingress poll with
-    separate `lo_needs_poll` and tightened-deadline detection),
-    `Stack::routes_to_loopback` (sharing `resolve`/`route` with `send`),
+    `LoopbackPoll` (bounded zero-allocation `lo` egress-then-ingress poll
+    sharing per-interface retention/egress/ingress/orphan steps with
+    `poll_round`, `lo`-scoped deadlines, separate `lo_needs_poll`, and
+    tightened-deadline detection), `Stack::routes_to_loopback` (sharing
+    `resolve`/`route` with `send`),
     `Stack::lo_tx_pending`/`lo_capacity`/`lo_queued`/`is_icmp`, and
     `Stack::drain_changed -> (usize, bool)` for synchronous loopback datagram
     delivery. Caller-timed deadlines

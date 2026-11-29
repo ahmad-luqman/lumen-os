@@ -737,3 +737,95 @@ fn inline_loopback_leftover_work_and_earlier_deadline() {
 
     assert_eq!(b.used(), 0);
 }
+
+#[test]
+fn inline_loopback_preserves_expiring_time_wait_tcp_rx() {
+    let b = budget();
+    let mut s = Stack::<Wire>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 4824).unwrap();
+    let mut now = Instant::from_millis(100);
+
+    // 1. Establish a loopback TCP pair and queue unread data at `c`.
+    let l = s.open(Family::V4, Proto::Tcp).unwrap();
+    s.bind(l, BindReq { addr: Some(addr(false)), port: 4500, ..BindReq::default() }, Preps::None, now).unwrap();
+    let mut pool = [prepare_tcp(b, sizes()).unwrap(), prepare_tcp(b, sizes()).unwrap()].into_iter();
+    s.listen(l, 1, sizes(), &mut pool, now).unwrap();
+    let c = s.open(Family::V4, Proto::Tcp).unwrap();
+    let dst = IpEndpoint::new(addr(false), 4500);
+    assert_eq!(s.connect(c, dst, Some(prep(b)), now), Err(NetError::InProgress));
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        let _ = s.poll_round(now);
+    }
+    let (srv, _) = s.accept(l).unwrap();
+    s.close(l, false, now);
+    let payload = b"preserved-across-tw";
+    assert_eq!(s.send(srv, payload, None, Preps::None, now), Ok(payload.len()));
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        let _ = s.poll_round(now);
+    }
+
+    // 2. Drive `c` into TIME-WAIT while keeping its unread RX bytes buffered.
+    s.shutdown(c, Shut::Wr, now).unwrap();
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        let _ = s.poll_round(now);
+    }
+    s.close(srv, false, now);
+    for _ in 0..8 {
+        now += Duration::from_millis(1);
+        let _ = s.poll_round(now);
+    }
+    assert!(s.poll_at(now).is_some(), "TIME-WAIT timer must be armed");
+
+    // 3. Open an unrelated loopback UDP pair.
+    let udp_rx = s.open(Family::V4, Proto::Udp).unwrap();
+    let udp_tx = s.open(Family::V4, Proto::Udp).unwrap();
+    let udp_dst = IpEndpoint::new(addr(false), 4501);
+    s.bind(
+        udp_rx,
+        BindReq { addr: Some(addr(false)), port: 4501, ..BindReq::default() },
+        Preps::Udp(&mut [udp(b)].into_iter()),
+        now,
+    )
+    .unwrap();
+    s.bind(
+        udp_tx,
+        BindReq { addr: Some(addr(false)), port: 4502, ..BindReq::default() },
+        Preps::Udp(&mut [udp(b)].into_iter()),
+        now,
+    )
+    .unwrap();
+    let _ = s.poll_round(now);
+
+    // 4. Advance past TIME-WAIT expiry (10 s) and run an unrelated UDP
+    //    `poll_loopback` with no preceding `poll_round`.
+    let expired = now + Duration::from_secs(11);
+    assert_eq!(s.send(udp_tx, b"ping", Some(udp_dst), Preps::None, expired), Ok(4));
+    let mut poll = LoopbackPoll::default();
+    assert_eq!(
+        counted(|| {
+            poll = s.poll_loopback(expired);
+        }),
+        0
+    );
+    assert!(!poll.more);
+
+    // UDP datagram was delivered inline.
+    let mut ubuf = [0u8; 8];
+    let ugot = s.recv(udp_rx, &mut ubuf, false).unwrap();
+    assert_eq!(&ubuf[..ugot.copied], b"ping");
+
+    // TCP receiver's unread RX bytes were retained before `poll_egress`, not lost.
+    let mut tbuf = [0u8; 32];
+    let tgot = s.recv(c, &mut tbuf, false).unwrap();
+    assert_eq!(&tbuf[..tgot.copied], payload);
+    assert_eq!(s.recv(c, &mut tbuf, false).unwrap().copied, 0);
+    assert_eq!(s.take_error(c), None);
+
+    s.close(c, false, expired);
+    s.close(udp_tx, false, expired);
+    s.close(udp_rx, false, expired);
+    let _ = s.poll_round(expired + Duration::from_millis(1));
+    assert_eq!(b.used(), 0);
+}

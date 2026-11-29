@@ -328,6 +328,18 @@ struct RstOrphan {
     deadline: Instant,
 }
 
+#[derive(Clone, Copy)]
+enum IfacePollOrder {
+    IngressThenEgress,
+    EgressThenIngress,
+}
+
+struct IfacePoll {
+    more: bool,
+    popped: usize,
+    queued_after_egress: usize,
+}
+
 fn clear_connection(e: &mut Entry) {
     e.role = Role::Fresh;
     e.peer = None;
@@ -1320,8 +1332,14 @@ impl<D: NetDevice> Stack<D> {
         });
         free.map_or(Syn::Drop, |e| Syn::Deliver(Some(e.id.index())))
     }
-    fn deadlines(&mut self) {
+    fn deadlines(&mut self, iface: Option<usize>) {
         for e in self.entries.iter_mut().flatten() {
+            let Some(i) = e.iface.map(IfaceId::index) else {
+                continue;
+            };
+            if iface.is_some_and(|want| want != i) {
+                continue;
+            }
             let expired = e.deadline.is_some_and(|d| self.now >= d);
             let keep_expired = e.keep_deadline.is_some_and(|d| self.now >= d);
             if expired {
@@ -1330,9 +1348,6 @@ impl<D: NetDevice> Stack<D> {
             if keep_expired {
                 e.keep_deadline = None;
             }
-            let Some(i) = e.iface.map(IfaceId::index) else {
-                continue;
-            };
             let Some(h) = e.handles[i] else {
                 continue;
             };
@@ -1832,41 +1847,69 @@ impl<D: NetDevice> Stack<D> {
             }
         }
     }
+    fn poll_iface_ingress(&mut self, i: usize, now: Instant) -> (usize, bool) {
+        let mut popped = 0;
+        let mut more = false;
+        for n in 0..RX_BUDGET {
+            let len = if i == IfaceId::Lo.index() {
+                receive_frame(&mut self.lo, &mut self.frame, now)
+            } else {
+                receive_frame(self.eth.as_mut().unwrap(), &mut self.frame, now)
+            };
+            let Some(len) = len else {
+                break;
+            };
+            popped += 1;
+            more |= n + 1 == RX_BUDGET;
+            self.ingress_frame(i, len, now);
+        }
+        (popped, more)
+    }
+    fn poll_iface_egress(&mut self, i: usize, now: Instant) {
+        // Retain expiring TIME-WAIT TCP RX buffers before smoltcp's
+        // `poll_egress` can expire and reset the socket.
+        self.retain_rx(i, true);
+        self.snapshot(i);
+        self.poll_egress(i, now);
+        self.observe(i, None, None, false);
+        self.note_sent(i);
+        self.reap_orphans(i, now);
+    }
+    fn poll_iface(&mut self, i: usize, now: Instant, order: IfacePollOrder) -> IfacePoll {
+        let Some(state) = self.interfaces[i].as_mut() else {
+            return IfacePoll { more: false, popped: 0, queued_after_egress: 0 };
+        };
+        state.iface.poll_maintenance(now);
+        match order {
+            IfacePollOrder::IngressThenEgress => {
+                let (popped, more) = self.poll_iface_ingress(i, now);
+                self.poll_iface_egress(i, now);
+                IfacePoll { more, popped, queued_after_egress: 0 }
+            }
+            IfacePollOrder::EgressThenIngress => {
+                self.poll_iface_egress(i, now);
+                let queued_after_egress = if i == IfaceId::Lo.index() { self.lo.queued() } else { 0 };
+                let (popped, more) = self.poll_iface_ingress(i, now);
+                // Reap any orphan closed or ACKed by the frames just delivered.
+                self.reap_orphans(i, now);
+                IfacePoll { more, popped, queued_after_egress }
+            }
+        }
+    }
     /// Processes bounded ingress, egress and timers at the supplied monotonic instant.
     pub fn poll_round(&mut self, now: Instant) -> Round {
         self.now = now;
         self.needs_poll = false;
         self.lo_needs_poll = false;
         self.ports.expire(now);
-        self.deadlines();
+        self.deadlines(None);
         self.lo.sent.clear();
         if let Some(eth) = self.eth.as_mut() {
             eth.refresh();
         }
         let mut more = false;
         for i in 0..2 {
-            let Some(state) = self.interfaces[i].as_mut() else {
-                continue;
-            };
-            state.iface.poll_maintenance(now);
-            for n in 0..RX_BUDGET {
-                let len = if i == 0 {
-                    receive_frame(&mut self.lo, &mut self.frame, now)
-                } else {
-                    receive_frame(self.eth.as_mut().unwrap(), &mut self.frame, now)
-                };
-                let Some(len) = len else {
-                    break;
-                };
-                more |= n + 1 == RX_BUDGET;
-                self.ingress_frame(i, len, now);
-            }
-            self.retain_rx(i, true);
-            self.snapshot(i);
-            self.poll_egress(i, now);
-            self.observe(i, None, None, false);
-            self.note_sent(i);
-            self.reap_orphans(i, now);
+            more |= self.poll_iface(i, now, IfacePollOrder::IngressThenEgress).more;
         }
         let lease = self.poll_dhcp(now);
         self.update_shortfalls();
@@ -1891,38 +1934,18 @@ impl<D: NetDevice> Stack<D> {
     /// Runs one bounded loopback (`lo`) egress-then-ingress delivery pass at
     /// `now` with zero heap allocations, mirroring Linux's inline loopback
     /// delivery (`loopback_xmit` -> `__netif_rx`, `NET_RX` softirq on
-    /// `local_bh_enable`). Does not disturb `eth0`'s pending-poll flag.
+    /// `local_bh_enable`). Shares per-interface retention, egress, ingress, and
+    /// orphan steps with [`Self::poll_round`] and does not disturb `eth0`'s
+    /// pending-poll flag or deadlines.
     pub fn poll_loopback(&mut self, now: Instant) -> crate::LoopbackPoll {
         self.now = now;
         self.lo_needs_poll = false;
-        self.ports.expire(now);
-        self.lo.sent.clear();
         let lo = IfaceId::Lo.index();
         let before_dl = self.timer_deadline();
-        let Some(state) = self.interfaces[lo].as_mut() else {
-            return crate::LoopbackPoll::default();
-        };
-        state.iface.poll_maintenance(now);
-        // Flush pending loopback egress (including a just-queued UDP/ICMP
-        // datagram) into `self.lo` before draining bounded ingress so the
-        // packet reaches its receiver before the sender returns.
-        self.snapshot(lo);
-        self.poll_egress(lo, now);
-        self.observe(lo, None, None, false);
-        self.note_sent(lo);
-        let queued_after_egress = self.lo.queued();
-        let mut more = false;
-        let mut popped = 0;
-        for n in 0..RX_BUDGET {
-            let Some(len) = receive_frame(&mut self.lo, &mut self.frame, now) else {
-                break;
-            };
-            popped += 1;
-            more |= n + 1 == RX_BUDGET;
-            self.ingress_frame(lo, len, now);
-        }
-        self.retain_rx(lo, true);
-        self.reap_orphans(lo, now);
+        self.ports.expire(now);
+        self.deadlines(Some(lo));
+        self.lo.sent.clear();
+        let step = self.poll_iface(lo, now, IfacePollOrder::EgressThenIngress);
         self.update_shortfalls();
         self.refresh_deadlines(now, Some(lo));
         let after_dl = self.timer_deadline();
@@ -1931,11 +1954,17 @@ impl<D: NetDevice> Stack<D> {
             (None, Some(_)) => true,
             (Some(b), Some(a)) => a < b,
         };
-        more |= self.lo.take_full() || self.lo.queued() != 0 || !self.shortages.is_empty();
+        let full = self.lo.take_full();
+        let more = step.more || full || self.lo.queued() != 0 || !self.shortages.is_empty();
         if more {
             self.lo_needs_poll = true;
         }
-        crate::LoopbackPoll { more, earlier_deadline, popped, queued_after_egress }
+        crate::LoopbackPoll {
+            more,
+            earlier_deadline,
+            popped: step.popped,
+            queued_after_egress: step.queued_after_egress,
+        }
     }
     /// Whether a datagram send for `id` targeting `to` (or its connected peer)
     /// routes over the loopback interface (`IfaceId::Lo`).
