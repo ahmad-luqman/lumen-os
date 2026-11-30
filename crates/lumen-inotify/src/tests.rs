@@ -266,8 +266,8 @@ fn oneshot_merge_and_implicit_unmount() {
 #[test]
 fn linux_mask_validation_and_metadata() {
     let mut i = user(16).create().unwrap();
-    for mask in [IN_ONESHOT, IN_ONLYDIR, IN_ISDIR, IN_OPEN | 0x1000] {
-        assert_eq!(check_mask(mask), Ok(mask & ALL_INOTIFY_BITS));
+    for mask in [IN_ONESHOT, IN_ONLYDIR, IN_ISDIR] {
+        assert_eq!(check_mask(mask), Ok(mask));
         let wd = i.add_watch(mask, mask).unwrap();
         assert_eq!(i.watch(wd).unwrap().mask, mask & STORED_BITS);
         assert_eq!(i.wd_of(&mask), Some(wd));
@@ -286,6 +286,32 @@ fn linux_mask_validation_and_metadata() {
             assert!(Event::new(1, mask, 0, b"").is_ok());
         }
     }
+}
+
+#[test]
+fn invalid_masks_leave_watches_unchanged() {
+    let u = user(16);
+    let mut i = u.create().unwrap();
+    let original = IN_ACCESS | IN_ONLYDIR;
+    let wd = i.add_watch(1, original).unwrap();
+    for mask in [
+        0,
+        0x1000,
+        IN_OPEN | 0x1000,
+        IN_OPEN | 0x1000 | IN_MASK_ADD,
+        IN_OPEN | 0x1000 | IN_MASK_CREATE,
+        IN_MASK_ADD | IN_MASK_CREATE,
+        IN_OPEN | IN_MASK_ADD | IN_MASK_CREATE,
+    ] {
+        assert_eq!(check_mask(mask), Err(Errno::Inval));
+        assert_eq!(i.add_watch(1, mask), Err(Errno::Inval));
+        assert_eq!(i.watch(wd).unwrap().mask, original);
+        assert_eq!(i.wd_of(&1), Some(wd));
+        assert_eq!(i.add_watch(2, mask), Err(Errno::Inval));
+        assert_eq!(i.wd_of(&2), None);
+        assert_eq!(u.usage(), (1, 1));
+    }
+    assert_eq!(i.add_watch(2, IN_OPEN), Ok(wd + 1));
 }
 
 #[test]

@@ -5,6 +5,9 @@
 //! Watch keys identify inodes, not paths. Path resolution (`IN_ONLYDIR`,
 //! `IN_DONT_FOLLOW`) and unlinked-child filtering (`IN_EXCL_UNLINK`) belong to
 //! the adapter; their bits are retained as data in [`Watch::mask`].
+//! Mask validation rejects unknown bits, masks with no known bits, and
+//! `IN_MASK_ADD | IN_MASK_CREATE` before creating or modifying a watch.
+//! Control-only masks such as `IN_ONESHOT` and `IN_ONLYDIR` are accepted.
 //!
 //! Instances initially reserve one event slot for overflow; the queue grows
 //! fallibly during delivery and removal. Read, fionread, readable and the
@@ -47,12 +50,17 @@ const ALL_INOTIFY_BITS: u32 = IN_ALL_EVENTS
     | IN_ONESHOT;
 const STORED_BITS: u32 = IN_ALL_EVENTS | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK | IN_ONESHOT;
 
-/// Validate before path lookup, as Linux v6.12 does. Unknown bits are dropped.
+/// Validate before path lookup, as Linux v6.12 does, returning the mask unchanged.
+/// Reject unknown bits, masks with no known bits, and IN_MASK_ADD|IN_MASK_CREATE.
+/// Control-only masks such as IN_ONESHOT and IN_ONLYDIR are accepted.
 pub fn check_mask(mask: u32) -> Result<u32, Errno> {
-    if mask & ALL_INOTIFY_BITS == 0 || mask & (IN_MASK_ADD | IN_MASK_CREATE) == IN_MASK_ADD | IN_MASK_CREATE {
+    if mask & !ALL_INOTIFY_BITS != 0
+        || mask & ALL_INOTIFY_BITS == 0
+        || mask & (IN_MASK_ADD | IN_MASK_CREATE) == IN_MASK_ADD | IN_MASK_CREATE
+    {
         return Err(Errno::Inval);
     }
-    Ok(mask & ALL_INOTIFY_BITS)
+    Ok(mask)
 }
 
 /// Linux's default maximum number of ordinary queued events.
@@ -264,9 +272,9 @@ impl<K: Eq> Inotify<K> {
         self.watches.iter().find(|w| &w.key == key).map(|w| w.wd)
     }
     /// Replace unless MASK_ADD; fail MASK_CREATE on an existing inode.
-    /// Reject masks with no known bits and MASK_ADD|MASK_CREATE, even on an
-    /// existing watch. Unknown bits are silently dropped; control-only masks
-    /// are accepted. The adapter calls [`check_mask`] before resolving the path.
+    /// Reject unknown bits, masks with no known bits, and MASK_ADD|MASK_CREATE
+    /// before creating or modifying a watch. Control-only masks are accepted.
+    /// The adapter calls [`check_mask`] before resolving the path.
     pub fn add_watch(&mut self, key: K, mask: u32) -> Result<i32, Errno> {
         let mask = check_mask(mask)?;
         let stored = mask & STORED_BITS;
