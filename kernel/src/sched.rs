@@ -522,6 +522,15 @@ impl Thread {
         }
     }
 
+    /// Whether both fixture threads participate in the same exit fence.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn shares_exit_fence(&self, other: &Self) -> bool {
+        match (&self.exit_fence, &other.exit_fence) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first users: ktests
     pub fn id(&self) -> u64 {
         self.id

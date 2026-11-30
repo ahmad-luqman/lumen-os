@@ -102,6 +102,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   with or without a deadline, `wait_interruptible` and `wait_killable` returning `Wake` on pending signals (`Thread::sigpending`, `fatal_pending`, `kick`, #373),
   #557: `begin_user_exit`/`join_exits` fence a run's already-exiting clones through
   `finish_switch` (stack and scheduler cleanup), including fork children;
+  Linux ktest fixtures use user-thread spawns too: `fork_inherits_affinity_and_nice`
+  and `test_thread_inherits_exit_fence` check that children share the parent fence;
   `linux_exit_fences_a_detached_siblings_stack` holds a detached sibling on
   another CPU and checks its stack frames retire before the fence returns;
   `spawn`/`join`, `scope`: threads borrowing from the caller, joined before it returns;
