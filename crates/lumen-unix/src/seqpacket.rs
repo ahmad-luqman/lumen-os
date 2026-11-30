@@ -36,6 +36,27 @@ use crate::{
 /// at least a 1-byte record fits under [`SendBudget::max_msg_len`].
 pub const MIN_SEQPACKET_SNDBUF: usize = DGRAM_MAX_MSG_OVERHEAD + 1;
 
+/// Error returned by [`SeqpacketPair::recv_with`] when the caller's `copy`
+/// closure fails (e.g. `-EFAULT` copying to user space).
+///
+/// Matches Linux v6.12 `net/unix/af_unix.c:2393-2520` (`unix_seqpacket_recvmsg`
+/// -> `__unix_dgram_recvmsg`):
+/// - When `peek == false`, the head record is consumed and returned in
+///   `discarded`, the peer's [`SendBudget`] is refunded, and `wake_writer`
+///   reports whether the peer's quarter-rule watermark crossed.
+/// - When `peek == true`, the record remains queued (`discarded == None`) and
+///   the peer's [`SendBudget`] is untouched.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SeqpacketCopyFault<E, F, S = ()> {
+    /// The error returned by the caller's `copy` closure.
+    pub error: E,
+    /// Consumed head record on a non-peek receive (`None` when `peek == true`).
+    pub discarded: Option<Datagram<F, (), S>>,
+    /// `true` if `peek == false` and the peer's [`SendBudget`] transitioned
+    /// from `!writable` to `writable`.
+    pub wake_writer: bool,
+}
+
 /// Outcome of [`SeqpacketPair::recv`] and [`SeqpacketPair::recv_with`].
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
@@ -288,38 +309,47 @@ impl<F, S> SeqpacketPair<F, S> {
 
     /// Receive or peek the head record for `reader` into `buf`. Never allocates.
     pub fn recv<'a>(&'a mut self, reader: End, buf: &mut [u8], peek: bool) -> SeqpacketRecvOutcome<'a, F, S> {
-        let Ok(outcome) = self.recv_with(reader, buf.len(), peek, |src| -> Result<(), core::convert::Infallible> {
+        match self.recv_with(reader, buf.len(), peek, |src| -> Result<(), core::convert::Infallible> {
             if !src.is_empty() {
                 buf[..src.len()].copy_from_slice(src);
             }
             Ok(())
-        });
-        outcome
+        }) {
+            Ok(outcome) => outcome,
+            Err(fault) => match fault.error {},
+        }
     }
 
     /// Receive or peek the head record for `reader`, invoking `copy` with
-    /// `payload[..max_len.min(full_len)]` before consuming the record.
+    /// `payload[..max_len.min(full_len)]` (Linux v6.12
+    /// `unix_seqpacket_recvmsg` -> `__unix_dgram_recvmsg`).
     ///
-    /// If `copy` returns `Err(e)`, the record remains queued and the peer's
-    /// [`SendBudget`] is untouched. On a consuming receive, automatically
-    /// credits the peer's [`SendBudget`] and sets `wake_writer` if `writable`
-    /// transitioned from `false` to `true`. Never allocates.
+    /// - When `peek == true` and `copy` returns `Err(e)`, the record remains
+    ///   queued and the peer's [`SendBudget`] is untouched (`discarded: None`).
+    /// - When `peek == false` and `copy` returns `Err(e)`, the record is
+    ///   consumed and returned in [`SeqpacketCopyFault::discarded`] without
+    ///   dropping it under lock, and the peer's [`SendBudget`] is refunded.
+    /// - Never allocates.
     pub fn recv_with<'a, E>(
         &'a mut self,
         reader: End,
         max_len: usize,
         peek: bool,
         copy: impl FnOnce(&[u8]) -> Result<(), E>,
-    ) -> Result<SeqpacketRecvOutcome<'a, F, S>, E> {
+    ) -> Result<SeqpacketRecvOutcome<'a, F, S>, SeqpacketCopyFault<E, F, S>> {
         let (queue, peer_budget) = match reader {
             End::A => (&mut self.b_to_a, &mut self.budget_b),
             End::B => (&mut self.a_to_b, &mut self.budget_a),
         };
-        match queue.recv_with(max_len, peek, copy)? {
-            DgramRecvOutcome::Reset => Ok(SeqpacketRecvOutcome::Reset),
-            DgramRecvOutcome::Eof => Ok(SeqpacketRecvOutcome::Eof),
-            DgramRecvOutcome::WouldBlock => Ok(SeqpacketRecvOutcome::WouldBlock),
-            DgramRecvOutcome::Data { copied, full_len, truncated, sender, cred, ancillary, reclaimed, .. } => {
+        match queue.recv_with(max_len, peek, copy) {
+            Err(fault) => {
+                let wake_writer = fault.discarded.as_ref().is_some_and(|d| peer_budget.release(d.len()));
+                Err(SeqpacketCopyFault { error: fault.error, discarded: fault.discarded, wake_writer })
+            }
+            Ok(DgramRecvOutcome::Reset) => Ok(SeqpacketRecvOutcome::Reset),
+            Ok(DgramRecvOutcome::Eof) => Ok(SeqpacketRecvOutcome::Eof),
+            Ok(DgramRecvOutcome::WouldBlock) => Ok(SeqpacketRecvOutcome::WouldBlock),
+            Ok(DgramRecvOutcome::Data { copied, full_len, truncated, sender, cred, ancillary, reclaimed, .. }) => {
                 let wake_writer = if peek { false } else { peer_budget.release(full_len) };
                 Ok(SeqpacketRecvOutcome::Data {
                     copied,

@@ -329,13 +329,6 @@ impl<F> Iterator for UndeliveredAncillary<F> {
     }
 }
 
-struct ReadPlan {
-    total_bytes: usize,
-    full_segs: usize,
-    partial_last: usize,
-    fds_seg_idx: Option<usize>,
-}
-
 struct StreamDirection<F> {
     ring: ByteRing,
     sndbuf: usize,
@@ -364,58 +357,6 @@ impl<F> StreamDirection<F> {
     /// Linux v6.12 `net/unix/af_unix.c` `unix_writable`: `(wmem << 2) <= sndbuf`.
     fn is_writable(&self) -> bool {
         self.wmem() <= self.sndbuf / 4
-    }
-
-    /// Compute the exact read extent and optional fd-carrying segment index in
-    /// one loop, matching Linux v6.12 `net/unix/af_unix.c`
-    /// `unix_stream_read_generic` (~2866–2931):
-    /// - if `check_creds` (`SO_PASSCRED`), stop on a writer identity change;
-    /// - continue into a segment carrying fds, record it as `fds_seg_idx`, and
-    ///   break immediately after it (`if (scm.fp) break;`).
-    fn plan_read(&self, max_bytes: usize, check_creds: bool) -> ReadPlan {
-        let Some(front) = self.segments.front() else {
-            return ReadPlan { total_bytes: 0, full_segs: 0, partial_last: 0, fds_seg_idx: None };
-        };
-        let first_sender = front.sender;
-
-        // Zero-length `recv`/`recvmsg` enters unix_stream_read_generic once
-        // with target 1: touches only the head segment, copying 0 bytes and
-        // detaching/peeking its fds if present.
-        if max_bytes == 0 {
-            let fds_seg_idx = front.ancillary.as_ref().is_some_and(Ancillary::has_fds).then_some(0);
-            return ReadPlan { total_bytes: 0, full_segs: 0, partial_last: 0, fds_seg_idx };
-        }
-
-        let mut remaining = max_bytes;
-        let mut total_bytes = 0usize;
-        let mut full_segs = 0usize;
-        let mut partial_last = 0usize;
-        let mut fds_seg_idx = None;
-
-        for (idx, seg) in self.segments.iter().enumerate() {
-            if remaining == 0 {
-                break;
-            }
-            if check_creds && seg.sender != first_sender {
-                break;
-            }
-            let has_fds = seg.ancillary.as_ref().is_some_and(Ancillary::has_fds);
-            if seg.len <= remaining {
-                total_bytes += seg.len;
-                remaining -= seg.len;
-                full_segs += 1;
-            } else {
-                total_bytes += remaining;
-                partial_last = remaining;
-                remaining = 0;
-            }
-            if has_fds {
-                fds_seg_idx = Some(idx);
-                break;
-            }
-        }
-
-        ReadPlan { total_bytes, full_segs, partial_last, fds_seg_idx }
     }
 
     fn next_buffer_capacity(&self, write_len: usize) -> usize {
@@ -620,6 +561,12 @@ impl<F> StreamPair<F> {
         self.recv_dir(reader).ring.len()
     }
 
+    /// Writer credentials of the head segment queued for `reader`, or `None`
+    /// if `reader`'s receive queue is empty. Never allocates.
+    pub fn peek_sender(&self, reader: End) -> Option<Ucred> {
+        self.recv_dir(reader).segments.front().map(|s| s.sender)
+    }
+
     /// Remaining `wmem` headroom in `sender`'s send buffer (`sndbuf - wmem`).
     pub fn send_space(&self, sender: End) -> usize {
         self.send_dir(sender).send_space()
@@ -820,6 +767,46 @@ impl<F> StreamPair<F> {
         peek: bool,
         check_creds: bool,
     ) -> StreamRecvOutcome<'a, F> {
+        let Ok(outcome) = self.recv_with(
+            reader,
+            buf.len(),
+            peek,
+            check_creds,
+            |off, s1, s2| -> Result<(), core::convert::Infallible> {
+                if !s1.is_empty() {
+                    buf[off..off + s1.len()].copy_from_slice(s1);
+                }
+                if !s2.is_empty() {
+                    buf[off + s1.len()..off + s1.len() + s2.len()].copy_from_slice(s2);
+                }
+                Ok(())
+            },
+        );
+        outcome
+    }
+
+    /// Receive or peek up to `max_len` bytes for `reader`, invoking `copy`
+    /// segment by segment with `(offset, first_slice, second_slice)` directly
+    /// from the ring buffer before committing (Linux v6.12
+    /// `net/unix/af_unix.c:2868-2963` `unix_stream_read_generic` /
+    /// `unix_stream_read_actor`).
+    ///
+    /// - Each segment's copy is all-or-nothing (`skb_copy_datagram_msg`): if
+    ///   `copy` returns `Err(e)` on the first segment (`offset == 0`), returns
+    ///   `Err(e)` without consuming any bytes or detaching/peeking `SCM_RIGHTS`
+    ///   fds (leaving the queue untouched for a later receive).
+    /// - If `copy` returns `Err(e)` on a later segment after at least one
+    ///   earlier segment succeeded (`offset > 0`), commits only the earlier
+    ///   segment(s) and leaves the faulting segment and its fds queued.
+    /// - Never allocates.
+    pub fn recv_with<'a, E>(
+        &'a mut self,
+        reader: End,
+        max_len: usize,
+        peek: bool,
+        check_creds: bool,
+        mut copy: impl FnMut(usize, &[u8], &[u8]) -> Result<(), E>,
+    ) -> Result<StreamRecvOutcome<'a, F>, E> {
         let rcv_shutdown = self.end_state(reader).recv_shutdown;
         let reset_pending = self.end_state(reader).reset_pending;
 
@@ -827,32 +814,71 @@ impl<F> StreamPair<F> {
             if reset_pending {
                 // Linux sock_error(sk) runs xchg(&sk->sk_err, 0) before MSG_PEEK.
                 self.end_state_mut(reader).reset_pending = false;
-                return StreamRecvOutcome::Reset;
+                return Ok(StreamRecvOutcome::Reset);
             }
-            return if rcv_shutdown { StreamRecvOutcome::Eof } else { StreamRecvOutcome::WouldBlock };
+            return Ok(if rcv_shutdown { StreamRecvOutcome::Eof } else { StreamRecvOutcome::WouldBlock });
         }
 
         let dir = self.recv_dir_mut(reader);
-        let plan = dir.plan_read(buf.len(), check_creds);
-        dir.ring.copy_out(buf, plan.total_bytes);
         let sender = dir.segments.front().expect("non-empty ring has head segment").sender;
 
+        let mut total_bytes = 0usize;
+        let mut full_segs = 0usize;
+        let mut partial_last = 0usize;
+        let mut fds_seg_idx = None;
+
+        if max_len == 0 {
+            // Zero-length `recv`/`recvmsg` enters unix_stream_read_generic once
+            // with target 1: touches only the head segment, copying 0 bytes and
+            // detaching/peeking its fds if present.
+            fds_seg_idx =
+                dir.segments.front().and_then(|s| s.ancillary.as_ref().is_some_and(Ancillary::has_fds).then_some(0));
+        } else {
+            let mut remaining = max_len;
+            for (idx, seg) in dir.segments.iter().enumerate() {
+                if remaining == 0 {
+                    break;
+                }
+                if check_creds && seg.sender != sender {
+                    break;
+                }
+                let chunk = seg.len.min(remaining);
+                let (s1, s2) = dir.ring.slices_at(total_bytes, chunk);
+                if let Err(e) = copy(total_bytes, s1, s2) {
+                    if total_bytes == 0 {
+                        return Err(e);
+                    }
+                    break;
+                }
+                total_bytes += chunk;
+                remaining -= chunk;
+                if chunk == seg.len {
+                    full_segs += 1;
+                } else {
+                    partial_last = chunk;
+                }
+                if seg.ancillary.as_ref().is_some_and(Ancillary::has_fds) {
+                    fds_seg_idx = Some(idx);
+                    break;
+                }
+            }
+        }
+
         if peek {
-            let ancillary = plan
-                .fds_seg_idx
+            let ancillary = fds_seg_idx
                 .and_then(|idx| dir.segments.get(idx))
                 .and_then(|s| s.ancillary.as_ref())
                 .map(RecvAncillary::Peeked);
-            return StreamRecvOutcome::Data { bytes: plan.total_bytes, sender, ancillary, wake_writer: false };
+            return Ok(StreamRecvOutcome::Data { bytes: total_bytes, sender, ancillary, wake_writer: false });
         }
 
         let was_writable = dir.is_writable();
-        let taken_anc = plan.fds_seg_idx.and_then(|idx| dir.segments.get_mut(idx)).and_then(|s| s.ancillary.take());
+        let taken_anc = fds_seg_idx.and_then(|idx| dir.segments.get_mut(idx)).and_then(|s| s.ancillary.take());
         if let Some(ref anc) = taken_anc {
             dir.in_flight_fds -= anc.fd_count();
         }
 
-        for _ in 0..plan.full_segs {
+        for _ in 0..full_segs {
             let popped = dir.segments.pop_front();
             debug_assert!(
                 popped.as_ref().is_none_or(|s| s.ancillary.is_none()),
@@ -860,15 +886,15 @@ impl<F> StreamPair<F> {
             );
         }
 
-        if plan.partial_last > 0
+        if partial_last > 0
             && let Some(front) = dir.segments.front_mut()
         {
             debug_assert!(front.ancillary.is_none(), "partial segment fds must already have been detached");
-            front.len -= plan.partial_last;
+            front.len -= partial_last;
             debug_assert!(front.len > 0);
         }
 
-        dir.ring.consume(plan.total_bytes);
+        dir.ring.consume(total_bytes);
         if dir.ring.len() == 0 {
             debug_assert!(dir.segments.is_empty());
             debug_assert_eq!(dir.in_flight_fds, 0);
@@ -876,12 +902,12 @@ impl<F> StreamPair<F> {
 
         let wake_writer = !was_writable && dir.is_writable();
 
-        StreamRecvOutcome::Data {
-            bytes: plan.total_bytes,
+        Ok(StreamRecvOutcome::Data {
+            bytes: total_bytes,
             sender,
             ancillary: taken_anc.map(RecvAncillary::Owned),
             wake_writer,
-        }
+        })
     }
 
     /// Shut down reading, writing, or both on `end` (Linux v6.12

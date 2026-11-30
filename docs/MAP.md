@@ -813,9 +813,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   budget diagnostics, pre-connect shutdown/sndbuf/name visibility before
   accept (`pre_connect_shutdown_applies_before_accept`, #508), aborting a
   blocked connect on concurrent release without enqueueing
-  (`release_while_connecting_aborts_without_enqueue`, #508), and `TIOCOUTQ`/
+  (`release_while_connecting_aborts_without_enqueue`, #508), `TIOCOUTQ`/
   `SIOCOUTQ` outbound accounting across stream, dgram, seqpacket and listener
-  sockets (`unix_tiocoutq_stream_dgram_and_seqpacket`, #541)), and
+  sockets (`unix_tiocoutq_stream_dgram_and_seqpacket`, #541), and
+  Linux-matching `SCM_RIGHTS` data-copy `-EFAULT` handling without fd leaks
+  via `recv_stream_once` / `DgramCopyFault` / `SeqpacketCopyFault`
+  (`scm_rights_recv_efault_matches_linux_and_leaks_no_fds`,
+  `scm_rights_peek_efault_no_control_preserves_message_and_fd`, #546)), and
   `net/unix_gc.rs` (M9 C2, #479: level-10c `UNIX_INFLIGHT` slab registry with
   zero spinlock allocations, opaque `GcSlot`, `total_inflight`/`unix_inflight`
   counters, and `gc_seq` bumped only when an `AF_UNIX` socket enters, leaves,
@@ -1173,7 +1177,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   partial writes — `NeedSegment`/`SegmentStorage`/`grow_segments`, Linux
   `unix_stream_read_generic` fd/credential boundaries with required
   `cred: Ucred` and `check_creds`, `read` vs `recv` zero-length target-1
-  semantics, `MSG_PEEK` preserving bytes/fds while clearing a pending
+  semantics, `recv_with`/`peek_sender` for per-segment all-or-nothing copy-out
+  without consuming a faulting segment (#546), `MSG_PEEK` preserving bytes/fds
+  while clearing a pending
   `Reset` per `sock_error`, `ShutdownHow`, `purge_recv`, `close`/
   `close_reset`/`take_error`/`Reset`/`UndeliveredAncillary::had_unread_bytes`,
   quarter-rule `writable`, `Readiness::err`, `can_admit` (matching coalescing
@@ -1186,7 +1192,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   charge — a deliberate deviation from Linux's `skb->truesize` — `DgramPeer`
   without `-EISCONN` plus `may_accept_from`, `purge`/`set_reset`/
   `take_error`/`send_shutdown`/`close`/`DgramUndelivered`,
-  `recv_with` for fault-safe single-copy reads (#478),
+  `recv_with` returning `DgramCopyFault` (`SeqpacketCopyFault` on
+  `SeqpacketPair`) so non-peek copy faults consume and return the discarded
+  datagram for unlocked disposal while `MSG_PEEK` faults leave it queued
+  (#478, #546),
   `for_each_queued_fd`), `SeqpacketPair<F, S>` (#478: connected pair of
   `DgramQueue`s with per-direction `SendBudget`, `SeqpacketRecvOutcome`,
   `MIN_SEQPACKET_SNDBUF`, Linux's sum-of-record-bytes `FIONREAD`,

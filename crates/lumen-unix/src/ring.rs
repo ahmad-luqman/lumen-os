@@ -98,17 +98,28 @@ impl ByteRing {
         self.len += n;
     }
 
+    pub(crate) fn slices_at(&self, offset: usize, len: usize) -> (&[u8], &[u8]) {
+        debug_assert!(offset + len <= self.len);
+        if len == 0 {
+            return (&[], &[]);
+        }
+        let cap = self.buf.len();
+        let to_end = cap - self.head;
+        let start = if offset < to_end { self.head + offset } else { offset - to_end };
+        let first = len.min(cap - start);
+        let second = len - first;
+        (&self.buf[start..start + first], &self.buf[..second])
+    }
+
     pub(crate) fn copy_out(&self, dst: &mut [u8], n: usize) {
         debug_assert!(n <= self.len);
         debug_assert!(n <= dst.len());
         if n == 0 {
             return;
         }
-        let cap = self.buf.len();
-        let first = n.min(cap - self.head);
-        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
-        let second = n - first;
-        dst[first..n].copy_from_slice(&self.buf[..second]);
+        let (first, second) = self.slices_at(0, n);
+        dst[..first.len()].copy_from_slice(first);
+        dst[first.len()..n].copy_from_slice(second);
     }
 
     pub(crate) fn consume(&mut self, n: usize) {

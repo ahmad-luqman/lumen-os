@@ -96,15 +96,15 @@ pub mod stream;
 
 pub use ancillary::{Ancillary, RecvAncillary, SCM_MAX_FD, TakenFds, Ucred};
 pub use dgram::{
-    DEFAULT_MAX_DGRAM_QLEN, DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramPayload, DgramPeer, DgramQueue, DgramRecvOutcome,
-    DgramSendOutcome, DgramSlotStorage, DgramTargetError, DgramUndelivered, RecvValue, SendBudget, SendBudgetError,
-    UndeliveredDgram,
+    DEFAULT_MAX_DGRAM_QLEN, DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramCopyFault, DgramPayload, DgramPeer, DgramQueue,
+    DgramRecvOutcome, DgramRecvResult, DgramSendOutcome, DgramSlotStorage, DgramTargetError, DgramUndelivered,
+    RecvValue, SendBudget, SendBudgetError, UndeliveredDgram,
 };
 pub use listener::{
     AcceptOutcome, ConnectOutcome, ListenError, Listener, ListenerStorage, PendingConnections, SOMAXCONN, clamp_backlog,
 };
 pub use ring::ByteStorage;
-pub use seqpacket::{MIN_SEQPACKET_SNDBUF, SeqpacketPair, SeqpacketRecvOutcome};
+pub use seqpacket::{MIN_SEQPACKET_SNDBUF, SeqpacketCopyFault, SeqpacketPair, SeqpacketRecvOutcome};
 pub use stream::{
     DEFAULT_INITIAL_BUF, DEFAULT_SEGMENT_CAPACITY, End, MIN_STREAM_SNDBUF, SEGMENT_OVERHEAD, SegmentStorage,
     SetSndbufError, StreamPair, StreamRecvOutcome, StreamSendOutcome, UndeliveredAncillary,
