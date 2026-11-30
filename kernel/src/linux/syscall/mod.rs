@@ -842,6 +842,15 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
             frame.rax = socket::sys_accept4(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10));
             SyscallReturn::Sysret
         }
+        Ok(general::__NR_recvmmsg) => {
+            frame.rax =
+                socket::sys_recvmmsg(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10), reg(frame.r8));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_sendmmsg) => {
+            frame.rax = socket::sys_sendmmsg(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10));
+            SyscallReturn::Sysret
+        }
         Ok(general::__NR_epoll_create) => {
             frame.rax = epoll::sys_epoll_create(reg(frame.rdi));
             SyscallReturn::Sysret

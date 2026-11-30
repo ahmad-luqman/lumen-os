@@ -666,12 +666,12 @@ def test_m8_table_covers_the_census():
     implemented = syscalls.dispatched(DISPATCH_FILE.read_text())
     assert set(tables["M8"]) <= implemented
     assert not syscalls.ENOSYS_BY_DECISION & implemented
-    # `membarrier` stays -ENOSYS; `sendfile` moved to M9_SYSCALLS; `sendmmsg`
-    # and `recvmmsg` joined section 8's M9 -ENOSYS decisions.
+    # `membarrier` stays -ENOSYS; `sendfile`, `recvmmsg`, and `sendmmsg` moved
+    # to M9_SYSCALLS.
     assert "membarrier" in census_names & syscalls.ENOSYS_BY_DECISION
-    assert "sendfile" in set(tables["M9"])
+    assert {"sendfile", "recvmmsg", "sendmmsg"} <= set(tables["M9"])
     assert syscalls.ENOSYS_BY_DECISION == {
-        "membarrier", "sendmmsg", "recvmmsg", "clone3", "execveat", "futex_waitv",
+        "membarrier", "clone3", "execveat", "futex_waitv",
         "sched_setparam", "sched_getparam", "sched_setscheduler", "sched_getscheduler",
         "sched_get_priority_max", "sched_get_priority_min", "sched_rr_get_interval",
         "signalfd", "signalfd4", "times",
@@ -891,6 +891,7 @@ M9_REPLACED = {
     },
     "C7 #484": {"madvise", "sendfile", "copy_file_range", "getresuid", "getresgid"},
     "#537": {"capget", "capset"},
+    "#539": {"recvmmsg", "sendmmsg"},
 }  # fmt: skip
 
 
@@ -1150,9 +1151,9 @@ def test_m9_report_lists_m10_rows_the_gate_needs(tmp_path, capsys):
     order = [
         "unplanned (1):",
         "M10 rows seen in the M9 census (2):",
-        "ENOSYS_BY_DECISION seen in the M9 census (5):",
+        "ENOSYS_BY_DECISION seen in the M9 census (3):",
         "CPU-time clocks seen in the M9 census (2):",
-        "M9 planned (27):",
+        "M9 planned (29):",
         "M6-M8 tables (5):",
         "M9 design probes (#450):",
     ]
@@ -1167,11 +1168,13 @@ def test_m9_report_lists_m10_rows_the_gate_needs(tmp_path, capsys):
     assert "io_uring_setup" not in m10
     assert " read " not in m10
 
-    # ENOSYS_BY_DECISION rows (5 syscalls only); CPU-time clocks on their own block.
-    enosys = sections["ENOSYS_BY_DECISION seen in the M9 census (5):"]
-    for name in ("times", "signalfd4", "recvmmsg", "sendmmsg", "clone3"):
+    # ENOSYS_BY_DECISION rows (3 syscalls only); CPU-time clocks on their own block.
+    enosys = sections["ENOSYS_BY_DECISION seen in the M9 census (3):"]
+    for name in ("times", "signalfd4", "clone3"):
         assert re.search(rf"^ +\d+ {name} ", enosys, re.MULTILINE), enosys
     assert "sendfile" not in enosys
+    assert "recvmmsg" not in enosys
+    assert "sendmmsg" not in enosys
     assert "CPU-time" not in enosys
 
     clocks_sec = sections["CPU-time clocks seen in the M9 census (2):"]
@@ -1182,9 +1185,9 @@ def test_m9_report_lists_m10_rows_the_gate_needs(tmp_path, capsys):
     unplanned = sections["unplanned (1):"]
     assert "ptrace" in unplanned
 
-    # M9 planned includes madvise and sendfile alongside the socket/epoll/evfd calls.
-    m9_planned = sections["M9 planned (27):"]
-    for name in ("madvise", "sendfile", "socket", "epoll_ctl"):
+    # M9 planned includes madvise, sendfile, recvmmsg, and sendmmsg alongside socket/epoll/evfd.
+    m9_planned = sections["M9 planned (29):"]
+    for name in ("madvise", "sendfile", "socket", "epoll_ctl", "recvmmsg", "sendmmsg"):
         assert re.search(rf"^ +\d+ {name} ", m9_planned, re.MULTILINE), m9_planned
 
     # M6-M8 tables include M6/M7 (read, ioctl, clock_gettime) and M8-only (clock_getres, pipe2).
@@ -1249,7 +1252,7 @@ def test_m9_table_covers_the_census():
         30,
         47,
         60,
-        34,
+        36,
     )
 
     census_names = tomllib.loads(M9_CENSUS.read_text())["syscalls"].keys()
@@ -1265,6 +1268,4 @@ def test_m9_table_covers_the_census():
     assert set(tables["M9"]) <= implemented
     assert not syscalls.ENOSYS_BY_DECISION & implemented
     assert census_names & syscalls.ENOSYS_BY_DECISION == {"membarrier"}
-    assert {"sendmmsg", "recvmmsg", "membarrier", "signalfd", "signalfd4"} <= (
-        syscalls.ENOSYS_BY_DECISION
-    )
+    assert {"membarrier", "signalfd", "signalfd4"} <= syscalls.ENOSYS_BY_DECISION

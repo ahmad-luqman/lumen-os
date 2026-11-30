@@ -5280,11 +5280,11 @@ Lumen runs two kinds of user code:
   handlers by B5 (#476). The remaining B0 stubs live in `evfd.rs`
   plus C7's in `io.rs`, `mem.rs` and `sys.rs` (including
   `sendfile`, moved from M8's `-ENOSYS` list to an M9 stub until C7). Of the
-  M8 and M9 tables' decided refusals, `membarrier`, `sendmmsg`, `recvmmsg`,
-  `clone3`, `execveat`, `futex_waitv`, the scheduler-policy calls, `signalfd*`
-  and `times` make up `ENOSYS_BY_DECISION` in
-  `tools/harness/lumen_harness/syscalls.py` ("Stays `-ENOSYS` in M8" / "Stays
-  `-ENOSYS` (or refused) in M9" below). M7's, M8's and M9's handlers follow
+  M8 and M9 tables' decided refusals, `membarrier`, `clone3`, `execveat`,
+  `futex_waitv`, the scheduler-policy calls, `signalfd*` and `times` make up
+  `ENOSYS_BY_DECISION` in `tools/harness/lumen_harness/syscalls.py` ("Stays
+  `-ENOSYS` in M8" / "Stays `-ENOSYS` (or refused) in M9" below; `sendmmsg`
+  and `recvmmsg` moved to implemented in #539). M7's, M8's and M9's handlers follow
   three rules:
   1. **Decode first.** An M7 or M8 arm decodes each register with
      `syscall/at.rs`'s `reg` into the handler's parameter type, as Linux
@@ -5798,15 +5798,16 @@ the last column replacing its own. B0 appends `M9_SYSCALLS` to
 number, flag, errno and struct layout below from `linux-raw-sys` (its
 `net` feature, which lumen-sockabi turns on): `sockaddr_in` 16 bytes,
 `sockaddr_in6` 28, `sockaddr_un` 110, `sockaddr_storage` 128, `msghdr`
-56, `cmsghdr` 16, `ucred` 12, `linger` 8, `timeval` 16, `epoll_event` 12
+56, `mmsghdr` 64 (#539), `cmsghdr` 16, `ucred` 12, `linger` 8, `timeval` 16, `epoll_event` 12
 (packed: `u32` events, then `u64` data at offset 4), `itimerspec` 32,
 `__user_cap_header_struct` 8 and `__user_cap_data_struct` 12 (#537). In
 `syscalls.py`, `PLANNED["M9"]` gains `sendfile` (from
-`ENOSYS_BY_DECISION`), `copy_file_range`, `getresuid`, `getresgid` and
-`madvise` (from `PLANNED["M10"]`: C7 takes `MADV_FREE`, M10 the rest);
-`ENOSYS_BY_DECISION` loses `sendfile` and gains `sendmmsg` and
-`recvmmsg`; and `test_m9_table_covers_the_census` fails if a census
-syscall is in neither `M6_SYSCALLS`–`M9_SYSCALLS` nor that list.
+`ENOSYS_BY_DECISION`), `copy_file_range`, `getresuid`, `getresgid`,
+`madvise` (from `PLANNED["M10"]`: C7 takes `MADV_FREE`, M10 the rest),
+`capget`/`capset` (#537), and `recvmmsg`/`sendmmsg`; `ENOSYS_BY_DECISION`
+loses `sendfile`, gains `sendmmsg`/`recvmmsg` in B0, and #539 moves those
+two to `PLANNED["M9"]`; and `test_m9_table_covers_the_census` fails if a
+census syscall is in neither `M6_SYSCALLS`–`M9_SYSCALLS` nor that list.
 
 | # | Syscall | M9 behaviour | Issue |
 |---|---|---|---|
@@ -5843,6 +5844,8 @@ syscall is in neither `M6_SYSCALLS`–`M9_SYSCALLS` nor that list.
 | 288 | `accept4(fd, addr, addrlen, flags)` | flags `SOCK_NONBLOCK`, `SOCK_CLOEXEC`, else `-EINVAL`; not listening `-EINVAL`; the new slot reserved before a connection is taken (`-EMFILE` leaves it queued); an empty queue `-EAGAIN` with `O_NONBLOCK`, else a wait; the peer's name as `recvfrom`'s (python3's asyncio passes both flags: the census) | C1, C4 |
 | 290 | `eventfd2(initval, flags)` | `EventfdFlags::from_bits` (`EFD_CLOEXEC`, `EFD_NONBLOCK`, `EFD_SEMAPHORE`; else `-EINVAL`); section 10 | B6 |
 | 291 | `epoll_create1(flags)` | `EPOLL_CLOEXEC`, else `-EINVAL`; an anonymous inode (`anon_inode:[eventpoll]`); `-EMFILE` | B5 |
+| 299 | `recvmmsg(fd, msgvec, vlen, flags, timeout)` | Linux v6.12 `net/socket.c` (`SYSCALL_DEFINE5(recvmmsg)`, `__sys_recvmmsg`, `do_recvmmsg`): rejects `MSG_CMSG_COMPAT` (`-EINVAL`), then copies and validates `timeout` (`struct __kernel_timespec *`, if non-NULL: `-EFAULT`, `tv_sec < 0` or `tv_nsec` outside `0..1e9` `-EINVAL`; `read_timespec` saturates at `u64::MAX` ns (~584 years) where Linux saturates at `TIME64_MAX`) before looking up `fd` or receiving anything; loops up to `vlen` entries reusing `recvmsg`'s per-entry path (`SCM_RIGHTS`, `MSG_*`, `msg_name`, `msg_controllen`, `msg_flags`) and writes `msg_len` per entry; `MSG_WAITFORONE` enables `MSG_DONTWAIT` after the first received message; checks `timeout` after each received message (not a blocking deadline on the first wait; `{0, 0}` stops after one message) and writes remaining time back when non-NULL and at least one message was received (`-EFAULT` on write-back fault); returns the count on error after at least one received message. Deviations from Linux v6.12: no `sk_err` stash after a partial count and no pre-loop `sock_error()` check (`net/socket.c:2939`: with an error pending, Linux returns it before receiving anything (for example `vlen == 0`, or TCP with data queued); Lumen checks per receive, and a `msg_name`/`msghdr`/`msg_len` `-EFAULT` after dequeue loses the datagram and the error is not reported on the next call) | #539 |
+| 307 | `sendmmsg(fd, msgvec, vlen, flags)` | Linux v6.12 `net/socket.c` (`__sys_sendmmsg`): rejects `MSG_CMSG_COMPAT` (`-EINVAL`), clamps `vlen` to `UIO_MAXIOV` (1024), loops over `struct mmsghdr` entries reusing `sendmsg`'s per-entry path (`SCM_RIGHTS`, `SCM_CREDENTIALS`, `msg_name`, `MSG_*`) and writes `msg_len` per entry; stops after a short send (`msg_data_left`, `net/socket.c:2759`) after counting that entry; returns the number sent (or the count on any error after at least one entry was sent) | #539 |
 | 326 | `copy_file_range(in, off_in, out, off_out, len, flags)` | **new** (ruby-gem: the census): Linux v6.12 errno order — bad/`O_PATH` fds `-EBADF`, offset copy-in `-EFAULT`, `flags != 0` `-EINVAL` (`SYSCALL_DEFINE6(copy_file_range)`, `fs/read_write.c:1668`), `generic_file_rw_checks` (`fs/read_write.c:1814-1831`: directory `-EISDIR`, non-regular `-EINVAL`, access mode / `out` `O_APPEND` `-EBADF` at `:1827`), then `generic_copy_file_checks` (`fs/read_write.c:1505-1569`: cross-superblock `-EXDEV` at `:1530-1536` first, then unsigned `pos + len` wrap `-EOVERFLOW` at `:1547`, `generic_write_check_limits` `-EFBIG` at `off_out >= i64::MAX` even when `len == 0`, overlapping ranges of one inode `-EINVAL` at `:1561-1565`, and `rw_verify_area` negative offset `-EINVAL`); offsets are written back only when bytes moved (`> 0`), updating both sides even if writing `off_in` faults (`-EFAULT`, `:1704-1722`); returns the bytes copied (including partial counts on `-ENOSPC`) | C7 |
 | 441 | `epoll_pwait2(epfd, events, maxevents, timeout, sigmask, sigsetsize)` | `epoll_pwait` with a `timespec` (`NULL` waits forever; a bad one `-EINVAL`): not in the census, but gVisor's `epoll_test` (D4) calls it and it shares `epoll_pwait`'s path | B5 |
 
@@ -6047,7 +6050,6 @@ the rest:
 
 **Stays `-ENOSYS` (or refused) in M9, and why.**
 - **`-ENOSYS`:**
-  - `sendmmsg` (307) and `recvmmsg` (299): no census call;
   - `membarrier` (324): its census calls (ruby's 6) all pass cmd `0x10`,
     which is `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` (`linux-raw-sys`),
     the registration musl makes when it starts a thread and whose result

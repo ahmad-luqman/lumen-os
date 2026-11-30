@@ -229,11 +229,11 @@ PLANNED: dict[str, frozenset[str]] = {
     }),
     "M9": frozenset({
         "socket", "socketpair", "bind", "listen", "accept", "accept4", "connect", "sendto",
-        "recvfrom", "sendmsg", "recvmsg", "shutdown", "getsockname", "getpeername", "setsockopt",
-        "getsockopt", "epoll_create", "epoll_create1", "epoll_ctl", "epoll_wait", "epoll_pwait",
-        "epoll_pwait2", "eventfd", "eventfd2", "timerfd_create", "timerfd_settime",
-        "timerfd_gettime", "sendfile", "copy_file_range", "getresuid", "getresgid", "madvise",
-        "capget", "capset",
+        "recvfrom", "sendmsg", "recvmsg", "sendmmsg", "recvmmsg", "shutdown", "getsockname",
+        "getpeername", "setsockopt", "getsockopt", "epoll_create", "epoll_create1", "epoll_ctl",
+        "epoll_wait", "epoll_pwait", "epoll_pwait2", "eventfd", "eventfd2", "timerfd_create",
+        "timerfd_settime", "timerfd_gettime", "sendfile", "copy_file_range", "getresuid",
+        "getresgid", "madvise", "capget", "capset",
     }),
     "M10": frozenset({
         "mremap", "memfd_create", "inotify_init", "inotify_init1", "inotify_add_watch",
@@ -246,13 +246,12 @@ PLANNED: dict[str, frozenset[str]] = {
 # The syscalls M8 and M9 leave -ENOSYS, each by a decision ARCHITECTURE section
 # 8 records ("Stays `-ENOSYS` in M8, and why" / "Stays `-ENOSYS` (or refused)
 # in M9, and why"): membarrier (the census calls only register private
-# expedited, which musl ignores), sendmmsg and recvmmsg (no M9 census call),
-# clone3 and execveat, futex_waitv, the scheduler-policy calls (no real-time
-# policies), signalfd and signalfd4 (no census call, not in gVisor's subset),
-# and times.
+# expedited, which musl ignores), clone3 and execveat, futex_waitv, the
+# scheduler-policy calls (no real-time policies), signalfd and signalfd4 (no
+# census call, not in gVisor's subset), and times.
 # fmt: off
 ENOSYS_BY_DECISION: frozenset[str] = frozenset({
-    "membarrier", "sendmmsg", "recvmmsg", "clone3", "execveat", "futex_waitv", "sched_setparam",
+    "membarrier", "clone3", "execveat", "futex_waitv", "sched_setparam",
     "sched_getparam", "sched_setscheduler", "sched_getscheduler", "sched_get_priority_max",
     "sched_get_priority_min", "sched_rr_get_interval", "signalfd", "signalfd4", "times",
 })
@@ -658,6 +657,8 @@ M9_ARGS: dict[str, int] = {
     "socket": 3, "connect": 3, "accept": 3, "sendto": 6, "recvfrom": 6, "sendmsg": 3,
     "recvmsg": 3, "shutdown": 2, "bind": 3, "listen": 2, "getsockname": 3, "getpeername": 3,
     "socketpair": 4, "setsockopt": 5, "getsockopt": 5, "accept4": 4,
+    # #539
+    "recvmmsg": 5, "sendmmsg": 4,
     # epoll
     "epoll_create": 1, "epoll_wait": 4, "epoll_ctl": 4, "epoll_pwait": 6, "epoll_create1": 1,
     "epoll_pwait2": 6,
