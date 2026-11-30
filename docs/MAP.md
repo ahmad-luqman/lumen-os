@@ -1405,11 +1405,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   above, `#492`), `rng.py` (#496: `EgdServer` with request/answer timestamps and
   `EgdSnapshot`, `check_virtio_rng_probe` classifying boots as `HEALTHY`
   (requiring positive `INFO  rng: sources:` evidence for `virtio-rng`),
-  `HOST_STALL`, or `FAILED` — for EGD, baselining firmware reads at
-  `KERNEL_BOOT_LINE` and requiring >= 1 post-baseline arrived, answered request;
-  for file/builtin backends, treating a clean `status 0x0f` timeout as a host
-  stall (a known limit: indistinguishable from an intermittent notify/avail race
-  on a single boot) — plus `boot_with_virtio_rng`, `boot_for_devices` and
+  `HOST_STALL`, or `FAILED` — neither EGD nor file/builtin backends can tell a
+  host stall from a lost notify on a single boot, so a clean `status 0x0f`
+  timeout with a healthy backend (for EGD: connected, no error, and no
+  ignored/unanswered request) is treated as `HOST_STALL` and retries are
+  recorded durably rather than prevented — plus `boot_with_virtio_rng`, `boot_for_devices` and
   `boot_with_egd_rng` booting up to `DEFAULT_PROBE_ATTEMPTS` times only on
   `HOST_STALL`, snapshotting/restoring any writable `blk_image` via zero-copy
   CoW reflink where supported (logging a note without copying up front when
