@@ -2535,7 +2535,7 @@ def _mkrootfs_dev_tree(tmp_path: Path) -> Path:
     the fixture packages and their lock (no build/linux)."""
     repo = tmp_path / "repo"
     (repo / "tools").mkdir(parents=True)
-    for name in ("mkrootfs-dev.sh", "alpine-lock.py", "ext4-signed-hash.sh"):
+    for name in ("mkrootfs-dev.sh", "ext4-image.sh", "alpine-lock.py", "ext4-signed-hash.sh"):
         shutil.copy2(REPO_ROOT / "tools" / name, repo / "tools" / name)
     _stub_minirootfs(repo / "build/deps/alpine-minirootfs")
     lock = _fixture_lock(repo / "build/deps/alpine-packages")
@@ -2865,7 +2865,9 @@ M8_PROGRAMS = ("m8_proc", "m8_io", "m8_vm", "ptyrun", "m8_pty")
 M9_PROGRAMS = ("m9_net", "m9_unix", "m9_io", "m9_proc", "dnsd")
 
 
-@pytest.mark.parametrize("newer", ["tools/alpine-packages.lock", "tools/alpine-lock.py"])
+@pytest.mark.parametrize(
+    "newer", ["tools/alpine-packages.lock", "tools/alpine-lock.py", "tools/ext4-image.sh"]
+)
 def test_make_rootfs_dev_rebuilds_after_a_lock_or_stager_change(tmp_path, newer):
     files = [
         "deps/alpine-minirootfs/.version",
@@ -2884,6 +2886,7 @@ def test_make_rootfs_dev_rebuilds_after_a_lock_or_stager_change(tmp_path, newer)
             for t in (
                 "Makefile",
                 "tools/mkrootfs-dev.sh",
+                "tools/ext4-image.sh",
                 "tools/alpine-lock.py",
                 "tools/ext4-signed-hash.sh",
                 "tools/alpine-packages.lock",

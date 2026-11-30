@@ -9631,7 +9631,9 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     Lumen's own images say they
     hash signed: the ktests' images built in code
     set `EXT2_FLAGS_SIGNED_HASH` (or lack `dir_index`), and
-    `tools/mkrootfs.sh` sets `s_flags` to signed (the same image on every
+    `tools/ext4-image.sh` (shared by `tools/mkrootfs.sh`,
+    `tools/mkrootfs-dev.sh`, and `tools/mkrootfs-gvisor.sh`, #530) sets
+    `s_flags` to signed (the same image on every
     host) on an image `mke2fs` made
     with unsigned hashes (on a host where `char` is unsigned), or with
     neither flag, through
@@ -9639,7 +9641,7 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     primary superblock, and checks the image's bytes after
     (`harness:test_rootfs::test_signed_hash_*`,
     `harness:test_rootfs::test_mkrootfs_*`). `mke2fs -d` indexes no
-    directory; if one ever were indexed, mkrootfs.sh's final `e2fsck -fn`
+    directory; if one ever were indexed, `ext4-image.sh`'s final `e2fsck -fn`
     fails the build once it holds a name with a byte of 0x80 or above in
     a leaf its signed hash doesn't lead to (an ASCII name hashes alike
     either way).
@@ -13017,19 +13019,21 @@ test server:
   **`build/alpine-rootfs.ext4`** (kept outside `build/deps/` so `actions/cache`
   is never poisoned by stale compiled test binaries and `make clean` removes
   it; `make test-scenarios` depends on `iso rootfs`, and `make run ROOTFS=1`
-  attaches it interactively). Uses **`e2fsprogs`** (`mke2fs` and `e2fsck`;
-  `apt-get install e2fsprogs` in `.github/workflows/ci.yml` and Homebrew
-  `brew install e2fsprogs` on macOS, noting that Android SDK `mke2fs` lacks
-  `e2fsck` and Homebrew `e2fsprogs` is keg-only). Both `tools/mkrootfs.sh` and
-  `tests/scenarios/test_fs.py` locate a **matched `(mke2fs, e2fsck)` pair from
-  a single directory** checking `LUMEN_E2FSPROGS_SBIN` →
+  attaches it interactively). Uses **`e2fsprogs`** (`mke2fs`, `e2fsck`, and
+  `debugfs`; `apt-get install e2fsprogs` in `.github/workflows/ci.yml` and
+  Homebrew `brew install e2fsprogs` on macOS, noting that Android SDK `mke2fs`
+  lacks `e2fsck`/`debugfs` and Homebrew `e2fsprogs` is keg-only).
+  `tools/ext4-image.sh` (shared by `tools/mkrootfs.sh`, `tools/mkrootfs-dev.sh`,
+  and `tools/mkrootfs-gvisor.sh`, #530) locates a **matched `(mke2fs, e2fsck,
+  debugfs)` triple from a single directory** (and `tests/scenarios/test_fs.py`
+  locates `(mke2fs, e2fsck)`) checking `LUMEN_E2FSPROGS_SBIN` →
   `/opt/homebrew/opt/e2fsprogs/sbin` → `/usr/local/opt/e2fsprogs/sbin` →
-  `$PATH` (accepting a `$PATH` directory only when both `mke2fs` and `e2fsck`
-  exist side-by-side, so Android SDK's `mke2fs` cannot hijack Homebrew
-  `e2fsprogs`), failing loudly with an install hint if absent. To eliminate
-  host `mke2fs.conf` drift between macOS and Ubuntu 24.04 CI,
-  `tools/mkrootfs.sh` passes explicit `-t ext4 -b 4096 -I 256 -m 0 -L
-  lumen-rootfs -U <fixed-uuid> -E hash_seed=<fixed-uuid>,root_owner=0:0,lazy_itable_init=0,no_copy_xattrs`,
+  `$PATH` (accepting a `$PATH` directory only when the required tools exist
+  side-by-side, so Android SDK's `mke2fs` cannot hijack Homebrew `e2fsprogs`),
+  failing loudly with an install hint if absent. To eliminate host `mke2fs.conf`
+  drift between macOS and Ubuntu 24.04 CI, `tools/ext4-image.sh` passes explicit
+  `-t ext4 -b 4096 -I 256 -m 0 -L <label> -U <fixed-uuid> -E
+  hash_seed=<fixed-uuid>,root_owner=0:0,lazy_itable_init=0,no_copy_xattrs`,
   `E2FSPROGS_FAKE_TIME=<fixed-epoch>`, normalized staging mtimes, and the explicit
   pinned `-O` feature mask **`^orphan_file,^metadata_csum_seed,^metadata_csum,^has_journal`**
   (`-t ext4 -b 4096 -I 256 -O ^orphan_file,^metadata_csum_seed,^metadata_csum,^has_journal`,
@@ -14342,7 +14346,7 @@ crates/            no_std, host-testable libraries (lumen-acpi, lumen-app-api, l
 assets/fonts/      the desktop's UI font (Atkinson Hyperlegible, SIL OFL 1.1) with its licence and source
 assets/wallpaper/  the desktop's wallpaper (original, made by tools/wallpaper.py; README.md)
 boot/limine.conf   bootloader config template
-tools/             fetch-deps.sh, mkiso.sh, mkrootfs.sh (M7), mkrootfs-dev.sh and fetch-alpine-packages.sh (the developer image, #344), mirror-alpine-packages.sh (its packages' durable mirror, #399), fetch-zig.sh and fetch-libc-test.sh/build-libc-test.sh (libc-test, #368, #369), linux-hello/ (M6), linux-m7/ (M7), linux-m8/ (M8, designed in #336), ext4-signed-hash.sh (mkrootfs.sh's #308 switch), ext4-unsigned-hash-image.py (makes kernel/src/vfs/testdata/unsigned-hash.ext4, #308), wallpaper.py (makes the wallpaper), harness/ (Python package)
+tools/             fetch-deps.sh, mkiso.sh, ext4-image.sh (shared deterministic ext4 image assembly, #530), mkrootfs.sh (M7), mkrootfs-dev.sh and fetch-alpine-packages.sh (the developer image, #344), mirror-alpine-packages.sh (its packages' durable mirror, #399), fetch-zig.sh and fetch-libc-test.sh/build-libc-test.sh (libc-test, #368, #369), linux-hello/ (M6), linux-m7/ (M7), linux-m8/ (M8, designed in #336), ext4-signed-hash.sh (ext4-image.sh's #308 switch), ext4-unsigned-hash-image.py (makes kernel/src/vfs/testdata/unsigned-hash.ext4, #308), wallpaper.py (makes the wallpaper), harness/ (Python package)
 vendor/            patched copies of crates.io dependencies, via [patch.crates-io] (ext4plus, #313)
 tests/             scenarios/, harness/, golden/, features/*.toml
 docs/              ARCHITECTURE.md, ROADMAP.md, STATUS.md (generated)

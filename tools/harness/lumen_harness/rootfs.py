@@ -59,6 +59,9 @@ def find_e2fsprogs(env: Mapping[str, str] | None = None) -> tuple[Path, Path]:
       2. `/opt/homebrew/opt/e2fsprogs/sbin`
       3. `/usr/local/opt/e2fsprogs/sbin`
       4. `$PATH` directories (accepting a dir only if both tools exist there)
+
+    The shell helper `tools/ext4-image.sh` uses the same search order and also
+    requires `debugfs` in the same directory.
     """
     environ = os.environ if env is None else env
     override = environ.get("LUMEN_E2FSPROGS_SBIN", "")

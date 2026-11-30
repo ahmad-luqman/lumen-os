@@ -15,6 +15,9 @@ on:
       - 'pyproject.toml'
       # D4 (#490): the gVisor gate's runner, image, baseline and xfail list.
       - 'tools/*gvisor*'
+      # #530: the shared ext4 builder behind the gVisor image.
+      - 'tools/ext4-image.sh'
+      - 'tools/ext4-signed-hash.sh'
       - 'tools/harness/lumen_harness/gvisor.py'
       - 'tools/harness/lumen_harness/gvisor_guest.py'
       - 'tests/conformance/gvisor-*'
@@ -77,6 +80,8 @@ jobs:
                   "tools/harness/lumen_harness/gvisor.py",
                   "tools/harness/lumen_harness/gvisor_guest.py",
                   "tools/mkrootfs-gvisor.sh",
+                  "tools/ext4-image.sh",
+                  "tools/ext4-signed-hash.sh",
                   "tools/build-gvisor-tests.sh",
                   "tools/fetch-gvisor-tests.sh",
                   "tests/conformance/gvisor-native.txt",
