@@ -3,6 +3,13 @@
 Kept separate from `lumen_harness.gvisor` so build scripts running under the
 system Python (outside the project venv, without Pillow) can import `gvisor`
 without reaching `shell`/`klog`/`qemu`.
+
+Shards are balanced by measured per-binary duration (`BINARY_DURATIONS_S`) with
+deterministic greedy longest-first assignment (`shard_binaries`). Refresh the
+table from downloaded heavy-shard reports with:
+
+    PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor \\
+        durations <downloaded heavy-results dir>
 """
 
 from __future__ import annotations
@@ -17,12 +24,14 @@ import time
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Self, TextIO
 
 from . import gvisor
 from .gvisor import (
     _BINARY,
     GUEST_CASE_TIMEOUT_S,
+    GUEST_LISTED_TIMEOUT_S,
     LISTING_TIMEOUT_S,
     Outcome,
     Run,
@@ -223,22 +232,100 @@ class Selection:
         return str(self.shard)
 
 
-def shard_binaries(all_binaries: Iterable[str], shard: Shard | None) -> list[str]:
+# Fallback weight (seconds) for any binary absent from `BINARY_DURATIONS_S`
+# (near the mean of non-timeout binaries so unmeasured additions spread evenly).
+DEFAULT_BINARY_DURATION_S = 30.0
+
+# Measured per-binary KVM durations in seconds from heavy run 46314735754
+# (gvisor-report-{1..4}.json), projecting each `timeout`-listed case in
+# gvisor-xfail.txt once at GUEST_LISTED_TIMEOUT_S = 15 s (#550).
+# Refresh with:
+#   PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor durations <dir>
+BINARY_DURATIONS_S: Mapping[str, float] = MappingProxyType(
+    {
+        "epoll_test": 5.3,
+        "eventfd_test": 5.5,
+        "socket_abstract_non_blocking_test": 1.1,
+        "socket_abstract_test": 155.0,
+        "socket_blocking_local_test": 4.6,
+        "socket_domain_non_blocking_test": 1.1,
+        "socket_domain_test": 55.6,
+        "socket_filesystem_non_blocking_test": 1.2,
+        "socket_filesystem_test": 152.3,
+        "socket_ip_tcp_generic_loopback_test": 684.2,
+        "socket_ip_tcp_loopback_non_blocking_test": 1.2,
+        "socket_ip_tcp_loopback_test": 41.7,
+        "socket_ip_tcp_udp_generic_loopback_test": 1.3,
+        "socket_ip_udp_loopback_non_blocking_test": 0.7,
+        "socket_ip_udp_loopback_test": 49.1,
+        "socket_non_stream_blocking_local_test": 14.0,
+        "socket_non_stream_blocking_udp_test": 4.5,
+        "socket_stream_blocking_local_test": 9.1,
+        "socket_stream_blocking_tcp_test": 21.0,
+        "socket_stream_local_test": 5.4,
+        "socket_stream_nonblock_local_test": 0.4,
+        "socket_stress_test": 2.7,
+        "socket_unix_dgram_local_test": 132.6,
+        "socket_unix_dgram_non_blocking_test": 0.4,
+        "socket_unix_pair_test": 100.5,
+        "socket_unix_seqpacket_local_test": 34.0,
+        "socket_unix_stream_listener_close_test": 0.1,
+        "socket_unix_stream_test": 29.8,
+        "socket_unix_unbound_abstract_test": 4.1,
+        "socket_unix_unbound_dgram_test": 4.7,
+        "socket_unix_unbound_filesystem_test": 1.1,
+        "socket_unix_unbound_seqpacket_test": 1.1,
+        "socket_unix_unbound_stream_test": 15.7,
+        "timerfd_test": 45.5,
+    }
+)
+
+
+def _check_duration(name: str, value: float) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise TypeError(f"duration for {name!r} must be a number")
+    result = float(value)
+    if not math.isfinite(result) or result < 0:
+        raise ValueError(f"duration for {name!r} must be a finite non-negative number")
+    return result
+
+
+def shard_binaries(
+    all_binaries: Iterable[str],
+    shard: Shard | None,
+    *,
+    durations: Mapping[str, float] = BINARY_DURATIONS_S,
+    default_duration: float = DEFAULT_BINARY_DURATION_S,
+) -> list[str]:
     """Deterministically split unique binaries into `n` disjoint, complete shards.
 
-    Uses sorted-name round-robin (`sorted(all_binaries)[i - 1 :: n]`), so every
-    shard is independent of input order and their union covers `all_binaries`
-    without overlap. `shard=None` returns all binaries sorted by name.
+    Assigns binaries by greedy longest-first (LPT) using `durations` (missing
+    binaries get `default_duration`, ties broken by binary name), placing each
+    binary into the least-loaded shard (ties broken by shard binary count then
+    shard index, guaranteeing every shard is non-empty when `n <= len`). Each
+    shard is returned sorted by name, independent of input order; `shard=None`
+    returns all binaries sorted by name.
     """
     names = list(all_binaries)
     if not names or len(set(names)) != len(names):
         raise ValueError("binary list must be non-empty and unique")
-    ordered = sorted(names)
     if shard is None:
-        return ordered
-    if shard.total > len(ordered):
-        raise ValueError(f"shard count {shard.total} exceeds binary count {len(ordered)}")
-    return [name for pos, name in enumerate(ordered) if pos % shard.total == shard.index - 1]
+        return sorted(names)
+    if shard.total > len(names):
+        raise ValueError(f"shard count {shard.total} exceeds binary count {len(names)}")
+    fallback = _check_duration("default_duration", default_duration)
+    weights = {
+        name: _check_duration(name, durations[name]) if name in durations else fallback
+        for name in names
+    }
+    ordered = sorted(names, key=lambda name: (-weights[name], name))
+    loads = [0.0] * shard.total
+    buckets: list[list[str]] = [[] for _ in range(shard.total)]
+    for name in ordered:
+        target = min(range(shard.total), key=lambda idx: (loads[idx], len(buckets[idx]), idx))
+        buckets[target].append(name)
+        loads[target] += weights[name]
+    return sorted(buckets[shard.index - 1])
 
 
 def select_binaries(all_binaries: list[str], env: Mapping[str, str] | None = None) -> list[str]:
@@ -416,25 +503,29 @@ def run_guest_binary(
     *,
     logs: Path,
     timeout_s: float = GUEST_CASE_TIMEOUT_S,
+    listed_timeout_s: float = GUEST_LISTED_TIMEOUT_S,
     listing_timeout_s: float = LISTING_TIMEOUT_S,
     filters: dict[str, set[str]] | None = None,
     xfail: dict[str, Xfail] | None = None,
 ) -> Run:
     """Run one gVisor binary in the guest, strictly one case per process.
 
-    Listing failures are never retried. Every timeout and every flaky failure
-    is retried exactly once; the retry decides, while first attempts stay in
-    `Run.results` for the report and each attempt's elapsed time is kept in
-    `Run.durations`. Per-case protocol errors are retained in `Run.errors` (and
-    fail `compare`) without hiding the rest of the binary's cases. Transport,
-    framing, or isolation errors (`GuestRunnerError`) abort immediately, are
-    returned in `Run.errors` (recording `Outcome.ERROR` in `retries` if raised
-    mid-retry), and leave the `GuestSession` marked broken so the caller stops
-    sending commands.
+    Listing failures are never retried. Cases listed as `timeout` in `xfail`
+    run once under `min(timeout_s, listed_timeout_s)` with no retry; unlisted
+    timeouts and `flaky` failures/timeouts are retried once under `timeout_s`.
+    The retry decides, while first attempts stay in `Run.results` for the report
+    and each attempt's elapsed time is kept in `Run.durations`. Per-case
+    protocol errors are retained in `Run.errors` (and fail `compare`) without
+    hiding the rest of the binary's cases. Transport, framing, or isolation
+    errors (`GuestRunnerError`) abort immediately, are returned in `Run.errors`
+    (recording `Outcome.ERROR` in `retries` if raised mid-retry), and leave the
+    `GuestSession` marked broken so the caller stops sending commands.
     """
     _check_run_args(
         binary, timeout_s=timeout_s, listing_timeout_s=listing_timeout_s, filters=filters
     )
+    if listed_timeout_s <= 0 or not math.isfinite(listed_timeout_s):
+        raise ValueError("listed_timeout_s must be finite and positive")
     logs.mkdir(parents=True, exist_ok=True)
     results: dict[str, Outcome] = {}
     errors: list[str] = []
@@ -450,10 +541,16 @@ def run_guest_binary(
             filters,
         )
         for attempt, case in enumerate(sorted(expected), 1):
+            entry = (xfail or {}).get(f"{binary}:{case}")
+            case_timeout_s = (
+                min(timeout_s, listed_timeout_s)
+                if entry is not None and entry.kind == "timeout"
+                else timeout_s
+            )
             case_started = time.monotonic()
             try:
                 text, code, timed_out = executor(
-                    "CASE", binary, case, logs / f"{binary}.{attempt}.log", timeout_s
+                    "CASE", binary, case, logs / f"{binary}.{attempt}.log", case_timeout_s
                 )
             finally:
                 durations[case] = [round(time.monotonic() - case_started, 3)]
@@ -466,7 +563,7 @@ def run_guest_binary(
             if run.errors or case not in run.results:
                 continue
             verdict = run.results[case]
-            if _needs_retry(verdict, (xfail or {}).get(f"{binary}:{case}")):
+            if _needs_retry(verdict, entry):
                 _retry(
                     lambda c, log_path: executor("CASE", binary, c, log_path, timeout_s),
                     case,
@@ -569,8 +666,11 @@ def format_problems(problems: Iterable[str], report: Mapping, *, limit: int = 40
 
 
 __all__ = [
+    "BINARY_DURATIONS_S",
+    "DEFAULT_BINARY_DURATION_S",
     "GUEST_CASE_TIMEOUT_S",
     "GUEST_HOST_GRACE_S",
+    "GUEST_LISTED_TIMEOUT_S",
     "GUEST_OUTPUT_CAP_BYTES",
     "GUEST_RUNNER_PATH",
     "GUEST_RUNNER_SCRIPT",

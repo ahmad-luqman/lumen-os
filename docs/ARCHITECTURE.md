@@ -14148,28 +14148,40 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   - **The runner** runs each case in its own process
     (`--gtest_filter=<case>`), with a watchdog per case (300 s in the
     native runner, 60 s in the guest runner — ~11x above the slowest measured
-    passes, 5.5 s native and 5.0 s KVM): an outer limit on a hang, generous
-    enough that no slow pass meets it while bounding hung cases even with the
-    retry. Each attempt's duration is recorded in `gvisor-report.json` (and the
-    slowest cases per binary are printed on the live progress line).
+    passes, 5.5 s native and 5.0 s KVM — and 15 s in the guest runner for
+    cases explicitly listed as `timeout` in `gvisor-xfail.txt`,
+    `GUEST_LISTED_TIMEOUT_S`, #550): an outer limit on a hang, generous
+    enough that no slow pass meets it while bounding hung cases. The shorter
+    15 s watchdog for listed `timeout` cases is safe under the busy-host rule
+    because a slower host can only produce the same listed TIMEOUT outcome,
+    never a red failure, while a fixed case that starts passing finishes well
+    inside it and fails the gate as a stale entry. Each attempt's duration is
+    recorded in `gvisor-report.json` (and the slowest cases per binary are
+    printed on the live progress line).
     - **Outcomes:** PASS, FAIL, SKIP, TIMEOUT and ERROR (a crash, or a
       case that started and never finished).
-    - **Reruns:** every TIMEOUT runs once more, and so does a FAIL under a
-      `flaky` entry; the rerun decides, whatever it gives. The first
-      attempt is kept only in the report.
+    - **Reruns:** every unlisted TIMEOUT runs once more, and so does a FAIL
+      or TIMEOUT under a `flaky` entry; the rerun decides, whatever it gives.
+      A case explicitly listed as `timeout` runs once with no rerun (#550:
+      the rerun exists to show that an unlisted hang is deterministic). The
+      first attempt is kept only in the report.
   - **`tests/conformance/gvisor-xfail.txt`:** each entry carries a case,
     a kind, a reason and an issue. The kinds: `fail` (the default, allows
-    FAIL), `skip` (allows SKIP), `timeout` (allows TIMEOUT after the
-    rerun: a deterministic hang) and `flaky` (allows PASS, FAIL or
-    TIMEOUT). No kind excuses an ERROR or a missing result. Every entry's
-    binary must exist in the build (`check_xfail_binaries`), and an entry
-    for a case the baseline doesn't list fails as stale.
+    FAIL), `skip` (allows SKIP), `timeout` (allows TIMEOUT on a single
+    attempt, no rerun: a known hang) and `flaky` (allows PASS, FAIL or
+    TIMEOUT after the rerun). No kind excuses an ERROR or a missing result.
+    Every entry's binary must exist in the build (`check_xfail_binaries`),
+    and an entry for a case the baseline doesn't list fails as stale.
   - **D4's bar and sharding:** every baseline pass (`gvisor-native.txt`) passes
     on Lumen, minus the reviewed xfail entries. A case the baseline marks
     `# skip:` may skip or pass without an entry. A missing result, or a
     case the baseline doesn't list, fails the test. In CI, `heavy.yml` shards
-    the 34 binaries 4 ways (`LUMEN_GVISOR_SHARD=i/4`, sorted-name round-robin;
-    unsharded stays the local default), comparing only the active shard's
+    the 34 binaries 4 ways (`LUMEN_GVISOR_SHARD=i/4`, greedy longest-first by
+    measured per-binary duration in `gvisor_guest.BINARY_DURATIONS_S`, with
+    `DEFAULT_BINARY_DURATION_S` for unmeasured binaries, #550; unsharded stays
+    the local default; refresh the table from downloaded heavy shard reports
+    with `PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor durations
+    <downloaded heavy-results dir>`), comparing only the active shard's
     binaries and uploading `gvisor-report-<i>.json` plus a shard JUnit XML
     carrying `<property name="shard" value="i/4"/>` on the testcase. A
     downstream `heavy-gate` job downloads and merges the shard JUnit XMLs

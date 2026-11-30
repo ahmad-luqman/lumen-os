@@ -486,6 +486,7 @@ def run_native(
                 lines.append(f"runtest did not end within {timeout_s + grace_s} s")
                 code = 124
             kill_group(proc.pid)
+            wait_group_gone(proc.pid)
             lines.append(f"EXIT {test} {code}")
             return "\n".join(lines) + "\n"
 
@@ -500,6 +501,74 @@ def run_native(
                 )
             )
     return "".join(out)
+
+
+GROUP_EXIT_WAIT_S = 30.0
+
+
+def _has_live_member_in_proc(pgid: int, proc_root: Path) -> bool | None:
+    """Return whether `/proc` shows any non-zombie member of `pgid`, or `None` if unavailable."""
+    if not proc_root.is_dir():
+        return None
+    saw_any = False
+    try:
+        entries = list(proc_root.iterdir())
+    except OSError:
+        return None
+    for entry in entries:
+        if not entry.name.isdigit():
+            continue
+        try:
+            text = (entry / "stat").read_text()
+        except OSError:
+            continue
+        saw_any = True
+        parts = text.rsplit(")", 1)
+        if len(parts) != 2:
+            continue
+        fields = parts[1].split()
+        if len(fields) < 3:
+            continue
+        try:
+            pgrp = int(fields[2])
+        except ValueError:
+            continue
+        if pgrp == pgid and fields[0] not in ("Z", "X"):
+            return True
+    return False if saw_any else None
+
+
+def wait_group_gone(
+    pgid: int,
+    *,
+    timeout_s: float = GROUP_EXIT_WAIT_S,
+    poll_s: float = 0.01,
+    _proc: Path = Path("/proc"),
+) -> bool:
+    """Wait until no live process remains in `pgid` after reaping its leader (#519).
+
+    Returns `True` as soon as `killpg(pgid, 0)` reports `ESRCH` or, on Linux,
+    every remaining member in `/proc` is already a zombie (`Z`/`X`, e.g. waiting
+    on container PID 1 to reap). Returns `False` if a live member is still
+    present after `timeout_s`.
+    """
+    deadline = time.monotonic() + timeout_s
+    while True:
+        try:
+            os.killpg(pgid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            # On Darwin, killpg(pgid, 0) reports EPERM while an exiting/zombie
+            # member has not yet been reaped by launchd, then ESRCH once reaped.
+            if os.uname().sysname != "Darwin":
+                raise
+        else:
+            if _has_live_member_in_proc(pgid, _proc) is False:
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll_s)
 
 
 def kill_group(pgid: int) -> None:
