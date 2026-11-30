@@ -28,6 +28,9 @@ impl DevId {
     pub const PIPEFS: Self = Self::makedev(0, 6);
     /// `/dev/shm` (`0:7`, tmpfs for POSIX shared memory and semaphores).
     pub const DEV_SHM: Self = Self::makedev(0, 7);
+    /// Internal namespace filesystem (`0:10`, nsfs, never mounted; `0:8` is
+    /// `sockfs` and `0:9` is `anon_inodefs`).
+    pub const NSFS: Self = Self::makedev(0, 10);
 
     /// Encode `(major, minor)` using Linux's canonical `gnu_dev_makedev` layout.
     pub const fn makedev(major: u32, minor: u32) -> Self {

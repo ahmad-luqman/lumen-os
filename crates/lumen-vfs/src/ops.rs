@@ -389,7 +389,9 @@ fn open_once(
             path,
             ResolveFlags { follow_final: !flags.has_nofollow(), empty_path: false, require_dir: flags.has_directory() },
         )?;
-        return Ok(Some((OpenGuard::try_new(resolved.inode)?, path_str)));
+        let guard = OpenGuard::try_new(resolved.inode)?;
+        let path_str = guard.inode().pseudo_path().map(Arc::from).unwrap_or(path_str);
+        return Ok(Some((guard, path_str)));
     }
 
     let inode = if flags.has_creat() {
@@ -600,14 +602,20 @@ fn open_once(
     }
     // A special file is written through, not on, its filesystem: no `-EROFS`
     // (`InodeType::is_special`, as Linux's `do_dentry_open` skips
-    // `mnt_want_write` for one), as `check_access` agrees.
+    // `mnt_want_write` for one), as `check_access` agrees. Virtual control
+    // files on a read-only pseudo-filesystem (`allows_write_open`, e.g.
+    // `uid_map`/`gid_map`) likewise defer write refusals to `write_at`;
+    // immutable inodes (`is_immutable`, e.g. `nsfs`) refuse write/truncate
+    // opens with `-EPERM` (Linux's `inode_permission` `IS_IMMUTABLE`).
     #[cfg(test)]
     inode.at_rofs_check();
-    if !inode.inode_type().is_special()
-        && env.fs_read_only(inode.dev_id())
-        && (flags.is_writable() || flags.has_trunc())
-    {
-        return Err(VfsError::RoFs);
+    if !inode.inode_type().is_special() && (flags.is_writable() || flags.has_trunc()) {
+        if !inode.allows_write_open() && env.fs_read_only(inode.dev_id()) {
+            return Err(VfsError::RoFs);
+        }
+        if inode.is_immutable() {
+            return Err(VfsError::Perm);
+        }
     }
     // The open reference, then the last liveness check (inside `try_new`),
     // then the truncate: never a truncate of, or a guard on, a freed inode.
@@ -628,6 +636,7 @@ fn open_once(
         return Err(e);
     }
 
+    let path_str = guard.inode().pseudo_path().map(Arc::from).unwrap_or(path_str);
     Ok(Some((guard, path_str)))
 }
 

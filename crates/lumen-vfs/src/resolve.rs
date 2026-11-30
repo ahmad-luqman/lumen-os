@@ -227,7 +227,7 @@ pub(crate) fn resolve_and_unify_magic_target(
         let Some(magic_target) = link_inode.resolve_magic_link() else {
             return if attempt > 0 { first_target } else { None };
         };
-        if magic_target.is_detached() {
+        if magic_target.is_detached() || !magic_target.cacheable() {
             return Some(first_target.unwrap_or(magic_target));
         }
         match env.inode_get_or_insert_if_fresh(magic_target, since_gen) {
@@ -846,9 +846,16 @@ pub fn check_access(
     }
 
     // A special file passes on a read-only mount, as `open_inode` agrees
-    // (`InodeType::is_special`, as Linux's `do_faccessat`).
-    if mask.wants_write() && !inode.inode_type().is_special() && env.fs_read_only(inode.dev_id()) {
-        return Err(VfsError::RoFs);
+    // (`InodeType::is_special`, as Linux's `do_faccessat`). Virtual control
+    // files (`allows_write_open`) skip `-EROFS`, and immutable inodes
+    // (`is_immutable`) refuse write access with `-EPERM`.
+    if mask.wants_write() && !inode.inode_type().is_special() {
+        if !inode.allows_write_open() && env.fs_read_only(inode.dev_id()) {
+            return Err(VfsError::RoFs);
+        }
+        if inode.is_immutable() {
+            return Err(VfsError::Perm);
+        }
     }
 
     if uid == 0 {

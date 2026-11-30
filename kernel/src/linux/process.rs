@@ -2286,6 +2286,19 @@ pub fn has_pid(pid: u32) -> bool {
     active(pid).is_some()
 }
 
+/// True if `pid` is a non-init process that has not yet exited its namespaces
+/// (false for unreaped zombies and once `release_resources` has run during
+/// exit, matching Linux's `exit_task_namespaces`).
+pub fn has_namespaces(pid: u32) -> bool {
+    if pid == INIT_PID {
+        return false;
+    }
+    let Some(proc) = PROCS.lock().live_process(pid) else {
+        return false;
+    };
+    !proc.released()
+}
+
 /// The process `pid` if it is one of [`active_pids`] (a clone, `PROCS`
 /// released before returning).
 fn active(pid: u32) -> Option<Arc<Process>> {
@@ -2352,6 +2365,9 @@ pub fn process_fd_target(pid: u32, fd: i32) -> Option<FdTarget> {
     let inode = Arc::clone(file.inode());
     let mut path = file.path.to_vec();
     drop(file);
+    if let Some(pseudo) = inode.pseudo_path() {
+        return Some((Some(inode), pseudo));
+    }
     let unlinked = inode.is_detached() || inode.stat().ok().is_some_and(|m| m.nlink == 0);
     if unlinked && !path.ends_with(lumen_vfs::DELETED_SUFFIX) {
         path.extend_from_slice(lumen_vfs::DELETED_SUFFIX);
@@ -4306,6 +4322,42 @@ pub(crate) fn in_test_child(
         return Err("test child exit status");
     }
     result.lock().take().ok_or("test child result")?
+}
+
+/// Drive a real child process through live -> unreaped zombie -> reaped states
+/// so ktests (such as procfs lifetime tests) can inspect held nodes at each
+/// stage deterministically. Always exits and reaps the child before returning.
+#[cfg(feature = "ktest")]
+pub(crate) fn with_test_child_lifecycle<S>(
+    on_live: impl FnOnce(u32) -> Result<S, &'static str>,
+    on_zombie: impl FnOnce(u32, &mut S) -> crate::ktest::TestResult,
+    on_reaped: impl FnOnce(u32, S) -> crate::ktest::TestResult,
+) -> crate::ktest::TestResult {
+    let release = Arc::new(VforkDone::new());
+    let child_release = Arc::clone(&release);
+    let (pid, parked) = ktest_fork_child(move || {
+        child_release.wait();
+        record_thread_exit(UserExit::Exited(0));
+        let _ = take_current();
+    })?;
+    let handle = parked.start();
+    let live_res = on_live(pid);
+    release.complete();
+    handle.join();
+    let zombie_res = match live_res {
+        Ok(mut state) => match on_zombie(pid, &mut state) {
+            Ok(()) => Ok(state),
+            Err(e) => Err(e),
+        },
+        Err(e) => Err(e),
+    };
+    let report =
+        wait_child(wait4_request(pid as i32, 0).map_err(|_| "request")?).map_err(|_| "wait")?.ok_or("no child exit")?;
+    if report.status().word() != 0 {
+        return Err("test child exit status");
+    }
+    let state = zombie_res?;
+    on_reaped(pid, state)
 }
 
 crate::ktest!(

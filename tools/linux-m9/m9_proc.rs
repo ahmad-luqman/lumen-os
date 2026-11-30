@@ -18,12 +18,20 @@ use common::*;
 const USAGE: &str = "usage: m9_proc <small-syscalls>";
 
 const SYS_LSEEK: u64 = 8;
+const SYS_FLOCK: u64 = 73;
 const SYS_CAPGET: u64 = 125;
 const SYS_CAPSET: u64 = 126;
 const SYS_GETTID: u64 = 186;
 const SYS_CLOCK_GETRES: u64 = 229;
 const SYS_WAITID: u64 = 247;
 const SYS_READLINKAT: u64 = 267;
+
+const LOCK_EX: u64 = 2;
+const LOCK_NB: u64 = 4;
+const LOCK_UN: u64 = 8;
+
+const ENOENT: i64 = -2;
+const ESPIPE: i64 = -29;
 
 const LINUX_CAPABILITY_VERSION_1: u32 = 0x1998_0330;
 const LINUX_CAPABILITY_VERSION_2: u32 = 0x2007_1026;
@@ -48,7 +56,8 @@ const WEXITED: u64 = 4;
 const WNOWAIT: u64 = 0x0100_0000;
 
 const S_IFREG: u32 = 0o100_000;
-const PROC_NET_INIT_INO: u64 = 4_026_531_840;
+/// `init_net`'s usual `ns.inum` on Linux v6.12 (`PROC_DYNAMIC_FIRST`).
+const INIT_NET_NS_INO: u64 = 4_026_531_840;
 
 const SEEK_SET: u64 = 0;
 const SEEK_CUR: u64 = 1;
@@ -71,7 +80,6 @@ const CLOCK_THREAD_CPUTIME_ID: u64 = 3;
 
 const ESRCH: i64 = -3;
 const EISDIR: i64 = -21;
-const EROFS: i64 = -30;
 
 const PAGE_SIZE: usize = 4096;
 
@@ -704,8 +712,14 @@ fn check_proc_id_map_and_ns() -> R {
     const WANT_MAP: &[u8] = b"         0          0 4294967295\n";
     const WANT_NS: &[u8] = b"net:[4026531840]";
 
+    let mut proc_dev = 0u64;
     for path in [b"/proc/self/uid_map\0".as_slice(), b"/proc/self/gid_map\0".as_slice()] {
         let fd = open_path(path, O_RDONLY, 0)?;
+        let mut st = [0u8; 144];
+        eq("fstat id_map", sys(SYS_FSTAT, [fd as u64, st.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
+        proc_dev = u64::from_le_bytes(st[0..8].try_into().unwrap());
+        let st_mode = u32::from_le_bytes(st[24..28].try_into().unwrap());
+        eq("id_map st_mode", i64::from(st_mode), i64::from(S_IFREG | 0o644))?;
         let mut buf = [0u8; 64];
         let n =
             ok("read id_map", sys(SYS_READ, [fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]))? as usize;
@@ -713,7 +727,15 @@ fn check_proc_id_map_and_ns() -> R {
         ensure("id_map exact contents", &buf[..n] == WANT_MAP, n as i64)?;
         eq("id_map eof", sys(SYS_READ, [fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]), 0)?;
         close(fd)?;
-        eq("id_map O_WRONLY", sys(SYS_OPENAT, [AT_FDCWD, path.as_ptr() as u64, O_WRONLY, 0, 0, 0]), EROFS)?;
+
+        let wfd = open_path(path, O_WRONLY, 0)?;
+        let payload = b"0 0 1\n";
+        eq(
+            "id_map write EPERM",
+            sys(SYS_WRITE, [wfd as u64, payload.as_ptr() as u64, payload.len() as u64, 0, 0, 0]),
+            EPERM,
+        )?;
+        close(wfd)?;
     }
 
     let ns_path = b"/proc/self/ns/net\0";
@@ -726,18 +748,110 @@ fn check_proc_id_map_and_ns() -> R {
     ensure("ns/net link target", &link[..ln] == WANT_NS, ln as i64)?;
 
     let ns_fd = open_path(ns_path, O_RDONLY, 0)?;
+    let ns_fd2 = open_path(ns_path, O_RDONLY, 0)?;
     let mut st = [0u8; 144];
     eq("fstat ns/net", sys(SYS_FSTAT, [ns_fd as u64, st.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
+    let st_dev = u64::from_le_bytes(st[0..8].try_into().unwrap());
     let st_ino = u64::from_le_bytes(st[8..16].try_into().unwrap());
     let st_mode = u32::from_le_bytes(st[24..28].try_into().unwrap());
-    eq("ns/net st_ino", st_ino as i64, PROC_NET_INIT_INO as i64)?;
+    ensure("ns/net st_dev != procfs", st_dev != proc_dev, st_dev as i64)?;
+    eq("ns/net st_ino", st_ino as i64, INIT_NET_NS_INO as i64)?;
     eq("ns/net st_mode", i64::from(st_mode), i64::from(S_IFREG | 0o444))?;
+
+    // readlink(/proc/self/fd/<ns_fd>) shows `net:[4026531840]`.
+    let mut fd_link_path = [0u8; 32];
+    let prefix = b"/proc/self/fd/";
+    fd_link_path[..prefix.len()].copy_from_slice(prefix);
+    let mut p = prefix.len();
+    let mut v = ns_fd as u32;
+    let mut digits = [0u8; 10];
+    let mut nd = 0usize;
+    if v == 0 {
+        digits[0] = b'0';
+        nd = 1;
+    } else {
+        while v > 0 {
+            digits[nd] = b'0' + (v % 10) as u8;
+            v /= 10;
+            nd += 1;
+        }
+    }
+    while nd > 0 {
+        nd -= 1;
+        fd_link_path[p] = digits[nd];
+        p += 1;
+    }
+    fd_link_path[p] = 0;
+    let fln = ok(
+        "readlink /proc/self/fd/ns_fd",
+        sys(
+            SYS_READLINKAT,
+            [AT_FDCWD, fd_link_path.as_ptr() as u64, link.as_mut_ptr() as u64, link.len() as u64, 0, 0],
+        ),
+    )? as usize;
+    eq("ns/net fd link len", fln as i64, WANT_NS.len() as i64)?;
+    ensure("ns/net fd link target", &link[..fln] == WANT_NS, fln as i64)?;
+
     let mut buf = [0u8; 16];
-    eq("read ns/net", sys(SYS_READ, [ns_fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]), 0)?;
+    eq(
+        "read ns/net EINVAL",
+        sys(SYS_READ, [ns_fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]),
+        EINVAL,
+    )?;
+    eq("lseek ns/net ESPIPE", sys(SYS_LSEEK, [ns_fd as u64, 0, SEEK_CUR, 0, 0, 0]), ESPIPE)?;
+
+    // Shared inode identity: flock on ns_fd blocks ns_fd2.
+    eq("flock ns_fd LOCK_EX", sys(SYS_FLOCK, [ns_fd as u64, LOCK_EX, 0, 0, 0, 0]), 0)?;
+    eq("flock ns_fd2 EAGAIN", sys(SYS_FLOCK, [ns_fd2 as u64, LOCK_EX | LOCK_NB, 0, 0, 0, 0]), EAGAIN)?;
+    eq("flock ns_fd LOCK_UN", sys(SYS_FLOCK, [ns_fd as u64, LOCK_UN, 0, 0, 0, 0]), 0)?;
+    close(ns_fd2)?;
     close(ns_fd)?;
 
-    eq("ns/net O_WRONLY", sys(SYS_OPENAT, [AT_FDCWD, ns_path.as_ptr() as u64, O_WRONLY, 0, 0, 0]), EROFS)?;
-    eq("ns/net O_NOFOLLOW", sys(SYS_OPENAT, [AT_FDCWD, ns_path.as_ptr() as u64, O_RDONLY | O_NOFOLLOW, 0, 0, 0]), ELOOP)
+    eq("ns/net O_WRONLY EPERM", sys(SYS_OPENAT, [AT_FDCWD, ns_path.as_ptr() as u64, O_WRONLY, 0, 0, 0]), EPERM)?;
+    eq(
+        "ns/net O_NOFOLLOW",
+        sys(SYS_OPENAT, [AT_FDCWD, ns_path.as_ptr() as u64, O_RDONLY | O_NOFOLLOW, 0, 0, 0]),
+        ELOOP,
+    )?;
+
+    // Unreaped zombie: `/proc/<zombie>/ns/net` gives `-ENOENT` (Linux `exit_task_namespaces`).
+    let child = ok("fork for zombie ns/net", sys(SYS_FORK, [0; 6]))?;
+    if child == 0 {
+        // SAFETY: child exits immediately to become an unreaped zombie.
+        unsafe { _exit(0) };
+    }
+    let mut siginfo = [0u8; 128];
+    eq(
+        "waitid WNOWAIT for zombie ns/net",
+        sys(SYS_WAITID, [P_PID, child as u64, siginfo.as_mut_ptr() as u64, WEXITED | WNOWAIT, 0, 0]),
+        0,
+    )?;
+    let mut zpath = [0u8; 40];
+    let zpre = b"/proc/";
+    zpath[..zpre.len()].copy_from_slice(zpre);
+    let mut zp = zpre.len();
+    let mut zv = child as u32;
+    let mut zdigs = [0u8; 10];
+    let mut znd = 0usize;
+    while zv > 0 {
+        zdigs[znd] = b'0' + (zv % 10) as u8;
+        zv /= 10;
+        znd += 1;
+    }
+    while znd > 0 {
+        znd -= 1;
+        zpath[zp] = zdigs[znd];
+        zp += 1;
+    }
+    let zsuf = b"/ns/net\0";
+    zpath[zp..zp + zsuf.len()].copy_from_slice(zsuf);
+    let r_readlink =
+        sys(SYS_READLINKAT, [AT_FDCWD, zpath.as_ptr() as u64, link.as_mut_ptr() as u64, link.len() as u64, 0, 0]);
+    let r_open = sys(SYS_OPENAT, [AT_FDCWD, zpath.as_ptr() as u64, O_RDONLY, 0, 0, 0]);
+    let mut status = 0i32;
+    eq("wait4 reap zombie ns/net", sys(SYS_WAIT4, [child as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), child)?;
+    eq("zombie ns/net readlink ENOENT", r_readlink, ENOENT)?;
+    eq("zombie ns/net open ENOENT", r_open, ENOENT)
 }
 
 #[unsafe(no_mangle)]

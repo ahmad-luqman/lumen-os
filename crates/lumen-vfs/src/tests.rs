@@ -9787,3 +9787,368 @@ fn named_resolution_preserves_inode_when_identity_fails() {
     assert!(Arc::ptr_eq(&named.resolved.inode, &ordinary.inode));
     assert_eq!(named.identity, Err(VfsError::NoEnt));
 }
+
+/// Virtual inode wrapper for testing `allows_write_open`, `is_immutable`,
+/// `pseudo_path`, and unmounted non-cacheable magic-link resolution (#549).
+struct SpecialPolicyInode {
+    inner: Arc<MemInode>,
+    dev: DevId,
+    cacheable: bool,
+    allows_write_open: bool,
+    is_immutable: bool,
+    pseudo_path: Option<Vec<u8>>,
+    magic_target: Option<Arc<dyn VfsInode>>,
+    magic_calls: Arc<AtomicU64>,
+}
+
+impl VfsInode for SpecialPolicyInode {
+    fn lock_id(&self) -> u64 {
+        self.inner.lock_id()
+    }
+    fn dev_id(&self) -> DevId {
+        self.dev
+    }
+    fn ino(&self) -> Ino {
+        self.inner.ino()
+    }
+    fn inode_type(&self) -> InodeType {
+        self.inner.inode_type()
+    }
+    fn open_count(&self) -> u32 {
+        self.inner.open_count()
+    }
+    fn inc_open_count(&self) {
+        self.inner.inc_open_count();
+    }
+    fn dec_open_count(&self) -> u32 {
+        self.inner.dec_open_count()
+    }
+    fn cacheable(&self) -> bool {
+        self.cacheable
+    }
+    fn resolve_magic_link(&self) -> Option<Arc<dyn VfsInode>> {
+        self.magic_calls.fetch_add(1, Ordering::Relaxed);
+        self.magic_target.as_ref().map(Arc::clone)
+    }
+    fn is_immutable(&self) -> bool {
+        self.is_immutable
+    }
+    fn allows_write_open(&self) -> bool {
+        self.allows_write_open
+    }
+    fn pseudo_path(&self) -> Option<Vec<u8>> {
+        self.pseudo_path.clone()
+    }
+    fn stat(&self) -> Result<Metadata, VfsError> {
+        let mut st = self.inner.stat()?;
+        st.dev = self.dev;
+        Ok(st)
+    }
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.lookup(name)
+    }
+    fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.create(name, mode)
+    }
+    fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.mkdir(name, mode)
+    }
+    fn mknod(&self, name: &[u8], inode_type: InodeType, mode: u16, rdev: DevId) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.mknod(name, inode_type, mode, rdev)
+    }
+    fn unlink(&self, name: &[u8]) -> Result<(), VfsError> {
+        self.inner.unlink(name)
+    }
+    fn rmdir(&self, name: &[u8]) -> Result<(), VfsError> {
+        self.inner.rmdir(name)
+    }
+    fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
+        self.inner.link(name, target)
+    }
+    fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.inner.symlink(name, target)
+    }
+    fn readlink(&self) -> Result<Vec<u8>, VfsError> {
+        self.inner.readlink()
+    }
+    fn rename(
+        &self,
+        old_name: &[u8],
+        new_dir: &Arc<dyn VfsInode>,
+        new_name: &[u8],
+        flags: RenameFlags,
+    ) -> Result<(), VfsError> {
+        self.inner.rename(old_name, new_dir, new_name, flags)
+    }
+    fn readdir(&self, cursor: u64, out: &mut Vec<DirEntry>, max_entries: usize) -> Result<(), VfsError> {
+        self.inner.readdir(cursor, out, max_entries)
+    }
+    fn truncate(&self, size: u64) -> Result<(), VfsError> {
+        if self.is_immutable {
+            return Err(VfsError::Perm);
+        }
+        self.inner.truncate(size)
+    }
+    fn set_mode(&self, mode: u16) -> Result<(), VfsError> {
+        self.inner.set_mode(mode)
+    }
+    fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        self.inner.set_owner(uid, gid)
+    }
+    fn set_times(&self, atime: SetTime, mtime: SetTime) -> Result<(), VfsError> {
+        self.inner.set_times(atime, mtime)
+    }
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        self.inner.read_at(offset, buf)
+    }
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+        if self.allows_write_open || self.is_immutable {
+            return Err(VfsError::Perm);
+        }
+        self.inner.write_at(offset, buf)
+    }
+    fn read_page(&self, page_index: u64, buf: &mut [u8; 4096]) -> Result<usize, VfsError> {
+        self.inner.read_page(page_index, buf)
+    }
+    fn write_page(&self, page_index: u64, buf: &[u8]) -> Result<(), VfsError> {
+        self.inner.write_page(page_index, buf)
+    }
+    fn sync(&self, data_only: bool) -> Result<(), VfsError> {
+        self.inner.sync(data_only)
+    }
+    fn with_locks_mut(&self, f: &mut dyn FnMut(&mut AdvisoryLocks)) -> Result<(), VfsError> {
+        self.inner.with_locks_mut(f)
+    }
+}
+
+/// Tiny read-only pseudo-filesystem whose root serves arbitrary `Arc<dyn VfsInode>`
+/// children for testing `allows_write_open`, `is_immutable`, `pseudo_path`, and
+/// unmounted non-cacheable magic-link resolution (#549).
+struct PolicyDir {
+    lock_id: u64,
+    dev: DevId,
+    open_count: AtomicU32,
+    children: Mutex<BTreeMap<Vec<u8>, Arc<dyn VfsInode>>>,
+    locks: Mutex<AdvisoryLocks>,
+}
+
+impl VfsInode for PolicyDir {
+    fn lock_id(&self) -> u64 {
+        self.lock_id
+    }
+    fn dev_id(&self) -> DevId {
+        self.dev
+    }
+    fn ino(&self) -> Ino {
+        1
+    }
+    fn inode_type(&self) -> InodeType {
+        InodeType::Dir
+    }
+    fn open_count(&self) -> u32 {
+        self.open_count.load(Ordering::Acquire)
+    }
+    fn inc_open_count(&self) {
+        self.open_count.fetch_add(1, Ordering::AcqRel);
+    }
+    fn dec_open_count(&self) -> u32 {
+        self.open_count.fetch_sub(1, Ordering::AcqRel) - 1
+    }
+    fn stat(&self) -> Result<Metadata, VfsError> {
+        Ok(Metadata {
+            dev: self.dev,
+            ino: 1,
+            inode_type: InodeType::Dir,
+            mode: 0o555,
+            nlink: 2,
+            uid: 0,
+            gid: 0,
+            rdev: DevId::default(),
+            size: 0,
+            blksize: 4096,
+            blocks: 0,
+            atime: Timespec::default(),
+            mtime: Timespec::default(),
+            ctime: Timespec::default(),
+        })
+    }
+    fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+        self.children.lock().unwrap().get(name).cloned().ok_or(VfsError::NoEnt)
+    }
+    crate::fixed_namespace_ops!();
+    fn readlink(&self) -> Result<Vec<u8>, VfsError> {
+        Err(VfsError::Inval)
+    }
+    fn readdir(&self, _cursor: u64, _out: &mut Vec<DirEntry>, _max: usize) -> Result<(), VfsError> {
+        Ok(())
+    }
+    fn truncate(&self, _size: u64) -> Result<(), VfsError> {
+        Err(VfsError::IsDir)
+    }
+    fn set_mode(&self, _mode: u16) -> Result<(), VfsError> {
+        Err(VfsError::RoFs)
+    }
+    fn set_owner(&self, _uid: Option<u32>, _gid: Option<u32>) -> Result<(), VfsError> {
+        Err(VfsError::RoFs)
+    }
+    fn set_times(&self, _atime: SetTime, _mtime: SetTime) -> Result<(), VfsError> {
+        Err(VfsError::RoFs)
+    }
+    fn read_at(&self, _offset: u64, _buf: &mut [u8]) -> Result<usize, VfsError> {
+        Err(VfsError::IsDir)
+    }
+    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize, VfsError> {
+        Err(VfsError::IsDir)
+    }
+    fn read_page(&self, _page_index: u64, _buf: &mut [u8; 4096]) -> Result<usize, VfsError> {
+        Err(VfsError::Inval)
+    }
+    fn write_page(&self, _page_index: u64, _buf: &[u8]) -> Result<(), VfsError> {
+        Err(VfsError::RoFs)
+    }
+    fn sync(&self, _data_only: bool) -> Result<(), VfsError> {
+        Err(VfsError::Inval)
+    }
+    fn with_locks_mut(&self, f: &mut dyn FnMut(&mut AdvisoryLocks)) -> Result<(), VfsError> {
+        f(&mut self.locks.lock().unwrap());
+        Ok(())
+    }
+}
+
+struct PolicyFs {
+    dev: DevId,
+    root: Arc<PolicyDir>,
+}
+
+impl FileSystem for PolicyFs {
+    fn dev_id(&self) -> DevId {
+        self.dev
+    }
+    fn name(&self) -> &'static str {
+        "procfs"
+    }
+    fn root_inode(&self) -> Arc<dyn VfsInode> {
+        Arc::clone(&self.root) as Arc<dyn VfsInode>
+    }
+    fn sync(&self) -> Result<(), VfsError> {
+        Ok(())
+    }
+    fn read_only(&self) -> bool {
+        true
+    }
+}
+
+#[test]
+fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
+    let (env, root_fs) = setup_vfs();
+    let mp = mkdir_at(&env, None, b"/ro", 0o555, 0).unwrap();
+    let ro_dev = DevId::makedev(0, 77);
+    let ro_root = Arc::new(PolicyDir {
+        lock_id: next_lock_id(),
+        dev: ro_dev,
+        open_count: AtomicU32::new(0),
+        children: Mutex::new(BTreeMap::new()),
+        locks: Mutex::new(AdvisoryLocks::new()),
+    });
+    let ro_fs = Arc::new(PolicyFs { dev: ro_dev, root: Arc::clone(&ro_root) });
+    env.mount(mp, "/ro", ro_fs as Arc<dyn FileSystem>).unwrap();
+
+    let registry: InodeRegistry = Arc::new(Mutex::new(BTreeMap::new()));
+    let next_ino = Arc::new(AtomicU64::new(10));
+
+    // 1. Plain file on read-only mount still refuses write open and W_OK with RoFs.
+    let plain = MemInode::new_file(ro_dev, 2, 0o444, Arc::clone(&registry), Arc::clone(&next_ino));
+    ro_root.children.lock().unwrap().insert(b"plain".to_vec(), Arc::clone(&plain) as Arc<dyn VfsInode>);
+    assert_eq!(
+        open_inode_guarded(&env, None, b"/ro/plain", OpenFlags::from_bits(OpenFlags::O_WRONLY), 0, 0).err(),
+        Some(VfsError::RoFs)
+    );
+    assert_eq!(
+        check_access(&env, &(Arc::clone(&plain) as Arc<dyn VfsInode>), AccessMask(AccessMask::W_OK), 0, 0),
+        Err(VfsError::RoFs)
+    );
+
+    // 2. Virtual control file (`allows_write_open == true`, like uid_map) opens
+    //    O_WRONLY / O_RDWR / O_TRUNC on the read-only mount, passes root W_OK,
+    //    and reports its own write_at error (-EPERM).
+    let id_map_inner = MemInode::new_file(ro_dev, 3, 0o644, Arc::clone(&registry), Arc::clone(&next_ino));
+    let id_map: Arc<dyn VfsInode> = Arc::new(SpecialPolicyInode {
+        inner: id_map_inner,
+        dev: ro_dev,
+        cacheable: false,
+        allows_write_open: true,
+        is_immutable: false,
+        pseudo_path: None,
+        magic_target: None,
+        magic_calls: Arc::new(AtomicU64::new(0)),
+    });
+    ro_root.children.lock().unwrap().insert(b"uid_map".to_vec(), Arc::clone(&id_map));
+    for bits in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR, OpenFlags::O_WRONLY | OpenFlags::O_TRUNC] {
+        let opened = open_inode_guarded(&env, None, b"/ro/uid_map", OpenFlags::from_bits(bits), 0, 0).unwrap();
+        assert_eq!(opened.path(), b"/ro/uid_map");
+        assert_eq!(opened.inode().write_at(0, b"0 0 1\n"), Err(VfsError::Perm));
+    }
+    assert_eq!(check_access(&env, &id_map, AccessMask(AccessMask::W_OK), 0, 0), Ok(()));
+
+    // 3. Immutable unmounted nsfs target behind a magic symlink:
+    //    - O_RDONLY and O_PATH succeed and adopt `pseudo_path`;
+    //    - O_WRONLY, O_RDWR, O_RDONLY | O_TRUNC, and W_OK fail with Perm;
+    //    - magic link resolves in one call (no retry loop) and stays out of InodeCache.
+    let ns_inner =
+        MemInode::new_file(DevId::NSFS, procfs::INO_INIT_NET_NS, 0o444, Arc::clone(&registry), Arc::clone(&next_ino));
+    let ns_target: Arc<dyn VfsInode> = Arc::new(SpecialPolicyInode {
+        inner: ns_inner,
+        dev: DevId::NSFS,
+        cacheable: false,
+        allows_write_open: false,
+        is_immutable: true,
+        pseudo_path: Some(b"net:[4026531840]".to_vec()),
+        magic_target: None,
+        magic_calls: Arc::new(AtomicU64::new(0)),
+    });
+    let magic_calls = Arc::new(AtomicU64::new(0));
+    let link_inner =
+        MemInode::new_symlink(ro_dev, 4, b"net:[4026531840]", Arc::clone(&registry), Arc::clone(&next_ino));
+    let ns_link: Arc<dyn VfsInode> = Arc::new(SpecialPolicyInode {
+        inner: link_inner,
+        dev: ro_dev,
+        cacheable: false,
+        allows_write_open: false,
+        is_immutable: false,
+        pseudo_path: None,
+        magic_target: Some(Arc::clone(&ns_target)),
+        magic_calls: Arc::clone(&magic_calls),
+    });
+    ro_root.children.lock().unwrap().insert(b"net".to_vec(), ns_link);
+
+    for bits in [OpenFlags::O_RDONLY, OpenFlags::O_PATH] {
+        let before = magic_calls.load(Ordering::Relaxed);
+        let opened = open_inode_guarded(&env, None, b"/ro/net", OpenFlags::from_bits(bits), 0, 0).unwrap();
+        assert_eq!(magic_calls.load(Ordering::Relaxed) - before, 1);
+        assert!(Arc::ptr_eq(opened.inode(), &ns_target));
+        assert_eq!(opened.inode().dev_id(), DevId::NSFS);
+        assert_eq!(opened.path(), b"net:[4026531840]");
+    }
+    // O_PATH | O_NOFOLLOW opens the symlink itself, keeping the lookup path.
+    let link_opened = open_inode_guarded(
+        &env,
+        None,
+        b"/ro/net",
+        OpenFlags::from_bits(OpenFlags::O_PATH | OpenFlags::O_NOFOLLOW),
+        0,
+        0,
+    )
+    .unwrap();
+    assert_eq!(link_opened.inode().inode_type(), InodeType::Symlink);
+    assert_eq!(link_opened.path(), b"/ro/net");
+
+    for bits in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR, OpenFlags::O_RDONLY | OpenFlags::O_TRUNC] {
+        assert_eq!(
+            open_inode_guarded(&env, None, b"/ro/net", OpenFlags::from_bits(bits), 0, 0).err(),
+            Some(VfsError::Perm)
+        );
+    }
+    assert_eq!(check_access(&env, &ns_target, AccessMask(AccessMask::W_OK), 0, 0), Err(VfsError::Perm));
+    assert!(env.inode_get(DevId::NSFS, procfs::INO_INIT_NET_NS).is_none());
+    let _ = root_fs;
+}

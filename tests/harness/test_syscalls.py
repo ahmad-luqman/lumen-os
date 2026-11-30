@@ -875,7 +875,9 @@ def test_each_m8_stub_returns_enosys_and_names_its_issue():
     assert set(found) <= set(tables["M8"])
 
 
-# The M9 stubs later issues replaced, by issue; each one appends its entry.
+# Implemented M9 syscalls, by issue: B0's stubs replaced by B1/B5/B6/C7, plus
+# entries added directly without a stub phase (e.g. #537). Each issue appends
+# its entry.
 M9_REPLACED = {
     "B1 #472": {
         "socket", "connect", "accept", "sendto", "recvfrom", "sendmsg", "recvmsg", "shutdown",

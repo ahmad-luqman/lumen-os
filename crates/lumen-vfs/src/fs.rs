@@ -156,10 +156,33 @@ pub trait VfsInode: Send + Sync {
         true
     }
 
-    /// Magic symlink target override (e.g. `/proc/<pid>/fd/*`).
+    /// Magic symlink target override (e.g. `/proc/<pid>/fd/*`, `/proc/<pid>/ns/net`).
     /// When `Some`, path traversal jumps directly to the returned inode while
     /// `readlink()` continues to return the link's path bytes.
     fn resolve_magic_link(&self) -> Option<Arc<dyn VfsInode>> {
+        None
+    }
+
+    /// True if the inode is immutable (Linux `S_IMMUTABLE`, e.g. `nsfs`
+    /// namespace inodes): opening for writing or with `O_TRUNC` (and
+    /// `access(..., W_OK)`) fails with `EPERM`, even for root.
+    fn is_immutable(&self) -> bool {
+        false
+    }
+
+    /// True for a writable virtual control file on a read-only
+    /// pseudo-filesystem (e.g. `procfs`'s `/proc/<pid>/{uid_map,gid_map}`):
+    /// `open` and `access` skip the read-only mount `-EROFS` check so the
+    /// inode's own `write_at` handles (or refuses) writes.
+    fn allows_write_open(&self) -> bool {
+        false
+    }
+
+    /// Synthetic display path for `/proc/<pid>/fd/<n>` (e.g. `net:[4026531840]`
+    /// for `nsfs` inodes, matching Linux's `ns_dname`). When `Some`,
+    /// `open_inode_guarded` stores it as the opened description's path instead
+    /// of the lookup path.
+    fn pseudo_path(&self) -> Option<Vec<u8>> {
         None
     }
 

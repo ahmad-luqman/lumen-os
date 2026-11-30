@@ -118,6 +118,13 @@ impl ProcTable {
     pub(super) fn lookup(&self, pid: u32) -> Option<Arc<Process>> {
         self.procs.get(&pid).cloned()
     }
+    /// Look up `pid` only if it is live (not an unreaped zombie).
+    pub(super) fn live_process(&self, pid: u32) -> Option<Arc<Process>> {
+        if matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
+            return None;
+        }
+        self.procs.get(&pid).cloned()
+    }
     pub(super) fn lookup_thread(&self, tid: u32) -> Option<Arc<UserThread>> {
         self.threads.get(&tid).cloned()
     }

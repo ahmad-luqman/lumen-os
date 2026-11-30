@@ -229,6 +229,7 @@ tests = [
     "ktest:lumen_kernel::linux::syscall::sys::tests::capset_same_set_drop_and_errors",
     "ktest:lumen_kernel::linux::m9_abi_constants_match_spec",
     "ktest:lumen_kernel::vfs::procfs::procfs_uid_gid_map_and_net_ns",
+    "ktest:lumen_kernel::vfs::procfs::procfs_held_nodes_expire_across_zombie_and_reap",
     "ktest:lumen_kernel::vfs::procfs::procfs_per_process_nodes_are_never_cached",
     "scenario:test_linux_proc::test_m9_small_syscalls",
     "harness:test_syscalls::test_m9_table_covers_the_census",

@@ -102,6 +102,11 @@ pub(super) fn read_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<
     if file.inode().inode_type() == InodeType::Dir {
         return Err(errno::EISDIR);
     }
+    // Linux v6.12 `fs/nsfs.c`: `ns_file_operations` has no read op, so
+    // `vfs_read` rejects even 0-byte reads via `!FMODE_CAN_READ` (`-EINVAL`).
+    if file.inode().dev_id() == DevId::NSFS {
+        return Err(errno::EINVAL);
+    }
     let limit = count.min(MAX_SINGLE_IO as u64) as usize;
     let mut kbuf = [0u8; FILE_CHUNK];
     let mut done = 0usize;
@@ -389,9 +394,9 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     let file = fd.file()?;
     let _pos = file.lock_pos();
     file.require_readable().map_err(vfs)?;
-    // Like Linux v6.12 vfs_readv's FMODE_CAN_READ check, reject epoll
+    // Like Linux v6.12 vfs_readv's FMODE_CAN_READ check, reject epoll and nsfs
     // before importing iovecs, including empty or faulting vectors.
-    if matches!(file.anon(), Some(AnonObj::Epoll(_))) {
+    if matches!(file.anon(), Some(AnonObj::Epoll(_))) || file.inode().dev_id() == DevId::NSFS {
         return Err(errno::EINVAL);
     }
     let iovs = copy_iovecs(iov.addr(), iovcnt)?;
@@ -632,7 +637,9 @@ fn openat(dirfd: Dirfd, path: UserPtr, flags: OpenFlags, mode: Mode) -> Result<u
         // unmap every address space's pages, as `truncate` does.
         super::unmap_past(&**file.inode(), 0);
     }
-    if let Some(full) = start.display_path(&file.path) {
+    if file.inode().pseudo_path().is_none()
+        && let Some(full) = start.display_path(&file.path)
+    {
         file.path = full;
     }
     if !flags.is_path() && matches!(file.inode().inode_type(), InodeType::Anon | InodeType::Socket) {
@@ -680,7 +687,7 @@ fn lseek(fd: Fd, delta: i64, whence: u32) -> Result<u64, u32> {
     let file = fd.file()?;
     let _pos = file.lock_pos();
     file.require_non_path().map_err(vfs)?;
-    if file.inode().is_tty() {
+    if file.inode().is_tty() || file.inode().dev_id() == DevId::NSFS {
         return Err(errno::ESPIPE);
     }
     match file.inode().inode_type() {

@@ -338,11 +338,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   operations from the kernel shell, for the scenarios to set up and inspect
   files around ring-3 programs; `run_dev_tmp_proc_checks` (`vfstest
   dev-tmp-proc` and `vfs_boot_mounts_tmp_dev_proc_work`): `/tmp` mode 1777,
-  32 MiB quota limit, write charge, open-unlinked detach, and return on unlink
-  and the last close without filling `/tmp`, #507);
+  32 MiB quota limit, `O_EXCL` create, write charge, open-unlinked detach,
+  and return on unlink and the last close without filling `/tmp`, reporting
+  both primary and cleanup unlink errors, #507, #510);
   `vfs/tests.rs` the ktests of `mod.rs`'s code (`lumen_kernel::vfs::tests::`,
-  incl. `vfs_tmp_quota_check_passes_with_scarce_frames` pinning `/tmp`'s check
-  below half its 32 MiB quota, #507;
+  incl. `vfs_tmp_quota_check_passes_with_scarce_frames` chaining held frames
+  intrusively until at most half `/tmp`'s 32 MiB quota in free physical frames
+  remains, #507, #510, and `vfs_check_tmp_cleanup_and_error_reporting`, #510;
   `vfs/ext4.rs` and `vfs/page_cache.rs` keep their own; `MemBlkDev`, the
   in-memory block device those files' ktests use too (`fail_device_writes`:
   the block cache's writes back failing, #331), stays in `mod.rs`);
@@ -424,11 +426,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `linux/syscall/fd.rs`, `pread64`/`pwrite64` `-ESPIPE` in `linux/syscall/io.rs`,
   and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`)
   and `vfs/procfs.rs` (`self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,uid_map}`, `cpuinfo`,
-  `meminfo`, `mounts`, `version`; `mounts`: an errored ext4 volume
+  `meminfo`, `mounts`, `version`; `uid_map`/`gid_map` mode `0644` with write
+  opens returning `-EPERM` on write, `ns/net` resolving to one shared
+  immutable `DevId::NSFS` (`0:10`) inode with `-EINVAL` read, `-EPERM` write
+  open, `-ESPIPE` seek/pread, `net:[4026531840]` fd link, and zombie `-ENOENT`,
+  #537, #549; `mounts`: an errored ext4 volume
   `ro,errors=remount-ro`, `format_mounts_of`, #349; `/proc/<pid>/maps` from
   `AddressSpace::format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/exe`
   updated on `execve`, #381; the node
-  kinds, inode numbers, fds and numeric names `lumen_vfs::procfs`'s).
+  kinds, inode numbers, liveness predicates, fds and numeric names
+  `lumen_vfs::procfs`'s).
   `linux/` (M6–M9; ARCHITECTURE section 8): `linux/mod.rs` the
   `linux-raw-sys` re-exports (incl. `net` declared in `kernel/Cargo.toml`, #471),
   `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (34 new M9
@@ -970,9 +977,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   call saying what it `released`: `FlockOutcome`, `RecordLockOutcome`,
   whose `WouldBlock` alone names the holder; `PosixWaitGraph`, who waits
   for whom, for `EDEADLK`, its search's `WaitSearch`),
-  `procfs` (`/proc`'s `ProcKind`s, their inode numbers and types, `ProcFd`:
+  `procfs` (`/proc`'s `ProcKind`s, their inode numbers, types, modes, write/
+  immutability flags, and `is_live` predicates (#549), `ProcFd`:
   an fd in `0..MAX_FDS`, `ProcFd::parse`, and `parse_canonical_u32`: one
-  name per number), `pseudo` (what devfs and procfs share: `fill_readdir`,
+  name per number), `DevId::NSFS` (`0:10`) and `VfsInode::{is_immutable,
+  allows_write_open, pseudo_path}` (#549), `pseudo` (what devfs and procfs share: `fill_readdir`,
   a listing keyed by entry, and `fixed_namespace_ops!`, the seven namespace
   operations each `-EROFS`), `ext4` (#292, #294: what the ext4 adapter encodes and
   decodes itself, a device node's `i_block` as `st_rdev` and Linux's signed times

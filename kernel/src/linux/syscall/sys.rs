@@ -213,7 +213,7 @@ const CAP_ROOT_DATA: [general::__user_cap_data_struct; 2] = [
 ];
 
 /// Validated Linux capability header version (`cap_validate_magic`).
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 enum CapVersion {
     V1,
     V2OrV3,
@@ -287,12 +287,11 @@ pub(super) fn sys_capget(header: UserPtr, dataptr: UserPtr) -> u64 {
         if pid != 0 && !process::id_exists(pid as u32) {
             return Err(errno::ESRCH);
         }
-        let stride = core::mem::size_of::<general::__user_cap_data_struct>() as u64;
-        for (i, entry) in CAP_ROOT_DATA[..tocopy].iter().enumerate() {
-            let addr = dataptr.addr().checked_add(i as u64 * stride).ok_or(errno::EFAULT)?;
-            // SAFETY: `__user_cap_data_struct` is three `u32` fields with no padding.
-            unsafe { super::copy_pod_to_user(addr, entry) }.map_err(|_| errno::EFAULT)?;
-        }
+        let byte_len = tocopy * core::mem::size_of::<general::__user_cap_data_struct>();
+        // SAFETY: `__user_cap_data_struct` is three `u32` fields with no
+        // padding (asserted at compile time) and `tocopy <= CAP_ROOT_DATA.len()`.
+        let bytes = unsafe { core::slice::from_raw_parts(CAP_ROOT_DATA.as_ptr().cast::<u8>(), byte_len) };
+        user::copy_to_user(dataptr.addr(), bytes).map_err(|_| errno::EFAULT)?;
         Ok(0)
     })())
 }
@@ -313,24 +312,15 @@ pub(super) fn sys_capset(header: UserPtr, dataptr: UserPtr) -> u64 {
         if pid != 0 && u32::try_from(pid).ok() != Some(process::current_thread().tid()) {
             return Err(errno::EPERM);
         }
-        let stride = core::mem::size_of::<general::__user_cap_data_struct>() as u64;
-        let mut effective = 0u64;
-        let mut permitted = 0u64;
-        let mut inheritable = 0u64;
-        for i in 0..tocopy {
-            let addr = dataptr.addr().checked_add(i as u64 * stride).ok_or(errno::EFAULT)?;
-            // SAFETY: `__user_cap_data_struct` is three `u32` fields with no
-            // padding and every bit pattern is valid.
-            let entry: general::__user_cap_data_struct =
-                unsafe { super::copy_pod_from_user(addr) }.map_err(|_| errno::EFAULT)?;
-            let shift = i * 32;
-            effective |= u64::from(entry.effective) << shift;
-            permitted |= u64::from(entry.permitted) << shift;
-            inheritable |= u64::from(entry.inheritable) << shift;
-        }
-        effective &= CAP_FULL_SET;
-        permitted &= CAP_FULL_SET;
-        inheritable &= CAP_FULL_SET;
+        let mut data = [general::__user_cap_data_struct { effective: 0, permitted: 0, inheritable: 0 }; 2];
+        let byte_len = tocopy * core::mem::size_of::<general::__user_cap_data_struct>();
+        // SAFETY: `__user_cap_data_struct` is three `u32` fields with no
+        // padding, every bit pattern is valid, and `tocopy <= data.len()`.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), byte_len) };
+        user::copy_from_user(bytes, dataptr.addr()).map_err(|_| errno::EFAULT)?;
+        let effective = (u64::from(data[0].effective) | (u64::from(data[1].effective) << 32)) & CAP_FULL_SET;
+        let permitted = (u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32)) & CAP_FULL_SET;
+        let inheritable = (u64::from(data[0].inheritable) | (u64::from(data[1].inheritable) << 32)) & CAP_FULL_SET;
         if effective == CAP_FULL_SET && permitted == CAP_FULL_SET && inheritable == 0 {
             Ok(0)
         } else {
@@ -343,6 +333,7 @@ const _: () = {
     assert!(core::mem::size_of::<general::rusage>() == 18 * 8);
     assert!(core::mem::size_of::<general::statfs>() == 15 * 8);
     assert!(core::mem::size_of::<crate::linux::system::sysinfo>() == 14 * 8);
+    assert!(core::mem::size_of::<general::__user_cap_data_struct>() == 3 * 4);
     assert!(CAP_FULL_SET == 0x0000_01ff_ffff_ffff);
 };
 

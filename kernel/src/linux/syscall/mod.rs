@@ -761,7 +761,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
         }
 
         // M9 (`crate::linux::M9_SYSCALLS`), by cluster: B0's typed `-ENOSYS`
-        // stubs, replaced by B1, B5, B6 and C7.
+        // stubs replaced by B1, B5, B6 and C7, plus #537 (`capget`/`capset`).
         Ok(general::__NR_socket) => {
             frame.rax = socket::sys_socket(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
             SyscallReturn::Sysret

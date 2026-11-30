@@ -456,6 +456,39 @@ fn read_all_inode(inode: &Arc<dyn VfsInode>) -> Result<Vec<u8>, VfsError> {
 #[cfg(feature = "ktest")]
 static FAIL_PROC_CHECKS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
+/// Fault injection for `check_tmp`'s cleanup and error-reporting ktests (#510).
+#[cfg(feature = "ktest")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum TmpCheckFault {
+    None = 0,
+    FromOpened = 1,
+    FromOpenedAndUnlink = 2,
+    Write = 3,
+    WriteAndUnlink = 4,
+    AfterDetach = 5,
+}
+
+#[cfg(feature = "ktest")]
+static FAIL_TMP_CHECKS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+#[cfg(feature = "ktest")]
+fn tmp_check_fault() -> TmpCheckFault {
+    match FAIL_TMP_CHECKS.load(core::sync::atomic::Ordering::Acquire) {
+        1 => TmpCheckFault::FromOpened,
+        2 => TmpCheckFault::FromOpenedAndUnlink,
+        3 => TmpCheckFault::Write,
+        4 => TmpCheckFault::WriteAndUnlink,
+        5 => TmpCheckFault::AfterDetach,
+        _ => TmpCheckFault::None,
+    }
+}
+
+#[cfg(feature = "ktest")]
+fn set_tmp_check_fault(fault: TmpCheckFault) {
+    FAIL_TMP_CHECKS.store(fault as u8, core::sync::atomic::Ordering::Release);
+}
+
 /// `fields` and `name` as a `/proc/<pid>/maps` line puts them (with its
 /// `\n`): the name after 73 characters, where Linux pads it, the width
 /// written out (72, then a space) rather than taken from `lumen_vm::maps`,
@@ -549,10 +582,11 @@ fn run_dev_tmp_proc_checks() -> Result<String, String> {
 }
 
 /// `/tmp`: mode 1777, 32 MiB quota configured, charged on write and returned
-/// on unlink and the last close, and open-unlinked detach (#507; `-ENOSPC`
-/// enforcement and release on truncate/unlink are covered by the small-mount
-/// tmpfs ktests).
+/// on unlink and the last close, and open-unlinked detach (#507, #510;
+/// `-ENOSPC` enforcement and release on truncate/unlink are covered by the
+/// small-mount tmpfs ktests).
 fn check_tmp() -> Result<(), String> {
+    const TMP_CHECK_PATH: &[u8] = b"/tmp/hello_tmp.txt";
     let tmp_mode = resolve_path_from_root("/tmp").and_then(|t| t.stat()).map_err(|e| format!("stat /tmp: {e:?}"))?.mode;
     if tmp_mode & 0o7777 != 0o1777 {
         return Err(format!("/tmp mode {tmp_mode:o}, expected 1777"));
@@ -573,27 +607,73 @@ fn check_tmp() -> Result<(), String> {
         return Err(format!("/tmp quota limit {}, expected {TMPFS_DEFAULT_QUOTA_BYTES}", quota_before.limit_bytes));
     }
 
+    // `O_EXCL` fails clearly with `Exist` if an earlier `vfstest write` left
+    // `/tmp/hello_tmp.txt` behind, rather than distorting `quota_before` and
+    // reporting a misleading "did not return" error.
     let opened = open_inode_guarded(
         &TABLES,
         None,
-        b"/tmp/hello_tmp.txt",
-        OpenFlags::from_bits_truncate(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC),
+        TMP_CHECK_PATH,
+        OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_EXCL),
         0o644,
         0o022,
     )
     .map_err(|e| format!("open /tmp/hello_tmp.txt: {e:?}"))?;
-    let tmp_of = match OpenFile::<KernelVfsLock<u64>>::from_opened(opened) {
+    #[cfg(feature = "ktest")]
+    let opened_res = match tmp_check_fault() {
+        TmpCheckFault::FromOpened | TmpCheckFault::FromOpenedAndUnlink => {
+            drop(opened);
+            Err(VfsError::Inval)
+        }
+        _ => OpenFile::<KernelVfsLock<u64>>::from_opened(opened),
+    };
+    #[cfg(not(feature = "ktest"))]
+    let opened_res = OpenFile::<KernelVfsLock<u64>>::from_opened(opened);
+    let tmp_of = match opened_res {
         Ok(of) => of,
         Err(e) => {
-            let _ = unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false);
-            return Err(format!("open file /tmp/hello_tmp.txt: {e:?}"));
+            #[cfg(feature = "ktest")]
+            let cleanup = if tmp_check_fault() == TmpCheckFault::FromOpenedAndUnlink {
+                Err(VfsError::Io)
+            } else {
+                unlink_at(&TABLES, None, TMP_CHECK_PATH, false)
+            };
+            #[cfg(not(feature = "ktest"))]
+            let cleanup = unlink_at(&TABLES, None, TMP_CHECK_PATH, false);
+            return Err(match cleanup {
+                Ok(()) => format!("open file /tmp/hello_tmp.txt: {e:?}"),
+                Err(ue) => format!("open file /tmp/hello_tmp.txt: {e:?}; cleanup unlink /tmp: {ue:?}"),
+            });
         }
     };
     let tmp_f = tmp_of.inode();
+    #[cfg(feature = "ktest")]
+    let write_res = match tmp_check_fault() {
+        TmpCheckFault::Write | TmpCheckFault::WriteAndUnlink => Err(VfsError::Io),
+        _ => tmp_f.write_at(0, b"tmpfs-payload"),
+    }
+    .map_err(|e| format!("write /tmp: {e:?}"));
+    #[cfg(not(feature = "ktest"))]
     let write_res = tmp_f.write_at(0, b"tmpfs-payload").map_err(|e| format!("write /tmp: {e:?}"));
-    let unlink_res = unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false).map_err(|e| format!("unlink /tmp: {e:?}"));
-    write_res?;
-    unlink_res?;
+    #[cfg(feature = "ktest")]
+    let unlink_res = if tmp_check_fault() == TmpCheckFault::WriteAndUnlink {
+        Err(VfsError::RoFs)
+    } else {
+        unlink_at(&TABLES, None, TMP_CHECK_PATH, false)
+    }
+    .map_err(|e| format!("unlink /tmp: {e:?}"));
+    #[cfg(not(feature = "ktest"))]
+    let unlink_res = unlink_at(&TABLES, None, TMP_CHECK_PATH, false).map_err(|e| format!("unlink /tmp: {e:?}"));
+    match (write_res, unlink_res) {
+        (Ok(_), Ok(())) => {}
+        (Err(we), Err(ue)) => return Err(format!("{we}; {ue}")),
+        (Err(we), Ok(())) => return Err(we),
+        (Ok(_), Err(ue)) => return Err(ue),
+    }
+    #[cfg(feature = "ktest")]
+    if tmp_check_fault() == TmpCheckFault::AfterDetach {
+        return Err(String::from("injected failure after detach"));
+    }
     // `/tmp/hello_tmp.txt` is unlinked so no error path leaves it behind, while
     // `tmp_of` still holds the detached inode open so its page stays charged.
     let quota_written = tmp_quota()?;

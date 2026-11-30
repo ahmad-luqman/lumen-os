@@ -9722,7 +9722,9 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     `statx.stx_dev_{major,minor}`, and `/proc/self/maps` (`0:1` for root `ext4`
     or fallback `tmpfs`, `0:2` for `/tmp`, `0:3` for `/dev`, `0:4` for `/proc`;
     from M8, `0:5` for `/dev/pts` and `0:6` for the unmounted `pipefs`,
-    section 10; `0:7` for `/dev/shm`, #433; each a named `DevId` constant),
+    section 10; `0:7` for `/dev/shm`, #433; from M9, `0:8` for unmounted
+    `sockfs`, `0:9` for unmounted `anon_inodefs`, and `0:10` for unmounted
+    `nsfs` (#549); each a named `DevId` constant or subsystem constant),
     so `st_dev` is unique and cross-mount `rename`/`link` returns `-EXDEV`.
   - **`VfsTables<F: LockFamily>` (#264):** the three tables above, each
     behind its own lock (Lock 9, sub-order `MountTable -> DentryCache ->
@@ -10062,21 +10064,27 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     `Cached` in kB from `mm::frame` + `PageCache`), `/proc/mounts` (and
     `/proc/self/mounts`), and `/proc/version`.
   - `/proc/<pid>/uid_map` and `/proc/<pid>/gid_map` (and via `/proc/self`,
-    #537) → read-only virtual files (`0444`, `st_size == 0`, writes `-EROFS`)
-    reporting Linux's initial user-namespace identity mapping
+    #537, #549) → virtual files (`0644`, `st_size == 0`, matching Linux
+    `fs/proc/base.c`) reporting Linux's initial user-namespace identity mapping
     `"         0          0 4294967295\n"` (`%10u %10u %10u\n`, matching
-    `kernel/user_namespace.c::uid_m_show`). Deviation: Lumen has one initial
-    user namespace with no `unshare`/`setns`, so every process reports the
-    fixed initial identity map read-only.
-  - `/proc/<pid>/ns` and `/proc/<pid>/ns/net` (and via `/proc/self`, #537) →
-    directory (`0555`) containing the magic symlink `net` (`0777`), whose
-    `readlink` returns `net:[4026531840]` (Linux's `PROC_NET_INIT_INO`) and
-    whose traversal (`open(..., O_RDONLY)` / `stat`) resolves to a shared
-    read-only initial-network-namespace inode (`0444`, `ino == 4026531840`,
-    empty read, writes `-EROFS`). Deviation: Lumen has one initial network
-    namespace with no `unshare`/`setns` and no separate `nsfs` filesystem, so
-    `/proc/<pid>/ns/net` lives on `procfs` and every process resolves to the
-    same initial net-namespace inode.
+    `kernel/user_namespace.c::uid_m_show`). Root may open them `O_WRONLY`/
+    `O_RDWR`/`O_TRUNC`, and writes fail with `-EPERM` (Lumen has one initial
+    user namespace with no `unshare`/`setns` to map).
+  - `/proc/<pid>/ns` and `/proc/<pid>/ns/net` (and via `/proc/self`, #537,
+    #549) → directory (`0555`) containing the magic symlink `net` (`0777`),
+    whose `readlink` returns `net:[4026531840]` (Linux v6.12's
+    `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`) and whose traversal
+    (`open(..., O_RDONLY)` / `stat`) resolves to one shared immutable initial
+    network-namespace inode on unmounted `DevId::NSFS` (`0:10`, `0444`,
+    `ino == 4026531840`, shared `Arc` across all lookups so advisory locks
+    conflict, `read`/`readv` `-EINVAL`, `lseek`/`pread64` `-ESPIPE`,
+    `O_WRONLY`/`O_RDWR`/`O_TRUNC` `-EPERM`, and `readlink(/proc/<pid>/fd/N)`
+    returning `net:[4026531840]`). After a process exits (including while it is
+    an unreaped zombie), `/proc/<pid>/ns/net` returns `-ENOENT` (matching Linux
+    after `exit_task_namespaces`). Deviation: Lumen has one initial network
+    namespace with no `unshare`/`setns`, so every live process resolves to the
+    same initial net-namespace inode, and `nsfs` is an unmounted internal
+    device (no `fstatfs` `NSFS_MAGIC` mount entry).
 
 ### Boot mount sequence and shell commands (M7)
 

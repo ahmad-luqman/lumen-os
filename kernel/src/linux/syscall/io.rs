@@ -47,6 +47,7 @@ fn positional_file(fd: Fd) -> Result<IoFile, u32> {
     let file = fd.file()?;
     file.require_non_path().map_err(vfs)?;
     if file.inode().is_tty()
+        || file.inode().dev_id() == lumen_vfs::DevId::NSFS
         || matches!(file.inode().inode_type(), InodeType::Fifo | InodeType::Socket | InodeType::Anon)
     {
         return Err(errno::ESPIPE);
