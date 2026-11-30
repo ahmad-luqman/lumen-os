@@ -4932,9 +4932,15 @@ interfaces.
   receive; its send default, 16384, grows by autotuning, so the send
   figure is a deviation), 212992 for UDP (`rmem_default`), and 8192 for
   ICMP (its fixed 4 KiB/8-slot storage ignores `SO_*BUF`, though sets
-  still store the doubled/clamped value for `getsockopt`). The
-  `SO_*BUFFORCE` options act as the plain ones (a deviation: they exist to
-  pass the maximum, which Lumen keeps).
+  still store the doubled/clamped value for `getsockopt`).
+  `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (#540) check `capable(CAP_NET_ADMIN)`
+  (`-EPERM` without it; every Lumen process holds `CAP_FULL_SET` until M11),
+  clamp negative inputs to 0 and positive inputs to `i32::MAX / 2` before
+  doubling (matching Linux v6.12 `__sock_set_rcvbuf`/`__sock_set_sndbuf`
+  with the 2304/4608 floor), and report the uncapped doubled value via
+  `SO_RCVBUF`/`SO_SNDBUF`, while keeping actual inet transport buffer
+  allocation capped at `MAX_SOCK_BUF` (212992) so forced sizes cannot
+  exhaust the shared socket memory budget.
 - **A system-wide socket-memory budget**, `NET_MEM_CAP`: min(32 MiB, an
   eighth of the frames usable at boot). That is about 28 MiB in the
   harness's default 256 MiB guests and 32 MiB in the gates' 512 MiB ones
@@ -6016,16 +6022,16 @@ the rest:
 | `ReuseAddr`, `ReusePort` | stored; the bind rules (section 7) |
 | `KeepAlive`, `TcpKeepIdle`, `TcpKeepIntvl`, `TcpKeepCnt` | stored and applied (section 7's timeouts) |
 | `Broadcast` | stored; no effect (slirp drops broadcast) |
-| `SndBuf`, `RcvBuf`, `SndBufForce`, `RcvBufForce` | section 7's doubling and clamp |
-| `RcvTimeo`, `SndTimeo` | stored (old and new numbers); `block_on`'s deadline |
+| `SndBuf`, `RcvBuf`, `SndBufForce`, `RcvBufForce` | section 7's doubling and clamp (`*Force` checks `CAP_NET_ADMIN` -> `-EPERM`, clamps negative to 0 and positive to `i32::MAX / 2` before doubling above `rmem_max`/`wmem_max`, #540) |
+| `RcvTimeo`, `SndTimeo` | stored (old and new numbers; accepts `optlen >= 16`); `block_on`'s deadline |
 | `Linger` | stored; `l_linger` 0 aborts at close (section 7); negative `l_linger` closes gracefully and reads back clamped to `i32::MAX` (deviation from Linux's `sk_lingertime / HZ` truncation) |
-| `PassCred` | unix (C2): attach credentials on receive |
+| `PassCred` | unix (C2): attach credentials on receive; inet (#540): stored and reported per Linux v6.12 `sk_setsockopt`/`sk_getsockopt` (no effect on inet) |
 | `PeerCred` | unix, read-only (C1) |
-| `RcvLowat` | negative clamps to `i32::MAX`, `0` becomes `1`; TCP additionally caps per `tcp_set_rcvlowat` (`sk_rcvbuf >> 1` once `SO_RCVBUF` is set, else Lumen's default TCP receive buffer `131_072 >> 1 = 65_536` standing in for `tcp_rmem[2]` — a deviation: Linux's default cap is 3 MiB and Linux also grows `sk_rcvbuf`); stored and reported, no wakeup threshold effect (a deviation) |
+| `RcvLowat` | negative clamps to `i32::MAX`, `0` becomes `1`; TCP additionally caps per `tcp_set_rcvlowat` (`sk_rcvbuf >> 1` once `SO_RCVBUF`/`SO_RCVBUFFORCE` is set, else Lumen's default TCP receive buffer `131_072 >> 1 = 65_536` standing in for `tcp_rmem[2]` — a deviation: Linux's default cap is 3 MiB and Linux also grows `sk_rcvbuf`); stored and reported, no wakeup threshold effect (a deviation) |
 | `SndLowat` | not settable (`decode_opt` `-ENOPROTOOPT`, as Linux); `getsockopt` 1 |
 | `Error` | read-only, read and clear |
 | `Type`, `Domain`, `Protocol`, `AcceptConn` | read-only |
-| `Debug`, `DontRoute`, `OobInline` | stored; no effect |
+| `Debug`, `DontRoute`, `OobInline`, `NoCheck` | stored; no effect (`SO_NO_CHECK` added in #540) |
 | `TcpNoDelay`, `TcpCork`, `TcpMaxSeg` | section 7 (`TcpMaxSeg` stored, not applied) |
 | `TcpQuickAck`, `TcpUserTimeout` | stored and reported; no effect (deviations) |
 | `IpTos`, `IpTtl`, `Ipv6UnicastHops` | stored; the TTL and hop limit set on the smoltcp socket |

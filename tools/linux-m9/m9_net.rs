@@ -1809,9 +1809,8 @@ mod opts {
         t4.set_int_opt(SOL_SOCKET, SO_RCVLOWAT, 64)?;
         eq("tcp rcvlowat 64", t4.get_int_opt(SOL_SOCKET, SO_RCVLOWAT)?, 64)?;
 
-        // SO_RCVBUF / SO_SNDBUF / *FORCE doubling and clamping at both ends.
-        // Lumen clamps SO_RCVBUFFORCE / SO_SNDBUFFORCE to 2 * 212_992 = 425_984
-        // (deviation: Linux bypasses rmem_max/wmem_max for CAP_NET_ADMIN).
+        // SO_RCVBUF / SO_SNDBUF clamp at 2 * 212_992 = 425_984; SO_*BUFFORCE
+        // bypasses rmem_max/wmem_max for CAP_NET_ADMIN (#540).
         eq("tcp default rcvbuf", t4.get_int_opt(SOL_SOCKET, SO_RCVBUF)?, 131_072)?;
         eq("tcp default sndbuf", t4.get_int_opt(SOL_SOCKET, SO_SNDBUF)?, 131_072)?;
         eq("udp default rcvbuf", u4.get_int_opt(SOL_SOCKET, SO_RCVBUF)?, 212_992)?;
@@ -1822,8 +1821,10 @@ mod opts {
             eq("rcvbuf min clamp", sock.get_int_opt(SOL_SOCKET, SO_RCVBUF)?, 2304)?;
             sock.set_int_opt(SOL_SOCKET, SO_RCVBUF, 16_384)?;
             eq("rcvbuf 2N", sock.get_int_opt(SOL_SOCKET, SO_RCVBUF)?, 32_768)?;
+            sock.set_int_opt(SOL_SOCKET, SO_RCVBUF, 1_000_000)?;
+            eq("rcvbuf max clamp 425984", sock.get_int_opt(SOL_SOCKET, SO_RCVBUF)?, 425_984)?;
             sock.set_int_opt(SOL_SOCKET, SO_RCVBUFFORCE, 1_000_000)?;
-            eq("Lumen rcvbufforce max clamp 425984", sock.get_int_opt(SOL_SOCKET, SO_RCVBUF)?, 425_984)?;
+            eq("rcvbufforce above max 2000000", sock.get_int_opt(SOL_SOCKET, SO_RCVBUF)?, 2_000_000)?;
             eq(
                 "get rcvbufforce ENOPROTOOPT",
                 sock.get_opt_raw(SOL_SOCKET, SO_RCVBUFFORCE, &mut [0u8; 4]).0,
@@ -1834,8 +1835,10 @@ mod opts {
             eq("sndbuf min clamp", sock.get_int_opt(SOL_SOCKET, SO_SNDBUF)?, 4608)?;
             sock.set_int_opt(SOL_SOCKET, SO_SNDBUF, 16_384)?;
             eq("sndbuf 2N", sock.get_int_opt(SOL_SOCKET, SO_SNDBUF)?, 32_768)?;
+            sock.set_int_opt(SOL_SOCKET, SO_SNDBUF, 1_000_000)?;
+            eq("sndbuf max clamp 425984", sock.get_int_opt(SOL_SOCKET, SO_SNDBUF)?, 425_984)?;
             sock.set_int_opt(SOL_SOCKET, SO_SNDBUFFORCE, 1_000_000)?;
-            eq("Lumen sndbufforce max clamp 425984", sock.get_int_opt(SOL_SOCKET, SO_SNDBUF)?, 425_984)?;
+            eq("sndbufforce above max 2000000", sock.get_int_opt(SOL_SOCKET, SO_SNDBUF)?, 2_000_000)?;
             eq(
                 "get sndbufforce ENOPROTOOPT",
                 sock.get_opt_raw(SOL_SOCKET, SO_SNDBUFFORCE, &mut [0u8; 4]).0,
@@ -1843,10 +1846,10 @@ mod opts {
             )?;
         }
 
-        // TCP SO_RCVLOWAT after SO_RCVBUFFORCE = 1_000_000 (Lumen clamped sk_rcvbuf = 425_984)
-        // caps at 212_992, and after SO_RCVBUF = 16_384 (sk_rcvbuf = 32_768) caps at 16_384.
+        // TCP SO_RCVLOWAT after SO_RCVBUFFORCE = 1_000_000 (sk_rcvbuf = 2_000_000)
+        // caps at 1_000_000, and after SO_RCVBUF = 16_384 (sk_rcvbuf = 32_768) caps at 16_384.
         t4.set_int_opt(SOL_SOCKET, SO_RCVLOWAT, -1)?;
-        eq("tcp rcvlowat Lumen cap 425984>>1", t4.get_int_opt(SOL_SOCKET, SO_RCVLOWAT)?, 212_992)?;
+        eq("tcp rcvlowat cap 2000000>>1", t4.get_int_opt(SOL_SOCKET, SO_RCVLOWAT)?, 1_000_000)?;
         t4.set_int_opt(SOL_SOCKET, SO_RCVBUF, 16_384)?;
         t4.set_int_opt(SOL_SOCKET, SO_RCVLOWAT, -1)?;
         eq("tcp rcvlowat cap 32768>>1", t4.get_int_opt(SOL_SOCKET, SO_RCVLOWAT)?, 16_384)?;
@@ -2011,10 +2014,15 @@ mod opts {
         eq("raw6 IP_RECVERR ENOPROTOOPT", raw6.set_int_opt_raw(IPPROTO_IP, IP_RECVERR, 1), ENOPROTOOPT)?;
         eq("raw6 IP_TOS ENOPROTOOPT", raw6.set_int_opt_raw(IPPROTO_IP, IP_TOS, 1), ENOPROTOOPT)?;
 
-        // Cross-family and cross-protocol refusals.
+        // Cross-family and cross-protocol refusals (SO_PASSCRED is generic in
+        // Linux v6.12 sk_setsockopt/sk_getsockopt, #540; SO_PEERCRED stays unix-only).
         eq("UDP TCP_NODELAY ENOPROTOOPT", u4.set_int_opt_raw(IPPROTO_TCP, TCP_NODELAY, 1), ENOPROTOOPT)?;
         eq("v4 IPV6_V6ONLY ENOPROTOOPT", t4.set_int_opt_raw(IPPROTO_IPV6, IPV6_V6ONLY, 1), ENOPROTOOPT)?;
-        eq("inet SO_PASSCRED ENOPROTOOPT", t4.set_int_opt_raw(SOL_SOCKET, SO_PASSCRED, 1), ENOPROTOOPT)?;
+        eq("inet SO_PASSCRED default 0", t4.get_int_opt(SOL_SOCKET, SO_PASSCRED)?, 0)?;
+        t4.set_int_opt(SOL_SOCKET, SO_PASSCRED, 1)?;
+        eq("inet SO_PASSCRED 1", t4.get_int_opt(SOL_SOCKET, SO_PASSCRED)?, 1)?;
+        t4.set_int_opt(SOL_SOCKET, SO_PASSCRED, 0)?;
+        eq("inet SO_PASSCRED 0", t4.get_int_opt(SOL_SOCKET, SO_PASSCRED)?, 0)?;
         eq("inet SO_PEERCRED ENOPROTOOPT", t4.get_opt_raw(SOL_SOCKET, SO_PEERCRED, &mut [0u8; 12]).0, ENOPROTOOPT)?;
         eq("unix IPPROTO_TCP EOPNOTSUPP", ux.set_int_opt_raw(IPPROTO_TCP, TCP_NODELAY, 1), EOPNOTSUPP)?;
         eq("unix IPPROTO_IP EOPNOTSUPP", ux.get_opt_raw(IPPROTO_IP, IP_TTL, &mut [0u8; 4]).0, EOPNOTSUPP)?;

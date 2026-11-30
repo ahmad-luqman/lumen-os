@@ -704,6 +704,46 @@ pub fn new_socket_file(ops: Arc<dyn SockOps>, nonblock: bool) -> Result<KernelFi
     }
 }
 
+/// Whether the calling process holds `CAP_NET_ADMIN` in the initial user
+/// namespace (Linux v6.12 `capable(CAP_NET_ADMIN)` used by `SO_RCVBUFFORCE` /
+/// `SO_SNDBUFFORCE` in `net/core/sock.c`).
+///
+/// Every process in Lumen runs as root with `CAP_FULL_SET` in the initial user
+/// namespace until M11 (matching `sys_capget`/`sys_capset`, #537). Ktests can
+/// temporarily clear this via [`DenyNetAdminGuard`] to verify `-EPERM` paths.
+#[cfg(not(feature = "ktest"))]
+pub(super) const fn capable_net_admin() -> bool {
+    true
+}
+
+#[cfg(feature = "ktest")]
+static DENY_NET_ADMIN: AtomicBool = AtomicBool::new(false);
+
+#[cfg(feature = "ktest")]
+pub(super) fn capable_net_admin() -> bool {
+    !DENY_NET_ADMIN.load(Ordering::Acquire)
+}
+
+#[cfg(feature = "ktest")]
+pub(super) struct DenyNetAdminGuard {
+    prev: bool,
+}
+
+#[cfg(feature = "ktest")]
+impl DenyNetAdminGuard {
+    pub(super) fn new() -> Self {
+        let prev = DENY_NET_ADMIN.swap(true, Ordering::AcqRel);
+        Self { prev }
+    }
+}
+
+#[cfg(feature = "ktest")]
+impl Drop for DenyNetAdminGuard {
+    fn drop(&mut self) {
+        DENY_NET_ADMIN.store(self.prev, Ordering::Release);
+    }
+}
+
 /// A connected pair of sockets created by [`create_socketpair`].
 pub type SockPair = (Arc<dyn SockOps>, Arc<dyn SockOps>);
 
@@ -2882,5 +2922,289 @@ crate::ktest!(
             kassert_eq!(dgram.releases.load(Ordering::SeqCst), 1);
             Ok(())
         })?
+    }
+);
+
+#[cfg(feature = "ktest")]
+mod sol_socket_ktest_helpers {
+    use super::ktest_support::syscall;
+    use crate::linux::general;
+    use crate::user::{copy_from_user, copy_to_user};
+    use lumen_sockabi::abi::SOL_SOCKET;
+
+    pub fn set_int(fd: u64, opt: i32, val: i32, val_va: u64) -> Result<u64, &'static str> {
+        copy_to_user(val_va, &val.to_le_bytes()).map_err(|_| "copy opt int")?;
+        Ok(syscall(general::__NR_setsockopt, [fd, SOL_SOCKET as u64, opt as u64, val_va, 4, 0]))
+    }
+
+    pub fn get_int(fd: u64, opt: i32, val_va: u64, len_va: u64) -> Result<(u64, i32, i32), &'static str> {
+        copy_to_user(val_va, &(-1i32).to_le_bytes()).map_err(|_| "seed opt int")?;
+        copy_to_user(len_va, &4i32.to_le_bytes()).map_err(|_| "seed opt len")?;
+        let ret = syscall(general::__NR_getsockopt, [fd, SOL_SOCKET as u64, opt as u64, val_va, len_va, 0]);
+        let mut raw_val = [0u8; 4];
+        let mut raw_len = [0u8; 4];
+        copy_from_user(&mut raw_val, val_va).map_err(|_| "read opt int")?;
+        copy_from_user(&mut raw_len, len_va).map_err(|_| "read opt len")?;
+        Ok((ret, i32::from_le_bytes(raw_val), i32::from_le_bytes(raw_len)))
+    }
+}
+
+crate::ktest!(
+    fn sol_socket_boolean_options_roundtrip_across_families() {
+        use crate::{kassert, kassert_eq};
+        use ktest_support::{neg, syscall};
+        use lumen_sockabi::abi::{
+            SO_BROADCAST, SO_DEBUG, SO_DONTROUTE, SO_KEEPALIVE, SO_NO_CHECK, SO_OOBINLINE, SO_PASSCRED, SO_REUSEADDR,
+            SO_REUSEPORT, SOL_SOCKET,
+        };
+        use sol_socket_ktest_helpers::{get_int, set_int};
+
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let val_va = base;
+            let len_va = base + 64;
+
+            let specs = [
+                (net::AF_UNIX, net::SOCK_STREAM, 0u64),
+                (net::AF_UNIX, net::SOCK_DGRAM, 0u64),
+                (net::AF_UNIX, net::SOCK_SEQPACKET, 0u64),
+                (net::AF_INET, net::SOCK_DGRAM, 0u64),
+                (net::AF_INET6, net::SOCK_DGRAM, 0u64),
+                (net::AF_INET, net::SOCK_STREAM, 0u64),
+                (net::AF_INET6, net::SOCK_STREAM, 0u64),
+            ];
+            let bool_opts = [
+                SO_BROADCAST,
+                SO_PASSCRED,
+                SO_NO_CHECK,
+                SO_REUSEADDR,
+                SO_REUSEPORT,
+                SO_KEEPALIVE,
+                SO_DEBUG,
+                SO_DONTROUTE,
+                SO_OOBINLINE,
+            ];
+
+            for (domain, ty, proto) in specs {
+                let fd = syscall(general::__NR_socket, [u64::from(domain), u64::from(ty), proto, 0, 0, 0]);
+                kassert!(fd < 1024);
+                for opt in bool_opts {
+                    kassert_eq!(get_int(fd, opt, val_va, len_va)?, (0, 0, 4));
+                    kassert_eq!(set_int(fd, opt, 1, val_va)?, 0);
+                    kassert_eq!(get_int(fd, opt, val_va, len_va)?, (0, 1, 4));
+                    kassert_eq!(set_int(fd, opt, 0, val_va)?, 0);
+                    kassert_eq!(get_int(fd, opt, val_va, len_va)?, (0, 0, 4));
+                    kassert_eq!(set_int(fd, opt, 42, val_va)?, 0);
+                    kassert_eq!(get_int(fd, opt, val_va, len_va)?, (0, 1, 4));
+                    kassert_eq!(set_int(fd, opt, -7, val_va)?, 0);
+                    kassert_eq!(get_int(fd, opt, val_va, len_va)?, (0, 1, 4));
+                    kassert_eq!(set_int(fd, opt, 0, val_va)?, 0);
+                    kassert_eq!(get_int(fd, opt, val_va, len_va)?, (0, 0, 4));
+                }
+                for opt in [SO_NO_CHECK, SO_PASSCRED] {
+                    for short_len in 0u64..4 {
+                        kassert_eq!(
+                            syscall(
+                                general::__NR_setsockopt,
+                                [fd, SOL_SOCKET as u64, opt as u64, val_va, short_len, 0],
+                            ),
+                            neg(errno::EINVAL)
+                        );
+                    }
+                }
+                kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+
+            // TCP listener inherits SO_NO_CHECK and SO_PASSCRED across accept.
+            let (l, addr) = super::tcp::ktest_support::listener(false, 2)?;
+            kassert_eq!(l.set_opt(SockOpt::NoCheck, &OptVal::Int(1)), Ok(()));
+            kassert_eq!(l.set_opt(SockOpt::PassCred, &OptVal::Int(1)), Ok(()));
+            let (c, s) = super::tcp::ktest_support::connected(&l, &addr, false)?;
+            kassert_eq!(s.get_opt(SockOpt::NoCheck), Ok(OptVal::Int(1)));
+            kassert_eq!(s.get_opt(SockOpt::PassCred), Ok(OptVal::Int(1)));
+            super::tcp::ktest_support::linger_zero(&c)?;
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
+    }
+);
+
+crate::ktest!(
+    fn sol_socket_rcvbuf_force_checks_capability_and_accepts_above_max() {
+        use crate::{kassert, kassert_eq};
+        use ktest_support::{neg, syscall};
+        use lumen_sockabi::abi::{SO_RCVBUF, SO_RCVBUFFORCE, SO_SNDBUF, SO_SNDBUFFORCE};
+        use sol_socket_ktest_helpers::{get_int, set_int};
+
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let val_va = base;
+            let len_va = base + 64;
+
+            let specs = [
+                (net::AF_UNIX, net::SOCK_STREAM, 0u64),
+                (net::AF_UNIX, net::SOCK_DGRAM, 0u64),
+                (net::AF_UNIX, net::SOCK_SEQPACKET, 0u64),
+                (net::AF_INET, net::SOCK_DGRAM, 0u64),
+                (net::AF_INET6, net::SOCK_DGRAM, 0u64),
+                (net::AF_INET, net::SOCK_STREAM, 0u64),
+                (net::AF_INET6, net::SOCK_STREAM, 0u64),
+            ];
+
+            for (domain, ty, proto) in specs {
+                let fd = syscall(general::__NR_socket, [u64::from(domain), u64::from(ty), proto, 0, 0, 0]);
+                kassert!(fd < 1024);
+
+                // Discover max via SO_RCVBUF = 0xffffffff (doubled rmem_max = 425_984).
+                kassert_eq!(set_int(fd, SO_RCVBUF, -1, val_va)?, 0);
+                kassert_eq!(get_int(fd, SO_RCVBUF, val_va, len_va)?, (0, 425_984, 4));
+                let (snd_ret, orig_sndbuf, snd_len) = get_int(fd, SO_SNDBUF, val_va, len_va)?;
+                kassert_eq!((snd_ret, snd_len), (0, 4));
+                let above_max = 425_985i32;
+
+                // Without CAP_NET_ADMIN: -EPERM and stored buffer sizes stay untouched.
+                {
+                    let _deny = DenyNetAdminGuard::new();
+                    kassert_eq!(set_int(fd, SO_RCVBUFFORCE, above_max, val_va)?, neg(errno::EPERM));
+                    kassert_eq!(get_int(fd, SO_RCVBUF, val_va, len_va)?, (0, 425_984, 4));
+                    kassert_eq!(set_int(fd, SO_SNDBUFFORCE, above_max, val_va)?, neg(errno::EPERM));
+                    kassert_eq!(get_int(fd, SO_SNDBUF, val_va, len_va)?, (0, orig_sndbuf, 4));
+                }
+
+                // With CAP_NET_ADMIN: above rmem_max/wmem_max is doubled and reported,
+                // negative clamps to SOCK_MIN_{RCV,SND}BUF, i32::MAX clamps to i32::MAX - 1.
+                kassert_eq!(set_int(fd, SO_RCVBUFFORCE, above_max, val_va)?, 0);
+                kassert_eq!(get_int(fd, SO_RCVBUF, val_va, len_va)?, (0, above_max * 2, 4));
+                kassert_eq!(set_int(fd, SO_RCVBUFFORCE, -1, val_va)?, 0);
+                kassert_eq!(get_int(fd, SO_RCVBUF, val_va, len_va)?, (0, 2304, 4));
+                kassert_eq!(set_int(fd, SO_RCVBUFFORCE, i32::MAX, val_va)?, 0);
+                kassert_eq!(get_int(fd, SO_RCVBUF, val_va, len_va)?, (0, i32::MAX - 1, 4));
+
+                kassert_eq!(set_int(fd, SO_SNDBUFFORCE, above_max, val_va)?, 0);
+                kassert_eq!(get_int(fd, SO_SNDBUF, val_va, len_va)?, (0, above_max * 2, 4));
+                kassert_eq!(set_int(fd, SO_SNDBUFFORCE, -1, val_va)?, 0);
+                kassert_eq!(get_int(fd, SO_SNDBUF, val_va, len_va)?, (0, 4608, 4));
+                kassert_eq!(set_int(fd, SO_SNDBUFFORCE, i32::MAX, val_va)?, 0);
+                kassert_eq!(get_int(fd, SO_SNDBUF, val_va, len_va)?, (0, i32::MAX - 1, 4));
+
+                // SO_*BUFFORCE are set-only (-ENOPROTOOPT on getsockopt).
+                kassert_eq!(get_int(fd, SO_RCVBUFFORCE, val_va, len_va)?.0, neg(errno::ENOPROTOOPT));
+                kassert_eq!(get_int(fd, SO_SNDBUFFORCE, val_va, len_va)?.0, neg(errno::ENOPROTOOPT));
+
+                kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
+    }
+);
+
+crate::ktest!(
+    fn sol_socket_timeouts_accept_larger_optlen_and_validate_ranges() {
+        use crate::user::copy_to_user;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::{neg, syscall};
+        use lumen_sockabi::abi::{SO_RCVTIMEO_NEW, SO_RCVTIMEO_OLD, SO_SNDTIMEO_NEW, SO_SNDTIMEO_OLD, SOL_SOCKET};
+        use lumen_sockabi::{MAX_TIMEOUT_SECS, TIMEVAL_LEN, Timeval};
+
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let tv_va = base;
+            let len_va = base + 64;
+
+            let set_tv = |fd: u64, opt: i32, raw: &[u8]| -> Result<u64, &'static str> {
+                copy_to_user(tv_va, raw).map_err(|_| "copy tv")?;
+                Ok(syscall(general::__NR_setsockopt, [fd, SOL_SOCKET as u64, opt as u64, tv_va, raw.len() as u64, 0]))
+            };
+            let get_tv =
+                |fd: u64, opt: i32, cap: i32, sentinel: u64| -> Result<(u64, Timeval, i32, u64), &'static str> {
+                    let mut seed = [0u8; 24];
+                    seed[..16].fill(0xff);
+                    seed[16..24].copy_from_slice(&sentinel.to_le_bytes());
+                    copy_to_user(tv_va, &seed).map_err(|_| "seed tv")?;
+                    copy_to_user(len_va, &cap.to_le_bytes()).map_err(|_| "seed len")?;
+                    let ret = syscall(general::__NR_getsockopt, [fd, SOL_SOCKET as u64, opt as u64, tv_va, len_va, 0]);
+                    let mut out = [0u8; 24];
+                    let mut raw_len = [0u8; 4];
+                    copy_from_user(&mut out, tv_va).map_err(|_| "read tv")?;
+                    copy_from_user(&mut raw_len, len_va).map_err(|_| "read len")?;
+                    let tv = Timeval::from_bytes(&out[..TIMEVAL_LEN].try_into().expect("16 bytes"));
+                    let tail = u64::from_le_bytes(out[16..24].try_into().expect("8 bytes"));
+                    Ok((ret, tv, i32::from_le_bytes(raw_len), tail))
+                };
+
+            let specs = [
+                (net::AF_UNIX, net::SOCK_STREAM, 0u64),
+                (net::AF_UNIX, net::SOCK_DGRAM, 0u64),
+                (net::AF_INET, net::SOCK_DGRAM, 0u64),
+                (net::AF_INET, net::SOCK_STREAM, 0u64),
+                (net::AF_INET6, net::SOCK_STREAM, 0u64),
+            ];
+            let sentinel = 0x1122_3344_5566_7788u64;
+
+            for (domain, ty, proto) in specs {
+                let fd = syscall(general::__NR_socket, [u64::from(domain), u64::from(ty), proto, 0, 0, 0]);
+                kassert!(fd < 1024);
+
+                for opt in [SO_SNDTIMEO_OLD, SO_SNDTIMEO_NEW, SO_RCVTIMEO_OLD, SO_RCVTIMEO_NEW] {
+                    // Default is {0, 0} with optlen == 16.
+                    kassert_eq!(get_tv(fd, opt, 16, sentinel)?, (0, Timeval { tv_sec: 0, tv_usec: 0 }, 16, sentinel));
+
+                    // optlen < 16 returns -EINVAL.
+                    let short = [0u8; 15];
+                    kassert_eq!(set_tv(fd, opt, &short)?, neg(errno::EINVAL));
+
+                    // Exact 16-byte timeval round-trips.
+                    let exact = Timeval { tv_sec: 89, tv_usec: 44_000 };
+                    kassert_eq!(set_tv(fd, opt, &exact.to_bytes())?, 0);
+                    kassert_eq!(get_tv(fd, opt, 16, sentinel)?, (0, exact, 16, sentinel));
+
+                    // Larger 24-byte optlen reads first 16 bytes; getsockopt writes 16 bytes and leaves tail intact.
+                    let mut larger = [0u8; 24];
+                    let tv_larger = Timeval { tv_sec: 0, tv_usec: 124_000 };
+                    larger[..16].copy_from_slice(&tv_larger.to_bytes());
+                    larger[16..24].copy_from_slice(&0xdead_beef_cafe_babeu64.to_le_bytes());
+                    kassert_eq!(set_tv(fd, opt, &larger)?, 0);
+                    kassert_eq!(get_tv(fd, opt, 24, sentinel)?, (0, tv_larger, 16, sentinel));
+
+                    // Out-of-range tv_usec returns -EDOM and preserves the stored timeout.
+                    for bad_usec in [-1i64, 1_000_000, 2_000_000] {
+                        let bad = Timeval { tv_sec: 0, tv_usec: bad_usec };
+                        kassert_eq!(set_tv(fd, opt, &bad.to_bytes())?, neg(errno::EDOM));
+                    }
+                    kassert_eq!(get_tv(fd, opt, 16, sentinel)?, (0, tv_larger, 16, sentinel));
+
+                    // Negative tv_sec is accepted (immediate 0 timeout) and reads back {0, 0}.
+                    for neg_tv in [Timeval { tv_sec: -1, tv_usec: 0 }, Timeval { tv_sec: -5, tv_usec: 500_000 }] {
+                        kassert_eq!(set_tv(fd, opt, &neg_tv.to_bytes())?, 0);
+                        kassert_eq!(
+                            get_tv(fd, opt, 16, sentinel)?,
+                            (0, Timeval { tv_sec: 0, tv_usec: 0 }, 16, sentinel)
+                        );
+                    }
+
+                    // Huge tv_sec >= MAX_TIMEOUT_SECS saturates to MAX_SCHEDULE_TIMEOUT and reads back {0, 0}.
+                    kassert_eq!(set_tv(fd, opt, &exact.to_bytes())?, 0);
+                    for huge_sec in [MAX_TIMEOUT_SECS, i64::MAX] {
+                        let huge = Timeval { tv_sec: huge_sec, tv_usec: 0 };
+                        kassert_eq!(set_tv(fd, opt, &huge.to_bytes())?, 0);
+                        kassert_eq!(
+                            get_tv(fd, opt, 16, sentinel)?,
+                            (0, Timeval { tv_sec: 0, tv_usec: 0 }, 16, sentinel)
+                        );
+                    }
+
+                    // Zero {0, 0} clears timeout and reads back {0, 0}.
+                    kassert_eq!(set_tv(fd, opt, &Timeval { tv_sec: 0, tv_usec: 0 }.to_bytes())?, 0);
+                    kassert_eq!(get_tv(fd, opt, 16, sentinel)?, (0, Timeval { tv_sec: 0, tv_usec: 0 }, 16, sentinel));
+                }
+                kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );

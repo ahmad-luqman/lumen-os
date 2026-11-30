@@ -60,10 +60,28 @@ impl Default for BufSizes {
     }
 }
 
+/// Linux default `rmem_max`/`wmem_max` (212992, through Linux 6.17).
+pub const MAX_SOCK_BUF: usize = 212_992;
+
 /// Reported SO_*BUF size and allocated payload size for an explicit option.
 pub fn buffer_size(value: i32, receive: bool) -> (usize, usize) {
-    let reported = (value as u32 as usize).min(212992).saturating_mul(2).max(if receive { 2304 } else { 4608 });
+    let reported = (value as u32 as usize).min(MAX_SOCK_BUF).saturating_mul(2).max(if receive { 2304 } else { 4608 });
     (reported, reported / 2)
+}
+
+/// Reported SO_*BUFFORCE size and allocated payload size (`net/core/sock.c`
+/// `sk_setsockopt` + `__sock_set_rcvbuf`/`__sock_set_sndbuf`): negative values
+/// clamp to 0, positive values clamp at `i32::MAX / 2` before doubling, with
+/// the same `SOCK_MIN_RCVBUF` (2304) / `SOCK_MIN_SNDBUF` (4608) floor.
+///
+/// The returned allocation size stays capped at [`MAX_SOCK_BUF`] so forced
+/// values cannot exhaust Lumen's shared socket memory budget.
+pub fn buffer_size_force(value: i32, receive: bool) -> (usize, usize) {
+    let min_buf = if receive { 2304 } else { 4608 };
+    let clamped = value.clamp(0, i32::MAX / 2) as usize;
+    let reported = (clamped * 2).max(min_buf);
+    let alloc = (reported / 2).min(MAX_SOCK_BUF);
+    (reported, alloc)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

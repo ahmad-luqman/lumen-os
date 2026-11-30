@@ -42,11 +42,12 @@ use crate::Errno;
 use crate::abi::{
     ICMP6_FILTER_LEN, ICMPV6_FILTER, IP_RECVERR, IP_TOS, IP_TTL, IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP,
     IPV6_CHECKSUM, IPV6_RECVERR, IPV6_RECVHOPLIMIT, IPV6_UNICAST_HOPS, IPV6_V6ONLY, LINGER_LEN, SO_ACCEPTCONN,
-    SO_BINDTODEVICE, SO_BROADCAST, SO_DEBUG, SO_DOMAIN, SO_DONTROUTE, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_OOBINLINE,
-    SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVLOWAT, SO_RCVTIMEO_NEW, SO_RCVTIMEO_OLD,
-    SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDLOWAT, SO_SNDTIMEO_NEW, SO_SNDTIMEO_OLD, SO_TYPE,
-    SOL_RAW, SOL_SOCKET, TCP_CONGESTION, TCP_CORK, TCP_FASTOPEN_KEY, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL,
-    TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT, TIMEVAL_LEN, UCRED_LEN,
+    SO_BINDTODEVICE, SO_BROADCAST, SO_DEBUG, SO_DOMAIN, SO_DONTROUTE, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_NO_CHECK,
+    SO_OOBINLINE, SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVLOWAT, SO_RCVTIMEO_NEW,
+    SO_RCVTIMEO_OLD, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDLOWAT, SO_SNDTIMEO_NEW,
+    SO_SNDTIMEO_OLD, SO_TYPE, SOL_RAW, SOL_SOCKET, TCP_CONGESTION, TCP_CORK, TCP_FASTOPEN_KEY, TCP_KEEPCNT,
+    TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT, TIMEVAL_LEN,
+    UCRED_LEN,
 };
 use crate::cmsg::Ucred;
 
@@ -191,19 +192,20 @@ pub const fn normalize_tcp_rcvlowat(value: i32, rcvbuf_or_rmem_max: i32) -> i32 
 }
 
 /// Stored echoed-only `SOL_SOCKET` options shared by inet and `AF_UNIX`
-/// sockets (`SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`;
-/// `SO_SNDLOWAT` is get-only and always reads `1`).
+/// sockets (`SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_NO_CHECK`,
+/// `SO_RCVLOWAT`; `SO_SNDLOWAT` is get-only and always reads `1`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EchoedSockOpts {
     debug: bool,
     dont_route: bool,
     oob_inline: bool,
+    no_check: bool,
     rcvlowat: i32,
 }
 
 impl Default for EchoedSockOpts {
     fn default() -> Self {
-        Self { debug: false, dont_route: false, oob_inline: false, rcvlowat: 1 }
+        Self { debug: false, dont_route: false, oob_inline: false, no_check: false, rcvlowat: 1 }
     }
 }
 
@@ -220,12 +222,16 @@ impl EchoedSockOpts {
         self.oob_inline
     }
 
+    pub const fn no_check(&self) -> bool {
+        self.no_check
+    }
+
     pub const fn rcvlowat(&self) -> i32 {
         self.rcvlowat
     }
 
-    /// Apply one of `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, or
-    /// `SO_RCVLOWAT`; returns `None` for any other option.
+    /// Apply one of `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_NO_CHECK`,
+    /// or `SO_RCVLOWAT`; returns `None` for any other option.
     ///
     /// Pass `rcvlowat_cap_base = Some(sk_rcvbuf_or_rmem_max)` on TCP sockets so
     /// `SO_RCVLOWAT` applies `tcp_set_rcvlowat`'s `>> 1` cap and can never
@@ -236,6 +242,7 @@ impl EchoedSockOpts {
             SockOpt::Debug => Some(int().map(|v| self.debug = v != 0)),
             SockOpt::DontRoute => Some(int().map(|v| self.dont_route = v != 0)),
             SockOpt::OobInline => Some(int().map(|v| self.oob_inline = v != 0)),
+            SockOpt::NoCheck => Some(int().map(|v| self.no_check = v != 0)),
             SockOpt::RcvLowat => Some(int().map(|v| {
                 self.rcvlowat = match rcvlowat_cap_base {
                     Some(base) => normalize_tcp_rcvlowat(v, base),
@@ -246,13 +253,14 @@ impl EchoedSockOpts {
         }
     }
 
-    /// Read one of `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`,
-    /// or `SO_SNDLOWAT` (`1`); returns `None` for any other option.
+    /// Read one of `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_NO_CHECK`,
+    /// `SO_RCVLOWAT`, or `SO_SNDLOWAT` (`1`); returns `None` for any other option.
     pub const fn get(&self, opt: SockOpt) -> Option<OptVal> {
         Some(match opt {
             SockOpt::Debug => OptVal::Int(self.debug as i32),
             SockOpt::DontRoute => OptVal::Int(self.dont_route as i32),
             SockOpt::OobInline => OptVal::Int(self.oob_inline as i32),
+            SockOpt::NoCheck => OptVal::Int(self.no_check as i32),
             SockOpt::RcvLowat => OptVal::Int(self.rcvlowat),
             SockOpt::SndLowat => OptVal::Int(1),
             _ => return None,
@@ -645,6 +653,7 @@ pub enum SockOpt {
     RcvBuf,
     KeepAlive,
     OobInline,
+    NoCheck,
     Linger,
     ReusePort,
     PassCred,
@@ -699,6 +708,7 @@ impl SockOpt {
             (SOL_SOCKET, SO_RCVBUF) => Ok(Self::RcvBuf),
             (SOL_SOCKET, SO_KEEPALIVE) => Ok(Self::KeepAlive),
             (SOL_SOCKET, SO_OOBINLINE) => Ok(Self::OobInline),
+            (SOL_SOCKET, SO_NO_CHECK) => Ok(Self::NoCheck),
             (SOL_SOCKET, SO_LINGER) => Ok(Self::Linger),
             (SOL_SOCKET, SO_REUSEPORT) => Ok(Self::ReusePort),
             (SOL_SOCKET, SO_PASSCRED) => Ok(Self::PassCred),

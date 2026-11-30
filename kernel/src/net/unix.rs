@@ -21,7 +21,7 @@ use core::cmp::Ordering as CmpOrdering;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use lumen_net::{Charge, buffer_size};
+use lumen_net::{Charge, buffer_size, buffer_size_force};
 use lumen_sockabi::{
     AF_UNIX, EchoedSockOpts, Family, LingerState, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr,
     SockOpt, Timeout, Ucred as AbiUcred, UnixBytes, UnixName,
@@ -3487,7 +3487,11 @@ impl SockOps for UnixSocket {
     fn set_opt(&self, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
         match (opt, *val) {
             (SockOpt::SndBuf | SockOpt::SndBufForce, OptVal::Int(v)) => {
-                let size = buffer_size(v, false).0;
+                let force = opt == SockOpt::SndBufForce;
+                if force && !super::sock::capable_net_admin() {
+                    return Err(errno::EPERM);
+                }
+                let size = if force { buffer_size_force(v, false).0 } else { buffer_size(v, false).0 };
                 let wake = match &self.transport {
                     UnixTransport::Stream(st) => self.set_pair_sndbuf(st, size)?,
                     UnixTransport::Seqpacket(st) => self.set_pair_sndbuf(st, size)?,
@@ -3508,7 +3512,12 @@ impl SockOps for UnixSocket {
                 Ok(())
             }
             (SockOpt::RcvBuf | SockOpt::RcvBufForce, OptVal::Int(v)) => {
-                self.with_common_mut(|c, _| c.rcvbuf = buffer_size(v, true).0);
+                let force = opt == SockOpt::RcvBufForce;
+                if force && !super::sock::capable_net_admin() {
+                    return Err(errno::EPERM);
+                }
+                let size = if force { buffer_size_force(v, true).0 } else { buffer_size(v, true).0 };
+                self.with_common_mut(|c, _| c.rcvbuf = size);
                 Ok(())
             }
             (SockOpt::RcvTimeo, OptVal::Timeout(t)) => {

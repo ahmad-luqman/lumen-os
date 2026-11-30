@@ -38,42 +38,30 @@
 epoll_test:EpollTest.ReadyMutexCircularity # misc deviation #547
 epoll_test:EpollTest.WatchOpenRandomDevice # misc deviation #547
 eventfd_test:EventfdTest.BigWriteFails skip # test skips when uname release is below 6.9 (Lumen reports 6.6) #547
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/11 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/6 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/7 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/8 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/9 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/11 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/6 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/7 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/8 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/9 # generic SOL_SOCKET option #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/11 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/6 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/7 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/8 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/9 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/10 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/11 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/6 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
@@ -122,78 +110,54 @@ socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPas
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/11 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/6 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/7 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/8 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/9 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/11 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/6 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/7 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/8 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/9 # generic SOL_SOCKET option #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/11 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/6 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/7 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/8 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/9 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/11 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/6 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/7 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/8 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/9 # generic SOL_SOCKET option #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/11 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/6 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/7 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/8 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/9 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/10 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/11 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/6 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/11 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/6 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/7 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/8 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/9 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/10 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/11 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/6 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
@@ -674,54 +638,30 @@ socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoS
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/7 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/8 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/9 # TCP-level option #542
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/0 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/1 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/2 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/3 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/4 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/5 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/0 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/1 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/2 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/3 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/4 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/5 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/3 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/4 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/5 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # generic SOL_SOCKET option #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/3 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/4 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/5 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/0 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/1 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/2 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
+socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/0 # datagram IP option #544
 socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/1 # datagram IP option #544
 socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/2 # datagram IP option #544

@@ -443,7 +443,21 @@ fn socket_buffer_sizes_backlogs_and_errno_values() {
     assert_eq!(buffer_size(0, true), (2304, 1152));
     assert_eq!(buffer_size(0, false), (4608, 2304));
     assert_eq!(buffer_size(8192, true), (16384, 8192));
+    assert_eq!(buffer_size(-1, true), (425984, 212992));
     assert_eq!(buffer_size(i32::MAX, false), (425984, 212992));
+
+    // SO_*BUFFORCE: negative clamps to 0 (floor 2304/4608); positive passes
+    // MAX_SOCK_BUF up to (i32::MAX / 2) * 2 while keeping allocation capped.
+    assert_eq!(buffer_size_force(-1, true), (2304, 1152));
+    assert_eq!(buffer_size_force(i32::MIN, false), (4608, 2304));
+    assert_eq!(buffer_size_force(0, true), (2304, 1152));
+    assert_eq!(buffer_size_force(0, false), (4608, 2304));
+    assert_eq!(buffer_size_force(4096, true), (8192, 4096));
+    assert_eq!(buffer_size_force(425_985, true), (851_970, MAX_SOCK_BUF));
+    assert_eq!(buffer_size_force(425_985, false), (851_970, MAX_SOCK_BUF));
+    assert_eq!(buffer_size_force(i32::MAX / 2, true), ((i32::MAX - 1) as usize, MAX_SOCK_BUF));
+    assert_eq!(buffer_size_force(i32::MAX, true), ((i32::MAX - 1) as usize, MAX_SOCK_BUF));
+    assert_eq!(buffer_size_force(i32::MAX, false), ((i32::MAX - 1) as usize, MAX_SOCK_BUF));
     for (e, n) in [
         (NetError::WouldBlock, 11),
         (NetError::InProgress, 115),

@@ -44,6 +44,7 @@ pub const SO_SNDBUF: i32 = 7;
 pub const SO_RCVBUF: i32 = 8;
 pub const SO_KEEPALIVE: i32 = 9;
 pub const SO_OOBINLINE: i32 = 10;
+pub const SO_NO_CHECK: i32 = 11;
 pub const SO_LINGER: i32 = 13;
 pub const SO_REUSEPORT: i32 = 15;
 pub const SO_PASSCRED: i32 = 16;
@@ -377,6 +378,7 @@ const _: () = {
     assert!(SO_RCVBUF as u32 == net::SO_RCVBUF);
     assert!(SO_KEEPALIVE as u32 == net::SO_KEEPALIVE);
     assert!(SO_OOBINLINE as u32 == net::SO_OOBINLINE);
+    assert!(SO_NO_CHECK as u32 == net::SO_NO_CHECK);
     assert!(SO_LINGER as u32 == net::SO_LINGER);
     assert!(SO_REUSEPORT as u32 == net::SO_REUSEPORT);
     assert!(SO_PASSCRED as u32 == net::SO_PASSCRED);
