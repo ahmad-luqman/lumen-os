@@ -5770,7 +5770,7 @@ section 7's stack and is a dependency of B2 and B3. The developer image
 | B5 | `epoll` | B0, B1, #461 | `kernel/src/linux/epoll.rs` (`Epoll`, the release hook, deferred notify), `syscall/epoll.rs`, lumen-vfs's `PollWaker`/`PollDefer` change (section 10) and every waker's update; `cargo:lumen-epoll`, `cargo:lumen-vfs`, `ktest:lumen_kernel::linux::epoll::interest_outlives_a_closed_dup_and_goes_with_the_last`, `ktest:lumen_kernel::linux::epoll::nested_notify_is_deferred_past_the_source_lock`, `ktest:lumen_kernel::linux::epoll::epoll_ctl_errors_in_linux_order`, `ktest:lumen_kernel::linux::epoll::copy_out_fault_unreports_the_rest`, `scenario:test_linux_io::test_epoll_edge_and_level_triggered` | 9, 10 |
 | B6 | `eventfd` and `timerfd` | B0, #468 | `kernel/src/linux/evfd.rs`, `syscall/evfd.rs`, `linux::timer`'s timerfd target; `cargo:lumen-eventfd`, `ktest:lumen_kernel::linux::evfd::timerfd_expiries_count_on_the_timers_worker`, `scenario:test_linux_io::test_eventfd_and_timerfd` | 8, 10 |
 | C1 | `AF_UNIX` stream, datagram and seqpacket | B1, #464, #466 | `kernel/src/net/unix.rs` (bound-socket and abstract tables, autobind, `SO_PEERCRED`), `S_IFSOCK` in `vfs/tmpfs.rs`'s and `vfs/ext4.rs`'s `mknod`, `mknodat`'s socket type, a socket node's open `-ENXIO`; `cargo:lumen-unix`, `ktest:lumen_kernel::net::unix::path_bind_makes_a_socket_inode_on_tmpfs_and_ext4`, `ktest:lumen_kernel::net::unix::unlink_while_bound_keeps_the_socket_and_frees_the_name`, `ktest:lumen_kernel::vfs::ext4::ext4_socket_mknod_writes_a_special_inode`, `scenario:test_net::test_af_unix_and_scm_rights` (its checks tagged C1), `scenario:test_net::test_af_unix_without_network_stack`, `ktest:lumen_kernel::net::unix::writer_refunds_wake_before_pollout_watermark`, `ktest:lumen_kernel::net::unix::datagram_poll_relays_peer_queue_space_and_shutdown`, `ktest:lumen_kernel::net::unix::accept_releases_listener_before_wait_and_notify`, `ktest:lumen_kernel::net::unix::blocking_accept_wakes_on_connect`, `ktest:lumen_kernel::net::unix::unlinked_ext4_socket_does_not_capture_reused_inode`, `ktest:lumen_kernel::net::unix::blocked_readers_observe_send_shutdown_and_close`, `ktest:lumen_kernel::net::unix::seqpacket_blocked_connect_wakes_on_accept`, `ktest:lumen_kernel::net::unix::release_frees_abstract_name_while_socket_is_referenced`, `ktest:lumen_kernel::net::unix::datagram_budget_wait_observes_shutdown_and_peer_change`, `ktest:lumen_kernel::net::unix::unix_credentials_abstract_types_and_error_ordering`, `ktest:lumen_kernel::net::unix::af_unix_charges_the_shared_network_budget`, `ktest:lumen_kernel::net::unix::stream_initial_charges_and_sndbuf_errors_preserve_state`, `ktest:lumen_kernel::net::unix::dispose_runs_after_queue_unlock`, `ktest:lumen_kernel::net::unix::dgram_explicit_dead_peer_disconnects_and_error_order`, `ktest:lumen_kernel::net::unix::state_changes_wake_blocked_unix_waiters`, `ktest:lumen_kernel::net::unix::dgram_reset_on_send_and_live_peer_names`, `ktest:lumen_kernel::net::unix::dgram_send_waits_for_budget_before_resolving_peer`, `ktest:lumen_kernel::net::unix::sndbuf_set_while_connecting_applies_to_the_pair`, `ktest:lumen_kernel::net::unix::wait_loop_rechecks_peer_bind_and_seqpacket_reset`, `ktest:lumen_kernel::net::unix::connected_receives_report_the_sender_address` | 9, 10 |
-| C2 | `SCM_RIGHTS`, `SCM_CREDENTIALS` and the collector | C1 | `kernel/src/net/unix_gc.rs` (the in-flight registry, the cap, `unix_gc`); `ktest:lumen_kernel::net::unix_gc::collects_an_unreachable_in_flight_cycle`, `ktest:lumen_kernel::net::unix_gc::in_flight_cap_gives_etoomanyrefs`, `ktest:lumen_kernel::net::unix_gc::closing_a_long_in_flight_chain_doesnt_recurse`, `scenario:test_net::test_af_unix_and_scm_rights` (its checks tagged C2) | 9, 10 |
+| C2 | `SCM_RIGHTS`, `SCM_CREDENTIALS` and the collector | C1 | `kernel/src/net/unix_gc.rs` (the in-flight registry, the cap, `unix_gc`); `ktest:lumen_kernel::net::unix_gc::collects_an_unreachable_in_flight_cycle`, `ktest:lumen_kernel::net::unix_gc::in_flight_cap_gives_etoomanyrefs`, `ktest:lumen_kernel::net::unix_gc::closing_a_long_in_flight_chain_doesnt_recurse`, `scenario:test_net::test_af_unix_and_scm_rights` (its checks tagged C2), `ktest:lumen_kernel::net::unix_gc::gc_gate_drains_readers_and_blocks_new_admission`, `ktest:lumen_kernel::net::unix_gc::sustained_scm_rights_cannot_starve_collection`, `ktest:lumen_kernel::net::unix_gc::exclusive_walk_resnapshots_after_peek_rescue`, `ktest:lumen_kernel::net::unix_gc::restart_cap_forces_exclusive_walk_and_non_unix_doesnt_bump_seq`, `ktest:lumen_kernel::net::unix_gc::outer_rerun_budget_prevents_close_hang` (#514) | 9, 10 |
 | C3 | UDP over IPv4 and IPv6 | B3, B4, #464 | `kernel/src/net/udp.rs`; `scenario:test_net::test_udp_datagrams_over_loopback`, `test_dhcp_dns_and_loopback`'s DNS check | 7, 8 |
 | C4 | TCP over IPv4 and IPv6 | B3, B4, #464 | `kernel/src/net/tcp.rs` (connect, listen and its pool, accept, shutdown, errors, `SIGPIPE`); `scenario:test_net::test_ipv4_and_ipv6_tcp_echo`, `test_dhcp_dns_and_loopback`'s TCP checks | 7, 8 |
 | C5 | options, names and message calls | C1, C3, C4 | `tests/conformance/libc-test-xfail.txt` loses #434's two entries (libc-test's `socket.c` needs C3's UDP and C5's `getsockname` and `SO_RCVTIMEO`; the PR says `Fixes #434`); the option table in `net/inet.rs` and `net/unix.rs`, `getsockname`/`getpeername`, `sendmsg`/`recvmsg` control paths, `SO_RCVTIMEO`/`SO_SNDTIMEO`; `scenario:test_net::test_bsd_socket_options_and_nonblocking` | 7, 8 |
@@ -5971,10 +5971,14 @@ The rules every implementor keeps:
   the `-ETOOMANYREFS` cap and runs the collector (section 10) before it takes
   any socket lock (Lumen's order: `-ETOOMANYREFS` is checked before peer and
   socket-state checks, whereas Linux v6.12 checks `too_many_unix_fds` later in
-  `unix_scm_to_skb` / `unix_attach_fds` after resolving the peer; additionally,
-  `collect_sync` completes a walk even under sustained concurrent `AF_UNIX`
-  `SCM_RIGHTS` traffic, excluding queue operations for a final walk when
-  `MAX_GC_RESTARTS` is exhausted; section 9's gate, #514). On receive, an `-EMFILE`
+  `unix_scm_to_skb` / `unix_attach_fds` after resolving the peer).
+  Before returning `-ETOOMANYREFS`, `collect_sync` completes a collection
+  and rechecks the count: sustained `AF_UNIX` `SCM_RIGHTS` traffic cannot
+  prevent a completed walk, because exhausting `MAX_GC_RESTARTS` forces a
+  fresh exclusive walk (section 9's gate, #514). Concurrent requests may
+  still leave a deferred rerun after the separate outer budget is exhausted;
+  the error does not promise that concurrent traffic has stopped or that
+  no new garbage can exist. On receive, an `-EMFILE`
   installs the descriptors that fit, sets `MSG_CTRUNC` and drops the rest, as
   Linux's `scm_detach_fds`.
 - **`SCM_CREDENTIALS`:** any values pass, as Linux's `scm_check_creds`
@@ -10267,6 +10271,11 @@ order: a lock may be taken while holding only locks above it.
        sequence validation and purge, using gc_lock for its queue accesses.
        It releases both gate and UNIX_GC before dropping purged rights.
        Never acquire admission while holding any SpinLock or Lock 0.
+       Blocking entry asserts irq::depth() == 0; entry and try-entry assert
+       zero per-thread admission depth (no nesting). Freeze and collection
+       entry also assert zero admission depth. gc_lock and freeze require a
+       GcHeld token borrowed from the held UNIX_GC guard. Gate waits are
+       uninterruptible, bounded by one exclusive walk once readers drain.
  0. Locks held across a whole call, user copies included (SleepMutex), one
     at a time: OpenFile::pos (a B8 addition beside offset; a read, write,
     readv, writev, lseek or getdents64 of a regular file, a directory or a
@@ -10484,7 +10493,8 @@ and `ktest:lumen_kernel::linux::syscall::lock::setlkw_records_each_waiting_threa
   from M9 runs the epoll release hook (level 00a/00b), a socket's release,
   and a full `unix_gc` collection (`UNIX_GC` level 00c, Lock 0s, and
   `Thread::deferred_release`). Never do these while holding any 00a/00b/00c
-  lock, Lock 0, or spinlock (locks 00–10 included). Outside the numbered table,
+  lock, level 00d shared admission, Lock 0, or spinlock (locks 00–10 included).
+  Outside the numbered table,
   `Files::close_access` is a per-table reader/writer gate above level 00
   (`Files::close` calls `release_fd` under `close_access.read()` and
   `Files::leave` under `close_access.write()`; `UNIX_GC` never acquires
@@ -10495,7 +10505,8 @@ and `ktest:lumen_kernel::linux::syscall::lock::setlkw_records_each_waiting_threa
   the same list after `UNIX_GC` is released.
 - Never hold locks 2–9, 9a or 9b across `copy_from_user` / `copy_to_user`
   (which may trigger `#PF` and acquire Lock 1). Locks 00 and 0 are the
-  `SleepMutex`es that may be held across them: a fault under one takes
+  sleeping locks (including the gate's shared admission) that may be held
+  across them: a fault under one takes
   Lock 1, which comes after both, and nothing holding a lock numbered 1 to
   10 ever takes Lock 0 or 00.
 - A `PollWaker` never takes another `PollHead`'s subscriber lock. An
@@ -11130,20 +11141,25 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     positive count is reachable from outside, as is everything its queue
     holds, transitively; the rest are garbage.
   - **The purge:** before purging it re-reads `gc_seq`; if it moved, the
-    walk runs again up to a small per-caller retry budget (`MAX_GC_RESTARTS`,
-    shared across inner `gc_seq` restarts and outer reruns). On exhaustion,
+    walk runs again up to a small per-pass retry budget (`MAX_GC_RESTARTS`).
+    Each outer pass gets a fresh inner budget. On inner exhaustion,
     it closes section 9's `UNIX_GC_GATE` to new queue operations, waits for
     existing shared admissions to drain, and takes a fresh snapshot for one
     exclusive walk through purge (#514). Senders, receivers, peekers, close,
     and listener queue operations all enter through `GcQueue`; the collector
     uses `gc_lock` without shared admission. New readers cannot delay the
     writer, and none of the admitted operations waits for readiness or drops
-    descriptors under admission. This gives the scan exclusion described for
-    Linux v6.12's `unix_gc_lock` without holding a spinlock across Lumen's
-    sleeping queue locks or allocations. Outer reruns remain bounded and can
-    leave sticky `GC_PENDING` after a completed walk. Each garbage socket's
-    queue is emptied under its queue lock (`StreamPair::purge_recv` or `DgramQueue::purge`, which change no
-    shutdown, close or reset state), recording peer write-space wakes
+    descriptors under admission. Linux v6.12 garbage.c serializes
+    unix_add_edges, unix_del_edges and __unix_gc on unix_gc_lock; peek is
+    not included in that exclusion. Lumen also excludes peek, only on its
+    final walk, without holding a spinlock across sleeping queue locks or
+    allocations. A separate `MAX_GC_RERUNS` budget bounds outer reruns;
+    only its exhaustion warns about a deferred rerun and leaves sticky
+    `GC_PENDING`. At most `MAX_GC_RERUNS + 1` passes each attempt
+    `MAX_GC_RESTARTS + 1` optimistic walks and one exclusive walk.
+    Each garbage socket's queue is emptied under its queue lock
+    (`StreamPair::purge_recv` or `DgramQueue::purge`, which change no shutdown,
+    close or reset state), recording peer write-space wakes
     (`POLLOUT | POLLWRNORM`), and the rights they return go onto the thread's
     deferred-release list (above), which is dropped one entry at a time after
     `UNIX_GC` is released, followed by sender refunds and wakes.
@@ -11156,7 +11172,7 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     fallback if necessary (`collect_sync`; section 8). A request while another
     thread runs a collection
     sets `GC_RERUN`, and the running one goes round again within its
-    `MAX_GC_RESTARTS` retry budget before it returns (or converts it into
+    independent `MAX_GC_RERUNS` budget before it returns (or converts it into
     sticky `GC_PENDING` and logs once when the budget is exhausted). While
     `GC_PENDING` is set, the next `request_or_collect`,
     descriptor/in-flight drop, `dec_io_ref` check, or `check_inflight_cap` runs
@@ -11238,6 +11254,11 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
   (with `RLIMIT_NOFILE` lowered to 8 and one descriptor a message: the
   ninth send succeeds, the positive control, and the tenth is
   `-ETOOMANYREFS`),
+  `ktest:lumen_kernel::net::unix_gc::gc_gate_drains_readers_and_blocks_new_admission`,
+  `ktest:lumen_kernel::net::unix_gc::sustained_scm_rights_cannot_starve_collection`,
+  `ktest:lumen_kernel::net::unix_gc::exclusive_walk_resnapshots_after_peek_rescue`,
+  `ktest:lumen_kernel::net::unix_gc::restart_cap_forces_exclusive_walk_and_non_unix_doesnt_bump_seq`,
+  `ktest:lumen_kernel::net::unix_gc::outer_rerun_budget_prevents_close_hang`,
   `ktest:lumen_kernel::net::unix_gc::closing_a_long_in_flight_chain_doesnt_recurse`
   (1000 sockets, each in flight in the next; closing the head on a
   64 KiB kernel stack releases them all and the heap's in-use bytes return

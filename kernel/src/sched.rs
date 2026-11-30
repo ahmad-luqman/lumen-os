@@ -402,6 +402,8 @@ pub struct Thread {
     /// Deferred `SCM_RIGHTS` descriptor drops for non-recursive `AF_UNIX`
     /// socket release (M9 C2, #479; ARCHITECTURE section 10).
     deferred_release: crate::sync::SleepMutex<crate::net::unix_gc::DeferredRelease>,
+    /// Shared AF_UNIX queue admission depth, owned by this thread (#514).
+    pub(crate) unix_queue_depth: AtomicUsize,
 }
 
 /// Placement and priority installed before a thread is published.
@@ -519,6 +521,7 @@ impl Thread {
             fatal_pending: AtomicBool::new(false),
             wait_kind: AtomicU8::new(WaitKind::Uninterruptible as u8),
             deferred_release: crate::sync::SleepMutex::new(crate::net::unix_gc::DeferredRelease::new()),
+            unix_queue_depth: AtomicUsize::new(0),
         }
     }
 

@@ -852,16 +852,19 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   zero spinlock allocations, opaque `GcSlot`, `total_inflight`/`unix_inflight`
   counters, and `gc_seq` bumped only when an `AF_UNIX` socket enters, leaves,
   or is peek-cloned via `peek_clone`; `check_inflight_cap` enforcing soft
-  `RLIMIT_NOFILE` -> `-ETOOMANYREFS` after one synchronous GC pass;
+  `RLIMIT_NOFILE` -> `-ETOOMANYREFS` after a synchronous collection
+  (exclusive final walk on exhaustion);
   `DeferredRelease` on `sched::Thread` unwinding deep chains iteratively
   outside locks; level-00c `UNIX_GC` mark-and-sweep cycle collector with
   `KernelFile::end_refs() == inflight_count` candidates, one Lock 0 at a time,
-  `gc_seq` recheck against CVE-2021-0920, bounded per-caller `MAX_GC_RESTARTS`
-  retry budget covering both inner `gc_seq` restarts and outer reruns;
+  `gc_seq` recheck against CVE-2021-0920, bounded `MAX_GC_RESTARTS` inner
+  retry budget per pass and an independent `MAX_GC_RERUNS` outer budget;
   #514's writer-preferring `UNIX_GC_GATE` / `GcQueue` admits ordinary queue
   operations shared before Lock 0, closes admission and drains readers for
   one exclusive final walk on retry exhaustion, and releases before rights
-  disposal; outer reruns retain warning and sticky `GC_PENDING` preserving
+  disposal; per-thread `unix_queue_depth` asserts no nested admission or GC
+  under admission, and `GcHeld` ties collector queue access to `UNIX_GC`;
+  only exhausted outer reruns warn and leave sticky `GC_PENDING` preserving
   concurrent `GC_RERUN`; `sustained_scm_rights_cannot_starve_collection`
   forces sender-thread traffic each optimistic walk and checks final-walk
   exclusion, pipe EOF and baseline in-flight counts;
@@ -875,8 +878,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   splitting/autobind and listener inheritance across `accept`, listener
   pending cycles + `gc_seq` restart/rescue, `purge_wakes_a_blocked_writer`
   across stream/seqpacket/dgram/listener,
-  `restart_cap_prevents_livelock_and_non_unix_doesnt_bump_seq` incl.
-  `GC_PENDING` preservation, `snapshot_grows_vec_past_small_capacity`, and
+  `restart_cap_forces_exclusive_walk_and_non_unix_doesnt_bump_seq` incl.
+  independent outer-budget completion, `exclusive_walk_resnapshots_after_peek_rescue`
+  (real last-optimistic-walk rescue survives the exclusive snapshot),
+  `snapshot_grows_vec_past_small_capacity`, and
   `outer_rerun_budget_prevents_close_hang`).
 - `crates/lumen-demo`: fixed-point Mandelbrot, dealing image rows to CPUs
   in bands, and Game of Life with its patterns (host-tested; the `life`
