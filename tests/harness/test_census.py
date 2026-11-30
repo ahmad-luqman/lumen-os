@@ -2,11 +2,20 @@
 summary, and collecting first attempts, with the GitHub API faked."""
 
 import subprocess
+import warnings
 from datetime import UTC, datetime
 
 import pytest
-from lumen_harness import census
-from lumen_harness.census import LOG_UNAVAILABLE, Run, failures_in_log, summary
+from lumen_harness import census, rng
+from lumen_harness.census import (
+    LOG_UNAVAILABLE,
+    RNG_LOG_UNAVAILABLE,
+    SCENARIO_JOB,
+    Run,
+    failures_in_log,
+    rng_retries_in_log,
+    summary,
+)
 
 LOG = """\
 2026-11-18T04:00:00.0Z ##[group]Run make test-host
@@ -100,11 +109,12 @@ def test_the_summary_counts_red_first_attempts_flakes_and_their_tests():
     text = summary(runs)
     # Days in order, whatever order the runs came in; shares round down.
     assert text.index("2026-11-17") < text.index("2026-11-18")
-    assert "| 2026-11-17 | 3 | 1 (33%) | 0 |" in text
-    assert "| 2026-11-18 | 3 | 2 (66%) | 1 |" in text
-    assert "| **all** | 6 | 3 (50%) | 1 |" in text
+    assert "| 2026-11-17 | 3 | 1 (33%) | 0 | 0 |" in text
+    assert "| 2026-11-18 | 3 | 2 (66%) | 1 | 0 |" in text
+    assert "| **all** | 6 | 3 (50%) | 1 | 0 |" in text
     assert text.index("`k::heap` | 2 |") < text.index("`tests/x.py::y` | 1 |")
-    assert "(red, no test named in its logs" in text and text.rstrip().endswith("| 1 |")
+    assert "| (red, no test named in its logs) | 1 |" in text
+    assert RNG_LOG_UNAVAILABLE not in text
 
 
 def test_the_unnamed_row_is_left_out_when_every_red_run_names_a_test():
@@ -112,7 +122,7 @@ def test_the_unnamed_row_is_left_out_when_every_red_run_names_a_test():
 
 
 def test_no_runs_is_no_division_by_zero():
-    assert "| **all** | 0 | 0 (0%) | 0 |" in summary([])
+    assert "| **all** | 0 | 0 (0%) | 0 | 0 |" in summary([])
 
 
 REPO = "o/r"
@@ -192,7 +202,7 @@ def test_a_rerun_counts_by_its_first_attempt(github):
         Run("2026-11-17", False),
     ]
     assert f"repos/{REPO}/actions/runs/2/attempts/1/jobs" in f.calls
-    assert not any("runs/1/attempts" in c for c in f.calls), "a first attempt fetched again"
+    assert f"repos/{REPO}/actions/runs/1/attempts/1" not in f.calls, "a first attempt fetched again"
 
 
 def test_only_red_conclusions_count_and_the_rest_are_left_out(github):
@@ -374,3 +384,218 @@ def test_the_census_command_names_the_repository_and_its_days(monkeypatch, capsy
     assert asked == [("found/repo", 3), ("o/r", 30)]
     out = capsys.readouterr().out
     assert "last 3 days (found/repo)" in out and "last 30 days (o/r)" in out
+
+
+RNG_LOG = """\
+2026-11-30T04:00:00.0Z ##[group]Run make test-host
+2026-11-30T04:00:01.0Z   /work/tests/harness/test_rng.py:10: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_fake.py::host_only attempt 1: host self-test
+2026-11-30T04:01:00.0Z ##[group]Run make test-scenarios
+2026-11-30T04:05:00.0Z ----------------------------- Captured stderr call -----------------------------
+2026-11-30T04:05:00.1Z RNG-PROBE-RETRY tests/scenarios/test_fs.py::test_failed_after_retry attempt 1: virtio-rng on 00:05.0 missed its 1000 ms probe deadline
+2026-11-30T04:06:00.0Z =============================== warnings summary ===============================
+2026-11-30T04:06:00.1Z tests/scenarios/test_net.py::test_dhcp_dns_and_loopback
+2026-11-30T04:06:00.2Z   /work/tests/scenarios/test_net.py:95: \x1b[33mUserWarning\x1b[0m: RNG-PROBE-RETRY tests/scenarios/test_net.py::test_dhcp_dns_and_loopback attempt 1: waited 1002 ms
+2026-11-30T04:06:00.3Z tests/scenarios/test_acpi.py::test_cpu_count_matches_qemu[1-1 CPU]
+2026-11-30T04:06:00.4Z   /work/tests/scenarios/test_acpi.py:42: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_acpi.py::test_cpu_count_matches_qemu[1-1 CPU] attempt 1: waited 1005 ms
+2026-11-30T04:06:00.5Z tests/scenarios/test_net.py::test_dhcp_dns_and_loopback
+2026-11-30T04:06:00.6Z   /work/tests/scenarios/test_net.py:95: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_net.py::test_dhcp_dns_and_loopback attempt 2: waited 1009 ms
+2026-11-30T04:06:00.7Z tests/scenarios/test_net.py::test_dhcp_dns_and_loopback
+2026-11-30T04:06:00.8Z   /work/tests/scenarios/test_net.py:220: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_net.py::test_dhcp_dns_and_loopback attempt 1: waited 1003 ms
+2026-11-30T04:06:00.9Z tests/scenarios/test_fs.py::test_failed_after_retry
+2026-11-30T04:06:01.0Z   /work/tests/scenarios/test_fs.py:96: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_fs.py::test_failed_after_retry attempt 1: waited 1001 ms
+2026-11-30T04:07:00.0Z ##[group]Run rc=0
+2026-11-30T04:07:00.1Z LUMEN_ACCEL=tcg LUMEN_ARTIFACTS_DIR=build/test-artifacts-tcg \\
+2026-11-30T04:07:30.0Z   /work/tests/scenarios/test_time.py:12: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_time.py::tcg_only attempt 1: waited 1004 ms
+"""
+
+
+def test_rng_retries_in_log_counts_retried_boots_and_skips_non_scenario_steps():
+    # Single boot with attempt 1 + attempt 2 counts once (even interleaved with
+    # another test); a later attempt 1 starts a second retried boot; a failing
+    # test appearing in both Captured stderr and warnings summary counts once;
+    # host-test and TCG re-run steps are left out.
+    got = rng_retries_in_log(RNG_LOG)
+    assert list(got.items()) == [
+        ("tests/scenarios/test_net.py::test_dhcp_dns_and_loopback", 2),
+        ("tests/scenarios/test_acpi.py::test_cpu_count_matches_qemu[1-1 CPU]", 1),
+        ("tests/scenarios/test_fs.py::test_failed_after_retry", 1),
+    ]
+
+
+def test_rng_retries_in_log_falls_back_to_stderr_when_cut_short():
+    cut = (
+        "2026-11-30T04:01:00.0Z ##[group]Run make test-scenarios\n"
+        "2026-11-30T04:02:00.0Z RNG-PROBE-RETRY tests/scenarios/test_net.py::test_a attempt 1: stall\n"
+        "2026-11-30T04:02:05.0Z RNG-PROBE-RETRY tests/scenarios/test_net.py::test_a attempt 2: stall\n"
+        "2026-11-30T04:02:10.0Z RNG-PROBE-RETRY tests/scenarios/test_net.py::test_a attempt 1: second boot\n"
+        "##[error]The job has exceeded the maximum execution time\n"
+    )
+    assert rng_retries_in_log(cut) == {"tests/scenarios/test_net.py::test_a": 2}
+    # A bare snippet with no step headers is scanned whole; a TCG snippet is skipped.
+    bare = "RNG-PROBE-RETRY tests/scenarios/test_dev.py::test_x attempt 1: stall\n"
+    assert rng_retries_in_log(bare) == {"tests/scenarios/test_dev.py::test_x": 1}
+    assert rng_retries_in_log(f"LUMEN_ACCEL=tcg\n{bare}") == {}
+    assert rng_retries_in_log("1 passed in 1.0s\n") == {}
+
+
+def test_rng_retries_in_log_matches_rng_record_retry_output(tmp_path, capsys):
+    class FakeNode:
+        nodeid = "tests/scenarios/test_conformance.py::test_gvisor_socket_suite"
+
+        def __init__(self):
+            self.user_properties: list[tuple[str, str]] = []
+
+    class FakeMachine:
+        artifacts = None
+
+    node = FakeNode()
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        rng._record_retry(
+            boot_index=1,
+            attempt=1,
+            reason="virtio-rng on 00:05.0 missed its 1000 ms probe deadline",
+            machine=FakeMachine(),  # type: ignore[arg-type]
+            node=node,
+            retry_root=tmp_path,
+        )
+    stderr_out = capsys.readouterr().err
+    assert len(caught) == 1
+    warning_line = (
+        f"  /work/tests/scenarios/test_conformance.py:187: UserWarning: {caught[0].message}\n"
+    )
+    assert rng_retries_in_log(warning_line) == {node.nodeid: 1}
+    assert rng_retries_in_log(stderr_out) == {node.nodeid: 1}
+
+
+def test_the_scenario_markers_match_ci_yml():
+    import pathlib
+
+    ci = pathlib.Path(__file__).parents[2].joinpath(".github/workflows/ci.yml").read_text()
+    assert f"    name: {SCENARIO_JOB}\n" in ci
+    assert ci.count(census.SCENARIO_STEP) == 1, "the scenario marker must name one step"
+    step = ci[ci.rindex("- name:", 0, ci.index(census.SCENARIO_STEP)) :]
+    step = step[: step.find("\n      - ", 1) if "\n      - " in step[1:] else len(step)]
+    assert census.TCG_RERUN not in step
+    script = step[step.index("run:") :]
+    head = script[: script.index(census.SCENARIO_STEP)]
+    assert len(head) + 30 * (head.count("\n") + 2) < census.SCRIPT_ECHO, head
+
+
+def test_the_summary_counts_rng_retried_boots_per_day_and_per_test():
+    runs = [
+        Run("2026-11-29", False, rng_retries=(("tests/scenarios/test_a.py::t1", 1),)),
+        Run(
+            "2026-11-30",
+            False,
+            rng_retries=(
+                ("tests/scenarios/test_b.py::t2", 2),
+                ("tests/scenarios/test_a.py::t1", 1),
+            ),
+        ),
+        Run(
+            "2026-11-30",
+            True,
+            ("tests/scenarios/test_b.py::t2",),
+            rng_retries=(("tests/scenarios/test_b.py::t2", 1),),
+        ),
+        Run("2026-11-30", False, rng_log_unavailable=True),
+    ]
+    text = summary(runs)
+    assert "| 2026-11-29 | 1 | 0 (0%) | 0 | 1 |" in text
+    assert "| 2026-11-30 | 3 | 1 (33%) | 0 | 4 |" in text
+    assert "| **all** | 4 | 1 (25%) | 0 | 5 |" in text
+    # Sorted by retried boots desc, then runs desc, then test name asc.
+    row_b = "| `tests/scenarios/test_b.py::t2` | 3 | 2 |"
+    row_a = "| `tests/scenarios/test_a.py::t1` | 2 | 2 |"
+    assert row_b in text and row_a in text
+    assert text.index(row_b) < text.index(row_a)
+    assert f"| {RNG_LOG_UNAVAILABLE} | - | 1 |" in text
+
+
+def test_collect_reads_rng_retries_from_passing_and_failing_scenario_jobs(github):
+    f = github(
+        pages=[
+            [
+                _run(1, "success", day="2026-11-29"),
+                _run(2, "failure", day="2026-11-29"),
+                _run(3, "failure", day="2026-11-30"),
+                _run(4, "success", day="2026-11-30"),
+                _run(5, "success", day="2026-11-30"),
+                _run(6, "failure", attempt=2, day="2026-11-30"),
+            ]
+        ],
+        attempts={6: _run(6, "success", day="2026-11-30")},
+        jobs={
+            # Passing run: only the scenario job's log is read (not host or feature gate).
+            1: [
+                {"id": 10, "name": "host", "conclusion": "success"},
+                {"id": 11, "name": SCENARIO_JOB, "conclusion": "success"},
+                {"id": 12, "name": "feature gate", "conclusion": "success"},
+            ],
+            # Host failed, scenario job passed: scenario job is read for retries only.
+            2: [
+                {"id": 20, "name": "host", "conclusion": "failure"},
+                {"id": 21, "name": SCENARIO_JOB, "conclusion": "success"},
+            ],
+            # Scenario job itself failed: its log is fetched once for both failures and retries.
+            3: [
+                {"id": 30, "name": SCENARIO_JOB, "conclusion": "failure"},
+            ],
+            # Scenario job log unavailable on a passing run.
+            4: [
+                {"id": 40, "name": SCENARIO_JOB, "conclusion": "success"},
+            ],
+            # Skipped scenario job is not fetched.
+            5: [
+                {"id": 50, "name": SCENARIO_JOB, "conclusion": "skipped"},
+            ],
+            # Re-run whose attempt 1 passed with a retry.
+            6: [
+                {"id": 60, "name": SCENARIO_JOB, "conclusion": "success"},
+            ],
+        },
+        logs={
+            10: "RNG-PROBE-RETRY tests/scenarios/test_never.py::read attempt 1: ignored\n",
+            11: (
+                "##[group]Run make test-scenarios\n"
+                "  /w/test_net.py:95: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_net.py::t1 attempt 1: stall\n"
+            ),
+            20: "test crates::host_fail ... FAILED\n",
+            21: (
+                "##[group]Run make test-scenarios\n"
+                "FAILED tests/scenarios/test_never.py::from_passing_job - ignored\n"
+                "  /w/test_fs.py:96: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_fs.py::t2 attempt 1: stall\n"
+            ),
+            30: (
+                "##[group]Run make test-scenarios\n"
+                "FAILED tests/scenarios/test_net.py::t3 - boom\n"
+                "RNG-PROBE-RETRY tests/scenarios/test_net.py::t3 attempt 1: stall\n"
+                "  /w/test_net.py:95: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_net.py::t3 attempt 1: stall\n"
+            ),
+            40: None,
+            60: (
+                "##[group]Run make test-scenarios\n"
+                "  /w/test_alpine.py:99: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_alpine.py::t4 attempt 1: stall\n"
+            ),
+        },
+    )
+    assert census.collect(REPO, 7) == [
+        Run("2026-11-29", False, rng_retries=(("tests/scenarios/test_net.py::t1", 1),)),
+        Run(
+            "2026-11-29",
+            True,
+            ("cargo:crates::host_fail",),
+            rng_retries=(("tests/scenarios/test_fs.py::t2", 1),),
+        ),
+        Run(
+            "2026-11-30",
+            True,
+            ("tests/scenarios/test_net.py::t3",),
+            rng_retries=(("tests/scenarios/test_net.py::t3", 1),),
+        ),
+        Run("2026-11-30", False, rng_log_unavailable=True),
+        Run("2026-11-30", False),
+        Run("2026-11-30", False, rng_retries=(("tests/scenarios/test_alpine.py::t4", 1),)),
+    ]
+    assert f.logs_read == [11, 20, 21, 30, 40, 60]

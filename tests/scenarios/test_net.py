@@ -7,7 +7,13 @@ from lumen_harness.crash import BEGIN as CRASH_BEGIN
 from lumen_harness.gui import confirmed_keys, poll, type_confirmed
 from lumen_harness.klog import unexpected_warnings, without_stamp
 from lumen_harness.netfix import NetFixture
-from lumen_harness.qemu import EXIT_SUCCESS, SERVICE_ADDRESS, Devices, require_user_network
+from lumen_harness.qemu import (
+    EXIT_SUCCESS,
+    SERVICE_ADDRESS,
+    Devices,
+    require_user_network,
+    wait_restricted_dhcp_lease,
+)
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs, debugfs, debugfs_names, e2fsck_check
 from lumen_harness.screen import expect_screen, read_screen
@@ -99,9 +105,7 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
         m.expect(PROMPT, 60)
         # Under NetFixture's restrict=on, libslirp (src/bootp.c) omits DHCP options
         # 3 (router) and 6 (DNS) while still leasing 10.0.2.15/24 from server 10.0.2.2.
-        dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
-        if dhcp_line not in m.output:
-            m.expect(re.escape(dhcp_line), 60)
+        wait_restricted_dhcp_lease(m)
         state = run(m, "net")
         assert "net: lo 127.0.0.1/8 ::1/128\n" in state, state
         lease_line = "net: eth0 dhcp 10.0.2.15/24 router none dns none server 10.0.2.2\n"
@@ -222,9 +226,7 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
     )
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
-    dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
-    if dhcp_line not in m.output:
-        m.expect(re.escape(dhcp_line), 60)
+    wait_restricted_dhcp_lease(m)
     state = run(m, "net")
     lease_line = "net: eth0 dhcp 10.0.2.15/24 router none dns none server 10.0.2.2\n"
     assert lease_line in state, state
@@ -473,9 +475,7 @@ def _tcp_over_eth0_and_loopback(m, net):
     """The fixture's echo service by name over eth0 (1 MiB, then EOF after
     our FIN, which the service records), and 1 MiB echoed over 127.0.0.1
     and ::1 with the NIC present."""
-    dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
-    if dhcp_line not in m.output:
-        m.expect(re.escape(dhcp_line), 60)
+    wait_restricted_dhcp_lease(m)
     _m9_net(m, "tcp-echo echo.lumen.test 7", ("tcp_echo_remote",))
     records = net.services_log.read_text()
     assert TCP_ECHO_RECORD.search(records), records
@@ -597,9 +597,7 @@ def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
 
         # Wait for DHCP and screen shells to settle before round 1 so neither
         # performs a one-time heap allocation between round 1 and round 2.
-        dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
-        if dhcp_line not in m.output:
-            m.expect(re.escape(dhcp_line), 60)
+        wait_restricted_dhcp_lease(m)
         settle_screen_shells(m)
 
         # Fill the 100-slot serial history ring with fixed-size comments so
@@ -699,9 +697,7 @@ def test_udp_datagrams_over_loopback(boot, artifacts, tmp_path):
         )
         m.expect(SHELLS, 60)
         m.expect(PROMPT, 60)
-        dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
-        if dhcp_line not in m.output:
-            m.expect(re.escape(dhcp_line), 60)
+        wait_restricted_dhcp_lease(m)
         out = run(m, "linux /usr/local/bin/m9_net udp", timeout=120)
         for check in (
             "udp_boundaries_ipv4_and_ipv6",

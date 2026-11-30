@@ -1456,9 +1456,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `CANT_TELL_PPM` the most those may add up to), `clock_diags.py` (the
   clock cross-check ktests' diagnostics, `check_clock_diags`),
   `census.py` (the flake census: CI's red first attempts per day, how many
-  passed on a re-run, and the tests that failed them, from the failed jobs'
-  logs through `gh`; `make census`, and weekly in the `flake-census`
-  workflow's summary),
+  passed on a re-run, the tests that failed them, and retried virtio-rng
+  boots per day and per test from `SCENARIO_JOB`/`SCENARIO_STEP`'s
+  `RNG-PROBE-RETRY` lines (`rng_retries_in_log`, `RNG_LOG_UNAVAILABLE`,
+  #560), from job logs through `gh`; `make census`, and weekly in the
+  `flake-census` workflow's summary),
   `app_limits.py` (#278: `lumen_app_api::limits`' `MAX_APPS`,
   `KERNEL_RESERVE` and `APP_WORST` copied, checked against limits.rs by
   `test_app_limits`, and `slots`, the count `run` works out from the frames
@@ -1685,7 +1687,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,
   C1 `test_af_unix_and_scm_rights` #478, C3 `test_udp_datagrams_over_loopback`
   #480, C4 `test_ipv4_and_ipv6_tcp_echo` #481, C6 `test_ping_over_loopback`
-  #483, C8 `test_connection_and_epoll_stress` #485),
+  #483, C8 `test_connection_and_epoll_stress` #485; waits for restricted DHCP
+  through `wait_restricted_dhcp_lease`, #526),
   `test_linux_user.py` (M6/M7 ring-3
   entry, faults, ABI, busybox and `dlopen`), `test_linux_proc.py`
   (processes, `fork`/`exec`/shebangs, signals/`sigaltstack`, signal waits,
@@ -1706,7 +1709,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   leaked blocks), `test_conformance.py` (M8 D4 musl `libc-test` core against
   `tests/conformance/libc-test-xfail.txt`, #396; M9 D4 `@pytest.mark.heavy`
   `test_gvisor_socket_suite` against `gvisor-native.txt` and
-  `gvisor-xfail.txt`, #490), and `test_smp.py` (incl. MT stress, #390).
+  `gvisor-xfail.txt`, #490; boots through `boot_with_virtio_rng`, #560), and `test_smp.py` (incl. MT stress, #390).
   `tests/harness/`: harness self-tests (incl. `test_crash.py` (#492),
   `test_rng.py` (#496), `test_rootfs.py`,
   `test_rootfs_dev.py`, `test_libctest.py`,
