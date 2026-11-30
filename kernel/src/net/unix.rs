@@ -5625,13 +5625,18 @@ mod ktests {
                 kassert_eq!(read_outq(fd0)?, 0);
                 kassert_eq!(read_outq(fd1)?, 0);
 
-                // Send from fd1 -> fd0: fd1 reports > 0, fd0 remains 0.
+                // Send from fd1 -> fd0: fd1 reports exact stream wmem (or > 0 for dgram/seqpacket),
+                // fd0 remains 0.
                 kassert_eq!(
                     syscall(general::__NR_sendto, [fd1, tx_va, payload.len() as u64, 0, 0, 0]),
                     payload.len() as u64
                 );
                 let after_send = read_outq(fd1)?;
-                kassert!(after_send > 0);
+                if sock_type == net::SOCK_STREAM {
+                    kassert_eq!(after_send, (payload.len() + lumen_unix::SEGMENT_OVERHEAD) as i32);
+                } else {
+                    kassert!(after_send > 0);
+                }
                 kassert_eq!(read_outq(fd0)?, 0);
 
                 if sock_type == net::SOCK_STREAM {

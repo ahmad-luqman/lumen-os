@@ -452,8 +452,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `abi_constants_match_spec`, `m7_abi_constants_match_spec`,
   `m8_abi_constants_match_spec`, `m9_abi_constants_match_spec` and
   `netdev_ioctl_abi_constants_match_spec` ktests,
-  the latter four with their flags and struct layouts, incl. `ifreq` layout/ARP
-  constants, #371, #471, #541), `uname`'s payload, `pub use process::timer`, and the `linux` command (`linux /path`
+  the latter four with their flags and struct layouts, incl. `ifreq`/`ifconf`
+  layout constants, #371, #471, #541), `uname`'s payload, `pub use process::timer`, and the `linux` command (`linux /path`
   from the VFS, `run_exec`: load, run, count frames, the path as `exe`, the thread named after the path's last component, #276);
   `linux/init.rs` `linux::init`, called at boot after the VFS to start pid 1
   (`process::start_init`: a kernel-owned process with no threads, every
