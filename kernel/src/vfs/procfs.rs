@@ -1,8 +1,19 @@
-//! Read-only `/proc` virtual filesystem (`procfs`, `dev = 0:4`).
+//! Read-only `/proc` virtual filesystem (`procfs`, `dev = 0:4`), plus the
+//! shared initial network namespace inode on unmounted `nsfs` (`DevId::NSFS`,
+//! `dev = 0:10`).
 //!
 //! All regular virtual files report `st_size == 0` in `stat()` and generate
-//! fresh content dynamically on `read_at()`. Magic symlinks (`/proc/<pid>/fd/*`)
-//! implement `resolve_magic_link()` while keeping `readlink()` textual.
+//! fresh content dynamically on `read_at()`. `/proc/<pid>/{uid_map,gid_map}`
+//! report mode `0644` and permit write opens, `truncate`/`ftruncate`, `chown`,
+//! and `utimensat` (`chmod` returns `-EPERM`, matching Linux `proc_setattr`),
+//! while every write returns `-EPERM` regardless of offset, size, or task reap
+//! (Linux `proc_uid_map_write`/`proc_gid_map_write` check `!ns->parent` before
+//! `map_write`, and Lumen has only the initial user namespace). Magic symlinks
+//! (`/proc/<pid>/fd/*` and `/proc/<pid>/ns/net`) implement `resolve_magic_link()`
+//! while keeping `readlink()` textual; `/proc/<pid>/ns/net` resolves to one
+//! kernel-wide shared immutable `DevId::NSFS` inode (`0444`, `-EINVAL` on
+//! read/`pread64`, `-ESPIPE` on `lseek`, `-EPERM` on write/truncate open,
+//! `net:[4026531840]` in `/proc/<pid>/fd/*`, `NSFS_MAGIC` on `statfs`/`fstatfs`).
 //! Exe links expand their stored path in the caller's bounded symlink walk;
 //! they never start a nested resolver with a fresh depth counter.
 
@@ -16,7 +27,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use lumen_vfs::pseudo::fill_readdir;
 use lumen_vfs::{
     AdvisoryLocks, DevId, DirEntry, FileSystem, Ino, InodeType, Metadata, SetTime, Timespec, VfsError, VfsInode,
-    next_lock_id,
+    WritePolicy, next_lock_id,
 };
 
 use crate::arch;
@@ -31,7 +42,9 @@ use super::page_cache;
 // The node kinds, their inode numbers and numeric names are host-tested in
 // `lumen_vfs::procfs`; what needs the live processes stays here.
 use log::warn;
-use lumen_vfs::procfs::{INO_INIT_NET_NS, ProcFd, ProcKind, parse_canonical_u32};
+#[cfg(feature = "ktest")]
+use lumen_vfs::procfs::INO_INIT_NET_NS;
+use lumen_vfs::procfs::{INIT_NET_NS_NAME, ProcFd, ProcKind, parse_canonical_u32};
 
 /// Linux's initial user-namespace `uid_map` / `gid_map` contents (`%10u %10u %10u\n`,
 /// matching `kernel/user_namespace.c::uid_m_show`). Lumen has one user namespace.
@@ -52,28 +65,35 @@ fn dir_entry(kind: ProcKind, name: impl Into<Vec<u8>>) -> Listed {
     (kind.ino(), kind.inode_type(), name.into())
 }
 
-/// Whether the process (and, for an fd link, the fd) `kind` shows still
-/// exists. The fixed nodes always do.
+/// Whether the process (and, for an fd link, its fd) `kind` shows still
+/// exists. The fixed nodes and shared `InitNetNs` always do; `PidNsNet` stays
+/// visible for `lstat`/lookup/readdir while the pid exists (even as a zombie),
+/// while `readlink` and `resolve_magic_link` check `has_namespaces`.
 fn is_live(kind: ProcKind) -> bool {
-    match kind {
-        ProcKind::PidDir(p)
-        | ProcKind::PidExe(p)
-        | ProcKind::PidMaps(p)
-        | ProcKind::PidFdDir(p)
-        | ProcKind::PidMounts(p)
-        | ProcKind::PidUidMap(p)
-        | ProcKind::PidGidMap(p)
-        | ProcKind::PidNsDir(p)
-        | ProcKind::PidNsNet(p) => process::has_pid(p),
-        ProcKind::PidFdLink(p, fd) => process::process_fd_target(p, fd.get()).is_some(),
-        ProcKind::Root
-        | ProcKind::Cpuinfo
-        | ProcKind::Meminfo
-        | ProcKind::Mounts
-        | ProcKind::Version
-        | ProcKind::SelfLink
-        | ProcKind::InitNetNs => true,
+    kind.is_live(process::has_pid, |p, fd| process::process_fd_target(p, fd.get()).is_some())
+}
+
+/// Single kernel-wide initial network namespace inode on `DevId::NSFS` (`0:10`),
+/// shared across every `procfs` mount so every `/proc/<pid>/ns/net` resolves
+/// to the exact same `Arc` (matching Linux's `init_net.ns`).
+static INIT_NET_NS: SleepMutex<Option<Arc<ProcfsInode>>> = SleepMutex::new(None);
+
+fn init_net_ns() -> Arc<ProcfsInode> {
+    let mut slot = INIT_NET_NS.lock();
+    if let Some(existing) = slot.as_ref() {
+        return Arc::clone(existing);
     }
+    let created = Arc::new(ProcfsInode {
+        lock_id: next_lock_id(),
+        dev: DevId::NSFS,
+        kind: ProcKind::InitNetNs,
+        ctime: time::realtime_timespec(),
+        root_weak: Weak::new(),
+        open_count: AtomicU32::new(0),
+        locks: SleepMutex::new(AdvisoryLocks::new()),
+    });
+    *slot = Some(Arc::clone(&created));
+    created
 }
 
 /// Pseudo-filesystem mounted at `/proc` (`0:4`).
@@ -85,6 +105,8 @@ pub struct Procfs {
 impl Procfs {
     pub fn new(dev: DevId) -> Arc<Self> {
         let now = time::realtime_timespec();
+        // Initialize the kernel-wide `InitNetNs` singleton so its ctime is boot time.
+        let _ = init_net_ns();
         let root = Arc::new_cyclic(|w| ProcfsInode {
             lock_id: next_lock_id(),
             dev,
@@ -136,6 +158,7 @@ pub struct ProcfsInode {
 
 impl ProcfsInode {
     fn spawn(&self, kind: ProcKind) -> Arc<Self> {
+        debug_assert_ne!(kind, ProcKind::InitNetNs, "InitNetNs must come from init_net_ns()");
         Arc::new(Self {
             lock_id: next_lock_id(),
             dev: self.dev,
@@ -145,6 +168,13 @@ impl ProcfsInode {
             open_count: AtomicU32::new(0),
             locks: SleepMutex::new(AdvisoryLocks::new()),
         })
+    }
+
+    /// Error for mutating operations that are always refused on this inode:
+    /// `-EPERM` for immutable `nsfs` inodes (`S_IMMUTABLE`), `-EROFS` for
+    /// read-only `procfs` nodes.
+    fn readonly_err(&self) -> VfsError {
+        if self.kind.write_policy() == WritePolicy::Immutable { VfsError::Perm } else { VfsError::RoFs }
     }
 
     /// Whether `/proc/<pid>` exists: only for a registered Linux process
@@ -349,7 +379,7 @@ impl VfsInode for ProcfsInode {
         self.kind.cacheable()
     }
 
-    fn resolve_magic_link(&self) -> Option<Arc<dyn VfsInode>> {
+    fn resolve_magic_link(&self) -> Option<Result<Arc<dyn VfsInode>, VfsError>> {
         #[cfg(feature = "ktest")]
         ASKED_MAGIC.fetch_add(1, Ordering::Relaxed);
         match self.kind {
@@ -357,12 +387,31 @@ impl VfsInode for ProcfsInode {
             // that path into the caller's existing MAX_SYMLINK_DEPTH budget.
             // This also bounds cycles through another exe, fd, or ordinary link.
             ProcKind::PidExe(_) => None,
-            ProcKind::PidFdLink(pid, fd) => process::process_fd_target(pid, fd.get()).and_then(|(inode, _)| inode),
+            ProcKind::PidFdLink(pid, fd) => {
+                Some(process::process_fd_target(pid, fd.get()).and_then(|(inode, _)| inode).ok_or(VfsError::NoEnt))
+            }
             ProcKind::PidNsNet(pid) => {
-                Self::pid_exists(pid).then(|| self.spawn(ProcKind::InitNetNs) as Arc<dyn VfsInode>)
+                // Linux v6.12 `fs/proc/namespaces.c::proc_ns_get_link`:
+                // missing/reaped task -> `-EACCES`, zombie (`nsproxy == NULL`)
+                // -> `-ENOENT`. Never falls back to text `readlink()`.
+                if !Self::pid_exists(pid) {
+                    Some(Err(VfsError::Acces))
+                } else if !process::has_namespaces(pid) {
+                    Some(Err(VfsError::NoEnt))
+                } else {
+                    Some(Ok(init_net_ns() as Arc<dyn VfsInode>))
+                }
             }
             _ => None,
         }
+    }
+
+    fn write_policy(&self) -> WritePolicy {
+        self.kind.write_policy()
+    }
+
+    fn pseudo_path(&self) -> Option<&'static [u8]> {
+        matches!(self.kind, ProcKind::InitNetNs).then_some(INIT_NET_NS_NAME)
     }
 
     fn stat(&self) -> Result<Metadata, VfsError> {
@@ -394,6 +443,9 @@ impl VfsInode for ProcfsInode {
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
         #[cfg(feature = "ktest")]
         ASKED_LOOKUPS.fetch_add(1, Ordering::Relaxed);
+        if self.inode_type() != InodeType::Dir {
+            return Err(VfsError::NotDir);
+        }
         let root_arc = self.root_weak.upgrade().ok_or(VfsError::NoEnt)?;
         match self.kind {
             ProcKind::Root => match name {
@@ -432,6 +484,9 @@ impl VfsInode for ProcfsInode {
                 if !Self::pid_exists(pid) {
                     return Err(VfsError::NoEnt);
                 }
+                // Linux v6.12 `proc_ns_dir_lookup` checks only that the task
+                // exists, so `lookup`/`lstat` on a zombie's `ns/net` succeed;
+                // `readlink` and `resolve_magic_link` check `has_namespaces`.
                 match name {
                     b"." => Ok(self.spawn(ProcKind::PidNsDir(pid)) as Arc<dyn VfsInode>),
                     b".." => Ok(self.spawn(ProcKind::PidDir(pid)) as Arc<dyn VfsInode>),
@@ -472,7 +527,16 @@ impl VfsInode for ProcfsInode {
                 process::process_fd_target(pid, fd.get()).map(|(_, path)| path).ok_or(VfsError::NoEnt)
             }
             ProcKind::PidNsNet(pid) => {
-                Self::pid_exists(pid).then(|| format!("net:[{INO_INIT_NET_NS}]").into_bytes()).ok_or(VfsError::NoEnt)
+                // Linux v6.12 `fs/proc/namespaces.c::proc_ns_readlink`:
+                // missing/reaped task -> `-EACCES`, zombie (`nsproxy == NULL`)
+                // -> `-ENOENT`.
+                if !Self::pid_exists(pid) {
+                    Err(VfsError::Acces)
+                } else if !process::has_namespaces(pid) {
+                    Err(VfsError::NoEnt)
+                } else {
+                    Ok(INIT_NET_NS_NAME.to_vec())
+                }
             }
             _ => Err(VfsError::Inval),
         }
@@ -534,12 +598,11 @@ impl VfsInode for ProcfsInode {
                 if !Self::pid_exists(pid) {
                     return Err(VfsError::NoEnt);
                 }
-                let fixed = [
-                    dir_entry(ProcKind::PidNsDir(pid), "."),
-                    dir_entry(ProcKind::PidDir(pid), ".."),
-                    dir_entry(ProcKind::PidNsNet(pid), "net"),
-                ];
-                entries.extend((0u64..).zip(fixed));
+                // Linux v6.12 `proc_ns_dir_readdir` lists `net` as long as the
+                // task exists (including unreaped zombies).
+                entries.push((0, dir_entry(ProcKind::PidNsDir(pid), ".")));
+                entries.push((1, dir_entry(ProcKind::PidDir(pid), "..")));
+                entries.push((2, dir_entry(ProcKind::PidNsNet(pid), "net")));
             }
             ProcKind::PidFdDir(pid) => {
                 if !Self::pid_exists(pid) {
@@ -567,19 +630,57 @@ impl VfsInode for ProcfsInode {
     }
 
     fn truncate(&self, _size: u64) -> Result<(), VfsError> {
-        if self.inode_type() == InodeType::Dir { Err(VfsError::IsDir) } else { Err(VfsError::RoFs) }
+        match self.kind {
+            ProcKind::PidUidMap(pid) | ProcKind::PidGidMap(pid) => {
+                if !Self::pid_exists(pid) {
+                    return Err(VfsError::NoEnt);
+                }
+                // Linux `proc_setattr` accepts `ATTR_SIZE` on `uid_map`/`gid_map`
+                // as a no-op so `O_WRONLY | O_TRUNC` opens succeed.
+                Ok(())
+            }
+            _ if self.inode_type() == InodeType::Dir => Err(VfsError::IsDir),
+            _ => Err(self.readonly_err()),
+        }
     }
 
     fn set_mode(&self, _mode: u16) -> Result<(), VfsError> {
-        Err(VfsError::RoFs)
+        match self.kind {
+            // Linux v6.12 `fs/proc/base.c::proc_setattr`: `ATTR_MODE` fails `-EPERM`.
+            ProcKind::PidUidMap(pid) | ProcKind::PidGidMap(pid) => {
+                if !Self::pid_exists(pid) {
+                    return Err(VfsError::NoEnt);
+                }
+                Err(VfsError::Perm)
+            }
+            _ => Err(self.readonly_err()),
+        }
     }
 
     fn set_owner(&self, _uid: Option<u32>, _gid: Option<u32>) -> Result<(), VfsError> {
-        Err(VfsError::RoFs)
+        match self.kind {
+            // Linux v6.12 `fs/proc/base.c::proc_setattr`: root `chown` succeeds as a no-op.
+            ProcKind::PidUidMap(pid) | ProcKind::PidGidMap(pid) => {
+                if !Self::pid_exists(pid) {
+                    return Err(VfsError::NoEnt);
+                }
+                Ok(())
+            }
+            _ => Err(self.readonly_err()),
+        }
     }
 
     fn set_times(&self, _atime: SetTime, _mtime: SetTime) -> Result<(), VfsError> {
-        Err(VfsError::RoFs)
+        match self.kind {
+            // Linux v6.12 `fs/proc/base.c::proc_setattr`: root `utimes` succeeds as a no-op.
+            ProcKind::PidUidMap(pid) | ProcKind::PidGidMap(pid) => {
+                if !Self::pid_exists(pid) {
+                    return Err(VfsError::NoEnt);
+                }
+                Ok(())
+            }
+            _ => Err(self.readonly_err()),
+        }
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
@@ -596,7 +697,8 @@ impl VfsInode for ProcfsInode {
                 }
                 return Ok(slice_read(INIT_ID_MAP, offset, buf));
             }
-            ProcKind::InitNetNs => return Ok(0),
+            // Linux v6.12 `fs/nsfs.c`: `ns_file_operations` has no read op.
+            ProcKind::InitNetNs => return Err(VfsError::Inval),
             _ => {}
         }
         let text = match self.kind {
@@ -611,7 +713,24 @@ impl VfsInode for ProcfsInode {
     }
 
     fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize, VfsError> {
-        Err(VfsError::RoFs)
+        match self.kind {
+            // Linux v6.12 `kernel/user_namespace.c::proc_uid_map_write` /
+            // `proc_gid_map_write`: pins the user namespace at open and
+            // returns `-EPERM` when `!ns->parent` before calling `map_write`
+            // (where `*ppos != 0 || count >= PAGE_SIZE` -> `-EINVAL` lives).
+            // Lumen has only the initial user namespace, so every write fails
+            // `-EPERM`, whatever its offset, size, or task reap state.
+            ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => Err(VfsError::Perm),
+            _ => Err(self.readonly_err()),
+        }
+    }
+
+    fn append(&self, buf: &[u8]) -> Result<(u64, usize), VfsError> {
+        match self.kind {
+            ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => Err(VfsError::Perm),
+            _ if self.kind.write_policy() == WritePolicy::Immutable => Err(self.readonly_err()),
+            _ => lumen_vfs::fs::append_without_end(self, buf),
+        }
     }
 
     fn read_page(&self, _page_index: u64, _buf: &mut [u8; 4096]) -> Result<usize, VfsError> {
@@ -639,7 +758,7 @@ impl VfsInode for ProcfsInode {
 /// `/proc/0`'s up, above all the fixed nodes).
 #[cfg(feature = "ktest")]
 fn uncacheable_ino(ino: Ino) -> bool {
-    ino == ProcKind::SelfLink.ino() || ino >= ProcKind::PidDir(0).ino()
+    ino == ProcKind::SelfLink.ino() || ino == ProcKind::InitNetNs.ino() || ino >= ProcKind::PidDir(0).ino()
 }
 
 /// Every `lookup` procfs answered (the ktest: one per uncached step).
@@ -867,6 +986,7 @@ crate::ktest!(
         kassert_eq!(uncacheable, 0);
         kassert_eq!(inodes_after, inodes_before);
         kassert_eq!(tables.dentry_count(), dentries_before);
+        kassert!(tables.inode_get(DevId::NSFS, INO_INIT_NET_NS).is_none());
         Ok(())
     }
 );
@@ -978,27 +1098,73 @@ crate::ktest!(
     }
 );
 
+#[cfg(feature = "ktest")]
+fn assert_listing(dir: &dyn VfsInode, want: &[(u64, InodeType, &str)]) -> crate::ktest::TestResult {
+    use crate::kassert_eq;
+    let mut entries = Vec::new();
+    dir.readdir(0, &mut entries, 64).map_err(|_| "readdir dir")?;
+    let listed: Vec<(u64, InodeType, &str)> =
+        entries.iter().map(|e| (e.ino, e.inode_type, core::str::from_utf8(&e.name).unwrap_or("?"))).collect();
+    kassert_eq!(listed, want);
+    for &(ino, itype, name) in want {
+        let st = dir.lookup(name.as_bytes()).and_then(|n| n.stat()).map_err(|_| "lookup and stat entry")?;
+        kassert_eq!((st.ino, st.inode_type), (ino, itype));
+    }
+    Ok(())
+}
+
 crate::ktest!(
     fn procfs_uid_gid_map_and_net_ns() {
+        use crate::arch::syscall::SyscallFrame;
+        use crate::linux::syscall::dispatch;
+        use crate::linux::{errno, general};
+        use crate::user::{copy_from_user, copy_to_user};
         use crate::{kassert, kassert_eq};
+        use lumen_vfs::fs::StatFs;
         use lumen_vfs::{OpenFlags, ResolveFlags, readlink_at, resolve_path};
 
-        const WANT_MAP: &[u8] = b"         0          0 4294967295\n";
-        const WANT_NS_LINK: &[u8] = b"net:[4026531840]";
+        fn call(nr: u32, a: [u64; 6]) -> u64 {
+            let mut frame = SyscallFrame {
+                rax: u64::from(nr),
+                rdi: a[0],
+                rsi: a[1],
+                rdx: a[2],
+                r10: a[3],
+                r8: a[4],
+                r9: a[5],
+                ..SyscallFrame::default()
+            };
+            let _ = dispatch(&mut frame);
+            frame.rax
+        }
 
         let tables = super::tables();
         let nofollow = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
+        let neg = |e: u32| -(e as i64) as u64;
         process::in_test_process(move |pid| {
-            // /proc/<pid> lists uid_map, gid_map, and ns.
+            // /proc/<pid> lists every expected entry and each entry's (ino, type)
+            // agrees with lookup + stat (like `procfs_root_listing_keeps_its_inodes_and_agrees_with_lookup`).
             let pid_dir = super::resolve_path_from_root(&format!("/proc/{pid}")).map_err(|_| "resolve pid dir")?;
-            let mut entries = Vec::new();
-            pid_dir.readdir(0, &mut entries, 64).map_err(|_| "readdir pid dir")?;
-            let names: Vec<&[u8]> = entries.iter().map(|e| e.name.as_slice()).collect();
-            for want in [b"uid_map".as_slice(), b"gid_map".as_slice(), b"ns".as_slice()] {
-                kassert!(names.contains(&want));
-            }
+            assert_listing(
+                &*pid_dir,
+                &[
+                    (ProcKind::PidDir(pid).ino(), InodeType::Dir, "."),
+                    (ProcKind::Root.ino(), InodeType::Dir, ".."),
+                    (ProcKind::PidExe(pid).ino(), InodeType::Symlink, "exe"),
+                    (ProcKind::PidFdDir(pid).ino(), InodeType::Dir, "fd"),
+                    (ProcKind::PidGidMap(pid).ino(), InodeType::File, "gid_map"),
+                    (ProcKind::PidMaps(pid).ino(), InodeType::File, "maps"),
+                    (ProcKind::PidMounts(pid).ino(), InodeType::File, "mounts"),
+                    (ProcKind::PidNsDir(pid).ino(), InodeType::Dir, "ns"),
+                    (ProcKind::PidUidMap(pid).ino(), InodeType::File, "uid_map"),
+                ],
+            )?;
 
-            // /proc/self/{uid_map,gid_map} and /proc/<pid>/{uid_map,gid_map}.
+            // /proc/self/{uid_map,gid_map} and /proc/<pid>/{uid_map,gid_map}:
+            // mode 0644, root can open O_WRONLY / O_RDWR / O_TRUNC; every write
+            // returns `-EPERM` (Linux `proc_uid_map_write` checks `!ns->parent`
+            // before `map_write`, whatever the offset or size).
+            let page_buf = alloc::vec![b' '; page_cache::PAGE_SIZE];
             for path in [
                 String::from("/proc/self/uid_map"),
                 String::from("/proc/self/gid_map"),
@@ -1008,69 +1174,357 @@ crate::ktest!(
                 let inode = super::resolve_path_from_root(&path).map_err(|_| "resolve id_map")?;
                 let st = inode.stat().map_err(|_| "stat id_map")?;
                 kassert_eq!(st.inode_type, InodeType::File);
-                kassert_eq!(st.mode, 0o444);
+                kassert_eq!(st.mode, 0o644);
                 kassert_eq!(st.size, 0);
                 let mut buf = [0u8; 64];
                 let n = inode.read_at(0, &mut buf).map_err(|_| "read id_map")?;
-                kassert_eq!(&buf[..n], WANT_MAP);
+                kassert_eq!(&buf[..n], INIT_ID_MAP);
                 // Partial offset read and EOF.
                 let mut tail = [0u8; 16];
                 let tn = inode.read_at(22, &mut tail).map_err(|_| "read id_map tail")?;
                 kassert_eq!(&tail[..tn], b"4294967295\n");
-                kassert_eq!(inode.read_at(WANT_MAP.len() as u64, &mut tail), Ok(0));
-                kassert_eq!(inode.write_at(0, b"0 0 1\n"), Err(VfsError::RoFs));
-                kassert_eq!(
-                    process::open_kernel_file(path.as_bytes(), OpenFlags::O_WRONLY, 0).err(),
-                    Some(VfsError::RoFs)
-                );
+                kassert_eq!(inode.read_at(INIT_ID_MAP.len() as u64, &mut tail), Ok(0));
+                // Linux `proc_uid_map_write` checks `!ns->parent` -> `-EPERM` before `map_write`
+                // (offset != 0 and count >= PAGE_SIZE both return `-EPERM`, not `-EINVAL`).
+                kassert_eq!(inode.write_at(1, b"0 0 1\n"), Err(VfsError::Perm));
+                kassert_eq!(inode.write_at(0, &page_buf), Err(VfsError::Perm));
+                kassert_eq!(inode.write_at(0, b"0 0 1\n"), Err(VfsError::Perm));
+                kassert_eq!(inode.append(&page_buf), Err(VfsError::Perm));
+                kassert_eq!(inode.append(b"0 0 1\n"), Err(VfsError::Perm));
+                for flags in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR, OpenFlags::O_WRONLY | OpenFlags::O_TRUNC] {
+                    let writable =
+                        process::open_kernel_file(path.as_bytes(), flags, 0).map_err(|_| "open id_map writable")?;
+                    kassert_eq!(writable.inode().write_at(1, b"0 0 1\n"), Err(VfsError::Perm));
+                    kassert_eq!(writable.inode().write_at(0, &page_buf), Err(VfsError::Perm));
+                    kassert_eq!(writable.inode().write_at(0, b"0 0 1\n"), Err(VfsError::Perm));
+                }
             }
 
-            // /proc/self/ns listing and lookup.
+            // /proc/self/ns listing agrees with lookup + stat.
             let ns_dir = super::resolve_path_from_root("/proc/self/ns").map_err(|_| "resolve ns dir")?;
             let ns_st = ns_dir.stat().map_err(|_| "stat ns dir")?;
             kassert_eq!(ns_st.inode_type, InodeType::Dir);
             kassert_eq!(ns_st.mode, 0o555);
-            let mut ns_entries = Vec::new();
-            ns_dir.readdir(0, &mut ns_entries, 16).map_err(|_| "readdir ns dir")?;
-            let ns_names: Vec<&[u8]> = ns_entries.iter().map(|e| e.name.as_slice()).collect();
-            kassert_eq!(ns_names, [b".".as_slice(), b"..".as_slice(), b"net".as_slice()]);
+            assert_listing(
+                &*ns_dir,
+                &[
+                    (ProcKind::PidNsDir(pid).ino(), InodeType::Dir, "."),
+                    (ProcKind::PidDir(pid).ino(), InodeType::Dir, ".."),
+                    (ProcKind::PidNsNet(pid).ino(), InodeType::Symlink, "net"),
+                ],
+            )?;
             kassert_eq!(ns_dir.lookup(b"user").err(), Some(VfsError::NoEnt));
 
-            // /proc/self/ns/net and /proc/<pid>/ns/net: magic symlink + openable O_RDONLY target.
-            let mut outer_id = None;
+            // /proc/self/ns/net and /proc/<pid>/ns/net: magic symlink + shared DevId::NSFS inode.
+            let mut first_inode: Option<Arc<dyn VfsInode>> = None;
             for path in [String::from("/proc/self/ns/net"), format!("/proc/{pid}/ns/net")] {
                 let link_inode =
                     resolve_path(tables, None, path.as_bytes(), nofollow).map_err(|_| "lstat ns/net")?.inode;
                 let lst = link_inode.stat().map_err(|_| "stat ns/net link")?;
                 kassert_eq!(lst.inode_type, InodeType::Symlink);
                 kassert_eq!(lst.mode, 0o777);
-                kassert_eq!(readlink_at(tables, None, path.as_bytes()), Ok(WANT_NS_LINK.to_vec()));
+                kassert_eq!(readlink_at(tables, None, path.as_bytes()), Ok(INIT_NET_NS_NAME.to_vec()));
 
                 let opened = process::open_kernel_file(path.as_bytes(), OpenFlags::O_RDONLY, 0)
                     .map_err(|_| "open ns/net O_RDONLY")?;
                 let st = opened.inode().stat().map_err(|_| "fstat ns/net")?;
                 kassert_eq!(st.inode_type, InodeType::File);
                 kassert_eq!(st.mode, 0o444);
+                kassert_eq!(st.dev, DevId::NSFS);
+                kassert!(st.dev != DevId::PROCFS);
                 kassert_eq!(st.ino, INO_INIT_NET_NS);
                 let mut buf = [0u8; 16];
-                kassert_eq!(opened.inode().read_at(0, &mut buf), Ok(0));
-                kassert_eq!(
-                    process::open_kernel_file(path.as_bytes(), OpenFlags::O_WRONLY, 0).err(),
-                    Some(VfsError::RoFs)
-                );
-                outer_id = Some((st.dev, st.ino));
+                kassert_eq!(opened.inode().read_at(0, &mut buf), Err(VfsError::Inval));
+                kassert_eq!(opened.inode().lookup(b"x").err(), Some(VfsError::NotDir));
+                for bad_flags in [OpenFlags::O_WRONLY, OpenFlags::O_RDWR, OpenFlags::O_RDONLY | OpenFlags::O_TRUNC] {
+                    kassert_eq!(process::open_kernel_file(path.as_bytes(), bad_flags, 0).err(), Some(VfsError::Perm));
+                }
+                if let Some(prev) = &first_inode {
+                    kassert!(Arc::ptr_eq(prev, opened.inode()));
+                } else {
+                    first_inode = Some(Arc::clone(opened.inode()));
+                }
             }
 
-            // A distinct process resolves /proc/self/ns/net to the exact same (dev, ino).
-            let want_id = outer_id.ok_or("outer net ns id")?;
+            // Syscall-level checks on open ns/net and uid_map fds:
+            // - /proc/self/fd/N shows `net:[4026531840]` (both absolute and dirfd-relative open, and O_PATH);
+            // - O_PATH | O_NOFOLLOW on `/proc/<pid>/ns/net` keeps the symlink path;
+            // - read/readv/pread64 -> -EINVAL, pwrite64 -> -EBADF, lseek -> -ESPIPE;
+            // - statfs/fstatfs return NSFS_MAGIC (0x6e736673) without ST_RDONLY;
+            // - two opens share the same inode identity so flock conflicts across them;
+            // - uid_map: pwrite64 (offset 1 and 0) and write(PAGE_SIZE) -> -EPERM;
+            //   truncate/ftruncate, chown/fchown, utimensat/futimens -> 0; chmod/fchmod -> -EPERM.
+            let va = process::KTEST_USER_VA;
+            let pid_ns_path = format!("/proc/{pid}/ns/net");
+            let mut pid_ns_cstr = pid_ns_path.as_bytes().to_vec();
+            pid_ns_cstr.push(0);
+            copy_to_user(va, b"/proc/self/ns/net\0").map_err(|_| "copy ns/net path")?;
+            copy_to_user(va + 64, b"/proc/self/ns\0").map_err(|_| "copy ns dir path")?;
+            copy_to_user(va + 128, b"net\0").map_err(|_| "copy net rel path")?;
+            copy_to_user(va + 192, b"/proc/self/uid_map\0").map_err(|_| "copy uid_map path")?;
+            copy_to_user(va + 256, b"0 0 1\n").map_err(|_| "copy uid_map payload")?;
+            copy_to_user(va + 320, &pid_ns_cstr).map_err(|_| "copy pid ns/net path")?;
+
+            let uid_fd =
+                call(general::__NR_openat, [general::AT_FDCWD as u64, va + 192, u64::from(general::O_WRONLY), 0, 0, 0]);
+            kassert!((uid_fd as i64) >= 0);
+            let mut zero_iov = [0u8; 16];
+            zero_iov[0..8].copy_from_slice(&(va + 256).to_ne_bytes());
+            copy_to_user(va + 384, &zero_iov).map_err(|_| "copy zero iovec")?;
+            kassert_eq!(call(general::__NR_write, [uid_fd, va + 256, 0, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_pwrite64, [uid_fd, va + 256, 0, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_writev, [uid_fd, 0, 0, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_writev, [uid_fd, va + 384, 1, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_pwrite64, [uid_fd, va + 256, 6, 1, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_pwrite64, [uid_fd, va + 256, 6, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(
+                call(general::__NR_write, [uid_fd, va, page_cache::PAGE_SIZE as u64, 0, 0, 0]),
+                neg(errno::EPERM)
+            );
+            kassert_eq!(call(general::__NR_truncate, [va + 192, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_ftruncate, [uid_fd, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_chmod, [va + 192, 0o600, 0, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_fchmod, [uid_fd, 0o600, 0, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_chown, [va + 192, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_fchown, [uid_fd, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_utimensat, [general::AT_FDCWD as u64, va + 192, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_utimensat, [uid_fd, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_close, [uid_fd, 0, 0, 0, 0, 0]), 0);
+
+            // Regression: zero-length write/pwrite64/writev to a regular tmpfs file still return 0.
+            copy_to_user(va + 416, b"/tmp/procfs-zero-write\0").map_err(|_| "copy tmp zero-write path")?;
+            let tmp_fd = call(
+                general::__NR_openat,
+                [
+                    general::AT_FDCWD as u64,
+                    va + 416,
+                    u64::from(general::O_WRONLY | general::O_CREAT | general::O_TRUNC),
+                    0o644,
+                    0,
+                    0,
+                ],
+            );
+            kassert!((tmp_fd as i64) >= 0);
+            kassert_eq!(call(general::__NR_write, [tmp_fd, va + 256, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_pwrite64, [tmp_fd, va + 256, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_writev, [tmp_fd, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_writev, [tmp_fd, va + 384, 1, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_close, [tmp_fd, 0, 0, 0, 0, 0]), 0);
+            lumen_vfs::unlink_at(tables, None, b"/tmp/procfs-zero-write", false).map_err(|_| "unlink zero-write")?;
+
+            let fd1 = call(general::__NR_openat, [general::AT_FDCWD as u64, va, u64::from(general::O_RDONLY), 0, 0, 0]);
+            kassert!((fd1 as i64) >= 0);
+            let ns_dir_fd = call(
+                general::__NR_openat,
+                [general::AT_FDCWD as u64, va + 64, u64::from(general::O_RDONLY | general::O_DIRECTORY), 0, 0, 0],
+            );
+            kassert!((ns_dir_fd as i64) >= 0);
+            let fd2 = call(general::__NR_openat, [ns_dir_fd, va + 128, u64::from(general::O_RDONLY), 0, 0, 0]);
+            kassert!((fd2 as i64) >= 0);
+            let path_fd =
+                call(general::__NR_openat, [general::AT_FDCWD as u64, va, u64::from(general::O_PATH), 0, 0, 0]);
+            kassert!((path_fd as i64) >= 0);
+            let link_path_fd = call(
+                general::__NR_openat,
+                [general::AT_FDCWD as u64, va + 320, u64::from(general::O_PATH | general::O_NOFOLLOW), 0, 0, 0],
+            );
+            kassert!((link_path_fd as i64) >= 0);
+
+            for fd in [fd1, fd2, path_fd] {
+                kassert_eq!(
+                    readlink_at(tables, None, format!("/proc/{pid}/fd/{fd}").as_bytes()),
+                    Ok(INIT_NET_NS_NAME.to_vec())
+                );
+            }
+            kassert_eq!(
+                readlink_at(tables, None, format!("/proc/{pid}/fd/{link_path_fd}").as_bytes()),
+                Ok(pid_ns_path.into_bytes())
+            );
+            // read (0 and non-empty), readv (0 iovs), pread64 (0 and non-empty) -> -EINVAL;
+            // pwrite64 on O_RDONLY ns fd -> -EBADF; lseek -> -ESPIPE.
+            kassert_eq!(call(general::__NR_read, [fd1, va + 256, 0, 0, 0, 0]), neg(errno::EINVAL));
+            kassert_eq!(call(general::__NR_read, [fd1, va + 256, 16, 0, 0, 0]), neg(errno::EINVAL));
+            kassert_eq!(call(general::__NR_readv, [fd1, 1, 0, 0, 0, 0]), neg(errno::EINVAL));
+            kassert_eq!(call(general::__NR_pread64, [fd1, va + 256, 0, 0, 0, 0]), neg(errno::EINVAL));
+            kassert_eq!(call(general::__NR_pread64, [fd1, va + 256, 8, 0, 0, 0]), neg(errno::EINVAL));
+            kassert_eq!(call(general::__NR_pwrite64, [fd1, va + 256, 8, 0, 0, 0]), neg(errno::EBADF));
+            kassert_eq!(call(general::__NR_lseek, [fd1, 0, u64::from(general::SEEK_CUR), 0, 0, 0]), neg(errno::ESPIPE));
+
+            // statfs("/proc/self/ns/net") and fstatfs(fd1) return NSFS_MAGIC.
+            for ret in [
+                call(general::__NR_fstatfs, [fd1, va + 512, 0, 0, 0, 0]),
+                call(general::__NR_statfs, [va, va + 512, 0, 0, 0, 0]),
+            ] {
+                kassert_eq!(ret, 0);
+                let mut words = [0u64; 15];
+                for (i, w) in words.iter_mut().enumerate() {
+                    let mut raw = [0u8; 8];
+                    copy_from_user(&mut raw, va + 512 + (i as u64) * 8).map_err(|_| "copy statfs word")?;
+                    *w = u64::from_ne_bytes(raw);
+                }
+                kassert_eq!(words[0], StatFs::NSFS);
+                kassert_eq!(words[10], 0x20);
+            }
+
+            // Shared inode identity: flock on fd1 conflicts with flock on fd2.
+            kassert_eq!(call(general::__NR_flock, [fd1, u64::from(general::LOCK_EX), 0, 0, 0, 0]), 0);
+            kassert_eq!(
+                call(general::__NR_flock, [fd2, u64::from(general::LOCK_EX | general::LOCK_NB), 0, 0, 0, 0]),
+                neg(errno::EAGAIN)
+            );
+            kassert_eq!(call(general::__NR_flock, [fd1, u64::from(general::LOCK_UN), 0, 0, 0, 0]), 0);
+            kassert_eq!(
+                call(general::__NR_flock, [fd2, u64::from(general::LOCK_EX | general::LOCK_NB), 0, 0, 0, 0]),
+                0
+            );
+            for fd in [link_path_fd, path_fd, fd2, ns_dir_fd, fd1] {
+                kassert_eq!(call(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+
+            // A second Procfs mount shares the exact same kernel-wide InitNetNs inode.
+            let want_inode = first_inode.ok_or("outer net ns inode")?;
+            let other_proc = Procfs::new(DevId::makedev(0, 141));
+            let other_link = other_proc
+                .root_inode()
+                .lookup(format!("{pid}").as_bytes())
+                .and_then(|d| d.lookup(b"ns"))
+                .and_then(|ns| ns.lookup(b"net"))
+                .map_err(|_| "second procfs ns/net lookup")?;
+            let other_target = other_link
+                .resolve_magic_link()
+                .ok_or("second procfs magic link missing")?
+                .map_err(|_| "second procfs magic link error")?;
+            kassert!(Arc::ptr_eq(&other_target, &want_inode));
+
+            // A distinct process resolves /proc/self/ns/net to the exact same shared inode Arc.
             process::in_test_process(move |_| {
                 let opened = process::open_kernel_file(b"/proc/self/ns/net", OpenFlags::O_RDONLY, 0)
                     .map_err(|_| "inner open ns/net")?;
+                kassert!(Arc::ptr_eq(opened.inode(), &want_inode));
                 let st = opened.inode().stat().map_err(|_| "inner fstat ns/net")?;
-                kassert_eq!((st.dev, st.ino), want_id);
+                kassert_eq!((st.dev, st.ino), (DevId::NSFS, INO_INIT_NET_NS));
                 Ok(())
             })??;
             Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn procfs_held_nodes_expire_across_zombie_and_reap() {
+        // #549: nodes held across a process's exit into an unreaped zombie and
+        // subsequent reap must match Linux v6.12:
+        // - while unreaped zombie: `uid_map`/`gid_map`/`ns` stay readable, and
+        //   `ns/net` lookup, readdir (`net`) and `lstat` still succeed, while
+        //   `readlink` and following `ns/net` (`resolve_magic_link`, `open`,
+        //   `stat`) give `-ENOENT` (`exit_task_namespaces`);
+        // - after reap: per-pid nodes give `-ENOENT` on `stat`, `lookup`,
+        //   `readdir`, `read_at`, `truncate`, while a held `uid_map`/`gid_map`
+        //   still gives `-EPERM` on `write_at` (Linux pins the user namespace
+        //   at open) and a held `ns/net` gives `-EACCES` on `readlink` and
+        //   `resolve_magic_link` (`get_proc_task` fails);
+        // - the shared `InitNetNs` inode stays live throughout.
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::{OpenFlags, ResolveFlags, readlink_at, resolve_path};
+
+        let tables = super::tables();
+        let nofollow = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
+        let follow = ResolveFlags { follow_final: true, ..nofollow };
+
+        struct HeldNodes {
+            pid_dir: Arc<dyn VfsInode>,
+            uid_map: Arc<dyn VfsInode>,
+            gid_map: Arc<dyn VfsInode>,
+            ns_dir: Arc<dyn VfsInode>,
+            ns_net: Arc<dyn VfsInode>,
+            init_ns: Arc<dyn VfsInode>,
+        }
+
+        process::in_test_process(move |_| {
+            process::with_test_child_lifecycle(
+                |child_pid| {
+                    let held = |suffix: &str, flags: ResolveFlags| -> Result<Arc<dyn VfsInode>, &'static str> {
+                        let path = format!("/proc/{child_pid}{suffix}");
+                        resolve_path(tables, None, path.as_bytes(), flags).map(|r| r.inode).map_err(|_| "resolve held")
+                    };
+                    let pid_dir = held("", nofollow)?;
+                    let uid_map = held("/uid_map", nofollow)?;
+                    let gid_map = held("/gid_map", nofollow)?;
+                    let ns_dir = held("/ns", nofollow)?;
+                    let ns_net = held("/ns/net", nofollow)?;
+                    let init_ns = held("/ns/net", follow)?;
+                    kassert!(matches!(ns_net.resolve_magic_link(), Some(Ok(n)) if Arc::ptr_eq(&n, &init_ns)));
+                    kassert_eq!(ns_net.readlink(), Ok(INIT_NET_NS_NAME.to_vec()));
+                    Ok(HeldNodes { pid_dir, uid_map, gid_map, ns_dir, ns_net, init_ns })
+                },
+                |child_pid, held| {
+                    // Unreaped zombie: process is still in `/proc`; `uid_map`/`gid_map`/`ns`
+                    // stay live, and `ns/net` lookup/readdir/`lstat` still succeed, while
+                    // `readlink` and following `ns/net` give `-ENOENT`.
+                    kassert!(held.pid_dir.stat().is_ok());
+                    kassert!(held.ns_dir.stat().is_ok());
+                    let mut buf = [0u8; 64];
+                    for map in [&held.uid_map, &held.gid_map] {
+                        kassert!(map.stat().is_ok());
+                        let n = map.read_at(0, &mut buf).map_err(|_| "zombie read id_map")?;
+                        kassert_eq!(&buf[..n], INIT_ID_MAP);
+                        kassert_eq!(map.write_at(0, b"0 0 1\n"), Err(VfsError::Perm));
+                    }
+                    let lst = held.ns_net.stat().map_err(|_| "zombie lstat held ns/net")?;
+                    kassert_eq!((lst.inode_type, lst.mode), (InodeType::Symlink, 0o777));
+                    kassert_eq!(held.ns_net.readlink().err(), Some(VfsError::NoEnt));
+                    kassert!(matches!(held.ns_net.resolve_magic_link(), Some(Err(VfsError::NoEnt))));
+                    assert_listing(
+                        &*held.ns_dir,
+                        &[
+                            (ProcKind::PidNsDir(child_pid).ino(), InodeType::Dir, "."),
+                            (ProcKind::PidDir(child_pid).ino(), InodeType::Dir, ".."),
+                            (ProcKind::PidNsNet(child_pid).ino(), InodeType::Symlink, "net"),
+                        ],
+                    )?;
+                    let ns_path = format!("/proc/{child_pid}/ns/net");
+                    let z_link =
+                        resolve_path(tables, None, ns_path.as_bytes(), nofollow).map_err(|_| "zombie lstat ns/net")?;
+                    kassert_eq!(z_link.inode.inode_type(), InodeType::Symlink);
+                    kassert_eq!(resolve_path(tables, None, ns_path.as_bytes(), follow).err(), Some(VfsError::NoEnt));
+                    kassert_eq!(readlink_at(tables, None, ns_path.as_bytes()).err(), Some(VfsError::NoEnt));
+                    kassert_eq!(
+                        process::open_kernel_file(ns_path.as_bytes(), OpenFlags::O_RDONLY, 0).err(),
+                        Some(VfsError::NoEnt)
+                    );
+                    // Held `InitNetNs` target remains valid.
+                    kassert_eq!(held.init_ns.stat().map(|st| (st.dev, st.ino)), Ok((DevId::NSFS, INO_INIT_NET_NS)));
+                    kassert_eq!(held.init_ns.read_at(0, &mut buf), Err(VfsError::Inval));
+                    Ok(())
+                },
+                |_child_pid, held| {
+                    // Reaped: per-pid nodes give `NoEnt`, while held `ns/net` gives `Acces`
+                    // on `readlink` and `resolve_magic_link` (Linux `get_proc_task` failure).
+                    let mut buf = [0u8; 64];
+                    let mut entries = Vec::new();
+                    kassert_eq!(held.pid_dir.stat().err(), Some(VfsError::NoEnt));
+                    kassert_eq!(held.pid_dir.lookup(b"uid_map").err(), Some(VfsError::NoEnt));
+                    kassert_eq!(held.pid_dir.readdir(0, &mut entries, 16).err(), Some(VfsError::NoEnt));
+                    for map in [&held.uid_map, &held.gid_map] {
+                        kassert_eq!(map.stat().err(), Some(VfsError::NoEnt));
+                        kassert_eq!(map.read_at(0, &mut buf).err(), Some(VfsError::NoEnt));
+                        // Linux pins the user namespace at open, so writes to a
+                        // held uid_map/gid_map past reap still fail `-EPERM`.
+                        kassert_eq!(map.write_at(0, b"0 0 1\n").err(), Some(VfsError::Perm));
+                        kassert_eq!(map.truncate(0).err(), Some(VfsError::NoEnt));
+                    }
+                    kassert_eq!(held.ns_dir.stat().err(), Some(VfsError::NoEnt));
+                    kassert_eq!(held.ns_dir.lookup(b".").err(), Some(VfsError::NoEnt));
+                    kassert_eq!(held.ns_dir.lookup(b"net").err(), Some(VfsError::NoEnt));
+                    kassert_eq!(held.ns_dir.readdir(0, &mut entries, 16).err(), Some(VfsError::NoEnt));
+                    kassert_eq!(held.ns_net.stat().err(), Some(VfsError::NoEnt));
+                    kassert_eq!(held.ns_net.readlink().err(), Some(VfsError::Acces));
+                    kassert!(matches!(held.ns_net.resolve_magic_link(), Some(Err(VfsError::Acces))));
+                    // Shared `InitNetNs` target stays live after reap too.
+                    kassert_eq!(held.init_ns.stat().map(|st| (st.dev, st.ino)), Ok((DevId::NSFS, INO_INIT_NET_NS)));
+                    Ok(())
+                },
+            )
         })?
     }
 );

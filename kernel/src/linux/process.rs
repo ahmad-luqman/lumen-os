@@ -256,6 +256,12 @@ impl KernelFile {
         Ok(file)
     }
 
+    /// True when this open file refers to a kernel `nsfs` namespace inode
+    /// (`DevId::NSFS`), which has no read/write/seek file operations in Linux.
+    pub fn is_nsfs(&self) -> bool {
+        self.inode().dev_id() == lumen_vfs::DevId::NSFS
+    }
+
     /// Attach an opened FIFO/pipe end before installing into an FD table.
     pub fn attach_pipe_end(&mut self, end: crate::linux::pipe::PipeEnd) {
         debug_assert!(self.obj.is_none());
@@ -2286,6 +2292,20 @@ pub fn has_pid(pid: u32) -> bool {
     active(pid).is_some()
 }
 
+/// True if `pid` is a process other than pid 1 (the kernel's, never in
+/// `/proc`) that has not yet exited its namespaces — false for unreaped
+/// zombies and once `mm`, `files` and `fs` are all released (`released()`),
+/// matching Linux's `exit_task_namespaces`.
+pub fn has_namespaces(pid: u32) -> bool {
+    if pid == INIT_PID {
+        return false;
+    }
+    let Some(proc) = PROCS.lock().live_process(pid) else {
+        return false;
+    };
+    !proc.released()
+}
+
 /// The process `pid` if it is one of [`active_pids`] (a clone, `PROCS`
 /// released before returning).
 fn active(pid: u32) -> Option<Arc<Process>> {
@@ -2344,6 +2364,11 @@ pub type FdTarget = (Option<Arc<dyn VfsInode>>, Vec<u8>);
 
 /// Snapshot `/proc/<pid>/fd/<fd>`'s [`FdTarget`], ` (deleted)` added to the
 /// path once unlinked.
+///
+/// Pseudo-filesystem inodes with a [`VfsInode::pseudo_path`] (such as `nsfs`)
+/// already store that name in `file.path` at open time (`ops::open_once`,
+/// preserved by `syscall::fd::openat`), so reading `file.path` surfaces it
+/// directly without a second override here.
 ///
 /// Releases every lock before inspecting `VfsInode::stat()` or dropping
 /// the file it cloned.
@@ -4306,6 +4331,37 @@ pub(crate) fn in_test_child(
         return Err("test child exit status");
     }
     result.lock().take().ok_or("test child result")?
+}
+
+/// Drive a real child process through live -> unreaped zombie -> reaped states
+/// so ktests (such as procfs lifetime tests) can inspect held nodes at each
+/// stage deterministically. Always exits and reaps the child before returning.
+#[cfg(feature = "ktest")]
+pub(crate) fn with_test_child_lifecycle<S>(
+    on_live: impl FnOnce(u32) -> Result<S, &'static str>,
+    on_zombie: impl FnOnce(u32, &mut S) -> crate::ktest::TestResult,
+    on_reaped: impl FnOnce(u32, S) -> crate::ktest::TestResult,
+) -> crate::ktest::TestResult {
+    let release = Arc::new(VforkDone::new());
+    let child_release = Arc::clone(&release);
+    let (pid, parked) = ktest_fork_child(move || {
+        child_release.wait();
+        record_thread_exit(UserExit::Exited(0));
+        let _ = take_current();
+    })?;
+    let handle = parked.start();
+    let live_res = on_live(pid);
+    release.complete();
+    handle.join();
+    let zombie_res = live_res.and_then(|mut state| on_zombie(pid, &mut state).map(|()| state));
+    let reap_res = wait4_request(pid as i32, 0)
+        .map_err(|_| "request")
+        .and_then(|req| wait_child(req).map_err(|_| "wait"))
+        .and_then(|r| r.ok_or("no child exit"))
+        .and_then(|report| if report.status().word() == 0 { Ok(()) } else { Err("test child exit status") });
+    let state = zombie_res?;
+    reap_res?;
+    on_reaped(pid, state)
 }
 
 crate::ktest!(

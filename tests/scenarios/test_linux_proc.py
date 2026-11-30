@@ -574,7 +574,9 @@ def test_posix_shm_failure_releases_peer(boot, tmp_path, stage, failure):
 
 def test_m9_small_syscalls(boot, tmp_path):
     """M9 C7 (#484): sendfile, copy_file_range, getresuid/getresgid,
-    madvise(MADV_FREE), CPU-time clocks, and membarrier(0x10) staying -ENOSYS."""
+    madvise(MADV_FREE), CPU-time clocks, and membarrier(0x10) staying -ENOSYS;
+    capget/capset (#537); and /proc/<pid>/{uid_map,gid_map,ns/net} as Linux
+    v6.12 answers them (#549)."""
     m = boot_with_virtio_rng(
         boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
     )

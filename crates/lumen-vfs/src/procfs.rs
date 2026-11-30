@@ -1,17 +1,21 @@
 //! `/proc`'s node kinds, inode numbers and numeric names: the pure parts of
 //! the kernel's procfs (`kernel/src/vfs/procfs.rs`).
 //!
-//! The fixed nodes have inode numbers 1..=6. A per-process node's is
-//! `pid_ino`: bit 48 marks it (`DETACHED_INO_BIT` is far above), bits 16..48
-//! hold the pid and bits 0..16 the tag (`TAG_PID_DIR` and the others, or
-//! `TAG_PID_FD_BASE` plus the fd). So every pid is distinct, and an fd keeps
-//! its tag below 2^16 because a [`ProcFd`] is in `0..MAX_FDS` and
-//! `MAX_FDS <= 0x10000 - TAG_PID_FD_BASE`, which a compile-time assertion
-//! keeps. Only [`ProcKind::ino`] hands the numbers out.
+//! The fixed `/proc` nodes have inode numbers 1..=6, and the shared initial
+//! network namespace target ([`ProcKind::InitNetNs`], on [`DevId::NSFS`]) has
+//! [`INO_INIT_NET_NS`] (`0xf000_0000`, Linux's `PROC_DYNAMIC_FIRST`). A
+//! per-process node's number is `pid_ino`: bit 48 marks it (`DETACHED_INO_BIT`
+//! is far above), bits 16..48 hold the pid and bits 0..16 the tag
+//! (`TAG_PID_DIR` and the others, or `TAG_PID_FD_BASE` plus the fd). So every
+//! pid is distinct, and an fd keeps its tag below 2^16 because a [`ProcFd`] is
+//! in `0..MAX_FDS` and `MAX_FDS <= 0x10000 - TAG_PID_FD_BASE`, which a
+//! compile-time assertion keeps. Only [`ProcKind::ino`] hands the numbers out.
+//!
+//! [`DevId::NSFS`]: crate::DevId::NSFS
 
 use crate::DETACHED_INO_BIT;
 use crate::MAX_FDS;
-use crate::types::InodeType;
+use crate::types::{InodeType, WritePolicy};
 
 /// `/proc` itself.
 const INO_ROOT: u64 = 1;
@@ -25,9 +29,12 @@ const INO_MOUNTS: u64 = 4;
 const INO_VERSION: u64 = 5;
 /// `/proc/self`.
 const INO_SELF: u64 = 6;
-/// Initial network namespace target (`net:[4026531840]`, Linux `PROC_NET_INIT_INO`).
+/// Initial network namespace inode number (`net:[4026531840]`, Linux v6.12's
+/// `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`).
 /// Shared across every process: Lumen has one network namespace.
 pub const INO_INIT_NET_NS: u64 = 0xf000_0000;
+/// Canonical `readlink` and `/proc/<pid>/fd/<n>` name for [`ProcKind::InitNetNs`].
+pub const INIT_NET_NS_NAME: &[u8] = b"net:[4026531840]";
 
 /// `/proc/<pid>`'s tag.
 const TAG_PID_DIR: u64 = 0;
@@ -202,12 +209,15 @@ impl ProcKind {
     /// A per-process node goes when its process or fd does, and pids only
     /// grow, so caching them would keep stale names and gain an entry per
     /// (pid, tag) for good (#263). `self` names a different process for
-    /// each caller, so it stays out too. Fixed per node: the VFS asks under
-    /// Lock 9.
+    /// each caller, so it stays out too. `InitNetNs` lives on the unmounted
+    /// `DevId::NSFS` device and is already held as the single kernel-wide
+    /// `INIT_NET_NS` inode, so it stays out of `InodeCache` as well. Fixed per
+    /// node: the VFS asks under Lock 9.
     pub const fn cacheable(self) -> bool {
         match self {
-            Self::Root | Self::Cpuinfo | Self::Meminfo | Self::Mounts | Self::Version | Self::InitNetNs => true,
+            Self::Root | Self::Cpuinfo | Self::Meminfo | Self::Mounts | Self::Version => true,
             Self::SelfLink
+            | Self::InitNetNs
             | Self::PidDir(_)
             | Self::PidExe(_)
             | Self::PidMaps(_)
@@ -221,13 +231,57 @@ impl ProcKind {
         }
     }
 
+    /// Write-open, `access(..., W_OK)`, and metadata-mutation policy:
+    /// `uid_map`/`gid_map` skip `/proc`'s read-only mount check so `write_at`
+    /// (`-EPERM` in the initial user namespace) and `proc_setattr` hooks run,
+    /// `InitNetNs` is immutable (`-EPERM`), and all other nodes follow normal
+    /// read-only mount rules (`-EROFS`).
+    pub const fn write_policy(self) -> WritePolicy {
+        match self {
+            Self::PidUidMap(_) | Self::PidGidMap(_) => WritePolicy::SkipRoMount,
+            Self::InitNetNs => WritePolicy::Immutable,
+            _ => WritePolicy::Normal,
+        }
+    }
+
     /// The node's permission bits: directories `0555`, symlinks `0777`,
-    /// files `0444`.
+    /// `uid_map`/`gid_map` `0644` (Linux `fs/proc/base.c`), other files `0444`.
     pub const fn mode(self) -> u16 {
-        match self.inode_type() {
-            InodeType::Dir => 0o555,
-            InodeType::Symlink => 0o777,
-            _ => 0o444,
+        match self {
+            Self::PidUidMap(_) | Self::PidGidMap(_) => 0o644,
+            _ => match self.inode_type() {
+                InodeType::Dir => 0o555,
+                InodeType::Symlink => 0o777,
+                _ => 0o444,
+            },
+        }
+    }
+
+    /// Whether this node is still live given the caller's process and fd
+    /// predicates: fixed nodes and the shared [`Self::InitNetNs`] stay live;
+    /// `/proc/<pid>/fd/<fd>` dies when the fd closes; every other per-process
+    /// node (including `/proc/<pid>/ns/net`, whose `lstat`/`lookup`/`readdir`
+    /// stay live on an unreaped zombie as in Linux `fs/proc/namespaces.c`)
+    /// lives until the process is reaped.
+    pub fn is_live(self, has_pid: impl FnOnce(u32) -> bool, has_fd: impl FnOnce(u32, ProcFd) -> bool) -> bool {
+        match self {
+            Self::PidDir(p)
+            | Self::PidExe(p)
+            | Self::PidMaps(p)
+            | Self::PidFdDir(p)
+            | Self::PidMounts(p)
+            | Self::PidUidMap(p)
+            | Self::PidGidMap(p)
+            | Self::PidNsDir(p)
+            | Self::PidNsNet(p) => has_pid(p),
+            Self::PidFdLink(p, fd) => has_fd(p, fd),
+            Self::Root
+            | Self::Cpuinfo
+            | Self::Meminfo
+            | Self::Mounts
+            | Self::Version
+            | Self::SelfLink
+            | Self::InitNetNs => true,
         }
     }
 }
@@ -245,6 +299,33 @@ mod tests {
 
     fn fd(n: i32) -> ProcFd {
         ProcFd::try_from(n).unwrap()
+    }
+
+    fn all_kinds(p: u32) -> [ProcKind; 17] {
+        [
+            ProcKind::Root,
+            ProcKind::Cpuinfo,
+            ProcKind::Meminfo,
+            ProcKind::Mounts,
+            ProcKind::Version,
+            ProcKind::SelfLink,
+            ProcKind::InitNetNs,
+            ProcKind::PidDir(p),
+            ProcKind::PidExe(p),
+            ProcKind::PidMaps(p),
+            ProcKind::PidFdDir(p),
+            ProcKind::PidMounts(p),
+            ProcKind::PidUidMap(p),
+            ProcKind::PidGidMap(p),
+            ProcKind::PidNsDir(p),
+            ProcKind::PidNsNet(p),
+            ProcKind::PidFdLink(p, fd(0)),
+        ]
+    }
+
+    #[test]
+    fn init_net_ns_name_matches_ino() {
+        assert_eq!(INIT_NET_NS_NAME, std::format!("net:[{INO_INIT_NET_NS}]").as_bytes());
     }
 
     #[test]
@@ -368,8 +449,8 @@ mod tests {
             (ProcKind::PidMaps(p), InodeType::File, 0o444),
             (ProcKind::PidFdDir(p), InodeType::Dir, 0o555),
             (ProcKind::PidMounts(p), InodeType::File, 0o444),
-            (ProcKind::PidUidMap(p), InodeType::File, 0o444),
-            (ProcKind::PidGidMap(p), InodeType::File, 0o444),
+            (ProcKind::PidUidMap(p), InodeType::File, 0o644),
+            (ProcKind::PidGidMap(p), InodeType::File, 0o644),
             (ProcKind::PidNsDir(p), InodeType::Dir, 0o555),
             (ProcKind::PidNsNet(p), InodeType::Symlink, 0o777),
             (ProcKind::PidFdLink(p, fd(0)), InodeType::Symlink, 0o777),
@@ -380,32 +461,70 @@ mod tests {
     }
 
     #[test]
+    fn write_policy_matches_linux() {
+        for kind in all_kinds(9) {
+            let want = match kind {
+                ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => WritePolicy::SkipRoMount,
+                ProcKind::InitNetNs => WritePolicy::Immutable,
+                _ => WritePolicy::Normal,
+            };
+            assert_eq!(kind.write_policy(), want, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn is_live_tracks_process_and_fd_lifetimes() {
+        let live_pid = 7;
+        let dead_pid = 9;
+        let check = |kind: ProcKind| kind.is_live(|p| p == live_pid, |p, f| p == live_pid && f == fd(3));
+        for fixed in [
+            ProcKind::Root,
+            ProcKind::Cpuinfo,
+            ProcKind::Meminfo,
+            ProcKind::Mounts,
+            ProcKind::Version,
+            ProcKind::SelfLink,
+            ProcKind::InitNetNs,
+        ] {
+            assert!(check(fixed), "{fixed:?}");
+        }
+        // Live (or unreaped zombie) process: every per-pid node (and open fd 3) is live; closed fd 4 is not.
+        for kind in all_kinds(live_pid) {
+            let want = !matches!(kind, ProcKind::PidFdLink(_, _));
+            assert_eq!(check(kind), want, "live {kind:?}");
+        }
+        assert!(check(ProcKind::PidFdLink(live_pid, fd(3))));
+        assert!(!check(ProcKind::PidFdLink(live_pid, fd(4))));
+
+        // Reaped process: every per-pid node is gone, fixed nodes stay live.
+        for kind in all_kinds(dead_pid) {
+            let want = matches!(
+                kind,
+                ProcKind::Root
+                    | ProcKind::Cpuinfo
+                    | ProcKind::Meminfo
+                    | ProcKind::Mounts
+                    | ProcKind::Version
+                    | ProcKind::SelfLink
+                    | ProcKind::InitNetNs
+            );
+            assert_eq!(check(kind), want, "dead {kind:?}");
+        }
+    }
+
+    #[test]
     fn only_the_fixed_files_and_the_root_are_cacheable() {
-        let p = 9;
-        let expect = [
-            (ProcKind::Root, true),
-            (ProcKind::Cpuinfo, true),
-            (ProcKind::Meminfo, true),
-            (ProcKind::Mounts, true),
-            (ProcKind::Version, true),
-            (ProcKind::InitNetNs, true),
-            (ProcKind::SelfLink, false),
-            (ProcKind::PidDir(p), false),
-            (ProcKind::PidExe(p), false),
-            (ProcKind::PidMaps(p), false),
-            (ProcKind::PidFdDir(p), false),
-            (ProcKind::PidMounts(p), false),
-            (ProcKind::PidUidMap(p), false),
-            (ProcKind::PidGidMap(p), false),
-            (ProcKind::PidNsDir(p), false),
-            (ProcKind::PidNsNet(p), false),
-            (ProcKind::PidFdLink(p, fd(0)), false),
-        ];
-        for (kind, cacheable) in expect {
+        for kind in all_kinds(9) {
+            let cacheable = matches!(
+                kind,
+                ProcKind::Root | ProcKind::Cpuinfo | ProcKind::Meminfo | ProcKind::Mounts | ProcKind::Version
+            );
             assert_eq!(kind.cacheable(), cacheable, "{kind:?}");
             // The kernel's ktest tells the uncacheable ones by number: `self`,
-            // or one numbered from `/proc/0`'s up.
-            let by_ino = kind.ino() == ProcKind::SelfLink.ino() || kind.ino() >= ProcKind::PidDir(0).ino();
+            // `InitNetNs`, or one numbered from `/proc/0`'s up.
+            let by_ino = kind.ino() == ProcKind::SelfLink.ino()
+                || kind.ino() == ProcKind::InitNetNs.ino()
+                || kind.ino() >= ProcKind::PidDir(0).ino();
             assert_eq!(by_ino, !cacheable, "{kind:?}");
         }
     }

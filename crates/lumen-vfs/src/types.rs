@@ -28,6 +28,9 @@ impl DevId {
     pub const PIPEFS: Self = Self::makedev(0, 6);
     /// `/dev/shm` (`0:7`, tmpfs for POSIX shared memory and semaphores).
     pub const DEV_SHM: Self = Self::makedev(0, 7);
+    /// Internal namespace filesystem (`0:10`, nsfs, never mounted; `0:8` is
+    /// `sockfs` and `0:9` is `anon_inodefs`).
+    pub const NSFS: Self = Self::makedev(0, 10);
 
     /// Encode `(major, minor)` using Linux's canonical `gnu_dev_makedev` layout.
     pub const fn makedev(major: u32, minor: u32) -> Self {
@@ -260,6 +263,25 @@ impl fmt::Debug for DirEntry {
             .field("next_cursor", next_cursor)
             .finish()
     }
+}
+
+/// Write-open, `access(..., W_OK)`, and metadata-mutation policy for an inode
+/// on a mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritePolicy {
+    /// Normal inode: write/truncate opens and metadata mutations fail with
+    /// `RoFs` on a read-only mount (special files skip `RoFs` on open/access
+    /// only, not on metadata mutations).
+    Normal,
+    /// Writable virtual control file on a read-only pseudo-filesystem (e.g.
+    /// `procfs`'s `/proc/<pid>/{uid_map,gid_map}`): skips the read-only mount
+    /// `RoFs` check so `write_at` and `setattr`/`truncate` hooks decide.
+    SkipRoMount,
+    /// Immutable inode (Linux `S_IMMUTABLE`, e.g. `nsfs`): write/truncate
+    /// opens, `W_OK`, and metadata mutations fail with `Perm`, checked after
+    /// any read-only mount `RoFs` check (Linux's `sb_permission`/`mnt_want_write`
+    /// precede `IS_IMMUTABLE`, and `IS_IMMUTABLE` applies to special files too).
+    Immutable,
 }
 
 /// File access mode (`O_RDONLY`, `O_WRONLY`, `O_RDWR`).

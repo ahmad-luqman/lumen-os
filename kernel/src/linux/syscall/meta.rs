@@ -18,7 +18,7 @@
 
 use alloc::sync::Arc;
 
-use lumen_vfs::{AtFlags, InodeType, SetTime, VfsCacheOps, VfsInode};
+use lumen_vfs::{AtFlags, InodeType, SetTime, VfsInode};
 
 use super::at::{self, Dirfd, Fd, Mode, UserPath, UserPtr};
 use super::fd::vfs;
@@ -49,14 +49,17 @@ fn open_file(fd: Fd) -> Result<IoFile, u32> {
     Ok(file)
 }
 
-/// `-EROFS` if `inode` is on a read-only mount (Linux's `mnt_want_write`),
-/// checked before the setter, whatever the inode's type: a special file on
-/// a read-only mount is `-EROFS` here, as on Linux. devfs's mounts are
-/// writable (#301), its setters deciding. A device not in the mount table
-/// (a ktest's scratch volume) counts as writable: ext4's setters still
-/// refuse on a read-only volume.
+/// `-EROFS` if `inode` is on a read-only mount (Linux's `mnt_want_write`), or
+/// `-EPERM` if it is immutable (`WritePolicy::Immutable`), checked before the
+/// setter via the shared [`lumen_vfs::check_write_policy`] with
+/// `allow_special_on_ro = false`: a special file on a read-only mount is still
+/// `-EROFS` here, as on Linux, while `WritePolicy::SkipRoMount` virtual
+/// control files (`/proc/<pid>/{uid_map,gid_map}`) reach their own setters.
+/// devfs's mounts are writable (#301), its setters deciding. A device not in
+/// the mount table (a ktest's scratch volume) counts as writable: ext4's
+/// setters still refuse on a read-only volume.
 fn writable_mount(inode: &dyn VfsInode) -> Result<(), u32> {
-    if tables().fs_read_only(inode.dev_id()) { Err(errno::EROFS) } else { Ok(()) }
+    lumen_vfs::check_write_policy(tables(), inode, false).map_err(vfs)
 }
 
 /// Set `inode`'s permission and special bits (`mode & 0o7777`): a symlink's
@@ -287,7 +290,7 @@ mod tests {
     use alloc::vec;
     use alloc::vec::Vec;
 
-    use lumen_vfs::{Metadata, OpenFlags, ResolveFlags, Timespec, VfsInode};
+    use lumen_vfs::{Metadata, OpenFlags, ResolveFlags, Timespec, VfsCacheOps, VfsInode};
     use lumen_vm::{MapPlace, Prot};
 
     use super::super::at::{self, Dirfd, Fd, UserPtr};

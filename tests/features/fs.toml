@@ -73,6 +73,7 @@ milestone = "M7"
 tests = [
     "ktest:lumen_kernel::vfs::tests::vfs_boot_mounts_tmp_dev_proc_work",
     "ktest:lumen_kernel::vfs::tests::vfs_tmp_quota_check_passes_with_scarce_frames",
+    "ktest:lumen_kernel::vfs::tests::vfs_check_tmp_cleanup_and_error_reporting",
     "ktest:lumen_kernel::vfs::tests::vfs_tmpfs_quota_rmdir_maps_heap_and_procfs_parsing",
     "ktest:lumen_kernel::vfs::tests::vfs_proc_checks_unregister_their_process_on_failure",
     "ktest:lumen_kernel::vfs::tests::vfs_read_all_refuses_a_file_past_its_cap",

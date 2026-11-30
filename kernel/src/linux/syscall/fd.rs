@@ -102,6 +102,11 @@ pub(super) fn read_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<
     if file.inode().inode_type() == InodeType::Dir {
         return Err(errno::EISDIR);
     }
+    // Linux v6.12 `fs/nsfs.c`: `ns_file_operations` has no read op, so
+    // `vfs_read` rejects even 0-byte reads via `!FMODE_CAN_READ` (`-EINVAL`).
+    if file.is_nsfs() {
+        return Err(errno::EINVAL);
+    }
     let limit = count.min(MAX_SINGLE_IO as u64) as usize;
     let mut kbuf = [0u8; FILE_CHUNK];
     let mut done = 0usize;
@@ -161,6 +166,12 @@ pub(super) fn write_chunk(file: &KernelFile, chunk: &[u8]) -> Result<(u64, usize
 /// appender's data land between its chunks.
 pub(super) fn write_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<u64, u32> {
     let limit = count.min(MAX_SINGLE_IO as u64) as usize;
+    // Linux v6.12 `vfs_write` still calls `->write` for `count == 0`, so
+    // `WritePolicy::SkipRoMount` virtual control files (`uid_map`/`gid_map`)
+    // enforce `-EPERM` even on a zero-length write.
+    if limit == 0 && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount {
+        return write_chunk(file, &[]).map(|(_, n)| n as u64).map_err(vfs);
+    }
     write_chunks_from_user(user_buf, limit, |_, chunk| write_chunk(file, chunk).map(|(_, n)| n))
 }
 
@@ -389,9 +400,9 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     let file = fd.file()?;
     let _pos = file.lock_pos();
     file.require_readable().map_err(vfs)?;
-    // Like Linux v6.12 vfs_readv's FMODE_CAN_READ check, reject epoll
+    // Like Linux v6.12 vfs_readv's FMODE_CAN_READ check, reject epoll and nsfs
     // before importing iovecs, including empty or faulting vectors.
-    if matches!(file.anon(), Some(AnonObj::Epoll(_))) {
+    if matches!(file.anon(), Some(AnonObj::Epoll(_))) || file.is_nsfs() {
         return Err(errno::EINVAL);
     }
     let iovs = copy_iovecs(iov.addr(), iovcnt)?;
@@ -578,6 +589,13 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         });
     }
     let tty = file.inode().is_tty().then(current_io);
+    if tty.is_none()
+        && file.tty().is_none()
+        && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount
+        && iovs.iter().all(|s| s.len == 0)
+    {
+        return write_chunk(&file, &[]).map(|(_, n)| n as u64).map_err(vfs);
+    }
     let mut total = 0usize;
     for span in iovs {
         if span.len == 0 {
@@ -632,7 +650,9 @@ fn openat(dirfd: Dirfd, path: UserPtr, flags: OpenFlags, mode: Mode) -> Result<u
         // unmap every address space's pages, as `truncate` does.
         super::unmap_past(&**file.inode(), 0);
     }
-    if let Some(full) = start.display_path(&file.path) {
+    if file.inode().pseudo_path().is_none()
+        && let Some(full) = start.display_path(&file.path)
+    {
         file.path = full;
     }
     if !flags.is_path() && matches!(file.inode().inode_type(), InodeType::Anon | InodeType::Socket) {
@@ -680,7 +700,7 @@ fn lseek(fd: Fd, delta: i64, whence: u32) -> Result<u64, u32> {
     let file = fd.file()?;
     let _pos = file.lock_pos();
     file.require_non_path().map_err(vfs)?;
-    if file.inode().is_tty() {
+    if file.inode().is_tty() || file.is_nsfs() {
         return Err(errno::ESPIPE);
     }
     match file.inode().inode_type() {

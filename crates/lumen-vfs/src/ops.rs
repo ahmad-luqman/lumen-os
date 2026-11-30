@@ -43,8 +43,8 @@ use crate::error::VfsError;
 use crate::fs::{OpenGuard, Refused, VfsInode};
 use crate::mount::VfsCacheOps;
 use crate::resolve::{
-    Final, MAX_INODE_RACE_RETRIES, ResolveFlags, cross_mounts_down, resolve_and_unify_magic_target, resolve_parent,
-    resolve_parent_with_depth, resolve_path, resolve_path_with_depth,
+    Final, MAX_INODE_RACE_RETRIES, ResolveFlags, check_write_policy, cross_mounts_down, resolve_and_unify_magic_target,
+    resolve_parent, resolve_parent_with_depth, resolve_path, resolve_path_with_depth,
 };
 use crate::types::{DevId, Ino, InodeType, OpenFlags, RenameFlags};
 use crate::{MAX_SYMLINK_DEPTH, PATH_MAX};
@@ -389,7 +389,9 @@ fn open_once(
             path,
             ResolveFlags { follow_final: !flags.has_nofollow(), empty_path: false, require_dir: flags.has_directory() },
         )?;
-        return Ok(Some((OpenGuard::try_new(resolved.inode)?, path_str)));
+        let guard = OpenGuard::try_new(resolved.inode)?;
+        let path_str = guard.inode().pseudo_path().map(Arc::from).unwrap_or(path_str);
+        return Ok(Some((guard, path_str)));
     }
 
     let inode = if flags.has_creat() {
@@ -549,7 +551,7 @@ fn open_once(
                     if symlink_depth > MAX_SYMLINK_DEPTH {
                         return Err(VfsError::Loop);
                     }
-                    if let Some(magic_target) = resolve_and_unify_magic_target(env, &existing) {
+                    if let Some(magic_target) = resolve_and_unify_magic_target(env, &existing)? {
                         let resolved = cross_mounts_down(env, magic_target);
                         if target.has_trailing_slash && resolved.inode_type() != InodeType::Dir {
                             return Err(VfsError::NotDir);
@@ -598,16 +600,13 @@ fn open_once(
     if inode.inode_type() == InodeType::Dir && (flags.is_writable() || flags.has_trunc() || flags.has_creat()) {
         return Err(VfsError::IsDir);
     }
-    // A special file is written through, not on, its filesystem: no `-EROFS`
-    // (`InodeType::is_special`, as Linux's `do_dentry_open` skips
-    // `mnt_want_write` for one), as `check_access` agrees.
+    // Shared write-open policy check (`check_write_policy`, matching
+    // `check_access`): special files pass, read-only mounts fail `-EROFS`
+    // unless `SkipRoMount`, and `Immutable` inodes fail `-EPERM`.
     #[cfg(test)]
     inode.at_rofs_check();
-    if !inode.inode_type().is_special()
-        && env.fs_read_only(inode.dev_id())
-        && (flags.is_writable() || flags.has_trunc())
-    {
-        return Err(VfsError::RoFs);
+    if flags.is_writable() || flags.has_trunc() {
+        check_write_policy(env, &*inode, true)?;
     }
     // The open reference, then the last liveness check (inside `try_new`),
     // then the truncate: never a truncate of, or a guard on, a freed inode.
@@ -628,6 +627,7 @@ fn open_once(
         return Err(e);
     }
 
+    let path_str = guard.inode().pseudo_path().map(Arc::from).unwrap_or(path_str);
     Ok(Some((guard, path_str)))
 }
 

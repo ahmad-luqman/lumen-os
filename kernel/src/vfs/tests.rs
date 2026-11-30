@@ -207,23 +207,192 @@ crate::ktest!(
 
 crate::ktest!(
     fn vfs_tmp_quota_check_passes_with_scarce_frames() {
-        // #507: `check_tmp` must not depend on 32 MiB of free physical frames.
-        // Hold frames until at most half `/tmp`'s 32 MiB quota remains so any
-        // regression that tries to fill `/tmp` hits `NoMem` regardless of
-        // `.ktests` link order.
+        // #507, #510: `check_tmp` must not depend on 32 MiB of free physical
+        // frames. Hold frames until at most half `/tmp`'s 32 MiB quota in free
+        // frames remains (`TMPFS_DEFAULT_QUOTA_PAGES / 2` free frames),
+        // chaining the held frames through their own first 8 bytes so the
+        // kernel heap does not grow permanently.
         use crate::mm::frame;
+        use lumen_mm::{PhysAddr, PhysFrame};
+
+        const EMPTY_LINK: u64 = u64::MAX;
+        struct FrameChain {
+            head: Option<PhysFrame>,
+            count: usize,
+        }
+        impl FrameChain {
+            fn push(&mut self, owned: frame::OwnedFrame) {
+                let f = owned.into_raw();
+                let next = self.head.map_or(EMPTY_LINK, |p| p.start().as_u64());
+                // SAFETY: `f` is an exclusively owned 4 KiB frame mapped in
+                // the HHDM, aligned to 4096 (>= align_of::<u64>()), and its
+                // first 8 bytes store the intrusive singly-linked next pointer.
+                unsafe {
+                    crate::mm::phys_to_virt(f.start()).as_mut_ptr::<u64>().write(next);
+                }
+                self.head = Some(f);
+                self.count += 1;
+            }
+        }
+        impl Drop for FrameChain {
+            fn drop(&mut self) {
+                let mut cur = self.head.take();
+                while let Some(f) = cur {
+                    // SAFETY: `f` came from `push`, is exclusively owned by
+                    // this chain, and is mapped in the HHDM; we read `next`
+                    // before returning `f` to the frame allocator.
+                    let next = unsafe { crate::mm::phys_to_virt(f.start()).as_ptr::<u64>().read() };
+                    cur = (next != EMPTY_LINK)
+                        .then(|| PhysFrame::containing(PhysAddr::new(next).expect("stored physical frame address")));
+                    // SAFETY: `f` was exclusively owned via `OwnedFrame::into_raw`
+                    // and is no longer accessed after reading `next`.
+                    drop(unsafe { frame::OwnedFrame::from_raw(f) });
+                }
+            }
+        }
+
         const TARGET_FREE: usize = page_cache::TMPFS_DEFAULT_QUOTA_PAGES / 2;
-        let mut held = Vec::new();
+        let mut held = FrameChain { head: None, count: 0 };
         while frame::free_frames() > TARGET_FREE {
-            held.try_reserve(1).map_err(|_| "heap out of memory holding frames")?;
             held.push(frame::alloc_owned().ok_or("frames ran out")?);
         }
+        log::debug!(
+            target: "vfs",
+            "vfs_tmp_quota_check_passes_with_scarce_frames: held {} frames ({} free)",
+            held.count,
+            frame::free_frames()
+        );
         let res = check_tmp();
         drop(held);
         if let Err(err) = res {
             log::error!(target: "vfs", "check_tmp under scarce frames: {err}");
             return Err("check_tmp failed under scarce frames (its reason is logged above)");
         }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn vfs_check_tmp_cleanup_and_error_reporting() {
+        // #510: every error path in `check_tmp` leaves neither
+        // `TMP_CHECK_PATH` nor a quota charge behind, reports cleanup
+        // unlink errors alongside primary errors, and `O_EXCL` fails clearly
+        // with `Exist` when `TMP_CHECK_PATH` already exists.
+        use crate::{kassert, kassert_eq};
+
+        // Always reset the fault mask and remove any leftover file on exit so
+        // an early assertion failure cannot cascade into `Exist` in later tests.
+        struct CleanupGuard;
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                set_tmp_faults(0);
+                let _ = unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false);
+            }
+        }
+        let _guard = CleanupGuard;
+
+        let tmp_used = || -> Result<usize, &'static str> {
+            TABLES
+                .mounts_with_fs()
+                .into_iter()
+                .find(|(m, _)| m.mount_path == "/tmp")
+                .and_then(|(_, fs)| tmpfs::quota_use(fs.as_ref()))
+                .map(|q| q.used_bytes)
+                .ok_or("/tmp quota missing")
+        };
+        let hello_exists = || resolve_path_from_root(TMP_CHECK_PATH).is_ok();
+
+        let base_used = tmp_used()?;
+        kassert!(!hello_exists());
+
+        // 1. `from_opened` failure unlinks the created file and restores quota.
+        set_tmp_faults(TMP_FAULT_FROM_OPENED);
+        let res = check_tmp();
+        set_tmp_faults(0);
+        kassert!(matches!(&res, Err(e) if e.contains("open file /tmp/hello_tmp.txt: Inval")));
+        kassert!(!hello_exists());
+        kassert_eq!(tmp_used()?, base_used);
+
+        // 2. `from_opened` + cleanup unlink failure reports both errors, and
+        //    leaves the created file's inode+entry quota charged until unlinked
+        //    (proving case 1 catches a missing cleanup unlink as a quota leak).
+        set_tmp_faults(TMP_FAULT_FROM_OPENED | TMP_FAULT_CLEANUP_UNLINK);
+        let res = check_tmp();
+        set_tmp_faults(0);
+        kassert!(matches!(
+            &res,
+            Err(e) if e.contains("open file /tmp/hello_tmp.txt: Inval")
+                && e.contains("cleanup unlink /tmp/hello_tmp.txt: Io")
+        ));
+        kassert!(hello_exists());
+        kassert!(tmp_used()? > base_used);
+        unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false).map_err(|_| "cleanup hello_tmp after fault")?;
+        kassert_eq!(tmp_used()?, base_used);
+
+        // 3. Write failure still unlinks the file and releases its quota.
+        set_tmp_faults(TMP_FAULT_WRITE);
+        let res = check_tmp();
+        set_tmp_faults(0);
+        kassert!(matches!(&res, Err(e) if e.contains("write /tmp/hello_tmp.txt: Io")));
+        kassert!(!hello_exists());
+        kassert_eq!(tmp_used()?, base_used);
+
+        // 4. Both write and unlink failing reports both errors.
+        set_tmp_faults(TMP_FAULT_WRITE | TMP_FAULT_UNLINK);
+        let res = check_tmp();
+        set_tmp_faults(0);
+        kassert!(matches!(
+            &res,
+            Err(e) if e.contains("write /tmp/hello_tmp.txt: Io") && e.contains("unlink /tmp/hello_tmp.txt: RoFs")
+        ));
+        kassert!(hello_exists());
+        kassert!(tmp_used()? > base_used);
+        unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false).map_err(|_| "cleanup hello_tmp after dual fault")?;
+        kassert_eq!(tmp_used()?, base_used);
+
+        // 5. Write succeeds but unlink fails: reports the unlink error and
+        //    leaves the written page charged until removed.
+        set_tmp_faults(TMP_FAULT_UNLINK);
+        let res = check_tmp();
+        set_tmp_faults(0);
+        kassert!(matches!(
+            &res,
+            Err(e) if e.contains("unlink /tmp/hello_tmp.txt: RoFs") && !e.contains("write ")
+        ));
+        kassert!(hello_exists());
+        kassert!(tmp_used()? >= base_used + page_cache::PAGE_SIZE);
+        unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false)
+            .map_err(|_| "cleanup hello_tmp after unlink fault")?;
+        kassert_eq!(tmp_used()?, base_used);
+
+        // 6. Error after write+unlink (while detached with a charged page) drops
+        //    the open file and returns both the entry and page charge.
+        set_tmp_faults(TMP_FAULT_AFTER_DETACH);
+        let res = check_tmp();
+        set_tmp_faults(0);
+        kassert!(matches!(&res, Err(e) if e.contains("injected failure after detach")));
+        kassert!(!hello_exists());
+        kassert_eq!(tmp_used()?, base_used);
+
+        // 7. Pre-existing `TMP_CHECK_PATH` fails clearly with `Exist` (mentioning
+        //    `vfstest write`) and leaves the pre-existing file intact.
+        let (pre, _) = open_inode(
+            &TABLES,
+            None,
+            TMP_CHECK_PATH.as_bytes(),
+            OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_EXCL),
+            0o644,
+            0,
+        )
+        .map_err(|_| "create pre-existing hello_tmp")?;
+        pre.write_at(0, b"keep-me").map_err(|_| "write pre-existing")?;
+        drop(pre);
+        let res = check_tmp();
+        let kept = resolve_path_from_root(TMP_CHECK_PATH).and_then(|n| read_all_inode(&n));
+        unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false).map_err(|_| "unlink pre-existing")?;
+        kassert!(matches!(&res, Err(e) if e.contains("Exist") && e.contains("vfstest write")));
+        kassert_eq!(kept, Ok(b"keep-me".to_vec()));
+        kassert_eq!(tmp_used()?, base_used);
         Ok(())
     }
 );
