@@ -119,6 +119,14 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, _arg3: u64, _arg4: u64, _arg5: u
 }
 
 fn statfs(dev: lumen_vfs::DevId, buf: UserPtr) -> Result<u64, u32> {
+    if dev == lumen_vfs::DevId::NSFS {
+        // Linux v6.12 `fs/nsfs.c` (`nsfs_ops.statfs = simple_statfs`): `nsfs`
+        // is an unmounted kernel-internal pseudo-filesystem (`SB_NOUSER`, not
+        // `SB_RDONLY`), so `statfs`/`fstatfs` return `NSFS_MAGIC` (`0x6e736673`).
+        let stats = lumen_vfs::fs::StatFs { magic: lumen_vfs::fs::StatFs::NSFS, ..Default::default() };
+        write_words(buf, stats.words(dev, false))?;
+        return Ok(0);
+    }
     let fs = crate::vfs::tables().fs_by_dev(dev).ok_or(errno::ENODEV)?;
     let stats = fs.statfs().map_err(VfsError::to_errno)?;
     write_words(buf, stats.words(dev, fs.read_only()))?;
@@ -267,6 +275,11 @@ fn read_cap_pid(header: UserPtr) -> Result<i32, u32> {
     unsafe { super::copy_pod_from_user(pid_addr) }.map_err(|_| errno::EFAULT)
 }
 
+/// Byte length of `count` `__user_cap_data_struct` entries (`1` for v1, `2` for v2/v3).
+const fn cap_bytes(count: usize) -> usize {
+    count * core::mem::size_of::<general::__user_cap_data_struct>()
+}
+
 /// `capget(hdrp, datap)` (125): Linux v6.12 `kernel/capability.c::capget`.
 ///
 /// Every process in Lumen is root until M11 and reports fixed root capability
@@ -287,10 +300,10 @@ pub(super) fn sys_capget(header: UserPtr, dataptr: UserPtr) -> u64 {
         if pid != 0 && !process::id_exists(pid as u32) {
             return Err(errno::ESRCH);
         }
-        let byte_len = tocopy * core::mem::size_of::<general::__user_cap_data_struct>();
         // SAFETY: `__user_cap_data_struct` is three `u32` fields with no
-        // padding (asserted at compile time) and `tocopy <= CAP_ROOT_DATA.len()`.
-        let bytes = unsafe { core::slice::from_raw_parts(CAP_ROOT_DATA.as_ptr().cast::<u8>(), byte_len) };
+        // padding and `tocopy <= CAP_ROOT_DATA.len()` (both asserted at
+        // compile time below).
+        let bytes = unsafe { core::slice::from_raw_parts(CAP_ROOT_DATA.as_ptr().cast::<u8>(), cap_bytes(tocopy)) };
         user::copy_to_user(dataptr.addr(), bytes).map_err(|_| errno::EFAULT)?;
         Ok(0)
     })())
@@ -313,14 +326,15 @@ pub(super) fn sys_capset(header: UserPtr, dataptr: UserPtr) -> u64 {
             return Err(errno::EPERM);
         }
         let mut data = [general::__user_cap_data_struct { effective: 0, permitted: 0, inheritable: 0 }; 2];
-        let byte_len = tocopy * core::mem::size_of::<general::__user_cap_data_struct>();
         // SAFETY: `__user_cap_data_struct` is three `u32` fields with no
-        // padding, every bit pattern is valid, and `tocopy <= data.len()`.
-        let bytes = unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), byte_len) };
+        // padding, every bit pattern is valid, and `tocopy <= data.len()`
+        // (asserted at compile time below).
+        let bytes = unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), cap_bytes(tocopy)) };
         user::copy_from_user(bytes, dataptr.addr()).map_err(|_| errno::EFAULT)?;
-        let effective = (u64::from(data[0].effective) | (u64::from(data[1].effective) << 32)) & CAP_FULL_SET;
-        let permitted = (u64::from(data[0].permitted) | (u64::from(data[1].permitted) << 32)) & CAP_FULL_SET;
-        let inheritable = (u64::from(data[0].inheritable) | (u64::from(data[1].inheritable) << 32)) & CAP_FULL_SET;
+        let join = |lo: u32, hi: u32| (u64::from(lo) | (u64::from(hi) << 32)) & CAP_FULL_SET;
+        let effective = join(data[0].effective, data[1].effective);
+        let permitted = join(data[0].permitted, data[1].permitted);
+        let inheritable = join(data[0].inheritable, data[1].inheritable);
         if effective == CAP_FULL_SET && permitted == CAP_FULL_SET && inheritable == 0 {
             Ok(0)
         } else {
@@ -334,6 +348,8 @@ const _: () = {
     assert!(core::mem::size_of::<general::statfs>() == 15 * 8);
     assert!(core::mem::size_of::<crate::linux::system::sysinfo>() == 14 * 8);
     assert!(core::mem::size_of::<general::__user_cap_data_struct>() == 3 * 4);
+    assert!(general::_LINUX_CAPABILITY_U32S_1 as usize <= CAP_ROOT_DATA.len());
+    assert!(general::_LINUX_CAPABILITY_U32S_3 as usize <= CAP_ROOT_DATA.len());
     assert!(CAP_FULL_SET == 0x0000_01ff_ffff_ffff);
 };
 

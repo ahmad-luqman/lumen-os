@@ -7,7 +7,7 @@ use core::fmt;
 use crate::error::VfsError;
 use crate::locks::AdvisoryLocks;
 use crate::poll::Pollable;
-use crate::types::{DevId, DirEntry, Ino, InodeType, Metadata, RenameFlags, SetTime};
+use crate::types::{DevId, DirEntry, Ino, InodeType, Metadata, RenameFlags, SetTime, WritePolicy};
 
 /// Mounted filesystem interface (`ext4`, `tmpfs`, `devfs`, `procfs`).
 pub trait FileSystem: Send + Sync {
@@ -157,32 +157,26 @@ pub trait VfsInode: Send + Sync {
     }
 
     /// Magic symlink target override (e.g. `/proc/<pid>/fd/*`, `/proc/<pid>/ns/net`).
-    /// When `Some`, path traversal jumps directly to the returned inode while
-    /// `readlink()` continues to return the link's path bytes.
-    fn resolve_magic_link(&self) -> Option<Arc<dyn VfsInode>> {
+    /// - `None`: ordinary symlink; path traversal falls back to `readlink()`.
+    /// - `Some(Ok(inode))`: jump directly to `inode` while keeping `readlink()` textual.
+    /// - `Some(Err(err))`: fail traversal with `err` without falling back to `readlink()`.
+    fn resolve_magic_link(&self) -> Option<Result<Arc<dyn VfsInode>, VfsError>> {
         None
     }
 
-    /// True if the inode is immutable (Linux `S_IMMUTABLE`, e.g. `nsfs`
-    /// namespace inodes): opening for writing or with `O_TRUNC` (and
-    /// `access(..., W_OK)`) fails with `EPERM`, even for root.
-    fn is_immutable(&self) -> bool {
-        false
-    }
-
-    /// True for a writable virtual control file on a read-only
-    /// pseudo-filesystem (e.g. `procfs`'s `/proc/<pid>/{uid_map,gid_map}`):
-    /// `open` and `access` skip the read-only mount `-EROFS` check so the
-    /// inode's own `write_at` handles (or refuses) writes.
-    fn allows_write_open(&self) -> bool {
-        false
+    /// Write-open and `access(..., W_OK)` policy for this inode (default:
+    /// [`WritePolicy::Normal`]). Evaluated by `resolve::check_write_policy`
+    /// for both `open_once` and `check_access`.
+    fn write_policy(&self) -> WritePolicy {
+        WritePolicy::Normal
     }
 
     /// Synthetic display path for `/proc/<pid>/fd/<n>` (e.g. `net:[4026531840]`
-    /// for `nsfs` inodes, matching Linux's `ns_dname`). When `Some`,
-    /// `open_inode_guarded` stores it as the opened description's path instead
-    /// of the lookup path.
-    fn pseudo_path(&self) -> Option<Vec<u8>> {
+    /// for `nsfs` inodes, matching Linux's `ns_dname`). Used by `ops::open_once`
+    /// to set `Opened::path` (and `kernel::linux::syscall::fd::openat` to skip
+    /// prepending a relative dirfd base), which `process::process_fd_target`
+    /// and advisory-lock diagnostics then read from `OpenFile::path`.
+    fn pseudo_path(&self) -> Option<&'static [u8]> {
         None
     }
 
@@ -465,6 +459,7 @@ impl StatFs {
     pub const EXT4: u64 = 0xef53;
     pub const TMPFS: u64 = 0x0102_1994;
     pub const PROC: u64 = 0x9fa0;
+    pub const NSFS: u64 = 0x6e73_6673;
 
     /// Capacity under one shared byte quota, including charges for metadata.
     pub fn quota(limit: u64, used: u64, inode_cost: u64) -> Self {

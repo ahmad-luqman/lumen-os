@@ -18,9 +18,13 @@ use common::*;
 const USAGE: &str = "usage: m9_proc <small-syscalls>";
 
 const SYS_LSEEK: u64 = 8;
+const SYS_PREAD64: u64 = 17;
+const SYS_PWRITE64: u64 = 18;
 const SYS_FLOCK: u64 = 73;
 const SYS_CAPGET: u64 = 125;
 const SYS_CAPSET: u64 = 126;
+const SYS_STATFS: u64 = 137;
+const SYS_FSTATFS: u64 = 138;
 const SYS_GETTID: u64 = 186;
 const SYS_CLOCK_GETRES: u64 = 229;
 const SYS_WAITID: u64 = 247;
@@ -42,6 +46,7 @@ const CAP_FULL_LO: u32 = 0xffff_ffff;
 const CAP_FULL_HI: u32 = 0x0000_01ff;
 
 const AT_FDCWD: u64 = (-100i64) as u64;
+const AT_SYMLINK_NOFOLLOW: u64 = 0x100;
 const O_RDONLY: u64 = 0;
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
@@ -56,8 +61,11 @@ const WEXITED: u64 = 4;
 const WNOWAIT: u64 = 0x0100_0000;
 
 const S_IFREG: u32 = 0o100_000;
+const S_IFLNK: u32 = 0o120_000;
 /// `init_net`'s usual `ns.inum` on Linux v6.12 (`PROC_DYNAMIC_FIRST`).
 const INIT_NET_NS_INO: u64 = 4_026_531_840;
+/// Linux `NSFS_MAGIC` (`include/uapi/linux/magic.h`).
+const NSFS_MAGIC: i64 = 0x6e73_6673;
 
 const SEEK_SET: u64 = 0;
 const SEEK_CUR: u64 = 1;
@@ -663,7 +671,8 @@ fn check_capget_capset() -> R {
     // 5b. Unreaped zombie pid -> 0; once reaped -> -ESRCH.
     let child = ok("fork for zombie capget", sys(SYS_FORK, [0; 6]))?;
     if child == 0 {
-        // SAFETY: child exits immediately to become an unreaped zombie.
+        // SAFETY: single-threaded child immediately after `fork`; `_exit`
+        // terminates the process directly without unwinding or allocating.
         unsafe { _exit(0) };
     }
     let mut siginfo = [0u8; 128];
@@ -730,6 +739,17 @@ fn check_proc_id_map_and_ns() -> R {
 
         let wfd = open_path(path, O_WRONLY, 0)?;
         let payload = b"0 0 1\n";
+        let page = [b' '; PAGE_SIZE];
+        eq(
+            "id_map pwrite nonzero offset EINVAL",
+            sys(SYS_PWRITE64, [wfd as u64, payload.as_ptr() as u64, payload.len() as u64, 1, 0, 0]),
+            EINVAL,
+        )?;
+        eq(
+            "id_map write PAGE_SIZE EINVAL",
+            sys(SYS_WRITE, [wfd as u64, page.as_ptr() as u64, page.len() as u64, 0, 0, 0]),
+            EINVAL,
+        )?;
         eq(
             "id_map write EPERM",
             sys(SYS_WRITE, [wfd as u64, payload.as_ptr() as u64, payload.len() as u64, 0, 0, 0]),
@@ -798,7 +818,25 @@ fn check_proc_id_map_and_ns() -> R {
         sys(SYS_READ, [ns_fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]),
         EINVAL,
     )?;
+    eq(
+        "pread64 ns/net EINVAL",
+        sys(SYS_PREAD64, [ns_fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]),
+        EINVAL,
+    )?;
+    eq(
+        "pwrite64 ns/net EBADF",
+        sys(SYS_PWRITE64, [ns_fd as u64, buf.as_ptr() as u64, buf.len() as u64, 0, 0, 0]),
+        EBADF,
+    )?;
     eq("lseek ns/net ESPIPE", sys(SYS_LSEEK, [ns_fd as u64, 0, SEEK_CUR, 0, 0, 0]), ESPIPE)?;
+
+    // fstatfs(ns_fd) and statfs("/proc/self/ns/net") return NSFS_MAGIC (0x6e736673).
+    let mut sfs = [0i64; 15];
+    eq("fstatfs ns/net", sys(SYS_FSTATFS, [ns_fd as u64, sfs.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
+    eq("fstatfs ns/net magic", sfs[0], NSFS_MAGIC)?;
+    sfs = [0i64; 15];
+    eq("statfs ns/net", sys(SYS_STATFS, [ns_path.as_ptr() as u64, sfs.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
+    eq("statfs ns/net magic", sfs[0], NSFS_MAGIC)?;
 
     // Shared inode identity: flock on ns_fd blocks ns_fd2.
     eq("flock ns_fd LOCK_EX", sys(SYS_FLOCK, [ns_fd as u64, LOCK_EX, 0, 0, 0, 0]), 0)?;
@@ -817,7 +855,8 @@ fn check_proc_id_map_and_ns() -> R {
     // Unreaped zombie: `/proc/<zombie>/ns/net` gives `-ENOENT` (Linux `exit_task_namespaces`).
     let child = ok("fork for zombie ns/net", sys(SYS_FORK, [0; 6]))?;
     if child == 0 {
-        // SAFETY: child exits immediately to become an unreaped zombie.
+        // SAFETY: single-threaded child immediately after `fork`; `_exit`
+        // terminates the process directly without unwinding or allocating.
         unsafe { _exit(0) };
     }
     let mut siginfo = [0u8; 128];
@@ -845,11 +884,19 @@ fn check_proc_id_map_and_ns() -> R {
     }
     let zsuf = b"/ns/net\0";
     zpath[zp..zp + zsuf.len()].copy_from_slice(zsuf);
+    // Unreaped zombie: `lstat(/proc/<zombie>/ns/net)` succeeds (symlink 0777),
+    // while `readlink` and `open` return `-ENOENT` (Linux `exit_task_namespaces`).
+    let mut zst = [0u8; 144];
+    let r_lstat =
+        sys(SYS_NEWFSTATAT, [AT_FDCWD, zpath.as_ptr() as u64, zst.as_mut_ptr() as u64, AT_SYMLINK_NOFOLLOW, 0, 0]);
     let r_readlink =
         sys(SYS_READLINKAT, [AT_FDCWD, zpath.as_ptr() as u64, link.as_mut_ptr() as u64, link.len() as u64, 0, 0]);
     let r_open = sys(SYS_OPENAT, [AT_FDCWD, zpath.as_ptr() as u64, O_RDONLY, 0, 0, 0]);
     let mut status = 0i32;
     eq("wait4 reap zombie ns/net", sys(SYS_WAIT4, [child as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), child)?;
+    eq("zombie ns/net lstat ok", r_lstat, 0)?;
+    let z_mode = u32::from_le_bytes(zst[24..28].try_into().unwrap());
+    eq("zombie ns/net lstat mode", i64::from(z_mode), i64::from(S_IFLNK | 0o777))?;
     eq("zombie ns/net readlink ENOENT", r_readlink, ENOENT)?;
     eq("zombie ns/net open ENOENT", r_open, ENOENT)
 }

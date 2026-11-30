@@ -256,6 +256,12 @@ impl KernelFile {
         Ok(file)
     }
 
+    /// True when this open file refers to a kernel `nsfs` namespace inode
+    /// (`DevId::NSFS`), which has no read/write/seek file operations in Linux.
+    pub fn is_nsfs(&self) -> bool {
+        self.inode().dev_id() == lumen_vfs::DevId::NSFS
+    }
+
     /// Attach an opened FIFO/pipe end before installing into an FD table.
     pub fn attach_pipe_end(&mut self, end: crate::linux::pipe::PipeEnd) {
         debug_assert!(self.obj.is_none());
@@ -2286,9 +2292,10 @@ pub fn has_pid(pid: u32) -> bool {
     active(pid).is_some()
 }
 
-/// True if `pid` is a non-init process that has not yet exited its namespaces
-/// (false for unreaped zombies and once `release_resources` has run during
-/// exit, matching Linux's `exit_task_namespaces`).
+/// True if `pid` is a process other than pid 1 (the kernel's, never in
+/// `/proc`) that has not yet exited its namespaces — false for unreaped
+/// zombies and once `mm`, `files` and `fs` are all released (`released()`),
+/// matching Linux's `exit_task_namespaces`.
 pub fn has_namespaces(pid: u32) -> bool {
     if pid == INIT_PID {
         return false;
@@ -2358,6 +2365,11 @@ pub type FdTarget = (Option<Arc<dyn VfsInode>>, Vec<u8>);
 /// Snapshot `/proc/<pid>/fd/<fd>`'s [`FdTarget`], ` (deleted)` added to the
 /// path once unlinked.
 ///
+/// Pseudo-filesystem inodes with a [`VfsInode::pseudo_path`] (such as `nsfs`)
+/// already store that name in `file.path` at open time (`ops::open_once`,
+/// preserved by `syscall::fd::openat`), so reading `file.path` surfaces it
+/// directly without a second override here.
+///
 /// Releases every lock before inspecting `VfsInode::stat()` or dropping
 /// the file it cloned.
 pub fn process_fd_target(pid: u32, fd: i32) -> Option<FdTarget> {
@@ -2365,9 +2377,6 @@ pub fn process_fd_target(pid: u32, fd: i32) -> Option<FdTarget> {
     let inode = Arc::clone(file.inode());
     let mut path = file.path.to_vec();
     drop(file);
-    if let Some(pseudo) = inode.pseudo_path() {
-        return Some((Some(inode), pseudo));
-    }
     let unlinked = inode.is_detached() || inode.stat().ok().is_some_and(|m| m.nlink == 0);
     if unlinked && !path.ends_with(lumen_vfs::DELETED_SUFFIX) {
         path.extend_from_slice(lumen_vfs::DELETED_SUFFIX);
@@ -4344,19 +4353,14 @@ pub(crate) fn with_test_child_lifecycle<S>(
     let live_res = on_live(pid);
     release.complete();
     handle.join();
-    let zombie_res = match live_res {
-        Ok(mut state) => match on_zombie(pid, &mut state) {
-            Ok(()) => Ok(state),
-            Err(e) => Err(e),
-        },
-        Err(e) => Err(e),
-    };
-    let report =
-        wait_child(wait4_request(pid as i32, 0).map_err(|_| "request")?).map_err(|_| "wait")?.ok_or("no child exit")?;
-    if report.status().word() != 0 {
-        return Err("test child exit status");
-    }
+    let zombie_res = live_res.and_then(|mut state| on_zombie(pid, &mut state).map(|()| state));
+    let reap_res = wait4_request(pid as i32, 0)
+        .map_err(|_| "request")
+        .and_then(|req| wait_child(req).map_err(|_| "wait"))
+        .and_then(|r| r.ok_or("no child exit"))
+        .and_then(|report| if report.status().word() == 0 { Ok(()) } else { Err("test child exit status") });
     let state = zombie_res?;
+    reap_res?;
     on_reaped(pid, state)
 }
 

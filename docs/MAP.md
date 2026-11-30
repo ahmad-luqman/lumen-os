@@ -426,11 +426,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `linux/syscall/fd.rs`, `pread64`/`pwrite64` `-ESPIPE` in `linux/syscall/io.rs`,
   and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`)
   and `vfs/procfs.rs` (`self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,uid_map}`, `cpuinfo`,
-  `meminfo`, `mounts`, `version`; `uid_map`/`gid_map` mode `0644` with write
-  opens returning `-EPERM` on write, `ns/net` resolving to one shared
-  immutable `DevId::NSFS` (`0:10`) inode with `-EINVAL` read, `-EPERM` write
-  open, `-ESPIPE` seek/pread, `net:[4026531840]` fd link, and zombie `-ENOENT`,
-  #537, #549; `mounts`: an errored ext4 volume
+  `meminfo`, `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
+  opens succeed; writes return `-EINVAL` on nonzero offset or `>= PAGE_SIZE`,
+  then `-EPERM`; `ns/net` resolving to one kernel-wide shared immutable
+  `DevId::NSFS` (`0:10`) inode (`INIT_NET_NS`) with `-EINVAL` read/`pread64`,
+  `-EBADF` `pwrite64` on `O_RDONLY` fd, `-EPERM` write open, `-ESPIPE` `lseek`,
+  `NSFS_MAGIC` on `statfs`/`fstatfs`, `net:[4026531840]` fd link, zombie
+  `lstat`/lookup/readdir succeeding while `readlink`/follow return `-ENOENT`,
+  and held link after reap returning `-EACCES`, #537, #549; `mounts`: an errored
+  ext4 volume
   `ro,errors=remount-ro`, `format_mounts_of`, #349; `/proc/<pid>/maps` from
   `AddressSpace::format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/exe`
   updated on `execve`, #381; the node
@@ -977,11 +981,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   call saying what it `released`: `FlockOutcome`, `RecordLockOutcome`,
   whose `WouldBlock` alone names the holder; `PosixWaitGraph`, who waits
   for whom, for `EDEADLK`, its search's `WaitSearch`),
-  `procfs` (`/proc`'s `ProcKind`s, their inode numbers, types, modes, write/
-  immutability flags, and `is_live` predicates (#549), `ProcFd`:
+  `procfs` (`/proc`'s `ProcKind`s, their inode numbers, types, modes,
+  `WritePolicy`, `INIT_NET_NS_NAME`, and `is_live` predicates (#549), `ProcFd`:
   an fd in `0..MAX_FDS`, `ProcFd::parse`, and `parse_canonical_u32`: one
-  name per number), `DevId::NSFS` (`0:10`) and `VfsInode::{is_immutable,
-  allows_write_open, pseudo_path}` (#549), `pseudo` (what devfs and procfs share: `fill_readdir`,
+  name per number), `DevId::NSFS` (`0:10`), `StatFs::NSFS`, `WritePolicy`, and
+  `VfsInode::{write_policy, pseudo_path}` (#549), `pseudo` (what devfs and procfs share: `fill_readdir`,
   a listing keyed by entry, and `fixed_namespace_ops!`, the seven namespace
   operations each `-EROFS`), `ext4` (#292, #294: what the ext4 adapter encodes and
   decodes itself, a device node's `i_block` as `st_rdev` and Linux's signed times

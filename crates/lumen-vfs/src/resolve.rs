@@ -8,7 +8,7 @@ use core::fmt;
 use crate::error::VfsError;
 use crate::fs::VfsInode;
 use crate::mount::VfsCacheOps;
-use crate::types::{AccessMask, Escaped, InodeType};
+use crate::types::{AccessMask, Escaped, InodeType, WritePolicy};
 use crate::{MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX};
 
 /// Upper bound on bounded `InodeCache` race retries.
@@ -216,25 +216,32 @@ pub(crate) fn resolve_global_root(env: &dyn VfsCacheOps) -> Result<Arc<dyn VfsIn
 
 /// Resolve a magic symlink on `link_inode`, capturing `cache_gens()` before
 /// `resolve_magic_link()` so concurrent unlinks/`ino` reuse are detected, and
-/// unify the live target in `InodeCache` with bounded retries.
+/// unify a cacheable live target in `InodeCache` with bounded retries.
+///
+/// A detached or `!cacheable()` target (e.g. an unmounted `nsfs`/`pipefs`/
+/// `sockfs`/`anon_inodefs` inode) is returned as is without consulting
+/// `InodeCache`. `Some(Err(e))` stops resolution immediately with `Err(e)`
+/// without falling back to textual `readlink()`.
 pub(crate) fn resolve_and_unify_magic_target(
     env: &dyn VfsCacheOps,
     link_inode: &Arc<dyn VfsInode>,
-) -> Option<Arc<dyn VfsInode>> {
+) -> Result<Option<Arc<dyn VfsInode>>, VfsError> {
     let mut first_target: Option<Arc<dyn VfsInode>> = None;
     for attempt in 0..=MAX_INODE_RACE_RETRIES {
         let (_, since_gen) = env.cache_gens();
-        let Some(magic_target) = link_inode.resolve_magic_link() else {
-            return if attempt > 0 { first_target } else { None };
+        let magic_target = match link_inode.resolve_magic_link() {
+            None => return Ok(if attempt > 0 { first_target } else { None }),
+            Some(Err(e)) => return if attempt > 0 { Ok(first_target) } else { Err(e) },
+            Some(Ok(target)) => target,
         };
         if magic_target.is_detached() || !magic_target.cacheable() {
-            return Some(first_target.unwrap_or(magic_target));
+            return Ok(Some(first_target.unwrap_or(magic_target)));
         }
         match env.inode_get_or_insert_if_fresh(magic_target, since_gen) {
-            Ok(unified) => return Some(unified),
+            Ok(unified) => return Ok(Some(unified)),
             Err(stale) => {
                 if stale.is_detached() {
-                    return Some(first_target.unwrap_or(stale));
+                    return Ok(Some(first_target.unwrap_or(stale)));
                 }
                 if first_target.is_none() {
                     first_target = Some(stale);
@@ -242,7 +249,7 @@ pub(crate) fn resolve_and_unify_magic_target(
             }
         }
     }
-    first_target
+    Ok(first_target)
 }
 
 /// The parent a removed directory `dir` was removed from, as Linux's
@@ -564,7 +571,7 @@ fn resolve_path_inner(
                 return Err(VfsError::Loop);
             }
 
-            if let Some(magic_target) = resolve_and_unify_magic_target(env, &child) {
+            if let Some(magic_target) = resolve_and_unify_magic_target(env, &child)? {
                 if is_last
                     && magic_target.inode_type() != InodeType::Dir
                     && let Some(identity) = identity.as_deref_mut()
@@ -830,6 +837,25 @@ fn find_child_name_in_dir(parent: &Arc<dyn VfsInode>, target_ino: u64) -> Result
     }
 }
 
+/// Shared write-open / `access(..., W_OK)` policy check for `open_once` and
+/// `check_access`: special files pass (`InodeType::is_special`); otherwise a
+/// read-only mount fails with `RoFs` unless [`WritePolicy::SkipRoMount`]
+/// (matching Linux's `sb_permission` preceding `IS_IMMUTABLE`), and
+/// [`WritePolicy::Immutable`] fails with `Perm`.
+pub(crate) fn check_write_policy(env: &dyn VfsCacheOps, inode: &dyn VfsInode) -> Result<(), VfsError> {
+    if inode.inode_type().is_special() {
+        return Ok(());
+    }
+    let policy = inode.write_policy();
+    if policy != WritePolicy::SkipRoMount && env.fs_read_only(inode.dev_id()) {
+        return Err(VfsError::RoFs);
+    }
+    if policy == WritePolicy::Immutable {
+        return Err(VfsError::Perm);
+    }
+    Ok(())
+}
+
 /// Check `access(2)` / `faccessat2(2)` permissions against `inode`.
 pub fn check_access(
     env: &dyn VfsCacheOps,
@@ -845,17 +871,8 @@ pub fn check_access(
         return Ok(());
     }
 
-    // A special file passes on a read-only mount, as `open_inode` agrees
-    // (`InodeType::is_special`, as Linux's `do_faccessat`). Virtual control
-    // files (`allows_write_open`) skip `-EROFS`, and immutable inodes
-    // (`is_immutable`) refuse write access with `-EPERM`.
-    if mask.wants_write() && !inode.inode_type().is_special() {
-        if !inode.allows_write_open() && env.fs_read_only(inode.dev_id()) {
-            return Err(VfsError::RoFs);
-        }
-        if inode.is_immutable() {
-            return Err(VfsError::Perm);
-        }
+    if mask.wants_write() {
+        check_write_policy(env, &**inode)?;
     }
 
     if uid == 0 {

@@ -10067,24 +10067,33 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     #537, #549) → virtual files (`0644`, `st_size == 0`, matching Linux
     `fs/proc/base.c`) reporting Linux's initial user-namespace identity mapping
     `"         0          0 4294967295\n"` (`%10u %10u %10u\n`, matching
-    `kernel/user_namespace.c::uid_m_show`). Root may open them `O_WRONLY`/
-    `O_RDWR`/`O_TRUNC`, and writes fail with `-EPERM` (Lumen has one initial
-    user namespace with no `unshare`/`setns` to map).
+    `kernel/user_namespace.c::uid_m_show`). Write opens (`O_WRONLY`/
+    `O_RDWR`/`O_TRUNC`) succeed, and writes check `*ppos != 0 || count >= PAGE_SIZE`
+    (`-EINVAL`) before returning `-EPERM` (matching Linux's `map_write` order;
+    Lumen has one initial user namespace with no `unshare`/`setns` to map).
+    Deviation: until M11 adds per-process credentials, every process is root
+    (`0:0`), so `uid_map`/`gid_map` report fixed owner `0:0` rather than a
+    per-task `euid`/`egid`.
   - `/proc/<pid>/ns` and `/proc/<pid>/ns/net` (and via `/proc/self`, #537,
     #549) → directory (`0555`) containing the magic symlink `net` (`0777`),
     whose `readlink` returns `net:[4026531840]` (Linux v6.12's
     `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`) and whose traversal
-    (`open(..., O_RDONLY)` / `stat`) resolves to one shared immutable initial
-    network-namespace inode on unmounted `DevId::NSFS` (`0:10`, `0444`,
-    `ino == 4026531840`, shared `Arc` across all lookups so advisory locks
-    conflict, `read`/`readv` `-EINVAL`, `lseek`/`pread64` `-ESPIPE`,
-    `O_WRONLY`/`O_RDWR`/`O_TRUNC` `-EPERM`, and `readlink(/proc/<pid>/fd/N)`
-    returning `net:[4026531840]`). After a process exits (including while it is
-    an unreaped zombie), `/proc/<pid>/ns/net` returns `-ENOENT` (matching Linux
-    after `exit_task_namespaces`). Deviation: Lumen has one initial network
+    (`open(..., O_RDONLY)` / `stat`) resolves to one kernel-wide shared
+    immutable initial network-namespace inode on unmounted `DevId::NSFS`
+    (`0:10`, `0444`, `ino == 4026531840`, shared `Arc` across all mounts and
+    lookups so advisory locks conflict, `read`/`readv`/`pread64` `-EINVAL`,
+    `pwrite64` on the `O_RDONLY` fd `-EBADF`, `lseek` `-ESPIPE`,
+    `O_WRONLY`/`O_RDWR`/`O_TRUNC` `-EPERM`, `statfs`/`fstatfs` returning
+    `NSFS_MAGIC` (`0x6e736673`), and `readlink(/proc/<pid>/fd/N)` returning
+    `net:[4026531840]`). While a process is an unreaped zombie, lookup,
+    `readdir` (listing `net`), and `lstat` of `/proc/<zombie>/ns/net` succeed
+    while `readlink` and following the link (`open`, `stat`,
+    `resolve_magic_link`) return `-ENOENT` (matching Linux's
+    `proc_ns_dir_lookup`/`proc_ns_dir_readdir` and `exit_task_namespaces`);
+    after reap, `readlink` and following a held link return `-EACCES`
+    (`get_proc_task` fails). Deviation: Lumen has one initial network
     namespace with no `unshare`/`setns`, so every live process resolves to the
-    same initial net-namespace inode, and `nsfs` is an unmounted internal
-    device (no `fstatfs` `NSFS_MAGIC` mount entry).
+    same initial net-namespace inode.
 
 ### Boot mount sequence and shell commands (M7)
 

@@ -265,6 +265,21 @@ impl fmt::Debug for DirEntry {
     }
 }
 
+/// Write-open and `access(..., W_OK)` policy for an inode on a mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WritePolicy {
+    /// Normal inode: write/truncate opens fail with `RoFs` on a read-only mount.
+    Normal,
+    /// Writable virtual control file on a read-only pseudo-filesystem (e.g.
+    /// `procfs`'s `/proc/<pid>/{uid_map,gid_map}`): skips the read-only mount
+    /// `RoFs` check so `write_at` decides.
+    SkipRoMount,
+    /// Immutable inode (Linux `S_IMMUTABLE`, e.g. `nsfs`): write/truncate
+    /// opens and `W_OK` fail with `Perm`, after any read-only mount `RoFs`
+    /// check (Linux `sb_permission` precedes `IS_IMMUTABLE`).
+    Immutable,
+}
+
 /// File access mode (`O_RDONLY`, `O_WRONLY`, `O_RDWR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessMode {

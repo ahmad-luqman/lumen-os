@@ -47,7 +47,6 @@ fn positional_file(fd: Fd) -> Result<IoFile, u32> {
     let file = fd.file()?;
     file.require_non_path().map_err(vfs)?;
     if file.inode().is_tty()
-        || file.inode().dev_id() == lumen_vfs::DevId::NSFS
         || matches!(file.inode().inode_type(), InodeType::Fifo | InodeType::Socket | InodeType::Anon)
     {
         return Err(errno::ESPIPE);
@@ -82,6 +81,12 @@ fn pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
     file.require_readable().map_err(vfs)?;
+    // Linux v6.12 `fs/nsfs.c`: `do_dentry_open` keeps `FMODE_PREAD` while
+    // `no_llseek` clears only `FMODE_LSEEK`, so `vfs_read` rejects nsfs via
+    // `!FMODE_CAN_READ` (`-EINVAL`) rather than `-ESPIPE`.
+    if file.is_nsfs() {
+        return Err(errno::EINVAL);
+    }
     let limit = transfer_len(buf, pos, count)?;
     if file.inode().inode_type() == InodeType::Dir {
         return Err(errno::EISDIR);
@@ -132,6 +137,9 @@ fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
     file.require_writable().map_err(vfs)?;
+    if file.is_nsfs() {
+        return Err(errno::EINVAL);
+    }
     let limit = transfer_len(buf, pos, count)?;
     let append = file.status_flags() & OpenFlags::O_APPEND != 0;
     write_chunks_from_user(buf.addr(), limit, |done, chunk| {

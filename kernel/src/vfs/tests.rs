@@ -224,7 +224,7 @@ crate::ktest!(
             fn push(&mut self, owned: frame::OwnedFrame) {
                 let f = owned.into_raw();
                 let next = self.head.map_or(EMPTY_LINK, |p| p.start().as_u64());
-                // SAFETY: `owned` is an exclusively owned 4 KiB frame mapped in
+                // SAFETY: `f` is an exclusively owned 4 KiB frame mapped in
                 // the HHDM, aligned to 4096 (>= align_of::<u64>()), and its
                 // first 8 bytes store the intrusive singly-linked next pointer.
                 unsafe {
@@ -275,10 +275,21 @@ crate::ktest!(
 crate::ktest!(
     fn vfs_check_tmp_cleanup_and_error_reporting() {
         // #510: every error path in `check_tmp` leaves neither
-        // `/tmp/hello_tmp.txt` nor a quota charge behind, reports cleanup
+        // `TMP_CHECK_PATH` nor a quota charge behind, reports cleanup
         // unlink errors alongside primary errors, and `O_EXCL` fails clearly
-        // with `Exist` when `/tmp/hello_tmp.txt` already exists.
+        // with `Exist` when `TMP_CHECK_PATH` already exists.
         use crate::{kassert, kassert_eq};
+
+        // Always reset the fault mask and remove any leftover file on exit so
+        // an early assertion failure cannot cascade into `Exist` in later tests.
+        struct CleanupGuard;
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                set_tmp_faults(0);
+                let _ = unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false);
+            }
+        }
+        let _guard = CleanupGuard;
 
         let tmp_used = || -> Result<usize, &'static str> {
             TABLES
@@ -289,62 +300,86 @@ crate::ktest!(
                 .map(|q| q.used_bytes)
                 .ok_or("/tmp quota missing")
         };
-        let hello_exists = || resolve_path_from_root("/tmp/hello_tmp.txt").is_ok();
+        let hello_exists = || resolve_path_from_root(TMP_CHECK_PATH).is_ok();
 
         let base_used = tmp_used()?;
         kassert!(!hello_exists());
 
         // 1. `from_opened` failure unlinks the created file and restores quota.
-        set_tmp_check_fault(TmpCheckFault::FromOpened);
+        set_tmp_faults(TMP_FAULT_FROM_OPENED);
         let res = check_tmp();
-        set_tmp_check_fault(TmpCheckFault::None);
+        set_tmp_faults(0);
         kassert!(matches!(&res, Err(e) if e.contains("open file /tmp/hello_tmp.txt: Inval")));
         kassert!(!hello_exists());
         kassert_eq!(tmp_used()?, base_used);
 
-        // 2. `from_opened` + cleanup unlink failure reports both errors.
-        set_tmp_check_fault(TmpCheckFault::FromOpenedAndUnlink);
+        // 2. `from_opened` + cleanup unlink failure reports both errors, and
+        //    leaves the created file's inode+entry quota charged until unlinked
+        //    (proving case 1 catches a missing cleanup unlink as a quota leak).
+        set_tmp_faults(TMP_FAULT_FROM_OPENED | TMP_FAULT_CLEANUP_UNLINK);
         let res = check_tmp();
-        set_tmp_check_fault(TmpCheckFault::None);
+        set_tmp_faults(0);
         kassert!(matches!(
             &res,
-            Err(e) if e.contains("open file /tmp/hello_tmp.txt: Inval") && e.contains("cleanup unlink /tmp: Io")
+            Err(e) if e.contains("open file /tmp/hello_tmp.txt: Inval")
+                && e.contains("cleanup unlink /tmp/hello_tmp.txt: Io")
         ));
-        // Clean up the file whose unlink was faulted.
-        unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false).map_err(|_| "cleanup hello_tmp after fault")?;
+        kassert!(hello_exists());
+        kassert!(tmp_used()? > base_used);
+        unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false).map_err(|_| "cleanup hello_tmp after fault")?;
         kassert_eq!(tmp_used()?, base_used);
 
         // 3. Write failure still unlinks the file and releases its quota.
-        set_tmp_check_fault(TmpCheckFault::Write);
+        set_tmp_faults(TMP_FAULT_WRITE);
         let res = check_tmp();
-        set_tmp_check_fault(TmpCheckFault::None);
-        kassert!(matches!(&res, Err(e) if e.contains("write /tmp: Io")));
+        set_tmp_faults(0);
+        kassert!(matches!(&res, Err(e) if e.contains("write /tmp/hello_tmp.txt: Io")));
         kassert!(!hello_exists());
         kassert_eq!(tmp_used()?, base_used);
 
         // 4. Both write and unlink failing reports both errors.
-        set_tmp_check_fault(TmpCheckFault::WriteAndUnlink);
+        set_tmp_faults(TMP_FAULT_WRITE | TMP_FAULT_UNLINK);
         let res = check_tmp();
-        set_tmp_check_fault(TmpCheckFault::None);
-        kassert!(matches!(&res, Err(e) if e.contains("write /tmp: Io") && e.contains("unlink /tmp: RoFs")));
-        unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false).map_err(|_| "cleanup hello_tmp after dual fault")?;
+        set_tmp_faults(0);
+        kassert!(matches!(
+            &res,
+            Err(e) if e.contains("write /tmp/hello_tmp.txt: Io") && e.contains("unlink /tmp/hello_tmp.txt: RoFs")
+        ));
+        kassert!(hello_exists());
+        kassert!(tmp_used()? > base_used);
+        unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false).map_err(|_| "cleanup hello_tmp after dual fault")?;
         kassert_eq!(tmp_used()?, base_used);
 
-        // 5. Error after write+unlink (while detached with a charged page) drops
-        //    the open file and returns both the entry and page charge.
-        set_tmp_check_fault(TmpCheckFault::AfterDetach);
+        // 5. Write succeeds but unlink fails: reports the unlink error and
+        //    leaves the written page charged until removed.
+        set_tmp_faults(TMP_FAULT_UNLINK);
         let res = check_tmp();
-        set_tmp_check_fault(TmpCheckFault::None);
+        set_tmp_faults(0);
+        kassert!(matches!(
+            &res,
+            Err(e) if e.contains("unlink /tmp/hello_tmp.txt: RoFs") && !e.contains("write ")
+        ));
+        kassert!(hello_exists());
+        kassert!(tmp_used()? >= base_used + page_cache::PAGE_SIZE);
+        unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false)
+            .map_err(|_| "cleanup hello_tmp after unlink fault")?;
+        kassert_eq!(tmp_used()?, base_used);
+
+        // 6. Error after write+unlink (while detached with a charged page) drops
+        //    the open file and returns both the entry and page charge.
+        set_tmp_faults(TMP_FAULT_AFTER_DETACH);
+        let res = check_tmp();
+        set_tmp_faults(0);
         kassert!(matches!(&res, Err(e) if e.contains("injected failure after detach")));
         kassert!(!hello_exists());
         kassert_eq!(tmp_used()?, base_used);
 
-        // 6. Pre-existing `/tmp/hello_tmp.txt` fails clearly with `Exist` and
-        //    leaves the pre-existing file intact.
+        // 7. Pre-existing `TMP_CHECK_PATH` fails clearly with `Exist` (mentioning
+        //    `vfstest write`) and leaves the pre-existing file intact.
         let (pre, _) = open_inode(
             &TABLES,
             None,
-            b"/tmp/hello_tmp.txt",
+            TMP_CHECK_PATH.as_bytes(),
             OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_EXCL),
             0o644,
             0,
@@ -353,9 +388,9 @@ crate::ktest!(
         pre.write_at(0, b"keep-me").map_err(|_| "write pre-existing")?;
         drop(pre);
         let res = check_tmp();
-        let kept = resolve_path_from_root("/tmp/hello_tmp.txt").and_then(|n| read_all_inode(&n));
-        unlink_at(&TABLES, None, b"/tmp/hello_tmp.txt", false).map_err(|_| "unlink pre-existing")?;
-        kassert!(matches!(&res, Err(e) if e.contains("Exist")));
+        let kept = resolve_path_from_root(TMP_CHECK_PATH).and_then(|n| read_all_inode(&n));
+        unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false).map_err(|_| "unlink pre-existing")?;
+        kassert!(matches!(&res, Err(e) if e.contains("Exist") && e.contains("vfstest write")));
         kassert_eq!(kept, Ok(b"keep-me".to_vec()));
         kassert_eq!(tmp_used()?, base_used);
         Ok(())

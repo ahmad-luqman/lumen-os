@@ -104,7 +104,7 @@ pub(super) fn read_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<
     }
     // Linux v6.12 `fs/nsfs.c`: `ns_file_operations` has no read op, so
     // `vfs_read` rejects even 0-byte reads via `!FMODE_CAN_READ` (`-EINVAL`).
-    if file.inode().dev_id() == DevId::NSFS {
+    if file.is_nsfs() {
         return Err(errno::EINVAL);
     }
     let limit = count.min(MAX_SINGLE_IO as u64) as usize;
@@ -396,7 +396,7 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     file.require_readable().map_err(vfs)?;
     // Like Linux v6.12 vfs_readv's FMODE_CAN_READ check, reject epoll and nsfs
     // before importing iovecs, including empty or faulting vectors.
-    if matches!(file.anon(), Some(AnonObj::Epoll(_))) || file.inode().dev_id() == DevId::NSFS {
+    if matches!(file.anon(), Some(AnonObj::Epoll(_))) || file.is_nsfs() {
         return Err(errno::EINVAL);
     }
     let iovs = copy_iovecs(iov.addr(), iovcnt)?;
@@ -687,7 +687,7 @@ fn lseek(fd: Fd, delta: i64, whence: u32) -> Result<u64, u32> {
     let file = fd.file()?;
     let _pos = file.lock_pos();
     file.require_non_path().map_err(vfs)?;
-    if file.inode().is_tty() || file.inode().dev_id() == DevId::NSFS {
+    if file.inode().is_tty() || file.is_nsfs() {
         return Err(errno::ESPIPE);
     }
     match file.inode().inode_type() {
