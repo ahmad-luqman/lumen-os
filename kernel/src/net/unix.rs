@@ -28,10 +28,11 @@ use lumen_sockabi::{
 };
 use lumen_unix::{
     AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, DEFAULT_INITIAL_BUF, DEFAULT_MAX_DGRAM_QLEN,
-    DEFAULT_SEGMENT_CAPACITY, DEFAULT_SNDBUF, Datagram, DgramPayload, DgramPeer, DgramQueue, DgramRecvOutcome,
-    DgramSendOutcome, DgramSlotStorage, End, ListenError, Listener, ListenerStorage, PendingShutdown, Readiness,
-    RecvAncillary, SOMAXCONN, SegmentStorage, SendBudget, SeqpacketPair, SeqpacketRecvOutcome, SetSndbufError,
-    ShutdownHow as UnixShutdownHow, StreamPair, StreamRecvOutcome, StreamSendOutcome, Ucred as UnixUcred,
+    DEFAULT_SEGMENT_CAPACITY, DEFAULT_SNDBUF, Datagram, DgramCopyFault, DgramPayload, DgramPeer, DgramQueue,
+    DgramRecvOutcome, DgramSendOutcome, DgramSlotStorage, End, ListenError, Listener, ListenerStorage, PendingShutdown,
+    Readiness, RecvAncillary, SOMAXCONN, SegmentStorage, SendBudget, SeqpacketCopyFault, SeqpacketPair,
+    SeqpacketRecvOutcome, SetSndbufError, ShutdownHow as UnixShutdownHow, StreamPair, StreamRecvOutcome,
+    StreamSendOutcome, Ucred as UnixUcred,
 };
 use lumen_vfs::{
     AccessMode, DeferLink, DeferSlot, DevId, Ino, InodeType, PollDefer, PollDeferred, PollGuard, PollMask, PollWaker,
@@ -40,7 +41,9 @@ use lumen_vfs::{
 
 use crate::linux::pipe::deliver_sigpipe;
 use crate::linux::{errno, process};
-use crate::net::sock::{InFlightFile, RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, SockPair, block_on};
+use crate::net::sock::{
+    InFlightFile, RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, SockPair, UserIovec, block_on,
+};
 use crate::net::unix_gc;
 use crate::sync::{SleepMutex, SpinLock};
 use crate::vfs::{KernelLocks, KernelPollHead, tables};
@@ -160,19 +163,6 @@ fn peek_inflight_rights(anc: &Ancillary<InFlightFile>) -> Result<Vec<InFlightFil
         return Ok(Vec::new());
     }
     unix_gc::peek_clone(&anc.fds)
-}
-
-/// Extract received `SCM_RIGHTS` under Lock 0 for helpers that serve both
-/// consuming and `MSG_PEEK` receives (the caller always drops any returned
-/// `OldRegistryStorage` outside Lock 0).
-fn extract_inflight_rights(
-    anc: Option<RecvAncillary<'_, InFlightFile>>,
-) -> Result<(Vec<InFlightFile>, Option<unix_gc::OldRegistryStorage>), u32> {
-    match anc {
-        None => Ok((Vec::new(), None)),
-        Some(RecvAncillary::Owned(anc)) => Ok(take_inflight_rights(anc)),
-        Some(RecvAncillary::Peeked(anc)) => Ok((peek_inflight_rights(anc)?, None)),
-    }
 }
 
 /// Reserve `UNIX_INFLIGHT` capacity outside Lock 0 for `fds` about to be sent.
@@ -1276,13 +1266,53 @@ impl<P: ConnPair> ConnPhase<Arc<UnixConn<P>>> {
 }
 
 /// Map a sender's live [`UnixName`] to `RecvDone::from`, matching Linux v6.12
-/// `unix_copy_addr` (`net/unix/af_unix.c:2402-2410`): bound sockets copy their
+/// `unix_copy_addr` (`net/unix/af_unix.c:2404-2412`): bound sockets copy their
 /// `sockaddr_un` and exact length; unbound sockets (`addr == NULL`) leave
 /// `msg_namelen = 0` (`None`), unlike `unix_getname` (`sizeof(short)` = 2).
 fn recv_from_name(name: UnixName) -> Option<SockAddr> {
     match name {
         UnixName::Unnamed => None,
         bound => Some(SockAddr::Unix(bound)),
+    }
+}
+
+/// Extract received ancillary data under Lock 0.
+///
+/// `on_owned` handles consumed messages and is infallible by type, so a
+/// consuming receive or discard can never fail after dequeueing and leak its
+/// sender budget or in-flight descriptors. `on_peeked` handles `MSG_PEEK`,
+/// where the message stays queued and nothing was dequeued.
+fn extract_recv_ancillary<F, R: Default, G>(
+    ancillary: Option<RecvAncillary<'_, F>>,
+    on_owned: impl FnOnce(Ancillary<F>) -> (R, G),
+    on_peeked: impl FnOnce(&Ancillary<F>) -> Result<R, u32>,
+) -> Result<(R, Option<G>), u32> {
+    match ancillary {
+        None => Ok((R::default(), None)),
+        Some(RecvAncillary::Owned(anc)) => {
+            let (rights, guard) = on_owned(anc);
+            Ok((rights, Some(guard)))
+        }
+        Some(RecvAncillary::Peeked(anc)) => Ok((on_peeked(anc)?, None)),
+    }
+}
+
+/// Heap-backed state detached under Lock 0 whose `Drop` must run after Lock 0
+/// unlocks (`reclaimed` frees payload memory; `guard_drop` frees old
+/// `UNIX_INFLIGHT` registry storage).
+struct DeferredUnlock<G> {
+    reclaimed: Option<DgramPayload>,
+    guard_drop: Option<G>,
+}
+
+impl<G> DeferredUnlock<G> {
+    const fn none() -> Self {
+        Self { reclaimed: None, guard_drop: None }
+    }
+
+    fn finish(self) {
+        dispose(self.reclaimed);
+        drop(self.guard_drop);
     }
 }
 
@@ -1299,7 +1329,7 @@ enum StreamZero<R = ()> {
 enum StreamStep<R = ()> {
     Copied {
         copied: usize,
-        faulted_short: bool,
+        faulted: bool,
         wake_peer: bool,
         sender: UnixUcred,
         rights: R,
@@ -1310,19 +1340,20 @@ enum StreamStep<R = ()> {
     Eof,
 }
 
-fn recv_stream_zero_once<F, R, G>(
+fn recv_stream_zero_once<F, R: Default, G>(
     pair: &SleepMutex<impl AsMut<StreamPair<F>>>,
     end: End,
     peek: bool,
     check_creds: bool,
-    on_ancillary: impl FnOnce(Option<RecvAncillary<'_, F>>) -> Result<(R, G), u32>,
+    on_owned: impl FnOnce(Ancillary<F>) -> (R, G),
+    on_peeked: impl FnOnce(&Ancillary<F>) -> Result<R, u32>,
 ) -> Result<StreamZero<R>, u32> {
     let (done, guard_drop) = {
         let mut g = pair.lock();
         match g.as_mut().recv(end, &mut [], peek, check_creds) {
             StreamRecvOutcome::Data { sender, ancillary, .. } => {
-                let (rights, guard_drop) = on_ancillary(ancillary)?;
-                Ok((StreamZero::Data { sender, rights }, Some(guard_drop)))
+                let (rights, guard_drop) = extract_recv_ancillary(ancillary, on_owned, on_peeked)?;
+                Ok((StreamZero::Data { sender, rights }, guard_drop))
             }
             StreamRecvOutcome::ZeroBuffer | StreamRecvOutcome::Eof => Ok((StreamZero::Eof, None)),
             StreamRecvOutcome::Reset => Err(errno::ECONNRESET),
@@ -1333,16 +1364,33 @@ fn recv_stream_zero_once<F, R, G>(
     Ok(done)
 }
 
+/// Copy up to two contiguous ring-buffer slices (`s1`, then `s2`) into `iov`
+/// starting at `offset`, returning `Err((copied, EFAULT))` if any byte fails
+/// to copy.
+fn copy_ring_slices(iov: &UserIovec<'_>, offset: usize, s1: &[u8], s2: &[u8]) -> Result<(), (usize, u32)> {
+    let m1 = iov.copy_to_user_partial(offset, s1);
+    if m1 < s1.len() {
+        return Err((m1, errno::EFAULT));
+    }
+    let m2 = iov.copy_to_user_partial(offset + m1, s2);
+    if m2 < s2.len() {
+        return Err((m1 + m2, errno::EFAULT));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
-fn recv_stream_consume_once<F, R, G>(
+fn recv_stream_once<F, R: Default, G>(
     pair: &SleepMutex<impl AsMut<StreamPair<F>>>,
     end: End,
-    kbuf: &mut [u8],
+    max_len: usize,
+    peek: bool,
     stop_when_empty: bool,
     check_creds: bool,
     expected_sender: Option<UnixUcred>,
-    copy_out: impl FnOnce(&[u8]) -> usize,
-    on_ancillary: impl FnOnce(Option<RecvAncillary<'_, F>>) -> Result<(R, G), u32>,
+    copy_out: impl FnMut(usize, &[u8], &[u8]) -> Result<(), (usize, u32)>,
+    on_owned: impl FnOnce(Ancillary<F>) -> (R, G),
+    on_peeked: impl FnOnce(&Ancillary<F>) -> Result<R, u32>,
 ) -> Result<StreamStep<R>, u32> {
     let step = {
         let mut g = pair.lock();
@@ -1353,45 +1401,23 @@ fn recv_stream_consume_once<F, R, G>(
         if stop_when_empty && p.readable_bytes(end) == 0 {
             return Ok(StreamStep::Eof);
         }
+        if check_creds && expected_sender.is_some_and(|exp| p.peek_sender(end).is_some_and(|s| s != exp)) {
+            return Ok(StreamStep::CredChanged);
+        }
         let peer = end.peer();
         let before_space = p.send_space(peer);
-        let peeked = match p.recv(end, kbuf, true, check_creds) {
-            StreamRecvOutcome::Data { bytes, sender, .. } => Ok(Some((bytes, sender))),
-            StreamRecvOutcome::Eof | StreamRecvOutcome::ZeroBuffer => Ok(None),
-            StreamRecvOutcome::Reset => Err(errno::ECONNRESET),
-            StreamRecvOutcome::WouldBlock => Err(errno::EAGAIN),
-        };
-        match peeked {
-            Ok(Some((n, peek_sender))) if n > 0 => {
-                if check_creds && expected_sender.is_some_and(|exp| exp != peek_sender) {
-                    return Ok(StreamStep::CredChanged);
-                }
-                let copied = copy_out(&kbuf[..n]);
-                if copied == 0 {
-                    Err(errno::EFAULT)
-                } else {
-                    let (wake_writer, sender, anc) = match p.recv(end, &mut kbuf[..copied], false, check_creds) {
-                        StreamRecvOutcome::Data { wake_writer, sender, ancillary, .. } => {
-                            (wake_writer, sender, ancillary)
-                        }
-                        _ => (false, peek_sender, None),
-                    };
-                    let (rights, guard_drop) = on_ancillary(anc)?;
-                    let after_space = p.send_space(peer);
-                    let unblocked = stream_space_opened(before_space, after_space);
-                    Ok((
-                        StreamStep::Copied {
-                            copied,
-                            faulted_short: copied < n,
-                            wake_peer: wake_writer || unblocked,
-                            sender,
-                            rights,
-                        },
-                        Some(guard_drop),
-                    ))
-                }
+        match p.recv_with(end, max_len, peek, check_creds, copy_out) {
+            Ok(StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer, faulted }) => {
+                let (rights, guard_drop) = extract_recv_ancillary(ancillary, on_owned, on_peeked)?;
+                let unblocked = stream_space_opened(before_space, p.send_space(peer));
+                Ok((
+                    StreamStep::Copied { copied: bytes, faulted, wake_peer: wake_writer || unblocked, sender, rights },
+                    guard_drop,
+                ))
             }
-            Ok(_) => Ok((StreamStep::Eof, None)),
+            Ok(StreamRecvOutcome::Eof | StreamRecvOutcome::ZeroBuffer) => Ok((StreamStep::Eof, None)),
+            Ok(StreamRecvOutcome::Reset) => Err(errno::ECONNRESET),
+            Ok(StreamRecvOutcome::WouldBlock) => Err(errno::EAGAIN),
             Err(e) => Err(e),
         }
     };
@@ -1415,20 +1441,63 @@ struct SeqpacketDequeue<S, R> {
     unblocked: bool,
 }
 
-fn recv_seqpacket_once<F, S, R, G>(
+/// State extracted from a datagram or seqpacket message discarded on a
+/// non-peek user-copy fault, to be refunded, woken, and drained after Lock 0.
+#[must_use = "discarded message holds sender budget and rights that must be refunded and drained"]
+struct DiscardedMsg<S, R> {
+    full_len: usize,
+    sender: S,
+    rights: R,
+    wake: bool,
+}
+
+/// Error from one lock-scoped datagram or seqpacket receive step.
+enum OnceErr<S, R> {
+    /// Queue error (`EAGAIN`, `ECONNRESET`, or `MSG_PEEK` rights clone failure).
+    Errno(u32),
+    /// User-buffer copy failed; `discarded: None` means `MSG_PEEK` (message
+    /// still queued), `Some` means it was dequeued and must be cleaned up.
+    CopyFault { err: u32, discarded: Option<DiscardedMsg<S, R>> },
+}
+
+/// Detach ancillary rights and payload from a dequeued message discarded on a
+/// non-peek copy fault (infallible by type, so no sender budget or fd can leak).
+fn discard_faulted_msg<F, A, S, R: Default, G>(
+    err: u32,
+    mut dgram: Datagram<F, A, S>,
+    wake: bool,
+    on_owned: impl FnOnce(Ancillary<F>) -> (R, G),
+) -> (OnceErr<S, R>, DeferredUnlock<G>) {
+    let full_len = dgram.len();
+    let (rights, guard_drop) = match dgram.ancillary.take() {
+        Some(anc) => {
+            let (r, g) = on_owned(anc);
+            (r, Some(g))
+        }
+        None => (R::default(), None),
+    };
+    (
+        OnceErr::CopyFault { err, discarded: Some(DiscardedMsg { full_len, sender: dgram.sender, rights, wake }) },
+        DeferredUnlock { reclaimed: Some(dgram.payload), guard_drop },
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recv_seqpacket_once<F, S, R: Default, G>(
     pair: &SleepMutex<impl AsMut<SeqpacketPair<F, S>>>,
     end: End,
     max_len: usize,
     peek: bool,
     copy: impl FnOnce(&[u8]) -> Result<(), u32>,
-    on_ancillary: impl FnOnce(Option<RecvAncillary<'_, F>>) -> Result<(R, G), u32>,
-) -> Result<Option<SeqpacketDequeue<S, R>>, u32> {
+    on_owned: impl FnOnce(Ancillary<F>) -> (R, G),
+    on_peeked: impl FnOnce(&Ancillary<F>) -> Result<R, u32>,
+) -> Result<Option<SeqpacketDequeue<S, R>>, OnceErr<S, R>> {
     let step = {
         let mut g = pair.lock();
         let p = g.as_mut();
         let was_blocked = !p.can_admit(end.peer());
-        match p.recv_with(end, max_len, peek, copy)? {
-            SeqpacketRecvOutcome::Data {
+        match p.recv_with(end, max_len, peek, copy) {
+            Ok(SeqpacketRecvOutcome::Data {
                 copied,
                 full_len,
                 truncated,
@@ -1437,38 +1506,56 @@ fn recv_seqpacket_once<F, S, R, G>(
                 ancillary,
                 wake_writer,
                 reclaimed,
-            } => {
+            }) => {
                 let owned_sender = sender.into_owned();
-                let (rights, guard_drop) = on_ancillary(ancillary)?;
-                let unblocked = !peek && was_blocked && p.can_admit(end.peer());
-                Ok(Some((
-                    SeqpacketDequeue {
-                        copied,
-                        full_len,
-                        truncated,
-                        cred,
-                        sender: owned_sender,
-                        rights,
-                        wake_writer,
-                        unblocked,
-                    },
-                    reclaimed,
-                    guard_drop,
-                )))
+                match extract_recv_ancillary(ancillary, on_owned, on_peeked) {
+                    Ok((rights, guard_drop)) => {
+                        let unblocked = !peek && was_blocked && p.can_admit(end.peer());
+                        Ok(Some((
+                            SeqpacketDequeue {
+                                copied,
+                                full_len,
+                                truncated,
+                                cred,
+                                sender: owned_sender,
+                                rights,
+                                wake_writer,
+                                unblocked,
+                            },
+                            DeferredUnlock { reclaimed, guard_drop },
+                        )))
+                    }
+                    Err(e) => {
+                        debug_assert!(
+                            reclaimed.is_none() && owned_sender.is_none(),
+                            "owned ancillary extraction is infallible"
+                        );
+                        Err((OnceErr::Errno(e), DeferredUnlock { reclaimed, guard_drop: None }))
+                    }
+                }
             }
-            SeqpacketRecvOutcome::Reset => Err(errno::ECONNRESET),
-            SeqpacketRecvOutcome::Eof => Ok(None),
-            SeqpacketRecvOutcome::WouldBlock => Err(errno::EAGAIN),
+            Ok(SeqpacketRecvOutcome::Reset) => Err((OnceErr::Errno(errno::ECONNRESET), DeferredUnlock::none())),
+            Ok(SeqpacketRecvOutcome::Eof) => Ok(None),
+            Ok(SeqpacketRecvOutcome::WouldBlock) => Err((OnceErr::Errno(errno::EAGAIN), DeferredUnlock::none())),
+            Err(SeqpacketCopyFault::Peeked(err)) => {
+                Err((OnceErr::CopyFault { err, discarded: None }, DeferredUnlock::none()))
+            }
+            Err(SeqpacketCopyFault::Consumed { error, discarded, wake_writer }) => {
+                let wake = wake_writer || (was_blocked && p.can_admit(end.peer()));
+                Err(discard_faulted_msg(error, discarded, wake, on_owned))
+            }
         }
     };
     match step {
-        Ok(Some((done, reclaimed, guard_drop))) => {
-            dispose(reclaimed);
-            drop(guard_drop);
+        Ok(Some((done, deferred))) => {
+            deferred.finish();
             Ok(Some(done))
         }
         Ok(None) => Ok(None),
-        Err(e) => Err(e),
+        Err((err, deferred)) => {
+            deferred.finish();
+            Err(err)
+        }
     }
 }
 
@@ -1483,19 +1570,21 @@ struct DgramDequeue<S, R> {
     wake_writers: bool,
 }
 
-fn recv_dgram_once<F, A, S, R, G>(
+#[allow(clippy::too_many_arguments)]
+fn recv_dgram_once<F, A, S, R: Default, G>(
     queue: &SleepMutex<impl AsMut<DgramQueue<F, A, S>>>,
     max_len: usize,
     peek: bool,
     nonblock: bool,
     sender_from: impl FnOnce(&S) -> Option<SockAddr>,
     copy: impl FnOnce(&[u8]) -> Result<(), u32>,
-    on_ancillary: impl FnOnce(Option<RecvAncillary<'_, F>>) -> Result<(R, G), u32>,
-) -> Result<Option<DgramDequeue<S, R>>, u32> {
+    on_owned: impl FnOnce(Ancillary<F>) -> (R, G),
+    on_peeked: impl FnOnce(&Ancillary<F>) -> Result<R, u32>,
+) -> Result<Option<DgramDequeue<S, R>>, OnceErr<S, R>> {
     let step = {
         let mut g = queue.lock();
-        match g.as_mut().recv_with(max_len, peek, copy)? {
-            DgramRecvOutcome::Data {
+        match g.as_mut().recv_with(max_len, peek, copy) {
+            Ok(DgramRecvOutcome::Data {
                 copied,
                 full_len,
                 truncated,
@@ -1505,48 +1594,63 @@ fn recv_dgram_once<F, A, S, R, G>(
                 wake_writers,
                 reclaimed,
                 ..
-            } => {
+            }) => {
                 // Read the sender's live bound address under Lock 0 (Lock 0 ->
                 // level-10c leaf), matching `unix_copy_addr(msg, skb->sk)`
-                // (Linux v6.12 net/unix/af_unix.c:2402-2410,2474-2478).
+                // (Linux v6.12 net/unix/af_unix.c:2404-2412,2466-2471).
                 let from = sender_from(sender.as_ref());
                 let owned_sender = sender.into_owned();
-                let (rights, guard_drop) = on_ancillary(ancillary)?;
-                Ok(Some((
-                    DgramDequeue {
-                        copied,
-                        full_len,
-                        truncated,
-                        from,
-                        cred,
-                        sender: owned_sender,
-                        rights,
-                        wake_writers,
-                    },
-                    reclaimed,
-                    guard_drop,
-                )))
+                match extract_recv_ancillary(ancillary, on_owned, on_peeked) {
+                    Ok((rights, guard_drop)) => Ok(Some((
+                        DgramDequeue {
+                            copied,
+                            full_len,
+                            truncated,
+                            from,
+                            cred,
+                            sender: owned_sender,
+                            rights,
+                            wake_writers,
+                        },
+                        DeferredUnlock { reclaimed, guard_drop },
+                    ))),
+                    Err(e) => {
+                        debug_assert!(
+                            reclaimed.is_none() && owned_sender.is_none(),
+                            "owned ancillary extraction is infallible"
+                        );
+                        Err((OnceErr::Errno(e), DeferredUnlock { reclaimed, guard_drop: None }))
+                    }
+                }
             }
-            DgramRecvOutcome::Reset => Err(errno::ECONNRESET),
+            Ok(DgramRecvOutcome::Reset) => Err((OnceErr::Errno(errno::ECONNRESET), DeferredUnlock::none())),
             // Linux v6.12 `unix_dgram_recvmsg`: empty + SHUT_RD returns 0 blocking, -EAGAIN nonblocking.
-            DgramRecvOutcome::Eof => {
+            Ok(DgramRecvOutcome::Eof) => {
                 if nonblock {
-                    Err(errno::EAGAIN)
+                    Err((OnceErr::Errno(errno::EAGAIN), DeferredUnlock::none()))
                 } else {
                     Ok(None)
                 }
             }
-            DgramRecvOutcome::WouldBlock => Err(errno::EAGAIN),
+            Ok(DgramRecvOutcome::WouldBlock) => Err((OnceErr::Errno(errno::EAGAIN), DeferredUnlock::none())),
+            Err(DgramCopyFault::Peeked(err)) => {
+                Err((OnceErr::CopyFault { err, discarded: None }, DeferredUnlock::none()))
+            }
+            Err(DgramCopyFault::Consumed { error, discarded, wake_writers }) => {
+                Err(discard_faulted_msg(error, discarded, wake_writers, on_owned))
+            }
         }
     };
     match step {
-        Ok(Some((done, reclaimed, guard_drop))) => {
-            dispose(reclaimed);
-            drop(guard_drop);
+        Ok(Some((done, deferred))) => {
+            deferred.finish();
             Ok(Some(done))
         }
         Ok(None) => Ok(None),
-        Err(e) => Err(e),
+        Err((err, deferred)) => {
+            deferred.finish();
+            Err(err)
+        }
     }
 }
 
@@ -2552,7 +2656,14 @@ impl UnixSocket {
         if io.iov.is_empty() {
             loop {
                 let passcred = state.lock().common.passcred;
-                match recv_stream_zero_once(&conn.pair, end, peek, passcred, extract_inflight_rights)? {
+                match recv_stream_zero_once(
+                    &conn.pair,
+                    end,
+                    peek,
+                    passcred,
+                    take_inflight_rights,
+                    peek_inflight_rights,
+                )? {
                     StreamZero::Data { sender, rights } => {
                         let from = recv_from_name(conn.peer_name_for(end));
                         let creds = passcred.then(|| to_abi_cred(sender));
@@ -2571,93 +2682,50 @@ impl UnixSocket {
             }
         }
 
-        // `MSG_PEEK` copies from the head without advancing the ring.
+        // `MSG_PEEK` copies segment by segment directly from the ring without consuming.
         if peek {
             let want = io.iov.total_len();
             loop {
-                let avail = {
-                    let mut g = conn.pair.lock();
-                    let n = g.pair.readable_bytes(end);
-                    if n == 0 {
-                        match g.pair.recv(end, &mut [], true, false) {
-                            StreamRecvOutcome::Reset => return Err(errno::ECONNRESET),
-                            StreamRecvOutcome::Eof => {
-                                return Ok(RecvDone::bytes(0));
-                            }
-                            StreamRecvOutcome::WouldBlock => 0,
-                            _ => 0,
-                        }
-                    } else {
-                        n
-                    }
-                };
-                if avail == 0 {
-                    if io.nonblock {
-                        return Err(errno::EAGAIN);
-                    }
-                    block_on(&waiter, deadline, || {
-                        let g = conn.pair.lock();
-                        g.pair.readable(end) || g.pair.err(end)
-                    })?;
-                    continue;
-                }
-                let take = want.min(avail);
-                let mut stack_buf = [0u8; 4096];
-                let mut heap_buf = Vec::new();
-                let dst: &mut [u8] = if take <= stack_buf.len() {
-                    &mut stack_buf[..take]
-                } else {
-                    heap_buf.try_reserve_exact(take).map_err(|_| errno::ENOMEM)?;
-                    heap_buf.resize(take, 0);
-                    &mut heap_buf[..take]
-                };
                 let passcred = state.lock().common.passcred;
-                let (bytes, sender, rights) = {
-                    let mut g = conn.pair.lock();
-                    let (bytes, sender, has_fds) = match g.pair.recv(end, dst, true, passcred) {
-                        StreamRecvOutcome::Data { bytes, sender, ancillary, .. } => {
-                            (bytes, Some(sender), ancillary.is_some_and(|a| !a.fds().is_empty()))
-                        }
-                        StreamRecvOutcome::Reset => return Err(errno::ECONNRESET),
-                        StreamRecvOutcome::Eof => (0, None, false),
-                        StreamRecvOutcome::WouldBlock => continue,
-                        StreamRecvOutcome::ZeroBuffer => (0, None, false),
-                    };
-                    if bytes > 0 {
-                        let copied = io.iov.copy_to_user_partial(0, &dst[..bytes]);
-                        if copied == 0 {
-                            return Err(errno::EFAULT);
-                        }
-                        let rights = if has_fds {
-                            // Re-borrow the exact `copied` prefix under the same Lock 0 hold.
-                            if let StreamRecvOutcome::Data { ancillary: Some(RecvAncillary::Peeked(anc)), .. } =
-                                g.pair.recv(end, &mut dst[..copied], true, passcred)
-                            {
-                                peek_inflight_rights(anc)?
-                            } else {
-                                Vec::new()
-                            }
-                        } else {
-                            Vec::new()
-                        };
-                        (copied, sender, rights)
-                    } else {
-                        (0, None, Vec::new())
+                match recv_stream_once(
+                    &conn.pair,
+                    end,
+                    want,
+                    true,
+                    false,
+                    passcred,
+                    None,
+                    |off, s1, s2| copy_ring_slices(&io.iov, off, s1, s2),
+                    take_inflight_rights,
+                    peek_inflight_rights,
+                ) {
+                    Ok(StreamStep::Copied { copied, sender, rights, .. }) => {
+                        let from = recv_from_name(conn.peer_name_for(end));
+                        let creds = (copied > 0 && passcred).then(|| to_abi_cred(sender));
+                        return Ok(RecvDone { bytes: copied, msg_flags: 0, from, rights, creds });
                     }
-                };
-                let from = if bytes > 0 { recv_from_name(conn.peer_name_for(end)) } else { None };
-                let creds = if bytes > 0 && passcred { sender.map(to_abi_cred) } else { None };
-                return Ok(RecvDone { bytes, msg_flags: 0, from, rights, creds });
+                    Ok(StreamStep::Eof) => return Ok(RecvDone::bytes(0)),
+                    Ok(StreamStep::CredChanged) => unreachable!("no expected_sender on peek"),
+                    Err(errno::EAGAIN) => {
+                        if io.nonblock {
+                            return Err(errno::EAGAIN);
+                        }
+                        block_on(&waiter, deadline, || {
+                            let g = conn.pair.lock();
+                            g.pair.readable(end) || g.pair.err(end)
+                        })?;
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
 
-        // Consuming stream receive: peek -> copy_to_user_partial -> commit under Lock 0.
+        // Consuming stream receive: copy segment by segment via `recv_with` under Lock 0.
         let target_len = io.iov.total_len();
         let mut total = 0usize;
         let mut from: Option<SockAddr> = None;
         let mut first_sender: Option<UnixUcred> = None;
         let mut rights: Vec<InFlightFile> = Vec::new();
-        let mut kbuf = [0u8; 4096];
 
         let finish = |total: usize, err: Option<u32>, from, rights, first_sender: Option<UnixUcred>| {
             let bytes = match err {
@@ -2669,27 +2737,24 @@ impl UnixSocket {
         };
 
         while total < target_len {
-            let chunk_want = (target_len - total).min(kbuf.len());
             let passcred = state.lock().common.passcred;
-            let step = recv_stream_consume_once(
+            let step = recv_stream_once(
                 &conn.pair,
                 end,
-                &mut kbuf[..chunk_want],
+                target_len - total,
+                false,
                 total > 0 && !waitall,
                 passcred,
                 first_sender,
-                |src| io.iov.copy_to_user_partial(total, src),
-                |anc| match anc {
-                    None => Ok((Vec::new(), None)),
-                    Some(RecvAncillary::Owned(anc)) => Ok(take_inflight_rights(anc)),
-                    Some(RecvAncillary::Peeked(_)) => unreachable!("consuming stream recv never peeks"),
-                },
+                |off, s1, s2| copy_ring_slices(&io.iov, total + off, s1, s2),
+                take_inflight_rights,
+                |_| unreachable!("consuming stream recv never peeks"),
             );
 
             match step {
-                Ok(StreamStep::Copied { copied, faulted_short, wake_peer, sender, rights: step_rights }) => {
+                Ok(StreamStep::Copied { copied, faulted, wake_peer, sender, rights: step_rights }) => {
                     if first_sender.is_none() {
-                        // Linux v6.12 net/unix/af_unix.c:2855-2860 (`unix_stream_read_generic`):
+                        // Linux v6.12 net/unix/af_unix.c:2880-2890 (`unix_stream_read_generic`):
                         // copy the sender's address once, on the first skb read.
                         from = recv_from_name(conn.peer_name_for(end));
                         first_sender = Some(sender);
@@ -2703,7 +2768,7 @@ impl UnixSocket {
                         rights = step_rights;
                         break;
                     }
-                    if faulted_short {
+                    if faulted || !waitall {
                         break;
                     }
                 }
@@ -2873,14 +2938,14 @@ impl UnixSocket {
                 max_len,
                 peek,
                 |slice| {
-                    if !slice.is_empty() {
-                        io.iov.copy_to_user(0, slice)?;
-                    }
+                    io.iov.copy_to_user(0, slice)?;
                     Ok(())
                 },
-                extract_inflight_rights,
+                take_inflight_rights,
+                peek_inflight_rights,
             ) {
                 Ok(Some(done)) => {
+                    // Release the payload memory `Charge` before waking a blocked writer.
                     drop(done.sender);
                     if done.wake_writer || done.unblocked {
                         conn.poll_for(end.peer()).notify(PollMask::OUT | PollMask::WRNORM);
@@ -2895,7 +2960,7 @@ impl UnixSocket {
                     return Ok(RecvDone { bytes, msg_flags, from, rights: done.rights, creds });
                 }
                 Ok(None) => return Ok(RecvDone::bytes(0)),
-                Err(errno::EAGAIN) => {
+                Err(OnceErr::Errno(errno::EAGAIN)) => {
                     if io.nonblock {
                         return Err(errno::EAGAIN);
                     }
@@ -2904,7 +2969,18 @@ impl UnixSocket {
                         g.pair.readable(end) || g.pair.err(end)
                     })?;
                 }
-                Err(e) => return Err(e),
+                Err(OnceErr::Errno(e)) => return Err(e),
+                Err(OnceErr::CopyFault { err, discarded }) => {
+                    if let Some(disc) = discarded {
+                        // Release the payload memory `Charge` before waking a blocked writer.
+                        drop(disc.sender);
+                        if disc.wake {
+                            conn.poll_for(end.peer()).notify(PollMask::OUT | PollMask::WRNORM);
+                        }
+                        unix_gc::defer_and_drain(disc.rights, true);
+                    }
+                    return Err(err);
+                }
             }
         }
     }
@@ -3186,12 +3262,11 @@ impl UnixSocket {
                 io.nonblock,
                 |s| recv_from_name(*s.bound_name.lock()),
                 |slice| {
-                    if !slice.is_empty() {
-                        io.iov.copy_to_user(0, slice)?;
-                    }
+                    io.iov.copy_to_user(0, slice)?;
                     Ok(())
                 },
-                extract_inflight_rights,
+                take_inflight_rights,
+                peek_inflight_rights,
             ) {
                 Ok(Some(done)) => {
                     if let Some(sender) = done.sender {
@@ -3206,7 +3281,7 @@ impl UnixSocket {
                     return Ok(RecvDone { bytes, msg_flags, from: done.from, rights: done.rights, creds });
                 }
                 Ok(None) => return Ok(RecvDone::bytes(0)),
-                Err(errno::EAGAIN) => {
+                Err(OnceErr::Errno(errno::EAGAIN)) => {
                     if io.nonblock {
                         return Err(errno::EAGAIN);
                     }
@@ -3215,7 +3290,17 @@ impl UnixSocket {
                         g.queue.readable() || g.queue.err()
                     })?;
                 }
-                Err(e) => return Err(e),
+                Err(OnceErr::Errno(e)) => return Err(e),
+                Err(OnceErr::CopyFault { err, discarded }) => {
+                    if let Some(disc) = discarded {
+                        disc.sender.refund(disc.full_len);
+                        if disc.wake {
+                            ep.write_waiter.0.notify(PollMask::OUT);
+                        }
+                        unix_gc::defer_and_drain(disc.rights, true);
+                    }
+                    return Err(err);
+                }
             }
         }
     }
@@ -3708,6 +3793,16 @@ crate::ktest!(
         ktests::unix_tiocoutq_stream_dgram_and_seqpacket()
     }
 );
+crate::ktest!(
+    fn scm_rights_recv_efault_matches_linux_and_leaks_no_fds() {
+        ktests::scm_rights_recv_efault_matches_linux_and_leaks_no_fds()
+    }
+);
+crate::ktest!(
+    fn scm_rights_peek_efault_no_control_preserves_message_and_fd() {
+        ktests::scm_rights_peek_efault_no_control_preserves_message_and_fd()
+    }
+);
 
 #[cfg(feature = "ktest")]
 mod ktests {
@@ -3716,8 +3811,8 @@ mod ktests {
 
     use lumen_sockabi::abi::SOCKADDR_UN_LEN;
 
-    use crate::linux::{general, net};
-    use crate::net::sock::ktest_support::{neg, syscall};
+    use crate::linux::{general, ioctl, net};
+    use crate::net::sock::ktest_support::{get_msghdr, neg, put_msghdr, read_fd_pair, syscall};
     use crate::user::{copy_from_user, copy_to_user};
     use crate::vfs::page_cache::ktest_files::Ext4Volume;
     use crate::{kassert, kassert_eq};
@@ -4436,7 +4531,7 @@ mod ktests {
         kassert_eq!(ctrl_total.load(Ordering::SeqCst), 1);
         kassert_eq!(ctrl_unlocked.load(Ordering::SeqCst), 0);
 
-        // 1. Datagram receive (`recv_dgram_once`).
+        // 1. Datagram receive (`recv_dgram_once`), both normal and non-peek copy fault.
         let dgram_q: Arc<SleepMutex<Direct<DgramQueue<DropProbe, UnixName, ()>>>> =
             Arc::new(SleepMutex::new(Direct(DgramQueue::try_new(DEFAULT_MAX_DGRAM_QLEN).map_err(|_| "dgram")?)));
         let dgram_try: Arc<dyn TryLockable> = dgram_q.clone();
@@ -4459,7 +4554,8 @@ mod ktests {
                 got[..s.len()].copy_from_slice(s);
                 Ok(())
             },
-            |anc| Ok(((), anc.and_then(RecvAncillary::into_owned))),
+            |anc| ((), anc),
+            |_| unreachable!("test does not peek"),
         )
         .map_err(|_| "recv_dgram_once")?
         .ok_or("expected datagram")?;
@@ -4468,7 +4564,26 @@ mod ktests {
         kassert_eq!(total.load(Ordering::SeqCst), 1);
         kassert_eq!(unlocked.load(Ordering::SeqCst), 1);
 
-        // 2. Seqpacket receive (`recv_seqpacket_once`).
+        let fault_probe =
+            DropProbe { lock: Arc::downgrade(&dgram_try), total: total.clone(), unlocked: unlocked.clone() };
+        let payload = DgramPayload::try_from_slice(b"df").map_err(|_| "payload")?;
+        let dgram = Datagram::new(payload, None, (), cred, Some(Ancillary::from_fds(alloc::vec![fault_probe])));
+        kassert!(matches!(dgram_q.lock().0.send_charged(&mut budget, dgram, false), DgramSendOutcome::Sent(2)));
+        let fault_res = recv_dgram_once(
+            &dgram_q,
+            4,
+            false,
+            true,
+            |_| None,
+            |_| Err(errno::EFAULT),
+            |anc| ((), anc),
+            |_| unreachable!("test does not peek"),
+        );
+        kassert!(matches!(fault_res, Err(OnceErr::CopyFault { err, discarded: Some(_) }) if err == errno::EFAULT));
+        kassert_eq!(total.load(Ordering::SeqCst), 2);
+        kassert_eq!(unlocked.load(Ordering::SeqCst), 2);
+
+        // 2. Seqpacket receive (`recv_seqpacket_once`), both normal and non-peek copy fault.
         let seq_p: Arc<SleepMutex<Direct<SeqpacketPair<DropProbe, ()>>>> =
             Arc::new(SleepMutex::new(Direct(SeqpacketPair::try_new(DEFAULT_SNDBUF).map_err(|_| "seq")?)));
         let seq_try: Arc<dyn TryLockable> = seq_p.clone();
@@ -4488,7 +4603,8 @@ mod ktests {
                 got[..s.len()].copy_from_slice(s);
                 Ok(())
             },
-            |anc| Ok(((), anc.and_then(RecvAncillary::into_owned))),
+            |anc| ((), anc),
+            |_| unreachable!("test does not peek"),
         )
         .map_err(|_| "recv_seqpacket_once")?
         .ok_or("expected record")?;
@@ -4497,7 +4613,25 @@ mod ktests {
         kassert_eq!(total.load(Ordering::SeqCst), 1);
         kassert_eq!(unlocked.load(Ordering::SeqCst), 1);
 
-        // 3. Stream consuming receive (`recv_stream_consume_once`) and zero-length receive (`recv_stream_zero_once`).
+        let fault_probe =
+            DropProbe { lock: Arc::downgrade(&seq_try), total: total.clone(), unlocked: unlocked.clone() };
+        let payload = DgramPayload::try_from_slice(b"sf").map_err(|_| "payload")?;
+        let dgram = Datagram::new(payload, None, (), cred, Some(Ancillary::from_fds(alloc::vec![fault_probe])));
+        kassert!(matches!(seq_p.lock().0.send(End::A, dgram), DgramSendOutcome::Sent(2)));
+        let fault_res = recv_seqpacket_once(
+            &seq_p,
+            End::B,
+            4,
+            false,
+            |_| Err(errno::EFAULT),
+            |anc| ((), anc),
+            |_| unreachable!("test does not peek"),
+        );
+        kassert!(matches!(fault_res, Err(OnceErr::CopyFault { err, discarded: Some(_) }) if err == errno::EFAULT));
+        kassert_eq!(total.load(Ordering::SeqCst), 2);
+        kassert_eq!(unlocked.load(Ordering::SeqCst), 2);
+
+        // 3. Stream consuming receive (`recv_stream_once`) and zero-length receive (`recv_stream_zero_once`).
         let stream_p: Arc<SleepMutex<Direct<StreamPair<DropProbe>>>> =
             Arc::new(SleepMutex::new(Direct(StreamPair::try_new(DEFAULT_SNDBUF).map_err(|_| "stream")?)));
         let stream_try: Arc<dyn TryLockable> = stream_p.clone();
@@ -4509,22 +4643,25 @@ mod ktests {
             stream_p.lock().0.send(End::A, b"hi", cred, Some(Ancillary::from_fds(alloc::vec![probe1]))),
             StreamSendOutcome::Sent(2)
         ));
-        let mut kbuf = [0u8; 8];
-        let step = recv_stream_consume_once(
+        let step = recv_stream_once(
             &stream_p,
             End::B,
-            &mut kbuf,
+            8,
+            false,
             false,
             false,
             None,
-            |s| {
-                got[..s.len()].copy_from_slice(s);
-                s.len()
+            |off, s1, s2| {
+                got[off..off + s1.len()].copy_from_slice(s1);
+                got[off + s1.len()..off + s1.len() + s2.len()].copy_from_slice(s2);
+                Ok(())
             },
-            |anc| Ok(((), anc.and_then(RecvAncillary::into_owned))),
+            |anc| ((), anc),
+            |_| unreachable!("test does not peek"),
         )
-        .map_err(|_| "recv_stream_consume_once")?;
+        .map_err(|_| "recv_stream_once")?;
         kassert!(matches!(step, StreamStep::Copied { copied: 2, .. }));
+        kassert_eq!(&got[..2], b"hi");
         kassert_eq!(total.load(Ordering::SeqCst), 1);
         kassert_eq!(unlocked.load(Ordering::SeqCst), 1);
 
@@ -4533,10 +4670,14 @@ mod ktests {
             StreamSendOutcome::Sent(1)
         ));
         kassert!(matches!(
-            recv_stream_zero_once(&stream_p, End::B, false, false, |anc| Ok((
-                (),
-                anc.and_then(RecvAncillary::into_owned)
-            ))),
+            recv_stream_zero_once(
+                &stream_p,
+                End::B,
+                false,
+                false,
+                |anc| ((), anc),
+                |_| unreachable!("test does not peek"),
+            ),
             Ok(StreamZero::Data { .. })
         ));
         kassert_eq!(total.load(Ordering::SeqCst), 2);
@@ -5696,6 +5837,340 @@ mod ktests {
             kassert_eq!(syscall(general::__NR_close, [pr, 0, 0, 0, 0, 0]), 0);
             kassert_eq!(syscall(general::__NR_close, [pw, 0, 0, 0, 0, 0]), 0);
 
+            Ok(())
+        })?
+    }
+
+    fn make_unix_pair(sv_va: u64, ty: u32, nonblock: bool) -> Result<[u64; 2], &'static str> {
+        let flags = if nonblock { general::O_NONBLOCK } else { 0 };
+        let rc = syscall(general::__NR_socketpair, [u64::from(AF_UNIX), u64::from(ty | flags), 0, sv_va, 0, 0]);
+        kassert_eq!(rc, 0);
+        let (a, b) = read_fd_pair(sv_va)?;
+        Ok([a, b])
+    }
+
+    fn make_nb_pipe(pipe_va: u64) -> Result<[u64; 2], &'static str> {
+        let rc = syscall(general::__NR_pipe2, [pipe_va, u64::from(general::O_NONBLOCK), 0, 0, 0, 0]);
+        kassert_eq!(rc, 0);
+        let (r, w) = read_fd_pair(pipe_va)?;
+        Ok([r, w])
+    }
+
+    fn map_fault_pages() -> Result<(u64, u64), &'static str> {
+        // Map two PROT_NONE pages and unmap the second so tests exercise both a
+        // PROT_NONE VMA (exact gVisor FDPassRecvEFAULT setup) and a genuinely
+        // unmapped user VA within [USER_MIN, USER_MAX).
+        let prot_none = syscall(
+            general::__NR_mmap,
+            [0, 8192, 0, u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS), u64::MAX, 0],
+        );
+        kassert!((prot_none as i64) > 0);
+        let unmapped_va = prot_none + 4096;
+        kassert_eq!(syscall(general::__NR_munmap, [unmapped_va, 4096, 0, 0, 0, 0]), 0);
+        Ok((prot_none, unmapped_va))
+    }
+
+    fn close_fds(fds: &[u64]) -> Result<(), &'static str> {
+        for &fd in fds {
+            kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+        }
+        Ok(())
+    }
+
+    fn read_tiocoutq(fd: u64, val_va: u64) -> Result<i32, &'static str> {
+        copy_to_user(val_va, &(-1i32).to_le_bytes()).map_err(|_| "seed outq")?;
+        kassert_eq!(syscall(general::__NR_ioctl, [fd, u64::from(ioctl::TIOCOUTQ), val_va, 0, 0, 0]), 0);
+        let mut raw = [0u8; 4];
+        copy_from_user(&mut raw, val_va).map_err(|_| "read outq")?;
+        Ok(i32::from_le_bytes(raw))
+    }
+
+    fn send_data_and_fds(sock_fd: u64, data: &[u8], fds: &[i32], base: u64) -> Result<u64, &'static str> {
+        use lumen_sockabi::CmsgWriter;
+        use lumen_sockabi::abi::Msghdr;
+
+        let buf_va = base + 64;
+        let iov_va = base + 128;
+        let msg_va = base + 256;
+        let ctl_va = base + 512;
+        copy_to_user(buf_va, data).map_err(|_| "copy send data")?;
+        let mut iov = [0u8; 16];
+        iov[0..8].copy_from_slice(&buf_va.to_le_bytes());
+        iov[8..16].copy_from_slice(&(data.len() as u64).to_le_bytes());
+        copy_to_user(iov_va, &iov).map_err(|_| "copy send iov")?;
+
+        let (msg_control, msg_controllen) = if fds.is_empty() {
+            (0, 0)
+        } else {
+            let mut cbuf = [0u8; 128];
+            let mut cw = CmsgWriter::new(&mut cbuf);
+            let written = cw.push_rights(fds, fds.len());
+            kassert_eq!(written, fds.len());
+            let (clen, _) = cw.finish();
+            copy_to_user(ctl_va, &cbuf[..clen]).map_err(|_| "copy send ctl")?;
+            (ctl_va, clen as u64)
+        };
+        let hdr = Msghdr { msg_iov: iov_va, msg_iovlen: 1, msg_control, msg_controllen, ..Default::default() };
+        put_msghdr(msg_va, &hdr)?;
+        Ok(syscall(general::__NR_sendmsg, [sock_fd, msg_va, 0, 0, 0, 0]))
+    }
+
+    fn recv_with_iovs(
+        sock_fd: u64,
+        iovs: &[(u64, usize)],
+        ctl_va: u64,
+        ctl_cap: usize,
+        flags: u64,
+        base: u64,
+    ) -> Result<(u64, Vec<i32>), &'static str> {
+        use lumen_sockabi::abi::Msghdr;
+        use lumen_sockabi::{CmsgIter, SCM_RIGHTS, SOL_SOCKET};
+
+        let iov_va = base + 1024;
+        let msg_va = base + 1280;
+        let mut raw_iovs = Vec::with_capacity(iovs.len() * 16);
+        for &(ptr, len) in iovs {
+            raw_iovs.extend_from_slice(&ptr.to_le_bytes());
+            raw_iovs.extend_from_slice(&(len as u64).to_le_bytes());
+        }
+        copy_to_user(iov_va, &raw_iovs).map_err(|_| "copy recv iovs")?;
+        let hdr = Msghdr {
+            msg_iov: iov_va,
+            msg_iovlen: iovs.len() as u64,
+            msg_control: ctl_va,
+            msg_controllen: ctl_cap as u64,
+            ..Default::default()
+        };
+        put_msghdr(msg_va, &hdr)?;
+        let rc = syscall(general::__NR_recvmsg, [sock_fd, msg_va, flags, 0, 0, 0]);
+        let mut fds = Vec::new();
+        if (rc as i64) >= 0 && ctl_va != 0 && ctl_cap > 0 {
+            let out_hdr = get_msghdr(msg_va)?;
+            if out_hdr.msg_controllen > 0 {
+                let mut ctl = alloc::vec![0u8; out_hdr.msg_controllen as usize];
+                copy_from_user(&mut ctl, ctl_va).map_err(|_| "read recv ctl")?;
+                for item in CmsgIter::new(&ctl) {
+                    let cmsg = item.map_err(|_| "parse recv cmsg")?;
+                    if cmsg.level == SOL_SOCKET && cmsg.cmsg_type == SCM_RIGHTS {
+                        fds.extend(cmsg.rights_fds().map_err(|_| "decode recv rights")?);
+                    }
+                }
+            }
+        }
+        Ok((rc, fds))
+    }
+
+    fn assert_received_pipe_works(got_fd: i32, pipe_rd: u64, base: u64) -> Result<(), &'static str> {
+        let stat_va = base + 2048;
+        let ch_va = base + 2560;
+        let rd_va = base + 2624;
+        kassert_eq!(syscall(general::__NR_fstat, [got_fd as u64, stat_va, 0, 0, 0, 0]), 0);
+        let mut st_raw = [0u8; core::mem::size_of::<general::stat>()];
+        copy_from_user(&mut st_raw, stat_va).map_err(|_| "read fstat")?;
+        let mode_off = offset_of!(general::stat, st_mode);
+        let mode = u32::from_le_bytes(st_raw[mode_off..mode_off + 4].try_into().unwrap());
+        kassert_eq!(mode & general::S_IFMT, general::S_IFIFO);
+        copy_to_user(ch_va, b"Z").map_err(|_| "copy pipe byte")?;
+        kassert_eq!(syscall(general::__NR_write, [got_fd as u64, ch_va, 1, 0, 0, 0]), 1);
+        kassert_eq!(syscall(general::__NR_read, [pipe_rd, rd_va, 1, 0, 0, 0]), 1);
+        let mut got = [0u8; 1];
+        copy_from_user(&mut got, rd_va).map_err(|_| "read pipe byte")?;
+        kassert_eq!(got, *b"Z");
+        Ok(())
+    }
+
+    pub(super) fn scm_rights_recv_efault_matches_linux_and_leaks_no_fds() -> crate::ktest::TestResult {
+        process::in_test_process(|pid| {
+            let base = process::KTEST_USER_VA;
+            let sv_va = base;
+            let pipe_va = base + 16;
+            let val_va = base + 32;
+            let data_va = base + 1536;
+            let ctl_va = base + 1792;
+            let rd_va = base + 2624;
+            let ctl_cap = lumen_sockabi::cmsg_space(4).unwrap();
+
+            let (prot_none, unmapped_va) = map_fault_pages()?;
+            let baseline_inflight = unix_gc::total_inflight();
+
+            for ty in [net::SOCK_STREAM, net::SOCK_DGRAM, net::SOCK_SEQPACKET] {
+                for bad_va in [prot_none, unmapped_va] {
+                    let sv = make_unix_pair(sv_va, ty, true)?;
+                    let p = make_nb_pipe(pipe_va)?;
+                    kassert_eq!(send_data_and_fds(sv[0], b"ab", &[p[1] as i32], base)?, 2);
+                    kassert!(read_tiocoutq(sv[0], val_va)? > 0);
+                    close_fds(&[p[1]])?;
+                    let open_before = process::process_open_fds(pid).len();
+
+                    // Partial-copy fault on 2nd iovec (exact gVisor FDPassRecvEFAULT shape).
+                    // `process_open_fds` checks that no descriptor was installed/leaked.
+                    let (rc, _) = recv_with_iovs(sv[1], &[(data_va, 1), (bad_va, 1)], ctl_va, ctl_cap, 0, base)?;
+                    kassert_eq!(rc, neg(errno::EFAULT));
+                    kassert_eq!(process::process_open_fds(pid).len(), open_before);
+
+                    if ty == net::SOCK_STREAM {
+                        // Linux `unix_stream_read_generic`: faulting first skb stays queued
+                        // with its SCM_RIGHTS fd intact.
+                        kassert!(read_tiocoutq(sv[0], val_va)? > 0);
+                        kassert_eq!(syscall(general::__NR_read, [p[0], rd_va, 1, 0, 0, 0]), neg(errno::EAGAIN));
+                        let (rc2, fds2) = recv_with_iovs(sv[1], &[(data_va, 2)], ctl_va, ctl_cap, 0, base)?;
+                        kassert_eq!(rc2, 2);
+                        let mut got = [0u8; 2];
+                        copy_from_user(&mut got, data_va).map_err(|_| "read stream data")?;
+                        kassert_eq!(&got, b"ab");
+                        kassert_eq!(fds2.len(), 1);
+                        assert_received_pipe_works(fds2[0], p[0], base)?;
+                        close_fds(&[fds2[0] as u64])?;
+                        kassert_eq!(syscall(general::__NR_read, [p[0], rd_va, 1, 0, 0, 0]), 0);
+                        kassert_eq!(read_tiocoutq(sv[0], val_va)?, 0);
+                    } else {
+                        // Linux `__unix_dgram_recvmsg` / `unix_seqpacket_recvmsg`: non-peek
+                        // fault consumes, refunds sender budget, and frees the skb + fds.
+                        kassert_eq!(read_tiocoutq(sv[0], val_va)?, 0);
+                        kassert_eq!(syscall(general::__NR_read, [p[0], rd_va, 1, 0, 0, 0]), 0);
+                        let (rc2, fds2) = recv_with_iovs(sv[1], &[(data_va, 2)], ctl_va, ctl_cap, 0, base)?;
+                        kassert_eq!(rc2, neg(errno::EAGAIN));
+                        kassert!(fds2.is_empty());
+                    }
+
+                    kassert_eq!(process::process_open_fds(pid).len(), open_before);
+                    close_fds(&[sv[0], sv[1], p[0]])?;
+                }
+            }
+
+            // Coalesced fd-less stream writes ("hello" + "world") faulting on 2nd iov
+            // return the 5-byte prefix and leave the remaining 5 bytes queued.
+            {
+                let sv = make_unix_pair(sv_va, net::SOCK_STREAM, true)?;
+                kassert_eq!(send_data_and_fds(sv[0], b"hello", &[], base)?, 5);
+                kassert_eq!(send_data_and_fds(sv[0], b"world", &[], base)?, 5);
+
+                let (rc, _) = recv_with_iovs(sv[1], &[(data_va, 5), (prot_none, 5)], 0, 0, 0, base)?;
+                kassert_eq!(rc, 5);
+                let mut got = [0u8; 5];
+                copy_from_user(&mut got, data_va).map_err(|_| "read hello")?;
+                kassert_eq!(&got, b"hello");
+
+                let (rc2, _) = recv_with_iovs(sv[1], &[(data_va, 5)], 0, 0, 0, base)?;
+                kassert_eq!(rc2, 5);
+                copy_from_user(&mut got, data_va).map_err(|_| "read world")?;
+                kassert_eq!(&got, b"world");
+                close_fds(&[sv[0], sv[1]])?;
+            }
+
+            // Multi-segment stream fault: seg 0 ("XY", no fd) succeeds and seg 1 ("ab" + fd)
+            // faults -> returns 2 with no fd installed, leaving seg 1 + fd queued.
+            {
+                let sv = make_unix_pair(sv_va, net::SOCK_STREAM, true)?;
+                let p = make_nb_pipe(pipe_va)?;
+                kassert_eq!(send_data_and_fds(sv[0], b"XY", &[], base)?, 2);
+                kassert_eq!(send_data_and_fds(sv[0], b"ab", &[p[1] as i32], base)?, 2);
+                close_fds(&[p[1]])?;
+                let open_before = process::process_open_fds(pid).len();
+
+                let (rc, fds) = recv_with_iovs(sv[1], &[(data_va, 3), (prot_none, 1)], ctl_va, ctl_cap, 0, base)?;
+                kassert_eq!(rc, 2);
+                kassert!(fds.is_empty());
+                kassert_eq!(process::process_open_fds(pid).len(), open_before);
+                let mut head = [0u8; 2];
+                copy_from_user(&mut head, data_va).map_err(|_| "read head")?;
+                kassert_eq!(&head, b"XY");
+
+                // seg 1 ("ab" + fd) is still intact.
+                let (rc2, fds2) = recv_with_iovs(sv[1], &[(data_va, 4)], ctl_va, ctl_cap, 0, base)?;
+                kassert_eq!(rc2, 2);
+                let mut tail = [0u8; 2];
+                copy_from_user(&mut tail, data_va).map_err(|_| "read tail")?;
+                kassert_eq!(&tail, b"ab");
+                kassert_eq!(fds2.len(), 1);
+                assert_received_pipe_works(fds2[0], p[0], base)?;
+                close_fds(&[fds2[0] as u64, sv[0], sv[1], p[0]])?;
+            }
+
+            // Discarding dgram/seqpacket EFAULT refunds SendBudget and wakes a blocked writer.
+            for ty in [net::SOCK_DGRAM, net::SOCK_SEQPACKET] {
+                let sv = make_unix_pair(sv_va, ty, false)?;
+                copy_to_user(val_va, &2304i32.to_le_bytes()).map_err(|_| "copy sndbuf")?;
+                kassert_eq!(
+                    syscall(
+                        general::__NR_setsockopt,
+                        [sv[0], u64::from(net::SOL_SOCKET), u64::from(net::SO_SNDBUF), val_va, 4, 0],
+                    ),
+                    0
+                );
+                let big_va = base + 4096;
+                kassert_eq!(syscall(general::__NR_sendto, [sv[0], big_va, 2300, 0, 0, 0]), 2300);
+                kassert_eq!(syscall(general::__NR_sendto, [sv[0], big_va, 2300, 0, 0, 0]), 2300);
+                kassert_eq!(
+                    syscall(general::__NR_sendto, [sv[0], big_va, 1, u64::from(lumen_sockabi::MSG_DONTWAIT), 0, 0],),
+                    neg(errno::EAGAIN)
+                );
+
+                let tx_fd = sv[0];
+                let writer =
+                    process::spawn_test_thread(move |_| syscall(general::__NR_sendto, [tx_fd, big_va, 1, 0, 0, 0]))?;
+                kassert!(writer.settle());
+
+                let (rc, _) = recv_with_iovs(sv[1], &[(data_va, 1), (prot_none, 1)], 0, 0, 0, base)?;
+                kassert_eq!(rc, neg(errno::EFAULT));
+                kassert!(!writer.settle());
+                kassert_eq!(writer.join()?, 1);
+                close_fds(&[sv[0], sv[1]])?;
+            }
+
+            kassert_eq!(unix_gc::total_inflight(), baseline_inflight);
+            kassert_eq!(syscall(general::__NR_munmap, [prot_none, 4096, 0, 0, 0, 0]), 0);
+            Ok(())
+        })?
+    }
+
+    pub(super) fn scm_rights_peek_efault_no_control_preserves_message_and_fd() -> crate::ktest::TestResult {
+        process::in_test_process(|pid| {
+            let base = process::KTEST_USER_VA;
+            let sv_va = base;
+            let pipe_va = base + 16;
+            let data_va = base + 1536;
+            let ctl_va = base + 1792;
+            let rd_va = base + 2624;
+            let ctl_cap = lumen_sockabi::cmsg_space(4).unwrap();
+
+            let (prot_none, unmapped_va) = map_fault_pages()?;
+            let baseline_inflight = unix_gc::total_inflight();
+
+            for ty in [net::SOCK_STREAM, net::SOCK_DGRAM, net::SOCK_SEQPACKET] {
+                for bad_va in [prot_none, unmapped_va] {
+                    let sv = make_unix_pair(sv_va, ty, true)?;
+                    let p = make_nb_pipe(pipe_va)?;
+                    kassert_eq!(send_data_and_fds(sv[0], b"ab", &[p[1] as i32], base)?, 2);
+                    close_fds(&[p[1]])?;
+                    let open_before = process::process_open_fds(pid).len();
+
+                    // Exact gVisor FDPassPeekEFAULTNoControl shape: MSG_PEEK, bad 2nd iovec,
+                    // no control buffer -> -EFAULT, message & fd stay queued, no fd leaks
+                    // (verified by `process_open_fds`).
+                    let (rc, _) = recv_with_iovs(sv[1], &[(data_va, 1), (bad_va, 1)], 0, 0, u64::from(MSG_PEEK), base)?;
+                    kassert_eq!(rc, neg(errno::EFAULT));
+                    kassert_eq!(process::process_open_fds(pid).len(), open_before);
+                    kassert_eq!(syscall(general::__NR_read, [p[0], rd_va, 1, 0, 0, 0]), neg(errno::EAGAIN));
+
+                    // Subsequent normal recvmsg gets the full data and a working fd.
+                    let (rc2, fds2) = recv_with_iovs(sv[1], &[(data_va, 2)], ctl_va, ctl_cap, 0, base)?;
+                    kassert_eq!(rc2, 2);
+                    let mut got = [0u8; 2];
+                    copy_from_user(&mut got, data_va).map_err(|_| "read normal data")?;
+                    kassert_eq!(&got, b"ab");
+                    kassert_eq!(fds2.len(), 1);
+                    assert_received_pipe_works(fds2[0], p[0], base)?;
+
+                    close_fds(&[fds2[0] as u64])?;
+                    kassert_eq!(syscall(general::__NR_read, [p[0], rd_va, 1, 0, 0, 0]), 0);
+                    kassert_eq!(process::process_open_fds(pid).len(), open_before);
+                    close_fds(&[sv[0], sv[1], p[0]])?;
+                }
+            }
+
+            kassert_eq!(unix_gc::total_inflight(), baseline_inflight);
+            kassert_eq!(syscall(general::__NR_munmap, [prot_none, 4096, 0, 0, 0, 0]), 0);
             Ok(())
         })?
     }

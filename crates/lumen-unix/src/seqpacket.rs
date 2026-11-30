@@ -27,14 +27,41 @@
 use core::fmt;
 
 use crate::{
-    DEFAULT_MAX_DGRAM_QLEN, DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramPayload, DgramQueue, DgramRecvOutcome,
-    DgramSendOutcome, DgramSlotStorage, DgramUndelivered, End, PendingShutdown, Readiness, RecvAncillary, RecvValue,
-    SendBudget, SetSndbufError, ShutdownHow, Ucred,
+    DEFAULT_MAX_DGRAM_QLEN, DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramCopyFault, DgramPayload, DgramQueue,
+    DgramRecvOutcome, DgramSendOutcome, DgramSlotStorage, DgramUndelivered, End, PendingShutdown, Readiness,
+    RecvAncillary, RecvValue, SendBudget, SetSndbufError, ShutdownHow, Ucred,
 };
 
 /// Minimum valid seqpacket `sndbuf` (`DGRAM_MAX_MSG_OVERHEAD + 1`), ensuring
 /// at least a 1-byte record fits under [`SendBudget::max_msg_len`].
 pub const MIN_SEQPACKET_SNDBUF: usize = DGRAM_MAX_MSG_OVERHEAD + 1;
+
+/// Error returned by [`SeqpacketPair::recv_with`] when the caller's `copy`
+/// closure fails (e.g. `-EFAULT` copying to user space).
+///
+/// Matches Linux v6.12 `net/unix/af_unix.c:2393-2520` (`unix_seqpacket_recvmsg`
+/// -> `__unix_dgram_recvmsg`):
+/// - [`Self::Peeked`]: `peek == true`; the record remains queued and the peer's
+///   [`SendBudget`] is untouched.
+/// - [`Self::Consumed`]: `peek == false`; the record was dequeued and the peer's
+///   [`SendBudget`] was already credited. The caller must unregister any
+///   in-flight fds in `discarded.ancillary` under lock, then outside the lock
+///   drop `discarded.sender`, drain/drop the fds, drop `discarded.payload`,
+///   and wake the peer if `wake_writer`.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub enum SeqpacketCopyFault<E, F, S = ()> {
+    /// Copy failed under `MSG_PEEK`; the record remains queued and budget intact.
+    Peeked(E),
+    /// Copy failed on a consuming receive; the record was dequeued and the
+    /// peer's [`SendBudget`] was refunded. Caller must dispose `discarded`
+    /// (unregister/drain fds, drop payload and `sender`) outside the lock and
+    /// wake the peer if `wake_writer`.
+    Consumed { error: E, discarded: Datagram<F, (), S>, wake_writer: bool },
+}
+
+/// Result returned by [`SeqpacketPair::recv_with`].
+pub type SeqpacketRecvResult<'a, E, F, S = ()> = Result<SeqpacketRecvOutcome<'a, F, S>, SeqpacketCopyFault<E, F, S>>;
 
 /// Outcome of [`SeqpacketPair::recv`] and [`SeqpacketPair::recv_with`].
 #[must_use]
@@ -288,38 +315,53 @@ impl<F, S> SeqpacketPair<F, S> {
 
     /// Receive or peek the head record for `reader` into `buf`. Never allocates.
     pub fn recv<'a>(&'a mut self, reader: End, buf: &mut [u8], peek: bool) -> SeqpacketRecvOutcome<'a, F, S> {
-        let Ok(outcome) = self.recv_with(reader, buf.len(), peek, |src| -> Result<(), core::convert::Infallible> {
+        match self.recv_with(reader, buf.len(), peek, |src| -> Result<(), core::convert::Infallible> {
             if !src.is_empty() {
                 buf[..src.len()].copy_from_slice(src);
             }
             Ok(())
-        });
-        outcome
+        }) {
+            Ok(outcome) => outcome,
+            Err(SeqpacketCopyFault::Peeked(e) | SeqpacketCopyFault::Consumed { error: e, .. }) => match e {},
+        }
     }
 
     /// Receive or peek the head record for `reader`, invoking `copy` with
-    /// `payload[..max_len.min(full_len)]` before consuming the record.
+    /// `payload[..max_len.min(full_len)]` (Linux v6.12
+    /// `unix_seqpacket_recvmsg` -> `__unix_dgram_recvmsg`).
     ///
-    /// If `copy` returns `Err(e)`, the record remains queued and the peer's
-    /// [`SendBudget`] is untouched. On a consuming receive, automatically
-    /// credits the peer's [`SendBudget`] and sets `wake_writer` if `writable`
-    /// transitioned from `false` to `true`. Never allocates.
+    /// - On a consuming receive, automatically credits the peer's
+    ///   [`SendBudget`] and sets `wake_writer` if `writable` transitioned from
+    ///   `false` to `true`.
+    /// - When `peek == true` and `copy` returns `Err(e)`, returns
+    ///   [`SeqpacketCopyFault::Peeked`] and leaves the record queued and the
+    ///   peer's [`SendBudget`] untouched.
+    /// - When `peek == false` and `copy` returns `Err(e)`, consumes the record,
+    ///   credits the peer's [`SendBudget`], and returns
+    ///   [`SeqpacketCopyFault::Consumed`] without dropping the record under
+    ///   lock.
+    /// - Never allocates.
     pub fn recv_with<'a, E>(
         &'a mut self,
         reader: End,
         max_len: usize,
         peek: bool,
         copy: impl FnOnce(&[u8]) -> Result<(), E>,
-    ) -> Result<SeqpacketRecvOutcome<'a, F, S>, E> {
+    ) -> SeqpacketRecvResult<'a, E, F, S> {
         let (queue, peer_budget) = match reader {
             End::A => (&mut self.b_to_a, &mut self.budget_b),
             End::B => (&mut self.a_to_b, &mut self.budget_a),
         };
-        match queue.recv_with(max_len, peek, copy)? {
-            DgramRecvOutcome::Reset => Ok(SeqpacketRecvOutcome::Reset),
-            DgramRecvOutcome::Eof => Ok(SeqpacketRecvOutcome::Eof),
-            DgramRecvOutcome::WouldBlock => Ok(SeqpacketRecvOutcome::WouldBlock),
-            DgramRecvOutcome::Data { copied, full_len, truncated, sender, cred, ancillary, reclaimed, .. } => {
+        match queue.recv_with(max_len, peek, copy) {
+            Err(DgramCopyFault::Peeked(error)) => Err(SeqpacketCopyFault::Peeked(error)),
+            Err(DgramCopyFault::Consumed { error, discarded, .. }) => {
+                let wake_writer = peer_budget.release(discarded.len());
+                Err(SeqpacketCopyFault::Consumed { error, discarded, wake_writer })
+            }
+            Ok(DgramRecvOutcome::Reset) => Ok(SeqpacketRecvOutcome::Reset),
+            Ok(DgramRecvOutcome::Eof) => Ok(SeqpacketRecvOutcome::Eof),
+            Ok(DgramRecvOutcome::WouldBlock) => Ok(SeqpacketRecvOutcome::WouldBlock),
+            Ok(DgramRecvOutcome::Data { copied, full_len, truncated, sender, cred, ancillary, reclaimed, .. }) => {
                 let wake_writer = if peek { false } else { peer_budget.release(full_len) };
                 Ok(SeqpacketRecvOutcome::Data {
                     copied,

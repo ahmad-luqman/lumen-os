@@ -5,11 +5,12 @@ use alloc::vec::Vec;
 
 use crate::{
     AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, DEFAULT_INITIAL_BUF, DEFAULT_MAX_DGRAM_QLEN, DEFAULT_SNDBUF,
-    DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramPayload, DgramPeer, DgramQueue, DgramRecvOutcome, DgramSendOutcome,
-    DgramSlotStorage, DgramTargetError, End, ListenError, Listener, ListenerStorage, MIN_SEQPACKET_SNDBUF, MIN_SNDBUF,
-    MIN_STREAM_SNDBUF, PendingShutdown, Readiness, RecvAncillary, RecvValue, SCM_MAX_FD, SEGMENT_OVERHEAD, SHUT_RD,
-    SHUT_RDWR, SHUT_WR, SOMAXCONN, SegmentStorage, SendBudget, SendBudgetError, SeqpacketPair, SeqpacketRecvOutcome,
-    SetSndbufError, ShutdownHow, StreamPair, StreamRecvOutcome, StreamSendOutcome, Ucred, clamp_backlog,
+    DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramCopyFault, DgramPayload, DgramPeer, DgramQueue, DgramRecvOutcome,
+    DgramSendOutcome, DgramSlotStorage, DgramTargetError, End, ListenError, Listener, ListenerStorage,
+    MIN_SEQPACKET_SNDBUF, MIN_SNDBUF, MIN_STREAM_SNDBUF, PendingShutdown, Readiness, RecvAncillary, RecvValue,
+    SCM_MAX_FD, SEGMENT_OVERHEAD, SHUT_RD, SHUT_RDWR, SHUT_WR, SOMAXCONN, SegmentStorage, SendBudget, SendBudgetError,
+    SeqpacketCopyFault, SeqpacketPair, SeqpacketRecvOutcome, SetSndbufError, ShutdownHow, StreamPair,
+    StreamRecvOutcome, StreamSendOutcome, Ucred, clamp_backlog,
 };
 
 struct SplitMix64(u64);
@@ -205,13 +206,15 @@ fn stream_reads_follow_linux_af_unix_fd_and_cred_boundaries() {
     assert_eq!(pair.in_flight_fds(End::A), 2);
 
     // MSG_PEEK reports segment 1's fds (unix_peek_fds), not just segment 0's.
-    let StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer } = pair.recv(End::B, &mut buf, true, false)
+    let StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer, faulted } =
+        pair.recv(End::B, &mut buf, true, false)
     else {
         panic!("expected peek across plain+fds");
     };
     assert_eq!(&buf[..bytes], b"abcdef");
     assert_eq!(sender, c1);
     assert!(!wake_writer);
+    assert!(!faulted);
     let peeked = ancillary.expect("MSG_PEEK must report segment 1's fds");
     assert!(peeked.is_peeked());
     assert_eq!(peeked.fds(), &[1, 2]);
@@ -365,7 +368,7 @@ fn stream_zero_length_read_vs_recv() {
     assert_eq!(pair.read(End::B, &mut [], false), StreamRecvOutcome::ZeroBuffer);
     assert_eq!(pair.in_flight_fds(End::A), 2);
 
-    let StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer } = pair.recv(End::B, &mut [], true, false)
+    let StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer, .. } = pair.recv(End::B, &mut [], true, false)
     else {
         panic!("expected 0-byte peek with fds");
     };
@@ -375,7 +378,8 @@ fn stream_zero_length_read_vs_recv() {
     assert_eq!(ancillary.unwrap().fds(), &[7, 8]);
     assert_eq!(pair.in_flight_fds(End::A), 2);
 
-    let StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer } = pair.recv(End::B, &mut [], false, false)
+    let StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer, .. } =
+        pair.recv(End::B, &mut [], false, false)
     else {
         panic!("expected 0-byte recv detaching fds");
     };
@@ -415,7 +419,7 @@ fn stream_peek_does_not_consume() {
     let mut p1 = [0u8; 16];
     let mut p2 = [0u8; 16];
     for dst in [&mut p1, &mut p2] {
-        let StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer } = pair.recv(End::B, dst, true, false)
+        let StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer, .. } = pair.recv(End::B, dst, true, false)
         else {
             panic!("expected peek data");
         };
@@ -1131,9 +1135,10 @@ fn randomized_stream_pair_matches_linux_model() {
                 match (&m_peek, p_peek) {
                     (
                         Ok(ModelRecv { bytes: mb, sender: ms, fds: mfds }),
-                        StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer },
+                        StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer, faulted },
                     ) => {
                         assert!(!wake_writer);
+                        assert!(!faulted);
                         assert_eq!(&pbuf[..bytes], mb.as_slice(), "run {run} step {step}: peek bytes");
                         assert_eq!(sender, *ms, "run {run} step {step}: peek sender");
                         let pfds: &[u32] = ancillary.as_ref().map_or(&[], RecvAncillary::fds);
@@ -1154,8 +1159,9 @@ fn randomized_stream_pair_matches_linux_model() {
                     let wake_seen = match (m_recv, p_recv) {
                         (
                             Ok(ModelRecv { bytes: mb, sender: ms, fds: mfds }),
-                            StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer },
+                            StreamRecvOutcome::Data { bytes, sender, ancillary, wake_writer, faulted },
                         ) => {
+                            assert!(!faulted);
                             assert_eq!(&rbuf[..bytes], mb.as_slice(), "run {run} step {step}: recv bytes");
                             assert_eq!(sender, ms, "run {run} step {step}: recv sender");
                             let owned = ancillary.and_then(RecvAncillary::into_owned);
@@ -1640,9 +1646,8 @@ fn seqpacket_record_boundaries_truncation_and_peek() {
     let used_before = pair.budget_used(End::A);
     assert_eq!(used_before, 11 + 32 + 32 + 4 + 32);
 
-    // A failing copy in recv_with leaves the record queued and budget intact.
-    let err = pair.recv_with(End::B, 5, false, |_| Err("fault"));
-    assert_eq!(err, Err("fault"));
+    // A failing copy in recv_with under MSG_PEEK leaves the record queued and budget intact.
+    assert_eq!(pair.recv_with(End::B, 5, true, |_| Err("fault")), Err(SeqpacketCopyFault::Peeked("fault")));
     assert_eq!(pair.message_count(End::B), 3);
     assert_eq!(pair.budget_used(End::A), used_before);
 
@@ -2256,4 +2261,329 @@ fn dgram_outq_len_tracks_send_recv_and_peer_close() {
     assert!(undel.had_dropped());
     undel.credit_all_to(&mut budget);
     assert_eq!(budget.outq_len(), 0);
+}
+
+#[test]
+fn recv_with_copy_fault_matches_linux_across_stream_dgram_and_seqpacket() {
+    let cred = Ucred::new(546, 0, 0);
+
+    // 1. SOCK_STREAM (`unix_stream_read_generic` af_unix.c:2806, 2893-2963):
+    //    fd-carrying segment copies all-or-nothing (even if a prefix reached user
+    //    memory before the fault), leaving bytes & fds queued on both non-peek and MSG_PEEK.
+    {
+        let mut pair = StreamPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert_eq!(pair.send(End::A, b"ab", cred, Some(Ancillary::from_fds(vec![91]))), StreamSendOutcome::Sent(2));
+        assert_eq!(pair.peek_sender(End::B), Some(cred));
+
+        // Partial fault (1 of 2 bytes copied) on non-peek fd segment: returns Err, nothing consumed.
+        let mut seen = Vec::new();
+        let err = pair.recv_with(End::B, 2, false, false, |off, s1, s2| {
+            seen.push((off, s1.to_vec(), s2.to_vec()));
+            Err((1, "efault"))
+        });
+        assert_eq!(err, Err("efault"));
+        assert_eq!(seen, vec![(0, b"ab".to_vec(), Vec::new())]);
+        assert_eq!(pair.readable_bytes(End::B), 2);
+        assert_eq!(pair.recv_in_flight_fds(End::B), 1);
+
+        // Partial fault (1 of 2 bytes copied) on MSG_PEEK fd segment: returns Err, bytes & fds stay queued.
+        let err = pair.recv_with(End::B, 2, true, false, |_, _, _| Err((1, "efault")));
+        assert_eq!(err, Err("efault"));
+        assert_eq!(pair.readable_bytes(End::B), 2);
+        assert_eq!(pair.recv_in_flight_fds(End::B), 1);
+
+        // Subsequent normal recv gets both bytes and the fd.
+        let mut out = [0u8; 4];
+        let StreamRecvOutcome::Data { bytes, ancillary, faulted, .. } = pair.recv(End::B, &mut out, false, false)
+        else {
+            panic!("expected stream data");
+        };
+        assert_eq!(bytes, 2);
+        assert!(!faulted);
+        assert_eq!(&out[..2], b"ab");
+        assert_eq!(ancillary.unwrap().into_owned().unwrap().fds, vec![91]);
+        assert_eq!(pair.readable_bytes(End::B), 0);
+        assert_eq!(pair.recv_in_flight_fds(End::B), 0);
+    }
+
+    // 1b. Coalesced fd-less writes: two writes of "hello" coalesce into one 10-byte
+    //     segment; faulting after 5 bytes returns 5 (with `faulted: true`) and leaves
+    //     the other 5 queued (or all 10 on MSG_PEEK), while faulting at 0 bytes returns Err.
+    {
+        let mut pair = StreamPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert_eq!(pair.send(End::A, b"hello", cred, None), StreamSendOutcome::Sent(5));
+        assert_eq!(pair.send(End::A, b"world", cred, None), StreamSendOutcome::Sent(5));
+        assert_eq!(pair.segment_count(End::A), 1);
+
+        // Fault at byte 0 -> Err, nothing consumed.
+        assert_eq!(pair.recv_with(End::B, 10, false, false, |_, _, _| Err((0, "efault"))), Err("efault"));
+        assert_eq!(pair.readable_bytes(End::B), 10);
+
+        // MSG_PEEK fault after 5 bytes -> Ok(5, faulted: true), all 10 bytes stay queued.
+        let mut peeked = [0u8; 5];
+        let outcome = pair
+            .recv_with(End::B, 10, true, false, |_, s1, _| {
+                peeked.copy_from_slice(&s1[..5]);
+                Err((5, "efault"))
+            })
+            .expect("partial fd-less peek prefix succeeds");
+        let StreamRecvOutcome::Data { bytes, ancillary, faulted, .. } = outcome else {
+            panic!("expected peeked partial data");
+        };
+        assert_eq!(bytes, 5);
+        assert!(faulted);
+        assert!(ancillary.is_none());
+        assert_eq!(&peeked, b"hello");
+        assert_eq!(pair.readable_bytes(End::B), 10);
+
+        // Consuming fault after 5 bytes -> Ok(5, faulted: true), leaves "world" (5 bytes) queued.
+        let mut first = [0u8; 5];
+        let outcome = pair
+            .recv_with(End::B, 10, false, false, |_, s1, _| {
+                first.copy_from_slice(&s1[..5]);
+                Err((5, "efault"))
+            })
+            .expect("partial fd-less consume prefix succeeds");
+        let StreamRecvOutcome::Data { bytes, ancillary, faulted, .. } = outcome else {
+            panic!("expected consumed partial data");
+        };
+        assert_eq!(bytes, 5);
+        assert!(faulted);
+        assert!(ancillary.is_none());
+        assert_eq!(&first, b"hello");
+        assert_eq!(pair.readable_bytes(End::B), 5);
+
+        let mut rest = [0u8; 8];
+        let StreamRecvOutcome::Data { bytes, faulted, .. } = pair.recv(End::B, &mut rest, false, false) else {
+            panic!("expected remaining bytes");
+        };
+        assert_eq!(bytes, 5);
+        assert!(!faulted);
+        assert_eq!(&rest[..5], b"world");
+    }
+
+    // 1c. Fault partway through a later fd-less segment after an earlier one
+    //     copied cleanly (different creds keep them in two separate segments):
+    //     total_bytes accumulates across both segments (3 + 2 = 5), leaving
+    //     "fgh" (3 bytes in 1 segment) queued.
+    {
+        let mut pair = StreamPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert_eq!(pair.send(End::A, b"abc", Ucred::new(1, 0, 0), None), StreamSendOutcome::Sent(3));
+        assert_eq!(pair.send(End::A, b"defgh", Ucred::new(2, 0, 0), None), StreamSendOutcome::Sent(5));
+        assert_eq!(pair.segment_count(End::A), 2);
+
+        let mut out = [0u8; 8];
+        let outcome = pair
+            .recv_with(End::B, 8, false, false, |off, s1, s2| {
+                if off == 0 {
+                    out[..s1.len()].copy_from_slice(s1);
+                    out[s1.len()..s1.len() + s2.len()].copy_from_slice(s2);
+                    Ok(())
+                } else {
+                    out[off..off + 2].copy_from_slice(&s1[..2]);
+                    Err((2, "efault"))
+                }
+            })
+            .expect("earlier segment + prefix of second fd-less segment succeed");
+        let StreamRecvOutcome::Data { bytes, ancillary, faulted, .. } = outcome else {
+            panic!("expected partial multi-segment data");
+        };
+        assert_eq!(bytes, 5);
+        assert!(faulted);
+        assert!(ancillary.is_none());
+        assert_eq!(&out[..5], b"abcde");
+        assert_eq!(pair.readable_bytes(End::B), 3);
+        assert_eq!(pair.segment_count(End::A), 1);
+
+        let mut rest = [0u8; 8];
+        let StreamRecvOutcome::Data { bytes, faulted, .. } = pair.recv(End::B, &mut rest, false, false) else {
+            panic!("expected remaining bytes");
+        };
+        assert_eq!(bytes, 3);
+        assert!(!faulted);
+        assert_eq!(&rest[..3], b"fgh");
+    }
+
+    // 2. SOCK_STREAM multi-segment fault + ring wraparound + trailing segment:
+    //    seg0 = "01234567" (no fd, spans ring wrap), seg1 = "WXYZ" + fd, seg2 = "TAIL" (no fd).
+    //    Fault on seg1 stops immediately (does not touch seg2), returning 8 bytes with
+    //    `ancillary: None` and `faulted: true` on both MSG_PEEK and consuming recv.
+    {
+        let mut pair = StreamPair::<u32>::try_new(320).unwrap(); // ring cap = 256 bytes, fits 3 segments
+        // Advance ring head to 250 while keeping 1 byte queued so head does not reset to 0.
+        let mut seed = vec![b'x'; 251];
+        seed[250] = b'0';
+        assert_eq!(pair.send(End::A, &seed, cred, None), StreamSendOutcome::Sent(251));
+        let mut drain = [0u8; 250];
+        assert!(matches!(pair.recv(End::B, &mut drain, false, false), StreamRecvOutcome::Data { bytes: 250, .. }));
+
+        // Coalesce 7 more bytes into seg0 ("01234567", wrapping across index 256 -> 0),
+        // then queue seg1 = "WXYZ" + fd, then seg2 = "TAIL" (no fd).
+        assert_eq!(pair.send(End::A, b"1234567", cred, None), StreamSendOutcome::Sent(7));
+        assert_eq!(pair.send(End::A, b"WXYZ", cred, Some(Ancillary::from_fds(vec![77]))), StreamSendOutcome::Sent(4));
+        assert_eq!(pair.send(End::A, b"TAIL", cred, None), StreamSendOutcome::Sent(4));
+        assert_eq!(pair.readable_bytes(End::B), 16);
+
+        // First test MSG_PEEK faulting on seg1 (partially copying 1 byte of seg1):
+        // must return 8 bytes, no fds, `faulted: true`, and leave all 16 bytes + fd queued.
+        let mut peek_got = [0u8; 16];
+        let mut seg0_wrapped = false;
+        let peek_out = pair
+            .recv_with(End::B, 16, true, false, |off, s1, s2| {
+                if off == 0 {
+                    seg0_wrapped = !s2.is_empty();
+                    peek_got[..s1.len()].copy_from_slice(s1);
+                    peek_got[s1.len()..s1.len() + s2.len()].copy_from_slice(s2);
+                    Ok(())
+                } else {
+                    Err((1, "efault"))
+                }
+            })
+            .expect("earlier segment succeeded on MSG_PEEK");
+        assert!(seg0_wrapped, "seg0 should span the ring wraparound");
+        let StreamRecvOutcome::Data { bytes, ancillary, faulted, .. } = peek_out else {
+            panic!("expected partial peek data");
+        };
+        assert_eq!(bytes, 8);
+        assert!(faulted);
+        assert_eq!(&peek_got[..8], b"01234567");
+        assert!(ancillary.is_none());
+        assert_eq!(pair.readable_bytes(End::B), 16);
+        assert_eq!(pair.recv_in_flight_fds(End::B), 1);
+
+        // Now consuming recv faulting on seg1: commits ONLY seg0 (8 bytes), stops
+        // before seg2, leaving seg1 + fd + seg2 queued (`readable_bytes == 8`).
+        let mut got = [0u8; 16];
+        let outcome = pair
+            .recv_with(End::B, 16, false, false, |off, s1, s2| {
+                if off == 0 {
+                    got[..s1.len()].copy_from_slice(s1);
+                    got[s1.len()..s1.len() + s2.len()].copy_from_slice(s2);
+                    Ok(())
+                } else {
+                    Err((1, "efault"))
+                }
+            })
+            .expect("earlier segment succeeded, so short count returns Ok");
+        let StreamRecvOutcome::Data { bytes, ancillary, faulted, .. } = outcome else {
+            panic!("expected partial stream data");
+        };
+        assert_eq!(bytes, 8);
+        assert!(faulted);
+        assert_eq!(&got[..8], b"01234567");
+        assert!(ancillary.is_none());
+        // seg1, its fd, and seg2 remain queued untouched.
+        assert_eq!(pair.readable_bytes(End::B), 8);
+        assert_eq!(pair.recv_in_flight_fds(End::B), 1);
+
+        let mut tail = [0u8; 16];
+        let StreamRecvOutcome::Data { bytes, ancillary, faulted, .. } = pair.recv(End::B, &mut tail, false, false)
+        else {
+            panic!("expected seg1 data");
+        };
+        assert_eq!(bytes, 4);
+        assert!(!faulted);
+        assert_eq!(&tail[..4], b"WXYZ");
+        assert_eq!(ancillary.unwrap().into_owned().unwrap().fds, vec![77]);
+
+        let StreamRecvOutcome::Data { bytes, ancillary, faulted, .. } = pair.recv(End::B, &mut tail, false, false)
+        else {
+            panic!("expected seg2 data");
+        };
+        assert_eq!(bytes, 4);
+        assert!(!faulted);
+        assert_eq!(&tail[..4], b"TAIL");
+        assert!(ancillary.is_none());
+    }
+
+    // 3. SOCK_DGRAM (`__unix_dgram_recvmsg` af_unix.c:2435-2520):
+    //    MSG_PEEK fault returns Peeked and leaves datagram queued; non-peek fault
+    //    returns Consumed with the dequeued datagram and `wake_writers`.
+    {
+        let mut q = DgramQueue::<u32, u32, u32>::try_new(1).unwrap(); // full at 2 msgs
+        let d1 = Datagram::new(
+            DgramPayload::try_from_slice(b"ab").unwrap(),
+            Some(1),
+            10,
+            cred,
+            Some(Ancillary::from_fds(vec![55])),
+        );
+        let d2 = Datagram::new(DgramPayload::try_from_slice(b"cd").unwrap(), Some(2), 20, cred, None);
+        assert_eq!(q.send(d1, false), DgramSendOutcome::Sent(2));
+        assert_eq!(q.send(d2, false), DgramSendOutcome::Sent(2));
+        assert!(q.is_full());
+
+        // Peek fault leaves d1 queued and queue full.
+        assert_eq!(q.recv_with(2, true, |_| Err("efault")), Err(DgramCopyFault::Peeked("efault")));
+        assert_eq!(q.message_count(), 2);
+        assert_eq!(q.in_flight_fds(), 1);
+
+        // Non-peek fault consumes d1, updates bytes/fds/fullness, and returns d1 in `Consumed`.
+        let DgramCopyFault::Consumed { error, discarded, wake_writers } =
+            q.recv_with(2, false, |_| Err("efault")).unwrap_err()
+        else {
+            panic!("expected DgramCopyFault::Consumed");
+        };
+        assert_eq!(error, "efault");
+        assert!(wake_writers);
+        assert_eq!(discarded.payload.as_slice(), b"ab");
+        assert_eq!(discarded.sender, 10);
+        assert_eq!(discarded.ancillary.unwrap().fds, vec![55]);
+        assert_eq!(q.message_count(), 1);
+        assert_eq!(q.bytes_in_flight(), 2);
+        assert_eq!(q.in_flight_fds(), 0);
+
+        // Next recv sees d2.
+        let mut buf = [0u8; 4];
+        let DgramRecvOutcome::Data { copied, .. } = q.recv(&mut buf, false) else {
+            panic!("expected d2");
+        };
+        assert_eq!(copied, 2);
+        assert_eq!(&buf[..2], b"cd");
+    }
+
+    // 4. SOCK_SEQPACKET (`unix_seqpacket_recvmsg` -> `__unix_dgram_recvmsg`):
+    //    MSG_PEEK fault returns Peeked and keeps record & budget; non-peek fault
+    //    returns Consumed, refunds peer SendBudget, and reports `wake_writer`.
+    {
+        let mut pair = SeqpacketPair::<u32>::try_new(256).unwrap();
+        let m1 = seq_msg(b"ab", cred, Some(Ancillary::from_fds(vec![66])));
+        assert_eq!(pair.send(End::A, m1), DgramSendOutcome::Sent(2));
+        // Push budget past quarter-watermark (256 / 4 = 64) with a second record.
+        let m2 = seq_msg(&[b'z'; 60], cred, None);
+        assert_eq!(pair.send(End::A, m2), DgramSendOutcome::Sent(60));
+        assert!(!pair.writable(End::A));
+        let used_before = pair.budget_used(End::A);
+
+        // Peek fault keeps m1 and budget untouched.
+        assert_eq!(pair.recv_with(End::B, 2, true, |_| Err("efault")), Err(SeqpacketCopyFault::Peeked("efault")));
+        assert_eq!(pair.message_count(End::B), 2);
+        assert_eq!(pair.recv_in_flight_fds(End::B), 1);
+        assert_eq!(pair.budget_used(End::A), used_before);
+
+        // Non-peek fault discards m1 and refunds its cost (2 + 32 = 34).
+        let SeqpacketCopyFault::Consumed { error, discarded, wake_writer } =
+            pair.recv_with(End::B, 2, false, |_| Err("efault")).unwrap_err()
+        else {
+            panic!("expected SeqpacketCopyFault::Consumed");
+        };
+        assert_eq!(error, "efault");
+        assert!(!wake_writer);
+        assert_eq!(discarded.payload.as_slice(), b"ab");
+        assert_eq!(discarded.ancillary.unwrap().fds, vec![66]);
+        assert_eq!(pair.message_count(End::B), 1);
+        assert_eq!(pair.recv_in_flight_fds(End::B), 0);
+        assert_eq!(pair.budget_used(End::A), used_before - (2 + DGRAM_MAX_MSG_OVERHEAD));
+
+        // Non-peek fault on m2 crosses quarter watermark and sets wake_writer.
+        let SeqpacketCopyFault::Consumed { wake_writer, .. } =
+            pair.recv_with(End::B, 60, false, |_| Err("efault")).unwrap_err()
+        else {
+            panic!("expected SeqpacketCopyFault::Consumed");
+        };
+        assert!(wake_writer);
+        assert!(pair.writable(End::A));
+        assert_eq!(pair.budget_used(End::A), 0);
+        assert_eq!(pair.recv(End::B, &mut [0u8; 8], false), SeqpacketRecvOutcome::WouldBlock);
+    }
 }

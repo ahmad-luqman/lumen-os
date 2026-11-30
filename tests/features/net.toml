@@ -339,3 +339,13 @@ tests = [
     "ktest:lumen_kernel::net::stack::netdevice_ioctls_query_interfaces_and_validate_errors",
     "ktest:lumen_kernel::net::stack::netdevice_ioctl_encoder_handles_eth0_netmasks_and_ifconf_truncation",
 ]
+
+[[feature]]
+name = "AF_UNIX SCM_RIGHTS receive into a bad/partially-unmapped data buffer returns -EFAULT without fd leaks (stream leaves segment+fds queued; dgram/seqpacket non-peek consumes and discards outside lock, MSG_PEEK keeps message+fds queued; #546)"
+milestone = "M9"
+tests = [
+    "cargo:lumen-unix",
+    "ktest:lumen_kernel::net::unix::scm_rights_recv_efault_matches_linux_and_leaks_no_fds",
+    "ktest:lumen_kernel::net::unix::scm_rights_peek_efault_no_control_preserves_message_and_fd",
+    "ktest:lumen_kernel::net::unix::dispose_runs_after_queue_unlock",
+]
