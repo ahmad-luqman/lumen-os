@@ -765,10 +765,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `getpeername` and live `unix_copy_addr` source-address reporting across
   stream, seqpacket and datagram receives (bound path/abstract names, length 0
   for unbound senders and EOF),
-  `SO_PEERCRED`/`SO_SNDBUF` (pre-connect `PendingShutdown`, client and listener
-  `SO_SNDBUF`, bound name, credentials, and `Connecting -> Connected` applied
-  atomically under `(listener.inner, state)` via `Listener::connect_with` and
-  `apply_pre_connect` before enqueueing on the listener, #508), C5's `SOL_SOCKET` options (`SO_REUSEADDR`,
+  `SO_PEERCRED`/`SO_SNDBUF` (credentials captured at build; pre-connect
+  `PendingShutdown` on client end only per Linux v6.12 `unix_shutdown`/
+  `unix_stream_connect`, client and listener `SO_SNDBUF`, bound name, and
+  `Connecting -> Connected` applied atomically under `(listener.inner, state)`
+  via `Listener::connect_with` and `apply_pre_connect` before enqueueing on
+  the listener, #508), C5's `SOL_SOCKET` options (`SO_REUSEADDR`,
   `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_BROADCAST`, shared `LingerState` and
   `EchoedSockOpts` covering `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`,
   `SO_RCVLOWAT`, and get-only `SO_SNDLOWAT`, plus set-only `SO_*BUFFORCE`;
@@ -788,8 +790,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   receive source-address reporting, unlocked drop disposal,
   credentials, error order, explicit dead-peer disconnect, datagram send
   resets and live peer names, abstract release with a live Arc, shared
-  budget diagnostics, and pre-connect shutdown/sndbuf/name/cred visibility
-  before accept (`pre_connect_shutdown_applies_before_accept`, #508)), and
+  budget diagnostics, pre-connect shutdown/sndbuf/name visibility before
+  accept (`pre_connect_shutdown_applies_before_accept`, #508), and aborting a
+  blocked connect on concurrent release without enqueueing
+  (`release_while_connecting_aborts_without_enqueue`, #508)), and
   `net/unix_gc.rs` (M9 C2, #479: level-10c `UNIX_INFLIGHT` slab registry with
   zero spinlock allocations, opaque `GcSlot`, `total_inflight`/`unix_inflight`
   counters, and `gc_seq` bumped only when an `AF_UNIX` socket enters, leaves,

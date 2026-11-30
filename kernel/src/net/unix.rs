@@ -1046,7 +1046,12 @@ trait ConnPair: Sized + Send + 'static {
     fn conn_state(transport: &UnixTransport) -> Option<&SpinLock<ConnState<Self>>>;
     fn readiness(&self, end: End) -> Readiness;
     fn shutdown(&mut self, end: End, how: UnixShutdownHow);
-    fn apply_pre_connect(&mut self, client_sndbuf: usize, server_sndbuf: usize, pending: PendingShutdown);
+    fn apply_pre_connect(
+        &mut self,
+        client_sndbuf: usize,
+        server_sndbuf: usize,
+        pending: PendingShutdown,
+    ) -> Result<(), u32>;
     fn sndbuf(&self, end: End) -> usize;
     fn set_sndbuf(&mut self, end: End, size: usize) -> Result<bool, u32>;
     fn take_error(&mut self, end: End) -> bool;
@@ -1098,10 +1103,13 @@ impl ConnPair for StreamPairCharged {
     fn shutdown(&mut self, end: End, how: UnixShutdownHow) {
         self.pair.shutdown(end, how);
     }
-    fn apply_pre_connect(&mut self, client_sndbuf: usize, server_sndbuf: usize, pending: PendingShutdown) {
-        // `buffer_size` clamps `common.sndbuf >= MIN_SNDBUF`, so this cannot fail.
-        let res = self.pair.apply_pre_connect(client_sndbuf, server_sndbuf, pending);
-        debug_assert!(res.is_ok());
+    fn apply_pre_connect(
+        &mut self,
+        client_sndbuf: usize,
+        server_sndbuf: usize,
+        pending: PendingShutdown,
+    ) -> Result<(), u32> {
+        self.pair.apply_pre_connect(client_sndbuf, server_sndbuf, pending).map_err(sndbuf_error)
     }
     fn sndbuf(&self, end: End) -> usize {
         self.pair.sndbuf(end)
@@ -1168,10 +1176,13 @@ impl ConnPair for SeqpacketPairCharged {
     fn shutdown(&mut self, end: End, how: UnixShutdownHow) {
         self.pair.shutdown(end, how);
     }
-    fn apply_pre_connect(&mut self, client_sndbuf: usize, server_sndbuf: usize, pending: PendingShutdown) {
-        // `buffer_size` clamps `common.sndbuf >= MIN_SNDBUF`, so this cannot fail.
-        let res = self.pair.apply_pre_connect(client_sndbuf, server_sndbuf, pending);
-        debug_assert!(res.is_ok());
+    fn apply_pre_connect(
+        &mut self,
+        client_sndbuf: usize,
+        server_sndbuf: usize,
+        pending: PendingShutdown,
+    ) -> Result<(), u32> {
+        self.pair.apply_pre_connect(client_sndbuf, server_sndbuf, pending).map_err(sndbuf_error)
     }
     fn sndbuf(&self, end: End) -> usize {
         self.pair.sndbuf(end)
@@ -2046,28 +2057,22 @@ impl UnixSocket {
                 let conn = match pending.take() {
                     Some(c) if pending_target_id == target.id => c,
                     _ => {
-                        let (cur_client_name, cur_client_sndbuf) = {
-                            let st = state.lock();
-                            (st.common.bind.name(), st.common.sndbuf)
-                        };
+                        let cur_client_sndbuf = state.lock().common.sndbuf;
                         let charged = P::try_new(cur_client_sndbuf, listener_sndbuf)?;
                         Arc::new(UnixConn {
                             pair: SleepMutex::new(charged),
                             polls: [self.poll.clone(), KernelPollHead::new()],
                             peer_creds: [listener.cred, current_ucred()],
-                            names: [SpinLock::new(cur_client_name), SpinLock::new(listener.local_name)],
+                            names: [SpinLock::new(UnixName::Unnamed), SpinLock::new(listener.local_name)],
                         })
                     }
                 };
                 // Lock order: Lock 0 (`listener.inner`) -> one level-10c leaf at
-                // a time (`target_state`, then client `state`). `conn` is still
-                // exclusively owned (`Arc::get_mut`), so applying every pre-connect
-                // field (pending shutdown, SO_SNDBUF, bound name; credentials are
-                // already set on `conn`) and publishing `ConnPhase::Connected`
-                // inside `connect_with` takes no second Lock 0 or second level-10c
-                // lock and guarantees any concurrent acceptor observes the
-                // complete state before `conn` is enqueued (Linux v6.12
-                // `net/unix/af_unix.c` `unix_stream_connect`).
+                // a time (`target_state`, then client `state`). `Arc::get_mut`
+                // updates the unshared pair without extra locks so state (pending
+                // shutdown, SO_SNDBUF, bound name; credentials were set when
+                // `conn` was built) is complete before `conn` is enqueued, so
+                // any acceptor sees it (Linux v6.12 `unix_stream_connect`).
                 let mut had_pending_shutdown = false;
                 let connect_res = {
                     let mut g = listener.inner.lock();
@@ -2081,6 +2086,7 @@ impl UnixSocket {
                         g.listener.connect_with(conn, |conn| {
                             let mut st = state.lock();
                             if !matches!(st.phase, ConnPhase::Connecting) {
+                                // Client was released concurrently while Connecting.
                                 return Err(errno::EINVAL);
                             }
                             let conn_mut = Arc::get_mut(conn).expect("unshared pending connection");
@@ -2088,14 +2094,15 @@ impl UnixSocket {
                                 st.common.sndbuf,
                                 cur_listener_sndbuf,
                                 st.pending_shutdown,
-                            );
-                            had_pending_shutdown = st.pending_shutdown.how().is_some();
+                            )?;
+                            had_pending_shutdown = st.pending_shutdown.is_any();
                             *conn_mut.names[end_index(End::A)].get_mut() = st.common.bind.name();
                             st.phase = ConnPhase::Connected { conn: Arc::clone(conn), end: End::A };
                             Ok(())
                         })
                     }
                 };
+                // Any returned `conn` drops here, outside `listener.inner` and `state`.
                 match connect_res {
                     Ok(ConnectOutcome::Queued) => {
                         target.poll.notify(PollMask::IN | PollMask::RDNORM);
@@ -2106,10 +2113,7 @@ impl UnixSocket {
                         });
                         return Ok(());
                     }
-                    Ok(ConnectOutcome::Refused(returned)) => {
-                        drop(returned);
-                        return Err(errno::ECONNREFUSED);
-                    }
+                    Ok(ConnectOutcome::Refused(_)) => return Err(errno::ECONNREFUSED),
                     Ok(ConnectOutcome::WouldBlock(returned)) => {
                         pending = Some(returned);
                         pending_target_id = target.id;
@@ -2124,21 +2128,16 @@ impl UnixSocket {
                             ready || target_state.lock().pending_shutdown.is_read()
                         })?;
                     }
-                    Err((err, returned)) => {
-                        drop(returned);
-                        return Err(err);
-                    }
+                    Err((err, _)) => return Err(err),
                 }
             }
         })();
-        if let Err(error) = result {
+        result.inspect_err(|_| {
             let mut st = state.lock();
             if matches!(st.phase, ConnPhase::Connecting) {
                 st.phase = ConnPhase::Idle;
             }
-            return Err(error);
-        }
-        Ok(())
+        })
     }
 
     fn connect_dgram(
@@ -3691,6 +3690,11 @@ crate::ktest!(
 crate::ktest!(
     fn pre_connect_shutdown_applies_before_accept() {
         ktests::pre_connect_shutdown_applies_before_accept()
+    }
+);
+crate::ktest!(
+    fn release_while_connecting_aborts_without_enqueue() {
+        ktests::release_while_connecting_aborts_without_enqueue()
     }
 );
 
@@ -5278,7 +5282,7 @@ mod ktests {
             base: u64,
             armed: AtomicBool,
             defer: DeferSlot<KernelLocks>,
-            snapshot: SpinLock<Option<AcceptedSnapshot>>,
+            snapshot: SpinLock<Option<Result<AcceptedSnapshot, u32>>>,
         }
 
         impl PollDeferred for AcceptOnNotify {
@@ -5290,25 +5294,28 @@ mod ktests {
                 if !self.armed.swap(false, Ordering::SeqCst) {
                     return;
                 }
-                let Ok((acc, accept_peer)) = self.server.accept(true) else {
-                    return;
+                let result = match self.server.accept(true) {
+                    Ok((acc, accept_peer)) => {
+                        let send_res = test_send(&*acc, self.base, 4, true);
+                        let recv_res = test_recv(&*acc, self.base + 4096, 16);
+                        let poll_mask = acc.poll(AccessMode::ReadWrite, None).0;
+                        let peer_name = acc.peer_name();
+                        let peer_cred = acc.get_opt(SockOpt::PeerCred);
+                        let sndbuf = acc.get_opt(SockOpt::SndBuf);
+                        Ok(AcceptedSnapshot {
+                            acc,
+                            accept_peer,
+                            send_res,
+                            recv_res,
+                            poll_mask,
+                            peer_name,
+                            peer_cred,
+                            sndbuf,
+                        })
+                    }
+                    Err(err) => Err(err),
                 };
-                let send_res = test_send(&*acc, self.base, 4, true);
-                let recv_res = test_recv(&*acc, self.base + 4096, 16);
-                let poll_mask = acc.poll(AccessMode::ReadWrite, None).0;
-                let peer_name = acc.peer_name();
-                let peer_cred = acc.get_opt(SockOpt::PeerCred);
-                let sndbuf = acc.get_opt(SockOpt::SndBuf);
-                *self.snapshot.lock() = Some(AcceptedSnapshot {
-                    acc,
-                    accept_peer,
-                    send_res,
-                    recv_res,
-                    poll_mask,
-                    peer_name,
-                    peer_cred,
-                    sndbuf,
-                });
+                *self.snapshot.lock() = Some(result);
             }
         }
 
@@ -5346,7 +5353,8 @@ mod ktests {
 
                 // 1. SHUT_RD before connect (plus bound name, custom SO_SNDBUF, credentials):
                 //    immediate accept on listener notify sees EPIPE on send, bound peer name,
-                //    credentials, and listener SO_SNDBUF; client -> server remains open.
+                //    credentials, and listener SO_SNDBUF; client recv gives EOF while
+                //    client -> server remains open.
                 {
                     let cli_name = alloc::format!("ktest-508-rd-{tag}");
                     let cli_addr = SockAddr::Unix(UnixName::abstract_name(cli_name.as_bytes()).unwrap());
@@ -5357,7 +5365,12 @@ mod ktests {
 
                     probe.armed.store(true, Ordering::SeqCst);
                     cli.connect(&srv_addr, true).map_err(|_| "connect rd")?;
-                    let snap = probe.snapshot.lock().take().ok_or("probe did not fire on SHUT_RD")?;
+                    let snap = probe
+                        .snapshot
+                        .lock()
+                        .take()
+                        .ok_or("probe did not fire on SHUT_RD")?
+                        .map_err(|_| "accept rd")?;
                     kassert_eq!(snap.send_res, Err(errno::EPIPE));
                     kassert_eq!(snap.recv_res, Err(errno::EAGAIN));
                     kassert!(!snap.poll_mask.contains(PollMask::RDHUP));
@@ -5366,6 +5379,7 @@ mod ktests {
                     kassert_eq!(snap.peer_name, Ok(cli_addr));
                     kassert_eq!(snap.peer_cred, Ok(my_cred));
                     kassert_eq!(snap.sndbuf, Ok(OptVal::Int(12_288)));
+                    kassert_eq!(test_recv(&*cli, base + 8192, 16), Ok(0));
                     // Client -> server still works and enforces client's pre-connect SO_SNDBUF (4608).
                     kassert_eq!(test_send(&*cli, base, 4, true), Ok(4));
                     kassert_eq!(test_recv(&*snap.acc, base + 4096, 16), Ok(4));
@@ -5379,17 +5393,24 @@ mod ktests {
                     cli.release();
                 }
 
-                // 2. SHUT_WR before connect: immediate accept on listener notify sees EOF (0)
-                //    and POLLRDHUP at once, while server -> client send still delivers to client.
+                // 2. SHUT_WR before connect (Linux v6.12 `unix_shutdown`/`unix_stream_connect`):
+                //    only the client end's send flag is set, so server recv gives EAGAIN with
+                //    no POLLRDHUP/POLLHUP until the client closes, server -> client still delivers,
+                //    and client send gives EPIPE.
                 {
                     let cli = UnixSocket::new_unbound(kind).map_err(|_| "cli wr")?;
                     cli.shutdown(ShutdownHow::Write).map_err(|_| "shut_wr")?;
 
                     probe.armed.store(true, Ordering::SeqCst);
                     cli.connect(&srv_addr, true).map_err(|_| "connect wr")?;
-                    let snap = probe.snapshot.lock().take().ok_or("probe did not fire on SHUT_WR")?;
-                    kassert_eq!(snap.recv_res, Ok(0));
-                    kassert!(snap.poll_mask.contains(PollMask::IN | PollMask::RDNORM | PollMask::RDHUP));
+                    let snap = probe
+                        .snapshot
+                        .lock()
+                        .take()
+                        .ok_or("probe did not fire on SHUT_WR")?
+                        .map_err(|_| "accept wr")?;
+                    kassert_eq!(snap.recv_res, Err(errno::EAGAIN));
+                    kassert!(!snap.poll_mask.contains(PollMask::RDHUP));
                     kassert!(!snap.poll_mask.contains(PollMask::HUP));
                     kassert_eq!(snap.send_res, Ok(4));
                     kassert_eq!(snap.peer_cred, Ok(my_cred));
@@ -5400,23 +5421,32 @@ mod ktests {
                     kassert_eq!(&got, b"ping");
                     // Client cannot write after pre-connect SHUT_WR.
                     kassert_eq!(test_send(&*cli, base, 1, true), Err(errno::EPIPE));
-                    snap.acc.release();
+                    // Closing the client actually delivers EOF to the server.
                     cli.release();
+                    kassert_eq!(test_recv(&*snap.acc, base + 4096, 16), Ok(0));
+                    snap.acc.release();
                 }
 
-                // 3. SHUT_RDWR before connect: immediate accept sees EPIPE, EOF (0), and POLLHUP.
+                // 3. SHUT_RDWR before connect: server send gives EPIPE (peer RCV_SHUTDOWN),
+                //    server recv gives EAGAIN with no POLLRDHUP/POLLHUP; client gets EPIPE and EOF.
                 {
                     let cli = UnixSocket::new_unbound(kind).map_err(|_| "cli rdwr")?;
                     cli.shutdown(ShutdownHow::Both).map_err(|_| "shut_rdwr")?;
 
                     probe.armed.store(true, Ordering::SeqCst);
                     cli.connect(&srv_addr, true).map_err(|_| "connect rdwr")?;
-                    let snap = probe.snapshot.lock().take().ok_or("probe did not fire on SHUT_RDWR")?;
+                    let snap = probe
+                        .snapshot
+                        .lock()
+                        .take()
+                        .ok_or("probe did not fire on SHUT_RDWR")?
+                        .map_err(|_| "accept rdwr")?;
                     kassert_eq!(snap.send_res, Err(errno::EPIPE));
-                    kassert_eq!(snap.recv_res, Ok(0));
-                    kassert!(
-                        snap.poll_mask.contains(PollMask::IN | PollMask::RDNORM | PollMask::RDHUP | PollMask::HUP)
-                    );
+                    kassert_eq!(snap.recv_res, Err(errno::EAGAIN));
+                    kassert!(!snap.poll_mask.contains(PollMask::RDHUP));
+                    kassert!(!snap.poll_mask.contains(PollMask::HUP));
+                    kassert_eq!(test_send(&*cli, base, 1, true), Err(errno::EPIPE));
+                    kassert_eq!(test_recv(&*cli, base + 8192, 16), Ok(0));
                     snap.acc.release();
                     cli.release();
                 }
@@ -5448,7 +5478,12 @@ mod ktests {
                     kassert!(!thread.settle());
                     kassert_eq!(thread.join()?, Ok(()));
 
-                    let snap = probe.snapshot.lock().take().ok_or("probe did not fire on blocked connect")?;
+                    let snap = probe
+                        .snapshot
+                        .lock()
+                        .take()
+                        .ok_or("probe did not fire on blocked connect")?
+                        .map_err(|_| "accept blocked")?;
                     kassert_eq!(snap.send_res, Err(errno::EPIPE));
                     kassert_eq!(snap.recv_res, Err(errno::EAGAIN));
                     kassert_eq!(snap.accept_peer, Some(late_addr));
@@ -5469,6 +5504,41 @@ mod ktests {
                 }
 
                 drop(_guard);
+                srv.release();
+            }
+            Ok(())
+        })?
+    }
+
+    pub(super) fn release_while_connecting_aborts_without_enqueue() -> crate::ktest::TestResult {
+        process::in_test_process(|_| {
+            for (kind, tag) in [(SockKind::Stream, "s"), (SockKind::Seqpacket, "q")] {
+                let srv_name = alloc::format!("ktest-508-rel-{tag}");
+                let srv_addr = SockAddr::Unix(UnixName::abstract_name(srv_name.as_bytes()).unwrap());
+                let srv = UnixSocket::new_unbound(kind).map_err(|_| "srv")?;
+                srv.bind(&srv_addr).map_err(|_| "bind srv")?;
+                srv.listen(0).map_err(|_| "listen")?;
+
+                let blocker = UnixSocket::new_unbound(kind).map_err(|_| "blocker")?;
+                blocker.connect(&srv_addr, true).map_err(|_| "fill backlog")?;
+
+                let cli = UnixSocket::new_unbound(kind).map_err(|_| "cli")?;
+                let connecting = cli.clone();
+                let thread = process::spawn_test_thread(move |_| connecting.connect(&srv_addr, false))?;
+                kassert!(thread.settle());
+                kassert!(srv.lock_free());
+
+                // Release client while blocked in ConnPhase::Connecting; once the
+                // backlog opens, `connect_with`'s `prepare` sees `Closed`, returns
+                // EINVAL, and enqueues nothing on the listener.
+                cli.release();
+                let (a_blocker, _) = srv.accept(true).map_err(|_| "accept blocker")?;
+                kassert!(!thread.settle());
+                kassert_eq!(thread.join()?, Err(errno::EINVAL));
+                kassert_eq!(srv.accept(true).err(), Some(errno::EAGAIN));
+
+                a_blocker.release();
+                blocker.release();
                 srv.release();
             }
             Ok(())

@@ -221,13 +221,7 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
         drop(old_slots);
 
         // --- Listener growth zero-allocation case: unconditionally assert NeedStorage(11) ---
-        assert_eq!(
-            listener.connect_with(0, |c| {
-                *c += 0;
-                Ok::<(), ()>(())
-            }),
-            Ok(ConnectOutcome::Queued)
-        );
+        assert_eq!(listener.connect_with(0, |_| Ok::<(), ()>(())), Ok(ConnectOutcome::Queued));
         assert_eq!(listener.connect_with(42, |_| Err(())), Err(((), 42)));
         assert_eq!(listener.listen(10, SOMAXCONN), Err(ListenError::NeedStorage(11)));
         let old_l = listener.grow_storage(spare_listener);

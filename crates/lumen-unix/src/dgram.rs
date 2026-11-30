@@ -1001,6 +1001,12 @@ impl<F, A, S> DgramQueue<F, A, S> {
         self.send_shutdown
     }
 
+    /// Whether this socket has shut down its own receiving side (`SHUT_RD` /
+    /// `SHUT_RDWR` / `close`). Never allocates.
+    pub(crate) const fn recv_shutdown(&self) -> bool {
+        self.recv_shutdown
+    }
+
     /// Empty this datagram receive queue without closing or shutting it down,
     /// returning every dropped datagram in [`DgramUndelivered`] without
     /// allocating (used on reconnect / `AF_UNSPEC` disconnect, dead-peer send,

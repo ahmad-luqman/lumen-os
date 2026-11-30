@@ -303,9 +303,10 @@ tests = [
 ]
 
 [[feature]]
-name = "AF_UNIX pre-connect state (SHUT_RD/SHUT_WR, SO_SNDBUF, bound name, credentials) applied before listener enqueue for stream and seqpacket (#508)"
+name = "AF_UNIX pre-connect state (client-only SHUT_RD/SHUT_WR per Linux v6.12, SO_SNDBUF, bound name) applied before listener enqueue and release-while-Connecting abort for stream and seqpacket (#508)"
 milestone = "M9"
 tests = [
     "cargo:lumen-unix",
     "ktest:lumen_kernel::net::unix::pre_connect_shutdown_applies_before_accept",
+    "ktest:lumen_kernel::net::unix::release_while_connecting_aborts_without_enqueue",
 ]

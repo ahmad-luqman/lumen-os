@@ -708,7 +708,7 @@ impl<F> StreamPair<F> {
     ) -> StreamSendOutcome<F> {
         let ancillary = ancillary.filter(|a| !a.is_empty());
 
-        if self.end_state(sender).send_shutdown {
+        if self.is_send_shutdown(sender) {
             return StreamSendOutcome::BrokenPipe(ancillary);
         }
         if data.is_empty() {
@@ -885,6 +885,14 @@ impl<F> StreamPair<F> {
     /// `End::A` and `server_sndbuf` to `End::B` before enqueuing the pair on a
     /// [`Listener`](crate::Listener).
     ///
+    /// Matches Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` /
+    /// `unix_stream_connect`: a pre-connect shutdown sets only the client end's
+    /// own `sk_shutdown` flags (`End::A`) and is never copied onto `newsk`
+    /// (`End::B`). The server's `send` still observes `End::A`'s read shutdown
+    /// as [`StreamSendOutcome::BrokenPipe`] (`-EPIPE`), while the server's
+    /// `recv` and `poll` see neither EOF nor `POLLRDHUP`/`POLLHUP` until the
+    /// client actually closes.
+    ///
     /// Never allocates. On error, leaves both ends untouched.
     ///
     /// # Errors
@@ -900,10 +908,18 @@ impl<F> StreamPair<F> {
         if client_sndbuf < MIN_STREAM_SNDBUF || server_sndbuf < MIN_STREAM_SNDBUF {
             return Err(SetSndbufError::Invalid);
         }
-        let _ = self.set_sndbuf(End::A, client_sndbuf);
-        let _ = self.set_sndbuf(End::B, server_sndbuf);
+        self.set_sndbuf(End::A, client_sndbuf)?;
+        self.set_sndbuf(End::B, server_sndbuf)?;
+        // Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` (when `other == NULL`)
+        // sets only the client's own `sk_shutdown`, and `unix_stream_connect`
+        // does not copy it onto `newsk`.
         if let Some(how) = pending_shutdown.how() {
-            self.shutdown(End::A, how);
+            if how.shuts_read() {
+                self.end_a.recv_shutdown = true;
+            }
+            if how.shuts_write() {
+                self.end_a.send_shutdown = true;
+            }
         }
         Ok(())
     }
@@ -971,10 +987,11 @@ impl<F> StreamPair<F> {
         self.end_state(end).closed
     }
 
-    /// Whether `end`'s write side is shut down (local `SHUT_WR` or peer
-    /// `SHUT_RD` / close).
+    /// Whether `end` cannot send because its own write side or its peer's read
+    /// side is shut down (Linux v6.12 `unix_stream_sendmsg`:
+    /// `(sk->sk_shutdown & SEND_SHUTDOWN) || (other->sk_shutdown & RCV_SHUTDOWN)`).
     pub const fn is_send_shutdown(&self, end: End) -> bool {
-        self.end_state(end).send_shutdown
+        self.end_state(end).send_shutdown || self.end_state(end.peer()).recv_shutdown
     }
 
     /// `POLLIN | POLLRDNORM`: `true` if unread bytes are queued for `end` or

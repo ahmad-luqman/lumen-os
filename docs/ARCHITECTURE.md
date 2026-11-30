@@ -10877,9 +10877,23 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     by `connect`. `connect` claims its own `state` first: under it, an
     unbound or bound socket becomes `Connecting` (a second `connect` then
     gets `-EALREADY`, a connected one `-EISCONN`). It builds the connection
-    without that lock, queues it under the listener's lock, and after
-    releasing that sets `state` to connected, or back to the old state on
-    failure.
+    (capturing both ends' `peer_creds`) without holding that lock. Under
+    the listener's lock (`Lock 0`), after checking listener receive shutdown
+    and backlog space, `Listener::connect_with` takes `state` (level 10c)
+    briefly and, on the still-unshared pair (`Arc::get_mut`), applies the
+    pending shutdown, both `SO_SNDBUF` limits and the client's bound name,
+    sets `state` to `Connected`, and then enqueues the connection before
+    releasing both locks and notifying pollers; on failure `state` goes
+    back to `Idle` (unless already `Closed`). Matching Linux v6.12
+    `unix_shutdown`/`unix_stream_connect`, a pre-connect shutdown sets only
+    the client end's own flags (`End::A`), without propagating EOF or
+    `POLLRDHUP`/`POLLHUP` to the server end: pre-connect `SHUT_RD` makes
+    client `recv` return EOF and server `send` return `-EPIPE` (checking
+    peer `RCV_SHUTDOWN`); pre-connect `SHUT_WR` makes client `send` return
+    `-EPIPE` while server `recv` keeps blocking or returning `-EAGAIN`
+    until the client closes; pre-connect `SHUT_RDWR` combines both with no
+    server `POLLHUP` or EOF. Connected-state `shutdown()` propagates to the
+    peer as before.
   - **Listener:** `SleepMutex<Listener<Arc<UnixConn<P>>>>`.
   - **Datagram:** each socket has its own receive queue,
     `SleepMutex<DgramQueue<InFlightFile, UnixName, DgramSender>>` (the

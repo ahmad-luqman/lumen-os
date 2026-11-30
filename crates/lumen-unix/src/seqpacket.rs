@@ -261,7 +261,7 @@ impl<F, S> SeqpacketPair<F, S> {
         if self.send_queue(sender).is_closed() {
             return DgramSendOutcome::PeerClosed(dgram);
         }
-        if self.recv_queue(sender).send_shutdown() {
+        if self.is_send_shutdown(sender) {
             return DgramSendOutcome::BrokenPipe(dgram);
         }
         let (queue, budget) = match sender {
@@ -338,6 +338,14 @@ impl<F, S> SeqpacketPair<F, S> {
     /// `End::A` and `server_sndbuf` to `End::B` before enqueuing the pair on a
     /// [`Listener`](crate::Listener).
     ///
+    /// Matches Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` /
+    /// `unix_stream_connect`: a pre-connect shutdown sets only the client end's
+    /// own `sk_shutdown` flags (`End::A`) and is never copied onto `newsk`
+    /// (`End::B`). The server's `send` still observes `End::A`'s read shutdown
+    /// as [`DgramSendOutcome::BrokenPipe`] (`-EPIPE`), while the server's
+    /// `recv` and `poll` see neither EOF nor `POLLRDHUP`/`POLLHUP` until the
+    /// client actually closes.
+    ///
     /// Never allocates. On error, leaves both ends untouched.
     ///
     /// # Errors
@@ -353,10 +361,13 @@ impl<F, S> SeqpacketPair<F, S> {
         if client_sndbuf < MIN_SEQPACKET_SNDBUF || server_sndbuf < MIN_SEQPACKET_SNDBUF {
             return Err(SetSndbufError::Invalid);
         }
-        let _ = self.set_sndbuf(End::A, client_sndbuf);
-        let _ = self.set_sndbuf(End::B, server_sndbuf);
+        self.set_sndbuf(End::A, client_sndbuf)?;
+        self.set_sndbuf(End::B, server_sndbuf)?;
+        // Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` (when `other == NULL`)
+        // sets only the client's own `sk_shutdown`, and `unix_stream_connect`
+        // does not copy it onto `newsk`.
         if let Some(how) = pending_shutdown.how() {
-            self.shutdown(End::A, how);
+            let _ = self.recv_queue_mut(End::A).shutdown(how);
         }
         Ok(())
     }
@@ -422,9 +433,11 @@ impl<F, S> SeqpacketPair<F, S> {
         self.recv_queue(end).is_closed()
     }
 
-    /// Whether `end`'s write side is shut down (local `SHUT_WR` or peer `SHUT_RD`/close).
+    /// Whether `end` cannot send because its own write side or its peer's read
+    /// side is shut down (Linux v6.12 `unix_dgram_sendmsg`:
+    /// `(sk->sk_shutdown & SEND_SHUTDOWN) || (other->sk_shutdown & RCV_SHUTDOWN)`).
     pub const fn is_send_shutdown(&self, end: End) -> bool {
-        self.recv_queue(end).send_shutdown()
+        self.recv_queue(end).send_shutdown() || self.send_queue(end).recv_shutdown()
     }
 
     /// `POLLIN | POLLRDNORM`: `true` if a record is queued or `end`'s read side

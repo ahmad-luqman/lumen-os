@@ -128,9 +128,17 @@ pub const DEFAULT_SNDBUF: usize = 212_992;
 /// Linux minimum socket send buffer size (`include/net/sock.h` `SOCK_MIN_SNDBUF`,
 /// 4,608 bytes).
 ///
-/// The kernel clamps doubled `SO_SNDBUF` values to at least `MIN_SNDBUF`
-/// before calling [`StreamPair::set_sndbuf`] or [`SendBudget::set_limit`].
+/// The kernel clamps doubled `SO_SNDBUF` values (`lumen_net::buffer_size`'s
+/// 4,608-byte send floor) to at least `MIN_SNDBUF` before calling
+/// [`StreamPair::set_sndbuf`], [`StreamPair::apply_pre_connect`],
+/// [`SeqpacketPair::apply_pre_connect`], or [`SendBudget::set_limit`].
 pub const MIN_SNDBUF: usize = 4_608;
+
+// Tie the kernel's `buffer_size` send floor (4,608 B) to the pair minimums so
+// pre-connect `apply_pre_connect` cannot fail on any clamped `SO_SNDBUF`.
+const _: () = assert!(MIN_SNDBUF == 4_608);
+const _: () = assert!(MIN_SNDBUF >= MIN_STREAM_SNDBUF);
+const _: () = assert!(MIN_SNDBUF >= MIN_SEQPACKET_SNDBUF);
 
 /// Fallible heap allocation failed (`-ENOMEM`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -203,14 +211,14 @@ impl PendingShutdown {
         self.rd
     }
 
-    /// `true` if `SHUT_WR` (or `SHUT_RDWR`) has been recorded.
-    pub const fn is_write(self) -> bool {
-        self.wr
-    }
-
     /// `true` if both `SHUT_RD` and `SHUT_WR` have been recorded.
     pub const fn is_both(self) -> bool {
         self.rd && self.wr
+    }
+
+    /// `true` if either `SHUT_RD` or `SHUT_WR` has been recorded.
+    pub const fn is_any(self) -> bool {
+        self.rd || self.wr
     }
 
     /// Combined [`ShutdownHow`] to apply when connecting, or `None` if neither

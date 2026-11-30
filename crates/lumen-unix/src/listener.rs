@@ -329,6 +329,10 @@ impl<C> Listener<C> {
     /// so invoke `prepare` on `conn` **before** enqueuing it on the accept
     /// queue (`unix_stream_connect`).
     ///
+    /// `prepare` is the commit point: once it returns `Ok(())`, `conn` is
+    /// unconditionally enqueued. It executes while the caller holds the
+    /// listener lock, so it must not block or allocate.
+    ///
     /// - Returns `Ok(ConnectOutcome::Refused(conn))` without calling `prepare`
     ///   if the listener is closed.
     /// - Returns `Ok(ConnectOutcome::WouldBlock(conn))` without calling
