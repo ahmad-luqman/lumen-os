@@ -1,0 +1,9 @@
+[package]
+name = "lumen-inotify"
+description = "Host-tested no_std Linux inotify watch and event queue logic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true

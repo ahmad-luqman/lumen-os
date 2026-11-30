@@ -487,6 +487,10 @@ name = "lumen-heap"
 version = "0.0.1"
 
 [[package]]
+name = "lumen-inotify"
+version = "0.0.1"
+
+[[package]]
 name = "lumen-input"
 version = "0.0.1"
 dependencies = [
