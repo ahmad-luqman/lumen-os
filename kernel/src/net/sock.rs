@@ -479,6 +479,7 @@ mod block_on_window {
 /// - Timeout elapsed without becoming ready: `Err(EAGAIN)`.
 #[allow(dead_code)] // used by family implementations (C1, C3, C4, C6) and ktests
 pub fn block_on(src: &dyn Pollable, deadline: Option<u64>, mut ready: impl FnMut() -> bool) -> Result<(), u32> {
+    crate::net::unix_gc::assert_no_admission();
     if ready() {
         return Ok(());
     }
