@@ -110,8 +110,9 @@ jobs:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
-    # One shard (~8-9 binaries) of gVisor's ~8300 cases with 60 s watchdog (#490).
-    timeout-minutes: 120
+    # One duration-balanced shard of gVisor's ~8300 cases (#490, #550):
+    # 60 s guest watchdog (15 s, no retry, for listed `timeout` cases).
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 

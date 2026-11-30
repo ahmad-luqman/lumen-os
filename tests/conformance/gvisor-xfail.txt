@@ -10,7 +10,9 @@
 # Kinds:
 #   - fail (default): allows FAIL only (a pass fails so fixed cases are removed)
 #   - skip: allows SKIP only
-#   - timeout: allows TIMEOUT after the mandatory single retry (deterministic hang)
+#   - timeout: allows TIMEOUT on a single attempt with no retry, under the
+#     shorter guest watchdog (`GUEST_LISTED_TIMEOUT_S`, 15 s; the native
+#     reference runner uses its normal 300 s watchdog, once) (known hang)
 #   - flaky: allows PASS, FAIL, or TIMEOUT (after the mandatory single retry)
 #
 # No kind excuses an ERROR (crash, unfinished case, or runner/protocol error) or
@@ -898,6 +900,8 @@ socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForc
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
+socket_ip_tcp_udp_generic_loopback_test:AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/10 flaky # dual-stack TCP connect gets ENOBUFS depending on which binaries ran earlier on the shared loopback stack #559
+socket_ip_tcp_udp_generic_loopback_test:AllIPSockets/TcpUdpSocketPairTest.ShutdownWrFollowedBySendIsError/11 flaky # dual-stack TCP connect gets ENOBUFS depending on which binaries ran earlier on the shared loopback stack #559
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539

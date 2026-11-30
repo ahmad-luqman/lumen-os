@@ -118,26 +118,29 @@ def _unexpected_gvisor_logs(logs: list[str], accel: str) -> list[str]:
 
 @pytest.mark.heavy
 def test_gvisor_socket_suite(boot, tmp_path, artifacts, request, pytestconfig):
-    """M9 D4 (#490): gVisor's socket, epoll, eventfd and timerfd subset on Lumen.
+    """M9 D4 (#490, #550): gVisor's socket, epoll, eventfd and timerfd subset on Lumen.
 
     Runs each case in its own process (--gtest_filter=<case>) as root on
     build/alpine-gvisor.ext4 with loopback-only networking (no external NIC)
-    and a 60 s outer per-case watchdog (`gvisor.GUEST_CASE_TIMEOUT_S`; the
+    and a 60 s outer per-case watchdog (`gvisor.GUEST_CASE_TIMEOUT_S`; 15 s
+    in `gvisor.GUEST_LISTED_TIMEOUT_S` for cases listed as `timeout`; the
     native reference runner keeps 300 s in `gvisor.CASE_TIMEOUT_S`). Every
-    TIMEOUT and every flaky FAIL is retried once; the retry decides while the
-    first attempt and per-case attempt durations stay in gvisor-report.json.
+    TIMEOUT not listed as `timeout`, and every flaky FAIL, is retried once;
+    the retry decides while the first attempt and per-case attempt durations
+    stay in gvisor-report.json. Cases listed as `timeout` run once with no
+    retry.
     Every native baseline pass must pass minus reviewed entries in
     tests/conformance/gvisor-xfail.txt; ERRORs, missing results and stale
     xfails are never excused.
 
     `LUMEN_GVISOR_SHARD=i/n` (allowed under CI; unsharded is the local default)
-    deterministically splits the 34 binaries by sorted-name round-robin,
-    checks only that shard's binaries against the baseline and xfail list, and
-    stamps `<property name="shard" value="i/n"/>` on the JUnit testcase so
-    `status.py` passes the heavy feature row only when every shard `1..n` ran
-    and passed. After each binary, one progress line with outcome counts,
-    elapsed time, and the slowest cases is written to real stderr (bypassing
-    pytest capture).
+    deterministically splits the 34 binaries by greedy longest-first duration
+    balancing (`gvisor_guest.BINARY_DURATIONS_S`), checks only that shard's
+    binaries against the baseline and xfail list, and stamps
+    `<property name="shard" value="i/n"/>` on the JUnit testcase so `status.py`
+    passes the heavy feature row only when every shard `1..n` ran and passed.
+    After each binary, one progress line with outcome counts, elapsed time, and
+    the slowest cases is written to real stderr (bypassing pytest capture).
 
     Kernel log lines logged before and during each case are checked for
     unexpected WARN/ERROR lines (excluding host-timed warnings and deliberate

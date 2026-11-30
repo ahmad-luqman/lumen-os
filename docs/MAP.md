@@ -1455,17 +1455,21 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `ENOSYS_BY_DECISION`, CPU-time clocks, and #450 design probes; and
   dispatch/stub validators `M8_ARGS`/`M9_ARGS`/`EXPECTED_ARGS`, `arm_problems`,
   `STUB_MARK`/`stubs`/`stub_problems`, and `design_issues` for M8 and M9),
-  `libctest.py` (#345, #396: musl libc-test transcripts, one
+  `libctest.py` (#345, #396, #519, #527, #554: musl libc-test transcripts, one
   `EXIT <path> <code>` line per test, read as `Outcome` (`PASS`, `FAIL`,
   `TIMEOUT`, `ERROR`), a runner error never a verdict;
   `tests/conformance/libc-test-xfail.txt`, each entry a reason and an issue
   with optional `flaky` kind, a listed pass failing the run; single retry on
   timeouts and flaky failures with `RETRY ` prefix (`run_with_retry` taking
-  an optional `before_failure_retry` hook); `NATIVE_RETRY_FAILURES` (#422)
+  a bool or `Result -> bool` `retry_failure` and optional
+  `before_failure_retry` hook); `NATIVE_RETRY_FAILURES` (#422) filtered to
+  libc-test's coarse-clock timestamp `t_error` lines (`_IPC_CLOCK_EDGE`, #554)
   with `wait_mid_second` over `NATIVE_RETRY_WINDOW` (`0.3`–`0.7` s past a
   whole second, avoiding Linux's coarse-clock edge on failure retries) and
   `run_native`'s injectable `clock`/`sleep` seam (#527); the built binaries'
-  linkage checked; `run_native`, the host reference run, `runtest -t 30`).
+  linkage checked; `run_native`, the host reference run, `runtest -t 30`;
+  `kill_group` and `wait_group_gone` waiting for killed process groups to
+  exit or become zombies on Linux, bounded by `GROUP_EXIT_WAIT_S`).
 - `tools/fetch-gvisor-tests.sh`, `tools/build-gvisor-tests.sh` (`make
   gvisor-tests`, #454): commit-pinned gVisor, googletest and Abseil git trees,
   verified with fsck in worktree-local `build/gvisor-sources`. Fetch may
@@ -1487,14 +1491,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   get fresh namespaces. This isolates
   socket state and stress tests' reductions of `ip_local_port_range`; failed
   namespace setup is fatal, with no fallback to the host network. Its watchdog
-  allows 300 s per case (the guest runner uses 60 s), with a separate 120 s
-  listing budget; process groups are killed before reaping. TIMEOUT retries
-  once; FAIL retries once only for
-  a `flaky` entry.
+  allows 300 s per case (the guest runner uses 60 s, or 15 s in
+  `GUEST_LISTED_TIMEOUT_S` for cases listed as `timeout`, #550), with a
+  separate 120 s listing budget; process groups are killed before reaping (a
+  live timed-out leader gets a second `kill_group` after `_wait_exit_unreaped`
+  to close the `fork` race) and waited on via `wait_group_gone` (raising
+  `OSError` if members survive, #519). Every TIMEOUT not listed as `timeout`,
+  and every `flaky` FAIL, retries once; cases explicitly listed as `timeout`
+  run once without retry (#550).
   The retry decides, including ERROR or missing output; first attempts stay
   in the report. Crashed/unfinished cases become ERROR and batches resume
   past them. ERROR and missing results are never excusable. Xfail kinds
-  allow FAIL (`fail`), SKIP (`skip`), TIMEOUT after retry (`timeout`), or
+  allow FAIL (`fail`), SKIP (`skip`), single-attempt TIMEOUT (`timeout`), or
   PASS/FAIL/TIMEOUT (`flaky`), each with a reason and issue. `compare` requires
   every baseline pass minus xfails; annotated native skips may skip or pass.
   `check_xfail_binaries` checks the entire list against `tests.txt` before
@@ -1507,7 +1515,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `gvisor record <downloaded gvisor-reference artifact dir> --output
   tests/conformance/gvisor-native.txt` rejects incomplete or non-root/batched
   runs or reports without `netns: per-case`. It records pass IDs plus annotated
-  skips/failures. The reference test compares the entire set with a bounded
+  skips/failures. The `durations` subcommand (`binary_durations`,
+  `format_binary_durations`, #550; see `gvisor_guest.py`'s module docstring)
+  aggregates per-binary durations from shard reports to refresh
+  `gvisor_guest.BINARY_DURATIONS_S`, deduplicating equal-content copies and
+  rejecting conflicting duplicates, errors, unrun cases, or missing baseline
+  binaries (unless `--allow-partial`). The reference test compares the entire set with a bounded
   diff; missing baselines fail the gvisor-reference workflow.
   `tests/harness/test_gvisor.py` checks the helpers
   and native gate; `test_ci_config.py` shares action-pin checks across workflows.
@@ -1515,23 +1528,27 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   separately from ci.yml's feature gate. Run 46096200249 (per case, root,
   a netns per case) measured 8,324 cases: 8,031 pass, 293 skip, none failing;
   native 552 s, job 14m11s (a cold build 434 s, run 46062869835); limits are
-  15/30/45 minutes, >2x headroom each. M9 D4 (#490) wires Lumen execution:
+  15/30/45 minutes, >2x headroom each. M9 D4 (#490, #550) wires Lumen execution:
   `tools/mkrootfs-gvisor.sh` (`make rootfs-gvisor`) builds deterministic
   `build/alpine-gvisor.ext4` (Alpine minirootfs and the 34 static binaries
   under `/gvisor/`); `lumen_harness/gvisor_guest.py` holds the serial-framed
-  per-case guest runner (isolated process groups, 60 s per-case watchdog,
-  bounded frame output, single retries on timeout or `flaky` failure, per-case
-  attempt durations, kernel-log collection, deterministic sorted-name
-  round-robin sharding via `LUMEN_GVISOR_SHARD=i/n` allowed in CI returning a
-  `Selection`, live per-binary progress lines with slowest cases on real
-  stderr, and a local-only `LUMEN_GVISOR_BINARIES` subset selector forbidden
-  under `CI`) while `lumen_harness/gvisor.py` stays stdlib-only for the build
-  scripts and provides `Shard` and shard-aware binary comparison;
+  per-case guest runner (isolated process groups, 60 s per-case watchdog and
+  15 s watchdog for listed `timeout` cases, bounded frame output, single
+  retries on every TIMEOUT not listed as `timeout` and every `flaky` FAIL with
+  no retry on listed `timeout`, per-case attempt durations, kernel-log collection,
+  deterministic greedy longest-first duration-balanced sharding via
+  `BINARY_DURATIONS_S`/`DEFAULT_BINARY_DURATION_S` and `LUMEN_GVISOR_SHARD=i/n`
+  allowed in CI returning a `Selection`, live per-binary progress lines with
+  slowest cases on real stderr, and a local-only `LUMEN_GVISOR_BINARIES` subset
+  selector forbidden under `CI`) while `lumen_harness/gvisor.py` stays
+  stdlib-only for the build scripts and provides `Shard`, `binary_durations`
+  and shard-aware binary comparison;
   `tests/conformance/gvisor-xfail.txt` holds reviewed expected failures;
   `tests/scenarios/test_conformance.py::test_gvisor_socket_suite` runs the
   heavy-tier gate on loopback only with incremental schema-3 reports and is
   mapped in `tests/features/net.toml` (`tier = "heavy"`).
-  `.github/workflows/heavy.yml` runs 4 parallel matrix shards (uploading
+  `.github/workflows/heavy.yml` runs 4 parallel duration-balanced matrix shards
+  (60-minute limit, uploading
   `gvisor-report-<i>.json` and per-shard JUnit artifacts with `overwrite: true`)
   and a downstream `heavy-gate` job downloads the shard JUnit artifacts
   (`pattern`/`merge-multiple`), merges them via `lumen_harness merge-junit`

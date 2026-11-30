@@ -1,10 +1,12 @@
 """Pinned gVisor build helpers and complete, resumable native gtest reports.
 
 Case IDs are binary:Suite.Case/parameter. A per-case watchdog (300 s native,
-60 s guest) bounds each case, not the binary. Timeouts and flaky failures retry
-once; the retry decides. Crashes are ERROR outcomes and never excused. Listing
-has its own 120 s budget. Xfails accept an optional fail (default), skip,
-timeout or flaky kind before the required reason and issue.
+60 s guest, 15 s guest for cases listed as `timeout`) bounds each case, not
+the binary. Every TIMEOUT not listed as `timeout`, and every `flaky` FAIL,
+retries once and the retry decides; cases listed as `timeout` run once without
+retry. Crashes are ERROR outcomes and never excused. Listing has its own 120 s
+budget. Xfails accept an optional fail (default), skip, timeout or flaky kind
+before the required reason and issue.
 """
 
 from __future__ import annotations
@@ -29,7 +31,7 @@ from types import MappingProxyType
 from typing import Literal, NamedTuple
 
 from . import BUILD_DIR, REPO_ROOT
-from .libctest import kill_group
+from .libctest import kill_group, wait_group_gone
 
 BUILD = BUILD_DIR / "gvisor-tests"
 IMAGE = BUILD_DIR / "alpine-gvisor.ext4"
@@ -38,9 +40,18 @@ NATIVE_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-native.txt"
 CASE_TIMEOUT_S = 300
 # Outer per-case watchdog for the guest runner: ~11x above the slowest measured
 # passes (5.5 s native in reference run 46279011722, 5.0 s KVM in run
-# 46257585086), while bounding genuinely hung cases (e.g. blocked reads after
-# ENOSYS splice(2)) even with the single retry.
+# 46257585086), while bounding genuinely hung cases even with the single retry.
 GUEST_CASE_TIMEOUT_S = 60
+# Shorter guest watchdog for cases explicitly listed as `timeout` in
+# gvisor-xfail.txt (#550). Safe under CLAUDE.md's busy-host rule: a slower
+# host can only turn a listed timeout into the same listed TIMEOUT outcome,
+# never into a red failure, so this is a cost bound rather than a correctness
+# ceiling. A listed case that starts passing once its tracking issue lands
+# (e.g. splice(2) #535, ~1 s natively) still finishes well inside 15 s and
+# fails the gate ("expected timeout, got pass"); a fixed case that takes over
+# 15 s on a slow host stays TIMEOUT and green, so stale detection waits for a
+# faster run (it never goes red).
+GUEST_LISTED_TIMEOUT_S = 15
 LISTING_TIMEOUT_S = 120
 RECORD_COMMAND = (
     "PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor "
@@ -282,10 +293,15 @@ def check_xfail_binaries(root: Path, xfail: Mapping[str, Xfail]) -> None:
     check_xfail_binary_names(read_tests(root), xfail)
 
 
+def _listed_timeout(entry: Xfail | None) -> bool:
+    """Whether `entry` marks a known timeout that runs once without retry (#550)."""
+    return entry is not None and entry.kind == "timeout"
+
+
 def _needs_retry(outcome: Outcome, entry: Xfail | None) -> bool:
-    return outcome is Outcome.TIMEOUT or (
-        outcome is Outcome.FAIL and entry is not None and entry.kind == "flaky"
-    )
+    if outcome is Outcome.TIMEOUT:
+        return not _listed_timeout(entry)
+    return outcome is Outcome.FAIL and entry is not None and entry.kind == "flaky"
 
 
 def compare(
@@ -394,22 +410,48 @@ def _exited(proc: subprocess.Popen, queue) -> bool:
     return os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT) is not None
 
 
+_UNREAPED_EXIT_WAIT_S = 5.0
+
+
+def _wait_exit_unreaped(proc: subprocess.Popen, queue) -> None:
+    """Wait for a SIGKILLed child to exit without reaping, keeping its pgid reserved.
+
+    Uses blocking `waitid(WNOWAIT)` on Linux and `kqueue` (up to 5 s) on Darwin.
+    Raises `OSError` if the Darwin kqueue wait times out before the leader exits.
+    """
+    if queue is not None:
+        if not queue.control([], 1, _UNREAPED_EXIT_WAIT_S):
+            raise OSError(
+                f"process {proc.pid} did not exit within {_UNREAPED_EXIT_WAIT_S} s after SIGKILL"
+            )
+    else:
+        os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
+
+
+class _LaunchError(OSError):
+    """Raised when spawning the child process in `_execute` itself fails."""
+
+
 def _execute(
     argv: list[str], log: Path, timeout_s: float, *, cases: bool = False
 ) -> tuple[str, int, bool]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GTEST_", "GVISOR_", "TEST_"))}
     with tempfile.TemporaryDirectory(prefix="gvisor-") as tmp, log.open("wb") as output:
         env["TEST_TMPDIR"] = str(Path(tmp).resolve())
-        proc = subprocess.Popen(
-            argv,
-            cwd=tmp,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=tmp,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as error:
+            raise _LaunchError(error.errno, error.strerror, error.filename) from error
         timed_out = False
+        exited = False
         queue = None
         try:
             # Observe exit WITHOUT reaping: the pgid must remain reserved until
@@ -441,6 +483,7 @@ def _execute(
                     ):
                         deadline = time.monotonic() + timeout_s
                     if _exited(proc, queue):
+                        exited = True
                         break
                     if time.monotonic() >= deadline:
                         timed_out = True
@@ -448,14 +491,21 @@ def _execute(
                     time.sleep(0.01)
         except ProcessLookupError:
             # kqueue registration can race an already exited, unreaped child.
-            pass
+            exited = True
         finally:
             try:
                 kill_group(proc.pid)
+                if not exited:
+                    # Wait for the leader to die (still unreaped, so its pgid
+                    # cannot be recycled), then signal the group again to catch
+                    # any child the leader forked mid-kill.
+                    _wait_exit_unreaped(proc, queue)
+                    kill_group(proc.pid)
             finally:
                 proc.wait()
                 if queue is not None:
                     queue.close()
+            wait_group_gone(proc.pid)
     return log.read_text(errors="replace"), proc.returncode, timed_out
 
 
@@ -483,7 +533,7 @@ def _execute_case(
         ]
     try:
         text, code, timed_out = _execute(argv, log, timeout_s, cases=True)
-    except OSError as error:
+    except _LaunchError as error:
         if mode == "per-case":
             raise ValueError(
                 f"per-case network namespace launch failed (requires unshare and iproute2): {error}"
@@ -505,9 +555,16 @@ def _check_run_args(
     timeout_s: float,
     listing_timeout_s: float,
     filters: dict[str, set[str]] | None,
+    listed_timeout_s: float | None = None,
 ) -> None:
     """Validate arguments shared by native and guest binary runners."""
-    for name, seconds in (("timeout_s", timeout_s), ("listing_timeout_s", listing_timeout_s)):
+    checks: list[tuple[str, float]] = [
+        ("timeout_s", timeout_s),
+        ("listing_timeout_s", listing_timeout_s),
+    ]
+    if listed_timeout_s is not None:
+        checks.append(("listed_timeout_s", listed_timeout_s))
+    for name, seconds in checks:
         if seconds <= 0 or not math.isfinite(seconds):
             raise ValueError(f"{name} must be finite and positive")
     if not _BINARY.fullmatch(binary):
@@ -578,8 +635,10 @@ def run_binary(
 ) -> Run:
     """Isolate per-case processes and networking; batched runs share networking.
 
-    Every timeout and every flaky failure gets exactly one exact-case retry;
-    its result decides, with the first attempt preserved for diagnostics.
+    Every TIMEOUT not listed as `timeout`, and every flaky failure, gets
+    exactly one exact-case retry; its result decides, with the first attempt
+    preserved for diagnostics. Cases explicitly listed as `timeout` run once
+    without retry.
     """
     if mode not in {"batched", "per-case"}:
         raise ValueError("mode must be batched or per-case")
@@ -880,6 +939,113 @@ def build_rules(text: str, package: str) -> dict[str, Rule]:
     return rules
 
 
+def binary_durations(
+    paths: Iterable[Path],
+    *,
+    xfail: Mapping[str, Xfail] | None = None,
+    listed_timeout_s: float = GUEST_LISTED_TIMEOUT_S,
+    baseline: Path | Mapping[str, str] = NATIVE_FILE,
+    allow_partial: bool = False,
+) -> dict[str, float]:
+    """Compute per-binary total durations (seconds) from schema-3 gVisor reports.
+
+    Accepts report JSON files and/or directories searched recursively for
+    `gvisor-report*.json`. Deduplicates equal-content binary entries (the
+    scenario always writes the report to both `test-results/` and
+    `test-artifacts/`, and the artifacts copy is kept on failure) while
+    rejecting conflicting duplicates. Rejects any binary with runner `errors`,
+    `not_run` cases, or missing per-case durations, sums durations over `cases`
+    only (ignoring any extra keys in `durations`), and requires coverage of
+    every binary in `baseline` unless `allow_partial` is set. When `xfail` is
+    supplied, each case listed as `timeout` is charged once at
+    `listed_timeout_s` instead of its measured attempt sum (for pre-#550
+    reports).
+    """
+    if listed_timeout_s <= 0 or not math.isfinite(listed_timeout_s):
+        raise ValueError("listed_timeout_s must be finite and positive")
+    report_files: list[Path] = []
+    for raw_path in paths:
+        path = Path(raw_path)
+        if path.is_file():
+            report_files.append(path)
+        elif path.is_dir():
+            report_files.extend(sorted(p for p in path.rglob("gvisor-report*.json") if p.is_file()))
+        else:
+            raise ValueError(f"report path does not exist: {path}")
+    if not report_files:
+        raise ValueError("no gvisor-report*.json files found")
+    totals: dict[str, float] = {}
+    seen_runs: dict[str, dict] = {}
+    for report_file in report_files:
+        report = json.loads(report_file.read_text())
+        if report.get("schema") != 3 or not isinstance(report.get("binaries"), dict):
+            raise ValueError(f"{report_file}: expected schema-3 gVisor report")
+        for binary, run in report["binaries"].items():
+            if not _BINARY.fullmatch(binary):
+                raise ValueError(f"{report_file}: invalid binary name {binary!r}")
+            if binary in seen_runs:
+                if seen_runs[binary] == run:
+                    continue
+                raise ValueError(f"{report_file}: conflicting duplicate binary {binary}")
+            if not isinstance(run, dict):
+                raise TypeError(f"{report_file}: {binary}: invalid binary entry")
+            if run.get("errors"):
+                raise ValueError(f"{report_file}: {binary}: report has runner errors")
+            if run.get("not_run"):
+                raise ValueError(f"{report_file}: {binary}: report has unrun cases")
+            cases = run.get("cases")
+            if not isinstance(cases, dict) or not cases:
+                raise ValueError(f"{report_file}: {binary}: missing cases")
+            durations = run.get("durations")
+            if not isinstance(durations, dict) or not durations:
+                raise ValueError(f"{report_file}: {binary}: missing per-case durations")
+            missing_cases = sorted(cases.keys() - durations.keys())
+            if missing_cases:
+                raise ValueError(
+                    f"{report_file}: {binary}: durations missing cases: {', '.join(missing_cases[:5])}"
+                )
+            total = 0.0
+            for case in cases:
+                attempts = durations[case]
+                if (
+                    not isinstance(attempts, list)
+                    or not attempts
+                    or any(
+                        isinstance(t, bool)
+                        or not isinstance(t, (int, float))
+                        or not math.isfinite(t)
+                        or t < 0
+                        for t in attempts
+                    )
+                ):
+                    raise ValueError(f"{report_file}: {binary}:{case}: invalid durations")
+                entry = xfail.get(f"{binary}:{case}") if xfail is not None else None
+                if _listed_timeout(entry):
+                    total += float(listed_timeout_s)
+                else:
+                    total += sum(float(t) for t in attempts)
+            seen_runs[binary] = run
+            totals[binary] = round(total, 1)
+    if not totals:
+        raise ValueError("reports contained no measured binaries")
+    if not allow_partial:
+        reference = read_native(baseline) if isinstance(baseline, Path) else baseline
+        expected_binaries = {case.split(":", 1)[0] for case in reference}
+        missing_binaries = sorted(expected_binaries - totals.keys())
+        if missing_binaries:
+            raise ValueError(f"missing baseline binaries: {', '.join(missing_binaries)}")
+    return dict(sorted(totals.items()))
+
+
+def format_binary_durations(durations: Mapping[str, float]) -> str:
+    """Format per-binary durations as a Python dict for `gvisor_guest.BINARY_DURATIONS_S`."""
+    lines = ["{"]
+    for binary, seconds in sorted(durations.items()):
+        lines.append(f'    "{binary}": {float(seconds):.1f},')
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     sub = parser.add_subparsers(dest="command", required=True)
@@ -891,9 +1057,27 @@ def main(argv: list[str] | None = None) -> int:
     record = sub.add_parser("record")
     record.add_argument("artifact", type=Path)
     record.add_argument("--output", type=Path, required=True)
+    durations_cmd = sub.add_parser("durations")
+    durations_cmd.add_argument("reports", nargs="+", type=Path)
+    durations_cmd.add_argument("--xfail", type=Path, default=None)
+    durations_cmd.add_argument("--listed-timeout", type=float, default=GUEST_LISTED_TIMEOUT_S)
+    durations_cmd.add_argument("--allow-partial", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "record":
         args.output.write_text(format_native(native_outcomes(args.artifact)))
+        return 0
+    if args.command == "durations":
+        xfail = load_xfail(args.xfail) if args.xfail is not None else None
+        sys.stdout.write(
+            format_binary_durations(
+                binary_durations(
+                    args.reports,
+                    xfail=xfail,
+                    listed_timeout_s=args.listed_timeout,
+                    allow_partial=args.allow_partial,
+                )
+            )
+        )
         return 0
     if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
         parser.error("native reference execution requires x86-64 Linux")
