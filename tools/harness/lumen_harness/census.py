@@ -6,13 +6,14 @@ when re-running the same commit passes; one whose re-run failed too, or
 that wasn't re-run, may be either a flake or a fault in that push. So the
 census counts every red first attempt and, of those, how many passed on a
 re-run: a floor on the flakes. Each red first attempt's failing pytest
-tests, ktests and host tests are read from its failed jobs' logs, and each
-first attempt's retried virtio-rng boots (`RNG-PROBE-RETRY`) are read from
-its scenario job's log (passing and failing runs alike), so the census
-shows both recurring failures and any rising retry rate (`make census`,
-through `gh`; CI's weekly `flake-census` workflow writes it to the job
-summary). Self-tested in tests/harness/test_census.py, with the GitHub API
-faked.
+tests, ktests and host tests are read from its failed jobs' logs; those
+already-read scenario logs plus passing `push` runs on `main` (bounded by
+the GitHub API rate-limit floor) are scanned for `RNG-PROBE-RETRY` lines,
+giving a floor on retried virtio-rng boots per day and per test. Only
+`ci.yml` is inspected: heavy-tier runs (`test_gvisor_socket_suite` in
+`heavy.yml`) are not read (`make census`, through `gh`; CI's weekly
+`flake-census` workflow writes it to the job summary). Self-tested in
+tests/harness/test_census.py, with the GitHub API faked.
 """
 
 from __future__ import annotations
@@ -57,38 +58,65 @@ STEP = re.compile(r"^(?:\S+ )?##\[group\]Run ", re.MULTILINE)
 # never decides a run, so what it prints isn't what failed the run. (Early
 # CI's version of it, before PR #46, ran every scenario with no ISO built.)
 TCG_RERUN = "LUMEN_ACCEL=tcg"
-# How far into a step's part its echoed script can name TCG_RERUN.
+# How far into a step's part its echoed script can name TCG_RERUN or SCENARIO_STEP.
 SCRIPT_ECHO = 2000
 # The CI job and step that run `tests/scenarios` (`.github/workflows/ci.yml`,
 # tied by a test): RNG probe retries are read only from this job's scenario
 # step, so `host` self-tests and TCG re-runs are never counted.
 SCENARIO_JOB = "build, audit, test"
 SCENARIO_STEP = "make test-scenarios"
-# `lumen_harness.rng._record_retry` emits `RNG-PROBE-RETRY <nodeid> attempt <N>: <reason>`
-# both to stderr and through `warnings.warn`. On a finished pytest run, the
-# `warnings summary` lists every retry (passing and failing tests alike,
-# including under xdist), while `Captured stderr call` repeats only failing
-# tests. Reading the `UserWarning:` lines when present avoids double-counting
-# failing tests; bare stderr lines are the fallback if pytest was cut short.
+# Only passing `push` runs on `DEFAULT_BRANCH` receive extra RNG-only API reads
+# (PR runs are skipped to stay within `github.token`'s hourly rate limit).
+DEFAULT_BRANCH = "main"
+# Stop RNG-only scanning when core API quota drops below this floor.
+RATE_LIMIT_FLOOR = 200
+# Pytest's final summary line (`=== 45 passed in 95.12s (0:01:35) ===`). Under
+# xdist, a killed or timed-out step prints neither warnings nor stderr lines, so
+# a step missing this footer is treated as unread rather than zero retries.
+PYTEST_SUMMARY = re.compile(
+    r"^(?:\S+ )?=+ .+ in \d+\.\d+s(?: \([^)]+\))? =+$",
+    re.MULTILINE,
+)
+# `lumen_harness.rng._record_retry` emits `RNG-PROBE-RETRY <nodeid> boot <k>
+# attempt <N>: <reason>` (older logs omitted `boot <k>`) both to stderr and via
+# `warnings.warn`. On a finished pytest run, `warnings summary` lists every
+# retry (passing and failing tests alike, including under xdist), while
+# `Captured stderr call` repeats only failing tests. Preferring `UserWarning:`
+# avoids double-counting failing tests; bare stderr is a floor fallback only
+# when the warnings summary is absent even though failure reports were printed.
 RNG_RETRY_WARNING = re.compile(
-    r"^(?:\S+ )?\s*.+?:\d+: UserWarning: RNG-PROBE-RETRY (?P<test>.+?) attempt (?P<attempt>\d+):",
+    r"^.+?:\d+: UserWarning: RNG-PROBE-RETRY (?P<test>.+?) (?:boot (?P<boot>\d+) )?attempt \d+:",
     re.MULTILINE,
 )
 RNG_RETRY_STDERR = re.compile(
-    r"^(?:\S+ )?RNG-PROBE-RETRY (?P<test>.+?) attempt (?P<attempt>\d+):",
+    r"^(?:\S+ )?RNG-PROBE-RETRY (?P<test>.+?) (?:boot (?P<boot>\d+) )?attempt \d+:",
     re.MULTILINE,
 )
 # A failed job whose log couldn't be read.
 LOG_UNAVAILABLE = "(a failed job's log couldn't be read)"
-# A scenario job whose log couldn't be read when checking for RNG probe retries.
-RNG_LOG_UNAVAILABLE = "(a scenario job's log couldn't be read)"
+# A run whose scenario log wasn't read (unreadable, cut short, or not scanned).
+RNG_LOG_UNAVAILABLE = "(scenario log not read or not scanned)"
 # Conclusions that make a first attempt red; others are left out: cancelled
 # (a newer push replaced it), skipped, neutral, action_required (it didn't
 # really run), and None (not finished). A red attempt with no jobs at all
 # never ran either, and is left out too. Within a red attempt, every job
-# that didn't pass (or wasn't skipped) has its log read.
+# that didn't pass (or wasn't skipped) has its log read (and a failed scenario
+# job's log is reused for RNG retries). For passing first attempts, only `push`
+# runs on `DEFAULT_BRANCH` have their scenario job's log read for RNG retries.
 RED = ("failure", "timed_out", "startup_failure")
 PASSED = ("success", "skipped")
+
+
+def _steps(log: str) -> tuple[list[str], bool]:
+    """Split `log` (ANSI stripped) on `##[group]Run ` headers.
+
+    Returns `(parts, grouped)`: when `grouped` is True, each item is one step's
+    body starting at its echoed script; otherwise `[cleaned]`.
+    """
+    parts = STEP.split(ANSI.sub("", log))
+    if len(parts) > 1:
+        return parts[1:], True
+    return parts, False
 
 
 def failures_in_log(log: str) -> list[str]:
@@ -96,7 +124,7 @@ def failures_in_log(log: str) -> list[str]:
     first names them: pytest tests as `tests/...`, ktests by name, host
     tests as `cargo:<name>`. The TCG re-run's part of the log is left out."""
     found = []
-    for part in STEP.split(ANSI.sub("", log)):
+    for part in _steps(log)[0]:
         # The step's own script is echoed at its start.
         if TCG_RERUN in part[:SCRIPT_ECHO]:
             continue
@@ -109,40 +137,42 @@ def failures_in_log(log: str) -> list[str]:
     return list(dict.fromkeys(found))
 
 
-def rng_retries_in_log(log: str) -> dict[str, int]:
-    """Retried virtio-rng boots per test in a CI job's log, in the order the
-    log first names them.
+def rng_retries_in_log(log: str) -> dict[str, int] | None:
+    """Retried virtio-rng boots per test in a CI job's scenario step, in the
+    order the log first names them, or None if no finished scenario step was
+    found (so the count is unknown rather than zero).
 
-    Reads only the `SCENARIO_STEP` part of a multi-step job log (leaving out
-    host tests and the TCG re-run); a snippet with no `##[group]Run ` headers
-    is scanned whole unless it is a TCG re-run. Within one boot, consecutive
-    increasing attempts (`attempt 1`, `attempt 2`, ...) count as one retried
-    boot; a new `attempt 1` (or non-increasing attempt) starts another.
+    In a multi-step job log, only `SCENARIO_STEP` is scanned (leaving out host
+    tests and the TCG re-run); a snippet with no `##[group]Run ` headers is
+    scanned whole unless it is a TCG re-run. Each distinct `(test, boot)` pair
+    counts as one retried boot. A step missing pytest's final summary line
+    (`PYTEST_SUMMARY`) is treated as unread (under xdist, a killed step prints
+    neither warnings nor stderr). Counts are a floor: `warnings summary` is
+    preferred to avoid double-counting failing tests, and bare stderr is a
+    fallback only when the warnings summary is missing while failure reports
+    were printed.
     """
-    parts = STEP.split(ANSI.sub("", log))
-    if len(parts) > 1:
-        step_parts = [
-            part
-            for part in parts[1:]
-            if SCENARIO_STEP in part[:SCRIPT_ECHO] and TCG_RERUN not in part[:SCRIPT_ECHO]
-        ]
+    parts, grouped = _steps(log)
+    if grouped:
+        step_parts = [p for p in parts if SCENARIO_STEP in p[:SCRIPT_ECHO]]
     else:
         step_parts = [] if TCG_RERUN in parts[0][:SCRIPT_ECHO] else parts
 
-    boots: dict[str, int] = {}
+    if not step_parts or not all(PYTEST_SUMMARY.search(p) for p in step_parts):
+        return None
+
+    seen: set[tuple[str, str | None]] = set()
+    boots: Counter[str] = Counter()
     for part in step_parts:
         matches = list(RNG_RETRY_WARNING.finditer(part))
         if not matches:
             matches = list(RNG_RETRY_STDERR.finditer(part))
-        last_attempt: dict[str, int] = {}
         for m in matches:
-            test = m["test"]
-            attempt = int(m["attempt"])
-            prev = last_attempt.get(test)
-            if prev is None or attempt <= prev:
-                boots[test] = boots.get(test, 0) + 1
-            last_attempt[test] = attempt
-    return boots
+            key = (m["test"], m["boot"])
+            if key not in seen:
+                seen.add(key)
+                boots[m["test"]] += 1
+    return dict(boots)
 
 
 @dataclass(frozen=True)
@@ -156,14 +186,17 @@ class Run:
     failures: tuple[str, ...] = ()
     # Whether a re-run of the same commit passed (red runs only).
     rerun_passed: bool = False
-    # Retried virtio-rng boots in this attempt's scenario job, as `(test, boots)` pairs.
-    rng_retries: tuple[tuple[str, int], ...] = ()
-    # Whether this attempt's scenario job log couldn't be read for RNG retries.
-    rng_log_unavailable: bool = False
+    # Retried virtio-rng boots in this attempt's scenario job, as `(test, boots)`
+    # pairs; None means the scenario log was not read or not scanned.
+    rng_retries: tuple[tuple[str, int], ...] | None = None
 
 
 def _share(n: int, of: int) -> str:
     return f"{n} ({100 * n // of if of else 0}%)"
+
+
+def _rng_cell(boots: int, unread: int) -> str:
+    return f"≥{boots} ({unread} unread)" if unread else str(boots)
 
 
 def summary(runs: list[Run]) -> str:
@@ -174,21 +207,31 @@ def summary(runs: list[Run]) -> str:
     red = Counter(r.day for r in runs if r.red)
     flaky = Counter(r.day for r in runs if r.red and r.rerun_passed)
     retried_day: Counter[str] = Counter()
+    unread_day: Counter[str] = Counter()
+    retried_boots: Counter[str] = Counter()
+    retried_runs: Counter[str] = Counter()
     for r in runs:
-        boots = sum(n for _, n in r.rng_retries if n > 0)
-        if boots:
-            retried_day[r.day] += boots
+        if r.rng_retries is None:
+            unread_day[r.day] += 1
+            continue
+        for t, n in r.rng_retries:
+            retried_day[r.day] += n
+            retried_boots[t] += n
+        for t in {t for t, _ in r.rng_retries}:
+            retried_runs[t] += 1
+
     lines = [
         "| Day | Runs | Red on first attempt | Of those, passed on a re-run | RNG-retried boots |",
         "|---|---|---|---|---|",
     ]
     lines += [
-        f"| {d} | {per_day[d]} | {_share(red[d], per_day[d])} | {flaky[d]} | {retried_day[d]} |"
+        f"| {d} | {per_day[d]} | {_share(red[d], per_day[d])} | {flaky[d]} "
+        f"| {_rng_cell(retried_day[d], unread_day[d])} |"
         for d in sorted(per_day)
     ]
     lines.append(
         f"| **all** | {len(runs)} | {_share(red.total(), len(runs))} | {flaky.total()} "
-        f"| {retried_day.total()} |"
+        f"| {_rng_cell(retried_day.total(), unread_day.total())} |"
     )
     tests = Counter(t for r in runs if r.red for t in set(r.failures))
     unnamed = sum(r.red and not r.failures for r in runs)
@@ -197,15 +240,6 @@ def summary(runs: list[Run]) -> str:
     if unnamed:
         lines.append(f"| (red, no test named in its logs) | {unnamed} |")
 
-    retried_boots: Counter[str] = Counter()
-    retried_runs: Counter[str] = Counter()
-    for r in runs:
-        for t, n in r.rng_retries:
-            if n > 0:
-                retried_boots[t] += n
-        for t in {t for t, n in r.rng_retries if n > 0}:
-            retried_runs[t] += 1
-    unreadable_rng = sum(r.rng_log_unavailable for r in runs)
     lines += [
         "",
         "| RNG-retried boots on a first attempt | Retried boots | Runs |",
@@ -217,8 +251,8 @@ def summary(runs: list[Run]) -> str:
             retried_boots.items(), key=lambda kv: (-kv[1], -retried_runs[kv[0]], kv[0])
         )
     ]
-    if unreadable_rng:
-        lines.append(f"| {RNG_LOG_UNAVAILABLE} | - | {unreadable_rng} |")
+    if unread_day.total():
+        lines.append(f"| {RNG_LOG_UNAVAILABLE} | - | {unread_day.total()} |")
     return "\n".join(lines) + "\n"
 
 
@@ -255,6 +289,56 @@ def _log(repo: str, job_id: int) -> str | None:
     return None
 
 
+def _is_main_push(run: dict[str, Any]) -> bool:
+    return run.get("event") == "push" and run.get("head_branch") == DEFAULT_BRANCH
+
+
+def _rate_limit_remaining() -> int | None:
+    """Remaining GitHub core API quota (`GET /rate_limit` is unmetered), or
+    None (logged to stderr) if it couldn't be read."""
+    try:
+        data = _json("rate_limit")
+        return int(data["resources"]["core"]["remaining"])
+    except (RuntimeError, KeyError, TypeError, ValueError) as e:
+        print(f"census: rate limit couldn't be read: {e}", file=sys.stderr)
+        return None
+
+
+def _jobs_optional(repo: str, run_id: int) -> list[dict[str, Any]] | None:
+    """Attempt 1's jobs for an RNG-only scan, or None (logged to stderr) on error."""
+    try:
+        return _json(f"repos/{repo}/actions/runs/{run_id}/attempts/1/jobs")["jobs"]
+    except (RuntimeError, KeyError, TypeError) as e:
+        print(f"census: run {run_id}'s jobs couldn't be read: {e}", file=sys.stderr)
+        return None
+
+
+def _rng_retries_from_logs(logs: list[str | None]) -> tuple[tuple[str, int], ...] | None:
+    if not logs:
+        return None
+    counts: Counter[str] = Counter()
+    for log in logs:
+        if log is None:
+            return None
+        parsed = rng_retries_in_log(log)
+        if parsed is None:
+            return None
+        counts.update(parsed)
+    return tuple(counts.items())
+
+
+def _collect_green_rng_retries(repo: str, run_id: int) -> tuple[tuple[str, int], ...] | None:
+    jobs = _jobs_optional(repo, run_id)
+    if jobs is None:
+        return None
+    scenario_logs = [
+        _log(repo, job["id"])
+        for job in jobs
+        if job.get("name") == SCENARIO_JOB and job["conclusion"] != "skipped"
+    ]
+    return _rng_retries_from_logs(scenario_logs)
+
+
 def collect(repo: str, days: int, workflow: str = "ci.yml") -> list[Run]:
     """The first attempts of `workflow`'s runs (pushes to main and pull
     requests) created in the last `days` days, those that didn't finish or
@@ -262,6 +346,9 @@ def collect(repo: str, days: int, workflow: str = "ci.yml") -> list[Run]:
     since = (datetime.now(UTC) - timedelta(days=days)).strftime("%Y-%m-%dT%H:%M:%SZ")
     runs: dict[int, Run] = {}
     listed: set[int] = set()
+    budget_exhausted = False
+    budget_remaining: int | None = None
+    budget_skipped = 0
     page = 1
     while True:
         response = _json(
@@ -279,46 +366,62 @@ def collect(repo: str, days: int, workflow: str = "ci.yml") -> list[Run]:
                 if r["run_attempt"] == 1
                 else _json(f"repos/{repo}/actions/runs/{r['id']}/attempts/1")
             )
+            conclusion = first["conclusion"]
+            if conclusion not in RED and conclusion != "success":
+                continue
             day = r["created_at"][:10]
-            if first["conclusion"] in RED or first["conclusion"] == "success":
-                is_red = first["conclusion"] in RED
+            if conclusion in RED:
                 jobs = _json(f"repos/{repo}/actions/runs/{r['id']}/attempts/1/jobs")["jobs"]
-                if is_red and not jobs:
+                if not jobs:
                     continue
                 failures: list[str] = []
-                rng_retries: dict[str, int] = {}
-                rng_log_unavailable = False
+                scenario_logs: list[str | None] = []
                 for job in jobs:
-                    failed_job = is_red and job["conclusion"] not in PASSED
-                    scenario_job = (
-                        job.get("name") == SCENARIO_JOB and job["conclusion"] != "skipped"
-                    )
-                    if not (failed_job or scenario_job):
+                    if job["conclusion"] in PASSED:
                         continue
                     log = _log(repo, job["id"])
-                    if failed_job:
-                        failures += [LOG_UNAVAILABLE] if log is None else failures_in_log(log)
-                    if scenario_job:
-                        if log is None:
-                            rng_log_unavailable = True
-                        else:
-                            for test, count in rng_retries_in_log(log).items():
-                                rng_retries[test] = rng_retries.get(test, 0) + count
-                rerun_passed = is_red and r["run_attempt"] > 1 and r["conclusion"] == "success"
+                    failures += [LOG_UNAVAILABLE] if log is None else failures_in_log(log)
+                    if job.get("name") == SCENARIO_JOB:
+                        scenario_logs.append(log)
+                rerun_passed = r["run_attempt"] > 1 and r["conclusion"] == "success"
                 runs[r["id"]] = Run(
                     day,
-                    is_red,
+                    True,
                     tuple(dict.fromkeys(failures)),
                     rerun_passed,
-                    tuple(rng_retries.items()),
-                    rng_log_unavailable,
+                    _rng_retries_from_logs(scenario_logs),
                 )
+                continue
+
+            rng_retries: tuple[tuple[str, int], ...] | None = None
+            if _is_main_push(first):
+                if not budget_exhausted:
+                    remaining = _rate_limit_remaining()
+                    if remaining is None or remaining < RATE_LIMIT_FLOOR:
+                        budget_exhausted = True
+                        budget_remaining = remaining
+                if budget_exhausted:
+                    budget_skipped += 1
+                else:
+                    rng_retries = _collect_green_rng_retries(repo, r["id"])
+            runs[r["id"]] = Run(day, False, rng_retries=rng_retries)
         if len(batch) < 100:
             # GitHub lists at most 1000 runs for a filter: say if it cut some.
             if len(listed) < response.get("total_count", 0):
                 print(
                     f"census: GitHub listed {len(listed)} of {response['total_count']} runs; "
                     "the oldest are missing (ask for fewer days)",
+                    file=sys.stderr,
+                )
+            if budget_skipped:
+                detail = (
+                    f"with {budget_remaining} API requests remaining (floor {RATE_LIMIT_FLOOR})"
+                    if budget_remaining is not None
+                    else "(rate limit unavailable)"
+                )
+                print(
+                    f"census: stopped RNG-only scanning {detail}; "
+                    f"{budget_skipped} main-push run(s) not scanned",
                     file=sys.stderr,
                 )
             return list(runs.values())

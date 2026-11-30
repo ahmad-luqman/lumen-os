@@ -374,7 +374,9 @@ def test_boot_with_virtio_rng_retries_durably_per_boot_and_restores_blk_image(
             disk.write_bytes(b"HALF-MOUNTED-DIRTY!")
         return machines_b1[idx]
 
-    with pytest.warns(UserWarning, match=rf"RNG-PROBE-RETRY {re.escape(node.nodeid)} attempt 1:"):
+    with pytest.warns(
+        UserWarning, match=rf"RNG-PROBE-RETRY {re.escape(node.nodeid)} boot 1 attempt 1:"
+    ):
         m1 = boot_with_virtio_rng(
             fake_boot_1,
             "qemutest",
@@ -404,7 +406,9 @@ def test_boot_with_virtio_rng_retries_durably_per_boot_and_restores_blk_image(
         b2_calls += 1
         return m
 
-    with pytest.warns(UserWarning, match=rf"RNG-PROBE-RETRY {re.escape(node.nodeid)} attempt 1:"):
+    with pytest.warns(
+        UserWarning, match=rf"RNG-PROBE-RETRY {re.escape(node.nodeid)} boot 2 attempt 1:"
+    ):
         m2 = boot_with_virtio_rng(
             fake_boot_2,
             "qemutest",
@@ -423,7 +427,8 @@ def test_boot_with_virtio_rng_retries_durably_per_boot_and_restores_blk_image(
     assert (saved2 / "serial.log").read_text() == "boot2 attempt1 serial\n"
     assert (saved2 / "qemu.log").read_text() == "boot2 attempt1 qemu\n"
     err = capsys.readouterr().err
-    assert f"RNG-PROBE-RETRY {node.nodeid} attempt 1: " in err
+    assert f"RNG-PROBE-RETRY {node.nodeid} boot 1 attempt 1: " in err
+    assert f"RNG-PROBE-RETRY {node.nodeid} boot 2 attempt 1: " in err
 
 
 def test_readonly_and_non_reflink_blk_image_skip_upfront_copy(tmp_path, monkeypatch):
@@ -498,8 +503,8 @@ def test_boot_with_virtio_rng_fails_when_all_attempts_stall(tmp_path, capsys):
     assert all(m.closed for m in machines)
     assert len(node.user_properties) == 2
     err = capsys.readouterr().err
-    assert f"RNG-PROBE-RETRY {node.nodeid} attempt 1:" in err
-    assert f"RNG-PROBE-RETRY {node.nodeid} attempt 2:" in err
+    assert f"RNG-PROBE-RETRY {node.nodeid} boot 1 attempt 1:" in err
+    assert f"RNG-PROBE-RETRY {node.nodeid} boot 1 attempt 2:" in err
 
 
 def test_boot_with_virtio_rng_does_not_retry_non_timeout_probe_failure(tmp_path):
@@ -578,7 +583,9 @@ def test_boot_with_egd_rng_passes_args_and_retries_only_healthy_stall(tmp_path, 
         node=node,
         retry_root=retry_root,
     )
-    with pytest.warns(UserWarning, match=rf"RNG-PROBE-RETRY {re.escape(node.nodeid)} attempt 1:"):
+    with pytest.warns(
+        UserWarning, match=rf"RNG-PROBE-RETRY {re.escape(node.nodeid)} boot 1 attempt 1:"
+    ):
         m, e = ctx.__enter__()
     try:
         assert m is machines[1]
@@ -596,7 +603,7 @@ def test_boot_with_egd_rng_passes_args_and_retries_only_healthy_stall(tmp_path, 
         ["-smp", "2", "-device", "virtio-rng-pci,rng=egd1"],
     ]
     assert len(node.user_properties) == 1
-    assert f"RNG-PROBE-RETRY {node.nodeid} attempt 1:" in capsys.readouterr().err
+    assert f"RNG-PROBE-RETRY {node.nodeid} boot 1 attempt 1:" in capsys.readouterr().err
 
     # Silent EGD backend during probe -> fail immediately on attempt 1, no retry.
     silent_egd = _FakeEgd(

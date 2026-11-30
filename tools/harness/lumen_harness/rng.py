@@ -508,7 +508,7 @@ def _record_retry(
             src = src_path / name
             if src.is_file():
                 shutil.copy2(src, dest_dir / name)
-    msg = f"RNG-PROBE-RETRY {nodeid} attempt {attempt}: {reason}"
+    msg = f"RNG-PROBE-RETRY {nodeid} boot {boot_index} attempt {attempt}: {reason}"
     print(msg, file=sys.stderr, flush=True)
     warnings.warn(msg, stacklevel=4)
 

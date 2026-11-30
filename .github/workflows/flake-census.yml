@@ -1,7 +1,8 @@
 name: flake-census
 
-# Weekly: how often CI's first attempt went red, and which tests failed it
-# (lumen_harness.census, into the job summary). Reads only.
+# Weekly: how often CI's first attempt went red, which tests failed it, and
+# how often virtio-rng boot probes retried (lumen_harness.census, into the job
+# summary). Reads only.
 on:
   schedule:
     - cron: "0 6 * * 1"
