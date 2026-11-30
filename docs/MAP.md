@@ -11,8 +11,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   TCP/UDP/ICMP/DHCPv4 and automatic ICMP echo). Address and route limits
   are explicit features (2 each); `Makefile` rejects `SMOLTCP_*` overrides.
   `kernel/Cargo.toml` consumes it for the dependency check:
-  binary checks on both ELFs; IR checks on the kernel crate (including the
-  smoltcp generics it instantiates) and smoltcp's own rlib (`#470`,
+  binary checks on both ELFs; IR checks cover both the normal and `ktest`
+  kernels and every Cargo target dependency (`smoltcp` required, `#470`,
   `tests/features/net.toml`).
 - `crates/lumen-net` (#459 PR 2, M9): Linux TCP/UDP semantics over the
   pinned smoltcp, with separate loopback and Ethernet interfaces/socket sets.
@@ -1391,17 +1391,26 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and the archive helper in `tests/harness/netfix_fakes.py`),
   `qmp.py` (`QmpClient.connect`'s `stop` abort hook for early-exit probes, #533), `tap.py`, `image.py`,
   `audit.py` (also checks `.lumen_fixup_nofault`, #373, requires smoltcp
-  crate-root definitions in each ELF and the kernel-crate IR through
+  crate-root definitions in each ELF and crate IR through
   `check_smoltcp_symbols`/`check_smoltcp_ir`, #459, and emits and checks LLVM
-  IR across the kernel crate and every Cargo dependency compiled for
-  `x86_64-unknown-none` via `emit_kernel_ir`, `kernel_target_rustflags`,
-  `parse_cargo_ir_artifacts`, `CrateIr` and `check_crate_irs`, #470 — reading
-  target rustflags from `.cargo/config.toml` plus `--emit=llvm-ir,link` in
-  `build/audit-target`, requiring `smoltcp`'s own rlib IR, checking module
-  `Code Model` even on 0-define crates and rejecting unattributed `define`s;
-  prebuilt sysroot rlibs `core`/`alloc`/`compiler_builtins`/`rustc_std_workspace_*`
-  are not built by Cargo and receive the binary checks; `emit_kernel_ir` also
-  rejects `SMOLTCP_*` environment overrides without Make), `status.py`
+  IR across both normal and `ktest` kernel builds and every Cargo dependency
+  compiled for `x86_64-unknown-none` via `emit_kernel_ir`, `check_cargo_config`,
+  `parse_cargo_ir_artifacts`, `CrateIr`, `IrAuditResult`, `rlib_code_symbols`
+  and `check_crate_irs`, #470 — appending `--emit=llvm-ir,link` via Cargo's
+  `--config` array merging in `build/audit-target` (single codegen unit, so
+  CGU splitting differs from the shipped build while attributes match),
+  rejecting rustflags environment overrides in both `Makefile` and
+  `emit_kernel_ir` plus unsupported `[build]`/`[target.'cfg(...)']` rustflags
+  scopes, rejecting stale `.ll` files or `.rcgu.ll` multi-CGU siblings,
+  requiring definitions in `smoltcp`, `wasmi`, `rhai`, and `ext4plus`,
+  cross-checking zero-define `macro_rules!`-only/generic/data dependencies
+  with `llvm-nm --defined-only` for zero `T`/`t` text symbols (such crates get
+  only the code-model check and this cross-check), and rejecting unattributed
+  `define`s; prebuilt sysroot rlibs `core`, `alloc`, and `compiler_builtins`
+  are not built by Cargo and receive only the binary checks — their stack
+  probes and `noredzone` come from target defaults and precompiled `core` has
+  no forced frame pointers; `emit_kernel_ir` also rejects `SMOLTCP_*`
+  environment overrides without Make), `status.py`
   (#486: validated PR/heavy feature tiers, `PR_RESULT_FILES`, separate scenario evidence, stateless gates;
   `tests/conftest.py` stamps JUnit commits (tracked changes append `-dirty`) and
   orders `SLOW_SCENARIOS` first via `order_slow_first` / `pytest_collection_modifyitems`,

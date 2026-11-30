@@ -2,13 +2,17 @@
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
 from lumen_harness import REPO_ROOT, audit
 from lumen_harness.audit import (
+    EMIT_RUSTFLAGS_CONFIG,
+    FORBIDDEN_RUSTFLAGS_ENV,
     CrateIr,
+    check_cargo_config,
     check_crate_irs,
     check_fixup_sections,
     check_image_bounds,
@@ -16,8 +20,8 @@ from lumen_harness.audit import (
     check_sections,
     check_smoltcp_ir,
     check_smoltcp_symbols,
-    kernel_target_rustflags,
     parse_cargo_ir_artifacts,
+    rlib_code_symbols,
     scan_disassembly,
 )
 
@@ -348,12 +352,14 @@ SMOLTCP_IR_OK = IR_OK.replace("_RNvCs123_12lumen_kernel1f", SMOLTCP_SYMBOL)
 
 
 def test_ir_ok():
-    assert check_ir(IR_OK) == []
+    assert check_ir(IR_OK) == ([], 1)
 
 
 def test_ir_missing_noredzone_and_sse_disable():
     bad = IR_OK.replace("noredzone ", "").replace("-sse,-sse2,", "")
-    assert sorted(f.check for f in check_ir(bad)) == ["red-zone", "simd"]
+    findings, n_defs = check_ir(bad)
+    assert n_defs == 1
+    assert sorted(f.check for f in findings) == ["red-zone", "simd"]
 
 
 def test_ir_missing_stack_probes():
@@ -362,12 +368,16 @@ def test_ir_missing_stack_probes():
         IR_OK.replace('"probe-stack"="inline-asm" ', ""),
         IR_OK.replace("inline-asm", "__rust_probestack"),
     ):
-        assert [f.check for f in check_ir(bad)] == ["stack-probe"]
+        findings, n_defs = check_ir(bad)
+        assert n_defs == 1
+        assert [f.check for f in findings] == ["stack-probe"]
 
 
 def test_ir_wrong_code_model():
     bad = IR_OK.replace('"Code Model", i32 2', '"Code Model", i32 1')
-    assert [f.check for f in check_ir(bad)] == ["code-model"]
+    findings, n_defs = check_ir(bad)
+    assert n_defs == 1
+    assert [f.check for f in findings] == ["code-model"]
 
 
 def test_smoltcp_requires_a_defined_elf_symbol():
@@ -423,7 +433,7 @@ def _stub_elf_tools(monkeypatch, *, missing_elf: str | None = None) -> list[str]
     visited: list[str] = []
     monkeypatch.setattr(audit, "llvm_tool", lambda name: name)
 
-    def output(command, *, text):
+    def output(command, *, text, **_kwargs):
         assert text
         tool, *args = command
         if tool == "llvm-readobj":
@@ -436,6 +446,8 @@ def _stub_elf_tools(monkeypatch, *, missing_elf: str | None = None) -> list[str]
         if tool == "llvm-objdump":
             return CLEAN
         assert tool == "llvm-nm"
+        if args[0] == "--defined-only":
+            return ""
         assert args[0] == "-C"
         visited.append(args[-1])
         return IMAGE_NM + (
@@ -467,23 +479,53 @@ def _make_cargo_artifact(
     )
 
 
-@pytest.mark.parametrize("missing", [None, "normal", "ktest", "ir", "smoltcp_dep"])
-def test_audit_requires_smoltcp_in_each_elf_and_kernel_ir(monkeypatch, tmp_path, missing):
-    # Exercise run_audit, so dropping any check from the actual audit fails
-    # even if the parser's own tests still pass.
+def _make_required_deps(tmp_path: Path, *, skip: str | None = None) -> list[CrateIr]:
+    specs = [
+        ("smoltcp", "smoltcp@0.14.0", SMOLTCP_IR_OK),
+        ("wasmi", "wasmi@2.0.1", IR_OK),
+        ("rhai", "rhai@1.27.0", IR_OK),
+        ("ext4plus", "ext4plus@0.1.0-rc.2", IR_OK),
+    ]
+    out: list[CrateIr] = []
+    for crate, name, ir_text in specs:
+        if crate == skip:
+            continue
+        ll = tmp_path / f"{crate}-1111.ll"
+        rlib = tmp_path / f"lib{crate}-1111.rlib"
+        ll.write_text(ir_text)
+        rlib.write_bytes(b"rlib")
+        out.append(CrateIr(crate=crate, name=name, path=ll, is_kernel=False, rlib=rlib))
+    return out
+
+
+def _make_kernels(
+    tmp_path: Path, *, normal_ir: str = SMOLTCP_IR_OK, ktest_ir: str | None = SMOLTCP_IR_OK
+) -> list[CrateIr]:
+    normal_ll = tmp_path / "lumen_kernel-normal.ll"
+    normal_ll.write_text(normal_ir)
+    kernels = [
+        CrateIr(crate="lumen-kernel", name="lumen-kernel@0.0.1", path=normal_ll, is_kernel=True)
+    ]
+    if ktest_ir is not None:
+        ktest_ll = tmp_path / "lumen_kernel-ktest.ll"
+        ktest_ll.write_text(ktest_ir)
+        kernels.append(
+            CrateIr(crate="lumen-kernel", name="lumen-kernel@0.0.1", path=ktest_ll, is_kernel=True)
+        )
+    return kernels
+
+
+@pytest.mark.parametrize("missing", [None, "normal", "ktest", "ir", "ktest_ir", "smoltcp_dep"])
+def test_audit_requires_smoltcp_in_each_elf_kernel_and_dep_ir(monkeypatch, tmp_path, missing):
+    # Exercise run_audit with stubbed LLVM/Cargo outputs so dropping any
+    # smoltcp check from run_audit fails even if the helper tests pass.
     monkeypatch.setattr(audit, "BUILD_DIR", tmp_path)
     visited = _stub_elf_tools(monkeypatch, missing_elf=missing)
-    kernel_ll = tmp_path / "lumen_kernel.ll"
-    kernel_ll.write_text(SMOLTCP_IR_OK if missing != "ir" else IR_OK)
-    crates = [CrateIr("lumen-kernel@0.0.1", kernel_ll, is_kernel=True)]
-    if missing != "smoltcp_dep":
-        smoltcp_ll = tmp_path / "smoltcp.ll"
-        smoltcp_ll.write_text(SMOLTCP_IR_OK)
-        crates.append(CrateIr("smoltcp@0.14.0", smoltcp_ll))
-    else:
-        other_ll = tmp_path / "other.ll"
-        other_ll.write_text(IR_OK)
-        crates.append(CrateIr("other@0.1.0", other_ll))
+    crates = _make_kernels(
+        tmp_path,
+        normal_ir=IR_OK if missing == "ir" else SMOLTCP_IR_OK,
+        ktest_ir=IR_OK if missing == "ktest_ir" else SMOLTCP_IR_OK,
+    ) + _make_required_deps(tmp_path, skip="smoltcp" if missing == "smoltcp_dep" else None)
     monkeypatch.setattr(audit, "emit_kernel_ir", lambda: crates)
 
     assert audit.run_audit([Path("normal"), Path("ktest")]) == (0 if missing is None else 1)
@@ -502,58 +544,73 @@ def test_audit_requires_smoltcp_in_each_elf_and_kernel_ir(monkeypatch, tmp_path,
     ids=["missing", "wrong-kind"],
 )
 def test_dependency_ir_missing_stack_probe_fails_audit(monkeypatch, tmp_path, bad_ir):
-    # Even when the kernel crate and smoltcp are clean, a dependency lacking
-    # inline stack probes must fail both check_crate_irs and run_audit.
+    # Even when both kernels and smoltcp are clean, a dependency lacking inline
+    # stack probes must fail both check_crate_irs and run_audit.
     monkeypatch.setattr(audit, "BUILD_DIR", tmp_path)
     _stub_elf_tools(monkeypatch)
-    kernel_ll = tmp_path / "lumen_kernel.ll"
-    smoltcp_ll = tmp_path / "smoltcp.ll"
-    dep_ll = tmp_path / "wasmi.ll"
-    kernel_ll.write_text(SMOLTCP_IR_OK)
-    smoltcp_ll.write_text(SMOLTCP_IR_OK)
+    crates = _make_kernels(tmp_path) + _make_required_deps(tmp_path, skip="wasmi")
+    dep_ll = tmp_path / "wasmi-bad1.ll"
+    dep_rlib = tmp_path / "libwasmi-bad1.rlib"
     dep_ll.write_text(bad_ir)
-    crates = [
-        CrateIr("lumen-kernel@0.0.1", kernel_ll, is_kernel=True),
-        CrateIr("smoltcp@0.14.0", smoltcp_ll),
-        CrateIr("wasmi@2.0.1", dep_ll),
-    ]
+    dep_rlib.write_bytes(b"rlib")
+    crates.append(CrateIr(crate="wasmi", name="wasmi@2.0.1", path=dep_ll, rlib=dep_rlib))
 
-    findings, crates_with_code, total_defs = check_crate_irs(crates)
-    assert crates_with_code == 3
-    assert total_defs == 3
-    assert [f.check for f in findings] == ["stack-probe"]
-    assert "wasmi@2.0.1" in findings[0].detail
+    result = check_crate_irs(crates, expected_kernels=2, nm="llvm-nm")
+    assert result.crates_with_code == 6
+    assert result.total_defs == 6
+    assert [f.check for f in result.findings] == ["stack-probe"]
+    assert "wasmi-bad1" in result.findings[0].detail
 
     monkeypatch.setattr(audit, "emit_kernel_ir", lambda: crates)
-    assert audit.run_audit([Path("normal")]) == 1
+    assert audit.run_audit([Path("normal"), Path("ktest")]) == 1
     assert json.loads((tmp_path / "test-results/audit.json").read_text()) == {"flags": False}
 
 
-def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(tmp_path):
-    kernel_ll = tmp_path / "lumen_kernel.ll"
-    smoltcp_ll = tmp_path / "smoltcp.ll"
-    kernel_ll.write_text(SMOLTCP_IR_OK)
-    smoltcp_ll.write_text(SMOLTCP_IR_OK)
-    base = [
-        CrateIr("lumen-kernel@0.0.1", kernel_ll, is_kernel=True),
-        CrateIr("smoltcp@0.14.0", smoltcp_ll),
-    ]
+def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(monkeypatch, tmp_path):
+    base = _make_kernels(tmp_path, ktest_ir=None) + _make_required_deps(tmp_path)
+    nm_by_rlib: dict[str, str] = {}
 
-    # Macro-/generic-/data-only dependency crate with 0 defines passes if Code Model == 2.
-    data_only_ok = '!1 = !{i32 1, !"Code Model", i32 2}\n'
-    data_ll = tmp_path / "cfg_if.ll"
-    data_ll.write_text(data_only_ok)
-    findings, crates_with_code, _ = check_crate_irs([*base, CrateIr("cfg_if@1.0.5", data_ll)])
-    assert findings == []
-    assert crates_with_code == 2
+    def fake_nm(command, *, text, stderr):
+        assert text and command[:2] == ["llvm-nm", "--defined-only"]
+        return nm_by_rlib.get(command[2], "")
+
+    monkeypatch.setattr(audit.subprocess, "check_output", fake_nm)
+
+    # macro_rules!-/generic-/data-only dependency with 0 IR defines passes when
+    # Code Model == 2 and its rlib defines no T/t text symbols.
+    data_ll = tmp_path / "cfg_if-aaa1.ll"
+    data_rlib = tmp_path / "libcfg_if-aaa1.rlib"
+    data_ll.write_text('!1 = !{i32 1, !"Code Model", i32 2}\n')
+    data_rlib.write_bytes(b"rlib")
+    nm_by_rlib[str(data_rlib)] = "0000000000000000 R _DATA_ONLY\n"
+    data_crate = CrateIr(crate="cfg_if", name="cfg_if@1.0.5", path=data_ll, rlib=data_rlib)
+
+    result = check_crate_irs([*base, data_crate], nm="llvm-nm")
+    assert result.findings == []
+    assert result.crates_with_code == 5
+    assert result.zero_define_crates == ("cfg_if@1.0.5",)
+
+    # Same 0-define dependency must fail if its rlib actually defines T/t code symbols.
+    nm_by_rlib[str(data_rlib)] = "0000000000000000 t _hidden_fn\n"
+    assert rlib_code_symbols(nm_by_rlib[str(data_rlib)]) == ["_hidden_fn"]
+    result = check_crate_irs([*base, data_crate], nm="llvm-nm")
+    assert [f.check for f in result.findings] == ["ir"]
+    assert "cfg_if-aaa1" in result.findings[0].detail and "_hidden_fn" in result.findings[0].detail
+    nm_by_rlib[str(data_rlib)] = ""
+
+    # A 0-define dependency without an rlib to cross-check must fail.
+    no_rlib_crate = CrateIr(crate="cfg_if", name="cfg_if@1.0.5", path=data_ll, rlib=None)
+    result = check_crate_irs([*base, no_rlib_crate], nm="llvm-nm")
+    assert [f.check for f in result.findings] == ["ir"]
+    assert "cfg_if-aaa1" in result.findings[0].detail
 
     # Same 0-define dependency with wrong Code Model must fail.
     data_ll.write_text('!1 = !{i32 1, !"Code Model", i32 1}\n')
-    findings, _, _ = check_crate_irs([*base, CrateIr("cfg_if@1.0.5", data_ll)])
-    assert [f.check for f in findings] == ["code-model"]
-    assert "cfg_if@1.0.5" in findings[0].detail
+    result = check_crate_irs([*base, data_crate], nm="llvm-nm")
+    assert [f.check for f in result.findings] == ["code-model"]
+    assert "cfg_if-aaa1" in result.findings[0].detail
 
-    # Each flag regression in a dependency fails with that crate named.
+    # Each flag regression in a dependency fails with c.path.stem named.
     bad_cases = {
         "red-zone": IR_OK.replace("noredzone ", ""),
         "frame-pointer": IR_OK.replace('"frame-pointer"="all" ', ""),
@@ -561,30 +618,130 @@ def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(tmp_path):
         "code-model": IR_OK.replace('"Code Model", i32 2', '"Code Model", i32 1'),
         "ir": IR_OK + "define void @unattributed() {\n}\n",
     }
-    dep_ll = tmp_path / "rhai.ll"
+    dep_ll = tmp_path / "extra_dep-beef.ll"
+    dep_rlib = tmp_path / "libextra_dep-beef.rlib"
+    dep_rlib.write_bytes(b"rlib")
     for expected_check, bad_ir in bad_cases.items():
         dep_ll.write_text(bad_ir)
-        findings, _, _ = check_crate_irs([*base, CrateIr("rhai@1.27.0", dep_ll)])
-        assert [f.check for f in findings] == [expected_check], expected_check
-        assert "rhai@1.27.0" in findings[0].detail, expected_check
+        result = check_crate_irs(
+            [*base, CrateIr(crate="extra_dep", name="extra_dep@0.1.0", path=dep_ll, rlib=dep_rlib)],
+            nm="llvm-nm",
+        )
+        assert [f.check for f in result.findings] == [expected_check], expected_check
+        assert "extra_dep-beef" in result.findings[0].detail, expected_check
 
-    # Two versions of the same crate are both checked (neither overwrites the other).
+    # Two versions of the same crate are both checked (neither overwrites the other),
+    # and findings name the failing path stem.
     hb_good = tmp_path / "hashbrown-15.ll"
     hb_bad = tmp_path / "hashbrown-16.ll"
     hb_good.write_text(IR_OK)
     hb_bad.write_text(IR_OK.replace('"probe-stack"="inline-asm" ', ""))
-    findings, _, _ = check_crate_irs(
+    result = check_crate_irs(
         [
             *base,
-            CrateIr("hashbrown@0.15.5", hb_good),
-            CrateIr("hashbrown@0.16.1", hb_bad),
-        ]
+            CrateIr(crate="hashbrown", name="hashbrown@0.15.5", path=hb_good),
+            CrateIr(crate="hashbrown", name="hashbrown@0.16.1", path=hb_bad),
+        ],
+        nm="llvm-nm",
     )
-    assert [f.check for f in findings] == ["stack-probe"]
-    assert "hashbrown@0.16.1" in findings[0].detail
+    assert [f.check for f in result.findings] == ["stack-probe"]
+    assert "hashbrown-16" in result.findings[0].detail
+
+    # Dropping any required code crate fails.
+    for req in ("wasmi", "rhai", "ext4plus"):
+        subset = _make_kernels(tmp_path, ktest_ir=None) + _make_required_deps(tmp_path, skip=req)
+        result = check_crate_irs(subset, nm="llvm-nm")
+        assert [f.check for f in result.findings] == ["ir"]
+        assert req in result.findings[0].detail
 
 
-def test_parse_cargo_ir_artifacts_filters_host_and_rejects_missing_or_stale_ll(tmp_path):
+@pytest.mark.parametrize(
+    "case,expected_checks,expected_substrings",
+    [
+        (
+            "empty",
+            ["ir", "ir", "smoltcp", "ir", "ir", "ir"],
+            ["kernel crate IR missing", "no dependency crate IR", "'smoltcp'", "'wasmi'"],
+        ),
+        (
+            "deps_only",
+            ["ir"],
+            ["kernel crate IR missing"],
+        ),
+        (
+            "two_kernels",
+            ["ir"],
+            ["expected 1 kernel crate IR(s), found 2"],
+        ),
+        (
+            "kernel_zero_def_deps",
+            ["ir", "smoltcp", "ir", "ir", "ir"],
+            ["no dependency crate IR", "'smoltcp'", "'wasmi'", "'rhai'", "'ext4plus'"],
+        ),
+        (
+            "smoltcp_zero_defines",
+            ["smoltcp"],
+            ["'smoltcp'"],
+        ),
+        (
+            "smoltcp_no_smoltcp_symbol",
+            ["smoltcp"],
+            ["smoltcp-1111", "no smoltcp function definition"],
+        ),
+    ],
+    ids=[
+        "empty",
+        "deps-only",
+        "two-kernels",
+        "kernel-zero-def-deps",
+        "smoltcp-zero-defines",
+        "smoltcp-no-smoltcp-symbol",
+    ],
+)
+def test_check_crate_irs_rejects_structural_gaps(
+    monkeypatch, tmp_path, case, expected_checks, expected_substrings
+):
+    monkeypatch.setattr(audit.subprocess, "check_output", lambda *a, **kw: "")
+    zero_ir = '!1 = !{i32 1, !"Code Model", i32 2}\n'
+
+    if case == "empty":
+        crates: list[CrateIr] = []
+    elif case == "deps_only":
+        crates = _make_required_deps(tmp_path)
+    elif case == "two_kernels":
+        crates = _make_kernels(tmp_path) + _make_required_deps(tmp_path)
+    elif case == "kernel_zero_def_deps":
+        z_ll = tmp_path / "cfg_if-0000.ll"
+        z_rlib = tmp_path / "libcfg_if-0000.rlib"
+        z_ll.write_text(zero_ir)
+        z_rlib.write_bytes(b"rlib")
+        crates = _make_kernels(tmp_path, ktest_ir=None) + [
+            CrateIr(crate="cfg_if", name="cfg_if@1.0.5", path=z_ll, rlib=z_rlib)
+        ]
+    elif case == "smoltcp_zero_defines":
+        crates = _make_kernels(tmp_path, ktest_ir=None) + _make_required_deps(
+            tmp_path, skip="smoltcp"
+        )
+        s_ll = tmp_path / "smoltcp-zero.ll"
+        s_rlib = tmp_path / "libsmoltcp-zero.rlib"
+        s_ll.write_text(zero_ir)
+        s_rlib.write_bytes(b"rlib")
+        crates.append(CrateIr(crate="smoltcp", name="smoltcp@0.14.0", path=s_ll, rlib=s_rlib))
+    else:
+        assert case == "smoltcp_no_smoltcp_symbol"
+        crates = _make_kernels(tmp_path, ktest_ir=None) + _make_required_deps(tmp_path)
+        for c in crates:
+            if c.crate == "smoltcp":
+                c.path.write_text(IR_OK)
+
+    result = check_crate_irs(crates, expected_kernels=1, nm="llvm-nm")
+    assert [f.check for f in result.findings] == expected_checks
+    joined = "\n".join(f.detail for f in result.findings)
+    for sub in expected_substrings:
+        assert sub in joined
+
+
+def test_parse_cargo_ir_artifacts_filters_host_dedups_and_rejects_bad_ll(tmp_path):
     target_dir = tmp_path / "audit-target"
     release_dir = target_dir / "x86_64-unknown-none/release"
     deps_dir = release_dir / "deps"
@@ -596,25 +753,47 @@ def test_parse_cargo_ir_artifacts_filters_host_and_rejects_missing_or_stale_ll(t
     host_macro = host_deps / "libserde_derive-1111.dylib"
     host_macro.write_bytes(b"host")
 
-    # Target dependency .rlib + .ll.
+    # Target dependency .rlib + .rmeta + .ll.
     smoltcp_rlib = deps_dir / "libsmoltcp-2222.rlib"
+    smoltcp_rmeta = deps_dir / "libsmoltcp-2222.rmeta"
     smoltcp_ll = deps_dir / "smoltcp-2222.ll"
-    smoltcp_rlib.write_bytes(b"rlib")
+    smoltcp_rmeta.write_bytes(b"rmeta")
     smoltcp_ll.write_text(SMOLTCP_IR_OK)
+    smoltcp_rlib.write_bytes(b"rlib")
+    os.utime(smoltcp_rmeta, (1000, 1000))
+    os.utime(smoltcp_ll, (1001, 1001))
+    os.utime(smoltcp_rlib, (1002, 1002))  # rustc archives .rlib after emitting .ll
 
-    # Target kernel binary + stale older binary/IR + current binary/IR.
-    stale_bin = deps_dir / "lumen_kernel-old"
-    stale_ll = deps_dir / "lumen_kernel-old.ll"
-    stale_bin.write_bytes(b"OLD_KERNEL_ELF")
-    stale_ll.write_text(IR_OK)
-
+    # Target kernel binary + stale older-content binary that has a NEWER mtime.
     cur_bin = deps_dir / "lumen_kernel-new"
     cur_ll = deps_dir / "lumen_kernel-new.ll"
     exe = release_dir / "lumen-kernel"
     cur_bin.write_bytes(b"NEW_KERNEL_ELF_BYTES")
     exe.write_bytes(b"NEW_KERNEL_ELF_BYTES")
     cur_ll.write_text(SMOLTCP_IR_OK)
+    os.utime(cur_bin, (1000, 1000))
+    os.utime(cur_ll, (1001, 1001))
 
+    stale_bin = deps_dir / "lumen_kernel-old"
+    stale_ll = deps_dir / "lumen_kernel-old.ll"
+    stale_bin.write_bytes(b"OLD_KERNEL_ELF")
+    stale_ll.write_text(IR_OK)
+    os.utime(stale_bin, (2000, 2000))
+    os.utime(stale_ll, (2000, 2000))
+
+    smoltcp_msg = _make_cargo_artifact(
+        pkg_id="registry#smoltcp@0.14.0",
+        name="smoltcp",
+        kinds=["lib"],
+        filenames=[smoltcp_rlib, smoltcp_rmeta],
+    )
+    kernel_msg = _make_cargo_artifact(
+        pkg_id="path#lumen-kernel@0.0.1",
+        name="lumen-kernel",
+        kinds=["bin"],
+        filenames=[exe],
+        executable=exe,
+    )
     stdout = "\n".join(
         [
             _make_cargo_artifact(
@@ -623,55 +802,154 @@ def test_parse_cargo_ir_artifacts_filters_host_and_rejects_missing_or_stale_ll(t
                 kinds=["proc-macro"],
                 filenames=[host_macro],
             ),
-            _make_cargo_artifact(
-                pkg_id="registry#smoltcp@0.14.0",
-                name="smoltcp",
-                kinds=["lib"],
-                filenames=[smoltcp_rlib, deps_dir / "libsmoltcp-2222.rmeta"],
-            ),
-            _make_cargo_artifact(
-                pkg_id="path#lumen-kernel@0.0.1",
-                name="lumen-kernel",
-                kinds=["bin"],
-                filenames=[exe],
-                executable=exe,
-            ),
+            smoltcp_msg,
+            smoltcp_msg,  # Repeated artifact message must deduplicate to one entry.
+            kernel_msg,
         ]
     )
 
     parsed = parse_cargo_ir_artifacts(stdout, target_dir)
     assert parsed == [
-        CrateIr("lumen-kernel@0.0.1", cur_ll, is_kernel=True),
-        CrateIr("smoltcp@0.14.0", smoltcp_ll, is_kernel=False),
+        CrateIr("lumen-kernel", "lumen-kernel@0.0.1", cur_ll, is_kernel=True),
+        CrateIr("smoltcp", "smoltcp@0.14.0", smoltcp_ll, is_kernel=False, rlib=smoltcp_rlib),
     ]
 
-    # Removing the current binary's .ll must fail rather than fall back to stale_ll.
+    # Multi-CGU `.rcgu.ll` siblings must fail.
+    rcgu = deps_dir / "smoltcp-2222.0.rcgu.ll"
+    rcgu.write_text(SMOLTCP_IR_OK)
+    with pytest.raises(SystemExit, match="unexpected multi-CGU LLVM IR"):
+        parse_cargo_ir_artifacts(stdout, target_dir)
+    rcgu.unlink()
+
+    # Stale rlib `.ll` (older than `.rmeta`) must fail.
+    os.utime(smoltcp_ll, (900, 900))
+    with pytest.raises(SystemExit, match="stale LLVM IR for smoltcp@0.14.0"):
+        parse_cargo_ir_artifacts(stdout, target_dir)
+    os.utime(smoltcp_ll, (1001, 1001))
+
+    # Removing the current binary's .ll must fail rather than fall back to newer stale_ll.
     cur_ll.unlink()
     with pytest.raises(SystemExit, match="missing LLVM IR for lumen_kernel"):
         parse_cargo_ir_artifacts(stdout, target_dir)
     cur_ll.write_text(SMOLTCP_IR_OK)
+    os.utime(cur_ll, (1001, 1001))
 
     # Removing a dependency's .ll must fail loudly.
     smoltcp_ll.unlink()
     with pytest.raises(SystemExit, match="missing LLVM IR for smoltcp@0.14.0"):
         parse_cargo_ir_artifacts(stdout, target_dir)
+    smoltcp_ll.write_text(SMOLTCP_IR_OK)
+    os.utime(smoltcp_ll, (1001, 1001))
+
+    # Two distinct kernel binaries in one build must fail (require exactly 1).
+    exe2 = release_dir / "lumen-kernel-extra"
+    cur_bin2 = deps_dir / "lumen_kernel_extra-new"
+    cur_ll2 = deps_dir / "lumen_kernel_extra-new.ll"
+    exe2.write_bytes(b"EXTRA_KERNEL_ELF")
+    cur_bin2.write_bytes(b"EXTRA_KERNEL_ELF")
+    cur_ll2.write_text(SMOLTCP_IR_OK)
+    os.utime(cur_bin2, (1000, 1000))
+    os.utime(cur_ll2, (1001, 1001))
+    two_bins = (
+        stdout
+        + "\n"
+        + _make_cargo_artifact(
+            pkg_id="path#lumen-kernel-extra@0.0.1",
+            name="lumen-kernel-extra",
+            kinds=["bin"],
+            filenames=[exe2],
+            executable=exe2,
+        )
+    )
+    with pytest.raises(SystemExit, match="expected 1 kernel binary LLVM IR, found 2"):
+        parse_cargo_ir_artifacts(two_bins, target_dir)
+
+    # Malformed target metadata raises SystemExit (not AssertionError).
+    malformed = json.dumps(
+        {
+            "reason": "compiler-artifact",
+            "target": "not-a-dict",
+            "filenames": [str(smoltcp_rlib)],
+        }
+    )
+    with pytest.raises(SystemExit, match="malformed Cargo compiler-artifact"):
+        parse_cargo_ir_artifacts(malformed, target_dir)
 
 
-def test_kernel_target_rustflags_reads_cargo_config(tmp_path):
-    # Real .cargo/config.toml sets kernel code model, static relocation and frame pointers.
-    flags = kernel_target_rustflags()
-    assert flags == [
-        "-C",
-        "code-model=kernel",
-        "-C",
-        "relocation-model=static",
-        "-C",
-        "force-frame-pointers=yes",
-    ]
-    # Changing the config changes the flags returned (not hardcoded in audit.py).
-    custom = tmp_path / "config.toml"
-    custom.write_text('[target.x86_64-unknown-none]\nrustflags = ["-C", "code-model=kernel"]\n')
-    assert kernel_target_rustflags(custom) == ["-C", "code-model=kernel"]
+def test_cargo_config_rejects_unsupported_rustflags_scopes(tmp_path):
+    # Repo's real .cargo/config.toml passes.
+    check_cargo_config()
+
+    for name, body, match in (
+        (
+            "build-rustflags",
+            '[build]\nrustflags = ["-C", "force-frame-pointers=yes"]\n',
+            r"unsupported \[build\] rustflags",
+        ),
+        (
+            "cfg-target-rustflags",
+            '[target.\'cfg(target_os = "none")\']\nrustflags = ["-C", "code-model=kernel"]\n',
+            r"unsupported \[target\.'cfg\(target_os = \"none\"\)'\] rustflags",
+        ),
+        (
+            "string-rustflags",
+            '[target.x86_64-unknown-none]\nrustflags = "-C code-model=kernel"\n',
+            r"must be a list",
+        ),
+    ):
+        cfg = tmp_path / f"{name}.toml"
+        cfg.write_text(body)
+        with pytest.raises(SystemExit, match=match):
+            check_cargo_config(cfg)
+
+
+def test_cargo_config_array_merge_preserves_kernel_rustflags(tmp_path):
+    # Prove with real Cargo + .cargo/config.toml that --config array merging
+    # keeps the config's target flags and appends --emit=llvm-ir,link.
+    (tmp_path / ".cargo").mkdir()
+    shutil.copy(REPO_ROOT / ".cargo/config.toml", tmp_path / ".cargo/config.toml")
+    shutil.copy(REPO_ROOT / "rust-toolchain.toml", tmp_path / "rust-toolchain.toml")
+    (tmp_path / "Cargo.toml").write_text(
+        '[package]\nname = "probe"\nversion = "0.0.1"\nedition = "2024"\n'
+    )
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src/lib.rs").write_text(
+        '#![no_std]\n#[inline(never)]\npub extern "C" fn bump(x: u64) -> u64 { x.wrapping_add(1) }\n'
+    )
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in FORBIDDEN_RUSTFLAGS_ENV and not k.startswith("SMOLTCP_")
+    }
+    proc = subprocess.run(
+        [
+            "cargo",
+            "build",
+            "-v",
+            "--offline",
+            "--target",
+            "x86_64-unknown-none",
+            "--release",
+            "--config",
+            EMIT_RUSTFLAGS_CONFIG,
+        ],
+        cwd=tmp_path,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    for flag in (
+        "-C code-model=kernel",
+        "-C relocation-model=static",
+        "-C force-frame-pointers=yes",
+        "--emit=llvm-ir,link",
+    ):
+        assert flag in proc.stderr, proc.stderr
+    lls = list((tmp_path / "target/x86_64-unknown-none/release/deps").glob("probe-*.ll"))
+    assert len(lls) == 1
+    findings, n_defs = check_ir(lls[0].read_text())
+    assert findings == [] and n_defs >= 1
 
 
 @pytest.mark.parametrize("target", ["build", "audit"])
@@ -688,6 +966,7 @@ def test_make_rejects_smoltcp_environment_overrides(target, name, value):
         k: v
         for k, v in os.environ.items()
         if not k.startswith("SMOLTCP_")
+        and k not in FORBIDDEN_RUSTFLAGS_ENV
         and k not in {"MAKELEVEL", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"}
     }
     # A dry run still evaluates Make's guard, but cannot rebuild or fetch
@@ -711,6 +990,149 @@ def test_make_rejects_smoltcp_environment_overrides(target, name, value):
     assert bad.stdout == ""  # Before any build recipe, even when artifacts are current.
 
 
+@pytest.mark.parametrize("target", ["audit", "test"])
+@pytest.mark.parametrize("name", FORBIDDEN_RUSTFLAGS_ENV)
+@pytest.mark.parametrize("value", ["-C opt-level=0", ""], ids=["non-empty", "empty"])
+def test_make_audit_rejects_rustflags_environment_overrides(target, name, value):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("SMOLTCP_")
+        and k not in FORBIDDEN_RUSTFLAGS_ENV
+        and k not in {"MAKELEVEL", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"}
+    }
+    command = ["make", "--no-print-directory", "-n", target]
+    clean = subprocess.run(
+        command, cwd=REPO_ROOT, env=env, text=True, capture_output=True, check=False
+    )
+    assert clean.returncode == 0, clean.stderr
+    bad = subprocess.run(
+        command,
+        cwd=REPO_ROOT,
+        env={**env, name: value},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+    assert "kernel rustflags are pinned in .cargo/config.toml; unset" in bad.stderr
+    assert name in bad.stderr
+    assert bad.stdout == ""
+
+
+def _setup_stub_cargo_emit(monkeypatch, tmp_path: Path):
+    for key in list(os.environ):
+        if key.startswith("SMOLTCP_") or key in FORBIDDEN_RUSTFLAGS_ENV:
+            monkeypatch.delenv(key)
+    monkeypatch.setattr(audit, "BUILD_DIR", tmp_path)
+    release_dir = tmp_path / "audit-target/x86_64-unknown-none/release"
+    deps_dir = release_dir / "deps"
+    deps_dir.mkdir(parents=True)
+
+    exe = release_dir / "lumen-kernel"
+    normal_bin = deps_dir / "lumen_kernel-norm"
+    normal_ll = deps_dir / "lumen_kernel-norm.ll"
+    ktest_bin = deps_dir / "lumen_kernel-ktst"
+    ktest_ll = deps_dir / "lumen_kernel-ktst.ll"
+    smoltcp_rlib = deps_dir / "libsmoltcp-abc.rlib"
+    smoltcp_ll = deps_dir / "smoltcp-abc.ll"
+    proc_norm_rlib = deps_dir / "liblumen_proc-norm.rlib"
+    proc_norm_ll = deps_dir / "lumen_proc-norm.ll"
+    proc_ktst_rlib = deps_dir / "liblumen_proc-ktst.rlib"
+    proc_ktst_ll = deps_dir / "lumen_proc-ktst.ll"
+
+    for p, content in (
+        (normal_bin, b"kernel-normal"),
+        (ktest_bin, b"kernel-ktest"),
+        (smoltcp_rlib, b"smoltcp-rlib"),
+        (proc_norm_rlib, b"proc-norm"),
+        (proc_ktst_rlib, b"proc-ktst"),
+    ):
+        p.write_bytes(content)
+        os.utime(p, (1000, 1000))
+    for p, text in (
+        (normal_ll, SMOLTCP_IR_OK),
+        (ktest_ll, SMOLTCP_IR_OK),
+        (smoltcp_ll, SMOLTCP_IR_OK),
+        (proc_norm_ll, IR_OK),
+        (proc_ktst_ll, IR_OK),
+    ):
+        p.write_text(text)
+        os.utime(p, (1001, 1001))
+
+    calls: list[list[str]] = []
+
+    def run(command, **kwargs):
+        env = kwargs["env"]
+        assert not any(key.startswith("SMOLTCP_") for key in env)
+        assert not any(key in FORBIDDEN_RUSTFLAGS_ENV for key in env)
+        is_ktest = "--features" in command
+        expected = [
+            "cargo",
+            "build",
+            "-q",
+            "-p",
+            "lumen-kernel",
+            "--target",
+            "x86_64-unknown-none",
+            "--release",
+            "--message-format=json",
+            "--config",
+            EMIT_RUSTFLAGS_CONFIG,
+        ]
+        if is_ktest:
+            expected += ["--features", "ktest"]
+        assert command == expected
+        calls.append(command)
+        if is_ktest:
+            exe.write_bytes(b"kernel-ktest")
+            proc_rlib = proc_ktst_rlib
+        else:
+            exe.write_bytes(b"kernel-normal")
+            proc_rlib = proc_norm_rlib
+        stdout = "\n".join(
+            [
+                _make_cargo_artifact(
+                    pkg_id="registry#smoltcp@0.14.0",
+                    name="smoltcp",
+                    kinds=["lib"],
+                    filenames=[smoltcp_rlib],
+                ),
+                _make_cargo_artifact(
+                    pkg_id="path#lumen-proc@0.0.1",
+                    name="lumen-proc",
+                    kinds=["lib"],
+                    filenames=[proc_rlib],
+                ),
+                _make_cargo_artifact(
+                    pkg_id="path#lumen-kernel@0.0.1",
+                    name="lumen-kernel",
+                    kinds=["bin"],
+                    filenames=[exe],
+                    executable=exe,
+                ),
+            ]
+        )
+        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+
+    monkeypatch.setattr(audit.subprocess, "run", run)
+    expected_crates = sorted(
+        [
+            CrateIr("lumen-kernel", "lumen-kernel@0.0.1", normal_ll, is_kernel=True),
+            CrateIr("lumen-kernel", "lumen-kernel@0.0.1", ktest_ll, is_kernel=True),
+            CrateIr("smoltcp", "smoltcp@0.14.0", smoltcp_ll, is_kernel=False, rlib=smoltcp_rlib),
+            CrateIr(
+                "lumen-proc", "lumen-proc@0.0.1", proc_norm_ll, is_kernel=False, rlib=proc_norm_rlib
+            ),
+            CrateIr(
+                "lumen-proc", "lumen-proc@0.0.1", proc_ktst_ll, is_kernel=False, rlib=proc_ktst_rlib
+            ),
+        ],
+        key=lambda c: (not c.is_kernel, c.name, c.path.name),
+    )
+    return calls, expected_crates
+
+
 @pytest.mark.parametrize(
     "name,value",
     [
@@ -720,65 +1142,29 @@ def test_make_rejects_smoltcp_environment_overrides(target, name, value):
     ],
 )
 def test_emit_kernel_ir_rejects_smoltcp_environment_overrides(monkeypatch, tmp_path, name, value):
-    for key in list(os.environ):
-        if key.startswith("SMOLTCP_"):
-            monkeypatch.delenv(key)
-    monkeypatch.setattr(audit, "BUILD_DIR", tmp_path)
-    release_dir = tmp_path / "audit-target/x86_64-unknown-none/release"
-    deps_dir = release_dir / "deps"
-    deps_dir.mkdir(parents=True)
-    exe = release_dir / "lumen-kernel"
-    dep_bin = deps_dir / "lumen_kernel-test"
-    kernel_ll = deps_dir / "lumen_kernel-test.ll"
-    smoltcp_rlib = deps_dir / "libsmoltcp-abc.rlib"
-    smoltcp_ll = deps_dir / "smoltcp-abc.ll"
-    exe.write_bytes(b"kernel-elf")
-    dep_bin.write_bytes(b"kernel-elf")
-    kernel_ll.write_text(SMOLTCP_IR_OK)
-    smoltcp_rlib.write_bytes(b"smoltcp-rlib")
-    smoltcp_ll.write_text(SMOLTCP_IR_OK)
-    cargo_stdout = "\n".join(
-        [
-            _make_cargo_artifact(
-                pkg_id="registry#smoltcp@0.14.0",
-                name="smoltcp",
-                kinds=["lib"],
-                filenames=[smoltcp_rlib],
-            ),
-            _make_cargo_artifact(
-                pkg_id="path#lumen-kernel@0.0.1",
-                name="lumen-kernel",
-                kinds=["bin"],
-                filenames=[exe],
-                executable=exe,
-            ),
-        ]
-    )
-    calls = []
-
-    def run(command, **kwargs):
-        assert command[:2] == ["cargo", "build"]
-        assert "--message-format=json" in command
-        env = kwargs["env"]
-        assert not any(key.startswith("SMOLTCP_") for key in env)
-        assert env["CARGO_ENCODED_RUSTFLAGS"].split("\x1f") == [
-            *kernel_target_rustflags(),
-            "--emit=llvm-ir,link",
-        ]
-        calls.append(command)
-        return subprocess.CompletedProcess(command, 0, stdout=cargo_stdout, stderr="")
-
-    monkeypatch.setattr(audit.subprocess, "run", run)
-    assert audit.emit_kernel_ir() == [
-        CrateIr("lumen-kernel@0.0.1", kernel_ll, is_kernel=True),
-        CrateIr("smoltcp@0.14.0", smoltcp_ll, is_kernel=False),
-    ]  # Clean environment reaches Cargo.
+    calls, expected_crates = _setup_stub_cargo_emit(monkeypatch, tmp_path)
+    assert audit.emit_kernel_ir() == expected_crates  # Clean environment runs normal + ktest.
+    assert len(calls) == 2
     monkeypatch.setenv(name, value)
     with pytest.raises(
         SystemExit, match=f"smoltcp configuration is pinned in Cargo.toml; unset {name}"
     ):
         audit.emit_kernel_ir()
-    assert len(calls) == 1  # An override is rejected before starting Cargo.
+    assert len(calls) == 2  # An override is rejected before starting Cargo.
+
+
+@pytest.mark.parametrize("name", FORBIDDEN_RUSTFLAGS_ENV)
+@pytest.mark.parametrize("value", ["-C opt-level=0", ""], ids=["non-empty", "empty"])
+def test_emit_kernel_ir_rejects_rustflags_environment_overrides(monkeypatch, tmp_path, name, value):
+    calls, expected_crates = _setup_stub_cargo_emit(monkeypatch, tmp_path)
+    assert audit.emit_kernel_ir() == expected_crates
+    assert len(calls) == 2
+    monkeypatch.setenv(name, value)
+    with pytest.raises(
+        SystemExit, match=f"kernel rustflags are pinned in .cargo/config.toml; unset {name}"
+    ):
+        audit.emit_kernel_ir()
+    assert len(calls) == 2  # An override is rejected before starting Cargo.
 
 
 def test_cargo_config_has_no_smoltcp_overrides():

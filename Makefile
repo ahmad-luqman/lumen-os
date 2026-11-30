@@ -15,6 +15,14 @@ ifneq ($(strip $(LUMEN_SMOLTCP_OVERRIDES)),)
 $(error smoltcp configuration is pinned in Cargo.toml; unset $(LUMEN_SMOLTCP_OVERRIDES))
 endif
 
+# Kernel codegen flags are pinned in .cargo/config.toml (hard rule 3).
+# Refuse rustflags overrides before `audit` (or `test`, which runs it) can
+# build a kernel with different flags or override the audit's `--config` emit.
+LUMEN_RUSTFLAGS_OVERRIDES := $(filter RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS,$(.VARIABLES))
+ifneq ($(and $(filter audit test,$(MAKECMDGOALS)),$(strip $(LUMEN_RUSTFLAGS_OVERRIDES))),)
+$(error kernel rustflags are pinned in .cargo/config.toml; unset $(LUMEN_RUSTFLAGS_OVERRIDES))
+endif
+
 TARGET      := x86_64-unknown-none
 KERNEL_OUT  := target/$(TARGET)/release/lumen-kernel
 BUILD       := build
