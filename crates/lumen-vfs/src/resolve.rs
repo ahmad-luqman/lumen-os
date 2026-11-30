@@ -220,8 +220,11 @@ pub(crate) fn resolve_global_root(env: &dyn VfsCacheOps) -> Result<Arc<dyn VfsIn
 ///
 /// A detached or `!cacheable()` target (e.g. an unmounted `nsfs`/`pipefs`/
 /// `sockfs`/`anon_inodefs` inode) is returned as is without consulting
-/// `InodeCache`. `Some(Err(e))` stops resolution immediately with `Err(e)`
-/// without falling back to textual `readlink()`.
+/// `InodeCache`. On the first attempt (`attempt == 0`), `Some(Err(e))` stops
+/// resolution immediately with `Err(e)` without falling back to textual
+/// `readlink()`; on a retry (`attempt > 0`), it returns `first_target` so a
+/// concurrent unlink/reap after a fresh target was already observed keeps that
+/// target.
 pub(crate) fn resolve_and_unify_magic_target(
     env: &dyn VfsCacheOps,
     link_inode: &Arc<dyn VfsInode>,
@@ -837,17 +840,27 @@ fn find_child_name_in_dir(parent: &Arc<dyn VfsInode>, target_ino: u64) -> Result
     }
 }
 
-/// Shared write-open / `access(..., W_OK)` policy check for `open_once` and
-/// `check_access`: special files pass (`InodeType::is_special`); otherwise a
-/// read-only mount fails with `RoFs` unless [`WritePolicy::SkipRoMount`]
-/// (matching Linux's `sb_permission` preceding `IS_IMMUTABLE`), and
-/// [`WritePolicy::Immutable`] fails with `Perm`.
-pub(crate) fn check_write_policy(env: &dyn VfsCacheOps, inode: &dyn VfsInode) -> Result<(), VfsError> {
-    if inode.inode_type().is_special() {
-        return Ok(());
-    }
+/// Shared write-policy check for `open_once`, `check_access`, and metadata
+/// mutations (`chmod`, `chown`, `utimensat`, `truncate`):
+/// - When `allow_special_on_ro` is `true` (`open` / `access(..., W_OK)`),
+///   special files (`InodeType::is_special`) skip the read-only mount `RoFs`
+///   check, matching Linux's `sb_permission` (which checks a read-only
+///   superblock only for non-special files). When `false` (metadata mutations),
+///   special files on a read-only mount still fail `RoFs` (`mnt_want_write`).
+/// - [`WritePolicy::SkipRoMount`] skips the read-only mount check so virtual
+///   control files on `/proc` (`uid_map`/`gid_map`) reach their own hooks.
+/// - [`WritePolicy::Immutable`] fails with `Perm` after the read-only mount
+///   check (Linux checks read-only superblock/mount before `IS_IMMUTABLE`, and
+///   `IS_IMMUTABLE` applies to special files too; no immutable special file
+///   exists in Lumen today).
+pub fn check_write_policy(
+    env: &dyn VfsCacheOps,
+    inode: &dyn VfsInode,
+    allow_special_on_ro: bool,
+) -> Result<(), VfsError> {
     let policy = inode.write_policy();
-    if policy != WritePolicy::SkipRoMount && env.fs_read_only(inode.dev_id()) {
+    let skip_ro = policy == WritePolicy::SkipRoMount || (allow_special_on_ro && inode.inode_type().is_special());
+    if !skip_ro && env.fs_read_only(inode.dev_id()) {
         return Err(VfsError::RoFs);
     }
     if policy == WritePolicy::Immutable {
@@ -872,7 +885,7 @@ pub fn check_access(
     }
 
     if mask.wants_write() {
-        check_write_policy(env, &**inode)?;
+        check_write_policy(env, &**inode, true)?;
     }
 
     if uid == 0 {

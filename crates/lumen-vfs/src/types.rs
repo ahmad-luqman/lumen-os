@@ -265,18 +265,22 @@ impl fmt::Debug for DirEntry {
     }
 }
 
-/// Write-open and `access(..., W_OK)` policy for an inode on a mount.
+/// Write-open, `access(..., W_OK)`, and metadata-mutation policy for an inode
+/// on a mount.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WritePolicy {
-    /// Normal inode: write/truncate opens fail with `RoFs` on a read-only mount.
+    /// Normal inode: write/truncate opens and metadata mutations fail with
+    /// `RoFs` on a read-only mount (special files skip `RoFs` on open/access
+    /// only, not on metadata mutations).
     Normal,
     /// Writable virtual control file on a read-only pseudo-filesystem (e.g.
     /// `procfs`'s `/proc/<pid>/{uid_map,gid_map}`): skips the read-only mount
-    /// `RoFs` check so `write_at` decides.
+    /// `RoFs` check so `write_at` and `setattr`/`truncate` hooks decide.
     SkipRoMount,
     /// Immutable inode (Linux `S_IMMUTABLE`, e.g. `nsfs`): write/truncate
-    /// opens and `W_OK` fail with `Perm`, after any read-only mount `RoFs`
-    /// check (Linux `sb_permission` precedes `IS_IMMUTABLE`).
+    /// opens, `W_OK`, and metadata mutations fail with `Perm`, checked after
+    /// any read-only mount `RoFs` check (Linux's `sb_permission`/`mnt_want_write`
+    /// precede `IS_IMMUTABLE`, and `IS_IMMUTABLE` applies to special files too).
     Immutable,
 }
 

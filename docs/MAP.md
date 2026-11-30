@@ -427,8 +427,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`)
   and `vfs/procfs.rs` (`self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,uid_map}`, `cpuinfo`,
   `meminfo`, `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
-  opens succeed; writes return `-EINVAL` on nonzero offset or `>= PAGE_SIZE`,
-  then `-EPERM`; `ns/net` resolving to one kernel-wide shared immutable
+  opens, `truncate`/`ftruncate`, `chown`, and `utimensat` succeed (`chmod`
+  `-EPERM`), and every write returns `-EPERM` regardless of offset, size, or
+  task reap; `ns/net` resolving to one kernel-wide shared immutable
   `DevId::NSFS` (`0:10`) inode (`INIT_NET_NS`) with `-EINVAL` read/`pread64`,
   `-EBADF` `pwrite64` on `O_RDONLY` fd, `-EPERM` write open, `-ESPIPE` `lseek`,
   `NSFS_MAGIC` on `statfs`/`fstatfs`, `net:[4026531840]` fd link, zombie

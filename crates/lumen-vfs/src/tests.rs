@@ -9923,8 +9923,8 @@ impl VfsInode for SpecialPolicyInode {
 }
 
 /// Tiny read-only pseudo-filesystem whose root serves arbitrary `Arc<dyn VfsInode>`
-/// children for testing `allows_write_open`, `is_immutable`, `pseudo_path`, and
-/// unmounted non-cacheable magic-link resolution (#549).
+/// children for testing `write_policy`, `pseudo_path`, and unmounted
+/// non-cacheable magic-link resolution (#549).
 struct PolicyDir {
     lock_id: u64,
     dev: DevId,
@@ -10202,6 +10202,42 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
         open_inode_guarded(&env, None, b"/ro/dead_ns", OpenFlags::from_bits(OpenFlags::O_RDONLY), 0, 0).err(),
         Some(VfsError::Acces)
     );
+    assert_eq!(
+        open_inode_guarded(
+            &env,
+            None,
+            b"/ro/dead_ns",
+            OpenFlags::from_bits(OpenFlags::O_RDONLY | OpenFlags::O_CREAT),
+            0o644,
+            0
+        )
+        .err(),
+        Some(VfsError::Acces)
+    );
+    assert_eq!(
+        resolve_path(
+            &env,
+            None,
+            b"/ro/dead_ns",
+            ResolveFlags { follow_final: true, empty_path: false, require_dir: false }
+        )
+        .err(),
+        Some(VfsError::Acces)
+    );
+    assert_eq!(
+        resolve_path(
+            &env,
+            None,
+            b"/ro/dead_ns/x",
+            ResolveFlags { follow_final: false, empty_path: false, require_dir: false }
+        )
+        .err(),
+        Some(VfsError::Acces)
+    );
     assert_eq!(err_readlinks.load(Ordering::Relaxed), 0);
+    // Also check metadata-mode `check_write_policy(..., false)` for `SkipRoMount` vs `Normal`/`Immutable`.
+    assert_eq!(check_write_policy(&env, &*id_map, false), Ok(()));
+    assert_eq!(check_write_policy(&env, &*ro_imm, false), Err(VfsError::RoFs));
+    assert_eq!(check_write_policy(&env, &*ns_target, false), Err(VfsError::Perm));
     let _ = root_fs;
 }

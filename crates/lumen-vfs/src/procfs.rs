@@ -210,9 +210,9 @@ impl ProcKind {
     /// grow, so caching them would keep stale names and gain an entry per
     /// (pid, tag) for good (#263). `self` names a different process for
     /// each caller, so it stays out too. `InitNetNs` lives on the unmounted
-    /// `DevId::NSFS` device and is already held as a single shared inode by
-    /// `Procfs`, so it stays out of `InodeCache` as well. Fixed per node: the
-    /// VFS asks under Lock 9.
+    /// `DevId::NSFS` device and is already held as the single kernel-wide
+    /// `INIT_NET_NS` inode, so it stays out of `InodeCache` as well. Fixed per
+    /// node: the VFS asks under Lock 9.
     pub const fn cacheable(self) -> bool {
         match self {
             Self::Root | Self::Cpuinfo | Self::Meminfo | Self::Mounts | Self::Version => true,
@@ -231,10 +231,11 @@ impl ProcKind {
         }
     }
 
-    /// Write-open and `access(..., W_OK)` policy: `uid_map`/`gid_map` skip
-    /// `/proc`'s read-only mount check so `write_at` enforces Linux's `map_write`
-    /// (`-EINVAL` / `-EPERM`), `InitNetNs` is immutable (`-EPERM`), and all
-    /// other nodes follow normal read-only mount rules (`-EROFS`).
+    /// Write-open, `access(..., W_OK)`, and metadata-mutation policy:
+    /// `uid_map`/`gid_map` skip `/proc`'s read-only mount check so `write_at`
+    /// (`-EPERM` in the initial user namespace) and `proc_setattr` hooks run,
+    /// `InitNetNs` is immutable (`-EPERM`), and all other nodes follow normal
+    /// read-only mount rules (`-EROFS`).
     pub const fn write_policy(self) -> WritePolicy {
         match self {
             Self::PidUidMap(_) | Self::PidGidMap(_) => WritePolicy::SkipRoMount,
@@ -244,14 +245,15 @@ impl ProcKind {
     }
 
     /// The node's permission bits: directories `0555`, symlinks `0777`,
-    /// `SkipRoMount` virtual control files (`uid_map`/`gid_map`) `0644`
-    /// (Linux `fs/proc/base.c`), other files `0444`.
+    /// `uid_map`/`gid_map` `0644` (Linux `fs/proc/base.c`), other files `0444`.
     pub const fn mode(self) -> u16 {
-        match self.inode_type() {
-            InodeType::Dir => 0o555,
-            InodeType::Symlink => 0o777,
-            _ if matches!(self.write_policy(), WritePolicy::SkipRoMount) => 0o644,
-            _ => 0o444,
+        match self {
+            Self::PidUidMap(_) | Self::PidGidMap(_) => 0o644,
+            _ => match self.inode_type() {
+                InodeType::Dir => 0o555,
+                InodeType::Symlink => 0o777,
+                _ => 0o444,
+            },
         }
     }
 

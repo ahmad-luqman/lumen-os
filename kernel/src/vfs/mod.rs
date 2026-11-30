@@ -456,25 +456,46 @@ fn read_all_inode(inode: &Arc<dyn VfsInode>) -> Result<Vec<u8>, VfsError> {
 #[cfg(feature = "ktest")]
 static FAIL_PROC_CHECKS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Fault-injection bits for `check_tmp`'s cleanup and error-reporting ktests (#510).
+/// Scratch file path exercised by `check_tmp` and its ktests (#510).
 const TMP_CHECK_PATH: &str = "/tmp/hello_tmp.txt";
+
+/// Fault-injection bits for `check_tmp`'s cleanup and error-reporting ktests (#510).
+#[cfg(feature = "ktest")]
 const TMP_FAULT_FROM_OPENED: u8 = 1 << 0;
+#[cfg(feature = "ktest")]
 const TMP_FAULT_CLEANUP_UNLINK: u8 = 1 << 1;
+#[cfg(feature = "ktest")]
 const TMP_FAULT_WRITE: u8 = 1 << 2;
+#[cfg(feature = "ktest")]
 const TMP_FAULT_UNLINK: u8 = 1 << 3;
+#[cfg(feature = "ktest")]
 const TMP_FAULT_AFTER_DETACH: u8 = 1 << 4;
 
 #[cfg(feature = "ktest")]
 static FAIL_TMP_CHECKS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
 
 #[cfg(feature = "ktest")]
-fn tmp_fault(bit: u8) -> bool {
+fn tmp_fault_bit(bit: u8) -> bool {
     FAIL_TMP_CHECKS.load(core::sync::atomic::Ordering::Acquire) & bit != 0
 }
 
 #[cfg(not(feature = "ktest"))]
-const fn tmp_fault(_bit: u8) -> bool {
+const fn no_tmp_fault() -> bool {
     false
+}
+
+#[cfg(feature = "ktest")]
+macro_rules! tmp_fault {
+    ($bit:expr) => {
+        tmp_fault_bit($bit)
+    };
+}
+
+#[cfg(not(feature = "ktest"))]
+macro_rules! tmp_fault {
+    ($bit:expr) => {
+        no_tmp_fault()
+    };
 }
 
 #[cfg(feature = "ktest")]
@@ -625,7 +646,7 @@ fn check_tmp() -> Result<(), String> {
         ),
         other => format!("open {TMP_CHECK_PATH}: {other:?}"),
     })?;
-    let opened_res = if tmp_fault(TMP_FAULT_FROM_OPENED) {
+    let opened_res = if tmp_fault!(TMP_FAULT_FROM_OPENED) {
         drop(opened);
         Err(VfsError::Inval)
     } else {
@@ -635,7 +656,7 @@ fn check_tmp() -> Result<(), String> {
     let tmp_of = match opened_res {
         Ok(of) => of,
         Err(first) => {
-            let cleanup = if tmp_fault(TMP_FAULT_CLEANUP_UNLINK) {
+            let cleanup = if tmp_fault!(TMP_FAULT_CLEANUP_UNLINK) {
                 Err(VfsError::Io)
             } else {
                 unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false)
@@ -645,16 +666,16 @@ fn check_tmp() -> Result<(), String> {
         }
     };
     let tmp_f = tmp_of.inode();
-    let write_res = if tmp_fault(TMP_FAULT_WRITE) { Err(VfsError::Io) } else { tmp_f.write_at(0, b"tmpfs-payload") }
+    let write_res = if tmp_fault!(TMP_FAULT_WRITE) { Err(VfsError::Io) } else { tmp_f.write_at(0, b"tmpfs-payload") }
         .map_err(|e| format!("write {TMP_CHECK_PATH}: {e:?}"));
-    let unlink_res = if tmp_fault(TMP_FAULT_UNLINK) {
+    let unlink_res = if tmp_fault!(TMP_FAULT_UNLINK) {
         Err(VfsError::RoFs)
     } else {
         unlink_at(&TABLES, None, TMP_CHECK_PATH.as_bytes(), false)
     }
     .map_err(|e| format!("unlink {TMP_CHECK_PATH}: {e:?}"));
     join_errs(write_res, unlink_res)?;
-    if tmp_fault(TMP_FAULT_AFTER_DETACH) {
+    if tmp_fault!(TMP_FAULT_AFTER_DETACH) {
         return Err(String::from("injected failure after detach"));
     }
     // `TMP_CHECK_PATH` is unlinked so no error path leaves it behind, while

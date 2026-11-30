@@ -606,7 +606,7 @@ fn open_once(
     #[cfg(test)]
     inode.at_rofs_check();
     if flags.is_writable() || flags.has_trunc() {
-        check_write_policy(env, &*inode)?;
+        check_write_policy(env, &*inode, true)?;
     }
     // The open reference, then the last liveness check (inside `try_new`),
     // then the truncate: never a truncate of, or a guard on, a freed inode.

@@ -81,9 +81,9 @@ fn pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
     file.require_readable().map_err(vfs)?;
-    // Linux v6.12 `fs/nsfs.c`: `do_dentry_open` keeps `FMODE_PREAD` while
-    // `no_llseek` clears only `FMODE_LSEEK`, so `vfs_read` rejects nsfs via
-    // `!FMODE_CAN_READ` (`-EINVAL`) rather than `-ESPIPE`.
+    // Linux v6.12 `fs/nsfs.c`: `nsfs` has no `llseek`, so `do_dentry_open`
+    // clears only `FMODE_LSEEK` and keeps `FMODE_PREAD`; `vfs_read` then
+    // rejects `nsfs` via `!FMODE_CAN_READ` (`-EINVAL`) rather than `-ESPIPE`.
     if file.is_nsfs() {
         return Err(errno::EINVAL);
     }
@@ -137,9 +137,6 @@ fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
     file.require_writable().map_err(vfs)?;
-    if file.is_nsfs() {
-        return Err(errno::EINVAL);
-    }
     let limit = transfer_len(buf, pos, count)?;
     let append = file.status_flags() & OpenFlags::O_APPEND != 0;
     write_chunks_from_user(buf.addr(), limit, |done, chunk| {

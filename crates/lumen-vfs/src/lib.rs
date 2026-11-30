@@ -51,8 +51,8 @@ pub use ops::{
 };
 pub use poll::{DeferLink, DeferSlot, PollDefer, PollDeferred, PollGuard, PollHead, PollMask, PollWaker, Pollable};
 pub use resolve::{
-    Final, NamedPath, ParentTarget, ResolveFlags, ResolvedPath, check_access, compute_cwd_path, resolve_named_path,
-    resolve_parent, resolve_path,
+    Final, NamedPath, ParentTarget, ResolveFlags, ResolvedPath, check_access, check_write_policy, compute_cwd_path,
+    resolve_named_path, resolve_parent, resolve_path,
 };
 pub use types::{
     AccessMask, AccessMode, AtFlags, DevId, DirEntry, Escaped, Ino, InodeType, Metadata, OpenFlags, RenameFlags,

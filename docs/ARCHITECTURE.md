@@ -10068,12 +10068,18 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     `fs/proc/base.c`) reporting Linux's initial user-namespace identity mapping
     `"         0          0 4294967295\n"` (`%10u %10u %10u\n`, matching
     `kernel/user_namespace.c::uid_m_show`). Write opens (`O_WRONLY`/
-    `O_RDWR`/`O_TRUNC`) succeed, and writes check `*ppos != 0 || count >= PAGE_SIZE`
-    (`-EINVAL`) before returning `-EPERM` (matching Linux's `map_write` order;
-    Lumen has one initial user namespace with no `unshare`/`setns` to map).
-    Deviation: until M11 adds per-process credentials, every process is root
-    (`0:0`), so `uid_map`/`gid_map` report fixed owner `0:0` rather than a
-    per-task `euid`/`egid`.
+    `O_RDWR`/`O_TRUNC`), `truncate`/`ftruncate`, `chown`/`fchown`, and
+    `utimensat` succeed as no-ops while `chmod`/`fchmod` return `-EPERM`
+    (matching Linux `proc_setattr`). Every write returns `-EPERM` regardless of
+    offset, size, or whether the target task has been reaped (Linux v6.12
+    `proc_uid_map_write`/`proc_gid_map_write` pin the user namespace at open
+    and return `-EPERM` when `!ns->parent` before calling `map_write`, and
+    Lumen has only the initial user namespace). Deviation: until M11 adds
+    per-process credentials, every process is root (`0:0`), so
+    `uid_map`/`gid_map` report fixed owner `0:0` rather than a per-task
+    `euid`/`egid`; and because the VFS `write` chunk loop copies the first user
+    buffer chunk before calling `VfsInode::write_at`, an unmapped user buffer
+    returns `-EFAULT` rather than `-EPERM`.
   - `/proc/<pid>/ns` and `/proc/<pid>/ns/net` (and via `/proc/self`, #537,
     #549) → directory (`0555`) containing the magic symlink `net` (`0777`),
     whose `readlink` returns `net:[4026531840]` (Linux v6.12's
@@ -10093,7 +10099,10 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     after reap, `readlink` and following a held link return `-EACCES`
     (`get_proc_task` fails). Deviation: Lumen has one initial network
     namespace with no `unshare`/`setns`, so every live process resolves to the
-    same initial net-namespace inode.
+    same initial net-namespace inode; and `OpenFile::path` stores the caller's
+    opened path string rather than Linux's `d_path`, so an `O_PATH | O_NOFOLLOW`
+    open via `/proc/self/ns/net` displays `/proc/self/ns/net` instead of
+    expanding `self` to `/proc/<pid>/ns/net`.
 
 ### Boot mount sequence and shell commands (M7)
 
@@ -10204,7 +10213,10 @@ order: a lock may be taken while holding only locks above it.
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):
     MountTable -> DentryCache -> InodeCache
     (the kernel's mounted-ext4 registry, `vfs::EXT4_FILESYSTEMS`, is held
-    the same way: cloned out and released before any lock 1-8)
+    the same way: cloned out and released before any lock 1-8;
+    `vfs::procfs::INIT_NET_NS` is a leaf `SleepMutex` holding the single
+    kernel-wide initial net-namespace `Arc`, initialized at boot and cloned
+    out in `resolve_magic_link` with no Lock 9 or `SpinLock` held)
  9a. Tty::lock (SleepMutex): a PTY pair's or a console's line discipline,
     foreground group and output (section 10); never held across a user
     copy or with any lock 0–9

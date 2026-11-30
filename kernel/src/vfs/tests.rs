@@ -256,7 +256,7 @@ crate::ktest!(
         while frame::free_frames() > TARGET_FREE {
             held.push(frame::alloc_owned().ok_or("frames ran out")?);
         }
-        log::info!(
+        log::debug!(
             target: "vfs",
             "vfs_tmp_quota_check_passes_with_scarce_frames: held {} frames ({} free)",
             held.count,

@@ -325,10 +325,11 @@ pub(super) fn sys_capset(header: UserPtr, dataptr: UserPtr) -> u64 {
         if pid != 0 && u32::try_from(pid).ok() != Some(process::current_thread().tid()) {
             return Err(errno::EPERM);
         }
-        let mut data = [general::__user_cap_data_struct { effective: 0, permitted: 0, inheritable: 0 }; 2];
+        let mut data =
+            [general::__user_cap_data_struct { effective: 0, permitted: 0, inheritable: 0 }; CAP_ROOT_DATA.len()];
         // SAFETY: `__user_cap_data_struct` is three `u32` fields with no
         // padding, every bit pattern is valid, and `tocopy <= data.len()`
-        // (asserted at compile time below).
+        // (`data.len() == CAP_ROOT_DATA.len()`, asserted at compile time below).
         let bytes = unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), cap_bytes(tocopy)) };
         user::copy_from_user(bytes, dataptr.addr()).map_err(|_| errno::EFAULT)?;
         let join = |lo: u32, hi: u32| (u64::from(lo) | (u64::from(hi) << 32)) & CAP_FULL_SET;
