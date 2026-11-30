@@ -475,3 +475,318 @@ crate::ktest!(
         res
     }
 );
+
+crate::ktest!(
+    fn ip_datagram_options_defaults_bounds_and_membership() {
+        use crate::{kassert, kassert_eq};
+        use lumen_sockabi::abi::*;
+        use lumen_sockabi::{decode_opt, write_opt_for};
+        fn get_int(s: &InetSocket, opt: SockOpt) -> Option<i32> {
+            s.get_opt(opt).ok().and_then(|v| v.as_int())
+        }
+        for family in [Family::Inet, Family::Inet6] {
+            for tcp in [false, true] {
+                let s = InetSocket::new(family, if tcp { Proto::tcp() } else { Proto::Udp }).map_err(|_| "socket")?;
+                for opt in [SockOpt::IpPktInfo, SockOpt::IpRecvTos, SockOpt::IpRecvOrigDstAddr] {
+                    kassert_eq!(get_int(&s, opt), Some(0));
+                    for value in [-1, 0, 7, 0] {
+                        kassert_eq!(s.set_opt(opt, &OptVal::Int(value)), Ok(()));
+                        kassert_eq!(get_int(&s, opt), Some(i32::from(value != 0)));
+                    }
+                }
+                for opt in [SockOpt::IpMulticastTtl, SockOpt::IpMulticastLoop] {
+                    kassert_eq!(get_int(&s, opt), Some(1));
+                }
+                for opt in [SockOpt::Ipv6RecvPktInfo, SockOpt::Ipv6RecvTclass, SockOpt::Ipv6RecvOrigDstAddr] {
+                    if family == Family::Inet {
+                        kassert_eq!(s.get_opt(opt), Err(errno::EOPNOTSUPP));
+                        kassert_eq!(s.set_opt(opt, &OptVal::Int(1)), Err(errno::ENOPROTOOPT));
+                    } else {
+                        kassert_eq!(get_int(&s, opt), Some(0));
+                        kassert_eq!(s.set_opt(opt, &OptVal::Int(1)), Ok(()));
+                        kassert_eq!(get_int(&s, opt), Some(1));
+                    }
+                }
+                if family == Family::Inet6 {
+                    kassert_eq!(get_int(&s, SockOpt::Ipv6MulticastLoop), Some(1));
+                    for input in [0, 1] {
+                        kassert_eq!(s.set_opt(SockOpt::Ipv6MulticastLoop, &OptVal::Int(input)), Ok(()));
+                        kassert_eq!(get_int(&s, SockOpt::Ipv6MulticastLoop), Some(input));
+                    }
+                    for input in [-1, 2] {
+                        kassert_eq!(s.set_opt(SockOpt::Ipv6MulticastLoop, &OptVal::Int(input)), Err(errno::EINVAL));
+                    }
+                }
+                let (opt, value) = decode_opt(IPPROTO_IP, IP_MULTICAST_LOOP, &[0]).map_err(|_| "decode loop")?;
+                kassert_eq!(s.set_opt(opt, &value), Ok(()));
+                let value = s.get_opt(opt).map_err(|_| "get loop")?;
+                let (bytes, len) = write_opt_for(opt, value, 3);
+                kassert_eq!((bytes[0], len), (0, 1));
+                for request in [[0; 12], [224, 1, 2, 3, 0, 0, 0, 0, 0, 0, 0, 0]] {
+                    let (opt, value) = decode_opt(IPPROTO_IP, IP_ADD_MEMBERSHIP, &request).map_err(|_| "membership")?;
+                    kassert_eq!(
+                        s.set_opt(opt, &value),
+                        Err(if tcp {
+                            errno::EPROTO
+                        } else if request[0] == 0 {
+                            errno::EINVAL
+                        } else {
+                            errno::ENODEV
+                        })
+                    );
+                }
+                if tcp {
+                    kassert_eq!(s.set_opt(SockOpt::IpMulticastTtl, &OptVal::Int(3)), Err(errno::EINVAL));
+                    if family == Family::Inet6 {
+                        kassert_eq!(get_int(&s, SockOpt::Ipv6MulticastHops), Some(1));
+                        kassert_eq!(s.set_opt(SockOpt::Ipv6MulticastHops, &OptVal::Int(3)), Err(errno::ENOPROTOOPT));
+                    }
+                    continue;
+                }
+                for opt in [SockOpt::IpMulticastTtl, SockOpt::Ipv6MulticastHops] {
+                    if opt == SockOpt::Ipv6MulticastHops && family == Family::Inet {
+                        continue;
+                    }
+                    for (input, output) in [(0, 0), (255, 255), (6, 6), (-1, 1)] {
+                        kassert_eq!(s.set_opt(opt, &OptVal::Int(input)), Ok(()));
+                        kassert_eq!(get_int(&s, opt), Some(output));
+                    }
+                    for input in [-2, 256] {
+                        kassert_eq!(s.set_opt(opt, &OptVal::Int(input)), Err(errno::EINVAL));
+                        kassert_eq!(get_int(&s, opt), Some(1));
+                    }
+                }
+                let (opt, value) = decode_opt(IPPROTO_IP, IP_ADD_MEMBERSHIP, &[0; 12]).map_err(|_| "membership")?;
+                kassert_eq!(s.set_opt(opt, &value), Err(errno::EINVAL));
+                let (opt, value) = decode_opt(IPPROTO_IP, IP_MULTICAST_TTL, &[255]).map_err(|_| "byte TTL")?;
+                kassert_eq!(s.set_opt(opt, &value), Ok(()));
+                kassert_eq!(get_int(&s, opt), Some(255));
+                kassert!(decode_opt(IPPROTO_IP, IP_MULTICAST_TTL, &[]).is_err());
+            }
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn udp_recvmsg_ip_control_and_payload_too_big() {
+        use super::sock::{UserIovec, UserSpan};
+        use crate::linux::process;
+        use crate::user::copy_to_user;
+        use crate::{kassert, kassert_eq};
+        use lumen_sockabi::abi::*;
+        use lumen_sockabi::{CmsgIter, CmsgWriter};
+        let result = process::in_test_process(|_| -> crate::ktest::TestResult {
+            for family in [Family::Inet, Family::Inet6] {
+                let rx = InetSocket::new(family, Proto::Udp).map_err(|_| "rx")?;
+                let tx = InetSocket::new(family, Proto::Udp).map_err(|_| "tx")?;
+                let v6 = family == Family::Inet6;
+                let local = if v6 {
+                    SockAddr::Inet6 { addr: core::net::Ipv6Addr::LOCALHOST, port: 0, flowinfo: 0, scope_id: 0 }
+                } else {
+                    SockAddr::Inet(core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 0))
+                };
+                rx.bind(&local).map_err(|_| "bind")?;
+                let dst = rx.local_name().map_err(|_| "name")?;
+                let options = if v6 {
+                    [SockOpt::Ipv6RecvPktInfo, SockOpt::Ipv6RecvTclass, SockOpt::Ipv6RecvOrigDstAddr]
+                } else {
+                    [SockOpt::IpPktInfo, SockOpt::IpRecvTos, SockOpt::IpRecvOrigDstAddr]
+                };
+                for opt in options {
+                    rx.set_opt(opt, &OptVal::Int(1)).map_err(|_| "recv opt")?;
+                }
+                tx.set_opt(SockOpt::IpTos, &OptVal::Int(0xb9)).map_err(|_| "tos")?;
+                let va = process::KTEST_USER_VA + 64;
+                copy_to_user(va, b"ip").map_err(|_| "copy")?;
+                let spans = [UserSpan { base: va, len: 2 }];
+                kassert_eq!(tx.send(&mut send_io(&spans, Some(dst), true)), Ok(2));
+                for peek in [true, false] {
+                    let mut io =
+                        RecvIo { iov: UserIovec::new(&spans), flags: if peek { MSG_PEEK } else { 0 }, nonblock: true };
+                    let done = rx.recv(&mut io).map_err(|_| "recv")?;
+                    kassert_eq!(done.bytes, 2);
+                    let control = done.datagram.ok_or("missing control")?;
+                    kassert_eq!(
+                        control.destination,
+                        super::inet::native_address(super::inet::endpoint(family, &dst).map_err(|_| "destination")?)
+                    );
+                    kassert_eq!((control.ifindex, control.tos), (1, if v6 { 0 } else { 0xb9 }));
+                    let mut bytes = [0; lumen_sockabi::opt::DatagramControl::MAX_LEN];
+                    let mut w = CmsgWriter::new(&mut bytes);
+                    control.write(&mut w);
+                    let (n, flags) = w.finish();
+                    kassert_eq!(flags, 0);
+                    kassert_eq!(CmsgIter::new(&bytes[..n]).count(), 3);
+                    let mut w = CmsgWriter::new(&mut []);
+                    control.write(&mut w);
+                    kassert_eq!(w.finish(), (0, MSG_CTRUNC));
+                }
+                // Exercise the actual recvmsg syscall, including control copy-out.
+                use super::sock::ktest_support::{get_msghdr, put_msghdr, syscall};
+                use crate::linux::general;
+                let file =
+                    super::sock::new_socket_file(Arc::clone(&rx) as Arc<dyn SockOps>, true).map_err(|_| "file")?;
+                let fd = process::install_current_fd(file, false).map_err(|_| "fd")? as u64;
+                let iov_va = va + 64;
+                let hdr_va = va + 128;
+                let ctl_va = va + 256;
+                let mut raw_iov = [0; 16];
+                raw_iov[..8].copy_from_slice(&va.to_le_bytes());
+                raw_iov[8..].copy_from_slice(&2u64.to_le_bytes());
+                copy_to_user(iov_va, &raw_iov).map_err(|_| "iov")?;
+                for cap in [160, 0] {
+                    kassert_eq!(tx.send(&mut send_io(&spans, Some(dst), true)), Ok(2));
+                    put_msghdr(
+                        hdr_va,
+                        &Msghdr {
+                            msg_iov: iov_va,
+                            msg_iovlen: 1,
+                            msg_control: ctl_va,
+                            msg_controllen: cap,
+                            ..Msghdr::default()
+                        },
+                    )?;
+                    kassert_eq!(syscall(general::__NR_recvmsg, [fd, hdr_va, 0, 0, 0, 0]), 2);
+                    let hdr = get_msghdr(hdr_va)?;
+                    kassert_eq!(hdr.msg_flags & MSG_CTRUNC, if cap == 0 { MSG_CTRUNC } else { 0 });
+                    if cap != 0 {
+                        let mut control = [0; 160];
+                        crate::user::copy_from_user(&mut control[..hdr.msg_controllen as usize], ctl_va)
+                            .map_err(|_| "control copy")?;
+                        kassert_eq!(CmsgIter::new(&control[..hdr.msg_controllen as usize]).count(), 3);
+                    } else {
+                        kassert_eq!(hdr.msg_controllen, 0);
+                    }
+                }
+                for opt in options {
+                    rx.set_opt(opt, &OptVal::Int(0)).map_err(|_| "disable")?;
+                }
+                kassert_eq!(tx.send(&mut send_io(&spans, Some(dst), true)), Ok(2));
+                let mut io = RecvIo { iov: UserIovec::new(&spans), flags: 0, nonblock: true };
+                let done = rx.recv(&mut io).map_err(|_| "disabled recv")?;
+                let mut w = CmsgWriter::new(&mut []);
+                done.datagram.ok_or("metadata")?.write(&mut w);
+                kassert_eq!(w.finish(), (0, 0));
+                // Length rejection precedes copying an unmapped payload.
+                let huge = [UserSpan { base: 0, len: 65536 }];
+                kassert_eq!(tx.send(&mut send_io(&huge, Some(dst), true)), Err(errno::EMSGSIZE));
+                kassert!(rx.recv(&mut io).is_err());
+                kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        result
+    }
+);
+
+crate::ktest!(
+    fn udp_dual_stack_ipv4_control_order_and_family() {
+        use super::sock::{UserIovec, UserSpan};
+        use crate::kassert_eq;
+        use crate::linux::process;
+        use crate::user::copy_to_user;
+        use lumen_sockabi::abi::*;
+        use lumen_sockabi::{CmsgIter, CmsgWriter};
+        let result = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let rx = InetSocket::new(Family::Inet6, Proto::Udp).map_err(|_| "rx")?;
+            let tx = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "tx")?;
+            rx.bind(&SockAddr::Inet6 { addr: core::net::Ipv6Addr::UNSPECIFIED, port: 0, flowinfo: 0, scope_id: 0 })
+                .map_err(|_| "bind")?;
+            let port = super::tcp::ktest_support::port_of(&rx.local_name().map_err(|_| "name")?);
+            let dst = SockAddr::Inet(core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, port));
+            for opt in [SockOpt::Ipv6RecvPktInfo, SockOpt::IpPktInfo, SockOpt::IpRecvTos, SockOpt::IpRecvOrigDstAddr] {
+                rx.set_opt(opt, &OptVal::Int(1)).map_err(|_| "option")?;
+            }
+            let va = process::KTEST_USER_VA + 64;
+            copy_to_user(va, b"v4").map_err(|_| "copy")?;
+            let spans = [UserSpan { base: va, len: 2 }];
+            kassert_eq!(tx.send(&mut send_io(&spans, Some(dst), true)), Ok(2));
+            let done =
+                rx.recv(&mut RecvIo { iov: UserIovec::new(&spans), flags: 0, nonblock: true }).map_err(|_| "recv")?;
+            let control = done.datagram.ok_or("metadata")?;
+            kassert_eq!(control.destination, core::net::SocketAddr::new(core::net::Ipv4Addr::LOCALHOST.into(), port));
+            let mut bytes = [0; lumen_sockabi::opt::DatagramControl::MAX_LEN];
+            let mut writer = CmsgWriter::new(&mut bytes);
+            control.write(&mut writer);
+            let (len, flags) = writer.finish();
+            kassert_eq!(flags, 0);
+            let mut messages = CmsgIter::new(&bytes[..len]);
+            for (level, kind) in [
+                (IPPROTO_IPV6, IPV6_PKTINFO),
+                (IPPROTO_IP, IP_PKTINFO),
+                (IPPROTO_IP, IP_TOS),
+                (IPPROTO_IP, IP_RECVORIGDSTADDR),
+            ] {
+                let message = messages.next().ok_or("missing cmsg")?.map_err(|_| "cmsg")?;
+                kassert_eq!((message.level, message.cmsg_type), (level, kind));
+                if kind == IPV6_PKTINFO {
+                    kassert_eq!(&message.data[..16], &core::net::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
+                } else if kind == IP_RECVORIGDSTADDR {
+                    kassert_eq!(&message.data[..2], &AF_INET.to_le_bytes());
+                    kassert_eq!(&message.data[2..4], &port.to_be_bytes());
+                }
+            }
+            kassert_eq!(messages.next(), None);
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        result
+    }
+);
+
+crate::ktest!(
+    fn ip_datagram_protocol_errors_precede_short_optlen() {
+        use super::sock::ktest_support::syscall;
+        use crate::kassert_eq;
+        use crate::linux::net::{SOCK_DGRAM, SOCK_RAW, SOCK_STREAM};
+        use crate::linux::{general, process};
+        use lumen_sockabi::abi::*;
+        let result = process::in_test_process(|_| -> crate::ktest::TestResult {
+            for family in [Family::Inet, Family::Inet6] {
+                let socket = InetSocket::new(family, Proto::tcp()).map_err(|_| "socket")?;
+                let file = super::sock::new_socket_file(socket as Arc<dyn SockOps>, false).map_err(|_| "file")?;
+                let fd = process::install_current_fd(file, false).map_err(|_| "fd")? as u64;
+                for len in [0, 1, 3, 7, 8, 12] {
+                    for (level, name, error) in [
+                        (IPPROTO_IP, IP_ADD_MEMBERSHIP, errno::EPROTO),
+                        (IPPROTO_IPV6, IPV6_MULTICAST_HOPS, errno::ENOPROTOOPT),
+                    ] {
+                        // Unmapped pointer also proves rejection precedes the user copy.
+                        kassert_eq!(
+                            syscall(general::__NR_setsockopt, [fd, level as u64, name as u64, 0, len, 0]),
+                            (-(error as i64)) as u64
+                        );
+                    }
+                }
+                kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+            let len_ptr = process::KTEST_USER_VA;
+            for (kind, protocol) in [
+                (SOCK_STREAM, IPPROTO_TCP),
+                (SOCK_DGRAM, IPPROTO_UDP),
+                (SOCK_RAW, IPPROTO_ICMP),
+                (SOCK_DGRAM, IPPROTO_ICMP),
+            ] {
+                let fd = syscall(general::__NR_socket, [AF_INET as u64, kind as u64, protocol as u64, 0, 0, 0]);
+                crate::kassert!((fd as i64) >= 0);
+                for name in [IPV6_CHECKSUM, IPV6_RECVHOPLIMIT, IPV6_TCLASS] {
+                    for len in [4i32, -1] {
+                        crate::user::copy_to_user(len_ptr, &len.to_le_bytes()).map_err(|_| "optlen")?;
+                        for ptr in [len_ptr, 0] {
+                            kassert_eq!(
+                                syscall(general::__NR_getsockopt, [fd, IPPROTO_IPV6 as u64, name as u64, 0, ptr, 0]),
+                                (-(errno::EOPNOTSUPP as i64)) as u64
+                            );
+                        }
+                    }
+                }
+                kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        result
+    }
+);

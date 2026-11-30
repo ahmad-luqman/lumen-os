@@ -2686,7 +2686,7 @@ impl UnixSocket {
                     StreamZero::Data { sender, rights } => {
                         let from = recv_from_name(conn.peer_name_for(end));
                         let creds = passcred.then(|| to_abi_cred(sender));
-                        return Ok(RecvDone { bytes: 0, msg_flags: 0, from, rights, creds });
+                        return Ok(RecvDone { datagram: None, bytes: 0, msg_flags: 0, from, rights, creds });
                     }
                     StreamZero::Eof => return Ok(RecvDone::bytes(0)),
                     StreamZero::WouldBlock => {}
@@ -2721,7 +2721,7 @@ impl UnixSocket {
                     Ok(StreamStep::Copied { copied, sender, rights, .. }) => {
                         let from = recv_from_name(conn.peer_name_for(end));
                         let creds = (copied > 0 && passcred).then(|| to_abi_cred(sender));
-                        return Ok(RecvDone { bytes: copied, msg_flags: 0, from, rights, creds });
+                        return Ok(RecvDone { datagram: None, bytes: copied, msg_flags: 0, from, rights, creds });
                     }
                     Ok(StreamStep::Eof) => return Ok(RecvDone::bytes(0)),
                     Ok(StreamStep::CredChanged) => unreachable!("no expected_sender on peek"),
@@ -2752,7 +2752,7 @@ impl UnixSocket {
                 None => total,
             };
             let creds = if bytes > 0 && state.lock().common.passcred { first_sender.map(to_abi_cred) } else { None };
-            Ok(RecvDone { bytes, msg_flags: 0, from, rights, creds })
+            Ok(RecvDone { datagram: None, bytes, msg_flags: 0, from, rights, creds })
         };
 
         while total < target_len {
@@ -2976,7 +2976,7 @@ impl UnixSocket {
                     // or `None` (`msg_namelen = 0`) if the peer is unbound.
                     let from = recv_from_name(conn.peer_name_for(end));
                     let creds = state.lock().common.passcred.then(|| to_abi_cred(done.cred));
-                    return Ok(RecvDone { bytes, msg_flags, from, rights: done.rights, creds });
+                    return Ok(RecvDone { datagram: None, bytes, msg_flags, from, rights: done.rights, creds });
                 }
                 Ok(None) => return Ok(RecvDone::bytes(0)),
                 Err(OnceErr::Errno(errno::EAGAIN)) => {
@@ -3297,7 +3297,14 @@ impl UnixSocket {
                     let bytes = if io.flags & MSG_TRUNC != 0 { done.full_len } else { done.copied };
                     let msg_flags = if done.truncated { MSG_TRUNC } else { 0 };
                     let creds = state.lock().common.passcred.then(|| to_abi_cred(done.cred));
-                    return Ok(RecvDone { bytes, msg_flags, from: done.from, rights: done.rights, creds });
+                    return Ok(RecvDone {
+                        datagram: None,
+                        bytes,
+                        msg_flags,
+                        from: done.from,
+                        rights: done.rights,
+                        creds,
+                    });
                 }
                 Ok(None) => return Ok(RecvDone::bytes(0)),
                 Err(OnceErr::Errno(errno::EAGAIN)) => {

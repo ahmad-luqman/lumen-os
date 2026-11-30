@@ -28,6 +28,11 @@
 //!     `optlen` 1..3 as an unsigned byte and `>= 4` as a little-endian `i32` on
 //!     set; `optlen == 0` decodes as `0` for `IP_TOS`/`IP_RECVERR` and returns
 //!     `EINVAL` for `IP_TTL` (`if (optlen < 1)`).
+//!   - `IP_PKTINFO`, `IP_RECVTOS`, `IP_RECVORIGDSTADDR`, `IP_MULTICAST_TTL`,
+//!     and `IP_MULTICAST_LOOP` use the same int-or-byte rule; zero length
+//!     disables receive flags but is EINVAL for multicast TTL/loop.
+//!   - `IP_ADD_MEMBERSHIP` requires eight bytes (ip_mreq); lengths 8..11
+//!     copy eight bytes, and lengths >=12 copy twelve (ip_mreqn).
 //!   - On get, [`write_opt`] (when given [`OptVal::IntOrByte`]) and
 //!     [`write_opt_for`] write 1 byte (`written_len = 1`) when `0 < optlen < 4`
 //!     and `0 <= val <= 255`.
@@ -36,18 +41,21 @@
 //!   any non-`SOL_SOCKET` level on an `AF_UNIX` socket is `EOPNOTSUPP`, and
 //!   `SOL_UDP` options apply their own length check).
 
+use core::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use core::time::Duration;
 
 use crate::Errno;
 use crate::abi::{
-    ICMP6_FILTER_LEN, ICMPV6_FILTER, IP_RECVERR, IP_TOS, IP_TTL, IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP,
-    IPV6_CHECKSUM, IPV6_RECVERR, IPV6_RECVHOPLIMIT, IPV6_UNICAST_HOPS, IPV6_V6ONLY, LINGER_LEN, SO_ACCEPTCONN,
-    SO_BINDTODEVICE, SO_BROADCAST, SO_DEBUG, SO_DOMAIN, SO_DONTROUTE, SO_ERROR, SO_KEEPALIVE, SO_LINGER, SO_NO_CHECK,
-    SO_OOBINLINE, SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVLOWAT, SO_RCVTIMEO_NEW,
-    SO_RCVTIMEO_OLD, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDLOWAT, SO_SNDTIMEO_NEW,
-    SO_SNDTIMEO_OLD, SO_TYPE, SOL_RAW, SOL_SOCKET, TCP_CONGESTION, TCP_CORK, TCP_FASTOPEN_KEY, TCP_KEEPCNT,
-    TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT,
-    TCP_WINDOW_CLAMP, TIMEVAL_LEN, UCRED_LEN,
+    ICMP6_FILTER_LEN, ICMPV6_FILTER, IP_ADD_MEMBERSHIP, IP_MULTICAST_LOOP, IP_MULTICAST_TTL, IP_PKTINFO, IP_RECVERR,
+    IP_RECVORIGDSTADDR, IP_RECVTOS, IP_TOS, IP_TTL, IPPROTO_ICMPV6, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP,
+    IPV6_CHECKSUM, IPV6_MULTICAST_HOPS, IPV6_MULTICAST_LOOP, IPV6_PKTINFO, IPV6_RECVERR, IPV6_RECVHOPLIMIT,
+    IPV6_RECVORIGDSTADDR, IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_TCLASS, IPV6_UNICAST_HOPS, IPV6_V6ONLY, LINGER_LEN,
+    SO_ACCEPTCONN, SO_BINDTODEVICE, SO_BROADCAST, SO_DEBUG, SO_DOMAIN, SO_DONTROUTE, SO_ERROR, SO_KEEPALIVE, SO_LINGER,
+    SO_NO_CHECK, SO_OOBINLINE, SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVLOWAT,
+    SO_RCVTIMEO_NEW, SO_RCVTIMEO_OLD, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDLOWAT,
+    SO_SNDTIMEO_NEW, SO_SNDTIMEO_OLD, SO_TYPE, SOL_RAW, SOL_SOCKET, TCP_CONGESTION, TCP_CORK, TCP_FASTOPEN_KEY,
+    TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_ULP,
+    TCP_USER_TIMEOUT, TCP_WINDOW_CLAMP, TIMEVAL_LEN, UCRED_LEN,
 };
 use crate::cmsg::Ucred;
 
@@ -57,7 +65,7 @@ const fn max_usize(a: usize, b: usize) -> usize {
 
 /// Largest encoded option value produced by [`write_opt`].
 pub const MAX_OPT_LEN: usize = max_usize(
-    max_usize(OptKind::Int.size(), OptKind::IntOrByte.size()),
+    max_usize(OptKind::Membership.size(), max_usize(OptKind::Int.size(), OptKind::IntOrByte.size())),
     max_usize(
         max_usize(OptKind::Linger.size(), OptKind::Timeval.size()),
         max_usize(OptKind::Ucred.size(), OptKind::Icmp6Filter.size()),
@@ -66,6 +74,7 @@ pub const MAX_OPT_LEN: usize = max_usize(
 
 const _: () = {
     assert!(MAX_OPT_LEN >= OptKind::Int.size());
+    assert!(MAX_OPT_LEN >= OptKind::Membership.size());
     assert!(MAX_OPT_LEN >= OptKind::IntOrByte.size());
     assert!(MAX_OPT_LEN >= OptKind::Linger.size());
     assert!(MAX_OPT_LEN >= OptKind::Timeval.size());
@@ -517,9 +526,24 @@ pub enum OptKind {
     Ucred,
     /// Up to `ICMP6_FILTER_LEN` (32) bytes; a short set replaces only the supplied prefix.
     Icmp6Filter,
+    /// IPv4 membership (`ip_mreq` or `ip_mreqn`), with an optional interface index.
+    Membership,
 }
 
 impl OptKind {
+    /// Bytes to copy before decoding; None means the supplied length is invalid.
+    /// Membership lengths 8..11 copy ip_mreq; >=12 copy ip_mreqn.
+    pub fn copy_len(self, len: usize) -> Option<usize> {
+        match self {
+            Self::Membership if len >= 12 => Some(12),
+            Self::Membership if len >= 8 => Some(8),
+            Self::IntOrByte if len < 4 => Some(usize::from(len != 0)),
+            Self::Icmp6Filter => Some(len.min(self.size())),
+            _ if len >= self.size() => Some(self.size()),
+            _ => None,
+        }
+    }
+
     /// Canonical full output byte length.
     pub const fn size(self) -> usize {
         match self {
@@ -528,8 +552,17 @@ impl OptKind {
             Self::Timeval => TIMEVAL_LEN,
             Self::Ucred => UCRED_LEN,
             Self::Icmp6Filter => ICMP6_FILTER_LEN,
+            Self::Membership => 12,
         }
     }
+}
+
+/// IPv4 membership request; an eight-byte ip_mreq has ifindex zero.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Membership {
+    pub group: Ipv4Addr,
+    pub local: Ipv4Addr,
+    pub ifindex: i32,
 }
 
 /// Decoded socket option value shared by `setsockopt` and `getsockopt`.
@@ -537,6 +570,8 @@ impl OptKind {
 pub enum OptVal {
     /// Set and get: 32-bit signed integer (`SOL_SOCKET`, `IPPROTO_TCP`, `IPPROTO_IPV6`, `SOL_RAW`).
     Int(i32),
+    /// Multicast group, local address and interface index (`ip_mreqn`).
+    Membership(Membership),
     /// Set and get: `IPPROTO_IP` int-or-byte value, retaining the 1-byte
     /// `do_ip_getsockopt` rule when passed to [`write_opt`].
     IntOrByte(i32),
@@ -607,6 +642,15 @@ impl OptVal {
     pub fn decode(kind: OptKind, bytes: &[u8]) -> Result<Self, Errno> {
         match kind {
             OptKind::Int => Self::int(bytes).map(Self::Int),
+            OptKind::Membership => {
+                let &[a, b, c, d, e, f, g, h] = bytes.first_chunk::<8>().ok_or(Errno::EINVAL)?;
+                let ifindex = bytes[8..].first_chunk::<4>().copied().map(i32::from_le_bytes).unwrap_or(0);
+                Ok(Self::Membership(Membership {
+                    group: Ipv4Addr::new(a, b, c, d),
+                    local: Ipv4Addr::new(e, f, g, h),
+                    ifindex,
+                }))
+            }
             OptKind::IntOrByte => Ok(Self::IntOrByte(Self::int_or_byte(bytes))),
             OptKind::Linger => Self::linger(bytes).map(Self::Linger),
             OptKind::Timeval => Self::timeout(bytes).map(Self::Timeout),
@@ -619,6 +663,7 @@ impl OptVal {
     pub const fn kind(&self) -> OptKind {
         match self {
             Self::Int(_) => OptKind::Int,
+            Self::Membership(_) => OptKind::Membership,
             Self::IntOrByte(_) => OptKind::IntOrByte,
             Self::Linger(_) => OptKind::Linger,
             Self::Timeout(_) => OptKind::Timeval,
@@ -669,6 +714,8 @@ pub fn write_opt(value: OptVal, optlen: usize) -> ([u8; MAX_OPT_LEN], usize) {
     let mut full = [0u8; MAX_OPT_LEN];
     let size = value.size();
     match value {
+        // Membership is set-only and has no getsockopt reply.
+        OptVal::Membership(_) => return (full, 0),
         OptVal::Int(v) | OptVal::IntOrByte(v) => full[0..4].copy_from_slice(&v.to_le_bytes()),
         OptVal::Linger(v) => full[0..LINGER_LEN].copy_from_slice(&v.to_bytes()),
         OptVal::Timeout(v) => full[0..TIMEVAL_LEN].copy_from_slice(&v.to_timeval().to_bytes()),
@@ -744,6 +791,17 @@ pub enum SockOpt {
     Ipv6Checksum,
     Ipv6RecvHopLimit,
     RawChecksum,
+    IpPktInfo,
+    IpRecvTos,
+    IpRecvOrigDstAddr,
+    IpMulticastTtl,
+    IpMulticastLoop,
+    IpAddMembership,
+    Ipv6MulticastHops,
+    Ipv6MulticastLoop,
+    Ipv6RecvPktInfo,
+    Ipv6RecvTclass,
+    Ipv6RecvOrigDstAddr,
 }
 
 impl SockOpt {
@@ -790,6 +848,18 @@ impl SockOpt {
             (IPPROTO_TCP, TCP_QUICKACK) => Ok(Self::TcpQuickAck),
             (IPPROTO_TCP, TCP_USER_TIMEOUT) => Ok(Self::TcpUserTimeout),
 
+            (IPPROTO_IP, IP_PKTINFO) => Ok(Self::IpPktInfo),
+            (IPPROTO_IP, IP_RECVTOS) => Ok(Self::IpRecvTos),
+            (IPPROTO_IP, IP_RECVORIGDSTADDR) => Ok(Self::IpRecvOrigDstAddr),
+            (IPPROTO_IP, IP_MULTICAST_TTL) => Ok(Self::IpMulticastTtl),
+            (IPPROTO_IP, IP_MULTICAST_LOOP) => Ok(Self::IpMulticastLoop),
+            (IPPROTO_IP, IP_ADD_MEMBERSHIP) => Ok(Self::IpAddMembership),
+            (IPPROTO_IPV6, IPV6_MULTICAST_HOPS) => Ok(Self::Ipv6MulticastHops),
+            (IPPROTO_IPV6, IPV6_MULTICAST_LOOP) => Ok(Self::Ipv6MulticastLoop),
+            (IPPROTO_IPV6, IPV6_RECVPKTINFO) => Ok(Self::Ipv6RecvPktInfo),
+            (IPPROTO_IPV6, IPV6_RECVTCLASS) => Ok(Self::Ipv6RecvTclass),
+            (IPPROTO_IPV6, IPV6_RECVORIGDSTADDR) => Ok(Self::Ipv6RecvOrigDstAddr),
+
             (IPPROTO_IP, IP_TOS) => Ok(Self::IpTos),
             (IPPROTO_IP, IP_TTL) => Ok(Self::IpTtl),
             (IPPROTO_IP, IP_RECVERR) => Ok(Self::IpRecvErr),
@@ -831,7 +901,15 @@ impl SockOpt {
     /// The wire value shape expected by this option.
     pub const fn kind(self) -> OptKind {
         match self {
-            Self::IpTos | Self::IpTtl | Self::IpRecvErr => OptKind::IntOrByte,
+            Self::IpTos
+            | Self::IpTtl
+            | Self::IpRecvErr
+            | Self::IpPktInfo
+            | Self::IpRecvTos
+            | Self::IpRecvOrigDstAddr
+            | Self::IpMulticastTtl
+            | Self::IpMulticastLoop => OptKind::IntOrByte,
+            Self::IpAddMembership => OptKind::Membership,
             Self::Linger => OptKind::Linger,
             Self::RcvTimeo | Self::SndTimeo => OptKind::Timeval,
             Self::PeerCred => OptKind::Ucred,
@@ -864,7 +942,7 @@ pub fn decode_opt(level: i32, optname: i32, bytes: &[u8]) -> Result<(SockOpt, Op
     }
     match SockOpt::from_raw(level, optname) {
         Ok(opt) if opt.settable() => {
-            if opt == SockOpt::IpTtl && bytes.is_empty() {
+            if matches!(opt, SockOpt::IpTtl | SockOpt::IpMulticastTtl | SockOpt::IpMulticastLoop) && bytes.is_empty() {
                 return Err(Errno::EINVAL);
             }
             Ok((opt, OptVal::decode(opt.kind(), bytes)?))
@@ -933,5 +1011,479 @@ mod icmp_tests {
             assert_eq!(&out[..written], &bytes[..written]);
             assert!(out[written..].iter().all(|b| *b == 0));
         }
+    }
+}
+
+/// IP option level, independent of the socket's address family.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DatagramFamily {
+    V4,
+    V6,
+}
+
+/// IPv4 receive flags sampled from the socket at receive time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V4Receive {
+    pub pktinfo: bool,
+    pub recv_tos: bool,
+    pub orig_dst: bool,
+}
+/// IPv6 receive flags sampled from the socket at receive time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct V6Receive {
+    pub pktinfo: bool,
+    pub recv_tclass: bool,
+    pub orig_dst: bool,
+}
+#[derive(Clone, Copy, Debug)]
+struct V4Options {
+    receive: V4Receive,
+    mc_ttl: u8,
+    mc_loop: bool,
+}
+#[derive(Clone, Copy, Debug)]
+struct V6Options {
+    receive: V6Receive,
+    mc_ttl: u8,
+    mc_loop: bool,
+}
+/// Independent receive flags and multicast settings; no multicast routing is implied.
+#[derive(Clone, Copy, Debug)]
+pub struct DatagramOptions {
+    v4: V4Options,
+    v6: V6Options,
+}
+impl Default for DatagramOptions {
+    fn default() -> Self {
+        Self {
+            v4: V4Options { receive: V4Receive::default(), mc_ttl: 1, mc_loop: true },
+            v6: V6Options { receive: V6Receive::default(), mc_ttl: 1, mc_loop: true },
+        }
+    }
+}
+impl DatagramOptions {
+    /// The option's IP level, if this is a supported datagram option.
+    pub fn family(opt: SockOpt) -> Option<DatagramFamily> {
+        match opt {
+            SockOpt::IpPktInfo
+            | SockOpt::IpRecvTos
+            | SockOpt::IpRecvOrigDstAddr
+            | SockOpt::IpMulticastTtl
+            | SockOpt::IpMulticastLoop => Some(DatagramFamily::V4),
+            SockOpt::Ipv6RecvPktInfo
+            | SockOpt::Ipv6RecvTclass
+            | SockOpt::Ipv6RecvOrigDstAddr
+            | SockOpt::Ipv6MulticastHops
+            | SockOpt::Ipv6MulticastLoop => Some(DatagramFamily::V6),
+            _ => None,
+        }
+    }
+    /// Whether the option requests receive ancillary data.
+    pub fn is_receive(opt: SockOpt) -> bool {
+        matches!(
+            opt,
+            SockOpt::IpPktInfo
+                | SockOpt::IpRecvTos
+                | SockOpt::IpRecvOrigDstAddr
+                | SockOpt::Ipv6RecvPktInfo
+                | SockOpt::Ipv6RecvTclass
+                | SockOpt::Ipv6RecvOrigDstAddr
+        )
+    }
+    /// Receive flags only, excluding multicast transmit settings.
+    pub fn receive(&self) -> (V4Receive, V6Receive) {
+        (self.v4.receive, self.v6.receive)
+    }
+    /// Validate and store an option; failed updates preserve the previous value.
+    pub fn set(&mut self, opt: SockOpt, value: &OptVal) -> Result<(), Errno> {
+        let value = value.as_int().ok_or(Errno::EINVAL)?;
+        let enabled = value != 0;
+        match opt {
+            SockOpt::IpPktInfo => self.v4.receive.pktinfo = enabled,
+            SockOpt::IpRecvTos => self.v4.receive.recv_tos = enabled,
+            SockOpt::IpRecvOrigDstAddr => self.v4.receive.orig_dst = enabled,
+            SockOpt::Ipv6RecvPktInfo => self.v6.receive.pktinfo = enabled,
+            SockOpt::Ipv6RecvTclass => self.v6.receive.recv_tclass = enabled,
+            SockOpt::Ipv6RecvOrigDstAddr => self.v6.receive.orig_dst = enabled,
+            SockOpt::IpMulticastTtl | SockOpt::Ipv6MulticastHops => {
+                if !(-1..=255).contains(&value) {
+                    return Err(Errno::EINVAL);
+                }
+                let ttl = if value == -1 { 1 } else { value as u8 };
+                if opt == SockOpt::IpMulticastTtl {
+                    self.v4.mc_ttl = ttl;
+                } else {
+                    self.v6.mc_ttl = ttl;
+                }
+            }
+            SockOpt::IpMulticastLoop => self.v4.mc_loop = enabled,
+            SockOpt::Ipv6MulticastLoop => {
+                if !(0..=1).contains(&value) {
+                    return Err(Errno::EINVAL);
+                }
+                self.v6.mc_loop = enabled;
+            }
+            _ => return Err(Errno::ENOPROTOOPT),
+        }
+        Ok(())
+    }
+    /// Stored value with its integer/byte reply shape, or None for another option.
+    pub fn get(&self, opt: SockOpt) -> Option<OptVal> {
+        Some(match opt {
+            SockOpt::IpPktInfo => OptVal::IntOrByte(self.v4.receive.pktinfo.into()),
+            SockOpt::IpRecvTos => OptVal::IntOrByte(self.v4.receive.recv_tos.into()),
+            SockOpt::IpRecvOrigDstAddr => OptVal::IntOrByte(self.v4.receive.orig_dst.into()),
+            SockOpt::IpMulticastTtl => OptVal::IntOrByte(self.v4.mc_ttl.into()),
+            SockOpt::IpMulticastLoop => OptVal::IntOrByte(self.v4.mc_loop.into()),
+            SockOpt::Ipv6RecvPktInfo => OptVal::Int(self.v6.receive.pktinfo.into()),
+            SockOpt::Ipv6RecvTclass => OptVal::Int(self.v6.receive.recv_tclass.into()),
+            SockOpt::Ipv6RecvOrigDstAddr => OptVal::Int(self.v6.receive.orig_dst.into()),
+            SockOpt::Ipv6MulticastHops => OptVal::Int(self.v6.mc_ttl.into()),
+            SockOpt::Ipv6MulticastLoop => OptVal::Int(self.v6.mc_loop.into()),
+            _ => return None,
+        })
+    }
+}
+
+/// Packet metadata plus the socket's receive flags sampled at receive time.
+#[derive(Clone, Copy, Debug)]
+pub struct DatagramControl {
+    pub v4: V4Receive,
+    pub v6: V6Receive,
+    /// Native wire destination (IPv4 stays IPv4 even on a dual-stack socket).
+    pub destination: SocketAddr,
+    /// IPv4 local address selected for IP_PKTINFO (zero for IPv6).
+    pub spec_dst: Ipv4Addr,
+    pub ifindex: u32,
+    pub tos: u8,
+}
+impl DatagramControl {
+    const IN6_PKTINFO_LEN: usize = 20;
+    const IN_PKTINFO_LEN: usize = 12;
+    const IP_TOS_LEN: usize = 1;
+
+    /// Largest supported control sequence: mapped IPv6 pktinfo plus all IPv4 controls.
+    pub const MAX_LEN: usize = crate::cmsg_space(Self::IN6_PKTINFO_LEN).unwrap()
+        + crate::cmsg_space(Self::IN_PKTINFO_LEN).unwrap()
+        + crate::cmsg_space(Self::IP_TOS_LEN).unwrap()
+        + crate::cmsg_space(crate::abi::SOCKADDR_IN_LEN).unwrap();
+
+    /// Whether this packet produces any receive control messages.
+    pub fn enabled(&self) -> bool {
+        match self.destination {
+            SocketAddr::V4(_) => self.v6.pktinfo || self.v4.pktinfo || self.v4.recv_tos || self.v4.orig_dst,
+            SocketAddr::V6(_) => self.v6.pktinfo || self.v6.recv_tclass || self.v6.orig_dst,
+        }
+    }
+    fn pktinfo6(&self, addr: Ipv6Addr, writer: &mut crate::CmsgWriter<'_>) {
+        let mut info = [0; Self::IN6_PKTINFO_LEN];
+        info[..16].copy_from_slice(&addr.octets());
+        info[16..].copy_from_slice(&self.ifindex.to_le_bytes());
+        writer.push_raw(IPPROTO_IPV6, IPV6_PKTINFO, &info);
+    }
+    /// Append Linux receive messages, with truncation handled by the writer.
+    pub fn write(&self, writer: &mut crate::CmsgWriter<'_>) {
+        match self.destination {
+            SocketAddr::V4(addr) => {
+                // udpv6_recvmsg emits IPv6 packet info before ip_cmsg_recv_offset.
+                if self.v6.pktinfo {
+                    self.pktinfo6(addr.ip().to_ipv6_mapped(), writer);
+                }
+                if self.v4.pktinfo {
+                    let mut info = [0; Self::IN_PKTINFO_LEN];
+                    info[..4].copy_from_slice(&self.ifindex.to_le_bytes());
+                    info[4..8].copy_from_slice(&self.spec_dst.octets());
+                    info[8..].copy_from_slice(&addr.ip().octets());
+                    writer.push_raw(IPPROTO_IP, IP_PKTINFO, &info);
+                }
+                if self.v4.recv_tos {
+                    writer.push_raw(IPPROTO_IP, IP_TOS, &[self.tos]);
+                }
+                if self.v4.orig_dst {
+                    let mut dst = [0; crate::abi::SOCKADDR_IN_LEN];
+                    crate::SockAddr::Inet(addr).encode(&mut dst);
+                    writer.push_raw(IPPROTO_IP, IP_RECVORIGDSTADDR, &dst);
+                }
+            }
+            SocketAddr::V6(addr) => {
+                if self.v6.pktinfo {
+                    self.pktinfo6(*addr.ip(), writer);
+                }
+                if self.v6.recv_tclass {
+                    writer.push_raw(IPPROTO_IPV6, IPV6_TCLASS, &i32::from(self.tos).to_le_bytes());
+                }
+                if self.v6.orig_dst {
+                    let mut dst = [0; crate::abi::SOCKADDR_IN6_LEN];
+                    let ip = addr.ip();
+                    crate::SockAddr::Inet6 {
+                        addr: *addr.ip(),
+                        port: addr.port(),
+                        flowinfo: 0,
+                        scope_id: if ip.is_unicast_link_local()
+                            || (ip.is_multicast() && matches!(ip.segments()[0] & 0xf, 1 | 2))
+                        {
+                            self.ifindex
+                        } else {
+                            0
+                        },
+                    }
+                    .encode(&mut dst);
+                    writer.push_raw(IPPROTO_IPV6, IPV6_RECVORIGDSTADDR, &dst);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod datagram_tests {
+    use super::*;
+    use crate::abi::IPV6_TCLASS;
+    use crate::{CmsgIter, CmsgWriter, Ipv4Addr, Ipv6Addr, SockAddr, SocketAddrV4};
+
+    #[test]
+    fn datagram_options_defaults_bounds_and_independence() {
+        let mut opts = DatagramOptions::default();
+        for opt in [
+            SockOpt::IpPktInfo,
+            SockOpt::IpRecvTos,
+            SockOpt::IpRecvOrigDstAddr,
+            SockOpt::Ipv6RecvPktInfo,
+            SockOpt::Ipv6RecvTclass,
+            SockOpt::Ipv6RecvOrigDstAddr,
+        ] {
+            assert_eq!(opts.get(opt).and_then(|v| v.as_int()), Some(0));
+            for input in [7, -1, 0, 1, 0] {
+                opts.set(opt, &OptVal::Int(input)).unwrap();
+                assert_eq!(opts.get(opt).and_then(|v| v.as_int()), Some(i32::from(input != 0)));
+            }
+        }
+        for opt in [SockOpt::IpMulticastTtl, SockOpt::Ipv6MulticastHops] {
+            assert_eq!(opts.get(opt).and_then(|v| v.as_int()), Some(1));
+            for (input, output) in [(0, 0), (255, 255), (6, 6), (-1, 1)] {
+                opts.set(opt, &OptVal::Int(input)).unwrap();
+                assert_eq!(opts.get(opt).and_then(|v| v.as_int()), Some(output));
+            }
+            for input in [-2, 256, i32::MAX, i32::MIN] {
+                assert_eq!(opts.set(opt, &OptVal::Int(input)), Err(Errno::EINVAL));
+                assert_eq!(opts.get(opt).and_then(|v| v.as_int()), Some(1));
+            }
+        }
+        assert_eq!(opts.get(SockOpt::IpMulticastLoop).and_then(|v| v.as_int()), Some(1));
+        assert_eq!(opts.get(SockOpt::Ipv6MulticastLoop).and_then(|v| v.as_int()), Some(1));
+        opts.set(SockOpt::IpMulticastLoop, &OptVal::Int(-9)).unwrap();
+        assert_eq!(opts.get(SockOpt::IpMulticastLoop).and_then(|v| v.as_int()), Some(1));
+        opts.set(SockOpt::IpMulticastLoop, &OptVal::Int(0)).unwrap();
+        assert_eq!(opts.get(SockOpt::Ipv6MulticastLoop).and_then(|v| v.as_int()), Some(1));
+        for input in [-1, 2] {
+            assert_eq!(opts.set(SockOpt::Ipv6MulticastLoop, &OptVal::Int(input)), Err(Errno::EINVAL));
+        }
+        opts.set(SockOpt::IpMulticastTtl, &OptVal::Int(9)).unwrap();
+        assert_eq!(opts.get(SockOpt::Ipv6MulticastHops).and_then(|v| v.as_int()), Some(1));
+    }
+
+    #[test]
+    fn datagram_option_lengths_follow_ip_family() {
+        for name in [IP_PKTINFO, IP_RECVTOS, IP_RECVORIGDSTADDR, IP_MULTICAST_TTL, IP_MULTICAST_LOOP] {
+            for len in 1..4 {
+                let (opt, value) = decode_opt(IPPROTO_IP, name, &[255, 9, 8][..len]).unwrap();
+                assert_eq!(value, OptVal::IntOrByte(255));
+                let (out, written) = write_opt_for(opt, value, len);
+                assert_eq!(written, 1);
+                assert_eq!(out[0], 255);
+            }
+            assert_eq!(decode_opt(IPPROTO_IP, name, &(-1i32).to_le_bytes()).unwrap().1, OptVal::IntOrByte(-1));
+            assert_eq!(
+                decode_opt(IPPROTO_IP, name, &[]).is_err(),
+                matches!(name, IP_MULTICAST_TTL | IP_MULTICAST_LOOP)
+            );
+        }
+        for name in [IPV6_RECVPKTINFO, IPV6_RECVTCLASS, IPV6_RECVORIGDSTADDR, IPV6_MULTICAST_HOPS, IPV6_MULTICAST_LOOP]
+        {
+            for len in 0..4 {
+                assert_eq!(decode_opt(IPPROTO_IPV6, name, &[1; 4][..len]), Err(Errno::EINVAL));
+            }
+            let (opt, value) = decode_opt(IPPROTO_IPV6, name, &1i32.to_le_bytes()).unwrap();
+            assert_eq!(write_opt_for(opt, value, 3).1, 3);
+        }
+        for len in 0..8 {
+            assert_eq!(decode_opt(IPPROTO_IP, IP_ADD_MEMBERSHIP, &[0; 12][..len]), Err(Errno::EINVAL));
+        }
+        let request = [224, 1, 2, 3, 127, 0, 0, 1, 7, 0, 0, 0];
+        for len in 8..=12 {
+            assert_eq!(
+                decode_opt(IPPROTO_IP, IP_ADD_MEMBERSHIP, &request[..len]).unwrap().1,
+                OptVal::Membership(Membership {
+                    group: Ipv4Addr::new(224, 1, 2, 3),
+                    local: Ipv4Addr::LOCALHOST,
+                    ifindex: if len < 12 { 0 } else { 7 }
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn datagram_control_wire_layouts_defaults_and_truncation() {
+        for v6 in [false, true] {
+            let destination = if v6 {
+                SockAddr::Inet6 { addr: Ipv6Addr::LOCALHOST, port: 3210, flowinfo: 0, scope_id: 0 }
+            } else {
+                SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::BROADCAST, 3210))
+            };
+            let mut options = DatagramOptions::default();
+            let mut ctl = DatagramControl {
+                v4: V4Receive::default(),
+                v6: V6Receive::default(),
+                destination: if v6 {
+                    SocketAddr::new(Ipv6Addr::LOCALHOST.into(), 3210)
+                } else {
+                    SocketAddr::new(Ipv4Addr::BROADCAST.into(), 3210)
+                },
+                spec_dst: Ipv4Addr::new(127, 0, 0, 2),
+                ifindex: 1,
+                tos: 0xb9,
+            };
+            let mut bytes = [0; DatagramControl::MAX_LEN];
+            let mut w = CmsgWriter::new(&mut bytes);
+            ctl.write(&mut w);
+            assert_eq!(w.finish(), (0, 0));
+            for opt in if v6 {
+                [SockOpt::Ipv6RecvPktInfo, SockOpt::Ipv6RecvTclass, SockOpt::Ipv6RecvOrigDstAddr]
+            } else {
+                [SockOpt::IpPktInfo, SockOpt::IpRecvTos, SockOpt::IpRecvOrigDstAddr]
+            } {
+                options.set(opt, &OptVal::Int(1)).unwrap();
+                (ctl.v4, ctl.v6) = options.receive();
+            }
+            let mut w = CmsgWriter::new(&mut bytes);
+            ctl.write(&mut w);
+            let (len, flags) = w.finish();
+            assert_eq!(flags, 0);
+            let mut iter = CmsgIter::new(&bytes[..len]);
+            let info = iter.next().unwrap().unwrap();
+            assert_eq!(info.level, if v6 { IPPROTO_IPV6 } else { IPPROTO_IP });
+            assert_eq!(info.cmsg_type, if v6 { crate::abi::IPV6_PKTINFO } else { IP_PKTINFO });
+            if v6 {
+                assert_eq!(&info.data[..16], &Ipv6Addr::LOCALHOST.octets());
+                assert_eq!(&info.data[16..], &1u32.to_le_bytes());
+            } else {
+                assert_eq!(info.data, &[1, 0, 0, 0, 127, 0, 0, 2, 255, 255, 255, 255]);
+            }
+            let tos = iter.next().unwrap().unwrap();
+            assert_eq!(tos.cmsg_type, if v6 { IPV6_TCLASS } else { IP_TOS });
+            assert_eq!(tos.data, if v6 { &[0xb9, 0, 0, 0][..] } else { &[0xb9][..] });
+            let dst = iter.next().unwrap().unwrap();
+            let mut encoded = [0; 28];
+            let n = destination.encode(&mut encoded);
+            assert_eq!(dst.data, &encoded[..n]);
+            assert!(iter.next().is_none());
+            for cap in 0..len - if v6 { 4 } else { 0 } {
+                let mut w = CmsgWriter::new(&mut bytes[..cap]);
+                ctl.write(&mut w);
+                assert_ne!(w.finish().1 & crate::MSG_CTRUNC, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn datagram_control_mapped_packet_info_reports_both_families() {
+        let mut options = DatagramOptions::default();
+        options.set(SockOpt::IpPktInfo, &OptVal::Int(1)).unwrap();
+        options.set(SockOpt::Ipv6RecvPktInfo, &OptVal::Int(1)).unwrap();
+        let control = DatagramControl {
+            v4: options.receive().0,
+            v6: options.receive().1,
+            spec_dst: Ipv4Addr::LOCALHOST,
+            destination: SocketAddr::new(Ipv4Addr::LOCALHOST.into(), 99),
+            ifindex: 1,
+            tos: 0,
+        };
+        let mut out = [0; DatagramControl::MAX_LEN];
+        let mut writer = crate::CmsgWriter::new(&mut out);
+        control.write(&mut writer);
+        let (len, flags) = writer.finish();
+        assert_eq!((len, flags), (72, 0));
+        let mut messages = crate::CmsgIter::new(&out[..len]);
+        let info6 = messages.next().unwrap().unwrap();
+        assert_eq!((info6.level, info6.cmsg_type), (IPPROTO_IPV6, crate::abi::IPV6_PKTINFO));
+        assert_eq!(&info6.data[..16], &crate::Ipv4Addr::LOCALHOST.to_ipv6_mapped().octets());
+        assert_eq!(&info6.data[16..], &1u32.to_le_bytes());
+        assert_eq!(messages.next().unwrap().unwrap().level, IPPROTO_IP);
+        assert!(messages.next().is_none());
+    }
+
+    #[test]
+    fn membership_copy_lengths_and_fields() {
+        for len in 0..=16 {
+            assert_eq!(
+                OptKind::Membership.copy_len(len),
+                match len {
+                    0..8 => None,
+                    8..12 => Some(8),
+                    _ => Some(12),
+                }
+            );
+        }
+        for len in 0..=5 {
+            assert_eq!(OptKind::Int.copy_len(len), if len < 4 { None } else { Some(4) });
+            assert_eq!(OptKind::IntOrByte.copy_len(len), Some(if len >= 4 { 4 } else { usize::from(len != 0) }));
+        }
+        for (group, multicast) in [(Ipv4Addr::new(224, 1, 2, 3), true), (Ipv4Addr::LOCALHOST, false)] {
+            assert_eq!(Membership { group, local: Ipv4Addr::UNSPECIFIED, ifindex: -1 }.group.is_multicast(), multicast);
+        }
+        assert_eq!(DatagramOptions::default().get(SockOpt::KeepAlive), None);
+    }
+
+    #[test]
+    fn datagram_control_broadcast_spec_dst_and_link_local_scope() {
+        let control = DatagramControl {
+            v4: V4Receive { pktinfo: true, ..V4Receive::default() },
+            v6: V6Receive::default(),
+            destination: SocketAddr::new(Ipv4Addr::BROADCAST.into(), 99),
+            spec_dst: Ipv4Addr::new(10, 0, 0, 1),
+            ifindex: 2,
+            tos: 0,
+        };
+        let mut bytes = [0; DatagramControl::MAX_LEN];
+        let mut w = CmsgWriter::new(&mut bytes);
+        control.write(&mut w);
+        let (len, flags) = w.finish();
+        assert_eq!(flags, 0);
+        let info = CmsgIter::new(&bytes[..len]).next().unwrap().unwrap();
+        assert_eq!(info.data, &[2, 0, 0, 0, 10, 0, 0, 1, 255, 255, 255, 255]);
+        for (ip, scope) in [
+            (Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1), 2u32),
+            (Ipv6Addr::new(0xff01, 0, 0, 0, 0, 0, 0, 1), 2),
+            (Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 1), 2),
+            (Ipv6Addr::new(0xff05, 0, 0, 0, 0, 0, 0, 1), 0),
+            (Ipv6Addr::LOCALHOST, 0),
+        ] {
+            let control = DatagramControl {
+                destination: SocketAddr::new(ip.into(), 99),
+                v6: V6Receive { orig_dst: true, ..V6Receive::default() },
+                ..control
+            };
+            let mut w = CmsgWriter::new(&mut bytes);
+            control.write(&mut w);
+            let (len, flags) = w.finish();
+            assert_eq!(flags, 0);
+            let dst = CmsgIter::new(&bytes[..len]).next().unwrap().unwrap();
+            assert_eq!(dst.cmsg_type, IPV6_RECVORIGDSTADDR);
+            assert_eq!(&dst.data[24..28], &scope.to_le_bytes());
+        }
+        let disabled = DatagramControl { v4: V4Receive::default(), ..control };
+        assert!(!disabled.enabled());
+        let mapped = DatagramControl { v6: V6Receive { pktinfo: true, ..V6Receive::default() }, ..disabled };
+        assert!(mapped.enabled());
+        let mut w = CmsgWriter::new(&mut bytes);
+        mapped.write(&mut w);
+        let (len, flags) = w.finish();
+        assert_eq!(flags, 0);
+        let mut messages = CmsgIter::new(&bytes[..len]);
+        let info = messages.next().unwrap().unwrap();
+        assert_eq!((info.level, info.cmsg_type), (IPPROTO_IPV6, IPV6_PKTINFO));
+        assert_eq!(&info.data[..16], &Ipv4Addr::BROADCAST.to_ipv6_mapped().octets());
+        assert!(messages.next().is_none());
+        assert!(control.enabled());
     }
 }

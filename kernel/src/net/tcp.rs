@@ -314,7 +314,7 @@ pub(super) fn recv(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<RecvDone,
         Ok(()) => 0,
         Err(e) => return Err(e),
     };
-    Ok(RecvDone { bytes, msg_flags: 0, from: None, rights: Vec::new(), creds: None })
+    Ok(RecvDone { datagram: None, bytes, msg_flags: 0, from: None, rights: Vec::new(), creds: None })
 }
 
 pub(super) fn shutdown(socket: &InetSocket, state: &TcpState, how: ShutdownHow) -> Result<(), u32> {

@@ -6,7 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-smoltcp.workspace = true
+smoltcp = { workspace = true, features = ["packetmeta-id"] }
 
 [lints]
 workspace = true

@@ -351,6 +351,8 @@ pub struct RecvIo<'a> {
 /// Result of [`SockOps::recv`]: the handler installs `rights`, encodes them
 /// and `creds` with `CmsgWriter`, and copies the control buffer out.
 pub struct RecvDone {
+    /// Per-packet IP control metadata, encoded by recvmsg after unlocking.
+    pub datagram: Option<lumen_sockabi::opt::DatagramControl>,
     pub bytes: usize,
     pub msg_flags: u32,
     pub from: Option<SockAddr>,
@@ -361,7 +363,7 @@ pub struct RecvDone {
 impl RecvDone {
     /// A receive containing only bytes, without flags, an address or control data.
     pub fn bytes(bytes: usize) -> Self {
-        Self { bytes, msg_flags: 0, from: None, rights: Vec::new(), creds: None }
+        Self { datagram: None, bytes, msg_flags: 0, from: None, rights: Vec::new(), creds: None }
     }
 }
 
@@ -1104,7 +1106,7 @@ pub(crate) mod ktest_support {
             };
             // Copy to user space outside the spinlock (SockOps contract).
             let copied = io.iov.copy_to_user(0, &chunk)?;
-            Ok(RecvDone { bytes: copied, msg_flags, from, rights, creds })
+            Ok(RecvDone { datagram: None, bytes: copied, msg_flags, from, rights, creds })
         }
 
         fn shutdown(&self, how: ShutdownHow) -> Result<(), u32> {

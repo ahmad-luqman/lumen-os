@@ -383,3 +383,17 @@ tests = [
     "ktest:lumen_kernel::net::unix_gc::outer_rerun_budget_prevents_close_hang",
     "ktest:lumen_kernel::net::unix_gc::exclusive_walk_resnapshots_after_peek_rescue",
 ]
+
+[[feature]]
+name = "IP datagram receive options and multicast defaults (#544, part of #542): char/int ABI, option bounds, empty membership validation, UDP packet-info/TOS/original-destination controls, and oversized datagram rejection"
+milestone = "M9"
+tests = [
+    "cargo:lumen-sockabi",
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::inet::inet_options_table_and_tcp_fionread",
+    "ktest:lumen_kernel::net::udp::ip_datagram_options_defaults_bounds_and_membership",
+    "ktest:lumen_kernel::net::udp::udp_recvmsg_ip_control_and_payload_too_big",
+    "ktest:lumen_kernel::net::udp::udp_dual_stack_ipv4_control_order_and_family",
+    "ktest:lumen_kernel::net::udp::ip_datagram_protocol_errors_precede_short_optlen",
+    "ktest:lumen_kernel::net::icmp::icmp_datagram_receive_options_are_rejected",
+]

@@ -4,6 +4,17 @@ use alloc::vec::Vec;
 use smoltcp::phy::{self, Device, DeviceCapabilities, Medium};
 use smoltcp::time::Instant;
 
+/// PacketMeta.id carries the IP TOS octet through smoltcp's UDP queues.
+pub(crate) fn tos_meta(tos: u8) -> phy::PacketMeta {
+    let mut meta = phy::PacketMeta::default();
+    meta.id = u32::from(tos);
+    meta
+}
+/// Recover the IP TOS octet carried in PacketMeta.id.
+pub(crate) fn meta_tos(meta: &phy::PacketMeta) -> u8 {
+    meta.id as u8
+}
+
 /// Ethernet bytes excluding FCS and VLAN tags.
 pub const ETH_FRAME_MAX: usize = 1514;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -130,20 +141,29 @@ impl LoopDevice {
 }
 pub(crate) struct Rx<'a> {
     data: &'a [u8],
+    ethernet: bool,
 }
 impl phy::RxToken for Rx<'_> {
+    fn meta(&self) -> phy::PacketMeta {
+        tos_meta(crate::packet::traffic_class(self.data, self.ethernet))
+    }
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
         f(self.data)
     }
 }
 pub(crate) struct LoopTx<'a> {
+    tos: u8,
     ring: &'a mut Ring,
     sent: &'a mut Vec<crate::packet::TxTrace>,
 }
 impl phy::TxToken for LoopTx<'_> {
+    fn set_meta(&mut self, meta: phy::PacketMeta) {
+        self.tos = meta_tos(&meta);
+    }
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         self.ring.push(len, |out| {
             let result = f(out);
+            crate::packet::set_udp_traffic_class(out, false, self.tos);
             if let Some(p) = crate::packet::tcp_packet(out, false)
                 && self.sent.len() < self.sent.capacity()
                 && !self.sent.iter().any(|t| t.tuple == p.tuple && t.probe == p.probe)
@@ -169,14 +189,17 @@ impl Device for LoopDevice {
         }
         self.was_full |= self.ring.is_full();
         let n = self.ring.pop(&mut self.rx)?;
-        Some((Rx { data: &self.rx[..n] }, LoopTx { ring: &mut self.ring, sent: &mut self.sent }))
+        Some((
+            Rx { data: &self.rx[..n], ethernet: false },
+            LoopTx { tos: 0, ring: &mut self.ring, sent: &mut self.sent },
+        ))
     }
     fn transmit(&mut self, _: Instant) -> Option<LoopTx<'_>> {
         if self.ring.is_full() {
             self.was_full = true;
             None
         } else {
-            Some(LoopTx { ring: &mut self.ring, sent: &mut self.sent })
+            Some(LoopTx { tos: 0, ring: &mut self.ring, sent: &mut self.sent })
         }
     }
 }
@@ -216,6 +239,7 @@ impl<D: NetDevice> Adapter<D> {
     }
 }
 pub(crate) struct EthTx<'a, D> {
+    tos: u8,
     device: &'a mut D,
     drops: &'a mut usize,
     failed: &'a mut bool,
@@ -223,11 +247,15 @@ pub(crate) struct EthTx<'a, D> {
     sent: &'a mut Vec<crate::packet::TxTrace>,
 }
 impl<D: NetDevice> phy::TxToken for EthTx<'_, D> {
+    fn set_meta(&mut self, meta: phy::PacketMeta) {
+        self.tos = meta_tos(&meta);
+    }
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
         // Device failure can occur before invoking f. Run it into a bounded
         // scratch buffer first, so smoltcp's token callback still runs once.
         let mut frame = [0; ETH_FRAME_MAX];
         let result = f(&mut frame[..len]);
+        crate::packet::set_udp_traffic_class(&mut frame[..len], true, self.tos);
         match self.device.transmit(len, |out| out.copy_from_slice(&frame[..len])) {
             Ok(()) => {
                 *self.failed = false;
@@ -272,8 +300,9 @@ impl<D: NetDevice> Device for Adapter<D> {
             return None;
         }
         Some((
-            Rx { data: &self.rx[..len] },
+            Rx { data: &self.rx[..len], ethernet: true },
             EthTx {
+                tos: 0,
                 device: &mut self.device,
                 drops: &mut self.failed_transmits,
                 failed: &mut self.failed,
@@ -287,6 +316,7 @@ impl<D: NetDevice> Device for Adapter<D> {
             return None;
         }
         Some(EthTx {
+            tos: 0,
             device: &mut self.device,
             drops: &mut self.failed_transmits,
             failed: &mut self.failed,
@@ -356,8 +386,9 @@ impl<D: Device> Device for OneFrame<'_, D> {
     }
     fn receive(&mut self, now: Instant) -> Option<(Rx<'_>, D::TxToken<'_>)> {
         let data = self.frame.take()?;
+        let ethernet = self.device.capabilities().medium == Medium::Ethernet;
         let tx = self.device.transmit(now)?;
-        Some((Rx { data }, tx))
+        Some((Rx { data, ethernet }, tx))
     }
     fn transmit(&mut self, now: Instant) -> Option<D::TxToken<'_>> {
         self.device.transmit(now)

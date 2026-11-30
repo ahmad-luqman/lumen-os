@@ -230,30 +230,6 @@ socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLin
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/7 # TCP shutdown/linger/reset semantics #543
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/8 # TCP shutdown/linger/reset semantics #543
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/9 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastLoopDefault/9 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.IpMulticastTtlDefault/9 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/0 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/1 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/10 timeout # splice(2) is ENOSYS #535
@@ -458,118 +434,8 @@ socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForc
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.IPPKTINFODefault/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastLoopDefault/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.MulticastTTLDefault/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.ReceiveOrigDstAddrDefault/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.RecvTosDefault/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetIPPKTINFO/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetAndGetReceiveOrigDstAddr/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetEmptyIPAddMembership/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoop/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetMulticastLoopChar/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetRecvTos/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLAboveMax/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLBelowMin/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLChar/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMax/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLMin/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.SetUDPMulticastTTLNegativeOne/5 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TClassRecvMismatch/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TClassRecvMismatch/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/0 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/1 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/2 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/3 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/4 # datagram IP option #544
-socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.TOSRecvMismatch/5 # datagram IP option #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/0 # IPv6 PayloadTooBig expects an IPV6_RECVERR error-queue message; no socket error queue yet #544
+socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/3 # IPv6 PayloadTooBig expects an IPV6_RECVERR error-queue message; no socket error queue yet #544
 socket_stress_test:AllConnectedSockets/ConnectStressTest.Reset/0 # socket stress #545
 socket_stress_test:AllConnectedSockets/ConnectStressTest.Reset/1 # socket stress #545
 socket_stress_test:AllConnectedSockets/ConnectStressTest.Reset/2 # socket stress #545

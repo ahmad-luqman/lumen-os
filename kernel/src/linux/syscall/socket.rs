@@ -846,11 +846,19 @@ fn finish_recvmsg(
 ) -> Result<(), u32> {
     let creds_space = if done.creds.is_some() { cmsg_space(UCRED_LEN).unwrap_or(0) } else { 0 };
     let rights_space = if done.rights.is_empty() { 0 } else { cmsg_space(done.rights.len() * 4).unwrap_or(ctl_cap) };
-    let needed = creds_space.saturating_add(rights_space);
+    let ip_space = if done.datagram.as_ref().is_some_and(|ip| ip.enabled()) {
+        lumen_sockabi::opt::DatagramControl::MAX_LEN
+    } else {
+        0
+    };
+    let needed = creds_space.saturating_add(rights_space).saturating_add(ip_space);
     let buf_len = ctl_cap.min(needed);
     let mut ctl_buf = vec![0u8; buf_len];
 
     let mut writer = CmsgWriter::new(&mut ctl_buf);
+    if let Some(ip) = &done.datagram {
+        ip.write(&mut writer);
+    }
     if let Some(creds) = done.creds {
         let _ = writer.push_creds(creds);
     }
@@ -1025,20 +1033,26 @@ fn do_setsockopt(fd: Fd, level: i32, name: i32, val: UserPtr, len: i32) -> Resul
     if sock.family() == Family::Unix && level != SOL_SOCKET {
         return Err(errno::EOPNOTSUPP);
     }
+    // Linux rejects these protocol/family combinations before optlen or user copies.
+    if sock.family() == Family::Inet && level == lumen_sockabi::abi::IPPROTO_IPV6 {
+        return Err(errno::ENOPROTOOPT);
+    }
+    let opt = SockOpt::from_raw(level, name);
+    if sock.kind() == SockKind::Stream {
+        match opt {
+            Ok(SockOpt::IpAddMembership) => return Err(errno::EPROTO),
+            Ok(SockOpt::Ipv6MulticastHops) => return Err(errno::ENOPROTOOPT),
+            _ => {}
+        }
+    }
     let len = len as usize;
     let mut buf = [0u8; MAX_OPT_LEN];
-    let slice_len = match SockOpt::from_raw(level, name) {
+    let slice_len = match opt {
         Ok(opt) if opt.settable() => {
-            let need = opt.kind().size();
-            let copy_len = len.min(need);
-            // Copy from user only if the length meets the option's minimum
-            // (or for `IntOrByte`, which accepts 1..4 bytes); shorter buffers
-            // return `EINVAL` in `decode_opt` without touching `val`.
-            let should_copy = match opt.kind() {
-                lumen_sockabi::OptKind::IntOrByte | lumen_sockabi::OptKind::Icmp6Filter => copy_len > 0,
-                _ => len >= need,
-            };
-            if should_copy {
+            // Membership copies ip_mreq at lengths 8..11, ip_mreqn at >=12.
+            // Invalid short fixed-size values fail without touching user memory.
+            let copy_len = opt.kind().copy_len(len).ok_or(errno::EINVAL)?;
+            if copy_len != 0 {
                 copy_from_user(&mut buf[..copy_len], val.addr()).map_err(CopyError::to_errno)?;
             }
             copy_len
@@ -1059,6 +1073,9 @@ pub(super) fn sys_getsockopt(fd: Fd, level: i32, name: i32, val: UserPtr, len: U
 fn do_getsockopt(fd: Fd, level: i32, name: i32, val: UserPtr, len: UserPtr) -> Result<u64, u32> {
     let (_file, sock) = socket_file(fd)?;
     if sock.family() == Family::Unix && level != SOL_SOCKET {
+        return Err(errno::EOPNOTSUPP);
+    }
+    if sock.family() == Family::Inet && level == lumen_sockabi::abi::IPPROTO_IPV6 {
         return Err(errno::EOPNOTSUPP);
     }
     // SAFETY: `i32` is 4 bytes with no padding; every bit pattern is valid.
