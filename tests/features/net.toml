@@ -349,3 +349,14 @@ tests = [
     "ktest:lumen_kernel::net::unix::scm_rights_peek_efault_no_control_preserves_message_and_fd",
     "ktest:lumen_kernel::net::unix::dispose_runs_after_queue_unlock",
 ]
+
+[[feature]]
+name = "Generic SOL_SOCKET options (#540): boolean options (SO_NO_CHECK, SO_PASSCRED per-socket on inet, SO_BROADCAST, SO_REUSEADDR, SO_REUSEPORT, SO_KEEPALIVE, CAP_NET_ADMIN-gated SO_DEBUG -> -EACCES, SO_DONTROUTE, SO_OOBINLINE) and inet SO_PEERCRED across AF_UNIX/UDP/TCP, CAP_NET_ADMIN-gated SO_RCVBUFFORCE/SO_SNDBUFFORCE above rmem_max/wmem_max with per-socket allocation/send caps, and SO_SNDTIMEO/SO_RCVTIMEO regression coverage"
+milestone = "M9"
+tests = [
+    "cargo:lumen-sockabi",
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::sock::sol_socket_boolean_options_roundtrip_across_families",
+    "ktest:lumen_kernel::net::sock::sol_socket_rcvbuf_force_checks_capability_and_accepts_above_max",
+    "ktest:lumen_kernel::net::sock::sol_socket_timeouts_accept_larger_optlen_and_validate_ranges",
+]

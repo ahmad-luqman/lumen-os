@@ -440,10 +440,40 @@ fn socket_buffer_sizes_backlogs_and_errno_values() {
     assert_eq!(clamp_backlog(-1), 4096);
     assert_eq!(clamp_backlog(0), 0);
     assert_eq!(clamp_backlog(7), 7);
-    assert_eq!(buffer_size(0, true), (2304, 1152));
-    assert_eq!(buffer_size(0, false), (4608, 2304));
-    assert_eq!(buffer_size(8192, true), (16384, 8192));
-    assert_eq!(buffer_size(i32::MAX, false), (425984, 212992));
+    assert_eq!(buffer_size(0, BufDir::Rx), BufSize { reported: 2304, limit: 2304, alloc: 1152 });
+    assert_eq!(buffer_size(0, BufDir::Tx), BufSize { reported: 4608, limit: 4608, alloc: 2304 });
+    assert_eq!(buffer_size(8192, BufDir::Rx), BufSize { reported: 16384, limit: 16384, alloc: 8192 });
+    assert_eq!(buffer_size(-1, BufDir::Rx), BufSize { reported: 425984, limit: 425984, alloc: 212992 });
+    assert_eq!(buffer_size(i32::MAX, BufDir::Tx), BufSize { reported: 425984, limit: 425984, alloc: 212992 });
+
+    // SO_*BUFFORCE: clamps to [0, i32::MAX / 2] before doubling (floor 2304/4608);
+    // reported passes MAX_SOCK_BUF up to i32::MAX - 1 while per-socket limit/alloc stay capped.
+    let cap_limit = MAX_SOCK_BUF * 2;
+    assert_eq!(buffer_size_force(-1, BufDir::Rx), BufSize { reported: 2304, limit: 2304, alloc: 1152 });
+    assert_eq!(buffer_size_force(i32::MIN, BufDir::Tx), BufSize { reported: 4608, limit: 4608, alloc: 2304 });
+    assert_eq!(buffer_size_force(0, BufDir::Rx), BufSize { reported: 2304, limit: 2304, alloc: 1152 });
+    assert_eq!(buffer_size_force(0, BufDir::Tx), BufSize { reported: 4608, limit: 4608, alloc: 2304 });
+    assert_eq!(buffer_size_force(4096, BufDir::Rx), BufSize { reported: 8192, limit: 8192, alloc: 4096 });
+    assert_eq!(
+        buffer_size_force(425_985, BufDir::Rx),
+        BufSize { reported: 851_970, limit: cap_limit, alloc: MAX_SOCK_BUF }
+    );
+    assert_eq!(
+        buffer_size_force(425_985, BufDir::Tx),
+        BufSize { reported: 851_970, limit: cap_limit, alloc: MAX_SOCK_BUF }
+    );
+    assert_eq!(
+        buffer_size_force(i32::MAX / 2, BufDir::Rx),
+        BufSize { reported: i32::MAX - 1, limit: cap_limit, alloc: MAX_SOCK_BUF }
+    );
+    assert_eq!(
+        buffer_size_force(i32::MAX, BufDir::Rx),
+        BufSize { reported: i32::MAX - 1, limit: cap_limit, alloc: MAX_SOCK_BUF }
+    );
+    assert_eq!(
+        buffer_size_force(i32::MAX, BufDir::Tx),
+        BufSize { reported: i32::MAX - 1, limit: cap_limit, alloc: MAX_SOCK_BUF }
+    );
     for (e, n) in [
         (NetError::WouldBlock, 11),
         (NetError::InProgress, 115),

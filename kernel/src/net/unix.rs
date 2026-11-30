@@ -21,7 +21,7 @@ use core::cmp::Ordering as CmpOrdering;
 use core::mem::size_of;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use lumen_net::{Charge, buffer_size};
+use lumen_net::Charge;
 use lumen_sockabi::{
     AF_UNIX, EchoedSockOpts, Family, LingerState, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr,
     SockOpt, Timeout, Ucred as AbiUcred, UnixBytes, UnixName,
@@ -283,8 +283,7 @@ const fn to_abi_cred(c: UnixUcred) -> AbiUcred {
 }
 
 const fn invalid_abi_cred() -> AbiUcred {
-    // Linux `cred_to_ucred` when `sk_peer_cred == NULL`: pid 0, uid/gid -1.
-    AbiUcred { pid: 0, uid: u32::MAX, gid: u32::MAX }
+    super::sock::invalid_abi_cred()
 }
 
 const fn to_unix_shutdown(how: ShutdownHow) -> UnixShutdownHow {
@@ -949,7 +948,10 @@ impl Bind {
 
 struct UnixCommon {
     bind: Bind,
+    /// Reported `SO_SNDBUF` value (may exceed `2 * MAX_SOCK_BUF` after `SO_SNDBUFFORCE`).
     sndbuf: usize,
+    /// Effective send queue limit passed to `lumen-unix` (`<= 2 * MAX_SOCK_BUF`).
+    sndbuf_limit: usize,
     rcvbuf: usize,
     rcvtimeo: Timeout,
     sndtimeo: Timeout,
@@ -969,6 +971,7 @@ impl UnixCommon {
         Self {
             bind,
             sndbuf,
+            sndbuf_limit: sndbuf,
             rcvbuf: DEFAULT_SNDBUF,
             rcvtimeo: Timeout::Infinite,
             sndtimeo: Timeout::Infinite,
@@ -2153,7 +2156,7 @@ impl UnixSocket {
                 let conn = match pending.take() {
                     Some(c) if pending_target_id == target.id => c,
                     _ => {
-                        let cur_client_sndbuf = state.lock().common.sndbuf;
+                        let cur_client_sndbuf = state.lock().common.sndbuf_limit;
                         // Linux v6.12 `unix_stream_connect` creates `newsk` via
                         // `unix_create1` with the default `sk_sndbuf` (the
                         // listener's `SO_SNDBUF` is not inherited).
@@ -2186,7 +2189,7 @@ impl UnixSocket {
                                 return Err(errno::EINVAL);
                             }
                             let conn_mut = Arc::get_mut(conn).expect("unshared pending connection");
-                            conn_mut.pair.get_mut().apply_pre_connect(st.common.sndbuf, st.pending_shutdown)?;
+                            conn_mut.pair.get_mut().apply_pre_connect(st.common.sndbuf_limit, st.pending_shutdown)?;
                             had_pending_shutdown = st.pending_shutdown.is_any();
                             *conn_mut.names[end_index(End::A)].get_mut() = st.common.bind.name();
                             st.phase = ConnPhase::Connected { conn: Arc::clone(conn), end: End::A };
@@ -2388,24 +2391,32 @@ impl UnixSocket {
         state.lock().phase.clone()
     }
 
-    fn set_pair_sndbuf<P: ConnPair>(&self, state: &SpinLock<ConnState<P>>, size: usize) -> Result<bool, u32> {
+    fn set_pair_sndbuf<P: ConnPair>(
+        &self,
+        state: &SpinLock<ConnState<P>>,
+        reported: usize,
+        limit: usize,
+    ) -> Result<bool, u32> {
         let connected = {
             let mut st = state.lock();
             if let ConnPhase::Connected { conn, end } = &st.phase {
                 Some((conn.clone(), *end))
             } else {
-                // Atomically update before `connect_pair` can read `common.sndbuf`
+                // Atomically update before `connect_pair` can read `common.sndbuf_limit`
                 // under `state.lock()` during `Connecting -> Connected`.
-                st.common.sndbuf = size;
+                st.common.sndbuf = reported;
+                st.common.sndbuf_limit = limit;
                 return Ok(false);
             }
         };
         let (conn, end) = connected.expect("connected branch returned early");
         let mut pair = conn.pair.lock();
-        let wake = pair.set_sndbuf(end, size)?;
+        let wake = pair.set_sndbuf(end, limit)?;
         // Publish the option only after the transport accepted it. Lock 0
         // precedes the level-10c options lock; neither guard crosses notify.
-        state.lock().common.sndbuf = size;
+        let mut st = state.lock();
+        st.common.sndbuf = reported;
+        st.common.sndbuf_limit = limit;
         Ok(wake)
     }
 
@@ -3487,18 +3498,21 @@ impl SockOps for UnixSocket {
     fn set_opt(&self, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
         match (opt, *val) {
             (SockOpt::SndBuf | SockOpt::SndBufForce, OptVal::Int(v)) => {
-                let size = buffer_size(v, false).0;
+                let sz = super::sock::sock_buf_size(opt, v)?;
+                let reported = sz.reported as usize;
                 let wake = match &self.transport {
-                    UnixTransport::Stream(st) => self.set_pair_sndbuf(st, size)?,
-                    UnixTransport::Seqpacket(st) => self.set_pair_sndbuf(st, size)?,
+                    UnixTransport::Stream(st) => self.set_pair_sndbuf(st, reported, sz.limit)?,
+                    UnixTransport::Seqpacket(st) => self.set_pair_sndbuf(st, reported, sz.limit)?,
                     UnixTransport::Dgram { ep, state } => {
                         let wake = {
                             let mut b = ep.budget.lock();
                             let was_blocked = !b.can_admit();
-                            let wake_pollout = b.set_limit(size);
+                            let wake_pollout = b.set_limit(sz.limit);
                             wake_pollout || (was_blocked && b.can_admit())
                         };
-                        state.lock().common.sndbuf = size;
+                        let mut st = state.lock();
+                        st.common.sndbuf = reported;
+                        st.common.sndbuf_limit = sz.limit;
                         wake
                     }
                 };
@@ -3508,7 +3522,8 @@ impl SockOps for UnixSocket {
                 Ok(())
             }
             (SockOpt::RcvBuf | SockOpt::RcvBufForce, OptVal::Int(v)) => {
-                self.with_common_mut(|c, _| c.rcvbuf = buffer_size(v, true).0);
+                let sz = super::sock::sock_buf_size(opt, v)?;
+                self.with_common_mut(|c, _| c.rcvbuf = sz.reported as usize);
                 Ok(())
             }
             (SockOpt::RcvTimeo, OptVal::Timeout(t)) => {
@@ -3545,10 +3560,13 @@ impl SockOps for UnixSocket {
                 self.with_common_mut(|c, _| c.linger.apply(l));
                 Ok(())
             }
-            _ => match self.with_common_mut(|c, _| c.echoed.set(opt, val, None)) {
-                Some(res) => res.map_err(|e| e.to_errno()),
-                None => Err(errno::ENOPROTOOPT),
-            },
+            _ => {
+                super::sock::check_debug_cap(opt, val)?;
+                match self.with_common_mut(|c, _| c.echoed.set(opt, val, None)) {
+                    Some(res) => res.map_err(|e| e.to_errno()),
+                    None => Err(errno::ENOPROTOOPT),
+                }
+            }
         }
     }
 
@@ -4469,7 +4487,7 @@ mod ktests {
                 return Err("stream");
             };
             st.lock().phase = ConnPhase::Connected { conn: conn.clone(), end: End::A };
-            kassert_eq!(a.set_pair_sndbuf(st, 1), Err(errno::EINVAL));
+            kassert_eq!(a.set_pair_sndbuf(st, 1, 1), Err(errno::EINVAL));
             kassert_eq!(a.get_opt(SockOpt::SndBuf), Ok(OptVal::Int(DEFAULT_SNDBUF as i32)));
             kassert_eq!(conn.pair.lock().pair.sndbuf(End::A), DEFAULT_SNDBUF);
             a.release();

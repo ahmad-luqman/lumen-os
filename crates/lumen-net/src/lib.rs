@@ -60,10 +60,65 @@ impl Default for BufSizes {
     }
 }
 
-/// Reported SO_*BUF size and allocated payload size for an explicit option.
-pub fn buffer_size(value: i32, receive: bool) -> (usize, usize) {
-    let reported = (value as u32 as usize).min(212992).saturating_mul(2).max(if receive { 2304 } else { 4608 });
-    (reported, reported / 2)
+/// Linux default `rmem_max`/`wmem_max` (212992, through Linux 6.17).
+pub const MAX_SOCK_BUF: usize = 212_992;
+/// Minimum doubled receive buffer size (`SOCK_MIN_RCVBUF` on Linux x86-64).
+pub const SOCK_MIN_RCVBUF: usize = 2304;
+/// Minimum doubled send buffer size (`SOCK_MIN_SNDBUF` on Linux x86-64).
+pub const SOCK_MIN_SNDBUF: usize = 4608;
+
+/// Socket buffer direction for [`buffer_size`] and [`buffer_size_force`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufDir {
+    /// Receive buffer (`SO_RCVBUF` / `SO_RCVBUFFORCE`).
+    Rx,
+    /// Send buffer (`SO_SNDBUF` / `SO_SNDBUFFORCE`).
+    Tx,
+}
+
+impl BufDir {
+    const fn min_buf(self) -> usize {
+        match self {
+            Self::Rx => SOCK_MIN_RCVBUF,
+            Self::Tx => SOCK_MIN_SNDBUF,
+        }
+    }
+}
+
+/// Computed `SO_*BUF` / `SO_*BUFFORCE` values: the doubled size reported by
+/// `getsockopt` and the per-socket capped effective and payload allocation sizes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BufSize {
+    /// Doubled value reported by `getsockopt(SO_RCVBUF/SO_SNDBUF)`.
+    pub reported: i32,
+    /// Per-socket doubled effective byte limit, capped at `2 * MAX_SOCK_BUF`
+    /// (`425_984`, used by `AF_UNIX` send queues).
+    pub limit: usize,
+    /// Per-socket payload allocation size (`limit / 2`), capped at
+    /// [`MAX_SOCK_BUF`] (`212_992`, used by inet `BufSizes`).
+    pub alloc: usize,
+}
+
+/// Reported `SO_*BUF` size and per-socket effective/allocation limits for an
+/// explicit `SO_RCVBUF` or `SO_SNDBUF` option.
+pub fn buffer_size(value: i32, dir: BufDir) -> BufSize {
+    let reported = (value as u32 as usize).min(MAX_SOCK_BUF).saturating_mul(2).max(dir.min_buf());
+    BufSize { reported: reported as i32, limit: reported, alloc: reported / 2 }
+}
+
+/// Reported `SO_*BUFFORCE` size and per-socket effective/allocation limits
+/// (Linux v6.12 `net/core/sock.c` `sk_setsockopt` + `__sock_set_rcvbuf`/
+/// `__sock_set_sndbuf`): clamps `value` to `[0, i32::MAX / 2]`, doubles it,
+/// and applies the [`SOCK_MIN_RCVBUF`] / [`SOCK_MIN_SNDBUF`] floor.
+///
+/// Deviation: reports a forced size it does not allocate; `limit` (capped at
+/// `2 * MAX_SOCK_BUF`) and `alloc` (capped at [`MAX_SOCK_BUF`]) bound a single
+/// socket's allocation (`NET_MEM_CAP` bounds the system total).
+pub fn buffer_size_force(value: i32, dir: BufDir) -> BufSize {
+    let clamped = value.clamp(0, i32::MAX / 2) as usize;
+    let reported = (clamped * 2).max(dir.min_buf());
+    let limit = reported.min(MAX_SOCK_BUF * 2);
+    BufSize { reported: reported as i32, limit, alloc: limit / 2 }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

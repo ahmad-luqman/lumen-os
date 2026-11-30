@@ -874,6 +874,8 @@ fn option_table_decodes_m9_census_get_only_string_and_ip_byte_options() {
         (SOL_SOCKET, abi::SO_BROADCAST, SockOpt::Broadcast, &one),
         (SOL_SOCKET, abi::SO_RCVBUF, SockOpt::RcvBuf, &val),
         (SOL_SOCKET, abi::SO_KEEPALIVE, SockOpt::KeepAlive, &one),
+        (SOL_SOCKET, abi::SO_NO_CHECK, SockOpt::NoCheck, &one),
+        (SOL_SOCKET, abi::SO_PASSCRED, SockOpt::PassCred, &one),
         (IPPROTO_TCP, abi::TCP_NODELAY, SockOpt::TcpNoDelay, &one),
         (IPPROTO_TCP, abi::TCP_CORK, SockOpt::TcpCork, &one),
         (IPPROTO_TCP, abi::TCP_KEEPIDLE, SockOpt::TcpKeepIdle, &val),
@@ -950,6 +952,17 @@ fn option_table_decodes_m9_census_get_only_string_and_ip_byte_options() {
     assert_eq!(
         decode_opt(SOL_SOCKET, abi::SO_SNDTIMEO_NEW, &tv_bytes),
         Ok((SockOpt::SndTimeo, OptVal::Timeout(want_to)))
+    );
+    // Larger optlen (> 16 bytes) reads the first 16 bytes and ignores trailing data.
+    let mut oversized_tv = [0xabu8; 24];
+    oversized_tv[..TIMEVAL_LEN].copy_from_slice(&tv_bytes);
+    assert_eq!(
+        decode_opt(SOL_SOCKET, abi::SO_SNDTIMEO_OLD, &oversized_tv),
+        Ok((SockOpt::SndTimeo, OptVal::Timeout(want_to)))
+    );
+    assert_eq!(
+        decode_opt(SOL_SOCKET, abi::SO_RCVTIMEO_OLD, &oversized_tv),
+        Ok((SockOpt::RcvTimeo, OptVal::Timeout(want_to)))
     );
 
     // SO_LINGER.
@@ -1250,16 +1263,20 @@ fn linger_state_rcvlowat_and_echoed_sock_opts() {
     assert!(!e.debug());
     assert!(!e.dont_route());
     assert!(!e.oob_inline());
+    assert!(!e.no_check());
     assert_eq!(e.rcvlowat(), 1);
     assert_eq!(e.get(SockOpt::Debug), Some(OptVal::Int(0)));
     assert_eq!(e.get(SockOpt::DontRoute), Some(OptVal::Int(0)));
     assert_eq!(e.get(SockOpt::OobInline), Some(OptVal::Int(0)));
+    assert_eq!(e.get(SockOpt::NoCheck), Some(OptVal::Int(0)));
     assert_eq!(e.get(SockOpt::RcvLowat), Some(OptVal::Int(1)));
     assert_eq!(e.get(SockOpt::SndLowat), Some(OptVal::Int(1)));
     assert_eq!(e.get(SockOpt::ReuseAddr), None);
 
-    for opt in [SockOpt::Debug, SockOpt::DontRoute, SockOpt::OobInline] {
+    for opt in [SockOpt::Debug, SockOpt::DontRoute, SockOpt::OobInline, SockOpt::NoCheck] {
         assert_eq!(e.set(opt, &OptVal::Int(42), None), Some(Ok(())));
+        assert_eq!(e.get(opt), Some(OptVal::Int(1)));
+        assert_eq!(e.set(opt, &OptVal::Int(-7), None), Some(Ok(())));
         assert_eq!(e.get(opt), Some(OptVal::Int(1)));
         assert_eq!(e.set(opt, &OptVal::Int(0), None), Some(Ok(())));
         assert_eq!(e.get(opt), Some(OptVal::Int(0)));

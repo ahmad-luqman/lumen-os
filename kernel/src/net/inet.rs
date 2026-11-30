@@ -78,6 +78,8 @@ impl Proto {
 pub struct InetOpts {
     pub sizes: BufSizes,
     pub sndbuf: i32,
+    /// Reported `SO_RCVBUF`; after a forced `SO_RCVBUFFORCE` set, TCP's
+    /// `SO_RCVLOWAT` cap (`rcvbuf >> 1`) can exceed the real allocation in `sizes.rx`.
     pub rcvbuf: i32,
     /// Set once `SO_RCVBUF`/`SO_RCVBUFFORCE` is called (`SOCK_RCVBUF_LOCK`).
     pub rcvbuf_locked: bool,
@@ -88,8 +90,13 @@ pub struct InetOpts {
     /// Stored `SO_LINGER` state (preserves seconds when toggled off).
     pub linger: LingerState,
     /// Echoed-only `SOL_SOCKET` options (`SO_DEBUG`, `SO_DONTROUTE`,
-    /// `SO_OOBINLINE`, `SO_RCVLOWAT`).
+    /// `SO_OOBINLINE`, `SO_NO_CHECK`, `SO_RCVLOWAT`).
     pub echoed: EchoedSockOpts,
+    /// Per-socket `SO_PASSCRED` flag (not inherited across TCP `accept`,
+    /// matching Linux v6.12 `struct socket` `SOCK_PASSCRED`, `net/core/sock.c:1212`;
+    /// Linux 6.16 later restricts `SO_PASS*` to AF_UNIX/AF_NETLINK/AF_BLUETOOTH).
+    /// Stored and reported only on inet (no `SCM_CREDENTIALS` effect).
+    pub passcred: bool,
     /// Echoed-only: ARCHITECTURE §8 "Options (C5)" (`IP_RECVERR`: stored; no error queues).
     pub ip_recv_err: bool,
     /// Echoed-only: ARCHITECTURE §8 "Options (C5)" (`IPV6_RECVERR`: stored; no error queues).
@@ -143,6 +150,7 @@ impl InetSocket {
                 reuse_port: false,
                 linger: LingerState::default(),
                 echoed: EchoedSockOpts::default(),
+                passcred: false,
                 ip_recv_err: false,
                 ipv6_recv_err: false,
                 ip_ttl: 64,
@@ -207,12 +215,13 @@ impl InetSocket {
         self.family == Family::Inet || (self.family == Family::Inet6 && self.kind() != SockKind::Raw)
     }
     /// Apply a socket option shared across inet protocols (`SO_RCVTIMEO`,
-    /// `SO_SNDTIMEO`, `SO_LINGER`, `SO_KEEPALIVE`, `SO_REUSEADDR`,
-    /// `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF` and `*FORCE` with Linux
-    /// doubling, `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_RCVLOWAT`,
-    /// `IP_RECVERR`/`IPV6_RECVERR`, `IP_TTL`/`IPV6_UNICAST_HOPS`, `IP_TOS`,
-    /// `SO_BROADCAST`, `IPV6_V6ONLY`). Returns `None` for protocol-specific or
-    /// unsupported options. Shared with C3/C4/C6.
+    /// `SO_SNDTIMEO`, `SO_LINGER`, `SO_KEEPALIVE`, `SO_PASSCRED`,
+    /// `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF` and `*FORCE`
+    /// with Linux doubling, `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`,
+    /// `SO_NO_CHECK`, `SO_RCVLOWAT`, `IP_RECVERR`/`IPV6_RECVERR`,
+    /// `IP_TTL`/`IPV6_UNICAST_HOPS`, `IP_TOS`, `SO_BROADCAST`, `IPV6_V6ONLY`).
+    /// Returns `None` for protocol-specific or unsupported options. Shared
+    /// with C3/C4/C6.
     pub(super) fn set_common_opt(&self, opt: SockOpt, val: &OptVal) -> Option<Result<(), u32>> {
         if matches!(opt, SockOpt::RcvTimeo | SockOpt::SndTimeo) {
             let OptVal::Timeout(timeout) = val else {
@@ -242,6 +251,9 @@ impl InetSocket {
             return Some(res);
         }
         {
+            if let Err(e) = super::sock::check_debug_cap(opt, val) {
+                return Some(Err(e));
+            }
             // TCP sockets always supply their `tcp_set_rcvlowat` cap base so
             // `SO_RCVLOWAT` can never bypass TCP's cap.
             let mut opts = self.opts.lock();
@@ -258,6 +270,7 @@ impl InetSocket {
             SockOpt::Ipv6UnicastHops | SockOpt::Ipv6V6Only | SockOpt::Ipv6RecvErr => family == Family::Inet6,
             SockOpt::Broadcast
             | SockOpt::KeepAlive
+            | SockOpt::PassCred
             | SockOpt::ReuseAddr
             | SockOpt::ReusePort
             | SockOpt::SndBuf
@@ -304,21 +317,31 @@ impl InetSocket {
         if let Some(opt) = transport {
             return Some(self.with(|s, id| s.set_opt(id, opt, now())).map_err(net_errno));
         }
+        if matches!(opt, SockOpt::SndBuf | SockOpt::SndBufForce | SockOpt::RcvBuf | SockOpt::RcvBufForce) {
+            let sz = match super::sock::sock_buf_size(opt, value) {
+                Ok(sz) => sz,
+                Err(e) => return Some(Err(e)),
+            };
+            let mut opts = self.opts.lock();
+            match opt {
+                SockOpt::SndBuf | SockOpt::SndBufForce => {
+                    opts.sndbuf = sz.reported;
+                    opts.sizes.tx = sz.alloc;
+                }
+                SockOpt::RcvBuf | SockOpt::RcvBufForce => {
+                    opts.rcvbuf = sz.reported;
+                    opts.rcvbuf_locked = true;
+                    opts.sizes.rx = sz.alloc;
+                }
+                _ => unreachable!(),
+            }
+            return Some(Ok(()));
+        }
         let mut opts = self.opts.lock();
         match opt {
+            SockOpt::PassCred => opts.passcred = value != 0,
             SockOpt::ReuseAddr => opts.reuse_addr = value != 0,
             SockOpt::ReusePort => opts.reuse_port = value != 0,
-            SockOpt::SndBuf | SockOpt::SndBufForce => {
-                let (reported, alloc) = lumen_net::buffer_size(value, false);
-                opts.sndbuf = reported as i32;
-                opts.sizes.tx = alloc;
-            }
-            SockOpt::RcvBuf | SockOpt::RcvBufForce => {
-                let (reported, alloc) = lumen_net::buffer_size(value, true);
-                opts.rcvbuf = reported as i32;
-                opts.rcvbuf_locked = true;
-                opts.sizes.rx = alloc;
-            }
             SockOpt::IpRecvErr => opts.ip_recv_err = value != 0,
             SockOpt::Ipv6RecvErr => opts.ipv6_recv_err = value != 0,
             _ => return None,
@@ -327,13 +350,14 @@ impl InetSocket {
     }
     /// Read a socket option shared across inet protocols (`SO_ERROR`,
     /// `SO_TYPE`, `SO_DOMAIN`, `SO_PROTOCOL`, `SO_ACCEPTCONN`, `SO_LINGER`,
-    /// `SO_KEEPALIVE`, `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`,
-    /// `SO_RCVBUF`, `SO_RCVTIMEO`, `SO_SNDTIMEO`, `SO_DEBUG`, `SO_DONTROUTE`,
-    /// `SO_OOBINLINE`, `SO_RCVLOWAT`, `SO_SNDLOWAT`, `IP_RECVERR`/
-    /// `IPV6_RECVERR`, `IP_TTL`/`IPV6_UNICAST_HOPS`, `IP_TOS`, `SO_BROADCAST`,
-    /// `IPV6_V6ONLY`). TCP (C4) intercepts `SO_ACCEPTCONN` before calling this
-    /// when listening. Returns `None` for protocol-specific or unsupported
-    /// options. Shared with C3/C4/C6.
+    /// `SO_KEEPALIVE`, `SO_PASSCRED`, `SO_PEERCRED`, `SO_REUSEADDR`,
+    /// `SO_REUSEPORT`, `SO_SNDBUF`, `SO_RCVBUF`, `SO_RCVTIMEO`, `SO_SNDTIMEO`,
+    /// `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_NO_CHECK`,
+    /// `SO_RCVLOWAT`, `SO_SNDLOWAT`, `IP_RECVERR`/`IPV6_RECVERR`, `IP_TTL`/
+    /// `IPV6_UNICAST_HOPS`, `IP_TOS`, `SO_BROADCAST`, `IPV6_V6ONLY`). TCP (C4)
+    /// intercepts `SO_ACCEPTCONN` before calling this when listening. Returns
+    /// `None` for protocol-specific or unsupported options. Shared with
+    /// C3/C4/C6.
     pub(super) fn get_common_opt(&self, opt: SockOpt) -> Option<Result<OptVal, u32>> {
         if opt == SockOpt::Error {
             return Some(Ok(OptVal::Int(self.with(|s, id| s.take_error(id)).map_or(0, |e| net_errno(e) as i32))));
@@ -370,6 +394,8 @@ impl InetSocket {
             SockOpt::Protocol => OptVal::Int(self.proto.protocol(family)),
             SockOpt::AcceptConn => OptVal::Int(0),
             SockOpt::Linger => OptVal::Linger(opts.linger.to_linger()),
+            SockOpt::PassCred => OptVal::Int(i32::from(opts.passcred)),
+            SockOpt::PeerCred => OptVal::Ucred(super::sock::invalid_abi_cred()),
             SockOpt::ReuseAddr => OptVal::Int(i32::from(opts.reuse_addr)),
             SockOpt::ReusePort => OptVal::Int(i32::from(opts.reuse_port)),
             SockOpt::SndBuf => OptVal::Int(opts.sndbuf),
@@ -953,10 +979,8 @@ crate::ktest!(
                 kassert_eq!(sock.get_opt(SockOpt::RcvBufForce), Err(errno::ENOPROTOOPT));
             }
 
-            // SO_RCVLOWAT: UDP keeps i32::MAX for negative; TCP caps via
-            // tcp_set_rcvlowat using Lumen's default buffer (131_072 >> 1 = 65_536;
-            // deviation from Linux's 3 MiB default cap) and Lumen's SO_RCVBUFFORCE
-            // clamp (425_984 >> 1 = 212_992).
+            // SO_RCVLOWAT: UDP keeps i32::MAX; TCP caps via `tcp_set_rcvlowat`
+            // (`DEFAULT_TCP_RCVBUF >> 1` initially, then `sk_rcvbuf >> 1`).
             kassert_eq!(u4.set_opt(SockOpt::RcvLowat, &OptVal::Int(0)), Ok(()));
             kassert_eq!(u4.get_opt(SockOpt::RcvLowat), Ok(OptVal::Int(1)));
             kassert_eq!(u4.set_opt(SockOpt::RcvLowat, &OptVal::Int(-5)), Ok(()));
@@ -973,9 +997,18 @@ crate::ktest!(
             kassert_eq!(t4.set_opt(SockOpt::RcvBuf, &OptVal::Int(16_384)), Ok(()));
             kassert_eq!(t4.set_opt(SockOpt::RcvLowat, &OptVal::Int(-1)), Ok(()));
             kassert_eq!(t4.get_opt(SockOpt::RcvLowat), Ok(OptVal::Int(16_384)));
-            kassert_eq!(t4.set_opt(SockOpt::RcvBufForce, &OptVal::Int(1_000_000)), Ok(()));
+            kassert_eq!(t4.set_opt(SockOpt::RcvBuf, &OptVal::Int(1_000_000)), Ok(()));
             kassert_eq!(t4.set_opt(SockOpt::RcvLowat, &OptVal::Int(i32::MAX)), Ok(()));
             kassert_eq!(t4.get_opt(SockOpt::RcvLowat), Ok(OptVal::Int(212_992)));
+            kassert_eq!(t4.set_opt(SockOpt::RcvBufForce, &OptVal::Int(1_000_000)), Ok(()));
+            kassert_eq!(t4.set_opt(SockOpt::RcvLowat, &OptVal::Int(i32::MAX)), Ok(()));
+            kassert_eq!(t4.get_opt(SockOpt::RcvLowat), Ok(OptVal::Int(1_000_000)));
+            // Fresh TCP socket: SO_RCVBUFFORCE alone sets rcvbuf_locked so SO_RCVLOWAT uses it.
+            let t4_force = tcp(false)?;
+            kassert_eq!(t4_force.set_opt(SockOpt::RcvBufForce, &OptVal::Int(1_000_000)), Ok(()));
+            kassert_eq!(t4_force.set_opt(SockOpt::RcvLowat, &OptVal::Int(-1)), Ok(()));
+            kassert_eq!(t4_force.get_opt(SockOpt::RcvLowat), Ok(OptVal::Int(1_000_000)));
+            drop(t4_force);
 
             // TCP-level options and boundary validation (preventing u16/u32 wrap).
             kassert_eq!(t4.set_opt(SockOpt::TcpNoDelay, &OptVal::Int(2)), Ok(()));
@@ -1052,8 +1085,16 @@ crate::ktest!(
                 kassert_eq!(raw6.set_opt(v4_opt, &OptVal::Int(1)), Err(errno::ENOPROTOOPT));
                 kassert_eq!(raw6.get_opt(v4_opt), Err(errno::ENOPROTOOPT));
             }
-            kassert_eq!(t4.set_opt(SockOpt::PassCred, &OptVal::Int(1)), Err(errno::ENOPROTOOPT));
-            kassert_eq!(t4.get_opt(SockOpt::PeerCred), Err(errno::ENOPROTOOPT));
+            // Linux v6.12 sk_setsockopt/sk_getsockopt accepts SO_PASSCRED on inet
+            // and returns {pid 0, uid -1, gid -1} for SO_PEERCRED.
+            kassert_eq!(t4.get_opt(SockOpt::PassCred), Ok(OptVal::Int(0)));
+            kassert_eq!(t4.set_opt(SockOpt::PassCred, &OptVal::Int(1)), Ok(()));
+            kassert_eq!(t4.get_opt(SockOpt::PassCred), Ok(OptVal::Int(1)));
+            kassert_eq!(t4.set_opt(SockOpt::PassCred, &OptVal::Int(0)), Ok(()));
+            kassert_eq!(t4.get_opt(SockOpt::PassCred), Ok(OptVal::Int(0)));
+            let invalid_cred = lumen_sockabi::Ucred { pid: 0, uid: u32::MAX, gid: u32::MAX };
+            kassert_eq!(t4.get_opt(SockOpt::PeerCred), Ok(OptVal::Ucred(invalid_cred)));
+            kassert_eq!(u4.get_opt(SockOpt::PeerCred), Ok(OptVal::Ucred(invalid_cred)));
 
             // IPV6_V6ONLY refused after bind (-EINVAL).
             kassert_eq!(t6.bind(&loopback(true, 0)), Ok(()));
