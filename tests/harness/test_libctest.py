@@ -5,7 +5,6 @@ run on CI's Linux host."""
 
 from __future__ import annotations
 
-import math
 import os
 import platform
 import signal
@@ -916,7 +915,7 @@ def ipc_runtest(tmp_path_factory) -> Path:
     return runtest
 
 
-@pytest.mark.parametrize("first", ["status 1", "timed out", "internal"])
+@pytest.mark.parametrize("first", ["pass", "status 1", "timed out", "internal"])
 @pytest.mark.parametrize("second", ["pass", "status 1", "timed out", "internal"])
 def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
     tmp_path, monkeypatch, ipc_runtest, first, second
@@ -935,10 +934,13 @@ def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
     monkeypatch.setenv("IPC_FIRST", first)
     monkeypatch.setenv("IPC_SECOND", second)
     monkeypatch.setenv("IPC_LOG", str(log))
-    clock_calls = 0
-    sleeps: list[float] = []
 
-    def fake_clock() -> float:
+    def no_wait(*args: object) -> float:
+        pytest.fail(f"unexpected wait: {args!r}")
+
+    clock_calls = 0
+
+    def mid_second_clock() -> float:
         nonlocal clock_calls
         clock_calls += 1
         return 1000.5
@@ -947,11 +949,10 @@ def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
         tmp_path,
         tests,
         loader=tmp_path / "loader",
-        clock=fake_clock,
-        sleep=sleeps.append,
+        clock=mid_second_clock if first == "status 1" else no_wait,
+        sleep=no_wait,
     )
     assert clock_calls == (len(ipc) if first == "status 1" else 0)
-    assert sleeps == []
     results = libctest.parse(transcript).results
     calls = log.read_text().splitlines()
     for test in tests:
@@ -969,59 +970,59 @@ def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
         )
 
 
-@pytest.mark.parametrize("start", [1000.999, 1000.0, 1000.004, 1000.299, 1000.701])
-def test_wait_mid_second_advances_out_of_edge_window(start):
+@pytest.mark.parametrize(
+    "start, model, expected_sleeps",
+    [
+        # Already inside NATIVE_RETRY_WINDOW: no sleep (0.3/0.7 rather than
+        # 1000.3/1000.7, which round just outside [0.3, 0.7] in float64).
+        (0.3, "none", 0),
+        (1000.5, "none", 0),
+        (1000.65, "none", 0),
+        (0.7, "none", 0),
+        # Outside the window: one exact sleep lands well inside it.
+        (1000.999, "exact", 1),
+        (1000.0, "exact", 1),
+        (1000.004, "exact", 1),
+        (1000.299, "exact", 1),
+        (1000.701, "exact", 1),
+        # Host stall overshoots past high (0.7) on the first sleep: waits for
+        # the next second's window without failing.
+        (1000.999, "overshoot", 2),
+        # Short/early wakeup stays below low (0.3): loops into the window.
+        (1000.999, "short", 2),
+    ],
+)
+def test_wait_mid_second(start, model, expected_sleeps):
     low, high = libctest.NATIVE_RETRY_WINDOW
     now = start
     sleeps: list[float] = []
 
+    def no_sleep(dt: float) -> None:
+        pytest.fail(f"unexpected sleep({dt!r}) from {start!r}")
+
     def fake_sleep(dt: float) -> None:
         nonlocal now
         assert dt > 0
+        if len(sleeps) >= 10:
+            pytest.fail(f"wait_mid_second did not converge after {len(sleeps)} sleeps: {sleeps}")
         sleeps.append(dt)
-        now += dt
+        if model == "overshoot" and len(sleeps) == 1:
+            now += dt + 0.45
+        elif model == "short" and len(sleeps) == 1:
+            now += 0.15
+        else:
+            now += dt
 
-    libctest.wait_mid_second(clock=lambda: now, sleep=fake_sleep)
-    assert len(sleeps) == 1
-    assert low <= now - math.floor(now) <= high
-
-
-def test_wait_mid_second_handles_in_window_overshoot_and_short_sleep():
-    low, high = libctest.NATIVE_RETRY_WINDOW
-
-    # Already mid-second: no sleep.
-    sleeps: list[float] = []
-    libctest.wait_mid_second(clock=lambda: 1000.5, sleep=sleeps.append)
-    assert sleeps == []
-
-    # Slow host overshoots past 0.7 s on the first sleep: waits for the next
-    # second's window without failing.
-    now = 1000.999
-    sleeps = []
-
-    def overshooting_sleep(dt: float) -> None:
-        nonlocal now
-        assert dt > 0
-        sleeps.append(dt)
-        now += dt + (0.45 if len(sleeps) == 1 else 0.0)
-
-    libctest.wait_mid_second(clock=lambda: now, sleep=overshooting_sleep)
-    assert len(sleeps) == 2
-    assert low <= now - math.floor(now) <= high
-
-    # Short/early wakeup still below 0.3 s: loops until inside the window.
-    now = 1000.999
-    sleeps = []
-
-    def short_sleep(dt: float) -> None:
-        nonlocal now
-        assert dt > 0
-        sleeps.append(dt)
-        now += 0.15 if len(sleeps) == 1 else dt
-
-    libctest.wait_mid_second(clock=lambda: now, sleep=short_sleep)
-    assert len(sleeps) == 2
-    assert low <= now - math.floor(now) <= high
+    libctest.wait_mid_second(
+        clock=lambda: now,
+        sleep=no_sleep if model == "none" else fake_sleep,
+    )
+    assert len(sleeps) == expected_sleeps
+    frac = now % 1.0
+    if expected_sleeps == 0:
+        assert low <= frac <= high
+    else:
+        assert low + 0.05 <= frac <= high - 0.05
 
 
 @pytest.mark.parametrize("start", [1000.999, 1000.0, 1000.004, 1000.701])
@@ -1048,6 +1049,8 @@ def test_native_ipc_failure_retry_waits_until_mid_second(tmp_path, monkeypatch, 
     def fake_sleep(dt: float) -> None:
         nonlocal now
         assert dt > 0
+        if len(sleeps) >= 10:
+            pytest.fail(f"wait_mid_second did not converge after {len(sleeps)} sleeps: {sleeps}")
         sleeps.append(dt)
         now += dt
 
@@ -1061,128 +1064,15 @@ def test_native_ipc_failure_retry_waits_until_mid_second(tmp_path, monkeypatch, 
     )
     assert len(attempt_starts) == 2
     # No wait before the first attempt; at least one sleep before the retry,
-    # and the retry starts inside the mid-second window.
+    # and the retry starts well inside the mid-second window.
     assert attempt_starts[0] == (0, start)
     assert len(sleeps) >= 1
     assert attempt_starts[1][0] == len(sleeps)
     retry_time = attempt_starts[1][1]
     assert retry_time > start
-    assert low <= retry_time - math.floor(retry_time) <= high
+    assert low + 0.05 <= retry_time % 1.0 <= high - 0.05
     assert libctest.parse(transcript).results[test].outcome is Outcome.PASS
     assert any(line.startswith("RETRY ") for line in transcript.splitlines())
-
-
-def test_native_ipc_does_not_wait_when_first_attempt_passes(tmp_path, monkeypatch, ipc_runtest):
-    runtest = tmp_path / libctest.RUNTEST
-    runtest.parent.mkdir(parents=True)
-    log = tmp_path / "calls"
-    runtest.symlink_to(ipc_runtest)
-    monkeypatch.setenv("IPC_FIRST", "pass")
-    monkeypatch.setenv("IPC_SECOND", "status 1")
-    monkeypatch.setenv("IPC_LOG", str(log))
-
-    clock_calls: list[float] = []
-    sleeps: list[float] = []
-
-    def fake_clock() -> float:
-        clock_calls.append(1000.999)
-        return 1000.999
-
-    tests = sorted(libctest.NATIVE_RETRY_FAILURES)
-    transcript = libctest.run_native(
-        tmp_path,
-        tests,
-        loader=tmp_path / "loader",
-        clock=fake_clock,
-        sleep=sleeps.append,
-    )
-    assert clock_calls == []
-    assert sleeps == []
-    assert log.read_text().splitlines() == tests
-    results = libctest.parse(transcript).results
-    assert all(results[t].outcome is Outcome.PASS for t in tests)
-
-
-@pytest.mark.parametrize("first", ["pass", "status 1", "timed out", "internal"])
-def test_native_retry_does_not_wait_for_tests_outside_native_retry_failures(
-    tmp_path, monkeypatch, ipc_runtest, first
-):
-    runtest = tmp_path / libctest.RUNTEST
-    runtest.parent.mkdir(parents=True)
-    log = tmp_path / "calls"
-    runtest.symlink_to(ipc_runtest)
-    monkeypatch.setenv("IPC_FIRST", first)
-    monkeypatch.setenv("IPC_SECOND", "pass")
-    monkeypatch.setenv("IPC_LOG", str(log))
-
-    clock_calls: list[float] = []
-    sleeps: list[float] = []
-
-    def fake_clock() -> float:
-        clock_calls.append(1000.999)
-        return 1000.999
-
-    tests = [
-        "src/functional/argv-static.exe",
-        "src/regression/ipc_shm.exe",
-        "src/functional/ipc_shm_extra.exe",
-    ]
-    assert not (set(tests) & libctest.NATIVE_RETRY_FAILURES)
-    transcript = libctest.run_native(
-        tmp_path,
-        tests,
-        loader=tmp_path / "loader",
-        clock=fake_clock,
-        sleep=sleeps.append,
-    )
-    assert clock_calls == []
-    assert sleeps == []
-    calls = log.read_text().splitlines()
-    for test in tests:
-        assert calls.count(test) == (2 if first == "timed out" else 1)
-    results = libctest.parse(transcript).results
-    expected = {
-        "pass": Outcome.PASS,
-        "status 1": Outcome.FAIL,
-        "timed out": Outcome.PASS,
-        "internal": Outcome.ERROR,
-    }[first]
-    assert all(results[t].outcome is expected for t in tests)
-
-
-@pytest.mark.parametrize("first", ["timed out", "internal"])
-def test_native_ipc_timeout_and_error_do_not_wait_for_mid_second(
-    tmp_path, monkeypatch, ipc_runtest, first
-):
-    test = "src/functional/ipc_shm-static.exe"
-    runtest = tmp_path / libctest.RUNTEST
-    runtest.parent.mkdir(parents=True)
-    log = tmp_path / "calls"
-    runtest.symlink_to(ipc_runtest)
-    monkeypatch.setenv("IPC_FIRST", first)
-    monkeypatch.setenv("IPC_SECOND", "pass")
-    monkeypatch.setenv("IPC_LOG", str(log))
-
-    clock_calls: list[float] = []
-    sleeps: list[float] = []
-
-    def fake_clock() -> float:
-        clock_calls.append(1000.999)
-        return 1000.999
-
-    transcript = libctest.run_native(
-        tmp_path,
-        [test],
-        loader=tmp_path / "loader",
-        clock=fake_clock,
-        sleep=sleeps.append,
-    )
-    assert clock_calls == []
-    assert sleeps == []
-    calls = log.read_text().splitlines()
-    assert calls.count(test) == (2 if first == "timed out" else 1)
-    expected = Outcome.PASS if first == "timed out" else Outcome.ERROR
-    assert libctest.parse(transcript).results[test].outcome is expected
 
 
 # The build itself, where `make libc-test` made it (CI's job builds it before

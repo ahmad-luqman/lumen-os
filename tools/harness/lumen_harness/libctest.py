@@ -64,7 +64,7 @@ EXIT authoritative; a truncated retry remains not run.
 from __future__ import annotations
 
 import enum
-import math
+import functools
 import os
 import re
 import signal
@@ -89,21 +89,27 @@ MUSL_LOADER = "/lib/ld-musl-x86_64.so.1"
 # precise) with kernel IPC timestamps (Linux: ktime_get_real_seconds(), coarse
 # and updated only at ticks). Within about one tick after a whole-second
 # boundary, the kernel stamp can be one second behind time(0), and an immediate
-# retry lands in the same window. Retry only these exact binaries on a failure
-# (all tests retry timeouts), after waiting until wall time is mid-second
-# (`NATIVE_RETRY_WINDOW`), so the few-millisecond test cannot straddle a second
-# boundary plus a coarse tick. This wait is about the coarse-clock edge, not a
-# timing tolerance: it adds no ceiling and a slow host cannot make it fail. The
-# retry must pass the reference comparison; this does not excuse persistent
-# failures or runner errors, and does not apply to Lumen's deliberately
-# unsupported SysV IPC calls.
+# retry can land in the same window. Retry only these exact binaries on a
+# failure, after waiting until wall time is inside `NATIVE_RETRY_WINDOW` past a
+# whole second (all tests retry timeouts, without waiting). This wait is about
+# the coarse-clock edge, not a timing tolerance: it has no ceiling, so slowness
+# can't fail the wait; a host stall of more than about 0.3 s between the wait
+# and the test's `time(0)` could still hit an edge, which is why the retry's
+# own result stays authoritative. This does not excuse persistent failures or
+# runner errors, and does not apply to Lumen's deliberately unsupported SysV
+# IPC calls.
 NATIVE_RETRY_FAILURES = frozenset(
     f"src/functional/ipc_{kind}{suffix}.exe"
     for kind in ("shm", "msg", "sem")
     for suffix in ("", "-static")
 )
 NATIVE_RETRY_WINDOW = (0.3, 0.7)
-_NATIVE_RETRY_TARGET = 0.4
+# Aim one quarter into the window: 0.1 s past `low` avoids waking below it
+# from rounding, while leaving 0.3 s below `high` for scheduler overshoot.
+_NATIVE_RETRY_TARGET = (
+    NATIVE_RETRY_WINDOW[0] + (NATIVE_RETRY_WINDOW[1] - NATIVE_RETRY_WINDOW[0]) / 4
+)
+assert 0.0 < NATIVE_RETRY_WINDOW[0] < _NATIVE_RETRY_TARGET < NATIVE_RETRY_WINDOW[1] < 1.0
 
 _TEST = re.compile(r"^src/(?:functional|regression)/[A-Za-z0-9_.+-]+\.exe$")
 _EXIT = re.compile(r"^EXIT (\S+) (\d+)$")
@@ -377,21 +383,14 @@ def wait_mid_second(
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
     """Wait until the host's wall clock is inside `NATIVE_RETRY_WINDOW` past a
-    whole second (`0.3`–`0.7` s).
-
-    Exists solely to step away from Linux's coarse-vs-precise `CLOCK_REALTIME`
-    second boundary before retrying a native SysV IPC failure (#527). Not a
-    timing tolerance: there is no ceiling on waiting, so a slow host that
-    overshoots the window simply waits for the next second's window and can
-    never fail from slowness."""
+    whole second (see `NATIVE_RETRY_FAILURES` for the coarse-clock edge and
+    why this wait has no ceiling, #527)."""
     low, high = NATIVE_RETRY_WINDOW
     while True:
-        now = clock()
-        frac = now - math.floor(now)
+        frac = clock() % 1.0
         if low <= frac <= high:
             return
-        delay = _NATIVE_RETRY_TARGET - frac if frac < low else (1.0 - frac) + _NATIVE_RETRY_TARGET
-        sleep(delay)
+        sleep((_NATIVE_RETRY_TARGET - frac) % 1.0)
 
 
 def run_with_retry(
@@ -415,10 +414,8 @@ def run_with_retry(
     if run.results.keys() != {test} or run.trailing:
         return first
     outcome = run.results[test].outcome
-    if outcome is Outcome.TIMEOUT:
-        return "".join(f"RETRY {line}\n" for line in first.splitlines()) + execute()
-    if retry_failure and outcome is Outcome.FAIL:
-        if before_failure_retry is not None:
+    if outcome is Outcome.TIMEOUT or (retry_failure and outcome is Outcome.FAIL):
+        if outcome is Outcome.FAIL and before_failure_retry is not None:
             before_failure_retry()
         return "".join(f"RETRY {line}\n" for line in first.splitlines()) + execute()
     return first
@@ -444,11 +441,12 @@ def run_native(
     run through `loader`, a musl dynamic loader (Alpine's), as runtest's
     wrapper: this host needn't have musl installed.
 
-    Timeouts get one retry through `run_with_retry`; failures do too only
-    for `NATIVE_RETRY_FAILURES` (#422), waiting via `wait_mid_second`
-    (`clock`/`sleep`) so the retry starts away from a whole-second boundary
-    (#527). The second outcome is authoritative, so persistent native IPC
-    failures still fail the reference comparison.
+    Timeouts get one retry through `run_with_retry` without waiting; failures
+    do too only for `NATIVE_RETRY_FAILURES` (#422), first calling
+    `wait_mid_second` (`clock`/`sleep`) to step away from a whole-second
+    boundary (see `NATIVE_RETRY_FAILURES`, #527). The second outcome is
+    authoritative, so persistent native IPC failures still fail the reference
+    comparison.
 
     The tests run in a fresh directory whose `src` links to `root`'s, so
     their paths (and libc-test's FAIL lines) read `src/...` and whatever they
@@ -491,17 +489,14 @@ def run_native(
             lines.append(f"EXIT {test} {code}")
             return "\n".join(lines) + "\n"
 
-        def before_ipc_retry() -> None:
-            wait_mid_second(clock=clock, sleep=sleep)
-
+        before_ipc_retry = functools.partial(wait_mid_second, clock=clock, sleep=sleep)
         for test in tests:
-            ipc_retry = test in NATIVE_RETRY_FAILURES
             out.append(
                 run_with_retry(
                     test,
                     lambda test=test: execute(test),
-                    retry_failure=ipc_retry,
-                    before_failure_retry=before_ipc_retry if ipc_retry else None,
+                    retry_failure=test in NATIVE_RETRY_FAILURES,
+                    before_failure_retry=before_ipc_retry,
                 )
             )
     return "".join(out)

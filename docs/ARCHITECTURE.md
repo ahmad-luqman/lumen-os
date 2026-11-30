@@ -13816,9 +13816,10 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   SysV IPC clock-edge failures, `run_native` additionally retries a failure
   once only for `src/functional/ipc_shm{,-static}.exe`,
   `src/functional/ipc_msg{,-static}.exe` and
-  `src/functional/ipc_sem{,-static}.exe` (six exact paths). A persistent
-  failure or error still fails the native reference comparison; this rule
-  does not apply to the guest. The timeout/flaky self-tests are
+  `src/functional/ipc_sem{,-static}.exe` (six exact paths). Before that
+  failure retry, it waits until wall time is inside `NATIVE_RETRY_WINDOW`
+  past a whole second (#527). A persistent failure or error still fails
+  the native reference comparison; this rule does not apply to the guest. The timeout/flaky self-tests are
   `harness:test_libctest::test_a_timed_out_test_is_run_once_more` and
   `harness:test_libctest::test_a_flaky_entry_covers_a_fail_or_timeout_never_an_error`.
 - **Which gates need the heavy tier: none in M8.** Every M8 gate runs in
