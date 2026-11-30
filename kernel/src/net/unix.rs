@@ -44,8 +44,8 @@ use crate::linux::{errno, process};
 use crate::net::sock::{
     InFlightFile, RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, SockPair, UserIovec, block_on,
 };
-use crate::net::unix_gc;
-use crate::sync::{SleepMutex, SpinLock};
+use crate::net::unix_gc::{self, GcQueue};
+use crate::sync::SpinLock;
 use crate::vfs::{KernelLocks, KernelPollHead, tables};
 
 /// Monotonic socket identity for `DgramPeer::may_accept_from` and mutual-peer checks.
@@ -565,7 +565,7 @@ impl AsMut<StreamPair<InFlightFile>> for StreamPairCharged {
 
 struct UnixConn<P> {
     /// Lock 0: queue mutation and receive copy/commit only.
-    pair: SleepMutex<P>,
+    pair: GcQueue<P>,
     polls: [KernelPollHead; 2],
     peer_creds: [UnixUcred; 2],
     /// Live bound address of each endpoint (level-10c leaf, updated on late `bind`
@@ -668,7 +668,7 @@ impl<C> ListenerCharged<C> {
 
 struct UnixListener<C> {
     /// Lock 0 `SleepMutex`.
-    inner: SleepMutex<ListenerCharged<C>>,
+    inner: GcQueue<ListenerCharged<C>>,
     /// Listener's credentials recorded at `listen(2)` time (for clients' `SO_PEERCRED`).
     cred: UnixUcred,
     /// Listener's bound address (copied onto accepted sockets for `getsockname` and clients' `getpeername`).
@@ -706,7 +706,7 @@ impl<C> UnixListener<C> {
 
     fn try_new(backlog: i32, cred: UnixUcred, local_name: UnixName) -> Result<Self, u32> {
         Ok(Self {
-            inner: SleepMutex::new(ListenerCharged::try_new(backlog)?),
+            inner: GcQueue::new(ListenerCharged::try_new(backlog)?),
             cred,
             local_name,
             connect_waiter: HeadPollable(KernelPollHead::new()),
@@ -816,7 +816,7 @@ impl AsMut<DgramQueue<InFlightFile, (), DgramSender>> for DgramQueueCharged {
 
 struct UnixDgramEndpoint {
     /// Lock 0 `SleepMutex`.
-    queue: SleepMutex<DgramQueueCharged>,
+    queue: GcQueue<DgramQueueCharged>,
     /// Sender's `sk_sndbuf` budget (level-10c leaf).
     budget: Arc<SpinLock<SendBudget>>,
     /// Live bound address of this datagram endpoint (level-10c leaf, updated on
@@ -830,7 +830,7 @@ struct UnixDgramEndpoint {
 impl UnixDgramEndpoint {
     fn try_new(sndbuf: usize) -> Result<Self, u32> {
         Ok(Self {
-            queue: SleepMutex::new(DgramQueueCharged::try_new()?),
+            queue: GcQueue::new(DgramQueueCharged::try_new()?),
             budget: Arc::new(SpinLock::new(SendBudget::new(sndbuf))),
             bound_name: Arc::new(SpinLock::new(UnixName::Unnamed)),
             write_waiter: HeadPollable(KernelPollHead::new()),
@@ -1344,7 +1344,7 @@ enum StreamStep<R = ()> {
 }
 
 fn recv_stream_zero_once<F, R: Default, G>(
-    pair: &SleepMutex<impl AsMut<StreamPair<F>>>,
+    pair: &GcQueue<impl AsMut<StreamPair<F>>>,
     end: End,
     peek: bool,
     check_creds: bool,
@@ -1384,7 +1384,7 @@ fn copy_ring_slices(iov: &UserIovec<'_>, offset: usize, s1: &[u8], s2: &[u8]) ->
 
 #[allow(clippy::too_many_arguments)]
 fn recv_stream_once<F, R: Default, G>(
-    pair: &SleepMutex<impl AsMut<StreamPair<F>>>,
+    pair: &GcQueue<impl AsMut<StreamPair<F>>>,
     end: End,
     max_len: usize,
     peek: bool,
@@ -1487,7 +1487,7 @@ fn discard_faulted_msg<F, A, S, R: Default, G>(
 
 #[allow(clippy::too_many_arguments)]
 fn recv_seqpacket_once<F, S, R: Default, G>(
-    pair: &SleepMutex<impl AsMut<SeqpacketPair<F, S>>>,
+    pair: &GcQueue<impl AsMut<SeqpacketPair<F, S>>>,
     end: End,
     max_len: usize,
     peek: bool,
@@ -1575,7 +1575,7 @@ struct DgramDequeue<S, R> {
 
 #[allow(clippy::too_many_arguments)]
 fn recv_dgram_once<F, A, S, R: Default, G>(
-    queue: &SleepMutex<impl AsMut<DgramQueue<F, A, S>>>,
+    queue: &GcQueue<impl AsMut<DgramQueue<F, A, S>>>,
     max_len: usize,
     peek: bool,
     nonblock: bool,
@@ -1682,14 +1682,14 @@ impl UnixSocket {
     ) {
         loop {
             conns.clear();
-            let need = l.inner.lock().listener.pending_len();
+            let need = l.inner.gc_lock().listener.pending_len();
             if need == 0 {
                 return;
             }
             if conns.capacity() < need {
                 conns.reserve(need);
             }
-            let g = l.inner.lock();
+            let g = l.inner.gc_lock();
             if g.listener.pending_len() <= conns.capacity() {
                 conns.extend(g.listener.pending().cloned());
                 return;
@@ -1720,11 +1720,11 @@ impl UnixSocket {
 
     fn gc_walk_pair<P: ConnPair>(state: &SpinLock<ConnState<P>>, f: &mut dyn FnMut(&InFlightFile)) {
         match Self::phase_of(state) {
-            ConnPhase::Connected { conn, end } => conn.pair.lock().for_each_queued_fd(end, f),
+            ConnPhase::Connected { conn, end } => conn.pair.gc_lock().for_each_queued_fd(end, f),
             ConnPhase::Listening(l) => {
                 let conns = Self::snapshot_listener_conns(&l);
                 for conn in &conns {
-                    conn.pair.lock().for_each_queued_fd(End::B, f);
+                    conn.pair.gc_lock().for_each_queued_fd(End::B, f);
                 }
             }
             _ => {}
@@ -1732,7 +1732,7 @@ impl UnixSocket {
     }
 
     fn purge_conn_end<P: ConnPair>(conn: &UnixConn<P>, end: End, batch: &mut PurgeBatch) {
-        let (undel, wake_peer, old_reg) = conn.pair.lock().purge_recv(end);
+        let (undel, wake_peer, old_reg) = conn.pair.gc_lock().purge_recv(end);
         drop(old_reg);
         if wake_peer {
             // Linux v6.12 net/unix/af_unix.c:1872-1885 (`unix_destruct_scm` ->
@@ -1763,7 +1763,7 @@ impl UnixSocket {
         match &self.transport {
             UnixTransport::Stream(st) => Self::gc_walk_pair(st, &mut f),
             UnixTransport::Seqpacket(st) => Self::gc_walk_pair(st, &mut f),
-            UnixTransport::Dgram { ep, .. } => ep.queue.lock().queue.for_each_queued_fd(f),
+            UnixTransport::Dgram { ep, .. } => ep.queue.gc_lock().queue.for_each_queued_fd(f),
         }
     }
 
@@ -1777,7 +1777,7 @@ impl UnixSocket {
             UnixTransport::Seqpacket(st) => Self::gc_purge_pair(st, batch),
             UnixTransport::Dgram { ep, .. } => {
                 let (mut purged, old_reg) = {
-                    let mut g = ep.queue.lock();
+                    let mut g = ep.queue.gc_lock();
                     let old_reg = g.unregister_inflight();
                     (g.queue.purge(), old_reg)
                 };
@@ -2162,7 +2162,7 @@ impl UnixSocket {
                         // listener's `SO_SNDBUF` is not inherited).
                         let charged = P::try_new(cur_client_sndbuf, DEFAULT_SNDBUF)?;
                         Arc::new(UnixConn {
-                            pair: SleepMutex::new(charged),
+                            pair: GcQueue::new(charged),
                             polls: [self.poll.clone(), KernelPollHead::new()],
                             peer_creds: [listener.cred, current_ucred()],
                             names: [SpinLock::new(UnixName::Unnamed), SpinLock::new(listener.local_name)],
@@ -2458,7 +2458,7 @@ impl UnixSocket {
         let cred = current_ucred();
         let polls = [KernelPollHead::new(), KernelPollHead::new()];
         let conn = Arc::new(UnixConn {
-            pair: SleepMutex::new(P::try_new(DEFAULT_SNDBUF, DEFAULT_SNDBUF)?),
+            pair: GcQueue::new(P::try_new(DEFAULT_SNDBUF, DEFAULT_SNDBUF)?),
             polls: polls.clone(),
             peer_creds: [cred, cred],
             names: [SpinLock::new(UnixName::Unnamed), SpinLock::new(UnixName::Unnamed)],
@@ -4478,7 +4478,7 @@ mod ktests {
             // Exercise the real option update helper with a rejected transport limit.
             let a = UnixSocket::new_unbound(SockKind::Stream).map_err(|_| "socket")?;
             let conn = Arc::new(UnixConn {
-                pair: SleepMutex::new(StreamPairCharged::try_new(DEFAULT_SNDBUF, DEFAULT_SNDBUF).map_err(|_| "pair")?),
+                pair: GcQueue::new(StreamPairCharged::try_new(DEFAULT_SNDBUF, DEFAULT_SNDBUF).map_err(|_| "pair")?),
                 polls: [a.poll.clone(), KernelPollHead::new()],
                 peer_creds: [current_ucred(); 2],
                 names: [SpinLock::new(UnixName::Unnamed), SpinLock::new(UnixName::Unnamed)],
@@ -4508,7 +4508,7 @@ mod ktests {
         trait TryLockable: Send + Sync {
             fn is_unlocked(&self) -> bool;
         }
-        impl<T: Send> TryLockable for SleepMutex<T> {
+        impl<T: Send> TryLockable for GcQueue<T> {
             fn is_unlocked(&self) -> bool {
                 self.try_lock().is_some()
             }
@@ -4534,7 +4534,7 @@ mod ktests {
         let cred = UnixUcred::new(1, 0, 0);
 
         // Positive control: dropping a probe while its lock is held is caught.
-        let ctrl_lock = Arc::new(SleepMutex::new(0usize));
+        let ctrl_lock = Arc::new(GcQueue::new(0usize));
         let ctrl_try: Arc<dyn TryLockable> = ctrl_lock.clone();
         let ctrl_total = Arc::new(AtomicUsize::new(0));
         let ctrl_unlocked = Arc::new(AtomicUsize::new(0));
@@ -4550,8 +4550,8 @@ mod ktests {
         kassert_eq!(ctrl_unlocked.load(Ordering::SeqCst), 0);
 
         // 1. Datagram receive (`recv_dgram_once`), both normal and non-peek copy fault.
-        let dgram_q: Arc<SleepMutex<Direct<DgramQueue<DropProbe, UnixName, ()>>>> =
-            Arc::new(SleepMutex::new(Direct(DgramQueue::try_new(DEFAULT_MAX_DGRAM_QLEN).map_err(|_| "dgram")?)));
+        let dgram_q: Arc<GcQueue<Direct<DgramQueue<DropProbe, UnixName, ()>>>> =
+            Arc::new(GcQueue::new(Direct(DgramQueue::try_new(DEFAULT_MAX_DGRAM_QLEN).map_err(|_| "dgram")?)));
         let dgram_try: Arc<dyn TryLockable> = dgram_q.clone();
         let total = Arc::new(AtomicUsize::new(0));
         let unlocked = Arc::new(AtomicUsize::new(0));
@@ -4602,8 +4602,8 @@ mod ktests {
         kassert_eq!(unlocked.load(Ordering::SeqCst), 2);
 
         // 2. Seqpacket receive (`recv_seqpacket_once`), both normal and non-peek copy fault.
-        let seq_p: Arc<SleepMutex<Direct<SeqpacketPair<DropProbe, ()>>>> =
-            Arc::new(SleepMutex::new(Direct(SeqpacketPair::try_new(DEFAULT_SNDBUF).map_err(|_| "seq")?)));
+        let seq_p: Arc<GcQueue<Direct<SeqpacketPair<DropProbe, ()>>>> =
+            Arc::new(GcQueue::new(Direct(SeqpacketPair::try_new(DEFAULT_SNDBUF).map_err(|_| "seq")?)));
         let seq_try: Arc<dyn TryLockable> = seq_p.clone();
         let total = Arc::new(AtomicUsize::new(0));
         let unlocked = Arc::new(AtomicUsize::new(0));
@@ -4650,8 +4650,8 @@ mod ktests {
         kassert_eq!(unlocked.load(Ordering::SeqCst), 2);
 
         // 3. Stream consuming receive (`recv_stream_once`) and zero-length receive (`recv_stream_zero_once`).
-        let stream_p: Arc<SleepMutex<Direct<StreamPair<DropProbe>>>> =
-            Arc::new(SleepMutex::new(Direct(StreamPair::try_new(DEFAULT_SNDBUF).map_err(|_| "stream")?)));
+        let stream_p: Arc<GcQueue<Direct<StreamPair<DropProbe>>>> =
+            Arc::new(GcQueue::new(Direct(StreamPair::try_new(DEFAULT_SNDBUF).map_err(|_| "stream")?)));
         let stream_try: Arc<dyn TryLockable> = stream_p.clone();
         let total = Arc::new(AtomicUsize::new(0));
         let unlocked = Arc::new(AtomicUsize::new(0));

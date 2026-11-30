@@ -857,11 +857,19 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   outside locks; level-00c `UNIX_GC` mark-and-sweep cycle collector with
   `KernelFile::end_refs() == inflight_count` candidates, one Lock 0 at a time,
   `gc_seq` recheck against CVE-2021-0920, bounded per-caller `MAX_GC_RESTARTS`
-  retry budget covering both inner `gc_seq` restarts and outer reruns with
-  warning and sticky `GC_PENDING` preserving concurrent `GC_RERUN`; ktests
+  retry budget covering both inner `gc_seq` restarts and outer reruns;
+  #514's writer-preferring `UNIX_GC_GATE` / `GcQueue` admits ordinary queue
+  operations shared before Lock 0, closes admission and drains readers for
+  one exclusive final walk on retry exhaustion, and releases before rights
+  disposal; outer reruns retain warning and sticky `GC_PENDING` preserving
+  concurrent `GC_RERUN`; `sustained_scm_rights_cannot_starve_collection`
+  forces sender-thread traffic each optimistic walk and checks final-walk
+  exclusion, pipe EOF and baseline in-flight counts;
+  `gc_gate_drains_readers_and_blocks_new_admission` checks reader draining,
+  writer preference and release/wake behavior; ktests
   cover unreachable cycles with positive control, per-fd counting and exact
   heap return, `RLIMIT_NOFILE=8` ninth/tenth `-ETOOMANYREFS` and GC-rescue +
-  capped sendmsg path, 1000-socket chain non-recursive release drained before
+  exclusive-fallback sendmsg path, 1000-socket chain non-recursive release drained before
   `close` returns on a 64 KiB stack, epoll interest survival + `MSG_PEEK`
   cloning + `gc_seq` movement + rights-boundary stream reads, `SO_PASSCRED`
   splitting/autobind and listener inheritance across `accept`, listener

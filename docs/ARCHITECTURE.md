@@ -5972,9 +5972,9 @@ The rules every implementor keeps:
   any socket lock (Lumen's order: `-ETOOMANYREFS` is checked before peer and
   socket-state checks, whereas Linux v6.12 checks `too_many_unix_fds` later in
   `unix_scm_to_skb` / `unix_attach_fds` after resolving the peer; additionally,
-  `collect_sync` stops after one capped pass of `MAX_GC_RESTARTS` restarts, so
-  under sustained concurrent `AF_UNIX` `SCM_RIGHTS` traffic `-ETOOMANYREFS` can
-  be returned before a full collection completes). On receive, an `-EMFILE`
+  `collect_sync` completes a walk even under sustained concurrent `AF_UNIX`
+  `SCM_RIGHTS` traffic, excluding queue operations for a final walk when
+  `MAX_GC_RESTARTS` is exhausted; section 9's gate, #514). On receive, an `-EMFILE`
   installs the descriptors that fit, sets `MSG_CTRUNC` and drops the rest, as
   Linux's `scm_detach_fds`.
 - **`SCM_CREDENTIALS`:** any values pass, as Linux's `scm_check_creds`
@@ -10247,7 +10247,7 @@ locks, and M9's socket and epoll locks, obeys a strict acyclic total
 order: a lock may be taken while holding only locks above it.
 
 ```text
-00. Whole-object locks above Lock 0 (SleepMutex; M9, designed in #450),
+00. Whole-object locks above Lock 0 (sleeping locks; M9, designed in #450),
     user copies allowed under them:
     a. EPOLL_LOOPS (the global LoopCheck of epoll-in-epoll interests),
        taken before any epoll mutex by every path that adds or removes an
@@ -10257,6 +10257,16 @@ order: a lock may be taken while holding only locks above it.
        nesting chain, outer before inner (LoopCheck keeps every chain
        acyclic and at most EP_MAX_NESTS edges long)
     c. UNIX_GC (the AF_UNIX collector; section 10), never held with a or b
+    d. UNIX_GC_GATE (#514), a sleeping, writer-preferring admission gate:
+       GcQueue acquires shared admission before every AF_UNIX queue/listener
+       Lock 0, releasing it after that lock and before readiness waits,
+       notifications or descriptor release. No nested shared acquisitions.
+       The collector under UNIX_GC closes admission before its final walk
+       when optimistic retries are exhausted; existing readers drain and new
+       readers sleep. It holds exclusive admission through snapshot, walk,
+       sequence validation and purge, using gc_lock for its queue accesses.
+       It releases both gate and UNIX_GC before dropping purged rights.
+       Never acquire admission while holding any SpinLock or Lock 0.
  0. Locks held across a whole call, user copies included (SleepMutex), one
     at a time: OpenFile::pos (a B8 addition beside offset; a read, write,
     readv, writev, lseek or getdents64 of a regular file, a directory or a
@@ -10356,7 +10366,8 @@ places. Until each lands, M7's order holds
 without it.
 
 M9 adds (designed in #450): level 00 (`EPOLL_LOOPS`, the epoll mutexes,
-`UNIX_GC`), the socket I/O locks in Lock 0, Lock 9b (`NetStack::inner`),
+`UNIX_GC`, and #514's `UNIX_GC_GATE`), the socket I/O locks in Lock 0,
+Lock 9b (`NetStack::inner`),
 the level-10c leaves listed there, and `ReadyQueue` and `DeferSlot` at
 10e. The epoll mutex comes before Lock 0 because lumen-epoll's protocol
 (#461) holds it across `Pollable::poll`, which takes a pipe's Lock 0
@@ -11120,13 +11131,18 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     holds, transitively; the rest are garbage.
   - **The purge:** before purging it re-reads `gc_seq`; if it moved, the
     walk runs again up to a small per-caller retry budget (`MAX_GC_RESTARTS`,
-    shared across inner `gc_seq` restarts and outer reruns), then releases
-    `UNIX_GC`, logs one `WARN unix_gc:` line, leaves a sticky `GC_PENDING`
-    state (preserving any concurrent `GC_RERUN`), and returns so the next
-    trigger retries without livelocking the caller (starvation under sustained
-    concurrent `AF_UNIX` `SCM_RIGHTS` traffic or close churn is possible and
-    tracked in #514). Each garbage socket's queue is emptied under its queue
-    lock (`StreamPair::purge_recv` or `DgramQueue::purge`, which change no
+    shared across inner `gc_seq` restarts and outer reruns). On exhaustion,
+    it closes section 9's `UNIX_GC_GATE` to new queue operations, waits for
+    existing shared admissions to drain, and takes a fresh snapshot for one
+    exclusive walk through purge (#514). Senders, receivers, peekers, close,
+    and listener queue operations all enter through `GcQueue`; the collector
+    uses `gc_lock` without shared admission. New readers cannot delay the
+    writer, and none of the admitted operations waits for readiness or drops
+    descriptors under admission. This gives the scan exclusion described for
+    Linux v6.12's `unix_gc_lock` without holding a spinlock across Lumen's
+    sleeping queue locks or allocations. Outer reruns remain bounded and can
+    leave sticky `GC_PENDING` after a completed walk. Each garbage socket's
+    queue is emptied under its queue lock (`StreamPair::purge_recv` or `DgramQueue::purge`, which change no
     shutdown, close or reset state), recording peer write-space wakes
     (`POLLOUT | POLLWRNORM`), and the rights they return go onto the thread's
     deferred-release list (above), which is dropped one entry at a time after
@@ -11136,10 +11152,9 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     (2) in `KernelFile::dec_io_ref` when a unix socket's remaining `end_refs`
     drops to its in-flight count, and (3) once in a `sendmsg` about to fail
     with `-ETOOMANYREFS` (in the handler, before any socket lock), which then
-    checks the cap again (`collect_sync` stops once the caller's retry budget
-    is exhausted, logging a warning and recording `GC_PENDING`, so
-    `-ETOOMANYREFS` can be returned before a full collection under sustained
-    traffic — section 8). A request while another thread runs a collection
+    checks the cap again after a completed walk, including the exclusive
+    fallback if necessary (`collect_sync`; section 8). A request while another
+    thread runs a collection
     sets `GC_RERUN`, and the running one goes round again within its
     `MAX_GC_RESTARTS` retry budget before it returns (or converts it into
     sticky `GC_PENDING` and logs once when the budget is exhausted). While

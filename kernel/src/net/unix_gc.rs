@@ -19,7 +19,8 @@
 //!   `unix_vertex_dead` rule (`KernelFile::end_refs() == inflight_count`).
 //!   Takes one Lock 0 queue lock at a time, never allocates under the level-10c
 //!   `UNIX_INFLIGHT` spinlock, re-checks `gc_seq` before purging (preventing
-//!   CVE-2021-0920) with a bounded restart cap to prevent livelock, and drops
+//!   CVE-2021-0920) with a bounded restart cap and an exclusive final walk
+//!   through the writer-preferring queue gate (#514), and drops
 //!   purged rights through the deferred-release list after releasing `UNIX_GC`.
 
 use alloc::sync::{Arc, Weak};
@@ -31,14 +32,128 @@ use crate::linux::process::{self, KernelFile};
 use crate::net::sock::InFlightFile;
 use crate::net::unix::{PurgeBatch, UnixSocket};
 use crate::sched;
-use crate::sync::{SleepMutex, SpinLock};
+use crate::sync::{SleepMutex, SleepMutexGuard, SpinLock};
+
+/// Writer-preferring admission gate above every AF_UNIX Lock 0. Only the
+/// collector (serialized by UNIX_GC) closes admission. Existing operations
+/// drain, and subsequent operations sleep without holding a queue lock.
+static UNIX_GC_GATE: AtomicUsize = AtomicUsize::new(0);
+static GATE_WAITERS: sched::WaitQueue = sched::WaitQueue::new();
+const GATE_CLOSED: usize = 1 << (usize::BITS - 1);
+
+struct QueueAdmission;
+
+impl QueueAdmission {
+    fn try_enter() -> Option<Self> {
+        UNIX_GC_GATE
+            .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
+                if n & GATE_CLOSED != 0 {
+                    None
+                } else {
+                    assert!(n < GATE_CLOSED - 1, "unix queue admission overflow");
+                    Some(n + 1)
+                }
+            })
+            .ok()
+            .map(|_| Self)
+    }
+
+    fn enter() -> Self {
+        assert_eq!(crate::arch::irq::depth(), 0, "unix gate acquired under SpinLock");
+        loop {
+            if let Some(guard) = Self::try_enter() {
+                return guard;
+            }
+            GATE_WAITERS.wait_until(|| UNIX_GC_GATE.load(Ordering::Acquire) & GATE_CLOSED == 0);
+        }
+    }
+}
+
+impl Drop for QueueAdmission {
+    fn drop(&mut self) {
+        if UNIX_GC_GATE.fetch_sub(1, Ordering::Release) == GATE_CLOSED + 1 {
+            GATE_WAITERS.wake_all();
+        }
+    }
+}
+
+struct FrozenQueues;
+
+impl FrozenQueues {
+    /// Caller holds UNIX_GC, with no queue lock or shared admission held.
+    fn acquire() -> Self {
+        let previous = UNIX_GC_GATE.fetch_or(GATE_CLOSED, Ordering::AcqRel);
+        assert_eq!(previous & GATE_CLOSED, 0, "collectors must serialize on UNIX_GC");
+        if previous != 0 {
+            GATE_WAITERS.wait_until(|| UNIX_GC_GATE.load(Ordering::Acquire) == GATE_CLOSED);
+        }
+        Self
+    }
+}
+
+impl Drop for FrozenQueues {
+    fn drop(&mut self) {
+        assert_eq!(UNIX_GC_GATE.swap(0, Ordering::Release), GATE_CLOSED);
+        GATE_WAITERS.wake_all();
+    }
+}
+
+/// AF_UNIX queue mutex whose ordinary acquisitions participate in the GC
+/// admission gate. The shared gate is released after the queue lock, before
+/// the caller can wait for readiness, notify, or release detached rights.
+pub(super) struct GcQueue<T>(SleepMutex<T>);
+
+impl<T> GcQueue<T> {
+    pub(super) const fn new(value: T) -> Self {
+        Self(SleepMutex::new(value))
+    }
+
+    pub(super) fn lock(&self) -> GcQueueGuard<'_, T> {
+        let admission = QueueAdmission::enter();
+        GcQueueGuard { inner: self.0.lock(), _admission: admission }
+    }
+
+    /// Collector-only queue access: UNIX_GC serializes these walks, and the
+    /// final walk already owns the gate exclusively. Never use for I/O.
+    pub(super) fn gc_lock(&self) -> SleepMutexGuard<'_, T> {
+        self.0.lock()
+    }
+
+    pub(super) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(super) fn try_lock(&self) -> Option<GcQueueGuard<'_, T>> {
+        let admission = QueueAdmission::try_enter()?;
+        Some(GcQueueGuard { inner: self.0.try_lock()?, _admission: admission })
+    }
+}
+
+pub(super) struct GcQueueGuard<'a, T> {
+    // Fields drop in declaration order: release Lock 0 before admission.
+    inner: SleepMutexGuard<'a, T>,
+    _admission: QueueAdmission,
+}
+
+impl<T> core::ops::Deref for GcQueueGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.inner
+    }
+}
+
+impl<T> core::ops::DerefMut for GcQueueGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.inner
+    }
+}
 
 /// Sentinel slot value when an `AF_UNIX` socket has no descriptors in flight.
 const NO_SLOT: usize = usize::MAX;
 
-/// Maximum `gc_seq`-triggered walk restarts in one [`collect_locked`] call
-/// before yielding control so concurrent unix-socket `SCM_RIGHTS` traffic
-/// cannot livelock a caller's `close()` or `sendmsg()` under [`UNIX_GC`].
+/// Optimistic walk and outer rerun budget per caller. Exhausting it on
+/// `gc_seq` changes forces one exclusive walk; outer reruns stay bounded.
 const MAX_GC_RESTARTS: usize = 4;
 
 /// Opaque `UNIX_INFLIGHT` registry slot index stored on [`UnixSocket`].
@@ -393,8 +508,8 @@ fn bump_gc_seq() {
 /// state checks; uses a single global `TOTAL_INFLIGHT` count (one uid, 0);
 /// has no `CAP_SYS_ADMIN`/`CAP_SYS_RESOURCE` exemption (everyone is root);
 /// runs any sticky `GC_PENDING` work first; and when `TOTAL_INFLIGHT` exceeds
-/// soft `RLIMIT_NOFILE`, runs one synchronous collection (stopping after one
-/// capped pass if `MAX_GC_RESTARTS` is hit) before refusing with
+/// soft `RLIMIT_NOFILE`, completes a synchronous collection (with an exclusive
+/// final walk if traffic exhausts `MAX_GC_RESTARTS`) before refusing with
 /// `-ETOOMANYREFS` if the count still exceeds the limit.
 pub fn check_inflight_cap() -> Result<(), u32> {
     let limit = process::current_process().nofile_soft();
@@ -568,7 +683,8 @@ fn defer_exhausted_run(reason: &str) {
 ///   single [`MAX_GC_RESTARTS`] retry budget covering both inner `gc_seq`
 ///   restarts and outer reruns (`GC_RERUN` / deferred drops) so sustained
 ///   concurrent `AF_UNIX` traffic or socket churn cannot livelock the caller;
-///   exhausting the budget logs one warning and leaves sticky `GC_PENDING`.
+///   exhausted walk retries force an exclusive walk, while exhausted outer
+///   reruns log one warning and leave sticky `GC_PENDING`.
 pub fn request_or_collect() {
     if !has_inflight_unix() {
         let _ = GC_STATE.compare_exchange(GC_PENDING, GC_IDLE, Ordering::AcqRel, Ordering::Acquire);
@@ -602,10 +718,6 @@ pub fn request_or_collect() {
     loop {
         let outcome = if has_inflight_unix() { run_one_gc_pass(&mut retries) } else { GcOutcome::Done };
         match outcome {
-            GcOutcome::Capped => {
-                defer_exhausted_run("gc_seq restart");
-                return;
-            }
             GcOutcome::RerunDeferred => {
                 if retries == 0 {
                     defer_exhausted_run("deferred rerun");
@@ -631,12 +743,10 @@ pub fn request_or_collect() {
     }
 }
 
-/// Run the collector synchronously under [`UNIX_GC`] until no deferred GC
-/// requests remain, or stop once the per-caller [`MAX_GC_RESTARTS`] retry
-/// budget (covering both inner `gc_seq` restarts and deferred reruns) is
-/// exhausted (logging one warning and recording sticky `GC_PENDING` so
-/// `sendmsg` does not livelock). Used by [`check_inflight_cap`] before failing
-/// with `-ETOOMANYREFS`.
+/// Complete a collection synchronously under [`UNIX_GC`]. Traffic that
+/// exhausts the optimistic walk budget is excluded for a final walk. Deferred
+/// reruns share the bounded budget and may leave sticky `GC_PENDING` after a
+/// completed pass. Used by [`check_inflight_cap`] before `-ETOOMANYREFS`.
 pub fn collect_sync() {
     let mut retries = MAX_GC_RESTARTS;
     while has_inflight_unix() {
@@ -656,14 +766,6 @@ pub fn collect_sync() {
                 let _ = GC_STATE.compare_exchange(GC_PENDING, GC_IDLE, Ordering::AcqRel, Ordering::Acquire);
                 break;
             }
-            GcOutcome::Capped => {
-                mark_capped_pending();
-                log::warn!(
-                    target: "unix_gc",
-                    "cycle collection hit {MAX_GC_RESTARTS}-retry cap in sendmsg; deferred as pending"
-                );
-                break;
-            }
         }
     }
 }
@@ -671,7 +773,6 @@ pub fn collect_sync() {
 enum GcOutcome {
     Done,
     RerunDeferred,
-    Capped,
 }
 
 struct Candidate {
@@ -687,6 +788,7 @@ mod gc_hook {
     use alloc::sync::Arc;
 
     static BEFORE_SEQ_CHECK: SpinLock<Option<Arc<dyn Fn() + Send + Sync>>> = SpinLock::new(None);
+    static AFTER_FREEZE: SpinLock<Option<Arc<dyn Fn() + Send + Sync>>> = SpinLock::new(None);
     static AFTER_GC_PASS: SpinLock<Option<Arc<dyn Fn() + Send + Sync>>> = SpinLock::new(None);
 
     pub struct HookGuard(&'static SpinLock<Option<Arc<dyn Fn() + Send + Sync>>>);
@@ -694,6 +796,18 @@ mod gc_hook {
     pub fn arm_before_seq_check(f: impl Fn() + Send + Sync + 'static) -> HookGuard {
         *BEFORE_SEQ_CHECK.lock() = Some(Arc::new(f));
         HookGuard(&BEFORE_SEQ_CHECK)
+    }
+
+    pub fn arm_after_freeze(f: impl Fn() + Send + Sync + 'static) -> HookGuard {
+        *AFTER_FREEZE.lock() = Some(Arc::new(f));
+        HookGuard(&AFTER_FREEZE)
+    }
+
+    pub fn fire_after_freeze() {
+        let hook = AFTER_FREEZE.lock().clone();
+        if let Some(f) = hook {
+            f();
+        }
     }
 
     pub fn arm_after_gc_pass(f: impl Fn() + Send + Sync + 'static) -> HookGuard {
@@ -780,10 +894,10 @@ fn run_one_gc_pass(retries: &mut usize) -> GcOutcome {
     let mut batch = PurgeBatch::new();
     let mut candidates: Vec<Candidate> = Vec::new();
     let mut worklist: Vec<usize> = Vec::new();
-    let capped = {
+    {
         let _gc = UNIX_GC.lock();
-        collect_locked(&mut candidates, &mut worklist, &mut batch, retries)
-    };
+        collect_locked(&mut candidates, &mut worklist, &mut batch, retries);
+    }
     // Drop snapshot references outside `UNIX_GC` before draining purged rights.
     drop(worklist);
     drop(candidates);
@@ -792,30 +906,25 @@ fn run_one_gc_pass(retries: &mut usize) -> GcOutcome {
     batch.finish_notifications();
     #[cfg(feature = "ktest")]
     gc_hook::fire_after_gc_pass();
-    if capped {
-        GcOutcome::Capped
-    } else if rerun_deferred {
-        GcOutcome::RerunDeferred
-    } else {
-        GcOutcome::Done
-    }
+    if rerun_deferred { GcOutcome::RerunDeferred } else { GcOutcome::Done }
 }
 
-/// Returns `true` if the walk aborted after exhausting `retries` on `gc_seq`
-/// changes without purging.
+/// Complete a walk, excluding queue operations for one final attempt when
+/// concurrent traffic exhausts the optimistic restart budget.
 fn collect_locked(
     candidates: &mut Vec<Candidate>,
     worklist: &mut Vec<usize>,
     batch: &mut PurgeBatch,
     retries: &mut usize,
-) -> bool {
+) {
+    let mut frozen = None;
     loop {
         candidates.clear();
         worklist.clear();
 
         let start_seq = snapshot_candidates(candidates);
         if candidates.is_empty() {
-            return false;
+            return;
         }
         candidates.sort_unstable_by_key(|c| c.file_id);
 
@@ -861,20 +970,27 @@ fn collect_locked(
         }
 
         if candidates.iter().all(|c| c.reachable) {
-            return false;
+            return;
         }
 
         #[cfg(feature = "ktest")]
-        gc_hook::fire_before_seq_check();
+        if frozen.is_none() {
+            gc_hook::fire_before_seq_check();
+        }
 
         // Phase 3: re-read `gc_seq` before purging; if any send/recv/peek/close
         // changed the unix in-flight graph during our walk, consume from the
-        // caller's retry budget, then yield to avoid livelock.
+        // caller's retry budget. Once exhausted, close admission before a
+        // fresh snapshot; no new reader can barge ahead of this final walk.
         if current_gc_seq() != start_seq {
+            assert!(frozen.is_none(), "unix in-flight graph changed under exclusive gate");
             if *retries == 0 {
-                return true;
+                frozen = Some(FrozenQueues::acquire());
+                #[cfg(feature = "ktest")]
+                gc_hook::fire_after_freeze();
+            } else {
+                *retries -= 1;
             }
-            *retries -= 1;
             continue;
         }
 
@@ -885,9 +1001,21 @@ fn collect_locked(
                 u.gc_purge(batch);
             }
         }
-        return false;
+        return;
     }
 }
+
+crate::ktest!(
+    fn gc_gate_drains_readers_and_blocks_new_admission() {
+        ktests::gc_gate_drains_readers_and_blocks_new_admission()
+    }
+);
+
+crate::ktest!(
+    fn sustained_scm_rights_cannot_starve_collection() {
+        ktests::sustained_scm_rights_cannot_starve_collection()
+    }
+);
 
 crate::ktest!(
     fn collects_an_unreachable_in_flight_cycle() {
@@ -1071,6 +1199,144 @@ mod ktests {
         Ok(RecvMsgOut { rc, hdr, data, ctl })
     }
 
+    pub(super) fn gc_gate_drains_readers_and_blocks_new_admission() -> crate::ktest::TestResult {
+        use core::sync::atomic::AtomicBool;
+
+        process::in_test_process(|_| {
+            let queue = Arc::new(GcQueue::new(0));
+            let admitted = queue.lock();
+            let entered = Arc::new(AtomicBool::new(false));
+            let release = Arc::new(AtomicBool::new(false));
+            let writer_queue = queue.clone();
+            let writer_entered = entered.clone();
+            let writer_release = release.clone();
+            let writer = process::spawn_test_thread(move |_| {
+                let _gc = UNIX_GC.lock();
+                let _frozen = FrozenQueues::acquire();
+                // Publish before taking Lock 0 so its own exclusion cannot
+                // hide a gate that failed to drain existing admissions.
+                writer_entered.store(true, Ordering::Release);
+                *writer_queue.gc_lock() = 514;
+                while !writer_release.load(Ordering::Acquire) {
+                    sched::yield_now();
+                }
+            })?;
+            while UNIX_GC_GATE.load(Ordering::Acquire) & GATE_CLOSED == 0 {
+                sched::yield_now();
+            }
+            let drained_first = !entered.load(Ordering::Acquire);
+            let no_barging = QueueAdmission::try_enter().is_none();
+            drop(admitted);
+            while !entered.load(Ordering::Acquire) {
+                sched::yield_now();
+            }
+            let reader_queue = queue.clone();
+            let reader = process::spawn_test_thread(move |_| *reader_queue.lock())?;
+            while !reader.blocked() && !reader.finished() {
+                sched::yield_now();
+            }
+            let excluded = reader.blocked();
+            release.store(true, Ordering::Release);
+            writer.join()?;
+            let value = reader.join()?;
+            kassert!(drained_first);
+            kassert!(no_barging);
+            kassert!(excluded);
+            kassert_eq!(value, 514);
+            kassert_eq!(UNIX_GC_GATE.load(Ordering::Acquire), 0);
+            Ok(())
+        })?
+    }
+
+    pub(super) fn sustained_scm_rights_cannot_starve_collection() -> crate::ktest::TestResult {
+        use core::sync::atomic::AtomicBool;
+
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let baseline = total_inflight();
+            let a = make_socketpair(base, net::SOCK_STREAM)?;
+            let b = make_socketpair(base, net::SOCK_STREAM)?;
+            let p = make_pipe(base + 16)?;
+            let traffic = make_socketpair(base, net::SOCK_DGRAM)?;
+            let passed = make_socketpair(base, net::SOCK_DGRAM)?;
+            kassert_eq!(send_fds(a[0], &[b[1] as i32, p[1] as i32], base), 1);
+            kassert_eq!(send_fds(b[0], &[a[1] as i32], base), 1);
+            // Defer automatic close-triggered GC until the traffic thread and
+            // deterministic walk hooks are installed.
+            GC_STATE.store(GC_RUNNING, Ordering::Release);
+            for fd in [a[0], b[0], p[1], a[1], b[1]] {
+                kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+            kassert_eq!(total_inflight(), baseline + 3);
+            kassert_eq!(syscall(general::__NR_read, [p[0], base + 32, 1, 0, 0, 0]), neg(errno::EAGAIN));
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let rounds = Arc::new(AtomicUsize::new(0));
+            let worker_stop = stop.clone();
+            let worker_rounds = rounds.clone();
+            let worker = Arc::new(process::spawn_test_thread(move |_| {
+                while !worker_stop.load(Ordering::Acquire) {
+                    assert_eq!(send_fds(traffic[0], &[passed[1] as i32], base + 4096), 1);
+                    // recvfrom discards the rights outside the queue lock.
+                    assert_eq!(syscall(general::__NR_recvfrom, [traffic[1], base + 8192, 1, 0, 0, 0]), 1);
+                    worker_rounds.fetch_add(1, Ordering::Release);
+                    sched::yield_now();
+                }
+            })?);
+            let walks = Arc::new(AtomicUsize::new(0));
+            let hook_walks = walks.clone();
+            let hook_rounds = rounds.clone();
+            let hook = gc_hook::arm_before_seq_check(move || {
+                hook_walks.fetch_add(1, Ordering::Relaxed);
+                let before = hook_rounds.load(Ordering::Acquire);
+                // Force real SCM_RIGHTS traffic during every optimistic walk;
+                // no artificial gc_seq bump or elapsed-time assertion.
+                while hook_rounds.load(Ordering::Acquire) == before {
+                    sched::yield_now();
+                }
+            });
+            let freezes = Arc::new(AtomicUsize::new(0));
+            let hook_freezes = freezes.clone();
+            let hook_worker = worker.clone();
+            let frozen_hook = gc_hook::arm_after_freeze(move || {
+                hook_freezes.fetch_add(1, Ordering::Relaxed);
+                // The sender is still looping; admission must block it before
+                // Lock 0, while the collector remains able to walk the queues.
+                while !hook_worker.blocked() && !hook_worker.finished() {
+                    sched::yield_now();
+                }
+                assert!(hook_worker.blocked());
+                assert!(QueueAdmission::try_enter().is_none());
+            });
+            let passes = Arc::new(AtomicUsize::new(0));
+            let hook_passes = passes.clone();
+            let pass_hook = gc_hook::arm_after_gc_pass(move || {
+                hook_passes.fetch_add(1, Ordering::Relaxed);
+            });
+            GC_STATE.store(GC_IDLE, Ordering::Release);
+            request_or_collect();
+            drop(hook);
+            drop(frozen_hook);
+            drop(pass_hook);
+            let eof_before_stopping = syscall(general::__NR_read, [p[0], base + 32, 1, 0, 0, 0]);
+            // Stop and join even if the observable collection assertions fail.
+            stop.store(true, Ordering::Release);
+            Arc::try_unwrap(worker).map_err(|_| "worker hook retained")?.join()?;
+            kassert_eq!(passes.load(Ordering::Acquire), 1);
+            kassert_eq!(walks.load(Ordering::Acquire), MAX_GC_RESTARTS + 1);
+            kassert_eq!(freezes.load(Ordering::Acquire), 1);
+            kassert_eq!(eof_before_stopping, 0);
+            kassert!(rounds.load(Ordering::Acquire) > MAX_GC_RESTARTS);
+            kassert_eq!(syscall(general::__NR_read, [p[0], base + 32, 1, 0, 0, 0]), 0);
+            kassert_eq!(total_inflight(), baseline);
+            for fd in [p[0], traffic[0], traffic[1], passed[0], passed[1]] {
+                kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            }
+            kassert_eq!(total_inflight(), baseline);
+            Ok(())
+        })?
+    }
+
     pub(super) fn collects_an_unreachable_in_flight_cycle() -> crate::ktest::TestResult {
         process::in_test_process(|_| {
             let base = process::KTEST_USER_VA;
@@ -1190,23 +1456,17 @@ mod ktests {
             }
             kassert_eq!(GC_STATE.swap(GC_IDLE, Ordering::SeqCst), GC_RERUN);
             kassert_eq!(total_inflight(), 10);
-            // If concurrent unix traffic perturbs every attempt during sendmsg's
-            // cap check, `collect_sync` stops after MAX_GC_RESTARTS (no livelock),
-            // marks sticky `GC_PENDING`, and returns `-ETOOMANYREFS`.
+            // Exhaust every optimistic walk. The exclusive fallback must collect
+            // the cycle in this sendmsg, allowing it to pass the cap immediately.
             let cap_calls = Arc::new(AtomicUsize::new(0));
             let cap_calls_hook = Arc::clone(&cap_calls);
             let cap_guard = gc_hook::arm_before_seq_check(move || {
                 cap_calls_hook.fetch_add(1, Ordering::SeqCst);
                 bump_gc_seq();
             });
-            kassert_eq!(send_fds(live[0], &[p[1] as i32], base), neg(errno::ETOOMANYREFS));
+            kassert_eq!(send_fds(live[0], &[p[1] as i32], base), 1);
             drop(cap_guard);
             kassert_eq!(cap_calls.load(Ordering::SeqCst), MAX_GC_RESTARTS + 1);
-            kassert_eq!(GC_STATE.load(Ordering::Acquire), GC_PENDING);
-            kassert_eq!(total_inflight(), 10);
-            // Once traffic settles, the next sendmsg collects the unreachable
-            // cycle synchronously, clears `GC_PENDING`, and succeeds!
-            kassert_eq!(send_fds(live[0], &[p[1] as i32], base), 1);
             kassert_eq!(GC_STATE.load(Ordering::Acquire), GC_IDLE);
             kassert_eq!(total_inflight(), 1);
 
@@ -2065,11 +2325,9 @@ mod ktests {
                 kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
             }
 
-            // 2. Persistent `gc_seq` bump hook that also simulates another thread
-            //    setting `GC_RERUN` mid-pass: collector aborts after MAX_GC_RESTARTS
-            //    without livelocking, preserves the pending work as sticky `GC_PENDING`
-            //    (never dropping `GC_RERUN` to `GC_IDLE`), and the very next trigger
-            //    (even closing a non-unix pipe fd) collects the deferred cycle.
+            // 2. Persistent invalidation exhausts the optimistic restart cap,
+            // then one exclusive walk collects without waiting for traffic to stop.
+            // Concurrent rerun requests remain pending within the outer budget.
             let a = make_socketpair(sv_va, net::SOCK_STREAM)?;
             let b = make_socketpair(sv_va, net::SOCK_STREAM)?;
             let trigger_pipe = make_pipe(pipe_va)?;
@@ -2089,20 +2347,21 @@ mod ktests {
                 }
                 bump_gc_seq();
             });
-            // Closing b[1] runs GC; hook perturbs every attempt -> returns after cap.
+            // Closing b[1] runs GC; hook perturbs every optimistic attempt.
             kassert_eq!(syscall(general::__NR_close, [b[1], 0, 0, 0, 0, 0]), 0);
             drop(guard);
             kassert_eq!(calls.load(Ordering::SeqCst), MAX_GC_RESTARTS + 1);
             kassert_eq!(GC_STATE.load(Ordering::Acquire), GC_PENDING);
             kassert!(has_pending_gc());
-            // Cycle was deferred, not yet purged.
-            kassert_eq!(unix_inflight(), 2);
-            kassert_eq!(syscall(general::__NR_read, [cp[0], rbuf_va, 4, 0, 0, 0]), neg(errno::EAGAIN));
+            // The final walk purged the cycle despite persistent invalidation.
+            kassert_eq!(unix_inflight(), 0);
+            kassert_eq!(syscall(general::__NR_read, [cp[0], rbuf_va, 4, 0, 0, 0]), 0);
 
-            // Next trigger (even closing a plain pipe fd) observes `GC_PENDING`
-            // and collects the deferred cycle cleanly, returning `GC_STATE` to idle.
-            kassert_eq!(syscall(general::__NR_close, [trigger_pipe[0], 0, 0, 0, 0, 0]), 0);
+            // With no unix fds left, a plain pipe close need not trigger GC.
+            // The next sendmsg cap check clears the preserved rerun request.
+            check_inflight_cap().map_err(|_| "pending cap check")?;
             kassert_eq!(GC_STATE.load(Ordering::Acquire), GC_IDLE);
+            kassert_eq!(syscall(general::__NR_close, [trigger_pipe[0], 0, 0, 0, 0, 0]), 0);
             kassert_eq!(syscall(general::__NR_read, [cp[0], rbuf_va, 4, 0, 0, 0]), 0);
             kassert_eq!(syscall(general::__NR_close, [trigger_pipe[1], 0, 0, 0, 0, 0]), 0);
             kassert_eq!(syscall(general::__NR_close, [cp[0], 0, 0, 0, 0, 0]), 0);
