@@ -749,10 +749,11 @@ fn do_sendmmsg(fd: Fd, mmsg: UserPtr, vlen: u32, flags: u32) -> Result<u64, u32>
 ///
 /// Deviations from Linux v6.12:
 /// - No `sk_err` stash after `datagrams > 0` and no pre-loop `sock_error()`
-///   check (`net/socket.c:2939`: with a pending error, `vlen == 0` returns it
-///   on Linux vs `0` here; a post-dequeue `msg_name`/`msghdr`/`msg_len` fault
-///   after `datagrams > 0` loses the datagram and the error is not reported on
-///   a subsequent call).
+///   check (`net/socket.c:2939`: with an error pending, Linux returns it
+///   before receiving anything (for example `vlen == 0`, or TCP with data
+///   queued); Lumen checks per receive, and a post-dequeue
+///   `msg_name`/`msghdr`/`msg_len` fault after `datagrams > 0` loses the
+///   datagram and the error is not reported on a subsequent call).
 /// - `read_timespec` saturates timeouts at `u64::MAX` ns (~584 years) rather
 ///   than `TIME64_MAX`.
 pub(super) fn sys_recvmmsg(fd: Fd, mmsg: UserPtr, vlen: u32, flags: u32, timeout: UserPtr) -> u64 {
@@ -1281,8 +1282,8 @@ crate::ktest!(
                 neg(errno::EAGAIN)
             );
 
-            // 4. MSG_CMSG_COMPAT rejected before timeout copy; invalid/bad timeout
-            //    fails before consuming anything.
+            // 4. MSG_CMSG_COMPAT rejected before timeout copy; timeout copied and
+            //    validated before fd lookup or consuming anything.
             send_bytes(tx, send_buf, b"keep")?;
             kassert_eq!(
                 syscall(general::__NR_recvmmsg, [rx, recv_mmsg, 1, u64::from(MSG_CMSG_COMPAT), 0x1000, 0]),
@@ -1292,6 +1293,10 @@ crate::ktest!(
                 syscall(general::__NR_sendmmsg, [tx, send_mmsg, 1, u64::from(MSG_CMSG_COMPAT), 0, 0]),
                 neg(errno::EINVAL)
             );
+            // Timeout EFAULT/EINVAL precede sockfd_lookup_light (-EBADF).
+            kassert_eq!(syscall(general::__NR_recvmmsg, [99, 0, 1, 0, 0x1000, 0]), neg(errno::EFAULT));
+            put_ts(ts_va, -1, 0)?;
+            kassert_eq!(syscall(general::__NR_recvmmsg, [99, 0, 1, 0, ts_va, 0]), neg(errno::EINVAL));
             for (sec, nsec) in [(-1, 0), (0, -1), (-1, -1), (0, NS_PER_SEC as i64)] {
                 put_ts(ts_va, sec, nsec)?;
                 kassert_eq!(syscall(general::__NR_recvmmsg, [rx, recv_mmsg, 1, 0, ts_va, 0]), neg(errno::EINVAL));
