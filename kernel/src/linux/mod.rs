@@ -397,7 +397,7 @@ fn run_exec(
     let (warm, _) = exec.load(argv, &envp, execfn).map_err(RunError::Load)?;
     warm.teardown();
     drop(warm);
-    let frames_before = frame::free_frames();
+    let before = frame::free_frames();
     let (space, prog) = exec.load(argv, &envp, execfn).map_err(RunError::Load)?;
     let space = Arc::new(space);
     let exe_path = exec.exe_path();
@@ -406,9 +406,22 @@ fn run_exec(
     } else {
         ThreadName::new(module_name)
     };
-    let exit = run_elf_process(thread_name, space, prog.entry, prog.rsp, io, exe_path).map_err(RunError::Run)?;
-    let frames_after = frame::free_frames();
-    Ok((exit, frames_before as i64 - frames_after as i64))
+    let (exit, frames_after) =
+        run_elf_process(thread_name, space, prog.entry, prog.rsp, io, exe_path).map_err(RunError::Run)?;
+    let leaked = before as i64 - frames_after as i64;
+    if leaked != 0 {
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = crate::time::now_ns();
+        let last = LAST.load(Ordering::Relaxed);
+        if (last == 0 || now.saturating_sub(last) >= lumen_time::NS_PER_SEC)
+            && LAST.compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            log::info!(target: "linux::frames", "leaked_frames={leaked} live_kernel_stack_frames={} heap_pt_frames={}",
+                crate::mm::stack::live_frames(), crate::mm::paging::heap_pt_frames());
+        }
+    }
+    Ok((exit, leaked))
 }
 
 /// Shell command: `linux` (list available Limine Linux binaries),

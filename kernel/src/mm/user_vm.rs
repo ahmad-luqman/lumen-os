@@ -3392,7 +3392,7 @@ crate::ktest!(
             space
                 .mmap_file(MapPlace::FixedNoReplace(MAP), 2 * P, Prot::READ, file_vm_open_ro(&f)?, 0, Sharing::Shared)
                 .map_err(|_| "mmap_file")?;
-            run_elf_process("ktest-sigbus", space, prog.entry, prog.rsp, ConsoleIo::Capture, None)
+            run_elf_process("ktest-sigbus", space, prog.entry, prog.rsp, ConsoleIo::Capture, None).map(|(exit, _)| exit)
         };
         kassert_eq!(run(MAP + 8)?, UserExit::Exited(0));
         kassert_eq!(run(MAP + P + 8)?, UserExit::BusError { rip: 0x40_100a, cr2: MAP + P + 8 });

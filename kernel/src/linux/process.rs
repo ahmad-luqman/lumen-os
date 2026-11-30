@@ -1758,6 +1758,7 @@ fn warn_due(last: Option<u64>, now: u64) -> bool {
 /// identity. A root runner waits for the group's result after unlinking,
 /// allowing a sibling's exec to complete even when the original leader exits.
 /// The design's exit steps 2 and 3, then the tree:
+/// 0. registers this scheduler thread's exit with the fence;
 /// 1. release robust futexes, then clear and wake clear_child_tid if the mm
 ///    has another thread or process user; take its `Arc<UserThread>` out of scheduler state,
 ///    and its CPU leaves the address space (`sched::detach_user_space`:
@@ -1772,6 +1773,7 @@ fn warn_due(last: Option<u64>, now: u64) -> bool {
 ///    was recorded), pid 1 its reaper, leaving `PROCS` once the tree
 ///    releases it; an exit the heap refuses is retried, every millisecond.
 pub fn take_current() -> Ended {
+    sched::begin_user_exit();
     let current = current_thread();
     super::futex::release_user_sync(
         &current,
@@ -3393,8 +3395,20 @@ pub(crate) fn spawn_test_thread<R: Send + 'static>(
     let space = process.address_space().ok_or("test process has no address space")?;
     let result = Arc::new(SpinLock::new(None));
     let out = Arc::clone(&result);
-    let handle = sched::spawn_on(crate::arch::cpu_index(), "hazard-thread", move || {
-        let ran = with_process_user(&space, || {
+    // Hold a process user before publishing a thread that can load this space.
+    // Capturing the guard also releases it if spawning fails before entry.
+    struct SpaceUser(Arc<AddressSpace>);
+    impl Drop for SpaceUser {
+        fn drop(&mut self) {
+            self.0.drop_user();
+        }
+    }
+    if !space.add_user() {
+        return Err("test address space already retired");
+    }
+    let space_user = SpaceUser(Arc::clone(&space));
+    let handle = sched::spawn_user_pinned_on(crate::arch::cpu_index(), "hazard-thread", space, move || {
+        let ran = (|| {
             let thread = Arc::new(UserThread::for_current(process));
             PROCS.lock().link_ktest_thread(&thread).map_err(|_| "link the test thread")?;
             let tid = thread.tid();
@@ -3404,9 +3418,9 @@ pub(crate) fn spawn_test_thread<R: Send + 'static>(
             drop(sched::set_current_user_thread(None));
             remove_ktest_thread(&thread);
             Ok(value)
-        })
-        .ok_or("test address space already retired")
-        .and_then(|r| r);
+        })();
+        drop(sched::detach_user_space());
+        drop(space_user);
         *out.lock() = Some(ran);
     })
     .map_err(|_| "spawn the test thread")?;
@@ -4372,8 +4386,7 @@ crate::ktest!(
         let result = Arc::new(SpinLock::new(None));
         let out = result.clone();
         // A separate migratable parent: never change the ktest runner's pin.
-        let parent = sched::spawn_test_migratable("fork-affinity", move || {
-            let _space = sched::UserSpaceGuard::enter(space);
+        let parent = sched::spawn_user_on(crate::arch::cpu_index(), "fork-affinity", space, move || {
             let _registered = RegisteredProcess::register(stdio);
             *out.lock() = Some((|| {
                 let here = crate::arch::cpu_index();
@@ -4384,24 +4397,28 @@ crate::ktest!(
                 me.set_nice(5);
                 let seen = Arc::new(SpinLock::new(None));
                 let child_out = seen.clone();
+                let parent_thread = me.clone();
                 let (pid, parked) = ktest_fork_child(move || {
                     let child = sched::current().expect("child");
                     let inherited = (child.affinity(), child.nice());
+                    let fenced = child.shares_exit_fence(&parent_thread);
                     let changed = child.set_affinity(1 << there);
                     sched::yield_now();
-                    *child_out.lock() = Some((inherited, changed, crate::arch::cpu_index()));
+                    *child_out.lock() = Some((inherited, changed, crate::arch::cpu_index(), fenced));
                     record_exit(UserExit::Exited(0));
                     let _ = take_current();
                 })?;
                 kassert_eq!(ktest_reap(pid, parked.start())?, 0);
-                let (inherited, changed, cpu) = seen.lock().take().ok_or("child result")?;
+                let (inherited, changed, cpu, fenced) = seen.lock().take().ok_or("child result")?;
+                kassert!(fenced);
                 kassert_eq!(inherited, (mask, 5));
                 kassert_eq!(changed, Ok(()));
                 kassert_eq!(cpu, there);
                 kassert!(mask & (1 << cpu) != 0);
                 Ok(())
             })());
-        })?;
+        })
+        .map_err(|_| "spawn parent")?;
         sched::join_bounded(parent)?;
         result.lock().take().ok_or("parent result")?
     }
@@ -5429,6 +5446,83 @@ crate::ktest!(
             kassert_eq!(ktest_exec(), 0);
             kassert_eq!(parent.rlimit(RlimitKind::Nproc, None), Ok(parent_nproc));
             kassert_eq!(parent.rlimit(RlimitKind::Nofile, None), Ok(parent_nofile));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn take_current_registers_exit_until_stack_retirement() {
+        use crate::kassert_eq;
+        for fork in [false, true] {
+            in_test_process(move |_| -> crate::ktest::TestResult {
+                let ready = Arc::new(VforkDone::new());
+                let release = Arc::new(VforkDone::new());
+                let (arrived, go) = (ready.clone(), release.clone());
+                let run = move || {
+                    record_thread_exit(UserExit::Exited(0));
+                    let _ = take_current();
+                    arrived.complete();
+                    go.wait();
+                };
+                let (pid, parked) = if fork {
+                    let (pid, parked) = ktest_fork_child(run)?;
+                    (Some(pid), parked)
+                } else {
+                    let caller = current_thread();
+                    let thread = Arc::new(UserThread::new(Arc::clone(caller.process())));
+                    let parked = ParkedChild::spawn(
+                        "fence-sibling",
+                        caller.process().address_space().unwrap(),
+                        Arc::clone(&thread),
+                        0,
+                        run,
+                    )
+                    .map_err(|_| "spawn sibling")?;
+                    let mut table = PROCS.lock();
+                    let mut state = caller.process().signal.lock();
+                    let init = state.thread_init(caller.tid(), clone_flags(0x10f00, 0).unwrap());
+                    let signals = state.prepare_thread(&thread, init).map_err(|_| "sibling signals")?;
+                    table.link_thread(&thread, signals, &mut state).map_err(|_| "link sibling")?;
+                    (None, parked)
+                };
+                let handle = parked.start();
+                ready.wait();
+                // Real take_current unlinked the identity, but the sibling (or
+                // fork descendant) is still parked on its stack. No sleeps.
+                let pending = sched::pending_user_exits();
+                release.complete();
+                crate::user::join_and_count_frames(handle, || ());
+                let after = sched::pending_user_exits();
+                if let Some(pid) = pid {
+                    let report = wait_child(wait4_request(pid as i32, 0).map_err(|_| "request")?)
+                        .map_err(|_| "wait")?
+                        .ok_or("child status")?;
+                    kassert_eq!(report.status().word(), 0);
+                }
+                kassert_eq!(pending, 1);
+                kassert_eq!(after, 0);
+                Ok(())
+            })??;
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn test_thread_inherits_exit_fence() {
+        use crate::{kassert, kassert_eq};
+        in_test_process(|_| {
+            let parent = sched::current().expect("test parent");
+            let child = spawn_test_thread(move |_| {
+                let me = sched::current().expect("test child");
+                kassert!(me.shares_exit_fence(&parent));
+                sched::begin_user_exit();
+                kassert_eq!(sched::pending_user_exits(), 1);
+                Ok(())
+            })?;
+            child.join()??;
+            kassert_eq!(sched::pending_user_exits(), 0);
             Ok(())
         })?
     }
