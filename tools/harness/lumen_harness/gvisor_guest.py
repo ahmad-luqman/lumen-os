@@ -10,6 +10,11 @@ table from downloaded heavy-shard reports with:
 
     PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor \\
         durations <downloaded heavy-results dir>
+
+Post-#550 reports need no extra flag. Pre-#550 reports (such as run
+46314735754, from which the checked-in table was derived) need
+`--xfail tests/conformance/gvisor-xfail.txt` to project each `timeout`-listed
+case once at `GUEST_LISTED_TIMEOUT_S`.
 """
 
 from __future__ import annotations
@@ -38,6 +43,7 @@ from .gvisor import (
     Shard,
     Xfail,
     _check_run_args,
+    _listed_timeout,
     _needs_retry,
     _read_listing,
     _retry,
@@ -232,15 +238,14 @@ class Selection:
         return str(self.shard)
 
 
-# Fallback weight (seconds) for any binary absent from `BINARY_DURATIONS_S`
-# (near the mean of non-timeout binaries so unmeasured additions spread evenly).
+# Conservative fallback weight (seconds) for any binary absent from
+# `BINARY_DURATIONS_S` (the mean of binaries without listed timeouts is ~25 s).
 DEFAULT_BINARY_DURATION_S = 30.0
 
 # Measured per-binary KVM durations in seconds from heavy run 46314735754
 # (gvisor-report-{1..4}.json), projecting each `timeout`-listed case in
 # gvisor-xfail.txt once at GUEST_LISTED_TIMEOUT_S = 15 s (#550).
-# Refresh with:
-#   PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor durations <dir>
+# See the module docstring for how to refresh this table.
 BINARY_DURATIONS_S: Mapping[str, float] = MappingProxyType(
     {
         "epoll_test": 5.3,
@@ -281,15 +286,6 @@ BINARY_DURATIONS_S: Mapping[str, float] = MappingProxyType(
 )
 
 
-def _check_duration(name: str, value: float) -> float:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        raise TypeError(f"duration for {name!r} must be a number")
-    result = float(value)
-    if not math.isfinite(result) or result < 0:
-        raise ValueError(f"duration for {name!r} must be a finite non-negative number")
-    return result
-
-
 def shard_binaries(
     all_binaries: Iterable[str],
     shard: Shard | None,
@@ -313,18 +309,13 @@ def shard_binaries(
         return sorted(names)
     if shard.total > len(names):
         raise ValueError(f"shard count {shard.total} exceeds binary count {len(names)}")
-    fallback = _check_duration("default_duration", default_duration)
-    weights = {
-        name: _check_duration(name, durations[name]) if name in durations else fallback
-        for name in names
-    }
-    ordered = sorted(names, key=lambda name: (-weights[name], name))
+    ordered = sorted(names, key=lambda name: (-durations.get(name, default_duration), name))
     loads = [0.0] * shard.total
     buckets: list[list[str]] = [[] for _ in range(shard.total)]
     for name in ordered:
         target = min(range(shard.total), key=lambda idx: (loads[idx], len(buckets[idx]), idx))
         buckets[target].append(name)
-        loads[target] += weights[name]
+        loads[target] += durations.get(name, default_duration)
     return sorted(buckets[shard.index - 1])
 
 
@@ -511,8 +502,9 @@ def run_guest_binary(
     """Run one gVisor binary in the guest, strictly one case per process.
 
     Listing failures are never retried. Cases listed as `timeout` in `xfail`
-    run once under `min(timeout_s, listed_timeout_s)` with no retry; unlisted
-    timeouts and `flaky` failures/timeouts are retried once under `timeout_s`.
+    run once under `min(timeout_s, listed_timeout_s)` with no retry; every
+    TIMEOUT not listed as `timeout`, and every `flaky` failure, is retried
+    once under `timeout_s`.
     The retry decides, while first attempts stay in `Run.results` for the report
     and each attempt's elapsed time is kept in `Run.durations`. Per-case
     protocol errors are retained in `Run.errors` (and fail `compare`) without
@@ -522,10 +514,12 @@ def run_guest_binary(
     `GuestSession` marked broken so the caller stops sending commands.
     """
     _check_run_args(
-        binary, timeout_s=timeout_s, listing_timeout_s=listing_timeout_s, filters=filters
+        binary,
+        timeout_s=timeout_s,
+        listed_timeout_s=listed_timeout_s,
+        listing_timeout_s=listing_timeout_s,
+        filters=filters,
     )
-    if listed_timeout_s <= 0 or not math.isfinite(listed_timeout_s):
-        raise ValueError("listed_timeout_s must be finite and positive")
     logs.mkdir(parents=True, exist_ok=True)
     results: dict[str, Outcome] = {}
     errors: list[str] = []
@@ -543,9 +537,7 @@ def run_guest_binary(
         for attempt, case in enumerate(sorted(expected), 1):
             entry = (xfail or {}).get(f"{binary}:{case}")
             case_timeout_s = (
-                min(timeout_s, listed_timeout_s)
-                if entry is not None and entry.kind == "timeout"
-                else timeout_s
+                min(timeout_s, listed_timeout_s) if _listed_timeout(entry) else timeout_s
             )
             case_started = time.monotonic()
             try:

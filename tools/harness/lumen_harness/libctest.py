@@ -486,7 +486,11 @@ def run_native(
                 lines.append(f"runtest did not end within {timeout_s + grace_s} s")
                 code = 124
             kill_group(proc.pid)
-            wait_group_gone(proc.pid)
+            try:
+                wait_group_gone(proc.pid)
+            except OSError as error:
+                lines.append(str(error))
+                code = 124
             lines.append(f"EXIT {test} {code}")
             return "\n".join(lines) + "\n"
 
@@ -544,20 +548,21 @@ def wait_group_gone(
     timeout_s: float = GROUP_EXIT_WAIT_S,
     poll_s: float = 0.01,
     _proc: Path = Path("/proc"),
-) -> bool:
+) -> None:
     """Wait until no live process remains in `pgid` after reaping its leader (#519).
 
-    Returns `True` as soon as `killpg(pgid, 0)` reports `ESRCH` or, on Linux,
-    every remaining member in `/proc` is already a zombie (`Z`/`X`, e.g. waiting
-    on container PID 1 to reap). Returns `False` if a live member is still
-    present after `timeout_s`.
+    Returns as soon as `killpg(pgid, 0)` reports `ESRCH` or, on Linux, every
+    remaining member in `/proc` is already a zombie (`Z`/`X`, e.g. waiting on
+    container PID 1 to reap). Raises `OSError` if a live member is still
+    present after `timeout_s`. On non-Darwin platforms (e.g. Linux),
+    `PermissionError` from `killpg(pgid, 0)` propagates.
     """
     deadline = time.monotonic() + timeout_s
     while True:
         try:
             os.killpg(pgid, 0)
         except ProcessLookupError:
-            return True
+            return
         except PermissionError:
             # On Darwin, killpg(pgid, 0) reports EPERM while an exiting/zombie
             # member has not yet been reaped by launchd, then ESRCH once reaped.
@@ -565,9 +570,9 @@ def wait_group_gone(
                 raise
         else:
             if _has_live_member_in_proc(pgid, _proc) is False:
-                return True
+                return
         if time.monotonic() >= deadline:
-            return False
+            raise OSError(f"process group {pgid} still has live members after {timeout_s} s")
         time.sleep(poll_s)
 
 

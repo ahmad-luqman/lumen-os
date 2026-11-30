@@ -898,6 +898,58 @@ def test_run_native_refuses_a_dynamic_test_without_a_loader(tmp_path):
         libctest.run_native(tmp_path, ["src/functional/a.exe"], loader=None)
 
 
+def test_run_native_waits_for_killed_group_after_reap_and_surfaces_live_group_error(
+    tmp_path, monkeypatch
+):
+    root, log = tmp_path / "build", tmp_path / "args.log"
+    runtest = root / libctest.RUNTEST
+    runtest.parent.mkdir(parents=True)
+    runtest.write_text(FAKE_RUNTEST.format(log=log))
+    runtest.chmod(0o755)
+    tests = ["src/functional/pass-static.exe", "src/functional/fail-static.exe"]
+    for t in tests:
+        (root / t).parent.mkdir(parents=True, exist_ok=True)
+        (root / t).write_bytes(b"")
+
+    orig_comm = subprocess.Popen.communicate
+    orig_gone = libctest.wait_group_gone
+    events: list[tuple[str, int]] = []
+    procs: dict[int, subprocess.Popen] = {}
+
+    def rec_comm(self: subprocess.Popen, *args, **kwargs):
+        procs[self.pid] = self
+        res = orig_comm(self, *args, **kwargs)
+        events.append(("reap", self.pid))
+        return res
+
+    def rec_gone(pgid: int, *args, **kwargs) -> None:
+        assert pgid in procs and procs[pgid].returncode is not None
+        events.append(("wait_gone", pgid))
+        orig_gone(pgid, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess.Popen, "communicate", rec_comm)
+        patch.setattr(libctest, "wait_group_gone", rec_gone)
+        transcript = libctest.run_native(root, ["src/functional/pass-static.exe"], loader=None)
+    assert (
+        libctest.parse(transcript).results["src/functional/pass-static.exe"].outcome is Outcome.PASS
+    )
+    assert len(events) == 2 and events[0][0] == "reap" and events[1] == ("wait_gone", events[0][1])
+
+    # A surviving process group turns even a passing or failing test into ERROR.
+    def live_group(pgid: int, *args, **kwargs) -> None:
+        raise OSError(
+            f"process group {pgid} still has live members after {libctest.GROUP_EXIT_WAIT_S} s"
+        )
+
+    monkeypatch.setattr(libctest, "wait_group_gone", live_group)
+    err_transcript = libctest.run_native(root, tests, loader=None)
+    parsed = libctest.parse(err_transcript).results
+    for t in tests:
+        assert parsed[t].outcome is Outcome.ERROR
+        assert any("still has live members" in line for line in parsed[t].output)
+
+
 @pytest.fixture(scope="module")
 def ipc_runtest(tmp_path_factory) -> Path:
     runtest = tmp_path_factory.mktemp("ipc-runtest") / "runtest"

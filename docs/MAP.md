@@ -1491,10 +1491,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   namespace setup is fatal, with no fallback to the host network. Its watchdog
   allows 300 s per case (the guest runner uses 60 s, or 15 s in
   `GUEST_LISTED_TIMEOUT_S` for cases listed as `timeout`, #550), with a
-  separate 120 s listing budget; process groups are killed before reaping and
-  waited on via `wait_group_gone` (#519). Unlisted TIMEOUT retries once; FAIL
-  or TIMEOUT retries once for a `flaky` entry; cases explicitly listed as
-  `timeout` run once without retry (#550).
+  separate 120 s listing budget; process groups are killed before reaping (a
+  live timed-out leader gets a second `kill_group` after `_wait_exit_unreaped`
+  to close the `fork` race) and waited on via `wait_group_gone` (raising
+  `OSError` if members survive, #519). Every TIMEOUT not listed as `timeout`,
+  and every `flaky` FAIL, retries once; cases explicitly listed as `timeout`
+  run once without retry (#550).
   The retry decides, including ERROR or missing output; first attempts stay
   in the report. Crashed/unfinished cases become ERROR and batches resume
   past them. ERROR and missing results are never excusable. Xfail kinds
@@ -1511,9 +1513,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `gvisor record <downloaded gvisor-reference artifact dir> --output
   tests/conformance/gvisor-native.txt` rejects incomplete or non-root/batched
   runs or reports without `netns: per-case`. It records pass IDs plus annotated
-  skips/failures. `gvisor durations <downloaded heavy-results dir>` (`binary_durations`,
-  `format_binary_durations`, #550) aggregates per-binary durations from shard
-  reports to refresh `gvisor_guest.BINARY_DURATIONS_S`. The reference test compares the entire set with a bounded
+  skips/failures. The `durations` subcommand (`binary_durations`,
+  `format_binary_durations`, #550; see `gvisor_guest.py`'s module docstring)
+  aggregates per-binary durations from shard reports to refresh
+  `gvisor_guest.BINARY_DURATIONS_S`, deduplicating equal-content copies and
+  rejecting conflicting duplicates, errors, unrun cases, or missing baseline
+  binaries (unless `--allow-partial`). The reference test compares the entire set with a bounded
   diff; missing baselines fail the gvisor-reference workflow.
   `tests/harness/test_gvisor.py` checks the helpers
   and native gate; `test_ci_config.py` shares action-pin checks across workflows.
@@ -1527,8 +1532,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   under `/gvisor/`); `lumen_harness/gvisor_guest.py` holds the serial-framed
   per-case guest runner (isolated process groups, 60 s per-case watchdog and
   15 s watchdog for listed `timeout` cases, bounded frame output, single
-  retries on unlisted timeout or `flaky` failure/timeout with no retry on
-  listed `timeout`, per-case attempt durations, kernel-log collection,
+  retries on every TIMEOUT not listed as `timeout` and every `flaky` FAIL with
+  no retry on listed `timeout`, per-case attempt durations, kernel-log collection,
   deterministic greedy longest-first duration-balanced sharding via
   `BINARY_DURATIONS_S`/`DEFAULT_BINARY_DURATION_S` and `LUMEN_GVISOR_SHARD=i/n`
   allowed in CI returning a `Selection`, live per-binary progress lines with

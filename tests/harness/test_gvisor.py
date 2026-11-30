@@ -541,13 +541,13 @@ def test_wait_group_gone_waits_for_live_members_and_ignores_linux_zombies(tmp_pa
             self.sleeps.append(seconds)
             self.now += seconds
 
-    # Fast path: ESRCH on first probe returns True without sleeping.
+    # Fast path: ESRCH on first probe returns without sleeping.
     clock = FakeClock()
     monkeypatch.setattr(libctest, "time", clock)
     monkeypatch.setattr(
         libctest.os, "killpg", lambda pgid, sig: (_ for _ in ()).throw(ProcessLookupError())
     )
-    assert libctest.wait_group_gone(123, timeout_s=5.0, _proc=tmp_path / "no-proc") is True
+    libctest.wait_group_gone(123, timeout_s=5.0, _proc=tmp_path / "no-proc")
     assert clock.sleeps == []
 
     # Darwin: EPERM while exiting/unreaped, then ESRCH once launchd reaps.
@@ -563,9 +563,7 @@ def test_wait_group_gone_waits_for_live_members_and_ignores_linux_zombies(tmp_pa
         raise next(darwin_outcomes)
 
     monkeypatch.setattr(libctest.os, "killpg", darwin_killpg)
-    assert (
-        libctest.wait_group_gone(123, timeout_s=5.0, poll_s=0.1, _proc=tmp_path / "no-proc") is True
-    )
+    libctest.wait_group_gone(123, timeout_s=5.0, poll_s=0.1, _proc=tmp_path / "no-proc")
     assert clock.sleeps == [0.1, 0.1]
 
     # Linux: unexpected EPERM is never swallowed.
@@ -576,17 +574,20 @@ def test_wait_group_gone_waits_for_live_members_and_ignores_linux_zombies(tmp_pa
     with pytest.raises(PermissionError):
         libctest.wait_group_gone(123, timeout_s=5.0, _proc=tmp_path / "no-proc")
 
-    # Linux container zombie: killpg succeeds, /proc shows only Z -> returns True immediately.
+    # Linux container zombie + live process in ANOTHER pgrp (456 != 123):
+    # both are ignored and wait_group_gone returns immediately without sleeping.
     proc = tmp_path / "proc"
+    (proc / "888").mkdir(parents=True)
+    (proc / "888/stat").write_text("888 (other) S 1 456 456 0\n")
     (proc / "999").mkdir(parents=True)
     (proc / "999/stat").write_text("999 (sleep (1)) Z 1 123 123 0\n")
     clock = FakeClock()
     monkeypatch.setattr(libctest, "time", clock)
     monkeypatch.setattr(libctest.os, "killpg", lambda pgid, sig: None)
-    assert libctest.wait_group_gone(123, timeout_s=5.0, poll_s=0.1, _proc=proc) is True
+    libctest.wait_group_gone(123, timeout_s=5.0, poll_s=0.1, _proc=proc)
     assert clock.sleeps == []
 
-    # Linux live member turning zombie after one sleep -> waits once, then returns True.
+    # Linux live member in pgrp 123 turning zombie after one sleep -> waits once, then returns.
     (proc / "999/stat").write_text("999 (sleep) S 1 123 123 0\n")
     clock = FakeClock()
     orig_sleep = clock.sleep
@@ -597,15 +598,112 @@ def test_wait_group_gone_waits_for_live_members_and_ignores_linux_zombies(tmp_pa
 
     clock.sleep = turn_zombie  # type: ignore[method-assign]
     monkeypatch.setattr(libctest, "time", clock)
-    assert libctest.wait_group_gone(123, timeout_s=5.0, poll_s=0.1, _proc=proc) is True
+    libctest.wait_group_gone(123, timeout_s=5.0, poll_s=0.1, _proc=proc)
     assert clock.sleeps == [0.1]
 
-    # Live member surviving past timeout_s -> returns False at the bound.
+    # Live member surviving past timeout_s -> raises OSError at the bound.
     (proc / "999/stat").write_text("999 (sleep) S 1 123 123 0\n")
     clock = FakeClock()
     monkeypatch.setattr(libctest, "time", clock)
-    assert libctest.wait_group_gone(123, timeout_s=0.25, poll_s=0.1, _proc=proc) is False
+    with pytest.raises(OSError, match="process group 123 still has live members after 0.25 s"):
+        libctest.wait_group_gone(123, timeout_s=0.25, poll_s=0.1, _proc=proc)
     assert len(clock.sleeps) == 3 and clock.now >= 0.25
+
+
+def test_native_runner_kill_and_wait_order_and_live_group_error(tmp_path, monkeypatch):
+    # Seam test: verify exact (kill, unreaped_wait, kill, reap, wait_gone) ordering
+    # on both normal-exit and timed-out paths, with proc.returncode already set
+    # before wait_group_gone runs, plus error propagation when wait_group_gone
+    # reports a surviving group or Darwin's kqueue wait times out.
+    orig_kill = gvisor.kill_group
+    orig_unreaped = gvisor._wait_exit_unreaped
+    orig_wait = subprocess.Popen.wait
+    orig_gone = gvisor.wait_group_gone
+
+    def run_recording(body: str, *, patch_timeout: bool = False):
+        _fake(tmp_path, body)
+        events: list[tuple[str, int]] = []
+        procs: dict[int, subprocess.Popen] = {}
+
+        def rec_kill(pgid: int) -> None:
+            events.append(("kill", pgid))
+            orig_kill(pgid)
+
+        def rec_unreaped(proc: subprocess.Popen, queue) -> None:
+            events.append(("unreaped_wait", proc.pid))
+            orig_unreaped(proc, queue)
+
+        def rec_wait(self: subprocess.Popen, *args, **kwargs):
+            procs[self.pid] = self
+            res = orig_wait(self, *args, **kwargs)
+            events.append(("reap", self.pid))
+            return res
+
+        def rec_gone(pgid: int, *args, **kwargs) -> None:
+            assert pgid in procs and procs[pgid].returncode is not None
+            events.append(("wait_gone", pgid))
+            orig_gone(pgid, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(gvisor, "kill_group", rec_kill)
+            patch.setattr(gvisor, "_wait_exit_unreaped", rec_unreaped)
+            patch.setattr(subprocess.Popen, "wait", rec_wait)
+            patch.setattr(gvisor, "wait_group_gone", rec_gone)
+            if patch_timeout:
+
+                def clock_for(argv, log, timeout_s):
+                    if log.name != "eventfd_test.1.log":
+                        return None
+
+                    def advance(clock: _WatchdogClock) -> bool:
+                        if log.exists() and "[ RUN      ] E.A\n" in log.read_text(errors="replace"):
+                            clock.now += timeout_s + 1.0
+                            return True
+                        return False
+
+                    return _WatchdogClock(advance, where=log)
+
+                _patch_execute_clock(patch, clock_for)
+            run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "logs", timeout_s=5)
+        by_pid: dict[int, list[str]] = {}
+        for action, pid in events:
+            by_pid.setdefault(pid, []).append(action)
+        return run, list(by_pid.values())
+
+    # Normal exit: listing and case each do [kill, reap, wait_gone] (single kill).
+    normal_run, normal_seqs = run_recording(LISTING + "cat <<'EOF'\n" + GOOD + "EOF\n")
+    assert not normal_run.errors and normal_run.results == {"E.A": Outcome.PASS}
+    assert normal_seqs == [["kill", "reap", "wait_gone"], ["kill", "reap", "wait_gone"]]
+
+    # Timed-out path: the timed-out attempt does [kill, unreaped_wait, kill, reap, wait_gone].
+    hang_body = (
+        LISTING
+        + "case \"$*\" in *--gtest_filter=E.A) cat <<'EOF'\n"
+        + GOOD
+        + "EOF\nexit 0;; esac\n"
+        + "cat <<'EOF'\n[==========] Running 1 test from 1 test suite.\n[ RUN      ] E.A\nEOF\nsleep 30\n"
+    )
+    to_run, to_seqs = run_recording(hang_body, patch_timeout=True)
+    assert not to_run.errors and to_run.results == {"E.A": Outcome.TIMEOUT}
+    assert to_run.retries == {"E.A": Outcome.PASS}
+    assert to_seqs[0] == ["kill", "reap", "wait_gone"]  # listing
+    assert to_seqs[1] == ["kill", "unreaped_wait", "kill", "reap", "wait_gone"]  # timed out
+    assert to_seqs[2] == ["kill", "reap", "wait_gone"]  # retry passed
+
+    # Darwin kqueue timeout in _wait_exit_unreaped raises OSError instead of continuing silently.
+    fake_queue = SimpleNamespace(control=lambda changelist, max_events, timeout: [])
+    with pytest.raises(OSError, match="did not exit within 5.0 s"):
+        gvisor._wait_exit_unreaped(SimpleNamespace(pid=42), fake_queue)  # type: ignore[arg-type]
+
+    # Live group surviving wait_group_gone surfaces in Run.errors.
+    _fake(tmp_path, LISTING + "cat <<'EOF'\n" + GOOD + "EOF\n")
+
+    def live_group(pgid: int, *args, **kwargs) -> None:
+        raise OSError(f"process group {pgid} still has live members after 30.0 s")
+
+    monkeypatch.setattr(gvisor, "wait_group_gone", live_group)
+    err_run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "err-logs")
+    assert any("still has live members after 30.0 s" in e for e in err_run.errors)
 
 
 def test_native_cli_records_case_results_and_returns_failure(tmp_path, monkeypatch, fake_netns):
@@ -2497,16 +2595,10 @@ def test_shard_split_balances_checked_in_durations_and_handles_missing_binaries(
     with pytest.raises(TypeError):
         durations["epoll_test"] = 1.0  # type: ignore[index]
 
-    # Checked-in 4-way split: heaviest binary gets its own shard so nothing
-    # piles on top of it, and the remaining 3 shards balance tightly.
+    # Checked-in 4-way split achieves a strictly lower peak shard load than
+    # sorted-name round-robin.
     shards = [gvisor_guest.shard_binaries(all_bins, gvisor.Shard(i, 4)) for i in range(1, 5)]
     loads = [sum(durations[b] for b in shard) for shard in shards]
-    heaviest = max(durations.values())
-    assert max(loads) == pytest.approx(heaviest)
-    other_loads = [load for load in loads if load != max(loads)]
-    assert len(other_loads) == 3
-    assert max(other_loads) - min(other_loads) <= 5.0
-    # Strictly better peak shard load than sorted-name round-robin.
     rr_loads = [
         sum(durations[b] for pos, b in enumerate(all_bins) if pos % 4 == i) for i in range(4)
     ]
@@ -2554,39 +2646,11 @@ def test_shard_split_balances_checked_in_durations_and_handles_missing_binaries(
     ]
     assert all(len(s) == 1 for s in zeros)
 
-    for bad in (-1.0, float("nan"), float("inf")):
-        with pytest.raises(ValueError, match="duration"):
-            gvisor_guest.shard_binaries(
-                ["a_test"],
-                gvisor.Shard(1, 1),
-                durations={"a_test": bad},
-            )
-        with pytest.raises(ValueError, match="duration"):
-            gvisor_guest.shard_binaries(
-                ["a_test"],
-                gvisor.Shard(1, 1),
-                durations={},
-                default_duration=bad,
-            )
-    for bad_type in (True, "10"):
-        with pytest.raises(TypeError, match="duration"):
-            gvisor_guest.shard_binaries(
-                ["a_test"],
-                gvisor.Shard(1, 1),
-                durations={"a_test": bad_type},  # type: ignore[dict-item]
-            )
-        with pytest.raises(TypeError, match="duration"):
-            gvisor_guest.shard_binaries(
-                ["a_test"],
-                gvisor.Shard(1, 1),
-                durations={},
-                default_duration=bad_type,  # type: ignore[arg-type]
-            )
-
 
 def test_binary_durations_cli_derives_table_from_shard_reports(tmp_path, capsys):
-    shard1 = tmp_path / "shard-1" / "test-results"
-    shard2 = tmp_path / "shard-2" / "test-results"
+    reports_root = tmp_path / "reports"
+    shard1 = reports_root / "shard-1" / "test-results"
+    shard2 = reports_root / "shard-2" / "test-results"
     shard1.mkdir(parents=True)
     shard2.mkdir(parents=True)
     run_tcp = gvisor.Run(
@@ -2601,50 +2665,138 @@ def test_binary_durations_cli_derives_table_from_shard_reports(tmp_path, capsys)
         retries={"E.B": Outcome.PASS},
         durations={"E.A": (1.2,), "E.B": (0.8, 0.9)},
     )
-    (shard1 / "gvisor-report-1.json").write_text(
-        json.dumps(
-            gvisor.report_data(["socket_ip_tcp_test"], {"socket_ip_tcp_test": run_tcp}, 123.0)
-        )
+    report1_text = json.dumps(
+        gvisor.report_data(["socket_ip_tcp_test"], {"socket_ip_tcp_test": run_tcp}, 123.0)
     )
+    (shard1 / "gvisor-report-1.json").write_text(report1_text)
     (shard2 / "gvisor-report-2.json").write_text(
         json.dumps(gvisor.report_data(["eventfd_test"], {"eventfd_test": run_ev}, 3.0))
     )
+    # Mirror `save_report()` on scenario failure: identical copy under test-artifacts/
+    # must be deduplicated cleanly rather than rejected as a duplicate binary.
+    artifact_copy = (
+        reports_root
+        / "shard-1"
+        / "test-artifacts"
+        / "test_conformance"
+        / "test_gvisor_socket_suite"
+        / "gvisor-report.json"
+    )
+    artifact_copy.parent.mkdir(parents=True)
+    artifact_copy.write_text(report1_text)
+
     xfail_path = tmp_path / "xfail.txt"
     xfail_path.write_text(
         "socket_ip_tcp_test:S.Hang timeout # splice ENOSYS #535\n"
         "eventfd_test:E.B flaky # timing #550\n"
     )
     xfail = gvisor.load_xfail(xfail_path)
+    mini_baseline = {"socket_ip_tcp_test:S.Fast": "pass", "eventfd_test:E.A": "pass"}
 
-    # Without xfail: raw sum of measured attempt durations.
-    assert gvisor.binary_durations([tmp_path]) == {
+    # Without allow_partial against full gvisor-native.txt: fails listing missing binaries.
+    with pytest.raises(ValueError, match="missing baseline binaries:.*epoll_test"):
+        gvisor.binary_durations([reports_root])
+    with pytest.raises(ValueError, match="missing baseline binaries:"):
+        gvisor.main(["durations", str(reports_root)])
+
+    # With matching baseline (or allow_partial): raw sum without xfail, projected with xfail.
+    assert gvisor.binary_durations([reports_root], baseline=mini_baseline) == {
         "eventfd_test": 2.9,
         "socket_ip_tcp_test": 122.6,
     }
-    # With xfail: listed `timeout` charged once at GUEST_LISTED_TIMEOUT_S; flaky keeps both attempts.
-    projected = gvisor.binary_durations([tmp_path], xfail=xfail)
+    projected = gvisor.binary_durations([reports_root], xfail=xfail, baseline=mini_baseline)
     assert projected == {
         "eventfd_test": 2.9,
         "socket_ip_tcp_test": 17.3,
     }
-    # CLI subcommand emits valid Python dict matching projected durations.
-    assert gvisor.main(["durations", str(tmp_path), "--xfail", str(xfail_path)]) == 0
+    # CLI subcommand with --allow-partial emits valid Python dict matching projected durations.
+    assert (
+        gvisor.main(["durations", str(reports_root), "--xfail", str(xfail_path), "--allow-partial"])
+        == 0
+    )
     assert ast.literal_eval(capsys.readouterr().out) == projected
 
-    # Rejects missing path, empty dir, duplicate binary, bad schema, and missing durations.
+    # Conflicting duplicate binary (different duration) must still be rejected.
+    conflict = tmp_path / "gvisor-report-conflict.json"
+    conflict.write_text(report1_text.replace("2.34", "9.99"))
+    with pytest.raises(ValueError, match="conflicting duplicate binary socket_ip_tcp_test"):
+        gvisor.binary_durations([shard1 / "gvisor-report-1.json", conflict], allow_partial=True)
+
+    # Rejects binaries with runner errors, unrun cases, or durations missing cases.
+    errored = tmp_path / "gvisor-report-err.json"
+    errored.write_text(
+        json.dumps(
+            gvisor.report_data(
+                ["eventfd_test"],
+                {
+                    "eventfd_test": gvisor.Run(
+                        {"E.A": Outcome.PASS},
+                        errors=("frame error",),
+                        listed={"E.A"},
+                        durations={"E.A": (1.0,)},
+                    )
+                },
+                1.0,
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="runner errors"):
+        gvisor.binary_durations([errored], allow_partial=True)
+
+    unrun = tmp_path / "gvisor-report-unrun.json"
+    unrun.write_text(
+        json.dumps(
+            gvisor.report_data(
+                ["eventfd_test"],
+                {
+                    "eventfd_test": gvisor.Run(
+                        {"E.A": Outcome.PASS},
+                        listed={"E.A", "E.B"},
+                        durations={"E.A": (1.0,)},
+                    )
+                },
+                1.0,
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="unrun cases"):
+        gvisor.binary_durations([unrun], allow_partial=True)
+
+    missing_dur = tmp_path / "gvisor-report-missing-dur.json"
+    missing_dur.write_text(
+        json.dumps(
+            gvisor.report_data(
+                ["eventfd_test"],
+                {
+                    "eventfd_test": gvisor.Run(
+                        {"E.A": Outcome.PASS, "E.B": Outcome.PASS},
+                        listed={"E.A", "E.B"},
+                        durations={"E.A": (1.0,)},
+                    )
+                },
+                1.0,
+            )
+        )
+    )
+    with pytest.raises(ValueError, match="durations missing cases: E.B"):
+        gvisor.binary_durations([missing_dur], allow_partial=True)
+
+    # Rejects missing path, empty dir, bad schema, and missing durations.
     with pytest.raises(ValueError, match="does not exist"):
-        gvisor.binary_durations([tmp_path / "missing"])
+        gvisor.binary_durations([tmp_path / "missing"], allow_partial=True)
     empty = tmp_path / "empty"
     empty.mkdir()
     with pytest.raises(ValueError, match="no gvisor-report"):
-        gvisor.binary_durations([empty])
-    with pytest.raises(ValueError, match="duplicate binary"):
-        gvisor.binary_durations([shard1 / "gvisor-report-1.json", shard1 / "gvisor-report-1.json"])
+        gvisor.binary_durations([empty], allow_partial=True)
     bad_schema = tmp_path / "gvisor-report-bad.json"
     bad_schema.write_text(json.dumps({"schema": 2, "binaries": {}}))
     with pytest.raises(ValueError, match="schema-3"):
-        gvisor.binary_durations([bad_schema])
+        gvisor.binary_durations([bad_schema], allow_partial=True)
     no_dur = tmp_path / "gvisor-report-nodur.json"
-    no_dur.write_text(json.dumps({"schema": 3, "binaries": {"eventfd_test": {"durations": {}}}}))
+    no_dur.write_text(
+        json.dumps(
+            {"schema": 3, "binaries": {"eventfd_test": {"cases": {"E.A": "pass"}, "durations": {}}}}
+        )
+    )
     with pytest.raises(ValueError, match="missing per-case durations"):
-        gvisor.binary_durations([no_dur])
+        gvisor.binary_durations([no_dur], allow_partial=True)

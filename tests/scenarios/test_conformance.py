@@ -125,9 +125,10 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts, request, pytestconfig):
     and a 60 s outer per-case watchdog (`gvisor.GUEST_CASE_TIMEOUT_S`; 15 s
     in `gvisor.GUEST_LISTED_TIMEOUT_S` for cases listed as `timeout`; the
     native reference runner keeps 300 s in `gvisor.CASE_TIMEOUT_S`). Every
-    unlisted TIMEOUT and every flaky FAIL or TIMEOUT is retried once; the
-    retry decides while the first attempt and per-case attempt durations stay
-    in gvisor-report.json. Cases listed as `timeout` run once with no retry.
+    TIMEOUT not listed as `timeout`, and every flaky FAIL, is retried once;
+    the retry decides while the first attempt and per-case attempt durations
+    stay in gvisor-report.json. Cases listed as `timeout` run once with no
+    retry.
     Every native baseline pass must pass minus reviewed entries in
     tests/conformance/gvisor-xfail.txt; ERRORs, missing results and stale
     xfails are never excused.

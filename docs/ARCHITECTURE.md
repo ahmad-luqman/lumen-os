@@ -14154,17 +14154,18 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     enough that no slow pass meets it while bounding hung cases. The shorter
     15 s watchdog for listed `timeout` cases is safe under the busy-host rule
     because a slower host can only produce the same listed TIMEOUT outcome,
-    never a red failure, while a fixed case that starts passing finishes well
-    inside it and fails the gate as a stale entry. Each attempt's duration is
-    recorded in `gvisor-report.json` (and the slowest cases per binary are
-    printed on the live progress line).
+    never a red failure; a fixed case that takes over 15 s on a slow host
+    stays TIMEOUT and green, so stale detection waits for a faster run (it
+    never goes red). Each attempt's duration is recorded in
+    `gvisor-report.json` (and the slowest cases per binary are printed on the
+    live progress line).
     - **Outcomes:** PASS, FAIL, SKIP, TIMEOUT and ERROR (a crash, or a
       case that started and never finished).
-    - **Reruns:** every unlisted TIMEOUT runs once more, and so does a FAIL
-      or TIMEOUT under a `flaky` entry; the rerun decides, whatever it gives.
+    - **Reruns:** every TIMEOUT not listed as `timeout` runs once more, and so
+      does a FAIL under a `flaky` entry; the rerun decides, whatever it gives.
       A case explicitly listed as `timeout` runs once with no rerun (#550:
-      the rerun exists to show that an unlisted hang is deterministic). The
-      first attempt is kept only in the report.
+      the rerun exists to show that a non-`timeout` hang is deterministic).
+      The first attempt is kept only in the report.
   - **`tests/conformance/gvisor-xfail.txt`:** each entry carries a case,
     a kind, a reason and an issue. The kinds: `fail` (the default, allows
     FAIL), `skip` (allows SKIP), `timeout` (allows TIMEOUT on a single
@@ -14179,17 +14180,23 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     the 34 binaries 4 ways (`LUMEN_GVISOR_SHARD=i/4`, greedy longest-first by
     measured per-binary duration in `gvisor_guest.BINARY_DURATIONS_S`, with
     `DEFAULT_BINARY_DURATION_S` for unmeasured binaries, #550; unsharded stays
-    the local default; refresh the table from downloaded heavy shard reports
-    with `PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor durations
-    <downloaded heavy-results dir>`), comparing only the active shard's
-    binaries and uploading `gvisor-report-<i>.json` plus a shard JUnit XML
-    carrying `<property name="shard" value="i/4"/>` on the testcase. A
-    downstream `heavy-gate` job downloads and merges the shard JUnit XMLs
-    (`merge-junit`, failing on any missing shard) and runs
-    `status --check --tier heavy`, which passes the heavy row only when every
-    shard `1..n` ran on clean HEAD and passed. The self-tests are
-    `harness:test_gvisor::test_a_timed_out_case_is_run_once_more` and
-    `harness:test_gvisor::test_a_flaky_entry_covers_a_fail_or_timeout_never_an_error`.
+    the local default; see `lumen_harness/gvisor_guest.py`'s module docstring
+    for how to refresh the table from downloaded heavy shard reports),
+    comparing only the active shard's binaries and uploading
+    `gvisor-report-<i>.json` plus a shard JUnit XML carrying
+    `<property name="shard" value="i/4"/>` on the testcase. A downstream
+    `heavy-gate` job downloads and merges the shard JUnit XMLs (`merge-junit`,
+    failing on any missing shard) and runs `status --check --tier heavy`,
+    which passes the heavy row only when every shard `1..n` ran on clean HEAD
+    and passed. The self-tests are
+    `harness:test_gvisor::test_a_timed_out_case_is_run_once_more`,
+    `harness:test_gvisor::test_a_flaky_entry_covers_a_fail_or_timeout_never_an_error`,
+    `harness:test_gvisor::test_listed_timeout_runs_once_with_shorter_guest_watchdog_and_no_retry`,
+    `harness:test_gvisor::test_shard_split_balances_checked_in_durations_and_handles_missing_binaries`,
+    `harness:test_gvisor::test_binary_durations_cli_derives_table_from_shard_reports`,
+    `harness:test_gvisor::test_wait_group_gone_waits_for_live_members_and_ignores_linux_zombies`,
+    `harness:test_gvisor::test_native_runner_kill_and_wait_order_and_live_group_error`, and
+    `harness:test_libctest::test_run_native_waits_for_killed_group_after_reap_and_surfaces_live_group_error`.
 - **Which gates need the heavy tier (D0).** The tier (`tier = "heavy"`,
   `@pytest.mark.heavy`, `make test-heavy`, `status.py --tier`, a KVM-only
   workflow) is implemented by #486 as described in this section.
