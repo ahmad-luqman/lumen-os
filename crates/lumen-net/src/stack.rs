@@ -200,7 +200,10 @@ struct Entry {
     bind_order: u64,
     remote_mss: u16,
     time_wait_until: Option<Instant>,
-    time_wait_acked: bool,
+    /// Set once a segment acknowledging the peer's FIN has reached the device
+    /// (sent in `Closing` or `TimeWait`); only meaningful together with
+    /// `fin_received`; read by `reap_orphans` only in `TimeWait`.
+    fin_ack_sent: bool,
     last_arrival: Instant,
     keep_deadline: Option<Instant>,
     // Closed TCP sockets removed before a destructive smoltcp reset keep their
@@ -282,7 +285,7 @@ impl Entry {
             bind_order: 0,
             remote_mss: 536,
             time_wait_until: None,
-            time_wait_acked: false,
+            fin_ack_sent: false,
             last_arrival: Instant::ZERO,
             keep_deadline: None,
             retired: None,
@@ -1718,7 +1721,7 @@ impl<D: NetDevice> Stack<D> {
                 if e.orphan_aborted
                     || egress_ok
                         && (state == tcp::State::Closed && socket.remote_endpoint().is_none()
-                            || state == tcp::State::TimeWait && e.time_wait_acked)
+                            || state == tcp::State::TimeWait && e.fin_ack_sent)
                 {
                     self.remove(e.id, state == tcp::State::TimeWait, now);
                 }
@@ -2065,9 +2068,16 @@ impl<D: NetDevice> Stack<D> {
                 if let Some((local, remote)) = s.local_endpoint().zip(s.remote_endpoint())
                     && let Some(trace) = sent.iter().find(|t| t.tuple.local == local && t.tuple.remote == remote)
                 {
+                    let state = s.state();
                     e.sent = true;
-                    e.time_wait_acked |= s.state() == tcp::State::TimeWait;
-                    if e.options.keepalive && matches!(s.state(), tcp::State::Established | tcp::State::CloseWait) {
+                    // Closing is entered only from FinWait1 after the peer's FIN
+                    // arrived (smoltcp 0.14 tcp.rs:2008-2016), so every segment
+                    // sent there ACKs it; reap_orphans still requires TimeWait,
+                    // which smoltcp enters from Closing only on the ACK of our
+                    // FIN (tcp.rs:2030), so an orphan with our FIN
+                    // unacknowledged is never reaped.
+                    e.fin_ack_sent |= matches!(state, tcp::State::Closing | tcp::State::TimeWait);
+                    if e.options.keepalive && matches!(state, tcp::State::Established | tcp::State::CloseWait) {
                         e.keep_armed = s.keep_alive().map(|d| self.now + d);
                         // A real one-byte data segment stays in send_queue until
                         // ACKed; the probe's synthetic byte never enters it.

@@ -4750,12 +4750,13 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
   - **TIME-WAIT costs a port, not buffers.** smoltcp holds TIME-WAIT for
     10 s (`CLOSE_DELAY`, `socket/tcp.rs:301`). An orphan leaves its set
     after the first poll that finds it in TIME-WAIT and whose egress
-    didn't stop (so its last ACK went out), freeing its slot and crediting
-    its buffers, and leaves a port-table entry with that deadline, as
-    Linux's small time-wait buckets do. Otherwise every active close would
-    hold 128 KiB for 10 s: C8's 500 connections would need about 63 MiB.
-    A FIN retransmitted into that window gets a RST, not an ACK (a
-    deviation).
+    didn't stop (so its last ACK went out; in a simultaneous close the ACK
+    of the peer's FIN goes out in CLOSING and counts then, #559), freeing
+    its slot and crediting its buffers, and leaves a port-table entry with
+    that deadline, as Linux's small time-wait buckets do. Otherwise every
+    active close would hold 128 KiB for 10 s: C8's 500 connections would
+    need about 63 MiB. A FIN retransmitted into that window gets a RST, not
+    an ACK (a deviation).
 - **TCP options** (C5):
   - `TCP_NODELAY` turns Nagle off;
   - the keep-alive options as above, each stored and reported;
