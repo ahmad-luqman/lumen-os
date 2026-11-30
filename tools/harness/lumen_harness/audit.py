@@ -26,32 +26,65 @@ Binary checks (the built kernel ELFs):
   * No 64-bit absolute kernel addresses materialized with `movabs` (a sign of
     the large code model).
 
-Compiler checks (LLVM IR of the kernel crate, built separately):
-  * At least one smoltcp function definition is present. This covers the
-    smoltcp generics instantiated in the kernel crate, not functions compiled
-    in smoltcp's own rlib, which receive only the binary checks above.
-  * Module flag "Code Model" == 2 (kernel).
-  * Every function carries `noredzone`, `"frame-pointer"="all"` and target
-    features that disable SSE/SSE2.
-  * Every function carries inline stack probes (`"probe-stack"="inline-asm"`):
-    a frame bigger than a page touches each page in turn, so it can't jump
-    over a stack's guard page (hard rule 4).
+Compiler checks (LLVM IR of both the normal and `ktest` kernel builds and
+every Cargo dependency compiled for `x86_64-unknown-none`):
+  * Emitted into `build/audit-target` by appending `--emit=llvm-ir,link`
+    through Cargo's `--config` array merging. Both `Makefile` (kernel builds,
+    `audit`, and `test`) and `emit_kernel_ir` refuse rustflags environment
+    overrides.
+  * `--emit=llvm-ir` uses one codegen unit, so the audited CGU split differs
+    from the shipped build while the function attributes are the same.
+  * Prebuilt sysroot rlibs (`core`, `alloc`, `compiler_builtins`) are not
+    built by Cargo and receive only the binary checks above: their stack
+    probes and `noredzone` come from the target defaults, and precompiled
+    `core` has no forced frame pointers.
+  * Both kernel builds' IR (smoltcp generics instantiated in the kernel) and
+    `smoltcp`'s own crate IR define smoltcp functions, and required core
+    dependencies (`smoltcp`, `wasmi`, `rhai`, `ext4plus`) define functions.
+  * Every crate's module flag "Code Model" == 2 (kernel).
+  * Every function definition across both kernels and every Cargo dependency
+    carries an attribute group with `noredzone`, `"frame-pointer"="all"`,
+    target features that disable SSE/SSE2, and inline stack probes
+    (`"probe-stack"="inline-asm"`): a frame bigger than a page touches each
+    page in turn, so it can't jump over a stack's guard page (hard rule 4).
+  * `macro_rules!`-only, generic-only, or data-only dependency crates with
+    zero IR function definitions receive only the module "Code Model" check
+    plus an `llvm-nm --defined-only` cross-check proving their rlib defines
+    no `T`/`t`/`W`/`w`/`i` code symbols (not function-attribute checks).
 """
 
 from __future__ import annotations
 
+import filecmp
 import json
 import os
 import platform
 import re
 import subprocess
 import sys
+import tomllib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from . import BUILD_DIR, REPO_ROOT
 
+KERNEL_TARGET = "x86_64-unknown-none"
 KERNEL_BASE = 0xFFFFFFFF80000000
+KERNEL_BUILDS: tuple[tuple[str, ...], ...] = ((), ("ktest",))
+EMIT_RUSTFLAGS_CONFIG = f'target.{KERNEL_TARGET}.rustflags=["--emit=llvm-ir,link"]'
+FORBIDDEN_RUSTFLAGS_ENV = (
+    "RUSTFLAGS",
+    "CARGO_ENCODED_RUSTFLAGS",
+    "CARGO_BUILD_RUSTFLAGS",
+    "CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS",
+)
+REQUIRED_CODE_CRATES = ("smoltcp", "wasmi", "rhai", "ext4plus")
+
+DEFINE_LINE = re.compile(r"^define\b.*$", re.MULTILINE)
+DEFINE_ATTR_GROUP = re.compile(r"\)\s[^\{]*?(#\d+)\b")
+NM_CODE_SYMBOL = re.compile(r"^[0-9a-fA-F]+\s+[TtWwi]\s+(.+)$", re.MULTILINE)
 
 SIMD_REG = re.compile(r"%(?:[xyz]mm\d+|mm[0-7]|k[0-7])\b")
 SIMD_MNEMONICS = {
@@ -193,7 +226,7 @@ def check_smoltcp_symbols(nm: str) -> list[Finding]:
 
 
 def check_smoltcp_ir(ir: str) -> list[Finding]:
-    """Require a function definition naming the smoltcp crate root in kernel-crate IR."""
+    """Require a function definition naming the smoltcp crate root in the given crate's IR."""
     # Inspect function symbols only, not comments, declarations or metadata.
     # Anchor smoltcp at a crate root (v0 C or legacy _ZN), so a kernel module
     # with the same name cannot satisfy the check. v0 permits disambiguators
@@ -202,7 +235,7 @@ def check_smoltcp_ir(ir: str) -> list[Finding]:
     root = r"(?:^_ZN|C(?:s[0-9A-Za-z]*_)?)7smoltcp(?:\d|s[0-9A-Za-z]*_)"
     if any(re.search(root, quoted or bare) for quoted, bare in names):
         return []
-    return [Finding("smoltcp", "no smoltcp function definition in the kernel-crate IR")]
+    return [Finding("smoltcp", "no smoltcp function definition in the crate IR")]
 
 
 def check_image_bounds(readobj: str, nm: str) -> list[Finding]:
@@ -296,55 +329,372 @@ def check_fixup_sections(readobj: str, nm: str) -> list[Finding]:
     return findings
 
 
-def check_ir(ir: str) -> list[Finding]:
-    """Check LLVM IR (`--emit=llvm-ir`) of the kernel crate."""
+@dataclass(frozen=True)
+class CrateIr:
+    """One crate's emitted LLVM IR file from the kernel target build."""
+
+    crate: str
+    name: str
+    path: Path
+    is_kernel: bool = False
+    rlib: Path | None = None
+
+
+@dataclass(frozen=True)
+class IrAuditResult:
+    """Summary of LLVM IR checks across the kernel and dependency crates."""
+
+    findings: list[Finding]
+    crates_with_code: int
+    total_defs: int
+    zero_define_crates: tuple[str, ...]
+
+
+def rlib_code_symbols(nm_output: str) -> list[str]:
+    """Return defined code (`T`/`t`/`W`/`w`/`i`) symbol names from `llvm-nm --defined-only`."""
+    return NM_CODE_SYMBOL.findall(nm_output)
+
+
+def check_ir(
+    ir: str, *, crate: str | None = None, require_defines: bool = True
+) -> tuple[list[Finding], int]:
+    """Check LLVM IR (`--emit=llvm-ir`) of one crate, returning `(findings, define_count)`."""
+    prefix = f"{crate}: " if crate else ""
     findings: list[Finding] = []
     if not re.search(r'!"Code Model", i32 2\}', ir):
-        findings.append(Finding("code-model", "LLVM module flag 'Code Model' is not kernel (2)"))
+        findings.append(
+            Finding("code-model", f"{prefix}LLVM module flag 'Code Model' is not kernel (2)")
+        )
     groups = dict(re.findall(r"^attributes (#\d+) = \{(.*)\}$", ir, re.MULTILINE))
-    defines = re.findall(r"^define .*?\)\s.*?(#\d+)", ir, re.MULTILINE)
-    if not defines:
-        findings.append(Finding("ir", "no function definitions found in IR"))
-    for group in sorted(set(defines)):
+    define_lines = DEFINE_LINE.findall(ir)
+    if not define_lines:
+        if require_defines:
+            findings.append(Finding("ir", f"{prefix}no function definitions found in IR"))
+        return findings, 0
+    seen_groups: set[str] = set()
+    for line in define_lines:
+        m = DEFINE_ATTR_GROUP.search(line)
+        if not m:
+            findings.append(
+                Finding("ir", f"{prefix}function definition lacks attribute group: {line[:80]}")
+            )
+            continue
+        seen_groups.add(m.group(1))
+    for group in sorted(seen_groups):
         attrs = groups.get(group, "")
         if "noredzone" not in attrs:
-            findings.append(Finding("red-zone", f"attribute group {group} lacks noredzone"))
+            findings.append(Finding("red-zone", f"{prefix}attribute group {group} lacks noredzone"))
         if '"frame-pointer"="all"' not in attrs:
             findings.append(
-                Finding("frame-pointer", f"attribute group {group} lacks frame pointers")
+                Finding("frame-pointer", f"{prefix}attribute group {group} lacks frame pointers")
             )
         feats = re.search(r'"target-features"="([^"]*)"', attrs)
         feat_set = set(feats.group(1).split(",")) if feats else set()
         if not {"-sse", "-sse2"} <= feat_set:
-            findings.append(Finding("simd", f"attribute group {group} does not disable SSE/SSE2"))
+            findings.append(
+                Finding("simd", f"{prefix}attribute group {group} does not disable SSE/SSE2")
+            )
         if '"probe-stack"="inline-asm"' not in attrs:
             findings.append(
-                Finding("stack-probe", f"attribute group {group} lacks inline stack probes")
+                Finding("stack-probe", f"{prefix}attribute group {group} lacks inline stack probes")
             )
-    return findings
+    return findings, len(define_lines)
 
 
-def emit_kernel_ir() -> str:
-    """Emit normal-kernel crate IR, including generics it instantiates, not dependency IR."""
-    overrides = sorted(name for name in os.environ if name.startswith("SMOLTCP_"))
-    if overrides:
-        raise SystemExit(
-            "audit: smoltcp configuration is pinned in Cargo.toml; unset " + ", ".join(overrides)
+def check_crate_irs(
+    crates: Sequence[CrateIr], *, nm: str, expected_kernels: int = 1
+) -> IrAuditResult:
+    """Check LLVM IR across kernel and Cargo dependency crates, reading one `.ll` at a time.
+
+    Requirements enforced:
+      * Exactly `expected_kernels` kernel crate IRs, each with definitions and a
+        smoltcp crate-root definition.
+      * Every crate passes `check_ir` (finding details prefixed with `c.path.stem`
+        so duplicate builds and path packages stay distinguishable).
+      * A dependency crate with zero IR definitions is allowed only if its rlib
+        exists and `llvm-nm --defined-only` shows no `T`/`t`/`W`/`w`/`i` code
+        symbols; such crates receive only the module code-model check and this
+        cross-check.
+      * At least one dependency crate defines functions, every crate in
+        `REQUIRED_CODE_CRATES` defines functions, and `smoltcp`'s own crate IR
+        defines a smoltcp-rooted function.
+    """
+    findings: list[Finding] = []
+    kernel_count = 0
+    crates_with_code = 0
+    total_defs = 0
+    dep_crates_with_defs: set[str] = set()
+    zero_define_crates: list[str] = []
+    for c in crates:
+        stem = c.path.stem
+        ir = c.path.read_text()
+        crate_findings, n_defs = check_ir(ir, crate=stem, require_defines=c.is_kernel)
+        findings += crate_findings
+        if n_defs:
+            crates_with_code += 1
+            total_defs += n_defs
+        if c.is_kernel:
+            kernel_count += 1
+            for f in check_smoltcp_ir(ir):
+                findings.append(Finding(f.check, f"{stem}: {f.detail}"))
+            continue
+        if n_defs:
+            dep_crates_with_defs.add(c.crate)
+            if c.crate == "smoltcp" and check_smoltcp_ir(ir):
+                findings.append(
+                    Finding("smoltcp", f"{stem}: no smoltcp function definition in crate IR")
+                )
+        else:
+            if c.rlib is None or not c.rlib.is_file():
+                findings.append(
+                    Finding(
+                        "ir",
+                        f"{stem}: zero definitions in IR and no rlib to verify symbols",
+                    )
+                )
+            else:
+                proc = subprocess.run(
+                    [nm, "--defined-only", str(c.rlib)],
+                    text=True,
+                    capture_output=True,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    err = proc.stderr.strip() or f"exit {proc.returncode}"
+                    raise SystemExit(f"audit: {nm} failed on {c.rlib}: {err}")
+                code_syms = rlib_code_symbols(proc.stdout)
+                if code_syms:
+                    findings.append(
+                        Finding(
+                            "ir",
+                            f"{stem}: zero definitions in IR but rlib defines "
+                            f"{len(code_syms)} code symbol(s) (e.g. {code_syms[0]})",
+                        )
+                    )
+                else:
+                    zero_define_crates.append(c.name)
+    if kernel_count != expected_kernels:
+        findings.append(
+            Finding("ir", f"expected {expected_kernels} kernel crate IR(s), found {kernel_count}")
         )
+    if not len(dep_crates_with_defs):
+        findings.append(Finding("ir", "no dependency crate IR with function definitions checked"))
+    for req in REQUIRED_CODE_CRATES:
+        if req not in dep_crates_with_defs:
+            check = "smoltcp" if req == "smoltcp" else "ir"
+            findings.append(
+                Finding(check, f"required dependency crate {req!r} has no audited definitions")
+            )
+    return IrAuditResult(
+        findings=findings,
+        crates_with_code=crates_with_code,
+        total_defs=total_defs,
+        zero_define_crates=tuple(sorted(zero_define_crates)),
+    )
+
+
+def check_cargo_config(config_path: Path | None = None) -> None:
+    """Refuse unsupported rustflags scopes in `.cargo/config.toml`."""
+    path = config_path or (REPO_ROOT / ".cargo/config.toml")
+    data = tomllib.loads(path.read_text())
+    build = data.get("build", {})
+    if isinstance(build, dict) and "rustflags" in build:
+        raise SystemExit(
+            f"audit: unsupported [build] rustflags in {path}; "
+            f"put kernel flags under [target.{KERNEL_TARGET}]"
+        )
+    targets = data.get("target", {})
+    if not isinstance(targets, dict):
+        raise SystemExit(f"audit: unexpected [target] table in {path}")
+    for key, section in targets.items():
+        if not isinstance(section, dict) or "rustflags" not in section:
+            continue
+        if key.startswith("cfg("):
+            raise SystemExit(
+                f"audit: unsupported [target.{key!r}] rustflags in {path}; "
+                f"put kernel flags under [target.{KERNEL_TARGET}]"
+            )
+        if key == KERNEL_TARGET and not isinstance(section["rustflags"], list):
+            raise SystemExit(
+                f"audit: [target.{KERNEL_TARGET}].rustflags in {path} must be a list "
+                "so Cargo can merge --config rustflags"
+            )
+
+
+def _crate_label(msg: dict[str, Any]) -> tuple[str, str]:
+    target = msg.get("target")
+    if not isinstance(target, dict) or not isinstance(target.get("name"), str):
+        raise SystemExit(f"audit: malformed Cargo compiler-artifact message: {msg!r}")
+    crate = target["name"]
+    pkg_id = str(msg.get("package_id", ""))
+    tail = pkg_id.rsplit("#", 1)[-1]
+    name = f"{crate}@{tail.rsplit('@', 1)[-1]}" if "@" in tail else crate
+    return crate, name
+
+
+def _check_ll_fresh_and_single_cgu(ll: Path, ref_paths: Sequence[Path], label: str) -> None:
+    """Reject multi-CGU `.rcgu.ll` siblings or a `.ll` older than its build inputs/metadata."""
+    rcgus = sorted(ll.parent.glob(f"{ll.stem}.*.rcgu.ll"))
+    if rcgus:
+        sample = ", ".join(p.name for p in rcgus[:3])
+        raise SystemExit(
+            f"audit: unexpected multi-CGU LLVM IR for {label}: {sample} "
+            "(delete build/audit-target and re-run)"
+        )
+    ll_mtime = ll.stat().st_mtime_ns
+    for ref in ref_paths:
+        if ll_mtime < ref.stat().st_mtime_ns:
+            raise SystemExit(f"audit: stale LLVM IR for {label}: {ll} is older than {ref}")
+
+
+def _match_bin_ir(exe: Path, deps_dir: Path, crate_ident: str, label: str) -> Path:
+    """Resolve the exact `deps/<ident>-<hash>.ll` matching Cargo's linked binary."""
+    exe_resolved = exe.resolve()
+    if not exe_resolved.is_file():
+        raise SystemExit(f"audit: kernel binary missing: {exe}")
+    exe_size = exe_resolved.stat().st_size
+    matches: list[Path] = []
+    for cand in deps_dir.glob(f"{crate_ident}-*"):
+        if cand.suffix or not cand.is_file():
+            continue
+        if os.path.samefile(exe_resolved, cand) or (
+            cand.stat().st_size == exe_size and filecmp.cmp(exe_resolved, cand, shallow=False)
+        ):
+            matches.append(cand)
+    if not matches:
+        raise SystemExit(f"audit: no deps binary matching {exe}")
+    cand = max(matches, key=lambda p: p.stat().st_mtime_ns)
+    ll = cand.with_suffix(".ll")
+    if not ll.is_file():
+        raise SystemExit(f"audit: missing LLVM IR for {crate_ident}: {ll}")
+    dep_info = cand.with_suffix(".d")
+    refs = [dep_info] if dep_info.is_file() else [cand]
+    _check_ll_fresh_and_single_cgu(ll, refs, label)
+    return ll
+
+
+def _dedupe_and_sort_crates(crates: Sequence[CrateIr]) -> list[CrateIr]:
+    seen: set[Path] = set()
+    unique: list[CrateIr] = []
+    for item in crates:
+        resolved = item.path.resolve()
+        if resolved not in seen:
+            seen.add(resolved)
+            unique.append(item)
+    return sorted(unique, key=lambda c: (not c.is_kernel, c.name, c.path.name))
+
+
+def _parse_build_artifacts(stdout: str, target_dir: Path) -> list[CrateIr]:
+    """Parse one Cargo `--message-format=json` build's target artifacts into `CrateIr`s."""
+    release_dir = (target_dir / KERNEL_TARGET / "release").resolve()
+    deps_dir = release_dir / "deps"
+    crates: list[CrateIr] = []
+    for line in stdout.splitlines():
+        if not line.strip():
+            continue
+        msg = json.loads(line)
+        if msg.get("reason") != "compiler-artifact":
+            continue
+        filenames = [Path(f) for f in msg.get("filenames", [])]
+        if not any(f.resolve().is_relative_to(release_dir) for f in filenames):
+            continue
+        crate, label = _crate_label(msg)
+        kinds = msg["target"].get("kind", [])
+        rlibs = [f for f in filenames if f.suffix == ".rlib"]
+        if rlibs:
+            rmetas = [f for f in filenames if f.suffix == ".rmeta" and f.is_file()]
+            for rlib in rlibs:
+                stem = rlib.stem.removeprefix("lib")
+                ll = rlib.parent / f"{stem}.ll"
+                if not ll.is_file():
+                    raise SystemExit(f"audit: missing LLVM IR for {label}: {ll}")
+                # rustc writes .d and .rmeta before emitting .ll, and archives
+                # .rlib after codegen; fall back to .rlib when neither exists.
+                dep_info = rlib.parent / f"{stem}.d"
+                refs = [p for p in (*rmetas, dep_info) if p.is_file()] or [rlib]
+                _check_ll_fresh_and_single_cgu(ll, refs, label)
+                crates.append(CrateIr(crate=crate, name=label, path=ll, is_kernel=False, rlib=rlib))
+        elif "bin" in kinds and msg.get("executable"):
+            crate_ident = crate.replace("-", "_")
+            ll = _match_bin_ir(Path(msg["executable"]), deps_dir, crate_ident, label)
+            crates.append(CrateIr(crate=crate, name=label, path=ll, is_kernel=True))
+        else:
+            raise SystemExit(
+                f"audit: unexpected target artifact for {label} ({kinds}): {filenames}"
+            )
+    unique_kernels = {c.path.resolve() for c in crates if c.is_kernel}
+    if len(unique_kernels) != 1:
+        raise SystemExit(f"audit: expected 1 kernel binary LLVM IR, found {len(unique_kernels)}")
+    if not any(not c.is_kernel for c in crates):
+        raise SystemExit("audit: no dependency LLVM IR produced")
+    return crates
+
+
+def parse_cargo_ir_artifacts(stdout: str, target_dir: Path) -> list[CrateIr]:
+    """Map Cargo's `--message-format=json` target artifacts to their emitted `.ll` files.
+
+    Host artifacts (build scripts, proc macros, and their dependencies under
+    `<target_dir>/release/`) are excluded; every artifact compiled for
+    `x86_64-unknown-none` must have a fresh single-CGU `.ll` file. Prebuilt
+    sysroot rlibs (`core`, `alloc`, `compiler_builtins`) are not built by Cargo
+    and have no entries.
+    """
+    return _dedupe_and_sort_crates(_parse_build_artifacts(stdout, target_dir))
+
+
+def emit_kernel_ir(feature_sets: Sequence[Sequence[str]] = KERNEL_BUILDS) -> list[CrateIr]:
+    """Emit LLVM IR for the kernel build(s) and every Cargo dependency for `x86_64-unknown-none`.
+
+    Appends `--emit=llvm-ir,link` via Cargo's `--config` array merging so the
+    audited build inherits `.cargo/config.toml` directly (refusing rustflags
+    environment overrides and unsupported config scopes). `--emit=llvm-ir`
+    forces a single codegen unit, so the CGU split differs from the shipped
+    build while the function attributes match. Prebuilt sysroot rlibs (`core`,
+    `alloc`, `compiler_builtins`) are not compiled by Cargo and receive only
+    the ELF binary checks.
+    """
+    smoltcp_overrides = sorted(name for name in os.environ if name.startswith("SMOLTCP_"))
+    if smoltcp_overrides:
+        raise SystemExit(
+            "audit: smoltcp configuration is pinned in Cargo.toml; unset "
+            + ", ".join(smoltcp_overrides)
+        )
+    rustflags_overrides = [name for name in FORBIDDEN_RUSTFLAGS_ENV if name in os.environ]
+    if rustflags_overrides:
+        raise SystemExit(
+            "audit: kernel rustflags are pinned in .cargo/config.toml; unset "
+            + ", ".join(rustflags_overrides)
+        )
+    check_cargo_config()
     target_dir = BUILD_DIR / "audit-target"
     env = dict(os.environ, CARGO_TARGET_DIR=str(target_dir))
-    subprocess.run(
-        ["cargo", "rustc", "-q", "-p", "lumen-kernel", "--target", "x86_64-unknown-none",
-         "--release", "--", "--emit=llvm-ir"],
-        check=True, cwd=REPO_ROOT, env=env,
-    )  # fmt: skip
-    lls = sorted(
-        (target_dir / "x86_64-unknown-none/release/deps").glob("lumen_kernel-*.ll"),
-        key=lambda p: p.stat().st_mtime,
-    )
-    if not lls:
-        raise SystemExit("audit: no LLVM IR produced")
-    return lls[-1].read_text()
+    raw: list[CrateIr] = []
+    for features in feature_sets:
+        cmd = [
+            "cargo",
+            "build",
+            "-q",
+            "-p",
+            "lumen-kernel",
+            "--target",
+            KERNEL_TARGET,
+            "--release",
+            "--message-format=json",
+            "--config",
+            EMIT_RUSTFLAGS_CONFIG,
+        ]
+        if features:
+            cmd += ["--features", ",".join(features)]
+        proc = subprocess.run(
+            cmd,
+            check=True,
+            cwd=REPO_ROOT,
+            env=env,
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        raw += _parse_build_artifacts(proc.stdout, target_dir)
+    return _dedupe_and_sort_crates(raw)
 
 
 def run_audit(kernels: list[Path]) -> int:
@@ -369,10 +719,20 @@ def run_audit(kernels: list[Path]) -> int:
         status = "ok" if not found else f"{len(found)} finding(s)"
         print(f"audit: {k}: {n_insns} instructions scanned, {status}")
         total += found
-    ir = emit_kernel_ir()
-    ir_findings = check_ir(ir) + check_smoltcp_ir(ir)
-    print(f"audit: LLVM IR: {'ok' if not ir_findings else f'{len(ir_findings)} finding(s)'}")
-    total += ir_findings
+    crates = emit_kernel_ir()
+    ir_result = check_crate_irs(crates, expected_kernels=len(KERNEL_BUILDS), nm=nm)
+    ir_status = "ok" if not ir_result.findings else f"{len(ir_result.findings)} finding(s)"
+    zero_note = (
+        f"; zero-define: {', '.join(ir_result.zero_define_crates)}"
+        if ir_result.zero_define_crates
+        else ""
+    )
+    print(
+        f"audit: LLVM IR: {len(crates)} crates "
+        f"({ir_result.crates_with_code} with code, {ir_result.total_defs} functions{zero_note}), "
+        f"{ir_status}"
+    )
+    total += ir_result.findings
     results = BUILD_DIR / "test-results"
     results.mkdir(parents=True, exist_ok=True)
     (results / "audit.json").write_text(json.dumps({"flags": not total}) + "\n")

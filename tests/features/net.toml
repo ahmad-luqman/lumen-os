@@ -18,7 +18,7 @@ tests = [
     "ktest:lumen_kernel::ktest::smoltcp_links_and_echoes_over_loopback",
     "harness:test_audit::test_smoltcp_requires_a_defined_elf_symbol",
     "harness:test_audit::test_smoltcp_requires_an_ir_definition",
-    "harness:test_audit::test_audit_requires_smoltcp_in_each_elf_and_kernel_ir[*]",
+    "harness:test_audit::test_audit_requires_smoltcp_in_each_elf_kernel_and_dep_ir[*]",
     "harness:test_audit::test_make_rejects_smoltcp_environment_overrides[*]",
     "harness:test_audit::test_emit_kernel_ir_rejects_smoltcp_environment_overrides[*]",
     "harness:test_audit::test_cargo_config_has_no_smoltcp_overrides",

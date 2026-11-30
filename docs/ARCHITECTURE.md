@@ -1367,7 +1367,19 @@ in it); on a #DF the verdict is hedged (nothing sets CR2 on one, and the
 state it saves is not architecturally defined). A nested crash in the
 reporter names a guard page only if CR2 changed since the report began.
 Inline stack probes are the `x86_64-unknown-none` default, so every crate
-gets them; `make audit` checks the kernel crate's IR. A frame bigger than a
+gets them; `make audit` checks the LLVM IR of both the normal and `ktest`
+kernel builds and every Cargo dependency compiled for `x86_64-unknown-none`
+(#470, appending `--emit=llvm-ir,link` through Cargo's `--config` array
+merging — `--emit=llvm-ir` uses one codegen unit so the CGU split differs from
+the shipped build while attributes match — and refusing rustflags environment
+overrides in `Makefile` for kernel builds, `audit`, and `test`, and in
+`emit_kernel_ir`; `macro_rules!`-only, generic-only, or data-only crates with
+zero IR definitions get only the module code-model check plus an
+`llvm-nm --defined-only` check that their rlib defines no `T`/`t`/`W`/`w`/`i`
+code symbols; prebuilt sysroot rlibs `core`, `alloc`, and `compiler_builtins`
+are not built by Cargo and receive only the binary checks, relying on target
+defaults for stack probes and `noredzone`, and precompiled `core` has no
+forced frame pointers). A frame bigger than a
 page therefore can't jump over a guard page (`crash bigframe` faults in it
 with a sparse 16 KiB frame).
 
@@ -4160,9 +4172,19 @@ budget: `lo` uses 2 of 2 addresses (127.0.0.1/8, ::1/128), `eth0` 1
 address and 1 of 2 routes, and a third address on `lo` needs a larger
 budget. smoltcp's `build.rs` lets `SMOLTCP_*` environment variables
 override these limits, so `make` and `make audit` refuse to run with one
-set. The audit requires a defined `smoltcp::` symbol in both kernel ELFs
-and a smoltcp crate-root function definition in the kernel crate's IR;
-checking the IR of smoltcp's own rlib is #470. `crates/lumen-net`
+set. The audit requires a defined `smoltcp::` symbol in both kernel ELFs,
+a smoltcp crate-root function definition in both kernel builds' IR and in
+`smoltcp`'s own crate IR, and LLVM IR checks across both kernel builds and
+every Cargo dependency compiled for `x86_64-unknown-none` (#470; required
+code crates `smoltcp`, `wasmi`, `rhai`, and `ext4plus`; `--emit=llvm-ir` uses
+one codegen unit so the CGU split differs from the shipped build while
+attributes match; `Makefile` refuses rustflags environment overrides on kernel
+builds, `audit`, and `test`; zero-define `macro_rules!`-only/generic/data
+crates get only the code-model check plus an `llvm-nm --defined-only` rlib
+check for no `T`/`t`/`W`/`w`/`i` code symbols; prebuilt sysroot rlibs `core`,
+`alloc`, and `compiler_builtins` receive only the binary checks — their stack
+probes and `noredzone` come from target defaults and precompiled `core` has no
+forced frame pointers). `crates/lumen-net`
 (#459's PR 2, host-tested) puts Linux socket semantics on it; one kernel
 thread drives it. The evidence is on #450: the smoltcp spike (A10, #459),
 the census (A2, #451, `tests/linux/m9-census.toml`), the fixture (A4,

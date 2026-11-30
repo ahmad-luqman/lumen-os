@@ -15,6 +15,15 @@ ifneq ($(strip $(LUMEN_SMOLTCP_OVERRIDES)),)
 $(error smoltcp configuration is pinned in Cargo.toml; unset $(LUMEN_SMOLTCP_OVERRIDES))
 endif
 
+# Kernel codegen flags are pinned in .cargo/config.toml (hard rule 3).
+# Refuse rustflags overrides before `audit`/`test` and inside the kernel build
+# recipes so a kernel built with other flags is never produced (host tests and
+# WASM apps are unaffected).
+LUMEN_RUSTFLAGS_OVERRIDES := $(filter RUSTFLAGS CARGO_ENCODED_RUSTFLAGS CARGO_BUILD_RUSTFLAGS CARGO_TARGET_X86_64_UNKNOWN_NONE_RUSTFLAGS,$(.VARIABLES))
+ifneq ($(and $(filter audit test,$(MAKECMDGOALS)),$(strip $(LUMEN_RUSTFLAGS_OVERRIDES))),)
+$(error kernel rustflags are pinned in .cargo/config.toml; unset $(LUMEN_RUSTFLAGS_OVERRIDES))
+endif
+
 TARGET      := x86_64-unknown-none
 KERNEL_OUT  := target/$(TARGET)/release/lumen-kernel
 BUILD       := build
@@ -127,10 +136,12 @@ LINUX_TEST_BINS := $(BUILD)/linux/hello $(BUILD)/linux/m7_test $(BUILD)/linux/m7
 # Two kernels: the normal one (the shells) and the in-kernel test build.
 # `| apps`: built first (order-only: the kernel rebuilds when cargo says).
 $(BUILD)/lumen-kernel: $(KERNEL_SRCS) | apps
+	$(if $(strip $(LUMEN_RUSTFLAGS_OVERRIDES)),$(error kernel rustflags are pinned in .cargo/config.toml; unset $(LUMEN_RUSTFLAGS_OVERRIDES)))
 	$(CARGO_KERNEL)
 	@mkdir -p $(BUILD) && cp $(KERNEL_OUT) $@
 
 $(BUILD)/lumen-kernel-ktest: $(KERNEL_SRCS) | apps
+	$(if $(strip $(LUMEN_RUSTFLAGS_OVERRIDES)),$(error kernel rustflags are pinned in .cargo/config.toml; unset $(LUMEN_RUSTFLAGS_OVERRIDES)))
 	$(CARGO_KERNEL) --features ktest
 	@mkdir -p $(BUILD) && cp $(KERNEL_OUT) $@
 
