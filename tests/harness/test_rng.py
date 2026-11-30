@@ -420,6 +420,9 @@ def test_boot_with_virtio_rng_retries_durably_per_boot_and_restores_blk_image(
     assert m2 is machines_b2[1]
     assert len(node.user_properties) == 2
     assert node.user_properties[0][0] == "rng_probe_retries"
+    assert node.user_properties[0][1].startswith("boot 1 attempt 1: ")
+    assert node.user_properties[1][0] == "rng_probe_retries"
+    assert node.user_properties[1][1].startswith("boot 2 attempt 1: ")
     saved1 = artifact_dir(retry_root, node.nodeid) / "boot-1" / "attempt-1"
     saved2 = artifact_dir(retry_root, node.nodeid) / "boot-2" / "attempt-1"
     assert (saved1 / "serial.log").read_text() == "boot1 attempt1 serial\n"
@@ -502,6 +505,8 @@ def test_boot_with_virtio_rng_fails_when_all_attempts_stall(tmp_path, capsys):
     assert calls == 3
     assert all(m.closed for m in machines)
     assert len(node.user_properties) == 2
+    assert node.user_properties[0][1].startswith("boot 1 attempt 1: ")
+    assert node.user_properties[1][1].startswith("boot 1 attempt 2: ")
     err = capsys.readouterr().err
     assert f"RNG-PROBE-RETRY {node.nodeid} boot 1 attempt 1:" in err
     assert f"RNG-PROBE-RETRY {node.nodeid} boot 1 attempt 2:" in err
@@ -603,6 +608,7 @@ def test_boot_with_egd_rng_passes_args_and_retries_only_healthy_stall(tmp_path, 
         ["-smp", "2", "-device", "virtio-rng-pci,rng=egd1"],
     ]
     assert len(node.user_properties) == 1
+    assert node.user_properties[0][1].startswith("boot 1 attempt 1: ")
     assert f"RNG-PROBE-RETRY {node.nodeid} boot 1 attempt 1:" in capsys.readouterr().err
 
     # Silent EGD backend during probe -> fail immediately on attempt 1, no retry.

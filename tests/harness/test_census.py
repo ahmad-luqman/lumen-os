@@ -2,6 +2,7 @@
 virtio-rng boots, the summary, and collecting first attempts, with the GitHub
 API faked."""
 
+import json
 import pathlib
 import subprocess
 import warnings
@@ -9,7 +10,7 @@ from datetime import UTC, datetime
 
 import pytest
 from lumen_harness import census, rng
-from lumen_harness.census import Run, failures_in_log, rng_retries_in_log, summary
+from lumen_harness.census import RngStatus, Run, failures_in_log, rng_retries_in_log, summary
 
 CI_YML = pathlib.Path(__file__).parents[2] / ".github/workflows/ci.yml"
 
@@ -116,6 +117,7 @@ def test_the_summary_counts_red_first_attempts_flakes_and_their_tests():
     assert text.index("`k::heap` | 2 |") < text.index("`tests/x.py::y` | 1 |")
     assert "| (red, no test named in its logs) | 1 |" in text
     assert census.RNG_LOG_UNAVAILABLE not in text
+    assert census.RNG_NOT_SCANNED not in text
 
 
 def test_the_unnamed_row_is_left_out_when_every_red_run_names_a_test():
@@ -168,24 +170,20 @@ class FakeGitHub:
     def __init__(self, pages, attempts=None, jobs=None, logs=None, rate_limits=None):
         self.pages = pages  # [[run, ...], ...], page 1 first
         self.attempts = attempts or {}  # run id -> attempt 1's run
-        self.jobs = jobs or {}  # run id -> attempt 1's jobs, or Exception to raise
+        self.jobs = jobs or {}  # run id -> jobs list, raw response dict, or Exception
         self.logs = logs or {}  # job id -> log text, or None: unreadable
-        self.rate_limits = list(rate_limits) if rate_limits is not None else None
+        self.rate_limits = iter(rate_limits or ())
+        self._last_rate_limit: int | Exception = 5000
         self.calls: list[str] = []
         self.logs_read: list[int] = []
 
     def json(self, path):
         self.calls.append(path)
         if path == "rate_limit":
-            if self.rate_limits is None:
-                remaining = 5000
-            else:
-                remaining = (
-                    self.rate_limits.pop(0) if len(self.rate_limits) > 1 else self.rate_limits[0]
-                )
-            if isinstance(remaining, Exception):
-                raise remaining
-            return {"resources": {"core": {"remaining": remaining}}}
+            self._last_rate_limit = next(self.rate_limits, self._last_rate_limit)
+            if isinstance(self._last_rate_limit, Exception):
+                raise self._last_rate_limit
+            return {"resources": {"core": {"remaining": self._last_rate_limit}}}
         if "/workflows/" in path:
             page = int(path.rsplit("page=", 1)[1])
             return {"workflow_runs": self.pages[page - 1] if page <= len(self.pages) else []}
@@ -194,7 +192,7 @@ class FakeGitHub:
             answer = self.jobs.get(run_id, [])
             if isinstance(answer, Exception):
                 raise answer
-            return {"jobs": answer}
+            return answer if isinstance(answer, dict) else {"jobs": answer}
         if path.endswith("/attempts/1"):
             return self.attempts[run_id]
         raise AssertionError(f"unexpected gh api {path}")
@@ -571,38 +569,43 @@ def test_the_scenario_markers_match_ci_yml():
     assert len(head) + 30 * (head.count("\n") + 2) < census.SCRIPT_ECHO, head
 
 
-def test_the_summary_distinguishes_zero_from_unread_and_counts_rng_retried_boots():
+def test_the_summary_distinguishes_zero_unread_and_not_scanned():
     runs = [
-        Run("2026-11-28", False, rng_retries=()),
-        Run("2026-11-29", False, rng_retries=(("tests/scenarios/test_a.py::t1", 1),)),
+        Run("2026-11-27", False, rng_retries=()),
+        Run("2026-11-28", False, rng_retries=(("tests/scenarios/test_a.py::t1", 1),)),
+        Run("2026-11-28", False, rng_retries=RngStatus.NOT_SCANNED),
         Run(
-            "2026-11-30",
+            "2026-11-29",
             False,
             rng_retries=(
                 ("tests/scenarios/test_b.py::t2", 2),
                 ("tests/scenarios/test_a.py::t1", 1),
             ),
         ),
+        Run("2026-11-29", False, rng_retries=RngStatus.UNREAD),
         Run(
             "2026-11-30",
             True,
             ("tests/scenarios/test_b.py::t2",),
             rng_retries=(("tests/scenarios/test_b.py::t2", 1),),
         ),
-        Run("2026-11-30", False, rng_retries=None),
+        Run("2026-11-30", False, rng_retries=RngStatus.UNREAD),
+        Run("2026-11-30", False, rng_retries=RngStatus.NOT_SCANNED),
     ]
     text = summary(runs)
-    # Fully-read days show exact counts; a day with any None shows `≥N (k unread)`.
-    assert "| 2026-11-28 | 1 | 0 (0%) | 0 | 0 |" in text
-    assert "| 2026-11-29 | 1 | 0 (0%) | 0 | 1 |" in text
-    assert "| 2026-11-30 | 3 | 1 (33%) | 0 | ≥4 (1 unread) |" in text
-    assert "| **all** | 5 | 1 (20%) | 0 | ≥5 (1 unread) |" in text
+    # Fully-read days show exact counts; unread and not-scanned render distinctly.
+    assert "| 2026-11-27 | 1 | 0 (0%) | 0 | 0 |" in text
+    assert "| 2026-11-28 | 2 | 0 (0%) | 0 | ≥1 (1 not scanned) |" in text
+    assert "| 2026-11-29 | 2 | 0 (0%) | 0 | ≥3 (1 unread) |" in text
+    assert "| 2026-11-30 | 3 | 1 (33%) | 0 | ≥1 (1 unread, 1 not scanned) |" in text
+    assert "| **all** | 8 | 1 (12%) | 0 | ≥5 (2 unread, 2 not scanned) |" in text
     # Sorted by retried boots desc, then runs desc, then test name asc.
     row_b = "| `tests/scenarios/test_b.py::t2` | 3 | 2 |"
     row_a = "| `tests/scenarios/test_a.py::t1` | 2 | 2 |"
     assert row_b in text and row_a in text
     assert text.index(row_b) < text.index(row_a)
-    assert f"| {census.RNG_LOG_UNAVAILABLE} | - | 1 |" in text
+    assert f"| {census.RNG_LOG_UNAVAILABLE} | - | 2 |" in text
+    assert f"| {census.RNG_NOT_SCANNED} | - | 2 |" in text
 
 
 def test_collect_scans_only_main_pushes_for_green_runs_and_reuses_red_scenario_logs(github):
@@ -616,15 +619,15 @@ def test_collect_scans_only_main_pushes_for_green_runs_and_reuses_red_scenario_l
                 _run(2, "success", day="2026-11-29", event="push", head_branch="dev"),
                 # Green push to main: only SCENARIO_JOB's log is read.
                 _main_push(3, "success", day="2026-11-29"),
-                # Red run where host failed and scenario passed: no extra read for scenario.
+                # Red run where host failed and scenario passed: no extra read -> NOT_SCANNED.
                 _main_push(4, "failure", day="2026-11-29"),
                 # Red PR run where scenario failed: reuses that single log for failures + retries.
                 _run(5, "failure", day="2026-11-30"),
-                # Green main push with 0 retries -> () distinct from None.
+                # Green main push with 0 retries -> () distinct from UNREAD / NOT_SCANNED.
                 _main_push(6, "success", day="2026-11-30"),
-                # Green main push whose scenario log is unavailable -> None.
+                # Green main push whose scenario log is unavailable -> UNREAD.
                 _main_push(7, "success", day="2026-11-30"),
-                # Green main push whose scenario job was skipped -> None, no log fetch.
+                # Green main push whose scenario job was skipped -> UNREAD, no log fetch.
                 _main_push(8, "success", day="2026-11-30"),
                 # Re-run of a main push whose attempt 1 passed with a retry.
                 _main_push(9, "failure", attempt=2, day="2026-11-30"),
@@ -675,10 +678,10 @@ def test_collect_scans_only_main_pushes_for_green_runs_and_reuses_red_scenario_l
         },
     )
     assert census.collect(REPO, 7) == [
-        Run("2026-11-29", False, rng_retries=None),
-        Run("2026-11-29", False, rng_retries=None),
+        Run("2026-11-29", False, rng_retries=RngStatus.NOT_SCANNED),
+        Run("2026-11-29", False, rng_retries=RngStatus.NOT_SCANNED),
         Run("2026-11-29", False, rng_retries=(("tests/scenarios/test_net.py::t1", 1),)),
-        Run("2026-11-29", True, ("cargo:crates::host_fail",), rng_retries=None),
+        Run("2026-11-29", True, ("cargo:crates::host_fail",), rng_retries=RngStatus.NOT_SCANNED),
         Run(
             "2026-11-30",
             True,
@@ -686,8 +689,8 @@ def test_collect_scans_only_main_pushes_for_green_runs_and_reuses_red_scenario_l
             rng_retries=(("tests/scenarios/test_net.py::t3", 1),),
         ),
         Run("2026-11-30", False, rng_retries=()),
-        Run("2026-11-30", False, rng_retries=None),
-        Run("2026-11-30", False, rng_retries=None),
+        Run("2026-11-30", False, rng_retries=RngStatus.UNREAD),
+        Run("2026-11-30", False, rng_retries=RngStatus.UNREAD),
         Run("2026-11-30", False, rng_retries=(("tests/scenarios/test_alpine.py::t4", 1),)),
     ]
     # Runs 1 and 2 (PR / non-main push) had neither jobs nor logs fetched;
@@ -696,16 +699,71 @@ def test_collect_scans_only_main_pushes_for_green_runs_and_reuses_red_scenario_l
     assert f.logs_read == [31, 40, 50, 60, 70, 90]
 
 
-def test_failing_green_run_jobs_call_does_not_abort_census(github, capsys):
-    done = "=================== 1 passed in 1.00s ===================\n"
+def test_collect_red_run_cut_short_is_unread_and_failed_host_retries_ignored(github):
     f = github(
-        pages=[[_main_push(1, "success"), _main_push(2, "success")]],
+        pages=[[_run(1, "timed_out"), _run(2, "failure")]],
         jobs={
-            1: RuntimeError("gh api ...: HTTP 403 rate limit"),
-            2: [{"id": 20, "name": census.SCENARIO_JOB, "conclusion": "success"}],
+            # Run 1: failed scenario job cut short before pytest footer -> UNREAD (not 0).
+            1: [{"id": 10, "name": census.SCENARIO_JOB, "conclusion": "timed_out"}],
+            # Run 2: failed host job (with summary + RNG-PROBE-RETRY) next to failed scenario job.
+            2: [
+                {"id": 20, "name": "host", "conclusion": "failure"},
+                {"id": 21, "name": census.SCENARIO_JOB, "conclusion": "failure"},
+            ],
         },
         logs={
+            10: (
+                "##[group]Run make test-scenarios\n"
+                "[gw1] [ 50%] FAILED tests/scenarios/test_a.py::hung\n"
+                "##[error]The job has exceeded the maximum execution time\n"
+            ),
             20: (
+                "##[group]Run make test-host\n"
+                "FAILED tests/harness/test_rng.py::test_x - boom\n"
+                "RNG-PROBE-RETRY tests/scenarios/test_fake.py::from_host boot 1 attempt 1: stall\n"
+                "=================== 1 failed in 2.00s ===================\n"
+            ),
+            21: (
+                "##[group]Run make test-scenarios\n"
+                "FAILED tests/scenarios/test_net.py::t_real - boom\n"
+                "  /w/test_net.py:95: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_net.py::t_real boot 1 attempt 1: stall\n"
+                "=================== 1 failed, 44 passed, 1 warning in 80.00s ===================\n"
+            ),
+        },
+    )
+    assert census.collect(REPO, 7) == [
+        Run("2026-11-17", True, ("tests/scenarios/test_a.py::hung",), rng_retries=RngStatus.UNREAD),
+        Run(
+            "2026-11-17",
+            True,
+            ("tests/harness/test_rng.py::test_x", "tests/scenarios/test_net.py::t_real"),
+            rng_retries=(("tests/scenarios/test_net.py::t_real", 1),),
+        ),
+    ]
+    assert f.logs_read == [10, 20, 21]
+
+
+def test_failing_and_malformed_green_run_jobs_do_not_abort_census(github, capsys):
+    done = "=================== 1 passed in 1.00s ===================\n"
+    f = github(
+        pages=[
+            [
+                _main_push(1, "success"),
+                _main_push(2, "success"),
+                _main_push(3, "success"),
+                _main_push(4, "success"),
+                _main_push(5, "success"),
+            ]
+        ],
+        jobs={
+            1: RuntimeError("gh api ...: HTTP 403 rate limit"),
+            2: json.JSONDecodeError("bad json", "{", 1),
+            3: {"jobs": "not-a-list"},
+            4: [{"name": census.SCENARIO_JOB}],  # missing id and conclusion
+            5: [{"id": 50, "name": census.SCENARIO_JOB, "conclusion": "success"}],
+        },
+        logs={
+            50: (
                 "##[group]Run make test-scenarios\n"
                 "  /w/test_net.py:95: UserWarning: RNG-PROBE-RETRY tests/scenarios/test_net.py::t1 boot 1 attempt 1: stall\n"
                 + done
@@ -713,12 +771,18 @@ def test_failing_green_run_jobs_call_does_not_abort_census(github, capsys):
         },
     )
     assert census.collect(REPO, 7) == [
-        Run("2026-11-17", False, rng_retries=None),
+        Run("2026-11-17", False, rng_retries=RngStatus.UNREAD),
+        Run("2026-11-17", False, rng_retries=RngStatus.UNREAD),
+        Run("2026-11-17", False, rng_retries=RngStatus.UNREAD),
+        Run("2026-11-17", False, rng_retries=RngStatus.UNREAD),
         Run("2026-11-17", False, rng_retries=(("tests/scenarios/test_net.py::t1", 1),)),
     ]
-    assert f.logs_read == [20]
+    assert f.logs_read == [50]
     err = capsys.readouterr().err
     assert "run 1's jobs couldn't be read" in err and "403" in err
+    assert "run 2's jobs couldn't be read" in err and "bad json" in err
+    assert "run 3's jobs couldn't be read" in err
+    assert "run 4's scenario job had no integer id" in err
 
 
 def test_rate_limit_floor_stops_rng_only_scanning_and_reports_skipped_runs(github, capsys):
@@ -739,8 +803,8 @@ def test_rate_limit_floor_stops_rng_only_scanning_and_reports_skipped_runs(githu
     )
     assert census.collect(REPO, 7) == [
         Run("2026-11-17", False, rng_retries=()),
-        Run("2026-11-17", False, rng_retries=None),
-        Run("2026-11-17", False, rng_retries=None),
+        Run("2026-11-17", False, rng_retries=RngStatus.UNREAD),
+        Run("2026-11-17", False, rng_retries=RngStatus.UNREAD),
     ]
     # Only run 1 was scanned; once exhausted on run 2, run 3 did not even poll rate_limit.
     assert f.logs_read == [10]
@@ -756,7 +820,7 @@ def test_unreadable_rate_limit_stops_rng_only_scanning_non_fatally(github, capsy
         rate_limits=[RuntimeError("gh api rate_limit: 502")],
         jobs={1: [{"id": 10, "name": census.SCENARIO_JOB, "conclusion": "success"}]},
     )
-    assert census.collect(REPO, 7) == [Run("2026-11-17", False, rng_retries=None)]
+    assert census.collect(REPO, 7) == [Run("2026-11-17", False, rng_retries=RngStatus.UNREAD)]
     assert f.logs_read == []
     err = capsys.readouterr().err
     assert "rate limit couldn't be read" in err

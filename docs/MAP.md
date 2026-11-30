@@ -1460,9 +1460,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   virtio-rng boots per day and per test from `SCENARIO_JOB`/`SCENARIO_STEP`'s
   `RNG-PROBE-RETRY` lines — reusing already-read failed scenario logs on red
   runs and scanning passing `push` runs on `main` non-fatally above
-  `RATE_LIMIT_FLOOR`, counting distinct `(test, boot)` pairs, treating cut-short
-  steps without `PYTEST_SUMMARY` as unread via `Run.rng_retries = None` and
-  rendering `≥N (k unread)`, `rng_retries_in_log`, `RNG_LOG_UNAVAILABLE`, #560;
+  `RATE_LIMIT_FLOOR`, counting distinct `(test, boot)` pairs across both
+  warnings and stderr, distinguishing `RngStatus.NOT_SCANNED` (PR runs and red
+  runs whose scenario job passed) from `RngStatus.UNREAD` (fetch errors,
+  malformed responses, budget skips, or cut-short steps missing
+  `PYTEST_SUMMARY`) in `≥N (k unread, m not scanned)` cells and separate rows
+  (`RNG_LOG_UNAVAILABLE`, `RNG_NOT_SCANNED`, `rng_retries_in_log`, #560);
   `ci.yml` only, heavy-tier `heavy.yml` retries not read; from job logs through
   `gh`; `make census`, and weekly in the `flake-census` workflow's summary),
   `app_limits.py` (#278: `lumen_app_api::limits`' `MAX_APPS`,
