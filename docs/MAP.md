@@ -1654,16 +1654,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tools/ext4-signed-hash.sh` #308 signed directory hashes, `debugfs` inode
   uid/gid/ctime/atime normalization, `e2fsck -fn` with the #308 hint, and
   atomic rename) called by `tools/mkrootfs.sh` (`build/alpine-rootfs.ext4`),
-  `tools/mkrootfs-dev.sh` (`build/alpine-dev.ext4`), and
-  `tools/mkrootfs-gvisor.sh` (`build/alpine-gvisor.ext4`); `tools/mkrootfs-dev.sh` (`make
-  rootfs-dev`, #344) builds `build/alpine-dev.ext4` from the minirootfs,
-  `build/linux/*`, and the Alpine v3.21 closure of `gcc`, `g++`, `make`,
-  `musl-dev`, `binutils`, `git`, `sqlite`, `vim`, plus M9's `curl`,
-  `ca-certificates`, `python3`, `python3-dev`, `py3-setuptools`, `ruby`
-  and `ruby-dev` (#452), resolved and unpacked by
-  `tools/alpine-lock.py` (`tools/alpine-packages.{txt,lock}`), fetched by
-  `tools/fetch-alpine-packages.sh` (`make deps-dev`) with durable GitHub
-  release mirror `tools/mirror-alpine-packages.sh` (`alpine-apk-mirror`);
+  `tools/mkrootfs-gvisor.sh` (`build/alpine-gvisor.ext4`), and
+  `tools/mkrootfs-dev.sh` (`make rootfs-dev`, #344), which builds
+  `build/alpine-dev.ext4` from the minirootfs, `build/linux/*`, and the Alpine
+  v3.21 closure of `gcc`, `g++`, `make`, `musl-dev`, `binutils`, `git`,
+  `sqlite`, `vim`, plus M9's `curl`, `ca-certificates`, `python3`,
+  `python3-dev`, `py3-setuptools`, `ruby` and `ruby-dev` (#452), resolved and
+  unpacked by `tools/alpine-lock.py` (`tools/alpine-packages.{txt,lock}`),
+  fetched by `tools/fetch-alpine-packages.sh` (`make deps-dev`) with durable
+  GitHub release mirror `tools/mirror-alpine-packages.sh`
+  (`alpine-apk-mirror`);
   #452 keeps one developer image; `alpine-lock.py ca-store` reproduces
   Alpine's CA bundle, absolute PEM links and new-style subject hashes,
   preserving configuration order and deduplicating fingerprints, while refusing

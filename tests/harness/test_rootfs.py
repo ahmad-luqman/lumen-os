@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -479,7 +480,7 @@ def _s_flags(image: Path) -> int:
 
 
 def test_signed_hash_switches_only_the_flag(tmp_path):
-    """#308: mkrootfs.sh's switch on an image with unsigned directory hashes,
+    """#308: ext4-image.sh's switch on an image with unsigned directory hashes,
     or with neither hash flag, sets s_flags to signed and changes nothing
     else; an image already signed is left as it is, without running
     debugfs."""
@@ -499,7 +500,7 @@ def test_signed_hash_switches_only_the_flag(tmp_path):
     assert re.search(r"^Filesystem flags:\s+signed_directory_hash\s*$", stats, re.MULTILINE), stats
     # Only the flag: this image's htree `/d` is still ordered by the unsigned
     # hash, and its names with bytes of 0x80 or above now sit in leaves their
-    # signed hashes don't lead to, which `e2fsck -fn` (mkrootfs.sh's last
+    # signed hashes don't lead to, which `e2fsck -fn` (ext4-image.sh's last
     # check) reports.
     with pytest.raises(RuntimeError, match="exit 4"):
         rootfs.e2fsck_check(image, e2fsck=e2fsck)
@@ -677,7 +678,7 @@ def test_mkrootfs_passes_an_ascii_directory_indexed_by_the_unsigned_hash(tmp_pat
 def test_mkrootfs_fails_on_a_directory_indexed_by_the_unsigned_hash(tmp_path):
     """The switch changes only the flag, so an image with a directory
     indexed by the unsigned hash holding names with bytes of 0x80 or above
-    fails mkrootfs.sh's final `e2fsck -fn`, naming #308, and leaves no
+    fails ext4-image.sh's final `e2fsck -fn`, naming #308, and leaves no
     output."""
 
     proc, out = _mkrootfs_with_unsigned_mke2fs(
@@ -685,17 +686,41 @@ def test_mkrootfs_fails_on_a_directory_indexed_by_the_unsigned_hash(tmp_path):
     )
     assert proc.returncode == 1, proc.stderr
     assert "had unsigned directory hashes (s_flags 2); set s_flags to 1" in proc.stderr
-    assert "ext4-image: e2fsck -fn failed on the image" in proc.stderr
+    assert "ext4-image (lumen-rootfs): e2fsck -fn failed on the image" in proc.stderr
     assert "#308" in proc.stderr
     assert not out.exists()
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("lumen-ext4-image-dbg")]
+    assert not [p for p in tmp_path.iterdir() if ".tmp." in p.name]
 
 
-def test_ext4_image_builds_deterministic_image_with_and_without_inodes(tmp_path):
+def _ext4_image(
+    *args: object, env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(EXT4_IMAGE), *(str(a) for a in args)],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+
+
+def _parse_debugfs_utc_epoch(stats: str, field: str) -> int:
+    match = re.search(rf"^{re.escape(field)}:\s+(.+?)\s*$", stats, re.MULTILINE)
+    assert match is not None, stats
+    dt = datetime.strptime(match[1], "%a %b %d %H:%M:%S %Y").replace(tzinfo=UTC)
+    return int(dt.timestamp())
+
+
+def test_ext4_image_builds_deterministic_image_with_and_without_inodes(tmp_path, monkeypatch):
     """#530: tools/ext4-image.sh builds byte-identical ext4 images regardless
-    of staged mtimes, honors label/UUID/size and optional -N inodes, sets the
-    #248 feature set and #308 signed hash flag, normalizes inode ownership and
-    timestamps, passes e2fsck -fn, and cleans up temporaries."""
+    of staged mtimes, honors label/UUID/size and optional -N inodes, creates
+    missing OUT parent directories, sets the #248 feature set and #308 signed
+    hash flag, normalizes superblock/inode timestamps and ownership, passes
+    e2fsck -fn, and cleans up temporaries."""
     _, e2fsck, debugfs = _e2fsprogs()
+    monkeypatch.setenv("TZ", "UTC0")
+    monkeypatch.setenv("LC_ALL", "C")
     stage = tmp_path / "stage"
     (stage / "dir").mkdir(parents=True)
     f = stage / "dir" / "hello.txt"
@@ -703,36 +728,18 @@ def test_ext4_image_builds_deterministic_image_with_and_without_inodes(tmp_path)
     (stage / "dir" / "link.txt").symlink_to("hello.txt")
 
     env = {**os.environ, "TMPDIR": str(tmp_path)}
-    check = subprocess.run(
-        ["bash", str(EXT4_IMAGE), "--check"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-    )
+    check = _ext4_image("--check", env=env)
     assert check.returncode == 0, check.stderr
 
     uuid = "4c756d65-6e2d-5300-8000-000000000001"
     img1 = tmp_path / "one.ext4"
     img2 = tmp_path / "two.ext4"
     os.utime(f, (1600000000, 1600000000))
-    p1 = subprocess.run(
-        ["bash", str(EXT4_IMAGE), str(stage), str(img1), "lumen-test", uuid, "4M"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-    )
+    p1 = _ext4_image(stage, img1, "lumen-test", uuid, "4M", env=env)
     assert p1.returncode == 0, p1.stderr
 
     os.utime(f, (1750000000, 1750000000))
-    p2 = subprocess.run(
-        ["bash", str(EXT4_IMAGE), str(stage), str(img2), "lumen-test", uuid, "4M"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-    )
+    p2 = _ext4_image(stage, img2, "lumen-test", uuid, "4M", env=env)
     assert p2.returncode == 0, p2.stderr
     assert img1.read_bytes() == img2.read_bytes()
     rootfs.e2fsck_check(img1, e2fsck=e2fsck)
@@ -740,8 +747,12 @@ def test_ext4_image_builds_deterministic_image_with_and_without_inodes(tmp_path)
     stats = rootfs.debugfs(img1, "stats", tool=debugfs)
     assert re.search(r"^Filesystem volume name:\s+lumen-test$", stats, re.MULTILINE)
     assert re.search(rf"^Filesystem UUID:\s+{uuid}$", stats, re.MULTILINE)
+    assert re.search(r"^Block size:\s+4096$", stats, re.MULTILINE)
+    assert re.search(r"^Inode size:\s+256$", stats, re.MULTILINE)
     assert re.search(r"^Reserved block count:\s+0$", stats, re.MULTILINE)
     assert re.search(r"^Filesystem flags:\s+signed_directory_hash\s*$", stats, re.MULTILINE)
+    assert _parse_debugfs_utc_epoch(stats, "Filesystem created") == 1700000000
+    assert _parse_debugfs_utc_epoch(stats, "Last write time") == 1700000000
     features = re.search(r"^Filesystem features:\s+(.*?)\s*$", stats, re.MULTILINE)[1]
     assert features.split() == [
         "ext_attr",
@@ -762,16 +773,11 @@ def test_ext4_image_builds_deterministic_image_with_and_without_inodes(tmp_path)
     times = re.findall(r"^\s*(c|a|m|cr)time: (0x[0-9a-f]+)", stat_file, re.MULTILINE)
     assert {t for _, t in times} == {"0x6553f100"}, stat_file
 
-    # Optional 6th argument sets -N <inodes>.
-    img_inodes = tmp_path / "inodes.ext4"
-    p3 = subprocess.run(
-        ["bash", str(EXT4_IMAGE), str(stage), str(img_inodes), "lumen-test", uuid, "4M", "512"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=env,
-    )
+    # Optional 6th argument sets -N <inodes>, and a nonexistent OUT parent is created.
+    img_inodes = tmp_path / "nested" / "parent" / "inodes.ext4"
+    p3 = _ext4_image(stage, img_inodes, "lumen-test", uuid, "4M", "512", env=env)
     assert p3.returncode == 0, p3.stderr
+    assert img_inodes.is_file()
     stats_inodes = rootfs.debugfs(img_inodes, "stats", tool=debugfs)
     assert int(re.search(r"^Inode count:\s+(\d+)", stats_inodes, re.MULTILINE)[1]) == 512
 
@@ -780,53 +786,120 @@ def test_ext4_image_builds_deterministic_image_with_and_without_inodes(tmp_path)
 
 
 def test_ext4_image_rejects_invalid_arguments_and_missing_stage(tmp_path):
-    """#530: tools/ext4-image.sh validates arguments, stage directory, inode
-    count, and LUMEN_E2FSPROGS_SBIN without writing an output image."""
+    """#530: tools/ext4-image.sh validates arguments (exit 2), stage/output
+    paths and LUMEN_E2FSPROGS_SBIN (exit 1) without writing an output image."""
     stage = tmp_path / "stage"
     stage.mkdir()
     out = tmp_path / "out.ext4"
     uuid = "4c756d65-6e2d-5300-8000-000000000002"
 
-    bad_argc = subprocess.run(
-        ["bash", str(EXT4_IMAGE), str(stage), str(out)],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert bad_argc.returncode == 2
-    assert "usage:" in bad_argc.stderr
+    usage_cases = [
+        ((stage, out), "usage:"),
+        ((stage, out, "lbl", uuid, "4M", "512", "extra"), "usage:"),
+        ((stage, "", "lbl", uuid, "4M"), "OUT must be non-empty"),
+        ((stage, out, "", uuid, "4M"), "LABEL must be non-empty"),
+        ((stage, out, "a" * 17, uuid, "4M"), "exceeds 16 bytes"),
+        ((stage, out, "é" * 9, uuid, "4M"), "exceeds 16 bytes"),
+        ((stage, out, "lbl", "not-a-uuid", "4M"), "UUID"),
+        ((stage, out, "lbl", uuid.upper(), "4M"), "UUID"),
+        ((stage, out, "lbl", uuid, "4"), "SIZE"),
+        ((stage, out, "lbl", uuid, "-n"), "SIZE"),
+        ((stage, out, "lbl", uuid, "0M"), "SIZE"),
+        ((stage, out, "lbl", uuid, "4M", ""), "invalid inode count"),
+        ((stage, out, "lbl", uuid, "4M", "0"), "invalid inode count"),
+        ((stage, out, "lbl", uuid, "4M", "abc"), "invalid inode count"),
+        ((stage, out, "lbl", uuid, "4M", "-5"), "invalid inode count"),
+    ]
+    for argv, expected_err in usage_cases:
+        res = _ext4_image(*argv)
+        assert res.returncode == 2, (argv, res.stderr)
+        assert expected_err in res.stderr, (argv, res.stderr)
+        assert not out.exists()
 
-    missing_stage = subprocess.run(
-        ["bash", str(EXT4_IMAGE), str(tmp_path / "nope"), str(out), "lbl", uuid, "4M"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    missing_stage = _ext4_image(tmp_path / "nope", out, "lbl", uuid, "4M")
     assert missing_stage.returncode == 1
-    assert "stage directory not found" in missing_stage.stderr
+    assert "ext4-image (lbl): stage directory not found" in missing_stage.stderr
 
-    for bad_inodes in ("0", "abc", "-5"):
-        res = subprocess.run(
-            ["bash", str(EXT4_IMAGE), str(stage), str(out), "lbl", uuid, "4M", bad_inodes],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        assert res.returncode == 1, bad_inodes
-        assert "invalid inode count" in res.stderr
+    out_dir = tmp_path / "existing-dir"
+    out_dir.mkdir()
+    dir_out = _ext4_image(stage, out_dir, "lbl", uuid, "4M")
+    assert dir_out.returncode == 1
+    assert "ext4-image (lbl): output path is a directory" in dir_out.stderr
 
     empty_sbin = tmp_path / "empty-sbin"
     empty_sbin.mkdir()
     bad_env = {**os.environ, "LUMEN_E2FSPROGS_SBIN": str(empty_sbin)}
-    for argv in (
-        ["bash", str(EXT4_IMAGE), "--check"],
-        ["bash", str(EXT4_IMAGE), str(stage), str(out), "lbl", uuid, "4M"],
-    ):
-        res = subprocess.run(argv, capture_output=True, text=True, check=False, env=bad_env)
+    for argv in (("--check",), (stage, out, "lbl", uuid, "4M")):
+        res = _ext4_image(*argv, env=bad_env)
         assert res.returncode == 1
         assert "LUMEN_E2FSPROGS_SBIN" in res.stderr
 
     assert not out.exists()
+
+
+def test_ext4_image_cleans_up_and_preserves_output_on_failure(tmp_path):
+    """#530: on debugfs or e2fsck failure, tools/ext4-image.sh surfaces the
+    tool's stderr, removes temporary files and debug dirs, and leaves any
+    pre-existing OUT untouched (atomic rename promise)."""
+    mke2fs, e2fsck, debugfs = _e2fsprogs()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "file.txt").write_bytes(b"payload\n")
+    out = tmp_path / "target.ext4"
+    sentinel = b"existing-image-sentinel"
+    out.write_bytes(sentinel)
+    uuid = "4c756d65-6e2d-5300-8000-000000000003"
+
+    # Case 1: debugfs exits non-zero on stats (still passing ssv flags through
+    # so ext4-signed-hash.sh succeeds on unsigned-char hosts too).
+    dbg_sbin = tmp_path / "sbin-dbg-fail"
+    dbg_sbin.mkdir()
+    (dbg_sbin / "mke2fs").symlink_to(mke2fs)
+    (dbg_sbin / "e2fsck").symlink_to(e2fsck)
+    _make_exec(
+        dbg_sbin / "debugfs",
+        f'#!/bin/sh\ncase "$*" in *"ssv flags"*) exec "{debugfs}" "$@" ;; esac\n'
+        'echo "debugfs boom on stats" >&2\nexit 1\n',
+    )
+    res = _ext4_image(
+        stage,
+        out,
+        "lumen-fail",
+        uuid,
+        "4M",
+        env={**os.environ, "LUMEN_E2FSPROGS_SBIN": str(dbg_sbin), "TMPDIR": str(tmp_path)},
+    )
+    assert res.returncode == 1, res.stderr
+    assert "debugfs boom on stats" in res.stderr
+    assert "ext4-image (lumen-fail): debugfs stats failed" in res.stderr
+    assert out.read_bytes() == sentinel
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("lumen-ext4-image-dbg")]
+    assert not [p for p in tmp_path.iterdir() if ".tmp." in p.name]
+
+    # Case 2: e2fsck fails.
+    fsck_sbin = tmp_path / "sbin-fsck-fail"
+    fsck_sbin.mkdir()
+    (fsck_sbin / "mke2fs").symlink_to(mke2fs)
+    (fsck_sbin / "debugfs").symlink_to(debugfs)
+    _make_exec(
+        fsck_sbin / "e2fsck",
+        '#!/bin/sh\necho "simulated e2fsck corruption" >&2\nexit 4\n',
+    )
+    res = _ext4_image(
+        stage,
+        out,
+        "lumen-fail",
+        uuid,
+        "4M",
+        env={**os.environ, "LUMEN_E2FSPROGS_SBIN": str(fsck_sbin), "TMPDIR": str(tmp_path)},
+    )
+    assert res.returncode == 1, res.stderr
+    assert "simulated e2fsck corruption" in res.stderr
+    assert "ext4-image (lumen-fail): e2fsck -fn failed on the image" in res.stderr
+    assert "#308" in res.stderr
+    assert out.read_bytes() == sentinel
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("lumen-ext4-image-dbg")]
+    assert not [p for p in tmp_path.iterdir() if ".tmp." in p.name]
 
 
 def test_run_busybox_splits_the_linux_line_and_refuses_output_without_it(monkeypatch):

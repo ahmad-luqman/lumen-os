@@ -26,11 +26,11 @@ fi
 "$ROOT/tools/ext4-image.sh" --check
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/lumen-rootfs.XXXXXX")
-trap 'chmod -R u+w "$STAGE" 2>/dev/null; rm -rf "$STAGE"' EXIT
+trap 'rm -rf "$STAGE"' EXIT
 
 COPYFILE_DISABLE=1 cp -a "$MINIROOTFS/." "$STAGE/"
 rm -f "$STAGE/.version"
-rm -rf "${STAGE:?}/dev" "$STAGE/proc" "$STAGE/tmp"
+rm -rf "${STAGE:?}/dev" "${STAGE:?}/proc" "${STAGE:?}/tmp"
 mkdir -p "$STAGE/dev" "$STAGE/proc" "$STAGE/tmp"
 chmod 0755 "$STAGE/dev"
 chmod 0555 "$STAGE/proc"

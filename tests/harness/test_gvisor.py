@@ -2195,6 +2195,15 @@ def test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build
     assert rootfs.debugfs_names(img1, "/gvisor") == {"tests.txt", "eventfd_test", "timerfd_test"}
     assert rootfs.debugfs(img1, "cat /gvisor/tests.txt") == "eventfd_test\ntimerfd_test\n"
 
+    # mkrootfs-gvisor.sh passes the computed inode count (-N) through ext4-image.sh.
+    inodes_match = re.search(r"with (\d+) inodes", res.stdout)
+    assert inodes_match is not None, res.stdout
+    inodes = int(inodes_match[1])
+    stats = rootfs.debugfs(img1, "stats")
+    inode_count = int(re.search(r"^Inode count:\s+(\d+)", stats, re.MULTILINE)[1])
+    per_group = int(re.search(r"^Inodes per group:\s+(\d+)", stats, re.MULTILINE)[1])
+    assert per_group == inode_count == -(-inodes // 16) * 16
+
     # Non-empty not-built.txt or missing targets.txt must be refused.
     (gdir / "not-built.txt").write_text("epoll_test # failed\n")
     bad = subprocess.run(
@@ -2228,6 +2237,56 @@ def test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build
     )
     assert dry.returncode == 0, dry.stderr
     assert "tools/mkrootfs-gvisor.sh build/alpine-gvisor.ext4" in dry.stdout
+    # `-W tools/ext4-image.sh` rebuilds even when alpine-gvisor.ext4 is up to date.
+    fake_build = tmp_path / "make-build"
+    fake_files = (
+        "deps/alpine-minirootfs/.version",
+        "gvisor-tests/tests.txt",
+        "alpine-gvisor.ext4",
+    )
+    now = (
+        max(
+            (REPO_ROOT / t).stat().st_mtime
+            for t in (
+                "Makefile",
+                "tools/mkrootfs-gvisor.sh",
+                "tools/ext4-image.sh",
+                "tools/alpine-lock.py",
+                "tools/ext4-signed-hash.sh",
+            )
+        )
+        + 200
+    )
+    for i, rel in enumerate(fake_files):
+        p = fake_build / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"")
+        os.utime(p, (now - 100 + i,) * 2)
+    dry_clean = subprocess.run(
+        ["make", "-n", "-C", str(REPO_ROOT), "rootfs-gvisor", f"BUILD={fake_build}"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_clean.returncode == 0, dry_clean.stderr
+    assert "mkrootfs-gvisor.sh" not in dry_clean.stdout
+    dry_ext4 = subprocess.run(
+        [
+            "make",
+            "-n",
+            "-W",
+            "tools/ext4-image.sh",
+            "-C",
+            str(REPO_ROOT),
+            "rootfs-gvisor",
+            f"BUILD={fake_build}",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert dry_ext4.returncode == 0, dry_ext4.stderr
+    assert f"tools/mkrootfs-gvisor.sh {fake_build}/alpine-gvisor.ext4" in dry_ext4.stdout
     dry_test = subprocess.run(
         ["make", "-n", "-B", "-C", str(REPO_ROOT), "test"],
         capture_output=True,

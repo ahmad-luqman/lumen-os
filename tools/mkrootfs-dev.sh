@@ -14,7 +14,9 @@
 # e2fsck -fn) is shared with tools/mkrootfs.sh and tools/mkrootfs-gvisor.sh via
 # tools/ext4-image.sh (#530). What differs here: the packages' data, the size
 # and inode count worked out from the staged content (tools/alpine-lock.py
-# `size`), the label (`lumen-dev`) and the UUID.
+# `size`), the label (`lumen-dev`) and the UUID. The build/linux/* copy and its
+# ELF-check loop (with the hard-coded binary list) still match tools/mkrootfs.sh,
+# so a change to either belongs in both.
 #
 # Install scripts: none is ever run. tools/alpine-lock.py's `stage` checks
 # every .apk's sha256, then extracts only each one's data segment, and refuses
@@ -69,7 +71,7 @@ trap 'chmod -R u+w "$STAGE" 2>/dev/null; rm -rf "$STAGE"' EXIT
 
 COPYFILE_DISABLE=1 cp -a "$MINIROOTFS/." "$STAGE/"
 rm -f "$STAGE/.version"
-rm -rf "${STAGE:?}/dev" "$STAGE/proc" "$STAGE/tmp"
+rm -rf "${STAGE:?}/dev" "${STAGE:?}/proc" "${STAGE:?}/tmp"
 mkdir -p "$STAGE/dev" "$STAGE/proc" "$STAGE/tmp"
 
 alpine_lock stage --lock "$LOCK" --apk-dir "$APK_DIR" --minirootfs "$MINIROOTFS" "$STAGE" \

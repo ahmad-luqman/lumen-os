@@ -7,21 +7,21 @@
 # (e.g. Linux on aarch64), EXT2_FLAGS_SIGNED_HASH (0x1) elsewhere. Lumen
 # mounted an unsigned volume read-only until #313 (#308); it still mounts one
 # with neither flag (and dir_index) read-only. Set to signed on every host,
-# mkrootfs.sh's image comes out the same wherever it is made. If IMAGE has the
-# unsigned bit, or neither, this clears the one and sets the signed one,
-# keeping s_flags' other bits, with DEBUGFS's `ssv flags` (E2FSPROGS_FAKE_TIME,
-# if set, passes through to it); an image already signed is left as it is.
-# Either way it then reads s_flags back from the image's bytes and fails
-# unless it says signed and not unsigned.
+# tools/ext4-image.sh's images come out the same wherever they are made. If
+# IMAGE has the unsigned bit, or neither, this clears the one and sets the
+# signed one, keeping s_flags' other bits, with DEBUGFS's `ssv flags`
+# (E2FSPROGS_FAKE_TIME, if set, passes through to it); an image already signed
+# is left as it is. Either way it then reads s_flags back from the image's
+# bytes and fails unless it says signed and not unsigned.
 #
-# Only the flag changes, and only in the primary superblock: backups keep the
-# old flag (mkrootfs.sh's default 64M image with 4 KiB blocks has one block
-# group, so none), and the kernel and e2fsck read the primary. An htree
-# directory already in IMAGE stays ordered by the unsigned hash, so this is
-# for images whose directories aren't indexed: `mke2fs -d` indexes none. If
-# one ever is, mkrootfs.sh's final `e2fsck -fn` fails the build once such a
-# directory holds a name with a byte of 0x80 or above filed in a leaf its
-# signed hash doesn't lead to (an ASCII name hashes alike either way).
+# Only the flag changes, and only in the primary superblock: backups on
+# multi-group images (such as alpine-dev.ext4 and alpine-gvisor.ext4) keep the
+# old flag, and the kernel and e2fsck read only the primary superblock. An
+# htree directory already in IMAGE stays ordered by the unsigned hash, so this
+# is for images whose directories aren't indexed: `mke2fs -d` indexes none. If
+# one ever is, tools/ext4-image.sh's final `e2fsck -fn` fails the build once
+# such a directory holds a name with a byte of 0x80 or above filed in a leaf
+# its signed hash doesn't lead to (an ASCII name hashes alike either way).
 set -euo pipefail
 
 if (( $# != 2 )); then
