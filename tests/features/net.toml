@@ -276,6 +276,14 @@ tests = [
     "scenario:test_conformance::test_musl_libc_test_core",
 ]
 
+[[feature]]
+name = "Simultaneous TCP close releases socket buffer charges on TIME-WAIT entry while preserving TIME-WAIT port and 4-tuple reservations (#559)"
+milestone = "M9"
+tests = [
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::stack::simultaneous_tcp_close_releases_budget_while_keeping_time_wait",
+]
+
 # D4 (#490): gVisor socket/epoll/eventfd/timerfd heavy-tier conformance gate.
 [[feature]]
 name = "gVisor socket, epoll, eventfd and timerfd subset (per-case heavy-tier conformance gate against gvisor-native.txt and gvisor-xfail.txt, #490, D4)"

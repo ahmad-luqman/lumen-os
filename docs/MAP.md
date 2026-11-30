@@ -65,7 +65,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
     `resolve`/`route` with `send`),
     `Stack::lo_tx_pending`/`lo_capacity`/`lo_queued`/`is_icmp`, and
     `Stack::drain_changed -> (usize, bool)` for synchronous loopback datagram
-    delivery. Caller-timed deadlines
+    delivery. #559 counts ACKs emitted in `Closing` alongside `TimeWait` in
+    `note_sent` so simultaneous-close orphans release their socket buffers upon
+    entering `TimeWait` while preserving TIME-WAIT port and four-tuple
+    reservations. Caller-timed deadlines
   count transmitted keepalive probes and reap unreachable orphans; retired
   TCP transports preserve unread data without duplicate receive buffers.
   Seeded interfaces, typed preparations, explicit `Family`/`V6Only`, ICMP
@@ -656,7 +659,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `lo` delivery with 2-batch post-lock notifications/drops and worker handoff
   on overflow or tightened deadlines), ktest-only `NetStack::rounds`,
   `PausedWorker::worker_only`, `PausedWorker::enable_inline_lo`, and ktest
-  `inline_loopback_wakes_over_32_dirty_receivers`), `net/config.rs` (#475:
+  `inline_loopback_wakes_over_32_dirty_receivers`; #559 adds ktest
+  `simultaneous_tcp_close_releases_budget_while_keeping_time_wait`), `net/config.rs` (#475:
   `lumen.net=` command-line parser `NetConfig`/`StaticConfig`/`ConfigError`
   (`off`, `dhcp`, `<addr>/<prefix>[,gw=<addr>][,dns=<addr>]` with subnet
   network/broadcast and on-link/non-self gateway checks), contiguous

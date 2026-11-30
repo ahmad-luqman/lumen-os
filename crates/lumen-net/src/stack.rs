@@ -2066,7 +2066,11 @@ impl<D: NetDevice> Stack<D> {
                     && let Some(trace) = sent.iter().find(|t| t.tuple.local == local && t.tuple.remote == remote)
                 {
                     e.sent = true;
-                    e.time_wait_acked |= s.state() == tcp::State::TimeWait;
+                    // Any segment emitted after entering Closing or TimeWait
+                    // carries the ACK for the peer's FIN (simultaneous close
+                    // sends that ACK in Closing and emits nothing on
+                    // Closing -> TimeWait).
+                    e.time_wait_acked |= matches!(s.state(), tcp::State::Closing | tcp::State::TimeWait);
                     if e.options.keepalive && matches!(s.state(), tcp::State::Established | tcp::State::CloseWait) {
                         e.keep_armed = s.keep_alive().map(|d| self.now + d);
                         // A real one-byte data segment stays in send_queue until

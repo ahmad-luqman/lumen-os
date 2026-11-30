@@ -1069,6 +1069,7 @@ crate::ktest!(
         resources_return_to((0, 0));
         let net = NetStack::get();
         let listener = listener(false)?;
+        let listener_baseline = resources();
         let start = net.refill_failures.load(Ordering::SeqCst);
         let warning = alloc::format!("WARN  net: listener {:?}: pool refill failed:", listener.id());
         let mut log = alloc::vec![0; crate::klog::RING_BYTES];
@@ -1115,6 +1116,9 @@ crate::ktest!(
             }
             kassert!(net.budget().used() < net.budget().limit());
             drop((client, child));
+            // Wait for episode's closed orphans to refund before the next episode
+            // computes `limit - used`, otherwise their refund frees room for refill.
+            resources_return_to(listener_baseline);
         }
         drop(listener);
         resources_return_to((0, 0));
@@ -1479,5 +1483,105 @@ crate::ktest!(
         })?;
         resources_return_to((0, 0));
         res
+    }
+);
+
+crate::ktest!(
+    fn simultaneous_tcp_close_releases_budget_while_keeping_time_wait() {
+        use crate::{kassert, kassert_eq};
+        use lumen_net::{BindReq, ConnectPrep, Duration, Family, Preps, Proto};
+
+        static BUDGET: Budget = Budget::new(1024 * 1024);
+        let net = NetStack::new(&BUDGET, 559).map_err(|_| "test stack")?;
+        let sizes = BufSizes::default(); // 128 KiB per socket: 1 MiB budget fits 8 sockets (4 pairs).
+        let t = Instant::from_secs(1);
+        let baseline = BUDGET.used();
+        kassert_eq!(baseline, 0);
+
+        let drain = |at: Instant| -> crate::ktest::TestResult {
+            for _ in 0..32 {
+                if !net.with(|s| s.poll_round(at).more) {
+                    return Ok(());
+                }
+            }
+            Err("loopback did not settle within 32 poll rounds")
+        };
+
+        for v6 in [false, true] {
+            let family = if v6 { Family::V6 } else { Family::V4 };
+            let listener = net
+                .with(|s| {
+                    let id = s.open(family, Proto::Tcp)?;
+                    s.bind(
+                        id,
+                        BindReq { addr: Some(test_support::address(v6)), ..BindReq::default() },
+                        Preps::None,
+                        t,
+                    )?;
+                    Ok::<_, NetError>(id)
+                })
+                .map_err(|_| "bind listener")?;
+            let prep = prepare_tcp(&BUDGET, sizes).map_err(|_| "listener prep")?;
+            net.with(|s| s.listen(listener, 0, sizes, &mut [prep].into_iter(), t)).map_err(|_| "listen")?;
+            let remote = net.with(|s| s.local_endpoint(listener)).ok_or("listener endpoint")?;
+
+            // 8 simultaneous closes per family (16 pairs total = 4 MiB > 1 MiB
+            // budget if closed sockets retained their buffers during TIME-WAIT).
+            for _ in 0..8 {
+                let c_prep = prepare_tcp(&BUDGET, sizes).map_err(|_| "client prep")?;
+                let client = net
+                    .with(|s| {
+                        let id = s.open(family, Proto::Tcp)?;
+                        let res = s.connect(id, remote, Some(ConnectPrep::Tcp(c_prep)), t);
+                        assert_eq!(res, Err(NetError::InProgress));
+                        Ok::<_, NetError>(id)
+                    })
+                    .map_err(|_| "connect")?;
+                drain(t)?;
+                let (server, _) = net.with(|s| s.accept(listener)).map_err(|_| "accept")?;
+                let client_port = net.with(|s| s.local_endpoint(client)).ok_or("client port")?.port;
+                // Close both sides before polling so both traverse FinWait1 -> Closing -> TimeWait.
+                net.with(|s| {
+                    s.close(client, false, t);
+                    s.close(server, false, t);
+                });
+                drain(t)?;
+                kassert_eq!(BUDGET.used(), baseline);
+                kassert_eq!(net.with(|s| s.socket_count()), 0);
+                kassert!(net.with(|s| s.time_wait_ports().any(|(p, _)| p == client_port)));
+                let refill_prep = prepare_tcp(&BUDGET, sizes).map_err(|_| "refill prep")?;
+                kassert_eq!(net.with(|s| s.refill(listener, IfaceId::Lo, refill_prep, t)), Ok(true));
+            }
+
+            // A fresh connect must succeed after exceeding the budget's nominal
+            // connection capacity at the same frozen Instant.
+            let final_prep = prepare_tcp(&BUDGET, sizes).map_err(|_| "final client prep")?;
+            let final_client = net
+                .with(|s| {
+                    let id = s.open(family, Proto::Tcp)?;
+                    let res = s.connect(id, remote, Some(ConnectPrep::Tcp(final_prep)), t);
+                    assert_eq!(res, Err(NetError::InProgress));
+                    Ok::<_, NetError>(id)
+                })
+                .map_err(|_| "final connect")?;
+            drain(t)?;
+            let (final_server, _) = net.with(|s| s.accept(listener)).map_err(|_| "final accept")?;
+            net.with(|s| {
+                s.close(final_client, false, t);
+                s.close(final_server, false, t);
+                s.close(listener, false, t);
+            });
+            drain(t)?;
+            kassert_eq!(BUDGET.used(), baseline);
+            kassert_eq!(net.with(|s| s.socket_count()), 0);
+        }
+
+        // TIME-WAIT reservations held during the churn expire once 10 s pass.
+        kassert!(net.with(|s| s.time_wait_ports().next().is_some()));
+        drain(t + Duration::from_secs(10))?;
+        kassert!(net.with(|s| s.time_wait_ports().next().is_none()));
+        drop(net);
+        kassert_eq!(BUDGET.used(), baseline);
+        Ok(())
     }
 );

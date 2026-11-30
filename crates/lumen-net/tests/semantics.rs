@@ -1144,3 +1144,143 @@ fn tcp_disconnect_sends_rst_when_entry_table_is_full_and_sets_orphan_deadline() 
     let _ = sb.poll_round(expired + Duration::from_secs(60));
     assert_eq!(bb.used(), 0);
 }
+
+#[test]
+fn simultaneous_close_releases_buffers_and_preserves_time_wait_tuple() {
+    // Regression for #559: closing both sides before either FIN arrives drives
+    // both sockets through FinWait1 -> Closing -> TimeWait. The ACK of the
+    // peer's FIN is emitted in Closing and Closing -> TimeWait emits nothing,
+    // so both orphans must still release their buffers on entering TimeWait
+    // while keeping their TIME-WAIT port and 4-tuple reservations.
+    for v6 in [false, true] {
+        // Part A: simultaneous close of both sides.
+        let (mut s, b, l, c, a, mut now) = pair(v6);
+        let client_ep = s.local_endpoint(c).unwrap();
+        let server_ep = s.local_endpoint(a).unwrap();
+        let family = if v6 { Family::V6 } else { Family::V4 };
+        s.close(c, false, Instant::from_millis(now));
+        s.close(a, false, Instant::from_millis(now));
+        steps(&mut s, &mut now, 16);
+        // Listener pool holds 0 slots (its single slot became `a` and was not
+        // refilled), so both closed peers must have refunded every byte.
+        assert_eq!(b.used(), 0);
+        assert_eq!(s.socket_count(), 0);
+        let deadline = s.time_wait_ports().find(|(p, _)| *p == client_ep.port).unwrap().1;
+        assert!(s.time_wait_ports().any(|(p, _)| p == server_ep.port));
+        // Port conflict without SO_REUSEADDR holds until TIME-WAIT expiry.
+        let probe = s.open(family, Proto::Tcp).unwrap();
+        let req = BindReq { addr: Some(client_ep.addr), port: client_ep.port, ..BindReq::default() };
+        assert_eq!(s.bind(probe, req, Preps::None, Instant::from_millis(now)), Err(NetError::AddrInUse));
+        // Even with SO_REUSEADDR, reconnecting the same 4-tuple is refused until expiry.
+        s.close(probe, false, Instant::from_millis(now));
+        let re_client = s.open(family, Proto::Tcp).unwrap();
+        let reuse_req =
+            BindReq { addr: Some(client_ep.addr), port: client_ep.port, reuse_addr: true, ..BindReq::default() };
+        // Listener's child did not have reuse_addr; bind on a fresh listener with
+        // reuse_addr is tested below, while the 4-tuple check blocks reuse even if
+        // a bind succeeded (e.g. client_ep -> server_ep).
+        assert_eq!(s.bind(re_client, reuse_req, Preps::None, Instant::from_millis(now)), Err(NetError::AddrInUse));
+        s.close(re_client, false, Instant::from_millis(now));
+        // At expiry, the reservation clears and the port is bindable again.
+        let _ = s.poll_round(deadline);
+        assert!(!s.time_wait_ports().any(|(p, _)| p == client_ep.port));
+        let probe = s.open(family, Proto::Tcp).unwrap();
+        s.bind(probe, req, Preps::None, deadline).unwrap();
+        s.close(probe, false, deadline);
+        s.close(l, false, deadline);
+        assert_eq!(s.port_count(), 0);
+
+        // Part B: simultaneous shutdown(SHUT_WR) -> Closing -> TimeWait while
+        // still owned, then close() of both ends.
+        let (mut s, b, l, c, a, mut now) = pair(v6);
+        let client_port = s.local_endpoint(c).unwrap().port;
+        s.shutdown(c, Shut::Wr, Instant::from_millis(now)).unwrap();
+        s.shutdown(a, Shut::Wr, Instant::from_millis(now)).unwrap();
+        steps(&mut s, &mut now, 16);
+        s.close(c, false, Instant::from_millis(now));
+        s.close(a, false, Instant::from_millis(now));
+        steps(&mut s, &mut now, 8);
+        assert_eq!(b.used(), 0);
+        assert_eq!(s.socket_count(), 0);
+        assert!(s.time_wait_ports().any(|(p, _)| p == client_port));
+        s.close(l, false, Instant::from_millis(now));
+    }
+
+    // Part C: simultaneous close with SO_REUSEADDR on both ends still blocks
+    // reconnecting the exact 4-tuple until TIME-WAIT expires.
+    let mut s = stack();
+    let b = budget();
+    let l = s.open(Family::V4, Proto::Tcp).unwrap();
+    let l_req = BindReq { addr: Some(addr(false)), port: 4559, reuse_addr: true, ..BindReq::default() };
+    s.bind(l, l_req, Preps::None, Instant::ZERO).unwrap();
+    s.listen(
+        l,
+        0,
+        BufSizes { rx: 4096, tx: 4096 },
+        &mut [prepare_tcp(b, BufSizes { rx: 4096, tx: 4096 }).unwrap()].into_iter(),
+        Instant::ZERO,
+    )
+    .unwrap();
+    let c = s.open(Family::V4, Proto::Tcp).unwrap();
+    let c_req = BindReq { addr: Some(addr(false)), port: 44559, reuse_addr: true, ..BindReq::default() };
+    s.bind(c, c_req, Preps::None, Instant::ZERO).unwrap();
+    let remote = IpEndpoint::new(addr(false), 4559);
+    assert_eq!(s.connect(c, remote, Some(prep(b)), Instant::ZERO), Err(NetError::InProgress));
+    let mut now = 0;
+    steps(&mut s, &mut now, 16);
+    let (a, _) = s.accept(l).unwrap();
+    s.close(c, false, Instant::from_millis(now));
+    s.close(a, false, Instant::from_millis(now));
+    steps(&mut s, &mut now, 16);
+    assert_eq!(b.used(), 0);
+    assert_eq!(s.socket_count(), 0);
+    let deadline = s.time_wait_ports().find(|(p, _)| *p == 44559).unwrap().1;
+    let c2 = s.open(Family::V4, Proto::Tcp).unwrap();
+    s.bind(c2, c_req, Preps::None, Instant::from_millis(now)).unwrap();
+    assert_eq!(s.connect(c2, remote, Some(prep(b)), Instant::from_millis(now)), Err(NetError::AddrNotAvail));
+    assert_eq!(s.connect(c2, remote, Some(prep(b)), deadline), Err(NetError::InProgress));
+    s.close(c2, false, deadline);
+    s.close(l, false, deadline);
+    assert_eq!(b.used(), 0);
+}
+
+#[test]
+fn simultaneous_close_keeps_buffers_until_closing_ack_reaches_device() {
+    let (mut a, mut b, ca, _) = wire_stacks();
+    let ba = budget();
+    let bb = budget();
+    let l = listener(&mut b, bb, Some(IpAddress::v4(10, 0, 0, 2)), false, false, 1234, 0);
+    let c = connect(&mut a, ba, IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 1234), 0);
+    let port = a.local_endpoint(c).unwrap().port;
+    let mut now = 0;
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    let (server, _) = b.accept(l).unwrap();
+
+    // Both sides initiate close and emit their FINs onto the wire.
+    a.close(c, false, Instant::from_millis(now));
+    b.close(server, false, Instant::from_millis(now));
+    let _ = a.poll_round(Instant::from_millis(now));
+    let _ = b.poll_round(Instant::from_millis(now));
+    // Clear `a`'s neighbor cache and drop `a -> b` frames so `a`'s ARP fails
+    // and its Closing ACK cannot leave the device, while `b -> a` still arrives.
+    a.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 1), 24)), None).unwrap();
+    ca.drop_all.store(true, Ordering::Relaxed);
+    // `a` receives `b`'s FIN (FinWait1 -> Closing, ACK blocked by missing ARP).
+    let _ = a.poll_round(Instant::from_millis(now));
+    // `b` receives `a`'s FIN (FinWait1 -> Closing) and emits its ACK to `a`.
+    let _ = b.poll_round(Instant::from_millis(now));
+    // `a` receives `b`'s ACK (Closing -> TimeWait) with no ACK ever emitted by `a`.
+    let _ = a.poll_round(Instant::from_millis(now));
+    assert_eq!(ba.used(), 8192);
+    assert!(!a.time_wait_ports().any(|(p, _)| p == port));
+    // Once `a -> b` recovers, `b`'s retransmitted FIN elicits `a`'s final ACK.
+    ca.drop_all.store(false, Ordering::Relaxed);
+    now += 1;
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    now = 2000;
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    assert_eq!(ba.used(), 0);
+    assert_eq!(bb.used(), 0);
+    assert!(a.time_wait_ports().any(|(p, _)| p == port));
+    b.close(l, false, Instant::from_millis(now));
+}
