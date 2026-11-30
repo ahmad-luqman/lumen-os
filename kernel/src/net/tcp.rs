@@ -486,8 +486,13 @@ fn accept_inet(socket: &InetSocket, state: &TcpState, nonblock: bool) -> Result<
             Ok((child, peer, sizes)) => {
                 // Copy the listener's options after accept returns, not before
                 // a blocking wait, per Linux v6.12 `net/core/sock.c`
-                // (`sk_clone_lock` -> `sock_copy`).
+                // (`sk_clone_lock` -> `sock_copy`). `SO_PASSCRED` lives on
+                // `struct socket` (`SOCK_PASSCRED`, sock.c:1212), so
+                // `do_accept`/`inet_accept` makes a fresh socket without
+                // inheriting it (unlike `unix_accept`); `SO_NO_CHECK` lives on
+                // `struct sock` and stays inherited via `opts.echoed`.
                 let mut opts = *socket.opts().lock();
+                opts.passcred = false;
                 if let Some(fixed) = sizes {
                     opts.sizes = fixed;
                 }

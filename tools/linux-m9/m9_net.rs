@@ -2014,8 +2014,8 @@ mod opts {
         eq("raw6 IP_RECVERR ENOPROTOOPT", raw6.set_int_opt_raw(IPPROTO_IP, IP_RECVERR, 1), ENOPROTOOPT)?;
         eq("raw6 IP_TOS ENOPROTOOPT", raw6.set_int_opt_raw(IPPROTO_IP, IP_TOS, 1), ENOPROTOOPT)?;
 
-        // Cross-family and cross-protocol refusals (SO_PASSCRED is generic in
-        // Linux v6.12 sk_setsockopt/sk_getsockopt, #540; SO_PEERCRED stays unix-only).
+        // Cross-family and cross-protocol refusals (`SO_PASSCRED` and `SO_PEERCRED`
+        // are generic in Linux v6.12 `sk_setsockopt`/`sk_getsockopt`, #540).
         eq("UDP TCP_NODELAY ENOPROTOOPT", u4.set_int_opt_raw(IPPROTO_TCP, TCP_NODELAY, 1), ENOPROTOOPT)?;
         eq("v4 IPV6_V6ONLY ENOPROTOOPT", t4.set_int_opt_raw(IPPROTO_IPV6, IPV6_V6ONLY, 1), ENOPROTOOPT)?;
         eq("inet SO_PASSCRED default 0", t4.get_int_opt(SOL_SOCKET, SO_PASSCRED)?, 0)?;
@@ -2023,7 +2023,19 @@ mod opts {
         eq("inet SO_PASSCRED 1", t4.get_int_opt(SOL_SOCKET, SO_PASSCRED)?, 1)?;
         t4.set_int_opt(SOL_SOCKET, SO_PASSCRED, 0)?;
         eq("inet SO_PASSCRED 0", t4.get_int_opt(SOL_SOCKET, SO_PASSCRED)?, 0)?;
-        eq("inet SO_PEERCRED ENOPROTOOPT", t4.get_opt_raw(SOL_SOCKET, SO_PEERCRED, &mut [0u8; 12]).0, ENOPROTOOPT)?;
+        let mut peer_cred = [0u8; 12];
+        eq("inet SO_PEERCRED len", t4.get_opt(SOL_SOCKET, SO_PEERCRED, &mut peer_cred)? as i64, 12)?;
+        eq("inet SO_PEERCRED pid", i64::from(i32::from_le_bytes(peer_cred[0..4].try_into().unwrap())), 0)?;
+        eq(
+            "inet SO_PEERCRED uid",
+            i64::from(u32::from_le_bytes(peer_cred[4..8].try_into().unwrap())),
+            i64::from(u32::MAX),
+        )?;
+        eq(
+            "inet SO_PEERCRED gid",
+            i64::from(u32::from_le_bytes(peer_cred[8..12].try_into().unwrap())),
+            i64::from(u32::MAX),
+        )?;
         eq("unix IPPROTO_TCP EOPNOTSUPP", ux.set_int_opt_raw(IPPROTO_TCP, TCP_NODELAY, 1), EOPNOTSUPP)?;
         eq("unix IPPROTO_IP EOPNOTSUPP", ux.get_opt_raw(IPPROTO_IP, IP_TTL, &mut [0u8; 4]).0, EOPNOTSUPP)?;
         Ok(())

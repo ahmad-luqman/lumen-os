@@ -236,6 +236,8 @@ impl EchoedSockOpts {
     /// Pass `rcvlowat_cap_base = Some(sk_rcvbuf_or_rmem_max)` on TCP sockets so
     /// `SO_RCVLOWAT` applies `tcp_set_rcvlowat`'s `>> 1` cap and can never
     /// bypass it, or `None` on non-TCP sockets (UDP, ICMP, `AF_UNIX`).
+    /// After a forced `SO_RCVBUFFORCE` set, `sk_rcvbuf >> 1` can exceed the
+    /// real per-socket buffer allocation.
     pub fn set(&mut self, opt: SockOpt, val: &OptVal, rcvlowat_cap_base: Option<i32>) -> Option<Result<(), Errno>> {
         let int = || val.as_int().ok_or(Errno::EINVAL);
         match opt {

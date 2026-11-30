@@ -351,7 +351,7 @@ tests = [
 ]
 
 [[feature]]
-name = "Generic SOL_SOCKET options (#540): boolean options (SO_NO_CHECK, SO_PASSCRED, SO_BROADCAST, SO_REUSEADDR, SO_REUSEPORT, SO_KEEPALIVE, SO_DEBUG, SO_DONTROUTE, SO_OOBINLINE) across AF_UNIX/UDP/TCP, CAP_NET_ADMIN-gated SO_RCVBUFFORCE/SO_SNDBUFFORCE above rmem_max/wmem_max, and SO_SNDTIMEO/SO_RCVTIMEO range and larger-optlen handling"
+name = "Generic SOL_SOCKET options (#540): boolean options (SO_NO_CHECK, SO_PASSCRED per-socket on inet, SO_BROADCAST, SO_REUSEADDR, SO_REUSEPORT, SO_KEEPALIVE, CAP_NET_ADMIN-gated SO_DEBUG -> -EACCES, SO_DONTROUTE, SO_OOBINLINE) and inet SO_PEERCRED across AF_UNIX/UDP/TCP, CAP_NET_ADMIN-gated SO_RCVBUFFORCE/SO_SNDBUFFORCE above rmem_max/wmem_max with per-socket allocation/send caps, and SO_SNDTIMEO/SO_RCVTIMEO regression coverage"
 milestone = "M9"
 tests = [
     "cargo:lumen-sockabi",

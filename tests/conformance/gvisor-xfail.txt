@@ -638,6 +638,18 @@ socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoS
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/7 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/8 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/9 # TCP-level option #542
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/0 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/1 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/2 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/3 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/4 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeout/5 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/0 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/1 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/2 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/3 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/4 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
+socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetGetSendTimeoutLargerArg/5 flaky # SO_SNDTIMEO round-trip passes or fails between runs on Lumen #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540

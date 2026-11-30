@@ -4933,14 +4933,16 @@ interfaces.
   figure is a deviation), 212992 for UDP (`rmem_default`), and 8192 for
   ICMP (its fixed 4 KiB/8-slot storage ignores `SO_*BUF`, though sets
   still store the doubled/clamped value for `getsockopt`).
-  `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (#540) check `capable(CAP_NET_ADMIN)`
-  (`-EPERM` without it; every Lumen process holds `CAP_FULL_SET` until M11),
-  clamp negative inputs to 0 and positive inputs to `i32::MAX / 2` before
-  doubling (matching Linux v6.12 `__sock_set_rcvbuf`/`__sock_set_sndbuf`
-  with the 2304/4608 floor), and report the uncapped doubled value via
+  `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (#540) check `sockopt_capable(CAP_NET_ADMIN)`
+  (Linux v6.12 `net/core/sock.c:1332, 1354`; `-EPERM` without it; every Lumen
+  process holds `CAP_FULL_SET` until M11), clamp negative inputs to 0 and
+  positive inputs to `i32::MAX / 2` before doubling (matching Linux v6.12
+  `__sock_set_rcvbuf`/`__sock_set_sndbuf` with the 2304/4608 floor), and
+  report the forced doubled value (up to `i32::MAX - 1`) via
   `SO_RCVBUF`/`SO_SNDBUF`, while keeping actual inet transport buffer
-  allocation capped at `MAX_SOCK_BUF` (212992) so forced sizes cannot
-  exhaust the shared socket memory budget.
+  allocation capped at `MAX_SOCK_BUF` (212992). Reporting a forced size that
+  Lumen does not allocate is a deviation: the per-socket cap bounds a single
+  socket's allocation (`NET_MEM_CAP` already bounds the system-wide total).
 - **A system-wide socket-memory budget**, `NET_MEM_CAP`: min(32 MiB, an
   eighth of the frames usable at boot). That is about 28 MiB in the
   harness's default 256 MiB guests and 32 MiB in the gates' 512 MiB ones
@@ -6022,16 +6024,16 @@ the rest:
 | `ReuseAddr`, `ReusePort` | stored; the bind rules (section 7) |
 | `KeepAlive`, `TcpKeepIdle`, `TcpKeepIntvl`, `TcpKeepCnt` | stored and applied (section 7's timeouts) |
 | `Broadcast` | stored; no effect (slirp drops broadcast) |
-| `SndBuf`, `RcvBuf`, `SndBufForce`, `RcvBufForce` | section 7's doubling and clamp (`*Force` checks `CAP_NET_ADMIN` -> `-EPERM`, clamps negative to 0 and positive to `i32::MAX / 2` before doubling above `rmem_max`/`wmem_max`, #540) |
+| `SndBuf`, `RcvBuf`, `SndBufForce`, `RcvBufForce` | section 7's doubling and clamp (`*Force` checks `sockopt_capable(CAP_NET_ADMIN)` -> `-EPERM`, bypasses `rmem_max`/`wmem_max`; clamps to `[0, i32::MAX / 2]` then doubles, #540) |
 | `RcvTimeo`, `SndTimeo` | stored (old and new numbers; accepts `optlen >= 16`); `block_on`'s deadline |
 | `Linger` | stored; `l_linger` 0 aborts at close (section 7); negative `l_linger` closes gracefully and reads back clamped to `i32::MAX` (deviation from Linux's `sk_lingertime / HZ` truncation) |
-| `PassCred` | unix (C2): attach credentials on receive; inet (#540): stored and reported per Linux v6.12 `sk_setsockopt`/`sk_getsockopt` (no effect on inet) |
-| `PeerCred` | unix, read-only (C1) |
-| `RcvLowat` | negative clamps to `i32::MAX`, `0` becomes `1`; TCP additionally caps per `tcp_set_rcvlowat` (`sk_rcvbuf >> 1` once `SO_RCVBUF`/`SO_RCVBUFFORCE` is set, else Lumen's default TCP receive buffer `131_072 >> 1 = 65_536` standing in for `tcp_rmem[2]` — a deviation: Linux's default cap is 3 MiB and Linux also grows `sk_rcvbuf`); stored and reported, no wakeup threshold effect (a deviation) |
+| `PassCred` | unix (C2): attach credentials on receive (inherited across `accept`); inet (#540): per-socket (not inherited on TCP `accept`, matching Linux v6.12 `SOCK_PASSCRED` on `struct socket` at `sock.c:1212`), stored and reported (no effect on inet; follows pinned v6.12 — Linux 6.16 restricts `SO_PASS*` to unix/netlink/bluetooth) |
+| `PeerCred` | read-only: unix (C1) returns peer credentials; inet (#540) returns `{pid 0, uid -1, gid -1}` per Linux v6.12 `sk_getsockopt` (`cred_to_ucred(NULL, NULL)`) |
+| `RcvLowat` | negative clamps to `i32::MAX`, `0` becomes `1`; TCP additionally caps per `tcp_set_rcvlowat` (`sk_rcvbuf >> 1` once `SO_RCVBUF`/`SO_RCVBUFFORCE` is set, else Lumen's default TCP receive buffer `131_072 >> 1 = 65_536` standing in for `tcp_rmem[2]` — a deviation: Linux's default cap is 3 MiB and Linux also grows `sk_rcvbuf`; after `SO_RCVBUFFORCE`, the cap can exceed the real allocation); stored and reported, no wakeup threshold effect (a deviation) |
 | `SndLowat` | not settable (`decode_opt` `-ENOPROTOOPT`, as Linux); `getsockopt` 1 |
 | `Error` | read-only, read and clear |
 | `Type`, `Domain`, `Protocol`, `AcceptConn` | read-only |
-| `Debug`, `DontRoute`, `OobInline`, `NoCheck` | stored; no effect (`SO_NO_CHECK` added in #540) |
+| `Debug`, `DontRoute`, `OobInline`, `NoCheck` | stored; no effect (`SO_NO_CHECK` added in #540; nonzero `SO_DEBUG` requires `CAP_NET_ADMIN` -> `-EACCES`, `sock.c:1294`, while `0` always succeeds) |
 | `TcpNoDelay`, `TcpCork`, `TcpMaxSeg` | section 7 (`TcpMaxSeg` stored, not applied) |
 | `TcpQuickAck`, `TcpUserTimeout` | stored and reported; no effect (deviations) |
 | `IpTos`, `IpTtl`, `Ipv6UnicastHops` | stored; the TTL and hop limit set on the smoltcp socket |
@@ -11138,9 +11140,14 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
   for a closed or `SHUT_RD` peer so the writer wakes to see the error.
 - **Memory:** `SO_SNDBUF` defaults to 212992 (lumen-unix's
   `DEFAULT_SNDBUF`) with a floor of 4608 (`MIN_SNDBUF`), doubled and
-  reported as inet's. Queue growth is charged to section 7's
-  shared `Budget` (boot-sized by `NET_MEM_CAP`), so inet and AF_UNIX
-  together cannot exceed the cap.
+  reported as inet's. `SO_SNDBUFFORCE` (#540) reports the forced doubled
+  value (up to `i32::MAX - 1`) via `SO_SNDBUF`, while capping the effective
+  send limit (`StreamPair`/`SeqpacketPair` `sndbuf` and datagram
+  `SendBudget`) at `2 * MAX_SOCK_BUF` (425984); reporting a forced size it
+  does not allocate is a deviation that bounds a single socket's allocation
+  (`NET_MEM_CAP` already bounds the system-wide total). Queue growth is
+  charged to section 7's shared `Budget` (boot-sized by `NET_MEM_CAP`), so
+  inet and AF_UNIX together cannot exceed the cap.
   - **Datagram:** `SendBudget` admits a datagram while `used < limit` and
     lets the charge overshoot, as `sock_alloc_send_pskb`; a payload above
     `sndbuf - 32` is `-EMSGSIZE`. Each datagram is charged its length plus

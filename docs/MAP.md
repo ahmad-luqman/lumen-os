@@ -78,9 +78,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/transport_regressions.rs` cover Linux v6.12 semantics and wake paths.
   `tests/delivery.rs` checks tuple collisions, TIME-WAIT and recipient precedence;
   `tests/allocation.rs` also covers broadcast fan-out without allocation.
-  `lib.rs`: shared types, errno mapping, `MAX_SOCK_BUF`, `buffer_size`,
-  `buffer_size_force` (#540: uncapped reported `SO_*BUFFORCE` up to `i32::MAX - 1`
-  with allocation capped at `MAX_SOCK_BUF`), and backlog clamps.
+  `lib.rs`: shared types, errno mapping, `MAX_SOCK_BUF`, `SOCK_MIN_RCVBUF`,
+  `SOCK_MIN_SNDBUF`, `BufDir`, `BufSize`, `buffer_size`, `buffer_size_force`
+  (#540: `SO_*BUFFORCE` reported above `rmem_max`/`wmem_max`, up to
+  `i32::MAX - 1`, with per-socket allocation capped at `MAX_SOCK_BUF` and
+  effective unix send limit at `2 * MAX_SOCK_BUF`), and backlog clamps.
   Host tests drive made-up time over loopback and a frame wire pair,
   including allocation counters, capacity limits, port exhaustion and
   randomized connection churn.
@@ -686,7 +688,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
   command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483, #540: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
   Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, `rcvbuf_locked`, timeouts, `LingerState`, `EchoedSockOpts`, `passcred` (#540), separate `IP_RECVERR`/`IPV6_RECVERR`, separate `AF_INET6` `IP_TTL` (`inet->uc_ttl`, echoed-only deviation because smoltcp has one `hop_limit` per socket, used by `IPV6_UNICAST_HOPS`), bind reuse flags),
-  `KernelPollHead`, readiness mapping, shared `accepts_sol_ip` and `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER` preserving stored seconds when toggled off — negative `l_linger` clamps to `i32::MAX` as a documented deviation from Linux's HZ-dependent `int` truncation — `SO_KEEPALIVE`, `SO_PASSCRED` (#540), `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_NO_CHECK` (#540), `CAP_NET_ADMIN`-gated `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` above `rmem_max`/`wmem_max` via `buffer_size_force` (#540), `SO_RCVLOWAT` with TCP capped via `tcp_set_rcvlowat` using Lumen's default buffer `131_072 >> 1 = 65_536` (deviation from Linux's 3 MiB default cap) or stored `sk_rcvbuf >> 1`, get-only `SO_SNDLOWAT`, and `SOL_IP` forwarding on non-raw `AF_INET6` per `ipv6_setsockopt`/`ipv6_getsockopt`; logs `log::error!` before `-EIO` on unexpected `NetOpt`),
+  `KernelPollHead`, readiness mapping, shared `accepts_sol_ip` and `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER` preserving stored seconds when toggled off — negative `l_linger` clamps to `i32::MAX` as a documented deviation from Linux's HZ-dependent `int` truncation — `SO_KEEPALIVE`, per-socket `SO_PASSCRED` (#540), `SO_PEERCRED` returning `invalid_abi_cred` (#540), `CAP_NET_ADMIN`-gated `SO_DEBUG` -> `-EACCES` (#540), `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_NO_CHECK` (#540), `CAP_NET_ADMIN`-gated `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` above `rmem_max`/`wmem_max` via `sock_buf_size` (#540), `SO_RCVLOWAT` with TCP capped via `tcp_set_rcvlowat` using Lumen's default buffer `131_072 >> 1 = 65_536` (deviation from Linux's 3 MiB default cap) or stored `sk_rcvbuf >> 1`, get-only `SO_SNDLOWAT`, and `SOL_IP` forwarding on non-raw `AF_INET6` per `ipv6_setsockopt`/`ipv6_getsockopt`; logs `log::error!` before `-EIO` on unexpected `NetOpt`),
   shared `endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` (timeouts already tick-quantized in `lumen-sockabi`, #482) helpers,
   and shared datagram helpers `shut`/`shutdown`/`disconnect_datagram`/`local_name`/`peer_name`/`fionread_datagram`/`prepared_datagram`/`send_datagram` (running `poll_loopback_inline` after loopback sends, #482)/`recv_datagram`;
   ktests `inet_options_table_and_tcp_fionread` and `udp_loopback_delivers_inline_with_worker_paused`;
@@ -703,7 +705,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `connect`/`listen`); `bind` reading `SO_REUSEADDR`/`SO_REUSEPORT` from
   `InetOpts`; `listen` and `start_connect` preparing buffers outside
   `NetStack::inner` via `inet::prepared` (freeing unused preps outside the
-  lock); `accept` copying listener `InetOpts` and `TcpState` after `s.accept` returns
+  lock); `accept` copying listener `InetOpts` (clearing per-socket `passcred`, #540) and `TcpState` after `s.accept` returns
   (`sk_clone_lock`/`sock_copy`), with `listener_sizes` and v4-mapped peer names;
   `connect` (`-EINPROGRESS`/`-EALREADY`/`-EISCONN`, blocking wait whose
   predicate is the retried connect consuming `take_error` on disconnect or
@@ -757,7 +759,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `ShutdownHow`, `UserSpan`/`UserIovec`, `InFlightFile` (with `downgrade` and
   `net`-private `clone_for_peek`), `SendIo` (with `named`), `RecvIo`,
   `RecvDone`, `SockOps` (with required `disconnect` and defaulted `tiocoutq`/`as_unix`, #541),
-  `capable_net_admin` (with ktest `DenyNetAdminGuard`, #540),
+  `capable_net_admin` (with ktest `DenyNetAdminGuard`, #540), `sock_buf_size`,
+  `check_debug_cap`, `invalid_abi_cred` (#540),
   `block_on`, `sockfs` on `SOCK_DEV` `0:8` with `SockInode` reporting
   `S_IFSOCK` and `socket:[ino]`, `new_socket_file`, and
   `create_socket`/`create_socketpair` dispatching `AF_UNIX` to `net::unix`
@@ -795,9 +798,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `(listener.inner, state)` via `Listener::connect_with` and
   `apply_pre_connect` before enqueueing on the listener, #508), C5's `SOL_SOCKET` options (`SO_REUSEADDR`,
   `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_BROADCAST`, shared `LingerState` and
-  `EchoedSockOpts` covering `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`,
+  `EchoedSockOpts` covering `CAP_NET_ADMIN`-gated `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`,
   `SO_NO_CHECK` (#540), `SO_RCVLOWAT`, and get-only `SO_SNDLOWAT`, plus
-  `CAP_NET_ADMIN`-gated set-only `SO_*BUFFORCE` via `buffer_size_force` (#540);
+  `CAP_NET_ADMIN`-gated set-only `SO_*BUFFORCE` via `sock_buf_size` with `sndbuf_limit` capped at `2 * MAX_SOCK_BUF` (#540);
   ktest `unix_c5_options_roundtrip`, #482), `SO_PASSCRED` with stream writer-change
   splitting and `SCM_CREDENTIALS` override, `SCM_RIGHTS` send/receive/`MSG_PEEK`
   registered with `unix_gc` under Lock 0, `PurgeBatch`/`gc_for_each_queued_fd`/
