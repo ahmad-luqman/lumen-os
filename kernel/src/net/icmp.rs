@@ -370,3 +370,34 @@ crate::ktest!(
         res
     }
 );
+
+crate::ktest!(
+    fn icmp_datagram_receive_options_are_rejected() {
+        use crate::kassert_eq;
+        for family in [Family::Inet, Family::Inet6] {
+            for kind in [SockKind::Dgram, SockKind::Raw] {
+                let socket = socket(family, kind).map_err(|_| "socket")?;
+                for opt in [
+                    SockOpt::IpPktInfo,
+                    SockOpt::IpRecvTos,
+                    SockOpt::IpRecvOrigDstAddr,
+                    SockOpt::Ipv6RecvPktInfo,
+                    SockOpt::Ipv6RecvTclass,
+                    SockOpt::Ipv6RecvOrigDstAddr,
+                ] {
+                    for value in [0, 1] {
+                        kassert_eq!(socket.set_opt(opt, &OptVal::Int(value)), Err(errno::ENOPROTOOPT));
+                    }
+                    let v6 = lumen_sockabi::opt::DatagramOptions::family(opt)
+                        == Some(lumen_sockabi::opt::DatagramFamily::V6);
+                    kassert_eq!(
+                        socket.get_opt(opt),
+                        Err(if v6 && family == Family::Inet { errno::EOPNOTSUPP } else { errno::ENOPROTOOPT })
+                    );
+                }
+            }
+        }
+        super::stack::resources_return_to((0, 0));
+        Ok(())
+    }
+);

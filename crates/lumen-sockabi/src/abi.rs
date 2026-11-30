@@ -81,6 +81,12 @@ pub const TCP_FASTOPEN_KEY: i32 = 33;
 pub const IP_TOS: i32 = 1;
 pub const IP_TTL: i32 = 2;
 pub const IP_RECVERR: i32 = 11;
+pub const IP_PKTINFO: i32 = 8;
+pub const IP_RECVTOS: i32 = 13;
+pub const IP_RECVORIGDSTADDR: i32 = 20;
+pub const IP_MULTICAST_TTL: i32 = 33;
+pub const IP_MULTICAST_LOOP: i32 = 34;
+pub const IP_ADD_MEMBERSHIP: i32 = 35;
 
 /// `IPPROTO_IPV6` and `SOL_RAW` option names (`include/uapi/linux/in6.h`).
 pub const IPV6_CHECKSUM: i32 = 7;
@@ -88,6 +94,13 @@ pub const IPV6_UNICAST_HOPS: i32 = 16;
 pub const IPV6_RECVERR: i32 = 25;
 pub const IPV6_V6ONLY: i32 = 26;
 pub const IPV6_RECVHOPLIMIT: i32 = 51;
+pub const IPV6_MULTICAST_HOPS: i32 = 18;
+pub const IPV6_MULTICAST_LOOP: i32 = 19;
+pub const IPV6_RECVPKTINFO: i32 = 49;
+pub const IPV6_PKTINFO: i32 = 50;
+pub const IPV6_RECVTCLASS: i32 = 66;
+pub const IPV6_TCLASS: i32 = 67;
+pub const IPV6_RECVORIGDSTADDR: i32 = 74;
 
 /// `IPPROTO_ICMPV6` option names (`include/uapi/linux/icmpv6.h`).
 pub const ICMPV6_FILTER: i32 = 1;
@@ -352,6 +365,19 @@ const _: () = {
     assert!(offset_of!(RawTimeval, tv_usec) == offset_of!(general::timeval, tv_usec));
 
     // Constants
+    assert!(IP_PKTINFO as u32 == net::IP_PKTINFO);
+    assert!(IP_RECVTOS as u32 == net::IP_RECVTOS);
+    assert!(IP_RECVORIGDSTADDR as u32 == net::IP_RECVORIGDSTADDR);
+    assert!(IP_MULTICAST_TTL as u32 == net::IP_MULTICAST_TTL);
+    assert!(IP_MULTICAST_LOOP as u32 == net::IP_MULTICAST_LOOP);
+    assert!(IP_ADD_MEMBERSHIP as u32 == net::IP_ADD_MEMBERSHIP);
+    assert!(IPV6_MULTICAST_HOPS as u32 == net::IPV6_MULTICAST_HOPS);
+    assert!(IPV6_MULTICAST_LOOP as u32 == net::IPV6_MULTICAST_LOOP);
+    assert!(IPV6_RECVPKTINFO as u32 == net::IPV6_RECVPKTINFO);
+    assert!(IPV6_PKTINFO as u32 == net::IPV6_PKTINFO);
+    assert!(IPV6_RECVTCLASS as u32 == net::IPV6_RECVTCLASS);
+    assert!(IPV6_TCLASS as u32 == net::IPV6_TCLASS);
+    assert!(IPV6_RECVORIGDSTADDR as u32 == net::IPV6_RECVORIGDSTADDR);
     assert!(AF_UNSPEC as u32 == net::AF_UNSPEC);
     assert!(AF_UNIX as u32 == net::AF_UNIX);
     assert!(AF_INET as u32 == net::AF_INET);

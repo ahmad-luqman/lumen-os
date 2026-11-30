@@ -256,7 +256,7 @@ pub enum NetOpt {
     /// IP hop limit: 1–255 for IPv4; 0–255 for IPv6 (0 is stored and reported,
     /// transmitted as 1 because smoltcp panics on `set_hop_limit(Some(0))`).
     Ttl(u8),
-    /// Recorded and reported only; smoltcp has no per-socket traffic class.
+    /// IPv4 TOS; applied to queued UDP packets, stored only for other transports.
     Tos(u8),
     /// Permission to send UDP broadcast datagrams.
     Broadcast(bool),
@@ -285,7 +285,7 @@ pub enum OptQuery {
     Linger,
     /// IP hop limit (1–255 for IPv4; 0–255 for IPv6).
     Ttl,
-    /// Recorded traffic class, with no transport effect.
+    /// IPv4 TOS captured at UDP enqueue and written at transmit.
     Tos,
     /// Permission to send UDP broadcast datagrams.
     Broadcast,
@@ -311,8 +311,22 @@ impl RecvTicket {
     }
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-/// Copied length, original message length and a ticket for deferred consumption.
+/// Destination, interface and traffic class captured from one queued UDP packet.
+pub struct DatagramMeta {
+    /// Destination on the wire, without IPv4 mapping.
+    pub destination: IpEndpoint,
+    /// IPv4 local address for IP_PKTINFO; primary interface address for broadcast/multicast.
+    pub spec_dst: Ipv4Address,
+    /// Linux interface index (loopback 1, Ethernet 2).
+    pub ifindex: u32,
+    /// TOS or traffic-class octet from this packet.
+    pub tos: u8,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// Copied data and the metadata of the same queued packet.
 pub struct Received {
+    /// UDP ancillary metadata; absent for streams and ICMP.
+    pub datagram: Option<DatagramMeta>,
     /// Number of bytes placed in the supplied output buffer.
     pub copied: usize,
     /// Original datagram length, or copied stream length.

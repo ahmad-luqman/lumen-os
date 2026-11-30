@@ -16,6 +16,28 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/features/net.toml`).
 - `crates/lumen-net` (#459 PR 2, M9): Linux TCP/UDP semantics over the
   pinned smoltcp, with separate loopback and Ethernet interfaces/socket sets.
+  #544 datagram options (and #542 multicast defaults): `lumen-sockabi::opt`
+  owns named per-family `DatagramOptions`, receive-only flags, `OptKind::copy_len`,
+  typed `Membership` decoding, int/byte length rules,
+  and `DatagramControl` Linux ancillary layouts. `net/inet.rs` stores shared
+  options for TCP/UDP and attaches per-packet control metadata; `net/udp.rs`
+  tests defaults, bounds, empty memberships, loopback controls and EMSGSIZE.
+  `RecvDone::datagram` in `net/sock.rs` carries metadata to
+  `linux/syscall/socket.rs::finish_recvmsg`; TCP/unix results initialize it
+  to None. `lumen-net` enables smoltcp's existing `packetmeta-id` feature
+  (no new dependency) to preserve incoming traffic class through UDP queues;
+  `device.rs` captures it and applies queued IPv4 UDP TOS, `packet.rs` reads
+  and updates IP traffic class/checksums, `stack.rs` returns `DatagramMeta`
+  destination/spec_dst/interface/class even from retired queues. Broadcast/multicast
+  spec_dst uses the interface IPv4 address; mapped IPv6 pktinfo precedes IP controls.
+  IPv6 original destinations carry scope for link-local unicast and interface/link-local
+  multicast. AF_INET rejects every IPv6-level GET before optlen with EOPNOTSUPP;
+  protocol errors precede option-length validation. ICMP consistently rejects new receive options
+  until its queue carries ancillary metadata. Wire tests check Ethernet TOS,
+  IPv4 checksum and ifindex 2; `tos_meta`/`meta_tos` define PacketMeta.id use. Host tests live in
+  `tests/datagram_options.rs`, stack's `datagram_metadata_tests`, and sockabi's
+  `datagram_tests`. IPv6 send traffic class remains zero; no transmit
+  `IPV6_TCLASS` option or multicast routing/error queue was added.
   `device.rs`: `NetDevice`, `NetInfo`, `TxError`, the Ethernet `Adapter` and
   the preallocated `Loopback` ring and bound ICMP source adapter.
   `memory.rs`: atomic `Budget`/`Charge`,
@@ -701,7 +723,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `DnsServers` and private-field `StaticConfig`/`DhcpLease` with `Display`,
   fixed-size `EthState`/`LeaseChange` tracking DHCPv4 leases without allocation
   under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
-  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483, #540: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
+  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483, #540, #544: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
   Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, `rcvbuf_locked`, timeouts, `LingerState`, `EchoedSockOpts`, `passcred` (#540), separate `IP_RECVERR`/`IPV6_RECVERR`, separate `AF_INET6` `IP_TTL` (`inet->uc_ttl`, echoed-only deviation because smoltcp has one `hop_limit` per socket, used by `IPV6_UNICAST_HOPS`), bind reuse flags),
   `KernelPollHead`, readiness mapping, shared `accepts_sol_ip` and `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER` preserving stored seconds when toggled off — negative `l_linger` clamps to `i32::MAX` as a documented deviation from Linux's HZ-dependent `int` truncation — `SO_KEEPALIVE`, per-socket `SO_PASSCRED` (#540), `SO_PEERCRED` returning `invalid_abi_cred` (#540), `CAP_NET_ADMIN`-gated `SO_DEBUG` -> `-EACCES` (#540), `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_NO_CHECK` (#540), `CAP_NET_ADMIN`-gated `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` above `rmem_max`/`wmem_max` via `sock_buf_size` (#540), `SO_RCVLOWAT` with TCP capped via `tcp_set_rcvlowat` using Lumen's default buffer `131_072 >> 1 = 65_536` (deviation from Linux's 3 MiB default cap) or stored `sk_rcvbuf >> 1`, get-only `SO_SNDLOWAT`, and `SOL_IP` forwarding on non-raw `AF_INET6` per `ipv6_setsockopt`/`ipv6_getsockopt`; logs `log::error!` before `-EIO` on unexpected `NetOpt`),
   shared `endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` (timeouts already tick-quantized in `lumen-sockabi`, #482) helpers,

@@ -44,10 +44,24 @@ pub(crate) fn tcp_packet(data: &[u8], ethernet: bool) -> Option<TcpPacketInfo> {
     })
 }
 
+/// IP payload range, rejecting non-IP Ethernet frames before reading their payload.
+fn ip_payload(frame: &[u8], ethernet: bool) -> Option<core::ops::Range<usize>> {
+    let start = if ethernet {
+        let eth = EthernetFrame::new_checked(frame).ok()?;
+        if !matches!(eth.ethertype(), EthernetProtocol::Ipv4 | EthernetProtocol::Ipv6) {
+            return None;
+        }
+        14
+    } else {
+        0
+    };
+    Some(start..frame.len())
+}
+
 /// Incoming destination for ICMP's source-only packet metadata. smoltcp
 /// validates the packet before its receive-queue growth commits this value.
 pub(crate) fn packet_destination(data: &[u8], ethernet: bool) -> Option<IpAddress> {
-    let data = if ethernet { data.get(14..)? } else { data };
+    let data = &data[ip_payload(data, ethernet)?];
     match data.first()? >> 4 {
         4 => Some(IpAddress::Ipv4(Ipv4Packet::new_checked(data).ok()?.dst_addr())),
         6 => Some(IpAddress::Ipv6(Ipv6Packet::new_checked(data).ok()?.dst_addr())),
@@ -63,15 +77,7 @@ pub(crate) fn udp_packet(data: &[u8], ethernet: bool) -> Option<Tuple> {
     Some(Tuple { local: IpEndpoint::new(src, repr.src_port), remote: IpEndpoint::new(dst, repr.dst_port) })
 }
 fn transport_packet(data: &[u8], ethernet: bool, protocol: IpProtocol) -> Option<(IpAddress, IpAddress, &[u8])> {
-    let data = if ethernet {
-        let frame = EthernetFrame::new_checked(data).ok()?;
-        if !matches!(frame.ethertype(), EthernetProtocol::Ipv4 | EthernetProtocol::Ipv6) {
-            return None;
-        }
-        &data[14..]
-    } else {
-        data
-    };
+    let data = &data[ip_payload(data, ethernet)?];
     match data.first()? >> 4 {
         4 => {
             let ip = Ipv4Packet::new_checked(data).ok()?;
@@ -107,15 +113,8 @@ fn transport_packet(data: &[u8], ethernet: bool, protocol: IpProtocol) -> Option
 /// Correct only emitted ICMP source addresses and dependent checksums.
 /// Neighbor discovery/ARP and other protocols keep their original headers.
 pub(crate) fn icmp_source(frame: &mut [u8], ethernet: bool, source: IpAddress) {
-    let data = if ethernet {
-        let Ok(eth) = EthernetFrame::new_checked(&*frame) else { return };
-        if !matches!(eth.ethertype(), EthernetProtocol::Ipv4 | EthernetProtocol::Ipv6) {
-            return;
-        }
-        &mut frame[14..]
-    } else {
-        frame
-    };
+    let Some(range) = ip_payload(frame, ethernet) else { return };
+    let data = &mut frame[range];
     match source {
         IpAddress::Ipv4(source) => {
             let Ok(mut ip) = Ipv4Packet::new_checked(data) else { return };
@@ -136,5 +135,63 @@ pub(crate) fn icmp_source(frame: &mut [u8], ethernet: bool, source: IpAddress) {
                 icmp.fill_checksum(&source, &destination);
             }
         }
+    }
+}
+
+/// Read the received IP traffic-class octet before smoltcp discards it.
+pub(crate) fn traffic_class(frame: &[u8], ethernet: bool) -> u8 {
+    let Some(range) = ip_payload(frame, ethernet) else { return 0 };
+    let data = &frame[range];
+    match data.first().map(|b| b >> 4) {
+        Some(4) => data.get(1).copied().unwrap_or(0),
+        Some(6) if data.len() >= 2 => ((data[0] & 15) << 4) | (data[1] >> 4),
+        _ => 0,
+    }
+}
+/// Apply the queued UDP packet's traffic class and repair its IPv4 checksum.
+pub(crate) fn set_udp_traffic_class(frame: &mut [u8], ethernet: bool, tos: u8) {
+    let Some(range) = ip_payload(frame, ethernet) else { return };
+    let data = &mut frame[range];
+    match data.first().map(|b| b >> 4) {
+        Some(4) => {
+            let Ok(mut ip) = Ipv4Packet::new_checked(data) else { return };
+            if ip.next_header() == IpProtocol::Udp {
+                ip.set_dscp(tos >> 2);
+                ip.set_ecn(tos & 3);
+                ip.fill_checksum();
+            }
+        }
+        // smoltcp 0.14 supplies meta.id = 0 for IPv6 UDP egress. This
+        // branch stays zero until an IPV6_TCLASS setter and metadata support exist.
+        Some(6) => {
+            let Ok(mut ip) = Ipv6Packet::new_checked(data) else { return };
+            if ip.next_header() == IpProtocol::Udp {
+                ip.set_traffic_class(tos);
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ethernet_non_ip_payload_is_not_interpreted_or_rewritten() {
+        // An ARP frame with bytes resembling a valid IPv4 UDP header must
+        // remain untouched; looking only at the payload's version is wrong.
+        let mut frame = [0u8; 42];
+        frame[12..14].copy_from_slice(&0x0806u16.to_be_bytes());
+        frame[14] = 0x45;
+        frame[15] = 0xb9;
+        frame[16..18].copy_from_slice(&28u16.to_be_bytes());
+        frame[23] = 17;
+        let before = frame;
+        assert_eq!(traffic_class(&frame, true), 0);
+        assert_eq!(packet_destination(&frame, true), None);
+        set_udp_traffic_class(&mut frame, true, 0x26);
+        assert_eq!(frame, before);
+        assert_eq!(traffic_class(&frame[14..], false), 0xb9);
     }
 }

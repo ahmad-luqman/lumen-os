@@ -620,6 +620,16 @@ impl<D: NetDevice> Stack<D> {
     fn coverage_count(&self, addr: Option<IpAddress>) -> usize {
         self.coverage(addr).into_iter().filter(|v| *v).count()
     }
+    fn iface_ipv4(&self, iface: IfaceId) -> Ipv4Address {
+        self.interfaces[iface.index()]
+            .as_ref()
+            .unwrap()
+            .iface
+            .ip_addrs()
+            .iter()
+            .find_map(|cidr| if let IpCidr::Ipv4(cidr) = cidr { Some(cidr.address()) } else { None })
+            .unwrap_or(Ipv4Address::UNSPECIFIED)
+    }
     fn iface_addr(&self, iface: IfaceId, v6: bool) -> Option<IpAddress> {
         if iface == IfaceId::Lo {
             Some(loopback_addr(v6))
@@ -2957,11 +2967,14 @@ impl<D: NetDevice> Stack<D> {
         let ident = e.bound.port_bound().unwrap().port;
         match e.proto {
             Proto::Udp => {
+                let tos = if remote.addr.is_ipv4() { e.options.tos } else { 0 };
                 let s = self.interfaces[i].as_mut().unwrap().sockets.get_mut::<udp::Socket>(h);
                 if data.len() > s.payload_send_capacity() {
                     return Err(NetError::MsgSize);
                 }
-                s.send_slice(data, remote).map_err(|err| match err {
+                let mut metadata = udp::UdpMetadata::from(remote);
+                metadata.meta = crate::device::tos_meta(tos);
+                s.send_slice(data, metadata).map_err(|err| match err {
                     udp::SendError::BufferFull => NetError::WouldBlock,
                     udp::SendError::Unaddressable => NetError::AddrNotAvail,
                 })?;
@@ -3159,24 +3172,33 @@ impl<D: NetDevice> Stack<D> {
         let proto = e.proto;
         let h = e.handles[i];
         let copied = buf.len().min(head.len);
+        let mut datagram = None;
         if proto == Proto::Udp {
-            let data = if let Some(r) = self.retired_udp.iter_mut().find(|r| r.owner == Some(id) && r.iface == i) {
+            let socket = if let Some(r) = self.retired_udp.iter_mut().find(|r| r.owner == Some(id) && r.iface == i) {
                 retired_udp_socket_mut(&mut self.interfaces, r)
-                    .peek()
-                    .map(|(d, _)| d)
-                    .map_err(|_| NetError::WouldBlock)?
             } else {
                 let h = h.ok_or(NetError::Inval)?;
-                self.interfaces[i]
-                    .as_mut()
-                    .unwrap()
-                    .sockets
-                    .get_mut::<udp::Socket>(h)
-                    .peek()
-                    .map(|(d, _)| d)
-                    .map_err(|_| NetError::WouldBlock)?
+                self.interfaces[i].as_mut().unwrap().sockets.get_mut::<udp::Socket>(h)
             };
+            let port = socket.endpoint().port;
+            let (data, metadata) = socket.peek().map_err(|_| NetError::WouldBlock)?;
+            let metadata = *metadata;
             buf[..copied].copy_from_slice(&data[..copied]);
+            datagram = metadata.local_address.map(|addr| {
+                let spec_dst = match addr {
+                    IpAddress::Ipv4(v4) if v4.is_multicast() || self.broadcast(addr, ticket.iface) => {
+                        self.iface_ipv4(ticket.iface)
+                    }
+                    IpAddress::Ipv4(v4) => v4,
+                    IpAddress::Ipv6(_) => Ipv4Address::UNSPECIFIED,
+                };
+                DatagramMeta {
+                    destination: IpEndpoint::new(addr, port),
+                    spec_dst,
+                    ifindex: i as u32 + 1,
+                    tos: crate::device::meta_tos(&metadata.meta),
+                }
+            });
         } else {
             let _ = h.ok_or(NetError::Inval)?;
             buf[..copied]
@@ -3185,7 +3207,7 @@ impl<D: NetDevice> Stack<D> {
         if !peek {
             self.consume(id, ticket)?;
         }
-        Ok(Received { copied, full_len: head.len, from, ticket })
+        Ok(Received { datagram, copied, full_len: head.len, from, ticket })
     }
     /// Bytes currently queued in a TCP receive buffer (0 when absent, non-TCP,
     /// or shut for reading).
@@ -3221,7 +3243,7 @@ impl<D: NetDevice> Stack<D> {
             if e.rd && !e.heads.iter().any(|h| h.present) {
                 let iface = e.iface.unwrap_or(IfaceId::Lo);
                 let ticket = RecvTicket { id, iface, sequence: e.sequence[iface.index()], bytes: 0 };
-                return Ok(Received { copied: 0, full_len: 0, from: None, ticket });
+                return Ok(Received { datagram: None, copied: 0, full_len: 0, from: None, ticket });
             }
             let (_, ticket) = self.datagram_len(id)?;
             return self.recv_ticket(id, ticket, buf, peek);
@@ -3251,7 +3273,7 @@ impl<D: NetDevice> Stack<D> {
             self.entry_mut(id)?.sequence[i] = ticket.sequence.wrapping_add(1);
             self.touch(id);
         }
-        Ok(Received { copied: n, full_len: n, from: None, ticket: RecvTicket { bytes: n, ..ticket } })
+        Ok(Received { datagram: None, copied: n, full_len: n, from: None, ticket: RecvTicket { bytes: n, ..ticket } })
     }
     /// Consumes a TCP ticket’s prefix or an entire datagram; stale tickets return StaleTicket.
     pub fn consume(&mut self, id: SockId, ticket: RecvTicket) -> Result<(), NetError> {
@@ -3370,7 +3392,7 @@ fn configure_datagram(prep: &mut ConnectPrep, proto: Proto, req: Bound, i: usize
 mod diagnostic_tests {
     use super::*;
 
-    struct Device {
+    pub(super) struct Device {
         ready: bool,
     }
     impl NetDevice for Device {
@@ -3863,6 +3885,59 @@ mod diagnostic_tests {
             assert_eq!(stack.local_endpoint(id).unwrap().port, 5480);
             stack.close(id, false, Instant::ZERO);
             assert_eq!(budget.used(), 0);
+        }
+    }
+}
+
+#[cfg(test)]
+mod datagram_metadata_tests {
+    use super::*;
+    use smoltcp::phy::TxToken;
+
+    #[test]
+    fn ipv6_udp_ingress_keeps_each_packets_traffic_class() {
+        let budget = alloc::boxed::Box::leak(alloc::boxed::Box::new(Budget::new(1024 * 1024)));
+        let mut s =
+            Stack::<diagnostic_tests::Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 544)
+                .unwrap();
+        let id = s.open(Family::V6, Proto::Udp).unwrap();
+        let mut preps = [prepare_udp(budget, BufSizes::default()).unwrap()].into_iter();
+        let dst = IpEndpoint::new(IpAddress::Ipv6(Ipv6Address::LOCALHOST), 1544);
+        s.bind(
+            id,
+            BindReq { addr: Some(dst.addr), port: dst.port, ..BindReq::default() },
+            Preps::Udp(&mut preps),
+            Instant::ZERO,
+        )
+        .unwrap();
+        for tos in [0xb9, 0x26] {
+            let mut tx = s.lo.transmit(Instant::ZERO).unwrap();
+            tx.set_meta(crate::device::tos_meta(tos));
+            tx.consume(49, |frame| {
+                frame.fill(0);
+                frame[0] = 0x60;
+                frame[4..6].copy_from_slice(&9u16.to_be_bytes());
+                frame[6] = 17;
+                frame[7] = 64;
+                frame[8..24].copy_from_slice(&Ipv6Address::LOCALHOST.octets());
+                frame[24..40].copy_from_slice(&Ipv6Address::LOCALHOST.octets());
+                let mut udp = smoltcp::wire::UdpPacket::new_unchecked(&mut frame[40..]);
+                udp.set_src_port(2544);
+                udp.set_dst_port(dst.port);
+                udp.set_len(9);
+                udp.payload_mut()[0] = tos;
+                udp.fill_checksum(&dst.addr, &dst.addr);
+            });
+        }
+        let _ = s.poll_loopback(Instant::ZERO);
+        for tos in [0xb9, 0x26] {
+            let mut bytes = [0];
+            let got = s.recv(id, &mut bytes, false).unwrap();
+            assert_eq!(bytes, [tos]);
+            assert_eq!(
+                got.datagram,
+                Some(DatagramMeta { destination: dst, spec_dst: Ipv4Address::UNSPECIFIED, ifindex: 1, tos })
+            );
         }
     }
 }

@@ -106,6 +106,8 @@ pub struct InetOpts {
     /// from `np->hop_limit`). Echoed only on `AF_INET6` (deviation: smoltcp has
     /// one `hop_limit` per socket, used by `IPV6_UNICAST_HOPS`).
     pub ip_ttl: u8,
+    /// Independent IPv4/IPv6 receive flags and multicast defaults (#544).
+    pub datagram: lumen_sockabi::opt::DatagramOptions,
 }
 
 pub struct InetSocket {
@@ -154,6 +156,7 @@ impl InetSocket {
                 ip_recv_err: false,
                 ipv6_recv_err: false,
                 ip_ttl: 64,
+                datagram: lumen_sockabi::opt::DatagramOptions::default(),
             },
         )
     }
@@ -214,15 +217,54 @@ impl InetSocket {
     fn accepts_sol_ip(&self) -> bool {
         self.family == Family::Inet || (self.family == Family::Inet6 && self.kind() != SockKind::Raw)
     }
+    /// Reject options at an unsupported IP level before inspecting their values.
+    fn option_family_guard(&self, opt: SockOpt, setting: bool) -> Result<(), u32> {
+        use lumen_sockabi::opt::{DatagramFamily, DatagramOptions};
+        let family = DatagramOptions::family(opt).or(match opt {
+            SockOpt::Ipv6V6Only | SockOpt::Ipv6UnicastHops | SockOpt::Ipv6RecvErr => Some(DatagramFamily::V6),
+            SockOpt::IpTos | SockOpt::IpTtl | SockOpt::IpRecvErr | SockOpt::IpAddMembership => Some(DatagramFamily::V4),
+            _ => None,
+        });
+        match family {
+            Some(DatagramFamily::V6) if self.family != Family::Inet6 => {
+                Err(if setting { errno::ENOPROTOOPT } else { errno::EOPNOTSUPP })
+            }
+            Some(DatagramFamily::V4) if !self.accepts_sol_ip() => Err(errno::ENOPROTOOPT),
+            _ if matches!(self.proto, Proto::Icmp(_)) && DatagramOptions::is_receive(opt) => Err(errno::ENOPROTOOPT),
+            _ => Ok(()),
+        }
+    }
     /// Apply a socket option shared across inet protocols (`SO_RCVTIMEO`,
     /// `SO_SNDTIMEO`, `SO_LINGER`, `SO_KEEPALIVE`, `SO_PASSCRED`,
     /// `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF` and `*FORCE`
     /// with Linux doubling, `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`,
     /// `SO_NO_CHECK`, `SO_RCVLOWAT`, `IP_RECVERR`/`IPV6_RECVERR`,
     /// `IP_TTL`/`IPV6_UNICAST_HOPS`, `IP_TOS`, `SO_BROADCAST`, `IPV6_V6ONLY`).
+    /// Includes IP_PKTINFO/IP_RECVTOS/IP_RECVORIGDSTADDR, IPV6_RECVPKTINFO/
+    /// IPV6_RECVTCLASS/IPV6_RECVORIGDSTADDR and IP/IPv6 multicast TTL/hops/loop.
     /// Returns `None` for protocol-specific or unsupported options. Shared
     /// with C3/C4/C6.
     pub(super) fn set_common_opt(&self, opt: SockOpt, val: &OptVal) -> Option<Result<(), u32>> {
+        if let Err(e) = self.option_family_guard(opt, true) {
+            return Some(Err(e));
+        }
+        if opt == SockOpt::IpAddMembership {
+            if self.kind() == SockKind::Stream {
+                return Some(Err(errno::EPROTO));
+            }
+            let OptVal::Membership(req) = val else {
+                return Some(Err(errno::EINVAL));
+            };
+            // Linux ip_mc_join_group rejects non-multicast group addresses.
+            // Actual multicast routes and group delivery are outside M9.
+            return Some(Err(if req.group.is_multicast() { errno::ENODEV } else { errno::EINVAL }));
+        }
+        if lumen_sockabi::opt::DatagramOptions::family(opt).is_some() {
+            if self.kind() == SockKind::Stream && matches!(opt, SockOpt::IpMulticastTtl | SockOpt::Ipv6MulticastHops) {
+                return Some(Err(if opt == SockOpt::Ipv6MulticastHops { errno::ENOPROTOOPT } else { errno::EINVAL }));
+            }
+            return Some(self.opts.lock().datagram.set(opt, val).map_err(|e| e.to_errno()));
+        }
         if matches!(opt, SockOpt::RcvTimeo | SockOpt::SndTimeo) {
             let OptVal::Timeout(timeout) = val else {
                 return Some(Err(errno::EINVAL));
@@ -357,8 +399,15 @@ impl InetSocket {
     /// `IPV6_UNICAST_HOPS`, `IP_TOS`, `SO_BROADCAST`, `IPV6_V6ONLY`). TCP (C4)
     /// intercepts `SO_ACCEPTCONN` before calling this when listening. Returns
     /// `None` for protocol-specific or unsupported options. Shared with
-    /// C3/C4/C6.
+    /// C3/C4/C6. Includes IP_PKTINFO/IP_RECVTOS/IP_RECVORIGDSTADDR,
+    /// IPV6_RECVPKTINFO/IPV6_RECVTCLASS/IPV6_RECVORIGDSTADDR and multicast TTL/hops/loop.
     pub(super) fn get_common_opt(&self, opt: SockOpt) -> Option<Result<OptVal, u32>> {
+        if let Err(e) = self.option_family_guard(opt, false) {
+            return Some(Err(e));
+        }
+        if let Some(value) = self.opts.lock().datagram.get(opt) {
+            return Some(Ok(value));
+        }
         if opt == SockOpt::Error {
             return Some(Ok(OptVal::Int(self.with(|s, id| s.take_error(id)).map_or(0, |e| net_errno(e) as i32))));
         }
@@ -412,6 +461,17 @@ impl InetSocket {
     pub fn set_test_readiness(&self, readiness: Readiness) {
         *self.test_readiness.lock() = Some(readiness);
     }
+}
+
+/// Native packet address; unlike peer names this never maps IPv4 to IPv6.
+pub(super) fn native_address(ep: IpEndpoint) -> core::net::SocketAddr {
+    core::net::SocketAddr::new(
+        match ep.addr {
+            IpAddress::Ipv4(addr) => addr.into(),
+            IpAddress::Ipv6(addr) => addr.into(),
+        },
+        ep.port,
+    )
 }
 
 /// Linux v6.12 net/ipv4/tcp.c:tcp_poll, lines 558–611: normal read/write
@@ -872,7 +932,16 @@ pub(super) fn recv_datagram(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<
                     other => other.map_err(net_errno)?,
                 };
                 let copied = io.iov.copy_to_user(0, &data[..received.copied])?;
+                let (v4, v6) = socket.opts.lock().datagram.receive();
                 return Ok(RecvDone {
+                    datagram: received.datagram.map(|meta| lumen_sockabi::opt::DatagramControl {
+                        v4,
+                        v6,
+                        destination: native_address(meta.destination),
+                        spec_dst: meta.spec_dst,
+                        ifindex: meta.ifindex,
+                        tos: meta.tos,
+                    }),
                     bytes: if io.flags & MSG_TRUNC != 0 { received.full_len } else { copied },
                     msg_flags: if copied < received.full_len { MSG_TRUNC } else { 0 },
                     from: received.from.map(|ep| address(socket.family(), ep)),
@@ -881,7 +950,14 @@ pub(super) fn recv_datagram(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<
                 });
             }
             RecvHead::Eof => {
-                return Ok(RecvDone { bytes: 0, msg_flags: 0, from: None, rights: Vec::new(), creds: None });
+                return Ok(RecvDone {
+                    datagram: None,
+                    bytes: 0,
+                    msg_flags: 0,
+                    from: None,
+                    rights: Vec::new(),
+                    creds: None,
+                });
             }
             RecvHead::Err(error) => return Err(net_errno(error)),
             RecvHead::Empty => {}
@@ -1058,8 +1134,10 @@ crate::ktest!(
                 kassert_eq!(u4.get_opt(tcp_opt), Err(errno::ENOPROTOOPT));
             }
             for v6_opt in [SockOpt::Ipv6V6Only, SockOpt::Ipv6UnicastHops, SockOpt::Ipv6RecvErr] {
-                kassert_eq!(t4.set_opt(v6_opt, &OptVal::Int(1)), Err(errno::ENOPROTOOPT));
-                kassert_eq!(t4.get_opt(v6_opt), Err(errno::ENOPROTOOPT));
+                for v4 in [&t4, &u4] {
+                    kassert_eq!(v4.set_opt(v6_opt, &OptVal::Int(1)), Err(errno::ENOPROTOOPT));
+                    kassert_eq!(v4.get_opt(v6_opt), Err(errno::EOPNOTSUPP));
+                }
             }
             // Non-raw AF_INET6 forwards SOL_IP (ipv6_setsockopt/ipv6_getsockopt)
             // with IP_TTL stored separately from IPV6_UNICAST_HOPS (inet->uc_ttl vs
