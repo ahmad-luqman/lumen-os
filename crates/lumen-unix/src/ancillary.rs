@@ -24,6 +24,17 @@ pub struct Ucred {
 }
 
 impl Ucred {
+    /// Credentials reported for data queued without credential attachment.
+    /// Linux maps absent pid and invalid kernel uid/gid to these ABI values.
+    pub const ABSENT: Self = Self::new(0, 65534, 65534);
+
+    /// Select credentials at send time. Explicit credentials survive regardless
+    /// of socket flags; implicit credentials require either endpoint to request
+    /// them. An unaccepted peer also requests them (`!other->sk_socket`).
+    pub fn for_send(current: Self, explicit: Option<Self>, sender_passcred: bool, receiver_passcred: bool) -> Self {
+        explicit.unwrap_or(if sender_passcred || receiver_passcred { current } else { Self::ABSENT })
+    }
+
     /// Construct a credential triple.
     pub const fn new(pid: i32, uid: u32, gid: u32) -> Self {
         Self { pid, uid, gid }
@@ -253,5 +264,110 @@ impl<'a, F> RecvAncillary<'a, F> {
             Self::Owned(a) => Some(a),
             Self::Peeked(_) => None,
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(non_snake_case)]
+mod credential_tests {
+    use super::*;
+    use crate::{End, StreamPair, StreamRecvOutcome, StreamSendOutcome};
+
+    const WRITER: Ucred = Ucred::new(42, 1000, 2000);
+
+    #[test]
+    fn credential_attachment_flags_and_explicit_override() {
+        for tx in [false, true] {
+            for rx in [false, true] {
+                assert_eq!(Ucred::for_send(WRITER, None, tx, rx), if tx || rx { WRITER } else { Ucred::ABSENT });
+                let explicit = Ucred::new(7, 8, 9);
+                assert_eq!(Ucred::for_send(WRITER, Some(explicit), tx, rx), explicit);
+            }
+        }
+        assert_eq!(Ucred::ABSENT, Ucred::new(0, 65534, 65534));
+    }
+
+    fn queued_before_passcred(rights: bool) {
+        let mut pair = StreamPair::<u32>::try_new(4096).unwrap();
+        let cred = Ucred::for_send(WRITER, None, false, false);
+        let anc = rights.then(|| Ancillary::from_fds(alloc::vec![123]));
+        assert_eq!(pair.send(End::A, b"ab", cred, anc), StreamSendOutcome::Sent(2));
+        let mut buf = [0; 8];
+        for peek in [true, false] {
+            let StreamRecvOutcome::Data { bytes, sender, ancillary, .. } = pair.recv(End::B, &mut buf, peek, true)
+            else {
+                panic!("queued data");
+            };
+            assert_eq!(&buf[..bytes], b"ab");
+            assert_eq!(sender, Ucred::new(0, 65534, 65534));
+            assert_eq!(ancillary.as_ref().map(|a| a.fds()), rights.then_some(&[123][..]));
+        }
+        assert_eq!(pair.in_flight_fds(End::A), 0);
+    }
+
+    #[test]
+    fn WriteBeforeSoPassCredRecvEnd() {
+        queued_before_passcred(false);
+    }
+    #[test]
+    fn SendNullCredsBeforeSoPassCredRecvEnd() {
+        queued_before_passcred(false);
+    }
+    #[test]
+    fn FDPassBeforeSoPassCred() {
+        queued_before_passcred(true);
+    }
+
+    fn boundary(first: Ucred, second: Ucred, max: usize, check: bool) {
+        let mut pair = StreamPair::<u32>::try_new(4096).unwrap();
+        assert_eq!(pair.send(End::A, b"ab", first, None), StreamSendOutcome::Sent(2));
+        assert_eq!(pair.send(End::A, b"cd", second, None), StreamSendOutcome::Sent(2));
+        let n = if check && first != second { 2 } else { 4 }.min(max);
+        let mut buf = [0; 8];
+        for peek in [true, false] {
+            let StreamRecvOutcome::Data { bytes, sender, .. } = pair.recv(End::B, &mut buf[..max], peek, check) else {
+                panic!("queued data");
+            };
+            assert_eq!(bytes, n);
+            assert_eq!(&buf[..n], &b"abcd"[..n]);
+            assert_eq!(sender, first);
+        }
+        if n == 2 {
+            let StreamRecvOutcome::Data { bytes, sender, .. } = pair.recv(End::B, &mut buf, false, check) else {
+                panic!("tail retained");
+            };
+            assert_eq!(&buf[..bytes], b"cd");
+            assert_eq!(sender, second);
+        }
+        assert_eq!(pair.readable_bytes(End::B), 0);
+    }
+
+    #[test]
+    fn CredsNotCoalescedUp() {
+        boundary(Ucred::ABSENT, WRITER, 8, true);
+    }
+    #[test]
+    fn CredsNotCoalescedDown() {
+        boundary(WRITER, Ucred::ABSENT, 8, true);
+    }
+    #[test]
+    fn NonCoalescedDifferingCreds1() {
+        boundary(Ucred::ABSENT, WRITER, 2, true);
+    }
+    #[test]
+    fn NonCoalescedDifferingCreds2() {
+        boundary(WRITER, Ucred::ABSENT, 2, true);
+    }
+    #[test]
+    fn CoalescedCreds1() {
+        boundary(Ucred::ABSENT, Ucred::ABSENT, 8, true);
+    }
+    #[test]
+    fn credential_boundaries_compare_each_field_and_obey_receive_flag() {
+        for other in [Ucred::new(43, 1000, 2000), Ucred::new(42, 1001, 2000), Ucred::new(42, 1000, 2001)] {
+            boundary(WRITER, other, 8, true);
+            boundary(WRITER, other, 8, false);
+        }
+        boundary(WRITER, WRITER, 8, true);
     }
 }
