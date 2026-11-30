@@ -817,8 +817,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `SIOCOUTQ` outbound accounting across stream, dgram, seqpacket and listener
   sockets (`unix_tiocoutq_stream_dgram_and_seqpacket`, #541), and
   Linux-matching `SCM_RIGHTS` data-copy `-EFAULT` handling without fd leaks
-  via `recv_stream_once` / `DgramCopyFault` / `SeqpacketCopyFault`
-  (`scm_rights_recv_efault_matches_linux_and_leaks_no_fds`,
+  via `recv_stream_once` / `OnceErr` / `DiscardedMsg` / `DeferredUnlock` /
+  `DgramCopyFault` / `SeqpacketCopyFault` (including coalesced fd-less stream
+  prefix reads, `TIOCOUTQ` refund, and blocked-writer wake-up on discard;
+  `scm_rights_recv_efault_matches_linux_and_leaks_no_fds`,
   `scm_rights_peek_efault_no_control_preserves_message_and_fd`, #546)), and
   `net/unix_gc.rs` (M9 C2, #479: level-10c `UNIX_INFLIGHT` slab registry with
   zero spinlock allocations, opaque `GcSlot`, `total_inflight`/`unix_inflight`
@@ -1177,8 +1179,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   partial writes — `NeedSegment`/`SegmentStorage`/`grow_segments`, Linux
   `unix_stream_read_generic` fd/credential boundaries with required
   `cred: Ucred` and `check_creds`, `read` vs `recv` zero-length target-1
-  semantics, `recv_with`/`peek_sender` for per-segment all-or-nothing copy-out
-  without consuming a faulting segment (#546), `MSG_PEEK` preserving bytes/fds
+  semantics, `recv_with`/`peek_sender` (`StreamRecvOutcome::Data { faulted, .. }`:
+  all-or-nothing copy-out for fd-carrying segments so a faulting segment and
+  its fds stay queued, partial-copy prefix for coalesced fd-less segments so
+  faults on write boundaries match Linux; #546), `MSG_PEEK` preserving bytes/fds
   while clearing a pending
   `Reset` per `sock_error`, `ShutdownHow`, `purge_recv`, `close`/
   `close_reset`/`take_error`/`Reset`/`UndeliveredAncillary::had_unread_bytes`,
@@ -1192,7 +1196,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   charge — a deliberate deviation from Linux's `skb->truesize` — `DgramPeer`
   without `-EISCONN` plus `may_accept_from`, `purge`/`set_reset`/
   `take_error`/`send_shutdown`/`close`/`DgramUndelivered`,
-  `recv_with` returning `DgramCopyFault` (`SeqpacketCopyFault` on
+  `recv_with` returning `DgramRecvResult` / `#[must_use]` `DgramCopyFault`
+  (`Peeked` | `Consumed`; twin `SeqpacketRecvResult` / `SeqpacketCopyFault` on
   `SeqpacketPair`) so non-peek copy faults consume and return the discarded
   datagram for unlocked disposal while `MSG_PEEK` faults leave it queued
   (#478, #546),

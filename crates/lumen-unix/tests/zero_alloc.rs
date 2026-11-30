@@ -9,10 +9,10 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lumen_unix::{
-    AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, Datagram, DgramPayload, DgramQueue, DgramRecvOutcome,
-    DgramSendOutcome, DgramSlotStorage, End, ListenError, Listener, ListenerStorage, PendingShutdown, SOMAXCONN,
-    SegmentStorage, SendBudget, SeqpacketPair, SeqpacketRecvOutcome, ShutdownHow, StreamPair, StreamRecvOutcome,
-    StreamSendOutcome, Ucred,
+    AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, Datagram, DgramCopyFault, DgramPayload, DgramQueue,
+    DgramRecvOutcome, DgramSendOutcome, DgramSlotStorage, End, ListenError, Listener, ListenerStorage, PendingShutdown,
+    SOMAXCONN, SegmentStorage, SendBudget, SeqpacketPair, SeqpacketRecvOutcome, ShutdownHow, StreamPair,
+    StreamRecvOutcome, StreamSendOutcome, Ucred,
 };
 
 struct Counting;
@@ -137,8 +137,8 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
         pair.for_each_queued_fd(End::B, |_| scanned += 1);
         assert_eq!(scanned, 6);
 
-        assert_eq!(pair.recv_with(End::B, 8, true, false, |_, _, _| Err(())), Err(()));
-        assert_eq!(pair.recv_with(End::B, 8, false, false, |_, _, _| Err(())), Err(()));
+        assert_eq!(pair.recv_with(End::B, 8, true, false, |_, _, _| Err((0, ()))), Err(()));
+        assert_eq!(pair.recv_with(End::B, 8, false, false, |_, _, _| Err((0, ()))), Err(()));
 
         let StreamRecvOutcome::Data { bytes, ancillary, .. } = pair.recv(End::B, &mut read_buf, true, false) else {
             panic!("expected peek");
@@ -200,8 +200,7 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
         };
         assert_eq!(full_len, 11);
         assert!(truncated);
-        let peek_fault = dgram.recv_with(4, true, |_| Err(())).unwrap_err();
-        assert!(peek_fault.discarded.is_none());
+        assert_eq!(dgram.recv_with(4, true, |_| Err(())), Err(DgramCopyFault::Peeked(())));
         let DgramRecvOutcome::Data { full_len, ancillary, reclaimed, .. } = dgram.recv(&mut read_buf[..4], false)
         else {
             panic!("expected dgram recv");
@@ -214,8 +213,11 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
         assert_eq!(d_taken.drain_dropped().count(), 2);
 
         // Non-peek copy fault in DgramQueue::recv_with pops without allocating.
-        let recv_fault = dgram.recv_with(2, false, |_| Err(())).unwrap_err();
-        let discarded_d2 = recv_fault.discarded.expect("discarded d2");
+        let DgramCopyFault::Consumed { discarded: discarded_d2, .. } =
+            dgram.recv_with(2, false, |_| Err(())).unwrap_err()
+        else {
+            panic!("expected DgramCopyFault::Consumed");
+        };
         budget.release(discarded_d2.len());
         drop(discarded_d2);
 

@@ -457,20 +457,23 @@ pub enum DgramSendOutcome<F, A, S = ()> {
 /// closure fails (e.g. `-EFAULT` copying to user space).
 ///
 /// Matches Linux v6.12 `net/unix/af_unix.c:2435-2520` (`__unix_dgram_recvmsg`):
-/// - When `peek == false`, `__skb_try_recv_datagram` already unlinked the head
-///   datagram before `skb_copy_datagram_msg`, so it is dequeued and returned in
-///   `discarded` (along with `wake_writers`) for the kernel to unregister any
-///   in-flight fds under lock and dispose/refund outside the lock.
-/// - When `peek == true`, the datagram remains queued (`discarded == None`).
+/// - [`Self::Peeked`]: `peek == true`; the datagram remains untouched at the
+///   head of the queue.
+/// - [`Self::Consumed`]: `peek == false`; `__skb_try_recv_datagram` already
+///   unlinked the head datagram before `skb_copy_datagram_msg`, so it has been
+///   dequeued and returned here without dropping under lock. The caller must
+///   unregister any in-flight fds in `discarded.ancillary` under lock, then
+///   outside the lock refund `discarded.sender`'s [`SendBudget`], drain/drop
+///   the fds, drop `discarded.payload`, and wake writers if `wake_writers`.
+#[must_use]
 #[derive(Debug, PartialEq, Eq)]
-pub struct DgramCopyFault<E, F, A, S = ()> {
-    /// The error returned by the caller's `copy` closure.
-    pub error: E,
-    /// Consumed head datagram on a non-peek receive (`None` when `peek == true`).
-    pub discarded: Option<Datagram<F, A, S>>,
-    /// `true` if `peek == false` and the queue transitioned from full to
-    /// accepting non-mutual senders.
-    pub wake_writers: bool,
+pub enum DgramCopyFault<E, F, A, S = ()> {
+    /// Copy failed under `MSG_PEEK`; the datagram remains queued.
+    Peeked(E),
+    /// Copy failed on a consuming receive; the datagram was dequeued and must
+    /// be disposed (unregister/drain fds, drop payload, refund sender budget,
+    /// and wake writers if `wake_writers`) outside the queue lock.
+    Consumed { error: E, discarded: Datagram<F, A, S>, wake_writers: bool },
 }
 
 /// Result returned by [`DgramQueue::recv_with`].
@@ -917,7 +920,7 @@ impl<F, A, S> DgramQueue<F, A, S> {
             Ok(())
         }) {
             Ok(outcome) => outcome,
-            Err(fault) => match fault.error {},
+            Err(DgramCopyFault::Peeked(e) | DgramCopyFault::Consumed { error: e, .. }) => match e {},
         }
     }
 
@@ -925,11 +928,12 @@ impl<F, A, S> DgramQueue<F, A, S> {
     /// `payload[..max_len.min(full_len)]` (Linux v6.12
     /// `net/unix/af_unix.c:2435-2520` `__unix_dgram_recvmsg`).
     ///
-    /// - When `peek == true` and `copy` returns `Err(e)`, the datagram remains
-    ///   untouched at the head of the queue (`discarded: None`).
-    /// - When `peek == false` and `copy` returns `Err(e)`, the datagram is
-    ///   dequeued (updating `bytes_in_flight`, `in_flight_fds`, and
-    ///   `wake_writers`) and returned in [`DgramCopyFault::discarded`] without
+    /// - When `peek == true` and `copy` returns `Err(e)`, returns
+    ///   [`DgramCopyFault::Peeked`] and leaves the datagram untouched at the
+    ///   head of the queue.
+    /// - When `peek == false` and `copy` returns `Err(e)`, dequeues the
+    ///   datagram (updating `bytes_in_flight`, `in_flight_fds`, and
+    ///   `wake_writers`) and returns [`DgramCopyFault::Consumed`] without
     ///   dropping it under lock, matching Linux's `__skb_try_recv_datagram`
     ///   followed by `goto out_free; skb_free_datagram`.
     /// - Never allocates.
@@ -947,20 +951,19 @@ impl<F, A, S> DgramQueue<F, A, S> {
             return Ok(if self.recv_shutdown { DgramRecvOutcome::Eof } else { DgramRecvOutcome::WouldBlock });
         }
 
-        let copy_res = {
+        let (full_len, copied, truncated, copy_res) = {
             let front = self.msgs.front().expect("checked non-empty above");
-            let copied = max_len.min(front.len());
-            copy(&front.payload.as_slice()[..copied])
+            let full_len = front.len();
+            let copied = max_len.min(full_len);
+            let copy_res = copy(&front.payload.as_slice()[..copied]);
+            (full_len, copied, full_len > max_len, copy_res)
         };
 
         if peek {
             if let Err(error) = copy_res {
-                return Err(DgramCopyFault { error, discarded: None, wake_writers: false });
+                return Err(DgramCopyFault::Peeked(error));
             }
             let front = self.msgs.front().expect("checked non-empty above");
-            let full_len = front.len();
-            let copied = max_len.min(full_len);
-            let truncated = full_len > max_len;
             return Ok(DgramRecvOutcome::Data {
                 copied,
                 full_len,
@@ -976,7 +979,6 @@ impl<F, A, S> DgramQueue<F, A, S> {
 
         let was_full = self.is_full();
         let dgram = self.msgs.pop_front().expect("checked non-empty above");
-        let full_len = dgram.len();
         self.bytes_in_flight -= full_len;
         if let Some(ref anc) = dgram.ancillary {
             self.in_flight_fds -= anc.fd_count();
@@ -984,11 +986,9 @@ impl<F, A, S> DgramQueue<F, A, S> {
         let wake_writers = was_full && !self.is_full();
 
         if let Err(error) = copy_res {
-            return Err(DgramCopyFault { error, discarded: Some(dgram), wake_writers });
+            return Err(DgramCopyFault::Consumed { error, discarded: dgram, wake_writers });
         }
 
-        let copied = max_len.min(full_len);
-        let truncated = full_len > max_len;
         Ok(DgramRecvOutcome::Data {
             copied,
             full_len,

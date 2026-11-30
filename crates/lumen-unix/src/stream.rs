@@ -19,6 +19,15 @@
 //!   zero-length `recv` runs once with target 1 (reporting `Reset`/`Eof`/
 //!   `WouldBlock` on empty, or detaching/peeking head fds with 0 bytes), while
 //!   `read(2)` returns [`StreamRecvOutcome::ZeroBuffer`] immediately.
+//!   On a user copy fault in [`StreamPair::recv_with`], fd-carrying segments
+//!   copy all-or-nothing (matching Linux's `skb_copy_datagram_msg` so the
+//!   segment and its fds stay queued without leaking), whereas fd-less
+//!   segments (which coalesce consecutive same-writer writes into one segment)
+//!   keep any prefix copied before the fault so a fault at a write boundary
+//!   returns the earlier bytes as Linux does across separate skbs. A remaining
+//!   difference from Linux: a fault inside a single large fd-less write
+//!   returns the copied prefix rather than only bytes up to Linux's skb
+//!   boundary.
 //! - `unix_shutdown` & `unix_release_sock`: propagates `SHUT_RD` to peer's
 //!   `SEND_SHUTDOWN` and `SHUT_WR` to peer's `RCV_SHUTDOWN`; closing an end
 //!   calls `shutdown(Both)`, purges its own receive queue (leaving the peer's
@@ -162,6 +171,11 @@ pub enum StreamRecvOutcome<'a, F> {
         /// `!writable` to `writable` under Linux's quarter watermark
         /// (`wmem << 2 <= sndbuf`; wake waiting writers and pollers).
         wake_writer: bool,
+        /// `true` if [`StreamPair::recv_with`] stopped early because `copy`
+        /// returned `Err` after already copying at least one byte (so a
+        /// `MSG_WAITALL` caller must stop rather than retrying the faulting
+        /// user buffer).
+        faulted: bool,
     },
     /// Returned only by [`StreamPair::read`] (`read(2)` / `readv(2)`) for an
     /// empty destination slice (`return 0` immediately without inspecting the
@@ -772,13 +786,9 @@ impl<F> StreamPair<F> {
             buf.len(),
             peek,
             check_creds,
-            |off, s1, s2| -> Result<(), core::convert::Infallible> {
-                if !s1.is_empty() {
-                    buf[off..off + s1.len()].copy_from_slice(s1);
-                }
-                if !s2.is_empty() {
-                    buf[off + s1.len()..off + s1.len() + s2.len()].copy_from_slice(s2);
-                }
+            |off, s1, s2| -> Result<(), (usize, core::convert::Infallible)> {
+                buf[off..off + s1.len()].copy_from_slice(s1);
+                buf[off + s1.len()..off + s1.len() + s2.len()].copy_from_slice(s2);
                 Ok(())
             },
         );
@@ -791,13 +801,20 @@ impl<F> StreamPair<F> {
     /// `net/unix/af_unix.c:2868-2963` `unix_stream_read_generic` /
     /// `unix_stream_read_actor`).
     ///
-    /// - Each segment's copy is all-or-nothing (`skb_copy_datagram_msg`): if
-    ///   `copy` returns `Err(e)` on the first segment (`offset == 0`), returns
-    ///   `Err(e)` without consuming any bytes or detaching/peeking `SCM_RIGHTS`
-    ///   fds (leaving the queue untouched for a later receive).
-    /// - If `copy` returns `Err(e)` on a later segment after at least one
-    ///   earlier segment succeeded (`offset > 0`), commits only the earlier
-    ///   segment(s) and leaves the faulting segment and its fds queued.
+    /// On failure, `copy` returns `Err((moved, err))` where `moved < s1.len() + s2.len()`
+    /// is the number of bytes copied before the fault:
+    /// - For a segment carrying `SCM_RIGHTS` fds, the copy is all-or-nothing
+    ///   (`skb_copy_datagram_msg`): a partly copied fd segment counts as 0
+    ///   bytes (a prefix may have reached user memory, as in Linux), its fds
+    ///   are neither detached nor peeked, and the segment stays queued.
+    /// - For a segment without fds (which may coalesce multiple writes),
+    ///   `moved` bytes are counted and, if not peeking, consumed; a fault
+    ///   returns the copied prefix if `total_bytes > 0` (with `faulted: true`)
+    ///   or `Err(err)` if 0 bytes were copied.
+    /// - If a fault occurs on a later segment after an earlier segment
+    ///   succeeded (`offset > 0`), returns (and, if not peeking, consumes)
+    ///   only the bytes copied before the fault (with `faulted: true`),
+    ///   leaving any faulting fd-carrying segment and its fds queued.
     /// - Never allocates.
     pub fn recv_with<'a, E>(
         &'a mut self,
@@ -805,7 +822,7 @@ impl<F> StreamPair<F> {
         max_len: usize,
         peek: bool,
         check_creds: bool,
-        mut copy: impl FnMut(usize, &[u8], &[u8]) -> Result<(), E>,
+        mut copy: impl FnMut(usize, &[u8], &[u8]) -> Result<(), (usize, E)>,
     ) -> Result<StreamRecvOutcome<'a, F>, E> {
         let rcv_shutdown = self.end_state(reader).recv_shutdown;
         let reset_pending = self.end_state(reader).reset_pending;
@@ -823,9 +840,8 @@ impl<F> StreamPair<F> {
         let sender = dir.segments.front().expect("non-empty ring has head segment").sender;
 
         let mut total_bytes = 0usize;
-        let mut full_segs = 0usize;
-        let mut partial_last = 0usize;
         let mut fds_seg_idx = None;
+        let mut faulted = false;
 
         if max_len == 0 {
             // Zero-length `recv`/`recvmsg` enters unix_stream_read_generic once
@@ -843,23 +859,28 @@ impl<F> StreamPair<F> {
                     break;
                 }
                 let chunk = seg.len.min(remaining);
+                let has_fds = seg.ancillary.as_ref().is_some_and(Ancillary::has_fds);
                 let (s1, s2) = dir.ring.slices_at(total_bytes, chunk);
-                if let Err(e) = copy(total_bytes, s1, s2) {
-                    if total_bytes == 0 {
-                        return Err(e);
+                match copy(total_bytes, s1, s2) {
+                    Ok(()) => {
+                        total_bytes += chunk;
+                        remaining -= chunk;
+                        if has_fds {
+                            fds_seg_idx = Some(idx);
+                            break;
+                        }
                     }
-                    break;
-                }
-                total_bytes += chunk;
-                remaining -= chunk;
-                if chunk == seg.len {
-                    full_segs += 1;
-                } else {
-                    partial_last = chunk;
-                }
-                if seg.ancillary.as_ref().is_some_and(Ancillary::has_fds) {
-                    fds_seg_idx = Some(idx);
-                    break;
+                    Err((moved, e)) => {
+                        debug_assert!(moved < chunk);
+                        faulted = true;
+                        if !has_fds && moved > 0 {
+                            total_bytes += moved;
+                        }
+                        if total_bytes == 0 {
+                            return Err(e);
+                        }
+                        break;
+                    }
                 }
             }
         }
@@ -869,7 +890,7 @@ impl<F> StreamPair<F> {
                 .and_then(|idx| dir.segments.get(idx))
                 .and_then(|s| s.ancillary.as_ref())
                 .map(RecvAncillary::Peeked);
-            return Ok(StreamRecvOutcome::Data { bytes: total_bytes, sender, ancillary, wake_writer: false });
+            return Ok(StreamRecvOutcome::Data { bytes: total_bytes, sender, ancillary, wake_writer: false, faulted });
         }
 
         let was_writable = dir.is_writable();
@@ -878,20 +899,21 @@ impl<F> StreamPair<F> {
             dir.in_flight_fds -= anc.fd_count();
         }
 
-        for _ in 0..full_segs {
-            let popped = dir.segments.pop_front();
-            debug_assert!(
-                popped.as_ref().is_none_or(|s| s.ancillary.is_none()),
-                "consumed segment must never drop undelivered fds"
-            );
-        }
-
-        if partial_last > 0
-            && let Some(front) = dir.segments.front_mut()
-        {
-            debug_assert!(front.ancillary.is_none(), "partial segment fds must already have been detached");
-            front.len -= partial_last;
-            debug_assert!(front.len > 0);
+        let mut left = total_bytes;
+        while left > 0 {
+            let front = dir.segments.front_mut().expect("total_bytes <= ring.len()");
+            if front.len <= left {
+                left -= front.len;
+                let popped = dir.segments.pop_front();
+                debug_assert!(
+                    popped.as_ref().is_none_or(|s| s.ancillary.is_none()),
+                    "consumed segment must never drop undelivered fds"
+                );
+            } else {
+                debug_assert!(front.ancillary.is_none(), "partial segment fds must already have been detached");
+                front.len -= left;
+                left = 0;
+            }
         }
 
         dir.ring.consume(total_bytes);
@@ -907,6 +929,7 @@ impl<F> StreamPair<F> {
             sender,
             ancillary: taken_anc.map(RecvAncillary::Owned),
             wake_writer,
+            faulted,
         })
     }
 

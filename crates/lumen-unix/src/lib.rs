@@ -104,7 +104,9 @@ pub use listener::{
     AcceptOutcome, ConnectOutcome, ListenError, Listener, ListenerStorage, PendingConnections, SOMAXCONN, clamp_backlog,
 };
 pub use ring::ByteStorage;
-pub use seqpacket::{MIN_SEQPACKET_SNDBUF, SeqpacketCopyFault, SeqpacketPair, SeqpacketRecvOutcome};
+pub use seqpacket::{
+    MIN_SEQPACKET_SNDBUF, SeqpacketCopyFault, SeqpacketPair, SeqpacketRecvOutcome, SeqpacketRecvResult,
+};
 pub use stream::{
     DEFAULT_INITIAL_BUF, DEFAULT_SEGMENT_CAPACITY, End, MIN_STREAM_SNDBUF, SEGMENT_OVERHEAD, SegmentStorage,
     SetSndbufError, StreamPair, StreamRecvOutcome, StreamSendOutcome, UndeliveredAncillary,

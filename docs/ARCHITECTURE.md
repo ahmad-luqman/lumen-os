@@ -10952,9 +10952,13 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     tests run every case over stream, datagram and seqpacket, and are
     6,144 of the 8,031 cases that pass natively (A5's reference).
 - **Locks:** a connection's `pair`, a datagram socket's queue and a
-  listener's lock are section 9's Lock 0: receive holds it across
-  peek, copy out and commit (as a pipe does), one at a time. Send copies
-  into private storage before taking the queue lock.
+  listener's lock are section 9's Lock 0: receive holds it across the
+  copy out of the queue and the commit, one at a time (a consuming stream
+  read now holds Lock 0 across the whole user copy rather than 4 KiB
+  chunks, and a datagram/seqpacket copy fault still dequeues the message,
+  as Linux unlinks the skb first, disposing the discarded message after
+  unlocking). Send copies into private storage before taking the queue
+  lock.
   - lumen-unix never allocates under a queue lock. Growth comes back as
     an outcome: `StreamSendOutcome::NeedBuffer` (a `ByteStorage`, swapped
     in by `grow_buffer`), `StreamSendOutcome::NeedSegment`
