@@ -20,6 +20,7 @@ const USAGE: &str = "usage: m9_proc <small-syscalls>";
 const SYS_LSEEK: u64 = 8;
 const SYS_PREAD64: u64 = 17;
 const SYS_PWRITE64: u64 = 18;
+const SYS_WRITEV: u64 = 20;
 const SYS_FLOCK: u64 = 73;
 const SYS_TRUNCATE: u64 = 76;
 const SYS_FTRUNCATE: u64 = 77;
@@ -771,6 +772,15 @@ fn check_proc_id_map_and_ns() -> R {
         let wfd = open_path(path, O_WRONLY, 0)?;
         let payload = b"0 0 1\n";
         let page = [b' '; PAGE_SIZE];
+        let zero_iov = [payload.as_ptr() as u64, 0u64];
+        eq("id_map write empty EPERM", sys(SYS_WRITE, [wfd as u64, "".as_ptr() as u64, 0, 0, 0, 0]), EPERM)?;
+        eq("id_map pwrite empty EPERM", sys(SYS_PWRITE64, [wfd as u64, "".as_ptr() as u64, 0, 0, 0, 0]), EPERM)?;
+        eq("id_map writev empty EPERM", sys(SYS_WRITEV, [wfd as u64, 0, 0, 0, 0, 0]), EPERM)?;
+        eq(
+            "id_map writev zero-len iov EPERM",
+            sys(SYS_WRITEV, [wfd as u64, zero_iov.as_ptr() as u64, 1, 0, 0, 0]),
+            EPERM,
+        )?;
         eq(
             "id_map pwrite nonzero offset EPERM",
             sys(SYS_PWRITE64, [wfd as u64, payload.as_ptr() as u64, payload.len() as u64, 1, 0, 0]),
@@ -793,6 +803,17 @@ fn check_proc_id_map_and_ns() -> R {
         eq("id_map utimensat ok", sys(SYS_UTIMENSAT, [AT_FDCWD, path.as_ptr() as u64, 0, 0, 0, 0]), 0)?;
         close(wfd)?;
     }
+
+    // Regression: zero-length writes to a regular tmpfs file still return 0.
+    const ZERO_TMP: &[u8] = b"/tmp/m9-zero-write\0";
+    let zfd = open_path(ZERO_TMP, O_WRONLY | O_CREAT | O_TRUNC, 0o644)?;
+    let zero_iov = [ZERO_TMP.as_ptr() as u64, 0u64];
+    eq("tmpfs write empty ok", sys(SYS_WRITE, [zfd as u64, "".as_ptr() as u64, 0, 0, 0, 0]), 0)?;
+    eq("tmpfs pwrite empty ok", sys(SYS_PWRITE64, [zfd as u64, "".as_ptr() as u64, 0, 0, 0, 0]), 0)?;
+    eq("tmpfs writev empty ok", sys(SYS_WRITEV, [zfd as u64, 0, 0, 0, 0, 0]), 0)?;
+    eq("tmpfs writev zero-len iov ok", sys(SYS_WRITEV, [zfd as u64, zero_iov.as_ptr() as u64, 1, 0, 0, 0]), 0)?;
+    close(zfd)?;
+    unlink_path(ZERO_TMP)?;
 
     let ns_path = b"/proc/self/ns/net\0";
     let mut link = [0u8; 64];

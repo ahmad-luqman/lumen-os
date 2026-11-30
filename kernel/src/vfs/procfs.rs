@@ -1268,6 +1268,13 @@ crate::ktest!(
             let uid_fd =
                 call(general::__NR_openat, [general::AT_FDCWD as u64, va + 192, u64::from(general::O_WRONLY), 0, 0, 0]);
             kassert!((uid_fd as i64) >= 0);
+            let mut zero_iov = [0u8; 16];
+            zero_iov[0..8].copy_from_slice(&(va + 256).to_ne_bytes());
+            copy_to_user(va + 384, &zero_iov).map_err(|_| "copy zero iovec")?;
+            kassert_eq!(call(general::__NR_write, [uid_fd, va + 256, 0, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_pwrite64, [uid_fd, va + 256, 0, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_writev, [uid_fd, 0, 0, 0, 0, 0]), neg(errno::EPERM));
+            kassert_eq!(call(general::__NR_writev, [uid_fd, va + 384, 1, 0, 0, 0]), neg(errno::EPERM));
             kassert_eq!(call(general::__NR_pwrite64, [uid_fd, va + 256, 6, 1, 0, 0]), neg(errno::EPERM));
             kassert_eq!(call(general::__NR_pwrite64, [uid_fd, va + 256, 6, 0, 0, 0]), neg(errno::EPERM));
             kassert_eq!(
@@ -1283,6 +1290,27 @@ crate::ktest!(
             kassert_eq!(call(general::__NR_utimensat, [general::AT_FDCWD as u64, va + 192, 0, 0, 0, 0]), 0);
             kassert_eq!(call(general::__NR_utimensat, [uid_fd, 0, 0, 0, 0, 0]), 0);
             kassert_eq!(call(general::__NR_close, [uid_fd, 0, 0, 0, 0, 0]), 0);
+
+            // Regression: zero-length write/pwrite64/writev to a regular tmpfs file still return 0.
+            copy_to_user(va + 416, b"/tmp/procfs-zero-write\0").map_err(|_| "copy tmp zero-write path")?;
+            let tmp_fd = call(
+                general::__NR_openat,
+                [
+                    general::AT_FDCWD as u64,
+                    va + 416,
+                    u64::from(general::O_WRONLY | general::O_CREAT | general::O_TRUNC),
+                    0o644,
+                    0,
+                    0,
+                ],
+            );
+            kassert!((tmp_fd as i64) >= 0);
+            kassert_eq!(call(general::__NR_write, [tmp_fd, va + 256, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_pwrite64, [tmp_fd, va + 256, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_writev, [tmp_fd, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_writev, [tmp_fd, va + 384, 1, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_close, [tmp_fd, 0, 0, 0, 0, 0]), 0);
+            lumen_vfs::unlink_at(tables, None, b"/tmp/procfs-zero-write", false).map_err(|_| "unlink zero-write")?;
 
             let fd1 = call(general::__NR_openat, [general::AT_FDCWD as u64, va, u64::from(general::O_RDONLY), 0, 0, 0]);
             kassert!((fd1 as i64) >= 0);

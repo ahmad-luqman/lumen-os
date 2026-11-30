@@ -139,6 +139,10 @@ fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     file.require_writable().map_err(vfs)?;
     let limit = transfer_len(buf, pos, count)?;
     let append = file.status_flags() & OpenFlags::O_APPEND != 0;
+    if limit == 0 && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount {
+        let res = if append { file.inode().append(&[]).map(|(_, n)| n) } else { file.inode().write_at(pos, &[]) };
+        return res.map(|n| n as u64).map_err(vfs);
+    }
     write_chunks_from_user(buf.addr(), limit, |done, chunk| {
         if append {
             file.inode().append(chunk).map(|(_, n)| n)
