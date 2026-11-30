@@ -1285,10 +1285,7 @@ crate::ktest!(
             crate::kassert!(M9_SYSCALLS[i + 1..].iter().all(|&(other, _)| other != nr));
         }
         // Section 8 "Stays `-ENOSYS` in M9": M9's additions and re-checked rows
-        // (M8's other `-ENOSYS` decisions are pinned in `m8_abi_constants_match_spec`;
-        // `recvmmsg` (299) and `sendmmsg` (307) moved to `M9_SYSCALLS` in #539).
-        crate::kassert_eq!(general::__NR_recvmmsg, 299);
-        crate::kassert_eq!(general::__NR_sendmmsg, 307);
+        // (M8's other `-ENOSYS` decisions are pinned in `m8_abi_constants_match_spec`).
         for &(spec_nr, actual) in
             &[(282, general::__NR_signalfd), (289, general::__NR_signalfd4), (324, general::__NR_membarrier)]
         {

@@ -322,9 +322,9 @@ tests = [
 
 # #539: recvmmsg(2) and sendmmsg(2).
 [[feature]]
-name = "Batched socket message calls recvmmsg(2) and sendmmsg(2) (#539): multi-datagram receive/send with per-entry msg_len, MSG_WAITFORONE, timeout validation and post-receive write-back, UIO_MAXIOV vlen clamp, and partial-count/EFAULT semantics"
+name = "Batched socket message calls recvmmsg(2) and sendmmsg(2) (#539): multi-datagram receive/send with per-entry msg_len and msg_flags, MSG_WAITFORONE blocking/non-blocking transition, timeout validation and post-receive write-back, sendmmsg UIO_MAXIOV clamp and short-send stop, and partial-count/EFAULT semantics"
 milestone = "M9"
 tests = [
     "ktest:lumen_kernel::linux::syscall::socket::recvmmsg_and_sendmmsg_unix_dgram_and_flags",
-    "ktest:lumen_kernel::linux::syscall::socket::recvmmsg_and_sendmmsg_vlen_clamp_and_errors",
+    "ktest:lumen_kernel::linux::syscall::socket::recvmmsg_and_sendmmsg_limits_and_errors",
 ]

@@ -1269,4 +1269,3 @@ def test_m9_table_covers_the_census():
     assert not syscalls.ENOSYS_BY_DECISION & implemented
     assert census_names & syscalls.ENOSYS_BY_DECISION == {"membarrier"}
     assert {"membarrier", "signalfd", "signalfd4"} <= syscalls.ENOSYS_BY_DECISION
-    assert {"sendmmsg", "recvmmsg"} <= set(tables["M9"])

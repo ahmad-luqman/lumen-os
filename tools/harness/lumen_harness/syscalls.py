@@ -248,8 +248,7 @@ PLANNED: dict[str, frozenset[str]] = {
 # in M9, and why"): membarrier (the census calls only register private
 # expedited, which musl ignores), clone3 and execveat, futex_waitv, the
 # scheduler-policy calls (no real-time policies), signalfd and signalfd4 (no
-# census call, not in gVisor's subset), and times. (`recvmmsg` and `sendmmsg`
-# moved to M9 in #539.)
+# census call, not in gVisor's subset), and times.
 # fmt: off
 ENOSYS_BY_DECISION: frozenset[str] = frozenset({
     "membarrier", "clone3", "execveat", "futex_waitv", "sched_setparam",
