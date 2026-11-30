@@ -1265,3 +1265,167 @@ fn writable_to_tracks_destination_interface_and_payload_capacity() {
     assert!(s.writable_to(udp, Some(eth_udp), 1));
     s.close(udp, false, Instant::ZERO);
 }
+
+#[test]
+fn simultaneous_close_keeps_buffers_until_closing_ack_reaches_device() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct WireCtrl {
+        hold_rx: AtomicBool,
+        drop_all: AtomicBool,
+    }
+    struct PairWire {
+        rx: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        tx: Arc<Mutex<VecDeque<Vec<u8>>>>,
+        ctrl: Arc<WireCtrl>,
+        mac: [u8; 6],
+    }
+    impl NetDevice for PairWire {
+        fn info(&self) -> NetInfo {
+            NetInfo { mac: self.mac, mtu: 1500, link_up: true }
+        }
+        fn tx_ready(&self) -> bool {
+            true
+        }
+        fn receive(&mut self, buf: &mut [u8; ETH_FRAME_MAX]) -> Option<usize> {
+            if self.ctrl.hold_rx.load(Ordering::Relaxed) {
+                return None;
+            }
+            let frame = self.rx.lock().unwrap().pop_front()?;
+            buf[..frame.len()].copy_from_slice(&frame);
+            Some(frame.len())
+        }
+        fn transmit<R>(&mut self, len: usize, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, TxError> {
+            let mut frame = [0u8; ETH_FRAME_MAX];
+            let res = f(&mut frame[..len]);
+            if !self.ctrl.drop_all.load(Ordering::Relaxed) {
+                self.tx.lock().unwrap().push_back(frame[..len].to_vec());
+            }
+            Ok(res)
+        }
+        fn reclaim(&mut self) -> usize {
+            0
+        }
+    }
+    let q_a = Arc::new(Mutex::new(VecDeque::new()));
+    let q_b = Arc::new(Mutex::new(VecDeque::new()));
+    let ca = Arc::new(WireCtrl::default());
+    let cb = Arc::new(WireCtrl::default());
+    let mut a = Stack::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 559).unwrap();
+    let mut b = Stack::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 560).unwrap();
+    a.attach_eth(
+        PairWire { rx: q_a.clone(), tx: q_b.clone(), ctrl: ca.clone(), mac: [2, 0, 0, 0, 0, 1] },
+        EthConfig::Static { addr: Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 1), 24), router: None },
+        Instant::ZERO,
+        559,
+    )
+    .unwrap();
+    b.attach_eth(
+        PairWire { rx: q_b, tx: q_a, ctrl: cb.clone(), mac: [2, 0, 0, 0, 0, 2] },
+        EthConfig::Static { addr: Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 2), 24), router: None },
+        Instant::ZERO,
+        560,
+    )
+    .unwrap();
+
+    let tcp_state = |s: &Stack<PairWire>, id: SockId| -> Option<tcp::State> {
+        let e = s.entries[id.index()].as_ref()?;
+        let h = e.handles[1]?;
+        Some(s.interfaces[1].as_ref()?.sockets.get::<tcp::Socket>(h).state())
+    };
+    let wire_steps = |a: &mut Stack<PairWire>, b: &mut Stack<PairWire>, now: &mut i64, n: usize| {
+        for _ in 0..n {
+            let _ = a.poll_round(Instant::from_millis(*now));
+            let _ = b.poll_round(Instant::from_millis(*now));
+            *now += 1;
+        }
+    };
+
+    let ba = budget();
+    let bb = budget();
+    let sizes = BufSizes { rx: 4096, tx: 4096 };
+    let l = b.open(Family::V4, Proto::Tcp).unwrap();
+    b.bind(
+        l,
+        BindReq { addr: Some(IpAddress::v4(10, 0, 0, 2)), port: 1234, ..BindReq::default() },
+        Preps::None,
+        Instant::ZERO,
+    )
+    .unwrap();
+    b.listen(l, 0, sizes, &mut [prepare_tcp(bb, sizes).unwrap()].into_iter(), Instant::ZERO).unwrap();
+    let c = a.open(Family::V4, Proto::Tcp).unwrap();
+    assert_eq!(
+        a.connect(
+            c,
+            IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 1234),
+            Some(ConnectPrep::Tcp(prepare_tcp(ba, sizes).unwrap())),
+            Instant::ZERO,
+        ),
+        Err(NetError::InProgress)
+    );
+    let mut now = 0;
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    let (server, _) = b.accept(l).unwrap();
+    let client_port = a.local_endpoint(c).unwrap().port;
+    assert_eq!(tcp_state(&a, c), Some(tcp::State::Established));
+    assert_eq!(tcp_state(&b, server), Some(tcp::State::Established));
+
+    // Hold inbound frames on `b` while both sides close so both FINs leave
+    // their devices before either side ingests the peer's FIN (true simultaneous close).
+    cb.hold_rx.store(true, Ordering::Relaxed);
+    a.close(c, false, Instant::from_millis(now));
+    b.close(server, false, Instant::from_millis(now));
+    let _ = a.poll_round(Instant::from_millis(now));
+    let _ = b.poll_round(Instant::from_millis(now));
+    assert_eq!(tcp_state(&a, c), Some(tcp::State::FinWait1));
+    assert_eq!(tcp_state(&b, server), Some(tcp::State::FinWait1));
+    // Sending our FIN in FinWait1 must not set fin_ack_sent (kills widening to FinWait1).
+    assert!(!a.entries[c.index()].as_ref().unwrap().fin_ack_sent);
+    assert!(!b.entries[server.index()].as_ref().unwrap().fin_ack_sent);
+    cb.hold_rx.store(false, Ordering::Relaxed);
+
+    // Clear `a`'s neighbor cache and drop `a -> b` frames so `a` cannot emit
+    // its Closing ACK when `b`'s FIN arrives, while `b -> a` still arrives.
+    a.configure_eth(Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 0, 1), 24)), None).unwrap();
+    ca.drop_all.store(true, Ordering::Relaxed);
+
+    // `a` ingests `b`'s FIN: FinWait1 -> Closing, with its ACK blocked by missing ARP.
+    let _ = a.poll_round(Instant::from_millis(now));
+    assert_eq!(tcp_state(&a, c), Some(tcp::State::Closing));
+    assert!(!a.entries[c.index()].as_ref().unwrap().fin_ack_sent);
+    assert_eq!(ba.used(), 8192);
+
+    // `b` ingests `a`'s FIN: FinWait1 -> Closing, and emits its Closing ACK to `a`.
+    let _ = b.poll_round(Instant::from_millis(now));
+    assert_eq!(tcp_state(&b, server), Some(tcp::State::Closing));
+    assert!(b.entries[server.index()].as_ref().unwrap().fin_ack_sent);
+    // `b` stays in Closing with its buffers held while its own FIN is unacknowledged.
+    assert_eq!(bb.used(), 8192);
+
+    // `a` ingests `b`'s ACK: Closing -> TimeWait while `a`'s Closing ACK never
+    // left `a`'s device. `a` must keep its buffers (kills widening to FinWait1).
+    let _ = a.poll_round(Instant::from_millis(now));
+    assert_eq!(tcp_state(&a, c), Some(tcp::State::TimeWait));
+    assert!(!a.entries[c.index()].as_ref().unwrap().fin_ack_sent);
+    assert_eq!(ba.used(), 8192);
+    assert!(!a.time_wait_ports().any(|(p, _)| p == client_port));
+
+    // Unblock `a -> b` and advance to retransmission: `b` (in Closing)
+    // retransmits FIN+ACK, `a` resolves ARP and sends its final ACK in
+    // TimeWait (reaping `a`), and `b` ingests `a`'s ACK (`Closing -> TimeWait`,
+    // emitting nothing in TimeWait) and reaps immediately because its Closing
+    // ACK was counted (kills reverting to TimeWait-only).
+    ca.drop_all.store(false, Ordering::Relaxed);
+    now += 1;
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    now = 2000;
+    wire_steps(&mut a, &mut b, &mut now, 16);
+    assert_eq!(ba.used(), 0);
+    assert_eq!(bb.used(), 0);
+    assert!(a.time_wait_ports().any(|(p, _)| p == client_port));
+    assert!(b.time_wait_ports().any(|(p, _)| p == 1234));
+    b.close(l, false, Instant::from_millis(now));
+}

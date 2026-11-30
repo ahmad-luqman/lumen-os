@@ -1116,9 +1116,15 @@ crate::ktest!(
             }
             kassert!(net.budget().used() < net.budget().limit());
             drop((client, child));
-            // Wait for episode's closed orphans to refund before the next episode
-            // computes `limit - used`, otherwise their refund frees room for refill.
-            resources_return_to(listener_baseline);
+            // A refund arriving after the next episode's try_charge(limit - used)
+            // frees room, the refill succeeds and the episode's warning never appears.
+            let start_rounds = net.rounds.load(Ordering::SeqCst);
+            while resources() != listener_baseline {
+                if net.rounds.load(Ordering::SeqCst).saturating_sub(start_rounds) >= 64 {
+                    return Err("closed episode orphans did not refund within 64 poll rounds");
+                }
+                let _ = sched::sleep(1_000_000);
+            }
         }
         drop(listener);
         resources_return_to((0, 0));
@@ -1493,7 +1499,8 @@ crate::ktest!(
 
         static BUDGET: Budget = Budget::new(1024 * 1024);
         let net = NetStack::new(&BUDGET, 559).map_err(|_| "test stack")?;
-        let sizes = BufSizes::default(); // 128 KiB per socket: 1 MiB budget fits 8 sockets (4 pairs).
+        // 128 KiB per socket: 1 MiB fits 3 pairs plus the listener's pool slot (7 of 8 slots).
+        let sizes = BufSizes::default();
         let t = Instant::from_secs(1);
         let baseline = BUDGET.used();
         kassert_eq!(baseline, 0);
@@ -1505,6 +1512,24 @@ crate::ktest!(
                 }
             }
             Err("loopback did not settle within 32 poll rounds")
+        };
+
+        let open_pair = |family: Family,
+                         listener: SockId,
+                         remote: lumen_net::IpEndpoint|
+         -> Result<(SockId, SockId), &'static str> {
+            let c_prep = prepare_tcp(&BUDGET, sizes).map_err(|_| "client prep")?;
+            let (client, res) = net
+                .with(|s| {
+                    let id = s.open(family, Proto::Tcp)?;
+                    let res = s.connect(id, remote, Some(ConnectPrep::Tcp(c_prep)), t);
+                    Ok::<_, NetError>((id, res))
+                })
+                .map_err(|_| "open client")?;
+            kassert_eq!(res, Err(NetError::InProgress));
+            drain(t)?;
+            let (server, _) = net.with(|s| s.accept(listener)).map_err(|_| "accept")?;
+            Ok((client, server))
         };
 
         for v6 in [false, true] {
@@ -1528,17 +1553,7 @@ crate::ktest!(
             // 8 simultaneous closes per family (16 pairs total = 4 MiB > 1 MiB
             // budget if closed sockets retained their buffers during TIME-WAIT).
             for _ in 0..8 {
-                let c_prep = prepare_tcp(&BUDGET, sizes).map_err(|_| "client prep")?;
-                let client = net
-                    .with(|s| {
-                        let id = s.open(family, Proto::Tcp)?;
-                        let res = s.connect(id, remote, Some(ConnectPrep::Tcp(c_prep)), t);
-                        assert_eq!(res, Err(NetError::InProgress));
-                        Ok::<_, NetError>(id)
-                    })
-                    .map_err(|_| "connect")?;
-                drain(t)?;
-                let (server, _) = net.with(|s| s.accept(listener)).map_err(|_| "accept")?;
+                let (client, server) = open_pair(family, listener, remote)?;
                 let client_port = net.with(|s| s.local_endpoint(client)).ok_or("client port")?.port;
                 // Close both sides before polling so both traverse FinWait1 -> Closing -> TimeWait.
                 net.with(|s| {
@@ -1555,17 +1570,7 @@ crate::ktest!(
 
             // A fresh connect must succeed after exceeding the budget's nominal
             // connection capacity at the same frozen Instant.
-            let final_prep = prepare_tcp(&BUDGET, sizes).map_err(|_| "final client prep")?;
-            let final_client = net
-                .with(|s| {
-                    let id = s.open(family, Proto::Tcp)?;
-                    let res = s.connect(id, remote, Some(ConnectPrep::Tcp(final_prep)), t);
-                    assert_eq!(res, Err(NetError::InProgress));
-                    Ok::<_, NetError>(id)
-                })
-                .map_err(|_| "final connect")?;
-            drain(t)?;
-            let (final_server, _) = net.with(|s| s.accept(listener)).map_err(|_| "final accept")?;
+            let (final_client, final_server) = open_pair(family, listener, remote)?;
             net.with(|s| {
                 s.close(final_client, false, t);
                 s.close(final_server, false, t);

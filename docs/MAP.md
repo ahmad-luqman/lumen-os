@@ -65,11 +65,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
     `resolve`/`route` with `send`),
     `Stack::lo_tx_pending`/`lo_capacity`/`lo_queued`/`is_icmp`, and
     `Stack::drain_changed -> (usize, bool)` for synchronous loopback datagram
-    delivery. #559 counts ACKs emitted in `Closing` alongside `TimeWait` in
-    `note_sent` so simultaneous-close orphans release their socket buffers upon
-    entering `TimeWait` while preserving TIME-WAIT port and four-tuple
-    reservations. Caller-timed deadlines
-  count transmitted keepalive probes and reap unreachable orphans; retired
+    delivery. Caller-timed deadlines
+  count transmitted keepalive probes and reap unreachable orphans (#559 counts
+  FIN-acknowledging segments emitted in `Closing` alongside `TimeWait` in
+  `note_sent` so simultaneous-close orphans release their socket buffers upon
+  entering `TimeWait` while preserving TIME-WAIT port and four-tuple
+  reservations); retired
   TCP transports preserve unread data without duplicate receive buffers.
   Seeded interfaces, typed preparations, explicit `Family`/`V6Only`, ICMP
   destination metadata and independent TIME-WAIT capacity bound stack work.
