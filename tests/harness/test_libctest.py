@@ -504,12 +504,13 @@ def test_a_flaky_failure_is_retried_once_but_an_error_is_not(first):
 @pytest.mark.parametrize("retry_failure", [False, True])
 def test_before_failure_retry_runs_only_before_a_failure_retry(first, retry_failure):
     result = _run(A=first).results[A]
-    transcript = (
-        f"EXIT {A} 0\n"
-        if first == "pass"
-        else f"FAIL {A} [{result.detail if first != 'internal' else 'internal'}]\n"
-        f"EXIT {A} {255 if first == 'internal' else 1}\n"
-    )
+    if first == "pass":
+        lines = [f"EXIT {A} 0"]
+    else:
+        detail = "internal" if first == "internal" else result.detail
+        exit_code = 255 if first == "internal" else 1
+        lines = [f"FAIL {A} [{detail}]", f"EXIT {A} {exit_code}"]
+    transcript = "\n".join(lines) + "\n"
     events: list[str] = []
 
     def execute():
@@ -957,14 +958,21 @@ def ipc_runtest(tmp_path_factory) -> Path:
         '#!/bin/sh\nfor test in "$@"; do :; done\n'
         'echo "$test" >> "$IPC_LOG"\n'
         'mark=$(printf "%s" "$test" | tr / _)\n'
-        'if [ -e "$mark" ]; then why="$IPC_SECOND"; else why="$IPC_FIRST"; fi\n'
+        'if [ -e "$mark" ]; then why="$IPC_SECOND"; out="$IPC_SECOND_OUT"; '
+        'else why="$IPC_FIRST"; out="$IPC_FIRST_OUT"; fi\n'
         ': > "$mark"\n'
         '[ "$why" = pass ] && exit 0\n'
+        '[ -n "$out" ] && printf "%s\\n" "$out"\n'
         'echo "FAIL $test [$why]"\n'
         '[ "$why" = internal ] && exit 255\nexit 1\n'
     )
     runtest.chmod(0o755)
     return runtest
+
+
+_CLOCK_EDGE_LINE = (
+    "src/functional/ipc_shm.c:65: shmid_ds.shm_ctime >= t failed: got 1000, want >= 1001"
+)
 
 
 @pytest.mark.parametrize("first", ["pass", "status 1", "timed out", "internal"])
@@ -985,10 +993,15 @@ def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
     runtest.symlink_to(ipc_runtest)
     monkeypatch.setenv("IPC_FIRST", first)
     monkeypatch.setenv("IPC_SECOND", second)
+    monkeypatch.setenv("IPC_FIRST_OUT", _CLOCK_EDGE_LINE if first == "status 1" else "")
+    monkeypatch.setenv("IPC_SECOND_OUT", _CLOCK_EDGE_LINE if second == "status 1" else "")
     monkeypatch.setenv("IPC_LOG", str(log))
 
-    def no_wait(*args: object) -> float:
-        pytest.fail(f"unexpected wait: {args!r}")
+    def no_clock() -> float:
+        pytest.fail("unexpected clock read")
+
+    def no_sleep(dt: float) -> None:
+        pytest.fail(f"unexpected sleep: {dt!r}")
 
     clock_calls = 0
 
@@ -1001,8 +1014,8 @@ def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
         tmp_path,
         tests,
         loader=tmp_path / "loader",
-        clock=mid_second_clock if first == "status 1" else no_wait,
-        sleep=no_wait,
+        clock=mid_second_clock if first == "status 1" else no_clock,
+        sleep=no_sleep,
     )
     assert clock_calls == (len(ipc) if first == "status 1" else 0)
     results = libctest.parse(transcript).results
@@ -1020,6 +1033,108 @@ def test_native_ipc_retries_are_scoped_and_never_hide_persistent_failures(
                 "internal": Outcome.ERROR,
             }[last]
         )
+
+
+@pytest.mark.parametrize(
+    ("test", "detail", "output", "should_retry"),
+    [
+        (
+            "src/functional/ipc_shm-static.exe",
+            "status 1",
+            "src/functional/ipc_shm.c:65: shmid_ds.shm_ctime >= t failed: got 1000, want >= 1001",
+            True,
+        ),
+        (
+            "src/functional/ipc_shm.exe",
+            "status 1",
+            "src/functional/ipc_shm.c:76: shm_atime is 1000 want >= 1001",
+            True,
+        ),
+        (
+            "src/functional/ipc_msg-static.exe",
+            "status 1",
+            "src/functional/ipc_msg.c:67: qid_ds.msg_ctime >= t failed: got 1000, want >= 1001",
+            True,
+        ),
+        (
+            "src/functional/ipc_msg.exe",
+            "status 1",
+            "src/functional/ipc_msg.c:79: msg_stime is 1000 want >= 1001",
+            True,
+        ),
+        (
+            "src/functional/ipc_sem-static.exe",
+            "status 1",
+            "src/functional/ipc_sem.c:67: semid_ds.sem_ctime >= t failed: got 1000, want >= 1001",
+            True,
+        ),
+        # Non-clock-edge failures of the same binary must neither wait nor retry.
+        (
+            "src/functional/ipc_shm-static.exe",
+            "status 1",
+            "src/functional/ipc_shm.c:71: shmat failed: Invalid argument",
+            False,
+        ),
+        (
+            "src/functional/ipc_shm-static.exe",
+            "status 1",
+            "src/functional/ipc_shm.c:67: shmid_ds.shm_ctime <= t+5 failed: got 1010, want <= 1005",
+            False,
+        ),
+        (
+            "src/functional/ipc_shm-static.exe",
+            "status 1",
+            (
+                "src/functional/ipc_shm.c:65: shmid_ds.shm_ctime >= t failed: got 1000, want >= 1001\n"
+                'src/functional/ipc_shm.c:97: reading shared mem failed: got "x" want "test data"'
+            ),
+            False,
+        ),
+        ("src/functional/ipc_shm-static.exe", "status 1", "", False),
+        ("src/functional/ipc_shm-static.exe", "signal Segmentation fault", _CLOCK_EDGE_LINE, False),
+        ("src/functional/ipc_shm-static.exe", "status 2", _CLOCK_EDGE_LINE, False),
+    ],
+)
+def test_native_ipc_failure_retry_matches_only_clock_edge_details(
+    tmp_path, monkeypatch, ipc_runtest, test, detail, output, should_retry
+):
+    runtest = tmp_path / libctest.RUNTEST
+    runtest.parent.mkdir(parents=True)
+    log = tmp_path / "calls"
+    runtest.symlink_to(ipc_runtest)
+    monkeypatch.setenv("IPC_FIRST", detail)
+    monkeypatch.setenv("IPC_FIRST_OUT", output)
+    monkeypatch.setenv("IPC_SECOND", "pass")
+    monkeypatch.setenv("IPC_SECOND_OUT", "")
+    monkeypatch.setenv("IPC_LOG", str(log))
+
+    now = 1000.004
+    sleeps: list[float] = []
+
+    def no_clock() -> float:
+        pytest.fail("unexpected clock read for non-clock-edge failure")
+
+    def no_sleep(dt: float) -> None:
+        pytest.fail(f"unexpected sleep({dt!r}) for non-clock-edge failure")
+
+    def fake_sleep(dt: float) -> None:
+        nonlocal now
+        sleeps.append(dt)
+        now += dt
+
+    transcript = libctest.run_native(
+        tmp_path,
+        [test],
+        loader=tmp_path / "loader",
+        clock=(lambda: now) if should_retry else no_clock,
+        sleep=fake_sleep if should_retry else no_sleep,
+    )
+    calls = log.read_text().splitlines()
+    assert len(calls) == (2 if should_retry else 1)
+    assert bool(sleeps) is should_retry
+    assert libctest.parse(transcript).results[test].outcome is (
+        Outcome.PASS if should_retry else Outcome.FAIL
+    )
 
 
 @pytest.mark.parametrize(
@@ -1086,7 +1201,9 @@ def test_native_ipc_failure_retry_waits_until_mid_second(tmp_path, monkeypatch, 
     log = tmp_path / "calls"
     runtest.symlink_to(ipc_runtest)
     monkeypatch.setenv("IPC_FIRST", "status 1")
+    monkeypatch.setenv("IPC_FIRST_OUT", _CLOCK_EDGE_LINE)
     monkeypatch.setenv("IPC_SECOND", "pass")
+    monkeypatch.setenv("IPC_SECOND_OUT", "")
     monkeypatch.setenv("IPC_LOG", str(log))
 
     now = start

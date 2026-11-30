@@ -56,9 +56,12 @@ per line: the test's path, then `# <reason> #<issue>`, the issue that will fix
 it. Lines that are empty or start with `#` are comments. A listed test that
 passes fails the comparison too, so the list never keeps a fixed test.
 An optional `flaky` after the path allows pass, fail or timeout, never an
-error. Drivers retry timeouts and flaky failures once. The first attempt's
-lines are retained with a `RETRY ` prefix, leaving only the second attempt's
-EXIT authoritative; a truncated retry remains not run.
+error. Drivers retry timeouts and flaky failures once; `run_native` also
+retries `NATIVE_RETRY_FAILURES` (#422) once when the failure output is solely
+libc-test's coarse-clock timestamp comparison (#554), first calling
+`wait_mid_second` to step into `NATIVE_RETRY_WINDOW` (#527). The first
+attempt's lines are retained with a `RETRY ` prefix, leaving only the second
+attempt's EXIT authoritative; a truncated retry remains not run.
 """
 
 from __future__ import annotations
@@ -85,23 +88,34 @@ TESTS_FILE = "tests.txt"
 RUNTEST = "src/common/runtest-static.exe"
 MUSL_LOADER = "/lib/ld-musl-x86_64.so.1"
 
-# #422, #527: native SysV IPC tests compare time(0) (musl: vDSO CLOCK_REALTIME,
-# precise) with kernel IPC timestamps (Linux: ktime_get_real_seconds(), coarse
-# and updated only at ticks). Within about one tick after a whole-second
-# boundary, the kernel stamp can be one second behind time(0), and an immediate
-# retry can land in the same window. Retry only these exact binaries on a
-# failure, after waiting until wall time is inside `NATIVE_RETRY_WINDOW` past a
-# whole second (all tests retry timeouts, without waiting). This wait is about
-# the coarse-clock edge, not a timing tolerance: it has no ceiling, so slowness
-# can't fail the wait; a host stall of more than about 0.3 s between the wait
-# and the test's `time(0)` could still hit an edge, which is why the retry's
-# own result stays authoritative. This does not excuse persistent failures or
-# runner errors, and does not apply to Lumen's deliberately unsupported SysV
-# IPC calls.
+# #422, #527, #554: native SysV IPC tests compare time(0) (musl: vDSO
+# CLOCK_REALTIME, precise) with kernel IPC timestamps (Linux:
+# ktime_get_real_seconds(), coarse and updated only at ticks). Within about one
+# tick after a whole-second boundary, the kernel stamp can be one second behind
+# time(0), and an immediate retry can land in the same window. Retry only these
+# exact binaries on a failure whose output is solely libc-test's `< t` timestamp
+# comparison (`_IPC_CLOCK_EDGE`), after waiting until wall time is inside
+# `NATIVE_RETRY_WINDOW` past a whole second (all tests retry timeouts, without
+# waiting). This wait is about the coarse-clock edge, not a timing tolerance:
+# it has no ceiling, so slowness can't fail the wait; a host stall of more than
+# about 0.3 s between the wait and the test's `time(0)` could still hit an
+# edge, which is why the retry's own result stays authoritative. Other failures
+# of these binaries, persistent failures, and runner errors are not retried or
+# excused, and this does not apply to Lumen's deliberately unsupported SysV IPC
+# calls.
 NATIVE_RETRY_FAILURES = frozenset(
     f"src/functional/ipc_{kind}{suffix}.exe"
     for kind in ("shm", "msg", "sem")
     for suffix in ("", "-static")
+)
+# Exact t_error lines from libc-test's src/functional/ipc_{shm,msg,sem}.c when
+# the coarse kernel timestamp precedes time(0) (`*_ctime < t` or `*_atime/stime < t`).
+_IPC_CLOCK_EDGE = re.compile(
+    r"^src/functional/ipc_(?:shm|msg|sem)\.c:\d+: (?:"
+    r"(?:shmid_ds\.shm_ctime|qid_ds\.msg_ctime|semid_ds\.sem_ctime) >= t failed: "
+    r"got -?\d+, want >= -?\d+"
+    r"|(?:shm_atime|msg_stime) is -?\d+ want >= -?\d+"
+    r")$"
 )
 NATIVE_RETRY_WINDOW = (0.3, 0.7)
 # Aim one quarter into the window: 0.1 s past `low` avoids waking below it
@@ -393,28 +407,41 @@ def wait_mid_second(
         sleep((_NATIVE_RETRY_TARGET - frac) % 1.0)
 
 
+def _is_ipc_clock_edge_failure(result: Result) -> bool:
+    """Whether `result` is solely a coarse-clock `< t` timestamp failure in
+    libc-test's `ipc_{shm,msg,sem}.c` (#554)."""
+    return (
+        result.outcome is Outcome.FAIL
+        and result.detail == "status 1"
+        and bool(result.output)
+        and all(_IPC_CLOCK_EDGE.match(line) is not None for line in result.output)
+    )
+
+
 def run_with_retry(
     test: str,
     execute: Callable[[], str],
     *,
-    retry_failure: bool = False,
+    retry_failure: bool | Callable[[Result], bool] = False,
     before_failure_retry: Callable[[], None] | None = None,
 ) -> str:
     """Return one authoritative transcript, retrying a timeout exactly once.
 
-    With `retry_failure`, a test failure also gets one retry, calling
-    `before_failure_retry` first when given (timeout retries do not call it).
-    Errors, missing results, extra results and trailing output never trigger
-    a retry. The first attempt is preserved as diagnostic output prefixed
-    `RETRY `; its EXIT cannot stand in for a missing EXIT on the second
-    attempt.
+    With `retry_failure` (a bool or a `Result -> bool` predicate), a matching
+    test failure also gets one retry, calling `before_failure_retry` first when
+    given (timeout retries do not call it). Errors, missing results, extra
+    results and trailing output never trigger a retry. The first attempt is
+    preserved as diagnostic output prefixed `RETRY `; its EXIT cannot stand in
+    for a missing EXIT on the second attempt.
     """
     first = execute()
     run = parse(first)
     if run.results.keys() != {test} or run.trailing:
         return first
-    outcome = run.results[test].outcome
-    if outcome is Outcome.TIMEOUT or (retry_failure and outcome is Outcome.FAIL):
+    result = run.results[test]
+    outcome = result.outcome
+    should_retry_failure = retry_failure(result) if callable(retry_failure) else retry_failure
+    if outcome is Outcome.TIMEOUT or (outcome is Outcome.FAIL and should_retry_failure):
         if outcome is Outcome.FAIL and before_failure_retry is not None:
             before_failure_retry()
         return "".join(f"RETRY {line}\n" for line in first.splitlines()) + execute()
@@ -436,13 +463,16 @@ def run_native(
     and return the transcript `parse` reads. A runtest still running
     `grace_s` after its own timeout is killed and closed with exit code 124,
     an error. Each runtest runs in its own process group, killed whole once
-    it ends or times out, so a test (or its children) that outlives runtest
-    can't run on into the next test. Dynamic tests
-    run through `loader`, a musl dynamic loader (Alpine's), as runtest's
-    wrapper: this host needn't have musl installed.
+    it ends or times out, and waited on after reaping via `wait_group_gone` so
+    a test (or its children) that outlives runtest can't run on into the next
+    test; a group with surviving live members after `GROUP_EXIT_WAIT_S` becomes
+    runner trouble (exit code 124, `ERROR`). Dynamic tests run through `loader`,
+    a musl dynamic loader (Alpine's), as runtest's wrapper: this host needn't
+    have musl installed.
 
     Timeouts get one retry through `run_with_retry` without waiting; failures
-    do too only for `NATIVE_RETRY_FAILURES` (#422), first calling
+    do too only for `NATIVE_RETRY_FAILURES` (#422) when the failure output is
+    solely libc-test's coarse-clock timestamp check (#554), first calling
     `wait_mid_second` (`clock`/`sleep`) to step away from a whole-second
     boundary (see `NATIVE_RETRY_FAILURES`, #527). The second outcome is
     authoritative, so persistent native IPC failures still fail the reference
@@ -500,7 +530,9 @@ def run_native(
                 run_with_retry(
                     test,
                     lambda test=test: execute(test),
-                    retry_failure=test in NATIVE_RETRY_FAILURES,
+                    retry_failure=(
+                        _is_ipc_clock_edge_failure if test in NATIVE_RETRY_FAILURES else False
+                    ),
                     before_failure_retry=before_ipc_retry,
                 )
             )

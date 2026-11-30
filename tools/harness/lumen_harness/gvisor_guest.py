@@ -497,7 +497,7 @@ def run_guest_binary(
     listed_timeout_s: float = GUEST_LISTED_TIMEOUT_S,
     listing_timeout_s: float = LISTING_TIMEOUT_S,
     filters: dict[str, set[str]] | None = None,
-    xfail: dict[str, Xfail] | None = None,
+    xfail: Mapping[str, Xfail] | None = None,
 ) -> Run:
     """Run one gVisor binary in the guest, strictly one case per process.
 

@@ -1455,13 +1455,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `ENOSYS_BY_DECISION`, CPU-time clocks, and #450 design probes; and
   dispatch/stub validators `M8_ARGS`/`M9_ARGS`/`EXPECTED_ARGS`, `arm_problems`,
   `STUB_MARK`/`stubs`/`stub_problems`, and `design_issues` for M8 and M9),
-  `libctest.py` (#345, #396, #519: musl libc-test transcripts, one
+  `libctest.py` (#345, #396, #519, #527, #554: musl libc-test transcripts, one
   `EXIT <path> <code>` line per test, read as `Outcome` (`PASS`, `FAIL`,
   `TIMEOUT`, `ERROR`), a runner error never a verdict;
   `tests/conformance/libc-test-xfail.txt`, each entry a reason and an issue
   with optional `flaky` kind, a listed pass failing the run; single retry on
   timeouts and flaky failures with `RETRY ` prefix (`run_with_retry` taking
-  an optional `before_failure_retry` hook); `NATIVE_RETRY_FAILURES` (#422)
+  a bool or `Result -> bool` `retry_failure` and optional
+  `before_failure_retry` hook); `NATIVE_RETRY_FAILURES` (#422) filtered to
+  libc-test's coarse-clock timestamp `t_error` lines (`_IPC_CLOCK_EDGE`, #554)
   with `wait_mid_second` over `NATIVE_RETRY_WINDOW` (`0.3`–`0.7` s past a
   whole second, avoiding Linux's coarse-clock edge on failure retries) and
   `run_native`'s injectable `clock`/`sleep` seam (#527); the built binaries'

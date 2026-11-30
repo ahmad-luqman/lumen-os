@@ -610,7 +610,7 @@ def test_wait_group_gone_waits_for_live_members_and_ignores_linux_zombies(tmp_pa
     assert len(clock.sleeps) == 3 and clock.now >= 0.25
 
 
-def test_native_runner_kill_and_wait_order_and_live_group_error(tmp_path, monkeypatch):
+def test_native_runner_kill_and_wait_order_and_live_group_error(tmp_path, monkeypatch, fake_netns):
     # Seam test: verify exact (kill, unreaped_wait, kill, reap, wait_gone) ordering
     # on both normal-exit and timed-out paths, with proc.returncode already set
     # before wait_group_gone runs, plus error propagation when wait_group_gone
@@ -695,15 +695,39 @@ def test_native_runner_kill_and_wait_order_and_live_group_error(tmp_path, monkey
     with pytest.raises(OSError, match="did not exit within 5.0 s"):
         gvisor._wait_exit_unreaped(SimpleNamespace(pid=42), fake_queue)  # type: ignore[arg-type]
 
-    # Live group surviving wait_group_gone surfaces in Run.errors.
+    # Live group surviving wait_group_gone surfaces in Run.errors with its own
+    # message in both batched and per-case modes (never relabeled as a netns
+    # launch failure in per-case mode).
     _fake(tmp_path, LISTING + "cat <<'EOF'\n" + GOOD + "EOF\n")
+    for mode in ("batched", "per-case"):
+        gone_calls = 0
 
-    def live_group(pgid: int, *args, **kwargs) -> None:
-        raise OSError(f"process group {pgid} still has live members after 30.0 s")
+        def live_group_on_case(pgid: int, *args, **kwargs) -> None:
+            nonlocal gone_calls
+            gone_calls += 1
+            if gone_calls == 2:
+                raise OSError(f"process group {pgid} still has live members after 30.0 s")
+            orig_gone(pgid, *args, **kwargs)
 
-    monkeypatch.setattr(gvisor, "wait_group_gone", live_group)
-    err_run = gvisor.run_binary(tmp_path, "eventfd_test", logs=tmp_path / "err-logs")
-    assert any("still has live members after 30.0 s" in e for e in err_run.errors)
+        with monkeypatch.context() as patch:
+            patch.setattr(gvisor, "wait_group_gone", live_group_on_case)
+            err_run = gvisor.run_binary(
+                tmp_path, "eventfd_test", logs=tmp_path / f"err-logs-{mode}", mode=mode
+            )
+        assert any("still has live members after 30.0 s" in e for e in err_run.errors)
+        assert not any("network namespace launch failed" in e for e in err_run.errors)
+
+    # A genuine Popen launch OSError in per-case mode still reports netns launch failure.
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            gvisor,
+            "_execute",
+            lambda *a, **kw: (_ for _ in ()).throw(
+                gvisor._LaunchError(2, "No such file or directory", "unshare")
+            ),
+        )
+        with pytest.raises(ValueError, match="per-case network namespace launch failed"):
+            gvisor._execute_case(["eventfd_test"], tmp_path / "launch.log", 5, mode="per-case")
 
 
 def test_native_cli_records_case_results_and_returns_failure(tmp_path, monkeypatch, fake_netns):
@@ -2665,9 +2689,12 @@ def test_binary_durations_cli_derives_table_from_shard_reports(tmp_path, capsys)
         retries={"E.B": Outcome.PASS},
         durations={"E.A": (1.2,), "E.B": (0.8, 0.9)},
     )
-    report1_text = json.dumps(
-        gvisor.report_data(["socket_ip_tcp_test"], {"socket_ip_tcp_test": run_tcp}, 123.0)
+    report1_data = gvisor.report_data(
+        ["socket_ip_tcp_test"], {"socket_ip_tcp_test": run_tcp}, 123.0
     )
+    # Extra duration key absent from `cases` must be ignored when summing.
+    report1_data["binaries"]["socket_ip_tcp_test"]["durations"]["S.Extra"] = [999.0]
+    report1_text = json.dumps(report1_data)
     (shard1 / "gvisor-report-1.json").write_text(report1_text)
     (shard2 / "gvisor-report-2.json").write_text(
         json.dumps(gvisor.report_data(["eventfd_test"], {"eventfd_test": run_ev}, 3.0))

@@ -48,8 +48,8 @@ GUEST_CASE_TIMEOUT_S = 60
 # never into a red failure, so this is a cost bound rather than a correctness
 # ceiling. A listed case that starts passing once its tracking issue lands
 # (e.g. splice(2) #535, ~1 s natively) still finishes well inside 15 s and
-# fails the gate as a stale xfail entry; a fixed case that takes over 15 s
-# on a slow host stays TIMEOUT and green, so stale detection waits for a
+# fails the gate ("expected timeout, got pass"); a fixed case that takes over
+# 15 s on a slow host stays TIMEOUT and green, so stale detection waits for a
 # faster run (it never goes red).
 GUEST_LISTED_TIMEOUT_S = 15
 LISTING_TIMEOUT_S = 120
@@ -428,21 +428,28 @@ def _wait_exit_unreaped(proc: subprocess.Popen, queue) -> None:
         os.waitid(os.P_PID, proc.pid, os.WEXITED | os.WNOWAIT)
 
 
+class _LaunchError(OSError):
+    """Raised when spawning the child process in `_execute` itself fails."""
+
+
 def _execute(
     argv: list[str], log: Path, timeout_s: float, *, cases: bool = False
 ) -> tuple[str, int, bool]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GTEST_", "GVISOR_", "TEST_"))}
     with tempfile.TemporaryDirectory(prefix="gvisor-") as tmp, log.open("wb") as output:
         env["TEST_TMPDIR"] = str(Path(tmp).resolve())
-        proc = subprocess.Popen(
-            argv,
-            cwd=tmp,
-            env=env,
-            stdin=subprocess.DEVNULL,
-            stdout=output,
-            stderr=subprocess.STDOUT,
-            start_new_session=True,
-        )
+        try:
+            proc = subprocess.Popen(
+                argv,
+                cwd=tmp,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=output,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        except OSError as error:
+            raise _LaunchError(error.errno, error.strerror, error.filename) from error
         timed_out = False
         exited = False
         queue = None
@@ -526,7 +533,7 @@ def _execute_case(
         ]
     try:
         text, code, timed_out = _execute(argv, log, timeout_s, cases=True)
-    except OSError as error:
+    except _LaunchError as error:
         if mode == "per-case":
             raise ValueError(
                 f"per-case network namespace launch failed (requires unshare and iproute2): {error}"
@@ -943,14 +950,16 @@ def binary_durations(
     """Compute per-binary total durations (seconds) from schema-3 gVisor reports.
 
     Accepts report JSON files and/or directories searched recursively for
-    `gvisor-report*.json`. Deduplicates equal-content binary entries (e.g.
-    `save_report()` writing the same shard report to both `test-results/` and
-    `test-artifacts/` on failure) while rejecting conflicting duplicates.
-    Rejects any binary with runner `errors`, `not_run` cases, or missing
-    per-case durations, and requires coverage of every binary in `baseline`
-    unless `allow_partial` is set. When `xfail` is supplied, each case listed
-    as `timeout` is charged once at `listed_timeout_s` instead of its measured
-    attempt sum (for pre-#550 reports).
+    `gvisor-report*.json`. Deduplicates equal-content binary entries (the
+    scenario always writes the report to both `test-results/` and
+    `test-artifacts/`, and the artifacts copy is kept on failure) while
+    rejecting conflicting duplicates. Rejects any binary with runner `errors`,
+    `not_run` cases, or missing per-case durations, sums durations over `cases`
+    only (ignoring any extra keys in `durations`), and requires coverage of
+    every binary in `baseline` unless `allow_partial` is set. When `xfail` is
+    supplied, each case listed as `timeout` is charged once at
+    `listed_timeout_s` instead of its measured attempt sum (for pre-#550
+    reports).
     """
     if listed_timeout_s <= 0 or not math.isfinite(listed_timeout_s):
         raise ValueError("listed_timeout_s must be finite and positive")
@@ -996,7 +1005,8 @@ def binary_durations(
                     f"{report_file}: {binary}: durations missing cases: {', '.join(missing_cases[:5])}"
                 )
             total = 0.0
-            for case, attempts in durations.items():
+            for case in cases:
+                attempts = durations[case]
                 if (
                     not isinstance(attempts, list)
                     or not attempts

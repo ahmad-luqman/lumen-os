@@ -11,7 +11,8 @@
 #   - fail (default): allows FAIL only (a pass fails so fixed cases are removed)
 #   - skip: allows SKIP only
 #   - timeout: allows TIMEOUT on a single attempt with no retry, under the
-#     shorter guest watchdog (`GUEST_LISTED_TIMEOUT_S`, 15 s) (known hang)
+#     shorter guest watchdog (`GUEST_LISTED_TIMEOUT_S`, 15 s; the native
+#     reference runner uses its normal 300 s watchdog, once) (known hang)
 #   - flaky: allows PASS, FAIL, or TIMEOUT (after the mandatory single retry)
 #
 # No kind excuses an ERROR (crash, unfinished case, or runner/protocol error) or
