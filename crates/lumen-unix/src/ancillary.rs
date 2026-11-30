@@ -31,6 +31,9 @@ impl Ucred {
     /// sock::invalid_abi_cred() {0,-1,-1} is the separate SO_PEERCRED no-peer value.
     pub const ABSENT: Self = Self::new(0, 65534, 65534);
 
+    /// Linux zero-initialized scm cookie ({0, 0, 0}) before any skb credentials are copied.
+    pub const ZEROED: Self = Self::new(0, 0, 0);
+
     /// Select credentials at send time. Explicit credentials survive regardless
     /// of socket flags; implicit credentials require either endpoint to request
     /// them. An unaccepted peer also requests them (`!other->sk_socket`).
