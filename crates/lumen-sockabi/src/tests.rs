@@ -14,10 +14,11 @@ use crate::{
     EPOLL_EVENT_LEN, EchoedSockOpts, Errno, Family, IPPROTO_IP, IPPROTO_IPV6, IPPROTO_TCP, Ipv4Addr, Ipv6Addr,
     LINGER_LEN, Linger, LingerState, MAX_OPT_LEN, MAX_TIMEOUT_SECS, MSG_CMSG_CLOEXEC, MSG_CTRUNC, MSGHDR_LEN, OptKind,
     OptVal, SCM_CREDENTIALS, SCM_MAX_FD, SCM_RIGHTS, SIN6_LEN_RFC2133, SOCKADDR_IN_LEN, SOCKADDR_IN6_LEN,
-    SOCKADDR_STORAGE_LEN, SOCKADDR_UN_LEN, SOL_SOCKET, SockAddr, SockOpt, SocketAddrV4, TIMEOUT_HZ, TIMEVAL_LEN,
-    Timeout, Timeval, UCRED_LEN, UNIX_PATH_MAX, Ucred, UnixName, check_optlen, clamp_msg_namelen, cmsg_align, cmsg_len,
-    cmsg_space, count_rights_fds, decode_opt, normalize_rcvlowat, normalize_tcp_rcvlowat, peek_family, write_opt,
-    write_opt_for,
+    SOCKADDR_STORAGE_LEN, SOCKADDR_UN_LEN, SOL_SOCKET, SockAddr, SockOpt, SocketAddrV4, TCP_FIN_TIMEOUT_DEFAULT,
+    TCP_FIN_TIMEOUT_MAX, TCP_WINDOW_CLAMP_MIN, TIMEOUT_HZ, TIMEVAL_LEN, Timeout, Timeval, UCRED_LEN, UNIX_PATH_MAX,
+    Ucred, UnixName, check_optlen, clamp_msg_namelen, cmsg_align, cmsg_len, cmsg_space, count_rights_fds, decode_opt,
+    normalize_rcvlowat, normalize_tcp_linger2, normalize_tcp_rcvlowat, normalize_tcp_window_clamp, peek_family,
+    report_tcp_linger2, write_opt, write_opt_for,
 };
 
 const ALL_CALLS: [Call; 4] = [Call::Bind, Call::Connect, Call::SendTo, Call::SendMsg];
@@ -1292,4 +1293,65 @@ fn linger_state_rcvlowat_and_echoed_sock_opts() {
     assert_eq!(OptVal::Int(7).as_int(), Some(7));
     assert_eq!(OptVal::IntOrByte(9).as_int(), Some(9));
     assert_eq!(OptVal::Timeout(Timeout::Infinite).as_int(), None);
+}
+
+#[test]
+fn tcp_linger2_and_window_clamp_decode_and_normalize() {
+    let val = 60i32.to_le_bytes();
+    for (raw, expected) in [
+        (abi::TCP_KEEPIDLE, SockOpt::TcpKeepIdle),
+        (abi::TCP_KEEPINTVL, SockOpt::TcpKeepIntvl),
+        (abi::TCP_KEEPCNT, SockOpt::TcpKeepCnt),
+        (abi::TCP_LINGER2, SockOpt::TcpLinger2),
+        (abi::TCP_WINDOW_CLAMP, SockOpt::TcpWindowClamp),
+    ] {
+        assert_eq!(SockOpt::from_raw(IPPROTO_TCP, raw), Ok(expected));
+        assert!(expected.settable());
+        assert_eq!(expected.kind(), OptKind::Int);
+        for short_len in 0..4 {
+            assert_eq!(
+                decode_opt(IPPROTO_TCP, raw, &val[..short_len]),
+                Err(Errno::EINVAL),
+                "opt={expected:?} short_len={short_len}"
+            );
+        }
+        assert_eq!(decode_opt(IPPROTO_TCP, raw, &val), Ok((expected, OptVal::Int(60))));
+    }
+
+    // TCP_LINGER2 (Linux v6.12 net/ipv4/tcp.c do_tcp_setsockopt / do_tcp_getsockopt):
+    // < 0 -> -1, 0 -> default (60), 1..=120 -> stored, > 120 -> 120.
+    assert_eq!(report_tcp_linger2(0), TCP_FIN_TIMEOUT_DEFAULT);
+    assert_eq!(TCP_FIN_TIMEOUT_DEFAULT, 60);
+    assert_eq!(TCP_FIN_TIMEOUT_MAX, 120);
+    for neg in [i32::MIN, -1234, -1] {
+        let stored = normalize_tcp_linger2(neg);
+        assert_eq!(stored, -1);
+        assert_eq!(report_tcp_linger2(stored), -1);
+    }
+    assert_eq!(normalize_tcp_linger2(0), 0);
+    assert_eq!(report_tcp_linger2(0), 60);
+    for mid in [1, 59, 60, 120] {
+        let stored = normalize_tcp_linger2(mid);
+        assert_eq!(stored, mid);
+        assert_eq!(report_tcp_linger2(stored), mid);
+    }
+    for high in [121, 1000, i32::MAX] {
+        let stored = normalize_tcp_linger2(high);
+        assert_eq!(stored, TCP_FIN_TIMEOUT_MAX);
+        assert_eq!(report_tcp_linger2(stored), 120);
+    }
+
+    // TCP_WINDOW_CLAMP (Linux v6.12 net/ipv4/tcp.c tcp_set_window_clamp):
+    // 0 -> Ok(0) iff TCP_CLOSE else EINVAL; non-zero clamps up to SOCK_MIN_RCVBUF / 2 (1152).
+    assert_eq!(TCP_WINDOW_CLAMP_MIN, 1152);
+    assert_eq!(normalize_tcp_window_clamp(0, true), Ok(0));
+    assert_eq!(normalize_tcp_window_clamp(0, false), Err(Errno::EINVAL));
+    for low in [1, 100, 1151] {
+        assert_eq!(normalize_tcp_window_clamp(low, true), Ok(TCP_WINDOW_CLAMP_MIN));
+        assert_eq!(normalize_tcp_window_clamp(low, false), Ok(TCP_WINDOW_CLAMP_MIN));
+    }
+    for keep in [1152, 4096, 65536, i32::MAX] {
+        assert_eq!(normalize_tcp_window_clamp(keep, false), Ok(keep as u32));
+    }
+    assert_eq!(normalize_tcp_window_clamp(-1, false), Ok(u32::MAX));
 }

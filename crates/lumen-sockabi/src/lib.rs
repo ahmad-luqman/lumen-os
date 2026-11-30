@@ -32,8 +32,9 @@ pub use abi::{
 pub use cmsg::{Cmsg, CmsgIter, CmsgWriter, RightsIter, Ucred, cmsg_align, cmsg_len, cmsg_space, count_rights_fds};
 pub use opt::{
     EchoedSockOpts, Icmp6FilterUpdate, Linger, LingerState, MAX_OPT_LEN, MAX_TIMEOUT_SECS, OptKind, OptVal,
-    QuantizedDuration, SockOpt, TIMEOUT_HZ, Timeout, Timeval, check_optlen, decode_opt, normalize_rcvlowat,
-    normalize_tcp_rcvlowat, write_opt, write_opt_for,
+    QuantizedDuration, SockOpt, TCP_FIN_TIMEOUT_DEFAULT, TCP_FIN_TIMEOUT_MAX, TCP_WINDOW_CLAMP_MIN, TIMEOUT_HZ,
+    Timeout, Timeval, check_optlen, decode_opt, normalize_rcvlowat, normalize_tcp_linger2, normalize_tcp_rcvlowat,
+    normalize_tcp_window_clamp, report_tcp_linger2, write_opt, write_opt_for,
 };
 pub use sockaddr::{
     Call, Family, Ipv4Addr, Ipv6Addr, SockAddr, SocketAddrV4, UnixBytes, UnixName, clamp_msg_namelen, peek_family,

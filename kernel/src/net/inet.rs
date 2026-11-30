@@ -492,7 +492,7 @@ impl SockOps for InetSocket {
     }
     fn disconnect(&self) -> Result<(), u32> {
         match &self.proto {
-            Proto::Tcp(_) => super::tcp::disconnect(self),
+            Proto::Tcp(state) => super::tcp::disconnect(self, state),
             Proto::Udp => super::udp::disconnect(self),
             Proto::Icmp(state) => state.disconnect(self),
         }
@@ -513,7 +513,7 @@ impl SockOps for InetSocket {
     }
     fn shutdown(&self, how: ShutdownHow) -> Result<(), u32> {
         match &self.proto {
-            Proto::Tcp(_) => super::tcp::shutdown(self, how),
+            Proto::Tcp(state) => super::tcp::shutdown(self, state, how),
             Proto::Udp => super::udp::shutdown(self, how),
             Proto::Icmp(state) => state.shutdown(self, how),
         }
@@ -705,7 +705,7 @@ pub(super) const fn shut(how: ShutdownHow) -> lumen_net::Shut {
 /// Shared `shutdown` for inet sockets (Linux v6.12 `net/ipv4/af_inet.c`
 /// `inet_shutdown`).
 pub(super) fn shutdown(socket: &InetSocket, how: ShutdownHow) -> Result<(), u32> {
-    socket.with(|s, id| s.shutdown(id, shut(how), now())).map_err(net_errno)
+    socket.with(|s, id| s.shutdown(id, shut(how), now())).map(|_| ()).map_err(net_errno)
 }
 
 /// Shared datagram `disconnect` under `send_lock`.
@@ -1049,6 +1049,8 @@ crate::ktest!(
                 SockOpt::TcpKeepIdle,
                 SockOpt::TcpKeepIntvl,
                 SockOpt::TcpKeepCnt,
+                SockOpt::TcpLinger2,
+                SockOpt::TcpWindowClamp,
                 SockOpt::TcpQuickAck,
                 SockOpt::TcpUserTimeout,
             ] {

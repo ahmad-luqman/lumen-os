@@ -46,8 +46,8 @@ use crate::abi::{
     SO_OOBINLINE, SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVLOWAT, SO_RCVTIMEO_NEW,
     SO_RCVTIMEO_OLD, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDLOWAT, SO_SNDTIMEO_NEW,
     SO_SNDTIMEO_OLD, SO_TYPE, SOL_RAW, SOL_SOCKET, TCP_CONGESTION, TCP_CORK, TCP_FASTOPEN_KEY, TCP_KEEPCNT,
-    TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT, TIMEVAL_LEN,
-    UCRED_LEN,
+    TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT,
+    TCP_WINDOW_CLAMP, TIMEVAL_LEN, UCRED_LEN,
 };
 use crate::cmsg::Ucred;
 
@@ -189,6 +189,58 @@ pub const fn normalize_tcp_rcvlowat(value: i32, rcvbuf_or_rmem_max: i32) -> i32 
     let cap = rcvbuf_or_rmem_max >> 1;
     let capped = if v > cap { cap } else { v };
     if capped <= 0 { 1 } else { capped }
+}
+
+/// Default `TCP_LINGER2` / `tcp_fin_timeout` in seconds (`TCP_FIN_TIMEOUT / HZ`,
+/// Linux v6.12 `include/net/tcp.h`).
+pub const TCP_FIN_TIMEOUT_DEFAULT: i32 = 60;
+
+/// Maximum `TCP_LINGER2` in seconds (`TCP_FIN_TIMEOUT_MAX / HZ`, Linux v6.12
+/// `include/net/tcp.h`).
+pub const TCP_FIN_TIMEOUT_MAX: i32 = 120;
+
+/// Minimum non-zero `TCP_WINDOW_CLAMP` in bytes (`SOCK_MIN_RCVBUF / 2 = 2304 / 2`,
+/// Linux v6.12 `include/net/sock.h`: `SOCK_MIN_RCVBUF = TCP_SKB_MIN_TRUESIZE = 2304`).
+pub const TCP_WINDOW_CLAMP_MIN: u32 = 1152;
+
+/// Normalize a `TCP_LINGER2` integer per Linux v6.12 `net/ipv4/tcp.c`
+/// (`do_tcp_setsockopt`): `< 0` stores `-1`, `0` resets to the default
+/// (`TCP_FIN_TIMEOUT_DEFAULT`), and values above `TCP_FIN_TIMEOUT_MAX` clamp
+/// to `TCP_FIN_TIMEOUT_MAX`.
+pub const fn normalize_tcp_linger2(value: i32) -> i32 {
+    if value < 0 {
+        -1
+    } else if value > TCP_FIN_TIMEOUT_MAX {
+        TCP_FIN_TIMEOUT_MAX
+    } else {
+        value
+    }
+}
+
+/// Format stored `TCP_LINGER2` seconds per Linux v6.12 `net/ipv4/tcp.c`
+/// (`do_tcp_getsockopt`): `0` reports `TCP_FIN_TIMEOUT_DEFAULT` (60 s),
+/// other normalized values (`-1` or positive) report as-is.
+pub const fn report_tcp_linger2(stored: i32) -> i32 {
+    if stored == 0 { TCP_FIN_TIMEOUT_DEFAULT } else { stored }
+}
+
+/// Validate and normalize a `TCP_WINDOW_CLAMP` integer per Linux v6.12
+/// `net/ipv4/tcp.c` (`tcp_set_window_clamp`): `0` is allowed only when
+/// `sk_state == TCP_CLOSE` (otherwise `EINVAL`); non-zero values are
+/// interpreted as `u32` and clamped up to [`TCP_WINDOW_CLAMP_MIN`].
+/// Linux compares `val < SOCK_MIN_RCVBUF / 2` against a `size_t`, so a
+/// negative value is never raised to the minimum: it is stored as `u32`
+/// (`u32::MAX` for -1). `SOCK_MIN_RCVBUF = TCP_SKB_MIN_TRUESIZE = 2304`
+/// is defined in `include/net/sock.h`.
+pub const fn normalize_tcp_window_clamp(value: i32, is_closed: bool) -> Result<u32, Errno> {
+    let raw = value as u32;
+    if raw == 0 {
+        if is_closed { Ok(0) } else { Err(Errno::EINVAL) }
+    } else if raw < TCP_WINDOW_CLAMP_MIN {
+        Ok(TCP_WINDOW_CLAMP_MIN)
+    } else {
+        Ok(raw)
+    }
 }
 
 /// Stored echoed-only `SOL_SOCKET` options shared by inet and `AF_UNIX`
@@ -676,6 +728,8 @@ pub enum SockOpt {
     TcpKeepIdle,
     TcpKeepIntvl,
     TcpKeepCnt,
+    TcpLinger2,
+    TcpWindowClamp,
     TcpQuickAck,
     TcpUserTimeout,
     // IPPROTO_IP
@@ -731,6 +785,8 @@ impl SockOpt {
             (IPPROTO_TCP, TCP_KEEPIDLE) => Ok(Self::TcpKeepIdle),
             (IPPROTO_TCP, TCP_KEEPINTVL) => Ok(Self::TcpKeepIntvl),
             (IPPROTO_TCP, TCP_KEEPCNT) => Ok(Self::TcpKeepCnt),
+            (IPPROTO_TCP, TCP_LINGER2) => Ok(Self::TcpLinger2),
+            (IPPROTO_TCP, TCP_WINDOW_CLAMP) => Ok(Self::TcpWindowClamp),
             (IPPROTO_TCP, TCP_QUICKACK) => Ok(Self::TcpQuickAck),
             (IPPROTO_TCP, TCP_USER_TIMEOUT) => Ok(Self::TcpUserTimeout),
 
