@@ -11,8 +11,11 @@
 //!   admission while `used < sndbuf`, quarter-rule `writable`). Slot rings
 //!   grow lazily outside the lock via [`DgramSendOutcome::NeedSlot`] and
 //!   [`SeqpacketPair::grow_slots`].
-//! - `shutdown` propagates bidirectionally like [`StreamPair`](crate::StreamPair)
-//!   (`SHUT_RD` -> peer's `send_shutdown`, `SHUT_WR` -> peer's `recv_shutdown`).
+//! - Connected `shutdown` propagates bidirectionally like
+//!   [`StreamPair`](crate::StreamPair) (`SHUT_RD` -> peer's `send_shutdown`,
+//!   `SHUT_WR` -> peer's `recv_shutdown`), whereas pre-connect
+//!   [`SeqpacketPair::apply_pre_connect`] sets only the client end's own flags
+//!   (`End::A`) per Linux v6.12 `unix_shutdown`/`unix_stream_connect`.
 //! - `close` shuts down both ends, purges the closing end's own receive queue
 //!   (leaving the peer's receive queue readable), credits the peer's
 //!   [`SendBudget`], and sets `ECONNRESET` on the peer when unread records
@@ -335,34 +338,33 @@ impl<F, S> SeqpacketPair<F, S> {
     }
 
     /// Apply pre-connect client state (`client_sndbuf`, `pending_shutdown`) to
-    /// `End::A` and `server_sndbuf` to `End::B` before enqueuing the pair on a
-    /// [`Listener`](crate::Listener).
+    /// `End::A` before enqueuing the pair on a [`Listener`](crate::Listener).
     ///
     /// Matches Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` /
     /// `unix_stream_connect`: a pre-connect shutdown sets only the client end's
     /// own `sk_shutdown` flags (`End::A`) and is never copied onto `newsk`
-    /// (`End::B`). The server's `send` still observes `End::A`'s read shutdown
-    /// as [`DgramSendOutcome::BrokenPipe`] (`-EPIPE`), while the server's
-    /// `recv` and `poll` see neither EOF nor `POLLRDHUP`/`POLLHUP` until the
-    /// client actually closes.
+    /// (`End::B`), which keeps the default send buffer from creation. The
+    /// server's `send` still observes `End::A`'s read shutdown as
+    /// [`DgramSendOutcome::BrokenPipe`] (`-EPIPE`), while the server's `recv`
+    /// and `poll` see neither EOF nor `POLLRDHUP`/`POLLHUP` until the client
+    /// actually closes.
     ///
     /// Never allocates. On error, leaves both ends untouched.
     ///
     /// # Errors
     ///
-    /// Returns [`SetSndbufError::Invalid`] if `client_sndbuf` or
-    /// `server_sndbuf` is smaller than [`MIN_SEQPACKET_SNDBUF`].
+    /// Returns [`SetSndbufError::Invalid`] if `client_sndbuf` is smaller than
+    /// [`MIN_SEQPACKET_SNDBUF`].
     pub fn apply_pre_connect(
         &mut self,
         client_sndbuf: usize,
-        server_sndbuf: usize,
         pending_shutdown: PendingShutdown,
     ) -> Result<(), SetSndbufError> {
-        if client_sndbuf < MIN_SEQPACKET_SNDBUF || server_sndbuf < MIN_SEQPACKET_SNDBUF {
+        // Validate before mutating shutdown flags so an error leaves both ends untouched.
+        if client_sndbuf < MIN_SEQPACKET_SNDBUF {
             return Err(SetSndbufError::Invalid);
         }
         self.set_sndbuf(End::A, client_sndbuf)?;
-        self.set_sndbuf(End::B, server_sndbuf)?;
         // Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` (when `other == NULL`)
         // sets only the client's own `sk_shutdown`, and `unix_stream_connect`
         // does not copy it onto `newsk`.
@@ -433,9 +435,9 @@ impl<F, S> SeqpacketPair<F, S> {
         self.recv_queue(end).is_closed()
     }
 
-    /// Whether `end` cannot send because its own write side or its peer's read
-    /// side is shut down (Linux v6.12 `unix_dgram_sendmsg`:
-    /// `(sk->sk_shutdown & SEND_SHUTDOWN) || (other->sk_shutdown & RCV_SHUTDOWN)`).
+    /// Whether `end` cannot send because its own write side (`sock_alloc_send_pskb`,
+    /// `SEND_SHUTDOWN`) or its peer's read side (`unix_dgram_sendmsg`,
+    /// Linux v6.12 `net/unix/af_unix.c:2113-2115`, `RCV_SHUTDOWN`) is shut down.
     pub const fn is_send_shutdown(&self, end: End) -> bool {
         self.recv_queue(end).send_shutdown() || self.send_queue(end).recv_shutdown()
     }

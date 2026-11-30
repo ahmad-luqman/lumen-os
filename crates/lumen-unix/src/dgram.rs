@@ -1001,8 +1001,8 @@ impl<F, A, S> DgramQueue<F, A, S> {
         self.send_shutdown
     }
 
-    /// Whether this socket has shut down its own receiving side (`SHUT_RD` /
-    /// `SHUT_RDWR` / `close`). Never allocates.
+    /// Whether this socket's receive side is shut down (local `SHUT_RD` /
+    /// `SHUT_RDWR` / `close`, or the peer's `SHUT_WR` on seqpacket). Never allocates.
     pub(crate) const fn recv_shutdown(&self) -> bool {
         self.recv_shutdown
     }

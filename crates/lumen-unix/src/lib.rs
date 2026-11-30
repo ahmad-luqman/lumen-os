@@ -134,8 +134,8 @@ pub const DEFAULT_SNDBUF: usize = 212_992;
 /// [`SeqpacketPair::apply_pre_connect`], or [`SendBudget::set_limit`].
 pub const MIN_SNDBUF: usize = 4_608;
 
-// Tie the kernel's `buffer_size` send floor (4,608 B) to the pair minimums so
-// pre-connect `apply_pre_connect` cannot fail on any clamped `SO_SNDBUF`.
+// Mirrors `lumen_net::buffer_size`'s 4,608-byte send floor and verifies it
+// stays at or above the stream and seqpacket minimums.
 const _: () = assert!(MIN_SNDBUF == 4_608);
 const _: () = assert!(MIN_SNDBUF >= MIN_STREAM_SNDBUF);
 const _: () = assert!(MIN_SNDBUF >= MIN_SEQPACKET_SNDBUF);
@@ -187,7 +187,7 @@ impl ShutdownHow {
 
 /// Shutdown state recorded before or during `connect(2)` so `shutdown(2)`
 /// survives the transition into a connected [`StreamPair`] or
-/// [`SeqpacketPair`] (Linux v6.12 `net/unix/af_unix.c:3024-3074`).
+/// [`SeqpacketPair`] (Linux v6.12 `net/unix/af_unix.c:3031-3075`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PendingShutdown {
     rd: bool,

@@ -765,12 +765,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `getpeername` and live `unix_copy_addr` source-address reporting across
   stream, seqpacket and datagram receives (bound path/abstract names, length 0
   for unbound senders and EOF),
-  `SO_PEERCRED`/`SO_SNDBUF` (credentials captured at build; pre-connect
-  `PendingShutdown` on client end only per Linux v6.12 `unix_shutdown`/
-  `unix_stream_connect`, client and listener `SO_SNDBUF`, bound name, and
-  `Connecting -> Connected` applied atomically under `(listener.inner, state)`
-  via `Listener::connect_with` and `apply_pre_connect` before enqueueing on
-  the listener, #508), C5's `SOL_SOCKET` options (`SO_REUSEADDR`,
+  `SO_PEERCRED`/`SO_SNDBUF` (credentials captured at build; accepted end
+  keeps `DEFAULT_SNDBUF` per Linux `unix_create1` rather than inheriting
+  listener `SO_SNDBUF`; pre-connect `PendingShutdown` on client end only per
+  Linux v6.12 `unix_shutdown`/`unix_stream_connect`, client `SO_SNDBUF`,
+  bound name, and `Connecting -> Connected` applied atomically under
+  `(listener.inner, state)` via `Listener::connect_with` and
+  `apply_pre_connect` before enqueueing on the listener, #508), C5's `SOL_SOCKET` options (`SO_REUSEADDR`,
   `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_BROADCAST`, shared `LingerState` and
   `EchoedSockOpts` covering `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`,
   `SO_RCVLOWAT`, and get-only `SO_SNDLOWAT`, plus set-only `SO_*BUFFORCE`;

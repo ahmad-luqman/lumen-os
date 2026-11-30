@@ -260,8 +260,8 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
         assert_eq!(seq.send(End::B, s2), DgramSendOutcome::Sent(7));
         let mut pending_shut = PendingShutdown::default();
         pending_shut.record(ShutdownHow::Write);
-        assert_eq!(seq.apply_pre_connect(1024, 1024, pending_shut), Ok(()));
-        assert_eq!(pair.apply_pre_connect(256, 256, PendingShutdown::default()), Ok(()));
+        assert_eq!(seq.apply_pre_connect(1024, pending_shut), Ok(()));
+        assert_eq!(pair.apply_pre_connect(256, PendingShutdown::default()), Ok(()));
         let mut s_undel = seq.close(End::A);
         assert!(s_undel.had_dropped());
         while s_undel.pop_next().is_some() {}

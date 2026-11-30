@@ -1046,12 +1046,7 @@ trait ConnPair: Sized + Send + 'static {
     fn conn_state(transport: &UnixTransport) -> Option<&SpinLock<ConnState<Self>>>;
     fn readiness(&self, end: End) -> Readiness;
     fn shutdown(&mut self, end: End, how: UnixShutdownHow);
-    fn apply_pre_connect(
-        &mut self,
-        client_sndbuf: usize,
-        server_sndbuf: usize,
-        pending: PendingShutdown,
-    ) -> Result<(), u32>;
+    fn apply_pre_connect(&mut self, client_sndbuf: usize, pending: PendingShutdown) -> Result<(), u32>;
     fn sndbuf(&self, end: End) -> usize;
     fn set_sndbuf(&mut self, end: End, size: usize) -> Result<bool, u32>;
     fn take_error(&mut self, end: End) -> bool;
@@ -1103,13 +1098,8 @@ impl ConnPair for StreamPairCharged {
     fn shutdown(&mut self, end: End, how: UnixShutdownHow) {
         self.pair.shutdown(end, how);
     }
-    fn apply_pre_connect(
-        &mut self,
-        client_sndbuf: usize,
-        server_sndbuf: usize,
-        pending: PendingShutdown,
-    ) -> Result<(), u32> {
-        self.pair.apply_pre_connect(client_sndbuf, server_sndbuf, pending).map_err(sndbuf_error)
+    fn apply_pre_connect(&mut self, client_sndbuf: usize, pending: PendingShutdown) -> Result<(), u32> {
+        self.pair.apply_pre_connect(client_sndbuf, pending).map_err(sndbuf_error)
     }
     fn sndbuf(&self, end: End) -> usize {
         self.pair.sndbuf(end)
@@ -1176,13 +1166,8 @@ impl ConnPair for SeqpacketPairCharged {
     fn shutdown(&mut self, end: End, how: UnixShutdownHow) {
         self.pair.shutdown(end, how);
     }
-    fn apply_pre_connect(
-        &mut self,
-        client_sndbuf: usize,
-        server_sndbuf: usize,
-        pending: PendingShutdown,
-    ) -> Result<(), u32> {
-        self.pair.apply_pre_connect(client_sndbuf, server_sndbuf, pending).map_err(sndbuf_error)
+    fn apply_pre_connect(&mut self, client_sndbuf: usize, pending: PendingShutdown) -> Result<(), u32> {
+        self.pair.apply_pre_connect(client_sndbuf, pending).map_err(sndbuf_error)
     }
     fn sndbuf(&self, end: End) -> usize {
         self.pair.sndbuf(end)
@@ -2047,10 +2032,10 @@ impl UnixSocket {
                 let Some(target_state) = P::conn_state(&target.transport) else {
                     return Err(errno::EPROTOTYPE);
                 };
-                let (listener, listener_sndbuf) = {
+                let listener = {
                     let st = target_state.lock();
                     match &st.phase {
-                        ConnPhase::Listening(l) => (l.clone(), st.common.sndbuf),
+                        ConnPhase::Listening(l) => l.clone(),
                         _ => return Err(errno::ECONNREFUSED),
                     }
                 };
@@ -2058,7 +2043,10 @@ impl UnixSocket {
                     Some(c) if pending_target_id == target.id => c,
                     _ => {
                         let cur_client_sndbuf = state.lock().common.sndbuf;
-                        let charged = P::try_new(cur_client_sndbuf, listener_sndbuf)?;
+                        // Linux v6.12 `unix_stream_connect` creates `newsk` via
+                        // `unix_create1` with the default `sk_sndbuf` (the
+                        // listener's `SO_SNDBUF` is not inherited).
+                        let charged = P::try_new(cur_client_sndbuf, DEFAULT_SNDBUF)?;
                         Arc::new(UnixConn {
                             pair: SleepMutex::new(charged),
                             polls: [self.poll.clone(), KernelPollHead::new()],
@@ -2070,17 +2058,14 @@ impl UnixSocket {
                 // Lock order: Lock 0 (`listener.inner`) -> one level-10c leaf at
                 // a time (`target_state`, then client `state`). `Arc::get_mut`
                 // updates the unshared pair without extra locks so state (pending
-                // shutdown, SO_SNDBUF, bound name; credentials were set when
-                // `conn` was built) is complete before `conn` is enqueued, so
-                // any acceptor sees it (Linux v6.12 `unix_stream_connect`).
+                // shutdown, client SO_SNDBUF, bound name; credentials were set
+                // when `conn` was built) is complete before `conn` is enqueued,
+                // so any acceptor sees it (Linux v6.12 `unix_stream_connect`).
                 let mut had_pending_shutdown = false;
                 let connect_res = {
                     let mut g = listener.inner.lock();
-                    let (listener_shut_rd, cur_listener_sndbuf) = {
-                        let tst = target_state.lock();
-                        (tst.pending_shutdown.is_read(), tst.common.sndbuf)
-                    };
-                    if listener_shut_rd {
+                    // af_unix.c:1604-1607: a receive-shut listener refuses.
+                    if target_state.lock().pending_shutdown.is_read() {
                         Err((errno::ECONNREFUSED, conn))
                     } else {
                         g.listener.connect_with(conn, |conn| {
@@ -2090,11 +2075,7 @@ impl UnixSocket {
                                 return Err(errno::EINVAL);
                             }
                             let conn_mut = Arc::get_mut(conn).expect("unshared pending connection");
-                            conn_mut.pair.get_mut().apply_pre_connect(
-                                st.common.sndbuf,
-                                cur_listener_sndbuf,
-                                st.pending_shutdown,
-                            )?;
+                            conn_mut.pair.get_mut().apply_pre_connect(st.common.sndbuf, st.pending_shutdown)?;
                             had_pending_shutdown = st.pending_shutdown.is_any();
                             *conn_mut.names[end_index(End::A)].get_mut() = st.common.bind.name();
                             st.phase = ConnPhase::Connected { conn: Arc::clone(conn), end: End::A };
@@ -2267,7 +2248,7 @@ impl UnixSocket {
         }
         let target = {
             let mut st = state.lock();
-            // Linux v6.12 net/unix/af_unix.c:3024-3074 ORs sk_shutdown in any state.
+            // Linux v6.12 net/unix/af_unix.c:3031-3075 ORs sk_shutdown in any state.
             st.pending_shutdown.record(how);
             match &st.phase {
                 ConnPhase::Connected { conn, end } => Target::Connected(conn.clone(), *end),
@@ -2281,7 +2262,7 @@ impl UnixSocket {
                 conn.poll_for(end.peer()).notify(PEER_HUP);
             }
             Target::Listening(l) => {
-                // Read shutdown makes a listener refuse connects (af_unix.c:1603-1607);
+                // Read shutdown makes a listener refuse connects (af_unix.c:1604-1607);
                 // wake connecters sleeping on a full backlog.
                 if matches!(how, UnixShutdownHow::Read | UnixShutdownHow::Both) {
                     l.connect_waiter.0.notify(PollMask::OUT | PollMask::HUP);
@@ -4762,7 +4743,8 @@ mod ktests {
             }
 
             // Late bind by an initially unbound connected client (both before and after accept),
-            // plus accepted SO_SNDBUF matching the pair's actual End::B limit.
+            // plus accepted SO_SNDBUF staying at DEFAULT_SNDBUF (not inheriting the listener's
+            // SO_SNDBUF, per Linux v6.12 `unix_stream_connect` -> `unix_create1`).
             for (kind, s_tag, c1_tag, c2_tag) in [
                 (
                     SockKind::Stream,
@@ -4793,7 +4775,7 @@ mod ktests {
                 let (acc1, peer1) = srv.accept(true).map_err(|_| "accept1")?;
                 kassert_eq!(peer1, Some(c1_addr));
                 kassert_eq!(acc1.peer_name(), Ok(c1_addr));
-                kassert_eq!(acc1.get_opt(SockOpt::SndBuf), Ok(OptVal::Int(8192)));
+                kassert_eq!(acc1.get_opt(SockOpt::SndBuf), Ok(OptVal::Int(DEFAULT_SNDBUF as i32)));
 
                 // Client 2 binds after accept.
                 let cli2 = UnixSocket::new_unbound(kind).map_err(|_| "cli2")?;
@@ -5351,10 +5333,11 @@ mod ktests {
                 });
                 let _guard = srv.poll.subscribe(Arc::new(NotifyWaker(probe.clone())));
 
-                // 1. SHUT_RD before connect (plus bound name, custom SO_SNDBUF, credentials):
-                //    immediate accept on listener notify sees EPIPE on send, bound peer name,
-                //    credentials, and listener SO_SNDBUF; client recv gives EOF while
-                //    client -> server remains open.
+                // 1. SHUT_RD before connect (plus bound name, custom client SO_SNDBUF, credentials):
+                //    immediate accept on listener notify sees EPIPE on non-empty send, Ok(0)
+                //    with no SIGPIPE on zero-length stream send (vs EPIPE for seqpacket),
+                //    bound peer name, credentials, and DEFAULT_SNDBUF (not inheriting
+                //    listener SO_SNDBUF); client recv gives EOF while client -> server stays open.
                 {
                     let cli_name = alloc::format!("ktest-508-rd-{tag}");
                     let cli_addr = SockAddr::Unix(UnixName::abstract_name(cli_name.as_bytes()).unwrap());
@@ -5378,7 +5361,36 @@ mod ktests {
                     kassert_eq!(snap.accept_peer, Some(cli_addr));
                     kassert_eq!(snap.peer_name, Ok(cli_addr));
                     kassert_eq!(snap.peer_cred, Ok(my_cred));
-                    kassert_eq!(snap.sndbuf, Ok(OptVal::Int(12_288)));
+                    kassert_eq!(snap.sndbuf, Ok(OptVal::Int(DEFAULT_SNDBUF as i32)));
+                    // Zero-length send without MSG_NOSIGNAL: stream returns Ok(0) with
+                    // no SIGPIPE (Linux v6.12 `unix_stream_sendmsg` checks peer RCV_SHUTDOWN
+                    // inside the loop), whereas seqpacket returns EPIPE (no SIGPIPE).
+                    {
+                        use crate::net::sock::UserIovec;
+                        use lumen_signal::{Blocked, SigSet, Signal};
+                        let acc_zero = snap.acc.clone();
+                        let zero_thread = process::spawn_test_thread(move |_| {
+                            process::set_current_blocked(Blocked::new(SigSet::of(&[Signal::PIPE])));
+                            let res = acc_zero.send(&mut SendIo {
+                                iov: UserIovec::new(&[]),
+                                named: false,
+                                to: None,
+                                rights: Vec::new(),
+                                creds: None,
+                                flags: 0,
+                                nonblock: true,
+                            });
+                            let sigpipe = process::current_pending().0 & Signal::PIPE.bit() != 0;
+                            (res, sigpipe)
+                        })?;
+                        let (zero_res, zero_sigpipe) = zero_thread.join()?;
+                        if kind == SockKind::Stream {
+                            kassert_eq!(zero_res, Ok(0));
+                        } else {
+                            kassert_eq!(zero_res, Err(errno::EPIPE));
+                        }
+                        kassert!(!zero_sigpipe);
+                    }
                     kassert_eq!(test_recv(&*cli, base + 8192, 16), Ok(0));
                     // Client -> server still works and enforces client's pre-connect SO_SNDBUF (4608).
                     kassert_eq!(test_send(&*cli, base, 4, true), Ok(4));
@@ -5451,9 +5463,10 @@ mod ktests {
                     cli.release();
                 }
 
-                // 4. Blocked `Connecting` on full backlog: SHUT_RD, late bind, client SO_SNDBUF,
-                //    and listener SO_SNDBUF applied while Connecting are all visible to the
-                //    acceptor the instant the connection is enqueued.
+                // 4. Blocked `Connecting` on full backlog: SHUT_RD, late bind, and client
+                //    SO_SNDBUF applied while Connecting are visible to the acceptor the
+                //    instant the connection is enqueued, while listener SO_SNDBUF changes
+                //    do not leak onto the accepted socket.
                 {
                     let blocker = UnixSocket::new_unbound(kind).map_err(|_| "blocker")?;
                     blocker.connect(&srv_addr, true).map_err(|_| "fill backlog")?;
@@ -5489,7 +5502,7 @@ mod ktests {
                     kassert_eq!(snap.accept_peer, Some(late_addr));
                     kassert_eq!(snap.peer_name, Ok(late_addr));
                     kassert_eq!(snap.peer_cred, Ok(my_cred));
-                    kassert_eq!(snap.sndbuf, Ok(OptVal::Int(8_192)));
+                    kassert_eq!(snap.sndbuf, Ok(OptVal::Int(DEFAULT_SNDBUF as i32)));
                     if kind == SockKind::Stream {
                         kassert_eq!(test_send(&*cli, base, 5000, true), Ok(4544));
                         kassert_eq!(test_send(&*cli, base, 1, true), Err(errno::EAGAIN));

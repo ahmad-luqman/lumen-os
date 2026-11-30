@@ -708,7 +708,11 @@ impl<F> StreamPair<F> {
     ) -> StreamSendOutcome<F> {
         let ancillary = ancillary.filter(|a| !a.is_empty());
 
-        if self.is_send_shutdown(sender) {
+        // Linux v6.12 `net/unix/af_unix.c` `unix_stream_sendmsg`: checks the
+        // sender's own `SEND_SHUTDOWN` before `while (sent < len)`, whereas
+        // the peer's `RCV_SHUTDOWN` is checked inside the loop, so a
+        // zero-length send to a pre-connect `SHUT_RD` peer returns `Sent(0)`.
+        if self.end_state(sender).send_shutdown {
             return StreamSendOutcome::BrokenPipe(ancillary);
         }
         if data.is_empty() {
@@ -716,6 +720,9 @@ impl<F> StreamPair<F> {
                 Some(anc) => StreamSendOutcome::EmptyWithAncillary(anc),
                 None => StreamSendOutcome::Sent(0),
             };
+        }
+        if self.end_state(sender.peer()).recv_shutdown {
+            return StreamSendOutcome::BrokenPipe(ancillary);
         }
 
         let effective_cred = ancillary.as_ref().and_then(|a| a.cred).unwrap_or(cred);
@@ -882,34 +889,33 @@ impl<F> StreamPair<F> {
     }
 
     /// Apply pre-connect client state (`client_sndbuf`, `pending_shutdown`) to
-    /// `End::A` and `server_sndbuf` to `End::B` before enqueuing the pair on a
-    /// [`Listener`](crate::Listener).
+    /// `End::A` before enqueuing the pair on a [`Listener`](crate::Listener).
     ///
     /// Matches Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` /
     /// `unix_stream_connect`: a pre-connect shutdown sets only the client end's
     /// own `sk_shutdown` flags (`End::A`) and is never copied onto `newsk`
-    /// (`End::B`). The server's `send` still observes `End::A`'s read shutdown
-    /// as [`StreamSendOutcome::BrokenPipe`] (`-EPIPE`), while the server's
-    /// `recv` and `poll` see neither EOF nor `POLLRDHUP`/`POLLHUP` until the
-    /// client actually closes.
+    /// (`End::B`), which keeps the default send buffer from creation. Non-empty
+    /// server sends still observe `End::A`'s read shutdown as
+    /// [`StreamSendOutcome::BrokenPipe`] (`-EPIPE`), while server `recv` and
+    /// `poll` see neither EOF nor `POLLRDHUP`/`POLLHUP` until the client
+    /// actually closes.
     ///
     /// Never allocates. On error, leaves both ends untouched.
     ///
     /// # Errors
     ///
-    /// Returns [`SetSndbufError::Invalid`] if `client_sndbuf` or
-    /// `server_sndbuf` is smaller than [`MIN_STREAM_SNDBUF`].
+    /// Returns [`SetSndbufError::Invalid`] if `client_sndbuf` is smaller than
+    /// [`MIN_STREAM_SNDBUF`].
     pub fn apply_pre_connect(
         &mut self,
         client_sndbuf: usize,
-        server_sndbuf: usize,
         pending_shutdown: PendingShutdown,
     ) -> Result<(), SetSndbufError> {
-        if client_sndbuf < MIN_STREAM_SNDBUF || server_sndbuf < MIN_STREAM_SNDBUF {
+        // Validate before mutating shutdown flags so an error leaves both ends untouched.
+        if client_sndbuf < MIN_STREAM_SNDBUF {
             return Err(SetSndbufError::Invalid);
         }
         self.set_sndbuf(End::A, client_sndbuf)?;
-        self.set_sndbuf(End::B, server_sndbuf)?;
         // Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` (when `other == NULL`)
         // sets only the client's own `sk_shutdown`, and `unix_stream_connect`
         // does not copy it onto `newsk`.
