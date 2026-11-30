@@ -28,32 +28,41 @@ _RSP = re.compile(r"^rsp: (0x[0-9a-f]{16})", re.MULTILINE)
 _WALK_HEAD = re.compile(r"^page walk of (0x[0-9a-f]+) \(cr3 (0x[0-9a-f]+)\):$", re.MULTILINE)
 _WALK_STEP = re.compile(r"  L(\d)\[(\d{3})\] (0x[0-9a-f]{16})")
 
-# Valid innermost-first interrupt/exception entry prefixes that may sit above
-# the recursing function if an interrupt lands while rsp sits just above the
-# guard page (#492): `idt::dispatch` (if not inlined) -> `lumen_exception_dispatch`
-# -> the assembly entry stub (`lumen_isr_common`/`lumen_isr_stubs`, symbolized
-# as `<unknown>` while untyped in the ELF symbol table).
-_INTERRUPT_ENTRY_PREFIXES: frozenset[tuple[str, ...]] = frozenset(
-    {
-        ("entry_stub",),
-        ("exception_dispatch",),
-        ("exception_dispatch", "entry_stub"),
-        ("dispatch", "entry_stub"),
-        ("dispatch", "exception_dispatch", "entry_stub"),
-    }
-)
+
+def _is_entry_stub(frame: str) -> bool:
+    """Whether `frame` is the interrupt/exception assembly entry stub
+    (`lumen_isr_common`/`lumen_isr_stubs`, symbolized as `<unknown>` while
+    those labels are untyped in the ELF symbol table)."""
+    return frame == "<unknown>" or frame.startswith(("lumen_isr_common+", "lumen_isr_stubs+"))
 
 
-def _classify_interrupt_entry_frame(frame: str) -> str | None:
-    """Classify an interrupt/exception entry frame above a stack overflow, or
-    return None for any unrelated function."""
-    if frame.startswith("lumen_kernel::arch::x86_64::idt::dispatch+"):
-        return "dispatch"
-    if frame.startswith("lumen_exception_dispatch+"):
-        return "exception_dispatch"
-    if frame == "<unknown>" or frame.startswith(("lumen_isr_common+", "lumen_isr_stubs+")):
-        return "entry_stub"
-    return None
+def _is_valid_interrupt_prefix(prefix: list[str]) -> bool:
+    """Check whether the frames above the first recursion frame (`frames[:first]`)
+    form an allowed interrupt/exception entry stack (#492).
+
+    Accepted shapes (innermost first):
+    - 1-frame prefix: fault landed before `lumen_exception_dispatch` finished
+      its frame-pointer prologue (`mov rsp, rbp`), so `%rbp` is still the
+      recursing function's frame pointer:
+      - `[entry_stub]` (fault in `lumen_isr_stubs` / `lumen_isr_common`), or
+      - `[lumen_exception_dispatch+...]` (fault in dispatcher prologue).
+    - 2+-frame prefix: fault landed after `lumen_exception_dispatch` set up its
+      frame pointer (inside the dispatcher, `idt::dispatch`, or a timer/device
+      handler and its callees using `recurse_big`'s up to 16 KiB of slack):
+      - `prefix[-1]` (directly above the recursion frame) is `entry_stub`,
+      - `prefix[-2]` (directly above the stub) is `lumen_exception_dispatch+...`,
+      - any symbolized frames may sit above `prefix[-2]` (`prefix[:-2]`), with
+        `<unknown>` forbidden anywhere outside the stub position `prefix[-1]`.
+    """
+    if len(prefix) == 1:
+        return _is_entry_stub(prefix[0]) or prefix[0].startswith("lumen_exception_dispatch+")
+    if len(prefix) < 2:
+        return False
+    return (
+        _is_entry_stub(prefix[-1])
+        and prefix[-2].startswith("lumen_exception_dispatch+")
+        and all(frame != "<unknown>" for frame in prefix[:-1])
+    )
 
 
 def backtrace(report: str) -> list[str]:
@@ -67,11 +76,10 @@ def assert_main_stack_overflow(report: str, recursing: str) -> list[str]:
     matching `recursing` onward.
 
     An interrupt (for example the timer tick) may fire while `recursing`'s
-    deepest frame sits just above the guard page and push the stack over the
-    edge (#492). In that case `rip` and frame `#0` are in the interrupt entry
-    path rather than `recursing`; every frame between `#0` and the first
-    `recursing` frame must then be a valid interrupt/exception entry frame in
-    call order (dispatch, then the entry stub, possibly `<unknown>`).
+    deepest frame sits above the guard page and push the stack over the edge
+    (#492). In that case `rip` and frame `#0` are in the interrupt path rather
+    than `recursing`, and the frames above the first `recursing` frame must
+    satisfy `_is_valid_interrupt_prefix`.
     """
     assert "exception: #DF double fault (vector 8, error code 0x0)" in report, report
     overflow = OVERFLOW.search(report)
@@ -89,8 +97,7 @@ def assert_main_stack_overflow(report: str, recursing: str) -> list[str]:
     assert first is not None, f"no recursion frame matching {recursing!r} in {frames}\n{report}"
     if first > 0:
         prefix = frames[:first]
-        kinds = tuple(_classify_interrupt_entry_frame(frame) for frame in prefix)
-        assert None not in kinds and kinds in _INTERRUPT_ENTRY_PREFIXES, (
+        assert _is_valid_interrupt_prefix(prefix), (
             f"unexpected frames above {recursing!r}: {prefix}\n{report}"
         )
     # The reporter ran to the end on its 64 KiB IST stack: both delimiters, no

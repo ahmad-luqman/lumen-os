@@ -76,9 +76,9 @@ def test_plain_stack_overflow_shape_passes():
 
 
 def test_interrupt_on_top_shape_from_issue_492_passes():
-    # Exact shape from #492: a timer interrupt landed while recurse_big sat
-    # just above the guard page, so rip/#0 is lumen_exception_dispatch, #1 is
-    # the untyped assembly entry stub (<unknown>), and #2 is recurse_big.
+    # Shape from #492: a timer interrupt landed while recurse_big sat just
+    # above the guard page, so rip/#0 is lumen_exception_dispatch, #1 is the
+    # untyped assembly entry stub (<unknown>), and #2 is recurse_big.
     frames = [
         "lumen_exception_dispatch+0x18",
         "<unknown>",
@@ -95,13 +95,23 @@ def test_interrupt_on_top_shape_from_issue_492_passes():
 @pytest.mark.parametrize(
     "prefix",
     [
+        # 1-frame pre-prologue shapes (before lumen_exception_dispatch sets up rbp).
         ["<unknown>"],
         ["lumen_isr_common+0x2a"],
         ["lumen_isr_stubs+0x208"],
         ["lumen_exception_dispatch+0x4"],
+        # Named entry stub + dispatcher.
         ["lumen_exception_dispatch+0x18", "lumen_isr_common+0x34"],
-        ["lumen_kernel::arch::x86_64::idt::dispatch+0x10", "<unknown>"],
+        # Non-inlined idt::dispatch above lumen_exception_dispatch + stub.
         [
+            "lumen_kernel::arch::x86_64::idt::dispatch+0x10",
+            "lumen_exception_dispatch+0x18",
+            "<unknown>",
+        ],
+        # Timer/interrupt handler frames above dispatch (recurse_big has up to 16 KiB slack).
+        ["lumen_kernel::sched::tick+0x20", "lumen_exception_dispatch+0x18", "<unknown>"],
+        [
+            "lumen_kernel::term::on_tick+0x14",
             "lumen_kernel::arch::x86_64::idt::dispatch+0x10",
             "lumen_exception_dispatch+0x18",
             "<unknown>",
@@ -134,12 +144,25 @@ def test_report_with_no_recursion_frame_fails():
 @pytest.mark.parametrize(
     "prefix",
     [
+        # Unrelated function alone on top.
         ["lumen_kernel::shell::commands::echo+0x12"],
-        ["lumen_kernel::sched::tick+0x20", "lumen_exception_dispatch+0x18", "<unknown>"],
+        # Prefix without the entry stub directly above the recursion frame.
+        ["lumen_kernel::sched::tick+0x20", "lumen_exception_dispatch+0x18"],
         ["lumen_exception_dispatch+0x18", "lumen_kernel::shell::commands::echo+0x12"],
+        ["lumen_exception_dispatch+0x18", "lumen_exception_dispatch+0x20"],
+        # Missing lumen_exception_dispatch directly above the stub.
+        ["lumen_kernel::sched::tick+0x20", "<unknown>"],
+        ["lumen_kernel::arch::x86_64::idt::dispatch+0x10", "<unknown>"],
+        # <unknown> anywhere outside the stub position.
         ["<unknown>", "lumen_exception_dispatch+0x18"],
         ["<unknown>", "<unknown>"],
-        ["lumen_exception_dispatch+0x18", "lumen_exception_dispatch+0x20"],
+        ["<unknown>", "lumen_exception_dispatch+0x18", "<unknown>"],
+        [
+            "lumen_kernel::sched::tick+0x20",
+            "<unknown>",
+            "lumen_exception_dispatch+0x18",
+            "<unknown>",
+        ],
     ],
 )
 def test_unrelated_or_malformed_frames_on_top_fail(prefix):
@@ -157,6 +180,20 @@ def test_overflow_invariants_reject_bad_bounds_and_incomplete_reports():
         "lumen_kernel::shell::crash::recurse_big+0x42",
         "_start+0x10",
     ]
+    # Non-#DF exception.
+    with pytest.raises(AssertionError):
+        assert_main_stack_overflow(
+            make_overflow_report(
+                plain, exception="exception: #PF page fault (vector 14, error code 0x2)"
+            ),
+            "shell::crash::recurse_big",
+        )
+    # Wrong stack size (not 128 KiB).
+    with pytest.raises(AssertionError):
+        assert_main_stack_overflow(
+            make_overflow_report(plain, top=MAIN_BOTTOM + 64 * 1024),
+            "shell::crash::recurse_big",
+        )
     # cr2 outside guard page.
     with pytest.raises(AssertionError):
         assert_main_stack_overflow(
@@ -186,10 +223,14 @@ def test_overflow_invariants_reject_bad_bounds_and_incomplete_reports():
             make_overflow_report(plain, rip="lumen_kernel::shell::run+0x10"),
             "shell::crash::recurse_big",
         )
-    # Incomplete report: nested crash, missing END, or missing heap line.
+    # Incomplete report: nested crash, missing BEGIN/END, or missing heap line.
     with pytest.raises(AssertionError):
         assert_main_stack_overflow(
             make_overflow_report(plain, extra="!!! nested crash"), "shell::crash::recurse_big"
+        )
+    with pytest.raises(AssertionError):
+        assert_main_stack_overflow(
+            make_overflow_report(plain, include_begin=False), "shell::crash::recurse_big"
         )
     with pytest.raises(AssertionError):
         assert_main_stack_overflow(

@@ -14,7 +14,6 @@ import re
 from lumen_harness.crash import (
     BEGIN,
     END,
-    OVERFLOW,
     assert_main_stack_overflow,
     backtrace,
     page_walk,
@@ -250,10 +249,6 @@ def test_corrupt_free_list_is_a_crash_not_a_hang(boot):
     assert f"(free list broken: block at {corrupt[1]} is out of order or overlaps)" in report, (
         report
     )
-
-
-# Re-exported from `lumen_harness.crash` for callers such as `test_smp`.
-__all__ = ["OVERFLOW", "assert_main_stack_overflow"]
 
 
 def test_stack_overflow_hits_guard(crash_report):

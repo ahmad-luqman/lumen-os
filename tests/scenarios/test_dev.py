@@ -19,11 +19,9 @@ import shlex
 import pytest
 from lumen_harness.calibration import assert_quiet_boot
 from lumen_harness.qemu import Devices, Machine
-from lumen_harness.rng import EgdServer, boot_with_egd_rng, boot_with_virtio_rng
+from lumen_harness.rng import boot_for_devices, boot_with_egd_rng
 from lumen_harness.screen import PROMPT
 from lumen_harness.shell import run
-
-__all__ = ["EgdServer"]
 
 SHELLS = r"INFO  shell: shells on serial and the screen; type 'help'\n"
 HEX = re.compile(r"[0-9a-f]+")
@@ -34,15 +32,7 @@ NO_SOURCE = (
 
 
 def shell(boot, **kwargs) -> Machine:
-    m = boot("qemutest", **kwargs)
-    m.expect(SHELLS, 60)
-    m.expect(PROMPT, 60)
-    return m
-
-
-def shell_with_rng(boot, **kwargs) -> Machine:
-    """Boot a machine expecting its virtio-rng probe to answer in time (#496)."""
-    m = boot_with_virtio_rng(boot, "qemutest", **kwargs)
+    m = boot_for_devices(boot, "qemutest", **kwargs)
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     return m
@@ -71,7 +61,7 @@ def check_sources(m: Machine, sources: str) -> None:
 
 
 def test_random_with_only_virtio_rng(boot):
-    check_sources(shell_with_rng(boot, devices=Devices(rng=True)), "virtio-rng")
+    check_sources(shell(boot, devices=Devices(rng=True)), "virtio-rng")
 
 
 def mixed(m: Machine) -> int:
@@ -95,7 +85,7 @@ def test_random_with_only_rdrand(boot):
 
 
 def test_random_with_both_sources(boot):
-    check_sources(shell_with_rng(boot, devices=Devices(rng=True), cpu="max"), "RDRAND, virtio-rng")
+    check_sources(shell(boot, devices=Devices(rng=True), cpu="max"), "RDRAND, virtio-rng")
 
 
 def test_random_refuses_without_a_source(boot):
@@ -122,9 +112,8 @@ def test_random_usage(boot):
     ids=["rdrand", "virtio-rng"],
 )
 def test_random_differs_between_boots(boot, source):
-    boot_shell = shell_with_rng if "devices" in source else shell
-    first = random_bytes(boot_shell(boot, **source), 32)
-    second = random_bytes(boot_shell(boot, **source), 32)
+    first = random_bytes(shell(boot, **source), 32)
+    second = random_bytes(shell(boot, **source), 32)
     assert first != second
 
 
@@ -138,7 +127,7 @@ def lspci_driver(m: Machine, name: str) -> list[str]:
 
 
 def test_lspci_shows_rng_bound(boot):
-    m = shell_with_rng(boot, devices=Devices(rng=True))
+    m = shell(boot, devices=Devices(rng=True))
     assert lspci_driver(m, "virtio rng") == ["virtio-rng: bound"]
     # Boot offered it to its row, and nothing else was attached.
     assert re.search(r"INFO  drivers: probing virtio-rng on \S+\n", m.output)
@@ -150,7 +139,7 @@ def test_lspci_shows_rng_bound(boot):
 
 
 def test_a_second_virtio_rng_is_declined(boot):
-    m = shell_with_rng(boot, devices=Devices(rng=True), extra=["-device", "virtio-rng-pci"])
+    m = shell(boot, devices=Devices(rng=True), extra=["-device", "virtio-rng-pci"])
     assert sorted(lspci_driver(m, "virtio rng")) == [
         "no driver (virtio-rng declined it)",
         "virtio-rng: bound",
@@ -181,7 +170,7 @@ def test_a_virtio_rng_that_stops_answering_is_dropped(boot, cpu, left):
     # device stops on cue, not by a quota the firmware can drain (#410). The
     # probe's own 1 s deadline remains, as in every virtio-rng scenario; if a
     # loaded host stalls the probe despite a healthy EGD backend,
-    # `boot_with_egd_rng` reboots up to a small fixed number of attempts (#496).
+    # `boot_with_egd_rng` boots up to a small fixed number of attempts (#496).
     with boot_with_egd_rng(boot, "qemutest", cpu=cpu) as (m, egd):
         m.expect(SHELLS, 60)
         m.expect(PROMPT, 60)
@@ -264,8 +253,9 @@ def test_a_virtio_rng_that_turns_to_zeros_is_dropped(boot, tmp_path):
     # gets 32 zero bytes: not mixed in, and 8 in a row drop the device.
     backing = tmp_path / "rng.bin"
     backing.write_bytes(os.urandom(512) + bytes(64 * 1024))
-    m = shell_with_rng(
+    m = shell(
         boot,
+        expect_rng=True,
         extra=[
             "-object",
             f"rng-random,filename={backing},id=turns",

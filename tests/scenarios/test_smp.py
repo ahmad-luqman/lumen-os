@@ -13,13 +13,13 @@ from typing import NamedTuple
 
 import pytest
 from lumen_harness import crash
+from lumen_harness.crash import OVERFLOW, assert_main_stack_overflow
 from lumen_harness.qemu import EXIT_CRASH, EXIT_SUCCESS, Devices
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs
 from lumen_harness.screen import PROMPT
 from lumen_harness.shell import run
 from test_crash import SCREEN_DONE
-from test_mm import OVERFLOW, assert_main_stack_overflow
 from test_shell import HELD, PARKED_CMDLINE, expect_screen_shells_parked
 
 BOOT_TIMEOUT = 60

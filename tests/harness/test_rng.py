@@ -6,11 +6,15 @@ import threading
 from pathlib import Path
 
 import pytest
+from lumen_harness import artifact_dir
+from lumen_harness.qemu import Devices
 from lumen_harness.rng import (
+    RNG_INIT_LINE,
     EgdRequest,
     EgdServer,
     EgdSnapshot,
     ProbeOutcome,
+    boot_for_devices,
     boot_with_egd_rng,
     boot_with_virtio_rng,
     check_virtio_rng_probe,
@@ -24,7 +28,7 @@ HEALTHY_BOOT_LOG = (
     "[    0.205100] INFO  rng: sources: virtio-rng\n"
 )
 
-# Exact lines from CI run 45725792872 (attempt 1) when the host stalled the probe.
+# Modelled on CI run 45725792872 (attempt 1) when the host stalled the probe.
 TIMEOUT_BOOT_LOG = (
     "[    0.200000] INFO  drivers: probing virtio-rng on 0000:00:03.0\n"
     "[    1.201000] WARN  rng: virtio-rng on 0000:00:03.0: its first request: "
@@ -33,23 +37,24 @@ TIMEOUT_BOOT_LOG = (
     "the device didn't answer in 1000 ms (status 0x0f) (1 DMA runs left outstanding)\n"
     "[    1.201600] INFO  drivers: 0 bound, 1 failed, 0 declined, 0 not probed (5 driver rows)\n"
     "[    1.201700] INFO  rng: no randomness source has answered "
-    "(no RDRAND, and the virtio-rng device failed (lspci says why)): `random` refuses until one does\n"
+    "(no RDRAND, and the virtio-rng device failed (lspci says why)): "
+    "`random` refuses until one does\n"
 )
 
 
 def _healthy_egd(requests: tuple[EgdRequest, ...] | None = None) -> EgdSnapshot:
     reqs = (EgdRequest(count=64, arrived=1.0, answered=1.001),) if requests is None else requests
-    return EgdSnapshot(connected=True, silenced=False, ignored=0, error=None, requests=reqs)
+    return EgdSnapshot(connected=True, error=None, requests=reqs)
 
 
 def test_probe_timeout_patterns_match_kernel_format_strings():
     # Pin our regexes against the kernel's actual format strings so a log edit
-    # cannot silently disable the host-stall check.
-    assert "virtio-rng on {addr}: its first request:" in (ROOT / "kernel/src/rng.rs").read_text()
-    assert (
-        "the device didn't answer within the request's {} ms (status {status:#04x})"
-        in (ROOT / "kernel/src/rng.rs").read_text()
-    )
+    # cannot silently disable the precondition or host-stall check.
+    rng_src = (ROOT / "kernel/src/rng.rs").read_text()
+    assert 'info!(target: "rng", "sources: {s}");' in rng_src
+    assert "`random` refuses until one does" in rng_src
+    assert "virtio-rng on {addr}: its first request:" in rng_src
+    assert "the device didn't answer within the request's {} ms (status {status:#04x})" in rng_src
     assert "{}: {} probe failed: {e}{vector}{left}" in (ROOT / "kernel/src/drivers.rs").read_text()
     assert (
         "the device didn't answer in {} ms (status {status:#04x})"
@@ -57,12 +62,46 @@ def test_probe_timeout_patterns_match_kernel_format_strings():
     )
 
 
-def test_decision_healthy_boot():
-    check_file = check_virtio_rng_probe(HEALTHY_BOOT_LOG)
-    assert check_file.outcome is ProbeOutcome.HEALTHY
+def test_rng_init_line_ignores_already_bound_message():
+    # `rng::probe` logs "already bound; one is enough" for a second device
+    # before `rng::init()` runs; RNG_INIT_LINE must wait for `rng::init()`.
+    already_bound = (
+        "[    0.204000] INFO  rng: 0000:00:04.0: a virtio-rng device is already bound; "
+        "one is enough\n"
+    )
+    assert RNG_INIT_LINE.search(already_bound) is None
+    assert RNG_INIT_LINE.search("[    0.205100] INFO  rng: sources: virtio-rng\n") is not None
+    assert (
+        RNG_INIT_LINE.search("[    0.205100] INFO  rng: sources: RDRAND, virtio-rng\n") is not None
+    )
+    assert (
+        RNG_INIT_LINE.search(
+            "[    0.205100] INFO  rng: no randomness source has answered "
+            "(no RDRAND, and no virtio-rng device bound): `random` refuses until one does\n"
+        )
+        is not None
+    )
 
-    check_egd = check_virtio_rng_probe(HEALTHY_BOOT_LOG, backend=_healthy_egd())
-    assert check_egd.outcome is ProbeOutcome.HEALTHY
+
+def test_decision_healthy_boot_requires_positive_virtio_evidence():
+    assert check_virtio_rng_probe(HEALTHY_BOOT_LOG).outcome is ProbeOutcome.HEALTHY
+    assert (
+        check_virtio_rng_probe(HEALTHY_BOOT_LOG, backend=_healthy_egd()).outcome
+        is ProbeOutcome.HEALTHY
+    )
+    both_sources = "[    0.205100] INFO  rng: sources: RDRAND, virtio-rng\n"
+    assert check_virtio_rng_probe(both_sources).outcome is ProbeOutcome.HEALTHY
+
+    # No probe failure, yet virtio-rng is absent from `INFO  rng: sources:` -> FAILED.
+    rdrand_only = "[    0.205100] INFO  rng: sources: RDRAND\n"
+    no_source = (
+        "[    0.205100] INFO  rng: no randomness source has answered "
+        "(no RDRAND, and no virtio-rng device bound): `random` refuses until one does\n"
+    )
+    for log in (rdrand_only, no_source):
+        check = check_virtio_rng_probe(log)
+        assert check.outcome is ProbeOutcome.FAILED
+        assert "not listed" in check.reason
 
 
 def test_decision_host_stall_with_healthy_egd_backend():
@@ -80,17 +119,18 @@ def test_decision_host_stall_with_healthy_egd_backend():
     assert "2 requests answered" in check.reason
     assert "15.0 ms" in check.reason
 
-    # Even if QEMU's main loop stalled before forwarding any request to EGD,
-    # a connected, unsilenced, error-free server is still a host stall.
+    # Connected with zero requests means the guest's request never reached the
+    # backend: a failure, never a host stall.
     no_reqs = check_virtio_rng_probe(TIMEOUT_BOOT_LOG, backend=_healthy_egd(()))
-    assert no_reqs.outcome is ProbeOutcome.HOST_STALL
+    assert no_reqs.outcome is ProbeOutcome.FAILED
+    assert "0 requests" in no_reqs.reason
 
 
 def test_decision_host_stall_with_file_or_builtin_backend():
     check = check_virtio_rng_probe(TIMEOUT_BOOT_LOG)
     assert check.outcome is ProbeOutcome.HOST_STALL
     assert check.addr == "0000:00:03.0"
-    assert "file/builtin backend" in check.reason
+    assert "treated as host stall" in check.reason
 
     # Without the "(1 DMA runs left outstanding)" suffix (e.g. deadline passed
     # before posting) and with a slightly longer waited_ms (1012 ms).
@@ -106,56 +146,40 @@ def test_decision_host_stall_with_file_or_builtin_backend():
 
 
 @pytest.mark.parametrize(
-    "backend",
+    "requests",
     [
-        EgdSnapshot(connected=True, silenced=True, ignored=0, error=None, requests=()),
-        EgdSnapshot(
-            connected=True,
-            silenced=True,
-            ignored=1,
-            error=None,
-            requests=(EgdRequest(count=32, arrived=1.0, answered=None),),
-        ),
-        EgdSnapshot(
-            connected=True,
-            silenced=False,
-            ignored=1,
-            error=None,
-            requests=(EgdRequest(count=32, arrived=1.0, answered=1.001),),
-        ),
-        EgdSnapshot(
-            connected=True,
-            silenced=False,
-            ignored=0,
-            error=None,
-            requests=(EgdRequest(count=32, arrived=1.0, answered=None),),
+        (EgdRequest(count=32, arrived=1.0, answered=None),),
+        (
+            EgdRequest(count=64, arrived=1.0, answered=1.001),
+            EgdRequest(count=32, arrived=2.0, answered=None),
         ),
     ],
-    ids=["silenced-flag", "silenced-and-ignored", "ignored-count", "unanswered-request"],
+    ids=["first-unanswered", "later-unanswered"],
 )
-def test_decision_device_really_silent_is_not_host_stall(backend):
+def test_decision_device_really_silent_is_failed(requests):
+    backend = EgdSnapshot(connected=True, error=None, requests=requests)
     check = check_virtio_rng_probe(TIMEOUT_BOOT_LOG, backend=backend)
-    assert check.outcome is ProbeOutcome.DEVICE_SILENT
+    assert check.outcome is ProbeOutcome.FAILED
+    assert "silent" in check.reason
 
 
-def test_decision_backend_errors_are_not_host_stall():
+def test_decision_backend_errors_are_failed():
     # Error in EGD server fails even when the kernel log itself looks healthy.
-    errored = EgdSnapshot(
-        connected=True, silenced=False, ignored=0, error="BrokenPipeError()", requests=()
-    )
-    assert check_virtio_rng_probe(HEALTHY_BOOT_LOG, backend=errored).outcome is (
-        ProbeOutcome.BACKEND_ERROR
-    )
-    assert check_virtio_rng_probe(TIMEOUT_BOOT_LOG, backend=errored).outcome is (
-        ProbeOutcome.BACKEND_ERROR
-    )
+    errored = EgdSnapshot(connected=True, error="BrokenPipeError()", requests=())
+    check_healthy = check_virtio_rng_probe(HEALTHY_BOOT_LOG, backend=errored)
+    assert check_healthy.outcome is ProbeOutcome.FAILED
+    assert "EGD backend error" in check_healthy.reason
+
+    check_timeout = check_virtio_rng_probe(TIMEOUT_BOOT_LOG, backend=errored)
+    assert check_timeout.outcome is ProbeOutcome.FAILED
+    assert "EGD backend error" in check_timeout.reason
 
     # Timeout when QEMU never even connected to the EGD socket is a backend
     # wiring error, never a host stall.
-    unconnected = EgdSnapshot(connected=False, silenced=False, ignored=0, error=None, requests=())
-    assert check_virtio_rng_probe(TIMEOUT_BOOT_LOG, backend=unconnected).outcome is (
-        ProbeOutcome.BACKEND_ERROR
-    )
+    unconnected = EgdSnapshot(connected=False, error=None, requests=())
+    check_unconn = check_virtio_rng_probe(TIMEOUT_BOOT_LOG, backend=unconnected)
+    assert check_unconn.outcome is ProbeOutcome.FAILED
+    assert "never connected" in check_unconn.reason
 
 
 @pytest.mark.parametrize(
@@ -180,10 +204,24 @@ def test_decision_backend_errors_are_not_host_stall():
             "(after MSI-X: the device refused its vector for queue 0 (NO_VECTOR read back)) "
             "(1 DMA runs left outstanding)\n"
         ),
-        # Unhealthy virtio status (FAILED bit set).
+        # Unhealthy virtio status on both lines.
         (
             "[    1.201000] WARN  rng: virtio-rng on 0000:00:03.0: its first request: "
             "the device didn't answer within the request's 1000 ms (status 0x8f)\n"
+            "[    1.201500] WARN  drivers: 0000:00:03.0: virtio-rng probe failed: "
+            "the device didn't answer in 1000 ms (status 0x8f)\n"
+        ),
+        # Unhealthy virtio status on the rng line only.
+        (
+            "[    1.201000] WARN  rng: virtio-rng on 0000:00:03.0: its first request: "
+            "the device didn't answer within the request's 1000 ms (status 0x8f)\n"
+            "[    1.201500] WARN  drivers: 0000:00:03.0: virtio-rng probe failed: "
+            "the device didn't answer in 1000 ms (status 0x0f)\n"
+        ),
+        # Unhealthy virtio status on the drivers line only.
+        (
+            "[    1.201000] WARN  rng: virtio-rng on 0000:00:03.0: its first request: "
+            "the device didn't answer within the request's 1000 ms (status 0x0f)\n"
             "[    1.201500] WARN  drivers: 0000:00:03.0: virtio-rng probe failed: "
             "the device didn't answer in 1000 ms (status 0x8f)\n"
         ),
@@ -204,145 +242,16 @@ def test_decision_backend_errors_are_not_host_stall():
         "zeros",
         "no-msix",
         "after-msix-refusal",
-        "unhealthy-status",
+        "unhealthy-status-both",
+        "unhealthy-status-rng-only",
+        "unhealthy-status-drivers-only",
         "mismatched-addr",
         "missing-driver-line",
     ],
 )
 def test_decision_non_host_stall_probe_failures(log):
-    assert check_virtio_rng_probe(log).outcome is ProbeOutcome.PROBE_FAILED
-    assert check_virtio_rng_probe(log, backend=_healthy_egd()).outcome is ProbeOutcome.PROBE_FAILED
-
-
-class _FakeMachine:
-    def __init__(self, output: str) -> None:
-        self.output = output
-        self.closed = False
-        self.expected: list[str] = []
-
-    def expect(self, pattern, timeout: float = 30):
-        rx = re.compile(pattern) if isinstance(pattern, str) else pattern
-        self.expected.append(rx.pattern)
-        m = rx.search(self.output)
-        assert m, f"pattern {rx.pattern!r} not in fake output"
-        return m
-
-    def close(self) -> None:
-        self.closed = True
-
-
-class _FakeEgd:
-    def __init__(self, snap: EgdSnapshot) -> None:
-        self._snap = snap
-        self.entered = False
-        self.exited = False
-        self.qemu_args = ["-device", "virtio-rng-pci,rng=fake"]
-
-    def snapshot(self) -> EgdSnapshot:
-        return self._snap
-
-    def __enter__(self):
-        self.entered = True
-        return self
-
-    def __exit__(self, *exc):
-        self.exited = True
-
-
-def test_boot_with_virtio_rng_reboots_on_host_stall_then_succeeds():
-    machines = [_FakeMachine(TIMEOUT_BOOT_LOG), _FakeMachine(HEALTHY_BOOT_LOG)]
-    calls = 0
-
-    def fake_boot(variant, **kwargs):
-        nonlocal calls
-        m = machines[calls]
-        calls += 1
-        return m
-
-    with pytest.warns(UserWarning, match="rebooting after host-stalled virtio-rng probe"):
-        m = boot_with_virtio_rng(fake_boot, "qemutest", attempts=3)
-
-    assert calls == 2
-    assert m is machines[1]
-    assert machines[0].closed is True
-    assert machines[1].closed is False
-
-
-def test_boot_with_virtio_rng_fails_when_all_attempts_stall():
-    machines = [_FakeMachine(TIMEOUT_BOOT_LOG) for _ in range(3)]
-    calls = 0
-
-    def fake_boot(variant, **kwargs):
-        nonlocal calls
-        m = machines[calls]
-        calls += 1
-        return m
-
-    with (
-        pytest.warns(UserWarning, match="rebooting after host-stalled virtio-rng probe"),
-        pytest.raises(AssertionError, match="missed its deadline on all 3 boot attempts"),
-    ):
-        boot_with_virtio_rng(fake_boot, "qemutest", attempts=3)
-
-    assert calls == 3
-    assert all(m.closed for m in machines)
-
-
-def test_boot_with_egd_rng_reboots_only_for_healthy_stall_not_silent_device():
-    # Healthy EGD stall on attempt 1 -> reboot and succeed on attempt 2.
-    machines = [_FakeMachine(TIMEOUT_BOOT_LOG), _FakeMachine(HEALTHY_BOOT_LOG)]
-    egds = [_FakeEgd(_healthy_egd()), _FakeEgd(_healthy_egd())]
-    boot_calls = 0
-    egd_calls = 0
-
-    def fake_boot(variant, **kwargs):
-        nonlocal boot_calls
-        m = machines[boot_calls]
-        boot_calls += 1
-        return m
-
-    def fake_egd():
-        nonlocal egd_calls
-        e = egds[egd_calls]
-        egd_calls += 1
-        return e
-
-    ctx = boot_with_egd_rng(fake_boot, "qemutest", attempts=3, egd_factory=fake_egd)
-    with pytest.warns(UserWarning, match="EGD backend was healthy"):
-        m, e = ctx.__enter__()
-    try:
-        assert m is machines[1] and e is egds[1]
-        assert machines[0].closed and egds[0].exited
-        assert not machines[1].closed and not egds[1].exited
-    finally:
-        ctx.__exit__(None, None, None)
-    assert machines[1].closed and egds[1].exited
-
-    # Silent EGD backend during probe -> fail immediately on attempt 1, no retry.
-    silent_machines = [_FakeMachine(TIMEOUT_BOOT_LOG), _FakeMachine(HEALTHY_BOOT_LOG)]
-    silent_snap = EgdSnapshot(
-        connected=True,
-        silenced=True,
-        ignored=1,
-        error=None,
-        requests=(EgdRequest(count=32, arrived=1.0, answered=None),),
-    )
-    silent_egd = _FakeEgd(silent_snap)
-    silent_calls = 0
-
-    def fake_silent_boot(variant, **kwargs):
-        nonlocal silent_calls
-        m = silent_machines[silent_calls]
-        silent_calls += 1
-        return m
-
-    with (
-        pytest.raises(AssertionError, match="device-silent"),
-        boot_with_egd_rng(fake_silent_boot, "qemutest", attempts=3, egd_factory=lambda: silent_egd),
-    ):
-        pass
-    assert silent_calls == 1
-    assert silent_machines[0].closed and silent_egd.exited
+    assert check_virtio_rng_probe(log).outcome is ProbeOutcome.FAILED
+    assert check_virtio_rng_probe(log, backend=_healthy_egd()).outcome is ProbeOutcome.FAILED
 
 
 def test_decision_multi_device_probe_outcomes():
@@ -358,21 +267,151 @@ def test_decision_multi_device_probe_outcomes():
     )
     assert check_virtio_rng_probe(first_timed_out).outcome is ProbeOutcome.HOST_STALL
 
-    # One real failure alongside a timeout is PROBE_FAILED, never retried.
+    # One real failure alongside a timeout is FAILED, never retried.
     mixed = (
         "[    0.200000] WARN  drivers: 0000:00:03.0: virtio-rng probe failed: "
         "unusable device: its first answer is 32 bytes of 0x00\n"
         + TIMEOUT_BOOT_LOG.replace("0000:00:03.0", "0000:00:04.0")
     )
-    assert check_virtio_rng_probe(mixed).outcome is ProbeOutcome.PROBE_FAILED
+    assert check_virtio_rng_probe(mixed).outcome is ProbeOutcome.FAILED
 
 
-def test_boot_with_virtio_rng_does_not_retry_non_timeout_probe_failure():
+class _FakeNode:
+    def __init__(self, nodeid: str = "tests/scenarios/test_dev.py::test_fake") -> None:
+        self.nodeid = nodeid
+        self.user_properties: list[tuple[str, object]] = []
+
+
+class _FakeMachine:
+    def __init__(
+        self,
+        output: str,
+        *,
+        artifacts: Path | None = None,
+        expect_error: BaseException | None = None,
+    ) -> None:
+        self.output = output
+        self.artifacts = artifacts
+        self._expect_error = expect_error
+        self.closed = False
+        self.expected: list[str] = []
+
+    def expect(self, pattern, timeout: float = 30):
+        if self._expect_error is not None:
+            raise self._expect_error
+        rx = re.compile(pattern) if isinstance(pattern, str) else pattern
+        self.expected.append(rx.pattern)
+        m = rx.search(self.output)
+        assert m, f"pattern {rx.pattern!r} not in fake output"
+        return m
+
+    def close(self) -> None:
+        self.closed = True
+
+
+class _FakeEgd:
+    def __init__(self, snap: EgdSnapshot, args: list[str] | None = None) -> None:
+        self._snap = snap
+        self.entered = False
+        self.exited = False
+        self.qemu_args = args or ["-device", "virtio-rng-pci,rng=fake"]
+
+    def snapshot(self) -> EgdSnapshot:
+        return self._snap
+
+    def __enter__(self):
+        self.entered = True
+        return self
+
+    def __exit__(self, *exc):
+        self.exited = True
+
+
+def test_boot_with_virtio_rng_retries_durably_and_restores_blk_image(tmp_path, capsys):
+    disk = tmp_path / "disk.ext4"
+    disk.write_bytes(b"PRISTINE-EXT4-BYTES")
+    art1 = tmp_path / "art1"
+    art1.mkdir()
+    (art1 / "serial.log").write_text(TIMEOUT_BOOT_LOG)
+    (art1 / "qemu.log").write_text("qemu trace attempt 1\n")
+    art2 = tmp_path / "art2"
+    art2.mkdir()
+    retry_root = tmp_path / "rng-retries"
+    node = _FakeNode("tests/scenarios/test_fs.py::test_disk_retry")
+
+    machines = [
+        _FakeMachine(TIMEOUT_BOOT_LOG, artifacts=art1),
+        _FakeMachine(HEALTHY_BOOT_LOG, artifacts=art2),
+    ]
+    seen_disk_bytes: list[bytes] = []
+
+    def fake_boot(variant, **kwargs):
+        idx = len(seen_disk_bytes)
+        seen_disk_bytes.append(disk.read_bytes())
+        if idx == 0:
+            # Simulate a stalled attempt dirtying the ext4 image before close.
+            disk.write_bytes(b"HALF-MOUNTED-DIRTY!")
+        return machines[idx]
+
+    m = boot_with_virtio_rng(
+        fake_boot,
+        "qemutest",
+        attempts=3,
+        devices=Devices(blk_image=disk, rng=True),
+        node=node,
+        retry_root=retry_root,
+    )
+
+    assert m is machines[1]
+    assert machines[0].closed is True
+    assert machines[1].closed is False
+    # Attempt 2 saw the exact pristine disk bytes restored after attempt 1 stalled.
+    assert seen_disk_bytes == [b"PRISTINE-EXT4-BYTES", b"PRISTINE-EXT4-BYTES"]
+    # Pristine backup file was cleaned up.
+    assert [p.name for p in tmp_path.glob("*.pristine.*")] == []
+    # Durable retry record: (a) JUnit property, (b) retained logs, (c) stderr line.
+    assert len(node.user_properties) == 1
+    prop_name, prop_val = node.user_properties[0]
+    assert prop_name == "rng_probe_retries"
+    assert isinstance(prop_val, str) and prop_val.startswith("1: virtio-rng on 0000:00:03.0")
+    saved = artifact_dir(retry_root, node.nodeid) / "attempt-1"
+    assert (saved / "serial.log").read_text() == TIMEOUT_BOOT_LOG
+    assert (saved / "qemu.log").read_text() == "qemu trace attempt 1\n"
+    err = capsys.readouterr().err
+    assert f"RNG-PROBE-RETRY {node.nodeid} attempt 1: " in err
+
+
+def test_boot_with_virtio_rng_fails_when_all_attempts_stall(tmp_path, capsys):
+    retry_root = tmp_path / "rng-retries"
+    node = _FakeNode("tests/scenarios/test_dev.py::test_all_stall")
+    machines = [_FakeMachine(TIMEOUT_BOOT_LOG) for _ in range(3)]
+    calls = 0
+
+    def fake_boot(variant, **kwargs):
+        nonlocal calls
+        m = machines[calls]
+        calls += 1
+        return m
+
+    with pytest.raises(AssertionError, match="missed its deadline on all 3 boot attempts"):
+        boot_with_virtio_rng(fake_boot, "qemutest", attempts=3, node=node, retry_root=retry_root)
+
+    assert calls == 3
+    assert all(m.closed for m in machines)
+    assert len(node.user_properties) == 2
+    err = capsys.readouterr().err
+    assert f"RNG-PROBE-RETRY {node.nodeid} attempt 1:" in err
+    assert f"RNG-PROBE-RETRY {node.nodeid} attempt 2:" in err
+
+
+def test_boot_with_virtio_rng_does_not_retry_non_timeout_probe_failure(tmp_path):
     zeros_log = (
         "[    0.200000] WARN  drivers: 0000:00:03.0: virtio-rng probe failed: "
         "unusable device: its first answer is 32 bytes of 0x00\n"
-        "[    0.201000] INFO  rng: no randomness source has answered\n"
+        "[    0.201000] INFO  rng: no randomness source has answered: "
+        "`random` refuses until one does\n"
     )
+    node = _FakeNode()
     machines = [_FakeMachine(zeros_log), _FakeMachine(HEALTHY_BOOT_LOG)]
     calls = 0
 
@@ -382,11 +421,195 @@ def test_boot_with_virtio_rng_does_not_retry_non_timeout_probe_failure():
         calls += 1
         return m
 
-    with pytest.raises(AssertionError, match="probe-failed"):
-        boot_with_virtio_rng(fake_boot, "qemutest", attempts=3)
+    with pytest.raises(AssertionError, match="virtio-rng probe precondition failed"):
+        boot_with_virtio_rng(
+            fake_boot, "qemutest", attempts=3, node=node, retry_root=tmp_path / "retries"
+        )
 
     assert calls == 1
     assert machines[0].closed is True
+    assert node.user_properties == []
+
+
+def test_boot_with_virtio_rng_closes_machine_when_expect_raises(tmp_path):
+    machine = _FakeMachine("", expect_error=RuntimeError("serial closed"))
+
+    with pytest.raises(RuntimeError, match="serial closed"):
+        boot_with_virtio_rng(
+            lambda variant, **kw: machine,
+            "qemutest",
+            attempts=3,
+            retry_root=tmp_path / "retries",
+        )
+
+    assert machine.closed is True
+
+
+def test_boot_with_egd_rng_passes_args_and_retries_only_healthy_stall(tmp_path, capsys):
+    # Healthy EGD stall (>= 1 answered request) on attempt 1 -> retry and succeed on attempt 2.
+    retry_root = tmp_path / "rng-retries"
+    node = _FakeNode("tests/scenarios/test_dev.py::test_egd")
+    machines = [_FakeMachine(TIMEOUT_BOOT_LOG), _FakeMachine(HEALTHY_BOOT_LOG)]
+    egds = [
+        _FakeEgd(_healthy_egd(), args=["-device", "virtio-rng-pci,rng=egd0"]),
+        _FakeEgd(_healthy_egd(), args=["-device", "virtio-rng-pci,rng=egd1"]),
+    ]
+    seen_extra: list[list[str]] = []
+    boot_calls = 0
+    egd_calls = 0
+
+    def fake_boot(variant, **kwargs):
+        nonlocal boot_calls
+        seen_extra.append(list(kwargs["extra"]))
+        m = machines[boot_calls]
+        boot_calls += 1
+        return m
+
+    def fake_egd():
+        nonlocal egd_calls
+        e = egds[egd_calls]
+        egd_calls += 1
+        return e
+
+    with boot_with_egd_rng(
+        fake_boot,
+        "qemutest",
+        extra=["-smp", "2"],
+        attempts=3,
+        egd_factory=fake_egd,
+        node=node,
+        retry_root=retry_root,
+    ) as (m, e):
+        assert m is machines[1]
+        assert e is egds[1]
+        assert machines[0].closed is True
+        assert egds[0].exited is True
+        assert machines[1].closed is False
+        assert egds[1].exited is False
+    assert machines[1].closed is True
+    assert egds[1].exited is True
+    assert seen_extra == [
+        ["-smp", "2", "-device", "virtio-rng-pci,rng=egd0"],
+        ["-smp", "2", "-device", "virtio-rng-pci,rng=egd1"],
+    ]
+    assert len(node.user_properties) == 1
+    assert f"RNG-PROBE-RETRY {node.nodeid} attempt 1:" in capsys.readouterr().err
+
+    # Silent EGD backend during probe -> fail immediately on attempt 1, no retry.
+    silent_machines = [_FakeMachine(TIMEOUT_BOOT_LOG), _FakeMachine(HEALTHY_BOOT_LOG)]
+    silent_egd = _FakeEgd(
+        EgdSnapshot(
+            connected=True,
+            error=None,
+            requests=(EgdRequest(count=32, arrived=1.0, answered=None),),
+        )
+    )
+    silent_calls = 0
+
+    def fake_silent_boot(variant, **kwargs):
+        nonlocal silent_calls
+        m = silent_machines[silent_calls]
+        silent_calls += 1
+        return m
+
+    with (
+        pytest.raises(AssertionError, match="silent"),
+        boot_with_egd_rng(
+            fake_silent_boot,
+            "qemutest",
+            attempts=3,
+            egd_factory=lambda: silent_egd,
+            retry_root=retry_root,
+        ),
+    ):
+        pass
+    assert silent_calls == 1
+    assert silent_machines[0].closed is True
+    assert silent_egd.exited is True
+
+    # Connected EGD backend with 0 requests -> fail immediately on attempt 1, no retry.
+    zero_machines = [_FakeMachine(TIMEOUT_BOOT_LOG), _FakeMachine(HEALTHY_BOOT_LOG)]
+    zero_egd = _FakeEgd(_healthy_egd(()))
+    zero_calls = 0
+
+    def fake_zero_boot(variant, **kwargs):
+        nonlocal zero_calls
+        m = zero_machines[zero_calls]
+        zero_calls += 1
+        return m
+
+    with (
+        pytest.raises(AssertionError, match="0 requests"),
+        boot_with_egd_rng(
+            fake_zero_boot,
+            "qemutest",
+            attempts=3,
+            egd_factory=lambda: zero_egd,
+            retry_root=retry_root,
+        ),
+    ):
+        pass
+    assert zero_calls == 1
+    assert zero_machines[0].closed is True
+    assert zero_egd.exited is True
+
+    # Cleanup when expect() raises inside boot_with_egd_rng.
+    err_machine = _FakeMachine("", expect_error=RuntimeError("boot crashed"))
+    err_egd = _FakeEgd(_healthy_egd())
+    with (
+        pytest.raises(RuntimeError, match="boot crashed"),
+        boot_with_egd_rng(
+            lambda variant, **kw: err_machine,
+            "qemutest",
+            attempts=3,
+            egd_factory=lambda: err_egd,
+            retry_root=retry_root,
+        ),
+    ):
+        pass
+    assert err_machine.closed is True
+    assert err_egd.exited is True
+
+
+def test_boot_for_devices_routes_by_rng_flag(tmp_path):
+    # Devices(rng=True) runs the probe-precondition helper (waits on RNG_INIT_LINE).
+    m_rng = _FakeMachine(HEALTHY_BOOT_LOG)
+    got = boot_for_devices(
+        lambda variant, **kw: m_rng,
+        "qemutest",
+        devices=Devices(rng=True),
+        retry_root=tmp_path / "retries",
+    )
+    assert got is m_rng
+    assert m_rng.expected == [RNG_INIT_LINE.pattern]
+
+    # Devices(rng_no_msix=True) and absent devices bypass the precondition helper.
+    for devices in (None, Devices(), Devices(rng_no_msix=True)):
+        plain = _FakeMachine("no rng init line needed")
+        seen_kw: dict[str, object] = {}
+
+        def fake_plain(variant, *, _plain=plain, _seen=seen_kw, **kw):
+            _seen.update(kw)
+            return _plain
+
+        assert boot_for_devices(fake_plain, "qemutest", devices=devices) is plain
+        assert plain.expected == []
+        if devices is None:
+            assert "devices" not in seen_kw
+
+    # expect_rng=True opts in even when rng comes via extra args rather than Devices(rng=True).
+    m_extra = _FakeMachine(HEALTHY_BOOT_LOG)
+    assert (
+        boot_for_devices(
+            lambda variant, **kw: m_extra,
+            "qemutest",
+            expect_rng=True,
+            extra=["-device", "virtio-rng-pci"],
+            retry_root=tmp_path / "retries",
+        )
+        is m_extra
+    )
+    assert m_extra.expected == [RNG_INIT_LINE.pattern]
 
 
 def test_egd_server_records_request_timestamps_and_silence():
@@ -406,20 +629,21 @@ def test_egd_server_records_request_timestamps_and_silence():
             assert len(got) == 32
             snap = egd.snapshot()
             assert snap.connected is True
-            assert snap.silenced is False
-            assert snap.ignored == 0
             assert snap.error is None
+            assert egd.answered == 1
+            assert egd.ignored == 0
             assert len(snap.requests) == 1
             req = snap.requests[0]
             assert req.count == 32
-            assert req.answered is not None and req.answered >= req.arrived
+            assert req.answered is not None
+            assert req.answered >= req.arrived
 
             egd.silence()
             client.sendall(bytes([0x02, 16]))
             assert egd.wait_ignored(5)
             snap2 = egd.snapshot()
-            assert snap2.silenced is True
-            assert snap2.ignored == 1
+            assert egd.answered == 1
+            assert egd.ignored == 1
             assert len(snap2.requests) == 2
             assert snap2.requests[1].count == 16
             assert snap2.requests[1].answered is None

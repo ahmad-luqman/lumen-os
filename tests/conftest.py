@@ -164,7 +164,7 @@ def artifacts(request: pytest.FixtureRequest) -> Iterator[Path]:
 
 
 @pytest.fixture
-def boot(artifacts: Path) -> Iterator[Callable[..., Machine]]:
+def boot(artifacts: Path, request: pytest.FixtureRequest) -> Iterator[Callable[..., Machine]]:
     """`boot("qemutest")` -> a started Machine (closed automatically).
     `extra` is appended to QEMU's command line, e.g. `extra=["-smp", "2"]`;
     `cmdline` to the kernel's, e.g. `cmdline="lumen.keymap=de"`, in an ISO
@@ -217,6 +217,7 @@ def boot(artifacts: Path) -> Iterator[Callable[..., Machine]]:
         machines.append(m)
         return m
 
+    _boot.node = request.node  # type: ignore[attr-defined]
     yield _boot
     for m in machines:
         m.close()

@@ -1,17 +1,31 @@
 """virtio-rng boot-probe precondition and EGD entropy backend (#496).
 
 The kernel's virtio-rng driver (`kernel/src/rng.rs`) keeps a 1000 ms deadline
-per request, including its probe's first seed request. On a loaded host, the
-host can stall QEMU's main loop or the EGD server thread past 1000 ms while the
-guest's clock runs on, causing a healthy backend to miss the probe deadline.
+per request, including its probe's first seed request, and `StatusHandle::wait`
+re-checks the used ring at the deadline (so a lost interrupt still succeeds).
+A clean `status 0x0f` timeout therefore means QEMU never filled the buffer:
+either a host stall (QEMU's main loop or the EGD thread stalled past 1000 ms
+while the guest's clock ran on) or a guest request that never reached the
+device (e.g. a notify/avail race).
 
-This module makes "the probe answered in time" an explicit precondition decided
-from what the kernel printed and what the backend saw:
-- `check_virtio_rng_probe` classifies a boot as `HEALTHY`, `HOST_STALL`,
-  `DEVICE_SILENT`, `BACKEND_ERROR`, or `PROBE_FAILED`.
-- `boot_with_virtio_rng` and `boot_with_egd_rng` reboot only on `HOST_STALL`,
-  up to a small fixed number of attempts, failing at once on any real device or
-  backend failure and failing if every attempt stalls.
+This module makes "the probe answered in time" an explicit boot precondition:
+- `check_virtio_rng_probe` classifies a boot as `HEALTHY`, `HOST_STALL`, or
+  `FAILED`. For an EGD backend, `HOST_STALL` requires QEMU to have connected,
+  at least one request to have arrived at `EgdServer`, and every arrived
+  request to have been answered (zero requests means the guest's request never
+  reached the backend, so it is `FAILED`). For file/`/dev/urandom`/builtin
+  backends there is no host-side request signal, so the classifier *treats* a
+  clean `status 0x0f` timeout as a `HOST_STALL` — an honest limit that cannot
+  tell a host stall from an intermittent notify/avail race on a single boot.
+- `boot_with_virtio_rng`, `boot_for_devices`, and `boot_with_egd_rng` boot up
+  to `DEFAULT_PROBE_ATTEMPTS` times only on `HOST_STALL`, restoring any
+  writable `blk_image` from a pristine snapshot before each retry. Every retry
+  is made durable and visible so an intermittent driver bug surfaces rather
+  than hiding: it records `rng_probe_retries` in JUnit XML (`user_properties`),
+  copies the stalled attempt's `serial.log` and `qemu.log` into
+  `build/test-results/rng-retries/<module>/<test>/attempt-<N>/` (or under
+  `LUMEN_ARTIFACTS_DIR` on re-runs, surviving passing tests), and prints one
+  `RNG-PROBE-RETRY <nodeid> attempt <N>: <reason>` line to stderr.
 """
 
 from __future__ import annotations
@@ -19,10 +33,12 @@ from __future__ import annotations
 import itertools
 import os
 import re
+import shutil
 import socket
+import subprocess
+import sys
 import threading
 import time
-import warnings
 from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -30,18 +46,27 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Self
 
+from lumen_harness import BUILD_DIR, artifact_dir, rerun_dir
 from lumen_harness.klog import STAMP
 
 if TYPE_CHECKING:
-    from lumen_harness.qemu import Machine
+    from lumen_harness.qemu import Devices, Machine
 
 DEFAULT_PROBE_ATTEMPTS = 3
+PROBE_TIMEOUT = 60
 
 # Virtio 1.0 healthy device status: ACKNOWLEDGE(1) | DRIVER(2) | DRIVER_OK(4) | FEATURES_OK(8).
 HEALTHY_VIRTIO_STATUS = "0x0f"
 
-# Logged once per boot by `rng::init()` right after `drivers::probe_all()`.
-RNG_INIT_LINE = re.compile(rf"{STAMP} INFO  rng: [^\n]+\n")
+# Logged once per boot by `rng::init()` right after `drivers::probe_all()`
+# (deliberately does not match `rng::probe`'s "a virtio-rng device is already
+# bound; one is enough" line).
+RNG_INIT_LINE = re.compile(
+    rf"{STAMP} INFO  rng: (?:sources: [^\n]+|[^\n]+: `random` refuses until one does)\n"
+)
+
+# Positive evidence from `rng::init()` that virtio-rng bound and seeded the pool.
+RNG_SOURCES_VIRTIO = re.compile(rf"{STAMP} INFO  rng: sources: (?:RDRAND, )?virtio-rng\n")
 
 # Logged by `rng::bring_up` (`kernel/src/rng.rs`) when the probe's first
 # request hits its 1000 ms deadline.
@@ -81,8 +106,6 @@ class EgdSnapshot:
     """Point-in-time state of an `EgdServer` used to judge a probe outcome."""
 
     connected: bool
-    silenced: bool
-    ignored: int
     error: str | None
     requests: tuple[EgdRequest, ...]
 
@@ -90,9 +113,7 @@ class EgdSnapshot:
 class ProbeOutcome(Enum):
     HEALTHY = "healthy"
     HOST_STALL = "host-stall"
-    DEVICE_SILENT = "device-silent"
-    BACKEND_ERROR = "backend-error"
-    PROBE_FAILED = "probe-failed"
+    FAILED = "failed"
 
 
 @dataclass(frozen=True)
@@ -103,24 +124,27 @@ class ProbeCheck:
 
 
 def check_virtio_rng_probe(output: str, backend: EgdSnapshot | None = None) -> ProbeCheck:
-    """Decide whether a boot's virtio-rng probe succeeded, missed its deadline
-    because of a host stall on a healthy backend, or failed for a real device
-    or backend reason.
+    """Classify a boot's virtio-rng probe outcome as `HEALTHY`, `HOST_STALL`,
+    or `FAILED`.
 
-    For an EGD backend (`backend is not None`), a clean 1000 ms timeout with
-    healthy virtio status (`0x0f`) is classified as `HOST_STALL` only when the
-    server accepted QEMU's connection, had no errors, was not silenced, and
-    answered every request it received. Any silence (`silenced`, `ignored > 0`,
-    or an unanswered request) is `DEVICE_SILENT`; an error or missing
-    connection is `BACKEND_ERROR`.
-
-    For file/`/dev/urandom`/builtin backends (`backend is None`), the kernel's
-    clean `status 0x0f` probe-timeout pair alone identifies a `HOST_STALL`. Any
-    other probe failure (zeros, missing/refused MSI-X, unhealthy device status)
-    is `PROBE_FAILED`.
+    - `HEALTHY` requires no virtio-rng probe failure, no EGD error, and
+      positive evidence that `INFO  rng: sources:` includes `virtio-rng`.
+    - For an EGD backend (`backend is not None`), a clean 1000 ms timeout with
+      healthy virtio status (`0x0f`) is `HOST_STALL` only when QEMU connected,
+      at least one request arrived, every arrived request was answered, and no
+      error occurred. Zero arrived requests means the guest's request never
+      reached the backend (`FAILED`); any unanswered request means the backend
+      was silent (`FAILED`).
+    - For file/`/dev/urandom`/builtin backends (`backend is None`), there is no
+      host-side request signal, so a clean `status 0x0f` probe timeout is
+      *treated* as a `HOST_STALL` (this cannot distinguish a host stall from an
+      intermittent notify/avail race on a single boot; retries are therefore
+      recorded durably).
+    - Any other probe failure (zeros, missing/refused MSI-X, unhealthy status)
+      is `FAILED`.
     """
     if backend is not None and backend.error is not None:
-        return ProbeCheck(ProbeOutcome.BACKEND_ERROR, f"EGD backend error: {backend.error}")
+        return ProbeCheck(ProbeOutcome.FAILED, f"EGD backend error: {backend.error}")
 
     failed = list(PROBE_FAILED_ANY.finditer(output))
     req_timeouts = {m["addr"]: m for m in PROBE_REQUEST_TIMEOUT.finditer(output)}
@@ -128,9 +152,17 @@ def check_virtio_rng_probe(output: str, backend: EgdSnapshot | None = None) -> P
         if req_timeouts:
             addr = next(iter(req_timeouts))
             return ProbeCheck(
-                ProbeOutcome.PROBE_FAILED,
-                f"virtio-rng on {addr} logged a first-request timeout without a driver probe-failed line",
+                ProbeOutcome.FAILED,
+                (
+                    f"virtio-rng on {addr} logged a first-request timeout without a driver "
+                    "probe-failed line"
+                ),
                 addr=addr,
+            )
+        if not RNG_SOURCES_VIRTIO.search(output):
+            return ProbeCheck(
+                ProbeOutcome.FAILED,
+                "virtio-rng is not listed in `INFO  rng: sources:`",
             )
         return ProbeCheck(ProbeOutcome.HEALTHY, "virtio-rng probe succeeded")
 
@@ -146,7 +178,7 @@ def check_virtio_rng_probe(output: str, backend: EgdSnapshot | None = None) -> P
             or req_tm["status"] != HEALTHY_VIRTIO_STATUS
         ):
             return ProbeCheck(
-                ProbeOutcome.PROBE_FAILED,
+                ProbeOutcome.FAILED,
                 f"virtio-rng on {addr} failed probe: {match['reason']}",
                 addr=addr,
             )
@@ -159,28 +191,37 @@ def check_virtio_rng_probe(output: str, backend: EgdSnapshot | None = None) -> P
             ProbeOutcome.HOST_STALL,
             (
                 f"virtio-rng on {addr} missed its {req_tm['deadline_ms']} ms probe deadline "
-                f"(waited {drv_tm['waited_ms']} ms, status {drv_tm['status']}) with a "
-                "file/builtin backend"
+                f"(waited {drv_tm['waited_ms']} ms, status {drv_tm['status']}); treated as host "
+                "stall for file/builtin backend"
             ),
             addr=addr,
         )
 
-    if backend.silenced or backend.ignored > 0 or any(r.answered is None for r in backend.requests):
-        return ProbeCheck(
-            ProbeOutcome.DEVICE_SILENT,
-            (
-                f"virtio-rng on {addr} missed its probe deadline while EGD backend was silent "
-                f"(silenced={backend.silenced}, ignored={backend.ignored}, "
-                f"requests={len(backend.requests)})"
-            ),
-            addr=addr,
-        )
     if not backend.connected:
         return ProbeCheck(
-            ProbeOutcome.BACKEND_ERROR,
+            ProbeOutcome.FAILED,
             (
                 f"virtio-rng on {addr} missed its probe deadline and QEMU never connected to "
                 "the EGD backend"
+            ),
+            addr=addr,
+        )
+    if not backend.requests:
+        return ProbeCheck(
+            ProbeOutcome.FAILED,
+            (
+                f"virtio-rng on {addr} missed its probe deadline with 0 requests reaching the "
+                "EGD backend (guest request never reached the backend)"
+            ),
+            addr=addr,
+        )
+    unanswered = sum(1 for r in backend.requests if r.answered is None)
+    if unanswered:
+        return ProbeCheck(
+            ProbeOutcome.FAILED,
+            (
+                f"virtio-rng on {addr} missed its probe deadline while EGD backend was silent "
+                f"({unanswered} of {len(backend.requests)} requests unanswered)"
             ),
             addr=addr,
         )
@@ -225,8 +266,6 @@ class EgdServer:
         self._saw_ignored = threading.Event()
         self._lock = threading.Lock()
         self._connected = False
-        self._answered = 0
-        self._ignored = 0
         self._requests: list[EgdRequest] = []
         self.error: str | None = None
 
@@ -242,19 +281,17 @@ class EgdServer:
     @property
     def answered(self) -> int:
         with self._lock:
-            return self._answered
+            return sum(1 for r in self._requests if r.answered is not None)
 
     @property
     def ignored(self) -> int:
         with self._lock:
-            return self._ignored
+            return sum(1 for r in self._requests if r.answered is None)
 
     def snapshot(self) -> EgdSnapshot:
         with self._lock:
             return EgdSnapshot(
                 connected=self._connected,
-                silenced=self._silent.is_set(),
-                ignored=self._ignored,
                 error=self.error,
                 requests=tuple(self._requests),
             )
@@ -337,7 +374,6 @@ class EgdServer:
                         return
                     if self._silent.is_set():
                         with self._lock:
-                            self._ignored += 1
                             self._requests.append(EgdRequest(count, arrived, None))
                         self._saw_ignored.set()
                         continue
@@ -352,7 +388,6 @@ class EgdServer:
                         return
                     answered = time.monotonic()
                     with self._lock:
-                        self._answered += 1
                         self._requests.append(EgdRequest(count, arrived, answered))
         except BaseException as e:  # noqa: BLE001 -- any death is reported, not swallowed
             if not self._stop.is_set():
@@ -360,43 +395,120 @@ class EgdServer:
                     self.error = repr(e)
 
 
+def _close(m: Machine | None, egd: EgdServer | None) -> None:
+    try:
+        if m is not None:
+            m.close()
+    finally:
+        if egd is not None:
+            egd.__exit__(None, None, None)
+
+
+def _clone_or_copy(src: Path, dst: Path) -> None:
+    """Copy `src` to `dst` atomically, using CoW clone where supported."""
+    tmp = dst.parent / f".{dst.name}.{os.getpid()}.part"
+    tmp.unlink(missing_ok=True)
+    flag = "-c" if sys.platform == "darwin" else "--reflink=auto"
+    try:
+        try:
+            subprocess.run(
+                ["cp", flag, str(src), str(tmp)], capture_output=True, check=False
+            ).check_returncode()
+        except (OSError, subprocess.CalledProcessError):
+            shutil.copyfile(src, tmp)
+        tmp.chmod(tmp.stat().st_mode | 0o200)
+        os.replace(tmp, dst)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+@contextmanager
+def _pristine_blk_image(devices: Devices | None, *, attempts: int) -> Iterator[Callable[[], None]]:
+    """Keep a pristine snapshot of a writable `devices.blk_image` so a retried
+    boot never inherits a half-mounted image from a stalled attempt."""
+    image = (
+        devices.blk_image
+        if attempts > 1
+        and devices is not None
+        and devices.blk_image is not None
+        and not devices.blk_readonly
+        and devices.blk_image.is_file()
+        else None
+    )
+    if image is None:
+        yield lambda: None
+        return
+    backup = image.parent / f".{image.name}.pristine.{os.getpid()}"
+    _clone_or_copy(image, backup)
+    try:
+        yield lambda: _clone_or_copy(backup, image)
+    finally:
+        backup.unlink(missing_ok=True)
+
+
+def retry_artifacts_root() -> Path:
+    """Retained directory for stalled virtio-rng probe logs (survives passing
+    tests, and respects `LUMEN_ARTIFACTS_DIR` on re-runs)."""
+    return (rerun_dir() or BUILD_DIR / "test-results") / "rng-retries"
+
+
+def _record_retry(
+    *,
+    attempt: int,
+    check: ProbeCheck,
+    machine: Machine,
+    node: Any | None,
+    retry_root: Path,
+) -> None:
+    nodeid = node.nodeid if node is not None else "unknown"
+    if node is not None and hasattr(node, "user_properties"):
+        node.user_properties.append(("rng_probe_retries", f"{attempt}: {check.reason}"))
+    src_dir = getattr(machine, "artifacts", None)
+    if src_dir is not None:
+        src_path = Path(src_dir)
+        dest_dir = artifact_dir(retry_root, nodeid) / f"attempt-{attempt}"
+        dest_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("serial.log", "qemu.log"):
+            src = src_path / name
+            if src.is_file():
+                shutil.copy2(src, dest_dir / name)
+    print(
+        f"RNG-PROBE-RETRY {nodeid} attempt {attempt}: {check.reason}", file=sys.stderr, flush=True
+    )
+
+
 def _boot_with_rng_probe(
     start: Callable[[], tuple[Machine, EgdServer | None]],
     *,
     attempts: int = DEFAULT_PROBE_ATTEMPTS,
-    probe_timeout: float = 60,
+    devices: Devices | None = None,
+    node: Any | None = None,
+    retry_root: Path | None = None,
 ) -> tuple[Machine, EgdServer | None]:
     if attempts < 1:
         raise ValueError(f"attempts={attempts!r}: expected at least 1")
+    root = retry_artifacts_root() if retry_root is None else retry_root
     reasons: list[str] = []
-    for attempt in range(1, attempts + 1):
-        m, egd = start()
-        try:
-            m.expect(RNG_INIT_LINE, probe_timeout)
-            snap = egd.snapshot() if egd is not None else None
-            check = check_virtio_rng_probe(m.output, backend=snap)
-        except BaseException:
-            m.close()
-            if egd is not None:
-                egd.__exit__(None, None, None)
-            raise
-        if check.outcome is ProbeOutcome.HEALTHY:
-            return m, egd
-        if check.outcome is not ProbeOutcome.HOST_STALL:
-            m.close()
-            if egd is not None:
-                egd.__exit__(None, None, None)
-            raise AssertionError(
-                f"virtio-rng probe precondition failed ({check.outcome.value}): {check.reason}"
-            )
-        reasons.append(f"attempt {attempt}/{attempts}: {check.reason}")
-        warnings.warn(
-            f"rebooting after host-stalled virtio-rng probe ({reasons[-1]})",
-            stacklevel=3,
-        )
-        m.close()
-        if egd is not None:
-            egd.__exit__(None, None, None)
+    with _pristine_blk_image(devices, attempts=attempts) as restore_image:
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                restore_image()
+            m, egd = start()
+            try:
+                m.expect(RNG_INIT_LINE, PROBE_TIMEOUT)
+                snap = egd.snapshot() if egd is not None else None
+                check = check_virtio_rng_probe(m.output, backend=snap)
+            except BaseException:
+                _close(m, egd)
+                raise
+            if check.outcome is ProbeOutcome.HEALTHY:
+                return m, egd
+            _close(m, egd)
+            if check.outcome is not ProbeOutcome.HOST_STALL:
+                raise AssertionError(f"virtio-rng probe precondition failed: {check.reason}")
+            reasons.append(f"attempt {attempt}/{attempts}: {check.reason}")
+            if attempt < attempts:
+                _record_retry(attempt=attempt, check=check, machine=m, node=node, retry_root=root)
     raise AssertionError(
         f"virtio-rng probe missed its deadline on all {attempts} boot attempts:\n"
         + "\n".join(f"  - {r}" for r in reasons)
@@ -408,23 +520,43 @@ def boot_with_virtio_rng(
     variant: str = "qemutest",
     *,
     attempts: int = DEFAULT_PROBE_ATTEMPTS,
-    probe_timeout: float = 60,
+    node: Any | None = None,
+    retry_root: Path | None = None,
     **boot_kwargs: Any,
 ) -> Machine:
     """Boot a machine expecting its virtio-rng probe to answer in time (#496).
 
-    Waits for `rng::init()`'s log line right after `drivers::probe_all()`. If
-    the probe missed its 1000 ms deadline on a healthy file/builtin backend
-    (`ProbeOutcome.HOST_STALL`), closes that machine and reboots up to
-    `attempts` times; fails immediately on any other probe failure or after
-    `attempts` consecutive host stalls.
+    Waits for `rng::init()`'s summary line right after `drivers::probe_all()`.
+    Boots up to `attempts` times when a clean `status 0x0f` timeout is treated
+    as a `HOST_STALL` (restoring any writable `blk_image` before each retry and
+    recording the retry durably); fails immediately on any other probe failure
+    or if every attempt misses.
     """
     m, _ = _boot_with_rng_probe(
         lambda: (boot(variant, **boot_kwargs), None),
         attempts=attempts,
-        probe_timeout=probe_timeout,
+        devices=boot_kwargs.get("devices"),
+        node=getattr(boot, "node", None) if node is None else node,
+        retry_root=retry_root,
     )
     return m
+
+
+def boot_for_devices(
+    boot: Callable[..., Machine],
+    variant: str = "qemutest",
+    *,
+    expect_rng: bool = False,
+    **boot_kwargs: Any,
+) -> Machine:
+    """Boot `variant`, using `boot_with_virtio_rng` whenever `expect_rng` is
+    True or `devices.rng` is set (never for `rng_no_msix` or absent rng)."""
+    devices = boot_kwargs.get("devices")
+    if devices is None:
+        boot_kwargs.pop("devices", None)
+    if expect_rng or (devices is not None and devices.rng):
+        return boot_with_virtio_rng(boot, variant, **boot_kwargs)
+    return boot(variant, **boot_kwargs)
 
 
 @contextmanager
@@ -434,16 +566,19 @@ def boot_with_egd_rng(
     *,
     extra: Sequence[str] = (),
     attempts: int = DEFAULT_PROBE_ATTEMPTS,
-    probe_timeout: float = 60,
     egd_factory: Callable[[], EgdServer] = EgdServer,
+    node: Any | None = None,
+    retry_root: Path | None = None,
     **boot_kwargs: Any,
 ) -> Iterator[tuple[Machine, EgdServer]]:
     """Boot a machine backed by a fresh `EgdServer` expecting its virtio-rng
     probe to answer in time (#496).
 
-    Each attempt starts its own `EgdServer`. Only a `HOST_STALL` (healthy,
-    connected, unsilenced EGD backend) triggers a reboot; a silent or broken
-    backend fails immediately without retrying.
+    Each attempt starts its own `EgdServer`. Boots up to `attempts` times only
+    when `check_virtio_rng_probe` classifies a `HOST_STALL` (connected backend,
+    at least one request arrived, all arrived requests answered, no errors);
+    zero arrived requests, silence, backend errors, or non-timeout probe
+    failures fail immediately without retrying.
     """
 
     def start() -> tuple[Machine, EgdServer]:
@@ -452,14 +587,19 @@ def boot_with_egd_rng(
         try:
             m = boot(variant, extra=[*extra, *egd.qemu_args], **boot_kwargs)
         except BaseException:
-            egd.__exit__(None, None, None)
+            _close(None, egd)
             raise
         return m, egd
 
-    m, egd = _boot_with_rng_probe(start, attempts=attempts, probe_timeout=probe_timeout)
+    m, egd = _boot_with_rng_probe(
+        start,
+        attempts=attempts,
+        devices=boot_kwargs.get("devices"),
+        node=getattr(boot, "node", None) if node is None else node,
+        retry_root=retry_root,
+    )
     assert egd is not None
     try:
         yield m, egd
     finally:
-        m.close()
-        egd.__exit__(None, None, None)
+        _close(m, egd)

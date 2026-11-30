@@ -25,7 +25,7 @@ import socket
 import pytest
 from lumen_harness import qemu
 from lumen_harness.qemu import DEVICE_IDS, HOSTFWD_FAILED, Devices, Machine
-from lumen_harness.rng import boot_with_virtio_rng
+from lumen_harness.rng import boot_for_devices
 from lumen_harness.screen import PROMPT
 from lumen_harness.shell import run
 
@@ -106,11 +106,7 @@ VIRTIO_NAMES = {
 
 
 def shell(boot, **kwargs) -> Machine:
-    devices = kwargs.get("devices")
-    if devices is not None and devices.rng:
-        m = boot_with_virtio_rng(boot, "qemutest", **kwargs)
-    else:
-        m = boot("qemutest", **kwargs)
+    m = boot_for_devices(boot, "qemutest", **kwargs)
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     return m
