@@ -17,7 +17,7 @@ fn wd_allocation_and_reuse() {
     assert_eq!(i.add_watch(20, IN_OPEN), Ok(2));
     i.remove_watch(1).unwrap();
     assert_eq!(i.add_watch(30, IN_OPEN), Ok(3));
-    // inotify_idr_add: force wrap without billions of allocations; skip live 2.
+    // Force wrap without billions of allocations; then skip live descriptors 1–3.
     i.last_wd = i32::MAX - 1;
     assert_eq!(i.add_watch(40, IN_OPEN), Ok(i32::MAX));
     assert_eq!(i.add_watch(50, IN_OPEN), Ok(1));
@@ -40,17 +40,17 @@ fn mask_add_create_oneshot() {
     assert_eq!(i.watch(wd).unwrap().mask, IN_OPEN | IN_MODIFY | flags);
     assert_eq!(i.add_watch(1, IN_ACCESS | IN_ONESHOT), Ok(wd));
     assert_eq!(i.watch(wd).unwrap().mask, IN_ACCESS | IN_ONESHOT);
-    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")), Delivery::Filtered);
+    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")).delivery, Delivery::Filtered);
     assert!(i.watch(wd).is_some());
-    assert_eq!(i.deliver(event(wd, IN_ACCESS | IN_ISDIR, 0, b"")), Delivery::Queued);
+    assert_eq!(i.deliver(event(wd, IN_ACCESS | IN_ISDIR, 0, b"")).delivery, Delivery::Queued);
     assert!(i.watch(wd).is_none());
     assert_eq!(u.usage(), (1, 0));
     let mut bytes = [0; 32];
     assert_eq!(i.read(&mut bytes), Ok(32));
     assert_eq!(word(&bytes, 4), IN_ACCESS | IN_ISDIR);
     assert_eq!(word(&bytes, 20), IN_IGNORED);
-    assert_eq!(i.deliver(event(wd, IN_ACCESS, 0, b"")), Delivery::Filtered);
-    for mask in [0, IN_ONESHOT, IN_OPEN | IN_MASK_ADD | IN_MASK_CREATE, IN_OPEN | 0x1000] {
+    assert_eq!(i.deliver(event(wd, IN_ACCESS, 0, b"")).delivery, Delivery::Filtered);
+    for mask in [0, 0x1000, IN_OPEN | IN_MASK_ADD | IN_MASK_CREATE] {
         assert_eq!(i.add_watch(2, mask), Err(Errno::Inval));
     }
 }
@@ -60,11 +60,11 @@ fn merge() {
     let mut i = user(32).create().unwrap();
     let a = i.add_watch(1, IN_ALL_EVENTS).unwrap();
     let b = i.add_watch(2, IN_ALL_EVENTS).unwrap();
-    assert_eq!(i.deliver(event(a, IN_OPEN, 1, b"a")), Delivery::Queued);
+    assert_eq!(i.deliver(event(a, IN_OPEN, 1, b"a")).delivery, Delivery::Queued);
     // inotify_merge/event_compare excludes cookie, compares wd/mask/name.
-    assert_eq!(i.deliver(event(a, IN_OPEN, 2, b"a")), Delivery::Merged);
+    assert_eq!(i.deliver(event(a, IN_OPEN, 2, b"a")).delivery, Delivery::Merged);
     for (wd, mask, name) in [(b, IN_OPEN, b"a"), (b, IN_ACCESS, b"a"), (b, IN_ACCESS, b"b"), (a, IN_OPEN, b"a")] {
-        assert_eq!(i.deliver(event(wd, mask, 0, name)), Delivery::Queued);
+        assert_eq!(i.deliver(event(wd, mask, 0, name)).delivery, Delivery::Queued);
     }
     assert_eq!(i.fionread(), 5 * 32);
     let mut bytes = [0; 160];
@@ -77,35 +77,34 @@ fn merge() {
 
 #[test]
 fn overflow() {
-    assert_eq!(MAX_QUEUED_EVENTS, 16384);
     assert_eq!(Limits::new(32, 8).max_queued_events, 16384);
     let mut i = user(2).create().unwrap();
     let wd = i.add_watch(1, IN_ALL_EVENTS).unwrap();
     i.deliver(event(wd, IN_OPEN, 0, b""));
     i.deliver(event(wd, IN_ACCESS, 0, b""));
     // fsnotify_add_event checks capacity before merge, even for identical tail.
-    assert_eq!(i.deliver(event(wd, IN_ACCESS, 0, b"")), Delivery::Overflow);
+    assert_eq!(i.deliver(event(wd, IN_ACCESS, 0, b"")).delivery, Delivery::Overflow);
     for _ in 0..10 {
-        assert_eq!(i.deliver(event(wd, IN_MODIFY, 0, b"")), Delivery::Overflow);
+        assert_eq!(i.deliver(event(wd, IN_MODIFY, 0, b"")).delivery, Delivery::Overflow);
     }
     assert_eq!(i.fionread(), 48);
     let mut bytes = [0; 16];
     i.read(&mut bytes).unwrap();
-    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")), Delivery::Overflow);
+    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")).delivery, Delivery::Overflow);
     i.read(&mut bytes).unwrap();
     // Space below the limit may be filled behind a pending overflow marker.
-    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")), Delivery::Queued);
+    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")).delivery, Delivery::Queued);
     i.read(&mut bytes).unwrap();
     assert_eq!(word(&bytes, 0), u32::MAX);
     assert_eq!(word(&bytes, 4), IN_Q_OVERFLOW);
     assert_eq!(word(&bytes, 8), 0);
     assert_eq!(word(&bytes, 12), 0);
     i.deliver(event(wd, IN_ACCESS, 0, b""));
-    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")), Delivery::Overflow);
+    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")).delivery, Delivery::Overflow);
     assert_eq!(i.fionread(), 48);
     let mut zero = user(0).create().unwrap();
     let wd = zero.add_watch(1, IN_OPEN | IN_ONESHOT).unwrap();
-    assert_eq!(zero.deliver(event(wd, IN_OPEN, 0, b"")), Delivery::Overflow);
+    assert_eq!(zero.deliver(event(wd, IN_OPEN, 0, b"")).delivery, Delivery::Overflow);
     assert!(zero.watch(wd).is_none());
     assert_eq!(zero.fionread(), 16); // IGNORED overflow shares single marker
 }
@@ -151,7 +150,6 @@ fn short_read_einval_and_readiness() {
     assert_eq!(i.read(&mut bytes), Ok(32));
     assert!(!i.readable());
     assert_eq!(i.fionread(), 0);
-    assert_eq!(Errno::Inval.to_errno(), 22);
 }
 
 #[test]
@@ -161,7 +159,7 @@ fn move_cookies() {
     let mut dest = u.create().unwrap();
     let a = source.add_watch(1, IN_MOVE).unwrap();
     let b = dest.add_watch(2, IN_MOVE).unwrap();
-    let mut cookies = Cookies::default();
+    let cookies = Cookies::default();
     let cookie = cookies.next_cookie();
     assert_ne!(cookie, 0);
     assert_ne!(cookies.next_cookie(), cookie);
@@ -174,7 +172,7 @@ fn move_cookies() {
     dest.read(&mut bytes).unwrap();
     assert_eq!(word(&bytes, 4), IN_MOVED_TO);
     assert_eq!(word(&bytes, 8), cookie);
-    cookies.0 = u32::MAX;
+    cookies.0.store(u32::MAX, Ordering::Relaxed);
     assert_eq!(cookies.next_cookie(), 1);
 }
 
@@ -214,7 +212,7 @@ fn shared_user_limits_and_drop() {
     assert_eq!(u.usage(), (0, 0));
     assert!(u.create::<u32>().is_ok());
     let impossible = User::new(Limits { max_user_instances: 1, max_user_watches: 1, max_queued_events: usize::MAX });
-    assert_eq!(impossible.create::<u32>().unwrap_err(), Errno::NoMem);
+    drop(impossible.create::<u32>().unwrap());
     assert_eq!(impossible.usage(), (0, 0));
 }
 
@@ -249,17 +247,92 @@ fn oneshot_merge_and_implicit_unmount() {
     let wd = i.add_watch(1, IN_OPEN).unwrap();
     i.deliver(event(wd, IN_OPEN, 0, b""));
     i.add_watch(1, IN_OPEN | IN_ONESHOT).unwrap();
-    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")), Delivery::Merged);
+    assert_eq!(i.deliver(event(wd, IN_OPEN, 0, b"")).delivery, Delivery::Merged);
     assert!(i.watch(wd).is_none());
     assert_eq!(i.fionread(), 32);
     let mut bytes = [0; 32];
     i.read(&mut bytes).unwrap();
     assert_eq!(word(&bytes, 20), IN_IGNORED);
     let wd = i.add_watch(2, IN_OPEN).unwrap();
-    assert_eq!(i.deliver(event(wd, IN_ISDIR, 0, b"")), Delivery::Filtered);
-    assert_eq!(i.deliver(event(wd, IN_UNMOUNT, 0, b"")), Delivery::Queued);
+    assert_eq!(i.deliver(event(wd, IN_ISDIR, 0, b"")).delivery, Delivery::Filtered);
+    assert_eq!(i.deliver(event(wd, IN_UNMOUNT, 0, b"")).delivery, Delivery::Queued);
     i.remove_watch(wd).unwrap();
     i.read(&mut bytes).unwrap();
     assert_eq!(word(&bytes, 4), IN_UNMOUNT);
     assert_eq!(word(&bytes, 20), IN_IGNORED);
+}
+
+#[test]
+fn linux_mask_validation_and_metadata() {
+    let mut i = user(16).create().unwrap();
+    for mask in [IN_ONESHOT, IN_ONLYDIR, IN_ISDIR, IN_OPEN | 0x1000] {
+        assert_eq!(check_mask(mask), Ok(mask & ALL_INOTIFY_BITS));
+        let wd = i.add_watch(mask, mask).unwrap();
+        assert_eq!(i.watch(wd).unwrap().mask, mask & STORED_BITS);
+        assert_eq!(i.wd_of(&mask), Some(wd));
+    }
+    assert_eq!(i.wd_of(&0), None);
+    for mask in [IN_DELETE_SELF, IN_MOVE_SELF] {
+        let e = event(1, mask | IN_ISDIR, 0, b"");
+        assert_eq!(e.mask, mask);
+    }
+    for mask in [IN_Q_OVERFLOW, IN_IGNORED, IN_OPEN | IN_Q_OVERFLOW, IN_OPEN | IN_IGNORED] {
+        assert_eq!(Event::new(1, mask, 0, b""), Err(Errno::Inval));
+    }
+}
+
+#[test]
+fn adapter_overflow_and_removal_report() {
+    let mut i = user(2).create().unwrap();
+    let wd = i.add_watch(1, IN_OPEN | IN_ONESHOT).unwrap();
+    assert_eq!(i.queue_overflow(), Delivery::Overflow);
+    assert_eq!(i.queue_overflow(), Delivery::Overflow);
+    assert_eq!(i.fionread(), EVENT_SIZE);
+    assert_eq!(i.wd_of(&1), Some(wd));
+    let result = i.deliver(event(wd, IN_OPEN, 0, b""));
+    assert_eq!(result.delivery, Delivery::Queued);
+    assert_eq!(result.removed, Some((wd, Delivery::Overflow)));
+    assert_eq!(i.wd_of(&1), None);
+}
+
+#[test]
+fn name_length_bound() {
+    let edge = u32::MAX as usize - EVENT_SIZE;
+    assert!(valid_name_len(0));
+    assert!(valid_name_len(edge));
+    assert!(!valid_name_len(edge + 1));
+    assert!(!valid_name_len(usize::MAX));
+    assert_eq!((edge + 1).next_multiple_of(EVENT_SIZE), edge + 1);
+}
+
+#[test]
+fn errno_values() {
+    for (error, code) in [
+        (Errno::Inval, errno::EINVAL),
+        (Errno::Exist, errno::EEXIST),
+        (Errno::NoSpace, errno::ENOSPC),
+        (Errno::TooManyFiles, errno::EMFILE),
+        (Errno::NoMem, errno::ENOMEM),
+        (Errno::WouldBlock, errno::EAGAIN),
+    ] {
+        assert_eq!(error.to_errno(), code);
+    }
+}
+
+#[test]
+fn sequential_exact_quotas() {
+    let u = User::new(Limits { max_user_instances: 3, max_user_watches: 6, max_queued_events: 0 });
+    let mut instances = Vec::new();
+    for n in 0..3 {
+        let mut i = u.create().unwrap();
+        for key in 0..2 {
+            i.add_watch(key, IN_OPEN).unwrap();
+        }
+        instances.push(i);
+        assert_eq!(u.usage(), (n + 1, (n + 1) * 2));
+    }
+    assert_eq!(u.create::<u32>().unwrap_err(), Errno::TooManyFiles);
+    assert_eq!(instances[0].add_watch(3, IN_OPEN), Err(Errno::NoSpace));
+    drop(instances);
+    assert_eq!(u.usage(), (0, 0));
 }

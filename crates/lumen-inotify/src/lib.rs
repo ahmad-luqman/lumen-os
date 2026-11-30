@@ -6,51 +6,54 @@
 //! `IN_DONT_FOLLOW`) and unlinked-child filtering (`IN_EXCL_UNLINK`) belong to
 //! the adapter; their bits are retained as data in [`Watch::mask`].
 //!
-//! Queue storage is reserved on instance creation, including one overflow slot.
-//! Names and watch storage use fallible reservation; account `Arc` allocation
-//! follows alloc's OOM policy. Creating instances, adding watches and building
-//! events may allocate: never call them under a frame/page-table lock or a
-//! PollWaker callback. Read, poll, removal and enqueue of a prepared event do
-//! not allocate internally (adapter-owned keys may have destructors). The adapter subscribes before checking [`Inotify::readable`]
-//! and wakes readers/subscribers after delivery while serializing queue access.
-//! Reads here target kernel byte slices; user-copy faults and blocking are the
-//! adapter's responsibility. No filesystem or user-memory access occurs here.
+//! Instances initially reserve one event slot for overflow; the queue grows
+//! fallibly during delivery and removal. Read, fionread, readable and the
+//! overflow-marker path never allocate. Dropping event names frees heap memory,
+//! so none of these operations belongs under page-table/frame-allocator locks
+//! or in PollWaker callbacks. Account `Arc` allocation follows alloc's OOM policy.
+//! The adapter subscribes before checking [`Inotify::readable`] and wakes
+//! readers/subscribers after delivery while serializing queue access.
+//! Reads target kernel byte slices and dequeue before the adapter copies out;
+//! events are lost on EFAULT, as on Linux. Blocking is the adapter's job.
+//! No filesystem or user-memory access occurs here.
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
 use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::{
+    fmt,
+    sync::atomic::{AtomicU32, AtomicUsize, Ordering},
+};
+use linux_raw_sys::errno;
 
-/// Linux `include/uapi/linux/inotify.h` event and control bits.
-pub mod mask {
-    pub const IN_ACCESS: u32 = 0x0000_0001;
-    pub const IN_MODIFY: u32 = 0x0000_0002;
-    pub const IN_ATTRIB: u32 = 0x0000_0004;
-    pub const IN_CLOSE_WRITE: u32 = 0x0000_0008;
-    pub const IN_CLOSE_NOWRITE: u32 = 0x0000_0010;
-    pub const IN_OPEN: u32 = 0x0000_0020;
-    pub const IN_MOVED_FROM: u32 = 0x0000_0040;
-    pub const IN_MOVED_TO: u32 = 0x0000_0080;
-    pub const IN_CREATE: u32 = 0x0000_0100;
-    pub const IN_DELETE: u32 = 0x0000_0200;
-    pub const IN_DELETE_SELF: u32 = 0x0000_0400;
-    pub const IN_MOVE_SELF: u32 = 0x0000_0800;
-    pub const IN_UNMOUNT: u32 = 0x0000_2000;
-    pub const IN_Q_OVERFLOW: u32 = 0x0000_4000;
-    pub const IN_IGNORED: u32 = 0x0000_8000;
-    pub const IN_ONLYDIR: u32 = 0x0100_0000;
-    pub const IN_DONT_FOLLOW: u32 = 0x0200_0000;
-    pub const IN_EXCL_UNLINK: u32 = 0x0400_0000;
-    pub const IN_MASK_CREATE: u32 = 0x1000_0000;
-    pub const IN_MASK_ADD: u32 = 0x2000_0000;
-    pub const IN_ISDIR: u32 = 0x4000_0000;
-    pub const IN_ONESHOT: u32 = 0x8000_0000;
-    pub const IN_CLOSE: u32 = IN_CLOSE_WRITE | IN_CLOSE_NOWRITE;
-    pub const IN_MOVE: u32 = IN_MOVED_FROM | IN_MOVED_TO;
-    pub const IN_ALL_EVENTS: u32 = 0x0000_0fff;
+pub use linux_raw_sys::general::{
+    IN_ACCESS, IN_ALL_EVENTS, IN_ATTRIB, IN_CLOEXEC, IN_CLOSE, IN_CLOSE_NOWRITE, IN_CLOSE_WRITE, IN_CREATE, IN_DELETE,
+    IN_DELETE_SELF, IN_DONT_FOLLOW, IN_EXCL_UNLINK, IN_IGNORED, IN_ISDIR, IN_MASK_ADD, IN_MASK_CREATE, IN_MODIFY,
+    IN_MOVE, IN_MOVE_SELF, IN_MOVED_FROM, IN_MOVED_TO, IN_NONBLOCK, IN_ONESHOT, IN_ONLYDIR, IN_OPEN, IN_Q_OVERFLOW,
+    IN_UNMOUNT,
+};
+
+const ALL_INOTIFY_BITS: u32 = IN_ALL_EVENTS
+    | IN_UNMOUNT
+    | IN_Q_OVERFLOW
+    | IN_IGNORED
+    | IN_ONLYDIR
+    | IN_DONT_FOLLOW
+    | IN_EXCL_UNLINK
+    | IN_MASK_CREATE
+    | IN_MASK_ADD
+    | IN_ISDIR
+    | IN_ONESHOT;
+const STORED_BITS: u32 = IN_ALL_EVENTS | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK | IN_ONESHOT;
+
+/// Validate before path lookup, as Linux v6.12 does. Unknown bits are dropped.
+pub fn check_mask(mask: u32) -> Result<u32, Errno> {
+    if mask & ALL_INOTIFY_BITS == 0 || mask & (IN_MASK_ADD | IN_MASK_CREATE) == IN_MASK_ADD | IN_MASK_CREATE {
+        return Err(Errno::Inval);
+    }
+    Ok(mask & ALL_INOTIFY_BITS)
 }
-pub use mask::*;
 
 /// Linux's default maximum number of ordinary queued events.
 pub const MAX_QUEUED_EVENTS: usize = 16384;
@@ -60,25 +63,45 @@ pub const EVENT_SIZE: usize = 16;
 /// Errors returned to the syscall adapter; [`Self::to_errno`] is positive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Errno {
+    /// Linux `EINVAL`.
     Inval,
+    /// Linux `EEXIST`.
     Exist,
+    /// Linux `ENOSPC`.
     NoSpace,
+    /// Linux `EMFILE`.
     TooManyFiles,
+    /// Linux `ENOMEM`.
     NoMem,
+    /// Linux `EAGAIN`.
     WouldBlock,
 }
 impl Errno {
     pub const fn to_errno(self) -> u32 {
         match self {
-            Self::Inval => 22,
-            Self::Exist => 17,
-            Self::NoSpace => 28,
-            Self::TooManyFiles => 24,
-            Self::NoMem => 12,
-            Self::WouldBlock => 11,
+            Self::Inval => errno::EINVAL,
+            Self::Exist => errno::EEXIST,
+            Self::NoSpace => errno::ENOSPC,
+            Self::TooManyFiles => errno::EMFILE,
+            Self::NoMem => errno::ENOMEM,
+            Self::WouldBlock => errno::EAGAIN,
         }
     }
 }
+
+impl fmt::Display for Errno {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Inval => "EINVAL",
+            Self::Exist => "EEXIST",
+            Self::NoSpace => "ENOSPC",
+            Self::TooManyFiles => "EMFILE",
+            Self::NoMem => "ENOMEM",
+            Self::WouldBlock => "EAGAIN",
+        })
+    }
+}
+impl core::error::Error for Errno {}
 
 /// Per-user quotas and per-instance queue capacity. Watch/instance defaults
 /// are policy supplied by the kernel, not hard-coded host-memory heuristics.
@@ -100,11 +123,8 @@ struct Account {
     watches: AtomicUsize,
     instances: AtomicUsize,
 }
-fn charge(counter: &AtomicUsize, limit: usize) -> Result<(), ()> {
-    counter
-        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| if n < limit { Some(n + 1) } else { None })
-        .map(|_| ())
-        .map_err(|_| ())
+fn charge(counter: &AtomicUsize, limit: usize) -> bool {
+    counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| if n < limit { Some(n + 1) } else { None }).is_ok()
 }
 /// A single user's shared account. Clones refer to the same quota.
 #[derive(Clone, Debug)]
@@ -119,16 +139,20 @@ impl User {
         let a = &self.0;
         (a.instances.load(Ordering::Relaxed), a.watches.load(Ordering::Relaxed))
     }
+    /// Create an instance with one reserved event slot (plus inline state and
+    /// an account Arc reference), independent of the configured queue limit.
+    /// Subsequent events and watches grow storage fallibly as needed.
     pub fn create<K: Eq>(&self) -> Result<Inotify<K>, Errno> {
         let a = &self.0;
-        if a.instances.load(Ordering::Relaxed) >= a.limits.max_user_instances {
+        if !charge(&a.instances, a.limits.max_user_instances) {
             return Err(Errno::TooManyFiles);
         }
-        let limit = a.limits.max_queued_events;
         let mut queue = VecDeque::new();
-        queue.try_reserve_exact(limit.checked_add(1).ok_or(Errno::NoMem)?).map_err(|_| Errno::NoMem)?;
-        charge(&a.instances, a.limits.max_user_instances).map_err(|_| Errno::TooManyFiles)?;
-        Ok(Inotify { user: self.clone(), watches: Vec::new(), last_wd: 0, queue, limit, overflow: false })
+        if queue.try_reserve_exact(1).is_err() {
+            a.instances.fetch_sub(1, Ordering::Relaxed);
+            return Err(Errno::NoMem);
+        }
+        Ok(Inotify { user: self.clone(), watches: Vec::new(), last_wd: 0, queue, overflow: false })
     }
 }
 
@@ -149,27 +173,35 @@ pub struct Event {
     cookie: u32,
     name: Vec<u8>,
 }
+// Ensure padded name length and header fit even on 32-bit hosts.
+fn valid_name_len(len: usize) -> bool {
+    len <= (u32::MAX as usize) - EVENT_SIZE
+}
 impl Event {
+    /// On NoMem the adapter must call [`Inotify::queue_overflow`].
+    /// IGNORED and Q_OVERFLOW are reserved for this core.
     pub fn new(wd: i32, mask: u32, cookie: u32, name: &[u8]) -> Result<Self, Errno> {
         // VFS component names have no embedded NUL; bound wire-length arithmetic.
-        if name.contains(&0) || name.len() > (u32::MAX as usize).saturating_sub(EVENT_SIZE) {
+        if name.contains(&0) || !valid_name_len(name.len()) || mask & (IN_Q_OVERFLOW | IN_IGNORED) != 0 {
             return Err(Errno::Inval);
         }
         let mut owned = Vec::new();
         owned.try_reserve_exact(name.len()).map_err(|_| Errno::NoMem)?;
         owned.extend_from_slice(name);
+        let mask = if mask & (IN_DELETE_SELF | IN_MOVE_SELF) != 0 { mask & !IN_ISDIR } else { mask };
         Ok(Self { wd, mask, cookie, name: owned })
     }
     fn special(wd: i32, mask: u32) -> Self {
         Self { wd, mask, cookie: 0, name: Vec::new() }
     }
     fn name_size(&self) -> usize {
-        if self.name.is_empty() { 0 } else { (self.name.len() + EVENT_SIZE) & !(EVENT_SIZE - 1) }
+        if self.name.is_empty() { 0 } else { (self.name.len() + 1).next_multiple_of(EVENT_SIZE) }
     }
     pub fn encoded_len(&self) -> usize {
         EVENT_SIZE + self.name_size()
     }
-    /// Native-endian UAPI header, NUL-terminated name padded to 16 bytes.
+    /// Native-endian UAPI header; names are padded with NULs to a multiple
+    /// of 16 bytes. Nameless events have len 0.
     /// Like `copy_event_to_user`, bytes beyond this event are untouched.
     pub fn encode(&self, out: &mut [u8]) -> Result<usize, Errno> {
         let size = self.encoded_len();
@@ -179,9 +211,9 @@ impl Event {
         out[..4].copy_from_slice(&self.wd.to_ne_bytes());
         out[4..8].copy_from_slice(&self.mask.to_ne_bytes());
         out[8..12].copy_from_slice(&self.cookie.to_ne_bytes());
-        out[12..16].copy_from_slice(&(self.name_size() as u32).to_ne_bytes());
-        out[16..size].fill(0);
-        out[16..16 + self.name.len()].copy_from_slice(&self.name);
+        out[12..EVENT_SIZE].copy_from_slice(&(self.name_size() as u32).to_ne_bytes());
+        out[EVENT_SIZE..size].fill(0);
+        out[EVENT_SIZE..EVENT_SIZE + self.name.len()].copy_from_slice(&self.name);
         Ok(size)
     }
     fn merges(&self, other: &Self) -> bool {
@@ -200,7 +232,16 @@ pub enum Delivery {
     Filtered,
 }
 
+/// Delivery status and explicit one-shot removal notification for adapter indices.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Delivered {
+    pub delivery: Delivery,
+    /// Removed descriptor and the outcome of queuing its IN_IGNORED event.
+    pub removed: Option<(i32, Delivery)>,
+}
+
 /// One inotify description. Watch lookup is linear in the number of watches.
+/// On instance drop the adapter must drop its index entries.
 /// Queued events survive watch removal and descriptor reuse, as on Linux.
 #[derive(Debug)]
 pub struct Inotify<K> {
@@ -208,35 +249,23 @@ pub struct Inotify<K> {
     watches: Vec<Watch<K>>,
     last_wd: i32,
     queue: VecDeque<Event>,
-    limit: usize,
     overflow: bool,
 }
 impl<K: Eq> Inotify<K> {
     pub fn watch(&self, wd: i32) -> Option<&Watch<K>> {
         self.watches.iter().find(|w| w.wd == wd)
     }
-    /// `inotify_update_watch`: replace unless MASK_ADD, fail MASK_CREATE on
-    /// an existing inode. `inotify_add_watch` rejects empty event masks and
-    /// MASK_ADD|MASK_CREATE, even when the inode already has a watch.
+    /// Look up a descriptor by inode identity for adapter index maintenance.
+    pub fn wd_of(&self, key: &K) -> Option<i32> {
+        self.watches.iter().find(|w| &w.key == key).map(|w| w.wd)
+    }
+    /// Replace unless MASK_ADD; fail MASK_CREATE on an existing inode.
+    /// Reject masks with no known bits and MASK_ADD|MASK_CREATE, even on an
+    /// existing watch. Unknown bits are silently dropped; control-only masks
+    /// are accepted. The adapter calls [`check_mask`] before resolving the path.
     pub fn add_watch(&mut self, key: K, mask: u32) -> Result<i32, Errno> {
-        let allowed = IN_ALL_EVENTS
-            | IN_UNMOUNT
-            | IN_Q_OVERFLOW
-            | IN_IGNORED
-            | IN_ONLYDIR
-            | IN_DONT_FOLLOW
-            | IN_EXCL_UNLINK
-            | IN_MASK_CREATE
-            | IN_MASK_ADD
-            | IN_ISDIR
-            | IN_ONESHOT;
-        if mask & IN_ALL_EVENTS == 0
-            || mask & !allowed != 0
-            || mask & (IN_MASK_ADD | IN_MASK_CREATE) == IN_MASK_ADD | IN_MASK_CREATE
-        {
-            return Err(Errno::Inval);
-        }
-        let stored = mask & (IN_ALL_EVENTS | IN_ONLYDIR | IN_DONT_FOLLOW | IN_EXCL_UNLINK | IN_ONESHOT);
+        let mask = check_mask(mask)?;
+        let stored = mask & STORED_BITS;
         if let Some(w) = self.watches.iter_mut().find(|w| w.key == key) {
             if mask & IN_MASK_CREATE != 0 {
                 return Err(Errno::Exist);
@@ -245,23 +274,23 @@ impl<K: Eq> Inotify<K> {
             return Ok(w.wd);
         }
         let a = &self.user.0;
-        if a.watches.load(Ordering::Relaxed) >= a.limits.max_user_watches {
-            return Err(Errno::NoSpace);
-        }
         self.watches.try_reserve(1).map_err(|_| Errno::NoMem)?;
         // inotify_idr_add uses cyclic allocation, beginning at 1. Freed holes
         // are not reused until wrap; pending events do not reserve descriptors.
         let mut wd = self.last_wd;
+        let start = if wd == i32::MAX { 1 } else { wd + 1 };
         loop {
             wd = if wd == i32::MAX { 1 } else { wd + 1 };
             if !self.watches.iter().any(|w| w.wd == wd) {
                 break;
             }
-            if wd == self.last_wd {
+            if (if wd == i32::MAX { 1 } else { wd + 1 }) == start {
                 return Err(Errno::NoSpace);
             }
         }
-        charge(&a.watches, a.limits.max_user_watches).map_err(|_| Errno::NoSpace)?;
+        if !charge(&a.watches, a.limits.max_user_watches) {
+            return Err(Errno::NoSpace);
+        }
         self.watches.push(Watch { key, wd, mask: stored });
         self.last_wd = wd;
         Ok(wd)
@@ -270,43 +299,57 @@ impl<K: Eq> Inotify<K> {
     /// Queue overflow may replace that notification, but removal still occurs.
     pub fn remove_watch(&mut self, wd: i32) -> Result<Delivery, Errno> {
         let i = self.watches.iter().position(|w| w.wd == wd).ok_or(Errno::Inval)?;
-        self.watches.swap_remove(i);
-        self.user.0.watches.fetch_sub(1, Ordering::Relaxed);
-        Ok(self.enqueue(Event::special(wd, IN_IGNORED)))
+        Ok(self.remove_at(i))
     }
-    /// Deliver an already prepared VFS event after watch-mask filtering.
+    fn remove_at(&mut self, i: usize) -> Delivery {
+        let wd = self.watches.swap_remove(i).wd;
+        self.user.0.watches.fetch_sub(1, Ordering::Relaxed);
+        self.enqueue(Event::special(wd, IN_IGNORED))
+    }
+    /// Filters against the watch mask (plus IN_UNMOUNT), then queues.
     /// The adapter supplies the same cookie to both rename halves, even across
     /// instances. ISDIR is metadata, not a matching bit. One-shot watches are
     /// removed after a matching event, including merged or overflowed events
     /// (`inotify_handle_inode_event`). EXCL_UNLINK filtering is the VFS's job.
     /// For inode deletion/unmount, the VFS delivers DELETE_SELF/UNMOUNT then
-    /// calls remove_watch to destroy the mark and emit IGNORED.
-    pub fn deliver(&mut self, event: Event) -> Delivery {
-        let Some(w) = self.watch(event.wd) else {
-            return Delivery::Filtered;
+    /// calls remove_watch to emit IGNORED unless `removed` reports that the
+    /// one-shot watch was already removed. Remove that descriptor from the index.
+    pub fn deliver(&mut self, event: Event) -> Delivered {
+        let Some(i) = self.watches.iter().position(|w| w.wd == event.wd) else {
+            return Delivered { delivery: Delivery::Filtered, removed: None };
         };
+        let w = &self.watches[i];
         if event.mask & (w.mask & IN_ALL_EVENTS | IN_UNMOUNT) == 0 {
-            return Delivery::Filtered;
+            return Delivered { delivery: Delivery::Filtered, removed: None };
         }
         let remove = w.mask & IN_ONESHOT != 0;
         let wd = event.wd;
         let result = self.enqueue(event);
-        if remove {
-            let _ = self.remove_watch(wd);
+        let removed = if remove { Some((wd, self.remove_at(i))) } else { None };
+        Delivered { delivery: result, removed }
+    }
+    /// Report an adapter event-allocation failure. Leaves one-shot watches
+    /// intact, as Linux does when event allocation fails before delivery.
+    /// Never allocates; repeated overflow shares the pending marker.
+    pub fn queue_overflow(&mut self) -> Delivery {
+        if !self.overflow {
+            self.queue.push_back(Event::special(-1, IN_Q_OVERFLOW));
+            self.overflow = true;
         }
-        result
+        Delivery::Overflow
     }
     fn enqueue(&mut self, event: Event) -> Delivery {
         // fsnotify_add_event checks capacity BEFORE calling inotify_merge.
-        if self.queue.len() >= self.limit {
-            if !self.overflow {
-                self.queue.push_back(Event::special(-1, IN_Q_OVERFLOW));
-                self.overflow = true;
-            }
-            return Delivery::Overflow;
+        if self.queue.len() >= self.user.0.limits.max_queued_events {
+            return self.queue_overflow();
         }
         if self.queue.back().is_some_and(|last| last.merges(&event)) {
             return Delivery::Merged;
+        }
+        // Preserve one spare slot until the overflow marker occupies it.
+        // Reserve for this event plus that spare, not the configured limit.
+        if self.queue.try_reserve(if self.overflow { 1 } else { 2 }).is_err() {
+            return self.queue_overflow();
         }
         self.queue.push_back(event);
         Delivery::Queued
@@ -323,6 +366,8 @@ impl<K: Eq> Inotify<K> {
     /// record that does not fit yields EINVAL without dequeue; after progress
     /// it yields a short successful read. An empty queue yields EAGAIN (the
     /// adapter can wait), including a zero-length buffer, as Linux does.
+    /// Records are dequeued before the adapter copies out to userspace; an
+    /// EFAULT during that copy loses those events, as on Linux.
     pub fn read(&mut self, out: &mut [u8]) -> Result<usize, Errno> {
         if !self.readable() {
             return Err(Errno::WouldBlock);
@@ -335,8 +380,8 @@ impl<K: Eq> Inotify<K> {
                 }
                 break;
             }
-            used += event.encode(&mut out[used..])?;
-            if event.mask == IN_Q_OVERFLOW {
+            used += event.encode(&mut out[used..]).expect("record size checked above");
+            if event.wd == -1 && event.mask & IN_Q_OVERFLOW != 0 {
                 self.overflow = false;
             }
             self.queue.pop_front();
@@ -353,16 +398,16 @@ impl<K> Drop for Inotify<K> {
 }
 
 /// Global rename-cookie sequence (`fsnotify_get_cookie`), shared by the
-/// adapter across all instances. Zero is reserved for non-rename events.
+/// adapter across all instances. Unlike Linux, zero is skipped.
 #[derive(Debug, Default)]
-pub struct Cookies(u32);
+pub struct Cookies(AtomicU32);
 impl Cookies {
-    pub fn next_cookie(&mut self) -> u32 {
-        self.0 = self.0.wrapping_add(1);
-        if self.0 == 0 {
-            self.0 = 1;
-        }
-        self.0
+    pub fn next_cookie(&self) -> u32 {
+        let previous = self
+            .0
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.wrapping_add(1).max(1)))
+            .expect("cookie update always succeeds");
+        previous.wrapping_add(1).max(1)
     }
 }
 
