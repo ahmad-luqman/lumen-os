@@ -368,7 +368,8 @@ pub struct Thread {
     reaped: AtomicBool,
     /// Shared by a Linux run and its clones, including fork children. Counts
     /// exits begun before Linux publishes completion, until scheduler cleanup.
-    exit_group: Option<Arc<AtomicUsize>>,
+    exit_fence: Option<Arc<ExitFence>>,
+    /// Set once by begin, so a scheduler thread counts at most once.
     exit_started: AtomicBool,
     /// Joiners waiting for `reaped`.
     exited: WaitQueue,
@@ -502,8 +503,8 @@ impl Thread {
             stack: SpinLock::new(stack),
             entry: SpinLock::new(entry),
             reaped: AtomicBool::new(false),
-            exit_group: if user_is_present {
-                Some(current().and_then(|t| t.exit_group.clone()).unwrap_or_else(|| Arc::new(AtomicUsize::new(0))))
+            exit_fence: if user_is_present {
+                Some(current().and_then(|t| t.exit_fence.clone()).unwrap_or_else(|| Arc::new(ExitFence::new())))
             } else {
                 None
             },
@@ -1603,17 +1604,15 @@ impl JoinHandle {
         t.reaped.load(Ordering::Acquire) && FINISHING[t.cpu()].load(Ordering::Acquire) != t.id
     }
 
-    /// Join the runner, then fence cleanup of clones that have already
-    /// published Linux exit. Live orphan children are deliberately not joined.
+    /// Join the runner, then wait for clones and fork descendants that have
+    /// begun exit (entered `take_current`). Live fork children that have not
+    /// begun exit are deliberately not waited for. As with `join`, callers
+    /// must hold no locks and must not run in interrupt context.
     pub fn join_exits(self) {
-        let group = self.thread.exit_group.clone();
+        let fence = self.thread.exit_fence.clone();
         self.join();
-        if let Some(group) = group {
-            while group.load(Ordering::Acquire) != 0 {
-                #[cfg(feature = "ktest")]
-                EXIT_FENCE_WAITING.store(current().expect("joining thread").id, Ordering::Release);
-                yield_now();
-            }
+        if let Some(fence) = fence {
+            fence.wait();
         }
     }
 
@@ -2329,7 +2328,8 @@ fn finish_switch(cpu: usize) {
     // thread's id (never its own). Release, so that a later id carries the
     // clearing's ordering too.
     FINISHING[cpu].store(prev.id, Ordering::Release);
-    let exit_group = prev.exit_started.load(Ordering::Relaxed).then(|| prev.exit_group.clone()).flatten();
+    // Relaxed suffices: this CPU owns the completed outgoing context save.
+    let exit_fence = prev.exit_started.load(Ordering::Relaxed).then(|| prev.exit_fence.clone()).flatten();
     let stack = prev.stack.lock().take();
     drop(stack);
     prev.reaped.store(true, Ordering::Release);
@@ -2345,9 +2345,9 @@ fn finish_switch(cpu: usize) {
     // Must stay after `drop(released)`: a drop guard for this clear would run
     // before `released` drops (locals drop in reverse order), reopening #183.
     FINISHING[cpu].store(0, Ordering::Release);
-    if let Some(group) = exit_group {
+    if let Some(group) = exit_fence {
         // After stack, waiters and scheduler reference, never at Linux unlink.
-        group.fetch_sub(1, Ordering::Release);
+        group.retire();
     }
 }
 
@@ -6122,15 +6122,60 @@ crate::ktest!(
     }
 );
 
+/// Scheduler cleanup shared by a user runner and its descendants.
+struct ExitFence {
+    pending: AtomicUsize,
+    waiters: WaitQueue,
+}
+
+impl ExitFence {
+    fn new() -> Self {
+        Self { pending: AtomicUsize::new(0), waiters: WaitQueue::new() }
+    }
+
+    fn begin(&self, started: &AtomicBool) {
+        if !started.swap(true, Ordering::Relaxed) {
+            self.pending.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn retire(&self) {
+        // finish_switch already wakes joiners here, with no scheduler lock held.
+        if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.waiters.wake_all();
+        }
+    }
+
+    fn wait(&self) {
+        #[cfg(feature = "ktest")]
+        EXIT_FENCE_WAITING.store(current().expect("joining thread").id, Ordering::Release);
+        let mut last_warned = crate::time::now_ns();
+        while self.pending.load(Ordering::Acquire) != 0 {
+            let deadline = last_warned.saturating_add(lumen_time::NS_PER_SEC);
+            self.waiters.wait_until_or_deadline(deadline, || self.pending.load(Ordering::Acquire) == 0);
+            let now = crate::time::now_ns();
+            let pending = self.pending.load(Ordering::Acquire);
+            if pending != 0 && now.saturating_sub(last_warned) >= lumen_time::NS_PER_SEC {
+                log::warn!(target: "sched", "exit fence waiting for {pending} still-exiting threads");
+                last_warned = now;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn pending_user_exits() -> usize {
+    current().and_then(|t| t.exit_fence.clone()).map_or(0, |f| f.pending.load(Ordering::Acquire))
+}
+
 /// Register cleanup before unlink/status/clear-child-tid can release a waiter.
 /// A kernel test may detach several Linux identities on one scheduler thread;
 /// that thread still has only one stack to retire.
 pub(crate) fn begin_user_exit() {
     let thread = current().expect("Linux exit on a scheduler thread");
-    if let Some(group) = &thread.exit_group
-        && !thread.exit_started.swap(true, Ordering::Relaxed)
-    {
-        group.fetch_add(1, Ordering::Release);
+    debug_assert!(current_user_thread().is_none() || thread.exit_fence.is_some(), "Linux thread without exit fence");
+    if let Some(fence) = &thread.exit_fence {
+        fence.begin(&thread.exit_started);
     }
 }
 
@@ -6139,14 +6184,15 @@ static EXIT_FENCE_WAITING: AtomicU64 = AtomicU64::new(0);
 
 crate::ktest!(
     fn linux_exit_fences_a_detached_siblings_stack() {
-        use crate::mm::frame::{self, Kind};
+        use crate::mm::stack::{STACK_SIZE, live_frames};
         use crate::{kassert, kassert_eq};
+        use lumen_mm::FRAME_SIZE;
         let cpu = arch::cpu_index();
         let other = (0..MAX_CPUS).find(|&c| c != cpu && running_on(c)).ok_or("needs two CPUs")?;
         let release = Arc::new(AtomicBool::new(false));
         let detached = Arc::new(AtomicBool::new(false));
         let child_slot = Arc::new(SpinLock::new(None));
-        let stacks_before = frame::usage().kinds[Kind::KernelStack as usize];
+        let stacks_before = live_frames();
         let space = Arc::new(AddressSpace::new().map_err(|_| "address space")?);
         let (go, ready, slot) = (release.clone(), detached.clone(), child_slot.clone());
         let child_space = space.clone();
@@ -6170,13 +6216,20 @@ crate::ktest!(
         root.join();
         let child = child_slot.lock().take().ok_or("child result")?.map_err(|_| "child spawn")?;
         let reached = yield_until(|| detached.load(Ordering::Acquire));
-        let pending = fence.thread.exit_group.as_ref().expect("user group").load(Ordering::Acquire);
-        let stacks_held = frame::usage().kinds[Kind::KernelStack as usize];
+        // pending == 1 relies on kmain being pinned to CPU 0 with the root.
+        let pending = fence.thread.exit_fence.as_ref().expect("user group").pending.load(Ordering::Acquire);
+        let stacks_held = live_frames();
         let done = Arc::new(AtomicBool::new(false));
         let reported = done.clone();
+        let ordered = Arc::new(SpinLock::new(None));
+        let seen = ordered.clone();
         EXIT_FENCE_WAITING.store(0, Ordering::Release);
         let waiter = spawn_test(cpu, "exit-fence", move || {
-            fence.join_exits();
+            crate::user::join_and_count_frames(fence, || ());
+            *seen.lock() = Some((|| -> crate::ktest::TestResult {
+                kassert_eq!(live_frames(), stacks_before + (STACK_SIZE / FRAME_SIZE) as usize);
+                Ok(())
+            })());
             reported.store(true, Ordering::Release);
         });
         let waiting =
@@ -6187,12 +6240,38 @@ crate::ktest!(
         if let Ok(waiter) = waiter {
             join_bounded(waiter)?;
         }
-        let stacks_after_fence = frame::usage().kinds[Kind::KernelStack as usize];
+        let stacks_after_fence = live_frames();
         join_bounded(child)?;
-        kassert!(reached && waiting && !premature && done.load(Ordering::Acquire));
+        kassert!(reached);
+        kassert!(waiting);
+        kassert!(!premature);
+        kassert!(done.load(Ordering::Acquire));
+        ordered.lock().take().ok_or("waiter assertion")??;
         kassert_eq!(pending, 1);
-        kassert_eq!(stacks_held - stacks_before, 16);
+        kassert_eq!(stacks_held, stacks_before + (STACK_SIZE / FRAME_SIZE) as usize);
         kassert_eq!(stacks_after_fence, stacks_before);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn exit_fence_counts_each_scheduler_thread_once() {
+        use crate::kassert_eq;
+        let fence = ExitFence::new();
+        let started = AtomicBool::new(false);
+        fence.begin(&started);
+        fence.begin(&started);
+        kassert_eq!(fence.pending.load(Ordering::Acquire), 1);
+        fence.retire();
+        kassert_eq!(fence.pending.load(Ordering::Acquire), 0);
+        let space = Arc::new(AddressSpace::new().map_err(|_| "address space")?);
+        let root = spawn_user_pinned_on(arch::cpu_index(), "no-exit", space, || {
+            drop(detach_user_space());
+        })
+        .map_err(|_| "spawn")?;
+        let fence = root.thread.exit_fence.clone().ok_or("exit fence")?;
+        root.join();
+        kassert_eq!(fence.pending.load(Ordering::Acquire), 0);
         Ok(())
     }
 );

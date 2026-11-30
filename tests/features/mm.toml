@@ -215,11 +215,12 @@ tests = [
 ]
 
 [[feature]]
-name = "Linux exit frame accounting fences detached clone stacks and diagnoses frame kinds (#557)"
+name = "Linux exit frame accounting fences detached clone stacks and counts live kernel-stack frames (#557)"
 milestone = "M8"
 tests = [
     "ktest:lumen_kernel::sched::linux_exit_fences_a_detached_siblings_stack",
-    "ktest:lumen_kernel::mm::frame::frame_kinds_follow_ownership",
+    "ktest:lumen_kernel::sched::exit_fence_counts_each_scheduler_thread_once",
+    "ktest:lumen_kernel::linux::process::take_current_registers_exit_until_stack_retirement",
     "scenario:test_linux_proc::test_futex_and_pthread_mutex_stress",
     "scenario:test_linux_vm::test_cross_cpu_munmap_and_mprotect_shootdown",
 ]

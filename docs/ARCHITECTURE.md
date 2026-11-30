@@ -6531,19 +6531,26 @@ that arm); `exit_group` (231) and a fatal signal end the group:
    `ExitStatus::Killed { core: false }`: Lumen writes no core dump, and
    Linux sets the core bit only when one was written.
 
+Tested by `scenario:test_linux_proc::test_fork_wait_and_exit_status`
+(section 15).
+
 The shell's frame-accounting boundary additionally fences scheduler cleanup
-(#557). User scheduler threads share an exit counter with their clones,
+(#557). User scheduler threads share an `ExitFence` counter with their clones,
 including fork children. `take_current` increments it before robust-list and
 clear-child-tid wakes or process unlink can publish completion; `finish_switch`
 decrements it only after freeing the stack, join waiters and scheduler reference.
 `run_elf_process` uses `JoinHandle::join_exits`: join the original runner, then
 wait for this counter to reach zero. This covers siblings that have left the
 Linux process table but still execute on their 64 KiB kernel stacks. It does
-not join still-live orphan children or subtract retained caches from frame
-counts. `linux::run_exec` logs nonzero differences by physical frame kind.
+not join live fork children that have not begun exit or subtract retained caches
+from frame counts. `join_exits` requires no locks held and thread context, like
+`join`. `run_ring3_program` uses the same fence. `linux::run_exec` logs nonzero
+differences alongside the live kernel-stack frame counter and heap page-table
+frames; no per-frame kind table or tagging is needed.
 
-Tested by `scenario:test_linux_proc::test_fork_wait_and_exit_status`
-(section 15).
+Tested by `ktest:lumen_kernel::sched::linux_exit_fences_a_detached_siblings_stack`,
+`ktest:lumen_kernel::sched::exit_fence_counts_each_scheduler_thread_once` and
+`ktest:lumen_kernel::linux::process::take_current_registers_exit_until_stack_retirement`.
 
 Every sender of a signal runs in thread context with interrupts on
 (syscalls, the fault path once it has turned interrupts on, the tty input

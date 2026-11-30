@@ -397,7 +397,7 @@ fn run_exec(
     let (warm, _) = exec.load(argv, &envp, execfn).map_err(RunError::Load)?;
     warm.teardown();
     drop(warm);
-    let before = frame::usage();
+    let before = frame::free_frames();
     let (space, prog) = exec.load(argv, &envp, execfn).map_err(RunError::Load)?;
     let space = Arc::new(space);
     let exe_path = exec.exe_path();
@@ -406,14 +406,20 @@ fn run_exec(
     } else {
         ThreadName::new(module_name)
     };
-    let exit = run_elf_process(thread_name, space, prog.entry, prog.rsp, io, exe_path).map_err(RunError::Run)?;
-    let after = frame::usage();
-    let leaked = before.free as i64 - after.free as i64;
+    let (exit, frames_after) =
+        run_elf_process(thread_name, space, prog.entry, prog.rsp, io, exe_path).map_err(RunError::Run)?;
+    let leaked = before as i64 - frames_after as i64;
     if leaked != 0 {
-        let delta: [i64; 6] = core::array::from_fn(|i| after.kinds[i] as i64 - before.kinds[i] as i64);
-        log::info!(target: "linux::frames",
-            "leaked_frames={leaked} delta other={} page_table={} user={} kernel_stack={} heap={} page_cache={} before={:?} after={:?}",
-            delta[0], delta[1], delta[2], delta[3], delta[4], delta[5], before.kinds, after.kinds);
+        use core::sync::atomic::{AtomicU64, Ordering};
+        static LAST: AtomicU64 = AtomicU64::new(0);
+        let now = crate::time::now_ns();
+        let last = LAST.load(Ordering::Relaxed);
+        if (last == 0 || now.saturating_sub(last) >= lumen_time::NS_PER_SEC)
+            && LAST.compare_exchange(last, now.max(1), Ordering::Relaxed, Ordering::Relaxed).is_ok()
+        {
+            log::info!(target: "linux::frames", "leaked_frames={leaked} live_kernel_stack_frames={} heap_pt_frames={}",
+                crate::mm::stack::live_frames(), crate::mm::paging::heap_pt_frames());
+        }
     }
     Ok((exit, leaked))
 }

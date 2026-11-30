@@ -53,47 +53,6 @@ pub const FRAMEBUFFER: &str = "framebuffer";
 pub const ACPI_TABLE: &str = "acpi table";
 pub const BITMAP: &str = "frame bitmap";
 pub const REFCOUNTS: &str = "frame refcounts";
-const KINDS: &str = "frame kinds";
-
-/// Diagnostic ownership only; never grants permission to map or free a frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Kind {
-    Other,
-    PageTable,
-    User,
-    KernelStack,
-    Heap,
-    PageCache,
-}
-const KIND_COUNT: usize = 6;
-
-/// One coherent allocator snapshot. Categories count physical frames, not refs.
-#[derive(Clone, Copy, Debug)]
-pub struct Usage {
-    pub free: usize,
-    pub kinds: [usize; KIND_COUNT],
-}
-
-pub fn usage() -> Usage {
-    let guard = STATE.lock();
-    let state = guard.as_ref().expect("frames initialized");
-    let mut kinds = state.kind_counts;
-    kinds[0] = state.frames.owned_frames() - state.frames.free_frames() - kinds[1..].iter().sum::<usize>();
-    Usage { free: state.frames.free_frames(), kinds }
-}
-
-/// Label an allocated frame; ownership still comes from the allocator token.
-pub fn classify(frame: PhysFrame, kind: Kind) {
-    let mut guard = STATE.lock();
-    let state = guard.as_mut().expect("frames initialized");
-    assert!(
-        state.frames.is_owned(frame.as_u64()) && !state.frames.is_free(frame.as_u64()),
-        "classifying an unowned frame"
-    );
-    state.set_kind(frame, kind);
-}
-
 const NOTHING_ALLOCATED: &str = "nothing is allocated during init";
 
 /// A named physical range the allocator must never hand out.
@@ -137,23 +96,9 @@ struct State {
     reserved: Reservations,
     /// Lowest value `frames.free_frames()` has reached since [`init`].
     min_free: usize,
-    kinds: &'static mut [u8],
-    kind_counts: [usize; KIND_COUNT],
 }
 
 impl State {
-    fn set_kind(&mut self, frame: PhysFrame, kind: Kind) {
-        let index = ((frame.as_u64() - self.frames.span().start()) / FRAME_SIZE) as usize;
-        let old = self.kinds[index] as usize;
-        if old != 0 {
-            self.kind_counts[old] -= 1;
-        }
-        self.kinds[index] = kind as u8;
-        if kind != Kind::Other {
-            self.kind_counts[kind as usize] += 1;
-        }
-    }
-
     fn note_low_water(&mut self) {
         let free = self.frames.free_frames();
         if free < self.min_free {
@@ -350,20 +295,11 @@ pub fn init(hhdm: u64) {
     };
     let table = RefTable::new(span, ref_storage).expect("refcount storage sized for span");
     *REFS.lock() = Some(table);
-    let kind_range = place_boot_array(entries, &mut reserved, KINDS, slots as u64);
-    // SAFETY: place_boot_array found unused, HHDM-mapped usable RAM, disjoint
-    // from every reservation and boot table. Init runs once; the named
-    // reservation keeps the array alive forever. Only STATE accesses it.
-    let kinds = unsafe {
-        let ptr = (hhdm + kind_range.start()) as *mut u8;
-        core::ptr::write_bytes(ptr, 0, slots);
-        core::slice::from_raw_parts_mut(ptr, slots)
-    };
     for r in reserved.as_slice() {
         let taken = frames.reserve(r.range).expect(NOTHING_ALLOCATED);
         // Live memory inside a `usable` entry means the map's labels are
         // wrong: worth knowing, though the reservation already protects it.
-        if taken > 0 && ![NULL_FRAME, BITMAP, REFCOUNTS, KINDS].contains(&r.name) {
+        if taken > 0 && ![NULL_FRAME, BITMAP, REFCOUNTS].contains(&r.name) {
             warn!(target: "mem", "{} {} was in usable memory", r.name, r.range);
         }
     }
@@ -387,7 +323,7 @@ pub fn init(hhdm: u64) {
     let held = ram.checked_sub(free as u64).expect("allocator owns more frames than the map has RAM");
     info!(target: "mem", "frames: {free} usable, {held} reserved");
 
-    *STATE.lock() = Some(State { frames, reserved, min_free: free, kinds, kind_counts: [0; KIND_COUNT] });
+    *STATE.lock() = Some(State { frames, reserved, min_free: free });
 }
 
 fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator<'static>) -> R) -> R {
@@ -458,11 +394,7 @@ pub fn alloc_contiguous(count: usize, align_frames: usize) -> Option<PhysFrame> 
 /// `paging::map` mapping does (an owned frame is what lets `map` be safe).
 pub unsafe fn free(f: PhysFrame) -> Result<(), FreeError> {
     assert_uncounted(refs(), f);
-    let mut guard = STATE.lock();
-    let state = guard.as_mut().expect("frames initialized");
-    state.frames.free(f.as_u64())?;
-    state.set_kind(f, Kind::Other);
-    Ok(())
+    with_frames(|a| a.free(f.as_u64()))
 }
 
 /// Return `count` frames from [`alloc_contiguous`], all or nothing.
@@ -476,13 +408,7 @@ pub unsafe fn free_contiguous(first: PhysFrame, count: usize) -> Result<(), Free
     for f in (0..count).map_while(|i| first.as_u64().checked_add(i as u64 * FRAME_SIZE).and_then(PhysFrame::from_u64)) {
         assert_uncounted(table, f);
     }
-    let mut guard = STATE.lock();
-    let state = guard.as_mut().expect("frames initialized");
-    state.frames.free_contiguous(first.as_u64(), count)?;
-    for i in 0..count {
-        state.set_kind(frame(first.as_u64() + i as u64 * FRAME_SIZE), Kind::Other);
-    }
-    Ok(())
+    with_frames(|f| f.free_contiguous(first.as_u64(), count))
 }
 
 fn assert_uncounted(table: RefTable<'_>, f: PhysFrame) {
@@ -506,7 +432,6 @@ impl UserFrame {
 
     /// Transfer an exclusively owned kernel frame into user accounting.
     pub(super) fn from_owned(owned: OwnedFrame) -> Self {
-        classify(owned.frame(), Kind::User);
         refs().set_one(owned.frame()).expect("a kernel-owned frame is uncounted");
         Self(owned.into_raw())
     }
@@ -558,7 +483,6 @@ impl Drop for UserFrame {
 /// Allocate a zero-filled user frame with count one, released on drop.
 pub(super) fn alloc_user() -> Option<UserFrame> {
     let f = alloc_zeroed()?;
-    classify(f, Kind::User);
     refs().set_one(f).expect("a freshly allocated frame is uncounted");
     Some(UserFrame(f))
 }
@@ -1107,9 +1031,7 @@ crate::ktest!(
     fn named_reservations_are_complete() {
         use self::checks::*;
         use crate::kassert_eq;
-        for name in
-            [NULL_FRAME, KERNEL_IMAGE, KERNEL_FILE, BOOT_STACK, FRAMEBUFFER, ACPI_TABLE, BITMAP, REFCOUNTS, KINDS]
-        {
+        for name in [NULL_FRAME, KERNEL_IMAGE, KERNEL_FILE, BOOT_STACK, FRAMEBUFFER, ACPI_TABLE, BITMAP, REFCOUNTS] {
             if reservation(name).is_err() {
                 crate::ktest::diag(format_args!("missing reservation '{name}'"));
                 return Err("a named reservation is missing");
@@ -1124,13 +1046,6 @@ crate::ktest!(
         );
         for page in pages(range.start(), range.len()) {
             kassert_eq!(translate(hhdm()? + page).map_err(|_| "refcounts not mapped")?, page);
-            kassert_eq!(is_owned(page), false);
-            kassert_eq!(is_free(page), false);
-        }
-        let kind_range = reservation(KINDS)?;
-        kassert_eq!(kind_range.len(), with_state(|s| RefTable::slots(s.frames.span()) as u64));
-        for page in pages(kind_range.start(), kind_range.len()) {
-            kassert_eq!(translate(hhdm()? + page).map_err(|_| "kinds not mapped")?, page);
             kassert_eq!(is_owned(page), false);
             kassert_eq!(is_free(page), false);
         }
@@ -1647,33 +1562,6 @@ crate::ktest!(
         // (or the new deeper minimum if none was lower).
         drop(outer);
         kassert_eq!(counts().min_free, (before - 12).min(initial.min_free));
-        Ok(())
-    }
-);
-
-crate::ktest!(
-    fn frame_kinds_follow_ownership() {
-        use crate::kassert_eq;
-        let before = usage();
-        let owned = alloc_owned().ok_or("frame")?;
-        classify(owned.frame(), Kind::KernelStack);
-        let held = usage();
-        kassert_eq!(held.free + 1, before.free);
-        kassert_eq!(held.kinds[Kind::KernelStack as usize], before.kinds[Kind::KernelStack as usize] + 1);
-        let user = UserFrame::from_owned(owned);
-        kassert_eq!(usage().kinds[Kind::KernelStack as usize], before.kinds[Kind::KernelStack as usize]);
-        kassert_eq!(usage().kinds[Kind::User as usize], before.kinds[Kind::User as usize] + 1);
-        drop(user);
-        kassert_eq!(usage().kinds, before.kinds);
-        kassert_eq!(usage().free, before.free);
-        // Contiguous frees must clear tags too, including mixed kinds.
-        let run = alloc_contiguous(2, 1).ok_or("contiguous frames")?;
-        classify(run, Kind::PageTable);
-        classify(frame(run.as_u64() + FRAME_SIZE), Kind::PageCache);
-        // SAFETY: this test owns both frames and has published neither.
-        unsafe { free_contiguous(run, 2) }.map_err(|_| "free run")?;
-        kassert_eq!(usage().kinds, before.kinds);
-        kassert_eq!(usage().free, before.free);
         Ok(())
     }
 );

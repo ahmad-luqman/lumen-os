@@ -911,6 +911,7 @@ fn spawn_ring3_on(
 /// console target (`allow_test_syscalls == false`), eligible on every CPU.
 /// `serial_in` serializes migrated readers with COM1 IRQ 4.
 /// `exe_path` is recorded for `/proc/<pid>/exe` (a binary loaded by path).
+/// Returns the exit and free-frame snapshot after fenced runner cleanup.
 #[cfg_attr(feature = "ktest", allow(dead_code))]
 pub fn run_elf_process(
     name: impl Into<ThreadName>,
@@ -919,12 +920,13 @@ pub fn run_elf_process(
     rsp: u64,
     io: ConsoleIo,
     exe_path: Option<Arc<[u8]>>,
-) -> Result<UserExit, &'static str> {
+) -> Result<(UserExit, usize), &'static str> {
     let cpu = arch::cpu_index();
     let (handle, slot) = spawn_ring3_on(cpu, name, space, entry, rsp, None, io, false, Vec::new(), exe_path)?;
-    handle.join_exits();
-    let res = slot.lock().take().expect("linux process finished without RunResult");
-    Ok(res.exit)
+    Ok(join_and_count_frames(handle, move || {
+        let res = slot.lock().take().expect("linux process finished without RunResult");
+        res.exit
+    }))
 }
 
 /// Run raw x86-64 user machine code `code` (with optional `data` mapped at
@@ -954,8 +956,16 @@ fn run_ring3_program(
         stdin,
         None,
     )?;
-    handle.join();
-    Ok(slot.lock().take().expect("user thread finished without RunResult"))
+    let (result, _) =
+        join_and_count_frames(handle, move || slot.lock().take().expect("user thread finished without RunResult"));
+    Ok(result)
+}
+
+/// The runner's frame-accounting boundary: all begun exits have retired stacks.
+pub(crate) fn join_and_count_frames<R>(handle: sched::JoinHandle, finish: impl FnOnce() -> R) -> (R, usize) {
+    handle.join_exits();
+    let result = finish();
+    (result, frame::free_frames())
 }
 
 /// Tiny x86-64 machine-code builder for ring-3 test programs.

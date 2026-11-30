@@ -265,7 +265,6 @@ impl CachePage {
     /// when no frame is free.
     pub(super) fn new_zeroed() -> Result<Self, VfsError> {
         let frame = frame::alloc_owned().ok_or(VfsError::NoMem)?;
-        frame::classify(frame.frame(), frame::Kind::PageCache);
         let ptr = mm::phys_to_virt(frame.frame().start()).as_mut_ptr::<u8>();
         // SAFETY: `frame` is a freshly allocated, uniquely owned 4 KiB RAM frame
         // mapped RW through the HHDM.

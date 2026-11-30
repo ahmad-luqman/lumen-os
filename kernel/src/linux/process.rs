@@ -1758,6 +1758,7 @@ fn warn_due(last: Option<u64>, now: u64) -> bool {
 /// identity. A root runner waits for the group's result after unlinking,
 /// allowing a sibling's exec to complete even when the original leader exits.
 /// The design's exit steps 2 and 3, then the tree:
+/// 0. registers this scheduler thread's exit with the fence;
 /// 1. release robust futexes, then clear and wake clear_child_tid if the mm
 ///    has another thread or process user; take its `Arc<UserThread>` out of scheduler state,
 ///    and its CPU leaves the address space (`sched::detach_user_space`:
@@ -5432,5 +5433,63 @@ crate::ktest!(
             kassert_eq!(parent.rlimit(RlimitKind::Nofile, None), Ok(parent_nofile));
             Ok(())
         })?
+    }
+);
+
+crate::ktest!(
+    fn take_current_registers_exit_until_stack_retirement() {
+        use crate::kassert_eq;
+        for fork in [false, true] {
+            in_test_process(move |_| -> crate::ktest::TestResult {
+                let ready = Arc::new(VforkDone::new());
+                let release = Arc::new(VforkDone::new());
+                let (arrived, go) = (ready.clone(), release.clone());
+                let run = move || {
+                    record_thread_exit(UserExit::Exited(0));
+                    let _ = take_current();
+                    arrived.complete();
+                    go.wait();
+                };
+                let (pid, parked) = if fork {
+                    let (pid, parked) = ktest_fork_child(run)?;
+                    (Some(pid), parked)
+                } else {
+                    let caller = current_thread();
+                    let thread = Arc::new(UserThread::new(Arc::clone(caller.process())));
+                    let parked = ParkedChild::spawn(
+                        "fence-sibling",
+                        caller.process().address_space().unwrap(),
+                        Arc::clone(&thread),
+                        0,
+                        run,
+                    )
+                    .map_err(|_| "spawn sibling")?;
+                    let mut table = PROCS.lock();
+                    let mut state = caller.process().signal.lock();
+                    let init = state.thread_init(caller.tid(), clone_flags(0x10f00, 0).unwrap());
+                    let signals = state.prepare_thread(&thread, init).map_err(|_| "sibling signals")?;
+                    table.link_thread(&thread, signals, &mut state).map_err(|_| "link sibling")?;
+                    (None, parked)
+                };
+                let handle = parked.start();
+                ready.wait();
+                // Real take_current unlinked the identity, but the sibling (or
+                // fork descendant) is still parked on its stack. No sleeps.
+                let pending = sched::pending_user_exits();
+                release.complete();
+                crate::user::join_and_count_frames(handle, || ());
+                let after = sched::pending_user_exits();
+                if let Some(pid) = pid {
+                    let report = wait_child(wait4_request(pid as i32, 0).map_err(|_| "request")?)
+                        .map_err(|_| "wait")?
+                        .ok_or("child status")?;
+                    kassert_eq!(report.status().word(), 0);
+                }
+                kassert_eq!(pending, 1);
+                kassert_eq!(after, 0);
+                Ok(())
+            })??;
+        }
+        Ok(())
     }
 );

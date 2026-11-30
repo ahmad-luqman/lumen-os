@@ -103,7 +103,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   #557: `begin_user_exit`/`join_exits` fence a run's already-exiting clones through
   `finish_switch` (stack and scheduler cleanup), including fork children;
   `linux_exit_fences_a_detached_siblings_stack` holds a detached sibling on
-  another CPU and checks its 16 frames retire before the fence returns.
+  another CPU and checks its stack frames retire before the fence returns;
   `spawn`/`join`, `scope`: threads borrowing from the caller, joined before it returns;
   SMP migration and work-stealing (`spawn_migratable`, `spawn_fork_child`, `affinity`/`set_affinity`, `online_mask`, `nice`/`set_nice`, `cpu_time`, `comm`/`set_current_comm`, #377, #380, #391);
   per-thread ring-3 state (`UserSpaceGuard`, `current_address_space`/`replace_user_space`/`detach_user_space`, `current_user_thread`, `snapshot_user_fpu`/`restore_signal_fpu`, `set_restart_block`/`take_restart_block`);
@@ -170,9 +170,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   on errors; `desktop tick` moves it a minute ahead), its `taskbar` owner thread
   (`lumen.taskbar_wake_delay_ms=` holds back a poke's handling, for the scenarios). `klog.rs`: logger (and the ring `dmesg` reads; ktest kernels: `hold_repeats`, a sweep's repeated lines kept off serial, summarized, #347). `rtc.rs`: the CMOS RTC (`date`, `now_quiet` for pollers; `arch/x86_64/cmos.rs` its ports). `symbols.rs`: symbol lookup.
   `mm/frame.rs`: physical frame allocator, its reservations, `OwnedFrame`,
-  #557: boot-reserved per-frame `Kind` tags and coherent `usage` snapshots
-  (page tables, user data, kernel stacks, heap, page cache, other); tags
-  follow ownership transfers and successful frees, never grant ownership.
+  (#557: `mm/stack.rs::live_frames` counts live kernel-stack frames for leak
+  diagnostics alongside `paging::heap_pt_frames`);
   `Counts::min_free` (free-frame low-water mark; `LowWaterGuard` in ktests, #394);
   `REFS`, one count per frame of the bitmap's span (reserved by name as
   `frame refcounts`; lumen-mm's `RefTable`), and `UserFrame` (#375: a

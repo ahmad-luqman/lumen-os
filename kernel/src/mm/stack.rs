@@ -24,7 +24,7 @@
 //! [`leak`]: KernelStack::leak
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering, compiler_fence};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering, compiler_fence};
 
 use log::{error, warn};
 use lumen_mm::stacks::{Handle, Lost, StackKind, StackRange, StackSlot, StackWindow};
@@ -101,6 +101,14 @@ const _: () = {
         i += 1;
     }
 };
+
+/// Physical frames held by successfully constructed kernel stacks.
+static LIVE_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+/// Frames held by live kernel stacks, including permanent CPU/IST stacks.
+pub fn live_frames() -> usize {
+    LIVE_FRAMES.load(Ordering::Relaxed)
+}
 
 /// [`Fallback`]s so far, by reason ([`Fallback::index`]).
 static FALLBACKS: [AtomicU64; Fallback::ALL.len()] = [const { AtomicU64::new(0) }; Fallback::ALL.len()];
@@ -232,6 +240,7 @@ impl KernelStack {
             unsafe { give_back(slot) };
             return Err(StackError::RegistryFull);
         };
+        LIVE_FRAMES.fetch_add((size / lumen_mm::FRAME_SIZE) as usize, Ordering::Relaxed);
         Ok(KernelStack { slot: Some(slot), handle: Some(handle) })
     }
 
@@ -262,6 +271,7 @@ impl Drop for KernelStack {
         stacks::REGISTRY.unregister(handle);
         // Keep the compiler from moving the unmapping above the retraction.
         compiler_fence(Ordering::SeqCst);
+        let frames = ((slot.range().top - slot.range().bottom) / lumen_mm::FRAME_SIZE) as usize;
         let span = slot.range().span();
         // SAFETY: the stack is ours, and (not leaked) nothing runs on it or
         // points at it. Other CPUs may still cache its translations: its
@@ -270,6 +280,7 @@ impl Drop for KernelStack {
         unsafe { window::unmap_and_free(slot.window(), span) };
         // SAFETY: unmapped just above, on this CPU.
         unsafe { give_back(slot) };
+        LIVE_FRAMES.fetch_sub(frames, Ordering::Relaxed);
     }
 }
 
