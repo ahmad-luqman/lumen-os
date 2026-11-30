@@ -2249,6 +2249,7 @@ def test_mkrootfs_gvisor_builds_deterministic_image_and_rejects_incomplete_build
             (REPO_ROOT / t).stat().st_mtime
             for t in (
                 "Makefile",
+                "tools/fetch-deps.sh",
                 "tools/mkrootfs-gvisor.sh",
                 "tools/ext4-image.sh",
                 "tools/alpine-lock.py",

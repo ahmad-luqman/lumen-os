@@ -7,7 +7,8 @@
 # /usr/local/lib), checks dynamic ELF linkage, and delegates deterministic ext4
 # image assembly (e2fsprogs discovery, mtime/inode normalization, #248 mke2fs
 # flags, #308 signed directory hashes, and e2fsck -fn) to tools/ext4-image.sh
-# (#530).
+# (#530). ROOTFS_SIZE (default 64M) must be `<n>K|M|G` (ext4-image.sh rejects
+# bare block counts and lowercase units).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)

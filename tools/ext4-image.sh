@@ -17,7 +17,8 @@
 # `--check` verifies matched e2fsprogs (mke2fs, e2fsck, debugfs) are available
 # before a caller allocates a staging tree.
 #
-# Exit codes: 2 for usage/argument errors, 1 for runtime/tool failures.
+# Exit codes: 2 for usage/argument errors; non-zero for runtime failures (1 from
+# the script's own checks).
 set -euo pipefail
 
 TOOLS_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -84,7 +85,7 @@ if [[ -z "$LABEL" ]]; then
     echo "$TAG: LABEL must be non-empty" >&2
     exit 2
 fi
-LABEL_BYTES=$(printf '%s' "$LABEL" | wc -c)
+LABEL_BYTES=$(( $(printf '%s' "$LABEL" | wc -c) ))
 if (( LABEL_BYTES > 16 )); then
     echo "$TAG: LABEL '$LABEL' exceeds 16 bytes ($LABEL_BYTES bytes)" >&2
     exit 2
