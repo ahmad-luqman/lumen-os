@@ -52,8 +52,13 @@ pub use general::ARCH_SET_FS;
 pub const ARCH_GET_FS: u32 = 0x1003;
 
 /// Linux x86-64 `struct ifreq` / `struct ifconf` layout and ARP hardware-type
-/// constants (`include/uapi/linux/if.h`, `include/uapi/linux/if_arp.h`), pinned
-/// against `linux-raw-sys` in [`netdev_ioctl_abi_constants_match_spec`].
+/// constants (`include/uapi/linux/if.h`, `include/uapi/linux/if_arp.h`).
+///
+/// Field offsets and `IFCONF_LEN` are pinned directly against `linux-raw-sys`
+/// in [`netdev_ioctl_abi_constants_match_spec`]; `IFREQ_LEN` (`40`) is
+/// derived as `IFNAMSIZ + sizeof(struct ifmap)` because `linux-raw-sys` 0.12.1
+/// substitutes 128-byte `__kernel_sockaddr_storage` for 16-byte `struct
+/// sockaddr`, inflating its `net::ifreq` to 144 bytes.
 pub mod ifreq {
     /// Interface name buffer size including trailing NUL (`IFNAMSIZ`).
     pub const IFNAMSIZ: usize = 16;
@@ -69,6 +74,14 @@ pub mod ifreq {
     pub const IFCONF_LEN_OFFSET: usize = 0;
     /// Byte offset of `ifconf::ifc_ifcu` (`*mut ifreq` / `*mut c_char`).
     pub const IFCONF_BUF_OFFSET: usize = 8;
+    /// Byte size of UAPI `struct sockaddr` / `struct sockaddr_in` inside `ifreq::ifr_ifru`.
+    pub const SOCKADDR_LEN: usize = 16;
+    /// Byte offset of `sa_family` / `sin_family` within `struct sockaddr` / `sockaddr_in`.
+    pub const SOCKADDR_FAMILY_OFFSET: usize = 0;
+    /// Byte offset of `sa_data` within `struct sockaddr`.
+    pub const SOCKADDR_DATA_OFFSET: usize = 2;
+    /// Byte offset of `sin_addr` within `struct sockaddr_in`.
+    pub const SOCKADDR_IN_ADDR_OFFSET: usize = 4;
     /// Hardware address family for Ethernet (`include/uapi/linux/if_arp.h`).
     pub const ARPHRD_ETHER: u16 = 1;
     /// Hardware address family for loopback (`include/uapi/linux/if_arp.h`).
@@ -1603,35 +1616,30 @@ crate::ktest!(
         crate::kassert_eq!(ioctl::SIOCGIFINDEX, 0x8933);
         crate::kassert_eq!(errno::ENODEV, 19);
 
-        // Netdevice flags and ARP hardware types (`linux/if.h`, `linux/if_arp.h`).
+        // Netdevice flags (`linux/if.h`).
         crate::kassert_eq!(net::net_device_flags::IFF_UP as i16, 0x0001);
         crate::kassert_eq!(net::net_device_flags::IFF_BROADCAST as i16, 0x0002);
         crate::kassert_eq!(net::net_device_flags::IFF_LOOPBACK as i16, 0x0008);
         crate::kassert_eq!(net::net_device_flags::IFF_RUNNING as i16, 0x0040);
         crate::kassert_eq!(net::net_device_flags::IFF_MULTICAST as i16, 0x1000);
-        crate::kassert_eq!(ifreq::ARPHRD_ETHER, 1);
-        crate::kassert_eq!(ifreq::ARPHRD_LOOPBACK, 772);
 
-        // `struct ifreq` and `struct ifconf` x86-64 wire layouts.
+        // `struct ifreq`, `struct ifconf`, and embedded `struct sockaddr_in` layouts.
         // Note: `linux-raw-sys` 0.12.1 substitutes 128-byte `__kernel_sockaddr_storage`
         // for 16-byte UAPI `struct sockaddr`, inflating `net::ifreq` to 144 bytes;
         // real Linux x86-64 `struct ifreq` is `IFNAMSIZ (16) + sizeof(struct ifmap) (24) = 40`.
         crate::kassert_eq!(net::IFNAMSIZ as usize, ifreq::IFNAMSIZ);
-        crate::kassert_eq!(ifreq::IFNAMSIZ, 16);
         crate::kassert_eq!(size_of::<net::ifmap>(), 24);
         crate::kassert_eq!(size_of::<net::if_settings>(), 16);
         crate::kassert_eq!(ifreq::IFNAMSIZ + size_of::<net::ifmap>(), ifreq::IFREQ_LEN);
-        crate::kassert_eq!(ifreq::IFREQ_LEN, 40);
         crate::kassert_eq!(offset_of!(net::ifreq, ifr_ifrn), ifreq::IFREQ_NAME_OFFSET);
-        crate::kassert_eq!(ifreq::IFREQ_NAME_OFFSET, 0);
         crate::kassert_eq!(offset_of!(net::ifreq, ifr_ifru), ifreq::IFREQ_DATA_OFFSET);
-        crate::kassert_eq!(ifreq::IFREQ_DATA_OFFSET, 16);
         crate::kassert_eq!(size_of::<net::ifconf>(), ifreq::IFCONF_LEN);
-        crate::kassert_eq!(ifreq::IFCONF_LEN, 16);
         crate::kassert_eq!(offset_of!(net::ifconf, ifc_len), ifreq::IFCONF_LEN_OFFSET);
-        crate::kassert_eq!(ifreq::IFCONF_LEN_OFFSET, 0);
         crate::kassert_eq!(offset_of!(net::ifconf, ifc_ifcu), ifreq::IFCONF_BUF_OFFSET);
-        crate::kassert_eq!(ifreq::IFCONF_BUF_OFFSET, 8);
+        crate::kassert_eq!(size_of::<net::sockaddr_in>(), ifreq::SOCKADDR_LEN);
+        crate::kassert_eq!(offset_of!(net::sockaddr_in, sin_family), ifreq::SOCKADDR_FAMILY_OFFSET);
+        crate::kassert_eq!(offset_of!(net::sockaddr_in, sin_port), ifreq::SOCKADDR_DATA_OFFSET);
+        crate::kassert_eq!(offset_of!(net::sockaddr_in, sin_addr), ifreq::SOCKADDR_IN_ADDR_OFFSET);
 
         Ok(())
     }

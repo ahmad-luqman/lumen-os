@@ -5977,8 +5977,12 @@ The rules every implementor keeps:
 - `ioctl` (16): `FIONBIO` on any descriptor; `FIONREAD` on a socket
   (`SockOps::fionread`: unix, `StreamPair::readable_bytes` or
   `DgramQueue::fionread`; TCP, bytes queued;
-  UDP, the next datagram's length); other socket requests `-ENOTTY` (the census saw
-  only `FIONBIO` and `FIOCLEX`).
+  UDP, the next datagram's length); `TIOCOUTQ`/`SIOCOUTQ` on `AF_UNIX` sockets
+  (`SockOps::tiocoutq`, #541; inet sockets return `-ENOTTY`); read-only
+  netdevice requests (`SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`,
+  `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFCONF`) on any socket, plus
+  `SIOCGIFADDR` and `SIOCGIFNETMASK` on `AF_INET` sockets only (#541); other
+  socket requests `-ENOTTY` (the census saw only `FIONBIO` and `FIOCLEX`).
 - `fcntl`'s `F_SETFL` `O_NONBLOCK` reaches sockets, epoll, eventfd and
   timerfd; sockets refuse `lseek`, `pread64`/`pwrite64` (and `preadv`/
   `pwritev`) with `-ESPIPE`, `mmap` with `-ENODEV`, and reopening through
@@ -6062,7 +6066,11 @@ the rest:
   `udhcpc`; kernel DHCP keeps them out of the gate).
 - **`-EPROTONOSUPPORT`:** inet `SOCK_RAW` beyond ICMP and ICMPv6 echo.
 - **`-ESOCKTNOSUPPORT`:** `SOCK_SEQPACKET` on inet (no SCTP).
-- **`-ENOTTY`:** the `SIOCGIF*`/`SIOCSIF*` requests (no census use).
+- **`-ENOTTY`:** mutating `SIOCSIF*` requests, unsupported `SIOCGIF*` requests,
+  `SIOCGIFADDR`/`SIOCGIFNETMASK` on non-`AF_INET` sockets (Linux serves them
+  only through `inet_ioctl` -> `devinet_ioctl`), and `TIOCOUTQ` on inet sockets
+  (#541 implemented `TIOCOUTQ` on `AF_UNIX` and the read-only `SIOCGIF*` query
+  set for gVisor conformance).
 - **Out-of-band data and `SIGURG`:** `MSG_OOB` as in the table; `SIGURG`
   is never sent.
 

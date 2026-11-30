@@ -597,11 +597,15 @@ impl<F> StreamPair<F> {
         self.send_dir(sender).wmem()
     }
 
-    /// Outbound bytes charged to `sender` (`TIOCOUTQ` / `SIOCOUTQ`, Linux v6.12
-    /// `net/unix/af_unix.c` `unix_ioctl` `sk_wmem_alloc_get(sk)`).
+    /// Outbound bytes charged to `sender` (`TIOCOUTQ` / `SIOCOUTQ`): Lumen's
+    /// analogue of Linux v6.12 `net/unix/af_unix.c` `unix_ioctl`
+    /// `sk_wmem_alloc_get(sk)`.
     ///
-    /// Drops to `0` once the peer consumes all bytes sent by `sender` or closes
-    /// (which purges the peer's receive queue).
+    /// Charges queued payload bytes plus `SEGMENT_OVERHEAD` per segment and
+    /// credits each byte as it is read (deliberate difference from Linux, which
+    /// keeps an skb's full `truesize` charged until the skb is completely
+    /// consumed). Drops to `0` once the peer consumes all bytes sent by
+    /// `sender` or closes (purging the peer's receive queue).
     pub fn outq_len(&self, sender: End) -> usize {
         self.wmem(sender)
     }

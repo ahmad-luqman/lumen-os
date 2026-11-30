@@ -210,11 +210,14 @@ impl SendBudget {
         self.used
     }
 
-    /// Outbound bytes charged to this sender (`TIOCOUTQ` / `SIOCOUTQ`, Linux
-    /// v6.12 `net/unix/af_unix.c` `unix_ioctl` `sk_wmem_alloc_get(sk)`).
+    /// Outbound bytes charged to this sender (`TIOCOUTQ` / `SIOCOUTQ`): Lumen's
+    /// analogue of Linux v6.12 `net/unix/af_unix.c` `unix_ioctl`
+    /// `sk_wmem_alloc_get(sk)`.
     ///
-    /// Drops to `0` once all receivers consume or purge (on close) every
-    /// datagram charged against this budget.
+    /// Charges payload bytes plus [`DGRAM_MAX_MSG_OVERHEAD`] per in-flight
+    /// datagram (standing in for Linux's `skb->truesize`) and drops to `0` once
+    /// all receivers consume or purge (on close) every datagram charged against
+    /// this budget.
     pub const fn outq_len(&self) -> usize {
         self.used()
     }

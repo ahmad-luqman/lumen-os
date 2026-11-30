@@ -603,8 +603,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `fd` holds `open`/`openat`/`lseek` (with `open_fifo`, #386,
   `devpts::open`, #388, #389, and `/proc/<pid>/fd/N` reopen `-ENXIO`
   unless `O_PATH` for anon/socket inodes, #471, #472) and descriptor
-  I/O/`ioctl` (`FIONREAD` on pipes/ttys/sockets, `TIOCOUTQ` on ttys/sockets and
-  read-only netdevice `SIOCGIF*` requests on sockets via `net::stack::netdev_ioctl`, #541, tty requests, routing
+  I/O/`ioctl` (`FIONREAD` on pipes/ttys/sockets, `TIOCOUTQ` on PTYs and
+  `AF_UNIX` sockets, and read-only netdevice `SIOCGIF*` requests via
+  `net::stack::netdev_ioctl` — `SIOCGIFADDR`/`SIOCGIFNETMASK` on `AF_INET` only,
+  `SIOCGIFNAME`/`INDEX`/`FLAGS`/`MTU`/`HWADDR`/`CONF` on every socket family,
+  #541, tty requests, routing
   socket `read`/`write`/`readv`/`writev` to `SockOps`, #472, and eventfd/
   timerfd `read`/`write`/`readv`/`writev` to `AnonObj`, #477) through the table, routing terminals by `VfsInode::is_tty`
   to their tty or the process's `ConsoleIo`, and the syscall ktests'
@@ -667,10 +670,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `PausedWorker::worker_only`, `PausedWorker::enable_inline_lo`, and ktest
   `inline_loopback_wakes_over_32_dirty_receivers`; #559 adds ktest
   `simultaneous_tcp_close_releases_budget_while_keeping_time_wait`; #541 adds
-  `LO_MTU`, `netdev_ioctl` (`SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`,
-  `SIOCGIFMTU`, `SIOCGIFHWADDR`, `SIOCGIFADDR`, `SIOCGIFNETMASK`, `SIOCGIFCONF`)
-  against live `lo`/optional `eth0` snapshots and ktest
-  `netdevice_ioctls_query_interfaces_and_validate_errors`), `net/config.rs` (#475:
+  `LO_MTU`, pure `handle_ifreq`/`encode_ifconf` encoders and `netdev_ioctl`
+  (`SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`,
+  `SIOCGIFCONF` on every socket family; `SIOCGIFADDR`/`SIOCGIFNETMASK` on
+  `AF_INET` only) against live `lo`/optional `eth0` snapshots and ktests
+  `netdevice_ioctls_query_interfaces_and_validate_errors` and
+  `netdevice_ioctl_encoder_handles_eth0_netmasks_and_ifconf_truncation`), `net/config.rs` (#475:
   `lumen.net=` command-line parser `NetConfig`/`StaticConfig`/`ConfigError`
   (`off`, `dhcp`, `<addr>/<prefix>[,gw=<addr>][,dns=<addr>]` with subnet
   network/broadcast and on-link/non-self gateway checks), contiguous

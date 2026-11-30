@@ -2163,7 +2163,8 @@ fn stream_outq_len_tracks_send_partial_read_and_peer_close() {
     assert_eq!(pair.outq_len(End::A), 11 + SEGMENT_OVERHEAD);
     assert_eq!(pair.outq_len(End::B), 0);
 
-    // Partial read by B decreases A's outq_len by the bytes read without dropping to 0.
+    // Partial read by B credits the read bytes under Lumen's per-byte wmem model
+    // (Linux retains an skb's truesize until consumed) without dropping to 0.
     let mut buf = [0u8; 5];
     assert!(matches!(pair.read(End::B, &mut buf, false), StreamRecvOutcome::Data { bytes: 5, .. }));
     assert_eq!(&buf, b"hello");
@@ -2240,7 +2241,8 @@ fn dgram_outq_len_tracks_send_recv_and_peer_close() {
     assert_eq!(recv_q.send_charged(&mut budget, mk_dgram(b"", None, 1, cred, None), true), DgramSendOutcome::Sent(0));
     assert_eq!(budget.outq_len(), (5 + DGRAM_MAX_MSG_OVERHEAD) + DGRAM_MAX_MSG_OVERHEAD);
 
-    // Receiving one datagram and releasing its payload length reduces outq_len accordingly.
+    // Receiving one datagram and calling `release(full_len)` credits both
+    // `full_len` and `DGRAM_MAX_MSG_OVERHEAD`, leaving only the empty datagram.
     let mut buf = [0u8; 16];
     let DgramRecvOutcome::Data { full_len, .. } = recv_q.recv(&mut buf, false) else {
         panic!("expected first datagram");

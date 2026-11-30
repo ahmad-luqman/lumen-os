@@ -407,7 +407,9 @@ pub trait SockOps: Pollable + Send + Sync {
     fn get_opt(&self, opt: SockOpt) -> Result<OptVal, u32>;
     fn fionread(&self) -> Result<usize, u32>;
     /// Outbound bytes sent on this socket and not yet consumed (`TIOCOUTQ` /
-    /// `SIOCOUTQ`). Families that do not model it keep the default `-ENOTTY`.
+    /// `SIOCOUTQ`). Currently implemented for `AF_UNIX`; inet sockets return
+    /// `-ENOTTY` explicitly (Linux v6.12 returns TCP write-queue length / UDP
+    /// `sk_wmem_alloc_get`).
     fn tiocoutq(&self) -> Result<usize, u32> {
         Err(errno::ENOTTY)
     }
@@ -815,6 +817,14 @@ pub(crate) mod ktest_support {
 
     pub const fn neg(code: u32) -> u64 {
         -(code as i64) as u64
+    }
+
+    pub fn read_fd_pair(va: u64) -> Result<(u64, u64), &'static str> {
+        let mut raw = [0u8; 8];
+        crate::user::copy_from_user(&mut raw, va).map_err(|_| "read fd pair")?;
+        let fd0 = u64::from(i32::from_le_bytes(raw[0..4].try_into().expect("4 bytes")) as u32);
+        let fd1 = u64::from(i32::from_le_bytes(raw[4..8].try_into().expect("4 bytes")) as u32);
+        Ok((fd0, fd1))
     }
 
     pub fn put_msghdr(va: u64, hdr: &lumen_sockabi::abi::Msghdr) -> Result<(), &'static str> {

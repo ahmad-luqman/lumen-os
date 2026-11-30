@@ -45,7 +45,8 @@ static TEST_NOW: AtomicU64 = AtomicU64::new(u64::MAX);
 pub const SET_STORAGE_BYTES: usize = 2 * NET_SOCKETS * size_of::<smoltcp::iface::SocketStorage<'static>>();
 
 /// Loopback (`lo`) MTU configured on Lumen's loopback device and reported by
-/// `SIOCGIFMTU`.
+/// `SIOCGIFMTU`. Deliberately 1 byte below Linux's `65536` (`64 * 1024` in
+/// `drivers/net/loopback.c`) because `lumen_net::Loopback` caps MTU at `65535`.
 pub(crate) const LO_MTU: usize = 65535;
 
 pub struct NetStack {
@@ -685,8 +686,19 @@ pub(super) fn command(net: &NetStack, ctx: &mut crate::shell::Ctx<'_>) {
     }
 }
 
+/// Standard flags for `lo` (`IFF_UP | IFF_LOOPBACK | IFF_RUNNING`).
+const LO_FLAGS: i16 = (crate::linux::net::net_device_flags::IFF_UP as i16)
+    | (crate::linux::net::net_device_flags::IFF_LOOPBACK as i16)
+    | (crate::linux::net::net_device_flags::IFF_RUNNING as i16);
+
+/// Base flags for `eth0` (`IFF_UP | IFF_BROADCAST | IFF_MULTICAST`), OR'd with
+/// `IFF_RUNNING` when the link is up.
+const ETH_BASE_FLAGS: i16 = (crate::linux::net::net_device_flags::IFF_UP as i16)
+    | (crate::linux::net::net_device_flags::IFF_BROADCAST as i16)
+    | (crate::linux::net::net_device_flags::IFF_MULTICAST as i16);
+
 /// Snapshot of one network interface's Linux netdevice properties (`SIOCGIF*`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy)]
 struct NetIfInfo {
     index: i32,
     name: &'static str,
@@ -694,173 +706,253 @@ struct NetIfInfo {
     mtu: i32,
     arphrd: u16,
     mac: [u8; 6],
-    ipv4: Option<([u8; 4], u8)>,
+    ipv4: Option<lumen_net::Ipv4Cidr>,
 }
 
-fn first_ipv4(addrs: &[lumen_net::IpCidr]) -> Option<([u8; 4], u8)> {
+fn first_ipv4(addrs: &[lumen_net::IpCidr]) -> Option<lumen_net::Ipv4Cidr> {
     addrs.iter().find_map(|cidr| match cidr {
-        lumen_net::IpCidr::Ipv4(c) => Some((c.address().octets(), c.prefix_len())),
+        lumen_net::IpCidr::Ipv4(c) => Some(*c),
         lumen_net::IpCidr::Ipv6(_) => None,
     })
 }
 
 /// Snapshot Lumen's live interfaces (`lo` and optional `eth0`) without allocating
 /// and without holding `NetStack::inner` after return.
-fn list_interfaces() -> ([Option<NetIfInfo>; 2], usize) {
+///
+/// When `NetStack` is initialized, `lo`'s IPv4 address comes strictly from the
+/// stack (`None` if unconfigured, so `SIOCGIFADDR` returns `-EADDRNOTAVAIL`).
+/// Only when `NetStack` has not initialized (e.g. no entropy) does `lo` fall
+/// back to `127.0.0.1/8`.
+fn list_interfaces() -> [Option<NetIfInfo>; 2] {
     use crate::linux::{ifreq, net::net_device_flags as iff};
-    use lumen_net::NetDevice as _;
+    use lumen_net::{Ipv4Address, Ipv4Cidr, NetDevice as _};
 
-    let mut lo_ipv4 = Some(([127, 0, 0, 1], 8));
-    let mut eth: Option<NetIfInfo> = None;
-
-    if let Some(net) = NetStack::try_get() {
-        let mut inner = net.lock();
-        if let Some(v4) = first_ipv4(inner.stack.interface_addresses(IfaceId::Lo)) {
-            lo_ipv4 = Some(v4);
-        }
-        let eth_ipv4 = first_ipv4(inner.stack.interface_addresses(IfaceId::Eth0));
-        if let Some(dev) = inner.stack.device_mut() {
+    let (lo_ipv4, eth) = if let Some(net) = NetStack::try_get() {
+        let inner = net.lock();
+        let lo_v4 = first_ipv4(inner.stack.interface_addresses(IfaceId::Lo));
+        let eth_v4 = first_ipv4(inner.stack.interface_addresses(IfaceId::Eth0));
+        let eth = inner.stack.device().map(|dev| {
             let info = dev.info();
-            let mut flags = (iff::IFF_UP as i16) | (iff::IFF_BROADCAST as i16) | (iff::IFF_MULTICAST as i16);
+            let mut flags = ETH_BASE_FLAGS;
             if info.link_up {
                 flags |= iff::IFF_RUNNING as i16;
             }
-            eth = Some(NetIfInfo {
+            NetIfInfo {
                 index: 2,
                 name: "eth0",
                 flags,
-                mtu: i32::try_from(info.mtu).unwrap_or(1500),
+                mtu: i32::try_from(info.mtu).unwrap_or(i32::MAX),
                 arphrd: ifreq::ARPHRD_ETHER,
                 mac: info.mac,
-                ipv4: eth_ipv4,
-            });
-        }
-    }
+                ipv4: eth_v4,
+            }
+        });
+        (lo_v4, eth)
+    } else {
+        (Some(Ipv4Cidr::new(Ipv4Address::new(127, 0, 0, 1), 8)), None)
+    };
 
     let lo = NetIfInfo {
         index: 1,
         name: "lo",
-        flags: (iff::IFF_UP as i16) | (iff::IFF_LOOPBACK as i16) | (iff::IFF_RUNNING as i16),
+        flags: LO_FLAGS,
         mtu: LO_MTU as i32,
         arphrd: ifreq::ARPHRD_LOOPBACK,
         mac: [0; 6],
         ipv4: lo_ipv4,
     };
 
-    if eth.is_some() { ([Some(lo), eth], 2) } else { ([Some(lo), None], 1) }
+    [Some(lo), eth]
+}
+
+fn get_i32(buf: &[u8], off: usize) -> i32 {
+    i32::from_le_bytes(buf[off..off + 4].try_into().expect("4 bytes"))
+}
+
+fn put_i32(buf: &mut [u8], off: usize, v: i32) {
+    buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_i16(buf: &mut [u8], off: usize, v: i16) {
+    buf[off..off + 2].copy_from_slice(&v.to_le_bytes());
+}
+
+fn put_ifname(buf: &mut [u8], name: &str) {
+    use crate::linux::ifreq;
+    let slot = &mut buf[ifreq::IFREQ_NAME_OFFSET..ifreq::IFREQ_NAME_OFFSET + ifreq::IFNAMSIZ];
+    slot.fill(0);
+    let bytes = name.as_bytes();
+    let len = bytes.len().min(ifreq::IFNAMSIZ - 1);
+    slot[..len].copy_from_slice(&bytes[..len]);
 }
 
 fn write_sockaddr_in(dst: &mut [u8], addr: [u8; 4]) {
-    dst.fill(0);
-    dst[0..2].copy_from_slice(&(crate::linux::net::AF_INET as u16).to_le_bytes());
-    dst[4..8].copy_from_slice(&addr);
+    use crate::linux::ifreq;
+    dst[..ifreq::SOCKADDR_LEN].fill(0);
+    dst[ifreq::SOCKADDR_FAMILY_OFFSET..ifreq::SOCKADDR_FAMILY_OFFSET + 2]
+        .copy_from_slice(&(crate::linux::net::AF_INET as u16).to_le_bytes());
+    dst[ifreq::SOCKADDR_IN_ADDR_OFFSET..ifreq::SOCKADDR_IN_ADDR_OFFSET + 4].copy_from_slice(&addr);
 }
 
-/// Handle Linux read-only netdevice `ioctl(2)` requests (`SIOCGIF*`) on any
-/// socket descriptor (Linux v6.12 `net/socket.c` `sock_ioctl` -> `dev_ioctl` /
-/// `devinet_ioctl`). Never holds `NetStack::inner` across user memory copies.
-pub(crate) fn netdev_ioctl(cmd: u32, arg: u64) -> Result<u64, u32> {
+/// Pure encoder for single-interface `struct ifreq` read-only ioctls
+/// (`SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`, `SIOCGIFMTU`,
+/// `SIOCGIFHWADDR` on every socket family; `SIOCGIFADDR`, `SIOCGIFNETMASK` on
+/// `AF_INET` only per Linux v6.12 `inet_ioctl` -> `devinet_ioctl`).
+fn handle_ifreq(
+    cmd: u32,
+    family: lumen_sockabi::Family,
+    ifaces: &[NetIfInfo],
+    raw: &mut [u8; crate::linux::ifreq::IFREQ_LEN],
+) -> Result<(), u32> {
+    use crate::linux::{errno, ifreq, ioctl};
+
+    if matches!(cmd, ioctl::SIOCGIFADDR | ioctl::SIOCGIFNETMASK) && family != lumen_sockabi::Family::Inet {
+        return Err(errno::ENOTTY);
+    }
+
+    if cmd == ioctl::SIOCGIFNAME {
+        let index = get_i32(raw, ifreq::IFREQ_DATA_OFFSET);
+        let iface = ifaces.iter().find(|i| i.index == index).ok_or(errno::ENODEV)?;
+        put_ifname(raw, iface.name);
+        return Ok(());
+    }
+
+    // Linux v6.12 `net/core/dev_ioctl.c`: clamp name to IFNAMSIZ - 1 bytes and
+    // strip any `:alias` suffix for the device lookup while preserving the
+    // caller's original `ifr_name` in the reply.
+    let name_slot = &mut raw[ifreq::IFREQ_NAME_OFFSET..ifreq::IFREQ_NAME_OFFSET + ifreq::IFNAMSIZ];
+    name_slot[ifreq::IFNAMSIZ - 1] = 0;
+    let name_end = name_slot.iter().position(|&b| b == 0).unwrap_or(ifreq::IFNAMSIZ - 1);
+    let raw_name = &name_slot[..name_end];
+    let lookup_name = raw_name.split(|&b| b == b':').next().unwrap_or(raw_name);
+    let iface = ifaces.iter().find(|i| i.name.as_bytes() == lookup_name).ok_or(errno::ENODEV)?;
+
+    let data = &mut raw[ifreq::IFREQ_DATA_OFFSET..];
+    match cmd {
+        ioctl::SIOCGIFINDEX => put_i32(data, 0, iface.index),
+        ioctl::SIOCGIFFLAGS => put_i16(data, 0, iface.flags),
+        ioctl::SIOCGIFMTU => put_i32(data, 0, iface.mtu),
+        ioctl::SIOCGIFHWADDR => {
+            data[..ifreq::SOCKADDR_LEN].fill(0);
+            data[ifreq::SOCKADDR_FAMILY_OFFSET..ifreq::SOCKADDR_FAMILY_OFFSET + 2]
+                .copy_from_slice(&iface.arphrd.to_le_bytes());
+            data[ifreq::SOCKADDR_DATA_OFFSET..ifreq::SOCKADDR_DATA_OFFSET + 6].copy_from_slice(&iface.mac);
+        }
+        ioctl::SIOCGIFADDR => {
+            let cidr = iface.ipv4.ok_or(errno::EADDRNOTAVAIL)?;
+            write_sockaddr_in(data, cidr.address().octets());
+        }
+        ioctl::SIOCGIFNETMASK => {
+            let cidr = iface.ipv4.ok_or(errno::EADDRNOTAVAIL)?;
+            write_sockaddr_in(data, cidr.netmask().octets());
+        }
+        _ => return Err(errno::ENOTTY),
+    }
+    Ok(())
+}
+
+/// Pure encoder for `SIOCGIFCONF` (Linux v6.12 `net/core/dev_ioctl.c`
+/// `dev_ifconf`): returns `(new_ifc_len, entries_written)` into `out`.
+/// When `ifc_buf_null` is `true`, computes total byte length of all IPv4
+/// interfaces without writing entries; when `ifc_len < IFREQ_LEN` (including
+/// negative values), writes 0 entries and returns `ifc_len = 0`.
+fn encode_ifconf(
+    ifaces: &[NetIfInfo],
+    ifc_len: i32,
+    ifc_buf_null: bool,
+    out: &mut [[u8; crate::linux::ifreq::IFREQ_LEN]],
+) -> (i32, usize) {
+    use crate::linux::ifreq;
+
+    let v4_ifaces = ifaces.iter().filter_map(|iface| iface.ipv4.map(|cidr| (iface, cidr)));
+    if ifc_buf_null {
+        let total = (v4_ifaces.count() * ifreq::IFREQ_LEN) as i32;
+        return (total, 0);
+    }
+
+    let max_entries = (usize::try_from(ifc_len).unwrap_or(0) / ifreq::IFREQ_LEN).min(out.len());
+    let mut written = 0usize;
+    for (iface, cidr) in v4_ifaces.take(max_entries) {
+        let entry = &mut out[written];
+        entry.fill(0);
+        put_ifname(entry, iface.name);
+        write_sockaddr_in(&mut entry[ifreq::IFREQ_DATA_OFFSET..], cidr.address().octets());
+        written += 1;
+    }
+    ((written * ifreq::IFREQ_LEN) as i32, written)
+}
+
+fn gifconf_ioctl(arg: u64) -> Result<u64, u32> {
+    use crate::linux::{errno, ifreq};
+    use crate::user::{copy_from_user, copy_to_user};
+
+    let mut raw = [0u8; ifreq::IFCONF_LEN];
+    copy_from_user(&mut raw, arg).map_err(|_| errno::EFAULT)?;
+    let ifc_len = get_i32(&raw, ifreq::IFCONF_LEN_OFFSET);
+    let ifc_buf =
+        u64::from_le_bytes(raw[ifreq::IFCONF_BUF_OFFSET..ifreq::IFCONF_BUF_OFFSET + 8].try_into().expect("8 bytes"));
+
+    let slots = list_interfaces();
+    let mut active = [slots[0].unwrap(); 2];
+    let count = if let Some(eth) = slots[1] {
+        active[1] = eth;
+        2
+    } else {
+        1
+    };
+
+    let mut entries = [[0u8; ifreq::IFREQ_LEN]; 2];
+    let (out_len, written) = encode_ifconf(&active[..count], ifc_len, ifc_buf == 0, &mut entries);
+    for (i, entry) in entries[..written].iter().enumerate() {
+        let dst = ifc_buf.checked_add((i * ifreq::IFREQ_LEN) as u64).ok_or(errno::EFAULT)?;
+        copy_to_user(dst, entry).map_err(|_| errno::EFAULT)?;
+    }
+    // Linux v6.12 `dev_ifconf`: write back only the 4-byte `ifc_len` (`put_user`).
+    let len_va = arg.checked_add(ifreq::IFCONF_LEN_OFFSET as u64).ok_or(errno::EFAULT)?;
+    copy_to_user(len_va, &out_len.to_le_bytes()).map_err(|_| errno::EFAULT)?;
+    Ok(0)
+}
+
+fn gifreq_ioctl(cmd: u32, family: lumen_sockabi::Family, arg: u64) -> Result<u64, u32> {
     use crate::linux::{errno, ifreq, ioctl};
     use crate::user::{copy_from_user, copy_to_user};
 
-    if cmd == ioctl::SIOCGIFCONF {
-        let mut raw = [0u8; ifreq::IFCONF_LEN];
-        copy_from_user(&mut raw, arg).map_err(|_| errno::EFAULT)?;
-        let ifc_len = i32::from_le_bytes(
-            raw[ifreq::IFCONF_LEN_OFFSET..ifreq::IFCONF_LEN_OFFSET + 4].try_into().expect("4 bytes"),
-        );
-        let ifc_buf = u64::from_le_bytes(
-            raw[ifreq::IFCONF_BUF_OFFSET..ifreq::IFCONF_BUF_OFFSET + 8].try_into().expect("8 bytes"),
-        );
-        let (ifaces, count) = list_interfaces();
-        let v4_ifaces = ifaces[..count].iter().flatten().filter(|i| i.ipv4.is_some());
-
-        if ifc_buf == 0 {
-            let total = (v4_ifaces.count() * ifreq::IFREQ_LEN) as i32;
-            raw[ifreq::IFCONF_LEN_OFFSET..ifreq::IFCONF_LEN_OFFSET + 4].copy_from_slice(&total.to_le_bytes());
-            copy_to_user(arg, &raw).map_err(|_| errno::EFAULT)?;
-            return Ok(0);
-        }
-        if ifc_len < 0 {
-            return Err(errno::EINVAL);
-        }
-
-        let max_entries = (ifc_len as usize) / ifreq::IFREQ_LEN;
-        let mut written = 0usize;
-        for iface in v4_ifaces.take(max_entries) {
-            let Some((ip, _)) = iface.ipv4 else {
-                continue;
-            };
-            let mut entry = [0u8; ifreq::IFREQ_LEN];
-            let name = iface.name.as_bytes();
-            entry[ifreq::IFREQ_NAME_OFFSET..ifreq::IFREQ_NAME_OFFSET + name.len()].copy_from_slice(name);
-            write_sockaddr_in(&mut entry[ifreq::IFREQ_DATA_OFFSET..ifreq::IFREQ_DATA_OFFSET + 16], ip);
-            let dst = ifc_buf.checked_add((written * ifreq::IFREQ_LEN) as u64).ok_or(errno::EFAULT)?;
-            copy_to_user(dst, &entry).map_err(|_| errno::EFAULT)?;
-            written += 1;
-        }
-        let used = (written * ifreq::IFREQ_LEN) as i32;
-        raw[ifreq::IFCONF_LEN_OFFSET..ifreq::IFCONF_LEN_OFFSET + 4].copy_from_slice(&used.to_le_bytes());
-        copy_to_user(arg, &raw).map_err(|_| errno::EFAULT)?;
-        return Ok(0);
-    }
-
-    match cmd {
-        ioctl::SIOCGIFNAME
-        | ioctl::SIOCGIFINDEX
-        | ioctl::SIOCGIFFLAGS
-        | ioctl::SIOCGIFMTU
-        | ioctl::SIOCGIFHWADDR
-        | ioctl::SIOCGIFADDR
-        | ioctl::SIOCGIFNETMASK => {}
-        _ => return Err(errno::ENOTTY),
+    if matches!(cmd, ioctl::SIOCGIFADDR | ioctl::SIOCGIFNETMASK) && family != lumen_sockabi::Family::Inet {
+        return Err(errno::ENOTTY);
     }
 
     let mut raw = [0u8; ifreq::IFREQ_LEN];
     copy_from_user(&mut raw, arg).map_err(|_| errno::EFAULT)?;
-    let (ifaces, count) = list_interfaces();
-    let active = &ifaces[..count];
 
-    if cmd == ioctl::SIOCGIFNAME {
-        let index = i32::from_le_bytes(
-            raw[ifreq::IFREQ_DATA_OFFSET..ifreq::IFREQ_DATA_OFFSET + 4].try_into().expect("4 bytes"),
-        );
-        let iface = active.iter().flatten().find(|i| i.index == index).ok_or(errno::ENODEV)?;
-        raw[ifreq::IFREQ_NAME_OFFSET..ifreq::IFREQ_NAME_OFFSET + ifreq::IFNAMSIZ].fill(0);
-        let name = iface.name.as_bytes();
-        raw[ifreq::IFREQ_NAME_OFFSET..ifreq::IFREQ_NAME_OFFSET + name.len()].copy_from_slice(name);
+    let slots = list_interfaces();
+    let mut active = [slots[0].unwrap(); 2];
+    let count = if let Some(eth) = slots[1] {
+        active[1] = eth;
+        2
     } else {
-        // Linux v6.12 `net/core/dev_ioctl.c`: clamp name to IFNAMSIZ - 1 bytes.
-        let name_slot = &mut raw[ifreq::IFREQ_NAME_OFFSET..ifreq::IFREQ_NAME_OFFSET + ifreq::IFNAMSIZ];
-        name_slot[ifreq::IFNAMSIZ - 1] = 0;
-        let name_end = name_slot.iter().position(|&b| b == 0).unwrap_or(ifreq::IFNAMSIZ - 1);
-        let name = &name_slot[..name_end];
-        let iface = active.iter().flatten().find(|i| i.name.as_bytes() == name).ok_or(errno::ENODEV)?;
-        let data = &mut raw[ifreq::IFREQ_DATA_OFFSET..];
-        match cmd {
-            ioctl::SIOCGIFINDEX => data[..4].copy_from_slice(&iface.index.to_le_bytes()),
-            ioctl::SIOCGIFFLAGS => data[..2].copy_from_slice(&iface.flags.to_le_bytes()),
-            ioctl::SIOCGIFMTU => data[..4].copy_from_slice(&iface.mtu.to_le_bytes()),
-            ioctl::SIOCGIFHWADDR => {
-                data[..16].fill(0);
-                data[..2].copy_from_slice(&iface.arphrd.to_le_bytes());
-                data[2..8].copy_from_slice(&iface.mac);
-            }
-            ioctl::SIOCGIFADDR => {
-                let (ip, _) = iface.ipv4.ok_or(errno::EADDRNOTAVAIL)?;
-                write_sockaddr_in(&mut data[..16], ip);
-            }
-            ioctl::SIOCGIFNETMASK => {
-                let (_, prefix) = iface.ipv4.ok_or(errno::EADDRNOTAVAIL)?;
-                let mask: u32 = if prefix == 0 { 0 } else { !0u32 << (32 - prefix.min(32)) };
-                write_sockaddr_in(&mut data[..16], mask.to_be_bytes());
-            }
-            _ => unreachable!(),
-        }
-    }
+        1
+    };
 
+    handle_ifreq(cmd, family, &active[..count], &mut raw)?;
     copy_to_user(arg, &raw).map_err(|_| errno::EFAULT)?;
     Ok(0)
+}
+
+/// Handle Linux read-only netdevice `ioctl(2)` requests (Linux v6.12
+/// `net/socket.c` `sock_ioctl` -> `dev_ioctl` / `dev_ifconf` / `inet_ioctl` ->
+/// `devinet_ioctl`).
+///
+/// - Any socket family: `SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`,
+///   `SIOCGIFMTU`, `SIOCGIFHWADDR`, and `SIOCGIFCONF`.
+/// - `AF_INET` sockets only: `SIOCGIFADDR` and `SIOCGIFNETMASK` (other families
+///   return `-ENOTTY`, matching Linux).
+///
+/// Never holds `NetStack::inner` across user memory copies.
+pub(crate) fn netdev_ioctl(cmd: u32, family: lumen_sockabi::Family, arg: u64) -> Result<u64, u32> {
+    match cmd {
+        crate::linux::ioctl::SIOCGIFCONF => gifconf_ioctl(arg),
+        _ => gifreq_ioctl(cmd, family, arg),
+    }
 }
 
 #[cfg(feature = "ktest")]
@@ -1775,29 +1867,12 @@ crate::ktest!(
 
 crate::ktest!(
     fn netdevice_ioctls_query_interfaces_and_validate_errors() {
-        use crate::arch::syscall::SyscallFrame;
-        use crate::linux::net::net_device_flags as iff;
-        use crate::linux::{errno, general, ifreq, ioctl, net, process, syscall};
+        use crate::linux::{errno, general, ifreq, ioctl, net, process};
+        use crate::net::sock::ktest_support::{neg, read_fd_pair, syscall};
         use crate::user::{copy_from_user, copy_to_user};
         use crate::{kassert, kassert_eq};
 
-        let call = |nr: u32, a: [u64; 6]| -> u64 {
-            let mut frame = SyscallFrame {
-                rax: u64::from(nr),
-                rdi: a[0],
-                rsi: a[1],
-                rdx: a[2],
-                r10: a[3],
-                r8: a[4],
-                r9: a[5],
-                ..SyscallFrame::default()
-            };
-            let _ = syscall::dispatch(&mut frame);
-            frame.rax
-        };
-        let neg = |e: u32| (-(i64::from(e))) as u64;
-
-        process::in_test_process(move |_| -> crate::ktest::TestResult {
+        process::in_test_process(|_| -> crate::ktest::TestResult {
             let base = process::KTEST_USER_VA;
             let ifr_va = base + 64;
             let conf_va = base + 256;
@@ -1805,19 +1880,19 @@ crate::ktest!(
             let pipe_va = base + 1024;
 
             let unix_fd =
-                call(general::__NR_socket, [u64::from(net::AF_UNIX), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]);
+                syscall(general::__NR_socket, [u64::from(net::AF_UNIX), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]);
             kassert!(i64::from_ne_bytes(unix_fd.to_ne_bytes()) >= 0);
-            let inet_fd = call(general::__NR_socket, [u64::from(net::AF_INET), u64::from(net::SOCK_DGRAM), 0, 0, 0, 0]);
+            let inet_fd =
+                syscall(general::__NR_socket, [u64::from(net::AF_INET), u64::from(net::SOCK_DGRAM), 0, 0, 0, 0]);
             kassert!(i64::from_ne_bytes(inet_fd.to_ne_bytes()) >= 0);
-            kassert_eq!(call(general::__NR_pipe2, [pipe_va, 0, 0, 0, 0, 0]), 0);
-            let mut pfds = [0u8; 8];
-            copy_from_user(&mut pfds, pipe_va).map_err(|_| "read pipe fds")?;
-            let pipe_r = u64::from(i32::from_le_bytes(pfds[0..4].try_into().unwrap()) as u32);
-            let pipe_w = u64::from(i32::from_le_bytes(pfds[4..8].try_into().unwrap()) as u32);
+            kassert_eq!(syscall(general::__NR_pipe2, [pipe_va, 0, 0, 0, 0, 0]), 0);
+            let (pipe_r, pipe_w) = read_fd_pair(pipe_va)?;
 
-            let write_ifr_name = |name: &[u8]| -> Result<(), &'static str> {
-                let mut raw = [0u8; ifreq::IFREQ_LEN];
-                raw[..name.len()].copy_from_slice(name);
+            // Seed ifreq with 0xAA so zeroed regions (name tails, sockaddr padding) are verified.
+            let write_ifr_name_seeded = |name: &[u8]| -> Result<(), &'static str> {
+                let mut raw = [0xAAu8; ifreq::IFREQ_LEN];
+                raw[ifreq::IFREQ_NAME_OFFSET..ifreq::IFREQ_NAME_OFFSET + name.len()].copy_from_slice(name);
+                raw[ifreq::IFREQ_NAME_OFFSET + name.len()] = 0;
                 copy_to_user(ifr_va, &raw).map_err(|_| "write ifreq")
             };
             let read_ifr = || -> Result<[u8; ifreq::IFREQ_LEN], &'static str> {
@@ -1828,157 +1903,325 @@ crate::ktest!(
 
             // SIOCGIFINDEX on both AF_UNIX and AF_INET sockets.
             for fd in [unix_fd, inet_fd] {
-                write_ifr_name(b"lo")?;
-                kassert_eq!(call(general::__NR_ioctl, [fd, u64::from(ioctl::SIOCGIFINDEX), ifr_va, 0, 0, 0]), 0);
+                write_ifr_name_seeded(b"lo")?;
+                kassert_eq!(syscall(general::__NR_ioctl, [fd, u64::from(ioctl::SIOCGIFINDEX), ifr_va, 0, 0, 0]), 0);
                 let out = read_ifr()?;
-                kassert_eq!(i32::from_le_bytes(out[16..20].try_into().unwrap()), 1);
+                kassert_eq!(get_i32(&out, ifreq::IFREQ_DATA_OFFSET), 1);
             }
 
-            // SIOCGIFNAME for index 1 -> "lo".
-            let mut idx_req = [0u8; ifreq::IFREQ_LEN];
-            idx_req[16..20].copy_from_slice(&1i32.to_le_bytes());
+            // SIOCGIFNAME for index 1 -> "lo" with entire remaining name slot zeroed.
+            let mut idx_req = [0xAAu8; ifreq::IFREQ_LEN];
+            put_i32(&mut idx_req, ifreq::IFREQ_DATA_OFFSET, 1);
             copy_to_user(ifr_va, &idx_req).map_err(|_| "write ifindex")?;
-            kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFNAME), ifr_va, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFNAME), ifr_va, 0, 0, 0]), 0);
             let out = read_ifr()?;
-            kassert_eq!(&out[0..3], b"lo\0");
+            kassert_eq!(&out[0..2], b"lo");
+            kassert_eq!(&out[2..ifreq::IFNAMSIZ], &[0u8; ifreq::IFNAMSIZ - 2]);
 
-            // SIOCGIFFLAGS for "lo".
-            write_ifr_name(b"lo")?;
-            kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFFLAGS), ifr_va, 0, 0, 0]), 0);
+            // SIOCGIFFLAGS for "lo" and `:alias` suffix "lo:0" (preserves original name).
+            write_ifr_name_seeded(b"lo")?;
+            kassert_eq!(syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFFLAGS), ifr_va, 0, 0, 0]), 0);
             let out = read_ifr()?;
-            let expected_lo_flags = (iff::IFF_UP as i16) | (iff::IFF_LOOPBACK as i16) | (iff::IFF_RUNNING as i16);
-            kassert_eq!(i16::from_le_bytes(out[16..18].try_into().unwrap()), expected_lo_flags);
+            kassert_eq!(i16::from_le_bytes(out[16..18].try_into().unwrap()), LO_FLAGS);
 
-            // SIOCGIFMTU for "lo".
-            write_ifr_name(b"lo")?;
-            kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFMTU), ifr_va, 0, 0, 0]), 0);
+            write_ifr_name_seeded(b"lo:0")?;
+            kassert_eq!(syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFFLAGS), ifr_va, 0, 0, 0]), 0);
             let out = read_ifr()?;
-            kassert_eq!(i32::from_le_bytes(out[16..20].try_into().unwrap()), LO_MTU as i32);
+            kassert_eq!(&out[0..5], b"lo:0\0");
+            kassert_eq!(i16::from_le_bytes(out[16..18].try_into().unwrap()), LO_FLAGS);
 
-            // SIOCGIFHWADDR for "lo".
-            write_ifr_name(b"lo")?;
-            kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFHWADDR), ifr_va, 0, 0, 0]), 0);
+            // SIOCGIFMTU for "lo" (assert literal 65535, Lumen's loopback MTU).
+            write_ifr_name_seeded(b"lo")?;
+            kassert_eq!(syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFMTU), ifr_va, 0, 0, 0]), 0);
             let out = read_ifr()?;
-            kassert_eq!(u16::from_le_bytes(out[16..18].try_into().unwrap()), ifreq::ARPHRD_LOOPBACK);
-            kassert_eq!(&out[18..24], &[0u8; 6]);
+            kassert_eq!(get_i32(&out, ifreq::IFREQ_DATA_OFFSET), 65535);
 
-            // SIOCGIFADDR and SIOCGIFNETMASK for "lo".
-            write_ifr_name(b"lo")?;
-            kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFADDR), ifr_va, 0, 0, 0]), 0);
+            // SIOCGIFHWADDR for "lo" (ARPHRD_LOOPBACK, 6 zero MAC bytes, remaining 8 sa_data bytes zeroed).
+            write_ifr_name_seeded(b"lo")?;
+            kassert_eq!(syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFHWADDR), ifr_va, 0, 0, 0]), 0);
             let out = read_ifr()?;
-            kassert_eq!(u16::from_le_bytes(out[16..18].try_into().unwrap()), net::AF_INET as u16);
-            kassert_eq!(&out[20..24], &[127, 0, 0, 1]);
+            let hw = &out[ifreq::IFREQ_DATA_OFFSET..ifreq::IFREQ_DATA_OFFSET + ifreq::SOCKADDR_LEN];
+            kassert_eq!(u16::from_le_bytes(hw[0..2].try_into().unwrap()), ifreq::ARPHRD_LOOPBACK);
+            kassert_eq!(&hw[2..16], &[0u8; 14]);
 
-            write_ifr_name(b"lo")?;
-            kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFNETMASK), ifr_va, 0, 0, 0]), 0);
+            // SIOCGIFADDR and SIOCGIFNETMASK: AF_INET only (AF_UNIX -> ENOTTY).
+            write_ifr_name_seeded(b"lo")?;
+            kassert_eq!(
+                syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFADDR), ifr_va, 0, 0, 0]),
+                neg(errno::ENOTTY)
+            );
+            kassert_eq!(
+                syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFNETMASK), ifr_va, 0, 0, 0]),
+                neg(errno::ENOTTY)
+            );
+
+            write_ifr_name_seeded(b"lo")?;
+            kassert_eq!(syscall(general::__NR_ioctl, [inet_fd, u64::from(ioctl::SIOCGIFADDR), ifr_va, 0, 0, 0]), 0);
             let out = read_ifr()?;
-            kassert_eq!(u16::from_le_bytes(out[16..18].try_into().unwrap()), net::AF_INET as u16);
-            kassert_eq!(&out[20..24], &[255, 0, 0, 0]);
+            let sin = &out[ifreq::IFREQ_DATA_OFFSET..ifreq::IFREQ_DATA_OFFSET + ifreq::SOCKADDR_LEN];
+            kassert_eq!(u16::from_le_bytes(sin[0..2].try_into().unwrap()), net::AF_INET as u16);
+            kassert_eq!(&sin[2..4], &[0u8; 2]);
+            kassert_eq!(&sin[4..8], &[127, 0, 0, 1]);
+            kassert_eq!(&sin[8..16], &[0u8; 8]);
 
-            // SIOCGIFCONF: NULL buf queries required length; short len writes no partial ifreq;
-            // full buffer returns "lo" with 127.0.0.1; negative len -> EINVAL; bad buf -> EFAULT.
-            let mut conf = [0u8; ifreq::IFCONF_LEN];
+            write_ifr_name_seeded(b"lo")?;
+            kassert_eq!(syscall(general::__NR_ioctl, [inet_fd, u64::from(ioctl::SIOCGIFNETMASK), ifr_va, 0, 0, 0]), 0);
+            let out = read_ifr()?;
+            let mask = &out[ifreq::IFREQ_DATA_OFFSET..ifreq::IFREQ_DATA_OFFSET + ifreq::SOCKADDR_LEN];
+            kassert_eq!(u16::from_le_bytes(mask[0..2].try_into().unwrap()), net::AF_INET as u16);
+            kassert_eq!(&mask[2..4], &[0u8; 2]);
+            kassert_eq!(&mask[4..8], &[255, 0, 0, 0]);
+            kassert_eq!(&mask[8..16], &[0u8; 8]);
+
+            // SIOCGIFCONF: NULL buf queries required length while preserving padding/pointer bytes;
+            // short or negative ifc_len returns 0 with ifc_len = 0 and buffer untouched;
+            // full buffer returns "lo" with 127.0.0.1; bad nested buf -> EFAULT.
+            let mut conf = [0x55u8; ifreq::IFCONF_LEN];
+            put_i32(&mut conf, ifreq::IFCONF_LEN_OFFSET, 0);
+            conf[ifreq::IFCONF_BUF_OFFSET..ifreq::IFCONF_BUF_OFFSET + 8].copy_from_slice(&0u64.to_le_bytes());
             copy_to_user(conf_va, &conf).map_err(|_| "write ifconf null")?;
-            kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]), 0);
             copy_from_user(&mut conf, conf_va).map_err(|_| "read ifconf null")?;
-            let total_len = i32::from_le_bytes(conf[0..4].try_into().unwrap());
+            let total_len = get_i32(&conf, ifreq::IFCONF_LEN_OFFSET);
             kassert!(total_len >= ifreq::IFREQ_LEN as i32 && total_len % (ifreq::IFREQ_LEN as i32) == 0);
+            // Padding bytes 4..8 stay untouched because only the 4-byte ifc_len is written back.
+            kassert_eq!(&conf[4..8], &[0x55u8; 4]);
 
             // One byte short of one ifreq -> 0 bytes written, buffer untouched.
             let sentinel = [0xAAu8; ifreq::IFREQ_LEN];
             copy_to_user(list_va, &sentinel).map_err(|_| "write sentinel")?;
-            conf[0..4].copy_from_slice(&((ifreq::IFREQ_LEN - 1) as i32).to_le_bytes());
-            conf[8..16].copy_from_slice(&list_va.to_le_bytes());
+            put_i32(&mut conf, ifreq::IFCONF_LEN_OFFSET, (ifreq::IFREQ_LEN - 1) as i32);
+            conf[ifreq::IFCONF_BUF_OFFSET..ifreq::IFCONF_BUF_OFFSET + 8].copy_from_slice(&list_va.to_le_bytes());
             copy_to_user(conf_va, &conf).map_err(|_| "write ifconf short")?;
-            kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]), 0);
             copy_from_user(&mut conf, conf_va).map_err(|_| "read ifconf short")?;
-            kassert_eq!(i32::from_le_bytes(conf[0..4].try_into().unwrap()), 0);
+            kassert_eq!(get_i32(&conf, ifreq::IFCONF_LEN_OFFSET), 0);
             let mut after_short = [0u8; ifreq::IFREQ_LEN];
             copy_from_user(&mut after_short, list_va).map_err(|_| "read sentinel")?;
             kassert_eq!(after_short, sentinel);
 
+            // Negative ifc_len with non-null buffer -> succeeds with ifc_len = 0 (Linux dev_ifconf).
+            put_i32(&mut conf, ifreq::IFCONF_LEN_OFFSET, -1);
+            conf[ifreq::IFCONF_BUF_OFFSET..ifreq::IFCONF_BUF_OFFSET + 8].copy_from_slice(&list_va.to_le_bytes());
+            copy_to_user(conf_va, &conf).map_err(|_| "write ifconf neg")?;
+            kassert_eq!(syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]), 0);
+            copy_from_user(&mut conf, conf_va).map_err(|_| "read ifconf neg")?;
+            kassert_eq!(get_i32(&conf, ifreq::IFCONF_LEN_OFFSET), 0);
+            copy_from_user(&mut after_short, list_va).map_err(|_| "read sentinel neg")?;
+            kassert_eq!(after_short, sentinel);
+
             // Full buffer returns lo (and eth0 if configured).
-            conf[0..4].copy_from_slice(&((4 * ifreq::IFREQ_LEN) as i32).to_le_bytes());
-            conf[8..16].copy_from_slice(&list_va.to_le_bytes());
+            put_i32(&mut conf, ifreq::IFCONF_LEN_OFFSET, (4 * ifreq::IFREQ_LEN) as i32);
+            conf[ifreq::IFCONF_BUF_OFFSET..ifreq::IFCONF_BUF_OFFSET + 8].copy_from_slice(&list_va.to_le_bytes());
             copy_to_user(conf_va, &conf).map_err(|_| "write ifconf full")?;
-            kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]), 0);
             copy_from_user(&mut conf, conf_va).map_err(|_| "read ifconf full")?;
-            let got_len = i32::from_le_bytes(conf[0..4].try_into().unwrap());
-            kassert_eq!(got_len, total_len);
+            kassert_eq!(get_i32(&conf, ifreq::IFCONF_LEN_OFFSET), total_len);
             let mut first = [0u8; ifreq::IFREQ_LEN];
             copy_from_user(&mut first, list_va).map_err(|_| "read first entry")?;
             kassert_eq!(&first[0..3], b"lo\0");
             kassert_eq!(u16::from_le_bytes(first[16..18].try_into().unwrap()), net::AF_INET as u16);
             kassert_eq!(&first[20..24], &[127, 0, 0, 1]);
 
-            // Negative ifc_len with non-null buffer -> EINVAL.
-            conf[0..4].copy_from_slice(&(-1i32).to_le_bytes());
-            conf[8..16].copy_from_slice(&list_va.to_le_bytes());
-            copy_to_user(conf_va, &conf).map_err(|_| "write ifconf neg")?;
-            kassert_eq!(
-                call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]),
-                neg(errno::EINVAL)
-            );
-
             // Bad nested ifc_buf pointer -> EFAULT.
-            conf[0..4].copy_from_slice(&(ifreq::IFREQ_LEN as i32).to_le_bytes());
-            conf[8..16].copy_from_slice(&0x1000u64.to_le_bytes());
+            put_i32(&mut conf, ifreq::IFCONF_LEN_OFFSET, ifreq::IFREQ_LEN as i32);
+            conf[ifreq::IFCONF_BUF_OFFSET..ifreq::IFCONF_BUF_OFFSET + 8].copy_from_slice(&0x1000u64.to_le_bytes());
             copy_to_user(conf_va, &conf).map_err(|_| "write ifconf bad buf")?;
             kassert_eq!(
-                call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]),
+                syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]),
                 neg(errno::EFAULT)
             );
 
             // Unknown name / index -> ENODEV.
-            for cmd in [
-                ioctl::SIOCGIFINDEX,
-                ioctl::SIOCGIFFLAGS,
-                ioctl::SIOCGIFMTU,
-                ioctl::SIOCGIFHWADDR,
-                ioctl::SIOCGIFADDR,
-                ioctl::SIOCGIFNETMASK,
+            for (fd, cmd) in [
+                (unix_fd, ioctl::SIOCGIFINDEX),
+                (unix_fd, ioctl::SIOCGIFFLAGS),
+                (unix_fd, ioctl::SIOCGIFMTU),
+                (unix_fd, ioctl::SIOCGIFHWADDR),
+                (inet_fd, ioctl::SIOCGIFADDR),
+                (inet_fd, ioctl::SIOCGIFNETMASK),
             ] {
-                write_ifr_name(b"no_such0")?;
-                kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(cmd), ifr_va, 0, 0, 0]), neg(errno::ENODEV));
+                write_ifr_name_seeded(b"no_such0")?;
+                kassert_eq!(syscall(general::__NR_ioctl, [fd, u64::from(cmd), ifr_va, 0, 0, 0]), neg(errno::ENODEV));
             }
             let mut bad_idx = [0u8; ifreq::IFREQ_LEN];
-            bad_idx[16..20].copy_from_slice(&99i32.to_le_bytes());
+            put_i32(&mut bad_idx, ifreq::IFREQ_DATA_OFFSET, 99);
             copy_to_user(ifr_va, &bad_idx).map_err(|_| "write bad ifindex")?;
             kassert_eq!(
-                call(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFNAME), ifr_va, 0, 0, 0]),
+                syscall(general::__NR_ioctl, [unix_fd, u64::from(ioctl::SIOCGIFNAME), ifr_va, 0, 0, 0]),
                 neg(errno::ENODEV)
             );
 
-            // Bad pointer -> EFAULT on every netdevice ioctl.
-            for cmd in [
-                ioctl::SIOCGIFNAME,
-                ioctl::SIOCGIFINDEX,
-                ioctl::SIOCGIFFLAGS,
-                ioctl::SIOCGIFMTU,
-                ioctl::SIOCGIFHWADDR,
-                ioctl::SIOCGIFADDR,
-                ioctl::SIOCGIFNETMASK,
-                ioctl::SIOCGIFCONF,
+            // Bad pointer -> EFAULT on every supported netdevice ioctl.
+            for (fd, cmd) in [
+                (unix_fd, ioctl::SIOCGIFNAME),
+                (unix_fd, ioctl::SIOCGIFINDEX),
+                (unix_fd, ioctl::SIOCGIFFLAGS),
+                (unix_fd, ioctl::SIOCGIFMTU),
+                (unix_fd, ioctl::SIOCGIFHWADDR),
+                (inet_fd, ioctl::SIOCGIFADDR),
+                (inet_fd, ioctl::SIOCGIFNETMASK),
+                (unix_fd, ioctl::SIOCGIFCONF),
             ] {
-                kassert_eq!(call(general::__NR_ioctl, [unix_fd, u64::from(cmd), 0, 0, 0, 0]), neg(errno::EFAULT));
+                kassert_eq!(syscall(general::__NR_ioctl, [fd, u64::from(cmd), 0, 0, 0, 0]), neg(errno::EFAULT));
             }
 
             // Non-socket descriptor -> ENOTTY.
-            write_ifr_name(b"lo")?;
+            write_ifr_name_seeded(b"lo")?;
             kassert_eq!(
-                call(general::__NR_ioctl, [pipe_r, u64::from(ioctl::SIOCGIFINDEX), ifr_va, 0, 0, 0]),
+                syscall(general::__NR_ioctl, [pipe_r, u64::from(ioctl::SIOCGIFINDEX), ifr_va, 0, 0, 0]),
                 neg(errno::ENOTTY)
             );
             kassert_eq!(
-                call(general::__NR_ioctl, [pipe_r, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]),
+                syscall(general::__NR_ioctl, [pipe_r, u64::from(ioctl::SIOCGIFCONF), conf_va, 0, 0, 0]),
                 neg(errno::ENOTTY)
             );
 
-            kassert_eq!(call(general::__NR_close, [unix_fd, 0, 0, 0, 0, 0]), 0);
-            kassert_eq!(call(general::__NR_close, [inet_fd, 0, 0, 0, 0, 0]), 0);
-            kassert_eq!(call(general::__NR_close, [pipe_r, 0, 0, 0, 0, 0]), 0);
-            kassert_eq!(call(general::__NR_close, [pipe_w, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_close, [unix_fd, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_close, [inet_fd, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_close, [pipe_r, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_close, [pipe_w, 0, 0, 0, 0, 0]), 0);
             Ok(())
         })?
+    }
+);
+
+crate::ktest!(
+    fn netdevice_ioctl_encoder_handles_eth0_netmasks_and_ifconf_truncation() {
+        use crate::kassert_eq;
+        use crate::linux::{errno, ifreq, ioctl, net, net::net_device_flags as iff};
+        use lumen_net::{Ipv4Address, Ipv4Cidr};
+        use lumen_sockabi::Family;
+
+        let seeded_name = |name: &[u8]| -> [u8; ifreq::IFREQ_LEN] {
+            let mut raw = [0xAAu8; ifreq::IFREQ_LEN];
+            raw[ifreq::IFREQ_NAME_OFFSET..ifreq::IFREQ_NAME_OFFSET + name.len()].copy_from_slice(name);
+            raw[ifreq::IFREQ_NAME_OFFSET + name.len()] = 0;
+            raw
+        };
+
+        let lo = NetIfInfo {
+            index: 1,
+            name: "lo",
+            flags: LO_FLAGS,
+            mtu: 65535,
+            arphrd: ifreq::ARPHRD_LOOPBACK,
+            mac: [0; 6],
+            ipv4: Some(Ipv4Cidr::new(Ipv4Address::new(127, 0, 0, 1), 8)),
+        };
+        let eth_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        let eth_running_flags = ETH_BASE_FLAGS | (iff::IFF_RUNNING as i16);
+        let eth_no_v4 = NetIfInfo {
+            index: 2,
+            name: "eth0",
+            flags: eth_running_flags,
+            mtu: 1500,
+            arphrd: ifreq::ARPHRD_ETHER,
+            mac: eth_mac,
+            ipv4: None,
+        };
+        let eth_with_v4 = NetIfInfo { ipv4: Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24)), ..eth_no_v4 };
+
+        // 1. lo only: eth0 absent -> ENODEV; ADDR/NETMASK refused on AF_UNIX and AF_INET6;
+        //    ":alias" lookup finds lo and keeps original ifr_name.
+        let only_lo = [lo];
+        let mut raw = seeded_name(b"eth0");
+        kassert_eq!(handle_ifreq(ioctl::SIOCGIFINDEX, Family::Inet, &only_lo, &mut raw), Err(errno::ENODEV));
+        let mut raw = [0xAAu8; ifreq::IFREQ_LEN];
+        put_i32(&mut raw, ifreq::IFREQ_DATA_OFFSET, 2);
+        kassert_eq!(handle_ifreq(ioctl::SIOCGIFNAME, Family::Unix, &only_lo, &mut raw), Err(errno::ENODEV));
+        for fam in [Family::Unix, Family::Inet6] {
+            let mut raw = seeded_name(b"lo");
+            kassert_eq!(handle_ifreq(ioctl::SIOCGIFADDR, fam, &only_lo, &mut raw), Err(errno::ENOTTY));
+            kassert_eq!(handle_ifreq(ioctl::SIOCGIFNETMASK, fam, &only_lo, &mut raw), Err(errno::ENOTTY));
+        }
+        let mut raw = seeded_name(b"lo:0");
+        kassert_eq!(handle_ifreq(ioctl::SIOCGIFFLAGS, Family::Unix, &only_lo, &mut raw), Ok(()));
+        kassert_eq!(&raw[0..5], b"lo:0\0");
+        kassert_eq!(i16::from_le_bytes(raw[16..18].try_into().unwrap()), LO_FLAGS);
+
+        // 2. lo + eth0 without IPv4: eth0 metadata succeeds, ADDR/NETMASK -> EADDRNOTAVAIL,
+        //    SIOCGIFCONF counts only lo (40 bytes).
+        let with_unconfigured_eth = [lo, eth_no_v4];
+        let mut raw = seeded_name(b"eth0");
+        kassert_eq!(handle_ifreq(ioctl::SIOCGIFINDEX, Family::Unix, &with_unconfigured_eth, &mut raw), Ok(()));
+        kassert_eq!(get_i32(&raw, ifreq::IFREQ_DATA_OFFSET), 2);
+
+        let mut raw = [0xAAu8; ifreq::IFREQ_LEN];
+        put_i32(&mut raw, ifreq::IFREQ_DATA_OFFSET, 2);
+        kassert_eq!(handle_ifreq(ioctl::SIOCGIFNAME, Family::Unix, &with_unconfigured_eth, &mut raw), Ok(()));
+        kassert_eq!(&raw[0..4], b"eth0");
+        kassert_eq!(&raw[4..ifreq::IFNAMSIZ], &[0u8; ifreq::IFNAMSIZ - 4]);
+
+        let mut raw = seeded_name(b"eth0");
+        kassert_eq!(handle_ifreq(ioctl::SIOCGIFFLAGS, Family::Unix, &with_unconfigured_eth, &mut raw), Ok(()));
+        kassert_eq!(i16::from_le_bytes(raw[16..18].try_into().unwrap()), eth_running_flags);
+
+        let mut raw = seeded_name(b"eth0");
+        kassert_eq!(handle_ifreq(ioctl::SIOCGIFMTU, Family::Unix, &with_unconfigured_eth, &mut raw), Ok(()));
+        kassert_eq!(get_i32(&raw, ifreq::IFREQ_DATA_OFFSET), 1500);
+
+        let mut raw = seeded_name(b"eth0");
+        kassert_eq!(handle_ifreq(ioctl::SIOCGIFHWADDR, Family::Unix, &with_unconfigured_eth, &mut raw), Ok(()));
+        let hw = &raw[ifreq::IFREQ_DATA_OFFSET..ifreq::IFREQ_DATA_OFFSET + ifreq::SOCKADDR_LEN];
+        kassert_eq!(u16::from_le_bytes(hw[0..2].try_into().unwrap()), ifreq::ARPHRD_ETHER);
+        kassert_eq!(&hw[2..8], &eth_mac);
+        kassert_eq!(&hw[8..16], &[0u8; 8]);
+
+        let mut raw = seeded_name(b"eth0");
+        kassert_eq!(
+            handle_ifreq(ioctl::SIOCGIFADDR, Family::Inet, &with_unconfigured_eth, &mut raw),
+            Err(errno::EADDRNOTAVAIL)
+        );
+        kassert_eq!(
+            handle_ifreq(ioctl::SIOCGIFNETMASK, Family::Inet, &with_unconfigured_eth, &mut raw),
+            Err(errno::EADDRNOTAVAIL)
+        );
+
+        let mut out = [[0xAAu8; ifreq::IFREQ_LEN]; 2];
+        kassert_eq!(encode_ifconf(&with_unconfigured_eth, 0, true, &mut out), (40, 0));
+        kassert_eq!(encode_ifconf(&with_unconfigured_eth, 80, false, &mut out), (40, 1));
+        kassert_eq!(&out[0][0..3], b"lo\0");
+
+        // 3. lo + eth0 with 10.0.2.15/24 + /0 and /32 netmasks + SIOCGIFCONF truncation boundaries.
+        let both_v4 = [lo, eth_with_v4];
+        let mut raw = seeded_name(b"eth0");
+        kassert_eq!(handle_ifreq(ioctl::SIOCGIFADDR, Family::Inet, &both_v4, &mut raw), Ok(()));
+        let sin = &raw[ifreq::IFREQ_DATA_OFFSET..ifreq::IFREQ_DATA_OFFSET + ifreq::SOCKADDR_LEN];
+        kassert_eq!(u16::from_le_bytes(sin[0..2].try_into().unwrap()), net::AF_INET as u16);
+        kassert_eq!(&sin[2..4], &[0u8; 2]);
+        kassert_eq!(&sin[4..8], &[10, 0, 2, 15]);
+        kassert_eq!(&sin[8..16], &[0u8; 8]);
+
+        for (prefix, expected_mask) in [(0u8, [0, 0, 0, 0]), (24, [255, 255, 255, 0]), (32, [255, 255, 255, 255])] {
+            let eth_mask = NetIfInfo { ipv4: Some(Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), prefix)), ..eth_no_v4 };
+            let mut raw = seeded_name(b"eth0");
+            kassert_eq!(handle_ifreq(ioctl::SIOCGIFNETMASK, Family::Inet, &[lo, eth_mask], &mut raw), Ok(()));
+            let m = &raw[ifreq::IFREQ_DATA_OFFSET..ifreq::IFREQ_DATA_OFFSET + ifreq::SOCKADDR_LEN];
+            kassert_eq!(u16::from_le_bytes(m[0..2].try_into().unwrap()), net::AF_INET as u16);
+            kassert_eq!(&m[2..4], &[0u8; 2]);
+            kassert_eq!(&m[4..8], &expected_mask);
+            kassert_eq!(&m[8..16], &[0u8; 8]);
+        }
+
+        // SIOCGIFCONF whole-entry truncation: NULL probe -> 80; -1/0/39 -> 0; 40/79 -> 40; 80 -> 80.
+        kassert_eq!(encode_ifconf(&both_v4, 0, true, &mut out), (80, 0));
+        kassert_eq!(encode_ifconf(&both_v4, -1, false, &mut out), (0, 0));
+        kassert_eq!(encode_ifconf(&both_v4, 0, false, &mut out), (0, 0));
+        kassert_eq!(encode_ifconf(&both_v4, 39, false, &mut out), (0, 0));
+        kassert_eq!(encode_ifconf(&both_v4, 40, false, &mut out), (40, 1));
+        kassert_eq!(&out[0][0..3], b"lo\0");
+        kassert_eq!(encode_ifconf(&both_v4, 79, false, &mut out), (40, 1));
+        kassert_eq!(encode_ifconf(&both_v4, 80, false, &mut out), (80, 2));
+        kassert_eq!(&out[0][0..3], b"lo\0");
+        kassert_eq!(&out[0][20..24], &[127, 0, 0, 1]);
+        kassert_eq!(&out[1][0..5], b"eth0\0");
+        kassert_eq!(&out[1][20..24], &[10, 0, 2, 15]);
+
+        // Unknown cmd on pure encoder -> ENOTTY (never panics).
+        let mut raw = seeded_name(b"lo");
+        kassert_eq!(handle_ifreq(ioctl::TCGETS, Family::Inet, &both_v4, &mut raw), Err(errno::ENOTTY));
+
+        Ok(())
     }
 );
