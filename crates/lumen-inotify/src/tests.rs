@@ -174,6 +174,7 @@ fn move_cookies() {
     assert_eq!(word(&bytes, 8), cookie);
     cookies.0.store(u32::MAX, Ordering::Relaxed);
     assert_eq!(cookies.next_cookie(), 1);
+    assert_eq!(cookies.next_cookie(), 2);
 }
 
 #[test]
@@ -276,8 +277,14 @@ fn linux_mask_validation_and_metadata() {
         let e = event(1, mask | IN_ISDIR, 0, b"");
         assert_eq!(e.mask, mask);
     }
-    for mask in [IN_Q_OVERFLOW, IN_IGNORED, IN_OPEN | IN_Q_OVERFLOW, IN_OPEN | IN_IGNORED] {
-        assert_eq!(Event::new(1, mask, 0, b""), Err(Errno::Inval));
+    for bit in 0..32 {
+        let mask = 1 << bit;
+        if mask & (IN_ALL_EVENTS | IN_UNMOUNT | IN_ISDIR) == 0 {
+            assert_eq!(Event::new(1, mask, 0, b""), Err(Errno::Inval));
+            assert_eq!(Event::new(1, IN_OPEN | mask, 0, b""), Err(Errno::Inval));
+        } else {
+            assert!(Event::new(1, mask, 0, b"").is_ok());
+        }
     }
 }
 
@@ -297,7 +304,7 @@ fn adapter_overflow_and_removal_report() {
 
 #[test]
 fn name_length_bound() {
-    let edge = u32::MAX as usize - EVENT_SIZE;
+    let edge = u32::MAX as usize - 2 * EVENT_SIZE;
     assert!(valid_name_len(0));
     assert!(valid_name_len(edge));
     assert!(!valid_name_len(edge + 1));
@@ -307,15 +314,16 @@ fn name_length_bound() {
 
 #[test]
 fn errno_values() {
-    for (error, code) in [
-        (Errno::Inval, errno::EINVAL),
-        (Errno::Exist, errno::EEXIST),
-        (Errno::NoSpace, errno::ENOSPC),
-        (Errno::TooManyFiles, errno::EMFILE),
-        (Errno::NoMem, errno::ENOMEM),
-        (Errno::WouldBlock, errno::EAGAIN),
+    for (error, code, literal) in [
+        (Errno::Inval, errno::EINVAL, 22),
+        (Errno::Exist, errno::EEXIST, 17),
+        (Errno::NoSpace, errno::ENOSPC, 28),
+        (Errno::TooManyFiles, errno::EMFILE, 24),
+        (Errno::NoMem, errno::ENOMEM, 12),
+        (Errno::WouldBlock, errno::EAGAIN, 11),
     ] {
         assert_eq!(error.to_errno(), code);
+        assert_eq!(error.to_errno(), literal);
     }
 }
 

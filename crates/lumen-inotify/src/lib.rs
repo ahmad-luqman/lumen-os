@@ -175,14 +175,15 @@ pub struct Event {
 }
 // Ensure padded name length and header fit even on 32-bit hosts.
 fn valid_name_len(len: usize) -> bool {
-    len <= (u32::MAX as usize) - EVENT_SIZE
+    len <= (u32::MAX as usize) - 2 * EVENT_SIZE
 }
 impl Event {
     /// On NoMem the adapter must call [`Inotify::queue_overflow`].
-    /// IGNORED and Q_OVERFLOW are reserved for this core.
+    /// Only ALL_EVENTS, UNMOUNT and ISDIR bits are accepted; IGNORED and
+    /// Q_OVERFLOW are reserved for this core.
     pub fn new(wd: i32, mask: u32, cookie: u32, name: &[u8]) -> Result<Self, Errno> {
         // VFS component names have no embedded NUL; bound wire-length arithmetic.
-        if name.contains(&0) || !valid_name_len(name.len()) || mask & (IN_Q_OVERFLOW | IN_IGNORED) != 0 {
+        if name.contains(&0) || !valid_name_len(name.len()) || mask & !(IN_ALL_EVENTS | IN_UNMOUNT | IN_ISDIR) != 0 {
             return Err(Errno::Inval);
         }
         let mut owned = Vec::new();
@@ -251,6 +252,9 @@ pub struct Inotify<K> {
     queue: VecDeque<Event>,
     overflow: bool,
 }
+fn next_wd(wd: i32) -> i32 {
+    if wd == i32::MAX { 1 } else { wd + 1 }
+}
 impl<K: Eq> Inotify<K> {
     pub fn watch(&self, wd: i32) -> Option<&Watch<K>> {
         self.watches.iter().find(|w| w.wd == wd)
@@ -278,13 +282,13 @@ impl<K: Eq> Inotify<K> {
         // inotify_idr_add uses cyclic allocation, beginning at 1. Freed holes
         // are not reused until wrap; pending events do not reserve descriptors.
         let mut wd = self.last_wd;
-        let start = if wd == i32::MAX { 1 } else { wd + 1 };
+        let start = next_wd(wd);
         loop {
-            wd = if wd == i32::MAX { 1 } else { wd + 1 };
+            wd = next_wd(wd);
             if !self.watches.iter().any(|w| w.wd == wd) {
                 break;
             }
-            if (if wd == i32::MAX { 1 } else { wd + 1 }) == start {
+            if next_wd(wd) == start {
                 return Err(Errno::NoSpace);
             }
         }
@@ -297,6 +301,7 @@ impl<K: Eq> Inotify<K> {
     }
     /// Remove a watch and enqueue IN_IGNORED (`inotify_ignored_and_remove_idr`).
     /// Queue overflow may replace that notification, but removal still occurs.
+    /// The adapter reads [`Self::watch`] with `wd` first if it needs the key.
     pub fn remove_watch(&mut self, wd: i32) -> Result<Delivery, Errno> {
         let i = self.watches.iter().position(|w| w.wd == wd).ok_or(Errno::Inval)?;
         Ok(self.remove_at(i))
@@ -374,14 +379,13 @@ impl<K: Eq> Inotify<K> {
         }
         let mut used = 0;
         while let Some(event) = self.queue.front() {
-            if event.encoded_len() > out.len() - used {
-                if used == 0 {
-                    return Err(Errno::Inval);
-                }
-                break;
+            match event.encode(&mut out[used..]) {
+                Ok(size) => used += size,
+                Err(error) if used == 0 => return Err(error),
+                Err(_) => break,
             }
-            used += event.encode(&mut out[used..]).expect("record size checked above");
-            if event.wd == -1 && event.mask & IN_Q_OVERFLOW != 0 {
+            // Event::new rejects Q_OVERFLOW, so only our marker has this bit.
+            if event.mask & IN_Q_OVERFLOW != 0 {
                 self.overflow = false;
             }
             self.queue.pop_front();
@@ -403,10 +407,7 @@ impl<K> Drop for Inotify<K> {
 pub struct Cookies(AtomicU32);
 impl Cookies {
     pub fn next_cookie(&self) -> u32 {
-        let previous = self
-            .0
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| Some(n.wrapping_add(1).max(1)))
-            .expect("cookie update always succeeds");
+        let previous = self.0.update(Ordering::Relaxed, Ordering::Relaxed, |n| n.wrapping_add(1).max(1));
         previous.wrapping_add(1).max(1)
     }
 }

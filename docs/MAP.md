@@ -1172,7 +1172,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `src/tests.rs` covers allocation/reuse, masks, limits, merge, overflow,
   encoding, short reads, readiness, move cookies and IN_IGNORED. VFS path
   resolution, unlink filtering, syscall copies and Pollable wiring belong
-  to the later kernel issue. Adapter entry points: `check_mask`, `add_watch`,
+  to the later kernel issue. Adapter entry points: `User::new`, `User::create`,
+  `Event::new`, `Cookies::next_cookie`, `check_mask`, `add_watch`,
   `remove_watch`, `deliver`, `queue_overflow`, `read`, `fionread`, `wd_of`,
   and `Errno::to_errno`. `tests/zero_alloc.rs` checks allocation-free reads
   and overflow reporting, plus fallible queue growth.

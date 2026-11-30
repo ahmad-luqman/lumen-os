@@ -68,6 +68,10 @@ fn allocation_contract_and_failures() {
     assert!(ALLOC_COUNT.load(Ordering::SeqCst) > before);
     let u = User::new(Limits { max_user_instances: 8, max_user_watches: 8, max_queued_events: 1 });
     let mut i = u.create().unwrap();
+    let usage = u.usage();
+    assert_eq!(fail_alloc(|| i.add_watch(1, IN_OPEN)), Err(Errno::NoMem));
+    assert_eq!(u.usage(), usage);
+    assert_eq!(i.wd_of(&1), None);
     let wd = i.add_watch(1, IN_OPEN).unwrap();
     i.deliver(Event::new(wd, IN_OPEN, 0, b"name").unwrap());
     let full_event = Event::new(wd, IN_OPEN, 0, b"dropped").unwrap();
@@ -86,6 +90,16 @@ fn allocation_contract_and_failures() {
     drop(i);
     assert_eq!(fail_alloc(|| u.create::<u32>()).unwrap_err(), Errno::NoMem);
     assert_eq!(u.usage(), (0, 0));
+    let mut i = u.create().unwrap();
+    let wd = i.add_watch(1, IN_OPEN).unwrap();
+    // create reserves exactly one slot; the marker makes capacity equal len.
+    i.queue_overflow();
+    let bytes = i.fionread();
+    let event = Event::new(wd, IN_OPEN, 0, b"").unwrap();
+    let result = fail_alloc(|| i.deliver(event));
+    assert_eq!(result.delivery, Delivery::Overflow);
+    assert_eq!(i.fionread(), bytes);
+    drop(i);
     let mut i = u.create().unwrap();
     let wd = i.add_watch(1, IN_OPEN | IN_ONESHOT).unwrap();
     assert_eq!(fail_alloc(|| Event::new(wd, IN_OPEN, 0, b"name")), Err(Errno::NoMem));
