@@ -412,15 +412,28 @@ fn keepalive_defaults_ranges_and_shutdown_states() {
     ] {
         assert_eq!(s.set_opt(id, v, at(0)), Err(NetError::Inval));
     }
+    // Exact valid bounds for TCP_KEEPIDLE (1..=32767), TCP_KEEPINTVL (1..=32767),
+    // and TCP_KEEPCNT (1..=127).
+    for (set, query) in [
+        (NetOpt::KeepIdle(Duration::from_secs(1)), OptQuery::KeepIdle),
+        (NetOpt::KeepIdle(Duration::from_secs(32767)), OptQuery::KeepIdle),
+        (NetOpt::KeepIntvl(Duration::from_secs(1)), OptQuery::KeepIntvl),
+        (NetOpt::KeepIntvl(Duration::from_secs(32767)), OptQuery::KeepIntvl),
+        (NetOpt::KeepCnt(1), OptQuery::KeepCnt),
+        (NetOpt::KeepCnt(127), OptQuery::KeepCnt),
+    ] {
+        assert_eq!(s.set_opt(id, set, at(0)), Ok(()));
+        assert_eq!(s.get_opt(id, query), Ok(set));
+    }
     assert_eq!(s.shutdown(id, Shut::RdWr, at(0)), Err(NetError::NotConn));
     assert!(s.readiness(id).hup);
     assert_eq!(s.send(id, b"x", None, Preps::None, at(0)), Err(NetError::Pipe));
     let l = listener(&mut s, b, Some(addr(false)), false, false, 1234, 0);
-    assert_eq!(s.shutdown(l, Shut::Wr, at(0)), Ok(()));
-    assert_eq!(s.shutdown(l, Shut::Rd, at(0)), Ok(()));
+    assert_eq!(s.shutdown(l, Shut::Wr, at(0)), Ok(false));
+    assert_eq!(s.shutdown(l, Shut::Rd, at(0)), Ok(true));
     assert_eq!(s.accept(l), Err(NetError::Inval));
     let c = connect(&mut s, b, IpEndpoint::new(addr(false), 9999), 0);
-    assert_eq!(s.shutdown(c, Shut::Wr, at(0)), Ok(()));
+    assert_eq!(s.shutdown(c, Shut::Wr, at(0)), Ok(true));
     let (mut s, _, _, c, a, mut now) = pair(false);
     s.close(a, true, at(now));
     steps(&mut s, &mut now, 8);
@@ -609,4 +622,53 @@ fn shutdown_pending_connect_releases_transport_and_can_reconnect() {
     s.send(c, b"retry", None, Preps::None, at(now)).unwrap();
     steps(&mut s, &mut now, 8);
     assert_eq!(s.recv(peer, &mut [0; 8], false).unwrap().copied, 5);
+}
+
+#[test]
+fn tcp_is_closed_tracks_tcp_close() {
+    let mut s = stack();
+    let b = budget();
+    let id = s.open(Family::V4, Proto::Tcp).unwrap();
+    assert!(s.tcp_is_closed(id));
+
+    // Listener is not TCP_CLOSE; after disconnect it returns to TCP_CLOSE.
+    let l = listener(&mut s, b, Some(addr(false)), false, false, 4542, 0);
+    assert!(!s.tcp_is_closed(l));
+
+    // SYN-SENT is not TCP_CLOSE.
+    let remote = IpEndpoint::new(addr(false), 4542);
+    assert_eq!(s.connect(id, remote, Some(prep(b)), at(0)), Err(NetError::InProgress));
+    assert!(!s.tcp_is_closed(id));
+
+    // Established client and accepted server are not TCP_CLOSE.
+    let mut now = 0;
+    steps(&mut s, &mut now, 8);
+    let (peer, _) = s.accept(l).unwrap();
+    assert!(!s.tcp_is_closed(id));
+    assert!(!s.tcp_is_closed(peer));
+
+    // Peer FIN -> CloseWait is still not TCP_CLOSE.
+    s.shutdown(peer, Shut::Wr, at(now)).unwrap();
+    steps(&mut s, &mut now, 8);
+    assert!(!s.tcp_is_closed(id));
+
+    // Peer abort (RST) drives the client to Closed -> TCP_CLOSE.
+    s.close(peer, true, at(now));
+    steps(&mut s, &mut now, 8);
+    assert!(s.tcp_is_closed(id));
+
+    // Keep both ids live: active shutdown reaches FIN-WAIT-2, then the
+    // peer's FIN enters TIME-WAIT, which Linux exposes as TCP_CLOSE.
+    let (mut tw, _, _, client, server, mut tick) = pair(false);
+    tw.shutdown(client, Shut::Wr, at(tick)).unwrap();
+    steps(&mut tw, &mut tick, 8);
+    assert!(!tw.tcp_is_closed(client));
+    tw.shutdown(server, Shut::Wr, at(tick)).unwrap();
+    steps(&mut tw, &mut tick, 8);
+    assert!(tw.tcp_is_closed(client));
+    assert!(tw.local_endpoint(client).is_some());
+
+    // Disconnecting a listener returns it to Fresh -> TCP_CLOSE.
+    s.disconnect(l, at(now)).unwrap();
+    assert!(s.tcp_is_closed(l));
 }

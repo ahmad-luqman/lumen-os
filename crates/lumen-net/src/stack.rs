@@ -2097,13 +2097,14 @@ impl<D: NetDevice> Stack<D> {
 
 impl<D: NetDevice> Stack<D> {
     /// Records shutdown directions and disconnects listeners or SYN-SENT sockets as Linux does.
-    pub fn shutdown(&mut self, id: SockId, how: Shut, now: Instant) -> Result<(), NetError> {
+    /// Returns true only when shutdown disconnected a listener or SYN-SENT socket.
+    pub fn shutdown(&mut self, id: SockId, how: Shut, now: Instant) -> Result<bool, NetError> {
         self.now = now;
         let e = self.entry(id)?;
         let state = if e.proto == Proto::Tcp { self.tcp_ref(id).ok().map(tcp::Socket::state) } else { None };
         if matches!(e.role, Role::Listener { .. }) || state == Some(tcp::State::SynSent) {
             if matches!(e.role, Role::Listener { .. }) && how == Shut::Wr {
-                return Ok(());
+                return Ok(false);
             }
             self.close_children(id, now);
             if state == Some(tcp::State::SynSent) {
@@ -2118,7 +2119,7 @@ impl<D: NetDevice> Stack<D> {
             self.ports.unlisten(id);
             self.touch(id);
             self.update_shortfalls();
-            return Ok(());
+            return Ok(true);
         }
         let e = self.entry_mut(id)?;
         let connected = e.connected && state != Some(tcp::State::Closed);
@@ -2142,7 +2143,7 @@ impl<D: NetDevice> Stack<D> {
             self.filter_datagrams(id);
         }
         self.touch(id);
-        if connected { Ok(()) } else { Err(NetError::NotConn) }
+        if connected { Ok(false) } else { Err(NetError::NotConn) }
     }
     /// Aborts a TCP connection, retaining its slot until its RST can leave.
     pub fn abort(&mut self, id: SockId, now: Instant) -> Result<(), NetError> {
@@ -3196,6 +3197,18 @@ impl<D: NetDevice> Stack<D> {
             return 0;
         }
         self.tcp_ref(id).map_or(0, tcp::Socket::recv_queue)
+    }
+    /// Reports Linux-visible `TCP_CLOSE`: fresh, closed, or TIME-WAIT.
+    /// Linux `tcp_time_wait()` calls `tcp_done()`, closing the still-open socket.
+    pub fn tcp_is_closed(&self, id: SockId) -> bool {
+        let Ok(e) = self.entry(id) else {
+            debug_assert!(false, "kernel callers must pass a live socket id");
+            return true;
+        };
+        if matches!(e.role, Role::Listener { .. }) {
+            return false;
+        }
+        self.tcp_ref(id).map_or(true, |s| matches!(s.state(), tcp::State::Closed | tcp::State::TimeWait))
     }
     /// Reads or peeks queued bytes before errors; FIN preserves EOF priority after the queue drains.
     pub fn recv(&mut self, id: SockId, buf: &mut [u8], peek: bool) -> Result<Received, NetError> {

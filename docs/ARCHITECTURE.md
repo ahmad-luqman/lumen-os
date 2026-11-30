@@ -4771,10 +4771,18 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     only, not the advertised MSS or actual segmentation.
   - Changes to listener options update its prefilled LISTEN/SYN-RECEIVED
     pool, including smoltcp's Nagle/hop-limit settings and Lumen's keepalive
-    policy. Completed queued children and accepted sockets are independent;
-    later listener changes do not overwrite them. Linux **v6.12**,
+    policy. Completed queued children and accepted sockets have independent
+    stack options; later listener changes do not overwrite those stack options.
+    Linux **v6.12**,
     `net/ipv4/inet_connection_sock.c`, `inet_csk_clone_lock`, lines 1245–1254
     clones current listener state when creating the child.
+  - **Accept-time option copy deviation:** Lumen copies all fields of the
+    listener's `InetOpts` and `TcpState`, including `TCP_LINGER2`,
+    `TCP_WINDOW_CLAMP`, quickack and user_timeout, when `accept()` returns,
+    not before a blocking wait (buffer sizes use `listener_sizes`). Linux
+    copies at the handshake (`sk_clone_lock`, and `rsk_window_clamp` for the
+    clamp), so a listener change between handshake and `accept()` reaches
+    the child in Lumen.
 - **Timers under the busy-host rule (B3, C4).** smoltcp's retransmission,
   delayed ACK, keep-alive, zero-window probe and TIME-WAIT timers, and the
   timeouts above, all run on the `Instant` the net thread passes. A
@@ -5131,7 +5139,8 @@ impl<D: NetDevice> Stack<D> {
     pub fn lo_capacity(&self) -> usize;
     pub fn lo_queued(&self) -> usize;
     pub fn is_icmp(&self, id: SockId) -> bool;
-    pub fn shutdown(&mut self, id: SockId, how: Shut, now: Instant) -> Result<(), NetError>;
+    /// Returns true when a listener or SYN-SENT socket was disconnected.
+    pub fn shutdown(&mut self, id: SockId, how: Shut, now: Instant) -> Result<bool, NetError>;
     pub fn abort(&mut self, id: SockId, now: Instant) -> Result<(), NetError>;
     pub fn close(&mut self, id: SockId, linger_zero: bool, now: Instant);
     pub fn readiness(&self, id: SockId) -> Readiness;
@@ -6035,6 +6044,7 @@ the rest:
 | `Type`, `Domain`, `Protocol`, `AcceptConn` | read-only |
 | `Debug`, `DontRoute`, `OobInline`, `NoCheck` | stored; no effect (`SO_NO_CHECK` added in #540; nonzero `SO_DEBUG` requires `CAP_NET_ADMIN` -> `-EACCES`, `sock.c:1294`, while `0` always succeeds) |
 | `TcpNoDelay`, `TcpCork`, `TcpMaxSeg` | section 7 (`TcpMaxSeg` stored, not applied) |
+| `TcpLinger2`, `TcpWindowClamp` | `TcpLinger2`: `< 0` -> `-1`, `0` -> 60 s default, clamped to 120 s (stored; the FIN-WAIT-2 orphan deadline stays `ORPHAN_TIMEOUT` (60 s), and `-1` (Linux: skip FIN-WAIT-2) is not honoured either, deviation); `TcpWindowClamp`: `0` only in `TCP_CLOSE` else `-EINVAL`, non-zero clamped up to `SOCK_MIN_RCVBUF / 2 = 1152` (stored; no effect on advertised window; a connected socket reads 0 until set, whereas Linux reads the clamp computed by `tcp_select_initial_window`, deviation) |
 | `TcpQuickAck`, `TcpUserTimeout` | stored and reported; no effect (deviations) |
 | `IpTos`, `IpTtl`, `Ipv6UnicastHops` | stored; the TTL and hop limit set on the smoltcp socket |
 | `IpRecvErr`, `Ipv6RecvErr` | stored; nothing is ever queued (no error queues) |

@@ -21,7 +21,10 @@ use lumen_net::{
     BindReq, ConnectPrep, Duration, IpEndpoint, NetError, NetOpt, OptQuery, PrepFor, Preps, Readiness, clamp_backlog,
     prepare_tcp,
 };
-use lumen_sockabi::{Family, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr, SockOpt};
+use lumen_sockabi::{
+    Family, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr, SockOpt, normalize_tcp_linger2,
+    normalize_tcp_window_clamp, report_tcp_linger2,
+};
 
 /// Largest stream chunk copied per stack-lock hold (section 7: "a kernel
 /// buffer of at most 4 KiB on the caller's stack, a chunk per hold").
@@ -29,11 +32,14 @@ pub const CHUNK: usize = 4096;
 
 /// TCP-only echoed options stored outside `InetOpts` so non-TCP sockets do not
 /// carry TCP fields (`TCP_QUICKACK` defaults to `true` per Linux,
-/// `TCP_USER_TIMEOUT` defaults to `0`).
+/// `TCP_USER_TIMEOUT` defaults to `0`, `TCP_LINGER2` stores `0` for the 60 s
+/// default / `-1` / `1..=120`, and `TCP_WINDOW_CLAMP` defaults to `0`).
 #[derive(Clone, Copy)]
 struct TcpOpts {
     quickack: bool,
     user_timeout: u32,
+    linger2: i32,
+    window_clamp: u32,
 }
 
 /// Per-TCP-socket state owned by `Proto::Tcp`.
@@ -43,7 +49,7 @@ pub struct TcpState {
 
 impl TcpState {
     pub const fn new() -> Self {
-        Self { opts: SpinLock::new(TcpOpts { quickack: true, user_timeout: 0 }) }
+        Self { opts: SpinLock::new(TcpOpts { quickack: true, user_timeout: 0, linger2: 0, window_clamp: 0 }) }
     }
 
     pub(super) fn clone_state(&self) -> Self {
@@ -145,10 +151,12 @@ pub(super) fn connect(socket: &InetSocket, addr: &SockAddr, nonblock: bool) -> R
 /// RST and keep any pending error. Holds `recv_lock` then `send_lock` (as Linux
 /// holds `lock_sock`, `net/ipv4/af_inet.c:628-643`) so a concurrent `recv`
 /// cannot sit between peek and `consume` when the TCP slot is retired.
-pub(super) fn disconnect(socket: &InetSocket) -> Result<(), u32> {
+pub(super) fn disconnect(socket: &InetSocket, state: &TcpState) -> Result<(), u32> {
     let _recv = socket.recv_lock.lock();
     let _send = socket.send_lock.lock();
-    socket.with(|s, id| s.disconnect(id, now())).map_err(net_errno)
+    socket.with(|s, id| s.disconnect(id, now())).map_err(net_errno)?;
+    state.opts.lock().window_clamp = 0;
+    Ok(())
 }
 
 /// Stream send: chunks copied from user memory under `send_lock` and
@@ -309,8 +317,14 @@ pub(super) fn recv(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<RecvDone,
     Ok(RecvDone { bytes, msg_flags: 0, from: None, rights: Vec::new(), creds: None })
 }
 
-pub(super) fn shutdown(socket: &InetSocket, how: ShutdownHow) -> Result<(), u32> {
-    super::inet::shutdown(socket, how)
+pub(super) fn shutdown(socket: &InetSocket, state: &TcpState, how: ShutdownHow) -> Result<(), u32> {
+    let disconnected = socket.with(|s, id| s.shutdown(id, super::inet::shut(how), now())).map_err(net_errno)?;
+    if disconnected {
+        // inet_shutdown calls tcp_disconnect for LISTEN + read shutdown and
+        // SYN-SENT: reset window_clamp, but preserve linger2 and other options.
+        state.opts.lock().window_clamp = 0;
+    }
+    Ok(())
 }
 
 /// The bound or connected local name, read live; an unbound socket is
@@ -331,9 +345,11 @@ fn in_range(value: i32, range: core::ops::RangeInclusive<i32>) -> Result<i32, u3
 /// TCP socket options: `IPPROTO_TCP` options per Linux v6.12 `net/ipv4/tcp.c`
 /// (`do_tcp_setsockopt`: `TCP_NODELAY`, `TCP_CORK`, `TCP_MAXSEG` (0 or
 /// 88..=32767), `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (1..=32767), `TCP_KEEPCNT`
-/// (1..=127), `TCP_QUICKACK`, `TCP_USER_TIMEOUT` (`>= 0`)), and shared inet
-/// options (including TCP-capped `SO_RCVLOWAT` per `tcp_set_rcvlowat`,
-/// `SO_LINGER`, and `SO_KEEPALIVE`) via `set_common_opt`.
+/// (1..=127), `TCP_LINGER2` (`< 0` -> `-1`, `0` -> 60 s default, clamped to
+/// 120 s), `TCP_WINDOW_CLAMP` (`0` only when closed, else `>= 1152`),
+/// `TCP_QUICKACK`, `TCP_USER_TIMEOUT` (`>= 0`)), and shared inet options
+/// (including TCP-capped `SO_RCVLOWAT` per `tcp_set_rcvlowat`, `SO_LINGER`,
+/// and `SO_KEEPALIVE`) via `set_common_opt`.
 pub(super) fn set_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
     let int = || val.as_int().ok_or(errno::EINVAL);
     let net_opt = match opt {
@@ -350,6 +366,23 @@ pub(super) fn set_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt, val: 
         SockOpt::TcpKeepIdle => NetOpt::KeepIdle(Duration::from_secs(in_range(int()?, 1..=32767)? as u64)),
         SockOpt::TcpKeepIntvl => NetOpt::KeepIntvl(Duration::from_secs(in_range(int()?, 1..=32767)? as u64)),
         SockOpt::TcpKeepCnt => NetOpt::KeepCnt(in_range(int()?, 1..=127)? as u32),
+        // Linux v6.12 net/ipv4/tcp.c (`do_tcp_setsockopt`, `TCP_LINGER2`):
+        // stored and normalized; orphan cleanup stays Lumen's fixed 60 s timer.
+        SockOpt::TcpLinger2 => {
+            state.opts.lock().linger2 = normalize_tcp_linger2(int()?);
+            return Ok(());
+        }
+        // Linux v6.12 net/ipv4/tcp.c (`tcp_set_window_clamp`): 0 requires
+        // TCP_CLOSE; non-zero clamps up to SOCK_MIN_RCVBUF / 2 (1152). Stored;
+        // no effect on smoltcp's advertised receive window.
+        SockOpt::TcpWindowClamp => {
+            let value = int()?;
+            // The closed check and store take different locks; harmless while the clamp is stored only.
+            let is_closed = socket.query(|s, id| s.tcp_is_closed(id));
+            let clamped = normalize_tcp_window_clamp(value, is_closed).map_err(|e| e.to_errno())?;
+            state.opts.lock().window_clamp = clamped;
+            return Ok(());
+        }
         // Linux v6.12 net/ipv4/tcp.c (`do_tcp_setsockopt`, `TCP_QUICKACK`): stored; no effect.
         SockOpt::TcpQuickAck => {
             state.opts.lock().quickack = int()? != 0;
@@ -367,11 +400,11 @@ pub(super) fn set_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt, val: 
 }
 
 /// TCP socket options: `IPPROTO_TCP` options (`TCP_NODELAY`, `TCP_CORK`,
-/// `TCP_MAXSEG`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`,
-/// `TCP_QUICKACK`, `TCP_USER_TIMEOUT`), `SO_ACCEPTCONN` (1 while listening),
-/// and shared inet options (including `SO_LINGER`, `SO_KEEPALIVE`, `SO_ERROR`,
-/// `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`, timeouts) via
-/// `get_common_opt`.
+/// `TCP_MAXSEG`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_LINGER2`,
+/// `TCP_WINDOW_CLAMP`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`), `SO_ACCEPTCONN`
+/// (1 while listening), and shared inet options (including `SO_LINGER`,
+/// `SO_KEEPALIVE`, `SO_ERROR`, `SO_REUSEADDR`, `SO_REUSEPORT`,
+/// `SO_SNDBUF`/`SO_RCVBUF`, timeouts) via `get_common_opt`.
 pub(super) fn get_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt) -> Result<OptVal, u32> {
     let query = match opt {
         SockOpt::AcceptConn => return Ok(OptVal::Int(i32::from(socket.query(|s, id| s.listener_sizes(id).is_some())))),
@@ -381,6 +414,8 @@ pub(super) fn get_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt) -> Re
         SockOpt::TcpKeepIdle => Some(OptQuery::KeepIdle),
         SockOpt::TcpKeepIntvl => Some(OptQuery::KeepIntvl),
         SockOpt::TcpKeepCnt => Some(OptQuery::KeepCnt),
+        SockOpt::TcpLinger2 => return Ok(OptVal::Int(report_tcp_linger2(state.opts.lock().linger2))),
+        SockOpt::TcpWindowClamp => return Ok(OptVal::Int(state.opts.lock().window_clamp as i32)),
         SockOpt::TcpQuickAck => return Ok(OptVal::Int(i32::from(state.opts.lock().quickack))),
         SockOpt::TcpUserTimeout => return Ok(OptVal::Int(state.opts.lock().user_timeout as i32)),
         _ => None,
@@ -484,12 +519,14 @@ fn accept_inet(socket: &InetSocket, state: &TcpState, nonblock: bool) -> Result<
         let taken = socket.with(|s, id| s.accept(id).map(|(child, peer)| (child, peer, s.listener_sizes(id))));
         match taken {
             Ok((child, peer, sizes)) => {
-                // Copy the listener's options after accept returns, not before
-                // a blocking wait, per Linux v6.12 `net/core/sock.c`
-                // (`sk_clone_lock` -> `sock_copy`). `SO_PASSCRED` lives on
-                // `struct socket` (`SOCK_PASSCRED`, sock.c:1212), so
-                // `do_accept`/`inet_accept` makes a fresh socket without
-                // inheriting it (unlike `unix_accept`); `SO_NO_CHECK` lives on
+                // Copy all of the listener's InetOpts and TcpState fields (including
+                // linger2, window_clamp, quickack and user_timeout) after accept
+                // returns, not before a blocking wait. Deviation: Linux copies at the
+                // handshake (`sk_clone_lock` -> `sock_copy`; `rsk_window_clamp` for the
+                // clamp), so listener changes between handshake and accept reach the
+                // child here. `SO_PASSCRED` lives on `struct socket` (`SOCK_PASSCRED`,
+                // sock.c:1212), so `do_accept`/`inet_accept` makes a fresh socket
+                // without inheriting it (unlike `unix_accept`); `SO_NO_CHECK` lives on
                 // `struct sock` and stays inherited via `opts.echoed`.
                 let mut opts = *socket.opts().lock();
                 opts.passcred = false;
@@ -1254,6 +1291,178 @@ crate::ktest!(
             kassert_eq!(&out, b"race-bytes");
             kassert_eq!(disconnector.join()?, Ok(()));
             kassert_eq!(recv(&s, rx_va, &mut [0; 8], 0, false), Err(errno::ECONNRESET));
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
+    }
+);
+
+crate::ktest!(
+    fn tcp_keepalive_bounds_and_short_optlen_match_linux() {
+        use crate::linux::process;
+        use crate::net::sock::ktest_support::{neg, syscall};
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        use linux_raw_sys::{general, net};
+
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            for v6 in [false, true] {
+                let (l, addr) = listener(v6, 2)?;
+                let (c, s) = connected(&l, &addr, v6)?;
+                for sock in [&c, &s] {
+                    // Linux v6.12 defaults: 7200 / 75 / 9.
+                    kassert_eq!(sock.get_opt(SockOpt::TcpKeepIdle), Ok(OptVal::Int(7200)));
+                    kassert_eq!(sock.get_opt(SockOpt::TcpKeepIntvl), Ok(OptVal::Int(75)));
+                    kassert_eq!(sock.get_opt(SockOpt::TcpKeepCnt), Ok(OptVal::Int(9)));
+
+                    for (opt, max) in
+                        [(SockOpt::TcpKeepIdle, 32767), (SockOpt::TcpKeepIntvl, 32767), (SockOpt::TcpKeepCnt, 127)]
+                    {
+                        for bad in [i32::MIN, -5, -1, 0, max + 1, i32::MAX] {
+                            kassert_eq!(sock.set_opt(opt, &OptVal::Int(bad)), Err(errno::EINVAL));
+                        }
+                        for good in [1, max] {
+                            kassert_eq!(sock.set_opt(opt, &OptVal::Int(good)), Ok(()));
+                            kassert_eq!(sock.get_opt(opt), Ok(OptVal::Int(good)));
+                        }
+                    }
+                }
+                linger_zero(&c)?;
+                drop((c, s));
+
+                // Listener inheritance: options updated on the listener propagate to newly accepted sockets.
+                kassert_eq!(l.set_opt(SockOpt::TcpKeepIdle, &OptVal::Int(42)), Ok(()));
+                kassert_eq!(l.set_opt(SockOpt::TcpKeepIntvl, &OptVal::Int(11)), Ok(()));
+                kassert_eq!(l.set_opt(SockOpt::TcpKeepCnt, &OptVal::Int(4)), Ok(()));
+                let (c2, s2) = connected(&l, &addr, v6)?;
+                kassert_eq!(s2.get_opt(SockOpt::TcpKeepIdle), Ok(OptVal::Int(42)));
+                kassert_eq!(s2.get_opt(SockOpt::TcpKeepIntvl), Ok(OptVal::Int(11)));
+                kassert_eq!(s2.get_opt(SockOpt::TcpKeepCnt), Ok(OptVal::Int(4)));
+                // Client keeps its own defaults (no leakage across sockets).
+                kassert_eq!(c2.get_opt(SockOpt::TcpKeepIdle), Ok(OptVal::Int(7200)));
+                kassert_eq!(c2.get_opt(SockOpt::TcpKeepIntvl), Ok(OptVal::Int(75)));
+                kassert_eq!(c2.get_opt(SockOpt::TcpKeepCnt), Ok(OptVal::Int(9)));
+                linger_zero(&c2)?;
+            }
+
+            // Syscall ABI check: optlen < sizeof(int) returns -EINVAL on setsockopt,
+            // negative optlen returns -EINVAL on getsockopt, and valid roundtrip works.
+            let fd = syscall(general::__NR_socket, [u64::from(net::AF_INET), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]);
+            kassert!((fd as i64) >= 0);
+            let val_va = process::KTEST_USER_VA;
+            let len_va = process::KTEST_USER_VA + 64;
+            let level = u64::from(net::IPPROTO_TCP as u32);
+            for (opt, good) in [
+                (net::TCP_KEEPIDLE, 32767i32),
+                (net::TCP_KEEPINTVL, 32767i32),
+                (net::TCP_KEEPCNT, 127i32),
+                (net::TCP_LINGER2, 30),
+                (net::TCP_WINDOW_CLAMP, 4096),
+            ] {
+                copy_to_user(val_va, &good.to_le_bytes()).map_err(|_| "write optval")?;
+                for short_len in [0u64, 1, 2, 3] {
+                    kassert_eq!(
+                        syscall(general::__NR_setsockopt, [fd, level, u64::from(opt), val_va, short_len, 0]),
+                        neg(errno::EINVAL)
+                    );
+                }
+                kassert_eq!(syscall(general::__NR_setsockopt, [fd, level, u64::from(opt), val_va, 4, 0]), 0);
+                copy_to_user(len_va, &(-1i32).to_le_bytes()).map_err(|_| "write neg len")?;
+                kassert_eq!(
+                    syscall(general::__NR_getsockopt, [fd, level, u64::from(opt), val_va, len_va, 0]),
+                    neg(errno::EINVAL)
+                );
+                copy_to_user(val_va, &0i32.to_le_bytes()).map_err(|_| "zero val")?;
+                copy_to_user(len_va, &4i32.to_le_bytes()).map_err(|_| "write len")?;
+                kassert_eq!(syscall(general::__NR_getsockopt, [fd, level, u64::from(opt), val_va, len_va, 0]), 0);
+                let mut got_val = [0u8; 4];
+                let mut got_len = [0u8; 4];
+                copy_from_user(&mut got_val, val_va).map_err(|_| "read val")?;
+                copy_from_user(&mut got_len, len_va).map_err(|_| "read len")?;
+                kassert_eq!(i32::from_le_bytes(got_len), 4);
+                kassert_eq!(i32::from_le_bytes(got_val), good);
+            }
+            kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
+    }
+);
+
+crate::ktest!(
+    fn tcp_linger2_and_window_clamp_bounds_and_inheritance() {
+        use crate::kassert_eq;
+        use crate::linux::process;
+        use ktest_support::*;
+
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let fresh = tcp(false)?;
+            // TCP_LINGER2 default (60), negative (-1), 0 -> default (60), 1..=120, >120 -> 120.
+            kassert_eq!(fresh.get_opt(SockOpt::TcpLinger2), Ok(OptVal::Int(60)));
+            kassert_eq!(fresh.set_opt(SockOpt::TcpLinger2, &OptVal::Int(-1234)), Ok(()));
+            kassert_eq!(fresh.get_opt(SockOpt::TcpLinger2), Ok(OptVal::Int(-1)));
+            kassert_eq!(fresh.set_opt(SockOpt::TcpLinger2, &OptVal::Int(0)), Ok(()));
+            kassert_eq!(fresh.get_opt(SockOpt::TcpLinger2), Ok(OptVal::Int(60)));
+            kassert_eq!(fresh.set_opt(SockOpt::TcpLinger2, &OptVal::Int(59)), Ok(()));
+            kassert_eq!(fresh.get_opt(SockOpt::TcpLinger2), Ok(OptVal::Int(59)));
+            kassert_eq!(fresh.set_opt(SockOpt::TcpLinger2, &OptVal::Int(121)), Ok(()));
+            kassert_eq!(fresh.get_opt(SockOpt::TcpLinger2), Ok(OptVal::Int(120)));
+
+            // TCP_WINDOW_CLAMP on TCP_CLOSE (fresh): 0 succeeds, < 1152 clamps to 1152.
+            kassert_eq!(fresh.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(0)));
+            kassert_eq!(fresh.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(0)), Ok(()));
+            kassert_eq!(fresh.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(0)));
+            kassert_eq!(fresh.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(1)), Ok(()));
+            kassert_eq!(fresh.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(1152)));
+            kassert_eq!(fresh.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(0)), Ok(()));
+            kassert_eq!(fresh.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(0)));
+
+            kassert_eq!(fresh.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(-1)), Ok(()));
+            kassert_eq!(fresh.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(-1)));
+
+            // Listening and connected sockets reject TCP_WINDOW_CLAMP == 0 with -EINVAL,
+            // clamp non-zero values below min_so_rcvbuf / 2 to min_so_rcvbuf / 2, and
+            // inherit both TCP_LINGER2 and TCP_WINDOW_CLAMP across accept().
+            let (l, addr) = listener(false, 2)?;
+            kassert_eq!(l.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(0)), Err(errno::EINVAL));
+            kassert_eq!(l.set_opt(SockOpt::TcpLinger2, &OptVal::Int(30)), Ok(()));
+            kassert_eq!(l.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(4096)), Ok(()));
+
+            let (c, s) = connected(&l, &addr, false)?;
+            kassert_eq!(s.get_opt(SockOpt::TcpLinger2), Ok(OptVal::Int(30)));
+            kassert_eq!(s.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(4096)));
+
+            kassert_eq!(c.set_opt(SockOpt::RcvBuf, &OptVal::Int(0)), Ok(()));
+            let OptVal::Int(min_rcvbuf) = c.get_opt(SockOpt::RcvBuf).map_err(|_| "min rcvbuf")? else {
+                return Err("expected Int for SO_RCVBUF");
+            };
+            kassert_eq!(min_rcvbuf, 2304);
+            kassert_eq!(c.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(0)), Err(errno::EINVAL));
+            kassert_eq!(c.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(min_rcvbuf / 2 - 1)), Ok(()));
+            kassert_eq!(c.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(min_rcvbuf / 2)));
+
+            // After disconnect (back to TCP_CLOSE), TCP_WINDOW_CLAMP == 0 succeeds again.
+            kassert_eq!(c.set_opt(SockOpt::TcpLinger2, &OptVal::Int(30)), Ok(()));
+            kassert_eq!(c.disconnect(), Ok(()));
+            kassert_eq!(c.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(0)));
+            kassert_eq!(c.get_opt(SockOpt::TcpLinger2), Ok(OptVal::Int(30)));
+            kassert_eq!(c.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(0)), Ok(()));
+            kassert_eq!(c.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(0)));
+            linger_zero(&s)?;
+
+            // Write-only listener shutdown preserves options; read shutdown
+            // disconnects and resets only TCP_WINDOW_CLAMP.
+            kassert_eq!(l.set_opt(SockOpt::TcpWindowClamp, &OptVal::Int(4096)), Ok(()));
+            kassert_eq!(l.shutdown(ShutdownHow::Write), Ok(()));
+            kassert_eq!(l.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(4096)));
+            kassert_eq!(l.get_opt(SockOpt::TcpLinger2), Ok(OptVal::Int(30)));
+            kassert_eq!(l.shutdown(ShutdownHow::Both), Ok(()));
+            kassert_eq!(l.get_opt(SockOpt::TcpWindowClamp), Ok(OptVal::Int(0)));
+            kassert_eq!(l.get_opt(SockOpt::TcpLinger2), Ok(OptVal::Int(30)));
+
             Ok(())
         })?;
         super::stack::resources_return_to((0, 0));

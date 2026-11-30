@@ -43,6 +43,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
     kept, auto-binds released, and peer/connected/shutdown flags reset) and adds
     `Stack::tcp_recv_queue` for draining multi-chunk receive queues before
     reporting pending errors.
+  - #542 adds `Stack::tcp_is_closed` for Linux-visible `TCP_CLOSE` checks
+    (including TIME-WAIT) in `TCP_WINDOW_CLAMP`; lumen-net test:
+    `tcp_is_closed_tracks_tcp_close`. `Stack::shutdown` reports whether it
+    disconnected LISTEN/SYN-SENT so TCP resets only `TCP_WINDOW_CLAMP`,
+    preserving `TCP_LINGER2`.
   - #483 exports `ICMP_PAYLOAD_MAX`, adds `Stack::writable_to` (per-destination
     datagram TX readiness for blocking sends), accepts IPv6 hop limit `0`
     (clamped to `1` at smoltcp), and extends `disconnect` to ping/raw ICMP
@@ -720,8 +725,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `MSG_NOSIGNAL`); `shutdown`, live names (`unspecified_endpoint`/`address`);
   options: `IPPROTO_TCP` options (`TCP_NODELAY`, `TCP_CORK`, `TCP_MAXSEG` (0 or
   88–32767 via `u16::try_from`), `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (1–32767),
-  `TCP_KEEPCNT` (1–127), `TcpState`-owned `TCP_QUICKACK` and `TCP_USER_TIMEOUT`,
-  #482), `SO_RCVLOWAT` capped per `tcp_set_rcvlowat` (`sk_rcvbuf >> 1` once
+  `TCP_KEEPCNT` (1–127), `TcpState`-owned `TCP_LINGER2` (default 60 s, `< 0` ->
+  `-1`, `0` -> 60 s, clamp 120 s), `TCP_WINDOW_CLAMP` (`0` only when closed,
+  non-zero clamped up to 1152), `TCP_QUICKACK` and `TCP_USER_TIMEOUT`,
+  #482, #542), `SO_RCVLOWAT` capped per `tcp_set_rcvlowat` (`sk_rcvbuf >> 1` once
   `SO_RCVBUF` is set, else `DEFAULT_TCP_RCVBUF >> 1`), `SO_ACCEPTCONN` (1 while
   listening), and shared inet options (`SO_LINGER`, `SO_KEEPALIVE`, `SO_ERROR`,
   `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`, timeouts,
@@ -737,7 +744,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tcp_recv_drains_multi_chunk_queue_before_reset_error`,
   `tcp_msg_waitall_blocks_between_chunks_until_filled`,
   `tcp_options_roundtrip_acceptconn_and_child_inheritance`,
-  `tcp_disconnect_racing_recv_never_panics`;
+  `tcp_disconnect_racing_recv_never_panics`,
+  `tcp_keepalive_bounds_and_short_optlen_match_linux`, and
+  `tcp_linger2_and_window_clamp_bounds_and_inheritance` (#542);
   `ktest_support` serves `syscall::poll`'s TCP rows),
   `net/udp.rs` (M9 C3, #480: stateless `Proto::Udp` through `lumen-net`:
   `socket`, fallible `prepare_udp` storage outside `NetStack::inner` via
@@ -1174,7 +1183,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   truncation), `normalize_rcvlowat`, `normalize_tcp_rcvlowat`, and
   private-field `EchoedSockOpts` (explicit `rcvlowat_cap_base` parameter on
   `set`; `SO_SNDLOWAT` get-only, reading `1`). #540 adds `SO_NO_CHECK` (`11`,
-  `SockOpt::NoCheck`) to `abi.rs`, `opt.rs`, and `EchoedSockOpts`.
+  `SockOpt::NoCheck`) to `abi.rs`, `opt.rs`, and `EchoedSockOpts`. #542 adds `TCP_LINGER2` /
+  `TCP_WINDOW_CLAMP` constants and `SockOpt::{TcpLinger2,TcpWindowClamp}`,
+  `TCP_FIN_TIMEOUT_{DEFAULT,MAX}`, `TCP_WINDOW_CLAMP_MIN`,
+  `normalize_tcp_linger2`, `report_tcp_linger2`, and `normalize_tcp_window_clamp`.
 - `crates/lumen-unix`: `AF_UNIX` stream/datagram queues, listen backlog,
   and ancillary data as logic, after Linux v6.12 `net/unix/af_unix.c` and
   `net/core/sock.c` (M9, #456; ARCHITECTURE section 10): `Ancillary<F>`

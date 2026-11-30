@@ -360,3 +360,14 @@ tests = [
     "ktest:lumen_kernel::net::sock::sol_socket_rcvbuf_force_checks_capability_and_accepts_above_max",
     "ktest:lumen_kernel::net::sock::sol_socket_timeouts_accept_larger_optlen_and_validate_ranges",
 ]
+
+[[feature]]
+# Host coverage includes linux_regressions::tcp_is_closed_tracks_tcp_close.
+name = "TCP socket options (#542 part 1): TCP_KEEPIDLE/INTVL/CNT Linux v6.12 bounds, short-optlen EINVAL; TCP_LINGER2 (default 60 s, < 0 -> -1, 0 -> default, clamp 120 s) and TCP_WINDOW_CLAMP (0 only in TCP_CLOSE, non-zero >= SOCK_MIN_RCVBUF/2 = 1152) with listener inheritance"
+milestone = "M9"
+tests = [
+    "cargo:lumen-sockabi",
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::tcp::tcp_keepalive_bounds_and_short_optlen_match_linux",
+    "ktest:lumen_kernel::net::tcp::tcp_linger2_and_window_clamp_bounds_and_inheritance",
+]

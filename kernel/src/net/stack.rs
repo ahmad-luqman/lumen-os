@@ -1220,7 +1220,7 @@ crate::ktest!(
         let before_query = inline.caller_wakes.load(Ordering::SeqCst);
         client.query(|s, id| s.readiness(id));
         kassert_eq!(inline.caller_wakes.load(Ordering::SeqCst), before_query);
-        kassert_eq!(client.with(|s, id| s.shutdown(id, lumen_net::Shut::Wr, now())), Ok(()));
+        kassert_eq!(client.with(|s, id| s.shutdown(id, lumen_net::Shut::Wr, now())), Ok(false));
         kassert_eq!(inline.caller_wakes.load(Ordering::SeqCst), 1);
         wait("peer FIN", &accepted, || readiness(&accepted).rdhup);
         let before = inline.caller_wakes.load(Ordering::SeqCst);

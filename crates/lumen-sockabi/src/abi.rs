@@ -69,6 +69,8 @@ pub const TCP_CORK: i32 = 3;
 pub const TCP_KEEPIDLE: i32 = 4;
 pub const TCP_KEEPINTVL: i32 = 5;
 pub const TCP_KEEPCNT: i32 = 6;
+pub const TCP_LINGER2: i32 = 8;
+pub const TCP_WINDOW_CLAMP: i32 = 10;
 pub const TCP_QUICKACK: i32 = 12;
 pub const TCP_CONGESTION: i32 = 13;
 pub const TCP_USER_TIMEOUT: i32 = 18;
@@ -402,6 +404,8 @@ const _: () = {
     assert!(TCP_KEEPIDLE as u32 == net::TCP_KEEPIDLE);
     assert!(TCP_KEEPINTVL as u32 == net::TCP_KEEPINTVL);
     assert!(TCP_KEEPCNT as u32 == net::TCP_KEEPCNT);
+    assert!(TCP_LINGER2 as u32 == net::TCP_LINGER2);
+    assert!(TCP_WINDOW_CLAMP as u32 == net::TCP_WINDOW_CLAMP);
     assert!(TCP_QUICKACK as u32 == net::TCP_QUICKACK);
     assert!(TCP_CONGESTION as u32 == net::TCP_CONGESTION);
     assert!(TCP_USER_TIMEOUT as u32 == net::TCP_USER_TIMEOUT);
