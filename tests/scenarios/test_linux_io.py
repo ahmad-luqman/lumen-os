@@ -7,6 +7,7 @@ import re
 
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
+from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs, debugfs, debugfs_names, e2fsck_check
 from lumen_harness.shell import run
 
@@ -26,7 +27,10 @@ def _serial_poll(m) -> tuple[int, int, int]:
 
 
 def boot_shell(boot, *, devices=None):
-    m = boot("qemutest", devices=devices)
+    if devices is not None and devices.rng:
+        m = boot_with_virtio_rng(boot, "qemutest", devices=devices)
+    else:
+        m = boot("qemutest", devices=devices)
     m.expect(r"lumen> ", BOOT_TIMEOUT)
     return m
 

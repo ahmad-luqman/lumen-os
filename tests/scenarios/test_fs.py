@@ -11,6 +11,7 @@ from lumen_harness.calibration import assert_quiet_boot
 from lumen_harness.gui import confirmed_keys, type_confirmed
 from lumen_harness.klog import unexpected_warnings
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
+from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import (
     copy_rootfs,
     debugfs,
@@ -26,7 +27,11 @@ SHELLS = r"INFO  shell: shells? on serial.*; type 'help'\n"
 
 
 def shell(boot, **kwargs):
-    m = boot("qemutest", cmdline="lumen.qemu_exit", **kwargs)
+    devices = kwargs.get("devices")
+    if devices is not None and devices.rng:
+        m = boot_with_virtio_rng(boot, "qemutest", cmdline="lumen.qemu_exit", **kwargs)
+    else:
+        m = boot("qemutest", cmdline="lumen.qemu_exit", **kwargs)
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     return m

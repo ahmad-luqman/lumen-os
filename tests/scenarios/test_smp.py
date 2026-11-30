@@ -14,6 +14,7 @@ from typing import NamedTuple
 import pytest
 from lumen_harness import crash
 from lumen_harness.qemu import EXIT_CRASH, EXIT_SUCCESS, Devices
+from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs
 from lumen_harness.screen import PROMPT
 from lumen_harness.shell import run
@@ -290,7 +291,8 @@ def test_crash_on_a_cpu_that_isnt_online_is_refused(boot):
 
 def test_multithreaded_workload_uses_all_cpus(boot, tmp_path):
     """C11: one process's threads, pinned one to each CPU and confirmed by getcpu, each make progress."""
-    m = boot(
+    m = boot_with_virtio_rng(
+        boot,
         "qemutest",
         extra=["-smp", "4"],
         devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),

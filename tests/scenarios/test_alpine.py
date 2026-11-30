@@ -25,6 +25,7 @@ from lumen_harness.qemu import (
     Machine,
     wait_restricted_dhcp_lease,
 )
+from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import (
     BUSYBOX_EXIT,
     copy_dev_rootfs,
@@ -95,7 +96,7 @@ def test_alpine_minirootfs_coreutils(boot, tmp_path):
     release = (MINIROOTFS / "etc" / "alpine-release").read_text()
 
     disk = copy_rootfs(tmp_path)
-    m = boot("qemutest", devices=Devices(blk_image=disk, rng=True))
+    m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(blk_image=disk, rng=True))
     m.expect(PROMPT, BOOT_TIMEOUT)
     busybox = Busybox(m)
     # The files the applets read in the page cache first, and ash's history
@@ -363,7 +364,9 @@ exit 23
     # Stage only this test's disk, before QEMU opens it. The script never
     # travels through the console, so echoed source cannot satisfy a check.
     debugfs(disk, f'write "{script}" /d1.sh', write=True)
-    m = boot("qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True)
+    )
     m.expect(PROMPT, BOOT_TIMEOUT)
     done = run_busybox(m, "ash /d1.sh")
     assert done.status == 23, done.raw
@@ -601,7 +604,9 @@ printf 'j2=ok\n'
     )
     debugfs(disk, f'write "{script}" /d2.sh', write=True)
     debugfs(disk, f'write "{j2_script}" /d2-j2.sh', write=True)
-    m = boot("qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True)
+    )
     m.expect(PROMPT, BOOT_TIMEOUT)
 
     # Generous outer timeout for TCG on a busy host (no timing ceilings).
@@ -816,7 +821,9 @@ sqlite3 /d3-sql/app.db "SELECT id, name, qty FROM items ORDER BY id;"
         encoding="utf-8",
     )
     debugfs(disk, f'write "{script}" /d3-git-sqlite.sh', write=True)
-    m = boot("qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True)
+    )
     m.expect(PROMPT, BOOT_TIMEOUT)
 
     # Generous outer timeout for TCG on a busy host (no timing ceilings).
@@ -951,7 +958,9 @@ esac
     )
     debugfs(disk, f'write "{pty_script}" /d3-vim.pty', write=True)
     debugfs(disk, f'write "{runner}" /d3-vim.sh', write=True)
-    m = boot("qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True)
+    )
     m.expect(PROMPT, BOOT_TIMEOUT)
 
     # Generous outer timeout for TCG on a busy host (no timing ceilings).
@@ -999,7 +1008,8 @@ esac
 def test_alpine_allocation_check_has_no_leaks(boot, tmp_path, dev_image, record_property):
     """Both shipped roots pass the writable mount check with no leaked blocks."""
     disk = copy_dev_rootfs(tmp_path) if dev_image else copy_rootfs(tmp_path)
-    m = boot(
+    m = boot_with_virtio_rng(
+        boot,
         "qemutest",
         cmdline="lumen.log=debug",
         memory="512M",
@@ -1185,7 +1195,8 @@ printf 'tls-reject-rc=%s\n' "$rc"
         )
         debugfs(disk, f'write "{script}" /d1-apk-curl.sh', write=True)
 
-        m = boot(
+        m = boot_with_virtio_rng(
+            boot,
             "qemutest",
             memory="512M",
             devices=Devices(blk_image=disk, services=net.services, rng=True),
@@ -1865,7 +1876,8 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
             },
         )
 
-        m = boot(
+        m = boot_with_virtio_rng(
+            boot,
             "qemutest",
             memory="512M",
             devices=Devices(blk_image=disk, services=net.services, rng=True),
@@ -2470,7 +2482,8 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
             },
         )
 
-        m = boot(
+        m = boot_with_virtio_rng(
+            boot,
             "qemutest",
             memory="512M",
             devices=Devices(blk_image=disk, services=net.services, rng=True),

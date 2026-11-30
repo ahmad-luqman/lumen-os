@@ -1396,7 +1396,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   proposals past rustc's defaults that wasmtime-py can switch off
   switched off (`OFF`, each a real `Config` setting), and a reader for custom sections,
   a name twice refused: `target_features`, the `name` section's functions),
-  `crash.py` (crash-report parsing), `audio.py` (wav files as QEMU's
+  `crash.py` (crash-report parsing, `backtrace`, `page_walk`, `OVERFLOW` and
+  `assert_main_stack_overflow`, allowing verified interrupt/exception entry
+  frames above the recursion frame when an interrupt lands at the guard page,
+  #492), `rng.py` (#496: `EgdServer` with request/answer timestamps and
+  `EgdSnapshot`, `check_virtio_rng_probe` distinguishing healthy boots,
+  host-stalled probes, silent devices, backend errors and non-timeout probe
+  failures, plus `boot_with_virtio_rng` and `boot_with_egd_rng` rebooting only
+  on host-stalled probes up to `DEFAULT_PROBE_ATTEMPTS`), `audio.py` (wav files as QEMU's
   wav audiodev writes them: pitch by zero crossings, Goertzel amplitude),
   `screen.py` (the screen's rows through the serial shell's `term text`, a
   terminal window's through `term text <window>`),
@@ -1671,7 +1678,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/conformance/libc-test-xfail.txt`, #396; M9 D4 `@pytest.mark.heavy`
   `test_gvisor_socket_suite` against `gvisor-native.txt` and
   `gvisor-xfail.txt`, #490), and `test_smp.py` (incl. MT stress, #390).
-  `tests/harness/`: harness self-tests (incl. `test_rootfs.py`,
+  `tests/harness/`: harness self-tests (incl. `test_crash.py` (#492),
+  `test_rng.py` (#496), `test_rootfs.py`,
   `test_rootfs_dev.py`, `test_libctest.py`,
   `test_syscalls.py`, `test_census_dns.py`, `test_ci_config.py`),
   and `test_scenario_typing.py`, a lint: a raw key in a scenario needs

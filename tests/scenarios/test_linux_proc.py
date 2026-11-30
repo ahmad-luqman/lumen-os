@@ -6,6 +6,7 @@ import time
 import pytest
 from lumen_harness.gui import confirmed_keys, type_confirmed
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
+from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs, warm_up
 from lumen_harness.screen import expect_screen
 from lumen_harness.shell import run
@@ -31,7 +32,9 @@ FAULTS = ["de", "ud", "bp", "gp", "ss", "xm", "maperr", "accerr", "bus", "db"]
 @pytest.mark.parametrize("cpu", ["qemu64", "max"])
 def test_signals_and_sigaltstack(boot, tmp_path, cpu):
     """Signals, real trap recovery, and sigreturn's hardware safety on FX/XSAVE."""
-    m = boot("qemutest", cpu=cpu, devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", cpu=cpu, devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     if cpu == "max":
         assert "INFO  fpu: XSAVE64" in m.output
@@ -125,7 +128,7 @@ def test_fork_wait_and_exit_status(boot, tmp_path):
     C3/C6/C8/C9/C12 extend this scenario with their design-tagged checks.
     """
     disk = copy_rootfs(tmp_path)
-    m = boot("qemutest", devices=Devices(blk_image=disk, rng=True))
+    m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(blk_image=disk, rng=True))
     m.expect(r"lumen> ", 60)
     warm_up(m)
     out = run(m, "linux /usr/local/bin/m8_proc fork-wait", 120)
@@ -154,7 +157,9 @@ def test_fork_wait_and_exit_status(boot, tmp_path):
 
 def test_fork_cow_and_exec_shebang(boot, tmp_path):
     """C2/C3: CoW, scripts, exec state, vfork, and competing non-leader execs."""
-    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     out = run(m, f"linux {PROC} fork-exec", 180)
     assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
@@ -196,7 +201,9 @@ def test_exec_uses_unseeded_random_fallback(boot, tmp_path):
 
 def test_futex_timeouts_and_nanosleep(boot, tmp_path):
     """C4: backing keys, queued wakes/requeues, robust recovery and time floors."""
-    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     out = run(m, f"linux {PROC} futex", 180)
     assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
@@ -218,8 +225,11 @@ def test_futex_timeouts_and_nanosleep(boot, tmp_path):
 
 def test_small_syscalls(boot, tmp_path):
     """C12: scheduling, names, accounting, capacity and stack-limit exec behavior."""
-    m = boot(
-        "qemutest", extra=["-smp", "2"], devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        extra=["-smp", "2"],
+        devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),
     )
     m.expect(r"lumen> ", 60)
     memory = run(m, "mem | where area = frames")
@@ -255,7 +265,9 @@ def test_sigchld_and_sigint_interrupt_wait(boot, tmp_path):
     """C6: real handlers, signal waits, mask swaps, restart and stop/continue."""
     from lumen_harness.screen import read_screen
 
-    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     out = run(m, f"linux {PROC} signal-waits", 120)
     assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
@@ -352,7 +364,9 @@ def test_sigchld_and_sigint_interrupt_wait(boot, tmp_path):
 
 def test_pthread_create_and_join(boot, tmp_path):
     """C3: clone ABI, musl joining, exec tid exchange and a reserved kernel stack."""
-    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     out = run(m, f"linux {PROC} threads", 180)
     assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
@@ -392,7 +406,9 @@ def test_pthread_create_and_join(boot, tmp_path):
 
 def test_sessions_and_process_groups(boot, tmp_path):
     """C8: setsid, setpgid, getpgid, getsid, getpgrp, kill(-pgid) and group waits."""
-    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     warm_up(m)
     out = run(m, f"linux {PROC} sessions", 120)
@@ -412,7 +428,9 @@ def test_sessions_and_process_groups(boot, tmp_path):
 
 def test_interval_and_posix_timers(boot, tmp_path):
     """C13: interval floors, every notification, timer retirement and musl helper."""
-    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     out = run(m, f"linux {PROC} timers", 180)
     assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
@@ -433,7 +451,8 @@ def test_interval_and_posix_timers(boot, tmp_path):
 
 def test_futex_and_pthread_mutex_stress(boot, tmp_path):
     """C11: cross-CPU pthread_mutex counter contention, pthread_cond handoffs, and kernel blocking."""
-    m = boot(
+    m = boot_with_virtio_rng(
+        boot,
         "qemutest",
         extra=["-smp", "4"],
         devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),
@@ -488,7 +507,9 @@ def test_posix_shm_and_named_semaphores(boot, tmp_path):
     """#433: musl shm/sem APIs share across fork and survive removal of their names."""
     from test_fs import TMPFS_LIMIT, mount_table, quota_in, stat_fields
 
-    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     table = mount_table(m)
     assert table["/dev/shm"][:3] == ("tmpfs", "0:7", "rw"), table
@@ -529,7 +550,9 @@ def test_posix_shm_failure_releases_peer(boot, tmp_path, stage, failure):
     """On EBADF the failing side releases the other; the parent reaps the child."""
     from test_fs import TMPFS_LIMIT, mount_table, quota_in
 
-    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     out = run(m, f"linux {PROC} posix-shm-fail {stage}", 120)
     assert "ok shm-metadata-and-open-flags\n" in out, out
@@ -552,7 +575,9 @@ def test_posix_shm_failure_releases_peer(boot, tmp_path, stage, failure):
 def test_m9_small_syscalls(boot, tmp_path):
     """M9 C7 (#484): sendfile, copy_file_range, getresuid/getresgid,
     madvise(MADV_FREE), CPU-time clocks, and membarrier(0x10) staying -ENOSYS."""
-    m = boot("qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
     m.expect(r"lumen> ", 60)
     warm_up(m)
     for attempt in range(2):

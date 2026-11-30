@@ -13,6 +13,7 @@ import pytest
 from lumen_harness.gui import confirmed_keys
 from lumen_harness.klog import SECONDS, is_log_line
 from lumen_harness.qemu import NO_DEVICES, Devices, Machine, default_accel
+from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.screen import PROMPT, expect_screen, read_screen
 from lumen_harness.shell import read_output, run, run_dmesg, wait_for_output
 
@@ -36,7 +37,7 @@ def test_irqs_lists_msix(boot):
     # `MSI n` (nothing raised one no device claimed).
     from test_pci import msix_rows
 
-    m = boot("qemutest", devices=Devices(rng=True))
+    m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(rng=True))
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     rows = msix_rows(m)
