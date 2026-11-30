@@ -1460,9 +1460,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `TIMEOUT`, `ERROR`), a runner error never a verdict;
   `tests/conformance/libc-test-xfail.txt`, each entry a reason and an issue
   with optional `flaky` kind, a listed pass failing the run; single retry on
-  timeouts and flaky failures with `RETRY ` prefix; `NATIVE_RETRY_FAILURES`,
-  #422; the built binaries' linkage checked; `run_native`, the host
-  reference run, `runtest -t 30`).
+  timeouts and flaky failures with `RETRY ` prefix (`run_with_retry` taking
+  an optional `before_failure_retry` hook); `NATIVE_RETRY_FAILURES` (#422)
+  with `wait_mid_second` over `NATIVE_RETRY_WINDOW` (`0.3`–`0.7` s past a
+  whole second, avoiding Linux's coarse-clock edge on failure retries) and
+  `run_native`'s injectable `clock`/`sleep` seam (#527); the built binaries'
+  linkage checked; `run_native`, the host reference run, `runtest -t 30`).
 - `tools/fetch-gvisor-tests.sh`, `tools/build-gvisor-tests.sh` (`make
   gvisor-tests`, #454): commit-pinned gVisor, googletest and Abseil git trees,
   verified with fsck in worktree-local `build/gvisor-sources`. Fetch may
