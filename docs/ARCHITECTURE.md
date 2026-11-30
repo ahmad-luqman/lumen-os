@@ -1367,7 +1367,10 @@ in it); on a #DF the verdict is hedged (nothing sets CR2 on one, and the
 state it saves is not architecturally defined). A nested crash in the
 reporter names a guard page only if CR2 changed since the report began.
 Inline stack probes are the `x86_64-unknown-none` default, so every crate
-gets them; `make audit` checks the kernel crate's IR. A frame bigger than a
+gets them; `make audit` checks the LLVM IR of the kernel crate and every Cargo
+dependency compiled for `x86_64-unknown-none` (#470; prebuilt sysroot rlibs
+`core`, `alloc` and `compiler_builtins` are not built by Cargo and receive the
+binary checks). A frame bigger than a
 page therefore can't jump over a guard page (`crash bigframe` faults in it
 with a sparse 16 KiB frame).
 
@@ -4160,9 +4163,11 @@ budget: `lo` uses 2 of 2 addresses (127.0.0.1/8, ::1/128), `eth0` 1
 address and 1 of 2 routes, and a third address on `lo` needs a larger
 budget. smoltcp's `build.rs` lets `SMOLTCP_*` environment variables
 override these limits, so `make` and `make audit` refuse to run with one
-set. The audit requires a defined `smoltcp::` symbol in both kernel ELFs
-and a smoltcp crate-root function definition in the kernel crate's IR;
-checking the IR of smoltcp's own rlib is #470. `crates/lumen-net`
+set. The audit requires a defined `smoltcp::` symbol in both kernel ELFs,
+a smoltcp crate-root function definition in the kernel crate's IR, and LLVM IR
+checks across the kernel crate and every Cargo dependency compiled for
+`x86_64-unknown-none`, including `smoltcp`'s own rlib (#470; prebuilt sysroot
+rlibs `core`, `alloc` and `compiler_builtins` get the binary checks). `crates/lumen-net`
 (#459's PR 2, host-tested) puts Linux socket semantics on it; one kernel
 thread drives it. The evidence is on #450: the smoltcp spike (A10, #459),
 the census (A2, #451, `tests/linux/m9-census.toml`), the fixture (A4,

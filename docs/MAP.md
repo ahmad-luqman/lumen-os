@@ -11,9 +11,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   TCP/UDP/ICMP/DHCPv4 and automatic ICMP echo). Address and route limits
   are explicit features (2 each); `Makefile` rejects `SMOLTCP_*` overrides.
   `kernel/Cargo.toml` consumes it for the dependency check:
-  binary checks on both ELFs; IR checks on the kernel crate and the smoltcp
-  generics it instantiates (`tests/features/net.toml`). Functions compiled
-  in smoltcp's own rlib receive only binary checks.
+  binary checks on both ELFs; IR checks on the kernel crate (including the
+  smoltcp generics it instantiates) and smoltcp's own rlib (`#470`,
+  `tests/features/net.toml`).
 - `crates/lumen-net` (#459 PR 2, M9): Linux TCP/UDP semantics over the
   pinned smoltcp, with separate loopback and Ethernet interfaces/socket sets.
   `device.rs`: `NetDevice`, `NetInfo`, `TxError`, the Ethernet `Adapter` and
@@ -1390,9 +1390,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   synthetic APK inputs shared with the probe in `tests/harness/conftest.py`
   and the archive helper in `tests/harness/netfix_fakes.py`),
   `qmp.py` (`QmpClient.connect`'s `stop` abort hook for early-exit probes, #533), `tap.py`, `image.py`,
-  `audit.py` (also checks `.lumen_fixup_nofault`, #373, and requires smoltcp
+  `audit.py` (also checks `.lumen_fixup_nofault`, #373, requires smoltcp
   crate-root definitions in each ELF and the kernel-crate IR through
-  `check_smoltcp_symbols`/`check_smoltcp_ir`, #459; `emit_kernel_ir` also
+  `check_smoltcp_symbols`/`check_smoltcp_ir`, #459, and emits and checks LLVM
+  IR across the kernel crate and every Cargo dependency compiled for
+  `x86_64-unknown-none` via `emit_kernel_ir`, `kernel_target_rustflags`,
+  `parse_cargo_ir_artifacts`, `CrateIr` and `check_crate_irs`, #470 — reading
+  target rustflags from `.cargo/config.toml` plus `--emit=llvm-ir,link` in
+  `build/audit-target`, requiring `smoltcp`'s own rlib IR, checking module
+  `Code Model` even on 0-define crates and rejecting unattributed `define`s;
+  prebuilt sysroot rlibs `core`/`alloc`/`compiler_builtins`/`rustc_std_workspace_*`
+  are not built by Cargo and receive the binary checks; `emit_kernel_ir` also
   rejects `SMOLTCP_*` environment overrides without Make), `status.py`
   (#486: validated PR/heavy feature tiers, `PR_RESULT_FILES`, separate scenario evidence, stateless gates;
   `tests/conftest.py` stamps JUnit commits (tracked changes append `-dirty`) and
