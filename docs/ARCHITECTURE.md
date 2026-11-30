@@ -1370,13 +1370,14 @@ Inline stack probes are the `x86_64-unknown-none` default, so every crate
 gets them; `make audit` checks the LLVM IR of both the normal and `ktest`
 kernel builds and every Cargo dependency compiled for `x86_64-unknown-none`
 (#470, appending `--emit=llvm-ir,link` through Cargo's `--config` array
-merging — which uses one codegen unit so the CGU split differs from the
-shipped build while attributes match — and refusing rustflags environment
-overrides; `macro_rules!`-only, generic-only, or data-only crates with zero
-IR definitions get only the module code-model check plus an
-`llvm-nm --defined-only` check that their rlib defines no `T`/`t` text
-symbols; prebuilt sysroot rlibs `core`, `alloc`, and `compiler_builtins` are
-not built by Cargo and receive only the binary checks, relying on target
+merging — `--emit=llvm-ir` uses one codegen unit so the CGU split differs from
+the shipped build while attributes match — and refusing rustflags environment
+overrides in `Makefile` for kernel builds, `audit`, and `test`, and in
+`emit_kernel_ir`; `macro_rules!`-only, generic-only, or data-only crates with
+zero IR definitions get only the module code-model check plus an
+`llvm-nm --defined-only` check that their rlib defines no `T`/`t`/`W`/`w`/`i`
+code symbols; prebuilt sysroot rlibs `core`, `alloc`, and `compiler_builtins`
+are not built by Cargo and receive only the binary checks, relying on target
 defaults for stack probes and `noredzone`, and precompiled `core` has no
 forced frame pointers). A frame bigger than a
 page therefore can't jump over a guard page (`crash bigframe` faults in it
@@ -4177,12 +4178,13 @@ a smoltcp crate-root function definition in both kernel builds' IR and in
 every Cargo dependency compiled for `x86_64-unknown-none` (#470; required
 code crates `smoltcp`, `wasmi`, `rhai`, and `ext4plus`; `--emit=llvm-ir` uses
 one codegen unit so the CGU split differs from the shipped build while
-attributes match; zero-define `macro_rules!`-only/generic/data crates get
-only the code-model check plus an `llvm-nm --defined-only` rlib check for no
-`T`/`t` text symbols; prebuilt sysroot rlibs `core`, `alloc`, and
-`compiler_builtins` receive only the binary checks — their stack probes and
-`noredzone` come from target defaults and precompiled `core` has no forced
-frame pointers). `crates/lumen-net`
+attributes match; `Makefile` refuses rustflags environment overrides on kernel
+builds, `audit`, and `test`; zero-define `macro_rules!`-only/generic/data
+crates get only the code-model check plus an `llvm-nm --defined-only` rlib
+check for no `T`/`t`/`W`/`w`/`i` code symbols; prebuilt sysroot rlibs `core`,
+`alloc`, and `compiler_builtins` receive only the binary checks — their stack
+probes and `noredzone` come from target defaults and precompiled `core` has no
+forced frame pointers). `crates/lumen-net`
 (#459's PR 2, host-tested) puts Linux socket semantics on it; one kernel
 thread drives it. The evidence is on #450: the smoltcp spike (A10, #459),
 the census (A2, #451, `tests/linux/m9-census.toml`), the fixture (A4,

@@ -1397,20 +1397,21 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   compiled for `x86_64-unknown-none` via `emit_kernel_ir`, `check_cargo_config`,
   `parse_cargo_ir_artifacts`, `CrateIr`, `IrAuditResult`, `rlib_code_symbols`
   and `check_crate_irs`, #470 — appending `--emit=llvm-ir,link` via Cargo's
-  `--config` array merging in `build/audit-target` (single codegen unit, so
-  CGU splitting differs from the shipped build while attributes match),
-  rejecting rustflags environment overrides in both `Makefile` and
-  `emit_kernel_ir` plus unsupported `[build]`/`[target.'cfg(...)']` rustflags
-  scopes, rejecting stale `.ll` files or `.rcgu.ll` multi-CGU siblings,
-  requiring definitions in `smoltcp`, `wasmi`, `rhai`, and `ext4plus`,
-  cross-checking zero-define `macro_rules!`-only/generic/data dependencies
-  with `llvm-nm --defined-only` for zero `T`/`t` text symbols (such crates get
-  only the code-model check and this cross-check), and rejecting unattributed
-  `define`s; prebuilt sysroot rlibs `core`, `alloc`, and `compiler_builtins`
-  are not built by Cargo and receive only the binary checks — their stack
-  probes and `noredzone` come from target defaults and precompiled `core` has
-  no forced frame pointers; `emit_kernel_ir` also rejects `SMOLTCP_*`
-  environment overrides without Make), `status.py`
+  `--config` array merging in `build/audit-target` (`--emit=llvm-ir` uses a
+  single codegen unit, so CGU splitting differs from the shipped build while
+  attributes match), rejecting rustflags environment overrides in `Makefile`
+  (kernel build recipes, `audit`, and `test`) and `emit_kernel_ir` plus
+  unsupported `[build]`/`[target.'cfg(...)']` rustflags scopes, rejecting
+  stale `.ll` files or `.rcgu.ll` multi-CGU siblings, requiring definitions in
+  `smoltcp`, `wasmi`, `rhai`, and `ext4plus`, cross-checking zero-define
+  `macro_rules!`-only/generic/data dependencies with `llvm-nm --defined-only`
+  for zero `T`/`t`/`W`/`w`/`i` code symbols (such crates get only the
+  code-model check and this cross-check), and rejecting unattributed `define`s;
+  prebuilt sysroot rlibs `core`, `alloc`, and `compiler_builtins` are not
+  built by Cargo and receive only the binary checks — their stack probes and
+  `noredzone` come from target defaults and precompiled `core` has no forced
+  frame pointers; `emit_kernel_ir` also rejects `SMOLTCP_*` environment
+  overrides without Make), `status.py`
   (#486: validated PR/heavy feature tiers, `PR_RESULT_FILES`, separate scenario evidence, stateless gates;
   `tests/conftest.py` stamps JUnit commits (tracked changes append `-dirty`) and
   orders `SLOW_SCENARIOS` first via `order_slow_first` / `pytest_collection_modifyitems`,

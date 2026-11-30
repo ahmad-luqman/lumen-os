@@ -568,21 +568,27 @@ def test_dependency_ir_missing_stack_probe_fails_audit(monkeypatch, tmp_path, ba
 
 def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(monkeypatch, tmp_path):
     base = _make_kernels(tmp_path, ktest_ir=None) + _make_required_deps(tmp_path)
-    nm_by_rlib: dict[str, str] = {}
+    nm_by_rlib: dict[str, tuple[int, str, str]] = {}
 
-    def fake_nm(command, *, text, stderr):
-        assert text and command[:2] == ["llvm-nm", "--defined-only"]
-        return nm_by_rlib.get(command[2], "")
+    def fake_run(command, *, text, capture_output, check):
+        assert text and capture_output and not check
+        assert command[:2] == ["llvm-nm", "--defined-only"]
+        rc, out, err = nm_by_rlib.get(command[2], (0, "", ""))
+        return subprocess.CompletedProcess(command, rc, stdout=out, stderr=err)
 
-    monkeypatch.setattr(audit.subprocess, "check_output", fake_nm)
+    monkeypatch.setattr(audit.subprocess, "run", fake_run)
 
     # macro_rules!-/generic-/data-only dependency with 0 IR defines passes when
-    # Code Model == 2 and its rlib defines no T/t text symbols.
+    # Code Model == 2 and its rlib defines no T/t/W/w/i code symbols.
     data_ll = tmp_path / "cfg_if-aaa1.ll"
     data_rlib = tmp_path / "libcfg_if-aaa1.rlib"
     data_ll.write_text('!1 = !{i32 1, !"Code Model", i32 2}\n')
     data_rlib.write_bytes(b"rlib")
-    nm_by_rlib[str(data_rlib)] = "0000000000000000 R _DATA_ONLY\n"
+    nm_by_rlib[str(data_rlib)] = (
+        0,
+        "0000000000000000 R _DATA_ONLY\n0000000000000010 D _MUT\n0000000000000020 B _BSS\n",
+        "lib.rmeta: no symbols\n",
+    )
     data_crate = CrateIr(crate="cfg_if", name="cfg_if@1.0.5", path=data_ll, rlib=data_rlib)
 
     result = check_crate_irs([*base, data_crate], nm="llvm-nm")
@@ -590,13 +596,21 @@ def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(monkeypatc
     assert result.crates_with_code == 5
     assert result.zero_define_crates == ("cfg_if@1.0.5",)
 
-    # Same 0-define dependency must fail if its rlib actually defines T/t code symbols.
-    nm_by_rlib[str(data_rlib)] = "0000000000000000 t _hidden_fn\n"
-    assert rlib_code_symbols(nm_by_rlib[str(data_rlib)]) == ["_hidden_fn"]
-    result = check_crate_irs([*base, data_crate], nm="llvm-nm")
-    assert [f.check for f in result.findings] == ["ir"]
-    assert "cfg_if-aaa1" in result.findings[0].detail and "_hidden_fn" in result.findings[0].detail
-    nm_by_rlib[str(data_rlib)] = ""
+    # Same 0-define dependency must fail if its rlib defines T/t/W/w/i code symbols.
+    for kind in ("T", "t", "W", "w", "i"):
+        sym = f"_hidden_{kind}"
+        nm_out = f"0000000000000000 {kind} {sym}\n"
+        assert rlib_code_symbols(nm_out) == [sym], kind
+        nm_by_rlib[str(data_rlib)] = (0, nm_out, "")
+        result = check_crate_irs([*base, data_crate], nm="llvm-nm")
+        assert [f.check for f in result.findings] == ["ir"], kind
+        assert "cfg_if-aaa1" in result.findings[0].detail and sym in result.findings[0].detail
+
+    # Non-zero llvm-nm exit surfaces stderr via SystemExit instead of swallowing it.
+    nm_by_rlib[str(data_rlib)] = (1, "", "llvm-nm: truncated archive")
+    with pytest.raises(SystemExit, match="truncated archive"):
+        check_crate_irs([*base, data_crate], nm="llvm-nm")
+    nm_by_rlib[str(data_rlib)] = (0, "", "")
 
     # A 0-define dependency without an rlib to cross-check must fail.
     no_rlib_crate = CrateIr(crate="cfg_if", name="cfg_if@1.0.5", path=data_ll, rlib=None)
@@ -661,12 +675,17 @@ def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(monkeypatc
         (
             "empty",
             ["ir", "ir", "smoltcp", "ir", "ir", "ir"],
-            ["kernel crate IR missing", "no dependency crate IR", "'smoltcp'", "'wasmi'"],
+            [
+                "expected 1 kernel crate IR(s), found 0",
+                "no dependency crate IR",
+                "'smoltcp'",
+                "'wasmi'",
+            ],
         ),
         (
             "deps_only",
             ["ir"],
-            ["kernel crate IR missing"],
+            ["expected 1 kernel crate IR(s), found 0"],
         ),
         (
             "two_kernels",
@@ -701,7 +720,11 @@ def test_dependency_ir_checks_all_flags_versions_and_data_only_crates(monkeypatc
 def test_check_crate_irs_rejects_structural_gaps(
     monkeypatch, tmp_path, case, expected_checks, expected_substrings
 ):
-    monkeypatch.setattr(audit.subprocess, "check_output", lambda *a, **kw: "")
+    monkeypatch.setattr(
+        audit.subprocess,
+        "run",
+        lambda cmd, **_kw: subprocess.CompletedProcess(cmd, 0, stdout="", stderr=""),
+    )
     zero_ir = '!1 = !{i32 1, !"Code Model", i32 2}\n'
 
     if case == "empty":
@@ -814,10 +837,12 @@ def test_parse_cargo_ir_artifacts_filters_host_dedups_and_rejects_bad_ll(tmp_pat
         CrateIr("smoltcp", "smoltcp@0.14.0", smoltcp_ll, is_kernel=False, rlib=smoltcp_rlib),
     ]
 
-    # Multi-CGU `.rcgu.ll` siblings must fail.
+    # Multi-CGU `.rcgu.ll` siblings must fail with a recovery hint.
     rcgu = deps_dir / "smoltcp-2222.0.rcgu.ll"
     rcgu.write_text(SMOLTCP_IR_OK)
-    with pytest.raises(SystemExit, match="unexpected multi-CGU LLVM IR"):
+    with pytest.raises(
+        SystemExit, match=r"unexpected multi-CGU LLVM IR.*delete build/audit-target"
+    ):
         parse_cargo_ir_artifacts(stdout, target_dir)
     rcgu.unlink()
 
@@ -1018,6 +1043,57 @@ def test_make_audit_rejects_rustflags_environment_overrides(target, name, value)
     assert "kernel rustflags are pinned in .cargo/config.toml; unset" in bad.stderr
     assert name in bad.stderr
     assert bad.stdout == ""
+
+
+@pytest.mark.parametrize("target", ["build", "build/lumen-kernel", "build/lumen-kernel-ktest"])
+@pytest.mark.parametrize("name", FORBIDDEN_RUSTFLAGS_ENV)
+@pytest.mark.parametrize("value", ["-C force-frame-pointers=no", ""], ids=["non-empty", "empty"])
+def test_make_kernel_build_rejects_rustflags_environment_overrides(target, name, value):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("SMOLTCP_")
+        and k not in FORBIDDEN_RUSTFLAGS_ENV
+        and k not in {"MAKELEVEL", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"}
+    }
+    # `-W kernel/src/main.rs` marks kernel sources newer without touching disk,
+    # so the kernel recipe guard is always evaluated even when binaries are fresh.
+    command = ["make", "--no-print-directory", "-n", "-W", "kernel/src/main.rs", target]
+    clean = subprocess.run(
+        command, cwd=REPO_ROOT, env=env, text=True, capture_output=True, check=False
+    )
+    assert clean.returncode == 0, clean.stderr
+    bad = subprocess.run(
+        command,
+        cwd=REPO_ROOT,
+        env={**env, name: value},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert bad.returncode != 0
+    assert "kernel rustflags are pinned in .cargo/config.toml; unset" in bad.stderr
+    assert name in bad.stderr
+
+
+@pytest.mark.parametrize("target", ["test-host", "apps"])
+def test_make_non_kernel_targets_allow_rustflags(target):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith("SMOLTCP_")
+        and k not in FORBIDDEN_RUSTFLAGS_ENV
+        and k not in {"MAKELEVEL", "MAKEFLAGS", "MFLAGS", "MAKEOVERRIDES"}
+    }
+    res = subprocess.run(
+        ["make", "--no-print-directory", "-n", target],
+        cwd=REPO_ROOT,
+        env={**env, "RUSTFLAGS": "-C opt-level=0"},
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert res.returncode == 0, res.stderr
 
 
 def _setup_stub_cargo_emit(monkeypatch, tmp_path: Path):
