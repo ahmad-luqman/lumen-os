@@ -201,6 +201,9 @@ pub struct KernelStack {
     slot: Option<StackSlot>,
     /// `None` only while dropping.
     handle: Option<Handle>,
+    /// Test-owned witness, published only after this stack's frames are freed.
+    #[cfg(feature = "ktest")]
+    pub(crate) freed: Option<alloc::sync::Arc<core::sync::atomic::AtomicBool>>,
 }
 
 impl KernelStack {
@@ -241,7 +244,12 @@ impl KernelStack {
             return Err(StackError::RegistryFull);
         };
         LIVE_FRAMES.fetch_add((size / lumen_mm::FRAME_SIZE) as usize, Ordering::Relaxed);
-        Ok(KernelStack { slot: Some(slot), handle: Some(handle) })
+        Ok(KernelStack {
+            slot: Some(slot),
+            handle: Some(handle),
+            #[cfg(feature = "ktest")]
+            freed: None,
+        })
     }
 
     pub fn range(&self) -> StackRange {
@@ -281,6 +289,10 @@ impl Drop for KernelStack {
         // SAFETY: unmapped just above, on this CPU.
         unsafe { give_back(slot) };
         LIVE_FRAMES.fetch_sub(frames, Ordering::Relaxed);
+        #[cfg(feature = "ktest")]
+        if let Some(freed) = &self.freed {
+            freed.store(true, Ordering::Release);
+        }
     }
 }
 

@@ -2317,8 +2317,9 @@ fn schedule(cpu: usize) {
 /// Ready and disallowed here. A dead thread is published in
 /// [`FINISHING`]: free its stack (on the CPU it died on: see the
 /// module docs on the TLB), mark it reaped, wake its joiners, then free
-/// their list and drop the reference ([`Released`]), and clear `FINISHING`
-/// last. Interrupts off.
+/// their list and drop the reference ([`Released`]), clear `FINISHING`, then
+/// retire the exit fence (after the clear, so fence waiters see the stack
+/// and references already gone). Interrupts off.
 fn finish_switch(cpu: usize) {
     let prev = CPUS[cpu].lock().take_switched_from();
     let Some(prev) = prev else { return };
@@ -6135,11 +6136,19 @@ crate::ktest!(
 struct ExitFence {
     pending: AtomicUsize,
     waiters: WaitQueue,
+    /// (stack freed, observed at retirement): independent of waiter scheduling.
+    #[cfg(feature = "ktest")]
+    stack_retirement: SpinLock<Option<(Arc<AtomicBool>, Arc<AtomicBool>)>>,
 }
 
 impl ExitFence {
     fn new() -> Self {
-        Self { pending: AtomicUsize::new(0), waiters: WaitQueue::new() }
+        Self {
+            pending: AtomicUsize::new(0),
+            waiters: WaitQueue::new(),
+            #[cfg(feature = "ktest")]
+            stack_retirement: SpinLock::new(None),
+        }
     }
 
     fn begin(&self, started: &AtomicBool) {
@@ -6149,6 +6158,10 @@ impl ExitFence {
     }
 
     fn retire(&self) {
+        #[cfg(feature = "ktest")]
+        if let Some((freed, observed)) = &*self.stack_retirement.lock() {
+            observed.store(freed.load(Ordering::Acquire), Ordering::Release);
+        }
         // finish_switch already wakes joiners here, with no scheduler lock held.
         if self.pending.fetch_sub(1, Ordering::AcqRel) == 1 {
             self.waiters.wake_all();
@@ -6193,15 +6206,13 @@ static EXIT_FENCE_WAITING: AtomicU64 = AtomicU64::new(0);
 
 crate::ktest!(
     fn linux_exit_fences_a_detached_siblings_stack() {
-        use crate::mm::stack::{STACK_SIZE, live_frames};
+        use crate::mm::stack::check_guarded;
         use crate::{kassert, kassert_eq};
-        use lumen_mm::FRAME_SIZE;
         let cpu = arch::cpu_index();
         let other = (0..MAX_CPUS).find(|&c| c != cpu && running_on(c)).ok_or("needs two CPUs")?;
         let release = Arc::new(AtomicBool::new(false));
         let detached = Arc::new(AtomicBool::new(false));
         let child_slot = Arc::new(SpinLock::new(None));
-        let stacks_before = live_frames();
         let space = Arc::new(AddressSpace::new().map_err(|_| "address space")?);
         let (go, ready, slot) = (release.clone(), detached.clone(), child_slot.clone());
         let child_space = space.clone();
@@ -6227,7 +6238,19 @@ crate::ktest!(
         let reached = yield_until(|| detached.load(Ordering::Acquire));
         // pending == 1 relies on kmain being pinned to CPU 0 with the root.
         let pending = fence.thread.exit_fence.as_ref().expect("user group").pending.load(Ordering::Acquire);
-        let stacks_held = live_frames();
+        // Observe this allocation, not a global count or an address that
+        // another CPU can reuse after the stack is freed.
+        let freed = Arc::new(AtomicBool::new(false));
+        let retired_after_free = Arc::new(AtomicBool::new(false));
+        let guarded = {
+            let mut stack = child.thread.stack.lock();
+            let stack = stack.as_mut().expect("held sibling has a stack");
+            stack.freed = Some(freed.clone());
+            check_guarded(stack.range(), lumen_mm::stacks::StackKind::Thread)
+        };
+        *fence.thread.exit_fence.as_ref().expect("user group").stack_retirement.lock() =
+            Some((freed.clone(), retired_after_free.clone()));
+        let still_live = !freed.load(Ordering::Acquire);
         let done = Arc::new(AtomicBool::new(false));
         let reported = done.clone();
         let ordered = Arc::new(SpinLock::new(None));
@@ -6236,7 +6259,10 @@ crate::ktest!(
         let waiter = spawn_test(cpu, "exit-fence", move || {
             crate::user::join_and_count_frames(fence, || ());
             *seen.lock() = Some((|| -> crate::ktest::TestResult {
-                kassert_eq!(live_frames(), stacks_before + (STACK_SIZE / FRAME_SIZE) as usize);
+                kassert!(freed.load(Ordering::Acquire));
+                // Captured in retire(), so early retirement fails even if
+                // this waiter is delayed until after the stack is freed.
+                kassert!(retired_after_free.load(Ordering::Acquire));
                 Ok(())
             })());
             reported.store(true, Ordering::Release);
@@ -6249,7 +6275,6 @@ crate::ktest!(
         if let Ok(waiter) = waiter {
             join_bounded(waiter)?;
         }
-        let stacks_after_fence = live_frames();
         join_bounded(child)?;
         kassert!(reached);
         kassert!(waiting);
@@ -6257,8 +6282,8 @@ crate::ktest!(
         kassert!(done.load(Ordering::Acquire));
         ordered.lock().take().ok_or("waiter assertion")??;
         kassert_eq!(pending, 1);
-        kassert_eq!(stacks_held, stacks_before + (STACK_SIZE / FRAME_SIZE) as usize);
-        kassert_eq!(stacks_after_fence, stacks_before);
+        guarded?;
+        kassert!(still_live);
         Ok(())
     }
 );

@@ -472,7 +472,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the latter four with their flags and struct layouts, incl. `ifreq`/`ifconf`
   layout constants, #371, #471, #541), `uname`'s payload, `pub use process::timer`, and the `linux` command (`linux /path`
   from the VFS, `run_exec`: load, run, count frames after `join_exits`,
-  log nonzero frame deltas by kind under `linux::frames` (#557), the path as `exe`, the thread named after the path's last component, #276);
+  log a nonzero leak with the live kernel-stack and heap page-table frame counts
+  (`mm::stack::live_frames`, `paging::heap_pt_frames`) under `linux::frames`, rate-limited (#557), the path as `exe`, the thread named after the path's last component, #276);
   `linux/init.rs` `linux::init`, called at boot after the VFS to start pid 1
   (`process::start_init`: a kernel-owned process with no threads, every
   exit's reaper, #372), the console ttys (`tty::init`, #389), and the timer
