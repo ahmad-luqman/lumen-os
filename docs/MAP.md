@@ -450,8 +450,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (36 new M9
   numbers, #471, #537, #539) (the numbers, `syscall_name`; pinned by the
   `abi_constants_match_spec`, `m7_abi_constants_match_spec`,
-  `m8_abi_constants_match_spec` and `m9_abi_constants_match_spec` ktests,
-  the latter three with their flags and struct layouts, #371, #471), `uname`'s payload, `pub use process::timer`, and the `linux` command (`linux /path`
+  `m8_abi_constants_match_spec`, `m9_abi_constants_match_spec` and
+  `netdev_ioctl_abi_constants_match_spec` ktests,
+  the latter four with their flags and struct layouts, incl. `ifreq`/`ifconf`
+  layout constants, #371, #471, #541), `uname`'s payload, `pub use process::timer`, and the `linux` command (`linux /path`
   from the VFS, `run_exec`: load, run, count frames, the path as `exe`, the thread named after the path's last component, #276);
   `linux/init.rs` `linux::init`, called at boot after the VFS to start pid 1
   (`process::start_init`: a kernel-owned process with no threads, every
@@ -601,7 +603,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `fd` holds `open`/`openat`/`lseek` (with `open_fifo`, #386,
   `devpts::open`, #388, #389, and `/proc/<pid>/fd/N` reopen `-ENXIO`
   unless `O_PATH` for anon/socket inodes, #471, #472) and descriptor
-  I/O/`ioctl` (`FIONREAD` on pipes/ttys/sockets, tty requests, routing
+  I/O/`ioctl` (`FIONREAD` on pipes/ttys/sockets, `TIOCOUTQ` on PTYs and
+  `AF_UNIX` sockets, and read-only netdevice `SIOCGIF*` requests via
+  `net::stack::netdev_ioctl` — `SIOCGIFADDR`/`SIOCGIFNETMASK` on `AF_INET` only,
+  `SIOCGIFNAME`/`INDEX`/`FLAGS`/`MTU`/`HWADDR`/`CONF` on every socket family,
+  #541, tty requests, routing
   socket `read`/`write`/`readv`/`writev` to `SockOps`, #472, and eventfd/
   timerfd `read`/`write`/`readv`/`writev` to `AnonObj`, #477) through the table, routing terminals by `VfsInode::is_tty`
   to their tty or the process's `ConsoleIo`, and the syscall ktests'
@@ -663,7 +669,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   on overflow or tightened deadlines), ktest-only `NetStack::rounds`,
   `PausedWorker::worker_only`, `PausedWorker::enable_inline_lo`, and ktest
   `inline_loopback_wakes_over_32_dirty_receivers`; #559 adds ktest
-  `simultaneous_tcp_close_releases_budget_while_keeping_time_wait`), `net/config.rs` (#475:
+  `simultaneous_tcp_close_releases_budget_while_keeping_time_wait`; #541 adds
+  `LO_MTU`, pure `handle_ifreq`/`encode_ifconf` encoders and `netdev_ioctl`
+  (`SIOCGIFNAME`, `SIOCGIFINDEX`, `SIOCGIFFLAGS`, `SIOCGIFMTU`, `SIOCGIFHWADDR`,
+  `SIOCGIFCONF` on every socket family; `SIOCGIFADDR`/`SIOCGIFNETMASK` on
+  `AF_INET` only) against live `lo`/optional `eth0` snapshots and ktests
+  `netdevice_ioctls_query_interfaces_and_validate_errors` and
+  `netdevice_ioctl_encoder_handles_eth0_netmasks_and_ifconf_truncation`), `net/config.rs` (#475:
   `lumen.net=` command-line parser `NetConfig`/`StaticConfig`/`ConfigError`
   (`off`, `dhcp`, `<addr>/<prefix>[,gw=<addr>][,dns=<addr>]` with subnet
   network/broadcast and on-link/non-self gateway checks), contiguous
@@ -742,7 +754,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `net/sock.rs` (#472, #479: the generic socket file object: `SockKind`,
   `ShutdownHow`, `UserSpan`/`UserIovec`, `InFlightFile` (with `downgrade` and
   `net`-private `clone_for_peek`), `SendIo` (with `named`), `RecvIo`,
-  `RecvDone`, `SockOps` (with required `disconnect` and defaulted `as_unix`),
+  `RecvDone`, `SockOps` (with required `disconnect` and defaulted `tiocoutq`/`as_unix`, #541),
   `block_on`, `sockfs` on `SOCK_DEV` `0:8` with `SockInode` reporting
   `S_IFSOCK` and `socket:[ino]`, `new_socket_file`, and
   `create_socket`/`create_socketpair` dispatching `AF_UNIX` to `net::unix`
@@ -799,9 +811,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   credentials, error order, explicit dead-peer disconnect, datagram send
   resets and live peer names, abstract release with a live Arc, shared
   budget diagnostics, pre-connect shutdown/sndbuf/name visibility before
-  accept (`pre_connect_shutdown_applies_before_accept`, #508), and aborting a
+  accept (`pre_connect_shutdown_applies_before_accept`, #508), aborting a
   blocked connect on concurrent release without enqueueing
-  (`release_while_connecting_aborts_without_enqueue`, #508)), and
+  (`release_while_connecting_aborts_without_enqueue`, #508), and `TIOCOUTQ`/
+  `SIOCOUTQ` outbound accounting across stream, dgram, seqpacket and listener
+  sockets (`unix_tiocoutq_stream_dgram_and_seqpacket`, #541)), and
   `net/unix_gc.rs` (M9 C2, #479: level-10c `UNIX_INFLIGHT` slab registry with
   zero spinlock allocations, opaque `GcSlot`, `total_inflight`/`unix_inflight`
   counters, and `gc_seq` bumped only when an `AF_UNIX` socket enters, leaves,
@@ -1163,7 +1177,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Reset` per `sock_error`, `ShutdownHow`, `purge_recv`, `close`/
   `close_reset`/`take_error`/`Reset`/`UndeliveredAncillary::had_unread_bytes`,
   quarter-rule `writable`, `Readiness::err`, `can_admit` (matching coalescing
-  admission), `in_flight_fds`, `for_each_queued_fd`), `DgramQueue<F, A, S>` (message boundaries,
+  admission), `in_flight_fds`, `outq_len` (#541), `for_each_queued_fd`), `DgramQueue<F, A, S>` (message boundaries,
   unified `Datagram<F, A, S>` with per-message `DgramPayload` and required
   `cred: Ucred`, no receiver byte cap, `MSG_TRUNC`, `max_dgram_qlen`
   skipped when `peer_is_sender`, `NeedSlot`/`DgramSlotStorage`/`grow_slots`,

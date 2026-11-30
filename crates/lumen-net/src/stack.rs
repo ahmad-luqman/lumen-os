@@ -2599,6 +2599,11 @@ impl<D: NetDevice> Stack<D> {
         self.eth.as_ref().is_some_and(Adapter::tx_ready)
     }
 
+    /// Borrows the attached device while holding shared access to the stack.
+    pub fn device(&self) -> Option<&D> {
+        self.eth.as_ref().map(|adapter| &adapter.device)
+    }
+
     /// Borrows the attached device with exclusive access to the stack.
     /// The owner must serialize diagnostics with polling, just as socket I/O.
     pub fn device_mut(&mut self) -> Option<&mut D> {

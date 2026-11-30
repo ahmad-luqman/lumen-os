@@ -527,6 +527,11 @@ impl SockOps for InetSocket {
             Proto::Icmp(state) => state.fionread(self),
         }
     }
+    fn tiocoutq(&self) -> Result<usize, u32> {
+        // Not yet implemented for inet sockets (Linux v6.12 returns TCP
+        // write-queue length / UDP `sk_wmem_alloc_get`); keep explicit `-ENOTTY`.
+        Err(errno::ENOTTY)
+    }
     fn release(&self) {
         if !self.released.swap(true, Ordering::AcqRel) {
             let net = NetStack::get();

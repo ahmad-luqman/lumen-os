@@ -1051,6 +1051,7 @@ trait ConnPair: Sized + Send + 'static {
     fn set_sndbuf(&mut self, end: End, size: usize) -> Result<bool, u32>;
     fn take_error(&mut self, end: End) -> bool;
     fn fionread(&self, end: End) -> usize;
+    fn tiocoutq(&self, end: End) -> usize;
     fn is_closed(&self, end: End) -> bool;
     fn recv_in_flight_fds(&self, end: End) -> usize;
     fn close_raw(&mut self, end: End, reset: bool) -> (Self::Undelivered, bool);
@@ -1115,6 +1116,9 @@ impl ConnPair for StreamPairCharged {
     }
     fn fionread(&self, end: End) -> usize {
         self.pair.readable_bytes(end)
+    }
+    fn tiocoutq(&self, end: End) -> usize {
+        self.pair.outq_len(end)
     }
     fn is_closed(&self, end: End) -> bool {
         self.pair.is_closed(end)
@@ -1182,6 +1186,9 @@ impl ConnPair for SeqpacketPairCharged {
     }
     fn fionread(&self, end: End) -> usize {
         self.pair.fionread(end)
+    }
+    fn tiocoutq(&self, end: End) -> usize {
+        self.pair.outq_len(end)
     }
     fn is_closed(&self, end: End) -> bool {
         self.pair.is_closed(end)
@@ -2308,6 +2315,16 @@ impl UnixSocket {
             ConnPhase::Listening(_) => Err(errno::EINVAL),
             ConnPhase::Connected { conn, end } => Ok(conn.pair.lock().fionread(end)),
             _ => Ok(0),
+        }
+    }
+
+    fn pair_tiocoutq<P: ConnPair>(state: &SpinLock<ConnState<P>>) -> usize {
+        // Linux v6.12 net/unix/af_unix.c `unix_ioctl` SIOCOUTQ returns
+        // `sk_wmem_alloc_get(sk)` for every state (0 when unbound, listening,
+        // or after the peer closes and purges its receive queue).
+        match Self::phase_of(state) {
+            ConnPhase::Connected { conn, end } => conn.pair.lock().tiocoutq(end),
+            _ => 0,
         }
     }
 
@@ -3505,6 +3522,14 @@ impl SockOps for UnixSocket {
         }
     }
 
+    fn tiocoutq(&self) -> Result<usize, u32> {
+        Ok(match &self.transport {
+            UnixTransport::Stream(st) => Self::pair_tiocoutq(st),
+            UnixTransport::Seqpacket(st) => Self::pair_tiocoutq(st),
+            UnixTransport::Dgram { ep, .. } => ep.budget.lock().outq_len(),
+        })
+    }
+
     fn release(&self) {
         match &self.transport {
             UnixTransport::Stream(st) => self.release_pair(st),
@@ -3676,6 +3701,11 @@ crate::ktest!(
 crate::ktest!(
     fn release_while_connecting_aborts_without_enqueue() {
         ktests::release_while_connecting_aborts_without_enqueue()
+    }
+);
+crate::ktest!(
+    fn unix_tiocoutq_stream_dgram_and_seqpacket() {
+        ktests::unix_tiocoutq_stream_dgram_and_seqpacket()
     }
 );
 
@@ -5554,6 +5584,118 @@ mod ktests {
                 blocker.release();
                 srv.release();
             }
+            Ok(())
+        })?
+    }
+
+    pub(super) fn unix_tiocoutq_stream_dgram_and_seqpacket() -> crate::ktest::TestResult {
+        use crate::linux::{general, ioctl, net};
+        use crate::net::sock::ktest_support::{neg, read_fd_pair, syscall};
+        use crate::user::copy_from_user;
+
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let pair_va = base + 64;
+            let val_va = base + 128;
+            let tx_va = base + 256;
+            let rx_va = base + 512;
+
+            let read_outq = |fd: u64| -> Result<i32, &'static str> {
+                copy_to_user(val_va, &(-1i32).to_le_bytes()).map_err(|_| "seed outq")?;
+                kassert_eq!(syscall(general::__NR_ioctl, [fd, u64::from(ioctl::TIOCOUTQ), val_va, 0, 0, 0]), 0);
+                let mut raw = [0u8; 4];
+                copy_from_user(&mut raw, val_va).map_err(|_| "read outq")?;
+                Ok(i32::from_le_bytes(raw))
+            };
+
+            let payload = b"queued data";
+            copy_to_user(tx_va, payload).map_err(|_| "copy payload")?;
+
+            for sock_type in [net::SOCK_STREAM, net::SOCK_DGRAM, net::SOCK_SEQPACKET] {
+                kassert_eq!(
+                    syscall(
+                        general::__NR_socketpair,
+                        [u64::from(net::AF_UNIX), u64::from(sock_type), 0, pair_va, 0, 0]
+                    ),
+                    0
+                );
+                let (fd0, fd1) = read_fd_pair(pair_va)?;
+
+                // Fresh pair reports 0 on both ends.
+                kassert_eq!(read_outq(fd0)?, 0);
+                kassert_eq!(read_outq(fd1)?, 0);
+
+                // Send from fd1 -> fd0: fd1 reports exact stream wmem (or > 0 for dgram/seqpacket),
+                // fd0 remains 0.
+                kassert_eq!(
+                    syscall(general::__NR_sendto, [fd1, tx_va, payload.len() as u64, 0, 0, 0]),
+                    payload.len() as u64
+                );
+                let after_send = read_outq(fd1)?;
+                if sock_type == net::SOCK_STREAM {
+                    kassert_eq!(after_send, (payload.len() + lumen_unix::SEGMENT_OVERHEAD) as i32);
+                } else {
+                    kassert!(after_send > 0);
+                }
+                kassert_eq!(read_outq(fd0)?, 0);
+
+                if sock_type == net::SOCK_STREAM {
+                    // Partial read keeps TIOCOUTQ positive and bounded by after_send.
+                    kassert_eq!(syscall(general::__NR_recvfrom, [fd0, rx_va, 4, 0, 0, 0]), 4);
+                    let after_partial = read_outq(fd1)?;
+                    kassert!(after_partial > 0 && after_partial <= after_send);
+                    kassert_eq!(syscall(general::__NR_recvfrom, [fd0, rx_va, 32, 0, 0, 0]), (payload.len() - 4) as u64);
+                } else {
+                    kassert_eq!(syscall(general::__NR_recvfrom, [fd0, rx_va, 32, 0, 0, 0]), payload.len() as u64);
+                }
+                kassert_eq!(read_outq(fd1)?, 0);
+
+                // Queue data again, then close peer (fd0): TIOCOUTQ on fd1 succeeds and returns 0.
+                kassert_eq!(
+                    syscall(general::__NR_sendto, [fd1, tx_va, payload.len() as u64, 0, 0, 0]),
+                    payload.len() as u64
+                );
+                kassert!(read_outq(fd1)? > 0);
+                kassert_eq!(syscall(general::__NR_close, [fd0, 0, 0, 0, 0, 0]), 0);
+                kassert_eq!(read_outq(fd1)?, 0);
+
+                // Bad pointer -> EFAULT.
+                kassert_eq!(
+                    syscall(general::__NR_ioctl, [fd1, u64::from(ioctl::TIOCOUTQ), 0, 0, 0, 0]),
+                    neg(errno::EFAULT)
+                );
+
+                kassert_eq!(syscall(general::__NR_close, [fd1, 0, 0, 0, 0, 0]), 0);
+            }
+
+            // Listening AF_UNIX socket: TIOCOUTQ succeeds with 0 (unlike FIONREAD -> EINVAL).
+            let srv_fd =
+                syscall(general::__NR_socket, [u64::from(net::AF_UNIX), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]);
+            kassert!(i64::from_ne_bytes(srv_fd.to_ne_bytes()) >= 0);
+            let mut sun = [0u8; 16];
+            sun[0..2].copy_from_slice(&(net::AF_UNIX as u16).to_le_bytes());
+            sun[2] = 0; // abstract namespace
+            sun[3..15].copy_from_slice(b"ktest-541-lq");
+            copy_to_user(tx_va, &sun).map_err(|_| "copy sun")?;
+            kassert_eq!(syscall(general::__NR_bind, [srv_fd, tx_va, 15, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_listen, [srv_fd, 4, 0, 0, 0, 0]), 0);
+            kassert_eq!(read_outq(srv_fd)?, 0);
+            kassert_eq!(
+                syscall(general::__NR_ioctl, [srv_fd, u64::from(ioctl::FIONREAD), val_va, 0, 0, 0]),
+                neg(errno::EINVAL)
+            );
+            kassert_eq!(syscall(general::__NR_close, [srv_fd, 0, 0, 0, 0, 0]), 0);
+
+            // Non-socket (pipe) -> ENOTTY for TIOCOUTQ.
+            kassert_eq!(syscall(general::__NR_pipe2, [pair_va, 0, 0, 0, 0, 0]), 0);
+            let (pr, pw) = read_fd_pair(pair_va)?;
+            kassert_eq!(
+                syscall(general::__NR_ioctl, [pr, u64::from(ioctl::TIOCOUTQ), val_va, 0, 0, 0]),
+                neg(errno::ENOTTY)
+            );
+            kassert_eq!(syscall(general::__NR_close, [pr, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_close, [pw, 0, 0, 0, 0, 0]), 0);
+
             Ok(())
         })?
     }

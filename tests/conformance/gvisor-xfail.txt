@@ -130,42 +130,6 @@ socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPas
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/0 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/1 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/10 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/11 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/2 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/3 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/4 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/5 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/6 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/7 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/8 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/0 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/1 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/10 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/11 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/2 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/3 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/4 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/5 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/6 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/7 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/8 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/0 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/1 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/10 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/11 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/2 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/3 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/4 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/5 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/6 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/7 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/8 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/9 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
@@ -294,42 +258,6 @@ socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeS
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/0 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/1 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/10 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/11 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/2 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/3 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/4 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/5 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/6 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/7 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/8 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/0 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/1 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/10 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/11 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/2 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/3 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/4 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/5 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/6 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/7 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/8 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/0 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/1 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/10 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/11 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/2 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/3 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/4 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/5 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/6 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/7 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/8 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/9 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/0 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/1 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/10 # TCP-level option #542
@@ -1056,42 +984,6 @@ socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoP
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/0 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/1 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/10 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/11 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/2 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/3 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/4 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/5 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/6 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/7 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/8 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/0 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/1 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/10 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/11 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/2 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/3 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/4 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/5 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/6 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/7 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/8 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/0 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/1 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/10 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/11 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/2 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/3 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/4 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/5 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/6 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/7 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/8 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQSucceeds/9 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
 socket_unix_pair_test:UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap timeout # 5000 forks across 4 threads outrun the 60 s case watchdog now that capget lets it run #538

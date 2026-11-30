@@ -2150,3 +2150,110 @@ fn listener_connect_with_applies_pre_connect_state_before_accept() {
         assert!(!bad.rdhup(End::A));
     }
 }
+
+#[test]
+fn stream_outq_len_tracks_send_partial_read_and_peer_close() {
+    let cred = Ucred { pid: 1, uid: 0, gid: 0 };
+    let mut pair = StreamPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+    assert_eq!(pair.outq_len(End::A), 0);
+    assert_eq!(pair.outq_len(End::B), 0);
+
+    // Sending from A charges A's outq_len (payload + segment overhead), leaving B at 0.
+    assert_eq!(stream_send_growing(&mut pair, End::A, b"hello world", cred, None), StreamSendOutcome::Sent(11));
+    assert_eq!(pair.outq_len(End::A), 11 + SEGMENT_OVERHEAD);
+    assert_eq!(pair.outq_len(End::B), 0);
+
+    // Partial read by B credits the read bytes under Lumen's per-byte wmem model
+    // (Linux retains an skb's truesize until consumed) without dropping to 0.
+    let mut buf = [0u8; 5];
+    assert!(matches!(pair.read(End::B, &mut buf, false), StreamRecvOutcome::Data { bytes: 5, .. }));
+    assert_eq!(&buf, b"hello");
+    assert_eq!(pair.outq_len(End::A), 6 + SEGMENT_OVERHEAD);
+
+    // Reading the rest drains A's outq_len back to 0.
+    let mut rest = [0u8; 16];
+    assert!(matches!(pair.read(End::B, &mut rest, false), StreamRecvOutcome::Data { bytes: 6, .. }));
+    assert_eq!(&rest[..6], b" world");
+    assert_eq!(pair.outq_len(End::A), 0);
+
+    // Send again in both directions, then close B: B's receive queue is purged so A's outq_len
+    // drops to 0, while A's receive queue (B's outbound bytes) remains readable until A reads/closes.
+    assert_eq!(stream_send_growing(&mut pair, End::A, b"queued data", cred, None), StreamSendOutcome::Sent(11));
+    assert_eq!(stream_send_growing(&mut pair, End::B, b"from b", cred, None), StreamSendOutcome::Sent(6));
+    assert!(pair.outq_len(End::A) > 0);
+    assert!(pair.outq_len(End::B) > 0);
+
+    let undel = pair.close(End::B);
+    assert!(undel.had_unread_bytes());
+    assert_eq!(pair.outq_len(End::A), 0);
+    assert_eq!(pair.outq_len(End::B), 6 + SEGMENT_OVERHEAD);
+
+    // Once A reads B's pre-close data, B's outq_len also reaches 0.
+    assert!(matches!(pair.read(End::A, &mut rest, false), StreamRecvOutcome::Data { bytes: 6, .. }));
+    assert_eq!(pair.outq_len(End::B), 0);
+}
+
+#[test]
+fn seqpacket_outq_len_tracks_send_recv_and_peer_close() {
+    let cred = Ucred { pid: 1, uid: 0, gid: 0 };
+    let mut pair = SeqpacketPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+    assert_eq!(pair.outq_len(End::A), 0);
+    assert_eq!(pair.outq_len(End::B), 0);
+
+    assert_eq!(pair.send(End::A, seq_msg(b"first", cred, None)), DgramSendOutcome::Sent(5));
+    assert_eq!(pair.send(End::A, seq_msg(b"second!", cred, None)), DgramSendOutcome::Sent(7));
+    assert_eq!(pair.outq_len(End::A), (5 + DGRAM_MAX_MSG_OVERHEAD) + (7 + DGRAM_MAX_MSG_OVERHEAD));
+    assert_eq!(pair.outq_len(End::B), 0);
+
+    // Receiving the first record (even truncated) releases its full budget charge.
+    let mut short = [0u8; 2];
+    assert!(matches!(
+        pair.recv(End::B, &mut short, false),
+        SeqpacketRecvOutcome::Data { copied: 2, full_len: 5, truncated: true, .. }
+    ));
+    assert_eq!(pair.outq_len(End::A), 7 + DGRAM_MAX_MSG_OVERHEAD);
+
+    // MSG_PEEK does not release the charge.
+    assert!(matches!(
+        pair.recv(End::B, &mut short, true),
+        SeqpacketRecvOutcome::Data { copied: 2, full_len: 7, truncated: true, .. }
+    ));
+    assert_eq!(pair.outq_len(End::A), 7 + DGRAM_MAX_MSG_OVERHEAD);
+
+    // Peer close purges remaining unread records and credits A's budget back to 0.
+    let undel = pair.close(End::B);
+    assert!(undel.had_dropped());
+    assert_eq!(pair.outq_len(End::A), 0);
+}
+
+#[test]
+fn dgram_outq_len_tracks_send_recv_and_peer_close() {
+    let cred = Ucred { pid: 1, uid: 0, gid: 0 };
+    let mut budget = SendBudget::new(DEFAULT_SNDBUF);
+    let mut recv_q = DgramQueue::<u32, (), u32>::try_new(DEFAULT_MAX_DGRAM_QLEN).unwrap();
+    assert_eq!(budget.outq_len(), 0);
+
+    // Send two datagrams charged to sender's budget (including a zero-length datagram).
+    assert_eq!(
+        recv_q.send_charged(&mut budget, mk_dgram(b"hello", None, 1, cred, None), true),
+        DgramSendOutcome::Sent(5)
+    );
+    assert_eq!(recv_q.send_charged(&mut budget, mk_dgram(b"", None, 1, cred, None), true), DgramSendOutcome::Sent(0));
+    assert_eq!(budget.outq_len(), (5 + DGRAM_MAX_MSG_OVERHEAD) + DGRAM_MAX_MSG_OVERHEAD);
+
+    // Receiving one datagram and calling `release(full_len)` credits both
+    // `full_len` and `DGRAM_MAX_MSG_OVERHEAD`, leaving only the empty datagram.
+    let mut buf = [0u8; 16];
+    let DgramRecvOutcome::Data { full_len, .. } = recv_q.recv(&mut buf, false) else {
+        panic!("expected first datagram");
+    };
+    assert_eq!(full_len, 5);
+    budget.release(full_len);
+    assert_eq!(budget.outq_len(), DGRAM_MAX_MSG_OVERHEAD);
+
+    // Closing the receiver purges remaining datagrams; crediting them drops outq_len to 0.
+    let undel = recv_q.close();
+    assert!(undel.had_dropped());
+    undel.credit_all_to(&mut budget);
+    assert_eq!(budget.outq_len(), 0);
+}
