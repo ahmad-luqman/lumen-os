@@ -319,3 +319,12 @@ tests = [
     "ktest:lumen_kernel::net::unix::release_while_connecting_aborts_without_enqueue",
     "scenario:test_net::test_af_unix_and_scm_rights",
 ]
+
+# #539: recvmmsg(2) and sendmmsg(2).
+[[feature]]
+name = "Batched socket message calls recvmmsg(2) and sendmmsg(2) (#539): multi-datagram receive/send with per-entry msg_len, MSG_WAITFORONE, timeout validation and post-receive write-back, UIO_MAXIOV vlen clamp, and partial-count/EFAULT semantics"
+milestone = "M9"
+tests = [
+    "ktest:lumen_kernel::linux::syscall::socket::recvmmsg_and_sendmmsg_unix_dgram_and_flags",
+    "ktest:lumen_kernel::linux::syscall::socket::recvmmsg_and_sendmmsg_vlen_clamp_and_errors",
+]

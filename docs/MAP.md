@@ -447,8 +447,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `lumen_vfs::procfs`'s).
   `linux/` (M6–M9; ARCHITECTURE section 8): `linux/mod.rs` the
   `linux-raw-sys` re-exports (incl. `net` declared in `kernel/Cargo.toml`, #471),
-  `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (34 new M9
-  numbers, #471, #537) (the numbers, `syscall_name`; pinned by the
+  `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (36 new M9
+  numbers, #471, #537, #539) (the numbers, `syscall_name`; pinned by the
   `abi_constants_match_spec`, `m7_abi_constants_match_spec`,
   `m8_abi_constants_match_spec` and `m9_abi_constants_match_spec` ktests,
   the latter three with their flags and struct layouts, #371, #471), `uname`'s payload, `pub use process::timer`, and the `linux` command (`linux /path`
@@ -558,7 +558,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `linux/modules.rs` the Limine boot modules; `linux/syscall/`: `mod.rs`
   `dispatch` (each number in one arm, its constant as the pattern; M7's,
   M8's, and M9's (B0 #471) `not_implemented` stubs are all replaced:
-  `socket.rs` holds B1's (#472) generic `SockOps` handlers, `evfd.rs` holds
+  `socket.rs` holds B1's (#472) generic `SockOps` handlers plus #539's
+  `recvmmsg`/`sendmmsg` (`sys_recvmmsg`, `sys_sendmmsg`), `evfd.rs` holds
   B6's (#477) `eventfd`/`eventfd2`/`timerfd_*` handlers, `epoll.rs` holds
   B5's (#476) `epoll_create`/`epoll_create1`/`epoll_ctl`/`epoll_wait`/
   `epoll_pwait`/`epoll_pwait2`, and C7 (#484) implements `sendfile` and
@@ -566,10 +567,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `AddressSpace::check_madvise_free` in `mm/user_vm.rs`), `getresuid`/
   `getresgid`, `capget`/`capset` (#537: `cap_validate_magic`, fixed root `CAP_FULL_SET` until M11, NULL-data version probe, `-EPERM` on drops/other pids) and CPU-time `clock_getres` in `sys.rs`, and CPU-time
   `clock_gettime` helpers (`CLOCK_PROCESS_CPUTIME_ID`/`CLOCK_THREAD_CPUTIME_ID`)
-  in `time.rs` called from `proc.rs`; `sendmmsg`, `recvmmsg`, `membarrier`, `clone3`, `execveat`,
+  in `time.rs` called from `proc.rs`; `membarrier`, `clone3`, `execveat`,
   `futex_waitv`, the scheduler-policy calls, `signalfd*` and `times` make
   up `ENOSYS_BY_DECISION` in `tools/harness/lumen_harness/syscalls.py`
-  (ARCHITECTURE section 8)), `unmap_past`
+  (ARCHITECTURE section 8; `recvmmsg` and `sendmmsg` moved to `M9_SYSCALLS`
+  in #539)), `unmap_past`
   (#378; `meta.rs`'s `unmap_past_size_now`, the unmap after any failed
   truncate: `truncate`, `ftruncate`, `O_TRUNC`, #414) and the shared copy helpers, `time.rs` (`RawTimespec`,
   `read_timespec`, `write_timespec`, `ERESTARTNOHAND`, #383, shared by `futex`,
@@ -593,7 +595,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (`sched_yield`, `sched_setaffinity`, `sched_getaffinity`, `getpriority`,
   `setpriority`, `getrusage`, `sysinfo`, `prctl`, `statfs`, `fstatfs`,
   `clock_getres`, `getcpu`, `setfsuid`, `setfsgid`, #391; M9's clusters:
-  `socket` generic `SockOps` handlers (#472), `evfd` `eventfd`/`eventfd2` and
+  `socket` generic `SockOps` handlers (#472) and `recvmmsg`/`sendmmsg` (#539), `evfd` `eventfd`/`eventfd2` and
   `timerfd_create`/`timerfd_settime`/`timerfd_gettime` handlers (#477), and
   `epoll` (#476));
   `fd` holds `open`/`openat`/`lseek` (with `open_fifo`, #386,

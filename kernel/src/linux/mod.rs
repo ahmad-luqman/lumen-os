@@ -207,11 +207,12 @@ pub const M8_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_getcpu, "getcpu"),
 ];
 
-/// The 34 Linux x86-64 syscalls M9 adds (`docs/ARCHITECTURE.md` section 8's
+/// The 36 Linux x86-64 syscalls M9 adds (`docs/ARCHITECTURE.md` section 8's
 /// M9 table, less `clock_gettime` (228), which M6 already has and C7 extends).
 /// Each has its own arm in `syscall::dispatch`; B0 (#471) wired typed `-ENOSYS`
 /// stubs for its initial 32 entries until their implementing issues replaced
-/// them, and #537 added `capget`/`capset` directly without a stub phase.
+/// them, #537 added `capget`/`capset`, and #539 added `recvmmsg`/`sendmmsg`
+/// directly without a stub phase.
 pub const M9_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_madvise, "madvise"),
     (general::__NR_sendfile, "sendfile"),
@@ -245,6 +246,8 @@ pub const M9_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_accept4, "accept4"),
     (general::__NR_eventfd2, "eventfd2"),
     (general::__NR_epoll_create1, "epoll_create1"),
+    (general::__NR_recvmmsg, "recvmmsg"),
+    (general::__NR_sendmmsg, "sendmmsg"),
     (general::__NR_copy_file_range, "copy_file_range"),
     (general::__NR_epoll_pwait2, "epoll_pwait2"),
 ];
@@ -1230,7 +1233,7 @@ crate::ktest!(
 
         // 1. Every row of ARCHITECTURE.md section 8's M9 syscall table, by
         //    number. `clock_gettime` (228) is M6's (extended in C7); the other
-        //    34 are `M9_SYSCALLS`.
+        //    36 are `M9_SYSCALLS`.
         let m9_rows: &[(u32, &str)] = &[
             (28, "madvise"),
             (40, "sendfile"),
@@ -1264,10 +1267,12 @@ crate::ktest!(
             (288, "accept4"),
             (290, "eventfd2"),
             (291, "epoll_create1"),
+            (299, "recvmmsg"),
+            (307, "sendmmsg"),
             (326, "copy_file_range"),
             (441, "epoll_pwait2"),
         ];
-        crate::kassert_eq!(M9_SYSCALLS.len(), 34);
+        crate::kassert_eq!(M9_SYSCALLS.len(), 36);
         crate::kassert_eq!(m9_rows.len(), M9_SYSCALLS.len());
         crate::kassert_eq!(tables_of(228), (true, false, false, false));
         crate::kassert_eq!(syscall_name(228), Some("clock_gettime"));
@@ -1280,14 +1285,13 @@ crate::ktest!(
             crate::kassert!(M9_SYSCALLS[i + 1..].iter().all(|&(other, _)| other != nr));
         }
         // Section 8 "Stays `-ENOSYS` in M9": M9's additions and re-checked rows
-        // (M8's other `-ENOSYS` decisions are pinned in `m8_abi_constants_match_spec`).
-        for &(spec_nr, actual) in &[
-            (282, general::__NR_signalfd),
-            (289, general::__NR_signalfd4),
-            (299, general::__NR_recvmmsg),
-            (307, general::__NR_sendmmsg),
-            (324, general::__NR_membarrier),
-        ] {
+        // (M8's other `-ENOSYS` decisions are pinned in `m8_abi_constants_match_spec`;
+        // `recvmmsg` (299) and `sendmmsg` (307) moved to `M9_SYSCALLS` in #539).
+        crate::kassert_eq!(general::__NR_recvmmsg, 299);
+        crate::kassert_eq!(general::__NR_sendmmsg, 307);
+        for &(spec_nr, actual) in
+            &[(282, general::__NR_signalfd), (289, general::__NR_signalfd4), (324, general::__NR_membarrier)]
+        {
             crate::kassert_eq!(actual, spec_nr);
             crate::kassert_eq!(syscall_name(spec_nr), None);
         }
@@ -1512,6 +1516,10 @@ crate::ktest!(
         crate::kassert_eq!(offset_of!(net::msghdr, msg_control), 32);
         crate::kassert_eq!(offset_of!(net::msghdr, msg_controllen), 40);
         crate::kassert_eq!(offset_of!(net::msghdr, msg_flags), 48);
+
+        crate::kassert_eq!(size_of::<net::mmsghdr>(), 64);
+        crate::kassert_eq!(offset_of!(net::mmsghdr, msg_hdr), 0);
+        crate::kassert_eq!(offset_of!(net::mmsghdr, msg_len), 56);
 
         crate::kassert_eq!(size_of::<net::cmsghdr>(), 16);
         crate::kassert_eq!(lumen_sockabi::CMSG_HDRLEN, 16);

@@ -24,6 +24,7 @@ use lumen_sockabi::{
 
 use super::at::{Fd, UserPtr};
 use super::fd::vfs;
+use super::time::{NS_PER_SEC, RawTimespec};
 use super::{RawIovec, copy_iovecs, copy_pod_from_user, copy_pod_to_user, finish};
 use crate::linux::process::{self, IoFile, KernelFile, ReservedFd};
 use crate::linux::{errno, general, net};
@@ -52,8 +53,24 @@ const AF_MAX: i32 = 46;
 const IPPROTO_MAX: i32 = 263;
 
 /// Internal 32-bit compat cmsg flag rejected by native 64-bit `sendmsg`/
-/// `recvmsg` (`MSG_CMSG_COMPAT`, Linux v6.12 `net/socket.c:2683, 2891`).
+/// `recvmsg`/`sendmmsg`/`recvmmsg` (`MSG_CMSG_COMPAT`, Linux v6.12
+/// `net/socket.c:2683, 2891`).
 const MSG_CMSG_COMPAT: u32 = 0x8000_0000;
+
+/// `recvmmsg(2)` flag: turn on `MSG_DONTWAIT` after the first received message
+/// (`MSG_WAITFORONE`, Linux v6.12 `include/linux/socket.h`).
+const MSG_WAITFORONE: u32 = 0x1_0000;
+
+/// Size and `msg_len` offset of Linux x86-64 `struct mmsghdr` (64 bytes:
+/// 56-byte `msghdr`, 4-byte `msg_len`, 4-byte trailing padding).
+const MMSGHDR_LEN: usize = core::mem::size_of::<net::mmsghdr>();
+const MMSGHDR_LEN_OFF: usize = offset_of!(net::mmsghdr, msg_len);
+
+const _: () = {
+    assert!(MMSGHDR_LEN == 64);
+    assert!(offset_of!(net::mmsghdr, msg_hdr) == 0);
+    assert!(MMSGHDR_LEN_OFF == MSGHDR_LEN);
+};
 
 /// Default `net.core.somaxconn` clamp for `listen(2)` (Linux v6.12
 /// `include/linux/socket.h:298`, `net/socket.c:1887`).
@@ -542,6 +559,81 @@ fn do_recvfrom(fd: Fd, buf: UserPtr, len: u64, flags: u32, addr: UserPtr, addrle
     Ok(done.bytes as u64)
 }
 
+enum SendOneErr {
+    Errno(u32),
+    InflightCap { err: u32, rights: Vec<InFlightFile> },
+}
+
+/// Core single-message send path shared by `sendmsg(2)` and `sendmmsg(2)`
+/// (`___sys_sendmsg`, Linux v6.12 `net/socket.c:2550`).
+fn send_one_msg(file: &IoFile, sock: &dyn SockOps, msg: UserPtr, flags: u32) -> Result<usize, SendOneErr> {
+    let mut raw_hdr = [0u8; MSGHDR_LEN];
+    copy_from_user(&mut raw_hdr, msg.addr()).map_err(|e| SendOneErr::Errno(e.to_errno()))?;
+    let hdr = Msghdr::from_bytes(&raw_hdr);
+
+    // `__copy_msghdr` order (Linux v6.12 `net/socket.c:2495-2546`):
+    // validate/copy `msg_name` before `msg_iovlen` (`-EMSGSIZE`) and `iovec`s.
+    let namelen = if hdr.msg_name == 0 {
+        0
+    } else {
+        clamp_msg_namelen(hdr.msg_namelen).map_err(|e| SendOneErr::Errno(e.to_errno()))?
+    };
+    let mut raw_name = [0u8; SOCKADDR_STORAGE_LEN];
+    let named = if hdr.msg_name != 0 && namelen > 0 {
+        copy_from_user(&mut raw_name[..namelen], hdr.msg_name).map_err(|e| SendOneErr::Errno(e.to_errno()))?;
+        true
+    } else {
+        false
+    };
+    let spans = iovec_spans(hdr.msg_iov, hdr.msg_iovlen).map_err(SendOneErr::Errno)?;
+    let (rights, creds) =
+        parse_send_cmsgs(sock.family(), hdr.msg_control, hdr.msg_controllen).map_err(SendOneErr::Errno)?;
+    if flags & MSG_OOB != 0 {
+        return Err(SendOneErr::Errno(errno::EOPNOTSUPP));
+    }
+    let to =
+        if named { decode_addr(sock, Call::SendMsg, &raw_name[..namelen]).map_err(SendOneErr::Errno)? } else { None };
+    if sock.family() == Family::Unix
+        && !rights.is_empty()
+        && let Err(err) = crate::net::unix_gc::check_inflight_cap()
+    {
+        return Err(SendOneErr::InflightCap { err, rights });
+    }
+    let mut io =
+        SendIo { iov: UserIovec::new(&spans), to, named, rights, creds, flags, nonblock: nonblock(file, flags) };
+    let sent = sock.send(&mut io).map_err(SendOneErr::Errno)?;
+    // Any unconsumed `io.rights` drop here, outside every socket lock.
+    drop(io);
+    Ok(sent)
+}
+
+/// Core single-message receive path shared by `recvmsg(2)` and `recvmmsg(2)`
+/// (`___sys_recvmsg`, Linux v6.12 `net/socket.c:2800`).
+fn recv_one_msg(file: &IoFile, sock: &dyn SockOps, msg: UserPtr, flags: u32) -> Result<usize, u32> {
+    let mut raw_hdr = [0u8; MSGHDR_LEN];
+    copy_from_user(&mut raw_hdr, msg.addr()).map_err(CopyError::to_errno)?;
+    let hdr = Msghdr::from_bytes(&raw_hdr);
+
+    // `__copy_msghdr` order (Linux v6.12 `net/socket.c:2495-2546`):
+    // validate `msg_namelen`, then `msg_iovlen`/`iovec`s, then receive flags.
+    let name_cap = if hdr.msg_name == 0 { 0 } else { clamp_msg_namelen(hdr.msg_namelen).map_err(Errno::to_errno)? };
+    let spans = iovec_spans(hdr.msg_iov, hdr.msg_iovlen)?;
+    check_recv_flags(flags)?;
+    let ctl_cap = if hdr.msg_control == 0 { 0 } else { usize::try_from(hdr.msg_controllen).unwrap_or(usize::MAX) };
+
+    let mut io = RecvIo { iov: UserIovec::new(&spans), flags, nonblock: nonblock(file, flags) };
+    let mut done = sock.recv(&mut io)?;
+    finish_recvmsg(msg, &hdr, name_cap, ctl_cap, flags, &mut done)?;
+    Ok(done.bytes)
+}
+
+/// Write `msg_len` into user `struct mmsghdr` at `entry_addr`.
+fn put_mmsg_len(entry_addr: u64, len: u32) -> Result<(), u32> {
+    let addr = entry_addr.checked_add(MMSGHDR_LEN_OFF as u64).ok_or(errno::EFAULT)?;
+    // SAFETY: `u32` is 4 bytes with no padding.
+    unsafe { copy_pod_to_user(addr, &len) }.map_err(CopyError::to_errno)
+}
+
 /// `sendmsg(fd, msg, flags)` (46): reject `MSG_CMSG_COMPAT` first
 /// (`net/socket.c:2683`), copy in `msghdr`, destination name, `iovec`s
 /// (`__copy_msghdr` order) and `cmsg` control buffer (`SCM_RIGHTS` resolved
@@ -556,39 +648,14 @@ fn do_sendmsg(fd: Fd, msg: UserPtr, flags: u32) -> Result<u64, u32> {
         return Err(errno::EINVAL);
     }
     let (file, sock) = socket_file(fd)?;
-    let mut raw_hdr = [0u8; MSGHDR_LEN];
-    copy_from_user(&mut raw_hdr, msg.addr()).map_err(CopyError::to_errno)?;
-    let hdr = Msghdr::from_bytes(&raw_hdr);
-
-    // `__copy_msghdr` order (Linux v6.12 `net/socket.c:2495-2546`):
-    // validate/copy `msg_name` before `msg_iovlen` (`-EMSGSIZE`) and `iovec`s.
-    let namelen = if hdr.msg_name == 0 { 0 } else { clamp_msg_namelen(hdr.msg_namelen).map_err(Errno::to_errno)? };
-    let mut raw_name = [0u8; SOCKADDR_STORAGE_LEN];
-    let named = if hdr.msg_name != 0 && namelen > 0 {
-        copy_from_user(&mut raw_name[..namelen], hdr.msg_name).map_err(CopyError::to_errno)?;
-        true
-    } else {
-        false
-    };
-    let spans = iovec_spans(hdr.msg_iov, hdr.msg_iovlen)?;
-    let (rights, creds) = parse_send_cmsgs(sock.family(), hdr.msg_control, hdr.msg_controllen)?;
-    if flags & MSG_OOB != 0 {
-        return Err(errno::EOPNOTSUPP);
+    match send_one_msg(&file, &*sock, msg, flags) {
+        Ok(sent) => Ok(sent as u64),
+        Err(SendOneErr::Errno(e)) => Err(e),
+        Err(SendOneErr::InflightCap { err, rights }) => {
+            crate::net::unix_gc::defer_drop_without_gc(rights, file);
+            Err(err)
+        }
     }
-    let to = if named { decode_addr(&*sock, Call::SendMsg, &raw_name[..namelen])? } else { None };
-    if sock.family() == Family::Unix
-        && !rights.is_empty()
-        && let Err(e) = crate::net::unix_gc::check_inflight_cap()
-    {
-        crate::net::unix_gc::defer_drop_without_gc(rights, file);
-        return Err(e);
-    }
-    let mut io =
-        SendIo { iov: UserIovec::new(&spans), to, named, rights, creds, flags, nonblock: nonblock(&file, flags) };
-    let sent = sock.send(&mut io)?;
-    // Any unconsumed `io.rights` drop here, outside every socket lock.
-    drop(io);
-    Ok(sent as u64)
 }
 
 /// `recvmsg(fd, msg, flags)` (47): reject `MSG_CMSG_COMPAT` first
@@ -605,21 +672,146 @@ fn do_recvmsg(fd: Fd, msg: UserPtr, flags: u32) -> Result<u64, u32> {
         return Err(errno::EINVAL);
     }
     let (file, sock) = socket_file(fd)?;
-    let mut raw_hdr = [0u8; MSGHDR_LEN];
-    copy_from_user(&mut raw_hdr, msg.addr()).map_err(CopyError::to_errno)?;
-    let hdr = Msghdr::from_bytes(&raw_hdr);
+    recv_one_msg(&file, &*sock, msg, flags).map(|n| n as u64)
+}
 
-    // `__copy_msghdr` order (Linux v6.12 `net/socket.c:2495-2546`):
-    // validate `msg_namelen`, then `msg_iovlen`/`iovec`s, then receive flags.
-    let name_cap = if hdr.msg_name == 0 { 0 } else { clamp_msg_namelen(hdr.msg_namelen).map_err(Errno::to_errno)? };
-    let spans = iovec_spans(hdr.msg_iov, hdr.msg_iovlen)?;
-    check_recv_flags(flags)?;
-    let ctl_cap = if hdr.msg_control == 0 { 0 } else { usize::try_from(hdr.msg_controllen).unwrap_or(usize::MAX) };
+/// `sendmmsg(fd, msgvec, vlen, flags)` (307): reject `MSG_CMSG_COMPAT`, clamp
+/// `vlen` to `UIO_MAXIOV` (1024), send each entry through `sendmsg`'s path
+/// writing `msg_len` per entry, and return the sent count if at least one
+/// entry succeeded (Linux v6.12 `net/socket.c:__sys_sendmmsg`).
+pub(super) fn sys_sendmmsg(fd: Fd, mmsg: UserPtr, vlen: u32, flags: u32) -> u64 {
+    finish(do_sendmmsg(fd, mmsg, vlen, flags))
+}
 
-    let mut io = RecvIo { iov: UserIovec::new(&spans), flags, nonblock: nonblock(&file, flags) };
-    let mut done = sock.recv(&mut io)?;
-    finish_recvmsg(msg, &hdr, name_cap, ctl_cap, flags, &mut done)?;
-    Ok(done.bytes as u64)
+fn do_sendmmsg(fd: Fd, mmsg: UserPtr, vlen: u32, flags: u32) -> Result<u64, u32> {
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(errno::EINVAL);
+    }
+    let vlen = vlen.min(general::UIO_MAXIOV);
+    let (file, sock) = socket_file(fd)?;
+    let mut datagrams: u32 = 0;
+    let mut last_err: u32 = 0;
+
+    while datagrams < vlen {
+        let Some(entry_addr) = mmsg.addr().checked_add(u64::from(datagrams) * (MMSGHDR_LEN as u64)) else {
+            last_err = errno::EFAULT;
+            break;
+        };
+        let sent = match send_one_msg(&file, &*sock, super::at::reg(entry_addr), flags) {
+            Ok(n) => n,
+            Err(SendOneErr::Errno(e)) => {
+                last_err = e;
+                break;
+            }
+            Err(SendOneErr::InflightCap { err, rights }) => {
+                crate::net::unix_gc::defer_drop_without_gc(rights, file);
+                return if datagrams > 0 { Ok(u64::from(datagrams)) } else { Err(err) };
+            }
+        };
+        if let Err(e) = put_mmsg_len(entry_addr, sent as u32) {
+            last_err = e;
+            break;
+        }
+        datagrams += 1;
+    }
+
+    if datagrams > 0 {
+        Ok(u64::from(datagrams))
+    } else if last_err != 0 {
+        Err(last_err)
+    } else {
+        Ok(0)
+    }
+}
+
+/// `recvmmsg(fd, msgvec, vlen, flags, timeout)` (299): copy and validate
+/// `timeout` and `MSG_CMSG_COMPAT` before looking up the socket or receiving,
+/// clamp `vlen` to `UIO_MAXIOV` (1024), receive each entry through `recvmsg`'s
+/// path writing `msg_len` per entry, apply `MSG_WAITFORONE` after the first
+/// message, and check and write back `timeout` after receiving messages.
+///
+/// Follows Linux v6.12 `net/socket.c:__sys_recvmmsg` / `do_recvmmsg`, with two
+/// documented deviations: `vlen` is capped at `UIO_MAXIOV` (1024), and a
+/// non-`EAGAIN` error after at least one message returns the count without
+/// stashing the error into `sk_err`.
+pub(super) fn sys_recvmmsg(fd: Fd, mmsg: UserPtr, vlen: u32, flags: u32, timeout: UserPtr) -> u64 {
+    finish(do_recvmmsg(fd, mmsg, vlen, flags, timeout))
+}
+
+fn do_recvmmsg(fd: Fd, mmsg: UserPtr, vlen: u32, flags: u32, timeout: UserPtr) -> Result<u64, u32> {
+    // Linux v6.12 `__sys_recvmmsg` (`net/socket.c:2967`) copies `timeout`
+    // before `do_recvmmsg` checks `MSG_CMSG_COMPAT` and validates it.
+    let raw_ts = if timeout.is_null() {
+        None
+    } else {
+        // SAFETY: `RawTimespec` is two `i64`s with no padding; every bit pattern is valid.
+        Some(unsafe { copy_pod_from_user::<RawTimespec>(timeout.addr()) }.map_err(CopyError::to_errno)?)
+    };
+    if flags & MSG_CMSG_COMPAT != 0 {
+        return Err(errno::EINVAL);
+    }
+    let deadline_ns = match raw_ts {
+        None => None,
+        Some(ts) => {
+            if ts.tv_sec < 0 || !(0..NS_PER_SEC as i64).contains(&ts.tv_nsec) {
+                return Err(errno::EINVAL);
+            }
+            let dur_ns = u128::from(ts.tv_sec as u64) * u128::from(NS_PER_SEC) + u128::from(ts.tv_nsec as u64);
+            Some(if dur_ns == 0 { 0 } else { u128::from(crate::time::now_ns()) + dur_ns })
+        }
+    };
+
+    let vlen = vlen.min(general::UIO_MAXIOV);
+    let (file, sock) = socket_file(fd)?;
+    let mut cur_flags = flags;
+    let mut datagrams: u32 = 0;
+    let mut last_err: u32 = 0;
+    let mut rem_ns: u128 = 0;
+
+    while datagrams < vlen {
+        let Some(entry_addr) = mmsg.addr().checked_add(u64::from(datagrams) * (MMSGHDR_LEN as u64)) else {
+            last_err = errno::EFAULT;
+            break;
+        };
+        let bytes = match recv_one_msg(&file, &*sock, super::at::reg(entry_addr), cur_flags & !MSG_WAITFORONE) {
+            Ok(n) => n,
+            Err(e) => {
+                last_err = e;
+                break;
+            }
+        };
+        if let Err(e) = put_mmsg_len(entry_addr, bytes as u32) {
+            last_err = e;
+            break;
+        }
+        datagrams += 1;
+
+        // `MSG_WAITFORONE` turns on `MSG_DONTWAIT` after the first message.
+        if cur_flags & MSG_WAITFORONE != 0 {
+            cur_flags |= MSG_DONTWAIT;
+        }
+
+        if let Some(end_ns) = deadline_ns {
+            rem_ns = end_ns.saturating_sub(u128::from(crate::time::now_ns()));
+            if rem_ns == 0 {
+                break;
+            }
+        }
+    }
+
+    if datagrams == 0 {
+        return if last_err != 0 { Err(last_err) } else { Ok(0) };
+    }
+
+    if deadline_ns.is_some() {
+        let out_ts = RawTimespec {
+            tv_sec: (rem_ns / u128::from(NS_PER_SEC)) as i64,
+            tv_nsec: (rem_ns % u128::from(NS_PER_SEC)) as i64,
+        };
+        // SAFETY: `RawTimespec` is two `i64`s with no padding.
+        unsafe { copy_pod_to_user(timeout.addr(), &out_ts) }.map_err(CopyError::to_errno)?;
+    }
+    Ok(u64::from(datagrams))
 }
 
 /// Write a POD field at byte offset `off` inside user `struct msghdr` at `msg_ptr`.
@@ -875,3 +1067,324 @@ fn do_getsockopt(fd: Fd, level: i32, name: i32, val: UserPtr, len: UserPtr) -> R
     unsafe { copy_pod_to_user(len.addr(), &out_len) }.map_err(CopyError::to_errno)?;
     Ok(0)
 }
+
+#[cfg(feature = "ktest")]
+mod mmsg_ktest_support {
+    use super::*;
+    use crate::arch::syscall::SyscallFrame;
+
+    pub fn call(nr: u32, args: [u64; 6]) -> u64 {
+        let mut frame = SyscallFrame {
+            rax: u64::from(nr),
+            rdi: args[0],
+            rsi: args[1],
+            rdx: args[2],
+            r10: args[3],
+            r8: args[4],
+            r9: args[5],
+            ..SyscallFrame::default()
+        };
+        let _ = super::super::dispatch(&mut frame);
+        frame.rax
+    }
+
+    pub const fn neg(e: u32) -> u64 {
+        -(e as i64) as u64
+    }
+
+    pub fn unix_pair(ty: u32, sv_va: u64) -> Result<(u64, u64), &'static str> {
+        let r = call(general::__NR_socketpair, [u64::from(net::AF_UNIX), u64::from(ty), 0, sv_va, 0, 0]);
+        if r != 0 {
+            return Err("socketpair failed");
+        }
+        // SAFETY: `[i32; 2]` is 8 bytes with no padding; every bit pattern is valid.
+        let sv = unsafe { copy_pod_from_user::<[i32; 2]>(sv_va) }.map_err(|_| "read sv")?;
+        Ok((sv[0] as u64, sv[1] as u64))
+    }
+
+    pub fn put_iov(va: u64, base: u64, len: u64) -> Result<(), &'static str> {
+        let iov = RawIovec { base, len };
+        // SAFETY: `RawIovec` is two `u64`s with no padding.
+        unsafe { copy_pod_to_user(va, &iov) }.map_err(|_| "write iovec")
+    }
+
+    pub fn put_mmsg(va: u64, hdr: &Msghdr, msg_len: u32) -> Result<(), &'static str> {
+        let mut raw = [0u8; MMSGHDR_LEN];
+        raw[..MSGHDR_LEN].copy_from_slice(&hdr.to_bytes());
+        raw[MMSGHDR_LEN_OFF..MMSGHDR_LEN_OFF + 4].copy_from_slice(&msg_len.to_le_bytes());
+        copy_to_user(va, &raw).map_err(|_| "write mmsghdr")
+    }
+
+    pub fn get_mmsg_len(va: u64) -> Result<u32, &'static str> {
+        // SAFETY: `u32` is 4 bytes with no padding; every bit pattern is valid.
+        unsafe { copy_pod_from_user::<u32>(va + MMSGHDR_LEN_OFF as u64) }.map_err(|_| "read msg_len")
+    }
+
+    pub fn put_ts(va: u64, tv_sec: i64, tv_nsec: i64) -> Result<(), &'static str> {
+        let ts = RawTimespec { tv_sec, tv_nsec };
+        // SAFETY: `RawTimespec` is two `i64`s with no padding.
+        unsafe { copy_pod_to_user(va, &ts) }.map_err(|_| "write timespec")
+    }
+
+    pub fn get_ts(va: u64) -> Result<RawTimespec, &'static str> {
+        // SAFETY: `RawTimespec` is two `i64`s with no padding; every bit pattern is valid.
+        unsafe { copy_pod_from_user::<RawTimespec>(va) }.map_err(|_| "read timespec")
+    }
+}
+
+crate::ktest!(
+    fn recvmmsg_and_sendmmsg_unix_dgram_and_flags() {
+        use crate::{kassert, kassert_eq};
+        use mmsg_ktest_support::*;
+
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let sv_va = base;
+            let ts_va = base + 32;
+            let send_buf = base + 64;
+            let recv_buf = base + 256;
+            let send_iov = base + 512;
+            let recv_iov = base + 768;
+            let send_mmsg = base + 1024;
+            let recv_mmsg = base + 1536;
+
+            let (tx, rx) = unix_pair(net::SOCK_DGRAM, sv_va)?;
+
+            // 1. sendmmsg multi-send count and per-entry msg_len.
+            let payloads: [&[u8]; 3] = [b"alpha", b"be", b"charlie!"];
+            for (i, p) in payloads.iter().enumerate() {
+                let bva = send_buf + (i as u64) * 32;
+                let iva = send_iov + (i as u64) * 16;
+                let mva = send_mmsg + (i as u64) * (MMSGHDR_LEN as u64);
+                copy_to_user(bva, p).map_err(|_| "copy send payload")?;
+                put_iov(iva, bva, p.len() as u64)?;
+                put_mmsg(mva, &Msghdr { msg_iov: iva, msg_iovlen: 1, ..Default::default() }, 0xaaaa_aaaa)?;
+            }
+            kassert_eq!(call(general::__NR_sendmmsg, [tx, send_mmsg, 3, 0, 0, 0]), 3);
+            for (i, p) in payloads.iter().enumerate() {
+                let mva = send_mmsg + (i as u64) * (MMSGHDR_LEN as u64);
+                kassert_eq!(get_mmsg_len(mva)?, p.len() as u32);
+            }
+
+            // 2. Basic multi-datagram recvmmsg with msg_len per entry.
+            for i in 0..3u64 {
+                let bva = recv_buf + i * 32;
+                let iva = recv_iov + i * 16;
+                let mva = recv_mmsg + i * (MMSGHDR_LEN as u64);
+                copy_to_user(bva, &[0u8; 16]).map_err(|_| "zero recv buf")?;
+                put_iov(iva, bva, 16)?;
+                put_mmsg(mva, &Msghdr { msg_iov: iva, msg_iovlen: 1, ..Default::default() }, 0xbbbb_bbbb)?;
+            }
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, recv_mmsg, 3, 0, 0, 0]), 3);
+            for (i, p) in payloads.iter().enumerate() {
+                let bva = recv_buf + (i as u64) * 32;
+                let mva = recv_mmsg + (i as u64) * (MMSGHDR_LEN as u64);
+                kassert_eq!(get_mmsg_len(mva)?, p.len() as u32);
+                let mut got = [0u8; 16];
+                copy_from_user(&mut got[..p.len()], bva).map_err(|_| "read recv payload")?;
+                kassert_eq!(&got[..p.len()], *p);
+            }
+
+            // 3. MSG_WAITFORONE: sets MSG_DONTWAIT after the first datagram, so
+            //    with 1 queued datagram and vlen=3 it returns 1 without blocking;
+            //    with 2 queued datagrams and vlen=3 it returns 2 without blocking;
+            //    with a non-NULL timeout it writes back remaining time.
+            copy_to_user(send_buf, b"only").map_err(|_| "copy only")?;
+            kassert_eq!(call(general::__NR_sendto, [tx, send_buf, 4, 0, 0, 0]), 4);
+            put_ts(ts_va, 10, 500_000_000)?;
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, recv_mmsg, 3, u64::from(MSG_WAITFORONE), ts_va, 0]), 1);
+            kassert_eq!(get_mmsg_len(recv_mmsg)?, 4);
+            let mut four = [0u8; 4];
+            copy_from_user(&mut four, recv_buf).map_err(|_| "read only")?;
+            kassert_eq!(&four, b"only");
+            let rem = get_ts(ts_va)?;
+            kassert!(rem.tv_sec >= 0 && rem.tv_sec <= 10);
+            kassert!((0..NS_PER_SEC as i64).contains(&rem.tv_nsec));
+
+            copy_to_user(send_buf, b"x1").map_err(|_| "copy x1")?;
+            kassert_eq!(call(general::__NR_sendto, [tx, send_buf, 2, 0, 0, 0]), 2);
+            copy_to_user(send_buf, b"yy2").map_err(|_| "copy yy2")?;
+            kassert_eq!(call(general::__NR_sendto, [tx, send_buf, 3, 0, 0, 0]), 3);
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, recv_mmsg, 3, u64::from(MSG_WAITFORONE), 0, 0]), 2);
+            kassert_eq!(get_mmsg_len(recv_mmsg)?, 2);
+            kassert_eq!(get_mmsg_len(recv_mmsg + MMSGHDR_LEN as u64)?, 3);
+
+            // Empty socket with MSG_WAITFORONE | MSG_DONTWAIT -> -EAGAIN.
+            kassert_eq!(
+                call(general::__NR_recvmmsg, [rx, recv_mmsg, 2, u64::from(MSG_WAITFORONE | MSG_DONTWAIT), 0, 0]),
+                neg(errno::EAGAIN)
+            );
+
+            // 4. Invalid timeout -> -EINVAL before consuming anything.
+            copy_to_user(send_buf, b"keep").map_err(|_| "copy keep")?;
+            kassert_eq!(call(general::__NR_sendto, [tx, send_buf, 4, 0, 0, 0]), 4);
+            for (sec, nsec) in [(-1, 0), (0, -1), (-1, -1), (0, NS_PER_SEC as i64)] {
+                put_ts(ts_va, sec, nsec)?;
+                kassert_eq!(call(general::__NR_recvmmsg, [rx, recv_mmsg, 1, 0, ts_va, 0]), neg(errno::EINVAL));
+            }
+            // Bad timeout pointer -> -EFAULT before consuming anything.
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, recv_mmsg, 1, 0, 0x1000, 0]), neg(errno::EFAULT));
+            // MSG_CMSG_COMPAT -> -EINVAL on both before consuming anything.
+            kassert_eq!(
+                call(general::__NR_recvmmsg, [rx, recv_mmsg, 1, u64::from(MSG_CMSG_COMPAT), 0, 0]),
+                neg(errno::EINVAL)
+            );
+            kassert_eq!(
+                call(general::__NR_sendmmsg, [tx, send_mmsg, 1, u64::from(MSG_CMSG_COMPAT), 0, 0]),
+                neg(errno::EINVAL)
+            );
+            // Queued datagram must still be intact.
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, recv_mmsg, 1, 0, 0, 0]), 1);
+            kassert_eq!(get_mmsg_len(recv_mmsg)?, 4);
+            copy_from_user(&mut four, recv_buf).map_err(|_| "read keep")?;
+            kassert_eq!(&four, b"keep");
+
+            // 5. Timeout checked after a receive (deterministic, no sleeps):
+            //    timeout {0, 0} with 2 queued datagrams receives the first,
+            //    sees timeout expired, writes {0, 0} back, and leaves the
+            //    second queued.
+            copy_to_user(send_buf, b"first").map_err(|_| "copy first")?;
+            kassert_eq!(call(general::__NR_sendto, [tx, send_buf, 5, 0, 0, 0]), 5);
+            copy_to_user(send_buf, b"second").map_err(|_| "copy second")?;
+            kassert_eq!(call(general::__NR_sendto, [tx, send_buf, 6, 0, 0, 0]), 6);
+            put_ts(ts_va, 0, 0)?;
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, recv_mmsg, 2, 0, ts_va, 0]), 1);
+            kassert_eq!(get_mmsg_len(recv_mmsg)?, 5);
+            let mut five = [0u8; 5];
+            copy_from_user(&mut five, recv_buf).map_err(|_| "read first")?;
+            kassert_eq!(&five, b"first");
+            let zero_rem = get_ts(ts_va)?;
+            kassert_eq!((zero_rem.tv_sec, zero_rem.tv_nsec), (0, 0));
+
+            // Second datagram is still queued.
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, recv_mmsg, 1, 0, 0, 0]), 1);
+            kassert_eq!(get_mmsg_len(recv_mmsg)?, 6);
+            let mut six = [0u8; 6];
+            copy_from_user(&mut six, recv_buf).map_err(|_| "read second")?;
+            kassert_eq!(&six, b"second");
+
+            kassert_eq!(call(general::__NR_close, [tx, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_close, [rx, 0, 0, 0, 0, 0]), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn recvmmsg_and_sendmmsg_vlen_clamp_and_errors() {
+        use crate::{kassert, kassert_eq};
+        use mmsg_ktest_support::*;
+
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let sv_va = base;
+            let buf_va = base + 64;
+            let iov_va = base + 128;
+
+            let (tx, rx) = unix_pair(net::SOCK_DGRAM, sv_va)?;
+
+            // 1. EFAULT on a bad mmsghdr pointer (nothing consumed/sent).
+            copy_to_user(buf_va, b"safe").map_err(|_| "copy safe")?;
+            kassert_eq!(call(general::__NR_sendto, [tx, buf_va, 4, 0, 0, 0]), 4);
+            kassert_eq!(call(general::__NR_sendmmsg, [tx, 0, 1, 0, 0, 0]), neg(errno::EFAULT));
+            kassert_eq!(call(general::__NR_sendmmsg, [tx, 0x1000, 1, 0, 0, 0]), neg(errno::EFAULT));
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, 0, 1, 0, 0, 0]), neg(errno::EFAULT));
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, 0x1000, 1, 0, 0, 0]), neg(errno::EFAULT));
+            // vlen == 0 still checks fd (-EBADF / -ENOTSOCK) and succeeds on a valid socket.
+            kassert_eq!(call(general::__NR_sendmmsg, [99, 0, 0, 0, 0, 0]), neg(errno::EBADF));
+            kassert_eq!(call(general::__NR_recvmmsg, [99, 0, 0, 0, 0, 0]), neg(errno::EBADF));
+            kassert_eq!(call(general::__NR_sendmmsg, [0, 0, 0, 0, 0, 0]), neg(errno::ENOTSOCK));
+            kassert_eq!(call(general::__NR_recvmmsg, [0, 0, 0, 0, 0, 0]), neg(errno::ENOTSOCK));
+            kassert_eq!(call(general::__NR_sendmmsg, [tx, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, 0, 0, 0, 0, 0]), 0);
+            // Queued datagram survived every failing recvmmsg above.
+            let mut got = [0u8; 4];
+            kassert_eq!(call(general::__NR_recvfrom, [rx, buf_va + 16, 4, 0, 0, 0]), 4);
+            copy_from_user(&mut got, buf_va + 16).map_err(|_| "read safe")?;
+            kassert_eq!(&got, b"safe");
+
+            // 2. Partial error after 1 sent/received returns count (1), and
+            //    timeout write-back fault returns -EFAULT.
+            let prot_rw = u64::from(general::PROT_READ | general::PROT_WRITE);
+            let prot_ro = u64::from(general::PROT_READ);
+            let map_anon = u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS);
+            let two_pages = call(general::__NR_mmap, [0, 8192, prot_rw, map_anon, (-1i64) as u64, 0]);
+            kassert!((two_pages as i64) > 0);
+            kassert_eq!(call(general::__NR_munmap, [two_pages + 4096, 4096, 0, 0, 0, 0]), 0);
+            let edge_mmsg = two_pages + 4096 - (MMSGHDR_LEN as u64);
+            put_iov(iov_va, buf_va, 4)?;
+            put_mmsg(edge_mmsg, &Msghdr { msg_iov: iov_va, msg_iovlen: 1, ..Default::default() }, 0)?;
+            kassert_eq!(call(general::__NR_sendmmsg, [tx, edge_mmsg, 2, 0, 0, 0]), 1);
+            kassert_eq!(get_mmsg_len(edge_mmsg)?, 4);
+            put_mmsg(edge_mmsg, &Msghdr { msg_iov: iov_va, msg_iovlen: 1, ..Default::default() }, 0)?;
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, edge_mmsg, 2, 0, 0, 0]), 1);
+            kassert_eq!(get_mmsg_len(edge_mmsg)?, 4);
+            kassert_eq!(call(general::__NR_munmap, [two_pages, 4096, 0, 0, 0, 0]), 0);
+
+            // Read-only timeout page: copy-in succeeds, write-back after 1 recv faults -> -EFAULT.
+            let ro_page = call(general::__NR_mmap, [0, 4096, prot_rw, map_anon, (-1i64) as u64, 0]);
+            kassert!((ro_page as i64) > 0);
+            put_ts(ro_page, 5, 0)?;
+            kassert_eq!(call(general::__NR_mprotect, [ro_page, 4096, prot_ro, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_sendto, [tx, buf_va, 4, 0, 0, 0]), 4);
+            let one_mmsg = base + 256;
+            put_mmsg(one_mmsg, &Msghdr { msg_iov: iov_va, msg_iovlen: 1, ..Default::default() }, 0)?;
+            kassert_eq!(call(general::__NR_recvmmsg, [rx, one_mmsg, 1, 0, ro_page, 0]), neg(errno::EFAULT));
+            kassert_eq!(call(general::__NR_munmap, [ro_page, 4096, 0, 0, 0, 0]), 0);
+
+            kassert_eq!(call(general::__NR_close, [tx, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_close, [rx, 0, 0, 0, 0, 0]), 0);
+
+            // 3. vlen > UIO_MAXIOV (1024) clamped on both sendmmsg and recvmmsg.
+            let (stx, srx) = unix_pair(net::SOCK_STREAM, sv_va)?;
+            const COUNT: usize = general::UIO_MAXIOV as usize + 1;
+            const SENTINEL: u32 = 0xdead_beef;
+            let mmsg_bytes = COUNT * MMSGHDR_LEN;
+            let iov_bytes = COUNT * 16;
+            let map_len = (mmsg_bytes + iov_bytes + COUNT).next_multiple_of(4096) as u64;
+            let arena = call(general::__NR_mmap, [0, map_len, prot_rw, map_anon, (-1i64) as u64, 0]);
+            kassert!((arena as i64) > 0);
+            let mmsgs_va = arena;
+            let iovs_va = arena + mmsg_bytes as u64;
+            let data_va = iovs_va + iov_bytes as u64;
+
+            for i in 0..COUNT {
+                let bva = data_va + i as u64;
+                let iva = iovs_va + (i * 16) as u64;
+                let mva = mmsgs_va + (i * MMSGHDR_LEN) as u64;
+                copy_to_user(bva, b"A").map_err(|_| "write clamp byte")?;
+                put_iov(iva, bva, 1)?;
+                put_mmsg(mva, &Msghdr { msg_iov: iva, msg_iovlen: 1, ..Default::default() }, SENTINEL)?;
+            }
+            kassert_eq!(
+                call(general::__NR_sendmmsg, [stx, mmsgs_va, COUNT as u64, 0, 0, 0]),
+                u64::from(general::UIO_MAXIOV)
+            );
+            kassert_eq!(get_mmsg_len(mmsgs_va)?, 1);
+            kassert_eq!(get_mmsg_len(mmsgs_va + ((general::UIO_MAXIOV as u64 - 1) * MMSGHDR_LEN as u64))?, 1);
+            kassert_eq!(get_mmsg_len(mmsgs_va + (general::UIO_MAXIOV as u64 * MMSGHDR_LEN as u64))?, SENTINEL);
+
+            // Queue 1 extra byte (1025 total) and verify recvmmsg clamps at 1024.
+            kassert_eq!(call(general::__NR_sendto, [stx, data_va, 1, 0, 0, 0]), 1);
+            for i in 0..COUNT {
+                let mva = mmsgs_va + (i * MMSGHDR_LEN) as u64;
+                let iva = iovs_va + (i * 16) as u64;
+                put_mmsg(mva, &Msghdr { msg_iov: iva, msg_iovlen: 1, ..Default::default() }, SENTINEL)?;
+            }
+            kassert_eq!(
+                call(general::__NR_recvmmsg, [srx, mmsgs_va, COUNT as u64, 0, 0, 0]),
+                u64::from(general::UIO_MAXIOV)
+            );
+            kassert_eq!(get_mmsg_len(mmsgs_va)?, 1);
+            kassert_eq!(get_mmsg_len(mmsgs_va + ((general::UIO_MAXIOV as u64 - 1) * MMSGHDR_LEN as u64))?, 1);
+            kassert_eq!(get_mmsg_len(mmsgs_va + (general::UIO_MAXIOV as u64 * MMSGHDR_LEN as u64))?, SENTINEL);
+            // The 1025th byte must still be waiting in the stream.
+            kassert_eq!(call(general::__NR_recvfrom, [srx, data_va, 1, u64::from(MSG_DONTWAIT), 0, 0]), 1);
+
+            kassert_eq!(call(general::__NR_munmap, [arena, map_len, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_close, [stx, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_close, [srx, 0, 0, 0, 0, 0]), 0);
+            Ok(())
+        })?
+    }
+);

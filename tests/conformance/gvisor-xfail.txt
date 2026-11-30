@@ -38,30 +38,6 @@
 epoll_test:EpollTest.ReadyMutexCircularity # misc deviation #547
 epoll_test:EpollTest.WatchOpenRandomDevice # misc deviation #547
 eventfd_test:EventfdTest.BigWriteFails skip # test skips when uname release is below 6.9 (Lumen reports 6.6) #547
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/10 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/11 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/6 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/7 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/8 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.BasicRecvmmsg/9 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/10 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/11 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/6 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/7 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/8 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/9 # recvmmsg #539
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
@@ -166,18 +142,6 @@ socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucce
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/7 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/8 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/0 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/1 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/10 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/11 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/2 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/3 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/4 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/5 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/6 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/7 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/8 # recvmmsg #539
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/9 # recvmmsg #539
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/0 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/1 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/10 # socket ioctl (TIOCOUTQ/netdevice) #541
@@ -202,30 +166,6 @@ socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/6 #
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/7 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/8 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_abstract_test:AbstractUnixSockets/UnixSocketPairTest.TIOCOUTQSucceeds/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/10 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/11 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/6 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/7 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/8 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.BasicRecvmmsg/9 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/10 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/11 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/6 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/7 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/8 # recvmmsg #539
-socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/9 # recvmmsg #539
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
@@ -262,30 +202,6 @@ socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceW
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/10 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/11 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/6 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/7 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/8 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.BasicRecvmmsg/9 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/10 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/11 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/6 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/7 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/8 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/9 # recvmmsg #539
 socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
 socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
 socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/10 # generic SOL_SOCKET option #540
@@ -390,18 +306,6 @@ socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsS
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/7 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/8 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/0 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/1 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/10 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/11 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/2 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/3 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/4 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/5 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/6 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/7 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/8 # recvmmsg #539
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/9 # recvmmsg #539
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/0 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/1 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/10 # socket ioctl (TIOCOUTQ/netdevice) #541
@@ -858,18 +762,6 @@ socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoS
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/7 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/8 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/9 # TCP-level option #542
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
-socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
@@ -900,18 +792,6 @@ socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForc
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #540
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/0 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/1 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/2 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/3 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/4 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.BasicRecvmmsg/5 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/0 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/1 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/2 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/3 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/4 # recvmmsg #539
-socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.RecvmmsgInvalidTimeout/5 # recvmmsg #539
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/0 # generic SOL_SOCKET option #540
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/1 # generic SOL_SOCKET option #540
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetAndGetBooleanSocketOptions/2 # generic SOL_SOCKET option #540
@@ -1188,18 +1068,6 @@ socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSuc
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/7 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/8 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.NetdeviceIoctlsSucceed/9 # socket ioctl (TIOCOUTQ/netdevice) #541
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/0 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/1 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/10 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/11 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/2 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/3 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/4 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/5 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/6 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/7 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/8 # recvmmsg #539
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.RecvmmsgTimeoutAfterRecv/9 # recvmmsg #539
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/0 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/1 # socket ioctl (TIOCOUTQ/netdevice) #541
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairTest.TIOCOUTQAfterPeerClose/10 # socket ioctl (TIOCOUTQ/netdevice) #541
