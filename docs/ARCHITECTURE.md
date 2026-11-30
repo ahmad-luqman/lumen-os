@@ -5975,10 +5975,10 @@ The rules every implementor keeps:
   Before returning `-ETOOMANYREFS`, `collect_sync` completes a collection
   and rechecks the count: sustained `AF_UNIX` `SCM_RIGHTS` traffic cannot
   prevent a completed walk, because exhausting `MAX_GC_RESTARTS` forces a
-  fresh exclusive walk (section 9's gate, #514). Concurrent requests may
-  still leave a deferred rerun after the separate outer budget is exhausted;
-  the error does not promise that concurrent traffic has stopped or that
-  no new garbage can exist. On receive, an `-EMFILE`
+  fresh exclusive walk (section 9's gate, #514). Rights released by the purge
+  can request further collections; after the separate `MAX_GC_RERUNS` budget
+  is exhausted, those are left as sticky `GC_PENDING`. The error does not
+  promise that concurrent traffic has stopped or that no new garbage can exist. On receive, an `-EMFILE`
   installs the descriptors that fit, sets `MSG_CTRUNC` and drops the rest, as
   Linux's `scm_detach_fds`.
 - **`SCM_CREDENTIALS`:** any values pass, as Linux's `scm_check_creds`
@@ -10272,10 +10272,11 @@ order: a lock may be taken while holding only locks above it.
        It releases both gate and UNIX_GC before dropping purged rights.
        Never acquire admission while holding any SpinLock or Lock 0.
        Blocking entry asserts irq::depth() == 0; entry and try-entry assert
-       zero per-thread admission depth (no nesting). Freeze and collection
-       entry also assert zero admission depth. gc_lock and freeze require a
-       GcHeld token borrowed from the held UNIX_GC guard. Gate waits are
-       uninterruptible, bounded by one exclusive walk once readers drain.
+       no per-thread admission (no nesting) and no frozen collector marker
+       (no collector self-admission). Freeze and collection entry, and
+       sock::block_on, also assert no admission. gc_lock and freeze require a
+       GcHeld token owning the UNIX_GC guard; freeze borrows that token. Gate
+       waits are uninterruptible, bounded by one exclusive walk once readers drain.
  0. Locks held across a whole call, user copies included (SleepMutex), one
     at a time: OpenFile::pos (a B8 addition beside offset; a read, write,
     readv, writev, lseek or getdents64 of a regular file, a directory or a

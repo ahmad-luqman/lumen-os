@@ -3324,8 +3324,8 @@ impl UnixSocket {
         }
     }
 
+    /// Probes Lock 0 directly, bypassing gate admission.
     #[cfg(feature = "ktest")]
-    // Requires an open GC gate: a closed gate also makes these probes fail.
     fn lock_free(&self) -> bool {
         match &self.transport {
             UnixTransport::Stream(st) => match Self::phase_of(st) {
