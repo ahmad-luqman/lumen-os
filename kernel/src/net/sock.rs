@@ -739,7 +739,7 @@ mod net_admin_ktest {
 /// Whether the calling process holds `CAP_NET_ADMIN` in the initial user
 /// namespace (Linux v6.12 `net/core/sock.c`: `sockopt_capable(CAP_NET_ADMIN)`
 /// at lines 1332/1354 for `SO_SNDBUFFORCE`/`SO_RCVBUFFORCE`, and
-/// `capable(CAP_NET_ADMIN)` at line 1294 for nonzero `SO_DEBUG`).
+/// `sockopt_capable(CAP_NET_ADMIN)` at line 1294 for nonzero `SO_DEBUG`).
 ///
 /// Every process in Lumen runs as root with `CAP_FULL_SET` in the initial user
 /// namespace until M11 (matching `sys_capget`/`sys_capset`, #537).
@@ -3158,38 +3158,60 @@ crate::ktest!(
 
             // AF_UNIX SO_SNDBUFFORCE reports the doubled value while capping the
             // effective queue limit at 2 * MAX_SOCK_BUF (425_984).
-            kassert_eq!(
-                syscall(
-                    general::__NR_socketpair,
-                    [u64::from(net::AF_UNIX), u64::from(net::SOCK_STREAM), 0, VAL_VA, 0, 0],
-                ),
-                0
-            );
-            let (s0, s1) = read_fd_pair(VAL_VA)?;
-            kassert_eq!(set_int(s0, SO_SNDBUFFORCE, 1_000_000)?, 0);
-            kassert_eq!(get_int(s0, SO_SNDBUF)?, (0, 2_000_000, 4));
-            copy_to_user(BUF_VA, &[0x5au8; 4096]).map_err(|_| "seed stream buf")?;
-            let mut total_sent = 0usize;
-            loop {
-                let n = syscall(general::__NR_sendto, [s0, BUF_VA, 4096, u64::from(MSG_DONTWAIT), 0, 0]);
-                if n == neg(errno::EAGAIN) {
-                    break;
+            for pre_connect in [false, true] {
+                let (s0, s1) = if pre_connect {
+                    let listener = open(net::AF_UNIX, net::SOCK_STREAM)?;
+                    let client = open(net::AF_UNIX, net::SOCK_STREAM)?;
+                    // Set the forced value before connect constructs the stream pair.
+                    kassert_eq!(set_int(client, SO_SNDBUFFORCE, 1_000_000)?, 0);
+                    kassert_eq!(get_int(client, SO_SNDBUF)?, (0, 2_000_000, 4));
+                    let addr_va = VAL_VA + 128;
+                    let mut addr = alloc::vec::Vec::from((net::AF_UNIX as u16).to_le_bytes());
+                    addr.extend_from_slice(b"\0sndbufforce-pre-connect");
+                    copy_to_user(addr_va, &addr).map_err(|_| "copy listener addr")?;
+                    kassert_eq!(syscall(general::__NR_bind, [listener, addr_va, addr.len() as u64, 0, 0, 0]), 0);
+                    kassert_eq!(syscall(general::__NR_listen, [listener, 1, 0, 0, 0, 0]), 0);
+                    kassert_eq!(syscall(general::__NR_connect, [client, addr_va, addr.len() as u64, 0, 0, 0]), 0);
+                    let server = syscall(general::__NR_accept4, [listener, 0, 0, 0, 0, 0]);
+                    kassert!(server < 1024);
+                    kassert_eq!(syscall(general::__NR_close, [listener, 0, 0, 0, 0, 0]), 0);
+                    (client, server)
+                } else {
+                    kassert_eq!(
+                        syscall(
+                            general::__NR_socketpair,
+                            [u64::from(net::AF_UNIX), u64::from(net::SOCK_STREAM), 0, VAL_VA, 0, 0],
+                        ),
+                        0
+                    );
+                    let pair = read_fd_pair(VAL_VA)?;
+                    kassert_eq!(set_int(pair.0, SO_SNDBUFFORCE, 1_000_000)?, 0);
+                    pair
+                };
+                kassert_eq!(get_int(s0, SO_SNDBUF)?, (0, 2_000_000, 4));
+                copy_to_user(BUF_VA, &[0x5au8; 4096]).map_err(|_| "seed stream buf")?;
+                let mut total_sent = 0usize;
+                loop {
+                    let n = syscall(general::__NR_sendto, [s0, BUF_VA, 4096, u64::from(MSG_DONTWAIT), 0, 0]);
+                    if n == neg(errno::EAGAIN) {
+                        break;
+                    }
+                    kassert!(n > 0 && n <= 4096);
+                    total_sent += n as usize;
+                    kassert!(total_sent <= MAX_SOCK_BUF * 2);
                 }
-                kassert!(n > 0 && n <= 4096);
-                total_sent += n as usize;
-                kassert!(total_sent <= MAX_SOCK_BUF * 2);
+                kassert!(total_sent > 0 && total_sent < MAX_SOCK_BUF * 2);
+                let mut outq_raw = [0u8; 4];
+                kassert_eq!(
+                    syscall(general::__NR_ioctl, [s0, u64::from(crate::linux::ioctl::TIOCOUTQ), LEN_VA, 0, 0, 0]),
+                    0
+                );
+                copy_from_user(&mut outq_raw, LEN_VA).map_err(|_| "read tiocoutq")?;
+                // TIOCOUTQ reports wmem (payload + SEGMENT_OVERHEAD) and stops exactly at 2 * MAX_SOCK_BUF.
+                kassert_eq!(i32::from_le_bytes(outq_raw) as usize, MAX_SOCK_BUF * 2);
+                kassert_eq!(syscall(general::__NR_close, [s0, 0, 0, 0, 0, 0]), 0);
+                kassert_eq!(syscall(general::__NR_close, [s1, 0, 0, 0, 0, 0]), 0);
             }
-            kassert!(total_sent > 0 && total_sent < MAX_SOCK_BUF * 2);
-            let mut outq_raw = [0u8; 4];
-            kassert_eq!(
-                syscall(general::__NR_ioctl, [s0, u64::from(crate::linux::ioctl::TIOCOUTQ), LEN_VA, 0, 0, 0]),
-                0
-            );
-            copy_from_user(&mut outq_raw, LEN_VA).map_err(|_| "read tiocoutq")?;
-            // TIOCOUTQ reports wmem (payload + SEGMENT_OVERHEAD) and stops exactly at 2 * MAX_SOCK_BUF.
-            kassert_eq!(i32::from_le_bytes(outq_raw) as usize, MAX_SOCK_BUF * 2);
-            kassert_eq!(syscall(general::__NR_close, [s0, 0, 0, 0, 0, 0]), 0);
-            kassert_eq!(syscall(general::__NR_close, [s1, 0, 0, 0, 0, 0]), 0);
 
             // AF_UNIX SOCK_DGRAM: forced SO_SNDBUF reports 2_000_000, but a datagram
             // past the 425_984 effective cap (104 * 4096 = 425_984 > 425_984 - 32) is -EMSGSIZE.
@@ -3205,7 +3227,7 @@ crate::ktest!(
             kassert_eq!(get_int(d0, SO_SNDBUF)?, (0, 2_000_000, 4));
             let msg_va = VAL_VA + 128;
             let iov_va = VAL_VA + 256;
-            let iov_count = 104usize;
+            let iov_count = MAX_SOCK_BUF * 2 / 4096;
             let mut iov_bytes = [0u8; 16];
             iov_bytes[0..8].copy_from_slice(&BUF_VA.to_le_bytes());
             iov_bytes[8..16].copy_from_slice(&4096u64.to_le_bytes());
@@ -3216,6 +3238,25 @@ crate::ktest!(
             kassert_eq!(syscall(general::__NR_sendmsg, [d0, msg_va, 0, 0, 0, 0]), neg(errno::EMSGSIZE));
             kassert_eq!(syscall(general::__NR_close, [d0, 0, 0, 0, 0, 0]), 0);
             kassert_eq!(syscall(general::__NR_close, [d1, 0, 0, 0, 0, 0]), 0);
+
+            // SOCK_SEQPACKET rejects a single record just above the effective cap.
+            kassert_eq!(
+                syscall(
+                    general::__NR_socketpair,
+                    [u64::from(net::AF_UNIX), u64::from(net::SOCK_SEQPACKET), 0, VAL_VA, 0, 0],
+                ),
+                0
+            );
+            let (q0, q1) = read_fd_pair(VAL_VA)?;
+            kassert_eq!(set_int(q0, SO_SNDBUFFORCE, 1_000_000)?, 0);
+            kassert_eq!(get_int(q0, SO_SNDBUF)?, (0, 2_000_000, 4));
+            let tail_len = (MAX_SOCK_BUF * 2 + 1 - iov_count * 4096) as u64;
+            iov_bytes[8..16].copy_from_slice(&tail_len.to_le_bytes());
+            copy_to_user(iov_va + (iov_count * 16) as u64, &iov_bytes).map_err(|_| "copy seqpacket tail iov")?;
+            put_msghdr(msg_va, &Msghdr { msg_iov: iov_va, msg_iovlen: (iov_count + 1) as u64, ..Default::default() })?;
+            kassert_eq!(syscall(general::__NR_sendmsg, [q0, msg_va, 0, 0, 0, 0]), neg(errno::EMSGSIZE));
+            kassert_eq!(syscall(general::__NR_close, [q0, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_close, [q1, 0, 0, 0, 0, 0]), 0);
             Ok(())
         })?;
         super::stack::resources_return_to((0, 0));
