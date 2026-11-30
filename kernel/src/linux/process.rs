@@ -1772,6 +1772,7 @@ fn warn_due(last: Option<u64>, now: u64) -> bool {
 ///    was recorded), pid 1 its reaper, leaving `PROCS` once the tree
 ///    releases it; an exit the heap refuses is retried, every millisecond.
 pub fn take_current() -> Ended {
+    sched::begin_user_exit();
     let current = current_thread();
     super::futex::release_user_sync(
         &current,

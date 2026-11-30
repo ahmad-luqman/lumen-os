@@ -100,6 +100,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `smp.rs`: starting the other CPUs, `run_on`. `sched.rs`: kernel threads
   (each named by a `lumen_trace::ThreadName`, 16 bytes inline, #276; per-CPU run queues, preemption on the timer, `sleep`, `WaitQueue`
   with or without a deadline, `wait_interruptible` and `wait_killable` returning `Wake` on pending signals (`Thread::sigpending`, `fatal_pending`, `kick`, #373),
+  #557: `begin_user_exit`/`join_exits` fence a run's already-exiting clones through
+  `finish_switch` (stack and scheduler cleanup), including fork children;
+  `linux_exit_fences_a_detached_siblings_stack` holds a detached sibling on
+  another CPU and checks its 16 frames retire before the fence returns.
   `spawn`/`join`, `scope`: threads borrowing from the caller, joined before it returns;
   SMP migration and work-stealing (`spawn_migratable`, `spawn_fork_child`, `affinity`/`set_affinity`, `online_mask`, `nice`/`set_nice`, `cpu_time`, `comm`/`set_current_comm`, #377, #380, #391);
   per-thread ring-3 state (`UserSpaceGuard`, `current_address_space`/`replace_user_space`/`detach_user_space`, `current_user_thread`, `snapshot_user_fpu`/`restore_signal_fpu`, `set_restart_block`/`take_restart_block`);
@@ -166,6 +170,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   on errors; `desktop tick` moves it a minute ahead), its `taskbar` owner thread
   (`lumen.taskbar_wake_delay_ms=` holds back a poke's handling, for the scenarios). `klog.rs`: logger (and the ring `dmesg` reads; ktest kernels: `hold_repeats`, a sweep's repeated lines kept off serial, summarized, #347). `rtc.rs`: the CMOS RTC (`date`, `now_quiet` for pollers; `arch/x86_64/cmos.rs` its ports). `symbols.rs`: symbol lookup.
   `mm/frame.rs`: physical frame allocator, its reservations, `OwnedFrame`,
+  #557: boot-reserved per-frame `Kind` tags and coherent `usage` snapshots
+  (page tables, user data, kernel stacks, heap, page cache, other); tags
+  follow ownership transfers and successful frees, never grant ownership.
   `Counts::min_free` (free-frame low-water mark; `LowWaterGuard` in ktests, #394);
   `REFS`, one count per frame of the bitmap's span (reserved by name as
   `frame refcounts`; lumen-mm's `RefTable`), and `UserFrame` (#375: a
@@ -463,7 +470,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `netdev_ioctl_abi_constants_match_spec` ktests,
   the latter four with their flags and struct layouts, incl. `ifreq`/`ifconf`
   layout constants, #371, #471, #541), `uname`'s payload, `pub use process::timer`, and the `linux` command (`linux /path`
-  from the VFS, `run_exec`: load, run, count frames, the path as `exe`, the thread named after the path's last component, #276);
+  from the VFS, `run_exec`: load, run, count frames after `join_exits`,
+  log nonzero frame deltas by kind under `linux::frames` (#557), the path as `exe`, the thread named after the path's last component, #276);
   `linux/init.rs` `linux::init`, called at boot after the VFS to start pid 1
   (`process::start_init`: a kernel-owned process with no threads, every
   exit's reaper, #372), the console ttys (`tty::init`, #389), and the timer

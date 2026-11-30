@@ -922,7 +922,7 @@ pub fn run_elf_process(
 ) -> Result<UserExit, &'static str> {
     let cpu = arch::cpu_index();
     let (handle, slot) = spawn_ring3_on(cpu, name, space, entry, rsp, None, io, false, Vec::new(), exe_path)?;
-    handle.join();
+    handle.join_exits();
     let res = slot.lock().take().expect("linux process finished without RunResult");
     Ok(res.exit)
 }

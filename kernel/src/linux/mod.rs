@@ -397,7 +397,7 @@ fn run_exec(
     let (warm, _) = exec.load(argv, &envp, execfn).map_err(RunError::Load)?;
     warm.teardown();
     drop(warm);
-    let frames_before = frame::free_frames();
+    let before = frame::usage();
     let (space, prog) = exec.load(argv, &envp, execfn).map_err(RunError::Load)?;
     let space = Arc::new(space);
     let exe_path = exec.exe_path();
@@ -407,8 +407,15 @@ fn run_exec(
         ThreadName::new(module_name)
     };
     let exit = run_elf_process(thread_name, space, prog.entry, prog.rsp, io, exe_path).map_err(RunError::Run)?;
-    let frames_after = frame::free_frames();
-    Ok((exit, frames_before as i64 - frames_after as i64))
+    let after = frame::usage();
+    let leaked = before.free as i64 - after.free as i64;
+    if leaked != 0 {
+        let delta: [i64; 6] = core::array::from_fn(|i| after.kinds[i] as i64 - before.kinds[i] as i64);
+        log::info!(target: "linux::frames",
+            "leaked_frames={leaked} delta other={} page_table={} user={} kernel_stack={} heap={} page_cache={} before={:?} after={:?}",
+            delta[0], delta[1], delta[2], delta[3], delta[4], delta[5], before.kinds, after.kinds);
+    }
+    Ok((exit, leaked))
 }
 
 /// Shell command: `linux` (list available Limine Linux binaries),

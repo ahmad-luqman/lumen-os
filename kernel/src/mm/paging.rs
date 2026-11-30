@@ -263,7 +263,7 @@ impl TableMemoryMut for Hhdm {
     }
 
     fn alloc_table(&mut self) -> Option<PhysFrame> {
-        frame::alloc_zeroed()
+        alloc_table_frame()
     }
 }
 
@@ -274,6 +274,13 @@ static HEAP_PT_FRAMES: AtomicUsize = AtomicUsize::new(0);
 /// Number of page-table frames allocated for the kernel heap window.
 pub fn heap_pt_frames() -> usize {
     HEAP_PT_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Every page-table allocation, including roots, carries its diagnostic kind.
+fn alloc_table_frame() -> Option<PhysFrame> {
+    let frame = frame::alloc_zeroed()?;
+    frame::classify(frame, frame::Kind::PageTable);
+    Some(frame)
 }
 
 struct CountingHhdm(&'static AtomicUsize);
@@ -290,7 +297,7 @@ impl TableMemoryMut for CountingHhdm {
     }
 
     fn alloc_table(&mut self) -> Option<PhysFrame> {
-        let frame = frame::alloc_zeroed()?;
+        let frame = alloc_table_frame()?;
         self.0.fetch_add(1, Ordering::Relaxed);
         Some(frame)
     }
@@ -325,7 +332,7 @@ fn kernel_segments() -> [(&'static str, u64, u64, Attrs); 3] {
 /// Build the kernel's hierarchy (not yet loaded): the HHDM and the image.
 fn build() -> PhysFrame {
     let hhdm = super::hhdm_offset();
-    let root = frame::alloc_zeroed().expect("no frame for the root page table");
+    let root = alloc_table_frame().expect("no frame for the root page table");
     for (start, end, attrs) in hhdm_spans() {
         // The heap and stack windows are `map`'s alone (`CLAIMS`, and
         // `unmap`'s safety rests on it): the HHDM must end below them.
@@ -506,7 +513,7 @@ pub fn kernel_root() -> PhysFrame {
 /// kernel upper half (`L4[256..512]`) copied from [`kernel_root`] and the
 /// lower half (`L4[0..256]`) zeroed.
 pub fn new_user_root() -> Option<PhysFrame> {
-    let root = frame::alloc_zeroed()?;
+    let root = alloc_table_frame()?;
     with_space(|s| {
         for slot in (ENTRIES / 2)..ENTRIES {
             let raw = Hhdm.read(s.root, slot).expect("kernel L4 table is readable");

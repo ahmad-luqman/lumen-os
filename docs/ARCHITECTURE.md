@@ -6531,6 +6531,17 @@ that arm); `exit_group` (231) and a fatal signal end the group:
    `ExitStatus::Killed { core: false }`: Lumen writes no core dump, and
    Linux sets the core bit only when one was written.
 
+The shell's frame-accounting boundary additionally fences scheduler cleanup
+(#557). User scheduler threads share an exit counter with their clones,
+including fork children. `take_current` increments it before robust-list and
+clear-child-tid wakes or process unlink can publish completion; `finish_switch`
+decrements it only after freeing the stack, join waiters and scheduler reference.
+`run_elf_process` uses `JoinHandle::join_exits`: join the original runner, then
+wait for this counter to reach zero. This covers siblings that have left the
+Linux process table but still execute on their 64 KiB kernel stacks. It does
+not join still-live orphan children or subtract retained caches from frame
+counts. `linux::run_exec` logs nonzero differences by physical frame kind.
+
 Tested by `scenario:test_linux_proc::test_fork_wait_and_exit_status`
 (section 15).
 

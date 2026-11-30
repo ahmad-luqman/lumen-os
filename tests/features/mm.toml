@@ -213,3 +213,13 @@ tests = [
     "ktest:lumen_kernel::mm::user_vm::file_vm_writable_maps_balance_through_mprotect_unmap_and_teardown",
     "ktest:lumen_kernel::linux::syscall::meta::tests::meta_truncate_and_open_trunc_unmap_a_second_address_space",
 ]
+
+[[feature]]
+name = "Linux exit frame accounting fences detached clone stacks and diagnoses frame kinds (#557)"
+milestone = "M8"
+tests = [
+    "ktest:lumen_kernel::sched::linux_exit_fences_a_detached_siblings_stack",
+    "ktest:lumen_kernel::mm::frame::frame_kinds_follow_ownership",
+    "scenario:test_linux_proc::test_futex_and_pthread_mutex_stress",
+    "scenario:test_linux_vm::test_cross_cpu_munmap_and_mprotect_shootdown",
+]

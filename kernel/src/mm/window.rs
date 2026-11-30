@@ -103,6 +103,14 @@ unsafe fn release(window: &mut Window, pages: Range<u64>, cause: Option<WindowEr
 fn map_one(window: &mut Window, virt: u64) -> Result<(), WindowError> {
     let v = VirtAddr::new(virt).expect("window addresses are canonical");
     let frame = frame::alloc_owned().ok_or(WindowError::OutOfFrames)?;
+    let kind = if (paging::HEAP_BASE..paging::HEAP_LIMIT).contains(&virt) {
+        frame::Kind::Heap
+    } else if (paging::STACKS_BASE..paging::STACKS_LIMIT).contains(&virt) {
+        frame::Kind::KernelStack
+    } else {
+        frame::Kind::Other
+    };
+    frame::classify(frame.frame(), kind);
     paging::map(window, v, frame, Attrs::DATA).map_err(|(e, frame)| {
         let raw = frame.frame();
         frame.free().unwrap_or_else(|fe| panic!("mm: freeing {raw} after mapping it at {v} failed (`{e}`): {fe:?}"));
