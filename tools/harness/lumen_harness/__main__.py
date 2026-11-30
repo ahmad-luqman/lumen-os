@@ -204,7 +204,8 @@ def main() -> int:
     mj.set_defaults(func=cmd_merge_junit)
 
     ce = sub.add_parser(
-        "census", help="CI's red first attempts and the tests behind them (needs gh)"
+        "census",
+        help="CI's red first attempts, failing tests, and RNG probe retries (needs gh)",
     )
     ce.add_argument("--days", type=int, default=7)
     ce.add_argument("--repo", help="owner/name (default: the current repository, through gh)")

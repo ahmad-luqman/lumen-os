@@ -15,6 +15,7 @@ from lumen_harness import gvisor, gvisor_guest, libctest
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
 from lumen_harness.klog import LOUD, is_host_timed, level_of, without_stamp
 from lumen_harness.qemu import EXIT_SUCCESS, Devices, default_accel
+from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import BUSYBOX_EXIT, copy_dev_rootfs, copy_rootfs, debugfs, e2fsck_check
 from lumen_harness.shell import PROMPT, run
 
@@ -60,7 +61,9 @@ def test_musl_libc_test_core(boot, tmp_path, artifacts):
     )
     debugfs(disk, f'write "{script}" /libc-test.sh', write=True)
     e2fsck_check(disk)
-    m = boot("qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True)
+    )
     m.expect(PROMPT, 60)
     transcript = artifacts / "libc-test.log"
 
@@ -181,7 +184,9 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts, request, pytestconfig):
     e2fsck_check(disk)
 
     accel = default_accel()
-    m = boot("qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", memory="512M", devices=Devices(blk_image=disk, rng=True)
+    )
     m.expect(PROMPT, 60)
 
     logs_dir = artifacts / "logs"

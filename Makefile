@@ -254,7 +254,7 @@ status-check: ## Feature gate: fail unless every feature in tests/features/ pass
 	$(HARNESS) status --check --tier pr
 
 DAYS ?= 7
-census: ## CI's red first attempts over the last DAYS days, and the tests behind them (needs gh)
+census: ## CI's red first attempts, failing tests, and RNG probe retries over the last DAYS days (needs gh)
 	$(HARNESS) census --days $(DAYS)
 
 golden: iso ## Re-record golden screenshots (review the diff before committing!)

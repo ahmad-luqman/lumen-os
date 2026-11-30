@@ -498,7 +498,9 @@ def _record_retry(
 ) -> None:
     nodeid = node.nodeid if node is not None else "unknown"
     if node is not None and hasattr(node, "user_properties"):
-        node.user_properties.append(("rng_probe_retries", f"{attempt}: {reason}"))
+        node.user_properties.append(
+            ("rng_probe_retries", f"boot {boot_index} attempt {attempt}: {reason}")
+        )
     src_dir = getattr(machine, "artifacts", None)
     if src_dir is not None:
         src_path = Path(src_dir)
@@ -508,7 +510,7 @@ def _record_retry(
             src = src_path / name
             if src.is_file():
                 shutil.copy2(src, dest_dir / name)
-    msg = f"RNG-PROBE-RETRY {nodeid} attempt {attempt}: {reason}"
+    msg = f"RNG-PROBE-RETRY {nodeid} boot {boot_index} attempt {attempt}: {reason}"
     print(msg, file=sys.stderr, flush=True)
     warnings.warn(msg, stacklevel=4)
 
