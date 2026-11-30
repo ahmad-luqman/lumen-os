@@ -399,7 +399,7 @@ tests = [
 ]
 
 [[feature]]
-name = "AF_UNIX send-time SCM_CREDENTIALS / SO_PASSCRED attachment, late enable overflow credentials, stream credential boundaries, and pre-accept attachment (#538)"
+name = "AF_UNIX send-time SCM_CREDENTIALS / SO_PASSCRED attachment, late enable overflow credentials, stream credential boundaries and latching across blocking WAITALL, EOF credentials, and pre-accept attachment with accept-time flag inheritance (#538)"
 milestone = "M9"
 tests = [
     "cargo:lumen-unix",

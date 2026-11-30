@@ -26,13 +26,20 @@ pub struct Ucred {
 impl Ucred {
     /// Credentials reported for data queued without credential attachment.
     /// Linux maps absent pid and invalid kernel uid/gid to these ABI values.
+    /// This cannot equal real credentials: kernel socket.rs check_cred_pid
+    /// enforces explicit pid > 0, and current_ucred supplies the real pid.
+    /// sock::invalid_abi_cred() {0,-1,-1} is the separate SO_PEERCRED no-peer value.
     pub const ABSENT: Self = Self::new(0, 65534, 65534);
 
     /// Select credentials at send time. Explicit credentials survive regardless
     /// of socket flags; implicit credentials require either endpoint to request
     /// them. An unaccepted peer also requests them (`!other->sk_socket`).
     pub fn for_send(current: Self, explicit: Option<Self>, sender_passcred: bool, receiver_passcred: bool) -> Self {
-        explicit.unwrap_or(if sender_passcred || receiver_passcred { current } else { Self::ABSENT })
+        match explicit {
+            Some(c) => c,
+            None if sender_passcred || receiver_passcred => current,
+            None => Self::ABSENT,
+        }
     }
 
     /// Construct a credential triple.
@@ -41,8 +48,8 @@ impl Ucred {
     }
 }
 
-/// Control data carried alongside a stream write or datagram: passed file
-/// references (`SCM_RIGHTS`) and optional explicit `SCM_CREDENTIALS`.
+/// Passed file references (`SCM_RIGHTS`) carried alongside a stream write or datagram.
+/// Credentials are selected separately with [`Ucred::for_send`].
 ///
 /// Undelivered `Ancillary` values should be explicitly drained via
 /// [`Ancillary::drain_fds`] (or returned from [`StreamPair::close`](crate::StreamPair::close) /
@@ -52,33 +59,19 @@ impl Ucred {
 pub struct Ancillary<F> {
     /// Passed file references (`SCM_RIGHTS`).
     pub fds: Vec<F>,
-    /// Optional explicit `SCM_CREDENTIALS` override, if supplied on `sendmsg`.
-    pub cred: Option<Ucred>,
 }
 
 impl<F> Default for Ancillary<F> {
     fn default() -> Self {
-        Self { fds: Vec::new(), cred: None }
+        Self { fds: Vec::new() }
     }
 }
 
 impl<F> Ancillary<F> {
-    /// Construct ancillary data from a vector of file references and optional
-    /// credentials. Never allocates.
-    pub const fn new(fds: Vec<F>, cred: Option<Ucred>) -> Self {
-        Self { fds, cred }
-    }
-
     /// Construct ancillary data carrying only file references (`SCM_RIGHTS`).
     /// Never allocates.
     pub const fn from_fds(fds: Vec<F>) -> Self {
-        Self { fds, cred: None }
-    }
-
-    /// Construct ancillary data carrying only credentials (`SCM_CREDENTIALS`).
-    /// Never allocates.
-    pub const fn from_cred(cred: Ucred) -> Self {
-        Self { fds: Vec::new(), cred: Some(cred) }
+        Self { fds }
     }
 
     /// Fallibly allocate an empty `Ancillary` with exact capacity for `fd_cap`
@@ -88,15 +81,15 @@ impl<F> Ancillary<F> {
     /// # Errors
     ///
     /// Returns [`NoMemory`] if `try_reserve_exact(fd_cap)` fails.
-    pub fn try_with_fd_capacity(fd_cap: usize, cred: Option<Ucred>) -> Result<Self, NoMemory> {
+    pub fn try_with_fd_capacity(fd_cap: usize) -> Result<Self, NoMemory> {
         let mut fds = Vec::new();
         fds.try_reserve_exact(fd_cap).map_err(|_| NoMemory)?;
-        Ok(Self { fds, cred })
+        Ok(Self { fds })
     }
 
-    /// Whether neither file references nor credentials are present.
+    /// Whether no file references are present.
     pub fn is_empty(&self) -> bool {
-        self.fds.is_empty() && self.cred.is_none()
+        self.fds.is_empty()
     }
 
     /// Whether at least one `SCM_RIGHTS` file reference is present.
@@ -120,7 +113,7 @@ impl<F> Ancillary<F> {
     /// and flagged with `MSG_CTRUNC` (matching Linux `net/core/scm.c`
     /// `scm_detach_fds`).
     ///
-    /// Leaves `self.cred` intact and empties `self.fds`. Performs **zero**
+    /// Empties `self.fds`. Performs **zero**
     /// heap allocations.
     pub fn take_fds(&mut self, max: usize) -> TakenFds<F> {
         let fds = mem::take(&mut self.fds);
@@ -223,7 +216,7 @@ impl<F> TakenFds<F> {
 ///   [`RecvAncillary::Owned`] without allocating.
 /// - A non-consuming receive (`peek == true`) borrows the still-queued
 ///   [`Ancillary`] via [`RecvAncillary::Peeked`] without cloning or allocating;
-///   the kernel inspects `cred` and clones up to `max` file references into the
+///   the kernel clones up to `max` file references into the
 ///   receiver's fd table.
 #[derive(Debug, PartialEq, Eq)]
 pub enum RecvAncillary<'a, F> {
@@ -245,11 +238,6 @@ impl<'a, F> RecvAncillary<'a, F> {
     /// Borrowed slice of carried `SCM_RIGHTS` file references.
     pub fn fds(&self) -> &[F] {
         &self.as_ancillary().fds
-    }
-
-    /// Carried explicit `SCM_CREDENTIALS`, if any.
-    pub fn cred(&self) -> Option<Ucred> {
-        self.as_ancillary().cred
     }
 
     /// `true` if returned from a non-consuming peek.
@@ -277,14 +265,13 @@ mod credential_tests {
 
     #[test]
     fn credential_attachment_flags_and_explicit_override() {
+        let explicit = Ucred::new(7, 8, 9);
         for tx in [false, true] {
             for rx in [false, true] {
                 assert_eq!(Ucred::for_send(WRITER, None, tx, rx), if tx || rx { WRITER } else { Ucred::ABSENT });
-                let explicit = Ucred::new(7, 8, 9);
                 assert_eq!(Ucred::for_send(WRITER, Some(explicit), tx, rx), explicit);
             }
         }
-        assert_eq!(Ucred::ABSENT, Ucred::new(0, 65534, 65534));
     }
 
     fn queued_before_passcred(rights: bool) {
@@ -306,11 +293,8 @@ mod credential_tests {
     }
 
     #[test]
-    fn WriteBeforeSoPassCredRecvEnd() {
-        queued_before_passcred(false);
-    }
-    #[test]
-    fn SendNullCredsBeforeSoPassCredRecvEnd() {
+    fn QueuedBeforeSoPassCredRetainsAbsentCredentials() {
+        // write vs null-control sendmsg is covered by ktest modes 0 and 1.
         queued_before_passcred(false);
     }
     #[test]
@@ -322,7 +306,7 @@ mod credential_tests {
         let mut pair = StreamPair::<u32>::try_new(4096).unwrap();
         assert_eq!(pair.send(End::A, b"ab", first, None), StreamSendOutcome::Sent(2));
         assert_eq!(pair.send(End::A, b"cd", second, None), StreamSendOutcome::Sent(2));
-        let n = if check && first != second { 2 } else { 4 }.min(max);
+        let n = (if check && first != second { 2 } else { 4 }).min(max);
         let mut buf = [0; 8];
         for peek in [true, false] {
             let StreamRecvOutcome::Data { bytes, sender, .. } = pair.recv(End::B, &mut buf[..max], peek, check) else {

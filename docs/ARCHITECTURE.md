@@ -5988,8 +5988,7 @@ The rules every implementor keeps:
 - **`SCM_CREDENTIALS`:** any values pass, as Linux's `scm_check_creds`
   lets a caller with `CAP_SYS_ADMIN`, `CAP_SETUID` and `CAP_SETGID` (root);
   a pid naming no process is `-ESRCH`. Capability drops remain unsupported
-  until M11 (#537); #538 preserves this privileged validation and retags
-  gVisor's capability-drop cases accordingly.
+  until M11 (#540).
 
 **Changed rows.**
 - `read`, `write`, `readv` and `writev` (0, 1, 19, 20) on a socket are a
@@ -11100,12 +11099,17 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     A receiver with `SO_PASSCRED` gets the recorded credentials; stream reads
     (including peek and waitall) stop at any pid, uid or gid change, merging
     equal credentials. Without `SO_PASSCRED`, credential boundaries do not
-    stop a read. `UnixConn` publishes endpoint flags atomically under each
-    socket's state lock and tracks accept separately; no peer queue admission
-    or nested state lock is required. Accept inherits the listener's flag.
+    stop a read. Once enabled during a read, credential checking remains
+    latched; the first segment seen with the flag establishes the baseline.
+    Emission uses the current receive flag, including `{0,0,0}` for an empty
+    EOF read's zero-initialized scm cookie. `UnixConn::passcred` mirrors each
+    connected endpoint's option atomically. B stays true until accept stores
+    the listener's inherited flag, before constructing the new socket's state
+    lock; subsequent updates use that lock. No peer queue admission or nested
+    state lock is required.
     Capability drops and PID namespace translation remain M11: the gVisor
     `CredPassDifferentPIDUnprivileged` case cannot drop `CAP_SYS_ADMIN` through
-    the fixed-root `capset` implementation (#537).
+    the fixed-root `capset` implementation (#540).
 - **`SCM_RIGHTS` (C2):**
   - **Send:** the handler resolves each descriptor to an `InFlightFile`
     before any queue lock (section 8). Its reference counts in

@@ -9,7 +9,7 @@
 //!   the path while keeping the socket alive; stale nodes return `-ECONNREFUSED`);
 //! - the abstract namespace in `UNIX_ABSTRACT` and 5-hex-digit autobind;
 //! - `SO_PEERCRED` (from `connect`/`listen`/`socketpair`), `SO_SNDBUF`, and
-//!   per-send writer credentials;
+//!   attached credentials or `Ucred::ABSENT`;
 //! - queue/listener `GcQueue` (UNIX_GC_GATE shared admission + Lock 0), level-10c leaf locks
 //!   (`UnixSocket::state`, `UNIX_BOUND`, `UNIX_ABSTRACT`, `SendBudget`), and
 //!   readiness notification after every lock is released.
@@ -568,10 +568,10 @@ struct UnixConn<P> {
     pair: GcQueue<P>,
     polls: [KernelPollHead; 2],
     peer_creds: [UnixUcred; 2],
-    /// Published under each endpoint's state lock; send needs no peer lock.
+    /// The atomic mirrors common.passcred while connected; send needs no peer lock.
+    /// B is true until accept: an unaccepted peer always attaches creds.
+    /// Accept stores the inherited flag before constructing the new socket's lock.
     passcred: [AtomicBool; 2],
-    /// Before accept, Linux's peer has no `sk_socket` and always attaches creds.
-    accepted: AtomicBool,
     /// Live bound address of each endpoint (level-10c leaf, updated on late `bind`
     /// so `getpeername` matches Linux v6.12 `net/unix/af_unix.c:1787-1820`).
     names: [SpinLock<UnixName>; 2],
@@ -586,12 +586,11 @@ const fn end_index(end: End) -> usize {
 
 impl<P> UnixConn<P> {
     fn send_cred(&self, end: End, current: UnixUcred, explicit: Option<AbiUcred>) -> UnixUcred {
-        let pending_peer = end == End::A && !self.accepted.load(Ordering::Acquire);
         UnixUcred::for_send(
             current,
             explicit.map(to_unix_cred),
             self.passcred[end_index(end)].load(Ordering::Relaxed),
-            pending_peer || self.passcred[end_index(end.peer())].load(Ordering::Relaxed),
+            self.passcred[end_index(end.peer())].load(Ordering::Relaxed),
         )
     }
 
@@ -1351,8 +1350,8 @@ enum StreamStep<R = ()> {
         sender: UnixUcred,
         rights: R,
     },
-    /// Stopped before consuming because the next segment's writer changed
-    /// under `SO_PASSCRED`.
+    /// Stopped before consuming because the next segment's attached credentials or
+    /// `Ucred::ABSENT` changed under `SO_PASSCRED`.
     CredChanged,
     Eof,
 }
@@ -1876,7 +1875,6 @@ impl UnixSocket {
         let mut common = UnixCommon::new(bind, sndbuf);
         common.passcred = passcred;
         conn.passcred[end_index(End::B)].store(passcred, Ordering::Relaxed);
-        conn.accepted.store(true, Ordering::Release);
         let transport = P::transport(SpinLock::new(ConnState {
             common,
             pending_shutdown: PendingShutdown::default(),
@@ -2189,8 +2187,7 @@ impl UnixSocket {
                             pair: GcQueue::new(charged),
                             polls: [self.poll.clone(), KernelPollHead::new()],
                             peer_creds: [listener.cred, current_ucred()],
-                            passcred: [AtomicBool::new(false), AtomicBool::new(false)],
-                            accepted: AtomicBool::new(false),
+                            passcred: [AtomicBool::new(false), AtomicBool::new(true)],
                             names: [SpinLock::new(UnixName::Unnamed), SpinLock::new(listener.local_name)],
                         })
                     }
@@ -2497,7 +2494,6 @@ impl UnixSocket {
             polls: polls.clone(),
             peer_creds: [cred, cred],
             passcred: [AtomicBool::new(false), AtomicBool::new(false)],
-            accepted: AtomicBool::new(true),
             names: [SpinLock::new(UnixName::Unnamed), SpinLock::new(UnixName::Unnamed)],
         });
         let a = Self::build(
@@ -2538,11 +2534,11 @@ impl UnixSocket {
         };
 
         let current = current_ucred();
-        let cred = conn.send_cred(end, current, io.creds);
         let rights = core::mem::take(&mut io.rights);
         let mut anc = if rights.is_empty() { None } else { Some(Ancillary::from_fds(rights)) };
         let res = (|| {
             if io.iov.is_empty() {
+                let cred = conn.send_cred(end, current, io.creds);
                 let outcome = conn.pair.lock().pair.send(end, &[], cred, anc.take());
                 return match outcome {
                     StreamSendOutcome::Sent(_) => Ok(0),
@@ -2581,6 +2577,7 @@ impl UnixSocket {
                 let mut off = 0usize;
                 while off < n_copied {
                     let slice = &kbuf[off..n_copied];
+                    // Linux maybe_add_creds runs per skb, including after a wait.
                     let cred = conn.send_cred(end, current, io.creds);
                     reserve_for_fds(anc.as_ref().map_or(&[][..], |a| a.fds.as_slice()));
                     let reg_send = {
@@ -2652,9 +2649,10 @@ impl UnixSocket {
                                 return partial(total, errno::EAGAIN);
                             }
                             let has_fds = anc.as_ref().is_some_and(Ancillary::has_fds);
-                            if let Err(e) =
-                                block_on(&waiter, deadline, || conn.pair.lock().can_send_now(end, cred, has_fds))
-                            {
+                            if let Err(e) = block_on(&waiter, deadline, || {
+                                let cred = conn.send_cred(end, current, io.creds);
+                                conn.pair.lock().can_send_now(end, cred, has_fds)
+                            }) {
                                 return partial(total, e);
                             }
                         }
@@ -2700,6 +2698,14 @@ impl UnixSocket {
         let deadline = timeout_to_deadline(rcvtimeo);
         let waiter = HeadPollable(self.poll.clone());
 
+        // Linux v6.12 af_unix.c:2787 zeroes scm; include/net/scm.h:160-178
+        // emits it whenever PASSCRED is set, even if no skb was read.
+        let eof = || {
+            let mut done = RecvDone::bytes(0);
+            done.creds = state.lock().common.passcred.then_some(AbiUcred { pid: 0, uid: 0, gid: 0 });
+            done
+        };
+
         // Zero-length `recv`/`recvfrom`/`recvmsg`: target 1 (reset, EOF, EAGAIN, or 0 bytes).
         if io.iov.is_empty() {
             loop {
@@ -2714,10 +2720,14 @@ impl UnixSocket {
                 )? {
                     StreamZero::Data { sender, rights } => {
                         let from = recv_from_name(conn.peer_name_for(end));
-                        let creds = passcred.then(|| to_abi_cred(sender));
+                        let creds = state
+                            .lock()
+                            .common
+                            .passcred
+                            .then(|| to_abi_cred(if passcred { sender } else { UnixUcred::new(0, 0, 0) }));
                         return Ok(RecvDone { datagram: None, bytes: 0, msg_flags: 0, from, rights, creds });
                     }
-                    StreamZero::Eof => return Ok(RecvDone::bytes(0)),
+                    StreamZero::Eof => return Ok(eof()),
                     StreamZero::WouldBlock => {}
                 }
                 if io.nonblock {
@@ -2749,10 +2759,14 @@ impl UnixSocket {
                 ) {
                     Ok(StreamStep::Copied { copied, sender, rights, .. }) => {
                         let from = recv_from_name(conn.peer_name_for(end));
-                        let creds = (copied > 0 && passcred).then(|| to_abi_cred(sender));
+                        let creds = state
+                            .lock()
+                            .common
+                            .passcred
+                            .then(|| to_abi_cred(if passcred { sender } else { UnixUcred::new(0, 0, 0) }));
                         return Ok(RecvDone { datagram: None, bytes: copied, msg_flags: 0, from, rights, creds });
                     }
-                    Ok(StreamStep::Eof) => return Ok(RecvDone::bytes(0)),
+                    Ok(StreamStep::Eof) => return Ok(eof()),
                     Ok(StreamStep::CredChanged) => unreachable!("no expected_sender on peek"),
                     Err(errno::EAGAIN) => {
                         if io.nonblock {
@@ -2773,6 +2787,7 @@ impl UnixSocket {
         let mut total = 0usize;
         let mut from: Option<SockAddr> = None;
         let mut first_sender: Option<UnixUcred> = None;
+        let mut check_creds = false;
         let mut rights: Vec<InFlightFile> = Vec::new();
 
         let finish = |total: usize, err: Option<u32>, from, rights, first_sender: Option<UnixUcred>| {
@@ -2780,19 +2795,22 @@ impl UnixSocket {
                 Some(e) => partial(total, e)?,
                 None => total,
             };
-            let creds = if bytes > 0 && state.lock().common.passcred { first_sender.map(to_abi_cred) } else { None };
+            // Linux emits the zero-initialized scm cookie even on EOF.
+            let creds =
+                state.lock().common.passcred.then(|| to_abi_cred(first_sender.unwrap_or(UnixUcred::new(0, 0, 0))));
             Ok(RecvDone { datagram: None, bytes, msg_flags: 0, from, rights, creds })
         };
 
         while total < target_len {
             let passcred = state.lock().common.passcred;
+            check_creds |= passcred;
             let step = recv_stream_once(
                 &conn.pair,
                 end,
                 target_len - total,
                 false,
                 total > 0 && !waitall,
-                passcred,
+                check_creds,
                 first_sender,
                 |off, s1, s2| copy_ring_slices(&io.iov, total + off, s1, s2),
                 take_inflight_rights,
@@ -2801,10 +2819,14 @@ impl UnixSocket {
 
             match step {
                 Ok(StreamStep::Copied { copied, faulted, wake_peer, sender, rights: step_rights }) => {
-                    if first_sender.is_none() {
+                    if total == 0 {
                         // Linux v6.12 net/unix/af_unix.c:2880-2890 (`unix_stream_read_generic`):
                         // copy the sender's address once, on the first skb read.
                         from = recv_from_name(conn.peer_name_for(end));
+                    }
+                    if check_creds && first_sender.is_none() {
+                        // The first skb seen with PASSCRED establishes the latch,
+                        // even if earlier bytes were copied without credentials.
                         first_sender = Some(sender);
                     }
                     if wake_peer {
@@ -2879,10 +2901,10 @@ impl UnixSocket {
             }
         }
         let current = current_ucred();
-        let cred = conn.send_cred(end, current, io.creds);
         let rights = core::mem::take(&mut io.rights);
         let anc = if rights.is_empty() { None } else { Some(Ancillary::from_fds(rights)) };
-        let mut dgram = Some(Datagram::new(payload, None, payload_charge, cred, anc));
+        // Credentials are set at queue time below.
+        let mut dgram = Some(Datagram::new(payload, None, payload_charge, UnixUcred::ABSENT, anc));
 
         let res = (|| {
             let deadline = timeout_to_deadline(sndtimeo);
@@ -3097,7 +3119,6 @@ impl UnixSocket {
             }
         }
         let current = current_ucred();
-        let cred = UnixUcred::ABSENT;
         let rights = core::mem::take(&mut io.rights);
         let anc = if rights.is_empty() { None } else { Some(Ancillary::from_fds(rights)) };
         let sender_handle = DgramSender {
@@ -3106,7 +3127,8 @@ impl UnixSocket {
             poll: self.poll.clone(),
             _payload_charge: payload_charge,
         };
-        let mut dgram = Some(Datagram::new(payload, None, sender_handle, cred, anc));
+        // Credentials are set at queue time below.
+        let mut dgram = Some(Datagram::new(payload, None, sender_handle, UnixUcred::ABSENT, anc));
 
         // Stage 3 (`restart:`, af_unix.c:2046): resolve destination fresh on
         // every attempt, never carrying a stale target across any wait.
@@ -3161,7 +3183,7 @@ impl UnixSocket {
                 );
 
                 // Lock order: target's Lock 0 queue -> one level-10c leaf at a time
-                // (`target.state`, `UNIX_INFLIGHT`, `ep.budget`, `UNIX_INFLIGHT` on
+                // (`target.state`, `self.state`, `UNIX_INFLIGHT`, `ep.budget`, `UNIX_INFLIGHT` on
                 // rollback — never two level-10c leaves simultaneously).
                 // Linux v6.12 `unix_may_send` (`net/unix/af_unix.c:2070-2072`):
                 // refuse with `-EPERM` when the receiver is connected to someone
@@ -4543,7 +4565,6 @@ mod ktests {
                 polls: [a.poll.clone(), KernelPollHead::new()],
                 peer_creds: [current_ucred(); 2],
                 passcred: [AtomicBool::new(false), AtomicBool::new(false)],
-                accepted: AtomicBool::new(true),
                 names: [SpinLock::new(UnixName::Unnamed), SpinLock::new(UnixName::Unnamed)],
             });
             let UnixTransport::Stream(st) = &a.transport else {
@@ -6292,6 +6313,10 @@ mod ktests {
         Ok((n, cred, fds))
     }
 
+    fn expected_cred(enabled: bool) -> AbiUcred {
+        to_abi_cred(if enabled { current_ucred() } else { UnixUcred::ABSENT })
+    }
+
     pub(super) fn unix_passcred_send_time_credentials() -> crate::ktest::TestResult {
         process::in_test_process(|pid| {
             let base = process::KTEST_USER_VA;
@@ -6314,11 +6339,7 @@ mod ktests {
                         }
                         set_passcred_fd(sv[0], false, base)?;
                         set_passcred_fd(sv[1], true, base)?;
-                        let expected = if tx || rx {
-                            AbiUcred { pid: pid as i32, uid: 0, gid: 0 }
-                        } else {
-                            AbiUcred { pid: 0, uid: 65534, gid: 65534 }
-                        };
+                        let expected = expected_cred(tx || rx);
                         for flags in [MSG_PEEK, 0] {
                             let (n, cred, fds) = recv_cred_fd(sv[1], 8, flags, base)?;
                             kassert_eq!(n, 2);
@@ -6370,7 +6391,7 @@ mod ktests {
     }
 
     pub(super) fn unix_passcred_stream_boundaries() -> crate::ktest::TestResult {
-        process::in_test_process(|pid| {
+        process::in_test_process(|_| {
             let base = process::KTEST_USER_VA;
             for (first, second) in [(false, true), (true, false), (false, false), (true, true)] {
                 for receive_creds in [false, true] {
@@ -6381,18 +6402,11 @@ mod ktests {
                     kassert_eq!(send_data_and_fds(sv[0], b"cd", &[], base)?, 2);
                     set_passcred_fd(sv[1], receive_creds, base)?;
                     kassert_eq!(syscall(general::__NR_shutdown, [sv[0], 1, 0, 0, 0, 0]), 0);
-                    let expected = |enabled| {
-                        if enabled {
-                            AbiUcred { pid: pid as i32, uid: 0, gid: 0 }
-                        } else {
-                            AbiUcred { pid: 0, uid: 65534, gid: 65534 }
-                        }
-                    };
                     let split = receive_creds && first != second;
                     for flags in [MSG_PEEK, MSG_WAITALL] {
                         let (n, cred, fds) = recv_cred_fd(sv[1], 8, flags, base)?;
                         kassert_eq!(n, if split { 2 } else { 4 });
-                        kassert_eq!(cred, receive_creds.then(|| expected(first)));
+                        kassert_eq!(cred, receive_creds.then(|| expected_cred(first)));
                         kassert!(fds.is_empty());
                         let mut bytes = [0; 4];
                         copy_from_user(&mut bytes[..n as usize], base + 1536).map_err(|_| "boundary data")?;
@@ -6401,10 +6415,86 @@ mod ktests {
                     if split {
                         let (n, cred, _) = recv_cred_fd(sv[1], 8, 0, base)?;
                         kassert_eq!(n, 2);
-                        kassert_eq!(cred, Some(expected(second)));
+                        kassert_eq!(cred, Some(expected_cred(second)));
+                    }
+                    // Empty EOF still emits the zero-initialized Linux scm cookie.
+                    for flags in [0, MSG_PEEK] {
+                        for len in [0, 8] {
+                            let (n, cred, fds) = recv_cred_fd(sv[1], len, flags, base)?;
+                            kassert_eq!(n, 0);
+                            kassert_eq!(cred, receive_creds.then_some(AbiUcred { pid: 0, uid: 0, gid: 0 }));
+                            kassert!(fds.is_empty());
+                        }
                     }
                     close_fds(&sv)?;
                 }
+            }
+            // A real WAITALL sleep after chunk 1, plus both directions of a
+            // SO_PASSCRED transition during that sleep. Bound scheduling by
+            // yields, never elapsed time; each thread uses disjoint user memory.
+            for mode in 0..3 {
+                use crate::net::sock::UserSpan;
+                let (sender, receiver) = UnixSocket::new_pair(SockKind::Stream).map_err(|_| "pair")?;
+                receiver.set_opt(SockOpt::PassCred, &OptVal::Int(i32::from(mode == 1))).map_err(|_| "option")?;
+                copy_to_user(base, b"ab").map_err(|_| "chunk 1")?;
+                kassert_eq!(test_send(&*sender, base, 2, true), Ok(2));
+                receiver.set_opt(SockOpt::PassCred, &OptVal::Int(i32::from(mode != 2))).map_err(|_| "option")?;
+                let reading = receiver.clone();
+                let reader = process::spawn_test_thread(move |_| {
+                    reading
+                        .recv(&mut RecvIo {
+                            iov: UserIovec::new(&[UserSpan { base: base + 8192, len: 8 }]),
+                            flags: MSG_WAITALL,
+                            nonblock: false,
+                        })
+                        .map(|done| (done.bytes, done.creds))
+                })?;
+                for _ in 0..10_000 {
+                    if reader.blocked() || reader.finished() {
+                        break;
+                    }
+                    crate::sched::yield_now();
+                }
+                kassert!(reader.blocked());
+                let mut got = [0; 2];
+                copy_from_user(&mut got, base + 8192).map_err(|_| "first chunk copied")?;
+                kassert_eq!(&got, b"ab");
+                receiver.set_opt(SockOpt::PassCred, &OptVal::Int(i32::from(mode != 1))).map_err(|_| "option")?;
+                copy_to_user(base, b"cd").map_err(|_| "chunk 2")?;
+                kassert_eq!(test_send(&*sender, base, 2, true), Ok(2));
+                if mode == 2 {
+                    // Enabling after the first copy accepts chunk 2 as the
+                    // credential baseline, without stopping at that transition.
+                    for _ in 0..10_000 {
+                        if reader.blocked() && !receiver.poll(AccessMode::ReadWrite, None).0.contains(PollMask::IN)
+                            || reader.finished()
+                        {
+                            break;
+                        }
+                        crate::sched::yield_now();
+                    }
+                    kassert!(reader.blocked());
+                    let mut got = [0; 4];
+                    copy_from_user(&mut got, base + 8192).map_err(|_| "second chunk copied")?;
+                    kassert_eq!(&got, b"abcd");
+                    receiver.set_opt(SockOpt::PassCred, &OptVal::Int(0)).map_err(|_| "option")?;
+                    kassert_eq!(test_send(&*sender, base, 2, true), Ok(2));
+                    receiver.set_opt(SockOpt::PassCred, &OptVal::Int(1)).map_err(|_| "option")?;
+                }
+                for _ in 0..10_000 {
+                    if reader.finished() {
+                        break;
+                    }
+                    crate::sched::yield_now();
+                }
+                let finished = reader.finished();
+                // Ensure a regression can be joined instead of hanging the suite.
+                sender.shutdown(ShutdownHow::Write).map_err(|_| "shutdown")?;
+                let result = reader.join()?.map_err(|_| "waitall")?;
+                kassert!(finished);
+                kassert_eq!(result, (if mode == 2 { 4 } else { 2 }, (mode != 1).then(|| expected_cred(mode == 2))));
+                sender.release();
+                receiver.release();
             }
             Ok(())
         })?
@@ -6418,7 +6508,7 @@ mod ktests {
                 for (inherited, sender_passcred) in [(false, false), (true, false), (false, true), (true, true)] {
                     let listener = UnixSocket::new_unbound(kind).map_err(|_| "listener")?;
                     listener.bind(&SockAddr::Unix(UnixName::Unnamed)).map_err(|_| "bind")?;
-                    listener.set_opt(SockOpt::PassCred, &OptVal::Int(i32::from(inherited))).map_err(|_| "option")?;
+                    listener.set_opt(SockOpt::PassCred, &OptVal::Int(i32::from(!inherited))).map_err(|_| "option")?;
                     listener.listen(1).map_err(|_| "listen")?;
                     let client = UnixSocket::new_unbound(kind).map_err(|_| "client")?;
                     client
@@ -6426,6 +6516,9 @@ mod ktests {
                         .map_err(|_| "client option")?;
                     client.connect(&listener.local_name().map_err(|_| "name")?, true).map_err(|_| "connect")?;
                     kassert_eq!(test_send(&*client, base, 1, true), Ok(1));
+                    listener
+                        .set_opt(SockOpt::PassCred, &OptVal::Int(i32::from(inherited)))
+                        .map_err(|_| "flip listener option")?;
                     let (server, _) = listener.accept(true).map_err(|_| "accept")?;
                     kassert_eq!(server.get_opt(SockOpt::PassCred), Ok(OptVal::Int(i32::from(inherited))));
                     // Queue a second record AFTER accept but before enabling

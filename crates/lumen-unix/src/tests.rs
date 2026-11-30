@@ -102,13 +102,10 @@ fn linux_constants_pinned_to_literals() {
 
 #[test]
 fn take_fds_truncation_next_delivered_and_drain_orders() {
-    let cred = Ucred::new(42, 1000, 1000);
-
     // Partial truncation: max < len delivers first `max`, flags MSG_CTRUNC,
     // and returns the rest for the kernel to close (net/core/scm.c scm_detach_fds).
-    let mut anc = Ancillary::new(vec![10u32, 20, 30, 40, 50], Some(cred));
+    let mut anc = Ancillary::from_fds(vec![10u32, 20, 30, 40, 50]);
     let mut taken = anc.take_fds(2);
-    assert_eq!(anc.cred, Some(cred));
     assert!(anc.fds.is_empty());
     assert!(taken.truncated());
     assert_eq!(taken.delivered_len(), 2);
@@ -174,15 +171,14 @@ fn take_fds_truncation_next_delivered_and_drain_orders() {
     }
 
     // Empty fds with max == 0 is NOT truncated.
-    let mut anc = Ancillary::<u32>::from_cred(cred);
+    let mut anc = Ancillary::<u32>::default();
     let mut taken = anc.take_fds(0);
     assert!(!taken.truncated());
     assert_eq!(taken.drain_all().count(), 0);
 
-    // Ancillary::drain_fds hands all fds back without touching cred.
-    let mut anc = Ancillary::new(vec![5u32, 6], Some(cred));
+    // Ancillary::drain_fds hands all fds back in order.
+    let mut anc = Ancillary::from_fds(vec![5u32, 6]);
     assert_eq!(anc.drain_fds().collect::<Vec<_>>(), vec![5, 6]);
-    assert_eq!(anc.cred, Some(cred));
     assert!(!anc.has_fds());
 }
 
@@ -873,14 +869,13 @@ impl LinuxStreamModel {
 
     fn push_skb(&mut self, end: End, data: &[u8], sender: Ucred, anc: Option<Ancillary<u32>>) {
         let anc = anc.filter(|a| !a.is_empty());
-        let effective_sender = anc.as_ref().and_then(|a| a.cred).unwrap_or(sender);
         let fds = anc.map(|a| a.fds).unwrap_or_default();
         let dir = match end {
             End::A => &mut self.a_to_b,
             End::B => &mut self.b_to_a,
         };
         // Linux never merges skbs on send: always one skb per send.
-        dir.skbs.push_back(LinuxSkb { bytes: data.iter().copied().collect(), sender: effective_sender, fds });
+        dir.skbs.push_back(LinuxSkb { bytes: data.iter().copied().collect(), sender, fds });
     }
 
     // Linux v6.12 net/unix/af_unix.c unix_stream_read_generic (~2866-2931):
@@ -1089,9 +1084,9 @@ fn randomized_stream_pair_matches_linux_model() {
                                 id
                             })
                             .collect();
-                        Some(Ancillary::new(fds, Some(creds[rng.gen_range(creds.len())])))
+                        Some(Ancillary::from_fds(fds))
                     }
-                    _ => Some(Ancillary::from_cred(creds[rng.gen_range(creds.len())])),
+                    _ => Some(Ancillary::default()),
                 };
 
                 // Linux v6.12 `unix_stream_sendmsg`: checks own `SEND_SHUTDOWN`
@@ -1247,7 +1242,7 @@ fn randomized_stream_pair_matches_linux_model() {
 fn dgram_boundaries_creds_msg_trunc_peek_zero_len_and_gc_hook() {
     // Linux v6.12 net/unix/af_unix.c unix_dgram_sendmsg, unix_scm_to_skb, unix_dgram_recvmsg:
     // - preserves message boundaries including 0-byte datagrams (with or without SCM_RIGHTS);
-    // - records required writer cred Ucred (overridden by explicit SCM_CREDENTIALS) and
+    // - records attached credentials or Ucred::ABSENT selected by the caller and
     //   reports it on every recv (reused by SOCK_SEQPACKET too);
     // - MSG_TRUNC reports original full_len and sets truncated when full_len > buf.len();
     // - MSG_PEEK | MSG_TRUNC inspects length without consuming.
@@ -1263,9 +1258,9 @@ fn dgram_boundaries_creds_msg_trunc_peek_zero_len_and_gc_hook() {
         q.send(mk_dgram(b"hello world", Some("s1"), 101, c1, Some(Ancillary::from_fds(vec![1]))), false),
         DgramSendOutcome::Sent(11)
     );
-    // Explicit SCM_CREDENTIALS in ancillary overrides writer cred (unix_scm_to_skb).
+    // The caller selects explicit SCM_CREDENTIALS before queueing.
     assert_eq!(
-        q.send(mk_dgram(b"", Some("s2"), 102, c2, Some(Ancillary::new(vec![2], Some(c_override)))), false),
+        q.send(mk_dgram(b"", Some("s2"), 102, c_override, Some(Ancillary::from_fds(vec![2]))), false),
         DgramSendOutcome::Sent(0)
     );
     assert_eq!(q.send(mk_dgram(b"xy", None, 103, c2, None), false), DgramSendOutcome::Sent(2));
@@ -1322,7 +1317,7 @@ fn dgram_boundaries_creds_msg_trunc_peek_zero_len_and_gc_hook() {
     assert_eq!(addr, Some(RecvValue::Owned("s2")));
     assert_eq!(sender, RecvValue::Owned(102));
     assert_eq!(cred, c_override);
-    assert_eq!(ancillary.unwrap().into_owned(), Some(Ancillary::new(vec![2], Some(c_override))));
+    assert_eq!(ancillary.unwrap().into_owned(), Some(Ancillary::from_fds(vec![2])));
 
     // Receive unbound third datagram (addr == None, sender handle 103, cred c2).
     let DgramRecvOutcome::Data { copied, full_len, truncated, addr, sender, cred, ancillary, .. } =
