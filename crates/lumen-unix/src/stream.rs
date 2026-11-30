@@ -597,6 +597,15 @@ impl<F> StreamPair<F> {
         self.send_dir(sender).wmem()
     }
 
+    /// Outbound bytes charged to `sender` (`TIOCOUTQ` / `SIOCOUTQ`, Linux v6.12
+    /// `net/unix/af_unix.c` `unix_ioctl` `sk_wmem_alloc_get(sk)`).
+    ///
+    /// Drops to `0` once the peer consumes all bytes sent by `sender` or closes
+    /// (which purges the peer's receive queue).
+    pub fn outq_len(&self, sender: End) -> usize {
+        self.wmem(sender)
+    }
+
     /// Number of queued segments currently in flight sent by `sender`.
     pub fn segment_count(&self, sender: End) -> usize {
         self.send_dir(sender).segments.len()

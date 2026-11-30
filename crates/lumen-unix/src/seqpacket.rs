@@ -168,6 +168,16 @@ impl<F, S> SeqpacketPair<F, S> {
         self.send_budget(sender).used()
     }
 
+    /// Outbound bytes charged to `sender` (`TIOCOUTQ` / `SIOCOUTQ`, Linux v6.12
+    /// `net/unix/af_unix.c` `unix_ioctl` `sk_wmem_alloc_get(sk)`).
+    ///
+    /// Drops to `0` once the peer consumes all records sent by `sender` or
+    /// closes (which purges the peer's receive queue and credits `sender`'s
+    /// [`SendBudget`]).
+    pub const fn outq_len(&self, sender: End) -> usize {
+        self.budget_used(sender)
+    }
+
     /// `true` if `sender`'s [`SendBudget`] can admit another record right now.
     pub const fn can_admit(&self, sender: End) -> bool {
         self.send_budget(sender).can_admit()

@@ -354,6 +354,28 @@ fn ioctl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
             unsafe { copy_pod_to_user(arg, &n) }.map_err(CopyError::to_errno)?;
             Ok(0)
         }
+        ioctl::TIOCOUTQ => {
+            let Some(sock) = file.sock() else {
+                return Err(errno::ENOTTY);
+            };
+            let n = sock.tiocoutq()?;
+            let n = i32::try_from(n).unwrap_or(i32::MAX);
+            // SAFETY: `i32` is 4 bytes with no padding.
+            unsafe { copy_pod_to_user(arg, &n) }.map_err(CopyError::to_errno)?;
+            Ok(0)
+        }
+        ioctl::SIOCGIFNAME
+        | ioctl::SIOCGIFCONF
+        | ioctl::SIOCGIFFLAGS
+        | ioctl::SIOCGIFADDR
+        | ioctl::SIOCGIFNETMASK
+        | ioctl::SIOCGIFMTU
+        | ioctl::SIOCGIFHWADDR
+        | ioctl::SIOCGIFINDEX
+            if file.sock().is_some() =>
+        {
+            crate::net::stack::netdev_ioctl(cmd, arg)
+        }
         _ if file.inode().is_tty() => tty_ioctl(cmd, arg),
         _ => Err(errno::ENOTTY),
     }

@@ -406,6 +406,11 @@ pub trait SockOps: Pollable + Send + Sync {
     fn set_opt(&self, opt: SockOpt, val: &OptVal) -> Result<(), u32>;
     fn get_opt(&self, opt: SockOpt) -> Result<OptVal, u32>;
     fn fionread(&self) -> Result<usize, u32>;
+    /// Outbound bytes sent on this socket and not yet consumed (`TIOCOUTQ` /
+    /// `SIOCOUTQ`). Families that do not model it keep the default `-ENOTTY`.
+    fn tiocoutq(&self) -> Result<usize, u32> {
+        Err(errno::ENOTTY)
+    }
     /// The description's last end reference (ARCHITECTURE section 10).
     fn release(&self);
     /// Downcast to [`super::unix::UnixSocket`] for the `AF_UNIX` collector (`unix_gc`, C2).

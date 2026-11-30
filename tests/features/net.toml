@@ -328,3 +328,13 @@ tests = [
     "ktest:lumen_kernel::linux::syscall::socket::recvmmsg_and_sendmmsg_unix_dgram_and_flags",
     "ktest:lumen_kernel::linux::syscall::socket::recvmmsg_and_sendmmsg_limits_and_errors",
 ]
+
+[[feature]]
+name = "Socket ioctls (#541): AF_UNIX TIOCOUTQ/SIOCOUTQ (stream, dgram, seqpacket, partial read, peer close, listening) and read-only netdevice ioctls (SIOCGIFNAME, SIOCGIFINDEX, SIOCGIFFLAGS, SIOCGIFMTU, SIOCGIFHWADDR, SIOCGIFADDR, SIOCGIFNETMASK, SIOCGIFCONF) across lo and optional eth0 with ifreq/ifconf ABI pins"
+milestone = "M9"
+tests = [
+    "cargo:lumen-unix",
+    "ktest:lumen_kernel::linux::netdev_ioctl_abi_constants_match_spec",
+    "ktest:lumen_kernel::net::unix::unix_tiocoutq_stream_dgram_and_seqpacket",
+    "ktest:lumen_kernel::net::stack::netdevice_ioctls_query_interfaces_and_validate_errors",
+]

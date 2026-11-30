@@ -51,6 +51,30 @@ pub use general::ARCH_SET_FS;
 /// but omits `ARCH_GET_FS` (`0x1003`), so we define it here beside `ARCH_SET_FS`.
 pub const ARCH_GET_FS: u32 = 0x1003;
 
+/// Linux x86-64 `struct ifreq` / `struct ifconf` layout and ARP hardware-type
+/// constants (`include/uapi/linux/if.h`, `include/uapi/linux/if_arp.h`), pinned
+/// against `linux-raw-sys` in [`netdev_ioctl_abi_constants_match_spec`].
+pub mod ifreq {
+    /// Interface name buffer size including trailing NUL (`IFNAMSIZ`).
+    pub const IFNAMSIZ: usize = 16;
+    /// Byte size of Linux x86-64 `struct ifreq`.
+    pub const IFREQ_LEN: usize = 40;
+    /// Byte offset of `ifreq::ifr_ifrn` (`ifr_name`).
+    pub const IFREQ_NAME_OFFSET: usize = 0;
+    /// Byte offset of `ifreq::ifr_ifru` (flags, ifindex, mtu, addr, hwaddr).
+    pub const IFREQ_DATA_OFFSET: usize = 16;
+    /// Byte size of Linux x86-64 `struct ifconf`.
+    pub const IFCONF_LEN: usize = 16;
+    /// Byte offset of `ifconf::ifc_len` (`c_int`).
+    pub const IFCONF_LEN_OFFSET: usize = 0;
+    /// Byte offset of `ifconf::ifc_ifcu` (`*mut ifreq` / `*mut c_char`).
+    pub const IFCONF_BUF_OFFSET: usize = 8;
+    /// Hardware address family for Ethernet (`include/uapi/linux/if_arp.h`).
+    pub const ARPHRD_ETHER: u16 = 1;
+    /// Hardware address family for loopback (`include/uapi/linux/if_arp.h`).
+    pub const ARPHRD_LOOPBACK: u16 = 772;
+}
+
 /// The 30 initial M6 Linux x86-64 syscalls (`docs/ARCHITECTURE.md` section 8).
 pub const M6_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_read, "read"),
@@ -1558,6 +1582,56 @@ crate::ktest!(
         crate::kassert_eq!(offset_of!(general::__user_cap_data_struct, effective), 0);
         crate::kassert_eq!(offset_of!(general::__user_cap_data_struct, permitted), 4);
         crate::kassert_eq!(offset_of!(general::__user_cap_data_struct, inheritable), 8);
+
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn netdev_ioctl_abi_constants_match_spec() {
+        use core::mem::{offset_of, size_of};
+
+        // Socket / netdevice ioctl request codes (Linux x86-64 UAPI).
+        crate::kassert_eq!(ioctl::TIOCOUTQ, 0x5411);
+        crate::kassert_eq!(ioctl::SIOCGIFNAME, 0x8910);
+        crate::kassert_eq!(ioctl::SIOCGIFCONF, 0x8912);
+        crate::kassert_eq!(ioctl::SIOCGIFFLAGS, 0x8913);
+        crate::kassert_eq!(ioctl::SIOCGIFADDR, 0x8915);
+        crate::kassert_eq!(ioctl::SIOCGIFNETMASK, 0x891b);
+        crate::kassert_eq!(ioctl::SIOCGIFMTU, 0x8921);
+        crate::kassert_eq!(ioctl::SIOCGIFHWADDR, 0x8927);
+        crate::kassert_eq!(ioctl::SIOCGIFINDEX, 0x8933);
+        crate::kassert_eq!(errno::ENODEV, 19);
+
+        // Netdevice flags and ARP hardware types (`linux/if.h`, `linux/if_arp.h`).
+        crate::kassert_eq!(net::net_device_flags::IFF_UP as i16, 0x0001);
+        crate::kassert_eq!(net::net_device_flags::IFF_BROADCAST as i16, 0x0002);
+        crate::kassert_eq!(net::net_device_flags::IFF_LOOPBACK as i16, 0x0008);
+        crate::kassert_eq!(net::net_device_flags::IFF_RUNNING as i16, 0x0040);
+        crate::kassert_eq!(net::net_device_flags::IFF_MULTICAST as i16, 0x1000);
+        crate::kassert_eq!(ifreq::ARPHRD_ETHER, 1);
+        crate::kassert_eq!(ifreq::ARPHRD_LOOPBACK, 772);
+
+        // `struct ifreq` and `struct ifconf` x86-64 wire layouts.
+        // Note: `linux-raw-sys` 0.12.1 substitutes 128-byte `__kernel_sockaddr_storage`
+        // for 16-byte UAPI `struct sockaddr`, inflating `net::ifreq` to 144 bytes;
+        // real Linux x86-64 `struct ifreq` is `IFNAMSIZ (16) + sizeof(struct ifmap) (24) = 40`.
+        crate::kassert_eq!(net::IFNAMSIZ as usize, ifreq::IFNAMSIZ);
+        crate::kassert_eq!(ifreq::IFNAMSIZ, 16);
+        crate::kassert_eq!(size_of::<net::ifmap>(), 24);
+        crate::kassert_eq!(size_of::<net::if_settings>(), 16);
+        crate::kassert_eq!(ifreq::IFNAMSIZ + size_of::<net::ifmap>(), ifreq::IFREQ_LEN);
+        crate::kassert_eq!(ifreq::IFREQ_LEN, 40);
+        crate::kassert_eq!(offset_of!(net::ifreq, ifr_ifrn), ifreq::IFREQ_NAME_OFFSET);
+        crate::kassert_eq!(ifreq::IFREQ_NAME_OFFSET, 0);
+        crate::kassert_eq!(offset_of!(net::ifreq, ifr_ifru), ifreq::IFREQ_DATA_OFFSET);
+        crate::kassert_eq!(ifreq::IFREQ_DATA_OFFSET, 16);
+        crate::kassert_eq!(size_of::<net::ifconf>(), ifreq::IFCONF_LEN);
+        crate::kassert_eq!(ifreq::IFCONF_LEN, 16);
+        crate::kassert_eq!(offset_of!(net::ifconf, ifc_len), ifreq::IFCONF_LEN_OFFSET);
+        crate::kassert_eq!(ifreq::IFCONF_LEN_OFFSET, 0);
+        crate::kassert_eq!(offset_of!(net::ifconf, ifc_ifcu), ifreq::IFCONF_BUF_OFFSET);
+        crate::kassert_eq!(ifreq::IFCONF_BUF_OFFSET, 8);
 
         Ok(())
     }
