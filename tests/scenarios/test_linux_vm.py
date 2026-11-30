@@ -5,6 +5,7 @@
 import re
 
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
+from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs
 from lumen_harness.shell import run
 
@@ -13,7 +14,8 @@ VM = "/usr/local/bin/m8_vm"
 
 def test_cross_cpu_munmap_and_mprotect_shootdown(boot, tmp_path):
     """C11: cross-CPU munmap, mprotect, threaded fork write-protect and CoW split shootdowns."""
-    m = boot(
+    m = boot_with_virtio_rng(
+        boot,
         "qemutest",
         extra=["-smp", "4"],
         devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),

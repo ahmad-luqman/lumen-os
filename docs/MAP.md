@@ -1396,7 +1396,29 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   proposals past rustc's defaults that wasmtime-py can switch off
   switched off (`OFF`, each a real `Config` setting), and a reader for custom sections,
   a name twice refused: `target_features`, the `name` section's functions),
-  `crash.py` (crash-report parsing), `audio.py` (wav files as QEMU's
+  `crash.py` (crash-report parsing, `backtrace`, `page_walk`, `OVERFLOW` and
+  `assert_main_stack_overflow`, accepting allowed interrupt/exception entry
+  frames above the recursion frame when an interrupt lands at the guard page —
+  1-frame pre-prologue shapes, 2-frame direct-callee `+0x0` shapes above the
+  entry stub, or 2+-frame prefixes with the entry stub directly above recursion,
+  `lumen_exception_dispatch` above that, and any symbolized handler frames
+  above, `#492`), `rng.py` (#496: `EgdServer` with request/answer timestamps and
+  `EgdSnapshot`, `check_virtio_rng_probe` classifying boots as `HEALTHY`
+  (requiring positive `INFO  rng: sources:` evidence for `virtio-rng`),
+  `HOST_STALL`, or `FAILED` — neither EGD nor file/builtin backends can tell a
+  host stall from a lost notify on a single boot, so a clean `status 0x0f`
+  timeout with a healthy backend (for EGD: connected, no error, and no
+  ignored/unanswered request) is treated as `HOST_STALL` and retries are
+  recorded durably rather than prevented — plus `boot_with_virtio_rng`, `boot_for_devices` and
+  `boot_with_egd_rng` booting up to `DEFAULT_PROBE_ATTEMPTS` times only on
+  `HOST_STALL`, snapshotting/restoring any writable `blk_image` via zero-copy
+  CoW reflink where supported (logging a note without copying up front when
+  reflink is unavailable), and making every retry durable and visible on green
+  CI via `rng_probe_retries` JUnit properties, per-boot retained logs under
+  `build/test-results/rng-retries/<module>/<test>/boot-<k>/attempt-<N>/`
+  (uploaded by `ci-test-results` in `ci.yml` and `heavy-results-*` in
+  `heavy.yml`; TCG re-runs write under `build/test-artifacts-tcg/rng-retries/`),
+  and `RNG-PROBE-RETRY` via `warnings.warn` and stderr), `audio.py` (wav files as QEMU's
   wav audiodev writes them: pitch by zero crossings, Goertzel amplitude),
   `screen.py` (the screen's rows through the serial shell's `term text`, a
   terminal window's through `term text <window>`),
@@ -1671,7 +1693,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/conformance/libc-test-xfail.txt`, #396; M9 D4 `@pytest.mark.heavy`
   `test_gvisor_socket_suite` against `gvisor-native.txt` and
   `gvisor-xfail.txt`, #490), and `test_smp.py` (incl. MT stress, #390).
-  `tests/harness/`: harness self-tests (incl. `test_rootfs.py`,
+  `tests/harness/`: harness self-tests (incl. `test_crash.py` (#492),
+  `test_rng.py` (#496), `test_rootfs.py`,
   `test_rootfs_dev.py`, `test_libctest.py`,
   `test_syscalls.py`, `test_census_dns.py`, `test_ci_config.py`),
   and `test_scenario_typing.py`, a lint: a raw key in a scenario needs

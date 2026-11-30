@@ -9,6 +9,7 @@ import re
 
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
+from lumen_harness.rng import boot_for_devices
 from lumen_harness.rootfs import copy_rootfs, e2fsck_check, warm_up
 from lumen_harness.shell import run
 
@@ -21,7 +22,7 @@ def boot_shell(boot, *, devices=None, cmdline=None):
         kwargs["devices"] = devices
     if cmdline is not None:
         kwargs["cmdline"] = cmdline
-    m = boot("qemutest", **kwargs)
+    m = boot_for_devices(boot, "qemutest", **kwargs)
     m.expect(r"lumen> ", BOOT_TIMEOUT)
     return m
 

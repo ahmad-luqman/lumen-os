@@ -8,6 +8,7 @@ from lumen_harness.gui import confirmed_keys, poll, type_confirmed
 from lumen_harness.klog import unexpected_warnings, without_stamp
 from lumen_harness.netfix import NetFixture
 from lumen_harness.qemu import EXIT_SUCCESS, SERVICE_ADDRESS, Devices, require_user_network
+from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs, debugfs, debugfs_names, e2fsck_check
 from lumen_harness.screen import expect_screen, read_screen
 from lumen_harness.shell import PROMPT, heap_line, run, settle_screen_shells
@@ -19,7 +20,7 @@ ATTEMPTS = 40
 
 def test_virtio_net_frames(boot):
     require_user_network()
-    m = boot("qemutest", devices=Devices(net=True, rng=True))
+    m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(net=True, rng=True))
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     # QEMU's configured MAC is the independent control for config-space reads.
@@ -91,7 +92,9 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
     # Boot 1: default DHCPv4 lease from slirp, net command output, and /etc/hosts via musl.
     with NetFixture(artifacts=artifacts) as net:
         disk = net.prepare_image(tmp_path)
-        m = boot("qemutest", devices=Devices(blk_image=disk, services=net.services, rng=True))
+        m = boot_with_virtio_rng(
+            boot, "qemutest", devices=Devices(blk_image=disk, services=net.services, rng=True)
+        )
         m.expect(SHELLS, 60)
         m.expect(PROMPT, 60)
         # Under NetFixture's restrict=on, libslirp (src/bootp.c) omits DHCP options
@@ -161,7 +164,8 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
         m.close()
 
     # Boot 2: static IPv4 address and gateway; no DHCP log line.
-    m = boot(
+    m = boot_with_virtio_rng(
+        boot,
         "qemutest",
         cmdline="lumen.net=10.0.2.20/24,gw=10.0.2.2",
         devices=Devices(net=True, rng=True),
@@ -182,7 +186,9 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
     assert m.wait_exit(10) == EXIT_SUCCESS
 
     # Boot 3: lumen.net=off leaves eth0 down while lo stays up.
-    m = boot("qemutest", cmdline="lumen.net=off", devices=Devices(net=True, rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", cmdline="lumen.net=off", devices=Devices(net=True, rng=True)
+    )
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     state = run(m, "net")
@@ -195,7 +201,8 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
     assert m.wait_exit(10) == EXIT_SUCCESS
 
     # Boot 4: lumen.net=off ktest proves loopback carries IPv4/IPv6 TCP with eth0 down.
-    lo_ktest = boot(
+    lo_ktest = boot_with_virtio_rng(
+        boot,
         "ktest",
         cmdline=(
             "lumen.net=off "
@@ -210,7 +217,9 @@ def test_dhcp_dns_and_loopback(boot, artifacts, tmp_path):
     assert "eth0 dhcp" not in lo_ktest.output, lo_ktest.output
 
     # Boot 5: invalid lumen.net= value is refused with one warning and falls back to DHCP.
-    m = boot("qemutest", cmdline="lumen.net=10.0.2.20", devices=Devices(net=True, rng=True))
+    m = boot_with_virtio_rng(
+        boot, "qemutest", cmdline="lumen.net=10.0.2.20", devices=Devices(net=True, rng=True)
+    )
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
@@ -238,7 +247,7 @@ def test_af_unix_and_scm_rights(boot, tmp_path):
     woken by `accept`, and `e2fsck -fn` on the ext4 image afterwards.
     (C2 appends `SCM_RIGHTS` and `SCM_CREDENTIALS` checks here.)"""
     disk = copy_rootfs(tmp_path)
-    m = boot("qemutest", devices=Devices(blk_image=disk, rng=True))
+    m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(blk_image=disk, rng=True))
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     start = len(m.output)
@@ -390,8 +399,10 @@ def test_ping_over_loopback(boot, tmp_path, artifacts):
 
     disk = copy_rootfs(tmp_path)
     with NetFixture(artifacts=artifacts) as net:
-        m = boot(
-            "qemutest", devices=Devices(blk_image=disk, net=True, rng=True, services=net.services)
+        m = boot_with_virtio_rng(
+            boot,
+            "qemutest",
+            devices=Devices(blk_image=disk, net=True, rng=True, services=net.services),
         )
         m.expect(SHELLS, 60)
         m.expect(PROMPT, 60)
@@ -486,7 +497,9 @@ def test_ipv4_and_ipv6_tcp_echo(boot, artifacts, tmp_path):
     require_user_network()
     with NetFixture(artifacts=artifacts) as net:
         disk = net.prepare_image(tmp_path)
-        m = boot("qemutest", devices=Devices(blk_image=disk, services=net.services, rng=True))
+        m = boot_with_virtio_rng(
+            boot, "qemutest", devices=Devices(blk_image=disk, services=net.services, rng=True)
+        )
         m.expect(SHELLS, 60)
         m.expect(PROMPT, 60)
         _m9_net(m, "tcp", TCP_LOOPBACK_CHECKS)
@@ -569,7 +582,8 @@ def test_connection_and_epoll_stress(boot, artifacts, tmp_path):
     require_user_network()
     with NetFixture(artifacts=artifacts) as net:
         disk = net.prepare_image(tmp_path)
-        m = boot(
+        m = boot_with_virtio_rng(
+            boot,
             "qemutest",
             extra=["-smp", "4"],
             devices=Devices(blk_image=disk, services=net.services, rng=True),
@@ -680,7 +694,9 @@ def test_udp_datagrams_over_loopback(boot, artifacts, tmp_path):
     require_user_network()
     with NetFixture(artifacts=artifacts) as net:
         disk = net.prepare_image(tmp_path)
-        m = boot("qemutest", devices=Devices(blk_image=disk, services=net.services, rng=True))
+        m = boot_with_virtio_rng(
+            boot, "qemutest", devices=Devices(blk_image=disk, services=net.services, rng=True)
+        )
         m.expect(SHELLS, 60)
         m.expect(PROMPT, 60)
         dhcp_line = "INFO  net: eth0 dhcp 10.0.2.15/24 router none dns none\n"
@@ -770,7 +786,8 @@ def test_bsd_socket_options_and_nonblocking(boot, tmp_path):
     disk = copy_rootfs(tmp_path)
     # Static eth0 with an unanswered on-link gateway (10.0.2.99) routes
     # 192.0.2.1 over eth0 without slirp sending an immediate restricted-mode RST.
-    m = boot(
+    m = boot_with_virtio_rng(
+        boot,
         "qemutest",
         cmdline="lumen.net=10.0.2.20/24,gw=10.0.2.99",
         devices=Devices(blk_image=disk, net=True, rng=True),

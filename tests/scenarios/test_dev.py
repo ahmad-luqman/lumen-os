@@ -12,18 +12,14 @@ itself is host-tested (`cargo test -p lumen-rand`) and the driver checked
 in-kernel (`lumen_kernel::rng::*`).
 """
 
-import itertools
 import os
 import re
 import shlex
-import socket
-import threading
-from pathlib import Path
-from typing import Self
 
 import pytest
 from lumen_harness.calibration import assert_quiet_boot
 from lumen_harness.qemu import Devices, Machine
+from lumen_harness.rng import boot_for_devices, boot_with_egd_rng
 from lumen_harness.screen import PROMPT
 from lumen_harness.shell import run
 
@@ -36,7 +32,7 @@ NO_SOURCE = (
 
 
 def shell(boot, **kwargs) -> Machine:
-    m = boot("qemutest", **kwargs)
+    m = boot_for_devices(boot, "qemutest", **kwargs)
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     return m
@@ -159,129 +155,6 @@ def test_a_second_virtio_rng_is_declined(boot):
     assert_random_works(m)
 
 
-_egd_ids = itertools.count()
-
-
-class EgdServer:
-    """Minimal EGD (Entropy Gathering Daemon) server for QEMU's `rng-egd`.
-
-    Answers QEMU's blocking-read requests (`[0x02, count]`) immediately with
-    `os.urandom(count)` until `silence()` is called, then keeps the socket
-    open and leaves every later request unanswered.
-    """
-
-    def __init__(self) -> None:
-        # Short socket directory (macOS limits unix socket paths to ~104 bytes),
-        # matching `Machine.qmp_path`.
-        sock_dir = Path(os.environ.get("LUMEN_SOCK_DIR") or "/tmp")
-        self.path = sock_dir / f"lumen-egd-{os.getpid()}-{next(_egd_ids)}.sock"
-        self._sock: socket.socket | None = None
-        self._thread: threading.Thread | None = None
-        self._stop = threading.Event()
-        self._silent = threading.Event()
-        self._saw_ignored = threading.Event()
-        self._lock = threading.Lock()
-        self._answered = 0
-        self._ignored = 0
-        self.error: str | None = None
-
-    @property
-    def qemu_args(self) -> list[str]:
-        escaped = str(self.path).replace(",", ",,")
-        return [
-            "-chardev", f"socket,id=lumen-rng-egd,path={escaped}",
-            "-object", "rng-egd,id=lumen-rng-backend,chardev=lumen-rng-egd",
-            "-device", "virtio-rng-pci,id=lumen-rng,rng=lumen-rng-backend",
-        ]  # fmt: skip
-
-    @property
-    def answered(self) -> int:
-        with self._lock:
-            return self._answered
-
-    @property
-    def ignored(self) -> int:
-        with self._lock:
-            return self._ignored
-
-    def silence(self) -> None:
-        self._silent.set()
-
-    def wait_ignored(self, timeout: float = 5) -> bool:
-        return self._saw_ignored.wait(timeout)
-
-    def __enter__(self) -> Self:
-        self.path.unlink(missing_ok=True)
-        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
-            sock.bind(str(self.path))
-            sock.listen(1)
-            sock.settimeout(0.1)
-        except BaseException:
-            sock.close()
-            self.path.unlink(missing_ok=True)
-            raise
-        self._sock = sock
-        self._thread = threading.Thread(target=self._serve, daemon=True)
-        self._thread.start()
-        return self
-
-    def __exit__(self, *exc: object) -> None:
-        self._stop.set()
-        if self._thread is not None:
-            self._thread.join(timeout=5)
-        if self._sock is not None:
-            self._sock.close()
-        self.path.unlink(missing_ok=True)
-
-    def _recv_exact(self, conn: socket.socket, n: int) -> bytes | None:
-        buf = bytearray()
-        while len(buf) < n and not self._stop.is_set():
-            try:
-                chunk = conn.recv(n - len(buf))
-            except TimeoutError:
-                continue
-            if not chunk:
-                return None
-            buf += chunk
-        return bytes(buf) if len(buf) == n else None
-
-    def _serve(self) -> None:
-        assert self._sock is not None
-        conn: socket.socket | None = None
-        try:
-            while not self._stop.is_set():
-                try:
-                    conn, _ = self._sock.accept()
-                    break
-                except TimeoutError:
-                    continue
-            if conn is None:
-                return
-            conn.settimeout(0.1)
-            with conn:
-                while not self._stop.is_set():
-                    header = self._recv_exact(conn, 2)
-                    if header is None:
-                        return
-                    cmd, count = header[0], header[1]
-                    if cmd != 0x02:
-                        self.error = f"unexpected EGD command {cmd:#04x}"
-                        return
-                    if self._silent.is_set():
-                        with self._lock:
-                            self._ignored += 1
-                        self._saw_ignored.set()
-                        continue
-                    if count:
-                        conn.sendall(os.urandom(count))
-                    with self._lock:
-                        self._answered += 1
-        except BaseException as e:  # noqa: BLE001 -- any death is reported, not swallowed
-            if not self._stop.is_set():
-                self.error = repr(e)
-
-
 @pytest.mark.parametrize(
     ("cpu", "left"),
     [
@@ -295,9 +168,12 @@ def test_a_virtio_rng_that_stops_answering_is_dropped(boot, cpu, left):
     # driver's probe); only after boot confirms virtio-rng is bound do we
     # silence it, so the very next `random` misses its 1000 ms deadline: the
     # device stops on cue, not by a quota the firmware can drain (#410). The
-    # probe's own 1 s deadline remains, as in every virtio-rng scenario.
-    with EgdServer() as egd:
-        m = shell(boot, extra=egd.qemu_args, cpu=cpu)
+    # probe's own 1 s deadline remains, as in every virtio-rng scenario; if a
+    # loaded host stalls the probe despite a healthy EGD backend,
+    # `boot_with_egd_rng` boots up to a small fixed number of attempts (#496).
+    with boot_with_egd_rng(boot, "qemutest", cpu=cpu) as (m, egd):
+        m.expect(SHELLS, 60)
+        m.expect(PROMPT, 60)
         assert egd.error is None, egd.error
         sources = "RDRAND, virtio-rng" if cpu else "virtio-rng"
         assert f"INFO  rng: sources: {sources}\n" in m.output
@@ -379,6 +255,7 @@ def test_a_virtio_rng_that_turns_to_zeros_is_dropped(boot, tmp_path):
     backing.write_bytes(os.urandom(512) + bytes(64 * 1024))
     m = shell(
         boot,
+        expect_rng=True,
         extra=[
             "-object",
             f"rng-random,filename={backing},id=turns",

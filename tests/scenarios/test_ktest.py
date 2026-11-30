@@ -7,6 +7,7 @@ import pytest
 from lumen_harness import REPO_ROOT, klog, save_ktest_tap, tap
 from lumen_harness.clock_diags import check_clock_diags
 from lumen_harness.qemu import EXIT_CRASH, EXIT_FAILURE, EXIT_SUCCESS, Devices
+from lumen_harness.rng import boot_with_virtio_rng
 
 # kernel/src/ktest.rs's `FIRST`: the tests run before every other.
 KTEST_FIRST = (
@@ -35,7 +36,8 @@ def boot_ktests(boot, cmdline=None):
         "virtio-keyboard-pci",
     ):
         extra += ["-device", device]
-    return boot(
+    return boot_with_virtio_rng(
+        boot,
         "ktest",
         extra=extra,
         cmdline=cmdline,
