@@ -11,8 +11,11 @@
 //!   admission while `used < sndbuf`, quarter-rule `writable`). Slot rings
 //!   grow lazily outside the lock via [`DgramSendOutcome::NeedSlot`] and
 //!   [`SeqpacketPair::grow_slots`].
-//! - `shutdown` propagates bidirectionally like [`StreamPair`](crate::StreamPair)
-//!   (`SHUT_RD` -> peer's `send_shutdown`, `SHUT_WR` -> peer's `recv_shutdown`).
+//! - Connected `shutdown` propagates bidirectionally like
+//!   [`StreamPair`](crate::StreamPair) (`SHUT_RD` -> peer's `send_shutdown`,
+//!   `SHUT_WR` -> peer's `recv_shutdown`), whereas pre-connect
+//!   [`SeqpacketPair::apply_pre_connect`] sets only the client end's own flags
+//!   (`End::A`) per Linux v6.12 `unix_shutdown`/`unix_stream_connect`.
 //! - `close` shuts down both ends, purges the closing end's own receive queue
 //!   (leaving the peer's receive queue readable), credits the peer's
 //!   [`SendBudget`], and sets `ECONNRESET` on the peer when unread records
@@ -25,8 +28,8 @@ use core::fmt;
 
 use crate::{
     DEFAULT_MAX_DGRAM_QLEN, DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramPayload, DgramQueue, DgramRecvOutcome,
-    DgramSendOutcome, DgramSlotStorage, DgramUndelivered, End, Readiness, RecvAncillary, RecvValue, SendBudget,
-    SetSndbufError, ShutdownHow, Ucred,
+    DgramSendOutcome, DgramSlotStorage, DgramUndelivered, End, PendingShutdown, Readiness, RecvAncillary, RecvValue,
+    SendBudget, SetSndbufError, ShutdownHow, Ucred,
 };
 
 /// Minimum valid seqpacket `sndbuf` (`DGRAM_MAX_MSG_OVERHEAD + 1`), ensuring
@@ -261,7 +264,7 @@ impl<F, S> SeqpacketPair<F, S> {
         if self.send_queue(sender).is_closed() {
             return DgramSendOutcome::PeerClosed(dgram);
         }
-        if self.recv_queue(sender).send_shutdown() {
+        if self.is_send_shutdown(sender) {
             return DgramSendOutcome::BrokenPipe(dgram);
         }
         let (queue, budget) = match sender {
@@ -334,6 +337,43 @@ impl<F, S> SeqpacketPair<F, S> {
         }
     }
 
+    /// Apply pre-connect client state (`client_sndbuf`, `pending_shutdown`) to
+    /// `End::A` before enqueuing the pair on a [`Listener`](crate::Listener).
+    ///
+    /// Matches Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` /
+    /// `unix_stream_connect`: a pre-connect shutdown sets only the client end's
+    /// own `sk_shutdown` flags (`End::A`) and is never copied onto `newsk`
+    /// (`End::B`), which keeps the default send buffer from creation. The
+    /// server's `send` still observes `End::A`'s read shutdown as
+    /// [`DgramSendOutcome::BrokenPipe`] (`-EPIPE`), while the server's `recv`
+    /// and `poll` see neither EOF nor `POLLRDHUP`/`POLLHUP` until the client
+    /// actually closes.
+    ///
+    /// Never allocates. On error, leaves both ends untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetSndbufError::Invalid`] if `client_sndbuf` is smaller than
+    /// [`MIN_SEQPACKET_SNDBUF`].
+    pub fn apply_pre_connect(
+        &mut self,
+        client_sndbuf: usize,
+        pending_shutdown: PendingShutdown,
+    ) -> Result<(), SetSndbufError> {
+        // Validate before mutating shutdown flags so an error leaves both ends untouched.
+        if client_sndbuf < MIN_SEQPACKET_SNDBUF {
+            return Err(SetSndbufError::Invalid);
+        }
+        self.set_sndbuf(End::A, client_sndbuf)?;
+        // Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` (when `other == NULL`)
+        // sets only the client's own `sk_shutdown`, and `unix_stream_connect`
+        // does not copy it onto `newsk`.
+        if let Some(how) = pending_shutdown.how() {
+            let _ = self.recv_queue_mut(End::A).shutdown(how);
+        }
+        Ok(())
+    }
+
     /// Empty `end`'s receive queue without modifying shutdown, closed, or
     /// reset state, crediting the peer's [`SendBudget`] and returning every
     /// dropped record without allocating (for `unix_gc`).
@@ -395,9 +435,11 @@ impl<F, S> SeqpacketPair<F, S> {
         self.recv_queue(end).is_closed()
     }
 
-    /// Whether `end`'s write side is shut down (local `SHUT_WR` or peer `SHUT_RD`/close).
+    /// Whether `end` cannot send because its own write side (`sock_alloc_send_pskb`,
+    /// `SEND_SHUTDOWN`) or its peer's read side (`unix_dgram_sendmsg`,
+    /// Linux v6.12 `net/unix/af_unix.c:2113-2115`, `RCV_SHUTDOWN`) is shut down.
     pub const fn is_send_shutdown(&self, end: End) -> bool {
-        self.recv_queue(end).send_shutdown()
+        self.recv_queue(end).send_shutdown() || self.send_queue(end).recv_shutdown()
     }
 
     /// `POLLIN | POLLRDNORM`: `true` if a record is queued or `end`'s read side

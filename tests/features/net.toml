@@ -301,3 +301,13 @@ tests = [
     "harness:test_gvisor::test_compare_binaries_is_shard_aware_and_ignores_other_shards",
     "harness:test_gvisor::test_progress_line_formats_counts_and_bypasses_pytest_capture",
 ]
+
+[[feature]]
+name = "AF_UNIX pre-connect state (client-only SHUT_RD/SHUT_WR per Linux v6.12, zero-length stream send, client SO_SNDBUF without listener inheritance, bound name) applied before listener enqueue and release-while-Connecting abort for stream and seqpacket (#508)"
+milestone = "M9"
+tests = [
+    "cargo:lumen-unix",
+    "ktest:lumen_kernel::net::unix::pre_connect_shutdown_applies_before_accept",
+    "ktest:lumen_kernel::net::unix::release_while_connecting_aborts_without_enqueue",
+    "scenario:test_net::test_af_unix_and_scm_rights",
+]

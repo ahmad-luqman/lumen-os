@@ -825,13 +825,18 @@ fn check_unconnected_stream_shutdown_has_no_sigpipe() -> R {
     Ok(())
 }
 
-/// C1 round-2: `shutdown(SHUT_WR)` before `connect` survives the connect
-/// (`EPIPE`, plus `SIGPIPE` for stream), and datagram `sendto` checks
-/// `EMSGSIZE`/`SEND_SHUTDOWN` before named lookup (`af_unix.c:2015,2047`).
+/// C1 round-2: `shutdown(SHUT_WR)` before `connect` sets only the client's
+/// `sk_shutdown` (`Linux v6.12 net/unix/af_unix.c` `unix_shutdown` with no peer
+/// and `unix_stream_connect` not copying it onto `newsk`): after connect, the
+/// client's send returns `EPIPE` (plus `SIGPIPE` for stream), while the
+/// server's nonblocking recv sees `EAGAIN` (no EOF until the client closes).
+/// Also checks that datagram `sendto` checks `EMSGSIZE`/`SEND_SHUTDOWN` before
+/// named lookup (`af_unix.c:2015,2047`).
 fn check_pre_connect_shutdown_and_dgram_send_order() -> R {
     install_sigpipe_handler()?;
 
-    // 1. SHUT_WR before connect -> send gives EPIPE after connect (stream + seqpacket).
+    // 1. SHUT_WR before connect -> client send gives EPIPE after connect, while
+    //    the accepted server end sees no EOF (EAGAIN) until close (stream + seqpacket).
     for (ty, name, expect_sigpipe) in
         [(SOCK_STREAM, b"m9-pre-shut-stream".as_slice(), true), (SOCK_SEQPACKET, b"m9-pre-shut-seq".as_slice(), false)]
     {
@@ -856,9 +861,9 @@ fn check_pre_connect_shutdown_and_dgram_send_order() -> R {
         )?;
         let mut buf = [0u8; 8];
         eq(
-            "peer sees EOF from pre-connect SHUT_WR",
+            "peer sees no EOF from pre-connect SHUT_WR (client-only)",
             sys(SYS_RECVFROM, [acc as u64, buf.as_mut_ptr() as u64, 8, MSG_DONTWAIT, 0, 0]),
-            0,
+            EAGAIN,
         )?;
         close(acc)?;
         close(cli)?;

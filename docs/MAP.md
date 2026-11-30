@@ -765,8 +765,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `getpeername` and live `unix_copy_addr` source-address reporting across
   stream, seqpacket and datagram receives (bound path/abstract names, length 0
   for unbound senders and EOF),
-  `SO_PEERCRED`/`SO_SNDBUF` (reconciled atomically under Lock 0 + state lock
-  on `Connecting -> Connected`), C5's `SOL_SOCKET` options (`SO_REUSEADDR`,
+  `SO_PEERCRED`/`SO_SNDBUF` (credentials captured at build; accepted end
+  keeps `DEFAULT_SNDBUF` per Linux `unix_create1` rather than inheriting
+  listener `SO_SNDBUF`; pre-connect `PendingShutdown` on client end only per
+  Linux v6.12 `unix_shutdown`/`unix_stream_connect`, client `SO_SNDBUF`,
+  bound name, and `Connecting -> Connected` applied atomically under
+  `(listener.inner, state)` via `Listener::connect_with` and
+  `apply_pre_connect` before enqueueing on the listener, #508), C5's `SOL_SOCKET` options (`SO_REUSEADDR`,
   `SO_REUSEPORT`, `SO_KEEPALIVE`, `SO_BROADCAST`, shared `LingerState` and
   `EchoedSockOpts` covering `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`,
   `SO_RCVLOWAT`, and get-only `SO_SNDLOWAT`, plus set-only `SO_*BUFFORCE`;
@@ -785,8 +790,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `SO_SNDBUF` changes during `Connecting`, connected stream/seqpacket/datagram
   receive source-address reporting, unlocked drop disposal,
   credentials, error order, explicit dead-peer disconnect, datagram send
-  resets and live peer names, abstract release with a live Arc and shared
-  budget diagnostics), and
+  resets and live peer names, abstract release with a live Arc, shared
+  budget diagnostics, pre-connect shutdown/sndbuf/name visibility before
+  accept (`pre_connect_shutdown_applies_before_accept`, #508), and aborting a
+  blocked connect on concurrent release without enqueueing
+  (`release_while_connecting_aborts_without_enqueue`, #508)), and
   `net/unix_gc.rs` (M9 C2, #479: level-10c `UNIX_INFLIGHT` slab registry with
   zero spinlock allocations, opaque `GcSlot`, `total_inflight`/`unix_inflight`
   counters, and `gc_seq` bumped only when an `AF_UNIX` socket enters, leaves,
@@ -1162,11 +1170,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `DgramQueue`s with per-direction `SendBudget`, `SeqpacketRecvOutcome`,
   `MIN_SEQPACKET_SNDBUF`, Linux's sum-of-record-bytes `FIONREAD`,
   bidirectional `shutdown`/`close`/`close_reset`,
-  `purge_recv`, `grow_slots` and `for_each_queued_fd`), and `Listener<C>` (`clamp_backlog`/`SOMAXCONN`,
-  non-allocating `listen` via `ListenerStorage`/`grow_storage`, FIFO
-  `accept`, full-backlog `WouldBlock`, `pending`, `close`/
-  `PendingConnections`) (host-tested, incl. a Linux-loop randomized model,
-  `tests/zero_alloc.rs`, and `tests/oom.rs`).
+  `purge_recv`, `grow_slots` and `for_each_queued_fd`), `PendingShutdown` plus
+  `StreamPair::apply_pre_connect`/`SeqpacketPair::apply_pre_connect` (#508), and
+  `Listener<C>` (`clamp_backlog`/`SOMAXCONN`, non-allocating `listen` via
+  `ListenerStorage`/`grow_storage`, FIFO `accept`, `connect`/`connect_with`
+  (#508), full-backlog `WouldBlock`, `pending`, `close`/`PendingConnections`)
+  (host-tested, incl. a Linux-loop randomized model, `tests/zero_alloc.rs`, and
+  `tests/oom.rs`).
 - `crates/lumen-proc`: the POSIX process tree as logic (M8, #341;
   ARCHITECTURE section 8): `ProcTree` (pids from 2 to a maximum, wrapping,
   never one in use as a pid, pgid or sid; `spawn_init`, `spawn_root`,

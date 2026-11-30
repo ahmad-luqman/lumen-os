@@ -36,7 +36,7 @@ use core::fmt;
 use core::mem;
 
 use crate::ring::{ByteRing, ByteStorage, grow_deque, try_deque};
-use crate::{Ancillary, NoMemory, Readiness, RecvAncillary, ShutdownHow, Ucred};
+use crate::{Ancillary, NoMemory, PendingShutdown, Readiness, RecvAncillary, ShutdownHow, Ucred};
 
 /// Default pre-allocated segment-metadata slots per direction.
 ///
@@ -708,6 +708,10 @@ impl<F> StreamPair<F> {
     ) -> StreamSendOutcome<F> {
         let ancillary = ancillary.filter(|a| !a.is_empty());
 
+        // Linux v6.12 `net/unix/af_unix.c` `unix_stream_sendmsg`: checks the
+        // sender's own `SEND_SHUTDOWN` before `while (sent < len)`, whereas
+        // the peer's `RCV_SHUTDOWN` is checked inside the loop, so a
+        // zero-length send to a pre-connect `SHUT_RD` peer returns `Sent(0)`.
         if self.end_state(sender).send_shutdown {
             return StreamSendOutcome::BrokenPipe(ancillary);
         }
@@ -716,6 +720,9 @@ impl<F> StreamPair<F> {
                 Some(anc) => StreamSendOutcome::EmptyWithAncillary(anc),
                 None => StreamSendOutcome::Sent(0),
             };
+        }
+        if self.end_state(sender.peer()).recv_shutdown {
+            return StreamSendOutcome::BrokenPipe(ancillary);
         }
 
         let effective_cred = ancillary.as_ref().and_then(|a| a.cred).unwrap_or(cred);
@@ -881,6 +888,48 @@ impl<F> StreamPair<F> {
         }
     }
 
+    /// Apply pre-connect client state (`client_sndbuf`, `pending_shutdown`) to
+    /// `End::A` before enqueuing the pair on a [`Listener`](crate::Listener).
+    ///
+    /// Matches Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` /
+    /// `unix_stream_connect`: a pre-connect shutdown sets only the client end's
+    /// own `sk_shutdown` flags (`End::A`) and is never copied onto `newsk`
+    /// (`End::B`), which keeps the default send buffer from creation. Non-empty
+    /// server sends still observe `End::A`'s read shutdown as
+    /// [`StreamSendOutcome::BrokenPipe`] (`-EPIPE`), while server `recv` and
+    /// `poll` see neither EOF nor `POLLRDHUP`/`POLLHUP` until the client
+    /// actually closes.
+    ///
+    /// Never allocates. On error, leaves both ends untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetSndbufError::Invalid`] if `client_sndbuf` is smaller than
+    /// [`MIN_STREAM_SNDBUF`].
+    pub fn apply_pre_connect(
+        &mut self,
+        client_sndbuf: usize,
+        pending_shutdown: PendingShutdown,
+    ) -> Result<(), SetSndbufError> {
+        // Validate before mutating shutdown flags so an error leaves both ends untouched.
+        if client_sndbuf < MIN_STREAM_SNDBUF {
+            return Err(SetSndbufError::Invalid);
+        }
+        self.set_sndbuf(End::A, client_sndbuf)?;
+        // Linux v6.12 `net/unix/af_unix.c` `unix_shutdown` (when `other == NULL`)
+        // sets only the client's own `sk_shutdown`, and `unix_stream_connect`
+        // does not copy it onto `newsk`.
+        if let Some(how) = pending_shutdown.how() {
+            if how.shuts_read() {
+                self.end_a.recv_shutdown = true;
+            }
+            if how.shuts_write() {
+                self.end_a.send_shutdown = true;
+            }
+        }
+        Ok(())
+    }
+
     /// Empty `end`'s receive queue without modifying shutdown, closed, or
     /// reset state, returning every undelivered [`Ancillary`] without
     /// allocating so the kernel's `AF_UNIX` garbage collector
@@ -944,10 +993,11 @@ impl<F> StreamPair<F> {
         self.end_state(end).closed
     }
 
-    /// Whether `end`'s write side is shut down (local `SHUT_WR` or peer
-    /// `SHUT_RD` / close).
+    /// Whether `end` cannot send because its own write side or its peer's read
+    /// side is shut down (Linux v6.12 `unix_stream_sendmsg`:
+    /// `(sk->sk_shutdown & SEND_SHUTDOWN) || (other->sk_shutdown & RCV_SHUTDOWN)`).
     pub const fn is_send_shutdown(&self, end: End) -> bool {
-        self.end_state(end).send_shutdown
+        self.end_state(end).send_shutdown || self.end_state(end.peer()).recv_shutdown
     }
 
     /// `POLLIN | POLLRDNORM`: `true` if unread bytes are queued for `end` or

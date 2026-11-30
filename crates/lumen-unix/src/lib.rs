@@ -71,8 +71,11 @@
 //!     [`DgramQueue::for_each_queued_fd`], [`SendBudget`] methods, [`DgramPeer`]
 //!     methods, and all readiness/accounting queries.
 //!   - [`Listener::listen`] (returns `NeedStorage` instead of allocating),
-//!     [`Listener::grow_storage`], [`Listener::connect`], [`Listener::accept`],
-//!     [`Listener::close`], [`Listener::pending`], and all readiness queries.
+//!     [`Listener::grow_storage`], [`Listener::connect`],
+//!     [`Listener::connect_with`], [`Listener::accept`], [`Listener::close`],
+//!     [`Listener::pending`], and all readiness queries.
+//!   - [`StreamPair::apply_pre_connect`], [`SeqpacketPair::apply_pre_connect`],
+//!     and [`PendingShutdown`] methods.
 //!   - [`Ancillary::take_fds`], [`TakenFds::next_delivered`], and all drain
 //!     iterators.
 
@@ -125,9 +128,17 @@ pub const DEFAULT_SNDBUF: usize = 212_992;
 /// Linux minimum socket send buffer size (`include/net/sock.h` `SOCK_MIN_SNDBUF`,
 /// 4,608 bytes).
 ///
-/// The kernel clamps doubled `SO_SNDBUF` values to at least `MIN_SNDBUF`
-/// before calling [`StreamPair::set_sndbuf`] or [`SendBudget::set_limit`].
+/// The kernel clamps doubled `SO_SNDBUF` values (`lumen_net::buffer_size`'s
+/// 4,608-byte send floor) to at least `MIN_SNDBUF` before calling
+/// [`StreamPair::set_sndbuf`], [`StreamPair::apply_pre_connect`],
+/// [`SeqpacketPair::apply_pre_connect`], or [`SendBudget::set_limit`].
 pub const MIN_SNDBUF: usize = 4_608;
+
+// Mirrors `lumen_net::buffer_size`'s 4,608-byte send floor and verifies it
+// stays at or above the stream and seqpacket minimums.
+const _: () = assert!(MIN_SNDBUF == 4_608);
+const _: () = assert!(MIN_SNDBUF >= MIN_STREAM_SNDBUF);
+const _: () = assert!(MIN_SNDBUF >= MIN_SEQPACKET_SNDBUF);
 
 /// Fallible heap allocation failed (`-ENOMEM`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +182,54 @@ impl ShutdownHow {
 
     pub(crate) const fn shuts_write(self) -> bool {
         matches!(self, Self::Write | Self::Both)
+    }
+}
+
+/// Shutdown state recorded before or during `connect(2)` so `shutdown(2)`
+/// survives the transition into a connected [`StreamPair`] or
+/// [`SeqpacketPair`] (Linux v6.12 `net/unix/af_unix.c:3031-3075`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingShutdown {
+    rd: bool,
+    wr: bool,
+}
+
+impl PendingShutdown {
+    /// Record an additional shutdown direction (`SHUT_RD`, `SHUT_WR`, or
+    /// `SHUT_RDWR`), OR-ing it into any previously recorded flags.
+    pub const fn record(&mut self, how: ShutdownHow) {
+        if how.shuts_read() {
+            self.rd = true;
+        }
+        if how.shuts_write() {
+            self.wr = true;
+        }
+    }
+
+    /// `true` if `SHUT_RD` (or `SHUT_RDWR`) has been recorded.
+    pub const fn is_read(self) -> bool {
+        self.rd
+    }
+
+    /// `true` if both `SHUT_RD` and `SHUT_WR` have been recorded.
+    pub const fn is_both(self) -> bool {
+        self.rd && self.wr
+    }
+
+    /// `true` if either `SHUT_RD` or `SHUT_WR` has been recorded.
+    pub const fn is_any(self) -> bool {
+        self.rd || self.wr
+    }
+
+    /// Combined [`ShutdownHow`] to apply when connecting, or `None` if neither
+    /// direction was shut down.
+    pub const fn how(self) -> Option<ShutdownHow> {
+        match (self.rd, self.wr) {
+            (false, false) => None,
+            (true, false) => Some(ShutdownHow::Read),
+            (false, true) => Some(ShutdownHow::Write),
+            (true, true) => Some(ShutdownHow::Both),
+        }
     }
 }
 

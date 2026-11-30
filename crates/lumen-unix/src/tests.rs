@@ -7,9 +7,9 @@ use crate::{
     AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, DEFAULT_INITIAL_BUF, DEFAULT_MAX_DGRAM_QLEN, DEFAULT_SNDBUF,
     DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramPayload, DgramPeer, DgramQueue, DgramRecvOutcome, DgramSendOutcome,
     DgramSlotStorage, DgramTargetError, End, ListenError, Listener, ListenerStorage, MIN_SEQPACKET_SNDBUF, MIN_SNDBUF,
-    MIN_STREAM_SNDBUF, Readiness, RecvAncillary, RecvValue, SCM_MAX_FD, SEGMENT_OVERHEAD, SHUT_RD, SHUT_RDWR, SHUT_WR,
-    SOMAXCONN, SegmentStorage, SendBudget, SendBudgetError, SeqpacketPair, SeqpacketRecvOutcome, SetSndbufError,
-    ShutdownHow, StreamPair, StreamRecvOutcome, StreamSendOutcome, Ucred, clamp_backlog,
+    MIN_STREAM_SNDBUF, PendingShutdown, Readiness, RecvAncillary, RecvValue, SCM_MAX_FD, SEGMENT_OVERHEAD, SHUT_RD,
+    SHUT_RDWR, SHUT_WR, SOMAXCONN, SegmentStorage, SendBudget, SendBudgetError, SeqpacketPair, SeqpacketRecvOutcome,
+    SetSndbufError, ShutdownHow, StreamPair, StreamRecvOutcome, StreamSendOutcome, Ucred, clamp_backlog,
 };
 
 struct SplitMix64(u64);
@@ -967,6 +967,16 @@ impl LinuxStreamModel {
         }
     }
 
+    // Linux v6.12 `unix_shutdown` with `other == NULL`: sets only `end`'s own flags.
+    fn pre_connect_shutdown(&mut self, end: End, how: ShutdownHow) {
+        if how.shuts_read() {
+            self.end_mut(end).rcv_shut = true;
+        }
+        if how.shuts_write() {
+            self.end_mut(end).snd_shut = true;
+        }
+    }
+
     fn close(&mut self, end: End, force_reset: bool) -> (Vec<u32>, bool) {
         let already = self.end(end).closed;
         self.end_mut(end).closed = true;
@@ -1009,12 +1019,32 @@ impl LinuxStreamModel {
 #[test]
 fn randomized_stream_pair_matches_linux_model() {
     let creds = [Ucred::new(1, 100, 100), Ucred::new(2, 200, 200), Ucred::new(3, 0, 0)];
-    let configs = [(80usize, 400usize, true), (160, 800, false), (512, 1200, false), (200, 300, true)];
+    let configs = [
+        (80usize, 400usize, true, None),
+        (160, 800, false, None),
+        (512, 1200, false, None),
+        (200, 300, true, None),
+        (160, 300, false, Some(ShutdownHow::Read)),
+        (160, 300, false, Some(ShutdownHow::Write)),
+        (160, 300, false, Some(ShutdownHow::Both)),
+    ];
 
-    for (run, &(init_sndbuf, steps, early_shutdown)) in configs.iter().enumerate() {
+    for (run, &(init_sndbuf, steps, early_shutdown, pre_connect_shut)) in configs.iter().enumerate() {
         let mut rng = SplitMix64(0xCAFE_BABE_0000_0001 ^ (run as u64).wrapping_mul(0x9E37_79B9));
         let mut pair = StreamPair::<u32>::try_new(init_sndbuf).unwrap();
         let mut model = LinuxStreamModel::new();
+        if let Some(how) = pre_connect_shut {
+            let mut listener = Listener::try_new(1).unwrap();
+            let mut pending = PendingShutdown::default();
+            pending.record(how);
+            let res = listener.connect_with(pair, |p| p.apply_pre_connect(init_sndbuf, pending));
+            assert!(matches!(res, Ok(ConnectOutcome::Queued)));
+            let AcceptOutcome::Accepted { conn, .. } = listener.accept() else {
+                panic!("expected accepted pair");
+            };
+            pair = conn;
+            model.pre_connect_shutdown(End::A, how);
+        }
         let mut next_fd = 1u32;
         let mut sent_fds = Vec::new();
         let mut received_fds = Vec::new();
@@ -1060,7 +1090,9 @@ fn randomized_stream_pair_matches_linux_model() {
                     _ => Some(Ancillary::from_cred(creds[rng.gen_range(creds.len())])),
                 };
 
-                let snd_shut = model.end(end).snd_shut;
+                // Linux v6.12 `unix_stream_sendmsg`: checks own `SEND_SHUTDOWN`
+                // before `while (sent < len)`, peer `RCV_SHUTDOWN` inside the loop.
+                let snd_shut = model.end(end).snd_shut || (!payload.is_empty() && model.end(end.peer()).rcv_shut);
                 let p_res = stream_send_growing(&mut pair, end, &payload, sender, anc.clone());
                 match p_res {
                     StreamSendOutcome::Sent(pn) => {
@@ -1855,4 +1887,266 @@ fn stream_can_admit_matches_coalescing_rules() {
     assert_eq!(pair.send_space(End::A), 10);
     assert!(!pair.can_admit(End::A, cred1, false));
     assert_eq!(pair.send(End::A, b"z", cred1, None), StreamSendOutcome::WouldBlock(None));
+}
+
+#[test]
+fn pending_shutdown_records_and_combines_directions() {
+    let mut p = PendingShutdown::default();
+    assert!(!p.is_read());
+    assert!(!p.is_both());
+    assert!(!p.is_any());
+    assert_eq!(p.how(), None);
+
+    p.record(ShutdownHow::Read);
+    assert!(p.is_read());
+    assert!(!p.is_both());
+    assert!(p.is_any());
+    assert_eq!(p.how(), Some(ShutdownHow::Read));
+
+    // Recording the same direction is idempotent.
+    p.record(ShutdownHow::Read);
+    assert_eq!(p.how(), Some(ShutdownHow::Read));
+
+    // Adding Write ORs into Both.
+    p.record(ShutdownHow::Write);
+    assert!(p.is_read());
+    assert!(p.is_both());
+    assert!(p.is_any());
+    assert_eq!(p.how(), Some(ShutdownHow::Both));
+
+    let mut w = PendingShutdown::default();
+    w.record(ShutdownHow::Write);
+    assert!(!w.is_read());
+    assert!(!w.is_both());
+    assert!(w.is_any());
+    assert_eq!(w.how(), Some(ShutdownHow::Write));
+
+    let mut both = PendingShutdown::default();
+    both.record(ShutdownHow::Both);
+    assert!(both.is_read());
+    assert!(both.is_both());
+    assert!(both.is_any());
+    assert_eq!(both.how(), Some(ShutdownHow::Both));
+}
+
+#[test]
+fn listener_connect_with_applies_pre_connect_state_before_accept() {
+    let cred = Ucred::new(508, 0, 0);
+
+    // 1. StreamPair: SHUT_RD, SHUT_WR, SHUT_RDWR (Linux v6.12 non-propagating
+    //    pre-connect semantics, incl. zero-length stream send -> Sent(0)),
+    //    client sndbuf update (End::B keeps DEFAULT_SNDBUF), WouldBlock/Refused
+    //    skipping `prepare`, `prepare` error aborting without enqueueing, and
+    //    invalid client sndbuf atomicity.
+    {
+        let mut listener = Listener::<StreamPair<u32>>::try_new(0).unwrap();
+        let mut buf = [0u8; 8];
+
+        // SHUT_RD before connect: accepted end gets BrokenPipe on non-empty send
+        // (checks peer RCV_SHUTDOWN inside loop), Sent(0) on zero-length send
+        // (checks only own SEND_SHUTDOWN before loop), client recv gives Eof,
+        // and client -> server remains open; End::B keeps DEFAULT_SNDBUF.
+        let mut shut_rd = PendingShutdown::default();
+        shut_rd.record(ShutdownHow::Read);
+        let pair_rd = StreamPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        let res = listener.connect_with(pair_rd, |p| p.apply_pre_connect(8_192, shut_rd));
+        assert!(matches!(res, Ok(ConnectOutcome::Queued)));
+
+        // Backlog is now full (backlog = 0 allows 1 pending). A second connect_with
+        // returns WouldBlock WITHOUT invoking `prepare` and leaves the pair untouched.
+        let pair_wb = StreamPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        let mut prepared = false;
+        let wb = listener.connect_with(pair_wb, |p| {
+            prepared = true;
+            p.apply_pre_connect(4_608, shut_rd)
+        });
+        assert!(!prepared, "WouldBlock must not run prepare");
+        let Ok(ConnectOutcome::WouldBlock(pair_wb)) = wb else {
+            panic!("expected WouldBlock");
+        };
+        assert_eq!(pair_wb.sndbuf(End::A), DEFAULT_SNDBUF);
+        assert!(!pair_wb.is_send_shutdown(End::B));
+
+        // Accept the first connection and verify End::B observes SHUT_RD + End::A sndbuf.
+        let AcceptOutcome::Accepted { conn: mut accepted_rd, wake_connecters } = listener.accept() else {
+            panic!("expected accepted stream");
+        };
+        assert!(wake_connecters);
+        assert_eq!(accepted_rd.sndbuf(End::A), 8_192);
+        assert_eq!(accepted_rd.sndbuf(End::B), DEFAULT_SNDBUF);
+        assert!(accepted_rd.is_send_shutdown(End::B));
+        assert!(!accepted_rd.readable(End::B));
+        assert!(!accepted_rd.rdhup(End::B));
+        assert!(!accepted_rd.hup(End::B));
+        assert_eq!(accepted_rd.send(End::B, b"", cred, None), StreamSendOutcome::Sent(0));
+        assert_eq!(accepted_rd.send(End::B, b"hi", cred, None), StreamSendOutcome::BrokenPipe(None));
+        assert_eq!(accepted_rd.recv(End::B, &mut buf, false, false), StreamRecvOutcome::WouldBlock);
+        assert_eq!(accepted_rd.recv(End::A, &mut buf, false, false), StreamRecvOutcome::Eof);
+        assert_eq!(accepted_rd.send(End::A, b"ok", cred, None), StreamSendOutcome::Sent(2));
+
+        // If `prepare` fails (e.g. client closed concurrently), nothing is enqueued.
+        let err = listener.connect_with(pair_wb, |_| Err("closed"));
+        let Err((why, pair_wr)) = err else {
+            panic!("expected prepare error");
+        };
+        assert_eq!(why, "closed");
+        assert!(listener.is_empty());
+        assert!(matches!(listener.accept(), AcceptOutcome::WouldBlock));
+
+        // SHUT_WR before connect (reusing the pair returned from WouldBlock/Err):
+        // client send gives BrokenPipe (even for zero-length), while server sees
+        // NO EOF and NO POLLRDHUP until the client closes; server -> client open.
+        let mut shut_wr = PendingShutdown::default();
+        shut_wr.record(ShutdownHow::Write);
+        assert!(matches!(
+            listener.connect_with(pair_wr, |p| p.apply_pre_connect(4_608, shut_wr)),
+            Ok(ConnectOutcome::Queued)
+        ));
+        let AcceptOutcome::Accepted { conn: mut accepted_wr, .. } = listener.accept() else {
+            panic!("expected accepted stream");
+        };
+        assert_eq!(accepted_wr.sndbuf(End::A), 4_608);
+        assert_eq!(accepted_wr.sndbuf(End::B), DEFAULT_SNDBUF);
+        assert!(!accepted_wr.readable(End::B));
+        assert!(!accepted_wr.rdhup(End::B));
+        assert!(!accepted_wr.hup(End::B));
+        assert_eq!(accepted_wr.recv(End::B, &mut buf, false, false), StreamRecvOutcome::WouldBlock);
+        assert_eq!(accepted_wr.send(End::B, b"back", cred, None), StreamSendOutcome::Sent(4));
+        assert_eq!(accepted_wr.send(End::A, b"", cred, None), StreamSendOutcome::BrokenPipe(None));
+        assert_eq!(accepted_wr.send(End::A, b"no", cred, None), StreamSendOutcome::BrokenPipe(None));
+        assert!(matches!(accepted_wr.recv(End::A, &mut buf, false, false), StreamRecvOutcome::Data { bytes: 4, .. }));
+        assert_eq!(&buf[..4], b"back");
+        // Closing the client actually delivers EOF and POLLHUP to the server.
+        let _ = accepted_wr.close(End::A);
+        assert!(accepted_wr.hup(End::B));
+        assert_eq!(accepted_wr.recv(End::B, &mut buf, false, false), StreamRecvOutcome::Eof);
+
+        // SHUT_RDWR before connect: server non-empty send gives BrokenPipe,
+        // zero-length send gives Sent(0), recv gives WouldBlock (no EOF/RDHUP/HUP);
+        // client sees HUP/Eof/BrokenPipe (including zero-length send).
+        let mut shut_both = PendingShutdown::default();
+        shut_both.record(ShutdownHow::Both);
+        let pair_both = StreamPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert!(matches!(
+            listener.connect_with(pair_both, |p| p.apply_pre_connect(4_608, shut_both)),
+            Ok(ConnectOutcome::Queued)
+        ));
+        let AcceptOutcome::Accepted { conn: mut accepted_both, .. } = listener.accept() else {
+            panic!("expected accepted stream both");
+        };
+        assert!(accepted_both.is_send_shutdown(End::B));
+        assert!(!accepted_both.readable(End::B));
+        assert!(!accepted_both.rdhup(End::B));
+        assert!(!accepted_both.hup(End::B));
+        assert_eq!(accepted_both.send(End::B, b"", cred, None), StreamSendOutcome::Sent(0));
+        assert_eq!(accepted_both.send(End::B, b"no", cred, None), StreamSendOutcome::BrokenPipe(None));
+        assert_eq!(accepted_both.recv(End::B, &mut buf, false, false), StreamRecvOutcome::WouldBlock);
+        assert!(accepted_both.hup(End::A));
+        assert_eq!(accepted_both.send(End::A, b"", cred, None), StreamSendOutcome::BrokenPipe(None));
+        assert_eq!(accepted_both.send(End::A, b"no", cred, None), StreamSendOutcome::BrokenPipe(None));
+        assert_eq!(accepted_both.recv(End::A, &mut buf, false, false), StreamRecvOutcome::Eof);
+
+        // Invalid client sndbuf in apply_pre_connect leaves both ends untouched.
+        let mut bad = StreamPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert_eq!(bad.apply_pre_connect(MIN_STREAM_SNDBUF - 1, shut_rd), Err(SetSndbufError::Invalid));
+        assert_eq!(bad.sndbuf(End::A), DEFAULT_SNDBUF);
+        assert_eq!(bad.sndbuf(End::B), DEFAULT_SNDBUF);
+        assert!(!bad.is_send_shutdown(End::B));
+        assert!(!bad.rdhup(End::A));
+
+        // Closed listener returns Refused without running `prepare`.
+        let _ = listener.close();
+        let mut called = false;
+        let refused = listener.connect_with(bad, |_| {
+            called = true;
+            Ok::<(), ()>(())
+        });
+        assert!(!called, "Refused must not run prepare");
+        assert!(matches!(refused, Ok(ConnectOutcome::Refused(_))));
+    }
+
+    // 2. SeqpacketPair: SHUT_RD (incl. zero-length send -> BrokenPipe per
+    //    unix_dgram_sendmsg), SHUT_WR, SHUT_RDWR (Linux v6.12 non-propagating
+    //    pre-connect semantics), client sndbuf update (End::B keeps DEFAULT_SNDBUF),
+    //    and invalid client sndbuf atomicity.
+    {
+        let mut listener = Listener::<SeqpacketPair<u32>>::try_new(2).unwrap();
+        let mut buf = [0u8; 8];
+
+        let mut shut_rd = PendingShutdown::default();
+        shut_rd.record(ShutdownHow::Read);
+        let seq_rd = SeqpacketPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert!(matches!(
+            listener.connect_with(seq_rd, |p| p.apply_pre_connect(4_608, shut_rd)),
+            Ok(ConnectOutcome::Queued)
+        ));
+
+        let mut shut_wr = PendingShutdown::default();
+        shut_wr.record(ShutdownHow::Write);
+        let seq_wr = SeqpacketPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert!(matches!(
+            listener.connect_with(seq_wr, |p| p.apply_pre_connect(6_144, shut_wr)),
+            Ok(ConnectOutcome::Queued)
+        ));
+
+        let mut shut_both = PendingShutdown::default();
+        shut_both.record(ShutdownHow::Both);
+        let seq_both = SeqpacketPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert!(matches!(
+            listener.connect_with(seq_both, |p| p.apply_pre_connect(4_608, shut_both)),
+            Ok(ConnectOutcome::Queued)
+        ));
+
+        let AcceptOutcome::Accepted { conn: mut acc_rd, .. } = listener.accept() else {
+            panic!("expected accepted seqpacket rd");
+        };
+        assert_eq!(acc_rd.sndbuf(End::A), 4_608);
+        assert_eq!(acc_rd.sndbuf(End::B), DEFAULT_SNDBUF);
+        assert!(acc_rd.is_send_shutdown(End::B));
+        assert!(!acc_rd.readable(End::B));
+        assert!(!acc_rd.rdhup(End::B));
+        assert!(!acc_rd.hup(End::B));
+        assert!(matches!(acc_rd.send(End::B, seq_msg(b"", cred, None)), DgramSendOutcome::BrokenPipe(_)));
+        assert!(matches!(acc_rd.send(End::B, seq_msg(b"hi", cred, None)), DgramSendOutcome::BrokenPipe(_)));
+        assert_eq!(acc_rd.recv(End::B, &mut buf, false), SeqpacketRecvOutcome::WouldBlock);
+        assert_eq!(acc_rd.recv(End::A, &mut buf, false), SeqpacketRecvOutcome::Eof);
+        assert_eq!(acc_rd.send(End::A, seq_msg(b"ok", cred, None)), DgramSendOutcome::Sent(2));
+
+        let AcceptOutcome::Accepted { conn: mut acc_wr, .. } = listener.accept() else {
+            panic!("expected accepted seqpacket wr");
+        };
+        assert_eq!(acc_wr.sndbuf(End::A), 6_144);
+        assert_eq!(acc_wr.sndbuf(End::B), DEFAULT_SNDBUF);
+        assert!(!acc_wr.readable(End::B));
+        assert!(!acc_wr.rdhup(End::B));
+        assert!(!acc_wr.hup(End::B));
+        assert_eq!(acc_wr.recv(End::B, &mut buf, false), SeqpacketRecvOutcome::WouldBlock);
+        assert_eq!(acc_wr.send(End::B, seq_msg(b"back", cred, None)), DgramSendOutcome::Sent(4));
+        assert!(matches!(acc_wr.send(End::A, seq_msg(b"no", cred, None)), DgramSendOutcome::BrokenPipe(_)));
+        assert!(matches!(acc_wr.recv(End::A, &mut buf, false), SeqpacketRecvOutcome::Data { copied: 4, .. }));
+        assert_eq!(&buf[..4], b"back");
+        let _ = acc_wr.close(End::A);
+        assert!(acc_wr.hup(End::B));
+        assert_eq!(acc_wr.recv(End::B, &mut buf, false), SeqpacketRecvOutcome::Eof);
+
+        let AcceptOutcome::Accepted { conn: mut acc_both, .. } = listener.accept() else {
+            panic!("expected accepted seqpacket both");
+        };
+        assert!(acc_both.is_send_shutdown(End::B));
+        assert!(!acc_both.readable(End::B));
+        assert!(!acc_both.rdhup(End::B));
+        assert!(!acc_both.hup(End::B));
+        assert!(matches!(acc_both.send(End::B, seq_msg(b"no", cred, None)), DgramSendOutcome::BrokenPipe(_)));
+        assert_eq!(acc_both.recv(End::B, &mut buf, false), SeqpacketRecvOutcome::WouldBlock);
+        assert!(acc_both.hup(End::A));
+        assert!(matches!(acc_both.send(End::A, seq_msg(b"no", cred, None)), DgramSendOutcome::BrokenPipe(_)));
+        assert_eq!(acc_both.recv(End::A, &mut buf, false), SeqpacketRecvOutcome::Eof);
+
+        let mut bad = SeqpacketPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert_eq!(bad.apply_pre_connect(MIN_SEQPACKET_SNDBUF - 1, shut_rd), Err(SetSndbufError::Invalid));
+        assert_eq!(bad.sndbuf(End::A), DEFAULT_SNDBUF);
+        assert_eq!(bad.sndbuf(End::B), DEFAULT_SNDBUF);
+        assert!(!bad.is_send_shutdown(End::B));
+        assert!(!bad.rdhup(End::A));
+    }
 }
