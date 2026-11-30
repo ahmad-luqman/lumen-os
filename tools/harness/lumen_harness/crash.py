@@ -40,12 +40,17 @@ def _is_valid_interrupt_prefix(prefix: list[str]) -> bool:
     """Check whether the frames above the first recursion frame (`frames[:first]`)
     form an allowed interrupt/exception entry stack (#492).
 
-    Accepted shapes (innermost first):
+    Accepted shapes (innermost first, `prefix` non-empty):
     - 1-frame prefix: fault landed before `lumen_exception_dispatch` finished
-      its frame-pointer prologue (`mov rsp, rbp`), so `%rbp` is still the
-      recursing function's frame pointer:
+      its frame-pointer prologue (`push rbp; mov rbp, rsp`), so `%rbp` is still
+      the recursing function's frame pointer:
       - `[entry_stub]` (fault in `lumen_isr_stubs` / `lumen_isr_common`), or
       - `[lumen_exception_dispatch+...]` (fault in dispatcher prologue).
+    - 2-frame pre-prologue direct-callee prefix: fault landed on the first
+      instruction (`push rbp`, offset `+0x0`) of a function called directly by
+      `lumen_exception_dispatch` (with `idt::dispatch` inlined, e.g.
+      `apic::eoi+0x0`): `%rbp` still points at the dispatcher's frame, so the
+      dispatcher is skipped and the chain reads `[callee+0x0, entry_stub]`.
     - 2+-frame prefix: fault landed after `lumen_exception_dispatch` set up its
       frame pointer (inside the dispatcher, `idt::dispatch`, or a timer/device
       handler and its callees using `recurse_big`'s up to 16 KiB of slack):
@@ -56,8 +61,13 @@ def _is_valid_interrupt_prefix(prefix: list[str]) -> bool:
     """
     if len(prefix) == 1:
         return _is_entry_stub(prefix[0]) or prefix[0].startswith("lumen_exception_dispatch+")
-    if len(prefix) < 2:
-        return False
+    if (
+        len(prefix) == 2
+        and _is_entry_stub(prefix[1])
+        and not _is_entry_stub(prefix[0])
+        and prefix[0].endswith("+0x0")
+    ):
+        return True
     return (
         _is_entry_stub(prefix[-1])
         and prefix[-2].startswith("lumen_exception_dispatch+")

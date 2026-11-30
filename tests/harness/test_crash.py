@@ -100,6 +100,9 @@ def test_interrupt_on_top_shape_from_issue_492_passes():
         ["lumen_isr_common+0x2a"],
         ["lumen_isr_stubs+0x208"],
         ["lumen_exception_dispatch+0x4"],
+        # 2-frame direct-callee fault on `push rbp` (+0x0), skipping dispatcher.
+        ["lumen_kernel::arch::x86_64::apic::eoi+0x0", "lumen_isr_common+0x34"],
+        ["lumen_kernel::arch::x86_64::idt::unexpected+0x0", "<unknown>"],
         # Named entry stub + dispatcher.
         ["lumen_exception_dispatch+0x18", "lumen_isr_common+0x34"],
         # Non-inlined idt::dispatch above lumen_exception_dispatch + stub.
@@ -150,9 +153,12 @@ def test_report_with_no_recursion_frame_fails():
         ["lumen_kernel::sched::tick+0x20", "lumen_exception_dispatch+0x18"],
         ["lumen_exception_dispatch+0x18", "lumen_kernel::shell::commands::echo+0x12"],
         ["lumen_exception_dispatch+0x18", "lumen_exception_dispatch+0x20"],
-        # Missing lumen_exception_dispatch directly above the stub.
+        # Non-+0x0 symbolized frame directly above the stub (missing dispatcher).
         ["lumen_kernel::sched::tick+0x20", "<unknown>"],
+        ["lumen_kernel::arch::x86_64::apic::eoi+0x4", "lumen_isr_common+0x34"],
         ["lumen_kernel::arch::x86_64::idt::dispatch+0x10", "<unknown>"],
+        # Entry stub at +0x0 above entry stub is still malformed.
+        ["lumen_isr_common+0x0", "<unknown>"],
         # <unknown> anywhere outside the stub position.
         ["<unknown>", "lumen_exception_dispatch+0x18"],
         ["<unknown>", "<unknown>"],

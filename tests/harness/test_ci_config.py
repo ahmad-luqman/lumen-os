@@ -263,12 +263,17 @@ def test_feature_gate_runs_after_failed_scenarios():
     assert "if: ${{ !cancelled() && steps.host-tests.outcome != 'skipped' }}" in host_upload
     assert re.search(r"^          overwrite: true$", host_upload, re.MULTILINE), host_upload
 
-    # Together the two uploads cover status.PR_RESULT_FILES with no overlap.
+    # Together the two uploads cover status.PR_RESULT_FILES with no overlap,
+    # plus retained virtio-rng probe retry logs (#496) on ci-test-results so
+    # retries remain inspectable on green runs.
     host_paths = _upload_paths(host_upload)
     ci_paths = _upload_paths(ci_upload)
     assert set(host_paths).isdisjoint(ci_paths), (host_paths, ci_paths)
+    assert "build/test-results/rng-retries" in ci_paths
+    assert "if-no-files-found: ignore" in ci_upload
     assert set(host_paths) | set(ci_paths) == {
-        f"build/test-results/{name}" for name in status.PR_RESULT_FILES
+        *(f"build/test-results/{name}" for name in status.PR_RESULT_FILES),
+        "build/test-results/rng-retries",
     }
 
     status_job = jobs["status"]
@@ -560,7 +565,9 @@ def assert_heavy_workflow(workflow):
     assert "overwrite: true" in shard_upload
     assert "build/test-results/scenarios-heavy-${{ matrix.shard }}.xml" in shard_upload
     assert "build/test-results/gvisor-report-${{ matrix.shard }}.json" in shard_upload
+    assert re.search(r"^            build/test-results/rng-retries$", shard_upload, re.MULTILINE)
     assert re.search(r"^            build/test-artifacts$", shard_upload, re.MULTILINE)
+    assert "if-no-files-found: ignore" in shard_upload
     assert "uses: actions/download-artifact@v8" in download
     assert "pattern: heavy-junit-${{ github.sha }}-shard-*" in download
     assert "path: build/test-results" in download

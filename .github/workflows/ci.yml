@@ -281,6 +281,7 @@ jobs:
             build/test-results/audit.json
             build/test-results/scenarios.xml
             build/test-results/ktest.tap
+            build/test-results/rng-retries
           overwrite: true
           if-no-files-found: ignore
 

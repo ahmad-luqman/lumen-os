@@ -1399,20 +1399,26 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `crash.py` (crash-report parsing, `backtrace`, `page_walk`, `OVERFLOW` and
   `assert_main_stack_overflow`, accepting allowed interrupt/exception entry
   frames above the recursion frame when an interrupt lands at the guard page —
-  1-frame pre-prologue shapes, or 2+-frame prefixes with the entry stub directly
-  above recursion, `lumen_exception_dispatch` above that, and any symbolized
-  handler frames above, `#492`), `rng.py` (#496: `EgdServer` with request/answer
-  timestamps and `EgdSnapshot`, `check_virtio_rng_probe` classifying boots as
-  `HEALTHY` (requiring positive `INFO  rng: sources:` evidence for `virtio-rng`),
-  `HOST_STALL`, or `FAILED` — requiring >= 1 arrived, answered request for EGD
-  and treating a clean `status 0x0f` timeout on a file/builtin backend as a host
+  1-frame pre-prologue shapes, 2-frame direct-callee `+0x0` shapes above the
+  entry stub, or 2+-frame prefixes with the entry stub directly above recursion,
+  `lumen_exception_dispatch` above that, and any symbolized handler frames
+  above, `#492`), `rng.py` (#496: `EgdServer` with request/answer timestamps and
+  `EgdSnapshot`, `check_virtio_rng_probe` classifying boots as `HEALTHY`
+  (requiring positive `INFO  rng: sources:` evidence for `virtio-rng`),
+  `HOST_STALL`, or `FAILED` — for EGD, baselining firmware reads at
+  `KERNEL_BOOT_LINE` and requiring >= 1 post-baseline arrived, answered request;
+  for file/builtin backends, treating a clean `status 0x0f` timeout as a host
   stall (a known limit: indistinguishable from an intermittent notify/avail race
-  on a single boot), plus `boot_with_virtio_rng`, `boot_for_devices` and
+  on a single boot) — plus `boot_with_virtio_rng`, `boot_for_devices` and
   `boot_with_egd_rng` booting up to `DEFAULT_PROBE_ATTEMPTS` times only on
-  `HOST_STALL`, restoring any writable `blk_image` from a pristine snapshot
-  before retries, and recording every retry via `rng_probe_retries` JUnit
-  properties, retained logs under `build/test-results/rng-retries/`, and
-  `RNG-PROBE-RETRY` on stderr), `audio.py` (wav files as QEMU's
+  `HOST_STALL`, snapshotting/restoring any writable `blk_image` via zero-copy
+  CoW reflink where supported (logging a note without copying up front when
+  reflink is unavailable), and making every retry durable and visible on green
+  CI via `rng_probe_retries` JUnit properties, per-boot retained logs under
+  `build/test-results/rng-retries/<module>/<test>/boot-<k>/attempt-<N>/`
+  (uploaded by `ci-test-results` in `ci.yml` and `heavy-results-*` in
+  `heavy.yml`; TCG re-runs write under `build/test-artifacts-tcg/rng-retries/`),
+  and `RNG-PROBE-RETRY` via `warnings.warn` and stderr), `audio.py` (wav files as QEMU's
   wav audiodev writes them: pitch by zero crossings, Goertzel amplitude),
   `screen.py` (the screen's rows through the serial shell's `term text`, a
   terminal window's through `term text <window>`),
