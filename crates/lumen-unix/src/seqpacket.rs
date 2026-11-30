@@ -25,8 +25,8 @@ use core::fmt;
 
 use crate::{
     DEFAULT_MAX_DGRAM_QLEN, DGRAM_MAX_MSG_OVERHEAD, Datagram, DgramPayload, DgramQueue, DgramRecvOutcome,
-    DgramSendOutcome, DgramSlotStorage, DgramUndelivered, End, Readiness, RecvAncillary, RecvValue, SendBudget,
-    SetSndbufError, ShutdownHow, Ucred,
+    DgramSendOutcome, DgramSlotStorage, DgramUndelivered, End, PendingShutdown, Readiness, RecvAncillary, RecvValue,
+    SendBudget, SetSndbufError, ShutdownHow, Ucred,
 };
 
 /// Minimum valid seqpacket `sndbuf` (`DGRAM_MAX_MSG_OVERHEAD + 1`), ensuring
@@ -332,6 +332,33 @@ impl<F, S> SeqpacketPair<F, S> {
             let _ = self.recv_queue_mut(end).shutdown(ShutdownHow::Write);
             let _ = self.recv_queue_mut(end.peer()).shutdown(ShutdownHow::Read);
         }
+    }
+
+    /// Apply pre-connect client state (`client_sndbuf`, `pending_shutdown`) to
+    /// `End::A` and `server_sndbuf` to `End::B` before enqueuing the pair on a
+    /// [`Listener`](crate::Listener).
+    ///
+    /// Never allocates. On error, leaves both ends untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetSndbufError::Invalid`] if `client_sndbuf` or
+    /// `server_sndbuf` is smaller than [`MIN_SEQPACKET_SNDBUF`].
+    pub fn apply_pre_connect(
+        &mut self,
+        client_sndbuf: usize,
+        server_sndbuf: usize,
+        pending_shutdown: PendingShutdown,
+    ) -> Result<(), SetSndbufError> {
+        if client_sndbuf < MIN_SEQPACKET_SNDBUF || server_sndbuf < MIN_SEQPACKET_SNDBUF {
+            return Err(SetSndbufError::Invalid);
+        }
+        let _ = self.set_sndbuf(End::A, client_sndbuf);
+        let _ = self.set_sndbuf(End::B, server_sndbuf);
+        if let Some(how) = pending_shutdown.how() {
+            self.shutdown(End::A, how);
+        }
+        Ok(())
     }
 
     /// Empty `end`'s receive queue without modifying shutdown, closed, or

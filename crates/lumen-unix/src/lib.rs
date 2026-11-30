@@ -71,8 +71,11 @@
 //!     [`DgramQueue::for_each_queued_fd`], [`SendBudget`] methods, [`DgramPeer`]
 //!     methods, and all readiness/accounting queries.
 //!   - [`Listener::listen`] (returns `NeedStorage` instead of allocating),
-//!     [`Listener::grow_storage`], [`Listener::connect`], [`Listener::accept`],
-//!     [`Listener::close`], [`Listener::pending`], and all readiness queries.
+//!     [`Listener::grow_storage`], [`Listener::connect`],
+//!     [`Listener::connect_with`], [`Listener::accept`], [`Listener::close`],
+//!     [`Listener::pending`], and all readiness queries.
+//!   - [`StreamPair::apply_pre_connect`], [`SeqpacketPair::apply_pre_connect`],
+//!     and [`PendingShutdown`] methods.
 //!   - [`Ancillary::take_fds`], [`TakenFds::next_delivered`], and all drain
 //!     iterators.
 
@@ -171,6 +174,54 @@ impl ShutdownHow {
 
     pub(crate) const fn shuts_write(self) -> bool {
         matches!(self, Self::Write | Self::Both)
+    }
+}
+
+/// Shutdown state recorded before or during `connect(2)` so `shutdown(2)`
+/// survives the transition into a connected [`StreamPair`] or
+/// [`SeqpacketPair`] (Linux v6.12 `net/unix/af_unix.c:3024-3074`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PendingShutdown {
+    rd: bool,
+    wr: bool,
+}
+
+impl PendingShutdown {
+    /// Record an additional shutdown direction (`SHUT_RD`, `SHUT_WR`, or
+    /// `SHUT_RDWR`), OR-ing it into any previously recorded flags.
+    pub const fn record(&mut self, how: ShutdownHow) {
+        if how.shuts_read() {
+            self.rd = true;
+        }
+        if how.shuts_write() {
+            self.wr = true;
+        }
+    }
+
+    /// `true` if `SHUT_RD` (or `SHUT_RDWR`) has been recorded.
+    pub const fn is_read(self) -> bool {
+        self.rd
+    }
+
+    /// `true` if `SHUT_WR` (or `SHUT_RDWR`) has been recorded.
+    pub const fn is_write(self) -> bool {
+        self.wr
+    }
+
+    /// `true` if both `SHUT_RD` and `SHUT_WR` have been recorded.
+    pub const fn is_both(self) -> bool {
+        self.rd && self.wr
+    }
+
+    /// Combined [`ShutdownHow`] to apply when connecting, or `None` if neither
+    /// direction was shut down.
+    pub const fn how(self) -> Option<ShutdownHow> {
+        match (self.rd, self.wr) {
+            (false, false) => None,
+            (true, false) => Some(ShutdownHow::Read),
+            (false, true) => Some(ShutdownHow::Write),
+            (true, true) => Some(ShutdownHow::Both),
+        }
     }
 }
 

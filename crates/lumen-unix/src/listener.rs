@@ -321,15 +321,42 @@ impl<C> Listener<C> {
     ///
     /// Never allocates.
     pub fn connect(&mut self, conn: C) -> ConnectOutcome<C> {
+        let Ok(outcome) = self.connect_with(conn, |_| Ok::<(), core::convert::Infallible>(()));
+        outcome
+    }
+
+    /// Check whether this listener can admit another pending connection, and if
+    /// so invoke `prepare` on `conn` **before** enqueuing it on the accept
+    /// queue (`unix_stream_connect`).
+    ///
+    /// - Returns `Ok(ConnectOutcome::Refused(conn))` without calling `prepare`
+    ///   if the listener is closed.
+    /// - Returns `Ok(ConnectOutcome::WouldBlock(conn))` without calling
+    ///   `prepare` if the backlog is full.
+    /// - If `prepare` returns `Err(err)`, the connection is not enqueued and
+    ///   `Err((err, conn))` is returned so the caller can drop `conn` outside
+    ///   locks.
+    /// - If `prepare` returns `Ok(())`, enqueues `conn` and returns
+    ///   `Ok(ConnectOutcome::Queued)`.
+    ///
+    /// Never allocates.
+    pub fn connect_with<E>(
+        &mut self,
+        mut conn: C,
+        prepare: impl FnOnce(&mut C) -> Result<(), E>,
+    ) -> Result<ConnectOutcome<C>, (E, C)> {
         if self.closed {
-            return ConnectOutcome::Refused(conn);
+            return Ok(ConnectOutcome::Refused(conn));
         }
         if self.is_full() {
-            return ConnectOutcome::WouldBlock(conn);
+            return Ok(ConnectOutcome::WouldBlock(conn));
+        }
+        if let Err(err) = prepare(&mut conn) {
+            return Err((err, conn));
         }
         debug_assert!(self.queue.len() < self.queue.capacity());
         self.queue.push_back(conn);
-        ConnectOutcome::Queued
+        Ok(ConnectOutcome::Queued)
     }
 
     /// Dequeue the oldest pending connection in FIFO order (`unix_accept`).

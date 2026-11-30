@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lumen_unix::{
     AcceptOutcome, Ancillary, ByteStorage, ConnectOutcome, Datagram, DgramPayload, DgramQueue, DgramRecvOutcome,
-    DgramSendOutcome, DgramSlotStorage, End, ListenError, Listener, ListenerStorage, SOMAXCONN, SegmentStorage,
-    SendBudget, SeqpacketPair, SeqpacketRecvOutcome, ShutdownHow, StreamPair, StreamRecvOutcome, StreamSendOutcome,
-    Ucred,
+    DgramSendOutcome, DgramSlotStorage, End, ListenError, Listener, ListenerStorage, PendingShutdown, SOMAXCONN,
+    SegmentStorage, SendBudget, SeqpacketPair, SeqpacketRecvOutcome, ShutdownHow, StreamPair, StreamRecvOutcome,
+    StreamSendOutcome, Ucred,
 };
 
 struct Counting;
@@ -221,7 +221,14 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
         drop(old_slots);
 
         // --- Listener growth zero-allocation case: unconditionally assert NeedStorage(11) ---
-        assert_eq!(listener.connect(0), ConnectOutcome::Queued);
+        assert_eq!(
+            listener.connect_with(0, |c| {
+                *c += 0;
+                Ok::<(), ()>(())
+            }),
+            Ok(ConnectOutcome::Queued)
+        );
+        assert_eq!(listener.connect_with(42, |_| Err(())), Err(((), 42)));
         assert_eq!(listener.listen(10, SOMAXCONN), Err(ListenError::NeedStorage(11)));
         let old_l = listener.grow_storage(spare_listener);
         assert_eq!(listener.listen(10, SOMAXCONN), Ok(false));
@@ -257,8 +264,10 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
         assert_eq!(full_len, 7);
         drop(reclaimed);
         assert_eq!(seq.send(End::B, s2), DgramSendOutcome::Sent(7));
-        assert_eq!(seq.set_sndbuf(End::A, 1024), Ok(false));
-        seq.shutdown(End::A, ShutdownHow::Write);
+        let mut pending_shut = PendingShutdown::default();
+        pending_shut.record(ShutdownHow::Write);
+        assert_eq!(seq.apply_pre_connect(1024, 1024, pending_shut), Ok(()));
+        assert_eq!(pair.apply_pre_connect(256, 256, PendingShutdown::default()), Ok(()));
         let mut s_undel = seq.close(End::A);
         assert!(s_undel.had_dropped());
         while s_undel.pop_next().is_some() {}

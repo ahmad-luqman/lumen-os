@@ -36,7 +36,7 @@ use core::fmt;
 use core::mem;
 
 use crate::ring::{ByteRing, ByteStorage, grow_deque, try_deque};
-use crate::{Ancillary, NoMemory, Readiness, RecvAncillary, ShutdownHow, Ucred};
+use crate::{Ancillary, NoMemory, PendingShutdown, Readiness, RecvAncillary, ShutdownHow, Ucred};
 
 /// Default pre-allocated segment-metadata slots per direction.
 ///
@@ -879,6 +879,33 @@ impl<F> StreamPair<F> {
             self.end_state_mut(end).send_shutdown = true;
             self.end_state_mut(end.peer()).recv_shutdown = true;
         }
+    }
+
+    /// Apply pre-connect client state (`client_sndbuf`, `pending_shutdown`) to
+    /// `End::A` and `server_sndbuf` to `End::B` before enqueuing the pair on a
+    /// [`Listener`](crate::Listener).
+    ///
+    /// Never allocates. On error, leaves both ends untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SetSndbufError::Invalid`] if `client_sndbuf` or
+    /// `server_sndbuf` is smaller than [`MIN_STREAM_SNDBUF`].
+    pub fn apply_pre_connect(
+        &mut self,
+        client_sndbuf: usize,
+        server_sndbuf: usize,
+        pending_shutdown: PendingShutdown,
+    ) -> Result<(), SetSndbufError> {
+        if client_sndbuf < MIN_STREAM_SNDBUF || server_sndbuf < MIN_STREAM_SNDBUF {
+            return Err(SetSndbufError::Invalid);
+        }
+        let _ = self.set_sndbuf(End::A, client_sndbuf);
+        let _ = self.set_sndbuf(End::B, server_sndbuf);
+        if let Some(how) = pending_shutdown.how() {
+            self.shutdown(End::A, how);
+        }
+        Ok(())
     }
 
     /// Empty `end`'s receive queue without modifying shutdown, closed, or
