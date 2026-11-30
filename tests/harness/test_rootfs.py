@@ -347,15 +347,16 @@ def test_run_options_and_cmd_run_accept_rootfs(tmp_path, monkeypatch):
     inherited = {"MAKEFLAGS", "MFLAGS", "MAKELEVEL", "MAKEOVERRIDES", "SCENARIO_JOBS"}
     clean_env = {k: v for k, v in os.environ.items() if k not in inherited}
 
-    dry_scenarios = subprocess.run(
-        ["make", "-n", "-W", "tools/mkrootfs.sh", "-C", str(REPO_ROOT), "test-scenarios"],
-        capture_output=True,
-        text=True,
-        check=False,
-        env=clean_env,
-    )
-    assert dry_scenarios.returncode == 0, dry_scenarios.stderr
-    assert "tools/mkrootfs.sh build/alpine-rootfs.ext4" in dry_scenarios.stdout
+    for trigger in ("tools/mkrootfs.sh", "tools/ext4-image.sh"):
+        dry_scenarios = subprocess.run(
+            ["make", "-n", "-W", trigger, "-C", str(REPO_ROOT), "test-scenarios"],
+            capture_output=True,
+            text=True,
+            check=False,
+            env=clean_env,
+        )
+        assert dry_scenarios.returncode == 0, dry_scenarios.stderr
+        assert "tools/mkrootfs.sh build/alpine-rootfs.ext4" in dry_scenarios.stdout
 
     dry_run = subprocess.run(
         ["make", "-n", "-C", str(REPO_ROOT), "run", "ROOTFS=1"],
@@ -440,6 +441,7 @@ def test_rootfs_cli_main_exit_codes(tmp_path, monkeypatch, capsys):
     assert "expected PT_INTERP" in err
 
 
+EXT4_IMAGE = REPO_ROOT / "tools" / "ext4-image.sh"
 SIGNED_HASH = REPO_ROOT / "tools" / "ext4-signed-hash.sh"
 UNSIGNED_IMAGE = REPO_ROOT / "kernel" / "src" / "vfs" / "testdata" / "unsigned-hash.ext4"
 S_FLAGS_AT = 1024 + 0x160
@@ -583,7 +585,7 @@ def _mkrootfs_with_unsigned_mke2fs(tmp_path: Path, stage_extra=None, index: bool
     mke2fs, e2fsck, debugfs = _e2fsprogs()
     tools = tmp_path / "tools"
     tools.mkdir()
-    for name in ("mkrootfs.sh", "ext4-signed-hash.sh"):
+    for name in ("mkrootfs.sh", "ext4-image.sh", "ext4-signed-hash.sh"):
         shutil.copy2(REPO_ROOT / "tools" / name, tools / name)
     mini = tmp_path / "build" / "deps" / "alpine-minirootfs"
     (mini / "lib").mkdir(parents=True)
@@ -683,8 +685,147 @@ def test_mkrootfs_fails_on_a_directory_indexed_by_the_unsigned_hash(tmp_path):
     )
     assert proc.returncode == 1, proc.stderr
     assert "had unsigned directory hashes (s_flags 2); set s_flags to 1" in proc.stderr
-    assert "mkrootfs: e2fsck -fn failed on the image" in proc.stderr
+    assert "ext4-image: e2fsck -fn failed on the image" in proc.stderr
     assert "#308" in proc.stderr
+    assert not out.exists()
+
+
+def test_ext4_image_builds_deterministic_image_with_and_without_inodes(tmp_path):
+    """#530: tools/ext4-image.sh builds byte-identical ext4 images regardless
+    of staged mtimes, honors label/UUID/size and optional -N inodes, sets the
+    #248 feature set and #308 signed hash flag, normalizes inode ownership and
+    timestamps, passes e2fsck -fn, and cleans up temporaries."""
+    _, e2fsck, debugfs = _e2fsprogs()
+    stage = tmp_path / "stage"
+    (stage / "dir").mkdir(parents=True)
+    f = stage / "dir" / "hello.txt"
+    f.write_bytes(b"hello ext4\n")
+    (stage / "dir" / "link.txt").symlink_to("hello.txt")
+
+    env = {**os.environ, "TMPDIR": str(tmp_path)}
+    check = subprocess.run(
+        ["bash", str(EXT4_IMAGE), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert check.returncode == 0, check.stderr
+
+    uuid = "4c756d65-6e2d-5300-8000-000000000001"
+    img1 = tmp_path / "one.ext4"
+    img2 = tmp_path / "two.ext4"
+    os.utime(f, (1600000000, 1600000000))
+    p1 = subprocess.run(
+        ["bash", str(EXT4_IMAGE), str(stage), str(img1), "lumen-test", uuid, "4M"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert p1.returncode == 0, p1.stderr
+
+    os.utime(f, (1750000000, 1750000000))
+    p2 = subprocess.run(
+        ["bash", str(EXT4_IMAGE), str(stage), str(img2), "lumen-test", uuid, "4M"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert p2.returncode == 0, p2.stderr
+    assert img1.read_bytes() == img2.read_bytes()
+    rootfs.e2fsck_check(img1, e2fsck=e2fsck)
+
+    stats = rootfs.debugfs(img1, "stats", tool=debugfs)
+    assert re.search(r"^Filesystem volume name:\s+lumen-test$", stats, re.MULTILINE)
+    assert re.search(rf"^Filesystem UUID:\s+{uuid}$", stats, re.MULTILINE)
+    assert re.search(r"^Reserved block count:\s+0$", stats, re.MULTILINE)
+    assert re.search(r"^Filesystem flags:\s+signed_directory_hash\s*$", stats, re.MULTILINE)
+    features = re.search(r"^Filesystem features:\s+(.*?)\s*$", stats, re.MULTILINE)[1]
+    assert features.split() == [
+        "ext_attr",
+        "resize_inode",
+        "dir_index",
+        "filetype",
+        "extent",
+        "64bit",
+        "flex_bg",
+        "sparse_super",
+        "large_file",
+        "huge_file",
+        "dir_nlink",
+        "extra_isize",
+    ]
+    stat_file = rootfs.debugfs(img1, "stat /dir/hello.txt", tool=debugfs)
+    assert re.search(r"User:\s+0\s+Group:\s+0\b", stat_file)
+    times = re.findall(r"^\s*(c|a|m|cr)time: (0x[0-9a-f]+)", stat_file, re.MULTILINE)
+    assert {t for _, t in times} == {"0x6553f100"}, stat_file
+
+    # Optional 6th argument sets -N <inodes>.
+    img_inodes = tmp_path / "inodes.ext4"
+    p3 = subprocess.run(
+        ["bash", str(EXT4_IMAGE), str(stage), str(img_inodes), "lumen-test", uuid, "4M", "512"],
+        capture_output=True,
+        text=True,
+        check=False,
+        env=env,
+    )
+    assert p3.returncode == 0, p3.stderr
+    stats_inodes = rootfs.debugfs(img_inodes, "stats", tool=debugfs)
+    assert int(re.search(r"^Inode count:\s+(\d+)", stats_inodes, re.MULTILINE)[1]) == 512
+
+    assert not [p for p in tmp_path.iterdir() if p.name.startswith("lumen-ext4-image")]
+    assert not [p for p in tmp_path.iterdir() if ".tmp." in p.name]
+
+
+def test_ext4_image_rejects_invalid_arguments_and_missing_stage(tmp_path):
+    """#530: tools/ext4-image.sh validates arguments, stage directory, inode
+    count, and LUMEN_E2FSPROGS_SBIN without writing an output image."""
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    out = tmp_path / "out.ext4"
+    uuid = "4c756d65-6e2d-5300-8000-000000000002"
+
+    bad_argc = subprocess.run(
+        ["bash", str(EXT4_IMAGE), str(stage), str(out)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert bad_argc.returncode == 2
+    assert "usage:" in bad_argc.stderr
+
+    missing_stage = subprocess.run(
+        ["bash", str(EXT4_IMAGE), str(tmp_path / "nope"), str(out), "lbl", uuid, "4M"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert missing_stage.returncode == 1
+    assert "stage directory not found" in missing_stage.stderr
+
+    for bad_inodes in ("0", "abc", "-5"):
+        res = subprocess.run(
+            ["bash", str(EXT4_IMAGE), str(stage), str(out), "lbl", uuid, "4M", bad_inodes],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        assert res.returncode == 1, bad_inodes
+        assert "invalid inode count" in res.stderr
+
+    empty_sbin = tmp_path / "empty-sbin"
+    empty_sbin.mkdir()
+    bad_env = {**os.environ, "LUMEN_E2FSPROGS_SBIN": str(empty_sbin)}
+    for argv in (
+        ["bash", str(EXT4_IMAGE), "--check"],
+        ["bash", str(EXT4_IMAGE), str(stage), str(out), "lbl", uuid, "4M"],
+    ):
+        res = subprocess.run(argv, capture_output=True, text=True, check=False, env=bad_env)
+        assert res.returncode == 1
+        assert "LUMEN_E2FSPROGS_SBIN" in res.stderr
+
     assert not out.exists()
 
 

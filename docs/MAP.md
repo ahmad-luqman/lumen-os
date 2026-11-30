@@ -1646,10 +1646,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `.github/workflows/syscall-census.yml` (#451): unattended Docker/Podman strace
   census on pinned stock Alpine 3.21 x86-64 generating `tests/linux/m8-census.toml`
   and `tests/linux/m9-census.toml`.
-- `tools/mkrootfs.sh`, `tools/mkrootfs-dev.sh`, `tools/linux-m7/`,
-  `tools/linux-m8/`, `tools/linux-m9/`: deterministic `build/alpine-rootfs.ext4`
-  assembly (`s_flags` saying signed directory hashes on every host,
-  `tools/ext4-signed-hash.sh`, #308); `tools/mkrootfs-dev.sh` (`make
+- `tools/ext4-image.sh`, `tools/mkrootfs.sh`, `tools/mkrootfs-dev.sh`,
+  `tools/mkrootfs-gvisor.sh`, `tools/linux-m7/`, `tools/linux-m8/`,
+  `tools/linux-m9/`: `tools/ext4-image.sh` (#530) is the shared deterministic
+  ext4 image builder (`--check` for matched e2fsprogs discovery, bottom-up
+  fixed-epoch mtimes, #248 `mke2fs` flags with optional `-N` inode count,
+  `tools/ext4-signed-hash.sh` #308 signed directory hashes, `debugfs` inode
+  uid/gid/ctime/atime normalization, `e2fsck -fn` with the #308 hint, and
+  atomic rename) called by `tools/mkrootfs.sh` (`build/alpine-rootfs.ext4`),
+  `tools/mkrootfs-dev.sh` (`build/alpine-dev.ext4`), and
+  `tools/mkrootfs-gvisor.sh` (`build/alpine-gvisor.ext4`); `tools/mkrootfs-dev.sh` (`make
   rootfs-dev`, #344) builds `build/alpine-dev.ext4` from the minirootfs,
   `build/linux/*`, and the Alpine v3.21 closure of `gcc`, `g++`, `make`,
   `musl-dev`, `binutils`, `git`, `sqlite`, `vim`, plus M9's `curl`,

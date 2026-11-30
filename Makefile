@@ -191,7 +191,7 @@ $(BUILD)/lumen-ktest.iso: $(BUILD)/lumen-kernel-ktest $(ISO_DEPS)
 
 iso: $(BUILD)/lumen.iso $(BUILD)/lumen-qemutest.iso $(BUILD)/lumen-ktest.iso ## Build all bootable ISOs
 
-$(BUILD)/alpine-rootfs.ext4: tools/mkrootfs.sh tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version $(LINUX_TEST_BINS)
+$(BUILD)/alpine-rootfs.ext4: tools/mkrootfs.sh tools/ext4-image.sh tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version $(LINUX_TEST_BINS)
 	tools/mkrootfs.sh $@
 
 rootfs: $(BUILD)/alpine-rootfs.ext4 ## Build deterministic Alpine minirootfs ext4 image
@@ -295,7 +295,7 @@ deps-dev: ## Download the Alpine developer image's pinned packages (tools/alpine
 	@mkdir -p $(BUILD)/deps/alpine-packages
 	@cmp -s tools/alpine-packages.lock $(BUILD)/deps/alpine-packages/.lock || cp tools/alpine-packages.lock $(BUILD)/deps/alpine-packages/.lock
 
-$(BUILD)/alpine-dev.ext4: tools/mkrootfs-dev.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-packages/.lock $(BUILD)/deps/alpine-minirootfs/.version $(LINUX_TEST_BINS)
+$(BUILD)/alpine-dev.ext4: tools/mkrootfs-dev.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-packages/.lock $(BUILD)/deps/alpine-minirootfs/.version $(LINUX_TEST_BINS)
 	tools/mkrootfs-dev.sh $@
 
 rootfs-dev: $(BUILD)/alpine-dev.ext4 ## Build the deterministic Alpine developer image (gcc, g++, make, git, sqlite3, vim, curl, python3, ruby) for M8/M9's gates
@@ -326,7 +326,7 @@ gvisor-tests: deps-zig ## Fetch pinned gVisor/gtest/Abseil; cross-build static x
 # #490: deterministic Alpine minirootfs + pinned gVisor socket binaries
 # (build/alpine-gvisor.ext4). Separate from `rootfs`/`rootfs-dev` and `test`.
 .PHONY: rootfs-gvisor
-$(BUILD)/alpine-gvisor.ext4: tools/mkrootfs-gvisor.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version $(wildcard $(BUILD)/gvisor-tests/tests.txt $(BUILD)/gvisor-tests/build-report.json)
+$(BUILD)/alpine-gvisor.ext4: tools/mkrootfs-gvisor.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version $(wildcard $(BUILD)/gvisor-tests/tests.txt $(BUILD)/gvisor-tests/build-report.json)
 	tools/mkrootfs-gvisor.sh $@
 
 rootfs-gvisor: $(BUILD)/alpine-gvisor.ext4 ## Build deterministic Alpine gVisor test image (build/alpine-gvisor.ext4)
