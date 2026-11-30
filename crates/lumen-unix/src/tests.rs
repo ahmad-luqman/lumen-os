@@ -2362,6 +2362,48 @@ fn recv_with_copy_fault_matches_linux_across_stream_dgram_and_seqpacket() {
         assert_eq!(&rest[..5], b"world");
     }
 
+    // 1c. Fault partway through a later fd-less segment after an earlier one
+    //     copied cleanly (different creds keep them in two separate segments):
+    //     total_bytes accumulates across both segments (3 + 2 = 5), leaving
+    //     "fgh" (3 bytes in 1 segment) queued.
+    {
+        let mut pair = StreamPair::<u32>::try_new(DEFAULT_SNDBUF).unwrap();
+        assert_eq!(pair.send(End::A, b"abc", Ucred::new(1, 0, 0), None), StreamSendOutcome::Sent(3));
+        assert_eq!(pair.send(End::A, b"defgh", Ucred::new(2, 0, 0), None), StreamSendOutcome::Sent(5));
+        assert_eq!(pair.segment_count(End::A), 2);
+
+        let mut out = [0u8; 8];
+        let outcome = pair
+            .recv_with(End::B, 8, false, false, |off, s1, s2| {
+                if off == 0 {
+                    out[..s1.len()].copy_from_slice(s1);
+                    out[s1.len()..s1.len() + s2.len()].copy_from_slice(s2);
+                    Ok(())
+                } else {
+                    out[off..off + 2].copy_from_slice(&s1[..2]);
+                    Err((2, "efault"))
+                }
+            })
+            .expect("earlier segment + prefix of second fd-less segment succeed");
+        let StreamRecvOutcome::Data { bytes, ancillary, faulted, .. } = outcome else {
+            panic!("expected partial multi-segment data");
+        };
+        assert_eq!(bytes, 5);
+        assert!(faulted);
+        assert!(ancillary.is_none());
+        assert_eq!(&out[..5], b"abcde");
+        assert_eq!(pair.readable_bytes(End::B), 3);
+        assert_eq!(pair.segment_count(End::A), 1);
+
+        let mut rest = [0u8; 8];
+        let StreamRecvOutcome::Data { bytes, faulted, .. } = pair.recv(End::B, &mut rest, false, false) else {
+            panic!("expected remaining bytes");
+        };
+        assert_eq!(bytes, 3);
+        assert!(!faulted);
+        assert_eq!(&rest[..3], b"fgh");
+    }
+
     // 2. SOCK_STREAM multi-segment fault + ring wraparound + trailing segment:
     //    seg0 = "01234567" (no fd, spans ring wrap), seg1 = "WXYZ" + fd, seg2 = "TAIL" (no fd).
     //    Fault on seg1 stops immediately (does not touch seg2), returning 8 bytes with

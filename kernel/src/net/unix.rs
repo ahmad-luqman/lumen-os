@@ -1443,6 +1443,7 @@ struct SeqpacketDequeue<S, R> {
 
 /// State extracted from a datagram or seqpacket message discarded on a
 /// non-peek user-copy fault, to be refunded, woken, and drained after Lock 0.
+#[must_use = "discarded message holds sender budget and rights that must be refunded and drained"]
 struct DiscardedMsg<S, R> {
     full_len: usize,
     sender: S,
