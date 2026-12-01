@@ -1906,9 +1906,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   sparse reservations, VMA fault scaling, 1/4-CPU mprotect, non-sparse ext4
   reads beyond RAM, and 1 GiB populated fork/exec. `tools/linux-m10/mm_scale.c`
   owns the guest probes, built offline with pinned Zig and injected only into
-  per-test images (not the developer image). MM_SCALE JSON lines and
-  mm-scale.jsonl preserve measurements and incomplete outcomes; unavailable
-  kernel-only counters are explicit, aggregate costs are not isolated costs,
+  per-test images (not the developer image), removed after QEMU closes. Sparse
+  probe IDs are sparse_census/sparse_4g/sparse_8g/sparse_32g. Persistent JSONL in
+  `build/test-results/mm-scale/` is uploaded by heavy results even on green runs;
+  stdout is captured and the per-test artifact copy survives only failures.
+  `tools/harness/lumen_harness/mm_scale.py` and `tests/harness/test_mm_scale.py`
+  own transcript verdicts: crashes, unexpected signals, malformed/incomplete
+  runs fail after recording outcomes; SIGKILL and sparse ENOMEM record capacity
+  limits. Only heavy shard 1 runs these cases. Allocator metadata uses bitmap
+  covered span (including storage rounding), not guest RAM. VMA counts are
+  intended counts assuming no merging. Unavailable counters are explicit;
+  aggregate costs are not isolated costs.
+
   `test_alpine.py` (Alpine minirootfs coreutils plus M8's D1 `ash` #393,
   D2 `gcc`/`g++`/`make` #394, D3 `git`/`sqlite3` and `vim` over `ptyrun`
   #395 gates, M9's D1 `apk`/`curl` HTTPS gate #487, D2 `python3`

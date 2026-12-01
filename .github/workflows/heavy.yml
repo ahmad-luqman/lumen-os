@@ -207,6 +207,7 @@ jobs:
             build/test-results/scenarios-heavy-${{ matrix.shard }}.xml
             build/test-results/gvisor-report-${{ matrix.shard }}.json
             build/test-results/rng-retries
+            build/test-results/mm-scale
             build/test-artifacts
           if-no-files-found: ignore
 
