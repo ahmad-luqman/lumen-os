@@ -1814,7 +1814,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   Go file proxy, Cargo vendor/proc-macro/build script, npm local tarball, C++20.
   `tools/runtime-sources.py` generates deterministic archives and verifies every
   source/artifact against `sources.lock`; its explicit `lock` command refreshes
-  pins after deliberate edits. Unknown source files are refused with cleanup advice;
+  pins and discovers new sources after deliberate edits, excluding generated artifacts
+  and build outputs. Check/stage/files refuse unknown files with cleanup or re-lock advice;
   Make reads the same explicit source list from the lock. Both APK locks are
   checked against the durable mirror; upload runtime APKs with
   `tools/mirror-alpine-packages.sh upload tools/alpine-runtimes.lock build/deps/alpine-runtimes`.
@@ -1826,12 +1827,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   image size and the heavy job's 1200-second budget. `fits_native_budget` is
   evidence only, not a job failure; workload timeouts/setup failures fail the job
   and retain JSON rows and per-run logs. The timeout is configurable with
-  `LUMEN_RUNTIME_TIMEOUT_SECONDS` (default 1200). Guest RAM and KVM/TCG
+  `LUMEN_RUNTIME_TIMEOUT_SECONDS` (default 300 seconds: eight runs fit in 40 minutes plus setup).
+  The matrix is prewritten with `not_run` rows before container setup, so interrupted
+  runs retain rows for workloads that never start. Guest RAM and KVM/TCG
   timings remain unmeasured, not inferred from container results.
   `.github/workflows/runtime-feasibility.yml` uploads the measurements for the
   lead to post on #579. `tests/harness/test_rootfs_runtimes.py` uses tiny APK
   fixtures by default; `LUMEN_TEST_RUNTIME_IMAGE=1` requires the real downloaded
-  closure and compares two full builds to `build/alpine-runtimes.ext4` in that workflow.
+  closure and makes three full builds (one under umask 077), comparing them with
+  each other and the first with `build/alpine-runtimes.ext4` in that workflow.
 - `tools/ext4-image.sh`, `tools/mkrootfs.sh`, `tools/mkrootfs-dev.sh`,
   `tools/mkrootfs-gvisor.sh`, `tools/linux-m7/`, `tools/linux-m8/`,
   `tools/linux-m9/`: `tools/ext4-image.sh` (#530) is the shared deterministic

@@ -3524,16 +3524,34 @@ def test_mirror_accepts_runtime_lock_without_local_apks(tmp_path):
     for stem in FIXTURE_APKS:
         _asset(state, stem)
     lock = script.parent / "alpine-runtimes.lock"
-    shutil.copyfile(script.parent / "alpine-packages.lock", lock)
-    proc = _run_mirror(script, state, gh, "check", str(lock), str(tmp_path / "absent"))
+    data = b"runtime-only package"
+    sha = hashlib.sha256(data).hexdigest()
+    lock.write_text(
+        (script.parent / "alpine-packages.lock").read_text() + f"runtime-only 1-r0 main {sha}\n"
+    )
+    directory = script.parent.parent / "build/deps/alpine-runtimes"
+    proc = _run_mirror(script, state, gh, "check", str(lock))
+    assert proc.returncode == 1
+    assert "runtime-only-1-r0.apk" in proc.stderr
+    assert "make deps-runtimes" in proc.stderr
+    assert f"upload {lock} {directory}" in proc.stderr
+    (state / "assets" / f"{sha}.apk").write_bytes(data)
+    proc = _run_mirror(script, state, gh, "check", str(lock))
     assert proc.returncode == 0, proc.stderr
 
 
-def test_mirror_upload_accepts_runtime_lock_and_directory(tmp_path):
-    script, state, gh = _mirror_tree(tmp_path)
+@pytest.mark.parametrize("explicit", [False, True])
+def test_mirror_upload_accepts_runtime_lock_and_directory(tmp_path, explicit):
+    script, state, gh = _mirror_tree(tmp_path, fetched=False)
     lock = script.parent / "alpine-runtimes.lock"
-    shutil.copyfile(script.parent / "alpine-packages.lock", lock)
-    directory = tmp_path / "runtime-apks"
-    shutil.copytree(script.parent.parent / "build/deps/alpine-packages", directory)
-    proc = _run_mirror(script, state, gh, "upload", str(lock), str(directory))
+    directory = (
+        tmp_path / "runtime-apks"
+        if explicit
+        else script.parent.parent / "build/deps/alpine-runtimes"
+    )
+    data = b"runtime-only package"
+    lock.write_text(_fixture_lock(directory, apks={"runtime-only-1-r0": data}))
+    args = [str(lock), str(directory)] if explicit else [str(lock)]
+    proc = _run_mirror(script, state, gh, "upload", *args)
     assert proc.returncode == 0, proc.stderr
+    assert (state / "assets" / f"{hashlib.sha256(data).hexdigest()}.apk").read_bytes() == data

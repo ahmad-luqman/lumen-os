@@ -644,7 +644,7 @@ def test_heavy_target_preserves_pr_evidence_and_propagates_errors(tmp_path):
         '<testsuite><properties><property name="commit" value="head"/></properties></testsuite>'
     )
     makefile = (REPO_ROOT / "Makefile").read_text()
-    heavy = makefile[makefile.index(".PHONY: test-heavy\n") :]
+    heavy = makefile[makefile.index(".PHONY: test-heavy\n") : makefile.index("# M10 runtime image")]
     results = tmp_path / "build/test-results"
     results.mkdir(parents=True)
     for name in ("scenarios.xml", "ktest.tap"):

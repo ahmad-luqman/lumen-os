@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Shared host-only Alpine image assembly; callers set ROOT, LOCK, APK_DIR and STAGE.
+# Shared host-only Alpine image assembly; callers set ROOT, LOCK, APK_DIR,
+# MINIROOTFS and IMAGE_NAME. stage_alpine and read_image_size also require STAGE.
 require_minirootfs() {
     if [[ ! -f "$MINIROOTFS/.version" || ! -e "$MINIROOTFS/lib/ld-musl-x86_64.so.1" || ! -x "$MINIROOTFS/bin/busybox" ]]; then
         echo "$IMAGE_NAME: Alpine minirootfs not found in $MINIROOTFS; run \`make deps\` (or tools/fetch-deps.sh)" >&2

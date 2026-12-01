@@ -352,7 +352,13 @@ deps-runtimes: ## Fetch the sha256-pinned M10 runtime packages
 	tools/fetch-alpine-packages.sh tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes
 	@cmp -s tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes/.lock || cp tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes/.lock
 
-$(BUILD)/alpine-runtimes.ext4: tools/mkrootfs-runtimes.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/ext4-signed-hash.sh tools/alpine-lock.py tools/runtime-sources.py $(shell python3 tools/runtime-sources.py files) $(BUILD)/deps/alpine-runtimes/.lock $(BUILD)/deps/alpine-minirootfs/.version
+# GNU make 3.81 (macOS) lacks .SHELLSTATUS. files prints only after validation.
+RUNTIME_SOURCE_FILES := $(shell python3 tools/runtime-sources.py files)
+ifeq ($(strip $(RUNTIME_SOURCE_FILES)),)
+$(error Runtime source list failed; run python3 tools/runtime-sources.py check for details)
+endif
+
+$(BUILD)/alpine-runtimes.ext4: tools/mkrootfs-runtimes.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/ext4-signed-hash.sh tools/alpine-lock.py tools/runtime-sources.py $(RUNTIME_SOURCE_FILES) $(BUILD)/deps/alpine-runtimes/.lock $(BUILD)/deps/alpine-minirootfs/.version
 	tools/mkrootfs-runtimes.sh $@
 
 rootfs-runtimes: $(BUILD)/alpine-runtimes.ext4 ## Build the deterministic M10 runtime image with offline sources

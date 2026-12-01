@@ -25,9 +25,11 @@ image = Path("build/alpine-runtimes.ext4")
 inputs = [Path("tools/alpine-runtimes.lock"), Path("tools/runtimes/sources.lock"),
           Path("tools/runtime-sources.py"), Path("tools/alpine-lock.py"),
           Path("tools/alpine-image-lib.sh"), Path("tools/mkrootfs-runtimes.sh"),
-          Path("tools/ext4-image.sh"), Path("tools/ext4-signed-hash.sh")]
+          Path("tools/ext4-image.sh"), Path("tools/ext4-signed-hash.sh"),
+          Path("build/deps/alpine-minirootfs/.version"),
+          Path("build/deps/alpine-runtimes/.lock")]
 inputs += [sources.SOURCES / name for name in sources.source_names()]
-if not image.is_file() or any(p.stat().st_mtime_ns >= image.stat().st_mtime_ns for p in inputs):
+if not image.is_file() or any(not p.is_file() or p.stat().st_mtime_ns >= image.stat().st_mtime_ns for p in inputs):
     raise SystemExit("runtime image missing or stale: run make rootfs-runtimes first")
 print(image.stat().st_size)
 PYCODE
@@ -36,11 +38,21 @@ PYCODE
 SOURCES=$(mktemp -d)
 trap 'rm -rf "$SOURCES"' EXIT
 "$PYTHON" tools/runtime-sources.py stage "$SOURCES/m10"
+# Seed the complete matrix before setup; interruption leaves unstarted rows visible.
+"$PYTHON" - "$OUT" <<'PYCODE'
+import json, sys
+from pathlib import Path
+for ram in (2, 4):
+    for workload in ("go", "rust", "node", "cpp"):
+        (Path(sys.argv[1]) / f"{workload}-{ram}g.json").write_text(json.dumps(
+            dict(workload=workload, ram_gib=ram, stage="not_run", exit_status=None)) + "\n")
+PYCODE
 docker pull --platform linux/amd64 "$IMAGE"
 # fits_native_budget is evidence only; workload/setup failures still fail the job.
 failed=0
 run_workload() {
     local status=0
+    rm -f "$OUT/$1-${2}g.json"
     docker_run "$@" 2>&1 | tee "$OUT/$1-${2}g.log" || status=$?
     if [[ ! -s "$OUT/$1-${2}g.json" ]]; then
         [[ $status -ne 0 ]] || status=1
@@ -58,7 +70,7 @@ docker_run() {
             apk add --no-network --allow-untrusted $apks
             cp -a /sources /work
             python3 /measure.py --output "/out/$1-${2}g.json" --image-size "$3" --ram-gib "$2" --timeout-seconds "$4" sh /work/run.sh "$1"
-        ' sh "$workload" "$ram" "$SIZE" "${LUMEN_RUNTIME_TIMEOUT_SECONDS:-1200}"
+        ' sh "$workload" "$ram" "$SIZE" "${LUMEN_RUNTIME_TIMEOUT_SECONDS:-300}"
 }
 for ram in 2 4; do
     for workload in go rust node cpp; do

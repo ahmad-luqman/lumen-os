@@ -22,7 +22,8 @@ sha256 is recorded: its length to the index's `S:`, its control segment to
 `build/deps/alpine-packages/`, where `tools/fetch-alpine-packages.sh` would
 put them.
 
-`stage` and `size` are `tools/mkrootfs-dev.sh`'s: `stage` checks every locked
+`stage` and `size` serve both `tools/mkrootfs-dev.sh` and
+`tools/mkrootfs-runtimes.sh`, with any selected lock: `stage` checks every locked
 `.apk`'s sha256, then extracts each one's data segment only (never its install
 scripts; a package carrying any is refused unless `HANDLED_SCRIPTS` says how
 the image reproduces them) into a staged root; `size` works out the image's

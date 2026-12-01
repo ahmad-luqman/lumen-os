@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Fetch every .apk in the selected lock, sha256-checked, into the selected directory.
-# Defaults preserve the M8/M9 developer image; M10 supplies its runtime lock/directory.
+# The default directory follows the lock: build/deps/alpine-packages or alpine-runtimes.
 #
 #   tools/fetch-alpine-packages.sh [lock [apk-dir]] (defaults: `make deps-dev`)
 #
@@ -56,7 +56,9 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 LOCK=${1:-$ROOT/tools/alpine-packages.lock}
-DIR=${2:-$ROOT/build/deps/alpine-packages}
+APK_DEFAULT=alpine-packages
+[[ "$LOCK" != *alpine-runtimes.lock ]] || APK_DEFAULT=alpine-runtimes
+DIR=${2:-$ROOT/build/deps/$APK_DEFAULT}
 # tools/mirror-alpine-packages.sh uploads to this release (its REPO and TAG);
 # tests/harness/test_rootfs_dev.py checks the two agree.
 DURABLE_MIRROR='https://github.com/ahmad-luqman/lumen-os/releases/download/alpine-apk-mirror/{sha256}.apk'

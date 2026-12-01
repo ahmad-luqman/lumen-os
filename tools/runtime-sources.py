@@ -34,18 +34,48 @@ def pins(files: dict[str, bytes]) -> dict[str, str]:
     return {name: digest(data) for name, data in sorted(files.items())}
 
 
-def artifacts(source: Path = SOURCES) -> dict[str, bytes]:
-    names = source_names(source)
+def scan_names(source: Path) -> list[str]:
+    excluded_dirs = {
+        "target",
+        "node_modules",
+        "home",
+        "go-cache",
+        "go-build",
+        "cargo-home",
+        "npm-cache",
+    }
+    names = []
+    for path in source.rglob("*"):
+        name = path.relative_to(source).as_posix()
+        if not path.is_file() or excluded_dirs.intersection(path.relative_to(source).parts):
+            continue
+        if name in GENERATED | {"sources.lock", "go/main", "cpp/main"}:
+            continue
+        if path.name == ".DS_Store" or path.suffix in {".o", ".a", ".so", ".dylib", ".exe", ".pyc"}:
+            continue
+        if path.read_bytes()[:4] in {
+            b"\x7fELF",
+            b"\xcf\xfa\xed\xfe",
+            b"\xfe\xed\xfa\xcf",
+            b"\xca\xfe\xba\xbe",
+        }:
+            continue
+        names.append(name)
+    return sorted(names)
+
+
+def artifacts(source: Path = SOURCES, *, refresh: bool = False) -> dict[str, bytes]:
+    names = scan_names(source) if refresh else source_names(source)
     unknown = (
         {p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file()}
         - set(names)
         - {"sources.lock"}
     )
-    if unknown:
+    if unknown and not refresh:
         raise ValueError(
             "unknown runtime source files: "
             + ", ".join(sorted(unknown))
-            + "; remove these files/build outputs before retrying (build in a staged copy)"
+            + "; remove these files/build outputs, or add the file with python3 tools/runtime-sources.py lock"
         )
     files = {name: (source / name).read_bytes() for name in names}
     _go_proxy(files)
@@ -134,9 +164,12 @@ def main() -> None:
     parser.add_argument("destination", nargs="?", type=Path)
     args = parser.parse_args()
     if args.command == "files":
+        verify(artifacts(), SOURCES / "sources.lock")
         print(" ".join("tools/runtimes/" + name for name in ["sources.lock", *source_names()]))
     elif args.command == "lock":
-        (SOURCES / "sources.lock").write_text(json.dumps(pins(artifacts()), indent=2) + "\n")
+        (SOURCES / "sources.lock").write_text(
+            json.dumps(pins(artifacts(refresh=True)), indent=2) + "\n"
+        )
     elif args.command == "check":
         verify(artifacts(), SOURCES / "sources.lock")
     elif args.destination is None:

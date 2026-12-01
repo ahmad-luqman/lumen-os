@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 
-def measure_workload(command: list[str], timeout_seconds: float = 1200) -> dict:
+def measure_workload(command: list[str], timeout_seconds: float = 300) -> dict:
     """Measure one workload in a fresh helper process (Linux rusage is in KiB).
 
     Do not poll/wait through Popen: that would reap the child before wait4 can
@@ -83,7 +83,7 @@ def main() -> None:
     parser.add_argument("--image-size", type=int, required=True)
     parser.add_argument("--ram-gib", type=int, choices=(2, 4), required=True)
     parser.add_argument("--job-limit-seconds", type=int, default=3600)
-    parser.add_argument("--timeout-seconds", type=float, default=1200)
+    parser.add_argument("--timeout-seconds", type=float, default=300)
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     budget = args.job_limit_seconds / 3

@@ -6,7 +6,8 @@
 # (tools/fetch-alpine-packages.sh) falls back to this release after dl-cdn.
 #
 #   tools/mirror-alpine-packages.sh check|upload [lock [apk-dir]]
-# Defaults: tools/alpine-packages.lock and build/deps/alpine-packages.
+# Default lock: tools/alpine-packages.lock; apk-dir: build/deps/alpine-packages
+# or build/deps/alpine-runtimes, selected by the lock.
 # check reads only release metadata and HTTP headers; upload uses local APKs.
 #
 # An asset counts only when GitHub says its upload finished (`state`
@@ -19,7 +20,8 @@
 # headers of the first locked file anonymously, at the URL the fetch uses
 # (DURABLE_MIRROR, read from tools/fetch-alpine-packages.sh), so a release
 # listed but not downloadable fails too. `upload` takes the files from
-# build/deps/alpine-packages/ (`make deps-dev` first): it finds the locked
+# the apk dir (default per lock; `make deps-dev` or `make deps-runtimes`
+# first): it finds the locked
 # files the release lacks, checks every one of them against the lock's sha256
 # before uploading any, creates the release if there is none, uploads each
 # from a staged copy whose sha256 it checked, and ends with `check`'s pass
@@ -36,7 +38,9 @@ set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 LOCK=${2:-$ROOT/tools/alpine-packages.lock}
-DIR=${3:-$ROOT/build/deps/alpine-packages}
+APK_DEFAULT=alpine-packages
+[[ "$LOCK" != *alpine-runtimes.lock ]] || APK_DEFAULT=alpine-runtimes
+DIR=${3:-$ROOT/build/deps/$APK_DEFAULT}
 UPLOAD="tools/mirror-alpine-packages.sh upload"
 if [[ $# -ge 2 ]]; then UPLOAD+=" $LOCK $DIR"; fi
 DEPS=deps-dev
