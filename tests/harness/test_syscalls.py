@@ -1626,6 +1626,35 @@ def test_m10_unknown_form_does_not_hide_malformed_or_foreign_calls(line):
         census({"go": parse_trace([line], milestone="M10")}, milestone="M10")
 
 
+@pytest.mark.parametrize("annotation", ["unavailable", "detached ...", "other tracer annotation"])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_m10_annotated_cut_off_results(annotation, resumed):
+    # The nanosleep shape is from the full M10 Go trace. mprotect checks that
+    # the unprinted argument is unknown, not an empty raw constant (zero).
+    lines = [
+        f"258 nanosleep({{tv_sec=0, tv_nsec=80000}}, ) = ? <{annotation}>",
+        f"259 mprotect(0x7000, 4096, ) = ? <{annotation}>",
+    ]
+    if resumed:
+        lines = [
+            "258 nanosleep({tv_sec=0, tv_nsec=80000},  <unfinished ...>",
+            f"258 <... nanosleep resumed>) = ? <{annotation}>",
+            "259 mprotect(0x7000, 4096,  <unfinished ...>",
+            f"259 <... mprotect resumed>) = ? <{annotation}>",
+        ]
+    calls = parse_trace(lines, milestone="M10")
+    assert [(c.args, c.ret, c.errno) for c in calls] == [
+        (["{tv_sec=0, tv_nsec=80000}"], "?", None),
+        (["0x7000", "4096"], "?", None),
+    ]
+    assert key_values(calls[1], "M10") == {"prot": "unknown"}
+    seen = census({"go": calls}, "M10")
+    assert all(entry.calls == 1 and not entry.errors for entry in seen.values())
+    for milestone in ("M8", "M9"):
+        with pytest.raises(CensusError, match="not an errno after"):
+            parse_trace(lines, milestone=milestone)
+
+
 def test_measured_m10_census_has_all_workloads():
     data = tomllib.loads((ROOT / "tests/linux/m10-census.toml").read_text())
     assert data["meta"]["workloads"] == ["cpp20", "go", "node-npm", "rust-cargo"]

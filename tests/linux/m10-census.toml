@@ -8,90 +8,91 @@ kernel = "7.0.0-1020-azure"
 packages = ["ada-libs-2.9.2-r1", "alpine-baselayout-3.6.8-r1", "alpine-baselayout-data-3.6.8-r1", "alpine-keys-2.5-r0", "alpine-release-3.21.10-r0", "apk-tools-2.14.13-r0", "binutils-2.43.1-r3", "brotli-libs-1.1.1-r0", "busybox-1.37.0-r14", "busybox-binsh-1.37.0-r14", "c-ares-1.34.9-r0", "ca-certificates-20261020-r0", "ca-certificates-bundle-20261020-r0", "cargo-1.83.0-r1", "g++-14.2.0-r4", "gcc-14.2.0-r4", "gdbm-1.24-r0", "gmp-6.3.0-r2", "go-1.23.9-r0", "icu-data-en-74.2-r1", "icu-libs-74.2-r1", "isl26-0.26-r1", "jansson-2.14-r4", "libatomic-14.2.0-r4", "libbz2-1.0.8-r6", "libcrypto3-3.3.7-r2", "libcurl-8.14.1-r3", "libdw-0.191-r0", "libelf-0.191-r0", "libexpat-2.11.0-r0", "libffi-3.8.2-r0", "libgcc-14.2.0-r4", "libgomp-14.2.0-r4", "libidn2-2.3.7-r0", "libncursesw-6.5_p20241006-r3", "libpanelw-6.5_p20241006-r3", "libpsl-0.21.5-r3", "libssl3-3.3.7-r2", "libstdc++-14.2.0-r4", "libstdc++-dev-14.2.0-r4", "libunistring-1.2-r0", "libxml2-2.13.9-r2", "llvm19-libs-19.1.4-r1", "make-4.4.1-r2", "mpc1-1.3.1-r1", "mpdecimal-4.0.0-r0", "mpfr4-4.2.1-r0", "musl-1.2.5-r12", "musl-dev-1.2.5-r12", "musl-fts-1.2.7-r6", "musl-utils-1.2.5-r12", "ncurses-terminfo-base-6.5_p20241006-r3", "nghttp2-libs-1.69.0-r0", "nodejs-22.23.5-r0", "npm-10.9.1-r0", "pyc-3.12.16-r0", "python3-3.12.16-r0", "python3-pyc-3.12.16-r0", "python3-pycache-pyc0-3.12.16-r0", "readline-8.2.13-r0", "rust-1.83.0-r1", "scanelf-1.3.8-r1", "scudo-malloc-19.1.4-r0", "simdjson-3.10.1-r0", "simdutf-5.6.3-r0", "sqlite-libs-3.48.0-r4", "ssl_client-1.37.0-r14", "strace-6.12-r0", "xz-libs-5.8.4-r0", "zlib-1.3.2-r1", "zstd-libs-1.6.0-r1"]
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
-# strace could not identify these calls; no syscall number can be inferred.
+# Calls cut off at syscall entry by exit_group/kill; no number can be inferred.
 [unidentified]
-calls = 1
+calls = 4
 workloads = ["go"]
 
 [syscalls.read]
 nr = 0
-calls = 32270
+calls = 50973
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.read.errors]
-EAGAIN = 539
+EAGAIN = 762
+ERESTARTSYS = 3
 
 [syscalls.write]
 nr = 1
-calls = 24410
+calls = 29165
 workloads = ["go", "node-npm", "rust-cargo"]
 
 [syscalls.open]
 nr = 2
-calls = 10607
+calls = 11327
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.open.args]
 flags = ["0x8000", "0x80c2", "0x8100", "0x8241", "0x8242", "0x88000", "0x88001", "0x88002", "0x88042", "0x880c2", "0x88241", "0x88242", "0x882c1", "0x88441", "0x88800", "0x98000", "0xa8042"]
 
 [syscalls.open.errors]
-ENOENT = 5002
+ENOENT = 5234
 
 [syscalls.close]
 nr = 3
-calls = 17070
+calls = 27486
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.stat]
 nr = 4
-calls = 3125
+calls = 3529
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.stat.errors]
-ENOENT = 1583
+ENOENT = 1793
 
 [syscalls.fstat]
 nr = 5
-calls = 3773
+calls = 7487
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.lstat]
 nr = 6
-calls = 34
+calls = 50
 workloads = ["cpp20", "go", "rust-cargo"]
 
 [syscalls.lstat.errors]
-ENOENT = 6
+ENOENT = 10
 
 [syscalls.poll]
 nr = 7
-calls = 27
+calls = 43
 workloads = ["rust-cargo"]
 
 [syscalls.lseek]
 nr = 8
-calls = 35733
+calls = 60418
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.lseek.args]
 whence = ["0", "1", "2"]
 
 [syscalls.lseek.errors]
-ESPIPE = 6
+ESPIPE = 9
 
 [syscalls.mmap]
 nr = 9
-calls = 53394
+calls = 93544
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.mmap.args]
 flags = ["0x1", "0x2", "0x12", "0x22", "0x32", "0x4022", "0x8001", "0x20022"]
-length = ["631", "672", "691", "758", "947", "1073", "1114", "1148", "1318", "1424", "1430", "1610", "1730", "1769", "1809", "1858", "1914", "1942", "1987", "2110", "2172", "2443", "3161", "3190", "3215", "3241", "3290", "3332", "3366", "3510", "3606", "3628", "3723", "3807", "3850", "3860", "3909", "3959", "4096", "4234", "4250", "4362", "4512", "4764", "4977", "5243", "5652", "5668", "5762", "5772", "5962", "6134", "6145", "6431", "6478", "6554", "6677", "6685", "7165", "7231", "7502", "7511", "7623", "7740", "7955", "7993", "8148", "8192", "8256", "8502", "8506", "8554", "8619", "8647", "8668", "8810", "9167", "9270", "9286", "9790", "10002", "10164", "10835", "10955", "10992", "11131", "12065", "12221", "12288", "12657", "12696", "12790", "13262", "13699", "13817", "14423", "14826", "15888", "16384", "17146", "17468", "17676", "18240", "18257", "18378", "18846", "18938", "19039", "19187", "19897", "20480", "20509", "20816", "21124", "21236", "21524", "21558", "21608", "21778", "21802", "21967", "22321", "22701", "24292", "24339", "24430", "24576", "24587", "24739", "25439", "26324", "27261", "27582", "27688", "28418", "28451", "28672", "28859", "29146", "29447", "30023", "30619", "30689", "30757", "30803", "30809", "31388", "31389", "32207", "32768", "32860", "33099", "33544", "33904", "34751", "35627", "35809", "36041", "36864", "37692", "38080", "38424", "39057", "39510", "40235", "40582", "40960", "43631", "44738", "45056", "46597", "48823", "49152", "49365", "52457", "52834", "53248", "53697", "55427", "55949", "56547", "57344", "57931", "61440", "61863", "63079", "63127", "63825", "63907", "64654", "65536", "66957", "68624", "69632", "69646", "70518", "73728", "76813", "77824", "81920", "86016", "86293", "86862", "88226", "89348", "90112", "90521", "92626", "94197", "94208", "94532", "95074", "96609", "96807", "97235", "98304", "100794", "101829", "102400", "103176", "104201", "106496", "107146", "107553", "110592", "112284", "113107", "113841", "114688", "116414", "116625", "118784", "122880", "124641", "126916", "126976", "127811", "129597", "131072", "131084", "131092", "131093", "131108", "131116", "131124", "131860", "132027", "132196", "133521", "135168", "139264", "142445", "143360", "147456", "148995", "149460", "151552", "155648", "156697", "158342", "159744", "160070", "163197", "163840", "164916", "165081", "165439", "166392", "167241", "167936", "173049", "173223", "174430", "176128", "180224", "184320", "184892", "188416", "189486", "193974", "196608", "198387", "200704", "208896", "211247", "217088", "221184", "221424", "224266", "225115", "226417", "226618", "227028", "229071", "230262", "233472", "234045", "234620", "235777", "241664", "245760", "249856", "253952", "255060", "256673", "262012", "262144", "262164", "262180", "262188", "266240", "273060", "274432", "275837", "278528", "280734", "282624", "286720", "289128", "290816", "294912", "299008", "307200", "310816", "315392", "318916", "323584", "324236", "327052", "330764", "331776", "335872", "336812", "348160", "352256", "354424", "356352", "360085", "362706", "366079", "368640", "370285", "370950", "376832", "389120", "393932", "397312", "403445", "404140", "405504", "406638", "407069", "413696", "415202", "417743", "421322", "421888", "425476", "434176", "451448", "454656", "468601", "471040", "481030", "488092", "491520", "498300", "508411", "508915", "513627", "515456", "520192", "524288", "524324", "524332", "524925", "526198", "528130", "528384", "552264", "552584", "553821", "565248", "568770", "577536", "581632", "585728", "594579", "629157", "630784", "643072", "671744", "672749", "684032", "688128", "722925", "724992", "745472", "753664", "790528", "792662", "798720", "823296", "831488", "833972", "885648", "888832", "967589", "990745", "1022914", "1048576", "1081344", "1084625", "1188237", "1245184", "1265664", "1302528", "1359872", "1376256", "1381196", "1382076", "1422159", "1439992", "1458176", "1474476", "1475356", "1533634", "1559682", "1593344", "1597169", "1720320", "1724416", "1801109", "1811442", "1883301", "2097152", "2109440", "2121728", "2187264", "2480628", "2740224", "2789376", "2799392", "2912256", "2982760", "3018752", "3149034", "4019556", "4191731", "4194304", "4206592", "4513792", "5966318", "6047742", "6615040", "7740177", "8185662", "8302334", "8388608", "8400896", "8413184", "8425712", "11089014", "11714560", "12481994", "16777236", "16789504", "33554432", "51904512", "52022422", "52453376", "67108864", "69111808", "97460224", "161738752", "268460032", "268468224", "268578816", "536870912", "537128960"]
+none_length = ["4096", "45056", "131072", "143360", "151552", "155648", "159744", "163840", "167936", "184320", "208896", "217088", "241664", "274432", "282624", "294912", "299008", "307200", "315392", "331776", "356352", "405504", "421888", "520192", "524288", "528384", "585728", "798720", "831488", "1048576", "1650688", "2109440", "2121728", "4206592", "8388608", "8400896", "8413184", "16789504", "67108864", "536870912", "537128960"]
 prot = ["0x0", "0x1", "0x3", "0x5"]
 
 [syscalls.mprotect]
 nr = 10
-calls = 1635
+calls = 1829
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.mprotect.args]
@@ -99,17 +100,17 @@ prot = ["0x0", "0x1", "0x3", "0x5", "0x7"]
 
 [syscalls.munmap]
 nr = 11
-calls = 37176
+calls = 70076
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.brk]
 nr = 12
-calls = 697
+calls = 763
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.rt_sigaction]
 nr = 13
-calls = 45245
+calls = 79343
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.rt_sigaction.args]
@@ -118,7 +119,7 @@ signal = ["1", "2", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", 
 
 [syscalls.rt_sigprocmask]
 nr = 14
-calls = 5553
+calls = 8983
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.rt_sigprocmask.args]
@@ -126,68 +127,68 @@ how = ["0x0", "0x1", "0x2"]
 
 [syscalls.rt_sigreturn]
 nr = 15
-calls = 1428
+calls = 3778
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.ioctl]
 nr = 16
-calls = 398
+calls = 451
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.ioctl.args]
 request = ["0x5413", "0x5421"]
 
 [syscalls.ioctl.errors]
-ENOTTY = 372
+ENOTTY = 417
 
 [syscalls.pread64]
 nr = 17
-calls = 4043
+calls = 4539
 workloads = ["go", "node-npm", "rust-cargo"]
 
 [syscalls.pwrite64]
 nr = 18
-calls = 319
+calls = 373
 workloads = ["go", "rust-cargo"]
 
 [syscalls.readv]
 nr = 19
-calls = 23561
+calls = 39581
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.writev]
 nr = 20
-calls = 5898
+calls = 9630
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.access]
 nr = 21
-calls = 1009
+calls = 1115
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.access.errors]
-ENOENT = 497
+ENOENT = 555
 
 [syscalls.sched_yield]
 nr = 24
-calls = 863
+calls = 2567
 workloads = ["go", "rust-cargo"]
 
 [syscalls.mremap]
 nr = 25
-calls = 129
-workloads = ["node-npm"]
+calls = 165
+workloads = ["cpp20", "node-npm"]
 
 [syscalls.mremap.args]
-flags = ["0x0"]
+flags = ["0x0", "0x1"]
 
 [syscalls.mremap.errors]
-EFAULT = 4
-ENOMEM = 125
+EFAULT = 5
+ENOMEM = 156
 
 [syscalls.madvise]
 nr = 28
-calls = 8994
+calls = 9992
 workloads = ["go", "node-npm", "rust-cargo"]
 
 [syscalls.madvise.args]
@@ -195,25 +196,25 @@ advice = ["0x4", "0xa", "0xf"]
 
 [syscalls.dup]
 nr = 32
-calls = 26
+calls = 51
 workloads = ["rust-cargo"]
 
 [syscalls.dup2]
 nr = 33
-calls = 22
+calls = 35
 workloads = ["rust-cargo"]
 
 [syscalls.nanosleep]
 nr = 35
-calls = 39140
+calls = 83997
 workloads = ["go"]
 
 [syscalls.nanosleep.errors]
-ERESTART_RESTARTBLOCK = 6
+ERESTART_RESTARTBLOCK = 9
 
 [syscalls.getpid]
 nr = 39
-calls = 1606
+calls = 3973
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.socket]
@@ -244,7 +245,7 @@ flags = ["0x0"]
 
 [syscalls.recvfrom]
 nr = 45
-calls = 16
+calls = 21
 workloads = ["node-npm", "rust-cargo"]
 
 [syscalls.recvfrom.args]
@@ -272,7 +273,7 @@ workloads = ["go"]
 
 [syscalls.socketpair]
 nr = 53
-calls = 4
+calls = 9
 workloads = ["rust-cargo"]
 
 [syscalls.socketpair.args]
@@ -298,7 +299,7 @@ option = ["1:4"]
 
 [syscalls.clone]
 nr = 56
-calls = 1266
+calls = 2143
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.clone.args]
@@ -306,56 +307,56 @@ flags = ["0x4111", "0x5100", "0x5111", "0xd0f00", "0x7d0f00"]
 
 [syscalls.fork]
 nr = 57
-calls = 11
+calls = 22
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.execve]
 nr = 59
-calls = 455
+calls = 682
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.execve.errors]
-ENOENT = 44
+ENOENT = 58
 
 [syscalls.exit]
 nr = 60
-calls = 128
-workloads = ["node-npm", "rust-cargo"]
+calls = 158
+workloads = ["cpp20", "node-npm", "rust-cargo"]
 
 [syscalls.wait4]
 nr = 61
-calls = 119
+calls = 140
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.wait4.args]
 options = ["0x0", "0x1"]
 
 [syscalls.wait4.errors]
-ECHILD = 6
+ECHILD = 12
 
 [syscalls.uname]
 nr = 63
-calls = 5
+calls = 10
 workloads = ["go", "node-npm"]
 
 [syscalls.fcntl]
 nr = 72
-calls = 45287
+calls = 82605
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.fcntl.args]
 cmd = ["0x1", "0x2", "0x3", "0x4", "0x6"]
 
 [syscalls.fcntl.errors]
-EBADF = 56
+EBADF = 70
 
 [syscalls.flock]
 nr = 73
-calls = 22
+calls = 66
 workloads = ["go", "rust-cargo"]
 
 [syscalls.flock.args]
-operation = ["0x2", "0x5", "0x6", "0x8"]
+operation = ["0x1", "0x2", "0x5", "0x6", "0x8"]
 
 [syscalls.fsync]
 nr = 74
@@ -364,32 +365,32 @@ workloads = ["rust-cargo"]
 
 [syscalls.ftruncate]
 nr = 77
-calls = 603
+calls = 867
 workloads = ["go", "rust-cargo"]
 
 [syscalls.getcwd]
 nr = 79
-calls = 64
+calls = 77
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.chdir]
 nr = 80
-calls = 266
+calls = 452
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.rename]
 nr = 82
-calls = 613
+calls = 617
 workloads = ["node-npm", "rust-cargo"]
 
 [syscalls.mkdir]
 nr = 83
-calls = 67
+calls = 86
 workloads = ["node-npm", "rust-cargo"]
 
 [syscalls.mkdir.errors]
-EEXIST = 21
-ENOENT = 9
+EEXIST = 24
+ENOENT = 10
 
 [syscalls.rmdir]
 nr = 84
@@ -401,24 +402,24 @@ ENOTEMPTY = 2
 
 [syscalls.unlink]
 nr = 87
-calls = 248
+calls = 280
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.unlink.errors]
-ENOENT = 85
+ENOENT = 98
 
 [syscalls.readlink]
 nr = 89
-calls = 9211
+calls = 12736
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.readlink.errors]
-EINVAL = 8696
-ENOENT = 324
+EINVAL = 12040
+ENOENT = 464
 
 [syscalls.chmod]
 nr = 90
-calls = 6
+calls = 8
 workloads = ["cpp20", "go", "rust-cargo"]
 
 [syscalls.fchown]
@@ -428,17 +429,17 @@ workloads = ["rust-cargo"]
 
 [syscalls.umask]
 nr = 95
-calls = 16
+calls = 20
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.getrlimit]
 nr = 97
-calls = 237
+calls = 437
 workloads = ["go"]
 
 [syscalls.getrusage]
 nr = 98
-calls = 43
+calls = 45
 workloads = ["cpp20", "go", "rust-cargo"]
 
 [syscalls.sysinfo]
@@ -448,22 +449,22 @@ workloads = ["cpp20", "go"]
 
 [syscalls.getuid]
 nr = 102
-calls = 103
+calls = 119
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.getgid]
 nr = 104
-calls = 87
+calls = 103
 workloads = ["node-npm", "rust-cargo"]
 
 [syscalls.geteuid]
 nr = 107
-calls = 88
+calls = 104
 workloads = ["node-npm", "rust-cargo"]
 
 [syscalls.getegid]
 nr = 108
-calls = 87
+calls = 103
 workloads = ["node-npm", "rust-cargo"]
 
 [syscalls.getppid]
@@ -483,12 +484,12 @@ workloads = ["node-npm"]
 
 [syscalls.capget]
 nr = 125
-calls = 76
+calls = 91
 workloads = ["node-npm"]
 
 [syscalls.sigaltstack]
 nr = 131
-calls = 2269
+calls = 4040
 workloads = ["go", "rust-cargo"]
 
 [syscalls.sigaltstack.args]
@@ -497,7 +498,7 @@ ss_size = ["8192", "32768"]
 
 [syscalls.prctl]
 nr = 157
-calls = 114
+calls = 136
 workloads = ["node-npm", "rust-cargo"]
 
 [syscalls.prctl.args]
@@ -505,7 +506,7 @@ option = ["0xf"]
 
 [syscalls.arch_prctl]
 nr = 158
-calls = 471
+calls = 690
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.arch_prctl.args]
@@ -513,12 +514,12 @@ code = ["4098"]
 
 [syscalls.gettid]
 nr = 186
-calls = 1721
+calls = 3198
 workloads = ["go", "node-npm"]
 
 [syscalls.tkill]
 nr = 200
-calls = 3
+calls = 6
 workloads = ["rust-cargo"]
 
 [syscalls.tkill.args]
@@ -526,44 +527,44 @@ signal = ["10"]
 
 [syscalls.futex]
 nr = 202
-calls = 19110
-workloads = ["go", "node-npm", "rust-cargo"]
+calls = 33805
+workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.futex.args]
 op = ["0x0", "0x1", "0x80", "0x81", "0x83", "0x89"]
 
 [syscalls.futex.errors]
-EAGAIN = 1739
-ERESTARTSYS = 290
-ERESTART_RESTARTBLOCK = 3
-ETIMEDOUT = 99
+EAGAIN = 3030
+ERESTARTSYS = 905
+ERESTART_RESTARTBLOCK = 9
+ETIMEDOUT = 554
 
 [syscalls.sched_getaffinity]
 nr = 204
-calls = 239
+calls = 439
 workloads = ["go", "node-npm"]
 
 [syscalls.getdents64]
 nr = 217
-calls = 1447
+calls = 2167
 workloads = ["go", "node-npm", "rust-cargo"]
 
 [syscalls.set_tid_address]
 nr = 218
-calls = 246
+calls = 277
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.restart_syscall]
 nr = 219
-calls = 6
-workloads = ["go"]
+calls = 15
+workloads = ["go", "rust-cargo"]
 
 [syscalls.restart_syscall.errors]
-EAGAIN = 2
+EAGAIN = 7
 
 [syscalls.clock_getres]
 nr = 229
-calls = 4
+calls = 5
 workloads = ["node-npm"]
 
 [syscalls.clock_getres.args]
@@ -571,12 +572,12 @@ clock = ["6"]
 
 [syscalls.exit_group]
 nr = 231
-calls = 406
+calls = 621
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.epoll_ctl]
 nr = 233
-calls = 10812
+calls = 20409
 workloads = ["go", "node-npm"]
 
 [syscalls.epoll_ctl.args]
@@ -584,12 +585,12 @@ events = ["0x1", "0x80002005"]
 op = ["0x1", "0x2"]
 
 [syscalls.epoll_ctl.errors]
-ENOENT = 2
-EPERM = 9247
+ENOENT = 4
+EPERM = 17807
 
 [syscalls.tgkill]
 nr = 234
-calls = 1133
+calls = 3276
 workloads = ["go"]
 
 [syscalls.tgkill.args]
@@ -597,7 +598,7 @@ signal = ["23"]
 
 [syscalls.waitid]
 nr = 247
-calls = 295
+calls = 503
 workloads = ["go"]
 
 [syscalls.waitid.args]
@@ -605,8 +606,8 @@ idtype = ["3"]
 options = ["0x4", "0x80000004"]
 
 [syscalls.waitid.errors]
-ECHILD = 3
-ERESTARTSYS = 3
+ECHILD = 5
+ERESTARTSYS = 9
 
 [syscalls.inotify_add_watch]
 nr = 254
@@ -623,68 +624,68 @@ workloads = ["node-npm"]
 
 [syscalls.openat]
 nr = 257
-calls = 10994
+calls = 20712
 workloads = ["go", "rust-cargo"]
 
 [syscalls.openat.args]
 flags = ["0x0", "0x80000", "0x80001", "0x80002", "0x80041", "0x80042", "0x800c0", "0x800c1", "0x800c2", "0x80241", "0x80242", "0x80401", "0xb0000", "0xb8000"]
 
 [syscalls.openat.errors]
-ENOENT = 1067
+ENOENT = 1683
 
 [syscalls.mkdirat]
 nr = 258
-calls = 410
+calls = 500
 workloads = ["go"]
 
 [syscalls.newfstatat]
 nr = 262
-calls = 11096
+calls = 18307
 workloads = ["go"]
 
 [syscalls.newfstatat.args]
 flags = ["0x0", "0x100"]
 
 [syscalls.newfstatat.errors]
-ENOENT = 987
-ENOTDIR = 1
+ENOENT = 1264
+ENOTDIR = 2
 
 [syscalls.unlinkat]
 nr = 263
-calls = 799
+calls = 1346
 workloads = ["go", "rust-cargo"]
 
 [syscalls.unlinkat.args]
 flags = ["0x0", "0x200"]
 
 [syscalls.unlinkat.errors]
-EISDIR = 149
-ENOENT = 6
-ENOTEMPTY = 2
+EISDIR = 231
+ENOENT = 10
+ENOTEMPTY = 4
 
 [syscalls.renameat]
 nr = 264
-calls = 1
+calls = 4
 workloads = ["go"]
 
 [syscalls.linkat]
 nr = 265
-calls = 80
+calls = 89
 workloads = ["rust-cargo"]
 
 [syscalls.readlinkat]
 nr = 267
-calls = 3
+calls = 6
 workloads = ["go"]
 
 [syscalls.fchmodat]
 nr = 268
-calls = 1
+calls = 2
 workloads = ["go"]
 
 [syscalls.utimensat]
 nr = 280
-calls = 1048
+calls = 1400
 workloads = ["go", "rust-cargo"]
 
 [syscalls.utimensat.args]
@@ -692,15 +693,15 @@ flags = ["0x0"]
 
 [syscalls.epoll_pwait]
 nr = 281
-calls = 3383
+calls = 6748
 workloads = ["go", "node-npm"]
 
 [syscalls.epoll_pwait.errors]
-EINTR = 1
+EINTR = 2
 
 [syscalls.fallocate]
 nr = 285
-calls = 2
+calls = 6
 workloads = ["go"]
 
 [syscalls.accept4]
@@ -716,7 +717,7 @@ EAGAIN = 2
 
 [syscalls.eventfd2]
 nr = 290
-calls = 251
+calls = 453
 workloads = ["go", "node-npm", "rust-cargo"]
 
 [syscalls.eventfd2.args]
@@ -724,7 +725,7 @@ flags = ["0x80800"]
 
 [syscalls.epoll_create1]
 nr = 291
-calls = 250
+calls = 452
 workloads = ["go", "node-npm"]
 
 [syscalls.epoll_create1.args]
@@ -732,15 +733,15 @@ flags = ["0x80000"]
 
 [syscalls.dup3]
 nr = 292
-calls = 858
+calls = 1455
 workloads = ["go"]
 
 [syscalls.dup3.args]
-flags = ["0x0"]
+flags = ["0x0", "0x80000"]
 
 [syscalls.pipe2]
 nr = 293
-calls = 760
+calls = 1189
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.pipe2.args]
@@ -761,7 +762,7 @@ workloads = ["node-npm"]
 
 [syscalls.prlimit64]
 nr = 302
-calls = 417
+calls = 431
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.prlimit64.args]
@@ -770,7 +771,7 @@ resource = ["3", "5", "7", "9"]
 
 [syscalls.getrandom]
 nr = 318
-calls = 37
+calls = 54
 workloads = ["node-npm", "rust-cargo"]
 
 [syscalls.getrandom.args]
@@ -778,15 +779,15 @@ flags = ["0x0", "0x1", "0x4"]
 
 [syscalls.membarrier]
 nr = 324
-calls = 14
-workloads = ["go", "node-npm", "rust-cargo"]
+calls = 20
+workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.membarrier.args]
 cmd = ["0x8", "0x10"]
 
 [syscalls.copy_file_range]
 nr = 326
-calls = 4
+calls = 6
 workloads = ["go"]
 
 [syscalls.statx]
@@ -795,34 +796,34 @@ calls = 18611
 workloads = ["node-npm"]
 
 [syscalls.statx.args]
-flags = ["raw: |0x100", "raw: |0x1000", "unknown"]
+flags = ["0x0", "0x100", "0x1000"]
 
 [syscalls.statx.errors]
 ENOENT = 8805
 
 [syscalls.pidfd_send_signal]
 nr = 424
-calls = 3
+calls = 5
 workloads = ["go"]
 
 [syscalls.io_uring_setup]
 nr = 425
-calls = 13
+calls = 16
 workloads = ["node-npm"]
 
 [syscalls.io_uring_enter]
 nr = 426
-calls = 17
+calls = 20
 workloads = ["node-npm"]
 
 [syscalls.pidfd_open]
 nr = 434
-calls = 3
+calls = 5
 workloads = ["go"]
 
 [syscalls.faccessat2]
 nr = 439
-calls = 35
+calls = 45
 workloads = ["go"]
 
 [syscalls.faccessat2.args]

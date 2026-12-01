@@ -317,6 +317,7 @@ _UNIDENTIFIED = re.compile(r"^\?\?\?\(\s*\)\s+=\s+\?$")
 _ERRNO = re.compile(r"^(E[A-Z0-9_]+)\b")
 # Unknown/kernel-internal errnos have no symbolic name in strace -X raw.
 _NUMERIC_ERRNO = re.compile(r"^\(errno ([0-9]+)\)$")
+_RESULT_ANNOTATION = re.compile(r"^<[^<>]+>$")
 
 
 def split_args(text: str) -> list[str]:
@@ -417,6 +418,10 @@ def parse_trace(lines: Iterable[str], milestone: Milestone = "M8") -> list[Call]
                 errno = e.group(1)
             elif lenient and ret == "-1" and (e := _NUMERIC_ERRNO.match(note or "")):
                 errno = f"errno {e.group(1)}"
+            elif lenient and ret == "?" and _RESULT_ANNOTATION.fullmatch(note or ""):
+                # strace lost the result (e.g. <unavailable> or <detached ...>).
+                # A trailing comma introduces an unprinted argument, not zero.
+                args = _trimmed(args)
             elif lenient and name == "rt_sigreturn" and not note:
                 pass
             elif ret == "-1":
