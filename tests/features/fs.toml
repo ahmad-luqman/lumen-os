@@ -531,3 +531,8 @@ tests = [
     "ktest:lumen_kernel::vfs::ext4::ext4_mount_unlink_inode_table_device_failure_is_read_only",
     "ktest:lumen_kernel::vfs::ext4::ext4_mount_check_accepts_fault_free_workloads_without_leaks",
 ]
+
+[[feature]]
+name = "Inotify host core: cyclic watches, masks, per-user limits, event merging/overflow, padded reads, readiness and move cookies (#584)"
+milestone = "M10"
+tests = ["cargo:lumen-inotify"]

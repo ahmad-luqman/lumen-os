@@ -1168,6 +1168,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   4 bidirectional depth check with refcounted edges) and `Errno`/`EPOLL*`
   constants from `linux-raw-sys` (host-tested, incl. randomized models and
   `tests/zero_alloc.rs`).
+- `crates/lumen-inotify`: host-tested Linux inotify core (M10, #584):
+  `User`/`Limits` share atomic instance/watch quotas; `Inotify<K>` owns cyclic
+  watch descriptors, mask updates, one-shot/removal notifications and the
+  bounded event queue (consecutive merge and one pending overflow marker).
+  `Event` owns raw names and encodes padded UAPI records; `read`, `fionread`
+  and `readable` expose queue state; `Cookies` supplies rename-pair cookies.
+  `src/tests.rs` covers allocation/reuse, masks, limits, merge, overflow,
+  encoding, short reads, readiness, move cookies and IN_IGNORED. VFS path
+  resolution, unlink filtering, syscall copies and Pollable wiring belong
+  to the later kernel issue. Adapter entry points: `User::new`, `User::create`,
+  `Event::new`, `Cookies::next_cookie`, `check_mask`, `add_watch`,
+  `remove_watch`, `deliver`, `queue_overflow`, `read`, `fionread`, `wd_of`,
+  and `Errno::to_errno`. `tests/zero_alloc.rs` checks allocation-free reads
+  and overflow reporting, plus fallible queue growth.
 - `crates/lumen-eventfd`: Linux `eventfd` counter and `timerfd` expiry-count
   logic (M9, #458; #450, PR #469): `EventCounter` (`new`, `write`, `read`,
   `write_bytes`, `read_bytes`, `readable`, `writable`, `count`,
