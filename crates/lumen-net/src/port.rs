@@ -36,8 +36,10 @@ pub(crate) struct PortTable {
     slots: Vec<Option<Binding>>,
     time_wait: Vec<Option<Binding>>,
     next: [u16; 3],
+    range: core::ops::RangeInclusive<u16>,
     // At most NET_ENTRIES live plus NET_ENTRIES TIME-WAIT claims (4096).
     uses: Vec<[u16; 3]>,
+    connect_excluded: Vec<u64>,
 }
 impl PortTable {
     pub fn try_new(capacity: usize) -> Result<Self, NetError> {
@@ -48,8 +50,26 @@ impl PortTable {
             slots: filled(capacity, || None)?,
             time_wait: filled(capacity, || None)?,
             next: [*EPHEMERAL.start(), *EPHEMERAL.start(), 1],
+            range: EPHEMERAL,
             uses: filled(65536, || [0; 3])?,
+            connect_excluded: filled(1024, || 0)?,
         })
+    }
+    pub fn local_port_range(&self) -> (u16, u16) {
+        (*self.range.start(), *self.range.end())
+    }
+    pub fn set_local_port_range(&mut self, min: u16, max: u16) -> Result<(), NetError> {
+        if min < 1024 || min > max {
+            return Err(NetError::Inval);
+        }
+        // Linux v6.12 accepts same-parity endpoints (only warns).
+        self.range = min..=max;
+        for next in &mut self.next[..2] {
+            if !self.range.contains(next) {
+                *next = min;
+            }
+        }
+        Ok(())
     }
     fn protocol(proto: Proto) -> usize {
         match proto {
@@ -75,6 +95,68 @@ impl PortTable {
         }
         self.slots[slot] = Some(Binding { id, group: id, proto, req, listening: false, until: None, tuple: None });
         self.uses[req.port as usize][Self::protocol(proto)] += 1;
+        Ok(req)
+    }
+    /// Cache overlapping explicit-bind/listener exclusions once per connect.
+    pub fn prepare_connect(&mut self, req: Bound) {
+        self.connect_excluded.fill(0);
+        for b in self.slots.iter().chain(&self.time_wait).flatten() {
+            if b.proto == Proto::Tcp && b.tuple.is_none() && overlap(req, b.req) {
+                let port = b.req.port as usize;
+                self.connect_excluded[port / 64] |= 1 << (port % 64);
+            }
+        }
+    }
+    pub fn connect_excluded(&self, port: u16) -> bool {
+        self.connect_excluded[port as usize / 64] & (1 << (port % 64)) != 0
+    }
+    pub fn tcp_port_used(&self, port: u16) -> bool {
+        self.uses[port as usize][0] != 0
+    }
+    fn advance(next: &mut u16, range: (u16, u16)) -> u16 {
+        let port = *next;
+        *next = if port == range.1 { range.0 } else { port + 1 };
+        port
+    }
+    /// Return the next inclusive-range candidate, advancing the TCP cursor.
+    pub fn connect_candidate(&mut self) -> u16 {
+        let range = self.local_port_range();
+        Self::advance(&mut self.next[0], range)
+    }
+    /// TCP connect shares local ports only between distinct connection tuples.
+    /// Explicit binds and listener claims still exclude automatic selection.
+    pub fn bind_connect(
+        &mut self,
+        id: SockId,
+        mut req: Bound,
+        tuple: crate::packet::Tuple,
+        reusable_before: Option<Instant>,
+    ) -> Result<Bound, NetError> {
+        debug_assert!(!self.slots.iter().flatten().any(|b| b.id == id));
+        req.addr = Some(tuple.local.addr);
+        req.port = tuple.local.port;
+        let conflicts = |b: &Binding| {
+            b.proto == Proto::Tcp
+                && b.req.port == req.port
+                && overlap(req, b.req)
+                && (b.tuple.is_none() || b.tuple == Some(tuple))
+        };
+        let recyclable = |b: &Binding| {
+            b.tuple == Some(tuple) && reusable_before.is_some_and(|cutoff| b.until.is_some_and(|t| t <= cutoff))
+        };
+        if self.tcp_port_used(req.port)
+            && (self.slots.iter().flatten().any(conflicts)
+                || self.time_wait.iter().flatten().any(|b| conflicts(b) && !recyclable(b)))
+        {
+            return Err(NetError::AddrNotAvail);
+        }
+        let slot = self.slots.iter().position(Option::is_none).ok_or(NetError::NoBufs)?;
+        if self.tcp_port_used(req.port) {
+            Self::drop_where(&mut self.time_wait, &mut self.uses, |b| recyclable(&b));
+        }
+        self.slots[slot] =
+            Some(Binding { id, group: id, proto: Proto::Tcp, req, listening: false, until: None, tuple: Some(tuple) });
+        self.uses[req.port as usize][0] += 1;
         Ok(req)
     }
     fn conflict(&self, id: SockId, proto: Proto, req: Bound) -> bool {
@@ -140,10 +222,9 @@ impl PortTable {
     }
     fn pick_ephemeral(&mut self, proto: Proto) -> Result<u16, NetError> {
         let p = Self::protocol(proto);
-        let range = if matches!(proto, Proto::IcmpEcho { .. }) { 1..=65535 } else { EPHEMERAL };
+        let range = if matches!(proto, Proto::IcmpEcho { .. }) { 1..=65535 } else { self.range.clone() };
         for _ in range.clone() {
-            let port = self.next[p];
-            self.next[p] = if port == *range.end() { *range.start() } else { port + 1 };
+            let port = Self::advance(&mut self.next[p], (*range.start(), *range.end()));
             if self.uses[port as usize][p] == 0 {
                 return Ok(port);
             }
@@ -197,6 +278,23 @@ mod tests {
     use crate::{IpAddress, Ipv6Address};
     fn id(idx: u32) -> SockId {
         SockId { idx, generation: 1 }
+    }
+    #[test]
+    fn range_changes_preserve_or_clamp_cursors() {
+        let mut t = PortTable::try_new(4).unwrap();
+        t.set_local_port_range(40000, 40005).unwrap();
+        t.next = [40002, 40004, 42];
+        t.set_local_port_range(40000, 40005).unwrap();
+        assert_eq!(t.next, [40002, 40004, 42]);
+        t.set_local_port_range(40001, 40003).unwrap();
+        assert_eq!(t.next, [40002, 40001, 42]);
+        for (min, max) in [(1023, 40003), (40004, 40003)] {
+            assert_eq!(t.set_local_port_range(min, max), Err(NetError::Inval));
+            assert_eq!(t.local_port_range(), (40001, 40003));
+            assert_eq!(t.next, [40002, 40001, 42]);
+        }
+        t.set_local_port_range(1024, 65535).unwrap();
+        assert_eq!(t.next, [40002, 40001, 42]);
     }
     #[test]
     fn port_table_conflict_matrix() {
@@ -256,7 +354,7 @@ mod tests {
         t.listen(id(1)).unwrap();
     }
     #[test]
-    fn ephemeral_exhaustion_is_eaddrnotavail_and_wrap_reuses_only_freed_ports() {
+    fn autobind_exhaustion_is_eaddrnotavail_and_wrap_reuses_only_freed_ports() {
         let count = EPHEMERAL.clone().count();
         let mut t = PortTable::try_new(count + 1).unwrap();
         // Populate occupancy directly so this exhaustively checks all 28,232
@@ -282,6 +380,58 @@ mod tests {
         assert_eq!(t.bind(id(count as u32), Proto::Tcp, Bound::default()).unwrap().port, 32768);
         let udp = t.bind(id((count + 1) as u32), Proto::Udp, Bound::default()).unwrap();
         assert_eq!(udp.port, 32768);
+    }
+    #[test]
+    fn connect_shares_distinct_tuples_but_recycles_only_with_a_quiescent_cutoff() {
+        use crate::{IpEndpoint, packet::Tuple};
+        for address in [IpAddress::v4(127, 0, 0, 1), IpAddress::Ipv6(Ipv6Address::LOCALHOST)] {
+            let mut t = PortTable::try_new(4).unwrap();
+            t.set_local_port_range(40000, 40000).unwrap();
+            let req = Bound { v6: address.is_ipv6(), ..Bound::default() };
+            let tuple = Tuple { local: IpEndpoint::new(address, 40000), remote: IpEndpoint::new(address, 1234) };
+            t.bind_connect(id(0), req, tuple, None).unwrap();
+            assert_eq!(t.bind_connect(id(1), req, tuple, None), Err(NetError::AddrNotAvail));
+            let other = Tuple { remote: IpEndpoint::new(address, 1235), ..tuple };
+            t.bind_connect(id(1), req, other, None).unwrap();
+            t.time_wait(id(0), Instant::from_secs(10), Some(tuple));
+            assert_eq!(t.bind_connect(id(2), req, tuple, None), Err(NetError::AddrNotAvail));
+            assert_eq!(
+                t.bind_connect(id(2), req, tuple, Some(Instant::from_millis(9999))),
+                Err(NetError::AddrNotAvail)
+            );
+            t.bind_connect(id(2), req, tuple, Some(Instant::from_secs(10))).unwrap();
+            assert_eq!(t.len(), 2);
+            assert_eq!(t.uses[40000][0], 2);
+            // Early connect recycling must not relax bind(0) occupancy.
+            assert_eq!(t.bind(id(3), Proto::Tcp, req), Err(NetError::AddrNotAvail));
+            t.release(id(1));
+            t.release(id(2));
+            assert_eq!(t.uses[40000][0], 0);
+            t.bind(id(3), Proto::Tcp, req).unwrap();
+            t.time_wait(id(3), Instant::from_secs(10), None);
+            assert_eq!(t.bind_connect(id(2), req, tuple, Some(Instant::from_secs(10))), Err(NetError::AddrNotAvail));
+        }
+    }
+    #[test]
+    fn ephemeral_bind_skips_time_wait_even_with_reuseaddr() {
+        for old_reuse in [false, true] {
+            for new_reuse in [false, true] {
+                let mut t = PortTable::try_new(3).unwrap();
+                t.set_local_port_range(40000, 40000).unwrap();
+                let old = Bound { reuse_addr: old_reuse, ..Bound::default() };
+                t.bind(id(0), Proto::Tcp, old).unwrap();
+                let new = Bound { reuse_addr: new_reuse, ..Bound::default() };
+                // Even compatible live owners do not allow automatic reuse.
+                assert_eq!(t.bind(id(1), Proto::Tcp, new), Err(NetError::AddrNotAvail));
+                t.time_wait(id(0), Instant::from_secs(10), None);
+                // Linux v6.12 inet_csk_find_open_port passes relax=false.
+                // ip_autobind_reuse (default off) is needed to relax this.
+                assert_eq!(t.bind(id(1), Proto::Tcp, new), Err(NetError::AddrNotAvail));
+                t.release(id(1));
+                t.expire(Instant::from_secs(10));
+                assert_eq!(t.bind(id(2), Proto::Tcp, new).unwrap().port, 40000);
+            }
+        }
     }
     #[test]
     fn time_wait_holds_port_until_deadline_or_reuseaddr() {

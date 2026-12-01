@@ -41,7 +41,7 @@ fn n_simultaneous_connects_to_one_listener_all_accepted() {
         }
         steps(&mut s, &mut now, 8);
         s.changed();
-        refill(&mut s, b);
+        refill(&mut s, b, sizes(), Instant::ZERO);
     }
     s.close(l, false, Instant::from_millis(now));
     steps(&mut s, &mut now, 8);
@@ -64,7 +64,7 @@ fn connects_beyond_the_backlog_are_dropped_until_refill() {
     assert_eq!(s.take_error(second), None);
     assert!(s.shortfalls().is_empty());
     s.accept(l).unwrap();
-    refill(&mut s, b);
+    refill(&mut s, b, sizes(), Instant::ZERO);
     now = 2000;
     steps(&mut s, &mut now, 16);
     assert!(s.readiness(second).writable);
@@ -310,7 +310,7 @@ fn randomized_connection_churn_has_no_port_socket_or_charge_leaks() {
         s.close(c, true, Instant::from_millis(now));
         steps(&mut s, &mut now, 8);
         s.changed();
-        refill(&mut s, b);
+        refill(&mut s, b, sizes(), Instant::ZERO);
         assert_eq!(b.used(), baseline);
         assert_eq!(s.socket_count(), 1);
         assert_eq!(s.entry_count(), 2);
@@ -409,7 +409,7 @@ fn syn_received_times_out_and_requests_a_replacement_pool_socket() {
     assert!(b.shortfalls().is_empty());
     let _ = b.poll_round(Instant::from_millis(63002));
     assert_eq!(b.shortfalls(), &[(l, IfaceId::Eth0, 1)]);
-    refill(&mut b, budget);
+    refill(&mut b, budget, sizes(), Instant::ZERO);
     assert!(b.shortfalls().is_empty());
 }
 #[test]
@@ -717,7 +717,7 @@ fn concurrent_handshakes_cannot_overfill_a_partly_full_accept_queue() {
         connect(&mut s, b, IpEndpoint::new(addr(false), 1234), now);
     }
     steps(&mut s, &mut now, 16);
-    refill(&mut s, b);
+    refill(&mut s, b, sizes(), Instant::ZERO);
     let second: Vec<_> = (0..8).map(|_| connect(&mut s, b, IpEndpoint::new(addr(false), 1234), now)).collect();
     steps(&mut s, &mut now, 24);
     assert_eq!(second.iter().filter(|id| s.readiness(**id).writable).count(), 2);
@@ -725,7 +725,7 @@ fn concurrent_handshakes_cannot_overfill_a_partly_full_accept_queue() {
         s.accept(l).unwrap();
     }
     assert_eq!(s.accept(l), Err(NetError::WouldBlock));
-    refill(&mut s, b);
+    refill(&mut s, b, sizes(), Instant::ZERO);
     now = 2000;
     steps(&mut s, &mut now, 24);
     for _ in 0..6 {
@@ -875,7 +875,7 @@ fn tcp_disconnect_resets_established_and_allows_reconnect() {
     let mut now = 0;
     steps(&mut s, &mut now, 16);
     let (a, _) = s.accept(l).unwrap();
-    refill(&mut s, b);
+    refill(&mut s, b, sizes(), Instant::ZERO);
 
     // Queue data on `c` to verify `tcp_recv_queue`, then SHUT_RD before
     // disconnect to prove rd/wr reset across reconnect.
@@ -908,7 +908,7 @@ fn tcp_disconnect_resets_established_and_allows_reconnect() {
     assert_eq!(s.connect(c, remote, Some(prep(b)), Instant::from_millis(now)), Err(NetError::InProgress));
     steps(&mut s, &mut now, 16);
     let (a2, peer) = s.accept(l).unwrap();
-    refill(&mut s, b);
+    refill(&mut s, b, sizes(), Instant::ZERO);
     assert_eq!(peer.port, 43210);
     assert_eq!(s.take_error(c), None);
     assert!(s.readiness(c).writable);
@@ -1104,7 +1104,7 @@ fn tcp_disconnect_syn_sent_sets_reset_without_rst_and_allows_reconnect() {
 
     // Accept the first client, refill, and reconnect `second`.
     let (a1, _) = s.accept(l).unwrap();
-    refill(&mut s, b);
+    refill(&mut s, b, sizes(), Instant::ZERO);
     assert_eq!(s.connect(second, remote, Some(prep(b)), Instant::from_millis(now)), Err(NetError::InProgress));
     steps(&mut s, &mut now, 16);
     let (a2, _) = s.accept(l).unwrap();

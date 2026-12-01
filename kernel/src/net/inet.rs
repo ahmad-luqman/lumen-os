@@ -804,7 +804,7 @@ pub(super) fn prepared_datagram<R>(
     socket: &InetSocket,
     mut needed: impl FnMut(&lumen_net::Stack<VirtioNet>, SockId) -> usize,
     mut commit: impl FnMut(&mut lumen_net::Stack<VirtioNet>, SockId, Preps<'_>) -> Result<R, NetError>,
-) -> Result<R, u32> {
+) -> Result<R, NetError> {
     let budget = NetStack::get().budget();
     match &socket.proto {
         Proto::Udp => {
@@ -827,7 +827,6 @@ pub(super) fn prepared_datagram<R>(
             Err(NetError::OpNotSupp)
         }
     }
-    .map_err(net_errno)
 }
 
 /// Blocking/nonblocking datagram send loop shared by UDP and ICMP: acquires
@@ -865,13 +864,14 @@ pub(super) fn send_datagram(
                 }
                 return Ok(n);
             }
-            Err(errno::EAGAIN) if !nonblock && flags & MSG_DONTWAIT == 0 => {
+            Err(NetError::WouldBlock) if !nonblock && flags & MSG_DONTWAIT == 0 => {
                 // Wait for capacity on `to`'s routed interface (plus pending
                 // errors, write shutdown, disconnect, or close), not aggregate
                 // POLLOUT across an unused interface of a wildcard socket.
                 block_on(socket, dl, || socket.query(|s, id| s.writable_to(id, to, data.len())))?;
             }
-            Err(e) => return Err(e),
+            // Autobind exhaustion also maps to EAGAIN, but must not wait/retry.
+            Err(e) => return Err(net_errno(e)),
         }
     }
 }
@@ -1196,6 +1196,47 @@ crate::ktest!(
             kassert_eq!(&out, b"fionread-12");
             kassert_eq!(s.fionread(), Ok(0));
             linger_zero(&c)?;
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
+    }
+);
+
+crate::ktest!(
+    fn udp_blocking_send_autobind_exhaustion_returns_eagain() {
+        use super::sock::{UserIovec, UserSpan};
+        use super::tcp::ktest_support::loopback;
+        use crate::kassert_eq;
+        use crate::linux::process;
+
+        struct RestoreRange((u16, u16));
+        impl Drop for RestoreRange {
+            fn drop(&mut self) {
+                let (min, max) = self.0;
+                NetStack::get().set_local_port_range(min, max).expect("restore valid port range");
+            }
+        }
+
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let _range = RestoreRange(NetStack::get().local_port_range());
+            NetStack::get().set_local_port_range(40000, 40000).map_err(|_| "set port range")?;
+            let owner = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open owner")?;
+            owner.bind(&loopback(false, 40000)).map_err(|_| "bind sole port")?;
+            let tx = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "open sender")?;
+            let va = process::KTEST_USER_VA;
+            crate::user::copy_to_user(va, b"x").map_err(|_| "copy payload")?;
+            let spans = [UserSpan { base: va, len: 1 }];
+            let mut io = SendIo {
+                iov: UserIovec::new(&spans),
+                to: Some(loopback(false, 1234)),
+                named: true,
+                rights: Vec::new(),
+                creds: None,
+                flags: 0,
+                nonblock: false,
+            };
+            kassert_eq!(tx.send(&mut io), Err(errno::EAGAIN));
             Ok(())
         })?;
         super::stack::resources_return_to((0, 0));

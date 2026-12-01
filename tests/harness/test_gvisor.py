@@ -1933,6 +1933,72 @@ def test_xfail_and_run_invariants_and_compare_not_run():
     assert "not run: eventfd_test:E.Unrun" in problems
 
 
+def test_guest_case_port_windows_rotate_within_default_range():
+    minimum, maximum = gvisor_guest.DEFAULT_LOCAL_PORT_RANGE
+    windows = (maximum - minimum - 50) // 64 + 1
+    body = gvisor_guest.GUEST_RUNNER_SCRIPT.split("        CASE)\n", 1)[1].split(
+        "            ;;", 1
+    )[0]
+    command = (
+        'run_cmd() { echo "$port_min"; }; case_index=0; i=0; while [ "$i" -le '
+        + str(windows)
+        + " ]; do\n"
+        + body
+        + "\ni=$((i + 1)); done"
+    )
+    result = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, check=True)
+    starts = [int(port) for port in result.stdout.splitlines()]
+    assert starts == [minimum + 64 * (index % windows) for index in range(windows + 1)]
+    assert all(port + 50 <= maximum for port in starts)
+    assert len(set(starts[:-1])) == windows
+
+
+def test_guest_case_command_resets_ephemeral_ports(tmp_path):
+    # Exercise the existing per-case shell tail without requiring host job control.
+    command = gvisor_guest.GUEST_RUNNER_SCRIPT.split(
+        'kill -0 -"$$" 2>/dev/null || { : > "$1"; exit 125; }', 1
+    )[1].split("' gvisor-pgid", 1)[0]
+    port_range = tmp_path / "ip_local_port_range"
+    command = command.replace("/proc/sys/net/ipv4/ip_local_port_range", str(port_range))
+    port_range.write_text("40000 40050\n")
+    for index in range(2):
+        min_port = gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[0] + 64 * index
+        result = subprocess.run(
+            [
+                "/bin/sh",
+                "-c",
+                command,
+                "gvisor-pgid",
+                "unused",
+                "CASE",
+                str(min_port),
+                "/bin/cat",
+                str(port_range),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout == f"{min_port} {gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[1]}\n"
+        port_range.write_text("40000 40050\n")
+    port_range.unlink()
+    subprocess.run(
+        ["/bin/sh", "-c", command, "gvisor-pgid", "unused", "CASE", "32768", "/bin/sh", "-c", ":"],
+        check=True,
+    )
+    assert not port_range.exists()
+
+    port_range.mkdir()
+    failed = subprocess.run(
+        ["/bin/sh", "-c", command, "gvisor-pgid", "unused", "CASE", "32768", "/bin/true"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode == 125
+    assert "gvisor-runner: port range reset failed" in failed.stdout
+
+
 def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(tmp_path):
     shell = ["busybox", "ash"] if shutil.which("busybox") else [shutil.which("dash") or "/bin/sh"]
     root = tmp_path.resolve()
@@ -1945,6 +2011,9 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     hang_pidfile = root / "hang_child.pid"
     after_hang_saw = root / "after_hang_saw_child"
     ran_marker = root / "ran_without_pgid"
+    port_range = root / "ip_local_port_range"
+    port_range.write_text("40000 40050\n")
+    seen_ranges = root / "seen_ranges"
 
     def _poll_dead_snippet(target_pidfile: Path, out_file: Path) -> str:
         return (
@@ -1962,6 +2031,9 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     fake = bin_dir / "eventfd_test"
     fake.write_text(
         "#!/bin/sh\n"
+        # Record and narrow the range on every case, including the timed-out case.
+        f'case "$*" in *--gtest_list_tests*) ;; *) cat "{port_range}" >> "{seen_ranges}"; '
+        f'echo "40000 40050" > "{port_range}";; esac\n'
         f'if [ "$FAKE_RECORD_RUN" = 1 ]; then : > "{ran_marker}"; fi\n'
         'case "$*" in\n'
         '  *--gtest_list_tests*) printf "E.\\n  Forks\\n  Next\\n  Verbose\\n  Hang\\n  AfterHang\\n  Env\\n"; exit 0;;\n'
@@ -2019,7 +2091,11 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     fake.chmod(0o755)
 
     script = root / "runner.sh"
-    script.write_text(gvisor_guest.GUEST_RUNNER_SCRIPT)
+    # Never touch the host sysctl when exercising the guest shell script.
+    runner_script = gvisor_guest.GUEST_RUNNER_SCRIPT.replace(
+        "/proc/sys/net/ipv4/ip_local_port_range", str(port_range)
+    )
+    script.write_text(runner_script)
     env = {
         **os.environ,
         "GVISOR_BIN_DIR": str(bin_dir),
@@ -2097,6 +2173,10 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     assert "GVISOR_END tok-4 0 0" in proc.stdout
     assert "GVISOR_END tok-6 0 0" in proc.stdout
     assert "GVISOR_END tok-7 0 0" in proc.stdout
+    assert seen_ranges.read_text().splitlines() == [
+        f"{gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[0] + 64 * i} {gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[1]}"
+        for i in range(6)
+    ]
     assert next_saw.read_text().strip() == "0", "forked child survived into E.Next"
 
     # Extract E.Verbose's frame and prove output was capped yet gtest still parses PASS.
@@ -2130,7 +2210,7 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
 
     # Disabling `set -m` must trigger the pgid check and return status 2 without running the test.
     bad_script = root / "runner-nom.sh"
-    bad_script.write_text(gvisor_guest.GUEST_RUNNER_SCRIPT.replace("set -m || exit 3", "set +m"))
+    bad_script.write_text(runner_script.replace("set -m || exit 3", "set +m"))
     bad = _run_with_ctty(
         [*shell, str(bad_script)],
         input_text="CASE tok-bad eventfd_test 1 E.Next\nQUIT\n",

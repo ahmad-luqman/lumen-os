@@ -1,9 +1,11 @@
-//! Read-only `/proc` virtual filesystem (`procfs`, `dev = 0:4`), plus the
+//! Dynamic `/proc` virtual filesystem (`procfs`, `dev = 0:4`), plus the
 //! shared initial network namespace inode on unmounted `nsfs` (`DevId::NSFS`,
 //! `dev = 0:10`).
 //!
 //! All regular virtual files report `st_size == 0` in `stat()` and generate
-//! fresh content dynamically on `read_at()`. `/proc/<pid>/{uid_map,gid_map}`
+//! fresh content dynamically on `read_at()`. The root-writable `0644`
+//! `/proc/sys/net/ipv4/ip_local_port_range` controls the stack's runtime range.
+//! `/proc/<pid>/{uid_map,gid_map}`
 //! report mode `0644` and permit write opens, `truncate`/`ftruncate`, `chown`,
 //! and `utimensat` (`chmod` returns `-EPERM`, matching Linux `proc_setattr`),
 //! while every write returns `-EPERM` regardless of offset, size, or task reap
@@ -52,7 +54,7 @@ const INIT_ID_MAP: &[u8] = b"         0          0 4294967295\n";
 
 /// A `readdir` entry for `kind`, named `name`.
 /// `/proc`'s `readdir` cursor for pid 0: a process's directory is keyed
-/// by this plus its pid, past the fixed entries' 0 to 6.
+/// by this plus its pid, past the fixed entries' 0 to 7.
 const PROC_PID_CURSOR: u64 = 0x100;
 
 /// `/proc/<pid>/fd`'s `readdir` cursor for fd 0, past `.` and `..`.
@@ -450,6 +452,7 @@ impl VfsInode for ProcfsInode {
         match self.kind {
             ProcKind::Root => match name {
                 b"." | b".." => Ok(root_arc as Arc<dyn VfsInode>),
+                b"sys" => Ok(self.spawn(ProcKind::Sys) as Arc<dyn VfsInode>),
                 b"cpuinfo" => Ok(self.spawn(ProcKind::Cpuinfo) as Arc<dyn VfsInode>),
                 b"meminfo" => Ok(self.spawn(ProcKind::Meminfo) as Arc<dyn VfsInode>),
                 b"mounts" => Ok(self.spawn(ProcKind::Mounts) as Arc<dyn VfsInode>),
@@ -463,6 +466,16 @@ impl VfsInode for ProcfsInode {
                     Ok(self.spawn(ProcKind::PidDir(pid)) as Arc<dyn VfsInode>)
                 }
             },
+            ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 => {
+                let (parent, child, child_name) = self.kind.sys_directory();
+                let proc_kind = match name {
+                    b"." => self.kind,
+                    b".." => parent,
+                    n if n == child_name => child,
+                    _ => return Err(VfsError::NoEnt),
+                };
+                Ok(self.spawn(proc_kind) as Arc<dyn VfsInode>)
+            }
             ProcKind::PidDir(pid) => {
                 if !Self::pid_exists(pid) {
                     return Err(VfsError::NoEnt);
@@ -546,7 +559,7 @@ impl VfsInode for ProcfsInode {
     /// a listing resumed after processes came and went (`/proc`) or fds were
     /// opened and closed (`/proc/<pid>/fd`) lists every entry that stayed
     /// exactly once (`VfsInode::readdir`'s contract), as Linux's procfs:
-    /// `/proc`'s fixed entries 0 to 6, then [`PROC_PID_CURSOR`] plus the pid
+    /// `/proc`'s fixed entries 0 to 7, then [`PROC_PID_CURSOR`] plus the pid
     /// (`active_pids` is sorted); `/proc/<pid>/fd`'s `.` and `..` 0 and 1,
     /// then 2 plus the fd (`process_open_fds` ascends); a `/proc/<pid>`'s
     /// fixed entries their index. An entry's `next_cursor` is its key plus 1.
@@ -569,6 +582,7 @@ impl VfsInode for ProcfsInode {
                     dir_entry(ProcKind::Mounts, "mounts"),
                     dir_entry(ProcKind::SelfLink, "self"),
                     dir_entry(ProcKind::Version, "version"),
+                    dir_entry(ProcKind::Sys, "sys"),
                 ];
                 debug_assert!(fixed.len() as u64 <= PROC_PID_CURSOR);
                 entries.extend((0u64..).zip(fixed));
@@ -576,6 +590,14 @@ impl VfsInode for ProcfsInode {
                     entries
                         .push((PROC_PID_CURSOR + u64::from(pid), dir_entry(ProcKind::PidDir(pid), format!("{pid}"))));
                 }
+            }
+            ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 => {
+                let (parent, child, name) = self.kind.sys_directory();
+                entries.extend((0u64..).zip([
+                    dir_entry(self.kind, "."),
+                    dir_entry(parent, ".."),
+                    dir_entry(child, name),
+                ]));
             }
             ProcKind::PidDir(pid) => {
                 if !Self::pid_exists(pid) {
@@ -631,6 +653,7 @@ impl VfsInode for ProcfsInode {
 
     fn truncate(&self, _size: u64) -> Result<(), VfsError> {
         match self.kind {
+            ProcKind::LocalPortRange => Ok(()),
             ProcKind::PidUidMap(pid) | ProcKind::PidGidMap(pid) => {
                 if !Self::pid_exists(pid) {
                     return Err(VfsError::NoEnt);
@@ -702,6 +725,10 @@ impl VfsInode for ProcfsInode {
             _ => {}
         }
         let text = match self.kind {
+            ProcKind::LocalPortRange => {
+                let (min, max) = crate::net::stack::NetStack::get().local_port_range();
+                format!("{min}\t{max}\n").into_bytes()
+            }
             ProcKind::Cpuinfo => format_cpuinfo().into_bytes(),
             ProcKind::Meminfo => format_meminfo().into_bytes(),
             ProcKind::Mounts | ProcKind::PidMounts(_) => format_mounts().into_bytes(),
@@ -712,8 +739,18 @@ impl VfsInode for ProcfsInode {
         Ok(slice_read(&text, offset, buf))
     }
 
-    fn write_at(&self, _offset: u64, _buf: &[u8]) -> Result<usize, VfsError> {
+    fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
         match self.kind {
+            ProcKind::LocalPortRange => {
+                let ([min, max], consumed) = lumen_vfs::procfs::parse_local_port_range(buf, offset)?;
+                if min.is_none() && max.is_none() {
+                    return Ok(consumed);
+                }
+                let (old_min, old_max) = crate::net::stack::NetStack::get().local_port_range();
+                let (min, max) = (min.unwrap_or(old_min), max.unwrap_or(old_max));
+                crate::net::stack::NetStack::get().set_local_port_range(min, max).map_err(|_| VfsError::Inval)?;
+                Ok(consumed)
+            }
             // Linux v6.12 `kernel/user_namespace.c::proc_uid_map_write` /
             // `proc_gid_map_write`: pins the user namespace at open and
             // returns `-EPERM` when `!ns->parent` before calling `map_write`
@@ -1003,7 +1040,7 @@ crate::ktest!(
         root.readdir(0, &mut entries, 64).map_err(|_| "readdir /proc")?;
         let fixed: Vec<(u64, InodeType, &str)> = entries
             .iter()
-            .take(7)
+            .take(8)
             .map(|e| (e.ino, e.inode_type, core::str::from_utf8(&e.name).unwrap_or("?")))
             .collect();
         kassert_eq!(
@@ -1016,6 +1053,7 @@ crate::ktest!(
                 (4, InodeType::File, "mounts"),
                 (6, InodeType::Symlink, "self"),
                 (5, InodeType::File, "version"),
+                (7, InodeType::Dir, "sys"),
             ]
         );
         for (ino, itype, name) in fixed {
@@ -1526,5 +1564,50 @@ crate::ktest!(
                 },
             )
         })?
+    }
+);
+
+crate::ktest!(
+    fn procfs_local_port_range_read_write_and_einval() {
+        use crate::kassert_eq;
+        let fs = Procfs::new(DevId::PROCFS);
+        let file = fs
+            .root_inode()
+            .lookup(b"sys")
+            .map_err(|_| "lookup sys")?
+            .lookup(b"net")
+            .map_err(|_| "lookup net")?
+            .lookup(b"ipv4")
+            .map_err(|_| "lookup ipv4")?
+            .lookup(b"ip_local_port_range")
+            .map_err(|_| "lookup port range")?;
+        let mut original = [0; 32];
+        let n = file.read_at(0, &mut original).map_err(|_| "read original range")?;
+        let result = (|| {
+            kassert_eq!(file.stat().map_err(|_| "stat range")?.mode, 0o644);
+            kassert_eq!(file.write_at(0, b"40000 40050"), Ok(11));
+            let mut buf = [0; 32];
+            let n = file.read_at(0, &mut buf).map_err(|_| "read range")?;
+            kassert_eq!(&buf[..n], b"40000\t40050\n");
+            kassert_eq!(file.write_at(11, b"45000 45050"), Ok(11));
+            kassert_eq!(file.write_at(1, b"invalid"), Ok(7));
+            kassert_eq!(file.write_at(0, b"1023 40050"), Err(VfsError::Inval));
+            kassert_eq!(file.write_at(0, b"+40000"), Err(VfsError::Inval));
+            kassert_eq!(file.write_at(0, b"50000"), Err(VfsError::Inval));
+            kassert_eq!(file.write_at(0, b"50000 40000"), Err(VfsError::Inval));
+            kassert_eq!(file.read_at(0, &mut buf).map_err(|_| "read range")?, n);
+            kassert_eq!(&buf[..n], b"40000\t40050\n");
+            kassert_eq!(file.write_at(0, b"40001"), Ok(5));
+            kassert_eq!(file.read_at(0, &mut buf).map_err(|_| "read single")?, n);
+            kassert_eq!(&buf[..n], b"40001\t40050\n");
+            kassert_eq!(file.write_at(0, b"40002 40052 extra"), Ok(12));
+            kassert_eq!(file.read_at(0, &mut buf).map_err(|_| "read short")?, n);
+            kassert_eq!(&buf[..n], b"40002\t40052\n");
+            // Lumen has no non-root process credentials yet (linux/syscall/stat.rs
+            // ROOT_ID). Host VFS tests exercise non-root EACCES through check_access.
+            Ok(())
+        })();
+        file.write_at(0, &original[..n]).map_err(|_| "restore range")?;
+        result
     }
 );

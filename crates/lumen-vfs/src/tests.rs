@@ -10241,3 +10241,28 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
     assert_eq!(check_write_policy(&env, &*ns_target, false), Err(VfsError::Perm));
     let _ = root_fs;
 }
+
+#[test]
+fn local_port_range_policy_denies_non_root_writes() {
+    let (env, _) = setup_vfs();
+    let kind = procfs::ProcKind::LocalPortRange;
+    let registry: InodeRegistry = Arc::new(Mutex::new(BTreeMap::new()));
+    let next_ino = Arc::new(AtomicU64::new(20));
+    let inner = MemInode::new_file(DevId::PROCFS, kind.ino(), kind.mode(), registry, next_ino);
+    let inode: Arc<dyn VfsInode> = Arc::new(SpecialPolicyInode {
+        inner,
+        dev: DevId::PROCFS,
+        cacheable: kind.cacheable(),
+        write_policy: kind.write_policy(),
+        pseudo_path: None,
+        magic_result: None,
+        magic_calls: Arc::new(AtomicU64::new(0)),
+        readlink_calls: Arc::new(AtomicU64::new(0)),
+        truncate_calls: Arc::new(AtomicU64::new(0)),
+    });
+    assert_eq!(check_access(&env, &inode, AccessMask(AccessMask::W_OK), 0, 0), Ok(()));
+    for (uid, gid) in [(1000, 0), (1000, 1000)] {
+        assert_eq!(check_access(&env, &inode, AccessMask(AccessMask::W_OK), uid, gid), Err(VfsError::Acces));
+        assert_eq!(check_access(&env, &inode, AccessMask(AccessMask::R_OK), uid, gid), Ok(()));
+    }
+}

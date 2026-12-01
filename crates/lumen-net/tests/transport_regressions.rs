@@ -375,7 +375,7 @@ fn accepted_connect_udp_write_shutdown_and_listener_shutdown() {
     // (SS_CONNECTED -> EISCONN), inet_shutdown:917-939.
     let (mut s, b, l, _, peer, now) = pair(false);
     assert_eq!(s.connect(peer, IpEndpoint::new(addr(false), 1234), None, at(now)), Err(NetError::IsConn));
-    refill(&mut s, b);
+    refill(&mut s, b, sizes(), Instant::ZERO);
     let count = s.socket_count();
     s.shutdown(l, Shut::Rd, at(now)).unwrap();
     assert_eq!(s.socket_count(), count - 1);
@@ -398,7 +398,7 @@ fn reconnect_after_time_wait_clears_old_connection_deadlines() {
     now += 11_000;
     steps(&mut s, &mut now, 8);
     assert_eq!(s.connect(c, IpEndpoint::new(addr(false), 1234), None, at(now)), Err(NetError::ConnAborted));
-    refill(&mut s, b);
+    refill(&mut s, b, sizes(), Instant::ZERO);
     assert_eq!(s.connect(c, IpEndpoint::new(addr(false), 1234), Some(prep(b)), at(now)), Err(NetError::InProgress));
     steps(&mut s, &mut now, 8);
     let (peer, _) = s.accept(l).unwrap();

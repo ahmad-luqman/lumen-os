@@ -197,6 +197,14 @@ impl NetStack {
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut Stack<VirtioNet>) -> R) -> R {
         f(&mut self.lock().stack)
     }
+    /// Shared TCP/UDP automatic port range exposed by procfs.
+    pub fn local_port_range(&self) -> (u16, u16) {
+        self.with(|s| s.local_port_range())
+    }
+    /// Serialize range updates with bind and connect; existing sockets are unchanged.
+    pub fn set_local_port_range(&self, min: u16, max: u16) -> Result<(), NetError> {
+        self.with(|s| s.set_local_port_range(min, max))
+    }
     /// Wakes the polling thread; safe in the device interrupt handler.
     pub fn kick(&self) {
         self.kicked.store(true, Ordering::Release);

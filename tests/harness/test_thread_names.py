@@ -71,7 +71,7 @@ NOT_NAMING = {
 VARIABLES = re.compile(
     r"name|name\.into\(\)|thread|thread_name|module_name|app\.thread"
     # procfs's `spawn` makes an inode, not a thread.
-    r"|ProcKind::\w+(?:\([^()]*\))?"
+    r"|proc_kind|ProcKind::\w+(?:\([^()]*\))?"
 )
 CALL = re.compile(r"\b(" + "|".join(NAME_ARG) + r")\s*\(")
 FN = re.compile(r"\bfn\s+(\w+)\s*(?:<[^{};]*?>)?\s*\(")
@@ -253,6 +253,7 @@ def test_the_scan_reads_each_form_and_refuses_what_wont_fit():
         let m = spawn(concat!("a", "b"), f);
         let n = run_spinning(exec, "ktest-module", "x");
         let o = self.spawn(ProcKind::PidDir(pid));
+        let p = self.spawn(proc_kind);
     """
     names, unread = scan(src)
     assert names == [

@@ -74,6 +74,8 @@ GUEST_OUTPUT_CAP_BYTES = 524288
 # - Output is captured outside TEST_TMPDIR and capped at `GVISOR_OUTPUT_CAP`
 #   bytes (default `GUEST_OUTPUT_CAP_BYTES`) so one verbose case cannot exhaust
 #   the frame timeout.
+DEFAULT_LOCAL_PORT_RANGE = (32768, 60999)
+
 GUEST_RUNNER_SCRIPT = (
     r"""#!/bin/sh
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin
@@ -84,6 +86,7 @@ TMP_ROOT="${GVISOR_TMP_ROOT:-/tmp}"
 ENV_BIN="${GVISOR_ENV:-env}"
 CAP="${GVISOR_OUTPUT_CAP:-__GUEST_OUTPUT_CAP_BYTES__}"
 HALF=$((CAP / 2))
+case_index=0
 set -m || exit 3
 exec 2>/dev/null""".replace("__GUEST_OUTPUT_CAP_BYTES__", str(GUEST_OUTPUT_CAP_BYTES))
     + r"""
@@ -127,9 +130,16 @@ run_cmd() {
                     [ "$pgrp" = "$$" ] || { : > "$1"; exit 125; }
                 fi
                 kill -0 -"$$" 2>/dev/null || { : > "$1"; exit 125; }
-                shift
+                # Lumen shares one network stack across cases, unlike native netns.
+                if [ "$2" = CASE ] && [ -e /proc/sys/net/ipv4/ip_local_port_range ]; then
+                    echo "$3 __PORT_MAX__" > /proc/sys/net/ipv4/ip_local_port_range || {
+                        echo "gvisor-runner: port range reset failed"
+                        exit 125
+                    }
+                fi
+                shift 3
                 exec "$@"
-            ' gvisor-pgid "$pgid_err" "$@"
+            ' gvisor-pgid "$pgid_err" "$cmd" "$port_min" "$@"
     ) </dev/null >"$out" 2>&1 &
     pid=$!
     (
@@ -154,6 +164,7 @@ run_cmd() {
     if [ -f "$marker" ]; then
         timed_out=1
     fi
+    [ "$rc" -eq 125 ] && timed_out=2
     printf '\nGVISOR_BEGIN %s\n' "$token"
     emit_output "$out"
     printf '\nGVISOR_END %s %s %s\n' "$token" "$rc" "$timed_out"
@@ -171,6 +182,8 @@ while IFS=' ' read -r cmd token bin timeout_s arg; do
             fi
             ;;
         CASE)
+            port_min=$((__PORT_MIN__ + 64 * (case_index % __PORT_WINDOWS__)))
+            case_index=$((case_index + 1))
             run_cmd "$token" "$timeout_s" "${BIN_DIR}/${bin}" --gtest_color=no "--gtest_filter=$arg"
             ;;
         QUIT)
@@ -183,7 +196,12 @@ while IFS=' ' read -r cmd token bin timeout_s arg; do
             ;;
     esac
 done
-"""
+""".replace("__PORT_MIN__", str(DEFAULT_LOCAL_PORT_RANGE[0]))
+    .replace("__PORT_MAX__", str(DEFAULT_LOCAL_PORT_RANGE[1]))
+    .replace(
+        "__PORT_WINDOWS__",
+        str((DEFAULT_LOCAL_PORT_RANGE[1] - DEFAULT_LOCAL_PORT_RANGE[0] - 50) // 64 + 1),
+    )
 )
 
 GuestExecutor = Callable[[str, str, str, Path, float], tuple[str, int, bool]]
@@ -660,6 +678,7 @@ def format_problems(problems: Iterable[str], report: Mapping, *, limit: int = 40
 __all__ = [
     "BINARY_DURATIONS_S",
     "DEFAULT_BINARY_DURATION_S",
+    "DEFAULT_LOCAL_PORT_RANGE",
     "GUEST_CASE_TIMEOUT_S",
     "GUEST_HOST_GRACE_S",
     "GUEST_LISTED_TIMEOUT_S",

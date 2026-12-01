@@ -435,3 +435,30 @@ tests = [
     "cargo:lumen-net",
     "ktest:lumen_kernel::net::tcp::tcp_congestion_syscall_names_lengths_and_inheritance",
 ]
+
+[[feature]]
+name = "Socket stress accounting (#545): overlapping LISTEN pool exhaustion refunds on close, refill recovers after reset, and 100 default-buffer pairs fit when creation pools do not overlap"
+milestone = "M9"
+# Host tests: concurrent_listener_pools_exhaust_budget_and_refund_on_close,
+# listener_refill_recovers_after_budget_pressure,
+# hundred_tcp_pairs_fit_when_creation_pools_do_not_overlap.
+tests = [
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::stack::refill_failures_warn_once_per_episode_and_recover",
+    "ktest:lumen_kernel::net::stack::simultaneous_tcp_close_releases_budget_while_keeping_time_wait",
+]
+
+[[feature]]
+name = "Runtime ephemeral port range sysctl and bind versus connect exhaustion (#545)"
+milestone = "M9"
+# local_port_range_changes_and_exhaustion_errors,
+# udp_autobind_exhaustion_is_distinct_from_backpressure,
+# autobind_exhaustion_is_eaddrnotavail_and_wrap_reuses_only_freed_ports,
+# ephemeral_bind_skips_time_wait_even_with_reuseaddr,
+# local_port_range_writes_validate_before_update.
+tests = [
+    "cargo:lumen-net",
+    "cargo:lumen-vfs",
+    "ktest:lumen_kernel::vfs::procfs::procfs_local_port_range_read_write_and_einval",
+    "ktest:lumen_kernel::net::inet::udp_blocking_send_autobind_exhaustion_returns_eagain",
+]

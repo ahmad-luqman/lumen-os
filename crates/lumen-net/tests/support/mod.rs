@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub fn budget() -> &'static Budget {
-    Box::leak(Box::new(Budget::new(32 * 1024 * 1024)))
+    budget_of(32 * 1024 * 1024)
 }
 pub fn sizes() -> BufSizes {
     BufSizes { rx: 4096, tx: 4096 }
@@ -75,11 +75,11 @@ pub fn bind_udp(s: &mut Stack<Wire>, b: &'static Budget, address: Option<IpAddre
     .unwrap();
     id
 }
-pub fn refill(s: &mut Stack<Wire>, b: &'static Budget) {
+pub fn refill(s: &mut Stack<Wire>, b: &'static Budget, sizes: BufSizes, now: Instant) {
     let needs = s.shortfalls().to_vec();
     for (id, iface, n) in needs {
         for _ in 0..n {
-            s.refill(id, iface, prepare_tcp(b, sizes()).unwrap(), Instant::ZERO).unwrap();
+            s.refill(id, iface, prepare_tcp(b, sizes).unwrap(), now).unwrap();
         }
     }
 }
@@ -211,4 +211,38 @@ pub fn flush_abortive_close(s: &mut Stack<Wire>, id: SockId, now: Instant) -> us
         passes += 1;
     }
     passes
+}
+
+pub fn budget_of(bytes: usize) -> &'static Budget {
+    Box::leak(Box::new(Budget::new(bytes)))
+}
+/// Default buffers and gVisor's backlog 5; port zero selects an ephemeral port.
+pub fn default_listener(s: &mut Stack<Wire>, b: &'static Budget, addr: IpAddress, now: i64) -> SockId {
+    let l = s.open(Family::of(addr), Proto::Tcp).unwrap();
+    s.bind(l, BindReq { addr: Some(addr), ..BindReq::default() }, Preps::None, at(now)).unwrap();
+    let sizes = BufSizes::default();
+    assert_eq!(s.preps_needed(l, PrepFor::Listen(5)), 6);
+    let pool: Vec<_> = (0..6).map(|_| prepare_tcp(b, sizes).unwrap()).collect();
+    s.listen(l, 5, sizes, &mut pool.into_iter(), at(now)).unwrap();
+    l
+}
+pub fn connect_accept(s: &mut Stack<Wire>, b: &'static Budget, l: SockId, now: &mut i64) -> (SockId, SockId) {
+    let remote = s.local_endpoint(l).unwrap();
+    let c = s.open(Family::of(remote.addr), Proto::Tcp).unwrap();
+    assert_eq!(
+        s.connect(c, remote, Some(ConnectPrep::Tcp(prepare_tcp(b, BufSizes::default()).unwrap())), at(*now)),
+        Err(NetError::InProgress)
+    );
+    steps(s, now, 16);
+    (c, s.accept(l).unwrap().0)
+}
+pub fn default_pair(
+    s: &mut Stack<Wire>,
+    b: &'static Budget,
+    addr: IpAddress,
+    now: &mut i64,
+) -> (SockId, SockId, SockId) {
+    let l = default_listener(s, b, addr, *now);
+    let (c, peer) = connect_accept(s, b, l, now);
+    (l, c, peer)
 }
