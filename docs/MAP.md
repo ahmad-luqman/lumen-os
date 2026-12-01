@@ -1912,8 +1912,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   stdout is captured and the per-test artifact copy survives only failures.
   `tools/harness/lumen_harness/mm_scale.py` and `tests/harness/test_mm_scale.py`
   own transcript verdicts: crashes, unexpected signals, malformed/incomplete
-  runs fail after recording outcomes; SIGKILL and sparse ENOMEM record capacity
-  limits. Only heavy shard 1 runs these cases. Allocator metadata uses bitmap
+  runs fail after recording outcomes, including sparse reservation ENOMEM. Only
+  cache/fork SIGKILL backed by a kernel OOM log records partial capacity results;
+  printed row failures still fail. Only heavy shard 2 runs these cases (or all
+  cases when LUMEN_GVISOR_SHARD is unset). Allocator metadata uses bitmap
   covered span (including storage rounding), not guest RAM. VMA counts are
   intended counts assuming no merging. Unavailable counters are explicit;
   aggregate costs are not isolated costs.

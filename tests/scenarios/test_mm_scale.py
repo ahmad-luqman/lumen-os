@@ -22,6 +22,9 @@ The cache case needs ~10 GiB of host disk space: nonzero data (RAM + 256 MiB)
 is staged into an expanded private ext4 image. No holes, repeated small file, or
 tmpfs quota stands in for a working set bigger than RAM. Each probe gets a fresh
 4-vCPU q35 guest. 4 GiB uses Machine.memory, including q35's above-4G RAM remap.
+Only heavy shard 2 runs these cases when LUMEN_GVISOR_SHARD is set.
+Sparse reservation ENOMEM fails; only cache/fork SIGKILL with a kernel OOM log
+can record partial capacity measurements. Printed failures still fail.
 Unavailable kernel-only counters are explicit records, never invented numbers.
 """
 
@@ -43,6 +46,7 @@ from lumen_harness.mm_scale import (
     PROBES,
     START_SECONDS,
     analyze,
+    boot_timeline,
     memory_phase,
 )
 from lumen_harness.qemu import Devices, ExpectTimeout, default_accel
@@ -53,8 +57,8 @@ from lumen_harness.shell import PROMPT, run
 @pytest.fixture(scope="module", autouse=True)
 def mm_scale_shard():
     raw = os.environ.get("LUMEN_GVISOR_SHARD", "").strip()
-    if raw and Shard.parse(raw).index != 1:
-        pytest.skip("MM scale measurements run only on heavy shard 1")
+    if raw and Shard.parse(raw).index != 2:
+        pytest.skip("MM scale measurements run only on heavy shard 2")
 
 
 @pytest.fixture(scope="module")
@@ -117,6 +121,8 @@ def test_mm_scale(boot, tmp_path, artifacts, mm_scale_binary, guest_mib, probe):
     def emit(metric, **fields):
         if metric == "outcome":
             assert fields["outcome"] in OUTCOMES
+            assert fields["verdict"] in ("pass", "fail")
+            assert isinstance(fields["reasons"], list)
         record = dict(
             metric=metric, guest_mib=guest_mib, probe=probe, accelerator=default_accel(), **fields
         )
@@ -154,7 +160,9 @@ def test_mm_scale(boot, tmp_path, artifacts, mm_scale_binary, guest_mib, probe):
                 emit(**row)
             pytest.fail(str(errors))
         if "INFO  smp: 4 CPUs online\n" not in m.output:
-            emit("outcome", outcome="start_timeout", reason="four CPUs did not boot")
+            rows, _, _ = analyze(m.output, "boot", boot_incomplete=True)
+            for row in rows:
+                emit(**row)
             pytest.fail("four CPUs did not boot")
         for metric in spec.unavailable:
             emit(metric, status="unavailable", reason="no isolated counter in owned interfaces")
@@ -176,8 +184,7 @@ def test_mm_scale(boot, tmp_path, artifacts, mm_scale_binary, guest_mib, probe):
                     bytes_per_covered_gib=size / (covered / GIB) if covered else None,
                     covered_source="bitmap storage capacity, 2 bits/frame; includes storage rounding",
                 )
-            timeline = re.search(r"boot: timeline: ([^\n]+)", m.output)
-            emit("boot_timeline", text=timeline[1] if timeline else None)
+            emit(**boot_timeline(m.output))
             emit(**memory_phase(m.output))
             boot_errors = []
             timed_out = False

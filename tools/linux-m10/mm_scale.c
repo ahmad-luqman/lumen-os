@@ -54,7 +54,10 @@ static void snapshot(const char *phase, size_t progress) {
         }
         fclose(f);
     }
-    printf("MM_SCALE {\"metric\":\"memory\",\"phase\":\"%s\",\"bytes\":%zu,\"errno\":%d,\"free_kb\":", phase, progress, error);
+    printf("MM_SCALE {\"metric\":\"memory\",\"phase\":\"%s\",\"progress_bytes\":", phase);
+    if (progress) printf("%zu", progress);
+    else fputs("null", stdout);
+    printf(",\"errno\":%d,\"free_kb\":", error);
     number_or_null(free_kb);
     fputs(",\"cached_kb\":", stdout);
     number_or_null(cached_kb);
@@ -288,8 +291,10 @@ int main(int argc, char **argv) {
         puts("MM_SCALE {\"metric\":\"exec_child\",\"errno\":0}");
         return 0;
     }
-    printf("MM_SCALE {\"metric\":\"start\",\"mode\":\"%s\",\"bytes\":%llu}\n",
-           argv[1], argc == 3 ? strtoull(argv[2], NULL, 10) : 0);
+    printf("MM_SCALE {\"metric\":\"start\",\"mode\":\"%s\",\"bytes\":", argv[1]);
+    if (argc == 3) printf("%llu", strtoull(argv[2], NULL, 10));
+    else fputs("null", stdout);
+    puts("}");
     if (!strcmp(argv[1], "sparse") && argc == 3) sparse(strtoull(argv[2], NULL, 10));
     else if (!strcmp(argv[1], "vmas")) vmas();
     else if (!strcmp(argv[1], "churn")) churn();

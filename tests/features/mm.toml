@@ -239,7 +239,6 @@ milestone = "M10"
 tests = [
     "harness:test_mm_scale::test_exit_zero_without_done_fails",
     "harness:test_mm_scale::test_exit_three_fails",
-    "harness:test_mm_scale::test_sigkill_passes",
     "harness:test_mm_scale::test_signal_and_fault_exit_fails[*]",
     "harness:test_mm_scale::test_crash_marker_fails",
     "harness:test_mm_scale::test_missing_start_fails[*]",
@@ -259,4 +258,13 @@ tests = [
     "harness:test_mm_scale::test_cache_sigkill_is_capacity_outcome",
     "harness:test_mm_scale::test_exit_fields_are_integers",
     "harness:test_mm_scale::test_null_memory_fields_are_missing",
+    "harness:test_mm_scale::test_non_capacity_probe_sigkill_fails[*]",
+    "harness:test_mm_scale::test_capacity_kill_requires_kernel_oom[*]",
+    "harness:test_mm_scale::test_capacity_kill_preserves_row_failures[*]",
+    "harness:test_mm_scale::test_churn_requires_completion_and_affinity[*]",
+    "harness:test_mm_scale::test_incomplete_row_fails",
+    "harness:test_mm_scale::test_operation_errno_fails[*]",
+    "harness:test_mm_scale::test_missing_helper_exit_fails",
+    "harness:test_mm_scale::test_boot_timeline_unavailable",
+    "harness:test_mm_scale::test_snapshot_progress_bytes[*]",
 ]
