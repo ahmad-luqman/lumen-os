@@ -47,8 +47,10 @@ pub const ERESTARTSYS: u32 = RestartCode::Sys as u32;
 /// syscall's context: `SyscallExit::new` of its number), with interrupts
 /// on and no lock held. `None` is passed on later passes of the loop and
 /// after `rt_sigreturn` (C5). Non-IST interrupt returns use
-/// `exit_to_user_from_interrupt`; IST vectors are excluded. Resolves a
-/// restart code in `frame.rax` only with a syscall context. Without one,
+/// `exit_to_user_from_interrupt`; IST vectors are excluded. Flushes any
+/// pending CPU-time interval timer expiries (`timer::flush_cpu_timers`) before
+/// inspecting pending signals, then resolves a restart code in `frame.rax`
+/// only with a syscall context. Without one,
 /// registers stay unchanged, but a restart-block result drops the stored
 /// block. Dequeues pending signals with the fatal check first, builds handler
 /// frames outside the signal lock, and clears sigpending when none remain.
@@ -60,7 +62,10 @@ pub fn exit_to_user(frame: &mut SyscallFrame, mut syscall: Option<SyscallExit>) 
     let mut rewritten = false;
     loop {
         let next = match process::try_current_thread() {
-            Some(t) => t.process().next_signal(t.tid()),
+            Some(t) => {
+                crate::linux::timer::flush_cpu_timers(t.process());
+                t.process().next_signal(t.tid())
+            }
             None => {
                 sched::clear_current_sigpending();
                 process::Delivery::None
@@ -294,3 +299,106 @@ pub fn raise_for_test(thread: &sched::Thread, sig: lumen_signal::Signal) {
     }
     sched::kick(thread);
 }
+
+crate::ktest!(
+    fn mf_and_ac_exceptions_map_to_signals() {
+        use crate::arch::gdt;
+        use crate::kassert_eq;
+        use crate::user;
+        use core::mem::offset_of;
+        use lumen_signal::abi;
+
+        process::in_test_process(|_| {
+            let me = process::current_thread();
+            for sig in [Signal::BUS, Signal::FPE] {
+                process::set_current_action(sig, process::KernelSigaction { handler: 0x400000, ..Default::default() });
+            }
+            process::set_current_action(
+                Signal::USR1,
+                process::KernelSigaction {
+                    handler: 0x400000,
+                    restorer: 0x400200,
+                    flags: u64::from(general::SA_RESTORER),
+                    ..Default::default()
+                },
+            );
+
+            // Vector 17 (#AC) maps to SIGBUS / BUS_ADRALN with si_addr = 0.
+            let mut trap = arch::idt::TrapFrame {
+                rip: 0x400100,
+                rsp: process::KTEST_USER_VA + process::KTEST_USER_LEN,
+                cs: u64::from(gdt::USER_CODE),
+                ss: u64::from(gdt::USER_DATA),
+                vector: 17,
+                ..Default::default()
+            };
+            exception(&trap, 0, false, false);
+            let process::Delivery::Handler(process::HandlerDelivery { info, .. }) = me.process().next_signal(me.tid())
+            else {
+                return Err("AC did not select BUS handler");
+            };
+            kassert_eq!(info, SigInfo::fault(Signal::BUS, general::BUS_ADRALN as i32, 0));
+
+            // Install x87 FCW/FSW pairs through the real sigreturn path and
+            // verify vector 16 (#MF) decodes every unmasked exception class and
+            // drops a masked-only status.
+            let cases: &[(u16, u16, Option<u32>)] = &[
+                (0x037b, 0x0084, Some(general::FPE_FLTDIV)),
+                (0x037e, 0x0081, Some(general::FPE_FLTINV)),
+                (0x037d, 0x0082, Some(general::FPE_FLTUND)),
+                (0x0377, 0x0088, Some(general::FPE_FLTOVF)),
+                (0x036f, 0x0090, Some(general::FPE_FLTUND)),
+                (0x035f, 0x00a0, Some(general::FPE_FLTRES)),
+                (0x037f, 0x0084, None),
+            ];
+            trap.vector = 16;
+            for &(fcw, fsw, expected) in cases {
+                process::send_thread(
+                    None,
+                    me.tid(),
+                    Some(SigInfo::new(Signal::USR1, 0)),
+                    lumen_signal::pending::SenderClass::Other,
+                )
+                .map_err(|_| "send USR1")?;
+                let mut frame = SyscallFrame {
+                    rip: trap.rip,
+                    rsp: process::KTEST_USER_VA + process::KTEST_USER_LEN,
+                    cs: u64::from(gdt::USER_CODE),
+                    ss: u64::from(gdt::USER_DATA),
+                    rflags: 0x202,
+                    ..Default::default()
+                };
+                exit_to_user(&mut frame, None);
+                let mut bytes = [0u8; abi::FRAME_SIZE];
+                user::copy_from_user(&mut bytes, frame.rsp).map_err(|_| "read frame")?;
+                let fp_off = offset_of!(abi::RtSigFrame, uc.mcontext.fpstate);
+                let fp = u64::from_le_bytes(bytes[fp_off..fp_off + 8].try_into().unwrap());
+                user::copy_to_user(fp + offset_of!(abi::FxSave, cwd) as u64, &fcw.to_le_bytes())
+                    .map_err(|_| "write fcw")?;
+                user::copy_to_user(fp + offset_of!(abi::FxSave, swd) as u64, &fsw.to_le_bytes())
+                    .map_err(|_| "write fsw")?;
+                frame.rsp += 8;
+                frame.r11 = 0x202;
+                self::frame::restore(&mut frame).map_err(|_| "restore x87 state")?;
+
+                exception(&trap, 0, false, false);
+                match expected {
+                    Some(code) => {
+                        let process::Delivery::Handler(process::HandlerDelivery { info, .. }) =
+                            me.process().next_signal(me.tid())
+                        else {
+                            sched::restore_signal_fpu(None);
+                            return Err("MF did not select FPE handler");
+                        };
+                        kassert_eq!(info, SigInfo::fault(Signal::FPE, code as i32, trap.rip));
+                    }
+                    None => {
+                        crate::kassert!(matches!(me.process().next_signal(me.tid()), process::Delivery::None));
+                    }
+                }
+            }
+            sched::restore_signal_fpu(None);
+            Ok(())
+        })?
+    }
+);

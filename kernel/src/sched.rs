@@ -2491,6 +2491,16 @@ pub fn tick(from_user: bool) {
         q.wake_sleepers(cpu, now);
         q.slice_left = q.slice_left.saturating_sub(1);
     }
+    // `current_user_thread` relies on the `set_current_user_thread` invariant
+    // (only the thread itself writes `user.linux`, with interrupts off). Because
+    // the running thread's `user.linux` slot holds its own `Arc<UserThread>`
+    // across this tick, dropping the clone here only decrements the count and
+    // never deallocates in interrupt context.
+    if crate::linux::timer::cpu_itimers_armed()
+        && let Some(linux) = current_user_thread()
+    {
+        crate::linux::timer::on_cpu_tick(&linux, from_user);
+    }
     route_ready(cpu);
     let switch = {
         let q = CPUS[cpu].lock();

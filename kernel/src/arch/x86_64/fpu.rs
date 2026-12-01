@@ -29,6 +29,9 @@ pub const CR0_TS: u64 = 1 << 3;
 /// CR0.NE (bit 5): native numeric error (unmasked x87 errors raise `#MF`
 /// vector 16 instead of legacy IRQ 13).
 pub const CR0_NE: u64 = 1 << 5;
+/// CR0.AM (bit 18): alignment mask (enables ring-3 `#AC` vector 17 when
+/// `RFLAGS.AC` is set; ring 0 is unaffected).
+pub const CR0_AM: u64 = 1 << 18;
 
 /// CR4.OSFXSR (bit 9): enable `FXSAVE`/`FXRSTOR` and SSE instructions.
 pub const CR4_OSFXSR: u64 = 1 << 9;
@@ -197,9 +200,10 @@ unsafe fn xsetbv(index: u32, value: u64) {
 /// Configure `CR0`, `CR4` (and `XCR0` when `XSAVE` is supported) on the
 /// current CPU, returning the active [`FpuMode`].
 fn configure_registers() -> FpuMode {
-    let cr0 = (read_cr0() & !(CR0_EM | CR0_TS)) | CR0_MP | CR0_NE;
+    let cr0 = (read_cr0() & !(CR0_EM | CR0_TS)) | CR0_MP | CR0_NE | CR0_AM;
     // SAFETY: keeps paging/protection/caching bits unchanged; enables native
-    // x87/SSE execution and `#MF` delivery on unmasked x87 errors.
+    // x87/SSE execution, `#MF` delivery on unmasked x87 errors, and ring-3
+    // `#AC` delivery when `RFLAGS.AC` is set.
     unsafe { write_cr0(cr0) };
 
     let base_cr4 = (read_cr4() | CR4_OSFXSR | CR4_OSXMMEXCPT) & !(CR4_FSGSBASE | CR4_OSXSAVE);
@@ -497,6 +501,7 @@ pub unsafe fn write_fs_base(addr: u64) {
 #[cfg(feature = "ktest")]
 fn check_cr0_cr4(cr0: u64, cr4: u64, active: FpuMode) -> crate::ktest::TestResult {
     crate::kassert!(cr0 & CR0_NE != 0);
+    crate::kassert!(cr0 & CR0_AM != 0);
     crate::kassert_eq!(cr0 & CR0_EM, 0);
     crate::kassert_eq!(cr0 & CR0_TS, 0);
     crate::kassert!(cr0 & CR0_MP != 0);

@@ -600,6 +600,28 @@ impl ProcTable {
         }
     }
 
+    /// Deliver any expired CPU-time interval timer signals (`SIGVTALRM`,
+    /// `SIGPROF`) through `send_locked` under `PROCS` then `signal`.
+    pub(super) fn deliver_cpu_timers(&mut self, process: &Process) {
+        let mut state = process.signal.lock();
+        for (kind, sig) in [(timer::CpuItimerKind::Virtual, Signal::VTALRM), (timer::CpuItimerKind::Prof, Signal::PROF)]
+        {
+            if !timer::take_pending_cpu_timer(process, &mut state, kind) || process.pid() == INIT_PID {
+                continue;
+            }
+            let (result, change) = self.send_locked(
+                process,
+                &mut state,
+                None,
+                SigInfo::new(sig, general::SI_KERNEL as i32),
+                SenderClass::Other,
+                None,
+            );
+            result.expect("standard signal");
+            debug_assert!(change.is_none());
+        }
+    }
+
     pub(super) fn orphaned(&self, process: &Process) -> bool {
         let group = self.tree.pgid(process.pid()).expect("live stop group");
         self.tree.is_orphaned_pgrp(group)

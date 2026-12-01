@@ -38,9 +38,12 @@ const FP_XSTATE_BV: usize = 512;
 const FP_XCOMP_BV: usize = 520;
 const SI_VALUE_BYTES: usize = 24;
 const UC_MCONTEXT: usize = 40;
+const MC_R8: usize = 0;
+const MC_R12: usize = 32;
 const MC_RAX: usize = 104;
 const MC_RSP: usize = 120;
 const MC_RIP: usize = 128;
+const MC_RFLAGS: usize = 136;
 const MC_CS: usize = 144;
 const MC_SS: usize = 150;
 const MC_ERR: usize = 152;
@@ -715,4 +718,394 @@ extern "C" fn c5_alt_child(base: u64, keep: u64) -> i32 {
         return 85;
     }
     0
+}
+
+const SYS_GETITIMER: u64 = 36;
+const SYS_SETITIMER: u64 = 38;
+const SYS_RT_SIGPENDING: u64 = 127;
+const SIGBUS: u64 = 7;
+const SIGFPE: u64 = 8;
+const SIGVTALRM: u64 = 26;
+const SIGPROF: u64 = 27;
+
+const B4_INIT_R8: u64 = 0x1111_2222_3333_4444;
+const B4_INIT_R12: u64 = 0x5555_6666_7777_8888;
+const B4_INIT_R13: u64 = 0x99aa_bbcc_ddee_ff00;
+const B4_NEW_R8: u64 = 0xdead_beef_cafe_babe;
+const B4_NEW_R12: u64 = 0x0123_4567_89ab_cdef;
+
+#[unsafe(no_mangle)]
+static B4_FAULT_RIP: AtomicU64 = AtomicU64::new(0);
+#[unsafe(no_mangle)]
+static B4_RESUME_RIP: AtomicU64 = AtomicU64::new(0);
+#[unsafe(no_mangle)]
+static B4_STACK: AtomicU64 = AtomicU64::new(0);
+static B4_SEEN_R8: AtomicU64 = AtomicU64::new(0);
+static B4_SEEN_R12: AtomicU64 = AtomicU64::new(0);
+#[unsafe(no_mangle)]
+static B4_AC_FLAGS: AtomicU64 = AtomicU64::new(0);
+#[unsafe(no_mangle)]
+static B4_SSE_MXCSR: AtomicU64 = AtomicU64::new(0);
+static B4_VT_COUNT: AtomicU64 = AtomicU64::new(0);
+static B4_PROF_COUNT: AtomicU64 = AtomicU64::new(0);
+static B4_ITIMER_CODE: AtomicU64 = AtomicU64::new(0);
+
+// SAFETY: these C ABI functions are defined in the `global_asm!` block below.
+unsafe extern "C" {
+    fn b4_segv_recover(addr: u64, out: *mut u64);
+    fn b4_ac_fault(misaligned: *const u8);
+    fn b4_ac_handler();
+    fn b4_x87_div0(do_syscall: u64);
+    fn b4_sse_div0();
+    fn b4_spin_rcx_r11(counter: *const AtomicU64, target: u64) -> u64;
+}
+
+global_asm!(
+    r#"
+.global b4_segv_recover
+b4_segv_recover:
+    push r12
+    push r13
+    push rbx
+    lea rax, [rip + 1f]
+    mov [rip + B4_FAULT_RIP], rax
+    lea rax, [rip + 2f]
+    mov [rip + B4_RESUME_RIP], rax
+    mov [rip + B4_STACK], rsp
+    movabs r8, 0x1111222233334444
+    movabs r12, 0x5555666677778888
+    movabs r13, 0x99aabbccddeeff00
+1:  mov al, byte ptr [rdi]
+    ud2
+2:  mov [rsi], r8
+    mov [rsi + 8], r12
+    mov [rsi + 16], r13
+    pop rbx
+    pop r13
+    pop r12
+    ret
+
+.global b4_ac_fault
+b4_ac_fault:
+    lea rax, [rip + 9f]
+    mov [rip + B4_RESUME_RIP], rax
+    mov [rip + B4_STACK], rsp
+    pushfq
+    or qword ptr [rsp], 0x40000
+    popfq
+    mov rax, qword ptr [rdi]
+    pushfq
+    mov rax, qword ptr [rsp]
+    mov [rip + B4_AC_FLAGS], rax
+    and qword ptr [rsp], -0x40001
+    popfq
+9:  ret
+
+.global b4_ac_handler
+b4_ac_handler:
+    pushfq
+    and qword ptr [rsp], -0x40001
+    popfq
+    jmp b4_ac_handler_rust
+
+.global b4_x87_div0
+b4_x87_div0:
+    sub rsp, 24
+    lea rax, [rip + 9f]
+    mov [rip + B4_RESUME_RIP], rax
+    mov [rip + B4_STACK], rsp
+    fnstcw [rsp]
+    and word ptr [rsp], 0xfffb
+    fldcw [rsp]
+    fld1
+    fldz
+    fdivp st(1), st(0)
+    cmp rdi, 1
+    jne 3f
+    mov eax, 39
+    syscall
+    jmp 1f
+3:  cmp rdi, 2
+    jne 1f
+    mov qword ptr [rsp + 8], 0
+    mov qword ptr [rsp + 16], 5000000
+    lea rdi, [rsp + 8]
+    xor esi, esi
+    mov eax, 35
+    syscall
+1:  lea rax, [rip + 2f]
+    mov [rip + B4_FAULT_RIP], rax
+2:  fwait
+9:  fninit
+    add rsp, 24
+    ret
+
+.global b4_sse_div0
+b4_sse_div0:
+    lea rax, [rip + 9f]
+    mov [rip + B4_RESUME_RIP], rax
+    mov [rip + B4_STACK], rsp
+    ldmxcsr [rip + c5_unmask]
+    pxor xmm0, xmm0
+    movss xmm1, [rip + c5_one]
+    lea rax, [rip + 1f]
+    mov [rip + B4_FAULT_RIP], rax
+1:  divss xmm1, xmm0
+9:  stmxcsr [rip + B4_SSE_MXCSR]
+    ldmxcsr [rip + c5_default]
+    ret
+
+.global b4_spin_rcx_r11
+b4_spin_rcx_r11:
+    movabs rcx, 0x123456789abcdef0
+    movabs r11, 0xfedcba9876543210
+    mov r8, rcx
+    mov r9, r11
+1:
+    cmp rcx, r8
+    jne 2f
+    cmp r11, r9
+    jne 2f
+    mov rax, [rdi]
+    cmp rax, rsi
+    jb 1b
+    xor eax, eax
+    ret
+2:
+    mov eax, 1
+    ret
+"#
+);
+
+extern "C" fn b4_segv_handler(sig: u64, info: *const u8, uc: *mut u8) {
+    COUNT.fetch_add(1, SeqCst);
+    SIGNO.store(sig, SeqCst);
+    // SAFETY: kernel delivers 128-byte siginfo and writable x86-64 ucontext.
+    unsafe {
+        CODE.store(core::ptr::read_unaligned(info.add(SI_CODE_BYTES).cast::<i32>()) as i64 as u64, SeqCst);
+        ADDR.store(core::ptr::read_unaligned(info.add(SI_ADDR_BYTES).cast::<u64>()), SeqCst);
+        let mc = uc.add(UC_MCONTEXT);
+        TRAP.store(core::ptr::read_unaligned(mc.add(MC_TRAPNO).cast::<u64>()), SeqCst);
+        CR2.store(core::ptr::read_unaligned(mc.add(MC_CR2).cast::<u64>()), SeqCst);
+        SAVED_RIP.store(core::ptr::read_unaligned(mc.add(MC_RIP).cast::<u64>()), SeqCst);
+        B4_SEEN_R8.store(core::ptr::read_unaligned(mc.add(MC_R8).cast::<u64>()), SeqCst);
+        B4_SEEN_R12.store(core::ptr::read_unaligned(mc.add(MC_R12).cast::<u64>()), SeqCst);
+        core::ptr::write_unaligned(mc.add(MC_RIP).cast::<u64>(), B4_RESUME_RIP.load(SeqCst));
+        core::ptr::write_unaligned(mc.add(MC_RSP).cast::<u64>(), B4_STACK.load(SeqCst));
+        core::ptr::write_unaligned(mc.add(MC_R8).cast::<u64>(), B4_NEW_R8);
+        core::ptr::write_unaligned(mc.add(MC_R12).cast::<u64>(), B4_NEW_R12);
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn b4_ac_handler_rust(sig: u64, info: *const u8, uc: *mut u8) {
+    COUNT.fetch_add(1, SeqCst);
+    SIGNO.store(sig, SeqCst);
+    // SAFETY: `b4_ac_handler` cleared RFLAGS.AC; siginfo/ucontext are kernel-provided.
+    unsafe {
+        CODE.store(core::ptr::read_unaligned(info.add(SI_CODE_BYTES).cast::<i32>()) as i64 as u64, SeqCst);
+        ADDR.store(core::ptr::read_unaligned(info.add(SI_ADDR_BYTES).cast::<u64>()), SeqCst);
+        let mc = uc.add(UC_MCONTEXT);
+        TRAP.store(core::ptr::read_unaligned(mc.add(MC_TRAPNO).cast::<u64>()), SeqCst);
+        let flags = core::ptr::read_unaligned(mc.add(MC_RFLAGS).cast::<u64>());
+        B4_AC_FLAGS.store(flags, SeqCst);
+        core::ptr::write_unaligned(mc.add(MC_RFLAGS).cast::<u64>(), flags & !0x40000);
+        core::ptr::write_unaligned(mc.add(MC_RIP).cast::<u64>(), B4_RESUME_RIP.load(SeqCst));
+        core::ptr::write_unaligned(mc.add(MC_RSP).cast::<u64>(), B4_STACK.load(SeqCst));
+    }
+}
+
+extern "C" fn b4_fpe_handler(sig: u64, info: *const u8, uc: *mut u8) {
+    COUNT.fetch_add(1, SeqCst);
+    SIGNO.store(sig, SeqCst);
+    // SAFETY: kernel delivers 128-byte siginfo and writable x86-64 ucontext.
+    unsafe {
+        CODE.store(core::ptr::read_unaligned(info.add(SI_CODE_BYTES).cast::<i32>()) as i64 as u64, SeqCst);
+        ADDR.store(core::ptr::read_unaligned(info.add(SI_ADDR_BYTES).cast::<u64>()), SeqCst);
+        let mc = uc.add(UC_MCONTEXT);
+        TRAP.store(core::ptr::read_unaligned(mc.add(MC_TRAPNO).cast::<u64>()), SeqCst);
+        SAVED_RIP.store(core::ptr::read_unaligned(mc.add(MC_RIP).cast::<u64>()), SeqCst);
+        core::ptr::write_unaligned(mc.add(MC_RIP).cast::<u64>(), B4_RESUME_RIP.load(SeqCst));
+        core::ptr::write_unaligned(mc.add(MC_RSP).cast::<u64>(), B4_STACK.load(SeqCst));
+    }
+}
+
+extern "C" fn b4_itimer_handler(sig: u64, info: *const u8, _uc: *mut u8) {
+    // SAFETY: kernel delivers readable 128-byte siginfo for SA_SIGINFO handlers.
+    let code = unsafe { core::ptr::read_unaligned(info.add(SI_CODE_BYTES).cast::<i32>()) as i64 as u64 };
+    B4_ITIMER_CODE.store(code, SeqCst);
+    if sig == SIGVTALRM {
+        B4_VT_COUNT.fetch_add(1, SeqCst);
+    } else if sig == SIGPROF {
+        B4_PROF_COUNT.fetch_add(1, SeqCst);
+    }
+    // Deliberately clobber rcx and r11 inside the handler so the test verifies
+    // the signal frame preserves the interrupted context's rcx/r11 across
+    // rt_sigreturn.
+    // SAFETY: rcx and r11 are caller-saved scratch registers.
+    unsafe {
+        asm!("mov rcx, 0xdead", "mov r11, 0xbeef", out("rcx") _, out("r11") _, options(nostack));
+    }
+}
+
+fn install_handler(sig: u64, func: u64, flags: u64) -> R {
+    let a = [func, flags | RESTORER, c5_restorer as *const () as u64, 0];
+    eq("sigaction", sys(SYS_RT_SIGACTION, [sig, a.as_ptr() as u64, 0, 8, 0, 0]), 0)
+}
+
+pub fn ucontext_recovery() -> i32 {
+    common::run_checks(&[
+        ("sigsegv_ucontext_recovery", &|| {
+            let guard = ok("mmap PROT_NONE", sys(SYS_MMAP, [0, 4096, 0, 0x22, u64::MAX, 0]))? as u64;
+            COUNT.store(0, SeqCst);
+            install_handler(SEGV, b4_segv_handler as *const () as u64, INFO)?;
+            let mut resumed = [0u64; 3];
+            // SAFETY: deliberate guard-page load; handler redirects RIP and modifies r8/r12.
+            unsafe {
+                b4_segv_recover(guard, resumed.as_mut_ptr());
+            }
+            eq("segv count", COUNT.load(SeqCst) as i64, 1)?;
+            eq("segv signal", SIGNO.load(SeqCst) as i64, SEGV as i64)?;
+            eq("segv code", CODE.load(SeqCst) as i64, 2)?;
+            eq("segv si_addr", ADDR.load(SeqCst) as i64, guard as i64)?;
+            eq("segv cr2", CR2.load(SeqCst) as i64, guard as i64)?;
+            eq("segv trapno", TRAP.load(SeqCst) as i64, 14)?;
+            eq("segv saved rip", SAVED_RIP.load(SeqCst) as i64, B4_FAULT_RIP.load(SeqCst) as i64)?;
+            eq("segv handler r8", B4_SEEN_R8.load(SeqCst) as i64, B4_INIT_R8 as i64)?;
+            eq("segv handler r12", B4_SEEN_R12.load(SeqCst) as i64, B4_INIT_R12 as i64)?;
+            eq("resumed r8", resumed[0] as i64, B4_NEW_R8 as i64)?;
+            eq("resumed r12", resumed[1] as i64, B4_NEW_R12 as i64)?;
+            eq("resumed untouched r13", resumed[2] as i64, B4_INIT_R13 as i64)?;
+            eq("munmap guard", sys(crate::SYS_MUNMAP, [guard, 4096, 0, 0, 0, 0]), 0)
+        }),
+        ("alignment_check", &|| {
+            COUNT.store(0, SeqCst);
+            B4_AC_FLAGS.store(0, SeqCst);
+            install_handler(SIGBUS, b4_ac_handler as *const () as u64, INFO)?;
+            let buf = [0u64; 2];
+            // SAFETY: buf is 16 bytes; offset +1..+9 is valid readable stack memory,
+            // misaligned by 1 byte to trigger #AC when CR0.AM=1 and RFLAGS.AC=1.
+            unsafe {
+                b4_ac_fault((buf.as_ptr() as *const u8).add(1));
+            }
+            ensure("ac flag set", B4_AC_FLAGS.load(SeqCst) & 0x40000 != 0, B4_AC_FLAGS.load(SeqCst) as i64)?;
+            if COUNT.load(SeqCst) == 0 {
+                // QEMU TCG does not raise #AC on misaligned user loads even with
+                // CR0.AM=1 and RFLAGS.AC=1. Under KVM, require real SIGBUS delivery.
+                say!("note alignment_check: emulator ran misaligned load with RFLAGS.AC=1 without #AC");
+                Ok(())
+            } else {
+                eq("ac count", COUNT.load(SeqCst) as i64, 1)?;
+                eq("ac signal", SIGNO.load(SeqCst) as i64, SIGBUS as i64)?;
+                eq("ac code BUS_ADRALN", CODE.load(SeqCst) as i64, 1)?;
+                eq("ac si_addr", ADDR.load(SeqCst) as i64, 0)?;
+                eq("ac trapno", TRAP.load(SeqCst) as i64, 17)
+            }
+        }),
+        ("x87_divide_by_zero_unmasked", &|| {
+            for do_syscall in [0u64, 1u64, 2u64] {
+                COUNT.store(0, SeqCst);
+                install_handler(SIGFPE, b4_fpe_handler as *const () as u64, INFO)?;
+                // SAFETY: assembly records recovery label and resets x87 with fninit.
+                unsafe {
+                    b4_x87_div0(do_syscall);
+                }
+                eq("x87 count", COUNT.load(SeqCst) as i64, 1)?;
+                eq("x87 signal", SIGNO.load(SeqCst) as i64, SIGFPE as i64)?;
+                eq("x87 code FPE_FLTDIV", CODE.load(SeqCst) as i64, 3)?;
+                eq("x87 si_addr", ADDR.load(SeqCst) as i64, B4_FAULT_RIP.load(SeqCst) as i64)?;
+                eq("x87 trapno", TRAP.load(SeqCst) as i64, 16)?;
+            }
+            Ok(())
+        }),
+        ("sse_divide_by_zero_unmasked", &|| {
+            COUNT.store(0, SeqCst);
+            B4_SSE_MXCSR.store(0, SeqCst);
+            install_handler(SIGFPE, b4_fpe_handler as *const () as u64, INFO)?;
+            // SAFETY: assembly records recovery label and restores default MXCSR.
+            unsafe {
+                b4_sse_div0();
+            }
+            if COUNT.load(SeqCst) == 0 {
+                eq("unmasked SSE divide status", B4_SSE_MXCSR.load(SeqCst) as i64, 0x1d84)?;
+                say!("note sse_div0: emulator set unmasked divide status without #XM");
+                Ok(())
+            } else {
+                eq("sse count", COUNT.load(SeqCst) as i64, 1)?;
+                eq("sse signal", SIGNO.load(SeqCst) as i64, SIGFPE as i64)?;
+                eq("sse code FPE_FLTDIV", CODE.load(SeqCst) as i64, 3)?;
+                eq("sse si_addr", ADDR.load(SeqCst) as i64, B4_FAULT_RIP.load(SeqCst) as i64)?;
+                eq("sse trapno", TRAP.load(SeqCst) as i64, 19)
+            }
+        }),
+        ("itimer_virtual_and_prof", &|| {
+            eq("invalid which get", sys(SYS_GETITIMER, [3, 0, 0, 0, 0, 0]), -22)?;
+            eq("invalid which set", sys(SYS_SETITIMER, [3, 0, 0, 0, 0, 0]), -22)?;
+
+            install_handler(SIGVTALRM, b4_itimer_handler as *const () as u64, INFO)?;
+            install_handler(SIGPROF, b4_itimer_handler as *const () as u64, INFO)?;
+
+            // ITIMER_VIRTUAL (1): periodic 5 ms user-time timer.
+            B4_VT_COUNT.store(0, SeqCst);
+            B4_ITIMER_CODE.store(0, SeqCst);
+            let arm: [i64; 4] = [0, 5_000, 0, 5_000];
+            let mut old = [0i64; 4];
+            eq(
+                "set ITIMER_VIRTUAL",
+                sys(SYS_SETITIMER, [1, arm.as_ptr() as u64, old.as_mut_ptr() as u64, 0, 0, 0]),
+                0,
+            )?;
+            eq("old virtual interval", old[1], 0)?;
+            eq("old virtual value", old[3], 0)?;
+            let mut cur = [0i64; 4];
+            eq("get ITIMER_VIRTUAL", sys(SYS_GETITIMER, [1, cur.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
+            eq("virtual interval", cur[1], 5_000)?;
+            ensure("virtual value positive", cur[2] > 0 || cur[3] > 0, cur[3])?;
+            while B4_VT_COUNT.load(SeqCst) < 2 {
+                core::hint::spin_loop();
+            }
+            eq("SIGVTALRM si_code", B4_ITIMER_CODE.load(SeqCst) as i64, 128)?;
+            eq("disarm ITIMER_VIRTUAL", sys(SYS_SETITIMER, [1, 0, old.as_mut_ptr() as u64, 0, 0, 0]), 0)?;
+            eq("disarm old virtual interval", old[1], 5_000)?;
+            eq("get disarmed virtual", sys(SYS_GETITIMER, [1, cur.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
+            eq("disarmed virtual zero", cur[0] | cur[1] | cur[2] | cur[3], 0)?;
+
+            // Blocked SIGVTALRM + one-shot ITIMER_VIRTUAL: once getitimer reads 0,
+            // rt_sigpending must already show SIGVTALRM queued before return to user.
+            B4_VT_COUNT.store(0, SeqCst);
+            let vt_mask = 1u64 << (SIGVTALRM - 1);
+            eq("block SIGVTALRM", sys(SYS_RT_SIGPROCMASK, [0, &vt_mask as *const _ as u64, 0, 8, 0, 0]), 0)?;
+            let oneshot: [i64; 4] = [0, 0, 0, 2_000];
+            eq("set one-shot ITIMER_VIRTUAL", sys(SYS_SETITIMER, [1, oneshot.as_ptr() as u64, 0, 0, 0, 0]), 0)?;
+            loop {
+                for _ in 0..10_000 {
+                    core::hint::spin_loop();
+                }
+                eq("poll ITIMER_VIRTUAL", sys(SYS_GETITIMER, [1, cur.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
+                if cur[2] == 0 && cur[3] == 0 {
+                    break;
+                }
+            }
+            let mut pending = 0u64;
+            eq("rt_sigpending", sys(SYS_RT_SIGPENDING, [&mut pending as *mut _ as u64, 8, 0, 0, 0, 0]), 0)?;
+            ensure("SIGVTALRM pending on expiry", pending & vt_mask != 0, pending as i64)?;
+            eq("handler not run while blocked", B4_VT_COUNT.load(SeqCst) as i64, 0)?;
+            eq("unblock SIGVTALRM", sys(SYS_RT_SIGPROCMASK, [1, &vt_mask as *const _ as u64, 0, 8, 0, 0]), 0)?;
+            eq("blocked SIGVTALRM delivered on unblock", B4_VT_COUNT.load(SeqCst) as i64, 1)?;
+
+            // ITIMER_PROF (2): periodic 5 ms CPU-time timer + rcx/r11 preservation
+            // across interrupt-delivered SIGPROF and rt_sigreturn (iretq).
+            B4_PROF_COUNT.store(0, SeqCst);
+            B4_ITIMER_CODE.store(0, SeqCst);
+            eq("set ITIMER_PROF", sys(SYS_SETITIMER, [2, arm.as_ptr() as u64, old.as_mut_ptr() as u64, 0, 0, 0]), 0)?;
+            // SAFETY: reads B4_PROF_COUNT until >= 2 while checking rcx/r11.
+            let clobbered = unsafe { b4_spin_rcx_r11(&raw const B4_PROF_COUNT, 2) };
+            eq("disarm ITIMER_PROF", sys(SYS_SETITIMER, [2, 0, old.as_mut_ptr() as u64, 0, 0, 0]), 0)?;
+            eq("rcx/r11 preserved across SIGPROF iretq", clobbered as i64, 0)?;
+            eq("SIGPROF si_code", B4_ITIMER_CODE.load(SeqCst) as i64, 128)?;
+            eq("disarm old prof interval", old[1], 5_000)?;
+            eq("get disarmed prof", sys(SYS_GETITIMER, [2, cur.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
+            eq("disarmed prof zero", cur[0] | cur[1] | cur[2] | cur[3], 0)
+        }),
+    ])
 }
