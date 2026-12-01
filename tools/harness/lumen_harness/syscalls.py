@@ -225,7 +225,8 @@ PRESENCE_LABELS = frozenset({"new_limit"})
 # (#336) added from the census: sysinfo (from M10), the timers, mknod, the
 # fsuid calls, getcpu, the robust lists, the sigqueueinfo calls and
 # restart_syscall. Since B0 (#371) it is exactly the kernel's M8_SYSCALLS
-# (test_m8_table_covers_the_census). M9 and M10: ROADMAP's rows.
+# (test_m8_table_covers_the_census). M9/M10 match their design tables;
+# M10 includes extensions of earlier milestones' syscalls (#595).
 # fmt: off
 PLANNED: dict[str, frozenset[str]] = {
     "M8": frozenset({
@@ -249,24 +250,32 @@ PLANNED: dict[str, frozenset[str]] = {
         "getresgid", "madvise", "capget", "capset",
     }),
     "M10": frozenset({
-        "mremap", "memfd_create", "inotify_init", "inotify_init1", "inotify_add_watch",
-        "inotify_rm_watch", "rseq", "io_uring_setup", "io_uring_enter",
-        "io_uring_register",
+        "mremap", "madvise", "getitimer", "setitimer", "sendfile",
+        "fcntl", "getrlimit", "getgroups", "setgroups", "mlock",
+        "munlock", "mlockall", "munlockall", "setrlimit", "inotify_init",
+        "inotify_add_watch", "inotify_rm_watch", "splice", "tee", "vmsplice",
+        "fallocate", "inotify_init1", "preadv", "pwritev", "prlimit64",
+        "memfd_create", "mlock2", "copy_file_range", "preadv2", "pwritev2",
     }),
 }
 # fmt: on
 
-# The syscalls M8 and M9 leave -ENOSYS, each by a decision ARCHITECTURE section
+# The syscalls M8–M10 leave -ENOSYS, each by a decision ARCHITECTURE section
 # 8 records ("Stays `-ENOSYS` in M8, and why" / "Stays `-ENOSYS` (or refused)
 # in M9, and why"): membarrier (the census calls only register private
 # expedited, which musl ignores), clone3 and execveat, futex_waitv, the
 # scheduler-policy calls (no real-time policies), signalfd and signalfd4 (no
-# census call, not in gVisor's subset), and times.
+# census call, not in gVisor's subset), and times. M10 adds the runtime
+# probes whose fallbacks section 8 documents.
 # fmt: off
 ENOSYS_BY_DECISION: frozenset[str] = frozenset({
     "membarrier", "clone3", "execveat", "futex_waitv", "sched_setparam",
     "sched_getparam", "sched_setscheduler", "sched_getscheduler", "sched_get_priority_max",
     "sched_get_priority_min", "sched_rr_get_interval", "signalfd", "signalfd4", "times",
+    # M10 (#595): runtime fallbacks documented in ARCHITECTURE section 8.
+    "io_uring_setup", "io_uring_enter", "io_uring_register",
+    "pidfd_open", "pidfd_send_signal", "pidfd_getfd", "rseq", "userfaultfd",
+    "pkey_mprotect", "pkey_alloc", "pkey_free",
 })
 # fmt: on
 
@@ -734,9 +743,43 @@ M9_ARGS: dict[str, int] = {
 }
 # fmt: on
 
+# Linux x86-64 signatures; vectored offsets use pos_l and pos_h even on x86-64.
+M10_ARGS: dict[str, int] = {
+    "mremap": 5,
+    "getrlimit": 2,
+    "getgroups": 2,
+    "setgroups": 2,
+    "mlock": 2,
+    "munlock": 2,
+    "mlockall": 1,
+    "munlockall": 0,
+    "setrlimit": 2,
+    "inotify_init": 0,
+    "inotify_add_watch": 3,
+    "inotify_rm_watch": 2,
+    "splice": 6,
+    "tee": 4,
+    "vmsplice": 4,
+    "fallocate": 4,
+    "inotify_init1": 1,
+    "preadv": 5,
+    "pwritev": 5,
+    "memfd_create": 2,
+    "mlock2": 3,
+    "preadv2": 6,
+    "pwritev2": 6,
+    "madvise": 3,
+    "fcntl": 3,
+    "prlimit64": 4,
+    "getitimer": 2,
+    "setitimer": 3,
+    "sendfile": 4,
+    "copy_file_range": 6,
+}
+
 # Expected argument counts for every syscall whose arm is checked for exact
 # register count and exclusivity.
-EXPECTED_ARGS: dict[str, int] = {**M8_ARGS, **M9_ARGS}
+EXPECTED_ARGS: dict[str, int] = {**M8_ARGS, **M9_ARGS, **M10_ARGS}
 
 # The arms written inline in `dispatch`, calling no handler (M6's), by their
 # first syscall.
@@ -783,7 +826,7 @@ def arm_problems(arms: Iterable[Arm]) -> list[str]:
     - one calling a handler not named after the first syscall of its pattern
       (`sys_<name>`), or more than one, or none (but `INLINE_ARMS`);
     - one reading argument registers other than the first few in order;
-    - an M8 or M9 syscall's (`EXPECTED_ARGS`) reading other than its
+    - an M8, M9 or M10 syscall's (`EXPECTED_ARGS`) reading other than its
       argument count, or sharing its arm."""
     problems = []
     for arm in arms:

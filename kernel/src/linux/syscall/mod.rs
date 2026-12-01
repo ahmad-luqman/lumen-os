@@ -210,7 +210,11 @@ fn first_report(nr: u64) -> bool {
 /// with its name when one of the kernel's tables has it.
 fn log_unknown_once(nr: u64) {
     if first_report(nr) {
-        match u32::try_from(nr).ok().and_then(crate::linux::syscall_name) {
+        match u32::try_from(nr).ok().and_then(|nr| {
+            crate::linux::syscall_name(nr).or_else(|| {
+                crate::linux::M10_SYSCALLS.iter().find_map(|&(number, name)| (number == nr).then_some(name))
+            })
+        }) {
             Some(name) => log::debug!(target: "linux", "unimplemented syscall #{nr} ({name})"),
             None => log::debug!(target: "linux", "unimplemented syscall #{nr}"),
         }
@@ -945,6 +949,100 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
             SyscallReturn::Sysret
         }
 
+        // M10 B0 (#595): existing numbers keep their handlers above.
+        Ok(general::__NR_mremap) => {
+            frame.rax = sys_mremap(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_getrlimit) => {
+            frame.rax = sys_getrlimit(frame.rdi, frame.rsi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_getgroups) => {
+            frame.rax = sys_getgroups(frame.rdi, frame.rsi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setgroups) => {
+            frame.rax = sys_setgroups(frame.rdi, frame.rsi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_mlock) => {
+            frame.rax = sys_mlock(frame.rdi, frame.rsi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_munlock) => {
+            frame.rax = sys_munlock(frame.rdi, frame.rsi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_mlockall) => {
+            frame.rax = sys_mlockall(frame.rdi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_munlockall) => {
+            frame.rax = sys_munlockall();
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setrlimit) => {
+            frame.rax = sys_setrlimit(frame.rdi, frame.rsi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_inotify_init) => {
+            frame.rax = sys_inotify_init();
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_inotify_add_watch) => {
+            frame.rax = sys_inotify_add_watch(frame.rdi, frame.rsi, frame.rdx);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_inotify_rm_watch) => {
+            frame.rax = sys_inotify_rm_watch(frame.rdi, frame.rsi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_splice) => {
+            frame.rax = sys_splice(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_tee) => {
+            frame.rax = sys_tee(frame.rdi, frame.rsi, frame.rdx, frame.r10);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_vmsplice) => {
+            frame.rax = sys_vmsplice(frame.rdi, frame.rsi, frame.rdx, frame.r10);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_fallocate) => {
+            frame.rax = sys_fallocate(frame.rdi, frame.rsi, frame.rdx, frame.r10);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_inotify_init1) => {
+            frame.rax = sys_inotify_init1(frame.rdi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_preadv) => {
+            frame.rax = sys_preadv(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_pwritev) => {
+            frame.rax = sys_pwritev(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_memfd_create) => {
+            frame.rax = sys_memfd_create(frame.rdi, frame.rsi);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_mlock2) => {
+            frame.rax = sys_mlock2(frame.rdi, frame.rsi, frame.rdx);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_preadv2) => {
+            frame.rax = sys_preadv2(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_pwritev2) => {
+            frame.rax = sys_pwritev2(frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9);
+            SyscallReturn::Sysret
+        }
+
         _ => {
             if current_process().allow_test_syscalls()
                 && let Some(ret) = crate::user::dispatch_test_syscall(frame)
@@ -1130,6 +1228,180 @@ crate::ktest!(
             exit_to_user(&mut frame, None);
             kassert_eq!((frame.rax, frame.rip), (restart_result(RestartCode::Sys), RIP));
             kassert!(!me.sigpending());
+            Ok(())
+        })?
+    }
+);
+
+/// `mremap(old_address, old_size, new_size, flags, new_address)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_mremap(_old_address: u64, _old_size: u64, _new_size: u64, _flags: u64, _new_address: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `getrlimit(resource, rlim)`: M10 stub, replaced by B3 (#598).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_getrlimit(_resource: u64, _rlim: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `getgroups(size, list)`: M10 stub, replaced by B3 (#598).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_getgroups(_size: u64, _list: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `setgroups(size, list)`: M10 stub, replaced by B3 (#598).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_setgroups(_size: u64, _list: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `mlock(start, len)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_mlock(_start: u64, _len: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `munlock(start, len)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_munlock(_start: u64, _len: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `mlockall(flags)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_mlockall(_flags: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `munlockall()`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_munlockall() -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `setrlimit(resource, rlim)`: M10 stub, replaced by B3 (#598).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_setrlimit(_resource: u64, _rlim: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `inotify_init()`: M10 stub, replaced by C1 (#601).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_inotify_init() -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `inotify_add_watch(fd, pathname, mask)`: M10 stub, replaced by C1 (#601).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_inotify_add_watch(_fd: u64, _pathname: u64, _mask: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `inotify_rm_watch(fd, wd)`: M10 stub, replaced by C1 (#601).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_inotify_rm_watch(_fd: u64, _wd: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `splice(fd_in, off_in, fd_out, off_out, len, flags)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_splice(_fd_in: u64, _off_in: u64, _fd_out: u64, _off_out: u64, _len: u64, _flags: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `tee(fd_in, fd_out, len, flags)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_tee(_fd_in: u64, _fd_out: u64, _len: u64, _flags: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `vmsplice(fd, iov, nr_segs, flags)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_vmsplice(_fd: u64, _iov: u64, _nr_segs: u64, _flags: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `fallocate(fd, mode, offset, len)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_fallocate(_fd: u64, _mode: u64, _offset: u64, _len: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `inotify_init1(flags)`: M10 stub, replaced by C1 (#601).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_inotify_init1(_flags: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `preadv(fd, iov, iovcnt, pos_l, pos_h)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_preadv(_fd: u64, _iov: u64, _iovcnt: u64, _pos_l: u64, _pos_h: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `pwritev(fd, iov, iovcnt, pos_l, pos_h)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_pwritev(_fd: u64, _iov: u64, _iovcnt: u64, _pos_l: u64, _pos_h: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `memfd_create(name, flags)`: M10 stub, replaced by B2 (#597).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_memfd_create(_name: u64, _flags: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `mlock2(start, len, flags)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_mlock2(_start: u64, _len: u64, _flags: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `preadv2(fd, iov, iovcnt, pos_l, pos_h, flags)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_preadv2(_fd: u64, _iov: u64, _iovcnt: u64, _pos_l: u64, _pos_h: u64, _flags: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+/// `pwritev2(fd, iov, iovcnt, pos_l, pos_h, flags)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+fn sys_pwritev2(_fd: u64, _iov: u64, _iovcnt: u64, _pos_l: u64, _pos_h: u64, _flags: u64) -> u64 {
+    neg_errno(errno::ENOSYS)
+}
+
+crate::ktest!(
+    fn m10_stubs_return_enosys() {
+        use crate::linux::{M6_SYSCALLS, M7_SYSCALLS, M8_SYSCALLS, M9_SYSCALLS, M10_SYSCALLS};
+        // Numeric Linux x86-64 ABI values also pin the table's linked constants.
+        let new_numbers = [
+            25, 97, 115, 116, 149, 150, 151, 152, 160, 253, 254, 255, 275, 276, 278, 285, 294, 295, 296, 319, 325, 327,
+            328,
+        ];
+        let old =
+            |nr| M6_SYSCALLS.iter().chain(M7_SYSCALLS).chain(M8_SYSCALLS).chain(M9_SYSCALLS).any(|&(n, _)| nr == n);
+        let actual: alloc::vec::Vec<_> = M10_SYSCALLS.iter().filter_map(|&(nr, _)| (!old(nr)).then_some(nr)).collect();
+        crate::kassert_eq!(actual.as_slice(), new_numbers.as_slice());
+        crate::linux::process::in_test_process(move |_| -> crate::ktest::TestResult {
+            // Include every newly decided ENOSYS family member (no explicit arm).
+            for nr in new_numbers.into_iter().chain([323, 329, 330, 331, 334, 424, 425, 426, 427, 434, 438]) {
+                for arg in [0, u64::MAX] {
+                    let mut frame = SyscallFrame {
+                        rax: nr as u64,
+                        rdi: arg,
+                        rsi: arg,
+                        rdx: arg,
+                        r10: arg,
+                        r8: arg,
+                        r9: arg,
+                        ..SyscallFrame::default()
+                    };
+                    crate::kassert!(matches!(dispatch(&mut frame), SyscallReturn::Sysret));
+                    crate::kassert_eq!(frame.rax as i64, -38);
+                    crate::kassert_eq!([frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9], [arg; 6]);
+                }
+            }
             Ok(())
         })?
     }

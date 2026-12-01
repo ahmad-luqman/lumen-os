@@ -1797,3 +1797,38 @@ crate::ktest!(
         Ok(())
     }
 );
+
+/// Every syscall in the M10 design table, including extensions of existing calls.
+/// Each row names its implementing issue; new numbers start as ENOSYS stubs (#595).
+pub const M10_SYSCALLS: &[(u32, &str)] = &[
+    (general::__NR_mremap, "mremap"),                       // B1 (#596)
+    (general::__NR_madvise, "madvise"),                     // B1 (#596)
+    (general::__NR_getitimer, "getitimer"),                 // B4 (#599)
+    (general::__NR_setitimer, "setitimer"),                 // B4 (#599)
+    (general::__NR_sendfile, "sendfile"),                   // C2 (#602)
+    (general::__NR_fcntl, "fcntl"),                         // B2 (#597)
+    (general::__NR_getrlimit, "getrlimit"),                 // B3 (#598)
+    (general::__NR_getgroups, "getgroups"),                 // B3 (#598)
+    (general::__NR_setgroups, "setgroups"),                 // B3 (#598)
+    (general::__NR_mlock, "mlock"),                         // B1 (#596)
+    (general::__NR_munlock, "munlock"),                     // B1 (#596)
+    (general::__NR_mlockall, "mlockall"),                   // B1 (#596)
+    (general::__NR_munlockall, "munlockall"),               // B1 (#596)
+    (general::__NR_setrlimit, "setrlimit"),                 // B3 (#598)
+    (general::__NR_inotify_init, "inotify_init"),           // C1 (#601)
+    (general::__NR_inotify_add_watch, "inotify_add_watch"), // C1 (#601)
+    (general::__NR_inotify_rm_watch, "inotify_rm_watch"),   // C1 (#601)
+    (general::__NR_splice, "splice"),                       // C2 (#602)
+    (general::__NR_tee, "tee"),                             // C2 (#602)
+    (general::__NR_vmsplice, "vmsplice"),                   // C2 (#602)
+    (general::__NR_fallocate, "fallocate"),                 // C2 (#602)
+    (general::__NR_inotify_init1, "inotify_init1"),         // C1 (#601)
+    (general::__NR_preadv, "preadv"),                       // C2 (#602)
+    (general::__NR_pwritev, "pwritev"),                     // C2 (#602)
+    (general::__NR_prlimit64, "prlimit64"),                 // B3 (#598)
+    (general::__NR_memfd_create, "memfd_create"),           // B2 (#597)
+    (general::__NR_mlock2, "mlock2"),                       // B1 (#596)
+    (general::__NR_copy_file_range, "copy_file_range"),     // C2 (#602)
+    (general::__NR_preadv2, "preadv2"),                     // C2 (#602)
+    (general::__NR_pwritev2, "pwritev2"),                   // C2 (#602)
+];

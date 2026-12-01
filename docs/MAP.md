@@ -510,7 +510,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   updated on `execve`, #381; the node
   kinds, inode numbers, liveness predicates, fds and numeric names
   `lumen_vfs::procfs`'s).
-  `linux/` (M6–M9; ARCHITECTURE section 8): `linux/mod.rs` the
+  `linux/` (M6–M10; ARCHITECTURE section 8): `linux/mod.rs` the
   `linux-raw-sys` re-exports (incl. `net` declared in `kernel/Cargo.toml`, #471),
   `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (36 new M9
   numbers, #471, #537, #539) (the numbers, `syscall_name`; pinned by the
@@ -522,6 +522,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   from the VFS, `run_exec`: load, run, count frames after `join_exits`,
   log a nonzero leak with the live kernel-stack and heap page-table frame counts
   (`mm::stack::live_frames`, `paging::heap_pt_frames`) under `linux::frames`, rate-limited (#557), the path as `exe`, the thread named after the path's last component, #276);
+  `M10_SYSCALLS` (#595) lists all 30 M10 design numbers, including seven
+  existing calls, with B1–B4/C1–C2 owner labels and issue numbers. The 23
+  new `sys_*` stubs live in `linux/syscall/mod.rs`, pass Linux's argument
+  registers and return `-ENOSYS`; `m10_stubs_return_enosys` checks their
+  dispatch and the eleven new by-decision probes. Existing handlers stay wired.
   `linux/init.rs` `linux::init`, called at boot after the VFS to start pid 1
   (`process::start_init`: a kernel-owned process with no threads, every
   exit's reaper, #372), the console ttys (`tty::init`, #389), and the timer
@@ -1674,7 +1679,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   /bin/busybox` run's output, exit code and leaked frames (`BusyboxRun`,
   `BUSYBOX_EXIT`), #324, and `warm_up`: one uncounted
   `linux /bin/busybox true`, leaking 0 frames or 1, before exact counts),
-  `syscalls.py` (#337, #451, #471, #580: M8–M10 syscall censuses — stdlib-only
+  `syscalls.py` (#337, #451, #471, #580, #595: M8–M10 syscall censuses — stdlib-only
   `build` turning `strace -f -X raw` traces into deterministic
   `tests/linux/m<8|9|10>-census.toml` with socket families/types/protocols,
   sockopt `<level>:<optname>` pairs, epoll/message/timerfd/eventfd flags and
@@ -1684,8 +1689,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `report_m10` compares M6–M9 tables with runtime arguments (reservation
   lengths, protections, advice, signal/altstack flags, probes and limits),
   without treating table membership as semantic coverage; fixture tests in
-  `test_syscalls.py` cover M10 parsing and validate the recorded workflow census; and
-  dispatch/stub validators `M8_ARGS`/`M9_ARGS`/`EXPECTED_ARGS`, `arm_problems`,
+  `test_syscalls.py` cover M10 parsing and validate the recorded workflow census;
+  #595's `test_m10_table_covers_the_census` pins all design rows, owner tags,
+  dispatch/stubs, `PLANNED["M10"]`, and the `ENOSYS_BY_DECISION` additions
+  (`io_uring_*`, `pidfd_*`, `rseq`, `userfaultfd`, `pkey_*`); and
+  dispatch/stub validators `M8_ARGS`/`M9_ARGS`/`M10_ARGS`/`EXPECTED_ARGS`, `arm_problems`,
   `STUB_MARK`/`stubs`/`stub_problems`, and `design_issues` for M8 and M9),
   `libctest.py` (#345, #396, #519, #527, #554: musl libc-test transcripts, one
   `EXIT <path> <code>` line per test, read as `Outcome` (`PASS`, `FAIL`,

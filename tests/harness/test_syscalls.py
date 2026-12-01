@@ -493,7 +493,15 @@ def test_dispatched_reads_the_arms_only():
 
 
 def test_the_planned_milestones_are_disjoint():
-    milestones = [*syscalls.PLANNED.values(), syscalls.ENOSYS_BY_DECISION]
+    # M10 deliberately revisits seven existing numbers; only its new numbers
+    # are disjoint. test_m10_table_covers_the_census pins the overlap.
+    earlier = syscalls.PLANNED["M8"] | syscalls.PLANNED["M9"]
+    milestones = [
+        *[v for k, v in syscalls.PLANNED.items() if k != "M10"],
+        syscalls.PLANNED["M10"] - earlier,
+        syscalls.ENOSYS_BY_DECISION,
+    ]
+    assert not syscalls.PLANNED["M10"] & syscalls.ENOSYS_BY_DECISION
     for i, a in enumerate(milestones):
         for b in milestones[i + 1 :]:
             assert not a & b, a & b
@@ -649,7 +657,8 @@ def test_m8_table_covers_the_census():
     each of its numbers dispatched, and no decided -ENOSYS one dispatched or
     in a table."""
     tables = syscalls.kernel_tables(LINUX_MOD_RS.read_text())
-    assert set(tables) == {"M6", "M7", "M8", "M9"}
+    assert set(tables) == {"M6", "M7", "M8", "M9", "M10"}
+    tables = {m: rows for m, rows in tables.items() if m != "M10"}
     rows = [name for names in tables.values() for name in names]
     assert len(rows) == len(set(rows)), "a syscall in two tables, or twice in one"
     assert (len(tables["M6"]), len(tables["M7"]), len(tables["M8"])) == (30, 47, 60)
@@ -671,7 +680,7 @@ def test_m8_table_covers_the_census():
     # to M9_SYSCALLS.
     assert "membarrier" in census_names & syscalls.ENOSYS_BY_DECISION
     assert {"sendfile", "recvmmsg", "sendmmsg"} <= set(tables["M9"])
-    assert syscalls.ENOSYS_BY_DECISION == {
+    assert syscalls.ENOSYS_BY_DECISION == M10_ENOSYS | {
         "membarrier", "clone3", "execveat", "futex_waitv",
         "sched_setparam", "sched_getparam", "sched_setscheduler", "sched_getscheduler",
         "sched_get_priority_max", "sched_get_priority_min", "sched_rr_get_interval",
@@ -1246,7 +1255,8 @@ def test_m9_table_covers_the_census():
     each of its numbers is dispatched, and no decided -ENOSYS syscall is
     dispatched or in a table."""
     tables = syscalls.kernel_tables(LINUX_MOD_RS.read_text())
-    assert set(tables) == {"M6", "M7", "M8", "M9"}
+    assert set(tables) == {"M6", "M7", "M8", "M9", "M10"}
+    tables = {m: rows for m, rows in tables.items() if m != "M10"}
     rows = [name for names in tables.values() for name in names]
     assert len(rows) == len(set(rows)), "a syscall in two tables, or twice in one"
     assert (len(tables["M6"]), len(tables["M7"]), len(tables["M8"]), len(tables["M9"])) == (
@@ -1417,16 +1427,18 @@ def test_m10_report_lists_runtime_arguments_and_gaps(tmp_path, capsys):
     sections = {s.splitlines()[0]: s for s in out.split("\n\n")}
     headers = [
         "unplanned (1):",
-        "M10 (9):",
-        "ENOSYS_BY_DECISION (1):",
+        "M10 (5):",
+        "ENOSYS_BY_DECISION (5):",
         "M6-M9 tables (8):",
         "M10 runtime arguments (#580):",
     ]
     assert [out.index(h) for h in headers] == sorted(out.index(h) for h in headers)
     assert "ptrace" in sections[headers[0]]
     assert "clone3" in sections[headers[2]]
-    for name in ("rseq", "io_uring_setup", "inotify_add_watch", "mremap"):
+    for name in ("inotify_add_watch", "mremap"):
         assert name in sections[headers[1]]
+    for name in ("rseq", "io_uring_setup", "io_uring_enter", "io_uring_register"):
+        assert name in sections[headers[2]]
     for name in ("mmap", "mprotect", "madvise", "prlimit64", "sigaltstack"):
         assert name in sections[headers[3]]
     probes = sections[headers[4]]
@@ -1700,3 +1712,96 @@ def test_measured_m10_census_has_all_workloads():
     script = (ROOT / "tools/census/m10-workloads.sh").read_text()
     assert set(meta["workloads"]) == set(re.findall(r"^trace (\S+)", script, re.MULTILINE))
     assert syscalls.main(["report", "--milestone", "M10"]) == 0
+
+
+# ARCHITECTURE section 8, "Stays -ENOSYS in M10"; includes unseen family members.
+M10_ENOSYS = {
+    "io_uring_setup", "io_uring_enter", "io_uring_register", "pidfd_open",
+    "pidfd_send_signal", "pidfd_getfd", "rseq", "userfaultfd",
+    "pkey_mprotect", "pkey_alloc", "pkey_free",
+}  # fmt: skip
+M10_ISSUES = {"B1": 596, "B2": 597, "B3": 598, "B4": 599, "C1": 601, "C2": 602}
+
+
+def test_m10_table_covers_the_census():
+    """Every design row has an owner and dispatch arm; every census number
+    is built, planned for M10, or deliberately ENOSYS. New stubs cannot
+    replace existing implementations or silently count as built coverage.
+    """
+    architecture = ARCHITECTURE_MD.read_text()
+    section = architecture.split("**The M10 syscall table", 1)[1].split("**Structures", 1)[0]
+    design = {}
+    for line in section.splitlines():
+        if not line.startswith("| `"):
+            continue
+        cells = re.split(r"(?<!\\)\|", line)[1:-1]
+        label = cells[-1].strip()
+        assert label in M10_ISSUES
+        # The fcntl row names commands instead of repeating its syscall number.
+        if cells[0].strip().startswith("`fcntl`"):
+            entries = [("fcntl", "72")]
+        else:
+            entries = re.findall(r"`(\w+)` \((\d+)\)", cells[0])
+        assert entries, line
+        for name, nr in entries:
+            assert X86_64[name] == int(nr), line
+            assert name not in design
+            design[name] = label
+    assert len(design) == 30
+
+    source = LINUX_MOD_RS.read_text()
+    tables = syscalls.kernel_tables(source)
+    m10 = tables["M10"]
+    assert len(m10) == len(set(m10))
+    assert m10 == sorted(design, key=X86_64.__getitem__)
+    assert set(m10) == syscalls.PLANNED["M10"] == syscalls.M10_ARGS.keys()
+    body = source.split("pub const M10_SYSCALLS:", 1)[1].split("];", 1)[0]
+    tags = re.findall(r'"(\w+)"\), +// ([BC]\d+) \(#(\d+)\)', body)
+    assert tags == [(n, design[n], str(M10_ISSUES[design[n]])) for n in m10]
+
+    baseline = set().union(*(tables[m] for m in ("M6", "M7", "M8", "M9")))
+    existing = {
+        "madvise",
+        "fcntl",
+        "prlimit64",
+        "getitimer",
+        "setitimer",
+        "sendfile",
+        "copy_file_range",
+    }
+    assert set(m10) & baseline == existing
+    assert M10_ENOSYS <= syscalls.ENOSYS_BY_DECISION
+    assert not syscalls.ENOSYS_BY_DECISION & (baseline | set(m10))
+
+    dispatch = DISPATCH_FILE.read_text()
+    dispatched = syscalls.dispatched(dispatch)
+    assert set(m10) <= dispatched
+    assert not syscalls.ENOSYS_BY_DECISION & dispatched
+    assert syscalls.arm_problems(syscalls.dispatch_arms(dispatch)) == []
+    # Existing calls still route to their original modules, with no new stub.
+    for name, module in {
+        "madvise": "mem",
+        "fcntl": "lock",
+        "prlimit64": "proc",
+        "getitimer": "timer",
+        "setitimer": "timer",
+        "sendfile": "io",
+        "copy_file_range": "io",
+    }.items():
+        assert f"frame.rax = {module}::sys_{name}(" in dispatch
+    found = syscalls.stubs(syscalls.cluster_sources(DISPATCH_FILE.parent), milestone="M10")
+    assert set(found) == set(m10) - existing
+    for name, stub in found.items():
+        assert stub.body == "neg_errno(errno::ENOSYS)", name
+        label = design[name]
+        assert f"replaced by {label} (#{M10_ISSUES[label]})." in stub.doc, name
+
+    census_names = tomllib.loads((ROOT / "tests/linux/m10-census.toml").read_text())["syscalls"]
+    built = baseline & (dispatched - found.keys())
+    assert not census_names.keys() - built - syscalls.PLANNED["M10"] - syscalls.ENOSYS_BY_DECISION
+    assert syscalls.uncovered(census_names, tables) == []
+    # Negative coverage checks: neither an unknown call nor a lost planned
+    # number may be hidden by the baseline or the decision set.
+    assert syscalls.uncovered([*census_names, "ptrace"], tables) == ["ptrace"]
+    without_mremap = {**tables, "M10": [n for n in m10 if n != "mremap"]}
+    assert syscalls.uncovered(census_names, without_mremap) == ["mremap"]
