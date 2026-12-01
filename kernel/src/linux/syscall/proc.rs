@@ -2,6 +2,8 @@
 //! `prlimit64`, `getrandom` (M6). M6's `rt_sigaction` and `rt_sigprocmask`
 //! are in `signal` since #371.
 
+use super::at::UserPtr;
+use super::not_implemented;
 use super::{IO_CHUNK, copy_pod_from_user, copy_pod_to_user, neg_errno};
 use crate::arch;
 use crate::linux::process::{Rlimit, RlimitKind, current_process};
@@ -168,4 +170,24 @@ pub(super) fn sys_getrandom(buf: u64, buflen: u64, flags: u64) -> u64 {
     };
     lumen_rand::clear(&mut kbuf);
     res
+}
+
+/// `getrlimit(resource, rlim)` (97): M10 stub, replaced by B3 (#598).
+pub(super) fn sys_getrlimit(_resource: u32, _rlim: UserPtr) -> u64 {
+    not_implemented(general::__NR_getrlimit)
+}
+
+/// `setrlimit(resource, rlim)` (160): M10 stub, replaced by B3 (#598).
+pub(super) fn sys_setrlimit(_resource: u32, _rlim: UserPtr) -> u64 {
+    not_implemented(general::__NR_setrlimit)
+}
+
+/// `getgroups(size, list)` (115): M10 stub, replaced by B3 (#598).
+pub(super) fn sys_getgroups(_size: i32, _list: UserPtr) -> u64 {
+    not_implemented(general::__NR_getgroups)
+}
+
+/// `setgroups(size, list)` (116): M10 stub, replaced by B3 (#598).
+pub(super) fn sys_setgroups(_size: i32, _list: UserPtr) -> u64 {
+    not_implemented(general::__NR_setgroups)
 }

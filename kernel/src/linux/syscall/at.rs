@@ -8,8 +8,9 @@
 //! `dispatch` decodes each register into the handler's parameter type with
 //! [`reg`], as Linux reads it: an `int`, `mode_t` or `unsigned int` is the
 //! register's low 32 bits, since callers may leave anything in the upper
-//! half (`musl` sign-extends an `int`; a raw `syscall` may not). A sizes or
-//! offset argument stays a whole `u64`.
+//! half (`musl` sign-extends an `int`; a raw `syscall` may not). Sizes, counts,
+//! memory-call addresses and unsigned offsets stay a whole `u64`; a signed `loff_t` offset or
+//! length is an `i64`.
 //!
 //! **Turning a [`Dirfd`] into the directory a path starts from** is
 //! [`start_dir`], the one place it happens, and its [`Start`] is the only
@@ -57,6 +58,13 @@ pub(super) fn reg<T: FromReg>(r: u64) -> T {
 impl FromReg for u64 {
     fn from_reg(reg: u64) -> Self {
         reg
+    }
+}
+
+/// A signed 64-bit `loff_t` (an offset or a length).
+impl FromReg for i64 {
+    fn from_reg(reg: u64) -> Self {
+        reg as i64
     }
 }
 
@@ -576,6 +584,8 @@ const _: () = {
 
 crate::ktest!(
     fn at_decoders_read_the_low_32_bits() {
+        crate::kassert_eq!(reg::<i64>(u64::MAX), -1);
+        crate::kassert_eq!(reg::<i64>(0x8000_0000), 0x8000_0000);
         // `AT_FDCWD` as musl passes it (sign-extended), zero-extended, and
         // with anything above it: all the working directory.
         for r in [0xffff_ffff_ffff_ff9c, 0x0000_0000_ffff_ff9c, 0x1234_5678_ffff_ff9c] {

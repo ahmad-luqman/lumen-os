@@ -7,7 +7,9 @@ this module uses the standard library only (no uv, no harness dependencies,
 Python 3.12) and imports nothing else from `lumen_harness`. The results,
 `tests/linux/m<8|9|10>-census.toml`, are checked in after a successful Linux run.
 `report` compares a census with the syscalls the kernel dispatches (M8) or the
-M6–M8 (M9) or M6–M9 (M10) kernel tables and the milestones the roadmap plans them for.
+M6–M8 (M9) or M6–M9 (M10) kernel tables and the planned milestones.
+PLANNED["M10"] matches ARCHITECTURE section 8's design table
+(checked by test_m10_table_covers_the_census).
 
     python3 syscalls.py build --traces DIR --meta DIR -o m8-census.toml
     python3 syscalls.py build --milestone M9 --traces DIR --meta DIR -o m9-census.toml
@@ -225,7 +227,8 @@ PRESENCE_LABELS = frozenset({"new_limit"})
 # (#336) added from the census: sysinfo (from M10), the timers, mknod, the
 # fsuid calls, getcpu, the robust lists, the sigqueueinfo calls and
 # restart_syscall. Since B0 (#371) it is exactly the kernel's M8_SYSCALLS
-# (test_m8_table_covers_the_census). M9 and M10: ROADMAP's rows.
+# (test_m8_table_covers_the_census). M9/M10 match their design tables;
+# M10 lists only its 23 new numbers (#595).
 # fmt: off
 PLANNED: dict[str, frozenset[str]] = {
     "M8": frozenset({
@@ -249,24 +252,27 @@ PLANNED: dict[str, frozenset[str]] = {
         "getresgid", "madvise", "capget", "capset",
     }),
     "M10": frozenset({
-        "mremap", "memfd_create", "inotify_init", "inotify_init1", "inotify_add_watch",
-        "inotify_rm_watch", "rseq", "io_uring_setup", "io_uring_enter",
-        "io_uring_register",
+        "mremap", "getrlimit", "getgroups", "setgroups", "mlock",
+        "munlock", "mlockall", "munlockall", "setrlimit", "inotify_init",
+        "inotify_add_watch", "inotify_rm_watch", "splice", "tee", "vmsplice",
+        "fallocate", "inotify_init1", "preadv", "pwritev", "memfd_create",
+        "mlock2", "preadv2", "pwritev2",
     }),
 }
 # fmt: on
 
-# The syscalls M8 and M9 leave -ENOSYS, each by a decision ARCHITECTURE section
-# 8 records ("Stays `-ENOSYS` in M8, and why" / "Stays `-ENOSYS` (or refused)
-# in M9, and why"): membarrier (the census calls only register private
-# expedited, which musl ignores), clone3 and execveat, futex_waitv, the
-# scheduler-policy calls (no real-time policies), signalfd and signalfd4 (no
-# census call, not in gVisor's subset), and times.
+# The syscalls M8–M10 leave -ENOSYS by decisions in ARCHITECTURE section 8:
+# M8/M9's membarrier, clone3, execveat, futex_waitv, scheduler-policy calls,
+# signalfd, signalfd4 and times; `Stays -ENOSYS in M10, and why` adds runtime
+# probes with fallbacks and unseen family members.
 # fmt: off
 ENOSYS_BY_DECISION: frozenset[str] = frozenset({
     "membarrier", "clone3", "execveat", "futex_waitv", "sched_setparam",
     "sched_getparam", "sched_setscheduler", "sched_getscheduler", "sched_get_priority_max",
     "sched_get_priority_min", "sched_rr_get_interval", "signalfd", "signalfd4", "times",
+    "io_uring_setup", "io_uring_enter", "io_uring_register",
+    "pidfd_open", "pidfd_send_signal", "pidfd_getfd", "rseq", "userfaultfd",
+    "pkey_mprotect", "pkey_alloc", "pkey_free",
 })
 # fmt: on
 
@@ -734,9 +740,30 @@ M9_ARGS: dict[str, int] = {
 }
 # fmt: on
 
+# Linux x86-64 signatures; vectored offsets use pos_l and pos_h even on x86-64.
+# Keys equal the design's 30 rows and agree with M8/M9 counts (asserted).
+# fmt: off
+M10_ARGS: dict[str, int] = {
+    # B1 (#596)
+    "mremap": 5, "madvise": 3, "mlock": 2, "munlock": 2,
+    "mlockall": 1, "munlockall": 0, "mlock2": 3,
+    # B2 (#597)
+    "memfd_create": 2, "fcntl": 3,
+    # B3 (#598)
+    "getrlimit": 2, "setrlimit": 2, "prlimit64": 4, "getgroups": 2, "setgroups": 2,
+    # B4 (#599)
+    "getitimer": 2, "setitimer": 3,
+    # C1 (#601)
+    "inotify_init": 0, "inotify_init1": 1, "inotify_add_watch": 3, "inotify_rm_watch": 2,
+    # C2 (#602)
+    "preadv": 5, "pwritev": 5, "preadv2": 6, "pwritev2": 6, "fallocate": 4,
+    "splice": 6, "tee": 4, "vmsplice": 4, "sendfile": 4, "copy_file_range": 6,
+}
+# fmt: on
+
 # Expected argument counts for every syscall whose arm is checked for exact
 # register count and exclusivity.
-EXPECTED_ARGS: dict[str, int] = {**M8_ARGS, **M9_ARGS}
+EXPECTED_ARGS: dict[str, int] = {**M8_ARGS, **M9_ARGS, **M10_ARGS}
 
 # The arms written inline in `dispatch`, calling no handler (M6's), by their
 # first syscall.
@@ -783,7 +810,7 @@ def arm_problems(arms: Iterable[Arm]) -> list[str]:
     - one calling a handler not named after the first syscall of its pattern
       (`sys_<name>`), or more than one, or none (but `INLINE_ARMS`);
     - one reading argument registers other than the first few in order;
-    - an M8 or M9 syscall's (`EXPECTED_ARGS`) reading other than its
+    - an M8, M9 or M10 syscall's (`EXPECTED_ARGS`) reading other than its
       argument count, or sharing its arm."""
     problems = []
     for arm in arms:
@@ -876,15 +903,34 @@ _DESIGN_ROW = re.compile(r"^\| *\d+(?:, *\d+)* *\|.*\| *$", re.MULTILINE)
 _DESIGN_HEADING: dict[Milestone, tuple[str, str]] = {
     "M8": ("#### M8 processes", "\n#### "),
     "M9": ("#### M9 sockets", "\n### "),
+    "M10": ("**The M10 syscall table", "**Structures"),
 }
+
+
+def _m10_row(cell: str) -> tuple[list[str], list[int]]:
+    entries = re.findall(r"`(\w+)` \((\d+)\)", cell)
+    # fcntl's row describes new commands on its existing number.
+    if cell.startswith("`fcntl`"):
+        entries = [("fcntl", str(X86_64["fcntl"]))]
+    if not entries:
+        raise CensusError(f"M10 table: no syscall numbers in {cell}")
+    names = [name for name, _ in entries]
+    missing = (set(re.findall(r"`(\w+)`", cell)) & X86_64.keys()) - set(names)
+    if missing:
+        raise CensusError(
+            f"M10 table: no syscall numbers for {', '.join(sorted(missing))} in {cell}"
+        )
+    return names, [int(nr) for _, nr in entries]
 
 
 def design_issues(architecture_md: str, milestone: Milestone = "M8") -> dict[str, tuple[str, ...]]:
     """The issues ARCHITECTURE section 8's syscall table for `milestone`
     names for each of its syscalls (its last column; `—` none), by syscall.
-    A row whose numbers and names disagree is a `CensusError`."""
+    M10 uses `name` (nr) cells, except fcntl's commands imply number 72.
+    A row whose numbers and names disagree, or an M10 name with no syscall
+    numbers, raises `CensusError`."""
     if milestone not in _DESIGN_HEADING:
-        raise CensusError(f"unknown milestone {milestone!r} (expected 'M8' or 'M9')")
+        raise CensusError(f"unknown milestone {milestone!r} (expected 'M8', 'M9' or 'M10')")
     heading, stop = _DESIGN_HEADING[milestone]
     start = architecture_md.find(heading)
     if start < 0:
@@ -892,11 +938,25 @@ def design_issues(architecture_md: str, milestone: Milestone = "M8") -> dict[str
     end = architecture_md.find(stop, start + 1)
     section = architecture_md[start:] if end < 0 else architecture_md[start:end]
     rows: dict[str, tuple[str, ...]] = {}
-    for line in _DESIGN_ROW.findall(section):
-        cells = [c.strip() for c in re.split(r"(?<!\\)\|", line)[1:-1]]
-        nrs, cell, labels = cells[0], cells[1], cells[-1]
-        names = re.findall(r"`(\w+)[(`]", cell)
-        numbers = [int(n) for n in nrs.split(",")]
+    if milestone == "M10":
+        cells = [
+            re.split(r"(?<!\\)\|", line)[1:-1]
+            for line in section.splitlines()
+            if line.startswith("| `")
+        ]
+        parsed = [(cell[0].strip(), *_m10_row(cell[0].strip()), cell[-1]) for cell in cells]
+    else:
+        cells = [re.split(r"(?<!\\)\|", line)[1:-1] for line in _DESIGN_ROW.findall(section)]
+        parsed = [
+            (
+                cell[0].strip(),
+                re.findall(r"`(\w+)[(`]", cell[1]),
+                [int(n) for n in cell[0].split(",")],
+                cell[-1],
+            )
+            for cell in cells
+        ]
+    for nrs, names, numbers, labels in parsed:
         if [X86_64.get(n) for n in names] != numbers:
             raise CensusError(f"{milestone} table: row {nrs} names {', '.join(names)}")
         for name in names:
@@ -906,8 +966,29 @@ def design_issues(architecture_md: str, milestone: Milestone = "M8") -> dict[str
     return rows
 
 
+def design_enosys(architecture_md: str) -> set[str]:
+    """Read the decision paragraph's syscall names, expanding its family globs
+    against explicit syscall names in the following bullets."""
+    heading = "**Stays `-ENOSYS` in M10, and why.**"
+    if heading not in architecture_md:
+        raise CensusError("no M10 ENOSYS decisions in ARCHITECTURE.md")
+    section = architecture_md.split(heading, 1)[1].split("\n**", 1)[0]
+    paragraph, _, bullets = section.partition("\n- ")
+    explicit = set(re.findall(r"`(\w+)`", bullets)) & X86_64.keys()
+    names = set()
+    for name in re.findall(r"`(\w+\*?)`", paragraph):
+        if name.endswith("*"):
+            matches = {n for n in explicit if n.startswith(name[:-1])}
+            if not matches:
+                raise CensusError(f"M10 ENOSYS family {name} has no explicit names")
+            names.update(matches)
+        elif name in X86_64:
+            names.add(name)
+    return names
+
+
 # The kernel's syscall tables (kernel/src/linux/mod.rs): `pub const M6_SYSCALLS:
-# &[(u32, &str)] = &[ ... ];` and its M7, M8 and M9 siblings, each row
+# &[(u32, &str)] = &[ ... ];` and its M7–M10 siblings, each row
 # `(general::__NR_<name>, "<name>"),`.
 _TABLE = re.compile(r"pub const (M\d+)_SYSCALLS: &\[\(u32, &str\)\] = &\[(.*?)\];", re.DOTALL)
 _ROW = re.compile(r'\(general::__NR_(\w+), "(\w+)"\),?')
@@ -915,7 +996,7 @@ _ROW = re.compile(r'\(general::__NR_(\w+), "(\w+)"\),?')
 
 def kernel_tables(linux_mod_rs: str) -> dict[str, list[str]]:
     """The syscall names in each of `kernel/src/linux/mod.rs`'s tables, by
-    milestone (`M6`, `M7`, `M8`, `M9`), in their order (a name twice is kept,
+    milestone (`M6`–`M10`), in their order (a name twice is kept,
     for the caller to refuse). A row whose constant and name differ, a name
     x86-64 doesn't have, anything in a table that isn't a row, a table declared
     in a shape this can't read, or no tables at all is a `CensusError`."""
@@ -1073,7 +1154,7 @@ def _report_header(data: dict, milestone: str) -> list[str]:
 
 
 def report_m9(data: dict, tables: dict[str, list[str]], verbose: bool = False) -> str:
-    """Compare an M9 census against the M6–M8 kernel tables and ROADMAP's
+    """Compare an M9 census against the M6–M8 kernel tables and the planned
     M9/M10 lists, surfacing unplanned calls, M10 rows, `ENOSYS_BY_DECISION`
     calls (plus CPU-time clocks separately), any M8 planned calls missing from
     `tables`, M9 planned calls, M6–M8 table hits, and #450 design probes."""

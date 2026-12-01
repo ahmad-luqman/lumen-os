@@ -51,9 +51,17 @@
 //!   `sysinfo`, `prctl`, `statfs`, `fstatfs`, `clock_getres`, `getcpu`,
 //!   `setfsuid`, `setfsgid`.
 //!
+//! Each M10 number began as a stub answering `-ENOSYS` in its owner's module;
+//! the issue its doc names replaces it (#595):
+//! - `mem`: `mremap`, `mlock*`, `munlock*`, `memfd_create`.
+//! - `proc`: `getrlimit`, `setrlimit`, `getgroups`, `setgroups`.
+//! - `io`: `preadv*`, `pwritev*`, `fallocate`.
+//! - `pipe`: `splice`, `tee`, `vmsplice`.
+//! - `fd`: `inotify_init*`, `inotify_add_watch`, `inotify_rm_watch`.
+//!
 //! `at` holds what the M7 file syscalls share: their register decoders
 //! (`reg`, `FromReg`: `Fd`, `Dirfd`, `Mode`, the VFS's flag types,
-//! `UserPtr`, `u32`/`i32`/`u64`), `UserPath` (a path argument copied in),
+//! `UserPtr`, `u32`/`i32`/`u64`/`i64`/`usize`), `UserPath` (a path argument copied in),
 //! `start_dir` (the directory a path starts from, a `Dirfd` resolved),
 //! `lookup` (the inode a path names, as a `*at` syscall's flags say),
 //! `stat_from_metadata`/`statx_from_metadata` and `write_stat`/`write_statx`
@@ -206,8 +214,17 @@ fn first_report(nr: u64) -> bool {
     false
 }
 
-/// Log an unimplemented syscall (a number with no dispatch arm) once per boot,
-/// with its name when one of the kernel's tables has it.
+/// Whether an unimplemented number has already been recorded for logging.
+#[cfg(feature = "ktest")]
+fn unknown_logged(nr: u64) -> bool {
+    if let Some((idx, bit)) = low_bit(nr) {
+        return UNKNOWN_LOW_BITS[idx].load(Ordering::Relaxed) & bit != 0;
+    }
+    UNKNOWN_HIGH_SLOTS.iter().any(|slot| slot.load(Ordering::Acquire) == nr)
+}
+
+/// Log an unimplemented syscall (a number with no dispatch arm, or a stub) once per boot,
+/// with its name when `syscall_name` knows it.
 fn log_unknown_once(nr: u64) {
     if first_report(nr) {
         match u32::try_from(nr).ok().and_then(crate::linux::syscall_name) {
@@ -215,6 +232,12 @@ fn log_unknown_once(nr: u64) {
             None => log::debug!(target: "linux", "unimplemented syscall #{nr}"),
         }
     }
+}
+
+/// Log once per boot and return `-ENOSYS`.
+fn not_implemented(nr: u32) -> u64 {
+    log_unknown_once(u64::from(nr));
+    neg_errno(errno::ENOSYS)
 }
 
 /// Dispatch one Linux x86-64 syscall (`rax` = nr, `rdi`/`rsi`/`rdx`/`r10`/`r8`/`r9` = args).
@@ -945,6 +968,126 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
             SyscallReturn::Sysret
         }
 
+        // M10 (`crate::linux::M10_SYSCALLS`), by cluster: B0's typed `-ENOSYS`
+        // stubs, replaced by B1, B2, B3, C1 and C2.
+        Ok(general::__NR_mremap) => {
+            frame.rax = mem::sys_mremap(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10), reg(frame.r8));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_mlock) => {
+            frame.rax = mem::sys_mlock(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_munlock) => {
+            frame.rax = mem::sys_munlock(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_mlockall) => {
+            frame.rax = mem::sys_mlockall(reg(frame.rdi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_munlockall) => {
+            frame.rax = mem::sys_munlockall();
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_memfd_create) => {
+            frame.rax = mem::sys_memfd_create(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_mlock2) => {
+            frame.rax = mem::sys_mlock2(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
+            SyscallReturn::Sysret
+        }
+
+        Ok(general::__NR_getrlimit) => {
+            frame.rax = proc::sys_getrlimit(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_getgroups) => {
+            frame.rax = proc::sys_getgroups(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setgroups) => {
+            frame.rax = proc::sys_setgroups(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setrlimit) => {
+            frame.rax = proc::sys_setrlimit(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+
+        Ok(general::__NR_fallocate) => {
+            frame.rax = io::sys_fallocate(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_preadv) => {
+            frame.rax = io::sys_preadv(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10), reg(frame.r8));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_pwritev) => {
+            frame.rax = io::sys_pwritev(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10), reg(frame.r8));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_preadv2) => {
+            frame.rax = io::sys_preadv2(
+                reg(frame.rdi),
+                reg(frame.rsi),
+                reg(frame.rdx),
+                reg(frame.r10),
+                reg(frame.r8),
+                reg(frame.r9),
+            );
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_pwritev2) => {
+            frame.rax = io::sys_pwritev2(
+                reg(frame.rdi),
+                reg(frame.rsi),
+                reg(frame.rdx),
+                reg(frame.r10),
+                reg(frame.r8),
+                reg(frame.r9),
+            );
+            SyscallReturn::Sysret
+        }
+
+        Ok(general::__NR_splice) => {
+            frame.rax = pipe::sys_splice(
+                reg(frame.rdi),
+                reg(frame.rsi),
+                reg(frame.rdx),
+                reg(frame.r10),
+                reg(frame.r8),
+                reg(frame.r9),
+            );
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_tee) => {
+            frame.rax = pipe::sys_tee(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_vmsplice) => {
+            frame.rax = pipe::sys_vmsplice(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10));
+            SyscallReturn::Sysret
+        }
+
+        Ok(general::__NR_inotify_init) => {
+            frame.rax = fd::sys_inotify_init();
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_inotify_add_watch) => {
+            frame.rax = fd::sys_inotify_add_watch(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_inotify_rm_watch) => {
+            frame.rax = fd::sys_inotify_rm_watch(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_inotify_init1) => {
+            frame.rax = fd::sys_inotify_init1(reg(frame.rdi));
+            SyscallReturn::Sysret
+        }
+
         _ => {
             if current_process().allow_test_syscalls()
                 && let Some(ret) = crate::user::dispatch_test_syscall(frame)
@@ -1130,6 +1273,61 @@ crate::ktest!(
             exit_to_user(&mut frame, None);
             kassert_eq!((frame.rax, frame.rip), (restart_result(RestartCode::Sys), RIP));
             kassert!(!me.sigpending());
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn m10_stubs_return_enosys() {
+        use crate::linux::M10_SYSCALLS;
+        // `table` pins M10_SYSCALLS until M10 ends. `stubbed` lists the numbers
+        // still answered by a stub; each B/C issue removes its numbers from
+        // `stubbed` only.
+        let table = [
+            25, 97, 115, 116, 149, 150, 151, 152, 160, 253, 254, 255, 275, 276, 278, 285, 294, 295, 296, 319, 325, 327,
+            328,
+        ];
+        crate::kassert!(M10_SYSCALLS.iter().map(|&(nr, _)| nr).eq(table));
+        let stubbed = [
+            25, 97, 115, 116, 149, 150, 151, 152, 160, 253, 254, 255, 275, 276, 278, 285, 294, 295, 296, 319, 325, 327,
+            328,
+        ];
+        crate::linux::process::in_test_process(move |_| -> crate::ktest::TestResult {
+            // Probe all by-decision calls as well (no explicit arm).
+            for nr in stubbed.into_iter().chain(crate::linux::ENOSYS_BY_DECISION_NAMES.iter().map(|&(nr, _)| nr)) {
+                crate::kassert!(crate::linux::syscall_name(nr).is_some());
+                for arg in [0, u64::MAX] {
+                    let mut frame = SyscallFrame {
+                        rax: u64::from(nr),
+                        rdi: arg,
+                        rsi: arg,
+                        rdx: arg,
+                        r10: arg,
+                        r8: arg,
+                        r9: arg,
+                        r15: arg,
+                        r14: arg,
+                        r13: arg,
+                        r12: arg,
+                        r11: arg,
+                        rbp: arg,
+                        rcx: arg,
+                        rbx: arg,
+                        rip: arg,
+                        cs: arg,
+                        rflags: arg,
+                        rsp: arg,
+                        ss: arg,
+                    };
+                    let before = frame.clone();
+                    crate::kassert!(matches!(dispatch(&mut frame), SyscallReturn::Sysret));
+                    crate::kassert_eq!(frame.rax, neg_errno(errno::ENOSYS));
+                    crate::kassert!(unknown_logged(u64::from(nr)));
+                    frame.rax = before.rax;
+                    crate::kassert_eq!(frame, before);
+                }
+            }
             Ok(())
         })?
     }

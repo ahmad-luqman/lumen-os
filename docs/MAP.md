@@ -510,10 +510,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   updated on `execve`, #381; the node
   kinds, inode numbers, liveness predicates, fds and numeric names
   `lumen_vfs::procfs`'s).
-  `linux/` (M6–M9; ARCHITECTURE section 8): `linux/mod.rs` the
+  `linux/` (M6–M10; ARCHITECTURE section 8): `linux/mod.rs` the
   `linux-raw-sys` re-exports (incl. `net` declared in `kernel/Cargo.toml`, #471),
   `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (36 new M9
-  numbers, #471, #537, #539) (the numbers, `syscall_name`; pinned by the
+  numbers, #471, #537, #539), and `M10_SYSCALLS` (23 new numbers with
+  B1–B3/C1–C2 owner tags, #595) (the numbers, `syscall_name`; pinned by the
   `abi_constants_match_spec`, `m7_abi_constants_match_spec`,
   `m8_abi_constants_match_spec`, `m9_abi_constants_match_spec` and
   `netdev_ioctl_abi_constants_match_spec` ktests,
@@ -522,6 +523,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   from the VFS, `run_exec`: load, run, count frames after `join_exits`,
   log a nonzero leak with the live kernel-stack and heap page-table frame counts
   (`mm::stack::live_frames`, `paging::heap_pt_frames`) under `linux::frames`, rate-limited (#557), the path as `exe`, the thread named after the path's last component, #276);
+  `syscall_name` also names the by-decision ENOSYS calls for logs.
   `linux/init.rs` `linux::init`, called at boot after the VFS to start pid 1
   (`process::start_init`: a kernel-owned process with no threads, every
   exit's reaper, #372), the console ttys (`tty::init`, #389), and the timer
@@ -624,8 +626,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   confirmed infinite blocked waits, guardless nesting and drain/refill edges,
   retained guarded wakes after removal of the last guardless target, allocation
   retry, expired-timeout signal precedence, and maxevents=1 rotation);
-  `linux/modules.rs` the Limine boot modules; `linux/syscall/`: `mod.rs`
-  `dispatch` (each number in one arm, its constant as the pattern; M7's,
+  `linux/modules.rs` the Limine boot modules; `linux/syscall/`:
+  M10 B0's starting state is `not_implemented` stubs in `mem`/`proc`/`io`/`pipe`/`fd`,
+  each replaced by its issue; `m10_stubs_return_enosys` checks stub dispatch,
+  logging, all by-decision probes and preservation of the whole frame except `rax`.
+  `mod.rs` `dispatch` (each number in one arm, its constant as the pattern; M7's,
   M8's, and M9's (B0 #471) `not_implemented` stubs are all replaced:
   `socket.rs` holds B1's (#472) generic `SockOps` handlers plus #539's
   `recvmmsg`/`sendmmsg` (`sys_recvmmsg`, `sys_sendmmsg`), `evfd.rs` holds
@@ -637,8 +642,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `getresgid`, `capget`/`capset` (#537: `cap_validate_magic`, fixed root `CAP_FULL_SET` until M11, NULL-data version probe, `-EPERM` on drops/other pids) and CPU-time `clock_getres` in `sys.rs`, and CPU-time
   `clock_gettime` helpers (`CLOCK_PROCESS_CPUTIME_ID`/`CLOCK_THREAD_CPUTIME_ID`)
   in `time.rs` called from `proc.rs`; `membarrier`, `clone3`, `execveat`,
-  `futex_waitv`, the scheduler-policy calls, `signalfd*` and `times` make
-  up `ENOSYS_BY_DECISION` in `tools/harness/lumen_harness/syscalls.py`
+  `futex_waitv`, the scheduler-policy calls, `signalfd*`, `times`, `io_uring_*`,
+  `pidfd_*`, `rseq`, `userfaultfd` and `pkey_*` make up `ENOSYS_BY_DECISION` in `tools/harness/lumen_harness/syscalls.py`
   (ARCHITECTURE section 8; `recvmmsg` and `sendmmsg` moved to `M9_SYSCALLS`
   in #539)), `unmap_past`
   (#378; `meta.rs`'s `unmap_past_size_now`, the unmap after any failed
@@ -1674,7 +1679,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   /bin/busybox` run's output, exit code and leaked frames (`BusyboxRun`,
   `BUSYBOX_EXIT`), #324, and `warm_up`: one uncounted
   `linux /bin/busybox true`, leaking 0 frames or 1, before exact counts),
-  `syscalls.py` (#337, #451, #471, #580: M8–M10 syscall censuses — stdlib-only
+  `syscalls.py` (#337, #451, #471, #580, #595: M8–M10 syscall censuses — stdlib-only
   `build` turning `strace -f -X raw` traces into deterministic
   `tests/linux/m<8|9|10>-census.toml` with socket families/types/protocols,
   sockopt `<level>:<optname>` pairs, epoll/message/timerfd/eventfd flags and
@@ -1684,9 +1689,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `report_m10` compares M6–M9 tables with runtime arguments (reservation
   lengths, protections, advice, signal/altstack flags, probes and limits),
   without treating table membership as semantic coverage; fixture tests in
-  `test_syscalls.py` cover M10 parsing and validate the recorded workflow census; and
-  dispatch/stub validators `M8_ARGS`/`M9_ARGS`/`EXPECTED_ARGS`, `arm_problems`,
-  `STUB_MARK`/`stubs`/`stub_problems`, and `design_issues` for M8 and M9),
+  `test_syscalls.py` cover M10 parsing and validate the recorded workflow census;
+  #595's `test_m10_table_covers_the_census` pins all design rows, owner tags,
+  dispatch/stubs, `PLANNED["M10"]`, and the `ENOSYS_BY_DECISION` additions
+  (`io_uring_*`, `pidfd_*`, `rseq`, `userfaultfd`, `pkey_*`); and
+  dispatch/stub validators `M8_ARGS`/`M9_ARGS`/`M10_ARGS`/`EXPECTED_ARGS`, `arm_problems`,
+  `STUB_MARK`/`stubs`/`stub_problems`, and `design_issues` for M8–M10, plus `design_enosys` for M10),
   `libctest.py` (#345, #396, #519, #527, #554: musl libc-test transcripts, one
   `EXIT <path> <code>` line per test, read as `Outcome` (`PASS`, `FAIL`,
   `TIMEOUT`, `ERROR`), a runner error never a verdict;

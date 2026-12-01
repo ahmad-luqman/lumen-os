@@ -64,8 +64,9 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use lumen_vfs::{AccessMode, DevId, InodeType};
 use lumen_vm::PAGE_SIZE;
 
-use super::at::{Fd, reg};
+use super::at::{Fd, UserPtr, reg};
 use super::neg_errno;
+use super::not_implemented;
 use crate::linux::{errno, general};
 use crate::mm::user_vm::{MappedFile, Sharing, map_place, prot_from_linux};
 use crate::sched;
@@ -342,3 +343,38 @@ fn madvise(addr: u64, len_in: u64, advice: i32) -> Result<(), u32> {
 
 #[cfg(feature = "ktest")]
 mod tests;
+
+/// `mremap(old_address, old_size, new_size, flags, new_address)` (25): M10 stub, replaced by B1 (#596).
+pub(super) fn sys_mremap(_old_address: u64, _old_size: u64, _new_size: u64, _flags: u64, _new_address: u64) -> u64 {
+    not_implemented(general::__NR_mremap)
+}
+
+/// `mlock(start, len)` (149): M10 stub, replaced by B1 (#596).
+pub(super) fn sys_mlock(_start: u64, _len: u64) -> u64 {
+    not_implemented(general::__NR_mlock)
+}
+
+/// `munlock(start, len)` (150): M10 stub, replaced by B1 (#596).
+pub(super) fn sys_munlock(_start: u64, _len: u64) -> u64 {
+    not_implemented(general::__NR_munlock)
+}
+
+/// `mlockall(flags)` (151): M10 stub, replaced by B1 (#596).
+pub(super) fn sys_mlockall(_flags: u32) -> u64 {
+    not_implemented(general::__NR_mlockall)
+}
+
+/// `munlockall()` (152): M10 stub, replaced by B1 (#596).
+pub(super) fn sys_munlockall() -> u64 {
+    not_implemented(general::__NR_munlockall)
+}
+
+/// `mlock2(start, len, flags)` (325): M10 stub, replaced by B1 (#596).
+pub(super) fn sys_mlock2(_start: u64, _len: u64, _flags: u32) -> u64 {
+    not_implemented(general::__NR_mlock2)
+}
+
+/// `memfd_create(name, flags)` (319): M10 stub, replaced by B2 (#597).
+pub(super) fn sys_memfd_create(_name: UserPtr, _flags: u32) -> u64 {
+    not_implemented(general::__NR_memfd_create)
+}

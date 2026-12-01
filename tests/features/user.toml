@@ -317,3 +317,11 @@ milestone = "M9"
 tests = [
     "scenario:test_alpine::test_ruby_http_fibers_and_native_gem",
 ]
+
+[[feature]]
+name = "M10 syscall table (#595): the 23 new numbers dispatched with their owners, the by-decision -ENOSYS calls given names for logging, and census coverage"
+milestone = "M10"
+tests = [
+    "harness:test_syscalls::test_m10_table_covers_the_census",
+    "ktest:lumen_kernel::linux::syscall::m10_stubs_return_enosys",
+]
