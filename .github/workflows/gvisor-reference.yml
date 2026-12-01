@@ -91,7 +91,8 @@ jobs:
 
   mm-reference:
     runs-on: ubuntu-24.04
-    # Run 46589705809: build 242 s, native 627 s, job 15m16s.
+    # Run 46613204987: build 190 s, native 344 s, job 10m09s.
+    # 17-binary run 46608659429: build 198 s, native 349 s, job 10m03s.
     timeout-minutes: 45
     env:
       GVISOR_TEST_JOBS: '2'

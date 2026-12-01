@@ -1728,9 +1728,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tools/run-gvisor-mm-native.sh [output.txt]` runs the existing per-case,
   root/netns reference path on x86-64 Linux, then records the complete
   result (default `tests/conformance/gvisor-mm-native.txt`). The committed
-  eight-binary reference needs re-recording on Linux/CI for the expanded set;
-  its existing measurement is 216 passes,
-  three failures, one skip and one timeout across 221 cases. Static musl
+  17-binary reference was recorded by run 46608659429: 498 passes,
+  three failures, five skips and one timeout across 507 cases. Static musl
   retries EINTR in sigtimedwait, so NullTimeoutReturnsEINTR times out.
   Annotated outcomes are not passes. The mm-reference job records even after
   a case timeout, rejects harness errors/incomplete runs, and gates all outcomes
@@ -1745,10 +1744,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `test_conformance.py::test_gvisor_mm_suite` shares the socket scenario's
   per-case execution/reporting and `LUMEN_GVISOR_BINARIES` selector, uses the
   separate image/reference, and has no assumed xfails. It is an ungated
-  spike (opt in with `LUMEN_GVISOR_MM=1`). The original eight-binary Lumen
-  run measured 139 passes, 81 failures, zero skips and one timeout across 221
-  cases, with no runner errors or unrun cases; it remains ungated until D5
-  writes the xfail list. The expanded set has not been measured. `test_gvisor_mm.py`
+  spike (opt in with `LUMEN_GVISOR_MM=1`). The local TCG Lumen run at
+  `c76f5ccd` measured 282 of 507 cases passing (per-binary results on #579);
+  it remains ungated until D5 writes the xfail list. `test_gvisor_mm.py`
   checks offline profile selection/closure retention, static ELF metadata,
   native-script failure propagation, and scenario routing/missing reference.
   The adapter preserves gtest/Abseil initialization and SIGPIPE masking
@@ -1763,8 +1761,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   native capability string, so Lumen gaps fail instead of skipping. Each attempt
   gets a fresh `TEST_PREMATURE_EXIT_FILE`; absence after exit 0 is saved in a
   `.log.normal-exit` sidecar (guest: a token-bound serial marker before cleanup).
-  A RUN without a verdict passes only with that evidence and exit 0; timeouts,
-  crashes and nonzero exits remain errors/timeouts. Printed verdicts, including
+  A RUN without a verdict passes only with that evidence, exit 0 and no printed
+  failure. Printed failures win; otherwise timeouts, crashes and nonzero exits
+  remain errors/timeouts. Printed verdicts, including
   the socket suite's verdicts, keep their existing classification. This isolates
   socket state and stress tests' reductions of `ip_local_port_range`; failed
   namespace setup is fatal, with no fallback to the host network. Its watchdog

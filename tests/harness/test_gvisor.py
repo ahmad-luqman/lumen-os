@@ -2148,6 +2148,10 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
         '    printf "[       OK ] E.Env (0 ms)\\n"\n'
         '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
         "    exit 0;;\n"
+        "  *--gtest_filter=E.Removed|*--gtest_filter=E.Left)\n"
+        '    : > "$TEST_PREMATURE_EXIT_FILE"\n'
+        '    case "$*" in *E.Removed) rm "$TEST_PREMATURE_EXIT_FILE";; esac\n'
+        "    exit 0;;\n"
         "esac\n"
         "exit 9\n"
     )
@@ -2180,6 +2184,8 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
         "CASE tok-5 eventfd_test 1 E.Hang\n"
         "CASE tok-6 eventfd_test 10 E.AfterHang\n"
         "CASE tok-7 eventfd_test 10 E.Env\n"
+        "CASE tok-8 eventfd_test 10 E.Removed\n"
+        "CASE tok-9 eventfd_test 10 E.Left\n"
         "QUIT\n"
     )
 
@@ -2238,7 +2244,7 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     assert "GVISOR_END tok-7 0 0" in proc.stdout
     assert seen_ranges.read_text().splitlines() == [
         f"{gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[0] + 64 * i} {gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[1]}"
-        for i in range(6)
+        for i in range(8)
     ]
     assert next_saw.read_text().strip() == "0", "forked child survived into E.Next"
 
@@ -2261,6 +2267,11 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     )
     assert hang_parsed.results == {"E.Hang": Outcome.TIMEOUT} and not hang_parsed.errors
     assert after_hang_saw.read_text().strip() == "0", "watchdog left E.Hang's forked child alive"
+
+    assert "GVISOR_END tok-8 0 0" in proc.stdout
+    assert "GVISOR_END tok-9 0 0" in proc.stdout
+    assert "GVISOR_NORMAL_EXIT tok-8\n" in proc.stdout
+    assert "GVISOR_NORMAL_EXIT tok-9\n" not in proc.stdout
 
     # E.Env: `env -i` must strip arbitrary inherited env vars and set HOME/TEST_TMPDIR.
     env_body = proc.stdout.split("GVISOR_BEGIN tok-7\n", 1)[1].split("\nGVISOR_END tok-7 0 0", 1)[0]
@@ -3143,12 +3154,17 @@ def test_native_cli_timeout_policy_and_baseline(
 @pytest.mark.parametrize("runner", ["native", "guest"])
 @pytest.mark.parametrize("removed", [False, True])
 @pytest.mark.parametrize("ending", ["exit 0", "exit 7", "kill -TERM $$"])
-@pytest.mark.parametrize("verdict", [False, True])
+@pytest.mark.parametrize("verdict", [False, True, "failure"])
 def test_runners_premature_exit_protocol(tmp_path, monkeypatch, runner, removed, ending, verdict):
     """Exercise native env/file handling, guest framing and shared classification."""
     monkeypatch.setenv("GVISOR_PLATFORM_SUPPORT", "bad")
     monkeypatch.setenv("TEST_PREMATURE_EXIT_FILE", str(tmp_path / "inherited"))
-    output = GOOD if verdict else GOOD.split("[       OK ]")[0]
+    binary = "fault_test" if verdict == "failure" else "eventfd_test"
+    case = "FaultTest.InRange" if verdict == "failure" else "E.A"
+    output = GOOD if verdict is True else GOOD.split("[       OK ]")[0]
+    output = output.replace("E.A", case)
+    if verdict == "failure":
+        output += "fault.cc:59: Failure\nExpected: (rip) >= (begin), actual: 0 vs 4096\n"
     body = (
         LISTING
         + f'[ "$GVISOR_PLATFORM_SUPPORT" = "{gvisor.NATIVE_PLATFORM_SUPPORT}" ] || exit 8\n'
@@ -3162,10 +3178,13 @@ def test_runners_premature_exit_protocol(tmp_path, monkeypatch, runner, removed,
         + ending
         + "\n"
     )
+    if verdict == "failure":
+        body = body.replace("E.", "FaultTest.").replace("  A", "  InRange")
     _fake(tmp_path, body)
+    (tmp_path / "cmake/eventfd_test").rename(tmp_path / "cmake" / binary)
     logs = tmp_path / "logs"
     if runner == "native":
-        run = gvisor.run_binary(tmp_path, "eventfd_test", logs=logs, mode="batched")
+        run = gvisor.run_binary(tmp_path, binary, logs=logs, mode="batched")
     else:
         # Model the shell's exit/file frame, exercising GuestSession and the
         # guest runner together. The script integration test checks real env setup.
@@ -3179,7 +3198,8 @@ def test_runners_premature_exit_protocol(tmp_path, monkeypatch, runner, removed,
                     self.output += "\nGVISOR_READY\n"
                     return
                 cmd, token, *_ = line.split()
-                text = "E.\n  A\n" if cmd == "LIST" else output
+                listing = "FaultTest.\n  InRange\n" if verdict == "failure" else "E.\n  A\n"
+                text = listing if cmd == "LIST" else output
                 code = (
                     0 if cmd == "LIST" or ending == "exit 0" else 7 if ending == "exit 7" else 143
                 )
@@ -3195,10 +3215,16 @@ def test_runners_premature_exit_protocol(tmp_path, monkeypatch, runner, removed,
                 return match
 
         session = gvisor_guest.GuestSession(ScriptMachine()).start()
-        run = gvisor_guest.run_guest_binary(session.execute, "eventfd_test", logs=logs)
-    expected = Outcome.PASS if verdict or (removed and ending == "exit 0") else Outcome.ERROR
-    assert run.results == {"E.A": expected}
-    assert bool(run.errors) == (verdict and ending != "exit 0")
+        run = gvisor_guest.run_guest_binary(session.execute, binary, logs=logs)
+    expected = (
+        Outcome.FAIL
+        if verdict == "failure"
+        else Outcome.PASS
+        if verdict is True or (removed and ending == "exit 0")
+        else Outcome.ERROR
+    )
+    assert run.results == {case: expected}
+    assert bool(run.errors) == (verdict is True and ending != "exit 0")
     assert not (tmp_path / "inherited").exists()
 
 
@@ -3214,3 +3240,18 @@ def test_premature_exit_evidence_requires_run_and_cannot_override_timeout():
     assert not gvisor.parse("", exit_code=0, normal_exit=True).results
     run = gvisor.parse(GOOD.split("[       OK ]")[0], exit_code=0, timed_out=True, normal_exit=True)
     assert run.results == {"E.A": Outcome.TIMEOUT}
+
+
+@pytest.mark.parametrize("code", [1, -11])
+def test_premature_exit_evidence_cannot_override_nonzero_exit(code):
+    run = gvisor.parse(GOOD.split("[       OK ]")[0], exit_code=code, normal_exit=True)
+    assert run.results == {"E.A": Outcome.ERROR}
+
+
+@pytest.mark.parametrize(
+    "marker", ["fault.cc:59: Failure", "[  FAILED  ] E.A", "SetUpTestSuite or TearDownTestSuite"]
+)
+@pytest.mark.parametrize("normal_exit", [False, True])
+def test_unfinished_case_retains_failure_markers(marker, normal_exit):
+    run = gvisor.parse(GOOD.split("[       OK ]")[0] + marker, exit_code=0, normal_exit=normal_exit)
+    assert run.results == {"E.A": Outcome.FAIL}

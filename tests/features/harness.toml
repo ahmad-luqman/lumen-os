@@ -484,6 +484,10 @@ milestone = "M10"
 tests = [
     "harness:test_ci_config::test_gvisor_mm_reference_workflow_records_and_uploads_native_baseline",
     "harness:test_gvisor::test_native_timeout_requires_explicit_opt_in",
+    "harness:test_gvisor::test_runners_premature_exit_protocol[*]",
+    "harness:test_gvisor::test_premature_exit_evidence_cannot_override_nonzero_exit[*]",
+    "harness:test_gvisor::test_unfinished_case_retains_failure_markers[*]",
+    "harness:test_gvisor_mm::test_gvisor_scenario_rejects_native_timeout_by_default",
     "harness:test_gvisor::test_native_cli_timeout_policy_and_baseline[*]",
     "harness:test_gvisor::test_durations_partial_does_not_require_baseline",
     "harness:test_gvisor::test_native_listed_timeout_keeps_watchdog_without_retry",

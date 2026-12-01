@@ -524,7 +524,8 @@ def test_gvisor_mm_reference_workflow_records_and_uploads_native_baseline():
     assert "tests/harness/test_gvisor_mm.py" in gate
     assert "--allow-timeout" in native and "--allow-timeout" in record
     assert "--baseline tests/conformance/gvisor-mm-native.txt" in native
-    assert "46589705809" in mm and "242 s" in mm and "627 s" in mm and "15m16s" in mm
+    assert "46613204987" in mm and "190 s" in mm and "344 s" in mm and "10m09s" in mm
+    assert "46608659429" in mm and "198 s" in mm and "349 s" in mm and "10m03s" in mm
     assert "LUMEN_GVISOR_MM_REFERENCE: '1'" in mm
     for step in (record, gate):
         assert "if: ${{ !cancelled() && steps.build.outcome == 'success' }}" in step

@@ -133,6 +133,8 @@ def test_gvisor_mm_scenario_uses_separate_reference_and_image(monkeypatch, tmp_p
     assert mm["native"].name == "gvisor-mm-native.txt"
     assert mm["expected_count"] == len(gvisor.MM_BINARIES)
     assert mm["xfail"] == {}
+    assert mm["allow_native_timeout"] is True
+    assert socket.get("allow_native_timeout", False) is False
     assert socket["image"] == gvisor.IMAGE and socket["native"] == gvisor.NATIVE_FILE
     assert socket["expected_count"] == 34
     monkeypatch.undo()
@@ -236,3 +238,33 @@ def test_gvisor_scenario_passes_baseline_to_guest_runner(monkeypatch, tmp_path):
             allow_native_timeout=True,
         )
     assert calls == [{"mmap_test:M.A": "timeout"}]
+
+
+def test_gvisor_scenario_rejects_native_timeout_by_default(monkeypatch, tmp_path):
+    spec = importlib.util.spec_from_file_location(
+        "timeout_conformance", REPO_ROOT / "tests/scenarios/test_conformance.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    image = tmp_path / "image.ext4"
+    image.touch()
+    native = tmp_path / "native.txt"
+    native.write_text("# timeout: eventfd_test:E.A\n")
+
+    def unexpected_boot(*args, **kwargs):
+        pytest.fail("must reject native timeouts before booting")
+
+    monkeypatch.setattr(module, "boot_with_virtio_rng", unexpected_boot)
+    with pytest.raises(ValueError, match="allow_timeout"):
+        module._run_gvisor_suite(
+            None,
+            tmp_path,
+            tmp_path,
+            None,
+            None,
+            image=image,
+            build=tmp_path,
+            native=native,
+            xfail={},
+            expected_count=1,
+        )

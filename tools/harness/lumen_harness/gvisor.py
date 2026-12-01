@@ -7,7 +7,8 @@ retries once and the retry decides; cases listed as `timeout` run once without
 retry. Crashes are ERROR outcomes and never excused. Listing has its own 120 s
 budget. Both runners advertise native platform capabilities and use gtest's
 TEST_PREMATURE_EXIT_FILE protocol: an unfinished case passes only on exit 0
-with that file absent. Printed verdicts retain their existing classification.
+with that file absent and no printed failure. Printed verdicts retain their
+existing classification.
 Xfails accept an optional fail (default), skip, timeout or flaky kind
 before the required reason and issue.
 """
@@ -223,9 +224,12 @@ def parse(
     `normal_exit` is runner evidence that TEST_PREMATURE_EXIT_FILE was absent
     after exit, never inferred from gtest output. It only affects an active
     case without a verdict, and cannot override a nonzero exit or watchdog.
+    Googletest silently skips creating the file if fopen fails, so absence is
+    weaker evidence than a verdict: a printed failure always wins.
     """
     results, errors = {}, []
     active = None
+    active_failed = False
     announced = finished = None
     for raw in text.splitlines():
         line = _ANSI.sub("", raw).rstrip()
@@ -239,6 +243,7 @@ def parse(
             if m[1] in results:
                 errors.append(f"duplicate case: {m[1]}")
             active = m[1]
+            active_failed = False
         elif m := _END.fullmatch(line):
             name = m[2]
             if active != name or finished is not None:
@@ -251,18 +256,25 @@ def parse(
                 errors.append("out-of-order or duplicate run footer")
             finished = int(m[1])
         elif "SetUpTestSuite or TearDownTestSuite" in line:
+            active_failed |= active is not None
             errors.append(f"suite failure outside a case: {line}")
-        elif line.endswith(": Failure") and active is None:
-            errors.append(f"assertion outside a case: {line}")
+        elif line.endswith(": Failure"):
+            if active is None:
+                errors.append(f"assertion outside a case: {line}")
+            else:
+                active_failed = True
         elif line.startswith(("[ RUN", "[       OK", "[==========]")):
             errors.append(f"malformed gtest record: {line}")
         elif line.startswith(("[  FAILED  ]", "[  SKIPPED ]")) and finished is None:
+            active_failed |= active is not None and line.startswith("[  FAILED  ]")
             errors.append(f"terminal record without duration: {line}")
     interrupted = active is not None
     if interrupted:
         results.setdefault(
             active,
-            Outcome.TIMEOUT
+            Outcome.FAIL
+            if active_failed
+            else Outcome.TIMEOUT
             if timed_out
             else Outcome.PASS
             if exit_code == 0 and normal_exit
