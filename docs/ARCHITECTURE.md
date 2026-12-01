@@ -6197,7 +6197,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - Compilers re-read headers and crates, so the cache must use the guest's memory.
 - **Signals are close.**
   - `sigaction`, `sigprocmask`, `sigtimedwait` and `fault` (SIGSEGV with the ucontext RIP) pass.
-  - Five cases fail. Two are real gaps: CR0.AM is never set, and the CPU-time itimers are missing. Three are floating-point cases that A4's TCG run can't raise (below).
+  - Five cases fail. Two are real gaps: CR0.AM is never set, and the CPU-time itimers are missing. Three are floating-point cases: TCG can't raise the SSE one, and the two x87 ones may be Lumen bugs (below).
 - **Lumen returns `-ENOSYS` or fails outright for:**
   - `mremap` (0 of 34), `madvise`'s advice set (0 of 19), memfd and seals (0 of 20), mlock (0 of 20), inotify (0 of 79) and splice (0 of 29), each counted against its natively passing cases;
   - `/proc/self/statm` and `RLIMIT_AS` (3 `mmap_test` cases), `prlimit` enforcement (5 of 6 `rlimits_test` cases) and 2 `sendfile` edges.
@@ -6263,10 +6263,10 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
     - A shared mapping keeps its data (the page stays in the page cache) and only loses this address space's mapping.
     - On a locked VMA it is `-EINVAL`, as Linux.
   - **`MADV_DONTFORK` / `MADV_DOFORK`** set a VMA flag (`VmaFlags::DONTFORK`, a new field on `Vma`) that `fork_copy` honours: the child gets no mapping there.
-  - **`MADV_REMOVE`:** on a shared `tmpfs` or memfd mapping it frees the range's pages (a hole, as `fallocate`'s punch would); on a private file mapping `-EACCES`; on an anonymous or locked mapping `-EINVAL` (Linux's `madvise_remove`).
+  - **`MADV_REMOVE`:** on a shared writable `tmpfs`, memfd or shared anonymous mapping (shmem-backed) it frees the range's pages, a hole, as `fallocate`'s punch would. On a mapping that isn't both shared and writable it gives `-EACCES`; on a private anonymous or locked mapping `-EINVAL` (Linux's `madvise_remove`).
   - **`MADV_FREE`** keeps M9's answer: the pages stay, and nothing reclaims them, since M10 has no anonymous reclaim. Linux allows this.
   - **`MADV_POPULATE_READ` / `WRITE`** fault the range in.
-  - **No-ops, accepted with success:** `MADV_NOHUGEPAGE` and `MADV_HUGEPAGE`, `MADV_COLD`, `MADV_PAGEOUT`, `MADV_WILLNEED`, `MADV_SEQUENTIAL`, `MADV_RANDOM`, `MADV_NORMAL`, `MADV_DODUMP`/`DONTDUMP`, `MADV_MERGEABLE`/`UNMERGEABLE`.
+  - **No-ops, accepted with success:** `MADV_COLD` and `MADV_PAGEOUT` (`-EINVAL` on a locked VMA, as `MADV_DONTNEED`), `MADV_NOHUGEPAGE` and `MADV_HUGEPAGE`, `MADV_WILLNEED`, `MADV_SEQUENTIAL`, `MADV_RANDOM`, `MADV_NORMAL`, `MADV_DODUMP`/`DONTDUMP`, `MADV_MERGEABLE`/`UNMERGEABLE`.
   - **`-EINVAL`:** unknown advice.
   - Shootdowns follow M8's rules.
 - **mlock (accounting only, by decision).**
@@ -6281,11 +6281,13 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
     - A memfd made without `MFD_ALLOW_SEALING` starts with `F_SEAL_SEAL`, so `F_ADD_SEALS` gives `-EPERM`.
     - A regular `tmpfs` file has the same preset `F_SEAL_SEAL`: `F_GET_SEALS` returns it and `F_ADD_SEALS` gives `-EPERM`.
     - Any other file gives `-EINVAL`.
-  - **`F_SEAL_WRITE` needs no shared writable mapping alive (`-EBUSY`).** The inode keeps an atomic count of `MAP_SHARED` VMAs with write permission, Linux's `i_mmap_writable`.
-    - `mmap`, `mprotect`, `mremap` and `fork_copy` raise it under Lock 1; unmap and exit lower it.
-    - `mmap` and `mprotect` raise it first, then check the seals under the inode's Lock 4. Taking Lock 4 under Lock 1 is in order.
-    - `F_ADD_SEALS` checks the count under Lock 4. So a seal and a new writable mapping can't both succeed, and no path takes another process's Lock 1.
-    - Once sealed, `mprotect(PROT_WRITE)` on a shared mapping of the memfd is refused (Linux clears `VM_MAYWRITE`).
+  - **`F_SEAL_WRITE` needs no shared writable mapping alive (`-EBUSY`).** The inode keeps an atomic count of the `MAP_SHARED` VMAs that may be written: the fd was opened for writing (Linux's `VM_SHARED | VM_MAYWRITE`, its `i_mmap_writable` since 6.7).
+    - The count is fixed when the VMA is created, and `mprotect` doesn't change it. A read-only shared mapping of a writable memfd still blocks the seal, as on Linux.
+    - **Raised under Lock 1** by `mmap`, by `fork_copy` (not for `MADV_DONTFORK` VMAs), by a VMA split (partial `munmap`, `mprotect` or `mremap`) and by `mremap`.
+    - **Lowered** by unmap, exit and `execve`'s teardown, each after the range's TLB shootdown (section 5's unmap order). So no stale writable TLB entry can outlive a count of 0.
+    - **New mappings:** `mmap` raises the count first, then checks the seals under the inode's Lock 4 (taking Lock 4 under Lock 1 is in order), and undoes the raise if a seal refuses.
+    - **`F_ADD_SEALS`** checks the count under Lock 4. So a seal and a new writable mapping can't both succeed, and no path takes another process's Lock 1.
+    - **After a write seal**, a new shared mapping gets no may-write permission, so `mprotect(PROT_WRITE)` on it is refused (Linux's `seal_check_write`).
   - **`F_SEAL_FUTURE_WRITE`** refuses new writable shared mappings and writes, but keeps existing mappings.
 - **`/proc/<pid>/statm`** (B3): the seven Linux fields in pages: size, resident, shared, text, 0, data + stack, 0.
 - **`/proc/<pid>/status`** gains `VmLck` (B1) and `VmPTE` (B1).
@@ -6323,7 +6325,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - `RLIMIT_AS`: `mmap`, `mremap` growth and `brk` fail with `-ENOMEM` past it (`mmap_test` `ExceedLimitAS`).
   - `RLIMIT_DATA`: `brk` and every private writable mapping that isn't a stack, file-backed ones included (ld.so's data segments; Linux's `is_data_mapping`, since 4.7), in `mmap` and `mremap`.
   - `RLIMIT_MEMLOCK`: the mlock accounting above.
-  - `RLIMIT_FSIZE`: a write that starts at or past the limit sends `SIGXFSZ` and fails with `-EFBIG`; one that crosses it is cut short at the limit; `truncate` or `fallocate` past it sends `SIGXFSZ` and fails with `-EFBIG` (Linux's `generic_write_check_limits`).
+  - `RLIMIT_FSIZE`: a write that starts at or past the limit sends `SIGXFSZ` and fails with `-EFBIG`; one that crosses it is cut short at the limit (Linux's `generic_write_check_limits`). `truncate` past it, or a size-extending `fallocate` past it, sends `SIGXFSZ` and fails with `-EFBIG` (`inode_newsize_ok`); `FALLOC_FL_KEEP_SIZE` is exempt.
 - **Stored and reported only, with reasons:**
   - `RLIMIT_CPU`: no CPU-time accounting per limit in M10.
   - `RLIMIT_CORE`: Lumen writes no core files.
@@ -6340,7 +6342,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 - **What M10 adds:**
   - **Limits follow the guest.** At boot, `vfs::page_cache` sets the limits from usable frames (`F`), replacing the fixed constants. Each keeps its old value as a floor.
     - `ext4`: soft target `F/8` (floor 32 MiB), hard cap `F/4` (floor 64 MiB).
-    - `tmpfs`: each mount's default quota `F/8` (floor 32 MiB), for `/tmp`, `/dev/shm` and a diskless `/`. Without swap these pages can't be reclaimed, and per-mount quotas alone would let three mounts pin three quarters of RAM. So all `tmpfs` mounts and memfds also share one cap of `max(F/4, 96 MiB)`. The floor is the three mounts' floors, so the default 256 MiB test guest keeps today's independent 32 MiB per mount.
+    - `tmpfs`: each mount's default quota `F/8` (floor 32 MiB), for `/tmp`, `/dev/shm` and a diskless `/`. Without swap these pages can't be reclaimed, and per-mount quotas alone would let three mounts pin three eighths of RAM. So all `tmpfs` mounts and memfds also share one cap of `max(F/4, 96 MiB)`. The floor is the three mounts' floors, so the default 256 MiB test guest keeps today's independent 32 MiB per mount.
       - **What it counts:** the cap charges what the per-mount quota charges today (pages plus, since #267, inodes, names and symlink targets).
       - **Charge order:** the mount's counter first, then the shared cap; a refusal at the cap rolls back the mount charge. memfd charges the cap alone.
       - **Refusal:** `-ENOSPC`, as the quota's. `mount` keeps reporting the per-mount limit.
@@ -6351,7 +6353,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
     - **The flag:** the frame allocator only sets an atomic `LOW_MEM` flag when a successful allocation leaves free frames below `F/64` (floor 4 MiB), after it releases its own lock. It never wakes a thread: allocations run under page-table and SpinLock-level locks, and from interrupt context.
     - **The thread:** a reclaim thread (`kreclaimd`), holding no lock when it starts a pass, runs today's two passes until free frames reach `F/32` or a pass reclaims nothing.
     - **When it runs:** it checks `LOW_MEM` from a 100 ms timer, and is also woken explicitly from sleep-safe points: the user fault path before its retry, and the pre-reclaim before Lock 4.
-    - **Backoff:** after a pass that made no progress (memory mostly anonymous, `tmpfs`, pinned or mapped, or an errored volume's dirty pages, which reclaim keeps), it clears the flag and waits for the next one, so it never spins.
+    - **Backoff:** after a pass that made no progress (memory mostly anonymous, `tmpfs`, pinned or mapped, or an errored volume's dirty pages, which reclaim keeps), it clears the flag and doubles its timer up to 5 s until a pass makes progress again, so it never spins or runs a fruitless pass ten times a second.
   - **A retry on a failed user fault.** When a frame allocation fails, the user fault path (Lock 1 only) calls reclaim and retries once.
     - The frame allocator never reclaims itself: page-cache fills allocate under Locks 4 and 5, and the CoW copy under Lock 1.
     - A page-cache fill that finds no frame returns `-ENOMEM` as today, after the pre-reclaim it already does before Lock 4.
@@ -6378,15 +6380,29 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 - **The fast path is lock-free.** Each watched inode keeps an atomic count of the watches on it. An operation on an inode with a zero count records nothing and never touches `INOTIFY_WATCHES`, so unwatched reads and writes cost one load.
   - A watch added while an operation is running may miss that operation's event, as with Linux, where a mark added mid-operation races the same way.
 - **Hooks.** Each operation Linux reports collects its events into a small on-stack list while it holds its locks.
-  - **Path operations** live in lumen-vfs's ops (`crates/lumen-vfs/src/ops.rs`): `create`/`open_inode` (`IN_CREATE`, `IN_OPEN`), `mkdir_at`, `mknod_at`, `symlink_at`, `link_at` (`IN_CREATE` on the directory, `IN_ATTRIB` on the inode), `unlink_at` and `rmdir` (`IN_DELETE` on the directory; `IN_ATTRIB` on an inode that keeps other links), and `rename_at2` (`IN_MOVED_FROM`/`IN_MOVED_TO` with one cookie, across directories too, plus `IN_MOVE_SELF`).
-  - **Data and attribute operations** live in each filesystem's `VfsInode` methods and the syscall layer (`vfs/ext4.rs`, `vfs/tmpfs.rs`, `syscall/io.rs`, `fd.rs`): `write` and `truncate` (`IN_MODIFY`), `setattr` (`IN_ATTRIB`), `read` (`IN_ACCESS`), and last close (`IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`).
-  - **Deletion:** `IN_DELETE_SELF`, then `IN_IGNORED`, is sent when an inode with no links loses its last reference, as Linux does at eviction. So an open-but-unlinked watched file keeps its watch, and its `IN_MODIFY` and `IN_CLOSE_WRITE` events, until its last close. Unmounting a filesystem also sends `IN_IGNORED`.
+  - **Path operations** live in lumen-vfs's ops (`crates/lumen-vfs/src/ops.rs`), which call the `VfsInode` methods:
+    - `open_inode` (`IN_OPEN`; `IN_CREATE` when it creates through `VfsInode::create`);
+    - `mkdir_at`, `mknod_at`, `symlink_at` (`IN_CREATE`);
+    - `link_at` (`IN_CREATE` on the directory, `IN_ATTRIB` on the inode);
+    - `unlink_at`, which also does `rmdir` through `remove_dir`: `IN_DELETE` on the parent, and for a file `IN_ATTRIB` on the inode on every unlink, its last link included (Linux's `fsnotify_link_count`);
+    - `rename_at2` (`IN_MOVED_FROM`/`IN_MOVED_TO` with one cookie, across directories too, plus `IN_MOVE_SELF`).
+  - **Data and attribute operations** live in each filesystem's `VfsInode` methods and the syscall layer (`kernel/src/vfs/{ext4,tmpfs}.rs`, `kernel/src/linux/syscall/{io,fd}.rs`):
+    - `write_at` and `truncate` (`IN_MODIFY`);
+    - `set_mode`, `set_owner` and `set_times` (`IN_ATTRIB`);
+    - `read_at` (`IN_ACCESS`);
+    - last close (`IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`).
+  - **Deletion:** `IN_DELETE_SELF`, then `IN_IGNORED`, is sent once the inode is gone from the user's view: no links, no open file (`open_count` 0) and no file mapping (`Mappers` empty). The watches' own references don't count.
+    - The condition is checked at three points with no lock 1–9b held: after `unlink_at` drops its locks, at last close, and after the last unmap's shootdown.
+    - When it holds, the hook delivers the two events, removes the inode's registry entries (9c) and drops the watches' `Arc`s, so the inode can then be freed.
+    - This is Linux's `fsnotify_inoderemove` at the last dentry reference with `i_nlink` 0 (not eviction; the mark's pin isn't counted), followed by `fsnotify_clear_marks_by_inode`.
+    - So an open-but-unlinked watched file keeps its watch, and its `IN_MODIFY` and `IN_CLOSE_WRITE` events, until its last close.
+    - Unmounting a filesystem also sends `IN_IGNORED`.
 - **Delivery comes after the locks drop.**
   - When the operation holds no lock numbered 1 through 9b (Lock 0 and level 00 may still be held), it looks its inodes up in `INOTIFY_WATCHES` (9c, cloning the watcher list) and delivers to each instance under that instance's lock (9d, `Inotify::deliver`).
   - Readers and subscribers are woken after 9d is released. So inotify never nests inside a VFS lock, and a lumen-inotify allocation never runs under a page-table or frame lock.
   - **Ordering:** delivery after the locks drop can reorder events from two racing operations on one directory (a create and an unlink of the same name may arrive as `IN_DELETE` before `IN_CREATE`). Linux orders them under the parent's `i_rwsem`. This is a deviation, recorded here; no runtime depends on the order of racing operations.
-- **Adding and removing watches takes two phases.** 9c and 9d are never held together.
-  - `inotify_add_watch` updates the instance (9d), then the registry (9c), then the inode's count.
+- **Adding and removing watches takes two phases.** 9c and 9d are never held together. One instance's adds and removes are serialized by its watch-change lock (a Lock 0, held across the whole `inotify_add_watch` or `inotify_rm_watch`, path lookup included).
+  - `inotify_add_watch` updates the instance (9d), then, only if lumen-inotify allocated a new wd (not for a mask change or a second path to an already watched inode), the registry (9c) and the inode's count.
   - `inotify_rm_watch` and `IN_ONESHOT` removal (lumen-inotify's `deliver` reports `removed`) undo them in reverse.
   - Registry entries are removed by (instance, wd), never by key, so a removal can't delete a watch another `add_watch` just made on the same inode.
 - **Reading never copies under a lock.** `read` decides the short-buffer `-EINVAL` before popping anything, and only when no event fits at all; with events already copied it returns their bytes. It then pops whole events into a kernel buffer under 9d, releases 9d, and copies out.
@@ -6399,9 +6415,12 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 
 **splice, `sendfile` and `copy_file_range` (C2; section 10's pipes).**
 - **One core:** `pipe::splice_core` moves bytes between a pipe and a file, socket or another pipe in chunks of at most 64 KiB, through a kernel bounce page. M10 doesn't share page-cache pages with pipes.
-- **Locking follows Linux** (`pipe_double_lock`, the pipe lock held across `iter_file_splice_write`):
+- **One pipe to itself is `-EINVAL`, checked before any lock** (both ends, or a FIFO opened twice, share one `PipeObject`), as Linux's `splice_pipe_to_pipe` and `do_tee`.
+- **Locking follows Linux** (`pipe_double_lock`, the pipe lock held across `iter_file_splice_write` and `splice_to_socket`):
   - **pipe ↔ file:** the pipe's Lock 0 is held across one chunk, and the file side's `OpenFile::pos` (also Lock 0) and its locks 1–9 are taken under it.
-  - **pipe → pipe and `tee`:** both pipe locks are taken in ascending `lock_id`.
+  - **pipe ↔ socket:** the pipe's Lock 0 is held across one chunk, and the socket's I/O lock (also Lock 0) is taken under it. For an `AF_UNIX` socket, its `UNIX_GC_GATE` admission (level 00d) is taken before the pipe's lock, as 00d requires.
+  - **pipe → pipe and `tee`:** both pipe locks are taken in ascending `PipeObject` address (pipes have no `lock_id`).
+  - **A tty** as either side is `-EINVAL` in M10 (a deviation: Linux splices to a tty). `Tty::lock` (9a) is never held with a Lock 0, and no runtime splices to a terminal.
   - These are the only exceptions to Lock 0's one-at-a-time rule (the lock-order table). No path takes a file's `pos` and then a pipe's lock, so they add no cycle.
   - A blocking wait releases every lock first, as a pipe read's does.
 - **Commit rule for each chunk, under those locks:**
@@ -6416,7 +6435,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - `vmsplice`: user iovecs to a pipe as a copy; `SPLICE_F_GIFT` ignored.
   - `sendfile`, which keeps its M9 behaviour plus #512's edges, and fixes the two `sendfile_test` cases Lumen fails:
     - `SendFileTest.Overflow`: an offset plus count past `LLONG_MAX` is `-EINVAL`, from `rw_verify_area`.
-    - `SendFileTest.SendFileToSelf`: in and out on the same file, which Linux allows. Today's same-descriptor handling keeps `pos` from being taken twice.
+    - `SendFileTest.SendFileToSelf`: in and out on the same file, which Linux allows. Today's read and write phases take `pos` one after the other, never both at once, and the same-descriptor check stops the shared offset being advanced twice.
   - `copy_file_range`: file to file through the page cache, with `-EXDEV` whenever source and destination are on different superblocks, as Linux v6.12 does for filesystems without `->copy_file_range` (`ext4` and `tmpfs` have none).
 - **`splice_test`'s 7 timeouts** today are blocked waits on the missing call. Each case's wait follows pipe readiness (section 10).
 
@@ -6441,7 +6460,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 
 | Label | Scope | Depends on | Owns (interfaces; tests) | Files | Sections |
 |---|---|---|---|---|---|
-| B0 | the skeleton | M9 done | `M10_SYSCALLS`, stubs for every new number, the `ENOSYS_BY_DECISION` additions; `harness:test_syscalls::test_m10_table_covers_the_census` | `kernel/src/linux/syscall/mod.rs`, `tools/harness/lumen_harness/syscalls.py`, `tests/harness/test_syscalls.py`, `tests/features/user.toml` | 8 |
+| B0 | the skeleton | M9 done | `M10_SYSCALLS`, stubs for every new number, the `ENOSYS_BY_DECISION` additions; `harness:test_syscalls::test_m10_table_covers_the_census` | `kernel/src/linux/mod.rs` (`M10_SYSCALLS`), `kernel/src/linux/syscall/mod.rs` (dispatch), `tools/harness/lumen_harness/syscalls.py`, `tests/harness/test_syscalls.py`, `tests/features/user.toml` | 8 |
 | B1 | VM: `mremap`, `madvise`, mlock accounting, `VmLck`/`VmPTE` | B0 | `AddressSpace::mremap`, `VmaFlags` (`DONTFORK`, `LOCKED`), the locked-bytes and page-table counts, the per-inode writable-shared-mapping count; `scenario:test_linux_vm::test_jit_mprotect_and_madvise_dontneed`, `scenario:test_linux_vm::test_mremap_mlock_and_dontfork`, `scenario:test_linux_vm::test_sparse_4gb_va_reservation`, ktests beside the code | `kernel/src/mm/user_vm.rs`, `crates/lumen-vm`, `kernel/src/linux/syscall/mem.rs`, `kernel/src/vfs/procfs.rs`, `tests/scenarios/test_linux_vm.py`, `tests/features/mm.toml` | 5, 8 |
 | B2 | memfd and seals | B0 | `memfd_create`, `Seals` on tmpfs inodes, `F_ADD_SEALS`/`F_GET_SEALS`; `scenario:test_linux_vm::test_memfd_seals`, ktests | `kernel/src/vfs/tmpfs.rs`, `kernel/src/linux/syscall/{mem,fd,lock}.rs`, `tests/scenarios/test_linux_vm.py`, `tests/features/fs.toml` | 8, 9 |
 | B3 | resource limits, `statm`, groups | B0 | `prlimit64` enforcement points (`RLIMIT_AS`, `DATA`, `MEMLOCK`, `FSIZE`), `getrlimit`/`setrlimit`, `getgroups`/`setgroups`, `/proc/<pid>/statm`; `scenario:test_linux_proc::test_rlimit_as_data_and_fsize` | `kernel/src/linux/process.rs`, `kernel/src/linux/syscall/*.rs`, `kernel/src/vfs/procfs.rs`, `tests/scenarios/test_linux_proc.py`, `tests/features/process.toml` | 8, 9 |
@@ -6458,7 +6477,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 D1–D4's dependencies follow the census:
 - go calls `madvise` (B1), `getrlimit` (B3), and `fallocate` and `copy_file_range` (C2). Its `tgkill(SIGURG)` preemption and ucontext needs are already built, and it calls no inotify.
 - node calls `mremap` and `madvise` (B1), `getgroups` (B3), `pwritev` (C2) and inotify (C1), and no memfd.
-- rust/cargo calls `madvise` (B1); the limits it reads and its one `RLIMIT_STACK` write work today.
+- rust/cargo calls `madvise` (B1); the limits it reads and its `RLIMIT_STACK` writes (4) work today.
 - The C++ build calls `mremap` (B1).
 
 No D gate depends on B5: A3's fixtures exert no memory pressure, so the reclaim gate tests B5 alone.
@@ -10654,8 +10673,11 @@ order: a lock may be taken while holding only locks above it.
        waits are uninterruptible, bounded by one exclusive walk once readers drain.
  0. Locks held across a whole call, user copies included (SleepMutex), one
     at a time (M10's splice core is the exception: a pipe's lock, then a
-    file's OpenFile::pos, or two pipe locks in ascending lock_id; nothing
-    takes a pos and then a pipe lock; section 8's M10 subsection): OpenFile::pos (a B8 addition beside offset; a read, write,
+    file's OpenFile::pos or a socket's I/O lock, or two pipe locks in
+    ascending PipeObject address; for AF_UNIX, UNIX_GC_GATE admission is
+    taken before the pipe's lock; nothing takes a pos or a socket lock and
+    then a pipe lock; an inotify instance's watch-change lock is a Lock 0
+    too; section 8's M10 subsection): OpenFile::pos (a B8 addition beside offset; a read, write,
     readv, writev, lseek or getdents64 of a regular file, a directory or a
     procfs file: Linux's f_pos_lock) or PipeObject::pipe (a pipe or FIFO,
     lumen-pipe's contract), or, from M9, a socket's I/O lock: an
@@ -14897,12 +14919,12 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     - D5's gVisor mm/signal suite (`test_conformance::test_gvisor_mm_suite`, which replaces ROADMAP's earlier `test_gvisor_mm_and_signal_suite`).
 - **Busy-host rule.** Every M10 scenario asserts outcomes and floors only (CLAUDE.md):
   - for each D gate, the build completes and the program prints what it should:
-    - D1: `go test` passes, and the built binary's loopback HTTP server answers its client and its goroutines report.
-    - D2: `cargo build --offline --locked` finishes, and the binary prints the proc-macro's and the build script's values.
+    - D1: `go run` prints its line (`test_go_run_smoke`); `go test` passes, and the built binary's loopback HTTP server answers its client and its goroutines report.
+    - D2: `rustc` compiles the one-file program and it prints its line (`test_rustc_tiny_smoke`); `cargo build --offline --locked` finishes, and the binary prints the proc-macro's and the build script's values.
     - D3: `node -e` prints, `npm install --offline` installs the tarball and `npm test` passes, and the V8/WebAssembly/worker script and the loopback `http` exchange print their results.
     - D4: the C++20 library and program link and print the expected result.
   - a fault handled at the RIP the handler set;
-  - `Cached` rising above the old fixed 32 MiB under the reclaim gate's load.
+  - under the reclaim gate's load, `Cached` minus `Shmem` rising above both the old fixed 64 MiB hard cap and `MemTotal/16` (section 8's rule).
 
   No wall-time ceiling and no throughput range. Wall times and peak sizes are reported in the heavy job's artifacts (A3's and A5's JSON schemas), not asserted.
 - **Fixtures.** D1–D4 use #581's offline sources, nothing fetched at test time:
