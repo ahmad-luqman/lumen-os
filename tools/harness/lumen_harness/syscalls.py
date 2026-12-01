@@ -308,6 +308,8 @@ _CUT_OFF = re.compile(r"^\s*<unfinished \.\.\.>(?=\))")
 _COMPLETE = re.compile(r"^(\w+)\((.*)\)\s+=\s+(\S+)(?:\s+(.*))?$")
 # An errno name, underscores included (`ERESTART_RESTARTBLOCK`).
 _ERRNO = re.compile(r"^(E[A-Z0-9_]+)\b")
+# Unknown/kernel-internal errnos have no symbolic name in strace -X raw.
+_NUMERIC_ERRNO = re.compile(r"^\(errno ([0-9]+)\)$")
 
 
 def split_args(text: str) -> list[str]:
@@ -357,7 +359,7 @@ def parse_trace(lines: Iterable[str]) -> list[Call]:
     call while one is pending. A census that skipped what it couldn't read
     would understate the workloads.
 
-    `rt_sigreturn`'s return value is the register it restores (the
+    `rt_sigreturn`/`sigreturn`'s return value is the register it restores (the
     interrupted code's result, `-1 EINTR` after a call a handler cut short),
     never an error of its own, so it gets no errno."""
     pending: dict[str, tuple[str, str]] = {}
@@ -394,16 +396,16 @@ def parse_trace(lines: Iterable[str]) -> list[Call]:
             raise CensusError(f"pid {pid}: not a completed syscall: {rest!r}")
         name, args, ret, note = c.groups()
         errno = None
-        if ret in ("-1", "?"):
+        if name not in ("rt_sigreturn", "sigreturn") and ret in ("-1", "?"):
             # -1 always carries an errno; ? carries one or nothing (exit_group).
-            if e := _ERRNO.match(note or ""):
+            if (e := _ERRNO.match(note or "")) or (
+                ret == "-1" and (e := _NUMERIC_ERRNO.match(note or ""))
+            ):
                 errno = e.group(1)
             elif ret == "-1":
                 raise CensusError(f"pid {pid}: no errno after -1: {rest!r}")
             elif note:
                 raise CensusError(f"pid {pid}: not an errno after ?: {rest!r}")
-        if name == "rt_sigreturn":
-            errno = None
         calls.append(Call(name, split_args(args), ret, errno))
     for name, partial in pending.values():
         calls.append(Call(name, split_args(_trimmed(partial)), "?", None))

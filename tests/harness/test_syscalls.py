@@ -1306,7 +1306,11 @@ M10_TRACE = """\
 
 
 def test_m10_census_parses(tmp_path):
-    (tmp_path / "node-npm.strace").write_text(M10_TRACE)
+    trace = M10_TRACE + """\
+240 rt_sigreturn({mask=[]})       = -1 (errno 638)
+240 read(3, 0x700000, 1) = -1 (errno 638)
+"""
+    (tmp_path / "node-npm.strace").write_text(trace)
     (tmp_path / "go.strace").write_text(M10_TRACE.splitlines()[0] + "\n")
     _write_meta(tmp_path)
     output = tmp_path / "m10-census.toml"
@@ -1366,9 +1370,21 @@ def test_m10_census_parses(tmp_path):
     }.items():
         assert calls[name]["errors"] == {error: 1}
     assert calls["sigaltstack"]["calls"] == 2
+    assert calls["rt_sigreturn"]["calls"] == 1
+    assert "errors" not in calls["rt_sigreturn"]
+    assert calls["read"]["errors"] == {"638": 1}
+    # Legacy sigreturn is parsed too, though it is not an x86-64 census syscall.
+    signal_returns = parse_trace(
+        [
+            f"240 {name}({{mask=[]}}) = {result}"
+            for name in ("rt_sigreturn", "sigreturn")
+            for result in ("-1 (errno 638)", "-1 EINTR (Interrupted system call)", "-1", "?", "0")
+        ]
+    )
+    assert all(call.errno is None for call in signal_returns)
     # Determinism across input ordering, not just repeated execution.
     traces = {
-        "node-npm": parse_trace(M10_TRACE.splitlines()),
+        "node-npm": parse_trace(trace.splitlines()),
         "go": parse_trace(M10_TRACE.splitlines()[:1]),
     }
     assert render_toml(data["meta"], census(traces), "M10") == text
