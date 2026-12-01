@@ -37,12 +37,81 @@ impl ThreadInit {
     pub const ROOT: Self = Self { blocked: Blocked::EMPTY, alt_stack: AltStack::DISABLED };
 }
 
+/// Number of Linux resource limit slots (`RLIM_NLIMITS == 16`).
+pub const RLIM_NLIMITS: usize = general::RLIM_NLIMITS as usize;
+
 /// Which per-process resource limit [`Process::rlimit`] reads or updates.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RlimitKind {
-    Stack,
-    Nproc,
-    Nofile,
+    Cpu = 0,
+    Fsize = 1,
+    Data = 2,
+    Stack = 3,
+    Core = 4,
+    Rss = 5,
+    Nproc = 6,
+    Nofile = 7,
+    Memlock = 8,
+    As = 9,
+    Locks = 10,
+    Sigpending = 11,
+    Msgqueue = 12,
+    Nice = 13,
+    Rtprio = 14,
+    Rttime = 15,
+}
+
+const _: () = {
+    assert!(RLIM_NLIMITS == 16);
+    assert!(RlimitKind::Cpu as u32 == general::RLIMIT_CPU);
+    assert!(RlimitKind::Fsize as u32 == general::RLIMIT_FSIZE);
+    assert!(RlimitKind::Data as u32 == general::RLIMIT_DATA);
+    assert!(RlimitKind::Stack as u32 == general::RLIMIT_STACK);
+    assert!(RlimitKind::Core as u32 == general::RLIMIT_CORE);
+    assert!(RlimitKind::Rss as u32 == general::RLIMIT_RSS);
+    assert!(RlimitKind::Nproc as u32 == general::RLIMIT_NPROC);
+    assert!(RlimitKind::Nofile as u32 == general::RLIMIT_NOFILE);
+    assert!(RlimitKind::Memlock as u32 == general::RLIMIT_MEMLOCK);
+    assert!(RlimitKind::As as u32 == general::RLIMIT_AS);
+    assert!(RlimitKind::Locks as u32 == general::RLIMIT_LOCKS);
+    assert!(RlimitKind::Sigpending as u32 == general::RLIMIT_SIGPENDING);
+    assert!(RlimitKind::Msgqueue as u32 == general::RLIMIT_MSGQUEUE);
+    assert!(RlimitKind::Nice as u32 == general::RLIMIT_NICE);
+    assert!(RlimitKind::Rtprio as u32 == general::RLIMIT_RTPRIO);
+    assert!(RlimitKind::Rttime as u32 == general::RLIMIT_RTTIME);
+};
+
+impl RlimitKind {
+    const ALL: [Self; RLIM_NLIMITS] = [
+        Self::Cpu,
+        Self::Fsize,
+        Self::Data,
+        Self::Stack,
+        Self::Core,
+        Self::Rss,
+        Self::Nproc,
+        Self::Nofile,
+        Self::Memlock,
+        Self::As,
+        Self::Locks,
+        Self::Sigpending,
+        Self::Msgqueue,
+        Self::Nice,
+        Self::Rtprio,
+        Self::Rttime,
+    ];
+
+    /// Decode a Linux `RLIMIT_*` resource number in `0..RLIM_NLIMITS`.
+    pub const fn from_raw(raw: u32) -> Option<Self> {
+        let idx = raw as usize;
+        if idx < Self::ALL.len() { Some(Self::ALL[idx]) } else { None }
+    }
+
+    #[inline]
+    const fn index(self) -> usize {
+        self as usize
+    }
 }
 
 /// A validated soft/hard resource limit pair (`soft <= hard`).
@@ -55,6 +124,10 @@ pub struct Rlimit {
 impl Rlimit {
     /// Unlimited (`RLIM_INFINITY` for both soft and hard).
     pub const INFINITY: Self = Self { soft: u64::MAX, hard: u64::MAX };
+
+    /// Default `RLIMIT_STACK`: matches [`lumen_vm::StackLimit::DEFAULT`].
+    pub const DEFAULT_STACK: Self =
+        Self { soft: lumen_vm::StackLimit::DEFAULT.soft(), hard: lumen_vm::StackLimit::DEFAULT.hard() };
 
     /// Default `RLIMIT_NOFILE`: both soft and hard equal the FD table ceiling.
     pub const DEFAULT_NOFILE: Self = Self { soft: lumen_vfs::MAX_FDS as u64, hard: lumen_vfs::MAX_FDS as u64 };
@@ -77,56 +150,55 @@ impl Rlimit {
 /// across `fork` and preserved across `execve`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Rlimits {
-    stack: lumen_vm::StackLimit,
-    nproc: Rlimit,
-    nofile: Rlimit,
+    slots: [Rlimit; RLIM_NLIMITS],
 }
 
 impl Rlimits {
-    pub(super) const DEFAULT: Self =
-        Self { stack: lumen_vm::StackLimit::DEFAULT, nproc: Rlimit::INFINITY, nofile: Rlimit::DEFAULT_NOFILE };
+    pub(super) const DEFAULT: Self = {
+        let mut slots = [Rlimit::INFINITY; RLIM_NLIMITS];
+        slots[RlimitKind::Stack.index()] = Rlimit::DEFAULT_STACK;
+        slots[RlimitKind::Nofile.index()] = Rlimit::DEFAULT_NOFILE;
+        Self { slots }
+    };
+
+    pub(super) const fn get(self, kind: RlimitKind) -> Rlimit {
+        self.slots[kind.index()]
+    }
 
     pub(super) const fn nproc(self) -> Rlimit {
-        self.nproc
+        self.get(RlimitKind::Nproc)
     }
 
     pub(super) const fn nofile(self) -> Rlimit {
-        self.nofile
+        self.get(RlimitKind::Nofile)
+    }
+
+    pub(super) const fn vm_limits(self) -> lumen_vm::VmLimits {
+        let data = self.get(RlimitKind::Data);
+        lumen_vm::VmLimits {
+            rlimit_as: self.get(RlimitKind::As).soft(),
+            rlimit_data_cur: data.soft(),
+            rlimit_data_max: data.hard(),
+        }
     }
 
     /// Read or atomically replace `kind`, returning the previous pair.
+    ///
     /// Enforces `hard <= MAX_FDS` (`EPERM`, matching Linux's `sysctl_nr_open`
-    /// ceiling) on `RLIMIT_NOFILE` writes so no kernel caller can store an
-    /// out-of-range limit.
-    pub(super) fn exchange(&mut self, kind: RlimitKind, new: Option<Rlimit>) -> Result<Rlimit, u32> {
-        match kind {
-            RlimitKind::Stack => {
-                let old = Rlimit { soft: self.stack.soft(), hard: self.stack.hard() };
-                if let Some(new) = new {
-                    self.stack = lumen_vm::StackLimit::new(new.soft, new.hard).expect("Rlimit guarantees soft <= hard");
-                }
-                Ok(old)
+    /// ceiling) on `RLIMIT_NOFILE` writes and refuses raising the hard limit
+    /// unless `is_root` (`CAP_SYS_RESOURCE`, `EPERM`).
+    pub(super) fn exchange(&mut self, kind: RlimitKind, new: Option<Rlimit>, is_root: bool) -> Result<Rlimit, u32> {
+        let old = self.slots[kind.index()];
+        if let Some(new) = new {
+            if !is_root && new.hard > old.hard {
+                return Err(errno::EPERM);
             }
-            RlimitKind::Nproc => {
-                let old = self.nproc;
-                if let Some(new) = new {
-                    self.nproc = new;
-                }
-                Ok(old)
+            if kind == RlimitKind::Nofile && new.hard > lumen_vfs::MAX_FDS as u64 {
+                return Err(errno::EPERM);
             }
-            RlimitKind::Nofile => {
-                if let Some(new) = new
-                    && new.hard > lumen_vfs::MAX_FDS as u64
-                {
-                    return Err(errno::EPERM);
-                }
-                let old = self.nofile;
-                if let Some(new) = new {
-                    self.nofile = new;
-                }
-                Ok(old)
-            }
+            self.slots[kind.index()] = new;
         }
+        Ok(old)
     }
 }
 
@@ -707,6 +779,15 @@ impl Process {
         next
     }
 
+    /// Pending signals visible to `tid` (its private queue unioned with the
+    /// process's shared queue), without dequeuing.
+    #[cfg(feature = "ktest")]
+    pub fn thread_pending_signals(&self, tid: u32) -> SigSet {
+        let state = self.signal.lock();
+        let thread = state.threads.get(&tid).expect("ktest signal tid");
+        state.pending.pending(thread.slot).expect("ktest signal slot")
+    }
+
     /// Job-control stops recheck the dequeue mark after the orphan check;
     /// a racing continue clears it, preventing a late stop of the group.
     pub fn start_job_stop(&self, tid: u32, sig: Signal) {
@@ -867,21 +948,36 @@ pub fn current_pending() -> SigSet {
     SigSet(pending.0 & thread.blocked.set().0)
 }
 
+/// Build Linux `SEND_SIG_NOINFO` siginfo (`si_code = SI_USER`, `si_pid = pid`,
+/// `si_uid = 0`, as `send_sig` -> `do_send_sig_info` produces).
+fn self_siginfo(sig: Signal, pid: u32) -> SigInfo {
+    debug_assert!(!sig.is_realtime());
+    let mut bytes = [0; 128];
+    bytes[8..12].copy_from_slice(&(general::SI_USER as i32).to_le_bytes());
+    bytes[16..20].copy_from_slice(&pid.to_le_bytes());
+    // Lumen currently has only uid 0, as sys_kill's sender_info does.
+    SigInfo::from_user(sig, bytes)
+}
+
 /// Queue a standard signal on the calling thread (`SIGPIPE` from `pipe_write`),
 /// honouring `SIG_IGN` and the thread's blocked mask (Linux `send_sig`).
 pub fn send_current_signal(sig: Signal) {
     let me = current_thread();
-    debug_assert!(!sig.is_realtime());
-    let mut bytes = [0; 128];
-    bytes[8..12].copy_from_slice(&(general::SI_USER as i32).to_le_bytes());
-    bytes[16..20].copy_from_slice(&me.process().pid().to_le_bytes());
-    // Lumen currently has only uid 0, as sys_kill's sender_info does.
-    let info = SigInfo::from_user(sig, bytes);
+    let info = self_siginfo(sig, me.process().pid());
     me.process()
         .signal
         .lock()
         .send(Some(me.tid()), info, SenderClass::SiUser)
         .expect("current thread is linked and standard signals cannot exhaust the queue");
+}
+
+/// Queue a process-directed standard signal on the calling thread's process
+/// (`SIGXFSZ` from `RLIMIT_FSIZE`, matching Linux v6.12 `send_sig` ->
+/// `send_sig_info(SEND_SIG_NOINFO)` -> `do_send_sig_info(..., PIDTYPE_TGID)`).
+pub fn send_current_process_signal(sig: Signal) {
+    let me = current_process();
+    let info = self_siginfo(sig, me.pid());
+    me.signal.lock().send(None, info, SenderClass::SiUser).expect("process-directed standard signal cannot fail");
 }
 
 crate::ktest!(

@@ -319,6 +319,12 @@ pub struct Vma {
     pub end: u64,
     pub prot: Prot,
     pub backing: Backing,
+    /// Whether this VMA is (a split piece of) the `exec`-created user stack
+    /// reservation (charged by its committed low-water mark rather than its
+    /// full reservation, and excluded from `RLIMIT_DATA`). User `mmap`s placed
+    /// inside `[stack_bottom, USER_STACK_TOP)` have `is_stack == false`, never
+    /// coalesce with the stack reservation, and are charged in full.
+    pub is_stack: bool,
 }
 
 impl Vma {
@@ -349,7 +355,7 @@ impl Vma {
             return None;
         }
         match self.backing.advance(sub_start - self.start) {
-            Some(backing) => Some(Self { start: sub_start, end: sub_end, prot, backing }),
+            Some(backing) => Some(Self { start: sub_start, end: sub_end, prot, backing, is_stack: self.is_stack }),
             None => None,
         }
     }
@@ -357,7 +363,11 @@ impl Vma {
     /// Can `self` coalesce with an immediately following VMA `next`
     /// (`self.end == next.start`)?
     pub const fn can_merge_with(&self, next: &Self) -> bool {
-        if self.start >= self.end || self.end != next.start || self.prot.0 != next.prot.0 {
+        if self.start >= self.end
+            || self.end != next.start
+            || self.prot.0 != next.prot.0
+            || self.is_stack != next.is_stack
+        {
             return false;
         }
         match (self.backing, next.backing) {
@@ -399,6 +409,73 @@ impl fmt::Display for VmError {
             VmError::Access => "permission denied",
         })
     }
+}
+
+/// Resource limits enforced on virtual-memory growth (`RLIMIT_AS` and
+/// `RLIMIT_DATA`, matching Linux v6.12 `may_expand_vm` and `check_data_rlimit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmLimits {
+    /// Soft `RLIMIT_AS` (`u64::MAX` for unlimited).
+    pub rlimit_as: u64,
+    /// Soft `RLIMIT_DATA` (`u64::MAX` for unlimited).
+    pub rlimit_data_cur: u64,
+    /// Hard `RLIMIT_DATA` (`u64::MAX` for unlimited), used for Linux's
+    /// `may_expand_vm` Valgrind workaround when `rlimit_data_cur == 0`.
+    pub rlimit_data_max: u64,
+}
+
+impl VmLimits {
+    /// No virtual-memory or data limit enforced.
+    pub const UNLIMITED: Self = Self { rlimit_as: u64::MAX, rlimit_data_cur: u64::MAX, rlimit_data_max: u64::MAX };
+}
+
+/// Bounds of a process's user stack reservation `[bottom, USER_STACK_TOP)` and
+/// its committed low-water mark `committed` (`bottom <= committed <= USER_STACK_TOP`).
+///
+/// Only the committed extent `[committed, USER_STACK_TOP)` is charged to
+/// `RLIMIT_AS` and `/proc/<pid>/statm` (matching Linux's grown stack rather
+/// than Lumen's full reservation VMA).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StackBounds {
+    pub bottom: u64,
+    pub committed: u64,
+}
+
+impl StackBounds {
+    /// No committed stack pages (e.g. an empty address space before `exec`).
+    pub const EMPTY: Self = Self { bottom: USER_STACK_BOTTOM, committed: USER_STACK_TOP };
+
+    pub const fn new(bottom: u64, committed: u64) -> Self {
+        Self { bottom, committed }
+    }
+}
+
+/// Linux v6.12 `is_data_mapping`: every private writable mapping that is not a
+/// stack counts against `RLIMIT_DATA` (anonymous and file-backed alike).
+#[inline]
+pub const fn is_data_mapping(prot: Prot, backing: Backing, is_stack: bool) -> bool {
+    prot.write() && !backing.is_shared() && !is_stack
+}
+
+/// Whether `vma` counts against `RLIMIT_DATA` (Linux v6.12 `is_data_mapping`).
+#[inline]
+pub const fn is_data_vma(vma: &Vma) -> bool {
+    is_data_mapping(vma.prot, vma.backing, vma.is_stack)
+}
+
+/// First charged address of `vma`: for a stack reservation VMA, clamped up to
+/// `stack.committed`; for every other VMA, `vma.start`.
+#[inline]
+pub const fn charged_start(vma: &Vma, stack: StackBounds) -> u64 {
+    if vma.is_stack && stack.committed > vma.start { stack.committed } else { vma.start }
+}
+
+/// Virtual bytes of `vma` charged to `RLIMIT_AS` and `/proc/<pid>/statm`:
+/// for a stack reservation VMA only its committed extent
+/// `[max(start, committed), end)` counts; every other VMA counts its full length.
+#[inline]
+pub const fn vma_charged_len(vma: &Vma, stack: StackBounds) -> u64 {
+    vma.end.saturating_sub(charged_start(vma, stack))
 }
 
 /// Placement policy for [`VmaMap::map_anon`].
@@ -502,9 +579,107 @@ impl VmaMap {
         if cursor >= USER_MIN && cursor - USER_MIN >= len { Some(cursor - len) } else { None }
     }
 
+    /// Total charged virtual bytes across every VMA in this table (stack VMAs
+    /// count only their committed extent `[stack.committed, USER_STACK_TOP)`).
+    pub fn total_bytes(&self, stack: StackBounds) -> u64 {
+        self.vmas.values().fold(0u64, |acc, v| acc.saturating_add(vma_charged_len(v, stack)))
+    }
+
+    /// Total mapped bytes in VMAs that satisfy Linux's `is_data_mapping`
+    /// (private writable non-stack mappings, file-backed included).
+    pub fn data_bytes(&self) -> u64 {
+        self.vmas.values().fold(0u64, |acc, v| if is_data_vma(v) { acc.saturating_add(v.len()) } else { acc })
+    }
+
+    /// Charged bytes of existing VMAs overlapping `[start, end)` (every
+    /// replaced page counts, data and non-data alike, clipped to `[start, end)`
+    /// and to the committed extent for stack reservation VMAs).
+    pub fn overlap_bytes(&self, start: u64, end: u64, stack: StackBounds) -> u64 {
+        let mut total = 0u64;
+        for vma in self.overlapping(start, end) {
+            let lo = charged_start(vma, stack).max(start);
+            let hi = vma.end.min(end);
+            total = total.saturating_add(hi.saturating_sub(lo));
+        }
+        total
+    }
+
+    /// Enforce `RLIMIT_AS` and `RLIMIT_DATA` (Linux v6.12 `mm/mmap.c::may_expand_vm`)
+    /// for adding `add_bytes` (page-aligned) of a mapping with data-mapping
+    /// status `is_data`, optionally replacing existing mappings in `replace`.
+    ///
+    /// Matches Linux `mmap_region`'s `may_expand_vm(vm_flags, pglen - vms.nr_pages)`:
+    /// every replaced page in `replace` (data and non-data alike) is subtracted
+    /// from `add_bytes` before checking both `RLIMIT_AS` and `RLIMIT_DATA`.
+    pub fn check_expand(
+        &self,
+        limits: VmLimits,
+        stack: StackBounds,
+        add_bytes: u64,
+        is_data: bool,
+        replace: Option<(u64, u64)>,
+    ) -> Result<(), VmError> {
+        let check_as = limits.rlimit_as != u64::MAX;
+        let check_data = is_data && limits.rlimit_data_cur != u64::MAX;
+        if !check_as && !check_data {
+            return Ok(());
+        }
+        let replaced = replace.map_or(0, |(s, e)| self.overlap_bytes(s, e, stack));
+        let net_add = add_bytes.saturating_sub(replaced);
+        if check_as {
+            let new_total = self.total_bytes(stack).checked_add(net_add).ok_or(VmError::NoMem)?;
+            if new_total / PAGE_SIZE > limits.rlimit_as / PAGE_SIZE {
+                return Err(VmError::NoMem);
+            }
+        }
+        if check_data {
+            let new_data = self.data_bytes().checked_add(net_add).ok_or(VmError::NoMem)?;
+            let new_data_pages = new_data / PAGE_SIZE;
+            if new_data_pages > limits.rlimit_data_cur / PAGE_SIZE {
+                // Linux v6.12 `mm/mmap.c::may_expand_vm` Valgrind workaround:
+                // soft `RLIMIT_DATA == 0` permits `mmap`/`mremap`/`mprotect`
+                // growth up to the hard limit while `brk` still refuses via
+                // `check_data_rlimit`.
+                let valgrind_ok = limits.rlimit_data_cur == 0 && new_data_pages <= limits.rlimit_data_max / PAGE_SIZE;
+                if !valgrind_ok {
+                    return Err(VmError::NoMem);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Enforce `RLIMIT_AS` and `RLIMIT_DATA` for growing or duplicating `vma`
+    /// by `grow_bytes` (page-aligned) in `mremap`, optionally replacing
+    /// `replace` (`MREMAP_FIXED`).
+    pub fn check_mremap_growth(
+        &self,
+        limits: VmLimits,
+        stack: StackBounds,
+        vma: &Vma,
+        grow_bytes: u64,
+        replace: Option<(u64, u64)>,
+    ) -> Result<(), VmError> {
+        self.check_expand(limits, stack, grow_bytes, is_data_vma(vma), replace)
+    }
+
     /// Map a region of `len` bytes (rounded up to [`PAGE_SIZE`]) backed by
     /// `backing` with protection `prot` according to `place`.
     pub fn map(&mut self, place: MapPlace, len: u64, prot: Prot, backing: Backing) -> Result<Mapped, VmError> {
+        self.map_with_limits(place, len, prot, backing, VmLimits::UNLIMITED, StackBounds::EMPTY)
+    }
+
+    /// Like [`Self::map`], enforcing `limits` (`RLIMIT_AS` and `RLIMIT_DATA`)
+    /// before mutating the table.
+    pub fn map_with_limits(
+        &mut self,
+        place: MapPlace,
+        len: u64,
+        prot: Prot,
+        backing: Backing,
+        limits: VmLimits,
+        stack: StackBounds,
+    ) -> Result<Mapped, VmError> {
         if len == 0 {
             return Err(VmError::InvalidRange);
         }
@@ -518,15 +693,13 @@ impl VmaMap {
             }
         }
 
-        match place {
+        let (start, end, replace) = match place {
             MapPlace::Fixed(addr) => {
                 let end = validate_user_range(addr, aligned_len)?;
                 if matches!(backing, Backing::File(fm) if prot.write() && !fm.may_write) {
                     return Err(VmError::Access);
                 }
-                let unmapped = self.unmap_range_unchecked(addr, end);
-                self.insert_and_merge(Vma { start: addr, end, prot, backing });
-                Ok(Mapped { start: addr, end, unmapped })
+                (addr, end, Some((addr, end)))
             }
             MapPlace::FixedNoReplace(addr) => {
                 let end = validate_user_range(addr, aligned_len)?;
@@ -536,8 +709,7 @@ impl VmaMap {
                 if self.overlaps(addr, end) {
                     return Err(VmError::Exists);
                 }
-                self.insert_and_merge(Vma { start: addr, end, prot, backing });
-                Ok(Mapped { start: addr, end, unmapped: Vec::new() })
+                (addr, end, None)
             }
             MapPlace::Hint(opt_addr) => {
                 if matches!(backing, Backing::File(fm) if prot.write() && !fm.may_write) {
@@ -552,11 +724,30 @@ impl VmaMap {
                     })
                     .or_else(|| self.find_free_top_down(aligned_len, MMAP_TOP))
                     .ok_or(VmError::NoMem)?;
-                let end = start + aligned_len;
-                self.insert_and_merge(Vma { start, end, prot, backing });
-                Ok(Mapped { start, end, unmapped: Vec::new() })
+                (start, start + aligned_len, None)
             }
+        };
+
+        let vma = Vma { start, end, prot, backing, is_stack: false };
+        self.check_expand(limits, stack, aligned_len, is_data_vma(&vma), replace)?;
+        let unmapped = if replace.is_some() { self.unmap_range_unchecked(start, end) } else { Vec::new() };
+        self.insert_and_merge(vma);
+        Ok(Mapped { start, end, unmapped })
+    }
+
+    /// Register the `exec`-created user stack reservation `[start, start + len)`
+    /// (`is_stack == true`). Refuses overlapping mappings with [`VmError::Exists`].
+    pub fn map_stack(&mut self, start: u64, len: u64, prot: Prot) -> Result<u64, VmError> {
+        if len == 0 {
+            return Err(VmError::InvalidRange);
         }
+        let aligned_len = align_up_page(len).ok_or(VmError::InvalidRange)?;
+        let end = validate_user_range(start, aligned_len)?;
+        if self.overlaps(start, end) {
+            return Err(VmError::Exists);
+        }
+        self.insert_and_merge(Vma { start, end, prot, backing: Backing::Anonymous { shared: false }, is_stack: true });
+        Ok(start)
     }
 
     /// Map a private anonymous region of `len` bytes (rounded up to [`PAGE_SIZE`])
@@ -608,6 +799,20 @@ impl VmaMap {
     /// `start` is page-aligned. Splits partial VMAs (advancing file offsets)
     /// and coalesces adjacent compatible VMAs.
     pub fn protect(&mut self, start: u64, len: u64, prot: Prot) -> Result<(), VmError> {
+        self.protect_with_limits(start, len, prot, VmLimits::UNLIMITED, StackBounds::EMPTY)
+    }
+
+    /// Like [`Self::protect`], enforcing `RLIMIT_DATA` (Linux v6.12
+    /// `mprotect_fixup` -> `may_expand_vm`) when changing non-data pages into
+    /// private writable non-stack pages.
+    pub fn protect_with_limits(
+        &mut self,
+        start: u64,
+        len: u64,
+        prot: Prot,
+        limits: VmLimits,
+        stack: StackBounds,
+    ) -> Result<(), VmError> {
         if !is_page_aligned(start) {
             return Err(VmError::Misaligned);
         }
@@ -632,6 +837,22 @@ impl VmaMap {
         }
         if covered < end {
             return Err(VmError::NoMem);
+        }
+
+        // Charge pages newly becoming data mappings against `RLIMIT_DATA`
+        // (Linux v6.12 `mm/mprotect.c::mprotect_fixup` -> `may_expand_vm`).
+        let mut added_data = 0u64;
+        for &vma in &to_update {
+            let mid_start = vma.start.max(start);
+            let mid_end = vma.end.min(end);
+            let new_vma = Vma { start: mid_start, end: mid_end, prot, backing: vma.backing, is_stack: vma.is_stack };
+            if is_data_vma(&new_vma) && !is_data_vma(&vma) {
+                added_data = added_data.saturating_add(mid_end - mid_start);
+            }
+        }
+        if added_data > 0 {
+            let data_only = VmLimits { rlimit_as: u64::MAX, ..limits };
+            self.check_expand(data_only, stack, added_data, true, None)?;
         }
 
         for vma in &to_update {
@@ -734,6 +955,7 @@ pub struct Brk {
     current: u64,
     mapped_end: u64,
     limit: u64,
+    elf_data_len: u64,
 }
 
 impl Brk {
@@ -746,13 +968,19 @@ impl Brk {
     /// Start a program break at page-aligned `initial` with an explicit
     /// page-aligned upper `limit` (`USER_MIN <= initial <= limit <= USER_MAX`).
     pub fn with_limit(initial: u64, limit: u64) -> Result<Self, VmError> {
+        Self::with_limit_and_data(initial, limit, 0)
+    }
+
+    /// Like [`Self::with_limit`], also recording the loaded ELF's static data
+    /// span (`end_data - start_data`) for Linux's `check_data_rlimit`.
+    pub fn with_limit_and_data(initial: u64, limit: u64, elf_data_len: u64) -> Result<Self, VmError> {
         if !is_page_aligned(initial) || !is_page_aligned(limit) {
             return Err(VmError::Misaligned);
         }
         if initial < USER_MIN || limit > USER_MAX || initial > limit {
             return Err(VmError::InvalidRange);
         }
-        Ok(Self { initial, current: initial, mapped_end: initial, limit })
+        Ok(Self { initial, current: initial, mapped_end: initial, limit, elf_data_len })
     }
 
     pub const fn initial(&self) -> u64 {
@@ -781,6 +1009,14 @@ impl Brk {
     /// - Grows/shrinks backing page-aligned `RW-` anonymous VMAs only when
     ///   `align_up_page(addr)` crosses a page boundary.
     pub fn set(&mut self, vmas: &mut VmaMap, addr: u64) -> BrkChange {
+        self.set_with_limits(vmas, addr, VmLimits::UNLIMITED, StackBounds::EMPTY)
+    }
+
+    /// Move the program break to `addr`, enforcing `RLIMIT_DATA`
+    /// (`check_data_rlimit` before the shrink/grow split, plus `may_expand_vm`
+    /// on page growth) and `RLIMIT_AS`. On limit refusal, leaves `current` and
+    /// `vmas` unchanged.
+    pub fn set_with_limits(&mut self, vmas: &mut VmaMap, addr: u64, limits: VmLimits, stack: StackBounds) -> BrkChange {
         let unchanged = |cur| BrkChange { current: cur, succeeded: false, unmapped: Vec::new() };
         if addr < self.initial {
             return unchanged(self.current);
@@ -792,8 +1028,21 @@ impl Brk {
             return unchanged(self.current);
         }
 
+        if limits.rlimit_data_cur != u64::MAX {
+            // Linux v6.12 `include/linux/mm.h::check_data_rlimit` (called by
+            // `mm/mmap.c::__do_sys_brk` before the shrink/grow split):
+            // `(brk - start_brk) + (end_data - start_data) > rlim`, with no
+            // Valgrind zero-limit exemption.
+            if (addr - self.initial).saturating_add(self.elf_data_len) > limits.rlimit_data_cur {
+                return unchanged(self.current);
+            }
+        }
+
         if new_page_end > self.mapped_end {
             let grow = new_page_end - self.mapped_end;
+            if vmas.check_expand(limits, stack, grow, true, None).is_err() {
+                return unchanged(self.current);
+            }
             if vmas.map_fixed_noreplace(self.mapped_end, grow, Prot::READ | Prot::WRITE).is_err() {
                 return unchanged(self.current);
             }
@@ -1011,17 +1260,17 @@ mod tests {
         assert_eq!(
             removed,
             vec![
-                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON },
-                Vma { start: base + 6 * P, end: base + 8 * P, prot: RX, backing: ANON },
+                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON, is_stack: false },
+                Vma { start: base + 6 * P, end: base + 8 * P, prot: RX, backing: ANON, is_stack: false },
             ]
         );
         let vmas: Vec<_> = map.iter().copied().collect();
         assert_eq!(
             vmas,
             vec![
-                Vma { start: base, end: base + 2 * P, prot: RW, backing: ANON },
-                Vma { start: base + 2 * P, end: base + 8 * P, prot: Prot::READ, backing: ANON },
-                Vma { start: base + 8 * P, end: base + 10 * P, prot: RX, backing: ANON },
+                Vma { start: base, end: base + 2 * P, prot: RW, backing: ANON, is_stack: false },
+                Vma { start: base + 2 * P, end: base + 8 * P, prot: Prot::READ, backing: ANON, is_stack: false },
+                Vma { start: base + 8 * P, end: base + 10 * P, prot: RX, backing: ANON, is_stack: false },
             ]
         );
         assert_invariants(&map);
@@ -1052,7 +1301,7 @@ mod tests {
 
         // Split middle out of one VMA.
         let mid = map.unmap(base + 3 * P, 2 * P).unwrap();
-        assert_eq!(mid, vec![Vma { start: base + 3 * P, end: base + 5 * P, prot: RW, backing: ANON }]);
+        assert_eq!(mid, vec![Vma { start: base + 3 * P, end: base + 5 * P, prot: RW, backing: ANON, is_stack: false }]);
         assert_eq!(map.len(), 2);
         assert_eq!(map.find(base + 2 * P).unwrap().end, base + 3 * P);
         assert!(map.find(base + 3 * P).is_none());
@@ -1066,8 +1315,8 @@ mod tests {
         assert_eq!(
             span,
             vec![
-                Vma { start: base + 2 * P, end: base + 3 * P, prot: RW, backing: ANON },
-                Vma { start: base + 5 * P, end: base + 6 * P, prot: RW, backing: ANON },
+                Vma { start: base + 2 * P, end: base + 3 * P, prot: RW, backing: ANON, is_stack: false },
+                Vma { start: base + 5 * P, end: base + 6 * P, prot: RW, backing: ANON, is_stack: false },
             ]
         );
         let remaining: Vec<_> = map.iter().map(|v| (v.start, v.end)).collect();
@@ -1136,7 +1385,10 @@ mod tests {
         assert_eq!((g1.current, g1.succeeded), (init + 1, true));
         assert!(g1.unmapped.is_empty());
         assert_eq!(brk.mapped_end(), init + P);
-        assert_eq!(map.find(init).unwrap(), &Vma { start: init, end: init + P, prot: RW, backing: ANON });
+        assert_eq!(
+            map.find(init).unwrap(),
+            &Vma { start: init, end: init + P, prot: RW, backing: ANON, is_stack: false }
+        );
 
         // Grow within same page -> no new VMA change.
         let g2 = brk.set(&mut map, init + 1234);
@@ -1169,7 +1421,10 @@ mod tests {
         // Shrink across two pages returns exact unmapped sub-range.
         let s2 = brk.set(&mut map, init + P + 10);
         assert_eq!((s2.current, s2.succeeded), (init + P + 10, true));
-        assert_eq!(s2.unmapped, vec![Vma { start: init + 2 * P, end: init + 4 * P, prot: RW, backing: ANON }]);
+        assert_eq!(
+            s2.unmapped,
+            vec![Vma { start: init + 2 * P, end: init + 4 * P, prot: RW, backing: ANON, is_stack: false }]
+        );
         assert_eq!(brk.mapped_end(), init + 2 * P);
         assert!(map.find(init + 4 * P).is_some(), "blocker VMA untouched");
 
@@ -1184,7 +1439,7 @@ mod tests {
         // Shrink all the way back to initial unmaps the rest of brk.
         let s3 = brk.set(&mut map, init);
         assert_eq!((s3.current, s3.succeeded), (init, true));
-        assert_eq!(s3.unmapped, vec![Vma { start: init, end: init + 2 * P, prot: RW, backing: ANON }]);
+        assert_eq!(s3.unmapped, vec![Vma { start: init, end: init + 2 * P, prot: RW, backing: ANON, is_stack: false }]);
         assert_eq!(brk.mapped_end(), init);
         assert_invariants(&map);
     }
@@ -1245,7 +1500,7 @@ mod tests {
                         {
                             last.end = e;
                         } else {
-                            out.push(Vma { start: s, end: e, prot, backing: ANON });
+                            out.push(Vma { start: s, end: e, prot, backing: ANON, is_stack: false });
                         }
                     }
                 }
@@ -1414,17 +1669,19 @@ mod tests {
                 end: base + 5 * P,
                 prot: RW,
                 backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_3000, shared: true, may_write: true }),
+                is_stack: false,
             }]
         );
         assert_eq!(
             map.iter().copied().collect::<Vec<_>>(),
             vec![
-                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm) },
+                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm), is_stack: false },
                 Vma {
                     start: base + 5 * P,
                     end: base + 8 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
+                    is_stack: false,
                 },
             ]
         );
@@ -1434,24 +1691,27 @@ mod tests {
         assert_eq!(
             map.iter().copied().collect::<Vec<_>>(),
             vec![
-                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm) },
+                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm), is_stack: false },
                 Vma {
                     start: base + 5 * P,
                     end: base + 6 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
+                    is_stack: false,
                 },
                 Vma {
                     start: base + 6 * P,
                     end: base + 7 * P,
                     prot: Prot::READ,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_6000, shared: true, may_write: true }),
+                    is_stack: false,
                 },
                 Vma {
                     start: base + 7 * P,
                     end: base + 8 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_7000, shared: true, may_write: true }),
+                    is_stack: false,
                 },
             ]
         );
@@ -1466,6 +1726,7 @@ mod tests {
                 end: base + 8 * P,
                 prot: RW,
                 backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
+                is_stack: false,
             }
         );
 
@@ -1482,6 +1743,7 @@ mod tests {
                 shared: false,
                 may_write: true,
             }),
+            is_stack: false,
         };
         assert_eq!(max_vma.subrange(base + P, base + 2 * P, Prot::READ), None);
         assert_invariants(&map);
@@ -1502,7 +1764,13 @@ mod tests {
         assert_eq!(map.len(), 1);
         assert_eq!(
             *map.find(base).unwrap(),
-            Vma { start: base, end: base + 6 * P, prot: Prot::READ, backing: Backing::File(fm(1, 0x0, true, false)) }
+            Vma {
+                start: base,
+                end: base + 6 * P,
+                prot: Prot::READ,
+                backing: Backing::File(fm(1, 0x0, true, false)),
+                is_stack: false
+            }
         );
 
         // 2. Non-merge on mismatched file_id, shared, may_write, non-contiguous offset, or Anonymous vs File.
@@ -1528,12 +1796,14 @@ mod tests {
             end: base + 2 * P,
             prot: Prot::READ,
             backing: Backing::File(fm(1, u64::MAX - P + 1, false, true)),
+            is_stack: false,
         };
         let b = Vma {
             start: base + 2 * P,
             end: base + 3 * P,
             prot: Prot::READ,
             backing: Backing::File(fm(1, 0, false, true)),
+            is_stack: false,
         };
         assert!(!a.can_merge_with(&b));
         assert_invariants(&map);
@@ -1589,13 +1859,14 @@ mod tests {
                 end: base + 4 * P,
                 prot: RW,
                 backing: Backing::File(FileMapping { file_id: 21, offset: 0x1_2000, shared: false, may_write: true }),
+                is_stack: false,
             }]
         );
         assert_eq!(
             map.iter().copied().collect::<Vec<_>>(),
             vec![
-                Vma { start: base, end: base + 2 * P, prot: RW, backing: Backing::File(fm) },
-                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON },
+                Vma { start: base, end: base + 2 * P, prot: RW, backing: Backing::File(fm), is_stack: false },
+                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON, is_stack: false },
                 Vma {
                     start: base + 4 * P,
                     end: base + 6 * P,
@@ -1606,6 +1877,7 @@ mod tests {
                         shared: false,
                         may_write: true,
                     }),
+                    is_stack: false,
                 },
             ]
         );
@@ -1613,11 +1885,14 @@ mod tests {
         // Overwriting the middle with matching contiguous FileMapping coalesces all 6 pages back.
         let mid_fm = FileMapping { file_id: 21, offset: 0x1_2000, shared: false, may_write: true };
         let m2 = map.map_file(MapPlace::Fixed(base + 2 * P), 2 * P, RW, mid_fm).unwrap();
-        assert_eq!(m2.unmapped, vec![Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON }]);
+        assert_eq!(
+            m2.unmapped,
+            vec![Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON, is_stack: false }]
+        );
         assert_eq!(map.len(), 1);
         assert_eq!(
             *map.find(base).unwrap(),
-            Vma { start: base, end: base + 6 * P, prot: RW, backing: Backing::File(fm) }
+            Vma { start: base, end: base + 6 * P, prot: RW, backing: Backing::File(fm), is_stack: false }
         );
         assert_invariants(&map);
     }
@@ -1700,7 +1975,7 @@ mod tests {
                         {
                             last.end = e;
                         } else {
-                            out.push(Vma { start: s, end: e, prot, backing: to_vma_backing(pb) });
+                            out.push(Vma { start: s, end: e, prot, backing: to_vma_backing(pb), is_stack: false });
                         }
                         prev_pb = Some((prot, pb));
                     } else {
@@ -1865,5 +2140,206 @@ mod tests {
             }
         }
         assert!(outcomes.iter().all(|&n| n > 0), "outcomes {outcomes:?}");
+    }
+
+    #[test]
+    fn rlimit_as_and_data_enforced_across_mmap_fixed_brk_and_mremap() {
+        let mut map = VmaMap::new();
+        // Stack VMA: counts only its committed extent toward RLIMIT_AS, not RLIMIT_DATA.
+        let stack_bottom = USER_STACK_TOP - 4 * P;
+        let stack = StackBounds::new(stack_bottom, stack_bottom);
+        map.map_stack(stack_bottom, 4 * P, RW).unwrap();
+        assert_eq!(map.total_bytes(stack), 4 * P);
+        assert_eq!(map.data_bytes(), 0);
+
+        // RLIMIT_AS: allows exact fit (stack 4P + 2P = 6P), refuses 7P.
+        let as_limit = VmLimits { rlimit_as: 6 * P + 123, ..VmLimits::UNLIMITED };
+        let m1 = map.map_with_limits(MapPlace::Hint(None), 2 * P, RW, ANON, as_limit, stack).unwrap();
+        assert_eq!(map.total_bytes(stack), 6 * P);
+        assert_eq!(map.data_bytes(), 2 * P);
+        assert_eq!(
+            map.map_with_limits(MapPlace::Hint(None), P, Prot::READ, ANON, as_limit, stack),
+            Err(VmError::NoMem)
+        );
+        // MAP_FIXED_NOREPLACE past RLIMIT_AS -> NoMem (leaves map unchanged).
+        assert_eq!(
+            map.map_with_limits(MapPlace::FixedNoReplace(USER_MIN + 32 * P), P, Prot::READ, ANON, as_limit, stack),
+            Err(VmError::NoMem)
+        );
+        // MAP_FIXED replacing an existing 2P mapping keeps total at 6P -> succeeds.
+        let m1_rep = map.map_with_limits(MapPlace::Fixed(m1.start), 2 * P, Prot::READ, ANON, as_limit, stack).unwrap();
+        assert_eq!(m1_rep.unmapped.len(), 1);
+        assert_eq!(map.total_bytes(stack), 6 * P);
+        assert_eq!(map.data_bytes(), 0);
+        // MAP_FIXED replacing 2P of non-data mapping with 2P of data mapping subtracts
+        // every replaced page (Linux `pglen - vms.nr_pages == 0`) -> allowed even under 1P RLIMIT_DATA.
+        let tiny_data = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: P, rlimit_data_max: P };
+        map.map_with_limits(MapPlace::Fixed(m1.start), 2 * P, RW, ANON, tiny_data, stack).unwrap();
+        assert_eq!(map.data_bytes(), 2 * P);
+        map.map_with_limits(MapPlace::Fixed(m1.start), 2 * P, Prot::READ, ANON, as_limit, stack).unwrap();
+        assert_eq!(map.data_bytes(), 0);
+        // MAP_FIXED extending 1P past the replaced range would reach 7P -> NoMem, map unchanged.
+        assert_eq!(
+            map.map_with_limits(MapPlace::Fixed(m1.start), 3 * P, Prot::READ, ANON, as_limit, stack),
+            Err(VmError::NoMem)
+        );
+        assert_eq!(map.total_bytes(stack), 6 * P);
+
+        // Partial-overlap MAP_FIXED: 4P VMA at BASE, Fixed(BASE + 2P, 4P) replaces 2P and adds 2P net.
+        let partial_base = USER_MIN + 64 * P;
+        map.map_with_limits(
+            MapPlace::FixedNoReplace(partial_base),
+            4 * P,
+            Prot::READ,
+            ANON,
+            VmLimits::UNLIMITED,
+            stack,
+        )
+        .unwrap();
+        let before_partial = map.total_bytes(stack);
+        // Limit = total + 1P refuses (net +2P > 1P); limit = total + 2P succeeds.
+        let tight_partial = VmLimits { rlimit_as: before_partial + P, ..VmLimits::UNLIMITED };
+        assert_eq!(
+            map.map_with_limits(MapPlace::Fixed(partial_base + 2 * P), 4 * P, Prot::READ, ANON, tight_partial, stack),
+            Err(VmError::NoMem)
+        );
+        assert_eq!(map.total_bytes(stack), before_partial);
+        let fit_partial = VmLimits { rlimit_as: before_partial + 2 * P, ..VmLimits::UNLIMITED };
+        map.map_with_limits(MapPlace::Fixed(partial_base + 2 * P), 4 * P, Prot::READ, ANON, fit_partial, stack)
+            .unwrap();
+        assert_eq!(map.total_bytes(stack), before_partial + 2 * P);
+
+        // RLIMIT_DATA: counts private writable anon AND file-backed, excludes RO, PROT_NONE, shared, stack.
+        let data_limit = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 3 * P, rlimit_data_max: 3 * P };
+        let priv_file = Backing::File(FileMapping { file_id: 1, offset: 0, shared: false, may_write: true });
+        let shared_file = Backing::File(FileMapping { file_id: 2, offset: 0, shared: true, may_write: true });
+        let shared_anon = Backing::Anonymous { shared: true };
+        // Private writable file mapping counts as data (2P).
+        let pf = map.map_with_limits(MapPlace::Hint(None), 2 * P, RW, priv_file, data_limit, stack).unwrap();
+        assert_eq!(map.data_bytes(), 2 * P);
+        // Shared writable anon, shared writable file, and private read-only do NOT count as data.
+        map.map_with_limits(MapPlace::Hint(None), 5 * P, RW, shared_anon, data_limit, stack).unwrap();
+        map.map_with_limits(MapPlace::Hint(None), 5 * P, RW, shared_file, data_limit, stack).unwrap();
+        map.map_with_limits(MapPlace::Hint(None), 5 * P, Prot::READ, priv_file, data_limit, stack).unwrap();
+        map.map_with_limits(MapPlace::Hint(None), 5 * P, Prot::NONE, ANON, data_limit, stack).unwrap();
+        assert_eq!(map.data_bytes(), 2 * P);
+        // Adding 2P private writable anon would reach 4P > 3P -> refused (both Hint and FixedNoReplace); 1P reaches 3P -> allowed.
+        assert_eq!(map.map_with_limits(MapPlace::Hint(None), 2 * P, RW, ANON, data_limit, stack), Err(VmError::NoMem));
+        assert_eq!(
+            map.map_with_limits(MapPlace::FixedNoReplace(USER_MIN + 128 * P), 2 * P, RW, ANON, data_limit, stack),
+            Err(VmError::NoMem)
+        );
+        let pa = map.map_with_limits(MapPlace::Hint(None), P, RW, ANON, data_limit, stack).unwrap();
+        assert_eq!(map.data_bytes(), 3 * P);
+        // mremap growth helper refuses growing a data mapping past RLIMIT_DATA, allows non-data.
+        let pf_vma = *map.find(pf.start).unwrap();
+        assert_eq!(map.check_mremap_growth(data_limit, stack, &pf_vma, P, None), Err(VmError::NoMem));
+        // Replacing existing 1P VMA `pa` while growing `pf` by 1P has net_add = 0 -> allowed.
+        assert_eq!(map.check_mremap_growth(data_limit, stack, &pf_vma, P, Some((pa.start, pa.end))), Ok(()));
+        // Valgrind workaround: soft=0, hard=4P allows mmap up to 4P (current 3P + 1P), refuses 5P.
+        let vg_limit = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 0, rlimit_data_max: 4 * P };
+        assert_eq!(map.check_expand(vg_limit, stack, P, true, None), Ok(()));
+        assert_eq!(map.check_expand(vg_limit, stack, 2 * P, true, None), Err(VmError::NoMem));
+        // Soft=0, hard=0 refuses mmap of 1P.
+        let zero_limit = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 0, rlimit_data_max: 0 };
+        assert_eq!(map.check_expand(zero_limit, stack, P, true, None), Err(VmError::NoMem));
+
+        // brk: Linux check_data_rlimit (`(brk - start_brk) + elf_data_len > rlim`) runs before
+        // shrink/grow (no Valgrind zero-limit exemption; shrink staying above rlim still fails).
+        let mut brk = Brk::with_limit(USER_MIN, USER_MIN + 16 * P).unwrap();
+        assert!(!brk.set_with_limits(&mut map, USER_MIN + 1, vg_limit, stack).succeeded);
+        let brk_ok_lim =
+            VmLimits { rlimit_as: map.total_bytes(stack) + 2 * P, rlimit_data_cur: 5 * P, rlimit_data_max: 5 * P };
+        let c1 = brk.set_with_limits(&mut map, USER_MIN + 2 * P, brk_ok_lim, stack);
+        assert!(c1.succeeded && c1.current == USER_MIN + 2 * P);
+        // Growing another page hits RLIMIT_AS -> unchanged.
+        let c2 = brk.set_with_limits(&mut map, USER_MIN + 3 * P, brk_ok_lim, stack);
+        assert!(!c2.succeeded && c2.current == USER_MIN + 2 * P);
+        // Shrinking to USER_MIN + P under zero_limit still exceeds RLIMIT_DATA (P > 0) -> fails.
+        let c_fail_shrink = brk.set_with_limits(&mut map, USER_MIN + P, zero_limit, stack);
+        assert!(!c_fail_shrink.succeeded && c_fail_shrink.current == USER_MIN + 2 * P);
+        // Shrinking to USER_MIN + P under exact 1P RLIMIT_DATA (P <= P) -> succeeds.
+        let exact_1p = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: P, rlimit_data_max: P };
+        let c3 = brk.set_with_limits(&mut map, USER_MIN + P, exact_1p, stack);
+        assert!(c3.succeeded && c3.current == USER_MIN + P && c3.unmapped.len() == 1);
+        // Shrinking all the way to initial under zero_limit (0 <= 0) -> succeeds.
+        let c4 = brk.set_with_limits(&mut map, USER_MIN, zero_limit, stack);
+        assert!(c4.succeeded && c4.current == USER_MIN && c4.unmapped.len() == 1);
+
+        // Exact RLIMIT_DATA boundary on brk, including elf_data_len (`end_data - start_data`).
+        let mut brk_elf = Brk::with_limit_and_data(USER_MIN, USER_MIN + 16 * P, P).unwrap();
+        let mut brk_clean = VmaMap::new();
+        let exact_2p = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 2 * P, rlimit_data_max: 2 * P };
+        // elf_data_len = P -> brk can reach initial + P (used == 2P == rlim), not initial + P + 1.
+        assert!(brk_elf.set_with_limits(&mut brk_clean, USER_MIN + P, exact_2p, stack).succeeded);
+        assert!(!brk_elf.set_with_limits(&mut brk_clean, USER_MIN + P + 1, exact_2p, stack).succeeded);
+        // Without elf_data_len: brk reaches exact 2P, fails at 2P + 1.
+        let mut brk_plain = Brk::with_limit(USER_MIN, USER_MIN + 16 * P).unwrap();
+        let mut brk_clean2 = VmaMap::new();
+        assert!(brk_plain.set_with_limits(&mut brk_clean2, USER_MIN + 2 * P, exact_2p, stack).succeeded);
+        assert!(!brk_plain.set_with_limits(&mut brk_clean2, USER_MIN + 2 * P + 1, exact_2p, stack).succeeded);
+        assert_invariants(&map);
+    }
+
+    #[test]
+    fn stack_reservation_charges_only_committed_pages_and_mprotect_enforces_rlimit_data() {
+        let mut map = VmaMap::new();
+        // 256 MiB stack reservation (unlimited RLIMIT_STACK), only 1 page committed.
+        let res_bytes = 256 * 1024 * 1024;
+        let stack_bottom = USER_STACK_TOP - res_bytes;
+        let stack = StackBounds::new(stack_bottom, USER_STACK_TOP - P);
+        map.map_stack(stack_bottom, res_bytes, RW).unwrap();
+        assert_eq!(map.total_bytes(stack), P);
+        assert_eq!(map.data_bytes(), 0);
+
+        // Small RLIMIT_AS (4P) still permits mmap(2P) despite the 256 MiB stack reservation.
+        let small_as = VmLimits { rlimit_as: 4 * P, ..VmLimits::UNLIMITED };
+        let m = map.map_with_limits(MapPlace::Hint(None), 2 * P, Prot::READ, ANON, small_as, stack).unwrap();
+        assert_eq!(map.total_bytes(stack), 3 * P);
+        assert_eq!(
+            map.map_with_limits(MapPlace::Hint(None), 2 * P, Prot::READ, ANON, small_as, stack),
+            Err(VmError::NoMem)
+        );
+        // MAP_FIXED deep inside the uncommitted stack reservation does NOT replace committed
+        // pages (overlap_bytes == 0), is charged in full (and as data if private writable),
+        // and never merges with the surrounding stack reservation pieces.
+        let deep = stack_bottom + 2 * P;
+        let zero_headroom = VmLimits { rlimit_as: 3 * P, ..VmLimits::UNLIMITED };
+        assert_eq!(map.map_with_limits(MapPlace::Fixed(deep), P, RW, ANON, zero_headroom, stack), Err(VmError::NoMem));
+        map.map_with_limits(MapPlace::Fixed(deep), P, RW, ANON, small_as, stack).unwrap();
+        assert!(!map.find(deep).unwrap().is_stack);
+        assert!(map.find(stack_bottom).unwrap().is_stack);
+        assert!(map.find(deep + P).unwrap().is_stack);
+        assert_eq!(map.total_bytes(stack), 4 * P);
+        assert_eq!(map.data_bytes(), P);
+        map.unmap(deep, P).unwrap();
+        // Lowering stack committed mark by 2 pages raises total_bytes by 2 pages.
+        let grown_stack = StackBounds::new(stack_bottom, USER_STACK_TOP - 3 * P);
+        assert_eq!(map.total_bytes(grown_stack), 5 * P);
+        map.unmap(m.start, 2 * P).unwrap();
+
+        // mprotect: 64 MiB PROT_NONE private anon under 1 MiB RLIMIT_DATA -> mprotect(RW) = NoMem;
+        // under unlimited RLIMIT_DATA -> Ok; mprotect does NOT check RLIMIT_AS even when RLIMIT_AS
+        // is lowered below total_bytes.
+        let mib = 1024 * 1024;
+        let one_mib_data = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: mib, rlimit_data_max: mib };
+        let big = map.map_with_limits(MapPlace::Hint(None), 64 * mib, Prot::NONE, ANON, one_mib_data, stack).unwrap();
+        assert_eq!(map.data_bytes(), 0);
+        assert_eq!(map.protect_with_limits(big.start, 64 * mib, RW, one_mib_data, stack), Err(VmError::NoMem));
+        assert_eq!(map.find(big.start).unwrap().prot, Prot::NONE);
+        // Upgrading only 1 MiB fits RLIMIT_DATA; upgrading 1 MiB + 1 page fails.
+        assert_eq!(map.protect_with_limits(big.start, mib + P, RW, one_mib_data, stack), Err(VmError::NoMem));
+        // Even with RLIMIT_AS lowered well below current total_bytes (64 MiB), mprotect RW
+        // within RLIMIT_DATA succeeds (proves mprotect does not check RLIMIT_AS).
+        let low_as_ok_data = VmLimits { rlimit_as: P, rlimit_data_cur: mib, rlimit_data_max: mib };
+        assert_eq!(map.protect_with_limits(big.start, mib, RW, low_as_ok_data, stack), Ok(()));
+        assert_eq!(map.data_bytes(), mib);
+        // Re-protecting an already-writable data range charges 0 additional data pages.
+        assert_eq!(map.protect_with_limits(big.start, mib, RW | Prot::EXEC, low_as_ok_data, stack), Ok(()));
+        // Under unlimited RLIMIT_DATA (even with RLIMIT_AS == P), upgrading all 64 MiB succeeds.
+        let low_as_unlim_data = VmLimits { rlimit_as: P, ..VmLimits::UNLIMITED };
+        assert_eq!(map.protect_with_limits(big.start, 64 * mib, RW, low_as_unlim_data, stack), Ok(()));
+        assert_eq!(map.data_bytes(), 64 * mib);
+        assert_invariants(&map);
     }
 }

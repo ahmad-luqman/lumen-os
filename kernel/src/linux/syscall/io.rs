@@ -143,6 +143,9 @@ fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
         let res = if append { file.inode().append(&[]).map(|(_, n)| n) } else { file.inode().write_at(pos, &[]) };
         return res.map(|n| n as u64).map_err(vfs);
     }
+    let limit = super::fsize_write_budget(&**file.inode(), limit as u64, || {
+        if append { Ok(file.inode().stat().map_err(vfs)?.size) } else { Ok(pos) }
+    })? as usize;
     write_chunks_from_user(buf.addr(), limit, |done, chunk| {
         if append {
             file.inode().append(chunk).map(|(_, n)| n)
@@ -318,7 +321,7 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
         return Err(errno::EINVAL);
     }
     // Cap at `MAX_RW_COUNT` after `rw_verify_area` (`do_sendfile`, `fs/read_write.c:1315-1420`).
-    let limit = count.min(MAX_RW_COUNT as u64) as usize;
+    let mut limit = count.min(MAX_RW_COUNT as u64) as usize;
 
     // Look up `out_fd`, require write access (`-EBADF`), and require regular `in_fd` (`-EINVAL`).
     let out_file = out_fd.file()?;
@@ -366,8 +369,18 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
         if n == 0 {
             break;
         }
+        // Check `RLIMIT_FSIZE` on the first write (after reading non-empty input,
+        // matching Linux's write-step check so an `in_fd` at EOF returns 0 with
+        // no `SIGXFSZ`, and multi-chunk sends stop cleanly at the limit).
+        if total == 0 {
+            limit = super::fsize_write_budget(&**out_file.inode(), limit as u64, || {
+                let _out_pos = out_file.lock_pos();
+                Ok(*out_file.offset.lock())
+            })? as usize;
+        }
+        let write_len = n.min(limit - total);
         // Write phase: hold only `out_file`'s locks, never `in_file`'s.
-        let w = match write_sendfile_chunk(&out_file, &kbuf[..n], total == 0) {
+        let w = match write_sendfile_chunk(&out_file, &kbuf[..write_len], total == 0) {
             Ok(w) => w,
             Err(e) => return partial(total, e),
         };
@@ -381,7 +394,7 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
             }
             total += w;
         }
-        if w < n || n < want {
+        if w < write_len || n < want {
             break;
         }
     }
@@ -475,6 +488,7 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
     let size_in = in_file.inode().stat().map_err(vfs)?.size;
     let mut count = if pos_in >= size_in { 0 } else { len.min(size_in - pos_in) };
     count = count.min(i64::MAX as u64 - pos_out).min(MAX_RW_COUNT as u64);
+    count = super::fsize_check_limits(&**out_file.inode(), pos_out, count)?;
 
     // Linux v6.12 `fs/read_write.c:1561-1565`: reject overlapping ranges on the
     // same inode (checked after shortening `count` to EOF).

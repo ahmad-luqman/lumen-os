@@ -616,3 +616,40 @@ def test_m9_small_syscalls(boot, tmp_path):
             assert not any("madvise:" in line for line in out.logs), out.logs
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def test_rlimit_as_data_and_fsize(boot, tmp_path):
+    """M10 B3 (#598): prlimit64/getrlimit/setrlimit across all resources,
+    RLIMIT_AS/DATA/FSIZE enforcement (SIGXFSZ + EFBIG, short writes, truncate),
+    /proc/<pid>/statm, and getgroups/setgroups."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    warm_up(m)
+    for attempt in range(2):
+        out = run(
+            m,
+            "linux /usr/local/bin/m9_proc b3-rlimit",
+            120,
+            allow=r"WARN  user: pid \d+: killed by signal 11: trap 14\b",
+        )
+        assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
+            "rlimit-get-set-prlimit",
+            "rlimit-as",
+            "rlimit-data",
+            "rlimit-fsize",
+            "proc-statm",
+            "groups",
+        ], out
+        assert "FAIL" not in out, out
+        segv_warns = [
+            line for line in out.logs if re.search(r"killed by signal 11: trap 14\b", line)
+        ]
+        assert len(segv_warns) == 1, out.logs
+        if attempt == 0:
+            assert "linux: /usr/local/bin/m9_proc exit=0 " in out, out
+        else:
+            assert re.search(r"linux: /usr/local/bin/m9_proc exit=0 leaked_frames=0\b", out), out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS

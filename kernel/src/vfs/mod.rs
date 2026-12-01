@@ -922,11 +922,12 @@ fn check_proc_of_a_process() -> Result<String, String> {
 
     let space = Arc::new(AddressSpace::new().map_err(|e| format!("AddressSpace::new: {e}"))?);
     let _anon = space
-        .mmap_anon(
+        .mmap_anon_with_limits(
             0,
             4096,
             Prot::READ | Prot::WRITE,
             u64::from(crate::linux::general::MAP_PRIVATE | crate::linux::general::MAP_ANONYMOUS),
+            lumen_vm::VmLimits::UNLIMITED,
         )
         .map_err(|e| format!("mmap_anon: {e}"))?;
     let space_for_thread = Arc::clone(&space);

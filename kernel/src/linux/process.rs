@@ -45,8 +45,8 @@ pub use files::{Files, FsInner, FsState, ReservedFd};
 #[cfg(feature = "ktest")]
 pub use signal::send_thread;
 pub use signal::{
-    Delivery, HandlerDelivery, Rlimit, RlimitKind, SignalState, current_pending, send_current_signal,
-    send_process_checked, send_thread_checked,
+    Delivery, HandlerDelivery, Rlimit, RlimitKind, SignalState, current_pending, send_current_process_signal,
+    send_current_signal, send_process_checked, send_thread_checked,
 };
 use table::ProcTable;
 
@@ -731,6 +731,9 @@ pub struct Process {
     /// The executable's canonical byte path for `/proc/<pid>/exe`, when known.
     /// A snapshot: subsequent renames can leave it stale.
     exe_path: SpinLock<Option<Arc<[u8]>>>,
+    /// Supplementary group IDs (`getgroups`/`setgroups`; level-10c leaf,
+    /// immutable ascending-sorted slice shared across `fork`, kept across `execve`).
+    groups: SpinLock<Groups>,
     /// Its `RusageSlot`'s value in `PROCS`' tree.
     usage_slot: u64,
     dead_ticks: [AtomicU64; 2],
@@ -765,6 +768,28 @@ pub struct Process {
     vfork_done: SpinLock<Option<Arc<VforkDone>>>,
 }
 
+/// Immutable, ascending-sorted supplementary group list. Cloning is an `Arc`
+/// refcount bump (no allocation under `Process::groups`'s `SpinLock` or on
+/// `fork`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Groups(Arc<[u32]>);
+
+impl Groups {
+    /// Create an ascending-sorted group list from `gids` (the sole constructor).
+    pub fn new(mut gids: Vec<u32>) -> Self {
+        gids.sort_unstable();
+        Self(Arc::from(gids))
+    }
+}
+
+impl core::ops::Deref for Groups {
+    type Target = [u32];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl Process {
     fn new(
         mm: Option<Arc<AddressSpace>>,
@@ -783,6 +808,7 @@ impl Process {
             fs: SpinLock::new(fs),
             signal: SpinLock::new(signal),
             exe_path: SpinLock::new(exe_path),
+            groups: SpinLock::new(Groups::new(Vec::new())),
             usage_slot: NEXT_USAGE_SLOT.fetch_add(1, Ordering::Relaxed),
             dead_ticks: [const { AtomicU64::new(0) }; 2],
             children_ticks: [const { AtomicU64::new(0) }; 2],
@@ -823,10 +849,41 @@ impl Process {
         pid
     }
 
-    /// Read or atomically replace one per-process resource limit; returns the
-    /// previous pair, or `EPERM` if a `Nofile` write's hard limit exceeds [`lumen_vfs::MAX_FDS`].
+    /// Read or atomically replace one per-process resource limit as root;
+    /// returns the previous pair, or `EPERM` if a `Nofile` write's hard limit
+    /// exceeds [`lumen_vfs::MAX_FDS`].
     pub fn rlimit(&self, kind: RlimitKind, new: Option<Rlimit>) -> Result<Rlimit, u32> {
-        self.signal.lock().rlimits.exchange(kind, new)
+        self.rlimit_checked(kind, new, true)
+    }
+
+    /// Read or atomically replace one per-process resource limit, enforcing
+    /// that raising the hard limit requires root (`is_root`, else `EPERM`).
+    pub fn rlimit_checked(&self, kind: RlimitKind, new: Option<Rlimit>, is_root: bool) -> Result<Rlimit, u32> {
+        let old = self.signal.lock().rlimits.exchange(kind, new, is_root)?;
+        if kind == RlimitKind::As
+            && let Some(new) = new
+            && let Some(mm) = self.address_space()
+        {
+            mm.set_rlimit_as(new.soft());
+        }
+        Ok(old)
+    }
+
+    /// Snapshot `RLIMIT_AS` and `RLIMIT_DATA` for virtual-memory growth checks.
+    pub fn vm_limits(&self) -> lumen_vm::VmLimits {
+        self.signal.lock().rlimits.vm_limits()
+    }
+
+    /// Current soft `RLIMIT_FSIZE` (`u64::MAX` for unlimited).
+    pub fn fsize_soft(&self) -> u64 {
+        self.signal.lock().rlimits.get(RlimitKind::Fsize).soft()
+    }
+
+    /// Current soft `RLIMIT_MEMLOCK` (`u64::MAX` for unlimited), for B1's mlock
+    /// accounting.
+    #[allow(dead_code)] // wired by B1 (#596) when mlock lands
+    pub fn memlock_soft(&self) -> u64 {
+        self.signal.lock().rlimits.get(RlimitKind::Memlock).soft()
     }
 
     /// Current soft `RLIMIT_NOFILE`, bounded by [`lumen_vfs::MAX_FDS`].
@@ -834,6 +891,18 @@ impl Process {
         let soft = self.signal.lock().rlimits.nofile().soft();
         debug_assert!(soft <= lumen_vfs::MAX_FDS as u64);
         soft as usize
+    }
+
+    /// Snapshot the process's supplementary group IDs (refcount bump only).
+    pub fn groups(&self) -> Groups {
+        self.groups.lock().clone()
+    }
+
+    /// Replace the process's supplementary group IDs, dropping the previous
+    /// list after releasing the lock.
+    pub fn set_groups(&self, groups: Groups) {
+        let old = core::mem::replace(&mut *self.groups.lock(), groups);
+        drop(old);
     }
 
     /// CPU ticks accumulated by children reaped by this process.
@@ -985,7 +1054,9 @@ impl Process {
     fn copy_for_fork(parent: &Arc<Self>, flags: u32) -> Result<NewProcess, u32> {
         let console = parent.console.lock().fork_copy();
         let exe = parent.exe_path.lock().clone();
+        let groups = parent.groups();
         let new = NewProcess::empty(console, parent.allow_test_syscalls, exe);
+        *new.process.groups.lock() = groups;
         let fs = parent.fs.lock().clone().expect("live process's fs");
         let child_fs =
             if flags & general::CLONE_FS != 0 { fs } else { Arc::new(fs.fork_copy().map_err(|e| e.to_errno())?) };
@@ -1500,6 +1571,12 @@ pub fn lookup(pid: u32) -> Option<Arc<Process>> {
 /// The live user thread `tid`.
 pub fn lookup_thread(tid: u32) -> Option<Arc<UserThread>> {
     PROCS.lock().lookup_thread(tid)
+}
+
+/// The process owning pid or live thread tid `id` (for `prlimit64(pid, ...)`).
+pub fn lookup_task_process(id: u32) -> Option<Arc<Process>> {
+    let procs = PROCS.lock();
+    procs.lookup(id).or_else(|| procs.lookup_thread(id).map(|t| Arc::clone(t.process())))
 }
 
 /// True if `id` is a process (live or unreaped zombie) or a live thread in
@@ -2330,6 +2407,15 @@ pub fn process_address_space(pid: u32) -> Option<Arc<AddressSpace>> {
 pub fn process_maps(pid: u32) -> Option<Vec<u8>> {
     let space = active(pid)?.address_space();
     Some(space.map_or_else(Vec::new, |space| space.format_maps()))
+}
+
+/// `/proc/<pid>/statm`'s text for `pid`: `None` unless it is one of
+/// [`active_pids`]; all zeros when it has no address space (a zombie,
+/// matching Linux `proc_pid_statm`). Counted under Lock 1 with every process
+/// lock released, formatted after.
+pub fn process_statm(pid: u32) -> Option<Vec<u8>> {
+    let statm = active(pid)?.address_space().map(|space| space.statm()).unwrap_or_default();
+    Some(alloc::format!("{statm}").into_bytes())
 }
 
 /// The kernel thread `pid`'s leader runs on (its id in `sched::threads()`,

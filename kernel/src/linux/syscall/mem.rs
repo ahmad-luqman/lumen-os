@@ -67,6 +67,7 @@ use lumen_vm::PAGE_SIZE;
 use super::at::{Fd, UserPtr, reg};
 use super::neg_errno;
 use super::not_implemented;
+use crate::linux::process::current_process;
 use crate::linux::{errno, general};
 use crate::mm::user_vm::{MappedFile, Sharing, map_place, prot_from_linux};
 use crate::sched;
@@ -114,7 +115,8 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot_raw: u64, flags: u64, fd: u64, 
     let Some(space) = sched::current_address_space() else {
         return neg_errno(errno::ENOMEM);
     };
-    match space.mmap_anon(addr, len, prot, flags) {
+    let limits = current_process().vm_limits();
+    match space.mmap_anon_with_limits(addr, len, prot, flags, limits) {
         Ok(va) => va,
         Err(e) => neg_errno(e.to_errno()),
     }
@@ -173,11 +175,14 @@ fn mmap_fd(addr: u64, len: u64, prot: lumen_vm::Prot, flags: u64, fd: Fd, off: u
     }
     let space = sched::current_address_space().ok_or(errno::ENOMEM)?;
     let place = map_place(addr, flags);
+    let limits = current_process().vm_limits();
     if dev_zero {
         // Anonymous memory, with the requested placement and sharing.
-        return space.map_anon_at(place, len, prot, sharing).map_err(|e| e.to_errno());
+        return space.map_anon_at_with_limits(place, len, prot, sharing, limits).map_err(|e| e.to_errno());
     }
-    space.mmap_file(place, len, prot, MappedFile::of(&file, mount_writable), off, sharing).map_err(|e| e.to_errno())
+    space
+        .mmap_file_with_limits(place, len, prot, MappedFile::of(&file, mount_writable), off, sharing, limits)
+        .map_err(|e| e.to_errno())
 }
 
 pub(super) fn sys_mprotect(addr: u64, len: u64, prot_raw: u64) -> u64 {
@@ -187,7 +192,8 @@ pub(super) fn sys_mprotect(addr: u64, len: u64, prot_raw: u64) -> u64 {
     let Some(space) = sched::current_address_space() else {
         return neg_errno(errno::ENOMEM);
     };
-    match space.mprotect(addr, len, prot) {
+    let limits = current_process().vm_limits();
+    match space.mprotect_with_limits(addr, len, prot, limits) {
         Ok(()) => 0,
         Err(e) => neg_errno(e.to_mprotect_errno()),
     }
@@ -207,7 +213,8 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
     let Some(space) = sched::current_address_space() else {
         return 0;
     };
-    space.brk(addr)
+    let limits = current_process().vm_limits();
+    space.brk_with_limits(addr, limits)
 }
 
 /// `msync(addr, length, flags)` (26), as Linux's:

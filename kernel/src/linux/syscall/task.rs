@@ -184,8 +184,9 @@ fn prepare_exec(
 ) -> Result<(PreparedExec, crate::mm::user_vm::LoadedProgram), u32> {
     let exe = file.image.as_ref().map(|image| alloc::sync::Arc::clone(&image.path));
     let exec = crate::linux::exec::Exec::from_source(file.source, file.image, open_exec).map_err(|e| e.to_errno())?;
+    let rlimit_as = current_process().vm_limits().rlimit_as;
     let (space, program) =
-        exec.load_with_stack(&argv.refs()?, &envp.refs()?, execfn, stack).map_err(|e| e.to_errno())?;
+        exec.load_with_stack(&argv.refs()?, &envp.refs()?, execfn, stack, rlimit_as).map_err(|e| e.to_errno())?;
     let files = process::prepare_exec_files()?;
     let name = crate::sched::TaskName::from_comm(execfn.rsplit(|&b| b == b'/').next().unwrap_or_default());
     Ok((PreparedExec { space: alloc::sync::Arc::new(space), files, exe, name }, program))
