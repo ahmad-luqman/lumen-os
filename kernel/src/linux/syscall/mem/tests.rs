@@ -464,11 +464,15 @@ crate::ktest!(
             kassert_eq!(child_leaf.phys, parent_leaf.phys);
             kassert!(parent_leaf.writable && child_leaf.writable);
             kassert!(!parent_leaf.shared && !child_leaf.shared);
-            kassert_eq!(crate::mm::frame::user_count(child_leaf.phys), 2);
+            // The shared object holds one reference, alongside both leaves.
+            kassert_eq!(crate::mm::frame::user_count(child_leaf.phys), 3);
             kassert!(line(&parent.format_maps_text(), shared)?.ends_with(" rw-s 00000000 00:00 0"));
             drop(child);
-            kassert_eq!(crate::mm::frame::user_count(parent_leaf.phys), 1);
+            // Child exit leaves the shared object's reference and the parent leaf.
+            kassert_eq!(crate::mm::frame::user_count(parent_leaf.phys), 2);
             kassert_eq!(sys_munmap(shared, P), 0);
+            kassert_eq!(crate::mm::frame::user_count(parent_leaf.phys), 0);
+            kassert!(!crate::mm::frame::is_allocated(parent_leaf.phys));
             Ok::<(), &'static str>(())
         })?
     }
@@ -566,12 +570,19 @@ crate::ktest!(
         // (`MAP_FIXED_NOREPLACE`, replacing nothing) isn't named either.
         let relro = load_and_list("mem-ktest-exe", &crate::mm::user_vm::build_relro_test_elf(), |space| {
             let anon = u64::from(general::MAP_ANONYMOUS | general::MAP_PRIVATE | general::MAP_FIXED);
-            let replaced = space.mmap_anon(0x40_1000, P, lumen_vm::Prot::READ, anon);
+            let replaced =
+                space.mmap_anon(0x40_1000, P, lumen_vm::Prot::READ, anon, crate::mm::user_vm::MapLock::UNLIMITED);
             let after = space.format_maps_text();
             let noreplace = u64::from(general::MAP_ANONYMOUS | general::MAP_PRIVATE | general::MAP_FIXED_NOREPLACE);
             let unmapped = space.munmap(0x40_2000, P);
             // Read and exec, so it coalesces with neither neighbour.
-            let again = space.mmap_anon(0x40_2000, P, lumen_vm::Prot::READ | lumen_vm::Prot::EXEC, noreplace);
+            let again = space.mmap_anon(
+                0x40_2000,
+                P,
+                lumen_vm::Prot::READ | lumen_vm::Prot::EXEC,
+                noreplace,
+                crate::mm::user_vm::MapLock::UNLIMITED,
+            );
             (replaced, after, unmapped.and(again), space.format_maps_text())
         })?;
         let (maps, ino, (replaced, after, again, last)) = relro;
@@ -625,7 +636,7 @@ crate::ktest!(
 fn load_and_list<T>(
     name: &str,
     image: &[u8],
-    then: impl FnOnce(&crate::mm::user_vm::AddressSpace) -> T,
+    then: impl FnOnce(&Arc<crate::mm::user_vm::AddressSpace>) -> T,
 ) -> Result<(String, u64, T), &'static str> {
     let tmp = crate::vfs::resolve_path_from_root("/tmp").map_err(|_| "/tmp")?;
     let exe = tmp.create(name.as_bytes(), 0o755).map_err(|_| "create")?;
@@ -635,6 +646,7 @@ fn load_and_list<T>(
         .and_then(|e| e.load(&[b"/x"], &[], b"/x").map_err(|_| "load"));
     let ino = exe.ino();
     let listed = loaded.map(|(space, _)| {
+        let space = Arc::new(space);
         let maps = space.format_maps_text();
         let made = then(&space);
         space.teardown();
@@ -671,8 +683,8 @@ crate::ktest!(
             let unmapped = va + 16 * P;
             kassert_eq!(sys_madvise(unmapped, 0, MADV_FREE), 0);
             kassert_eq!(sys_madvise(va + 1, 0, MADV_FREE), e(errno::EINVAL));
-            kassert_eq!(sys_madvise(va, 0, general::MADV_DONTNEED as i32), e(errno::EINVAL));
-            kassert_eq!(sys_madvise(va, P, general::MADV_NORMAL as i32), e(errno::EINVAL));
+            kassert_eq!(sys_madvise(va, 0, general::MADV_DONTNEED as i32), 0);
+            kassert_eq!(sys_madvise(va, P, general::MADV_NORMAL as i32), 0);
             kassert_eq!(sys_madvise(va, P, -1), e(errno::EINVAL));
 
             // Rounding or end overflow -> EINVAL.
@@ -709,6 +721,82 @@ crate::ktest!(
             kassert_eq!(sys_munmap(f_sh, P), 0);
             kassert_eq!(sys_munmap(va, 3 * P), 0);
             Ok::<(), &'static str>(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn mem_locked_syscalls_and_invalidate() {
+        use super::{sys_mlock, sys_mlock2, sys_mlockall, sys_munlock, sys_munlockall};
+        in_test_process(|_| {
+            let space = crate::sched::current_address_space().ok_or("space")?;
+            let va = sys_mmap(0, P, RW, PRIVATE | u64::from(general::MAP_ANONYMOUS | general::MAP_LOCKED), u64::MAX, 0);
+            kassert!(va < (1u64 << 47));
+            kassert_eq!(space.vm_status().locked_bytes, P);
+            kassert_eq!(sys_msync(va, P, MS_INVALIDATE), e(errno::EBUSY));
+            kassert_eq!(sys_msync(va, P, MS_SYNC | MS_INVALIDATE), e(errno::EBUSY));
+            kassert_eq!(sys_msync(va, 0, MS_INVALIDATE), 0);
+            kassert_eq!(sys_munlock(va, P), 0);
+            kassert_eq!(sys_msync(va, P, MS_INVALIDATE), 0);
+            kassert_eq!(sys_mprotect(va, P, 0), 0);
+            kassert_eq!(sys_mlock(va, P), e(errno::ENOMEM));
+            kassert_eq!(sys_mlock2(va, P, general::MLOCK_ONFAULT), 0);
+            kassert_eq!(space.vm_status().locked_bytes, P);
+            kassert_eq!(sys_mlock(u64::MAX, 2), e(errno::EINVAL));
+            kassert_eq!(sys_munlock(u64::MAX, 2), e(errno::EINVAL));
+            kassert_eq!(sys_mlock2(va, P, !general::MLOCK_ONFAULT), e(errno::EINVAL));
+            kassert_eq!(sys_mlockall(general::MCL_ONFAULT), e(errno::EINVAL));
+            kassert_eq!(sys_mlockall(general::MCL_CURRENT), 0);
+            kassert!(space.vm_status().locked_bytes > 0);
+            kassert_eq!(sys_munlockall(), 0);
+            kassert_eq!(space.vm_status().locked_bytes, 0);
+            for advice in [general::MADV_WIPEONFORK, general::MADV_KEEPONFORK] {
+                kassert_eq!(sys_madvise(va, P, advice as i32), e(errno::EINVAL));
+                kassert_eq!(sys_madvise(va, 0, advice as i32), e(errno::EINVAL));
+            }
+            kassert_eq!(sys_munmap(va, P), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn mem_mremap_as_limit_and_root_memlock_bypass() {
+        use super::{sys_mlock, sys_mlockall, sys_mremap, sys_munlock, sys_munlockall};
+        use crate::linux::process::{Rlimit, RlimitKind, current_process};
+        in_test_process(|_| {
+            let process = current_process();
+            let space = crate::sched::current_address_space().ok_or("space")?;
+            let va = sys_mmap(0, P, RW, PRIVATE | u64::from(general::MAP_ANONYMOUS), u64::MAX, 0);
+            kassert!((lumen_vm::USER_MIN..lumen_vm::USER_MAX).contains(&va));
+            copy_to_user(va, b"kept").map_err(|_| "populate")?;
+            let size = space.statm().size * P;
+            process.rlimit(RlimitKind::As, Some(Rlimit::new(size, u64::MAX).unwrap())).map_err(|_| "AS limit")?;
+            kassert_eq!(sys_mremap(va, P, 2 * P, u64::from(general::MREMAP_MAYMOVE), 0), e(errno::ENOMEM));
+            kassert_eq!(space.statm().size * P, size);
+            let mut kept = [0; 4];
+            copy_from_user(&mut kept, va).map_err(|_| "original mapping")?;
+            kassert_eq!(&kept, b"kept");
+            process.rlimit(RlimitKind::As, Some(Rlimit::INFINITY)).map_err(|_| "restore AS")?;
+            // Root retains CAP_IPC_LOCK even after lowering the stored soft limit.
+            for soft in [P / 2, 0] {
+                process
+                    .rlimit(RlimitKind::Memlock, Some(Rlimit::new(soft, u64::MAX).unwrap()))
+                    .map_err(|_| "memlock limit")?;
+                kassert_eq!(super::memlock_limit(), soft);
+                kassert_eq!(sys_mlock(va, P), 0);
+                kassert_eq!(space.vm_status().locked_bytes, P);
+                kassert_eq!(sys_munlock(va, P), 0);
+                kassert_eq!(sys_mlockall(general::MCL_FUTURE), 0);
+                let future =
+                    sys_mmap(0, P, RW, PRIVATE | u64::from(general::MAP_ANONYMOUS | general::MAP_LOCKED), u64::MAX, 0);
+                kassert!((lumen_vm::USER_MIN..lumen_vm::USER_MAX).contains(&future));
+                kassert_eq!(space.vm_status().locked_bytes, P);
+                kassert_eq!(sys_munlockall(), 0);
+                kassert_eq!(sys_munmap(future, P), 0);
+            }
+            kassert_eq!(sys_munmap(va, P), 0);
+            Ok(())
         })?
     }
 );

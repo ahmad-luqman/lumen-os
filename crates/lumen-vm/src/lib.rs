@@ -18,7 +18,9 @@
 
 extern crate alloc;
 
+mod flags;
 pub mod maps;
+pub use flags::VmaFlags;
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -276,12 +278,10 @@ pub struct FileMapping {
 /// Backing store of a [`Vma`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backing {
-    /// Demand-zeroed memory, shared across fork when `shared` is true.
-    Anonymous {
-        /// Share writes across fork. Unrelated to `PTE_SHARED` / `Mapping::shared`,
-        /// which mark an uncounted page-cache leaf in the page-table layer.
-        shared: bool,
-    },
+    /// Private demand-zeroed memory.
+    Anonymous,
+    /// Shared anonymous object, with byte offset advanced by splits/remaps.
+    SharedAnon { object_id: u64, offset: u64 },
     /// File-backed mapping (`MAP_SHARED` or `MAP_PRIVATE`).
     File(FileMapping),
 }
@@ -291,16 +291,30 @@ impl Backing {
     /// leaf accounting (`PTE_SHARED` / `Mapping::shared`).
     pub const fn is_shared(self) -> bool {
         match self {
-            Self::Anonymous { shared } => shared,
+            Self::Anonymous => false,
+            Self::SharedAnon { .. } => true,
             Self::File(fm) => fm.shared,
         }
     }
 
-    /// Advance a file backing by `byte_delta` bytes (no-op for anonymous).
-    /// Returns `None` if advancing `FileMapping::offset` overflows `u64`.
+    /// Byte offset of an object-backed mapping.
+    pub const fn offset(self) -> Option<u64> {
+        match self {
+            Self::Anonymous => None,
+            Self::SharedAnon { offset, .. } => Some(offset),
+            Self::File(f) => Some(f.offset),
+        }
+    }
+
+    /// Advance a file or shared-anonymous object offset (private anonymous is a no-op).
+    /// Returns `None` if advancing the offset overflows `u64`.
     pub const fn advance(self, byte_delta: u64) -> Option<Self> {
         match self {
-            Backing::Anonymous { shared } => Some(Backing::Anonymous { shared }),
+            Backing::Anonymous => Some(Backing::Anonymous),
+            Backing::SharedAnon { object_id, offset } => match offset.checked_add(byte_delta) {
+                Some(offset) => Some(Backing::SharedAnon { object_id, offset }),
+                None => None,
+            },
             Backing::File(mut fm) => match fm.offset.checked_add(byte_delta) {
                 Some(off) => {
                     fm.offset = off;
@@ -315,6 +329,7 @@ impl Backing {
 /// A single non-empty, page-aligned virtual memory area `[start, end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vma {
+    pub flags: VmaFlags,
     pub start: u64,
     pub end: u64,
     pub prot: Prot,
@@ -355,7 +370,9 @@ impl Vma {
             return None;
         }
         match self.backing.advance(sub_start - self.start) {
-            Some(backing) => Some(Self { start: sub_start, end: sub_end, prot, backing, is_stack: self.is_stack }),
+            Some(backing) => {
+                Some(Self { start: sub_start, end: sub_end, prot, backing, is_stack: self.is_stack, flags: self.flags })
+            }
             None => None,
         }
     }
@@ -367,11 +384,15 @@ impl Vma {
             || self.end != next.start
             || self.prot.0 != next.prot.0
             || self.is_stack != next.is_stack
+            || self.flags.bits() != next.flags.bits()
         {
             return false;
         }
         match (self.backing, next.backing) {
-            (Backing::Anonymous { shared: a }, Backing::Anonymous { shared: b }) => a == b,
+            (Backing::Anonymous, Backing::Anonymous) => true,
+            (Backing::SharedAnon { object_id: a, offset: x }, Backing::SharedAnon { object_id: b, offset: y }) => {
+                a == b && matches!(x.checked_add(self.len()), Some(end) if end == y)
+            }
             (Backing::File(a), Backing::File(b)) => {
                 a.file_id == b.file_id
                     && a.shared == b.shared
@@ -684,11 +705,11 @@ impl VmaMap {
             return Err(VmError::InvalidRange);
         }
         let aligned_len = align_up_page(len).ok_or(VmError::InvalidRange)?;
-        if let Backing::File(fm) = backing {
-            if !is_page_aligned(fm.offset) {
+        if let Some(offset) = backing.offset() {
+            if !is_page_aligned(offset) {
                 return Err(VmError::Misaligned);
             }
-            if fm.offset.checked_add(aligned_len).is_none() {
+            if offset.checked_add(aligned_len).is_none() {
                 return Err(VmError::InvalidRange);
             }
         }
@@ -728,7 +749,7 @@ impl VmaMap {
             }
         };
 
-        let vma = Vma { start, end, prot, backing, is_stack: false };
+        let vma = Vma { flags: crate::VmaFlags::NONE, start, end, prot, backing, is_stack: false };
         self.check_expand(limits, stack, aligned_len, is_data_vma(&vma), replace)?;
         let unmapped = if replace.is_some() { self.unmap_range_unchecked(start, end) } else { Vec::new() };
         self.insert_and_merge(vma);
@@ -746,14 +767,21 @@ impl VmaMap {
         if self.overlaps(start, end) {
             return Err(VmError::Exists);
         }
-        self.insert_and_merge(Vma { start, end, prot, backing: Backing::Anonymous { shared: false }, is_stack: true });
+        self.insert_and_merge(Vma {
+            flags: crate::VmaFlags::NONE,
+            start,
+            end,
+            prot,
+            backing: Backing::Anonymous,
+            is_stack: true,
+        });
         Ok(start)
     }
 
     /// Map a private anonymous region of `len` bytes (rounded up to [`PAGE_SIZE`])
     /// with protection `prot` according to `place`.
     pub fn map_anon(&mut self, place: MapPlace, len: u64, prot: Prot) -> Result<Mapped, VmError> {
-        self.map(place, len, prot, Backing::Anonymous { shared: false })
+        self.map(place, len, prot, Backing::Anonymous)
     }
 
     /// Map a file-backed region of `len` bytes (rounded up to [`PAGE_SIZE`])
@@ -845,7 +873,14 @@ impl VmaMap {
         for &vma in &to_update {
             let mid_start = vma.start.max(start);
             let mid_end = vma.end.min(end);
-            let new_vma = Vma { start: mid_start, end: mid_end, prot, backing: vma.backing, is_stack: vma.is_stack };
+            let new_vma = Vma {
+                flags: crate::VmaFlags::NONE,
+                start: mid_start,
+                end: mid_end,
+                prot,
+                backing: vma.backing,
+                is_stack: vma.is_stack,
+            };
             if is_data_vma(&new_vma) && !is_data_vma(&vma) {
                 added_data = added_data.saturating_add(mid_end - mid_start);
             }
@@ -1064,12 +1099,12 @@ impl Brk {
 
 #[cfg(test)]
 mod tests {
-    const ANON: Backing = Backing::Anonymous { shared: false };
+    const ANON: Backing = Backing::Anonymous;
 
     #[test]
     fn backing_sharing_is_independent_of_file_write_rights() {
         assert!(!ANON.is_shared());
-        assert!(Backing::Anonymous { shared: true }.is_shared());
+        assert!(Backing::SharedAnon { object_id: 1, offset: 0 }.is_shared());
         for shared in [false, true] {
             for may_write in [false, true] {
                 assert_eq!(Backing::File(FileMapping { file_id: 1, offset: 0, shared, may_write }).is_shared(), shared);
@@ -1132,23 +1167,23 @@ mod tests {
     fn anonymous_sharing_survives_splits_and_controls_merging() {
         let mut map = VmaMap::new();
         let base = USER_MIN;
-        let shared = Backing::Anonymous { shared: true };
+        let shared = Backing::SharedAnon { object_id: 1, offset: 0 };
         map.map(MapPlace::FixedNoReplace(base), 4 * P, RW, shared).unwrap();
         map.map_anon(MapPlace::FixedNoReplace(base + 4 * P), P, RW).unwrap();
         assert_eq!(map.len(), 2); // different sharing must not coalesce
         map.protect(base + P, P, Prot::NONE).unwrap();
         assert_eq!(map.len(), 4);
         for addr in [base, base + P, base + 2 * P, base + 3 * P] {
-            assert_eq!(map.find(addr).unwrap().backing, shared);
+            assert_eq!(map.find(addr).unwrap().backing, shared.advance(map.find(addr).unwrap().start - base).unwrap());
         }
         map.protect(base + P, P, RW).unwrap();
         assert_eq!(map.len(), 2); // same sharing coalesces again
         let removed = map.unmap(base + P, P).unwrap();
-        assert_eq!(removed[0].backing, shared);
-        assert_eq!(map.find(base + 2 * P).unwrap().backing, shared);
+        assert_eq!(removed[0].backing, shared.advance(P).unwrap());
+        assert_eq!(map.find(base + 2 * P).unwrap().backing, shared.advance(2 * P).unwrap());
         let cloned = map.clone();
         map.map_anon(MapPlace::Fixed(base + 2 * P), P, RW).unwrap();
-        assert_eq!(cloned.find(base + 2 * P).unwrap().backing, shared);
+        assert_eq!(cloned.find(base + 2 * P).unwrap().backing, shared.advance(2 * P).unwrap());
         assert_eq!(map.find(base + 2 * P).unwrap().backing, ANON);
         assert_invariants(&map);
         assert_invariants(&cloned);
@@ -1260,17 +1295,52 @@ mod tests {
         assert_eq!(
             removed,
             vec![
-                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON, is_stack: false },
-                Vma { start: base + 6 * P, end: base + 8 * P, prot: RX, backing: ANON, is_stack: false },
+                Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base + 2 * P,
+                    end: base + 4 * P,
+                    prot: RW,
+                    backing: ANON,
+                    is_stack: false
+                },
+                Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base + 6 * P,
+                    end: base + 8 * P,
+                    prot: RX,
+                    backing: ANON,
+                    is_stack: false
+                },
             ]
         );
         let vmas: Vec<_> = map.iter().copied().collect();
         assert_eq!(
             vmas,
             vec![
-                Vma { start: base, end: base + 2 * P, prot: RW, backing: ANON, is_stack: false },
-                Vma { start: base + 2 * P, end: base + 8 * P, prot: Prot::READ, backing: ANON, is_stack: false },
-                Vma { start: base + 8 * P, end: base + 10 * P, prot: RX, backing: ANON, is_stack: false },
+                Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base,
+                    end: base + 2 * P,
+                    prot: RW,
+                    backing: ANON,
+                    is_stack: false
+                },
+                Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base + 2 * P,
+                    end: base + 8 * P,
+                    prot: Prot::READ,
+                    backing: ANON,
+                    is_stack: false
+                },
+                Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base + 8 * P,
+                    end: base + 10 * P,
+                    prot: RX,
+                    backing: ANON,
+                    is_stack: false
+                },
             ]
         );
         assert_invariants(&map);
@@ -1301,7 +1371,17 @@ mod tests {
 
         // Split middle out of one VMA.
         let mid = map.unmap(base + 3 * P, 2 * P).unwrap();
-        assert_eq!(mid, vec![Vma { start: base + 3 * P, end: base + 5 * P, prot: RW, backing: ANON, is_stack: false }]);
+        assert_eq!(
+            mid,
+            vec![Vma {
+                flags: crate::VmaFlags::NONE,
+                start: base + 3 * P,
+                end: base + 5 * P,
+                prot: RW,
+                backing: ANON,
+                is_stack: false
+            }]
+        );
         assert_eq!(map.len(), 2);
         assert_eq!(map.find(base + 2 * P).unwrap().end, base + 3 * P);
         assert!(map.find(base + 3 * P).is_none());
@@ -1315,8 +1395,22 @@ mod tests {
         assert_eq!(
             span,
             vec![
-                Vma { start: base + 2 * P, end: base + 3 * P, prot: RW, backing: ANON, is_stack: false },
-                Vma { start: base + 5 * P, end: base + 6 * P, prot: RW, backing: ANON, is_stack: false },
+                Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base + 2 * P,
+                    end: base + 3 * P,
+                    prot: RW,
+                    backing: ANON,
+                    is_stack: false
+                },
+                Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base + 5 * P,
+                    end: base + 6 * P,
+                    prot: RW,
+                    backing: ANON,
+                    is_stack: false
+                },
             ]
         );
         let remaining: Vec<_> = map.iter().map(|v| (v.start, v.end)).collect();
@@ -1387,7 +1481,7 @@ mod tests {
         assert_eq!(brk.mapped_end(), init + P);
         assert_eq!(
             map.find(init).unwrap(),
-            &Vma { start: init, end: init + P, prot: RW, backing: ANON, is_stack: false }
+            &Vma { flags: crate::VmaFlags::NONE, start: init, end: init + P, prot: RW, backing: ANON, is_stack: false }
         );
 
         // Grow within same page -> no new VMA change.
@@ -1423,7 +1517,14 @@ mod tests {
         assert_eq!((s2.current, s2.succeeded), (init + P + 10, true));
         assert_eq!(
             s2.unmapped,
-            vec![Vma { start: init + 2 * P, end: init + 4 * P, prot: RW, backing: ANON, is_stack: false }]
+            vec![Vma {
+                flags: crate::VmaFlags::NONE,
+                start: init + 2 * P,
+                end: init + 4 * P,
+                prot: RW,
+                backing: ANON,
+                is_stack: false
+            }]
         );
         assert_eq!(brk.mapped_end(), init + 2 * P);
         assert!(map.find(init + 4 * P).is_some(), "blocker VMA untouched");
@@ -1439,7 +1540,17 @@ mod tests {
         // Shrink all the way back to initial unmaps the rest of brk.
         let s3 = brk.set(&mut map, init);
         assert_eq!((s3.current, s3.succeeded), (init, true));
-        assert_eq!(s3.unmapped, vec![Vma { start: init, end: init + 2 * P, prot: RW, backing: ANON, is_stack: false }]);
+        assert_eq!(
+            s3.unmapped,
+            vec![Vma {
+                flags: crate::VmaFlags::NONE,
+                start: init,
+                end: init + 2 * P,
+                prot: RW,
+                backing: ANON,
+                is_stack: false
+            }]
+        );
         assert_eq!(brk.mapped_end(), init);
         assert_invariants(&map);
     }
@@ -1500,7 +1611,14 @@ mod tests {
                         {
                             last.end = e;
                         } else {
-                            out.push(Vma { start: s, end: e, prot, backing: ANON, is_stack: false });
+                            out.push(Vma {
+                                flags: crate::VmaFlags::NONE,
+                                start: s,
+                                end: e,
+                                prot,
+                                backing: ANON,
+                                is_stack: false,
+                            });
                         }
                     }
                 }
@@ -1665,6 +1783,7 @@ mod tests {
         assert_eq!(
             removed,
             vec![Vma {
+                flags: VmaFlags::NONE,
                 start: base + 3 * P,
                 end: base + 5 * P,
                 prot: RW,
@@ -1675,8 +1794,16 @@ mod tests {
         assert_eq!(
             map.iter().copied().collect::<Vec<_>>(),
             vec![
-                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm), is_stack: false },
                 Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base,
+                    end: base + 3 * P,
+                    prot: RW,
+                    backing: Backing::File(fm),
+                    is_stack: false
+                },
+                Vma {
+                    flags: VmaFlags::NONE,
                     start: base + 5 * P,
                     end: base + 8 * P,
                     prot: RW,
@@ -1691,8 +1818,16 @@ mod tests {
         assert_eq!(
             map.iter().copied().collect::<Vec<_>>(),
             vec![
-                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm), is_stack: false },
                 Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base,
+                    end: base + 3 * P,
+                    prot: RW,
+                    backing: Backing::File(fm),
+                    is_stack: false
+                },
+                Vma {
+                    flags: VmaFlags::NONE,
                     start: base + 5 * P,
                     end: base + 6 * P,
                     prot: RW,
@@ -1700,6 +1835,7 @@ mod tests {
                     is_stack: false,
                 },
                 Vma {
+                    flags: VmaFlags::NONE,
                     start: base + 6 * P,
                     end: base + 7 * P,
                     prot: Prot::READ,
@@ -1707,6 +1843,7 @@ mod tests {
                     is_stack: false,
                 },
                 Vma {
+                    flags: VmaFlags::NONE,
                     start: base + 7 * P,
                     end: base + 8 * P,
                     prot: RW,
@@ -1722,6 +1859,7 @@ mod tests {
         assert_eq!(
             *right,
             Vma {
+                flags: VmaFlags::NONE,
                 start: base + 5 * P,
                 end: base + 8 * P,
                 prot: RW,
@@ -1734,6 +1872,7 @@ mod tests {
         assert_eq!(right.subrange(base + 4 * P, base + 6 * P, RW), None);
         assert_eq!(right.subrange(base + 6 * P, base + 6 * P, RW), None);
         let max_vma = Vma {
+            flags: VmaFlags::NONE,
             start: base,
             end: base + 2 * P,
             prot: Prot::READ,
@@ -1765,6 +1904,7 @@ mod tests {
         assert_eq!(
             *map.find(base).unwrap(),
             Vma {
+                flags: crate::VmaFlags::NONE,
                 start: base,
                 end: base + 6 * P,
                 prot: Prot::READ,
@@ -1792,6 +1932,7 @@ mod tests {
 
         // 3. can_merge_with handles near-u64::MAX offset without overflowing.
         let a = Vma {
+            flags: VmaFlags::NONE,
             start: base,
             end: base + 2 * P,
             prot: Prot::READ,
@@ -1799,6 +1940,7 @@ mod tests {
             is_stack: false,
         };
         let b = Vma {
+            flags: VmaFlags::NONE,
             start: base + 2 * P,
             end: base + 3 * P,
             prot: Prot::READ,
@@ -1855,6 +1997,7 @@ mod tests {
         assert_eq!(
             m.unmapped,
             vec![Vma {
+                flags: VmaFlags::NONE,
                 start: base + 2 * P,
                 end: base + 4 * P,
                 prot: RW,
@@ -1865,9 +2008,24 @@ mod tests {
         assert_eq!(
             map.iter().copied().collect::<Vec<_>>(),
             vec![
-                Vma { start: base, end: base + 2 * P, prot: RW, backing: Backing::File(fm), is_stack: false },
-                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON, is_stack: false },
                 Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base,
+                    end: base + 2 * P,
+                    prot: RW,
+                    backing: Backing::File(fm),
+                    is_stack: false
+                },
+                Vma {
+                    flags: crate::VmaFlags::NONE,
+                    start: base + 2 * P,
+                    end: base + 4 * P,
+                    prot: RW,
+                    backing: ANON,
+                    is_stack: false
+                },
+                Vma {
+                    flags: VmaFlags::NONE,
                     start: base + 4 * P,
                     end: base + 6 * P,
                     prot: RW,
@@ -1887,12 +2045,26 @@ mod tests {
         let m2 = map.map_file(MapPlace::Fixed(base + 2 * P), 2 * P, RW, mid_fm).unwrap();
         assert_eq!(
             m2.unmapped,
-            vec![Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON, is_stack: false }]
+            vec![Vma {
+                flags: crate::VmaFlags::NONE,
+                start: base + 2 * P,
+                end: base + 4 * P,
+                prot: RW,
+                backing: ANON,
+                is_stack: false
+            }]
         );
         assert_eq!(map.len(), 1);
         assert_eq!(
             *map.find(base).unwrap(),
-            Vma { start: base, end: base + 6 * P, prot: RW, backing: Backing::File(fm), is_stack: false }
+            Vma {
+                flags: crate::VmaFlags::NONE,
+                start: base,
+                end: base + 6 * P,
+                prot: RW,
+                backing: Backing::File(fm),
+                is_stack: false
+            }
         );
         assert_invariants(&map);
     }
@@ -1948,7 +2120,7 @@ mod tests {
                     let addr = BASE + i as u64 * P;
                     let got = map.find(addr).map(|v| {
                         let pb = match v.backing {
-                            Backing::Anonymous { .. } => PageBacking::Anon,
+                            Backing::Anonymous | Backing::SharedAnon { .. } => PageBacking::Anon,
                             Backing::File(fm) => PageBacking::File {
                                 file_id: fm.file_id,
                                 offset: fm.offset + (addr - v.start),
@@ -1975,7 +2147,14 @@ mod tests {
                         {
                             last.end = e;
                         } else {
-                            out.push(Vma { start: s, end: e, prot, backing: to_vma_backing(pb), is_stack: false });
+                            out.push(Vma {
+                                flags: crate::VmaFlags::NONE,
+                                start: s,
+                                end: e,
+                                prot,
+                                backing: to_vma_backing(pb),
+                                is_stack: false,
+                            });
                         }
                         prev_pb = Some((prot, pb));
                     } else {
@@ -2006,7 +2185,7 @@ mod tests {
                 let fill_model = |model: &mut [Option<(Prot, PageBacking)>; N], lo: usize, pages: usize| {
                     for (idx, slot) in model[lo..lo + pages].iter_mut().enumerate() {
                         let pb = match backing {
-                            Backing::Anonymous { .. } => PageBacking::Anon,
+                            Backing::Anonymous | Backing::SharedAnon { .. } => PageBacking::Anon,
                             Backing::File(f) => PageBacking::File {
                                 file_id: f.file_id,
                                 offset: f.offset + idx as u64 * P,
@@ -2213,7 +2392,7 @@ mod tests {
         let data_limit = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 3 * P, rlimit_data_max: 3 * P };
         let priv_file = Backing::File(FileMapping { file_id: 1, offset: 0, shared: false, may_write: true });
         let shared_file = Backing::File(FileMapping { file_id: 2, offset: 0, shared: true, may_write: true });
-        let shared_anon = Backing::Anonymous { shared: true };
+        let shared_anon = Backing::SharedAnon { object_id: 1, offset: 0 };
         // Private writable file mapping counts as data (2P).
         let pf = map.map_with_limits(MapPlace::Hint(None), 2 * P, RW, priv_file, data_limit, stack).unwrap();
         assert_eq!(map.data_bytes(), 2 * P);

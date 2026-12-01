@@ -484,6 +484,7 @@ impl VfsInode for ProcfsInode {
                     b"." => Ok(self.spawn(ProcKind::PidDir(pid)) as Arc<dyn VfsInode>),
                     b".." => Ok(root_arc as Arc<dyn VfsInode>),
                     b"exe" => Ok(self.spawn(ProcKind::PidExe(pid)) as Arc<dyn VfsInode>),
+                    b"status" => Ok(self.spawn(ProcKind::PidStatus(pid)) as Arc<dyn VfsInode>),
                     b"maps" => Ok(self.spawn(ProcKind::PidMaps(pid)) as Arc<dyn VfsInode>),
                     b"fd" => Ok(self.spawn(ProcKind::PidFdDir(pid)) as Arc<dyn VfsInode>),
                     b"mounts" => Ok(self.spawn(ProcKind::PidMounts(pid)) as Arc<dyn VfsInode>),
@@ -615,6 +616,7 @@ impl VfsInode for ProcfsInode {
                     dir_entry(ProcKind::PidNsDir(pid), "ns"),
                     dir_entry(ProcKind::PidStatm(pid), "statm"),
                     dir_entry(ProcKind::PidUidMap(pid), "uid_map"),
+                    dir_entry(ProcKind::PidStatus(pid), "status"),
                 ];
                 entries.extend((0u64..).zip(fixed));
             }
@@ -737,6 +739,18 @@ impl VfsInode for ProcfsInode {
             ProcKind::Version => format_version().into_bytes(),
             ProcKind::PidMaps(pid) => process::process_maps(pid).ok_or(VfsError::NoEnt)?,
             ProcKind::PidStatm(pid) => process::process_statm(pid).ok_or(VfsError::NoEnt)?,
+            ProcKind::PidStatus(pid) => {
+                if !process::has_pid(pid) {
+                    return Err(VfsError::NoEnt);
+                }
+                let mut text = format!("Pid:\t{pid}\n");
+                if let Some(space) = process::process_address_space(pid) {
+                    let status = space.vm_status();
+                    let _ = writeln!(text, "VmLck:\t{} kB", status.locked_bytes / 1024);
+                    let _ = writeln!(text, "VmPTE:\t{} kB", status.page_table_bytes / 1024);
+                }
+                text.into_bytes()
+            }
             _ => return Err(VfsError::Inval),
         };
         Ok(slice_read(&text, offset, buf))
@@ -1201,6 +1215,7 @@ crate::ktest!(
                     (ProcKind::PidNsDir(pid).ino(), InodeType::Dir, "ns"),
                     (ProcKind::PidStatm(pid).ino(), InodeType::File, "statm"),
                     (ProcKind::PidUidMap(pid).ino(), InodeType::File, "uid_map"),
+                    (ProcKind::PidStatus(pid).ino(), InodeType::File, "status"),
                 ],
             )?;
 
@@ -1657,7 +1672,13 @@ crate::ktest!(
             let space = crate::sched::current_address_space().ok_or("space")?;
             let rw = Prot::READ | Prot::WRITE;
             let anon_va = space
-                .map_anon_at(MapPlace::Hint(None), 4 * PAGE_SIZE, rw, Sharing::Private)
+                .map_anon_at(
+                    MapPlace::Hint(None),
+                    4 * PAGE_SIZE,
+                    rw,
+                    Sharing::Private,
+                    crate::mm::user_vm::MapLock::UNLIMITED,
+                )
                 .map_err(|_| "mmap anon")?;
             let after_map = parse_statm(&*statm)?;
             kassert_eq!(after_map[0], base[0] + 4);
@@ -1677,7 +1698,13 @@ crate::ktest!(
 
             // Map 2 shared anonymous pages and touch 1: resident +1, shared +1, data_stack unchanged.
             let sh_va = space
-                .map_anon_at(MapPlace::Hint(None), 2 * PAGE_SIZE, rw, Sharing::Shared)
+                .map_anon_at(
+                    MapPlace::Hint(None),
+                    2 * PAGE_SIZE,
+                    rw,
+                    Sharing::Shared,
+                    crate::mm::user_vm::MapLock::UNLIMITED,
+                )
                 .map_err(|_| "mmap shared")?;
             copy_to_user(sh_va, &[3u8; 4]).map_err(|_| "touch shared")?;
             let after_sh = parse_statm(&*statm)?;
@@ -1696,7 +1723,15 @@ crate::ktest!(
             tmp.inode().write_at(0, &[0x5au8; 8192]).map_err(|_| "write tmp")?;
             let mapped = crate::mm::user_vm::MappedFile::of(&tmp, true);
             let f_va = space
-                .mmap_file(MapPlace::Hint(None), 2 * PAGE_SIZE, Prot::READ, mapped, 0, Sharing::Shared)
+                .mmap_file(
+                    MapPlace::Hint(None),
+                    2 * PAGE_SIZE,
+                    Prot::READ,
+                    mapped,
+                    0,
+                    Sharing::Shared,
+                    crate::mm::user_vm::MapLock::UNLIMITED,
+                )
                 .map_err(|_| "mmap file")?;
             let mut byte = [0u8; 1];
             crate::user::copy_from_user(&mut byte, f_va).map_err(|_| "read file page")?;

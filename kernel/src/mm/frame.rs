@@ -443,12 +443,13 @@ impl UserFrame {
         core::mem::forget(self);
         f
     }
-    /// Take another reference from a live user leaf, refusing count overflow.
+    /// Take another reference from a live counted leaf or shared object, refusing count overflow.
     /// Panics if the frame is uncounted or outside the managed span.
     ///
     /// # Safety
-    /// The caller holds the leaf's address-space lock, keeping its reference
-    /// live, and prevents writes through private mappings before publishing
+    /// The caller holds the leaf's address-space lock or the shared object's
+    /// pages lock, keeping an existing counted reference live, and prevents
+    /// writes through private mappings before publishing
     /// another mapping of the returned reference.
     pub(super) unsafe fn share_leaf(f: PhysFrame) -> Option<Self> {
         match refs().inc(f) {
@@ -1225,9 +1226,11 @@ crate::ktest!(
         let none = leaf(&parent, A + P)?.phys;
         kassert_eq!((user_count(old), user_count(none)), (1, 1));
         let private_flags = u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS | general::MAP_FIXED_NOREPLACE);
-        parent.mmap_anon(A + 2 * P, P, RW, private_flags).map_err(|_| "lazy private")?;
+        parent
+            .mmap_anon(A + 2 * P, P, RW, private_flags, crate::mm::user_vm::MapLock::UNLIMITED)
+            .map_err(|_| "lazy private")?;
         let shared_flags = u64::from(general::MAP_SHARED | general::MAP_ANONYMOUS | general::MAP_FIXED_NOREPLACE);
-        parent.mmap_anon(S, 2 * P, RW, shared_flags).map_err(|_| "shared")?;
+        parent.mmap_anon(S, 2 * P, RW, shared_flags, crate::mm::user_vm::MapLock::UNLIMITED).map_err(|_| "shared")?;
         let child;
         let parent_copy;
         {
@@ -1275,7 +1278,7 @@ crate::ktest!(
                 let b = leaf(&child, addr)?;
                 kassert_eq!(a.phys, b.phys);
                 kassert!(a.writable && b.writable && !a.shared && !b.shared);
-                kassert_eq!(user_count(a.phys), 2);
+                kassert_eq!(user_count(a.phys), 3); // object plus both leaves
             }
             kassert_eq!(copy_from_user(&mut bytes, S + P), Ok(()));
             kassert_eq!(bytes, [0; 6]);
@@ -1296,7 +1299,7 @@ crate::ktest!(
         kassert_eq!(user_count(old), 0);
         kassert_eq!(user_count(none), 1);
         for f in shared {
-            kassert_eq!(user_count(f), 1);
+            kassert_eq!(user_count(f), 2); // object plus parent leaf
         }
         // Model CLONE_VM's two processes directly. An observer Arc must
         // neither count as a process nor delay teardown at users == 0.
@@ -1404,7 +1407,15 @@ crate::ktest!(
         // exactly one frame per page. Warm the fork's metadata allocations.
         parent.map_eager_with_bytes(A, P, RW, b"anchor").map_err(|_| "anchor")?;
         drop(parent.fork_copy().map_err(|_| "warm fork")?);
-        parent.map_anon_at(MapPlace::FixedNoReplace(S), 2 * P, RW, Sharing::Shared).map_err(|_| "shared VMA")?;
+        parent
+            .map_anon_at(
+                MapPlace::FixedNoReplace(S),
+                2 * P,
+                RW,
+                Sharing::Shared,
+                crate::mm::user_vm::MapLock::UNLIMITED,
+            )
+            .map_err(|_| "shared VMA")?;
         let entries = entries()?;
         let reserved = with_state(|s| s.reserved);
         let missing = |addr| {
@@ -1451,7 +1462,7 @@ crate::ktest!(
         kassert!(matches!(failed, Err(UserVmError::OutOfMemory)));
         let first = first.ok_or("first page was not retained")?;
         kassert!(first.present && first.user && first.writable && !first.executable && !first.shared);
-        kassert_eq!(user_count(first.phys), 1);
+        kassert_eq!(user_count(first.phys), 2); // object plus leaf
         // SAFETY: the parent's counted leaf keeps this HHDM-mapped frame
         // live; no CPU is running this space or writing its shared page.
         let bytes =
@@ -1460,7 +1471,7 @@ crate::ktest!(
         kassert!(second_missing);
         kassert_eq!(parent.handle_page_fault(S + P, 1 << 1), FaultResult::Resolved);
         let second = file_vm_leaf(&parent, S + P).ok_or("second page did not fault in")?;
-        kassert_eq!(user_count(second.phys), 1);
+        kassert_eq!(user_count(second.phys), 2); // object plus leaf
         parent.teardown();
         kassert!(!parent.add_user());
         for phys in [first.phys, second.phys] {

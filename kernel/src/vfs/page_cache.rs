@@ -1156,6 +1156,15 @@ impl PageCache {
         self.release_accounting(removed.len());
     }
 
+    /// Punch page indices `[start, end)` from a shmem file without changing its size.
+    /// Mapped pins keep retired frames alive until the VM invalidates leaves.
+    pub(super) fn punch_pages(&mut self, start: u64, end: u64) {
+        while let Some(index) = self.pages.range(start..end).next().map(|(&index, _)| index) {
+            self.pages.remove(&index);
+            self.release_accounting(1);
+        }
+    }
+
     /// Drop every page from `start_page` on without a size change, dirty or
     /// mapped ones too (unlike reclaim, which writes dirty pages back and
     /// skips mapped ones): a dirty page's data is lost. Ktests only: a

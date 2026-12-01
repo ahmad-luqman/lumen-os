@@ -860,6 +860,7 @@ mod tests {
                     file_vm_open(&f)?,
                     0,
                     Sharing::Private,
+                    crate::mm::user_vm::MapLock::UNLIMITED,
                 )
                 .map_err(|_| "map")?;
             for off in [0, P] {
@@ -900,7 +901,17 @@ mod tests {
         let space = crate::sched::current_address_space().ok_or("no address space")?;
         let file = crate::mm::user_vm::file_vm_open(f)?;
         let rw = Prot::READ | Prot::WRITE;
-        let va = space.mmap_file(MapPlace::Hint(None), 3 * P, rw, file, 0, Sharing::Shared).map_err(|_| "mmap_file")?;
+        let va = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                3 * P,
+                rw,
+                file,
+                0,
+                Sharing::Shared,
+                crate::mm::user_vm::MapLock::UNLIMITED,
+            )
+            .map_err(|_| "mmap_file")?;
         let mut byte = [0u8; 1];
         for i in 0..3 {
             kassert_eq!(copy_from_user(&mut byte, va + i * P + 200), Ok(()));
@@ -969,10 +980,26 @@ mod tests {
                 let other = Arc::new(AddressSpace::new().map_err(|_| "other AddressSpace::new")?);
                 let rw = Prot::READ | Prot::WRITE;
                 let shared = other
-                    .mmap_file(MapPlace::Hint(None), 3 * P, rw, file_vm_open(f)?, 0, Sharing::Shared)
+                    .mmap_file(
+                        MapPlace::Hint(None),
+                        3 * P,
+                        rw,
+                        file_vm_open(f)?,
+                        0,
+                        Sharing::Shared,
+                        crate::mm::user_vm::MapLock::UNLIMITED,
+                    )
                     .map_err(|_| "other map shared")?;
                 let priv_va = other
-                    .mmap_file(MapPlace::Hint(None), 3 * P, rw, file_vm_open(f)?, 0, Sharing::Private)
+                    .mmap_file(
+                        MapPlace::Hint(None),
+                        3 * P,
+                        rw,
+                        file_vm_open(f)?,
+                        0,
+                        Sharing::Private,
+                        crate::mm::user_vm::MapLock::UNLIMITED,
+                    )
                     .map_err(|_| "other map priv")?;
                 let off = check_page * P;
                 kassert_eq!(other.handle_page_fault(shared + off, 1 << 1), FaultResult::Resolved);

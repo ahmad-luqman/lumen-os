@@ -12,7 +12,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use lumen_elf::loader::{ElfLoadError, LoadedElf, MappedRange, PageAction, Perm};
 use lumen_elf::stack::{AuxvInfo, InitialStack, StackBuildError, build_initial_stack};
@@ -22,7 +22,7 @@ use lumen_vfs::{AccessMode, DevId, Ino, OpenFile, OpenGuard, VfsError, VfsInode,
 use lumen_vm::maps::ImageRange;
 use lumen_vm::{
     Backing, Brk, FileMapping, MMAP_TOP, MapPlace, PAGE_SIZE, Prot, StackBounds, USER_MAX, USER_MIN, USER_STACK_TOP,
-    VmError, VmLimits, Vma, VmaMap, is_data_vma, vma_charged_len,
+    VmError, VmLimits, Vma, VmaFlags, VmaMap, is_data_vma, vma_charged_len,
 };
 
 use super::tlb::{self, Shoot};
@@ -147,6 +147,8 @@ pub enum FaultResult {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserVmError {
     OutOfMemory,
+    LockedLimit,
+    LockPermission,
     Elf(ElfLoadError),
     Stack(StackBuildError),
     /// The program's images and stack collide (`EEXIST`, as Linux's
@@ -177,6 +179,8 @@ impl UserVmError {
             UserVmError::Elf(_) => errno::ENOEXEC,
             UserVmError::Stack(_) => errno::E2BIG,
             UserVmError::NoDev => errno::ENODEV,
+            UserVmError::LockedLimit => errno::EAGAIN,
+            UserVmError::LockPermission => errno::EPERM,
             UserVmError::ImageRead(e) => e.to_errno(),
         }
     }
@@ -208,6 +212,8 @@ impl fmt::Display for UserVmError {
             UserVmError::Vm(e) => write!(f, "VM error: {e}"),
             UserVmError::InvalidArg => f.write_str("invalid argument"),
             UserVmError::NoDev => f.write_str("the file can't be mapped"),
+            UserVmError::LockedLimit => f.write_str("memory-lock limit exceeded"),
+            UserVmError::LockPermission => f.write_str("memory locking is not permitted"),
             UserVmError::ImageRead(e) => write!(f, "executable read: {e}"),
         }
     }
@@ -253,7 +259,7 @@ fn map_error_vm(err: MapError) -> UserVmError {
 /// The caller holds the root's address-space lock and meets map_user_page's
 /// root, address and private-write exclusion requirements.
 unsafe fn map_user_frame(
-    root: PhysFrame,
+    space: &AddressSpace,
     va: VirtAddr,
     reference: frame::UserFrame,
     attrs: Attrs,
@@ -261,7 +267,7 @@ unsafe fn map_user_frame(
     assert!(!attrs.shared(), "a counted leaf cannot be a page-cache leaf");
     // SAFETY: caller holds Lock 1 and supplies valid root/address/rights;
     // the token keeps the frame allocated until the leaf takes it.
-    unsafe { paging::map_user_page(root, va, reference.frame(), attrs) }?;
+    unsafe { paging::map_user_page_counted(space.root, va, reference.frame(), attrs, &space.table_pages) }?;
     let _ = reference.into_raw();
     Ok(())
 }
@@ -270,10 +276,10 @@ unsafe fn map_user_frame(
 ///
 /// # Safety
 /// The caller meets map_user_frame's locking and mapping requirements.
-unsafe fn map_zeroed_user_page(root: PhysFrame, va: VirtAddr, attrs: Attrs) -> Result<(), MapError> {
+unsafe fn map_zeroed_user_page(space: &AddressSpace, va: VirtAddr, attrs: Attrs) -> Result<(), MapError> {
     let reference = frame::alloc_user().ok_or(MapError::OutOfMemory)?;
     // SAFETY: caller supplies the required lock, root, address and rights.
-    unsafe { map_user_frame(root, va, reference, attrs) }
+    unsafe { map_user_frame(space, va, reference, attrs) }
 }
 
 /// Translate allocation failure; any other mapping error violates fork's
@@ -328,6 +334,72 @@ pub fn prot_from_linux(raw: u64) -> Option<Prot> {
     Prot::from_bits(raw as u8)
 }
 
+/// Shared anonymous storage outlives individual leaves. Offsets, rather than
+/// virtual addresses, identify pages across fork and zero-size mremap aliases.
+struct SharedAnon {
+    /// Immutable shmem i_size; mremap changes VMAs, never the object size.
+    size: u64,
+    pages: SleepMutex<BTreeMap<u64, frame::UserFrame>>,
+    spaces: SleepMutex<Vec<Weak<AddressSpace>>>,
+}
+
+impl SharedAnon {
+    fn register(&self, space: &Arc<AddressSpace>) {
+        let mut spaces = self.spaces.lock();
+        spaces.retain(|s| s.strong_count() != 0);
+        if !spaces.iter().any(|s| s.ptr_eq(&Arc::downgrade(space))) {
+            spaces.push(Arc::downgrade(space));
+        }
+    }
+
+    fn page(&self, offset: u64) -> Result<frame::UserFrame, MapError> {
+        let mut pages = self.pages.lock();
+        let page = match pages.entry(offset) {
+            alloc::collections::btree_map::Entry::Vacant(slot) => {
+                slot.insert(frame::alloc_user().ok_or(MapError::OutOfMemory)?)
+            }
+            alloc::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
+        };
+        // SAFETY: the object owns a counted reference under its pages lock.
+        unsafe { frame::UserFrame::share_leaf(page.frame()) }.ok_or(MapError::OutOfMemory)
+    }
+
+    fn remove(self: &Arc<Self>, start: u64, end: u64) {
+        // Drop the object's references first. Existing leaves keep their
+        // frames alive until each space completes its shootdown.
+        drop_range(&mut self.pages.lock(), start, end);
+        let spaces = self.spaces.lock().clone();
+        for space in spaces.into_iter().filter_map(|s| s.upgrade()) {
+            let mut inner = space.inner.lock();
+            let mut cursor = USER_MIN;
+            while let Some(vma) = next_vma(&inner.vmas, cursor, USER_MAX) {
+                cursor = vma.end;
+                let Backing::SharedAnon { object_id, offset } = vma.backing else {
+                    continue;
+                };
+                if !inner.shmem.get(&object_id).is_some_and(|object| Arc::ptr_eq(object, self)) {
+                    continue;
+                }
+                let a = start.max(offset);
+                let b = end.min(offset + vma.len());
+                if a < b {
+                    space.unmap_range_locked(&mut inner, vma.start + a - offset, vma.start + b - offset);
+                }
+            }
+        }
+    }
+}
+
+/// Resolve an in-bounds object page; callers distinguish non-shmem from EOF.
+fn shared_anon_page<'a>(inner: &'a AddressSpaceInner, vma: &Vma, addr: u64) -> Option<(&'a Arc<SharedAnon>, u64)> {
+    let Backing::SharedAnon { object_id, offset } = vma.backing else {
+        return None;
+    };
+    let object = inner.shmem.get(&object_id)?;
+    let offset = offset.checked_add(addr.checked_sub(vma.start)?)?;
+    (addr < vma.end && offset < object.size).then_some((object, offset))
+}
+
 struct AddressSpaceInner {
     stack_bottom: u64,
     /// Lowest page-aligned user stack address committed so far. Initialized at
@@ -341,6 +413,8 @@ struct AddressSpaceInner {
     /// Linux's `(PAGE_ALIGN(end_code) - (start_code & PAGE_MASK)) >> PAGE_SHIFT`
     /// reported as the `text` field of `/proc/<pid>/statm`.
     text_pages: u64,
+    /// Objects referenced by SharedAnon VMAs; offsets live only in the VMA map.
+    shmem: BTreeMap<u64, Arc<SharedAnon>>,
     vmas: VmaMap,
     brk: Brk,
     torn_down: bool,
@@ -371,6 +445,88 @@ struct AddressSpaceInner {
     /// The file and error of the last file-fault failure warned about, so a
     /// streak of the same failure warns once (`file_page`).
     fault_warned: Option<(u64, VfsError)>,
+    /// MCL_FUTURE: charge new mappings using the current syscall limit.
+    lock_future: bool,
+    #[cfg(feature = "ktest")]
+    fail_remap_reserve: bool,
+}
+
+/// Virtual memory counters used by /proc/<pid>/status, in bytes.
+pub struct VmStatus {
+    pub locked_bytes: u64,
+    pub page_table_bytes: u64,
+}
+
+const FAULT_PRESENT: u64 = 1;
+const FAULT_WRITE: u64 = 1 << 1;
+const FAULT_USER: u64 = 1 << 2;
+const FAULT_RESERVED: u64 = 1 << 3;
+const FAULT_FETCH: u64 = 1 << 4;
+
+fn next_vma(vmas: &VmaMap, start: u64, end: u64) -> Option<Vma> {
+    vmas.overlapping(start, end).next().copied()
+}
+
+fn set_all_locked(inner: &mut AddressSpaceInner, locked: bool) {
+    let mut cursor = USER_MIN;
+    while let Some(vma) = next_vma(&inner.vmas, cursor, USER_MAX) {
+        cursor = vma.end;
+        inner.vmas.set_flag(vma.start, vma.len(), VmaFlags::LOCKED, locked).expect("existing VMA");
+    }
+    sync_writable_vmas(inner);
+}
+
+/// Unknown advice is rejected, with one warning per boot (no allocation).
+fn log_unsupported_madvise(advice: i32) {
+    static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+    warn_once(&WARNED, format_args!("unsupported madvise advice={advice}"));
+}
+
+fn warn_once(warned: &core::sync::atomic::AtomicBool, message: fmt::Arguments<'_>) {
+    if !warned.swap(true, Ordering::Relaxed) {
+        log::warn!(target: "linux", "{message}");
+    }
+}
+
+/// Per-call mmap lock request and current RLIMIT_MEMLOCK (never cached).
+#[derive(Clone, Copy)]
+pub struct MapLock {
+    requested: bool,
+    limit: u64,
+}
+impl MapLock {
+    pub const UNLIMITED: Self = Self { requested: false, limit: u64::MAX };
+    pub fn new(flags: u64, limit: u64) -> Self {
+        Self { requested: flags & u64::from(general::MAP_LOCKED) != 0, limit }
+    }
+}
+/// Mark newly mapped pages locked and validate the resulting total charge.
+fn lock_mapping(vmas: &mut VmaMap, start: u64, len: u64, limit: u64) -> Result<(), UserVmError> {
+    vmas.set_flag(start, len, VmaFlags::LOCKED, true)?;
+    if vmas.locked_bytes() > limit {
+        return Err(UserVmError::LockedLimit);
+    }
+    Ok(())
+}
+
+impl AddressSpaceInner {
+    fn map_locked(
+        &mut self,
+        lock: MapLock,
+        map: impl FnOnce(&mut VmaMap) -> Result<lumen_vm::Mapped, VmError>,
+    ) -> Result<lumen_vm::Mapped, UserVmError> {
+        if lock.requested && lock.limit == 0 {
+            return Err(UserVmError::LockPermission);
+        }
+        if !self.lock_future && !lock.requested {
+            return Ok(map(&mut self.vmas)?);
+        }
+        let mut next = self.vmas.clone();
+        let mapped = map(&mut next)?;
+        lock_mapping(&mut next, mapped.start, mapped.end - mapped.start, lock.limit)?;
+        self.vmas = next;
+        Ok(mapped)
+    }
 }
 
 impl AddressSpaceInner {
@@ -412,21 +568,38 @@ pub fn file_id_of(inode: &dyn VfsInode) -> u64 {
 /// entry via `Weak::ptr_eq`) ensures a `Mapped` dropped after Lock 1 is
 /// released can never erase a fresh registration from a concurrent `mmap_file`
 /// of the same file. Dead `Weak`s are pruned at each registration.
-pub struct Mappers(SpinLock<Vec<Weak<AddressSpace>>>);
+pub struct Mappers {
+    spaces: SpinLock<Vec<Weak<AddressSpace>>>,
+    writable_vmas: AtomicU64,
+}
 
 impl Mappers {
+    /// Number of shared VMAs whose original descriptor permits writes.
+    /// B2 uses this count for F_SEAL_WRITE; mprotect never grants may-write.
+    #[allow(dead_code)] // consumed by the parallel memfd/seals lane (#597)
+    pub fn writable_vmas(&self) -> u64 {
+        self.writable_vmas.load(Ordering::Acquire)
+    }
+
+    fn add_writable_vmas(&self, n: u64) {
+        self.writable_vmas.fetch_add(n, Ordering::AcqRel);
+    }
+    fn sub_writable_vmas(&self, n: u64) {
+        let prev = self.writable_vmas.fetch_sub(n, Ordering::AcqRel);
+        debug_assert!(prev >= n);
+    }
     pub const fn new() -> Self {
-        Self(SpinLock::new(Vec::new()))
+        Self { spaces: SpinLock::new(Vec::new()), writable_vmas: AtomicU64::new(0) }
     }
 
     fn register(&self, space: &Arc<AddressSpace>) {
-        let mut list = self.0.lock();
+        let mut list = self.spaces.lock();
         list.retain(|w| w.strong_count() > 0);
         list.push(Arc::downgrade(space));
     }
 
     fn unregister_one(&self, space: &Weak<AddressSpace>) {
-        let mut list = self.0.lock();
+        let mut list = self.spaces.lock();
         let found = list.iter().position(|w| Weak::ptr_eq(w, space));
         debug_assert!(
             found.is_some() || space.strong_count() == 0,
@@ -442,13 +615,13 @@ impl Mappers {
     }
 
     fn snapshot(&self) -> Vec<Arc<AddressSpace>> {
-        let weaks = self.0.lock().clone();
+        let weaks = self.spaces.lock().clone();
         weaks.into_iter().filter_map(|w| w.upgrade()).collect()
     }
 
     #[cfg(feature = "ktest")]
     pub(crate) fn len(&self) -> usize {
-        self.0.lock().len()
+        self.spaces.lock().len()
     }
 }
 
@@ -533,6 +706,10 @@ impl KeptFile {
 /// mappers list (taking only the level 10c leaf spinlock, never a sleeping
 /// lock).
 struct Mapped {
+    writable_vmas: u64,
+    tracks_writable: bool,
+    /// Scratch count computed before retiring the previous writable-VMA charge.
+    next_writable_vmas: u64,
     kept: KeptFile,
     space: Weak<AddressSpace>,
 }
@@ -540,11 +717,13 @@ struct Mapped {
 impl Mapped {
     fn register(kept: KeptFile, space: &Arc<AddressSpace>) -> Self {
         page_cache::page_cache_mappers(&**kept.inode()).expect("every mapped file has a mappers list").register(space);
-        Self { kept, space: Arc::downgrade(space) }
+        Self { kept, space: Arc::downgrade(space), writable_vmas: 0, tracks_writable: false, next_writable_vmas: 0 }
     }
 
     fn fork_for(&self, child: &Arc<AddressSpace>) -> Self {
-        Self::register(self.kept.clone(), child)
+        let mut mapped = Self::register(self.kept.clone(), child);
+        mapped.tracks_writable = self.tracks_writable;
+        mapped
     }
 
     fn inode(&self) -> &Arc<dyn VfsInode> {
@@ -562,9 +741,9 @@ impl Mapped {
 
 impl Drop for Mapped {
     fn drop(&mut self) {
-        page_cache::page_cache_mappers(&**self.kept.inode())
-            .expect("every mapped file has a mappers list")
-            .unregister_one(&self.space);
+        let mappers = page_cache::page_cache_mappers(&**self.kept.inode()).expect("mappers");
+        mappers.sub_writable_vmas(self.writable_vmas);
+        mappers.unregister_one(&self.space);
     }
 }
 
@@ -700,6 +879,8 @@ pub struct AddressSpace {
     /// process signal locks under Lock 1.
     rlimit_as: AtomicU64,
     root: PhysFrame,
+    /// Allocated lower-half page-table frames, excluding the root and kernel tables.
+    table_pages: AtomicUsize,
     inner: SleepMutex<AddressSpaceInner>,
 }
 
@@ -713,10 +894,12 @@ impl AddressSpace {
             active: AtomicU64::new(0),
             rlimit_as: AtomicU64::new(u64::MAX),
             root,
+            table_pages: AtomicUsize::new(0),
             inner: SleepMutex::new(AddressSpaceInner {
                 stack_bottom: USER_STACK_BOTTOM,
                 stack_committed: USER_STACK_TOP,
                 text_pages: 0,
+                shmem: BTreeMap::new(),
                 vmas: VmaMap::new(),
                 brk,
                 torn_down: false,
@@ -725,6 +908,9 @@ impl AddressSpace {
                 pinned_pages: BTreeMap::new(),
                 writable_maps: BTreeMap::new(),
                 fault_warned: None,
+                lock_future: false,
+                #[cfg(feature = "ktest")]
+                fail_remap_reserve: false,
             }),
         })
     }
@@ -913,7 +1099,9 @@ impl AddressSpace {
     /// Other allocations can still consume those frames after the check.
     /// On failure the child is released outside both locks, parent private
     /// leaves may remain read-only, and newly populated shared anonymous
-    /// pages stay as demand-zero-equivalent pages at count one.
+    /// pages stay as demand-zero-equivalent pages; the object owns a reference
+    /// in addition to each leaf. DONTFORK VMAs are skipped, LOCKED is cleared,
+    /// and mapped_files/shmem retain only objects referenced by child VMAs.
     pub fn fork_copy(self: &Arc<Self>) -> Result<Arc<Self>, UserVmError> {
         self.fork_copy_inner(ForkSeams { before_register: || {}, before_sizes: || {}, after_precount: || {} })
     }
@@ -943,20 +1131,38 @@ impl AddressSpace {
             return Err(UserVmError::OutOfMemory);
         }
         let mut copied = child.inner.lock();
-        copied.vmas = parent.vmas.clone();
+        copied.vmas = parent.vmas.fork_map();
         copied.brk = parent.brk;
         copied.stack_bottom = parent.stack_bottom;
         copied.stack_committed = parent.stack_committed;
         copied.text_pages = parent.text_pages;
         child.rlimit_as.store(self.rlimit_as.load(Ordering::Acquire), Ordering::Release);
         copied.images = parent.images.clone();
+        copied.shmem = parent
+            .shmem
+            .iter()
+            .filter(|(id, _)| vmas_reference_object(&copied.vmas, **id))
+            .map(|(&id, object)| (id, object.clone()))
+            .collect();
+        for object in copied.shmem.values() {
+            object.register(&child);
+        }
+        for v in parent.vmas.iter().filter(|v| v.flags.contains(VmaFlags::DONTFORK)) {
+            ImageRange::trim(&mut copied.images, v.start, v.end);
+        }
         (seams.before_register)();
         // Register the child before reading sizes, while both Lock 1s exclude
         // faults and invalidation (ARCHITECTURE section 5, B7): a truncate
         // that snapshotted mappers before this registration has already set
         // the new size that `file_sizes` reads next; one snapshotting after
         // holds `child` and waits on `child.inner` until this copy finishes.
-        copied.mapped_files = parent.mapped_files.iter().map(|(&id, m)| (id, m.fork_for(&child))).collect();
+        copied.mapped_files = parent
+            .mapped_files
+            .iter()
+            .filter(|(id, _)| copied.vmas.iter().any(|v| matches!(v.backing, Backing::File(f) if f.file_id == **id)))
+            .map(|(&id, m)| (id, m.fork_for(&child)))
+            .collect();
+        sync_writable_vmas(&mut copied);
         (seams.before_sizes)();
         let mut populated = 0;
         let result = file_sizes(&copied).and_then(|sizes| {
@@ -985,8 +1191,17 @@ impl AddressSpace {
         const RESERVE: usize = 16;
         let budget = frame::free_frames().saturating_sub(RESERVE);
         let mut needed = 0;
-        for vma in parent.vmas.iter().filter(|v| matches!(v.backing, Backing::Anonymous { shared: true })) {
+        for vma in parent.vmas.iter() {
+            if vma.flags.contains(VmaFlags::DONTFORK) {
+                continue;
+            }
+            let Backing::SharedAnon { .. } = vma.backing else {
+                continue;
+            };
             for addr in (vma.start..vma.end).step_by(PAGE_SIZE as usize) {
+                if shared_anon_page(parent, vma, addr).is_none() {
+                    break;
+                }
                 let va = VirtAddr::new(addr).expect("valid VMA");
                 match paging::walk_user(self.root, va).end() {
                     WalkEnd::Mapped(_) | WalkEnd::ProtNone(_) => {}
@@ -1007,15 +1222,18 @@ impl AddressSpace {
     /// recording successful pages even if a later allocation fails.
     fn fork_populate_shared_anon(&self, parent: &AddressSpaceInner, populated: &mut usize) -> Result<(), UserVmError> {
         for vma in parent.vmas.iter() {
-            if matches!(vma.backing, Backing::Anonymous { shared: true }) {
+            if matches!(vma.backing, Backing::SharedAnon { .. }) && !vma.flags.contains(VmaFlags::DONTFORK) {
                 for addr in (vma.start..vma.end).step_by(PAGE_SIZE as usize) {
+                    let Some((object, offset)) = shared_anon_page(parent, vma, addr) else {
+                        break;
+                    };
                     let va = VirtAddr::new(addr).expect("valid VMA");
                     match paging::walk_user(self.root, va).end() {
                         WalkEnd::Mapped(_) | WalkEnd::ProtNone(_) => {}
                         WalkEnd::NotPresent(_) => {
                             // SAFETY: parent Lock 1 is held; this missing
-                            // leaf takes a freshly allocated counted reference.
-                            unsafe { map_zeroed_user_page(self.root, va, prot_to_attrs(vma.prot)) }
+                            // leaf takes a counted reference to the object-owned page.
+                            unsafe { self.map_shared_anon(object, offset, va, prot_to_attrs(vma.prot)) }
                                 .map_err(fork_map_error)?;
                             *populated += 1;
                         }
@@ -1042,8 +1260,16 @@ impl AddressSpace {
         let mut addr = USER_MIN;
         while let Some((va, leaf)) = next_user_leaf(self.root, &mut addr, USER_MAX) {
             let vma = parent.vmas.find(va.as_u64()).expect("every user leaf has a VMA");
-            if leaf.shared {
+            if leaf.shared || vma.flags.contains(VmaFlags::DONTFORK) {
                 continue;
+            }
+            if let Backing::SharedAnon { .. } = vma.backing {
+                let Some((object, offset)) = shared_anon_page(parent, vma, va.as_u64()) else {
+                    continue;
+                };
+                if !object.pages.lock().get(&offset).is_some_and(|p| p.frame() == leaf.phys) {
+                    continue;
+                }
             }
             if let Backing::File(fm) = vma.backing
                 && fm.offset + (va.as_u64() - vma.start)
@@ -1072,7 +1298,7 @@ impl AddressSpace {
             })?;
             // SAFETY: child Lock 1 is held and its missing leaf takes the
             // additional counted reference.
-            unsafe { map_user_frame(child.root, va, reference, attrs) }.map_err(fork_map_error)?;
+            unsafe { map_user_frame(child, va, reference, attrs) }.map_err(fork_map_error)?;
         }
         Ok(())
     }
@@ -1188,7 +1414,7 @@ impl AddressSpace {
             while va_addr < USER_STACK_TOP {
                 let va = VirtAddr::new(va_addr).ok_or(UserVmError::InvalidArg)?;
                 // SAFETY: Lock 1 is held and this is a fresh stack leaf.
-                unsafe { map_zeroed_user_page(self.root, va, Attrs::USER_RW) }.map_err(map_error_vm)?;
+                unsafe { map_zeroed_user_page(self, va, Attrs::USER_RW) }.map_err(map_error_vm)?;
                 va_addr += PAGE_SIZE;
             }
             self.write_mapped_bytes_locked(stack_eager_start, stack_buf)?;
@@ -1230,7 +1456,7 @@ impl AddressSpace {
                     for i in 0..page_count {
                         let va = VirtAddr::new(vaddr + i * PAGE_SIZE).ok_or(UserVmError::InvalidArg)?;
                         // SAFETY: Lock 1 is held and the validated ELF page is missing.
-                        unsafe { map_zeroed_user_page(self.root, va, attrs) }.map_err(map_error_vm)?;
+                        unsafe { map_zeroed_user_page(self, va, attrs) }.map_err(map_error_vm)?;
                     }
                 }
                 PageAction::UpdatePerm { vaddr, perm } => {
@@ -1274,7 +1500,7 @@ impl AddressSpace {
         while addr < end {
             let va = VirtAddr::new(addr).ok_or(UserVmError::InvalidArg)?;
             // SAFETY: Lock 1 is held and the new VMA's leaf is missing.
-            if let Err(err) = unsafe { map_zeroed_user_page(self.root, va, attrs) } {
+            if let Err(err) = unsafe { map_zeroed_user_page(self, va, attrs) } {
                 self.unmap_range_locked(&mut inner, start, addr);
                 let _ = inner.vmas.unmap(start, aligned_len);
                 return Err(map_error_vm(err));
@@ -1289,8 +1515,15 @@ impl AddressSpace {
 
     /// Unlimited convenience wrapper around [`Self::mmap_anon_with_limits`] for ktests.
     #[cfg(feature = "ktest")]
-    pub fn mmap_anon(&self, hint: u64, len: u64, prot: Prot, flags: u64) -> Result<u64, UserVmError> {
-        self.mmap_anon_with_limits(hint, len, prot, flags, VmLimits::UNLIMITED)
+    pub fn mmap_anon(
+        self: &Arc<Self>,
+        hint: u64,
+        len: u64,
+        prot: Prot,
+        flags: u64,
+        lock: MapLock,
+    ) -> Result<u64, UserVmError> {
+        self.mmap_anon_with_limits(hint, len, prot, flags, VmLimits::UNLIMITED, lock)
     }
 
     /// Register a lazy anonymous VMA (`mmap(2)` with `MAP_ANONYMOUS`), enforcing
@@ -1300,12 +1533,13 @@ impl AddressSpace {
     /// and `PROT_NONE`. For `MAP_FIXED`, unmaps and releases any replaced leaves
     /// and flushes the TLB. The flags checked, [`Self::map_anon_at_with_limits`] maps.
     pub fn mmap_anon_with_limits(
-        &self,
+        self: &Arc<Self>,
         hint: u64,
         len: u64,
         prot: Prot,
         flags: u64,
         limits: VmLimits,
+        lock: MapLock,
     ) -> Result<u64, UserVmError> {
         let anon = u64::from(general::MAP_ANONYMOUS);
         let priv_flag = u64::from(general::MAP_PRIVATE);
@@ -1323,13 +1557,21 @@ impl AddressSpace {
             prot,
             if share_bits == shared_flag { Sharing::Shared } else { Sharing::Private },
             limits,
+            lock,
         )
     }
 
     /// Unlimited convenience wrapper around [`Self::map_anon_at_with_limits`] for ktests.
     #[cfg(feature = "ktest")]
-    pub fn map_anon_at(&self, place: MapPlace, len: u64, prot: Prot, sharing: Sharing) -> Result<u64, UserVmError> {
-        self.map_anon_at_with_limits(place, len, prot, sharing, VmLimits::UNLIMITED)
+    pub fn map_anon_at(
+        self: &Arc<Self>,
+        place: MapPlace,
+        len: u64,
+        prot: Prot,
+        sharing: Sharing,
+        lock: MapLock,
+    ) -> Result<u64, UserVmError> {
+        self.map_anon_at_with_limits(place, len, prot, sharing, VmLimits::UNLIMITED, lock)
     }
 
     /// Register a lazy anonymous VMA of `len` bytes with `prot` where `place`
@@ -1337,12 +1579,13 @@ impl AddressSpace {
     /// `mmap_anon_with_limits` and `mmap` of `/dev/zero`), enforcing `RLIMIT_AS`
     /// and `RLIMIT_DATA`.
     pub fn map_anon_at_with_limits(
-        &self,
+        self: &Arc<Self>,
         place: MapPlace,
         len: u64,
         prot: Prot,
         sharing: Sharing,
         limits: VmLimits,
+        lock: MapLock,
     ) -> Result<u64, UserVmError> {
         // Declared before `inner`, so dropped after it is released.
         let mut gone_files = Vec::new();
@@ -1350,21 +1593,31 @@ impl AddressSpace {
         if inner.torn_down {
             return Err(UserVmError::OutOfMemory);
         }
+        let object = if sharing == Sharing::Shared {
+            Some(Arc::new(SharedAnon {
+                size: lumen_vm::align_up_page(len).ok_or(UserVmError::InvalidArg)?,
+                pages: SleepMutex::new(BTreeMap::new()),
+                spaces: SleepMutex::new(Vec::new()),
+            }))
+        } else {
+            None
+        };
+        let backing = object
+            .as_ref()
+            .map_or(Backing::Anonymous, |o| Backing::SharedAnon { object_id: Arc::as_ptr(o) as u64, offset: 0 });
         let stack = inner.stack_bounds();
-        let mapped = inner.vmas.map_with_limits(
-            place,
-            len,
-            prot,
-            Backing::Anonymous { shared: sharing == Sharing::Shared },
-            limits,
-            stack,
-        )?;
+        let mapped = inner.map_locked(lock, |vmas| vmas.map_with_limits(place, len, prot, backing, limits, stack))?;
+        if let Some(object) = object {
+            object.register(self);
+            inner.shmem.insert(Arc::as_ptr(&object) as u64, object);
+        }
         self.unmap_vmas_locked(&mut inner, &mapped.unmapped, &mut gone_files);
         Ok(mapped.start)
     }
 
     /// Unlimited convenience wrapper around [`Self::mmap_file_with_limits`] for ktests.
     #[cfg(feature = "ktest")]
+    #[allow(clippy::too_many_arguments)]
     pub fn mmap_file(
         self: &Arc<Self>,
         place: MapPlace,
@@ -1373,8 +1626,9 @@ impl AddressSpace {
         file: MappedFile,
         offset: u64,
         sharing: Sharing,
+        lock: MapLock,
     ) -> Result<u64, UserVmError> {
-        self.mmap_file_with_limits(place, len, prot, file, offset, sharing, VmLimits::UNLIMITED)
+        self.mmap_file_with_limits(place, len, prot, file, offset, sharing, VmLimits::UNLIMITED, lock)
     }
 
     /// Register a lazy file-backed VMA over `[offset, offset + len)` of the
@@ -1410,6 +1664,7 @@ impl AddressSpace {
         offset: u64,
         sharing: Sharing,
         limits: VmLimits,
+        lock: MapLock,
     ) -> Result<u64, UserVmError> {
         let MappedFile { kept, may_write } = file;
         let (shared, may_write) = match sharing {
@@ -1430,11 +1685,16 @@ impl AddressSpace {
             return Err(UserVmError::OutOfMemory);
         }
         let stack = inner.stack_bounds();
-        let mapped = inner.vmas.map_with_limits(place, len, prot, Backing::File(mapping), limits, stack)?;
+        let mapped = inner
+            .map_locked(lock, |vmas| vmas.map_with_limits(place, len, prot, Backing::File(mapping), limits, stack))?;
         if let alloc::collections::btree_map::Entry::Vacant(slot) = inner.mapped_files.entry(file_id) {
             slot.insert(Mapped::register(spare.take().expect("taken once"), self));
         }
+        if shared && may_write {
+            inner.mapped_files.get_mut(&file_id).expect("registered file").tracks_writable = true;
+        }
         self.unmap_vmas_locked(&mut inner, &mapped.unmapped, &mut gone_files);
+        sync_writable_vmas(&mut inner);
         Ok(mapped.start)
     }
 
@@ -1576,13 +1836,14 @@ impl AddressSpace {
         // Every cache leaf in the range is now read-only and retired across
         // all active CPUs; release its writable-map guard while retaining its pin.
         drop_range(&mut inner.writable_maps, addr, end);
+        sync_writable_vmas(&mut inner);
         Ok(())
     }
 
     /// Unlimited convenience wrapper around [`Self::brk_with_limits`] for ktests.
     #[cfg(feature = "ktest")]
-    pub fn brk(&self, addr: u64) -> u64 {
-        self.brk_with_limits(addr, VmLimits::UNLIMITED)
+    pub fn brk(&self, addr: u64, limit: u64) -> u64 {
+        self.brk_with_limits(addr, VmLimits::UNLIMITED, limit)
     }
 
     /// Adjust the byte-granular program break (`brk(2)`), enforcing `RLIMIT_AS`
@@ -1591,7 +1852,7 @@ impl AddressSpace {
     /// Returns the exact requested `addr` on success, or the unchanged current
     /// break on query (`addr == 0`) or failure. On shrink across page
     /// boundaries, unmaps/releases tail pages and flushes the TLB.
-    pub fn brk_with_limits(&self, addr: u64, limits: VmLimits) -> u64 {
+    pub fn brk_with_limits(&self, addr: u64, limits: VmLimits, limit: u64) -> u64 {
         // Declared before `inner`, so dropped after it is released.
         let mut gone_files = Vec::new();
         let mut inner = self.inner.lock();
@@ -1599,32 +1860,23 @@ impl AddressSpace {
             return inner.brk.current();
         }
         let stack = inner.stack_bounds();
-        let AddressSpaceInner { vmas, brk, .. } = &mut *inner;
-        let change = brk.set_with_limits(vmas, addr, limits, stack);
+        let mut next_brk = inner.brk;
+        let change = if inner.lock_future {
+            let mut next = inner.vmas.clone();
+            let old_end = lumen_vm::align_up_page(inner.brk.current()).expect("valid break");
+            let change = next_brk.set_with_limits(&mut next, addr, limits, stack);
+            let new_end = lumen_vm::align_up_page(change.current).expect("valid break");
+            if new_end > old_end && lock_mapping(&mut next, old_end, new_end - old_end, limit).is_err() {
+                return inner.brk.current();
+            }
+            inner.vmas = next;
+            change
+        } else {
+            next_brk.set_with_limits(&mut inner.vmas, addr, limits, stack)
+        };
+        inner.brk = next_brk;
         self.unmap_vmas_locked(&mut inner, &change.unmapped, &mut gone_files);
         change.current
-    }
-
-    /// Check `RLIMIT_AS` and `RLIMIT_DATA` for `mremap` growth (helper for B1's
-    /// `mremap` to call when growing or duplicating a mapping covering
-    /// `old_addr` by `grow_bytes`, optionally replacing `replace`).
-    #[allow(dead_code)] // wired by B1 (#596) when mremap lands
-    pub fn check_mremap_limits(
-        &self,
-        old_addr: u64,
-        grow_bytes: u64,
-        replace: Option<(u64, u64)>,
-        limits: VmLimits,
-    ) -> Result<(), UserVmError> {
-        let inner = self.inner.lock();
-        if inner.torn_down {
-            return Err(UserVmError::OutOfMemory);
-        }
-        let vma = inner.vmas.find(old_addr).ok_or(UserVmError::InvalidArg)?;
-        inner
-            .vmas
-            .check_mremap_growth(limits, inner.stack_bounds(), vma, grow_bytes, replace)
-            .map_err(UserVmError::from)
     }
 
     /// Snapshot `/proc/<pid>/statm` page counts under Lock 1, without
@@ -1645,7 +1897,7 @@ impl AddressSpace {
             if vma.is_stack || is_data_vma(vma) {
                 data_stack = data_stack.saturating_add(pages);
             }
-            let anon_shared = matches!(vma.backing, Backing::Anonymous { shared: true });
+            let anon_shared = matches!(vma.backing, Backing::SharedAnon { .. });
             let mut addr = vma.start;
             while let Some((_va, leaf)) = next_user_leaf(self.root, &mut addr, vma.end) {
                 resident = resident.saturating_add(1);
@@ -1690,10 +1942,8 @@ impl AddressSpace {
                     anon
                 }
             }
-            Backing::Anonymous { shared: true } => {
-                FutexKey::SharedFrame { frame: leaf.phys.as_u64(), offset: addr % PAGE_SIZE }
-            }
-            Backing::Anonymous { shared: false } => anon,
+            Backing::SharedAnon { .. } => FutexKey::SharedFrame { frame: leaf.phys.as_u64(), offset: addr % PAGE_SIZE },
+            Backing::Anonymous => anon,
         };
         Ok(KeyResolution::Key(key))
     }
@@ -1731,7 +1981,7 @@ impl AddressSpace {
     pub fn handle_page_fault(&self, fault_addr: u64, error_code: u64) -> FaultResult {
         // Defensive RSVD guard (bit 3): `idt.rs` panics on RSVD before reaching
         // here, and direct callers must never map a frame for an RSVD fault.
-        if (error_code & (1 << 3)) != 0 {
+        if (error_code & FAULT_RESERVED) != 0 {
             return FaultResult::Invalid;
         }
         if !(USER_MIN..USER_MAX).contains(&fault_addr) {
@@ -1740,12 +1990,12 @@ impl AddressSpace {
         // Only present (0), write (1), user (2), reserved (3) and fetch (4)
         // are modelled: a protection-key, shadow-stack or SGX fault (bits
         // 5, 6, 15) can't be resolved here, and retrying it would loop.
-        if (error_code & !0x1f) != 0 {
+        if (error_code & !(FAULT_PRESENT | FAULT_WRITE | FAULT_USER | FAULT_RESERVED | FAULT_FETCH)) != 0 {
             return FaultResult::Invalid;
         }
-        let is_write = (error_code & (1 << 1)) != 0;
-        let from_user = (error_code & (1 << 2)) != 0;
-        let is_exec = (error_code & (1 << 4)) != 0;
+        let is_write = (error_code & FAULT_WRITE) != 0;
+        let from_user = (error_code & FAULT_USER) != 0;
+        let is_exec = (error_code & FAULT_FETCH) != 0;
 
         let mut inner = self.inner.lock();
         if inner.torn_down {
@@ -1807,15 +2057,41 @@ impl AddressSpace {
                 return FaultResult::Invalid;
             }
         }
+        if let Backing::SharedAnon { .. } = vma.backing {
+            let Some((object, offset)) = shared_anon_page(&inner, &vma, page_va.as_u64()) else {
+                return FaultResult::BusError;
+            };
+            // SAFETY: Lock 1 is held, this shared anonymous leaf is missing.
+            return match unsafe { self.map_shared_anon(object, offset, page_va, prot_to_attrs(vma.prot)) } {
+                Ok(()) => FaultResult::Resolved,
+                Err(err) => map_error_fault(err),
+            };
+        }
 
         // SAFETY: Lock 1 is held and this valid anonymous leaf is missing.
-        if let Err(err) = unsafe { map_zeroed_user_page(self.root, page_va, prot_to_attrs(vma.prot)) } {
+        if let Err(err) = unsafe { map_zeroed_user_page(self, page_va, prot_to_attrs(vma.prot)) } {
             return map_error_fault(err);
         }
         if vma.is_stack && page_va.as_u64() < inner.stack_committed {
             inner.stack_committed = page_va.as_u64();
         }
         FaultResult::Resolved
+    }
+
+    /// Map an object reference into a missing shared anonymous leaf.
+    ///
+    /// # Safety
+    /// The caller holds Lock 1 and supplies a missing leaf in a shared VMA.
+    unsafe fn map_shared_anon(
+        &self,
+        object: &Arc<SharedAnon>,
+        object_offset: u64,
+        va: VirtAddr,
+        attrs: Attrs,
+    ) -> Result<(), MapError> {
+        let page = object.page(object_offset)?;
+        // SAFETY: caller holds Lock 1; the reference belongs to shared storage.
+        unsafe { map_user_frame(self, va, page, attrs) }
     }
 
     /// Resolve a write to a counted private leaf while Lock 1 is held.
@@ -1871,7 +2147,7 @@ impl AddressSpace {
         tlb::shoot_down(self, Shoot::Pages(va.as_u64()..va.as_u64() + PAGE_SIZE));
         // SAFETY: Lock 1 is held and the leaf is now missing. Its tables
         // remain, so replacing it cannot allocate or run out of frames.
-        unsafe { map_user_frame(self.root, va, copy, attrs) }.expect("retained private leaf tables");
+        unsafe { map_user_frame(self, va, copy, attrs) }.expect("retained private leaf tables");
         // SAFETY: this is the counted leaf just removed, and `tlb::shoot_down`
         // retired it from every CPU that had this space loaded before we drop
         // its reference.
@@ -1915,7 +2191,12 @@ impl AddressSpace {
         // teardown path from freeing it, and the pin stored in
         // `pinned_pages` below (before `mapped` lets go of its own) keeps it
         // allocated for as long as the PTE maps it.
-        if let Err(err) = unsafe { paging::map_user_page(self.root, page_va, page.phys_frame(), attrs) } {
+        if let Err(err) =
+            // SAFETY: Lock 1 and the cache pin protect this missing leaf, as above.
+            unsafe {
+                paging::map_user_page_counted(self.root, page_va, page.phys_frame(), attrs, &self.table_pages)
+            }
+        {
             drop(guard); // the PTE never became writable
             return map_error_fault(err);
         }
@@ -1946,7 +2227,7 @@ impl AddressSpace {
         // `page_va` is in `USER_MIN..USER_MAX` and not present, and `copy`
         // holds the only counted reference, transferred to the leaf only
         // if mapping succeeds (otherwise the token releases it).
-        match unsafe { map_user_frame(self.root, page_va, copy, attrs) } {
+        match unsafe { map_user_frame(self, page_va, copy, attrs) } {
             Ok(()) => FaultResult::Resolved,
             Err(err) => map_error_fault(err), // the unmapped reference was released
         }
@@ -2094,9 +2375,11 @@ impl AddressSpace {
         // SAFETY: the root is inactive and every leaf has been removed and
         // released. Only this space's exclusively owned tables remain.
         unsafe { paging::clear_user_lower_half(self.root, |_| unreachable!("all user leaves removed")) };
+        self.table_pages.store(0, Ordering::Relaxed);
         inner.writable_maps.clear();
         inner.pinned_pages.clear();
         inner.images.clear();
+        inner.shmem.clear();
         gone_files = core::mem::take(&mut inner.mapped_files);
         inner.torn_down = true;
         drop(inner);
@@ -2214,7 +2497,7 @@ impl AddressSpace {
     /// Validate `[start, end)` for `madvise(MADV_FREE)` under Lock 1, matching
     /// Linux v6.12 `mm/madvise.c` `madvise_walk_vmas` and
     /// `madvise_free_single_vma`: any overlapping non-private-anonymous VMA
-    /// (file-backed or shared anonymous) returns `EINVAL` immediately (even
+    /// (file-backed or shared anonymous), or any LOCKED VMA, returns `EINVAL` immediately (even
     /// after an earlier gap); otherwise any unmapped gap returns `ENOMEM`.
     pub fn check_madvise_free(&self, start: u64, end: u64) -> Result<(), u32> {
         let inner = self.inner.lock();
@@ -2228,7 +2511,7 @@ impl AddressSpace {
                 hole = true;
             }
             covered = vma.end;
-            if !matches!(vma.backing, Backing::Anonymous { shared: false }) {
+            if vma.flags.contains(VmaFlags::LOCKED) || !matches!(vma.backing, Backing::Anonymous) {
                 return Err(crate::linux::errno::EINVAL);
             }
         }
@@ -2269,7 +2552,17 @@ impl AddressSpace {
             self.unmap_range_locked(inner, vma.start, vma.end);
             ImageRange::trim(&mut inner.images, vma.start, vma.end);
         }
-        release_unmapped_files(inner, gone);
+        if removed.iter().any(|v| matches!(v.backing, Backing::File(_))) {
+            release_unmapped_files(inner, gone);
+        } else {
+            for vma in removed {
+                if let Backing::SharedAnon { object_id, .. } = vma.backing
+                    && !vmas_reference_object(&inner.vmas, object_id)
+                {
+                    inner.shmem.remove(&object_id);
+                }
+            }
+        }
     }
 
     /// [`Self::unmap_range_locked`] for the one page at `page_va`.
@@ -2487,6 +2780,7 @@ pub(crate) mod release_order {
         Cleared,
         Flushed,
         Released,
+        VmasLowered,
     }
 
     #[cfg(feature = "ktest")]
@@ -2568,12 +2862,51 @@ fn map_error_fault(err: MapError) -> FaultResult {
     }
 }
 
+/// Recount shared may-write VMAs after splits/merges; private-only files are skipped.
+fn sync_writable_vmas(inner: &mut AddressSpaceInner) {
+    if !inner.mapped_files.values().any(|m| m.tracks_writable) {
+        return;
+    }
+    for mapped in inner.mapped_files.values_mut() {
+        mapped.next_writable_vmas = 0;
+    }
+    for vma in inner.vmas.iter() {
+        if let Backing::File(f) = vma.backing
+            && f.shared
+            && f.may_write
+        {
+            inner.mapped_files.get_mut(&f.file_id).expect("mapped file").next_writable_vmas += 1;
+        }
+    }
+    for (&id, mapped) in &mut inner.mapped_files {
+        if !mapped.tracks_writable {
+            continue;
+        }
+        let count = mapped.next_writable_vmas;
+        let counter = &page_cache::page_cache_mappers(&**mapped.inode()).expect("mappers");
+        if count > mapped.writable_vmas {
+            counter.add_writable_vmas(count - mapped.writable_vmas);
+        } else if count < mapped.writable_vmas {
+            release_order::record(id, release_order::Step::VmasLowered);
+            counter.sub_writable_vmas(mapped.writable_vmas - count);
+        }
+        mapped.writable_vmas = count;
+        mapped.tracks_writable = count != 0;
+    }
+}
+
+fn vmas_reference_object(vmas: &VmaMap, id: u64) -> bool {
+    vmas.iter().any(|v| matches!(v.backing, Backing::SharedAnon { object_id, .. } if object_id == id))
+}
+
 /// Move the [`Mapped`] entries of files no VMA maps any more out of
 /// `mapped_files` into `gone`, which the caller drops once `inner` is
 /// released (unregistering each from its inode's [`Mappers`] list and
 /// dropping its open reference). Liveness is read from the VMAs as they are
 /// now, so a `MAP_FIXED` replace by the same file keeps its entry.
 fn release_unmapped_files(inner: &mut AddressSpaceInner, gone: &mut Vec<Mapped>) {
+    inner.shmem.retain(|id, _| vmas_reference_object(&inner.vmas, *id));
+    sync_writable_vmas(inner);
     if inner.mapped_files.is_empty() {
         return;
     }
@@ -2618,6 +2951,7 @@ impl Drop for AddressSpace {
             // SAFETY: all leaves were removed above; only exclusively owned
             // empty tables remain, and no CPU holds this root.
             unsafe { paging::destroy_user_root(self.root, |_| unreachable!("all user leaves removed")) };
+            self.table_pages.store(0, Ordering::Relaxed);
             // No CPU holds this `CR3`: that was the flush. Dropping each
             // `Mapped` unregisters from its inode's leaf `Mappers` spinlock
             // and drops its open reference (taking no sleeping lock).
@@ -2744,6 +3078,7 @@ crate::ktest!(
                     3 * PAGE_SIZE,
                     Prot::READ | Prot::WRITE,
                     u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS),
+                    MapLock::UNLIMITED,
                 )
                 .map_err(|_| "mmap_anon failed")?;
             kassert_eq!(frame::free_frames(), frames_before_mmap);
@@ -2809,7 +3144,7 @@ crate::ktest!(
             kassert_eq!(UserVmError::Vm(VmError::Access).to_errno(), errno::EACCES);
             kassert_eq!(UserVmError::Vm(VmError::Access).to_mprotect_errno(), errno::EACCES);
             // Defensive RSVD bit check never maps a frame.
-            kassert_eq!(space.handle_page_fault(base + 2 * PAGE_SIZE, 1 << 3), FaultResult::Invalid);
+            kassert_eq!(space.handle_page_fault(base + 2 * PAGE_SIZE, FAULT_RESERVED), FaultResult::Invalid);
 
             // Turn page 0 back to PROT_NONE and verify munmap frees BOTH Present and PTE_PROTNONE frames.
             space.mprotect(base, PAGE_SIZE, Prot::NONE).map_err(|_| "mprotect PROT_NONE 2")?;
@@ -2820,21 +3155,21 @@ crate::ktest!(
             kassert_eq!(copy_from_user(&mut buf, base), Err(CopyError::Fault));
 
             // brk: byte-granular growth, lazy zero-fill, shrink across page frees tail frame.
-            let b0 = space.brk(0);
-            kassert_eq!(space.brk(b0 + 100), b0 + 100);
+            let b0 = space.brk(0, u64::MAX);
+            kassert_eq!(space.brk(b0 + 100, u64::MAX), b0 + 100);
             kassert_eq!(copy_from_user(&mut buf, b0), Ok(()));
             kassert_eq!(buf, [0u8; 32]);
             kassert_eq!(copy_to_user(b0, sentinel0), Ok(()));
-            kassert_eq!(space.brk(b0 + PAGE_SIZE + 50), b0 + PAGE_SIZE + 50);
+            kassert_eq!(space.brk(b0 + PAGE_SIZE + 50, u64::MAX), b0 + PAGE_SIZE + 50);
             kassert_eq!(copy_to_user(b0 + PAGE_SIZE, sentinel1), Ok(()));
             let frames_before_shrink = frame::free_frames();
-            kassert_eq!(space.brk(b0 + 100), b0 + 100);
+            kassert_eq!(space.brk(b0 + 100, u64::MAX), b0 + 100);
             kassert_eq!(frame::free_frames(), frames_before_shrink + 1);
             kassert_eq!(copy_from_user(&mut buf, b0), Ok(()));
             kassert_eq!(&buf, sentinel0);
             kassert_eq!(copy_from_user(&mut buf, b0 + PAGE_SIZE), Err(CopyError::Fault));
             // Invalid brk below initial returns unchanged current break.
-            kassert_eq!(space.brk(b0 - 16), b0 + 100);
+            kassert_eq!(space.brk(b0 - 16, u64::MAX), b0 + 100);
 
             drop(_active);
             space.teardown();
@@ -3007,7 +3342,8 @@ crate::ktest!(
         let f = ktest_files::file(&vol.root, "maps.bin", &ktest_files::pattern(PAGE_SIZE as usize, 1))?;
         let file = file_vm_open_path(&f, b"/k/\xff\nf\n", lumen_vfs::OpenFlags::O_RDONLY)?;
         let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
-        let mapped = space.mmap_file(MapPlace::Hint(None), PAGE_SIZE, Prot::READ, file, 0, Sharing::Private);
+        let mapped =
+            space.mmap_file(MapPlace::Hint(None), PAGE_SIZE, Prot::READ, file, 0, Sharing::Private, MapLock::UNLIMITED);
         let maps = space.format_maps();
         space.teardown();
         mapped.map_err(|_| "mmap_file")?;
@@ -3036,7 +3372,7 @@ crate::ktest!(
             let opens = f.open_count();
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             let base = space
-                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "mmap_file")?;
             kassert_eq!(space.file_page_counts(), (0, 0)); // lazy
             kassert_eq!(space.mapped_file_count(), 1);
@@ -3111,10 +3447,10 @@ crate::ktest!(
             let cache0 = mmap_page(&f, 0).map_err(|_| "mmap_page 0")?;
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             let a = space
-                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Private)
+                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Private, MapLock::UNLIMITED)
                 .map_err(|_| "map a")?;
             let b = space
-                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Private)
+                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Private, MapLock::UNLIMITED)
                 .map_err(|_| "map b")?;
             let (copy_a, copy_b);
             {
@@ -3182,22 +3518,52 @@ crate::ktest!(
             let f = ktest_files::file(dir, "ro.bin", &ktest_files::pattern(P as usize, 7))?;
             let opens = f.open_count();
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
-            let refused = space.mmap_file(MapPlace::Hint(None), P, RW, file_vm_open_ro(&f)?, 0, Sharing::Shared);
+            let refused = space.mmap_file(
+                MapPlace::Hint(None),
+                P,
+                RW,
+                file_vm_open_ro(&f)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            );
             kassert_eq!(refused, Err(UserVmError::Vm(VmError::Access)));
             kassert_eq!(refused.map_err(UserVmError::to_errno), Err(errno::EACCES));
             kassert_eq!((space.mapped_file_count(), f.open_count()), (0, opens));
             let ro = space
-                .mmap_file(MapPlace::Hint(None), P, Prot::READ, file_vm_open_ro(&f)?, 0, Sharing::Shared)
+                .mmap_file(
+                    MapPlace::Hint(None),
+                    P,
+                    Prot::READ,
+                    file_vm_open_ro(&f)?,
+                    0,
+                    Sharing::Shared,
+                    MapLock::UNLIMITED,
+                )
                 .map_err(|_| "ro")?;
             kassert_eq!(space.mprotect(ro, P, RW), Err(UserVmError::Vm(VmError::Access)));
             kassert_eq!(space.handle_page_fault(ro, 1 << 1), FaultResult::Invalid); // a store
             kassert_eq!(space.handle_page_fault(ro, 0), FaultResult::Resolved); // a read
             kassert_eq!(space.file_page_counts(), (1, 0));
-            let not_file =
-                space.mmap_file(MapPlace::Hint(None), P, Prot::READ, file_vm_open_ro(dir)?, 0, Sharing::Shared);
+            let not_file = space.mmap_file(
+                MapPlace::Hint(None),
+                P,
+                Prot::READ,
+                file_vm_open_ro(dir)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            );
             kassert_eq!(not_file.map_err(UserVmError::to_errno), Err(errno::ENODEV));
-            let misaligned =
-                space.mmap_file(MapPlace::Hint(None), P, Prot::READ, file_vm_open(&f)?, 100, Sharing::Private);
+            let misaligned = space.mmap_file(
+                MapPlace::Hint(None),
+                P,
+                Prot::READ,
+                file_vm_open(&f)?,
+                100,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            );
             kassert_eq!(misaligned, Err(UserVmError::Vm(VmError::Misaligned)));
             kassert_eq!(space.mapped_file_count(), 1);
             drop(space);
@@ -3220,7 +3586,9 @@ crate::ktest!(
         file_vm_on_both(180, |dir| {
             let f = ktest_files::file(dir, "modes.bin", &ktest_files::pattern(P as usize, 9))?;
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
-            let shared = |file| space.mmap_file(MapPlace::Hint(None), P, Prot::READ, file, 0, Sharing::Shared);
+            let shared = |file| {
+                space.mmap_file(MapPlace::Hint(None), P, Prot::READ, file, 0, Sharing::Shared, MapLock::UNLIMITED)
+            };
             let synced = |va: u64| space.msync_files(va, va + P).shared.len();
             for rw_first in [true, false] {
                 let (rw, ro) = if rw_first {
@@ -3241,7 +3609,7 @@ crate::ktest!(
                 kassert!(leaf.shared && leaf.writable);
                 kassert_eq!((synced(rw), synced(ro)), (1, 0));
                 let private = space
-                    .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Private)
+                    .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Private, MapLock::UNLIMITED)
                     .map_err(|_| "map private")?;
                 kassert_eq!(space.handle_page_fault(private, 1 << 1), FaultResult::Resolved); // a copy
                 kassert_eq!(synced(private), 0);
@@ -3267,10 +3635,10 @@ crate::ktest!(
             let f = ktest_files::file(dir, "short.bin", &ktest_files::pattern(100, 9))?;
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             let s = space
-                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "shared")?;
             let p = space
-                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Private)
+                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Private, MapLock::UNLIMITED)
                 .map_err(|_| "private")?;
             kassert_eq!(space.handle_page_fault(s + P, 0), FaultResult::BusError);
             kassert_eq!(space.handle_page_fault(s + 2 * P + 8, 1 << 1), FaultResult::BusError);
@@ -3305,7 +3673,15 @@ crate::ktest!(
         kassert_eq!(reclaim_ext4(&f)?, 0); // nothing cached: a fault reads the disk
         let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
         let base = space
-            .mmap_file(MapPlace::Hint(None), 3 * P, Prot::READ, file_vm_open(&f)?, 0, Sharing::Shared)
+            .mmap_file(
+                MapPlace::Hint(None),
+                3 * P,
+                Prot::READ,
+                file_vm_open(&f)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
             .map_err(|_| "map")?;
         vol.fail_reads(true);
         let failed = space.handle_page_fault(base + 2 * P, 0);
@@ -3335,7 +3711,7 @@ crate::ktest!(
         f.sync(false).map_err(|_| "sync")?;
         let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
         let base = space
-            .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+            .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
             .map_err(|_| "map")?;
         kassert_eq!(space.handle_page_fault(base + P, 0), FaultResult::Resolved); // read-only leaf
         // The volume errors: a dirty page's writeback fails.
@@ -3372,7 +3748,7 @@ crate::ktest!(
         f.sync(false).map_err(|_| "sync")?;
         let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
         let base = space
-            .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+            .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
             .map_err(|_| "map")?;
         {
             let _active = crate::sched::UserSpaceGuard::enter(space.clone());
@@ -3407,13 +3783,13 @@ crate::ktest!(
             let g = ktest_files::file(dir, "other.bin", &ktest_files::pattern(P as usize, 17))?;
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             let a = space
-                .mmap_file(MapPlace::Hint(None), 4 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), 4 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "map a")?;
             let b = space
-                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, P, Sharing::Private)
+                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, P, Sharing::Private, MapLock::UNLIMITED)
                 .map_err(|_| "map b")?;
             let c = space
-                .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&g)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&g)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "map c")?;
             let pages: Vec<MappedPage> = (0..4).filter_map(|i| mmap_page(&f, i).ok()).collect();
             kassert_eq!(pages.len(), 4);
@@ -3483,7 +3859,7 @@ crate::ktest!(
             let counts = || (p0.page().writable_maps(), p1.page().writable_maps());
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             let base = space
-                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "map")?;
             {
                 let _active = crate::sched::UserSpaceGuard::enter(space.clone());
@@ -3520,16 +3896,16 @@ crate::ktest!(
             // `MAP_FIXED` over a mapping: released as by `munmap`.
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             let base = space
-                .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "map 2")?;
             kassert_eq!(space.handle_page_fault(base, 1 << 1), FaultResult::Resolved);
             kassert_eq!(counts(), (1, 0));
             let fixed = u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS | general::MAP_FIXED);
-            kassert_eq!(space.mmap_anon(base, P, RW, fixed), Ok(base));
+            kassert_eq!(space.mmap_anon(base, P, RW, fixed, MapLock::UNLIMITED), Ok(base));
             kassert_eq!(counts(), (0, 0));
             kassert_eq!((space.mapped_file_count(), f.open_count(), file_vm_mappers(&*f)), (0, opens, 0));
             space
-                .mmap_file(MapPlace::Fixed(base), P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Fixed(base), P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "map 3")?;
             kassert_eq!(file_vm_mappers(&*f), 1);
             // ... and a file page faulted in there is released by the next.
@@ -3537,7 +3913,7 @@ crate::ktest!(
             kassert_eq!((counts(), space.file_page_counts()), ((1, 0), (1, 1)));
             // A file mapped over itself keeps its reference and registration.
             space
-                .mmap_file(MapPlace::Fixed(base), P, RW, file_vm_open(&f)?, P, Sharing::Shared)
+                .mmap_file(MapPlace::Fixed(base), P, RW, file_vm_open(&f)?, P, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "map 4")?;
             kassert_eq!((counts(), space.file_page_counts()), ((0, 0), (0, 0)));
             kassert_eq!((space.mapped_file_count(), f.open_count(), file_vm_mappers(&*f)), (1, opens + 1, 1));
@@ -3552,19 +3928,27 @@ crate::ktest!(
             // heap both release its reference and mappers registration.
             let heap = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             let unmapped = heap
-                .mmap_file(MapPlace::Hint(None), P, Prot::READ, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(
+                    MapPlace::Hint(None),
+                    P,
+                    Prot::READ,
+                    file_vm_open(&f)?,
+                    0,
+                    Sharing::Shared,
+                    MapLock::UNLIMITED,
+                )
                 .map_err(|_| "map munmap")?;
             kassert_eq!(file_vm_mappers(&*f), 2);
             heap.munmap(unmapped, P).map_err(|_| "full munmap")?;
             kassert_eq!((heap.mapped_file_count(), file_vm_mappers(&*f)), (0, 1));
-            let b0 = heap.brk(0);
-            kassert_eq!(heap.brk(b0 + 2 * P), b0 + 2 * P);
-            heap.mmap_file(MapPlace::Fixed(b0 + P), P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+            let b0 = heap.brk(0, u64::MAX);
+            kassert_eq!(heap.brk(b0 + 2 * P, u64::MAX), b0 + 2 * P);
+            heap.mmap_file(MapPlace::Fixed(b0 + P), P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "map 5")?;
             kassert_eq!(file_vm_mappers(&*f), 2);
             kassert_eq!(heap.handle_page_fault(b0 + P, 1 << 1), FaultResult::Resolved);
             kassert_eq!(counts(), (1, 0));
-            kassert_eq!(heap.brk(b0), b0);
+            kassert_eq!(heap.brk(b0, u64::MAX), b0);
             kassert_eq!((counts(), heap.file_page_counts()), ((0, 0), (0, 0)));
             kassert_eq!((heap.mapped_file_count(), f.open_count(), file_vm_mappers(&*f)), (0, opens + 1, 1)); // `space` still maps it
             drop(heap);
@@ -3576,7 +3960,7 @@ crate::ktest!(
             kassert_eq!(counts(), (0, 1));
             kassert!(Arc::strong_count(p1.page()) > 2); // the pin and the guard too
             let private = space
-                .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Private)
+                .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Private, MapLock::UNLIMITED)
                 .map_err(|_| "map 6")?;
             kassert_eq!(space.handle_page_fault(private, 1 << 1), FaultResult::Resolved);
             let copy = file_vm_leaf(&space, private).ok_or("private copy not mapped")?.phys;
@@ -3624,7 +4008,15 @@ crate::ktest!(
                 AddressSpace::from_elf(&elf, &[b"/sigbus"], &[], b"/sigbus", [0; 16]).map_err(|_| "from_elf")?;
             let space = Arc::new(space);
             space
-                .mmap_file(MapPlace::FixedNoReplace(MAP), 2 * P, Prot::READ, file_vm_open_ro(&f)?, 0, Sharing::Shared)
+                .mmap_file(
+                    MapPlace::FixedNoReplace(MAP),
+                    2 * P,
+                    Prot::READ,
+                    file_vm_open_ro(&f)?,
+                    0,
+                    Sharing::Shared,
+                    MapLock::UNLIMITED,
+                )
                 .map_err(|_| "mmap_file")?;
             run_elf_process("ktest-sigbus", space, prog.entry, prog.rsp, ConsoleIo::Capture, None).map(|(exit, _)| exit)
         };
@@ -3651,8 +4043,9 @@ crate::ktest!(
         let f = ktest_files::file(&vol.root, "synced.bin", &expected)?;
         f.sync(false).map_err(|_| "sync")?;
         let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
-        let base =
-            space.mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Shared).map_err(|_| "map")?;
+        let base = space
+            .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "map")?;
         let _active = crate::sched::UserSpaceGuard::enter(space.clone());
         kassert_eq!(copy_to_user(base + 10, b"first"), Ok(()));
         f.sync(false).map_err(|_| "first sync")?;
@@ -3684,7 +4077,7 @@ crate::ktest!(
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             // The descriptor's reference goes at the end of this statement.
             let base = space
-                .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "map")?;
             kassert_eq!(f.open_count(), 1); // the mapping's
             dir.unlink(b"gone.bin").map_err(|_| "unlink")?;
@@ -3728,7 +4121,9 @@ crate::ktest!(
             let f = ktest_files::file(dir, "tail.bin", &data)?;
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             let map = |sharing| {
-                space.mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, sharing).map_err(|_| "map")
+                space
+                    .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, sharing, MapLock::UNLIMITED)
+                    .map_err(|_| "map")
             };
             let (s, now, later) = (map(Sharing::Shared)?, map(Sharing::Private)?, map(Sharing::Private)?);
             let _active = crate::sched::UserSpaceGuard::enter(space.clone());
@@ -3769,7 +4164,9 @@ crate::ktest!(
             let f = ktest_files::file(dir, "regrown.bin", &ktest_files::pattern(2 * P as usize, 29))?;
             let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
             let map = |sharing| {
-                space.mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, sharing).map_err(|_| "map")
+                space
+                    .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, sharing, MapLock::UNLIMITED)
+                    .map_err(|_| "map")
             };
             let (s, q) = (map(Sharing::Shared)?, map(Sharing::Private)?);
             let _active = crate::sched::UserSpaceGuard::enter(space.clone());
@@ -3837,7 +4234,7 @@ crate::ktest!(
         let (f0, f1) = (p0.page().phys_frame().as_u64(), p1.page().phys_frame().as_u64());
         let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
         let base = space
-            .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+            .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
             .map_err(|_| "map")?;
         let _active = crate::sched::UserSpaceGuard::enter(space.clone());
         kassert_eq!(copy_to_user(base, b"0"), Ok(()));
@@ -3863,14 +4260,22 @@ crate::ktest!(
         kassert_eq!((p0.page().writable_maps(), p1.page().writable_maps()), (0, 0));
 
         // A read-only page is cleared and flushed, with nothing to release.
-        let ro = space.mmap_file(MapPlace::Hint(None), P, Prot::READ, file_vm_open(&f)?, 0, Sharing::Shared);
+        let ro = space.mmap_file(
+            MapPlace::Hint(None),
+            P,
+            Prot::READ,
+            file_vm_open(&f)?,
+            0,
+            Sharing::Shared,
+            MapLock::UNLIMITED,
+        );
         let ro = ro.map_err(|_| "map ro")?;
         kassert_eq!(space.handle_page_fault(ro, 0), FaultResult::Resolved);
         release_order::start();
         let unmapped = space.munmap(ro, P);
         let steps = release_order::stop();
         kassert!(unmapped.is_ok());
-        kassert_eq!(steps, [(f0, Step::Cleared), (f0, Step::Flushed)]);
+        kassert_eq!(steps, [(f0, Step::Cleared), (f0, Step::Flushed), (file_id_of(&*f), Step::VmasLowered)]);
         Ok(())
     }
 );
@@ -3895,7 +4300,8 @@ crate::ktest!(
         let count = || file_vm_logged(&warning);
         let before = count();
         let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
-        let base = space.mmap_file(MapPlace::Hint(None), 4 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared);
+        let base =
+            space.mmap_file(MapPlace::Hint(None), 4 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED);
         let base = base.map_err(|_| "map")?;
         kassert_eq!(space.handle_page_fault(base, USER_STORE), FaultResult::Resolved);
         kassert_eq!(space.handle_page_fault(base + P, USER_STORE), FaultResult::Resolved);
@@ -3907,7 +4313,15 @@ crate::ktest!(
         kassert_eq!(count(), before + 1); // one streak, one warning
         kassert!(file_vm_leaf(&space, base + 2 * P).is_none());
         // A second mapping of page 0 faults in fine: the streak is over.
-        let again = space.mmap_file(MapPlace::Hint(None), P, Prot::READ, file_vm_open(&f)?, 0, Sharing::Shared);
+        let again = space.mmap_file(
+            MapPlace::Hint(None),
+            P,
+            Prot::READ,
+            file_vm_open(&f)?,
+            0,
+            Sharing::Shared,
+            MapLock::UNLIMITED,
+        );
         let again = again.map_err(|_| "map again")?;
         kassert_eq!(space.handle_page_fault(again, USER_LOAD), FaultResult::Resolved);
         kassert_eq!(space.handle_page_fault(base + 3 * P, USER_STORE), FaultResult::BusError);
@@ -3928,7 +4342,7 @@ crate::ktest!(
         parent.mprotect(A + PAGE_SIZE, PAGE_SIZE, Prot::NONE).map_err(|_| "none")?;
         // Shared NONE is populated at fork, but must stay inaccessible.
         parent
-            .map_anon_at(MapPlace::FixedNoReplace(S), PAGE_SIZE, Prot::NONE, Sharing::Shared)
+            .map_anon_at(MapPlace::FixedNoReplace(S), PAGE_SIZE, Prot::NONE, Sharing::Shared, MapLock::UNLIMITED)
             .map_err(|_| "shared")?;
         let old = file_vm_leaf(&parent, A).ok_or("parent leaf")?.phys;
         let old_none = ktest_any_leaf(&parent, A + PAGE_SIZE)?.phys;
@@ -3939,7 +4353,7 @@ crate::ktest!(
             let leaf = walk.prot_none_mapping().ok_or("shared NONE became present")?;
             kassert_eq!(leaf.phys, shared_none);
             kassert!(!leaf.present && !leaf.writable && !leaf.shared);
-            kassert_eq!(frame::user_count(leaf.phys), 2);
+            kassert_eq!(frame::user_count(leaf.phys), 3);
             kassert_eq!(space.handle_page_fault(S, 0), FaultResult::Invalid);
         }
         kassert_eq!(frame::user_count(old), 2);
@@ -3964,12 +4378,12 @@ crate::ktest!(
             kassert_eq!(copy_from_user(&mut bytes, A), Ok(()));
             kassert_eq!(&bytes, b"original");
         }
-        // Shared-anonymous count 2 must allow the upgrade in both spaces.
+        // Shared-anonymous count 3 (object plus both leaves) must allow the upgrade in both spaces.
         for space in [&parent, &child] {
             space.mprotect(S, PAGE_SIZE, RW).map_err(|_| "shared upgrade")?;
             let mapping = file_vm_leaf(space, S).ok_or("shared leaf")?;
             kassert!(mapping.writable && !mapping.shared);
-            kassert_eq!(frame::user_count(mapping.phys), 2);
+            kassert_eq!(frame::user_count(mapping.phys), 3);
         }
         kassert_eq!(file_vm_leaf(&parent, S).unwrap().phys, file_vm_leaf(&child, S).unwrap().phys);
         {
@@ -3998,7 +4412,7 @@ crate::ktest!(
         let parent = Arc::new(AddressSpace::new().map_err(|_| "parent")?);
         parent.map_eager_with_bytes(A, 2 * PAGE_SIZE, Prot::READ, b"original").map_err(|_| "eager")?;
         parent
-            .map_anon_at(MapPlace::FixedNoReplace(S), PAGE_SIZE, Prot::READ, Sharing::Shared)
+            .map_anon_at(MapPlace::FixedNoReplace(S), PAGE_SIZE, Prot::READ, Sharing::Shared, MapLock::UNLIMITED)
             .map_err(|_| "shared")?;
         let child = parent.fork_copy().map_err(|_| "fork")?;
         child.munmap(A, PAGE_SIZE).map_err(|_| "child munmap")?;
@@ -4046,20 +4460,44 @@ crate::ktest!(
         let (space, _) =
             AddressSpace::from_images(image, None, &[b"fork"], &[], b"fork", [0; 16]).map_err(|_| "load")?;
         let parent = Arc::new(space);
-        let heap = parent.brk(0);
-        kassert_eq!(parent.brk(heap + 101), heap + 101);
+        let heap = parent.brk(0, u64::MAX);
+        kassert_eq!(parent.brk(heap + 101, u64::MAX), heap + 101);
         let base = parent
-            .mmap_file(MapPlace::Hint(None), 3 * PAGE_SIZE, RW, file_vm_open(&f)?, 0, Sharing::Private)
+            .mmap_file(
+                MapPlace::Hint(None),
+                3 * PAGE_SIZE,
+                RW,
+                file_vm_open(&f)?,
+                0,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
             .map_err(|_| "file map")?;
         let shared = parent
-            .mmap_file(MapPlace::Hint(None), PAGE_SIZE, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+            .mmap_file(MapPlace::Hint(None), PAGE_SIZE, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
             .map_err(|_| "shared file")?;
         // Nonzero file offset: the first page survives, the second is at EOF.
         let offset = parent
-            .mmap_file(MapPlace::Hint(None), 2 * PAGE_SIZE, RW, file_vm_open(&f)?, PAGE_SIZE, Sharing::Private)
+            .mmap_file(
+                MapPlace::Hint(None),
+                2 * PAGE_SIZE,
+                RW,
+                file_vm_open(&f)?,
+                PAGE_SIZE,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
             .map_err(|_| "offset file map")?;
         let cached = parent
-            .mmap_file(MapPlace::Hint(None), PAGE_SIZE, Prot::READ, file_vm_open(&f)?, 0, Sharing::Private)
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                Prot::READ,
+                file_vm_open(&f)?,
+                0,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
             .map_err(|_| "cache file map")?;
         {
             let _active = UserSpaceGuard::enter(parent.clone());
@@ -4083,7 +4521,7 @@ crate::ktest!(
         let before_maps = parent.format_maps();
         let child = parent.fork_copy().map_err(|_| "fork")?;
         kassert_eq!(child.format_maps(), before_maps); // VMA, image names, paths, break
-        kassert_eq!(child.brk(0), heap + 101);
+        kassert_eq!(child.brk(0, u64::MAX), heap + 101);
         kassert_eq!(child.mapped_file_count(), 1);
         kassert_eq!(f.open_count(), 2);
         kassert_eq!(child.file_page_counts(), (0, 0)); // cache leaves never inherited
@@ -4198,10 +4636,10 @@ crate::ktest!(
             // Space 1: shared + private mappings of `f`, faulted in on all 3 pages.
             let space1 = Arc::new(AddressSpace::new().map_err(|_| "space1")?);
             let s1_shared = space1
-                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "s1 shared")?;
             let s1_priv = space1
-                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Private)
+                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Private, MapLock::UNLIMITED)
                 .map_err(|_| "s1 priv")?;
             {
                 let _active = UserSpaceGuard::enter(space1.clone());
@@ -4218,7 +4656,7 @@ crate::ktest!(
             // Space 2: shared mapping of `f`, loaded and probed on `other_cpu`.
             let space2 = Arc::new(AddressSpace::new().map_err(|_| "space2")?);
             let s2_shared = space2
-                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "s2 shared")?;
             for p in 0..3 {
                 kassert_eq!(space2.handle_page_fault(s2_shared + p * P, 0), FaultResult::Resolved);
@@ -4358,13 +4796,13 @@ crate::ktest!(
             let f = ktest_files::file(dir, "race.bin", &ktest_files::pattern(3 * P as usize, 43))?;
             let parent = Arc::new(AddressSpace::new().map_err(|_| "parent")?);
             let priv_va = parent
-                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Private)
+                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Private, MapLock::UNLIMITED)
                 .map_err(|_| "map priv")?;
             let shared_va = parent
-                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "map shared")?;
             let priv_ro_va = parent
-                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Private)
+                .mmap_file(MapPlace::Hint(None), 3 * P, RW, file_vm_open(&f)?, 0, Sharing::Private, MapLock::UNLIMITED)
                 .map_err(|_| "map priv ro")?;
             let past_vas = [priv_va + 2 * P, shared_va + 2 * P, priv_ro_va + 2 * P];
 
@@ -4511,7 +4949,7 @@ crate::ktest!(
             // has not yet run `Drop` when a concurrent `mmap_file` registers.
             let late = Mapped::register(file_vm_open(&f)?.kept, &space);
             let va = space
-                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared)
+                .mmap_file(MapPlace::Hint(None), 2 * P, RW, file_vm_open(&f)?, 0, Sharing::Shared, MapLock::UNLIMITED)
                 .map_err(|_| "mmap_file")?;
             kassert_eq!(file_vm_mappers(&*f), 2);
 
@@ -4743,7 +5181,7 @@ crate::ktest!(
             kassert_eq!(cmpxchg_u32(VA2, INIT_WORD, NEXT_WORD), Err(Fault));
             let watch = arch::paging::invalidate_watch::Watch::new(parent.root(), VA2);
             // Resolve write fault directly (present | write | user); count-1 path reuses & invlpgs.
-            kassert_eq!(parent.handle_page_fault(VA2, 0x7), FaultResult::Resolved);
+            kassert_eq!(parent.handle_page_fault(VA2, FAULT_PRESENT | FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
             // Deterministic proof that count-1 reuse flushed `VA2` on the active CR3.
             kassert_eq!(watch.hits(), 1);
             drop(watch);
@@ -4756,7 +5194,7 @@ crate::ktest!(
             let active_root = arch::paging::active_root();
             kassert!(active_root != parent.root());
             let watch = arch::paging::invalidate_watch::Watch::new(active_root, VA3);
-            kassert_eq!(parent.handle_page_fault(VA3, 0x7), FaultResult::Resolved);
+            kassert_eq!(parent.handle_page_fault(VA3, FAULT_PRESENT | FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
             kassert_eq!(watch.hits(), 0);
         }
         let reused = file_vm_leaf(&parent, VA2).ok_or("parent VA2 after reuse")?;
@@ -4768,6 +5206,1529 @@ crate::ktest!(
 
         child.teardown();
         parent.teardown();
+        Ok(())
+    }
+);
+
+impl AddressSpace {
+    /// MS_INVALIDATE rejects any overlapping VM_LOCKED mapping, even anonymous.
+    pub fn has_locked_vma(&self, start: u64, end: u64) -> bool {
+        self.inner.lock().vmas.overlapping(start, end).any(|v| v.flags.contains(VmaFlags::LOCKED))
+    }
+
+    /// Change lock accounting over rounded pages, rejecting holes and excess
+    /// charges before changing flags. Locking does not populate pages.
+    pub fn mlock(&self, start: u64, len: u64, locked: bool, limit: u64) -> Result<(), u32> {
+        self.mlock_onfault(start, len, locked, false, limit)
+    }
+
+    /// ONFAULT skips the population error for inaccessible VMAs.
+    pub fn mlock_onfault(&self, start: u64, len: u64, locked: bool, onfault: bool, limit: u64) -> Result<(), u32> {
+        if locked && limit == 0 {
+            return Err(errno::EPERM);
+        }
+        let end = lumen_vm::align_up_page(start.checked_add(len).ok_or(errno::EINVAL)?).ok_or(errno::EINVAL)?;
+        let start = lumen_vm::align_down_page(start);
+        if start == end {
+            return Ok(());
+        }
+        let mut inner = self.inner.lock();
+        if !inner.vmas.covers(start, end) {
+            return Err(errno::ENOMEM);
+        }
+        let extra: u64 = inner
+            .vmas
+            .overlapping(start, end)
+            .filter(|v| !v.flags.contains(VmaFlags::LOCKED))
+            .map(|v| v.end.min(end) - v.start.max(start))
+            .sum();
+        if locked && inner.vmas.locked_bytes().saturating_add(extra) > limit {
+            return Err(errno::ENOMEM);
+        }
+        inner.vmas.set_flag(start, end - start, VmaFlags::LOCKED, locked).map_err(|_| errno::ENOMEM)?;
+        sync_writable_vmas(&mut inner);
+        if locked && !onfault && inner.vmas.overlapping(start, end).any(|v| v.prot.is_none()) {
+            return Err(errno::ENOMEM);
+        }
+        Ok(())
+    }
+
+    /// Apply MCL_CURRENT and MCL_FUTURE; flags are validated by the syscall.
+    pub fn mlockall(&self, current: bool, future: bool, limit: u64) -> Result<(), u32> {
+        if limit == 0 {
+            return Err(errno::EPERM);
+        }
+        let mut inner = self.inner.lock();
+        if current && inner.vmas.iter().map(Vma::len).sum::<u64>() > limit {
+            return Err(errno::ENOMEM);
+        }
+        if current {
+            set_all_locked(&mut inner, true);
+        }
+        inner.lock_future = future;
+        Ok(())
+    }
+
+    /// Clear current locks and MCL_FUTURE.
+    pub fn munlockall(&self) {
+        let mut inner = self.inner.lock();
+        set_all_locked(&mut inner, false);
+        inner.lock_future = false;
+    }
+
+    /// Locked virtual bytes and owned lower-half page-table bytes. The root
+    /// and shared kernel tables are excluded, as Linux's VmPTE excludes PGD.
+    pub fn vm_status(&self) -> VmStatus {
+        let inner = self.inner.lock();
+        VmStatus {
+            locked_bytes: inner.vmas.locked_bytes(),
+            page_table_bytes: self.table_pages.load(Ordering::Relaxed) as u64 * PAGE_SIZE,
+        }
+    }
+
+    /// Punch shared writable storage, releasing Lock 1 before visiting
+    /// another mapper. Private anonymous and locked mappings are invalid.
+    fn madvise_remove(&self, start: u64, end: u64) -> Result<(), u32> {
+        self.madvise_remove_inner(start, end, || {}, || {})
+    }
+
+    fn madvise_remove_inner(
+        &self,
+        start: u64,
+        end: u64,
+        mut before_punch: impl FnMut(),
+        mut after_punch: impl FnMut(),
+    ) -> Result<(), u32> {
+        enum Hole {
+            Anonymous(Arc<SharedAnon>, u64, u64),
+            File(Arc<dyn VfsInode>, u64, u64),
+        }
+        let mut cursor = start;
+        let mut hole_found = false;
+        while cursor < end {
+            let (hole, next) = {
+                let inner = self.inner.lock();
+                let Some(vma) = inner.vmas.overlapping(cursor, end).next() else {
+                    hole_found = true;
+                    break;
+                };
+                if vma.start > cursor {
+                    hole_found = true;
+                    cursor = vma.start;
+                }
+                let next = end.min(vma.end);
+                if vma.flags.contains(VmaFlags::LOCKED) {
+                    return Err(errno::EINVAL);
+                }
+                match vma.backing {
+                    Backing::Anonymous => return Err(errno::EINVAL),
+                    _ if !vma.backing.is_shared() || !vma.prot.write() => return Err(errno::EACCES),
+                    Backing::SharedAnon { object_id, offset } => {
+                        let offset = offset + cursor - vma.start;
+                        (Hole::Anonymous(inner.shmem[&object_id].clone(), offset, offset + next - cursor), next)
+                    }
+                    Backing::File(fm) => {
+                        let inode = inner.mapped_files.get(&fm.file_id).expect("mapped file").inode().clone();
+                        if !inode.as_any().is_some_and(|a| a.is::<crate::vfs::tmpfs::TmpfsInode>()) {
+                            return Err(errno::EOPNOTSUPP);
+                        }
+                        let offset = fm.offset + cursor - vma.start;
+                        (Hole::File(inode, offset, offset + next - cursor), next)
+                    }
+                }
+            };
+            match hole {
+                Hole::Anonymous(object, a, b) => object.remove(a, b),
+                Hole::File(inode, a, b) => {
+                    let id = file_id_of(&*inode);
+                    for space in page_cache::page_cache_mappers(&*inode).expect("mappers").snapshot() {
+                        space.invalidate_file_range(id, a, b);
+                    }
+                    before_punch();
+                    inode
+                        .as_any()
+                        .and_then(|i| i.downcast_ref::<crate::vfs::tmpfs::TmpfsInode>())
+                        .expect("checked tmpfs")
+                        .punch_pages(a, b);
+                    after_punch();
+                    for space in page_cache::page_cache_mappers(&*inode).expect("mappers").snapshot() {
+                        space.invalidate_file_range(id, a, b);
+                    }
+                }
+            }
+            cursor = next;
+        }
+        if hole_found { Err(errno::ENOMEM) } else { Ok(()) }
+    }
+
+    fn invalidate_file_range(&self, id: u64, start: u64, end: u64) {
+        let mut inner = self.inner.lock();
+        let ranges: Vec<_> = inner
+            .vmas
+            .iter()
+            .filter_map(|v| {
+                let Backing::File(f) = v.backing else {
+                    return None;
+                };
+                let a = start.max(f.offset);
+                let b = end.min(f.offset.saturating_add(v.len()));
+                (f.file_id == id && a < b).then(|| (v.start + a - f.offset, v.start + b - f.offset, f.shared))
+            })
+            .collect();
+        for (a, b, shared) in ranges {
+            if shared {
+                self.unmap_range_locked(&mut inner, a, b);
+            } else {
+                // Hole punching retires cache aliases, preserving private CoW
+                // copies (Linux's unmap_mapping_range with even_cows = 0).
+                let mut cursor = a;
+                while let Some((va, leaf)) = next_user_leaf(self.root, &mut cursor, b) {
+                    if leaf.shared {
+                        self.unmap_page_locked(&mut inner, va);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Advice processes mapped portions across holes and then reports ENOMEM.
+    /// A VMA-specific error stops the walk immediately, taking precedence
+    /// over earlier holes; POPULATE stops at its first hole or fault.
+    pub fn madvise(&self, start: u64, end: u64, advice: i32) -> Result<(), u32> {
+        if !matches!(
+            advice as u32,
+            general::MADV_NORMAL
+                | general::MADV_RANDOM
+                | general::MADV_SEQUENTIAL
+                | general::MADV_WILLNEED
+                | general::MADV_DONTNEED
+                | general::MADV_FREE
+                | general::MADV_REMOVE
+                | general::MADV_DONTFORK
+                | general::MADV_DOFORK
+                | general::MADV_MERGEABLE
+                | general::MADV_UNMERGEABLE
+                | general::MADV_HUGEPAGE
+                | general::MADV_NOHUGEPAGE
+                | general::MADV_DONTDUMP
+                | general::MADV_DODUMP
+                | general::MADV_COLD
+                | general::MADV_PAGEOUT
+                | general::MADV_POPULATE_READ
+                | general::MADV_POPULATE_WRITE
+                | general::MADV_DONTNEED_LOCKED
+        ) {
+            log_unsupported_madvise(advice);
+            return Err(errno::EINVAL);
+        }
+        if start == end {
+            return Ok(());
+        }
+        let advice = advice as u32;
+        match advice {
+            general::MADV_FREE => return self.check_madvise_free(start, end),
+            general::MADV_REMOVE => return self.madvise_remove(start, end),
+            general::MADV_POPULATE_READ | general::MADV_POPULATE_WRITE => {
+                for addr in (start..end).step_by(PAGE_SIZE as usize) {
+                    {
+                        let inner = self.inner.lock();
+                        let vma = inner.vmas.find(addr).ok_or(errno::ENOMEM)?;
+                        if (advice == general::MADV_POPULATE_READ && !vma.prot.read())
+                            || (advice == general::MADV_POPULATE_WRITE && !vma.prot.write())
+                        {
+                            return Err(errno::EINVAL);
+                        }
+                    }
+                    match self
+                        .handle_page_fault(addr, if advice == general::MADV_POPULATE_WRITE { FAULT_WRITE } else { 0 })
+                    {
+                        FaultResult::Resolved => (),
+                        FaultResult::OutOfMemory => return Err(errno::ENOMEM),
+                        _ => return Err(errno::EFAULT),
+                    }
+                }
+                return Ok(());
+            }
+            _ => (),
+        }
+        let mut inner = self.inner.lock();
+        let hole = !inner.vmas.covers(start, end);
+        let mut cursor = start;
+        while let Some(vma) = next_vma(&inner.vmas, cursor, end) {
+            cursor = vma.end;
+            let a = start.max(vma.start);
+            let b = end.min(vma.end);
+            if matches!(advice, general::MADV_DONTNEED | general::MADV_COLD | general::MADV_PAGEOUT)
+                && vma.flags.contains(VmaFlags::LOCKED)
+            {
+                return Err(errno::EINVAL);
+            }
+            match advice {
+                general::MADV_DONTFORK | general::MADV_DOFORK => inner
+                    .vmas
+                    .set_flag(a, b - a, VmaFlags::DONTFORK, advice == general::MADV_DONTFORK)
+                    .expect("mapped portion"),
+                general::MADV_DONTNEED | general::MADV_DONTNEED_LOCKED => {
+                    self.unmap_range_locked(&mut inner, a, b);
+                }
+                _ => (), // Validated advisory values have no reclaim policy yet.
+            }
+        }
+        sync_writable_vmas(&mut inner);
+        if hole { Err(errno::ENOMEM) } else { Ok(()) }
+    }
+}
+
+impl AddressSpace {
+    /// Resize one mapping, moving populated frames without copying their data.
+    /// Old translations are retired before any old reference is released.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mremap(
+        &self,
+        old: u64,
+        old_len: u64,
+        new_len: u64,
+        flags: u64,
+        target: u64,
+        limit: u64,
+        limits: VmLimits,
+    ) -> Result<u64, u32> {
+        if flags & u64::from(general::MREMAP_DONTUNMAP) != 0 {
+            static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+            warn_once(&WARNED, format_args!("unsupported mremap MREMAP_DONTUNMAP"));
+        }
+        let old_len = lumen_vm::align_up_page(old_len).ok_or(errno::EINVAL)?;
+        let new_len = lumen_vm::align_up_page(new_len).ok_or(errno::EINVAL)?;
+        if flags & !u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED) != 0
+            || (flags & u64::from(general::MREMAP_FIXED) != 0 && flags & u64::from(general::MREMAP_MAYMOVE) == 0)
+            || !old.is_multiple_of(PAGE_SIZE)
+            || new_len == 0
+        {
+            return Err(errno::EINVAL);
+        }
+        let mut gone = Vec::new();
+        let mut inner = self.inner.lock();
+        // Linux v6.12 looks up the source first, then validates FIXED bounds.
+        // Non-FIXED shrink/equality precedes single-VMA extent validation;
+        // FIXED zero-size duplication unmaps the destination before relookup.
+        let source = *inner.vmas.find(old).ok_or(errno::EFAULT)?;
+        if flags & u64::from(general::MREMAP_FIXED) != 0 {
+            let end = target.checked_add(new_len).ok_or(errno::EINVAL)?;
+            if !target.is_multiple_of(PAGE_SIZE)
+                || target < USER_MIN
+                || end > USER_MAX
+                || (target < old.saturating_add(old_len) && old < end)
+            {
+                return Err(errno::EINVAL);
+            }
+        }
+        if flags & u64::from(general::MREMAP_FIXED) == 0 && old_len >= new_len {
+            if old_len > new_len {
+                let tail = old.checked_add(new_len).ok_or(errno::EINVAL)?;
+                let end = old.checked_add(old_len).ok_or(errno::EINVAL)?;
+                inner.vmas.unmap_discard(tail, end - tail).map_err(|_| errno::EINVAL)?;
+                self.unmap_range_locked(&mut inner, tail, end);
+                ImageRange::trim(&mut inner.images, tail, end);
+                release_unmapped_files(&mut inner, &mut gone);
+            }
+            return Ok(old);
+        }
+        if old_len == 0 && flags & u64::from(general::MREMAP_FIXED) != 0 && target <= old && old < target + new_len {
+            inner.vmas.unmap_discard(target, new_len).expect("validated destination");
+            self.unmap_range_locked(&mut inner, target, target + new_len);
+            ImageRange::trim(&mut inner.images, target, target + new_len);
+            release_unmapped_files(&mut inner, &mut gone);
+            return Err(errno::EFAULT);
+        }
+        let old_end = old.checked_add(old_len).filter(|e| *e <= USER_MAX).ok_or(errno::EFAULT)?;
+        if old_end > source.end {
+            return Err(errno::EFAULT);
+        }
+        if old_len == 0 && !source.backing.is_shared() {
+            return Err(errno::EINVAL);
+        }
+        let dest = if flags & u64::from(general::MREMAP_FIXED) != 0 {
+            target
+        } else if old_len != 0
+            && (new_len <= old_len
+                || (old_end == source.end
+                    && old
+                        .checked_add(new_len)
+                        .is_some_and(|end| end <= USER_MAX && !inner.vmas.overlaps(old_end, end))))
+        {
+            old
+        } else {
+            if flags & u64::from(general::MREMAP_MAYMOVE) == 0 {
+                return Err(errno::ENOMEM);
+            }
+            inner.vmas.find_free_top_down(new_len, MMAP_TOP).ok_or(errno::ENOMEM)?
+        };
+        // Check growth under the same address-space lock as the mutation.
+        // FIXED replacement releases the destination's AS/DATA charge.
+        if new_len > old_len {
+            let replace = (flags & u64::from(general::MREMAP_FIXED) != 0).then_some((dest, dest + new_len));
+            inner
+                .vmas
+                .check_mremap_growth(limits, inner.stack_bounds(), &source, new_len - old_len, replace)
+                .map_err(|_| errno::ENOMEM)?;
+        }
+        inner.vmas.validate_remap(old, old_len, dest, new_len).map_err(|_| errno::EINVAL)?;
+        let replaced_locked: u64 = inner
+            .vmas
+            .overlapping(dest, dest + new_len)
+            .filter(|v| v.flags.contains(VmaFlags::LOCKED))
+            .map(|v| v.end.min(dest + new_len) - v.start.max(dest))
+            .sum();
+        let locked = inner.vmas.locked_bytes().saturating_sub(if dest == old { 0 } else { replaced_locked });
+        if new_len > old_len
+            && source.flags.contains(VmaFlags::LOCKED)
+            && locked.saturating_add(new_len - old_len) > limit
+        {
+            return Err(errno::EAGAIN);
+        }
+        if dest == old && old_len != 0 {
+            inner.vmas.remap_in_place(old, old_len, dest, new_len).expect("validated remap");
+            sync_writable_vmas(&mut inner);
+            return Ok(old);
+        }
+        // Zero-size duplication copies metadata only: refault by backing offset.
+        // In particular, destination replacement may retire source leaves.
+        let copy_len = old_len.min(new_len);
+        let mut cursor = old;
+        let mut count = 0;
+        while next_user_leaf(self.root, &mut cursor, old + copy_len).is_some() {
+            count += 1;
+        }
+        cursor = old;
+        let mut leaves = Vec::new();
+        #[cfg(feature = "ktest")]
+        if core::mem::take(&mut inner.fail_remap_reserve) {
+            count = usize::MAX;
+        }
+        leaves.try_reserve_exact(count).map_err(|_| errno::ENOMEM)?;
+        while let Some((va, leaf)) = next_user_leaf(self.root, &mut cursor, old + copy_len) {
+            leaves.push((va, leaf));
+        }
+        let image_ranges = inner.images.iter().filter_map(|r| {
+            let a = r.start.max(old);
+            let b = r.end.min(old + copy_len);
+            (a < b).then(|| ImageRange {
+                start: dest + a - old,
+                end: dest + b - old,
+                offset: r.offset + a - r.start,
+                file: r.file.clone(),
+            })
+        });
+        let mut images = Vec::new();
+        images.try_reserve_exact(inner.images.len()).map_err(|_| errno::ENOMEM)?;
+        images.extend(image_ranges);
+        inner.images.try_reserve(images.len()).map_err(|_| errno::ENOMEM)?;
+        // Remove the destination before installing aliases. Source metadata
+        // remains intact on an allocation failure.
+        self.unmap_range_locked(&mut inner, dest, dest + new_len);
+        ImageRange::trim(&mut inner.images, dest, dest + new_len);
+        inner.vmas.unmap_discard(dest, new_len).expect("validated destination");
+        for (va, leaf) in &leaves {
+            let new_va = VirtAddr::new(dest + va.as_u64() - old).expect("validated destination");
+            let attrs = if leaf.present { Attrs::for_user(true, false, leaf.executable) } else { Attrs::USER_NONE };
+            let result = if leaf.shared {
+                let pin = Arc::clone(inner.pinned_pages.get(&va.as_u64()).expect("cache leaf pin"));
+                // SAFETY: Lock 1 is held, destination is clear, and the cloned
+                // cache pin keeps the read-only alias alive.
+                let result = unsafe {
+                    paging::map_user_page_counted(
+                        self.root,
+                        new_va,
+                        leaf.phys,
+                        attrs.with_shared(true),
+                        &self.table_pages,
+                    )
+                };
+                if result.is_ok() {
+                    inner.pinned_pages.insert(new_va.as_u64(), pin);
+                }
+                result
+            } else {
+                // SAFETY: source leaf retains its counted reference under Lock 1.
+                let reference = unsafe { frame::UserFrame::share_leaf(leaf.phys) };
+                match reference {
+                    Some(reference) => {
+                        // SAFETY: destination is missing and takes the new reference;
+                        // the temporary alias is read-only until the old leaf retires.
+                        unsafe { map_user_frame(self, new_va, reference, attrs) }
+                    }
+                    None => Err(MapError::OutOfMemory),
+                }
+            };
+            if result.is_err() {
+                self.unmap_range_locked(&mut inner, dest, dest + new_len);
+                release_unmapped_files(&mut inner, &mut gone);
+                return Err(errno::ENOMEM);
+            }
+        }
+        if old_len != 0 {
+            // SAFETY: Lock 1 excludes mutation; the destination aliases hold
+            // all moved references until the old range has been shot down.
+            unsafe {
+                paging::unmap_user_range(self.root, old, old + copy_len, |leaf| {
+                    note_shared_leaf(&inner.writable_maps, &leaf);
+                });
+            }
+            tlb::shoot_down(self, Shoot::Pages(old..old + copy_len));
+            for (va, leaf) in &leaves {
+                let new_va = dest + va.as_u64() - old;
+                if leaf.shared {
+                    inner.pinned_pages.remove(&va.as_u64());
+                    if let Some(guard) = inner.writable_maps.remove(&va.as_u64()) {
+                        inner.writable_maps.insert(new_va, guard);
+                    }
+                } else {
+                    // SAFETY: the source leaf was cleared exactly once and retired.
+                    drop(unsafe { frame::UserFrame::from_leaf(leaf.phys) });
+                }
+            }
+            if new_len < old_len {
+                self.unmap_range_locked(&mut inner, old + new_len, old_end);
+            }
+        }
+        for (va, leaf) in &leaves {
+            let new_va = VirtAddr::new(dest + va.as_u64() - old).expect("validated destination");
+            let attrs =
+                if leaf.present { Attrs::for_user(true, leaf.writable, leaf.executable) } else { Attrs::USER_NONE };
+            // SAFETY: Lock 1 held and the source translation has retired.
+            // Private writable frames again have count one.
+            unsafe { paging::protect_user_page(self.root, new_va, attrs.with_shared(leaf.shared)) }.expect("new leaf");
+        }
+        if old_len != 0 {
+            ImageRange::trim(&mut inner.images, old, old_end);
+        }
+        inner.images.extend(images);
+        inner.vmas.remap_in_place(old, old_len, dest, new_len).expect("validated remap");
+        release_unmapped_files(&mut inner, &mut gone);
+        Ok(dest)
+    }
+}
+
+crate::ktest!(
+    fn m10_remap_moves_frames_and_fork_omits_flagged_pages() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x1000_0000;
+        let b = 0x2000_0000;
+        space.map_eager_with_bytes(a, 2 * PAGE_SIZE, RW, b"remap").map_err(|_| "map")?;
+        let frame = ktest_any_leaf(&space, a)?.phys;
+        kassert_eq!(
+            space.mremap(
+                a,
+                2 * PAGE_SIZE,
+                3 * PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                b,
+                u64::MAX,
+                lumen_vm::VmLimits::UNLIMITED
+            ),
+            Ok(b)
+        );
+        kassert!(file_vm_leaf(&space, a).is_none());
+        kassert_eq!(ktest_any_leaf(&space, b)?.phys, frame);
+        kassert_eq!(frame::user_count(frame), 1);
+        kassert_eq!(space.mlock(b + 1, PAGE_SIZE, true, PAGE_SIZE), Err(errno::ENOMEM));
+        kassert_eq!(space.mlock(b, PAGE_SIZE, true, 0), Err(errno::EPERM));
+        kassert_eq!(space.mlock(b, PAGE_SIZE, true, PAGE_SIZE), Ok(()));
+        kassert_eq!(space.vm_status().locked_bytes, PAGE_SIZE);
+        kassert_eq!(space.madvise(b, b + PAGE_SIZE, general::MADV_DONTNEED as i32), Err(errno::EINVAL));
+        kassert_eq!(space.madvise(b, b + PAGE_SIZE, general::MADV_DONTFORK as i32), Ok(()));
+        let child = space.fork_copy().map_err(|_| "fork")?;
+        kassert_eq!(child.handle_page_fault(b, 0), FaultResult::Invalid);
+        kassert_eq!(child.vm_status().locked_bytes, 0);
+        kassert!(file_vm_leaf(&child, b + PAGE_SIZE).is_some());
+        kassert_eq!(space.mlock(b, PAGE_SIZE, false, 0), Ok(()));
+        kassert_eq!(space.madvise(b, b + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        kassert!(file_vm_leaf(&space, b).is_none());
+        kassert_eq!(space.handle_page_fault(b, 0), FaultResult::Resolved);
+        let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+        let mut bytes = [1; 5];
+        crate::user::copy_from_user(&mut bytes, b).map_err(|_| "copy")?;
+        kassert_eq!(bytes, [0; 5]);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_remap_rekeys_cache_pins_and_writable_guards() {
+        use crate::{kassert, kassert_eq};
+        let vol = ktest_files::TmpfsVolume::new(596, 8 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "move", &ktest_files::pattern(3 * PAGE_SIZE as usize, 9))?;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                2 * PAGE_SIZE,
+                RW,
+                file_vm_open(&file)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "map")?;
+        kassert_eq!(space.handle_page_fault(a, FAULT_WRITE), FaultResult::Resolved);
+        let before = ktest_any_leaf(&space, a)?;
+        kassert_eq!(space.handle_page_fault(a + PAGE_SIZE, FAULT_WRITE), FaultResult::Resolved);
+        let tail = ktest_any_leaf(&space, a + PAGE_SIZE)?.phys;
+        let b = 0x2100_0000;
+        space
+            .mmap_file(
+                MapPlace::Fixed(b),
+                PAGE_SIZE,
+                RW,
+                file_vm_open(&file)?,
+                2 * PAGE_SIZE,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "target")?;
+        kassert_eq!(space.handle_page_fault(b, FAULT_WRITE), FaultResult::Resolved);
+        let replaced = ktest_any_leaf(&space, b)?.phys;
+        release_order::start();
+        let result = space.mremap(
+            a,
+            2 * PAGE_SIZE,
+            PAGE_SIZE,
+            u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+            b,
+            u64::MAX,
+            lumen_vm::VmLimits::UNLIMITED,
+        );
+        let order = release_order::stop();
+        kassert_eq!(result, Ok(b));
+        kassert!(file_vm_ordered(&order, tail.as_u64()));
+        kassert!(file_vm_ordered(&order, replaced.as_u64()));
+        kassert_eq!(space.file_page_counts(), (1, 1));
+        let after = ktest_any_leaf(&space, b)?;
+        kassert_eq!(after.phys, before.phys);
+        kassert!(after.writable && after.shared);
+        release_order::start();
+        let result = space.munmap(b, PAGE_SIZE);
+        let order = release_order::stop();
+        kassert!(result.is_ok());
+        kassert!(file_vm_ordered(&order, before.phys.as_u64()));
+        kassert_eq!(space.file_page_counts(), (0, 0));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_future_lock_growth_and_populate_permissions() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x3100_0000;
+        kassert_eq!(space.mlockall(false, true, PAGE_SIZE), Ok(()));
+        space
+            .map_anon_at(MapPlace::Fixed(a), PAGE_SIZE, RW, Sharing::Private, MapLock::new(0, PAGE_SIZE))
+            .map_err(|_| "map")?;
+        kassert_eq!(space.vm_status().locked_bytes, PAGE_SIZE);
+        let result = space.map_anon_at(
+            MapPlace::Fixed(a + PAGE_SIZE),
+            PAGE_SIZE,
+            RW,
+            Sharing::Private,
+            MapLock::new(0, PAGE_SIZE),
+        );
+        kassert!(matches!(result, Err(UserVmError::LockedLimit)));
+        kassert!(!space.contains_vma(a + PAGE_SIZE));
+        kassert_eq!(
+            space.mremap(a, PAGE_SIZE, 2 * PAGE_SIZE, 0, 0, PAGE_SIZE, lumen_vm::VmLimits::UNLIMITED),
+            Err(errno::EAGAIN)
+        );
+        space.munlockall();
+        kassert_eq!(space.vm_status().locked_bytes, 0);
+        space.mprotect(a, PAGE_SIZE, Prot::READ).map_err(|_| "protect")?;
+        kassert_eq!(space.madvise(a, a + PAGE_SIZE, general::MADV_POPULATE_WRITE as i32), Err(errno::EINVAL));
+        kassert!(file_vm_leaf(&space, a).is_none());
+        kassert_eq!(space.madvise(a, a + PAGE_SIZE, general::MADV_POPULATE_READ as i32), Ok(()));
+        kassert!(file_vm_leaf(&space, a).is_some());
+        kassert_eq!(
+            space.madvise(a + PAGE_SIZE, a + 2 * PAGE_SIZE, general::MADV_POPULATE_READ as i32),
+            Err(errno::ENOMEM)
+        );
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_shared_anon_dontneed_remove_and_unpopulated_alias() {
+        use crate::sched::UserSpaceGuard;
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        let parent = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = parent
+            .map_anon_at(MapPlace::Fixed(0x4200_0000), 3 * PAGE_SIZE, RW, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "map")?;
+        let b = parent
+            .mremap(
+                a,
+                0,
+                3 * PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                0x4400_0000,
+                u64::MAX,
+                lumen_vm::VmLimits::UNLIMITED,
+            )
+            .map_err(|_| "alias")?;
+        kassert!(file_vm_leaf(&parent, a + PAGE_SIZE).is_none());
+        kassert!(file_vm_leaf(&parent, b + PAGE_SIZE).is_none());
+        {
+            let _active = UserSpaceGuard::enter(parent.clone());
+            copy_to_user(a + PAGE_SIZE, b"shared").map_err(|_| "write")?;
+            let mut bytes = [0; 6];
+            copy_from_user(&mut bytes, b + PAGE_SIZE).map_err(|_| "alias read")?;
+            kassert_eq!(&bytes, b"shared");
+        }
+        let old = ktest_any_leaf(&parent, a + PAGE_SIZE)?.phys;
+        kassert_eq!(parent.madvise(a + PAGE_SIZE, a + 2 * PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        kassert!(file_vm_leaf(&parent, a + PAGE_SIZE).is_none());
+        {
+            let _active = UserSpaceGuard::enter(parent.clone());
+            copy_to_user(b + PAGE_SIZE, b"latest").map_err(|_| "alias write")?;
+            let mut bytes = [0; 6];
+            copy_from_user(&mut bytes, a + PAGE_SIZE).map_err(|_| "refault")?;
+            kassert_eq!(&bytes, b"latest");
+            kassert_eq!(ktest_any_leaf(&parent, a + PAGE_SIZE)?.phys, old);
+            copy_to_user(a, b"outside").map_err(|_| "neighbor")?;
+        }
+        let child = parent.fork_copy().map_err(|_| "fork")?;
+        kassert_eq!(parent.madvise(b + PAGE_SIZE, b + 2 * PAGE_SIZE, general::MADV_REMOVE as i32), Ok(()));
+        kassert_eq!(frame::user_count(old), 0);
+        for space in [&parent, &child] {
+            for addr in [a + PAGE_SIZE, b + PAGE_SIZE] {
+                kassert!(file_vm_leaf(space, addr).is_none());
+            }
+            let _active = UserSpaceGuard::enter(space.clone());
+            let mut bytes = [1; 7];
+            copy_from_user(&mut bytes, a + PAGE_SIZE).map_err(|_| "hole refault")?;
+            kassert_eq!(bytes, [0; 7]);
+            copy_from_user(&mut bytes, a).map_err(|_| "neighbor read")?;
+            kassert_eq!(&bytes, b"outside");
+        }
+        {
+            let _active = UserSpaceGuard::enter(child.clone());
+            copy_to_user(b + PAGE_SIZE, b"new").map_err(|_| "child write")?;
+        }
+        {
+            let _active = UserSpaceGuard::enter(parent.clone());
+            let mut bytes = [0; 3];
+            copy_from_user(&mut bytes, a + PAGE_SIZE).map_err(|_| "parent read")?;
+            kassert_eq!(&bytes, b"new");
+        }
+        kassert_eq!(parent.mlock(a, PAGE_SIZE, true, PAGE_SIZE), Ok(()));
+        kassert_eq!(parent.madvise(a, a + PAGE_SIZE, general::MADV_REMOVE as i32), Err(errno::EINVAL));
+        kassert_eq!(parent.mlock(a, PAGE_SIZE, false, 0), Ok(()));
+        parent.mprotect(a, PAGE_SIZE, Prot::READ).map_err(|_| "read only")?;
+        kassert_eq!(parent.madvise(a, a + PAGE_SIZE, general::MADV_REMOVE as i32), Err(errno::EACCES));
+        parent
+            .map_anon_at(MapPlace::Fixed(0x4600_0000), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "private")?;
+        kassert_eq!(
+            parent.madvise(0x4600_0000, 0x4600_0000 + PAGE_SIZE, general::MADV_REMOVE as i32),
+            Err(errno::EINVAL)
+        );
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_tmpfs_remove_punches_all_sharers_and_preserves_neighbors() {
+        use crate::sched::UserSpaceGuard;
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        let vol = ktest_files::TmpfsVolume::new(1596, 16 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "punch", &vec![7; 3 * PAGE_SIZE as usize])?;
+        let parent = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = parent
+            .mmap_file(
+                MapPlace::Hint(None),
+                3 * PAGE_SIZE,
+                RW,
+                file_vm_open(&file)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "map")?;
+        let private = parent
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                RW,
+                file_vm_open(&file)?,
+                PAGE_SIZE,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "private map")?;
+        {
+            let _active = UserSpaceGuard::enter(parent.clone());
+            copy_to_user(private, b"copy").map_err(|_| "private write")?;
+            kassert_eq!(parent.madvise(private, private + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+            kassert!(file_vm_leaf(&parent, private).is_none());
+            let mut byte = [0];
+            copy_from_user(&mut byte, private).map_err(|_| "file refault")?;
+            kassert_eq!(byte, [7]);
+            copy_to_user(private, b"c").map_err(|_| "private copy")?;
+        }
+        kassert_eq!(parent.madvise(private, private + PAGE_SIZE, general::MADV_REMOVE as i32), Err(errno::EACCES));
+        let readonly = parent
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                Prot::READ,
+                file_vm_open_ro(&file)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "read-only map")?;
+        kassert_eq!(parent.madvise(readonly, readonly + PAGE_SIZE, general::MADV_REMOVE as i32), Err(errno::EACCES));
+        let child = parent.fork_copy().map_err(|_| "fork")?;
+        for space in [&parent, &child] {
+            kassert_eq!(space.handle_page_fault(a + PAGE_SIZE, FAULT_WRITE), FaultResult::Resolved);
+        }
+        let retired = Arc::downgrade(parent.inner.lock().pinned_pages.get(&(a + PAGE_SIZE)).ok_or("pin")?);
+        kassert_eq!(parent.madvise(a + PAGE_SIZE, a + 2 * PAGE_SIZE, general::MADV_REMOVE as i32), Ok(()));
+        kassert!(retired.upgrade().is_none());
+        kassert_eq!(file.stat().map_err(|_| "stat")?.size, 3 * PAGE_SIZE);
+        let bytes = ktest_files::read(&file, 0, 3 * PAGE_SIZE as usize)?;
+        kassert!(bytes[..PAGE_SIZE as usize].iter().all(|b| *b == 7));
+        kassert!(bytes[PAGE_SIZE as usize..2 * PAGE_SIZE as usize].iter().all(|b| *b == 0));
+        kassert!(bytes[2 * PAGE_SIZE as usize..].iter().all(|b| *b == 7));
+        for space in [&parent, &child] {
+            kassert!(file_vm_leaf(space, a + PAGE_SIZE).is_none());
+            let _active = UserSpaceGuard::enter(space.clone());
+            let mut byte = [1];
+            copy_from_user(&mut byte, a + PAGE_SIZE).map_err(|_| "hole")?;
+            kassert_eq!(byte, [0]);
+            copy_from_user(&mut byte, private).map_err(|_| "private copy")?;
+            kassert_eq!(&byte, b"c");
+        }
+        {
+            let _active = UserSpaceGuard::enter(child.clone());
+            copy_to_user(a + PAGE_SIZE, b"x").map_err(|_| "write hole")?;
+        }
+        kassert_eq!(ktest_files::read(&file, PAGE_SIZE, 1)?, b"x");
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_vmpte_counts_allocated_tables_and_teardown() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x4_0000_0000;
+        let len = 1 << 32;
+        kassert_eq!(space.vm_status().page_table_bytes, 0);
+        space
+            .map_anon_at(MapPlace::Fixed(a), len, Prot::NONE, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "reserve")?;
+        kassert_eq!(space.vm_status().page_table_bytes, 0);
+        for addr in [a, a + len - PAGE_SIZE] {
+            space.mprotect(addr, PAGE_SIZE, RW).map_err(|_| "protect")?;
+        }
+        kassert_eq!(space.vm_status().page_table_bytes, 0);
+        kassert_eq!(space.handle_page_fault(a, FAULT_WRITE), FaultResult::Resolved);
+        kassert_eq!(space.vm_status().page_table_bytes, 3 * PAGE_SIZE);
+        kassert_eq!(space.handle_page_fault(a + len - PAGE_SIZE, FAULT_WRITE), FaultResult::Resolved);
+        kassert_eq!(space.vm_status().page_table_bytes, 5 * PAGE_SIZE);
+        let child = space.fork_copy().map_err(|_| "fork")?;
+        kassert_eq!(child.vm_status().page_table_bytes, 5 * PAGE_SIZE);
+        space.munmap(a, len).map_err(|_| "unmap")?;
+        kassert!(file_vm_leaf(&space, a).is_none());
+        // Unmap retains empty tables for reuse; they still belong to this mm.
+        kassert_eq!(space.vm_status().page_table_bytes, 5 * PAGE_SIZE);
+        space.teardown();
+        kassert_eq!(space.vm_status().page_table_bytes, 0);
+        kassert_eq!(child.vm_status().page_table_bytes, 5 * PAGE_SIZE);
+        child.teardown();
+        kassert_eq!(child.vm_status().page_table_bytes, 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_writable_vmas_balance_and_retire_before_decrement() {
+        use crate::{kassert, kassert_eq};
+        let vol = ktest_files::TmpfsVolume::new(2596, 16 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "counts", &vec![7; 3 * PAGE_SIZE as usize])?;
+        let counts = page_cache::page_cache_mappers(&*file).ok_or("mappers")?;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x4800_0000;
+        space
+            .mmap_file(
+                MapPlace::Fixed(a),
+                3 * PAGE_SIZE,
+                RW,
+                file_vm_open(&file)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "map")?;
+        kassert_eq!(counts.writable_vmas(), 1);
+        kassert_eq!(space.handle_page_fault(a + PAGE_SIZE, FAULT_WRITE), FaultResult::Resolved);
+        let phys = ktest_any_leaf(&space, a + PAGE_SIZE)?.phys;
+        let child = space.fork_copy().map_err(|_| "fork")?;
+        kassert_eq!(counts.writable_vmas(), 2);
+        space.mprotect(a + PAGE_SIZE, PAGE_SIZE, Prot::READ).map_err(|_| "split")?;
+        kassert_eq!(counts.writable_vmas(), 4);
+        let b = 0x4a00_0000;
+        kassert_eq!(
+            space.mremap(
+                a + PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                b,
+                u64::MAX,
+                lumen_vm::VmLimits::UNLIMITED
+            ),
+            Ok(b)
+        );
+        kassert_eq!(counts.writable_vmas(), 4);
+        release_order::start();
+        let result = space.munmap(b, PAGE_SIZE);
+        let order = release_order::stop();
+        kassert!(result.is_ok());
+        kassert_eq!(counts.writable_vmas(), 3);
+        let flushed = order.iter().position(|e| *e == (phys.as_u64(), release_order::Step::Flushed));
+        let lowered = order.iter().position(|e| *e == (file_id_of(&*file), release_order::Step::VmasLowered));
+        kassert!(flushed.is_some() && lowered.is_some() && flushed < lowered);
+        child.teardown();
+        kassert_eq!(counts.writable_vmas(), 2);
+        space.munmap(a, 3 * PAGE_SIZE).map_err(|_| "unmap rest")?;
+        kassert_eq!(counts.writable_vmas(), 0);
+        space
+            .mmap_file(
+                MapPlace::Fixed(a),
+                PAGE_SIZE,
+                Prot::READ,
+                file_vm_open(&file)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "read-only may-write map")?;
+        kassert_eq!(counts.writable_vmas(), 1);
+        kassert_eq!(space.madvise(a, a + PAGE_SIZE, general::MADV_DONTFORK as i32), Ok(()));
+        let child = space.fork_copy().map_err(|_| "dontfork")?;
+        kassert_eq!(counts.writable_vmas(), 1);
+        kassert!(!child.contains_vma(a));
+        space.teardown();
+        kassert_eq!(counts.writable_vmas(), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_shared_identity_size_and_offset() {
+        use crate::sched::UserSpaceGuard;
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x6100_0000;
+        let b = 0x6200_0000;
+        let c = 0x6300_0000;
+        for addr in [a, a + PAGE_SIZE] {
+            space
+                .map_anon_at(MapPlace::Fixed(addr), PAGE_SIZE, RW, Sharing::Shared, MapLock::UNLIMITED)
+                .map_err(|_| "map")?;
+        }
+        {
+            let _active = UserSpaceGuard::enter(space.clone());
+            copy_to_user(a, b"A").map_err(|_| "write A")?;
+            copy_to_user(a + PAGE_SIZE, b"B").map_err(|_| "write B")?;
+        }
+        kassert_eq!(
+            space.mremap(
+                a,
+                0,
+                2 * PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                b,
+                u64::MAX,
+                lumen_vm::VmLimits::UNLIMITED
+            ),
+            Ok(b)
+        );
+        kassert_eq!(space.handle_page_fault(b + PAGE_SIZE, 0), FaultResult::BusError);
+        kassert_eq!(space.madvise(b, b + 2 * PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        let child = space.fork_copy().map_err(|_| "fork past EOF")?;
+        for owner in [&space, &child] {
+            let _active = UserSpaceGuard::enter(owner.clone());
+            let mut byte = [0];
+            copy_from_user(&mut byte, b).map_err(|_| "alias refault")?;
+            kassert_eq!(byte, [b'A']);
+            copy_from_user(&mut byte, a + PAGE_SIZE).map_err(|_| "second object")?;
+            kassert_eq!(byte, [b'B']);
+            kassert_eq!(owner.handle_page_fault(b + PAGE_SIZE, 0), FaultResult::BusError);
+        }
+        space
+            .map_anon_at(MapPlace::Fixed(c), 4 * PAGE_SIZE, RW, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "large")?;
+        {
+            let _active = UserSpaceGuard::enter(space.clone());
+            copy_to_user(c + PAGE_SIZE, b"offset").map_err(|_| "offset write")?;
+        }
+        kassert_eq!(
+            space.mremap(c, 4 * PAGE_SIZE, 2 * PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED),
+            Ok(c)
+        );
+        kassert_eq!(
+            space.mremap(c, 2 * PAGE_SIZE, 4 * PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED),
+            Ok(c)
+        );
+        let d = c + 16 * PAGE_SIZE;
+        kassert_eq!(
+            space.mremap(
+                c,
+                4 * PAGE_SIZE,
+                5 * PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                d,
+                u64::MAX,
+                lumen_vm::VmLimits::UNLIMITED
+            ),
+            Ok(d)
+        );
+        kassert_eq!(space.handle_page_fault(d + 4 * PAGE_SIZE, 0), FaultResult::BusError);
+        let e = d + 16 * PAGE_SIZE;
+        kassert_eq!(
+            space.mremap(
+                d + PAGE_SIZE,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                e,
+                u64::MAX,
+                lumen_vm::VmLimits::UNLIMITED
+            ),
+            Ok(e)
+        );
+        kassert_eq!(space.madvise(e, e + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        let _active = UserSpaceGuard::enter(space.clone());
+        let mut bytes = [0; 6];
+        copy_from_user(&mut bytes, e).map_err(|_| "offset refault")?;
+        kassert_eq!(&bytes, b"offset");
+        kassert!(space.inner.lock().shmem.len() == 3);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_limits_protnone_and_locked_advice() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x6400_0000;
+        space
+            .map_anon_at(MapPlace::Fixed(a), PAGE_SIZE, Prot::NONE, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "map")?;
+        kassert_eq!(space.mlock(a, PAGE_SIZE, true, PAGE_SIZE), Err(errno::ENOMEM));
+        kassert_eq!(space.vm_status().locked_bytes, PAGE_SIZE);
+        for locked in [true, false] {
+            kassert_eq!(space.mlock(u64::MAX, 2, locked, u64::MAX), Err(errno::EINVAL));
+        }
+        for advice in [general::MADV_FREE, general::MADV_COLD, general::MADV_PAGEOUT] {
+            kassert_eq!(space.madvise(a, a + PAGE_SIZE, advice as i32), Err(errno::EINVAL));
+        }
+        kassert_eq!(space.madvise(a, a + PAGE_SIZE, general::MADV_DONTNEED_LOCKED as i32), Ok(()));
+        space.mprotect(a, PAGE_SIZE, RW).map_err(|_| "protect")?;
+        kassert_eq!(space.handle_page_fault(a, FAULT_WRITE), FaultResult::Resolved);
+        kassert_eq!(space.madvise(a, a + PAGE_SIZE, general::MADV_DONTNEED_LOCKED as i32), Ok(()));
+        kassert!(file_vm_leaf(&space, a).is_none());
+        kassert_eq!(space.vm_status().locked_bytes, PAGE_SIZE);
+        // Shrink / same-size move ignores a newly lowered limit.
+        kassert_eq!(space.mremap(a, PAGE_SIZE, PAGE_SIZE, 0, 0, 0, lumen_vm::VmLimits::UNLIMITED), Ok(a));
+        kassert_eq!(
+            space.mremap(a, PAGE_SIZE, 2 * PAGE_SIZE, 0, 0, PAGE_SIZE, lumen_vm::VmLimits::UNLIMITED),
+            Err(errno::EAGAIN)
+        );
+        kassert_eq!(
+            space.mremap(a, PAGE_SIZE, 2 * PAGE_SIZE, 0, 0, 2 * PAGE_SIZE, lumen_vm::VmLimits::UNLIMITED),
+            Ok(a)
+        );
+        space.mlockall(false, true, u64::MAX).map_err(|_| "future")?;
+        kassert!(matches!(
+            space.map_anon_at(
+                MapPlace::Fixed(a + 8 * PAGE_SIZE),
+                PAGE_SIZE,
+                RW,
+                Sharing::Private,
+                MapLock::new(0, 2 * PAGE_SIZE)
+            ),
+            Err(UserVmError::LockedLimit)
+        ));
+        kassert!(
+            space
+                .map_anon_at(
+                    MapPlace::Fixed(a + 8 * PAGE_SIZE),
+                    PAGE_SIZE,
+                    RW,
+                    Sharing::Private,
+                    MapLock::new(0, 3 * PAGE_SIZE)
+                )
+                .is_ok()
+        );
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_remap_errors_and_maymove() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x6500_0000;
+        let b = 0x6600_0000;
+        space.map_eager_with_bytes(a, 4 * PAGE_SIZE, RW, b"keep").map_err(|_| "map")?;
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            crate::user::copy_to_user(a + 2 * PAGE_SIZE, b"tail").map_err(|_| "tail")?;
+        }
+        kassert_eq!(
+            space.mremap(a, 4 * PAGE_SIZE, 2 * PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED),
+            Ok(a)
+        );
+        kassert_eq!(
+            space.mremap(a, 2 * PAGE_SIZE, 4 * PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED),
+            Ok(a)
+        );
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            let mut tail = [1; 4];
+            crate::user::copy_from_user(&mut tail, a + 2 * PAGE_SIZE).map_err(|_| "tail refault")?;
+            kassert_eq!(tail, [0; 4]);
+        }
+        space
+            .map_anon_at(
+                MapPlace::Fixed(a + 4 * PAGE_SIZE),
+                PAGE_SIZE,
+                Prot::NONE,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "guard")?;
+        let fixed = u64::from(general::MREMAP_FIXED);
+        let maymove = u64::from(general::MREMAP_MAYMOVE);
+        for (old, old_len, new_len, flags, target, error) in [
+            (a, PAGE_SIZE, PAGE_SIZE, fixed, b, errno::EINVAL),
+            (a, PAGE_SIZE, PAGE_SIZE, fixed | maymove, a, errno::EINVAL),
+            (a + 1, PAGE_SIZE, PAGE_SIZE, 0, 0, errno::EINVAL),
+            (a, PAGE_SIZE, PAGE_SIZE, fixed | maymove, b + 1, errno::EINVAL),
+            (a, PAGE_SIZE, 0, 0, 0, errno::EINVAL),
+            (a, 0, PAGE_SIZE, maymove, 0, errno::EINVAL),
+            (a, 5 * PAGE_SIZE, 6 * PAGE_SIZE, 0, 0, errno::EFAULT),
+            (b, PAGE_SIZE, PAGE_SIZE, 0, 0, errno::EFAULT),
+            (b, PAGE_SIZE, PAGE_SIZE, fixed | maymove, 1, errno::EFAULT),
+            (a, 5 * PAGE_SIZE, 6 * PAGE_SIZE, fixed | maymove, 1, errno::EINVAL),
+        ] {
+            kassert_eq!(
+                space.mremap(old, old_len, new_len, flags, target, u64::MAX, lumen_vm::VmLimits::UNLIMITED),
+                Err(error)
+            );
+        }
+        kassert_eq!(
+            space.mremap(a, 4 * PAGE_SIZE, 8 * PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED),
+            Err(errno::ENOMEM)
+        );
+        let moved = space
+            .mremap(a, 4 * PAGE_SIZE, 8 * PAGE_SIZE, maymove, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED)
+            .map_err(|_| "maymove")?;
+        kassert!(moved != a);
+        let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+        let mut data = [0; 4];
+        crate::user::copy_from_user(&mut data, moved).map_err(|_| "moved read")?;
+        kassert_eq!(&data, b"keep");
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_reserve_failure_preserves_both_ranges() {
+        use crate::kassert_eq;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x6700_0000;
+        let b = 0x6800_0000;
+        space.map_eager_with_bytes(a, PAGE_SIZE, RW, b"source").map_err(|_| "source")?;
+        space.map_eager_with_bytes(b, PAGE_SIZE, RW, b"target").map_err(|_| "target")?;
+        let source = ktest_any_leaf(&space, a)?.phys;
+        let target = ktest_any_leaf(&space, b)?.phys;
+        let before = space.inner.lock().vmas.clone();
+        space.inner.lock().fail_remap_reserve = true;
+        kassert_eq!(
+            space.mremap(
+                a,
+                PAGE_SIZE,
+                PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                b,
+                u64::MAX,
+                lumen_vm::VmLimits::UNLIMITED
+            ),
+            Err(errno::ENOMEM)
+        );
+        kassert_eq!(space.inner.lock().vmas, before);
+        kassert_eq!(ktest_any_leaf(&space, a)?.phys, source);
+        kassert_eq!(ktest_any_leaf(&space, b)?.phys, target);
+        kassert_eq!(frame::user_count(source), 1);
+        kassert_eq!(frame::user_count(target), 1);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_shared_partial_resize_remerges() {
+        use crate::kassert_eq;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x6900_0000;
+        let b = 0x6a00_0000;
+        space
+            .map_anon_at(MapPlace::Fixed(a), 4 * PAGE_SIZE, RW, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "map")?;
+        kassert_eq!(space.mremap(a, 2 * PAGE_SIZE, PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED), Ok(a));
+        kassert_eq!(space.mremap(a, PAGE_SIZE, 2 * PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED), Ok(a));
+        kassert_eq!(space.inner.lock().vmas.find(a).ok_or("merged")?.len(), 4 * PAGE_SIZE);
+        kassert_eq!(
+            space.mremap(a, 4 * PAGE_SIZE, 5 * PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED),
+            Ok(a)
+        );
+        kassert_eq!(space.handle_page_fault(a + 4 * PAGE_SIZE, 0), FaultResult::BusError);
+        kassert_eq!(
+            space.mremap(
+                a,
+                5 * PAGE_SIZE,
+                6 * PAGE_SIZE,
+                u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                b,
+                u64::MAX,
+                lumen_vm::VmLimits::UNLIMITED
+            ),
+            Ok(b)
+        );
+        kassert_eq!(space.handle_page_fault(b + 4 * PAGE_SIZE, 0), FaultResult::BusError);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_current_limit_for_file_and_brk() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x6b00_0000;
+        space.inner.lock().brk = Brk::new(a).map_err(|_| "brk")?;
+        space.mlockall(false, true, u64::MAX).map_err(|_| "future")?;
+        kassert_eq!(space.brk(a + PAGE_SIZE, 0), a);
+        kassert_eq!(space.brk(a + PAGE_SIZE, PAGE_SIZE), a + PAGE_SIZE);
+        kassert_eq!(space.vm_status().locked_bytes, PAGE_SIZE);
+        let vol = ktest_files::TmpfsVolume::new(2596, 8 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "limit", b"data")?;
+        kassert!(matches!(
+            space.mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                RW,
+                file_vm_open(&file)?,
+                0,
+                Sharing::Shared,
+                MapLock::new(0, PAGE_SIZE)
+            ),
+            Err(UserVmError::LockedLimit)
+        ));
+        space
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                RW,
+                file_vm_open(&file)?,
+                0,
+                Sharing::Shared,
+                MapLock::new(0, 2 * PAGE_SIZE),
+            )
+            .map_err(|_| "new limit")?;
+        kassert_eq!(space.vm_status().locked_bytes, 2 * PAGE_SIZE);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_mapping_growth_does_not_clone_vmas() {
+        use crate::mm::heap;
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x7000_0000;
+        {
+            let mut inner = space.inner.lock();
+            for i in 0..16_384 {
+                inner
+                    .vmas
+                    .map_anon(MapPlace::Fixed(a + i * 2 * PAGE_SIZE), PAGE_SIZE, RW)
+                    .map_err(|_| "VMA fixture")?;
+            }
+            inner.brk = Brk::new(0x3000_0000).map_err(|_| "brk")?;
+        }
+        // One insertion needs at most a B-tree path; cloning 16k VMAs needs
+        // over a megabyte. Allow 64 KiB for unrelated kernel activity.
+        let before = heap::stats().used;
+        heap::reset_peak();
+        space
+            .map_anon_at(MapPlace::Fixed(0x3100_0000), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "anon")?;
+        kassert!(heap::peak().saturating_sub(before) < 64 * 1024);
+        let before = heap::stats().used;
+        heap::reset_peak();
+        kassert_eq!(space.brk(0x3000_0000 + PAGE_SIZE, u64::MAX), 0x3000_0000 + PAGE_SIZE);
+        kassert!(heap::peak().saturating_sub(before) < 64 * 1024);
+        let vol = ktest_files::TmpfsVolume::new(3596, 8 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "scale", b"data")?;
+        let open = file_vm_open(&file)?;
+        let before = heap::stats().used;
+        heap::reset_peak();
+        space
+            .mmap_file(MapPlace::Fixed(0x3200_0000), PAGE_SIZE, RW, open, 0, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "file")?;
+        kassert!(heap::peak().saturating_sub(before) < 64 * 1024);
+        for (dest, flags) in [(0, 0), (0x3300_0000, u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED))] {
+            let before = heap::stats().used;
+            heap::reset_peak();
+            kassert_eq!(
+                space.mremap(
+                    0x3100_0000,
+                    PAGE_SIZE,
+                    2 * PAGE_SIZE,
+                    flags,
+                    dest,
+                    u64::MAX,
+                    lumen_vm::VmLimits::UNLIMITED
+                ),
+                Ok(if flags == 0 { 0x3100_0000 } else { dest })
+            );
+            kassert!(heap::peak().saturating_sub(before) < 64 * 1024);
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_zero_size_remap_overlap_refaults() {
+        use crate::sched::UserSpaceGuard;
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        let fixed = u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED);
+        for file_backed in [false, true] {
+            for target_delta in [PAGE_SIZE as i64, 0, -(PAGE_SIZE as i64)] {
+                let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+                let a = 0x7300_0000;
+                let vol = ktest_files::TmpfsVolume::new(4596, 8 * PAGE_SIZE as usize);
+                let file = ktest_files::file(&vol.root, "overlap", &vec![0; 3 * PAGE_SIZE as usize])?;
+                if file_backed {
+                    space
+                        .mmap_file(
+                            MapPlace::Fixed(a),
+                            3 * PAGE_SIZE,
+                            RW,
+                            file_vm_open(&file)?,
+                            0,
+                            Sharing::Shared,
+                            MapLock::UNLIMITED,
+                        )
+                        .map_err(|_| "file")?;
+                } else {
+                    space
+                        .map_anon_at(MapPlace::Fixed(a), 3 * PAGE_SIZE, RW, Sharing::Shared, MapLock::UNLIMITED)
+                        .map_err(|_| "anon")?;
+                }
+                {
+                    let _active = UserSpaceGuard::enter(space.clone());
+                    copy_to_user(a, b"source").map_err(|_| "populate source")?;
+                    copy_to_user(a + PAGE_SIZE, b"target").map_err(|_| "populate destination")?;
+                }
+                space.mprotect(a, 3 * PAGE_SIZE, Prot::READ).map_err(|_| "protect")?;
+                let source_frame = ktest_any_leaf(&space, a)?.phys;
+                let cache_pin = space.inner.lock().pinned_pages.get(&a).map(Arc::downgrade);
+                if target_delta < 0 {
+                    kassert_eq!(
+                        space.mremap(
+                            a,
+                            0,
+                            2 * PAGE_SIZE,
+                            fixed,
+                            a - PAGE_SIZE,
+                            u64::MAX,
+                            lumen_vm::VmLimits::UNLIMITED
+                        ),
+                        Err(errno::EINVAL)
+                    );
+                    kassert!(space.contains_vma(a));
+                    kassert_eq!(ktest_any_leaf(&space, a)?.phys, source_frame);
+                } else if target_delta == 0 {
+                    kassert_eq!(
+                        space.mremap(a, 0, PAGE_SIZE, fixed, a, u64::MAX, lumen_vm::VmLimits::UNLIMITED),
+                        Err(errno::EFAULT)
+                    );
+                    kassert!(!space.contains_vma(a));
+                    kassert!(file_vm_leaf(&space, a).is_none());
+                } else {
+                    kassert_eq!(
+                        space.mremap(
+                            a,
+                            0,
+                            2 * PAGE_SIZE,
+                            fixed,
+                            a + PAGE_SIZE,
+                            u64::MAX,
+                            lumen_vm::VmLimits::UNLIMITED
+                        ),
+                        Ok(a + PAGE_SIZE)
+                    );
+                    kassert!(file_vm_leaf(&space, a + PAGE_SIZE).is_none());
+                    kassert!(file_vm_leaf(&space, a + 2 * PAGE_SIZE).is_none());
+                    let _active = UserSpaceGuard::enter(space.clone());
+                    let mut bytes = [0; 6];
+                    copy_from_user(&mut bytes, a + PAGE_SIZE).map_err(|_| "source refault")?;
+                    kassert_eq!(&bytes, b"source");
+                    copy_from_user(&mut bytes, a + 2 * PAGE_SIZE).map_err(|_| "offset refault")?;
+                    kassert_eq!(&bytes, b"target");
+                }
+                space.teardown();
+                kassert_eq!(space.vm_status().page_table_bytes, 0);
+                let inner = space.inner.lock();
+                kassert!(inner.pinned_pages.is_empty());
+                kassert!(inner.shmem.is_empty());
+                if !file_backed {
+                    kassert_eq!(frame::user_count(source_frame), 0);
+                } else {
+                    file.as_any()
+                        .and_then(|i| i.downcast_ref::<crate::vfs::tmpfs::TmpfsInode>())
+                        .ok_or("tmpfs")?
+                        .punch_pages(0, 3 * PAGE_SIZE);
+                    kassert!(cache_pin.ok_or("cache pin")?.upgrade().is_none());
+                }
+            }
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_remove_requires_current_write_permission() {
+        use crate::kassert_eq;
+        use crate::sched::UserSpaceGuard;
+        use crate::user::{copy_from_user, copy_to_user};
+        let vol = ktest_files::TmpfsVolume::new(5596, 8 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "readonly-remove", b"keep")?;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x7400_0000;
+        space
+            .mmap_file(
+                MapPlace::Fixed(a),
+                PAGE_SIZE,
+                Prot::READ,
+                file_vm_open(&file)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "file")?;
+        space
+            .map_anon_at(MapPlace::Fixed(a + PAGE_SIZE), PAGE_SIZE, RW, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "anon")?;
+        let _active = UserSpaceGuard::enter(space.clone());
+        copy_to_user(a + PAGE_SIZE, b"keep").map_err(|_| "populate")?;
+        space.mprotect(a + PAGE_SIZE, PAGE_SIZE, Prot::READ).map_err(|_| "protect")?;
+        for addr in [a, a + PAGE_SIZE] {
+            kassert_eq!(space.madvise(addr, addr + PAGE_SIZE, general::MADV_REMOVE as i32), Err(errno::EACCES));
+            let mut bytes = [0; 4];
+            copy_from_user(&mut bytes, addr).map_err(|_| "read intact")?;
+            kassert_eq!(&bytes, b"keep");
+        }
+        kassert_eq!(ktest_files::read(&file, 0, 4)?, b"keep");
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_remap_shrinks_across_split_vmas() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x7500_0000;
+        space.map_eager_with_bytes(a, 3 * PAGE_SIZE, RW, b"keep").map_err(|_| "map")?;
+        space.mprotect(a + PAGE_SIZE, PAGE_SIZE, Prot::READ).map_err(|_| "split")?;
+        kassert_eq!(
+            space.mremap(a, 3 * PAGE_SIZE, 3 * PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED),
+            Ok(a)
+        );
+        let tail = ktest_any_leaf(&space, a + 2 * PAGE_SIZE)?.phys;
+        kassert_eq!(space.mremap(a, 3 * PAGE_SIZE, PAGE_SIZE, 0, 0, u64::MAX, lumen_vm::VmLimits::UNLIMITED), Ok(a));
+        kassert!(space.contains_vma(a));
+        kassert!(!space.contains_vma(a + PAGE_SIZE));
+        kassert!(!space.contains_vma(a + 2 * PAGE_SIZE));
+        kassert!(file_vm_leaf(&space, a + 2 * PAGE_SIZE).is_none());
+        kassert_eq!(frame::user_count(tail), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_map_locked_zero_limit_is_eperm() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let lock = MapLock::new(u64::from(general::MAP_LOCKED), 0);
+        let a = 0x7600_0000;
+        let result = space.map_anon_at(MapPlace::Fixed(a), PAGE_SIZE, RW, Sharing::Private, lock);
+        kassert_eq!(result.map_err(UserVmError::to_errno), Err(errno::EPERM));
+        let vol = ktest_files::TmpfsVolume::new(6596, 8 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "locked", b"keep")?;
+        let result = space.mmap_file(MapPlace::Fixed(a), PAGE_SIZE, RW, file_vm_open(&file)?, 0, Sharing::Shared, lock);
+        kassert_eq!(result.map_err(UserVmError::to_errno), Err(errno::EPERM));
+        kassert!(!space.contains_vma(a));
+        kassert_eq!(space.vm_status().locked_bytes, 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn m10_tmpfs_remove_invalidates_before_and_after_punch() {
+        use crate::{kassert, kassert_eq};
+        let vol = ktest_files::TmpfsVolume::new(7596, 8 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "two-invalidations", b"keep")?;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x7700_0000;
+        space
+            .mmap_file(MapPlace::Fixed(a), PAGE_SIZE, RW, file_vm_open(&file)?, 0, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "file")?;
+        kassert_eq!(space.handle_page_fault(a, FAULT_WRITE), FaultResult::Resolved);
+        let mut before_clear = false;
+        let mut refaulted = false;
+        let mut pinned_during_punch = false;
+        space
+            .madvise_remove_inner(
+                a,
+                a + PAGE_SIZE,
+                || {
+                    before_clear = file_vm_leaf(&space, a).is_none();
+                    // Model a concurrent fault between the first invalidation and punch.
+                    refaulted = space.handle_page_fault(a, FAULT_WRITE) == FaultResult::Resolved;
+                },
+                || {
+                    pinned_during_punch = file_vm_leaf(&space, a).is_some();
+                },
+            )
+            .map_err(|_| "remove")?;
+        kassert!(before_clear);
+        kassert!(refaulted);
+        kassert!(pinned_during_punch);
+        kassert!(file_vm_leaf(&space, a).is_none());
+        kassert!(space.inner.lock().pinned_pages.is_empty());
+        kassert_eq!(ktest_files::read(&file, 0, 4)?, &[0; 4]);
+        let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+        crate::user::copy_to_user(a, b"live").map_err(|_| "store new page")?;
+        kassert_eq!(ktest_files::read(&file, 0, 4)?, b"live");
         Ok(())
     }
 );

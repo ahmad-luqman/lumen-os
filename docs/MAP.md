@@ -253,6 +253,43 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `invalidate_file_from`, `Mappers` and `invalidate_file_mappings`
   (cross-space truncation invalidation + shootdown, #378), `futex_key`
   (`linux::futex::KeyResolution`, #383), teardown (every counted frame released);
+  also `mremap`, VMA inheritance/lock flags,
+  lock accounting, advice handling, `vm_status` for procfs's VmLck/VmPTE
+  (`paging::map_user_page_counted` charges table allocations), sized shared
+  anonymous objects with VMA-owned identity and offsets for fork/remap aliases and hole
+  invalidation; `tmpfs::TmpfsInode::punch_pages` and `PageCache::punch_pages`
+  invalidate mapper leaves before and after removing file storage (#596),
+  and `Mappers::writable_vmas` for shared may-write VMA accounting;
+  `m10_remap_moves_frames_and_fork_omits_flagged_pages` and
+  `m10_remap_rekeys_cache_pins_and_writable_guards` exercise remapping;
+  `m10_future_lock_growth_and_populate_permissions` checks lock limits and
+  explicit population permissions. `m10_shared_anon_dontneed_remove_and_unpopulated_alias`,
+  `m10_tmpfs_remove_punches_all_sharers_and_preserves_neighbors`,
+  `m10_vmpte_counts_allocated_tables_and_teardown`, and
+  `m10_writable_vmas_balance_and_retire_before_decrement` cover backing
+  lifetime, hole punching, table accounting and VMA-count retirement.
+  Additional #596 regression ktests (also listed in `tests/features/mm.toml`):
+  `m10_shared_identity_size_and_offset`,
+  `m10_limits_protnone_and_locked_advice`,
+  `m10_remap_errors_and_maymove`,
+  `m10_reserve_failure_preserves_both_ranges`,
+  `m10_shared_partial_resize_remerges`,
+  `m10_current_limit_for_file_and_brk`,
+  `m10_mapping_growth_does_not_clone_vmas`,
+  `m10_zero_size_remap_overlap_refaults`,
+  `m10_remove_requires_current_write_permission`,
+  `m10_remap_shrinks_across_split_vmas`,
+  `m10_map_locked_zero_limit_is_eperm`,
+  `m10_tmpfs_remove_invalidates_before_and_after_punch`,
+  and `linux::syscall::mem::tests::mem_locked_syscalls_and_invalidate`.
+  Remap validates without cloning the VMA tree, reserves leaf/image buffers
+  before mutation, and duplicates zero-size shared mappings through refaults.
+  Not tested: allocator failure in the remaining infallible BTreeMap node
+  inserts under Lock 1 (`SharedAnon::page`, `pinned_pages`, `writable_maps`,
+  VMA splits/insertion). Stable BTreeMap has no fallible allocation/reserve
+  API; `try_insert` is not an allocation-failure API. Lock-future mmap/brk
+  still clone for transactional limit checks. Physical page allocation and
+  remap buffer reservation have failure coverage; heap node OOM does not.
   #375's `fork_copy` (private leaves read-only in both spaces with their
   counts raised, shared anonymous pages populated and shared, page-cache
   leaves refaulted), the copy-on-write split (`split_private_leaf`: reuse at
@@ -271,7 +308,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   charged by its `stack_committed` low-water mark with 128 KiB initial expansion
   and `rlimit_as`-checked demand stack growth), `set_rlimit_as`,
   `mmap_anon_with_limits`/`map_anon_at_with_limits`/`mmap_file_with_limits`/
-  `mprotect_with_limits`/`brk_with_limits`/`check_mremap_limits` (#598);
+  `mprotect_with_limits`/`brk_with_limits`, and `mremap` growth checks (#598);
   `release_order`, the ktests' unmap-order recorder).
   `trace.rs`: trace rings (one per CPU), event kinds, `ktrace!`, the boot timeline
   (`Timeline`), and X-ray's rings (#198: one per CPU; typed recorders for run-queue
@@ -500,7 +537,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `noop_llseek` and `/proc/<pid>/fd/N` reopen `-ENXIO` unless `O_PATH` live in
   `linux/syscall/fd.rs`, `pread64`/`pwrite64` `-ESPIPE` in `linux/syscall/io.rs`,
   and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`)
-  and `vfs/procfs.rs` (writable `sys/net/ipv4/ip_local_port_range`, `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,statm,uid_map}`, `cpuinfo`,
+  and `vfs/procfs.rs` (writable `sys/net/ipv4/ip_local_port_range`, `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,statm,status,uid_map}`, `cpuinfo`,
   `meminfo`, `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
   opens, `truncate`/`ftruncate`, `chown`, and `utimensat` succeed (`chmod`
   `-EPERM`), and every write returns `-EPERM` regardless of offset, size, or
@@ -655,8 +692,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   B6's (#477) `eventfd`/`eventfd2`/`timerfd_*` handlers, `epoll.rs` holds
   B5's (#476) `epoll_create`/`epoll_create1`/`epoll_ctl`/`epoll_wait`/
   `epoll_pwait`/`epoll_pwait2`, and C7 (#484) implements `sendfile` and
-  `copy_file_range` in `io.rs`, `madvise(MADV_FREE)` in `mem.rs` (using
-  `AddressSpace::check_madvise_free` in `mm/user_vm.rs`), `getresuid`/
+  `copy_file_range` in `io.rs`, `madvise`, `mremap`, `mlock`/`mlock2`/`munlock`, and `mlockall`/`munlockall` in `mem.rs` (VMA operations and VmLck/VmPTE in `mm/user_vm.rs`), `getresuid`/
   `getresgid`, `capget`/`capset` (#537: `cap_validate_magic`, fixed root `CAP_FULL_SET` until M11, NULL-data version probe, `-EPERM` on drops/other pids) and CPU-time `clock_getres` in `sys.rs`, and CPU-time
   `clock_gettime` helpers (`CLOCK_PROCESS_CPUTIME_ID`/`CLOCK_THREAD_CPUTIME_ID`)
   in `time.rs` called from `proc.rs`; `membarrier`, `clone3`, `execveat`,
@@ -1083,11 +1119,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   racing last decrements).
 - `crates/lumen-heap`: heap allocator logic (address-ordered free list,
   coalescing; host-tested, incl. a randomized stress test against a shadow map).
-- `crates/lumen-vm`: a process's user address space as logic: the user
+- `crates/lumen-vm`: the `flags` module owns `VmaFlags`, flag-range
+  splitting, fork filtering, locked-byte totals and remap metadata changes.
+  A process's user address space as logic: the user
   layout (`USER_MIN`/`USER_MAX`, `PIE_BASE`, `MMAP_TOP`, the initial stack's
   `USER_STACK_TOP`/`USER_STACK_SIZE`/`USER_STACK_BOTTOM`, `StackLimit` and
   `StackSize::from_rlimit`/`arg_limit`, #381, #391), `Prot`, `Vma`s
-  anonymous (private or shared, `Backing::Anonymous { shared }`, #375) or
+  anonymous (`Backing::Anonymous` private, `Backing::SharedAnon` with object identity and offset) or
   file-backed (`Backing`, `Backing::is_shared`, `FileMapping`), the `VmaMap` (sorted
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
   `map_stack` (`Vma::is_stack`), `unmap`, `protect`/`protect_with_limits`, coalescing,

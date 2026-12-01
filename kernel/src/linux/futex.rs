@@ -514,7 +514,15 @@ crate::ktest!(
             let space = sched::current_address_space().ok_or("space")?;
             let map = |file, offset, prot, sharing| {
                 space
-                    .mmap_file(MapPlace::Hint(None), PAGE_SIZE, prot, file_vm_open(file)?, offset, sharing)
+                    .mmap_file(
+                        MapPlace::Hint(None),
+                        PAGE_SIZE,
+                        prot,
+                        file_vm_open(file)?,
+                        offset,
+                        sharing,
+                        crate::mm::user_vm::MapLock::UNLIMITED,
+                    )
                     .map_err(|_| "file mmap")
             };
             let rw = Prot::READ | Prot::WRITE;

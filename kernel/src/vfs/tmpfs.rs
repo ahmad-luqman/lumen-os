@@ -584,6 +584,16 @@ pub struct TmpfsInode {
 }
 
 impl TmpfsInode {
+    /// Remove page-aligned storage without changing file size. The caller
+    /// invalidates all mappings after this returns, without holding Lock 1.
+    pub(crate) fn punch_pages(&self, start: u64, end: u64) {
+        let mut meta = self.meta.lock();
+        self.pages.lock().punch_pages(start / PAGE_SIZE as u64, end / PAGE_SIZE as u64);
+        let now = time::realtime_timespec();
+        meta.mtime = now;
+        meta.ctime = now;
+    }
+
     /// Borrow the FIFO attachment slot when this inode is a named pipe.
     pub(crate) fn fifo_slot(&self) -> Option<&crate::linux::pipe::FifoSlot> {
         self.fifo.as_deref()

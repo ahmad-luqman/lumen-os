@@ -690,7 +690,7 @@ crate::ktest!(
         let (space, prog) = crate::mm::user_vm::AddressSpace::from_elf(&elf_img, &[b"/t"], &[], b"/t", [0; 16])
             .map_err(|_| "from_elf")?;
         kassert_eq!(prog.initial_brk, 0x40_4000);
-        kassert_eq!(space.brk(0x40_5000), 0x40_5000);
+        kassert_eq!(space.brk(0x40_5000, u64::MAX), 0x40_5000);
         let maps = space.format_maps_text();
         kassert!(maps.contains("00402000-00404000 rw-p 00000000 00:00 0\n"));
         // `[heap]` after 73 characters, where Linux pads a name to.

@@ -2260,7 +2260,7 @@ crate::ktest!(
         let space = Arc::new(AddressSpace::new().map_err(|_| "out of frames for AddressSpace")?);
         let lazy_flags = u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS | general::MAP_FIXED_NOREPLACE);
         let mapped = space
-            .mmap_anon(LAZY, P, RW, lazy_flags)
+            .mmap_anon(LAZY, P, RW, lazy_flags, crate::mm::user_vm::MapLock::UNLIMITED)
             .map(|_| ())
             .and_then(|()| space.map_eager_with_bytes(RO, P, Prot::READ, &9u32.to_le_bytes()))
             .and_then(|()| space.map_eager_with_bytes(COW, P, RW, &5u32.to_le_bytes()));

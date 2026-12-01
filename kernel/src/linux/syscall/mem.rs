@@ -1,5 +1,5 @@
 //! Memory: `mmap` (anonymous, M6; of a file descriptor, #255), `mprotect`,
-//! `munmap`, `brk` (M6), and `msync` (#255).
+//! `munmap`, `brk` (M6), `msync` (#255), and M10 remapping, advice and locks.
 //!
 //! **`mmap` of a descriptor** checks what Linux's `ksys_mmap_pgoff` and
 //! `do_mmap` check, mostly in their order (placement apart, below): the
@@ -30,22 +30,33 @@
 //! shared or private as asked. Directories, the console, `/dev/null` and
 //! the rest are `ENODEV`. The advisory flags (`MAP_DENYWRITE`,
 //! `MAP_EXECUTABLE`, `MAP_NORESERVE`, `MAP_POPULATE`, `MAP_NONBLOCK`,
-//! `MAP_STACK`, `MAP_LOCKED`, `MAP_UNINITIALIZED`) are taken and ignored.
+//! `MAP_STACK`, `MAP_UNINITIALIZED`) are taken and ignored.
 //! Placement (`MAP_FIXED`, `MAP_FIXED_NOREPLACE`, a hint) is the anonymous
 //! path's (`user_vm::map_place`). The mapping holds its own open reference
 //! on the file, so it outlives the descriptor's `close` and the name's
 //! `unlink`.
 //!
+//! `MAP_LOCKED` and MCL_FUTURE mark new VMAs LOCKED and charge the current
+//! memlock limit. MS_INVALIDATE returns EBUSY for a LOCKED VMA.
+//! MADV_DONTNEED_LOCKED (24) is accepted; advice 18/19 is rejected below.
+//!
 //! **Not as Linux:**
+//! - MREMAP_DONTUNMAP and MADV_WIPEONFORK/KEEPONFORK return EINVAL;
+//!   WIPEONFORK needs a distinct inherited zero-page policy, deferred here.
+//! - MLOCK_ONFAULT skips population checks; MCL_ONFAULT is accepted. Locks are VMA
+//!   accounting only: mlock does not populate; PROT_NONE remains locked
+//!   but returns ENOMEM unless MLOCK_ONFAULT was requested. There is no swap/reclaim policy yet.
+//! - MADV_REMOVE on ext4 returns EOPNOTSUPP; tmpfs/shmem hole punching works.
+//! - RLIMIT_MEMLOCK is stored, but all current callers are root with
+//!   CAP_IPC_LOCK and bypass its enforcement for current and future locks.
 //! - Placement's errors (`MAP_FIXED_NOREPLACE`'s `EEXIST`, no room's
 //!   `ENOMEM`) come after every check above; Linux finds the address (in
 //!   `get_unmapped_area`) before `EOVERFLOW`, the map type and every check
 //!   after it.
 //! - `MAP_32BIT` and `MAP_ABOVE4G` are taken and ignored: the mapping is
 //!   placed as without them.
-//! - A shared `/dev/zero` mapping is plain anonymous memory: its maps line
-//!   is an unnamed `s` one (Linux names it `/dev/zero (deleted)`; M10's
-//!   shmem backing will supply that name),
+//! - A shared `/dev/zero` mapping uses an unnamed shared-anonymous object:
+//!   its maps line is an unnamed `s` one (Linux names it `/dev/zero (deleted)`),
 //!   and one made through a read-only descriptor can later be made
 //!   writable with `mprotect` (Linux refuses, `EACCES`): anonymous VMAs
 //!   carry no `may_write`. This is no longer harmless: `fork_copy` shares
@@ -59,8 +70,6 @@
 //!   symlink in it unresolved; never ` (deleted)`; the inode number from
 //!   load time).
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
-
 use lumen_vfs::{AccessMode, DevId, InodeType};
 use lumen_vm::PAGE_SIZE;
 
@@ -69,7 +78,7 @@ use super::neg_errno;
 use super::not_implemented;
 use crate::linux::process::current_process;
 use crate::linux::{errno, general};
-use crate::mm::user_vm::{MappedFile, Sharing, map_place, prot_from_linux};
+use crate::mm::user_vm::{MapLock, MappedFile, Sharing, map_place, prot_from_linux};
 use crate::sched;
 use crate::vfs::page_cache;
 
@@ -116,7 +125,7 @@ pub(super) fn sys_mmap(addr: u64, len: u64, prot_raw: u64, flags: u64, fd: u64, 
         return neg_errno(errno::ENOMEM);
     };
     let limits = current_process().vm_limits();
-    match space.mmap_anon_with_limits(addr, len, prot, flags, limits) {
+    match space.mmap_anon_with_limits(addr, len, prot, flags, limits, MapLock::new(flags, effective_memlock_limit())) {
         Ok(va) => va,
         Err(e) => neg_errno(e.to_errno()),
     }
@@ -178,10 +187,21 @@ fn mmap_fd(addr: u64, len: u64, prot: lumen_vm::Prot, flags: u64, fd: Fd, off: u
     let limits = current_process().vm_limits();
     if dev_zero {
         // Anonymous memory, with the requested placement and sharing.
-        return space.map_anon_at_with_limits(place, len, prot, sharing, limits).map_err(|e| e.to_errno());
+        return space
+            .map_anon_at_with_limits(place, len, prot, sharing, limits, MapLock::new(flags, effective_memlock_limit()))
+            .map_err(|e| e.to_errno());
     }
     space
-        .mmap_file_with_limits(place, len, prot, MappedFile::of(&file, mount_writable), off, sharing, limits)
+        .mmap_file_with_limits(
+            place,
+            len,
+            prot,
+            MappedFile::of(&file, mount_writable),
+            off,
+            sharing,
+            limits,
+            MapLock::new(flags, effective_memlock_limit()),
+        )
         .map_err(|e| e.to_errno())
 }
 
@@ -214,7 +234,7 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
         return 0;
     };
     let limits = current_process().vm_limits();
-    space.brk_with_limits(addr, limits)
+    space.brk_with_limits(addr, limits, effective_memlock_limit())
 }
 
 /// `msync(addr, length, flags)` (26), as Linux's:
@@ -235,8 +255,8 @@ pub(super) fn sys_brk(addr: u64) -> u64 {
 ///   I/O since 2.5.67)
 ///   either; the pages are already dirty in the page cache, which a
 ///   writeback (`fsync`, `sync`, reclaim) writes. `MS_INVALIDATE` is
-///   accepted and does nothing: a `MAP_SHARED` mapping is the page cache's
-///   own pages, so nothing is stale.
+///   rejected with EBUSY when any overlapping VMA is LOCKED. Otherwise it
+///   does nothing: a `MAP_SHARED` mapping is the page cache's own pages.
 /// - Private and anonymous ranges have nothing to write, nor a shared one
 ///   made through a read-only descriptor (Linux's `do_mmap` clears its
 ///   `VM_SHARED`): another writer's dirty pages in that file are left to
@@ -263,6 +283,9 @@ fn msync(addr: u64, length: u64, flags: i32) -> Result<(), u32> {
         return Ok(());
     }
     let space = sched::current_address_space().ok_or(errno::ENOMEM)?;
+    if flags & general::MS_INVALIDATE as i32 != 0 && space.has_locked_vma(addr, end) {
+        return Err(errno::EBUSY);
+    }
     let found = space.msync_files(addr, end);
     if flags & general::MS_SYNC as i32 != 0 {
         for file in &found.shared {
@@ -272,58 +295,7 @@ fn msync(addr: u64, length: u64, flags: i32) -> Result<(), u32> {
     if found.hole { Err(errno::ENOMEM) } else { Ok(()) }
 }
 
-/// Advice values in `0..64` already warned about by [`log_unsupported_madvise`].
-static LOGGED_MADVISE_LOW: AtomicU64 = AtomicU64::new(0);
-/// Overflow slots for unsupported advice values outside `0..64`
-/// (`MADV_FREE` is the empty-slot sentinel because it is supported).
-static LOGGED_MADVISE_OTHER: [AtomicI32; 8] = [const { AtomicI32::new(general::MADV_FREE as i32) }; 8];
-/// Set once [`LOGGED_MADVISE_OTHER`] fills so one overflow notice is logged.
-static LOGGED_MADVISE_OVERFLOW: AtomicBool = AtomicBool::new(false);
-
-/// Log an unsupported `madvise` advice once per boot per advice value so
-/// callers relying on e.g. `MADV_DONTNEED` leave a trace without log spam.
-fn log_unsupported_madvise(advice: i32) {
-    let first = if (0..64).contains(&advice) {
-        let bit = 1u64 << (advice as u32);
-        LOGGED_MADVISE_LOW.fetch_or(bit, Ordering::Relaxed) & bit == 0
-    } else {
-        let sentinel = general::MADV_FREE as i32;
-        let mut inserted = false;
-        for slot in &LOGGED_MADVISE_OTHER {
-            let cur = slot.load(Ordering::Relaxed);
-            if cur == advice {
-                return;
-            }
-            if cur == sentinel {
-                match slot.compare_exchange(sentinel, advice, Ordering::Relaxed, Ordering::Relaxed) {
-                    Ok(_) => {
-                        inserted = true;
-                        break;
-                    }
-                    Err(actual) if actual == advice => return,
-                    Err(_) => {}
-                }
-            }
-        }
-        if !inserted {
-            if !LOGGED_MADVISE_OVERFLOW.swap(true, Ordering::Relaxed) {
-                log::warn!(target: "linux", "madvise: more unsupported advice values not shown");
-            }
-            return;
-        }
-        true
-    };
-    if first {
-        log::warn!(target: "linux", "madvise: unsupported advice {advice} (returning -EINVAL until M10)");
-    }
-}
-
-/// `madvise(addr, len, advice)` (28): `MADV_FREE` (8) validates alignment,
-/// length rounding/overflow, mapped coverage (`-ENOMEM`), and private anonymous
-/// backing (`-EINVAL` for file-backed or shared mappings, matching Linux v6.12
-/// `mm/madvise.c` `do_madvise` / `madvise_walk_vmas` / `madvise_free_single_vma`)
-/// and keeps the pages intact. Every other advice logs a warning once per boot
-/// per advice value and returns `-EINVAL` until M10.
+/// `madvise(addr, len, advice)` (28): apply advice to the caller's VMAs.
 pub(super) fn sys_madvise(addr: u64, len: u64, advice: i32) -> u64 {
     match madvise(addr, len, advice) {
         Ok(()) => 0,
@@ -332,53 +304,90 @@ pub(super) fn sys_madvise(addr: u64, len: u64, advice: i32) -> u64 {
 }
 
 fn madvise(addr: u64, len_in: u64, advice: i32) -> Result<(), u32> {
-    if advice != general::MADV_FREE as i32 {
-        log_unsupported_madvise(advice);
-        return Err(errno::EINVAL);
-    }
     if !addr.is_multiple_of(PAGE_SIZE) {
         return Err(errno::EINVAL);
     }
     let len = lumen_vm::align_up_page(len_in).ok_or(errno::EINVAL)?;
     let end = addr.checked_add(len).ok_or(errno::EINVAL)?;
-    if end == addr {
-        return Ok(());
-    }
     let space = sched::current_address_space().ok_or(errno::ENOMEM)?;
-    space.check_madvise_free(addr, end)
+    space.madvise(addr, end, advice)
 }
 
 #[cfg(feature = "ktest")]
 mod tests;
 
-/// `mremap(old_address, old_size, new_size, flags, new_address)` (25): M10 stub, replaced by B1 (#596).
-pub(super) fn sys_mremap(_old_address: u64, _old_size: u64, _new_size: u64, _flags: u64, _new_address: u64) -> u64 {
-    not_implemented(general::__NR_mremap)
+/// `mremap(old, old_len, new_len, flags, target)` (25): resize or move one VMA.
+pub(super) fn sys_mremap(old: u64, old_len: u64, new_len: u64, flags: u64, target: u64) -> u64 {
+    with_space(|s| {
+        s.mremap(old, old_len, new_len, flags, target, effective_memlock_limit(), current_process().vm_limits())
+    })
 }
 
-/// `mlock(start, len)` (149): M10 stub, replaced by B1 (#596).
-pub(super) fn sys_mlock(_start: u64, _len: u64) -> u64 {
-    not_implemented(general::__NR_mlock)
+/// The caller's stored soft limit, independently of capabilities.
+fn memlock_limit() -> u64 {
+    current_process().memlock_soft()
 }
 
-/// `munlock(start, len)` (150): M10 stub, replaced by B1 (#596).
-pub(super) fn sys_munlock(_start: u64, _len: u64) -> u64 {
-    not_implemented(general::__NR_munlock)
+/// All Lumen callers are root with CAP_IPC_LOCK. Like Linux can_do_mlock
+/// and mlock_future_ok, capability bypasses both zero-limit EPERM and the
+/// byte limit for current/future locks. Keep the stored limit separate so
+/// introducing credentials only requires replacing this capability decision.
+fn effective_memlock_limit() -> u64 {
+    let soft = memlock_limit();
+    let capable_ipc_lock = true;
+    if capable_ipc_lock { u64::MAX } else { soft }
 }
 
-/// `mlockall(flags)` (151): M10 stub, replaced by B1 (#596).
-pub(super) fn sys_mlockall(_flags: u32) -> u64 {
-    not_implemented(general::__NR_mlockall)
+/// `mlock(start, len)` (149): mark the rounded range locked.
+pub(super) fn sys_mlock(start: u64, len: u64) -> u64 {
+    sys_mlock2(start, len, 0)
 }
 
-/// `munlockall()` (152): M10 stub, replaced by B1 (#596).
+/// `mlock2(start, len, flags)` (325): accept MLOCK_ONFAULT, skipping population checks.
+pub(super) fn sys_mlock2(start: u64, len: u64, flags: u32) -> u64 {
+    if flags & !general::MLOCK_ONFAULT != 0 {
+        return neg_errno(errno::EINVAL);
+    }
+    with_space(|s| {
+        s.mlock_onfault(start, len, true, flags & general::MLOCK_ONFAULT != 0, effective_memlock_limit()).map(|()| 0)
+    })
+}
+
+/// `munlock(start, len)` (150): clear the rounded range lock.
+pub(super) fn sys_munlock(start: u64, len: u64) -> u64 {
+    lock_range(start, len, false)
+}
+
+fn lock_range(start: u64, len: u64, locked: bool) -> u64 {
+    with_space(|s| s.mlock(start, len, locked, effective_memlock_limit()).map(|()| 0))
+}
+
+/// `mlockall(flags)` (151): lock current and/or future mappings.
+pub(super) fn sys_mlockall(flags: u32) -> u64 {
+    if flags & !(general::MCL_CURRENT | general::MCL_FUTURE | general::MCL_ONFAULT) != 0
+        || flags & (general::MCL_CURRENT | general::MCL_FUTURE) == 0
+    {
+        return neg_errno(errno::EINVAL);
+    }
+    with_space(|s| {
+        s.mlockall(flags & general::MCL_CURRENT != 0, flags & general::MCL_FUTURE != 0, effective_memlock_limit())
+            .map(|()| 0)
+    })
+}
+
+/// `munlockall()` (152): clear all locks and MCL_FUTURE.
 pub(super) fn sys_munlockall() -> u64 {
-    not_implemented(general::__NR_munlockall)
+    with_space(|s| {
+        s.munlockall();
+        Ok(0)
+    })
 }
 
-/// `mlock2(start, len, flags)` (325): M10 stub, replaced by B1 (#596).
-pub(super) fn sys_mlock2(_start: u64, _len: u64, _flags: u32) -> u64 {
-    not_implemented(general::__NR_mlock2)
+fn with_space(f: impl FnOnce(&alloc::sync::Arc<crate::mm::user_vm::AddressSpace>) -> Result<u64, u32>) -> u64 {
+    match sched::current_address_space().ok_or(errno::ENOMEM).and_then(|s| f(&s)) {
+        Ok(value) => value,
+        Err(e) => neg_errno(e),
+    }
 }
 
 /// `memfd_create(name, flags)` (319): M10 stub, replaced by B2 (#597).
