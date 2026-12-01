@@ -453,28 +453,47 @@ def _undecoded_ignored_struct(call: Call, pos: int, value: str) -> bool:
     )
 
 
-def key_values(call: Call) -> dict[str, str]:
-    """The recorded arguments of one call (`KEY_ARGS`). An argument strace
-    didn't print is skipped only in a call that never returned (printed in
-    part), and a field only in a `NULL` argument or one the kernel ignores;
-    anything else missing is a `CensusError`. For `setsockopt` and
-    `getsockopt`, `level` and `optname` are combined into `option` as
-    `"<level>:<optname>"`."""
+def _key_value(call: Call, label: str, pos: int, fld: str | None) -> str | None:
+    """Extract one key strictly; None means an intentionally omitted key."""
+    if pos >= len(call.args):
+        if call.ret == "?":
+            return None
+        raise CensusError(f"{call.name}: no argument {pos} for its {label}")
+    value = call.args[pos]
+    if fld is not None:
+        m = re.search(rf"(?:^|[{{,\s]){fld}=([^,}}\s]+)", value)
+        if not m:
+            if value == "NULL" or _undecoded_ignored_struct(call, pos, value):
+                return None
+            raise CensusError(f"{call.name}: no {fld}= in argument {pos}: {value!r}")
+        value = m.group(1)
+    return render_value(label, value)
+
+
+def key_values(call: Call, milestone: Milestone = "M8") -> dict[str, str]:
+    """The recorded arguments of one call (`KEY_ARGS`). M8/M9 reject missing
+    or non-numeric keys, except unprinted arguments of never-returned calls
+    and fields in NULL or ignored structures. M10 retains undecodable keys
+    as `unknown` (empty/missing) or `raw: <argument>` so partial or structured
+    evidence cannot abort the census. Decoded NULL structures still omit
+    their fields (there is no new action/stack).
+
+    Socket option level and optname are combined as `<level>:<optname>`.
+    """
     out: dict[str, str] = {}
     for label, pos, fld in KEY_ARGS.get(call.name, ()):
-        if pos >= len(call.args):
-            if call.ret == "?":
-                continue
-            raise CensusError(f"{call.name}: no argument {pos} for its {label}")
-        value = call.args[pos]
-        if fld is not None:
-            m = re.search(rf"(?:^|[{{,\s]){fld}=([^,}}\s]+)", value)
-            if not m:
-                if value == "NULL" or _undecoded_ignored_struct(call, pos, value):
-                    continue
-                raise CensusError(f"{call.name}: no {fld}= in argument {pos}: {value!r}")
-            value = m.group(1)
-        out[label] = render_value(label, value)
+        raw = call.args[pos] if pos < len(call.args) else ""
+        if milestone == "M10" and not raw.strip():
+            out[label] = "unknown"
+            continue
+        try:
+            value = _key_value(call, label, pos, fld)
+        except CensusError:
+            if milestone != "M10":
+                raise
+            value = f"raw: {raw}"
+        if value is not None:
+            out[label] = value
     if call.name in ("setsockopt", "getsockopt"):
         level = out.pop("level", None)
         optname = out.pop("optname", None)
@@ -485,7 +504,7 @@ def key_values(call: Call) -> dict[str, str]:
     return out
 
 
-def census(traces: dict[str, list[Call]]) -> dict[str, Seen]:
+def census(traces: dict[str, list[Call]], milestone: Milestone = "M8") -> dict[str, Seen]:
     """Every syscall the traces made, by name, with its workloads, recorded
     arguments and errors. Raises `CensusError` on a name x86-64 doesn't have."""
     seen: dict[str, Seen] = {}
@@ -500,7 +519,7 @@ def census(traces: dict[str, list[Call]]) -> dict[str, Seen]:
             s.calls += 1
             s.workloads.add(workload)
             try:
-                values = key_values(call)
+                values = key_values(call, milestone=milestone)
             except CensusError as e:
                 raise CensusError(f"{workload}: {e}") from None
             for label, value in values.items():
@@ -602,7 +621,7 @@ def build(traces_dir: Path, meta_dir: Path, milestone: Milestone = "M8") -> str:
             traces[f.stem] = parse_trace(lines)
     meta = read_meta(meta_dir)
     meta["workloads"] = sorted(traces)
-    return render_toml(meta, census(traces), milestone=milestone)
+    return render_toml(meta, census(traces, milestone=milestone), milestone=milestone)
 
 
 # --- the report ---

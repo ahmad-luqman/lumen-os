@@ -1306,10 +1306,13 @@ M10_TRACE = """\
 
 
 def test_m10_census_parses(tmp_path):
-    trace = M10_TRACE + """\
+    trace = (
+        M10_TRACE
+        + """\
 240 rt_sigreturn({mask=[]})       = -1 (errno 638)
 240 read(3, 0x700000, 1) = -1 (errno 638)
 """
+    )
     (tmp_path / "node-npm.strace").write_text(trace)
     (tmp_path / "go.strace").write_text(M10_TRACE.splitlines()[0] + "\n")
     _write_meta(tmp_path)
@@ -1463,3 +1466,88 @@ def test_m10_report_lists_runtime_arguments_and_gaps(tmp_path, capsys):
         )
         == out.rstrip()
     )
+
+
+# Exercise every extracted key, including baseline calls made by M10 workloads.
+# Each fixture is also split into unfinished/resumed halves at the target argument.
+M10_KEY_CASES = [
+    (name, label, pos, fld) for name, spec in syscalls.KEY_ARGS.items() for label, pos, fld in spec
+]
+
+
+@pytest.mark.parametrize(("name", "label", "pos", "fld"), M10_KEY_CASES)
+@pytest.mark.parametrize("raw", ["", "NULL", "SYMBOLIC", "{value=0, other=[1, 2]}"])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_m10_undecodable_keys_preserve_evidence(name, label, pos, fld, raw, resumed):
+    spec = syscalls.KEY_ARGS[name]
+    args = ["0"] * (max(p for _, p, _ in spec) + 1)
+    for _, p, field in spec:
+        if field:
+            fields = [f"{f}=0" for _, i, f in spec if i == p and f]
+            args[p] = "{" + ", ".join(fields) + "}"
+    args[pos] = raw
+    prefix = ", ".join(args[:pos]) + (", " if pos else "")
+    tail = ", ".join(args[pos:])
+    lines = (
+        [f"42 {name}({prefix} <unfinished ...>", f"42 <... {name} resumed>{tail}) = 0"]
+        if resumed
+        else [f"42 {name}({prefix}{tail}) = 0"]
+    )
+    calls = parse_trace(lines)
+    assert len(calls) == 1
+    seen = census({"node-npm": calls}, milestone="M10")
+    data = tomllib.loads(render_toml({}, seen, "M10"))
+    values = data["syscalls"][name].get("args", {})
+    if fld and raw == "NULL":
+        assert label not in values  # No new action/stack, not unknown flags.
+        return
+    expected = "unknown" if not raw else f"raw: {raw}"
+    if label in syscalls.PRESENCE_LABELS and raw:
+        expected = "NULL" if raw == "NULL" else "set"
+    if name in ("setsockopt", "getsockopt"):
+        expected = f"{expected}:0" if label == "level" else f"0:{expected}"
+        label = "option"
+    assert values[label] == [expected]
+    if label not in syscalls.PRESENCE_LABELS:
+        # Explicitly check M9 as well as the legacy default: neither may
+        # silently accept the undecodable numeric/field argument.
+        for milestone in ("M8", "M9"):
+            with pytest.raises(CensusError):
+                census({"node-npm": calls}, milestone=milestone)
+
+
+@pytest.mark.parametrize(("name", "label", "pos", "fld"), M10_KEY_CASES)
+def test_m10_cut_off_resumptions_record_missing_keys(name, label, pos, fld):
+    calls = parse_trace(
+        [f"42 {name}( <unfinished ...>", f"42 <... {name} resumed> <unfinished ...>) = ?"]
+    )
+    values = key_values(calls[0], milestone="M10")
+    if name in ("setsockopt", "getsockopt"):
+        assert values == {"option": "unknown:unknown"}
+    else:
+        assert values[label] == "unknown"
+    assert key_values(calls[0], milestone="M9") == {}
+
+
+def test_m10_build_retains_empty_flags_and_partial_struct_fields(tmp_path):
+    (tmp_path / "node-npm.strace").write_text("""\
+42 mremap(0x1000, 4096, 8192,  <unfinished ...>
+42 <... mremap resumed>) = 0x2000
+42 clone3({flags=, exit_signal=0}, 88) = -1 ENOSYS (Function not implemented)
+42 rt_sigaction(11, {sa_flags=}, NULL, 8) = 0
+42 sigaltstack({ss_flags=, ss_size=}, NULL) = 0
+""")
+    _write_meta(tmp_path)
+    data = tomllib.loads(syscalls.build(tmp_path, tmp_path, "M10"))
+    calls = data["syscalls"]
+    assert calls["mremap"]["args"] == {"flags": ["unknown"]}
+    assert calls["clone3"]["args"] == {"flags": ["raw: {flags=, exit_signal=0}"]}
+    assert calls["clone3"]["errors"] == {"ENOSYS": 1}
+    assert calls["rt_sigaction"]["args"] == {"signal": ["11"], "sa_flags": ["raw: {sa_flags=}"]}
+    assert calls["sigaltstack"]["args"] == {
+        "ss_flags": ["raw: {ss_flags=, ss_size=}"],
+        "ss_size": ["raw: {ss_flags=, ss_size=}"],
+    }
+    assert "raw: {flags=, exit_signal=0}" in syscalls.report_m10(data, {})
+    with pytest.raises(CensusError, match="flags='': not a number"):
+        syscalls.build(tmp_path, tmp_path, "M9")
