@@ -7458,10 +7458,13 @@ user access":
   write (`FOLL_WRITE`) before keying it, so a `WAIT` before the first
   store and a `WAKE` after it meet; `File { file_id, offset }` only for a
   `MAP_SHARED` page or a read-only private mapping's page-cache page
-  (section 5's `file_id`), as Linux keys one by its inode and offset; `SharedFrame {
-  frame, offset }` for a `MAP_SHARED | MAP_ANONYMOUS` frame shared across
-  `fork` (section 5; the key holds no reference, so a frame freed and
-  reused can at worst cause a spurious wake, which futex users tolerate).
+  (section 5's `file_id`), as Linux keys one by its inode and offset; `SharedAnon {
+  object_id, offset }` for shared anonymous storage (including `/dev/zero`),
+  using a never-reused counter ID and object byte offset, analogous to Linux's
+  shmem inode/page-index key (`FUT_OFF_INODE`). Fork and mremap aliases retain
+  the object identity and offset, so `MADV_REMOVE` and refault cannot change
+  the key. The key holds no reference to the object or frame; counter exhaustion
+  fails mapping with `ENOMEM` instead of wrapping and reusing an identity.
   A private op and a shared op on the same word never meet, as in Linux,
   whose keys differ by `FUT_OFF_MMSHARED`. The census's shared
   `WAIT`/`WAKE` pair on musl's thread-list lock are both `Anon` keys of
@@ -13993,7 +13996,7 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
 - `scenario:test_linux_proc::test_futex_timeouts_and_nanosleep` (C4):
   timed waits lasting at least their timeout; wakes, requeues and bitsets,
   each looped until the expected count; private and shared ops on one
-  word not meeting; `File`, `SharedFrame` and `Anon` keys across `fork` (a
+  word not meeting; `File`, `SharedAnon` and `Anon` keys across `fork` (a
   shared file page and a shared anonymous page wake across processes; a
   private one doesn't, with the waker `WAKE`-ing through the child's whole
   timed wait, which ends `ETIMEDOUT`); a `WAIT` on an untouched private

@@ -637,7 +637,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `rt_sigframe` copy-out/copy-in and FPU/XSTATE snapshot/restore outside
   siglock, `FrameFailure`/`FailureReason`, #384);
   `linux/futex.rs` (#383: `FutexKey` (`Private`, `Anon`, `File`,
-  `SharedFrame`), `KeyResolution`, 256-bucket `FUTEX_BUCKETS` over
+  `SharedAnon`: never-reused object ID + byte offset, stable across fork and
+  `MADV_REMOVE`, without retaining the object), `KeyResolution`, 256-bucket `FUTEX_BUCKETS` over
   `lumen_futex::FutexTable`, `wait`/`wake`/`requeue`, `release_user_sync`
   clearing `clear_child_tid` and walking the robust list on thread exit);
   `linux/pipe.rs` (#386: `PipeObject` over `SleepMutex<lumen_pipe::Pipe>`,

@@ -334,6 +334,10 @@ pub fn prot_from_linux(raw: u64) -> Option<Prot> {
     Prot::from_bits(raw as u8)
 }
 
+// IDs can outlive objects in futex queues. Never wrap or reuse an ID, even
+// after the last VMA disappears; keys retain no object/frame reference.
+static NEXT_SHARED_ANON_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Shared anonymous storage outlives individual leaves. Offsets, rather than
 /// virtual addresses, identify pages across fork and zero-size mremap aliases.
 struct SharedAnon {
@@ -1594,22 +1598,25 @@ impl AddressSpace {
             return Err(UserVmError::OutOfMemory);
         }
         let object = if sharing == Sharing::Shared {
-            Some(Arc::new(SharedAnon {
-                size: lumen_vm::align_up_page(len).ok_or(UserVmError::InvalidArg)?,
-                pages: SleepMutex::new(BTreeMap::new()),
-                spaces: SleepMutex::new(Vec::new()),
-            }))
+            Some((
+                NEXT_SHARED_ANON_ID
+                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+                    .map_err(|_| UserVmError::OutOfMemory)?,
+                Arc::new(SharedAnon {
+                    size: lumen_vm::align_up_page(len).ok_or(UserVmError::InvalidArg)?,
+                    pages: SleepMutex::new(BTreeMap::new()),
+                    spaces: SleepMutex::new(Vec::new()),
+                }),
+            ))
         } else {
             None
         };
-        let backing = object
-            .as_ref()
-            .map_or(Backing::Anonymous, |o| Backing::SharedAnon { object_id: Arc::as_ptr(o) as u64, offset: 0 });
+        let backing = object.as_ref().map_or(Backing::Anonymous, |o| Backing::SharedAnon { object_id: o.0, offset: 0 });
         let stack = inner.stack_bounds();
         let mapped = inner.map_locked(lock, |vmas| vmas.map_with_limits(place, len, prot, backing, limits, stack))?;
-        if let Some(object) = object {
+        if let Some((id, object)) = object {
             object.register(self);
-            inner.shmem.insert(Arc::as_ptr(&object) as u64, object);
+            inner.shmem.insert(id, object);
         }
         self.unmap_vmas_locked(&mut inner, &mapped.unmapped, &mut gone_files);
         Ok(mapped.start)
@@ -1915,6 +1922,14 @@ impl AddressSpace {
         self.inner.lock().vmas.find(addr).is_some()
     }
 
+    #[cfg(feature = "ktest")]
+    pub(crate) fn pin_shared_anon_for_test(&self, addr: u64) -> Result<frame::UserFrame, &'static str> {
+        let inner = self.inner.lock();
+        let vma = inner.vmas.find(addr).ok_or("VMA")?;
+        let (object, offset) = shared_anon_page(&inner, vma, addr).ok_or("shared object")?;
+        object.page(lumen_vm::align_down_page(offset)).map_err(|_| "pin shared page")
+    }
+
     /// Resolve backing for every non-private futex operation under Lock 1.
     /// Unmapped, nonresident, non-user and PROT_NONE pages return EFAULT.
     /// A writable private file cache leaf requests a write fault before retry.
@@ -1942,7 +1957,9 @@ impl AddressSpace {
                     anon
                 }
             }
-            Backing::SharedAnon { .. } => FutexKey::SharedFrame { frame: leaf.phys.as_u64(), offset: addr % PAGE_SIZE },
+            Backing::SharedAnon { object_id, offset } => {
+                FutexKey::SharedAnon { object_id, offset: offset + addr - vma.start }
+            }
             Backing::Anonymous => anon,
         };
         Ok(KeyResolution::Key(key))
