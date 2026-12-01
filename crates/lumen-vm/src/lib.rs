@@ -319,6 +319,12 @@ pub struct Vma {
     pub end: u64,
     pub prot: Prot,
     pub backing: Backing,
+    /// Whether this VMA is (a split piece of) the `exec`-created user stack
+    /// reservation (charged by its committed low-water mark rather than its
+    /// full reservation, and excluded from `RLIMIT_DATA`). User `mmap`s placed
+    /// inside `[stack_bottom, USER_STACK_TOP)` have `is_stack == false`, never
+    /// coalesce with the stack reservation, and are charged in full.
+    pub is_stack: bool,
 }
 
 impl Vma {
@@ -349,7 +355,7 @@ impl Vma {
             return None;
         }
         match self.backing.advance(sub_start - self.start) {
-            Some(backing) => Some(Self { start: sub_start, end: sub_end, prot, backing }),
+            Some(backing) => Some(Self { start: sub_start, end: sub_end, prot, backing, is_stack: self.is_stack }),
             None => None,
         }
     }
@@ -357,7 +363,11 @@ impl Vma {
     /// Can `self` coalesce with an immediately following VMA `next`
     /// (`self.end == next.start`)?
     pub const fn can_merge_with(&self, next: &Self) -> bool {
-        if self.start >= self.end || self.end != next.start || self.prot.0 != next.prot.0 {
+        if self.start >= self.end
+            || self.end != next.start
+            || self.prot.0 != next.prot.0
+            || self.is_stack != next.is_stack
+        {
             return false;
         }
         match (self.backing, next.backing) {
@@ -440,12 +450,6 @@ impl StackBounds {
     }
 }
 
-/// Whether `vma` lies within the process's `[stack_bottom, USER_STACK_TOP)` stack region.
-#[inline]
-pub const fn is_stack_vma(vma: &Vma, stack_bottom: u64) -> bool {
-    vma.start >= stack_bottom && vma.end <= USER_STACK_TOP
-}
-
 /// Linux v6.12 `is_data_mapping`: every private writable mapping that is not a
 /// stack counts against `RLIMIT_DATA` (anonymous and file-backed alike).
 #[inline]
@@ -455,21 +459,23 @@ pub const fn is_data_mapping(prot: Prot, backing: Backing, is_stack: bool) -> bo
 
 /// Whether `vma` counts against `RLIMIT_DATA` (Linux v6.12 `is_data_mapping`).
 #[inline]
-pub const fn is_data_vma(vma: &Vma, stack_bottom: u64) -> bool {
-    is_data_mapping(vma.prot, vma.backing, is_stack_vma(vma, stack_bottom))
+pub const fn is_data_vma(vma: &Vma) -> bool {
+    is_data_mapping(vma.prot, vma.backing, vma.is_stack)
+}
+
+/// First charged address of `vma`: for a stack reservation VMA, clamped up to
+/// `stack.committed`; for every other VMA, `vma.start`.
+#[inline]
+pub const fn charged_start(vma: &Vma, stack: StackBounds) -> u64 {
+    if vma.is_stack && stack.committed > vma.start { stack.committed } else { vma.start }
 }
 
 /// Virtual bytes of `vma` charged to `RLIMIT_AS` and `/proc/<pid>/statm`:
-/// for a stack VMA only its committed extent `[max(start, committed), end)`
-/// counts; every other VMA counts its full length.
+/// for a stack reservation VMA only its committed extent
+/// `[max(start, committed), end)` counts; every other VMA counts its full length.
 #[inline]
 pub const fn vma_charged_len(vma: &Vma, stack: StackBounds) -> u64 {
-    if is_stack_vma(vma, stack.bottom) {
-        let lo = if vma.start > stack.committed { vma.start } else { stack.committed };
-        vma.end.saturating_sub(lo)
-    } else {
-        vma.len()
-    }
+    vma.end.saturating_sub(charged_start(vma, stack))
 }
 
 /// Placement policy for [`VmaMap::map_anon`].
@@ -581,20 +587,17 @@ impl VmaMap {
 
     /// Total mapped bytes in VMAs that satisfy Linux's `is_data_mapping`
     /// (private writable non-stack mappings, file-backed included).
-    pub fn data_bytes(&self, stack_bottom: u64) -> u64 {
-        self.vmas
-            .values()
-            .fold(0u64, |acc, v| if is_data_vma(v, stack_bottom) { acc.saturating_add(v.len()) } else { acc })
+    pub fn data_bytes(&self) -> u64 {
+        self.vmas.values().fold(0u64, |acc, v| if is_data_vma(v) { acc.saturating_add(v.len()) } else { acc })
     }
 
     /// Charged bytes of existing VMAs overlapping `[start, end)` (every
     /// replaced page counts, data and non-data alike, clipped to `[start, end)`
-    /// and to the committed extent for stack VMAs).
+    /// and to the committed extent for stack reservation VMAs).
     pub fn overlap_bytes(&self, start: u64, end: u64, stack: StackBounds) -> u64 {
         let mut total = 0u64;
         for vma in self.overlapping(start, end) {
-            let vma_lo = if is_stack_vma(vma, stack.bottom) { vma.start.max(stack.committed) } else { vma.start };
-            let lo = vma_lo.max(start);
+            let lo = charged_start(vma, stack).max(start);
             let hi = vma.end.min(end);
             total = total.saturating_add(hi.saturating_sub(lo));
         }
@@ -630,7 +633,7 @@ impl VmaMap {
             }
         }
         if check_data {
-            let new_data = self.data_bytes(stack.bottom).checked_add(net_add).ok_or(VmError::NoMem)?;
+            let new_data = self.data_bytes().checked_add(net_add).ok_or(VmError::NoMem)?;
             let new_data_pages = new_data / PAGE_SIZE;
             if new_data_pages > limits.rlimit_data_cur / PAGE_SIZE {
                 // Linux v6.12 `mm/mmap.c::may_expand_vm` Valgrind workaround:
@@ -657,7 +660,7 @@ impl VmaMap {
         grow_bytes: u64,
         replace: Option<(u64, u64)>,
     ) -> Result<(), VmError> {
-        self.check_expand(limits, stack, grow_bytes, is_data_vma(vma, stack.bottom), replace)
+        self.check_expand(limits, stack, grow_bytes, is_data_vma(vma), replace)
     }
 
     /// Map a region of `len` bytes (rounded up to [`PAGE_SIZE`]) backed by
@@ -725,11 +728,26 @@ impl VmaMap {
             }
         };
 
-        let vma = Vma { start, end, prot, backing };
-        self.check_expand(limits, stack, aligned_len, is_data_vma(&vma, stack.bottom), replace)?;
+        let vma = Vma { start, end, prot, backing, is_stack: false };
+        self.check_expand(limits, stack, aligned_len, is_data_vma(&vma), replace)?;
         let unmapped = if replace.is_some() { self.unmap_range_unchecked(start, end) } else { Vec::new() };
         self.insert_and_merge(vma);
         Ok(Mapped { start, end, unmapped })
+    }
+
+    /// Register the `exec`-created user stack reservation `[start, start + len)`
+    /// (`is_stack == true`). Refuses overlapping mappings with [`VmError::Exists`].
+    pub fn map_stack(&mut self, start: u64, len: u64, prot: Prot) -> Result<u64, VmError> {
+        if len == 0 {
+            return Err(VmError::InvalidRange);
+        }
+        let aligned_len = align_up_page(len).ok_or(VmError::InvalidRange)?;
+        let end = validate_user_range(start, aligned_len)?;
+        if self.overlaps(start, end) {
+            return Err(VmError::Exists);
+        }
+        self.insert_and_merge(Vma { start, end, prot, backing: Backing::Anonymous { shared: false }, is_stack: true });
+        Ok(start)
     }
 
     /// Map a private anonymous region of `len` bytes (rounded up to [`PAGE_SIZE`])
@@ -827,8 +845,8 @@ impl VmaMap {
         for &vma in &to_update {
             let mid_start = vma.start.max(start);
             let mid_end = vma.end.min(end);
-            let new_vma = Vma { start: mid_start, end: mid_end, prot, backing: vma.backing };
-            if is_data_vma(&new_vma, stack.bottom) && !is_data_vma(&vma, stack.bottom) {
+            let new_vma = Vma { start: mid_start, end: mid_end, prot, backing: vma.backing, is_stack: vma.is_stack };
+            if is_data_vma(&new_vma) && !is_data_vma(&vma) {
                 added_data = added_data.saturating_add(mid_end - mid_start);
             }
         }
@@ -1242,17 +1260,17 @@ mod tests {
         assert_eq!(
             removed,
             vec![
-                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON },
-                Vma { start: base + 6 * P, end: base + 8 * P, prot: RX, backing: ANON },
+                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON, is_stack: false },
+                Vma { start: base + 6 * P, end: base + 8 * P, prot: RX, backing: ANON, is_stack: false },
             ]
         );
         let vmas: Vec<_> = map.iter().copied().collect();
         assert_eq!(
             vmas,
             vec![
-                Vma { start: base, end: base + 2 * P, prot: RW, backing: ANON },
-                Vma { start: base + 2 * P, end: base + 8 * P, prot: Prot::READ, backing: ANON },
-                Vma { start: base + 8 * P, end: base + 10 * P, prot: RX, backing: ANON },
+                Vma { start: base, end: base + 2 * P, prot: RW, backing: ANON, is_stack: false },
+                Vma { start: base + 2 * P, end: base + 8 * P, prot: Prot::READ, backing: ANON, is_stack: false },
+                Vma { start: base + 8 * P, end: base + 10 * P, prot: RX, backing: ANON, is_stack: false },
             ]
         );
         assert_invariants(&map);
@@ -1283,7 +1301,7 @@ mod tests {
 
         // Split middle out of one VMA.
         let mid = map.unmap(base + 3 * P, 2 * P).unwrap();
-        assert_eq!(mid, vec![Vma { start: base + 3 * P, end: base + 5 * P, prot: RW, backing: ANON }]);
+        assert_eq!(mid, vec![Vma { start: base + 3 * P, end: base + 5 * P, prot: RW, backing: ANON, is_stack: false }]);
         assert_eq!(map.len(), 2);
         assert_eq!(map.find(base + 2 * P).unwrap().end, base + 3 * P);
         assert!(map.find(base + 3 * P).is_none());
@@ -1297,8 +1315,8 @@ mod tests {
         assert_eq!(
             span,
             vec![
-                Vma { start: base + 2 * P, end: base + 3 * P, prot: RW, backing: ANON },
-                Vma { start: base + 5 * P, end: base + 6 * P, prot: RW, backing: ANON },
+                Vma { start: base + 2 * P, end: base + 3 * P, prot: RW, backing: ANON, is_stack: false },
+                Vma { start: base + 5 * P, end: base + 6 * P, prot: RW, backing: ANON, is_stack: false },
             ]
         );
         let remaining: Vec<_> = map.iter().map(|v| (v.start, v.end)).collect();
@@ -1367,7 +1385,10 @@ mod tests {
         assert_eq!((g1.current, g1.succeeded), (init + 1, true));
         assert!(g1.unmapped.is_empty());
         assert_eq!(brk.mapped_end(), init + P);
-        assert_eq!(map.find(init).unwrap(), &Vma { start: init, end: init + P, prot: RW, backing: ANON });
+        assert_eq!(
+            map.find(init).unwrap(),
+            &Vma { start: init, end: init + P, prot: RW, backing: ANON, is_stack: false }
+        );
 
         // Grow within same page -> no new VMA change.
         let g2 = brk.set(&mut map, init + 1234);
@@ -1400,7 +1421,10 @@ mod tests {
         // Shrink across two pages returns exact unmapped sub-range.
         let s2 = brk.set(&mut map, init + P + 10);
         assert_eq!((s2.current, s2.succeeded), (init + P + 10, true));
-        assert_eq!(s2.unmapped, vec![Vma { start: init + 2 * P, end: init + 4 * P, prot: RW, backing: ANON }]);
+        assert_eq!(
+            s2.unmapped,
+            vec![Vma { start: init + 2 * P, end: init + 4 * P, prot: RW, backing: ANON, is_stack: false }]
+        );
         assert_eq!(brk.mapped_end(), init + 2 * P);
         assert!(map.find(init + 4 * P).is_some(), "blocker VMA untouched");
 
@@ -1415,7 +1439,7 @@ mod tests {
         // Shrink all the way back to initial unmaps the rest of brk.
         let s3 = brk.set(&mut map, init);
         assert_eq!((s3.current, s3.succeeded), (init, true));
-        assert_eq!(s3.unmapped, vec![Vma { start: init, end: init + 2 * P, prot: RW, backing: ANON }]);
+        assert_eq!(s3.unmapped, vec![Vma { start: init, end: init + 2 * P, prot: RW, backing: ANON, is_stack: false }]);
         assert_eq!(brk.mapped_end(), init);
         assert_invariants(&map);
     }
@@ -1476,7 +1500,7 @@ mod tests {
                         {
                             last.end = e;
                         } else {
-                            out.push(Vma { start: s, end: e, prot, backing: ANON });
+                            out.push(Vma { start: s, end: e, prot, backing: ANON, is_stack: false });
                         }
                     }
                 }
@@ -1645,17 +1669,19 @@ mod tests {
                 end: base + 5 * P,
                 prot: RW,
                 backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_3000, shared: true, may_write: true }),
+                is_stack: false,
             }]
         );
         assert_eq!(
             map.iter().copied().collect::<Vec<_>>(),
             vec![
-                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm) },
+                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm), is_stack: false },
                 Vma {
                     start: base + 5 * P,
                     end: base + 8 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
+                    is_stack: false,
                 },
             ]
         );
@@ -1665,24 +1691,27 @@ mod tests {
         assert_eq!(
             map.iter().copied().collect::<Vec<_>>(),
             vec![
-                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm) },
+                Vma { start: base, end: base + 3 * P, prot: RW, backing: Backing::File(fm), is_stack: false },
                 Vma {
                     start: base + 5 * P,
                     end: base + 6 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
+                    is_stack: false,
                 },
                 Vma {
                     start: base + 6 * P,
                     end: base + 7 * P,
                     prot: Prot::READ,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_6000, shared: true, may_write: true }),
+                    is_stack: false,
                 },
                 Vma {
                     start: base + 7 * P,
                     end: base + 8 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_7000, shared: true, may_write: true }),
+                    is_stack: false,
                 },
             ]
         );
@@ -1697,6 +1726,7 @@ mod tests {
                 end: base + 8 * P,
                 prot: RW,
                 backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
+                is_stack: false,
             }
         );
 
@@ -1713,6 +1743,7 @@ mod tests {
                 shared: false,
                 may_write: true,
             }),
+            is_stack: false,
         };
         assert_eq!(max_vma.subrange(base + P, base + 2 * P, Prot::READ), None);
         assert_invariants(&map);
@@ -1733,7 +1764,13 @@ mod tests {
         assert_eq!(map.len(), 1);
         assert_eq!(
             *map.find(base).unwrap(),
-            Vma { start: base, end: base + 6 * P, prot: Prot::READ, backing: Backing::File(fm(1, 0x0, true, false)) }
+            Vma {
+                start: base,
+                end: base + 6 * P,
+                prot: Prot::READ,
+                backing: Backing::File(fm(1, 0x0, true, false)),
+                is_stack: false
+            }
         );
 
         // 2. Non-merge on mismatched file_id, shared, may_write, non-contiguous offset, or Anonymous vs File.
@@ -1759,12 +1796,14 @@ mod tests {
             end: base + 2 * P,
             prot: Prot::READ,
             backing: Backing::File(fm(1, u64::MAX - P + 1, false, true)),
+            is_stack: false,
         };
         let b = Vma {
             start: base + 2 * P,
             end: base + 3 * P,
             prot: Prot::READ,
             backing: Backing::File(fm(1, 0, false, true)),
+            is_stack: false,
         };
         assert!(!a.can_merge_with(&b));
         assert_invariants(&map);
@@ -1820,13 +1859,14 @@ mod tests {
                 end: base + 4 * P,
                 prot: RW,
                 backing: Backing::File(FileMapping { file_id: 21, offset: 0x1_2000, shared: false, may_write: true }),
+                is_stack: false,
             }]
         );
         assert_eq!(
             map.iter().copied().collect::<Vec<_>>(),
             vec![
-                Vma { start: base, end: base + 2 * P, prot: RW, backing: Backing::File(fm) },
-                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON },
+                Vma { start: base, end: base + 2 * P, prot: RW, backing: Backing::File(fm), is_stack: false },
+                Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON, is_stack: false },
                 Vma {
                     start: base + 4 * P,
                     end: base + 6 * P,
@@ -1837,6 +1877,7 @@ mod tests {
                         shared: false,
                         may_write: true,
                     }),
+                    is_stack: false,
                 },
             ]
         );
@@ -1844,11 +1885,14 @@ mod tests {
         // Overwriting the middle with matching contiguous FileMapping coalesces all 6 pages back.
         let mid_fm = FileMapping { file_id: 21, offset: 0x1_2000, shared: false, may_write: true };
         let m2 = map.map_file(MapPlace::Fixed(base + 2 * P), 2 * P, RW, mid_fm).unwrap();
-        assert_eq!(m2.unmapped, vec![Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON }]);
+        assert_eq!(
+            m2.unmapped,
+            vec![Vma { start: base + 2 * P, end: base + 4 * P, prot: RW, backing: ANON, is_stack: false }]
+        );
         assert_eq!(map.len(), 1);
         assert_eq!(
             *map.find(base).unwrap(),
-            Vma { start: base, end: base + 6 * P, prot: RW, backing: Backing::File(fm) }
+            Vma { start: base, end: base + 6 * P, prot: RW, backing: Backing::File(fm), is_stack: false }
         );
         assert_invariants(&map);
     }
@@ -1931,7 +1975,7 @@ mod tests {
                         {
                             last.end = e;
                         } else {
-                            out.push(Vma { start: s, end: e, prot, backing: to_vma_backing(pb) });
+                            out.push(Vma { start: s, end: e, prot, backing: to_vma_backing(pb), is_stack: false });
                         }
                         prev_pb = Some((prot, pb));
                     } else {
@@ -2104,15 +2148,15 @@ mod tests {
         // Stack VMA: counts only its committed extent toward RLIMIT_AS, not RLIMIT_DATA.
         let stack_bottom = USER_STACK_TOP - 4 * P;
         let stack = StackBounds::new(stack_bottom, stack_bottom);
-        map.map_fixed_noreplace(stack_bottom, 4 * P, RW).unwrap();
+        map.map_stack(stack_bottom, 4 * P, RW).unwrap();
         assert_eq!(map.total_bytes(stack), 4 * P);
-        assert_eq!(map.data_bytes(stack_bottom), 0);
+        assert_eq!(map.data_bytes(), 0);
 
         // RLIMIT_AS: allows exact fit (stack 4P + 2P = 6P), refuses 7P.
         let as_limit = VmLimits { rlimit_as: 6 * P + 123, ..VmLimits::UNLIMITED };
         let m1 = map.map_with_limits(MapPlace::Hint(None), 2 * P, RW, ANON, as_limit, stack).unwrap();
         assert_eq!(map.total_bytes(stack), 6 * P);
-        assert_eq!(map.data_bytes(stack_bottom), 2 * P);
+        assert_eq!(map.data_bytes(), 2 * P);
         assert_eq!(
             map.map_with_limits(MapPlace::Hint(None), P, Prot::READ, ANON, as_limit, stack),
             Err(VmError::NoMem)
@@ -2126,14 +2170,14 @@ mod tests {
         let m1_rep = map.map_with_limits(MapPlace::Fixed(m1.start), 2 * P, Prot::READ, ANON, as_limit, stack).unwrap();
         assert_eq!(m1_rep.unmapped.len(), 1);
         assert_eq!(map.total_bytes(stack), 6 * P);
-        assert_eq!(map.data_bytes(stack_bottom), 0);
+        assert_eq!(map.data_bytes(), 0);
         // MAP_FIXED replacing 2P of non-data mapping with 2P of data mapping subtracts
         // every replaced page (Linux `pglen - vms.nr_pages == 0`) -> allowed even under 1P RLIMIT_DATA.
         let tiny_data = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: P, rlimit_data_max: P };
         map.map_with_limits(MapPlace::Fixed(m1.start), 2 * P, RW, ANON, tiny_data, stack).unwrap();
-        assert_eq!(map.data_bytes(stack_bottom), 2 * P);
+        assert_eq!(map.data_bytes(), 2 * P);
         map.map_with_limits(MapPlace::Fixed(m1.start), 2 * P, Prot::READ, ANON, as_limit, stack).unwrap();
-        assert_eq!(map.data_bytes(stack_bottom), 0);
+        assert_eq!(map.data_bytes(), 0);
         // MAP_FIXED extending 1P past the replaced range would reach 7P -> NoMem, map unchanged.
         assert_eq!(
             map.map_with_limits(MapPlace::Fixed(m1.start), 3 * P, Prot::READ, ANON, as_limit, stack),
@@ -2172,13 +2216,13 @@ mod tests {
         let shared_anon = Backing::Anonymous { shared: true };
         // Private writable file mapping counts as data (2P).
         let pf = map.map_with_limits(MapPlace::Hint(None), 2 * P, RW, priv_file, data_limit, stack).unwrap();
-        assert_eq!(map.data_bytes(stack_bottom), 2 * P);
+        assert_eq!(map.data_bytes(), 2 * P);
         // Shared writable anon, shared writable file, and private read-only do NOT count as data.
         map.map_with_limits(MapPlace::Hint(None), 5 * P, RW, shared_anon, data_limit, stack).unwrap();
         map.map_with_limits(MapPlace::Hint(None), 5 * P, RW, shared_file, data_limit, stack).unwrap();
         map.map_with_limits(MapPlace::Hint(None), 5 * P, Prot::READ, priv_file, data_limit, stack).unwrap();
         map.map_with_limits(MapPlace::Hint(None), 5 * P, Prot::NONE, ANON, data_limit, stack).unwrap();
-        assert_eq!(map.data_bytes(stack_bottom), 2 * P);
+        assert_eq!(map.data_bytes(), 2 * P);
         // Adding 2P private writable anon would reach 4P > 3P -> refused (both Hint and FixedNoReplace); 1P reaches 3P -> allowed.
         assert_eq!(map.map_with_limits(MapPlace::Hint(None), 2 * P, RW, ANON, data_limit, stack), Err(VmError::NoMem));
         assert_eq!(
@@ -2186,7 +2230,7 @@ mod tests {
             Err(VmError::NoMem)
         );
         let pa = map.map_with_limits(MapPlace::Hint(None), P, RW, ANON, data_limit, stack).unwrap();
-        assert_eq!(map.data_bytes(stack_bottom), 3 * P);
+        assert_eq!(map.data_bytes(), 3 * P);
         // mremap growth helper refuses growing a data mapping past RLIMIT_DATA, allows non-data.
         let pf_vma = *map.find(pf.start).unwrap();
         assert_eq!(map.check_mremap_growth(data_limit, stack, &pf_vma, P, None), Err(VmError::NoMem));
@@ -2244,9 +2288,9 @@ mod tests {
         let res_bytes = 256 * 1024 * 1024;
         let stack_bottom = USER_STACK_TOP - res_bytes;
         let stack = StackBounds::new(stack_bottom, USER_STACK_TOP - P);
-        map.map_fixed_noreplace(stack_bottom, res_bytes, RW).unwrap();
+        map.map_stack(stack_bottom, res_bytes, RW).unwrap();
         assert_eq!(map.total_bytes(stack), P);
-        assert_eq!(map.data_bytes(stack_bottom), 0);
+        assert_eq!(map.data_bytes(), 0);
 
         // Small RLIMIT_AS (4P) still permits mmap(2P) despite the 256 MiB stack reservation.
         let small_as = VmLimits { rlimit_as: 4 * P, ..VmLimits::UNLIMITED };
@@ -2256,28 +2300,46 @@ mod tests {
             map.map_with_limits(MapPlace::Hint(None), 2 * P, Prot::READ, ANON, small_as, stack),
             Err(VmError::NoMem)
         );
+        // MAP_FIXED deep inside the uncommitted stack reservation does NOT replace committed
+        // pages (overlap_bytes == 0), is charged in full (and as data if private writable),
+        // and never merges with the surrounding stack reservation pieces.
+        let deep = stack_bottom + 2 * P;
+        let zero_headroom = VmLimits { rlimit_as: 3 * P, ..VmLimits::UNLIMITED };
+        assert_eq!(map.map_with_limits(MapPlace::Fixed(deep), P, RW, ANON, zero_headroom, stack), Err(VmError::NoMem));
+        map.map_with_limits(MapPlace::Fixed(deep), P, RW, ANON, small_as, stack).unwrap();
+        assert!(!map.find(deep).unwrap().is_stack);
+        assert!(map.find(stack_bottom).unwrap().is_stack);
+        assert!(map.find(deep + P).unwrap().is_stack);
+        assert_eq!(map.total_bytes(stack), 4 * P);
+        assert_eq!(map.data_bytes(), P);
+        map.unmap(deep, P).unwrap();
         // Lowering stack committed mark by 2 pages raises total_bytes by 2 pages.
         let grown_stack = StackBounds::new(stack_bottom, USER_STACK_TOP - 3 * P);
         assert_eq!(map.total_bytes(grown_stack), 5 * P);
         map.unmap(m.start, 2 * P).unwrap();
 
         // mprotect: 64 MiB PROT_NONE private anon under 1 MiB RLIMIT_DATA -> mprotect(RW) = NoMem;
-        // under unlimited RLIMIT_DATA -> Ok.
+        // under unlimited RLIMIT_DATA -> Ok; mprotect does NOT check RLIMIT_AS even when RLIMIT_AS
+        // is lowered below total_bytes.
         let mib = 1024 * 1024;
         let one_mib_data = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: mib, rlimit_data_max: mib };
         let big = map.map_with_limits(MapPlace::Hint(None), 64 * mib, Prot::NONE, ANON, one_mib_data, stack).unwrap();
-        assert_eq!(map.data_bytes(stack_bottom), 0);
+        assert_eq!(map.data_bytes(), 0);
         assert_eq!(map.protect_with_limits(big.start, 64 * mib, RW, one_mib_data, stack), Err(VmError::NoMem));
         assert_eq!(map.find(big.start).unwrap().prot, Prot::NONE);
         // Upgrading only 1 MiB fits RLIMIT_DATA; upgrading 1 MiB + 1 page fails.
         assert_eq!(map.protect_with_limits(big.start, mib + P, RW, one_mib_data, stack), Err(VmError::NoMem));
-        assert_eq!(map.protect_with_limits(big.start, mib, RW, one_mib_data, stack), Ok(()));
-        assert_eq!(map.data_bytes(stack_bottom), mib);
+        // Even with RLIMIT_AS lowered well below current total_bytes (64 MiB), mprotect RW
+        // within RLIMIT_DATA succeeds (proves mprotect does not check RLIMIT_AS).
+        let low_as_ok_data = VmLimits { rlimit_as: P, rlimit_data_cur: mib, rlimit_data_max: mib };
+        assert_eq!(map.protect_with_limits(big.start, mib, RW, low_as_ok_data, stack), Ok(()));
+        assert_eq!(map.data_bytes(), mib);
         // Re-protecting an already-writable data range charges 0 additional data pages.
-        assert_eq!(map.protect_with_limits(big.start, mib, RW | Prot::EXEC, one_mib_data, stack), Ok(()));
-        // Under unlimited RLIMIT_DATA, upgrading all 64 MiB succeeds.
-        assert_eq!(map.protect_with_limits(big.start, 64 * mib, RW, VmLimits::UNLIMITED, stack), Ok(()));
-        assert_eq!(map.data_bytes(stack_bottom), 64 * mib);
+        assert_eq!(map.protect_with_limits(big.start, mib, RW | Prot::EXEC, low_as_ok_data, stack), Ok(()));
+        // Under unlimited RLIMIT_DATA (even with RLIMIT_AS == P), upgrading all 64 MiB succeeds.
+        let low_as_unlim_data = VmLimits { rlimit_as: P, ..VmLimits::UNLIMITED };
+        assert_eq!(map.protect_with_limits(big.start, 64 * mib, RW, low_as_unlim_data, stack), Ok(()));
+        assert_eq!(map.data_bytes(), 64 * mib);
         assert_invariants(&map);
     }
 }

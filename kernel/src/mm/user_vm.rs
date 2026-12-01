@@ -22,7 +22,7 @@ use lumen_vfs::{AccessMode, DevId, Ino, OpenFile, OpenGuard, VfsError, VfsInode,
 use lumen_vm::maps::ImageRange;
 use lumen_vm::{
     Backing, Brk, FileMapping, MMAP_TOP, MapPlace, PAGE_SIZE, Prot, StackBounds, USER_MAX, USER_MIN, USER_STACK_TOP,
-    VmError, VmLimits, Vma, VmaMap, is_data_vma, is_stack_vma, vma_charged_len,
+    VmError, VmLimits, Vma, VmaMap, is_data_vma, vma_charged_len,
 };
 
 use super::tlb::{self, Shoot};
@@ -330,10 +330,12 @@ pub fn prot_from_linux(raw: u64) -> Option<Prot> {
 
 struct AddressSpaceInner {
     stack_bottom: u64,
-    /// Lowest page-aligned user stack address committed so far (initialized to
-    /// the eager stack start at `exec` and lowered as lower stack pages fault
-    /// in); only `[stack_committed, USER_STACK_TOP)` is charged to `RLIMIT_AS`
-    /// and `/proc/<pid>/statm`.
+    /// Lowest page-aligned user stack address committed so far. Initialized at
+    /// `exec` to `max(stack_bottom, align_down(eager_start - 128 KiB))`
+    /// (matching Linux `setup_arg_pages`'s initial downward expansion), and
+    /// lowered only by stack-growth page faults after passing `RLIMIT_AS`
+    /// (never by `mmap`). Only `[stack_committed, USER_STACK_TOP)` of the
+    /// `is_stack` reservation VMA is charged to `RLIMIT_AS` and `/proc/<pid>/statm`.
     stack_committed: u64,
     /// Page count of the main executable's code (`PF_X`) segments, matching
     /// Linux's `(PAGE_ALIGN(end_code) - (start_code & PAGE_MASK)) >> PAGE_SHIFT`
@@ -692,6 +694,11 @@ pub struct AddressSpace {
     /// loaded in `CR3`. Set before `write_cr3`, cleared after switching away
     /// ([`Self::switch_loaded`]).
     active: AtomicU64,
+    /// Cached soft `RLIMIT_AS` (`u64::MAX` for unlimited), kept in sync by
+    /// `exec`, `fork`, and `Process::rlimit_checked` so demand stack-growth
+    /// faults can enforce `RLIMIT_AS` (`acct_stack_growth`) without taking
+    /// process signal locks under Lock 1.
+    rlimit_as: AtomicU64,
     root: PhysFrame,
     inner: SleepMutex<AddressSpaceInner>,
 }
@@ -704,6 +711,7 @@ impl AddressSpace {
         Ok(Self {
             users: AtomicU32::new(1),
             active: AtomicU64::new(0),
+            rlimit_as: AtomicU64::new(u64::MAX),
             root,
             inner: SleepMutex::new(AddressSpaceInner {
                 stack_bottom: USER_STACK_BOTTOM,
@@ -719,6 +727,12 @@ impl AddressSpace {
                 fault_warned: None,
             }),
         })
+    }
+
+    /// Update the cached soft `RLIMIT_AS` used by demand stack-growth faults.
+    #[inline]
+    pub fn set_rlimit_as(&self, limit: u64) {
+        self.rlimit_as.store(limit, Ordering::Release);
     }
 
     /// Bitmask of CPUs that currently have this address space loaded in `CR3`.
@@ -853,27 +867,14 @@ impl AddressSpace {
         execfn: &[u8],
         random: [u8; 16],
     ) -> Result<(Self, LoadedProgram), UserVmError> {
-        Self::from_images_with_stack(main, interp, argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT)
+        Self::from_images_with_stack(main, interp, argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT, u64::MAX)
     }
 
-    /// Load with StackSize's page-rounded 128 KiB..=256 MiB reservation.
-    pub fn from_images_with_stack(
-        main: ElfImage<'_>,
-        interp: Option<ElfImage<'_>>,
-        argv: &[&[u8]],
-        envp: &[&[u8]],
-        execfn: &[u8],
-        random: [u8; 16],
-        stack_size: lumen_vm::StackSize,
-    ) -> Result<(Self, LoadedProgram), UserVmError> {
-        Self::from_images_with_stack_and_as_limit(main, interp, argv, envp, execfn, random, stack_size, u64::MAX)
-    }
-
-    /// Like [`Self::from_images_with_stack`], enforcing `rlimit_as` (`RLIMIT_AS`)
-    /// against the new image's ELF segments plus committed initial stack pages
-    /// before mapping frames (Linux `load_elf_binary` -> `mmap_region`/`acct_stack_growth`).
+    /// Load with `stack_size`'s page-rounded 128 KiB..=256 MiB reservation,
+    /// enforcing `rlimit_as` (`RLIMIT_AS`) against the new image's ELF segments
+    /// plus initial committed stack pages before mapping frames.
     #[allow(clippy::too_many_arguments)]
-    pub fn from_images_with_stack_and_as_limit(
+    pub fn from_images_with_stack(
         main: ElfImage<'_>,
         interp: Option<ElfImage<'_>>,
         argv: &[&[u8]],
@@ -947,6 +948,7 @@ impl AddressSpace {
         copied.stack_bottom = parent.stack_bottom;
         copied.stack_committed = parent.stack_committed;
         copied.text_pages = parent.text_pages;
+        child.rlimit_as.store(self.rlimit_as.load(Ordering::Acquire), Ordering::Release);
         copied.images = parent.images.clone();
         (seams.before_register)();
         // Register the child before reading sizes, while both Lock 1s exclude
@@ -1125,14 +1127,17 @@ impl AddressSpace {
         for range in &mapped_ranges {
             new_vmas.map_fixed_noreplace(range.start, range.end - range.start, perm_to_prot(range.perm))?;
         }
-        new_vmas.map_fixed_noreplace(stack.bottom, USER_STACK_TOP - stack.bottom, Prot::READ | Prot::WRITE)?;
+        new_vmas.map_stack(stack.bottom, USER_STACK_TOP - stack.bottom, Prot::READ | Prot::WRITE)?;
 
         let stack_buf = stack.buf.as_slice();
         let stack_eager_start = USER_STACK_TOP - stack_buf.len() as u64;
-        let stack_bounds = StackBounds::new(stack.bottom, stack_eager_start);
-        if rlimit_as != u64::MAX && new_vmas.total_bytes(stack_bounds) / PAGE_SIZE > rlimit_as / PAGE_SIZE {
-            return Err(UserVmError::Vm(VmError::NoMem));
-        }
+        // Linux v6.12 `fs/exec.c::setup_arg_pages` expands the initial stack
+        // VMA downward by 128 KiB (capped by the reservation bottom).
+        const INITIAL_STACK_EXPAND: u64 = 128 * 1024;
+        let stack_committed =
+            stack.bottom.max(lumen_vm::align_down_page(stack_eager_start.saturating_sub(INITIAL_STACK_EXPAND)));
+        let stack_bounds = StackBounds::new(stack.bottom, stack_committed);
+        new_vmas.check_expand(VmLimits { rlimit_as, ..VmLimits::UNLIMITED }, stack_bounds, 0, false, None)?;
 
         let initial_brk = main.plan.initial_brk;
         // `brk` grows up to the mmap area, or, for an image above it, up to
@@ -1145,15 +1150,32 @@ impl AddressSpace {
         } else {
             USER_MAX
         };
-        let mut data_start = u64::MAX;
+        // Single pass over main's `PT_LOAD` segments matching Linux v6.12
+        // `fs/binfmt_elf.c::load_elf_binary`:
+        // - `start_data = max(p_vaddr)` and `end_data = max(p_vaddr + p_filesz)`
+        //   across every `PT_LOAD` (no write/filesz filter) for `check_data_rlimit`;
+        // - `start_code..end_code` across executable segments for `statm.text`.
+        let mut data_start = 0u64;
         let mut data_end = 0u64;
+        let mut code_start = u64::MAX;
+        let mut code_end = 0u64;
         for seg in main.plan.segments() {
-            if seg.perm.write && seg.filesz > 0 {
-                data_start = data_start.min(seg.vaddr);
-                data_end = data_end.max(seg.vaddr.saturating_add(seg.filesz as u64));
+            let seg_end = seg.vaddr.saturating_add(seg.filesz as u64);
+            data_start = data_start.max(seg.vaddr);
+            data_end = data_end.max(seg_end);
+            if seg.perm.exec && seg.filesz > 0 {
+                code_start = code_start.min(seg.vaddr);
+                code_end = code_end.max(seg_end);
             }
         }
         let elf_data_len = data_end.saturating_sub(data_start);
+        let text_pages = if code_start < code_end {
+            let start = lumen_vm::align_down_page(code_start);
+            let end = lumen_vm::align_up_page(code_end).unwrap_or(lumen_vm::align_down_page(code_end));
+            end.saturating_sub(start) / PAGE_SIZE
+        } else {
+            0
+        };
         let new_brk = Brk::with_limit_and_data(initial_brk, brk_limit, elf_data_len)?;
 
         let load_result = (|| -> Result<(), UserVmError> {
@@ -1185,22 +1207,9 @@ impl AddressSpace {
         inner.vmas = new_vmas;
         inner.brk = new_brk;
         inner.stack_bottom = stack.bottom;
-        inner.stack_committed = stack_eager_start;
-        let mut code_start = u64::MAX;
-        let mut code_end = 0u64;
-        for seg in main.plan.segments() {
-            if seg.perm.exec && seg.filesz > 0 {
-                code_start = code_start.min(seg.vaddr);
-                code_end = code_end.max(seg.vaddr.saturating_add(seg.filesz as u64));
-            }
-        }
-        inner.text_pages = if code_start < code_end {
-            let start = lumen_vm::align_down_page(code_start);
-            let end = lumen_vm::align_up_page(code_end).unwrap_or(lumen_vm::align_down_page(code_end));
-            end.saturating_sub(start) / PAGE_SIZE
-        } else {
-            0
-        };
+        inner.stack_committed = stack_committed;
+        inner.text_pages = text_pages;
+        self.rlimit_as.store(rlimit_as, Ordering::Release);
         for image in core::iter::once(main).chain(interp) {
             if let Some(file) = image.file {
                 name_image_locked(&mut inner.images, image.plan, file);
@@ -1350,9 +1359,6 @@ impl AddressSpace {
             limits,
             stack,
         )?;
-        if mapped.start >= inner.stack_bottom && mapped.end <= USER_STACK_TOP {
-            inner.stack_committed = inner.stack_committed.min(mapped.start);
-        }
         self.unmap_vmas_locked(&mut inner, &mapped.unmapped, &mut gone_files);
         Ok(mapped.start)
     }
@@ -1425,9 +1431,6 @@ impl AddressSpace {
         }
         let stack = inner.stack_bounds();
         let mapped = inner.vmas.map_with_limits(place, len, prot, Backing::File(mapping), limits, stack)?;
-        if mapped.start >= inner.stack_bottom && mapped.end <= USER_STACK_TOP {
-            inner.stack_committed = inner.stack_committed.min(mapped.start);
-        }
         if let alloc::collections::btree_map::Entry::Vacant(slot) = inner.mapped_files.entry(file_id) {
             slot.insert(Mapped::register(spare.take().expect("taken once"), self));
         }
@@ -1639,7 +1642,7 @@ impl AddressSpace {
         for vma in inner.vmas.iter() {
             let pages = vma_charged_len(vma, stack) / PAGE_SIZE;
             size = size.saturating_add(pages);
-            if is_stack_vma(vma, stack.bottom) || is_data_vma(vma, stack.bottom) {
+            if vma.is_stack || is_data_vma(vma) {
                 data_stack = data_stack.saturating_add(pages);
             }
             let anon_shared = matches!(vma.backing, Backing::Anonymous { shared: true });
@@ -1795,12 +1798,22 @@ impl AddressSpace {
             };
         }
 
+        // Enforce `RLIMIT_AS` before extending the committed stack low-water mark
+        // (Linux v6.12 `mm/mmap.c::acct_stack_growth` -> `may_expand_vm` -> SIGSEGV).
+        if vma.is_stack && page_va.as_u64() < inner.stack_committed {
+            let grow = inner.stack_committed - page_va.as_u64();
+            let limits = VmLimits { rlimit_as: self.rlimit_as.load(Ordering::Acquire), ..VmLimits::UNLIMITED };
+            if inner.vmas.check_expand(limits, inner.stack_bounds(), grow, false, None).is_err() {
+                return FaultResult::Invalid;
+            }
+        }
+
         // SAFETY: Lock 1 is held and this valid anonymous leaf is missing.
         if let Err(err) = unsafe { map_zeroed_user_page(self.root, page_va, prot_to_attrs(vma.prot)) } {
             return map_error_fault(err);
         }
-        if is_stack_vma(&vma, inner.stack_bottom) {
-            inner.stack_committed = inner.stack_committed.min(page_va.as_u64());
+        if vma.is_stack && page_va.as_u64() < inner.stack_committed {
+            inner.stack_committed = page_va.as_u64();
         }
         FaultResult::Resolved
     }

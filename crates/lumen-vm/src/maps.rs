@@ -304,8 +304,20 @@ mod tests {
     fn shared_anonymous_maps_use_s() {
         let vmas = [
             anon(0x10000, 0x11000, RW),
-            Vma { start: 0x12000, end: 0x13000, prot: RW, backing: Backing::Anonymous { shared: true } },
-            Vma { start: 0x14000, end: 0x15000, prot: Prot::NONE, backing: Backing::Anonymous { shared: true } },
+            Vma {
+                start: 0x12000,
+                end: 0x13000,
+                prot: RW,
+                backing: Backing::Anonymous { shared: true },
+                is_stack: false,
+            },
+            Vma {
+                start: 0x14000,
+                end: 0x15000,
+                prot: Prot::NONE,
+                backing: Backing::Anonymous { shared: true },
+                is_stack: false,
+            },
         ];
         assert_eq!(
             maps(&vmas, &LAYOUT),
@@ -320,6 +332,7 @@ mod tests {
             end: USER_STACK_TOP,
             prot: RW,
             backing: Backing::Anonymous { shared: true },
+            is_stack: true,
         };
         let line = maps([&stack], &LAYOUT);
         assert!(line.contains(" rw-s 00000000 00:00 0"));
@@ -341,7 +354,7 @@ mod tests {
     }
 
     fn anon(start: u64, end: u64, prot: Prot) -> Vma {
-        Vma { start, end, prot, backing: Backing::Anonymous { shared: false } }
+        Vma { start, end, prot, backing: Backing::Anonymous { shared: false }, is_stack: false }
     }
 
     fn file(start: u64, end: u64, prot: Prot, offset: u64, shared: bool) -> Vma {
@@ -350,7 +363,7 @@ mod tests {
 
     fn file_id(file_id: u64, start: u64, end: u64, prot: Prot, offset: u64, shared: bool) -> Vma {
         let fm = FileMapping { file_id, offset, shared, may_write: !shared };
-        Vma { start, end, prot, backing: Backing::File(fm) }
+        Vma { start, end, prot, backing: Backing::File(fm), is_stack: false }
     }
 
     /// Files 7 and 1 resolve; any other id to nothing.

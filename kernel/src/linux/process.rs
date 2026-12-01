@@ -780,10 +780,6 @@ impl Groups {
         gids.sort_unstable();
         Self(Arc::from(gids))
     }
-
-    pub fn as_slice(&self) -> &[u32] {
-        &self.0
-    }
 }
 
 impl core::ops::Deref for Groups {
@@ -863,7 +859,14 @@ impl Process {
     /// Read or atomically replace one per-process resource limit, enforcing
     /// that raising the hard limit requires root (`is_root`, else `EPERM`).
     pub fn rlimit_checked(&self, kind: RlimitKind, new: Option<Rlimit>, is_root: bool) -> Result<Rlimit, u32> {
-        self.signal.lock().rlimits.exchange(kind, new, is_root)
+        let old = self.signal.lock().rlimits.exchange(kind, new, is_root)?;
+        if kind == RlimitKind::As
+            && let Some(new) = new
+            && let Some(mm) = self.address_space()
+        {
+            mm.set_rlimit_as(new.soft());
+        }
+        Ok(old)
     }
 
     /// Snapshot `RLIMIT_AS` and `RLIMIT_DATA` for virtual-memory growth checks.

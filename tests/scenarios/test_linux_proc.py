@@ -628,7 +628,12 @@ def test_rlimit_as_data_and_fsize(boot, tmp_path):
     m.expect(r"lumen> ", 60)
     warm_up(m)
     for attempt in range(2):
-        out = run(m, "linux /usr/local/bin/m9_proc b3-rlimit", 120)
+        out = run(
+            m,
+            "linux /usr/local/bin/m9_proc b3-rlimit",
+            120,
+            allow=r"WARN  user: pid \d+: killed by signal 11: trap 14\b",
+        )
         assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
             "rlimit-get-set-prlimit",
             "rlimit-as",
@@ -638,6 +643,10 @@ def test_rlimit_as_data_and_fsize(boot, tmp_path):
             "groups",
         ], out
         assert "FAIL" not in out, out
+        segv_warns = [
+            line for line in out.logs if re.search(r"killed by signal 11: trap 14\b", line)
+        ]
+        assert len(segv_warns) == 1, out.logs
         if attempt == 0:
             assert "linux: /usr/local/bin/m9_proc exit=0 " in out, out
         else:

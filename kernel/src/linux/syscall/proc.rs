@@ -228,7 +228,7 @@ fn getgroups(size: i32, list: UserPtr) -> Result<u64, u32> {
         return Err(errno::EINVAL);
     }
     if count > 0 {
-        copy_to_user(list.addr(), groups.as_slice().as_bytes()).map_err(CopyError::to_errno)?;
+        copy_to_user(list.addr(), groups.as_bytes()).map_err(CopyError::to_errno)?;
     }
     Ok(count as u64)
 }
@@ -505,17 +505,17 @@ mod tests {
                 kassert_eq!(call(general::__NR_setgroups, [1, va, 0, 0, 0, 0]), neg_errno(errno::EINVAL));
                 kassert_eq!(setgroups(0, at::reg(0), false), Err(errno::EPERM));
                 // Previous valid list stays intact after all failures.
-                kassert_eq!(current_process().groups().as_slice(), &[7, 7, 42, 100]);
+                kassert_eq!(&*current_process().groups(), &[7, 7, 42, 100]);
 
                 // 4. Fork inherits groups (sharing Arc); mutating child leaves parent untouched.
                 process::in_test_child(|_| {
                     let me = current_process();
-                    kassert_eq!(me.groups().as_slice(), &[7, 7, 42, 100]);
+                    kassert_eq!(&*me.groups(), &[7, 7, 42, 100]);
                     me.set_groups(Groups::new(alloc::vec![999]));
-                    kassert_eq!(me.groups().as_slice(), &[999]);
+                    kassert_eq!(&*me.groups(), &[999]);
                     Ok(())
                 })?;
-                kassert_eq!(current_process().groups().as_slice(), &[7, 7, 42, 100]);
+                kassert_eq!(&*current_process().groups(), &[7, 7, 42, 100]);
 
                 // 5. Round-trip 2000 unsorted gids (exercises multi-page user copy and sorting).
                 const N: usize = 2000;
@@ -601,9 +601,102 @@ mod tests {
                 let planned = crate::linux::exec::Exec::from_path("/tmp/b3-exec-as").map_err(|_| "plan exec")?;
                 let big_stack = lumen_vm::StackSize::from_rlimit(u64::MAX);
                 let (loaded, _) = planned
-                    .load_with_stack_and_as_limit(&[b"b3"], &[], b"/tmp/b3-exec-as", big_stack, 16 * P)
-                    .map_err(|_| "exec with 256 MiB stack reservation under 16P RLIMIT_AS")?;
+                    .load_with_stack(&[b"b3"], &[], b"/tmp/b3-exec-as", big_stack, 64 * P)
+                    .map_err(|_| "exec with 256 MiB stack reservation under 64P RLIMIT_AS")?;
+                let loaded = alloc::sync::Arc::new(loaded);
+                // MAP_FIXED 1 page deep inside the uncommitted stack reservation does NOT lower
+                // `stack_committed` or subtract uncommitted pages in `overlap_bytes`:
+                // 0-page AS headroom refuses (-ENOMEM), 2-page headroom accepts (+1 statm size)
+                // and leaves room for a further 1-page mmap.
+                let s0 = loaded.statm().size;
+                let deep = lumen_vm::USER_STACK_TOP - 4 * 1024 * 1024;
+                let tight0 = lumen_vm::VmLimits { rlimit_as: s0 * P, ..lumen_vm::VmLimits::UNLIMITED };
+                kassert!(
+                    loaded
+                        .mmap_anon_with_limits(
+                            deep,
+                            P,
+                            lumen_vm::Prot::READ | lumen_vm::Prot::WRITE,
+                            flags_priv | u64::from(general::MAP_FIXED),
+                            tight0,
+                        )
+                        .is_err()
+                );
+                let tight2 = lumen_vm::VmLimits { rlimit_as: (s0 + 2) * P, ..lumen_vm::VmLimits::UNLIMITED };
+                kassert_eq!(
+                    loaded.mmap_anon_with_limits(
+                        deep,
+                        P,
+                        lumen_vm::Prot::READ | lumen_vm::Prot::WRITE,
+                        flags_priv | u64::from(general::MAP_FIXED),
+                        tight2,
+                    ),
+                    Ok(deep)
+                );
+                kassert_eq!(loaded.statm().size, s0 + 1);
+                let extra = loaded
+                    .mmap_anon_with_limits(0, P, lumen_vm::Prot::READ, flags_priv, tight2)
+                    .map_err(|_| "extra 1-page mmap after MAP_FIXED in stack")?;
+                kassert_eq!(loaded.statm().size, s0 + 2);
+                loaded.munmap(extra, P).map_err(|_| "unmap extra")?;
+                loaded.munmap(deep, P).map_err(|_| "unmap deep")?;
+
+                // Demand stack growth below `stack_committed` grows `statm.size` by >= 64 pages,
+                // is preserved across `fork_copy`, and fails (`FaultResult::Invalid` -> SIGSEGV)
+                // when growth would exceed `RLIMIT_AS`.
+                let s_before_grow = loaded.statm().size;
+                loaded.set_rlimit_as(u64::MAX);
+                let grow_target = lumen_vm::USER_STACK_TOP - (32 + 4 + 64) * P;
+                kassert_eq!(
+                    loaded.handle_page_fault(grow_target, (1 << 1) | (1 << 2)),
+                    crate::mm::user_vm::FaultResult::Resolved
+                );
+                let s_grown = loaded.statm().size;
+                kassert!(s_grown >= s_before_grow + 64);
+                let forked = loaded.fork_copy().map_err(|_| "fork_copy stack_committed")?;
+                kassert_eq!(forked.statm().size, s_grown);
+                forked.teardown();
+                loaded.set_rlimit_as(s_grown * P);
+                kassert_eq!(
+                    loaded.handle_page_fault(grow_target - P, (1 << 1) | (1 << 2)),
+                    crate::mm::user_vm::FaultResult::Invalid
+                );
+                kassert_eq!(loaded.statm().size, s_grown);
                 loaded.teardown();
+
+                // 1c. Two-RW-segment ELF `elf_data_len` matches Linux `load_elf_binary`
+                //     (`max(p_vaddr + p_filesz) - max(p_vaddr)` = 0x300, not min-to-max 0x7300).
+                {
+                    use lumen_elf::loader::{ET_EXEC, PF_R, PF_W, PF_X, PT_LOAD};
+                    let two_rw = crate::user::build_elf_with_phdrs(
+                        ET_EXEC,
+                        0x40_1000,
+                        &[
+                            (PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 0x100, 0x100),
+                            (PT_LOAD, PF_R | PF_W, 0x2000, 0x40_2000, 0x200, 0x200),
+                            (PT_LOAD, PF_R | PF_W, 0x3000, 0x40_9000, 0x300, 0x300),
+                        ],
+                        0x4000,
+                        &[(0x1000, &[0x90, 0xc3]), (0x2000, b"D1"), (0x3000, b"D2")],
+                    );
+                    let plan = lumen_elf::loader::LoadedElf::parse(&two_rw).map_err(|_| "parse two_rw")?;
+                    let img = crate::mm::user_vm::ElfImage {
+                        plan: &plan,
+                        source: &crate::mm::user_vm::ImageSource::Bytes(alloc::borrow::Cow::Borrowed(&two_rw)),
+                        file: None,
+                    };
+                    let (rw_space, prog) =
+                        crate::mm::user_vm::AddressSpace::from_images(img, None, &[b"t"], &[], b"t", [0; 16])
+                            .map_err(|_| "load two_rw")?;
+                    let init_brk = prog.initial_brk;
+                    // Map 1 heap page first so sub-page `brk` moves test `check_data_rlimit` directly.
+                    kassert_eq!(rw_space.brk_with_limits(init_brk + P, lumen_vm::VmLimits::UNLIMITED), init_brk + P);
+                    let lim_800 =
+                        lumen_vm::VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 0x800, rlimit_data_max: 0x800 };
+                    kassert_eq!(rw_space.brk_with_limits(init_brk + 0x500, lim_800), init_brk + 0x500);
+                    kassert_eq!(rw_space.brk_with_limits(init_brk + 0x501, lim_800), init_brk + 0x500);
+                    rw_space.teardown();
+                }
                 kassert_eq!(set_rlim_sys(general::RLIMIT_AS, u64::MAX, u64::MAX)?, 0);
 
                 // 2. RLIMIT_DATA enforced on private writable anon & file-backed mmap, brk, and mremap helper;
@@ -703,8 +796,9 @@ mod tests {
                 drain_xfsz();
                 kassert_eq!(sys_close(app_fd), 0);
 
-                // SIGXFSZ is process-directed: blocked on caller, queued to the process's
-                // shared queue so an unblocked sibling thread sees it pending.
+                // SIGXFSZ is process-directed with `SEND_SIG_NOINFO` (`SI_USER`, `si_pid` = tgid):
+                // blocked on caller, queued to the process's shared queue so an unblocked sibling
+                // sees it pending, and dequeuing on caller yields `SI_USER` + caller's pid.
                 set_current_action(Signal::XFSZ, KernelSigaction { handler: 0x1000, ..Default::default() });
                 let sibling = process::add_ktest_thread(&current_process())?;
                 let sibling_tid = sibling.tid();
@@ -712,11 +806,25 @@ mod tests {
                 let write_res = sys_write(fd, at::reg(buf_va), 1);
                 let after_sibling = current_process().thread_pending_signals(sibling_tid);
                 process::remove_ktest_thread(&sibling);
+                set_current_blocked(Blocked::EMPTY);
+                let deliv = current_process().next_signal(process::current_thread().tid());
+                set_current_blocked(Blocked::new(SigSet::of(&[Signal::XFSZ])));
                 set_current_action(Signal::XFSZ, KernelSigaction::default());
                 drain_xfsz();
                 kassert_eq!(write_res, neg_errno(errno::EFBIG));
                 kassert_eq!(before_sibling.0 & xfsz_bit, 0);
                 kassert_eq!(after_sibling.0 & xfsz_bit, xfsz_bit);
+                let process::Delivery::Handler(h) = deliv else {
+                    return Err("expected SIGXFSZ handler delivery");
+                };
+                kassert_eq!(h.info.signal(), Signal::XFSZ);
+                let raw = h.info.bytes();
+                let si_code = i32::from_le_bytes(raw[8..12].try_into().unwrap());
+                let si_pid = u32::from_le_bytes(raw[16..20].try_into().unwrap());
+                let si_uid = u32::from_le_bytes(raw[20..24].try_into().unwrap());
+                kassert_eq!(si_code, general::SI_USER as i32);
+                kassert_eq!(si_pid, current_process().pid());
+                kassert_eq!(si_uid, 0);
 
                 // truncate / ftruncate: exact limit OK, past limit -EFBIG + SIGXFSZ, shrink and
                 // same-size truncate from above limit OK without SIGXFSZ.

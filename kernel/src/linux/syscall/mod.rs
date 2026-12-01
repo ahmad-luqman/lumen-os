@@ -149,21 +149,32 @@ pub(super) fn is_fsize_limited(inode: &dyn lumen_vfs::VfsInode) -> bool {
     inode.inode_type() == lumen_vfs::InodeType::File && inode.dev_id() != lumen_vfs::DevId::PROCFS
 }
 
+/// Current finite soft `RLIMIT_FSIZE` for `inode`, or `None` when exempt
+/// (non-regular, procfs) or unlimited.
+fn fsize_limit(inode: &dyn lumen_vfs::VfsInode) -> Option<u64> {
+    if !is_fsize_limited(inode) {
+        return None;
+    }
+    let limit = current_process().fsize_soft();
+    (limit != u64::MAX).then_some(limit)
+}
+
+/// Queue process-directed `SIGXFSZ` and return `EFBIG`.
+fn xfsz() -> u32 {
+    crate::linux::process::send_current_process_signal(lumen_signal::Signal::XFSZ);
+    errno::EFBIG
+}
+
 /// Enforce `RLIMIT_FSIZE` at `(pos, count)` (Linux v6.12
 /// `generic_write_check_limits`, without a zero-count bypass so callers like
 /// `copy_file_range` still fail with `SIGXFSZ` + `-EFBIG` when `len == 0` and
 /// `pos >= limit`).
 pub(super) fn fsize_check_limits(inode: &dyn lumen_vfs::VfsInode, pos: u64, count: u64) -> Result<u64, u32> {
-    if !is_fsize_limited(inode) {
+    let Some(limit) = fsize_limit(inode) else {
         return Ok(count);
-    }
-    let limit = current_process().fsize_soft();
-    if limit == u64::MAX {
-        return Ok(count);
-    }
+    };
     if pos >= limit {
-        crate::linux::process::send_current_process_signal(lumen_signal::Signal::XFSZ);
-        return Err(errno::EFBIG);
+        return Err(xfsz());
     }
     Ok(count.min(limit - pos))
 }
@@ -179,17 +190,15 @@ pub(super) fn fsize_write_budget(
     count: u64,
     pos: impl FnOnce() -> Result<u64, u32>,
 ) -> Result<u64, u32> {
-    if count == 0 || !is_fsize_limited(inode) {
-        return Ok(count);
+    if count == 0 {
+        return Ok(0);
     }
-    let limit = current_process().fsize_soft();
-    if limit == u64::MAX {
+    let Some(limit) = fsize_limit(inode) else {
         return Ok(count);
-    }
+    };
     let pos = pos()?;
     if pos >= limit {
-        crate::linux::process::send_current_process_signal(lumen_signal::Signal::XFSZ);
-        return Err(errno::EFBIG);
+        return Err(xfsz());
     }
     Ok(count.min(limit - pos))
 }
@@ -200,17 +209,15 @@ pub(super) fn fsize_write_budget(
 /// queues process-directed `SIGXFSZ` and returns `Err(EFBIG)`. Shrinking or
 /// staying at/below the limit succeeds without signalling.
 pub(super) fn check_fsize_newsize(inode: &dyn lumen_vfs::VfsInode, new_size: u64) -> Result<(), u32> {
-    if !is_fsize_limited(inode) {
+    let Some(limit) = fsize_limit(inode) else {
         return Ok(());
-    }
-    let limit = current_process().fsize_soft();
-    if limit == u64::MAX || new_size <= limit {
+    };
+    if new_size <= limit {
         return Ok(());
     }
     let cur_size = inode.stat().map_err(lumen_vfs::VfsError::to_errno)?.size;
     if new_size > cur_size {
-        crate::linux::process::send_current_process_signal(lumen_signal::Signal::XFSZ);
-        return Err(errno::EFBIG);
+        return Err(xfsz());
     }
     Ok(())
 }

@@ -267,11 +267,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   found under the lock; the images' maps names, `ImageFile`s recorded by
   `commit_loaded_elf` and trimmed by unmaps; `format_maps`; `Statm` (`Display`)
   and `statm` (resident/shared/text/data+stack pages, counting `PROT_NONE`
-  leaves as resident, `text_pages` from `PF_X` ELF segments, stack charged by
-  its `stack_committed` low-water mark),
-  `from_images_with_stack_and_as_limit`, `mmap_anon_with_limits`/
-  `map_anon_at_with_limits`/`mmap_file_with_limits`/`mprotect_with_limits`/
-  `brk_with_limits`/`check_mremap_limits` (#598);
+  leaves as resident, `text_pages` from `PF_X` ELF segments, stack reservation
+  charged by its `stack_committed` low-water mark with 128 KiB initial expansion
+  and `rlimit_as`-checked demand stack growth), `set_rlimit_as`,
+  `mmap_anon_with_limits`/`map_anon_at_with_limits`/`mmap_file_with_limits`/
+  `mprotect_with_limits`/`brk_with_limits`/`check_mremap_limits` (#598);
   `release_order`, the ktests' unmap-order recorder).
   `trace.rs`: trace rings (one per CPU), event kinds, `ktrace!`, the boot timeline
   (`Timeline`), and X-ray's rings (#198: one per CPU; typed recorders for run-queue
@@ -545,8 +545,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `linux/process.rs` processes and threads (#372, #379, #380, #381, #382,
   #384, #385, #387, #388, #389, #391), with child modules enforcing owner
   privacy: `Process` (a thread group: pid, `mm`, `files`, `fs`, `signal`,
-  `exe_path`, console state, `exit`, each written only through its owner
-  methods such as `record_exit`), `UserThread` (a tid, its process,
+  `exe_path`, `groups` (`Groups(Arc<[u32]>)` with `Deref<[u32]>`, immutable
+  ascending-sorted supplementary gids refcount-bumped on read and shared on
+  fork, kept on exec, #598), console state, `exit`, each written only through
+  its owner methods such as `record_exit`), `UserThread` (a tid, its process,
   `clear_child_tid`, robust list; held in the scheduler thread's
   `UserThreadState::linux`, so a syscall finds it lock-free through
   `current_thread`/`current_process`), `KernelFile` (`id()` exposing
@@ -575,9 +577,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   Linux resources, #598) read and replaced through `Process::rlimit`/
   `Process::rlimit_checked` (`Rlimit`, `RlimitKind`), with `Process::nofile_soft`
   (bounding fd allocation and `poll`'s `nfds`, #435), `Process::vm_limits`,
-  `Process::fsize_soft` and `Process::memlock_soft` (#598); `Groups(Arc<[u32]>)`
-  and `Process::groups`/`set_groups` (immutable ascending-sorted supplementary
-  gids, refcount-bumped on read and shared on fork, kept on exec, #598)),
+  `Process::fsize_soft` and `Process::memlock_soft` (#598)),
   `lookup`/`lookup_thread`/`lookup_task_process`/`process_statm` (#598), `fork_current`, `de_thread` (#381, #382),
   `register_current` and `take_current` (a run's takedown in the design's
   exit order: detach, unlink, release `mm`/`files`/`fs`, then the tree, its
@@ -1090,9 +1090,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   anonymous (private or shared, `Backing::Anonymous { shared }`, #375) or
   file-backed (`Backing`, `Backing::is_shared`, `FileMapping`), the `VmaMap` (sorted
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
-  `unmap`, `protect`/`protect_with_limits`, coalescing, `VmLimits`, `StackBounds`,
-  `is_data_mapping`/`is_data_vma`/`vma_charged_len`, `check_expand`,
-  `check_mremap_growth`, #598), the `Brk` cursor (`set`/`set_with_limits`, `with_limit_and_data`, #598), and `maps`
+  `map_stack` (`Vma::is_stack`), `unmap`, `protect`/`protect_with_limits`, coalescing,
+  `VmLimits`, `StackBounds`, `is_data_mapping`/`is_data_vma`/`charged_start`/`vma_charged_len`,
+  `check_expand`, `check_mremap_growth`, #598), the `Brk` cursor (`set`/`set_with_limits`,
+  `with_limit_and_data`, #598), and `maps`
   (`write_maps`: `/proc/<pid>/maps` lines, the heap split at the break's
   edges, `[heap]`/`[stack]`, a file's device, inode and path (its bytes,
   each newline as `\012`, #268), names padded as Linux's `seq_pad`; `ImageRange`, an ELF image's named pages:

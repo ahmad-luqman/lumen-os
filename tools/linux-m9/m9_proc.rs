@@ -933,6 +933,7 @@ const RLIM_NLIMITS: u64 = 16;
 const PROT_NONE: u64 = 0;
 const MAP_FIXED: u64 = 0x10;
 const EFBIG: i64 = -27;
+const SIGSEGV: u64 = 11;
 const SIGXFSZ: u64 = 25;
 
 #[repr(C)]
@@ -1141,7 +1142,22 @@ fn check_rlimit_as() -> R {
             "mmap after munmap",
             sys(SYS_MMAP, [0, (2 * PAGE_SIZE) as u64, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, (-1i64) as u64, 0]),
         )? as u64;
-        eq("munmap va2", sys(SYS_MUNMAP, [va2, (2 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)
+        eq("munmap va2", sys(SYS_MUNMAP, [va2, (2 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)?;
+
+        // Stack growth past tight RLIMIT_AS delivers SIGSEGV (Linux acct_stack_growth).
+        let child = ok("fork stack-as", sys(SYS_FORK, [0; 6]))?;
+        if child == 0 {
+            let anchor = 0u8;
+            let probe = (&anchor as *const u8 as usize).wrapping_sub(64 * PAGE_SIZE) as *mut u8;
+            // SAFETY: `probe` lies inside the 8 MiB stack reservation, 256 KiB below `sp`
+            // (past the 128 KiB initial expansion + 4-page RLIMIT_AS headroom); touching it
+            // triggers demand stack growth which fails RLIMIT_AS with SIGSEGV.
+            unsafe { core::ptr::write_volatile(probe, 1) };
+            exit_group(0);
+        }
+        let mut status: i32 = 0;
+        eq("wait4 stack-as child", sys(SYS_WAIT4, [child as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), child)?;
+        eq("child killed by SIGSEGV on stack growth", i64::from(status & 0x7f), SIGSEGV as i64)
     })();
 
     let _ = sys(SYS_SETRLIMIT, [RLIMIT_AS, &orig as *const Rlimit64 as u64, 0, 0, 0, 0]);

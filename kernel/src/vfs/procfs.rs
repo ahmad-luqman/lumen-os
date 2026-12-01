@@ -1740,9 +1740,10 @@ crate::ktest!(
                 let st = loaded.statm();
                 loaded.teardown();
                 kassert_eq!(st.text, 1);
-                // 3 pages (code memsz) + 1 page (ro) + initial committed stack (<< 2048-page reservation).
-                kassert!(st.size > 4 && st.size < 32);
-                kassert!(st.data_stack > 0 && st.data_stack < 32);
+                // 3 pages (code memsz) + 1 page (ro) + initial 128 KiB (32 pages) + eager stack
+                // (far smaller than the 2048-page 8 MiB stack reservation).
+                kassert!(st.size >= 36 && st.size < 64);
+                kassert!(st.data_stack >= 32 && st.data_stack < 64);
             }
 
             // Zombie returns "0 0 0 0 0 0 0\n"; reaped returns NoEnt.

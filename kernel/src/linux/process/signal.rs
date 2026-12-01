@@ -948,16 +948,22 @@ pub fn current_pending() -> SigSet {
     SigSet(pending.0 & thread.blocked.set().0)
 }
 
+/// Build Linux `SEND_SIG_NOINFO` siginfo (`si_code = SI_USER`, `si_pid = pid`,
+/// `si_uid = 0`, as `send_sig` -> `do_send_sig_info` produces).
+fn self_siginfo(sig: Signal, pid: u32) -> SigInfo {
+    debug_assert!(!sig.is_realtime());
+    let mut bytes = [0; 128];
+    bytes[8..12].copy_from_slice(&(general::SI_USER as i32).to_le_bytes());
+    bytes[16..20].copy_from_slice(&pid.to_le_bytes());
+    // Lumen currently has only uid 0, as sys_kill's sender_info does.
+    SigInfo::from_user(sig, bytes)
+}
+
 /// Queue a standard signal on the calling thread (`SIGPIPE` from `pipe_write`),
 /// honouring `SIG_IGN` and the thread's blocked mask (Linux `send_sig`).
 pub fn send_current_signal(sig: Signal) {
     let me = current_thread();
-    debug_assert!(!sig.is_realtime());
-    let mut bytes = [0; 128];
-    bytes[8..12].copy_from_slice(&(general::SI_USER as i32).to_le_bytes());
-    bytes[16..20].copy_from_slice(&me.process().pid().to_le_bytes());
-    // Lumen currently has only uid 0, as sys_kill's sender_info does.
-    let info = SigInfo::from_user(sig, bytes);
+    let info = self_siginfo(sig, me.process().pid());
     me.process()
         .signal
         .lock()
@@ -967,14 +973,11 @@ pub fn send_current_signal(sig: Signal) {
 
 /// Queue a process-directed standard signal on the calling thread's process
 /// (`SIGXFSZ` from `RLIMIT_FSIZE`, matching Linux v6.12 `send_sig` ->
-/// `send_sig_info` -> `do_send_sig_info(..., PIDTYPE_TGID)`).
+/// `send_sig_info(SEND_SIG_NOINFO)` -> `do_send_sig_info(..., PIDTYPE_TGID)`).
 pub fn send_current_process_signal(sig: Signal) {
     let me = current_process();
-    debug_assert!(!sig.is_realtime());
-    me.signal
-        .lock()
-        .send(None, SigInfo::new(sig, general::SI_KERNEL as i32), SenderClass::SiUser)
-        .expect("process-directed standard signal cannot fail");
+    let info = self_siginfo(sig, me.pid());
+    me.signal.lock().send(None, info, SenderClass::SiUser).expect("process-directed standard signal cannot fail");
 }
 
 crate::ktest!(
