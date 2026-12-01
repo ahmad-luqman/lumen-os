@@ -574,7 +574,7 @@ def test_posix_shm_failure_releases_peer(boot, tmp_path, stage, failure):
 
 def test_m9_small_syscalls(boot, tmp_path):
     """M9 C7 (#484): sendfile, copy_file_range, getresuid/getresgid,
-    madvise(MADV_FREE), CPU-time clocks, and membarrier(0x10) staying -ENOSYS;
+    madvise(MADV_FREE/MADV_DONTNEED), CPU-time clocks, and membarrier(0x10) staying -ENOSYS;
     capget/capset (#537); and /proc/<pid>/{uid_map,gid_map,ns/net} as Linux
     v6.12 answers them (#549)."""
     m = boot_with_virtio_rng(
@@ -583,13 +583,9 @@ def test_m9_small_syscalls(boot, tmp_path):
     m.expect(r"lumen> ", 60)
     warm_up(m)
     for attempt in range(2):
-        # First run triggers one-time WARN lines for unsupported madvise advices;
-        # second run must emit none (proving once-per-boot-per-advice suppression).
-        allow = (
-            r"WARN  linux: madvise: unsupported advice \d+ \(returning -EINVAL until M10\)"
-            if attempt == 0
-            else None
-        )
+        # First run triggers the one-time WARN for unknown madvise advice;
+        # second run must emit none (proving once-per-boot suppression).
+        allow = r"WARN  linux: unsupported madvise advice=32767" if attempt == 0 else None
         out = run(m, "linux /usr/local/bin/m9_proc small-syscalls", 120, allow=allow)
         assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
             "sendfile-pipe",
@@ -606,14 +602,13 @@ def test_m9_small_syscalls(boot, tmp_path):
         if attempt == 0:
             assert "linux: /usr/local/bin/m9_proc exit=0 " in out, out
             madvise_warns = [
-                line for line in out.logs if "WARN  linux: madvise: unsupported advice " in line
+                line for line in out.logs if "WARN  linux: unsupported madvise advice=" in line
             ]
-            assert any("advice 4 " in line for line in madvise_warns), out.logs
-            assert any("advice 0 " in line for line in madvise_warns), out.logs
-            assert len(madvise_warns) == 2, out.logs
+            assert len(madvise_warns) == 1, out.logs
+            assert "advice=32767" in madvise_warns[0], out.logs
         else:
             assert re.search(r"linux: /usr/local/bin/m9_proc exit=0 leaked_frames=0\b", out), out
-            assert not any("madvise:" in line for line in out.logs), out.logs
+            assert not any("unsupported madvise advice=" in line for line in out.logs), out.logs
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
 
