@@ -96,7 +96,9 @@ jobs:
         timeout-minutes: 2
         env:
           GH_TOKEN: ${{ github.token }}
-        run: tools/mirror-alpine-packages.sh check
+        run: |
+          tools/mirror-alpine-packages.sh check
+          tools/mirror-alpine-packages.sh check tools/alpine-runtimes.lock
 
       # Alpine developer image (#344): tests/harness/test_rootfs_dev.py and
       # tests/harness/test_netfix.py check the locked packages and built image.

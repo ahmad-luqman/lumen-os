@@ -1,0 +1,9 @@
+[package]
+name = "census"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+census-mac = { path = "mac" }
+census-dep = "=1.0.0"
+
+[workspace]

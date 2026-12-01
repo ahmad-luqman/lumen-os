@@ -449,3 +449,31 @@ tests = [
     "harness:test_ci_config::test_m10_census_workflow_and_workloads",
     "harness:test_ci_config::test_census_report_step_uses_matrix_paths_and_propagates_failure[*]",
 ]
+
+[[feature]]
+name = "M10 runtime image tooling (#581): deterministic fixture image, package pins and pinned offline sources; apk hashes, install scripts and full image checked by the feasibility workflow (path-triggered and dispatch)"
+milestone = "M10"
+tests = [
+    "harness:test_rootfs_runtimes::test_runtime_image_builds_the_same_twice",
+    "harness:test_rootfs_runtimes::test_runtime_lock_pins_every_package",
+    "harness:test_rootfs_runtimes::test_offline_sources_are_pinned",
+    "harness:test_rootfs_runtimes::test_runtime_fetch_uses_separate_lock_and_directory",
+    "harness:test_rootfs_runtimes::test_runtime_kernel_measurement[*]",
+    "harness:test_rootfs_runtimes::test_runtime_package_list_and_diagnostics",
+    "harness:test_rootfs_runtimes::test_handled_scripts_name_only_locked_packages",
+    "harness:test_ci_config::test_runtime_feasibility_workflow_is_offline_and_path_triggered",
+    "harness:test_rootfs_runtimes::test_npm_gzip_uses_stored_blocks",
+    "harness:test_rootfs_runtimes::test_stage_verifies_before_creating_destination",
+    "harness:test_rootfs_runtimes::test_stage_refuses_existing_destination",
+    "harness:test_rootfs_runtimes::test_sources_refuse_unknown_files[*]",
+    "harness:test_rootfs_runtimes::test_committed_lock_header_round_trip[*]",
+    "harness:test_rootfs_runtimes::test_runtime_stage_missing_package_names_runtime_target",
+    "harness:test_rootfs_runtimes::test_runtime_timeout_kills_group_and_records_failure",
+    "harness:test_rootfs_runtimes::test_feasibility_setup_failures_keep_rows_and_logs[*]",
+    "harness:test_rootfs_runtimes::test_script_equality_is_per_locked_version",
+    "harness:test_rootfs_runtimes::test_vmpeak_sampling_reports_read_failures",
+    "harness:test_rootfs_runtimes::test_make_uses_locked_source_list",
+    "harness:test_rootfs_dev::test_mirror_accepts_runtime_lock_without_local_apks",
+    "harness:test_rootfs_dev::test_mirror_upload_accepts_runtime_lock_and_directory[*]",
+    "harness:test_ci_config::test_runtime_workflow_covers_image_inputs_and_failure_reporting",
+]

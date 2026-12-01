@@ -137,6 +137,15 @@ check_debugfs_err() {
 # Normalize staged entry mtimes bottom-up in place (E2FSPROGS_FAKE_TIME does not rewrite `-d` mtimes).
 find "$STAGE" -depth -print0 | xargs -0 env TZ=UTC0 touch -h -t "$FIXED_TOUCH_TS"
 
+# mke2fs -d copies lstat modes: Linux symlinks are always 0777, but macOS
+# symlink creation honours umask and needs lchmod (chmod -h) to normalize them.
+# Probe support outside STAGE; older GNU chmod has no -h and Linux cannot
+# change a symlink's mode anyway (its symlinks are always 0777), so Linux stays a no-op.
+ln -s missing "$DBG_DIR/symlink-mode-probe"
+if chmod -h 0777 "$DBG_DIR/symlink-mode-probe" 2>/dev/null; then
+    find "$STAGE" -type l -exec chmod -h 0777 {} +
+fi
+
 MKE2FS_ARGS=(-q -F -t ext4 -b 4096 -I 256)
 if [[ -n "$INODES" ]]; then
     MKE2FS_ARGS+=(-N "$INODES")

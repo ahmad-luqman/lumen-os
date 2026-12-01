@@ -1,13 +1,14 @@
 #!/usr/bin/env bash
-# The durable mirror of the Alpine developer image's packages: every .apk
-# tools/alpine-packages.lock has pinned, as an asset of this repository's
+# The durable mirror of the selected Alpine lock (developer lock by default), as an asset of this repository's
 # `alpine-apk-mirror` GitHub release (a prerelease), named <sha256>.apk and
 # labelled with the package's file name. dl-cdn keeps only a package's newest
 # -rN build, so a locked file can vanish from it; the fetch
 # (tools/fetch-alpine-packages.sh) falls back to this release after dl-cdn.
 #
-#   tools/mirror-alpine-packages.sh check    every locked file is an asset (CI runs this)
-#   tools/mirror-alpine-packages.sh upload   upload the missing ones (the lead, after a lock change)
+#   tools/mirror-alpine-packages.sh check|upload [lock [apk-dir]]
+# Default lock: tools/alpine-packages.lock; apk-dir: build/deps/alpine-packages
+# or build/deps/alpine-runtimes, selected by the lock.
+# check reads only release metadata and HTTP headers; upload uses local APKs.
 #
 # An asset counts only when GitHub says its upload finished (`state`
 # "uploaded") and its `digest` is the sha256 its name gives. A locked file's
@@ -19,7 +20,8 @@
 # headers of the first locked file anonymously, at the URL the fetch uses
 # (DURABLE_MIRROR, read from tools/fetch-alpine-packages.sh), so a release
 # listed but not downloadable fails too. `upload` takes the files from
-# build/deps/alpine-packages/ (`make deps-dev` first): it finds the locked
+# the apk dir (default per lock; `make deps-dev` or `make deps-runtimes`
+# first): it finds the locked
 # files the release lacks, checks every one of them against the lock's sha256
 # before uploading any, creates the release if there is none, uploads each
 # from a staged copy whose sha256 it checked, and ends with `check`'s pass
@@ -35,8 +37,14 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-LOCK="$ROOT/tools/alpine-packages.lock"
-DIR="$ROOT/build/deps/alpine-packages"
+LOCK=${2:-$ROOT/tools/alpine-packages.lock}
+APK_DEFAULT=alpine-packages
+[[ "$LOCK" != *alpine-runtimes.lock ]] || APK_DEFAULT=alpine-runtimes
+DIR=${3:-$ROOT/build/deps/$APK_DEFAULT}
+UPLOAD="tools/mirror-alpine-packages.sh upload"
+if [[ $# -ge 2 ]]; then UPLOAD+=" $LOCK $DIR"; fi
+DEPS=deps-dev
+[[ "$LOCK" != *alpine-runtimes.lock ]] || DEPS=deps-runtimes
 # tools/fetch-alpine-packages.sh's DURABLE_MIRROR names this release; the
 # harness checks the two agree.
 REPO=ahmad-luqman/lumen-os
@@ -49,7 +57,7 @@ if [[ ! "$RETRY_SLEEP" =~ ^[0-9]+$ ]]; then
 fi
 
 usage() {
-    echo "usage: tools/mirror-alpine-packages.sh check|upload" >&2
+    echo "usage: tools/mirror-alpine-packages.sh check|upload [lock [apk-dir]]" >&2
     exit 2
 }
 
@@ -151,7 +159,7 @@ read_release() {
         else
             running="if no upload is running, "
         fi
-        echo "mirror-alpine-packages: release $TAG holds $want.apk ($file), but its state is '${row%%$'\t'*}' and its digest '${row#*$'\t'}', not a finished upload of those bytes: ${running}delete it by hand (\`gh release delete-asset $TAG $want.apk --repo $REPO\`), then run \`tools/mirror-alpine-packages.sh upload\`" >&2
+        echo "mirror-alpine-packages: release $TAG holds $want.apk ($file), but its state is '${row%%$'\t'*}' and its digest '${row#*$'\t'}', not a finished upload of those bytes: ${running}delete it by hand (\`gh release delete-asset $TAG $want.apk --repo $REPO\`), then run \`$UPLOAD\`" >&2
     done <<< "$FILES"
 }
 
@@ -164,11 +172,11 @@ report() {
         echo "mirror-alpine-packages: $file (sha256 $want) isn't in release $TAG" >&2
     done
     if [[ $BAD -ne 0 ]]; then
-        echo "mirror-alpine-packages: ${#MISSING[@]} locked package(s) not mirrored, $BAD broken: delete each broken asset named above, run \`make deps-dev\`, then \`tools/mirror-alpine-packages.sh upload\`" >&2
+        echo "mirror-alpine-packages: ${#MISSING[@]} locked package(s) not mirrored, $BAD broken: delete each broken asset named above, run \`make $DEPS\`, then \`$UPLOAD\`" >&2
         return 1
     fi
     if [[ ${#MISSING[@]} -ne 0 ]]; then
-        echo "mirror-alpine-packages: ${#MISSING[@]} locked package(s) not mirrored, 0 broken: run \`make deps-dev\`, then \`tools/mirror-alpine-packages.sh upload\`" >&2
+        echo "mirror-alpine-packages: ${#MISSING[@]} locked package(s) not mirrored, 0 broken: run \`make $DEPS\`, then \`$UPLOAD\`" >&2
         return 1
     fi
     echo "mirror-alpine-packages: release $TAG holds all $(grep -c . <<< "$FILES") locked packages"
@@ -194,7 +202,7 @@ download_probe() {
     fi
 }
 
-[[ $# -eq 1 && ("$1" == check || "$1" == upload) ]] || usage
+[[ $# -ge 1 && $# -le 3 && ("$1" == check || "$1" == upload) ]] || usage
 mode=$1
 
 FILES=$(alpine_lock files --lock "$LOCK")
@@ -204,7 +212,7 @@ trap 'rm -rf "$WORK"' EXIT
 probe_release
 if [[ "$mode" == check ]]; then
     if [[ -z "$RELEASE_ID" ]]; then
-        echo "mirror-alpine-packages: can't list release $TAG of $REPO: release not found, or a draft this token can't see (\`tools/mirror-alpine-packages.sh upload\` creates it)" >&2
+        echo "mirror-alpine-packages: can't list release $TAG of $REPO: release not found, or a draft this token can't see (\`$UPLOAD\` creates it)" >&2
         exit 1
     fi
     read_release
@@ -235,7 +243,7 @@ for line in ${MISSING[@]+"${MISSING[@]}"}; do
     fi
 done
 if [[ $wrong -ne 0 ]]; then
-    echo "mirror-alpine-packages: nothing uploaded: $wrong file(s) aren't the locked ones: run \`make deps-dev\` first" >&2
+    echo "mirror-alpine-packages: nothing uploaded: $wrong file(s) aren't the locked ones: run \`make $DEPS\` first" >&2
     exit 1
 fi
 
@@ -253,7 +261,7 @@ Each package's licence is in its .PKGINFO. The corresponding sources are Alpine'
         cp "$DIR/$file" "$STAGE/$want.apk"
         got=$(sha256 "$STAGE/$want.apk")
         if [[ "$got" != "$want" ]]; then
-            echo "mirror-alpine-packages: $DIR/$file changed while uploading (sha256 $got, the lock says $want): run \`make deps-dev\`, then upload again" >&2
+            echo "mirror-alpine-packages: $DIR/$file changed while uploading (sha256 $got, the lock says $want): run \`make $DEPS\`, then upload again" >&2
             exit 1
         fi
         if ! "$GH" release upload "$TAG" --repo "$REPO" "$STAGE/$want.apk#$file" </dev/null; then

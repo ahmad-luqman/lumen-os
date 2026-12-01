@@ -295,7 +295,7 @@ deps-dev: ## Download the Alpine developer image's pinned packages (tools/alpine
 	@mkdir -p $(BUILD)/deps/alpine-packages
 	@cmp -s tools/alpine-packages.lock $(BUILD)/deps/alpine-packages/.lock || cp tools/alpine-packages.lock $(BUILD)/deps/alpine-packages/.lock
 
-$(BUILD)/alpine-dev.ext4: tools/mkrootfs-dev.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-packages/.lock $(BUILD)/deps/alpine-minirootfs/.version $(LINUX_TEST_BINS)
+$(BUILD)/alpine-dev.ext4: tools/mkrootfs-dev.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-packages/.lock $(BUILD)/deps/alpine-minirootfs/.version $(LINUX_TEST_BINS)
 	tools/mkrootfs-dev.sh $@
 
 rootfs-dev: $(BUILD)/alpine-dev.ext4 ## Build the deterministic Alpine developer image (gcc, g++, make, git, sqlite3, vim, curl, python3, ruby) for M8/M9's gates
@@ -341,3 +341,24 @@ test-heavy: ## Run heavy scenarios serially on KVM (no TCG fallback)
 	$(MAKE) --no-print-directory iso rootfs
 	@rc=0; LUMEN_ACCEL=kvm uv run --frozen pytest tests/scenarios -m heavy -v -n 1 --junitxml=$(HEAVY_JUNIT) || rc=$$?; \
 		case $$rc in 0) exit 0 ;; 5) $(HARNESS) status --check --tier heavy ;; *) exit $$rc ;; esac
+
+# M10 runtime image (#581): opt-in, never part of the default build or test.
+.PHONY: deps-runtimes rootfs-runtimes
+$(BUILD)/deps/alpine-runtimes/.lock: tools/alpine-runtimes.lock tools/fetch-alpine-packages.sh tools/alpine-lock.py
+	tools/fetch-alpine-packages.sh tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes
+	cp tools/alpine-runtimes.lock $@
+
+deps-runtimes: ## Fetch the sha256-pinned M10 runtime packages
+	tools/fetch-alpine-packages.sh tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes
+	@cmp -s tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes/.lock || cp tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes/.lock
+
+# GNU make 3.81 (macOS) lacks .SHELLSTATUS. files prints only after validation.
+RUNTIME_SOURCE_FILES := $(shell python3 tools/runtime-sources.py files)
+ifeq ($(strip $(RUNTIME_SOURCE_FILES)),)
+$(error Runtime source list failed; run python3 tools/runtime-sources.py check for details)
+endif
+
+$(BUILD)/alpine-runtimes.ext4: tools/mkrootfs-runtimes.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/ext4-signed-hash.sh tools/alpine-lock.py tools/runtime-sources.py $(RUNTIME_SOURCE_FILES) $(BUILD)/deps/alpine-runtimes/.lock $(BUILD)/deps/alpine-minirootfs/.version
+	tools/mkrootfs-runtimes.sh $@
+
+rootfs-runtimes: $(BUILD)/alpine-runtimes.ext4 ## Build the deterministic M10 runtime image with offline sources

@@ -1,0 +1,10 @@
+# Alpine 3.21 x86_64; python3 runs feasibility measurement inside the container.
+go
+rust
+cargo
+nodejs
+npm
+g++
+musl-dev
+make
+python3
