@@ -289,7 +289,8 @@ pub const M9_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_epoll_pwait2, "epoll_pwait2"),
 ];
 
-/// The 23 new M10 syscall numbers, with their implementing issues (#595).
+/// The 23 new M10 numbers (added by B0, #595); each trailing comment names
+/// the issue that implements it. Existing numbers that M10 extends stay in their own tables.
 pub const M10_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_mremap, "mremap"),                       // B1 (#596)
     (general::__NR_getrlimit, "getrlimit"),                 // B3 (#598)
@@ -316,7 +317,9 @@ pub const M10_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_pwritev2, "pwritev2"),                   // C2 (#602)
 ];
 
-/// Names for deliberately unsupported runtime probes and syscall families.
+/// The syscalls ARCHITECTURE section 8 leaves `-ENOSYS` by decision (M8–M10),
+/// named for logs only; kept equal to syscalls.py's ENOSYS_BY_DECISION by
+/// test_m10_table_covers_the_census.
 const ENOSYS_BY_DECISION_NAMES: &[(u32, &str)] = &[
     (general::__NR_membarrier, "membarrier"),
     (general::__NR_clone3, "clone3"),
@@ -345,8 +348,8 @@ const ENOSYS_BY_DECISION_NAMES: &[(u32, &str)] = &[
     (general::__NR_pkey_free, "pkey_free"),
 ];
 
-/// Look up a Linux x86-64 syscall in the implemented M6 through M10 tables only.
-pub fn implemented_syscall_name(nr: u32) -> Option<&'static str> {
+/// Look up a Linux x86-64 syscall in the M6–M10 milestone tables; M10 rows may still be stubs.
+fn table_syscall_name(nr: u32) -> Option<&'static str> {
     M6_SYSCALLS
         .iter()
         .chain(M7_SYSCALLS)
@@ -358,7 +361,7 @@ pub fn implemented_syscall_name(nr: u32) -> Option<&'static str> {
 
 /// Look up the name of an M6 through M10 or by-decision ENOSYS Linux x86-64 syscall by number.
 pub fn syscall_name(nr: u32) -> Option<&'static str> {
-    implemented_syscall_name(nr)
+    table_syscall_name(nr)
         .or_else(|| ENOSYS_BY_DECISION_NAMES.iter().find_map(|&(num, name)| (num == nr).then_some(name)))
 }
 
@@ -624,7 +627,7 @@ crate::ktest!(
         crate::kassert_eq!(expected_syscalls.len(), 30);
         for &(actual, spec_nr, name) in expected_syscalls {
             crate::kassert_eq!(actual, spec_nr);
-            crate::kassert_eq!(implemented_syscall_name(spec_nr), Some(name));
+            crate::kassert_eq!(table_syscall_name(spec_nr), Some(name));
             crate::kassert_eq!(syscall_name(spec_nr), Some(name));
         }
         crate::kassert_eq!(syscall_name(u32::MAX), None);
@@ -766,12 +769,12 @@ crate::ktest!(
         crate::kassert_eq!(m7_rows.len(), M7_SYSCALLS.len());
         for &(nr, name) in m6_rows {
             crate::kassert_eq!(tables_of(nr), (true, false, false, false));
-            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
+            crate::kassert_eq!(table_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         for &(nr, name) in m7_rows {
             crate::kassert_eq!(tables_of(nr), (false, true, false, false));
-            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
+            crate::kassert_eq!(table_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         // No number twice: with the lengths above, `M7_SYSCALLS` is exactly
@@ -904,7 +907,7 @@ crate::ktest!(
         // 1. Every row of ARCHITECTURE.md section 8's M8 syscall table, by
         //    number. Eleven are M6's and four M7's (changed in M8, still in
         //    their tables); `membarrier` stays `-ENOSYS` by decision (in no
-        //    table, and `syscalls.py`'s `ENOSYS_BY_DECISION`), while `sendfile`
+        //    milestone table, and `syscalls.py`'s `ENOSYS_BY_DECISION`), while `sendfile`
         //    moved to `M9_SYSCALLS` in M9; the other 60 are `M8_SYSCALLS`.
         //    Each spec number's name through `syscall_name` must be the row's,
         //    so the tables' `linux-raw-sys` constants equal these numbers.
@@ -989,29 +992,29 @@ crate::ktest!(
         crate::kassert_eq!(m8_rows.len(), M8_SYSCALLS.len());
         for &(nr, name) in m6_rows {
             crate::kassert_eq!(tables_of(nr), (true, false, false, false));
-            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
+            crate::kassert_eq!(table_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         for &(nr, name) in m7_rows {
             crate::kassert_eq!(tables_of(nr), (false, true, false, false));
-            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
+            crate::kassert_eq!(table_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         for &(nr, name) in m8_rows {
             crate::kassert_eq!(tables_of(nr), (false, false, true, false));
-            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
+            crate::kassert_eq!(table_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         for &(spec_nr, actual, name) in enosys_rows {
             crate::kassert_eq!(actual, spec_nr);
             crate::kassert_eq!(tables_of(spec_nr), (false, false, false, false));
-            crate::kassert_eq!(implemented_syscall_name(spec_nr), None);
+            crate::kassert_eq!(table_syscall_name(spec_nr), None);
             crate::kassert_eq!(syscall_name(spec_nr), Some(name));
         }
         // `sendfile` was `-ENOSYS` in M8 and moved to `M9_SYSCALLS` in M9 (C7).
         crate::kassert_eq!(general::__NR_sendfile, 40);
         crate::kassert_eq!(tables_of(40), (false, false, false, true));
-        crate::kassert_eq!(implemented_syscall_name(40), Some("sendfile"));
+        crate::kassert_eq!(table_syscall_name(40), Some("sendfile"));
         crate::kassert_eq!(syscall_name(40), Some("sendfile"));
         // No number twice: with the lengths above, `M8_SYSCALLS` is exactly
         // the 60 rows.
@@ -1035,12 +1038,12 @@ crate::ktest!(
             (general::__NR_signalfd4, "signalfd4"),
             (general::__NR_times, "times"),
         ] {
-            crate::kassert_eq!(implemented_syscall_name(nr), None);
+            crate::kassert_eq!(table_syscall_name(nr), None);
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         // Every diagnostic-only name must remain absent from all M6–M10 tables.
         for &(nr, name) in ENOSYS_BY_DECISION_NAMES {
-            crate::kassert_eq!(implemented_syscall_name(nr), None);
+            crate::kassert_eq!(table_syscall_name(nr), None);
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         crate::kassert_eq!(general::__NR_clone3, 435);
@@ -1403,11 +1406,11 @@ crate::ktest!(
         crate::kassert_eq!(M9_SYSCALLS.len(), 36);
         crate::kassert_eq!(m9_rows.len(), M9_SYSCALLS.len());
         crate::kassert_eq!(tables_of(228), (true, false, false, false));
-        crate::kassert_eq!(implemented_syscall_name(228), Some("clock_gettime"));
+        crate::kassert_eq!(table_syscall_name(228), Some("clock_gettime"));
         crate::kassert_eq!(syscall_name(228), Some("clock_gettime"));
         for &(nr, name) in m9_rows {
             crate::kassert_eq!(tables_of(nr), (false, false, false, true));
-            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
+            crate::kassert_eq!(table_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         // No duplicate numbers in `M9_SYSCALLS`.
@@ -1422,7 +1425,7 @@ crate::ktest!(
             (324, general::__NR_membarrier, "membarrier"),
         ] {
             crate::kassert_eq!(actual, spec_nr);
-            crate::kassert_eq!(implemented_syscall_name(spec_nr), None);
+            crate::kassert_eq!(table_syscall_name(spec_nr), None);
             crate::kassert_eq!(syscall_name(spec_nr), Some(name));
         }
         crate::kassert_eq!(general::membarrier_cmd::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED as u32, 0x10);

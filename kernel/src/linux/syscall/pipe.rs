@@ -95,27 +95,17 @@ fn mknodat(dirfd: Dirfd, path: UserPtr, mode: Mode, dev: u32) -> Result<u64, u32
     Ok(0)
 }
 
-/// `splice(fd_in, off_in, fd_out, off_out, len, flags)`: M10 stub, replaced by C2 (#602).
-/// Returns ENOSYS without accessing user memory or changing process state.
-pub(super) fn sys_splice(
-    _fd_in: Fd,
-    _off_in: UserPtr,
-    _fd_out: Fd,
-    _off_out: UserPtr,
-    _len: usize,
-    _flags: u32,
-) -> u64 {
+/// `splice(fd_in, off_in, fd_out, off_out, len, flags)` (275): M10 stub, replaced by C2 (#602).
+pub(super) fn sys_splice(_fd_in: Fd, _off_in: UserPtr, _fd_out: Fd, _off_out: UserPtr, _len: u64, _flags: u32) -> u64 {
     not_implemented(general::__NR_splice)
 }
 
-/// `tee(fd_in, fd_out, len, flags)`: M10 stub, replaced by C2 (#602).
-/// Returns ENOSYS without accessing user memory or changing process state.
-pub(super) fn sys_tee(_fd_in: Fd, _fd_out: Fd, _len: usize, _flags: u32) -> u64 {
+/// `tee(fd_in, fd_out, len, flags)` (276): M10 stub, replaced by C2 (#602).
+pub(super) fn sys_tee(_fd_in: Fd, _fd_out: Fd, _len: u64, _flags: u32) -> u64 {
     not_implemented(general::__NR_tee)
 }
 
-/// `vmsplice(fd, iov, nr_segs, flags)`: M10 stub, replaced by C2 (#602).
-/// Returns ENOSYS without accessing user memory or changing process state.
-pub(super) fn sys_vmsplice(_fd: Fd, _iov: UserPtr, _nr_segs: usize, _flags: u32) -> u64 {
+/// `vmsplice(fd, iov, nr_segs, flags)` (278): M10 stub, replaced by C2 (#602).
+pub(super) fn sys_vmsplice(_fd: Fd, _iov: UserPtr, _nr_segs: u64, _flags: u32) -> u64 {
     not_implemented(general::__NR_vmsplice)
 }

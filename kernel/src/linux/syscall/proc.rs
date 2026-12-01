@@ -172,26 +172,22 @@ pub(super) fn sys_getrandom(buf: u64, buflen: u64, flags: u64) -> u64 {
     res
 }
 
-/// `getrlimit(resource, rlim)`: M10 stub, replaced by B3 (#598).
-/// Returns ENOSYS without accessing user memory or changing process state.
+/// `getrlimit(resource, rlim)` (97): M10 stub, replaced by B3 (#598).
 pub(super) fn sys_getrlimit(_resource: u32, _rlim: UserPtr) -> u64 {
     not_implemented(general::__NR_getrlimit)
 }
 
-/// `setrlimit(resource, rlim)`: M10 stub, replaced by B3 (#598).
-/// Returns ENOSYS without accessing user memory or changing process state.
+/// `setrlimit(resource, rlim)` (160): M10 stub, replaced by B3 (#598).
 pub(super) fn sys_setrlimit(_resource: u32, _rlim: UserPtr) -> u64 {
     not_implemented(general::__NR_setrlimit)
 }
 
-/// `getgroups(size, list)`: M10 stub, replaced by B3 (#598).
-/// Returns ENOSYS without accessing user memory or changing process state.
+/// `getgroups(size, list)` (115): M10 stub, replaced by B3 (#598).
 pub(super) fn sys_getgroups(_size: i32, _list: UserPtr) -> u64 {
     not_implemented(general::__NR_getgroups)
 }
 
-/// `setgroups(size, list)`: M10 stub, replaced by B3 (#598).
-/// Returns ENOSYS without accessing user memory or changing process state.
+/// `setgroups(size, list)` (116): M10 stub, replaced by B3 (#598).
 pub(super) fn sys_setgroups(_size: i32, _list: UserPtr) -> u64 {
     not_implemented(general::__NR_setgroups)
 }

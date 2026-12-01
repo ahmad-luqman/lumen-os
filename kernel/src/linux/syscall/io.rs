@@ -1463,32 +1463,31 @@ crate::ktest!(
     }
 );
 
-/// `preadv(fd, iov, iovcnt, pos_l, pos_h)`: M10 stub, replaced by C2 (#602).
-/// Returns ENOSYS without accessing user memory or changing process state.
-pub(super) fn sys_preadv(_fd: Fd, _iov: UserPtr, _iovcnt: usize, _pos_l: u64, _pos_h: u64) -> u64 {
+/// `preadv(fd, iov, iovcnt, pos_l, pos_h)` (295): M10 stub, replaced by C2 (#602).
+/// `pos_l`/`pos_h` is the split offset.
+pub(super) fn sys_preadv(_fd: Fd, _iov: UserPtr, _iovcnt: u64, _pos_l: u64, _pos_h: u64) -> u64 {
     not_implemented(general::__NR_preadv)
 }
 
-/// `pwritev(fd, iov, iovcnt, pos_l, pos_h)`: M10 stub, replaced by C2 (#602).
-/// Returns ENOSYS without accessing user memory or changing process state.
-pub(super) fn sys_pwritev(_fd: Fd, _iov: UserPtr, _iovcnt: usize, _pos_l: u64, _pos_h: u64) -> u64 {
+/// `pwritev(fd, iov, iovcnt, pos_l, pos_h)` (296): M10 stub, replaced by C2 (#602).
+/// `pos_l`/`pos_h` is the split offset.
+pub(super) fn sys_pwritev(_fd: Fd, _iov: UserPtr, _iovcnt: u64, _pos_l: u64, _pos_h: u64) -> u64 {
     not_implemented(general::__NR_pwritev)
 }
 
-/// `preadv2(fd, iov, iovcnt, pos_l, pos_h, flags)`: M10 stub, replaced by C2 (#602).
-/// Returns ENOSYS without accessing user memory or changing process state.
-pub(super) fn sys_preadv2(_fd: Fd, _iov: UserPtr, _iovcnt: usize, _pos_l: u64, _pos_h: u64, _flags: u32) -> u64 {
+/// `preadv2(fd, iov, iovcnt, pos_l, pos_h, flags)` (327): M10 stub, replaced by C2 (#602).
+/// `pos_l`/`pos_h` is the split offset; -1 means the current position.
+pub(super) fn sys_preadv2(_fd: Fd, _iov: UserPtr, _iovcnt: u64, _pos_l: u64, _pos_h: u64, _flags: u32) -> u64 {
     not_implemented(general::__NR_preadv2)
 }
 
-/// `pwritev2(fd, iov, iovcnt, pos_l, pos_h, flags)`: M10 stub, replaced by C2 (#602).
-/// Returns ENOSYS without accessing user memory or changing process state.
-pub(super) fn sys_pwritev2(_fd: Fd, _iov: UserPtr, _iovcnt: usize, _pos_l: u64, _pos_h: u64, _flags: u32) -> u64 {
+/// `pwritev2(fd, iov, iovcnt, pos_l, pos_h, flags)` (328): M10 stub, replaced by C2 (#602).
+/// `pos_l`/`pos_h` is the split offset; -1 means the current position.
+pub(super) fn sys_pwritev2(_fd: Fd, _iov: UserPtr, _iovcnt: u64, _pos_l: u64, _pos_h: u64, _flags: u32) -> u64 {
     not_implemented(general::__NR_pwritev2)
 }
 
-/// `fallocate(fd, mode, offset, len)`: M10 stub, replaced by C2 (#602).
-/// Returns ENOSYS without accessing user memory or changing process state.
+/// `fallocate(fd, mode, offset, len)` (285): M10 stub, replaced by C2 (#602).
 pub(super) fn sys_fallocate(_fd: Fd, _mode: u32, _offset: i64, _len: i64) -> u64 {
     not_implemented(general::__NR_fallocate)
 }

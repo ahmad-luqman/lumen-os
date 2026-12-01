@@ -1939,26 +1939,22 @@ crate::ktest!(
     }
 );
 
-/// `inotify_init()`: M10 stub, replaced by C1 (#601).
-/// Returns ENOSYS without accessing user memory or changing process state.
+/// `inotify_init()` (253): M10 stub, replaced by C1 (#601).
 pub(super) fn sys_inotify_init() -> u64 {
     not_implemented(general::__NR_inotify_init)
 }
 
-/// `inotify_init1(flags)`: M10 stub, replaced by C1 (#601).
-/// Returns ENOSYS without accessing user memory or changing process state.
+/// `inotify_init1(flags)` (294): M10 stub, replaced by C1 (#601).
 pub(super) fn sys_inotify_init1(_flags: u32) -> u64 {
     not_implemented(general::__NR_inotify_init1)
 }
 
-/// `inotify_add_watch(fd, pathname, mask)`: M10 stub, replaced by C1 (#601).
-/// Returns ENOSYS without accessing user memory or changing process state.
+/// `inotify_add_watch(fd, pathname, mask)` (254): M10 stub, replaced by C1 (#601).
 pub(super) fn sys_inotify_add_watch(_fd: Fd, _pathname: UserPtr, _mask: u32) -> u64 {
     not_implemented(general::__NR_inotify_add_watch)
 }
 
-/// `inotify_rm_watch(fd, wd)`: M10 stub, replaced by C1 (#601).
-/// Returns ENOSYS without accessing user memory or changing process state.
+/// `inotify_rm_watch(fd, wd)` (255): M10 stub, replaced by C1 (#601).
 pub(super) fn sys_inotify_rm_watch(_fd: Fd, _wd: i32) -> u64 {
     not_implemented(general::__NR_inotify_rm_watch)
 }
