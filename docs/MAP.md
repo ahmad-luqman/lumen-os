@@ -1625,11 +1625,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   sockopt `<level>:<optname>` pairs, epoll/message/timerfd/eventfd flags and
   ioctls; `report` / `report --milestone M9` (`report_m9`) comparing against
   the kernel's dispatch table, M6–M9 tables, ROADMAP M9/M10 rows, M8+M9
-  `ENOSYS_BY_DECISION`, CPU-time clocks, and #450 design probes; and
+  `ENOSYS_BY_DECISION`, CPU-time clocks, and #450 design probes;
   `report_m10` compares M6–M9 tables with runtime arguments (reservation
   lengths, protections, advice, signal/altstack flags, probes and limits),
   without treating table membership as semantic coverage; fixture tests in
-  `test_syscalls.py` cover M10 before its workflow census is recorded; and
+  `test_syscalls.py` cover M10 parsing and validate the recorded workflow census; and
   dispatch/stub validators `M8_ARGS`/`M9_ARGS`/`EXPECTED_ARGS`, `arm_problems`,
   `STUB_MARK`/`stubs`/`stub_problems`, and `design_issues` for M8 and M9),
   `libctest.py` (#345, #396, #519, #527, #554: musl libc-test transcripts, one

@@ -11,6 +11,8 @@ M6–M8 (M9) or M6–M9 (M10) kernel tables and the milestones the roadmap plans
 
     python3 syscalls.py build --traces DIR --meta DIR -o m8-census.toml
     python3 syscalls.py build --milestone M9 --traces DIR --meta DIR -o m9-census.toml
+    python3 syscalls.py build --milestone M10 --traces DIR --meta DIR -o m10-census.toml
+    PYTHONPATH=tools/harness uv run python -m lumen_harness.syscalls report --milestone M10 [--verbose]
     PYTHONPATH=tools/harness uv run python -m lumen_harness.syscalls report [--verbose]
     PYTHONPATH=tools/harness uv run python -m lumen_harness.syscalls report --milestone M9 [--verbose]
 """
@@ -142,7 +144,6 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "futex": (("op", 1, None),),
     "getrandom": (("flags", 2, None),),
     "getsockopt": (("level", 1, None), ("optname", 2, None)),
-    "inotify_add_watch": (("mask", 2, None),),
     "inotify_init1": (("flags", 0, None),),
     "ioctl": (("request", 1, None),),
     "kill": (("signal", 1, None),),
@@ -150,7 +151,7 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "madvise": (("advice", 2, None),),
     "membarrier": (("cmd", 0, None),),
     "memfd_create": (("flags", 1, None),),
-    "mmap": (("length", 1, None), ("prot", 2, None), ("flags", 3, None)),
+    "mmap": (("prot", 2, None), ("flags", 3, None)),
     "mprotect": (("prot", 2, None),),
     "mremap": (("flags", 3, None),),
     "msync": (("flags", 2, None),),
@@ -165,7 +166,6 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "recvmmsg": (("flags", 3, None),),
     "recvmsg": (("flags", 2, None),),
     "renameat2": (("flags", 4, None),),
-    "rseq": (("flags", 2, None),),
     "rt_sigaction": (("signal", 0, None), ("sa_flags", 1, "sa_flags")),
     "rt_sigprocmask": (("how", 0, None),),
     "rt_sigqueueinfo": (("signal", 1, None),),
@@ -174,7 +174,6 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "sendto": (("flags", 3, None),),
     "setsockopt": (("level", 1, None), ("optname", 2, None)),
     "shutdown": (("how", 1, None),),
-    "sigaltstack": (("ss_flags", 0, "ss_flags"), ("ss_size", 0, "ss_size")),
     "signalfd4": (("flags", 3, None),),
     "socket": (("domain", 0, None), ("type", 1, None), ("protocol", 2, None)),
     "socketpair": (("domain", 0, None), ("type", 1, None), ("protocol", 2, None)),
@@ -190,11 +189,17 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "waitid": (("idtype", 0, None), ("options", 3, None)),
 }
 
+M10_KEY_ARGS = {
+    "inotify_add_watch": (("mask", 2, None),),
+    "rseq": (("flags", 2, None),),
+    "sigaltstack": (("ss_flags", 0, "ss_flags"), ("ss_size", 0, "ss_size")),
+    "mmap": (*KEY_ARGS["mmap"], ("none_length", 1, None)),
+}
+M10_DECIMAL_LABELS = frozenset({"none_length", "ss_size"})
+
 # Labels shown in decimal; every other number (flags, ops, requests) in hex.
 DECIMAL_LABELS = frozenset(
     {
-        "length",
-        "ss_size",
         "signal",
         "clock",
         "resource",
@@ -297,8 +302,9 @@ class Seen:
 
 
 _LINE = re.compile(r"^(\d+)\s+(.*)$")
-_UNFINISHED = re.compile(r"^(\w+)\((.*) <unfinished \.\.\.>$")
-_RESUMED = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
+UNIDENTIFIED = "???"
+_UNFINISHED = re.compile(r"^(\w+|\?\?\?)\((.*) <unfinished \.\.\.>$")
+_RESUMED = re.compile(r"^<\.\.\. (\w+|\?\?\?) resumed>(.*)$")
 # A resumption cut off by the thread's end: `<... read resumed> <unfinished ...>) = ?`.
 _CUT_OFF = re.compile(r"^\s*<unfinished \.\.\.>(?=\))")
 # A completed call: its arguments, its return value, then whatever strace adds
@@ -306,6 +312,7 @@ _CUT_OFF = re.compile(r"^\s*<unfinished \.\.\.>(?=\))")
 # a success (`0x8800 (flags O_RDONLY|O_NONBLOCK|O_LARGEFILE)`, `0 (Timeout)`,
 # `1 ([{fd=0, ...}])`).
 _COMPLETE = re.compile(r"^(\w+)\((.*)\)\s+=\s+(\S+)(?:\s+(.*))?$")
+_UNIDENTIFIED = re.compile(r"^\?\?\?\(\s*\)\s+=\s+\?$")
 # An errno name, underscores included (`ERESTART_RESTARTBLOCK`).
 _ERRNO = re.compile(r"^(E[A-Z0-9_]+)\b")
 # Unknown/kernel-internal errnos have no symbolic name in strace -X raw.
@@ -362,9 +369,10 @@ def parse_trace(lines: Iterable[str], milestone: Milestone = "M8") -> list[Call]
     M10 also retains strace's `???() = ?` as an unidentified call, reported
     separately from numbered syscalls. M8/M9 still refuse that form.
 
-    `rt_sigreturn`/`sigreturn`'s return value is the register it restores (the
+    `rt_sigreturn`'s return value is the register it restores (the
     interrupted code's result, `-1 EINTR` after a call a handler cut short),
     never an error of its own, so it gets no errno."""
+    lenient = milestone == "M10"
     pending: dict[str, tuple[str, str]] = {}
     calls: list[Call] = []
     for raw in lines:
@@ -377,6 +385,8 @@ def parse_trace(lines: Iterable[str], milestone: Milestone = "M8") -> list[Call]
         pid, rest = m.groups()
         if rest.startswith(("+++", "---")):
             continue
+        if not lenient and rest.startswith((UNIDENTIFIED, "<... ???")):
+            raise CensusError(f"pid {pid}: not a completed syscall: {rest!r}")
         if r := _RESUMED.match(rest):
             if pid not in pending:
                 raise CensusError(f"pid {pid}: {r.group(1)} resumed with nothing pending")
@@ -395,23 +405,26 @@ def parse_trace(lines: Iterable[str], milestone: Milestone = "M8") -> list[Call]
             pending[pid] = (u.group(1), u.group(2))
             continue
         c = _COMPLETE.match(rest)
-        if milestone == "M10" and re.fullmatch(r"\?\?\?\(\)\s+=\s+\?", rest):
-            calls.append(Call("???", [], "?", None))
+        if lenient and _UNIDENTIFIED.fullmatch(rest):
+            calls.append(Call(UNIDENTIFIED, [], "?", None))
             continue
         if not c:
             raise CensusError(f"pid {pid}: not a completed syscall: {rest!r}")
         name, args, ret, note = c.groups()
         errno = None
-        if name not in ("rt_sigreturn", "sigreturn") and ret in ("-1", "?"):
-            # -1 always carries an errno; ? carries one or nothing (exit_group).
-            if (e := _ERRNO.match(note or "")) or (
-                ret == "-1" and (e := _NUMERIC_ERRNO.match(note or ""))
-            ):
+        if ret in ("-1", "?"):
+            if e := _ERRNO.match(note or ""):
                 errno = e.group(1)
+            elif lenient and ret == "-1" and (e := _NUMERIC_ERRNO.match(note or "")):
+                errno = f"errno {e.group(1)}"
+            elif lenient and name == "rt_sigreturn" and not note:
+                pass
             elif ret == "-1":
                 raise CensusError(f"pid {pid}: no errno after -1: {rest!r}")
             elif note:
                 raise CensusError(f"pid {pid}: not an errno after ?: {rest!r}")
+        if name == "rt_sigreturn":
+            errno = None
         calls.append(Call(name, split_args(args), ret, errno))
     for name, partial in pending.values():
         calls.append(Call(name, split_args(_trimmed(partial)), "?", None))
@@ -421,7 +434,7 @@ def parse_trace(lines: Iterable[str], milestone: Milestone = "M8") -> list[Call]
 _HTONS = re.compile(r"^htons\(([^)]+)\)$")
 
 
-def render_value(label: str, value: str) -> str:
+def render_value(label: str, value: str, *, lenient: bool = False) -> str:
     """A recorded argument as the census writes it: in hex, or in decimal for
     the labels in `DECIMAL_LABELS`, or as `NULL` or `set` for those in
     `PRESENCE_LABELS`. A `|`-joined value (`clone`'s flags with its exit
@@ -440,10 +453,10 @@ def render_value(label: str, value: str) -> str:
         else:
             n = 0
             for part in value.split("|"):
-                n |= int(part, 0)
+                n |= int(part or "0", 0) if lenient else int(part, 0)
     except ValueError:
         raise CensusError(f"{label}={value!r}: not a number (a trace without -X raw?)") from None
-    if label in DECIMAL_LABELS or n < 0:
+    if label in DECIMAL_LABELS or (lenient and label in M10_DECIMAL_LABELS) or n < 0:
         return str(n)
     return hex(n)
 
@@ -459,7 +472,9 @@ def _undecoded_ignored_struct(call: Call, pos: int, value: str) -> bool:
     )
 
 
-def _key_value(call: Call, label: str, pos: int, fld: str | None) -> str | None:
+def _key_value(
+    call: Call, label: str, pos: int, fld: str | None, *, lenient: bool = False
+) -> str | None:
     """Extract one key strictly; None means an intentionally omitted key."""
     if pos >= len(call.args):
         if call.ret == "?":
@@ -467,37 +482,32 @@ def _key_value(call: Call, label: str, pos: int, fld: str | None) -> str | None:
         raise CensusError(f"{call.name}: no argument {pos} for its {label}")
     value = call.args[pos]
     if fld is not None:
-        m = re.search(rf"(?:^|[{{,\s]){fld}=([^,}}\s]+)", value)
+        pattern = r"([^,}\s]*)" if lenient else r"([^,}\s]+)"
+        m = re.search(rf"(?:^|[{{,\s]){fld}=" + pattern, value)
         if not m:
             if value == "NULL" or _undecoded_ignored_struct(call, pos, value):
                 return None
             raise CensusError(f"{call.name}: no {fld}= in argument {pos}: {value!r}")
         value = m.group(1)
-    return render_value(label, value)
+    return render_value(label, value, lenient=lenient)
 
 
 def key_values(call: Call, milestone: Milestone = "M8") -> dict[str, str]:
-    """The recorded arguments of one call (`KEY_ARGS`). M8/M9 reject missing
-    or non-numeric keys, except unprinted arguments of never-returned calls
-    and fields in NULL or ignored structures. M10 retains undecodable keys
-    as `unknown` (empty/missing) or `raw: <argument>` so partial or structured
-    evidence cannot abort the census. Decoded NULL structures still omit
-    their fields (there is no new action/stack).
+    """Recorded numeric arguments; M10 retains unprinted cut-off keys as unknown.
 
-    Socket option level and optname are combined as `<level>:<optname>`.
+    Empty raw constants and empty OR parts decode to zero in M10. Symbolic
+    arguments remain errors. Socket options combine level and optname.
     """
+    lenient = milestone == "M10"
+    specs = KEY_ARGS | M10_KEY_ARGS if lenient else KEY_ARGS
     out: dict[str, str] = {}
-    for label, pos, fld in KEY_ARGS.get(call.name, ()):
-        raw = call.args[pos] if pos < len(call.args) else ""
-        if milestone == "M10" and not raw.strip():
+    for label, pos, fld in specs.get(call.name, ()):
+        if label == "none_length" and out.get("prot") != "0x0":
+            continue
+        if lenient and call.ret == "?" and pos >= len(call.args):
             out[label] = "unknown"
             continue
-        try:
-            value = _key_value(call, label, pos, fld)
-        except CensusError:
-            if milestone != "M10":
-                raise
-            value = f"raw: {raw}"
+        value = _key_value(call, label, pos, fld, lenient=lenient)
         if value is not None:
             out[label] = value
     if call.name in ("setsockopt", "getsockopt"):
@@ -517,7 +527,7 @@ def census(traces: dict[str, list[Call]], milestone: Milestone = "M8") -> dict[s
     seen: dict[str, Seen] = {}
     for workload, calls in traces.items():
         for call in calls:
-            if call.name not in X86_64 and not (milestone == "M10" and call.name == "???"):
+            if call.name not in X86_64 and not (milestone == "M10" and call.name == UNIDENTIFIED):
                 raise CensusError(
                     f"{workload}: unknown syscall {call.name!r}: not an x86-64 trace "
                     "(Rosetta or qemu-user translation?); run on a real x86-64 Linux kernel"
@@ -576,16 +586,16 @@ def render_toml(
     for key in sorted(meta):
         value = meta[key]
         out.append(f"{key} = {_toml_list(value) if isinstance(value, list) else _toml_str(value)}")
-    if "???" in seen:
-        unknown = seen["???"]
+    if UNIDENTIFIED in seen:
+        unknown = seen[UNIDENTIFIED]
         out += [
             "",
-            "# strace could not identify these calls; no syscall number can be inferred.",
+            "# Calls cut off at syscall entry by exit_group/kill; no number can be inferred.",
             "[unidentified]",
             f"calls = {unknown.calls}",
             f"workloads = {_toml_list(sorted(unknown.workloads))}",
         ]
-    for name in sorted(seen.keys() - {"???"}, key=X86_64.__getitem__):
+    for name in sorted(seen.keys() - {UNIDENTIFIED}, key=X86_64.__getitem__):
         s = seen[name]
         out += [
             "",
@@ -600,7 +610,7 @@ def render_toml(
                 out.append(f"{label} = {_toml_list(sorted(s.args[label], key=_sort_key))}")
         if s.errors:
             out += ["", f"[syscalls.{name}.errors]"]
-            out += [f"{e} = {n}" for e, n in sorted(s.errors.items())]
+            out += [f"{_toml_str(e) if ' ' in e else e} = {n}" for e, n in sorted(s.errors.items())]
     return "\n".join(out) + "\n"
 
 
@@ -1033,35 +1043,46 @@ def _probe_call(syscalls_map: dict, name: str) -> str:
     return f"{entry['calls']} calls ({', '.join(entry['workloads'])})"
 
 
+_REPORT_SECTIONS = ("unplanned", "M10", "ENOSYS", "M8", "M9", "implemented")
+
+
+def _classified_rows(data: dict, baseline: set[str], verbose: bool) -> dict[str, list[str]]:
+    rows: dict[str, list[str]] = {}
+    for name in sorted(data["syscalls"], key=X86_64.__getitem__):
+        rows.setdefault(classify(name, baseline), []).append(
+            _format_syscall_row(name, data["syscalls"][name], verbose)
+        )
+    return rows
+
+
+def _report_header(data: dict, milestone: str) -> list[str]:
+    meta = data["meta"]
+    return [
+        (
+            f"{milestone} census of {', '.join(meta['workloads'])} on Alpine {meta['alpine']} "
+            f"(kernel {meta['kernel']}): {len(data['syscalls'])} syscalls."
+        )
+    ]
+
+
 def report_m9(data: dict, tables: dict[str, list[str]], verbose: bool = False) -> str:
     """Compare an M9 census against the M6–M8 kernel tables and ROADMAP's
     M9/M10 lists, surfacing unplanned calls, M10 rows, `ENOSYS_BY_DECISION`
     calls (plus CPU-time clocks separately), any M8 planned calls missing from
     `tables`, M9 planned calls, M6–M8 table hits, and #450 design probes."""
     m6_m8: set[str] = set().union(*(tables.get(m, ()) for m in ("M6", "M7", "M8")))
-    rows: dict[str, list[str]] = {}
+    rows = _classified_rows(data, m6_m8, verbose)
     syscalls_map = data["syscalls"]
-    for name in sorted(syscalls_map, key=X86_64.__getitem__):
-        entry = syscalls_map[name]
-        cls = classify(name, m6_m8)
-        rows.setdefault(cls, []).append(_format_syscall_row(name, entry, verbose))
-
     cpu_clocks = cpu_time_clocks_seen(data)
-    meta = data["meta"]
-    out = [
-        (
-            f"M9 census of {', '.join(meta['workloads'])} on Alpine {meta['alpine']} "
-            f"(kernel {meta['kernel']}): {len(syscalls_map)} syscalls."
-        ),
-    ]
-    sections = (
-        ("unplanned", "unplanned"),
-        ("M10", "M10 rows seen in the M9 census"),
-        ("ENOSYS", "ENOSYS_BY_DECISION seen in the M9 census"),
-        ("M8", "M8 planned"),
-        ("M9", "M9 planned"),
-        ("implemented", "M6-M8 tables"),
-    )
+    out = _report_header(data, "M9")
+    titles = {
+        "M10": "M10 rows seen in the M9 census",
+        "ENOSYS": "ENOSYS_BY_DECISION seen in the M9 census",
+        "M8": "M8 planned",
+        "M9": "M9 planned",
+        "implemented": "M6-M8 tables",
+    }
+    sections = tuple((key, titles.get(key, key)) for key in _REPORT_SECTIONS)
     known_sections = {key for key, _ in sections}
     assert rows.keys() <= known_sections, (
         f"unprinted M9 report sections: {sorted(rows.keys() - known_sections)}"
@@ -1136,21 +1157,17 @@ def report_m10(data: dict, tables: dict[str, list[str]], verbose: bool = False) 
     results, not proof of a runtime fallback on Lumen.
     """
     baseline = set().union(*(tables.get(m, ()) for m in ("M6", "M7", "M8", "M9")))
-    rows: dict[str, list[str]] = {}
-    for name in sorted(data["syscalls"], key=X86_64.__getitem__):
-        cls = classify(name, baseline)
-        rows.setdefault(cls, []).append(_format_syscall_row(name, data["syscalls"][name], verbose))
-    meta = data["meta"]
-    out = [
-        (
-            f"M10 census of {', '.join(meta['workloads'])} on Alpine {meta['alpine']} "
-            f"(kernel {meta['kernel']}): {len(data['syscalls'])} syscalls."
-        )
-    ]
-    for cls in ("unplanned", "ENOSYS", "M10", "M8", "M9", "implemented"):
-        title = {"implemented": "M6-M9 tables", "ENOSYS": "ENOSYS_BY_DECISION"}.get(cls, cls)
-        if cls in rows:
-            out += ["", f"{title} ({len(rows[cls])}):", *rows[cls]]
+    rows = _classified_rows(data, baseline, verbose)
+    out = _report_header(data, "M10")
+    titles = {"implemented": "M6-M9 tables", "ENOSYS": "ENOSYS_BY_DECISION"}
+    sections = tuple((key, titles.get(key, key)) for key in _REPORT_SECTIONS)
+    known_sections = {key for key, _ in sections}
+    assert rows.keys() <= known_sections, (
+        f"unprinted M10 report sections: {sorted(rows.keys() - known_sections)}"
+    )
+    for key, title in sections:
+        if key in rows:
+            out += ["", f"{title} ({len(rows[key])}):", *rows[key]]
     if unknown := data.get("unidentified"):
         out += [
             "",
@@ -1167,8 +1184,9 @@ def report_m10(data: dict, tables: dict[str, list[str]], verbose: bool = False) 
     out += [
         "",
         "M6-M9 tables identify numbers, not argument or semantic coverage.",
-        "mmap lengths/protections and mprotect RW/RX values are independent sets;",
-        "inspect raw traces for PROT_NONE reservation sizes and ordered RW-to-RX transitions.",
+        "mmap none_length records only PROT_NONE reservations; other argument values are independent sets;",
+        "inspect raw traces for ordered RW-to-RX transitions.",
+        "Interrupted ERESTART* calls are counted as errors; the restarted call is counted again.",
         "rt_sigaction SA_ONSTACK is bit 0x08000000; sigaltstack records the new stack only.",
         "madvise beyond MADV_FREE (0x8) and remaining prlimit64 writes need M10 review.",
         "rseq/io_uring errors are Linux probe outcomes, not evidence of Lumen fallback.",

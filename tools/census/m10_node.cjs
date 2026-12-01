@@ -8,6 +8,12 @@ const { Worker } = require('node:worker_threads');
 const timeout = setTimeout(() => { throw new Error('runtime workload timed out'); }, 20000);
 async function main() {
     assert.equal(require('census-local'), 42);
+    // () -> i32, exported answer returns 42.
+    const { instance } = await WebAssembly.instantiate(new Uint8Array([
+        0,97,115,109,1,0,0,0,1,5,1,96,0,1,127,3,2,1,0,
+        7,10,1,6,97,110,115,119,101,114,0,0,10,6,1,4,0,65,42,11
+    ]));
+    assert.equal(instance.exports.answer(), 42);
     function hot(x) { return (x * 3 + 1) | 0; }
     let total = 0;
     for (let i = 0; i < 1000000; i++) total += hot(i);

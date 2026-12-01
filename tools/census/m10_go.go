@@ -2,6 +2,7 @@
 package main
 
 import (
+	"example.com/census"
 	"io"
 	"net"
 	"net/http"
@@ -11,6 +12,9 @@ import (
 )
 
 func main() {
+	if census.Answer() != 42 {
+		panic("local proxy module mismatch")
+	}
 	var wg sync.WaitGroup
 	results := make(chan int, 32)
 	for i := 0; i < 32; i++ {

@@ -185,12 +185,6 @@ def test_a_line_the_parser_cant_read_is_refused(line, match):
 # One line per syscall in KEY_ARGS, in `strace -X raw`'s shapes: from the
 # x86-64 traces for the 18 the census has, the rest written the same way.
 KEY_ARG_LINES = [
-    ('inotify_add_watch(3, "/work", 0x100) = 1', {"mask": "0x100"}),
-    ("rseq(0x7000, 32, 0, 0x53053053) = -1 ENOSYS (Not implemented)", {"flags": "0x0"}),
-    (
-        "sigaltstack({ss_sp=0x7000, ss_flags=0, ss_size=8192}, NULL) = 0",
-        {"ss_flags": "0x0", "ss_size": "8192"},
-    ),
     (
         (
             "clone(child_stack=0x78b82aec5af8, flags=0x7d0f00, parent_tid=[158], "
@@ -213,7 +207,7 @@ KEY_ARG_LINES = [
     ("futex(0x7ffda3c64ff4, 0x81, 1)    = 1", {"op": "0x81"}),
     (
         "mmap(0x578506282000, 4096, 0, 0x32, -1, 0) = 0x578506282000",
-        {"length": "4096", "prot": "0x0", "flags": "0x32"},
+        {"prot": "0x0", "flags": "0x32"},
     ),
     ('open("ash.sh", 0x88000)           = 3', {"flags": "0x88000"}),
     ("lseek(3, 376, 0)                  = 376", {"whence": "0"}),
@@ -1344,7 +1338,7 @@ def test_m10_census_parses(tmp_path):
         "nr": 9,
         "calls": 2,
         "workloads": ["go", "node-npm"],
-        "args": {"length": ["4294967296"], "prot": ["0x0"], "flags": ["0x4022"]},
+        "args": {"none_length": ["4294967296"], "prot": ["0x0"], "flags": ["0x4022"]},
     }
     expected = {
         "mprotect": {"prot": ["0x3", "0x5"]},
@@ -1375,23 +1369,27 @@ def test_m10_census_parses(tmp_path):
     assert calls["sigaltstack"]["calls"] == 2
     assert calls["rt_sigreturn"]["calls"] == 1
     assert "errors" not in calls["rt_sigreturn"]
-    assert calls["read"]["errors"] == {"638": 1}
-    # Legacy sigreturn is parsed too, though it is not an x86-64 census syscall.
+    assert calls["read"]["errors"] == {"errno 638": 1}
+    # rt_sigreturn restores a register, rather than returning its own errno.
     signal_returns = parse_trace(
         [
             f"240 {name}({{mask=[]}}) = {result}"
-            for name in ("rt_sigreturn", "sigreturn")
+            for name in ("rt_sigreturn",)
             for result in ("-1 (errno 638)", "-1 EINTR (Interrupted system call)", "-1", "?", "0")
-        ]
+        ],
+        milestone="M10",
     )
     assert all(call.errno is None for call in signal_returns)
     # Determinism across input ordering, not just repeated execution.
     traces = {
-        "node-npm": parse_trace(trace.splitlines()),
+        "node-npm": parse_trace(trace.splitlines(), milestone="M10"),
         "go": parse_trace(M10_TRACE.splitlines()[:1]),
     }
-    assert render_toml(data["meta"], census(traces), "M10") == text
-    assert render_toml(data["meta"], census(dict(reversed(list(traces.items())))), "M10") == text
+    assert render_toml(data["meta"], census(traces, "M10"), "M10") == text
+    assert (
+        render_toml(data["meta"], census(dict(reversed(list(traces.items()))), "M10"), "M10")
+        == text
+    )
 
 
 def test_m10_report_lists_runtime_arguments_and_gaps(tmp_path, capsys):
@@ -1418,16 +1416,16 @@ def test_m10_report_lists_runtime_arguments_and_gaps(tmp_path, capsys):
     sections = {s.splitlines()[0]: s for s in out.split("\n\n")}
     headers = [
         "unplanned (1):",
-        "ENOSYS_BY_DECISION (1):",
         "M10 (9):",
+        "ENOSYS_BY_DECISION (1):",
         "M6-M9 tables (8):",
         "M10 runtime arguments (#580):",
     ]
     assert [out.index(h) for h in headers] == sorted(out.index(h) for h in headers)
     assert "ptrace" in sections[headers[0]]
-    assert "clone3" in sections[headers[1]]
+    assert "clone3" in sections[headers[2]]
     for name in ("rseq", "io_uring_setup", "inotify_add_watch", "mremap"):
-        assert name in sections[headers[2]]
+        assert name in sections[headers[1]]
     for name in ("mmap", "mprotect", "madvise", "prlimit64", "sigaltstack"):
         assert name in sections[headers[3]]
     probes = sections[headers[4]]
@@ -1446,6 +1444,10 @@ def test_m10_report_lists_runtime_arguments_and_gaps(tmp_path, capsys):
     assert "not evidence of Lumen fallback" in out
     assert "independent sets" in out
     assert "vDSO calls" in out
+    assert (
+        "Interrupted ERESTART* calls are counted as errors; the restarted call is counted again."
+        in out
+    )
     tables = syscalls.kernel_tables(LINUX_MOD_RS.read_text())
     clean = tomllib.loads(
         render_toml(
@@ -1468,24 +1470,25 @@ def test_m10_report_lists_runtime_arguments_and_gaps(tmp_path, capsys):
     )
 
 
-# Exercise every extracted key, including baseline calls made by M10 workloads.
-# Each fixture is also split into unfinished/resumed halves at the target argument.
+# Exercise every numeric key in the M10 policy, including its extra keys.
 M10_KEY_CASES = [
-    (name, label, pos, fld) for name, spec in syscalls.KEY_ARGS.items() for label, pos, fld in spec
+    (name, label, pos, fld)
+    for name, spec in (syscalls.KEY_ARGS | syscalls.M10_KEY_ARGS).items()
+    for label, pos, fld in spec
 ]
 
 
 @pytest.mark.parametrize(("name", "label", "pos", "fld"), M10_KEY_CASES)
-@pytest.mark.parametrize("raw", ["", "NULL", "SYMBOLIC", "{value=0, other=[1, 2]}"])
 @pytest.mark.parametrize("resumed", [False, True])
-def test_m10_undecodable_keys_preserve_evidence(name, label, pos, fld, raw, resumed):
-    spec = syscalls.KEY_ARGS[name]
+def test_m10_symbolic_keys_rejected(name, label, pos, fld, resumed):
+    if label in syscalls.PRESENCE_LABELS:
+        return
+    spec = (syscalls.KEY_ARGS | syscalls.M10_KEY_ARGS)[name]
     args = ["0"] * (max(p for _, p, _ in spec) + 1)
     for _, p, field in spec:
         if field:
-            fields = [f"{f}=0" for _, i, f in spec if i == p and f]
-            args[p] = "{" + ", ".join(fields) + "}"
-    args[pos] = raw
+            args[p] = "{" + ", ".join(f"{f}=0" for _, i, f in spec if i == p and f) + "}"
+    args[pos] = args[pos].replace(f"{fld}=0", f"{fld}=SYMBOLIC") if fld else "SYMBOLIC"
     prefix = ", ".join(args[:pos]) + (", " if pos else "")
     tail = ", ".join(args[pos:])
     lines = (
@@ -1493,64 +1496,66 @@ def test_m10_undecodable_keys_preserve_evidence(name, label, pos, fld, raw, resu
         if resumed
         else [f"42 {name}({prefix}{tail}) = 0"]
     )
-    calls = parse_trace(lines)
-    assert len(calls) == 1
-    seen = census({"node-npm": calls}, milestone="M10")
-    data = tomllib.loads(render_toml({}, seen, "M10"))
-    values = data["syscalls"][name].get("args", {})
-    if fld and raw == "NULL":
-        assert label not in values  # No new action/stack, not unknown flags.
-        return
-    expected = "unknown" if not raw else f"raw: {raw}"
-    if label in syscalls.PRESENCE_LABELS and raw:
-        expected = "NULL" if raw == "NULL" else "set"
-    if name in ("setsockopt", "getsockopt"):
-        expected = f"{expected}:0" if label == "level" else f"0:{expected}"
-        label = "option"
-    assert values[label] == [expected]
-    if label not in syscalls.PRESENCE_LABELS:
-        # Explicitly check M9 as well as the legacy default: neither may
-        # silently accept the undecodable numeric/field argument.
-        for milestone in ("M8", "M9"):
-            with pytest.raises(CensusError):
-                census({"node-npm": calls}, milestone=milestone)
+    with pytest.raises(CensusError, match=r"not a number \(a trace without -X raw\?\)"):
+        census({"go": parse_trace(lines, "M10")}, "M10")
 
 
 @pytest.mark.parametrize(("name", "label", "pos", "fld"), M10_KEY_CASES)
 def test_m10_cut_off_resumptions_record_missing_keys(name, label, pos, fld):
     calls = parse_trace(
-        [f"42 {name}( <unfinished ...>", f"42 <... {name} resumed> <unfinished ...>) = ?"]
+        [f"42 {name}( <unfinished ...>", f"42 <... {name} resumed> <unfinished ...>) = ?"],
+        milestone="M10",
     )
     values = key_values(calls[0], milestone="M10")
     if name in ("setsockopt", "getsockopt"):
         assert values == {"option": "unknown:unknown"}
+    elif label == "none_length":
+        assert label not in values  # No evidence that this was PROT_NONE.
     else:
         assert values[label] == "unknown"
     assert key_values(calls[0], milestone="M9") == {}
 
 
-def test_m10_build_retains_empty_flags_and_partial_struct_fields(tmp_path):
-    (tmp_path / "node-npm.strace").write_text("""\
+def test_m10_raw_zero_flags_and_reservation_lengths(tmp_path):
+    (tmp_path / "go.strace").write_text("""\
+42 statx(3, "", , 0x7ff, {}) = 0
+42 statx(3, "", |0x100, 0x7ff, {}) = 0
 42 mremap(0x1000, 4096, 8192,  <unfinished ...>
 42 <... mremap resumed>) = 0x2000
 42 clone3({flags=, exit_signal=0}, 88) = -1 ENOSYS (Function not implemented)
 42 rt_sigaction(11, {sa_flags=}, NULL, 8) = 0
-42 sigaltstack({ss_flags=, ss_size=}, NULL) = 0
+42 sigaltstack({ss_flags=, ss_size=32768}, NULL) = 0
+42 mmap(NULL, 4294967296, 0, 0x4022, -1, 0) = 0x100000000
+42 mmap(NULL, 12345, 0x3, 0x22, -1, 0) = 0x200000000
 """)
     _write_meta(tmp_path)
-    data = tomllib.loads(syscalls.build(tmp_path, tmp_path, "M10"))
-    calls = data["syscalls"]
-    assert calls["mremap"]["args"] == {"flags": ["unknown"]}
-    assert calls["clone3"]["args"] == {"flags": ["raw: {flags=, exit_signal=0}"]}
-    assert calls["clone3"]["errors"] == {"ENOSYS": 1}
-    assert calls["rt_sigaction"]["args"] == {"signal": ["11"], "sa_flags": ["raw: {sa_flags=}"]}
-    assert calls["sigaltstack"]["args"] == {
-        "ss_flags": ["raw: {ss_flags=, ss_size=}"],
-        "ss_size": ["raw: {ss_flags=, ss_size=}"],
-    }
-    assert "raw: {flags=, exit_signal=0}" in syscalls.report_m10(data, {})
-    with pytest.raises(CensusError, match="flags='': not a number"):
+    calls = tomllib.loads(syscalls.build(tmp_path, tmp_path, "M10"))["syscalls"]
+    assert calls["statx"]["args"] == {"flags": ["0x0", "0x100"]}
+    assert calls["mremap"]["args"] == {"flags": ["0x0"]}
+    assert calls["clone3"]["args"] == {"flags": ["0x0"]}
+    assert calls["rt_sigaction"]["args"] == {"signal": ["11"], "sa_flags": ["0x0"]}
+    assert calls["sigaltstack"]["args"] == {"ss_flags": ["0x0"], "ss_size": ["32768"]}
+    assert calls["mmap"]["args"]["none_length"] == ["4294967296"]
+    assert "length" not in calls["mmap"]["args"]
+    with pytest.raises(CensusError, match="not a number"):
         syscalls.build(tmp_path, tmp_path, "M9")
+
+
+def test_m9_key_set_and_strict_errno_unchanged():
+    calls = parse_trace(M10_TRACE.splitlines(), "M9")
+    values = {call.name: key_values(call, "M9") for call in calls}
+    assert values["mmap"] == {"prot": "0x0", "flags": "0x4022"}
+    for name in ("sigaltstack", "rseq", "inotify_add_watch"):
+        assert values[name] == {}
+    assert not {"length", "none_length", "ss_size"} & syscalls.DECIMAL_LABELS
+    for milestone in ("M8", "M9"):
+        for line in ("42 read(3, NULL, 0) = -1 (errno 638)", "42 rt_sigreturn({mask=[]}) = -1"):
+            with pytest.raises(CensusError, match="no errno after -1"):
+                parse_trace([line], milestone)
+        assert (
+            parse_trace(["42 rt_sigreturn({mask=[]}) = -1 EINTR (Interrupted)"], milestone)[0].errno
+            is None
+        )
 
 
 # Shapes from the M10 artifact, with small arguments/PIDs. Unknown records
@@ -1558,6 +1563,11 @@ def test_m10_build_retains_empty_flags_and_partial_struct_fields(tmp_path):
 M10_EXIT_TRACE = """\
 925 exit_group(0 <unfinished ...>
 926 ???()                             = ?
+932 ???( <unfinished ...>
+932 <... ??? resumed>) = ?
+933 ???( <unfinished ...>
+933 <... ??? resumed> <unfinished ...>) = ?
+934 ???( <unfinished ...>
 925 <... exit_group resumed>)         = ?
 927 futex(0x7000, 0x80, 0, NULL <unfinished ...>
 927 <... futex resumed>)              = ?
@@ -1581,33 +1591,33 @@ def test_m10_exit_trace_preserves_unidentified_and_interrupted_calls(tmp_path):
     calls = parse_trace(M10_EXIT_TRACE.splitlines(), milestone="M10")
     assert [(c.name, c.ret, c.errno) for c in calls] == [
         ("???", "?", None),
+        ("???", "?", None),
+        ("???", "?", None),
         ("exit_group", "?", None),
         ("futex", "?", None),
         ("read", "?", None),
         ("execve", "?", None),
         ("rt_sigreturn", "-1", None),
-        ("read", "-1", "638"),
+        ("read", "-1", "errno 638"),
         ("nanosleep", "?", "ERESTART_RESTARTBLOCK"),
         ("rt_sigsuspend", "?", "ERESTARTNOHAND"),
         ("futex", "?", "ERESTARTSYS"),
         ("pause", "?", "ERESTARTNOINTR"),
+        ("???", "?", None),
         ("poll", "?", None),
     ]
     (tmp_path / "go.strace").write_text(M10_EXIT_TRACE)
     _write_meta(tmp_path)
     data = tomllib.loads(syscalls.build(tmp_path, tmp_path, "M10"))
-    assert data["unidentified"] == {"calls": 1, "workloads": ["go"]}
+    assert data["unidentified"] == {"calls": 4, "workloads": ["go"]}
     assert "???" not in data["syscalls"]
-    assert sum(c["calls"] for c in data["syscalls"].values()) + 1 == len(calls)
-    assert "Unidentified strace calls: 1 calls (go); ???() = ?" in syscalls.report_m10(data, {})
+    assert sum(c["calls"] for c in data["syscalls"].values()) + 4 == len(calls)
+    assert "Unidentified strace calls: 4 calls (go); ???() = ?" in syscalls.report_m10(data, {})
     for milestone in ("M8", "M9"):
         with pytest.raises(CensusError, match="not a completed syscall"):
             parse_trace(M10_EXIT_TRACE.splitlines(), milestone=milestone)
         with pytest.raises(CensusError, match="unknown syscall"):
             census({"go": calls}, milestone=milestone)
-        # All other shapes keep exactly the previous parsing behavior.
-        known = [line for line in M10_EXIT_TRACE.splitlines() if "???" not in line]
-        assert parse_trace(known, milestone=milestone) == [c for c in calls if c.name != "???"]
 
 
 @pytest.mark.parametrize("line", ["42 ???(1) = ?", "42 ???() = 0", "42 syscall_0xffff() = 0"])
@@ -1624,3 +1634,12 @@ def test_measured_m10_census_has_all_workloads():
         assert entry["nr"] == X86_64[name]
         assert entry["calls"] > 0
         assert set(entry["workloads"]) <= set(data["meta"]["workloads"])
+
+    meta = data["meta"]
+    pin = re.search(r"^IMAGE=(\S+)$", CENSUS_SH.read_text(), re.MULTILINE)
+    assert pin and meta["image"] == pin.group(1)
+    assert meta["alpine"].startswith("3.21.")
+    assert meta["kernel"] and meta["packages"]
+    script = (ROOT / "tools/census/m10-workloads.sh").read_text()
+    assert set(meta["workloads"]) == set(re.findall(r"^trace (\S+)", script, re.MULTILINE))
+    assert syscalls.main(["report", "--milestone", "M10"]) == 0

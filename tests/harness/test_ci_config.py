@@ -1157,7 +1157,27 @@ def test_m10_census_workflow_and_workloads():
     assert "set -eu" in script
     assert 'timeout 300 $STRACE -o "$OUT/$name.strace" "$@"' in script
     assert "strace -f -qq -X raw -s 0 -e signal=none" in script
-    assert "GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local" in script
+    assert 'GOPROXY="file://$W/go-proxy"' in script
+    assert "GOSUMDB=off GOTOOLCHAIN=local" in script
+    for command in (
+        "go run hello.go",
+        "go test ./...",
+        "go mod download",
+        "rustc hello.rs",
+        "node -e",
+        "-std=c++20",
+        "-pthread",
+    ):
+        assert command in script
+    assert "[source.vendored-sources]" in script
+    assert ".cargo-checksum.json" in script and "rust/build.rs" in script
+    assert 'census-dep = "=1.0.0"' in script
+    for header in ("<thread>", "<filesystem>", "<format>"):
+        assert header in script
+    assert "std::format" in script
+    node = (REPO_ROOT / "tools/census/m10_node.cjs").read_text()
+    assert "WebAssembly.instantiate" in node and "node:worker_threads" in node
+    assert "if-no-files-found: warn" in workflow
     assert "cargo build --offline" in script and "proc-macro = true" in script
     assert "npm install --offline" in script and "npm test --offline" in script
     assert "--milestone M10" in script

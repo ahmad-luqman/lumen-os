@@ -87,4 +87,4 @@ jobs:
             build/census-m10
             build/census-m9
             build/census
-          if-no-files-found: ignore
+          if-no-files-found: warn

@@ -430,10 +430,17 @@ tests = [
 ]
 
 [[feature]]
-name = "M10 syscall census tooling (#580): runtime trace parsing and report against M6–M9 tables, offline workload definitions and independent workflow artifacts (fixture evidence, not runtime conformance)"
+name = "M10 syscall census tooling (#580): runtime trace parsing and report against M6–M9 tables, offline workload definitions and independent workflow artifacts (parser fixtures and recorded Linux census validation)"
 milestone = "M10"
 tests = [
     "harness:test_syscalls::test_m10_census_parses",
+    "harness:test_syscalls::test_m10_symbolic_keys_rejected[*]",
+    "harness:test_syscalls::test_m10_cut_off_resumptions_record_missing_keys[*]",
+    "harness:test_syscalls::test_m10_raw_zero_flags_and_reservation_lengths",
+    "harness:test_syscalls::test_m9_key_set_and_strict_errno_unchanged",
+    "harness:test_syscalls::test_m10_exit_trace_preserves_unidentified_and_interrupted_calls",
+    "harness:test_syscalls::test_m10_unknown_form_does_not_hide_malformed_or_foreign_calls[*]",
+    "harness:test_syscalls::test_measured_m10_census_has_all_workloads",
     "harness:test_syscalls::test_m10_report_lists_runtime_arguments_and_gaps",
     "harness:test_ci_config::test_m10_census_workflow_and_workloads",
     "harness:test_ci_config::test_census_report_step_uses_matrix_paths_and_propagates_failure[*]",
