@@ -1159,6 +1159,12 @@ def test_m10_census_workflow_and_workloads():
     assert "strace -f -qq -X raw -s 0 -e signal=none" in script
     assert 'GOPROXY="file://$W/go-proxy"' in script
     assert "GOSUMDB=off GOTOOLCHAIN=local" in script
+    assert "export GOFLAGS=-mod=mod" in script
+    assert "export GOPRIVATE= GONOPROXY= GONOSUMDB=" in script
+    for proxy_file in ("list", "v1.0.0.info", "v1.0.0.mod", "v1.0.0.zip"):
+        assert f'proxy / "{proxy_file}"' in script
+    assert "example.com/census@v1.0.0/go.mod" in script
+    assert "example.com/census@v1.0.0/answer.go" in script
     for command in (
         "go run hello.go",
         "go test ./...",

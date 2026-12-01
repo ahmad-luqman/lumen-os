@@ -26,7 +26,10 @@ grep -q 'execve(' "$W/sanity.strace" || {
 
 # Go: go run hello, tests, a local file GOPROXY fetch, GC and loopback HTTP.
 export GOSUMDB=off GOTOOLCHAIN=local GOMAXPROCS=2
+# Permit checksum creation for the fresh module; all downloads stay on the file proxy.
+export GOFLAGS=-mod=mod
 export GOPROXY="file://$W/go-proxy"
+export GOPRIVATE= GONOPROXY= GONOSUMDB=
 mkdir -p go-proxy/example.com/census/@v go-module
 # Build the module proxy layout locally, including the canonical module ZIP.
 python3 - <<'PYTHON'
