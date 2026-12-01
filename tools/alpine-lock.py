@@ -55,7 +55,7 @@ import urllib.request
 import zlib
 from collections import deque
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -227,7 +227,7 @@ def parse_index(text: str, repo: str) -> dict[str, Package]:
 
 
 def parse_wanted(text: str, packages_file: str = "alpine-packages.txt") -> list[str]:
-    """`tools/alpine-packages.txt`: a name per line, `#` comments."""
+    """Parse the selected packages file: a name per line, `#` comments."""
     names = []
     for n, line in enumerate(text.splitlines(), 1):
         word = line.split("#", 1)[0].strip()
@@ -413,6 +413,7 @@ class Locked:
 class Lock:
     minirootfs: str
     packages: tuple[Locked, ...]
+    header: tuple[str, ...] = field(default=(), compare=False)
 
 
 def parse_lock(text: str) -> Lock:
@@ -446,19 +447,40 @@ def parse_lock(text: str) -> Lock:
         raise LockError("lock: no `# minirootfs <version>` line")
     if not packages:
         raise LockError("lock: no packages")
-    return Lock(minirootfs, tuple(packages))
+    return Lock(
+        minirootfs,
+        tuple(packages),
+        tuple(line for line in text.splitlines() if line.startswith("#")),
+    )
 
 
 def format_lock(
-    resolution: Resolution,
-    hashes: dict[str, str],
-    minirootfs: str,
-    installed: int,
-    indexes: dict[str, tuple[str, str]],
+    resolution: Resolution | Lock,
+    hashes: dict[str, str] | None = None,
+    minirootfs: str | None = None,
+    installed: int | None = None,
+    indexes: dict[str, tuple[str, str]] | None = None,
+    lock_file: str = "tools/alpine-packages.lock",
+    packages_file: str = "tools/alpine-packages.txt",
 ) -> str:
+    if isinstance(resolution, Lock):
+        header = "\n".join(resolution.header)
+        lock_file = re.search(r"^# (.+): written by", header, re.MULTILINE)[1]
+        packages_file = re.search(r"the closure of (.+) less the", header)[1]
+        installed = int(re.search(r"minirootfs' (\d+) packages", header)[1])
+        indexes = {
+            repo: (description, sha)
+            for repo, description, sha in re.findall(
+                r"#   (\S+)/" + ARCH + r"/APKINDEX.tar.gz (.+) sha256 (\S+)", header
+            )
+        }
+        hashes = {p.name: p.sha256 for p in resolution.packages}
+        minirootfs = resolution.minirootfs
+        resolution = Resolution(resolution.packages)
+    assert hashes is not None and indexes is not None
     lines = [
-        LOCK_HEADER,
-        f"# Alpine {ALPINE_BRANCH} {ARCH}, the closure of tools/alpine-packages.txt less the",
+        LOCK_HEADER.replace("tools/alpine-packages.lock", lock_file),
+        f"# Alpine {ALPINE_BRANCH} {ARCH}, the closure of {packages_file} less the",
         f"# minirootfs' {installed} packages, resolved from:",
     ]
     for repo in resolution.repos:
@@ -816,7 +838,9 @@ class Staged:
     replaced: tuple[str, ...]
 
 
-def stage(lock: Lock, apk_dir: Path, minirootfs: Path, dest: Path) -> Staged:
+def stage(
+    lock: Lock, apk_dir: Path, minirootfs: Path, dest: Path, deps_target: str = "deps-dev"
+) -> Staged:
     """Every locked package's data into `dest` (the minirootfs already
     copied there), in lock order, once every `.apk` has matched its sha256
     and none carries a script `HANDLED_SCRIPTS` doesn't list. Each file is
@@ -832,12 +856,12 @@ def stage(lock: Lock, apk_dir: Path, minirootfs: Path, dest: Path) -> Staged:
     for pkg in lock.packages:
         path = apk_dir / pkg.filename
         if not path.is_file():
-            raise LockError(f"{path} is missing: run `make deps-dev`")
+            raise LockError(f"{path} is missing: run `make {deps_target}`")
         data = path.read_bytes()
         got = hashlib.sha256(data).hexdigest()
         if got != pkg.sha256:
             raise LockError(
-                f"{path}: sha256 {got}, the lock says {pkg.sha256}: run `make deps-dev`"
+                f"{path}: sha256 {got}, the lock says {pkg.sha256}: run `make {deps_target}`"
             )
         apks.append((pkg.name, split_apk(data)))
     handled = []
@@ -994,11 +1018,11 @@ class ImageSize:
     inodes: int
 
 
-def image_size(stage_dir: Path) -> ImageSize:
+def image_size(stage_dir: Path, free_mib: int = 64) -> ImageSize:
     """The image's size and inode count from the staged tree, counted the
     same on every host: each regular file's length in whole 4 KiB blocks
     (hard links once), a block per directory and per symlink too long to
-    sit in its inode (60 bytes or more); then 64 MiB of free space and a
+    sit in its inode (60 bytes or more); then free_mib (default 64) MiB and a
     quarter more inodes (at least 4096) for what the gates write, and room
     for the inode tables."""
     if not stage_dir.is_dir() or stage_dir.is_symlink():
@@ -1023,7 +1047,7 @@ def image_size(stage_dir: Path) -> ImageSize:
                 content += BLOCK
     content += BLOCK  # the root directory
     total_inodes = inodes + max(inodes // 4, INODE_HEADROOM)
-    size = content + FREE_HEADROOM + total_inodes * INODE_SIZE
+    size = content + free_mib * MIB + total_inodes * INODE_SIZE
     return ImageSize(content, inodes, -(-size // MIB), total_inodes)
 
 
@@ -1105,13 +1129,29 @@ def cmd_lock(a: argparse.Namespace) -> int:
         hashes[pkg.name] = hashlib.sha256(data).hexdigest()
 
     minirootfs = version_file.read_text().strip()
-    a.lock.write_text(format_lock(resolution, hashes, minirootfs, len(installed), indexes))
+    a.lock.write_text(
+        format_lock(
+            resolution,
+            hashes,
+            minirootfs,
+            len(installed),
+            indexes,
+            "tools/" + a.lock.name,
+            "tools/" + a.packages.name,
+        )
+    )
     print(f"alpine-lock: {len(resolution.packages)} packages into {a.lock}", file=sys.stderr)
     return 0
 
 
 def cmd_stage(a: argparse.Namespace) -> int:
-    staged = stage(parse_lock(a.lock.read_text()), a.apk_dir, a.minirootfs, a.dest)
+    staged = stage(
+        parse_lock(a.lock.read_text()),
+        a.apk_dir,
+        a.minirootfs,
+        a.dest,
+        "deps-runtimes" if a.lock.name == "alpine-runtimes.lock" else "deps-dev",
+    )
     for name, script, how in staged.handled:
         print(f"install script not run, reproduced: {name} {script}: {how}")
     if staged.replaced:
@@ -1130,7 +1170,7 @@ def cmd_ca_store(a: argparse.Namespace) -> int:
 
 
 def cmd_size(a: argparse.Namespace) -> int:
-    s = image_size(a.stage)
+    s = image_size(a.stage, a.free_mib)
     for key in ("size_mib", "inodes", "content", "inodes_used"):
         print(f"{key}={getattr(s, key)}")
     return 0
@@ -1169,6 +1209,7 @@ def main(argv: list[str] | None = None) -> int:
         "size", help="print size_mib=, inodes=, content= and inodes_used= lines for STAGE"
     )
     sz.add_argument("stage", type=Path)
+    sz.add_argument("--free-mib", type=int, default=64)
     sz.set_defaults(fn=cmd_size)
     fl = sub.add_parser("files", help="print the lock's `mirror-path file sha256` lines")
     fl.add_argument("--lock", type=Path, default=ROOT / "tools/alpine-packages.lock")

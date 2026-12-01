@@ -1,5 +1,5 @@
-# tools/alpine-packages.lock: written by tools/alpine-lock.py; do not edit.
-# Alpine v3.21 x86_64, the closure of tools/alpine-packages.txt less the
+# tools/alpine-runtimes.lock: written by tools/alpine-lock.py; do not edit.
+# Alpine v3.21 x86_64, the closure of tools/alpine-runtimes.txt less the
 # minirootfs' 15 packages, resolved from:
 #   community/x86_64/APKINDEX.tar.gz v3.21.10-61-g72d2805164c sha256 10af27b3d2de14ee45c88b7afa50f91b6c03e1d4d6255e2cb8148dad9e3ca2c1
 #   main/x86_64/APKINDEX.tar.gz v3.21.10-79-gc9dba115c80 sha256 8627fdd002f9edf7924b6146bb72440a4f43e0fc96d116d515ae1763c2eb8b61

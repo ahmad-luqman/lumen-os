@@ -1243,7 +1243,7 @@ def test_census_report_step_uses_matrix_paths_and_propagates_failure(
         assert not summary.exists()
 
 
-def test_runtime_feasibility_workflow_is_offline_and_opt_in():
+def test_runtime_feasibility_workflow_is_offline_and_path_triggered():
     workflow = (REPO_ROOT / ".github/workflows/runtime-feasibility.yml").read_text()
     script = (REPO_ROOT / "tools/runtime-feasibility.sh").read_text()
     census = (REPO_ROOT / "tools/syscall-census.sh").read_text()
@@ -1261,3 +1261,36 @@ def test_runtime_feasibility_workflow_is_offline_and_opt_in():
     assert "for ram in 2 4" in script
     assert "for workload in go rust node cpp" in script
     assert "rootfs-runtimes" not in (REPO_ROOT / ".github/workflows/ci.yml").read_text()
+
+
+def test_runtime_workflow_covers_image_inputs_and_failure_reporting():
+    workflow = (REPO_ROOT / ".github/workflows/runtime-feasibility.yml").read_text()
+    script = (REPO_ROOT / "tools/runtime-feasibility.sh").read_text()
+    for path in (
+        "Makefile",
+        "tools/ext4-image.sh",
+        "tools/ext4-signed-hash.sh",
+        "tests/harness/test_rootfs_runtimes.py",
+        "tests/harness/test_rootfs_dev.py",
+        "tools/alpine-lock.py",
+        "tools/fetch-alpine-packages.sh",
+        "tools/mirror-alpine-packages.sh",
+        "tools/alpine-image-lib.sh",
+    ):
+        assert f'"{path}"' in workflow
+    assert "astral-sh/setup-uv@v10.3.2" in workflow
+    assert "run: LUMEN_TEST_RUNTIME_IMAGE=1 uv run --frozen pytest" in workflow
+    for text in (
+        "|| failed=1",
+        'exit "$failed"',
+        "--memory-swap",
+        "--network none",
+        'rm -rf "$OUT"',
+        'tee "$OUT/$1-${2}g.log"',
+        'stage="setup"',
+    ):
+        assert text in script
+    assert "/apks/*.apk" not in script
+    check = ci_step("tools/mirror-alpine-packages.sh check", job_id="host")
+    assert "tools/mirror-alpine-packages.sh check tools/alpine-runtimes.lock" in check
+    assert "fetch-alpine-packages" not in check

@@ -20,12 +20,41 @@ def digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+GENERATED = {
+    "go-proxy/example.com/census/@v/" + name
+    for name in ("list", "v1.0.0.mod", "v1.0.0.info", "v1.0.0.zip")
+} | {"node/local/census-local-1.0.0.tgz", "rust/vendor/census-dep/.cargo-checksum.json"}
+
+
+def source_names(source: Path = SOURCES) -> list[str]:
+    return sorted(set(json.loads((source / "sources.lock").read_text())) - GENERATED)
+
+
+def pins(files: dict[str, bytes]) -> dict[str, str]:
+    return {name: digest(data) for name, data in sorted(files.items())}
+
+
 def artifacts(source: Path = SOURCES) -> dict[str, bytes]:
-    files = {
-        p.relative_to(source).as_posix(): p.read_bytes()
-        for p in sorted(source.rglob("*"))
-        if p.is_file() and p.name != "sources.lock"
-    }
+    names = source_names(source)
+    unknown = (
+        {p.relative_to(source).as_posix() for p in source.rglob("*") if p.is_file()}
+        - set(names)
+        - {"sources.lock"}
+    )
+    if unknown:
+        raise ValueError(
+            "unknown runtime source files: "
+            + ", ".join(sorted(unknown))
+            + "; remove these files/build outputs before retrying (build in a staged copy)"
+        )
+    files = {name: (source / name).read_bytes() for name in names}
+    _go_proxy(files)
+    _npm_tarball(files)
+    _cargo_checksum(files)
+    return files
+
+
+def _go_proxy(files: dict[str, bytes]) -> None:
     proxy = "go-proxy/example.com/census/@v/"
     files[proxy + "v1.0.0.mod"] = files["go-dependency/go.mod"]
     files[proxy + "v1.0.0.info"] = b'{"Version":"v1.0.0","Time":"2024-01-01T00:00:00Z"}\n'
@@ -38,6 +67,9 @@ def artifacts(source: Path = SOURCES) -> dict[str, bytes]:
             info.external_attr = 0o100644 << 16
             archive.writestr(info, files["go-dependency/" + name])
     files[proxy + "v1.0.0.zip"] = buf.getvalue()
+
+
+def _npm_tarball(files: dict[str, bytes]) -> None:
     buf = io.BytesIO()
     with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as archive:
         for name in ("index.cjs", "package.json"):
@@ -49,9 +81,14 @@ def artifacts(source: Path = SOURCES) -> dict[str, bytes]:
             archive.addfile(info, io.BytesIO(data))
     # GzipFile fixes filename and mtime, including the platform-independent OS byte.
     compressed = io.BytesIO()
-    with gzip.GzipFile(fileobj=compressed, mode="wb", filename="", mtime=0) as archive:
+    with gzip.GzipFile(
+        fileobj=compressed, mode="wb", filename="", mtime=0, compresslevel=0
+    ) as archive:
         archive.write(buf.getvalue())
     files["node/local/census-local-1.0.0.tgz"] = compressed.getvalue()
+
+
+def _cargo_checksum(files: dict[str, bytes]) -> None:
     vendor = "rust/vendor/census-dep/"
     checksums = {
         name[len(vendor) :]: digest(data) for name, data in files.items() if name.startswith(vendor)
@@ -59,12 +96,11 @@ def artifacts(source: Path = SOURCES) -> dict[str, bytes]:
     files[vendor + ".cargo-checksum.json"] = (
         json.dumps({"files": checksums, "package": None}, sort_keys=True) + "\n"
     ).encode()
-    return files
 
 
 def verify(files: dict[str, bytes], lock: Path) -> None:
     expected = json.loads(lock.read_text())
-    actual = {name: digest(data) for name, data in sorted(files.items())}
+    actual = pins(files)
     if actual != expected:
         changed = sorted(
             name
@@ -94,14 +130,13 @@ def stage(destination: Path, source: Path = SOURCES) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("lock", "check", "stage"))
+    parser.add_argument("command", choices=("lock", "check", "stage", "files"))
     parser.add_argument("destination", nargs="?", type=Path)
     args = parser.parse_args()
-    if args.command == "lock":
-        (SOURCES / "sources.lock").write_text(
-            json.dumps({name: digest(data) for name, data in sorted(artifacts().items())}, indent=2)
-            + "\n"
-        )
+    if args.command == "files":
+        print(" ".join("tools/runtimes/" + name for name in ["sources.lock", *source_names()]))
+    elif args.command == "lock":
+        (SOURCES / "sources.lock").write_text(json.dumps(pins(artifacts()), indent=2) + "\n")
     elif args.command == "check":
         verify(artifacts(), SOURCES / "sources.lock")
     elif args.destination is None:

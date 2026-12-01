@@ -38,18 +38,16 @@ from lumen_harness import BUILD_DIR, REPO_ROOT, rootfs
 from test_rootfs import _e2fsprogs as _rootfs_e2fsprogs
 
 
-def _load_alpine_lock():
-    spec = importlib.util.spec_from_file_location(
-        "alpine_lock", REPO_ROOT / "tools" / "alpine-lock.py"
-    )
+def load_tool(name):
+    spec = importlib.util.spec_from_file_location(name, REPO_ROOT / "tools" / f"{name}.py")
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
-    sys.modules["alpine_lock"] = module  # dataclasses look their module up
+    sys.modules[name] = module  # dataclasses look their module up
     spec.loader.exec_module(module)
     return module
 
 
-al = _load_alpine_lock()
+al = load_tool("alpine-lock")
 
 LOCK = REPO_ROOT / "tools" / "alpine-packages.lock"
 WANTED = REPO_ROOT / "tools" / "alpine-packages.txt"
@@ -894,8 +892,8 @@ def _built_or_skip(what: Path, ready: bool, make: str) -> None:
 
 def test_the_locked_packages_carry_no_unhandled_install_scripts():
     """Every package in tools/alpine-packages.lock that build/deps holds
-    carries only scripts HANDLED_SCRIPTS lists, so the image needs nothing a
-    script would have done. HANDLED_SCRIPTS is shared with the M10 runtime
+    carries exactly the HANDLED_SCRIPTS entries naming dev-lock packages, so
+    the image needs nothing a script would have done. HANDLED_SCRIPTS is shared with the M10 runtime
     lock (#581); test_rootfs_runtimes checks that no entry names a package
     neither lock holds. Skipped locally without the fetched packages, failed
     under CI (which fetches them)."""
@@ -903,15 +901,32 @@ def test_the_locked_packages_carry_no_unhandled_install_scripts():
     lock = al.parse_lock(LOCK.read_text())
     ready = all((apk_dir / p.filename).is_file() for p in lock.packages)
     _built_or_skip(apk_dir, ready, "make deps-dev")
-    seen = set()
-    for pkg in lock.packages:
-        data = (apk_dir / pkg.filename).read_bytes()
-        assert hashlib.sha256(data).hexdigest() == pkg.sha256, pkg.filename
-        for script in al.split_apk(data).scripts:
-            seen.add((pkg.name, *script))
-    assert seen <= set(al.HANDLED_SCRIPTS)
-    dev_names = {p.name for p in lock.packages}
-    assert {k for k in al.HANDLED_SCRIPTS if k[0] in dev_names} == seen
+    assert_lock_scripts(lock, apk_dir, "alpine-runtimes")
+
+
+def assert_lock_scripts(lock, apk_dir, other_lock):
+    """Exactly the HANDLED_SCRIPTS entries naming this lock's packages,
+    excluding scripts carried only by another locked version of a shared package."""
+
+    def scripts(packages, directory):
+        seen = set()
+        for pkg in packages:
+            data = (directory / pkg.filename).read_bytes()
+            assert hashlib.sha256(data).hexdigest() == pkg.sha256, pkg.filename
+            seen.update((pkg.name, *script) for script in al.split_apk(data).scripts)
+        return seen
+
+    seen = scripts(lock.packages, apk_dir)
+    names = {p.name: p.version for p in lock.packages}
+    other = al.parse_lock((REPO_ROOT / "tools" / f"{other_lock}.lock").read_text())
+    different = [p for p in other.packages if p.name in names and p.version != names[p.name]]
+    # Other-version APKs are needed only when their package has handled scripts.
+    different = [p for p in different if any(k[0] == p.name for k in al.HANDLED_SCRIPTS)]
+    other_dir = BUILD_DIR / "deps" / other_lock
+    if different and not all((other_dir / p.filename).is_file() for p in different):
+        pytest.fail(f"need {other_lock} APKs to distinguish shared package script versions")
+    other_only = scripts(different, other_dir) - seen
+    assert {k for k in al.HANDLED_SCRIPTS if k[0] in names} - other_only == seen
 
 
 def test_stage_refusals(tmp_path):
@@ -2321,7 +2336,7 @@ def test_mirror_upload_names_a_failed_upload_and_check_finds_its_remains(tmp_pat
     assert f"gh release delete-asset {MIRROR_TAG} {sha}.apk --repo {MIRROR_REPO}" in proc.stderr
 
 
-@pytest.mark.parametrize("args", [["sync"], ["check", "extra"], []])
+@pytest.mark.parametrize("args", [["sync"], ["check", "a", "b", "extra"], []])
 def test_mirror_takes_check_or_upload_only(tmp_path, args):
     script, state, gh = _mirror_tree(tmp_path)
     proc = _run_mirror(script, state, gh, *args)
@@ -2534,26 +2549,38 @@ def _e2fsprogs() -> tuple[Path, Path]:
     return e2fsck, debugfs
 
 
-def _mkrootfs_dev_tree(tmp_path: Path) -> Path:
+def _mkrootfs_dev_tree(
+    tmp_path: Path,
+    *,
+    script="mkrootfs-dev.sh",
+    lock="alpine-packages.lock",
+    apk_dir="alpine-packages",
+) -> Path:
     """A stub repository for mkrootfs-dev.sh: its tools, a stub minirootfs,
     the fixture packages and their lock (no build/linux)."""
     repo = tmp_path / "repo"
     (repo / "tools").mkdir(parents=True)
-    for name in ("mkrootfs-dev.sh", "ext4-image.sh", "alpine-lock.py", "ext4-signed-hash.sh"):
+    for name in (
+        script,
+        "alpine-image-lib.sh",
+        "ext4-image.sh",
+        "alpine-lock.py",
+        "ext4-signed-hash.sh",
+    ):
         shutil.copy2(REPO_ROOT / "tools" / name, repo / "tools" / name)
     _stub_minirootfs(repo / "build/deps/alpine-minirootfs")
-    lock = _fixture_lock(repo / "build/deps/alpine-packages")
-    (repo / "tools/alpine-packages.lock").write_text(lock)
+    text = _fixture_lock(repo / "build/deps" / apk_dir)
+    (repo / "tools" / lock).write_text(text)
     return repo
 
 
 def _mkrootfs_dev(
-    repo: Path, out: Path, tmp_path: Path, *, umask: int = -1
+    repo: Path, out: Path, tmp_path: Path, *, umask: int = -1, script="mkrootfs-dev.sh"
 ) -> subprocess.CompletedProcess[str]:
     _openssl()
     env = {**os.environ, "LUMEN_PYTHON": sys.executable, "TMPDIR": str(tmp_path)}
     return subprocess.run(
-        ["bash", str(repo / "tools/mkrootfs-dev.sh"), str(out)],
+        ["bash", str(repo / "tools" / script), str(out)],
         capture_output=True,
         text=True,
         check=False,
@@ -3490,3 +3517,23 @@ def test_openssl_discovery_skips_unsuitable_candidates_and_reports_failures(monk
     assert "/brew1/openssl: unsupported version: LibreSSL 3.3.6" in message
     assert "/brew2/openssl: exit 1: cannot load libcrypto" in message
     assert "/path/openssl: unsupported version: OpenSSL 1.1.1" in message
+
+
+def test_mirror_accepts_runtime_lock_without_local_apks(tmp_path):
+    script, state, gh = _mirror_tree(tmp_path, fetched=False)
+    for stem in FIXTURE_APKS:
+        _asset(state, stem)
+    lock = script.parent / "alpine-runtimes.lock"
+    shutil.copyfile(script.parent / "alpine-packages.lock", lock)
+    proc = _run_mirror(script, state, gh, "check", str(lock), str(tmp_path / "absent"))
+    assert proc.returncode == 0, proc.stderr
+
+
+def test_mirror_upload_accepts_runtime_lock_and_directory(tmp_path):
+    script, state, gh = _mirror_tree(tmp_path)
+    lock = script.parent / "alpine-runtimes.lock"
+    shutil.copyfile(script.parent / "alpine-packages.lock", lock)
+    directory = tmp_path / "runtime-apks"
+    shutil.copytree(script.parent.parent / "build/deps/alpine-packages", directory)
+    proc = _run_mirror(script, state, gh, "upload", str(lock), str(directory))
+    assert proc.returncode == 0, proc.stderr

@@ -694,7 +694,7 @@ def test_mkrootfs_fails_on_a_directory_indexed_by_the_unsigned_hash(tmp_path):
 
 
 def _ext4_image(
-    *args: object, env: dict[str, str] | None = None
+    *args: object, env: dict[str, str] | None = None, umask: int = -1
 ) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         ["bash", str(EXT4_IMAGE), *(str(a) for a in args)],
@@ -702,6 +702,7 @@ def _ext4_image(
         text=True,
         check=False,
         env=env,
+        umask=umask,
     )
 
 
@@ -783,6 +784,42 @@ def test_ext4_image_builds_deterministic_image_with_and_without_inodes(tmp_path,
 
     assert not [p for p in tmp_path.iterdir() if p.name.startswith("lumen-ext4-image")]
     assert not [p for p in tmp_path.iterdir() if ".tmp." in p.name]
+
+
+def test_ext4_image_symlink_modes_ignore_host_umask(tmp_path):
+    """macOS symlink modes inherit umask; mke2fs copies those lstat modes."""
+    _, _, debugfs = _e2fsprogs()
+    images = []
+    for mask in (0o022, 0o077):
+        stage = tmp_path / f"stage-{mask:o}"
+        stage.mkdir(mode=0o755)
+        stage.chmod(0o755)
+        target = stage / "target"
+        target.write_bytes(b"symlink target\n")
+        target.chmod(0o644)
+        old_mask = os.umask(mask)
+        try:
+            (stage / "link").symlink_to("target")
+            (stage / "dangling link").symlink_to("missing")
+        finally:
+            os.umask(old_mask)
+        image = tmp_path / f"image-{mask:o}.ext4"
+        proc = _ext4_image(
+            stage,
+            image,
+            "lumen-test",
+            "4c756d65-6e2d-5300-8000-000000000001",
+            "4M",
+            umask=mask,
+        )
+        assert proc.returncode == 0, proc.stdout + proc.stderr
+        for name in ("link", "dangling link"):
+            stats = rootfs.debugfs(image, f'stat "/{name}"', tool=debugfs)
+            assert re.search(r"Type:\s+symlink\s+Mode:\s+0777\b", stats), stats
+        stats = rootfs.debugfs(image, "stat /target", tool=debugfs)
+        assert re.search(r"Type:\s+regular\s+Mode:\s+0644\b", stats), stats
+        images.append(image)
+    assert images[0].read_bytes() == images[1].read_bytes()
 
 
 def test_ext4_image_rejects_invalid_arguments_and_missing_stage(tmp_path):

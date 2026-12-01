@@ -295,7 +295,7 @@ deps-dev: ## Download the Alpine developer image's pinned packages (tools/alpine
 	@mkdir -p $(BUILD)/deps/alpine-packages
 	@cmp -s tools/alpine-packages.lock $(BUILD)/deps/alpine-packages/.lock || cp tools/alpine-packages.lock $(BUILD)/deps/alpine-packages/.lock
 
-$(BUILD)/alpine-dev.ext4: tools/mkrootfs-dev.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-packages/.lock $(BUILD)/deps/alpine-minirootfs/.version $(LINUX_TEST_BINS)
+$(BUILD)/alpine-dev.ext4: tools/mkrootfs-dev.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-packages/.lock $(BUILD)/deps/alpine-minirootfs/.version $(LINUX_TEST_BINS)
 	tools/mkrootfs-dev.sh $@
 
 rootfs-dev: $(BUILD)/alpine-dev.ext4 ## Build the deterministic Alpine developer image (gcc, g++, make, git, sqlite3, vim, curl, python3, ruby) for M8/M9's gates
@@ -352,7 +352,7 @@ deps-runtimes: ## Fetch the sha256-pinned M10 runtime packages
 	tools/fetch-alpine-packages.sh tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes
 	@cmp -s tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes/.lock || cp tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes/.lock
 
-$(BUILD)/alpine-runtimes.ext4: tools/mkrootfs-runtimes.sh tools/ext4-image.sh tools/ext4-signed-hash.sh tools/alpine-lock.py tools/runtime-sources.py $(shell find tools/runtimes -type f) $(BUILD)/deps/alpine-runtimes/.lock $(BUILD)/deps/alpine-minirootfs/.version
+$(BUILD)/alpine-runtimes.ext4: tools/mkrootfs-runtimes.sh tools/alpine-image-lib.sh tools/ext4-image.sh tools/ext4-signed-hash.sh tools/alpine-lock.py tools/runtime-sources.py $(shell python3 tools/runtime-sources.py files) $(BUILD)/deps/alpine-runtimes/.lock $(BUILD)/deps/alpine-minirootfs/.version
 	tools/mkrootfs-runtimes.sh $@
 
 rootfs-runtimes: $(BUILD)/alpine-runtimes.ext4 ## Build the deterministic M10 runtime image with offline sources

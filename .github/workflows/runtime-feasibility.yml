@@ -3,6 +3,13 @@ on:
   workflow_dispatch:
   pull_request:
     paths:
+      - "Makefile"
+      - "tools/ext4-image.sh"
+      - "tools/ext4-signed-hash.sh"
+      - "tools/alpine-image-lib.sh"
+      - "tools/mirror-alpine-packages.sh"
+      - "tests/harness/test_rootfs_runtimes.py"
+      - "tests/harness/test_rootfs_dev.py"
       - "tools/runtimes/**"
       - "tools/alpine-runtimes.*"
       - "tools/runtime-*"
@@ -21,7 +28,7 @@ jobs:
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
-      - uses: astral-sh/setup-uv@v7
+      - uses: astral-sh/setup-uv@v10.3.2
       - name: Require host-resolved package lock
         run: test -s tools/alpine-runtimes.lock
       - name: Prepare pinned dependencies and image

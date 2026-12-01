@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Fetch every .apk in tools/alpine-packages.lock into build/deps/alpine-packages/,
-# sha256-checked (#344), for tools/mkrootfs-dev.sh to build build/alpine-dev.ext4.
+# Fetch every .apk in the selected lock, sha256-checked, into the selected directory.
+# Defaults preserve the M8/M9 developer image; M10 supplies its runtime lock/directory.
 #
 #   tools/fetch-alpine-packages.sh [lock [apk-dir]] (defaults: `make deps-dev`)
 #

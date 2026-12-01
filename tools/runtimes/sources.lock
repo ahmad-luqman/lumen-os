@@ -11,7 +11,7 @@
   "go/go.sum": "ff135eb62d60ed327437accaf270e754e7cc9e94362cbae0a46dac797ad2eb52",
   "go/main.go": "fa8009d71353e7949de5b7dc969ed106d617d286e34a52c2148bfc69c2ca436f",
   "go/main_test.go": "981efed11dee1a36ddd15fa8c394ac320cb4633a343538f5a1ee703ae182098a",
-  "node/local/census-local-1.0.0.tgz": "6d75498218a90ae0ab01606f8b6511d029c7a3ea7ad11742892ea303b61b439d",
+  "node/local/census-local-1.0.0.tgz": "022a84e669743c83dcdccd65485cdb7dfe2047eefb3f2648b25b77ec1b045d8d",
   "node/local/index.cjs": "1737ef29ba647e558b55fccbdaebad1b5737bc2528f166d42d062e240a25c766",
   "node/local/package.json": "7567ab30a9dd9aa6bbbe9bbbfe37a77eed72feda51add65757352f497dfe0fbe",
   "node/main.cjs": "91e234706eb8a27f0ac128b93ed48468291cc39c80a56e3360970dc8e1289540",
