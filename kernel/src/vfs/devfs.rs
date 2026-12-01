@@ -410,22 +410,31 @@ impl VfsInode for DevfsInode {
     }
 }
 
+fn random_poll_mask(seeded: bool) -> PollMask {
+    if seeded { PollMask::IN | PollMask::RDNORM } else { PollMask::OUT | PollMask::WRNORM }
+}
+
+crate::ktest!(
+    fn random_poll_masks_before_and_after_seeding() {
+        crate::kassert_eq!(random_poll_mask(false), PollMask::OUT | PollMask::WRNORM);
+        crate::kassert_eq!(random_poll_mask(true), PollMask::IN | PollMask::RDNORM);
+        Ok(())
+    }
+);
+
 impl Pollable for DevfsInode {
     fn poll(&self, mode: AccessMode, waker: Option<&Arc<dyn PollWaker>>) -> (PollMask, Option<PollGuard>) {
-        if self.kind == DevKind::Random {
-            // Linux v6.12 drivers/char/random.c random_poll: readiness is
-            // independent of open mode. Once seeded, the pool never drains.
-            // No subscription: poll and epoll's guardless timer rechecks a
-            // pool first seeded by a later RDRAND retry.
-            let mask =
-                if rng::is_seeded() { PollMask::IN | PollMask::RDNORM } else { PollMask::OUT | PollMask::WRNORM };
-            return (mask, None);
-        }
         // Match `read_at`/`write_at` when called outside a registered Linux
         // process: `/dev/console` falls back to non-blocking EOF / `klog`
         // (same readiness as `Capture`), while `/dev/tty` has no controlling
         // console (`ENODEV`) and reports `POLLERR`.
         let io = match self.kind {
+            DevKind::Random => {
+                // Linux random_poll: independent of open mode. Subscribe to
+                // the seeding wait queue before checking; the pool never drains.
+                let (seeded, guard) = rng::poll_seeded(waker);
+                return (random_poll_mask(seeded), guard);
+            }
             DevKind::Console => process::try_current_io().unwrap_or(process::ConsoleIo::Capture),
             DevKind::Tty => match process::try_current_io() {
                 Some(io) => io,
@@ -455,6 +464,7 @@ impl Pollable for DevfsInode {
 
 crate::ktest!(
     fn watch_open_random_device() {
+        use crate::linux::epoll::{EPOLL_EVENT_SIZE, decode_event, encode_event};
         use crate::linux::general;
         use crate::net::sock::ktest_support::syscall as call;
         use crate::user::{copy_from_user, copy_to_user};
@@ -469,9 +479,8 @@ crate::ktest!(
         let node = fs.root_inode().lookup(b"random").map_err(|_| "random")?;
         let pollable = node.pollable().ok_or("random must support epoll")?;
         for mode in [AccessMode::ReadOnly, AccessMode::WriteOnly, AccessMode::ReadWrite] {
-            let (mask, guard) = pollable.poll(mode, None);
+            let (mask, _) = pollable.poll(mode, None);
             kassert_eq!(mask, PollMask::IN | PollMask::RDNORM);
-            kassert!(guard.is_none());
         }
         kassert!(fs.root_inode().lookup(b"urandom").map_err(|_| "urandom")?.pollable().is_none());
 
@@ -482,10 +491,8 @@ crate::ktest!(
             let fd = process::install_current_fd(file, false).map_err(|_| "install random")? as u64;
             let epfd = call(general::__NR_epoll_create1, [0; 6]);
             kassert!((epfd as i64) >= 0);
-            let mut event = [0u8; 12];
-            event[..4].copy_from_slice(&(EPOLLIN | EPOLLOUT).to_le_bytes());
             let data = 0x547_abcd_1234_5678u64;
-            event[4..].copy_from_slice(&data.to_le_bytes());
+            let mut event: [u8; EPOLL_EVENT_SIZE] = encode_event(EPOLLIN | EPOLLOUT, data);
             copy_to_user(base, &event).map_err(|_| "write event")?;
             kassert_eq!(call(general::__NR_epoll_ctl, [epfd, u64::from(EPOLL_CTL_ADD), fd, base, 0, 0]), 0);
             // Level triggering persists after a read, and a seeded random
@@ -493,13 +500,57 @@ crate::ktest!(
             for _ in 0..2 {
                 kassert_eq!(call(general::__NR_epoll_wait, [epfd, base, 1, 0, 0, 0]), 1);
                 copy_from_user(&mut event, base).map_err(|_| "read event")?;
-                kassert_eq!(u32::from_le_bytes(event[..4].try_into().unwrap()), EPOLLIN);
-                kassert_eq!(u64::from_le_bytes(event[4..].try_into().unwrap()), data);
+                kassert_eq!(decode_event(&event), (EPOLLIN, data));
                 kassert_eq!(call(general::__NR_read, [fd, base + 64, 32, 0, 0, 0]), 32);
             }
             kassert_eq!(call(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
             kassert_eq!(call(general::__NR_epoll_wait, [epfd, base, 1, 0, 0, 0]), 0);
             kassert_eq!(call(general::__NR_close, [epfd, 0, 0, 0, 0, 0]), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn random_blocking_poll_and_select() {
+        use crate::linux::general;
+        use crate::net::sock::ktest_support::syscall as call;
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::OpenFlags;
+
+        kassert!(rng::is_seeded());
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let file = process::open_kernel_file(b"/dev/random", OpenFlags::O_RDONLY, 0).map_err(|_| "open random")?;
+            let fd = process::install_current_fd(file, false).map_err(|_| "install random")? as u64;
+            let readable = (PollMask::IN | PollMask::RDNORM).bits();
+            let mut pollfd = [0u8; 8];
+            pollfd[..4].copy_from_slice(&(fd as i32).to_ne_bytes());
+            pollfd[4..6].copy_from_slice(&readable.to_ne_bytes());
+            // Nonzero/infinite waits force wait_ready's subscribing first pass.
+            for (nr, timeout) in [(general::__NR_poll, 60_000), (general::__NR_ppoll, 0)] {
+                copy_to_user(base, &pollfd).map_err(|_| "write pollfd")?;
+                kassert_eq!(call(nr, [base, 1, timeout, 0, 0, 0]), 1);
+                copy_from_user(&mut pollfd, base).map_err(|_| "read pollfd")?;
+                kassert_eq!(u16::from_ne_bytes([pollfd[6], pollfd[7]]), readable);
+            }
+            kassert!(fd < 64);
+            let bit = 1u64 << fd;
+            for nr in [general::__NR_select, general::__NR_pselect6] {
+                copy_to_user(base, &bit.to_ne_bytes()).map_err(|_| "write fdset")?;
+                kassert_eq!(call(nr, [fd + 1, base, 0, 0, 0, 0]), 1);
+                let mut set = [0u8; 8];
+                copy_from_user(&mut set, base).map_err(|_| "read fdset")?;
+                kassert_eq!(u64::from_ne_bytes(set), bit);
+            }
+            pollfd[4..6].copy_from_slice(&PollMask::OUT.bits().to_ne_bytes());
+            pollfd[6..].fill(0);
+            copy_to_user(base, &pollfd).map_err(|_| "write output pollfd")?;
+            kassert_eq!(call(general::__NR_poll, [base, 1, 1, 0, 0, 0]), 0);
+            copy_from_user(&mut pollfd, base).map_err(|_| "read output pollfd")?;
+            kassert_eq!(u16::from_ne_bytes([pollfd[6], pollfd[7]]), 0);
+            kassert_eq!(call(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
             Ok(())
         })?
     }

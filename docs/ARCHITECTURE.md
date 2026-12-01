@@ -5718,7 +5718,8 @@ invalidates every address space's mappings, as `ftruncate`. `openat` and
 `sched_getscheduler`, `sched_get_priority_max`, `sched_get_priority_min`
 and `sched_rr_get_interval` (142–148: no real-time policies, no census
 call; musl's pthread scheduling attributes then fail); `signalfd` and
-`signalfd4` (282, 289: no census call, and no milestone plans them yet);
+`signalfd4` (282, 289: no census call; the M10 epic #578 decides their
+scope, with `ReadyMutexCircularity` tagged there);
 `times` (100) and the CPU-time clocks (no census call). M9 (#450)
 implements `sendfile` and the CPU-time clocks in `clock_gettime` (C7,
 from #451's census) and keeps the rest. This list is
@@ -10094,8 +10095,11 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     `write` → `count`, `lseek` → 0. `/dev/random` supports poll/epoll (#547):
     `POLLIN | POLLRDNORM` once seeded, otherwise `POLLOUT | POLLWRNORM`,
     independent of open mode (Linux v6.12 `random_poll`). The pool never
-    drains; guardless timer rechecks observe later seeding without drawing
-    entropy in poll. `/dev/urandom` retains the default poll mask and no
+    drains. Poll subscribes to the RNG seeding wait queue before checking
+    readiness and may retry the bounded RDRAND seed without drawing pool
+    output or waiting on a device. The first seed from any source notifies
+    `POLLIN | POLLRDNORM` after releasing the leaf pool lock; later fills
+    never notify this queue. `/dev/urandom` retains the default poll mask and no
     epoll support, as Linux's `urandom_fops` has no poll callback.
   - `/dev/tty` (`5:0`, `0o666`): opens the caller's controlling terminal,
     the PTY slave when one is associated; `-ENXIO` without one.

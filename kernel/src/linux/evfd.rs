@@ -103,12 +103,12 @@ impl EventFd {
     }
 
     /// `write(2)` on an eventfd (Linux v6.12 `fs/eventfd.c` `eventfd_write`):
-    /// buffers shorter than 8 bytes or value `u64::MAX` return `-EINVAL`;
+    /// buffers not exactly 8 bytes or value `u64::MAX` return `-EINVAL`;
     /// copies the `u64` from user memory before taking the counter lock;
     /// overflow blocks interruptibly (`-ERESTARTSYS`) or returns `-EAGAIN`
     /// when non-blocking.
     pub fn write(&self, user_buf: u64, count: u64, nonblock: bool) -> Result<u64, u32> {
-        if count < IO_SIZE as u64 {
+        if count != IO_SIZE as u64 {
             return Err(errno::EINVAL);
         }
         let mut raw = [0u8; IO_SIZE];
@@ -440,6 +440,7 @@ crate::ktest!(
                 kassert_eq!(call(general::__NR_read, [efd, A, len, 0, 0, 0]), neg(errno::EINVAL));
                 kassert_eq!(call(general::__NR_write, [efd, A, len, 0, 0, 0]), neg(errno::EINVAL));
             }
+            kassert_eq!(call(general::__NR_write, [efd, A, 16, 0, 0, 0]), neg(errno::EINVAL));
             // Write u64::MAX -> -EINVAL; bad pointer -> -EFAULT.
             copy_to_user(A, &u64::MAX.to_ne_bytes()).map_err(|_| "copy max")?;
             kassert_eq!(call(general::__NR_write, [efd, A, 8, 0, 0, 0]), neg(errno::EINVAL));

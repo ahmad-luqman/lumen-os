@@ -831,7 +831,7 @@ pub(crate) fn decode_event(raw: &[u8; EPOLL_EVENT_SIZE]) -> (u32, u64) {
     )
 }
 
-fn encode_event(events: u32, data: u64) -> [u8; EPOLL_EVENT_SIZE] {
+pub(crate) fn encode_event(events: u32, data: u64) -> [u8; EPOLL_EVENT_SIZE] {
     let mut raw = [0u8; EPOLL_EVENT_SIZE];
     raw[0..4].copy_from_slice(&events.to_le_bytes());
     raw[4..12].copy_from_slice(&data.to_le_bytes());

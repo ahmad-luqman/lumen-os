@@ -36,7 +36,7 @@
 # pointing at its tracking issue; a fixed case passing fails the gate, so its
 # line is deleted in the fix's PR.
 epoll_test:EpollTest.ReadyMutexCircularity # needs signalfd (ENOSYS by design in M9, section 8) #578
-eventfd_test:EventfdTest.BigWriteFails skip # test skips when uname release is below 6.9 (Lumen reports 6.6) #547
+eventfd_test:EventfdTest.BigWriteFails skip # only the uname >= 6.9 gate remains (Lumen reports 6.6); oversized writes return EINVAL #547
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540

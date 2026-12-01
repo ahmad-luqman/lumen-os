@@ -60,6 +60,7 @@
 
 use alloc::format;
 use alloc::string::ToString;
+use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -67,6 +68,7 @@ use log::{info, warn};
 use lumen_mm::FRAME_SIZE;
 use lumen_pci::PciAddr;
 use lumen_rand::{DrawFailed, Pool, RETRIES, all_same, clear, fill_words, should_warn};
+use lumen_vfs::{PollGuard, PollMask, PollWaker};
 use virtio_drivers::device::common::Feature;
 use virtio_drivers::queue::VirtQueue;
 use virtio_drivers::transport::Transport;
@@ -74,6 +76,7 @@ use virtio_drivers::transport::Transport;
 use crate::arch::Rdrand;
 use crate::pci::{DeviceInfo, DeviceResources};
 use crate::sync::SpinLock;
+use crate::vfs::KernelPollHead;
 use crate::virtio::{self, Doorbell, ProbeError, StatusHandle, VirtioHal, VirtioTransport, WaitError};
 
 /// The driver table's name for the virtio-rng row.
@@ -98,6 +101,58 @@ const _: () = assert!(DRAW.is_multiple_of(8));
 const SEED_WORDS: usize = 8;
 
 static POOL: SpinLock<Pool> = SpinLock::new(Pool::new());
+/// Like Linux's crng_init_wait: only the first seeding transition wakes it.
+static SEED_WAIT: SpinLock<Option<KernelPollHead>> = SpinLock::new(None);
+
+fn seed_wait() -> KernelPollHead {
+    if let Some(head) = SEED_WAIT.lock().clone() {
+        return head;
+    }
+    // As in serial_in: allocate and free any losing allocation outside locks.
+    let fresh = KernelPollHead::new();
+    let (head, unused) = {
+        let mut slot = SEED_WAIT.lock();
+        if let Some(existing) = slot.as_ref() {
+            (existing.clone(), Some(fresh))
+        } else {
+            *slot = Some(fresh.clone());
+            (fresh, None)
+        }
+    };
+    drop(unused);
+    head
+}
+
+/// POOL is a leaf IRQ-off lock: release it before notifying subscribers.
+fn mix_seed(bytes: &[u8]) {
+    let became_seeded = {
+        let mut pool = POOL.lock();
+        let was_seeded = pool.is_seeded();
+        pool.mix(bytes);
+        !was_seeded && pool.is_seeded()
+    };
+    if became_seeded {
+        let head = SEED_WAIT.lock().clone();
+        if let Some(head) = head {
+            head.notify(PollMask::IN | PollMask::RDNORM);
+        }
+    }
+}
+
+/// Subscribe before checking readiness so a concurrent seed cannot be missed.
+/// While unseeded, retry the bounded RDRAND seed (at most 8 * RETRIES
+/// instructions); never wait on a device or draw output from the pool.
+/// If that fails, readiness waits for a later seed/fill.
+pub fn poll_seeded(waker: Option<&Arc<dyn PollWaker>>) -> (bool, Option<PollGuard>) {
+    let guard = waker.map(|w| seed_wait().subscribe(Arc::clone(w)));
+    if !is_seeded() {
+        let token = *TOKEN.lock();
+        if let Some(r) = token {
+            seed_from_rdrand(r);
+        }
+    }
+    (is_seeded(), guard)
+}
 /// The virtio-rng device, when bound and not taken by a request.
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
 /// A virtio-rng device is bound and hasn't failed since (it may be taken).
@@ -296,7 +351,7 @@ fn seed_from_rdrand(r: Rdrand) -> bool {
             false
         }
         Ok(()) => {
-            POOL.lock().mix(words.as_flattened());
+            mix_seed(words.as_flattened());
             // (Two callers seeding at once: both mix, one store wins.)
             RDRAND.store(RDRAND_IN_USE, Ordering::Relaxed);
             true
@@ -332,11 +387,8 @@ pub fn fill(buf: &mut [u8]) -> Result<(), NoSource> {
         }
         got += DRAW;
     }
-    let stream = {
-        let mut pool = POOL.lock();
-        pool.mix(&seed[..got]);
-        pool.stream()
-    };
+    mix_seed(&seed[..got]);
+    let stream = POOL.lock().stream();
     clear(&mut seed);
     let mut stream = stream.ok_or_else(NoSource::now)?;
     stream.fill(buf);
@@ -513,7 +565,7 @@ fn bring_up(res: DeviceResources) -> Result<(), ProbeError> {
         return Err(ProbeError::Unusable(why));
     }
     // Published only now, after the last fallible check.
-    POOL.lock().mix(&seed);
+    mix_seed(&seed);
     clear(&mut seed);
     *DEVICE.lock() = Some(dev);
     VIRTIO.store(true, Ordering::Relaxed);
