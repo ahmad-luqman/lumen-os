@@ -297,6 +297,7 @@ tests = [
     "ktest:lumen_kernel::mm::user_vm::m10_remap_shrinks_across_split_vmas",
     "ktest:lumen_kernel::mm::user_vm::m10_map_locked_zero_limit_is_eperm",
     "ktest:lumen_kernel::mm::user_vm::m10_tmpfs_remove_invalidates_before_and_after_punch",
+"ktest:lumen_kernel::mm::user_vm::madvise_preserves_elf_image_bytes_and_execution",
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_locked_syscalls_and_invalidate",
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_mremap_as_limit_and_root_memlock_bypass",
 ]

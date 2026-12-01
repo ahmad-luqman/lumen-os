@@ -41,6 +41,11 @@
 //! MADV_DONTNEED_LOCKED (24) is accepted; advice 18/19 is rejected below.
 //!
 //! **Not as Linux:**
+//! - MADV_DONTNEED/DONTNEED_LOCKED preserve pages in executable/interpreter
+//!   image ranges, as does the advisory MADV_FREE. ELF loading copies file
+//!   bytes into anonymous pages without refaultable backing: discarding them
+//!   would zero text/data. Dirtied .data is therefore not reverted to the file
+//!   contents; the partial .bss tail on an image page is preserved too.
 //! - MREMAP_DONTUNMAP and MADV_WIPEONFORK/KEEPONFORK return EINVAL;
 //!   WIPEONFORK needs a distinct inherited zero-page policy, deferred here.
 //! - MLOCK_ONFAULT skips population checks; MCL_ONFAULT is accepted. Locks are VMA

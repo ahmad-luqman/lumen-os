@@ -5486,7 +5486,21 @@ impl AddressSpace {
                     .set_flag(a, b - a, VmaFlags::DONTFORK, advice == general::MADV_DONTFORK)
                     .expect("mapped portion"),
                 general::MADV_DONTNEED | general::MADV_DONTNEED_LOCKED => {
-                    self.unmap_range_locked(&mut inner, a, b);
+                    // ELF file bytes were copied into anonymous pages; images
+                    // only names them, so a refault would silently zero them.
+                    // Keep those pages, including dirty data and partial BSS
+                    // tails. Ranges can overlap and need not be sorted.
+                    let mut addr = a;
+                    while addr < b {
+                        if let Some(image) = inner.images.iter().find(|r| r.start <= addr && addr < r.end) {
+                            addr = image.end.min(b);
+                        } else {
+                            let next = inner.images.iter().filter(|r| r.start > addr).map(|r| r.start).min();
+                            let end = next.unwrap_or(b).min(b);
+                            self.unmap_range_locked(&mut inner, addr, end);
+                            addr = end;
+                        }
+                    }
                 }
                 _ => (), // Validated advisory values have no reclaim policy yet.
             }
@@ -5725,6 +5739,68 @@ impl AddressSpace {
         Ok(dest)
     }
 }
+
+crate::ktest!(
+    fn madvise_preserves_elf_image_bytes_and_execution() {
+        use crate::linux::process::ConsoleIo;
+        use crate::sched::UserSpaceGuard;
+        use crate::user::{UserExit, copy_from_user, copy_to_user, run_elf_process};
+        use crate::{kassert, kassert_eq};
+        const TEXT: u64 = 0x40_1000;
+        const DATA: u64 = 0x40_2000;
+        const BSS: u64 = 0x40_3000;
+        let mut elf = build_relro_test_elf();
+        // mov edi, 42; mov eax, 231 (exit_group); syscall; ud2
+        let code = [0xbf, 42, 0, 0, 0, 0xb8, 231, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b];
+        elf[0x1000..0x1000 + code.len()].copy_from_slice(&code);
+        let vol = ktest_files::TmpfsVolume::new(610, 8 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "advice-image", &elf)?;
+        let image_file = ImageFile::of(&*file, Arc::from(b"/advice-image".as_slice()));
+        let plan = LoadedElf::parse(&elf).map_err(|_| "plan")?;
+        let source = ImageSource::Bytes(alloc::borrow::Cow::Borrowed(&elf));
+        let image = ElfImage { plan: &plan, source: &source, file: Some(&image_file) };
+        let (space, prog) =
+            AddressSpace::from_images(image, None, &[b"advice"], &[], b"advice", [0; 16]).map_err(|_| "load")?;
+        let space = Arc::new(space);
+        {
+            let _active = UserSpaceGuard::enter(space.clone());
+            let mut original = [0; 2 * PAGE_SIZE as usize];
+            copy_from_user(&mut original, TEXT).map_err(|_| "original bytes")?;
+            copy_to_user(BSS, b"discard").map_err(|_| "populate BSS")?;
+            kassert_eq!(space.madvise(TEXT, BSS + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+            kassert!(file_vm_leaf(&space, BSS).is_none());
+            let mut after = [0; 2 * PAGE_SIZE as usize];
+            copy_from_user(&mut after, TEXT).map_err(|_| "image bytes")?;
+            kassert_eq!(after, original);
+            let mut zero = [1; 7];
+            copy_from_user(&mut zero, BSS).map_err(|_| "refault BSS")?;
+            kassert_eq!(zero, [0; 7]);
+            // The documented no-op preserves dirty .data and its partial BSS
+            // tail too, including with LOCKED advice and after VMA splitting.
+            copy_to_user(DATA + 0x800, b"dirty!!!").map_err(|_| "dirty data")?;
+            copy_to_user(DATA + 0x900, b"tail").map_err(|_| "dirty tail")?;
+            copy_from_user(&mut original, TEXT).map_err(|_| "dirty snapshot")?;
+            for advice in [general::MADV_FREE, general::MADV_DONTNEED, general::MADV_DONTNEED_LOCKED] {
+                kassert_eq!(space.madvise(TEXT, BSS, advice as i32), Ok(()));
+                copy_from_user(&mut after, TEXT).map_err(|_| "preserved bytes")?;
+                kassert_eq!(after, original);
+            }
+            space.mlock(DATA, PAGE_SIZE, true, u64::MAX).map_err(|_| "lock")?;
+            kassert_eq!(space.madvise(TEXT, BSS, general::MADV_DONTNEED_LOCKED as i32), Ok(()));
+            copy_from_user(&mut after, TEXT).map_err(|_| "locked bytes")?;
+            kassert_eq!(after, original);
+            space.munlockall();
+            kassert_eq!(space.madvise(TEXT, BSS, general::MADV_REMOVE as i32), Err(errno::EINVAL));
+            kassert_eq!(
+                space.mremap(TEXT, 0, PAGE_SIZE, u64::from(general::MREMAP_MAYMOVE), 0, u64::MAX, VmLimits::UNLIMITED),
+                Err(errno::EINVAL)
+            );
+        }
+        let (exit, _) = run_elf_process("ktest-advice", space, prog.entry, prog.rsp, ConsoleIo::Capture, None)?;
+        kassert_eq!(exit, UserExit::Exited(42));
+        Ok(())
+    }
+);
 
 crate::ktest!(
     fn m10_remap_moves_frames_and_fork_omits_flagged_pages() {
