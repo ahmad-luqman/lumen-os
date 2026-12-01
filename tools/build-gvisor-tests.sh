@@ -3,10 +3,18 @@
 # patches, downloads, or execution of target programs. Requires the existing
 # pinned zig, cmake, ninja, and Python 3. Build reports survive partial failure.
 # GVISOR_TEST_JOBS bounds C++ compilation memory (default 2).
+# GVISOR_TEST_SUITE=mm selects #582 in build/gvisor-mm-tests; socket is default.
 set -euo pipefail
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 cd "$ROOT"
-OUT="$ROOT/build/gvisor-tests"
+# The mm/signal spike is opt-in so the recorded M9 reference stays unchanged.
+SUITE=${GVISOR_TEST_SUITE:-socket}
+case "$SUITE" in
+    socket) OUT="$ROOT/build/gvisor-tests" ;;
+    mm) OUT="$ROOT/build/gvisor-mm-tests" ;;
+    *) echo "GVISOR_TEST_SUITE must be socket or mm" >&2; exit 2 ;;
+esac
+export GVISOR_TEST_SUITE="$SUITE"
 for tool in cmake ninja python3; do
     command -v "$tool" >/dev/null || { echo "build-gvisor-tests: missing $tool" >&2; exit 1; }
 done
@@ -67,8 +75,9 @@ CPP
 PYTHONPATH=tools/harness python3 - "$OUT" <<'PY'
 from pathlib import Path
 import json
+import os
 import sys
-from lumen_harness.gvisor import build_rules
+from lumen_harness.gvisor import SOCKET_BINARY_COUNT, build_rules
 
 out = Path(sys.argv[1])
 src = out / 'src/gvisor'
@@ -90,7 +99,11 @@ def family(path):
 
 selected = {k: family(v.sources[0]) for k, v in rules.items()
             if v.kind == 'binary' and len(v.sources) == 1 and family(v.sources[0])}
-assert len(selected) == 34, f'pinned BUILD changed: expected 34 binaries, got {len(selected)}'
+assert len(selected) == SOCKET_BINARY_COUNT, f'pinned BUILD changed: expected 34 binaries, got {len(selected)}'
+if os.environ['GVISOR_TEST_SUITE'] == 'mm':
+    from lumen_harness.gvisor import MM_BINARIES
+    selected = {f'//test/syscalls/linux:{name}':
+                family for name, family in MM_BINARIES.items()}
 
 def closure(key, seen):
     if key in seen:
@@ -113,6 +126,8 @@ def closure(key, seen):
         libs |= lib
     return sources, libs
 
+# Every selected target must build: a failure lands in not-built.txt and
+# mkrootfs-gvisor.sh refuses the image.
 sets = {k: closure(k, set()) for k in selected}
 # Bazel's malloc override preserves errno across new/delete, including test
 # assertion allocations. Keep it instead of relying on libc++'s allocator.
