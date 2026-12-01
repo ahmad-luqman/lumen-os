@@ -5773,7 +5773,7 @@ section 7's stack and is a dependency of B2 and B3. The developer image
 | B5 | `epoll` | B0, B1, #461 | `kernel/src/linux/epoll.rs` (`Epoll`, the release hook, deferred notify), `syscall/epoll.rs`, lumen-vfs's `PollWaker`/`PollDefer` change (section 10) and every waker's update; `cargo:lumen-epoll`, `cargo:lumen-vfs`, `ktest:lumen_kernel::linux::epoll::interest_outlives_a_closed_dup_and_goes_with_the_last`, `ktest:lumen_kernel::linux::epoll::nested_notify_is_deferred_past_the_source_lock`, `ktest:lumen_kernel::linux::epoll::epoll_ctl_errors_in_linux_order`, `ktest:lumen_kernel::linux::epoll::copy_out_fault_unreports_the_rest`, `scenario:test_linux_io::test_epoll_edge_and_level_triggered` | 9, 10 |
 | B6 | `eventfd` and `timerfd` | B0, #468 | `kernel/src/linux/evfd.rs`, `syscall/evfd.rs`, `linux::timer`'s timerfd target; `cargo:lumen-eventfd`, `ktest:lumen_kernel::linux::evfd::timerfd_expiries_count_on_the_timers_worker`, `scenario:test_linux_io::test_eventfd_and_timerfd` | 8, 10 |
 | C1 | `AF_UNIX` stream, datagram and seqpacket | B1, #464, #466 | `kernel/src/net/unix.rs` (bound-socket and abstract tables, autobind, `SO_PEERCRED`), `S_IFSOCK` in `vfs/tmpfs.rs`'s and `vfs/ext4.rs`'s `mknod`, `mknodat`'s socket type, a socket node's open `-ENXIO`; `cargo:lumen-unix`, `ktest:lumen_kernel::net::unix::path_bind_makes_a_socket_inode_on_tmpfs_and_ext4`, `ktest:lumen_kernel::net::unix::unlink_while_bound_keeps_the_socket_and_frees_the_name`, `ktest:lumen_kernel::vfs::ext4::ext4_socket_mknod_writes_a_special_inode`, `scenario:test_net::test_af_unix_and_scm_rights` (its checks tagged C1), `scenario:test_net::test_af_unix_without_network_stack`, `ktest:lumen_kernel::net::unix::writer_refunds_wake_before_pollout_watermark`, `ktest:lumen_kernel::net::unix::datagram_poll_relays_peer_queue_space_and_shutdown`, `ktest:lumen_kernel::net::unix::accept_releases_listener_before_wait_and_notify`, `ktest:lumen_kernel::net::unix::blocking_accept_wakes_on_connect`, `ktest:lumen_kernel::net::unix::unlinked_ext4_socket_does_not_capture_reused_inode`, `ktest:lumen_kernel::net::unix::blocked_readers_observe_send_shutdown_and_close`, `ktest:lumen_kernel::net::unix::seqpacket_blocked_connect_wakes_on_accept`, `ktest:lumen_kernel::net::unix::release_frees_abstract_name_while_socket_is_referenced`, `ktest:lumen_kernel::net::unix::datagram_budget_wait_observes_shutdown_and_peer_change`, `ktest:lumen_kernel::net::unix::unix_credentials_abstract_types_and_error_ordering`, `ktest:lumen_kernel::net::unix::af_unix_charges_the_shared_network_budget`, `ktest:lumen_kernel::net::unix::stream_initial_charges_and_sndbuf_errors_preserve_state`, `ktest:lumen_kernel::net::unix::dispose_runs_after_queue_unlock`, `ktest:lumen_kernel::net::unix::dgram_explicit_dead_peer_disconnects_and_error_order`, `ktest:lumen_kernel::net::unix::state_changes_wake_blocked_unix_waiters`, `ktest:lumen_kernel::net::unix::dgram_reset_on_send_and_live_peer_names`, `ktest:lumen_kernel::net::unix::dgram_send_waits_for_budget_before_resolving_peer`, `ktest:lumen_kernel::net::unix::sndbuf_set_while_connecting_applies_to_the_pair`, `ktest:lumen_kernel::net::unix::wait_loop_rechecks_peer_bind_and_seqpacket_reset`, `ktest:lumen_kernel::net::unix::connected_receives_report_the_sender_address` | 9, 10 |
-| C2 | `SCM_RIGHTS`, `SCM_CREDENTIALS` and the collector | C1 | `kernel/src/net/unix_gc.rs` (the in-flight registry, the cap, `unix_gc`); `ktest:lumen_kernel::net::unix_gc::collects_an_unreachable_in_flight_cycle`, `ktest:lumen_kernel::net::unix_gc::in_flight_cap_gives_etoomanyrefs`, `ktest:lumen_kernel::net::unix_gc::closing_a_long_in_flight_chain_doesnt_recurse`, `scenario:test_net::test_af_unix_and_scm_rights` (its checks tagged C2), `ktest:lumen_kernel::net::unix_gc::gc_gate_drains_readers_and_blocks_new_admission`, `ktest:lumen_kernel::net::unix_gc::sustained_scm_rights_cannot_starve_collection`, `ktest:lumen_kernel::net::unix_gc::exclusive_walk_resnapshots_after_peek_rescue`, `ktest:lumen_kernel::net::unix_gc::restart_cap_forces_exclusive_walk_and_non_unix_doesnt_bump_seq`, `ktest:lumen_kernel::net::unix_gc::outer_rerun_budget_prevents_close_hang` (#514) | 9, 10 |
+| C2 | `SCM_RIGHTS`, `SCM_CREDENTIALS` and the collector | C1 | `kernel/src/net/unix_gc.rs` (the in-flight registry, the cap, `unix_gc`); `ktest:lumen_kernel::net::unix_gc::collects_an_unreachable_in_flight_cycle`, `ktest:lumen_kernel::net::unix_gc::in_flight_cap_gives_etoomanyrefs`, `ktest:lumen_kernel::net::unix_gc::closing_a_long_in_flight_chain_doesnt_recurse`, `scenario:test_net::test_af_unix_and_scm_rights` (its checks tagged C2), `ktest:lumen_kernel::net::unix_gc::gc_gate_drains_readers_and_blocks_new_admission`, `ktest:lumen_kernel::net::unix_gc::sustained_scm_rights_cannot_starve_collection`, `ktest:lumen_kernel::net::unix_gc::exclusive_walk_resnapshots_after_peek_rescue`, `ktest:lumen_kernel::net::unix_gc::restart_cap_forces_exclusive_walk_and_non_unix_doesnt_bump_seq`, `ktest:lumen_kernel::net::unix_gc::outer_rerun_budget_prevents_close_hang` (#514), `ktest:lumen_kernel::net::unix::unix_passcred_send_time_credentials`, `ktest:lumen_kernel::net::unix::unix_passcred_stream_boundaries`, `ktest:lumen_kernel::net::unix::unix_passcred_before_accept` (#538), `cargo:lumen-unix` | 9, 10 |
 | C3 | UDP over IPv4 and IPv6 | B3, B4, #464 | `kernel/src/net/udp.rs`; `scenario:test_net::test_udp_datagrams_over_loopback`, `test_dhcp_dns_and_loopback`'s DNS check | 7, 8 |
 | C4 | TCP over IPv4 and IPv6 | B3, B4, #464 | `kernel/src/net/tcp.rs` (connect, listen and its pool, accept, shutdown, errors, `SIGPIPE`); `scenario:test_net::test_ipv4_and_ipv6_tcp_echo`, `test_dhcp_dns_and_loopback`'s TCP checks | 7, 8 |
 | C5 | options, names and message calls | C1, C3, C4 | `tests/conformance/libc-test-xfail.txt` loses #434's two entries (libc-test's `socket.c` needs C3's UDP and C5's `getsockname` and `SO_RCVTIMEO`; the PR says `Fixes #434`); the option table in `net/inet.rs` and `net/unix.rs`, `getsockname`/`getpeername`, `sendmsg`/`recvmsg` control paths, `SO_RCVTIMEO`/`SO_SNDTIMEO`; `scenario:test_net::test_bsd_socket_options_and_nonblocking` | 7, 8 |
@@ -5987,7 +5987,8 @@ The rules every implementor keeps:
   Linux's `scm_detach_fds`.
 - **`SCM_CREDENTIALS`:** any values pass, as Linux's `scm_check_creds`
   lets a caller with `CAP_SYS_ADMIN`, `CAP_SETUID` and `CAP_SETGID` (root);
-  a pid naming no process is `-ESRCH`.
+  a pid naming no process is `-ESRCH`. Capability drops remain unsupported
+  until M11 (#540).
 
 **Changed rows.**
 - `read`, `write`, `readv` and `writev` (0, 1, 19, 20) on a socket are a
@@ -11005,9 +11006,9 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     `SleepMutex<DgramQueue<InFlightFile, UnixName, DgramSender>>` (the
     crate's `<F, A, S>`: rights, sender address, sender handle), and an
     `Arc<SpinLock<SendBudget>>` (10c leaf). Each `Datagram` carries the
-    sender's name (`addr`), its credentials (`cred: Ucred`, required on
-    every send, as `UNIXCB(skb)`) and `DgramSender`, the handle of the
-    sender's budget: the budget is charged briefly under the receiver's
+    sender's name (`addr`), its attached credentials or `Ucred::ABSENT`
+    (`cred: Ucred`, required on every send, as `UNIXCB(skb)`) and
+    `DgramSender`, the handle of the sender's budget: the budget is charged briefly under the receiver's
     queue lock (`send_charged`), and a `recv`, `purge` or `close` credits
     it after releasing that lock.
   - **Seqpacket (in M9):** `lumen-unix::SeqpacketPair`, a connected pair
@@ -11087,12 +11088,28 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     of every type capture their peer credentials (Linux v6.12
     `af_unix.c:801,1652,1683,1725`).
   - **`SCM_CREDENTIALS`:** checked by the handler (section 8's
-    `SockOps` rules). Every send records the writer's credentials (the
-    required `cred: Ucred` of `StreamPair::send` and of `Datagram`); an
-    explicit `SCM_CREDENTIALS` (`Ancillary::cred`) replaces them, as
-    `unix_scm_to_skb`. A receiver with `SO_PASSCRED` (C2) gets what was
-    recorded, and a stream read with it stops where the writer changes
-    (`check_creds`).
+    `SockOps` rules). Explicit credentials are retained regardless of socket
+    flags. Implicit writer credentials are attached only when either endpoint
+    has `SO_PASSCRED` at send time, or the receiving connection has not yet
+    been accepted (`unix_passcred_enabled`, Linux v6.12; #538). Otherwise the
+    required `cred: Ucred` of `StreamPair::send` and `Datagram` is
+    `Ucred::ABSENT` (`{pid: 0, uid: 65534, gid: 65534}`), the ABI result for
+    absent pid and invalid kernel uid/gid. Enabling `SO_PASSCRED` after enqueue
+    never rewrites queued credentials. `Ucred::for_send` owns this selection.
+    A receiver with `SO_PASSCRED` gets the recorded credentials; stream reads
+    (including peek and waitall) stop at any pid, uid or gid change, merging
+    equal credentials. Without `SO_PASSCRED`, credential boundaries do not
+    stop a read. Once enabled during a read, credential checking remains
+    latched; the first segment seen with the flag establishes the baseline.
+    Emission uses the current receive flag, including `{0,0,0}` for an empty
+    EOF read's zero-initialized scm cookie. `UnixConn::passcred` mirrors each
+    connected endpoint's option atomically. B stays true until accept stores
+    the listener's inherited flag, before constructing the new socket's state
+    lock; subsequent updates use that lock. No peer queue admission or nested
+    state lock is required.
+    Capability drops and PID namespace translation remain M11: the gVisor
+    `CredPassDifferentPIDUnprivileged` case cannot drop `CAP_SYS_ADMIN` through
+    the fixed-root `capset` implementation (#540).
 - **`SCM_RIGHTS` (C2):**
   - **Send:** the handler resolves each descriptor to an `InFlightFile`
     before any queue lock (section 8). Its reference counts in
@@ -11225,6 +11242,16 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     (`SEGMENT_OVERHEAD`) per segment, a deviation from Linux's
     `sndbuf / 2 - 64` chunks with overshoot; partial writes keep a
     `POLLOUT` writer from spinning.
+- **Credential regression coverage (#538):** `cargo:lumen-unix` tests
+  send-time attachment, explicit override, all three credential boundary
+  fields, and the named gVisor queue-before-passcred/coalescing cases.
+  `ktest:lumen_kernel::net::unix::unix_passcred_send_time_credentials` checks
+  write/null-control/rights across all three socket types, sender-only and
+  receiver-only attachment, peek, and explicit credentials through syscalls.
+  `ktest:lumen_kernel::net::unix::unix_passcred_stream_boundaries` checks
+  option transitions, merging, peek and blocking waitall.
+  `ktest:lumen_kernel::net::unix::unix_passcred_before_accept` checks pending
+  connections and accept-time flag inheritance for stream and seqpacket.
 - **Tested by** `cargo:lumen-unix` (#466) and
   `ktest:lumen_kernel::net::unix::path_bind_makes_a_socket_inode_on_tmpfs_and_ext4`
   (bind on both, `stat` says `S_IFSOCK`, a second bind `-EADDRINUSE`,

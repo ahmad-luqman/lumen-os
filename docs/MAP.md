@@ -842,8 +842,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `EchoedSockOpts` covering `CAP_NET_ADMIN`-gated `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`,
   `SO_NO_CHECK` (#540), `SO_RCVLOWAT`, and get-only `SO_SNDLOWAT`, plus
   `CAP_NET_ADMIN`-gated set-only `SO_*BUFFORCE` via `sock_buf_size` with `sndbuf_limit` capped at `2 * MAX_SOCK_BUF` (#540);
-  ktest `unix_c5_options_roundtrip`, #482), `SO_PASSCRED` with stream writer-change
-  splitting and `SCM_CREDENTIALS` override, `SCM_RIGHTS` send/receive/`MSG_PEEK`
+  ktest `unix_c5_options_roundtrip`, #482), `SO_PASSCRED` splitting on changes in attached credentials or `Ucred::ABSENT`
+  and explicit `SCM_CREDENTIALS`; #538 publishes per-end
+  `UnixConn::passcred` flags (B true until accept) for send-time attachment via
+  `Ucred::for_send`, preserving absent credentials on already queued data;
+  ktests `unix_passcred_send_time_credentials`, `unix_passcred_stream_boundaries`,
+  and `unix_passcred_before_accept` cover cmsg output, descriptor transfer,
+  option transitions, peek/waitall, and pending connections. `SCM_RIGHTS` send/receive/`MSG_PEEK`
   registered with `unix_gc` under Lock 0, `PurgeBatch`/`gc_for_each_queued_fd`/
   `gc_purge` hooks for the collector, `PeerClosed` mapped to `-EPIPE` without
   `SIGPIPE` for seqpacket and `-ECONNREFUSED` (disconnecting the connected
@@ -1235,7 +1240,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `crates/lumen-unix`: `AF_UNIX` stream/datagram queues, listen backlog,
   and ancillary data as logic, after Linux v6.12 `net/unix/af_unix.c` and
   `net/core/sock.c` (M9, #456; ARCHITECTURE section 10): `Ancillary<F>`
-  (`Ucred`, `SCM_MAX_FD`, `drain_fds`, zero-alloc `take_fds`/`TakenFds`
+  (`Ucred`, `Ucred::for_send`/`Ucred::ABSENT` for send-time credential
+  attachment and overflow identities (#538), host credential regression tests
+  in `ancillary.rs`, `SCM_MAX_FD`, `drain_fds`, zero-alloc `take_fds`/`TakenFds`
   with partial-install-safe `next_delivered` for `MSG_CTRUNC`,
   `RecvAncillary`), `StreamPair<F>` (lazy `ByteRing` growing via
   `NeedBuffer`/`ByteStorage`/`grow_buffer`, strict `sk_sndbuf` cap with

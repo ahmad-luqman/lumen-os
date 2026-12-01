@@ -65,7 +65,7 @@ fn refusing_heap_returns_no_memory_and_preserves_state() {
     );
     assert_eq!(with_refusal(4096, || DgramPayload::try_with_capacity(4096)).unwrap_err(), NoMemory);
     assert_eq!(with_refusal(4096, || DgramPayload::try_from_slice(&[0u8; 4096])).unwrap_err(), NoMemory);
-    assert_eq!(with_refusal(1024, || Ancillary::<u32>::try_with_fd_capacity(1024, None)).unwrap_err(), NoMemory);
+    assert_eq!(with_refusal(1024, || Ancillary::<u32>::try_with_fd_capacity(1024)).unwrap_err(), NoMemory);
 
     // Existing StreamPair state is untouched when a pre-allocation fails on OOM.
     let c1 = Ucred::new(1, 0, 0);

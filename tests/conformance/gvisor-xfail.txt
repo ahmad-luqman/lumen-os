@@ -62,54 +62,18 @@ socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForce
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/11 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/2 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/3 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/4 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/5 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/6 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_abstract_test:AbstractUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
 socket_domain_test:AllUnixDomainSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/10 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
@@ -158,54 +122,18 @@ socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufF
 socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/7 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/8 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_filesystem_test:FilesystemUnixSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/9 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/11 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/2 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/3 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/4 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/5 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/6 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/0 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/1 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/10 # TCP-level option #542
@@ -514,57 +442,21 @@ socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.Fragme
 socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/7 skip # skips on Lumen, passes natively #547
 socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/8 skip # skips on Lumen, passes natively #547
 socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/9 skip # skips on Lumen, passes natively #547
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/11 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/2 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/3 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/4 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/5 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/6 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 flaky # aborted on capget ENOSYS before #537; outcome after it unknown, tighten once seen #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.FDPassBeforeSoPassCred/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.SendNullCredsBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.WriteBeforeSoPassCredRecvEnd/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_pair_test:UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap timeout # 5000 forks across 4 threads outrun the 60 s case watchdog now that capget lets it run #538
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/11 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/2 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/3 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/4 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/5 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/6 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/0 # CLONE_NEWPID and PID namespace credential translation require M11 #540
+socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/6 # CLONE_NEWPID and PID namespace credential translation require M11 #540
+socket_unix_pair_test:UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap timeout # 5000 forks across 4 threads outrun the 60 s case watchdog now that capget lets it run #545
 socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/0 skip # skips on Lumen, passes natively #547
 socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/1 skip # skips on Lumen, passes natively #547
 socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/10 skip # skips on Lumen, passes natively #547
@@ -595,63 +487,3 @@ socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocket
 socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/3 # misc deviation #547
 socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/4 # misc deviation #547
 socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/5 # misc deviation #547
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CoalescedCreds1/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedDown/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.CredsNotCoalescedUp/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds1/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/0 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/1 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/10 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/11 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/2 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/3 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/4 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/5 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/6 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/7 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/8 # SCM_CREDENTIALS/SO_PASSCRED semantics #538
-socket_unix_unbound_stream_test:AllUnixDomainSockets/UnixStreamSocketPairTest.NonCoalescedDifferingCreds2/9 # SCM_CREDENTIALS/SO_PASSCRED semantics #538

@@ -73,10 +73,10 @@ fn non_allocating_paths_perform_zero_heap_allocations() {
 
     // Pre-allocate ancillary payloads, datagrams, and swap storages outside the zero-alloc region.
     let cred = Ucred::new(100, 1000, 1000);
-    let anc_stream_1 = Ancillary::new(vec![1u32, 2, 3, 4], Some(cred));
+    let anc_stream_1 = Ancillary::from_fds(vec![1u32, 2, 3, 4]);
     let anc_stream_2 = Ancillary::from_fds(vec![5u32, 6]);
     let anc_stream_undel = Ancillary::from_fds(vec![7u32, 8]);
-    let anc_dgram_1 = Ancillary::new(vec![10u32, 11, 12], Some(cred));
+    let anc_dgram_1 = Ancillary::from_fds(vec![10u32, 11, 12]);
     let anc_dgram_undel = Ancillary::from_fds(vec![13u32, 14]);
     let anc_seq = Ancillary::from_fds(vec![20u32, 21]);
     let spare_segs = SegmentStorage::<u32>::try_with_capacity(16).unwrap();

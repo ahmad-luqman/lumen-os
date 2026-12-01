@@ -20,7 +20,7 @@
 //! - [`DgramQueue`], [`Datagram`], [`DgramPayload`], [`SendBudget`], and
 //!   [`DgramPeer`]: `SOCK_DGRAM` / `SOCK_SEQPACKET` message queues with
 //!   preserved boundaries, per-message payloads allocated outside any lock (no
-//!   receiver-side byte cap), required writer credentials (`cred: Ucred`),
+//!   receiver-side byte cap), attached credentials or `Ucred::ABSENT` (`cred: Ucred`),
 //!   `MSG_TRUNC` full-length reporting, `max_dgram_qlen` enforcement
 //!   (`unix_recvq_full_lockless`, skipped for mutually connected / self-sending
 //!   peers via `peer_is_sender`), Linux overshoot admission in [`SendBudget`]

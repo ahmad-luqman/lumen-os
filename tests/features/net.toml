@@ -397,3 +397,13 @@ tests = [
     "ktest:lumen_kernel::net::udp::ip_datagram_protocol_errors_precede_short_optlen",
     "ktest:lumen_kernel::net::icmp::icmp_datagram_receive_options_are_rejected",
 ]
+
+[[feature]]
+name = "AF_UNIX send-time SCM_CREDENTIALS / SO_PASSCRED attachment, late enable overflow credentials, stream credential boundaries and latching across blocking WAITALL, EOF credentials, and pre-accept attachment with accept-time flag inheritance (#538)"
+milestone = "M9"
+tests = [
+    "cargo:lumen-unix",
+    "ktest:lumen_kernel::net::unix::unix_passcred_send_time_credentials",
+    "ktest:lumen_kernel::net::unix::unix_passcred_stream_boundaries",
+    "ktest:lumen_kernel::net::unix::unix_passcred_before_accept",
+]

@@ -14,8 +14,8 @@
 //!   segment carrying `SCM_RIGHTS` fds, detach (or peek via `unix_peek_fds`)
 //!   its fds, and stop **after** it (`if (scm.fp) break;`); a later write
 //!   never coalesces into a segment with fds; when `check_creds`
-//!   (`SO_PASSCRED`) is enabled, reads stop on a writer identity change; every
-//!   read reports the starting segment's writer identity (`Ucred`). A
+//!   (`SO_PASSCRED`) is enabled, reads stop on a change in attached credentials or `Ucred::ABSENT`; every
+//!   read reports the starting segment's attached credentials or `Ucred::ABSENT`. A
 //!   zero-length `recv` runs once with target 1 (reporting `Reset`/`Eof`/
 //!   `WouldBlock` on empty, or detaching/peeking head fds with 0 bytes), while
 //!   `read(2)` returns [`StreamRecvOutcome::ZeroBuffer`] immediately.
@@ -195,7 +195,7 @@ pub enum StreamRecvOutcome<'a, F> {
 struct Segment<F> {
     /// Positive byte count in the direction's ring buffer.
     len: usize,
-    /// Writer identity recorded on `send` (`UNIXCB(skb)` credentials).
+    /// Attached credentials or `Ucred::ABSENT` recorded on `send` (`UNIXCB(skb)`).
     sender: Ucred,
     /// Present only when this segment carries `SCM_RIGHTS` fds (`!anc.fds.is_empty()`).
     ancillary: Option<Ancillary<F>>,
@@ -586,14 +586,13 @@ impl<F> StreamPair<F> {
         self.send_dir(sender).send_space()
     }
 
-    /// Whether a non-empty [`StreamPair::send`] with `effective_cred` and
+    /// Whether a non-empty [`StreamPair::send`] with `cred` and
     /// `has_fds` can admit at least one byte right now (without `WouldBlock`),
     /// accounting for tail-segment coalescing when `!has_fds` and the tail
     /// segment has matching credentials and no fds. Never allocates.
-    pub fn can_admit(&self, sender: End, effective_cred: Ucred, has_fds: bool) -> bool {
+    pub fn can_admit(&self, sender: End, cred: Ucred, has_fds: bool) -> bool {
         let dir = self.send_dir(sender);
-        let can_coalesce =
-            !has_fds && dir.segments.back().is_some_and(|b| b.sender == effective_cred && b.ancillary.is_none());
+        let can_coalesce = !has_fds && dir.segments.back().is_some_and(|b| b.sender == cred && b.ancillary.is_none());
         if can_coalesce { dir.send_space() > 0 } else { dir.send_space() > SEGMENT_OVERHEAD }
     }
 
@@ -661,10 +660,9 @@ impl<F> StreamPair<F> {
     /// Attempt a non-blocking send from `sender` to `sender.peer()` (Linux
     /// v6.12 `net/unix/af_unix.c` `unix_stream_sendmsg`).
     ///
-    /// - `cred` is the calling writer's required identity (`UNIXCB(skb)`). If
-    ///   `ancillary` supplies an explicit `SCM_CREDENTIALS` override, it
-    ///   replaces `cred` on the segment (matching Linux `scm_send`).
-    /// - Writes from the same effective writer with no fds coalesce into the
+    /// - `cred` is the attached credentials or `Ucred::ABSENT`, selected by
+    ///   [`Ucred::for_send`] before queueing (`UNIXCB(skb)`).
+    /// - Writes from the same attached credentials with no fds coalesce into the
     ///   tail segment when that segment carries no fds; a later write **never**
     ///   coalesces into a segment that carries fds.
     /// - Admission enforces a strict cap (`wmem <= sndbuf`, charging fixed
@@ -699,12 +697,10 @@ impl<F> StreamPair<F> {
             return StreamSendOutcome::BrokenPipe(ancillary);
         }
 
-        let effective_cred = ancillary.as_ref().and_then(|a| a.cred).unwrap_or(cred);
         let has_fds = ancillary.as_ref().is_some_and(Ancillary::has_fds);
 
         let dir = self.send_dir_mut(sender);
-        let can_coalesce =
-            !has_fds && dir.segments.back().is_some_and(|b| b.sender == effective_cred && b.ancillary.is_none());
+        let can_coalesce = !has_fds && dir.segments.back().is_some_and(|b| b.sender == cred && b.ancillary.is_none());
 
         let available = if can_coalesce {
             dir.send_space()
@@ -732,7 +728,7 @@ impl<F> StreamPair<F> {
             let seg_anc = if has_fds { ancillary } else { None };
             let fds = seg_anc.as_ref().map_or(0, Ancillary::fd_count);
             dir.in_flight_fds += fds;
-            dir.segments.push_back(Segment { len: want, sender: effective_cred, ancillary: seg_anc });
+            dir.segments.push_back(Segment { len: want, sender: cred, ancillary: seg_anc });
         }
 
         StreamSendOutcome::Sent(want)
@@ -754,8 +750,8 @@ impl<F> StreamPair<F> {
     /// `net/unix/af_unix.c` `unix_stream_read_generic`, ~2866–2931).
     ///
     /// - Pass `check_creds = true` when `SO_PASSCRED` is enabled on `reader`
-    ///   so reads split on a writer identity change; when `false`, segments
-    ///   from different writers read through without splitting.
+    ///   so reads split on a change in attached credentials or `Ucred::ABSENT`; when `false`, segments
+    ///   with different attached credentials read through without splitting.
     /// - Reads continue **into** a segment carrying `SCM_RIGHTS` fds, detach
     ///   (or peek) its fds, and stop **after** that segment (`if (scm.fp) break;`).
     /// - A zero-length `buf` runs Linux's loop once with `sock_rcvlowat`
@@ -764,7 +760,7 @@ impl<F> StreamPair<F> {
     ///   returns `Data { bytes: 0, sender, ancillary, wake_writer: false }`,
     ///   detaching (or peeking) any fds on the head segment while leaving its
     ///   payload bytes queued.
-    /// - Every `Data` outcome reports the writer identity (`sender: Ucred`) of
+    /// - Every `Data` outcome reports attached credentials or `Ucred::ABSENT` from
     ///   the segment the read started on (including subsequent partial reads
     ///   of the same segment).
     /// - On an empty receive queue, clears and reports a pending peer reset

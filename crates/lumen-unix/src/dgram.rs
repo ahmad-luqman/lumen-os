@@ -5,8 +5,7 @@
 //! - `unix_dgram_sendmsg` & `unix_dgram_recvmsg`: preserved message boundaries
 //!   (including zero-length datagrams), per-message payloads allocated outside
 //!   any socket lock ([`DgramPayload`], no receiver-side byte cap), required
-//!   writer credentials (`cred: Ucred`, overridden by explicit
-//!   `SCM_CREDENTIALS` per `unix_scm_to_skb`), `MSG_TRUNC` full-length
+//!   attached credentials or `Ucred::ABSENT` (`cred: Ucred`), `MSG_TRUNC` full-length
 //!   reporting, `MSG_PEEK`, optional sender address `A`, separate sender
 //!   handle `S` for [`SendBudget`] refunds, `-EMSGSIZE` when
 //!   `len > sndbuf - 32` (`af_unix.c:2015`), and skipping `max_dgram_qlen`
@@ -351,7 +350,7 @@ impl DgramPayload {
 }
 
 /// One queued, rejected, or undelivered datagram with its payload, optional
-/// sender address `A`, sender budget handle `S`, writer credentials (`Ucred`),
+/// sender address `A`, sender budget handle `S`, attached credentials or `Ucred::ABSENT`,
 /// and optional `Ancillary<F>`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Datagram<F, A, S = ()> {
@@ -361,10 +360,9 @@ pub struct Datagram<F, A, S = ()> {
     pub addr: Option<A>,
     /// Sender identity handle to locate the [`SendBudget`] to refund.
     pub sender: S,
-    /// Writer credentials (`UNIXCB(skb)`, overridden by explicit
-    /// `SCM_CREDENTIALS` in `ancillary` when enqueued, per `unix_scm_to_skb`).
+    /// Attached credentials or `Ucred::ABSENT`, selected by [`Ucred::for_send`].
     pub cred: Ucred,
-    /// Optional `SCM_RIGHTS` (and explicit `SCM_CREDENTIALS`) ancillary data.
+    /// Optional `SCM_RIGHTS` ancillary data.
     pub ancillary: Option<Ancillary<F>>,
 }
 
@@ -854,9 +852,6 @@ impl<F, A, S> DgramQueue<F, A, S> {
         peer_is_sender: bool,
     ) -> DgramSendOutcome<F, A, S> {
         dgram.ancillary = dgram.ancillary.filter(|a| !a.is_empty());
-        if let Some(explicit) = dgram.ancillary.as_ref().and_then(|a| a.cred) {
-            dgram.cred = explicit;
-        }
 
         // Linux v6.12 net/unix/af_unix.c:2015 checks `len > sk->sk_sndbuf - 32`
         // (-EMSGSIZE), then `sock_alloc_send_pskb` checks `wmem < sndbuf`
