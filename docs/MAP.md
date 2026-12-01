@@ -1901,6 +1901,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   pipes/FIFOs, PTY termios/job control, `ash -i` console job control,
   `ptyrun`'s console relay, #437; epoll and pwait, #476),
   `test_linux_vm.py` (cross-CPU `munmap`/`mprotect` TLB shootdowns),
+  `test_mm_scale.py` (#583, M10 heavy measurement spike): isolated 2/4 GiB
+  q35 guests, allocator reservation sizes/heap snapshots, census and 4/8/32 GiB
+  sparse reservations, VMA fault scaling, 1/4-CPU mprotect, non-sparse ext4
+  reads beyond RAM, and 1 GiB populated fork/exec. `tools/linux-m10/mm_scale.c`
+  owns the guest probes, built offline with pinned Zig and injected only into
+  per-test images (not the developer image). MM_SCALE JSON lines and
+  mm-scale.jsonl preserve measurements and incomplete outcomes; unavailable
+  kernel-only counters are explicit, aggregate costs are not isolated costs,
   `test_alpine.py` (Alpine minirootfs coreutils plus M8's D1 `ash` #393,
   D2 `gcc`/`g++`/`make` #394, D3 `git`/`sqlite3` and `vim` over `ptyrun`
   #395 gates, M9's D1 `apk`/`curl` HTTPS gate #487, D2 `python3`
