@@ -619,6 +619,7 @@ mod tests {
                             lumen_vm::Prot::READ | lumen_vm::Prot::WRITE,
                             flags_priv | u64::from(general::MAP_FIXED),
                             tight0,
+                            crate::mm::user_vm::MapLock::UNLIMITED
                         )
                         .is_err()
                 );
@@ -630,12 +631,20 @@ mod tests {
                         lumen_vm::Prot::READ | lumen_vm::Prot::WRITE,
                         flags_priv | u64::from(general::MAP_FIXED),
                         tight2,
+                        crate::mm::user_vm::MapLock::UNLIMITED
                     ),
                     Ok(deep)
                 );
                 kassert_eq!(loaded.statm().size, s0 + 1);
                 let extra = loaded
-                    .mmap_anon_with_limits(0, P, lumen_vm::Prot::READ, flags_priv, tight2)
+                    .mmap_anon_with_limits(
+                        0,
+                        P,
+                        lumen_vm::Prot::READ,
+                        flags_priv,
+                        tight2,
+                        crate::mm::user_vm::MapLock::UNLIMITED,
+                    )
                     .map_err(|_| "extra 1-page mmap after MAP_FIXED in stack")?;
                 kassert_eq!(loaded.statm().size, s0 + 2);
                 loaded.munmap(extra, P).map_err(|_| "unmap extra")?;
@@ -690,16 +699,19 @@ mod tests {
                             .map_err(|_| "load two_rw")?;
                     let init_brk = prog.initial_brk;
                     // Map 1 heap page first so sub-page `brk` moves test `check_data_rlimit` directly.
-                    kassert_eq!(rw_space.brk_with_limits(init_brk + P, lumen_vm::VmLimits::UNLIMITED), init_brk + P);
+                    kassert_eq!(
+                        rw_space.brk_with_limits(init_brk + P, lumen_vm::VmLimits::UNLIMITED, u64::MAX),
+                        init_brk + P
+                    );
                     let lim_800 =
                         lumen_vm::VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 0x800, rlimit_data_max: 0x800 };
-                    kassert_eq!(rw_space.brk_with_limits(init_brk + 0x500, lim_800), init_brk + 0x500);
-                    kassert_eq!(rw_space.brk_with_limits(init_brk + 0x501, lim_800), init_brk + 0x500);
+                    kassert_eq!(rw_space.brk_with_limits(init_brk + 0x500, lim_800, u64::MAX), init_brk + 0x500);
+                    kassert_eq!(rw_space.brk_with_limits(init_brk + 0x501, lim_800, u64::MAX), init_brk + 0x500);
                     rw_space.teardown();
                 }
                 kassert_eq!(set_rlim_sys(general::RLIMIT_AS, u64::MAX, u64::MAX)?, 0);
 
-                // 2. RLIMIT_DATA enforced on private writable anon & file-backed mmap, brk, and mremap helper;
+                // 2. RLIMIT_DATA enforced on private writable anon & file-backed mmap, brk, and mremap;
                 //    shared writable and private read-only are exempt.
                 let fpath = b"/tmp/b3-ktest-data";
                 let data_fd = ktest_open(0, fpath, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
@@ -716,14 +728,15 @@ mod tests {
                 kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&msh));
                 let mro = sys_mmap(0, 2 * P, prot_r, u64::from(general::MAP_PRIVATE), data_fd.raw() as u64, 0);
                 kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&mro));
-                // mremap growth helper refuses growing private writable mapping past RLIMIT_DATA.
-                let lim = current_process().vm_limits();
-                kassert!(space.check_mremap_limits(mf, P, None, lim).is_err());
-                kassert!(space.check_mremap_limits(msh, P, None, lim).is_ok());
+                // Actual mremap refuses private DATA growth but permits shared growth.
+                let maymove = u64::from(general::MREMAP_MAYMOVE);
+                kassert_eq!(super::super::mem::sys_mremap(mf, 2 * P, 3 * P, maymove, 0), neg_errno(errno::ENOMEM));
+                let msh = super::super::mem::sys_mremap(msh, 2 * P, 3 * P, maymove, 0);
+                kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&msh));
                 // brk fails to grow past RLIMIT_DATA.
                 kassert_eq!(sys_brk(brk0 + P), brk0);
                 kassert_eq!(sys_munmap(mf, 2 * P), 0);
-                kassert_eq!(sys_munmap(msh, 2 * P), 0);
+                kassert_eq!(sys_munmap(msh, 3 * P), 0);
                 kassert_eq!(sys_munmap(mro, 2 * P), 0);
                 kassert_eq!(sys_close(data_fd), 0);
                 let _ = ktest_unlink(fpath);

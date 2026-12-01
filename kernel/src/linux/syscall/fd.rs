@@ -1902,6 +1902,7 @@ crate::ktest!(
                                     file_vm_open(&f)?,
                                     0,
                                     sharing,
+                                    crate::mm::user_vm::MapLock::UNLIMITED,
                                 )
                                 .map_err(|_| "map file")?;
                             // A write fault makes a real private copy as well as

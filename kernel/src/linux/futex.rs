@@ -19,8 +19,9 @@ pub enum FutexKey {
     Anon { space: u64, uaddr: u64 },
     /// A page-cache word identified by file identity and byte offset.
     File { file_id: u64, offset: u64 },
-    /// A shared anonymous word; this key holds no reference to the frame.
-    SharedFrame { frame: u64, offset: u64 },
+    /// A shared anonymous word at an object byte offset, stable across REMOVE
+    /// and fork. The never-reused object ID holds no reference to the object.
+    SharedAnon { object_id: u64, offset: u64 },
 }
 
 /// Resolution may require breaking a writable private file mapping's CoW.
@@ -38,7 +39,7 @@ impl FutexKey {
             Self::Private { space, uaddr } => (0, space, uaddr),
             Self::Anon { space, uaddr } => (1, space, uaddr),
             Self::File { file_id, offset } => (2, file_id, offset),
-            Self::SharedFrame { frame, offset } => (3, frame, offset),
+            Self::SharedAnon { object_id, offset } => (3, object_id, offset),
         };
         let mut h = a.rotate_left(17) ^ b ^ tag;
         h = (h ^ (h >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
@@ -514,7 +515,15 @@ crate::ktest!(
             let space = sched::current_address_space().ok_or("space")?;
             let map = |file, offset, prot, sharing| {
                 space
-                    .mmap_file(MapPlace::Hint(None), PAGE_SIZE, prot, file_vm_open(file)?, offset, sharing)
+                    .mmap_file(
+                        MapPlace::Hint(None),
+                        PAGE_SIZE,
+                        prot,
+                        file_vm_open(file)?,
+                        offset,
+                        sharing,
+                        crate::mm::user_vm::MapLock::UNLIMITED,
+                    )
                     .map_err(|_| "file mmap")
             };
             let rw = Prot::READ | Prot::WRITE;
@@ -548,6 +557,73 @@ crate::ktest!(
             kassert_eq!(result, Ok(0));
             kassert_eq!(read_word(first), Ok(0));
             kassert!(key(private, false).is_ok_and(|k| matches!(k, FutexKey::Anon { .. })));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn futex_shared_anon_wakes_after_remove_and_refault() {
+        use super::process::{in_test_process, spawn_test_thread};
+        use crate::mm::user_vm::{MapLock, Sharing, ktest_any_leaf};
+        use crate::sched::UserSpaceGuard;
+        use crate::{kassert, kassert_eq};
+        use lumen_futex::FUTEX_BITSET_MATCH_ANY as ANY;
+        use lumen_vm::{MapPlace, PAGE_SIZE, Prot};
+        in_test_process(|_| {
+            let space = sched::current_address_space().ok_or("space")?;
+            let base = space
+                .map_anon_at(
+                    MapPlace::Hint(None),
+                    2 * PAGE_SIZE,
+                    Prot::READ | Prot::WRITE,
+                    Sharing::Shared,
+                    MapLock::UNLIMITED,
+                )
+                .map_err(|_| "shared mmap")?;
+            let addr = base + PAGE_SIZE + 12;
+            user::copy_to_user(addr, &7u32.to_ne_bytes()).map_err(|_| "store")?;
+            let before = key(addr, false).map_err(|_| "key")?;
+            kassert!(matches!(before, FutexKey::SharedAnon { offset, .. } if offset == PAGE_SIZE + 12));
+            kassert!(key(addr + 4, false) != Ok(before));
+            kassert!(key(addr, true) != Ok(before));
+            // Keep the discarded frame alive so refault MUST choose another.
+            let old = space.pin_shared_anon_for_test(addr)?;
+            let forked = space.fork_copy().map_err(|_| "fork")?;
+            let waiter = spawn_test_thread(move |_| {
+                let result = wait(addr, false, 7, ANY, None);
+                sched::clear_current_sigpending();
+                result
+            })?;
+            let blocked = waiter.settle();
+            // Collect errors before asserting, and always release the untimed
+            // waiter: a regression must fail the test, not hang the suite.
+            let checked = Arc::new(SpinLock::new(Err("waker did not run")));
+            let output = checked.clone();
+            let waker = sched::spawn("futex-waker", move || {
+                let result = (|| {
+                    let _active = UserSpaceGuard::enter(forked.clone());
+                    kassert_eq!(key(addr, false), Ok(before));
+                    kassert_eq!(
+                        forked.madvise(base + PAGE_SIZE, base + 2 * PAGE_SIZE, general::MADV_REMOVE as i32),
+                        Ok(())
+                    );
+                    kassert_eq!(read_word(addr), Ok(0));
+                    kassert!(ktest_any_leaf(&forked, addr)?.phys != old.frame());
+                    kassert_eq!(key(addr, false), Ok(before));
+                    kassert_eq!(wake(addr, false, 1, ANY), Ok(1));
+                    Ok(())
+                })();
+                *output.lock() = result;
+            });
+            if let Ok(waker) = waker {
+                waker.join();
+            }
+            super::signal::raise_for_test(waiter.thread(), lumen_signal::Signal::USR1);
+            let result = waiter.join()?;
+            (*checked.lock())?;
+            kassert!(blocked);
+            kassert_eq!(result, Ok(0));
             Ok(())
         })?
     }

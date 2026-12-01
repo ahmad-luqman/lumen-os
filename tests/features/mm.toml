@@ -268,3 +268,36 @@ tests = [
     "harness:test_mm_scale::test_boot_timeline_unavailable",
     "harness:test_mm_scale::test_snapshot_progress_bytes[*]",
 ]
+
+[[feature]]
+name = "M10 VM remapping, advice and lock accounting (#596)"
+milestone = "M10"
+tests = [
+    "cargo:lumen-vm",
+    "cargo:lumen-vfs",
+    "ktest:lumen_kernel::mm::user_vm::m10_remap_moves_frames_and_fork_omits_flagged_pages",
+    "ktest:lumen_kernel::mm::user_vm::m10_remap_rekeys_cache_pins_and_writable_guards",
+    "scenario:test_linux_vm::test_jit_mprotect_and_madvise_dontneed",
+    "scenario:test_linux_vm::test_mremap_mlock_and_dontfork",
+    "scenario:test_linux_vm::test_sparse_4gb_va_reservation",
+    "ktest:lumen_kernel::mm::user_vm::m10_future_lock_growth_and_populate_permissions",
+    "ktest:lumen_kernel::mm::user_vm::m10_shared_anon_dontneed_remove_and_unpopulated_alias",
+    "ktest:lumen_kernel::mm::user_vm::m10_tmpfs_remove_punches_all_sharers_and_preserves_neighbors",
+    "ktest:lumen_kernel::mm::user_vm::m10_vmpte_counts_allocated_tables_and_teardown",
+    "ktest:lumen_kernel::mm::user_vm::m10_writable_vmas_balance_and_retire_before_decrement",
+    "ktest:lumen_kernel::mm::user_vm::m10_shared_identity_size_and_offset",
+    "ktest:lumen_kernel::mm::user_vm::m10_limits_protnone_and_locked_advice",
+    "ktest:lumen_kernel::mm::user_vm::m10_remap_errors_and_maymove",
+    "ktest:lumen_kernel::mm::user_vm::m10_reserve_failure_preserves_both_ranges",
+    "ktest:lumen_kernel::mm::user_vm::m10_shared_partial_resize_remerges",
+    "ktest:lumen_kernel::mm::user_vm::m10_current_limit_for_file_and_brk",
+    "ktest:lumen_kernel::mm::user_vm::m10_mapping_growth_does_not_clone_vmas",
+    "ktest:lumen_kernel::mm::user_vm::m10_zero_size_remap_overlap_refaults",
+    "ktest:lumen_kernel::mm::user_vm::m10_remove_requires_current_write_permission",
+    "ktest:lumen_kernel::mm::user_vm::m10_remap_shrinks_across_split_vmas",
+    "ktest:lumen_kernel::mm::user_vm::m10_map_locked_zero_limit_is_eperm",
+    "ktest:lumen_kernel::mm::user_vm::m10_tmpfs_remove_invalidates_before_and_after_punch",
+"ktest:lumen_kernel::mm::user_vm::madvise_preserves_elf_image_bytes_and_execution",
+    "ktest:lumen_kernel::linux::syscall::mem::tests::mem_locked_syscalls_and_invalidate",
+    "ktest:lumen_kernel::linux::syscall::mem::tests::mem_mremap_as_limit_and_root_memlock_bypass",
+]

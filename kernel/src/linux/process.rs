@@ -881,7 +881,6 @@ impl Process {
 
     /// Current soft `RLIMIT_MEMLOCK` (`u64::MAX` for unlimited), for B1's mlock
     /// accounting.
-    #[allow(dead_code)] // wired by B1 (#596) when mlock lands
     pub fn memlock_soft(&self) -> u64 {
         self.signal.lock().rlimits.get(RlimitKind::Memlock).soft()
     }
@@ -2395,7 +2394,6 @@ fn active(pid: u32) -> Option<Arc<Process>> {
 }
 
 /// Clone the `Arc<AddressSpace>` for `pid`, every lock released before returning.
-#[cfg(feature = "ktest")]
 pub fn process_address_space(pid: u32) -> Option<Arc<AddressSpace>> {
     active(pid)?.address_space()
 }

@@ -276,15 +276,15 @@ pub fn heap_pt_frames() -> usize {
     HEAP_PT_FRAMES.load(Ordering::Relaxed)
 }
 
-struct CountingHhdm(&'static AtomicUsize);
+struct CountingHhdm<'a>(&'a AtomicUsize);
 
-impl TableMemory for CountingHhdm {
+impl TableMemory for CountingHhdm<'_> {
     fn read(&self, table: PhysFrame, index: usize) -> Option<u64> {
         Hhdm.read(table, index)
     }
 }
 
-impl TableMemoryMut for CountingHhdm {
+impl TableMemoryMut for CountingHhdm<'_> {
     fn write(&mut self, table: PhysFrame, index: usize, value: u64) {
         Hhdm.write(table, index, value);
     }
@@ -520,6 +520,19 @@ pub fn new_user_root() -> Option<PhysFrame> {
 /// `phys` in the user hierarchy rooted at `root`.
 ///
 /// # Safety
+/// See [`map_user_page_counted`]. Raw paging ktests may transfer an exclusively
+/// owned uncounted frame and reclaim it after retirement.
+#[cfg(feature = "ktest")]
+pub unsafe fn map_user_page(root: PhysFrame, virt: VirtAddr, phys: PhysFrame, attrs: Attrs) -> Result<(), MapError> {
+    assert_ne!(root, kernel_root(), "map_user_page must never mutate kernel_root()");
+    assert!(attrs.user(), "map_user_page requires user-mode attributes");
+    pt::map(&mut Hhdm, root, virt, phys, PageSize::Size4K, attrs)
+}
+
+/// Map a user leaf, charging each allocated intermediate table to `tables`.
+/// Failed maps retain and charge any tables already linked into the hierarchy.
+///
+/// # Safety
 /// `root` must be an L4 root allocated by [`new_user_root`] (never
 /// [`kernel_root`]), the caller must have exclusive write access to its lower
 /// half. A writable leaf of a private VMA must hold the frame's only counted
@@ -532,10 +545,16 @@ pub fn new_user_root() -> Option<PhysFrame> {
 /// `phys` instead names a page-cache frame the caller keeps allocated
 /// (pinned) for as long as the leaf maps it: no unmap or teardown
 /// path frees a `PTE_SHARED` leaf's frame.
-pub unsafe fn map_user_page(root: PhysFrame, virt: VirtAddr, phys: PhysFrame, attrs: Attrs) -> Result<(), MapError> {
-    assert_ne!(root, kernel_root(), "map_user_page must never mutate kernel_root()");
-    assert!(attrs.user(), "map_user_page requires user-mode attributes");
-    pt::map(&mut Hhdm, root, virt, phys, PageSize::Size4K, attrs)
+pub unsafe fn map_user_page_counted(
+    root: PhysFrame,
+    virt: VirtAddr,
+    phys: PhysFrame,
+    attrs: Attrs,
+    tables: &AtomicUsize,
+) -> Result<(), MapError> {
+    assert_ne!(root, kernel_root());
+    assert!(attrs.user());
+    pt::map(&mut CountingHhdm(tables), root, virt, phys, PageSize::Size4K, attrs)
 }
 
 /// Walk `virt` in user hierarchy `root`. Read-only; takes no lock.

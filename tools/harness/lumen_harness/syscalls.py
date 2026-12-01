@@ -1276,7 +1276,7 @@ def report_m10(data: dict, tables: dict[str, list[str]], verbose: bool = False) 
         "inspect raw traces for ordered RW-to-RX transitions.",
         "Interrupted ERESTART* calls are counted as errors; the restarted call is counted again.",
         "rt_sigaction SA_ONSTACK is bit 0x08000000; sigaltstack records the new stack only.",
-        "madvise beyond MADV_FREE (0x8) and remaining prlimit64 writes need M10 review.",
+        "madvise advice coverage is extended by M10 B1; remaining prlimit64 writes need M10 review.",
         "rseq/io_uring errors are Linux probe outcomes, not evidence of Lumen fallback.",
         *_VDSO_FOOTER,
     ]

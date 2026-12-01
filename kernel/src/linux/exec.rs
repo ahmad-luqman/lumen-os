@@ -583,12 +583,16 @@ crate::ktest!(
         // Its `brk` stops at the guard page: none to grow by when the image
         // ends there, one page when it ends a page below.
         let space = main_at(guard_bottom - 0x2000).map_err(|_| "load at the guard")?;
-        let at_guard = (space.brk(0), space.brk(guard_bottom + PAGE_SIZE), space.brk(guard_bottom + 1));
+        let at_guard = (
+            space.brk(0, u64::MAX),
+            space.brk(guard_bottom + PAGE_SIZE, u64::MAX),
+            space.brk(guard_bottom + 1, u64::MAX),
+        );
         space.teardown();
         drop(space); // its root frame, before the frame count below
         kassert_eq!(at_guard, (guard_bottom, guard_bottom, guard_bottom));
         let space = main_at(guard_bottom - 0x3000).map_err(|_| "load below the guard")?;
-        let below = (space.brk(0), space.brk(guard_bottom), space.brk(guard_bottom + 1));
+        let below = (space.brk(0, u64::MAX), space.brk(guard_bottom, u64::MAX), space.brk(guard_bottom + 1, u64::MAX));
         space.teardown();
         drop(space);
         kassert_eq!(below, (guard_bottom - PAGE_SIZE, guard_bottom, guard_bottom));

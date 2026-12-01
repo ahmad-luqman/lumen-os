@@ -305,18 +305,20 @@ mod tests {
         let vmas = [
             anon(0x10000, 0x11000, RW),
             Vma {
+                is_stack: false,
+                flags: crate::VmaFlags::NONE,
                 start: 0x12000,
                 end: 0x13000,
                 prot: RW,
-                backing: Backing::Anonymous { shared: true },
-                is_stack: false,
+                backing: Backing::SharedAnon { object_id: 1, offset: 0 },
             },
             Vma {
+                is_stack: false,
+                flags: crate::VmaFlags::NONE,
                 start: 0x14000,
                 end: 0x15000,
                 prot: Prot::NONE,
-                backing: Backing::Anonymous { shared: true },
-                is_stack: false,
+                backing: Backing::SharedAnon { object_id: 1, offset: 0 },
             },
         ];
         assert_eq!(
@@ -328,10 +330,11 @@ mod tests {
     #[test]
     fn shared_anonymous_stack_uses_s() {
         let stack = Vma {
+            flags: crate::VmaFlags::NONE,
             start: USER_STACK_BOTTOM,
             end: USER_STACK_TOP,
             prot: RW,
-            backing: Backing::Anonymous { shared: true },
+            backing: Backing::SharedAnon { object_id: 1, offset: 0 },
             is_stack: true,
         };
         let line = maps([&stack], &LAYOUT);
@@ -354,7 +357,7 @@ mod tests {
     }
 
     fn anon(start: u64, end: u64, prot: Prot) -> Vma {
-        Vma { start, end, prot, backing: Backing::Anonymous { shared: false }, is_stack: false }
+        Vma { is_stack: false, flags: crate::VmaFlags::NONE, start, end, prot, backing: Backing::Anonymous }
     }
 
     fn file(start: u64, end: u64, prot: Prot, offset: u64, shared: bool) -> Vma {
@@ -363,7 +366,7 @@ mod tests {
 
     fn file_id(file_id: u64, start: u64, end: u64, prot: Prot, offset: u64, shared: bool) -> Vma {
         let fm = FileMapping { file_id, offset, shared, may_write: !shared };
-        Vma { start, end, prot, backing: Backing::File(fm), is_stack: false }
+        Vma { is_stack: false, flags: crate::VmaFlags::NONE, start, end, prot, backing: Backing::File(fm) }
     }
 
     /// Files 7 and 1 resolve; any other id to nothing.
@@ -766,19 +769,14 @@ mod tests {
         // What the loader and `brk` leave: text, .data + .bss, a break grown
         // by a page and a half, a file mapping and the stack.
         let mut vmas = VmaMap::new();
-        vmas.map(MapPlace::Fixed(0x40_0000), 2 * P, RX, Backing::Anonymous { shared: false }).unwrap();
-        vmas.map(MapPlace::Fixed(0x40_2000), 2 * P, RW, Backing::Anonymous { shared: false }).unwrap();
+        vmas.map(MapPlace::Fixed(0x40_0000), 2 * P, RX, Backing::Anonymous).unwrap();
+        vmas.map(MapPlace::Fixed(0x40_2000), 2 * P, RW, Backing::Anonymous).unwrap();
         let mut brk = Brk::new(0x40_4000).unwrap();
         assert!(brk.set(&mut vmas, 0x40_5800).succeeded);
         let fm = FileMapping { file_id: 7, offset: 0x2000, shared: false, may_write: true };
         vmas.map_file(MapPlace::Fixed(0x7f00_0000_0000), P, Prot::READ, fm).unwrap();
-        vmas.map(
-            MapPlace::Fixed(USER_STACK_BOTTOM),
-            USER_STACK_TOP - USER_STACK_BOTTOM,
-            RW,
-            Backing::Anonymous { shared: false },
-        )
-        .unwrap();
+        vmas.map(MapPlace::Fixed(USER_STACK_BOTTOM), USER_STACK_TOP - USER_STACK_BOTTOM, RW, Backing::Anonymous)
+            .unwrap();
         let exe = FileInfo { major: 0, minor: 1, ino: 33, path: b"/bin/prog", deleted: false };
         let images = [
             ImageRange { start: 0x40_0000, end: 0x40_2000, offset: 0, file: exe },

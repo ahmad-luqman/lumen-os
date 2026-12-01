@@ -542,11 +542,15 @@ fn check_madvise_free() -> R {
     ensure("page0 kept", &slice[0..8] == b"LUMENM9!", 0)?;
     ensure("page1 kept", &slice[PAGE_SIZE..PAGE_SIZE + 8] == b"KEEPPAGE", 0)?;
 
-    // len == 0 returns 0; unaligned addr -> -EINVAL; other advices -> -EINVAL.
+    // Zero length and NORMAL succeed; DONTNEED zeros only the advised private anon page.
+    // Unaligned addresses and unknown advice still return -EINVAL.
     eq("madvise len 0", sys(SYS_MADVISE, [va, 0, MADV_FREE, 0, 0, 0]), 0)?;
     eq("madvise unaligned", sys(SYS_MADVISE, [va + 1, PAGE_SIZE as u64, MADV_FREE, 0, 0, 0]), EINVAL)?;
-    eq("madvise dontneed einval", sys(SYS_MADVISE, [va, PAGE_SIZE as u64, MADV_DONTNEED, 0, 0, 0]), EINVAL)?;
-    eq("madvise normal einval", sys(SYS_MADVISE, [va, PAGE_SIZE as u64, MADV_NORMAL, 0, 0, 0]), EINVAL)?;
+    eq("madvise dontneed", sys(SYS_MADVISE, [va, PAGE_SIZE as u64, MADV_DONTNEED, 0, 0, 0]), 0)?;
+    ensure("dontneed page0 zero", slice[..PAGE_SIZE].iter().all(|&byte| byte == 0), 0)?;
+    ensure("dontneed page1 kept", &slice[PAGE_SIZE..PAGE_SIZE + 8] == b"KEEPPAGE", 0)?;
+    eq("madvise normal", sys(SYS_MADVISE, [va, PAGE_SIZE as u64, MADV_NORMAL, 0, 0, 0]), 0)?;
+    eq("madvise unknown einval", sys(SYS_MADVISE, [va, PAGE_SIZE as u64, 0x7fff, 0, 0, 0]), EINVAL)?;
 
     // 2. Unmapped range -> -ENOMEM.
     eq("munmap page1", sys(SYS_MUNMAP, [va + PAGE_SIZE as u64, PAGE_SIZE as u64, 0, 0, 0, 0]), 0)?;

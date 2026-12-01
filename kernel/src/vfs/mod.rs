@@ -928,6 +928,7 @@ fn check_proc_of_a_process() -> Result<String, String> {
             Prot::READ | Prot::WRITE,
             u64::from(crate::linux::general::MAP_PRIVATE | crate::linux::general::MAP_ANONYMOUS),
             lumen_vm::VmLimits::UNLIMITED,
+            crate::mm::user_vm::MapLock::UNLIMITED,
         )
         .map_err(|e| format!("mmap_anon: {e}"))?;
     let space_for_thread = Arc::clone(&space);
