@@ -35,6 +35,23 @@ def test_runtime_lock_pins_every_package():
     wanted = al.parse_wanted((REPO_ROOT / "tools/alpine-runtimes.txt").read_text())
     assert set(wanted) <= names
     assert {"go", "rust", "cargo", "nodejs", "npm", "g++", "musl-dev", "make"} <= names
+    assert len(names) == len(lock.packages)
+    for package in lock.packages:
+        assert re.fullmatch(r"[0-9a-f]{64}", package.sha256)
+        assert package.repo in al.DEFAULT_REPOS
+    text = LOCK.read_text()
+    assert text.startswith(
+        "# tools/alpine-runtimes.lock: written by tools/alpine-lock.py; do not edit.\n"
+    )
+    assert "the closure of tools/alpine-runtimes.txt less the" in text
+    assert al.format_lock(lock) == text
+    dev = al.parse_lock((REPO_ROOT / "tools/alpine-packages.lock").read_text())
+    runtime_only_scripts = {k[0] for k in al.HANDLED_SCRIPTS} - {p.name for p in dev.packages}
+    assert runtime_only_scripts <= names
+
+
+def test_runtime_apks_match_the_lock():
+    lock = runtime_lock()
     apk_dir = REPO_ROOT / "build/deps/alpine-runtimes"
     ready = all((apk_dir / p.filename).is_file() for p in lock.packages)
     if not ready:

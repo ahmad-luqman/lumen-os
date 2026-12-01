@@ -1279,7 +1279,10 @@ def test_runtime_workflow_covers_image_inputs_and_failure_reporting():
     ):
         assert f'"{path}"' in workflow
     assert "astral-sh/setup-uv@v10.3.2" in workflow
-    assert "run: LUMEN_TEST_RUNTIME_IMAGE=1 uv run --frozen pytest" in workflow
+    assert (
+        "run: LUMEN_TEST_RUNTIME_IMAGE=1 uv run --frozen pytest "
+        "tests/harness/test_rootfs_runtimes.py -q\n"
+    ) in workflow
     for text in (
         "|| failed=1",
         'exit "$failed"',

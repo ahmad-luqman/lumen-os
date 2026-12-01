@@ -451,7 +451,7 @@ tests = [
 ]
 
 [[feature]]
-name = "M10 runtime image tooling (#581): deterministic fixture image and pinned offline sources; package pins/scripts and full image checked fully by the feasibility workflow (path-triggered and dispatch)"
+name = "M10 runtime image tooling (#581): deterministic fixture image, package pins and pinned offline sources; apk hashes, install scripts and full image checked by the feasibility workflow (path-triggered and dispatch)"
 milestone = "M10"
 tests = [
     "harness:test_rootfs_runtimes::test_runtime_image_builds_the_same_twice",
