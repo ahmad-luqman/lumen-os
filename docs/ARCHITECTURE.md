@@ -6392,7 +6392,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
     - `read_at` (`IN_ACCESS`);
     - last close (`IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`).
   - **Deletion:** `IN_DELETE_SELF`, then `IN_IGNORED`, is sent once the inode is gone from the user's view: no links, no open file (`open_count` 0) and no file mapping (`Mappers` empty). The watches' own references don't count.
-    - The condition is checked at three points with no lock 1–9b held: after `unlink_at` drops its locks, at last close, and after the last unmap's shootdown.
+    - The condition is checked at four points with no lock 1–9b held: after `unlink_at` drops its locks, after `rename_at2` drops its locks for a destination it replaced (the filesystem's `rename` removes that inode, not `unlink_at`; editors' atomic saves do this), at last close, and after the last unmap's shootdown.
     - When it holds, the hook delivers the two events, removes the inode's registry entries (9c) and drops the watches' `Arc`s, so the inode can then be freed.
     - This is Linux's `fsnotify_inoderemove` at the last dentry reference with `i_nlink` 0 (not eviction; the mark's pin isn't counted), followed by `fsnotify_clear_marks_by_inode`.
     - So an open-but-unlinked watched file keeps its watch, and its `IN_MODIFY` and `IN_CLOSE_WRITE` events, until its last close.
@@ -6430,7 +6430,9 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - A full or nonblocking sink therefore loses and duplicates nothing.
   - Each pipe's sequence counters advance under its lock, and its `PollHead` is woken after the locks drop.
 - **What sits on the core:**
-  - `splice`: pipe to file, file to pipe, pipe to pipe; `SPLICE_F_NONBLOCK`, `SPLICE_F_MORE` and `SPLICE_F_MOVE` accepted as hints; offsets as Linux.
+  - `splice`: pipe to file, file to pipe, pipe to pipe; offsets as Linux.
+    - `SPLICE_F_NONBLOCK` is not a hint: an empty source pipe or a full destination pipe returns `-EAGAIN` instead of waiting, even when neither fd has `O_NONBLOCK` (`splice_test:SpliceTest.NonBlocking`). The same flag makes `tee` and `vmsplice` nonblocking on their pipes.
+    - `SPLICE_F_MORE` and `SPLICE_F_MOVE` are hints and are accepted.
   - `tee`: pipe to pipe without consuming.
   - `vmsplice`: user iovecs to a pipe as a copy; `SPLICE_F_GIFT` ignored.
   - `sendfile`, which keeps its M9 behaviour plus #512's edges, and fixes the two `sendfile_test` cases Lumen fails:
