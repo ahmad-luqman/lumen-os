@@ -18,8 +18,8 @@ use crate::sync::SpinLock;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use lumen_net::{
-    BindReq, ConnectPrep, Duration, IpEndpoint, NetError, NetOpt, OptQuery, PrepFor, Preps, Readiness, clamp_backlog,
-    prepare_tcp,
+    BindReq, ConnectPrep, Duration, IpEndpoint, NetError, NetOpt, OptQuery, PrepFor, Preps, Readiness, TcpCongestion,
+    clamp_backlog, prepare_tcp,
 };
 use lumen_sockabi::{
     Family, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr, SockOpt, normalize_tcp_linger2,
@@ -30,15 +30,18 @@ use lumen_sockabi::{
 /// buffer of at most 4 KiB on the caller's stack, a chunk per hold").
 pub const CHUNK: usize = 4096;
 
-/// TCP-only echoed options stored outside `InetOpts` so non-TCP sockets do not
+/// TCP-only options stored outside `InetOpts` so non-TCP sockets do not
 /// carry TCP fields (`TCP_QUICKACK` defaults to `true` per Linux,
-/// `TCP_USER_TIMEOUT` and `TCP_WINDOW_CLAMP` default to `0`).
+/// `TCP_USER_TIMEOUT` and `TCP_WINDOW_CLAMP` default to `0`;
+/// `TCP_CONGESTION` defaults to `none`, matching smoltcp NoControl).
+/// A set congestion name is stored and reported only, not enforced.
 /// TCP_LINGER2 lives in the stack so orphan cleanup retains the policy.
 #[derive(Clone, Copy)]
 struct TcpOpts {
     quickack: bool,
     user_timeout: u32,
     window_clamp: u32,
+    congestion: TcpCongestion,
 }
 
 /// Per-TCP-socket state owned by `Proto::Tcp`.
@@ -48,7 +51,14 @@ pub struct TcpState {
 
 impl TcpState {
     pub const fn new() -> Self {
-        Self { opts: SpinLock::new(TcpOpts { quickack: true, user_timeout: 0, window_clamp: 0 }) }
+        Self {
+            opts: SpinLock::new(TcpOpts {
+                quickack: true,
+                user_timeout: 0,
+                window_clamp: 0,
+                congestion: TcpCongestion::NoControl,
+            }),
+        }
     }
 
     pub(super) fn clone_state(&self) -> Self {
@@ -342,16 +352,21 @@ fn in_range(value: i32, range: core::ops::RangeInclusive<i32>) -> Result<i32, u3
 }
 
 /// TCP socket options: `IPPROTO_TCP` options per Linux v6.12 `net/ipv4/tcp.c`
-/// (`do_tcp_setsockopt`: `TCP_NODELAY`, `TCP_CORK`, `TCP_MAXSEG` (0 or
+/// (`do_tcp_setsockopt`): `TCP_NODELAY`, `TCP_CORK`, `TCP_MAXSEG` (0 or
 /// 88..=32767), `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (1..=32767), `TCP_KEEPCNT`
 /// (1..=127), `TCP_LINGER2` (`< 0` -> `-1`, `0` -> 60 s default, clamped to
 /// 120 s), `TCP_WINDOW_CLAMP` (`0` only when closed, else `>= 1152`),
-/// `TCP_QUICKACK`, `TCP_USER_TIMEOUT` (`>= 0`)), and shared inet options
-/// (including TCP-capped `SO_RCVLOWAT` per `tcp_set_rcvlowat`, `SO_LINGER`,
+/// `TCP_QUICKACK`, `TCP_USER_TIMEOUT` (`>= 0`), and stored `TCP_CONGESTION`,
+/// plus shared inet options (including TCP-capped `SO_RCVLOWAT` per `tcp_set_rcvlowat`, `SO_LINGER`,
 /// and `SO_KEEPALIVE`) via `set_common_opt`.
 pub(super) fn set_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt, val: &OptVal) -> Result<(), u32> {
     let int = || val.as_int().ok_or(errno::EINVAL);
     let net_opt = match opt {
+        SockOpt::TcpCongestion => {
+            let OptVal::TcpCongestion(selection) = val else { return Err(errno::EINVAL) };
+            state.opts.lock().congestion = *selection;
+            return Ok(());
+        }
         SockOpt::TcpNoDelay => NetOpt::NoDelay(int()? != 0),
         SockOpt::TcpCork => NetOpt::Cork(int()? != 0),
         // Linux v6.12 net/ipv4/tcp.c (`do_tcp_setsockopt`, `TCP_MAXSEG`):
@@ -397,12 +412,13 @@ pub(super) fn set_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt, val: 
 
 /// TCP socket options: `IPPROTO_TCP` options (`TCP_NODELAY`, `TCP_CORK`,
 /// `TCP_MAXSEG`, `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, `TCP_KEEPCNT`, `TCP_LINGER2`,
-/// `TCP_WINDOW_CLAMP`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`), `SO_ACCEPTCONN`
-/// (1 while listening), and shared inet options (including `SO_LINGER`,
+/// `TCP_WINDOW_CLAMP`, `TCP_QUICKACK`, `TCP_USER_TIMEOUT`, `TCP_CONGESTION`),
+/// `SO_ACCEPTCONN` (1 while listening), and shared inet options (including `SO_LINGER`,
 /// `SO_KEEPALIVE`, `SO_ERROR`, `SO_REUSEADDR`, `SO_REUSEPORT`,
 /// `SO_SNDBUF`/`SO_RCVBUF`, timeouts) via `get_common_opt`.
 pub(super) fn get_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt) -> Result<OptVal, u32> {
     let query = match opt {
+        SockOpt::TcpCongestion => return Ok(OptVal::TcpCongestion(state.opts.lock().congestion)),
         SockOpt::TcpInfo => {
             return socket
                 .query(|s, id| s.tcp_info(id))
@@ -521,7 +537,7 @@ fn accept_inet(socket: &InetSocket, state: &TcpState, nonblock: bool) -> Result<
         match taken {
             Ok((child, peer, sizes)) => {
                 // Copy all of the listener's InetOpts and TcpState fields (including
-                // window_clamp, quickack and user_timeout) after accept
+                // window_clamp, quickack, user_timeout and TCP_CONGESTION) after accept
                 // returns, not before a blocking wait. Deviation: Linux copies at the
                 // handshake (`sk_clone_lock` -> `sock_copy`; `rsk_window_clamp` for the
                 // clamp), so listener changes between handshake and accept reach the
@@ -1632,5 +1648,185 @@ crate::ktest!(
             kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
             Ok(())
         })?
+    }
+);
+
+crate::ktest!(
+    fn tcp_congestion_syscall_names_lengths_and_inheritance() {
+        use crate::linux::process;
+        use crate::net::sock::ktest_support::{neg, syscall};
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use ktest_support::loopback;
+        use linux_raw_sys::{general, net};
+
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let len_va = base + 64;
+            let level = net::IPPROTO_TCP as u64;
+            let option = net::TCP_CONGESTION as u64;
+            let set = |fd, addr, len| syscall(general::__NR_setsockopt, [fd, level, option, addr, len, 0]);
+            let get = |fd, expected: &[u8], len: i32| -> crate::ktest::TestResult {
+                copy_to_user(base, &[0xa5; 32]).map_err(|_| "sentinel")?;
+                copy_to_user(len_va, &len.to_le_bytes()).map_err(|_| "optlen")?;
+                let result = syscall(general::__NR_getsockopt, [fd, level, option, base, len_va, 0]);
+                kassert_eq!(result, if len < 0 { neg(errno::EINVAL) } else { 0 });
+                let mut out = [0; 32];
+                let mut returned = [0; 4];
+                copy_from_user(&mut out, base).map_err(|_| "congestion name")?;
+                copy_from_user(&mut returned, len_va).map_err(|_| "returned optlen")?;
+                let n = if len < 0 { 0 } else { (len as usize).min(16) };
+                kassert_eq!(i32::from_le_bytes(returned), if len < 0 { len } else { n as i32 });
+                let mut padded = [0; 16];
+                padded[..expected.len()].copy_from_slice(expected);
+                kassert_eq!(&out[..n], &padded[..n]);
+                kassert!(out[n..].iter().all(|&b| b == 0xa5));
+                Ok(())
+            };
+            for v6 in [false, true] {
+                let family = if v6 { net::AF_INET6 } else { net::AF_INET };
+                let open = |kind| syscall(general::__NR_socket, [family as u64, kind as u64, 0, 0, 0, 0]);
+                let fd = open(net::SOCK_STREAM);
+                kassert!((fd as i64) >= 0);
+                get(fd, b"none", 16)?;
+                for name in [&b"reno"[..], b"cubic", b"none"] {
+                    copy_to_user(base, name).map_err(|_| "set name")?;
+                    kassert_eq!(set(fd, base, name.len() as u64), 0);
+                    for len in [-1, 0, 1, 3, 4, 5, 6, 15, 16, 21, 32] {
+                        get(fd, name, len)?;
+                    }
+                }
+                copy_to_user(base, b"cubic\0ignored").map_err(|_| "NUL name")?;
+                kassert_eq!(set(fd, base, 13), 0);
+                for bad in [&b"invalid_ca_cc"[..], b"Reno", b"renoX", b"\0", &[0xff; 32]] {
+                    copy_to_user(base, bad).map_err(|_| "bad name")?;
+                    kassert_eq!(set(fd, base, bad.len() as u64), neg(errno::ENOENT));
+                    get(fd, b"cubic", 16)?;
+                }
+                kassert_eq!(set(fd, 0, 0), neg(errno::EINVAL));
+                kassert_eq!(set(fd, 0, u64::MAX), neg(errno::EINVAL));
+                kassert_eq!(set(fd, 0, 1), neg(errno::EFAULT));
+                kassert_eq!(set(fd, 0xffff_8000_0000_0000, 5), neg(errno::EFAULT));
+                kassert_eq!(set(fd, crate::user::USER_MAX, 5), neg(errno::EFAULT));
+                get(fd, b"cubic", 16)?;
+                // Zero-byte gets do not dereference optval.
+                copy_to_user(len_va, &0i32.to_le_bytes()).map_err(|_| "zero optlen")?;
+                kassert_eq!(syscall(general::__NR_getsockopt, [fd, level, option, 0, len_va, 0]), 0);
+                // Unsupported protocols reject the option before copying its name.
+                let udp = open(net::SOCK_DGRAM);
+                kassert!((udp as i64) >= 0);
+                kassert_eq!(set(udp, 0, 1), neg(errno::ENOPROTOOPT));
+                copy_to_user(len_va, &16i32.to_le_bytes()).map_err(|_| "UDP optlen")?;
+                kassert_eq!(
+                    syscall(general::__NR_getsockopt, [udp, level, option, base, len_va, 0]),
+                    neg(errno::ENOPROTOOPT)
+                );
+                kassert_eq!(syscall(general::__NR_close, [udp, 0, 0, 0, 0, 0]), 0);
+
+                // A name terminated just before an unmapped page must succeed.
+                let pages = syscall(
+                    general::__NR_mmap,
+                    [
+                        0,
+                        8192,
+                        (general::PROT_READ | general::PROT_WRITE) as u64,
+                        (general::MAP_PRIVATE | general::MAP_ANONYMOUS) as u64,
+                        u64::MAX,
+                        0,
+                    ],
+                );
+                kassert!((pages as i64) > 0);
+                kassert_eq!(syscall(general::__NR_munmap, [pages + 4096, 4096, 0, 0, 0, 0]), 0);
+                let edge = pages + 4096;
+                copy_to_user(edge - 5, b"reno\0").map_err(|_| "edge name")?;
+                kassert_eq!(set(fd, edge - 5, i32::MAX as u64), 0);
+                get(fd, b"reno", 16)?;
+                copy_to_user(edge - 4, b"reno").map_err(|_| "unterminated name")?;
+                kassert_eq!(set(fd, edge - 4, 4), 0);
+                kassert_eq!(set(fd, edge - 4, 5), neg(errno::EFAULT));
+                // Only 15 input bytes may be read, even with huge optlen.
+                copy_to_user(edge - 15, &[b'x'; 15]).map_err(|_| "bounded name")?;
+                kassert_eq!(set(fd, edge - 15, i32::MAX as u64), neg(errno::ENOENT));
+                get(fd, b"reno", 16)?;
+                kassert_eq!(syscall(general::__NR_munmap, [pages, 4096, 0, 0, 0, 0]), 0);
+
+                // An unterminated prefix clipped by USER_MAX must fault even
+                // when every byte below the boundary is mapped and readable.
+                let top_page = crate::user::USER_MAX - 4096;
+                kassert_eq!(
+                    syscall(
+                        general::__NR_mmap,
+                        [
+                            top_page,
+                            4096,
+                            (general::PROT_READ | general::PROT_WRITE) as u64,
+                            (general::MAP_PRIVATE | general::MAP_ANONYMOUS | general::MAP_FIXED) as u64,
+                            u64::MAX,
+                            0,
+                        ],
+                    ),
+                    top_page
+                );
+                copy_to_user(crate::user::USER_MAX - 4, b"reno").map_err(|_| "user boundary name")?;
+                kassert_eq!(set(fd, crate::user::USER_MAX - 4, 4), 0);
+                kassert_eq!(set(fd, crate::user::USER_MAX - 4, 5), neg(errno::EFAULT));
+                get(fd, b"reno", 16)?;
+                kassert_eq!(syscall(general::__NR_munmap, [top_page, 4096, 0, 0, 0, 0]), 0);
+
+                // Linux-observable order: set the listener name before connect.
+                copy_to_user(base, b"cubic").map_err(|_| "listener name")?;
+                kassert_eq!(set(fd, base, 5), 0);
+                let mut address = [0; 28];
+                let size = loopback(v6, 0).encode(&mut address);
+                copy_to_user(base, &address[..size]).map_err(|_| "bind address")?;
+                kassert_eq!(syscall(general::__NR_bind, [fd, base, size as u64, 0, 0, 0]), 0);
+                kassert_eq!(syscall(general::__NR_listen, [fd, 1, 0, 0, 0, 0]), 0);
+                copy_to_user(len_va, &(size as i32).to_le_bytes()).map_err(|_| "address len")?;
+                kassert_eq!(syscall(general::__NR_getsockname, [fd, base, len_va, 0, 0, 0]), 0);
+                let client = open(net::SOCK_STREAM);
+                kassert!((client as i64) >= 0);
+                kassert_eq!(syscall(general::__NR_connect, [client, base, size as u64, 0, 0, 0]), 0);
+                let child = syscall(general::__NR_accept, [fd, 0, 0, 0, 0, 0]);
+                kassert!((child as i64) >= 0);
+                get(child, b"cubic", 16)?;
+                get(client, b"none", 16)?;
+                copy_to_user(base, b"none").map_err(|_| "listener reset")?;
+                kassert_eq!(set(fd, base, 4), 0);
+                get(child, b"cubic", 16)?;
+                copy_to_user(base, b"reno").map_err(|_| "child name")?;
+                kassert_eq!(set(child, base, 4), 0);
+                get(child, b"reno", 16)?;
+                get(fd, b"none", 16)?;
+                get(client, b"none", 16)?;
+                // Section 7's accept-time deviation: a post-connect listener
+                // change is copied with the other TcpState fields at accept.
+                copy_to_user(len_va, &(size as i32).to_le_bytes()).map_err(|_| "address len")?;
+                kassert_eq!(syscall(general::__NR_getsockname, [fd, base, len_va, 0, 0, 0]), 0);
+                let late_client = open(net::SOCK_STREAM);
+                kassert!((late_client as i64) >= 0);
+                kassert_eq!(syscall(general::__NR_connect, [late_client, base, size as u64, 0, 0, 0]), 0);
+                copy_to_user(base, b"cubic").map_err(|_| "post-connect listener name")?;
+                kassert_eq!(set(fd, base, 5), 0);
+                let late_child = syscall(general::__NR_accept, [fd, 0, 0, 0, 0, 0]);
+                kassert!((late_child as i64) >= 0);
+                get(late_child, b"cubic", 16)?;
+                copy_to_user(base, &[1, 0, 0, 0, 0, 0, 0, 0]).map_err(|_| "linger zero")?;
+                for reset in [client, late_client] {
+                    kassert_eq!(
+                        syscall(
+                            general::__NR_setsockopt,
+                            [reset, net::SOL_SOCKET as u64, net::SO_LINGER as u64, base, 8, 0]
+                        ),
+                        0
+                    );
+                }
+                for close in [client, child, late_client, late_child, fd] {
+                    kassert_eq!(syscall(general::__NR_close, [close, 0, 0, 0, 0, 0]), 0);
+                }
+            }
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
     }
 );

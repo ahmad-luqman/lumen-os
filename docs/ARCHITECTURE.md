@@ -4819,7 +4819,7 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     clones current listener state when creating the child.
   - **Accept-time option copy deviation:** Lumen copies all fields of the
     listener's `InetOpts` and `TcpState`, including
-    `TCP_WINDOW_CLAMP`, quickack and user_timeout, when `accept()` returns,
+    `TCP_WINDOW_CLAMP`, quickack, user_timeout and `TCP_CONGESTION`, when `accept()` returns,
     not before a blocking wait (buffer sizes use `listener_sizes`). Linux
     copies at the handshake (`sk_clone_lock`, and `rsk_window_clamp` for the
     clamp), so a listener change between handshake and `accept()` reaches
@@ -6112,6 +6112,7 @@ the rest:
 | `Ipv6RecvPktInfo`, `Ipv6RecvTclass`, `Ipv6RecvOrigDstAddr` (#544) | default off, integer setters require at least four bytes; AF_INET sockets return `-ENOPROTOOPT` on SET; GET returns `-EOPNOTSUPP` for every IPv6-level name, including unknown names, before reading or validating optlen; UDP receives emit `IPV6_PKTINFO`, integer `IPV6_TCLASS`, and sockaddr_in6 original destination; mapped IPv4 emits IPv6 packet info before IP controls; link-local unicast and interface-local/link-local multicast (ff01::/16, ff02::/16) original destinations carry the receiving ifindex as scope_id; other destinations use zero; no new `IPV6_TCLASS` transmit sockopt |
 | `IpMulticastTtl`, `IpMulticastLoop`, `Ipv6MulticastHops`, `Ipv6MulticastLoop` (#544, #542) | defaults 1; stored without multicast routing. IPv4 accepts char or int, rejects zero length; TTL/hops -1 resets to 1, otherwise 0..255; setting IPv4 TTL on TCP returns `-EINVAL`, IPv6 hops returns `-ENOPROTOOPT` before optlen/user copy (defaults remain readable). IPv4 loop normalizes nonzero; IPv6 loop accepts integer 0/1 only. IPv4 short gets return one byte, IPv6 gets truncate the integer |
 | `IpAddMembership` (#544) | accepts eight-byte ip_mreq or twelve-byte ip_mreqn (lengths 8..11 copy only eight bytes); rejects non-multicast group addresses, including an all-zero ip_mreqn, with `-EINVAL`; TCP returns `-EPROTO` before optlen/user copy. Actual group joins remain unsupported (`-ENODEV` for a valid multicast address, as when Linux finds no device); deviation: no membership delivery even when a device exists |
+| `TcpCongestion` (#542) | `TCP_CONGESTION` accepts unrestricted `reno`, `cubic`, and Lumen's `none`; unknown names return `-ENOENT` without changing the selection. SET requires positive optlen (`0` -> `-EINVAL`), reads at most `TCP_CA_NAME_MAX - 1 = 15` bytes, stopping at the first NUL. GET copies `min(optlen, 16)` bytes of the NUL-padded name and reports that length (negative optlen -> `-EINVAL`). **Deviation:** stored/reported only; smoltcp's Reno/Cubic features are disabled, so actual congestion control remains `NoControl` and the default reported name is `none`, a Lumen-only name Linux does not have; `reno`/`cubic` are accepted without effect. No restricted algorithms or module loading, hence no algorithm-specific `-EPERM`. Copied with the other `TcpState` fields at accept (section 7's accept-time option copy deviation); later parent/child changes are independent. |
 
 **Signals and sockets (C4, C5).**
 - **`SIGPIPE`:** a send on a stream socket whose peer is gone or which is

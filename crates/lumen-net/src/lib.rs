@@ -601,3 +601,73 @@ pub struct TcpInfo {
     pub unacked: u32,
     pub sacked: u32,
 }
+
+/// Reported TCP congestion selection. Reno and Cubic are compatibility names
+/// only: this build enables neither smoltcp controller, so transport behaviour
+/// remains `NoControl`. Setting `none` restores the default; Reno/Cubic are
+/// stored and reported only.
+/// All three selections are unrestricted; there is no algorithm module loading.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TcpCongestion {
+    #[default]
+    NoControl,
+    Reno,
+    Cubic,
+}
+
+impl TcpCongestion {
+    pub const ALL: [Self; 3] = [Self::NoControl, Self::Reno, Self::Cubic];
+
+    /// Match an exact, case-sensitive name without its wire NUL terminator.
+    pub fn from_name(name: &[u8]) -> Option<Self> {
+        Self::ALL.into_iter().find(|c| c.name() == name)
+    }
+
+    /// Reported name without a NUL terminator.
+    pub const fn name(self) -> &'static [u8] {
+        match self {
+            Self::NoControl => b"none",
+            Self::Reno => b"reno",
+            Self::Cubic => b"cubic",
+        }
+    }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < TcpCongestion::ALL.len() {
+        // Keep ALL in sync: a new variant requires an exhaustive-match arm
+        // and its corresponding entry in the list.
+        let index = match TcpCongestion::ALL[i] {
+            TcpCongestion::NoControl => 0,
+            TcpCongestion::Reno => 1,
+            TcpCongestion::Cubic => 2,
+        };
+        assert!(index == i);
+        i += 1;
+    }
+};
+
+#[cfg(test)]
+mod congestion_tests {
+    use super::*;
+
+    #[test]
+    fn tcp_congestion_names_and_default_match_stack_build() {
+        use smoltcp::socket::tcp::{CongestionControl, Socket, SocketBuffer};
+        let socket = Socket::new(SocketBuffer::new(alloc::vec![0; 64]), SocketBuffer::new(alloc::vec![0; 64]));
+        assert_eq!(socket.congestion_control(), CongestionControl::None);
+        assert_eq!(TcpCongestion::default(), TcpCongestion::NoControl);
+        for (name, selection) in [
+            (&b"none"[..], TcpCongestion::NoControl),
+            (&b"reno"[..], TcpCongestion::Reno),
+            (&b"cubic"[..], TcpCongestion::Cubic),
+        ] {
+            assert_eq!(TcpCongestion::from_name(name), Some(selection));
+            assert_eq!(selection.name(), name);
+        }
+        for name in [&b""[..], b"invalid_ca_cc", b"Reno", b"renoX", b"reno\0", b"cub", &[0xff]] {
+            assert_eq!(TcpCongestion::from_name(name), None);
+        }
+    }
+}

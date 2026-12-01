@@ -16,6 +16,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/features/net.toml`).
 - `crates/lumen-net` (#459 PR 2, M9): Linux TCP/UDP semantics over the
   pinned smoltcp, with separate loopback and Ethernet interfaces/socket sets.
+  TCP_CONGESTION (#542): `lumen-net::TcpCongestion` defines the unrestricted
+  `none`/`reno`/`cubic` reported selections; `congestion_tests` pins the default
+  to smoltcp's actual `NoControl`. `lumen-sockabi::abi::TCP_CA_NAME_MAX` and
+  `opt::{OptKind, OptVal, SockOpt}::TcpCongestion` own the 15-byte/NUL set
+  decoding, ENOENT validation and padded 16-byte truncated get encoding;
+  `opt::tcp_congestion_tests` mirrors the four named gVisor cases.
+  `kernel/src/linux/syscall/socket.rs` bounds the user copy and stops at NUL,
+  rejecting non-TCP sockets before copying. `net/tcp.rs::TcpOpts` stores the
+  selection, copied with the other `TcpState` fields at accept. `none` is a
+  Lumen-only name Linux does not have; `reno`/`cubic` are accepted without effect.
+  It does not switch smoltcp controllers. Ktest
+  `tcp_congestion_syscall_names_lengths_and_inheritance` covers both IP
+  families, defaults, errors without mutation, user-page edges, output tails,
+  and independent listener/child selections through the syscall paths.
   #544 datagram options (and #542 multicast defaults): `lumen-sockabi::opt`
   owns named per-family `DatagramOptions`, receive-only flags, `OptKind::copy_len`,
   typed `Membership` decoding, int/byte length rules,

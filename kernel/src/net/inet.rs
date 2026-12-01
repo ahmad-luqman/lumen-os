@@ -1130,6 +1130,7 @@ crate::ktest!(
                 SockOpt::TcpWindowClamp,
                 SockOpt::TcpQuickAck,
                 SockOpt::TcpUserTimeout,
+                SockOpt::TcpCongestion,
             ] {
                 kassert_eq!(u4.set_opt(tcp_opt, &OptVal::Int(1)), Err(errno::ENOPROTOOPT));
                 kassert_eq!(u4.get_opt(tcp_opt), Err(errno::ENOPROTOOPT));

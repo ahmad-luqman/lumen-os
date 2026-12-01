@@ -426,3 +426,12 @@ tests = [
     "ktest:lumen_kernel::net::tcp::tcp_fin_wait2_receive_and_close_with_linger",
     "ktest:lumen_kernel::net::tcp::tcp_info_syscall_clamps_length_and_preserves_tail",
 ]
+
+[[feature]]
+name = "TCP_CONGESTION (#542): stored none/reno/cubic names, ENOENT for unknown algorithms, Linux bounded NUL input and padded/truncated output, and accept inheritance (transport remains smoltcp NoControl)"
+milestone = "M9"
+tests = [
+    "cargo:lumen-sockabi",
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::tcp::tcp_congestion_syscall_names_lengths_and_inheritance",
+]
