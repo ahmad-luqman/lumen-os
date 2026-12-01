@@ -34,6 +34,30 @@ ALPINE_MINIROOTFS_VERSION=3.21.10
 ALPINE_MINIROOTFS_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-${ALPINE_MINIROOTFS_VERSION}-x86_64.tar.gz"
 ALPINE_MINIROOTFS_SHA256=d225c786541b5ae5ba006ef541701d9ecc7e732bd16317c08adfb93212345efa
 
+# Every download is sha256-checked afterwards, so retrying any error cannot
+# accept bad bytes. HTTP 618 was a transient GitHub release-CDN response seen
+# in CI. --retry-all-errors also retries 4xx such as 404: a wrong pinned URL
+# fails after about 15 s more, acceptable because every pinned URL is fixed
+# and checked.
+CURL_FLAGS=(-fsSL --retry 3)
+CURL_PROBED=false
+
+download() {
+    if [[ "$CURL_PROBED" == false ]]; then
+        if ! command -v curl >/dev/null 2>&1; then
+            echo "fetch-deps: curl is required" >&2
+            exit 1
+        fi
+        if curl --retry-all-errors --version >/dev/null 2>&1; then
+            CURL_FLAGS+=(--retry-all-errors --retry-delay 5 --connect-timeout 15)
+        else
+            echo "fetch-deps: curl lacks --retry-all-errors (requires >= 7.71); using legacy retry flags" >&2
+        fi
+        CURL_PROBED=true
+    fi
+    curl "${CURL_FLAGS[@]}" "$@"
+}
+
 sha256() {
     if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi
 }
@@ -47,7 +71,7 @@ fetch() {
     fi
     echo "fetch-deps: downloading $name $version"
     rm -rf "$dir" && mkdir -p "$dir"
-    curl -fsSL --retry 3 -o "$DEPS/$archive" "$url"
+    download -o "$DEPS/$archive" "$url"
     local got
     got=$(sha256 "$DEPS/$archive")
     if [[ "$got" != "$want" ]]; then
@@ -73,7 +97,7 @@ fetch_busybox() {
     rm -rf "$dir" && mkdir -p "$dir"
     local apk="$DEPS/busybox-static.apk"
     trap 'rm -f "$DEPS/busybox-static.apk"' EXIT
-    curl -fsSL --retry 3 -o "$apk" "$BUSYBOX_URL"
+    download -o "$apk" "$BUSYBOX_URL"
     local got
     got=$(sha256 "$apk")
     if [[ "$got" != "$BUSYBOX_SHA256" ]]; then
@@ -107,7 +131,7 @@ fetch_alpine_minirootfs() {
     rm -rf "$dir" && mkdir -p "$dir"
     local tarball="$DEPS/alpine-minirootfs.tar.gz"
     trap 'rm -f "$DEPS/alpine-minirootfs.tar.gz"' EXIT
-    curl -fsSL --retry 3 -o "$tarball" "$ALPINE_MINIROOTFS_URL"
+    download -o "$tarball" "$ALPINE_MINIROOTFS_URL"
     local got
     got=$(sha256 "$tarball")
     if [[ "$got" != "$ALPINE_MINIROOTFS_SHA256" ]]; then

@@ -498,3 +498,8 @@ tests = [
     "harness:test_gvisor_mm::test_gvisor_mm_native_script_records_and_propagates_errors[*]",
     "harness:test_gvisor_mm::test_gvisor_mm_scenario_uses_separate_reference_and_image",
 ]
+
+[[feature]]
+name = "fetch-deps retries every error when curl supports it, falls back otherwise, and every fetch-deps download rejects a bad checksum (offline curl flag and checksum checks)"
+milestone = "M1"
+tests = ["harness:test_fetch_deps::*"]
