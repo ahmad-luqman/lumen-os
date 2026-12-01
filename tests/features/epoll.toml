@@ -45,9 +45,10 @@ tests = [
 ]
 
 [[feature]]
-name = "Seeded /dev/random supports epoll with persistent readable events and preserved event data (#547)"
+name = "/dev/random readiness (poll, select, epoll) follows Linux random_poll (#547)"
 milestone = "M9"
 tests = [
+    "ktest:lumen_kernel::rng::seeding_notifies_once",
     "ktest:lumen_kernel::vfs::devfs::watch_open_random_device",
     "ktest:lumen_kernel::vfs::devfs::random_poll_masks_before_and_after_seeding",
     "ktest:lumen_kernel::vfs::devfs::random_blocking_poll_and_select",
