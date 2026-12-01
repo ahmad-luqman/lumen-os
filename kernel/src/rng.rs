@@ -56,10 +56,12 @@
 //! vector fails the probe.
 //!
 //! Locks: `DEVICE`, `POOL` and `TOKEN` are never held together, and none
-//! across a device wait.
+//! across a device wait. `SEED_WAIT` is a leaf held only to clone or install
+//! the head, never with `POOL`, `DEVICE` or `TOKEN`; notify runs with none held.
 
 use alloc::format;
 use alloc::string::ToString;
+use alloc::sync::Arc;
 use core::fmt;
 use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 
@@ -67,6 +69,7 @@ use log::{info, warn};
 use lumen_mm::FRAME_SIZE;
 use lumen_pci::PciAddr;
 use lumen_rand::{DrawFailed, Pool, RETRIES, all_same, clear, fill_words, should_warn};
+use lumen_vfs::{PollGuard, PollMask, PollWaker};
 use virtio_drivers::device::common::Feature;
 use virtio_drivers::queue::VirtQueue;
 use virtio_drivers::transport::Transport;
@@ -74,6 +77,7 @@ use virtio_drivers::transport::Transport;
 use crate::arch::Rdrand;
 use crate::pci::{DeviceInfo, DeviceResources};
 use crate::sync::SpinLock;
+use crate::vfs::KernelPollHead;
 use crate::virtio::{self, Doorbell, ProbeError, StatusHandle, VirtioHal, VirtioTransport, WaitError};
 
 /// The driver table's name for the virtio-rng row.
@@ -98,6 +102,46 @@ const _: () = assert!(DRAW.is_multiple_of(8));
 const SEED_WORDS: usize = 8;
 
 static POOL: SpinLock<Pool> = SpinLock::new(Pool::new());
+/// Like Linux's crng_init_wait: only the first seeding transition wakes it.
+static SEED_WAIT: SpinLock<Option<KernelPollHead>> = SpinLock::new(None);
+
+fn seed_wait() -> KernelPollHead {
+    crate::vfs::lazy_poll_head(&SEED_WAIT)
+}
+
+fn mix_seed(bytes: &[u8]) {
+    mix_seed_and_notify(&POOL, &seed_wait(), bytes);
+}
+
+/// The pool is a leaf IRQ-off lock: release it before notifying subscribers.
+fn mix_seed_and_notify(pool: &SpinLock<Pool>, head: &KernelPollHead, bytes: &[u8]) {
+    let became_seeded = {
+        let mut pool = pool.lock();
+        let was_seeded = pool.is_seeded();
+        pool.mix(bytes);
+        !was_seeded && pool.is_seeded()
+    };
+    if became_seeded {
+        head.notify(PollMask::IN | PollMask::RDNORM);
+    }
+}
+
+/// Subscribe before checking readiness so a concurrent seed cannot be missed.
+/// While unseeded, retry the bounded RDRAND seed (at most 8 * RETRIES
+/// instructions); never wait on a device or draw output from the pool.
+/// If that fails, readiness waits for a later seed/fill.
+/// The guard is `Some` iff the waker is `Some`, so `DevKind::Random` cannot
+/// hit `poll_file`'s guardless assertion when subscribing.
+pub fn poll_seeded(waker: Option<&Arc<dyn PollWaker>>) -> (bool, Option<PollGuard>) {
+    let guard = waker.map(|w| seed_wait().subscribe(Arc::clone(w)));
+    if !is_seeded() {
+        let token = *TOKEN.lock();
+        if let Some(r) = token {
+            retry_seed_from_rdrand(r);
+        }
+    }
+    (is_seeded(), guard)
+}
 /// The virtio-rng device, when bound and not taken by a request.
 static DEVICE: SpinLock<Option<Device>> = SpinLock::new(None);
 /// A virtio-rng device is bound and hasn't failed since (it may be taken).
@@ -205,6 +249,12 @@ pub fn sources() -> Sources {
     Sources { rdrand: RDRAND.load(Ordering::Relaxed) == RDRAND_IN_USE, virtio: VIRTIO.load(Ordering::Relaxed) }
 }
 
+/// Whether the pool can supply bytes, even if its hardware sources are lost.
+/// Does not draw entropy or wait for a device.
+pub fn is_seeded() -> bool {
+    POOL.lock().is_seeded()
+}
+
 /// Counters since boot (`random --stats`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {
@@ -290,7 +340,7 @@ fn seed_from_rdrand(r: Rdrand) -> bool {
             false
         }
         Ok(()) => {
-            POOL.lock().mix(words.as_flattened());
+            mix_seed(words.as_flattened());
             // (Two callers seeding at once: both mix, one store wins.)
             RDRAND.store(RDRAND_IN_USE, Ordering::Relaxed);
             true
@@ -298,6 +348,13 @@ fn seed_from_rdrand(r: Rdrand) -> bool {
     };
     clear(words.as_flattened_mut());
     seeded
+}
+
+/// Retry from either a read or a readiness check, with the same success log.
+fn retry_seed_from_rdrand(r: Rdrand) {
+    if seed_from_rdrand(r) {
+        info!(target: "rng", "RDRAND seeded on retry; sources: {}", sources());
+    }
 }
 
 /// Count an RDRAND draw that failed every try, warning at the 1st, 1024th,
@@ -326,11 +383,8 @@ pub fn fill(buf: &mut [u8]) -> Result<(), NoSource> {
         }
         got += DRAW;
     }
-    let stream = {
-        let mut pool = POOL.lock();
-        pool.mix(&seed[..got]);
-        pool.stream()
-    };
+    mix_seed(&seed[..got]);
+    let stream = POOL.lock().stream();
     clear(&mut seed);
     let mut stream = stream.ok_or_else(NoSource::now)?;
     stream.fill(buf);
@@ -346,9 +400,7 @@ fn draw_rdrand(out: &mut [u8; DRAW]) -> bool {
     }
     let r = (*TOKEN.lock()).expect("RDRAND pending or in use, so init found it");
     if state == RDRAND_PENDING {
-        if seed_from_rdrand(r) {
-            info!(target: "rng", "RDRAND seeded on retry; sources: {}", sources());
-        }
+        retry_seed_from_rdrand(r);
         return false;
     }
     let (words, _) = out.as_chunks_mut::<8>();
@@ -507,7 +559,7 @@ fn bring_up(res: DeviceResources) -> Result<(), ProbeError> {
         return Err(ProbeError::Unusable(why));
     }
     // Published only now, after the last fallible check.
-    POOL.lock().mix(&seed);
+    mix_seed(&seed);
     clear(&mut seed);
     *DEVICE.lock() = Some(dev);
     VIRTIO.store(true, Ordering::Relaxed);
@@ -782,6 +834,40 @@ crate::ktest!(
         // Each of 6 values in 200 draws: missing one is (5/6)^200 ~ 1e-16.
         kassert!(seen.iter().all(|&s| s));
         kassert!(below(1).map_err(|_| "refused")? == 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn seeding_notifies_once() {
+        use crate::{kassert, kassert_eq};
+        use core::sync::atomic::{AtomicU16, AtomicUsize};
+        use lumen_rand::SEED_BYTES;
+        use lumen_vfs::PollDefer;
+
+        struct CountingWaker {
+            wakes: AtomicUsize,
+            mask: AtomicU16,
+        }
+        impl PollWaker for CountingWaker {
+            fn wake(&self, ready: PollMask, _defer: &mut PollDefer) {
+                self.mask.store(ready.bits(), Ordering::SeqCst);
+                self.wakes.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let pool = SpinLock::new(Pool::new());
+        let head = KernelPollHead::new();
+        let waker = Arc::new(CountingWaker { wakes: AtomicUsize::new(0), mask: AtomicU16::new(0) });
+        let _guard = head.subscribe(waker.clone());
+        kassert!(!pool.lock().is_seeded());
+        kassert_eq!(waker.wakes.load(Ordering::SeqCst), 0);
+        mix_seed_and_notify(&pool, &head, &[1; SEED_BYTES]);
+        kassert!(pool.lock().is_seeded());
+        kassert_eq!(waker.wakes.load(Ordering::SeqCst), 1);
+        kassert_eq!(waker.mask.load(Ordering::SeqCst), (PollMask::IN | PollMask::RDNORM).bits());
+        mix_seed_and_notify(&pool, &head, &[2; SEED_BYTES]);
+        kassert_eq!(waker.wakes.load(Ordering::SeqCst), 1);
         Ok(())
     }
 );

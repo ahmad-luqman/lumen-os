@@ -220,24 +220,7 @@ fn queue_waiting() -> usize {
 }
 
 fn ensure_poll_head() -> KernelPollHead {
-    if let Some(head) = POLL_HEAD.lock().clone() {
-        return head;
-    }
-    // Allocate outside `POLL_HEAD`'s spinlock so no heap allocation runs under it.
-    let fresh = KernelPollHead::new();
-    let (head, unused) = {
-        let mut slot = POLL_HEAD.lock();
-        if let Some(existing) = slot.as_ref() {
-            (existing.clone(), Some(fresh))
-        } else {
-            *slot = Some(fresh.clone());
-            (fresh, None)
-        }
-    };
-    // Drop any losing allocation after releasing `POLL_HEAD` so deallocation
-    // never runs under the spinlock.
-    drop(unused);
-    head
+    crate::vfs::lazy_poll_head(&POLL_HEAD)
 }
 
 /// Subscribe `waker` to serial input arrivals until the returned [`PollGuard`] drops.

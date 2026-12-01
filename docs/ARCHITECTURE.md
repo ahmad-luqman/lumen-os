@@ -5763,7 +5763,8 @@ invalidates every address space's mappings, as `ftruncate`. `openat` and
 `sched_getscheduler`, `sched_get_priority_max`, `sched_get_priority_min`
 and `sched_rr_get_interval` (142–148: no real-time policies, no census
 call; musl's pthread scheduling attributes then fail); `signalfd` and
-`signalfd4` (282, 289: no census call, and no milestone plans them yet);
+`signalfd4` (282, 289: no census call; the M10 epic #578 decides their
+scope, with `ReadyMutexCircularity` tagged there);
 `times` (100) and the CPU-time clocks (no census call). M9 (#450)
 implements `sendfile` and the CPU-time clocks in `clock_gettime` (C7,
 from #451's census) and keeps the rest. This list is
@@ -10137,7 +10138,15 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
   - `/dev/random` (`1:8`, `0o666`) and `/dev/urandom` (`1:9`, `0o666`):
     `read` → `crate::rng` (`-EAGAIN` while the pool is unseeded: neither
     RDRAND nor virtio-rng has fed it, never a clock-seeded fallback),
-    `write` → `count`, `lseek` → 0.
+    `write` → `count`, `lseek` → 0. `/dev/random` supports poll/epoll (#547):
+    `POLLIN | POLLRDNORM` once seeded, otherwise `POLLOUT | POLLWRNORM`,
+    independent of open mode (Linux v6.12 `random_poll`). The pool never
+    drains. Poll subscribes to the RNG seeding wait queue before checking
+    readiness and may retry the bounded RDRAND seed without drawing pool
+    output or waiting on a device. The first seed from any source notifies
+    `POLLIN | POLLRDNORM` after releasing the leaf pool lock; later fills
+    never notify this queue. `/dev/urandom` retains the default poll mask and no
+    epoll support, as Linux's `urandom_fops` has no poll callback.
   - `/dev/tty` (`5:0`, `0o666`): opens the caller's controlling terminal,
     the PTY slave when one is associated; `-ENXIO` without one.
   - `/dev/console` (`5:1`, `0o620`): routes to the calling process's
@@ -10404,7 +10413,9 @@ order: a lock may be taken while holding only locks above it.
        together and never one PollHead in another); and
        `serial_in::POLL_HEAD`'s holder for the legacy console bridge (cloned and released before calling `notify`, never
        nested with another lock). C10's tty subscribers are separate; IRQ 4
-       still takes the legacy holder and notifies its subscribers
+       still takes the legacy holder and notifies its subscribers.
+       `rng::SEED_WAIT` is also a leaf holder, held only to clone or install
+       the head, never with POOL, DEVICE or TOKEN; notify runs with none held
     f. VirtioHal::TABLE; WaitQueue locks; the scheduler's run queues
        (two in ascending CPU order for stealing, affinity relocation from
        set_affinity/wake/kick/route_ready, or finish_switch, section 6).
@@ -10770,7 +10781,8 @@ pub struct PollHead<F: LockFamily> { /* subscribers behind F's level-10e spin lo
   regular files, directories, procfs and devfs's always-ready devices
   answer `POLLIN | POLLOUT | POLLRDNORM | POLLWRNORM` (M7's rule). Pipes,
   FIFOs, both PTY ends and the console tty implement it; so do M9's
-  sockets (B1, C1, B3), epoll files (B5), `eventfd` and `timerfd` (B6). `LockFamily` gains a level-10e spin lock
+  sockets (B1, C1, B3), epoll files (B5), `eventfd` and `timerfd` (B6),
+  and devfs's `/dev/random` (seeding wait queue, #547). `LockFamily` gains a level-10e spin lock
   (`LeafLock`: the kernel's `SpinLock`, the host tests' `std` mutex) for
   `PollHead`'s subscriber list. `subscribe` allocates its slot before
   taking that lock, and `PollGuard`'s `Drop` removes the waker and frees
@@ -11567,7 +11579,8 @@ anonymous inodes (`anon_inode:[eventfd]`, `anon_inode:[timerfd]`).
   `AnonObj::release()` via `KernelFile::release_end()`.
 - **`eventfd`:** `EventFd { counter: SpinLock<EventCounter>, readers_seq: AtomicU64, writers_seq: AtomicU64, readers: WaitQueue, writers: WaitQueue, poll: KernelPollHead }`
   (the counter a 10c leaf).
-  - A `read` or `write` of fewer than 8 bytes is `-EINVAL`.
+  - A read of fewer than 8 bytes, or a write of anything but exactly 8 bytes,
+    is `-EINVAL` (Linux 6.9+ `eventfd_write`).
   - `write` copies its value in before the lock. `EventCounter::write`'s
     `WouldBlock` waits (interruptible, `-ERESTARTSYS`) or is `-EAGAIN`, and
     `u64::MAX` is `-EINVAL`.
@@ -14085,6 +14098,16 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
 
 **M9's tests (designed in #450).**
 
+- **Random-device readiness regressions (#547):**
+  `ktest:lumen_kernel::vfs::devfs::watch_open_random_device` checks seeded
+  readiness for every open mode, epoll ADD and zero-timeout waits with exact
+  mask/data, persistent readiness after reads, and removal on last close.
+  `ktest:lumen_kernel::vfs::devfs::random_poll_masks_before_and_after_seeding`
+  checks the unseeded and seeded masks;
+  `ktest:lumen_kernel::vfs::devfs::random_blocking_poll_and_select` covers
+  poll and select;
+  `ktest:lumen_kernel::rng::seeding_notifies_once` uses a local pool to
+  check exactly one `IN | RDNORM` wake on seeding and none on later mixes.
 - **Scenario files:**
   - `tests/scenarios/test_net.py` (new, B0: sockets, the stack, `AF_UNIX`,
     ICMP, stress);

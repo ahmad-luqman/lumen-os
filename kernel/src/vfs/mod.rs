@@ -125,6 +125,28 @@ impl LockFamily for KernelLocks {
 /// The kernel's [`lumen_vfs::PollHead`] over [`SpinLock`].
 pub type KernelPollHead = lumen_vfs::PollHead<KernelLocks>;
 
+/// Clone or lazily install a poll head without allocating under the slot lock.
+pub fn lazy_poll_head(slot: &SpinLock<Option<KernelPollHead>>) -> KernelPollHead {
+    if let Some(head) = slot.lock().clone() {
+        return head;
+    }
+    // Allocate outside `slot`'s spinlock so no heap allocation runs under it.
+    let fresh = KernelPollHead::new();
+    let (head, unused) = {
+        let mut slot = slot.lock();
+        if let Some(existing) = slot.as_ref() {
+            (existing.clone(), Some(fresh))
+        } else {
+            *slot = Some(fresh.clone());
+            (fresh, None)
+        }
+    };
+    // Drop any losing allocation after releasing `slot` so deallocation
+    // never runs under the spinlock.
+    drop(unused);
+    head
+}
+
 /// The kernel's Lock-9 VFS lookup tables: lumen-vfs's [`VfsTables`] (the
 /// ones its host tests run) over `SleepMutex`.
 pub type KernelVfsTables = VfsTables<KernelLocks>;

@@ -43,3 +43,13 @@ tests = [
     "ktest:lumen_kernel::linux::epoll::serial_safety_step_rechecks_without_notification",
     "ktest:lumen_kernel::linux::epoll::nested_wait_keeps_guard_after_guardless_removal",
 ]
+
+[[feature]]
+name = "/dev/random readiness (poll, select, epoll) follows Linux random_poll (#547)"
+milestone = "M9"
+tests = [
+    "ktest:lumen_kernel::rng::seeding_notifies_once",
+    "ktest:lumen_kernel::vfs::devfs::watch_open_random_device",
+    "ktest:lumen_kernel::vfs::devfs::random_poll_masks_before_and_after_seeding",
+    "ktest:lumen_kernel::vfs::devfs::random_blocking_poll_and_select",
+]
