@@ -235,3 +235,16 @@ tests = [
     "harness:test_syscalls::test_m9_table_covers_the_census",
     "harness:test_syscalls::test_each_m9_stub_returns_enosys_and_names_its_issue",
 ]
+
+[[feature]]
+name = "M10 B3 resource limits, /proc/<pid>/statm, and supplementary groups (#598): all 16 prlimit64 resources, getrlimit/setrlimit, RLIMIT_AS/DATA/FSIZE enforcement (SIGXFSZ + EFBIG, short writes, truncate), /proc/<pid>/statm, and getgroups/setgroups"
+milestone = "M10"
+tests = [
+    "cargo:lumen-vm",
+    "cargo:lumen-vfs",
+    "ktest:lumen_kernel::linux::syscall::proc::tests::rlimit_all_resources_get_set_prlimit_and_privilege",
+    "ktest:lumen_kernel::linux::syscall::proc::tests::groups_get_set_sort_validation_and_inheritance",
+    "ktest:lumen_kernel::linux::syscall::proc::tests::rlimit_as_data_and_fsize_enforced_in_kernel",
+    "ktest:lumen_kernel::vfs::procfs::procfs_statm_reports_pages_across_mappings_and_zombie",
+    "scenario:test_linux_proc::test_rlimit_as_data_and_fsize",
+]

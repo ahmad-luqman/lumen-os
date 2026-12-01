@@ -490,6 +490,7 @@ impl VfsInode for ProcfsInode {
                     b"uid_map" => Ok(self.spawn(ProcKind::PidUidMap(pid)) as Arc<dyn VfsInode>),
                     b"gid_map" => Ok(self.spawn(ProcKind::PidGidMap(pid)) as Arc<dyn VfsInode>),
                     b"ns" => Ok(self.spawn(ProcKind::PidNsDir(pid)) as Arc<dyn VfsInode>),
+                    b"statm" => Ok(self.spawn(ProcKind::PidStatm(pid)) as Arc<dyn VfsInode>),
                     _ => Err(VfsError::NoEnt),
                 }
             }
@@ -612,6 +613,7 @@ impl VfsInode for ProcfsInode {
                     dir_entry(ProcKind::PidMaps(pid), "maps"),
                     dir_entry(ProcKind::PidMounts(pid), "mounts"),
                     dir_entry(ProcKind::PidNsDir(pid), "ns"),
+                    dir_entry(ProcKind::PidStatm(pid), "statm"),
                     dir_entry(ProcKind::PidUidMap(pid), "uid_map"),
                 ];
                 entries.extend((0u64..).zip(fixed));
@@ -734,6 +736,7 @@ impl VfsInode for ProcfsInode {
             ProcKind::Mounts | ProcKind::PidMounts(_) => format_mounts().into_bytes(),
             ProcKind::Version => format_version().into_bytes(),
             ProcKind::PidMaps(pid) => process::process_maps(pid).ok_or(VfsError::NoEnt)?,
+            ProcKind::PidStatm(pid) => process::process_statm(pid).ok_or(VfsError::NoEnt)?,
             _ => return Err(VfsError::Inval),
         };
         Ok(slice_read(&text, offset, buf))
@@ -864,6 +867,7 @@ fn short_process_resolving_its_proc_nodes() -> Result<u32, String> {
                 (format!("/proc/{pid}/exe"), nofollow),
                 (format!("/proc/{pid}/maps"), nofollow),
                 (format!("/proc/{pid}/mounts"), nofollow),
+                (format!("/proc/{pid}/statm"), nofollow),
                 (format!("/proc/{pid}/uid_map"), nofollow),
                 (format!("/proc/{pid}/gid_map"), nofollow),
                 (format!("/proc/{pid}/ns"), nofollow),
@@ -872,6 +876,7 @@ fn short_process_resolving_its_proc_nodes() -> Result<u32, String> {
                 (format!("/proc/{pid}/ns/net"), follow),
                 (String::from("/proc/self"), nofollow),
                 (String::from("/proc/self/fd"), nofollow),
+                (String::from("/proc/self/statm"), nofollow),
                 (String::from("/proc/self/uid_map"), nofollow),
                 (String::from("/proc/self/gid_map"), nofollow),
                 (String::from("/proc/self/ns/net"), follow),
@@ -1194,6 +1199,7 @@ crate::ktest!(
                     (ProcKind::PidMaps(pid).ino(), InodeType::File, "maps"),
                     (ProcKind::PidMounts(pid).ino(), InodeType::File, "mounts"),
                     (ProcKind::PidNsDir(pid).ino(), InodeType::Dir, "ns"),
+                    (ProcKind::PidStatm(pid).ino(), InodeType::File, "statm"),
                     (ProcKind::PidUidMap(pid).ino(), InodeType::File, "uid_map"),
                 ],
             )?;
@@ -1609,5 +1615,121 @@ crate::ktest!(
         })();
         file.write_at(0, &original[..n]).map_err(|_| "restore range")?;
         result
+    }
+);
+
+crate::ktest!(
+    fn procfs_statm_reports_pages_across_mappings_and_zombie() {
+        use crate::mm::user_vm::Sharing;
+        use crate::user::copy_to_user;
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::OpenFlags;
+        use lumen_vm::{MapPlace, PAGE_SIZE, Prot};
+
+        fn parse_statm(inode: &dyn VfsInode) -> Result<[u64; 7], &'static str> {
+            let mut buf = [0u8; 128];
+            let n = inode.read_at(0, &mut buf).map_err(|_| "read statm")?;
+            let text = core::str::from_utf8(&buf[..n]).map_err(|_| "utf8")?;
+            kassert!(text.ends_with('\n'));
+            let parts: Vec<u64> = text
+                .trim_end()
+                .split(' ')
+                .map(|s| s.parse::<u64>().map_err(|_| "parse field"))
+                .collect::<Result<Vec<_>, _>>()?;
+            kassert_eq!(parts.len(), 7);
+            Ok(parts.try_into().unwrap())
+        }
+
+        process::in_test_process(|pid| {
+            let statm = super::resolve_path_from_root(&format!("/proc/{pid}/statm")).map_err(|_| "resolve statm")?;
+            let st = statm.stat().map_err(|_| "stat statm")?;
+            kassert_eq!((st.inode_type, st.mode), (InodeType::File, 0o444));
+            kassert_eq!(statm.write_at(0, b"1"), Err(VfsError::RoFs));
+
+            let self_statm = super::resolve_path_from_root("/proc/self/statm").map_err(|_| "resolve self statm")?;
+            let base = parse_statm(&*statm)?;
+            kassert_eq!(parse_statm(&*self_statm)?, base);
+            kassert_eq!((base[4], base[6]), (0, 0));
+            kassert!(base[2] <= base[1] && base[1] <= base[0]);
+
+            // Map 4 private writable anonymous pages, touch 2, then mprotect(PROT_NONE):
+            // resident must stay +2 across PROT_NONE (SettingProtNoneDoesntFreeMemory).
+            let space = crate::sched::current_address_space().ok_or("space")?;
+            let rw = Prot::READ | Prot::WRITE;
+            let anon_va = space
+                .map_anon_at(MapPlace::Hint(None), 4 * PAGE_SIZE, rw, Sharing::Private)
+                .map_err(|_| "mmap anon")?;
+            let after_map = parse_statm(&*statm)?;
+            kassert_eq!(after_map[0], base[0] + 4);
+            kassert_eq!(after_map[1], base[1]);
+            kassert_eq!(after_map[5], base[5] + 4);
+
+            copy_to_user(anon_va, &[1u8; 4]).map_err(|_| "touch page 0")?;
+            copy_to_user(anon_va + PAGE_SIZE, &[2u8; 4]).map_err(|_| "touch page 1")?;
+            let after_touch = parse_statm(&*statm)?;
+            kassert_eq!(after_touch[1], base[1] + 2);
+            kassert_eq!(after_touch[2], base[2]);
+
+            space.mprotect(anon_va, 2 * PAGE_SIZE, Prot::NONE).map_err(|_| "mprotect none")?;
+            let after_none = parse_statm(&*statm)?;
+            kassert_eq!(after_none[1], after_touch[1]);
+            kassert_eq!(after_none[5], base[5] + 2);
+
+            // Map 2 shared anonymous pages and touch 1: resident +1, shared +1, data_stack unchanged.
+            let sh_va = space
+                .map_anon_at(MapPlace::Hint(None), 2 * PAGE_SIZE, rw, Sharing::Shared)
+                .map_err(|_| "mmap shared")?;
+            copy_to_user(sh_va, &[3u8; 4]).map_err(|_| "touch shared")?;
+            let after_sh = parse_statm(&*statm)?;
+            kassert_eq!(after_sh[0], after_none[0] + 2);
+            kassert_eq!(after_sh[1], after_none[1] + 1);
+            kassert_eq!(after_sh[2], after_none[2] + 1);
+            kassert_eq!(after_sh[5], after_none[5]);
+
+            // Map 2 shared file pages and touch 1: resident +1, shared +1, data_stack unchanged.
+            let tmp = process::open_kernel_file(
+                b"/tmp/procfs-statm-test",
+                OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC,
+                0o644,
+            )
+            .map_err(|_| "open tmp")?;
+            tmp.inode().write_at(0, &[0x5au8; 8192]).map_err(|_| "write tmp")?;
+            let mapped = crate::mm::user_vm::MappedFile::of(&tmp, true);
+            let f_va = space
+                .mmap_file(MapPlace::Hint(None), 2 * PAGE_SIZE, Prot::READ, mapped, 0, Sharing::Shared)
+                .map_err(|_| "mmap file")?;
+            let mut byte = [0u8; 1];
+            crate::user::copy_from_user(&mut byte, f_va).map_err(|_| "read file page")?;
+            kassert_eq!(byte[0], 0x5a);
+            let after_file = parse_statm(&*statm)?;
+            kassert_eq!(after_file[0], after_sh[0] + 2);
+            kassert_eq!(after_file[1], after_sh[1] + 1);
+            kassert_eq!(after_file[2], after_sh[2] + 1);
+            kassert_eq!(after_file[5], after_sh[5]);
+
+            space.munmap(f_va, 2 * PAGE_SIZE).map_err(|_| "unmap file")?;
+            space.munmap(sh_va, 2 * PAGE_SIZE).map_err(|_| "unmap shared")?;
+            space.munmap(anon_va, 4 * PAGE_SIZE).map_err(|_| "unmap anon")?;
+            drop(tmp);
+            let _ = lumen_vfs::unlink_at(super::tables(), None, b"/tmp/procfs-statm-test", false);
+
+            // Zombie returns "0 0 0 0 0 0 0\n"; reaped returns NoEnt.
+            process::with_test_child_lifecycle(
+                |child_pid| {
+                    super::resolve_path_from_root(&format!("/proc/{child_pid}/statm"))
+                        .map_err(|_| "resolve child statm")
+                },
+                |_child_pid, held| {
+                    kassert_eq!(parse_statm(&**held)?, [0, 0, 0, 0, 0, 0, 0]);
+                    Ok(())
+                },
+                |_child_pid, held| {
+                    let mut buf = [0u8; 32];
+                    kassert_eq!(held.stat().err(), Some(VfsError::NoEnt));
+                    kassert_eq!(held.read_at(0, &mut buf).err(), Some(VfsError::NoEnt));
+                    Ok(())
+                },
+            )
+        })?
     }
 );

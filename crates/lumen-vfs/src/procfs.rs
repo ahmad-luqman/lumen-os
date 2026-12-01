@@ -58,6 +58,8 @@ const TAG_PID_GID_MAP: u64 = 6;
 const TAG_PID_NS_DIR: u64 = 7;
 /// `/proc/<pid>/ns/net`'s tag.
 const TAG_PID_NS_NET: u64 = 8;
+/// `/proc/<pid>/statm`'s tag.
+const TAG_PID_STATM: u64 = 9;
 /// `/proc/<pid>/fd/<fd>`'s tag is this plus the fd.
 const TAG_PID_FD_BASE: u64 = 0x1000;
 
@@ -70,7 +72,7 @@ const fn pid_ino(pid: u32, tag: u64) -> u64 {
 const _: () = {
     // An fd's tag stays below 2^16, and apart from the other tags.
     assert!(MAX_FDS as u64 <= 0x1_0000 - TAG_PID_FD_BASE);
-    assert!(TAG_PID_NS_NET < TAG_PID_FD_BASE);
+    assert!(TAG_PID_STATM < TAG_PID_FD_BASE);
     // The fixed nodes are below every per-process one, and the largest
     // per-process one is below `DETACHED_INO_BIT`.
     assert!(INO_LOCAL_PORT_RANGE < INO_INIT_NET_NS);
@@ -172,6 +174,8 @@ pub enum ProcKind {
     PidNsDir(u32),
     /// `/proc/<pid>/ns/net` (magic symlink to [`Self::InitNetNs`]).
     PidNsNet(u32),
+    /// `/proc/<pid>/statm`.
+    PidStatm(u32),
     /// `/proc/<pid>/fd/<fd>`.
     PidFdLink(u32, ProcFd),
 }
@@ -210,6 +214,7 @@ impl ProcKind {
             Self::PidGidMap(p) => pid_ino(p, TAG_PID_GID_MAP),
             Self::PidNsDir(p) => pid_ino(p, TAG_PID_NS_DIR),
             Self::PidNsNet(p) => pid_ino(p, TAG_PID_NS_NET),
+            Self::PidStatm(p) => pid_ino(p, TAG_PID_STATM),
             Self::PidFdLink(p, fd) => pid_ino(p, TAG_PID_FD_BASE + fd.0 as u64),
         }
     }
@@ -234,7 +239,8 @@ impl ProcKind {
             | Self::PidMaps(_)
             | Self::PidMounts(_)
             | Self::PidUidMap(_)
-            | Self::PidGidMap(_) => InodeType::File,
+            | Self::PidGidMap(_)
+            | Self::PidStatm(_) => InodeType::File,
         }
     }
 
@@ -268,6 +274,7 @@ impl ProcKind {
             | Self::PidGidMap(_)
             | Self::PidNsDir(_)
             | Self::PidNsNet(_)
+            | Self::PidStatm(_)
             | Self::PidFdLink(_, _) => false,
         }
     }
@@ -314,7 +321,8 @@ impl ProcKind {
             | Self::PidUidMap(p)
             | Self::PidGidMap(p)
             | Self::PidNsDir(p)
-            | Self::PidNsNet(p) => has_pid(p),
+            | Self::PidNsNet(p)
+            | Self::PidStatm(p) => has_pid(p),
             Self::PidFdLink(p, fd) => has_fd(p, fd),
             Self::Root
             | Self::Sys
@@ -393,7 +401,7 @@ mod tests {
         ProcFd::try_from(n).unwrap()
     }
 
-    fn all_kinds(p: u32) -> [ProcKind; 17] {
+    fn all_kinds(p: u32) -> [ProcKind; 18] {
         [
             ProcKind::Root,
             ProcKind::Cpuinfo,
@@ -411,6 +419,7 @@ mod tests {
             ProcKind::PidGidMap(p),
             ProcKind::PidNsDir(p),
             ProcKind::PidNsNet(p),
+            ProcKind::PidStatm(p),
             ProcKind::PidFdLink(p, fd(0)),
         ]
     }
@@ -453,6 +462,7 @@ mod tests {
         assert_eq!(ProcKind::PidGidMap(p).ino(), base + 6);
         assert_eq!(ProcKind::PidNsDir(p).ino(), base + 7);
         assert_eq!(ProcKind::PidNsNet(p).ino(), base + 8);
+        assert_eq!(ProcKind::PidStatm(p).ino(), base + 9);
         assert_eq!(ProcKind::PidFdLink(p, fd(0)).ino(), base + 0x1000);
         assert_eq!(ProcKind::PidFdLink(p, fd(3)).ino(), base + 0x1003);
         assert_eq!(ProcKind::PidFdLink(p, fd(1023)).ino(), base + 0x13ff);
@@ -473,6 +483,7 @@ mod tests {
             TAG_PID_GID_MAP,
             TAG_PID_NS_DIR,
             TAG_PID_NS_NET,
+            TAG_PID_STATM,
         ];
         let mut seen = BTreeSet::new();
         for tag in fixed_tags {
@@ -545,6 +556,7 @@ mod tests {
             (ProcKind::PidGidMap(p), InodeType::File, 0o644),
             (ProcKind::PidNsDir(p), InodeType::Dir, 0o555),
             (ProcKind::PidNsNet(p), InodeType::Symlink, 0o777),
+            (ProcKind::PidStatm(p), InodeType::File, 0o444),
             (ProcKind::PidFdLink(p, fd(0)), InodeType::Symlink, 0o777),
         ];
         for (kind, itype, mode) in expect {

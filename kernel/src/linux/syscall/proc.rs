@@ -1,20 +1,35 @@
 //! Process and system calls: `uname`, `arch_prctl`, `clock_gettime`,
-//! `prlimit64`, `getrandom` (M6). M6's `rt_sigaction` and `rt_sigprocmask`
+//! `prlimit64`, `getrandom` (M6); `getrlimit`, `setrlimit`, `getgroups`,
+//! `setgroups` (M10 B3, #598). M6's `rt_sigaction` and `rt_sigprocmask`
 //! are in `signal` since #371.
 
+use alloc::vec::Vec;
+
 use super::at::UserPtr;
-use super::not_implemented;
-use super::{IO_CHUNK, copy_pod_from_user, copy_pod_to_user, neg_errno};
+use super::{IO_CHUNK, copy_pod_from_user, copy_pod_to_user, finish, neg_errno};
 use crate::arch;
-use crate::linux::process::{Rlimit, RlimitKind, current_process};
+use crate::linux::process::{Process, Rlimit, RlimitKind, current_process, lookup_task_process};
 use crate::linux::{ARCH_GET_FS, ARCH_SET_FS, default_utsname, errno, general};
 use crate::sched;
-use crate::user::{USER_MAX, copy_to_user, user_range_valid};
+use crate::user::{CopyError, USER_MAX, copy_from_user, copy_to_user, user_range_valid};
+
+/// Linux x86-64 `NGROUPS_MAX` (`include/uapi/linux/limits.h`).
+const NGROUPS_MAX: usize = 65_536;
+
+/// Linux `INVALID_GID` (`(gid_t)-1`), refused by `groups_from_user` (`-EINVAL`).
+const INVALID_GID: u32 = u32::MAX;
 
 const _: () = {
     assert!(general::RLIMIT_STACK == 3);
     assert!(general::RLIMIT_NPROC == 6);
     assert!(general::RLIMIT_NOFILE == 7);
+    assert!(general::RLIMIT_FSIZE == 1);
+    assert!(general::RLIMIT_DATA == 2);
+    assert!(general::RLIMIT_MEMLOCK == 8);
+    assert!(general::RLIMIT_AS == 9);
+    assert!(general::RLIM_NLIMITS == 16);
+    assert!(core::mem::size_of::<general::rlimit>() == core::mem::size_of::<general::rlimit64>());
+    assert!(core::mem::size_of::<general::rlimit64>() == 16);
 };
 
 /// Cap bytes returned by a single `getrandom(2)` call to avoid issuing
@@ -74,47 +89,44 @@ pub(super) fn sys_clock_gettime(clockid: u64, tp: u64) -> u64 {
     }
 }
 
-pub(super) fn sys_prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64) -> u64 {
-    let current_pid = current_process().pid();
-    if pid != 0 && pid != u64::from(current_pid) {
-        return neg_errno(errno::ESRCH);
-    }
-    if resource >= u64::from(general::RLIM_NLIMITS) {
-        return neg_errno(errno::EINVAL);
-    }
-    let new = if new_limit != 0 {
-        // SAFETY: rlimit64 is two u64s and every bit pattern is valid.
-        match unsafe { copy_pod_from_user::<general::rlimit64>(new_limit) } {
-            Ok(r) => match Rlimit::new(r.rlim_cur, r.rlim_max) {
-                Some(limit) => Some(limit),
-                None => return neg_errno(errno::EINVAL),
-            },
-            Err(e) => return neg_errno(e.to_errno()),
-        }
+fn do_prlimit(
+    target: &Process,
+    resource: u64,
+    new_raw: Option<general::rlimit64>,
+    is_root: bool,
+) -> Result<Rlimit, u32> {
+    let kind = u32::try_from(resource).ok().and_then(RlimitKind::from_raw).ok_or(errno::EINVAL)?;
+    let new = match new_raw {
+        Some(r) => Some(Rlimit::new(r.rlim_cur, r.rlim_max).ok_or(errno::EINVAL)?),
+        None => None,
+    };
+    target.rlimit_checked(kind, new, is_root)
+}
+
+fn prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64, is_root: bool) -> Result<u64, u32> {
+    let new_raw = if new_limit != 0 {
+        // SAFETY: `rlimit64` is two `u64`s with no padding; every bit pattern is valid.
+        Some(unsafe { copy_pod_from_user::<general::rlimit64>(new_limit) }.map_err(CopyError::to_errno)?)
     } else {
         None
     };
-    let kind = match resource as u32 {
-        general::RLIMIT_STACK => Some(RlimitKind::Stack),
-        general::RLIMIT_NPROC => Some(RlimitKind::Nproc),
-        general::RLIMIT_NOFILE => Some(RlimitKind::Nofile),
-        _ => None,
+    let target = if pid == 0 {
+        current_process()
+    } else {
+        let id = u32::try_from(pid).ok().filter(|&p| p <= i32::MAX as u32).ok_or(errno::ESRCH)?;
+        lookup_task_process(id).ok_or(errno::ESRCH)?
     };
-    let old = match kind {
-        Some(kind) => match current_process().rlimit(kind, new) {
-            Ok(old) => old,
-            Err(e) => return neg_errno(e),
-        },
-        None => Rlimit::INFINITY,
-    };
+    let old = do_prlimit(&target, resource, new_raw, is_root)?;
     if old_limit != 0 {
         let rlim = general::rlimit64 { rlim_cur: old.soft(), rlim_max: old.hard() };
-        // SAFETY: rlimit64 is two u64s without padding.
-        if let Err(e) = unsafe { copy_pod_to_user(old_limit, &rlim) } {
-            return neg_errno(e.to_errno());
-        }
+        // SAFETY: `rlimit64` is two `u64`s without padding.
+        unsafe { copy_pod_to_user(old_limit, &rlim) }.map_err(CopyError::to_errno)?;
     }
-    0
+    Ok(0)
+}
+
+pub(super) fn sys_prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64) -> u64 {
+    finish(prlimit64(pid, resource, new_limit, old_limit, true))
 }
 
 fn fill_insecure_fallback(state: &mut u64, dst: &mut [u8]) {
@@ -172,22 +184,527 @@ pub(super) fn sys_getrandom(buf: u64, buflen: u64, flags: u64) -> u64 {
     res
 }
 
-/// `getrlimit(resource, rlim)` (97): M10 stub, replaced by B3 (#598).
-pub(super) fn sys_getrlimit(_resource: u32, _rlim: UserPtr) -> u64 {
-    not_implemented(general::__NR_getrlimit)
+/// `getrlimit(resource, rlim)` (97): `prlimit64` read on the caller (`rlimit64`
+/// layout on x86-64; validates `resource` before copying to `rlim`, and
+/// refuses a NULL `rlim` with `-EFAULT`).
+pub(super) fn sys_getrlimit(resource: u32, rlim: UserPtr) -> u64 {
+    finish(getrlimit(resource, rlim))
 }
 
-/// `setrlimit(resource, rlim)` (160): M10 stub, replaced by B3 (#598).
-pub(super) fn sys_setrlimit(_resource: u32, _rlim: UserPtr) -> u64 {
-    not_implemented(general::__NR_setrlimit)
+fn getrlimit(resource: u32, rlim: UserPtr) -> Result<u64, u32> {
+    let old = do_prlimit(&current_process(), u64::from(resource), None, true)?;
+    let out = general::rlimit64 { rlim_cur: old.soft(), rlim_max: old.hard() };
+    // SAFETY: `rlimit64` is two `u64`s with no padding.
+    unsafe { copy_pod_to_user(rlim.addr(), &out) }.map_err(CopyError::to_errno)?;
+    Ok(0)
 }
 
-/// `getgroups(size, list)` (115): M10 stub, replaced by B3 (#598).
-pub(super) fn sys_getgroups(_size: i32, _list: UserPtr) -> u64 {
-    not_implemented(general::__NR_getgroups)
+/// `setrlimit(resource, rlim)` (160): `prlimit64` write on the caller (`rlimit64`
+/// layout on x86-64; copies `rlim` first, refusing NULL with `-EFAULT`).
+pub(super) fn sys_setrlimit(resource: u32, rlim: UserPtr) -> u64 {
+    finish(setrlimit(resource, rlim, true))
 }
 
-/// `setgroups(size, list)` (116): M10 stub, replaced by B3 (#598).
-pub(super) fn sys_setgroups(_size: i32, _list: UserPtr) -> u64 {
-    not_implemented(general::__NR_setgroups)
+fn setrlimit(resource: u32, rlim: UserPtr, is_root: bool) -> Result<u64, u32> {
+    // SAFETY: `rlimit64` is two `u64`s with no padding; every bit pattern is valid.
+    let raw = unsafe { copy_pod_from_user::<general::rlimit64>(rlim.addr()) }.map_err(CopyError::to_errno)?;
+    let _ = do_prlimit(&current_process(), u64::from(resource), Some(raw), is_root)?;
+    Ok(0)
+}
+
+/// `getgroups(size, list)` (115): return the caller's supplementary group IDs
+/// (`size == 0` queries the count without touching `list`; `size < 0` or
+/// `0 < size < count` returns `-EINVAL`).
+pub(super) fn sys_getgroups(size: i32, list: UserPtr) -> u64 {
+    finish(getgroups(size, list))
+}
+
+fn getgroups(size: i32, list: UserPtr) -> Result<u64, u32> {
+    if size < 0 {
+        return Err(errno::EINVAL);
+    }
+    let groups = current_process().groups();
+    let count = groups.len();
+    if size == 0 {
+        return Ok(count as u64);
+    }
+    if (size as usize) < count {
+        return Err(errno::EINVAL);
+    }
+    let mut kbuf = [0u8; IO_CHUNK];
+    let per_chunk = IO_CHUNK / 4;
+    let mut copied = 0usize;
+    while copied < count {
+        let n = (count - copied).min(per_chunk);
+        for (i, &gid) in groups[copied..copied + n].iter().enumerate() {
+            kbuf[i * 4..i * 4 + 4].copy_from_slice(&gid.to_le_bytes());
+        }
+        let addr = list.addr().checked_add((copied * 4) as u64).ok_or(errno::EFAULT)?;
+        copy_to_user(addr, &kbuf[..n * 4]).map_err(CopyError::to_errno)?;
+        copied += n;
+    }
+    Ok(count as u64)
+}
+
+/// `setgroups(size, list)` (116): replace the caller's supplementary group IDs
+/// (`-EPERM` unless root; `-EINVAL` if `size < 0`, `size > NGROUPS_MAX`, or
+/// any gid is `(gid_t)-1`). Stored sorted ascending, no permission effect in M10.
+pub(super) fn sys_setgroups(size: i32, list: UserPtr) -> u64 {
+    finish(setgroups(size, list, true))
+}
+
+fn setgroups(size: i32, list: UserPtr, is_root: bool) -> Result<u64, u32> {
+    if !is_root {
+        return Err(errno::EPERM);
+    }
+    if size < 0 || (size as usize) > NGROUPS_MAX {
+        return Err(errno::EINVAL);
+    }
+    let count = size as usize;
+    if count == 0 {
+        current_process().set_groups(Vec::new());
+        return Ok(0);
+    }
+    let mut groups = Vec::new();
+    groups.try_reserve_exact(count).map_err(|_| errno::ENOMEM)?;
+    let mut kbuf = [0u8; IO_CHUNK];
+    let per_chunk = IO_CHUNK / 4;
+    let mut done = 0usize;
+    while done < count {
+        let n = (count - done).min(per_chunk);
+        let addr = list.addr().checked_add((done * 4) as u64).ok_or(errno::EFAULT)?;
+        copy_from_user(&mut kbuf[..n * 4], addr).map_err(CopyError::to_errno)?;
+        for chunk in kbuf[..n * 4].as_chunks::<4>().0 {
+            let gid = u32::from_le_bytes(*chunk);
+            if gid == INVALID_GID {
+                return Err(errno::EINVAL);
+            }
+            groups.push(gid);
+        }
+        done += n;
+    }
+    current_process().set_groups(groups);
+    Ok(0)
+}
+
+#[cfg(feature = "ktest")]
+mod tests {
+    use super::super::at;
+    use super::super::fd::{ktest_open, ktest_unlink, ktest_user_path, sys_close, sys_lseek, sys_write, sys_writev};
+    use super::super::io::{sys_copy_file_range, sys_pwrite64, sys_sendfile};
+    use super::super::mem::{sys_brk, sys_mmap, sys_munmap};
+    use super::super::meta::{sys_ftruncate, sys_truncate};
+    use super::super::{check_fsize_fallocate, dispatch, neg_errno};
+    use super::*;
+    use crate::arch::syscall::SyscallFrame;
+    use crate::linux::process::{
+        self, KTEST_USER_VA, KernelSigaction, Rlimit, RlimitKind, current_pending, current_process, set_current_action,
+        set_current_blocked,
+    };
+    use crate::user::{copy_from_user, copy_to_user};
+    use crate::{kassert, kassert_eq};
+    use lumen_signal::{Blocked, SigSet, Signal};
+    use lumen_vfs::OpenFlags;
+
+    fn call(nr: u32, a: [u64; 6]) -> u64 {
+        let mut frame = SyscallFrame {
+            rax: u64::from(nr),
+            rdi: a[0],
+            rsi: a[1],
+            rdx: a[2],
+            r10: a[3],
+            r8: a[4],
+            r9: a[5],
+            ..SyscallFrame::default()
+        };
+        let _ = dispatch(&mut frame);
+        frame.rax
+    }
+
+    fn write_rlim(va: u64, soft: u64, hard: u64) -> Result<(), &'static str> {
+        let mut raw = [0u8; 16];
+        raw[0..8].copy_from_slice(&soft.to_le_bytes());
+        raw[8..16].copy_from_slice(&hard.to_le_bytes());
+        copy_to_user(va, &raw).map_err(|_| "write rlimit64")
+    }
+
+    fn read_rlim(va: u64) -> Result<(u64, u64), &'static str> {
+        let mut raw = [0u8; 16];
+        copy_from_user(&mut raw, va).map_err(|_| "read rlimit64")?;
+        Ok((u64::from_le_bytes(raw[0..8].try_into().unwrap()), u64::from_le_bytes(raw[8..16].try_into().unwrap())))
+    }
+
+    fn set_rlim_sys(res: u32, soft: u64, hard: u64) -> Result<u64, &'static str> {
+        let va = KTEST_USER_VA + 3072;
+        write_rlim(va, soft, hard)?;
+        Ok(call(general::__NR_setrlimit, [u64::from(res), va, 0, 0, 0, 0]))
+    }
+
+    fn drain_xfsz() {
+        // Re-assert SIG_IGN briefly to drop any queued SIGXFSZ, then restore default.
+        set_current_action(Signal::XFSZ, KernelSigaction { handler: 1, ..KernelSigaction::default() });
+        set_current_action(Signal::XFSZ, KernelSigaction::default());
+    }
+
+    crate::ktest!(
+        fn rlimit_all_resources_get_set_prlimit_and_privilege() {
+            process::in_test_process(|pid| {
+                let in_va = KTEST_USER_VA;
+                let out_va = KTEST_USER_VA + 16;
+
+                // 1. Defaults for all 16 resources via getrlimit.
+                for res in 0..general::RLIM_NLIMITS {
+                    kassert_eq!(call(general::__NR_getrlimit, [u64::from(res), out_va, 0, 0, 0, 0]), 0);
+                    let expected = match res {
+                        general::RLIMIT_STACK => (Rlimit::DEFAULT_STACK.soft(), Rlimit::DEFAULT_STACK.hard()),
+                        general::RLIMIT_NOFILE => (Rlimit::DEFAULT_NOFILE.soft(), Rlimit::DEFAULT_NOFILE.hard()),
+                        _ => (u64::MAX, u64::MAX),
+                    };
+                    kassert_eq!(read_rlim(out_va)?, expected);
+                }
+
+                // 2. Write distinct values to every resource (keep NOFILE <= MAX_FDS) and read back.
+                for res in 0..general::RLIM_NLIMITS {
+                    let (soft, hard) = if res == general::RLIMIT_NOFILE {
+                        (64, 128)
+                    } else {
+                        (1000 + u64::from(res) * 10, 2000 + u64::from(res) * 10)
+                    };
+                    write_rlim(in_va, soft, hard)?;
+                    kassert_eq!(call(general::__NR_setrlimit, [u64::from(res), in_va, 0, 0, 0, 0]), 0);
+                    kassert_eq!(call(general::__NR_getrlimit, [u64::from(res), out_va, 0, 0, 0, 0]), 0);
+                    kassert_eq!(read_rlim(out_va)?, (soft, hard));
+                    // prlimit64 atomic swap returns old value.
+                    let (soft2, hard2) = (soft + 1, hard + 1);
+                    write_rlim(in_va, soft2, hard2)?;
+                    kassert_eq!(
+                        call(general::__NR_prlimit64, [u64::from(pid), u64::from(res), in_va, out_va, 0, 0]),
+                        0
+                    );
+                    kassert_eq!(read_rlim(out_va)?, (soft, hard));
+                    kassert_eq!(call(general::__NR_prlimit64, [0, u64::from(res), 0, out_va, 0, 0]), 0);
+                    kassert_eq!(read_rlim(out_va)?, (soft2, hard2));
+                }
+
+                // 3. Error cases and precedence for getrlimit, setrlimit, prlimit64.
+                kassert_eq!(
+                    call(general::__NR_getrlimit, [u64::from(general::RLIM_NLIMITS), 0, 0, 0, 0, 0]),
+                    neg_errno(errno::EINVAL)
+                );
+                kassert_eq!(
+                    call(general::__NR_getrlimit, [u64::from(general::RLIMIT_AS), 0, 0, 0, 0, 0]),
+                    neg_errno(errno::EFAULT)
+                );
+                kassert_eq!(
+                    call(general::__NR_setrlimit, [u64::from(general::RLIM_NLIMITS), 0, 0, 0, 0, 0]),
+                    neg_errno(errno::EFAULT)
+                );
+                kassert_eq!(
+                    call(general::__NR_setrlimit, [u64::from(general::RLIMIT_AS), 0, 0, 0, 0, 0]),
+                    neg_errno(errno::EFAULT)
+                );
+                write_rlim(in_va, 500, 400)?;
+                kassert_eq!(
+                    call(general::__NR_setrlimit, [u64::from(general::RLIMIT_AS), in_va, 0, 0, 0, 0]),
+                    neg_errno(errno::EINVAL)
+                );
+                kassert_eq!(
+                    call(
+                        general::__NR_prlimit64,
+                        [(-1i32) as u32 as u64, u64::from(general::RLIMIT_AS), 0, out_va, 0, 0]
+                    ),
+                    neg_errno(errno::ESRCH)
+                );
+
+                // 4. Unprivileged hard-limit raise returns -EPERM; lowering or raising soft <= hard succeeds.
+                write_rlim(in_va, 100, 200)?;
+                kassert_eq!(setrlimit(general::RLIMIT_CORE, at::reg(in_va), true), Ok(0));
+                write_rlim(in_va, 100, 201)?;
+                kassert_eq!(setrlimit(general::RLIMIT_CORE, at::reg(in_va), false), Err(errno::EPERM));
+                kassert_eq!(prlimit64(0, u64::from(general::RLIMIT_CORE), in_va, 0, false), Err(errno::EPERM));
+                write_rlim(in_va, 200, 200)?;
+                kassert_eq!(setrlimit(general::RLIMIT_CORE, at::reg(in_va), false), Ok(0));
+                write_rlim(in_va, 50, 100)?;
+                kassert_eq!(setrlimit(general::RLIMIT_CORE, at::reg(in_va), false), Ok(0));
+
+                // 5. Cross-process prlimit64(child_pid) updates child without changing parent;
+                //    after reap, prlimit64(child_pid) returns -ESRCH.
+                let parent_core = current_process().rlimit(RlimitKind::Core, None).unwrap();
+                process::with_test_child_lifecycle(
+                    |child_pid| {
+                        write_rlim(in_va, 11, 22)?;
+                        kassert_eq!(
+                            call(
+                                general::__NR_prlimit64,
+                                [u64::from(child_pid), u64::from(general::RLIMIT_CORE), in_va, out_va, 0, 0]
+                            ),
+                            0
+                        );
+                        kassert_eq!(read_rlim(out_va)?, (parent_core.soft(), parent_core.hard()));
+                        kassert_eq!(
+                            call(
+                                general::__NR_prlimit64,
+                                [u64::from(child_pid), u64::from(general::RLIMIT_CORE), 0, out_va, 0, 0]
+                            ),
+                            0
+                        );
+                        kassert_eq!(read_rlim(out_va)?, (11, 22));
+                        kassert_eq!(current_process().rlimit(RlimitKind::Core, None), Ok(parent_core));
+                        Ok(())
+                    },
+                    |_child_pid, ()| Ok(()),
+                    |child_pid, ()| {
+                        kassert_eq!(
+                            call(
+                                general::__NR_prlimit64,
+                                [u64::from(child_pid), u64::from(general::RLIMIT_CORE), 0, out_va, 0, 0]
+                            ),
+                            neg_errno(errno::ESRCH)
+                        );
+                        Ok(())
+                    },
+                )?;
+                Ok(())
+            })?
+        }
+    );
+
+    crate::ktest!(
+        fn groups_get_set_sort_validation_and_inheritance() {
+            process::in_test_process(|_| {
+                let va = KTEST_USER_VA;
+                let out_va = KTEST_USER_VA + 256;
+
+                // 1. Default empty list; size=0 and size>0 don't fault on NULL when empty.
+                kassert_eq!(call(general::__NR_getgroups, [0, 0, 0, 0, 0, 0]), 0);
+                kassert_eq!(call(general::__NR_getgroups, [4, 0, 0, 0, 0, 0]), 0);
+
+                // 2. setgroups stores sorted ascending; getgroups queries and copies out.
+                let input: [u32; 4] = [42, 7, 100, 7];
+                let mut raw = [0u8; 16];
+                for (i, g) in input.iter().enumerate() {
+                    raw[i * 4..i * 4 + 4].copy_from_slice(&g.to_le_bytes());
+                }
+                copy_to_user(va, &raw).map_err(|_| "copy groups")?;
+                kassert_eq!(call(general::__NR_setgroups, [4, va, 0, 0, 0, 0]), 0);
+                kassert_eq!(call(general::__NR_getgroups, [0, 0, 0, 0, 0, 0]), 4);
+                kassert_eq!(call(general::__NR_getgroups, [3, out_va, 0, 0, 0, 0]), neg_errno(errno::EINVAL));
+                kassert_eq!(call(general::__NR_getgroups, [4, 0, 0, 0, 0, 0]), neg_errno(errno::EFAULT));
+                kassert_eq!(call(general::__NR_getgroups, [6, out_va, 0, 0, 0, 0]), 4);
+                let mut got = [0u8; 16];
+                copy_from_user(&mut got, out_va).map_err(|_| "read groups")?;
+                let decoded: [u32; 4] =
+                    core::array::from_fn(|i| u32::from_le_bytes(got[i * 4..i * 4 + 4].try_into().unwrap()));
+                kassert_eq!(decoded, [7, 7, 42, 100]);
+
+                // 3. Validation errors and non-root EPERM.
+                kassert_eq!(
+                    call(general::__NR_getgroups, [(-1i32) as u32 as u64, out_va, 0, 0, 0, 0]),
+                    neg_errno(errno::EINVAL)
+                );
+                kassert_eq!(
+                    call(general::__NR_setgroups, [(-1i32) as u32 as u64, va, 0, 0, 0, 0]),
+                    neg_errno(errno::EINVAL)
+                );
+                kassert_eq!(
+                    call(general::__NR_setgroups, [(NGROUPS_MAX + 1) as u64, va, 0, 0, 0, 0]),
+                    neg_errno(errno::EINVAL)
+                );
+                kassert_eq!(call(general::__NR_setgroups, [1, 0, 0, 0, 0, 0]), neg_errno(errno::EFAULT));
+                copy_to_user(va, &u32::MAX.to_le_bytes()).map_err(|_| "copy invalid gid")?;
+                kassert_eq!(call(general::__NR_setgroups, [1, va, 0, 0, 0, 0]), neg_errno(errno::EINVAL));
+                kassert_eq!(setgroups(0, at::reg(0), false), Err(errno::EPERM));
+                // Previous valid list stays intact after all failures.
+                kassert_eq!(current_process().groups(), alloc::vec![7, 7, 42, 100]);
+
+                // 4. Fork inherits groups; mutating child leaves parent untouched.
+                process::in_test_child(|_| {
+                    let me = current_process();
+                    kassert_eq!(me.groups(), alloc::vec![7, 7, 42, 100]);
+                    me.set_groups(alloc::vec![999]);
+                    kassert_eq!(me.groups(), alloc::vec![999]);
+                    Ok(())
+                })?;
+                kassert_eq!(current_process().groups(), alloc::vec![7, 7, 42, 100]);
+
+                // 5. setgroups(0, NULL) clears list.
+                kassert_eq!(call(general::__NR_setgroups, [0, 0, 0, 0, 0, 0]), 0);
+                kassert_eq!(call(general::__NR_getgroups, [0, 0, 0, 0, 0, 0]), 0);
+                Ok(())
+            })?
+        }
+    );
+
+    crate::ktest!(
+        fn rlimit_as_data_and_fsize_enforced_in_kernel() {
+            const P: u64 = 4096;
+            process::in_test_process(|_| {
+                let space = sched::current_address_space().ok_or("space")?;
+                let base_statm = space.statm();
+                let base_as = base_statm.size * P;
+                let base_data = base_statm.data_stack * P;
+
+                // 1. RLIMIT_AS enforced on mmap (anon + MAP_FIXED) and brk.
+                kassert_eq!(set_rlim_sys(general::RLIMIT_AS, base_as + 2 * P, u64::MAX)?, 0);
+                let flags_priv = u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS);
+                let prot_rw = u64::from(general::PROT_READ | general::PROT_WRITE);
+                let prot_r = u64::from(general::PROT_READ);
+                let m1 = sys_mmap(0, 2 * P, prot_rw, flags_priv, u64::MAX, 0);
+                kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&m1));
+                kassert_eq!(sys_mmap(0, P, prot_r, flags_priv, u64::MAX, 0), neg_errno(errno::ENOMEM));
+                // brk fails to grow past RLIMIT_AS (returns unchanged break).
+                let brk0 = sys_brk(0);
+                kassert_eq!(sys_brk(brk0 + P), brk0);
+                // MAP_FIXED replacing m1 stays within RLIMIT_AS.
+                let m1_fixed = sys_mmap(m1, 2 * P, prot_r, flags_priv | u64::from(general::MAP_FIXED), u64::MAX, 0);
+                kassert_eq!(m1_fixed, m1);
+                kassert_eq!(sys_munmap(m1, 2 * P), 0);
+                kassert_eq!(set_rlim_sys(general::RLIMIT_AS, u64::MAX, u64::MAX)?, 0);
+                // Control: brk succeeds once RLIMIT_AS is restored.
+                kassert_eq!(sys_brk(brk0 + P), brk0 + P);
+                kassert_eq!(sys_brk(brk0), brk0);
+
+                // 2. RLIMIT_DATA enforced on private writable anon & file-backed mmap, brk, and mremap helper;
+                //    shared writable and private read-only are exempt.
+                let fpath = b"/tmp/b3-ktest-data";
+                let data_fd = ktest_open(0, fpath, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+                copy_to_user(KTEST_USER_VA + 2048, b"abcd").map_err(|_| "copy")?;
+                kassert_eq!(sys_write(data_fd, at::reg(KTEST_USER_VA + 2048), 4), 4);
+                kassert_eq!(set_rlim_sys(general::RLIMIT_DATA, base_data + 2 * P, u64::MAX)?, 0);
+                let mf = sys_mmap(0, 2 * P, prot_rw, u64::from(general::MAP_PRIVATE), data_fd.raw() as u64, 0);
+                kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&mf));
+                // Private writable anon past limit -> ENOMEM.
+                kassert_eq!(sys_mmap(0, P, prot_rw, flags_priv, u64::MAX, 0), neg_errno(errno::ENOMEM));
+                // Shared writable and private read-only still succeed.
+                let msh =
+                    sys_mmap(0, 2 * P, prot_rw, u64::from(general::MAP_SHARED | general::MAP_ANONYMOUS), u64::MAX, 0);
+                kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&msh));
+                let mro = sys_mmap(0, 2 * P, prot_r, u64::from(general::MAP_PRIVATE), data_fd.raw() as u64, 0);
+                kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&mro));
+                // mremap growth helper refuses growing private writable mapping past RLIMIT_DATA.
+                let lim = current_process().vm_limits();
+                kassert!(space.check_mremap_limits(mf, P, None, lim).is_err());
+                kassert!(space.check_mremap_limits(msh, P, None, lim).is_ok());
+                // brk fails to grow past RLIMIT_DATA.
+                kassert_eq!(sys_brk(brk0 + P), brk0);
+                kassert_eq!(sys_munmap(mf, 2 * P), 0);
+                kassert_eq!(sys_munmap(msh, 2 * P), 0);
+                kassert_eq!(sys_munmap(mro, 2 * P), 0);
+                kassert_eq!(sys_close(data_fd), 0);
+                let _ = ktest_unlink(fpath);
+                kassert_eq!(set_rlim_sys(general::RLIMIT_DATA, u64::MAX, u64::MAX)?, 0);
+
+                // 3. RLIMIT_FSIZE enforced on write, writev, pwrite64, O_APPEND, sendfile,
+                //    copy_file_range, truncate, ftruncate, and fallocate helper.
+                set_current_blocked(Blocked::new(SigSet::of(&[Signal::XFSZ])));
+                drain_xfsz();
+                let xfsz_bit = Signal::XFSZ.bit();
+                let fsize_path = b"/tmp/b3-ktest-fsize";
+                let src_path = b"/tmp/b3-ktest-fsize-src";
+                let fd = ktest_open(1, fsize_path, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+                let buf_va = KTEST_USER_VA + 2048;
+                copy_to_user(buf_va, &[b'A'; 64]).map_err(|_| "copy pattern")?;
+                kassert_eq!(set_rlim_sys(general::RLIMIT_FSIZE, 20, u64::MAX)?, 0);
+
+                // write crossing limit -> short write at 20, no SIGXFSZ.
+                kassert_eq!(sys_write(fd, at::reg(buf_va), 12), 12);
+                kassert_eq!(sys_write(fd, at::reg(buf_va), 20), 8);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                // 0-byte write at limit -> 0, no SIGXFSZ.
+                kassert_eq!(sys_write(fd, at::reg(buf_va), 0), 0);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                // write at limit -> -EFBIG + SIGXFSZ.
+                kassert_eq!(sys_write(fd, at::reg(buf_va), 1), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
+
+                // writev across two iovecs hitting exact boundary: [10, 8] from pos 10 with limit 20 -> 10, NO SIGXFSZ!
+                kassert_eq!(sys_lseek(fd, 10, general::SEEK_SET), 10);
+                let iov_va = KTEST_USER_VA + 2560;
+                let mut iov_raw = [0u8; 32];
+                iov_raw[0..8].copy_from_slice(&buf_va.to_le_bytes());
+                iov_raw[8..16].copy_from_slice(&10u64.to_le_bytes());
+                iov_raw[16..24].copy_from_slice(&buf_va.to_le_bytes());
+                iov_raw[24..32].copy_from_slice(&8u64.to_le_bytes());
+                copy_to_user(iov_va, &iov_raw).map_err(|_| "copy iov")?;
+                kassert_eq!(sys_writev(fd, at::reg(iov_va), 2), 10);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                // Next writev starts at 20 -> -EFBIG + SIGXFSZ.
+                kassert_eq!(sys_writev(fd, at::reg(iov_va), 2), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
+
+                // pwrite64 crossing and at limit.
+                kassert_eq!(sys_pwrite64(fd, at::reg(buf_va), 10, 15), 5);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                kassert_eq!(sys_pwrite64(fd, at::reg(buf_va), 10, 20), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
+
+                // O_APPEND at limit -> -EFBIG + SIGXFSZ.
+                let app_fd = ktest_open(1, fsize_path, OpenFlags::O_WRONLY | OpenFlags::O_APPEND)?;
+                kassert_eq!(sys_write(app_fd, at::reg(buf_va), 4), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
+                kassert_eq!(sys_close(app_fd), 0);
+
+                // truncate / ftruncate: exact limit OK, past limit -EFBIG + SIGXFSZ, shrink from above limit OK.
+                kassert_eq!(sys_ftruncate(fd, 20), 0);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                kassert_eq!(sys_ftruncate(fd, 21), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
+                let fsize_uptr = ktest_user_path(1, fsize_path)?;
+                kassert_eq!(sys_truncate(fsize_uptr, 25), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
+                // Lower limit below current file size (20) -> shrinking to 15 still succeeds!
+                kassert_eq!(set_rlim_sys(general::RLIMIT_FSIZE, 10, u64::MAX)?, 0);
+                kassert_eq!(sys_ftruncate(fd, 15), 0);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+
+                // fallocate helper: mode 0 past limit fails + SIGXFSZ; FALLOC_FL_KEEP_SIZE exempt.
+                let inode = crate::vfs::resolve_path_from_root("/tmp/b3-ktest-fsize").map_err(|_| "inode")?;
+                kassert_eq!(check_fsize_fallocate(&*inode, 0, 0, 30), Err(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
+                kassert_eq!(check_fsize_fallocate(&*inode, 0x01, 0, 30), Ok(()));
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+
+                // sendfile and copy_file_range enforce RLIMIT_FSIZE too.
+                kassert_eq!(set_rlim_sys(general::RLIMIT_FSIZE, u64::MAX, u64::MAX)?, 0);
+                let sfd = ktest_open(2, src_path, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+                kassert_eq!(sys_write(sfd, at::reg(buf_va), 32), 32);
+                kassert_eq!(sys_lseek(sfd, 0, general::SEEK_SET), 0);
+                kassert_eq!(sys_lseek(fd, 6, general::SEEK_SET), 6);
+                kassert_eq!(set_rlim_sys(general::RLIMIT_FSIZE, 10, u64::MAX)?, 0);
+                kassert_eq!(sys_sendfile(fd, sfd, at::reg(0), 20), 4);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                kassert_eq!(sys_sendfile(fd, sfd, at::reg(0), 20), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
+
+                kassert_eq!(sys_lseek(sfd, 0, general::SEEK_SET), 0);
+                kassert_eq!(sys_lseek(fd, 7, general::SEEK_SET), 7);
+                kassert_eq!(sys_copy_file_range(sfd, at::reg(0), fd, at::reg(0), 20, 0), 3);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                kassert_eq!(sys_copy_file_range(sfd, at::reg(0), fd, at::reg(0), 20, 0), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
+
+                // /dev/null is exempt from RLIMIT_FSIZE.
+                let null_fd = ktest_open(3, b"/dev/null", OpenFlags::O_WRONLY)?;
+                kassert_eq!(sys_write(null_fd, at::reg(buf_va), 32), 32);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                kassert_eq!(sys_close(null_fd), 0);
+
+                kassert_eq!(sys_close(sfd), 0);
+                kassert_eq!(sys_close(fd), 0);
+                let _ = ktest_unlink(src_path);
+                let _ = ktest_unlink(fsize_path);
+                kassert_eq!(set_rlim_sys(general::RLIMIT_FSIZE, u64::MAX, u64::MAX)?, 0);
+                Ok(())
+            })?
+        }
+    );
 }

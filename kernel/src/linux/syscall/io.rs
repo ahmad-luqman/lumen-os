@@ -143,6 +143,12 @@ fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
         let res = if append { file.inode().append(&[]).map(|(_, n)| n) } else { file.inode().write_at(pos, &[]) };
         return res.map(|n| n as u64).map_err(vfs);
     }
+    let limit = if limit > 0 && super::is_fsize_limited(&**file.inode()) {
+        let eff_pos = if append { file.inode().stat().map_err(vfs)?.size } else { pos };
+        super::fsize_write_budget(&**file.inode(), eff_pos, limit as u64)? as usize
+    } else {
+        limit
+    };
     write_chunks_from_user(buf.addr(), limit, |done, chunk| {
         if append {
             file.inode().append(chunk).map(|(_, n)| n)
@@ -339,6 +345,20 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
     if limit == 0 {
         return Ok(0);
     }
+    let limit = if out_file.pipe().is_none()
+        && out_file.sock().is_none()
+        && out_file.tty().is_none()
+        && !out_file.inode().is_tty()
+        && super::is_fsize_limited(&**out_file.inode())
+    {
+        let out_pos = {
+            let _out_pos = out_file.lock_pos();
+            *out_file.offset.lock()
+        };
+        super::fsize_write_budget(&**out_file.inode(), out_pos, limit as u64)? as usize
+    } else {
+        limit
+    };
 
     let same_desc = in_file.id() == out_file.id();
     let mut kbuf = [0u8; FILE_CHUNK];
@@ -475,6 +495,7 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
     let size_in = in_file.inode().stat().map_err(vfs)?.size;
     let mut count = if pos_in >= size_in { 0 } else { len.min(size_in - pos_in) };
     count = count.min(i64::MAX as u64 - pos_out).min(MAX_RW_COUNT as u64);
+    count = super::fsize_write_budget(&**out_file.inode(), pos_out, count)?;
 
     // Linux v6.12 `fs/read_write.c:1561-1565`: reject overlapping ranges on the
     // same inode (checked after shortening `count` to EOF).

@@ -15,7 +15,7 @@ use core::hint::black_box;
 
 use common::*;
 
-const USAGE: &str = "usage: m9_proc <small-syscalls>";
+const USAGE: &str = "usage: m9_proc <small-syscalls|b3-rlimit>";
 
 const SYS_LSEEK: u64 = 8;
 const SYS_PREAD64: u64 = 17;
@@ -914,6 +914,462 @@ fn check_proc_id_map_and_ns() -> R {
     eq("zombie ns/net open ENOENT", r_open, ENOENT)
 }
 
+const SYS_MPROTECT: u64 = 10;
+const SYS_BRK: u64 = 12;
+const SYS_GETRLIMIT: u64 = 97;
+const SYS_GETGROUPS: u64 = 115;
+const SYS_SETGROUPS: u64 = 116;
+const SYS_SETRLIMIT: u64 = 160;
+const SYS_PRLIMIT64: u64 = 302;
+
+const RLIMIT_FSIZE: u64 = 1;
+const RLIMIT_DATA: u64 = 2;
+const RLIMIT_STACK: u64 = 3;
+const RLIMIT_CORE: u64 = 4;
+const RLIMIT_NOFILE: u64 = 7;
+const RLIMIT_AS: u64 = 9;
+const RLIM_NLIMITS: u64 = 16;
+
+const PROT_NONE: u64 = 0;
+const MAP_FIXED: u64 = 0x10;
+const EFBIG: i64 = -27;
+const SIGXFSZ: u64 = 25;
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Rlimit64 {
+    rlim_cur: u64,
+    rlim_max: u64,
+}
+
+static XFSZ_COUNT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn on_sigxfsz(sig: c_int) {
+    if sig == SIGXFSZ as c_int {
+        XFSZ_COUNT.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+fn read_statm(path: &[u8]) -> Result<[u64; 7], Fail> {
+    let fd = open_path(path, O_RDONLY, 0)?;
+    let mut buf = [0u8; 128];
+    let n = ok("read statm", sys(SYS_READ, [fd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]))? as usize;
+    close(fd)?;
+    ensure("statm ends with newline", n > 0 && buf[n - 1] == b'\n', n as i64)?;
+    let mut out = [0u64; 7];
+    let mut idx = 0usize;
+    for tok in buf[..n - 1].split(|&b| b == b' ') {
+        ensure("statm <= 7 fields", idx < 7, idx as i64)?;
+        let Some(v) = parse_u64(tok) else {
+            return Err(Fail { what: "parse statm field", got: idx as i64 });
+        };
+        out[idx] = v;
+        idx += 1;
+    }
+    eq("statm field count", idx as i64, 7)?;
+    Ok(out)
+}
+
+fn parse_hex(bytes: &[u8]) -> Option<u64> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val = 0u64;
+    for &b in bytes {
+        let d = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        val = val.checked_mul(16)?.checked_add(u64::from(d))?;
+    }
+    Some(val)
+}
+
+fn read_stack_pages() -> Result<u64, Fail> {
+    let fd = open_path(b"/proc/self/maps\0", O_RDONLY, 0)?;
+    let mut buf = [0u8; 16384];
+    let mut len = 0usize;
+    loop {
+        let n = ok(
+            "read maps",
+            sys(SYS_READ, [fd as u64, buf[len..].as_mut_ptr() as u64, (buf.len() - len) as u64, 0, 0, 0]),
+        )? as usize;
+        if n == 0 {
+            break;
+        }
+        len += n;
+        if len == buf.len() {
+            break;
+        }
+    }
+    close(fd)?;
+    for line in buf[..len].split(|&b| b == b'\n') {
+        if line.ends_with(b"[stack]") {
+            let range = line.split(|&b| b == b' ').next().unwrap_or(b"");
+            let mut parts = range.split(|&b| b == b'-');
+            let Some(start) = parts.next().and_then(parse_hex) else {
+                return Err(Fail { what: "stack start hex", got: 0 });
+            };
+            let Some(end) = parts.next().and_then(parse_hex) else {
+                return Err(Fail { what: "stack end hex", got: 0 });
+            };
+            ensure("stack end > start", end > start, 0)?;
+            return Ok((end - start) / PAGE_SIZE as u64);
+        }
+    }
+    Err(Fail { what: "[stack] line in /proc/self/maps", got: 0 })
+}
+
+fn check_rlimit_get_set_prlimit() -> R {
+    // 1. getrlimit/setrlimit/prlimit64 round-trip across all 16 resources.
+    for res in 0..RLIM_NLIMITS {
+        let mut orig = Rlimit64::default();
+        eq("getrlimit orig", sys(SYS_GETRLIMIT, [res, &mut orig as *mut Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+        if res == RLIMIT_STACK {
+            eq("default stack soft", orig.rlim_cur as i64, (8 * 1024 * 1024) as i64)?;
+        } else if res == RLIMIT_NOFILE {
+            eq("default nofile soft", orig.rlim_cur as i64, 1024)?;
+        }
+        // Only mutate non-enforced / safe-to-restore limits in this loop (CORE, MSGQUEUE, RTPRIO, etc.).
+        if res == RLIMIT_CORE || res >= 10 {
+            let next = Rlimit64 { rlim_cur: 1234 + res, rlim_max: 5678 + res };
+            let mut prev = Rlimit64::default();
+            eq("setrlimit", sys(SYS_SETRLIMIT, [res, &next as *const Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+            eq("getrlimit after set", sys(SYS_GETRLIMIT, [res, &mut prev as *mut Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+            ensure("stored limit matches", prev == next, prev.rlim_cur as i64)?;
+            eq(
+                "prlimit64 restore",
+                sys(SYS_PRLIMIT64, [0, res, &orig as *const Rlimit64 as u64, &mut prev as *mut Rlimit64 as u64, 0, 0]),
+                0,
+            )?;
+            ensure("prlimit64 old matches", prev == next, prev.rlim_cur as i64)?;
+        }
+    }
+
+    // 2. Error cases: soft > hard -> EINVAL, bad resource -> EINVAL, NULL rlim -> EFAULT.
+    let bad = Rlimit64 { rlim_cur: 200, rlim_max: 100 };
+    eq("setrlimit soft>hard", sys(SYS_SETRLIMIT, [RLIMIT_CORE, &bad as *const Rlimit64 as u64, 0, 0, 0, 0]), EINVAL)?;
+    eq("getrlimit bad res", sys(SYS_GETRLIMIT, [RLIM_NLIMITS, 0, 0, 0, 0, 0]), EINVAL)?;
+    eq("getrlimit null", sys(SYS_GETRLIMIT, [RLIMIT_AS, 0, 0, 0, 0, 0]), EFAULT)?;
+    eq("setrlimit null", sys(SYS_SETRLIMIT, [RLIMIT_AS, 0, 0, 0, 0, 0]), EFAULT)?;
+
+    // 3. Cross-process prlimit64(child_pid) + fork inheritance.
+    let mut pipe_p = [0i32; 2];
+    let mut pipe_c = [0i32; 2];
+    eq("pipe2 p", sys(SYS_PIPE2, [pipe_p.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0)?;
+    eq("pipe2 c", sys(SYS_PIPE2, [pipe_c.as_mut_ptr() as u64, 0, 0, 0, 0, 0]), 0)?;
+    let child = ok("fork prlimit", sys(SYS_FORK, [0; 6]))?;
+    if child == 0 {
+        let _ = close(pipe_p[1]);
+        let _ = close(pipe_c[0]);
+        let mut go = [0u8; 1];
+        if sys(SYS_READ, [pipe_p[0] as u64, go.as_mut_ptr() as u64, 1, 0, 0, 0]) != 1 {
+            exit_group(1);
+        }
+        let mut got = Rlimit64::default();
+        if sys(SYS_GETRLIMIT, [RLIMIT_CORE, &mut got as *mut Rlimit64 as u64, 0, 0, 0, 0]) != 0 {
+            exit_group(2);
+        }
+        if got != (Rlimit64 { rlim_cur: 77, rlim_max: 88 }) {
+            exit_group(3);
+        }
+        let _ = sys(SYS_WRITE, [pipe_c[1] as u64, b"K".as_ptr() as u64, 1, 0, 0, 0]);
+        exit_group(0);
+    }
+    close(pipe_p[0])?;
+    close(pipe_c[1])?;
+    let target = Rlimit64 { rlim_cur: 77, rlim_max: 88 };
+    eq(
+        "prlimit64 child",
+        sys(SYS_PRLIMIT64, [child as u64, RLIMIT_CORE, &target as *const Rlimit64 as u64, 0, 0, 0]),
+        0,
+    )?;
+    write_all(pipe_p[1], b"G")?;
+    let mut ack = [0u8; 1];
+    read_exact(pipe_c[0], &mut ack)?;
+    ensure("child ack", ack[0] == b'K', i64::from(ack[0]))?;
+    close(pipe_p[1])?;
+    close(pipe_c[0])?;
+    wait_child(child)
+}
+
+fn check_rlimit_as() -> R {
+    let base = read_statm(b"/proc/self/statm\0")?;
+    let mut orig = Rlimit64::default();
+    eq("getrlimit AS", sys(SYS_GETRLIMIT, [RLIMIT_AS, &mut orig as *mut Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+    let lim = Rlimit64 { rlim_cur: (base[0] + 4) * PAGE_SIZE as u64, rlim_max: orig.rlim_max };
+    eq("setrlimit AS", sys(SYS_SETRLIMIT, [RLIMIT_AS, &lim as *const Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+
+    let res = (|| -> R {
+        let va = ok(
+            "mmap 4 pages within AS",
+            sys(
+                SYS_MMAP,
+                [0, (4 * PAGE_SIZE) as u64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, (-1i64) as u64, 0],
+            ),
+        )? as u64;
+        // 1 more page exceeds RLIMIT_AS -> -ENOMEM.
+        eq(
+            "mmap past AS ENOMEM",
+            sys(SYS_MMAP, [0, PAGE_SIZE as u64, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, (-1i64) as u64, 0]),
+            ENOMEM,
+        )?;
+        // brk growth past RLIMIT_AS returns unchanged break.
+        let brk0 = ok("brk query", sys(SYS_BRK, [0; 6]))? as u64;
+        eq("brk past AS unchanged", sys(SYS_BRK, [brk0 + PAGE_SIZE as u64, 0, 0, 0, 0, 0]), brk0 as i64)?;
+        // MAP_FIXED replacing existing 4-page mapping stays at limit -> succeeds.
+        eq(
+            "mmap fixed replace within AS",
+            sys(
+                SYS_MMAP,
+                [va, (4 * PAGE_SIZE) as u64, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, (-1i64) as u64, 0],
+            ),
+            va as i64,
+        )?;
+        eq("munmap 4 pages", sys(SYS_MUNMAP, [va, (4 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)?;
+        // Room freed -> mapping 2 pages succeeds again.
+        let va2 = ok(
+            "mmap after munmap",
+            sys(SYS_MMAP, [0, (2 * PAGE_SIZE) as u64, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, (-1i64) as u64, 0]),
+        )? as u64;
+        eq("munmap va2", sys(SYS_MUNMAP, [va2, (2 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)
+    })();
+
+    let _ = sys(SYS_SETRLIMIT, [RLIMIT_AS, &orig as *const Rlimit64 as u64, 0, 0, 0, 0]);
+    res
+}
+
+fn check_rlimit_data() -> R {
+    const PATH: &[u8] = b"/tmp/m10-b3-data\0";
+    let fd = open_path(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    let zeros = [0x11u8; PAGE_SIZE];
+    write_all(fd, &zeros)?;
+    write_all(fd, &zeros)?;
+
+    let statm = read_statm(b"/proc/self/statm\0")?;
+    let stack_pages = read_stack_pages()?;
+    ensure("data_stack >= stack", statm[5] >= stack_pages, statm[5] as i64)?;
+    let base_data = statm[5] - stack_pages;
+
+    let mut orig = Rlimit64::default();
+    eq("getrlimit DATA", sys(SYS_GETRLIMIT, [RLIMIT_DATA, &mut orig as *mut Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+    let lim = Rlimit64 { rlim_cur: (base_data + 3) * PAGE_SIZE as u64, rlim_max: orig.rlim_max };
+    eq("setrlimit DATA", sys(SYS_SETRLIMIT, [RLIMIT_DATA, &lim as *const Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+
+    let res = (|| -> R {
+        // 2-page private writable file mapping counts as data (Linux is_data_mapping).
+        let f_priv = ok(
+            "mmap private file RW",
+            sys(SYS_MMAP, [0, (2 * PAGE_SIZE) as u64, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd as u64, 0]),
+        )? as u64;
+        // 2 more private writable anon pages would exceed 3 -> ENOMEM.
+        eq(
+            "mmap private anon past DATA",
+            sys(
+                SYS_MMAP,
+                [0, (2 * PAGE_SIZE) as u64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, (-1i64) as u64, 0],
+            ),
+            ENOMEM,
+        )?;
+        // Shared writable (anon + file) and private read-only do NOT count as data.
+        let sh_anon = ok(
+            "mmap shared anon RW exempt",
+            sys(
+                SYS_MMAP,
+                [0, (4 * PAGE_SIZE) as u64, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, (-1i64) as u64, 0],
+            ),
+        )? as u64;
+        let sh_file = ok(
+            "mmap shared file RW exempt",
+            sys(SYS_MMAP, [0, (2 * PAGE_SIZE) as u64, PROT_READ | PROT_WRITE, MAP_SHARED, fd as u64, 0]),
+        )? as u64;
+        let ro_priv = ok(
+            "mmap private RO exempt",
+            sys(SYS_MMAP, [0, (4 * PAGE_SIZE) as u64, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, (-1i64) as u64, 0]),
+        )? as u64;
+        // 1-page brk growth fits (2 + 1 == 3); a second page fails (returns unchanged break).
+        let brk0 = ok("brk0", sys(SYS_BRK, [0; 6]))? as u64;
+        let brk1 = brk0 + PAGE_SIZE as u64;
+        eq("brk +1 page fits DATA", sys(SYS_BRK, [brk1, 0, 0, 0, 0, 0]), brk1 as i64)?;
+        eq("brk +2 page exceeds DATA", sys(SYS_BRK, [brk1 + PAGE_SIZE as u64, 0, 0, 0, 0, 0]), brk1 as i64)?;
+        eq("brk restore", sys(SYS_BRK, [brk0, 0, 0, 0, 0, 0]), brk0 as i64)?;
+
+        eq("munmap f_priv", sys(SYS_MUNMAP, [f_priv, (2 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)?;
+        eq("munmap sh_anon", sys(SYS_MUNMAP, [sh_anon, (4 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)?;
+        eq("munmap sh_file", sys(SYS_MUNMAP, [sh_file, (2 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)?;
+        eq("munmap ro_priv", sys(SYS_MUNMAP, [ro_priv, (4 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)
+    })();
+
+    let _ = sys(SYS_SETRLIMIT, [RLIMIT_DATA, &orig as *const Rlimit64 as u64, 0, 0, 0, 0]);
+    let _ = close(fd);
+    let _ = unlink_path(PATH);
+    res
+}
+
+fn check_rlimit_fsize() -> R {
+    const PATH: &[u8] = b"/tmp/m10-b3-fsize\0";
+    let fd = open_path(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    let mut orig = Rlimit64::default();
+    eq("getrlimit FSIZE", sys(SYS_GETRLIMIT, [RLIMIT_FSIZE, &mut orig as *mut Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+    XFSZ_COUNT.store(0, core::sync::atomic::Ordering::SeqCst);
+    install_handler(SIGXFSZ, on_sigxfsz, 0)?;
+
+    let lim = Rlimit64 { rlim_cur: 100, rlim_max: orig.rlim_max };
+    eq("setrlimit FSIZE=100", sys(SYS_SETRLIMIT, [RLIMIT_FSIZE, &lim as *const Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+
+    let res = (|| -> R {
+        let data = [b'Z'; 80];
+        // Write 60 bytes -> ok, 0 SIGXFSZ.
+        eq("write 60", sys(SYS_WRITE, [fd as u64, data.as_ptr() as u64, 60, 0, 0, 0]), 60)?;
+        // Write 60 bytes crossing 100 -> short write 40, 0 SIGXFSZ.
+        eq("write crossing 100 -> 40", sys(SYS_WRITE, [fd as u64, data.as_ptr() as u64, 60, 0, 0, 0]), 40)?;
+        eq("no SIGXFSZ on short write", XFSZ_COUNT.load(core::sync::atomic::Ordering::SeqCst) as i64, 0)?;
+        // Write 10 bytes at 100 -> -EFBIG + SIGXFSZ.
+        eq("write at 100 EFBIG", sys(SYS_WRITE, [fd as u64, data.as_ptr() as u64, 10, 0, 0, 0]), EFBIG)?;
+        eq("SIGXFSZ #1", XFSZ_COUNT.load(core::sync::atomic::Ordering::SeqCst) as i64, 1)?;
+
+        // writev crossing boundary across two iovecs -> short write, no extra SIGXFSZ.
+        eq("lseek 70", lseek(fd, 70, SEEK_SET)?, 70)?;
+        let iov = [Iovec::of(&data[..30]), Iovec::of(&data[..20])];
+        eq("writev [30,20] at 70 -> 30", sys(SYS_WRITEV, [fd as u64, iov.as_ptr() as u64, 2, 0, 0, 0]), 30)?;
+        eq("no extra SIGXFSZ on writev", XFSZ_COUNT.load(core::sync::atomic::Ordering::SeqCst) as i64, 1)?;
+        eq("writev at 100 EFBIG", sys(SYS_WRITEV, [fd as u64, iov.as_ptr() as u64, 2, 0, 0, 0]), EFBIG)?;
+        eq("SIGXFSZ #2", XFSZ_COUNT.load(core::sync::atomic::Ordering::SeqCst) as i64, 2)?;
+
+        // pwrite64 crossing and at limit.
+        eq("pwrite64 crossing", sys(SYS_PWRITE64, [fd as u64, data.as_ptr() as u64, 30, 85, 0, 0]), 15)?;
+        eq("no extra SIGXFSZ on pwrite64", XFSZ_COUNT.load(core::sync::atomic::Ordering::SeqCst) as i64, 2)?;
+        eq("pwrite64 at limit EFBIG", sys(SYS_PWRITE64, [fd as u64, data.as_ptr() as u64, 10, 100, 0, 0]), EFBIG)?;
+        eq("SIGXFSZ #3", XFSZ_COUNT.load(core::sync::atomic::Ordering::SeqCst) as i64, 3)?;
+
+        // ftruncate / truncate: exact limit OK, past limit -EFBIG + SIGXFSZ, shrink OK.
+        eq("ftruncate 100", sys(SYS_FTRUNCATE, [fd as u64, 100, 0, 0, 0, 0]), 0)?;
+        eq("ftruncate 101 EFBIG", sys(SYS_FTRUNCATE, [fd as u64, 101, 0, 0, 0, 0]), EFBIG)?;
+        eq("SIGXFSZ #4", XFSZ_COUNT.load(core::sync::atomic::Ordering::SeqCst) as i64, 4)?;
+        eq("truncate 120 EFBIG", sys(SYS_TRUNCATE, [PATH.as_ptr() as u64, 120, 0, 0, 0, 0]), EFBIG)?;
+        eq("SIGXFSZ #5", XFSZ_COUNT.load(core::sync::atomic::Ordering::SeqCst) as i64, 5)?;
+        let low = Rlimit64 { rlim_cur: 20, rlim_max: orig.rlim_max };
+        eq("setrlimit FSIZE=20", sys(SYS_SETRLIMIT, [RLIMIT_FSIZE, &low as *const Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+        eq("ftruncate shrink 100->50 ok", sys(SYS_FTRUNCATE, [fd as u64, 50, 0, 0, 0, 0]), 0)?;
+        eq("no SIGXFSZ on shrink", XFSZ_COUNT.load(core::sync::atomic::Ordering::SeqCst) as i64, 5)?;
+
+        // Forked child with default SIGXFSZ disposition is terminated by signal 25.
+        let child = ok("fork sigxfsz default", sys(SYS_FORK, [0; 6]))?;
+        if child == 0 {
+            let _ = restore_default(SIGXFSZ);
+            let _ = sys(SYS_PWRITE64, [fd as u64, data.as_ptr() as u64, 10, 20, 0, 0]);
+            exit_group(0);
+        }
+        let mut status: i32 = 0;
+        eq("wait4 sigxfsz child", sys(SYS_WAIT4, [child as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), child)?;
+        eq("child killed by SIGXFSZ", i64::from(status & 0x7f), SIGXFSZ as i64)
+    })();
+
+    let _ = sys(SYS_SETRLIMIT, [RLIMIT_FSIZE, &orig as *const Rlimit64 as u64, 0, 0, 0, 0]);
+    let _ = restore_default(SIGXFSZ);
+    let _ = close(fd);
+    let _ = unlink_path(PATH);
+    res
+}
+
+fn check_proc_statm() -> R {
+    const PATH: &[u8] = b"/tmp/m10-b3-statm\0";
+    let base = read_statm(b"/proc/self/statm\0")?;
+    eq("statm lib==0", base[4] as i64, 0)?;
+    eq("statm dt==0", base[6] as i64, 0)?;
+    ensure("statm text > 0", base[3] > 0, base[3] as i64)?;
+    ensure("statm data_stack > 0", base[5] > 0, base[5] as i64)?;
+    ensure("statm shared <= resident <= size", base[2] <= base[1] && base[1] <= base[0], base[1] as i64)?;
+
+    // Map 4 private writable pages, touch 2, mprotect(PROT_NONE) -> resident stays +2.
+    let va = ok(
+        "mmap 4 anon",
+        sys(
+            SYS_MMAP,
+            [0, (4 * PAGE_SIZE) as u64, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, (-1i64) as u64, 0],
+        ),
+    )? as u64;
+    let m1 = read_statm(b"/proc/self/statm\0")?;
+    eq("statm size +4", m1[0] as i64, (base[0] + 4) as i64)?;
+    eq("statm data_stack +4", m1[5] as i64, (base[5] + 4) as i64)?;
+    // SAFETY: `va` is a freshly mapped 4-page writable anonymous region.
+    unsafe {
+        core::ptr::write_volatile(va as *mut u8, 1);
+        core::ptr::write_volatile((va + PAGE_SIZE as u64) as *mut u8, 2);
+    }
+    let m2 = read_statm(b"/proc/self/statm\0")?;
+    ensure("statm resident grew by >=2", m2[1] >= m1[1] + 2, (m2[1] - m1[1]) as i64)?;
+    eq("mprotect PROT_NONE", sys(SYS_MPROTECT, [va, (2 * PAGE_SIZE) as u64, PROT_NONE, 0, 0, 0]), 0)?;
+    let m3 = read_statm(b"/proc/self/statm\0")?;
+    eq("PROT_NONE keeps resident", m3[1] as i64, m2[1] as i64)?;
+
+    // Shared file mapping: touching 1 page raises shared and resident by 1.
+    let fd = open_path(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
+    let page = [0x33u8; PAGE_SIZE];
+    write_all(fd, &page)?;
+    let fva = ok("mmap shared file", sys(SYS_MMAP, [0, PAGE_SIZE as u64, PROT_READ, MAP_SHARED, fd as u64, 0]))? as u64;
+    // SAFETY: `fva` is a readable 1-page mapping of a 4096-byte file.
+    let b = unsafe { core::ptr::read_volatile(fva as *const u8) };
+    eq("shared file byte", i64::from(b), 0x33)?;
+    let m4 = read_statm(b"/proc/self/statm\0")?;
+    eq("shared file resident +1", m4[1] as i64, (m3[1] + 1) as i64)?;
+    eq("shared file shared +1", m4[2] as i64, (m3[2] + 1) as i64)?;
+
+    eq("munmap file", sys(SYS_MUNMAP, [fva, PAGE_SIZE as u64, 0, 0, 0, 0]), 0)?;
+    eq("munmap anon", sys(SYS_MUNMAP, [va, (4 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)?;
+    close(fd)?;
+    unlink_path(PATH)?;
+
+    // Zombie /proc/<child>/statm reports all zeros.
+    let child = ok("fork zombie statm", sys(SYS_FORK, [0; 6]))?;
+    if child == 0 {
+        exit_group(0);
+    }
+    let mut siginfo = [0u8; 128];
+    eq(
+        "waitid WNOWAIT zombie statm",
+        sys(SYS_WAITID, [P_PID, child as u64, siginfo.as_mut_ptr() as u64, WEXITED | WNOWAIT, 0, 0]),
+        0,
+    )?;
+    let mut zpath = [0u8; 40];
+    let zptr = proc_path(&mut zpath, b"/proc/", child as u32, b"/statm\0");
+    let zlen = zpath.iter().position(|&c| c == 0).unwrap() + 1;
+    let _ = zptr;
+    let zstatm = read_statm(&zpath[..zlen])?;
+    wait_child(child)?;
+    ensure("zombie statm all zeros", zstatm == [0; 7], zstatm[0] as i64)
+}
+
+fn check_groups() -> R {
+    eq("initial getgroups(0)", sys(SYS_GETGROUPS, [0, 0, 0, 0, 0, 0]), 0)?;
+    let gids: [u32; 3] = [42, 7, 100];
+    eq("setgroups", sys(SYS_SETGROUPS, [3, gids.as_ptr() as u64, 0, 0, 0, 0]), 0)?;
+    eq("getgroups(0)==3", sys(SYS_GETGROUPS, [0, 0, 0, 0, 0, 0]), 3)?;
+    let mut out = [0u32; 4];
+    eq("getgroups too small", sys(SYS_GETGROUPS, [2, out.as_mut_ptr() as u64, 0, 0, 0, 0]), EINVAL)?;
+    eq("getgroups(4)", sys(SYS_GETGROUPS, [4, out.as_mut_ptr() as u64, 0, 0, 0, 0]), 3)?;
+    ensure("groups sorted", out[..3] == [7, 42, 100], i64::from(out[0]))?;
+    let invalid = [u32::MAX];
+    eq("setgroups -1 gid EINVAL", sys(SYS_SETGROUPS, [1, invalid.as_ptr() as u64, 0, 0, 0, 0]), EINVAL)?;
+    eq("setgroups negative EINVAL", sys(SYS_SETGROUPS, [(-1i32) as u32 as u64, 0, 0, 0, 0, 0]), EINVAL)?;
+
+    // Fork inherits groups.
+    let child = ok("fork groups", sys(SYS_FORK, [0; 6]))?;
+    if child == 0 {
+        let mut cg = [0u32; 4];
+        let n = sys(SYS_GETGROUPS, [4, cg.as_mut_ptr() as u64, 0, 0, 0, 0]);
+        if n != 3 || cg[..3] != [7, 42, 100] {
+            exit_group(1);
+        }
+        exit_group(0);
+    }
+    wait_child(child)?;
+    eq("setgroups clear", sys(SYS_SETGROUPS, [0, 0, 0, 0, 0, 0]), 0)?;
+    eq("getgroups cleared", sys(SYS_GETGROUPS, [0, 0, 0, 0, 0, 0]), 0)
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
     // SAFETY: the C runtime passes `argc` NUL-terminated strings in `argv`.
@@ -933,6 +1389,14 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             ("membarrier-enosys", &check_membarrier_enosys),
             ("capget-capset", &check_capget_capset),
             ("proc-id-map-ns", &check_proc_id_map_and_ns),
+        ]),
+        b"b3-rlimit" => run_checks(&[
+            ("rlimit-get-set-prlimit", &check_rlimit_get_set_prlimit),
+            ("rlimit-as", &check_rlimit_as),
+            ("rlimit-data", &check_rlimit_data),
+            ("rlimit-fsize", &check_rlimit_fsize),
+            ("proc-statm", &check_proc_statm),
+            ("groups", &check_groups),
         ]),
         _ => {
             say!("{USAGE}");

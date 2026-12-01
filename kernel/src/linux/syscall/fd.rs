@@ -158,15 +158,27 @@ pub(super) fn write_chunk(file: &KernelFile, chunk: &[u8]) -> Result<(u64, usize
     Ok((pos, n))
 }
 
-/// Write up to `count` bytes (at most `MAX_SINGLE_IO`) from user memory at
-/// `user_buf` to `file` at its offset, a chunk at a time: each copied in
-/// first, then written under the offset's lock. With `O_APPEND` each chunk
-/// goes through `VfsInode::append`, which finds the end and writes there in
-/// one hold of the inode's lock, so appenders on other open files can't
-/// write over it; a write longer than one chunk (4 KiB) can have another
-/// appender's data land between its chunks.
-pub(super) fn write_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<u64, u32> {
-    let limit = count.min(MAX_SINGLE_IO as u64) as usize;
+/// Compute the byte budget for a `write`/`writev` of `count` bytes to `file`
+/// (caller holds `file.lock_pos()`), enforcing `RLIMIT_FSIZE` once across the
+/// whole call so a multi-iovec short write at the limit never sends a spurious
+/// `SIGXFSZ`.
+fn write_file_budget(file: &KernelFile, count: u64) -> Result<usize, u32> {
+    let capped = count.min(MAX_SINGLE_IO as u64);
+    if capped == 0 || !super::is_fsize_limited(&**file.inode()) {
+        return Ok(capped as usize);
+    }
+    let pos = if file.status_flags() & OpenFlags::O_APPEND != 0 {
+        file.inode().stat().map_err(vfs)?.size
+    } else {
+        *file.offset.lock()
+    };
+    let allowed = super::fsize_write_budget(&**file.inode(), pos, capped)?;
+    Ok(allowed as usize)
+}
+
+/// Write up to `limit` bytes (already checked against `MAX_SINGLE_IO` and
+/// `RLIMIT_FSIZE`) from user memory at `user_buf` to `file` at its offset.
+fn write_file_checked(file: &KernelFile, user_buf: u64, limit: usize) -> Result<u64, u32> {
     // Linux v6.12 `vfs_write` still calls `->write` for `count == 0`, so
     // `WritePolicy::SkipRoMount` virtual control files (`uid_map`/`gid_map`)
     // enforce `-EPERM` even on a zero-length write.
@@ -174,6 +186,18 @@ pub(super) fn write_file(file: &KernelFile, user_buf: u64, count: u64) -> Result
         return write_chunk(file, &[]).map(|(_, n)| n as u64).map_err(vfs);
     }
     write_chunks_from_user(user_buf, limit, |_, chunk| write_chunk(file, chunk).map(|(_, n)| n))
+}
+
+/// Write up to `count` bytes (at most `MAX_SINGLE_IO`, capped by `RLIMIT_FSIZE`)
+/// from user memory at `user_buf` to `file` at its offset, a chunk at a time:
+/// each copied in first, then written under the offset's lock. With `O_APPEND`
+/// each chunk goes through `VfsInode::append`, which finds the end and writes
+/// there in one hold of the inode's lock, so appenders on other open files
+/// can't write over it; a write longer than one chunk (4 KiB) can have another
+/// appender's data land between its chunks.
+pub(super) fn write_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<u64, u32> {
+    let limit = write_file_budget(file, count)?;
+    write_file_checked(file, user_buf, limit)
 }
 
 /// The write side's chunk loop (`write`'s and `pwrite64`'s): copy up to
@@ -619,12 +643,15 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     {
         return write_chunk(&file, &[]).map(|(_, n)| n as u64).map_err(vfs);
     }
+    let total_planned: u64 = iovs.iter().map(|s| s.len).sum();
+    let budget =
+        if tty.is_none() && file.tty().is_none() { write_file_budget(&file, total_planned)? } else { MAX_SINGLE_IO };
     let mut total = 0usize;
     for span in iovs {
         if span.len == 0 {
             continue;
         }
-        let room = MAX_SINGLE_IO - total;
+        let room = budget - total;
         if room == 0 {
             break;
         }
@@ -632,12 +659,12 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         let wrote = match tty {
             _ if file.tty().is_some() => file.tty().unwrap().write(span.base, want, file.is_nonblock()),
             Some(io) => write_from_user(io, span.base, want).map(|n| n as u64),
-            None => write_file(&file, span.base, want),
+            None => write_file_checked(&file, span.base, want as usize),
         };
         match wrote {
             Ok(n) => {
                 total += n as usize;
-                if n < span.len {
+                if n < want {
                     break;
                 }
             }

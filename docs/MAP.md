@@ -265,7 +265,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the VMA's `may_write`);
   `map_place` and `map_anon_at`; `msync_files`, what `msync` writes back,
   found under the lock; the images' maps names, `ImageFile`s recorded by
-  `commit_loaded_elf` and trimmed by unmaps; `format_maps`;
+  `commit_loaded_elf` and trimmed by unmaps; `format_maps`; `Statm` and
+  `statm`/`format_statm` (resident/shared/text/data+stack pages, counting
+  `PROT_NONE` leaves as resident, `text_pages` from `PF_X` ELF segments),
+  `mmap_anon_with_limits`/`map_anon_at_with_limits`/`mmap_file_with_limits`/
+  `brk_with_limits`/`check_mremap_limits` (#598);
   `release_order`, the ktests' unmap-order recorder).
   `trace.rs`: trace rings (one per CPU), event kinds, `ktrace!`, the boot timeline
   (`Timeline`), and X-ray's rings (#198: one per CPU; typed recorders for run-queue
@@ -494,7 +498,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `noop_llseek` and `/proc/<pid>/fd/N` reopen `-ENXIO` unless `O_PATH` live in
   `linux/syscall/fd.rs`, `pread64`/`pwrite64` `-ESPIPE` in `linux/syscall/io.rs`,
   and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`)
-  and `vfs/procfs.rs` (writable `sys/net/ipv4/ip_local_port_range`, `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,uid_map}`, `cpuinfo`,
+  and `vfs/procfs.rs` (writable `sys/net/ipv4/ip_local_port_range`, `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,statm,uid_map}`, `cpuinfo`,
   `meminfo`, `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
   opens, `truncate`/`ftruncate`, `chown`, and `utimensat` succeed (`chmod`
   `-EPERM`), and every write returns `-EPERM` regardless of offset, size, or
@@ -506,7 +510,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and held link after reap returning `-EACCES`, #537, #549; `mounts`: an errored
   ext4 volume
   `ro,errors=remount-ro`, `format_mounts_of`, #349; `/proc/<pid>/maps` from
-  `AddressSpace::format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/exe`
+  `AddressSpace::format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/statm`
+  from `process::process_statm` (`AddressSpace::format_statm`, zeroed for
+  zombies, #598); `/proc/<pid>/exe`
   updated on `execve`, #381; the node
   kinds, inode numbers, liveness predicates, fds and numeric names
   `lumen_vfs::procfs`'s).
@@ -563,11 +569,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `fork_copy`, `prepare_exec`/`copy_exec_into`; `FsState`/`FsInner` for
   `Cwd` and umask, #379, #380, #381, #472), `process/signal.rs` (`SignalState`,
   `ThreadSignals`, `Delivery`, `HandlerDelivery`, group exit/stop/cont,
-  `wait_signal`, `sigaltstack`, `ctty`, #384, #385, #388; `Rlimits` (stack,
-  `NOFILE`, `NPROC`) read and replaced through `Process::rlimit`
-  (`Rlimit`, `RlimitKind`); `Process::nofile_soft`, the live soft limit
-  bounding fd allocation and `poll`'s `nfds`, #435),
-  `lookup`/`lookup_thread`, `fork_current`, `de_thread` (#381, #382),
+  `wait_signal`, `sigaltstack`, `ctty`, #384, #385, #388; `Rlimits` (all 16
+  Linux resources, #598) read and replaced through `Process::rlimit`/
+  `Process::rlimit_checked` (`Rlimit`, `RlimitKind`), with `Process::nofile_soft`
+  (bounding fd allocation and `poll`'s `nfds`, #435), `Process::vm_limits`,
+  `Process::fsize_soft` and `Process::memlock_soft` (#598); `Process::groups`/
+  `set_groups` (supplementary gid list, sorted ascending, inherited on fork and
+  kept on exec, #598)),
+  `lookup`/`lookup_thread`/`lookup_task_process`/`process_statm` (#598), `fork_current`, `de_thread` (#381, #382),
   `register_current` and `take_current` (a run's takedown in the design's
   exit order: detach, unlink, release `mm`/`files`/`fs`, then the tree, its
   `NoMem` retried), `install_current_fd`/`insert_current_fd`/
@@ -628,7 +637,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   retry, expired-timeout signal precedence, and maxevents=1 rotation);
   `linux/modules.rs` the Limine boot modules; `linux/syscall/`:
   M10 B0's starting state is `not_implemented` stubs in `mem`/`proc`/`io`/`pipe`/`fd`,
-  each replaced by its issue; `m10_stubs_return_enosys` checks stub dispatch,
+  each replaced by its issue (`proc.rs` implements B3's (#598) `getrlimit`/
+  `setrlimit`/`getgroups`/`setgroups` and full 16-resource cross-process
+  `prlimit64`, `mem.rs` wires `RLIMIT_AS`/`RLIMIT_DATA` into `mmap`/`brk`, and
+  `mod.rs`'s `RLIMIT_FSIZE` helpers (`fsize_write_budget`, `check_fsize_newsize`,
+  `check_fsize_fallocate`) are wired into `fd.rs`, `io.rs` and `meta.rs`);
+  `m10_stubs_return_enosys` checks stub dispatch,
   logging, all by-decision probes and preservation of the whole frame except `rax`.
   `mod.rs` `dispatch` (each number in one arm, its constant as the pattern; M7's,
   M8's, and M9's (B0 #471) `not_implemented` stubs are all replaced:
@@ -1071,8 +1085,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `StackSize::from_rlimit`/`arg_limit`, #381, #391), `Prot`, `Vma`s
   anonymous (private or shared, `Backing::Anonymous { shared }`, #375) or
   file-backed (`Backing`, `Backing::is_shared`, `FileMapping`), the `VmaMap` (sorted
-  by start in a `BTreeMap`: `map` with `MapPlace` hint/fixed/no-replace,
-  `unmap`, `protect`, coalescing), the `Brk` cursor, and `maps`
+  by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
+  `unmap`, `protect`, coalescing, `VmLimits`, `is_data_mapping`, `check_expand`,
+  `check_mremap_growth`, #598), the `Brk` cursor (`set`/`set_with_limits`, #598), and `maps`
   (`write_maps`: `/proc/<pid>/maps` lines, the heap split at the break's
   edges, `[heap]`/`[stack]`, a file's device, inode and path (its bytes,
   each newline as `\012`, #268), names padded as Linux's `seq_pad`; `ImageRange`, an ELF image's named pages:
@@ -1119,7 +1134,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   call saying what it `released`: `FlockOutcome`, `RecordLockOutcome`,
   whose `WouldBlock` alone names the holder; `PosixWaitGraph`, who waits
   for whom, for `EDEADLK`, its search's `WaitSearch`),
-  `procfs` (`/proc`'s `ProcKind`s, their inode numbers, types, modes,
+  `procfs` (`/proc`'s `ProcKind`s incl. `PidStatm` (#598), their inode numbers, types, modes,
   `WritePolicy`, `INIT_NET_NS_NAME`, and `is_live` predicates (#549), `ProcFd`:
   an fd in `0..MAX_FDS`, `ProcFd::parse`, and `parse_canonical_u32`: one
   name per number), `DevId::NSFS` (`0:10`), `StatFs::NSFS`, `WritePolicy`, and

@@ -212,6 +212,7 @@ fn length(raw: u64) -> Result<u64, u32> {
 /// made; any leaf past the new end is cleared all the same.
 fn resize(inode: &dyn VfsInode, len: u64) -> Result<u64, u32> {
     writable_mount(inode)?;
+    super::check_fsize_newsize(inode, len)?;
     if let Err(e) = inode.truncate(len) {
         unmap_past_size_now(inode, len);
         return Err(vfs(e));
