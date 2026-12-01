@@ -313,7 +313,8 @@ smoke tests (`ci.yml`) and a dedicated Tier-2 heavy KVM-only job (`tier =
 TCG re-run; built by M9's D0; see ARCHITECTURE section 15). Designed in #579
 (ARCHITECTURE section 8's M10 subsection) from Phase A's census (#580),
 runtime image (#581), gVisor mm/signal subset (#582), memory measurements
-(#583) and lumen-inotify (#584).
+(#583) and lumen-inotify (#584). Swap is out of M10: it is a later, separate
+milestone.
 
 | Feature | Exit criteria (tests) |
 |---|---|
