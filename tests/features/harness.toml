@@ -428,3 +428,13 @@ tests = [
     "harness:test_ci_config::test_heavy_manual_and_nightly_runs_bypass_the_diff[*]",
     "harness:test_ci_config::test_heavy_pr_filter_git_failure_is_not_a_successful_skip",
 ]
+
+[[feature]]
+name = "M10 syscall census tooling (#580): runtime trace parsing and report against M6–M9 tables, offline workload definitions and independent workflow artifacts (fixture evidence, not runtime conformance)"
+milestone = "M10"
+tests = [
+    "harness:test_syscalls::test_m10_census_parses",
+    "harness:test_syscalls::test_m10_report_lists_runtime_arguments_and_gaps",
+    "harness:test_ci_config::test_m10_census_workflow_and_workloads",
+    "harness:test_ci_config::test_census_report_step_uses_matrix_paths_and_propagates_failure[*]",
+]

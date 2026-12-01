@@ -1619,13 +1619,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   /bin/busybox` run's output, exit code and leaked frames (`BusyboxRun`,
   `BUSYBOX_EXIT`), #324, and `warm_up`: one uncounted
   `linux /bin/busybox true`, leaking 0 frames or 1, before exact counts),
-  `syscalls.py` (#337, #451, #471: M8 and M9 syscall censuses — stdlib-only
+  `syscalls.py` (#337, #451, #471, #580: M8–M10 syscall censuses — stdlib-only
   `build` turning `strace -f -X raw` traces into deterministic
-  `tests/linux/m<8|9>-census.toml` with socket families/types/protocols,
+  `tests/linux/m<8|9|10>-census.toml` with socket families/types/protocols,
   sockopt `<level>:<optname>` pairs, epoll/message/timerfd/eventfd flags and
   ioctls; `report` / `report --milestone M9` (`report_m9`) comparing against
   the kernel's dispatch table, M6–M9 tables, ROADMAP M9/M10 rows, M8+M9
   `ENOSYS_BY_DECISION`, CPU-time clocks, and #450 design probes; and
+  `report_m10` compares M6–M9 tables with runtime arguments (reservation
+  lengths, protections, advice, signal/altstack flags, probes and limits),
+  without treating table membership as semantic coverage; fixture tests in
+  `test_syscalls.py` cover M10 before its workflow census is recorded; and
   dispatch/stub validators `M8_ARGS`/`M9_ARGS`/`EXPECTED_ARGS`, `arm_problems`,
   `STUB_MARK`/`stubs`/`stub_problems`, and `design_issues` for M8 and M9),
   `libctest.py` (#345, #396, #519, #527, #554: musl libc-test transcripts, one
@@ -1734,13 +1738,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   libc-test`, #369, after `tools/fetch-libc-test.sh`'s pinned checkout):
   libc-test's `src/functional` and `src/regression`, static and dynamic,
   with `zig cc -target x86_64-linux-musl` into `build/libc-test/`
-  (`tests.txt`, `not-built.txt`). `tools/syscall-census.sh` (`m8` or `m9`),
+  (`tests.txt`, `not-built.txt`). `tools/syscall-census.sh` (`m8`, `m9` or `m10`),
   `tools/census/workloads.sh` (#337), `tools/census/m9-workloads.sh`,
   `tools/census/local_server.py` (loopback HTTP/HTTPS + UDP DNS responder
   for `census.test`), `tools/census/m9_net_bench.c` and
   `.github/workflows/syscall-census.yml` (#451): unattended Docker/Podman strace
   census on pinned stock Alpine 3.21 x86-64 generating `tests/linux/m8-census.toml`
-  and `tests/linux/m9-census.toml`.
+  and `tests/linux/m9-census.toml`. #580 adds `tools/census/m10-workloads.sh`,
+  `m10_go.go` and `m10_node.cjs`: offline Go goroutines/HTTP, Cargo local
+  proc-macro, Node JIT/libuv/HTTP/local npm and C++20 shared-library builds.
+  The PR workflow matrix runs M9 and M10 independently; its M10 artifact
+  supplies `tests/linux/m10-census.toml` after a successful Linux run.
 - `tools/ext4-image.sh`, `tools/mkrootfs.sh`, `tools/mkrootfs-dev.sh`,
   `tools/mkrootfs-gvisor.sh`, `tools/linux-m7/`, `tools/linux-m8/`,
   `tools/linux-m9/`: `tools/ext4-image.sh` (#530) is the shared deterministic

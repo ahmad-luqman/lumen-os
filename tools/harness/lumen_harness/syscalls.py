@@ -1,13 +1,13 @@
-"""The M8 (#337) and M9 (#451) syscall censuses: which Linux syscalls the gate
+"""The M8 (#337), M9 (#451) and M10 (#580) syscall censuses: which Linux syscalls the gate
 workloads make.
 
 `tools/syscall-census.sh` runs the workloads under `strace -f -X raw` on stock
 Alpine (x86-64) and calls `build` here on the traces, inside the container: so
 this module uses the standard library only (no uv, no harness dependencies,
 Python 3.12) and imports nothing else from `lumen_harness`. The results,
-`tests/linux/m8-census.toml` and `tests/linux/m9-census.toml`, are checked in.
+`tests/linux/m<8|9|10>-census.toml`, are checked in after a successful Linux run.
 `report` compares a census with the syscalls the kernel dispatches (M8) or the
-M6–M8 kernel tables (M9) and the milestones the roadmap plans them for.
+M6–M8 (M9) or M6–M9 (M10) kernel tables and the milestones the roadmap plans them for.
 
     python3 syscalls.py build --traces DIR --meta DIR -o m8-census.toml
     python3 syscalls.py build --milestone M9 --traces DIR --meta DIR -o m9-census.toml
@@ -27,7 +27,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
-Milestone = Literal["M8", "M9"]
+Milestone = Literal["M8", "M9", "M10"]
 
 # x86-64 syscall numbers, generated from linux-raw-sys 0.12.1's
 # src/x86_64/general.rs (the crate the kernel takes its numbers from).
@@ -142,6 +142,7 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "futex": (("op", 1, None),),
     "getrandom": (("flags", 2, None),),
     "getsockopt": (("level", 1, None), ("optname", 2, None)),
+    "inotify_add_watch": (("mask", 2, None),),
     "inotify_init1": (("flags", 0, None),),
     "ioctl": (("request", 1, None),),
     "kill": (("signal", 1, None),),
@@ -149,7 +150,7 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "madvise": (("advice", 2, None),),
     "membarrier": (("cmd", 0, None),),
     "memfd_create": (("flags", 1, None),),
-    "mmap": (("prot", 2, None), ("flags", 3, None)),
+    "mmap": (("length", 1, None), ("prot", 2, None), ("flags", 3, None)),
     "mprotect": (("prot", 2, None),),
     "mremap": (("flags", 3, None),),
     "msync": (("flags", 2, None),),
@@ -164,6 +165,7 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "recvmmsg": (("flags", 3, None),),
     "recvmsg": (("flags", 2, None),),
     "renameat2": (("flags", 4, None),),
+    "rseq": (("flags", 2, None),),
     "rt_sigaction": (("signal", 0, None), ("sa_flags", 1, "sa_flags")),
     "rt_sigprocmask": (("how", 0, None),),
     "rt_sigqueueinfo": (("signal", 1, None),),
@@ -172,6 +174,7 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "sendto": (("flags", 3, None),),
     "setsockopt": (("level", 1, None), ("optname", 2, None)),
     "shutdown": (("how", 1, None),),
+    "sigaltstack": (("ss_flags", 0, "ss_flags"), ("ss_size", 0, "ss_size")),
     "signalfd4": (("flags", 3, None),),
     "socket": (("domain", 0, None), ("type", 1, None), ("protocol", 2, None)),
     "socketpair": (("domain", 0, None), ("type", 1, None), ("protocol", 2, None)),
@@ -190,6 +193,8 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
 # Labels shown in decimal; every other number (flags, ops, requests) in hex.
 DECIMAL_LABELS = frozenset(
     {
+        "length",
+        "ss_size",
         "signal",
         "clock",
         "resource",
@@ -528,13 +533,17 @@ def render_toml(
             "# The M8 syscall census (#337), written by tools/syscall-census.sh: do not edit.",
             "# Regenerate it by running that script on an x86-64 Linux Docker or Podman host.",
         ]
-    elif milestone == "M9":
+    elif milestone in ("M9", "M10"):
+        issue = {"M9": 451, "M10": 580}[milestone]
         header = [
-            "# The M9 syscall census (#451), written by tools/syscall-census.sh: do not edit.",
-            "# Regenerate it via .github/workflows/syscall-census.yml or tools/syscall-census.sh m9.",
+            f"# The {milestone} syscall census (#{issue}), written by tools/syscall-census.sh: do not edit.",
+            (
+                "# Regenerate it via .github/workflows/syscall-census.yml or "
+                f"tools/syscall-census.sh {milestone.lower()}."
+            ),
         ]
     else:
-        raise CensusError(f"unknown milestone {milestone!r} (expected 'M8' or 'M9')")
+        raise CensusError(f"unknown milestone {milestone!r} (expected 'M8', 'M9' or 'M10')")
     out = [*header, "", "[meta]"]
     for key in sorted(meta):
         value = meta[key]
@@ -1058,6 +1067,70 @@ def report_m9(data: dict, tables: dict[str, list[str]], verbose: bool = False) -
     return "\n".join(out)
 
 
+# Calls whose argument-level requirements span milestone tables. Keep their
+# evidence visible even when their syscall number already belongs to M6-M9.
+M10_RUNTIME_CALLS = (
+    "mmap",
+    "mprotect",
+    "madvise",
+    "mremap",
+    "memfd_create",
+    "rt_sigaction",
+    "sigaltstack",
+    "prctl",
+    "arch_prctl",
+    "clone3",
+    "rseq",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+    "inotify_init",
+    "inotify_init1",
+    "inotify_add_watch",
+    "inotify_rm_watch",
+    "prlimit64",
+)
+
+
+def report_m10(data: dict, tables: dict[str, list[str]], verbose: bool = False) -> str:
+    """Compare M10 traces to M6-M9 tables, retaining runtime argument evidence.
+
+    Table membership is not semantic coverage; errors are observed Linux
+    results, not proof of a runtime fallback on Lumen.
+    """
+    baseline = set().union(*(tables.get(m, ()) for m in ("M6", "M7", "M8", "M9")))
+    rows: dict[str, list[str]] = {}
+    for name in sorted(data["syscalls"], key=X86_64.__getitem__):
+        cls = classify(name, baseline)
+        rows.setdefault(cls, []).append(_format_syscall_row(name, data["syscalls"][name], verbose))
+    meta = data["meta"]
+    out = [
+        (
+            f"M10 census of {', '.join(meta['workloads'])} on Alpine {meta['alpine']} "
+            f"(kernel {meta['kernel']}): {len(data['syscalls'])} syscalls."
+        )
+    ]
+    for cls in ("unplanned", "ENOSYS", "M10", "M8", "M9", "implemented"):
+        title = {"implemented": "M6-M9 tables", "ENOSYS": "ENOSYS_BY_DECISION"}.get(cls, cls)
+        if cls in rows:
+            out += ["", f"{title} ({len(rows[cls])}):", *rows[cls]]
+    out += ["", "M10 runtime arguments (#580):"]
+    for name in M10_RUNTIME_CALLS:
+        entry = data["syscalls"].get(name)
+        out.append(_format_syscall_row(name, entry, True) if entry else f"  {name}: not seen")
+    out += [
+        "",
+        "M6-M9 tables identify numbers, not argument or semantic coverage.",
+        "mmap lengths/protections and mprotect RW/RX values are independent sets;",
+        "inspect raw traces for PROT_NONE reservation sizes and ordered RW-to-RX transitions.",
+        "rt_sigaction SA_ONSTACK is bit 0x08000000; sigaltstack records the new stack only.",
+        "madvise beyond MADV_FREE (0x8) and remaining prlimit64 writes need M10 review.",
+        "rseq/io_uring errors are Linux probe outcomes, not evidence of Lumen fallback.",
+        *_VDSO_FOOTER,
+    ]
+    return "\n".join(out)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1071,10 +1144,10 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument(
         "--census",
         type=Path,
-        help="default: tests/linux/m8-census.toml (M8) or tests/linux/m9-census.toml (M9)",
+        help="default: tests/linux/m<8|9|10>-census.toml for the selected milestone",
     )
     r.add_argument("--dispatch", type=Path, help="default: kernel/src/linux/syscall/mod.rs")
-    r.add_argument("--tables", type=Path, help="default: kernel/src/linux/mod.rs (M9 report)")
+    r.add_argument("--tables", type=Path, help="default: kernel/src/linux/mod.rs (M9/M10 report)")
     r.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -1084,12 +1157,13 @@ def main(argv: list[str] | None = None) -> int:
         # The repo root, three levels above tools/harness/lumen_harness/ (only
         # here: inside the census container this file sits at /harness/syscalls.py).
         root = Path(__file__).resolve().parents[3]
-        if args.milestone == "M9":
-            census_file = args.census or root / "tests/linux/m9-census.toml"
+        if args.milestone in ("M9", "M10"):
+            census_file = args.census or root / f"tests/linux/{args.milestone.lower()}-census.toml"
             tables_file = args.tables or root / "kernel/src/linux/mod.rs"
             data = tomllib.loads(census_file.read_text())
             tables = kernel_tables(tables_file.read_text())
-            print(report_m9(data, tables, args.verbose))
+            reporter = report_m10 if args.milestone == "M10" else report_m9
+            print(reporter(data, tables, args.verbose))
             return 0
         census_file = args.census or root / "tests/linux/m8-census.toml"
         dispatch_file = args.dispatch or root / "kernel/src/linux/syscall/mod.rs"

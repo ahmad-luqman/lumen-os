@@ -185,6 +185,12 @@ def test_a_line_the_parser_cant_read_is_refused(line, match):
 # One line per syscall in KEY_ARGS, in `strace -X raw`'s shapes: from the
 # x86-64 traces for the 18 the census has, the rest written the same way.
 KEY_ARG_LINES = [
+    ('inotify_add_watch(3, "/work", 0x100) = 1', {"mask": "0x100"}),
+    ("rseq(0x7000, 32, 0, 0x53053053) = -1 ENOSYS (Not implemented)", {"flags": "0x0"}),
+    (
+        "sigaltstack({ss_sp=0x7000, ss_flags=0, ss_size=8192}, NULL) = 0",
+        {"ss_flags": "0x0", "ss_size": "8192"},
+    ),
     (
         (
             "clone(child_stack=0x78b82aec5af8, flags=0x7d0f00, parent_tid=[158], "
@@ -207,7 +213,7 @@ KEY_ARG_LINES = [
     ("futex(0x7ffda3c64ff4, 0x81, 1)    = 1", {"op": "0x81"}),
     (
         "mmap(0x578506282000, 4096, 0, 0x32, -1, 0) = 0x578506282000",
-        {"prot": "0x0", "flags": "0x32"},
+        {"length": "4096", "prot": "0x0", "flags": "0x32"},
     ),
     ('open("ash.sh", 0x88000)           = 3', {"flags": "0x88000"}),
     ("lseek(3, 376, 0)                  = 376", {"whence": "0"}),
@@ -1079,7 +1085,7 @@ def test_m9_census_parses(tmp_path):
     }
     assert render_toml(meta_rev, seen_rev, milestone="M9") == toml_a
     with pytest.raises(CensusError, match="unknown milestone"):
-        render_toml(meta_rev, seen_rev, milestone="M10")  # type: ignore[arg-type]
+        render_toml(meta_rev, seen_rev, milestone="M11")  # type: ignore[arg-type]
 
     # The M9 workload script declares all expected gate workloads.
     assert _m9_script_workloads() == {
@@ -1269,3 +1275,175 @@ def test_m9_table_covers_the_census():
     assert not syscalls.ENOSYS_BY_DECISION & implemented
     assert census_names & syscalls.ENOSYS_BY_DECISION == {"membarrier"}
     assert {"membarrier", "signalfd", "signalfd4"} <= syscalls.ENOSYS_BY_DECISION
+
+
+# Hand-written x86-64 strace -X raw fixture, not a measured Linux census.
+M10_TRACE = """\
+42 mmap(NULL, 4294967296, 0, 0x4022, -1, 0) = 0x100000000
+42 mprotect(0x100000000, 4096, 0x3) = 0
+42 mprotect(0x100000000, 4096, 0x5) = 0
+42 madvise(0x100000000, 4096, 0x4) = 0
+42 madvise(0x100000000, 4096, 0x8) = 0
+42 mremap(0x200000000, 4096, 8192, 0x1) = 0x200010000
+42 memfd_create("jit", 0x1) = 3
+42 rt_sigaction(11, {sa_handler=0x1234, sa_mask=[], sa_flags=0xc000004}, NULL, 8) = 0
+42 sigaltstack({ss_sp=0x700000, ss_flags=0, ss_size=32768}, NULL) = 0
+42 sigaltstack(NULL, {ss_sp=0x700000, ss_flags=0x1, ss_size=32768}) = 0
+42 prctl(0xf, "worker") = 0
+42 arch_prctl(0x1002, 0x700000) = 0
+42 clone3({flags=0x3d0f00, exit_signal=0}, 88) = -1 ENOSYS (Function not implemented)
+42 rseq(0x700000, 32, 0, 0x53053053) = -1 ENOSYS (Function not implemented)
+42 io_uring_setup(8, {flags=0}) = -1 EPERM (Operation not permitted)
+42 io_uring_enter(-1, 0, 0, 0, NULL, 8) = -1 EBADF (Bad file descriptor)
+42 io_uring_register(-1, 0, NULL, 0) = -1 EBADF (Bad file descriptor)
+42 inotify_init1(0x80800) = 4
+42 inotify_add_watch(4, "/work/watched", 0x2) = 1
+42 inotify_rm_watch(4, 1) = 0
+42 prlimit64(0, 0x7, NULL, {rlim_cur=1024, rlim_max=4096}) = 0
+42 prlimit64(0, 0x7, {rlim_cur=2048, rlim_max=4096}, NULL) = 0
+42 ptrace(0, 0, NULL, NULL) = -1 EPERM (Operation not permitted)
+"""
+
+
+def test_m10_census_parses(tmp_path):
+    (tmp_path / "node-npm.strace").write_text(M10_TRACE)
+    (tmp_path / "go.strace").write_text(M10_TRACE.splitlines()[0] + "\n")
+    _write_meta(tmp_path)
+    output = tmp_path / "m10-census.toml"
+    assert (
+        syscalls.main(
+            [
+                "build",
+                "--milestone",
+                "M10",
+                "--traces",
+                str(tmp_path),
+                "--meta",
+                str(tmp_path),
+                "-o",
+                str(output),
+            ]
+        )
+        == 0
+    )
+    text = output.read_text()
+    assert text.startswith("# The M10 syscall census (#580)")
+    assert text == syscalls.build(tmp_path, tmp_path, milestone="M10")
+    data = tomllib.loads(text)
+    calls = data["syscalls"]
+    assert data["meta"]["workloads"] == ["go", "node-npm"]
+    assert list(calls) == sorted(calls, key=X86_64.__getitem__)
+    assert calls["mmap"] == {
+        "nr": 9,
+        "calls": 2,
+        "workloads": ["go", "node-npm"],
+        "args": {"length": ["4294967296"], "prot": ["0x0"], "flags": ["0x4022"]},
+    }
+    expected = {
+        "mprotect": {"prot": ["0x3", "0x5"]},
+        "madvise": {"advice": ["0x4", "0x8"]},
+        "mremap": {"flags": ["0x1"]},
+        "memfd_create": {"flags": ["0x1"]},
+        "rt_sigaction": {"signal": ["11"], "sa_flags": ["0xc000004"]},
+        "sigaltstack": {"ss_flags": ["0x0"], "ss_size": ["32768"]},
+        "prctl": {"option": ["0xf"]},
+        "arch_prctl": {"code": ["4098"]},
+        "clone3": {"flags": ["0x3d0f00"]},
+        "rseq": {"flags": ["0x0"]},
+        "inotify_init1": {"flags": ["0x80800"]},
+        "inotify_add_watch": {"mask": ["0x2"]},
+        "prlimit64": {"resource": ["7"], "new_limit": ["NULL", "set"]},
+    }
+    for name, args in expected.items():
+        assert calls[name]["args"] == args, name
+    for name, error in {
+        "clone3": "ENOSYS",
+        "rseq": "ENOSYS",
+        "io_uring_setup": "EPERM",
+        "io_uring_enter": "EBADF",
+        "io_uring_register": "EBADF",
+        "ptrace": "EPERM",
+    }.items():
+        assert calls[name]["errors"] == {error: 1}
+    assert calls["sigaltstack"]["calls"] == 2
+    # Determinism across input ordering, not just repeated execution.
+    traces = {
+        "node-npm": parse_trace(M10_TRACE.splitlines()),
+        "go": parse_trace(M10_TRACE.splitlines()[:1]),
+    }
+    assert render_toml(data["meta"], census(traces), "M10") == text
+    assert render_toml(data["meta"], census(dict(reversed(list(traces.items())))), "M10") == text
+
+
+def test_m10_report_lists_runtime_arguments_and_gaps(tmp_path, capsys):
+    (tmp_path / "node-npm.strace").write_text(M10_TRACE)
+    _write_meta(tmp_path)
+    path = tmp_path / "m10-census.toml"
+    path.write_text(syscalls.build(tmp_path, tmp_path, "M10"))
+    assert (
+        syscalls.main(
+            [
+                "report",
+                "--milestone",
+                "M10",
+                "--census",
+                str(path),
+                "--tables",
+                str(LINUX_MOD_RS),
+                "--verbose",
+            ]
+        )
+        == 0
+    )
+    out = capsys.readouterr().out
+    sections = {s.splitlines()[0]: s for s in out.split("\n\n")}
+    headers = [
+        "unplanned (1):",
+        "ENOSYS_BY_DECISION (1):",
+        "M10 (9):",
+        "M6-M9 tables (8):",
+        "M10 runtime arguments (#580):",
+    ]
+    assert [out.index(h) for h in headers] == sorted(out.index(h) for h in headers)
+    assert "ptrace" in sections[headers[0]]
+    assert "clone3" in sections[headers[1]]
+    for name in ("rseq", "io_uring_setup", "inotify_add_watch", "mremap"):
+        assert name in sections[headers[2]]
+    for name in ("mmap", "mprotect", "madvise", "prlimit64", "sigaltstack"):
+        assert name in sections[headers[3]]
+    probes = sections[headers[4]]
+    for text in (
+        "length: 4294967296",
+        "prot: 0x3 0x5",
+        "advice: 0x4 0x8",
+        "sa_flags: 0xc000004",
+        "ss_size: 32768",
+        "new_limit: NULL set",
+        "errors: ENOSYS=1",
+        "errors: EPERM=1",
+        "inotify_init: not seen",
+    ):
+        assert text in probes
+    assert "not evidence of Lumen fallback" in out
+    assert "independent sets" in out
+    assert "vDSO calls" in out
+    tables = syscalls.kernel_tables(LINUX_MOD_RS.read_text())
+    clean = tomllib.loads(
+        render_toml(
+            tomllib.loads(path.read_text())["meta"],
+            census({"go": [Call("read", ["0", "NULL", "0"], "0", None)]}),
+            "M10",
+        )
+    )
+    quiet = syscalls.report_m10(clean, tables)
+    assert "M6-M9 tables (1):" in quiet
+    assert "unplanned (" not in quiet and "M10 (" not in quiet
+    for name in syscalls.M10_RUNTIME_CALLS:
+        assert f"  {name}: not seen" in quiet
+    # Future M10 tables must not erase the pre-M10 baseline gap.
+    assert (
+        syscalls.report_m10(
+            tomllib.loads(path.read_text()), {**tables, "M10": list(syscalls.PLANNED["M10"])}, True
+        )
+        == out.rstrip()
+    )
