@@ -477,3 +477,24 @@ tests = [
     "harness:test_rootfs_dev::test_mirror_upload_accepts_runtime_lock_and_directory[*]",
     "harness:test_ci_config::test_runtime_workflow_covers_image_inputs_and_failure_reporting",
 ]
+
+[[feature]]
+name = "gVisor mm/signal spike plumbing (#582): separate offline build profile, complete source closures, native failure propagation and reference/image routing; native reference measured and gated; Lumen measured, ungated"
+milestone = "M10"
+tests = [
+    "harness:test_ci_config::test_gvisor_mm_reference_workflow_records_and_uploads_native_baseline",
+    "harness:test_gvisor::test_native_timeout_requires_explicit_opt_in",
+    "harness:test_gvisor::test_runners_premature_exit_protocol[*]",
+    "harness:test_gvisor::test_premature_exit_evidence_cannot_override_nonzero_exit[*]",
+    "harness:test_gvisor::test_unfinished_case_retains_failure_markers[*]",
+    "harness:test_gvisor_mm::test_gvisor_scenario_rejects_native_timeout_by_default",
+    "harness:test_gvisor::test_native_cli_timeout_policy_and_baseline[*]",
+    "harness:test_gvisor::test_durations_partial_does_not_require_baseline",
+    "harness:test_gvisor::test_native_listed_timeout_keeps_watchdog_without_retry",
+    "harness:test_gvisor_mm::test_gvisor_scenario_passes_baseline_to_guest_runner",
+    "harness:test_gvisor_mm::test_mm_binary_names",
+    "harness:test_gvisor::test_mm_native_list_matches_built_binaries",
+    "harness:test_gvisor_mm::test_gvisor_mm_build_selects_complete_closures",
+    "harness:test_gvisor_mm::test_gvisor_mm_native_script_records_and_propagates_errors[*]",
+    "harness:test_gvisor_mm::test_gvisor_mm_scenario_uses_separate_reference_and_image",
+]

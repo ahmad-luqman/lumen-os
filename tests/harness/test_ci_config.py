@@ -461,30 +461,95 @@ def test_gvisor_reference_workflow_is_pinned():
     paths = re.findall(r"^      - '([^']+)'$", workflow, re.MULTILINE)
     assert set(paths) == {
         "tools/*gvisor*",
+        "tools/run-gvisor-mm-native.sh",
         "tools/harness/lumen_harness/gvisor.py",
         "tools/harness/lumen_harness/libctest.py",
         "tools/fetch-zig.sh",
         "tools/harness/lumen_harness/__init__.py",
         "tests/harness/test_gvisor.py",
+        "tests/harness/test_gvisor_mm.py",
         "tests/conformance/gvisor-*",
         ".github/workflows/gvisor-reference.yml",
     }
-    steps = re.split(r"\n(?=      - )", workflow)
+    socket = workflow.split("\n  mm-reference:\n", 1)[0]
+    steps = re.split(r"\n(?=      - )", socket)
     [native] = [s for s in steps if "-m lumen_harness.gvisor native" in s]
     [gate] = [s for s in steps if "pytest tests/harness/test_gvisor.py" in s]
     [upload] = [s for s in steps if "actions/upload-artifact" in s]
     assert "--timeout" not in native and "--case-timeout" not in native
     assert "timeout-minutes: 30" in native
-    assert "timeout-minutes: 45" in workflow
-    assert "46062869835" in workflow and "434 s" in workflow and "551 s" in workflow
+    assert "timeout-minutes: 45" in socket
+    assert "46062869835" in socket and "434 s" in socket and "551 s" in socket
     assert 'sudo -E env PYTHONPATH=tools/harness "$reference_python"' in native
     assert "native --mode per-case" in native
-    assert "cmake ninja-build util-linux iproute2" in workflow
+    assert "cmake ninja-build util-linux iproute2" in socket
     assert steps.index(native) < steps.index(gate) < steps.index(upload)
-    assert "LUMEN_GVISOR_REFERENCE: '1'" in workflow
-    assert "continue-on-error" not in workflow
+    assert "LUMEN_GVISOR_REFERENCE: '1'" in socket
+    assert "continue-on-error" not in socket
     assert "if: ${{ !cancelled() && steps.build.outcome == 'success' }}" in gate
     assert "if: always()" in upload
+
+    assert "--allow-timeout" not in native
+    assert "native_status" not in native and "||" not in native
+
+
+def test_gvisor_mm_reference_workflow_records_and_uploads_native_baseline():
+    workflow = (REPO_ROOT / ".github/workflows/gvisor-reference.yml").read_text()
+    socket, mm = workflow.split("\n  mm-reference:\n")
+    assert "runs-on: ubuntu-24.04" in mm
+    assert "timeout-minutes: 45" in mm
+    assert "GVISOR_TEST_JOBS: '2'" in mm
+    assert "continue-on-error" not in mm and "needs:" not in mm
+    # Keep tool installation, action pins, source verification and cache keys identical.
+    assert (
+        mm.split("    steps:\n", 1)[1].split("      - name: Cross-build", 1)[0]
+        == (socket.split("    steps:\n", 1)[1].split("      - name: Cross-build", 1)[0])
+    )
+    steps = re.split(r"\n(?=      - )", mm)
+    [build] = [s for s in steps if "run: GVISOR_TEST_SUITE=mm" in s]
+    assert "run: GVISOR_TEST_SUITE=mm tools/build-gvisor-tests.sh" in build
+    [native] = [s for s in steps if "-m lumen_harness.gvisor native" in s]
+    assert "reference_python=$(uv run --frozen python -c" in native
+    command = 'sudo -E env PYTHONPATH=tools/harness "$reference_python" -m lumen_harness.gvisor'
+    assert f"{command} native --root build/gvisor-mm-tests --mode per-case" in native
+    [record] = [s for s in steps if "-m lumen_harness.gvisor record" in s]
+    assert (
+        f"{command} record build/gvisor-mm-tests "
+        "--output build/gvisor-mm-tests/gvisor-mm-native.txt"
+    ) in record
+    assert "native_status=0" in native
+    assert "|| native_status=$?" in native
+    assert '[[ $native_status -le 1 ]] || exit "$native_status"' in native
+    [gate] = [s for s in steps if "pytest tests/harness/test_gvisor.py" in s]
+    assert "tests/harness/test_gvisor_mm.py" in gate
+    assert "--allow-timeout" in native and "--allow-timeout" in record
+    assert "--baseline tests/conformance/gvisor-mm-native.txt" in native
+    assert "46613204987" in mm and "190 s" in mm and "344 s" in mm and "10m09s" in mm
+    assert "46608659429" in mm and "198 s" in mm and "349 s" in mm and "10m03s" in mm
+    assert "LUMEN_GVISOR_MM_REFERENCE: '1'" in mm
+    for step in (record, gate):
+        assert "if: ${{ !cancelled() && steps.build.outcome == 'success' }}" in step
+    assert "timeout-minutes: 30" in native
+    assert "--timeout" not in native and "--case-timeout" not in native
+    [upload] = [s for s in steps if "actions/upload-artifact" in s]
+    assert (
+        steps.index(build)
+        < steps.index(native)
+        < steps.index(record)
+        < steps.index(gate)
+        < steps.index(upload)
+    )
+    assert "if: always()" in upload
+    assert "name: gvisor-mm-reference" in upload
+    assert "if-no-files-found: warn" in upload
+    assert set(_upload_paths(upload)) == {
+        "build/gvisor-mm-tests/*.json",
+        "build/gvisor-mm-tests/*.txt",
+        "build/gvisor-mm-tests/*.xml",
+        "build/gvisor-mm-tests/configure.log",
+        "build/gvisor-mm-tests/logs",
+        "build/gvisor-mm-tests/native",
+    }
 
 
 def assert_heavy_workflow(workflow):

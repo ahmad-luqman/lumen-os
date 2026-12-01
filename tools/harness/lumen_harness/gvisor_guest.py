@@ -1,5 +1,9 @@
 """Guest-side per-case gVisor runner over Lumen's serial console (#490, M9 D4).
 
+The guest advertises the same native capabilities as the host runner. Each
+attempt uses gtest's premature-exit file; a separate frame marker records its
+absence before cleanup, and only exit 0 can complete a case without a verdict.
+
 Kept separate from `lumen_harness.gvisor` so build scripts running under the
 system Python (outside the project venv, without Pillow) can import `gvisor`
 without reaching `shell`/`klog`/`qemu`.
@@ -59,7 +63,9 @@ GUEST_RUNNER_PATH = "/gvisor-runner.sh"
 # gtest's RUN header and terminal verdict/footer intact).
 GUEST_OUTPUT_CAP_BYTES = 524288
 
-# Driven by GuestSession over serial. Each frame ends with
+# Driven by GuestSession over serial. An optional `GVISOR_NORMAL_EXIT <token>`
+# after captured output records an absent premature-exit file; the host also
+# requires rc=0 and no timeout before saving normal-exit evidence. Each frame ends with
 # `GVISOR_END <token> <rc> <flag>`, where `<rc>` is the child's exit code and
 # `<flag>` is `0` (normal exit), `1` (watchdog timed out), or `2` (runner
 # setup/isolation failure, including `mktemp` failure or `pgid != pid`, which
@@ -80,7 +86,7 @@ GUEST_RUNNER_SCRIPT = (
     r"""#!/bin/sh
 export PATH=/bin:/usr/bin:/sbin:/usr/sbin
 unset GTEST_FILTER GTEST_ALSO_RUN_DISABLED_TESTS GTEST_REPEAT GTEST_SHUFFLE
-unset TEST_ON_GVISOR GVISOR_PLATFORM TEST_TMPDIR
+unset TEST_ON_GVISOR GVISOR_PLATFORM GVISOR_PLATFORM_SUPPORT TEST_TMPDIR TEST_PREMATURE_EXIT_FILE
 BIN_DIR="${GVISOR_BIN_DIR:-/gvisor}"
 TMP_ROOT="${GVISOR_TMP_ROOT:-/tmp}"
 ENV_BIN="${GVISOR_ENV:-env}"
@@ -120,10 +126,13 @@ run_cmd() {
     out="${TMP_ROOT}/gvisor-out.${token}"
     marker="${TMP_ROOT}/gvisor-to.${token}"
     pgid_err="${TMP_ROOT}/gvisor-pgid.${token}"
-    rm -f "$out" "$marker" "$pgid_err"
+    premature="$tmp/premature-exit"
+    rm -f "$out" "$marker" "$pgid_err" "$premature"
     (
         cd "$tmp" || exit 125
         exec "$ENV_BIN" -i PATH="$PATH" HOME=/root TEST_TMPDIR="$tmp" \
+            GVISOR_PLATFORM_SUPPORT="__NATIVE_PLATFORM_SUPPORT__" \
+            TEST_PREMATURE_EXIT_FILE="$premature" \
             /bin/sh -c '
                 if [ -r "/proc/$$/stat" ]; then
                     pgrp=$(sed "s/.*) //" "/proc/$$/stat" | awk "{print \$3}")
@@ -167,6 +176,9 @@ run_cmd() {
     [ "$rc" -eq 125 ] && timed_out=2
     printf '\nGVISOR_BEGIN %s\n' "$token"
     emit_output "$out"
+    if [ ! -e "$premature" ]; then
+        printf '\nGVISOR_NORMAL_EXIT %s\n' "$token"
+    fi
     printf '\nGVISOR_END %s %s %s\n' "$token" "$rc" "$timed_out"
     rm -rf "$tmp" "$out" "$marker" "$pgid_err"
 }
@@ -202,6 +214,7 @@ done
         "__PORT_WINDOWS__",
         str((DEFAULT_LOCAL_PORT_RANGE[1] - DEFAULT_LOCAL_PORT_RANGE[0] - 50) // 64 + 1),
     )
+    .replace("__NATIVE_PLATFORM_SUPPORT__", gvisor.NATIVE_PLATFORM_SUPPORT)
 )
 
 GuestExecutor = Callable[[str, str, str, Path, float], tuple[str, int, bool]]
@@ -478,6 +491,13 @@ class GuestSession:
                 f"guest runner isolation error during {cmd} {binary} {arg}: {text.strip()}"
             )
         log.parent.mkdir(parents=True, exist_ok=True)
+        evidence = gvisor.normal_exit_file(log)
+        evidence.unlink(missing_ok=True)
+        marker = f"\nGVISOR_NORMAL_EXIT {token}\n"
+        if text.endswith(marker):
+            text = text[: -len(marker)]
+            if end.group(1) == "0" and end.group(2) == "0":
+                evidence.touch()
         log.write_text(text)
         return text, int(end.group(1)), end.group(2) == "1"
 
@@ -516,11 +536,13 @@ def run_guest_binary(
     listing_timeout_s: float = LISTING_TIMEOUT_S,
     filters: dict[str, set[str]] | None = None,
     xfail: Mapping[str, Xfail] | None = None,
+    baseline: Mapping[str, str] | None = None,
 ) -> Run:
     """Run one gVisor binary in the guest, strictly one case per process.
 
     Listing failures are never retried. Cases listed as `timeout` in `xfail`
-    run once under `min(timeout_s, listed_timeout_s)` with no retry; every
+    or the native `baseline` run once under `min(timeout_s, listed_timeout_s)`
+    with no retry; every
     TIMEOUT not listed as `timeout`, and every `flaky` failure, is retried
     once under `timeout_s`.
     The retry decides, while first attempts stay in `Run.results` for the report
@@ -554,8 +576,9 @@ def run_guest_binary(
         )
         for attempt, case in enumerate(sorted(expected), 1):
             entry = (xfail or {}).get(f"{binary}:{case}")
+            native = (baseline or {}).get(f"{binary}:{case}")
             case_timeout_s = (
-                min(timeout_s, listed_timeout_s) if _listed_timeout(entry) else timeout_s
+                min(timeout_s, listed_timeout_s) if _listed_timeout(entry, native) else timeout_s
             )
             case_started = time.monotonic()
             try:
@@ -564,7 +587,13 @@ def run_guest_binary(
                 )
             finally:
                 durations[case] = [round(time.monotonic() - case_started, 3)]
-            run = parse(text, exit_code=code, listed={case}, timed_out=timed_out)
+            run = parse(
+                text,
+                exit_code=code,
+                listed={case},
+                timed_out=timed_out,
+                normal_exit=gvisor.normal_exit_file(logs / f"{binary}.{attempt}.log").exists(),
+            )
             errors.extend(run.errors)
             for got_case, verdict in run.results.items():
                 if got_case in results:
@@ -573,7 +602,7 @@ def run_guest_binary(
             if run.errors or case not in run.results:
                 continue
             verdict = run.results[case]
-            if _needs_retry(verdict, entry):
+            if _needs_retry(verdict, entry, native):
                 _retry(
                     lambda c, log_path: executor("CASE", binary, c, log_path, timeout_s),
                     case,

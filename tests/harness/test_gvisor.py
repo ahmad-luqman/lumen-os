@@ -466,6 +466,31 @@ def test_the_native_reference_run_passes_the_recorded_set():
     assert measured == recorded, gvisor.native_diff(recorded, measured)
 
 
+def test_the_native_mm_reference_run_passes_the_recorded_set():
+    if not os.environ.get("LUMEN_GVISOR_MM_REFERENCE"):
+        pytest.skip("full native mm reference is gated in gvisor-reference.yml")
+    recorded = gvisor.read_native(
+        REPO_ROOT / "tests/conformance/gvisor-mm-native.txt", allow_timeout=True
+    )
+    measured = gvisor.native_outcomes(gvisor.BUILD.with_name("gvisor-mm-tests"), allow_timeout=True)
+    assert measured == recorded, gvisor.native_diff(recorded, measured)
+
+
+def test_mm_native_list_matches_built_binaries():
+    recorded = gvisor.read_native(
+        REPO_ROOT / "tests/conformance/gvisor-mm-native.txt", allow_timeout=True
+    )
+    binaries = {case.split(":", 1)[0] for case in recorded}
+    assert binaries == set(gvisor.MM_BINARIES), (
+        "mm binary set changed: re-record with sudo -E tools/run-gvisor-mm-native.sh on Linux/CI"
+    )
+    root = gvisor.BUILD.with_name("gvisor-mm-tests")
+    if (root / "tests.txt").exists():
+        assert binaries == set(gvisor.read_tests(root)), (
+            "mm build changed: re-record native reference on Linux/CI"
+        )
+
+
 def test_cross_build_contains_the_recorded_targets():
     if not (gvisor.BUILD / "build-report.json").exists():
         if os.environ.get("LUMEN_GVISOR_REFERENCE"):
@@ -890,24 +915,24 @@ def test_record_roundtrips_full_set_and_rejects_incomplete_reports(tmp_path):
     (tmp_path / "not-built.txt").write_text("")
     report_file = tmp_path / "native-report.json"
     run = gvisor.Run(
-        {"E.A": Outcome.PASS, "E.B": Outcome.SKIP, "E.C": Outcome.FAIL},
-        listed={"E.A", "E.B", "E.C"},
+        {"E.A": Outcome.PASS, "E.B": Outcome.SKIP, "E.C": Outcome.FAIL, "E.D": Outcome.TIMEOUT},
+        listed={"E.A", "E.B", "E.C", "E.D"},
     )
     report = gvisor.report_data(
         ["eventfd_test"], {"eventfd_test": run}, 1.0, environment=NATIVE_ENV
     )
     report_file.write_text(json.dumps(report))
     output = tmp_path / "baseline.txt"
-    assert gvisor.main(["record", str(tmp_path), "--output", str(output)]) == 0
-    assert gvisor.read_native(output) == {
+    assert gvisor.main(["record", str(tmp_path), "--output", str(output), "--allow-timeout"]) == 0
+    assert gvisor.read_native(output, allow_timeout=True) == {
         "eventfd_test:E.A": "pass",
         "eventfd_test:E.B": "skip",
         "eventfd_test:E.C": "fail",
+        "eventfd_test:E.D": "timeout",
     }
     assert "# skip: eventfd_test:E.B" in output.read_text()
     for broken in (
         gvisor.Run({"E.A": Outcome.PASS}, listed={"E.A", "E.B"}),
-        gvisor.Run({"E.A": Outcome.TIMEOUT}, listed={"E.A"}),
         gvisor.Run({"E.A": Outcome.ERROR}, listed={"E.A"}),
         gvisor.Run({"E.A": Outcome.PASS}, errors=("exit disagrees",), listed={"E.A"}),
     ):
@@ -1202,6 +1227,42 @@ def test_compare_reads_native_skips_and_checks_all_xfail_binaries(tmp_path):
     gvisor.check_xfail_binaries(tmp_path, {"eventfd_test:E.A": entries["eventfd_test:E.A"]})
 
 
+@pytest.mark.parametrize("outcome", list(Outcome))
+def test_compare_native_timeout_accepts_non_error_outcomes(tmp_path, outcome):
+    baseline = tmp_path / "native.txt"
+    baseline.write_text("# timeout: eventfd_test:E.A\n")
+    problems = gvisor.compare("eventfd_test", gvisor.Run({"E.A": outcome}), baseline, {})
+    if outcome is Outcome.ERROR:
+        assert problems == ["eventfd_test:E.A: expected fail,pass,skip,timeout, got error"]
+    else:
+        assert not problems
+
+
+@pytest.mark.parametrize("timeout_s", [60, 5])
+@pytest.mark.parametrize("timed_out", [True, False])
+def test_native_timeout_uses_short_guest_watchdog_without_retry(tmp_path, timeout_s, timed_out):
+    baseline = {"eventfd_test:E.A": "timeout"}
+    calls = []
+
+    def execute(cmd, binary, arg, log, watchdog):
+        calls.append((cmd, watchdog))
+        if cmd == "LIST":
+            return "E.\n  A\n", 0, False
+        if timed_out:
+            return GOOD.split("[       OK ]")[0], 137, True
+        return GOOD, 0, False
+
+    run = gvisor_guest.run_guest_binary(
+        execute, "eventfd_test", logs=tmp_path, baseline=baseline, timeout_s=timeout_s
+    )
+    assert calls == [("LIST", gvisor.LISTING_TIMEOUT_S), ("CASE", min(timeout_s, 15))]
+    assert not run.retries
+    assert not gvisor.compare("eventfd_test", run, baseline, {})
+    report = tmp_path / "gvisor-report.json"
+    report.write_text(json.dumps(gvisor.report_data(["eventfd_test"], {"eventfd_test": run}, 0)))
+    assert gvisor.binary_durations([report], baseline=baseline) == {"eventfd_test": 15.0}
+
+
 @pytest.mark.parametrize("attr", ["copts", "linkopts", "data"])
 def test_selected_rule_keeps_unsupported_attributes(attr):
     rule = gvisor.build_rules(f'cc_binary(name="a", srcs=["a.cc"], {attr}=["value"])', "test")[
@@ -1275,6 +1336,8 @@ def test_large_explicit_resume_filter_only_contains_remaining_cases(tmp_path, mo
         "# skip:eventfd_test:E.A",
         "# fail : eventfd_test:E.A",
         "# SKIP: eventfd_test:E.A",
+        "# timeout:eventfd_test:E.A",
+        "# TIMEOUT: eventfd_test:E.A",
     ],
 )
 def test_read_native_rejects_mistyped_annotations(tmp_path, annotation):
@@ -2085,6 +2148,10 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
         '    printf "[       OK ] E.Env (0 ms)\\n"\n'
         '    printf "[==========] 1 test from 1 test suite ran. (0 ms total)\\n"\n'
         "    exit 0;;\n"
+        "  *--gtest_filter=E.Removed|*--gtest_filter=E.Left)\n"
+        '    : > "$TEST_PREMATURE_EXIT_FILE"\n'
+        '    case "$*" in *E.Removed) rm "$TEST_PREMATURE_EXIT_FILE";; esac\n'
+        "    exit 0;;\n"
         "esac\n"
         "exit 9\n"
     )
@@ -2117,6 +2184,8 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
         "CASE tok-5 eventfd_test 1 E.Hang\n"
         "CASE tok-6 eventfd_test 10 E.AfterHang\n"
         "CASE tok-7 eventfd_test 10 E.Env\n"
+        "CASE tok-8 eventfd_test 10 E.Removed\n"
+        "CASE tok-9 eventfd_test 10 E.Left\n"
         "QUIT\n"
     )
 
@@ -2175,7 +2244,7 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     assert "GVISOR_END tok-7 0 0" in proc.stdout
     assert seen_ranges.read_text().splitlines() == [
         f"{gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[0] + 64 * i} {gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[1]}"
-        for i in range(6)
+        for i in range(8)
     ]
     assert next_saw.read_text().strip() == "0", "forked child survived into E.Next"
 
@@ -2199,10 +2268,18 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     assert hang_parsed.results == {"E.Hang": Outcome.TIMEOUT} and not hang_parsed.errors
     assert after_hang_saw.read_text().strip() == "0", "watchdog left E.Hang's forked child alive"
 
+    assert "GVISOR_END tok-8 0 0" in proc.stdout
+    assert "GVISOR_END tok-9 0 0" in proc.stdout
+    assert "GVISOR_NORMAL_EXIT tok-8\n" in proc.stdout
+    assert "GVISOR_NORMAL_EXIT tok-9\n" not in proc.stdout
+
     # E.Env: `env -i` must strip arbitrary inherited env vars and set HOME/TEST_TMPDIR.
     env_body = proc.stdout.split("GVISOR_BEGIN tok-7\n", 1)[1].split("\nGVISOR_END tok-7 0 0", 1)[0]
+    env_names = {line.split("=", 1)[0] for line in env_body.splitlines() if "=" in line}
     for leaked in ("LUMEN_LEAK_SENTINEL", "GTEST_FILTER", "TEST_ON_GVISOR", "GVISOR_PLATFORM"):
-        assert leaked not in env_body
+        assert leaked not in env_names
+    assert f"GVISOR_PLATFORM_SUPPORT={gvisor.NATIVE_PLATFORM_SUPPORT}" in env_body
+    assert f"TEST_PREMATURE_EXIT_FILE={tmp_root}/gvisor." in env_body
     assert "HOME=/root" in env_body
     assert f"TEST_TMPDIR={tmp_root}/gvisor." in env_body
     env_parsed = gvisor.parse(env_body, exit_code=0, listed={"E.Env"})
@@ -2967,3 +3044,233 @@ def test_binary_durations_cli_derives_table_from_shard_reports(tmp_path, capsys)
     )
     with pytest.raises(ValueError, match="missing per-case durations"):
         gvisor.binary_durations([no_dur], allow_partial=True)
+
+
+def test_native_timeout_requires_explicit_opt_in(tmp_path):
+    (tmp_path / "tests.txt").write_text("eventfd_test\n")
+    (tmp_path / "targets.txt").write_text("eventfd_test\n")
+    (tmp_path / "not-built.txt").write_text("")
+    report = gvisor.report_data(
+        ["eventfd_test"],
+        {"eventfd_test": gvisor.Run({"E.A": Outcome.TIMEOUT}, listed={"E.A"})},
+        300,
+        environment=NATIVE_ENV,
+    )
+    (tmp_path / "native-report.json").write_text(json.dumps(report))
+    output = tmp_path / "baseline.txt"
+    with pytest.raises(ValueError, match="cannot record timeout"):
+        gvisor.main(["record", str(tmp_path), "--output", str(output)])
+    assert not output.exists()
+    output.write_text("# #582 custom header\n# musl note\n# timeout: eventfd_test:E.A\n")
+    with pytest.raises(ValueError, match="allow_timeout"):
+        gvisor.read_native(output)
+    assert gvisor.main(["record", str(tmp_path), "--output", str(output), "--allow-timeout"]) == 0
+    assert output.read_text().startswith("# #582 custom header\n# musl note\n")
+    assert gvisor.read_native(output, allow_timeout=True) == {"eventfd_test:E.A": "timeout"}
+    report["binaries"]["eventfd_test"]["cases"]["E.A"] = "pass"
+    report["summary"]["not_run"] = 1
+    (tmp_path / "native-report.json").write_text(json.dumps(report))
+    with pytest.raises(ValueError, match="incomplete measurements"):
+        gvisor.native_outcomes(tmp_path)
+    report["summary"] = {}
+    (tmp_path / "native-report.json").write_text(json.dumps(report))
+    assert gvisor.native_outcomes(tmp_path) == {"eventfd_test:E.A": "pass"}
+
+
+def test_native_listed_timeout_keeps_watchdog_without_retry(tmp_path, monkeypatch):
+    calls = []
+
+    def execute(argv, log, timeout_s, **kwargs):
+        calls.append(timeout_s)
+        if "--gtest_list_tests" in argv:
+            return "E.\n  A\n", 0, False
+        return "[==========] Running 1 test from 1 test suite.\n[ RUN      ] E.A\n", -9, True
+
+    monkeypatch.setattr(gvisor, "_execute", execute)
+    monkeypatch.setattr(gvisor, "_execute_case", execute)
+    run = gvisor.run_binary(
+        tmp_path,
+        "eventfd_test",
+        logs=tmp_path / "logs",
+        mode="per-case",
+        baseline={"eventfd_test:E.A": "timeout"},
+    )
+    assert calls == [gvisor.LISTING_TIMEOUT_S, 300]
+    assert run.final_results == {"E.A": Outcome.TIMEOUT}
+    assert not run.retries and not run.errors
+
+
+def test_durations_partial_does_not_require_baseline(tmp_path, capsys):
+    report = gvisor.report_data(
+        ["eventfd_test"],
+        {
+            "eventfd_test": gvisor.Run(
+                {"E.A": Outcome.PASS}, listed={"E.A"}, durations={"E.A": [2.0]}
+            )
+        },
+        2,
+    )
+    path = tmp_path / "gvisor-report.json"
+    path.write_text(json.dumps(report))
+    assert (
+        gvisor.main(
+            ["durations", str(path), "--allow-partial", "--baseline", str(tmp_path / "absent")]
+        )
+        == 0
+    )
+    assert '"eventfd_test": 2.0' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("allow_timeout,expected_status", [(False, 2), (True, 1)])
+def test_native_cli_timeout_policy_and_baseline(
+    tmp_path, monkeypatch, allow_timeout, expected_status
+):
+    monkeypatch.setattr(gvisor.sys, "platform", "linux")
+    monkeypatch.setattr(gvisor.platform, "machine", lambda: "x86_64")
+    monkeypatch.setattr(gvisor, "host_identity", lambda: NATIVE_ENV)
+    (tmp_path / "tests.txt").write_text("eventfd_test\n")
+    (tmp_path / "build-report.json").write_text(json.dumps({"zig_version": "0.15.2"}))
+    baseline = tmp_path / "native.txt"
+    baseline.write_text("# timeout: eventfd_test:E.A\n")
+    calls = []
+
+    def run_binary(*args, **kwargs):
+        calls.append(kwargs)
+        return gvisor.Run({"E.A": Outcome.TIMEOUT}, listed={"E.A"})
+
+    monkeypatch.setattr(gvisor, "run_binary", run_binary)
+    args = ["native", "--root", str(tmp_path)]
+    if allow_timeout:
+        args += ["--allow-timeout", "--baseline", str(baseline)]
+    assert gvisor.main(args) == expected_status
+    assert calls[0]["timeout_s"] == 300
+    assert calls[0]["baseline"] == ({"eventfd_test:E.A": "timeout"} if allow_timeout else {})
+    if not allow_timeout:
+        with pytest.raises(ValueError, match="allow_timeout"):
+            gvisor.main([*args, "--baseline", str(baseline)])
+        assert len(calls) == 1
+
+
+@pytest.mark.parametrize("runner", ["native", "guest"])
+@pytest.mark.parametrize("removed", [False, True])
+@pytest.mark.parametrize("ending", ["exit 0", "exit 7", "kill -TERM $$"])
+@pytest.mark.parametrize("verdict", [False, True, "failure"])
+def test_runners_premature_exit_protocol(tmp_path, monkeypatch, runner, removed, ending, verdict):
+    """Exercise native env/file handling, guest framing and shared classification."""
+    monkeypatch.setenv("GVISOR_PLATFORM_SUPPORT", "bad")
+    monkeypatch.setenv("TEST_PREMATURE_EXIT_FILE", str(tmp_path / "inherited"))
+    binary = "fault_test" if verdict == "failure" else "eventfd_test"
+    case = "FaultTest.InRange" if verdict == "failure" else "E.A"
+    output = GOOD if verdict is True else GOOD.split("[       OK ]")[0]
+    output = output.replace("E.A", case)
+    if verdict == "failure":
+        output += "fault.cc:59: Failure\nExpected: (rip) >= (begin), actual: 0 vs 4096\n"
+    body = (
+        LISTING
+        + f'[ "$GVISOR_PLATFORM_SUPPORT" = "{gvisor.NATIVE_PLATFORM_SUPPORT}" ] || exit 8\n'
+        + '[ -n "$TEST_PREMATURE_EXIT_FILE" ] || exit 9\n'
+        + '[ ! -e "$TEST_PREMATURE_EXIT_FILE" ] || exit 10\n'
+        + ': > "$TEST_PREMATURE_EXIT_FILE"\n'
+        + "cat <<'EOF'\n"
+        + output
+        + "EOF\n"
+        + ('rm "$TEST_PREMATURE_EXIT_FILE"\n' if removed else "")
+        + ending
+        + "\n"
+    )
+    if verdict == "failure":
+        body = body.replace("E.", "FaultTest.").replace("  A", "  InRange")
+    _fake(tmp_path, body)
+    (tmp_path / "cmake/eventfd_test").rename(tmp_path / "cmake" / binary)
+    logs = tmp_path / "logs"
+    if runner == "native":
+        run = gvisor.run_binary(tmp_path, binary, logs=logs, mode="batched")
+    else:
+        # Model the shell's exit/file frame, exercising GuestSession and the
+        # guest runner together. The script integration test checks real env setup.
+        class ScriptMachine:
+            output = ""
+            pos = 0
+
+            def send_line(self, line):
+                self.output += line + "\n"
+                if line.startswith("linux "):
+                    self.output += "\nGVISOR_READY\n"
+                    return
+                cmd, token, *_ = line.split()
+                listing = "FaultTest.\n  InRange\n" if verdict == "failure" else "E.\n  A\n"
+                text = listing if cmd == "LIST" else output
+                code = (
+                    0 if cmd == "LIST" or ending == "exit 0" else 7 if ending == "exit 7" else 143
+                )
+                marker = f"\nGVISOR_NORMAL_EXIT {token}\n" if removed else ""
+                self.output += (
+                    f"\nGVISOR_BEGIN {token}\n{text}{marker}\nGVISOR_END {token} {code} 0\n"
+                )
+
+            def expect(self, pattern, timeout):
+                match = re.compile(pattern).search(self.output, self.pos)
+                assert match, self.output
+                self.pos = match.end()
+                return match
+
+        session = gvisor_guest.GuestSession(ScriptMachine()).start()
+        run = gvisor_guest.run_guest_binary(session.execute, binary, logs=logs)
+    expected = (
+        Outcome.FAIL
+        if verdict == "failure" and ending == "exit 0"
+        else Outcome.PASS
+        if verdict is True or (verdict is False and removed and ending == "exit 0")
+        else Outcome.ERROR
+    )
+    assert run.results == {case: expected}
+    assert bool(run.errors) == (verdict is True and ending != "exit 0")
+    assert not (tmp_path / "inherited").exists()
+
+
+@pytest.mark.parametrize("code", [0, 1, 139, -11])
+def test_premature_exit_evidence_does_not_change_socket_verdicts(code):
+    # SAMPLE includes PASS, FAIL and SKIP from socket/eventfd cases.
+    assert gvisor.parse(SAMPLE, exit_code=code, normal_exit=True) == gvisor.parse(
+        SAMPLE, exit_code=code
+    )
+
+
+def test_premature_exit_evidence_requires_run_and_cannot_override_timeout():
+    assert not gvisor.parse("", exit_code=0, normal_exit=True).results
+    run = gvisor.parse(GOOD.split("[       OK ]")[0], exit_code=0, timed_out=True, normal_exit=True)
+    assert run.results == {"E.A": Outcome.TIMEOUT}
+
+
+@pytest.mark.parametrize("code", [1, -11])
+def test_premature_exit_evidence_cannot_override_nonzero_exit(code):
+    run = gvisor.parse(GOOD.split("[       OK ]")[0], exit_code=code, normal_exit=True)
+    assert run.results == {"E.A": Outcome.ERROR}
+
+
+@pytest.mark.parametrize(
+    "marker", ["fault.cc:59: Failure", "[  FAILED  ] E.A", "SetUpTestSuite or TearDownTestSuite"]
+)
+@pytest.mark.parametrize("normal_exit", [False, True])
+def test_unfinished_case_retains_failure_markers(marker, normal_exit):
+    run = gvisor.parse(GOOD.split("[       OK ]")[0] + marker, exit_code=0, normal_exit=normal_exit)
+    assert run.results == {"E.A": Outcome.FAIL}
+
+
+@pytest.mark.parametrize("normal_exit", [False, True])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_unfinished_failure_cannot_mask_crash_or_timeout(normal_exit, timed_out):
+    run = gvisor.parse(
+        GOOD.split("[       OK ]")[0] + "fault.cc:59: Failure\n",
+        exit_code=-11,
+        timed_out=timed_out,
+        normal_exit=normal_exit,
+    )
+    outcome = Outcome.TIMEOUT if timed_out else Outcome.ERROR
+    assert run.results == {"E.A": outcome}
+    assert not run.errors
+    for xfail in ({}, {"eventfd_test:E.A": gvisor.Xfail("known failure", 582)}):
+        problems = gvisor.compare("eventfd_test", run, {"eventfd_test:E.A": "fail"}, xfail)
+        assert any(f"got {outcome.value}" in problem for problem in problems)
+        assert gvisor._needs_retry(outcome, xfail.get("eventfd_test:E.A"), "fail") == timed_out
+        assert ("missing retry: eventfd_test:E.A" in problems) == timed_out

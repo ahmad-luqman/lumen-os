@@ -1712,6 +1712,43 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `gvisor.build_rules`/`Rule` parse the pinned BUILD vocabulary, rejecting
   unknown expressions/attributes; 34 socket/epoll/eventfd/timerfd source
   closures use object libraries to retain parameterized registrations.
+  #582 adds an opt-in `GVISOR_TEST_SUITE=mm` profile in
+  `build/gvisor-mm-tests`: 17 binaries, grouped by family in `gvisor.MM_BINARIES`.
+  Alongside mmap (including mprotect cases), mremap, madvise, memfd, sigaction,
+  sigprocmask, sigreturn and sigtimedwait, the offline static build now includes
+  msync, mlock, munmap, exceptions, fault, inotify, rlimits, splice and sendfile
+  (all names end in `_test`). Dropped candidates: `sigiret_test` has no target
+  in the pinned BUILD; `prctl_test` has unsupported BUILD `data` for
+  `//test/cmd/test_app`, accessed via RunfilePath; `sigaltstack_test` has
+  unsupported BUILD `data` for its `sigaltstack_check` RunfilePath helper.
+  Selected-target failures make the image builder reject the build.
+  The default 34-target profile
+  and its measured reference stay separate. `GVISOR_DIR=build/gvisor-mm-tests
+  tools/mkrootfs-gvisor.sh build/alpine-gvisor-mm.ext4` stages the mm image.
+  `tools/run-gvisor-mm-native.sh [output.txt]` runs the existing per-case,
+  root/netns reference path on x86-64 Linux, then records the complete
+  result (default `tests/conformance/gvisor-mm-native.txt`). The committed
+  17-binary reference was recorded by run 46608659429: 498 passes,
+  three failures, five skips and one timeout across 507 cases. Static musl
+  retries EINTR in sigtimedwait, so NullTimeoutReturnsEINTR times out.
+  Annotated outcomes are not passes. The mm-reference job records even after
+  a case timeout, rejects harness errors/incomplete runs, and gates all outcomes
+  against this committed reference. Only the mm native/record invocations
+  opt in with `--allow-timeout`; the committed `--baseline` suppresses native
+  retries of listed timeouts while retaining the 300 s watchdog. On a runner
+  with the pinned sources/toolchain, first run
+  `GVISOR_TEST_SUITE=mm tools/build-gvisor-tests.sh`, then
+  `sudo -E tools/run-gvisor-mm-native.sh`; preserve `build/gvisor-mm-tests/`
+  manifests, reports and logs as the reference artifact. This script is the
+  #465 native workflow's opt-in mm equivalent; it performs no downloads.
+  `test_conformance.py::test_gvisor_mm_suite` shares the socket scenario's
+  per-case execution/reporting and `LUMEN_GVISOR_BINARIES` selector, uses the
+  separate image/reference, and has no assumed xfails. It is an ungated
+  spike (opt in with `LUMEN_GVISOR_MM=1`). The local TCG Lumen run at
+  `c76f5ccd` measured 282 of 507 cases passing (per-binary results on #579);
+  it remains ungated until D5 writes the xfail list. `test_gvisor_mm.py`
+  checks offline profile selection/closure retention, static ELF metadata,
+  native-script failure propagation, and scenario routing/missing reference.
   The adapter preserves gtest/Abseil initialization and SIGPIPE masking
   without Benchmark or Bazel runfiles. `tests.txt`, `not-built.txt` and
   `build-report.json` record binaries, omissions, sizes, hashes, build time,
@@ -1720,7 +1757,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `run_binary` in batched or per-case mode. The reference runs each exact case
   as root in its own process and network namespace (`unshare --net`, with
   `lo` up), matching gVisor test/runner and a fresh Lumen boot. Retries also
-  get fresh namespaces. This isolates
+  get fresh namespaces. Both runners set `GVISOR_PLATFORM_SUPPORT` to the pinned
+  native capability string, so Lumen gaps fail instead of skipping. Each attempt
+  gets a fresh `TEST_PREMATURE_EXIT_FILE`; absence after exit 0 is saved in a
+  `.log.normal-exit` sidecar (guest: a token-bound serial marker before cleanup).
+  A RUN without a verdict passes only with that evidence, exit 0 and no printed
+  failure. Printed failures win; otherwise timeouts, crashes and nonzero exits
+  remain errors/timeouts. Printed verdicts, including
+  the socket suite's verdicts, keep their existing classification. This isolates
   socket state and stress tests' reductions of `ip_local_port_range`; failed
   namespace setup is fatal, with no fallback to the host network. Its watchdog
   allows 300 s per case (the guest runner uses 60 s, or 15 s in
@@ -1737,6 +1781,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   allow FAIL (`fail`), SKIP (`skip`), single-attempt TIMEOUT (`timeout`), or
   PASS/FAIL/TIMEOUT (`flaky`), each with a reason and issue. `compare` requires
   every baseline pass minus xfails; annotated native skips may skip or pass.
+  Native timeouts accept PASS/FAIL/SKIP/TIMEOUT (never ERROR), use `GUEST_LISTED_TIMEOUT_S` (15 s) as the
+  guest watchdog without retry, and are charged once in duration estimates.
   `check_xfail_binaries` checks the entire list against `tests.txt` before
   per-binary comparison. Explicit resume filters contain only remaining cases
   so a long positive list is never doubled by exclusions.

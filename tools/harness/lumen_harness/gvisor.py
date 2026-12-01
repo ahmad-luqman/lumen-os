@@ -1,11 +1,15 @@
 """Pinned gVisor build helpers and complete, resumable native gtest reports.
 
 Case IDs are binary:Suite.Case/parameter. A per-case watchdog (300 s native,
-60 s guest, 15 s guest for cases listed as `timeout`) bounds each case, not
-the binary. Every TIMEOUT not listed as `timeout`, and every `flaky` FAIL,
+60 s guest, 15 s guest for xfail or native cases listed as `timeout`) bounds
+each case, not the binary. Every TIMEOUT not listed as `timeout`, and every `flaky` FAIL,
 retries once and the retry decides; cases listed as `timeout` run once without
 retry. Crashes are ERROR outcomes and never excused. Listing has its own 120 s
-budget. Xfails accept an optional fail (default), skip, timeout or flaky kind
+budget. Both runners advertise native platform capabilities and use gtest's
+TEST_PREMATURE_EXIT_FILE protocol: an unfinished case passes only on exit 0
+with that file absent and no printed failure. Printed verdicts retain their
+existing classification.
+Xfails accept an optional fail (default), skip, timeout or flaky kind
 before the required reason and issue.
 """
 
@@ -34,6 +38,37 @@ from . import BUILD_DIR, REPO_ROOT
 from .libctest import kill_group, wait_group_gone
 
 BUILD = BUILD_DIR / "gvisor-tests"
+# Native capabilities from test/runner/defs.bzl and tools/bazeldefs/platforms.bzl
+# at pinned gVisor cc5b7474bf134432a4f41a47d37022fc4f05ede6. Lumen is also a
+# real kernel: capability gaps must be failures, not platform-induced skips.
+NATIVE_PLATFORM_SUPPORT = (
+    "32BIT:TRUE,ALIGNMENT_CHECK:TRUE,INT3:TRUE,MULTIPROCESS:TRUE,VSYSCALL:TRUE"
+)
+SOCKET_BINARY_COUNT = 34
+# #582 drops: sigiret_test has no target in the pinned BUILD.
+# prctl_test: unsupported BUILD data=["//test/cmd/test_app"], used via RunfilePath.
+# sigaltstack_test: unsupported BUILD data helper sigaltstack_check via RunfilePath.
+# mprotect cases live in mmap.cc and are included through mmap_test.
+MM_BINARIES = {
+    "mmap_test": "mm",
+    "mremap_test": "mm",
+    "madvise_test": "mm",
+    "memfd_test": "mm",
+    "sigaction_test": "signal",
+    "sigprocmask_test": "signal",
+    "sigreturn_test": "signal",
+    "sigtimedwait_test": "signal",
+    "msync_test": "mm",
+    "mlock_test": "mm",
+    "munmap_test": "mm",
+    "exceptions_test": "signal",
+    "fault_test": "mm",
+    "inotify_test": "fs",
+    "rlimits_test": "process",
+    "splice_test": "fs",
+    "sendfile_test": "fs",
+}
+
 IMAGE = BUILD_DIR / "alpine-gvisor.ext4"
 XFAIL_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-xfail.txt"
 NATIVE_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-native.txt"
@@ -43,8 +78,8 @@ CASE_TIMEOUT_S = 300
 # 46257585086), while bounding genuinely hung cases even with the single retry.
 GUEST_CASE_TIMEOUT_S = 60
 # Shorter guest watchdog for cases explicitly listed as `timeout` in
-# gvisor-xfail.txt (#550). Safe under CLAUDE.md's busy-host rule: a slower
-# host can only turn a listed timeout into the same listed TIMEOUT outcome,
+# gvisor-xfail.txt (#550) or the native reference. Safe under CLAUDE.md's
+# busy-host rule: a slower host can only turn a listed timeout into the same listed TIMEOUT outcome,
 # never into a red failure, so this is a cost bound rather than a correctness
 # ceiling. A listed case that starts passing once its tracking issue lands
 # (e.g. splice(2) #535, ~1 s natively) still finishes well inside 15 s and
@@ -177,11 +212,25 @@ class Run:
 
 
 def parse(
-    text: str, *, exit_code: int, listed: Iterable[str] | None = None, timed_out: bool = False
+    text: str,
+    *,
+    exit_code: int,
+    listed: Iterable[str] | None = None,
+    timed_out: bool = False,
+    normal_exit: bool = False,
 ) -> Run:
-    """Retain verdicts and protocol errors, including failures outside cases."""
+    """Retain verdicts and protocol errors, including failures outside cases.
+
+    `normal_exit` is runner evidence that TEST_PREMATURE_EXIT_FILE was absent
+    after exit, never inferred from gtest output. It only affects an active
+    case without a verdict. For that case, precedence is: watchdog -> TIMEOUT,
+    nonzero exit (including signal codes) -> ERROR, printed failure -> FAIL,
+    normal_exit -> PASS, otherwise -> ERROR. Googletest silently skips creating
+    the file if fopen fails, so absence cannot override a printed failure.
+    """
     results, errors = {}, []
     active = None
+    active_failed = False
     announced = finished = None
     for raw in text.splitlines():
         line = _ANSI.sub("", raw).rstrip()
@@ -195,6 +244,7 @@ def parse(
             if m[1] in results:
                 errors.append(f"duplicate case: {m[1]}")
             active = m[1]
+            active_failed = False
         elif m := _END.fullmatch(line):
             name = m[2]
             if active != name or finished is not None:
@@ -207,16 +257,32 @@ def parse(
                 errors.append("out-of-order or duplicate run footer")
             finished = int(m[1])
         elif "SetUpTestSuite or TearDownTestSuite" in line:
+            active_failed |= active is not None
             errors.append(f"suite failure outside a case: {line}")
-        elif line.endswith(": Failure") and active is None:
-            errors.append(f"assertion outside a case: {line}")
+        elif line.endswith(": Failure"):
+            if active is None:
+                errors.append(f"assertion outside a case: {line}")
+            else:
+                active_failed = True
         elif line.startswith(("[ RUN", "[       OK", "[==========]")):
             errors.append(f"malformed gtest record: {line}")
         elif line.startswith(("[  FAILED  ]", "[  SKIPPED ]")) and finished is None:
+            active_failed |= active is not None and line.startswith("[  FAILED  ]")
             errors.append(f"terminal record without duration: {line}")
     interrupted = active is not None
     if interrupted:
-        results.setdefault(active, Outcome.TIMEOUT if timed_out else Outcome.ERROR)
+        results.setdefault(
+            active,
+            Outcome.TIMEOUT
+            if timed_out
+            else Outcome.ERROR
+            if exit_code != 0
+            else Outcome.FAIL
+            if active_failed
+            else Outcome.PASS
+            if normal_exit
+            else Outcome.ERROR,
+        )
     elif timed_out:
         errors.append("watchdog expired outside a case")
     if not interrupted and not timed_out:
@@ -293,14 +359,14 @@ def check_xfail_binaries(root: Path, xfail: Mapping[str, Xfail]) -> None:
     check_xfail_binary_names(read_tests(root), xfail)
 
 
-def _listed_timeout(entry: Xfail | None) -> bool:
-    """Whether `entry` marks a known timeout that runs once without retry (#550)."""
-    return entry is not None and entry.kind == "timeout"
+def _listed_timeout(entry: Xfail | None, native: str | None = None) -> bool:
+    """Whether the xfail or native reference marks a known timeout (no retry)."""
+    return native == "timeout" or (entry is not None and entry.kind == "timeout")
 
 
-def _needs_retry(outcome: Outcome, entry: Xfail | None) -> bool:
+def _needs_retry(outcome: Outcome, entry: Xfail | None, native: str | None = None) -> bool:
     if outcome is Outcome.TIMEOUT:
-        return not _listed_timeout(entry)
+        return not _listed_timeout(entry, native)
     return outcome is Outcome.FAIL and entry is not None and entry.kind == "flaky"
 
 
@@ -312,8 +378,11 @@ def compare(
     Required retries decide the verdict. Neither ERROR nor missing attempts
     can be covered by any expectation kind. Baseline failures impose no pass
     requirement, but must still produce a non-error, non-timeout verdict.
+    Native timeouts accept any non-error verdict and need no timeout retry.
     """
-    reference = read_native(baseline) if isinstance(baseline, Path) else baseline
+    reference = (
+        read_native(baseline, allow_timeout=True) if isinstance(baseline, Path) else baseline
+    )
     reference = {k: v for k, v in reference.items() if k.startswith(binary + ":")}
     xfail = {k: v for k, v in xfail.items() if k.startswith(binary + ":")}
     problems = list(run.errors)
@@ -323,7 +392,9 @@ def compare(
     problems += [f"unexpected case: {name}" for name in sorted(got.keys() - reference.keys())]
     problems += [f"stale xfail: {name}" for name in sorted(xfail.keys() - reference.keys())]
     for case, first in run.results.items():
-        required = _needs_retry(first, xfail.get(f"{binary}:{case}"))
+        required = _needs_retry(
+            first, xfail.get(f"{binary}:{case}"), reference.get(f"{binary}:{case}")
+        )
         if required and case not in run.retries:
             problems.append(f"missing retry: {binary}:{case}")
         elif case in run.retries and not required:
@@ -336,6 +407,7 @@ def compare(
                 "pass": {Outcome.PASS},
                 "skip": {Outcome.PASS, Outcome.SKIP},
                 "fail": {Outcome.PASS, Outcome.FAIL, Outcome.SKIP},
+                "timeout": {Outcome.PASS, Outcome.FAIL, Outcome.SKIP, Outcome.TIMEOUT},
             }[reference[name]]
         if got[name] not in allowed:
             problems.append(
@@ -359,7 +431,9 @@ def compare_binaries(
     ordered = list(selected)
     if not ordered or len(set(ordered)) != len(ordered):
         raise ValueError("selected binaries must be non-empty and unique")
-    reference = read_native(baseline) if isinstance(baseline, Path) else baseline
+    reference = (
+        read_native(baseline, allow_timeout=True) if isinstance(baseline, Path) else baseline
+    )
     xfail_map = dict(xfail)
     problems: list[str] = []
     for binary in ordered:
@@ -432,12 +506,21 @@ class _LaunchError(OSError):
     """Raised when spawning the child process in `_execute` itself fails."""
 
 
+def normal_exit_file(log: Path) -> Path:
+    """Sidecar evidence captured before the runner cleans its temporary directory."""
+    return log.with_suffix(log.suffix + ".normal-exit")
+
+
 def _execute(
     argv: list[str], log: Path, timeout_s: float, *, cases: bool = False
 ) -> tuple[str, int, bool]:
     env = {k: v for k, v in os.environ.items() if not k.startswith(("GTEST_", "GVISOR_", "TEST_"))}
+    env["GVISOR_PLATFORM_SUPPORT"] = NATIVE_PLATFORM_SUPPORT
+    normal_exit_file(log).unlink(missing_ok=True)
     with tempfile.TemporaryDirectory(prefix="gvisor-") as tmp, log.open("wb") as output:
         env["TEST_TMPDIR"] = str(Path(tmp).resolve())
+        premature = Path(tmp).resolve() / "premature-exit"
+        env["TEST_PREMATURE_EXIT_FILE"] = str(premature)
         try:
             proc = subprocess.Popen(
                 argv,
@@ -506,6 +589,8 @@ def _execute(
                 if queue is not None:
                     queue.close()
             wait_group_gone(proc.pid)
+        if proc.returncode == 0 and not timed_out and not premature.exists():
+            normal_exit_file(log).touch()
     return log.read_text(errors="replace"), proc.returncode, timed_out
 
 
@@ -615,7 +700,13 @@ def _retry(
     finally:
         if durations is not None:
             durations.setdefault(case, []).append(round(time.monotonic() - started, 3))
-    retry = parse(text, exit_code=code, listed={case}, timed_out=timed_out)
+    retry = parse(
+        text,
+        exit_code=code,
+        listed={case},
+        timed_out=timed_out,
+        normal_exit=normal_exit_file(log).exists(),
+    )
     errors.extend(retry.errors)
     # A retry that never reaches RUN must not fall back to the
     # original outcome (or become an excusable missing result).
@@ -632,6 +723,7 @@ def run_binary(
     filters: dict[str, set[str]] | None = None,
     xfail: dict[str, Xfail] | None = None,
     mode: str = "batched",
+    baseline: Mapping[str, str] | None = None,
 ) -> Run:
     """Isolate per-case processes and networking; batched runs share networking.
 
@@ -684,7 +776,13 @@ def run_binary(
             if mode == "per-case":
                 only_case = next(iter(selected))
                 durations[only_case] = [round(time.monotonic() - case_started, 3)]
-            run = parse(text, exit_code=code, listed=selected, timed_out=timed_out)
+            run = parse(
+                text,
+                exit_code=code,
+                listed=selected,
+                timed_out=timed_out,
+                normal_exit=normal_exit_file(logs / f"{binary}.{attempt}.log").exists(),
+            )
             errors.extend(run.errors)
             for case, verdict in run.results.items():
                 if case in results:
@@ -693,7 +791,11 @@ def run_binary(
             if errors:
                 break
             for case, verdict in run.results.items():
-                if _needs_retry(verdict, (xfail or {}).get(f"{binary}:{case}")):
+                if _needs_retry(
+                    verdict,
+                    (xfail or {}).get(f"{binary}:{case}"),
+                    (baseline or {}).get(f"{binary}:{case}"),
+                ):
                     _retry(
                         lambda c, log_path: _execute_case(
                             [*argv, "--gtest_filter=" + c], log_path, timeout_s, mode=mode
@@ -766,7 +868,7 @@ def report_data(
     }
 
 
-def native_outcomes(root: Path) -> dict[str, str]:
+def native_outcomes(root: Path, *, allow_timeout: bool = False) -> dict[str, str]:
     """Reject incomplete artifacts before recording or comparing a baseline."""
     binaries = set(read_tests(root))
     if (
@@ -777,6 +879,9 @@ def native_outcomes(root: Path) -> dict[str, str]:
     report = json.loads((root / "native-report.json").read_text())
     if report.get("schema") != 3 or set(report["binaries"]) != binaries:
         raise ValueError("native reference has unmeasured binaries or an old report schema")
+    summary = report.get("summary", {})
+    if any(summary.get(key) for key in ("errors", "not_run", "unmeasured", "error")):
+        raise ValueError("native reference has errors or incomplete measurements")
     environment = report.get("environment", {})
     if environment.get("netns") != "per-case":
         raise ValueError("native reference requires netns=per-case")
@@ -807,21 +912,26 @@ def native_outcomes(root: Path) -> dict[str, str]:
             raise ValueError(f"{name}: incomplete or erroneous native run: {run['errors']}")
         for case, outcome in cases.items():
             key = f"{name}:{case}"
-            if not _ID.fullmatch(key) or outcome not in ("pass", "fail", "skip"):
+            if not _ID.fullmatch(key) or outcome not in (
+                {"pass", "fail", "skip", "timeout"} if allow_timeout else {"pass", "fail", "skip"}
+            ):
                 raise ValueError(f"{key}: cannot record {outcome}")
             outcomes[key] = outcome
     return outcomes
 
 
-def format_native(outcomes: Mapping[str, str]) -> str:
-    """Passes are bare IDs; skips/failures are annotated and compared too."""
-    return "# #454 full native reference; annotated skips/failures are not passes.\n" + "".join(
+def format_native(
+    outcomes: Mapping[str, str],
+    header: str = "# #454 full native reference; annotated skips/failures/timeouts are not passes.\n",
+) -> str:
+    """Passes are bare IDs; skips/failures/timeouts are annotated and compared too."""
+    return header + "".join(
         (name if outcome == "pass" else f"# {outcome}: {name}") + "\n"
         for name, outcome in sorted(outcomes.items())
     )
 
 
-def read_native(path: Path) -> dict[str, str]:
+def read_native(path: Path, *, allow_timeout: bool = False) -> dict[str, str]:
     outcomes = {}
     try:
         text = path.read_text()
@@ -829,15 +939,17 @@ def read_native(path: Path) -> dict[str, str]:
         raise ValueError(f"missing {path.name}; re-record with:\n{RECORD_COMMAND}") from error
     for line in text.splitlines():
         outcome = "pass"
-        if line.startswith(("# skip: ", "# fail: ")):
+        if line.startswith(("# skip: ", "# fail: ", "# timeout: ")):
             prefix, line = line.split(": ", 1)
             outcome = prefix[2:]
         elif not line or line.startswith("#"):
-            if re.match(r"#\s*(?:skip|fail)\b", line, re.IGNORECASE):
+            if re.match(r"#\s*(?:skip|fail|timeout)\b", line, re.IGNORECASE):
                 raise ValueError(f"malformed native annotation: {line}")
             continue
         if not _ID.fullmatch(line) or line in outcomes:
             raise ValueError(f"invalid or duplicate native case: {line}")
+        if outcome == "timeout" and not allow_timeout:
+            raise ValueError("native timeout requires explicit allow_timeout")
         outcomes[line] = outcome
     if not outcomes:
         raise ValueError("empty native reference")
@@ -959,10 +1071,17 @@ def binary_durations(
     every binary in `baseline` unless `allow_partial` is set. When `xfail` is
     supplied, each case listed as `timeout` is charged once at
     `listed_timeout_s` instead of its measured attempt sum (for pre-#550
-    reports).
+    reports). Native timeouts are also charged once at `listed_timeout_s`.
     """
     if listed_timeout_s <= 0 or not math.isfinite(listed_timeout_s):
         raise ValueError("listed_timeout_s must be finite and positive")
+    reference = (
+        {}
+        if allow_partial and isinstance(baseline, Path) and not baseline.exists()
+        else read_native(baseline, allow_timeout=True)
+        if isinstance(baseline, Path)
+        else baseline
+    )
     report_files: list[Path] = []
     for raw_path in paths:
         path = Path(raw_path)
@@ -1020,7 +1139,7 @@ def binary_durations(
                 ):
                     raise ValueError(f"{report_file}: {binary}:{case}: invalid durations")
                 entry = xfail.get(f"{binary}:{case}") if xfail is not None else None
-                if _listed_timeout(entry):
+                if _listed_timeout(entry, reference.get(f"{binary}:{case}")):
                     total += float(listed_timeout_s)
                 else:
                     total += sum(float(t) for t in attempts)
@@ -1029,7 +1148,6 @@ def binary_durations(
     if not totals:
         raise ValueError("reports contained no measured binaries")
     if not allow_partial:
-        reference = read_native(baseline) if isinstance(baseline, Path) else baseline
         expected_binaries = {case.split(":", 1)[0] for case in reference}
         missing_binaries = sorted(expected_binaries - totals.keys())
         if missing_binaries:
@@ -1054,17 +1172,39 @@ def main(argv: list[str] | None = None) -> int:
     native.add_argument("--case-timeout", type=float, default=CASE_TIMEOUT_S)
     native.add_argument("--listing-timeout", type=float, default=LISTING_TIMEOUT_S)
     native.add_argument("--mode", choices=("batched", "per-case"), default="per-case")
+    native.add_argument("--allow-timeout", action="store_true")
+    native.add_argument("--baseline", type=Path)
     record = sub.add_parser("record")
+    record.add_argument("--allow-timeout", action="store_true")
     record.add_argument("artifact", type=Path)
     record.add_argument("--output", type=Path, required=True)
     durations_cmd = sub.add_parser("durations")
     durations_cmd.add_argument("reports", nargs="+", type=Path)
+    durations_cmd.add_argument("--baseline", type=Path, default=NATIVE_FILE)
     durations_cmd.add_argument("--xfail", type=Path, default=None)
     durations_cmd.add_argument("--listed-timeout", type=float, default=GUEST_LISTED_TIMEOUT_S)
     durations_cmd.add_argument("--allow-partial", action="store_true")
     args = parser.parse_args(argv)
     if args.command == "record":
-        args.output.write_text(format_native(native_outcomes(args.artifact)))
+        header_source = (
+            args.output
+            if args.output.exists()
+            else (
+                NATIVE_FILE.with_name("gvisor-mm-native.txt") if args.allow_timeout else NATIVE_FILE
+            )
+        )
+        header = ""
+        for line in header_source.read_text().splitlines():
+            if not line.startswith("#") or re.match(r"# (skip|fail|timeout):", line):
+                break
+            header += line + "\n"
+        if not args.allow_timeout:
+            header = (
+                "# #454 full native reference; annotated skips/failures/timeouts are not passes.\n"
+            )
+        args.output.write_text(
+            format_native(native_outcomes(args.artifact, allow_timeout=args.allow_timeout), header)
+        )
         return 0
     if args.command == "durations":
         xfail = load_xfail(args.xfail) if args.xfail is not None else None
@@ -1075,12 +1215,14 @@ def main(argv: list[str] | None = None) -> int:
                     xfail=xfail,
                     listed_timeout_s=args.listed_timeout,
                     allow_partial=args.allow_partial,
+                    baseline=args.baseline,
                 )
             )
         )
         return 0
     if sys.platform != "linux" or platform.machine() not in ("x86_64", "AMD64"):
         parser.error("native reference execution requires x86-64 Linux")
+    baseline = read_native(args.baseline, allow_timeout=args.allow_timeout) if args.baseline else {}
     binaries, runs = read_tests(args.root), {}
     environment = {
         **host_identity(),
@@ -1108,6 +1250,7 @@ def main(argv: list[str] | None = None) -> int:
                 timeout_s=args.case_timeout,
                 listing_timeout_s=args.listing_timeout,
                 mode=args.mode,
+                baseline=baseline,
             )
             report = save()
             for error in runs[name].errors:
@@ -1119,6 +1262,10 @@ def main(argv: list[str] | None = None) -> int:
             "unmeasured binaries: " + (", ".join(report["summary"]["unmeasured"]) or "none"),
             flush=True,
         )
+    if not args.allow_timeout and any(
+        Outcome.TIMEOUT in r.final_results.values() for r in runs.values()
+    ):
+        return 2
     return int(
         any(
             r.errors

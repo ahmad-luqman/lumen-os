@@ -4,11 +4,13 @@ on:
   pull_request:
     paths:
       - 'tools/*gvisor*'
+      - 'tools/run-gvisor-mm-native.sh'
       - 'tools/harness/lumen_harness/gvisor.py'
       - 'tools/harness/lumen_harness/libctest.py'
       - 'tools/fetch-zig.sh'
       - 'tools/harness/lumen_harness/__init__.py'
       - 'tests/harness/test_gvisor.py'
+      - 'tests/harness/test_gvisor_mm.py'
       - 'tests/conformance/gvisor-*'
       - '.github/workflows/gvisor-reference.yml'
   workflow_dispatch:
@@ -85,4 +87,76 @@ jobs:
             build/gvisor-tests/configure.log
             build/gvisor-tests/logs
             build/gvisor-tests/native
+          if-no-files-found: warn
+
+  mm-reference:
+    runs-on: ubuntu-24.04
+    # Run 46613204987: build 190 s, native 344 s, job 10m09s.
+    # 17-binary run 46608659429: build 198 s, native 349 s, job 10m03s.
+    timeout-minutes: 45
+    env:
+      GVISOR_TEST_JOBS: '2'
+      LUMEN_GVISOR_MM_REFERENCE: '1'
+    steps:
+      # Action refs match ci.yml.
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.3.2
+      - name: Install standalone build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build util-linux iproute2
+      - name: Restore git source objects and pinned zig
+        id: sources
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            build/gvisor-sources/
+            build/deps/zig
+          key: gvisor-${{ runner.os }}-${{ hashFiles('tools/fetch-gvisor-tests.sh', 'tools/fetch-zig.sh') }}
+      - name: Fetch and verify pinned sources
+        id: fetch
+        timeout-minutes: 15
+        run: make deps-zig && tools/fetch-gvisor-tests.sh
+      - name: Save verified sources before building
+        if: steps.sources.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            build/gvisor-sources/
+            build/deps/zig
+          key: ${{ steps.sources.outputs.cache-primary-key }}
+      - name: Cross-build the mm subset
+        id: build
+        timeout-minutes: 15
+        run: GVISOR_TEST_SUITE=mm tools/build-gvisor-tests.sh
+      # Match the socket reference: root, a fresh process and netns per case.
+      - name: Record the full native mm subset
+        id: native
+        timeout-minutes: 30
+        run: |
+          reference_python=$(uv run --frozen python -c 'import sys; print(sys.executable)')
+          native_status=0
+          sudo -E env PYTHONPATH=tools/harness "$reference_python" -m lumen_harness.gvisor native --root build/gvisor-mm-tests --mode per-case --allow-timeout --baseline tests/conformance/gvisor-mm-native.txt || native_status=$?
+          [[ $native_status -le 1 ]] || exit "$native_status"
+      # record rejects errors, not_run, unmeasured and ERROR outcomes.
+      - name: Record measured mm outcomes
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          reference_python=$(uv run --frozen python -c 'import sys; print(sys.executable)')
+          sudo -E env PYTHONPATH=tools/harness "$reference_python" -m lumen_harness.gvisor record build/gvisor-mm-tests --output build/gvisor-mm-tests/gvisor-mm-native.txt --allow-timeout
+      - name: Gate on the recorded full native mm set
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: uv run --frozen pytest tests/harness/test_gvisor.py tests/harness/test_gvisor_mm.py tests/harness/test_ci_config.py -v --junitxml=build/gvisor-mm-tests/reference.xml
+      - name: Upload mm build findings and every gtest attempt
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: gvisor-mm-reference
+          path: |
+            build/gvisor-mm-tests/*.json
+            build/gvisor-mm-tests/*.txt
+            build/gvisor-mm-tests/*.xml
+            build/gvisor-mm-tests/configure.log
+            build/gvisor-mm-tests/logs
+            build/gvisor-mm-tests/native
           if-no-files-found: warn

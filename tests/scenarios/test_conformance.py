@@ -153,20 +153,79 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts, request, pytestconfig):
     write their report and check the selected binaries, then skip so they
     cannot record a green heavy-tier pass.
     """
-    if not gvisor.IMAGE.is_file():
-        if os.environ.get("CI") and sys.platform == "linux":
-            pytest.fail("build/alpine-gvisor.ext4 is missing: CI runs `make rootfs-gvisor` first")
-        pytest.skip("no build/alpine-gvisor.ext4 (run `make gvisor-tests rootfs-gvisor`)")
+    _run_gvisor_suite(
+        boot,
+        tmp_path,
+        artifacts,
+        request,
+        pytestconfig,
+        image=gvisor.IMAGE,
+        build=gvisor.BUILD,
+        native=gvisor.NATIVE_FILE,
+        xfail=gvisor.load_xfail(gvisor.XFAIL_FILE),
+        expected_count=gvisor.SOCKET_BINARY_COUNT,
+    )
 
-    baseline = gvisor.read_native(gvisor.NATIVE_FILE)
-    xfail = gvisor.load_xfail(gvisor.XFAIL_FILE)
-    disk = copy_dev_rootfs(tmp_path, src=gvisor.IMAGE, name="alpine-gvisor.ext4")
+
+@pytest.mark.heavy
+@pytest.mark.skipif(
+    not os.environ.get("LUMEN_GVISOR_MM"), reason="#582 spike: set LUMEN_GVISOR_MM=1"
+)
+def test_gvisor_mm_suite(boot, tmp_path, artifacts, request, pytestconfig):
+    """#582 spike: measure the mm/signal subset against the lead's native reference.
+
+    Build with GVISOR_TEST_SUITE=mm tools/build-gvisor-tests.sh, then stage
+    with GVISOR_DIR=build/gvisor-mm-tests tools/mkrootfs-gvisor.sh
+    build/alpine-gvisor-mm.ext4. The native baseline is committed. With
+    xfail={} this is expected to fail until D5 writes the xfail list. Re-record
+    on Linux with tools/run-gvisor-mm-native.sh. The existing
+    LUMEN_GVISOR_BINARIES selector and per-case reports apply unchanged.
+    Opt in with LUMEN_GVISOR_MM=1; Lumen has been measured but remains ungated.
+    """
+    _run_gvisor_suite(
+        boot,
+        tmp_path,
+        artifacts,
+        request,
+        pytestconfig,
+        image=gvisor.IMAGE.with_name("alpine-gvisor-mm.ext4"),
+        build=gvisor.BUILD.with_name("gvisor-mm-tests"),
+        native=gvisor.NATIVE_FILE.with_name("gvisor-mm-native.txt"),
+        xfail={},
+        expected_count=len(gvisor.MM_BINARIES),
+        allow_native_timeout=True,
+    )
+
+
+def _run_gvisor_suite(
+    boot,
+    tmp_path,
+    artifacts,
+    request,
+    pytestconfig,
+    *,
+    image,
+    build,
+    native,
+    xfail,
+    expected_count,
+    allow_native_timeout=False,
+):
+    if not image.is_file():
+        if os.environ.get("CI") and sys.platform == "linux":
+            pytest.fail(f"{image} is missing: build the selected gVisor image first")
+        pytest.skip(f"no {image}; build the selected gVisor image first")
+
+    if not native.is_file():
+        pytest.fail(f"missing {native}: re-record the native reference on Linux")
+    baseline = gvisor.read_native(native, allow_timeout=allow_native_timeout)
+    disk = copy_dev_rootfs(tmp_path, src=image, name=image.name)
     image_tests = [
         line.strip() for line in debugfs(disk, "cat /gvisor/tests.txt").splitlines() if line.strip()
     ]
-    assert len(image_tests) == len(set(image_tests)) == 34, image_tests
-    if (gvisor.BUILD / "tests.txt").is_file():
-        assert image_tests == gvisor.read_tests()
+    assert len(image_tests) == len(set(image_tests)) == expected_count, image_tests
+    if (build / "tests.txt").is_file():
+        assert image_tests == gvisor.read_tests(build)
     gvisor.check_xfail_binary_names(image_tests, xfail)
     baseline_binaries = {case.split(":", 1)[0] for case in baseline}
     assert baseline_binaries == set(image_tests), sorted(baseline_binaries ^ set(image_tests))
@@ -229,6 +288,7 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts, request, pytestconfig):
                     binary,
                     logs=logs_dir,
                     xfail=xfail,
+                    baseline=baseline,
                 )
                 save_report()
                 gvisor_guest.write_progress(
