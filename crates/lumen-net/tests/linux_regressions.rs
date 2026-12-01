@@ -1,9 +1,6 @@
 mod support;
 use lumen_net::*;
 use support::*;
-fn at(ms: i64) -> Instant {
-    Instant::from_millis(ms)
-}
 
 #[test]
 fn idle_close_preserves_data_then_eof() {

@@ -637,6 +637,7 @@ name = "lumen-sockabi"
 version = "0.0.1"
 dependencies = [
  "linux-raw-sys",
+ "lumen-net",
 ]
 
 [[package]]

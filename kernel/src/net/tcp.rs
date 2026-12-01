@@ -23,7 +23,7 @@ use lumen_net::{
 };
 use lumen_sockabi::{
     Family, MSG_NOSIGNAL, MSG_PEEK, MSG_TRUNC, MSG_WAITALL, OptVal, SockAddr, SockOpt, normalize_tcp_linger2,
-    normalize_tcp_window_clamp, report_tcp_linger2,
+    normalize_tcp_window_clamp,
 };
 
 /// Largest stream chunk copied per stack-lock hold (section 7: "a kernel
@@ -32,13 +32,12 @@ pub const CHUNK: usize = 4096;
 
 /// TCP-only echoed options stored outside `InetOpts` so non-TCP sockets do not
 /// carry TCP fields (`TCP_QUICKACK` defaults to `true` per Linux,
-/// `TCP_USER_TIMEOUT` defaults to `0`, `TCP_LINGER2` stores `0` for the 60 s
-/// default / `-1` / `1..=120`, and `TCP_WINDOW_CLAMP` defaults to `0`).
+/// `TCP_USER_TIMEOUT` and `TCP_WINDOW_CLAMP` default to `0`).
+/// TCP_LINGER2 lives in the stack so orphan cleanup retains the policy.
 #[derive(Clone, Copy)]
 struct TcpOpts {
     quickack: bool,
     user_timeout: u32,
-    linger2: i32,
     window_clamp: u32,
 }
 
@@ -49,7 +48,7 @@ pub struct TcpState {
 
 impl TcpState {
     pub const fn new() -> Self {
-        Self { opts: SpinLock::new(TcpOpts { quickack: true, user_timeout: 0, linger2: 0, window_clamp: 0 }) }
+        Self { opts: SpinLock::new(TcpOpts { quickack: true, user_timeout: 0, window_clamp: 0 }) }
     }
 
     pub(super) fn clone_state(&self) -> Self {
@@ -367,11 +366,8 @@ pub(super) fn set_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt, val: 
         SockOpt::TcpKeepIntvl => NetOpt::KeepIntvl(Duration::from_secs(in_range(int()?, 1..=32767)? as u64)),
         SockOpt::TcpKeepCnt => NetOpt::KeepCnt(in_range(int()?, 1..=127)? as u32),
         // Linux v6.12 net/ipv4/tcp.c (`do_tcp_setsockopt`, `TCP_LINGER2`):
-        // stored and normalized; orphan cleanup stays Lumen's fixed 60 s timer.
-        SockOpt::TcpLinger2 => {
-            state.opts.lock().linger2 = normalize_tcp_linger2(int()?);
-            return Ok(());
-        }
+        // <0 -> -1, >120 clamps to 120, 0 selects fin_timeout (60 s).
+        SockOpt::TcpLinger2 => NetOpt::Linger2(normalize_tcp_linger2(int()?)),
         // Linux v6.12 net/ipv4/tcp.c (`tcp_set_window_clamp`): 0 requires
         // TCP_CLOSE; non-zero clamps up to SOCK_MIN_RCVBUF / 2 (1152). Stored;
         // no effect on smoltcp's advertised receive window.
@@ -407,6 +403,12 @@ pub(super) fn set_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt, val: 
 /// `SO_SNDBUF`/`SO_RCVBUF`, timeouts) via `get_common_opt`.
 pub(super) fn get_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt) -> Result<OptVal, u32> {
     let query = match opt {
+        SockOpt::TcpInfo => {
+            return socket
+                .query(|s, id| s.tcp_info(id))
+                .map(|info| OptVal::TcpInfo(lumen_sockabi::encode_tcp_info(info)))
+                .map_err(net_errno);
+        }
         SockOpt::AcceptConn => return Ok(OptVal::Int(i32::from(socket.query(|s, id| s.listener_sizes(id).is_some())))),
         SockOpt::TcpNoDelay => Some(OptQuery::NoDelay),
         SockOpt::TcpCork => Some(OptQuery::Cork),
@@ -414,7 +416,7 @@ pub(super) fn get_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt) -> Re
         SockOpt::TcpKeepIdle => Some(OptQuery::KeepIdle),
         SockOpt::TcpKeepIntvl => Some(OptQuery::KeepIntvl),
         SockOpt::TcpKeepCnt => Some(OptQuery::KeepCnt),
-        SockOpt::TcpLinger2 => return Ok(OptVal::Int(report_tcp_linger2(state.opts.lock().linger2))),
+        SockOpt::TcpLinger2 => Some(OptQuery::Linger2),
         SockOpt::TcpWindowClamp => return Ok(OptVal::Int(state.opts.lock().window_clamp as i32)),
         SockOpt::TcpQuickAck => return Ok(OptVal::Int(i32::from(state.opts.lock().quickack))),
         SockOpt::TcpUserTimeout => return Ok(OptVal::Int(state.opts.lock().user_timeout as i32)),
@@ -426,6 +428,7 @@ pub(super) fn get_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt) -> Re
             NetOpt::MaxSeg(m) => Ok(OptVal::Int(i32::from(m))),
             NetOpt::KeepIdle(d) | NetOpt::KeepIntvl(d) => Ok(OptVal::Int(d.secs() as i32)),
             NetOpt::KeepCnt(c) => Ok(OptVal::Int(c as i32)),
+            NetOpt::Linger2(v) => Ok(OptVal::Int(v)),
             _ => {
                 log::error!(target: "net", "unexpected NetOpt for {query:?}: {v:?}");
                 debug_assert!(false, "unexpected NetOpt for {query:?}: {v:?}");
@@ -441,9 +444,7 @@ pub(super) fn get_opt(socket: &InetSocket, state: &TcpState, opt: SockOpt) -> Re
 /// any other TCP socket returns its queued receive bytes (`0` when empty or
 /// unconnected).
 ///
-/// Lumen behaviour: after `SHUT_RD`, `lumen_net::Stack::tcp_recv_queue`
-/// returns `0` (whereas Linux's `tcp_inq` keeps reporting unread buffered
-/// bytes until drained or closed).
+/// Read shutdown preserves the unread byte count until drained or closed.
 pub(super) fn fionread(socket: &InetSocket) -> Result<usize, u32> {
     socket.query(|s, id| if s.listener_sizes(id).is_some() { Err(errno::EINVAL) } else { Ok(s.tcp_recv_queue(id)) })
 }
@@ -520,7 +521,7 @@ fn accept_inet(socket: &InetSocket, state: &TcpState, nonblock: bool) -> Result<
         match taken {
             Ok((child, peer, sizes)) => {
                 // Copy all of the listener's InetOpts and TcpState fields (including
-                // linger2, window_clamp, quickack and user_timeout) after accept
+                // window_clamp, quickack and user_timeout) after accept
                 // returns, not before a blocking wait. Deviation: Linux copies at the
                 // handshake (`sk_clone_lock` -> `sock_copy`; `rsk_window_clamp` for the
                 // clamp), so listener changes between handshake and accept reach the
@@ -1467,5 +1468,169 @@ crate::ktest!(
         })?;
         super::stack::resources_return_to((0, 0));
         res
+    }
+);
+
+crate::ktest!(
+    fn tcp_shutdown_read_preserves_queue_and_unread_close_resets() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            for v6 in [false, true] {
+                let (l, addr) = listener(v6, 1)?;
+                for drain in [false, true] {
+                    let (c, s) = connected(&l, &addr, v6)?;
+                    kassert_eq!(send(&c, base, b"queued", 0), Ok(6));
+                    wait(&s, |r| r.readable)?;
+                    kassert_eq!(s.shutdown(ShutdownHow::Read), Ok(()));
+                    kassert_eq!(s.fionread(), Ok(6));
+                    kassert!(!readiness(&c).readable);
+                    if drain {
+                        let mut out = [0; 6];
+                        kassert_eq!(recv(&s, base + 4096, &mut out, MSG_PEEK, true), Ok(6));
+                        kassert_eq!(&out, b"queued");
+                        kassert_eq!(s.fionread(), Ok(6));
+                        kassert_eq!(recv(&s, base + 4096, &mut out, 0, true), Ok(6));
+                        kassert_eq!(recv(&s, base + 4096, &mut out, 0, true), Ok(0));
+                        kassert_eq!(s.fionread(), Ok(0));
+                    }
+                    drop(s);
+                    kassert_eq!(
+                        recv(&c, base + 4096, &mut [0], 0, false),
+                        if drain { Ok(0) } else { Err(errno::ECONNRESET) }
+                    );
+                }
+            }
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
+    }
+);
+
+crate::ktest!(
+    fn tcp_linger_zero_preserves_inline_data_without_worker() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            for v6 in [false, true] {
+                let (l, addr) = listener(v6, 1)?;
+                let (c, s) = connected(&l, &addr, v6)?;
+                linger_zero(&c)?;
+                let paused = super::stack::PausedWorker::worker_only();
+                kassert_eq!(send(&c, base, &[0x53; 1000], 0), Ok(1000));
+                kassert_eq!(s.fionread(), Ok(0));
+                drop(c);
+                // Close delivers pending data before issuing RST, even with
+                // the worker parked. Ordinary sends do not poll inline.
+                kassert_eq!(s.fionread(), Ok(1000));
+                drop(paused);
+                wait(&s, |r| r.error)?;
+                let mut out = [0; 1000];
+                kassert_eq!(recv(&s, base + 4096, &mut out, 0, false), Ok(1000));
+                kassert!(out == [0x53; 1000]);
+                kassert_eq!(recv(&s, base + 4096, &mut out, 0, false), Err(errno::ECONNRESET));
+                kassert_eq!(recv(&s, base + 4096, &mut out, 0, false), Ok(0));
+            }
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
+    }
+);
+
+crate::ktest!(
+    fn tcp_fin_wait2_receive_and_close_with_linger() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+        use ktest_support::*;
+        let res = process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            for v6 in [false, true] {
+                for reset in [false, true] {
+                    let (l, addr) = listener(v6, 1)?;
+                    let (c, s) = connected(&l, &addr, v6)?;
+                    if reset {
+                        kassert_eq!(c.set_opt(SockOpt::TcpLinger2, &OptVal::Int(-1)), Ok(()));
+                    }
+                    kassert_eq!(
+                        c.set_opt(SockOpt::Linger, &OptVal::Linger(lumen_sockabi::Linger { onoff: 1, linger: 5 })),
+                        Ok(())
+                    );
+                    kassert_eq!(c.shutdown(ShutdownHow::Write), Ok(()));
+                    kassert_eq!(recv(&s, base + 4096, &mut [0], 0, false), Ok(0));
+                    kassert_eq!(send(&s, base, b"reply", 0), Ok(5));
+                    let mut out = [0; 5];
+                    kassert_eq!(recv(&c, base + 4096, &mut out, 0, false), Ok(5));
+                    kassert_eq!(&out, b"reply");
+                    let OptVal::TcpInfo(info) = c.get_opt(SockOpt::TcpInfo).map_err(|_| "TCP_INFO")? else {
+                        return Err("TCP_INFO shape");
+                    };
+                    kassert_eq!(info[0], 5);
+                    // A blocking linger implementation would never finish with
+                    // the peer still open and the worker parked. No time ceiling.
+                    let paused = super::stack::PausedWorker::worker_only();
+                    c.release();
+                    kassert!(!c.query(|st, id| st.contains(id)));
+                    drop(paused);
+                    if reset {
+                        wait(&s, |r| r.error)?;
+                        kassert_eq!(so_error(&s), Ok(errno::EPIPE as i32));
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        super::stack::resources_return_to((0, 0));
+        res
+    }
+);
+
+crate::ktest!(
+    fn tcp_info_syscall_clamps_length_and_preserves_tail() {
+        use crate::linux::process;
+        use crate::net::sock::ktest_support::{neg, syscall};
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use linux_raw_sys::{general, net};
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let fd = syscall(general::__NR_socket, [u64::from(net::AF_INET), u64::from(net::SOCK_STREAM), 0, 0, 0, 0]);
+            kassert!((fd as i64) >= 0);
+            let base = process::KTEST_USER_VA;
+            let len_va = base + 512;
+            for len in [0i32, 1, 104, 248, 256, -1] {
+                copy_to_user(base, &[0xa5; 256]).map_err(|_| "sentinel")?;
+                copy_to_user(len_va, &len.to_le_bytes()).map_err(|_| "optlen")?;
+                let result = syscall(
+                    general::__NR_getsockopt,
+                    [fd, net::IPPROTO_TCP as u64, net::TCP_INFO as u64, base, len_va, 0],
+                );
+                if len < 0 {
+                    kassert_eq!(result, neg(errno::EINVAL));
+                    continue;
+                }
+                kassert_eq!(result, 0);
+                let n = (len as usize).min(248);
+                let mut out = [0; 256];
+                let mut returned = [0; 4];
+                copy_from_user(&mut out, base).map_err(|_| "info")?;
+                copy_from_user(&mut returned, len_va).map_err(|_| "returned len")?;
+                kassert_eq!(i32::from_le_bytes(returned), n as i32);
+                if n > 0 {
+                    kassert_eq!(out[0], 7);
+                }
+                kassert!(out[n..].iter().all(|&b| b == 0xa5));
+            }
+            kassert_eq!(
+                syscall(general::__NR_setsockopt, [fd, net::IPPROTO_TCP as u64, net::TCP_INFO as u64, base, 4, 0]),
+                neg(errno::ENOPROTOOPT)
+            );
+            kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            Ok(())
+        })?
     }
 );

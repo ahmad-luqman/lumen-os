@@ -134,30 +134,6 @@ socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDiff
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CheckTcpInfoFields/9 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/0 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/1 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/10 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/11 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/2 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/3 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/4 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/5 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/6 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/7 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/8 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.CloseWithLingerOptionInFinWait2/9 # TCP shutdown/linger/reset semantics #543
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/0 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/1 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/10 timeout # splice(2) is ENOSYS #535
@@ -170,18 +146,6 @@ socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceF
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/7 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/8 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/9 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/0 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/1 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/10 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/11 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/2 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/3 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/4 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/5 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/6 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/7 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/8 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ReceiveAfterShutdownWrite/9 # TCP shutdown/linger/reset semantics #543
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/0 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/1 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/10 # TCP-level option #542
@@ -230,54 +194,6 @@ socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCon
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/7 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/8 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/9 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShortTcpInfoSucceeds/9 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/0 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/1 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/10 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/11 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/2 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/3 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/4 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/5 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/6 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/7 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/8 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdAllowsReadOfReceivedDataBeforeEOF/9 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/0 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/1 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/10 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/11 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/2 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/3 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/4 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/5 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/6 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/7 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/8 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed/9 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/0 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/1 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/10 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/11 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/2 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/3 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/4 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/5 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/6 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/7 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/8 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SoLingerOptionWithReset/9 # TCP shutdown/linger/reset semantics #543
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/0 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/1 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/10 timeout # splice(2) is ENOSYS #535
@@ -302,42 +218,18 @@ socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/7 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/8 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/9 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/0 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/1 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/10 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/11 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/2 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/3 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/4 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/5 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/6 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/7 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/8 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/9 # TCP shutdown/linger/reset semantics #543
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TcpInfoSucceeds/9 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.ZeroTcpInfoSucceeds/9 # TCP-level option #542
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/0 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/1 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/10 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/11 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/2 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/3 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/4 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/5 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/6 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/7 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/8 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
+socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/9 # 100 concurrent socket pairs exhaust the socket-memory budget (listener pool refill NoBufs) #545
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
 socket_ip_tcp_loopback_test:AllTCPSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/2 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540

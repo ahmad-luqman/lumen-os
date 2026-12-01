@@ -190,7 +190,7 @@ impl InetSocket {
         &self.opts
     }
     /// Inline mutations notify only after releasing inner. No interface is
-    /// polled here (only [`send_datagram`] runs `poll_loopback_inline` after
+    /// polled here (`send_datagram` and `release` run bounded loopback passes after
     /// releasing `send_lock` and `inner`); changed events stay listed in
     /// `Stack::dirty` for the net thread or an inline loopback drain.
     /// Never drop an InetSocket or call from_id inside this closure.
@@ -621,6 +621,7 @@ impl SockOps for InetSocket {
     fn release(&self) {
         if !self.released.swap(true, Ordering::AcqRel) {
             let net = NetStack::get();
+            net.flush_abortive_close(self.id);
             net.with(|s| s.close(self.id, false, now()));
             net.unregister(self.id);
             self.notify();

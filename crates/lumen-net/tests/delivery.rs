@@ -2,9 +2,6 @@ mod support;
 use lumen_net::*;
 use support::*;
 
-fn at(ms: i64) -> Instant {
-    Instant::from_millis(ms)
-}
 fn reuse_tcp(s: &mut Stack<Wire>, v6: bool, local: Option<IpAddress>, port: u16) -> SockId {
     let id = s.open(if v6 { Family::V6 } else { Family::V4 }, Proto::Tcp).unwrap();
     s.bind(id, BindReq { addr: local, port, reuse_addr: true, ..BindReq::default() }, Preps::None, at(0)).unwrap();

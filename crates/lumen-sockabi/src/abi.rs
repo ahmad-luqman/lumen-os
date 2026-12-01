@@ -71,6 +71,9 @@ pub const TCP_KEEPINTVL: i32 = 5;
 pub const TCP_KEEPCNT: i32 = 6;
 pub const TCP_LINGER2: i32 = 8;
 pub const TCP_WINDOW_CLAMP: i32 = 10;
+pub const TCP_INFO: i32 = 11;
+/// Linux v6.12 `struct tcp_info`, through `tcpi_total_rto_time`.
+pub const TCP_INFO_LEN: usize = 248;
 pub const TCP_QUICKACK: i32 = 12;
 pub const TCP_CONGESTION: i32 = 13;
 pub const TCP_USER_TIMEOUT: i32 = 18;
@@ -424,6 +427,14 @@ const _: () = {
     assert!(SO_PROTOCOL as u32 == net::SO_PROTOCOL);
     assert!(SO_DOMAIN as u32 == net::SO_DOMAIN);
 
+    assert!(TCP_INFO as u32 == net::TCP_INFO);
+    assert!(TCP_INFO_LEN == size_of::<net::tcp_info>());
+    assert!(offset_of!(net::tcp_info, tcpi_state) == 0);
+    assert!(offset_of!(net::tcp_info, tcpi_rto) == 8);
+    assert!(offset_of!(net::tcp_info, tcpi_snd_mss) == 16);
+    assert!(offset_of!(net::tcp_info, tcpi_pmtu) == 60);
+    assert!(offset_of!(net::tcp_info, tcpi_snd_cwnd) == 80);
+    assert!(offset_of!(net::tcp_info, tcpi_total_rto_time) == 244);
     assert!(TCP_NODELAY as u32 == net::TCP_NODELAY);
     assert!(TCP_MAXSEG as u32 == net::TCP_MAXSEG);
     assert!(TCP_CORK as u32 == net::TCP_CORK);

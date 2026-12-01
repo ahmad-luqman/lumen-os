@@ -196,3 +196,19 @@ pub fn wire_steps(a: &mut Stack<Wire>, b: &mut Stack<Wire>, now: &mut i64, n: us
         *now += 1;
     }
 }
+
+pub fn at(ms: i64) -> Instant {
+    Instant::from_millis(ms)
+}
+/// Models the kernel's per-hold loop; Stack::close itself never polls.
+pub fn flush_abortive_close(s: &mut Stack<Wire>, id: SockId, now: Instant) -> usize {
+    let mut passes = 0;
+    for _ in 0..s.lo_max_passes() {
+        if !s.abortive_close_needs_flush(id) {
+            break;
+        }
+        let _ = s.poll_loopback(now);
+        passes += 1;
+    }
+    passes
+}

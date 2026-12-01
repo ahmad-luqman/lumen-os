@@ -624,7 +624,7 @@ fn listen_pool_cap_relisten_and_independent_family_overlap() {
     assert_eq!(b.used(), 0);
 }
 #[test]
-fn tcp_readiness_uses_one_third_free_and_read_shutdown_drops_data() {
+fn tcp_readiness_uses_one_third_free_and_read_shutdown_keeps_data() {
     let (mut s, _, _, c, a, mut now) = pair(false);
     s.send(c, &[7; 2730], None, Preps::None, Instant::from_millis(now)).unwrap();
     assert!(s.readiness(c).writable);
@@ -632,13 +632,13 @@ fn tcp_readiness_uses_one_third_free_and_read_shutdown_drops_data() {
     assert!(!s.readiness(c).writable);
     s.shutdown(a, Shut::Rd, Instant::from_millis(now)).unwrap();
     steps(&mut s, &mut now, 8);
-    assert_eq!(s.recv(a, &mut [0; 8], false).unwrap().copied, 0);
+    assert_eq!(s.recv(a, &mut [0; 8], false).unwrap().copied, 8);
     assert!(s.readiness(a).readable);
     assert!(s.readiness(a).rdhup);
     assert!(!s.readiness(a).hup);
     s.close(a, false, Instant::from_millis(now));
     steps(&mut s, &mut now, 8);
-    assert_eq!(s.take_error(c), None, "read-shutdown data was drained, so close must not reset");
+    assert_eq!(s.take_error(c), Some(NetError::ConnReset), "unread data survives SHUT_RD until close");
 }
 #[test]
 fn closing_listener_resets_queued_connections() {
@@ -883,7 +883,7 @@ fn tcp_disconnect_resets_established_and_allows_reconnect() {
     steps(&mut s, &mut now, 8);
     assert_eq!(s.tcp_recv_queue(c), 6);
     s.shutdown(c, Shut::Rd, Instant::from_millis(now)).unwrap();
-    assert_eq!(s.tcp_recv_queue(c), 0);
+    assert_eq!(s.tcp_recv_queue(c), 6);
 
     s.changed();
     s.disconnect(c, Instant::from_millis(now)).unwrap();
