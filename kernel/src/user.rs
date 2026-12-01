@@ -362,6 +362,32 @@ pub fn copy_from_user(dst: &mut [u8], user_src: u64) -> Result<(), CopyError> {
     if rc == 0 { Ok(()) } else { Err(CopyError::Fault) }
 }
 
+/// Copy at most `dst.len()` bytes from `src`, stopping at the first NUL.
+/// Returns the number of non-NUL bytes copied; a full unterminated prefix is
+/// accepted. The NUL and remaining destination bytes are left untouched.
+/// The interrupt/lock preconditions are the same as [`copy_from_user`].
+pub fn copy_cstr_prefix_from_user(dst: &mut [u8], src: u64) -> Result<usize, CopyError> {
+    debug_assert!(
+        (arch::irq::enabled() || arch::irq::disabled_for_good()) && arch::irq::depth() == 0,
+        "copy_cstr_prefix_from_user requires interrupts enabled and no SpinLock held"
+    );
+    if dst.is_empty() {
+        return Ok(0);
+    }
+    if !(USER_MIN..USER_MAX).contains(&src) {
+        return Err(CopyError::Fault);
+    }
+    let len = dst.len().min((USER_MAX - src) as usize);
+    // SAFETY: `dst` is writable for `len` bytes, the source prefix is within
+    // user space, and `.lumen_fixup` catches faults on user loads.
+    let rc = unsafe { lumen_user_copy_cstr_raw(dst.as_mut_ptr(), src as *const u8, len) };
+    match rc {
+        n if n >= 0 => Ok(n as usize),
+        -2 if len == dst.len() => Ok(len),
+        _ => Err(CopyError::Fault),
+    }
+}
+
 /// Fault-safely copy `src` from kernel memory to user virtual address `user_dst`.
 ///
 /// Must be called with interrupts enabled (unless `irq::disabled_for_good()`)

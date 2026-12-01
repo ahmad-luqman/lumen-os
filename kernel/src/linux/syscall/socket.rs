@@ -32,7 +32,7 @@ use crate::net::sock::{
     InFlightFile, MAX_RW_COUNT, RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, UserIovec, UserSpan,
     create_socket, create_socketpair, new_socket_file,
 };
-use crate::user::{CopyError, copy_from_user, copy_to_user, user_range_valid};
+use crate::user::{CopyError, copy_cstr_prefix_from_user, copy_from_user, copy_to_user, user_range_valid};
 
 /// Low 4 bits of `socket`/`socketpair`'s `type` argument (`SOCK_TYPE_MASK`).
 const SOCK_TYPE_MASK: u32 = 0xf;
@@ -1038,6 +1038,7 @@ fn do_setsockopt(fd: Fd, level: i32, name: i32, val: UserPtr, len: i32) -> Resul
         return Err(errno::ENOPROTOOPT);
     }
     let opt = SockOpt::from_raw(level, name);
+    // Inet + Stream means TCP today.
     if opt == Ok(SockOpt::TcpCongestion) && sock.kind() != SockKind::Stream {
         return Err(errno::ENOPROTOOPT);
     }
@@ -1055,16 +1056,10 @@ fn do_setsockopt(fd: Fd, level: i32, name: i32, val: UserPtr, len: i32) -> Resul
             // Membership copies ip_mreq at lengths 8..11, ip_mreqn at >=12.
             // Invalid short fixed-size values fail without touching user memory.
             let copy_len = opt.kind().copy_len(len).ok_or(errno::EINVAL)?;
-            if opt == SockOpt::TcpCongestion {
+            if opt.kind().copy_stops_at_nul() {
                 // Linux strncpy_from_sockptr stops at NUL. Do not fault on
                 // inaccessible bytes after it; the remaining name stays zero.
-                for (offset, byte) in buf[..copy_len].iter_mut().enumerate() {
-                    let addr = val.addr().checked_add(offset as u64).ok_or(errno::EFAULT)?;
-                    copy_from_user(core::slice::from_mut(byte), addr).map_err(CopyError::to_errno)?;
-                    if *byte == 0 {
-                        break;
-                    }
-                }
+                copy_cstr_prefix_from_user(&mut buf[..copy_len], val.addr()).map_err(CopyError::to_errno)?;
             } else if copy_len != 0 {
                 copy_from_user(&mut buf[..copy_len], val.addr()).map_err(CopyError::to_errno)?;
             }

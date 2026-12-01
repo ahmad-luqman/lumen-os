@@ -4,9 +4,8 @@
 //! - `net/core/sock.c` (`sk_setsockopt`, `sk_getsockopt`, `sock_set_timeout`,
 //!   `sock_get_timeout`):
 //!   - `optlen < 4` returns `EINVAL` before get-only or unknown options return
-//!     `ENOPROTOOPT`, except for string options (`SO_BINDTODEVICE`,
-//!     `TCP_ULP`, `TCP_FASTOPEN_KEY`), which return
-//!     `ENOPROTOOPT` at any length.
+//!     `ENOPROTOOPT`, except for string options (`SO_BINDTODEVICE`, `TCP_ULP`,
+//!     `TCP_FASTOPEN_KEY`), which return `ENOPROTOOPT` at any length.
 //!   - Get-only options (`SO_TYPE`, `SO_ERROR`, `SO_PEERCRED`, `SO_SNDLOWAT`,
 //!     `SO_ACCEPTCONN`, `SO_PROTOCOL`, `SO_DOMAIN`) return `ENOPROTOOPT` from
 //!     [`decode_opt`].
@@ -547,6 +546,7 @@ pub enum OptKind {
 impl OptKind {
     /// Bytes to copy before decoding; None means the supplied length is invalid.
     /// Membership lengths 8..11 copy ip_mreq; >=12 copy ip_mreqn.
+    /// TcpCongestion copies min(len, 15) bytes; zero length is invalid.
     pub fn copy_len(self, len: usize) -> Option<usize> {
         match self {
             Self::TcpCongestion if len > 0 => Some(len.min(TCP_CA_NAME_MAX - 1)),
@@ -557,6 +557,11 @@ impl OptKind {
             _ if len >= self.size() => Some(self.size()),
             _ => None,
         }
+    }
+
+    /// Whether the user copy must stop at the first NUL.
+    pub const fn copy_stops_at_nul(self) -> bool {
+        matches!(self, Self::TcpCongestion)
     }
 
     /// Canonical full output byte length.
@@ -668,9 +673,8 @@ impl OptVal {
             OptKind::TcpInfo => Err(Errno::ENOPROTOOPT),
             OptKind::TcpCongestion => {
                 let len = kind.copy_len(bytes.len()).ok_or(Errno::EINVAL)?;
-                let bytes = &bytes[..len];
-                let end = bytes.iter().position(|&b| b == 0).unwrap_or(len);
-                TcpCongestion::from_name(&bytes[..end]).map(Self::TcpCongestion).ok_or(Errno::ENOENT)
+                let name = bytes[..len].split(|&b| b == 0).next().unwrap();
+                TcpCongestion::from_name(name).map(Self::TcpCongestion).ok_or(Errno::ENOENT)
             }
             OptKind::Int => Self::int(bytes).map(Self::Int),
             OptKind::Membership => {
@@ -842,7 +846,7 @@ pub enum SockOpt {
     Ipv6RecvOrigDstAddr,
     // #543 / #542: get-only TCP diagnostics.
     TcpInfo,
-    /// TCP congestion name: up to 15 input bytes, 16 padded output bytes.
+    // #542
     TcpCongestion,
 }
 
@@ -1589,7 +1593,7 @@ mod tcp_congestion_tests {
         for (name, selection) in [
             (&b"reno"[..], TcpCongestion::Reno),
             (&b"cubic"[..], TcpCongestion::Cubic),
-            (&b"none"[..], TcpCongestion::None),
+            (&b"none"[..], TcpCongestion::NoControl),
         ] {
             let expected = Ok((SockOpt::TcpCongestion, OptVal::TcpCongestion(selection)));
             assert_eq!(decode_opt(IPPROTO_TCP, TCP_CONGESTION, name), expected);
@@ -1607,15 +1611,14 @@ mod tcp_congestion_tests {
     #[test]
     #[allow(non_snake_case)]
     fn SetCongestionControlFailsForUnsupported() {
-        for bad in [&b"invalid_ca_cc"[..], b"", b"\0", b"Reno", b"ren", b"renoX", &[0xff; 32]] {
-            assert_eq!(
-                decode_opt(IPPROTO_TCP, TCP_CONGESTION, bad),
-                Err(if bad.is_empty() { Errno::EINVAL } else { Errno::ENOENT })
-            );
+        assert_eq!(decode_opt(IPPROTO_TCP, TCP_CONGESTION, b""), Err(Errno::EINVAL));
+        for bad in [&b"invalid_ca_cc"[..], b"\0", b"Reno", b"ren", b"renoX", &[0xff; 32]] {
+            assert_eq!(decode_opt(IPPROTO_TCP, TCP_CONGESTION, bad), Err(Errno::ENOENT));
         }
         assert_eq!(Errno::ENOENT.to_errno(), 2);
-        for len in 0..=32 {
-            assert_eq!(OptKind::TcpCongestion.copy_len(len), if len == 0 { None } else { Some(len.min(15)) });
+        assert_eq!(OptKind::TcpCongestion.copy_len(0), None);
+        for len in 1..=32 {
+            assert_eq!(OptKind::TcpCongestion.copy_len(len), Some(len.min(15)));
         }
         assert_eq!(OptKind::TcpCongestion.copy_len(usize::MAX), Some(15));
         // A NUL outside the 15-byte input prefix cannot rescue an unknown name.

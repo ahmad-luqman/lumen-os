@@ -609,31 +609,37 @@ pub struct TcpInfo {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TcpCongestion {
     #[default]
-    None,
+    NoControl,
     Reno,
     Cubic,
 }
 
 impl TcpCongestion {
+    pub const ALL: [Self; 3] = [Self::NoControl, Self::Reno, Self::Cubic];
+
     /// Match an exact, case-sensitive name without its wire NUL terminator.
     pub fn from_name(name: &[u8]) -> Option<Self> {
-        match name {
-            b"none" => Some(Self::None),
-            b"reno" => Some(Self::Reno),
-            b"cubic" => Some(Self::Cubic),
-            _ => None,
-        }
+        Self::ALL.into_iter().find(|c| c.name() == name)
     }
 
     /// Reported name without a NUL terminator.
     pub const fn name(self) -> &'static [u8] {
         match self {
-            Self::None => b"none",
+            Self::NoControl => b"none",
             Self::Reno => b"reno",
             Self::Cubic => b"cubic",
         }
     }
 }
+
+const _: () = {
+    let mut i = 0;
+    while i < TcpCongestion::ALL.len() {
+        // TCP_CA_NAME_MAX includes the terminating NUL.
+        assert!(TcpCongestion::ALL[i].name().len() < 16);
+        i += 1;
+    }
+};
 
 #[cfg(test)]
 mod congestion_tests {
@@ -644,9 +650,9 @@ mod congestion_tests {
         use smoltcp::socket::tcp::{CongestionControl, Socket, SocketBuffer};
         let socket = Socket::new(SocketBuffer::new(alloc::vec![0; 64]), SocketBuffer::new(alloc::vec![0; 64]));
         assert_eq!(socket.congestion_control(), CongestionControl::None);
-        assert_eq!(TcpCongestion::default(), TcpCongestion::None);
+        assert_eq!(TcpCongestion::default(), TcpCongestion::NoControl);
         for (name, selection) in [
-            (&b"none"[..], TcpCongestion::None),
+            (&b"none"[..], TcpCongestion::NoControl),
             (&b"reno"[..], TcpCongestion::Reno),
             (&b"cubic"[..], TcpCongestion::Cubic),
         ] {

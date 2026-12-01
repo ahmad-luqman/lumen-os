@@ -38,7 +38,7 @@ pub enum Proto {
     Icmp(IcmpState),
 }
 impl Proto {
-    pub const fn tcp() -> Self {
+    pub fn tcp() -> Self {
         Self::Tcp(TcpState::new())
     }
     fn transport(&self) -> lumen_net::Proto {
@@ -1130,6 +1130,7 @@ crate::ktest!(
                 SockOpt::TcpWindowClamp,
                 SockOpt::TcpQuickAck,
                 SockOpt::TcpUserTimeout,
+                SockOpt::TcpCongestion,
             ] {
                 kassert_eq!(u4.set_opt(tcp_opt, &OptVal::Int(1)), Err(errno::ENOPROTOOPT));
                 kassert_eq!(u4.get_opt(tcp_opt), Err(errno::ENOPROTOOPT));
