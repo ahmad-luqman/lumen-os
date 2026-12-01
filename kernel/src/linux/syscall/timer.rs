@@ -41,7 +41,7 @@ pub(super) fn sys_alarm(seconds: u32) -> u64 {
     finish(old.map(|(_, ns)| lumen_signal::timer::alarm_seconds(ns)))
 }
 pub(super) fn sys_getitimer(which: i32, value: UserPtr) -> u64 {
-    finish((|| write_setting(value, timer::get_itimer(&current_process(), which)?, true))())
+    finish(timer::get_itimer(&current_process(), which).and_then(|setting| write_setting(value, setting, true)))
 }
 pub(super) fn sys_setitimer(which: i32, new: UserPtr, old: UserPtr) -> u64 {
     finish((|| {
@@ -195,10 +195,15 @@ crate::ktest!(
                 kassert_eq!(sys_getitimer(which, ptr(A + 64)), 0);
                 let (isec, iusec, vsec, vusec) = decode(A + 64)?;
                 kassert_eq!((isec, iusec), (0, 50_000));
-                crate::kassert!(vsec > 0 || vusec > 0);
-                crate::kassert!(vsec <= 100);
+                if which == 1 {
+                    // Arming adds one 1 ms tick; no user ticks run in this ktest.
+                    kassert_eq!((vsec, vusec), (100, 1_000));
+                } else {
+                    crate::kassert!(vsec > 0 || vusec > 0);
+                    crate::kassert!(vsec * 1_000_000 + vusec <= 100 * 1_000_000 + 1_000);
+                }
 
-                // NULL new pointer disarms and returns the previous setting in old.
+                // NULL new pointer disarms (setting interval and value to 0) and returns previous.
                 kassert_eq!(sys_setitimer(which, ptr(0), ptr(A + 64)), 0);
                 let (oisec, oiusec, ovsec, ovusec) = decode(A + 64)?;
                 kassert_eq!((oisec, oiusec), (0, 50_000));
@@ -207,10 +212,15 @@ crate::ktest!(
                 kassert_eq!(sys_getitimer(which, ptr(A + 64)), 0);
                 kassert_eq!(decode(A + 64)?, (0, 0, 0, 0));
 
-                // Value = 0 with nonzero interval disarms and clears interval.
+                // Value = 0 with nonzero interval disarms while retaining interval (Linux `set_cpu_itimer`).
                 let disarm_with_interval = encode(3, 4, 0, 0);
                 copy_to_user(A, &disarm_with_interval).map_err(|_| "write disarm")?;
                 kassert_eq!(sys_setitimer(which, ptr(A), ptr(0)), 0);
+                kassert_eq!(sys_getitimer(which, ptr(A + 64)), 0);
+                kassert_eq!(decode(A + 64)?, (3, 4, 0, 0));
+
+                // Clear the retained interval with NULL new pointer.
+                kassert_eq!(sys_setitimer(which, ptr(0), ptr(0)), 0);
                 kassert_eq!(sys_getitimer(which, ptr(A + 64)), 0);
                 kassert_eq!(decode(A + 64)?, (0, 0, 0, 0));
             }

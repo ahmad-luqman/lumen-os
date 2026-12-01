@@ -5692,9 +5692,9 @@ number, flag, errno and struct layout below from `linux-raw-sys`. In
 | 33 | `dup2(oldfd, newfd)` | `oldfd == newfd`: `newfd` if open, else `-EBADF`; `newfd` at or past the soft `RLIMIT_NOFILE` (since #435; `MAX_FDS` by default) `-EBADF`; a `newfd` reserved by an open still in progress `-EBUSY`, as Linux's `do_dup2`; a displaced descriptor closed through `process::release_fd` after the table's lock is released | C7 |
 | 34 | `pause()` | waits, interruptible, for a signal; interrupted `-ERESTARTNOHAND` (musl's `pause` calls it on x86-64) | C6 |
 | 35 | `nanosleep(req, rem)` | `-EFAULT`; `tv_sec < 0` or `tv_nsec` outside 0..1e9 `-EINVAL`; sleeps at least `req` on `CLOCK_MONOTONIC`; interrupted `-ERESTART_RESTARTBLOCK`, with the time left written to `rem` (if not `NULL`); if no time remains after interruption, returns 0 | C4 |
-| 36 | `getitimer(which, value)` | `ITIMER_REAL`: the time left and the interval; `ITIMER_VIRTUAL`, `ITIMER_PROF` and anything else `-EINVAL` (Lumen has no CPU-time timers: a deviation); `-EFAULT` | C13 |
+| 36 | `getitimer(which, value)` | `ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`: the time left and the interval (rounding remaining nanoseconds up to microseconds); anything else `-EINVAL`; `-EFAULT` | C13, M10 B4 |
 | 37 | `alarm(seconds)` | `setitimer(ITIMER_REAL)` for `seconds`, returning the old timer's seconds rounded as Linux's `alarm_setitimer` | C13 |
-| 38 | `setitimer(which, new, old)` | `ITIMER_REAL` only (others `-EINVAL`, as `getitimer`); a `timeval` field out of range `-EINVAL`; `new` `NULL` disarms (Linux still accepts it); arms the process's `ITIMER_REAL`, which sends `SIGALRM` (`SI_KERNEL`) to the process at expiry and re-arms by its interval (musl's `alarm` is this call: the census's signals workload) | C13 |
+| 38 | `setitimer(which, new, old)` | `ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF` (others `-EINVAL`); a `timeval` field out of range `-EINVAL`; `new` `NULL` disarms (zeroing both value and interval, as Linux still accepts it); `ITIMER_REAL` sends `SIGALRM` (`SI_KERNEL`) on wall time and clears its interval on disarm; `ITIMER_VIRTUAL` (user ticks, `SIGVTALRM`) and `ITIMER_PROF` (user + system ticks, `SIGPROF`) add one tick (`1 ms`) on arm so they never expire early, retain the supplied interval when disarmed with `value == 0` (Linux `set_cpu_itimer`), and queue their `SI_KERNEL` signal before returning to user space | C13, M10 B4 |
 | 39 | `getpid()` | the process's pid (the thread group id) | B1 |
 | 40 | `sendfile(out, in, off, count)` | **`-ENOSYS`**: its one census call is busybox `cat`, which got `-EINVAL` on Linux too, and busybox falls back to `read`/`write` on any error (`libbb/copyfd.c`); M9's C7 implements it (ruby-gem calls it: #451's census; the M9 table) | — |
 | 56 | `clone(flags, newsp, parent_tid, child_tid, tls)` | section 8, "`clone`, `fork` and `vfork`" | C1, C3 |
@@ -7544,9 +7544,10 @@ and C5; C6 for `rt_sigtimedwait`), and D3 depends on C13.
   is separate, kernel-owned queue metadata: the arming instance attached
   only by the timer send path, never inferred from user `SI_TIMER` bytes.
   The queue's timer-specific search/removal and dequeue accounting use
-  that provenance, like Linux's `SIGQUEUE_PREALLOC`. Disarming either
-  kind of timer clears its interval; disarming `ITIMER_REAL` preserves
-  an already-pending `SIGALRM`.
+  that provenance, like Linux's `SIGQUEUE_PREALLOC`. Disarming `ITIMER_REAL`
+  or a POSIX timer clears its interval; disarming `ITIMER_VIRTUAL` or
+  `ITIMER_PROF` retains the supplied interval (Linux v6.12 `set_cpu_itimer`).
+  Disarming any interval timer preserves an already-pending signal.
 - **Instances:** every `timer_settime`, `setitimer`, `alarm` and delete
   replaces the timer's `instance`: an arming with a fresh one from the
   process's `next_instance`, never reused (so a deleted timer's id taken
@@ -7577,6 +7578,34 @@ and C5; C6 for `rt_sigtimedwait`), and D3 depends on C13.
   variant, all in that path's one `PROCS` then `signal` hold, as Linux's
   `posixtimer_send_sigqueue` works under one `siglock` hold, in this
   order:
+- **CPU-time interval timers (`ITIMER_VIRTUAL`, `ITIMER_PROF`):** stored
+  inline in `Process::signal`'s `Timers` (`CpuItimer`, 1 ms tick
+  granularity; arming a positive value adds one tick, matching Linux's
+  `set_cpu_itimer`, and periodic reload preserves sub-tick phase). Two
+  global atomics (`CPU_ITIMERS_ARMED` and `CPU_PENDING_SIGNALS`) keep the
+  unarmed tick and return-to-user paths to a single atomic load; a
+  separate `CPU_TIMER_PROCS` `SpinLock<BTreeMap<u32, Weak<Process>>>`
+  (leaf under `Process::signal`) tracks processes with armed or pending
+  CPU timers. On every CPU, `sched::tick` (after releasing `CPUS[cpu]`,
+  `irq::depth() == 0`) checks `CPU_ITIMERS_ARMED`, clones the current
+  `UserThread` (never deallocating in interrupt context because
+  `CURRENT[cpu]` retains its reference), and calls `timer::on_cpu_tick`:
+  under `Process::signal` with no allocation, `ITIMER_VIRTUAL` counts
+  down on user ticks (`from_user == true`) and `ITIMER_PROF` on both
+  user and system ticks. On expiry, `on_cpu_tick` sets `pending_virt` /
+  `pending_prof`, increments `CPU_PENDING_SIGNALS`, sets the interrupted
+  thread's `sigpending` flag (Linux `POSIX_CPU_TIMERS_TASK_WORK`
+  semantics), and wakes the `timers` worker as a fallback. Before
+  returning to ring 3, `linux::signal::exit_to_user` calls
+  `timer::flush_cpu_timers`, which routes pending notifications through
+  `PROCS.lock().deliver_cpu_timers(process)` (`PROCS` then `signal`,
+  `INIT_PID` guard, `send_locked` with `SI_KERNEL` and `cancel_stop` on
+  group exit) so the signal is already pending before user space can
+  observe the expired timer via `getitimer`. The `timers` worker's
+  `drain_cpu_timers` runs the same `PROCS` delivery path for any process
+  that does not immediately return to ring 3 (such as kernel-mode ktests
+  or threads parked in a blocking wait).
+  For wall-clock `TIMERS` entries, the worker runs in this order:
   1. The check: the timer at that `TimerId` still has the entry's
      `instance`. If not (re-armed, disarmed or deleted since), the entry
      is stale and nothing else happens. Delivery may also already have
@@ -10744,12 +10773,16 @@ order: a lock may be taken while holding only locks above it.
        threads; not a leaf: Process::signal and the locks below nest
        under it, and ProcTree allocates under it)
     b. Process::signal (dispositions, pending signals, masks, stops,
-       timers; not a leaf: TIMERS, the scheduler's locks and the heap nest
-       under it)
+       timers; not a leaf: TIMERS, CPU_TIMER_PROCS, the scheduler's locks
+       and the heap nest under it; also taken from the timer tick interrupt
+       on every CPU via `sched::tick` -> `timer::on_cpu_tick` after dropping
+       `CPUS[cpu]`, with `irq::depth() == 0` and no allocation, whenever
+       `CPU_ITIMERS_ARMED != 0`)
     c. each a leaf but for the heap, none taken with another of them:
        Process::mm, Process::files and Process::fs (the Option<Arc> slots),
        Process::exe_path, Process::console and Process::exit (B1's M7
-       state), Files::table, FsState::inner, TIMERS, an inode's mappers list
+       state), Files::table, FsState::inner, TIMERS, CPU_TIMER_PROCS (leaf
+       under Process::signal, allocates on arm, #599), an inode's mappers list
        (section 5), FIFO slot and `PipePoll::end` (section 10), and `syscall/lock.rs`'s POSIX_WAITERS (a
        PosixWaitGraph record's insert and removal allocate and free under
        it; never held with PROCS, an inode's lock or the lock wait queue's);
@@ -14063,12 +14096,22 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     `XSAVE`: the FX-only path) and with `Machine(cpu="max")`, which first
     checks the boot log says `XSAVE` is on.
   - Not tested, stated as gaps: `#OF` and `#BR` (`into` and `bound` are
-    `#UD` in 64-bit mode, so ring 3 can't raise them), `#NP`, `#AC` (needs
-    `CR0.AM`, which Lumen doesn't set), `#MF` (an x87 exception with
-    `CR0.NE`) and the out-of-memory `SIGKILL`. Real `#SS` delivery is not
+    `#UD` in 64-bit mode, so ring 3 can't raise them), `#NP`, and the
+    out-of-memory `SIGKILL`. `#AC` is enabled (`CR0.AM` set on every CPU,
+    #599) and tested in `test_sigsegv_ucontext_recovery` (strict under
+    KVM, including CI; TCG runs misaligned loads with `RFLAGS.AC=1`
+    without raising `#AC`) and `mf_and_ac_exceptions_map_to_signals`.
+    `#MF` (`CR0.NE` set) is tested end-to-end on `fwait` (direct, across
+    `getpid`, and across a `nanosleep` context switch) in
+    `test_sigsegv_ucontext_recovery` under both TCG and KVM, plus every
+    unmasked x87 class in `mf_and_ac_exceptions_map_to_signals`; waiting
+    x87 instructions other than `fwait` (such as `fstp`/`fld`/`fadd`)
+    only trap under KVM because QEMU TCG checks `fpu_check_raise_ferr_irq`
+    only on explicit `fwait`. Real `#SS` delivery is not
     tested under TCG (the non-canonical push raises `#GP`), nor real `#XM`
     delivery (TCG sets its status without trapping). `ok ss` accepts TCG's
-    #GP fallback and `ok xm` accepts its checked unmasked-status fallback;
+    #GP fallback and `ok xm` / `sse_divide_by_zero_unmasked` accept its
+    checked unmasked-status fallback under TCG (strict under KVM/CI);
     neither line claims that TCG delivered #SS/#XM.
     `ktest:lumen_kernel::linux::signal::frame::stack_and_simd_exceptions_map_to_signals`
     checks these mappings and that a spurious `#MF`/`#XM` sends nothing.

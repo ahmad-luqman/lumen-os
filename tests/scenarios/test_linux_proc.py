@@ -1,5 +1,6 @@
 """M8 process and signal behavior through real ring-3 programs."""
 
+import os
 import re
 import time
 
@@ -652,7 +653,12 @@ def test_rlimit_as_data_and_fsize(boot, tmp_path):
 
 def test_sigsegv_ucontext_recovery(boot, tmp_path):
     """M10 B4 (#599): SIGSEGV ucontext RIP/GPR recovery, CR0.AM #AC -> SIGBUS,
-    and ITIMER_VIRTUAL/ITIMER_PROF delivery with rcx/r11 preservation."""
+    x87 #MF and SSE #XM -> SIGFPE, and ITIMER_VIRTUAL/ITIMER_PROF delivery."""
+    if os.environ.get("GITHUB_ACTIONS"):
+        assert default_accel() == "kvm", (
+            f"CI must run test_sigsegv_ucontext_recovery under KVM so #AC and #XM "
+            f"cannot silently fall back (got accel={default_accel()!r})"
+        )
     m = boot_with_virtio_rng(
         boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
     )
@@ -662,10 +668,13 @@ def test_sigsegv_ucontext_recovery(boot, tmp_path):
     assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
         "sigsegv_ucontext_recovery",
         "alignment_check",
+        "x87_divide_by_zero_unmasked",
+        "sse_divide_by_zero_unmasked",
         "itimer_virtual_and_prof",
     ], out
     if default_accel() == "kvm":
         assert "note alignment_check:" not in out, out
+        assert "note sse_div0:" not in out, out
     assert re.search(rf"linux: {PROC} exit=0 leaked_frames=0\b", out), out
     assert "FAIL" not in out, out
     m.send_line("exit")

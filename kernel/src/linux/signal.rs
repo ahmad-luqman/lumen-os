@@ -60,7 +60,10 @@ pub fn exit_to_user(frame: &mut SyscallFrame, mut syscall: Option<SyscallExit>) 
     let mut rewritten = false;
     loop {
         let next = match process::try_current_thread() {
-            Some(t) => t.process().next_signal(t.tid()),
+            Some(t) => {
+                crate::linux::timer::flush_cpu_timers(t.process());
+                t.process().next_signal(t.tid())
+            }
             None => {
                 sched::clear_current_sigpending();
                 process::Delivery::None
@@ -345,6 +348,7 @@ crate::ktest!(
             let cases: &[(u16, u16, Option<u32>)] = &[
                 (0x037b, 0x0084, Some(general::FPE_FLTDIV)),
                 (0x037e, 0x0081, Some(general::FPE_FLTINV)),
+                (0x037d, 0x0082, Some(general::FPE_FLTUND)),
                 (0x0377, 0x0088, Some(general::FPE_FLTOVF)),
                 (0x036f, 0x0090, Some(general::FPE_FLTUND)),
                 (0x035f, 0x00a0, Some(general::FPE_FLTRES)),

@@ -2480,7 +2480,7 @@ pub fn tick(from_user: bool) {
     if TICKED[cpu].load(Ordering::Relaxed).wrapping_add(1).is_multiple_of(BALANCE_TICKS) {
         balance(cpu);
     }
-    let cpu_tick_thread = {
+    {
         let mut q = CPUS[cpu].lock();
         // Counted before waking anyone: the thread this tick interrupted.
         TICKED[cpu].fetch_add(1, Ordering::Relaxed);
@@ -2490,13 +2490,16 @@ pub fn tick(from_user: bool) {
         }
         q.wake_sleepers(cpu, now);
         q.slice_left = q.slice_left.saturating_sub(1);
-        Arc::as_ptr(q.running())
-    };
-    // SAFETY: `cpu_tick_thread` is the running thread on this CPU with
-    // interrupts off and no run-queue lock held; `schedule()` has not run so
-    // the thread and its `UserThreadState::linux` remain alive across this call.
-    if let Some(linux) = unsafe { (*cpu_tick_thread).user.as_ref().and_then(|u| u.linux.as_deref()) } {
-        crate::linux::timer::on_cpu_tick(linux, from_user);
+    }
+    // `current_user_thread` relies on the `set_current_user_thread` invariant
+    // (only the thread itself writes `user.linux`, with interrupts off). Because
+    // `CURRENT[cpu]` keeps its own `Arc<UserThread>` alive across this tick,
+    // dropping the clone here only decrements the count and never deallocates
+    // in interrupt context.
+    if crate::linux::timer::cpu_itimers_armed()
+        && let Some(linux) = current_user_thread()
+    {
+        crate::linux::timer::on_cpu_tick(&linux, from_user);
     }
     route_ready(cpu);
     let switch = {
