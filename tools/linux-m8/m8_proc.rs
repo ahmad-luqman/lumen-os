@@ -80,6 +80,7 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         [_, b"signal-wait", b"restart"] => signals::wait(true),
         [_, b"signal-wait", b"eintr"] => signals::wait(false),
         [_, b"signal-kill", pid] => signals::kill(pid),
+        [_, b"ucontext-recovery"] => signals::ucontext_recovery(),
         _ => {
             say!("{USAGE}");
             common::USAGE_EXIT

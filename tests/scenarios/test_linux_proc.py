@@ -5,7 +5,7 @@ import time
 
 import pytest
 from lumen_harness.gui import confirmed_keys, type_confirmed
-from lumen_harness.qemu import EXIT_SUCCESS, Devices
+from lumen_harness.qemu import EXIT_SUCCESS, Devices, default_accel
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs, warm_up
 from lumen_harness.screen import expect_screen
@@ -646,5 +646,27 @@ def test_rlimit_as_data_and_fsize(boot, tmp_path):
             assert "linux: /usr/local/bin/m9_proc exit=0 " in out, out
         else:
             assert re.search(r"linux: /usr/local/bin/m9_proc exit=0 leaked_frames=0\b", out), out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def test_sigsegv_ucontext_recovery(boot, tmp_path):
+    """M10 B4 (#599): SIGSEGV ucontext RIP/GPR recovery, CR0.AM #AC -> SIGBUS,
+    and ITIMER_VIRTUAL/ITIMER_PROF delivery with rcx/r11 preservation."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    warm_up(m)
+    out = run(m, f"linux {PROC} ucontext-recovery", 120)
+    assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
+        "sigsegv_ucontext_recovery",
+        "alignment_check",
+        "itimer_virtual_and_prof",
+    ], out
+    if default_accel() == "kvm":
+        assert "note alignment_check:" not in out, out
+    assert re.search(rf"linux: {PROC} exit=0 leaked_frames=0\b", out), out
+    assert "FAIL" not in out, out
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS

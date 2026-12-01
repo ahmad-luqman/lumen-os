@@ -41,20 +41,12 @@ pub(super) fn sys_alarm(seconds: u32) -> u64 {
     finish(old.map(|(_, ns)| lumen_signal::timer::alarm_seconds(ns)))
 }
 pub(super) fn sys_getitimer(which: i32, value: UserPtr) -> u64 {
-    finish((|| {
-        if which != 0 {
-            return Err(errno::EINVAL);
-        }
-        write_setting(value, timer::get(&current_process(), TimerId::Real)?, true)
-    })())
+    finish((|| write_setting(value, timer::get_itimer(&current_process(), which)?, true))())
 }
 pub(super) fn sys_setitimer(which: i32, new: UserPtr, old: UserPtr) -> u64 {
     finish((|| {
         let (interval, value) = if new.addr() == 0 { (0, 0) } else { read_setting(new, true)? };
-        if which != 0 {
-            return Err(errno::EINVAL);
-        }
-        let previous = timer::set(&current_process(), TimerId::Real, interval, value, false)?;
+        let previous = timer::set_itimer(&current_process(), which, interval, value)?;
         if old.addr() == 0 { Ok(0) } else { write_setting(old, previous, true) }
     })())
 }
@@ -141,6 +133,87 @@ crate::ktest!(
             .map_err(|_| "ALRM")?;
             kassert_eq!(sys_alarm(0), 0);
             kassert!(process::current_pending().contains(lumen_signal::Signal::ALRM));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn cpu_itimer_syscall_abi_validation() {
+        use super::at::FromReg;
+        use crate::kassert_eq;
+        use crate::linux::process::{self, KTEST_USER_VA as A};
+        process::in_test_process(|_| {
+            let ptr = UserPtr::from_reg;
+            let encode = |isec: i64, iusec: i64, vsec: i64, vusec: i64| -> [u8; 32] {
+                let mut buf = [0u8; 32];
+                buf[0..8].copy_from_slice(&isec.to_le_bytes());
+                buf[8..16].copy_from_slice(&iusec.to_le_bytes());
+                buf[16..24].copy_from_slice(&vsec.to_le_bytes());
+                buf[24..32].copy_from_slice(&vusec.to_le_bytes());
+                buf
+            };
+            let decode = |addr: u64| -> Result<(i64, i64, i64, i64), &'static str> {
+                let mut buf = [0u8; 32];
+                copy_from_user(&mut buf, addr).map_err(|_| "read itimerval")?;
+                Ok((
+                    i64::from_le_bytes(buf[0..8].try_into().unwrap()),
+                    i64::from_le_bytes(buf[8..16].try_into().unwrap()),
+                    i64::from_le_bytes(buf[16..24].try_into().unwrap()),
+                    i64::from_le_bytes(buf[24..32].try_into().unwrap()),
+                ))
+            };
+
+            // Invalid `which` returns EINVAL for both getitimer and setitimer.
+            for bad_which in [-1, 3, 99] {
+                kassert_eq!(sys_getitimer(bad_which, ptr(A)), super::neg_errno(errno::EINVAL));
+                kassert_eq!(sys_setitimer(bad_which, ptr(0), ptr(0)), super::neg_errno(errno::EINVAL));
+            }
+
+            // Invalid timeval fields return EINVAL before arming.
+            for bad in
+                [encode(-1, 0, 0, 1), encode(0, -1, 0, 1), encode(0, 1_000_000, 0, 1), encode(0, 0, 0, 1_000_000)]
+            {
+                copy_to_user(A, &bad).map_err(|_| "write bad")?;
+                kassert_eq!(sys_setitimer(1, ptr(A), ptr(0)), super::neg_errno(errno::EINVAL));
+                kassert_eq!(sys_setitimer(2, ptr(A), ptr(0)), super::neg_errno(errno::EINVAL));
+            }
+
+            // Bad user pointers return EFAULT.
+            kassert_eq!(sys_getitimer(1, ptr(1)), super::neg_errno(errno::EFAULT));
+            kassert_eq!(sys_getitimer(2, ptr(1)), super::neg_errno(errno::EFAULT));
+            kassert_eq!(sys_setitimer(1, ptr(1), ptr(0)), super::neg_errno(errno::EFAULT));
+            kassert_eq!(sys_setitimer(2, ptr(0), ptr(1)), super::neg_errno(errno::EFAULT));
+
+            // Round-trip set/get/replace/disarm for ITIMER_VIRTUAL (1) and ITIMER_PROF (2).
+            for which in [1, 2] {
+                let first = encode(0, 50_000, 100, 0);
+                copy_to_user(A, &first).map_err(|_| "write first")?;
+                kassert_eq!(sys_setitimer(which, ptr(A), ptr(A + 64)), 0);
+                kassert_eq!(decode(A + 64)?, (0, 0, 0, 0));
+
+                kassert_eq!(sys_getitimer(which, ptr(A + 64)), 0);
+                let (isec, iusec, vsec, vusec) = decode(A + 64)?;
+                kassert_eq!((isec, iusec), (0, 50_000));
+                crate::kassert!(vsec > 0 || vusec > 0);
+                crate::kassert!(vsec <= 100);
+
+                // NULL new pointer disarms and returns the previous setting in old.
+                kassert_eq!(sys_setitimer(which, ptr(0), ptr(A + 64)), 0);
+                let (oisec, oiusec, ovsec, ovusec) = decode(A + 64)?;
+                kassert_eq!((oisec, oiusec), (0, 50_000));
+                crate::kassert!(ovsec > 0 || ovusec > 0);
+
+                kassert_eq!(sys_getitimer(which, ptr(A + 64)), 0);
+                kassert_eq!(decode(A + 64)?, (0, 0, 0, 0));
+
+                // Value = 0 with nonzero interval disarms and clears interval.
+                let disarm_with_interval = encode(3, 4, 0, 0);
+                copy_to_user(A, &disarm_with_interval).map_err(|_| "write disarm")?;
+                kassert_eq!(sys_setitimer(which, ptr(A), ptr(0)), 0);
+                kassert_eq!(sys_getitimer(which, ptr(A + 64)), 0);
+                kassert_eq!(decode(A + 64)?, (0, 0, 0, 0));
+            }
             Ok(())
         })?
     }

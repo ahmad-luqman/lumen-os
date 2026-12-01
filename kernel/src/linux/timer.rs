@@ -6,10 +6,119 @@ use crate::{sched, sync::SpinLock, time};
 use alloc::collections::BTreeMap;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use lumen_signal::Signal;
-use lumen_signal::pending::{Enqueued, PendingSignal, SigInfo};
+use lumen_signal::pending::{Enqueued, PendingSignal, SenderClass, SigInfo};
 use lumen_signal::timer::Setting;
+
+/// Nanoseconds charged per scheduler timer tick (1 ms at 1 kHz).
+pub const CPU_TICK_NS: u64 = 1_000_000_000 / crate::time::TICK_HZ;
+const _: () = assert!(crate::time::TICK_HZ == 1_000 && CPU_TICK_NS == 1_000_000);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ItimerKind {
+    Real,
+    Virtual,
+    Prof,
+}
+
+impl ItimerKind {
+    pub fn from_which(which: i32) -> Result<Self, u32> {
+        match which {
+            0 => Ok(Self::Real),
+            1 => Ok(Self::Virtual),
+            2 => Ok(Self::Prof),
+            _ => Err(errno::EINVAL),
+        }
+    }
+}
+
+/// Number of currently armed CPU-time interval timers (`ITIMER_VIRTUAL` +
+/// `ITIMER_PROF`) across all processes. Lets `sched::tick` skip locking
+/// `Process::signal` with one atomic load when none are armed.
+static CPU_ITIMERS_ARMED: AtomicUsize = AtomicUsize::new(0);
+static CPU_EXPIRED: AtomicBool = AtomicBool::new(false);
+static CPU_TIMER_PROCS: SpinLock<BTreeMap<u32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
+
+/// Per-process CPU-time interval timer (`ITIMER_VIRTUAL` or `ITIMER_PROF`).
+#[derive(Debug, Default)]
+struct CpuItimer {
+    remaining_ns: u64,
+    interval_ns: u64,
+}
+
+impl CpuItimer {
+    fn is_armed(&self) -> bool {
+        self.remaining_ns != 0
+    }
+
+    fn get(&self) -> (u64, u64) {
+        (self.interval_ns, self.remaining_ns)
+    }
+
+    fn set(&mut self, interval_ns: u64, value_ns: u64) -> (u64, u64) {
+        let old = self.get();
+        let was_armed = self.remaining_ns != 0;
+        if value_ns == 0 {
+            self.remaining_ns = 0;
+            self.interval_ns = 0;
+            if was_armed {
+                CPU_ITIMERS_ARMED.fetch_sub(1, Ordering::Release);
+            }
+        } else {
+            self.remaining_ns = value_ns;
+            self.interval_ns = interval_ns;
+            if !was_armed {
+                CPU_ITIMERS_ARMED.fetch_add(1, Ordering::Release);
+            }
+        }
+        old
+    }
+
+    fn disarm(&mut self) {
+        let _ = self.set(0, 0);
+    }
+
+    /// Count down by `elapsed_ns`. Returns `true` when the timer expires,
+    /// reloading a periodic interval (preserving phase across fractional or
+    /// sub-tick intervals) or disarming a one-shot timer.
+    fn tick(&mut self, elapsed_ns: u64) -> bool {
+        if self.remaining_ns == 0 || elapsed_ns == 0 {
+            return false;
+        }
+        if self.remaining_ns > elapsed_ns {
+            self.remaining_ns -= elapsed_ns;
+            return false;
+        }
+        let overshoot = elapsed_ns - self.remaining_ns;
+        if self.interval_ns == 0 {
+            self.remaining_ns = 0;
+            CPU_ITIMERS_ARMED.fetch_sub(1, Ordering::Release);
+        } else {
+            self.remaining_ns = self.interval_ns - (overshoot % self.interval_ns);
+        }
+        true
+    }
+}
+
+impl Drop for CpuItimer {
+    fn drop(&mut self) {
+        if self.remaining_ns != 0 {
+            CPU_ITIMERS_ARMED.fetch_sub(1, Ordering::Release);
+        }
+    }
+}
+
+fn remove_cpu_timer_proc(pid: u32, expected: Option<*const Process>) {
+    let mut map = CPU_TIMER_PROCS.lock();
+    let matches = match expected {
+        Some(ptr) => map.get(&pid).is_some_and(|cur| core::ptr::eq(cur.as_ptr(), ptr)),
+        None => true,
+    };
+    if matches {
+        map.remove(&pid);
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TimerId {
@@ -41,6 +150,10 @@ impl PosixTimer {
 
 pub struct Timers {
     real: PosixTimer,
+    virt: CpuItimer,
+    prof: CpuItimer,
+    pending_virt: bool,
+    pending_prof: bool,
     posix: BTreeMap<i32, PosixTimer>,
     next_instance: u64,
     owner: Option<(u32, Weak<Process>)>,
@@ -51,6 +164,10 @@ impl Default for Timers {
     fn default() -> Self {
         Self {
             real: PosixTimer::new(1, TimerNotify::Process, Signal::ALRM, 0),
+            virt: CpuItimer::default(),
+            prof: CpuItimer::default(),
+            pending_virt: false,
+            pending_prof: false,
             posix: BTreeMap::new(),
             next_instance: 0,
             owner: None,
@@ -94,7 +211,10 @@ impl Timers {
         insert_entry_for(*pid, owner, TimerId::Posix(id), timer);
         info
     }
-    /// Retire global entries before exit can release the pid. Exec retains REAL.
+    fn has_cpu_work(&self) -> bool {
+        self.virt.is_armed() || self.prof.is_armed() || self.pending_virt || self.pending_prof
+    }
+    /// Retire global entries before exit can release the pid. Exec retains interval timers.
     pub fn clear(&mut self, pid: u32, exiting: bool) {
         for timer in self.posix.values() {
             remove_entry(pid, timer);
@@ -104,6 +224,11 @@ impl Timers {
             remove_entry(pid, &self.real);
             self.real.setting = Setting::default();
             self.real.instance = None;
+            self.virt.disarm();
+            self.prof.disarm();
+            self.pending_virt = false;
+            self.pending_prof = false;
+            remove_cpu_timer_proc(pid, None);
         }
     }
 }
@@ -204,11 +329,15 @@ pub fn init() {
     let _ = sched::spawn("timers", || {
         loop {
             WAKE.wait_until(|| {
+                if CPU_EXPIRED.load(Ordering::SeqCst) {
+                    return true;
+                }
                 let deadline = EARLIEST.load(Ordering::Acquire);
                 deadline != u64::MAX && time::now_ns() >= deadline
             });
             #[cfg(feature = "ktest")]
             let _worker = WORKER_GATE.lock();
+            drain_cpu_timers();
             let now = time::now_ns();
             let expired: Vec<_> = {
                 let mut map = TIMERS.lock();
@@ -293,6 +422,103 @@ pub fn create(
     state.timers.owner = Some((process.pid(), Arc::downgrade(process)));
     state.timers.posix.insert(id, timer);
     Ok(Created { id, birth })
+}
+
+/// Snapshot `ITIMER_REAL`, `ITIMER_VIRTUAL`, or `ITIMER_PROF`.
+pub fn get_itimer(process: &Process, which: i32) -> Result<(u64, u64), u32> {
+    match ItimerKind::from_which(which)? {
+        ItimerKind::Real => get(process, TimerId::Real),
+        ItimerKind::Virtual => Ok(process.signal.lock().timers.virt.get()),
+        ItimerKind::Prof => Ok(process.signal.lock().timers.prof.get()),
+    }
+}
+
+/// Replace `ITIMER_REAL`, `ITIMER_VIRTUAL`, or `ITIMER_PROF`, returning the
+/// previous `(interval_ns, remaining_ns)`. Disarming clears the interval and
+/// preserves any already-pending signal.
+pub fn set_itimer(process: &Arc<Process>, which: i32, interval: u64, value: u64) -> Result<(u64, u64), u32> {
+    match ItimerKind::from_which(which)? {
+        ItimerKind::Real => set(process, TimerId::Real, interval, value, false),
+        kind @ (ItimerKind::Virtual | ItimerKind::Prof) => {
+            let mut state = process.signal.lock();
+            let old = match kind {
+                ItimerKind::Virtual => state.timers.virt.set(interval, value),
+                ItimerKind::Prof => state.timers.prof.set(interval, value),
+                ItimerKind::Real => unreachable!(),
+            };
+            if state.timers.has_cpu_work() {
+                CPU_TIMER_PROCS.lock().insert(process.pid(), Arc::downgrade(process));
+            } else {
+                remove_cpu_timer_proc(process.pid(), Some(Arc::as_ptr(process)));
+            }
+            Ok(old)
+        }
+    }
+}
+
+/// Charge one scheduler timer tick (1 ms) against the running thread's process
+/// CPU-time interval timers (`ITIMER_VIRTUAL` on user ticks only, `ITIMER_PROF`
+/// on both user and system ticks).
+///
+/// Called from `sched::tick` with interrupts off and no lock held
+/// (`irq::depth() == 0`). Does no allocation; expired notifications wake the
+/// `timers` worker thread to deliver `SIGVTALRM`/`SIGPROF` in thread context.
+pub fn on_cpu_tick(thread: &UserThread, from_user: bool) {
+    if CPU_ITIMERS_ARMED.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    if tick_cpu_process(thread.process(), from_user, CPU_TICK_NS) {
+        CPU_EXPIRED.store(true, Ordering::SeqCst);
+        WAKE.wake_all();
+    }
+}
+
+fn tick_cpu_process(process: &Process, from_user: bool, elapsed_ns: u64) -> bool {
+    let mut state = process.signal.lock();
+    if !state.timers.prof.is_armed() && (!from_user || !state.timers.virt.is_armed()) {
+        return false;
+    }
+    let virt_expired = from_user && state.timers.virt.tick(elapsed_ns);
+    let prof_expired = state.timers.prof.tick(elapsed_ns);
+    if virt_expired {
+        state.timers.pending_virt = true;
+    }
+    if prof_expired {
+        state.timers.pending_prof = true;
+    }
+    virt_expired || prof_expired
+}
+
+fn deliver_cpu_timers(process: &Process) {
+    let mut state = process.signal.lock();
+    let send_virt = core::mem::replace(&mut state.timers.pending_virt, false);
+    let send_prof = core::mem::replace(&mut state.timers.pending_prof, false);
+    if send_virt {
+        let _ = state.send(None, SigInfo::new(Signal::VTALRM, general::SI_KERNEL as i32), SenderClass::Other);
+    }
+    if send_prof {
+        let _ = state.send(None, SigInfo::new(Signal::PROF, general::SI_KERNEL as i32), SenderClass::Other);
+    }
+    if !state.timers.has_cpu_work() {
+        remove_cpu_timer_proc(process.pid(), Some(process as *const Process));
+    }
+}
+
+fn drain_cpu_timers() {
+    if !CPU_EXPIRED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    let procs: Vec<(u32, Weak<Process>)> = {
+        let map = CPU_TIMER_PROCS.lock();
+        map.iter().map(|(&pid, w)| (pid, w.clone())).collect()
+    };
+    for (pid, weak) in procs {
+        if let Some(process) = weak.upgrade() {
+            deliver_cpu_timers(&process);
+        } else {
+            remove_cpu_timer_proc(pid, Some(weak.as_ptr()));
+        }
+    }
 }
 
 /// Snapshot time left and interval, preserving pending-notification accounting.
@@ -830,6 +1056,180 @@ crate::ktest!(
             kassert_eq!(me.wait_signal(wanted, Some(time::now_ns())).map_err(|_| "retained user")?, fake);
             kassert!(!process.signal.lock().pending.any(|_| true));
             kassert!(!TIMERS.lock().keys().any(|key| key.1 == process.pid()));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn cpu_itimer_countdown_user_and_prof_semantics() {
+        use super::{current_process, current_thread, in_test_process, set_current_action};
+        use crate::{kassert, kassert_eq};
+        in_test_process(|pid| {
+            let _held_worker = WORKER_GATE.lock();
+            let process = current_process();
+            let me = current_thread();
+            let baseline_armed = CPU_ITIMERS_ARMED.load(Ordering::Acquire);
+            for sig in [Signal::VTALRM, Signal::PROF] {
+                set_current_action(sig, super::KernelSigaction { handler: 0x400000, ..Default::default() });
+            }
+
+            // Hold interrupts off across deterministic tick assertions so live
+            // timer ticks on this CPU cannot shift remaining counts.
+            let _irq = crate::arch::irq::push_off();
+
+            // Invalid `which` values return EINVAL.
+            kassert_eq!(get_itimer(&process, -1), Err(errno::EINVAL));
+            kassert_eq!(get_itimer(&process, 3), Err(errno::EINVAL));
+            kassert_eq!(set_itimer(&process, -1, 0, CPU_TICK_NS), Err(errno::EINVAL));
+            kassert_eq!(set_itimer(&process, 3, 0, CPU_TICK_NS), Err(errno::EINVAL));
+
+            // ITIMER_VIRTUAL counts down ONLY on user ticks; system ticks leave it unchanged.
+            kassert_eq!(set_itimer(&process, 1, 0, 3 * CPU_TICK_NS), Ok((0, 0)));
+            kassert_eq!(CPU_ITIMERS_ARMED.load(Ordering::Acquire), baseline_armed + 1);
+            for _ in 0..5 {
+                kassert!(!tick_cpu_process(&process, false, CPU_TICK_NS));
+            }
+            kassert_eq!(get_itimer(&process, 1), Ok((0, 3 * CPU_TICK_NS)));
+            kassert!(!tick_cpu_process(&process, true, CPU_TICK_NS));
+            kassert!(!tick_cpu_process(&process, true, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 1), Ok((0, CPU_TICK_NS)));
+            deliver_cpu_timers(&process);
+            kassert!(matches!(process.next_signal(me.tid()), super::Delivery::None));
+            // Third user tick expires the one-shot ITIMER_VIRTUAL and disarms it.
+            kassert!(tick_cpu_process(&process, true, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 1), Ok((0, 0)));
+            kassert_eq!(CPU_ITIMERS_ARMED.load(Ordering::Acquire), baseline_armed);
+            deliver_cpu_timers(&process);
+            let super::Delivery::Handler(d) = process.next_signal(me.tid()) else {
+                return Err("ITIMER_VIRTUAL did not queue SIGVTALRM");
+            };
+            kassert_eq!(d.info, SigInfo::new(Signal::VTALRM, general::SI_KERNEL as i32));
+            kassert!(!CPU_TIMER_PROCS.lock().contains_key(&pid));
+            // Further ticks on a disarmed timer do nothing.
+            kassert!(!tick_cpu_process(&process, true, CPU_TICK_NS));
+
+            // Fractional-tick periodic interval preserves phase (value 0.5 ms, interval 1.5 ms).
+            kassert_eq!(set_itimer(&process, 1, 1_500_000, 500_000), Ok((0, 0)));
+            kassert!(tick_cpu_process(&process, true, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 1), Ok((1_500_000, 1_000_000)));
+            deliver_cpu_timers(&process);
+            kassert!(matches!(
+                process.next_signal(me.tid()),
+                super::Delivery::Handler(d) if d.info == SigInfo::new(Signal::VTALRM, general::SI_KERNEL as i32)
+            ));
+            kassert!(tick_cpu_process(&process, true, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 1), Ok((1_500_000, 1_500_000)));
+            deliver_cpu_timers(&process);
+            kassert!(matches!(process.next_signal(me.tid()), super::Delivery::Handler(_)));
+            kassert!(!tick_cpu_process(&process, true, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 1), Ok((1_500_000, 500_000)));
+            kassert!(tick_cpu_process(&process, true, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 1), Ok((1_500_000, 1_000_000)));
+            deliver_cpu_timers(&process);
+            kassert!(matches!(process.next_signal(me.tid()), super::Delivery::Handler(_)));
+
+            // Sub-tick periodic interval (0.25 ms) never disarms on a 1 ms tick.
+            kassert_eq!(set_itimer(&process, 1, 250_000, 250_000), Ok((1_500_000, 1_000_000)));
+            kassert!(tick_cpu_process(&process, true, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 1), Ok((250_000, 250_000)));
+            deliver_cpu_timers(&process);
+            kassert!(matches!(process.next_signal(me.tid()), super::Delivery::Handler(_)));
+
+            // Disarming clears interval even when new interval is nonzero, and
+            // preserves an already-pending SIGVTALRM.
+            kassert!(tick_cpu_process(&process, true, CPU_TICK_NS));
+            deliver_cpu_timers(&process);
+            kassert_eq!(set_itimer(&process, 1, 999_000, 0), Ok((250_000, 250_000)));
+            kassert_eq!(get_itimer(&process, 1), Ok((0, 0)));
+            kassert!(matches!(
+                process.next_signal(me.tid()),
+                super::Delivery::Handler(d) if d.info.signal() == Signal::VTALRM
+            ));
+
+            // ITIMER_PROF counts down on BOTH user and system ticks.
+            kassert_eq!(set_itimer(&process, 2, 0, 3 * CPU_TICK_NS), Ok((0, 0)));
+            kassert!(!tick_cpu_process(&process, true, CPU_TICK_NS));
+            kassert!(!tick_cpu_process(&process, false, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 2), Ok((0, CPU_TICK_NS)));
+            kassert!(tick_cpu_process(&process, false, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 2), Ok((0, 0)));
+            deliver_cpu_timers(&process);
+            let super::Delivery::Handler(d) = process.next_signal(me.tid()) else {
+                return Err("ITIMER_PROF did not queue SIGPROF");
+            };
+            kassert_eq!(d.info, SigInfo::new(Signal::PROF, general::SI_KERNEL as i32));
+
+            // Both armed together: system tick decrements only PROF; user tick
+            // can expire both simultaneously and deliver both signals.
+            kassert_eq!(set_itimer(&process, 1, 0, CPU_TICK_NS), Ok((0, 0)));
+            kassert_eq!(set_itimer(&process, 2, 0, 2 * CPU_TICK_NS), Ok((0, 0)));
+            kassert!(!tick_cpu_process(&process, false, CPU_TICK_NS));
+            kassert_eq!(get_itimer(&process, 1), Ok((0, CPU_TICK_NS)));
+            kassert_eq!(get_itimer(&process, 2), Ok((0, CPU_TICK_NS)));
+            kassert!(tick_cpu_process(&process, true, CPU_TICK_NS));
+            deliver_cpu_timers(&process);
+            let mut got = [false, false];
+            for _ in 0..2 {
+                let super::Delivery::Handler(d) = process.next_signal(me.tid()) else {
+                    return Err("simultaneous expiry missed a signal");
+                };
+                if d.info.signal() == Signal::VTALRM {
+                    got[0] = true;
+                } else if d.info.signal() == Signal::PROF {
+                    got[1] = true;
+                }
+            }
+            kassert_eq!(got, [true, true]);
+
+            // execve preserves both ITIMER_VIRTUAL and ITIMER_PROF; fork does
+            // not inherit them; exit clears both and restores armed count.
+            kassert_eq!(set_itimer(&process, 1, 4 * CPU_TICK_NS, 2 * CPU_TICK_NS), Ok((0, 0)));
+            kassert_eq!(set_itimer(&process, 2, 5 * CPU_TICK_NS, 3 * CPU_TICK_NS), Ok((0, 0)));
+            kassert_eq!(CPU_ITIMERS_ARMED.load(Ordering::Acquire), baseline_armed + 2);
+            let forked = process.signal.lock().fork_copy();
+            kassert_eq!(forked.timers.virt.get(), (0, 0));
+            kassert_eq!(forked.timers.prof.get(), (0, 0));
+            drop(forked);
+            kassert_eq!(CPU_ITIMERS_ARMED.load(Ordering::Acquire), baseline_armed + 2);
+            process.exec_signals(me.tid());
+            kassert_eq!(get_itimer(&process, 1), Ok((4 * CPU_TICK_NS, 2 * CPU_TICK_NS)));
+            kassert_eq!(get_itimer(&process, 2), Ok((5 * CPU_TICK_NS, 3 * CPU_TICK_NS)));
+            process.signal.lock().timers.clear(pid, true);
+            kassert_eq!(get_itimer(&process, 1), Ok((0, 0)));
+            kassert_eq!(get_itimer(&process, 2), Ok((0, 0)));
+            kassert!(!CPU_TIMER_PROCS.lock().contains_key(&pid));
+            kassert_eq!(CPU_ITIMERS_ARMED.load(Ordering::Acquire), baseline_armed);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn cpu_itimer_live_tick_delivers_sigprof() {
+        use super::{current_process, current_thread, in_test_process};
+        use crate::kassert_eq;
+        use lumen_signal::{Blocked, SigSet};
+        in_test_process(|_| {
+            let process = current_process();
+            let me = current_thread();
+            let wanted = SigSet::of(&[Signal::PROF]);
+            me.set_blocked(Blocked::new(wanted));
+            // 2 ms periodic ITIMER_PROF driven by real sched::tick system ticks
+            // and delivered by the live `timers` worker thread.
+            kassert_eq!(set_itimer(&process, 2, 2 * CPU_TICK_NS, 2 * CPU_TICK_NS), Ok((0, 0)));
+            for _ in 0..2 {
+                let info = loop {
+                    match me.wait_signal(wanted, Some(time::now_ns())) {
+                        Ok(info) => break info,
+                        Err(errno::EAGAIN) => core::hint::spin_loop(),
+                        Err(_) => return Err("unexpected wait_signal error"),
+                    }
+                };
+                kassert_eq!(info, SigInfo::new(Signal::PROF, general::SI_KERNEL as i32));
+            }
+            let _ = set_itimer(&process, 2, 0, 0).map_err(|_| "disarm")?;
+            kassert_eq!(get_itimer(&process, 2), Ok((0, 0)));
             Ok(())
         })?
     }

@@ -248,3 +248,15 @@ tests = [
     "ktest:lumen_kernel::vfs::procfs::procfs_statm_reports_pages_across_mappings_and_zombie",
     "scenario:test_linux_proc::test_rlimit_as_data_and_fsize",
 ]
+
+[[feature]]
+name = "M10 B4 signals (#599): CR0.AM alignment checks (#AC -> SIGBUS BUS_ADRALN), ITIMER_VIRTUAL/ITIMER_PROF CPU-time countdown and SIGVTALRM/SIGPROF delivery, #MF/#AC signal mapping, and SIGSEGV ucontext RIP/GPR recovery"
+milestone = "M10"
+tests = [
+    "scenario:test_linux_proc::test_sigsegv_ucontext_recovery",
+    "ktest:lumen_kernel::arch::x86_64::fpu::save_restore_roundtrip_preserves_control_words",
+    "ktest:lumen_kernel::linux::signal::mf_and_ac_exceptions_map_to_signals",
+    "ktest:lumen_kernel::linux::process::timer::cpu_itimer_countdown_user_and_prof_semantics",
+    "ktest:lumen_kernel::linux::process::timer::cpu_itimer_live_tick_delivers_sigprof",
+    "ktest:lumen_kernel::linux::syscall::timer::cpu_itimer_syscall_abi_validation",
+]

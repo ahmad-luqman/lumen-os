@@ -269,7 +269,7 @@ fn errors_and_fork() -> R {
         eq("NULL settime EINVAL", sys(223, [candidate, 0, 0, 1, 0, 0]), -22)?;
     }
     eq("settime EFAULT", sys(223, [id as u64, 0, 1, 0, 0, 0]), -14)?;
-    for which in [1, 2, 3] {
+    for which in [3, u64::MAX] {
         eq("unsupported itimer", sys(36, [which, 0, 0, 0, 0, 0]), -22)?;
     }
     // A long-lived parent timer makes inheritance observable by state alone.

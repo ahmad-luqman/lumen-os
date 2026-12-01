@@ -159,7 +159,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   ktests: `TraceMark`/`for_each_switch_since` and `ManualBalance`/`InflightGuard` waiting out `balance` passes, #522); `arch/x86_64/context.rs` switches threads.
   `arch/x86_64/`: GDT/TSS (per CPU), IDT (`TLB_SHOOTDOWN` on vector `0x3e`, #376; M6's deferred `#DB` handling, `DEFERRED_LSTAR_DB`/`DEFERRED_STUB_DB`), entry
   stubs and the vector map, `percpu.rs` (GS base, CPU index, `loaded_space`, #376, `DebugTrap` pending debug traps, #384), `irq.rs` (nested interrupt disable),
-  `syscall.rs` (`SyscallFrame`, `SyscallReturn`, `unwind_to_kernel`), `fpu.rs` (M6's `FpuMode`, `UserFpuState`; `install_signal`, `signal_xfeature_layout`, #384),
+  `syscall.rs` (`SyscallFrame`, `SyscallReturn`, `unwind_to_kernel`), `fpu.rs` (M6's `FpuMode`, `UserFpuState`; `install_signal`, `signal_xfeature_layout`, #384; `CR0_AM` set at boot on every CPU so ring-3 `RFLAGS.AC` raises `#AC`, #599),
   local and I/O APIC, 8259 and PIT registers, serial, IST stacks. `user.rs`: ring-3 entry/exit (`run_elf_process`, `UserExit`, `UserFault`), fault-safe copies (`copy_from_user`, `copy_to_user`, `copy_to_user_partial`, `copy_cstr_from_user`, `.lumen_fixup`), non-faulting futex atomics (`read_u32_nofault`, `cmpxchg_u32`, `fault_in_writable`, `.lumen_fixup_nofault`, #373, #383), `handle_user_exception` and `dispatch_syscall`. `crash.rs`: crash
   reporter. `ktest.rs`: test runner (`lumen.ktest=` runs only the tests with given name prefixes);
   #459's `smoltcp_links_and_echoes_over_loopback` checks IPv4/IPv6 TCP
@@ -629,11 +629,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   refused), `open_kernel_file`, `ConsoleIo`
   (`Capture`, `Serial`, `Vt(VtId)`), `in_test_process` (`add_ktest_thread`,
   `with_process_user`), and `RegisteredProcess` (#264);
-  `linux/signal.rs` (#373, #384: `RestartBlock`, `ERESTARTSYS`,
+  `linux/signal.rs` (#373, #384, #599: `RestartBlock`, `ERESTARTSYS`,
   `interrupted_with`, `exit_to_user` syscall/fork return hook,
   `exit_to_user_from_interrupt` non-IST return hook, `force_fault`,
   `force_sigsegv`, `force_debug_trap`, `exception` translating CPU faults
-  to `SigInfo`) and `linux/signal/frame.rs` (`deliver`/`restore`:
+  to `SigInfo`, ktest `mf_and_ac_exceptions_map_to_signals`) and `linux/signal/frame.rs` (`deliver`/`restore`:
   `rt_sigframe` copy-out/copy-in and FPU/XSTATE snapshot/restore outside
   siglock, `FrameFailure`/`FailureReason`, #384);
   `linux/futex.rs` (#383: `FutexKey` (`Private`, `Anon`, `File`,
@@ -652,8 +652,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   with `seq`, `wq`, `KernelPollHead` and `instance`, backing
   `AnonObj::EventFd`/`AnonObj::TimerFd` and driven by `TIMERS`);
   `linux/timer.rs` (`#[path = "timer.rs"]` under `process`, re-exported as
-  `linux::timer`, #392, #477: `Timers`, `TimerId` (`Real`, `Posix`),
-  `PosixTimer`, `TimerNotify`, global `TIMERS` deadline map with `Entry`
+  `linux::timer`, #392, #477, #599: `Timers`, `TimerId` (`Real`, `Posix`),
+  `ItimerKind` (`Real`, `Virtual`, `Prof`), `CpuItimer` (`CPU_TICK_NS`,
+  `CPU_ITIMERS_ARMED`, `CPU_TIMER_PROCS`, `get_itimer`/`set_itimer`,
+  `on_cpu_tick` from `sched::tick` waking the worker to deliver `SIGVTALRM`/
+  `SIGPROF` in thread context; ktests
+  `cpu_itimer_countdown_user_and_prof_semantics`,
+  `cpu_itimer_live_tick_delivers_sigprof`), `PosixTimer`, `TimerNotify`, global
+  `TIMERS` deadline map with `Entry`
   covering `Process` and `TimerFd` targets (`TIMERFD_OWNER`, `requeue_timerfd`,
   `wake_worker`), boot-CPU `on_tick` wakeup and timer worker thread from
   `timer::init`, `create`/`set`/`get`/`delete`/`overrun`/`delivered`/`clear`);
@@ -719,7 +725,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   over `wait_ready`, `PollWait` and `KernelFile::pollable`, #374, #385,
   #471), `pipe` (`pipe`, `pipe2`,
   `dup`, `dup2`, `dup3`, `mknod`, `mknodat`, #386), `timer` (`alarm`,
-  `getitimer`, `setitimer`, `timer_create`, `timer_settime`,
+  `getitimer`, `setitimer` (`ITIMER_REAL`, `ITIMER_VIRTUAL`, `ITIMER_PROF`,
+  #599; ktest `cpu_itimer_syscall_abi_validation`), `timer_create`, `timer_settime`,
   `timer_gettime`, `timer_getoverrun`, `timer_delete`, #392) and `sys`
   (`sched_yield`, `sched_setaffinity`, `sched_getaffinity`, `getpriority`,
   `setpriority`, `getrusage`, `sysinfo`, `prctl`, `statfs`, `fstatfs`,
