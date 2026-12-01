@@ -3218,9 +3218,9 @@ def test_runners_premature_exit_protocol(tmp_path, monkeypatch, runner, removed,
         run = gvisor_guest.run_guest_binary(session.execute, binary, logs=logs)
     expected = (
         Outcome.FAIL
-        if verdict == "failure"
+        if verdict == "failure" and ending == "exit 0"
         else Outcome.PASS
-        if verdict is True or (removed and ending == "exit 0")
+        if verdict is True or (verdict is False and removed and ending == "exit 0")
         else Outcome.ERROR
     )
     assert run.results == {case: expected}
@@ -3255,3 +3255,22 @@ def test_premature_exit_evidence_cannot_override_nonzero_exit(code):
 def test_unfinished_case_retains_failure_markers(marker, normal_exit):
     run = gvisor.parse(GOOD.split("[       OK ]")[0] + marker, exit_code=0, normal_exit=normal_exit)
     assert run.results == {"E.A": Outcome.FAIL}
+
+
+@pytest.mark.parametrize("normal_exit", [False, True])
+@pytest.mark.parametrize("timed_out", [False, True])
+def test_unfinished_failure_cannot_mask_crash_or_timeout(normal_exit, timed_out):
+    run = gvisor.parse(
+        GOOD.split("[       OK ]")[0] + "fault.cc:59: Failure\n",
+        exit_code=-11,
+        timed_out=timed_out,
+        normal_exit=normal_exit,
+    )
+    outcome = Outcome.TIMEOUT if timed_out else Outcome.ERROR
+    assert run.results == {"E.A": outcome}
+    assert not run.errors
+    for xfail in ({}, {"eventfd_test:E.A": gvisor.Xfail("known failure", 582)}):
+        problems = gvisor.compare("eventfd_test", run, {"eventfd_test:E.A": "fail"}, xfail)
+        assert any(f"got {outcome.value}" in problem for problem in problems)
+        assert gvisor._needs_retry(outcome, xfail.get("eventfd_test:E.A"), "fail") == timed_out
+        assert ("missing retry: eventfd_test:E.A" in problems) == timed_out

@@ -223,9 +223,10 @@ def parse(
 
     `normal_exit` is runner evidence that TEST_PREMATURE_EXIT_FILE was absent
     after exit, never inferred from gtest output. It only affects an active
-    case without a verdict, and cannot override a nonzero exit or watchdog.
-    Googletest silently skips creating the file if fopen fails, so absence is
-    weaker evidence than a verdict: a printed failure always wins.
+    case without a verdict. For that case, precedence is: watchdog -> TIMEOUT,
+    nonzero exit (including signal codes) -> ERROR, printed failure -> FAIL,
+    normal_exit -> PASS, otherwise -> ERROR. Googletest silently skips creating
+    the file if fopen fails, so absence cannot override a printed failure.
     """
     results, errors = {}, []
     active = None
@@ -272,12 +273,14 @@ def parse(
     if interrupted:
         results.setdefault(
             active,
-            Outcome.FAIL
-            if active_failed
-            else Outcome.TIMEOUT
+            Outcome.TIMEOUT
             if timed_out
+            else Outcome.ERROR
+            if exit_code != 0
+            else Outcome.FAIL
+            if active_failed
             else Outcome.PASS
-            if exit_code == 0 and normal_exit
+            if normal_exit
             else Outcome.ERROR,
         )
     elif timed_out:
