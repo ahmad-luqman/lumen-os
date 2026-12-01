@@ -43,3 +43,8 @@ tests = [
     "ktest:lumen_kernel::linux::epoll::serial_safety_step_rechecks_without_notification",
     "ktest:lumen_kernel::linux::epoll::nested_wait_keeps_guard_after_guardless_removal",
 ]
+
+[[feature]]
+name = "Seeded /dev/random supports epoll with persistent readable events and preserved event data (#547)"
+milestone = "M9"
+tests = ["ktest:lumen_kernel::vfs::devfs::watch_open_random_device"]

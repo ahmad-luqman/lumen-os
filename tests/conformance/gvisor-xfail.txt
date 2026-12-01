@@ -35,8 +35,7 @@
 # Entries below come from KVM heavy run 46280642686 (all four shards), each
 # pointing at its tracking issue; a fixed case passing fails the gate, so its
 # line is deleted in the fix's PR.
-epoll_test:EpollTest.ReadyMutexCircularity # misc deviation #547
-epoll_test:EpollTest.WatchOpenRandomDevice # misc deviation #547
+epoll_test:EpollTest.ReadyMutexCircularity # needs signalfd (ENOSYS by design in M9, section 8) #578
 eventfd_test:EventfdTest.BigWriteFails skip # test skips when uname release is below 6.9 (Lumen reports 6.6) #547
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/0 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
 socket_abstract_test:AbstractUnixSockets/AllSocketPairTest.SetSocketRecvBufForceAboveMax/1 # SO_RCVBUFFORCE above rmem_max passes; fails on capset drop (EPERM, M11) and unshare(CLONE_NEWUSER) (ENOSYS) #540
@@ -394,54 +393,54 @@ socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Shutd
 socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/3 # socket stress #545
 socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/4 # socket stress #545
 socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/5 # socket stress #545
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/0 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/1 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/10 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/11 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/12 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/13 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/14 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/15 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/16 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/17 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/18 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/19 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/2 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/20 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/21 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/22 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/23 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/3 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/4 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/5 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/6 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/7 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/8 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/9 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/0 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/1 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/10 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/11 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/12 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/13 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/14 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/15 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/16 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/17 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/18 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/19 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/2 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/20 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/21 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/22 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/23 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/3 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/4 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/5 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/6 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/7 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/8 skip # skips on Lumen, passes natively #547
-socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/9 skip # skips on Lumen, passes natively #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/0 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/1 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/10 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/11 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/12 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/13 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/14 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/15 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/16 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/17 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/18 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/19 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/2 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/20 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/21 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/22 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/23 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/3 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/4 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/5 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/6 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/7 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/8 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/9 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/0 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/1 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/10 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/11 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/12 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/13 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/14 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/15 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/16 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/17 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/18 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/19 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/2 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/20 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/21 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/22 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/23 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/3 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/4 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/5 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/6 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/7 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/8 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/9 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/0 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/1 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/10 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
@@ -457,33 +456,33 @@ socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPairCmsgTest.CredPassDiffer
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/0 # CLONE_NEWPID and PID namespace credential translation require M11 #540
 socket_unix_pair_test:AllUnixDomainSockets/UnixSocketPeerCredTest.PeerCredAcrossPIDNamespace/6 # CLONE_NEWPID and PID namespace credential translation require M11 #540
 socket_unix_pair_test:UnixSocketPeerCredRaceTest.SendCredsRacesWithPeerReap timeout # 5000 forks across 4 threads outrun the 60 s case watchdog now that capget lets it run #545
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/0 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/1 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/10 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/11 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/2 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/3 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/4 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/5 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/6 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/7 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/8 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/9 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/0 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/1 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/10 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/11 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/2 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/3 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/4 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/5 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/6 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/7 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/8 skip # skips on Lumen, passes natively #547
-socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/9 skip # skips on Lumen, passes natively #547
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/0 # misc deviation #547
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/1 # misc deviation #547
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/2 # misc deviation #547
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/3 # misc deviation #547
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/4 # misc deviation #547
-socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/5 # misc deviation #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/0 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/1 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/10 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/11 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/2 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/3 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/4 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/5 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/6 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/7 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/8 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/9 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/0 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/1 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/10 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/11 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/2 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/3 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/4 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/5 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/6 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/7 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/8 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_seqpacket_local_test:SeqpacketUnixSockets/UnixNonStreamSocketPairTest.FragmentedSendMsg/9 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/0 # needs network namespaces (M11) #540
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/1 # needs network namespaces (M11) #540
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/2 # needs network namespaces (M11) #540
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/3 # needs network namespaces (M11) #540
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/4 # needs network namespaces (M11) #540
+socket_unix_unbound_abstract_test:AllUnixDomainSockets/UnboundAbstractUnixSocketPairTest.BindConnectInSubNamespace/5 # needs network namespaces (M11) #540

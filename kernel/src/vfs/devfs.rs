@@ -404,7 +404,7 @@ impl VfsInode for DevfsInode {
 
     fn pollable(&self) -> Option<&dyn Pollable> {
         match self.kind {
-            DevKind::Console | DevKind::Tty => Some(self),
+            DevKind::Console | DevKind::Tty | DevKind::Random => Some(self),
             _ => None,
         }
     }
@@ -412,6 +412,15 @@ impl VfsInode for DevfsInode {
 
 impl Pollable for DevfsInode {
     fn poll(&self, mode: AccessMode, waker: Option<&Arc<dyn PollWaker>>) -> (PollMask, Option<PollGuard>) {
+        if self.kind == DevKind::Random {
+            // Linux v6.12 drivers/char/random.c random_poll: readiness is
+            // independent of open mode. Once seeded, the pool never drains.
+            // No subscription: poll and epoll's guardless timer rechecks a
+            // pool first seeded by a later RDRAND retry.
+            let mask =
+                if rng::is_seeded() { PollMask::IN | PollMask::RDNORM } else { PollMask::OUT | PollMask::WRNORM };
+            return (mask, None);
+        }
         // Match `read_at`/`write_at` when called outside a registered Linux
         // process: `/dev/console` falls back to non-blocking EOF / `klog`
         // (same readiness as `Capture`), while `/dev/tty` has no controlling
@@ -443,6 +452,58 @@ impl Pollable for DevfsInode {
         (mask, guard)
     }
 }
+
+crate::ktest!(
+    fn watch_open_random_device() {
+        use crate::linux::general;
+        use crate::net::sock::ktest_support::syscall as call;
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use lumen_epoll::{EPOLL_CTL_ADD, EPOLLIN, EPOLLOUT};
+        use lumen_vfs::OpenFlags;
+
+        // The ktest guest has virtio-rng; do not seed the real pool with
+        // synthetic bytes merely to make a readiness test pass.
+        kassert!(rng::is_seeded());
+        let fs = Devfs::new(DevId::makedev(0, 547));
+        let node = fs.root_inode().lookup(b"random").map_err(|_| "random")?;
+        let pollable = node.pollable().ok_or("random must support epoll")?;
+        for mode in [AccessMode::ReadOnly, AccessMode::WriteOnly, AccessMode::ReadWrite] {
+            let (mask, guard) = pollable.poll(mode, None);
+            kassert_eq!(mask, PollMask::IN | PollMask::RDNORM);
+            kassert!(guard.is_none());
+        }
+        kassert!(fs.root_inode().lookup(b"urandom").map_err(|_| "urandom")?.pollable().is_none());
+
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let base = process::KTEST_USER_VA;
+            let file = process::open_kernel_file(b"/dev/random", OpenFlags::O_RDONLY | OpenFlags::O_NONBLOCK, 0)
+                .map_err(|_| "open random")?;
+            let fd = process::install_current_fd(file, false).map_err(|_| "install random")? as u64;
+            let epfd = call(general::__NR_epoll_create1, [0; 6]);
+            kassert!((epfd as i64) >= 0);
+            let mut event = [0u8; 12];
+            event[..4].copy_from_slice(&(EPOLLIN | EPOLLOUT).to_le_bytes());
+            let data = 0x547_abcd_1234_5678u64;
+            event[4..].copy_from_slice(&data.to_le_bytes());
+            copy_to_user(base, &event).map_err(|_| "write event")?;
+            kassert_eq!(call(general::__NR_epoll_ctl, [epfd, u64::from(EPOLL_CTL_ADD), fd, base, 0, 0]), 0);
+            // Level triggering persists after a read, and a seeded random
+            // device does not report EPOLLOUT even when it was requested.
+            for _ in 0..2 {
+                kassert_eq!(call(general::__NR_epoll_wait, [epfd, base, 1, 0, 0, 0]), 1);
+                copy_from_user(&mut event, base).map_err(|_| "read event")?;
+                kassert_eq!(u32::from_le_bytes(event[..4].try_into().unwrap()), EPOLLIN);
+                kassert_eq!(u64::from_le_bytes(event[4..].try_into().unwrap()), data);
+                kassert_eq!(call(general::__NR_read, [fd, base + 64, 32, 0, 0, 0]), 32);
+            }
+            kassert_eq!(call(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_epoll_wait, [epfd, base, 1, 0, 0, 0]), 0);
+            kassert_eq!(call(general::__NR_close, [epfd, 0, 0, 0, 0, 0]), 0);
+            Ok(())
+        })?
+    }
+);
 
 crate::ktest!(
     fn devfs_directory_mountpoints_are_fixed() {

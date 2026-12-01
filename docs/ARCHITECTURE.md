@@ -10091,7 +10091,12 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
   - `/dev/random` (`1:8`, `0o666`) and `/dev/urandom` (`1:9`, `0o666`):
     `read` → `crate::rng` (`-EAGAIN` while the pool is unseeded: neither
     RDRAND nor virtio-rng has fed it, never a clock-seeded fallback),
-    `write` → `count`, `lseek` → 0.
+    `write` → `count`, `lseek` → 0. `/dev/random` supports poll/epoll (#547):
+    `POLLIN | POLLRDNORM` once seeded, otherwise `POLLOUT | POLLWRNORM`,
+    independent of open mode (Linux v6.12 `random_poll`). The pool never
+    drains; guardless timer rechecks observe later seeding without drawing
+    entropy in poll. `/dev/urandom` retains the default poll mask and no
+    epoll support, as Linux's `urandom_fops` has no poll callback.
   - `/dev/tty` (`5:0`, `0o666`): opens the caller's controlling terminal,
     the PTY slave when one is associated; `-ENXIO` without one.
   - `/dev/console` (`5:1`, `0o620`): routes to the calling process's
@@ -14039,6 +14044,10 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
 
 **M9's tests (designed in #450).**
 
+- **Random-device epoll regression (#547):**
+  `ktest:lumen_kernel::vfs::devfs::watch_open_random_device` checks seeded
+  readiness for every open mode, epoll ADD and zero-timeout waits with exact
+  mask/data, persistent readiness after reads, and removal on last close.
 - **Scenario files:**
   - `tests/scenarios/test_net.py` (new, B0: sockets, the stack, `AF_UNIX`,
     ICMP, stress);

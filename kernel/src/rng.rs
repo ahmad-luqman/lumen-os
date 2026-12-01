@@ -205,6 +205,12 @@ pub fn sources() -> Sources {
     Sources { rdrand: RDRAND.load(Ordering::Relaxed) == RDRAND_IN_USE, virtio: VIRTIO.load(Ordering::Relaxed) }
 }
 
+/// Whether the pool can supply bytes, even if its hardware sources are lost.
+/// Does not draw entropy or wait for a device.
+pub fn is_seeded() -> bool {
+    POOL.lock().is_seeded()
+}
+
 /// Counters since boot (`random --stats`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Stats {

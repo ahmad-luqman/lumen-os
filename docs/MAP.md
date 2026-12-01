@@ -272,7 +272,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
   `LatchedCache`, #349); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
   `flush`, straight to the device, past its cache). `rng.rs`: randomness: `rng::fill`, `u64`, `below`,
-  `sources`, `stats` (the shell's `random`, rhai's `random()`), RDRAND and
+  `sources`, `stats` (the shell's `random`, rhai's `random()`),
+  `is_seeded` (nonblocking pool readiness for devfs, #547), RDRAND and
   the virtio-rng driver (its own queue, one deadline per request, dropped
   on a failed request) feeding a ChaCha20 pool. `power.rs`: `reboot` and `shutdown` (ACPI S5;
   the shell's commands sync the filesystems first, `shell/commands.rs`'s `sync_then_announce`, #352);
@@ -456,7 +457,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `vfs/devfs.rs` (`null`, `zero`, `random`, `urandom`, `tty`, `console`,
   `ptmx` with `TerminalOpen::{Ptmx, Alias, Console}` and `terminal_open`, #388, #389;
   `DevKind::MountDir`, the fixed `pts` and `shm` directories other
-  filesystems mount over, #433),
+  filesystems mount over, #433; `/dev/random` poll support (#547) reports
+  seeded read readiness, with guardless rechecks before seeding;
+  `watch_open_random_device` covers epoll registration, masks, data, reads and close),
   `vfs/devpts.rs` (M8, #388, #389: `/dev/pts` filesystem `Devpts` on dev
   0:5, `PTY_MAX` = 256, `TtyEnd` open-description lifetime, `open`
   allocating PTY pairs on `/dev/ptmx` and resolving `/dev/tty` and
