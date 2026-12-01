@@ -653,11 +653,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `AnonObj::EventFd`/`AnonObj::TimerFd` and driven by `TIMERS`);
   `linux/timer.rs` (`#[path = "timer.rs"]` under `process`, re-exported as
   `linux::timer`, #392, #477, #599: `Timers`, `TimerId` (`Real`, `Posix`),
-  `CpuItimer`, `CPU_ITIMERS_ARMED`, `CPU_PENDING_SIGNALS`, `CPU_TIMER_PROCS`,
-  `cpu_itimers_armed`, `get_itimer`, `set_itimer`, `on_cpu_tick` (from
-  `sched::tick`), `flush_cpu_timers` (from `exit_to_user`), `drain_cpu_timers`
-  (worker fallback via `ProcTable::deliver_cpu_timers`), ktests
-  `cpu_itimer_countdown_user_and_prof_semantics` and
+  `CpuItimer`, `CPU_ITIMERS_ARMED`, `CPU_PENDING_SIGNALS`, `CPU_EXPIRED`,
+  `CPU_TIMER_PROCS`, `cpu_itimers_armed`, `get_itimer`, `set_itimer`,
+  `on_cpu_tick` (from `sched::tick`), `flush_cpu_timers` (from `exit_to_user`),
+  `drain_cpu_timers` (worker fallback via `ProcTable::deliver_cpu_timers`),
+  ktests `cpu_itimer_countdown_user_and_prof_semantics` and
   `cpu_itimer_live_tick_delivers_sigprof`, `PosixTimer`, `TimerNotify`, global
   `TIMERS` deadline map with `Entry`
   covering `Process` and `TimerFd` targets (`TIMERFD_OWNER`, `requeue_timerfd`,

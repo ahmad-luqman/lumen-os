@@ -23,7 +23,7 @@ mod timers;
 
 use core::ffi::c_int;
 
-const USAGE: &str = "usage: m8_proc fork-wait|signal-spin|signals|faults|signal-bad <kind>|signal-fatal blocked|ignored|signal-hold|signal-probe <pid>|signal-wait restart|eintr|signal-kill <pid>";
+const USAGE: &str = "usage: m8_proc fork-wait|signal-spin|signals|faults|signal-bad <kind>|signal-fatal blocked|ignored|signal-hold|signal-probe <pid>|signal-wait restart|eintr|signal-kill <pid>|ucontext-recovery";
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {

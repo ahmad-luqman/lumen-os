@@ -604,23 +604,21 @@ impl ProcTable {
     /// `SIGPROF`) through `send_locked` under `PROCS` then `signal`.
     pub(super) fn deliver_cpu_timers(&mut self, process: &Process) {
         let mut state = process.signal.lock();
-        let (send_virt, send_prof) = timer::take_pending_cpu_timers(process, &mut state);
-        if process.pid() == INIT_PID {
-            return;
-        }
-        for (due, sig) in [(send_virt, Signal::VTALRM), (send_prof, Signal::PROF)] {
-            if due {
-                let (result, change) = self.send_locked(
-                    process,
-                    &mut state,
-                    None,
-                    SigInfo::new(sig, general::SI_KERNEL as i32),
-                    SenderClass::Other,
-                    None,
-                );
-                result.expect("standard signal");
-                debug_assert!(change.is_none());
+        for (kind, sig) in [(timer::CpuItimerKind::Virtual, Signal::VTALRM), (timer::CpuItimerKind::Prof, Signal::PROF)]
+        {
+            if !timer::take_pending_cpu_timer(process, &mut state, kind) || process.pid() == INIT_PID {
+                continue;
             }
+            let (result, change) = self.send_locked(
+                process,
+                &mut state,
+                None,
+                SigInfo::new(sig, general::SI_KERNEL as i32),
+                SenderClass::Other,
+                None,
+            );
+            result.expect("standard signal");
+            debug_assert!(change.is_none());
         }
     }
 

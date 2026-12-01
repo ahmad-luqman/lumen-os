@@ -6304,18 +6304,19 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - `SIGSEGV` carries `SEGV_MAPERR` or `SEGV_ACCERR` with `si_addr` = CR2.
   - `sigaltstack` overflow, or a frame that doesn't fit, forces `SIGSEGV`.
   - `tgkill` (Go's `SIGURG`, 2,165 census calls) works.
-- **What M10 adds:**
+- **What M10 adds (#599):**
   - **CR0.AM at boot on every CPU.** Without it a user EFLAGS.AC never faults. With it a misaligned ring-3 access is #AC, which already maps to `SIGBUS` `BUS_ADRALN` with `si_addr` 0, as Linux's `do_trap`.
     - CR0.AM checks only ring 3. The entry paths already clear RFLAGS.AC when SMAP is on (`LUMEN_SMAP_ENABLED`, `idt.rs`).
-    - Test: `ExceptionTest.AlignmentCheck`.
+    - Tested by Lumen's `m8_proc ucontext-recovery` `alignment_check` (`test_linux_proc::test_sigsegv_ucontext_recovery`, strict under KVM and in CI when `LUMEN_ACCEL` is unset; QEMU TCG runs misaligned loads with `RFLAGS.AC=1` without raising `#AC`), `ktest:lumen_kernel::linux::signal::mf_and_ac_exceptions_map_to_signals`, and gVisor's `ExceptionTest.AlignmentCheck` under KVM.
   - **`ITIMER_VIRTUAL` and `ITIMER_PROF`.**
-    - The scheduler tick already charges each thread's user and system time (`charge_tick`, `cpu_time[2]`). The two itimers count down the process's user time and user plus system time at that tick, and send `SIGVTALRM` and `SIGPROF`.
-    - `getitimer`/`setitimer` accept `which` 1 and 2. Today they give `-EINVAL`, which is all that stops `SigIretTest.CheckRcxR11`; its rcx/r11 check is unmeasured until then.
-  - **The three floating-point cases.** `ExceptionTest.X87DivideByZeroUnmasked`, `SSEDivideByZeroUnmasked` and `X87StatusClobber` "failed to die" in A4's local TCG run.
-    - QEMU's TCG doesn't raise #XM for SSE, so the SSE case is unproven either way.
-    - TCG does raise x87 #MF at `fwait` or the next FP instruction when CR0.NE is set (Lumen sets it). So the two x87 cases may be real Lumen bugs.
-    - B4 runs all three under KVM, the heavy job's accelerator, finds why the x87 ones survive, and fixes what fails there. The `SIGFPE` mapping itself is built.
-  - **`test_linux_proc::test_sigsegv_ucontext_recovery`:** a PR-tier regression scenario for the built ucontext path. A handler changes RIP and two GPRs, and the program resumes at the new RIP with the new values.
+    - The scheduler tick already charges each thread's user and system time (`charge_tick`, `cpu_time[2]`). The two itimers count down the process's user time (`ITIMER_VIRTUAL`, `SIGVTALRM`) and user plus system time (`ITIMER_PROF`, `SIGPROF`) at that tick, with Linux v6.12 `set_cpu_itimer` semantics (arming a positive value adds one 1 ms tick; disarming retains the supplied interval).
+    - `getitimer`/`setitimer` now accept `which` 1 and 2; `rcx`/`r11` preservation across interrupt-delivered `SIGPROF` and `rt_sigreturn` is checked by `m8_proc ucontext-recovery` `itimer_virtual_and_prof` (unblocking `SigIretTest.CheckRcxR11`). Blocked-`SIGVTALRM` expiry visibility (`getitimer == 0` -> `rt_sigpending()`) and `CpuItimer` semantics are covered by `itimer_virtual_and_prof`, `ktest:lumen_kernel::linux::process::timer::cpu_itimer_countdown_user_and_prof_semantics`, `cpu_itimer_live_tick_delivers_sigprof`, and `cpu_itimer_syscall_abi_validation`.
+    - **Deviations:** (1) on a kernel-tick `ITIMER_PROF` expiry (`from_user == false`), the `timers` worker fallback can queue `SIGPROF` while a thread is still blocked in a syscall, whereas Linux queues via `POSIX_CPU_TIMERS_TASK_WORK` only on return to user (Lumen leaves `sigpending` unset on kernel ticks so blocked or ignored `SIGPROF` never causes spurious `-EINTR`); (2) for sub-tick intervals (`< 1 ms`), Linux's absolute `expires += incr` lets `getitimer` report `TICK_NSEC` while behind, whereas Lumen drops missed sub-tick periods and reports `interval_ns - (overshoot % interval_ns)` with the same signal rate.
+  - **The three floating-point cases.** `ExceptionTest.X87DivideByZeroUnmasked`, `SSEDivideByZeroUnmasked`, and `X87StatusClobber` "failed to die" in A4's local TCG run; B4 investigated them and confirmed they were TCG artifacts rather than Lumen bugs:
+    - QEMU TCG checks for pending unmasked x87 exceptions only on an explicit `fwait` (`helper_fwait`), never on waiting x87 instructions (`fstp`, `fld`, `fadd`), and never raises `#XM` or `#AC`.
+    - `m8_proc ucontext-recovery` `x87_divide_by_zero_unmasked` (`fdivp` + `fwait`, direct, across `getpid`, and across a `nanosleep` context switch) proves Lumen delivers `SIGFPE` / `FPE_FLTDIV` with exact `si_addr` on both `FXSAVE64` and `XSAVE64` under both TCG and KVM; `mf_and_ac_exceptions_map_to_signals` covers every unmasked x87 status bit including DE (`FPE_FLTUND`).
+    - `X87StatusClobber` (waiting `fstp` without `fwait`) and `SSEDivideByZeroUnmasked` (`#XM`, tested by `m8_proc ucontext-recovery` `sse_divide_by_zero_unmasked`, strict under KVM/CI and verified unmasked `MXCSR=0x1d84` under TCG) require KVM for hardware trap evidence.
+  - **`test_linux_proc::test_sigsegv_ucontext_recovery`:** a PR-tier regression scenario (`m8_proc ucontext-recovery`) checking `SIGSEGV` ucontext RIP/GPR recovery, `#AC`, x87 `#MF`, SSE `#XM`, and `ITIMER_VIRTUAL`/`ITIMER_PROF` (`rcx`/`r11` preservation and blocked-`SIGVTALRM` expiry). Under `GITHUB_ACTIONS` with `LUMEN_ACCEL` unset it requires KVM so `#AC` and `#XM` cannot silently fall back.
 - **No vDSO, by decision.** The census can't see `clock_gettime`, `gettimeofday`, `time` or `getcpu` calls on Linux, where the vDSO answers them. On Lumen musl makes them as syscalls, which works.
 
 **Resource limits (B3).**
@@ -7565,7 +7566,8 @@ and C5; C6 for `rt_sigtimedwait`), and D3 depends on C13.
   within a process and exit step 3 removes a process's entries before its
   pid can be freed. A disarm, re-arm or delete removes the timer's current entry
   (its key known from the timer) under `signal`, then `TIMERS`.
-- **Expiry:** each armed timer but a `SIGEV_NONE` one has an entry in
+- **Expiry:** each armed wall-clock or POSIX timer except a `SIGEV_NONE` one
+  has an entry in
   `TIMERS`, a kernel-wide `SpinLock<BTreeMap<(deadline, pid, instance),
   (Weak<Process>, TimerId)>>` (`TimerId`: `Real` or a POSIX timer's id),
   whose earliest deadline is also kept in an atomic. The boot CPU's timer
@@ -7578,34 +7580,6 @@ and C5; C6 for `rt_sigtimedwait`), and D3 depends on C13.
   variant, all in that path's one `PROCS` then `signal` hold, as Linux's
   `posixtimer_send_sigqueue` works under one `siglock` hold, in this
   order:
-- **CPU-time interval timers (`ITIMER_VIRTUAL`, `ITIMER_PROF`):** stored
-  inline in `Process::signal`'s `Timers` (`CpuItimer`, 1 ms tick
-  granularity; arming a positive value adds one tick, matching Linux's
-  `set_cpu_itimer`, and periodic reload preserves sub-tick phase). Two
-  global atomics (`CPU_ITIMERS_ARMED` and `CPU_PENDING_SIGNALS`) keep the
-  unarmed tick and return-to-user paths to a single atomic load; a
-  separate `CPU_TIMER_PROCS` `SpinLock<BTreeMap<u32, Weak<Process>>>`
-  (leaf under `Process::signal`) tracks processes with armed or pending
-  CPU timers. On every CPU, `sched::tick` (after releasing `CPUS[cpu]`,
-  `irq::depth() == 0`) checks `CPU_ITIMERS_ARMED`, clones the current
-  `UserThread` (never deallocating in interrupt context because
-  `CURRENT[cpu]` retains its reference), and calls `timer::on_cpu_tick`:
-  under `Process::signal` with no allocation, `ITIMER_VIRTUAL` counts
-  down on user ticks (`from_user == true`) and `ITIMER_PROF` on both
-  user and system ticks. On expiry, `on_cpu_tick` sets `pending_virt` /
-  `pending_prof`, increments `CPU_PENDING_SIGNALS`, sets the interrupted
-  thread's `sigpending` flag (Linux `POSIX_CPU_TIMERS_TASK_WORK`
-  semantics), and wakes the `timers` worker as a fallback. Before
-  returning to ring 3, `linux::signal::exit_to_user` calls
-  `timer::flush_cpu_timers`, which routes pending notifications through
-  `PROCS.lock().deliver_cpu_timers(process)` (`PROCS` then `signal`,
-  `INIT_PID` guard, `send_locked` with `SI_KERNEL` and `cancel_stop` on
-  group exit) so the signal is already pending before user space can
-  observe the expired timer via `getitimer`. The `timers` worker's
-  `drain_cpu_timers` runs the same `PROCS` delivery path for any process
-  that does not immediately return to ring 3 (such as kernel-mode ktests
-  or threads parked in a blocking wait).
-  For wall-clock `TIMERS` entries, the worker runs in this order:
   1. The check: the timer at that `TimerId` still has the entry's
      `instance`. If not (re-armed, disarmed or deleted since), the entry
      is stale and nothing else happens. Delivery may also already have
@@ -7656,6 +7630,49 @@ and C5; C6 for `rt_sigtimedwait`), and D3 depends on C13.
   forwarding past now, as Linux's `common_timer_get`. Lumen projects that
   remainder from a copy: reads do not move the live deadline or consume
   periods that later worker/delivery accounting must include.
+- **CPU-time interval timers (`ITIMER_VIRTUAL`, `ITIMER_PROF`):** stored
+  inline in `Process::signal`'s `Timers` (`CpuItimer`, 1 ms tick
+  granularity; arming a positive value adds one tick, matching Linux's
+  `set_cpu_itimer`; for sub-tick intervals, Linux's absolute `expires +=
+  incr` reports `TICK_NSEC` while behind, whereas Lumen drops missed
+  sub-tick periods and reports `interval_ns - (overshoot % interval_ns)`
+  with the same signal rate). Three global atomics (`CPU_ITIMERS_ARMED`,
+  `CPU_PENDING_SIGNALS`, and `CPU_EXPIRED`) keep the unarmed tick,
+  return-to-user, and worker paths to a single atomic load; a separate
+  `CPU_TIMER_PROCS` `SpinLock<BTreeMap<u32, Weak<Process>>>` (leaf under
+  `Process::signal`) tracks processes with armed or pending CPU timers.
+  On every CPU, `sched::tick` (after releasing `CPUS[cpu]`,
+  `irq::depth() == 0`) checks `CPU_ITIMERS_ARMED`, clones the current
+  `UserThread` (never deallocating in interrupt context because the
+  running thread's `user.linux` slot holds its own `Arc<UserThread>`),
+  and calls `timer::on_cpu_tick`: under `Process::signal` with no
+  allocation, `ITIMER_VIRTUAL` counts down on user ticks
+  (`from_user == true`) and `ITIMER_PROF` on both user and system ticks.
+  On expiry, `CpuItimer::tick` sets its inline `pending` flag and bumps
+  `CPU_PENDING_SIGNALS`:
+  - On a user-tick expiry (`from_user == true`), `on_cpu_tick` sets
+    `sigpending` on the interrupted thread (acting as a notify-resume
+    kick without touching any `WaitQueue`, since the thread was in ring
+    3) and does not wake the worker; `exit_to_user_from_interrupt`
+    immediately calls `exit_to_user` -> `timer::flush_cpu_timers`.
+  - On a kernel-tick expiry (`from_user == false`), `on_cpu_tick` leaves
+    `sigpending` untouched (so a blocked or ignored `SIGPROF` never
+    causes spurious `-EINTR` in `WaitQueue`), sets `CPU_EXPIRED`, and
+    wakes the `timers` worker as a fallback. Syscall exit still flushes
+    before returning to ring 3 via `settle_user_return` ->
+    `exit_to_user` -> `timer::flush_cpu_timers`.
+  `SignalState::next()` leaves `sigpending` set in its nothing-dequeued
+  branch whenever `timers.has_pending_cpu()` is true so a tick landing
+  between `flush_cpu_timers` and `next_signal` loops around and flushes
+  immediately. Both `flush_cpu_timers` and the worker's
+  `drain_cpu_timers` (which checks `has_pending_cpu()` under
+  `Process::signal` before taking `PROCS`) route delivery through
+  `PROCS.lock().deliver_cpu_timers(process)` (`PROCS` then `signal`,
+  `INIT_PID` guard, `send_locked` with `SI_KERNEL` and `cancel_stop` on
+  group exit). A deviation from Linux's `POSIX_CPU_TIMERS_TASK_WORK`: on
+  a kernel-tick `ITIMER_PROF` expiry, the worker fallback can queue
+  `SIGPROF` while a thread is still blocked in a syscall rather than
+  waiting for return to user.
 - **`SIGEV_NONE`:** such a timer has no `TIMERS` entry and never sends, as
   Linux's `common_timer_set` never starts its hrtimer ("SIGEV_NONE timers
   are not queued"); `timer_gettime` works its state out from the clock,
@@ -14099,15 +14116,16 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     `#UD` in 64-bit mode, so ring 3 can't raise them), `#NP`, and the
     out-of-memory `SIGKILL`. `#AC` is enabled (`CR0.AM` set on every CPU,
     #599) and tested in `test_sigsegv_ucontext_recovery` (strict under
-    KVM, including CI; TCG runs misaligned loads with `RFLAGS.AC=1`
-    without raising `#AC`) and `mf_and_ac_exceptions_map_to_signals`.
+    KVM and in CI when `LUMEN_ACCEL` is unset; TCG runs misaligned loads
+    with `RFLAGS.AC=1` without raising `#AC`) and
+    `mf_and_ac_exceptions_map_to_signals`.
     `#MF` (`CR0.NE` set) is tested end-to-end on `fwait` (direct, across
     `getpid`, and across a `nanosleep` context switch) in
     `test_sigsegv_ucontext_recovery` under both TCG and KVM, plus every
     unmasked x87 class in `mf_and_ac_exceptions_map_to_signals`; waiting
     x87 instructions other than `fwait` (such as `fstp`/`fld`/`fadd`)
-    only trap under KVM because QEMU TCG checks `fpu_check_raise_ferr_irq`
-    only on explicit `fwait`. Real `#SS` delivery is not
+    only trap under KVM because QEMU TCG checks for pending unmasked x87
+    exceptions only on explicit `fwait` (`helper_fwait`). Real `#SS` delivery is not
     tested under TCG (the non-canonical push raises `#GP`), nor real `#XM`
     delivery (TCG sets its status without trapping). `ok ss` accepts TCG's
     #GP fallback and `ok xm` / `sse_divide_by_zero_unmasked` accept its

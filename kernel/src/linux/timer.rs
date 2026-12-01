@@ -16,7 +16,7 @@ const CPU_TICK_NS: u64 = 1_000_000_000 / crate::time::TICK_HZ;
 const _: () = assert!(crate::time::TICK_HZ == 1_000 && CPU_TICK_NS == 1_000_000);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CpuItimerKind {
+pub(super) enum CpuItimerKind {
     Virtual,
     Prof,
 }
@@ -46,7 +46,11 @@ static CPU_ITIMERS_ARMED: AtomicUsize = AtomicUsize::new(0);
 /// Number of expired CPU-timer notifications awaiting delivery to `Process::signal`.
 /// Lets `exit_to_user` skip `PROCS` with one atomic load on the hot path.
 static CPU_PENDING_SIGNALS: AtomicUsize = AtomicUsize::new(0);
+/// Set by `on_cpu_tick` on a kernel-tick expiry so the `timers` worker drains
+/// pending CPU-timer signals for threads that do not return to user space soon.
 static CPU_EXPIRED: AtomicBool = AtomicBool::new(false);
+/// Processes with an armed or pending CPU-time interval timer, inspected by
+/// `drain_cpu_timers` (leaf SpinLock under `Process::signal`).
 static CPU_TIMER_PROCS: SpinLock<BTreeMap<u32, Weak<Process>>> = SpinLock::new(BTreeMap::new());
 
 /// Whether any process currently has `ITIMER_VIRTUAL` or `ITIMER_PROF` armed.
@@ -59,11 +63,12 @@ pub fn cpu_itimers_armed() -> bool {
 struct CpuItimer {
     remaining_ns: u64,
     interval_ns: u64,
+    pending: bool,
 }
 
 impl CpuItimer {
-    fn is_armed(&self) -> bool {
-        self.remaining_ns != 0
+    fn has_work(&self) -> bool {
+        self.remaining_ns != 0 || self.pending
     }
 
     fn get(&self) -> (u64, u64) {
@@ -79,6 +84,20 @@ impl CpuItimer {
         } else if was_armed && !now_armed {
             CPU_ITIMERS_ARMED.fetch_sub(1, Ordering::Release);
         }
+    }
+
+    fn mark_pending(&mut self) {
+        if !core::mem::replace(&mut self.pending, true) {
+            CPU_PENDING_SIGNALS.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    fn take_pending(&mut self) -> bool {
+        let was_pending = core::mem::take(&mut self.pending);
+        if was_pending {
+            CPU_PENDING_SIGNALS.fetch_sub(1, Ordering::Release);
+        }
+        was_pending
     }
 
     /// Replace interval and value following Linux v6.12 `set_cpu_itimer`:
@@ -99,13 +118,16 @@ impl CpuItimer {
     }
 
     /// Count down by `elapsed_ns`. Returns `true` when the timer expires,
-    /// reloading a periodic interval or disarming a one-shot timer.
+    /// marking `pending`, bumping `CPU_PENDING_SIGNALS`, and reloading a
+    /// periodic interval or disarming a one-shot timer.
     ///
-    /// Deviation from Linux's `check_cpu_itimer`: `check_cpu_itimer` adds
-    /// `incr` once per tick without subtracting sub-tick overshoot (`expires +=
-    /// incr`), which lets sub-tick intervals lag; Lumen preserves phase with
-    /// `interval_ns - (overshoot % interval_ns)` so fractional-tick and
-    /// sub-tick periodic timers never disarm or drift.
+    /// Deviation from Linux's `check_cpu_itimer`: Linux keeps an absolute
+    /// `expires` and adds `incr` once per tick (`expires += incr`), so for
+    /// sub-tick intervals (`interval_ns < CPU_TICK_NS`) Linux's `getitimer`
+    /// reports `TICK_NSEC` when `expires` falls behind. Lumen drops missed
+    /// sub-tick periods and reports `interval_ns - (overshoot % interval_ns)`;
+    /// the signal rate (at most one coalesced standard signal per tick) is the
+    /// same.
     fn tick(&mut self, elapsed_ns: u64) -> bool {
         if self.remaining_ns == 0 || elapsed_ns == 0 {
             return false;
@@ -120,6 +142,7 @@ impl CpuItimer {
         } else {
             self.remaining_ns = self.interval_ns - (overshoot % self.interval_ns);
         }
+        self.mark_pending();
         true
     }
 }
@@ -127,6 +150,7 @@ impl CpuItimer {
 impl Drop for CpuItimer {
     fn drop(&mut self) {
         self.disarm();
+        let _ = self.take_pending();
     }
 }
 
@@ -173,8 +197,6 @@ pub struct Timers {
     real: PosixTimer,
     virt: CpuItimer,
     prof: CpuItimer,
-    pending_virt: bool,
-    pending_prof: bool,
     posix: BTreeMap<i32, PosixTimer>,
     next_instance: u64,
     owner: Option<(u32, Weak<Process>)>,
@@ -187,8 +209,6 @@ impl Default for Timers {
             real: PosixTimer::new(1, TimerNotify::Process, Signal::ALRM, 0),
             virt: CpuItimer::default(),
             prof: CpuItimer::default(),
-            pending_virt: false,
-            pending_prof: false,
             posix: BTreeMap::new(),
             next_instance: 0,
             owner: None,
@@ -244,31 +264,16 @@ impl Timers {
             CpuItimerKind::Prof => &mut self.prof,
         }
     }
-    fn mark_pending_cpu(&mut self, virt: bool, prof: bool) {
-        let mut added = 0;
-        if virt && !self.pending_virt {
-            self.pending_virt = true;
-            added += 1;
-        }
-        if prof && !self.pending_prof {
-            self.pending_prof = true;
-            added += 1;
-        }
-        if added != 0 {
-            CPU_PENDING_SIGNALS.fetch_add(added, Ordering::Release);
-        }
-    }
-    fn take_pending_cpu(&mut self) -> (bool, bool) {
-        let virt = core::mem::take(&mut self.pending_virt);
-        let prof = core::mem::take(&mut self.pending_prof);
-        let cleared = usize::from(virt) + usize::from(prof);
-        if cleared != 0 {
-            CPU_PENDING_SIGNALS.fetch_sub(cleared, Ordering::Release);
-        }
-        (virt, prof)
+    pub(super) fn has_pending_cpu(&self) -> bool {
+        self.virt.pending || self.prof.pending
     }
     fn has_cpu_work(&self) -> bool {
-        self.virt.is_armed() || self.prof.is_armed() || self.pending_virt || self.pending_prof
+        self.virt.has_work() || self.prof.has_work()
+    }
+    fn untrack_if_idle(&self, pid: u32, expected: Option<*const Process>) {
+        if !self.has_cpu_work() {
+            remove_cpu_timer_proc(pid, expected);
+        }
     }
     /// Retire global entries before exit can release the pid. Exec retains interval timers.
     pub fn clear(&mut self, pid: u32, exiting: bool) {
@@ -282,15 +287,10 @@ impl Timers {
             self.real.instance = None;
             self.virt.disarm();
             self.prof.disarm();
-            let _ = self.take_pending_cpu();
-            remove_cpu_timer_proc(pid, None);
+            let _ = self.virt.take_pending();
+            let _ = self.prof.take_pending();
+            self.untrack_if_idle(pid, None);
         }
-    }
-}
-
-impl Drop for Timers {
-    fn drop(&mut self) {
-        let _ = self.take_pending_cpu();
     }
 }
 
@@ -507,7 +507,7 @@ pub fn set_itimer(process: &Arc<Process>, which: i32, interval: u64, value: u64)
             if state.timers.has_cpu_work() {
                 CPU_TIMER_PROCS.lock().insert(process.pid(), Arc::downgrade(process));
             } else {
-                remove_cpu_timer_proc(process.pid(), Some(Arc::as_ptr(process)));
+                state.timers.untrack_if_idle(process.pid(), Some(Arc::as_ptr(process)));
             }
             Ok(old)
         }
@@ -518,19 +518,23 @@ pub fn set_itimer(process: &Arc<Process>, which: i32, interval: u64, value: u64)
 /// CPU-time interval timers (`ITIMER_VIRTUAL` on user ticks only, `ITIMER_PROF`
 /// on both user and system ticks).
 ///
-/// Called from `sched::tick` with interrupts off and no lock held
-/// (`irq::depth() == 0`). Does no allocation; expired notifications mark the
-/// interrupted thread `sigpending` so `exit_to_user` delivers them before
-/// returning to ring 3 (Linux `POSIX_CPU_TIMERS_TASK_WORK`) and also wake the
-/// `timers` worker as a fallback.
+/// Called from `sched::tick` after checking [`cpu_itimers_armed`], with
+/// interrupts off and no lock held (`irq::depth() == 0`). Does no allocation.
+/// On a user-tick expiry (`from_user == true`), sets `sigpending` on the
+/// interrupted thread so `exit_to_user_from_interrupt` flushes it immediately
+/// before returning to ring 3 without waking the worker. On a kernel-tick
+/// expiry (`from_user == false`), leaves `sigpending` untouched (avoiding
+/// spurious `-EINTR` in `WaitQueue` when `SIGPROF` is blocked or ignored):
+/// syscall exit still flushes via `exit_to_user`, and the `timers` worker is
+/// woken as a fallback for kernel-mode threads or long blocking waits.
 pub fn on_cpu_tick(thread: &UserThread, from_user: bool) {
-    if !cpu_itimers_armed() {
-        return;
-    }
     if tick_cpu_process(thread.process(), from_user, CPU_TICK_NS) {
-        sched::with_current(|t| t.set_sigpending());
-        CPU_EXPIRED.store(true, Ordering::SeqCst);
-        WAKE.wake_all();
+        if from_user {
+            sched::with_current(|t| t.set_sigpending());
+        } else {
+            CPU_EXPIRED.store(true, Ordering::SeqCst);
+            WAKE.wake_all();
+        }
     }
 }
 
@@ -538,7 +542,6 @@ fn tick_cpu_process(process: &Process, from_user: bool, elapsed_ns: u64) -> bool
     let mut state = process.signal.lock();
     let virt_expired = from_user && state.timers.virt.tick(elapsed_ns);
     let prof_expired = state.timers.prof.tick(elapsed_ns);
-    state.timers.mark_pending_cpu(virt_expired, prof_expired);
     virt_expired || prof_expired
 }
 
@@ -551,12 +554,12 @@ pub fn flush_cpu_timers(process: &Process) {
     PROCS.lock().deliver_cpu_timers(process);
 }
 
-pub(super) fn take_pending_cpu_timers(process: &Process, state: &mut SignalState) -> (bool, bool) {
-    let pending = state.timers.take_pending_cpu();
-    if !state.timers.has_cpu_work() {
-        remove_cpu_timer_proc(process.pid(), Some(process as *const Process));
+pub(super) fn take_pending_cpu_timer(process: &Process, state: &mut SignalState, kind: CpuItimerKind) -> bool {
+    let due = state.timers.cpu_mut(kind).take_pending();
+    if due {
+        state.timers.untrack_if_idle(process.pid(), Some(process as *const Process));
     }
-    pending
+    due
 }
 
 fn drain_cpu_timers() {
@@ -569,7 +572,10 @@ fn drain_cpu_timers() {
     };
     for (pid, weak) in procs {
         if let Some(process) = weak.upgrade() {
-            PROCS.lock().deliver_cpu_timers(&process);
+            let pending = process.signal.lock().timers.has_pending_cpu();
+            if pending {
+                PROCS.lock().deliver_cpu_timers(&process);
+            }
         } else {
             remove_cpu_timer_proc(pid, Some(weak.as_ptr()));
         }
@@ -1275,35 +1281,63 @@ crate::ktest!(
             kassert!(!CPU_TIMER_PROCS.lock().contains_key(&pid));
             kassert_eq!(CPU_ITIMERS_ARMED.load(Ordering::Acquire), baseline_armed);
 
-            // Dropping an armed CpuItimer or a Timers with pending expiries
-            // keeps the global atomic counters balanced without an explicit clear().
+            // Dropping an armed, pending CpuItimer keeps both global atomic
+            // counters balanced without an explicit clear().
             let mut orphan = CpuItimer::default();
             kassert_eq!(orphan.set(0, CPU_TICK_NS), (0, 0));
+            orphan.mark_pending();
             kassert_eq!(CPU_ITIMERS_ARMED.load(Ordering::Acquire), baseline_armed + 1);
+            kassert_eq!(CPU_PENDING_SIGNALS.load(Ordering::Acquire), baseline_pending + 1);
             drop(orphan);
             kassert_eq!(CPU_ITIMERS_ARMED.load(Ordering::Acquire), baseline_armed);
-
-            let mut orphan_timers = Timers::default();
-            orphan_timers.mark_pending_cpu(true, false);
-            kassert_eq!(CPU_PENDING_SIGNALS.load(Ordering::Acquire), baseline_pending + 1);
-            drop(orphan_timers);
             kassert_eq!(CPU_PENDING_SIGNALS.load(Ordering::Acquire), baseline_pending);
 
-            // With the `timers` worker held out by `_held_worker`, `exit_to_user`
-            // itself must queue an expired CPU timer into `Process::signal.pending`
-            // before returning to ring 3, even when the signal is blocked.
+            // With the `timers` worker held out by `_held_worker`:
+            // 1. User-tick expiry (`on_cpu_tick(&me, true)`) sets `sigpending`,
+            //    and `next_signal` leaves `sigpending` set while a CPU timer
+            //    expiry is still unqueued (no lost fast path). `exit_to_user`
+            //    then flushes blocked SIGVTALRM into `Process::signal.pending`
+            //    and clears `sigpending`.
             drop(_irq);
             let vtalrm = lumen_signal::SigSet::of(&[Signal::VTALRM]);
-            me.set_blocked(lumen_signal::Blocked::new(vtalrm));
+            let prof = lumen_signal::SigSet::of(&[Signal::PROF]);
+            me.set_blocked(lumen_signal::Blocked::new(lumen_signal::SigSet::of(&[Signal::VTALRM, Signal::PROF])));
+            sched::clear_current_sigpending();
             kassert_eq!(set_itimer(&process, 1, 0, CPU_TICK_NS), Ok((0, 0)));
-            kassert!(tick_cpu_process(&process, true, 2 * CPU_TICK_NS));
+            on_cpu_tick(&me, true);
+            kassert!(!sched::current_sigpending());
+            on_cpu_tick(&me, true);
             kassert_eq!(get_itimer(&process, 1), Ok((0, 0)));
+            kassert!(sched::current_sigpending());
             kassert!(!super::current_pending().contains(Signal::VTALRM));
+            // Simulate a tick landing between `flush_cpu_timers` and `next_signal`.
+            kassert!(matches!(process.next_signal(me.tid()), super::Delivery::None));
+            kassert!(sched::current_sigpending());
             let mut frame = crate::arch::syscall::SyscallFrame::default();
             kassert!(!crate::linux::signal::exit_to_user(&mut frame, None));
+            kassert!(!sched::current_sigpending());
             kassert!(super::current_pending().contains(Signal::VTALRM));
             let info = me.wait_signal(vtalrm, Some(time::now_ns())).map_err(|_| "blocked VTALRM")?;
             kassert_eq!(info, SigInfo::new(Signal::VTALRM, general::SI_KERNEL as i32));
+
+            // 2. Kernel-tick expiry (`on_cpu_tick(&me, false)`) with SIGPROF
+            //    blocked must NOT set `sigpending` (no spurious EINTR in
+            //    WaitQueue), and `exit_to_user` still flushes SIGPROF before
+            //    returning to ring 3.
+            {
+                let _irq = crate::arch::irq::push_off();
+                kassert_eq!(set_itimer(&process, 2, 0, CPU_TICK_NS), Ok((0, 0)));
+                on_cpu_tick(&me, false);
+                on_cpu_tick(&me, false);
+                kassert_eq!(get_itimer(&process, 2), Ok((0, 0)));
+                kassert!(!sched::current_sigpending());
+                kassert!(!super::current_pending().contains(Signal::PROF));
+            }
+            kassert!(!crate::linux::signal::exit_to_user(&mut frame, None));
+            kassert!(!sched::current_sigpending());
+            kassert!(super::current_pending().contains(Signal::PROF));
+            let info = me.wait_signal(prof, Some(time::now_ns())).map_err(|_| "blocked PROF")?;
+            kassert_eq!(info, SigInfo::new(Signal::PROF, general::SI_KERNEL as i32));
             me.set_blocked(lumen_signal::Blocked::default());
             kassert_eq!(CPU_PENDING_SIGNALS.load(Ordering::Acquire), baseline_pending);
             kassert_eq!(CPU_ITIMERS_ARMED.load(Ordering::Acquire), baseline_armed);
@@ -1328,13 +1362,20 @@ crate::ktest!(
             // ticks must expire ITIMER_PROF while leaving ITIMER_VIRTUAL untouched.
             kassert_eq!(set_itimer(&process, 1, 0, 2 * CPU_TICK_NS), Ok((0, 0)));
             kassert_eq!(set_itimer(&process, 2, 2 * CPU_TICK_NS, 2 * CPU_TICK_NS), Ok((0, 0)));
-            let deadline = time::now_ns().saturating_add(30_000_000_000);
+            let thread_ticks = || {
+                sched::with_current(|t| {
+                    let [user, sys] = t.cpu_time();
+                    user + sys
+                })
+                .unwrap_or(0)
+            };
+            let start_ticks = thread_ticks();
             for _ in 0..2 {
                 let info = loop {
                     match me.wait_signal(prof_set, Some(time::now_ns())) {
                         Ok(info) => break info,
                         Err(errno::EAGAIN) => {
-                            if time::now_ns() >= deadline {
+                            if thread_ticks().saturating_sub(start_ticks) >= 5_000 {
                                 set_itimer(&process, 1, 0, 0).map_err(|_| "disarm virt")?;
                                 set_itimer(&process, 2, 0, 0).map_err(|_| "disarm prof")?;
                                 return Err("timed out waiting for live ITIMER_PROF SIGPROF");

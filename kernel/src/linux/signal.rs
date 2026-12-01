@@ -47,8 +47,10 @@ pub const ERESTARTSYS: u32 = RestartCode::Sys as u32;
 /// syscall's context: `SyscallExit::new` of its number), with interrupts
 /// on and no lock held. `None` is passed on later passes of the loop and
 /// after `rt_sigreturn` (C5). Non-IST interrupt returns use
-/// `exit_to_user_from_interrupt`; IST vectors are excluded. Resolves a
-/// restart code in `frame.rax` only with a syscall context. Without one,
+/// `exit_to_user_from_interrupt`; IST vectors are excluded. Flushes any
+/// pending CPU-time interval timer expiries (`timer::flush_cpu_timers`) before
+/// inspecting pending signals, then resolves a restart code in `frame.rax`
+/// only with a syscall context. Without one,
 /// registers stay unchanged, but a restart-block result drops the stored
 /// block. Dequeues pending signals with the fatal check first, builds handler
 /// frames outside the signal lock, and clears sigpending when none remain.
@@ -308,14 +310,9 @@ crate::ktest!(
 
         process::in_test_process(|_| {
             let me = process::current_thread();
-            process::set_current_action(
-                Signal::BUS,
-                process::KernelSigaction { handler: 0x400000, ..Default::default() },
-            );
-            process::set_current_action(
-                Signal::FPE,
-                process::KernelSigaction { handler: 0x400000, ..Default::default() },
-            );
+            for sig in [Signal::BUS, Signal::FPE] {
+                process::set_current_action(sig, process::KernelSigaction { handler: 0x400000, ..Default::default() });
+            }
             process::set_current_action(
                 Signal::USR1,
                 process::KernelSigaction {

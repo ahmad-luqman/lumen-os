@@ -2493,9 +2493,9 @@ pub fn tick(from_user: bool) {
     }
     // `current_user_thread` relies on the `set_current_user_thread` invariant
     // (only the thread itself writes `user.linux`, with interrupts off). Because
-    // `CURRENT[cpu]` keeps its own `Arc<UserThread>` alive across this tick,
-    // dropping the clone here only decrements the count and never deallocates
-    // in interrupt context.
+    // the running thread's `user.linux` slot holds its own `Arc<UserThread>`
+    // across this tick, dropping the clone here only decrements the count and
+    // never deallocates in interrupt context.
     if crate::linux::timer::cpu_itimers_armed()
         && let Some(linux) = current_user_thread()
     {

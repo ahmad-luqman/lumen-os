@@ -654,7 +654,7 @@ def test_rlimit_as_data_and_fsize(boot, tmp_path):
 def test_sigsegv_ucontext_recovery(boot, tmp_path):
     """M10 B4 (#599): SIGSEGV ucontext RIP/GPR recovery, CR0.AM #AC -> SIGBUS,
     x87 #MF and SSE #XM -> SIGFPE, and ITIMER_VIRTUAL/ITIMER_PROF delivery."""
-    if os.environ.get("GITHUB_ACTIONS"):
+    if os.environ.get("GITHUB_ACTIONS") and not os.environ.get("LUMEN_ACCEL"):
         assert default_accel() == "kvm", (
             f"CI must run test_sigsegv_ucontext_recovery under KVM so #AC and #XM "
             f"cannot silently fall back (got accel={default_accel()!r})"

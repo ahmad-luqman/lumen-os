@@ -648,7 +648,14 @@ impl SignalState {
                 return Delivery::Park;
             }
             let Some(info) = self.pending.dequeue_entry(t.slot, t.blocked).expect("current slot") else {
-                sched::clear_current_sigpending();
+                // Keep `sigpending` set if a CPU-time itimer expired between
+                // `flush_cpu_timers` and `next_signal` so the return-to-user
+                // loop goes round and flushes it immediately.
+                if self.timers.has_pending_cpu() {
+                    sched::with_current(|th| th.set_sigpending());
+                } else {
+                    sched::clear_current_sigpending();
+                }
                 return Delivery::None;
             };
             let info = self.timers.delivered(info);
