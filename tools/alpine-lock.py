@@ -226,7 +226,7 @@ def parse_index(text: str, repo: str) -> dict[str, Package]:
     return packages
 
 
-def parse_wanted(text: str) -> list[str]:
+def parse_wanted(text: str, packages_file: str = "alpine-packages.txt") -> list[str]:
     """`tools/alpine-packages.txt`: a name per line, `#` comments."""
     names = []
     for n, line in enumerate(text.splitlines(), 1):
@@ -234,12 +234,12 @@ def parse_wanted(text: str) -> list[str]:
         if not word:
             continue
         if not _NAME.fullmatch(word):
-            raise LockError(f"alpine-packages.txt:{n}: not a package name: {word!r}")
+            raise LockError(f"{packages_file}:{n}: not a package name: {word!r}")
         if word in names:
-            raise LockError(f"alpine-packages.txt:{n}: {word} listed twice")
+            raise LockError(f"{packages_file}:{n}: {word} listed twice")
         names.append(word)
     if not names:
-        raise LockError("alpine-packages.txt names no package")
+        raise LockError(f"{packages_file} names no package")
     return names
 
 
@@ -260,6 +260,7 @@ def resolve(
     wanted: list[str],
     available: dict[str, Package],
     installed: dict[str, Package],
+    packages_file: str = "alpine-packages.txt",
 ) -> Resolution:
     """The packages `wanted` needs that `installed` doesn't have, from
     `available`, sorted by name.
@@ -307,7 +308,7 @@ def resolve(
             names = ", ".join(sorted(p.name for p in providers))
             raise LockError(
                 f"{needed_by} needs {dep}, which {names} all provide: "
-                "name the one to use in tools/alpine-packages.txt"
+                f"name the one to use in {packages_file}"
             )
         return providers[0]
 
@@ -342,7 +343,7 @@ def resolve(
         if name not in available:
             providers = sorted(p.name for p in available.values() if p.satisfies(Dep(name)))
             hint = f" ({', '.join(providers)} provide it: name one)" if providers else ""
-            raise LockError(f"alpine-packages.txt names {name}, which the index lacks{hint}")
+            raise LockError(f"{packages_file} names {name}, which the index lacks{hint}")
         choose(available[name])
     drain()
 
@@ -369,7 +370,7 @@ def resolve(
             if atom.conflict and met(atom):
                 raise LockError(
                     f"{pkg.name} joined by install_if, but {atom} no longer holds: "
-                    "name the packages to use in tools/alpine-packages.txt"
+                    f"name the packages to use in {packages_file}"
                 )
 
     everything = (*installed.values(), *chosen.values())
@@ -770,6 +771,16 @@ HANDLED_SCRIPTS: dict[tuple[str, str, str], str] = {
         ".post-upgrade",
         "54cc3475aeed9c363fadad8b7d6ca506c557a384f38f98e26163c947510d313d",
     ): "only prints a notice for upgrades from Ruby <2.5; this is a fresh install (#452)",
+    (
+        "icu-data-en",
+        ".post-install",
+        "1b60012707d8e5c6735bbe4620a08335e019618b776462da11fe2574d4a3dba4",
+    ): "only prints a notice pointing at icu-data-full for non-English locales (#581)",
+    (
+        "nodejs",
+        ".post-upgrade",
+        "c8583fb8e4a56334d1ecf10341ea5710b67b32954aa504a2691d507d1227454b",
+    ): "only warns about a stale pre-split npm package on upgrade; this is a fresh install (#581)",
 }
 
 
@@ -1044,7 +1055,7 @@ def _read_index(blob: bytes, repo: str) -> tuple[dict[str, Package], str]:
 
 
 def cmd_lock(a: argparse.Namespace) -> int:
-    wanted = parse_wanted(a.packages.read_text())
+    wanted = parse_wanted(a.packages.read_text(), a.packages.name)
     version_file = a.minirootfs / ".version"
     db = a.minirootfs / "lib/apk/db/installed"
     if not version_file.is_file() or not db.is_file():
@@ -1059,7 +1070,7 @@ def cmd_lock(a: argparse.Namespace) -> int:
         index, description = _read_index(blob, repo)
         indexes[repo] = (description, hashlib.sha256(blob).hexdigest())
         parsed.append(index)
-    resolution = resolve(wanted, merge_repos(parsed), installed)
+    resolution = resolve(wanted, merge_repos(parsed), installed, a.packages.name)
 
     a.apk_dir.mkdir(parents=True, exist_ok=True)
     hashes = {}

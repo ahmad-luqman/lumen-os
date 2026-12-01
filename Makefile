@@ -341,3 +341,18 @@ test-heavy: ## Run heavy scenarios serially on KVM (no TCG fallback)
 	$(MAKE) --no-print-directory iso rootfs
 	@rc=0; LUMEN_ACCEL=kvm uv run --frozen pytest tests/scenarios -m heavy -v -n 1 --junitxml=$(HEAVY_JUNIT) || rc=$$?; \
 		case $$rc in 0) exit 0 ;; 5) $(HARNESS) status --check --tier heavy ;; *) exit $$rc ;; esac
+
+# M10 runtime image (#581): opt-in, never part of the default build or test.
+.PHONY: deps-runtimes rootfs-runtimes
+$(BUILD)/deps/alpine-runtimes/.lock: tools/alpine-runtimes.lock tools/fetch-alpine-packages.sh tools/alpine-lock.py
+	tools/fetch-alpine-packages.sh tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes
+	cp tools/alpine-runtimes.lock $@
+
+deps-runtimes: ## Fetch the sha256-pinned M10 runtime packages
+	tools/fetch-alpine-packages.sh tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes
+	@cmp -s tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes/.lock || cp tools/alpine-runtimes.lock $(BUILD)/deps/alpine-runtimes/.lock
+
+$(BUILD)/alpine-runtimes.ext4: tools/mkrootfs-runtimes.sh tools/ext4-image.sh tools/ext4-signed-hash.sh tools/alpine-lock.py tools/runtime-sources.py $(shell find tools/runtimes -type f) $(BUILD)/deps/alpine-runtimes/.lock $(BUILD)/deps/alpine-minirootfs/.version
+	tools/mkrootfs-runtimes.sh $@
+
+rootfs-runtimes: $(BUILD)/alpine-runtimes.ext4 ## Build the deterministic M10 runtime image with offline sources

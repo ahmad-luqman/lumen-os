@@ -1,0 +1,40 @@
+name: runtime-feasibility
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "tools/runtimes/**"
+      - "tools/alpine-runtimes.*"
+      - "tools/runtime-*"
+      - "tools/mkrootfs-runtimes.sh"
+      - "tools/alpine-lock.py"
+      - "tools/fetch-alpine-packages.sh"
+      - ".github/workflows/runtime-feasibility.yml"
+permissions:
+  contents: read
+concurrency:
+  group: runtime-feasibility-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  measure:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v7
+      - name: Require host-resolved package lock
+        run: test -s tools/alpine-runtimes.lock
+      - name: Prepare pinned dependencies and image
+        run: |
+          make deps deps-runtimes rootfs-runtimes
+      - name: Verify runtime image and sources
+        run: LUMEN_TEST_RUNTIME_IMAGE=1 uv run --frozen pytest tests/harness/test_rootfs_runtimes.py -q
+      # Container Python records monotonic wall time, kernel RSS and sampled VmPeak.
+      - name: Measure offline native Linux workloads at 2 and 4 GiB
+        run: tools/runtime-feasibility.sh
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: runtime-feasibility
+          path: build/runtime-feasibility
+          if-no-files-found: warn

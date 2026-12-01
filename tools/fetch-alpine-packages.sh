@@ -2,7 +2,7 @@
 # Fetch every .apk in tools/alpine-packages.lock into build/deps/alpine-packages/,
 # sha256-checked (#344), for tools/mkrootfs-dev.sh to build build/alpine-dev.ext4.
 #
-#   tools/fetch-alpine-packages.sh        (`make deps-dev`)
+#   tools/fetch-alpine-packages.sh [lock [apk-dir]] (defaults: `make deps-dev`)
 #
 # The lock is read by tools/alpine-lock.py (`files`), its one parser. A file
 # already there with the locked sha256 is kept, one with another is fetched
@@ -55,8 +55,8 @@
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
-LOCK="$ROOT/tools/alpine-packages.lock"
-DIR="$ROOT/build/deps/alpine-packages"
+LOCK=${1:-$ROOT/tools/alpine-packages.lock}
+DIR=${2:-$ROOT/build/deps/alpine-packages}
 # tools/mirror-alpine-packages.sh uploads to this release (its REPO and TAG);
 # tests/harness/test_rootfs_dev.py checks the two agree.
 DURABLE_MIRROR='https://github.com/ahmad-luqman/lumen-os/releases/download/alpine-apk-mirror/{sha256}.apk'

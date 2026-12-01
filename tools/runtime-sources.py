@@ -1,0 +1,114 @@
+#!/usr/bin/env python3
+"""Build deterministic M10 offline sources; `lock` deliberately refreshes sha256 pins."""
+
+from __future__ import annotations
+
+import argparse
+import gzip
+import hashlib
+import io
+import json
+import shutil
+import tarfile
+import zipfile
+from pathlib import Path
+
+SOURCES = Path(__file__).resolve().parent / "runtimes"
+
+
+def digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def artifacts(source: Path = SOURCES) -> dict[str, bytes]:
+    files = {
+        p.relative_to(source).as_posix(): p.read_bytes()
+        for p in sorted(source.rglob("*"))
+        if p.is_file() and p.name != "sources.lock"
+    }
+    proxy = "go-proxy/example.com/census/@v/"
+    files[proxy + "v1.0.0.mod"] = files["go-dependency/go.mod"]
+    files[proxy + "v1.0.0.info"] = b'{"Version":"v1.0.0","Time":"2024-01-01T00:00:00Z"}\n'
+    files[proxy + "list"] = b"v1.0.0\n"
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as archive:
+        for name in ("answer.go", "go.mod"):
+            info = zipfile.ZipInfo("example.com/census@v1.0.0/" + name, (2024, 1, 1, 0, 0, 0))
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            archive.writestr(info, files["go-dependency/" + name])
+    files[proxy + "v1.0.0.zip"] = buf.getvalue()
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as archive:
+        for name in ("index.cjs", "package.json"):
+            info = tarfile.TarInfo("package/" + name)
+            data = files["node/local/" + name]
+            info.size = len(data)
+            info.mode = 0o644
+            info.mtime = 1700000000
+            archive.addfile(info, io.BytesIO(data))
+    # GzipFile fixes filename and mtime, including the platform-independent OS byte.
+    compressed = io.BytesIO()
+    with gzip.GzipFile(fileobj=compressed, mode="wb", filename="", mtime=0) as archive:
+        archive.write(buf.getvalue())
+    files["node/local/census-local-1.0.0.tgz"] = compressed.getvalue()
+    vendor = "rust/vendor/census-dep/"
+    checksums = {
+        name[len(vendor) :]: digest(data) for name, data in files.items() if name.startswith(vendor)
+    }
+    files[vendor + ".cargo-checksum.json"] = (
+        json.dumps({"files": checksums, "package": None}, sort_keys=True) + "\n"
+    ).encode()
+    return files
+
+
+def verify(files: dict[str, bytes], lock: Path) -> None:
+    expected = json.loads(lock.read_text())
+    actual = {name: digest(data) for name, data in sorted(files.items())}
+    if actual != expected:
+        changed = sorted(
+            name
+            for name in actual.keys() | expected.keys()
+            if actual.get(name) != expected.get(name)
+        )
+        raise ValueError("offline source sha256 mismatch: " + ", ".join(changed))
+
+
+def stage(destination: Path, source: Path = SOURCES) -> None:
+    files = artifacts(source)
+    verify(files, source / "sources.lock")
+    if destination.exists():
+        raise ValueError(f"destination already exists: {destination}")
+    for name, data in files.items():
+        path = destination / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data)
+        path.chmod(0o755 if name == "run.sh" else 0o644)
+    shutil.copyfile(source / "sources.lock", destination / "sources.lock")
+    (destination / "sources.lock").chmod(0o644)
+    destination.chmod(0o755)
+    for path in destination.rglob("*"):
+        if path.is_dir():
+            path.chmod(0o755)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("command", choices=("lock", "check", "stage"))
+    parser.add_argument("destination", nargs="?", type=Path)
+    args = parser.parse_args()
+    if args.command == "lock":
+        (SOURCES / "sources.lock").write_text(
+            json.dumps({name: digest(data) for name, data in sorted(artifacts().items())}, indent=2)
+            + "\n"
+        )
+    elif args.command == "check":
+        verify(artifacts(), SOURCES / "sources.lock")
+    elif args.destination is None:
+        parser.error("stage requires a destination")
+    else:
+        stage(args.destination)
+
+
+if __name__ == "__main__":
+    main()

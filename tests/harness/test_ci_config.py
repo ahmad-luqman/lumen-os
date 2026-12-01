@@ -1241,3 +1241,23 @@ def test_census_report_step_uses_matrix_paths_and_propagates_failure(
     else:
         assert run.returncode != 0
         assert not summary.exists()
+
+
+def test_runtime_feasibility_workflow_is_offline_and_opt_in():
+    workflow = (REPO_ROOT / ".github/workflows/runtime-feasibility.yml").read_text()
+    script = (REPO_ROOT / "tools/runtime-feasibility.sh").read_text()
+    census = (REPO_ROOT / "tools/syscall-census.sh").read_text()
+    assert "workflow_dispatch:" in workflow
+    assert '"tools/runtimes/**"' in workflow
+    assert '"tools/alpine-runtimes.*"' in workflow
+    assert "make deps deps-runtimes rootfs-runtimes" in workflow
+    assert "LUMEN_TEST_RUNTIME_IMAGE=1" in workflow
+    assert "actions/upload-artifact@" in workflow
+    image = re.search(r"^IMAGE=(.+)$", census, re.MULTILINE)[1]
+    assert f"IMAGE={image}" in script
+    assert "--network none" in script
+    assert "apk add --no-network" in script
+    assert "sha256sum -c" in script
+    assert "for ram in 2 4" in script
+    assert "for workload in go rust node cpp" in script
+    assert "rootfs-runtimes" not in (REPO_ROOT / ".github/workflows/ci.yml").read_text()

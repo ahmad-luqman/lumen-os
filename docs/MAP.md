@@ -1806,6 +1806,26 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   supplies `tests/linux/m10-census.toml` after a successful Linux run. M10
   retains strace's `???() = ?` records in an `unidentified` table and report
   entry, without assigning a syscall number; M8/M9 parsing stays strict.
+- `tools/mkrootfs-runtimes.sh` (#581), `tools/alpine-runtimes.{txt,lock}`:
+  opt-in `make deps-runtimes rootfs-runtimes`, shared Alpine lock/fetch/stage and
+  ext4 helpers, producing `build/alpine-runtimes.ext4` (`lumen-runtimes`). The
+  lead resolves the lock on a networked host; no placeholder lock is shipped.
+  `tools/runtimes/` holds small D1–D4 sources installed at `/opt/m10`:
+  Go file proxy, Cargo vendor/proc-macro/build script, npm local tarball, C++20.
+  `tools/runtime-sources.py` generates deterministic archives and verifies every
+  source/artifact against `sources.lock`; its explicit `lock` command refreshes
+  pins after deliberate edits. Run `sh /opt/m10/run.sh go|rust|node|cpp` from a
+  writable image/copy. `tools/runtime-feasibility.sh` and `runtime-measure.py`
+  run fresh native Linux containers at 2/4 GiB with no external networking,
+  recording monotonic wall time, kernel peak RSS (maximum over waited-for
+  descendants, not aggregate), and sampled per-process VmPeak across the process
+  tree (a lower bound),
+  image size and the heavy job's 1200-second budget. Guest RAM and KVM/TCG
+  timings remain unmeasured, not inferred from container results.
+  `.github/workflows/runtime-feasibility.yml` uploads the measurements for the
+  lead to post on #579. `tests/harness/test_rootfs_runtimes.py` uses tiny APK
+  fixtures by default; `LUMEN_TEST_RUNTIME_IMAGE=1` requires the real downloaded
+  closure and compares two full builds to the master image in that workflow.
 - `tools/ext4-image.sh`, `tools/mkrootfs.sh`, `tools/mkrootfs-dev.sh`,
   `tools/mkrootfs-gvisor.sh`, `tools/linux-m7/`, `tools/linux-m8/`,
   `tools/linux-m9/`: `tools/ext4-image.sh` (#530) is the shared deterministic

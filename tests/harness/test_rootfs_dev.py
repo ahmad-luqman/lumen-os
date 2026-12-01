@@ -894,9 +894,11 @@ def _built_or_skip(what: Path, ready: bool, make: str) -> None:
 
 def test_the_locked_packages_carry_no_unhandled_install_scripts():
     """Every package in tools/alpine-packages.lock that build/deps holds
-    carries exactly the scripts HANDLED_SCRIPTS lists, so
-    the image needs nothing a script would have done. Skipped locally
-    without the fetched packages, failed under CI (which fetches them)."""
+    carries only scripts HANDLED_SCRIPTS lists, so the image needs nothing a
+    script would have done. HANDLED_SCRIPTS is shared with the M10 runtime
+    lock (#581); test_rootfs_runtimes checks that no entry names a package
+    neither lock holds. Skipped locally without the fetched packages, failed
+    under CI (which fetches them)."""
     apk_dir = BUILD_DIR / "deps/alpine-packages"
     lock = al.parse_lock(LOCK.read_text())
     ready = all((apk_dir / p.filename).is_file() for p in lock.packages)
@@ -907,7 +909,9 @@ def test_the_locked_packages_carry_no_unhandled_install_scripts():
         assert hashlib.sha256(data).hexdigest() == pkg.sha256, pkg.filename
         for script in al.split_apk(data).scripts:
             seen.add((pkg.name, *script))
-    assert seen == set(al.HANDLED_SCRIPTS)
+    assert seen <= set(al.HANDLED_SCRIPTS)
+    dev_names = {p.name for p in lock.packages}
+    assert {k for k in al.HANDLED_SCRIPTS if k[0] in dev_names} == seen
 
 
 def test_stage_refusals(tmp_path):

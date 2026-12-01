@@ -449,3 +449,15 @@ tests = [
     "harness:test_ci_config::test_m10_census_workflow_and_workloads",
     "harness:test_ci_config::test_census_report_step_uses_matrix_paths_and_propagates_failure[*]",
 ]
+
+[[feature]]
+name = "M10 runtime image tooling (#581): deterministic fixture image, package pins and offline sources; full image checked by opt-in feasibility workflow"
+milestone = "M10"
+tests = [
+    "harness:test_rootfs_runtimes::test_runtime_image_builds_the_same_twice",
+    "harness:test_rootfs_runtimes::test_runtime_lock_pins_every_package",
+    "harness:test_rootfs_runtimes::test_offline_sources_are_pinned",
+    "harness:test_rootfs_runtimes::test_runtime_fetch_uses_separate_lock_and_directory",
+    "harness:test_rootfs_runtimes::test_runtime_time_fixture_parses",
+    "harness:test_ci_config::test_runtime_feasibility_workflow_is_offline_and_opt_in",
+]
