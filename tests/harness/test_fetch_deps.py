@@ -5,6 +5,7 @@ import io
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -75,6 +76,33 @@ def invoke_fetch(tmp_path):
         text=True,
         timeout=30,
     )
+
+
+def test_fetch_deps_requires_curl(tmp_path):
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    script = tools / "fetch-deps.sh"
+    shutil.copyfile(REPO_ROOT / "tools/fetch-deps.sh", script)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # Only these external tools run before the first uncached download.
+    # Keep the entire system PATH out so a real curl cannot be found.
+    for command in ("bash", "dirname", "mkdir", "rm"):
+        executable = shutil.which(command)
+        assert executable is not None, f"required test tool missing: {command}"
+        (bin_dir / command).symlink_to(executable)
+    proc = subprocess.run(
+        ["bash", str(script)],
+        env={**os.environ, "PATH": str(bin_dir)},
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode != 0
+    assert "fetch-deps: curl is required" in proc.stderr
+    assert "legacy retry flags" not in proc.stderr
+    assert not list((tmp_path / "build/deps").rglob(".version"))
 
 
 @pytest.mark.parametrize("supported", [True, False])
