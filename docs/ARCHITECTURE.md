@@ -4653,8 +4653,12 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     and `__inet_check_established`, lines 565–602). Linux's early TIME-WAIT
     reuse requires a recorded TCP timestamp (`net/ipv4/tcp_ipv4.c`,
     `tcp_twsk_unique`, lines 164–167, 198); Lumen leaves smoltcp timestamps
-    disabled, so the tuple is reusable only after its existing 10-second
-    expiry. Ephemeral allocation still skips every occupied TCP port.
+    disabled, so external connections and explicit binds wait for the
+    existing 10-second expiry. Connect autobind shares ports between distinct
+    four-tuples. Retired loopback tuples can be recycled after one second,
+    only with an empty loopback FIFO and neither endpoint still live; this
+    uses Lumen's synchronous FIFO guarantee rather than TCP timestamps.
+    All families use the same range and cursor; dual-stack reserves once.
   - A blocking connect waits until Established (0) or an error.
   - A non-blocking one returns `-EINPROGRESS`. Completion shows as
     `POLLOUT`, and `SO_ERROR` gives 0 or the error and clears it (the
@@ -14236,6 +14240,18 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   plus linger2 deadlines/inheritance and TCP_INFO states, using supplied time.
   The gVisor `TCPResetDuringClose` remains an expected failure (#545);
   the deterministic host close-order test does not establish gVisor parity.
+  #545 capacity regressions retain section 7's precharged LISTEN-pool design:
+  `concurrent_listener_pools_exhaust_budget_and_refund_on_close` holds 35
+  backlog-5 creations, each six pool transports plus one client at 128 KiB
+  per transport (30.625 MiB); eleven refills reach the 32 MiB cap and the
+  next returns `NoBufs`. Cleanup refunds all charges across repeated rounds.
+  `tests/stress.rs::listener_refill_recovers_after_budget_pressure` keeps the
+  listener open, resets the accepted pair, refills and accepts again.
+  `hundred_tcp_pairs_fit_when_creation_pools_do_not_overlap` closes each
+  creation listener before starting the next (as gVisor's pair helper does
+  on return), holds 100 pairs at 25 MiB, then resets and refunds all of them,
+  twice per family. It isolates overlapping creation pools as capacity
+  pressure; it does not simulate gVisor's 100 concurrent creation threads.
   Review regressions include `listener_close_never_polls_queued_children_or_siblings`,
   `abortive_flush_spans_rx_budget_and_stops_at_bound`,
   `shutdown_both_resets_on_new_data_in_fin_wait`,
@@ -14434,9 +14450,33 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     `gvisor record` refuses a run that isn't complete, per-case (a process and
     a network namespace each) and root. On Lumen, booting once per case is too
     slow, so D4 runs all cases of a shard in one boot against one shared
-    loopback stack; cases that fail only from cross-case loopback state (ports,
+    loopback stack. Before each case (including retries), the guest runner
+    writes `32768 60999` to `/proc/sys/net/ipv4/ip_local_port_range` if it
+    exists, in the existing per-case shell command. This prevents
+    `MaybeLimitEphemeralPorts` changes from leaking across cases or binaries,
+    mirroring the native per-case netns default with one write per case.
+    Cases that fail only from cross-case loopback state (ports,
     `TIME_WAIT`) take `flaky` or `fail` entries in `gvisor-xfail.txt` naming
     that interference with a tracking issue.
+  - **#545 socket stress:** `MaybeLimitEphemeralPorts` now has a writable
+    `/proc/sys/net/ipv4/ip_local_port_range` (root-owned `0644`, `min\tmax\n`).
+    The shared IPv4/IPv6 TCP/UDP `PortTable` range defaults to 32768..=60999;
+    writes validate two endpoints in 1..=65535 with min <= max, accepting
+    same parity as Linux v6.12 does. Lumen has no configurable privileged-port
+    floor, so permits the full requested range. gVisor uses nports 50 (min..min+50),
+    i.e. 51 inclusive ports. Explicit `bind(0)` exhaustion returns `EADDRINUSE`;
+    connect autobind retains `EADDRNOTAVAIL`.
+    Linux v6.12 `inet_csk_find_open_port` uses `relax=false`: SO_REUSEADDR
+    alone does not allow bind(0) to select an overlapping TIME-WAIT port.
+    Lumen keeps that bind default; Linux's opt-in `ip_autobind_reuse` fallback is
+    not implemented. Explicit nonzero-port reuse still requires compatible owners.
+    `TCPResetDuringClose` retains the budget limitation: 100 concurrent pairs
+    plus overlapping backlog-5 LISTEN pools exceed 32 MiB, modelled by
+    `concurrent_listener_pools_exhaust_budget_and_refund_on_close`; no exact
+    guest failing syscall is inferred. Remaining `socket_stress_test` failures
+    will be described from the lead's gVisor run; expectations await that run.
+    `SendCredsRacesWithPeerReap` times out even under the 60 s unlisted watchdog
+    locally (TCG); KVM throughput is unmeasured and a stall is not excluded.
   - **The image:** D4 runs on its own small image, `make rootfs-gvisor`
     (`build/alpine-gvisor.ext4`: the minirootfs and the binaries). The
     binaries would fit the developer image's 65.6 MiB free space with

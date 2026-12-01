@@ -208,7 +208,7 @@ fn tcp_info_reports_state_and_supported_metrics() {
 #[test]
 fn concurrent_listener_pools_exhaust_budget_and_refund_on_close() {
     let mut s = stack();
-    let b = Box::leak(Box::new(Budget::new(NET_MEM_CAP)));
+    let b = budget_of(NET_MEM_CAP);
     let sizes = BufSizes::default();
     let charge = sizes.rx + sizes.tx;
     let mut now = 0;
@@ -217,24 +217,8 @@ fn concurrent_listener_pools_exhaust_budget_and_refund_on_close() {
         let mut pairs = Vec::new();
         // gVisor uses backlog 5: six pool transports plus one client per pair.
         // 35 simultaneous creations fit; replenishing all pools does not.
-        for port in 1234..1269 {
-            let l = s.open(Family::V4, Proto::Tcp).unwrap();
-            s.bind(l, BindReq { addr: Some(addr(false)), port, ..BindReq::default() }, Preps::None, at(now)).unwrap();
-            assert_eq!(s.preps_needed(l, PrepFor::Listen(5)), 6);
-            let pool: Vec<_> = (0..6).map(|_| prepare_tcp(b, sizes).unwrap()).collect();
-            s.listen(l, 5, sizes, &mut pool.into_iter(), at(now)).unwrap();
-            let c = s.open(Family::V4, Proto::Tcp).unwrap();
-            assert_eq!(
-                s.connect(
-                    c,
-                    IpEndpoint::new(addr(false), port),
-                    Some(ConnectPrep::Tcp(prepare_tcp(b, sizes).unwrap())),
-                    at(now)
-                ),
-                Err(NetError::InProgress)
-            );
-            steps(&mut s, &mut now, 12);
-            let peer = s.accept(l).unwrap().0;
+        for _ in 0..35 {
+            let (l, c, peer) = default_pair(&mut s, b, addr(false), &mut now);
             pairs.push((l, c, peer));
         }
         assert_eq!(b.used(), 35 * 7 * charge);

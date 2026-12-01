@@ -127,9 +127,13 @@ run_cmd() {
                     [ "$pgrp" = "$$" ] || { : > "$1"; exit 125; }
                 fi
                 kill -0 -"$$" 2>/dev/null || { : > "$1"; exit 125; }
-                shift
+                # Lumen shares one network stack across cases, unlike native netns.
+                if [ "$2" = CASE ] && [ -e /proc/sys/net/ipv4/ip_local_port_range ]; then
+                    echo "32768 60999" > /proc/sys/net/ipv4/ip_local_port_range
+                fi
+                shift 2
                 exec "$@"
-            ' gvisor-pgid "$pgid_err" "$@"
+            ' gvisor-pgid "$pgid_err" "$cmd" "$@"
     ) </dev/null >"$out" 2>&1 &
     pid=$!
     (

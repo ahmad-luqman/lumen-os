@@ -1,7 +1,7 @@
 //! `/proc`'s node kinds, inode numbers and numeric names: the pure parts of
 //! the kernel's procfs (`kernel/src/vfs/procfs.rs`).
 //!
-//! The fixed `/proc` nodes have inode numbers 1..=6, and the shared initial
+//! The fixed `/proc` nodes have inode numbers 1..=10, and the shared initial
 //! network namespace target ([`ProcKind::InitNetNs`], on [`DevId::NSFS`]) has
 //! [`INO_INIT_NET_NS`] (`0xf000_0000`, Linux's `PROC_DYNAMIC_FIRST`). A
 //! per-process node's number is `pid_ino`: bit 48 marks it (`DETACHED_INO_BIT`
@@ -130,6 +130,14 @@ impl TryFrom<i32> for ProcFd {
 pub enum ProcKind {
     /// `/proc`.
     Root,
+    /// `/proc/sys`.
+    Sys,
+    /// `/proc/sys/net`.
+    SysNet,
+    /// `/proc/sys/net/ipv4`.
+    SysIpv4,
+    /// `/proc/sys/net/ipv4/ip_local_port_range`.
+    LocalPortRange,
     /// `/proc/cpuinfo`.
     Cpuinfo,
     /// `/proc/meminfo`.
@@ -168,6 +176,10 @@ impl ProcKind {
     /// The node's inode number (see the module docs).
     pub const fn ino(self) -> u64 {
         match self {
+            Self::Sys => 7,
+            Self::SysNet => 8,
+            Self::SysIpv4 => 9,
+            Self::LocalPortRange => 10,
             Self::Root => INO_ROOT,
             Self::Cpuinfo => INO_CPUINFO,
             Self::Meminfo => INO_MEMINFO,
@@ -191,9 +203,16 @@ impl ProcKind {
     /// Directory, symlink or regular file.
     pub const fn inode_type(self) -> InodeType {
         match self {
-            Self::Root | Self::PidDir(_) | Self::PidFdDir(_) | Self::PidNsDir(_) => InodeType::Dir,
+            Self::Sys
+            | Self::SysNet
+            | Self::SysIpv4
+            | Self::Root
+            | Self::PidDir(_)
+            | Self::PidFdDir(_)
+            | Self::PidNsDir(_) => InodeType::Dir,
             Self::SelfLink | Self::PidExe(_) | Self::PidNsNet(_) | Self::PidFdLink(_, _) => InodeType::Symlink,
-            Self::Cpuinfo
+            Self::LocalPortRange
+            | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
             | Self::Version
@@ -215,7 +234,15 @@ impl ProcKind {
     /// node: the VFS asks under Lock 9.
     pub const fn cacheable(self) -> bool {
         match self {
-            Self::Root | Self::Cpuinfo | Self::Meminfo | Self::Mounts | Self::Version => true,
+            Self::Sys
+            | Self::SysNet
+            | Self::SysIpv4
+            | Self::LocalPortRange
+            | Self::Root
+            | Self::Cpuinfo
+            | Self::Meminfo
+            | Self::Mounts
+            | Self::Version => true,
             Self::SelfLink
             | Self::InitNetNs
             | Self::PidDir(_)
@@ -232,23 +259,23 @@ impl ProcKind {
     }
 
     /// Write-open, `access(..., W_OK)`, and metadata-mutation policy:
-    /// `uid_map`/`gid_map` skip `/proc`'s read-only mount check so `write_at`
-    /// (`-EPERM` in the initial user namespace) and `proc_setattr` hooks run,
+    /// `ip_local_port_range` and `uid_map`/`gid_map` skip `/proc`'s read-only mount check so `write_at`
+    /// (range update or `-EPERM` in the initial user namespace) and metadata hooks run,
     /// `InitNetNs` is immutable (`-EPERM`), and all other nodes follow normal
     /// read-only mount rules (`-EROFS`).
     pub const fn write_policy(self) -> WritePolicy {
         match self {
-            Self::PidUidMap(_) | Self::PidGidMap(_) => WritePolicy::SkipRoMount,
+            Self::LocalPortRange | Self::PidUidMap(_) | Self::PidGidMap(_) => WritePolicy::SkipRoMount,
             Self::InitNetNs => WritePolicy::Immutable,
             _ => WritePolicy::Normal,
         }
     }
 
     /// The node's permission bits: directories `0555`, symlinks `0777`,
-    /// `uid_map`/`gid_map` `0644` (Linux `fs/proc/base.c`), other files `0444`.
+    /// `ip_local_port_range` and `uid_map`/`gid_map` `0644`, other files `0444`.
     pub const fn mode(self) -> u16 {
         match self {
-            Self::PidUidMap(_) | Self::PidGidMap(_) => 0o644,
+            Self::LocalPortRange | Self::PidUidMap(_) | Self::PidGidMap(_) => 0o644,
             _ => match self.inode_type() {
                 InodeType::Dir => 0o555,
                 InodeType::Symlink => 0o777,
@@ -275,7 +302,11 @@ impl ProcKind {
             | Self::PidNsDir(p)
             | Self::PidNsNet(p) => has_pid(p),
             Self::PidFdLink(p, fd) => has_fd(p, fd),
-            Self::Root
+            Self::Sys
+            | Self::SysNet
+            | Self::SysIpv4
+            | Self::LocalPortRange
+            | Self::Root
             | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
@@ -563,6 +594,53 @@ mod tests {
         // a non-ASCII character.
         for name in [b"1\xff" as &[u8], b"\xff", b"\xc3\xa1"] {
             assert_eq!(parse_canonical_u32(name), None, "{name:?}");
+        }
+    }
+}
+
+/// Parse the two inclusive endpoints of ip_local_port_range.
+/// Same-parity endpoints are valid in Linux v6.12.
+pub fn parse_local_port_range(bytes: &[u8]) -> Result<(u16, u16), crate::VfsError> {
+    let text = core::str::from_utf8(bytes).map_err(|_| crate::VfsError::Inval)?;
+    let mut parts = text.split_ascii_whitespace();
+    let mut number = || parts.next().ok_or(crate::VfsError::Inval)?.parse::<u16>().map_err(|_| crate::VfsError::Inval);
+    let min = number()?;
+    let max = number()?;
+    if min == 0 || min > max || parts.next().is_some() {
+        return Err(crate::VfsError::Inval);
+    }
+    Ok((min, max))
+}
+
+#[cfg(test)]
+#[test]
+fn local_port_range_writes_validate_before_update() {
+    for text in ["", "1", "0 50", "50 49", "1 65536", "-1 50", "a 50", "1 2 3"] {
+        assert_eq!(parse_local_port_range(text.as_bytes()), Err(crate::VfsError::Inval));
+    }
+    for (text, expected) in
+        [("32768\t60999\n", (32768, 60999)), ("40000 40050", (40000, 40050)), ("1 1", (1, 1)), ("1 65535", (1, 65535))]
+    {
+        assert_eq!(parse_local_port_range(text.as_bytes()), Ok(expected));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn sysctl_nodes_have_distinct_inodes_and_root_write_policy() {
+    for (kind, ino) in
+        [(ProcKind::Sys, 7), (ProcKind::SysNet, 8), (ProcKind::SysIpv4, 9), (ProcKind::LocalPortRange, 10)]
+    {
+        assert_eq!(kind.ino(), ino);
+        assert!(kind.cacheable());
+        assert!(kind.is_live(|_| false, |_, _| false));
+        if kind == ProcKind::LocalPortRange {
+            assert_eq!(kind.inode_type(), InodeType::File);
+            assert_eq!(kind.mode(), 0o644);
+            assert_eq!(kind.write_policy(), WritePolicy::SkipRoMount);
+        } else {
+            assert_eq!(kind.inode_type(), InodeType::Dir);
+            assert_eq!(kind.mode(), 0o555);
         }
     }
 }

@@ -56,7 +56,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the preallocated `Loopback` ring and bound ICMP source adapter.
   `memory.rs`: atomic `Budget`/`Charge`,
   fallible `prepare_tcp`/`prepare_udp`/`prepare_icmp` buffers. `port.rs`:
-  `PortTable`, protocol/family bind conflicts, next-fit ephemeral ports and
+  `PortTable`, runtime TCP/UDP port range (default 32768..=60999),
+  protocol/family bind conflicts, next-fit ephemeral ports and
   TIME-WAIT port and four-tuple reservations. `packet.rs`: checksum-checked TCP/UDP tuples for
   family-aware ingress selection, the SYN backlog filter and reset
   classification. `stack.rs`: `Stack`,
@@ -71,7 +72,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   ping owner selection and listener option inheritance. #543 preserves TCP
   receive queues across SHUT_RD, applies TCP_LINGER2 to FIN-WAIT-2 orphans,
   and exposes `tcp_info` state/diagnostics (part of #542).
-  gVisor `TCPResetDuringClose` remains an expected failure (#545).
+  #545 `tests/stress.rs` covers port-range exhaustion and socket budget recovery;
+  see ARCHITECTURE section 15 for the fixes and remaining gVisor expectations.
   `tests/shutdown.rs` models the six named #543 cases with supplied
   time, both close orders, linger2 inheritance/deadlines and TCP_INFO states.
   `tests/cork.rs` checks queued corked sends, normal polling after uncork,
@@ -491,7 +493,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `noop_llseek` and `/proc/<pid>/fd/N` reopen `-ENXIO` unless `O_PATH` live in
   `linux/syscall/fd.rs`, `pread64`/`pwrite64` `-ESPIPE` in `linux/syscall/io.rs`,
   and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`)
-  and `vfs/procfs.rs` (`self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,uid_map}`, `cpuinfo`,
+  and `vfs/procfs.rs` (writable `sys/net/ipv4/ip_local_port_range`, `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,uid_map}`, `cpuinfo`,
   `meminfo`, `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
   opens, `truncate`/`ftruncate`, `chown`, and `utimensat` succeed (`chmod`
   `-EPERM`), and every write returns `-EPERM` regardless of offset, size, or

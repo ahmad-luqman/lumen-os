@@ -437,6 +437,15 @@ pub struct Stack<D: NetDevice> {
     bind_order: u64,
 }
 impl<D: NetDevice> Stack<D> {
+    /// Inclusive TCP/UDP automatic port range, shared by IPv4 and IPv6.
+    pub fn local_port_range(&self) -> (u16, u16) {
+        self.ports.local_port_range()
+    }
+    /// Change the automatic port range without disturbing existing bindings.
+    pub fn set_local_port_range(&mut self, min: u16, max: u16) -> Result<(), NetError> {
+        self.ports.set_local_port_range(min, max)
+    }
+
     /// Allocates all fixed bookkeeping and loopback interface state before the stack lock is taken.
     pub fn try_new(lo: Loopback, now: Instant, seed: u64) -> Result<Self, NetError> {
         let mut lo = lo.inner;
@@ -771,7 +780,10 @@ impl<D: NetDevice> Stack<D> {
                 }
             }
         }
-        let bound = self.ports.bind(id, proto, req)?;
+        let bound = self
+            .ports
+            .bind(id, proto, req)
+            .map_err(|err| if err == NetError::AddrNotAvail { NetError::AddrInUse } else { err })?;
         for (i, p) in prepared.iter_mut().enumerate() {
             if let Some(p) = p {
                 let ok = configure_datagram(p, proto, bound, i, self.entry(id)?.options.ttl).is_ok();
@@ -884,7 +896,36 @@ impl<D: NetDevice> Stack<D> {
             }
             let req = match bound.port_bound() {
                 Some(b) => b,
-                None => self.ports.bind(id, proto, Bound::new(BindReq::default(), v6, e.options.v6only))?,
+                None => {
+                    let req = Bound::new(BindReq::default(), v6, e.options.v6only);
+                    let local = self.iface_addr(iface, remote.addr.is_ipv6()).ok_or(NetError::AddrNotAvail)?;
+                    let (min, max) = self.ports.local_port_range();
+                    let mut chosen = None;
+                    for _ in min..=max {
+                        let port = self.ports.connect_candidate();
+                        let tuple = Tuple { local: IpEndpoint::new(local, port), remote };
+                        if tuple.local == tuple.remote || self.tcp_live_tuple_in_use(i, tuple, now) {
+                            continue;
+                        }
+                        // Our loopback FIFO cannot retain delayed packets once drained.
+                        // Recycle only retired tuples with neither endpoint still live,
+                        // after a one-second quiet interval. External connections and
+                        // explicit binds retain the full TIME-WAIT guard (no timestamps).
+                        let recycle = iface == IfaceId::Lo
+                            && self.lo.queued() == 0
+                            && !self.tcp_live_tuple_in_use(i, tuple.reversed(), now);
+                        let cutoff = recycle.then_some(now + TIME_WAIT - Duration::from_secs(1));
+                        match self.ports.bind_connect(id, req, tuple, cutoff) {
+                            Ok(req) => {
+                                chosen = Some(req);
+                                break;
+                            }
+                            Err(NetError::AddrNotAvail) => continue,
+                            Err(err) => return Err(err),
+                        }
+                    }
+                    chosen.ok_or(NetError::AddrNotAvail)?
+                }
             };
             let s = self.interfaces[i].as_mut().unwrap();
             let endpoint = IpListenEndpoint { addr: req.addr, port: req.port };
@@ -965,17 +1006,19 @@ impl<D: NetDevice> Stack<D> {
         Ok(())
     }
     fn tcp_tuple_in_use(&self, i: usize, tuple: Tuple, now: Instant) -> bool {
-        self.ports.tuple_reserved(tuple, now)
-            || self.live_entries().any(|e| {
-                e.proto == Proto::Tcp
-                    && e.handles[i].is_some_and(|h| {
-                        let s = self.interfaces[i].as_ref().unwrap().sockets.get::<tcp::Socket>(h);
-                        !matches!(s.state(), tcp::State::Closed | tcp::State::Listen)
-                            && !(s.state() == tcp::State::TimeWait && e.time_wait_until.is_some_and(|t| now >= t))
-                            && s.local_endpoint() == Some(tuple.local)
-                            && s.remote_endpoint() == Some(tuple.remote)
-                    })
-            })
+        self.ports.tuple_reserved(tuple, now) || self.tcp_live_tuple_in_use(i, tuple, now)
+    }
+    fn tcp_live_tuple_in_use(&self, i: usize, tuple: Tuple, now: Instant) -> bool {
+        self.live_entries().any(|e| {
+            e.proto == Proto::Tcp
+                && e.handles[i].is_some_and(|h| {
+                    let s = self.interfaces[i].as_ref().unwrap().sockets.get::<tcp::Socket>(h);
+                    !matches!(s.state(), tcp::State::Closed | tcp::State::Listen)
+                        && !(s.state() == tcp::State::TimeWait && e.time_wait_until.is_some_and(|t| now >= t))
+                        && s.local_endpoint() == Some(tuple.local)
+                        && s.remote_endpoint() == Some(tuple.remote)
+                })
+        })
     }
     /// Disconnects a socket per Linux v6.12 (`tcp_disconnect` /
     /// `__udp_disconnect` / `ping_v4_unhash`).
