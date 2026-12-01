@@ -195,7 +195,7 @@ M10_KEY_ARGS = {
     "sigaltstack": (("ss_flags", 0, "ss_flags"), ("ss_size", 0, "ss_size")),
     "mmap": (*KEY_ARGS["mmap"], ("none_length", 1, None)),
 }
-M10_DECIMAL_LABELS = frozenset({"none_length", "ss_size"})
+_M10_SPECS = KEY_ARGS | M10_KEY_ARGS
 
 # Labels shown in decimal; every other number (flags, ops, requests) in hex.
 DECIMAL_LABELS = frozenset(
@@ -210,6 +210,9 @@ DECIMAL_LABELS = frozenset(
         "idtype",
         "whence",
         "code",
+        # M10-only recorded labels.
+        "none_length",
+        "ss_size",
     }
 )
 # Pointer labels recorded only as `NULL` or `set` (whether `prlimit64` writes).
@@ -405,10 +408,10 @@ def parse_trace(lines: Iterable[str], milestone: Milestone = "M8") -> list[Call]
         elif u := _UNFINISHED.match(rest):
             pending[pid] = (u.group(1), u.group(2))
             continue
-        c = _COMPLETE.match(rest)
-        if lenient and _UNIDENTIFIED.fullmatch(rest):
+        if lenient and _UNIDENTIFIED.match(rest):
             calls.append(Call(UNIDENTIFIED, [], "?", None))
             continue
+        c = _COMPLETE.match(rest)
         if not c:
             raise CensusError(f"pid {pid}: not a completed syscall: {rest!r}")
         name, args, ret, note = c.groups()
@@ -420,14 +423,16 @@ def parse_trace(lines: Iterable[str], milestone: Milestone = "M8") -> list[Call]
                 errno = f"errno {e.group(1)}"
             elif lenient and ret == "?" and _RESULT_ANNOTATION.fullmatch(note or ""):
                 # strace lost the result (e.g. <unavailable> or <detached ...>).
-                # A trailing comma introduces an unprinted argument, not zero.
-                args = _trimmed(args)
+                pass
             elif lenient and name == "rt_sigreturn" and not note:
                 pass
             elif ret == "-1":
                 raise CensusError(f"pid {pid}: no errno after -1: {rest!r}")
             elif note:
                 raise CensusError(f"pid {pid}: not an errno after ?: {rest!r}")
+        if lenient and ret == "?":
+            # A trailing comma introduces an unprinted argument, not zero.
+            args = _trimmed(args)
         if name == "rt_sigreturn":
             errno = None
         calls.append(Call(name, split_args(args), ret, errno))
@@ -461,7 +466,7 @@ def render_value(label: str, value: str, *, lenient: bool = False) -> str:
                 n |= int(part or "0", 0) if lenient else int(part, 0)
     except ValueError:
         raise CensusError(f"{label}={value!r}: not a number (a trace without -X raw?)") from None
-    if label in DECIMAL_LABELS or (lenient and label in M10_DECIMAL_LABELS) or n < 0:
+    if label in DECIMAL_LABELS or n < 0:
         return str(n)
     return hex(n)
 
@@ -480,10 +485,10 @@ def _undecoded_ignored_struct(call: Call, pos: int, value: str) -> bool:
 def _key_value(
     call: Call, label: str, pos: int, fld: str | None, *, lenient: bool = False
 ) -> str | None:
-    """Extract one key strictly; None means an intentionally omitted key."""
+    """Extract a key; missing cut-off arguments are unknown in M10, otherwise omitted."""
     if pos >= len(call.args):
         if call.ret == "?":
-            return None
+            return "unknown" if lenient else None
         raise CensusError(f"{call.name}: no argument {pos} for its {label}")
     value = call.args[pos]
     if fld is not None:
@@ -504,13 +509,10 @@ def key_values(call: Call, milestone: Milestone = "M8") -> dict[str, str]:
     arguments remain errors. Socket options combine level and optname.
     """
     lenient = milestone == "M10"
-    specs = KEY_ARGS | M10_KEY_ARGS if lenient else KEY_ARGS
+    specs = _M10_SPECS if lenient else KEY_ARGS
     out: dict[str, str] = {}
     for label, pos, fld in specs.get(call.name, ()):
         if label == "none_length" and out.get("prot") != "0x0":
-            continue
-        if lenient and call.ret == "?" and pos >= len(call.args):
-            out[label] = "unknown"
             continue
         value = _key_value(call, label, pos, fld, lenient=lenient)
         if value is not None:

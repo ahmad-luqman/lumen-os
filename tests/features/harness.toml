@@ -434,6 +434,10 @@ name = "M10 syscall census tooling (#580): runtime trace parsing and report agai
 milestone = "M10"
 tests = [
     "harness:test_syscalls::test_m10_census_parses",
+    "harness:test_syscalls::test_m10_annotated_cut_off_results[*]",
+    "harness:test_syscalls::test_m10_bare_cut_off_results_record_unknown_prot[*]",
+    "harness:test_syscalls::test_m10_completed_call_missing_key_argument_rejected",
+    "harness:test_syscalls::test_strict_empty_recorded_fields_rejected[*]",
     "harness:test_syscalls::test_m10_symbolic_keys_rejected[*]",
     "harness:test_syscalls::test_m10_cut_off_resumptions_record_missing_keys[*]",
     "harness:test_syscalls::test_m10_raw_zero_flags_and_reservation_lengths",

@@ -312,9 +312,10 @@ def test_a_recorded_argument_missing_or_not_a_number_is_refused(call, match):
 
 
 def test_key_args_and_decimal_labels_agree():
-    labels = {label for spec in syscalls.KEY_ARGS.values() for label, _, _ in spec}
+    specs = syscalls.KEY_ARGS | syscalls.M10_KEY_ARGS
+    labels = {label for spec in specs.values() for label, _, _ in spec}
     assert syscalls.DECIMAL_LABELS <= labels
-    for name, spec in syscalls.KEY_ARGS.items():
+    for name, spec in specs.items():
         for label, pos, fld in spec:
             assert isinstance(pos, int) and pos >= 0, (name, label)
             assert fld is None or re.fullmatch(r"\w+", fld), (name, label)
@@ -1429,6 +1430,8 @@ def test_m10_report_lists_runtime_arguments_and_gaps(tmp_path, capsys):
     for name in ("mmap", "mprotect", "madvise", "prlimit64", "sigaltstack"):
         assert name in sections[headers[3]]
     probes = sections[headers[4]]
+    for name in syscalls.M10_RUNTIME_CALLS:
+        assert re.search(rf"^ +(?:\d+ {name} +|{name}: not seen$)", probes, re.MULTILINE)
     for text in (
         "length: 4294967296",
         "prot: 0x3 0x5",
@@ -1516,6 +1519,25 @@ def test_m10_cut_off_resumptions_record_missing_keys(name, label, pos, fld):
     assert key_values(calls[0], milestone="M9") == {}
 
 
+@pytest.mark.parametrize("name", ["mprotect", "mmap"])
+@pytest.mark.parametrize("resumed", [False, True])
+def test_m10_bare_cut_off_results_record_unknown_prot(name, resumed):
+    lines = (
+        [f"42 {name}(0x7000, 4096,  <unfinished ...>", f"42 <... {name} resumed>) = ?"]
+        if resumed
+        else [f"42 {name}(0x7000, 4096, ) = ?"]
+    )
+    seen = census({"go": parse_trace(lines, "M10")}, "M10")[name]
+    assert seen.args["prot"] == {"unknown"}
+    assert "none_length" not in seen.args
+
+
+def test_m10_completed_call_missing_key_argument_rejected():
+    calls = parse_trace(["42 mprotect(0x7000, 4096) = 0"], "M10")
+    with pytest.raises(CensusError, match="no argument 2"):
+        census({"go": calls}, "M10")
+
+
 def test_m10_raw_zero_flags_and_reservation_lengths(tmp_path):
     (tmp_path / "go.strace").write_text("""\
 42 statx(3, "", , 0x7ff, {}) = 0
@@ -1541,13 +1563,19 @@ def test_m10_raw_zero_flags_and_reservation_lengths(tmp_path):
         syscalls.build(tmp_path, tmp_path, "M9")
 
 
+@pytest.mark.parametrize("milestone", ["M8", "M9"])
+def test_strict_empty_recorded_fields_rejected(milestone):
+    calls = parse_trace(["42 rt_sigaction(11, {sa_flags=}, NULL, 8) = 0"], milestone)
+    with pytest.raises(CensusError, match="no sa_flags= in argument 1"):
+        key_values(calls[0], milestone)
+
+
 def test_m9_key_set_and_strict_errno_unchanged():
     calls = parse_trace(M10_TRACE.splitlines(), "M9")
     values = {call.name: key_values(call, "M9") for call in calls}
     assert values["mmap"] == {"prot": "0x0", "flags": "0x4022"}
     for name in ("sigaltstack", "rseq", "inotify_add_watch"):
         assert values[name] == {}
-    assert not {"length", "none_length", "ss_size"} & syscalls.DECIMAL_LABELS
     for milestone in ("M8", "M9"):
         for line in ("42 read(3, NULL, 0) = -1 (errno 638)", "42 rt_sigreturn({mask=[]}) = -1"):
             with pytest.raises(CensusError, match="no errno after -1"):
