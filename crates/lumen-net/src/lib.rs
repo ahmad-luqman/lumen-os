@@ -604,7 +604,8 @@ pub struct TcpInfo {
 
 /// Reported TCP congestion selection. Reno and Cubic are compatibility names
 /// only: this build enables neither smoltcp controller, so transport behaviour
-/// remains `NoControl`. `none` reports that actual default and restores it.
+/// remains `NoControl`. Setting `none` restores the default; Reno/Cubic are
+/// stored and reported only.
 /// All three selections are unrestricted; there is no algorithm module loading.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum TcpCongestion {
@@ -635,8 +636,14 @@ impl TcpCongestion {
 const _: () = {
     let mut i = 0;
     while i < TcpCongestion::ALL.len() {
-        // TCP_CA_NAME_MAX includes the terminating NUL.
-        assert!(TcpCongestion::ALL[i].name().len() < 16);
+        // Keep ALL in sync: a new variant requires an exhaustive-match arm
+        // and its corresponding entry in the list.
+        let index = match TcpCongestion::ALL[i] {
+            TcpCongestion::NoControl => 0,
+            TcpCongestion::Reno => 1,
+            TcpCongestion::Cubic => 2,
+        };
+        assert!(index == i);
         i += 1;
     }
 };

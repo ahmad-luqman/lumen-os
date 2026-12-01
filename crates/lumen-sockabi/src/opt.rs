@@ -87,6 +87,12 @@ pub fn encode_tcp_info(info: lumen_net::TcpInfo) -> [u8; TCP_INFO_LEN] {
 const _: () = {
     assert!(MAX_OPT_LEN >= OptKind::TcpInfo.size());
     assert!(MAX_OPT_LEN >= OptKind::TcpCongestion.size());
+    let mut i = 0;
+    while i < TcpCongestion::ALL.len() {
+        // TCP_CA_NAME_MAX includes the terminating NUL.
+        assert!(TcpCongestion::ALL[i].name().len() < TCP_CA_NAME_MAX);
+        i += 1;
+    }
     assert!(MAX_OPT_LEN >= OptKind::Int.size());
     assert!(MAX_OPT_LEN >= OptKind::Membership.size());
     assert!(MAX_OPT_LEN >= OptKind::IntOrByte.size());
@@ -673,7 +679,8 @@ impl OptVal {
             OptKind::TcpInfo => Err(Errno::ENOPROTOOPT),
             OptKind::TcpCongestion => {
                 let len = kind.copy_len(bytes.len()).ok_or(Errno::EINVAL)?;
-                let name = bytes[..len].split(|&b| b == 0).next().unwrap();
+                let prefix = &bytes[..len];
+                let name = prefix.iter().position(|&b| b == 0).map_or(prefix, |pos| &prefix[..pos]);
                 TcpCongestion::from_name(name).map(Self::TcpCongestion).ok_or(Errno::ENOENT)
             }
             OptKind::Int => Self::int(bytes).map(Self::Int),
@@ -846,7 +853,7 @@ pub enum SockOpt {
     Ipv6RecvOrigDstAddr,
     // #543 / #542: get-only TCP diagnostics.
     TcpInfo,
-    // #542
+    /// Stored and reported TCP congestion selection.
     TcpCongestion,
 }
 
@@ -1605,6 +1612,23 @@ mod tcp_congestion_tests {
             assert_eq!(len, 16);
             assert_eq!(&out[..name.len()], name);
             assert!(out[name.len()..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    fn only_tcp_congestion_copy_stops_at_nul() {
+        for kind in [
+            OptKind::Int,
+            OptKind::IntOrByte,
+            OptKind::Linger,
+            OptKind::Timeval,
+            OptKind::Ucred,
+            OptKind::Icmp6Filter,
+            OptKind::Membership,
+            OptKind::TcpInfo,
+            OptKind::TcpCongestion,
+        ] {
+            assert_eq!(kind.copy_stops_at_nul(), kind == OptKind::TcpCongestion, "{kind:?}");
         }
     }
 

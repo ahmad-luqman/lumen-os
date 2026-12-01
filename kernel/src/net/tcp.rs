@@ -50,13 +50,13 @@ pub struct TcpState {
 }
 
 impl TcpState {
-    pub fn new() -> Self {
+    pub const fn new() -> Self {
         Self {
             opts: SpinLock::new(TcpOpts {
                 quickack: true,
                 user_timeout: 0,
                 window_clamp: 0,
-                congestion: TcpCongestion::default(),
+                congestion: TcpCongestion::NoControl,
             }),
         }
     }
@@ -1706,6 +1706,8 @@ crate::ktest!(
                 kassert_eq!(set(fd, 0, 0), neg(errno::EINVAL));
                 kassert_eq!(set(fd, 0, u64::MAX), neg(errno::EINVAL));
                 kassert_eq!(set(fd, 0, 1), neg(errno::EFAULT));
+                kassert_eq!(set(fd, 0xffff_8000_0000_0000, 5), neg(errno::EFAULT));
+                kassert_eq!(set(fd, crate::user::USER_MAX, 5), neg(errno::EFAULT));
                 get(fd, b"cubic", 16)?;
                 // Zero-byte gets do not dereference optval.
                 copy_to_user(len_va, &0i32.to_le_bytes()).map_err(|_| "zero optlen")?;
@@ -1747,6 +1749,29 @@ crate::ktest!(
                 kassert_eq!(set(fd, edge - 15, i32::MAX as u64), neg(errno::ENOENT));
                 get(fd, b"reno", 16)?;
                 kassert_eq!(syscall(general::__NR_munmap, [pages, 4096, 0, 0, 0, 0]), 0);
+
+                // An unterminated prefix clipped by USER_MAX must fault even
+                // when every byte below the boundary is mapped and readable.
+                let top_page = crate::user::USER_MAX - 4096;
+                kassert_eq!(
+                    syscall(
+                        general::__NR_mmap,
+                        [
+                            top_page,
+                            4096,
+                            (general::PROT_READ | general::PROT_WRITE) as u64,
+                            (general::MAP_PRIVATE | general::MAP_ANONYMOUS | general::MAP_FIXED) as u64,
+                            u64::MAX,
+                            0,
+                        ],
+                    ),
+                    top_page
+                );
+                copy_to_user(crate::user::USER_MAX - 4, b"reno").map_err(|_| "user boundary name")?;
+                kassert_eq!(set(fd, crate::user::USER_MAX - 4, 4), 0);
+                kassert_eq!(set(fd, crate::user::USER_MAX - 4, 5), neg(errno::EFAULT));
+                get(fd, b"reno", 16)?;
+                kassert_eq!(syscall(general::__NR_munmap, [top_page, 4096, 0, 0, 0, 0]), 0);
 
                 // Linux-observable order: set the listener name before connect.
                 copy_to_user(base, b"cubic").map_err(|_| "listener name")?;

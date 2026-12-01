@@ -38,7 +38,7 @@ pub enum Proto {
     Icmp(IcmpState),
 }
 impl Proto {
-    pub fn tcp() -> Self {
+    pub const fn tcp() -> Self {
         Self::Tcp(TcpState::new())
     }
     fn transport(&self) -> lumen_net::Proto {
