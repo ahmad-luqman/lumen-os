@@ -458,6 +458,8 @@ tests = [
     "harness:test_rootfs_runtimes::test_runtime_lock_pins_every_package",
     "harness:test_rootfs_runtimes::test_offline_sources_are_pinned",
     "harness:test_rootfs_runtimes::test_runtime_fetch_uses_separate_lock_and_directory",
-    "harness:test_rootfs_runtimes::test_runtime_time_fixture_parses",
+    "harness:test_rootfs_runtimes::test_runtime_kernel_measurement[*]",
+    "harness:test_rootfs_runtimes::test_runtime_package_list_and_diagnostics",
+    "harness:test_rootfs_runtimes::test_handled_scripts_name_only_locked_packages",
     "harness:test_ci_config::test_runtime_feasibility_workflow_is_offline_and_opt_in",
 ]
