@@ -469,11 +469,11 @@ tests = [
     "harness:test_rootfs_runtimes::test_committed_lock_header_round_trip[*]",
     "harness:test_rootfs_runtimes::test_runtime_stage_missing_package_names_runtime_target",
     "harness:test_rootfs_runtimes::test_runtime_timeout_kills_group_and_records_failure",
-    "harness:test_rootfs_runtimes::test_feasibility_setup_failures_keep_rows_and_logs",
+    "harness:test_rootfs_runtimes::test_feasibility_setup_failures_keep_rows_and_logs[*]",
     "harness:test_rootfs_runtimes::test_script_equality_is_per_locked_version",
     "harness:test_rootfs_runtimes::test_vmpeak_sampling_reports_read_failures",
     "harness:test_rootfs_runtimes::test_make_uses_locked_source_list",
     "harness:test_rootfs_dev::test_mirror_accepts_runtime_lock_without_local_apks",
-    "harness:test_rootfs_dev::test_mirror_upload_accepts_runtime_lock_and_directory",
+    "harness:test_rootfs_dev::test_mirror_upload_accepts_runtime_lock_and_directory[*]",
     "harness:test_ci_config::test_runtime_workflow_covers_image_inputs_and_failure_reporting",
 ]
