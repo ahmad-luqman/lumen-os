@@ -5,29 +5,23 @@
 
 use alloc::vec::Vec;
 
+use zerocopy::IntoBytes;
+
 use super::at::UserPtr;
 use super::{IO_CHUNK, copy_pod_from_user, copy_pod_to_user, finish, neg_errno};
 use crate::arch;
-use crate::linux::process::{Process, Rlimit, RlimitKind, current_process, lookup_task_process};
+use crate::linux::process::{Groups, Process, Rlimit, RlimitKind, current_process, lookup_task_process};
 use crate::linux::{ARCH_GET_FS, ARCH_SET_FS, default_utsname, errno, general};
 use crate::sched;
 use crate::user::{CopyError, USER_MAX, copy_from_user, copy_to_user, user_range_valid};
 
-/// Linux x86-64 `NGROUPS_MAX` (`include/uapi/linux/limits.h`).
+/// Linux `NGROUPS_MAX` (`include/uapi/linux/limits.h`).
 const NGROUPS_MAX: usize = 65_536;
 
 /// Linux `INVALID_GID` (`(gid_t)-1`), refused by `groups_from_user` (`-EINVAL`).
 const INVALID_GID: u32 = u32::MAX;
 
 const _: () = {
-    assert!(general::RLIMIT_STACK == 3);
-    assert!(general::RLIMIT_NPROC == 6);
-    assert!(general::RLIMIT_NOFILE == 7);
-    assert!(general::RLIMIT_FSIZE == 1);
-    assert!(general::RLIMIT_DATA == 2);
-    assert!(general::RLIMIT_MEMLOCK == 8);
-    assert!(general::RLIMIT_AS == 9);
-    assert!(general::RLIM_NLIMITS == 16);
     assert!(core::mem::size_of::<general::rlimit>() == core::mem::size_of::<general::rlimit64>());
     assert!(core::mem::size_of::<general::rlimit64>() == 16);
 };
@@ -103,6 +97,12 @@ fn do_prlimit(
     target.rlimit_checked(kind, new, is_root)
 }
 
+fn put_rlimit(addr: u64, rlim: Rlimit) -> Result<(), u32> {
+    let raw = general::rlimit64 { rlim_cur: rlim.soft(), rlim_max: rlim.hard() };
+    // SAFETY: `rlimit64` is two `u64`s with no padding.
+    unsafe { copy_pod_to_user(addr, &raw) }.map_err(CopyError::to_errno)
+}
+
 fn prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64, is_root: bool) -> Result<u64, u32> {
     let new_raw = if new_limit != 0 {
         // SAFETY: `rlimit64` is two `u64`s with no padding; every bit pattern is valid.
@@ -118,9 +118,7 @@ fn prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64, is_root: b
     };
     let old = do_prlimit(&target, resource, new_raw, is_root)?;
     if old_limit != 0 {
-        let rlim = general::rlimit64 { rlim_cur: old.soft(), rlim_max: old.hard() };
-        // SAFETY: `rlimit64` is two `u64`s without padding.
-        unsafe { copy_pod_to_user(old_limit, &rlim) }.map_err(CopyError::to_errno)?;
+        put_rlimit(old_limit, old)?;
     }
     Ok(0)
 }
@@ -193,9 +191,7 @@ pub(super) fn sys_getrlimit(resource: u32, rlim: UserPtr) -> u64 {
 
 fn getrlimit(resource: u32, rlim: UserPtr) -> Result<u64, u32> {
     let old = do_prlimit(&current_process(), u64::from(resource), None, true)?;
-    let out = general::rlimit64 { rlim_cur: old.soft(), rlim_max: old.hard() };
-    // SAFETY: `rlimit64` is two `u64`s with no padding.
-    unsafe { copy_pod_to_user(rlim.addr(), &out) }.map_err(CopyError::to_errno)?;
+    put_rlimit(rlim.addr(), old)?;
     Ok(0)
 }
 
@@ -208,7 +204,7 @@ pub(super) fn sys_setrlimit(resource: u32, rlim: UserPtr) -> u64 {
 fn setrlimit(resource: u32, rlim: UserPtr, is_root: bool) -> Result<u64, u32> {
     // SAFETY: `rlimit64` is two `u64`s with no padding; every bit pattern is valid.
     let raw = unsafe { copy_pod_from_user::<general::rlimit64>(rlim.addr()) }.map_err(CopyError::to_errno)?;
-    let _ = do_prlimit(&current_process(), u64::from(resource), Some(raw), is_root)?;
+    do_prlimit(&current_process(), u64::from(resource), Some(raw), is_root)?;
     Ok(0)
 }
 
@@ -231,17 +227,8 @@ fn getgroups(size: i32, list: UserPtr) -> Result<u64, u32> {
     if (size as usize) < count {
         return Err(errno::EINVAL);
     }
-    let mut kbuf = [0u8; IO_CHUNK];
-    let per_chunk = IO_CHUNK / 4;
-    let mut copied = 0usize;
-    while copied < count {
-        let n = (count - copied).min(per_chunk);
-        for (i, &gid) in groups[copied..copied + n].iter().enumerate() {
-            kbuf[i * 4..i * 4 + 4].copy_from_slice(&gid.to_le_bytes());
-        }
-        let addr = list.addr().checked_add((copied * 4) as u64).ok_or(errno::EFAULT)?;
-        copy_to_user(addr, &kbuf[..n * 4]).map_err(CopyError::to_errno)?;
-        copied += n;
+    if count > 0 {
+        copy_to_user(list.addr(), groups.as_slice().as_bytes()).map_err(CopyError::to_errno)?;
     }
     Ok(count as u64)
 }
@@ -262,28 +249,17 @@ fn setgroups(size: i32, list: UserPtr, is_root: bool) -> Result<u64, u32> {
     }
     let count = size as usize;
     if count == 0 {
-        current_process().set_groups(Vec::new());
+        current_process().set_groups(Groups::new(Vec::new()));
         return Ok(0);
     }
     let mut groups = Vec::new();
     groups.try_reserve_exact(count).map_err(|_| errno::ENOMEM)?;
-    let mut kbuf = [0u8; IO_CHUNK];
-    let per_chunk = IO_CHUNK / 4;
-    let mut done = 0usize;
-    while done < count {
-        let n = (count - done).min(per_chunk);
-        let addr = list.addr().checked_add((done * 4) as u64).ok_or(errno::EFAULT)?;
-        copy_from_user(&mut kbuf[..n * 4], addr).map_err(CopyError::to_errno)?;
-        for chunk in kbuf[..n * 4].as_chunks::<4>().0 {
-            let gid = u32::from_le_bytes(*chunk);
-            if gid == INVALID_GID {
-                return Err(errno::EINVAL);
-            }
-            groups.push(gid);
-        }
-        done += n;
+    groups.resize(count, 0u32);
+    copy_from_user(groups.as_mut_slice().as_mut_bytes(), list.addr()).map_err(CopyError::to_errno)?;
+    if groups.contains(&INVALID_GID) {
+        return Err(errno::EINVAL);
     }
-    current_process().set_groups(groups);
+    current_process().set_groups(Groups::new(groups));
     Ok(0)
 }
 
@@ -292,9 +268,9 @@ mod tests {
     use super::super::at;
     use super::super::fd::{ktest_open, ktest_unlink, ktest_user_path, sys_close, sys_lseek, sys_write, sys_writev};
     use super::super::io::{sys_copy_file_range, sys_pwrite64, sys_sendfile};
-    use super::super::mem::{sys_brk, sys_mmap, sys_munmap};
+    use super::super::mem::{sys_brk, sys_mmap, sys_mprotect, sys_munmap};
     use super::super::meta::{sys_ftruncate, sys_truncate};
-    use super::super::{check_fsize_fallocate, dispatch, neg_errno};
+    use super::super::{FALLOC_FL_KEEP_SIZE, check_fsize_fallocate, dispatch, neg_errno};
     use super::*;
     use crate::arch::syscall::SyscallFrame;
     use crate::linux::process::{
@@ -464,6 +440,20 @@ mod tests {
                         Ok(())
                     },
                 )?;
+
+                // 6. prlimit64 with a non-leader thread id reaches the owning process.
+                let sibling = process::add_ktest_thread(&current_process())?;
+                let sibling_tid = sibling.tid();
+                kassert!(sibling_tid != current_process().pid());
+                write_rlim(in_va, 33, 44)?;
+                let res = call(
+                    general::__NR_prlimit64,
+                    [u64::from(sibling_tid), u64::from(general::RLIMIT_CORE), in_va, out_va, 0, 0],
+                );
+                process::remove_ktest_thread(&sibling);
+                kassert_eq!(res, 0);
+                kassert_eq!(read_rlim(out_va)?, (parent_core.soft(), parent_core.hard()));
+                kassert_eq!(current_process().rlimit(RlimitKind::Core, None), Ok(Rlimit::new(33, 44).unwrap()));
                 Ok(())
             })?
         }
@@ -515,19 +505,40 @@ mod tests {
                 kassert_eq!(call(general::__NR_setgroups, [1, va, 0, 0, 0, 0]), neg_errno(errno::EINVAL));
                 kassert_eq!(setgroups(0, at::reg(0), false), Err(errno::EPERM));
                 // Previous valid list stays intact after all failures.
-                kassert_eq!(current_process().groups(), alloc::vec![7, 7, 42, 100]);
+                kassert_eq!(current_process().groups().as_slice(), &[7, 7, 42, 100]);
 
-                // 4. Fork inherits groups; mutating child leaves parent untouched.
+                // 4. Fork inherits groups (sharing Arc); mutating child leaves parent untouched.
                 process::in_test_child(|_| {
                     let me = current_process();
-                    kassert_eq!(me.groups(), alloc::vec![7, 7, 42, 100]);
-                    me.set_groups(alloc::vec![999]);
-                    kassert_eq!(me.groups(), alloc::vec![999]);
+                    kassert_eq!(me.groups().as_slice(), &[7, 7, 42, 100]);
+                    me.set_groups(Groups::new(alloc::vec![999]));
+                    kassert_eq!(me.groups().as_slice(), &[999]);
                     Ok(())
                 })?;
-                kassert_eq!(current_process().groups(), alloc::vec![7, 7, 42, 100]);
+                kassert_eq!(current_process().groups().as_slice(), &[7, 7, 42, 100]);
 
-                // 5. setgroups(0, NULL) clears list.
+                // 5. Round-trip 2000 unsorted gids (exercises multi-page user copy and sorting).
+                const N: usize = 2000;
+                let buf_len = (N * 4).next_multiple_of(4096) as u64;
+                let flags_priv = u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS);
+                let prot_rw = u64::from(general::PROT_READ | general::PROT_WRITE);
+                let big_in = sys_mmap(0, buf_len, prot_rw, flags_priv, u64::MAX, 0);
+                let big_out = sys_mmap(0, buf_len, prot_rw, flags_priv, u64::MAX, 0);
+                kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&big_in));
+                kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&big_out));
+                let mut unsorted: Vec<u32> = (0..N as u32).map(|i| (N as u32 - 1 - i) * 3 + 10).collect();
+                copy_to_user(big_in, unsorted.as_slice().as_bytes()).map_err(|_| "copy 2000 gids")?;
+                kassert_eq!(call(general::__NR_setgroups, [N as u64, big_in, 0, 0, 0, 0]), 0);
+                kassert_eq!(call(general::__NR_getgroups, [0, 0, 0, 0, 0, 0]), N as u64);
+                kassert_eq!(call(general::__NR_getgroups, [N as u64, big_out, 0, 0, 0, 0]), N as u64);
+                let mut roundtrip = alloc::vec![0u32; N];
+                copy_from_user(roundtrip.as_mut_slice().as_mut_bytes(), big_out).map_err(|_| "read 2000 gids")?;
+                unsorted.sort_unstable();
+                kassert_eq!(roundtrip, unsorted);
+                kassert_eq!(sys_munmap(big_in, buf_len), 0);
+                kassert_eq!(sys_munmap(big_out, buf_len), 0);
+
+                // 6. setgroups(0, NULL) clears list.
                 kassert_eq!(call(general::__NR_setgroups, [0, 0, 0, 0, 0, 0]), 0);
                 kassert_eq!(call(general::__NR_getgroups, [0, 0, 0, 0, 0, 0]), 0);
                 Ok(())
@@ -559,10 +570,41 @@ mod tests {
                 let m1_fixed = sys_mmap(m1, 2 * P, prot_r, flags_priv | u64::from(general::MAP_FIXED), u64::MAX, 0);
                 kassert_eq!(m1_fixed, m1);
                 kassert_eq!(sys_munmap(m1, 2 * P), 0);
+                // mmap of /dev/zero enforces RLIMIT_AS too.
+                let zero_fd = ktest_open(0, b"/dev/zero", OpenFlags::O_RDONLY)?;
+                kassert_eq!(
+                    sys_mmap(0, 3 * P, prot_r, u64::from(general::MAP_PRIVATE), zero_fd.raw() as u64, 0),
+                    neg_errno(errno::ENOMEM)
+                );
+                let mz = sys_mmap(0, 2 * P, prot_r, u64::from(general::MAP_PRIVATE), zero_fd.raw() as u64, 0);
+                kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&mz));
+                kassert_eq!(sys_munmap(mz, 2 * P), 0);
+                kassert_eq!(sys_close(zero_fd), 0);
                 kassert_eq!(set_rlim_sys(general::RLIMIT_AS, u64::MAX, u64::MAX)?, 0);
                 // Control: brk succeeds once RLIMIT_AS is restored.
                 kassert_eq!(sys_brk(brk0 + P), brk0 + P);
                 kassert_eq!(sys_brk(brk0), brk0);
+
+                // 1b. execve enforces RLIMIT_AS (fails -ENOMEM and leaves caller space intact),
+                //     while a 256 MiB unlimited RLIMIT_STACK reservation charges only committed pages.
+                let _exec_img = crate::linux::exec::ExecFixture::new(
+                    "/tmp/b3-exec-as",
+                    &crate::mm::user_vm::build_relro_test_elf(),
+                )?;
+                let exec_path = ktest_user_path(0, b"/tmp/b3-exec-as")?;
+                kassert_eq!(set_rlim_sys(general::RLIMIT_AS, 2 * P, u64::MAX)?, 0);
+                let free_before = crate::mm::frame::free_frames();
+                let exec_rc = call(general::__NR_execve, [exec_path.addr(), 0, 0, 0, 0, 0]);
+                kassert_eq!(exec_rc, neg_errno(errno::ENOMEM));
+                kassert!(alloc::sync::Arc::ptr_eq(&space, &sched::current_address_space().unwrap()));
+                kassert_eq!(crate::mm::frame::free_frames(), free_before);
+                let planned = crate::linux::exec::Exec::from_path("/tmp/b3-exec-as").map_err(|_| "plan exec")?;
+                let big_stack = lumen_vm::StackSize::from_rlimit(u64::MAX);
+                let (loaded, _) = planned
+                    .load_with_stack_and_as_limit(&[b"b3"], &[], b"/tmp/b3-exec-as", big_stack, 16 * P)
+                    .map_err(|_| "exec with 256 MiB stack reservation under 16P RLIMIT_AS")?;
+                loaded.teardown();
+                kassert_eq!(set_rlim_sys(general::RLIMIT_AS, u64::MAX, u64::MAX)?, 0);
 
                 // 2. RLIMIT_DATA enforced on private writable anon & file-backed mmap, brk, and mremap helper;
                 //    shared writable and private read-only are exempt.
@@ -592,7 +634,17 @@ mod tests {
                 kassert_eq!(sys_munmap(mro, 2 * P), 0);
                 kassert_eq!(sys_close(data_fd), 0);
                 let _ = ktest_unlink(fpath);
+
+                // mprotect enforces RLIMIT_DATA: 64 MiB PROT_NONE private anon under 1 MiB DATA
+                // fails with -ENOMEM on mprotect(RW), succeeds under unlimited DATA.
+                let mib = 1024 * 1024;
+                kassert_eq!(set_rlim_sys(general::RLIMIT_DATA, base_data + mib, u64::MAX)?, 0);
+                let big = sys_mmap(0, 64 * mib, u64::from(general::PROT_NONE), flags_priv, u64::MAX, 0);
+                kassert!((lumen_vm::USER_MIN..USER_MAX).contains(&big));
+                kassert_eq!(sys_mprotect(big, 64 * mib, prot_rw), neg_errno(errno::ENOMEM));
                 kassert_eq!(set_rlim_sys(general::RLIMIT_DATA, u64::MAX, u64::MAX)?, 0);
+                kassert_eq!(sys_mprotect(big, 64 * mib, prot_rw), 0);
+                kassert_eq!(sys_munmap(big, 64 * mib), 0);
 
                 // 3. RLIMIT_FSIZE enforced on write, writev, pwrite64, O_APPEND, sendfile,
                 //    copy_file_range, truncate, ftruncate, and fallocate helper.
@@ -641,14 +693,33 @@ mod tests {
                 kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
                 drain_xfsz();
 
-                // O_APPEND at limit -> -EFBIG + SIGXFSZ.
+                // O_APPEND write and pwrite64 (ignoring offset 0) at limit -> -EFBIG + SIGXFSZ.
                 let app_fd = ktest_open(1, fsize_path, OpenFlags::O_WRONLY | OpenFlags::O_APPEND)?;
                 kassert_eq!(sys_write(app_fd, at::reg(buf_va), 4), neg_errno(errno::EFBIG));
                 kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
                 drain_xfsz();
+                kassert_eq!(sys_pwrite64(app_fd, at::reg(buf_va), 4, 0), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
                 kassert_eq!(sys_close(app_fd), 0);
 
-                // truncate / ftruncate: exact limit OK, past limit -EFBIG + SIGXFSZ, shrink from above limit OK.
+                // SIGXFSZ is process-directed: blocked on caller, queued to the process's
+                // shared queue so an unblocked sibling thread sees it pending.
+                set_current_action(Signal::XFSZ, KernelSigaction { handler: 0x1000, ..Default::default() });
+                let sibling = process::add_ktest_thread(&current_process())?;
+                let sibling_tid = sibling.tid();
+                let before_sibling = current_process().thread_pending_signals(sibling_tid);
+                let write_res = sys_write(fd, at::reg(buf_va), 1);
+                let after_sibling = current_process().thread_pending_signals(sibling_tid);
+                process::remove_ktest_thread(&sibling);
+                set_current_action(Signal::XFSZ, KernelSigaction::default());
+                drain_xfsz();
+                kassert_eq!(write_res, neg_errno(errno::EFBIG));
+                kassert_eq!(before_sibling.0 & xfsz_bit, 0);
+                kassert_eq!(after_sibling.0 & xfsz_bit, xfsz_bit);
+
+                // truncate / ftruncate: exact limit OK, past limit -EFBIG + SIGXFSZ, shrink and
+                // same-size truncate from above limit OK without SIGXFSZ.
                 kassert_eq!(sys_ftruncate(fd, 20), 0);
                 kassert_eq!(current_pending().0 & xfsz_bit, 0);
                 kassert_eq!(sys_ftruncate(fd, 21), neg_errno(errno::EFBIG));
@@ -658,17 +729,29 @@ mod tests {
                 kassert_eq!(sys_truncate(fsize_uptr, 25), neg_errno(errno::EFBIG));
                 kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
                 drain_xfsz();
-                // Lower limit below current file size (20) -> shrinking to 15 still succeeds!
+                // Lower limit below current file size (20) -> shrinking to 15 and keeping 15 both succeed;
+                // growing to 16 fails with -EFBIG + SIGXFSZ.
                 kassert_eq!(set_rlim_sys(general::RLIMIT_FSIZE, 10, u64::MAX)?, 0);
                 kassert_eq!(sys_ftruncate(fd, 15), 0);
                 kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                kassert_eq!(sys_ftruncate(fd, 15), 0);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                kassert_eq!(sys_ftruncate(fd, 16), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
 
-                // fallocate helper: mode 0 past limit fails + SIGXFSZ; FALLOC_FL_KEEP_SIZE exempt.
+                // fallocate helper: negative/zero -> -EINVAL, overflow -> -EFBIG with NO SIGXFSZ,
+                // mode 0 past limit -> -EFBIG + SIGXFSZ, FALLOC_FL_KEEP_SIZE exempt.
                 let inode = crate::vfs::resolve_path_from_root("/tmp/b3-ktest-fsize").map_err(|_| "inode")?;
+                kassert_eq!(check_fsize_fallocate(&*inode, 0, -1, 10), Err(errno::EINVAL));
+                kassert_eq!(check_fsize_fallocate(&*inode, 0, 0, 0), Err(errno::EINVAL));
+                kassert_eq!(check_fsize_fallocate(&*inode, 0, 0, -5), Err(errno::EINVAL));
+                kassert_eq!(check_fsize_fallocate(&*inode, 0, i64::MAX, 1), Err(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
                 kassert_eq!(check_fsize_fallocate(&*inode, 0, 0, 30), Err(errno::EFBIG));
                 kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
                 drain_xfsz();
-                kassert_eq!(check_fsize_fallocate(&*inode, 0x01, 0, 30), Ok(()));
+                kassert_eq!(check_fsize_fallocate(&*inode, FALLOC_FL_KEEP_SIZE, 0, 30), Ok(()));
                 kassert_eq!(current_pending().0 & xfsz_bit, 0);
 
                 // sendfile and copy_file_range enforce RLIMIT_FSIZE too.
@@ -683,11 +766,22 @@ mod tests {
                 kassert_eq!(sys_sendfile(fd, sfd, at::reg(0), 20), neg_errno(errno::EFBIG));
                 kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
                 drain_xfsz();
+                // sendfile with in_fd at EOF and out offset >= limit returns 0 with NO SIGXFSZ.
+                kassert_eq!(sys_lseek(sfd, 32, general::SEEK_SET), 32);
+                kassert_eq!(sys_sendfile(fd, sfd, at::reg(0), 20), 0);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
 
                 kassert_eq!(sys_lseek(sfd, 0, general::SEEK_SET), 0);
                 kassert_eq!(sys_lseek(fd, 7, general::SEEK_SET), 7);
+                // copy_file_range with len == 0 below limit returns 0 and no SIGXFSZ.
+                kassert_eq!(sys_copy_file_range(sfd, at::reg(0), fd, at::reg(0), 0, 0), 0);
+                kassert_eq!(current_pending().0 & xfsz_bit, 0);
                 kassert_eq!(sys_copy_file_range(sfd, at::reg(0), fd, at::reg(0), 20, 0), 3);
                 kassert_eq!(current_pending().0 & xfsz_bit, 0);
+                // copy_file_range with len == 0 at/past limit returns -EFBIG + SIGXFSZ.
+                kassert_eq!(sys_copy_file_range(sfd, at::reg(0), fd, at::reg(0), 0, 0), neg_errno(errno::EFBIG));
+                kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
+                drain_xfsz();
                 kassert_eq!(sys_copy_file_range(sfd, at::reg(0), fd, at::reg(0), 20, 0), neg_errno(errno::EFBIG));
                 kassert_eq!(current_pending().0 & xfsz_bit, xfsz_bit);
                 drain_xfsz();

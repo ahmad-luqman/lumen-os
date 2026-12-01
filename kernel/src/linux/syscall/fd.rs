@@ -164,16 +164,14 @@ pub(super) fn write_chunk(file: &KernelFile, chunk: &[u8]) -> Result<(u64, usize
 /// `SIGXFSZ`.
 fn write_file_budget(file: &KernelFile, count: u64) -> Result<usize, u32> {
     let capped = count.min(MAX_SINGLE_IO as u64);
-    if capped == 0 || !super::is_fsize_limited(&**file.inode()) {
-        return Ok(capped as usize);
-    }
-    let pos = if file.status_flags() & OpenFlags::O_APPEND != 0 {
-        file.inode().stat().map_err(vfs)?.size
-    } else {
-        *file.offset.lock()
-    };
-    let allowed = super::fsize_write_budget(&**file.inode(), pos, capped)?;
-    Ok(allowed as usize)
+    super::fsize_write_budget(&**file.inode(), capped, || {
+        if file.status_flags() & OpenFlags::O_APPEND != 0 {
+            Ok(file.inode().stat().map_err(vfs)?.size)
+        } else {
+            Ok(*file.offset.lock())
+        }
+    })
+    .map(|n| n as usize)
 }
 
 /// Write up to `limit` bytes (already checked against `MAX_SINGLE_IO` and
@@ -644,8 +642,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         return write_chunk(&file, &[]).map(|(_, n)| n as u64).map_err(vfs);
     }
     let total_planned: u64 = iovs.iter().map(|s| s.len).sum();
-    let budget =
-        if tty.is_none() && file.tty().is_none() { write_file_budget(&file, total_planned)? } else { MAX_SINGLE_IO };
+    let budget = write_file_budget(&file, total_planned)?;
     let mut total = 0usize;
     for span in iovs {
         if span.len == 0 {

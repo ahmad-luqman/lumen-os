@@ -1713,6 +1713,38 @@ crate::ktest!(
             drop(tmp);
             let _ = lumen_vfs::unlink_at(super::tables(), None, b"/tmp/procfs-statm-test", false);
 
+            // Exact `statm.text` and committed-stack accounting on a loaded ELF:
+            // PF_X segment has filesz = 1 page (0x1000) and memsz = 3 pages (0x3000),
+            // plus a 1-page RO segment. `text` must equal 1 (filesz, not memsz or +1),
+            // and `size` must charge only the committed stack pages (not the 8 MiB reservation).
+            {
+                use lumen_elf::loader::{ET_EXEC, PF_R, PF_X, PT_LOAD};
+                let elf = crate::user::build_elf_with_phdrs(
+                    ET_EXEC,
+                    0x40_1000,
+                    &[
+                        (PT_LOAD, PF_R | PF_X, 0x1000, 0x40_1000, 0x1000, 0x3000),
+                        (PT_LOAD, PF_R, 0x2000, 0x40_5000, 0x800, 0x800),
+                    ],
+                    0x3000,
+                    &[(0x1000, &[0x90, 0x90, 0x90, 0xc3]), (0x2000, b"RO")],
+                );
+                let plan = lumen_elf::loader::LoadedElf::parse(&elf).map_err(|_| "parse statm elf")?;
+                let img = crate::mm::user_vm::ElfImage {
+                    plan: &plan,
+                    source: &crate::mm::user_vm::ImageSource::Bytes(alloc::borrow::Cow::Borrowed(&elf)),
+                    file: None,
+                };
+                let (loaded, _) = crate::mm::user_vm::AddressSpace::from_images(img, None, &[b"t"], &[], b"t", [0; 16])
+                    .map_err(|_| "load statm elf")?;
+                let st = loaded.statm();
+                loaded.teardown();
+                kassert_eq!(st.text, 1);
+                // 3 pages (code memsz) + 1 page (ro) + initial committed stack (<< 2048-page reservation).
+                kassert!(st.size > 4 && st.size < 32);
+                kassert!(st.data_stack > 0 && st.data_stack < 32);
+            }
+
             // Zombie returns "0 0 0 0 0 0 0\n"; reaped returns NoEnt.
             process::with_test_child_lifecycle(
                 |child_pid| {

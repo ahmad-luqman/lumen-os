@@ -192,7 +192,8 @@ pub(super) fn sys_mprotect(addr: u64, len: u64, prot_raw: u64) -> u64 {
     let Some(space) = sched::current_address_space() else {
         return neg_errno(errno::ENOMEM);
     };
-    match space.mprotect(addr, len, prot) {
+    let limits = current_process().vm_limits();
+    match space.mprotect_with_limits(addr, len, prot, limits) {
         Ok(()) => 0,
         Err(e) => neg_errno(e.to_mprotect_errno()),
     }

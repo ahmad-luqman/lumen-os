@@ -83,27 +83,29 @@ const _: () = {
 };
 
 impl RlimitKind {
+    const ALL: [Self; RLIM_NLIMITS] = [
+        Self::Cpu,
+        Self::Fsize,
+        Self::Data,
+        Self::Stack,
+        Self::Core,
+        Self::Rss,
+        Self::Nproc,
+        Self::Nofile,
+        Self::Memlock,
+        Self::As,
+        Self::Locks,
+        Self::Sigpending,
+        Self::Msgqueue,
+        Self::Nice,
+        Self::Rtprio,
+        Self::Rttime,
+    ];
+
     /// Decode a Linux `RLIMIT_*` resource number in `0..RLIM_NLIMITS`.
     pub const fn from_raw(raw: u32) -> Option<Self> {
-        match raw {
-            general::RLIMIT_CPU => Some(Self::Cpu),
-            general::RLIMIT_FSIZE => Some(Self::Fsize),
-            general::RLIMIT_DATA => Some(Self::Data),
-            general::RLIMIT_STACK => Some(Self::Stack),
-            general::RLIMIT_CORE => Some(Self::Core),
-            general::RLIMIT_RSS => Some(Self::Rss),
-            general::RLIMIT_NPROC => Some(Self::Nproc),
-            general::RLIMIT_NOFILE => Some(Self::Nofile),
-            general::RLIMIT_MEMLOCK => Some(Self::Memlock),
-            general::RLIMIT_AS => Some(Self::As),
-            general::RLIMIT_LOCKS => Some(Self::Locks),
-            general::RLIMIT_SIGPENDING => Some(Self::Sigpending),
-            general::RLIMIT_MSGQUEUE => Some(Self::Msgqueue),
-            general::RLIMIT_NICE => Some(Self::Nice),
-            general::RLIMIT_RTPRIO => Some(Self::Rtprio),
-            general::RLIMIT_RTTIME => Some(Self::Rttime),
-            _ => None,
-        }
+        let idx = raw as usize;
+        if idx < Self::ALL.len() { Some(Self::ALL[idx]) } else { None }
     }
 
     #[inline]
@@ -777,6 +779,15 @@ impl Process {
         next
     }
 
+    /// Pending signals visible to `tid` (its private queue unioned with the
+    /// process's shared queue), without dequeuing.
+    #[cfg(feature = "ktest")]
+    pub fn thread_pending_signals(&self, tid: u32) -> SigSet {
+        let state = self.signal.lock();
+        let thread = state.threads.get(&tid).expect("ktest signal tid");
+        state.pending.pending(thread.slot).expect("ktest signal slot")
+    }
+
     /// Job-control stops recheck the dequeue mark after the orphan check;
     /// a racing continue clears it, preventing a late stop of the group.
     pub fn start_job_stop(&self, tid: u32, sig: Signal) {
@@ -952,6 +963,18 @@ pub fn send_current_signal(sig: Signal) {
         .lock()
         .send(Some(me.tid()), info, SenderClass::SiUser)
         .expect("current thread is linked and standard signals cannot exhaust the queue");
+}
+
+/// Queue a process-directed standard signal on the calling thread's process
+/// (`SIGXFSZ` from `RLIMIT_FSIZE`, matching Linux v6.12 `send_sig` ->
+/// `send_sig_info` -> `do_send_sig_info(..., PIDTYPE_TGID)`).
+pub fn send_current_process_signal(sig: Signal) {
+    let me = current_process();
+    debug_assert!(!sig.is_realtime());
+    me.signal
+        .lock()
+        .send(None, SigInfo::new(sig, general::SI_KERNEL as i32), SenderClass::SiUser)
+        .expect("process-directed standard signal cannot fail");
 }
 
 crate::ktest!(

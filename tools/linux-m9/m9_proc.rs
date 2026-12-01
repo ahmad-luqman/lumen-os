@@ -987,9 +987,9 @@ fn parse_hex(bytes: &[u8]) -> Option<u64> {
     Some(val)
 }
 
-fn read_stack_pages() -> Result<u64, Fail> {
+fn read_data_pages() -> Result<u64, Fail> {
     let fd = open_path(b"/proc/self/maps\0", O_RDONLY, 0)?;
-    let mut buf = [0u8; 16384];
+    let mut buf = [0u8; 8192];
     let mut len = 0usize;
     loop {
         let n = ok(
@@ -1005,21 +1005,28 @@ fn read_stack_pages() -> Result<u64, Fail> {
         }
     }
     close(fd)?;
+    let mut pages = 0u64;
     for line in buf[..len].split(|&b| b == b'\n') {
-        if line.ends_with(b"[stack]") {
-            let range = line.split(|&b| b == b' ').next().unwrap_or(b"");
-            let mut parts = range.split(|&b| b == b'-');
-            let Some(start) = parts.next().and_then(parse_hex) else {
-                return Err(Fail { what: "stack start hex", got: 0 });
-            };
-            let Some(end) = parts.next().and_then(parse_hex) else {
-                return Err(Fail { what: "stack end hex", got: 0 });
-            };
-            ensure("stack end > start", end > start, 0)?;
-            return Ok((end - start) / PAGE_SIZE as u64);
+        if line.is_empty() || line.ends_with(b"[stack]") {
+            continue;
         }
+        let mut fields = line.split(|&b| b == b' ');
+        let range = fields.next().unwrap_or(b"");
+        let perms = fields.next().unwrap_or(b"");
+        if perms.len() < 4 || perms[1] != b'w' || perms[3] != b'p' {
+            continue;
+        }
+        let mut parts = range.split(|&b| b == b'-');
+        let Some(start) = parts.next().and_then(parse_hex) else {
+            return Err(Fail { what: "maps start hex", got: 0 });
+        };
+        let Some(end) = parts.next().and_then(parse_hex) else {
+            return Err(Fail { what: "maps end hex", got: 0 });
+        };
+        ensure("maps end > start", end > start, 0)?;
+        pages += (end - start) / PAGE_SIZE as u64;
     }
-    Err(Fail { what: "[stack] line in /proc/self/maps", got: 0 })
+    Ok(pages)
 }
 
 fn check_rlimit_get_set_prlimit() -> R {
@@ -1144,21 +1151,24 @@ fn check_rlimit_as() -> R {
 fn check_rlimit_data() -> R {
     const PATH: &[u8] = b"/tmp/m10-b3-data\0";
     let fd = open_path(PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
-    let zeros = [0x11u8; PAGE_SIZE];
-    write_all(fd, &zeros)?;
-    write_all(fd, &zeros)?;
-
-    let statm = read_statm(b"/proc/self/statm\0")?;
-    let stack_pages = read_stack_pages()?;
-    ensure("data_stack >= stack", statm[5] >= stack_pages, statm[5] as i64)?;
-    let base_data = statm[5] - stack_pages;
-
     let mut orig = Rlimit64::default();
-    eq("getrlimit DATA", sys(SYS_GETRLIMIT, [RLIMIT_DATA, &mut orig as *mut Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
-    let lim = Rlimit64 { rlim_cur: (base_data + 3) * PAGE_SIZE as u64, rlim_max: orig.rlim_max };
-    eq("setrlimit DATA", sys(SYS_SETRLIMIT, [RLIMIT_DATA, &lim as *const Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+    let mut restore_rlim = false;
 
     let res = (|| -> R {
+        let zeros = [0x11u8; PAGE_SIZE];
+        write_all(fd, &zeros)?;
+        write_all(fd, &zeros)?;
+
+        let base_data = read_data_pages()?;
+        let statm = read_statm(b"/proc/self/statm\0")?;
+        ensure("data_stack > base_data", statm[5] > base_data, statm[5] as i64)?;
+        ensure("data_stack excludes stack reservation", statm[5] < base_data + 256, statm[5] as i64)?;
+
+        eq("getrlimit DATA", sys(SYS_GETRLIMIT, [RLIMIT_DATA, &mut orig as *mut Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+        let lim = Rlimit64 { rlim_cur: (base_data + 3) * PAGE_SIZE as u64, rlim_max: orig.rlim_max };
+        eq("setrlimit DATA", sys(SYS_SETRLIMIT, [RLIMIT_DATA, &lim as *const Rlimit64 as u64, 0, 0, 0, 0]), 0)?;
+        restore_rlim = true;
+
         // 2-page private writable file mapping counts as data (Linux is_data_mapping).
         let f_priv = ok(
             "mmap private file RW",
@@ -1189,6 +1199,12 @@ fn check_rlimit_data() -> R {
             "mmap private RO exempt",
             sys(SYS_MMAP, [0, (4 * PAGE_SIZE) as u64, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, (-1i64) as u64, 0]),
         )? as u64;
+        // mprotect upgrading 4-page private RO -> RW exceeds RLIMIT_DATA (2 + 4 > 3) -> ENOMEM.
+        eq(
+            "mprotect private RO->RW exceeds DATA",
+            sys(SYS_MPROTECT, [ro_priv, (4 * PAGE_SIZE) as u64, PROT_READ | PROT_WRITE, 0, 0, 0]),
+            ENOMEM,
+        )?;
         // 1-page brk growth fits (2 + 1 == 3); a second page fails (returns unchanged break).
         let brk0 = ok("brk0", sys(SYS_BRK, [0; 6]))? as u64;
         let brk1 = brk0 + PAGE_SIZE as u64;
@@ -1202,7 +1218,9 @@ fn check_rlimit_data() -> R {
         eq("munmap ro_priv", sys(SYS_MUNMAP, [ro_priv, (4 * PAGE_SIZE) as u64, 0, 0, 0, 0]), 0)
     })();
 
-    let _ = sys(SYS_SETRLIMIT, [RLIMIT_DATA, &orig as *const Rlimit64 as u64, 0, 0, 0, 0]);
+    if restore_rlim {
+        let _ = sys(SYS_SETRLIMIT, [RLIMIT_DATA, &orig as *const Rlimit64 as u64, 0, 0, 0, 0]);
+    }
     let _ = close(fd);
     let _ = unlink_path(PATH);
     res
@@ -1279,7 +1297,8 @@ fn check_proc_statm() -> R {
     let base = read_statm(b"/proc/self/statm\0")?;
     eq("statm lib==0", base[4] as i64, 0)?;
     eq("statm dt==0", base[6] as i64, 0)?;
-    ensure("statm text > 0", base[3] > 0, base[3] as i64)?;
+    ensure("statm text > 0", base[3] > 0 && base[3] < base[0], base[3] as i64)?;
+    ensure("statm stack reservation not over-charged", base[0] < 1024, base[0] as i64)?;
     ensure("statm data_stack > 0", base[5] > 0, base[5] as i64)?;
     ensure("statm shared <= resident <= size", base[2] <= base[1] && base[1] <= base[0], base[1] as i64)?;
 

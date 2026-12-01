@@ -45,8 +45,8 @@ pub use files::{Files, FsInner, FsState, ReservedFd};
 #[cfg(feature = "ktest")]
 pub use signal::send_thread;
 pub use signal::{
-    Delivery, HandlerDelivery, Rlimit, RlimitKind, SignalState, current_pending, send_current_signal,
-    send_process_checked, send_thread_checked,
+    Delivery, HandlerDelivery, Rlimit, RlimitKind, SignalState, current_pending, send_current_process_signal,
+    send_current_signal, send_process_checked, send_thread_checked,
 };
 use table::ProcTable;
 
@@ -732,8 +732,8 @@ pub struct Process {
     /// A snapshot: subsequent renames can leave it stale.
     exe_path: SpinLock<Option<Arc<[u8]>>>,
     /// Supplementary group IDs (`getgroups`/`setgroups`; level-10c leaf,
-    /// stored sorted ascending, inherited across `fork`, kept across `execve`).
-    groups: SpinLock<Vec<u32>>,
+    /// immutable ascending-sorted slice shared across `fork`, kept across `execve`).
+    groups: SpinLock<Groups>,
     /// Its `RusageSlot`'s value in `PROCS`' tree.
     usage_slot: u64,
     dead_ticks: [AtomicU64; 2],
@@ -768,6 +768,32 @@ pub struct Process {
     vfork_done: SpinLock<Option<Arc<VforkDone>>>,
 }
 
+/// Immutable, ascending-sorted supplementary group list. Cloning is an `Arc`
+/// refcount bump (no allocation under `Process::groups`'s `SpinLock` or on
+/// `fork`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Groups(Arc<[u32]>);
+
+impl Groups {
+    /// Create an ascending-sorted group list from `gids` (the sole constructor).
+    pub fn new(mut gids: Vec<u32>) -> Self {
+        gids.sort_unstable();
+        Self(Arc::from(gids))
+    }
+
+    pub fn as_slice(&self) -> &[u32] {
+        &self.0
+    }
+}
+
+impl core::ops::Deref for Groups {
+    type Target = [u32];
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 impl Process {
     fn new(
         mm: Option<Arc<AddressSpace>>,
@@ -786,7 +812,7 @@ impl Process {
             fs: SpinLock::new(fs),
             signal: SpinLock::new(signal),
             exe_path: SpinLock::new(exe_path),
-            groups: SpinLock::new(Vec::new()),
+            groups: SpinLock::new(Groups::new(Vec::new())),
             usage_slot: NEXT_USAGE_SLOT.fetch_add(1, Ordering::Relaxed),
             dead_ticks: [const { AtomicU64::new(0) }; 2],
             children_ticks: [const { AtomicU64::new(0) }; 2],
@@ -864,15 +890,16 @@ impl Process {
         soft as usize
     }
 
-    /// Snapshot the process's supplementary group IDs (sorted ascending).
-    pub fn groups(&self) -> Vec<u32> {
+    /// Snapshot the process's supplementary group IDs (refcount bump only).
+    pub fn groups(&self) -> Groups {
         self.groups.lock().clone()
     }
 
-    /// Replace the process's supplementary group IDs (stored sorted ascending).
-    pub fn set_groups(&self, mut groups: Vec<u32>) {
-        groups.sort_unstable();
-        *self.groups.lock() = groups;
+    /// Replace the process's supplementary group IDs, dropping the previous
+    /// list after releasing the lock.
+    pub fn set_groups(&self, groups: Groups) {
+        let old = core::mem::replace(&mut *self.groups.lock(), groups);
+        drop(old);
     }
 
     /// CPU ticks accumulated by children reaped by this process.
@@ -2380,12 +2407,12 @@ pub fn process_maps(pid: u32) -> Option<Vec<u8>> {
 }
 
 /// `/proc/<pid>/statm`'s text for `pid`: `None` unless it is one of
-/// [`active_pids`]; `"0 0 0 0 0 0 0\n"` when it has no address space
-/// (a zombie, matching Linux `proc_pid_statm`). Formatted under Lock 1 with
-/// every process lock released.
+/// [`active_pids`]; all zeros when it has no address space (a zombie,
+/// matching Linux `proc_pid_statm`). Counted under Lock 1 with every process
+/// lock released, formatted after.
 pub fn process_statm(pid: u32) -> Option<Vec<u8>> {
-    let space = active(pid)?.address_space();
-    Some(space.map_or_else(|| b"0 0 0 0 0 0 0\n".to_vec(), |space| space.format_statm()))
+    let statm = active(pid)?.address_space().map(|space| space.statm()).unwrap_or_default();
+    Some(alloc::format!("{statm}").into_bytes())
 }
 
 /// The kernel thread `pid`'s leader runs on (its id in `sched::threads()`,

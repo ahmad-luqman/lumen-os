@@ -254,7 +254,20 @@ impl Exec {
         execfn: &[u8],
         stack: lumen_vm::StackSize,
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
-        self.load_inner(argv, envp, execfn, at_random_bytes(), stack)
+        self.load_inner(argv, envp, execfn, at_random_bytes(), stack, u64::MAX)
+    }
+
+    /// Like [`Self::load_with_stack`], enforcing `rlimit_as` (`RLIMIT_AS`) on
+    /// the new image's virtual size (ELF segments plus committed initial stack).
+    pub fn load_with_stack_and_as_limit(
+        &self,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        execfn: &[u8],
+        stack: lumen_vm::StackSize,
+        rlimit_as: u64,
+    ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
+        self.load_inner(argv, envp, execfn, at_random_bytes(), stack, rlimit_as)
     }
 
     fn load_inner(
@@ -264,9 +277,11 @@ impl Exec {
         execfn: &[u8],
         random: [u8; 16],
         stack: lumen_vm::StackSize,
+        rlimit_as: u64,
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
         let (main, interp) = self.images();
-        AddressSpace::from_images_with_stack(main, interp, argv, envp, execfn, random, stack).map_err(ExecError::Load)
+        AddressSpace::from_images_with_stack_and_as_limit(main, interp, argv, envp, execfn, random, stack, rlimit_as)
+            .map_err(ExecError::Load)
     }
 
     /// Deterministic AT_RANDOM for stack/auxv assertions only.
@@ -278,7 +293,7 @@ impl Exec {
         execfn: &[u8],
         random: [u8; 16],
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
-        self.load_inner(argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT)
+        self.load_inner(argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT, u64::MAX)
     }
 }
 
@@ -718,7 +733,7 @@ crate::ktest!(
         kassert_eq!(file.open_count(), 1);
         for (size, size_rounded) in [(0, 131072), (131073, 135168), (67108864, 67108864), (u64::MAX, 268435456)] {
             let (space, _) = exec
-                .load_inner(&[b"stream"], &[], b"stream", [0; 16], lumen_vm::StackSize::from_rlimit(size))
+                .load_inner(&[b"stream"], &[], b"stream", [0; 16], lumen_vm::StackSize::from_rlimit(size), u64::MAX)
                 .map_err(|_| "stream load")?;
             let bottom = USER_STACK_TOP - size_rounded;
             kassert!(space.contains_vma(bottom));
