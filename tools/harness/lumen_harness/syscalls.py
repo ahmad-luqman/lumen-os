@@ -348,7 +348,7 @@ def _trimmed(partial: str) -> str:
     return partial.rstrip().removesuffix(",")
 
 
-def parse_trace(lines: Iterable[str]) -> list[Call]:
+def parse_trace(lines: Iterable[str], milestone: Milestone = "M8") -> list[Call]:
     """Every syscall in an `strace -f -o FILE` trace, an unfinished call joined
     to its resumption (both on the same pid's lines). A call that never
     returned is kept with `?` for its return value: one still unfinished when
@@ -358,6 +358,9 @@ def parse_trace(lines: Iterable[str]) -> list[Call]:
     resumption with nothing pending or of another call, and a pid starting a
     call while one is pending. A census that skipped what it couldn't read
     would understate the workloads.
+
+    M10 also retains strace's `???() = ?` as an unidentified call, reported
+    separately from numbered syscalls. M8/M9 still refuse that form.
 
     `rt_sigreturn`/`sigreturn`'s return value is the register it restores (the
     interrupted code's result, `-1 EINTR` after a call a handler cut short),
@@ -392,6 +395,9 @@ def parse_trace(lines: Iterable[str]) -> list[Call]:
             pending[pid] = (u.group(1), u.group(2))
             continue
         c = _COMPLETE.match(rest)
+        if milestone == "M10" and re.fullmatch(r"\?\?\?\(\)\s+=\s+\?", rest):
+            calls.append(Call("???", [], "?", None))
+            continue
         if not c:
             raise CensusError(f"pid {pid}: not a completed syscall: {rest!r}")
         name, args, ret, note = c.groups()
@@ -506,11 +512,12 @@ def key_values(call: Call, milestone: Milestone = "M8") -> dict[str, str]:
 
 def census(traces: dict[str, list[Call]], milestone: Milestone = "M8") -> dict[str, Seen]:
     """Every syscall the traces made, by name, with its workloads, recorded
-    arguments and errors. Raises `CensusError` on a name x86-64 doesn't have."""
+    arguments and errors. M10 retains `???` separately; other names x86-64
+    does not have still raise `CensusError`."""
     seen: dict[str, Seen] = {}
     for workload, calls in traces.items():
         for call in calls:
-            if call.name not in X86_64:
+            if call.name not in X86_64 and not (milestone == "M10" and call.name == "???"):
                 raise CensusError(
                     f"{workload}: unknown syscall {call.name!r}: not an x86-64 trace "
                     "(Rosetta or qemu-user translation?); run on a real x86-64 Linux kernel"
@@ -569,7 +576,16 @@ def render_toml(
     for key in sorted(meta):
         value = meta[key]
         out.append(f"{key} = {_toml_list(value) if isinstance(value, list) else _toml_str(value)}")
-    for name in sorted(seen, key=X86_64.__getitem__):
+    if "???" in seen:
+        unknown = seen["???"]
+        out += [
+            "",
+            "# strace could not identify these calls; no syscall number can be inferred.",
+            "[unidentified]",
+            f"calls = {unknown.calls}",
+            f"workloads = {_toml_list(sorted(unknown.workloads))}",
+        ]
+    for name in sorted(seen.keys() - {"???"}, key=X86_64.__getitem__):
         s = seen[name]
         out += [
             "",
@@ -618,7 +634,7 @@ def build(traces_dir: Path, meta_dir: Path, milestone: Milestone = "M8") -> str:
     traces = {}
     for f in files:
         with f.open(errors="replace") as lines:
-            traces[f.stem] = parse_trace(lines)
+            traces[f.stem] = parse_trace(lines, milestone=milestone)
     meta = read_meta(meta_dir)
     meta["workloads"] = sorted(traces)
     return render_toml(meta, census(traces, milestone=milestone), milestone=milestone)
@@ -1135,6 +1151,15 @@ def report_m10(data: dict, tables: dict[str, list[str]], verbose: bool = False) 
         title = {"implemented": "M6-M9 tables", "ENOSYS": "ENOSYS_BY_DECISION"}.get(cls, cls)
         if cls in rows:
             out += ["", f"{title} ({len(rows[cls])}):", *rows[cls]]
+    if unknown := data.get("unidentified"):
+        out += [
+            "",
+            (
+                f"Unidentified strace calls: {unknown['calls']} calls "
+                f"({', '.join(unknown['workloads'])}); ???() = ?"
+            ),
+            "No syscall number or Lumen ENOSYS status can be inferred for these calls.",
+        ]
     out += ["", "M10 runtime arguments (#580):"]
     for name in M10_RUNTIME_CALLS:
         entry = data["syscalls"].get(name)

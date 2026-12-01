@@ -1748,7 +1748,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `m10_go.go` and `m10_node.cjs`: offline Go goroutines/HTTP, Cargo local
   proc-macro, Node JIT/libuv/HTTP/local npm and C++20 shared-library builds.
   The PR workflow matrix runs M9 and M10 independently; its M10 artifact
-  supplies `tests/linux/m10-census.toml` after a successful Linux run.
+  supplies `tests/linux/m10-census.toml` after a successful Linux run. M10
+  retains strace's `???() = ?` records in an `unidentified` table and report
+  entry, without assigning a syscall number; M8/M9 parsing stays strict.
 - `tools/ext4-image.sh`, `tools/mkrootfs.sh`, `tools/mkrootfs-dev.sh`,
   `tools/mkrootfs-gvisor.sh`, `tools/linux-m7/`, `tools/linux-m8/`,
   `tools/linux-m9/`: `tools/ext4-image.sh` (#530) is the shared deterministic

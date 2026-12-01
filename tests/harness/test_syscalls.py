@@ -1551,3 +1551,76 @@ def test_m10_build_retains_empty_flags_and_partial_struct_fields(tmp_path):
     assert "raw: {flags=, exit_signal=0}" in syscalls.report_m10(data, {})
     with pytest.raises(CensusError, match="flags='': not a number"):
         syscalls.build(tmp_path, tmp_path, "M9")
+
+
+# Shapes from the M10 artifact, with small arguments/PIDs. Unknown records
+# must remain visible without being classified as a known syscall or ENOSYS.
+M10_EXIT_TRACE = """\
+925 exit_group(0 <unfinished ...>
+926 ???()                             = ?
+925 <... exit_group resumed>)         = ?
+927 futex(0x7000, 0x80, 0, NULL <unfinished ...>
+927 <... futex resumed>)              = ?
+928 read(3,  <unfinished ...>
+928 <... read resumed> <unfinished ...>) = ?
+929 execve("/bin/true", [], NULL) = ?
+929 +++ exited with 0 +++
+930 poll([], 0, -1 <unfinished ...>
+930 +++ killed by SIGKILL +++
+931 --- SIGURG {si_signo=SIGURG, si_code=SI_TKILL, si_pid=931} ---
+931 rt_sigreturn({mask=[]}) = -1
+931 read(3, 0x7000, 1) = -1 (errno 638)
+931 nanosleep({tv_sec=1, tv_nsec=0}, NULL) = ? ERESTART_RESTARTBLOCK (Interrupted by signal)
+931 rt_sigsuspend([], 8) = ? ERESTARTNOHAND (To be restarted if no handler)
+931 futex(0x7000, 0x80, 0, NULL) = ? ERESTARTSYS (To be restarted if SA_RESTART is set)
+931 pause() = ? ERESTARTNOINTR (To be restarted)
+"""
+
+
+def test_m10_exit_trace_preserves_unidentified_and_interrupted_calls(tmp_path):
+    calls = parse_trace(M10_EXIT_TRACE.splitlines(), milestone="M10")
+    assert [(c.name, c.ret, c.errno) for c in calls] == [
+        ("???", "?", None),
+        ("exit_group", "?", None),
+        ("futex", "?", None),
+        ("read", "?", None),
+        ("execve", "?", None),
+        ("rt_sigreturn", "-1", None),
+        ("read", "-1", "638"),
+        ("nanosleep", "?", "ERESTART_RESTARTBLOCK"),
+        ("rt_sigsuspend", "?", "ERESTARTNOHAND"),
+        ("futex", "?", "ERESTARTSYS"),
+        ("pause", "?", "ERESTARTNOINTR"),
+        ("poll", "?", None),
+    ]
+    (tmp_path / "go.strace").write_text(M10_EXIT_TRACE)
+    _write_meta(tmp_path)
+    data = tomllib.loads(syscalls.build(tmp_path, tmp_path, "M10"))
+    assert data["unidentified"] == {"calls": 1, "workloads": ["go"]}
+    assert "???" not in data["syscalls"]
+    assert sum(c["calls"] for c in data["syscalls"].values()) + 1 == len(calls)
+    assert "Unidentified strace calls: 1 calls (go); ???() = ?" in syscalls.report_m10(data, {})
+    for milestone in ("M8", "M9"):
+        with pytest.raises(CensusError, match="not a completed syscall"):
+            parse_trace(M10_EXIT_TRACE.splitlines(), milestone=milestone)
+        with pytest.raises(CensusError, match="unknown syscall"):
+            census({"go": calls}, milestone=milestone)
+        # All other shapes keep exactly the previous parsing behavior.
+        known = [line for line in M10_EXIT_TRACE.splitlines() if "???" not in line]
+        assert parse_trace(known, milestone=milestone) == [c for c in calls if c.name != "???"]
+
+
+@pytest.mark.parametrize("line", ["42 ???(1) = ?", "42 ???() = 0", "42 syscall_0xffff() = 0"])
+def test_m10_unknown_form_does_not_hide_malformed_or_foreign_calls(line):
+    with pytest.raises(CensusError):
+        census({"go": parse_trace([line], milestone="M10")}, milestone="M10")
+
+
+def test_measured_m10_census_has_all_workloads():
+    data = tomllib.loads((ROOT / "tests/linux/m10-census.toml").read_text())
+    assert data["meta"]["workloads"] == ["cpp20", "go", "node-npm", "rust-cargo"]
+    assert list(data["syscalls"]) == sorted(data["syscalls"], key=X86_64.__getitem__)
+    for name, entry in data["syscalls"].items():
+        assert entry["nr"] == X86_64[name]
+        assert entry["calls"] > 0
+        assert set(entry["workloads"]) <= set(data["meta"]["workloads"])
