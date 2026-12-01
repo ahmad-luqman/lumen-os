@@ -4,27 +4,27 @@
 [meta]
 alpine = "3.21.10"
 image = "docker.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab"
-kernel = "7.0.0-1020-azure"
+kernel = "7.0.0-1018-aws"
 packages = ["ada-libs-2.9.2-r1", "alpine-baselayout-3.6.8-r1", "alpine-baselayout-data-3.6.8-r1", "alpine-keys-2.5-r0", "alpine-release-3.21.10-r0", "apk-tools-2.14.13-r0", "binutils-2.43.1-r3", "brotli-libs-1.1.1-r0", "busybox-1.37.0-r14", "busybox-binsh-1.37.0-r14", "c-ares-1.34.9-r0", "ca-certificates-20261020-r0", "ca-certificates-bundle-20261020-r0", "cargo-1.83.0-r1", "g++-14.2.0-r4", "gcc-14.2.0-r4", "gdbm-1.24-r0", "gmp-6.3.0-r2", "go-1.23.9-r0", "icu-data-en-74.2-r1", "icu-libs-74.2-r1", "isl26-0.26-r1", "jansson-2.14-r4", "libatomic-14.2.0-r4", "libbz2-1.0.8-r6", "libcrypto3-3.3.7-r2", "libcurl-8.14.1-r3", "libdw-0.191-r0", "libelf-0.191-r0", "libexpat-2.11.0-r0", "libffi-3.8.2-r0", "libgcc-14.2.0-r4", "libgomp-14.2.0-r4", "libidn2-2.3.7-r0", "libncursesw-6.5_p20241006-r3", "libpanelw-6.5_p20241006-r3", "libpsl-0.21.5-r3", "libssl3-3.3.7-r2", "libstdc++-14.2.0-r4", "libstdc++-dev-14.2.0-r4", "libunistring-1.2-r0", "libxml2-2.13.9-r2", "llvm19-libs-19.1.4-r1", "make-4.4.1-r2", "mpc1-1.3.1-r1", "mpdecimal-4.0.0-r0", "mpfr4-4.2.1-r0", "musl-1.2.5-r12", "musl-dev-1.2.5-r12", "musl-fts-1.2.7-r6", "musl-utils-1.2.5-r12", "ncurses-terminfo-base-6.5_p20241006-r3", "nghttp2-libs-1.69.0-r0", "nodejs-22.23.5-r0", "npm-10.9.1-r0", "pyc-3.12.16-r0", "python3-3.12.16-r0", "python3-pyc-3.12.16-r0", "python3-pycache-pyc0-3.12.16-r0", "readline-8.2.13-r0", "rust-1.83.0-r1", "scanelf-1.3.8-r1", "scudo-malloc-19.1.4-r0", "simdjson-3.10.1-r0", "simdutf-5.6.3-r0", "sqlite-libs-3.48.0-r4", "ssl_client-1.37.0-r14", "strace-6.12-r0", "xz-libs-5.8.4-r0", "zlib-1.3.2-r1", "zstd-libs-1.6.0-r1"]
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 # Calls cut off at syscall entry by exit_group/kill; no number can be inferred.
 [unidentified]
-calls = 4
+calls = 1
 workloads = ["go"]
 
 [syscalls.read]
 nr = 0
-calls = 50973
+calls = 51069
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.read.errors]
-EAGAIN = 762
+EAGAIN = 807
 ERESTARTSYS = 3
 
 [syscalls.write]
 nr = 1
-calls = 29165
+calls = 29169
 workloads = ["go", "node-npm", "rust-cargo"]
 
 [syscalls.open]
@@ -40,7 +40,7 @@ ENOENT = 5234
 
 [syscalls.close]
 nr = 3
-calls = 27486
+calls = 27484
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.stat]
@@ -82,7 +82,7 @@ ESPIPE = 9
 
 [syscalls.mmap]
 nr = 9
-calls = 93544
+calls = 93406
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.mmap.args]
@@ -92,7 +92,7 @@ prot = ["0x0", "0x1", "0x3", "0x5"]
 
 [syscalls.mprotect]
 nr = 10
-calls = 1829
+calls = 1827
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.mprotect.args]
@@ -100,12 +100,12 @@ prot = ["0x0", "0x1", "0x3", "0x5", "0x7"]
 
 [syscalls.munmap]
 nr = 11
-calls = 70076
+calls = 69935
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.brk]
 nr = 12
-calls = 763
+calls = 762
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.rt_sigaction]
@@ -119,7 +119,7 @@ signal = ["1", "2", "3", "4", "5", "6", "7", "8", "10", "11", "12", "13", "14", 
 
 [syscalls.rt_sigprocmask]
 nr = 14
-calls = 8983
+calls = 8903
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.rt_sigprocmask.args]
@@ -127,7 +127,7 @@ how = ["0x0", "0x1", "0x2"]
 
 [syscalls.rt_sigreturn]
 nr = 15
-calls = 3778
+calls = 2667
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.ioctl]
@@ -171,7 +171,7 @@ ENOENT = 555
 
 [syscalls.sched_yield]
 nr = 24
-calls = 2567
+calls = 2168
 workloads = ["go", "rust-cargo"]
 
 [syscalls.mremap]
@@ -188,7 +188,7 @@ ENOMEM = 156
 
 [syscalls.madvise]
 nr = 28
-calls = 9992
+calls = 10104
 workloads = ["go", "node-npm", "rust-cargo"]
 
 [syscalls.madvise.args]
@@ -206,15 +206,15 @@ workloads = ["rust-cargo"]
 
 [syscalls.nanosleep]
 nr = 35
-calls = 83997
+calls = 52604
 workloads = ["go"]
 
 [syscalls.nanosleep.errors]
-ERESTART_RESTARTBLOCK = 9
+ERESTART_RESTARTBLOCK = 13
 
 [syscalls.getpid]
 nr = 39
-calls = 3973
+calls = 2865
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.socket]
@@ -299,7 +299,7 @@ option = ["1:4"]
 
 [syscalls.clone]
 nr = 56
-calls = 2143
+calls = 2117
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.clone.args]
@@ -341,7 +341,7 @@ workloads = ["go", "node-npm"]
 
 [syscalls.fcntl]
 nr = 72
-calls = 82605
+calls = 82601
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.fcntl.args]
@@ -489,12 +489,12 @@ workloads = ["node-npm"]
 
 [syscalls.sigaltstack]
 nr = 131
-calls = 4040
+calls = 3988
 workloads = ["go", "rust-cargo"]
 
 [syscalls.sigaltstack.args]
 ss_flags = ["0x0", "0x2"]
-ss_size = ["8192", "32768"]
+ss_size = ["11952", "32768"]
 
 [syscalls.prctl]
 nr = 157
@@ -514,12 +514,12 @@ code = ["4098"]
 
 [syscalls.gettid]
 nr = 186
-calls = 3198
+calls = 3146
 workloads = ["go", "node-npm"]
 
 [syscalls.tkill]
 nr = 200
-calls = 6
+calls = 5
 workloads = ["rust-cargo"]
 
 [syscalls.tkill.args]
@@ -527,17 +527,17 @@ signal = ["10"]
 
 [syscalls.futex]
 nr = 202
-calls = 33805
+calls = 28980
 workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.futex.args]
 op = ["0x0", "0x1", "0x80", "0x81", "0x83", "0x89"]
 
 [syscalls.futex.errors]
-EAGAIN = 3030
-ERESTARTSYS = 905
-ERESTART_RESTARTBLOCK = 9
-ETIMEDOUT = 554
+EAGAIN = 2494
+ERESTARTSYS = 793
+ERESTART_RESTARTBLOCK = 8
+ETIMEDOUT = 171
 
 [syscalls.sched_getaffinity]
 nr = 204
@@ -546,7 +546,7 @@ workloads = ["go", "node-npm"]
 
 [syscalls.getdents64]
 nr = 217
-calls = 2167
+calls = 2166
 workloads = ["go", "node-npm", "rust-cargo"]
 
 [syscalls.set_tid_address]
@@ -556,11 +556,8 @@ workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.restart_syscall]
 nr = 219
-calls = 15
+calls = 13
 workloads = ["go", "rust-cargo"]
-
-[syscalls.restart_syscall.errors]
-EAGAIN = 7
 
 [syscalls.clock_getres]
 nr = 229
@@ -577,7 +574,7 @@ workloads = ["cpp20", "go", "node-npm", "rust-cargo"]
 
 [syscalls.epoll_ctl]
 nr = 233
-calls = 20409
+calls = 20408
 workloads = ["go", "node-npm"]
 
 [syscalls.epoll_ctl.args]
@@ -586,11 +583,11 @@ op = ["0x1", "0x2"]
 
 [syscalls.epoll_ctl.errors]
 ENOENT = 4
-EPERM = 17807
+EPERM = 17806
 
 [syscalls.tgkill]
 nr = 234
-calls = 3276
+calls = 2165
 workloads = ["go"]
 
 [syscalls.tgkill.args]
@@ -598,7 +595,7 @@ signal = ["23"]
 
 [syscalls.waitid]
 nr = 247
-calls = 503
+calls = 495
 workloads = ["go"]
 
 [syscalls.waitid.args]
@@ -607,7 +604,7 @@ options = ["0x4", "0x80000004"]
 
 [syscalls.waitid.errors]
 ECHILD = 5
-ERESTARTSYS = 9
+ERESTARTSYS = 1
 
 [syscalls.inotify_add_watch]
 nr = 254
@@ -624,7 +621,7 @@ workloads = ["node-npm"]
 
 [syscalls.openat]
 nr = 257
-calls = 20712
+calls = 20711
 workloads = ["go", "rust-cargo"]
 
 [syscalls.openat.args]
@@ -693,11 +690,11 @@ flags = ["0x0"]
 
 [syscalls.epoll_pwait]
 nr = 281
-calls = 6748
+calls = 5244
 workloads = ["go", "node-npm"]
 
 [syscalls.epoll_pwait.errors]
-EINTR = 2
+EINTR = 4
 
 [syscalls.fallocate]
 nr = 285
@@ -706,14 +703,14 @@ workloads = ["go"]
 
 [syscalls.accept4]
 nr = 288
-calls = 4
+calls = 3
 workloads = ["go", "node-npm"]
 
 [syscalls.accept4.args]
 flags = ["0x80800"]
 
 [syscalls.accept4.errors]
-EAGAIN = 2
+EAGAIN = 1
 
 [syscalls.eventfd2]
 nr = 290
@@ -733,7 +730,7 @@ flags = ["0x80000"]
 
 [syscalls.dup3]
 nr = 292
-calls = 1455
+calls = 1452
 workloads = ["go"]
 
 [syscalls.dup3.args]
