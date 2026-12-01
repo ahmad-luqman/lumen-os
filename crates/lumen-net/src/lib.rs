@@ -253,6 +253,9 @@ pub enum NetOpt {
     KeepCnt(u32),
     /// Close linger policy; zero requests a reset.
     Linger(Option<Duration>),
+    /// FIN-WAIT-2 orphan policy: accepts -1 (reset) or 1..=120 seconds.
+    /// The ABI caller normalizes negatives, zero and values above 120.
+    Linger2(i32),
     /// IP hop limit: 1–255 for IPv4; 0–255 for IPv6 (0 is stored and reported,
     /// transmitted as 1 because smoltcp panics on `set_hop_limit(Some(0))`).
     Ttl(u8),
@@ -271,7 +274,7 @@ pub enum NetOpt {
 pub enum OptQuery {
     /// TCP Nagle disable flag.
     NoDelay,
-    /// Recorded TCP cork value, with no transport effect.
+    /// TCP cork value.
     Cork,
     /// TCP keepalive enable flag.
     KeepAlive,
@@ -283,6 +286,8 @@ pub enum OptQuery {
     KeepCnt,
     /// Close linger policy; zero requests a reset.
     Linger,
+    /// FIN-WAIT-2 orphan lifetime in seconds, or -1 for reset.
+    Linger2,
     /// IP hop limit (1–255 for IPv4; 0–255 for IPv6).
     Ttl,
     /// IPv4 TOS captured at UDP enqueue and written at transmit.
@@ -547,4 +552,52 @@ pub(crate) fn loopback_addr(v6: bool) -> IpAddress {
 /// out; that deadline still includes loopback and transport timers.
 pub fn worker_deadline(usable: bool, full: bool, normal: Option<Instant>, blocked: Option<Instant>) -> Option<Instant> {
     if !usable || full { blocked } else { normal }
+}
+
+/// Linux TCP diagnostic state numbers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TcpiState {
+    Established = 1,
+    SynSent = 2,
+    SynReceived = 3,
+    FinWait1 = 4,
+    FinWait2 = 5,
+    TimeWait = 6,
+    #[default]
+    Closed = 7,
+    CloseWait = 8,
+    LastAck = 9,
+    Listen = 10,
+    Closing = 11,
+}
+impl From<smoltcp::socket::tcp::State> for TcpiState {
+    fn from(state: smoltcp::socket::tcp::State) -> Self {
+        use smoltcp::socket::tcp::State;
+        match state {
+            State::Established => Self::Established,
+            State::SynSent => Self::SynSent,
+            State::SynReceived => Self::SynReceived,
+            State::FinWait1 => Self::FinWait1,
+            State::FinWait2 => Self::FinWait2,
+            State::CloseWait => Self::CloseWait,
+            State::LastAck => Self::LastAck,
+            State::Listen => Self::Listen,
+            State::Closing => Self::Closing,
+            // TIME-WAIT is reported as closed after Linux tcp_done().
+            State::TimeWait | State::Closed => Self::Closed,
+        }
+    }
+}
+/// Supported TCP diagnostics, independent of the Linux wire layout.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TcpInfo {
+    pub state: TcpiState,
+    pub rto_us: u32,
+    pub snd_mss: u32,
+    pub pmtu: u32,
+    pub snd_cwnd: u32,
+    pub rcv_space: u32,
+    pub unacked: u32,
+    pub sacked: u32,
 }

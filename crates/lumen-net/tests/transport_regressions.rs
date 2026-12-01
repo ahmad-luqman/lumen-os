@@ -2,9 +2,6 @@ mod support;
 use lumen_net::*;
 use std::sync::atomic::Ordering;
 use support::*;
-fn at(ms: i64) -> Instant {
-    Instant::from_millis(ms)
-}
 fn echo(id: u16) -> [u8; 12] {
     let mut data = [8, 0, 0, 0, 0, 0, 0, 1, 1, 2, 3, 4];
     data[4..6].copy_from_slice(&id.to_be_bytes());

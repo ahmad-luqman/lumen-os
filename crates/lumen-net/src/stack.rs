@@ -19,6 +19,22 @@ enum Role {
     Orphan,
 }
 #[derive(Clone, Copy)]
+enum FinWait2 {
+    Reset,
+    After(Duration),
+}
+impl FinWait2 {
+    fn timeout(self) -> Option<Duration> {
+        match self {
+            Self::Reset => None,
+            Self::After(d) => Some(d),
+        }
+    }
+    fn seconds(self) -> i32 {
+        self.timeout().map_or(-1, |d| (d.total_millis() / 1000) as i32)
+    }
+}
+#[derive(Clone, Copy)]
 struct Options {
     nodelay: bool,
     cork: bool,
@@ -27,12 +43,18 @@ struct Options {
     interval: Duration,
     count: u32,
     linger: Option<Duration>,
+    linger2: FinWait2,
     ttl: u8,
     tos: u8,
     broadcast: bool,
     v6: bool,
     v6only: bool,
     maxseg: u16,
+}
+impl Options {
+    fn fin_wait2_deadline(&self, now: Instant) -> Option<Instant> {
+        self.linger2.timeout().map(|timeout| now + timeout)
+    }
 }
 impl Default for Options {
     fn default() -> Self {
@@ -44,6 +66,7 @@ impl Default for Options {
             interval: Duration::from_secs(75),
             count: 9,
             linger: None,
+            linger2: FinWait2::After(Duration::from_secs(60)),
             ttl: 64,
             tos: 0,
             broadcast: false,
@@ -211,6 +234,8 @@ struct Entry {
     retired: Option<tcp::Socket<'static>>,
     fin_wait_since: Option<Instant>,
     fin_received: bool,
+    /// Rejected TCPABORTONDATA suffix; hidden until the older prefix drains.
+    rx_rejected: usize,
     orphan_aborted: bool,
     keep_armed: Option<Instant>,
     keep_probes: u32,
@@ -291,6 +316,7 @@ impl Entry {
             retired: None,
             fin_wait_since: None,
             fin_received: false,
+            rx_rejected: 0,
             orphan_aborted: false,
             keep_armed: None,
             keep_probes: 0,
@@ -348,10 +374,19 @@ fn clear_connection(e: &mut Entry) {
     e.peer = None;
     e.connected = false;
     e.connect_reported = false;
+    e.rx_rejected = 0;
     e.rd = false;
     e.wr = false;
     e.deadline = None;
     e.keep_deadline = None;
+}
+
+fn discard_rejected_rx(s: &mut tcp::Socket, rejected: usize) {
+    if rejected > 0 && s.recv_queue() <= rejected {
+        while s.can_recv() {
+            let _ = s.recv(|data| (data.len(), ()));
+        }
+    }
 }
 
 fn quiesce_tcp(s: &mut tcp::Socket) {
@@ -874,6 +909,7 @@ impl<D: NetDevice> Stack<D> {
             e.charges[i] = Some(c);
             e.bound = LocalBind::Port { bound: req, addr_locked: false };
             e.last_arrival = now;
+            e.rx_rejected = 0;
             e.rd = false;
             e.wr = false;
             e.error = None;
@@ -1171,6 +1207,18 @@ impl<D: NetDevice> Stack<D> {
             let before = self.snapshots[idx];
             let e = self.entries[idx].as_mut().unwrap();
             let s = self.interfaces[i].as_mut().unwrap().sockets.get_mut::<tcp::Socket>(h);
+            if e.rd
+                && e.wr
+                && matches!(before.state, Some(tcp::State::FinWait1 | tcp::State::FinWait2))
+                && s.recv_queue() > before.rx
+            {
+                // smoltcp exposes prefix dequeue only. Logically truncate the
+                // new suffix, then discard it once the legitimate prefix drains.
+                e.rx_rejected = s.recv_queue() - before.rx;
+                discard_rejected_rx(s, e.rx_rejected);
+                s.abort();
+                e.error = Some(NetError::ConnReset);
+            }
             let state = s.state();
             if state == tcp::State::TimeWait && e.time_wait_until.is_none() {
                 e.time_wait_until = Some(self.now + TIME_WAIT);
@@ -1197,7 +1245,12 @@ impl<D: NetDevice> Stack<D> {
             if state == tcp::State::FinWait2 && before.state != Some(state) {
                 e.fin_wait_since = Some(self.now);
                 if e.role == Role::Orphan {
-                    e.deadline = Some(self.now + ORPHAN_TIMEOUT);
+                    if let Some(deadline) = e.options.fin_wait2_deadline(self.now) {
+                        e.deadline = Some(deadline);
+                    } else {
+                        s.abort();
+                        e.deadline = Some(self.now + ORPHAN_TIMEOUT);
+                    }
                 }
             }
             if state == tcp::State::Closed
@@ -1241,9 +1294,6 @@ impl<D: NetDevice> Stack<D> {
                     e.role = Role::Queued(parent, self.queue_order);
                     self.dirty[parent.index()].get_or_insert(parent);
                 }
-            }
-            if e.rd {
-                discard_rx(s);
             }
             let failed_pool = matches!(e.role, Role::Pool(_))
                 && (state == tcp::State::Closed
@@ -2013,6 +2063,16 @@ impl<D: NetDevice> Stack<D> {
             Proto::Tcp => false,
         }
     }
+    /// Maximum inline loopback passes; callers release their lock after each pass.
+    pub fn lo_max_passes(&self) -> usize {
+        self.lo_capacity().div_ceil(crate::RX_BUDGET) + 2
+    }
+    /// Only descriptor-owned connected TCP sockets may flush before abortive close.
+    pub fn abortive_close_needs_flush(&self, id: SockId) -> bool {
+        self.entry(id).is_ok_and(|e| e.role == Role::Active && e.connected && e.options.linger == Some(Duration::ZERO))
+            && self.routes_to_loopback(id, None)
+            && self.tcp_ref(id).is_ok_and(|s| s.send_queue() > 0)
+    }
     /// Fixed slot capacity of the loopback ring.
     pub fn lo_capacity(&self) -> usize {
         self.lo.capacity()
@@ -2139,15 +2199,10 @@ impl<D: NetDevice> Stack<D> {
         if matches!(how, Shut::Wr | Shut::RdWr) {
             e.wr = true;
         }
-        let (rd, wr, proto) = (e.rd, e.wr, e.proto);
+        let (wr, proto) = (e.wr, e.proto);
         if proto == Proto::Tcp {
-            if let Ok(s) = self.tcp_mut(id) {
-                if rd {
-                    discard_rx(s);
-                }
-                if wr {
-                    s.close();
-                }
+            if wr && let Ok(s) = self.tcp_mut(id) {
+                s.close();
             }
         } else {
             self.filter_datagrams(id);
@@ -2181,8 +2236,10 @@ impl<D: NetDevice> Stack<D> {
                 return;
             }
             let zero = linger_zero || e.options.linger == Some(Duration::ZERO);
+            let fin_wait2_deadline = e.options.fin_wait2_deadline(now);
             let s = self.tcp_mut(id).unwrap();
-            if zero || s.recv_queue() > 0 {
+            let fin_wait2 = s.state() == tcp::State::FinWait2;
+            if zero || s.recv_queue() > 0 || fin_wait2 && fin_wait2_deadline.is_none() {
                 s.abort();
             } else {
                 s.close();
@@ -2190,9 +2247,12 @@ impl<D: NetDevice> Stack<D> {
             quiesce_tcp(s);
             let e = self.entry_mut(id).unwrap();
             e.role = Role::Orphan;
+            e.rd = true;
+            e.wr = true;
             e.keep_deadline = None;
             e.keep_armed = None;
-            e.deadline = Some(now + ORPHAN_TIMEOUT);
+            e.deadline =
+                Some(if fin_wait2 { fin_wait2_deadline.unwrap_or(now + ORPHAN_TIMEOUT) } else { now + ORPHAN_TIMEOUT });
             self.touch(id);
         } else {
             let e = self.entry_mut(id).unwrap();
@@ -2417,6 +2477,8 @@ impl<D: NetDevice> Stack<D> {
             NetOpt::KeepIntvl(v) if v > Duration::ZERO && v <= Duration::from_secs(32767) => e.options.interval = v,
             NetOpt::KeepCnt(v) if (1..=127).contains(&v) => e.options.count = v,
             NetOpt::Linger(v) => e.options.linger = v,
+            NetOpt::Linger2(-1) => e.options.linger2 = FinWait2::Reset,
+            NetOpt::Linger2(v @ 1..=120) => e.options.linger2 = FinWait2::After(Duration::from_secs(v as u64)),
             NetOpt::Ttl(v) if v != 0 || e.options.v6 => e.options.ttl = v,
             NetOpt::Tos(v) => e.options.tos = v,
             NetOpt::Broadcast(v) => e.options.broadcast = v,
@@ -2478,6 +2540,7 @@ impl<D: NetDevice> Stack<D> {
             OptQuery::KeepIntvl => NetOpt::KeepIntvl(o.interval),
             OptQuery::KeepCnt => NetOpt::KeepCnt(o.count),
             OptQuery::Linger => NetOpt::Linger(o.linger),
+            OptQuery::Linger2 => NetOpt::Linger2(o.linger2.seconds()),
             OptQuery::Ttl => NetOpt::Ttl(o.ttl),
             OptQuery::Tos => NetOpt::Tos(o.tos),
             OptQuery::Broadcast => NetOpt::Broadcast(o.broadcast),
@@ -2492,10 +2555,7 @@ impl<D: NetDevice> Stack<D> {
                 {
                     NetOpt::MaxSeg(o.maxseg)
                 } else {
-                    let mtu = self.ip_mtu(e.iface.unwrap_or(IfaceId::Lo));
-                    let effective = mtu
-                        .saturating_sub(if e.peer.is_some_and(|p| p.addr.is_ipv6()) { 60 } else { 40 })
-                        .min(e.remote_mss as usize) as u16;
+                    let effective = self.effective_mss(e) as u16;
                     NetOpt::MaxSeg(if o.maxseg == 0 { effective } else { o.maxseg.min(effective) })
                 }
             }
@@ -3209,16 +3269,47 @@ impl<D: NetDevice> Stack<D> {
         }
         Ok(Received { datagram, copied, full_len: head.len, from, ticket })
     }
-    /// Bytes currently queued in a TCP receive buffer (0 when absent, non-TCP,
-    /// or shut for reading).
+    /// Bytes currently queued in a TCP receive buffer, including after read
+    /// shutdown; zero when absent or non-TCP.
     pub fn tcp_recv_queue(&self, id: SockId) -> usize {
         let Ok(e) = self.entry(id) else {
             return 0;
         };
-        if e.proto != Proto::Tcp || e.rd {
+        if e.proto != Proto::Tcp {
             return 0;
         }
-        self.tcp_ref(id).map_or(0, tcp::Socket::recv_queue)
+        self.tcp_ref(id).map_or(0, |s| s.recv_queue().saturating_sub(e.rx_rejected))
+    }
+    fn effective_mss(&self, e: &Entry) -> usize {
+        self.ip_mtu(e.iface.unwrap_or(IfaceId::Lo))
+            .saturating_sub(if e.peer.is_some_and(|p| p.addr.is_ipv6()) { 60 } else { 40 })
+            .min(e.remote_mss as usize)
+            .max(1)
+    }
+    /// Typed diagnostics. RTO and cwnd approximate unavailable transport metrics.
+    pub fn tcp_info(&self, id: SockId) -> Result<TcpInfo, NetError> {
+        let e = self.entry(id)?;
+        if e.proto != Proto::Tcp {
+            return Err(NetError::OpNotSupp);
+        }
+        let socket = self.tcp_ref(id).ok();
+        let mut info = TcpInfo::default();
+        if let Role::Listener { backlog, .. } = e.role {
+            info.state = TcpiState::Listen;
+            info.unacked = self.queued(id) as u32;
+            info.sacked = backlog as u32;
+        } else {
+            info.state = socket.map(tcp::Socket::state).unwrap_or(tcp::State::Closed).into();
+        }
+        if let Some(socket) = socket {
+            let mss = self.effective_mss(e);
+            info.rto_us = 1_000_000;
+            info.snd_mss = mss as u32;
+            info.pmtu = if e.peer.is_some() { self.ip_mtu(e.iface.unwrap_or(IfaceId::Lo)) as u32 } else { 0 };
+            info.snd_cwnd = socket.send_capacity().div_ceil(mss).max(1) as u32;
+            info.rcv_space = socket.recv_capacity() as u32;
+        }
+        Ok(info)
     }
     /// Reports Linux-visible `TCP_CLOSE`: fresh, closed, or TIME-WAIT.
     /// Linux `tcp_time_wait()` calls `tcp_done()`, closing the still-open socket.
@@ -3251,9 +3342,17 @@ impl<D: NetDevice> Stack<D> {
         let iface = e.iface.unwrap_or(IfaceId::Lo);
         let i = iface.index();
         let ticket = RecvTicket { id, iface, sequence: e.sequence[i], bytes: 0 };
-        let n = if !e.rd && self.tcp_ref(id).is_ok_and(|s| s.can_recv()) {
+        let rejected = e.rx_rejected;
+        let queued = self.tcp_recv_queue(id);
+        let n = if queued > 0 && self.tcp_ref(id).is_ok_and(|s| s.can_recv()) {
+            let len = buf.len().min(queued);
             let s = self.tcp_mut(id)?;
-            if peek { s.peek_slice(buf) } else { s.recv_slice(buf) }.map_err(|_| NetError::WouldBlock)?
+            let n = if peek { s.peek_slice(&mut buf[..len]) } else { s.recv_slice(&mut buf[..len]) }
+                .map_err(|_| NetError::WouldBlock)?;
+            if !peek {
+                discard_rejected_rx(s, rejected);
+            }
+            n
         } else {
             if !e.fin_received
                 && let Some(err) = self.take_error(id)
@@ -3284,6 +3383,7 @@ impl<D: NetDevice> Stack<D> {
         }
         let h = e.handles[i];
         let proto = e.proto;
+        let rejected = e.rx_rejected;
         match proto {
             Proto::Tcp => {
                 let mut left = ticket.bytes;
@@ -3300,6 +3400,7 @@ impl<D: NetDevice> Stack<D> {
                     }
                     left -= n;
                 }
+                discard_rejected_rx(s, rejected);
             }
             Proto::Udp => {
                 if let Some(pos) = self.retired_udp.iter().position(|r| r.owner == Some(id) && r.iface == i) {
@@ -3346,12 +3447,6 @@ enum Syn {
     Deliver(Option<usize>),
     NoOwner,
     Drop,
-}
-
-fn discard_rx(s: &mut tcp::Socket<'_>) {
-    while s.can_recv() {
-        let _ = s.recv(|d| (d.len(), ()));
-    }
 }
 
 fn receive_frame<D: Device>(device: &mut D, frame: &mut [u8], now: Instant) -> Option<usize> {

@@ -18,7 +18,7 @@ use crate::{
     TCP_FIN_TIMEOUT_MAX, TCP_WINDOW_CLAMP_MIN, TIMEOUT_HZ, TIMEVAL_LEN, Timeout, Timeval, UCRED_LEN, UNIX_PATH_MAX,
     Ucred, UnixName, check_optlen, clamp_msg_namelen, cmsg_align, cmsg_len, cmsg_space, count_rights_fds, decode_opt,
     normalize_rcvlowat, normalize_tcp_linger2, normalize_tcp_rcvlowat, normalize_tcp_window_clamp, peek_family,
-    report_tcp_linger2, write_opt, write_opt_for,
+    write_opt, write_opt_for,
 };
 
 const ALL_CALLS: [Call; 4] = [Call::Bind, Call::Connect, Call::SendTo, Call::SendMsg];
@@ -1320,25 +1320,20 @@ fn tcp_linger2_and_window_clamp_decode_and_normalize() {
 
     // TCP_LINGER2 (Linux v6.12 net/ipv4/tcp.c do_tcp_setsockopt / do_tcp_getsockopt):
     // < 0 -> -1, 0 -> default (60), 1..=120 -> stored, > 120 -> 120.
-    assert_eq!(report_tcp_linger2(0), TCP_FIN_TIMEOUT_DEFAULT);
     assert_eq!(TCP_FIN_TIMEOUT_DEFAULT, 60);
     assert_eq!(TCP_FIN_TIMEOUT_MAX, 120);
     for neg in [i32::MIN, -1234, -1] {
         let stored = normalize_tcp_linger2(neg);
         assert_eq!(stored, -1);
-        assert_eq!(report_tcp_linger2(stored), -1);
     }
-    assert_eq!(normalize_tcp_linger2(0), 0);
-    assert_eq!(report_tcp_linger2(0), 60);
+    assert_eq!(normalize_tcp_linger2(0), 60);
     for mid in [1, 59, 60, 120] {
         let stored = normalize_tcp_linger2(mid);
         assert_eq!(stored, mid);
-        assert_eq!(report_tcp_linger2(stored), mid);
     }
     for high in [121, 1000, i32::MAX] {
         let stored = normalize_tcp_linger2(high);
         assert_eq!(stored, TCP_FIN_TIMEOUT_MAX);
-        assert_eq!(report_tcp_linger2(stored), 120);
     }
 
     // TCP_WINDOW_CLAMP (Linux v6.12 net/ipv4/tcp.c tcp_set_window_clamp):

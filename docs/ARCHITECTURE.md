@@ -4191,6 +4191,11 @@ the census (A2, #451, `tests/linux/m9-census.toml`), the fixture (A4,
 #453) and the image (A3, #452). `aster-bigtcp` was not chosen: it isn't
 on crates.io, is MPL-2.0 and is tied to Asterinas's kernel.
 
+| Crate | Responsibility and dependencies |
+|---|---|
+| `lumen-net` | Host-tested socket semantics over smoltcp; defines typed `TcpInfo` diagnostics. |
+| `lumen-sockabi` | Linux socket ABI encoding; depends on `lumen-net` for `TcpInfo` (`lumen-sockabi` → `lumen-net`). |
+
 **`NetDevice` (B2).** Defined in lumen-net, as `BlockDevice` is in
 lumen-bcache, so host tests and the virtio-net driver implement the same
 interface. lumen-net's adapter turns any `NetDevice` into smoltcp's
@@ -4395,10 +4400,18 @@ runs every poll. Its loop:
 Syscalls work on smoltcp sockets inline, under the stack lock: they queue
 and dequeue data, connect, listen, shut down and close, then kick the
 thread (an `AtomicBool` and a wake). The `net` thread remains the sole
-owner of `eth0` and of timers, with one exception (#482): a UDP or ICMP
-send routed to `lo` runs bounded inline `lo` delivery passes in the
-sender's context (mirroring Linux's `loopback_xmit` -> `__netif_rx`,
-`NET_RX` softirq on `local_bh_enable`). That inline poll runs only after
+owner of `eth0` and of timers, with exceptions (#482, #543): a UDP or
+ICMP send routed to `lo`, or a TCP linger-zero close, runs bounded inline
+`lo` delivery passes in the caller's context (mirroring Linux's `loopback_xmit` -> `__netif_rx`,
+`NET_RX` softirq on `local_bh_enable`). Both kernel loops use
+`Stack::lo_max_passes()` (ring capacity / RX_BUDGET rounded up, plus two).
+Each pass releases `inner` before the next pass; no hold covers more than
+one RX_BUDGET. Both honour `suppress_inline_lo` (PausedWorker) and notify
+dirty sockets after each pass. `flush_abortive_close` queries
+`abortive_close_needs_flush` and stops once the send queue empties or the
+bound is reached. Only a descriptor-owned connected socket with linger zero,
+pending data and a loopback route qualifies; listener teardown and Queued/Pool
+children never flush. That inline poll runs only after
 the socket's Lock 0 send lock is dropped, under `NetStack::inner`, with
 no heap allocation or user copy while `inner` is held, and notifies
 dirty sockets and drops socket `Arc`s only after releasing `inner`; it
@@ -4685,8 +4698,11 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     Enabling keepalive on an idle transport sends an immediate probe
     (another smoltcp deviation from Linux's idle delay).
   - `close` starts an orphan cleanup deadline at **now + 60 s**, even when
-    a prior `shutdown(Wr)` entered FIN-WAIT-2 long ago. An orphan entering
-    FIN-WAIT-2 restarts it at that transition. In FIN-WAIT-1, CLOSING and
+    a prior `shutdown(Wr)` entered FIN-WAIT-2 long ago. In FIN-WAIT-2,
+    `TCP_LINGER2` selects the deadline (default 60 s); an orphan entering
+    FIN-WAIT-2 restarts it at that transition. Negative `TCP_LINGER2` sends
+    RST on orphan FIN-WAIT-2 entry or close in FIN-WAIT-2, but never kills a
+    descriptor still open for reading (#543). In FIN-WAIT-1, CLOSING and
     LAST-ACK, each arrival reducing `send_queue` restarts it so slow readers
     can drain queued writes. Linux **v6.12**, `net/ipv4/tcp.c`, `__tcp_close`,
     lines 3164–3180; `net/ipv4/tcp_input.c`, `tcp_rcv_state_process`, lines
@@ -4695,7 +4711,8 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     aborted at its cleanup deadline is reaped even if its RST cannot leave
     because ARP or transmit capacity never recovers.
   - **Deviations:** Linux frees a FIN-WAIT-2 orphan silently via a timewait
-    mini-socket; Lumen attempts RST. The 60 s no-progress cleanup for other
+    mini-socket; Lumen attempts RST. Linux `tcp_fin_time` uses
+    `max(linger2, 3.5 * RTO)`; Lumen uses linger2 exactly. The 60 s no-progress cleanup for other
     orphan states is a bounded substitute for Linux's unanswered retry
     limits. No `tcp_retries2` give-up for owned sockets without keepalive;
     an unreachable neighbor is reported at the connect deadline rather
@@ -4732,7 +4749,12 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     2626–2669 checks the queue, then `SOCK_DONE`, then `sk_err`.
 - **Half-close and close:**
   - `SHUT_WR` is smoltcp's `close` (a FIN). `SHUT_RD` is Lumen's flag:
-    `recv` returns 0 and later data is dropped. `SHUT_RDWR` is both.
+    queued and later-arriving data remain readable (including `MSG_PEEK`
+    and `FIONREAD`), then an empty queue returns 0. Read shutdown alone
+    sends no FIN or RST, and unread bytes still cause RST on close (#543,
+    Linux `inet_shutdown` / `tcp_recvmsg_locked`). `SHUT_RDWR` is both. New data in FIN-WAIT-1/2 with both
+    halves shut down, via either `close()` or `shutdown(SHUT_RDWR)`, aborts
+    with ConnReset (Linux TCPABORTONDATA).
     `inet_shutdown` behavior is preserved: a listener disconnects on read
     shutdown (write-only succeeds without disconnecting), SYN-SENT
     disconnects successfully, and Closed/unconnected sockets return
@@ -4758,10 +4780,29 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     need about 63 MiB. A FIN retransmitted into that window gets a RST, not
     an ACK (a deviation).
 - **TCP options** (C5):
+  - `TCP_INFO` (#543, part of #542) returns the 248-byte Linux v6.12
+    `struct tcp_info`, clamped to optlen (including zero). State reflects the
+    transport, with a descriptor in TIME-WAIT reporting TCP_CLOSE as Linux's
+    `tcp_done` does. MSS, path MTU and receive capacity are socket-derived;
+    LISTEN reports accept-queue length in unacked and backlog in sacked;
+    unconnected sockets report path MTU zero. CA state is OPEN (congestion control disabled). **Deviations:** smoltcp
+    exposes no RTO estimator or congestion window, so RTO reports its 1 s
+    floor and cwnd reports send-buffer capacity in segments; unsupported
+    fields/counters are zero. These diagnostics are not measured Linux TCP
+    telemetry. The sockabi encoder pins size and populated offsets against
+    linux-raw-sys and preserves short-buffer copy semantics.
+  - TCP linger-zero close over loopback runs bounded inline delivery before
+    aborting the transport (#543), using the existing loopback polling path.
+    Ordinary TCP sends remain on the worker path. smoltcp decides what can
+    transmit; blocked bytes may still be discarded by abortive close.
+    The close-time pass preserves delivered bytes before RST without waiting
+    for the worker.
   - `TCP_NODELAY` turns Nagle off;
   - the keep-alive options as above, each stored and reported;
-  - `TCP_CORK` is stored and reported, with no effect (smoltcp has no
-    cork; a deviation; four census calls);
+  - `TCP_CORK` is stored and reported; smoltcp has no cork API (a deviation).
+    Ordinary sends use worker polling; TCP inline delivery occurs only before
+    linger-zero close. Linux `tcp_disconnect` purges unsent corked bytes on
+    abortive close; Lumen attempts to flush them (deviation);
   - `TCP_MAXSEG` accepts 0 or 88–32767, else `EINVAL`. A nonzero user MSS
     is reported before connect/in LISTEN (also in Closed), and after connect
     readback is `min(user_mss, path/peer MSS)`; zero removes the user clamp.
@@ -4777,12 +4818,13 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     `net/ipv4/inet_connection_sock.c`, `inet_csk_clone_lock`, lines 1245–1254
     clones current listener state when creating the child.
   - **Accept-time option copy deviation:** Lumen copies all fields of the
-    listener's `InetOpts` and `TcpState`, including `TCP_LINGER2`,
+    listener's `InetOpts` and `TcpState`, including
     `TCP_WINDOW_CLAMP`, quickack and user_timeout, when `accept()` returns,
     not before a blocking wait (buffer sizes use `listener_sizes`). Linux
     copies at the handshake (`sk_clone_lock`, and `rsk_window_clamp` for the
     clamp), so a listener change between handshake and `accept()` reaches
-    the child in Lumen.
+    the child in Lumen. `TCP_LINGER2` instead lives in stack options and is
+    inherited by the transport pool before handshake (#543).
 - **Timers under the busy-host rule (B3, C4).** smoltcp's retransmission,
   delayed ACK, keep-alive, zero-window probe and TIME-WAIT timers, and the
   timeouts above, all run on the `Instant` the net thread passes. A
@@ -5096,9 +5138,9 @@ pub struct Readiness { pub readable: bool, pub writable: bool, pub hup: bool,
     pub rdhup: bool, pub error: bool }
 pub enum Shut { Rd, Wr, RdWr }
 pub enum NetOpt { NoDelay(bool), Cork(bool), KeepAlive(bool), KeepIdle(Duration),
-    KeepIntvl(Duration), KeepCnt(u32), Linger(Option<Duration>), Ttl(u8), Tos(u8),
+    KeepIntvl(Duration), KeepCnt(u32), Linger(Option<Duration>), Linger2(i32), Ttl(u8), Tos(u8),
     Broadcast(bool), V6Only(bool), MaxSeg(u16) }
-pub enum OptQuery { NoDelay, Cork, KeepAlive, KeepIdle, KeepIntvl, KeepCnt, Linger,
+pub enum OptQuery { NoDelay, Cork, KeepAlive, KeepIdle, KeepIntvl, KeepCnt, Linger, Linger2,
     Ttl, Tos, Broadcast, V6Only, MaxSeg }
 pub struct RecvTicket { /* socket generation, interface, queue-head sequence */ }
 impl RecvTicket {
@@ -5140,6 +5182,7 @@ impl<D: NetDevice> Stack<D> {
     pub fn routes_to_loopback(&self, id: SockId, to: Option<IpEndpoint>) -> bool;
     pub fn lo_tx_pending(&self, id: SockId) -> bool;
     pub fn lo_capacity(&self) -> usize;
+    pub fn lo_max_passes(&self) -> usize;
     pub fn lo_queued(&self) -> usize;
     pub fn is_icmp(&self, id: SockId) -> bool;
     /// Returns true when a listener or SYN-SENT socket was disconnected.
@@ -5193,6 +5236,8 @@ impl<D: NetDevice> Stack<D> {
         peek: bool,
     ) -> Result<Received, NetError>;
     pub fn tcp_recv_queue(&self, id: SockId) -> usize;
+    pub fn tcp_info(&self, id: SockId) -> Result<TcpInfo, NetError>;
+    pub fn abortive_close_needs_flush(&self, id: SockId) -> bool;
     pub fn recv(&mut self, id: SockId, buf: &mut [u8], peek: bool) -> Result<Received, NetError>;
     pub fn consume(&mut self, id: SockId, ticket: RecvTicket) -> Result<(), NetError>;
 }
@@ -6053,7 +6098,8 @@ the rest:
 | `Type`, `Domain`, `Protocol`, `AcceptConn` | read-only |
 | `Debug`, `DontRoute`, `OobInline`, `NoCheck` | stored; no effect (`SO_NO_CHECK` added in #540; nonzero `SO_DEBUG` requires `CAP_NET_ADMIN` -> `-EACCES`, `sock.c:1294`, while `0` always succeeds) |
 | `TcpNoDelay`, `TcpCork`, `TcpMaxSeg` | section 7 (`TcpMaxSeg` stored, not applied) |
-| `TcpLinger2`, `TcpWindowClamp` | `TcpLinger2`: `< 0` -> `-1`, `0` -> 60 s default, clamped to 120 s (stored; the FIN-WAIT-2 orphan deadline stays `ORPHAN_TIMEOUT` (60 s), and `-1` (Linux: skip FIN-WAIT-2) is not honoured either, deviation); `TcpWindowClamp`: `0` only in `TCP_CLOSE` else `-EINVAL`, non-zero clamped up to `SOCK_MIN_RCVBUF / 2 = 1152` (stored; no effect on advertised window; a connected socket reads 0 until set, whereas Linux reads the clamp computed by `tcp_select_initial_window`, deviation) |
+| `TcpInfo` | get-only Linux v6.12 248-byte TCP diagnostics, clamped to optlen; supported fields and approximations in section 7 (#543, part of #542) |
+| `TcpLinger2`, `TcpWindowClamp` | `TcpLinger2`: `< 0` -> `-1`, `0` -> 60 s default, clamped to 120 s (sets the FIN-WAIT-2 orphan deadline; `-1` sends RST only once orphaned, #543; deviation: uses linger2 exactly instead of Linux max(linger2, 3.5*RTO), and sends RST at expiry instead of silently entering the timewait substate); `TcpWindowClamp`: `0` only in `TCP_CLOSE` else `-EINVAL`, non-zero clamped up to `SOCK_MIN_RCVBUF / 2 = 1152` (stored; no effect on advertised window; a connected socket reads 0 until set, whereas Linux reads the clamp computed by `tcp_select_initial_window`, deviation) |
 | `TcpQuickAck`, `TcpUserTimeout` | stored and reported; no effect (deviations) |
 | `IpTos`, `IpTtl`, `Ipv6UnicastHops` | TTL and hop limit set on the smoltcp socket; `IpTos` captured at UDP IPv4 enqueue and written at transmit (#544), stored only for other transports |
 | `IpRecvErr`, `Ipv6RecvErr` | stored; nothing is ever queued (no error queues) |
@@ -14159,6 +14205,29 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
   - TCP to the fixture's echo service (`echo.lumen.test:7`) over `eth0`
     echoes, and TCP echo over 127.0.0.1 and ::1 works with the NIC present
     (C4).
+- #543 TCP regressions: `cargo:lumen-net`'s `tests/shutdown.rs` exercises
+  `ReceiveAfterShutdownWrite`, `ShutdownRdAllowsReadOfReceivedDataBeforeEOF`,
+  `ShutdownRdUnreadDataShouldCauseNoPacketsUnlessClosed`, `SoLingerOptionWithReset`,
+  `TCPResetDuringClose` and `CloseWithLingerOptionInFinWait2` over loopback,
+  plus linger2 deadlines/inheritance and TCP_INFO states, using supplied time.
+  The gVisor `TCPResetDuringClose` remains an expected failure (#545);
+  the deterministic host close-order test does not establish gVisor parity.
+  Review regressions include `listener_close_never_polls_queued_children_or_siblings`,
+  `abortive_flush_spans_rx_budget_and_stops_at_bound`,
+  `shutdown_both_resets_on_new_data_in_fin_wait`,
+  `fin_wait1_orphan_uses_progress_timeout_not_linger2`,
+  `linger2_stack_boundary_requires_normalized_policy`,
+  `tcp_info_syn_sent_and_listener_queue` and `simultaneous_close_reports_closing`.
+  Socket-level ktests in `net::tcp`:
+  `tcp_shutdown_read_preserves_queue_and_unread_close_resets` checks peek,
+  FIONREAD, data-before-EOF and close with/without unread bytes;
+  `tcp_linger_zero_preserves_inline_data_without_worker` parks the worker to
+  prove close delivers pending data before RST;
+  `tcp_fin_wait2_receive_and_close_with_linger` checks replies after FIN and
+  descriptor release with the peer open (no timing ceiling);
+  `tcp_info_syscall_clamps_length_and_preserves_tail` checks full/short/zero/
+  negative optlen and get-only errors. `cargo:lumen-sockabi` tests every
+  TCP_INFO output prefix and set rejection (part of #542).
 - `scenario:test_net::test_ipv4_and_ipv6_tcp_echo` (C4):
   - servers on 127.0.0.1, ::1 and the wildcard; a dual-stack `::` listener
     accepts an IPv4 client and reports its v4-mapped name;

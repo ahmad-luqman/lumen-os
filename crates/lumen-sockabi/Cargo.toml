@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+lumen-net = { path = "../lumen-net" }
 linux-raw-sys = { workspace = true, features = ["net"] }
 
 [lints]

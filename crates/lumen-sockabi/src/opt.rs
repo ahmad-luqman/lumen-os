@@ -54,25 +54,36 @@ use crate::abi::{
     SO_NO_CHECK, SO_OOBINLINE, SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVLOWAT,
     SO_RCVTIMEO_NEW, SO_RCVTIMEO_OLD, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDLOWAT,
     SO_SNDTIMEO_NEW, SO_SNDTIMEO_OLD, SO_TYPE, SOL_RAW, SOL_SOCKET, TCP_CONGESTION, TCP_CORK, TCP_FASTOPEN_KEY,
-    TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY, TCP_QUICKACK, TCP_ULP,
-    TCP_USER_TIMEOUT, TCP_WINDOW_CLAMP, TIMEVAL_LEN, UCRED_LEN,
+    TCP_INFO, TCP_INFO_LEN, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY,
+    TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT, TCP_WINDOW_CLAMP, TIMEVAL_LEN, UCRED_LEN,
 };
 use crate::cmsg::Ucred;
 
-const fn max_usize(a: usize, b: usize) -> usize {
-    if a > b { a } else { b }
+/// Largest encoded option value produced by [`write_opt`].
+pub const MAX_OPT_LEN: usize = TCP_INFO_LEN;
+
+/// Encode supported diagnostics using the compile-checked Linux layout.
+pub fn encode_tcp_info(info: lumen_net::TcpInfo) -> [u8; TCP_INFO_LEN] {
+    use core::mem::offset_of;
+    use linux_raw_sys::net::tcp_info;
+    let mut bytes = [0; TCP_INFO_LEN];
+    bytes[offset_of!(tcp_info, tcpi_state)] = info.state as u8;
+    for (offset, value) in [
+        (offset_of!(tcp_info, tcpi_rto), info.rto_us),
+        (offset_of!(tcp_info, tcpi_snd_mss), info.snd_mss),
+        (offset_of!(tcp_info, tcpi_pmtu), info.pmtu),
+        (offset_of!(tcp_info, tcpi_snd_cwnd), info.snd_cwnd),
+        (offset_of!(tcp_info, tcpi_rcv_space), info.rcv_space),
+        (offset_of!(tcp_info, tcpi_unacked), info.unacked),
+        (offset_of!(tcp_info, tcpi_sacked), info.sacked),
+    ] {
+        bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+    }
+    bytes
 }
 
-/// Largest encoded option value produced by [`write_opt`].
-pub const MAX_OPT_LEN: usize = max_usize(
-    max_usize(OptKind::Membership.size(), max_usize(OptKind::Int.size(), OptKind::IntOrByte.size())),
-    max_usize(
-        max_usize(OptKind::Linger.size(), OptKind::Timeval.size()),
-        max_usize(OptKind::Ucred.size(), OptKind::Icmp6Filter.size()),
-    ),
-);
-
 const _: () = {
+    assert!(MAX_OPT_LEN >= OptKind::TcpInfo.size());
     assert!(MAX_OPT_LEN >= OptKind::Int.size());
     assert!(MAX_OPT_LEN >= OptKind::Membership.size());
     assert!(MAX_OPT_LEN >= OptKind::IntOrByte.size());
@@ -219,18 +230,13 @@ pub const TCP_WINDOW_CLAMP_MIN: u32 = 1152;
 pub const fn normalize_tcp_linger2(value: i32) -> i32 {
     if value < 0 {
         -1
+    } else if value == 0 {
+        TCP_FIN_TIMEOUT_DEFAULT
     } else if value > TCP_FIN_TIMEOUT_MAX {
         TCP_FIN_TIMEOUT_MAX
     } else {
         value
     }
-}
-
-/// Format stored `TCP_LINGER2` seconds per Linux v6.12 `net/ipv4/tcp.c`
-/// (`do_tcp_getsockopt`): `0` reports `TCP_FIN_TIMEOUT_DEFAULT` (60 s),
-/// other normalized values (`-1` or positive) report as-is.
-pub const fn report_tcp_linger2(stored: i32) -> i32 {
-    if stored == 0 { TCP_FIN_TIMEOUT_DEFAULT } else { stored }
 }
 
 /// Validate and normalize a `TCP_WINDOW_CLAMP` integer per Linux v6.12
@@ -528,6 +534,8 @@ pub enum OptKind {
     Icmp6Filter,
     /// IPv4 membership (`ip_mreq` or `ip_mreqn`), with an optional interface index.
     Membership,
+    /// Get-only Linux v6.12 TCP diagnostics.
+    TcpInfo,
 }
 
 impl OptKind {
@@ -553,6 +561,7 @@ impl OptKind {
             Self::Ucred => UCRED_LEN,
             Self::Icmp6Filter => ICMP6_FILTER_LEN,
             Self::Membership => 12,
+            Self::TcpInfo => TCP_INFO_LEN,
         }
     }
 }
@@ -567,6 +576,8 @@ pub struct Membership {
 
 /// Decoded socket option value shared by `setsockopt` and `getsockopt`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+// OptVal is 256 bytes: fixed inline storage keeps reads allocation-free under the stack lock.
+#[allow(clippy::large_enum_variant)]
 pub enum OptVal {
     /// Set and get: 32-bit signed integer (`SOL_SOCKET`, `IPPROTO_TCP`, `IPPROTO_IPV6`, `SOL_RAW`).
     Int(i32),
@@ -585,6 +596,8 @@ pub enum OptVal {
     Icmp6FilterUpdate(Icmp6FilterUpdate),
     /// Get only: full 32-byte `getsockopt(IPPROTO_ICMPV6, ICMPV6_FILTER)` mask.
     Icmp6Filter([u8; ICMP6_FILTER_LEN]),
+    /// Get-only Linux v6.12 `struct tcp_info` wire image.
+    TcpInfo([u8; TCP_INFO_LEN]),
 }
 
 impl OptVal {
@@ -641,6 +654,8 @@ impl OptVal {
     /// Decode a value of `kind` from `bytes`.
     pub fn decode(kind: OptKind, bytes: &[u8]) -> Result<Self, Errno> {
         match kind {
+            // decode_opt rejects get-only options first; direct callers also get an error.
+            OptKind::TcpInfo => Err(Errno::ENOPROTOOPT),
             OptKind::Int => Self::int(bytes).map(Self::Int),
             OptKind::Membership => {
                 let &[a, b, c, d, e, f, g, h] = bytes.first_chunk::<8>().ok_or(Errno::EINVAL)?;
@@ -662,6 +677,7 @@ impl OptVal {
     /// Wire shape of this value.
     pub const fn kind(&self) -> OptKind {
         match self {
+            Self::TcpInfo(_) => OptKind::TcpInfo,
             Self::Int(_) => OptKind::Int,
             Self::Membership(_) => OptKind::Membership,
             Self::IntOrByte(_) => OptKind::IntOrByte,
@@ -716,6 +732,7 @@ pub fn write_opt(value: OptVal, optlen: usize) -> ([u8; MAX_OPT_LEN], usize) {
     match value {
         // Membership is set-only and has no getsockopt reply.
         OptVal::Membership(_) => return (full, 0),
+        OptVal::TcpInfo(bytes) => full[..TCP_INFO_LEN].copy_from_slice(&bytes),
         OptVal::Int(v) | OptVal::IntOrByte(v) => full[0..4].copy_from_slice(&v.to_le_bytes()),
         OptVal::Linger(v) => full[0..LINGER_LEN].copy_from_slice(&v.to_bytes()),
         OptVal::Timeout(v) => full[0..TIMEVAL_LEN].copy_from_slice(&v.to_timeval().to_bytes()),
@@ -802,6 +819,8 @@ pub enum SockOpt {
     Ipv6RecvPktInfo,
     Ipv6RecvTclass,
     Ipv6RecvOrigDstAddr,
+    // #543 / #542: get-only TCP diagnostics.
+    TcpInfo,
 }
 
 impl SockOpt {
@@ -837,6 +856,7 @@ impl SockOpt {
             (SOL_SOCKET, SO_PROTOCOL) => Ok(Self::Protocol),
             (SOL_SOCKET, SO_DOMAIN) => Ok(Self::Domain),
 
+            (IPPROTO_TCP, TCP_INFO) => Ok(Self::TcpInfo),
             (IPPROTO_TCP, TCP_NODELAY) => Ok(Self::TcpNoDelay),
             (IPPROTO_TCP, TCP_MAXSEG) => Ok(Self::TcpMaxSeg),
             (IPPROTO_TCP, TCP_CORK) => Ok(Self::TcpCork),
@@ -888,7 +908,8 @@ impl SockOpt {
     pub const fn settable(self) -> bool {
         !matches!(
             self,
-            Self::Type
+            Self::TcpInfo
+                | Self::Type
                 | Self::Error
                 | Self::PeerCred
                 | Self::SndLowat
@@ -913,6 +934,7 @@ impl SockOpt {
             Self::Linger => OptKind::Linger,
             Self::RcvTimeo | Self::SndTimeo => OptKind::Timeval,
             Self::PeerCred => OptKind::Ucred,
+            Self::TcpInfo => OptKind::TcpInfo,
             Self::Icmp6Filter => OptKind::Icmp6Filter,
             _ => OptKind::Int,
         }
@@ -1485,5 +1507,48 @@ mod datagram_tests {
         assert_eq!(&info.data[..16], &Ipv4Addr::BROADCAST.to_ipv6_mapped().octets());
         assert!(messages.next().is_none());
         assert!(control.enabled());
+    }
+}
+
+#[cfg(test)]
+mod tcp_info_tests {
+    use super::*;
+
+    #[test]
+    fn typed_tcp_info_encodes_supported_fields_and_zeroes_the_rest() {
+        let info = lumen_net::TcpInfo {
+            state: lumen_net::TcpiState::Closing,
+            rto_us: 123,
+            snd_mss: 456,
+            pmtu: 789,
+            snd_cwnd: 12,
+            rcv_space: 3456,
+            unacked: 7,
+            sacked: 8,
+        };
+        let bytes = encode_tcp_info(info);
+        let mut expected = [0; TCP_INFO_LEN];
+        expected[0] = 11;
+        for (offset, value) in [(8, 123_u32), (16, 456), (24, 7), (28, 8), (60, 789), (80, 12), (96, 3456)] {
+            expected[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        }
+        assert_eq!(bytes, expected);
+    }
+
+    #[test]
+    fn tcp_info_is_get_only_and_truncates_every_prefix() {
+        assert_eq!(SockOpt::from_raw(IPPROTO_TCP, TCP_INFO), Ok(SockOpt::TcpInfo));
+        assert!(!SockOpt::TcpInfo.settable());
+        let bytes = core::array::from_fn(|i| i as u8);
+        for len in 0..=TCP_INFO_LEN + 8 {
+            assert_eq!(
+                decode_opt(IPPROTO_TCP, TCP_INFO, &[0; 256][..len]),
+                Err(if len < 4 { Errno::EINVAL } else { Errno::ENOPROTOOPT })
+            );
+            let (out, written) = write_opt_for(SockOpt::TcpInfo, OptVal::TcpInfo(bytes), len);
+            assert_eq!(written, len.min(TCP_INFO_LEN));
+            assert_eq!(&out[..written], &bytes[..written]);
+            assert!(out[written..].iter().all(|&v| v == 0));
+        }
     }
 }

@@ -17,6 +17,8 @@ use lumen_net::{
     Budget, EthConfig, IfaceId, Instant, Loopback, NET_ENTRIES, NET_SOCKETS, NetError, SockId, Stack, prepare_tcp,
 };
 
+const BATCH: usize = 32;
+
 static STACK: AtomicPtr<NetStack> = AtomicPtr::new(core::ptr::null_mut());
 #[repr(u8)]
 enum Startup {
@@ -188,8 +190,8 @@ impl NetStack {
     }
     /// Runs bounded, allocation-free work with exclusive stack access.
     /// Callers must not copy user memory; interface polling belongs to the
-    /// `net` thread, with the sole exception of [`Self::poll_loopback_inline`]
-    /// for loopback UDP/ICMP sends (ARCHITECTURE section 7). After mutations,
+    /// `net` thread, except [`Self::poll_loopback_inline`] for UDP/ICMP sends
+    /// and [`Self::flush_abortive_close`] for TCP linger-zero close (ARCHITECTURE section 7). After mutations,
     /// call kick; socket operations use InetSocket::with to also notify inline.
     /// Never drop an InetSocket or call InetSocket::from_id inside this closure.
     pub(super) fn with<R>(&self, f: impl FnOnce(&mut Stack<VirtioNet>) -> R) -> R {
@@ -282,7 +284,6 @@ impl NetStack {
         if self.suppress_inline_lo.load(Ordering::Acquire) {
             return;
         }
-        const BATCH: usize = 32;
         const EXTRA_DRAIN_BATCHES: usize = 1;
         let mut ids: [Option<SockId>; BATCH] = [None; BATCH];
         let mut batch: [Option<(Arc<InetSocket>, bool)>; BATCH] = [const { None }; BATCH];
@@ -297,7 +298,7 @@ impl NetStack {
             let (poll, tx_pending, is_icmp, lo_queued, mut remaining) = {
                 let mut inner = self.lock();
                 if pass == 0 {
-                    max_passes = inner.stack.lo_capacity().div_ceil(lumen_net::RX_BUDGET) + 2;
+                    max_passes = inner.stack.lo_max_passes();
                 }
                 let poll = inner.stack.poll_loopback(now());
                 let tx_pending = inner.stack.lo_tx_pending(sender);
@@ -356,6 +357,32 @@ impl NetStack {
             self.kick();
         }
     }
+
+    /// Flush pending descriptor-owned TCP data before linger-zero close.
+    /// Each pass releases inner before notifying; PausedWorker suppresses this too.
+    pub fn flush_abortive_close(&self, id: SockId) {
+        #[cfg(feature = "ktest")]
+        if self.suppress_inline_lo.load(Ordering::Acquire) {
+            return;
+        }
+        let max_passes = self.with(|s| s.lo_max_passes());
+        let mut ids = [None; BATCH];
+        let mut batch = [const { None }; BATCH];
+        for _ in 0..max_passes {
+            {
+                let mut inner = self.lock();
+                if !inner.stack.abortive_close_needs_flush(id) {
+                    break;
+                }
+                let _ = inner.stack.poll_loopback(now());
+                Self::drain_batch(&mut inner, &mut ids, &mut batch);
+            }
+            Self::notify_batch(&mut batch);
+        }
+        // The worker drains remaining notifications, frames and timer work.
+        self.kick();
+    }
+
     #[cfg(feature = "ktest")]
     pub fn rounds(&self) -> u64 {
         self.rounds.load(Ordering::Acquire)

@@ -407,3 +407,22 @@ tests = [
     "ktest:lumen_kernel::net::unix::unix_passcred_stream_boundaries",
     "ktest:lumen_kernel::net::unix::unix_passcred_before_accept",
 ]
+
+[[feature]]
+name = "TCP shutdown, linger and reset semantics (#543): SHUT_RD queued/later data and unread-close RST, inline loopback send before linger-zero close, half-close receive, FIN-WAIT-2 orphan TCP_LINGER2 and TCP_INFO ABI (part of #542)"
+milestone = "M9"
+# Host regressions: listener_close_never_polls_queued_children_or_siblings,
+# abortive_flush_spans_rx_budget_and_stops_at_bound,
+# shutdown_both_resets_on_new_data_in_fin_wait, close_resets_on_new_data_in_fin_wait,
+# abortive_close_flush_requires_pending_active_loopback_linger_zero,
+# tcp_info_reports_state_and_supported_metrics, tcp_info_syn_sent_and_listener_queue,
+# simultaneous_close_reports_closing, fin_wait1_orphan_uses_progress_timeout_not_linger2,
+# linger2_stack_boundary_requires_normalized_policy.
+tests = [
+    "cargo:lumen-net",
+    "cargo:lumen-sockabi",
+    "ktest:lumen_kernel::net::tcp::tcp_shutdown_read_preserves_queue_and_unread_close_resets",
+    "ktest:lumen_kernel::net::tcp::tcp_linger_zero_preserves_inline_data_without_worker",
+    "ktest:lumen_kernel::net::tcp::tcp_fin_wait2_receive_and_close_with_linger",
+    "ktest:lumen_kernel::net::tcp::tcp_info_syscall_clamps_length_and_preserves_tail",
+]

@@ -54,7 +54,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   receive fairness, TCP tuple uniqueness and listener precedence,
   UDP recipient specificity and broadcast fan-out, connected-interface send
   readiness, ICMP local/peer filtering, first-send raw identifiers, hop limits,
-  ping owner selection and listener option inheritance.
+  ping owner selection and listener option inheritance. #543 preserves TCP
+  receive queues across SHUT_RD, applies TCP_LINGER2 to FIN-WAIT-2 orphans,
+  and exposes `tcp_info` state/diagnostics (part of #542).
+  gVisor `TCPResetDuringClose` remains an expected failure (#545).
+  `tests/shutdown.rs` models the six named #543 cases with supplied
+  time, both close orders, linger2 inheritance/deadlines and TCP_INFO states.
+  `tests/cork.rs` checks queued corked sends, normal polling after uncork,
+  Nagle, and linger-zero delivery before RST.
   - #481 extends `Stack::disconnect(id, now)` to TCP per Linux v6.12
     `net/ipv4/tcp.c:3270-3404` (sends a RST via a preallocated `RstOrphan`
     bounded by total transport slots on `tcp_need_reset` or unsent data so RSTs
@@ -757,7 +764,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `MSG_NOSIGNAL`); `shutdown`, live names (`unspecified_endpoint`/`address`);
   options: `IPPROTO_TCP` options (`TCP_NODELAY`, `TCP_CORK`, `TCP_MAXSEG` (0 or
   88–32767 via `u16::try_from`), `TCP_KEEPIDLE`/`TCP_KEEPINTVL` (1–32767),
-  `TCP_KEEPCNT` (1–127), `TcpState`-owned `TCP_LINGER2` (default 60 s, `< 0` ->
+  `TCP_KEEPCNT` (1–127), stack-owned `TCP_LINGER2` (default 60 s, `< 0` ->
   `-1`, `0` -> 60 s, clamp 120 s), `TCP_WINDOW_CLAMP` (`0` only when closed,
   non-zero clamped up to 1152), `TCP_QUICKACK` and `TCP_USER_TIMEOUT`,
   #482, #542), `SO_RCVLOWAT` capped per `tcp_set_rcvlowat` (`sk_rcvbuf >> 1` once
@@ -766,8 +773,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `SO_REUSEADDR`, `SO_REUSEPORT`, `SO_SNDBUF`/`SO_RCVBUF`, timeouts,
   `SO_DEBUG`, `SO_DONTROUTE`, `SO_OOBINLINE`, get-only `SO_SNDLOWAT`,
   etc.) via `set_common_opt`/`get_common_opt`; `fionread` (`-EINVAL` on
-  listeners, queued bytes via `tcp_recv_queue`, returning `0` after `SHUT_RD`
-  as Lumen behaviour vs Linux `tcp_inq`, #482); ktests:
+  listeners, queued bytes via `tcp_recv_queue`, including after SHUT_RD,
+  #543); TCP_INFO get-only readback (#543, part of #542) and bounded inline
+  loopback delivery during linger-zero close, before RST; ktests:
+  `tcp_shutdown_read_preserves_queue_and_unread_close_resets`,
+  `tcp_linger_zero_preserves_inline_data_without_worker`,
+  `tcp_fin_wait2_receive_and_close_with_linger`,
+  `tcp_info_syscall_clamps_length_and_preserves_tail` (#543),
   `tcp_echo_names_and_dual_stack_through_sockops`,
   `tcp_connect_states_and_refusal_follow_linux`,
   `tcp_blocked_waits_wake_on_every_unblocking_event`,
@@ -1208,7 +1220,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (`console_default`), `Winsize`, the `Output` sink, `Effects`/`Wake`, and
   `background_write_signal` (`SIGTTOU` or `EIO` for a background writer)
   (host-tested, incl. no allocation after construction).
-- `crates/lumen-sockabi`: Linux x86-64 socket ABI byte formats as pure
+- `crates/lumen-sockabi`: #543 (part of #542) adds get-only `TCP_INFO`,
+  a 248-byte Linux v6.12 wire image, size/offset pins and every-prefix
+  truncation tests in `opt::tcp_info_tests`.
+  Linux x86-64 socket ABI byte formats as pure
   `no_std` logic (M9, #457): `sockaddr` (`Family`, `Call`, `SockAddr` with
   `decode`/`decode_dest`/`encode`, `UnixName`, `UnixBytes`, `peek_family`,
   `clamp_msg_namelen`: per-call `AF_INET` incl. `AF_UNSPEC` for
@@ -1250,7 +1265,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `SockOpt::NoCheck`) to `abi.rs`, `opt.rs`, and `EchoedSockOpts`. #542 adds `TCP_LINGER2` /
   `TCP_WINDOW_CLAMP` constants and `SockOpt::{TcpLinger2,TcpWindowClamp}`,
   `TCP_FIN_TIMEOUT_{DEFAULT,MAX}`, `TCP_WINDOW_CLAMP_MIN`,
-  `normalize_tcp_linger2`, `report_tcp_linger2`, and `normalize_tcp_window_clamp`.
+  `normalize_tcp_linger2`, and `normalize_tcp_window_clamp`.
 - `crates/lumen-unix`: `AF_UNIX` stream/datagram queues, listen backlog,
   and ancillary data as logic, after Linux v6.12 `net/unix/af_unix.c` and
   `net/core/sock.c` (M9, #456; ARCHITECTURE section 10): `Ancillary<F>`
