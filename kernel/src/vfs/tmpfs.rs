@@ -19,14 +19,166 @@ use lumen_vfs::{
     VfsError, VfsInode, mode_after_chown, next_detached_ino, next_lock_id,
 };
 
+use crate::linux::general;
 use crate::mm::user_vm::Mappers;
-use crate::sync::{SleepMutex, SleepMutexGuard};
+use crate::sync::{SleepMutex, SleepMutexGuard, SpinLock};
 use crate::time;
 
 use super::page_cache::{CachePage, PAGE_SIZE, PageCache, QuotaCounter};
 use charge::{Children, FIRST_CHILD_CURSOR, Growth, InodeCharge};
 #[cfg(feature = "ktest")]
 use charge::{DIR_COST, INODE_COST, entry_cost, heap_block};
+
+/// Device identifier for the kernel-internal `memfd` tmpfs (`0:11`, never mounted).
+pub const MEMFD_DEV: DevId = DevId::makedev(0, 11);
+
+/// File seals stored on a regular `tmpfs` / `memfd` inode (`F_SEAL_*`).
+///
+/// Ordinary `tmpfs` files and memfds created without `MFD_ALLOW_SEALING`
+/// start with [`Seals::SEAL`] set, so `F_GET_SEALS` reports it and
+/// `F_ADD_SEALS` returns `-EPERM`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seals(u32);
+
+impl Seals {
+    pub const NONE: Self = Self(0);
+    pub const SEAL: Self = Self(general::F_SEAL_SEAL);
+    pub const SHRINK: Self = Self(general::F_SEAL_SHRINK);
+    pub const GROW: Self = Self(general::F_SEAL_GROW);
+    pub const WRITE: Self = Self(general::F_SEAL_WRITE);
+    pub const FUTURE_WRITE: Self = Self(general::F_SEAL_FUTURE_WRITE);
+    pub const ALL: Self = Self(Self::SEAL.0 | Self::SHRINK.0 | Self::GROW.0 | Self::WRITE.0 | Self::FUTURE_WRITE.0);
+
+    /// Decode a raw `F_ADD_SEALS` bitmask, rejecting any unsupported bit.
+    pub const fn from_bits(bits: u32) -> Option<Self> {
+        if bits & !Self::ALL.0 != 0 { None } else { Some(Self(bits)) }
+    }
+
+    pub const fn bits(self) -> u32 {
+        self.0
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        self.0 & other.0 == other.0
+    }
+
+    pub const fn intersects(self, other: Self) -> bool {
+        self.0 & other.0 != 0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+}
+
+/// Prefix prepended to a `memfd_create` name for `/proc/<pid>/fd` and `/proc/<pid>/maps`.
+const MEMFD_PATH_PREFIX: &[u8] = b"/memfd:";
+
+/// Kernel-internal `tmpfs` shared state backing `memfd_create` inodes (no
+/// per-mount quota; B5 connects this `QuotaCounter` hook to the shared
+/// `tmpfs`/memfd cap).
+static MEMFD_SHARED: SpinLock<Option<Arc<TmpfsShared>>> = SpinLock::new(None);
+
+fn memfd_shared() -> Arc<TmpfsShared> {
+    if let Some(shared) = MEMFD_SHARED.lock().as_ref() {
+        return Arc::clone(shared);
+    }
+    let fresh = Arc::new(TmpfsShared {
+        dev: MEMFD_DEV,
+        quota: Arc::new(QuotaCounter::for_mount("memfd", MEMFD_DEV, usize::MAX)),
+        next_ino: AtomicU64::new(2),
+    });
+    let (chosen, unused) = {
+        let mut slot = MEMFD_SHARED.lock();
+        if let Some(existing) = slot.as_ref() {
+            (Arc::clone(existing), Some(fresh))
+        } else {
+            *slot = Some(Arc::clone(&fresh));
+            (fresh, None)
+        }
+    };
+    drop(unused);
+    chosen
+}
+
+/// The inode and `/memfd:<name>` display path returned by [`new_memfd`].
+pub type MemfdParts = (Arc<dyn VfsInode>, Arc<[u8]>);
+
+/// Allocate a regular inode on the kernel-internal `memfd` tmpfs (`0:11`).
+///
+/// The returned display path is `/memfd:<name>` (without ` (deleted)`); the
+/// inode starts detached with `nlink == 1` and mode `0o777` so `/proc/self/fd`
+/// and `/proc/self/maps` append ` (deleted)`, `/proc/<pid>/fd/N` reopen works,
+/// and `fstat` reports `st_nlink == 1`.
+pub fn new_memfd(name: &[u8], allow_sealing: bool) -> Result<MemfdParts, VfsError> {
+    let shared = memfd_shared();
+    let mut display = Vec::with_capacity(MEMFD_PATH_PREFIX.len() + name.len());
+    display.extend_from_slice(MEMFD_PATH_PREFIX);
+    display.extend_from_slice(name);
+    let path: Arc<[u8]> = Arc::from(display.as_slice());
+    let seals = if allow_sealing { Seals::NONE } else { Seals::SEAL };
+    let node = Node::File { seals, memfd_name: Some(Arc::clone(&path)) };
+    let inode = TmpfsInode::new_child(&shared, node, 0o777, 1, true)?;
+    Ok((inode as Arc<dyn VfsInode>, path))
+}
+
+/// If `inode` is a `memfd_create` inode, return its `/memfd:<name>` display path
+/// (without ` (deleted)`). Lock-free for all non-memfd inodes.
+pub fn memfd_path(inode: &dyn VfsInode) -> Option<Arc<[u8]>> {
+    let tmp = inode.as_any()?.downcast_ref::<TmpfsInode>()?;
+    if tmp.shared.dev != MEMFD_DEV {
+        return None;
+    }
+    match &tmp.meta.lock().node {
+        Node::File { memfd_name, .. } => memfd_name.clone(),
+        _ => None,
+    }
+}
+
+/// Read the active seals of a regular `tmpfs` / `memfd` inode (`F_GET_SEALS`).
+/// Returns `Inval` for directories, special files, and non-tmpfs inodes.
+pub fn get_seals(inode: &dyn VfsInode) -> Result<Seals, VfsError> {
+    let tmp = inode.as_any().and_then(|a| a.downcast_ref::<TmpfsInode>()).ok_or(VfsError::Inval)?;
+    if tmp.inode_type != InodeType::File {
+        return Err(VfsError::Inval);
+    }
+    match tmp.meta.lock().node {
+        Node::File { seals, .. } => Ok(seals),
+        _ => Err(VfsError::Inval),
+    }
+}
+
+/// Add `seals` to a regular `tmpfs` / `memfd` inode (`F_ADD_SEALS`) atomically
+/// under Lock 4.
+///
+/// Refuses with `Inval` for non-regular/non-tmpfs inodes, `Perm` if
+/// `F_SEAL_SEAL` is already set, and `Busy` if `F_SEAL_WRITE` is newly
+/// requested while any shared may-write VMA maps the inode (applying no seal
+/// on failure).
+pub fn add_seals(inode: &dyn VfsInode, add: Seals) -> Result<(), VfsError> {
+    let tmp = inode.as_any().and_then(|a| a.downcast_ref::<TmpfsInode>()).ok_or(VfsError::Inval)?;
+    if tmp.inode_type != InodeType::File {
+        return Err(VfsError::Inval);
+    }
+    let mut meta = tmp.meta.lock();
+    let Node::File { seals, .. } = &mut meta.node else {
+        return Err(VfsError::Inval);
+    };
+    if seals.contains(Seals::SEAL) {
+        return Err(VfsError::Perm);
+    }
+    if add.contains(Seals::WRITE) && !seals.contains(Seals::WRITE) && tmp.mappers.writable_vmas() != 0 {
+        return Err(VfsError::Busy);
+    }
+    *seals = seals.union(add);
+    Ok(())
+}
+
+/// Live bytes charged to the kernel-internal `memfd` tmpfs quota (ktests).
+#[cfg(feature = "ktest")]
+pub fn memfd_used_bytes() -> usize {
+    MEMFD_SHARED.lock().as_ref().map_or(0, |s| s.quota.used_bytes())
+}
 
 struct TmpfsShared {
     dev: DevId,
@@ -208,8 +360,12 @@ impl TmpfsMeta {
 /// What only one kind of inode has. An inode's kind is fixed when it is
 /// made, its `inode_type` taken from it ([`Node::inode_type`]).
 enum Node {
-    /// Its data is in the inode's `pages`.
-    File,
+    /// Regular file: its data is in the inode's `pages`, its seals in `seals`,
+    /// and `memfd_name` is `Some` (`/memfd:<name>`) only for `memfd_create`.
+    File {
+        seals: Seals,
+        memfd_name: Option<Arc<[u8]>>,
+    },
     Dir(Dir),
     /// The target, as given (charged to the quota with the inode).
     Symlink(Box<[u8]>),
@@ -222,7 +378,7 @@ enum Node {
 impl Node {
     fn inode_type(&self) -> InodeType {
         match self {
-            Node::File => InodeType::File,
+            Node::File { .. } => InodeType::File,
             Node::Dir(_) => InodeType::Dir,
             Node::Symlink(_) => InodeType::Symlink,
             Node::Fifo => InodeType::Fifo,
@@ -274,7 +430,10 @@ mod charge {
     fn inode_cost(node: &Node) -> usize {
         INODE_COST
             + match node {
-                Node::File | Node::Socket => 0,
+                Node::File { memfd_name, .. } => {
+                    memfd_name.as_ref().map_or(0, |n| heap_block(n.len() + 2 * size_of::<usize>()))
+                }
+                Node::Socket => 0,
                 Node::Dir(_) => DIR_COST,
                 Node::Symlink(target) => heap_block(target.len()),
                 Node::Fifo => heap_block(size_of::<crate::linux::pipe::FifoSlot>()),
@@ -584,14 +743,46 @@ pub struct TmpfsInode {
 }
 
 impl TmpfsInode {
-    /// Remove page-aligned storage without changing file size. The caller
-    /// invalidates all mappings after this returns, without holding Lock 1.
-    pub(crate) fn punch_pages(&self, start: u64, end: u64) {
+    /// Remove page-aligned storage without changing file size. Refuses with
+    /// `Perm` when `F_SEAL_WRITE` or `F_SEAL_FUTURE_WRITE` is active, as
+    /// Linux's `shmem_fallocate(FALLOC_FL_PUNCH_HOLE)`. The caller invalidates
+    /// all mappings after this returns, without holding Lock 1.
+    pub(crate) fn punch_pages(&self, start: u64, end: u64) -> Result<(), VfsError> {
         let mut meta = self.meta.lock();
+        if let Node::File { seals, .. } = meta.node
+            && seals.intersects(Seals::WRITE.union(Seals::FUTURE_WRITE))
+        {
+            return Err(VfsError::Perm);
+        }
         self.pages.lock().punch_pages(start / PAGE_SIZE as u64, end / PAGE_SIZE as u64);
         let now = time::realtime_timespec();
         meta.mtime = now;
         meta.ctime = now;
+        Ok(())
+    }
+
+    /// Check file seals for a new `MAP_SHARED` mapping whose descriptor allows
+    /// writing (`may_write == true`), called under Lock 1 -> Lock 4 after the
+    /// caller has tentatively raised [`Mappers::writable_vmas`].
+    ///
+    /// - Returns `Ok(true)` when no write seal is active (keep `may_write`).
+    /// - Returns `Ok(false)` when a write seal is active and `!write_prot`
+    ///   (caller strips `may_write` and undoes the tentative count raise).
+    /// - Returns `Err(VfsError::Perm)` when a write seal is active and
+    ///   `write_prot` (`PROT_WRITE` refused with `-EPERM`).
+    pub(crate) fn check_mmap_seals(&self, write_prot: bool) -> Result<bool, VfsError> {
+        let meta = self.meta.lock();
+        let seals = match meta.node {
+            Node::File { seals, .. } => seals,
+            _ => return Ok(true),
+        };
+        if seals.intersects(Seals::WRITE.union(Seals::FUTURE_WRITE)) {
+            if write_prot {
+                return Err(VfsError::Perm);
+            }
+            return Ok(false);
+        }
+        Ok(true)
     }
 
     /// Borrow the FIFO attachment slot when this inode is a named pipe.
@@ -613,6 +804,28 @@ impl TmpfsInode {
         if buf.is_empty() {
             return Ok((offset, 0));
         }
+        let seals = match meta.node {
+            Node::File { seals, .. } => seals,
+            _ => return Err(VfsError::Inval),
+        };
+        if seals.intersects(Seals::WRITE.union(Seals::FUTURE_WRITE)) {
+            return Err(VfsError::Perm);
+        }
+        // Linux v6.12 `generic_perform_write` + `shmem_write_begin`: a write
+        // crossing `i_size` under `F_SEAL_GROW` writes every complete page span
+        // strictly below `i_size`'s page floor and fails with `-EPERM` on the
+        // page that crosses `i_size` (returning a short count if earlier pages
+        // succeeded, or `-EPERM` if the first page crosses `i_size`).
+        let buf =
+            if seals.contains(Seals::GROW) && offset.checked_add(buf.len() as u64).is_none_or(|end| end > meta.size) {
+                let page_floor = meta.size & !(PAGE_SIZE as u64 - 1);
+                if offset >= page_floor {
+                    return Err(VfsError::Perm);
+                }
+                &buf[..(page_floor - offset) as usize]
+            } else {
+                buf
+            };
         let done = self.pages.lock().write_from(offset, buf, meta.size, |_| CachePage::new_zeroed())?;
         let written_end = offset + done as u64;
         let now = time::realtime_timespec();
@@ -626,11 +839,17 @@ impl TmpfsInode {
 
     /// A new inode of `node`'s kind, charged to the quota ([`InodeCharge`],
     /// `NoSpc` past it) until it is dropped.
-    fn new_child(shared: &Arc<TmpfsShared>, node: Node, mode: u16, nlink: u32) -> Result<Arc<Self>, VfsError> {
+    fn new_child(
+        shared: &Arc<TmpfsShared>,
+        node: Node,
+        mode: u16,
+        nlink: u32,
+        detached: bool,
+    ) -> Result<Arc<Self>, VfsError> {
         let charged = InodeCharge::reserve(&shared.quota, &node)?;
         let size = match &node {
             Node::Symlink(target) => target.len(),
-            Node::File | Node::Dir(_) | Node::Fifo | Node::Socket => 0,
+            Node::File { .. } | Node::Dir(_) | Node::Fifo | Node::Socket => 0,
         };
         let fifo = matches!(node, Node::Fifo).then(|| Box::new(crate::linux::pipe::FifoSlot::new()));
         let now = time::realtime_timespec();
@@ -643,7 +862,7 @@ impl TmpfsInode {
             inode_type: node.inode_type(),
             _charged: charged,
             open_count: AtomicU32::new(0),
-            detached: AtomicBool::new(false),
+            detached: AtomicBool::new(detached),
             fifo,
             meta: SleepMutex::new(TmpfsMeta {
                 mode: mode & 0o7777,
@@ -692,8 +911,9 @@ impl TmpfsInode {
     }
 
     /// Address spaces currently mapping this file (level 10c leaf spinlock;
-    /// never acquired under `pages`), for `page_cache::mappable_parts`.
-    pub(super) fn mappers(&self) -> &Mappers {
+    /// never acquired under `pages`), for `page_cache::mappable_parts` and
+    /// `mm::user_vm` seal checks.
+    pub(crate) fn mappers(&self) -> &Mappers {
         &self.mappers
     }
 
@@ -804,6 +1024,10 @@ impl VfsInode for TmpfsInode {
         self.detached.load(Ordering::Acquire)
     }
 
+    fn cacheable(&self) -> bool {
+        self.shared.dev != MEMFD_DEV
+    }
+
     fn stat(&self) -> Result<Metadata, VfsError> {
         let meta = self.meta.lock();
         let blocks = if self.inode_type == InodeType::File {
@@ -861,7 +1085,8 @@ impl VfsInode for TmpfsInode {
         _rdev: DevId,
     ) -> Result<Arc<dyn VfsInode>, VfsError> {
         let node = match inode_type {
-            InodeType::File => Node::File,
+            // Ordinary tmpfs files start with `F_SEAL_SEAL` preset, as Linux's shmem.
+            InodeType::File => Node::File { seals: Seals::SEAL, memfd_name: None },
             InodeType::Fifo => Node::Fifo,
             InodeType::Socket => Node::Socket,
             _ => return Err(VfsError::Perm),
@@ -879,7 +1104,7 @@ impl VfsInode for TmpfsInode {
         }
         let children = &mut meta.dir_mut()?.children;
         let entry = children.reserve_new(name)?;
-        let child = Self::new_child(&self.shared, node, mode, 1)?;
+        let child = Self::new_child(&self.shared, node, mode, 1, false)?;
         children.add(Arc::clone(&child), entry);
         let now = time::realtime_timespec();
         meta.mtime = now;
@@ -903,7 +1128,7 @@ impl VfsInode for TmpfsInode {
         let children = &mut meta.dir_mut()?.children;
         let entry = children.reserve_new(name)?;
         let dir = Dir { children: Children::new(Arc::clone(&self.shared.quota)), parent: Arc::downgrade(&self_arc) };
-        let child = Self::new_child(&self.shared, Node::Dir(dir), mode, 2)?;
+        let child = Self::new_child(&self.shared, Node::Dir(dir), mode, 2, false)?;
         children.add(Arc::clone(&child), entry);
         meta.nlink = meta.nlink.saturating_add(1);
         let now = time::realtime_timespec();
@@ -1067,7 +1292,7 @@ impl VfsInode for TmpfsInode {
         }
         let children = &mut meta.dir_mut()?.children;
         let entry = children.reserve_new(name)?;
-        let child = Self::new_child(&self.shared, Node::Symlink(Box::from(target)), 0o777, 1)?;
+        let child = Self::new_child(&self.shared, Node::Symlink(Box::from(target)), 0o777, 1, false)?;
         children.add(Arc::clone(&child), entry);
         let now = time::realtime_timespec();
         meta.mtime = now;
@@ -1078,7 +1303,7 @@ impl VfsInode for TmpfsInode {
     fn readlink(&self) -> Result<Vec<u8>, VfsError> {
         match &self.meta.lock().node {
             Node::Symlink(target) => Ok(target.to_vec()),
-            Node::File | Node::Dir(_) | Node::Fifo | Node::Socket => Err(VfsError::Inval),
+            Node::File { .. } | Node::Dir(_) | Node::Fifo | Node::Socket => Err(VfsError::Inval),
         }
     }
 
@@ -1295,6 +1520,12 @@ impl VfsInode for TmpfsInode {
             return Err(VfsError::Inval);
         }
         let mut meta = self.meta.lock();
+        if let Node::File { seals, .. } = meta.node
+            && ((new_size < meta.size && seals.contains(Seals::SHRINK))
+                || (new_size > meta.size && seals.contains(Seals::GROW)))
+        {
+            return Err(VfsError::Perm);
+        }
         self.pages.lock().resize(meta.size, new_size);
         let now = time::realtime_timespec();
         meta.size = new_size;
@@ -1910,6 +2141,132 @@ crate::ktest!(
         kassert_eq!(quota_use(&*dyn_fs), at(0));
         let devfs = super::devfs::Devfs::new(DevId::makedev(0, 147));
         kassert_eq!(quota_use(&*devfs), None);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn tmpfs_memfd_and_regular_file_seals() {
+        // #597: seals on memfd and ordinary tmpfs inodes: defaults, non-regular
+        // refusals, SHRINK/GROW/WRITE/FUTURE_WRITE/SEAL enforcement, Linux's
+        // page-floor partial write under F_SEAL_GROW, and memfd quota return.
+        use crate::{kassert, kassert_eq};
+        // Pin Seals bit values against Linux x86-64 UAPI constants.
+        kassert_eq!(Seals::SEAL.bits(), general::F_SEAL_SEAL);
+        kassert_eq!(Seals::SHRINK.bits(), general::F_SEAL_SHRINK);
+        kassert_eq!(Seals::GROW.bits(), general::F_SEAL_GROW);
+        kassert_eq!(Seals::WRITE.bits(), general::F_SEAL_WRITE);
+        kassert_eq!(Seals::FUTURE_WRITE.bits(), general::F_SEAL_FUTURE_WRITE);
+        kassert_eq!(Seals::from_bits(Seals::ALL.bits()), Some(Seals::ALL));
+        for bad in [general::F_SEAL_EXEC, 1 << 20, u32::MAX] {
+            kassert_eq!(Seals::from_bits(bad), None);
+        }
+
+        // Ordinary tmpfs regular file has preset F_SEAL_SEAL; non-regular tmpfs
+        // inodes (dir, symlink, fifo, socket) reject get/add with Inval.
+        let fs = Tmpfs::new(DevId::makedev(0, 148), 16 * PAGE_SIZE);
+        let root = fs.root_inode();
+        let reg = root.create(b"reg", 0o644).map_err(|_| "create reg")?;
+        let dir = root.mkdir(b"dir", 0o755).map_err(|_| "mkdir dir")?;
+        let link = root.symlink(b"link", b"reg").map_err(|_| "symlink")?;
+        let fifo = root.mknod(b"fifo", InodeType::Fifo, 0o644, DevId::default()).map_err(|_| "mknod fifo")?;
+        let sock = root.mknod(b"sock", InodeType::Socket, 0o644, DevId::default()).map_err(|_| "mknod sock")?;
+        kassert_eq!(get_seals(&*reg), Ok(Seals::SEAL));
+        kassert_eq!(add_seals(&*reg, Seals::SHRINK), Err(VfsError::Perm));
+        kassert_eq!(add_seals(&*reg, Seals::NONE), Err(VfsError::Perm));
+        kassert_eq!(memfd_path(&*reg), None);
+        for non_reg in [&root, &dir, &link, &fifo, &sock] {
+            kassert_eq!(get_seals(&**non_reg), Err(VfsError::Inval));
+            kassert_eq!(add_seals(&**non_reg, Seals::NONE), Err(VfsError::Inval));
+        }
+
+        let quota_before = memfd_used_bytes();
+
+        // Memfd without MFD_ALLOW_SEALING starts sealed with F_SEAL_SEAL.
+        {
+            let (m, path) = new_memfd(b"locked", false).map_err(|_| "new_memfd locked")?;
+            kassert_eq!(&*path, b"/memfd:locked");
+            kassert_eq!(memfd_path(&*m).as_deref(), Some(&b"/memfd:locked"[..]));
+            kassert_eq!(m.dev_id(), MEMFD_DEV);
+            kassert!(m.is_detached());
+            kassert!(!m.cacheable());
+            let st = m.stat().map_err(|_| "stat")?;
+            kassert_eq!((st.inode_type, st.mode, st.nlink, st.size), (InodeType::File, 0o777, 1, 0));
+            kassert_eq!(get_seals(&*m), Ok(Seals::SEAL));
+            kassert_eq!(add_seals(&*m, Seals::SHRINK), Err(VfsError::Perm));
+            kassert_eq!(add_seals(&*m, Seals::NONE), Err(VfsError::Perm));
+        }
+        kassert_eq!(memfd_used_bytes(), quota_before);
+
+        // Memfd with MFD_ALLOW_SEALING: F_SEAL_SHRINK and F_SEAL_GROW.
+        {
+            let (m, _) = new_memfd(b"grow-shrink", true).map_err(|_| "new_memfd")?;
+            kassert_eq!(get_seals(&*m), Ok(Seals::NONE));
+            kassert_eq!(add_seals(&*m, Seals::NONE), Ok(()));
+            // Same-page grow seal: size = 100, write 200 at 0 -> Err(Perm), untouched.
+            kassert_eq!(m.write_at(0, &[0x11; 100]), Ok(100));
+            kassert_eq!(add_seals(&*m, Seals::GROW), Ok(()));
+            kassert_eq!(get_seals(&*m), Ok(Seals::GROW));
+            kassert_eq!(m.truncate(100), Ok(()));
+            kassert_eq!(m.truncate(101), Err(VfsError::Perm));
+            kassert_eq!(m.write_at(0, &[0x22; 200]), Err(VfsError::Perm));
+            kassert_eq!(m.append(b"x"), Err(VfsError::Perm));
+            kassert_eq!(m.write_at(100, b""), Ok(0));
+            kassert_eq!(m.write_at(0, &[0x33; 100]), Ok(100));
+            let mut check = [0u8; 100];
+            kassert_eq!(m.read_at(0, &mut check), Ok(100));
+            kassert!(check.iter().all(|&b| b == 0x33));
+            // Shrink still works without F_SEAL_SHRINK.
+            kassert_eq!(m.truncate(50), Ok(()));
+            kassert_eq!(m.stat().map_err(|_| "stat")?.size, 50);
+        }
+
+        // Cross-page partial write under F_SEAL_GROW truncates to page floor.
+        {
+            let (m, _) = new_memfd(b"partial-grow", true).map_err(|_| "new_memfd")?;
+            let size = PAGE_SIZE + 100;
+            kassert_eq!(m.write_at(0, &alloc::vec![0xaa; size]), Ok(size));
+            kassert!(memfd_used_bytes() >= quota_before + 2 * PAGE_SIZE);
+            kassert_eq!(add_seals(&*m, Seals::GROW), Ok(()));
+            let payload = alloc::vec![0x55; 2 * PAGE_SIZE];
+            kassert_eq!(m.write_at(0, &payload), Ok(PAGE_SIZE));
+            kassert_eq!(m.stat().map_err(|_| "stat")?.size, size as u64);
+            let mut buf = alloc::vec![0u8; size];
+            kassert_eq!(m.read_at(0, &mut buf), Ok(size));
+            kassert!(buf[..PAGE_SIZE].iter().all(|&b| b == 0x55));
+            kassert!(buf[PAGE_SIZE..].iter().all(|&b| b == 0xaa));
+            // Writing starting at page_floor crossing EOF is Err(Perm).
+            kassert_eq!(m.write_at(PAGE_SIZE as u64, &[0x77; 200]), Err(VfsError::Perm));
+            // Writing strictly within the tail of the last page succeeds.
+            kassert_eq!(m.write_at(PAGE_SIZE as u64, &[0x77; 100]), Ok(100));
+            // F_SEAL_SHRINK blocks shrinking, keeps same-size truncate.
+            kassert_eq!(add_seals(&*m, Seals::SHRINK), Ok(()));
+            kassert_eq!(m.truncate((size - 1) as u64), Err(VfsError::Perm));
+            kassert_eq!(m.truncate(size as u64), Ok(()));
+        }
+
+        // F_SEAL_FUTURE_WRITE and F_SEAL_WRITE block writes and punch_pages,
+        // while leaving truncate allowed when SHRINK/GROW are absent.
+        for seal in [Seals::FUTURE_WRITE, Seals::WRITE] {
+            let (m, _) = new_memfd(b"write-seal", true).map_err(|_| "new_memfd")?;
+            kassert_eq!(m.write_at(0, &[0x44; PAGE_SIZE]), Ok(PAGE_SIZE));
+            kassert_eq!(add_seals(&*m, seal), Ok(()));
+            // Idempotent repeat before F_SEAL_SEAL.
+            kassert_eq!(add_seals(&*m, seal), Ok(()));
+            kassert_eq!(m.write_at(0, b"nope"), Err(VfsError::Perm));
+            kassert_eq!(m.append(b"nope"), Err(VfsError::Perm));
+            kassert_eq!(m.write_at(0, b""), Ok(0));
+            let tmp = m.as_any().and_then(|a| a.downcast_ref::<TmpfsInode>()).ok_or("TmpfsInode")?;
+            kassert_eq!(tmp.punch_pages(0, PAGE_SIZE as u64), Err(VfsError::Perm));
+            // Truncate (both grow and shrink) remains allowed without SHRINK/GROW.
+            kassert_eq!(m.truncate(2 * PAGE_SIZE as u64), Ok(()));
+            kassert_eq!(m.truncate(16), Ok(()));
+            kassert_eq!(add_seals(&*m, Seals::SEAL), Ok(()));
+            kassert_eq!(add_seals(&*m, Seals::SHRINK), Err(VfsError::Perm));
+            kassert_eq!(add_seals(&*m, Seals::NONE), Err(VfsError::Perm));
+        }
+
+        kassert_eq!(memfd_used_bytes(), quota_before);
         Ok(())
     }
 );

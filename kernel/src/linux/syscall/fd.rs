@@ -183,7 +183,13 @@ fn write_file_checked(file: &KernelFile, user_buf: u64, limit: usize) -> Result<
     if limit == 0 && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount {
         return write_chunk(file, &[]).map(|(_, n)| n as u64).map_err(vfs);
     }
-    write_chunks_from_user(user_buf, limit, |_, chunk| write_chunk(file, chunk).map(|(_, n)| n))
+    let aligned_pos = if file.status_flags() & OpenFlags::O_APPEND == 0 && file.inode().inode_type() == InodeType::File
+    {
+        Some(*file.offset.lock())
+    } else {
+        None
+    };
+    write_chunks_from_user_at(user_buf, limit, aligned_pos, |_, chunk| write_chunk(file, chunk).map(|(_, n)| n))
 }
 
 /// Write up to `count` bytes (at most `MAX_SINGLE_IO`, capped by `RLIMIT_FSIZE`)
@@ -199,7 +205,7 @@ pub(super) fn write_file(file: &KernelFile, user_buf: u64, count: u64) -> Result
 }
 
 /// The write side's chunk loop (`write`'s and `pwrite64`'s): copy up to
-/// `limit` bytes in from user memory at `user_buf`, a chunk (4 KiB) at a
+/// `limit` bytes in from user memory at `user_buf`, a chunk (up to 4 KiB) at a
 /// time into a bounce buffer on the stack, and hand each to `write(done,
 /// chunk)` (`done`: the bytes written before it), which says how many it
 /// wrote. Until all of it, a short write, a copy that faults or an error:
@@ -208,12 +214,29 @@ pub(super) fn write_file(file: &KernelFile, user_buf: u64, count: u64) -> Result
 pub(super) fn write_chunks_from_user(
     user_buf: u64,
     limit: usize,
+    write: impl FnMut(usize, &[u8]) -> Result<usize, VfsError>,
+) -> Result<u64, u32> {
+    write_chunks_from_user_at(user_buf, limit, None, write)
+}
+
+/// Page-aligned variant of [`write_chunks_from_user`]: when `start_pos` is
+/// `Some(pos)`, each chunk stops at the next `FILE_CHUNK` (4 KiB page)
+/// boundary so page-granular checks such as `F_SEAL_GROW` see the same
+/// per-page spans as Linux's `generic_perform_write`.
+fn write_chunks_from_user_at(
+    user_buf: u64,
+    limit: usize,
+    start_pos: Option<u64>,
     mut write: impl FnMut(usize, &[u8]) -> Result<usize, VfsError>,
 ) -> Result<u64, u32> {
     let mut kbuf = [0u8; FILE_CHUNK];
     let mut done = 0usize;
     while done < limit {
-        let want = (limit - done).min(FILE_CHUNK);
+        let max_chunk = match start_pos {
+            Some(pos) => FILE_CHUNK - (((pos.wrapping_add(done as u64)) as usize) & (FILE_CHUNK - 1)),
+            None => FILE_CHUNK,
+        };
+        let want = (limit - done).min(max_chunk);
         let Some(addr) = user_buf.checked_add(done as u64) else {
             return partial(done, errno::EFAULT);
         };
@@ -697,7 +720,9 @@ fn openat(dirfd: Dirfd, path: UserPtr, flags: OpenFlags, mode: Mode) -> Result<u
         // unmap every address space's pages, as `truncate` does.
         super::unmap_past(&**file.inode(), 0);
     }
-    if file.inode().pseudo_path().is_none()
+    if let Some(memfd_path) = crate::vfs::tmpfs::memfd_path(&**file.inode()) {
+        file.path = memfd_path;
+    } else if file.inode().pseudo_path().is_none()
         && let Some(full) = start.display_path(&file.path)
     {
         file.path = full;

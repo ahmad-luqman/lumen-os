@@ -1399,7 +1399,7 @@ crate::ktest!(
             328,
         ];
         crate::kassert!(M10_SYSCALLS.iter().map(|&(nr, _)| nr).eq(table));
-        let stubbed = [253, 254, 255, 275, 276, 278, 285, 294, 295, 296, 319, 327, 328];
+        let stubbed = [253, 254, 255, 275, 276, 278, 285, 294, 295, 296, 327, 328];
         crate::linux::process::in_test_process(move |_| -> crate::ktest::TestResult {
             // Probe all by-decision calls as well (no explicit arm).
             for nr in stubbed.into_iter().chain(crate::linux::ENOSYS_BY_DECISION_NAMES.iter().map(|&(nr, _)| nr)) {

@@ -80,12 +80,12 @@ use lumen_vm::PAGE_SIZE;
 
 use super::at::{Fd, UserPtr, reg};
 use super::neg_errno;
-use super::not_implemented;
-use crate::linux::process::current_process;
+use crate::linux::process::{self, KernelFile, current_process};
 use crate::linux::{errno, general};
 use crate::mm::user_vm::{MapLock, MappedFile, Sharing, map_place, prot_from_linux};
 use crate::sched;
-use crate::vfs::page_cache;
+use crate::user::{CopyError, copy_cstr_from_user};
+use crate::vfs::{page_cache, tmpfs};
 
 /// `/dev/zero`'s device number (Linux's `mem` major, minor 5).
 const DEV_ZERO: DevId = DevId::makedev(1, 5);
@@ -395,7 +395,34 @@ fn with_space(f: impl FnOnce(&alloc::sync::Arc<crate::mm::user_vm::AddressSpace>
     }
 }
 
-/// `memfd_create(name, flags)` (319): M10 stub, replaced by B2 (#597).
-pub(super) fn sys_memfd_create(_name: UserPtr, _flags: u32) -> u64 {
-    not_implemented(general::__NR_memfd_create)
+/// Maximum `memfd_create` name length in bytes (`NAME_MAX` 255 minus `"memfd:"` 6).
+const MFD_NAME_MAX_LEN: usize = lumen_vfs::NAME_MAX - 6;
+
+/// Supported `memfd_create` flags (`MFD_HUGETLB` and all other flags are `-EINVAL`).
+const MFD_SUPPORTED_FLAGS: u32 = general::MFD_CLOEXEC | general::MFD_ALLOW_SEALING;
+
+/// `memfd_create(name, flags)` (319): create an anonymous regular file on the
+/// kernel-internal `memfd` tmpfs (`0:11`).
+pub(super) fn sys_memfd_create(name: UserPtr, flags: u32) -> u64 {
+    match memfd_create(name, flags) {
+        Ok(fd) => fd,
+        Err(e) => neg_errno(e),
+    }
+}
+
+fn memfd_create(name: UserPtr, flags: u32) -> Result<u64, u32> {
+    if flags & !MFD_SUPPORTED_FLAGS != 0 {
+        return Err(errno::EINVAL);
+    }
+    let name = copy_cstr_from_user(name.addr(), MFD_NAME_MAX_LEN).map_err(|e| match e {
+        CopyError::Fault => errno::EFAULT,
+        CopyError::TooLong => errno::EINVAL,
+    })?;
+    let slot = process::reserve_current_fd().map_err(|e| e.to_errno())?;
+    let allow_sealing = flags & general::MFD_ALLOW_SEALING != 0;
+    let cloexec = flags & general::MFD_CLOEXEC != 0;
+    let (inode, path) = tmpfs::new_memfd(&name, allow_sealing).map_err(|e| e.to_errno())?;
+    let file = KernelFile::new_memfd(inode, path).map_err(|e| e.to_errno())?;
+    let fd = slot.install(file, cloexec);
+    Ok(fd as u64)
 }

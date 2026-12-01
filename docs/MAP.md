@@ -520,7 +520,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `EntryCharge` and `Children`, the only code reserving or giving one back;
   `quota_use`, a mount's `QuotaUse` for `mount`, #324; `mknod` FIFOs with
   a boxed `FifoSlot` (`Option<Box<FifoSlot>>`, #386) and `Node::Socket`
-  (`S_IFSOCK`, #478), and `statfs`, #391),
+  (`S_IFSOCK`, #478), and `statfs`, #391; M10 B2 #597: kernel-internal `memfd`
+  tmpfs on `MEMFD_DEV` `0:11` (`new_memfd`, `memfd_path`, `memfd_used_bytes`),
+  `Seals` (`F_SEAL_SEAL`/`SHRINK`/`GROW`/`WRITE`/`FUTURE_WRITE`) in
+  `Node::File` preset to `F_SEAL_SEAL` on ordinary regular tmpfs files and
+  non-sealing memfds, `get_seals`/`add_seals`/`check_mmap_seals` enforcing
+  `Mappers::writable_vmas` under Lock 4, page-floor `F_SEAL_GROW` partial
+  writes, `truncate` and `punch_pages` seal checks, and ktest
+  `tmpfs_memfd_and_regular_file_seals`),
   `vfs/devfs.rs` (`null`, `zero`, `random`, `urandom`, `tty`, `console`,
   `ptmx` with `TerminalOpen::{Ptmx, Alias, Console}` and `terminal_open`, #388, #389;
   `DevKind::MountDir`, the fixed `pts` and `shm` directories other
@@ -686,7 +693,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   each replaced by its issue (`proc.rs` implements B3's (#598) `getrlimit`/
   `setrlimit`/`getgroups`/`setgroups` and full 16-resource cross-process
   `prlimit64`, `mem.rs` wires `RLIMIT_AS`/`RLIMIT_DATA` into `mmap`/`mprotect`/
-  `brk`, `task.rs` wires `RLIMIT_AS` into `execve`, and `mod.rs`'s `RLIMIT_FSIZE`
+  `brk` and implements B2's (#597) `memfd_create` (with `KernelFile::new_memfd`
+  in `process.rs`, `UserVmError::Permission` + Lock 1 -> Lock 4 `check_mmap_seals`
+  in `mm/user_vm.rs`, `/proc/<pid>/fd` memfd reopen naming and page-aligned write
+  chunking in `fd.rs`, `F_ADD_SEALS`/`F_GET_SEALS` in `lock.rs`, and ktests
+  `mem_memfd_create_validation_and_proc_fd`,
+  `mem_memfd_seals_mmap_mprotect_and_future_write`, and
+  `mem_memfd_seal_write_races_mmap_atomically`), `task.rs` wires `RLIMIT_AS` into `execve`, and `mod.rs`'s `RLIMIT_FSIZE`
   helpers (`fsize_write_budget`, `fsize_check_limits`, `check_fsize_newsize`)
   are wired into `fd.rs`, `io.rs` and `meta.rs`, with `check_fsize_fallocate`
   kept ready for C2 #602);

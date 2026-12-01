@@ -201,3 +201,345 @@ def test_mremap_mlock_and_dontfork(boot, tmp_path):
 def test_sparse_4gb_va_reservation(boot, tmp_path):
     """Reserve 4 GiB without page tables and populate two distant pages."""
     _run_m10_vm(boot, tmp_path, "sparse")
+
+
+MEMFD_SEALS_SOURCE = r"""
+#define _GNU_SOURCE
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+#define P 4096UL
+#ifndef MFD_CLOEXEC
+#define MFD_CLOEXEC 0x0001U
+#endif
+#ifndef MFD_ALLOW_SEALING
+#define MFD_ALLOW_SEALING 0x0002U
+#endif
+#ifndef MFD_HUGETLB
+#define MFD_HUGETLB 0x0004U
+#endif
+#ifndef F_ADD_SEALS
+#define F_ADD_SEALS 1033
+#endif
+#ifndef F_GET_SEALS
+#define F_GET_SEALS 1034
+#endif
+#ifndef F_SEAL_SEAL
+#define F_SEAL_SEAL 0x0001
+#endif
+#ifndef F_SEAL_SHRINK
+#define F_SEAL_SHRINK 0x0002
+#endif
+#ifndef F_SEAL_GROW
+#define F_SEAL_GROW 0x0004
+#endif
+#ifndef F_SEAL_WRITE
+#define F_SEAL_WRITE 0x0008
+#endif
+#ifndef F_SEAL_FUTURE_WRITE
+#define F_SEAL_FUTURE_WRITE 0x0010
+#endif
+
+static int do_memfd_create(const char *name, unsigned int flags) {
+    return (int)syscall(SYS_memfd_create, name, flags);
+}
+
+static void expect_fd_link(int fd, const char *expected) {
+    char proc[64], target[512];
+    snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    ssize_t n = readlink(proc, target, sizeof target - 1);
+    assert(n > 0);
+    target[n] = '\0';
+    assert(strcmp(target, expected) == 0);
+}
+
+static void check_maps_contains(const char *needle) {
+    char buf[16384];
+    int fd = open("/proc/self/maps", O_RDONLY);
+    assert(fd >= 0);
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    assert(n > 0);
+    buf[n] = '\0';
+    assert(close(fd) == 0);
+    assert(strstr(buf, needle) != NULL);
+}
+
+static void test_names_flags_and_procfs(void) {
+    errno = 0;
+    assert(do_memfd_create("bad", MFD_HUGETLB) == -1 && errno == EINVAL);
+    errno = 0;
+    assert(do_memfd_create("bad", 1U << 20) == -1 && errno == EINVAL);
+    errno = 0;
+    assert(do_memfd_create(NULL, 0) == -1 && errno == EFAULT);
+
+    char long_name[251];
+    memset(long_name, 'a', 250);
+    long_name[250] = '\0';
+    errno = 0;
+    assert(do_memfd_create(long_name, 0) == -1 && errno == EINVAL);
+    long_name[249] = '\0';
+    int fmax = do_memfd_create(long_name, MFD_CLOEXEC);
+    assert(fmax >= 0);
+    assert((fcntl(fmax, F_GETFD) & FD_CLOEXEC) == FD_CLOEXEC);
+    assert((fcntl(fmax, F_GETFL) & O_ACCMODE) == O_RDWR);
+    assert(fcntl(fmax, F_GET_SEALS) == F_SEAL_SEAL);
+    errno = 0;
+    assert(fcntl(fmax, F_ADD_SEALS, F_SEAL_SHRINK) == -1 && errno == EPERM);
+    assert(close(fmax) == 0);
+
+    int fempty = do_memfd_create("", 0);
+    assert(fempty >= 0);
+    expect_fd_link(fempty, "/memfd: (deleted)");
+    struct stat st;
+    assert(fstat(fempty, &st) == 0);
+    assert(S_ISREG(st.st_mode) && (st.st_mode & 07777) == 0777 && st.st_nlink == 1 && st.st_size == 0);
+    assert(close(fempty) == 0);
+
+    int fslash = do_memfd_create("sub/name", MFD_ALLOW_SEALING);
+    assert(fslash >= 0);
+    assert((fcntl(fslash, F_GETFD) & FD_CLOEXEC) == 0);
+    expect_fd_link(fslash, "/memfd:sub/name (deleted)");
+    assert(write(fslash, "hello-world", 11) == 11);
+
+    /* Reopen from /proc/self/fd and from a forked child via /proc/<ppid>/fd. */
+    char self_path[64];
+    snprintf(self_path, sizeof self_path, "/proc/self/fd/%d", fslash);
+    int ro = open(self_path, O_RDONLY);
+    assert(ro >= 0);
+    expect_fd_link(ro, "/memfd:sub/name (deleted)");
+    char got[16] = {0};
+    assert(read(ro, got, 11) == 11 && memcmp(got, "hello-world", 11) == 0);
+    errno = 0;
+    assert(fcntl(ro, F_ADD_SEALS, F_SEAL_SHRINK) == -1 && errno == EPERM);
+    assert(fcntl(fslash, F_ADD_SEALS, F_SEAL_SHRINK) == 0);
+    assert(fcntl(ro, F_GET_SEALS) == F_SEAL_SHRINK);
+    errno = 0;
+    assert(open(self_path, O_RDWR | O_TRUNC) == -1 && errno == EPERM);
+
+    pid_t parent_pid = getpid();
+    pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        char ppath[64], cbuf[16] = {0};
+        snprintf(ppath, sizeof ppath, "/proc/%d/fd/%d", (int)parent_pid, fslash);
+        int cfd = open(ppath, O_RDONLY);
+        assert(cfd >= 0);
+        expect_fd_link(cfd, "/memfd:sub/name (deleted)");
+        assert(read(cfd, cbuf, 11) == 11 && memcmp(cbuf, "hello-world", 11) == 0);
+        assert(fcntl(cfd, F_GET_SEALS) == F_SEAL_SHRINK);
+        errno = 0;
+        assert(fcntl(cfd, F_ADD_SEALS, F_SEAL_GROW) == -1 && errno == EPERM);
+        assert(close(cfd) == 0);
+        _exit(0);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    assert(close(ro) == 0);
+    assert(close(fslash) == 0);
+
+    /* Ordinary tmpfs file has preset F_SEAL_SEAL; pipe and ext4 give -EINVAL. */
+    const char *tmp_path = "/tmp/m10-memfd-reg";
+    int tfd = open(tmp_path, O_RDWR | O_CREAT | O_TRUNC, 0600);
+    assert(tfd >= 0);
+    assert(fcntl(tfd, F_GET_SEALS) == F_SEAL_SEAL);
+    errno = 0;
+    assert(fcntl(tfd, F_ADD_SEALS, F_SEAL_SHRINK) == -1 && errno == EPERM);
+    assert(close(tfd) == 0);
+    assert(unlink(tmp_path) == 0);
+
+    int pfds[2];
+    assert(pipe(pfds) == 0);
+    errno = 0;
+    assert(fcntl(pfds[0], F_GET_SEALS) == -1 && errno == EINVAL);
+    errno = 0;
+    assert(fcntl(pfds[1], F_ADD_SEALS, F_SEAL_SHRINK) == -1 && errno == EINVAL);
+    assert(close(pfds[0]) == 0 && close(pfds[1]) == 0);
+}
+
+static void test_shrink_and_grow_seals(void) {
+    int fd = do_memfd_create("grow-shrink", MFD_ALLOW_SEALING);
+    assert(fd >= 0);
+    unsigned char *buf = malloc(2 * P);
+    assert(buf != NULL);
+    memset(buf, 0xaa, P + 100);
+    assert(write(fd, buf, P + 100) == (ssize_t)(P + 100));
+
+    assert(fcntl(fd, F_ADD_SEALS, F_SEAL_GROW) == 0);
+    errno = 0;
+    assert(ftruncate(fd, (off_t)(P + 101)) == -1 && errno == EPERM);
+    assert(ftruncate(fd, (off_t)(P + 100)) == 0);
+
+    /* Cross-page write past EOF truncates to page floor (P). */
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    memset(buf, 0x55, 2 * P);
+    assert(write(fd, buf, 2 * P) == (ssize_t)P);
+    struct stat st;
+    assert(fstat(fd, &st) == 0 && (size_t)st.st_size == P + 100);
+    assert(lseek(fd, 0, SEEK_SET) == 0);
+    unsigned char *verify = malloc(P + 100);
+    assert(verify != NULL);
+    assert(read(fd, verify, P + 100) == (ssize_t)(P + 100));
+    for (size_t i = 0; i < P; ++i) assert(verify[i] == 0x55);
+    for (size_t i = P; i < P + 100; ++i) assert(verify[i] == 0xaa);
+
+    /* Same-page write crossing EOF fails with -EPERM and changes nothing. */
+    assert(lseek(fd, (off_t)P, SEEK_SET) == (off_t)P);
+    errno = 0;
+    assert(write(fd, buf, 200) == -1 && errno == EPERM);
+
+    /* F_SEAL_SHRINK blocks shrinking while keeping same-size truncate. */
+    assert(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) == 0);
+    errno = 0;
+    assert(ftruncate(fd, (off_t)(P + 99)) == -1 && errno == EPERM);
+    assert(ftruncate(fd, (off_t)(P + 100)) == 0);
+
+    free(verify);
+    free(buf);
+    assert(close(fd) == 0);
+}
+
+static void test_write_and_future_write_seals(void) {
+    int fd = do_memfd_create("write-seal", MFD_ALLOW_SEALING);
+    assert(fd >= 0);
+    assert(ftruncate(fd, (off_t)(2 * P)) == 0);
+
+    /* Read-only shared mapping of a writable fd still blocks F_SEAL_WRITE (-EBUSY). */
+    unsigned char *ro_shared = mmap(NULL, P, PROT_READ, MAP_SHARED, fd, 0);
+    assert(ro_shared != MAP_FAILED);
+    unsigned char *priv_rw = mmap(NULL, P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    assert(priv_rw != MAP_FAILED);
+
+    /* Atomic refusal: neither F_SEAL_SHRINK nor F_SEAL_WRITE is applied on -EBUSY. */
+    errno = 0;
+    assert(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_WRITE) == -1 && errno == EBUSY);
+    assert(fcntl(fd, F_GET_SEALS) == 0);
+
+    /* Unmapping the shared VMA allows F_SEAL_WRITE even while MAP_PRIVATE RW lives. */
+    assert(munmap(ro_shared, P) == 0);
+    assert(fcntl(fd, F_ADD_SEALS, F_SEAL_WRITE) == 0);
+    assert(munmap(priv_rw, P) == 0);
+
+    errno = 0;
+    assert(write(fd, "x", 1) == -1 && errno == EPERM);
+    errno = 0;
+    assert(mmap(NULL, P, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0) == MAP_FAILED && errno == EPERM);
+
+    /* Post-seal MAP_SHARED|PROT_READ succeeds with may_write cleared: mprotect -> EACCES. */
+    unsigned char *post_ro = mmap(NULL, P, PROT_READ, MAP_SHARED, fd, 0);
+    assert(post_ro != MAP_FAILED);
+    check_maps_contains("/memfd:write-seal (deleted)");
+    errno = 0;
+    assert(mprotect(post_ro, P, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+
+    /* MAP_PRIVATE|PROT_WRITE remains allowed and isolated (CoW). */
+    unsigned char *post_priv = mmap(NULL, P, PROT_READ | PROT_WRITE, MAP_PRIVATE, fd, 0);
+    assert(post_priv != MAP_FAILED);
+    post_priv[0] = 0x77;
+    assert(post_ro[0] == 0);
+    assert(munmap(post_priv, P) == 0);
+    assert(munmap(post_ro, P) == 0);
+
+    /* F_SEAL_WRITE alone still permits ftruncate; F_SEAL_SEAL locks seals permanently. */
+    assert(ftruncate(fd, (off_t)P) == 0);
+    assert(fcntl(fd, F_ADD_SEALS, F_SEAL_SEAL) == 0);
+    errno = 0;
+    assert(fcntl(fd, F_ADD_SEALS, F_SEAL_SHRINK) == -1 && errno == EPERM);
+    assert(close(fd) == 0);
+
+    /* F_SEAL_FUTURE_WRITE keeps existing shared mappings writable, blocks new writes/mmaps. */
+    int ffd = do_memfd_create("future-write", MFD_ALLOW_SEALING);
+    assert(ffd >= 0);
+    assert(ftruncate(ffd, (off_t)P) == 0);
+    unsigned char *pre_rw = mmap(NULL, P, PROT_READ | PROT_WRITE, MAP_SHARED, ffd, 0);
+    unsigned char *pre_ro = mmap(NULL, P, PROT_READ, MAP_SHARED, ffd, 0);
+    assert(pre_rw != MAP_FAILED && pre_ro != MAP_FAILED);
+    assert(fcntl(ffd, F_ADD_SEALS, F_SEAL_FUTURE_WRITE) == 0);
+
+    memcpy(pre_rw, "live", 4);
+    assert(mprotect(pre_ro, P, PROT_READ | PROT_WRITE) == 0);
+    memcpy(pre_ro + 4, "ok", 2);
+    char check[8] = {0};
+    assert(lseek(ffd, 0, SEEK_SET) == 0);
+    assert(read(ffd, check, 6) == 6 && memcmp(check, "liveok", 6) == 0);
+
+    errno = 0;
+    assert(write(ffd, "no", 2) == -1 && errno == EPERM);
+    errno = 0;
+    assert(madvise(pre_rw, P, MADV_REMOVE) == -1 && errno == EPERM);
+    assert(memcmp(pre_rw, "liveok", 6) == 0);
+
+    errno = 0;
+    assert(mmap(NULL, P, PROT_READ | PROT_WRITE, MAP_SHARED, ffd, 0) == MAP_FAILED && errno == EPERM);
+    unsigned char *new_ro = mmap(NULL, P, PROT_READ, MAP_SHARED, ffd, 0);
+    assert(new_ro != MAP_FAILED);
+    errno = 0;
+    assert(mprotect(new_ro, P, PROT_READ | PROT_WRITE) == -1 && errno == EACCES);
+
+    assert(munmap(new_ro, P) == 0);
+    assert(munmap(pre_ro, P) == 0);
+    assert(munmap(pre_rw, P) == 0);
+    assert(close(ffd) == 0);
+}
+
+int main(void) {
+    test_names_flags_and_procfs();
+    test_shrink_and_grow_seals();
+    test_write_and_future_write_seals();
+    puts("M10_MEMFD_OK");
+    return 0;
+}
+"""
+
+
+def test_memfd_seals(boot, tmp_path):
+    """M10 B2 (#597): memfd_create flags/names, /proc/<pid>/fd reopen, and seals."""
+    import os
+    import subprocess
+
+    from lumen_harness import BUILD_DIR
+    from lumen_harness.rootfs import debugfs
+
+    source = tmp_path / "m10_memfd.c"
+    binary = tmp_path / "m10_memfd"
+    source.write_text(MEMFD_SEALS_SOURCE)
+    subprocess.run(
+        [
+            str(BUILD_DIR / "deps/zig/zig"),
+            "cc",
+            "-target",
+            "x86_64-linux-musl",
+            "-static",
+            "-O2",
+            "-Wall",
+            "-Wextra",
+            "-Werror",
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        env={
+            **os.environ,
+            "ZIG_GLOBAL_CACHE_DIR": str(tmp_path / "cache"),
+            "ZIG_LOCAL_CACHE_DIR": str(tmp_path / "local"),
+        },
+        check=True,
+    )
+    disk = copy_rootfs(tmp_path)
+    debugfs(disk, f'write "{binary}" /m10_memfd', write=True)
+    m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(blk_image=disk, rng=True))
+    m.expect(r"lumen> ", 60)
+    out = run(m, "linux /m10_memfd", 180)
+    assert "M10_MEMFD_OK" in out, out
+    assert re.search(r"linux: /m10_memfd exit=0 leaked_frames=0\b", out), out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
