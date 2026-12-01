@@ -1128,3 +1128,116 @@ def test_xdist_starts_distinct_slow_scenarios_first_per_worker(tmp_path):
     # start on 3 distinct workers.
     unchunked = run_xdist("without-maxschedchunk")
     assert {lines[0] for lines in unchunked} != {"ruby", "python", "musl"}, unchunked
+
+
+def test_m10_census_workflow_and_workloads():
+    """PR matrix keeps M9 and adds M10; dispatch selects one; all traces survive failure."""
+    workflow = (REPO_ROOT / ".github/workflows/syscall-census.yml").read_text()
+    assert "milestone: ${{ fromJSON(" in workflow
+    assert '\'["m9","m10"]\'' in workflow
+    assert "format('[\"{0}\"]', inputs.milestone)" in workflow
+    assert "MILESTONE: ${{ matrix.milestone }}" in workflow
+    assert "name: syscall-census-${{ matrix.milestone }}" in workflow
+    assert "fail-fast: false" in workflow
+    assert "build/census-m10" in workflow
+    assert '--milestone "M${MILESTONE#m}"' in workflow
+    assert '"build/census-$MILESTONE/$MILESTONE-census.toml"' in workflow
+    runner = (REPO_ROOT / "tools/syscall-census.sh").read_text()
+    branch = runner.split("m10)\n", 1)[1].split(";;", 1)[0]
+    assert "WORKLOAD_SCRIPT=/census/m10-workloads.sh" in branch
+    assert 'OUT="$ROOT/build/census-m10"' in branch
+    assert 'TOML="m10-census.toml"' in branch
+    script = (REPO_ROOT / "tools/census/m10-workloads.sh").read_text()
+    assert set(re.findall(r"^trace (\S+) ", script, re.MULTILINE)) == {
+        "go",
+        "rust-cargo",
+        "node-npm",
+        "cpp20",
+    }
+    assert "set -eu" in script
+    assert 'timeout 300 $STRACE -o "$OUT/$name.strace" "$@"' in script
+    assert "strace -f -qq -X raw -s 0 -e signal=none" in script
+    assert 'GOPROXY="file://$W/go-proxy"' in script
+    assert "GOSUMDB=off GOTOOLCHAIN=local" in script
+    assert "export GOFLAGS=-mod=mod" in script
+    assert "export GOPRIVATE= GONOPROXY= GONOSUMDB=" in script
+    for proxy_file in ("list", "v1.0.0.info", "v1.0.0.mod", "v1.0.0.zip"):
+        assert f'proxy / "{proxy_file}"' in script
+    assert "example.com/census@v1.0.0/go.mod" in script
+    assert "example.com/census@v1.0.0/answer.go" in script
+    for command in (
+        "go run hello.go",
+        "go test ./...",
+        "go mod download",
+        "rustc hello.rs",
+        "node -e",
+        "-std=c++20",
+        "-pthread",
+    ):
+        assert command in script
+    assert "[source.vendored-sources]" in script
+    assert ".cargo-checksum.json" in script and "rust/build.rs" in script
+    assert 'census-dep = "=1.0.0"' in script
+    for header in ("<thread>", "<filesystem>", "<format>"):
+        assert header in script
+    assert "std::format" in script
+    node = (REPO_ROOT / "tools/census/m10_node.cjs").read_text()
+    assert "WebAssembly.instantiate" in node and "node:worker_threads" in node
+    assert "if-no-files-found: warn" in workflow
+    assert "cargo build --offline" in script and "proc-macro = true" in script
+    assert "npm install --offline" in script and "npm test --offline" in script
+    assert "--milestone M10" in script
+    syntax = subprocess.run(
+        ["sh", "-n", str(REPO_ROOT / "tools/census/m10-workloads.sh")],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert syntax.returncode == 0, syntax.stderr
+
+
+@pytest.mark.parametrize("milestone", ["m9", "m10"])
+@pytest.mark.parametrize("has_census", [True, False])
+def test_census_report_step_uses_matrix_paths_and_propagates_failure(
+    tmp_path, milestone, has_census
+):
+    workflow = (REPO_ROOT / ".github/workflows/syscall-census.yml").read_text()
+    step = workflow.split("      - name: Generate census report\n", 1)[1].split(
+        "\n      - name:", 1
+    )[0]
+    script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+    harness = tmp_path / "tools/harness/lumen_harness"
+    harness.mkdir(parents=True)
+    (harness / "syscalls.py").write_text(
+        (REPO_ROOT / "tools/harness/lumen_harness/syscalls.py").read_text()
+    )
+    kernel = tmp_path / "kernel/src/linux"
+    kernel.mkdir(parents=True)
+    (kernel / "mod.rs").write_text((REPO_ROOT / "kernel/src/linux/mod.rs").read_text())
+    output = tmp_path / f"build/census-{milestone}"
+    output.mkdir(parents=True)
+    if has_census:
+        (output / f"{milestone}-census.toml").write_text(
+            '[meta]\nalpine="fixture"\nkernel="fixture"\nworkloads=["fixture"]\n'
+            '[syscalls.read]\nnr=0\ncalls=1\nworkloads=["fixture"]\n'
+        )
+    if milestone == "m9":
+        (output / "m9-proc-net.txt").write_text("none\n")
+    summary = tmp_path / "summary"
+    run = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-e", "-o", "pipefail", "-c", script],
+        cwd=tmp_path,
+        env={**os.environ, "MILESTONE": milestone, "GITHUB_STEP_SUMMARY": str(summary)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if has_census:
+        assert run.returncode == 0, run.stdout + run.stderr
+        report = (output / f"{milestone}-report.txt").read_text()
+        assert report.startswith(f"{milestone.upper()} census of fixture")
+        assert report in summary.read_text()
+        assert ("/proc/net/* trace hits" in summary.read_text()) == (milestone == "m9")
+    else:
+        assert run.returncode != 0
+        assert not summary.exists()

@@ -1,16 +1,18 @@
-"""The M8 (#337) and M9 (#451) syscall censuses: which Linux syscalls the gate
+"""The M8 (#337), M9 (#451) and M10 (#580) syscall censuses: which Linux syscalls the gate
 workloads make.
 
 `tools/syscall-census.sh` runs the workloads under `strace -f -X raw` on stock
 Alpine (x86-64) and calls `build` here on the traces, inside the container: so
 this module uses the standard library only (no uv, no harness dependencies,
 Python 3.12) and imports nothing else from `lumen_harness`. The results,
-`tests/linux/m8-census.toml` and `tests/linux/m9-census.toml`, are checked in.
+`tests/linux/m<8|9|10>-census.toml`, are checked in after a successful Linux run.
 `report` compares a census with the syscalls the kernel dispatches (M8) or the
-M6–M8 kernel tables (M9) and the milestones the roadmap plans them for.
+M6–M8 (M9) or M6–M9 (M10) kernel tables and the milestones the roadmap plans them for.
 
     python3 syscalls.py build --traces DIR --meta DIR -o m8-census.toml
     python3 syscalls.py build --milestone M9 --traces DIR --meta DIR -o m9-census.toml
+    python3 syscalls.py build --milestone M10 --traces DIR --meta DIR -o m10-census.toml
+    PYTHONPATH=tools/harness uv run python -m lumen_harness.syscalls report --milestone M10 [--verbose]
     PYTHONPATH=tools/harness uv run python -m lumen_harness.syscalls report [--verbose]
     PYTHONPATH=tools/harness uv run python -m lumen_harness.syscalls report --milestone M9 [--verbose]
 """
@@ -27,7 +29,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, get_args
 
-Milestone = Literal["M8", "M9"]
+Milestone = Literal["M8", "M9", "M10"]
 
 # x86-64 syscall numbers, generated from linux-raw-sys 0.12.1's
 # src/x86_64/general.rs (the crate the kernel takes its numbers from).
@@ -187,6 +189,14 @@ KEY_ARGS: dict[str, tuple[tuple[str, int, str | None], ...]] = {
     "waitid": (("idtype", 0, None), ("options", 3, None)),
 }
 
+M10_KEY_ARGS = {
+    "inotify_add_watch": (("mask", 2, None),),
+    "rseq": (("flags", 2, None),),
+    "sigaltstack": (("ss_flags", 0, "ss_flags"), ("ss_size", 0, "ss_size")),
+    "mmap": (*KEY_ARGS["mmap"], ("none_length", 1, None)),
+}
+_M10_SPECS = KEY_ARGS | M10_KEY_ARGS
+
 # Labels shown in decimal; every other number (flags, ops, requests) in hex.
 DECIMAL_LABELS = frozenset(
     {
@@ -200,6 +210,9 @@ DECIMAL_LABELS = frozenset(
         "idtype",
         "whence",
         "code",
+        # M10-only recorded labels.
+        "none_length",
+        "ss_size",
     }
 )
 # Pointer labels recorded only as `NULL` or `set` (whether `prlimit64` writes).
@@ -292,8 +305,9 @@ class Seen:
 
 
 _LINE = re.compile(r"^(\d+)\s+(.*)$")
-_UNFINISHED = re.compile(r"^(\w+)\((.*) <unfinished \.\.\.>$")
-_RESUMED = re.compile(r"^<\.\.\. (\w+) resumed>(.*)$")
+UNIDENTIFIED = "???"
+_UNFINISHED = re.compile(r"^(\w+|\?\?\?)\((.*) <unfinished \.\.\.>$")
+_RESUMED = re.compile(r"^<\.\.\. (\w+|\?\?\?) resumed>(.*)$")
 # A resumption cut off by the thread's end: `<... read resumed> <unfinished ...>) = ?`.
 _CUT_OFF = re.compile(r"^\s*<unfinished \.\.\.>(?=\))")
 # A completed call: its arguments, its return value, then whatever strace adds
@@ -301,8 +315,12 @@ _CUT_OFF = re.compile(r"^\s*<unfinished \.\.\.>(?=\))")
 # a success (`0x8800 (flags O_RDONLY|O_NONBLOCK|O_LARGEFILE)`, `0 (Timeout)`,
 # `1 ([{fd=0, ...}])`).
 _COMPLETE = re.compile(r"^(\w+)\((.*)\)\s+=\s+(\S+)(?:\s+(.*))?$")
+_UNIDENTIFIED = re.compile(r"^\?\?\?\(\s*\)\s+=\s+\?$")
 # An errno name, underscores included (`ERESTART_RESTARTBLOCK`).
 _ERRNO = re.compile(r"^(E[A-Z0-9_]+)\b")
+# Unknown/kernel-internal errnos have no symbolic name in strace -X raw.
+_NUMERIC_ERRNO = re.compile(r"^\(errno ([0-9]+)\)$")
+_RESULT_ANNOTATION = re.compile(r"^<[^<>]+>$")
 
 
 def split_args(text: str) -> list[str]:
@@ -341,7 +359,7 @@ def _trimmed(partial: str) -> str:
     return partial.rstrip().removesuffix(",")
 
 
-def parse_trace(lines: Iterable[str]) -> list[Call]:
+def parse_trace(lines: Iterable[str], milestone: Milestone = "M8") -> list[Call]:
     """Every syscall in an `strace -f -o FILE` trace, an unfinished call joined
     to its resumption (both on the same pid's lines). A call that never
     returned is kept with `?` for its return value: one still unfinished when
@@ -352,9 +370,13 @@ def parse_trace(lines: Iterable[str]) -> list[Call]:
     call while one is pending. A census that skipped what it couldn't read
     would understate the workloads.
 
+    M10 also retains strace's `???() = ?` as an unidentified call, reported
+    separately from numbered syscalls. M8/M9 still refuse that form.
+
     `rt_sigreturn`'s return value is the register it restores (the
     interrupted code's result, `-1 EINTR` after a call a handler cut short),
     never an error of its own, so it gets no errno."""
+    lenient = milestone == "M10"
     pending: dict[str, tuple[str, str]] = {}
     calls: list[Call] = []
     for raw in lines:
@@ -367,6 +389,8 @@ def parse_trace(lines: Iterable[str]) -> list[Call]:
         pid, rest = m.groups()
         if rest.startswith(("+++", "---")):
             continue
+        if not lenient and rest.startswith((UNIDENTIFIED, "<... ???")):
+            raise CensusError(f"pid {pid}: not a completed syscall: {rest!r}")
         if r := _RESUMED.match(rest):
             if pid not in pending:
                 raise CensusError(f"pid {pid}: {r.group(1)} resumed with nothing pending")
@@ -384,19 +408,31 @@ def parse_trace(lines: Iterable[str]) -> list[Call]:
         elif u := _UNFINISHED.match(rest):
             pending[pid] = (u.group(1), u.group(2))
             continue
+        if lenient and _UNIDENTIFIED.match(rest):
+            calls.append(Call(UNIDENTIFIED, [], "?", None))
+            continue
         c = _COMPLETE.match(rest)
         if not c:
             raise CensusError(f"pid {pid}: not a completed syscall: {rest!r}")
         name, args, ret, note = c.groups()
         errno = None
         if ret in ("-1", "?"):
-            # -1 always carries an errno; ? carries one or nothing (exit_group).
             if e := _ERRNO.match(note or ""):
                 errno = e.group(1)
+            elif lenient and ret == "-1" and (e := _NUMERIC_ERRNO.match(note or "")):
+                errno = f"errno {e.group(1)}"
+            elif lenient and ret == "?" and _RESULT_ANNOTATION.fullmatch(note or ""):
+                # strace lost the result (e.g. <unavailable> or <detached ...>).
+                pass
+            elif lenient and name == "rt_sigreturn" and not note:
+                pass
             elif ret == "-1":
                 raise CensusError(f"pid {pid}: no errno after -1: {rest!r}")
             elif note:
                 raise CensusError(f"pid {pid}: not an errno after ?: {rest!r}")
+        if lenient and ret == "?":
+            # A trailing comma introduces an unprinted argument, not zero.
+            args = _trimmed(args)
         if name == "rt_sigreturn":
             errno = None
         calls.append(Call(name, split_args(args), ret, errno))
@@ -408,7 +444,7 @@ def parse_trace(lines: Iterable[str]) -> list[Call]:
 _HTONS = re.compile(r"^htons\(([^)]+)\)$")
 
 
-def render_value(label: str, value: str) -> str:
+def render_value(label: str, value: str, *, lenient: bool = False) -> str:
     """A recorded argument as the census writes it: in hex, or in decimal for
     the labels in `DECIMAL_LABELS`, or as `NULL` or `set` for those in
     `PRESENCE_LABELS`. A `|`-joined value (`clone`'s flags with its exit
@@ -427,7 +463,7 @@ def render_value(label: str, value: str) -> str:
         else:
             n = 0
             for part in value.split("|"):
-                n |= int(part, 0)
+                n |= int(part or "0", 0) if lenient else int(part, 0)
     except ValueError:
         raise CensusError(f"{label}={value!r}: not a number (a trace without -X raw?)") from None
     if label in DECIMAL_LABELS or n < 0:
@@ -446,28 +482,41 @@ def _undecoded_ignored_struct(call: Call, pos: int, value: str) -> bool:
     )
 
 
-def key_values(call: Call) -> dict[str, str]:
-    """The recorded arguments of one call (`KEY_ARGS`). An argument strace
-    didn't print is skipped only in a call that never returned (printed in
-    part), and a field only in a `NULL` argument or one the kernel ignores;
-    anything else missing is a `CensusError`. For `setsockopt` and
-    `getsockopt`, `level` and `optname` are combined into `option` as
-    `"<level>:<optname>"`."""
+def _key_value(
+    call: Call, label: str, pos: int, fld: str | None, *, lenient: bool = False
+) -> str | None:
+    """Extract a key; missing cut-off arguments are unknown in M10, otherwise omitted."""
+    if pos >= len(call.args):
+        if call.ret == "?":
+            return "unknown" if lenient else None
+        raise CensusError(f"{call.name}: no argument {pos} for its {label}")
+    value = call.args[pos]
+    if fld is not None:
+        pattern = r"([^,}\s]*)" if lenient else r"([^,}\s]+)"
+        m = re.search(rf"(?:^|[{{,\s]){fld}=" + pattern, value)
+        if not m:
+            if value == "NULL" or _undecoded_ignored_struct(call, pos, value):
+                return None
+            raise CensusError(f"{call.name}: no {fld}= in argument {pos}: {value!r}")
+        value = m.group(1)
+    return render_value(label, value, lenient=lenient)
+
+
+def key_values(call: Call, milestone: Milestone = "M8") -> dict[str, str]:
+    """Recorded numeric arguments; M10 retains unprinted cut-off keys as unknown.
+
+    Empty raw constants and empty OR parts decode to zero in M10. Symbolic
+    arguments remain errors. Socket options combine level and optname.
+    """
+    lenient = milestone == "M10"
+    specs = _M10_SPECS if lenient else KEY_ARGS
     out: dict[str, str] = {}
-    for label, pos, fld in KEY_ARGS.get(call.name, ()):
-        if pos >= len(call.args):
-            if call.ret == "?":
-                continue
-            raise CensusError(f"{call.name}: no argument {pos} for its {label}")
-        value = call.args[pos]
-        if fld is not None:
-            m = re.search(rf"(?:^|[{{,\s]){fld}=([^,}}\s]+)", value)
-            if not m:
-                if value == "NULL" or _undecoded_ignored_struct(call, pos, value):
-                    continue
-                raise CensusError(f"{call.name}: no {fld}= in argument {pos}: {value!r}")
-            value = m.group(1)
-        out[label] = render_value(label, value)
+    for label, pos, fld in specs.get(call.name, ()):
+        if label == "none_length" and out.get("prot") != "0x0":
+            continue
+        value = _key_value(call, label, pos, fld, lenient=lenient)
+        if value is not None:
+            out[label] = value
     if call.name in ("setsockopt", "getsockopt"):
         level = out.pop("level", None)
         optname = out.pop("optname", None)
@@ -478,13 +527,14 @@ def key_values(call: Call) -> dict[str, str]:
     return out
 
 
-def census(traces: dict[str, list[Call]]) -> dict[str, Seen]:
+def census(traces: dict[str, list[Call]], milestone: Milestone = "M8") -> dict[str, Seen]:
     """Every syscall the traces made, by name, with its workloads, recorded
-    arguments and errors. Raises `CensusError` on a name x86-64 doesn't have."""
+    arguments and errors. M10 retains `???` separately; other names x86-64
+    does not have still raise `CensusError`."""
     seen: dict[str, Seen] = {}
     for workload, calls in traces.items():
         for call in calls:
-            if call.name not in X86_64:
+            if call.name not in X86_64 and not (milestone == "M10" and call.name == UNIDENTIFIED):
                 raise CensusError(
                     f"{workload}: unknown syscall {call.name!r}: not an x86-64 trace "
                     "(Rosetta or qemu-user translation?); run on a real x86-64 Linux kernel"
@@ -493,7 +543,7 @@ def census(traces: dict[str, list[Call]]) -> dict[str, Seen]:
             s.calls += 1
             s.workloads.add(workload)
             try:
-                values = key_values(call)
+                values = key_values(call, milestone=milestone)
             except CensusError as e:
                 raise CensusError(f"{workload}: {e}") from None
             for label, value in values.items():
@@ -528,18 +578,31 @@ def render_toml(
             "# The M8 syscall census (#337), written by tools/syscall-census.sh: do not edit.",
             "# Regenerate it by running that script on an x86-64 Linux Docker or Podman host.",
         ]
-    elif milestone == "M9":
+    elif milestone in ("M9", "M10"):
+        issue = {"M9": 451, "M10": 580}[milestone]
         header = [
-            "# The M9 syscall census (#451), written by tools/syscall-census.sh: do not edit.",
-            "# Regenerate it via .github/workflows/syscall-census.yml or tools/syscall-census.sh m9.",
+            f"# The {milestone} syscall census (#{issue}), written by tools/syscall-census.sh: do not edit.",
+            (
+                "# Regenerate it via .github/workflows/syscall-census.yml or "
+                f"tools/syscall-census.sh {milestone.lower()}."
+            ),
         ]
     else:
-        raise CensusError(f"unknown milestone {milestone!r} (expected 'M8' or 'M9')")
+        raise CensusError(f"unknown milestone {milestone!r} (expected 'M8', 'M9' or 'M10')")
     out = [*header, "", "[meta]"]
     for key in sorted(meta):
         value = meta[key]
         out.append(f"{key} = {_toml_list(value) if isinstance(value, list) else _toml_str(value)}")
-    for name in sorted(seen, key=X86_64.__getitem__):
+    if UNIDENTIFIED in seen:
+        unknown = seen[UNIDENTIFIED]
+        out += [
+            "",
+            "# Calls cut off at syscall entry by exit_group/kill; no number can be inferred.",
+            "[unidentified]",
+            f"calls = {unknown.calls}",
+            f"workloads = {_toml_list(sorted(unknown.workloads))}",
+        ]
+    for name in sorted(seen.keys() - {UNIDENTIFIED}, key=X86_64.__getitem__):
         s = seen[name]
         out += [
             "",
@@ -554,7 +617,7 @@ def render_toml(
                 out.append(f"{label} = {_toml_list(sorted(s.args[label], key=_sort_key))}")
         if s.errors:
             out += ["", f"[syscalls.{name}.errors]"]
-            out += [f"{e} = {n}" for e, n in sorted(s.errors.items())]
+            out += [f"{_toml_str(e) if ' ' in e else e} = {n}" for e, n in sorted(s.errors.items())]
     return "\n".join(out) + "\n"
 
 
@@ -588,10 +651,10 @@ def build(traces_dir: Path, meta_dir: Path, milestone: Milestone = "M8") -> str:
     traces = {}
     for f in files:
         with f.open(errors="replace") as lines:
-            traces[f.stem] = parse_trace(lines)
+            traces[f.stem] = parse_trace(lines, milestone=milestone)
     meta = read_meta(meta_dir)
     meta["workloads"] = sorted(traces)
-    return render_toml(meta, census(traces), milestone=milestone)
+    return render_toml(meta, census(traces, milestone=milestone), milestone=milestone)
 
 
 # --- the report ---
@@ -987,35 +1050,46 @@ def _probe_call(syscalls_map: dict, name: str) -> str:
     return f"{entry['calls']} calls ({', '.join(entry['workloads'])})"
 
 
+_REPORT_SECTIONS = ("unplanned", "M10", "ENOSYS", "M8", "M9", "implemented")
+
+
+def _classified_rows(data: dict, baseline: set[str], verbose: bool) -> dict[str, list[str]]:
+    rows: dict[str, list[str]] = {}
+    for name in sorted(data["syscalls"], key=X86_64.__getitem__):
+        rows.setdefault(classify(name, baseline), []).append(
+            _format_syscall_row(name, data["syscalls"][name], verbose)
+        )
+    return rows
+
+
+def _report_header(data: dict, milestone: str) -> list[str]:
+    meta = data["meta"]
+    return [
+        (
+            f"{milestone} census of {', '.join(meta['workloads'])} on Alpine {meta['alpine']} "
+            f"(kernel {meta['kernel']}): {len(data['syscalls'])} syscalls."
+        )
+    ]
+
+
 def report_m9(data: dict, tables: dict[str, list[str]], verbose: bool = False) -> str:
     """Compare an M9 census against the M6–M8 kernel tables and ROADMAP's
     M9/M10 lists, surfacing unplanned calls, M10 rows, `ENOSYS_BY_DECISION`
     calls (plus CPU-time clocks separately), any M8 planned calls missing from
     `tables`, M9 planned calls, M6–M8 table hits, and #450 design probes."""
     m6_m8: set[str] = set().union(*(tables.get(m, ()) for m in ("M6", "M7", "M8")))
-    rows: dict[str, list[str]] = {}
+    rows = _classified_rows(data, m6_m8, verbose)
     syscalls_map = data["syscalls"]
-    for name in sorted(syscalls_map, key=X86_64.__getitem__):
-        entry = syscalls_map[name]
-        cls = classify(name, m6_m8)
-        rows.setdefault(cls, []).append(_format_syscall_row(name, entry, verbose))
-
     cpu_clocks = cpu_time_clocks_seen(data)
-    meta = data["meta"]
-    out = [
-        (
-            f"M9 census of {', '.join(meta['workloads'])} on Alpine {meta['alpine']} "
-            f"(kernel {meta['kernel']}): {len(syscalls_map)} syscalls."
-        ),
-    ]
-    sections = (
-        ("unplanned", "unplanned"),
-        ("M10", "M10 rows seen in the M9 census"),
-        ("ENOSYS", "ENOSYS_BY_DECISION seen in the M9 census"),
-        ("M8", "M8 planned"),
-        ("M9", "M9 planned"),
-        ("implemented", "M6-M8 tables"),
-    )
+    out = _report_header(data, "M9")
+    titles = {
+        "M10": "M10 rows seen in the M9 census",
+        "ENOSYS": "ENOSYS_BY_DECISION seen in the M9 census",
+        "M8": "M8 planned",
+        "M9": "M9 planned",
+        "implemented": "M6-M8 tables",
+    }
+    sections = tuple((key, titles.get(key, key)) for key in _REPORT_SECTIONS)
     known_sections = {key for key, _ in sections}
     assert rows.keys() <= known_sections, (
         f"unprinted M9 report sections: {sorted(rows.keys() - known_sections)}"
@@ -1058,6 +1132,76 @@ def report_m9(data: dict, tables: dict[str, list[str]], verbose: bool = False) -
     return "\n".join(out)
 
 
+# Calls whose argument-level requirements span milestone tables. Keep their
+# evidence visible even when their syscall number already belongs to M6-M9.
+M10_RUNTIME_CALLS = (
+    "mmap",
+    "mprotect",
+    "madvise",
+    "mremap",
+    "memfd_create",
+    "rt_sigaction",
+    "sigaltstack",
+    "prctl",
+    "arch_prctl",
+    "clone3",
+    "rseq",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+    "inotify_init",
+    "inotify_init1",
+    "inotify_add_watch",
+    "inotify_rm_watch",
+    "prlimit64",
+)
+
+
+def report_m10(data: dict, tables: dict[str, list[str]], verbose: bool = False) -> str:
+    """Compare M10 traces to M6-M9 tables, retaining runtime argument evidence.
+
+    Table membership is not semantic coverage; errors are observed Linux
+    results, not proof of a runtime fallback on Lumen.
+    """
+    baseline = set().union(*(tables.get(m, ()) for m in ("M6", "M7", "M8", "M9")))
+    rows = _classified_rows(data, baseline, verbose)
+    out = _report_header(data, "M10")
+    titles = {"implemented": "M6-M9 tables", "ENOSYS": "ENOSYS_BY_DECISION"}
+    sections = tuple((key, titles.get(key, key)) for key in _REPORT_SECTIONS)
+    known_sections = {key for key, _ in sections}
+    assert rows.keys() <= known_sections, (
+        f"unprinted M10 report sections: {sorted(rows.keys() - known_sections)}"
+    )
+    for key, title in sections:
+        if key in rows:
+            out += ["", f"{title} ({len(rows[key])}):", *rows[key]]
+    if unknown := data.get("unidentified"):
+        out += [
+            "",
+            (
+                f"Unidentified strace calls: {unknown['calls']} calls "
+                f"({', '.join(unknown['workloads'])}); ???() = ?"
+            ),
+            "No syscall number or Lumen ENOSYS status can be inferred for these calls.",
+        ]
+    out += ["", "M10 runtime arguments (#580):"]
+    for name in M10_RUNTIME_CALLS:
+        entry = data["syscalls"].get(name)
+        out.append(_format_syscall_row(name, entry, True) if entry else f"  {name}: not seen")
+    out += [
+        "",
+        "M6-M9 tables identify numbers, not argument or semantic coverage.",
+        "mmap none_length records only PROT_NONE reservations; other argument values are independent sets;",
+        "inspect raw traces for ordered RW-to-RX transitions.",
+        "Interrupted ERESTART* calls are counted as errors; the restarted call is counted again.",
+        "rt_sigaction SA_ONSTACK is bit 0x08000000; sigaltstack records the new stack only.",
+        "madvise beyond MADV_FREE (0x8) and remaining prlimit64 writes need M10 review.",
+        "rseq/io_uring errors are Linux probe outcomes, not evidence of Lumen fallback.",
+        *_VDSO_FOOTER,
+    ]
+    return "\n".join(out)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -1071,10 +1215,10 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument(
         "--census",
         type=Path,
-        help="default: tests/linux/m8-census.toml (M8) or tests/linux/m9-census.toml (M9)",
+        help="default: tests/linux/m<8|9|10>-census.toml for the selected milestone",
     )
     r.add_argument("--dispatch", type=Path, help="default: kernel/src/linux/syscall/mod.rs")
-    r.add_argument("--tables", type=Path, help="default: kernel/src/linux/mod.rs (M9 report)")
+    r.add_argument("--tables", type=Path, help="default: kernel/src/linux/mod.rs (M9/M10 report)")
     r.add_argument("--verbose", action="store_true")
     args = parser.parse_args(argv)
     try:
@@ -1084,12 +1228,13 @@ def main(argv: list[str] | None = None) -> int:
         # The repo root, three levels above tools/harness/lumen_harness/ (only
         # here: inside the census container this file sits at /harness/syscalls.py).
         root = Path(__file__).resolve().parents[3]
-        if args.milestone == "M9":
-            census_file = args.census or root / "tests/linux/m9-census.toml"
+        if args.milestone in ("M9", "M10"):
+            census_file = args.census or root / f"tests/linux/{args.milestone.lower()}-census.toml"
             tables_file = args.tables or root / "kernel/src/linux/mod.rs"
             data = tomllib.loads(census_file.read_text())
             tables = kernel_tables(tables_file.read_text())
-            print(report_m9(data, tables, args.verbose))
+            reporter = report_m10 if args.milestone == "M10" else report_m9
+            print(reporter(data, tables, args.verbose))
             return 0
         census_file = args.census or root / "tests/linux/m8-census.toml"
         dispatch_file = args.dispatch or root / "kernel/src/linux/syscall/mod.rs"

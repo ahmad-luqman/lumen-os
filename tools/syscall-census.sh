@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# The M8 (#337) and M9 (#451) syscall censuses: run the gate workloads on stock
-# Alpine x86-64 under strace and write tests/linux/m<8|9>-census.toml.
+# The M8 (#337), M9 (#451) and M10 (#580) syscall censuses: run the gate workloads on stock
+# Alpine x86-64 under strace and write tests/linux/m<8|9|10>-census.toml.
 #
-#   tools/syscall-census.sh [m8|m9]   # default: m8
+#   tools/syscall-census.sh [m8|m9|m10]   # default: m8
 #
 # Needs bash and Docker or Podman on an x86-64 Linux kernel: a Linux
 # machine (such as GitHub Actions ubuntu-24.04), or WSL2 with Docker Desktop's
@@ -10,7 +10,7 @@
 # /mnt/c). The engine is docker if it runs, else podman; CONTAINER_ENGINE=podman
 # (or docker) picks one. Not an Apple Silicon Mac: an amd64 container there runs
 # under Rosetta, where strace sees the translator's calls, not the program's.
-# Raw traces stay in build/census/ (m8) or build/census-m9/ (m9).
+# Raw traces stay in build/census/ (m8) or build/census-m<9|10>/ (m9/m10).
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -29,8 +29,13 @@ m9)
     OUT="$ROOT/build/census-m9"
     TOML="m9-census.toml"
     ;;
+m10)
+    WORKLOAD_SCRIPT=/census/m10-workloads.sh
+    OUT="$ROOT/build/census-m10"
+    TOML="m10-census.toml"
+    ;;
 *)
-    echo "syscall-census: milestone must be m8 or m9, not $MILESTONE" >&2
+    echo "syscall-census: milestone must be m8, m9 or m10, not $MILESTONE" >&2
     exit 1
     ;;
 esac

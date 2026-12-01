@@ -1,18 +1,19 @@
 name: syscall-census
 
-# Unattended x86-64 Linux syscall census (#451): runs tools/syscall-census.sh
+# Unattended x86-64 Linux syscall census (#451, #580): runs tools/syscall-census.sh
 # in a pinned alpine:3.21 container on ubuntu-24.04 and uploads an artifact
 # (raw traces always; generated TOML and report only on success).
 on:
   workflow_dispatch:
     inputs:
       milestone:
-        description: "census milestone (m9 or m8)"
+        description: "census milestone (m10, m9 or m8)"
         type: choice
         options:
+          - m10
           - m9
           - m8
-        default: m9
+        default: m10
   pull_request:
     paths:
       - "tools/census/**"
@@ -29,13 +30,17 @@ permissions:
 
 jobs:
   census:
-    name: syscall census (${{ inputs.milestone || 'm9' }})
+    name: syscall census (${{ matrix.milestone }})
+    strategy:
+      fail-fast: false
+      matrix:
+        milestone: ${{ fromJSON(github.event_name == 'workflow_dispatch' && format('["{0}"]', inputs.milestone) || '["m9","m10"]') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
       # Must match IMAGE in tools/syscall-census.sh (checked below and by test_ci_config).
       ALPINE_IMAGE: docker.io/library/alpine:3.21@sha256:bc21487101ae47172509130ee1092cc273a831968d64b617776d1f69c81e42ab
-      MILESTONE: ${{ inputs.milestone || 'm9' }}
+      MILESTONE: ${{ matrix.milestone }}
     steps:
       - uses: actions/checkout@v7
 
@@ -49,25 +54,27 @@ jobs:
         timeout-minutes: 20
         run: tools/syscall-census.sh "$MILESTONE"
 
-      - name: Generate M9 census report
-        if: ${{ success() && env.MILESTONE == 'm9' }}
+      - name: Generate census report
+        if: ${{ success() && env.MILESTONE != 'm8' }}
         timeout-minutes: 2
         shell: bash
         run: |
           python3 tools/harness/lumen_harness/syscalls.py report \
-            --milestone M9 \
-            --census build/census-m9/m9-census.toml \
+            --milestone "M${MILESTONE#m}" \
+            --census "build/census-$MILESTONE/$MILESTONE-census.toml" \
             --tables kernel/src/linux/mod.rs \
-            --verbose | tee build/census-m9/m9-report.txt
+            --verbose | tee "build/census-$MILESTONE/$MILESTONE-report.txt"
           {
-            echo "## M9 Syscall Census Report"
+            echo "## M${MILESTONE#m} Syscall Census Report"
             echo '```'
-            cat build/census-m9/m9-report.txt
+            cat "build/census-$MILESTONE/$MILESTONE-report.txt"
             echo '```'
-            echo "## /proc/net/* trace hits"
-            echo '```'
-            cat build/census-m9/m9-proc-net.txt
-            echo '```'
+            if [ "$MILESTONE" = m9 ]; then
+              echo "## /proc/net/* trace hits"
+              echo '```'
+              cat build/census-m9/m9-proc-net.txt
+              echo '```'
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload census traces and toml
@@ -75,8 +82,9 @@ jobs:
         timeout-minutes: 5
         uses: actions/upload-artifact@v7
         with:
-          name: syscall-census-${{ inputs.milestone || 'm9' }}
+          name: syscall-census-${{ matrix.milestone }}
           path: |
+            build/census-m10
             build/census-m9
             build/census
-          if-no-files-found: ignore
+          if-no-files-found: warn
