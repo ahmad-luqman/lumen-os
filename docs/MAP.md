@@ -1832,6 +1832,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (`pattern`/`merge-multiple`), merges them via `lumen_harness merge-junit`
   (failing on any missing shard), and runs `status --check --tier heavy`, which
   requires every shard `1..n` to pass (`status.py` shard aggregation).
+- `tools/fetch-deps.sh` probes curl once, on the first download, and retries
+  every error when supported, with legacy flags on older curl. All four
+  downloads remain sha256-checked. Offline flag, fallback, cache, checksum,
+  and failed-download tests: `tests/harness/test_fetch_deps.py`.
 - `tools/fetch-zig.sh` (`make deps-zig`, #368): zig 0.15.2 into
   `build/deps/zig`, sha256-pinned per host, ziglang.org then two community
   mirrors, installed under `build/deps/zig.lock`; a C cross-compiler for
