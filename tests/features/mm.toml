@@ -226,3 +226,45 @@ tests = [
     "scenario:test_linux_proc::test_futex_and_pthread_mutex_stress",
     "scenario:test_linux_vm::test_cross_cpu_munmap_and_mprotect_shootdown",
 ]
+
+[[feature]]
+name = "M10 memory-scale measurement harness (#583 spike): records 2/4 GiB guest outcomes and explicitly unavailable counters; performance and capacity are observations, not gates"
+milestone = "M10"
+tier = "heavy"
+tests = ["scenario:test_mm_scale::test_mm_scale[*]"]
+
+[[feature]]
+name = "M10 measurement transcript integrity and outcome validation (#583)"
+milestone = "M10"
+tests = [
+    "harness:test_mm_scale::test_exit_zero_without_done_fails",
+    "harness:test_mm_scale::test_exit_three_fails",
+    "harness:test_mm_scale::test_signal_and_fault_exit_fails[*]",
+    "harness:test_mm_scale::test_crash_marker_fails",
+    "harness:test_mm_scale::test_missing_start_fails[*]",
+    "harness:test_mm_scale::test_interleaved_log_parses",
+    "harness:test_mm_scale::test_memory_phase_unavailable[*]",
+    "harness:test_mm_scale::test_memory_phase_microsecond_resolution",
+    "harness:test_mm_scale::test_sparse_capacity_errno[*]",
+    "harness:test_mm_scale::test_cache_read_and_turnover[*]",
+    "harness:test_mm_scale::test_fork_exec_requires_clean_child[*]",
+    "harness:test_mm_scale::test_parse_error_preserves_later_rows[*]",
+    "harness:test_mm_scale::test_machine_failure_outcomes[*]",
+    "harness:test_mm_scale::test_boot_uses_closed_outcomes",
+    "harness:test_mm_scale::test_setup_failure_fails[*]",
+    "harness:test_mm_scale::test_reservation_and_mode_must_match",
+    "harness:test_mm_scale::test_churn_requires_both_cpu_counts_and_readers",
+    "harness:test_mm_scale::test_vmas_requires_all_counts",
+    "harness:test_mm_scale::test_cache_sigkill_is_capacity_outcome",
+    "harness:test_mm_scale::test_exit_fields_are_integers",
+    "harness:test_mm_scale::test_null_memory_fields_are_missing",
+    "harness:test_mm_scale::test_non_capacity_probe_sigkill_fails[*]",
+    "harness:test_mm_scale::test_capacity_kill_requires_kernel_oom[*]",
+    "harness:test_mm_scale::test_capacity_kill_preserves_row_failures[*]",
+    "harness:test_mm_scale::test_churn_requires_completion_and_affinity[*]",
+    "harness:test_mm_scale::test_incomplete_row_fails",
+    "harness:test_mm_scale::test_operation_errno_fails[*]",
+    "harness:test_mm_scale::test_missing_helper_exit_fails",
+    "harness:test_mm_scale::test_boot_timeline_unavailable",
+    "harness:test_mm_scale::test_snapshot_progress_bytes[*]",
+]

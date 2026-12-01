@@ -566,6 +566,7 @@ def assert_heavy_workflow(workflow):
     assert "build/test-results/scenarios-heavy-${{ matrix.shard }}.xml" in shard_upload
     assert "build/test-results/gvisor-report-${{ matrix.shard }}.json" in shard_upload
     assert re.search(r"^            build/test-results/rng-retries$", shard_upload, re.MULTILINE)
+    assert re.search(r"^            build/test-results/mm-scale$", shard_upload, re.MULTILINE)
     assert re.search(r"^            build/test-artifacts$", shard_upload, re.MULTILINE)
     assert "if-no-files-found: ignore" in shard_upload
     assert "uses: actions/download-artifact@v8" in download
