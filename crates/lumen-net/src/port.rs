@@ -39,6 +39,7 @@ pub(crate) struct PortTable {
     range: core::ops::RangeInclusive<u16>,
     // At most NET_ENTRIES live plus NET_ENTRIES TIME-WAIT claims (4096).
     uses: Vec<[u16; 3]>,
+    connect_excluded: Vec<u64>,
 }
 impl PortTable {
     pub fn try_new(capacity: usize) -> Result<Self, NetError> {
@@ -51,18 +52,23 @@ impl PortTable {
             next: [*EPHEMERAL.start(), *EPHEMERAL.start(), 1],
             range: EPHEMERAL,
             uses: filled(65536, || [0; 3])?,
+            connect_excluded: filled(1024, || 0)?,
         })
     }
     pub fn local_port_range(&self) -> (u16, u16) {
         (*self.range.start(), *self.range.end())
     }
     pub fn set_local_port_range(&mut self, min: u16, max: u16) -> Result<(), NetError> {
-        if min == 0 || min > max {
+        if min < 1024 || min > max {
             return Err(NetError::Inval);
         }
         // Linux v6.12 accepts same-parity endpoints (only warns).
         self.range = min..=max;
-        self.next[..2].fill(min);
+        for next in &mut self.next[..2] {
+            if !self.range.contains(next) {
+                *next = min;
+            }
+        }
         Ok(())
     }
     fn protocol(proto: Proto) -> usize {
@@ -91,13 +97,34 @@ impl PortTable {
         self.uses[req.port as usize][Self::protocol(proto)] += 1;
         Ok(req)
     }
-    /// TCP connect shares local ports only between distinct connection tuples.
-    /// Explicit binds and listener claims still exclude automatic selection.
-    pub fn connect_candidate(&mut self) -> u16 {
-        let port = self.next[0];
-        self.next[0] = if port == *self.range.end() { *self.range.start() } else { port + 1 };
+    /// Cache overlapping explicit-bind/listener exclusions once per connect.
+    pub fn prepare_connect(&mut self, req: Bound) {
+        self.connect_excluded.fill(0);
+        for b in self.slots.iter().chain(&self.time_wait).flatten() {
+            if b.proto == Proto::Tcp && b.tuple.is_none() && overlap(req, b.req) {
+                let port = b.req.port as usize;
+                self.connect_excluded[port / 64] |= 1 << (port % 64);
+            }
+        }
+    }
+    pub fn connect_excluded(&self, port: u16) -> bool {
+        self.connect_excluded[port as usize / 64] & (1 << (port % 64)) != 0
+    }
+    pub fn tcp_port_used(&self, port: u16) -> bool {
+        self.uses[port as usize][0] != 0
+    }
+    fn advance(next: &mut u16, range: (u16, u16)) -> u16 {
+        let port = *next;
+        *next = if port == range.1 { range.0 } else { port + 1 };
         port
     }
+    /// Return the next inclusive-range candidate, advancing the TCP cursor.
+    pub fn connect_candidate(&mut self) -> u16 {
+        let range = self.local_port_range();
+        Self::advance(&mut self.next[0], range)
+    }
+    /// TCP connect shares local ports only between distinct connection tuples.
+    /// Explicit binds and listener claims still exclude automatic selection.
     pub fn bind_connect(
         &mut self,
         id: SockId,
@@ -105,6 +132,7 @@ impl PortTable {
         tuple: crate::packet::Tuple,
         reusable_before: Option<Instant>,
     ) -> Result<Bound, NetError> {
+        debug_assert!(!self.slots.iter().flatten().any(|b| b.id == id));
         req.addr = Some(tuple.local.addr);
         req.port = tuple.local.port;
         let conflicts = |b: &Binding| {
@@ -113,18 +141,19 @@ impl PortTable {
                 && overlap(req, b.req)
                 && (b.tuple.is_none() || b.tuple == Some(tuple))
         };
-        if self.slots.iter().flatten().any(conflicts)
-            || self.time_wait.iter().flatten().any(|b| {
-                conflicts(b)
-                    && !(b.tuple == Some(tuple)
-                        && reusable_before.is_some_and(|cutoff| b.until.is_some_and(|t| t <= cutoff)))
-            })
+        let recyclable = |b: &Binding| {
+            b.tuple == Some(tuple) && reusable_before.is_some_and(|cutoff| b.until.is_some_and(|t| t <= cutoff))
+        };
+        if self.tcp_port_used(req.port)
+            && (self.slots.iter().flatten().any(conflicts)
+                || self.time_wait.iter().flatten().any(|b| conflicts(b) && !recyclable(b)))
         {
             return Err(NetError::AddrNotAvail);
         }
         let slot = self.slots.iter().position(Option::is_none).ok_or(NetError::NoBufs)?;
-        // Only retired, quiescent loopback tuples qualify for early recycling.
-        Self::drop_where(&mut self.time_wait, &mut self.uses, |b| b.tuple == Some(tuple));
+        if self.tcp_port_used(req.port) {
+            Self::drop_where(&mut self.time_wait, &mut self.uses, |b| recyclable(&b));
+        }
         self.slots[slot] =
             Some(Binding { id, group: id, proto: Proto::Tcp, req, listening: false, until: None, tuple: Some(tuple) });
         self.uses[req.port as usize][0] += 1;
@@ -195,8 +224,7 @@ impl PortTable {
         let p = Self::protocol(proto);
         let range = if matches!(proto, Proto::IcmpEcho { .. }) { 1..=65535 } else { self.range.clone() };
         for _ in range.clone() {
-            let port = self.next[p];
-            self.next[p] = if port == *range.end() { *range.start() } else { port + 1 };
+            let port = Self::advance(&mut self.next[p], (*range.start(), *range.end()));
             if self.uses[port as usize][p] == 0 {
                 return Ok(port);
             }
@@ -250,6 +278,23 @@ mod tests {
     use crate::{IpAddress, Ipv6Address};
     fn id(idx: u32) -> SockId {
         SockId { idx, generation: 1 }
+    }
+    #[test]
+    fn range_changes_preserve_or_clamp_cursors() {
+        let mut t = PortTable::try_new(4).unwrap();
+        t.set_local_port_range(40000, 40005).unwrap();
+        t.next = [40002, 40004, 42];
+        t.set_local_port_range(40000, 40005).unwrap();
+        assert_eq!(t.next, [40002, 40004, 42]);
+        t.set_local_port_range(40001, 40003).unwrap();
+        assert_eq!(t.next, [40002, 40001, 42]);
+        for (min, max) in [(1023, 40003), (40004, 40003)] {
+            assert_eq!(t.set_local_port_range(min, max), Err(NetError::Inval));
+            assert_eq!(t.local_port_range(), (40001, 40003));
+            assert_eq!(t.next, [40002, 40001, 42]);
+        }
+        t.set_local_port_range(1024, 65535).unwrap();
+        assert_eq!(t.next, [40002, 40001, 42]);
     }
     #[test]
     fn port_table_conflict_matrix() {

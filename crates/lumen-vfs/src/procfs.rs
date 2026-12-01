@@ -13,9 +13,9 @@
 //!
 //! [`DevId::NSFS`]: crate::DevId::NSFS
 
-use crate::DETACHED_INO_BIT;
 use crate::MAX_FDS;
 use crate::types::{InodeType, WritePolicy};
+use crate::{DETACHED_INO_BIT, VfsError};
 
 /// `/proc` itself.
 const INO_ROOT: u64 = 1;
@@ -29,6 +29,10 @@ const INO_MOUNTS: u64 = 4;
 const INO_VERSION: u64 = 5;
 /// `/proc/self`.
 const INO_SELF: u64 = 6;
+const INO_SYS: u64 = 7;
+const INO_SYS_NET: u64 = 8;
+const INO_SYS_IPV4: u64 = 9;
+const INO_LOCAL_PORT_RANGE: u64 = 10;
 /// Initial network namespace inode number (`net:[4026531840]`, Linux v6.12's
 /// `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`).
 /// Shared across every process: Lumen has one network namespace.
@@ -69,7 +73,7 @@ const _: () = {
     assert!(TAG_PID_NS_NET < TAG_PID_FD_BASE);
     // The fixed nodes are below every per-process one, and the largest
     // per-process one is below `DETACHED_INO_BIT`.
-    assert!(INO_SELF < INO_INIT_NET_NS);
+    assert!(INO_LOCAL_PORT_RANGE < INO_INIT_NET_NS);
     assert!(INO_INIT_NET_NS < pid_ino(0, 0));
     assert!(pid_ino(u32::MAX, 0xffff) < DETACHED_INO_BIT);
 };
@@ -173,14 +177,24 @@ pub enum ProcKind {
 }
 
 impl ProcKind {
+    /// Parent, only child, and child name for the sysctl directory chain.
+    pub const fn sys_directory(self) -> (Self, Self, &'static [u8]) {
+        match self {
+            Self::Sys => (Self::Root, Self::SysNet, b"net"),
+            Self::SysNet => (Self::Sys, Self::SysIpv4, b"ipv4"),
+            Self::SysIpv4 => (Self::SysNet, Self::LocalPortRange, b"ip_local_port_range"),
+            _ => panic!("not a sysctl directory"),
+        }
+    }
+
     /// The node's inode number (see the module docs).
     pub const fn ino(self) -> u64 {
         match self {
-            Self::Sys => 7,
-            Self::SysNet => 8,
-            Self::SysIpv4 => 9,
-            Self::LocalPortRange => 10,
             Self::Root => INO_ROOT,
+            Self::Sys => INO_SYS,
+            Self::SysNet => INO_SYS_NET,
+            Self::SysIpv4 => INO_SYS_IPV4,
+            Self::LocalPortRange => INO_LOCAL_PORT_RANGE,
             Self::Cpuinfo => INO_CPUINFO,
             Self::Meminfo => INO_MEMINFO,
             Self::Mounts => INO_MOUNTS,
@@ -203,10 +217,10 @@ impl ProcKind {
     /// Directory, symlink or regular file.
     pub const fn inode_type(self) -> InodeType {
         match self {
-            Self::Sys
+            Self::Root
+            | Self::Sys
             | Self::SysNet
             | Self::SysIpv4
-            | Self::Root
             | Self::PidDir(_)
             | Self::PidFdDir(_)
             | Self::PidNsDir(_) => InodeType::Dir,
@@ -234,11 +248,11 @@ impl ProcKind {
     /// node: the VFS asks under Lock 9.
     pub const fn cacheable(self) -> bool {
         match self {
-            Self::Sys
+            Self::Root
+            | Self::Sys
             | Self::SysNet
             | Self::SysIpv4
             | Self::LocalPortRange
-            | Self::Root
             | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
@@ -302,11 +316,11 @@ impl ProcKind {
             | Self::PidNsDir(p)
             | Self::PidNsNet(p) => has_pid(p),
             Self::PidFdLink(p, fd) => has_fd(p, fd),
-            Self::Sys
+            Self::Root
+            | Self::Sys
             | Self::SysNet
             | Self::SysIpv4
             | Self::LocalPortRange
-            | Self::Root
             | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
@@ -315,6 +329,53 @@ impl ProcKind {
             | Self::InitNetNs => true,
         }
     }
+}
+
+/// Tokenize up to two Linux v6.12 proc_dointvec integers and consumed bytes.
+/// Range policy belongs to PortTable; missing endpoints retain their old values.
+/// proc_get_long uses base 0, rejects plus signs and permits space/tab/newline trailers.
+pub fn parse_local_port_range(bytes: &[u8], offset: u64) -> Result<([Option<u16>; 2], usize), VfsError> {
+    let mut values = [None; 2];
+    let mut pos = 0;
+    // __do_proc_dointvec jumps to out without reducing lenp in strict mode.
+    if offset != 0 || bytes.is_empty() {
+        return Ok((values, bytes.len()));
+    }
+    for value in &mut values {
+        while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+            pos += 1;
+        }
+        if pos == bytes.len() {
+            break;
+        }
+        let start = pos;
+        while bytes.get(pos).is_some_and(|b| !b.is_ascii_whitespace()) {
+            pos += 1;
+        }
+        let token = &bytes[start..pos];
+        if token.len() >= 21 || !token[0].is_ascii_digit() || bytes.get(pos).is_some_and(|b| !b" \t\n".contains(b)) {
+            return Err(VfsError::Inval);
+        }
+        let (digits, radix) = if token.starts_with(b"0x") || token.starts_with(b"0X") {
+            (&token[2..], 16)
+        } else if token.starts_with(b"0") && token.len() > 1 {
+            (&token[1..], 8)
+        } else {
+            (token, 10)
+        };
+        let text = core::str::from_utf8(digits).map_err(|_| VfsError::Inval)?;
+        if text.starts_with('+') || text.starts_with('-') {
+            return Err(VfsError::Inval);
+        }
+        *value = Some(u16::from_str_radix(text, radix).map_err(|_| VfsError::Inval)?);
+    }
+    if values[0].is_none() {
+        return Err(VfsError::Inval);
+    }
+    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        pos += 1;
+    }
+    Ok((values, pos))
 }
 
 #[cfg(test)]
@@ -596,51 +657,56 @@ mod tests {
             assert_eq!(parse_canonical_u32(name), None, "{name:?}");
         }
     }
-}
-
-/// Parse the two inclusive endpoints of ip_local_port_range.
-/// Same-parity endpoints are valid in Linux v6.12.
-pub fn parse_local_port_range(bytes: &[u8]) -> Result<(u16, u16), crate::VfsError> {
-    let text = core::str::from_utf8(bytes).map_err(|_| crate::VfsError::Inval)?;
-    let mut parts = text.split_ascii_whitespace();
-    let mut number = || parts.next().ok_or(crate::VfsError::Inval)?.parse::<u16>().map_err(|_| crate::VfsError::Inval);
-    let min = number()?;
-    let max = number()?;
-    if min == 0 || min > max || parts.next().is_some() {
-        return Err(crate::VfsError::Inval);
+    #[test]
+    fn local_port_range_tokenization() {
+        for text in [" ", "+40000", "-1 50", "1 65536", "a 50", "08", "0x", "1\r2"] {
+            assert_eq!(parse_local_port_range(text.as_bytes(), 0), Err(VfsError::Inval), "{text:?}");
+        }
+        for (text, expected, count) in [
+            ("", [None, None], 0),
+            ("40000", [Some(40000), None], 5),
+            ("40000 40050 extra", [Some(40000), Some(40050)], 12),
+            ("0x9c40 0116162\n", [Some(40000), Some(40050)], 15),
+            ("0 1", [Some(0), Some(1)], 3),
+            ("50 49", [Some(50), Some(49)], 5),
+        ] {
+            assert_eq!(parse_local_port_range(text.as_bytes(), 0), Ok((expected, count)), "{text:?}");
+        }
     }
-    Ok((min, max))
-}
-
-#[cfg(test)]
-#[test]
-fn local_port_range_writes_validate_before_update() {
-    for text in ["", "1", "0 50", "50 49", "1 65536", "-1 50", "a 50", "1 2 3"] {
-        assert_eq!(parse_local_port_range(text.as_bytes()), Err(crate::VfsError::Inval));
+    #[test]
+    fn local_port_range_nonzero_offsets_ignore_even_invalid_input() {
+        for offset in [1, 11, u64::MAX] {
+            for bytes in [b"40000 40050".as_slice(), b"invalid", b""] {
+                assert_eq!(parse_local_port_range(bytes, offset), Ok(([None, None], bytes.len())));
+            }
+        }
     }
-    for (text, expected) in
-        [("32768\t60999\n", (32768, 60999)), ("40000 40050", (40000, 40050)), ("1 1", (1, 1)), ("1 65535", (1, 65535))]
-    {
-        assert_eq!(parse_local_port_range(text.as_bytes()), Ok(expected));
+    #[test]
+    fn sysctl_directory_chain() {
+        for (kind, parent, child, name) in [
+            (ProcKind::Sys, ProcKind::Root, ProcKind::SysNet, b"net".as_slice()),
+            (ProcKind::SysNet, ProcKind::Sys, ProcKind::SysIpv4, b"ipv4".as_slice()),
+            (ProcKind::SysIpv4, ProcKind::SysNet, ProcKind::LocalPortRange, b"ip_local_port_range".as_slice()),
+        ] {
+            assert_eq!(kind.sys_directory(), (parent, child, name));
+        }
     }
-}
-
-#[cfg(test)]
-#[test]
-fn sysctl_nodes_have_distinct_inodes_and_root_write_policy() {
-    for (kind, ino) in
-        [(ProcKind::Sys, 7), (ProcKind::SysNet, 8), (ProcKind::SysIpv4, 9), (ProcKind::LocalPortRange, 10)]
-    {
-        assert_eq!(kind.ino(), ino);
-        assert!(kind.cacheable());
-        assert!(kind.is_live(|_| false, |_, _| false));
-        if kind == ProcKind::LocalPortRange {
-            assert_eq!(kind.inode_type(), InodeType::File);
-            assert_eq!(kind.mode(), 0o644);
-            assert_eq!(kind.write_policy(), WritePolicy::SkipRoMount);
-        } else {
-            assert_eq!(kind.inode_type(), InodeType::Dir);
-            assert_eq!(kind.mode(), 0o555);
+    #[test]
+    fn sysctl_nodes_have_distinct_inodes_and_root_write_policy() {
+        for (kind, ino) in
+            [(ProcKind::Sys, 7), (ProcKind::SysNet, 8), (ProcKind::SysIpv4, 9), (ProcKind::LocalPortRange, 10)]
+        {
+            assert_eq!(kind.ino(), ino);
+            assert!(kind.cacheable());
+            assert!(kind.is_live(|_| false, |_, _| false));
+            if kind == ProcKind::LocalPortRange {
+                assert_eq!(kind.inode_type(), InodeType::File);
+                assert_eq!(kind.mode(), 0o644);
+                assert_eq!(kind.write_policy(), WritePolicy::SkipRoMount);
+            } else {
+                assert_eq!(kind.inode_type(), InodeType::Dir);
+                assert_eq!(kind.mode(), 0o555);
+            }
         }
     }
 }

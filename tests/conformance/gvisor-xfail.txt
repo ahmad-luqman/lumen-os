@@ -28,8 +28,11 @@
 #   The native baseline runs each case in a fresh network namespace
 #   (`unshare --net`), whereas Lumen runs all cases against one shared loopback
 #   stack in a single boot (one boot per case is too slow). Before each case,
-#   the guest runner resets ip_local_port_range to 32768 60999 if present, so
-#   MaybeLimitEphemeralPorts changes cannot leak into later cases or binaries.
+#   the guest runner rotates the default minimum by 64 ports (441 windows),
+#   keeping maximum 60999, if ip_local_port_range exists. The narrowed 51-port
+#   windows avoid immediate cross-case TIME_WAIT collisions; this does not
+#   clear shared state and wraps after 441 cases. Reset failure is a runner
+#   error. An absent sysctl is left absent.
 #   Cases that fail
 #   only because of loopback state left behind by an earlier case (such as
 #   occupied ports or TIME_WAIT sockets) belong here as `flaky` or `fail`
@@ -210,15 +213,6 @@ socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForc
 socket_ip_udp_loopback_test:AllUDPSockets/AllSocketPairTest.SetSocketRecvBufForceWithoutCapability/5 # unshare(CLONE_NEWUSER) ENOSYS and no capset capability drop until M11 #540
 socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/0 # IPv6 PayloadTooBig expects an IPV6_RECVERR error-queue message; no socket error queue yet #544
 socket_ip_udp_loopback_test:AllUDPSockets/UDPSocketPairTest.PayloadTooBig/3 # IPv6 PayloadTooBig expects an IPV6_RECVERR error-queue message; no socket error queue yet #544
-socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Close/3 # TCP persistent-listener loop in the 50-port range runs out of recycled loopback ports (failed in two local runs; TIME-WAIT reuse after 1 s, tcp_tw_reuse=2) #545
-socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Close/4 # TCP persistent-listener loop in the 50-port range runs out of recycled loopback ports (failed in two local runs; TIME-WAIT reuse after 1 s, tcp_tw_reuse=2) #545
-socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.Close/5 # TCP persistent-listener loop in the 50-port range runs out of recycled loopback ports (failed in two local runs; TIME-WAIT reuse after 1 s, tcp_tw_reuse=2) #545
-socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/3 flaky # TCP persistent-listener loop in the 50-port range: passes or runs out of recycled loopback ports depending on TIME-WAIT reuse timing (passed in one local run, failed in the next) #545
-socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/4 flaky # TCP persistent-listener loop in the 50-port range: passes or runs out of recycled loopback ports depending on TIME-WAIT reuse timing (passed in one local run, failed in the next) #545
-socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseFirst/5 flaky # TCP persistent-listener loop in the 50-port range: passes or runs out of recycled loopback ports depending on TIME-WAIT reuse timing (passed in one local run, failed in the next) #545
-socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/3 flaky # TCP persistent-listener loop in the 50-port range: passes or runs out of recycled loopback ports depending on TIME-WAIT reuse timing (passed in one local run, failed in the next) #545
-socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/4 # TCP persistent-listener loop in the 50-port range runs out of recycled loopback ports (failed in two local runs; TIME-WAIT reuse after 1 s, tcp_tw_reuse=2) #545
-socket_stress_test:AllConnectedSockets/PersistentListenerConnectStressTest.ShutdownCloseSecond/5 # TCP persistent-listener loop in the 50-port range runs out of recycled loopback ports (failed in two local runs; TIME-WAIT reuse after 1 s, tcp_tw_reuse=2) #545
 socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/0 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
 socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/1 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547
 socket_unix_dgram_local_test:DgramUnixSockets/UnixNonStreamSocketPairTest.FragmentedRecvMsg/10 skip # needs SO_SNDBUF 4198400; design pins wmem_max to Linux v6.12 default 212992 #547

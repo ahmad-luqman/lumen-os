@@ -99,17 +99,17 @@ fn local_port_range_changes_and_exhaustion_errors() {
             s.connect(id, IpEndpoint::new(addr(v6), 1234), Some(prep(budget())), at(0)),
             Err(NetError::AddrNotAvail)
         );
-        for (min, max) in [(0, 50), (50, 49)] {
+        for (min, max) in [(0, 50), (1023, 40050), (40050, 40049)] {
             assert_eq!(s.set_local_port_range(min, max), Err(NetError::Inval));
             assert_eq!(s.local_port_range(), (40000, 40001));
         }
         s.set_local_port_range(65535, 65535).unwrap();
         s.bind(id, BindReq::default(), Preps::None, at(0)).unwrap();
         assert_eq!(s.local_endpoint(id).unwrap().port, 65535);
-        s.set_local_port_range(1, 1).unwrap();
+        s.set_local_port_range(1024, 1024).unwrap();
         let id = s.open(family, Proto::Tcp).unwrap();
         s.bind(id, BindReq::default(), Preps::None, at(0)).unwrap();
-        assert_eq!(s.local_endpoint(id).unwrap().port, 1);
+        assert_eq!(s.local_endpoint(id).unwrap().port, 1024);
     }
 }
 
@@ -139,7 +139,7 @@ fn tcp_pair_exhaustion_reaches_bind_even_with_an_odd_port_range() {
             s.close(l, false, at(now));
             assert!(pairs.len() <= 5);
         }
-        assert!(pairs.len() >= 2);
+        assert_eq!(pairs.len(), 3);
         for (c, a) in pairs {
             s.close(c, true, at(now));
             s.close(a, true, at(now));
@@ -150,10 +150,17 @@ fn tcp_pair_exhaustion_reaches_bind_even_with_an_odd_port_range() {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CloseMode {
+    Simultaneous,
+    ClientFirst,
+    ServerFirst,
+}
+
 #[test]
 fn persistent_tcp_listener_recycles_closed_connections_in_a_small_range() {
     for address in tcp_addresses() {
-        for close_mode in 0..3 {
+        for close_mode in [CloseMode::Simultaneous, CloseMode::ClientFirst, CloseMode::ServerFirst] {
             let mut s = stack();
             let b = budget();
             let mut now = 0;
@@ -166,26 +173,22 @@ fn persistent_tcp_listener_recycles_closed_connections_in_a_small_range() {
                 let mut result = s.connect(c, remote, Some(prep(b)), at(now));
                 if result == Err(NetError::AddrNotAvail) {
                     // Same retry interval as NewSocketSleep in gVisor.
-                    assert_ne!(close_mode, 2, "server closes first, so client ports must be free");
+                    assert_ne!(close_mode, CloseMode::ServerFirst, "server closes first, so client ports must be free");
                     retries += 1;
                     now += 1500;
                     steps(&mut s, &mut now, 1);
                     result = s.connect(c, remote, Some(prep(b)), at(now));
                 }
-                assert_eq!(result, Err(NetError::InProgress), "{address:?} mode={close_mode}");
+                assert_eq!(result, Err(NetError::InProgress), "{address:?} mode={close_mode:?}");
                 assert!((40000..=40003).contains(&s.local_endpoint(c).unwrap().port));
                 steps(&mut s, &mut now, 16);
                 let (a, _) = s.accept(l).unwrap();
-                for (owner, iface, count) in s.shortfalls().to_vec() {
-                    for _ in 0..count {
-                        s.refill(owner, iface, prepare_tcp(b, BufSizes::default()).unwrap(), at(now)).unwrap();
-                    }
-                }
-                if close_mode == 0 {
+                refill(&mut s, b, BufSizes::default(), at(now));
+                if close_mode == CloseMode::Simultaneous {
                     s.close(c, false, at(now));
                     s.close(a, false, at(now));
                 } else {
-                    let (first, second) = if close_mode == 1 { (c, a) } else { (a, c) };
+                    let (first, second) = if close_mode == CloseMode::ClientFirst { (c, a) } else { (a, c) };
                     s.shutdown(first, Shut::RdWr, at(now)).unwrap();
                     steps(&mut s, &mut now, 16);
                     s.shutdown(second, Shut::RdWr, at(now)).unwrap();
@@ -194,7 +197,7 @@ fn persistent_tcp_listener_recycles_closed_connections_in_a_small_range() {
                 }
                 steps(&mut s, &mut now, 16);
             }
-            if close_mode != 2 {
+            if close_mode != CloseMode::ServerFirst {
                 assert!(retries > 0);
             }
             s.close(l, false, at(now));
@@ -219,4 +222,63 @@ fn ephemeral_range_is_shared_across_v4_v6_and_mapped_sockets() {
         let id = s.open(Family::of(address), Proto::Tcp).unwrap();
         assert_eq!(s.bind(id, BindReq::default(), Preps::None, at(0)), Err(NetError::AddrInUse));
     }
+}
+
+#[test]
+fn udp_autobind_exhaustion_is_eagain() {
+    for v6 in [false, true] {
+        let mut s = stack();
+        let b = budget();
+        s.set_local_port_range(40000, 40000).unwrap();
+        bind_udp(&mut s, b, None, 40000, v6);
+        let remote = IpEndpoint::new(addr(v6), 1234);
+        let c = s.open(Family::of(remote.addr), Proto::Udp).unwrap();
+        assert_eq!(s.connect(c, remote, Some(ConnectPrep::Udp(udp(b))), at(0)), Err(NetError::WouldBlock));
+        let c = s.open(Family::of(remote.addr), Proto::Udp).unwrap();
+        let mut preps = [udp(b), udp(b)].into_iter();
+        assert_eq!(s.send(c, b"x", Some(remote), Preps::Udp(&mut preps), at(0)), Err(NetError::WouldBlock));
+    }
+}
+
+#[test]
+fn tcp_connect_uses_the_last_and_only_free_candidate() {
+    let mut s = stack();
+    let b = budget();
+    s.set_local_port_range(40000, 40002).unwrap();
+    for port in 40000..40002 {
+        let c = s.open(Family::V4, Proto::Tcp).unwrap();
+        s.bind(c, BindReq { port, ..BindReq::default() }, Preps::None, at(0)).unwrap();
+    }
+    let c = connect(&mut s, b, IpEndpoint::new(addr(false), 1234), 0);
+    assert_eq!(s.local_endpoint(c).unwrap().port, 40002);
+    // A one-port inclusive range must also visit its sole candidate.
+    let mut s = stack();
+    s.set_local_port_range(40002, 40002).unwrap();
+    let c = connect(&mut s, b, IpEndpoint::new(addr(false), 1234), 0);
+    assert_eq!(s.local_endpoint(c).unwrap().port, 40002);
+}
+
+#[test]
+fn ethernet_time_wait_cannot_recycle_after_one_second() {
+    let (mut client, mut server, _, _) = wire_stacks();
+    let b = budget();
+    let remote = IpEndpoint::new(IpAddress::v4(10, 0, 0, 2), 1234);
+    let l = listener(&mut server, b, Some(remote.addr), false, false, remote.port, 1);
+    client.set_local_port_range(40000, 40000).unwrap();
+    let c = connect(&mut client, b, remote, 0);
+    let mut now = 0;
+    wire_steps(&mut client, &mut server, &mut now, 32);
+    let (a, _) = server.accept(l).unwrap();
+    client.shutdown(c, Shut::Wr, at(now)).unwrap();
+    wire_steps(&mut client, &mut server, &mut now, 16);
+    server.shutdown(a, Shut::Wr, at(now)).unwrap();
+    client.close(c, false, at(now));
+    server.close(a, false, at(now));
+    wire_steps(&mut client, &mut server, &mut now, 32);
+    assert_eq!(client.socket_count(), 0);
+    assert_eq!(client.port_count(), 1);
+    now += 1500;
+    wire_steps(&mut client, &mut server, &mut now, 1);
+    let c = client.open(Family::V4, Proto::Tcp).unwrap();
+    assert_eq!(client.connect(c, remote, Some(prep(b)), at(now)), Err(NetError::AddrNotAvail));
 }

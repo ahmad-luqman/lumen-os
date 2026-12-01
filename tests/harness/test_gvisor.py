@@ -1933,6 +1933,26 @@ def test_xfail_and_run_invariants_and_compare_not_run():
     assert "not run: eventfd_test:E.Unrun" in problems
 
 
+def test_guest_case_port_windows_rotate_within_default_range():
+    minimum, maximum = gvisor_guest.DEFAULT_LOCAL_PORT_RANGE
+    windows = (maximum - minimum - 50) // 64 + 1
+    body = gvisor_guest.GUEST_RUNNER_SCRIPT.split("        CASE)\n", 1)[1].split(
+        "            ;;", 1
+    )[0]
+    command = (
+        'run_cmd() { echo "$port_min"; }; case_index=0; i=0; while [ "$i" -le '
+        + str(windows)
+        + " ]; do\n"
+        + body
+        + "\ni=$((i + 1)); done"
+    )
+    result = subprocess.run(["/bin/sh", "-c", command], capture_output=True, text=True, check=True)
+    starts = [int(port) for port in result.stdout.splitlines()]
+    assert starts == [minimum + 64 * (index % windows) for index in range(windows + 1)]
+    assert all(port + 50 <= maximum for port in starts)
+    assert len(set(starts[:-1])) == windows
+
+
 def test_guest_case_command_resets_ephemeral_ports(tmp_path):
     # Exercise the existing per-case shell tail without requiring host job control.
     command = gvisor_guest.GUEST_RUNNER_SCRIPT.split(
@@ -1941,7 +1961,8 @@ def test_guest_case_command_resets_ephemeral_ports(tmp_path):
     port_range = tmp_path / "ip_local_port_range"
     command = command.replace("/proc/sys/net/ipv4/ip_local_port_range", str(port_range))
     port_range.write_text("40000 40050\n")
-    for _ in range(2):
+    for index in range(2):
+        min_port = gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[0] + 64 * index
         result = subprocess.run(
             [
                 "/bin/sh",
@@ -1950,6 +1971,7 @@ def test_guest_case_command_resets_ephemeral_ports(tmp_path):
                 "gvisor-pgid",
                 "unused",
                 "CASE",
+                str(min_port),
                 "/bin/cat",
                 str(port_range),
             ],
@@ -1957,14 +1979,24 @@ def test_guest_case_command_resets_ephemeral_ports(tmp_path):
             text=True,
             check=True,
         )
-        assert result.stdout == "32768 60999\n"
+        assert result.stdout == f"{min_port} {gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[1]}\n"
         port_range.write_text("40000 40050\n")
     port_range.unlink()
     subprocess.run(
-        ["/bin/sh", "-c", command, "gvisor-pgid", "unused", "CASE", "/bin/sh", "-c", ":"],
+        ["/bin/sh", "-c", command, "gvisor-pgid", "unused", "CASE", "32768", "/bin/sh", "-c", ":"],
         check=True,
     )
     assert not port_range.exists()
+
+    port_range.mkdir()
+    failed = subprocess.run(
+        ["/bin/sh", "-c", command, "gvisor-pgid", "unused", "CASE", "32768", "/bin/true"],
+        check=False,
+        capture_output=True,
+        text=True,
+    )
+    assert failed.returncode == 125
+    assert "gvisor-runner: port range reset failed" in failed.stdout
 
 
 def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(tmp_path):
@@ -2141,7 +2173,10 @@ def test_guest_runner_script_kills_forked_children_caps_output_and_checks_pgid(t
     assert "GVISOR_END tok-4 0 0" in proc.stdout
     assert "GVISOR_END tok-6 0 0" in proc.stdout
     assert "GVISOR_END tok-7 0 0" in proc.stdout
-    assert seen_ranges.read_text().splitlines() == ["32768 60999"] * 6
+    assert seen_ranges.read_text().splitlines() == [
+        f"{gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[0] + 64 * i} {gvisor_guest.DEFAULT_LOCAL_PORT_RANGE[1]}"
+        for i in range(6)
+    ]
     assert next_saw.read_text().strip() == "0", "forked child survived into E.Next"
 
     # Extract E.Verbose's frame and prove output was capped yet gtest still parses PASS.

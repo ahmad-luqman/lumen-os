@@ -75,11 +75,11 @@ pub fn bind_udp(s: &mut Stack<Wire>, b: &'static Budget, address: Option<IpAddre
     .unwrap();
     id
 }
-pub fn refill(s: &mut Stack<Wire>, b: &'static Budget) {
+pub fn refill(s: &mut Stack<Wire>, b: &'static Budget, sizes: BufSizes, now: Instant) {
     let needs = s.shortfalls().to_vec();
     for (id, iface, n) in needs {
         for _ in 0..n {
-            s.refill(id, iface, prepare_tcp(b, sizes()).unwrap(), Instant::ZERO).unwrap();
+            s.refill(id, iface, prepare_tcp(b, sizes).unwrap(), now).unwrap();
         }
     }
 }

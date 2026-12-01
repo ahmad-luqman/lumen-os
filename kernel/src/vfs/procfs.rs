@@ -467,7 +467,7 @@ impl VfsInode for ProcfsInode {
                 }
             },
             ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 => {
-                let (parent, child, child_name) = sys_directory(self.kind);
+                let (parent, child, child_name) = self.kind.sys_directory();
                 let proc_kind = match name {
                     b"." => self.kind,
                     b".." => parent,
@@ -592,7 +592,7 @@ impl VfsInode for ProcfsInode {
                 }
             }
             ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 => {
-                let (parent, child, name) = sys_directory(self.kind);
+                let (parent, child, name) = self.kind.sys_directory();
                 entries.extend((0u64..).zip([
                     dir_entry(self.kind, "."),
                     dir_entry(parent, ".."),
@@ -742,13 +742,14 @@ impl VfsInode for ProcfsInode {
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
         match self.kind {
             ProcKind::LocalPortRange => {
-                // Linux's default sysctl_writes_strict ignores nonzero offsets.
-                if offset != 0 {
-                    return Ok(buf.len());
+                let ([min, max], consumed) = lumen_vfs::procfs::parse_local_port_range(buf, offset)?;
+                if min.is_none() && max.is_none() {
+                    return Ok(consumed);
                 }
-                let (min, max) = lumen_vfs::procfs::parse_local_port_range(buf)?;
+                let (old_min, old_max) = crate::net::stack::NetStack::get().local_port_range();
+                let (min, max) = (min.unwrap_or(old_min), max.unwrap_or(old_max));
                 crate::net::stack::NetStack::get().set_local_port_range(min, max).map_err(|_| VfsError::Inval)?;
-                Ok(buf.len())
+                Ok(consumed)
             }
             // Linux v6.12 `kernel/user_namespace.c::proc_uid_map_write` /
             // `proc_gid_map_write`: pins the user namespace at open and
@@ -1566,15 +1567,6 @@ crate::ktest!(
     }
 );
 
-fn sys_directory(kind: ProcKind) -> (ProcKind, ProcKind, &'static [u8]) {
-    match kind {
-        ProcKind::Sys => (ProcKind::Root, ProcKind::SysNet, b"net"),
-        ProcKind::SysNet => (ProcKind::Sys, ProcKind::SysIpv4, b"ipv4"),
-        ProcKind::SysIpv4 => (ProcKind::SysNet, ProcKind::LocalPortRange, b"ip_local_port_range"),
-        _ => unreachable!(),
-    }
-}
-
 crate::ktest!(
     fn procfs_local_port_range_read_write_and_einval() {
         use crate::kassert_eq;
@@ -1597,9 +1589,22 @@ crate::ktest!(
             let mut buf = [0; 32];
             let n = file.read_at(0, &mut buf).map_err(|_| "read range")?;
             kassert_eq!(&buf[..n], b"40000\t40050\n");
+            kassert_eq!(file.write_at(11, b"45000 45050"), Ok(11));
+            kassert_eq!(file.write_at(1, b"invalid"), Ok(7));
+            kassert_eq!(file.write_at(0, b"1023 40050"), Err(VfsError::Inval));
+            kassert_eq!(file.write_at(0, b"+40000"), Err(VfsError::Inval));
+            kassert_eq!(file.write_at(0, b"50000"), Err(VfsError::Inval));
             kassert_eq!(file.write_at(0, b"50000 40000"), Err(VfsError::Inval));
             kassert_eq!(file.read_at(0, &mut buf).map_err(|_| "read range")?, n);
             kassert_eq!(&buf[..n], b"40000\t40050\n");
+            kassert_eq!(file.write_at(0, b"40001"), Ok(5));
+            kassert_eq!(file.read_at(0, &mut buf).map_err(|_| "read single")?, n);
+            kassert_eq!(&buf[..n], b"40001\t40050\n");
+            kassert_eq!(file.write_at(0, b"40002 40052 extra"), Ok(12));
+            kassert_eq!(file.read_at(0, &mut buf).map_err(|_| "read short")?, n);
+            kassert_eq!(&buf[..n], b"40002\t40052\n");
+            // Lumen has no non-root process credentials yet (linux/syscall/stat.rs
+            // ROOT_ID). Host VFS tests exercise non-root EACCES through check_access.
             Ok(())
         })();
         file.write_at(0, &original[..n]).map_err(|_| "restore range")?;

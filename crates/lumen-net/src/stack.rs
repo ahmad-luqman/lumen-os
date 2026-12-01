@@ -780,10 +780,11 @@ impl<D: NetDevice> Stack<D> {
                 }
             }
         }
-        let bound = self
-            .ports
-            .bind(id, proto, req)
-            .map_err(|err| if err == NetError::AddrNotAvail { NetError::AddrInUse } else { err })?;
+        let bound = self.ports.bind(id, proto, req).map_err(|err| match (err, explicit, proto) {
+            (NetError::AddrNotAvail, true, _) => NetError::AddrInUse,
+            (NetError::AddrNotAvail, false, Proto::Udp | Proto::IcmpEcho { .. }) => NetError::WouldBlock,
+            _ => err,
+        })?;
         for (i, p) in prepared.iter_mut().enumerate() {
             if let Some(p) = p {
                 let ok = configure_datagram(p, proto, bound, i, self.entry(id)?.options.ttl).is_ok();
@@ -837,6 +838,43 @@ impl<D: NetDevice> Stack<D> {
         let req = e.bound.port_bound().ok_or(NetError::Inval)?;
         configure_datagram(&mut prep, e.proto, req, i, e.options.ttl)?;
         self.install_datagram(id, i, prep)
+    }
+    fn autobind_tcp(
+        &mut self,
+        id: SockId,
+        mut req: Bound,
+        local: IpAddress,
+        remote: IpEndpoint,
+        iface: IfaceId,
+        now: Instant,
+    ) -> Result<Bound, NetError> {
+        req.addr = Some(local);
+        self.ports.prepare_connect(req);
+        let (min, max) = self.ports.local_port_range();
+        // Only retired, quiescent loopback tuples qualify for early recycling.
+        // This FIFO analogue of tcp_tw_reuse=2 does not use TCP timestamps.
+        let cutoff =
+            (iface == IfaceId::Lo && self.lo.queued() == 0).then_some(now + TIME_WAIT - Duration::from_secs(1));
+        for _ in min..=max {
+            let port = self.ports.connect_candidate();
+            let tuple = Tuple { local: IpEndpoint::new(local, port), remote };
+            if tuple.local == tuple.remote || self.ports.connect_excluded(port) {
+                continue;
+            }
+            // bind_connect excludes the forward live tuple; tcp_tuple_in_use
+            // checks the resolved tuple again before installation.
+            // The reverse check is defence in depth: LAST_ACK normally keeps
+            // the forward TIME-WAIT socket live until its ACK drains the FIFO.
+            let reusable_before = cutoff.filter(|_| {
+                !self.ports.tcp_port_used(port) || !self.tcp_live_tuple_in_use(iface.index(), tuple.reversed(), now)
+            });
+            match self.ports.bind_connect(id, req, tuple, reusable_before) {
+                Ok(bound) => return Ok(bound),
+                Err(NetError::AddrNotAvail) => continue,
+                Err(err) => return Err(err),
+            }
+        }
+        Err(NetError::AddrNotAvail)
     }
     /// Starts TCP nonblocking connection or selects a datagram peer; wrong preparation kinds give Inval.
     pub fn connect(
@@ -899,32 +937,7 @@ impl<D: NetDevice> Stack<D> {
                 None => {
                     let req = Bound::new(BindReq::default(), v6, e.options.v6only);
                     let local = self.iface_addr(iface, remote.addr.is_ipv6()).ok_or(NetError::AddrNotAvail)?;
-                    let (min, max) = self.ports.local_port_range();
-                    let mut chosen = None;
-                    for _ in min..=max {
-                        let port = self.ports.connect_candidate();
-                        let tuple = Tuple { local: IpEndpoint::new(local, port), remote };
-                        if tuple.local == tuple.remote || self.tcp_live_tuple_in_use(i, tuple, now) {
-                            continue;
-                        }
-                        // Our loopback FIFO cannot retain delayed packets once drained.
-                        // Recycle only retired tuples with neither endpoint still live,
-                        // after a one-second quiet interval. External connections and
-                        // explicit binds retain the full TIME-WAIT guard (no timestamps).
-                        let recycle = iface == IfaceId::Lo
-                            && self.lo.queued() == 0
-                            && !self.tcp_live_tuple_in_use(i, tuple.reversed(), now);
-                        let cutoff = recycle.then_some(now + TIME_WAIT - Duration::from_secs(1));
-                        match self.ports.bind_connect(id, req, tuple, cutoff) {
-                            Ok(req) => {
-                                chosen = Some(req);
-                                break;
-                            }
-                            Err(NetError::AddrNotAvail) => continue,
-                            Err(err) => return Err(err),
-                        }
-                    }
-                    chosen.ok_or(NetError::AddrNotAvail)?
+                    self.autobind_tcp(id, req, local, remote, iface, now)?
                 }
             };
             let s = self.interfaces[i].as_mut().unwrap();
@@ -4077,5 +4090,71 @@ mod datagram_metadata_tests {
                 Some(DatagramMeta { destination: dst, spec_dst: Ipv4Address::UNSPECIFIED, ifindex: 1, tos })
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod time_wait_reuse_tests {
+    use super::*;
+    use smoltcp::phy::TxToken;
+
+    #[test]
+    fn queued_loopback_segment_prevents_early_reuse() {
+        let b = alloc::boxed::Box::leak(alloc::boxed::Box::new(Budget::new(1024 * 1024)));
+        let sizes = BufSizes { rx: 4096, tx: 4096 };
+        let mut s =
+            Stack::<diagnostic_tests::Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 545)
+                .unwrap();
+        let remote = IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 1234);
+        let l = s.open(Family::V4, Proto::Tcp).unwrap();
+        s.bind(
+            l,
+            BindReq { addr: Some(remote.addr), port: remote.port, ..BindReq::default() },
+            Preps::None,
+            Instant::ZERO,
+        )
+        .unwrap();
+        let mut pool = [prepare_tcp(b, sizes).unwrap()].into_iter();
+        s.listen(l, 0, sizes, &mut pool, Instant::ZERO).unwrap();
+        s.set_local_port_range(40000, 40000).unwrap();
+        let c = s.open(Family::V4, Proto::Tcp).unwrap();
+        assert_eq!(
+            s.connect(c, remote, Some(ConnectPrep::Tcp(prepare_tcp(b, sizes).unwrap())), Instant::ZERO),
+            Err(NetError::InProgress)
+        );
+        let mut now = 0;
+        let step = |s: &mut Stack<diagnostic_tests::Device>, now: &mut i64| {
+            for _ in 0..16 {
+                let _ = s.poll_round(Instant::from_millis(*now));
+                *now += 1;
+            }
+        };
+        step(&mut s, &mut now);
+        let (a, _) = s.accept(l).unwrap();
+        s.shutdown(c, Shut::Wr, Instant::from_millis(now)).unwrap();
+        step(&mut s, &mut now);
+        s.shutdown(a, Shut::Wr, Instant::from_millis(now)).unwrap();
+        s.close(c, false, Instant::from_millis(now));
+        s.close(a, false, Instant::from_millis(now));
+        step(&mut s, &mut now);
+        assert_eq!(s.socket_count(), 0); // consumed listener pool; client reservation survives
+        assert_eq!(s.port_count(), 2);
+        now += 1500;
+        step(&mut s, &mut now);
+        // Queue a segment without stepping ingress. Its contents are immaterial:
+        // no pending frame may be bypassed by the early-reuse policy.
+        s.lo.transmit(Instant::from_millis(now)).unwrap().consume(40, |frame| frame.fill(0));
+        assert_eq!(s.lo_queued(), 1);
+        let c = s.open(Family::V4, Proto::Tcp).unwrap();
+        assert_eq!(
+            s.connect(c, remote, Some(ConnectPrep::Tcp(prepare_tcp(b, sizes).unwrap())), Instant::from_millis(now)),
+            Err(NetError::AddrNotAvail)
+        );
+        step(&mut s, &mut now);
+        assert_eq!(s.lo_queued(), 0);
+        assert_eq!(
+            s.connect(c, remote, Some(ConnectPrep::Tcp(prepare_tcp(b, sizes).unwrap())), Instant::from_millis(now)),
+            Err(NetError::InProgress)
+        );
     }
 }

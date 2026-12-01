@@ -4657,7 +4657,11 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     existing 10-second expiry. Connect autobind shares ports between distinct
     four-tuples. Retired loopback tuples can be recycled after one second,
     only with an empty loopback FIFO and neither endpoint still live; this
-    uses Lumen's synchronous FIFO guarantee rather than TCP timestamps.
+    is an analogue of Linux `tcp_tw_reuse=2`, using Lumen's synchronous FIFO
+    guarantee. Linux instead checks `tw_ts_recent_stamp` and skips FIN_WAIT2
+    substates. `bind_connect` owns tuple conflicts; the caller owns this
+    loopback-only policy. Empty candidates bypass tuple scans, and overlapping
+    explicit-bind/listener exclusions are computed once per connect.
     All families use the same range and cursor; dual-stack reserves once.
   - A blocking connect waits until Established (0) or an error.
   - A non-blocking one returns `-EINPROGRESS`. Completion shows as
@@ -14443,7 +14447,7 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     in a fresh network namespace with `lo` up, as root (as gVisor's runner
     does, and as a Lumen boot starts clean). A shared namespace isn't enough on
     Linux: gVisor's stress tests, run as root, shrink `ip_local_port_range` to
-    about 50 ports and never restore it (`socket_util.cc`'s
+    51 ports (min..min+50) and never restore it (`socket_util.cc`'s
     `MaybeLimitEphemeralPorts`), and in run 46084838419 that failed 1,028 later
     TCP cases' `bind` with `EADDRINUSE`. The report records the uid, euid and
     capability masks, the mode, the netns, the zig version and the kernel, and
@@ -14451,21 +14455,30 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     a network namespace each) and root. On Lumen, booting once per case is too
     slow, so D4 runs all cases of a shard in one boot against one shared
     loopback stack. Before each case (including retries), the guest runner
-    writes `32768 60999` to `/proc/sys/net/ipv4/ip_local_port_range` if it
-    exists, in the existing per-case shell command. This prevents
-    `MaybeLimitEphemeralPorts` changes from leaking across cases or binaries,
-    mirroring the native per-case netns default with one write per case.
+    rotates the default minimum as `32768 + 64 * (case_index % 441)`, keeping
+    maximum 60999, before writing `/proc/sys/net/ipv4/ip_local_port_range` if
+    present. Each narrowed 51-port window stays inside the default range and
+    is disjoint from the preceding 440 windows. Retries advance the index too.
+    This approximates fresh per-case netns port availability without claiming
+    to clear shared network state; windows wrap after 441 cases. A failed
+    reset exits 125 and is reported as a runner isolation error, never a test
+    result. An absent sysctl is left absent.
     Cases that fail only from cross-case loopback state (ports,
     `TIME_WAIT`) take `flaky` or `fail` entries in `gvisor-xfail.txt` naming
     that interference with a tracking issue.
   - **#545 socket stress:** `MaybeLimitEphemeralPorts` now has a writable
     `/proc/sys/net/ipv4/ip_local_port_range` (root-owned `0644`, `min\tmax\n`).
     The shared IPv4/IPv6 TCP/UDP `PortTable` range defaults to 32768..=60999;
-    writes validate two endpoints in 1..=65535 with min <= max, accepting
-    same parity as Linux v6.12 does. Lumen has no configurable privileged-port
-    floor, so permits the full requested range. gVisor uses nports 50 (min..min+50),
-    i.e. 51 inclusive ports. Explicit `bind(0)` exhaustion returns `EADDRINUSE`;
-    connect autobind retains `EADDRNOTAVAIL`.
+    writes validate 1024 <= min <= max <= 65535 (Linux's default
+    `sysctl_ip_prot_sock` floor), accepting same parity. One value updates
+    only min; additional tokens after two endpoints produce a short write.
+    Linux v6.12 `proc_get_long` parses base 0 (decimal, octal, hexadecimal)
+    and rejects `+N`. Nonzero-offset writes return the supplied byte count
+    but leave state unchanged. Parsing only supplies endpoints; `PortTable`
+    validates the range and clamps only allocation cursors outside it.
+    gVisor uses nports 50 (min..min+50), i.e. 51 inclusive ports.
+    Explicit `bind(0)`/listen exhaustion returns `EADDRINUSE`; TCP connect
+    autobind returns `EADDRNOTAVAIL`, UDP/ICMP autobind `EAGAIN` (`inet_autobind`).
     Linux v6.12 `inet_csk_find_open_port` uses `relax=false`: SO_REUSEADDR
     alone does not allow bind(0) to select an overlapping TIME-WAIT port.
     Lumen keeps that bind default; Linux's opt-in `ip_autobind_reuse` fallback is
@@ -14473,8 +14486,11 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     `TCPResetDuringClose` retains the budget limitation: 100 concurrent pairs
     plus overlapping backlog-5 LISTEN pools exceed 32 MiB, modelled by
     `concurrent_listener_pools_exhaust_budget_and_refund_on_close`; no exact
-    guest failing syscall is inferred. Remaining `socket_stress_test` failures
-    will be described from the lead's gVisor run; expectations await that run.
+    guest failing syscall is inferred. The nine remaining `socket_stress_test`
+    failures all occurred at iteration 0 in about 6 ms: the listener's own
+    bind(0) hit TIME-WAIT claims left by the preceding TCP case in the same
+    32768..32818 window. Rotating the default minimum prevents that immediate
+    cross-case collision; the nine expectation reasons await the lead's rerun.
     `SendCredsRacesWithPeerReap` times out even under the 60 s unlisted watchdog
     locally (TCG); KVM throughput is unmeasured and a stall is not excluded.
   - **The image:** D4 runs on its own small image, `make rootfs-gvisor`
