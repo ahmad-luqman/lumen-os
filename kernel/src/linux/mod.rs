@@ -289,14 +289,77 @@ pub const M9_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_epoll_pwait2, "epoll_pwait2"),
 ];
 
-/// Look up the name of an M6, M7, M8 or M9 Linux x86-64 syscall by number.
-pub fn syscall_name(nr: u32) -> Option<&'static str> {
+/// The 23 new M10 syscall numbers, with their implementing issues (#595).
+pub const M10_SYSCALLS: &[(u32, &str)] = &[
+    (general::__NR_mremap, "mremap"),                       // B1 (#596)
+    (general::__NR_getrlimit, "getrlimit"),                 // B3 (#598)
+    (general::__NR_getgroups, "getgroups"),                 // B3 (#598)
+    (general::__NR_setgroups, "setgroups"),                 // B3 (#598)
+    (general::__NR_mlock, "mlock"),                         // B1 (#596)
+    (general::__NR_munlock, "munlock"),                     // B1 (#596)
+    (general::__NR_mlockall, "mlockall"),                   // B1 (#596)
+    (general::__NR_munlockall, "munlockall"),               // B1 (#596)
+    (general::__NR_setrlimit, "setrlimit"),                 // B3 (#598)
+    (general::__NR_inotify_init, "inotify_init"),           // C1 (#601)
+    (general::__NR_inotify_add_watch, "inotify_add_watch"), // C1 (#601)
+    (general::__NR_inotify_rm_watch, "inotify_rm_watch"),   // C1 (#601)
+    (general::__NR_splice, "splice"),                       // C2 (#602)
+    (general::__NR_tee, "tee"),                             // C2 (#602)
+    (general::__NR_vmsplice, "vmsplice"),                   // C2 (#602)
+    (general::__NR_fallocate, "fallocate"),                 // C2 (#602)
+    (general::__NR_inotify_init1, "inotify_init1"),         // C1 (#601)
+    (general::__NR_preadv, "preadv"),                       // C2 (#602)
+    (general::__NR_pwritev, "pwritev"),                     // C2 (#602)
+    (general::__NR_memfd_create, "memfd_create"),           // B2 (#597)
+    (general::__NR_mlock2, "mlock2"),                       // B1 (#596)
+    (general::__NR_preadv2, "preadv2"),                     // C2 (#602)
+    (general::__NR_pwritev2, "pwritev2"),                   // C2 (#602)
+];
+
+/// Names for deliberately unsupported runtime probes and syscall families.
+const ENOSYS_BY_DECISION_NAMES: &[(u32, &str)] = &[
+    (general::__NR_membarrier, "membarrier"),
+    (general::__NR_clone3, "clone3"),
+    (general::__NR_execveat, "execveat"),
+    (general::__NR_futex_waitv, "futex_waitv"),
+    (general::__NR_sched_setparam, "sched_setparam"),
+    (general::__NR_sched_getparam, "sched_getparam"),
+    (general::__NR_sched_setscheduler, "sched_setscheduler"),
+    (general::__NR_sched_getscheduler, "sched_getscheduler"),
+    (general::__NR_sched_get_priority_max, "sched_get_priority_max"),
+    (general::__NR_sched_get_priority_min, "sched_get_priority_min"),
+    (general::__NR_sched_rr_get_interval, "sched_rr_get_interval"),
+    (general::__NR_signalfd, "signalfd"),
+    (general::__NR_signalfd4, "signalfd4"),
+    (general::__NR_times, "times"),
+    (general::__NR_io_uring_setup, "io_uring_setup"),
+    (general::__NR_io_uring_enter, "io_uring_enter"),
+    (general::__NR_io_uring_register, "io_uring_register"),
+    (general::__NR_pidfd_open, "pidfd_open"),
+    (general::__NR_pidfd_send_signal, "pidfd_send_signal"),
+    (general::__NR_pidfd_getfd, "pidfd_getfd"),
+    (general::__NR_rseq, "rseq"),
+    (general::__NR_userfaultfd, "userfaultfd"),
+    (general::__NR_pkey_mprotect, "pkey_mprotect"),
+    (general::__NR_pkey_alloc, "pkey_alloc"),
+    (general::__NR_pkey_free, "pkey_free"),
+];
+
+/// Look up a Linux x86-64 syscall in the implemented M6 through M10 tables only.
+pub fn implemented_syscall_name(nr: u32) -> Option<&'static str> {
     M6_SYSCALLS
         .iter()
         .chain(M7_SYSCALLS)
         .chain(M8_SYSCALLS)
         .chain(M9_SYSCALLS)
+        .chain(M10_SYSCALLS)
         .find_map(|&(num, name)| (num == nr).then_some(name))
+}
+
+/// Look up the name of an M6 through M10 or by-decision ENOSYS Linux x86-64 syscall by number.
+pub fn syscall_name(nr: u32) -> Option<&'static str> {
+    implemented_syscall_name(nr)
+        .or_else(|| ENOSYS_BY_DECISION_NAMES.iter().find_map(|&(num, name)| (num == nr).then_some(name)))
 }
 
 /// Copy an ASCII string into a fixed-size NUL-terminated `c_char` field,
@@ -349,11 +412,12 @@ pub fn log_abi_summary() {
     let mods = modules::list();
     log::debug!(
         target: "linux",
-        "abi: {} M6 syscalls, {} M7, {} M8, {} M9 (#{uname_nr} {uname_name}: {} {} {}, -ENOSYS={}), {} boot module(s)",
+        "abi: {} M6 syscalls, {} M7, {} M8, {} M9, {} M10 (#{uname_nr} {uname_name}: {} {} {}, -ENOSYS={}), {} boot module(s)",
         M6_SYSCALLS.len(),
         M7_SYSCALLS.len(),
         M8_SYSCALLS.len(),
         M9_SYSCALLS.len(),
+        M10_SYSCALLS.len(),
         read_uts_field(&uts.sysname),
         read_uts_field(&uts.release),
         read_uts_field(&uts.machine),
@@ -560,6 +624,7 @@ crate::ktest!(
         crate::kassert_eq!(expected_syscalls.len(), 30);
         for &(actual, spec_nr, name) in expected_syscalls {
             crate::kassert_eq!(actual, spec_nr);
+            crate::kassert_eq!(implemented_syscall_name(spec_nr), Some(name));
             crate::kassert_eq!(syscall_name(spec_nr), Some(name));
         }
         crate::kassert_eq!(syscall_name(u32::MAX), None);
@@ -701,10 +766,12 @@ crate::ktest!(
         crate::kassert_eq!(m7_rows.len(), M7_SYSCALLS.len());
         for &(nr, name) in m6_rows {
             crate::kassert_eq!(tables_of(nr), (true, false, false, false));
+            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         for &(nr, name) in m7_rows {
             crate::kassert_eq!(tables_of(nr), (false, true, false, false));
+            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         // No number twice: with the lengths above, `M7_SYSCALLS` is exactly
@@ -855,7 +922,7 @@ crate::ktest!(
             (302, "prlimit64"),
         ];
         let m7_rows: &[(u32, &str)] = &[(72, "fcntl"), (73, "flock"), (76, "truncate"), (77, "ftruncate")];
-        let enosys_rows: &[(u32, u32)] = &[(324, general::__NR_membarrier)];
+        let enosys_rows: &[(u32, u32, &str)] = &[(324, general::__NR_membarrier, "membarrier")];
         let m8_rows: &[(u32, &str)] = &[
             (7, "poll"),
             (15, "rt_sigreturn"),
@@ -922,24 +989,29 @@ crate::ktest!(
         crate::kassert_eq!(m8_rows.len(), M8_SYSCALLS.len());
         for &(nr, name) in m6_rows {
             crate::kassert_eq!(tables_of(nr), (true, false, false, false));
+            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         for &(nr, name) in m7_rows {
             crate::kassert_eq!(tables_of(nr), (false, true, false, false));
+            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         for &(nr, name) in m8_rows {
             crate::kassert_eq!(tables_of(nr), (false, false, true, false));
+            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
-        for &(spec_nr, actual) in enosys_rows {
+        for &(spec_nr, actual, name) in enosys_rows {
             crate::kassert_eq!(actual, spec_nr);
             crate::kassert_eq!(tables_of(spec_nr), (false, false, false, false));
-            crate::kassert_eq!(syscall_name(spec_nr), None);
+            crate::kassert_eq!(implemented_syscall_name(spec_nr), None);
+            crate::kassert_eq!(syscall_name(spec_nr), Some(name));
         }
         // `sendfile` was `-ENOSYS` in M8 and moved to `M9_SYSCALLS` in M9 (C7).
         crate::kassert_eq!(general::__NR_sendfile, 40);
         crate::kassert_eq!(tables_of(40), (false, false, false, true));
+        crate::kassert_eq!(implemented_syscall_name(40), Some("sendfile"));
         crate::kassert_eq!(syscall_name(40), Some("sendfile"));
         // No number twice: with the lengths above, `M8_SYSCALLS` is exactly
         // the 60 rows.
@@ -948,22 +1020,28 @@ crate::ktest!(
         }
         //    The other `-ENOSYS` decisions (section 8, "Stays `-ENOSYS` in
         //    M8"): no table has them either.
-        for nr in [
-            general::__NR_clone3,
-            general::__NR_execveat,
-            general::__NR_futex_waitv,
-            general::__NR_sched_setparam,
-            general::__NR_sched_getparam,
-            general::__NR_sched_setscheduler,
-            general::__NR_sched_getscheduler,
-            general::__NR_sched_get_priority_max,
-            general::__NR_sched_get_priority_min,
-            general::__NR_sched_rr_get_interval,
-            general::__NR_signalfd,
-            general::__NR_signalfd4,
-            general::__NR_times,
+        for (nr, name) in [
+            (general::__NR_clone3, "clone3"),
+            (general::__NR_execveat, "execveat"),
+            (general::__NR_futex_waitv, "futex_waitv"),
+            (general::__NR_sched_setparam, "sched_setparam"),
+            (general::__NR_sched_getparam, "sched_getparam"),
+            (general::__NR_sched_setscheduler, "sched_setscheduler"),
+            (general::__NR_sched_getscheduler, "sched_getscheduler"),
+            (general::__NR_sched_get_priority_max, "sched_get_priority_max"),
+            (general::__NR_sched_get_priority_min, "sched_get_priority_min"),
+            (general::__NR_sched_rr_get_interval, "sched_rr_get_interval"),
+            (general::__NR_signalfd, "signalfd"),
+            (general::__NR_signalfd4, "signalfd4"),
+            (general::__NR_times, "times"),
         ] {
-            crate::kassert_eq!(syscall_name(nr), None);
+            crate::kassert_eq!(implemented_syscall_name(nr), None);
+            crate::kassert_eq!(syscall_name(nr), Some(name));
+        }
+        // Every diagnostic-only name must remain absent from all M6–M10 tables.
+        for &(nr, name) in ENOSYS_BY_DECISION_NAMES {
+            crate::kassert_eq!(implemented_syscall_name(nr), None);
+            crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         crate::kassert_eq!(general::__NR_clone3, 435);
         crate::kassert_eq!(general::__NR_execveat, 322);
@@ -1325,9 +1403,11 @@ crate::ktest!(
         crate::kassert_eq!(M9_SYSCALLS.len(), 36);
         crate::kassert_eq!(m9_rows.len(), M9_SYSCALLS.len());
         crate::kassert_eq!(tables_of(228), (true, false, false, false));
+        crate::kassert_eq!(implemented_syscall_name(228), Some("clock_gettime"));
         crate::kassert_eq!(syscall_name(228), Some("clock_gettime"));
         for &(nr, name) in m9_rows {
             crate::kassert_eq!(tables_of(nr), (false, false, false, true));
+            crate::kassert_eq!(implemented_syscall_name(nr), Some(name));
             crate::kassert_eq!(syscall_name(nr), Some(name));
         }
         // No duplicate numbers in `M9_SYSCALLS`.
@@ -1336,11 +1416,14 @@ crate::ktest!(
         }
         // Section 8 "Stays `-ENOSYS` in M9": M9's additions and re-checked rows
         // (M8's other `-ENOSYS` decisions are pinned in `m8_abi_constants_match_spec`).
-        for &(spec_nr, actual) in
-            &[(282, general::__NR_signalfd), (289, general::__NR_signalfd4), (324, general::__NR_membarrier)]
-        {
+        for &(spec_nr, actual, name) in &[
+            (282, general::__NR_signalfd, "signalfd"),
+            (289, general::__NR_signalfd4, "signalfd4"),
+            (324, general::__NR_membarrier, "membarrier"),
+        ] {
             crate::kassert_eq!(actual, spec_nr);
-            crate::kassert_eq!(syscall_name(spec_nr), None);
+            crate::kassert_eq!(implemented_syscall_name(spec_nr), None);
+            crate::kassert_eq!(syscall_name(spec_nr), Some(name));
         }
         crate::kassert_eq!(general::membarrier_cmd::MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED as u32, 0x10);
 
@@ -1797,38 +1880,3 @@ crate::ktest!(
         Ok(())
     }
 );
-
-/// Every syscall in the M10 design table, including extensions of existing calls.
-/// Each row names its implementing issue; new numbers start as ENOSYS stubs (#595).
-pub const M10_SYSCALLS: &[(u32, &str)] = &[
-    (general::__NR_mremap, "mremap"),                       // B1 (#596)
-    (general::__NR_madvise, "madvise"),                     // B1 (#596)
-    (general::__NR_getitimer, "getitimer"),                 // B4 (#599)
-    (general::__NR_setitimer, "setitimer"),                 // B4 (#599)
-    (general::__NR_sendfile, "sendfile"),                   // C2 (#602)
-    (general::__NR_fcntl, "fcntl"),                         // B2 (#597)
-    (general::__NR_getrlimit, "getrlimit"),                 // B3 (#598)
-    (general::__NR_getgroups, "getgroups"),                 // B3 (#598)
-    (general::__NR_setgroups, "setgroups"),                 // B3 (#598)
-    (general::__NR_mlock, "mlock"),                         // B1 (#596)
-    (general::__NR_munlock, "munlock"),                     // B1 (#596)
-    (general::__NR_mlockall, "mlockall"),                   // B1 (#596)
-    (general::__NR_munlockall, "munlockall"),               // B1 (#596)
-    (general::__NR_setrlimit, "setrlimit"),                 // B3 (#598)
-    (general::__NR_inotify_init, "inotify_init"),           // C1 (#601)
-    (general::__NR_inotify_add_watch, "inotify_add_watch"), // C1 (#601)
-    (general::__NR_inotify_rm_watch, "inotify_rm_watch"),   // C1 (#601)
-    (general::__NR_splice, "splice"),                       // C2 (#602)
-    (general::__NR_tee, "tee"),                             // C2 (#602)
-    (general::__NR_vmsplice, "vmsplice"),                   // C2 (#602)
-    (general::__NR_fallocate, "fallocate"),                 // C2 (#602)
-    (general::__NR_inotify_init1, "inotify_init1"),         // C1 (#601)
-    (general::__NR_preadv, "preadv"),                       // C2 (#602)
-    (general::__NR_pwritev, "pwritev"),                     // C2 (#602)
-    (general::__NR_prlimit64, "prlimit64"),                 // B3 (#598)
-    (general::__NR_memfd_create, "memfd_create"),           // B2 (#597)
-    (general::__NR_mlock2, "mlock2"),                       // B1 (#596)
-    (general::__NR_copy_file_range, "copy_file_range"),     // C2 (#602)
-    (general::__NR_preadv2, "preadv2"),                     // C2 (#602)
-    (general::__NR_pwritev2, "pwritev2"),                   // C2 (#602)
-];

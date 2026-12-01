@@ -3,6 +3,7 @@
 
 use super::at::{self, Dirfd, Fd, Mode, UserPath, UserPtr};
 use super::fd::vfs;
+use super::not_implemented;
 use super::{copy_pod_to_user, finish};
 use crate::linux::{errno, general, pipe, process};
 use crate::user::CopyError;
@@ -92,4 +93,29 @@ fn mknodat(dirfd: Dirfd, path: UserPtr, mode: Mode, dev: u32) -> Result<u64, u32
     let start = at::start_dir(dirfd, &path)?;
     start.mknod(&path, inode_type, mode, DevId(u64::from(dev)))?;
     Ok(0)
+}
+
+/// `splice(fd_in, off_in, fd_out, off_out, len, flags)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_splice(
+    _fd_in: Fd,
+    _off_in: UserPtr,
+    _fd_out: Fd,
+    _off_out: UserPtr,
+    _len: usize,
+    _flags: u32,
+) -> u64 {
+    not_implemented(general::__NR_splice)
+}
+
+/// `tee(fd_in, fd_out, len, flags)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_tee(_fd_in: Fd, _fd_out: Fd, _len: usize, _flags: u32) -> u64 {
+    not_implemented(general::__NR_tee)
+}
+
+/// `vmsplice(fd, iov, nr_segs, flags)`: M10 stub, replaced by C2 (#602).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_vmsplice(_fd: Fd, _iov: UserPtr, _nr_segs: usize, _flags: u32) -> u64 {
+    not_implemented(general::__NR_vmsplice)
 }

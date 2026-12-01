@@ -60,6 +60,20 @@ impl FromReg for u64 {
     }
 }
 
+/// A signed 64-bit file offset.
+impl FromReg for i64 {
+    fn from_reg(reg: u64) -> Self {
+        reg as i64
+    }
+}
+
+/// A native x86-64 size.
+impl FromReg for usize {
+    fn from_reg(reg: u64) -> Self {
+        reg as usize
+    }
+}
+
 /// An `unsigned int` (`uid_t`, `gid_t`, `lseek`'s `whence`, `fcntl`'s and
 /// `flock`'s `cmd`, `getdents64`'s `count`, `statx`'s `mask`).
 impl FromReg for u32 {

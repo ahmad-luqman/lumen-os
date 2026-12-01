@@ -64,8 +64,9 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use lumen_vfs::{AccessMode, DevId, InodeType};
 use lumen_vm::PAGE_SIZE;
 
-use super::at::{Fd, reg};
+use super::at::{Fd, UserPtr, reg};
 use super::neg_errno;
+use super::not_implemented;
 use crate::linux::{errno, general};
 use crate::mm::user_vm::{MappedFile, Sharing, map_place, prot_from_linux};
 use crate::sched;
@@ -342,3 +343,51 @@ fn madvise(addr: u64, len_in: u64, advice: i32) -> Result<(), u32> {
 
 #[cfg(feature = "ktest")]
 mod tests;
+
+/// `mremap(old_address, old_size, new_size, flags, new_address)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_mremap(
+    _old_address: UserPtr,
+    _old_size: usize,
+    _new_size: usize,
+    _flags: u64,
+    _new_address: UserPtr,
+) -> u64 {
+    not_implemented(general::__NR_mremap)
+}
+
+/// `mlock(start, len)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_mlock(_start: UserPtr, _len: usize) -> u64 {
+    not_implemented(general::__NR_mlock)
+}
+
+/// `munlock(start, len)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_munlock(_start: UserPtr, _len: usize) -> u64 {
+    not_implemented(general::__NR_munlock)
+}
+
+/// `mlockall(flags)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_mlockall(_flags: u32) -> u64 {
+    not_implemented(general::__NR_mlockall)
+}
+
+/// `munlockall()`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_munlockall() -> u64 {
+    not_implemented(general::__NR_munlockall)
+}
+
+/// `mlock2(start, len, flags)`: M10 stub, replaced by B1 (#596).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_mlock2(_start: UserPtr, _len: usize, _flags: u32) -> u64 {
+    not_implemented(general::__NR_mlock2)
+}
+
+/// `memfd_create(name, flags)`: M10 stub, replaced by B2 (#597).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_memfd_create(_name: UserPtr, _flags: u32) -> u64 {
+    not_implemented(general::__NR_memfd_create)
+}

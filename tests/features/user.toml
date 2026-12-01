@@ -319,7 +319,7 @@ tests = [
 ]
 
 [[feature]]
-name = "M10 B0 syscall skeleton (#595): every design row and owner, new-number ENOSYS stubs, preserved existing handlers, and census coverage including deliberate ENOSYS probes"
+name = "M10 syscall table (#595): the 23 new numbers dispatched with their owners, the by-decision -ENOSYS calls named in logs, and census coverage"
 milestone = "M10"
 tests = [
     "harness:test_syscalls::test_m10_table_covers_the_census",

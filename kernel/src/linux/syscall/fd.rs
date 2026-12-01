@@ -18,6 +18,7 @@ use alloc::vec::Vec;
 use super::at::{self, Dirfd, Fd, Mode, UserPath, UserPtr};
 #[cfg(feature = "ktest")]
 use super::neg_errno;
+use super::not_implemented;
 use super::{
     MAX_SINGLE_IO, copy_iovecs, copy_pod_from_user, copy_pod_to_user, finish, read_into_user, write_from_user,
 };
@@ -1937,3 +1938,27 @@ crate::ktest!(
         Ok(())
     }
 );
+
+/// `inotify_init()`: M10 stub, replaced by C1 (#601).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_inotify_init() -> u64 {
+    not_implemented(general::__NR_inotify_init)
+}
+
+/// `inotify_init1(flags)`: M10 stub, replaced by C1 (#601).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_inotify_init1(_flags: u32) -> u64 {
+    not_implemented(general::__NR_inotify_init1)
+}
+
+/// `inotify_add_watch(fd, pathname, mask)`: M10 stub, replaced by C1 (#601).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_inotify_add_watch(_fd: Fd, _pathname: UserPtr, _mask: u32) -> u64 {
+    not_implemented(general::__NR_inotify_add_watch)
+}
+
+/// `inotify_rm_watch(fd, wd)`: M10 stub, replaced by C1 (#601).
+/// Returns ENOSYS without accessing user memory or changing process state.
+pub(super) fn sys_inotify_rm_watch(_fd: Fd, _wd: i32) -> u64 {
+    not_implemented(general::__NR_inotify_rm_watch)
+}
