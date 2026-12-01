@@ -145,54 +145,6 @@ socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceF
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/7 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/8 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/9 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlFailsForUnsupported/9 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetCongestionControlSucceedsForSupported/9 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionLargeReadBuffer/9 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/0 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/1 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/10 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/11 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/2 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/3 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/4 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/5 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/6 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/7 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/8 # TCP-level option #542
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SetGetTCPCongestionShortReadBuffer/9 # TCP-level option #542
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/0 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/1 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/10 timeout # splice(2) is ENOSYS #535

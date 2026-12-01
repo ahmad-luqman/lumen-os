@@ -76,6 +76,8 @@ pub const TCP_INFO: i32 = 11;
 pub const TCP_INFO_LEN: usize = 248;
 pub const TCP_QUICKACK: i32 = 12;
 pub const TCP_CONGESTION: i32 = 13;
+/// Congestion-control name buffer size (`include/net/tcp.h`, Linux v6.12).
+pub const TCP_CA_NAME_MAX: usize = 16;
 pub const TCP_USER_TIMEOUT: i32 = 18;
 pub const TCP_ULP: i32 = 31;
 pub const TCP_FASTOPEN_KEY: i32 = 33;

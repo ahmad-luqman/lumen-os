@@ -46,6 +46,8 @@ use core::fmt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u32)]
 pub enum Errno {
+    /// `ENOENT` (2): unknown congestion-control algorithm.
+    NoEnt = linux_raw_sys::errno::ENOENT,
     /// `EINVAL` (22): invalid length, malformed header, or invalid family/argument.
     Inval = linux_raw_sys::errno::EINVAL,
     /// `EDOM` (33): timeout `tv_usec` outside `0..1_000_000`.
@@ -57,6 +59,7 @@ pub enum Errno {
 }
 
 impl Errno {
+    pub const ENOENT: Self = Self::NoEnt;
     pub const EINVAL: Self = Self::Inval;
     pub const EDOM: Self = Self::Dom;
     pub const ENOPROTOOPT: Self = Self::NoProtoOpt;
@@ -71,6 +74,7 @@ impl Errno {
 impl fmt::Display for Errno {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
+            Self::NoEnt => "ENOENT",
             Self::Inval => "EINVAL",
             Self::Dom => "EDOM",
             Self::NoProtoOpt => "ENOPROTOOPT",

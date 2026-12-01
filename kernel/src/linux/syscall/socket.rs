@@ -1038,6 +1038,9 @@ fn do_setsockopt(fd: Fd, level: i32, name: i32, val: UserPtr, len: i32) -> Resul
         return Err(errno::ENOPROTOOPT);
     }
     let opt = SockOpt::from_raw(level, name);
+    if opt == Ok(SockOpt::TcpCongestion) && sock.kind() != SockKind::Stream {
+        return Err(errno::ENOPROTOOPT);
+    }
     if sock.kind() == SockKind::Stream {
         match opt {
             Ok(SockOpt::IpAddMembership) => return Err(errno::EPROTO),
@@ -1052,7 +1055,17 @@ fn do_setsockopt(fd: Fd, level: i32, name: i32, val: UserPtr, len: i32) -> Resul
             // Membership copies ip_mreq at lengths 8..11, ip_mreqn at >=12.
             // Invalid short fixed-size values fail without touching user memory.
             let copy_len = opt.kind().copy_len(len).ok_or(errno::EINVAL)?;
-            if copy_len != 0 {
+            if opt == SockOpt::TcpCongestion {
+                // Linux strncpy_from_sockptr stops at NUL. Do not fault on
+                // inaccessible bytes after it; the remaining name stays zero.
+                for (offset, byte) in buf[..copy_len].iter_mut().enumerate() {
+                    let addr = val.addr().checked_add(offset as u64).ok_or(errno::EFAULT)?;
+                    copy_from_user(core::slice::from_mut(byte), addr).map_err(CopyError::to_errno)?;
+                    if *byte == 0 {
+                        break;
+                    }
+                }
+            } else if copy_len != 0 {
                 copy_from_user(&mut buf[..copy_len], val.addr()).map_err(CopyError::to_errno)?;
             }
             copy_len

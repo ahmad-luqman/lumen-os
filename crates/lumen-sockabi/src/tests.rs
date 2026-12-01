@@ -919,12 +919,9 @@ fn option_table_decodes_m9_census_get_only_string_and_ip_byte_options() {
     }
 
     // String options skip the optlen < 4 check and return ENOPROTOOPT at any length.
-    for (level, optname) in [
-        (SOL_SOCKET, abi::SO_BINDTODEVICE),
-        (IPPROTO_TCP, abi::TCP_CONGESTION),
-        (IPPROTO_TCP, abi::TCP_ULP),
-        (IPPROTO_TCP, abi::TCP_FASTOPEN_KEY),
-    ] {
+    for (level, optname) in
+        [(SOL_SOCKET, abi::SO_BINDTODEVICE), (IPPROTO_TCP, abi::TCP_ULP), (IPPROTO_TCP, abi::TCP_FASTOPEN_KEY)]
+    {
         for len in 0..=4 {
             assert_eq!(
                 decode_opt(level, optname, &vec![b'a'; len]),

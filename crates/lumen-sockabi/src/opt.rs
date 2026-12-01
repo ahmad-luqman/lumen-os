@@ -5,7 +5,7 @@
 //!   `sock_get_timeout`):
 //!   - `optlen < 4` returns `EINVAL` before get-only or unknown options return
 //!     `ENOPROTOOPT`, except for string options (`SO_BINDTODEVICE`,
-//!     `TCP_CONGESTION`, `TCP_ULP`, `TCP_FASTOPEN_KEY`), which return
+//!     `TCP_ULP`, `TCP_FASTOPEN_KEY`), which return
 //!     `ENOPROTOOPT` at any length.
 //!   - Get-only options (`SO_TYPE`, `SO_ERROR`, `SO_PEERCRED`, `SO_SNDLOWAT`,
 //!     `SO_ACCEPTCONN`, `SO_PROTOCOL`, `SO_DOMAIN`) return `ENOPROTOOPT` from
@@ -19,7 +19,9 @@
 //!     encode back as `{0, 0}`.
 //! - `net/ipv4/tcp.c` (`do_tcp_setsockopt`, `do_tcp_getsockopt`):
 //!   - `optlen < 4` returns `EINVAL` on set before unknown options return
-//!     `ENOPROTOOPT` (string options skipped as above).
+//!     `ENOPROTOOPT` (string options skipped as above). `TCP_CONGESTION`
+//!     instead requires positive optlen, reads up to 15 bytes through the first
+//!     NUL, and returns `ENOENT` for unknown names. GET pads the name to 16 bytes.
 //!   - In Linux v6.12, `do_tcp_getsockopt` rejects negative `optlen` with
 //!     `EINVAL` before `min_t`, so [`check_optlen`] applies to `SOL_SOCKET`,
 //!     `IPPROTO_IP`, and `IPPROTO_TCP`.
@@ -53,11 +55,12 @@ use crate::abi::{
     SO_ACCEPTCONN, SO_BINDTODEVICE, SO_BROADCAST, SO_DEBUG, SO_DOMAIN, SO_DONTROUTE, SO_ERROR, SO_KEEPALIVE, SO_LINGER,
     SO_NO_CHECK, SO_OOBINLINE, SO_PASSCRED, SO_PEERCRED, SO_PROTOCOL, SO_RCVBUF, SO_RCVBUFFORCE, SO_RCVLOWAT,
     SO_RCVTIMEO_NEW, SO_RCVTIMEO_OLD, SO_REUSEADDR, SO_REUSEPORT, SO_SNDBUF, SO_SNDBUFFORCE, SO_SNDLOWAT,
-    SO_SNDTIMEO_NEW, SO_SNDTIMEO_OLD, SO_TYPE, SOL_RAW, SOL_SOCKET, TCP_CONGESTION, TCP_CORK, TCP_FASTOPEN_KEY,
-    TCP_INFO, TCP_INFO_LEN, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG, TCP_NODELAY,
-    TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT, TCP_WINDOW_CLAMP, TIMEVAL_LEN, UCRED_LEN,
+    SO_SNDTIMEO_NEW, SO_SNDTIMEO_OLD, SO_TYPE, SOL_RAW, SOL_SOCKET, TCP_CA_NAME_MAX, TCP_CONGESTION, TCP_CORK,
+    TCP_FASTOPEN_KEY, TCP_INFO, TCP_INFO_LEN, TCP_KEEPCNT, TCP_KEEPIDLE, TCP_KEEPINTVL, TCP_LINGER2, TCP_MAXSEG,
+    TCP_NODELAY, TCP_QUICKACK, TCP_ULP, TCP_USER_TIMEOUT, TCP_WINDOW_CLAMP, TIMEVAL_LEN, UCRED_LEN,
 };
 use crate::cmsg::Ucred;
+use lumen_net::TcpCongestion;
 
 /// Largest encoded option value produced by [`write_opt`].
 pub const MAX_OPT_LEN: usize = TCP_INFO_LEN;
@@ -84,6 +87,7 @@ pub fn encode_tcp_info(info: lumen_net::TcpInfo) -> [u8; TCP_INFO_LEN] {
 
 const _: () = {
     assert!(MAX_OPT_LEN >= OptKind::TcpInfo.size());
+    assert!(MAX_OPT_LEN >= OptKind::TcpCongestion.size());
     assert!(MAX_OPT_LEN >= OptKind::Int.size());
     assert!(MAX_OPT_LEN >= OptKind::Membership.size());
     assert!(MAX_OPT_LEN >= OptKind::IntOrByte.size());
@@ -536,6 +540,8 @@ pub enum OptKind {
     Membership,
     /// Get-only Linux v6.12 TCP diagnostics.
     TcpInfo,
+    /// TCP congestion name: up to 15 input bytes, 16 padded output bytes.
+    TcpCongestion,
 }
 
 impl OptKind {
@@ -543,6 +549,7 @@ impl OptKind {
     /// Membership lengths 8..11 copy ip_mreq; >=12 copy ip_mreqn.
     pub fn copy_len(self, len: usize) -> Option<usize> {
         match self {
+            Self::TcpCongestion if len > 0 => Some(len.min(TCP_CA_NAME_MAX - 1)),
             Self::Membership if len >= 12 => Some(12),
             Self::Membership if len >= 8 => Some(8),
             Self::IntOrByte if len < 4 => Some(usize::from(len != 0)),
@@ -562,6 +569,7 @@ impl OptKind {
             Self::Icmp6Filter => ICMP6_FILTER_LEN,
             Self::Membership => 12,
             Self::TcpInfo => TCP_INFO_LEN,
+            Self::TcpCongestion => TCP_CA_NAME_MAX,
         }
     }
 }
@@ -598,6 +606,8 @@ pub enum OptVal {
     Icmp6Filter([u8; ICMP6_FILTER_LEN]),
     /// Get-only Linux v6.12 `struct tcp_info` wire image.
     TcpInfo([u8; TCP_INFO_LEN]),
+    /// Validated, unrestricted congestion selection; transport behaviour is unchanged.
+    TcpCongestion(TcpCongestion),
 }
 
 impl OptVal {
@@ -656,6 +666,12 @@ impl OptVal {
         match kind {
             // decode_opt rejects get-only options first; direct callers also get an error.
             OptKind::TcpInfo => Err(Errno::ENOPROTOOPT),
+            OptKind::TcpCongestion => {
+                let len = kind.copy_len(bytes.len()).ok_or(Errno::EINVAL)?;
+                let bytes = &bytes[..len];
+                let end = bytes.iter().position(|&b| b == 0).unwrap_or(len);
+                TcpCongestion::from_name(&bytes[..end]).map(Self::TcpCongestion).ok_or(Errno::ENOENT)
+            }
             OptKind::Int => Self::int(bytes).map(Self::Int),
             OptKind::Membership => {
                 let &[a, b, c, d, e, f, g, h] = bytes.first_chunk::<8>().ok_or(Errno::EINVAL)?;
@@ -678,6 +694,7 @@ impl OptVal {
     pub const fn kind(&self) -> OptKind {
         match self {
             Self::TcpInfo(_) => OptKind::TcpInfo,
+            Self::TcpCongestion(_) => OptKind::TcpCongestion,
             Self::Int(_) => OptKind::Int,
             Self::Membership(_) => OptKind::Membership,
             Self::IntOrByte(_) => OptKind::IntOrByte,
@@ -733,6 +750,10 @@ pub fn write_opt(value: OptVal, optlen: usize) -> ([u8; MAX_OPT_LEN], usize) {
         // Membership is set-only and has no getsockopt reply.
         OptVal::Membership(_) => return (full, 0),
         OptVal::TcpInfo(bytes) => full[..TCP_INFO_LEN].copy_from_slice(&bytes),
+        OptVal::TcpCongestion(selection) => {
+            let name = selection.name();
+            full[..name.len()].copy_from_slice(name);
+        }
         OptVal::Int(v) | OptVal::IntOrByte(v) => full[0..4].copy_from_slice(&v.to_le_bytes()),
         OptVal::Linger(v) => full[0..LINGER_LEN].copy_from_slice(&v.to_bytes()),
         OptVal::Timeout(v) => full[0..TIMEVAL_LEN].copy_from_slice(&v.to_timeval().to_bytes()),
@@ -821,6 +842,8 @@ pub enum SockOpt {
     Ipv6RecvOrigDstAddr,
     // #543 / #542: get-only TCP diagnostics.
     TcpInfo,
+    /// TCP congestion name: up to 15 input bytes, 16 padded output bytes.
+    TcpCongestion,
 }
 
 impl SockOpt {
@@ -857,6 +880,7 @@ impl SockOpt {
             (SOL_SOCKET, SO_DOMAIN) => Ok(Self::Domain),
 
             (IPPROTO_TCP, TCP_INFO) => Ok(Self::TcpInfo),
+            (IPPROTO_TCP, TCP_CONGESTION) => Ok(Self::TcpCongestion),
             (IPPROTO_TCP, TCP_NODELAY) => Ok(Self::TcpNoDelay),
             (IPPROTO_TCP, TCP_MAXSEG) => Ok(Self::TcpMaxSeg),
             (IPPROTO_TCP, TCP_CORK) => Ok(Self::TcpCork),
@@ -935,6 +959,7 @@ impl SockOpt {
             Self::RcvTimeo | Self::SndTimeo => OptKind::Timeval,
             Self::PeerCred => OptKind::Ucred,
             Self::TcpInfo => OptKind::TcpInfo,
+            Self::TcpCongestion => OptKind::TcpCongestion,
             Self::Icmp6Filter => OptKind::Icmp6Filter,
             _ => OptKind::Int,
         }
@@ -942,18 +967,17 @@ impl SockOpt {
 }
 
 const fn is_string_opt(level: i32, optname: i32) -> bool {
-    matches!(
-        (level, optname),
-        (SOL_SOCKET, SO_BINDTODEVICE) | (IPPROTO_TCP, TCP_CONGESTION | TCP_ULP | TCP_FASTOPEN_KEY)
-    )
+    matches!((level, optname), (SOL_SOCKET, SO_BINDTODEVICE) | (IPPROTO_TCP, TCP_ULP | TCP_FASTOPEN_KEY))
 }
 
 /// Identify `(level, optname)` and decode its `setsockopt` wire value.
 ///
 /// Mirrors Linux v6.12 `net/core/sock.c` `sk_setsockopt`, `net/ipv4/tcp.c`
 /// `do_tcp_setsockopt`, and `net/ipv4/ip_sockglue.c` `do_ip_setsockopt`:
-/// - String options (`SO_BINDTODEVICE`, `TCP_CONGESTION`, `TCP_ULP`,
+/// - Unsupported string options (`SO_BINDTODEVICE`, `TCP_ULP`,
 ///   `TCP_FASTOPEN_KEY`) skip `optlen < 4` and return `ENOPROTOOPT` at any length.
+/// - `TCP_CONGESTION` requires at least one byte; matches the name before the
+///   first NUL in at most 15 bytes; unknown names return `ENOENT`.
 /// - On `SOL_SOCKET` and `IPPROTO_TCP`, `optlen < 4` returns `EINVAL` before
 ///   get-only (`!opt.settable()`) or unknown options return `ENOPROTOOPT`.
 /// - `IP_TTL` rejects `optlen == 0` with `EINVAL` (`if (optlen < 1)`), while
@@ -1550,5 +1574,77 @@ mod tcp_info_tests {
             assert_eq!(&out[..written], &bytes[..written]);
             assert!(out[written..].iter().all(|&v| v == 0));
         }
+    }
+}
+
+#[cfg(test)]
+mod tcp_congestion_tests {
+    use super::*;
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn SetCongestionControlSucceedsForSupported() {
+        assert_eq!(SockOpt::from_raw(IPPROTO_TCP, TCP_CONGESTION), Ok(SockOpt::TcpCongestion));
+        assert!(SockOpt::TcpCongestion.settable());
+        for (name, selection) in [
+            (&b"reno"[..], TcpCongestion::Reno),
+            (&b"cubic"[..], TcpCongestion::Cubic),
+            (&b"none"[..], TcpCongestion::None),
+        ] {
+            let expected = Ok((SockOpt::TcpCongestion, OptVal::TcpCongestion(selection)));
+            assert_eq!(decode_opt(IPPROTO_TCP, TCP_CONGESTION, name), expected);
+            let mut padded = [0; 32];
+            padded[..name.len()].copy_from_slice(name);
+            padded[name.len() + 1..].fill(0xff);
+            assert_eq!(decode_opt(IPPROTO_TCP, TCP_CONGESTION, &padded), expected);
+            let (out, len) = write_opt(OptVal::TcpCongestion(selection), 16);
+            assert_eq!(len, 16);
+            assert_eq!(&out[..name.len()], name);
+            assert!(out[name.len()..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn SetCongestionControlFailsForUnsupported() {
+        for bad in [&b"invalid_ca_cc"[..], b"", b"\0", b"Reno", b"ren", b"renoX", &[0xff; 32]] {
+            assert_eq!(
+                decode_opt(IPPROTO_TCP, TCP_CONGESTION, bad),
+                Err(if bad.is_empty() { Errno::EINVAL } else { Errno::ENOENT })
+            );
+        }
+        assert_eq!(Errno::ENOENT.to_errno(), 2);
+        for len in 0..=32 {
+            assert_eq!(OptKind::TcpCongestion.copy_len(len), if len == 0 { None } else { Some(len.min(15)) });
+        }
+        assert_eq!(OptKind::TcpCongestion.copy_len(usize::MAX), Some(15));
+        // A NUL outside the 15-byte input prefix cannot rescue an unknown name.
+        assert_eq!(decode_opt(IPPROTO_TCP, TCP_CONGESTION, b"123456789012345\0reno"), Err(Errno::ENOENT));
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn SetGetTCPCongestionShortReadBuffer() {
+        let expected = b"cubic\0\0\0\0\0\0\0\0\0\0\0";
+        let (opt, value) = decode_opt(IPPROTO_TCP, TCP_CONGESTION, b"cubic").unwrap();
+        for len in 0..16 {
+            let (out, written) = write_opt_for(opt, value, len);
+            assert_eq!(written, len);
+            assert_eq!(&out[..len], &expected[..len]);
+            assert!(out[len..].iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
+    #[allow(non_snake_case)]
+    fn SetGetTCPCongestionLargeReadBuffer() {
+        let (opt, value) = decode_opt(IPPROTO_TCP, TCP_CONGESTION, b"cubic").unwrap();
+        for len in [16, 17, 21, MAX_OPT_LEN, usize::MAX] {
+            let (out, written) = write_opt_for(opt, value, len);
+            assert_eq!(written, 16);
+            assert_eq!(&out[..16], b"cubic\0\0\0\0\0\0\0\0\0\0\0");
+            assert!(out[16..].iter().all(|&b| b == 0));
+        }
+        assert_eq!(check_optlen(-1), Err(Errno::EINVAL));
     }
 }
