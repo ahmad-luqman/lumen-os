@@ -780,9 +780,11 @@ impl<D: NetDevice> Stack<D> {
                 }
             }
         }
+        // Linux v6.12 net/ipv4/udp.c get_port failure reaches inet_autobind
+        // in net/ipv4/af_inet.c as -EAGAIN. Keep it distinct from backpressure.
         let bound = self.ports.bind(id, proto, req).map_err(|err| match (err, explicit, proto) {
             (NetError::AddrNotAvail, true, _) => NetError::AddrInUse,
-            (NetError::AddrNotAvail, false, Proto::Udp | Proto::IcmpEcho { .. }) => NetError::WouldBlock,
+            (NetError::AddrNotAvail, false, Proto::Udp | Proto::IcmpEcho { .. }) => NetError::PortsExhausted,
             _ => err,
         })?;
         for (i, p) in prepared.iter_mut().enumerate() {

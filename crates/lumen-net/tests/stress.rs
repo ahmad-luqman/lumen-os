@@ -225,18 +225,22 @@ fn ephemeral_range_is_shared_across_v4_v6_and_mapped_sockets() {
 }
 
 #[test]
-fn udp_autobind_exhaustion_is_eagain() {
+fn udp_autobind_exhaustion_is_distinct_from_backpressure() {
+    assert_eq!(NetError::PortsExhausted.to_errno(), Some(11));
     for v6 in [false, true] {
         let mut s = stack();
         let b = budget();
         s.set_local_port_range(40000, 40000).unwrap();
         bind_udp(&mut s, b, None, 40000, v6);
+        let explicit = s.open(Family::of(addr(v6)), Proto::Udp).unwrap();
+        let mut preps = [udp(b), udp(b)].into_iter();
+        assert_eq!(s.bind(explicit, BindReq::default(), Preps::Udp(&mut preps), at(0)), Err(NetError::AddrInUse));
         let remote = IpEndpoint::new(addr(v6), 1234);
         let c = s.open(Family::of(remote.addr), Proto::Udp).unwrap();
-        assert_eq!(s.connect(c, remote, Some(ConnectPrep::Udp(udp(b))), at(0)), Err(NetError::WouldBlock));
+        assert_eq!(s.connect(c, remote, Some(ConnectPrep::Udp(udp(b))), at(0)), Err(NetError::PortsExhausted));
         let c = s.open(Family::of(remote.addr), Proto::Udp).unwrap();
         let mut preps = [udp(b), udp(b)].into_iter();
-        assert_eq!(s.send(c, b"x", Some(remote), Preps::Udp(&mut preps), at(0)), Err(NetError::WouldBlock));
+        assert_eq!(s.send(c, b"x", Some(remote), Preps::Udp(&mut preps), at(0)), Err(NetError::PortsExhausted));
     }
 }
 

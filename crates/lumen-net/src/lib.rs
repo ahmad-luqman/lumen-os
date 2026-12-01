@@ -376,6 +376,8 @@ pub enum EthConfig {
 pub enum NetError {
     /// No progress is currently possible.
     WouldBlock,
+    /// The ephemeral port range has no free port for an automatic datagram bind.
+    PortsExhausted,
     /// A TCP connect has started.
     InProgress,
     /// The TCP connect is still in progress.
@@ -425,7 +427,7 @@ impl NetError {
     /// MSG_NOSIGNAL/SIGPIPE policy and returning EPIPE in the syscall layer.
     pub const fn to_errno(self) -> Option<u32> {
         Some(match self {
-            Self::WouldBlock => 11,
+            Self::WouldBlock | Self::PortsExhausted => 11,
             Self::InProgress => 115,
             Self::Already => 114,
             Self::IsConn => 106,
@@ -454,6 +456,7 @@ impl core::fmt::Display for NetError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let msg = match self {
             Self::WouldBlock => "operation would block",
+            Self::PortsExhausted => "ephemeral ports exhausted for automatic bind",
             Self::InProgress => "operation in progress",
             Self::Already => "operation already in progress",
             Self::IsConn => "socket already connected",

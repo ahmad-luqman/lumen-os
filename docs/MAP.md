@@ -73,6 +73,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   receive queues across SHUT_RD, applies TCP_LINGER2 to FIN-WAIT-2 orphans,
   and exposes `tcp_info` state/diagnostics (part of #542).
   #545 `tests/stress.rs` covers port-range exhaustion and socket budget recovery;
+  `NetError::PortsExhausted` preserves EAGAIN without retrying blocking datagram sends.
   see ARCHITECTURE section 15 for the fixes and remaining gVisor expectations.
   `tests/shutdown.rs` models the six named #543 cases with supplied
   time, both close orders, linger2 inheritance/deadlines and TCP_INFO states.

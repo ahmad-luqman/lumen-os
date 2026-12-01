@@ -73,6 +73,7 @@ impl IcmpState {
         };
         drop(opts);
         prepared_datagram(socket, |s, id| s.preps_needed(id, PrepFor::Bind(&req)), |s, id, p| s.bind(id, req, p, now()))
+            .map_err(net_errno)
     }
     pub(super) fn listen(&self, _socket: &InetSocket, _backlog: i32) -> Result<(), u32> {
         Err(errno::EOPNOTSUPP)

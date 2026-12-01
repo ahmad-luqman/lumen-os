@@ -452,6 +452,7 @@ tests = [
 name = "Runtime ephemeral port range sysctl and bind versus connect exhaustion (#545)"
 milestone = "M9"
 # local_port_range_changes_and_exhaustion_errors,
+# udp_autobind_exhaustion_is_distinct_from_backpressure,
 # autobind_exhaustion_is_eaddrnotavail_and_wrap_reuses_only_freed_ports,
 # ephemeral_bind_skips_time_wait_even_with_reuseaddr,
 # local_port_range_writes_validate_before_update.
@@ -459,4 +460,5 @@ tests = [
     "cargo:lumen-net",
     "cargo:lumen-vfs",
     "ktest:lumen_kernel::vfs::procfs::procfs_local_port_range_read_write_and_einval",
+    "ktest:lumen_kernel::net::inet::udp_blocking_send_autobind_exhaustion_returns_eagain",
 ]
