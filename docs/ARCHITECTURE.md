@@ -727,6 +727,9 @@ being read, and if the walk itself faults the report still ends properly.
 
 ### Per-process address spaces and user VM (M6 built, #233/#237; file-backed `mmap` designed in #246, its core built in #255 (the in-kernel API: `AddressSpace::mmap_file`, the fault paths, `invalidate_file_from`), the `mmap(fd)` and `msync` syscalls built in #255 too; `truncate`/`ftruncate` (#254's `meta` cluster) and `openat(O_TRUNC)` (#255) call `invalidate_file_from`; M7; CoW `fork` and shootdowns designed in #336, M8, below)
 
+**M10 (designed in #579):** `mremap`, `madvise`'s advice set, mlock accounting (`VmLck`), `VmPTE` and `RLIMIT_AS`/`RLIMIT_DATA` enforcement are specified in section 8's M10 subsection. B1 adds a flags field to `Vma` (`DONTFORK`, `LOCKED`) and per-mm counters (locked bytes, page-table frames), but no scaling change: A5 measured 32 GiB sparse reservations and 16,384 VMAs without trouble.
+
+
 Each user process owns an `AddressSpace` protected by a **sleeping,
 interrupt-enabled `SleepMutex`** (not an IRQ-off `SpinLock`—needed both for
 M7 blocking file-backed `#PF` I/O and to prevent M8 `TLB_SHOOTDOWN` IPI
@@ -1861,6 +1864,9 @@ weakening crash reporting or `make audit`.
      is unchanged by the fault-in).
 
 ### Signals: delivery, frames and `rt_sigreturn` (designed in #336, M8)
+
+**M10 (designed in #579):** section 8's M10 subsection adds CR0.AM (so #AC reaches the built `SIGBUS` mapping) and `ITIMER_VIRTUAL`/`ITIMER_PROF`, and measures the floating-point exception cases under KVM. The ucontext, FPU and fault mappings this section describes already meet the runtimes' needs.
+
 
 M6 stores `rt_sigaction`'s table and `rt_sigprocmask`'s mask and delivers
 nothing. M8 delivers (C5), interrupts waits (B2, C6) and turns ring-3
@@ -5311,7 +5317,7 @@ timers, allocation bounds and readiness wakes using made-up time.
 QEMU; real-hardware drivers (NVMe, AHCI, xHCI HID, a common NIC) in M12
 behind the same traits.
 
-## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450; capability namespaces M11)
+## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; capability namespaces M11)
 
 Lumen runs two kinds of user code:
 
@@ -5326,7 +5332,7 @@ Lumen runs two kinds of user code:
    namespaces and network allowlists, preserving Principle 2 (no ambient
    authority for agents) without requiring custom `libc` or runtime forks.
 
-### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450)
+### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450; M10 designed in #579)
 
 - **Register convention:** identical to Linux x86-64. Syscall number in `rax`;
   up to 6 arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` (`r10` replaces
@@ -5783,12 +5789,8 @@ nor that list.
 
 - **M9 (Networking & async I/O):** designed in #450, the next
   subsection.
-- **M10 (JIT VM & Tier-1 runtimes):** `mremap`, `madvise` (`MADV_DONTNEED`
-  and the rest; M9's C7 takes `MADV_FREE` for ruby's fibers),
-  `memfd_create`, `inotify_*`, writable `prlimit64` (every resource but
-  `RLIMIT_STACK`, enforced since C12, and `RLIMIT_NOFILE` and
-  `RLIMIT_NPROC`, since #435), and full `SIGURG`/`SIGSEGV` `ucontext_t` delivery (`sysinfo`
-  moved to M8 with #337's census).
+- **M10 (JIT VM & Tier-1 runtimes):** designed in #579, the subsection
+  after M9's.
 
 #### M9 sockets, `epoll`, `eventfd` and `timerfd` (designed in #450)
 
@@ -6163,6 +6165,324 @@ the rest:
 
 This list is B0's `ENOSYS_BY_DECISION` change (the census coverage check
 is described under "B0's stubs").
+
+#### M10 runtimes: VM, signals, limits, pressure, inotify and splice (designed in #579)
+
+The table is pinned from #580's census of the M10 gate workloads (go run,
+test and build with a `file://` GOPROXY module, a loopback `net/http`
+server and client; rustc and an offline `cargo build` with a vendored
+dependency, a proc-macro and a build script; node with a V8-heavy script,
+worker threads, WebAssembly, a loopback `http` server and an offline
+`npm install`; a C++20 multi-file build with `<thread>`, `<filesystem>`
+and `std::format`; 116 distinct syscalls, 807,804 calls;
+`tests/linux/m10-census.toml`, #579's updated A2 comment from census run 46561332416). It also covers the
+rest of each family that #582's gVisor mm/signal subset and the M10 gates
+exercise. Phase A's numbers are on #579:
+- A3: Linux feasibility of the four gate workloads (#581).
+- A4: the 17-binary gVisor subset, native 498 of 507 cases and Lumen 282 (#582).
+- A5: the KVM memory measurements (#583).
+
+lumen-inotify (#584) is the host-tested core the inotify issue wires in.
+
+**What the evidence says, and where it pushed the design.**
+
+- **Sparse reservations are not the risk.**
+  - The census's largest `PROT_NONE` reservation is 537,128,960 bytes (`none_length`), which matches Go's page-allocator summary reservation. Node is built without V8 pointer compression, so there is no cage. A3's sampled VmPeak (a lower bound) is 1.38 GiB for go and 1.17 GiB for node.
+  - **Not seen:** V8's WebAssembly guard regions. With the trap handler on, V8 reserves about 8–10 GiB of `PROT_NONE` per wasm memory. The census workload never created one, so D3's PR measures it, and the 4 GiB reservation test stays headroom until then.
+  - Lumen already reserves 32 GiB in 2 µs, and a fault costs about 1.6 µs flat from 2,048 to 16,384 VMAs (A5).
+  - So M10 changes no VM scaling (B1 adds VMA flags and per-mm counters, below).
+- **The page cache is the risk.**
+  - Today `ext4`'s cache is capped at a fixed 32 MiB soft and 64 MiB hard (`EXT4_SOFT_LIMIT_PAGES`), and `tmpfs` (`/tmp`) at a fixed 32 MiB quota. Both hold whatever the guest's size.
+  - A5 read 4.25 GiB through a 4 GiB guest at about 20 MB/s with `Cached` flat at 32 MiB, so a 4 GiB guest caches no more than a 2 GiB one.
+  - Compilers re-read headers and crates, so the cache must use the guest's memory.
+- **Signals are close.**
+  - `sigaction`, `sigprocmask`, `sigtimedwait` and `fault` (SIGSEGV with the ucontext RIP) pass.
+  - Five cases fail. Two are real gaps: CR0.AM is never set, and the CPU-time itimers are missing. Three are floating-point cases: TCG can't raise the SSE one, and the two x87 ones may be Lumen bugs (below).
+- **Lumen returns `-ENOSYS` or fails outright for:**
+  - `mremap` (0 of 34), `madvise`'s advice set (0 of 19), memfd and seals (0 of 20), mlock (0 of 20), inotify (0 of 79) and splice (0 of 29), each counted against its natively passing cases;
+  - `/proc/self/statm` and `RLIMIT_AS` (3 `mmap_test` cases), `prlimit` enforcement (5 of 6 `rlimits_test` cases) and 2 `sendfile` edges.
+
+**The M10 syscall table (B0 adds the stubs and `M10_SYSCALLS`).**
+
+| Syscall (nr) | Census / A4 | M10 behaviour | Issue |
+|---|---|---|---|
+| `mremap` (25) | cpp20, node; flags `0`, `MREMAP_MAYMOVE` | shrink, grow in place, move with `MREMAP_MAYMOVE`, `MREMAP_FIXED`; `MREMAP_DONTUNMAP` `-EINVAL` (unseen, by decision) | B1 |
+| `madvise` (28) | go, node, rust: `MADV_DONTNEED` (4), `MADV_DONTFORK` (10), `MADV_NOHUGEPAGE` (15) | below | B1 |
+| `mlock` (149), `munlock` (150), `mlockall` (151), `munlockall` (152), `mlock2` (325) | A4 only | accounting (below) | B1 |
+| `memfd_create` (319) | A4 only (ROADMAP) | an inode on an internal `tmpfs`; `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`; `MFD_HUGETLB` `-EINVAL` | B2 |
+| `fcntl` `F_ADD_SEALS`, `F_GET_SEALS` | A4 | `F_SEAL_SEAL`, `SHRINK`, `GROW`, `WRITE`, `FUTURE_WRITE` on memfds; a regular `tmpfs` file reports a preset `F_SEAL_SEAL` (`F_ADD_SEALS` `-EPERM`); other files `-EINVAL` | B2 |
+| `getrlimit` (97), `setrlimit` (160) | go: 437 `getrlimit` | `prlimit64` on the caller | B3 |
+| `prlimit64` (302) | all four; reads `STACK`, `RSS`, `NOFILE`, `AS`; sets only `RLIMIT_STACK` (64 MiB, 58 calls from go, rust-cargo and cpp20) | every resource stored; enforcement below | B3 |
+| `getgroups` (115), `setgroups` (116) | node: 6 `getgroups` | an empty supplementary list; `setgroups` `-EPERM` unless root (stored, no effect) | B3 |
+| `setitimer` (38), `getitimer` (36) with `ITIMER_VIRTUAL`, `ITIMER_PROF` | A4 (`SigIretTest`) | the CPU-time itimers (below); `ITIMER_REAL` is M8's | B4 |
+| `preadv` (295), `pwritev` (296), `preadv2` (327), `pwritev2` (328) | node: 607 `pwritev` | M8's `readv`/`writev` at an offset; `preadv2`/`pwritev2` with offset -1 use and advance the file position; `RWF_*` flags `-EOPNOTSUPP` except 0 | C2 |
+| `fallocate` (285) | go: 6 (`cmd/link`'s output file, error ignored) | mode 0 only: extends the file to `offset + len` with zero-filled pages through the page cache (no block preallocation; the vendored `ext4` allocates at write-back); every other mode, `FALLOC_FL_KEEP_SIZE` included, `-EOPNOTSUPP`, which `cmd/link` ignores | C2 |
+| `splice` (275), `tee` (276), `vmsplice` (278) | A4 (#535) | one pipe-splice core (below) | C2 |
+| `sendfile` (40), `copy_file_range` (326) | go: 6 `copy_file_range` | moved onto the same core; `SendFileTest.Overflow` and `SendFileToSelf` | C2 |
+| `inotify_init` (253), `inotify_init1` (294), `inotify_add_watch` (254), `inotify_rm_watch` (255) | node: `inotify_init1(IN_NONBLOCK\|IN_CLOEXEC)`, mask `0xfc6` | below | C1 |
+
+**Structures (x86-64 Linux v6.12 layouts, all little-endian).**
+- **`inotify_event`:** `{ wd: i32, mask: u32, cookie: u32, len: u32, name: [u8; len] }`.
+  - The 16-byte header is lumen-inotify's `EVENT_SIZE`.
+  - `len` covers the name plus NUL padding to a multiple of `sizeof(struct inotify_event)` (16), and is 0 for events with no name.
+  - `read` returns whole events only: a buffer too small for the next one gives `-EINVAL`.
+- **`rlimit64`:** `{ rlim_cur: u64, rlim_max: u64 }`, with `RLIM64_INFINITY = !0`. `getrlimit`/`setrlimit` use the same layout on x86-64 (`struct rlimit` is two `unsigned long`).
+- **`ucontext_t`:** M8's frame (section 6; `crates/lumen-signal/src/abi.rs`, offsets pinned by asserts), unchanged in M10:
+  - `UContext` is 304 bytes: flags, link, `stack_t`, `sigcontext` at 40, sigmask at 296.
+  - `sigcontext` is 256 bytes: `r8`–`r15`, `rdi`, `rsi`, `rbp`, `rbx`, `rdx`, `rax`, `rcx`, `rsp`, `rip`, `eflags`, `cs`/`gs`/`fs`/`ss` (u16 each), `err`, `trapno`, `oldmask`, `cr2`, an `fpstate` pointer and 8 reserved u64s.
+  - `fpstate` points at a 64-byte-aligned XSAVE image with the `FP_XSTATE` magic when the CPU has XSAVE, otherwise the 512-byte FXSAVE image with zeroed `sw_reserved`.
+
+**Stays `-ENOSYS` in M10, and why.** `membarrier` and `clone3` are already in `ENOSYS_BY_DECISION` (`syscalls.py`). B0 adds `io_uring_*`, `pidfd_*`, `rseq`, `userfaultfd` and `pkey_*`. Each runtime probes the call and has a fallback. On Linux the calls succeeded (the census shows `io_uring_enter` ran 20 times), so the census can't show the fallback path. The fallbacks below are cited from the runtimes' sources, and D1–D3 confirm them on Lumen:
+- **`membarrier` (324):**
+  - The census saw 19 calls of `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` (`0x10`), whose result musl ignores (M8's row).
+  - It saw one `MEMBARRIER_CMD_PRIVATE_EXPEDITED` (`0x8`): musl's `__membarrier` after rust-cargo loaded a library with TLS. On `-ENOSYS` musl signals every thread instead (`src/linux/membarrier.c`), which M8 supports.
+- **`io_uring_setup` (425), `io_uring_enter` (426), `io_uring_register` (427):** libuv's loop always uses epoll; its io_uring rings only batch `epoll_ctl` and run file operations. When `io_uring_setup` fails (node: 16 calls), libuv calls `epoll_ctl` directly and runs file operations on its threadpool (`src/unix/linux.c`, `uv__iou_init`).
+- **`pidfd_open` (434), `pidfd_send_signal` (424):** Go 1.23 checks pidfd support lazily, on the first `StartProcess`, with `pidfd_open`, `waitid(P_PIDFD)` and `pidfd_send_signal(fd, 0)` (5 calls each in the census). On failure it uses `wait4` and `kill` (`src/os/pidfd_linux.go`, `checkPidfd`). `pidfd_getfd` (438) is unseen and stays `-ENOSYS` with them.
+- **`rseq` (334), `clone3` (435):** the census never saw them; musl and Go use `clone`.
+- **`userfaultfd` (323), `pkey_mprotect`, `pkey_alloc`, `pkey_free` (329–331), `PR_SET_VMA` and transparent huge pages:** the census never saw them (#579's A2 answers).
+
+**VM (B1, B2; section 5's user VM).**
+
+- **`mremap`** works on one mapping (`-EFAULT` if the old range spans a gap or two mappings, as Linux v6.12).
+  - **Shrinking** unmaps the tail through M6's `munmap`.
+  - **Growing** extends in place when the following range is free.
+  - **`MREMAP_MAYMOVE`:** otherwise the mapping moves. Under Lock 1, B1:
+    - moves the page-table entries (no copy), allocating any destination page-table frames under Lock 1 alone, never inside a page-table walk;
+    - moves the VMA, its file mapping (`FileMapping`, keyed by `file_id` in `mapped_files`) and `images`;
+    - rekeys the per-page `pinned_pages` and `writable_maps` entries to the new addresses.
+
+    It then shoots down the old range. Any pin or writable map dropped along the way (the shrink tail, the range `MREMAP_FIXED` replaces) is dropped only after the shootdown, in section 5's unmap order. The per-inode `Mappers` registry records address spaces, not addresses, so it is unchanged by a move.
+  - **`MREMAP_FIXED`** needs `MREMAP_MAYMOVE` and replaces whatever was at the target, as `MAP_FIXED` does. A target overlapping the old range is `-EINVAL`.
+  - **`old_size` 0** duplicates a shared mapping, a Linux quirk `mremap_test` checks; on a private mapping it is `-EINVAL`.
+  - **Limits:** `RLIMIT_AS` applies to growth, and so does `RLIMIT_DATA` for data mappings.
+  - **Not supported:** `MREMAP_DONTUNMAP` gives `-EINVAL`. No runtime uses it, and its `mremap_test` cases go in D5's list on this issue.
+- **`madvise`:**
+  - **`MADV_DONTNEED`:**
+    - A private anonymous page is dropped, and the next touch zero-fills.
+    - A private file page drops its copy-on-write copy, and the next touch reads the file again.
+    - A shared mapping keeps its data (the page stays in the page cache) and only loses this address space's mapping.
+    - On a locked VMA it is `-EINVAL`, as Linux.
+  - **`MADV_DONTFORK` / `MADV_DOFORK`** set a VMA flag (`VmaFlags::DONTFORK`, a new field on `Vma`) that `fork_copy` honours: the child gets no mapping there.
+  - **`MADV_REMOVE`:** on a shared writable `tmpfs`, memfd or shared anonymous mapping (shmem-backed) it frees the range's pages, a hole, as `fallocate`'s punch would. On a mapping that isn't both shared and writable it gives `-EACCES`; on a private anonymous or locked mapping `-EINVAL` (Linux's `madvise_remove`).
+  - **`MADV_FREE`** keeps M9's answer: the pages stay, and nothing reclaims them, since M10 has no anonymous reclaim. Linux allows this.
+  - **`MADV_POPULATE_READ` / `WRITE`** fault the range in.
+  - **No-ops, accepted with success:** `MADV_COLD` and `MADV_PAGEOUT` (`-EINVAL` on a locked VMA, as `MADV_DONTNEED`), `MADV_NOHUGEPAGE` and `MADV_HUGEPAGE`, `MADV_WILLNEED`, `MADV_SEQUENTIAL`, `MADV_RANDOM`, `MADV_NORMAL`, `MADV_DODUMP`/`DONTDUMP`, `MADV_MERGEABLE`/`UNMERGEABLE`.
+  - **`-EINVAL`:** unknown advice.
+  - Shootdowns follow M8's rules.
+- **mlock (accounting only, by decision).**
+  - Without swap (M10 has none; #578), every page stays resident, so locking changes nothing about residency.
+  - **Validation:** the calls check flags and ranges (`-ENOMEM` for unmapped ranges, as Linux) and set `VmaFlags::LOCKED`.
+  - **Accounting:** a per-mm locked byte count, shown as `VmLck` in `/proc/<pid>/status`.
+  - **Limits**, as Linux's `can_do_mlock`: a caller without `CAP_IPC_LOCK` whose `RLIMIT_MEMLOCK` is 0 gets `-EPERM`, and one over its limit gets `-ENOMEM` (`mlock`, `mlock2`; `mlockall` likewise).
+  - `MCL_FUTURE` locks future mappings in the count; `MCL_ONFAULT` and `MLOCK_ONFAULT` are accepted.
+- **memfd** (B2):
+  - **Backing:** a regular inode in a kernel-internal `tmpfs` instance. It has no per-mount quota and is charged to the shared `tmpfs` cap (memory pressure, below). Its name in `/proc/self/fd` is `/memfd:<name> (deleted)`.
+  - **Seals** live in the inode. Writes, `ftruncate`, `fallocate` and shared writable `mmap`/`mprotect` check them, as Linux's shmem does (`shmem_file_write_iter`, `shmem_setattr`, `shmem_fallocate`, `memfd_check_seals_mmap`).
+    - A memfd made without `MFD_ALLOW_SEALING` starts with `F_SEAL_SEAL`, so `F_ADD_SEALS` gives `-EPERM`.
+    - A regular `tmpfs` file has the same preset `F_SEAL_SEAL`: `F_GET_SEALS` returns it and `F_ADD_SEALS` gives `-EPERM`.
+    - Any other file gives `-EINVAL`.
+  - **`F_SEAL_WRITE` needs no shared writable mapping alive (`-EBUSY`).** The inode keeps an atomic count of the `MAP_SHARED` VMAs that may be written: the fd was opened for writing (Linux's `VM_SHARED | VM_MAYWRITE`, its `i_mmap_writable` since 6.7).
+    - The count is fixed when the VMA is created, and `mprotect` doesn't change it. A read-only shared mapping of a writable memfd still blocks the seal, as on Linux.
+    - **Raised under Lock 1** by `mmap`, by `fork_copy` (not for `MADV_DONTFORK` VMAs), by a VMA split (partial `munmap`, `mprotect` or `mremap`) and by `mremap`.
+    - **Lowered** by unmap, exit and `execve`'s teardown, each after the range's TLB shootdown (section 5's unmap order). So no stale writable TLB entry can outlive a count of 0.
+    - **New mappings:** `mmap` raises the count first, then checks the seals under the inode's Lock 4 (taking Lock 4 under Lock 1 is in order), and undoes the raise if a seal refuses.
+    - **`F_ADD_SEALS`** checks the count under Lock 4. So a seal and a new writable mapping can't both succeed, and no path takes another process's Lock 1.
+    - **After a write seal**, a new shared mapping gets no may-write permission, so `mprotect(PROT_WRITE)` on it is refused (Linux's `seal_check_write`).
+  - **`F_SEAL_FUTURE_WRITE`** refuses new writable shared mappings and writes, but keeps existing mappings.
+- **`/proc/<pid>/statm`** (B3): the seven Linux fields in pages: size, resident, shared, text, 0, data + stack, 0.
+- **`/proc/<pid>/status`** gains `VmLck` (B1) and `VmPTE` (B1).
+  - `VmPTE` is the user page-table frames the address space owns, counted as page-table pages are allocated and freed. A5 could not measure it.
+- **mprotect RW↔RX** is correct today. A5 measured 1.1 µs per flip on one CPU and 35 µs with three other CPUs running the space (the shootdown).
+  - M10 does not batch shootdowns. If D3 (node) is too slow, its PR measures where the time goes before anything changes.
+
+**Signals (B4; section 6's signal frames).** Most of what the runtimes need is built:
+- **Built:**
+  - #MF and #XM raise `SIGFPE`, with `si_code` decoded from the unmasked status bits as Linux's `fpu__exception_code` (`linux/signal.rs` `cpu_fault`/`fpe_code`) and `si_addr` set to RIP, as Linux.
+  - The user FPU state passes through a syscall untouched. Only a handler delivery and `execve` reset it, as Linux.
+  - CR0.NE and CR4.OSXMMEXCPT are set. Lumen saves user state with XSAVE where the CPU has it, otherwise FXSAVE (`arch/x86_64/fpu.rs`).
+  - `rt_sigreturn` restores all sixteen GPRs, RIP (canonical, below `USER_MAX`), the user-changeable RFLAGS bits, and the FP image after validating it, so a handler's changes take effect. Go's preemption injects a call by writing RIP and RSP; V8's trap handler moves RIP.
+  - `SIGSEGV` carries `SEGV_MAPERR` or `SEGV_ACCERR` with `si_addr` = CR2.
+  - `sigaltstack` overflow, or a frame that doesn't fit, forces `SIGSEGV`.
+  - `tgkill` (Go's `SIGURG`, 2,165 census calls) works.
+- **What M10 adds:**
+  - **CR0.AM at boot on every CPU.** Without it a user EFLAGS.AC never faults. With it a misaligned ring-3 access is #AC, which already maps to `SIGBUS` `BUS_ADRALN` with `si_addr` 0, as Linux's `do_trap`.
+    - CR0.AM checks only ring 3. The entry paths already clear RFLAGS.AC when SMAP is on (`LUMEN_SMAP_ENABLED`, `idt.rs`).
+    - Test: `ExceptionTest.AlignmentCheck`.
+  - **`ITIMER_VIRTUAL` and `ITIMER_PROF`.**
+    - The scheduler tick already charges each thread's user and system time (`charge_tick`, `cpu_time[2]`). The two itimers count down the process's user time and user plus system time at that tick, and send `SIGVTALRM` and `SIGPROF`.
+    - `getitimer`/`setitimer` accept `which` 1 and 2. Today they give `-EINVAL`, which is all that stops `SigIretTest.CheckRcxR11`; its rcx/r11 check is unmeasured until then.
+  - **The three floating-point cases.** `ExceptionTest.X87DivideByZeroUnmasked`, `SSEDivideByZeroUnmasked` and `X87StatusClobber` "failed to die" in A4's local TCG run.
+    - QEMU's TCG doesn't raise #XM for SSE, so the SSE case is unproven either way.
+    - TCG does raise x87 #MF at `fwait` or the next FP instruction when CR0.NE is set (Lumen sets it). So the two x87 cases may be real Lumen bugs.
+    - B4 runs all three under KVM, the heavy job's accelerator, finds why the x87 ones survive, and fixes what fails there. The `SIGFPE` mapping itself is built.
+  - **`test_linux_proc::test_sigsegv_ucontext_recovery`:** a PR-tier regression scenario for the built ucontext path. A handler changes RIP and two GPRs, and the program resumes at the new RIP with the new values.
+- **No vDSO, by decision.** The census can't see `clock_gettime`, `gettimeofday`, `time` or `getcpu` calls on Linux, where the vDSO answers them. On Lumen musl makes them as syscalls, which works.
+
+**Resource limits (B3).**
+- `prlimit64` stores every resource per process: soft not above hard, raising the hard limit only as root. The census reads `STACK`, `RSS`, `NOFILE` and `AS`, and sets only `RLIMIT_STACK` (which works since M8).
+- **Enforced:**
+  - `RLIMIT_STACK`, `RLIMIT_NOFILE` and `RLIMIT_NPROC`, as since M8 (C12, #435).
+  - `RLIMIT_AS`: `mmap`, `mremap` growth and `brk` fail with `-ENOMEM` past it (`mmap_test` `ExceedLimitAS`).
+  - `RLIMIT_DATA`: `brk` and every private writable mapping that isn't a stack, file-backed ones included (ld.so's data segments; Linux's `is_data_mapping`, since 4.7), in `mmap` and `mremap`.
+  - `RLIMIT_MEMLOCK`: the mlock accounting above.
+  - `RLIMIT_FSIZE`: a write that starts at or past the limit sends `SIGXFSZ` and fails with `-EFBIG`; one that crosses it is cut short at the limit (Linux's `generic_write_check_limits`). `truncate` past it, or a size-extending `fallocate` past it, sends `SIGXFSZ` and fails with `-EFBIG` (`inode_newsize_ok`); `FALLOC_FL_KEEP_SIZE` is exempt.
+- **Stored and reported only, with reasons:**
+  - `RLIMIT_CPU`: no CPU-time accounting per limit in M10.
+  - `RLIMIT_CORE`: Lumen writes no core files.
+  - `RLIMIT_RSS`: Linux ignores it too.
+  - `RLIMIT_LOCKS`, `RLIMIT_SIGPENDING`, `RLIMIT_MSGQUEUE`, `RLIMIT_NICE`, `RLIMIT_RTPRIO`, `RLIMIT_RTTIME`: no workload depends on them.
+- `getrlimit` and `setrlimit` call `prlimit64` on the caller.
+
+**Memory pressure (B5; section 9's page cache).** Reclaim exists today:
+- **Today's reclaim:**
+  - `maybe_reclaim_ext4_pages` runs before an `ext4` read, write or `mmap_page` takes Lock 4. Above the soft limit, `reclaim_ext4_to_target` evicts clean pages oldest first in each inode, then writes dirty pages back synchronously and evicts them.
+  - It never drops a page anything else holds. A page mapped into an address space is pinned by that space's `Arc`, so reclaim never needs another process's Lock 1.
+  - It takes Locks 4 through 8 and requires that no lock numbered 3 through 10 is held (Locks 00, 0, 1, 1a and 2 may be), so the fault path (Lock 1 held) already calls it.
+  - There is no flusher thread and no free-memory trigger.
+- **What M10 adds:**
+  - **Limits follow the guest.** At boot, `vfs::page_cache` sets the limits from usable frames (`F`), replacing the fixed constants. Each keeps its old value as a floor.
+    - `ext4`: soft target `F/8` (floor 32 MiB), hard cap `F/4` (floor 64 MiB).
+    - `tmpfs`: each mount's default quota `F/8` (floor 32 MiB), for `/tmp`, `/dev/shm` and a diskless `/`. Without swap these pages can't be reclaimed, and per-mount quotas alone would let three mounts pin three eighths of RAM. So all `tmpfs` mounts and memfds also share one cap of `max(F/4, 96 MiB)`. The floor is the three mounts' floors, so the default 256 MiB test guest keeps today's independent 32 MiB per mount.
+      - **What it counts:** the cap charges what the per-mount quota charges today (pages plus, since #267, inodes, names and symlink targets).
+      - **Charge order:** the mount's counter first, then the shared cap; a refusal at the cap rolls back the mount charge. memfd charges the cap alone.
+      - **Refusal:** `-ENOSPC`, as the quota's. `mount` keeps reporting the per-mount limit.
+    - The detached-inode quota: `F/16` (floor 32 MiB).
+    - A 2 GiB guest gets 256 MiB soft, 512 MiB hard, and 256 MiB per `tmpfs` mount within a 512 MiB shared cap.
+    - The ktest override (`set_ext4_limits_for_test`) stays.
+  - **A free-memory trigger.**
+    - **The flag:** the frame allocator only sets an atomic `LOW_MEM` flag when a successful allocation leaves free frames below `F/64` (floor 4 MiB), after it releases its own lock. It never wakes a thread: allocations run under page-table and SpinLock-level locks, and from interrupt context.
+    - **The thread:** a reclaim thread (`kreclaimd`), holding no lock when it starts a pass, runs today's two passes until free frames reach `F/32` or a pass reclaims nothing.
+    - **When it runs:** it checks `LOW_MEM` from a 100 ms timer, and is also woken explicitly from sleep-safe points: the user fault path before its retry, and the pre-reclaim before Lock 4.
+    - **Backoff:** after a pass that made no progress (memory mostly anonymous, `tmpfs`, pinned or mapped, or an errored volume's dirty pages, which reclaim keeps), it clears the flag and doubles its timer up to 5 s until a pass makes progress again, so it never spins or runs a fruitless pass ten times a second.
+  - **A retry on a failed user fault.** When a frame allocation fails, the user fault path (Lock 1 only) calls reclaim and retries once.
+    - The frame allocator never reclaims itself: page-cache fills allocate under Locks 4 and 5, and the CoW copy under Lock 1.
+    - A page-cache fill that finds no frame returns `-ENOMEM` as today, after the pre-reclaim it already does before Lock 4.
+  - **No periodic write-back in M10:** dirty pages reach the disk through `sync`, `fsync`, `msync` and reclaim, as today. A timed flusher would need a dirtied-at time per page and an error path to `fsync`. That is left for later.
+- **Out of memory.**
+  - A user page fault that still finds no frame after that retry ends the process with `SIGKILL` and the existing `WARN mm` line. This is today's behaviour, never a hang.
+  - It is a deviation: Linux's OOM killer picks a victim by badness score, which need not be the faulting task.
+  - `mmap`, `brk` and `mremap` return `-ENOMEM` only for limits and address-space exhaustion; they don't allocate frames up front.
+  - Kernel allocations keep their fallible paths (`try_reserve`).
+- **`/proc/meminfo`** (#529):
+  - adds `Dirty:` (a global dirty-page count kept beside `EXT4_CACHED_PAGES`), `Writeback:` and `Shmem:` (`tmpfs` and memfd pages);
+  - changes `MemAvailable:` from free plus all `ext4` cache to free plus reclaimable cache (clean, unpinned `ext4` pages);
+  - fixes `MemTotal:`, which adds free frames to `owned` though `owned` already includes them (`frame::counts`; `sysinfo` and the shell already use `owned` alone).
+- **Kernel heap:** it grows on demand from 64 KiB to 4 MiB a step and never shrinks (section 5). Its 1 TiB virtual window is far beyond any guest. A5's 16,384-VMA probe left 1,027 frames, which is heap growth plus page tables.
+  - M10 keeps this design. A 2–4 GiB workload's kernel allocations are bounded by frames, not by the heap, and D1–D4's kernel use is small next to their user memory.
+
+**inotify (C1; sections 9 and 10).**
+- **Objects:**
+  - An inotify fd is a `Pollable` file holding lumen-inotify's `Inotify<WatchKey>`.
+  - **The key** is the inode's `lock_id`, which is stable for the inode's life. `ino` is no key: a detached unlink renumbers it (`next_detached_ino`), and a freed `ext4` number can be reused.
+  - **Each watch holds an `Arc` to its inode**, as Linux's mark pins the inode. So the inode, and its watch count, can't be evicted and reloaded while watched.
+  - **Limits:** each user has a `User` account. `/proc/sys/fs/inotify/max_user_instances` is 128 and `max_queued_events` 16384. `max_user_watches` scales with RAM as Linux's does (about 1% of memory, clamped to 8192–1048576), since node's `fs.watch` on a large tree can need more than 8192. All three are writable as root.
+  - **The registry:** a global `INOTIFY_WATCHES` maps a `WatchKey` to its watchers: (instance, wd) pairs, holding instances by weak reference.
+- **The fast path is lock-free.** Each watched inode keeps an atomic count of the watches on it. An operation on an inode with a zero count records nothing and never touches `INOTIFY_WATCHES`, so unwatched reads and writes cost one load.
+  - A watch added while an operation is running may miss that operation's event, as with Linux, where a mark added mid-operation races the same way.
+- **Hooks.** Each operation Linux reports collects its events into a small on-stack list while it holds its locks.
+  - **Path operations** live in lumen-vfs's ops (`crates/lumen-vfs/src/ops.rs`), which call the `VfsInode` methods:
+    - `open_inode` (`IN_OPEN`; `IN_CREATE` when it creates through `VfsInode::create`);
+    - `mkdir_at`, `mknod_at`, `symlink_at` (`IN_CREATE`);
+    - `link_at` (`IN_CREATE` on the directory, `IN_ATTRIB` on the inode);
+    - `unlink_at`, which also does `rmdir` through `remove_dir`: `IN_DELETE` on the parent, and for a file `IN_ATTRIB` on the inode on every unlink, its last link included (Linux's `fsnotify_link_count`);
+    - `rename_at2` (`IN_MOVED_FROM`/`IN_MOVED_TO` with one cookie, across directories too, plus `IN_MOVE_SELF`).
+  - **Data and attribute operations** live in each filesystem's `VfsInode` methods and the syscall layer (`kernel/src/vfs/{ext4,tmpfs}.rs`, `kernel/src/linux/syscall/{io,fd}.rs`):
+    - `write_at` and `truncate` (`IN_MODIFY`);
+    - `set_mode`, `set_owner` and `set_times` (`IN_ATTRIB`);
+    - `read_at` (`IN_ACCESS`);
+    - last close (`IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`).
+  - **Deletion:** `IN_DELETE_SELF`, then `IN_IGNORED`, is sent once the inode is gone from the user's view: no links, no open file (`open_count` 0) and no file mapping (`Mappers` empty). The watches' own references don't count.
+    - The condition is checked at four points with no lock 1–9b held: after `unlink_at` drops its locks, after `rename_at2` drops its locks for a destination it replaced (the filesystem's `rename` removes that inode, not `unlink_at`; editors' atomic saves do this), at last close, and after the last unmap's shootdown.
+    - When it holds, the hook delivers the two events, removes the inode's registry entries (9c) and drops the watches' `Arc`s, so the inode can then be freed.
+    - This is Linux's `fsnotify_inoderemove` at the last dentry reference with `i_nlink` 0 (not eviction; the mark's pin isn't counted), followed by `fsnotify_clear_marks_by_inode`.
+    - So an open-but-unlinked watched file keeps its watch, and its `IN_MODIFY` and `IN_CLOSE_WRITE` events, until its last close.
+    - Unmounting a filesystem also sends `IN_IGNORED`.
+- **Delivery comes after the locks drop.**
+  - When the operation holds no lock numbered 1 through 9b (Lock 0 and level 00 may still be held), it looks its inodes up in `INOTIFY_WATCHES` (9c, cloning the watcher list) and delivers to each instance under that instance's lock (9d, `Inotify::deliver`).
+  - Readers and subscribers are woken after 9d is released. So inotify never nests inside a VFS lock, and a lumen-inotify allocation never runs under a page-table or frame lock.
+  - **Ordering:** delivery after the locks drop can reorder events from two racing operations on one directory (a create and an unlink of the same name may arrive as `IN_DELETE` before `IN_CREATE`). Linux orders them under the parent's `i_rwsem`. This is a deviation, recorded here; no runtime depends on the order of racing operations.
+- **Adding and removing watches takes two phases.** 9c and 9d are never held together. One instance's adds and removes are serialized by its watch-change lock (a Lock 0, held across the whole `inotify_add_watch` or `inotify_rm_watch`, path lookup included).
+  - `inotify_add_watch` updates the instance (9d), then, only if lumen-inotify allocated a new wd (not for a mask change or a second path to an already watched inode), the registry (9c) and the inode's count.
+  - `inotify_rm_watch` and `IN_ONESHOT` removal (lumen-inotify's `deliver` reports `removed`) undo them in reverse.
+  - Registry entries are removed by (instance, wd), never by key, so a removal can't delete a watch another `add_watch` just made on the same inode.
+- **Reading never copies under a lock.** `read` decides the short-buffer `-EINVAL` before popping anything, and only when no event fits at all; with events already copied it returns their bytes. It then pops whole events into a kernel buffer under 9d, releases 9d, and copies out.
+  - Blocking `read` gives `-EAGAIN` when nonblocking.
+  - `FIONREAD` reports the queued bytes.
+- **The adapter owns:**
+  - path flags: `IN_ONLYDIR` and `IN_DONT_FOLLOW` at `inotify_add_watch`;
+  - `IN_EXCL_UNLINK` filtering at delivery.
+- **Not covered, as Linux:** a change made through a shared writable `mmap` sends no `IN_MODIFY`; Linux never sends one for mmap writes.
+
+**splice, `sendfile` and `copy_file_range` (C2; section 10's pipes).**
+- **One core:** `pipe::splice_core` moves bytes between a pipe and a file, socket or another pipe in chunks of at most 64 KiB, through a kernel bounce page. M10 doesn't share page-cache pages with pipes.
+- **One pipe to itself is `-EINVAL`, checked before any lock** (both ends, or a FIFO opened twice, share one `PipeObject`), as Linux's `splice_pipe_to_pipe` and `do_tee`.
+- **Locking follows Linux** (`pipe_double_lock`, the pipe lock held across `iter_file_splice_write` and `splice_to_socket`):
+  - **pipe ↔ file:** the pipe's Lock 0 is held across one chunk, and the file side's `OpenFile::pos` (also Lock 0) and its locks 1–9 are taken under it.
+  - **pipe ↔ socket:** the pipe's Lock 0 is held across one chunk, and the socket's I/O lock (also Lock 0) is taken under it. For an `AF_UNIX` socket, its `UNIX_GC_GATE` admission (level 00d) is taken before the pipe's lock, as 00d requires.
+  - **pipe → pipe and `tee`:** both pipe locks are taken in ascending `PipeObject` address (pipes have no `lock_id`).
+  - **A tty** as either side is `-EINVAL` in M10 (a deviation: Linux splices to a tty). `Tty::lock` (9a) is never held with a Lock 0, and no runtime splices to a terminal.
+  - These are the only exceptions to Lock 0's one-at-a-time rule (the lock-order table). No path takes a file's `pos` and then a pipe's lock, so they add no cycle.
+  - A blocking wait releases every lock first, as a pipe read's does.
+- **Commit rule for each chunk, under those locks:**
+  - The source is consumed only by the bytes the sink accepted.
+  - file → pipe advances the file offset only by the bytes the pipe took.
+  - pipe → file or pipe consumes from the source pipe only what was written.
+  - A full or nonblocking sink therefore loses and duplicates nothing.
+  - Each pipe's sequence counters advance under its lock, and its `PollHead` is woken after the locks drop.
+- **What sits on the core:**
+  - `splice`: pipe to file, file to pipe, pipe to pipe; offsets as Linux.
+    - `SPLICE_F_NONBLOCK` is not a hint: an empty source pipe or a full destination pipe returns `-EAGAIN` instead of waiting, even when neither fd has `O_NONBLOCK` (`splice_test:SpliceTest.NonBlocking`). The same flag makes `tee` and `vmsplice` nonblocking on their pipes.
+    - `SPLICE_F_MORE` and `SPLICE_F_MOVE` are hints and are accepted.
+  - `tee`: pipe to pipe without consuming.
+  - `vmsplice`: user iovecs to a pipe as a copy; `SPLICE_F_GIFT` ignored.
+  - `sendfile`, which keeps its M9 behaviour plus #512's edges, and fixes the two `sendfile_test` cases Lumen fails:
+    - `SendFileTest.Overflow`: an offset plus count past `LLONG_MAX` is `-EINVAL`, from `rw_verify_area`.
+    - `SendFileTest.SendFileToSelf`: in and out on the same file, which Linux allows. Today's read and write phases take `pos` one after the other, never both at once, and the same-descriptor check stops the shared offset being advanced twice.
+  - `copy_file_range`: file to file through the page cache, with `-EXDEV` whenever source and destination are on different superblocks, as Linux v6.12 does for filesystems without `->copy_file_range` (`ext4` and `tmpfs` have none).
+- **`splice_test`'s 7 timeouts** today are blocked waits on the missing call. Each case's wait follows pipe readiness (section 10).
+
+**Gates and the xfail list (section 15).**
+- **D1–D4** (go, rust/cargo, node/npm, g++) run unmodified Alpine binaries from #581's `build/alpine-runtimes.ext4` on 2 GiB guests under KVM, all in the heavy tier, smoke tests included. The 1.4 GiB image stays out of `ci.yml`, as #592's test asserts, so ROADMAP's PR-tier smoke tests move to the heavy job. The PR tier keeps the syscall-level scenarios.
+  - Their work directories are on the `ext4` image, not `/tmp`.
+  - Their fixtures are small (A3: peak RSS at most 250 MiB, wall times of 0.5 to 14 s natively), so they exercise correctness, not memory pressure.
+  - Their time budgets are unmeasured on Lumen until each gate's PR. The one Lumen data point is `ext4` reads at about 19 MB/s under KVM (A5).
+- **The reclaim gate** (`test_linux_vm::test_page_cache_reclaim_under_memory_pressure`, heavy) brings its own synthetic load: it writes and re-reads files totalling twice the guest's RAM while a process holds half of RAM in anonymous memory.
+  - It runs on a 2 GiB guest and asserts floors and outcomes only: completion, no OOM kill of the reader, and `Cached` minus `Shmem` (the `ext4` part) rising above both the old fixed 64 MiB hard cap and `MemTotal/16` from the numbers the guest printed. A kernel that kept the fixed limits fails it.
+- **D5** (`test_conformance::test_gvisor_mm_suite`, heavy; ROADMAP's earlier name `test_gvisor_mm_and_signal_suite` is retired) gates #582's 17 binaries.
+  - **Its xfail list** (`tests/conformance/gvisor-mm-xfail.txt`, the socket list's format) is written last. Every line names an open B, C or by-decision issue, and every natively passing case Lumen still fails must be on it.
+  - **By decision:** `MREMAP_DONTUNMAP` cases and any other case the B/C issues rule out.
+  - **The musl timeout** is the native reference's (`sigtimedwait`), not an xfail.
+
+**M10's issues.** These are the labels every M10 section uses. They are not filed yet: the user decides when Phase B starts (epic #578). The Phase A work is merged, so no row depends on it:
+- A2's census (#586);
+- A3's runtime image (#592);
+- A4's gVisor subset (#590);
+- A5's measurements (#591);
+- A6's lumen-inotify (#585).
+
+| Label | Scope | Depends on | Owns (interfaces; tests) | Files | Sections |
+|---|---|---|---|---|---|
+| B0 | the skeleton | M9 done | `M10_SYSCALLS`, stubs for every new number, the `ENOSYS_BY_DECISION` additions; `harness:test_syscalls::test_m10_table_covers_the_census` | `kernel/src/linux/mod.rs` (`M10_SYSCALLS`), `kernel/src/linux/syscall/mod.rs` (dispatch), `tools/harness/lumen_harness/syscalls.py`, `tests/harness/test_syscalls.py`, `tests/features/user.toml` | 8 |
+| B1 | VM: `mremap`, `madvise`, mlock accounting, `VmLck`/`VmPTE` | B0 | `AddressSpace::mremap`, `VmaFlags` (`DONTFORK`, `LOCKED`), the locked-bytes and page-table counts, the per-inode writable-shared-mapping count; `scenario:test_linux_vm::test_jit_mprotect_and_madvise_dontneed`, `scenario:test_linux_vm::test_mremap_mlock_and_dontfork`, `scenario:test_linux_vm::test_sparse_4gb_va_reservation`, ktests beside the code | `kernel/src/mm/user_vm.rs`, `crates/lumen-vm`, `kernel/src/linux/syscall/mem.rs`, `kernel/src/vfs/procfs.rs`, `tests/scenarios/test_linux_vm.py`, `tests/features/mm.toml` | 5, 8 |
+| B2 | memfd and seals | B0 | `memfd_create`, `Seals` on tmpfs inodes, `F_ADD_SEALS`/`F_GET_SEALS`; `scenario:test_linux_vm::test_memfd_seals`, ktests | `kernel/src/vfs/tmpfs.rs`, `kernel/src/linux/syscall/{mem,fd,lock}.rs`, `tests/scenarios/test_linux_vm.py`, `tests/features/fs.toml` | 8, 9 |
+| B3 | resource limits, `statm`, groups | B0 | `prlimit64` enforcement points (`RLIMIT_AS`, `DATA`, `MEMLOCK`, `FSIZE`), `getrlimit`/`setrlimit`, `getgroups`/`setgroups`, `/proc/<pid>/statm`; `scenario:test_linux_proc::test_rlimit_as_data_and_fsize` | `kernel/src/linux/process.rs`, `kernel/src/linux/syscall/*.rs`, `kernel/src/vfs/procfs.rs`, `tests/scenarios/test_linux_proc.py`, `tests/features/process.toml` | 8, 9 |
+| B4 | signals: alignment checks, CPU-time itimers, the FP exception cases under KVM, a ucontext regression scenario | B0 | CR0.AM, `ITIMER_VIRTUAL`/`ITIMER_PROF`, the floating-point exception cases measured under KVM; `scenario:test_linux_proc::test_sigsegv_ucontext_recovery` | `kernel/src/arch/x86_64/{fpu,idt,cpu}.rs`, `kernel/src/linux/signal.rs`, `kernel/src/linux/{timer,syscall/timer}.rs`, `kernel/src/sched.rs`, `tests/scenarios/test_linux_proc.py`, `tests/features/process.toml` | 6, 8 |
+| B5 | memory pressure: RAM-scaled limits, reclaim, `kreclaimd`, meminfo | B0 | the RAM-scaled limits, the shared `tmpfs`/memfd cap, `kreclaimd` and `LOW_MEM`, the fault-path retry, `MemAvailable`/`Dirty`/`Writeback`/`Shmem` and the `MemTotal` fix; `scenario:test_linux_vm::test_meminfo_and_ram_scaled_limits` (PR tier), `scenario:test_linux_vm::test_page_cache_reclaim_under_memory_pressure` (heavy), ktests | `kernel/src/vfs/{page_cache,mod,tmpfs,procfs}.rs`, `kernel/src/mm/{frame,user_vm}.rs`, `kernel/src/user.rs`, `kernel/src/linux/signal.rs`, `tests/scenarios/test_linux_vm.py`, `tests/features/fs.toml` | 5, 9 |
+| C1 | inotify | B0 | the VFS hooks, the per-inode watch count, `INOTIFY_WATCHES`, the `Pollable` adapter, `/proc/sys/fs/inotify/*`; `scenario:test_linux_io::test_inotify_watch` | `crates/lumen-vfs`, `kernel/src/vfs/{inotify,ext4,tmpfs}.rs` (`inotify.rs` new), `kernel/src/linux/syscall/{fd,io}.rs`, `tests/scenarios/test_linux_io.py`, `tests/features/fs.toml` | 9, 10 |
+| C2 | splice core: `splice`, `tee`, `vmsplice`, `sendfile`, `copy_file_range`; `preadv`/`pwritev`; `fallocate` (closes #535, #512) | B0 | `pipe::splice_core`; `scenario:test_linux_io::test_splice_tee_sendfile_copy_file_range`, `scenario:test_linux_io::test_preadv_pwritev_fallocate`, ktests | `kernel/src/linux/pipe.rs`, `kernel/src/linux/syscall/{io,pipe}.rs`, `tests/scenarios/test_linux_io.py`, `tests/features/fs.toml` | 9, 10 |
+| D1 | go gate | B1, B3, C2 | `scenario:test_runtimes::test_go_run_smoke`, `scenario:test_runtimes::test_go_build_goroutines_and_http` (both heavy) | `tests/scenarios/test_runtimes.py` (new), `tests/features/runtimes.toml` (new) | 15 |
+| D2 | rust/cargo gate | B1 | `scenario:test_runtimes::test_rustc_tiny_smoke`, `scenario:test_runtimes::test_rustc_cargo_with_proc_macro` (both heavy) | `tests/scenarios/test_runtimes.py`, `tests/features/runtimes.toml` | 15 |
+| D3 | node/npm gate | B1, B3, C1, C2 | `scenario:test_runtimes::test_node_eval_smoke`, `scenario:test_runtimes::test_node_v8_jit_libuv_http_and_npm` (both heavy) | `tests/scenarios/test_runtimes.py`, `tests/features/runtimes.toml` | 15 |
+| D4 | g++ gate | B1 | `scenario:test_runtimes::test_cpp20_multifile_build` (heavy) | `tests/scenarios/test_runtimes.py`, `tests/features/runtimes.toml` | 15 |
+| D5 | the gVisor mm/signal gate and its xfail list | B1–B5, C1, C2 | `tests/conformance/gvisor-mm-xfail.txt`; `scenario:test_conformance::test_gvisor_mm_suite` (heavy) | `tests/conformance/gvisor-mm-xfail.txt` (new), `tests/scenarios/test_conformance.py`, `tests/features/harness.toml` | 15 |
+
+D1–D4's dependencies follow the census:
+- go calls `madvise` (B1), `getrlimit` (B3), and `fallocate` and `copy_file_range` (C2). Its `tgkill(SIGURG)` preemption and ucontext needs are already built, and it calls no inotify.
+- node calls `mremap` and `madvise` (B1), `getgroups` (B3), `pwritev` (C2) and inotify (C1), and no memfd.
+- rust/cargo calls `madvise` (B1); the limits it reads and its `RLIMIT_STACK` writes (4) work today.
+- The C++ build calls `mremap` (B1).
+
+No D gate depends on B5: A3's fixtures exert no memory pressure, so the reclaim gate tests B5 alone.
 
 ### ELF64 loader and initial stack (static M6 built #234/#237; dynamic `PT_INTERP` loader built #255, designed in #246; `dlopen` through ld-musl's file `mmap` built #255, M7)
 
@@ -8696,6 +9016,9 @@ blocks, extent trees, and file data writeback):
 
 ### Unified file `PageCache` (`kernel/src/vfs/page_cache.rs`)
 
+**M10 (designed in #579):** the fixed 32/64 MiB `ext4` limits and the 32 MiB per-mount `tmpfs` quota become fractions of usable RAM, with a shared `tmpfs`/memfd cap. Today's reclaim gains a free-memory thread (`kreclaimd`) and a retry on a failed user fault, and meminfo gains `Dirty`/`Writeback`/`Shmem`. Section 8's M10 subsection has the policy; the lock-order table has the rule for where reclaim may run.
+
+
 To keep regular-file `read`/`write`/`pread64`/`pwrite64` and file-backed
 `MAP_SHARED` / `MAP_PRIVATE` `mmap` **100% coherent without double buffering**,
 every regular file (on both `ext4` and `tmpfs`) routes its data through a
@@ -10317,7 +10640,7 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     objects that fit within already mapped capacity; a loader ktest also
     checks exact live heap bytes after teardown.
 
-### Global lock ordering (M7–M9; M8's locks designed in #336, M9's in #450)
+### Global lock ordering (M7–M10; M8's locks designed in #336, M9's in #450, M10's in #579)
 
 Every lock in the VM/storage/VFS stack, M8's process, signal and IPC
 locks, and M9's socket and epoll locks, obeys a strict acyclic total
@@ -10351,7 +10674,12 @@ order: a lock may be taken while holding only locks above it.
        GcHeld token owning the UNIX_GC guard; freeze borrows that token. Gate
        waits are uninterruptible, bounded by one exclusive walk once readers drain.
  0. Locks held across a whole call, user copies included (SleepMutex), one
-    at a time: OpenFile::pos (a B8 addition beside offset; a read, write,
+    at a time (M10's splice core is the exception: a pipe's lock, then a
+    file's OpenFile::pos or a socket's I/O lock, or two pipe locks in
+    ascending PipeObject address; for AF_UNIX, UNIX_GC_GATE admission is
+    taken before the pipe's lock; nothing takes a pos or a socket lock and
+    then a pipe lock; an inotify instance's watch-change lock is a Lock 0
+    too; section 8's M10 subsection): OpenFile::pos (a B8 addition beside offset; a read, write,
     readv, writev, lseek or getdents64 of a regular file, a directory or a
     procfs file: Linux's f_pos_lock) or PipeObject::pipe (a pipe or FIFO,
     lumen-pipe's contract), or, from M9, a socket's I/O lock: an
@@ -10370,7 +10698,13 @@ order: a lock may be taken while holding only locks above it.
     — sub-order: directories strictly before non-directory children;
       multiple directories (under rename_lock) in ascending immutable lock_id;
       multiple non-directory children in ascending immutable lock_id
- 5. PageCache lock (SleepMutex)
+ 5. PageCache lock (SleepMutex). Reclaim (`reclaim_ext4_to_target`, and
+    from M10 `kreclaimd`; #579) takes Locks 4 through 8 and requires that no
+    lock numbered 3 through 10 is held (00, 0, 1, 1a and 2 may be): it runs
+    before a read, write or mmap_page takes Lock 4, from the user fault path
+    (Lock 1 held), and from kreclaimd (no lock held), never from inside the
+    frame allocator, which page-cache fills call under Locks 4 and 5; the
+    allocator only sets the atomic LOW_MEM flag
  6. Ext4 / Tmpfs filesystem lock (SleepMutex)
  7. BlockCache lock (SleepMutex)
  8. BlockDevice request lock (SleepMutex)
@@ -10393,6 +10727,15 @@ order: a lock may be taken while holding only locks above it.
     a user copy or with any lock 1–9a, and nothing allocates under it;
     socket `notify` and `Arc<InetSocket>` drops run only after it is
     released
+ 9c. INOTIFY_WATCHES (SleepMutex; M10, designed in #579): the inotify watch
+    registry (WatchKey, the inode's lock_id, to (instance, wd) watchers),
+    taken with no lock 1-9b held (Lock 0 and level 00 may be); held only to
+    clone, add or remove entries; never with 9d, never across a user copy
+ 9d. An inotify instance's lock (SleepMutex; M10): lumen-inotify's queue,
+    one instance at a time, with no lock 1-9c held; delivery, add/remove
+    watch, and read's pop into a kernel buffer; never across a user copy
+    (read copies out after releasing it); its PollHead (10e) is woken
+    after it is released
 10. IRQ-off SpinLocks, in this sub-order:
     a. PROCS (the process table: lumen-proc's ProcTree, processes and
        threads; not a leaf: Process::signal and the locks below nest
@@ -10630,6 +10973,9 @@ standard Linux IPC primitives:
   (`lumen-app-api`), gated by the process's `AppActions` policy.
 
 ### Pipes and FIFOs (C7)
+
+**M10 (designed in #579):** `splice`, `tee`, `vmsplice`, `sendfile` and `copy_file_range` share one pipe-splice core (section 8's M10 subsection). An inotify fd is a `Pollable` file on the readiness interface below.
+
 
 - **The object:** `pipe2` makes one `PipeObject { pipe: SleepMutex<lumen_pipe::Pipe>,
   read_seq: AtomicU64, write_seq: AtomicU64, r_opens: AtomicU64,
@@ -13279,8 +13625,8 @@ and 10—never carrying forward stale `"passing"` rows from an older `STATUS.md`
 2. **PR gate (fast, KVM, `ci.yml`):** runs `make test-scenarios` (`-m "not
    heavy"`), `audit:flags`, host tests, ktests, M0–M9 scenarios (M9's
    gVisor suite aside: D4, heavy), and
-   lightweight M10 smoke tests (`test_go_run_smoke`, `test_rustc_tiny_smoke`,
-   `test_node_eval_smoke`), gated by `make status-check`
+   M10's syscall-level scenarios (the runtime smoke tests run in the heavy
+   gate, because the 1.4 GiB runtime image stays out of `ci.yml`; #579), gated by `make status-check`
    (`status.py --check --tier pr`), keeping the 10-minute TCG failure re-run
    restricted to `-m "not heavy"`.
 3. **Heavy runtime gate (separate workflow, dispatch / nightly / PR paths, KVM-only):**
@@ -14564,6 +14910,38 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     D3's gem builds, against the 64 MiB `admit_unreclaimable` cap. Their
     static load-segment footprints are 19.3 MiB (python3) and 13.7 MiB
     (ruby).
+
+**M10's tests (designed in #579).** The table in section 8 ("M10's issues") names each test by its exact id. These rules apply to all of them:
+
+- **Tiers.**
+  - PR tier: the VM, memfd, signal, rlimit, meminfo, inotify and splice scenarios, and every ktest and host test.
+  - Heavy tier (`tier = "heavy"`, KVM, one worker):
+    - D1–D4, smoke tests and full builds alike, on 2 GiB guests from `build/alpine-runtimes.ext4` (#592 keeps the image out of `ci.yml`, and a test asserts it);
+    - the reclaim gate;
+    - D5's gVisor mm/signal suite (`test_conformance::test_gvisor_mm_suite`, which replaces ROADMAP's earlier `test_gvisor_mm_and_signal_suite`).
+- **Busy-host rule.** Every M10 scenario asserts outcomes and floors only (CLAUDE.md):
+  - for each D gate, the build completes and the program prints what it should:
+    - D1: `go run` prints its line (`test_go_run_smoke`); `go test` passes, and the built binary's loopback HTTP server answers its client and its goroutines report.
+    - D2: `rustc` compiles the one-file program and it prints its line (`test_rustc_tiny_smoke`); `cargo build --offline --locked` finishes, and the binary prints the proc-macro's and the build script's values.
+    - D3: `node -e` prints, `npm install --offline` installs the tarball and `npm test` passes, and the V8/WebAssembly/worker script and the loopback `http` exchange print their results.
+    - D4: the C++20 library and program link and print the expected result.
+  - a fault handled at the RIP the handler set;
+  - under the reclaim gate's load, `Cached` minus `Shmem` rising above both the old fixed 64 MiB hard cap and `MemTotal/16` (section 8's rule).
+
+  No wall-time ceiling and no throughput range. Wall times and peak sizes are reported in the heavy job's artifacts (A3's and A5's JSON schemas), not asserted.
+- **Fixtures.** D1–D4 use #581's offline sources, nothing fetched at test time:
+  - a `file://` GOPROXY module;
+  - a vendored cargo registry with a proc-macro and a build script;
+  - an npm tarball;
+  - the C++20 program.
+
+  Their work directories are on the `ext4` image, so a build's cache is in the page cache rather than in `tmpfs`'s quota.
+- **The reclaim gate's load is synthetic.** A3's workloads stay under 250 MiB of RSS, so they exert no pressure. The gate writes and re-reads files totalling twice the guest's RAM while another process holds half of RAM in anonymous memory, as section 8's memory-pressure part describes.
+- **D5** reuses #582's per-case runner and M9's rules: a timed-out case runs once more and the retry decides; `timeout` and `flaky` xfail kinds exist for cases a busy host can push over; listed timeouts get the short watchdog. That covers `SigIretTest`'s itimer, `sigtimedwait` and `splice_test`'s waits. It runs on the scenario's default guest, as #582's runs did.
+- **D5's xfail list** (`tests/conformance/gvisor-mm-xfail.txt`) uses the socket list's format and kinds.
+  - Every line names an open issue: a B/C issue still landing, or a by-decision issue such as `MREMAP_DONTUNMAP`.
+  - The list is written after B1–B5, C1 and C2 have merged. A listed case that passes fails the gate, as for the socket list.
+  - The native list is #582's `gvisor-mm-native.txt`. It holds the 498 natively passing cases, of 507: 3 fail, 5 skip and 1 musl timeout, per A4.
 
 QEMU exit codes: 33 = tests passed, 35 = a test failed (or `lumen.ktest=` selected none), 37 = crash report.
 A triple fault exits with 0 (`-no-reboot`) and therefore fails; the power-off
