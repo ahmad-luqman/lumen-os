@@ -5,6 +5,7 @@ failed scenarios to write the job summary), and CI's TCG re-run of failed
 scenarios (its step's shell, and the pinned pytest's --last-failed behaviour it
 relies on)."""
 
+import ast
 import functools
 import importlib.util
 import json
@@ -569,6 +570,17 @@ def assert_heavy_workflow(workflow):
         "tests/conftest.py",
         "Makefile",
         "pyproject.toml",
+        "tools/runtimes/**",
+        "tools/alpine-runtimes.*",
+        "tools/mkrootfs-runtimes.sh",
+        "tools/runtime-sources.py",
+        "tools/alpine-image-lib.sh",
+        "tools/alpine-lock.py",
+        "tools/fetch-alpine-packages.sh",
+        "tools/fetch-deps.sh",
+        "tools/mirror-alpine-packages.sh",
+        "tools/harness/lumen_harness/rootfs.py",
+        "tools/harness/lumen_harness/shell.py",
     } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
@@ -596,6 +608,12 @@ def assert_heavy_workflow(workflow):
     )
     assert "heavy-junit-${{ github.run_id }}" not in workflow
     [kvm] = [s for s in steps if "name: Enable and require KVM" in s]
+    [runtime_restore] = [s for s in steps if "name: Restore M10 runtime packages" in s]
+    [runtime_fetch] = [s for s in steps if "run: make deps-runtimes" in s]
+    [runtime_save] = [
+        s for s in steps if "name: Save verified M10 runtime packages before building" in s
+    ]
+    [runtime_build] = [s for s in steps if "run: make rootfs-runtimes" in s]
     [scenarios] = [s for s in steps if "run: make test-heavy" in s]
     [junit_upload] = [s for s in steps if "name: Upload shard JUnit for heavy feature gate" in s]
     [shard_upload] = [s for s in steps if "name: Upload heavy results and failure artifacts" in s]
@@ -607,6 +625,10 @@ def assert_heavy_workflow(workflow):
     assert (
         steps.index(selection)
         < steps.index(kvm)
+        < steps.index(runtime_restore)
+        < steps.index(runtime_fetch)
+        < steps.index(runtime_save)
+        < steps.index(runtime_build)
         < steps.index(scenarios)
         < steps.index(junit_upload)
         < steps.index(shard_upload)
@@ -616,6 +638,20 @@ def assert_heavy_workflow(workflow):
         < steps.index(gate_upload)
         < steps.index(require_shards)
     )
+    assert "id: runtime-packages" in runtime_restore
+    assert "uses: actions/cache/restore@v6" in runtime_restore
+    assert "path: build/deps/alpine-runtimes" in runtime_restore
+    assert (
+        "hashFiles('tools/alpine-runtimes.lock', 'tools/fetch-alpine-packages.sh', "
+        "'tools/alpine-lock.py')"
+    ) in runtime_restore
+    assert re.search(r"^        run: make deps-runtimes$", runtime_fetch, re.MULTILINE)
+    assert "if: steps.runtime-packages.outputs.cache-hit != 'true'" in runtime_save
+    assert "uses: actions/cache/save@v6" in runtime_save
+    assert "path: build/deps/alpine-runtimes" in runtime_save
+    assert "key: ${{ steps.runtime-packages.outputs.cache-primary-key }}" in runtime_save
+    assert re.search(r"^        run: make rootfs-runtimes$", runtime_build, re.MULTILINE)
+    assert "rootfs-runtimes" not in ci
     assert kvm.index("udevadm trigger") < kvm.index("udevadm settle") < kvm.index("test -c")
     assert "test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm" in kvm
     assert "exit 1" in kvm
@@ -668,6 +704,8 @@ def test_heavy_workflow_is_pinned_and_kvm_only():
     ("before", "after"),
     [
         ("run: make test-heavy", "run: make test-heavy || true"),
+        ("run: make deps-runtimes", "run: make deps-runtimes || true"),
+        ("run: make rootfs-runtimes", "run: make rootfs-runtimes || true"),
         ("status --check --tier heavy", "status --check --tier heavy || true"),
         ("          sudo udevadm settle\n", ""),
         (
@@ -921,6 +959,19 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tests/scenarios/test_net.py", "-pytestmark = pytest.mark.heavy\n", True),
         ("tests/scenarios/test_net.py", "+    assert tcp_echo()\n", False),
         ("tests/scenarios/test_conformance.py", "+    assert socket_suite()\n", True),
+        ("tests/scenarios/test_runtimes.py", "+    assert cpp20()\n", True),
+        ("tools/runtimes/cpp/main.cpp", "+int x;\n", True),
+        ("tools/alpine-runtimes.lock", "+pkg\n", True),
+        ("tools/alpine-runtimes.txt", "+g++\n", True),
+        ("tools/mkrootfs-runtimes.sh", "+echo hi\n", True),
+        ("tools/runtime-sources.py", "+pass\n", True),
+        ("tools/alpine-image-lib.sh", "+pass\n", True),
+        ("tools/alpine-lock.py", "+pass\n", True),
+        ("tools/fetch-alpine-packages.sh", "+pass\n", True),
+        ("tools/fetch-deps.sh", "+pass\n", True),
+        ("tools/mirror-alpine-packages.sh", "+pass\n", True),
+        ("tools/harness/lumen_harness/rootfs.py", "+pass\n", True),
+        ("tools/harness/lumen_harness/shell.py", "+pass\n", True),
         ("tools/harness/lumen_harness/gvisor_guest.py", "", True),
         (".github/workflows/heavy.yml", "", True),
         ("tools/harness/lumen_harness/status.py", "", True),
@@ -945,11 +996,34 @@ def test_heavy_pr_filter_selects_only_relevant_changes(
         assert "skipping KVM build and scenarios" in run.stdout
 
 
-@pytest.mark.parametrize("target", ["test-heavy", "status", "status-check", "test-host", "build"])
+@pytest.mark.parametrize(
+    "target",
+    [
+        "test-heavy",
+        "status",
+        "status-check",
+        "deps-runtimes",
+        "rootfs-runtimes",
+        "$(BUILD)/deps/alpine-runtimes/.lock",
+        "$(BUILD)/alpine-runtimes.ext4",
+        "test-host",
+        "build",
+    ],
+)
 def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
     tmp_path, heavy_git_stub_dir, target
 ):
-    before = "build:\n\tbuild\ntest-host:\n\thost\nstatus:\n\twrite\nstatus-check:\n\tcheck\ntest-heavy:\n\theavy\n"
+    before = (
+        "build:\n\tbuild\n"
+        "test-host:\n\thost\n"
+        "status:\n\twrite\n"
+        "status-check:\n\tcheck\n"
+        "test-heavy:\n\theavy\n"
+        "deps-runtimes:\n\tdeps\n"
+        "rootfs-runtimes:\n\trootfs\n"
+        "$(BUILD)/deps/alpine-runtimes/.lock:\n\tlock\n"
+        "$(BUILD)/alpine-runtimes.ext4:\n\timage\n"
+    )
     after = before.replace(target + ":\n\t", target + ":\n\tchanged ")
     revision = "origin/main...HEAD"
     responses = {
@@ -961,7 +1035,8 @@ def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
     }
     run, output = run_heavy_filter(tmp_path, heavy_git_stub_dir, responses)
     assert run.returncode == 0, run.stdout + run.stderr
-    assert output == f"run={str(target in ('test-heavy', 'status', 'status-check')).lower()}\n"
+    expected = target not in ("test-host", "build")
+    assert output == f"run={str(expected).lower()}\n"
 
 
 @pytest.mark.parametrize("event", ["workflow_dispatch", "schedule"])
@@ -1363,3 +1438,181 @@ def test_runtime_workflow_covers_image_inputs_and_failure_reporting():
     check = ci_step("tools/mirror-alpine-packages.sh check", job_id="host")
     assert "tools/mirror-alpine-packages.sh check tools/alpine-runtimes.lock" in check
     assert "fetch-alpine-packages" not in check
+
+
+def _load_test_runtimes():
+    path = REPO_ROOT / "tests/scenarios/test_runtimes.py"
+    spec = importlib.util.spec_from_file_location("_lumen_test_runtimes", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_runtime_shard_assignment_and_merged_heavy_gate(tmp_path, monkeypatch):
+    """Every `@pytest.mark.heavy` function in `test_runtimes.py` is mapped in
+    `_RUNTIME_SHARDS`, runs on exactly one heavy shard (distributed across all
+    4 shards for D1-D4), raises KeyError loudly when unmapped, runs unsharded
+    locally, and after `merge-junit` yields one verdict in `junit_results`."""
+    runtimes_path = REPO_ROOT / "tests/scenarios/test_runtimes.py"
+    mod = _load_test_runtimes()
+
+    def _is_heavy_mark(dec: ast.expr) -> bool:
+        return (
+            isinstance(dec, ast.Attribute)
+            and dec.attr == "heavy"
+            and isinstance(dec.value, ast.Attribute)
+            and dec.value.attr == "mark"
+            and isinstance(dec.value.value, ast.Name)
+            and dec.value.value.id == "pytest"
+        )
+
+    tree = ast.parse(runtimes_path.read_text())
+    heavy_funcs = {
+        node.name
+        for node in tree.body
+        if isinstance(node, ast.FunctionDef)
+        and any(_is_heavy_mark(dec) for dec in node.decorator_list)
+    }
+    shards = mod._RUNTIME_SHARDS
+    assert heavy_funcs, "expected at least one @pytest.mark.heavy test in test_runtimes.py"
+    assert heavy_funcs <= set(shards), sorted(heavy_funcs - set(shards))
+    assert set(shards.values()) == {1, 2, 3, 4}, shards
+    assert shards["test_cpp20_multifile_build"] == 4
+
+    # Unmapped test fails loudly with KeyError both unsharded and on every shard.
+    monkeypatch.delenv("LUMEN_GVISOR_SHARD", raising=False)
+    with pytest.raises(KeyError):
+        mod._require_runtime_shard("test_unmapped_runtime_gate")
+    for idx in range(1, 5):
+        monkeypatch.setenv("LUMEN_GVISOR_SHARD", f"{idx}/4")
+        with pytest.raises(KeyError):
+            mod._require_runtime_shard("test_unmapped_runtime_gate")
+
+    # Unset LUMEN_GVISOR_SHARD: every runtime gate runs locally without skipping.
+    monkeypatch.delenv("LUMEN_GVISOR_SHARD", raising=False)
+    for name in shards:
+        mod._require_runtime_shard(name)
+
+    # Sharded runs: every runtime gate runs on exactly one shard for total=4 and total=2.
+    for total in (4, 2):
+        for name in shards:
+            ran_on = []
+            for idx in range(1, total + 1):
+                monkeypatch.setenv("LUMEN_GVISOR_SHARD", f"{idx}/{total}")
+                try:
+                    mod._require_runtime_shard(name)
+                except pytest.skip.Exception:
+                    continue
+                ran_on.append(idx)
+            assert len(ran_on) == 1, (name, total, ran_on)
+            if total == 4 and name == "test_cpp20_multifile_build":
+                assert ran_on == [4]
+
+    # Simulate 4 heavy shards merging JUnit (3 skipped + 1 executed for D4) and
+    # verify merge-junit + junit_results + feature_status against runtimes.toml.
+    [cpp_feature] = [
+        f
+        for f in status.load_features()
+        if f["area"] == "runtimes"
+        and "scenario:test_runtimes::test_cpp20_multifile_build" in f["tests"]
+    ]
+    assert cpp_feature["tier"] == "heavy"
+    owner = shards["test_cpp20_multifile_build"]
+    for owner_ok in (True, False):
+        shard_xmls = []
+        for idx in range(1, 5):
+            xml_path = tmp_path / f"scenarios-heavy-{owner_ok}-{idx}.xml"
+            if idx == owner:
+                body = "" if owner_ok else '<failure message="boom"/>'
+            else:
+                body = '<skipped type="pytest.skip" message="other shard"/>'
+            xml_path.write_text(
+                '<testsuite name="pytest">'
+                '<properties><property name="commit" value="deadbeef"/></properties>'
+                '<testcase classname="tests.scenarios.test_runtimes" '
+                f'name="test_cpp20_multifile_build">{body}</testcase>'
+                "</testsuite>"
+            )
+            shard_xmls.append(xml_path)
+        merged = tmp_path / f"scenarios-heavy-{owner_ok}.xml"
+        assert status.merge_junit(merged, shard_xmls) == 0
+        assert status.report_is_current(merged, "deadbeef")
+        results = status.junit_results(merged, "scenario")
+        assert results == {"scenario:test_runtimes::test_cpp20_multifile_build": owner_ok}
+        assert status.feature_status(cpp_feature["tests"], results) == (
+            "pass" if owner_ok else "fail"
+        )
+
+
+def test_runtime_rootfs_missing_fails_in_ci_and_skips_locally(tmp_path, monkeypatch):
+    """A missing runtime image fails closed on Linux CI and skips locally."""
+    mod = _load_test_runtimes()
+    missing = tmp_path / "missing-alpine-runtimes.ext4"
+    monkeypatch.setattr(mod, "_RUNTIME_IMAGE", missing)
+
+    monkeypatch.setenv("CI", "true")
+    monkeypatch.setattr(mod.sys, "platform", "linux")
+    with pytest.raises(pytest.fail.Exception, match="build/alpine-runtimes.ext4 is missing"):
+        try:
+            mod._require_runtime_rootfs()
+        except pytest.skip.Exception as exc:
+            raise AssertionError(f"CI skipped instead of failing: {exc}") from exc
+
+    monkeypatch.delenv("CI", raising=False)
+    with pytest.raises(pytest.skip.Exception, match="no build/alpine-runtimes.ext4"):
+        mod._require_runtime_rootfs()
+
+    present = tmp_path / "alpine-runtimes.ext4"
+    present.write_bytes(b"img")
+    monkeypatch.setattr(mod, "_RUNTIME_IMAGE", present)
+    assert mod._require_runtime_rootfs() == present
+
+
+def test_runtime_autouse_shard_fixture_wires_skip_and_ci_fail(tmp_path):
+    """Subprocess pytest confirms the autouse shard fixture runs before boot:
+    shard 1/4 skips on shard mismatch, shard 4/4 reaches the missing-image
+    check (skipping locally, failing on Linux CI) without booting QEMU."""
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTEST_ADDOPTS", "CI", "LUMEN_GVISOR_SHARD")
+    }
+    base_env["PYTHONPATH"] = str(REPO_ROOT / "tools/harness")
+
+    def run_runtimes(shard: str, *, ci_linux: bool = False) -> subprocess.CompletedProcess[str]:
+        env = {**base_env, "LUMEN_GVISOR_SHARD": shard}
+        if ci_linux:
+            env["CI"] = "true"
+        platform_patch = "sys.platform = 'linux'; " if ci_linux else ""
+        code = (
+            "import sys; from pathlib import Path; import pytest, lumen_harness; "
+            f"{platform_patch}"
+            "lumen_harness.BUILD_DIR = Path(sys.argv[1]); "
+            "sys.exit(pytest.main("
+            "['tests/scenarios/test_runtimes.py', '-m', 'heavy', '-rs', '-p', 'no:xdist']))"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", code, str(tmp_path)],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    other = run_runtimes("1/4")
+    assert other.returncode == 0, other.stdout + other.stderr
+    assert "1 skipped" in other.stdout and "runs on heavy shard 4/4" in other.stdout, other.stdout
+
+    owner_local = run_runtimes("4/4")
+    assert owner_local.returncode == 0, owner_local.stdout + owner_local.stderr
+    assert (
+        "1 skipped" in owner_local.stdout and "no build/alpine-runtimes.ext4" in owner_local.stdout
+    ), owner_local.stdout
+
+    owner_ci = run_runtimes("4/4", ci_linux=True)
+    assert owner_ci.returncode == 1, owner_ci.stdout + owner_ci.stderr
+    assert (
+        "1 failed" in owner_ci.stdout and "build/alpine-runtimes.ext4 is missing" in owner_ci.stdout
+    ), owner_ci.stdout

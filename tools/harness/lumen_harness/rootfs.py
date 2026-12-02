@@ -107,15 +107,15 @@ class BusyboxRun(NamedTuple):
     raw: str
 
 
-def run_busybox(m, args: str) -> BusyboxRun:
+def run_busybox(m, args: str, *, timeout: float = 60) -> BusyboxRun:
     """Run `/bin/busybox <args>` on machine `m` (booted with a rootfs) from
-    the serial shell, waiting up to 60 seconds for the prompt after it.
+    the serial shell, waiting up to `timeout` seconds for the prompt after it.
     Raises AssertionError, with the output, unless its
     last line is the `linux:` line giving the exit code and leaked frames
     (`BUSYBOX_EXIT`)."""
     from . import shell
 
-    raw = shell.run(m, f"linux /bin/busybox {args}", 60)
+    raw = shell.run(m, f"linux /bin/busybox {args}", timeout)
     lines = raw.splitlines()
     done = BUSYBOX_EXIT.fullmatch(lines[-1]) if lines else None
     assert done, f"no `linux: /bin/busybox exit=...` line last:\n{raw}"
@@ -191,6 +191,48 @@ def debugfs_names(image: Path, directory: str, *, tool: Path | None = None) -> s
         line.split("/") for line in debugfs(image, f"ls -p {directory}", tool=tool).splitlines()
     ]
     return {row[5] for row in rows if len(row) > 6} - {".", ".."}
+
+
+def dump_regular(disk: Path, guest_path: str, dest: Path, *, tool: Path | None = None) -> bytes:
+    """Assert `guest_path` is a regular file on `disk`, dump it to `dest`, and
+    return its bytes."""
+    stat_out = debugfs(disk, f"stat {guest_path}", tool=tool)
+    assert "Type: regular" in stat_out, stat_out
+    debugfs(disk, f'dump {guest_path} "{dest}"', tool=tool)
+    return dest.read_bytes()
+
+
+def stage_guest_files(
+    disk: Path,
+    tmp_path: Path,
+    files: Mapping[str, str],
+    *,
+    tool: Path | None = None,
+) -> None:
+    """Write each `guest_path -> content` file into `disk` before QEMU opens it.
+
+    Asserts each top-level staging directory (e.g. `/d2-py`, `/d3-ruby`,
+    `/work-cpp20`) is absent beforehand so staging always starts fresh, then
+    creates only the needed parent directories below it.
+    """
+    stage_dir = tmp_path / "guest-stage"
+    stage_dir.mkdir(exist_ok=True)
+    root_names = debugfs_names(disk, "/", tool=tool)
+    top_dirs = {Path(p).parts[1] for p in files if len(Path(p).parts) >= 3}
+    for name in sorted(top_dirs):
+        assert name not in root_names, f"staging directory /{name} already exists on {disk}"
+    created: set[str] = {"/"}
+    for guest_path in files:
+        for parent in reversed(Path(guest_path).parents):
+            parent_str = str(parent)
+            if parent_str in created:
+                continue
+            debugfs(disk, f"mkdir {parent_str}", tool=tool, write=True)
+            created.add(parent_str)
+    for idx, (guest_path, content) in enumerate(files.items()):
+        local = stage_dir / f"{idx}-{Path(guest_path).name}"
+        local.write_text(content, encoding="utf-8")
+        debugfs(disk, f'write "{local}" {guest_path}', tool=tool, write=True)
 
 
 def parse_gnu_readobj(text: str) -> tuple[str | None, tuple[str, ...]]:

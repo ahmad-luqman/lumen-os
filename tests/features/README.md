@@ -56,12 +56,21 @@ succeed only while there are no heavy feature rows.
 Other pytest failures remain failures. Neither the target nor `heavy.yml`
 falls back to TCG or runs a TCG retry. Only the workflow's outer job has a
 timeout. Its PR paths cover itself, all features/scenarios, `status.py`,
-`__main__.py`, `tests/conftest.py`, `Makefile`, and `pyproject.toml`. After
-checkout, a cheap first job compares `origin/<base>...HEAD`. It enables the
+`__main__.py`, `tests/conftest.py`, `Makefile`, `pyproject.toml`, the gVisor
+suite inputs, and the M10 runtime image and harness inputs (`tools/runtimes/**`,
+`tools/alpine-runtimes.*`, `tools/mkrootfs-runtimes.sh`,
+`tools/runtime-sources.py`, `tools/alpine-image-lib.sh`,
+`tools/alpine-lock.py`, `tools/fetch-alpine-packages.sh`,
+`tools/fetch-deps.sh`, `tools/mirror-alpine-packages.sh`,
+`tools/harness/lumen_harness/rootfs.py`, `tools/harness/lumen_harness/shell.py`).
+After checkout, a cheap first job compares `origin/<base>...HEAD`. It enables the
 KVM job only for changed feature `tier` lines, added/removed `mark.heavy`
-lines, changes anywhere in the known heavy scenario file `test_conformance.py`,
-heavy.yml, status.py, conftest.py or __main__.py, or changes to Makefile's
-`test-heavy`, `status` or `status-check` targets. Otherwise the workflow
+lines, changes anywhere in the known heavy scenario files `test_conformance.py`
+and `test_runtimes.py`, heavy.yml, status.py, conftest.py, `__main__.py`, the
+gVisor or M10 runtime image/harness inputs, or changes to Makefile's
+`test-heavy`, `status`, `status-check`, `deps-runtimes`, `rootfs-runtimes`,
+`$(BUILD)/deps/alpine-runtimes/.lock`, or `$(BUILD)/alpine-runtimes.ext4`
+targets. Otherwise the workflow
 succeeds without installing dependencies, building images or running heavy
 scenarios. Dispatch and nightly runs always enable the KVM job; there is no
 merge-queue trigger.

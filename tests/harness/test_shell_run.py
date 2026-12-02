@@ -5,11 +5,13 @@ and lumen_harness.klog's line format."""
 import re
 
 import pytest
+from lumen_harness import rootfs
 from lumen_harness.klog import LOG_LINE, is_log_line, level_of, stamp_capturing
 from lumen_harness.qemu import ExpectTimeout
 from lumen_harness.shell import (
     Output,
     allowed,
+    assert_frame_floor,
     blk_dirty,
     echo_pattern,
     mem_frames,
@@ -292,6 +294,65 @@ def test_mem_frames_rejects_missing_frames_line():
     m = FakeMachine("lumen> mem\nmem: frames, heap and kernel stacks\nlumen> ")
     with pytest.raises(AssertionError, match="no frames line in `mem`"):
         mem_frames(m)
+
+
+def _fake_mem_machine(free: int, owned: int, low: int) -> FakeMachine:
+    line = (
+        f"  frames  1.0 MiB of 1.0 GiB used "
+        f"({free} frames of {owned} free, 4 KiB each; low 64.0 MiB, {low} frames)"
+    )
+    return FakeMachine(f"lumen> mem\nmem: frames, heap and kernel stacks\n{line}\nlumen> ")
+
+
+def test_assert_frame_floor_checks_floor_order_and_frames_arg():
+    floor_frames = 64 * 1024 * 1024 // 4096
+
+    # Passes at the exact 64 MiB floor via `mem`.
+    m = _fake_mem_machine(free=floor_frames, owned=floor_frames * 2, low=floor_frames)
+    assert assert_frame_floor(m) == floor_frames
+    assert m.sent == ["mem"]
+
+    # Fails one frame below the floor.
+    m_low = _fake_mem_machine(free=floor_frames, owned=floor_frames * 2, low=floor_frames - 1)
+    with pytest.raises(AssertionError, match="fell below 64 MiB"):
+        assert_frame_floor(m_low)
+
+    # Fails when min_free > free.
+    m_bad_order = _fake_mem_machine(free=floor_frames, owned=floor_frames * 2, low=floor_frames + 1)
+    with pytest.raises(AssertionError):
+        assert_frame_floor(m_bad_order)
+
+    # `frames=` path reuses supplied counts without sending `mem`.
+    silent = FakeMachine("")
+    assert (
+        assert_frame_floor(silent, frames=(floor_frames, floor_frames * 2, floor_frames, "raw"))
+        == floor_frames
+    )
+    assert silent.sent == []
+    with pytest.raises(AssertionError, match="fell below 64 MiB"):
+        assert_frame_floor(silent, frames=(floor_frames, floor_frames * 2, floor_frames - 1, "raw"))
+    assert silent.sent == []
+
+
+def test_stage_guest_files_rejects_existing_dir_and_stages_fresh(tmp_path, monkeypatch):
+    calls: list[tuple[str, bool]] = []
+
+    def fake_debugfs(_image, request, *, tool=None, write=False):
+        calls.append((request, write))
+        return ""
+
+    monkeypatch.setattr(rootfs, "debugfs", fake_debugfs)
+    monkeypatch.setattr(rootfs, "debugfs_names", lambda _img, _dir, *, tool=None: {"etc", "work"})
+
+    with pytest.raises(AssertionError, match="staging directory /work already exists"):
+        rootfs.stage_guest_files(tmp_path / "disk.ext4", tmp_path, {"/work/app/main.cpp": "x"})
+    assert calls == []
+
+    monkeypatch.setattr(rootfs, "debugfs_names", lambda _img, _dir, *, tool=None: {"etc"})
+    rootfs.stage_guest_files(tmp_path / "disk.ext4", tmp_path, {"/work/app/main.cpp": "int x;"})
+    assert [req for req, _ in calls[:2]] == ["mkdir /work", "mkdir /work/app"]
+    assert calls[2][0].startswith("write ") and calls[2][0].endswith(" /work/app/main.cpp")
+    assert all(write for _, write in calls)
 
 
 def test_parse_kv_lines_accepts_values_and_drops_step_starts():

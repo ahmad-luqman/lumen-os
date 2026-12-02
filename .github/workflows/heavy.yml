@@ -15,12 +15,25 @@ on:
       - 'pyproject.toml'
       # D4 (#490): the gVisor gate's runner, image, baseline and xfail list.
       - 'tools/*gvisor*'
-      # #530: the shared ext4 builder behind the gVisor image.
+      # #530: the shared ext4 builder behind the gVisor and runtime images.
       - 'tools/ext4-image.sh'
       - 'tools/ext4-signed-hash.sh'
       - 'tools/harness/lumen_harness/gvisor.py'
       - 'tools/harness/lumen_harness/gvisor_guest.py'
       - 'tests/conformance/gvisor-*'
+      # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime image, sources,
+      # and harness helpers used by test_runtimes.py.
+      - 'tools/runtimes/**'
+      - 'tools/alpine-runtimes.*'
+      - 'tools/mkrootfs-runtimes.sh'
+      - 'tools/runtime-sources.py'
+      - 'tools/alpine-image-lib.sh'
+      - 'tools/alpine-lock.py'
+      - 'tools/fetch-alpine-packages.sh'
+      - 'tools/fetch-deps.sh'
+      - 'tools/mirror-alpine-packages.sh'
+      - 'tools/harness/lumen_harness/rootfs.py'
+      - 'tools/harness/lumen_harness/shell.py'
   schedule:
     - cron: '23 3 * * *'
 
@@ -61,7 +74,12 @@ jobs:
               selected = False
               for line in text.splitlines():
                   if line and not line[0].isspace() and not line.startswith("#"):
-                      selected = bool(re.match(r"(?:test-heavy|status|status-check)\s*:", line))
+                      selected = bool(re.match(
+                          r"(?:test-heavy|status|status-check|deps-runtimes|rootfs-runtimes"
+                          r"|\$\(BUILD\)/deps/alpine-runtimes/\.lock"
+                          r"|\$\(BUILD\)/alpine-runtimes\.ext4)\s*:",
+                          line,
+                      ))
                   if selected:
                       blocks.append(line)
               return blocks
@@ -77,6 +95,7 @@ jobs:
                   "tools/harness/lumen_harness/__main__.py",
                   "tests/conftest.py",
                   "tests/scenarios/test_conformance.py",
+                  "tests/scenarios/test_runtimes.py",
                   "tools/harness/lumen_harness/gvisor.py",
                   "tools/harness/lumen_harness/gvisor_guest.py",
                   "tools/mkrootfs-gvisor.sh",
@@ -86,8 +105,21 @@ jobs:
                   "tools/fetch-gvisor-tests.sh",
                   "tests/conformance/gvisor-native.txt",
                   "tests/conformance/gvisor-xfail.txt",
+                  "tools/alpine-runtimes.lock",
+                  "tools/alpine-runtimes.txt",
+                  "tools/mkrootfs-runtimes.sh",
+                  "tools/runtime-sources.py",
+                  "tools/alpine-image-lib.sh",
+                  "tools/alpine-lock.py",
+                  "tools/fetch-alpine-packages.sh",
+                  "tools/fetch-deps.sh",
+                  "tools/mirror-alpine-packages.sh",
+                  "tools/harness/lumen_harness/rootfs.py",
+                  "tools/harness/lumen_harness/shell.py",
               }
-              needed = bool(whole_files.intersection(paths))
+              needed = bool(whole_files.intersection(paths)) or any(
+                  p.startswith("tools/runtimes/") for p in paths
+              )
               for path in filter(None, paths):
                   if needed:
                       break
@@ -172,6 +204,24 @@ jobs:
           key: ${{ steps.gvisor-sources.outputs.cache-primary-key }}
       - name: Cross-build the gVisor subset and its image
         run: make gvisor-tests rootfs-gvisor
+      # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime packages and
+      # image for test_runtimes.py (kept out of ci.yml).
+      - name: Restore M10 runtime packages
+        id: runtime-packages
+        uses: actions/cache/restore@v6
+        with:
+          path: build/deps/alpine-runtimes
+          key: alpine-runtimes-${{ runner.os }}-${{ hashFiles('tools/alpine-runtimes.lock', 'tools/fetch-alpine-packages.sh', 'tools/alpine-lock.py') }}
+      - name: Fetch and verify pinned M10 runtime packages
+        run: make deps-runtimes
+      - name: Save verified M10 runtime packages before building
+        if: steps.runtime-packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/deps/alpine-runtimes
+          key: ${{ steps.runtime-packages.outputs.cache-primary-key }}
+      - name: Build the M10 runtime image
+        run: make rootfs-runtimes
       - name: Heavy QEMU scenarios
         id: scenarios
         env:

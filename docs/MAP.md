@@ -1775,8 +1775,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Machine.screenshot_via_serial`),
   `shell.py` (`run`: a serial command's output, the log's lines taken out
   and kept, a WARN or ERROR failing it unless allowed or host-timed;
-  `PROMPT`; `heap_line`, `mem_frames`, `blk_dirty` (4 KiB blocks),
-  `parse_kv_lines`, `settle_screen_shells`),
+  `PROMPT`; `heap_line`, `mem_frames`, `assert_frame_floor`, `blk_dirty`
+  (4 KiB blocks), `parse_kv_lines`, `settle_screen_shells`),
   `klog.py` (the kernel log line's format, as kernel/src/klog.rs
   prints it; `HOST_TIMED`, the warnings a loaded host can cause on its own,
   each tied to the kernel's text — incl. the 2 s TLB shootdown stall warning, #376 — and `unexpected_warnings`, a run's "no
@@ -1784,8 +1784,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `klog::hold_repeats` guard's lines), `rootfs.py` (matched `e2fsprogs` discovery,
   per-test `alpine-rootfs.ext4` (`copy_rootfs`) and `alpine-dev.ext4`
   (`copy_dev_rootfs`, CoW clone via `cp -c`/`--reflink=auto`, #344) copy
-  isolation, `e2fsck -fn`, `debugfs`
-  and `debugfs_names` (reading an image back, any error line failing),
+  isolation, `e2fsck -fn`, `debugfs`, `debugfs_names`, `dump_regular`, and
+  `stage_guest_files` (reading and staging ext4 images, any error line failing),
   `llvm-readobj` dynamic musl ELF checks, `run_busybox`: a `linux
   /bin/busybox` run's output, exit code and leaked frames (`BusyboxRun`,
   `BUSYBOX_EXIT`), #324, and `warm_up`: one uncounted
@@ -1945,8 +1945,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   heavy-tier gate on loopback only with incremental schema-3 reports and is
   mapped in `tests/features/net.toml` (`tier = "heavy"`).
   `.github/workflows/heavy.yml` runs 4 parallel duration-balanced matrix shards
-  (60-minute limit, uploading
-  `gvisor-report-<i>.json` and per-shard JUnit artifacts with `overwrite: true`)
+  (60-minute limit, always building `build/alpine-runtimes.ext4` with cached
+  `build/deps/alpine-runtimes` packages — `ci.yml` never builds it — and
+  uploading `gvisor-report-<i>.json` and per-shard JUnit artifacts with
+  `overwrite: true`)
   and a downstream `heavy-gate` job downloads the shard JUnit artifacts
   (`pattern`/`merge-multiple`), merges them via `lumen_harness merge-junit`
   (failing on any missing shard), and runs `status --check --tier heavy`, which
@@ -1978,7 +1980,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `tools/mkrootfs-runtimes.sh` (#581), `tools/alpine-runtimes.{txt,lock}`:
   opt-in `make deps-runtimes rootfs-runtimes`, shared Alpine lock/fetch/stage,
   `tools/alpine-image-lib.sh` and ext4 helpers, producing
-  `build/alpine-runtimes.ext4` (`lumen-runtimes`). The lead resolves the lock on a networked host; no placeholder lock is shipped.
+  `build/alpine-runtimes.ext4` (`lumen-runtimes`; `heavy.yml` always builds it
+  with cached packages, while `ci.yml` never does). The lead resolves the lock on a networked host; no placeholder lock is shipped.
   `tools/runtimes/` holds small D1–D4 sources installed at `/opt/m10`:
   Go file proxy, Cargo vendor/proc-macro/build script, npm local tarball, C++20.
   `tools/runtime-sources.py` generates deterministic archives and verifies every
@@ -2129,14 +2132,24 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   #395 gates, M9's D1 `apk`/`curl` HTTPS gate #487, D2 `python3`
   `asyncio`/`sqlite3`/setuptools C-extension gate #488 and D3 `ruby`/`gem`
   gate #489, with M8 D2/D3 and M9 D2/D3 helpers `_ash_script_lines`,
-  `_SH_PREAMBLE` (incl. `require_in_log`), `_stage_guest_files`,
-  `_assert_frame_floor`, `_record_a3_footprint`, `_dump_regular` and
-  `_assert_persisted_elf_so`, and #355's allocation check on both images, no
-  leaked blocks), `test_conformance.py` (both suites boot through
-  `boot_with_virtio_rng`, #560: M8 D4 musl `libc-test` core against
+  `_SH_PREAMBLE` (incl. `require_in_log`), `_record_a3_footprint`, and
+  `_assert_persisted_elf_so`, plus shared `stage_guest_files`/`dump_regular`
+  (`rootfs.py`) and `assert_frame_floor` (`shell.py`), and #355's allocation
+  check on both images, no leaked blocks), `test_conformance.py` (both suites
+  boot through `boot_with_virtio_rng`, #560: M8 D4 musl `libc-test` core against
   `tests/conformance/libc-test-xfail.txt`, #396; M9 D4 `@pytest.mark.heavy`
   `test_gvisor_socket_suite` against `gvisor-native.txt` and
-  `gvisor-xfail.txt`, #490), and `test_smp.py` (incl. MT stress, #390).
+  `gvisor-xfail.txt`, #490), `test_runtimes.py` (M10 heavy-tier runtime gates
+  on 2 GiB guests from `build/alpine-runtimes.ext4`, work directories on ext4,
+  floors and outcomes only, with autouse `_runtime_shard_gate` /
+  `_RUNTIME_SHARDS` pinning D1–D4 across the 4 heavy shards so after
+  `merge-junit`, `junit_results` (which ignores `<skipped/>`) sees exactly one
+  result per test; helpers `_require_runtime_rootfs` and `_assert_x86_64_elf`
+  for D1–D4 (only D4 so far); feature rows in `tests/features/runtimes.toml`:
+  D4 `test_cpp20_multifile_build` #606 running `/opt/m10/run.sh cpp` plus a
+  parallel `make -j2` multi-file C++20 build exercising `<thread>`,
+  `<filesystem>`, `std::format`, concepts, and cross-`.so` exception unwinding
+  with `e2fsck` and persisted ELF checks), and `test_smp.py` (incl. MT stress, #390).
   `tests/harness/`: harness self-tests (incl. `test_crash.py` (#492),
   `test_rng.py` (#496), `test_rootfs.py`,
   `test_rootfs_dev.py`, `test_libctest.py`,
