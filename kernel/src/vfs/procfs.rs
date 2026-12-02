@@ -466,13 +466,12 @@ impl VfsInode for ProcfsInode {
                     Ok(self.spawn(ProcKind::PidDir(pid)) as Arc<dyn VfsInode>)
                 }
             },
-            ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 => {
-                let (parent, child, child_name) = self.kind.sys_directory();
+            ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 | ProcKind::SysFs | ProcKind::SysInotify => {
+                let (parent, children) = self.kind.sys_children();
                 let proc_kind = match name {
                     b"." => self.kind,
                     b".." => parent,
-                    n if n == child_name => child,
-                    _ => return Err(VfsError::NoEnt),
+                    other => children.iter().find_map(|&(n, k)| (n == other).then_some(k)).ok_or(VfsError::NoEnt)?,
                 };
                 Ok(self.spawn(proc_kind) as Arc<dyn VfsInode>)
             }
@@ -593,13 +592,13 @@ impl VfsInode for ProcfsInode {
                         .push((PROC_PID_CURSOR + u64::from(pid), dir_entry(ProcKind::PidDir(pid), format!("{pid}"))));
                 }
             }
-            ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 => {
-                let (parent, child, name) = self.kind.sys_directory();
-                entries.extend((0u64..).zip([
-                    dir_entry(self.kind, "."),
-                    dir_entry(parent, ".."),
-                    dir_entry(child, name),
-                ]));
+            ProcKind::Sys | ProcKind::SysNet | ProcKind::SysIpv4 | ProcKind::SysFs | ProcKind::SysInotify => {
+                let (parent, children) = self.kind.sys_children();
+                entries.push((0, dir_entry(self.kind, ".")));
+                entries.push((1, dir_entry(parent, "..")));
+                for (i, &(child_name, child_kind)) in children.iter().enumerate() {
+                    entries.push((2 + i as u64, dir_entry(child_kind, child_name)));
+                }
             }
             ProcKind::PidDir(pid) => {
                 if !Self::pid_exists(pid) {
@@ -657,7 +656,7 @@ impl VfsInode for ProcfsInode {
 
     fn truncate(&self, _size: u64) -> Result<(), VfsError> {
         match self.kind {
-            ProcKind::LocalPortRange => Ok(()),
+            ProcKind::LocalPortRange | ProcKind::InotifyLimit(_) => Ok(()),
             ProcKind::PidUidMap(pid) | ProcKind::PidGidMap(pid) => {
                 if !Self::pid_exists(pid) {
                     return Err(VfsError::NoEnt);
@@ -733,6 +732,7 @@ impl VfsInode for ProcfsInode {
                 let (min, max) = crate::net::stack::NetStack::get().local_port_range();
                 format!("{min}\t{max}\n").into_bytes()
             }
+            ProcKind::InotifyLimit(limit) => format!("{}\n", super::inotify::get_limit(limit)).into_bytes(),
             ProcKind::Cpuinfo => format_cpuinfo().into_bytes(),
             ProcKind::Meminfo => format_meminfo().into_bytes(),
             ProcKind::Mounts | ProcKind::PidMounts(_) => format_mounts().into_bytes(),
@@ -766,6 +766,13 @@ impl VfsInode for ProcfsInode {
                 let (old_min, old_max) = crate::net::stack::NetStack::get().local_port_range();
                 let (min, max) = (min.unwrap_or(old_min), max.unwrap_or(old_max));
                 crate::net::stack::NetStack::get().set_local_port_range(min, max).map_err(|_| VfsError::Inval)?;
+                Ok(consumed)
+            }
+            ProcKind::InotifyLimit(limit) => {
+                let (val, consumed) = lumen_vfs::procfs::parse_proc_sysctl_int(buf, offset)?;
+                if let Some(val) = val {
+                    super::inotify::set_limit(limit, val);
+                }
                 Ok(consumed)
             }
             // Linux v6.12 `kernel/user_namespace.c::proc_uid_map_write` /

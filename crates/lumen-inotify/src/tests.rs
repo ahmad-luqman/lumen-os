@@ -370,3 +370,94 @@ fn sequential_exact_quotas() {
     drop(instances);
     assert_eq!(u.usage(), (0, 0));
 }
+
+#[test]
+fn dynamic_limits_and_clear_watches() {
+    let u = User::new(Limits { max_user_instances: 1, max_user_watches: 1, max_queued_events: 2 });
+    let mut a = u.create::<u64>().unwrap();
+    assert_eq!(u.create::<u64>().unwrap_err(), Errno::TooManyFiles);
+    u.set_max_user_instances(2);
+    u.set_max_queued_events(1);
+    let mut b = u.create::<u64>().unwrap();
+    assert_eq!(u.limits().max_user_instances, 2);
+    assert_eq!(u.limits().max_queued_events, 1);
+
+    let wd_a = a.add_watch(10, IN_OPEN).unwrap();
+    assert_eq!(b.add_watch(20, IN_OPEN), Err(Errno::NoSpace));
+    u.set_max_user_watches(2);
+    let wd_b = b.add_watch(20, IN_OPEN).unwrap();
+    assert_eq!(u.usage(), (2, 2));
+
+    // `a` kept its creation-time queue limit of 2; `b` captured the updated limit of 1.
+    assert_eq!(a.deliver(event(wd_a, IN_OPEN, 0, b"1")).delivery, Delivery::Queued);
+    assert_eq!(a.deliver(event(wd_a, IN_OPEN, 0, b"2")).delivery, Delivery::Queued);
+    assert_eq!(a.deliver(event(wd_a, IN_OPEN, 0, b"3")).delivery, Delivery::Overflow);
+
+    assert_eq!(b.deliver(event(wd_b, IN_OPEN, 0, b"1")).delivery, Delivery::Queued);
+    assert_eq!(b.deliver(event(wd_b, IN_OPEN, 0, b"2")).delivery, Delivery::Overflow);
+
+    let cleared = a.clear_watches();
+    assert_eq!(cleared.len(), 1);
+    assert_eq!((cleared[0].key, cleared[0].wd), (10, wd_a));
+    assert_eq!(a.watch(wd_a).map(|w| w.key), None);
+    assert_eq!(a.wd_of(&10), None);
+    assert_eq!(u.usage(), (2, 1));
+    // Dropping `a` after `clear_watches` does not underflow watch count.
+    drop(a);
+    assert_eq!(u.usage(), (1, 1));
+    drop(b);
+    assert_eq!(u.usage(), (0, 0));
+}
+
+#[test]
+fn indexed_watches_scale_and_swap_remove_stay_consistent() {
+    let u = User::new(Limits { max_user_instances: 2, max_user_watches: 20_000, max_queued_events: 16 });
+    let mut i = u.create::<u64>().unwrap();
+    for k in 0..4_000u64 {
+        let wd = i.add_watch(k, IN_OPEN | IN_MODIFY).unwrap();
+        assert_eq!(wd, (k + 1) as i32);
+    }
+    // Remove every even watch (forcing swap_remove index rewrites) and verify all remaining maps.
+    for k in (0..4_000u64).step_by(2) {
+        let wd = i.wd_of(&k).unwrap();
+        let _ = i.remove_watch(wd).unwrap();
+        assert_eq!(i.wd_of(&k), None);
+        assert!(i.watch(wd).is_none());
+    }
+    for k in (1..4_000u64).step_by(2) {
+        let wd = i.wd_of(&k).unwrap();
+        let w = i.watch(wd).unwrap();
+        assert_eq!(w.key, k);
+        assert_eq!(w.wd, wd);
+        assert_eq!(i.add_watch(k, IN_ATTRIB | IN_MASK_ADD), Ok(wd));
+        assert_eq!(i.watch(wd).unwrap().mask, IN_OPEN | IN_MODIFY | IN_ATTRIB);
+    }
+    let taken = i.clear_watches();
+    assert_eq!(taken.len(), 2_000);
+    assert_eq!(u.usage(), (1, 0));
+}
+
+#[test]
+fn read_one_pops_single_event_and_leaves_rest_queued() {
+    let mut i = user(8).create::<u64>().unwrap();
+    let wd = i.add_watch(1, IN_OPEN | IN_MODIFY | IN_ATTRIB).unwrap();
+    assert_eq!(i.peek_len(), None);
+    assert_eq!(i.read_one(&mut [0; 32]), Err(Errno::WouldBlock));
+
+    i.deliver(event(wd, IN_OPEN, 0, b"a"));
+    i.deliver(event(wd, IN_MODIFY, 0, b""));
+    i.deliver(event(wd, IN_ATTRIB, 0, b""));
+    assert_eq!(i.peek_len(), Some(32));
+    assert_eq!(i.read_one(&mut [0; 16]), Err(Errno::Inval));
+    assert_eq!(i.peek_len(), Some(32)); // not popped on EINVAL
+
+    let mut buf = [0u8; 64];
+    assert_eq!(i.read_one(&mut buf), Ok(32));
+    assert_eq!(word(&buf, 4), IN_OPEN);
+    assert_eq!(i.peek_len(), Some(16));
+    assert_eq!(i.read_one(&mut buf), Ok(16));
+    assert_eq!(word(&buf, 4), IN_MODIFY);
+    assert_eq!(i.read_one(&mut buf), Ok(16));
+    assert_eq!(word(&buf, 4), IN_ATTRIB);
+    assert_eq!(i.read_one(&mut buf), Err(Errno::WouldBlock));
+}

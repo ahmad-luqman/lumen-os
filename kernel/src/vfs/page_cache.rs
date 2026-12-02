@@ -689,6 +689,12 @@ pub(crate) fn page_cache_mappers(inode: &dyn VfsInode) -> Option<&Mappers> {
     mappable_parts(inode).map(|(_, mappers)| mappers)
 }
 
+/// True if no live address space maps `inode` (always true for non-mappable
+/// inodes such as directories, symlinks, and pseudo-filesystems).
+pub(crate) fn mappers_empty(inode: &dyn VfsInode) -> bool {
+    page_cache_mappers(inode).is_none_or(Mappers::is_empty)
+}
+
 /// `Range` unless page `index` starts below `file_size` (an overflowing
 /// offset is past any file): [`mmap_page`]'s EOF rule, for
 /// [`PageCache::map_page`].

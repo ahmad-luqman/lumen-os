@@ -81,11 +81,15 @@ fn allocation_contract_and_failures() {
         assert_eq!(i.deliver(full_event).delivery, Delivery::Overflow);
         assert_eq!(i.queue_overflow(), Delivery::Overflow);
         assert_eq!(i.fionread(), 48);
-        assert_eq!(i.read(&mut [0; 15]), Err(Errno::Inval));
-        assert_eq!(i.read(&mut [0; 48]), Ok(48));
+        assert_eq!(i.peek_len(), Some(32));
+        assert_eq!(i.read_one(&mut [0; 15]), Err(Errno::Inval));
+        assert_eq!(i.read_one(&mut [0; 32]), Ok(32));
+        assert_eq!(i.peek_len(), Some(16));
+        assert_eq!(i.read_one(&mut [0; 16]), Ok(16));
         assert!(!i.readable());
         assert_eq!(i.fionread(), 0);
         assert_eq!(i.read(&mut []), Err(Errno::WouldBlock));
+        assert_eq!(i.read_one(&mut []), Err(Errno::WouldBlock));
     });
     drop(i);
     assert_eq!(fail_alloc(|| u.create::<u32>()).unwrap_err(), Errno::NoMem);
@@ -123,4 +127,13 @@ fn allocation_contract_and_failures() {
     no_alloc(|| i.read(&mut bytes).unwrap());
     assert_eq!(i32::from_ne_bytes(bytes[..4].try_into().unwrap()), -1);
     assert_eq!(u32::from_ne_bytes(bytes[4..8].try_into().unwrap()), IN_Q_OVERFLOW);
+    drop(i);
+    let mut i = u.create().unwrap();
+    let wd1 = i.add_watch(10, IN_OPEN).unwrap();
+    let wd2 = i.add_watch(20, IN_MODIFY).unwrap();
+    let cleared = no_alloc(|| i.clear_watches());
+    assert_eq!(cleared.len(), 2);
+    assert_eq!((cleared[0].key, cleared[0].wd), (10, wd1));
+    assert_eq!((cleared[1].key, cleared[1].wd), (20, wd2));
+    assert_eq!(u.usage(), (1, 0));
 }

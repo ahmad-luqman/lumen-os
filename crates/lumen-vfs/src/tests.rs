@@ -10266,3 +10266,544 @@ fn local_port_range_policy_denies_non_root_writes() {
         assert_eq!(check_access(&env, &inode, AccessMask(AccessMask::R_OK), uid, gid), Ok(()));
     }
 }
+
+#[test]
+fn fsnotify_ops_and_umount_hooks() {
+    use crate::fsnotify::{self, FsEvent, FsNotifyHooks};
+    use std::cell::RefCell;
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Rec {
+        Watch { target: u64, mask: u32, cookie: u32, name: Option<Vec<u8>> },
+        Renamed { inode: u64, old_parent: u64, old_name: Vec<u8>, new_parent: u64, new_name: Vec<u8> },
+        CheckDelete { target: u64 },
+        Unmount { dev: DevId },
+    }
+
+    std::thread_local! {
+        static LOG: RefCell<Vec<Rec>> = const { RefCell::new(Vec::new()) };
+        static COOKIE: RefCell<u32> = const { RefCell::new(0) };
+    }
+    fn next_cookie() -> u32 {
+        COOKIE.with(|c| {
+            let mut n = c.borrow_mut();
+            *n += 1;
+            *n
+        })
+    }
+    fn record(ev: FsEvent<'_>) {
+        LOG.with(|log| {
+            let mut log = log.borrow_mut();
+            match ev {
+                FsEvent::Watch { target, mask, cookie, name } => {
+                    log.push(Rec::Watch { target: target.lock_id(), mask, cookie, name: name.map(|n| n.to_vec()) });
+                }
+                FsEvent::Renamed { inode, old_parent, old_name, new_parent, new_name, .. } => {
+                    log.push(Rec::Renamed {
+                        inode: inode.lock_id(),
+                        old_parent: old_parent.lock_id(),
+                        old_name: old_name.to_vec(),
+                        new_parent: new_parent.lock_id(),
+                        new_name: new_name.to_vec(),
+                    });
+                }
+                FsEvent::CheckDelete { inode } => log.push(Rec::CheckDelete { target: inode.lock_id() }),
+                FsEvent::Unmount { dev } => log.push(Rec::Unmount { dev }),
+            }
+        });
+    }
+    fn drain() -> Vec<Rec> {
+        LOG.with(|log| core::mem::take(&mut *log.borrow_mut()))
+    }
+
+    let env = VfsTables::<TestLocks>::with_hooks(FsNotifyHooks { next_cookie, emit: record });
+    let root_fs = MemFs::new(DevId::makedev(0, 1), "memfs", false);
+    env.mount_root(Arc::clone(&root_fs) as Arc<dyn FileSystem>).unwrap();
+    let root_id = root_fs.root_inode().lock_id();
+
+    // 1. mkdir_at -> CREATE | ISDIR on parent
+    let dir = mkdir_at(&env, None, b"/d", 0o755, 0).unwrap();
+    let dir_id = dir.lock_id();
+    assert_eq!(
+        drain(),
+        vec![Rec::Watch {
+            target: root_id,
+            mask: fsnotify::CREATE | fsnotify::ISDIR,
+            cookie: 0,
+            name: Some(b"d".to_vec())
+        }]
+    );
+
+    // 2. open_inode_guarded(O_CREAT) -> CREATE on parent, then OPEN on parent BEFORE child; watch_parent saved
+    let opened =
+        open_inode_guarded(&env, None, b"/d/a", OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_CREAT), 0o644, 0)
+            .unwrap();
+    let a_id = opened.inode().lock_id();
+    assert_eq!(
+        drain(),
+        vec![
+            Rec::Watch { target: dir_id, mask: fsnotify::CREATE, cookie: 0, name: Some(b"a".to_vec()) },
+            Rec::Watch { target: dir_id, mask: fsnotify::OPEN, cookie: 0, name: Some(b"a".to_vec()) },
+            Rec::Watch { target: a_id, mask: fsnotify::OPEN, cookie: 0, name: None },
+        ]
+    );
+    let file_a = OpenFile::<LocalLock<u64>>::from_opened(opened).unwrap();
+    let wp = file_a.watch_parent_raw().expect("watch_parent");
+    assert_eq!((wp.parent_key, wp.parent.upgrade().unwrap().lock_id(), &*wp.name), (dir_id, dir_id, b"a".as_slice()));
+    assert_eq!(file_a.release_open_guard(), Some(0));
+    assert_eq!(file_a.release_open_guard(), None); // idempotent
+    drop(file_a);
+
+    // 2b. Kernel-internal open_inode emits no unpaired IN_OPEN (only CheckDelete on drop).
+    let _ = open_inode(&env, None, b"/d/a", OpenFlags::from_bits(OpenFlags::O_RDONLY), 0, 0).unwrap();
+    assert_eq!(drain(), vec![Rec::CheckDelete { target: a_id }]);
+
+    // 3. open_inode_guarded(O_PATH) -> emits nothing
+    let _opath = open_inode_guarded(&env, None, b"/d/a", OpenFlags::from_bits(OpenFlags::O_PATH), 0, 0).unwrap();
+    assert!(drain().is_empty());
+    drop(_opath);
+
+    // 4. open_inode_guarded(O_RDWR | O_TRUNC) on existing -> OPEN (parent, child) BEFORE MODIFY (parent, child)
+    let _trunc =
+        open_inode_guarded(&env, None, b"/d/a", OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_TRUNC), 0, 0)
+            .unwrap();
+    assert_eq!(
+        drain(),
+        vec![
+            Rec::Watch { target: dir_id, mask: fsnotify::OPEN, cookie: 0, name: Some(b"a".to_vec()) },
+            Rec::Watch { target: a_id, mask: fsnotify::OPEN, cookie: 0, name: None },
+            Rec::Watch { target: dir_id, mask: fsnotify::MODIFY, cookie: 0, name: Some(b"a".to_vec()) },
+            Rec::Watch { target: a_id, mask: fsnotify::MODIFY, cookie: 0, name: None },
+        ]
+    );
+    drop(_trunc);
+
+    // 5. symlink_at, mknod_at (FIFO), FIFO open does NOT emit IN_OPEN here (deferred to openat), link_at
+    let _sym = symlink_at(&env, b"a", None, b"/d/s").unwrap();
+    assert_eq!(
+        drain(),
+        vec![Rec::Watch { target: dir_id, mask: fsnotify::CREATE, cookie: 0, name: Some(b"s".to_vec()) }]
+    );
+    let _fifo = mknod_at(&env, None, b"/d/p", InodeType::Fifo, 0o644, 0, DevId::default()).unwrap();
+    assert_eq!(
+        drain(),
+        vec![Rec::Watch { target: dir_id, mask: fsnotify::CREATE, cookie: 0, name: Some(b"p".to_vec()) }]
+    );
+    let _fifo_opened =
+        open_inode_guarded(&env, None, b"/d/p", OpenFlags::from_bits(OpenFlags::O_RDONLY), 0, 0).unwrap();
+    assert!(drain().is_empty(), "FIFO open_inode_guarded must defer IN_OPEN to openat");
+    drop(_fifo_opened);
+    link_at(&env, None, b"/d/a", None, b"/d/a2", false, false).unwrap();
+    assert_eq!(
+        drain(),
+        vec![
+            Rec::Watch { target: a_id, mask: fsnotify::ATTRIB, cookie: 0, name: None },
+            Rec::Watch { target: dir_id, mask: fsnotify::CREATE, cookie: 0, name: Some(b"a2".to_vec()) },
+        ]
+    );
+
+    // 6. rename_at2 overwriting existing file: MOVED_FROM, MOVED_TO, victim ATTRIB, source MOVE_SELF, victim CheckDelete
+    let b = open_inode(&env, None, b"/d/b", OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_CREAT), 0o644, 0)
+        .unwrap()
+        .0;
+    let b_id = b.lock_id();
+    let _ = drain();
+    rename_at2(&env, None, b"/d/a2", None, b"/d/b", RenameFlags(0)).unwrap();
+    let evs = drain();
+    assert_eq!(evs.len(), 5, "{evs:?}");
+    let cookie = match evs[0] {
+        Rec::Watch { target, mask, cookie, ref name } => {
+            assert_eq!((target, mask, name.as_deref()), (dir_id, fsnotify::MOVED_FROM, Some(b"a2".as_slice())));
+            assert_ne!(cookie, 0);
+            cookie
+        }
+        _ => panic!("expected MOVED_FROM: {evs:?}"),
+    };
+    assert_eq!(evs[1], Rec::Watch { target: dir_id, mask: fsnotify::MOVED_TO, cookie, name: Some(b"b".to_vec()) });
+    assert_eq!(evs[2], Rec::Watch { target: b_id, mask: fsnotify::ATTRIB, cookie: 0, name: None });
+    assert_eq!(evs[3], Rec::Watch { target: a_id, mask: fsnotify::MOVE_SELF, cookie: 0, name: None });
+    assert_eq!(evs[4], Rec::CheckDelete { target: b_id });
+
+    // 6b. rename_at2 directory over empty directory: ISDIR on MOVED_FROM/TO and victim ATTRIB, NO ISDIR on MOVE_SELF
+    let ds = mkdir_at(&env, None, b"/d/ds", 0o755, 0).unwrap();
+    let dv = mkdir_at(&env, None, b"/d/dv", 0o755, 0).unwrap();
+    let (ds_id, dv_id) = (ds.lock_id(), dv.lock_id());
+    let _ = drain();
+    rename_at2(&env, None, b"/d/ds", None, b"/d/dv", RenameFlags(0)).unwrap();
+    let evs = drain();
+    assert_eq!(evs.len(), 5, "{evs:?}");
+    let dcookie = match evs[0] {
+        Rec::Watch { target, mask, cookie, ref name } => {
+            assert_eq!(
+                (target, mask, name.as_deref()),
+                (dir_id, fsnotify::MOVED_FROM | fsnotify::ISDIR, Some(b"ds".as_slice()))
+            );
+            assert_ne!(cookie, 0);
+            cookie
+        }
+        _ => panic!("expected dir MOVED_FROM: {evs:?}"),
+    };
+    assert_eq!(
+        evs[1],
+        Rec::Watch {
+            target: dir_id,
+            mask: fsnotify::MOVED_TO | fsnotify::ISDIR,
+            cookie: dcookie,
+            name: Some(b"dv".to_vec())
+        }
+    );
+    assert_eq!(evs[2], Rec::Watch { target: dv_id, mask: fsnotify::ATTRIB | fsnotify::ISDIR, cookie: 0, name: None });
+    assert_eq!(evs[3], Rec::Watch { target: ds_id, mask: fsnotify::MOVE_SELF, cookie: 0, name: None });
+    assert_eq!(evs[4], Rec::CheckDelete { target: dv_id });
+
+    // 6c. RENAME_EXCHANGE between open file and open directory: two distinct
+    // cookies, per-side ISDIR, and Renamed emitted for both sides (reversed arguments on second).
+    let open_b = open_inode_guarded(&env, None, b"/d/b", OpenFlags::from_bits(OpenFlags::O_RDONLY), 0, 0).unwrap();
+    let open_dv = open_inode_guarded(
+        &env,
+        None,
+        b"/d/dv",
+        OpenFlags::from_bits(OpenFlags::O_RDONLY | OpenFlags::O_DIRECTORY),
+        0,
+        0,
+    )
+    .unwrap();
+    let _ = drain();
+    rename_at2(&env, None, b"/d/b", None, b"/d/dv", RenameFlags(RenameFlags::EXCHANGE)).unwrap();
+    let evs = drain();
+    assert_eq!(evs.len(), 8, "{evs:?}");
+    assert_eq!(
+        evs[0],
+        Rec::Renamed {
+            inode: a_id,
+            old_parent: dir_id,
+            old_name: b"b".to_vec(),
+            new_parent: dir_id,
+            new_name: b"dv".to_vec(),
+        }
+    );
+    assert_eq!(
+        evs[1],
+        Rec::Renamed {
+            inode: ds_id,
+            old_parent: dir_id,
+            old_name: b"dv".to_vec(),
+            new_parent: dir_id,
+            new_name: b"b".to_vec(),
+        }
+    );
+    let c1 = match evs[2] {
+        Rec::Watch { target, mask, cookie, ref name } => {
+            assert_eq!((target, mask, name.as_deref()), (dir_id, fsnotify::MOVED_FROM, Some(b"b".as_slice())));
+            assert_ne!(cookie, 0);
+            cookie
+        }
+        _ => panic!("expected exchange MOVED_FROM 1: {evs:?}"),
+    };
+    assert_eq!(evs[3], Rec::Watch { target: dir_id, mask: fsnotify::MOVED_TO, cookie: c1, name: Some(b"dv".to_vec()) });
+    assert_eq!(evs[4], Rec::Watch { target: a_id, mask: fsnotify::MOVE_SELF, cookie: 0, name: None });
+    let c2 = match evs[5] {
+        Rec::Watch { target, mask, cookie, ref name } => {
+            assert_eq!(
+                (target, mask, name.as_deref()),
+                (dir_id, fsnotify::MOVED_FROM | fsnotify::ISDIR, Some(b"dv".as_slice()))
+            );
+            assert_ne!(cookie, 0);
+            assert_ne!(cookie, c1);
+            cookie
+        }
+        _ => panic!("expected exchange MOVED_FROM 2: {evs:?}"),
+    };
+    assert_eq!(
+        evs[6],
+        Rec::Watch {
+            target: dir_id,
+            mask: fsnotify::MOVED_TO | fsnotify::ISDIR,
+            cookie: c2,
+            name: Some(b"b".to_vec())
+        }
+    );
+    assert_eq!(evs[7], Rec::Watch { target: ds_id, mask: fsnotify::MOVE_SELF, cookie: 0, name: None });
+    drop(open_dv);
+    drop(open_b);
+    // Swap back so subsequent steps have /d/b as file and /d/dv as dir.
+    rename_at2(&env, None, b"/d/b", None, b"/d/dv", RenameFlags(RenameFlags::EXCHANGE)).unwrap();
+    unlink_at(&env, None, b"/d/dv", true).unwrap();
+    let _ = drain();
+
+    // 7. rename_at2 self-noop -> emits nothing
+    rename_at2(&env, None, b"/d/a", None, b"/d/b", RenameFlags(0)).unwrap();
+    assert!(drain().is_empty());
+
+    // 8. unlink_at (file) -> ATTRIB on file, CheckDelete on file, THEN DELETE on parent
+    unlink_at(&env, None, b"/d/b", false).unwrap();
+    assert_eq!(
+        drain(),
+        vec![
+            Rec::Watch { target: a_id, mask: fsnotify::ATTRIB, cookie: 0, name: None },
+            Rec::CheckDelete { target: a_id },
+            Rec::Watch { target: dir_id, mask: fsnotify::DELETE, cookie: 0, name: Some(b"b".to_vec()) },
+        ]
+    );
+
+    // 9. rmdir -> CheckDelete on dir, THEN DELETE | ISDIR on parent
+    let sub = mkdir_at(&env, None, b"/d/sub", 0o755, 0).unwrap();
+    let sub_id = sub.lock_id();
+    let _ = drain();
+    unlink_at(&env, None, b"/d/sub", true).unwrap();
+    assert_eq!(
+        drain(),
+        vec![
+            Rec::CheckDelete { target: sub_id },
+            Rec::Watch {
+                target: dir_id,
+                mask: fsnotify::DELETE | fsnotify::ISDIR,
+                cookie: 0,
+                name: Some(b"sub".to_vec())
+            },
+        ]
+    );
+
+    // 10. Parent tracking edge cases: `open("/d/..")`, mountpoint root, and symlink-to-`/` all yield parent == None.
+    let mp = mkdir_at(&env, None, b"/mnt", 0o755, 0).unwrap();
+    let sub_dev = DevId::makedev(0, 99);
+    let sub_fs = MemFs::new(sub_dev, "memfs", false);
+    env.mount(Arc::clone(&mp), "/mnt", sub_fs as Arc<dyn FileSystem>).unwrap();
+    let _sym_root = symlink_at(&env, b"/", None, b"/d/to_root").unwrap();
+    for edge in [b"/d/..".as_slice(), b"/mnt".as_slice(), b"/d/to_root".as_slice()] {
+        let opened = open_inode_guarded(&env, None, edge, OpenFlags::from_bits(OpenFlags::O_RDONLY), 0, 0).unwrap();
+        let of = OpenFile::<LocalLock<u64>>::from_opened(opened).unwrap();
+        assert!(of.watch_parent_raw().is_none(), "expected no watch_parent for {:?}", core::str::from_utf8(edge));
+    }
+
+    // 11. umount -> Unmount { dev }
+    let _ = drain();
+    let _ = env.umount(mp.dev_id(), mp.ino()).unwrap();
+    assert_eq!(drain(), vec![Rec::Unmount { dev: sub_dev }]);
+}
+
+#[test]
+fn fsnotify_post_removal_error_still_emits_and_checks_delete() {
+    use core::cell::RefCell;
+
+    /// Wrapper directory that delegates `unlink`, `rmdir`, and `rename` to the
+    /// inner `MemFs` directory and then returns `Err(VfsError::Io)` after the
+    /// entry has already been removed (mirroring ext4's
+    /// `UnlinkDiskOutcome::Completed { post_err }`).
+    struct PostErrDir(Arc<dyn VfsInode>);
+    impl VfsInode for PostErrDir {
+        fn lock_id(&self) -> u64 {
+            self.0.lock_id()
+        }
+        fn dev_id(&self) -> DevId {
+            self.0.dev_id()
+        }
+        fn ino(&self) -> Ino {
+            self.0.ino()
+        }
+        fn inode_type(&self) -> InodeType {
+            self.0.inode_type()
+        }
+        fn open_count(&self) -> u32 {
+            self.0.open_count()
+        }
+        fn inc_open_count(&self) {
+            self.0.inc_open_count();
+        }
+        fn dec_open_count(&self) -> u32 {
+            self.0.dec_open_count()
+        }
+        fn stat(&self) -> Result<Metadata, VfsError> {
+            self.0.stat()
+        }
+        fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.0.lookup(name)
+        }
+        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.0.create(name, mode)
+        }
+        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.0.mkdir(name, mode)
+        }
+        fn mknod(
+            &self,
+            name: &[u8],
+            inode_type: InodeType,
+            mode: u16,
+            rdev: DevId,
+        ) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.0.mknod(name, inode_type, mode, rdev)
+        }
+        fn unlink(&self, name: &[u8]) -> Result<(), VfsError> {
+            self.0.unlink(name)?;
+            Err(VfsError::Io)
+        }
+        fn rmdir(&self, name: &[u8]) -> Result<(), VfsError> {
+            self.0.rmdir(name)?;
+            Err(VfsError::Io)
+        }
+        fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
+            self.0.link(name, target)
+        }
+        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.0.symlink(name, target)
+        }
+        fn rename(
+            &self,
+            old_name: &[u8],
+            new_dir: &Arc<dyn VfsInode>,
+            new_name: &[u8],
+            flags: RenameFlags,
+        ) -> Result<(), VfsError> {
+            let target = new_dir.as_any().and_then(|a| a.downcast_ref::<PostErrDir>()).map_or(new_dir, |w| &w.0);
+            self.0.rename(old_name, target, new_name, flags)?;
+            Err(VfsError::Io)
+        }
+        fn readlink(&self) -> Result<Vec<u8>, VfsError> {
+            self.0.readlink()
+        }
+        fn readdir(&self, cursor: u64, out: &mut Vec<DirEntry>, max: usize) -> Result<(), VfsError> {
+            self.0.readdir(cursor, out, max)
+        }
+        fn truncate(&self, size: u64) -> Result<(), VfsError> {
+            self.0.truncate(size)
+        }
+        fn set_mode(&self, mode: u16) -> Result<(), VfsError> {
+            self.0.set_mode(mode)
+        }
+        fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+            self.0.set_owner(uid, gid)
+        }
+        fn set_times(&self, atime: SetTime, mtime: SetTime) -> Result<(), VfsError> {
+            self.0.set_times(atime, mtime)
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+            self.0.read_at(offset, buf)
+        }
+        fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
+            self.0.write_at(offset, buf)
+        }
+        fn read_page(&self, page_index: u64, buf: &mut [u8; 4096]) -> Result<usize, VfsError> {
+            self.0.read_page(page_index, buf)
+        }
+        fn write_page(&self, page_index: u64, buf: &[u8]) -> Result<(), VfsError> {
+            self.0.write_page(page_index, buf)
+        }
+        fn sync(&self, data_only: bool) -> Result<(), VfsError> {
+            self.0.sync(data_only)
+        }
+        fn with_locks_mut(&self, f: &mut dyn FnMut(&mut AdvisoryLocks)) -> Result<(), VfsError> {
+            self.0.with_locks_mut(f)
+        }
+        fn as_any(&self) -> Option<&dyn core::any::Any> {
+            Some(self)
+        }
+    }
+
+    struct PostErrFs {
+        inner: Arc<MemFs>,
+        root: Arc<dyn VfsInode>,
+    }
+    impl FileSystem for PostErrFs {
+        fn dev_id(&self) -> DevId {
+            self.inner.dev_id()
+        }
+        fn name(&self) -> &'static str {
+            "posterr"
+        }
+        fn root_inode(&self) -> Arc<dyn VfsInode> {
+            Arc::clone(&self.root)
+        }
+        fn sync(&self) -> Result<(), VfsError> {
+            Ok(())
+        }
+        fn read_only(&self) -> bool {
+            false
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    enum Rec {
+        Watch(u64, u32, Option<Vec<u8>>),
+        Renamed(u64, Vec<u8>, Vec<u8>),
+        CheckDelete(u64),
+    }
+    std::thread_local! {
+        static LOG: RefCell<Vec<Rec>> = const { RefCell::new(Vec::new()) };
+    }
+    fn emit(ev: FsEvent<'_>) {
+        LOG.with(|log| {
+            let mut log = log.borrow_mut();
+            match ev {
+                FsEvent::Watch { target, mask, name, .. } => {
+                    log.push(Rec::Watch(target.lock_id(), mask, name.map(|n| n.to_vec())));
+                }
+                FsEvent::Renamed { inode, old_name, new_name, .. } => {
+                    log.push(Rec::Renamed(inode.lock_id(), old_name.to_vec(), new_name.to_vec()));
+                }
+                FsEvent::CheckDelete { inode } => log.push(Rec::CheckDelete(inode.lock_id())),
+                FsEvent::Unmount { .. } => {}
+            }
+        });
+    }
+    fn drain() -> Vec<Rec> {
+        LOG.with(|log| core::mem::take(&mut *log.borrow_mut()))
+    }
+
+    let env = VfsTables::<TestLocks>::with_hooks(FsNotifyHooks { next_cookie: || 1, emit });
+    let inner = MemFs::new(DevId::makedev(0, 77), "memfs", false);
+    let root: Arc<dyn VfsInode> = Arc::new(PostErrDir(inner.root_inode()));
+    let root_id = root.lock_id();
+    env.mount_root(Arc::new(PostErrFs { inner, root })).unwrap();
+
+    // 1. unlink returns Err(Io) after removing the entry -> still emits ATTRIB, CheckDelete, DELETE.
+    let f = open_inode(&env, None, b"/f", OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_CREAT), 0o644, 0)
+        .unwrap()
+        .0;
+    let f_id = f.lock_id();
+    let _ = drain();
+    assert_eq!(unlink_at(&env, None, b"/f", false), Err(VfsError::Io));
+    assert_eq!(
+        drain(),
+        vec![
+            Rec::Watch(f_id, fsnotify::ATTRIB, None),
+            Rec::CheckDelete(f_id),
+            Rec::Watch(root_id, fsnotify::DELETE, Some(b"f".to_vec())),
+        ]
+    );
+
+    // 2. rmdir returns Err(Io) after removing the entry -> still emits CheckDelete, DELETE | ISDIR.
+    let d = mkdir_at(&env, None, b"/d", 0o755, 0).unwrap();
+    let d_id = d.lock_id();
+    let _ = drain();
+    assert_eq!(unlink_at(&env, None, b"/d", true), Err(VfsError::Io));
+    assert_eq!(
+        drain(),
+        vec![Rec::CheckDelete(d_id), Rec::Watch(root_id, fsnotify::DELETE | fsnotify::ISDIR, Some(b"d".to_vec()))]
+    );
+
+    // 3. rename overwrite returns Err(Io) after completing the move -> still emits the
+    // full Moved sequence (including Renamed for an open source) plus victim ATTRIB and CheckDelete.
+    let open_s =
+        open_inode_guarded(&env, None, b"/s", OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_CREAT), 0o644, 0)
+            .unwrap();
+    let s_id = open_s.inode().lock_id();
+    let v = open_inode(&env, None, b"/v", OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_CREAT), 0o644, 0)
+        .unwrap()
+        .0;
+    let v_id = v.lock_id();
+    let _ = drain();
+    assert_eq!(rename_at2(&env, None, b"/s", None, b"/v", RenameFlags(0)), Err(VfsError::Io));
+    assert_eq!(
+        drain(),
+        vec![
+            Rec::Renamed(s_id, b"s".to_vec(), b"v".to_vec()),
+            Rec::Watch(root_id, fsnotify::MOVED_FROM, Some(b"s".to_vec())),
+            Rec::Watch(root_id, fsnotify::MOVED_TO, Some(b"v".to_vec())),
+            Rec::Watch(v_id, fsnotify::ATTRIB, None),
+            Rec::Watch(s_id, fsnotify::MOVE_SELF, None),
+            Rec::CheckDelete(v_id),
+        ]
+    );
+    drop(open_s);
+}

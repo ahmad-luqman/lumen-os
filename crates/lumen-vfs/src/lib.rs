@@ -20,6 +20,7 @@ pub mod error;
 pub mod ext4;
 pub mod fd;
 pub mod fs;
+pub mod fsnotify;
 pub mod locks;
 pub mod mount;
 pub mod nlink;
@@ -40,6 +41,7 @@ pub use cache::{DentryCache, DentryTarget, InodeCache};
 pub use error::VfsError;
 pub use fd::{FdEntry, FdReservation, FdTable, LocalLock, LockFamily, OpenFile, OpenFileId, VfsLock};
 pub use fs::{FileSystem, OpenGuard, VfsInode};
+pub use fsnotify::{FsEvent, FsNotifyHooks, ResolvedParent, WatchParent};
 pub use locks::{
     AdvisoryLocks, Deadlock, FlockKind, FlockOp, FlockOutcome, FlockSpec, LockContext, PosixLockType, PosixWaitGraph,
     RecordLockOutcome, WaitSearch, Waiter,

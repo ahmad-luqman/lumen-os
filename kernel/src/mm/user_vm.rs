@@ -66,13 +66,63 @@ pub struct ElfImage<'a> {
     pub file: Option<&'a ImageFile>,
 }
 
+/// Open reference held on an executable or interpreter across `execve` /
+/// `linux` loading and while any address space runs the loaded image. Emits
+/// `IN_CLOSE_NOWRITE` and runs inotify's last-open cleanup when the last
+/// reference drops (at process exit or replacement `execve`).
+pub struct ExecGuard {
+    guard: OpenGuard,
+    watch_parent: Option<lumen_vfs::WatchParent>,
+}
+
+impl ExecGuard {
+    /// Wrap a validated executable open reference.
+    pub fn new(guard: OpenGuard, watch_parent: Option<lumen_vfs::WatchParent>) -> Self {
+        Self { guard, watch_parent }
+    }
+
+    /// Borrow the guarded executable inode.
+    pub fn inode(&self) -> &Arc<dyn VfsInode> {
+        self.guard.inode()
+    }
+
+    /// Emit `IN_ACCESS` for this executable file (must hold no Lock 1–9b).
+    pub fn notify_access(&self) {
+        crate::vfs::inotify::notify_open_inode(
+            self.guard.inode(),
+            self.watch_parent.as_ref(),
+            lumen_inotify::IN_ACCESS,
+            true,
+        );
+    }
+}
+
+impl Drop for ExecGuard {
+    fn drop(&mut self) {
+        crate::vfs::inotify::notify_open_inode(
+            self.guard.inode(),
+            self.watch_parent.as_ref(),
+            lumen_inotify::IN_CLOSE_NOWRITE,
+            true,
+        );
+        crate::vfs::inotify::release_open(&self.guard);
+    }
+}
+
 /// An executable file held open, or bytes supplied by a boot module/test image.
 pub enum ImageSource<'a> {
-    File(OpenGuard),
+    File(Arc<ExecGuard>),
     Bytes(alloc::borrow::Cow<'a, [u8]>),
 }
 
 impl ImageSource<'_> {
+    /// Emit `IN_ACCESS` for a file-backed image source (no-op for in-memory bytes).
+    pub fn notify_access(&self) {
+        if let Self::File(file) = self {
+            file.notify_access();
+        }
+    }
+
     /// The current source length; files may shrink after this snapshot.
     pub fn len(&self) -> Result<u64, VfsError> {
         match self {
@@ -438,6 +488,12 @@ struct AddressSpaceInner {
     /// VMAs are unmapped or replaced, so a later mapping in their place
     /// isn't named after them.
     images: Vec<ImageRange<Arc<ImageFile>>>,
+    /// Open references on the executed binary (and optional `PT_INTERP`
+    /// interpreter) kept alive for the lifetime of this address space (cloned
+    /// across `fork`, released in [`AddressSpace::teardown`]), so
+    /// `IN_CLOSE_NOWRITE` fires at process exit or replacement `execve` rather
+    /// than before the new image starts running.
+    exe_files: Vec<Arc<ExecGuard>>,
     /// The cache page under every `PTE_SHARED` leaf (present or
     /// `PTE_PROTNONE`), keyed by its page-aligned user address: the pin that
     /// keeps the page cached, and its frame allocated, while the PTE maps
@@ -644,6 +700,11 @@ impl Mappers {
         weaks.into_iter().filter_map(|w| w.upgrade()).collect()
     }
 
+    /// True if no live address space currently maps this file.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.spaces.lock().iter().all(|w| w.strong_count() == 0)
+    }
+
     #[cfg(feature = "ktest")]
     pub(crate) fn len(&self) -> usize {
         self.spaces.lock().len()
@@ -698,7 +759,14 @@ impl MappedFile {
     /// `mmap` refuses one (`EBADF`) before getting here.
     pub fn of<L: VfsLock<u64>>(file: &OpenFile<L>, mount_writable: bool) -> Self {
         debug_assert!(!file.is_path(), "a mapping of an O_PATH description");
-        let kept = KeptFile { guard: file.open_guard().clone(), path: Arc::clone(&file.path) };
+        let kept = KeptFile {
+            guard: file.open_guard().clone(),
+            path: Arc::clone(&file.path),
+            watch_parent: file.watch_parent_raw().cloned(),
+            writable: file.is_writable(),
+            close_refs: file.clone_close_ref(),
+            close_released: false,
+        };
         Self { kept, may_write: mount_writable && file.access_mode() == AccessMode::ReadWrite }
     }
 }
@@ -713,16 +781,58 @@ impl MappedFile {
 /// (a relative open's joined to its directory's, not normalised; a later
 /// rename isn't seen; an unlink is, as ` (deleted)`), and the first
 /// mapping's for every later mapping of the same file while any maps it.
-#[derive(Clone)]
 struct KeptFile {
     guard: OpenGuard,
     path: Arc<[u8]>,
+    watch_parent: Option<lumen_vfs::WatchParent>,
+    writable: bool,
+    close_refs: Arc<AtomicU32>,
+    close_released: bool,
+}
+
+impl Clone for KeptFile {
+    fn clone(&self) -> Self {
+        debug_assert!(!self.close_released, "cloning KeptFile after close_ref release");
+        let prev = self.close_refs.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "KeptFile::clone with zero close_refs");
+        Self {
+            guard: self.guard.clone(),
+            path: Arc::clone(&self.path),
+            watch_parent: self.watch_parent.clone(),
+            writable: self.writable,
+            close_refs: Arc::clone(&self.close_refs),
+            close_released: false,
+        }
+    }
 }
 
 impl KeptFile {
     /// The mapped file's inode.
     fn inode(&self) -> &Arc<dyn VfsInode> {
         self.guard.inode()
+    }
+
+    /// Release this mapping's share of the open description's `close_refs`.
+    /// Returns `true` if this was the final reference (`close(fd)` already ran
+    /// and no other mapping holds it), meaning `IN_CLOSE_*` should fire now.
+    fn take_close_ref(&mut self) -> bool {
+        if self.close_released {
+            return false;
+        }
+        self.close_released = true;
+        let prev = self.close_refs.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "KeptFile close_refs underflow");
+        prev == 1
+    }
+}
+
+impl Drop for KeptFile {
+    fn drop(&mut self) {
+        if !self.close_released {
+            self.close_released = true;
+            let prev = self.close_refs.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "KeptFile close_refs underflow on drop");
+        }
     }
 }
 
@@ -771,6 +881,42 @@ impl Drop for Mapped {
         let mappers = page_cache::page_cache_mappers(&**self.kept.inode()).expect("mappers");
         mappers.sub_writable_vmas(self.writable_vmas);
         mappers.unregister_one(&self.space);
+    }
+}
+
+/// Drop `Mapped` entries after Lock 1 and the TLB shootdown have completed,
+/// emitting deferred `IN_CLOSE_*` when the last mapping of a closed open
+/// description goes away, then running inotify's post-unmap cleanup
+/// (`OPEN_RENAMES` clear + `IN_DELETE_SELF` + `IN_IGNORED` checkpoint).
+fn finish_gone_files(gone: impl IntoIterator<Item = Mapped>) {
+    for mut mapped in gone {
+        let inode = Arc::clone(mapped.inode());
+        if mapped.kept.take_close_ref() {
+            let mask =
+                if mapped.kept.writable { lumen_inotify::IN_CLOSE_WRITE } else { lumen_inotify::IN_CLOSE_NOWRITE };
+            crate::vfs::inotify::notify_open_inode(&inode, mapped.kept.watch_parent.as_ref(), mask, true);
+        }
+        drop(mapped);
+        crate::vfs::inotify::recheck_after_drop(&inode);
+    }
+}
+
+/// Guard holding unmapped [`Mapped`] entries declared before Lock 1 (`inner`)
+/// so its [`Drop`] unregisters mappers, drops `OpenGuard`s, and checks inotify
+/// deletion only after Lock 1 and TLB shootdowns have finished.
+struct GoneFiles(Vec<Mapped>);
+
+impl GoneFiles {
+    const fn new() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl Drop for GoneFiles {
+    fn drop(&mut self) {
+        if !self.0.is_empty() {
+            finish_gone_files(core::mem::take(&mut self.0));
+        }
     }
 }
 
@@ -932,6 +1078,7 @@ impl AddressSpace {
                 torn_down: false,
                 mapped_files: BTreeMap::new(),
                 images: Vec::new(),
+                exe_files: Vec::new(),
                 pinned_pages: BTreeMap::new(),
                 writable_maps: BTreeMap::new(),
                 fault_warned: None,
@@ -1189,6 +1336,7 @@ impl AddressSpace {
             .filter(|(id, _)| copied.vmas.iter().any(|v| matches!(v.backing, Backing::File(f) if f.file_id == **id)))
             .map(|(&id, m)| (id, m.fork_for(&child)))
             .collect();
+        copied.exe_files = parent.exe_files.clone();
         sync_writable_vmas(&mut copied);
         (seams.before_sizes)();
         let mut populated = 0;
@@ -1467,6 +1615,9 @@ impl AddressSpace {
             if let Some(file) = image.file {
                 name_image_locked(&mut inner.images, image.plan, file);
             }
+            if let ImageSource::File(guard) = image.source {
+                inner.exe_files.push(Arc::clone(guard));
+            }
         }
         let entry = interp.map_or(main.plan.entry, |i| i.plan.entry);
         Ok(LoadedProgram { entry, rsp: stack.initial.rsp, initial_brk })
@@ -1615,7 +1766,7 @@ impl AddressSpace {
         lock: MapLock,
     ) -> Result<u64, UserVmError> {
         // Declared before `inner`, so dropped after it is released.
-        let mut gone_files = Vec::new();
+        let mut gone_files = GoneFiles::new();
         let mut inner = self.inner.lock();
         if inner.torn_down {
             return Err(UserVmError::OutOfMemory);
@@ -1756,7 +1907,7 @@ impl AddressSpace {
         let file_id = file_id_of(&*inode);
         // Declared before `inner`, so dropped after it is released.
         let mut spare = Some(kept);
-        let mut gone_files = Vec::new();
+        let mut gone_files = GoneFiles::new();
         let mut inner = self.inner.lock();
         if inner.torn_down {
             return Err(UserVmError::OutOfMemory);
@@ -1805,7 +1956,7 @@ impl AddressSpace {
     /// TLB when this root is loaded here.
     pub fn munmap(&self, addr: u64, len: u64) -> Result<(), UserVmError> {
         // Declared before `inner`, so dropped after it is released.
-        let mut gone_files = Vec::new();
+        let mut gone_files = GoneFiles::new();
         let mut inner = self.inner.lock();
         if inner.torn_down {
             return Ok(());
@@ -1956,7 +2107,7 @@ impl AddressSpace {
     /// boundaries, unmaps/releases tail pages and flushes the TLB.
     pub fn brk_with_limits(&self, addr: u64, limits: VmLimits, limit: u64) -> u64 {
         // Declared before `inner`, so dropped after it is released.
-        let mut gone_files = Vec::new();
+        let mut gone_files = GoneFiles::new();
         let mut inner = self.inner.lock();
         if inner.torn_down || addr == 0 {
             return inner.brk.current();
@@ -2493,9 +2644,11 @@ impl AddressSpace {
         inner.images.clear();
         inner.shmem.clear();
         gone_files = core::mem::take(&mut inner.mapped_files);
+        let exe_files = core::mem::take(&mut inner.exe_files);
         inner.torn_down = true;
         drop(inner);
-        drop(gone_files);
+        finish_gone_files(gone_files.into_values());
+        drop(exe_files);
     }
 
     /// [`format_maps`](Self::format_maps) as text, for the ktests that
@@ -2659,7 +2812,7 @@ impl AddressSpace {
     /// Unmap the PTEs of `removed` (VMAs `VmaMap` just took out) and move
     /// the open references and mappers registrations of files no VMA maps any
     /// more into `gone`.
-    fn unmap_vmas_locked(&self, inner: &mut AddressSpaceInner, removed: &[Vma], gone: &mut Vec<Mapped>) {
+    fn unmap_vmas_locked(&self, inner: &mut AddressSpaceInner, removed: &[Vma], gone: &mut GoneFiles) {
         for vma in removed {
             self.unmap_range_locked(inner, vma.start, vma.end);
             ImageRange::trim(&mut inner.images, vma.start, vma.end);
@@ -3016,7 +3169,7 @@ fn vmas_reference_object(vmas: &VmaMap, id: u64) -> bool {
 /// released (unregistering each from its inode's [`Mappers`] list and
 /// dropping its open reference). Liveness is read from the VMAs as they are
 /// now, so a `MAP_FIXED` replace by the same file keeps its entry.
-fn release_unmapped_files(inner: &mut AddressSpaceInner, gone: &mut Vec<Mapped>) {
+fn release_unmapped_files(inner: &mut AddressSpaceInner, gone: &mut GoneFiles) {
     inner.shmem.retain(|id, _| vmas_reference_object(&inner.vmas, *id));
     sync_writable_vmas(inner);
     if inner.mapped_files.is_empty() {
@@ -3030,7 +3183,7 @@ fn release_unmapped_files(inner: &mut AddressSpaceInner, gone: &mut Vec<Mapped>)
         .collect();
     for id in unused {
         if let Some(mapped) = inner.mapped_files.remove(&id) {
-            gone.push(mapped);
+            gone.0.push(mapped);
         }
     }
 }
@@ -3070,6 +3223,7 @@ impl Drop for AddressSpace {
             inner.writable_maps.clear();
             inner.pinned_pages.clear();
             inner.mapped_files.clear();
+            inner.exe_files.clear();
         }
     }
 }
@@ -5631,7 +5785,7 @@ impl AddressSpace {
         {
             return Err(errno::EINVAL);
         }
-        let mut gone = Vec::new();
+        let mut gone = GoneFiles::new();
         let mut inner = self.inner.lock();
         // Linux v6.12 looks up the source first, then validates FIXED bounds.
         // Non-FIXED shrink/equality precedes single-VMA extent validation;

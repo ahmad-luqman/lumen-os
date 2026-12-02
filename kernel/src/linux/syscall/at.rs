@@ -412,13 +412,19 @@ pub(super) fn start_dir(dirfd: Dirfd, path: &UserPath) -> Result<Start, u32> {
 /// bad one is `-EBADF` first). Not for `linkat`, whose `AT_SYMLINK_FOLLOW`
 /// runs the other way.
 pub(super) fn lookup(dirfd: Dirfd, path: &UserPath, flags: AtFlags) -> Result<Arc<dyn VfsInode>, u32> {
+    Ok(lookup_resolved(dirfd, path, flags)?.inode)
+}
+
+/// Like [`lookup`], returning the full [`ResolvedPath`] (including parent
+/// directory and child name for inotify attribute/truncate notifications).
+pub(super) fn lookup_resolved(dirfd: Dirfd, path: &UserPath, flags: AtFlags) -> Result<ResolvedPath, u32> {
     let start = start_dir(dirfd, path)?;
     let how = ResolveFlags {
         follow_final: !flags.has_symlink_nofollow(),
         empty_path: flags.has_empty_path(),
         ..ResolveFlags::default()
     };
-    Ok(start.resolve(path, how)?.inode)
+    start.resolve(path, how)
 }
 
 /// Write `m` as Linux's `struct stat` to `buf` (`fstat`, the `stat`

@@ -34,6 +34,10 @@ pub struct ResolveFlags {
 pub struct ResolvedPath {
     pub inode: Arc<dyn VfsInode>,
     pub has_trailing_slash: bool,
+    /// Parent directory and child entry name of the final component on the
+    /// same mount (none for `/`, mountpoint roots, `..`, `AT_EMPTY_PATH`, or
+    /// magic symlinks).
+    pub parent: Option<(Arc<dyn VfsInode>, Vec<u8>)>,
 }
 
 impl fmt::Debug for ResolvedPath {
@@ -505,7 +509,7 @@ fn resolve_path_inner(
         if flags.require_dir && target.inode_type() != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
-        return Ok(ResolvedPath { inode: target, has_trailing_slash: false });
+        return Ok(ResolvedPath { inode: target, has_trailing_slash: false, parent: None });
     }
 
     let mut has_trailing_slash = path.ends_with(b"/");
@@ -517,6 +521,7 @@ fn resolve_path_inner(
             None => resolve_global_root(env)?,
         }
     };
+    let mut parent_entry: Option<(Arc<dyn VfsInode>, Vec<u8>)> = None;
 
     let mut rest_buf: Vec<u8> = path.to_vec();
     let mut cursor = 0usize;
@@ -559,6 +564,7 @@ fn resolve_path_inner(
                 cur = lookup_dotdot(env, &cur)?;
             }
             cur = cross_mounts_down(env, cur);
+            parent_entry = None;
             cursor = tail_start;
             continue;
         }
@@ -582,6 +588,7 @@ fn resolve_path_inner(
                     *identity = Some(PathIdentity::Magic { parent: Arc::clone(&cur), path: child.readlink() });
                 }
                 cur = cross_mounts_down(env, magic_target);
+                parent_entry = None;
                 cursor = tail_start;
                 continue;
             }
@@ -606,6 +613,7 @@ fn resolve_path_inner(
             if target.starts_with(b"/") {
                 cur = resolve_global_root(env)?;
             }
+            parent_entry = None;
             rest_buf = next_buf;
             cursor = 0;
             continue;
@@ -617,7 +625,14 @@ fn resolve_path_inner(
         {
             *identity = Some(PathIdentity::Named(named_child_path(env, &cur, comp)));
         }
-        cur = cross_mounts_down(env, child);
+        if is_last {
+            let crossed = cross_mounts_down(env, Arc::clone(&child));
+            parent_entry = if Arc::ptr_eq(&crossed, &child) { Some((cur, comp.to_vec())) } else { None };
+            cur = crossed;
+        } else {
+            parent_entry = None;
+            cur = cross_mounts_down(env, child);
+        }
         if trailing_after_comp && is_last && cur.inode_type() != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
@@ -628,7 +643,7 @@ fn resolve_path_inner(
         return Err(VfsError::NotDir);
     }
 
-    Ok(ResolvedPath { inode: cur, has_trailing_slash })
+    Ok(ResolvedPath { inode: cur, has_trailing_slash, parent: parent_entry })
 }
 
 fn named_child_path(env: &dyn VfsCacheOps, parent: &Arc<dyn VfsInode>, name: &[u8]) -> Result<Vec<u8>, VfsError> {

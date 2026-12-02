@@ -1802,6 +1802,7 @@ pub struct Ext4Inode {
     /// first loaded (`Ext4FsInner::read_rdev`); 0:0 for other types.
     rdev: DevId,
     open_count: AtomicU32,
+    watch_count: AtomicU32,
     detached: AtomicBool,
     /// The errno of the writeback failure last logged, 0 once a writeback
     /// fully succeeds: one warning per failing streak and kind of error, not
@@ -1969,6 +1970,7 @@ impl Ext4Inode {
             inode_type,
             rdev,
             open_count: AtomicU32::new(0),
+            watch_count: AtomicU32::new(0),
             detached: AtomicBool::new(false),
             writeback_errno: AtomicU32::new(0),
             read_errno: AtomicU32::new(0),
@@ -4387,6 +4389,10 @@ impl VfsInode for Ext4Inode {
 
     fn dec_open_count(&self) -> u32 {
         self.open_count.fetch_sub(1, Ordering::AcqRel) - 1
+    }
+
+    fn watch_counter(&self) -> Option<&AtomicU32> {
+        Some(&self.watch_count)
     }
 
     fn is_detached(&self) -> bool {

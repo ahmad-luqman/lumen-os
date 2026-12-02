@@ -33,6 +33,11 @@ const INO_SYS: u64 = 7;
 const INO_SYS_NET: u64 = 8;
 const INO_SYS_IPV4: u64 = 9;
 const INO_LOCAL_PORT_RANGE: u64 = 10;
+const INO_SYS_FS: u64 = 11;
+const INO_SYS_INOTIFY: u64 = 12;
+const INO_INOTIFY_MAX_USER_INSTANCES: u64 = 13;
+const INO_INOTIFY_MAX_QUEUED_EVENTS: u64 = 14;
+const INO_INOTIFY_MAX_USER_WATCHES: u64 = 15;
 /// Initial network namespace inode number (`net:[4026531840]`, Linux v6.12's
 /// `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`).
 /// Shared across every process: Lumen has one network namespace.
@@ -77,7 +82,7 @@ const _: () = {
     assert!(TAG_PID_STATUS < TAG_PID_FD_BASE);
     // The fixed nodes are below every per-process one, and the largest
     // per-process one is below `DETACHED_INO_BIT`.
-    assert!(INO_LOCAL_PORT_RANGE < INO_INIT_NET_NS);
+    assert!(INO_INOTIFY_MAX_USER_WATCHES < INO_INIT_NET_NS);
     assert!(INO_INIT_NET_NS < pid_ino(0, 0));
     assert!(pid_ino(u32::MAX, 0xffff) < DETACHED_INO_BIT);
 };
@@ -133,6 +138,17 @@ impl TryFrom<i32> for ProcFd {
     }
 }
 
+/// Which `/proc/sys/fs/inotify/*` tunable a [`ProcKind::InotifyLimit`] names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InotifyLimit {
+    /// `/proc/sys/fs/inotify/max_user_instances`.
+    MaxUserInstances,
+    /// `/proc/sys/fs/inotify/max_queued_events`.
+    MaxQueuedEvents,
+    /// `/proc/sys/fs/inotify/max_user_watches`.
+    MaxUserWatches,
+}
+
 /// What a procfs node is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcKind {
@@ -146,6 +162,12 @@ pub enum ProcKind {
     SysIpv4,
     /// `/proc/sys/net/ipv4/ip_local_port_range`.
     LocalPortRange,
+    /// `/proc/sys/fs`.
+    SysFs,
+    /// `/proc/sys/fs/inotify`.
+    SysInotify,
+    /// `/proc/sys/fs/inotify/*`.
+    InotifyLimit(InotifyLimit),
     /// `/proc/cpuinfo`.
     Cpuinfo,
     /// `/proc/meminfo`.
@@ -185,12 +207,21 @@ pub enum ProcKind {
 }
 
 impl ProcKind {
-    /// Parent, only child, and child name for the sysctl directory chain.
-    pub const fn sys_directory(self) -> (Self, Self, &'static [u8]) {
+    /// Parent and child `(name, kind)` list for sysctl directories under `/proc/sys`.
+    pub const fn sys_children(self) -> (Self, &'static [(&'static [u8], Self)]) {
         match self {
-            Self::Sys => (Self::Root, Self::SysNet, b"net"),
-            Self::SysNet => (Self::Sys, Self::SysIpv4, b"ipv4"),
-            Self::SysIpv4 => (Self::SysNet, Self::LocalPortRange, b"ip_local_port_range"),
+            Self::Sys => (Self::Root, &[(b"fs", Self::SysFs), (b"net", Self::SysNet)]),
+            Self::SysNet => (Self::Sys, &[(b"ipv4", Self::SysIpv4)]),
+            Self::SysIpv4 => (Self::SysNet, &[(b"ip_local_port_range", Self::LocalPortRange)]),
+            Self::SysFs => (Self::Sys, &[(b"inotify", Self::SysInotify)]),
+            Self::SysInotify => (
+                Self::SysFs,
+                &[
+                    (b"max_queued_events", Self::InotifyLimit(InotifyLimit::MaxQueuedEvents)),
+                    (b"max_user_instances", Self::InotifyLimit(InotifyLimit::MaxUserInstances)),
+                    (b"max_user_watches", Self::InotifyLimit(InotifyLimit::MaxUserWatches)),
+                ],
+            ),
             _ => panic!("not a sysctl directory"),
         }
     }
@@ -203,6 +234,11 @@ impl ProcKind {
             Self::SysNet => INO_SYS_NET,
             Self::SysIpv4 => INO_SYS_IPV4,
             Self::LocalPortRange => INO_LOCAL_PORT_RANGE,
+            Self::SysFs => INO_SYS_FS,
+            Self::SysInotify => INO_SYS_INOTIFY,
+            Self::InotifyLimit(InotifyLimit::MaxUserInstances) => INO_INOTIFY_MAX_USER_INSTANCES,
+            Self::InotifyLimit(InotifyLimit::MaxQueuedEvents) => INO_INOTIFY_MAX_QUEUED_EVENTS,
+            Self::InotifyLimit(InotifyLimit::MaxUserWatches) => INO_INOTIFY_MAX_USER_WATCHES,
             Self::Cpuinfo => INO_CPUINFO,
             Self::Meminfo => INO_MEMINFO,
             Self::Mounts => INO_MOUNTS,
@@ -231,11 +267,14 @@ impl ProcKind {
             | Self::Sys
             | Self::SysNet
             | Self::SysIpv4
+            | Self::SysFs
+            | Self::SysInotify
             | Self::PidDir(_)
             | Self::PidFdDir(_)
             | Self::PidNsDir(_) => InodeType::Dir,
             Self::SelfLink | Self::PidExe(_) | Self::PidNsNet(_) | Self::PidFdLink(_, _) => InodeType::Symlink,
             Self::LocalPortRange
+            | Self::InotifyLimit(_)
             | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
@@ -265,6 +304,9 @@ impl ProcKind {
             | Self::SysNet
             | Self::SysIpv4
             | Self::LocalPortRange
+            | Self::SysFs
+            | Self::SysInotify
+            | Self::InotifyLimit(_)
             | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
@@ -287,23 +329,25 @@ impl ProcKind {
     }
 
     /// Write-open, `access(..., W_OK)`, and metadata-mutation policy:
-    /// `ip_local_port_range` and `uid_map`/`gid_map` skip `/proc`'s read-only mount check so `write_at`
-    /// (range update or `-EPERM` in the initial user namespace) and metadata hooks run,
+    /// writable sysctls and `uid_map`/`gid_map` skip `/proc`'s read-only mount check so `write_at`
+    /// (sysctl update or `-EPERM` in the initial user namespace) and metadata hooks run,
     /// `InitNetNs` is immutable (`-EPERM`), and all other nodes follow normal
     /// read-only mount rules (`-EROFS`).
     pub const fn write_policy(self) -> WritePolicy {
         match self {
-            Self::LocalPortRange | Self::PidUidMap(_) | Self::PidGidMap(_) => WritePolicy::SkipRoMount,
+            Self::LocalPortRange | Self::InotifyLimit(_) | Self::PidUidMap(_) | Self::PidGidMap(_) => {
+                WritePolicy::SkipRoMount
+            }
             Self::InitNetNs => WritePolicy::Immutable,
             _ => WritePolicy::Normal,
         }
     }
 
     /// The node's permission bits: directories `0555`, symlinks `0777`,
-    /// `ip_local_port_range` and `uid_map`/`gid_map` `0644`, other files `0444`.
+    /// writable sysctls and `uid_map`/`gid_map` `0644`, other files `0444`.
     pub const fn mode(self) -> u16 {
         match self {
-            Self::LocalPortRange | Self::PidUidMap(_) | Self::PidGidMap(_) => 0o644,
+            Self::LocalPortRange | Self::InotifyLimit(_) | Self::PidUidMap(_) | Self::PidGidMap(_) => 0o644,
             _ => match self.inode_type() {
                 InodeType::Dir => 0o555,
                 InodeType::Symlink => 0o777,
@@ -337,6 +381,9 @@ impl ProcKind {
             | Self::SysNet
             | Self::SysIpv4
             | Self::LocalPortRange
+            | Self::SysFs
+            | Self::SysInotify
+            | Self::InotifyLimit(_)
             | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
@@ -345,6 +392,60 @@ impl ProcKind {
             | Self::InitNetNs => true,
         }
     }
+}
+
+/// Read the next base-0 unsigned procfs integer token starting at `pos`
+/// (Linux v6.12 `proc_get_long`: skips leading ASCII whitespace, rejects
+/// signs, accepts `0x`/`0X` hex and leading-`0` octal, and requires any
+/// trailing delimiter to be space, tab, or newline). Returns `Ok(None)` when
+/// only whitespace remains.
+fn next_proc_token<'a>(bytes: &'a [u8], pos: &mut usize) -> Result<Option<(&'a str, u32)>, VfsError> {
+    while bytes.get(*pos).is_some_and(u8::is_ascii_whitespace) {
+        *pos += 1;
+    }
+    if *pos == bytes.len() {
+        return Ok(None);
+    }
+    let start = *pos;
+    while bytes.get(*pos).is_some_and(|b| !b.is_ascii_whitespace()) {
+        *pos += 1;
+    }
+    let token = &bytes[start..*pos];
+    if token.len() >= 21 || !token[0].is_ascii_digit() || bytes.get(*pos).is_some_and(|b| !b" \t\n".contains(b)) {
+        return Err(VfsError::Inval);
+    }
+    let (digits, radix) = if token.starts_with(b"0x") || token.starts_with(b"0X") {
+        (&token[2..], 16)
+    } else if token.starts_with(b"0") && token.len() > 1 {
+        (&token[1..], 8)
+    } else {
+        (token, 10)
+    };
+    let text = core::str::from_utf8(digits).map_err(|_| VfsError::Inval)?;
+    if text.starts_with('+') || text.starts_with('-') {
+        return Err(VfsError::Inval);
+    }
+    Ok(Some((text, radix)))
+}
+
+/// Parse one non-negative integer (`0..=i32::MAX`) for `/proc/sys/fs/inotify/*`
+/// (Linux v6.12 uses `proc_dointvec_minmax` for `max_queued_events` and
+/// `proc_doulongvec_minmax` capped at `INT_MAX` for `max_user_instances` and
+/// `max_user_watches`), returning `(Some(val), consumed)` or `(None, bytes.len())`
+/// on nonzero offset / empty write.
+pub fn parse_proc_sysctl_int(bytes: &[u8], offset: u64) -> Result<(Option<usize>, usize), VfsError> {
+    if offset != 0 || bytes.is_empty() {
+        return Ok((None, bytes.len()));
+    }
+    let mut pos = 0;
+    let Some((text, radix)) = next_proc_token(bytes, &mut pos)? else {
+        return Err(VfsError::Inval);
+    };
+    let val = i32::from_str_radix(text, radix).map_err(|_| VfsError::Inval)?;
+    while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
+        pos += 1;
+    }
+    Ok((Some(val as usize), pos))
 }
 
 /// Tokenize up to two Linux v6.12 proc_dointvec integers and consumed bytes.
@@ -358,31 +459,9 @@ pub fn parse_local_port_range(bytes: &[u8], offset: u64) -> Result<([Option<u16>
         return Ok((values, bytes.len()));
     }
     for value in &mut values {
-        while bytes.get(pos).is_some_and(u8::is_ascii_whitespace) {
-            pos += 1;
-        }
-        if pos == bytes.len() {
+        let Some((text, radix)) = next_proc_token(bytes, &mut pos)? else {
             break;
-        }
-        let start = pos;
-        while bytes.get(pos).is_some_and(|b| !b.is_ascii_whitespace()) {
-            pos += 1;
-        }
-        let token = &bytes[start..pos];
-        if token.len() >= 21 || !token[0].is_ascii_digit() || bytes.get(pos).is_some_and(|b| !b" \t\n".contains(b)) {
-            return Err(VfsError::Inval);
-        }
-        let (digits, radix) = if token.starts_with(b"0x") || token.starts_with(b"0X") {
-            (&token[2..], 16)
-        } else if token.starts_with(b"0") && token.len() > 1 {
-            (&token[1..], 8)
-        } else {
-            (token, 10)
         };
-        let text = core::str::from_utf8(digits).map_err(|_| VfsError::Inval)?;
-        if text.starts_with('+') || text.starts_with('-') {
-            return Err(VfsError::Inval);
-        }
         *value = Some(u16::from_str_radix(text, radix).map_err(|_| VfsError::Inval)?);
     }
     if values[0].is_none() {
@@ -707,23 +786,48 @@ mod tests {
     }
     #[test]
     fn sysctl_directory_chain() {
-        for (kind, parent, child, name) in [
-            (ProcKind::Sys, ProcKind::Root, ProcKind::SysNet, b"net".as_slice()),
-            (ProcKind::SysNet, ProcKind::Sys, ProcKind::SysIpv4, b"ipv4".as_slice()),
-            (ProcKind::SysIpv4, ProcKind::SysNet, ProcKind::LocalPortRange, b"ip_local_port_range".as_slice()),
-        ] {
-            assert_eq!(kind.sys_directory(), (parent, child, name));
-        }
+        assert_eq!(
+            ProcKind::Sys.sys_children(),
+            (ProcKind::Root, &[(b"fs".as_slice(), ProcKind::SysFs), (b"net".as_slice(), ProcKind::SysNet)][..])
+        );
+        assert_eq!(ProcKind::SysNet.sys_children(), (ProcKind::Sys, &[(b"ipv4".as_slice(), ProcKind::SysIpv4)][..]));
+        assert_eq!(
+            ProcKind::SysIpv4.sys_children(),
+            (ProcKind::SysNet, &[(b"ip_local_port_range".as_slice(), ProcKind::LocalPortRange)][..])
+        );
+        assert_eq!(
+            ProcKind::SysFs.sys_children(),
+            (ProcKind::Sys, &[(b"inotify".as_slice(), ProcKind::SysInotify)][..])
+        );
+        assert_eq!(
+            ProcKind::SysInotify.sys_children(),
+            (
+                ProcKind::SysFs,
+                &[
+                    (b"max_queued_events".as_slice(), ProcKind::InotifyLimit(InotifyLimit::MaxQueuedEvents)),
+                    (b"max_user_instances".as_slice(), ProcKind::InotifyLimit(InotifyLimit::MaxUserInstances)),
+                    (b"max_user_watches".as_slice(), ProcKind::InotifyLimit(InotifyLimit::MaxUserWatches)),
+                ][..]
+            )
+        );
     }
     #[test]
     fn sysctl_nodes_have_distinct_inodes_and_root_write_policy() {
-        for (kind, ino) in
-            [(ProcKind::Sys, 7), (ProcKind::SysNet, 8), (ProcKind::SysIpv4, 9), (ProcKind::LocalPortRange, 10)]
-        {
+        for (kind, ino, is_file) in [
+            (ProcKind::Sys, 7, false),
+            (ProcKind::SysNet, 8, false),
+            (ProcKind::SysIpv4, 9, false),
+            (ProcKind::LocalPortRange, 10, true),
+            (ProcKind::SysFs, 11, false),
+            (ProcKind::SysInotify, 12, false),
+            (ProcKind::InotifyLimit(InotifyLimit::MaxUserInstances), 13, true),
+            (ProcKind::InotifyLimit(InotifyLimit::MaxQueuedEvents), 14, true),
+            (ProcKind::InotifyLimit(InotifyLimit::MaxUserWatches), 15, true),
+        ] {
             assert_eq!(kind.ino(), ino);
             assert!(kind.cacheable());
             assert!(kind.is_live(|_| false, |_, _| false));
-            if kind == ProcKind::LocalPortRange {
+            if is_file {
                 assert_eq!(kind.inode_type(), InodeType::File);
                 assert_eq!(kind.mode(), 0o644);
                 assert_eq!(kind.write_policy(), WritePolicy::SkipRoMount);
@@ -732,5 +836,24 @@ mod tests {
                 assert_eq!(kind.mode(), 0o555);
             }
         }
+    }
+    #[test]
+    fn proc_sysctl_int_parsing() {
+        for bad in [" ", "+1", "-1", "2147483648", "abc", "08", "0x", "1\r"] {
+            assert_eq!(parse_proc_sysctl_int(bad.as_bytes(), 0), Err(VfsError::Inval), "{bad:?}");
+        }
+        for (text, want, consumed) in [
+            ("", None, 0),
+            ("0\n", Some(0), 2),
+            ("  128 \t\n", Some(128), 8),
+            ("16384", Some(16384), 5),
+            ("2147483647\n", Some(i32::MAX as usize), 11),
+            ("0x100\n", Some(256), 6),
+            ("0100\n", Some(64), 5),
+            ("512 extra", Some(512), 4),
+        ] {
+            assert_eq!(parse_proc_sysctl_int(text.as_bytes(), 0), Ok((want, consumed)), "{text:?}");
+        }
+        assert_eq!(parse_proc_sysctl_int(b"invalid", 1), Ok((None, 7)));
     }
 }

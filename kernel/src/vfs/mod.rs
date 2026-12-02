@@ -13,6 +13,7 @@ pub mod anon;
 pub mod devfs;
 pub mod devpts;
 pub mod ext4;
+pub mod inotify;
 pub mod page_cache;
 pub mod procfs;
 #[cfg(feature = "ktest")]
@@ -151,10 +152,11 @@ pub fn lazy_poll_head(slot: &SpinLock<Option<KernelPollHead>>) -> KernelPollHead
 /// ones its host tests run) over `SleepMutex`.
 pub type KernelVfsTables = VfsTables<KernelLocks>;
 
-static TABLES: KernelVfsTables = KernelVfsTables::from_locks(
+static TABLES: KernelVfsTables = KernelVfsTables::from_locks_with_hooks(
     KernelVfsLock::new_const(MountTable::new()),
     KernelVfsLock::new_const(DentryCache::with_default_capacity()),
     KernelVfsLock::new_const(InodeCache::new()),
+    lumen_vfs::FsNotifyHooks { next_cookie: inotify::next_cookie, emit: inotify::emit_from_vfs },
 );
 static EXT4_FILESYSTEMS: SleepMutex<Vec<Arc<ext4::Ext4FileSystem>>> = SleepMutex::new(Vec::new());
 

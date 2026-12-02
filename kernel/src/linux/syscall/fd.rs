@@ -18,7 +18,6 @@ use alloc::vec::Vec;
 use super::at::{self, Dirfd, Fd, Mode, UserPath, UserPtr};
 #[cfg(feature = "ktest")]
 use super::neg_errno;
-use super::not_implemented;
 use super::{
     MAX_SINGLE_IO, copy_iovecs, copy_pod_from_user, copy_pod_to_user, finish, read_into_user, write_from_user,
 };
@@ -282,12 +281,15 @@ fn read_tty(file: &KernelFile, user_buf: u64, count: u64) -> Result<u64, u32> {
 ///   copy returns the bytes copied; only 0 bytes copied returns `-EFAULT`
 ///   (either way with ticks consumed).
 fn read_to_user(anon: &AnonObj, user_buf: u64, count: u64, nonblock: bool) -> Result<u64, u32> {
+    if let AnonObj::Inotify(ino) = anon {
+        return ino.read(user_buf, count, nonblock);
+    }
     if count < lumen_eventfd::IO_SIZE as u64 {
         return Err(errno::EINVAL);
     }
     let bytes = anon.read_u64(nonblock)?.to_ne_bytes();
     match anon {
-        AnonObj::Epoll(_) => Err(errno::EINVAL),
+        AnonObj::Epoll(_) | AnonObj::Inotify(_) => Err(errno::EINVAL),
         AnonObj::EventFd(_) => {
             copy_to_user(user_buf, &bytes).map_err(|_| errno::EFAULT)?;
             Ok(lumen_eventfd::IO_SIZE as u64)
@@ -305,7 +307,12 @@ fn read(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     file.require_readable().map_err(vfs)?;
     if let Some(pipe) = file.pipe() {
         let nonblock = file.is_nonblock();
-        return pipe.read(buf.addr(), count, nonblock);
+        let n = pipe.read(buf.addr(), count, nonblock)?;
+        drop(_pos);
+        if n > 0 {
+            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);
+        }
+        return Ok(n);
     }
     if let Some(sock) = file.sock() {
         return super::socket::read_sock(&**sock, buf, count, file.is_nonblock());
@@ -316,7 +323,12 @@ fn read(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     if file.inode().is_tty() {
         return read_tty(&file, buf.addr(), count);
     }
-    read_file(&file, buf.addr(), count)
+    let n = read_file(&file, buf.addr(), count)?;
+    drop(_pos);
+    if n > 0 {
+        crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);
+    }
+    Ok(n)
 }
 
 pub(super) fn sys_write(fd: Fd, buf: UserPtr, count: u64) -> u64 {
@@ -329,7 +341,12 @@ fn write(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     file.require_writable().map_err(vfs)?;
     if let Some(pipe) = file.pipe() {
         let nonblock = file.is_nonblock();
-        return pipe.write(buf.addr(), count, nonblock);
+        let n = pipe.write(buf.addr(), count, nonblock)?;
+        drop(_pos);
+        if n > 0 {
+            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+        }
+        return Ok(n);
     }
     if let Some(sock) = file.sock() {
         return super::socket::write_sock(&**sock, buf, count, file.is_nonblock());
@@ -337,8 +354,8 @@ fn write(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     if let Some(anon) = file.anon() {
         return match anon {
             AnonObj::EventFd(ev) => ev.write(buf.addr(), count, file.is_nonblock()),
-            // Linux v6.12: neither eventpoll_fops nor timerfd_fops has a write handler.
-            AnonObj::Epoll(_) | AnonObj::TimerFd(_) => Err(errno::EINVAL),
+            // Linux v6.12: eventpoll, timerfd and inotify have no write handler.
+            AnonObj::Epoll(_) | AnonObj::TimerFd(_) | AnonObj::Inotify(_) => Err(errno::EINVAL),
         };
     }
     if let Some(tty) = file.tty() {
@@ -347,7 +364,12 @@ fn write(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     if file.inode().is_tty() {
         return write_from_user(current_io(), buf.addr(), count).map(|n| n as u64);
     }
-    write_file(&file, buf.addr(), count)
+    let n = write_file(&file, buf.addr(), count)?;
+    drop(_pos);
+    if n > 0 {
+        crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+    }
+    Ok(n)
 }
 
 pub(super) fn sys_close(fd: Fd) -> u64 {
@@ -391,6 +413,8 @@ fn ioctl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
                 pipe.fionread()
             } else if let Some(sock) = file.sock() {
                 sock.fionread()?
+            } else if let Some(AnonObj::Inotify(ino)) = file.anon() {
+                ino.fionread()
             } else {
                 return Err(errno::ENOTTY);
             };
@@ -477,6 +501,30 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         return super::socket::readv_sock(&**sock, &iovs, file.is_nonblock());
     }
     if let Some(anon) = file.anon() {
+        if let AnonObj::Inotify(ino) = anon {
+            // Linux v6.12 `inotify_fops` implements `.read` (not `.read_iter`),
+            // so `do_loop_readv_writev` invokes `inotify_read` per iovec with
+            // the fd's own `O_NONBLOCK` flag, stopping on any short read or error.
+            if iovs.iter().all(|span| span.len == 0) {
+                return Ok(0);
+            }
+            let mut total = 0usize;
+            for (idx, span) in iovs.iter().enumerate() {
+                if idx > 0 && span.len == 0 {
+                    continue;
+                }
+                match ino.read(span.base, span.len, file.is_nonblock()) {
+                    Ok(n) => {
+                        total += n as usize;
+                        if n < span.len {
+                            break;
+                        }
+                    }
+                    Err(e) => return partial(total, e),
+                }
+            }
+            return Ok(total as u64);
+        }
         // Linux v6.12 `fs/read_write.c` `vfs_readv`: 0 total bytes returns 0;
         // otherwise `eventfd_read` (`fs/eventfd.c:242`, short copy -> `-EFAULT`)
         // and `timerfd_read_iter` (`fs/timerfd.c:292`, partial copy returns
@@ -515,13 +563,13 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
                 }
             }
             AnonObj::TimerFd(_) => partial(copied, errno::EFAULT),
-            AnonObj::Epoll(_) => Err(errno::EINVAL),
+            AnonObj::Epoll(_) | AnonObj::Inotify(_) => Err(errno::EINVAL),
         };
     }
     if let Some(pipe) = file.pipe() {
         // copy_iovecs already checked that the sum fits isize::MAX.
         let planned = iovs.iter().map(|span| span.len as usize).sum();
-        return pipe.read_with(planned, file.is_nonblock(), |mut offset, mut buf| {
+        let n = pipe.read_with(planned, file.is_nonblock(), |mut offset, mut buf| {
             let mut copied = 0;
             for span in &iovs {
                 if offset >= span.len as usize {
@@ -543,7 +591,12 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
             }
             debug_assert!(false, "pipe read requested bytes beyond the checked iovec total");
             copied
-        });
+        })?;
+        drop(_pos);
+        if n > 0 {
+            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);
+        }
+        return Ok(n);
     }
     if file.inode().is_tty() {
         // Standard tty short-read semantics: return as soon as the first
@@ -558,6 +611,7 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     // or an error past a page boundary, which the next call returns if it
     // happens again (the page cache's short count, #321).
     let mut total = 0usize;
+    let mut err = None;
     for span in iovs {
         if span.len == 0 {
             continue;
@@ -574,10 +628,20 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
                     break;
                 }
             }
-            Err(e) => return partial(total, e),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
         }
     }
-    Ok(total as u64)
+    drop(_pos);
+    if total > 0 {
+        crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);
+    }
+    match err {
+        Some(e) => partial(total, e),
+        None => Ok(total as u64),
+    }
 }
 
 pub(super) fn sys_writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> u64 {
@@ -629,14 +693,14 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
                 }
                 Ok(total as u64)
             }
-            AnonObj::Epoll(_) | AnonObj::TimerFd(_) => Err(errno::EINVAL),
+            AnonObj::Epoll(_) | AnonObj::TimerFd(_) | AnonObj::Inotify(_) => Err(errno::EINVAL),
         };
     }
     if let Some(pipe) = file.pipe() {
         let nonblock = file.is_nonblock();
         // copy_iovecs already checked that the sum fits isize::MAX.
         let planned = iovs.iter().map(|span| span.len as usize).sum();
-        return pipe.write_with(planned, nonblock, |mut offset, mut buf| {
+        let n = pipe.write_with(planned, nonblock, |mut offset, mut buf| {
             for span in &iovs {
                 if offset >= span.len as usize {
                     offset -= span.len as usize;
@@ -653,7 +717,12 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
             }
             debug_assert!(false, "pipe write requested bytes beyond the checked iovec total");
             Err(errno::EFAULT)
-        });
+        })?;
+        drop(_pos);
+        if n > 0 {
+            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+        }
+        return Ok(n);
     }
     let tty = file.inode().is_tty().then(current_io);
     if tty.is_none()
@@ -666,6 +735,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     let total_planned: u64 = iovs.iter().map(|s| s.len).sum();
     let budget = write_file_budget(&file, total_planned)?;
     let mut total = 0usize;
+    let mut err = None;
     for span in iovs {
         if span.len == 0 {
             continue;
@@ -687,10 +757,20 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
                     break;
                 }
             }
-            Err(e) => return partial(total, e),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
         }
     }
-    Ok(total as u64)
+    drop(_pos);
+    if total > 0 && tty.is_none() && file.tty().is_none() {
+        crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+    }
+    match err {
+        Some(e) => partial(total, e),
+        None => Ok(total as u64),
+    }
 }
 
 /// `open(path, flags, mode)` (2): `openat(AT_FDCWD, ...)`.
@@ -739,6 +819,11 @@ fn openat(dirfd: Dirfd, path: UserPtr, flags: OpenFlags, mode: Mode) -> Result<u
         file.attach_pipe_end(end);
     }
     let file = crate::vfs::devpts::open(file, flags)?;
+    // Fifo and CharDevice defer IN_OPEN until after `open_fifo` and
+    // `devpts::open` succeed so failed opens never emit an unpaired IN_OPEN.
+    if !flags.is_path() && matches!(file.inode().inode_type(), InodeType::Fifo | InodeType::CharDevice) {
+        crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_OPEN);
+    }
     #[cfg(feature = "ktest")]
     process::open_install_window();
     let fd = slot.install(file, flags.has_cloexec());
@@ -1988,22 +2073,59 @@ crate::ktest!(
     }
 );
 
-/// `inotify_init()` (253): M10 stub, replaced by C1 (#601).
+/// `inotify_init()` (253): `inotify_init1(0)` (M10 C1, #601).
 pub(super) fn sys_inotify_init() -> u64 {
-    not_implemented(general::__NR_inotify_init)
+    finish(inotify_init1(0))
 }
 
-/// `inotify_init1(flags)` (294): M10 stub, replaced by C1 (#601).
-pub(super) fn sys_inotify_init1(_flags: u32) -> u64 {
-    not_implemented(general::__NR_inotify_init1)
+/// `inotify_init1(flags)` (294): create an inotify fd (`IN_NONBLOCK | IN_CLOEXEC`).
+pub(super) fn sys_inotify_init1(flags: u32) -> u64 {
+    finish(inotify_init1(flags))
 }
 
-/// `inotify_add_watch(fd, pathname, mask)` (254): M10 stub, replaced by C1 (#601).
-pub(super) fn sys_inotify_add_watch(_fd: Fd, _pathname: UserPtr, _mask: u32) -> u64 {
-    not_implemented(general::__NR_inotify_add_watch)
+fn inotify_init1(flags: u32) -> Result<u64, u32> {
+    if flags & !(lumen_inotify::IN_NONBLOCK | lumen_inotify::IN_CLOEXEC) != 0 {
+        return Err(errno::EINVAL);
+    }
+    let nonblock = flags & lumen_inotify::IN_NONBLOCK != 0;
+    let cloexec = flags & lumen_inotify::IN_CLOEXEC != 0;
+    let slot = process::reserve_current_fd().map_err(vfs)?;
+    let inst = crate::vfs::inotify::InotifyInstance::new()?;
+    let open_flags = OpenFlags::from_bits(OpenFlags::O_RDONLY | if nonblock { OpenFlags::O_NONBLOCK } else { 0 });
+    let file = KernelFile::new_anon(open_flags, AnonObj::Inotify(inst)).map_err(vfs)?;
+    Ok(slot.install(file, cloexec) as u64)
 }
 
-/// `inotify_rm_watch(fd, wd)` (255): M10 stub, replaced by C1 (#601).
-pub(super) fn sys_inotify_rm_watch(_fd: Fd, _wd: i32) -> u64 {
-    not_implemented(general::__NR_inotify_rm_watch)
+/// `inotify_add_watch(fd, pathname, mask)` (254).
+pub(super) fn sys_inotify_add_watch(fd: Fd, pathname: UserPtr, mask: u32) -> u64 {
+    finish(inotify_add_watch(fd, pathname, mask))
+}
+
+fn inotify_add_watch(fd: Fd, pathname: UserPtr, mask: u32) -> Result<u64, u32> {
+    // Linux v6.12 `inotify_add_watch` validates `mask` (-EINVAL) before `fdget` (-EBADF).
+    let _ = lumen_inotify::check_mask(mask).map_err(lumen_inotify::Errno::to_errno)?;
+    let file = fd.file()?;
+    file.require_non_path().map_err(vfs)?;
+    let Some(AnonObj::Inotify(inst)) = file.anon() else {
+        return Err(errno::EINVAL);
+    };
+    let path = UserPath::copy_in(pathname, false)?;
+    let start = at::start_dir(Dirfd::Cwd, &path)?;
+    let wd = inst.add_watch(mask, |flags| Ok(start.resolve(&path, flags)?.inode))?;
+    Ok(wd as u64)
+}
+
+/// `inotify_rm_watch(fd, wd)` (255).
+pub(super) fn sys_inotify_rm_watch(fd: Fd, wd: i32) -> u64 {
+    finish(inotify_rm_watch(fd, wd))
+}
+
+fn inotify_rm_watch(fd: Fd, wd: i32) -> Result<u64, u32> {
+    let file = fd.file()?;
+    file.require_non_path().map_err(vfs)?;
+    let Some(AnonObj::Inotify(inst)) = file.anon() else {
+        return Err(errno::EINVAL);
+    };
+    inst.rm_watch(wd)?;
+    Ok(0)
 }

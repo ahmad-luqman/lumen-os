@@ -247,7 +247,6 @@ fn splice(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, fl
                     }
                     // The locked pipe supplies one complete splice round. Seal
                     // checks cover that span before any pipe bytes are consumed.
-                    // C1 (#601): IN_MODIFY hook.
                     let n = crate::vfs::tmpfs::write_at_with_remaining(&**output.inode(), pos, &buf[..count], count)
                         .and_then(|n| super::fd::checked_len(n, count))
                         .map_err(vfs)?;
@@ -286,6 +285,10 @@ fn splice(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, fl
         }
     };
     let n = result?;
+    if n > 0 {
+        crate::vfs::inotify::notify_fd(&input, lumen_inotify::IN_ACCESS);
+        crate::vfs::inotify::notify_fd(&output, lumen_inotify::IN_MODIFY);
+    }
     let a = pos_in.map_or(Ok(()), |p| super::io::store_pos(super::io::PosDst::User(off_in), p));
     let b = pos_out.map_or(Ok(()), |p| super::io::store_pos(super::io::PosDst::User(off_out), p));
     a?;
@@ -312,7 +315,7 @@ fn tee(fd_in: Fd, fd_out: Fd, len: u64, flags: u32) -> Result<u64, u32> {
     let src = input.pipe().ok_or(errno::EINVAL)?;
     let dst = output.pipe().ok_or(errno::EINVAL)?;
     let mut buffer = pipe::splice_buffer(len.min(pipe::SPLICE_CHUNK as u64) as usize)?;
-    pipe::splice_core(
+    let n = pipe::splice_core(
         Some(src),
         Some(dst),
         &mut buffer,
@@ -323,8 +326,12 @@ fn tee(fd_in: Fd, fd_out: Fd, len: u64, flags: u32) -> Result<u64, u32> {
         },
         |_| unreachable!(),
         |_| unreachable!(),
-    )
-    .map(|n| n as u64)
+    )?;
+    if n > 0 {
+        crate::vfs::inotify::notify_fd(&input, lumen_inotify::IN_ACCESS);
+        crate::vfs::inotify::notify_fd(&output, lumen_inotify::IN_MODIFY);
+    }
+    Ok(n as u64)
 }
 
 /// Copied vmsplice in either direction; GIFT does not transfer page ownership.
@@ -367,15 +374,21 @@ fn vmsplice(fd: Fd, iov: UserPtr, nr_segs: u64, flags: u32) -> Result<u64, u32> 
         }
     };
     let mut buffer = pipe::splice_buffer(count)?;
-    pipe::splice_core(
+    let n = pipe::splice_core(
         (!writing).then_some(&**pipe),
         writing.then_some(&**pipe),
         &mut buffer,
         pipe::SpliceFlags { nonblock: flags & SPLICE_NONBLOCK != 0, duplicate: false, unix: false },
         |buf| walk(buf.len(), &mut |done, addr, n| crate::user::copy_from_user(&mut buf[done..done + n], addr)),
         |buf| walk(buf.len(), &mut |done, addr, n| crate::user::copy_to_user(addr, &buf[done..done + n])),
-    )
-    .map(|n| n as u64)
+    )?;
+    if n > 0 {
+        crate::vfs::inotify::notify_fd(
+            &file,
+            if writing { lumen_inotify::IN_MODIFY } else { lumen_inotify::IN_ACCESS },
+        );
+    }
+    Ok(n as u64)
 }
 
 crate::ktest!(

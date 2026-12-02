@@ -13,17 +13,24 @@
 //! fallibly during delivery and removal. Read, fionread, readable and the
 //! overflow-marker path never allocate. Dropping event names frees heap memory,
 //! so none of these operations belongs under page-table/frame-allocator locks
-//! or in PollWaker callbacks. Account `Arc` allocation follows alloc's OOM policy.
+//! or in PollWaker callbacks. Account `Arc` and `BTreeMap` index-node
+//! allocations follow `alloc`'s OOM policy.
 //! The adapter subscribes before checking [`Inotify::readable`] and wakes
 //! readers/subscribers after delivery while serializing queue access.
 //! Reads target kernel byte slices and dequeue before the adapter copies out;
-//! events are lost on EFAULT, as on Linux. Blocking is the adapter's job.
+//! the adapter pops one event at a time via [`Inotify::read_one`] so a
+//! faulting `copy_to_user` loses at most that single event (matching Linux
+//! v6.12 `inotify_read`). Blocking is the adapter's job.
 //! No filesystem or user-memory access occurs here.
 #![no_std]
 #![forbid(unsafe_code)]
 
 extern crate alloc;
-use alloc::{collections::VecDeque, sync::Arc, vec::Vec};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    sync::Arc,
+    vec::Vec,
+};
 use core::{
     fmt,
     sync::atomic::{AtomicU32, AtomicUsize, Ordering},
@@ -127,7 +134,9 @@ impl Limits {
 }
 #[derive(Debug)]
 struct Account {
-    limits: Limits,
+    max_user_watches: AtomicUsize,
+    max_user_instances: AtomicUsize,
+    max_queued_events: AtomicUsize,
     watches: AtomicUsize,
     instances: AtomicUsize,
 }
@@ -139,7 +148,34 @@ fn charge(counter: &AtomicUsize, limit: usize) -> bool {
 pub struct User(Arc<Account>);
 impl User {
     pub fn new(limits: Limits) -> Self {
-        Self(Arc::new(Account { limits, watches: AtomicUsize::new(0), instances: AtomicUsize::new(0) }))
+        Self(Arc::new(Account {
+            max_user_watches: AtomicUsize::new(limits.max_user_watches),
+            max_user_instances: AtomicUsize::new(limits.max_user_instances),
+            max_queued_events: AtomicUsize::new(limits.max_queued_events),
+            watches: AtomicUsize::new(0),
+            instances: AtomicUsize::new(0),
+        }))
+    }
+    /// Snapshot the current per-user limits.
+    pub fn limits(&self) -> Limits {
+        let a = &self.0;
+        Limits {
+            max_user_watches: a.max_user_watches.load(Ordering::Relaxed),
+            max_user_instances: a.max_user_instances.load(Ordering::Relaxed),
+            max_queued_events: a.max_queued_events.load(Ordering::Relaxed),
+        }
+    }
+    /// Update `max_user_watches` dynamically (`/proc/sys/fs/inotify/max_user_watches`).
+    pub fn set_max_user_watches(&self, limit: usize) {
+        self.0.max_user_watches.store(limit, Ordering::Relaxed);
+    }
+    /// Update `max_user_instances` dynamically (`/proc/sys/fs/inotify/max_user_instances`).
+    pub fn set_max_user_instances(&self, limit: usize) {
+        self.0.max_user_instances.store(limit, Ordering::Relaxed);
+    }
+    /// Update `max_queued_events` for newly created instances (`/proc/sys/fs/inotify/max_queued_events`).
+    pub fn set_max_queued_events(&self, limit: usize) {
+        self.0.max_queued_events.store(limit, Ordering::Relaxed);
     }
     /// Current `(instances, watches)` including all live instances. Each count
     /// is atomic; the pair is not a snapshot against concurrent changes.
@@ -149,10 +185,12 @@ impl User {
     }
     /// Create an instance with one reserved event slot (plus inline state and
     /// an account Arc reference), independent of the configured queue limit.
-    /// Subsequent events and watches grow storage fallibly as needed.
-    pub fn create<K: Eq>(&self) -> Result<Inotify<K>, Errno> {
+    /// Subsequent events and watches grow vector storage fallibly as needed;
+    /// `BTreeMap` index-node allocations follow `alloc`'s OOM policy.
+    pub fn create<K: Ord>(&self) -> Result<Inotify<K>, Errno> {
         let a = &self.0;
-        if !charge(&a.instances, a.limits.max_user_instances) {
+        let max_instances = a.max_user_instances.load(Ordering::Relaxed);
+        if !charge(&a.instances, max_instances) {
             return Err(Errno::TooManyFiles);
         }
         let mut queue = VecDeque::new();
@@ -160,7 +198,17 @@ impl User {
             a.instances.fetch_sub(1, Ordering::Relaxed);
             return Err(Errno::NoMem);
         }
-        Ok(Inotify { user: self.clone(), watches: Vec::new(), last_wd: 0, queue, overflow: false })
+        let max_queued_events = a.max_queued_events.load(Ordering::Relaxed);
+        Ok(Inotify {
+            user: self.clone(),
+            watches: Vec::new(),
+            by_wd: BTreeMap::new(),
+            by_key: BTreeMap::new(),
+            last_wd: 0,
+            queue,
+            max_queued_events,
+            overflow: false,
+        })
     }
 }
 
@@ -249,61 +297,92 @@ pub struct Delivered {
     pub removed: Option<(i32, Delivery)>,
 }
 
-/// One inotify description. Watch lookup is linear in the number of watches.
+/// One inotify description. Watch lookups by descriptor or key are `O(log N)`
+/// through `BTreeMap` indices over the dense `watches` vector.
 /// On instance drop the adapter must drop its index entries.
 /// Queued events survive watch removal and descriptor reuse, as on Linux.
 #[derive(Debug)]
 pub struct Inotify<K> {
     user: User,
     watches: Vec<Watch<K>>,
+    by_wd: BTreeMap<i32, usize>,
+    by_key: BTreeMap<K, i32>,
     last_wd: i32,
     queue: VecDeque<Event>,
+    max_queued_events: usize,
     overflow: bool,
 }
 fn next_wd(wd: i32) -> i32 {
     if wd == i32::MAX { 1 } else { wd + 1 }
 }
-impl<K: Eq> Inotify<K> {
+impl<K: Ord + Clone> Inotify<K> {
     pub fn watch(&self, wd: i32) -> Option<&Watch<K>> {
-        self.watches.iter().find(|w| w.wd == wd)
+        self.by_wd.get(&wd).map(|&idx| &self.watches[idx])
+    }
+    /// Remove all active watches on close via `mem::take` (zero allocation),
+    /// returning them to the adapter and releasing their per-user watch quota
+    /// immediately without queuing `IN_IGNORED` events.
+    pub fn clear_watches(&mut self) -> Vec<Watch<K>> {
+        let watches = core::mem::take(&mut self.watches);
+        self.by_wd.clear();
+        self.by_key.clear();
+        if !watches.is_empty() {
+            self.user.0.watches.fetch_sub(watches.len(), Ordering::Relaxed);
+        }
+        watches
     }
     /// Look up a descriptor by inode identity for adapter index maintenance.
     pub fn wd_of(&self, key: &K) -> Option<i32> {
-        self.watches.iter().find(|w| &w.key == key).map(|w| w.wd)
+        self.by_key.get(key).copied()
+    }
+    fn first_free(&self, start: i32, end: i32) -> Option<i32> {
+        let mut cand = start;
+        for (&occupied, _) in self.by_wd.range(start..=end) {
+            if occupied > cand {
+                return Some(cand);
+            }
+            cand = cand.checked_add(1)?;
+        }
+        (cand <= end).then_some(cand)
+    }
+    /// Cyclic free-descriptor search (`inotify_idr_add`), starting at
+    /// `next_wd(self.last_wd)` and wrapping once from `i32::MAX` to `1`.
+    fn alloc_wd(&self) -> Option<i32> {
+        let start = next_wd(self.last_wd);
+        self.first_free(start, i32::MAX).or_else(|| (start > 1).then(|| self.first_free(1, start - 1)).flatten())
     }
     /// Replace unless MASK_ADD; fail MASK_CREATE on an existing inode.
     /// Reject unknown bits, masks with no known bits, and MASK_ADD|MASK_CREATE
     /// before creating or modifying a watch. Control-only masks are accepted.
     /// The adapter calls [`check_mask`] before resolving the path.
+    ///
+    /// Probes watch-vector growth with `try_reserve(1)` before charging quota;
+    /// stable `BTreeMap` node splits use `alloc`'s infallible allocator.
     pub fn add_watch(&mut self, key: K, mask: u32) -> Result<i32, Errno> {
         let mask = check_mask(mask)?;
         let stored = mask & STORED_BITS;
-        if let Some(w) = self.watches.iter_mut().find(|w| w.key == key) {
+        if let Some(&wd) = self.by_key.get(&key) {
             if mask & IN_MASK_CREATE != 0 {
                 return Err(Errno::Exist);
             }
+            let idx = self.by_wd[&wd];
+            let w = &mut self.watches[idx];
             w.mask = if mask & IN_MASK_ADD != 0 { w.mask | stored } else { stored };
-            return Ok(w.wd);
+            return Ok(wd);
         }
         let a = &self.user.0;
         self.watches.try_reserve(1).map_err(|_| Errno::NoMem)?;
         // inotify_idr_add uses cyclic allocation, beginning at 1. Freed holes
         // are not reused until wrap; pending events do not reserve descriptors.
-        let mut wd = self.last_wd;
-        let start = next_wd(wd);
-        loop {
-            wd = next_wd(wd);
-            if !self.watches.iter().any(|w| w.wd == wd) {
-                break;
-            }
-            if next_wd(wd) == start {
-                return Err(Errno::NoSpace);
-            }
-        }
-        if !charge(&a.watches, a.limits.max_user_watches) {
+        let wd = self.alloc_wd().ok_or(Errno::NoSpace)?;
+        let max_watches = a.max_user_watches.load(Ordering::Relaxed);
+        if !charge(&a.watches, max_watches) {
             return Err(Errno::NoSpace);
         }
-        self.watches.push(Watch { key, wd, mask: stored });
+        let idx = self.watches.len();
+        self.watches.push(Watch { key: key.clone(), wd, mask: stored });
+        self.by_wd.insert(wd, idx);
+        self.by_key.insert(key, wd);
         self.last_wd = wd;
         Ok(wd)
     }
@@ -311,13 +390,18 @@ impl<K: Eq> Inotify<K> {
     /// Queue overflow may replace that notification, but removal still occurs.
     /// The adapter reads [`Self::watch`] with `wd` first if it needs the key.
     pub fn remove_watch(&mut self, wd: i32) -> Result<Delivery, Errno> {
-        let i = self.watches.iter().position(|w| w.wd == wd).ok_or(Errno::Inval)?;
-        Ok(self.remove_at(i))
+        let idx = *self.by_wd.get(&wd).ok_or(Errno::Inval)?;
+        Ok(self.remove_at(idx))
     }
     fn remove_at(&mut self, i: usize) -> Delivery {
-        let wd = self.watches.swap_remove(i).wd;
+        let removed = self.watches.swap_remove(i);
+        self.by_wd.remove(&removed.wd);
+        self.by_key.remove(&removed.key);
+        if let Some(swapped) = self.watches.get(i) {
+            *self.by_wd.get_mut(&swapped.wd).expect("by_wd in sync with watches") = i;
+        }
         self.user.0.watches.fetch_sub(1, Ordering::Relaxed);
-        self.enqueue(Event::special(wd, IN_IGNORED))
+        self.enqueue(Event::special(removed.wd, IN_IGNORED))
     }
     /// Filters against the watch mask (plus IN_UNMOUNT), then queues.
     /// The adapter supplies the same cookie to both rename halves, even across
@@ -328,7 +412,7 @@ impl<K: Eq> Inotify<K> {
     /// calls remove_watch to emit IGNORED unless `removed` reports that the
     /// one-shot watch was already removed. Remove that descriptor from the index.
     pub fn deliver(&mut self, event: Event) -> Delivered {
-        let Some(i) = self.watches.iter().position(|w| w.wd == event.wd) else {
+        let Some(&i) = self.by_wd.get(&event.wd) else {
             return Delivered { delivery: Delivery::Filtered, removed: None };
         };
         let w = &self.watches[i];
@@ -353,7 +437,7 @@ impl<K: Eq> Inotify<K> {
     }
     fn enqueue(&mut self, event: Event) -> Delivery {
         // fsnotify_add_event checks capacity BEFORE calling inotify_merge.
-        if self.queue.len() >= self.user.0.limits.max_queued_events {
+        if self.queue.len() >= self.max_queued_events {
             return self.queue_overflow();
         }
         if self.queue.back().is_some_and(|last| last.merges(&event)) {
@@ -375,28 +459,35 @@ impl<K: Eq> Inotify<K> {
     pub fn fionread(&self) -> usize {
         self.queue.iter().map(Event::encoded_len).sum()
     }
-    /// Read whole records only (`inotify_read` / `get_one_event`). A first
-    /// record that does not fit yields EINVAL without dequeue; after progress
-    /// it yields a short successful read. An empty queue yields EAGAIN (the
-    /// adapter can wait), including a zero-length buffer, as Linux does.
-    /// Records are dequeued before the adapter copies out to userspace; an
-    /// EFAULT during that copy loses those events, as on Linux.
-    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, Errno> {
-        if !self.readable() {
+    /// Encoded byte length of the front queued event, if any.
+    pub fn peek_len(&self) -> Option<usize> {
+        self.queue.front().map(Event::encoded_len)
+    }
+    /// Dequeue and encode one record (`get_one_event` in Linux's
+    /// `inotify_read`). Returns `WouldBlock` when empty (including a
+    /// zero-length buffer) and `Inval` without dequeuing if the front record
+    /// does not fit in `out`. The kernel adapter pops one record at a time
+    /// and copies it out after releasing Lock 9d so a faulting copy loses at
+    /// most that single record (matching Linux v6.12).
+    pub fn read_one(&mut self, out: &mut [u8]) -> Result<usize, Errno> {
+        let Some(event) = self.queue.front() else {
             return Err(Errno::WouldBlock);
+        };
+        let size = event.encode(out)?;
+        // Event::new rejects Q_OVERFLOW, so only our marker has this bit.
+        if event.mask & IN_Q_OVERFLOW != 0 {
+            self.overflow = false;
         }
-        let mut used = 0;
-        while let Some(event) = self.queue.front() {
-            match event.encode(&mut out[used..]) {
-                Ok(size) => used += size,
-                Err(error) if used == 0 => return Err(error),
-                Err(_) => break,
-            }
-            // Event::new rejects Q_OVERFLOW, so only our marker has this bit.
-            if event.mask & IN_Q_OVERFLOW != 0 {
-                self.overflow = false;
-            }
-            self.queue.pop_front();
+        self.queue.pop_front();
+        Ok(size)
+    }
+    /// Read as many whole records as fit into `out`. A first record that does
+    /// not fit yields `Inval` without dequeue; after progress it yields a
+    /// short successful read; an empty queue yields `WouldBlock`.
+    pub fn read(&mut self, out: &mut [u8]) -> Result<usize, Errno> {
+        let mut used = self.read_one(out)?;
+        while let Ok(size) = self.read_one(&mut out[used..]) {
+            used += size;
         }
         Ok(used)
     }
@@ -414,6 +505,9 @@ impl<K> Drop for Inotify<K> {
 #[derive(Debug, Default)]
 pub struct Cookies(AtomicU32);
 impl Cookies {
+    pub const fn new() -> Self {
+        Self(AtomicU32::new(0))
+    }
     pub fn next_cookie(&self) -> u32 {
         let previous = self.0.update(Ordering::Relaxed, Ordering::Relaxed, |n| n.wrapping_add(1).max(1));
         previous.wrapping_add(1).max(1)

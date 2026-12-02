@@ -578,3 +578,18 @@ tests = [
     "ktest:lumen_kernel::linux::syscall::io::io_sendfile_pipes_unix_files_and_errnos",
     "ktest:lumen_kernel::linux::syscall::io::io_copy_file_range_same_cross_and_errnos",
 ]
+
+[[feature]]
+name = "M10 C1 inotify (#601): per-inode atomic watch counts on tmpfs and ext4 with lock-free unwatched fast path, global INOTIFY_WATCHES and OPEN_RENAMES (9c) and per-instance queue (9d) with strict lock ordering, VFS path/data/attribute/close/exec/unmount/deletion hooks (IN_DELETE_SELF+IN_IGNORED checkpoints), inotify_init/inotify_init1/inotify_add_watch/inotify_rm_watch syscalls, Pollable/FIONREAD/whole-event read and readv semantics, IN_ONLYDIR/IN_DONT_FOLLOW/IN_EXCL_UNLINK/IN_ONESHOT/IN_MASK_ADD/IN_MASK_CREATE, and writable /proc/sys/fs/inotify/*"
+milestone = "M10"
+tests = [
+    "cargo:lumen-inotify",
+    "cargo:lumen-vfs",
+    "ktest:lumen_kernel::vfs::inotify::tests::inotify_memfd_inode_access_and_modify",
+    "ktest:lumen_kernel::vfs::inotify::tests::inotify_c2_transfers_vectors_and_fallocate",
+    "ktest:lumen_kernel::vfs::inotify::tests::inotify_watch_counts_and_lifecycle_on_tmpfs_and_ext4",
+    "ktest:lumen_kernel::vfs::inotify::tests::inotify_all_vfs_events_and_deletion_checkpoints",
+    "ktest:lumen_kernel::vfs::inotify::tests::inotify_flags_excl_unlink_oneshot_fionread_and_poll",
+    "ktest:lumen_kernel::vfs::inotify::tests::inotify_proc_sys_limits_and_ram_scaling",
+    "scenario:test_linux_io::test_inotify_watch",
+]
