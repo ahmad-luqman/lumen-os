@@ -132,7 +132,11 @@ def test_gvisor_mm_scenario_uses_separate_reference_and_image(monkeypatch, tmp_p
     assert mm["image"].name == "alpine-gvisor-mm.ext4"
     assert mm["native"].name == "gvisor-mm-native.txt"
     assert mm["expected_count"] == len(gvisor.MM_BINARIES)
-    assert mm["xfail"] == {}
+    assert mm["xfail"] == gvisor.load_xfail(gvisor.XFAIL_FILE.with_name("gvisor-mm-xfail.txt"))
+    assert mm["xfail"]
+    assert mm["report_env"] == "LUMEN_GVISOR_MM_REPORT"
+    assert socket.get("report_env", "LUMEN_GVISOR_REPORT") == "LUMEN_GVISOR_REPORT"
+    assert [mark.name for mark in module.test_gvisor_mm_suite.pytestmark] == ["heavy"]
     assert mm["allow_native_timeout"] is True
     assert socket.get("allow_native_timeout", False) is False
     assert socket["image"] == gvisor.IMAGE and socket["native"] == gvisor.NATIVE_FILE
@@ -268,3 +272,119 @@ def test_gvisor_scenario_rejects_native_timeout_by_default(monkeypatch, tmp_path
             xfail={},
             expected_count=1,
         )
+
+
+def _conformance_module():
+    spec = importlib.util.spec_from_file_location(
+        "d5_conformance", REPO_ROOT / "tests/scenarios/test_conformance.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_mm_xfails_are_strict_native_passes():
+    baseline = gvisor.read_native(
+        gvisor.NATIVE_FILE.with_name("gvisor-mm-native.txt"), allow_timeout=True
+    )
+    xfail = gvisor.load_xfail(gvisor.XFAIL_FILE.with_name("gvisor-mm-xfail.txt"))
+    gvisor.check_xfail_binary_names(gvisor.MM_BINARIES, xfail)
+    assert len(xfail) == 19
+    assert all(baseline[case] == "pass" and entry.kind == "fail" for case, entry in xfail.items())
+    assert not any(case.startswith("exceptions_test:") for case in xfail)
+    assert "sigtimedwait_test:SigtimedwaitTest.NullTimeoutReturnsEINTR" not in xfail
+    for full_case, entry in xfail.items():
+        binary, case = full_case.split(":", 1)
+        for outcome in gvisor.Outcome:
+            run = gvisor.Run({case: outcome}, (), frozenset({case}))
+            problems = gvisor.compare(binary, run, {full_case: "pass"}, {full_case: entry})
+            assert bool(problems) == (outcome != gvisor.Outcome.FAIL), (full_case, outcome)
+
+
+def test_sigbus_logs_require_exact_case_and_message():
+    module = _conformance_module()
+    line = (
+        "[    1.000000] WARN  user: pid 42: killed by signal 7: "
+        "file-backed page fault error=0x4 rip=0x401000 cr2=0x70000000"
+    )
+    assert len(module._GVISOR_SIGBUS_CASES) == 11
+    baseline = gvisor.read_native(
+        gvisor.NATIVE_FILE.with_name("gvisor-mm-native.txt"), allow_timeout=True
+    )
+    for case in module._GVISOR_SIGBUS_CASES:
+        assert baseline[case] == "pass"
+        assert module._unexpected_gvisor_logs([line], "kvm", {0: case}) == []
+        for bad in (
+            line.replace("signal 7", "signal 11"),
+            line.replace("WARN ", "ERROR"),
+            line.replace("0x4 rip", "0x0 rip"),
+            line + " extra",
+            line.replace("file-backed page fault", "anonymous page fault"),
+        ):
+            assert module._unexpected_gvisor_logs([bad], "kvm", {0: case}) == [bad]
+    for case in (
+        "mmap_test:MMapFileTest.ReadSharedTruncatePartialPage",
+        "mmap_test:ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/6",
+        "socket_test:MMapDeathTest.TruncateAfterCOWBreak",
+    ):
+        assert module._unexpected_gvisor_logs([line], "kvm", {0: case}) == [line]
+    assert module._unexpected_gvisor_logs([line], "kvm") == [line]
+    case = "mremap_test:MremapDeathTest.SharedAnon"
+    # Identical text outside the case must not inherit the allowance.
+    assert module._unexpected_gvisor_logs([line, line], "kvm", {0: case}) == [line]
+
+
+def test_gvisor_executor_attributes_only_case_logs(tmp_path):
+    module = _conformance_module()
+
+    class Session:
+        def __init__(self):
+            self.kernel_logs = ["startup"]
+
+        def execute(self, cmd, binary, arg, log, timeout_s):
+            self.kernel_logs.append(f"{cmd} log")
+            if arg == "broken":
+                raise gvisor_guest.GuestRunnerError("isolation failure")
+            return "output", 0, False
+
+    from lumen_harness import gvisor_guest
+
+    session = Session()
+    contexts = {}
+    execute = module._gvisor_executor(session, contexts)
+    assert execute("LIST", "mmap_test", "", tmp_path, 10) == ("output", 0, False)
+    case = "MMapDeathTest.TruncateAfterCOWBreak"
+    for _ in range(2):  # A retry receives its own log positions.
+        execute("CASE", "mmap_test", case, tmp_path, 10)
+    with pytest.raises(gvisor_guest.GuestRunnerError):
+        execute("CASE", "mmap_test", "broken", tmp_path, 10)
+    session.kernel_logs.append("shutdown")
+    assert contexts == {
+        2: f"mmap_test:{case}",
+        3: f"mmap_test:{case}",
+        4: "mmap_test:broken",
+    }
+
+
+def test_mm_heavy_workflow_builds_and_keeps_separate_evidence():
+    from lumen_harness import gvisor_guest
+
+    workflow = (REPO_ROOT / ".github/workflows/heavy.yml").read_text()
+    assert "GVISOR_TEST_SUITE=mm tools/build-gvisor-tests.sh" in workflow
+    assert (
+        "GVISOR_DIR=build/gvisor-mm-tests tools/mkrootfs-gvisor.sh build/alpine-gvisor-mm.ext4"
+        in workflow
+    )
+    assert '"tests/conformance/gvisor-mm-xfail.txt",' in workflow
+    assert '"tests/conformance/gvisor-mm-native.txt",' in workflow
+    assert "LUMEN_GVISOR_MM_REPORT: build/test-results/gvisor-mm-report-" in workflow
+    assert 'test -s "build/test-results/gvisor-mm-report-' in workflow
+    upload = workflow.split("- name: Upload heavy results and failure artifacts", 1)[1]
+    assert "build/test-results/gvisor-mm-report-${{ matrix.shard }}.json" in upload
+    assert "build/test-results/gvisor-report-${{ matrix.shard }}.json" in upload
+    shards = [
+        gvisor_guest.resolve_selection(gvisor.MM_BINARIES, {"LUMEN_GVISOR_SHARD": f"{i}/4"})
+        for i in range(1, 5)
+    ]
+    assert sorted(b for shard in shards for b in shard.binaries) == sorted(gvisor.MM_BINARIES)
+    assert all(not shard.is_subset and shard.junit_shard for shard in shards)

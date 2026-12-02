@@ -1,0 +1,28 @@
+# M10 D5 (#607): exact mm/signal cases expected to fail on Lumen.
+# Socket-list syntax: <binary:Suite.Case> [kind] # <reason> #<issue number>.
+# All entries use strict fail: PASS, SKIP, TIMEOUT and ERROR are not excused.
+#
+# Evidence: build/d5-run1 (TCG), checked against sources and section 8.
+# The four ExceptionTest hardware cases are NOT xfails: #599 requires KVM.
+# SigtimedwaitTest.NullTimeoutReturnsEINTR is a native timeout, not an xfail.
+# MREMAP_DONTUNMAP is unsupported by decision (#579), but this pinned subset
+# has no such case: do not manufacture stale entries.
+inotify_test:Inotify.ExcludeUnlinkMultipleChildren # IN_EXCL_UNLINK tests inode nlink, not the unlinked open dentry; surviving hard link leaks IN_MODIFY; backlog #622
+inotify_test:Inotify.Exec # ForkAndExec child exits 3 at unsupported PR_SET_PDEATHSIG before exec; backlog #628
+inotify_test:Inotify.KernfsBasic # /proc/filesystems is absent (ENOENT), before notification checks; backlog #629
+inotify_test:Inotify.KernfsDynamicFileAcrossSave # /proc/self/comm is absent (ENOENT), not a save/restore dependency; backlog #629
+inotify_test:Inotify.Xattr # setxattr is unimplemented (ENOSYS); backlog #630
+inotify_test:InotifyTest.NotifyNoDeadlock # xattr worker fails at setxattr (ENOSYS), no observed deadlock; backlog #630
+mlock_test:MapLockedTest.RlimitMemlockInsufficient # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
+mlock_test:MapLockedTest.RlimitMemlockZero # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
+mlock_test:MlockTest.RlimitMemlockInsufficient # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
+mlock_test:MlockTest.RlimitMemlockZero # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
+mlock_test:MremapLockedTest.RlimitMemlockInsufficient # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
+mlock_test:MremapLockedTest.RlimitMemlockZero # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
+mmap_test:MMapNoFixtureTest.Map32Bit # MAP_32BIT is accepted and ignored by decision (section 8 mmap table); placement stays top-down #579
+mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/0 # EFAULT precedes source-tail/destination unmap; Linux v6.12 unmaps before failing; backlog #631
+mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/1 # EFAULT precedes source-tail/destination unmap; Linux v6.12 unmaps before failing; backlog #631
+rlimits_test:RlimitTest.ParseProcPidLimits # /proc/self/limits is absent (ENOENT); backlog #632
+rlimits_test:RlimitTest.SetRlimitHigher # reads missing /proc/self/limits after successful limit reduction; backlog #632
+rlimits_test:RlimitTest.UnprivilegedSetRlimit # capset cannot drop CAP_SYS_RESOURCE; hard-limit raise remains privileged by decision (section 8, B3) #540
+splice_test:SpliceTest.ToPipeWithSmallCapacityDoesNotSpin # splice copies 128 spare bytes into a partially filled page instead of waiting for a free pipe slot; backlog #633

@@ -1947,14 +1947,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `sudo -E tools/run-gvisor-mm-native.sh`; preserve `build/gvisor-mm-tests/`
   manifests, reports and logs as the reference artifact. This script is the
   #465 native workflow's opt-in mm equivalent; it performs no downloads.
-  `test_conformance.py::test_gvisor_mm_suite` shares the socket scenario's
-  per-case execution/reporting and `LUMEN_GVISOR_BINARIES` selector, uses the
-  separate image/reference, and has no assumed xfails. It is an ungated
-  spike (opt in with `LUMEN_GVISOR_MM=1`). The local TCG Lumen run at
-  `c76f5ccd` measured 282 of 507 cases passing (per-binary results on #579);
-  it remains ungated until D5 writes the xfail list. `test_gvisor_mm.py`
-  checks offline profile selection/closure retention, static ELF metadata,
-  native-script failure propagation, and scenario routing/missing reference.
+  `test_conformance.py::test_gvisor_mm_suite` (#607, M10 D5) gates the
+  separate image/reference against `tests/conformance/gvisor-mm-xfail.txt`,
+  using the socket suite's strict loader and binary-name validation. Native
+  timeouts retain their short watchdog without an xfail; hardware exception
+  cases require KVM evidence and remain strict. The heavy workflow builds the
+  mm image and splits both suites independently with `LUMEN_GVISOR_SHARD`;
+  mm binaries use the default duration pending KVM measurements. Separate
+  `LUMEN_GVISOR_MM_REPORT` artifacts prevent overwriting socket reports.
+  `_gvisor_executor` associates warnings with exact cases, and
+  `_unexpected_gvisor_logs` allows file-backed SIGBUS only for eleven named
+  mmap/mremap death tests. `test_gvisor_mm.py` checks offline build selection,
+  native routing, strict expectations, case-scoped logs and heavy CI wiring.
   The adapter preserves gtest/Abseil initialization and SIGPIPE masking
   without Benchmark or Bazel runfiles. `tests.txt`, `not-built.txt` and
   `build-report.json` record binaries, omissions, sizes, hashes, build time,

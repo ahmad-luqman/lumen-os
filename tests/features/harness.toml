@@ -503,3 +503,20 @@ tests = [
 name = "fetch-deps retries every error when curl supports it, falls back otherwise, and every fetch-deps download rejects a bad checksum (offline curl flag and checksum checks)"
 milestone = "M1"
 tests = ["harness:test_fetch_deps::*"]
+
+[[feature]]
+name = "M10 D5 (#607): gVisor's 17 mm/signal binaries against strict reviewed xfails, native timeout policy and case-scoped SIGBUS logs"
+milestone = "M10"
+tier = "heavy"
+tests = ["scenario:test_conformance::test_gvisor_mm_suite"]
+
+[[feature]]
+name = "M10 D5 (#607): mm/signal gate wiring, strict xfails, separate reports and exact-case SIGBUS allowances"
+milestone = "M10"
+tests = [
+    "harness:test_gvisor_mm::test_gvisor_mm_scenario_uses_separate_reference_and_image",
+    "harness:test_gvisor_mm::test_mm_xfails_are_strict_native_passes",
+    "harness:test_gvisor_mm::test_sigbus_logs_require_exact_case_and_message",
+    "harness:test_gvisor_mm::test_gvisor_executor_attributes_only_case_logs",
+    "harness:test_gvisor_mm::test_mm_heavy_workflow_builds_and_keeps_separate_evidence",
+]
