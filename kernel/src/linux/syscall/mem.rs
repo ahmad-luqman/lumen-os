@@ -302,10 +302,7 @@ fn msync(addr: u64, length: u64, flags: i32) -> Result<(), u32> {
 
 /// `madvise(addr, len, advice)` (28): apply advice to the caller's VMAs.
 pub(super) fn sys_madvise(addr: u64, len: u64, advice: i32) -> u64 {
-    match madvise(addr, len, advice) {
-        Ok(()) => 0,
-        Err(e) => neg_errno(e),
-    }
+    super::finish(madvise(addr, len, advice).map(|()| 0))
 }
 
 fn madvise(addr: u64, len_in: u64, advice: i32) -> Result<(), u32> {

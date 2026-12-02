@@ -550,3 +550,31 @@ tests = [
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_memfd_seal_write_races_mmap_atomically",
     "scenario:test_linux_vm::test_memfd_seals",
 ]
+
+[[feature]]
+name = "M10 splice core, positional vectors and cached fallocate (#602, #535, #512)"
+milestone = "M10"
+tests = [
+    "scenario:test_linux_io::test_splice_tee_sendfile_copy_file_range",
+    "scenario:test_linux_io::test_preadv_pwritev_fallocate",
+    "ktest:lumen_kernel::linux::pipe::splice_pair_waits_for_lower_address_before_locking_higher",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_syscall_unix_admission_receive_wait_and_rights_release",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_nonblock_fd_still_waits_and_read_end_copies",
+    "ktest:lumen_kernel::linux::syscall::io::sendfile_wait_captures_position_but_reads_after_pipe_space",
+    "ktest:lumen_kernel::linux::syscall::io::sendfile_fatal_signal_stops_self_copy",
+    "ktest:lumen_kernel::linux::syscall::io::sendfile_socket_wait_stores_absolute_input_position",
+    "ktest:lumen_kernel::net::stack::kernel_datagram_send_delivers_inline_without_pipe_lock",
+    "ktest:lumen_kernel::vfs::tmpfs::tmpfs_fallocate_rolls_back_new_holes_on_interruption",
+    "ktest:lumen_kernel::vfs::ext4::ext4_write_stops_at_the_largest_file_size",
+    "ktest:lumen_kernel::linux::pipe::splice_commit_and_tee_preserve_unaccepted_bytes",
+    "ktest:lumen_kernel::linux::pipe::splice_full_empty_and_short_capacity_are_lossless",
+    "ktest:lumen_kernel::linux::pipe::splice_unix_admission_precedes_pipe_lock",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_blocked_waits_release_both_pipes_and_wake",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_gc_gate_wait_does_not_hold_pipe",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_fault_commits_only_readable_pages",
+    "ktest:lumen_kernel::linux::syscall::io::io_positional_vectors_and_fallocate_preserve_data_and_offsets",
+    "ktest:lumen_kernel::linux::syscall::io::io_c2_memfd_seals_cover_allocation_vectors_and_splice",
+    "ktest:lumen_kernel::linux::syscall::io::io_fallocate_uses_cached_pages_and_reports_quota_errors",
+    "ktest:lumen_kernel::linux::syscall::io::io_sendfile_pipes_unix_files_and_errnos",
+    "ktest:lumen_kernel::linux::syscall::io::io_copy_file_range_same_cross_and_errnos",
+]

@@ -751,7 +751,7 @@ mod recheck_window {
 }
 
 #[cfg(feature = "ktest")]
-pub(super) mod ktest_pollable {
+pub(crate) mod ktest_pollable {
     use alloc::sync::Arc;
     use alloc::vec;
     use alloc::vec::Vec;

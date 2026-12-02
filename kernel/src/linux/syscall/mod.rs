@@ -233,7 +233,6 @@ pub(super) fn check_fsize_newsize(inode: &dyn lumen_vfs::VfsInode, new_size: u64
 
 /// Linux `FALLOC_FL_KEEP_SIZE` (`include/uapi/linux/falloc.h`), exempt from
 /// `RLIMIT_FSIZE` size-extension checks (`inode_newsize_ok`).
-#[allow(dead_code)] // wired by C2 (#602) when fallocate lands
 pub(super) const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
 
 /// Enforce `RLIMIT_FSIZE` and range checks for `fallocate(fd, mode, offset, len)`
@@ -243,7 +242,6 @@ pub(super) const FALLOC_FL_KEEP_SIZE: u32 = 0x01;
 /// - `FALLOC_FL_KEEP_SIZE` is exempt from `RLIMIT_FSIZE`;
 /// - otherwise size-extending calls past `RLIMIT_FSIZE` queue process-directed
 ///   `SIGXFSZ` and return `Err(EFBIG)`.
-#[allow(dead_code)] // wired by C2 (#602) when fallocate lands
 pub(super) fn check_fsize_fallocate(
     inode: &dyn lumen_vfs::VfsInode,
     mode: u32,
@@ -1408,7 +1406,7 @@ crate::ktest!(
             328,
         ];
         crate::kassert!(M10_SYSCALLS.iter().map(|&(nr, _)| nr).eq(table));
-        let stubbed = [253, 254, 255, 275, 276, 278, 285, 294, 295, 296, 327, 328];
+        let stubbed = [253, 254, 255, 294];
         crate::linux::process::in_test_process(move |_| -> crate::ktest::TestResult {
             // Probe all by-decision calls as well (no explicit arm).
             for nr in stubbed.into_iter().chain(crate::linux::ENOSYS_BY_DECISION_NAMES.iter().map(|&(nr, _)| nr)) {

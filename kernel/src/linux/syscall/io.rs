@@ -1,5 +1,7 @@
-//! Positional I/O and syncing (M7): `pread64`, `pwrite64`, `fsync`,
-//! `fdatasync`, `sync` (#254). (`msync` is `mem`'s, with file-backed `mmap`.)
+//! Positional I/O, syncing and file transfers: `pread64`, `pwrite64`,
+//! `fsync`, `fdatasync`, `sync` (#254), and M10 C2 positional vectors,
+//! cached `fallocate`, `sendfile` and `copy_file_range` (#602).
+//! (`msync` is `mem`'s, with file-backed `mmap`.)
 //!
 //! `pread64` and `pwrite64` go to the inode at the position they're given,
 //! a chunk at a time through a bounce buffer on the stack as `fd.rs`'s
@@ -15,9 +17,9 @@ use alloc::vec::Vec;
 
 use super::at::{Fd, UserPtr};
 use super::fd::{FILE_CHUNK, checked_len, partial, vfs, write_cap, write_chunk, write_chunks_from_user};
-use super::not_implemented;
 use super::{MAX_SINGLE_IO, copy_pod_from_user, copy_pod_to_user, finish};
 use crate::linux::errno;
+#[cfg(feature = "ktest")]
 use crate::linux::general;
 use crate::linux::process::{IoFile, KernelFile};
 use crate::net::sock::{MAX_RW_COUNT, SendIo, SockKind, UserIovec};
@@ -206,7 +208,7 @@ pub(super) fn sys_sync() -> u64 {
 
 /// Copy a user `loff_t` offset in when `ptr` is non-null, returning `None`
 /// when `ptr` is null (meaning use the open file's own offset).
-fn start_pos(ptr: UserPtr) -> Result<Option<i64>, u32> {
+pub(super) fn start_pos(ptr: UserPtr) -> Result<Option<i64>, u32> {
     if ptr.is_null() {
         return Ok(None);
     }
@@ -214,19 +216,36 @@ fn start_pos(ptr: UserPtr) -> Result<Option<i64>, u32> {
     unsafe { copy_pod_from_user::<i64>(ptr.addr()) }.map(Some).map_err(CopyError::to_errno)
 }
 
-/// Write an updated `loff_t` offset back to user space when `ptr` is non-null,
-/// or store it into `file`'s offset (under Lock 0) when `ptr` is null and
-/// `file` is `Some`.
-fn store_pos(file: Option<&KernelFile>, ptr: UserPtr, pos: i64) -> Result<(), u32> {
-    if !ptr.is_null() {
-        // SAFETY: `i64` is 8 bytes with no padding.
-        return unsafe { copy_pod_to_user(ptr.addr(), &pos) }.map_err(CopyError::to_errno);
+/// Snapshot the description position under Lock 0.
+pub(super) fn file_pos(file: &KernelFile) -> i64 {
+    let _guard = file.lock_pos();
+    *file.offset.lock() as i64
+}
+
+pub(super) enum PosDst<'a> {
+    User(UserPtr),
+    File(&'a KernelFile),
+}
+
+impl<'a> PosDst<'a> {
+    fn new(file: &'a KernelFile, ptr: UserPtr) -> Self {
+        if ptr.is_null() { Self::File(file) } else { Self::User(ptr) }
     }
-    if let Some(file) = file {
-        let _g = file.lock_pos();
-        *file.offset.lock() = pos as u64;
+}
+
+/// Store an absolute position, never an increment of a concurrently changed one.
+pub(super) fn store_pos(dst: PosDst<'_>, pos: i64) -> Result<(), u32> {
+    match dst {
+        PosDst::User(ptr) => {
+            // SAFETY: `i64` is eight initialized bytes with no padding.
+            unsafe { copy_pod_to_user(ptr.addr(), &pos) }.map_err(CopyError::to_errno)
+        }
+        PosDst::File(file) => {
+            let _guard = file.lock_pos();
+            *file.offset.lock() = pos as u64;
+            Ok(())
+        }
     }
-    Ok(())
 }
 
 /// Linux v6.12 `do_splice_direct` -> `splice_direct_to_actor` internal pipe
@@ -241,46 +260,34 @@ fn splice_round_remaining(total: usize) -> usize {
     SPLICE_ROUND - (total % SPLICE_ROUND)
 }
 
-/// Write one `sendfile` bounce chunk to `out_file`, holding only `out_file`'s
-/// locks (never `in_file`'s; ARCHITECTURE section 9 Lock 0 one at a time).
-///
-/// For pipes, Linux v6.12 `do_sendfile` (`fs/read_write.c:1384-1394`) routes to
-/// `splice_file_to_pipe` (`fs/splice.c:1285-1300`), which waits for space at
-/// most once and fills only available capacity: only `first_chunk` may block,
-/// and later chunks write non-blocking so `do_sendfile` returns the bytes moved
-/// on `-EAGAIN`. Non-pipe `out_file` (sockets, TTYs, regular files) follows
-/// `do_splice_direct` -> `splice_direct_to_actor` -> `do_splice_direct_actor`
-/// (`fs/splice.c:1185-1210`), honouring `out_file`'s `O_NONBLOCK` on every
-/// chunk.
-fn write_sendfile_chunk(
-    out_file: &KernelFile,
-    chunk: &[u8],
-    first_chunk: bool,
-    request_remaining: usize,
-) -> Result<usize, u32> {
-    if let Some(pipe) = out_file.pipe() {
-        let nonblock = out_file.is_nonblock() || !first_chunk;
-        return pipe.write_partial_bytes(chunk, nonblock);
-    }
-    if let Some(sock) = out_file.sock() {
-        let flags = if sock.kind() == SockKind::Seqpacket { lumen_sockabi::MSG_EOR } else { 0 };
-        let mut io = SendIo {
-            iov: UserIovec::from_kernel(chunk),
-            to: None,
-            named: false,
-            rights: Vec::new(),
-            creds: None,
-            flags,
-            nonblock: out_file.is_nonblock(),
-        };
-        return sock.send(&mut io);
+/// Shared socket adapter; only splice callbacks run under a pipe lock.
+pub(super) fn send_kernel_chunk(out_file: &KernelFile, chunk: &[u8], under_pipe_lock: bool) -> Result<usize, u32> {
+    let sock = out_file.sock().ok_or(errno::ENOTSOCK)?;
+    let flags = if sock.kind() == SockKind::Seqpacket { lumen_sockabi::MSG_EOR } else { 0 };
+    let mut io = SendIo {
+        under_pipe_lock,
+        iov: UserIovec::from_kernel(chunk),
+        to: None,
+        named: false,
+        rights: Vec::new(),
+        creds: None,
+        flags,
+        nonblock: under_pipe_lock || out_file.is_nonblock(),
+    };
+    sock.send(&mut io)
+}
+
+/// Write one non-pipe sendfile chunk. Socket waits occur without any input
+/// file position or pipe lock held; regular writes commit their own position.
+fn write_sendfile_chunk(out_file: &KernelFile, chunk: &[u8], request_remaining: usize) -> Result<usize, u32> {
+    if out_file.sock().is_some() {
+        return send_kernel_chunk(out_file, chunk, false);
     }
     if let Some(tty) = out_file.tty() {
-        return tty.write_bytes(chunk, out_file.is_nonblock()).map(|w| w as usize);
+        return tty.write_kernel(chunk, out_file.is_nonblock()).map(|n| n as usize);
     }
     if out_file.inode().is_tty() {
-        crate::linux::process::write_console(super::fd::current_io(), chunk);
-        return Ok(chunk.len());
+        return out_file.inode().write_at(0, chunk).map_err(vfs);
     }
     let _out_pos = out_file.lock_pos();
     let pos = *out_file.offset.lock();
@@ -306,7 +313,7 @@ fn sendfile(out_fd: Fd, in_fd: Fd, offset: UserPtr, count: u64) -> Result<u64, u
     if let Some(pos) = ppos {
         // Linux v6.12 `SYSCALL_DEFINE4(sendfile64)` (`fs/read_write.c:1450`):
         // write `pos` back unconditionally.
-        store_pos(None, offset, pos)?;
+        store_pos(PosDst::User(offset), pos)?;
     }
     res
 }
@@ -330,10 +337,7 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
     // `pos == i64::MAX` and `count == 0`, `pos + 0 <= max` passes and returns 0.
     let check_pos = match ppos {
         Some(ref pos) => **pos,
-        None => {
-            let _in_pos = in_file.lock_pos();
-            *in_file.offset.lock() as i64
-        }
+        None => file_pos(&in_file),
     };
     if count > i64::MAX as u64
         || check_pos < 0
@@ -354,88 +358,101 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
     // Linux v6.12 `do_splice_direct_actor` (`fs/splice.c:1185-1210`, check at `:1204`):
     // `O_APPEND` is `-EINVAL` on non-pipe `out_fd` only; pipes take
     // `splice_file_to_pipe` (`fs/splice.c:1285-1300`), which allows `O_APPEND`.
-    if out_file.pipe().is_none() && out_file.status_flags() & OpenFlags::O_APPEND != 0 {
+    let out_pipe = out_file.pipe();
+    if out_pipe.is_none() && out_file.status_flags() & OpenFlags::O_APPEND != 0 {
         return Err(errno::EINVAL);
     }
     if out_file.anon().is_some() || out_file.inode().inode_type() == InodeType::Dir {
         return Err(errno::EINVAL);
+    }
+    // rw_verify_area(WRITE) precedes all copying, using the capped count.
+    if out_file.inode().inode_type() == InodeType::File && !out_file.inode().is_tty() {
+        let pos = file_pos(&out_file);
+        if pos < 0 || (pos as u64).checked_add(limit as u64).is_none_or(|end| end > i64::MAX as u64) {
+            return Err(errno::EINVAL);
+        }
     }
     if limit == 0 {
         return Ok(0);
     }
 
     let same_desc = in_file.id() == out_file.id();
-    let mut kbuf = [0u8; FILE_CHUNK];
     let mut total = 0usize;
-
+    let mut buffer = [0; FILE_CHUNK];
     while total < limit {
         if super::fatal_signal_pending() {
             return partial(total, errno::EINTR);
         }
         let want = (limit - total).min(FILE_CHUNK);
-        // Read phase: hold only `in_file`'s locks, never `out_file`'s.
-        let (n, in_rem) = {
+        let mut read_count = 0;
+        // Capture before waiting for pipe capacity; read after capacity exists.
+        let read_pos = ppos.as_ref().map_or_else(|| file_pos(&in_file) as u64, |p| **p as u64);
+        let mut read = |buf: &mut [u8]| {
             let _in_pos = ppos.is_none().then(|| in_file.lock_pos());
-            let rpos = match ppos {
-                Some(ref pos) => **pos as u64,
-                None => *in_file.offset.lock(),
-            };
-            let cap = want.min((i64::MAX as u64).saturating_sub(rpos) as usize);
-            if cap == 0 {
-                (0, 0)
-            } else {
-                let n = match in_file.inode().read_at(rpos, &mut kbuf[..cap]).and_then(|n| checked_len(n, cap)) {
-                    Ok(n) => n,
-                    Err(e) => return partial(total, vfs(e)),
-                };
-                let in_rem = if n < want {
-                    n
-                } else {
-                    let size = in_file.inode().stat().map_or(0, |m| m.size);
-                    if size >= rpos.saturating_add(n as u64) {
-                        (size - rpos).min((limit - total) as u64) as usize
-                    } else {
-                        limit - total
-                    }
-                };
-                (n, in_rem)
+            let cap = buf.len().min((i64::MAX as u64).saturating_sub(read_pos) as usize);
+            read_count =
+                in_file.inode().read_at(read_pos, &mut buf[..cap]).and_then(|n| checked_len(n, cap)).map_err(vfs)?;
+            if out_pipe.is_some() {
+                advance_pos(&in_file, ppos.as_deref_mut(), read_pos, read_count);
             }
+            Ok(read_count)
         };
-        if n == 0 {
-            break;
-        }
-        // Check `RLIMIT_FSIZE` on the first write (after reading non-empty input,
-        // matching Linux's write-step check so an `in_fd` at EOF returns 0 with
-        // no `SIGXFSZ`, and multi-chunk sends stop cleanly at the limit).
-        if total == 0 {
-            limit = super::fsize_write_budget(&**out_file.inode(), limit as u64, || {
-                let _out_pos = out_file.lock_pos();
-                Ok(*out_file.offset.lock())
-            })? as usize;
-        }
-        let write_len = n.min(limit - total);
-        let write_rem = splice_round_remaining(total).min(in_rem).min(limit - total).max(write_len);
-        // Write phase: hold only `out_file`'s locks, never `in_file`'s.
-        let w = match write_sendfile_chunk(&out_file, &kbuf[..write_len], total == 0, write_rem) {
-            Ok(w) => w,
+        let n = if let Some(pipe) = out_pipe {
+            crate::linux::pipe::splice_core(
+                None,
+                Some(pipe),
+                &mut buffer[..want],
+                crate::linux::pipe::SpliceFlags {
+                    nonblock: out_file.is_nonblock() || total > 0,
+                    duplicate: false,
+                    unix: false,
+                },
+                read,
+                |_| unreachable!(),
+            )
+        } else {
+            read(&mut buffer[..want]).and_then(|n| {
+                if n == 0 {
+                    return Ok(0);
+                }
+                if total == 0 {
+                    limit = super::fsize_write_budget(&**out_file.inode(), limit as u64, || {
+                        let _out_pos = out_file.lock_pos();
+                        Ok(*out_file.offset.lock())
+                    })? as usize;
+                }
+                let size = in_file.inode().stat().map_err(vfs)?.size;
+                let write_len = n.min(limit - total);
+                let in_rem =
+                    if n < want { n } else { size.saturating_sub(read_pos).min((limit - total) as u64) as usize };
+                let remaining = splice_round_remaining(total).min(in_rem).min(limit - total).max(write_len);
+                write_sendfile_chunk(&out_file, &buffer[..write_len], remaining)
+            })
+        };
+        let n = match n {
+            Ok(n) => n,
             Err(e) => return partial(total, e),
         };
-        if w > 0 {
-            if let Some(ref mut pos) = ppos {
-                **pos += w as i64;
-            } else if !same_desc {
-                let _in_pos = in_file.lock_pos();
-                let mut off = in_file.offset.lock();
-                *off = off.saturating_add(w as u64);
-            }
-            total += w;
+        if out_pipe.is_none() && n != 0 && (ppos.is_some() || !same_desc) {
+            let _in_pos = ppos.is_none().then(|| in_file.lock_pos());
+            advance_pos(&in_file, ppos.as_deref_mut(), read_pos, n);
         }
-        if w < write_len || n < want {
+        total += n;
+        if n < read_count || n == 0 {
             break;
         }
     }
 
     Ok(total as u64)
+}
+
+/// Publish a committed prefix; caller holds the file position lock when needed.
+pub(super) fn advance_pos(file: &IoFile, explicit: Option<&mut i64>, start: u64, n: usize) {
+    if let Some(pos) = explicit {
+        *pos = (start + n as u64) as i64;
+    } else {
+        *file.offset.lock() = start + n as u64;
+    }
 }
 
 /// `copy_file_range(fd_in, off_in, fd_out, off_out, len, flags)` (326),
@@ -496,17 +513,11 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
 
     let raw_in = match user_pos_in {
         Some(p) => p,
-        None => {
-            let _g = in_file.lock_pos();
-            *in_file.offset.lock() as i64
-        }
+        None => file_pos(&in_file),
     };
     let raw_out = match user_pos_out {
         Some(p) => p,
-        None => {
-            let _g = out_file.lock_pos();
-            *out_file.offset.lock() as i64
-        }
+        None => file_pos(&out_file),
     };
     if (raw_in as u64).checked_add(len).is_none() || (raw_out as u64).checked_add(len).is_none() {
         return Err(errno::EOVERFLOW);
@@ -537,8 +548,8 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
     }
 
     let limit = count as usize;
-    let mut kbuf = [0u8; FILE_CHUNK];
     let mut total = 0usize;
+    let mut buffer = [0; FILE_CHUNK];
     while total < limit {
         if super::fatal_signal_pending() {
             if total == 0 {
@@ -548,7 +559,7 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
         }
         let want = (limit - total).min(FILE_CHUNK);
         let rpos = pos_in + total as u64;
-        let n = match in_file.inode().read_at(rpos, &mut kbuf[..want]).and_then(|n| checked_len(n, want)) {
+        let n = match in_file.inode().read_at(rpos, &mut buffer[..want]).and_then(|n| checked_len(n, want)) {
             Ok(n) => n,
             Err(e) => {
                 if total == 0 {
@@ -560,22 +571,14 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
         if n == 0 {
             break;
         }
-        let in_rem = if n < want {
-            n
-        } else {
-            let size = in_file.inode().stat().map_or(0, |m| m.size);
-            if size >= rpos.saturating_add(n as u64) {
-                (size - rpos).min((limit - total) as u64) as usize
-            } else {
-                limit - total
-            }
-        };
-        let write_rem = splice_round_remaining(total).min(in_rem).min(limit - total).max(n);
+        let size = in_file.inode().stat().map_err(vfs)?.size;
+        let in_rem = if n < want { n } else { size.saturating_sub(rpos).min((limit - total) as u64) as usize };
+        let remaining = splice_round_remaining(total).min(in_rem).min(limit - total).max(n);
         let w = match crate::vfs::tmpfs::write_at_with_remaining(
             &**out_file.inode(),
             pos_out + total as u64,
-            &kbuf[..n],
-            write_rem,
+            &buffer[..n],
+            remaining,
         )
         .and_then(|w| checked_len(w, n))
         {
@@ -596,8 +599,8 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
     // Linux v6.12 `SYSCALL_DEFINE6(copy_file_range)` (`fs/read_write.c:1704-1722`):
     // update both sides when `total > 0`, even if writing `off_in` back faults (`-EFAULT`).
     if total > 0 {
-        let r_in = store_pos(Some(&in_file), off_in, (pos_in + total as u64) as i64);
-        let r_out = store_pos(Some(&out_file), off_out, (pos_out + total as u64) as i64);
+        let r_in = store_pos(PosDst::new(&in_file, off_in), (pos_in + total as u64) as i64);
+        let r_out = store_pos(PosDst::new(&out_file, off_out), (pos_out + total as u64) as i64);
         r_in?;
         r_out?;
     }
@@ -1534,31 +1537,430 @@ crate::ktest!(
     }
 );
 
-/// `preadv(fd, iov, iovcnt, pos_l, pos_h)` (295): M10 stub, replaced by C2 (#602).
-/// `pos_l`/`pos_h` is the split offset.
-pub(super) fn sys_preadv(_fd: Fd, _iov: UserPtr, _iovcnt: u64, _pos_l: u64, _pos_h: u64) -> u64 {
-    not_implemented(general::__NR_preadv)
+/// Positional vectored reads preserve the open description's offset.
+/// On x86-64 `pos_l` is already a native unsigned long; Linux ignores `pos_h`.
+pub(super) fn sys_preadv(fd: Fd, iov: UserPtr, iovcnt: u64, pos_l: u64, _pos_h: u64) -> u64 {
+    finish(positional_vector(fd, iov, iovcnt, pos_l, false))
 }
 
-/// `pwritev(fd, iov, iovcnt, pos_l, pos_h)` (296): M10 stub, replaced by C2 (#602).
-/// `pos_l`/`pos_h` is the split offset.
-pub(super) fn sys_pwritev(_fd: Fd, _iov: UserPtr, _iovcnt: u64, _pos_l: u64, _pos_h: u64) -> u64 {
-    not_implemented(general::__NR_pwritev)
+/// Positional vectored writes use one size-limit budget across every span.
+pub(super) fn sys_pwritev(fd: Fd, iov: UserPtr, iovcnt: u64, pos_l: u64, _pos_h: u64) -> u64 {
+    finish(positional_vector(fd, iov, iovcnt, pos_l, true))
 }
 
-/// `preadv2(fd, iov, iovcnt, pos_l, pos_h, flags)` (327): M10 stub, replaced by C2 (#602).
-/// `pos_l`/`pos_h` is the split offset; -1 means the current position.
-pub(super) fn sys_preadv2(_fd: Fd, _iov: UserPtr, _iovcnt: u64, _pos_l: u64, _pos_h: u64, _flags: u32) -> u64 {
-    not_implemented(general::__NR_preadv2)
+const RWF_HIPRI: u32 = 1;
+const RWF_DSYNC: u32 = 2;
+const RWF_SYNC: u32 = 4;
+const RWF_SUPPORTED: u32 = RWF_HIPRI | RWF_DSYNC | RWF_SYNC;
+
+/// Offset -1 uses ordinary vectored I/O and advances the shared position.
+pub(super) fn sys_preadv2(fd: Fd, iov: UserPtr, iovcnt: u64, pos_l: u64, pos_h: u64, flags: u32) -> u64 {
+    if flags & !RWF_SUPPORTED != 0 {
+        return super::neg_errno(errno::EOPNOTSUPP);
+    }
+    if pos_l == u64::MAX { super::fd::sys_readv(fd, iov, iovcnt) } else { sys_preadv(fd, iov, iovcnt, pos_l, pos_h) }
 }
 
-/// `pwritev2(fd, iov, iovcnt, pos_l, pos_h, flags)` (328): M10 stub, replaced by C2 (#602).
-/// `pos_l`/`pos_h` is the split offset; -1 means the current position.
-pub(super) fn sys_pwritev2(_fd: Fd, _iov: UserPtr, _iovcnt: u64, _pos_l: u64, _pos_h: u64, _flags: u32) -> u64 {
-    not_implemented(general::__NR_pwritev2)
+/// Offset -1 uses ordinary vectored I/O and advances the shared position.
+pub(super) fn sys_pwritev2(fd: Fd, iov: UserPtr, iovcnt: u64, pos_l: u64, pos_h: u64, flags: u32) -> u64 {
+    if flags & !RWF_SUPPORTED != 0 {
+        return super::neg_errno(errno::EOPNOTSUPP);
+    }
+    let result = if pos_l == u64::MAX {
+        super::fd::sys_writev(fd, iov, iovcnt)
+    } else {
+        sys_pwritev(fd, iov, iovcnt, pos_l, pos_h)
+    };
+    // HIPRI is a hint. DSYNC/SYNC complete writeback after a successful write.
+    if result as i64 > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 && fd.file().is_ok_and(|file| syncable(&**file.inode()))
+    {
+        let synced = finish(fsync(fd, flags & RWF_SYNC == 0));
+        if (synced as i64) < 0 {
+            return synced;
+        }
+    }
+    result
 }
 
-/// `fallocate(fd, mode, offset, len)` (285): M10 stub, replaced by C2 (#602).
-pub(super) fn sys_fallocate(_fd: Fd, _mode: u32, _offset: i64, _len: i64) -> u64 {
-    not_implemented(general::__NR_fallocate)
+fn positional_vector(fd: Fd, iov: UserPtr, iovcnt: u64, offset: u64, write: bool) -> Result<u64, u32> {
+    let pos = nonnegative(offset)?;
+    let file = positional_file(fd)?;
+    if write {
+        file.require_writable().map_err(vfs)?;
+    } else {
+        file.require_readable().map_err(vfs)?;
+    }
+    if file.is_nsfs() {
+        return Err(errno::EINVAL);
+    }
+    let spans = super::copy_iovecs(iov.addr(), iovcnt)?;
+    let planned: u64 = spans.iter().map(|span| span.len).sum();
+    let cap = if write { write_cap(&**file.inode()) } else { MAX_SINGLE_IO };
+    let mut budget = planned.min(cap as u64);
+    for span in &spans {
+        if span.len != 0 && !user_range_valid(span.base, span.len as usize) {
+            return Err(errno::EFAULT);
+        }
+    }
+    if pos.checked_add(budget).is_none_or(|end| end > i64::MAX as u64) {
+        return Err(errno::EINVAL);
+    }
+    if !write && file.inode().inode_type() == InodeType::Dir {
+        return Err(errno::EISDIR);
+    }
+    // Linux pwritev retains the pwrite O_APPEND quirk: append even with an explicit position.
+    let append = file.status_flags() & OpenFlags::O_APPEND != 0;
+    if write {
+        budget = super::fsize_write_budget(&**file.inode(), budget, || {
+            if append { Ok(file.inode().stat().map_err(vfs)?.size) } else { Ok(pos) }
+        })?;
+    }
+    let mut done = 0usize;
+    for span in spans {
+        let want = span.len.min(budget - done as u64) as usize;
+        if want == 0 {
+            continue;
+        }
+        let result = if write {
+            write_chunks_from_user(span.base, want, |within, chunk| {
+                let remaining = budget as usize - done - within;
+                if append {
+                    crate::vfs::tmpfs::append_with_remaining(&**file.inode(), chunk, remaining).map(|(_, n)| n)
+                } else {
+                    crate::vfs::tmpfs::write_at_with_remaining(
+                        &**file.inode(),
+                        pos + done as u64 + within as u64,
+                        chunk,
+                        remaining,
+                    )
+                }
+            })
+        } else {
+            read_at_into_user(&**file.inode(), pos + done as u64, span.base, want)
+        };
+        match result {
+            Ok(n) => {
+                done += n as usize;
+                if n < want as u64 {
+                    break;
+                }
+            }
+            Err(e) => return partial(done, e),
+        }
+    }
+    Ok(done as u64)
 }
+
+/// Mode zero extends through cached zero writes without altering existing data
+/// or the open description's position. Other allocation modes are unsupported.
+pub(super) fn sys_fallocate(fd: Fd, mode: u32, offset: i64, len: i64) -> u64 {
+    finish(fallocate(fd, mode, offset, len))
+}
+
+fn fallocate(fd: Fd, mode: u32, offset: i64, len: i64) -> Result<u64, u32> {
+    if offset < 0 || len <= 0 {
+        return Err(errno::EINVAL);
+    }
+    let file = fd.file()?;
+    file.require_writable().map_err(vfs)?;
+    if mode != 0 {
+        return Err(errno::EOPNOTSUPP);
+    }
+    match file.inode().inode_type() {
+        InodeType::Fifo => return Err(errno::ESPIPE),
+        InodeType::Dir => return Err(errno::EISDIR),
+        InodeType::File if !file.inode().is_tty() => {}
+        _ => return Err(errno::ENODEV),
+    }
+    super::check_fsize_fallocate(&**file.inode(), mode, offset, len)?;
+    let end = offset.checked_add(len).ok_or(errno::EFBIG)? as u64;
+    let any = file.inode().as_any().ok_or(errno::EOPNOTSUPP)?;
+    if let Some(inode) = any.downcast_ref::<crate::vfs::tmpfs::TmpfsInode>() {
+        inode.fallocate(offset as u64, end)?;
+    } else if let Some(inode) = any.downcast_ref::<crate::vfs::ext4::Ext4Inode>() {
+        let extend = || {
+            if super::fatal_signal_pending() {
+                return Err(errno::EINTR);
+            }
+            inode.extend_zeroed_chunk(offset as u64, end).map_err(vfs)
+        };
+        while extend()? < end {}
+    } else {
+        return Err(errno::EOPNOTSUPP);
+    }
+    // C1 (#601) hook: every successful fallocate emits IN_MODIFY, including
+    // allocations that leave i_size unchanged.
+    Ok(0)
+}
+
+crate::ktest!(
+    fn io_positional_vectors_and_fallocate_preserve_data_and_offsets() {
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            const PATH: &[u8] = b"/tmp/c2-vectors";
+            let fd = ktest_open(0, PATH, OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            let base = process::KTEST_USER_VA;
+            let iov = base + 4096;
+            copy_to_user(base, b"abcdef").map_err(|_| "data")?;
+            let mut raw = Vec::new();
+            for (addr, len) in [(base, 2u64), (base + 2, 4)] {
+                raw.extend_from_slice(&addr.to_ne_bytes());
+                raw.extend_from_slice(&len.to_ne_bytes());
+            }
+            copy_to_user(iov, &raw).map_err(|_| "iovecs")?;
+            kassert_eq!(sys_pwritev(fd, at::reg(iov), 2, 5, u64::MAX), 6);
+            kassert_eq!(sys_lseek(fd, 0, general::SEEK_CUR), 0);
+            kassert_eq!(sys_preadv(fd, at::reg(iov), 2, 5, 0), 6);
+            kassert_eq!(ktest_user_bytes(base, 6)?, b"abcdef");
+            kassert_eq!(sys_pwritev2(fd, at::reg(iov), 2, u64::MAX, 0, 0), 6);
+            kassert_eq!(sys_lseek(fd, 0, general::SEEK_CUR), 6);
+            kassert_eq!(sys_preadv2(fd, at::reg(iov), 2, 0, 0, 1), 6);
+            for flag in [2, 4, 7] {
+                kassert_eq!(sys_pwritev2(fd, at::reg(iov), 2, 0, 0, flag), 6);
+            }
+            for flag in [8, 0x8000_0000] {
+                kassert_eq!(sys_preadv2(fd, at::reg(iov), 2, 0, 0, flag), neg_errno(errno::EOPNOTSUPP));
+                kassert_eq!(sys_pwritev2(fd, at::reg(iov), 2, 0, 0, flag), neg_errno(errno::EOPNOTSUPP));
+            }
+            kassert_eq!(sys_preadv(fd, at::reg(iov), 2, u64::MAX, 0), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_fallocate(fd, 0, 0, 9000), 0);
+            kassert_eq!(sys_lseek(fd, 0, general::SEEK_CUR), 6);
+            kassert_eq!(sys_pread64(fd, at::reg(base), 6, 0), 6);
+            kassert_eq!(ktest_user_bytes(base, 6)?, b"abcdef");
+            kassert_eq!(sys_pread64(fd, at::reg(base), 4096, 11), 4096);
+            kassert!(ktest_user_bytes(base, 4096)?.iter().all(|&b| b == 0));
+            kassert_eq!(sys_fallocate(fd, 0, 0, 2), 0);
+            kassert_eq!(fd.file().map_err(|_| "fd")?.inode().stat().map_err(|_| "stat")?.size, 9000);
+            kassert_eq!(sys_fallocate(fd, 1, 0, 1), neg_errno(errno::EOPNOTSUPP));
+            kassert_eq!(sys_fallocate(fd, 0, -1, 1), neg_errno(errno::EINVAL));
+            kassert_eq!(sys_fallocate(fd, 0, i64::MAX, 1), neg_errno(errno::EFBIG));
+            kassert_eq!(sys_close(fd), 0);
+            kassert!(ktest_unlink(PATH).is_ok());
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn io_fallocate_uses_cached_pages_and_reports_quota_errors() {
+        use crate::vfs::page_cache::ktest_files::{Ext4Volume, TmpfsVolume};
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let volume = Ext4Volume::new(602)?;
+            let inode = volume.root.create(b"allocation", 0o600).map_err(|_| "create")?;
+            let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
+            kassert_eq!(inode.write_at(0, b"kept"), Ok(4));
+            kassert_eq!(sys_fallocate(fd, 0, 0, 8193), 0);
+            let mut bytes = alloc::vec![255; 8193];
+            kassert_eq!(inode.read_at(0, &mut bytes), Ok(8193));
+            kassert_eq!(&bytes[..4], b"kept");
+            kassert!(bytes[4..].iter().all(|&b| b == 0));
+            kassert_eq!(sys_fsync(fd), 0);
+            kassert_eq!(ktest_on_device(&volume, 603, "allocation")?, Some(bytes.clone()));
+            let base = process::KTEST_USER_VA;
+            let iov = [base, 4u64];
+            // SAFETY: initialized u64 pair has no padding.
+            unsafe { copy_pod_to_user(base + 16, &iov) }.map_err(|_| "sync iov")?;
+            for (flag, data) in [(RWF_DSYNC, *b"data"), (RWF_SYNC, *b"sync")] {
+                copy_to_user(base, &data).map_err(|_| "sync data")?;
+                kassert_eq!(sys_pwritev2(fd, at::reg(base + 16), 1, 0, 0, flag), 4);
+                bytes[..4].copy_from_slice(&data);
+                // No explicit fsync: a fresh mount must see the flagged write.
+                kassert_eq!(ktest_on_device(&volume, 606 + flag, "allocation")?, Some(bytes.clone()));
+            }
+            kassert_eq!(sys_close(fd), 0);
+            let tiny = TmpfsVolume::new(604, 4096);
+            let inode = tiny.root.create(b"allocation", 0o600).map_err(|_| "create tiny")?;
+            let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
+            kassert_eq!(sys_fallocate(fd, 0, 0, 8192), neg_errno(errno::ENOSPC));
+            kassert_eq!(inode.stat().map_err(|_| "stat")?.size, 0);
+            kassert_eq!(sys_close(fd), 0);
+            // Only the requested range needs a frame; the preceding gap is a
+            // zero-reading hole, so a one-page quota can extend to a distant EOF.
+            let sparse = TmpfsVolume::new(605, 4096);
+            let inode = sparse.root.create(b"hole", 0o600).map_err(|_| "create sparse")?;
+            let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
+            kassert_eq!(sys_fallocate(fd, 0, 65536, 4096), 0);
+            let mut gap = [255; 8];
+            kassert_eq!(inode.read_at(4096, &mut gap), Ok(8));
+            kassert_eq!(gap, [0; 8]);
+            kassert_eq!(inode.stat().map_err(|_| "stat")?.size, 69632);
+            // A pending signal interrupts even an allocation of existing pages.
+            use crate::linux::{process::KernelSigaction, signal::raise_for_test};
+            use lumen_signal::Signal;
+            process::set_current_action(
+                Signal::USR1,
+                KernelSigaction { handler: 0x40_1000, ..KernelSigaction::default() },
+            );
+            let me = crate::sched::current().ok_or("thread")?;
+            raise_for_test(&me, Signal::USR1);
+            kassert_eq!(sys_fallocate(fd, 0, 65536, 4096), neg_errno(errno::EINTR));
+            kassert_eq!(inode.stat().map_err(|_| "stat")?.size, 69632);
+            let ext_inode = volume.root.lookup(b"allocation").map_err(|_| "ext4 lookup")?;
+            let ext = ktest_install(&ext_inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
+            kassert_eq!(sys_fallocate(ext, 0, 0, 12288), 0);
+            me.set_fatal_pending();
+            kassert_eq!(sys_fallocate(ext, 0, 0, 16384), neg_errno(errno::EINTR));
+            kassert_eq!(ext_inode.stat().map_err(|_| "ext4 stat")?.size, 12288);
+            kassert_eq!(sys_close(ext), 0);
+            kassert_eq!(sys_close(fd), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn sendfile_wait_captures_position_but_reads_after_pipe_space() {
+        use super::poll::ktest_pollable::wait_for;
+        use super::{fd, lock, pipe};
+        use crate::kassert_eq;
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let src = ktest_open(0, b"/tmp/sf-wait-pos", OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            let file = src.file().map_err(|_| "file")?;
+            kassert_eq!(file.inode().write_at(0, b"oldNEW"), Ok(6));
+            kassert_eq!(pipe::sys_pipe(at::reg(base)), 0);
+            let (r, w) = ktest_fd_pair(base)?;
+            kassert_eq!(lock::sys_fcntl(w, general::F_SETPIPE_SZ, 4096), 4096);
+            copy_to_user(base + 4096, &[7; 4096]).map_err(|_| "fill")?;
+            kassert_eq!(sys_write(w, at::reg(base + 4096), 4096), 4096);
+            let worker = process::spawn_test_thread(move |_| sys_sendfile(w, src, at::reg(0), 3))?;
+            wait_for(|| worker.blocked())?;
+            kassert_eq!(sys_lseek(src, 3, general::SEEK_SET), 3);
+            // A pre-wait read would send "old"; reloading f_pos would send
+            // "NEW". Linux captures pos=0 but reads the updated data "now".
+            kassert_eq!(file.inode().write_at(0, b"now"), Ok(3));
+            kassert_eq!(fd::sys_read(r, at::reg(base + 4096), 4096), 4096);
+            kassert_eq!(worker.join()?, 3);
+            kassert_eq!(fd::sys_read(r, at::reg(base + 4096), 3), 3);
+            kassert_eq!(ktest_user_bytes(base + 4096, 3)?, b"now");
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_CUR), 3);
+            for fd in [src, r, w] {
+                kassert_eq!(sys_close(fd), 0);
+            }
+            ktest_unlink(b"/tmp/sf-wait-pos").map_err(|_| "unlink")?;
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn sendfile_socket_wait_stores_absolute_input_position() {
+        use super::poll::ktest_pollable::wait_for;
+        use super::{fd, socket};
+        use crate::kassert_eq;
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let src =
+                ktest_open(0, b"/tmp/sf-socket-pos", OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            let file = src.file().map_err(|_| "source")?;
+            kassert_eq!(file.inode().write_at(0, b"abcNEW"), Ok(6));
+            kassert_eq!(socket::sys_socketpair(1, 1, 0, at::reg(base)), 0);
+            let (a, b) = ktest_fd_pair(base)?;
+            let socket = a.file().map_err(|_| "socket")?;
+            let mut fill = SendIo::kernel(&[7; 4096], true);
+            while socket.sock().ok_or("socket")?.send(&mut fill).is_ok() {}
+            let worker = process::spawn_test_thread(move |_| sys_sendfile(a, src, at::reg(0), 3))?;
+            wait_for(|| worker.blocked())?;
+            kassert_eq!(sys_lseek(src, 5, general::SEEK_SET), 5);
+            kassert_eq!(fd::sys_read(b, at::reg(base + 4096), 4096), 4096);
+            kassert_eq!(worker.join()?, 3);
+            kassert_eq!(sys_lseek(src, 0, general::SEEK_CUR), 3);
+            for fd in [src, a, b] {
+                kassert_eq!(sys_close(fd), 0);
+            }
+            ktest_unlink(b"/tmp/sf-socket-pos").map_err(|_| "unlink")?;
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn sendfile_fatal_signal_stops_self_copy() {
+        use crate::kassert_eq;
+        process::in_test_process(|_| {
+            let fd = ktest_open(0, b"/tmp/sf-fatal", OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            kassert_eq!(fd.file().map_err(|_| "fd")?.inode().write_at(0, b"x"), Ok(1));
+            // Keep input one byte behind output so every pass reads one byte.
+            kassert_eq!(sys_lseek(fd, 1, general::SEEK_SET), 1);
+            let file = fd.file().map_err(|_| "file")?;
+            let worker = process::spawn_test_thread(move |_| {
+                let mut offset = 0;
+                finish(do_sendfile(fd, fd, Some(&mut offset), 0x7ffff000))
+            })?;
+            super::poll::ktest_pollable::wait_for(|| *file.offset.lock() > 1)?;
+            worker.thread().set_fatal_pending();
+            let moved = worker.join()?;
+            crate::kassert!(moved > 0 && moved < 0x7ffff000);
+            let me = crate::sched::current().ok_or("thread")?;
+            me.set_fatal_pending();
+            let mut offset = 0;
+            kassert_eq!(do_sendfile(fd, fd, Some(&mut offset), 0x7ffff000), Err(errno::EINTR));
+            kassert_eq!(offset, 0);
+            kassert_eq!(sys_close(fd), 0);
+            ktest_unlink(b"/tmp/sf-fatal").map_err(|_| "unlink")?;
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn io_c2_memfd_seals_cover_allocation_vectors_and_splice() {
+        use crate::kassert_eq;
+        use crate::vfs::tmpfs::{MemfdSealing, Seals, add_seals, new_memfd};
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let iov = base + 12288;
+            copy_to_user(base, &[0x55; 8192]).map_err(|_| "payload")?;
+            let spans = [base, 4096u64, base + 4096, 4096];
+            // SAFETY: initialized u64 array has no padding.
+            unsafe { copy_pod_to_user(iov, &spans) }.map_err(|_| "iov")?;
+            let inode = new_memfd(b"c2-grow", MemfdSealing::AllowSealing).map_err(|_| "memfd")?;
+            kassert_eq!(inode.truncate(4196), Ok(()));
+            kassert_eq!(add_seals(&*inode, Seals::GROW), Ok(()));
+            let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
+            kassert_eq!(sys_fallocate(fd, 0, 0, 4197), neg_errno(errno::EPERM));
+            kassert_eq!(sys_fallocate(fd, 0, 0, 4196), 0);
+            // The second iovec crosses EOF in the same folio: neither writes.
+            kassert_eq!(sys_pwritev(fd, at::reg(iov), 2, 0, 0), neg_errno(errno::EPERM));
+            kassert_eq!(sys_write(fd, at::reg(base), 8192), neg_errno(errno::EPERM));
+            kassert_eq!(sys_lseek(fd, 0, general::SEEK_CUR), 0);
+            kassert_eq!(sys_close(fd), 0);
+
+            let inode = new_memfd(b"c2-partial", MemfdSealing::AllowSealing).map_err(|_| "memfd")?;
+            let folio = 2 * 1024 * 1024;
+            kassert_eq!(inode.truncate(folio + 100), Ok(()));
+            kassert_eq!(add_seals(&*inode, Seals::GROW), Ok(()));
+            let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
+            kassert_eq!(sys_pwritev(fd, at::reg(iov), 2, folio - 4096, 0), 4096);
+            kassert_eq!(sys_lseek(fd, folio - 4096, general::SEEK_SET), folio - 4096);
+            kassert_eq!(sys_write(fd, at::reg(base), 8192), 4096);
+            kassert_eq!(sys_close(fd), 0);
+
+            for seal in [Seals::WRITE, Seals::FUTURE_WRITE, Seals::GROW] {
+                let inode = new_memfd(b"c2-splice", MemfdSealing::AllowSealing).map_err(|_| "memfd")?;
+                kassert_eq!(inode.truncate(4196), Ok(()));
+                kassert_eq!(add_seals(&*inode, seal), Ok(()));
+                let fd = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDWR)?;
+                // WRITE/FUTURE_WRITE alone must not prohibit allocation.
+                kassert_eq!(sys_fallocate(fd, 0, 0, 4196), 0);
+                if seal != Seals::GROW {
+                    kassert_eq!(sys_fallocate(fd, 0, 0, 8192), 0);
+                }
+                kassert_eq!(super::pipe::sys_pipe(at::reg(base + 8192)), 0);
+                // SAFETY: two i32 values have no invalid bit patterns or padding.
+                let pair = unsafe { copy_pod_from_user::<[i32; 2]>(base + 8192) }.map_err(|_| "pipe fds")?;
+                let rd = at::reg(pair[0] as u64);
+                let wr = at::reg(pair[1] as u64);
+                kassert_eq!(super::pipe::sys_vmsplice(wr, at::reg(iov), 2, 0), 8192);
+                kassert_eq!(super::pipe::sys_splice(rd, at::reg(0), fd, at::reg(0), 8192, 0), neg_errno(errno::EPERM));
+                kassert_eq!(sys_lseek(fd, 0, general::SEEK_CUR), 0);
+                kassert_eq!(super::fd::sys_read(rd, at::reg(base), 8192), 8192);
+                for f in [rd, wr, fd] {
+                    kassert_eq!(sys_close(f), 0);
+                }
+            }
+            Ok(())
+        })?
+    }
+);

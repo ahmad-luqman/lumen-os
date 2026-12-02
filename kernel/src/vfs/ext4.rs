@@ -1825,10 +1825,27 @@ impl Ext4Inode {
     pub(crate) fn fifo_slot(&self) -> Option<&crate::linux::pipe::FifoSlot> {
         self.fifo.as_deref()
     }
-    /// `write_at` at `offset`, or at the end (`append`, `None`): the size is
-    /// read under the same hold of `meta` (Lock 4) the write is made in.
+    /// Extend by at most one zero-filled page toward `end`, preserving all
+    /// existing bytes even when another description writes concurrently.
+    pub(crate) fn extend_zeroed_chunk(&self, start: u64, end: u64) -> Result<u64, VfsError> {
+        // Linux v6.12 ext4_alloc_file_blocks advances i_size after each successful
+        // allocation and retains that progress on error. Keep the same size rule.
+        // Cached zeros do not reserve disk blocks; writeback allocates them.
+        // Reject the whole range before making any cached or size change.
+        if end > self.shared.max_file_size {
+            return Err(VfsError::FBig);
+        }
+        let (offset, n) = self.write_locked(super::WritePos::Extend { start, end }, &[0; 4096])?;
+        if n == 0 && offset < end {
+            return Err(VfsError::Io);
+        }
+        Ok(offset + n as u64)
+    }
+
+    /// WritePos::At uses its offset; Append selects EOF under meta (Lock 4).
+    /// Extend selects max(EOF, start) and clips to end under the same lock.
     /// Returns where the write began and how much was written.
-    fn write_locked(&self, offset: Option<u64>, buf: &[u8]) -> Result<(u64, usize), VfsError> {
+    fn write_locked(&self, position: super::WritePos, buf: &[u8]) -> Result<(u64, usize), VfsError> {
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }
@@ -1838,7 +1855,7 @@ impl Ext4Inode {
         if self.shared.read_only() && !self.is_detached() {
             return Err(VfsError::RoFs);
         }
-        if let Some(at) = offset
+        if let super::WritePos::At(at) = position
             && buf.is_empty()
         {
             return Ok((at, 0));
@@ -1856,7 +1873,17 @@ impl Ext4Inode {
         if !detached && self.shared.read_only() {
             return Err(VfsError::RoFs);
         }
-        let offset = offset.unwrap_or(meta.size);
+        let offset = match position {
+            super::WritePos::At(at) => at,
+            super::WritePos::Append => meta.size,
+            super::WritePos::Extend { start, .. } => meta.size.max(start),
+        };
+        // A fallocate extension chooses EOF and clips its chunk under the
+        // same inode lock as ordinary writes, never zeroing concurrent data.
+        let buf = match position {
+            super::WritePos::Extend { end, .. } => &buf[..buf.len().min(end.saturating_sub(offset) as usize)],
+            _ => buf,
+        };
         if buf.is_empty() {
             return Ok((offset, 0));
         }
@@ -5407,11 +5434,11 @@ impl VfsInode for Ext4Inode {
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
-        self.write_locked(Some(offset), buf).map(|(_, n)| n)
+        self.write_locked(super::WritePos::At(offset), buf).map(|(_, n)| n)
     }
 
     fn append(&self, buf: &[u8]) -> Result<(u64, usize), VfsError> {
-        self.write_locked(None, buf)
+        self.write_locked(super::WritePos::Append, buf)
     }
 
     fn read_page(&self, page_index: u64, buf: &mut [u8; 4096]) -> Result<usize, VfsError> {
@@ -7575,6 +7602,9 @@ crate::ktest!(
         let f = m.root.create(b"edge", 0o644).map_err(|_| "create")?;
         let max = m.fs.shared.max_file_size;
         kassert_eq!(max, ((1u64 << 32) - 1) * 4096);
+        let node = f.as_any().and_then(|a| a.downcast_ref::<Ext4Inode>()).ok_or("ext4 inode")?;
+        kassert_eq!(node.extend_zeroed_chunk(0, max + 1), Err(VfsError::FBig));
+        kassert_eq!(f.stat().map_err(|_| "stat")?.size, 0);
         kassert_eq!(f.write_at(max, b"x").err(), Some(VfsError::FBig));
         kassert_eq!(f.write_at(max - 1, b"xy").map_err(|_| "write at max-1")?, 1);
         kassert_eq!(f.truncate(max + 1).err(), Some(VfsError::FBig));

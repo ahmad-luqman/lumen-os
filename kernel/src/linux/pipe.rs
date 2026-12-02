@@ -266,13 +266,13 @@ impl PipeObject {
     }
 
     /// Write as many bytes of `data` as currently fit in the pipe without
-    /// enforcing `PIPE_BUF` atomicity (used by `sendfile(2)` so a partly full
-    /// pipe fills to exact capacity rather than stalling on a `< PIPE_BUF`
-    /// tail).
+    /// enforcing `PIPE_BUF` atomicity, for kernel test fixtures that need an
+    /// exactly full pipe or a deliberately short remaining capacity.
     ///
     /// When `nonblock` is true, returns `-EAGAIN` if full; when false, blocks
     /// until space appears, all readers close (`-EPIPE`), or a signal arrives
     /// (`-ERESTARTSYS`).
+    #[cfg(feature = "ktest")]
     pub fn write_partial_bytes(&self, data: &[u8], nonblock: bool) -> Result<usize, u32> {
         if data.is_empty() {
             return Ok(0);
@@ -630,6 +630,170 @@ impl PipeObject {
     #[cfg(feature = "ktest")]
     pub fn subscriber_count(&self) -> usize {
         self.poll.subscriber_count()
+    }
+}
+
+/// Per-transfer waiting, duplication and socket admission policy.
+pub struct SpliceFlags {
+    /// Return EAGAIN instead of waiting for a pipe's readiness.
+    pub nonblock: bool,
+    /// Preserve the source pipe's bytes (tee).
+    pub duplicate: bool,
+    /// Required when a callback uses AF_UNIX while a pipe lock is held.
+    pub unix: bool,
+}
+
+pub const SPLICE_CHUNK: usize = 65536;
+
+/// Allocate once before entering any pipe/socket locks or retry loops.
+pub fn splice_buffer(count: usize) -> Result<Vec<u8>, u32> {
+    let mut buffer = Vec::new();
+    buffer.try_reserve_exact(count.min(SPLICE_CHUNK)).map_err(|_| errno::ENOMEM)?;
+    buffer.resize(count.min(SPLICE_CHUNK), 0);
+    Ok(buffer)
+}
+
+/// Move one bounded chunk, committing only the prefix accepted by the sink.
+/// Pipe pairs are locked by address; readiness waits and notifications occur
+/// after both locks are released. Callbacks run under the participating pipe
+/// lock and may take file position/inode locks or the socket I/O lock. They
+/// may block for readiness only when no pipe participates. With a pipe sink
+/// and no pipe source, read commits its input: reserved capacity guarantees
+/// that the sink accepts every returned byte, so read must not exceed buf.len().
+pub fn splice_core(
+    source: Option<&PipeObject>,
+    sink: Option<&PipeObject>,
+    buffer: &mut [u8],
+    flags: SpliceFlags,
+    mut read: impl FnMut(&mut [u8]) -> Result<usize, u32>,
+    mut write: impl FnMut(&[u8]) -> Result<usize, u32>,
+) -> Result<usize, u32> {
+    debug_assert!(!flags.duplicate || (source.is_some() && sink.is_some()));
+    if let (Some(src), Some(dst)) = (source, sink)
+        && core::ptr::eq(src, dst)
+    {
+        return Err(errno::EINVAL);
+    }
+    if buffer.is_empty() {
+        return Ok(0);
+    }
+    debug_assert!(buffer.len() <= SPLICE_CHUNK);
+    loop {
+        let admission = flags.unix.then(crate::net::unix_gc::SpliceAdmission::enter);
+        // Snapshot while locked; every failed attempt drops both guards before
+        // its wait, whose predicate closes the lost-wakeup window.
+        let (mut src, mut dst) = match (source, sink) {
+            (Some(a), Some(b)) if core::ptr::addr_of!(*a) > core::ptr::addr_of!(*b) => {
+                let dst = b.pipe.lock();
+                (Some(a.pipe.lock()), Some(dst))
+            }
+            _ => (source.map(|p| p.pipe.lock()), sink.map(|p| p.pipe.lock())),
+        };
+        let mut wait = None;
+        let mut broken = false;
+        let result = (|| {
+            if let Some(p) = dst.as_ref()
+                && p.writer_error()
+            {
+                broken = true;
+                return Err(errno::EPIPE);
+            }
+            if let Some(p) = src.as_ref()
+                && p.is_empty()
+            {
+                if p.reader_hung_up() {
+                    return Ok(0);
+                }
+                let obj = source.unwrap();
+                wait = Some((&obj.readers, &obj.read_seq, obj.read_seq.load(Ordering::Acquire)));
+                return Err(errno::EAGAIN);
+            }
+            let want = dst.as_ref().map_or(buffer.len(), |p| buffer.len().min(p.capacity() - p.fionread()));
+            if want == 0 {
+                let obj = sink.unwrap();
+                wait = Some((&obj.writers, &obj.write_seq, obj.write_seq.load(Ordering::Acquire)));
+                return Err(errno::EAGAIN);
+            }
+            let mut peeked = None;
+            let n = if let Some(p) = src.as_mut() {
+                match p.peek(&mut buffer[..want]) {
+                    PeekOutcome::Data(data) => {
+                        let n = data.len();
+                        peeked = Some(data);
+                        n
+                    }
+                    PeekOutcome::Eof => return Ok(0),
+                    PeekOutcome::WouldBlock => return Err(errno::EAGAIN),
+                }
+            } else {
+                read(&mut buffer[..want])?
+            };
+            if n > want {
+                return Err(errno::EIO);
+            }
+            if n == 0 {
+                return Ok(0);
+            }
+            let accepted = if let Some(p) = dst.as_mut() {
+                match p.write(&buffer[..n]) {
+                    WriteOutcome::Wrote(n) => n,
+                    WriteOutcome::Broken => return Err(errno::EPIPE),
+                    WriteOutcome::WouldBlock => return Err(errno::EAGAIN),
+                }
+            } else {
+                write(&buffer[..n])?
+            };
+            if sink.is_some() && source.is_none() {
+                debug_assert_eq!(accepted, n);
+            }
+            if accepted > n {
+                return Err(errno::EIO);
+            }
+            if !flags.duplicate
+                && let Some(data) = peeked
+            {
+                let _ = data.commit_prefix(accepted);
+            }
+            if accepted != 0 {
+                if !flags.duplicate
+                    && let Some(obj) = source
+                {
+                    obj.write_seq.fetch_add(1, Ordering::Release);
+                }
+                if let Some(obj) = sink {
+                    obj.read_seq.fetch_add(1, Ordering::Release);
+                }
+            }
+            Ok(accepted)
+        })();
+        drop(src);
+        drop(dst);
+        drop(admission);
+        if broken {
+            deliver_sigpipe();
+        }
+        if let Ok(n) = result
+            && n != 0
+        {
+            if !flags.duplicate
+                && let Some(obj) = source
+            {
+                obj.writers.wake_all();
+                obj.poll.notify(PollMask::OUT | PollMask::WRNORM);
+            }
+            if let Some(obj) = sink {
+                obj.notify_readers();
+            }
+        }
+        if !flags.nonblock
+            && let Some((queue, seq, seen)) = wait
+        {
+            if queue.wait_interruptible(None, || seq.load(Ordering::Acquire) != seen) == sched::Wake::Interrupted {
+                return Err(ERESTARTSYS);
+            }
+            continue;
+        }
+        return result;
     }
 }
 
@@ -1114,3 +1278,164 @@ pub fn new_pipe(nonblock: bool) -> Result<(KernelFile, KernelFile), u32> {
         .map_err(VfsError::to_errno)?;
     Ok((read_file, write_file))
 }
+
+crate::ktest!(
+    fn splice_commit_and_tee_preserve_unaccepted_bytes() {
+        use crate::{kassert, kassert_eq};
+        let src = PipeObject::new_pipe().map_err(|_| "source")?;
+        let dst = PipeObject::new_pipe().map_err(|_| "destination")?;
+        kassert_eq!(src.write_partial_bytes(b"abcdef", true), Ok(6));
+        let flags = || SpliceFlags { nonblock: true, duplicate: false, unix: false };
+        kassert_eq!(
+            splice_core(Some(&src), None, &mut [0; 6], flags(), |_| unreachable!(), |_| Err(errno::ENOSPC)),
+            Err(errno::ENOSPC)
+        );
+        kassert_eq!(src.fionread(), 6);
+        let mut seen = Vec::new();
+        kassert_eq!(
+            splice_core(
+                Some(&src),
+                None,
+                &mut [0; 6],
+                flags(),
+                |_| unreachable!(),
+                |buf| {
+                    seen.extend_from_slice(&buf[..2]);
+                    Ok(2)
+                }
+            ),
+            Ok(2)
+        );
+        kassert_eq!(seen, b"ab");
+        kassert_eq!(src.fionread(), 4);
+        let mut tee = flags();
+        tee.duplicate = true;
+        kassert_eq!(
+            splice_core(Some(&src), Some(&dst), &mut [0; 4], tee, |_| unreachable!(), |_| unreachable!()),
+            Ok(4)
+        );
+        kassert_eq!(src.fionread(), 4);
+        let mut out = Vec::new();
+        kassert_eq!(
+            dst.read_with(4, true, |_, bytes| {
+                out.extend_from_slice(bytes);
+                bytes.len()
+            }),
+            Ok(4)
+        );
+        kassert_eq!(out, b"cdef");
+        kassert!(dst.pipe.try_lock().is_some());
+        kassert_eq!(
+            splice_core(Some(&src), Some(&src), &mut [0; 1], flags(), |_| unreachable!(), |_| unreachable!()),
+            Err(errno::EINVAL)
+        );
+        // Reverse address order must make the same progress and never deadlock.
+        kassert_eq!(
+            splice_core(Some(&src), Some(&dst), &mut [0; 4], flags(), |_| unreachable!(), |_| unreachable!()),
+            Ok(4)
+        );
+        kassert_eq!(
+            splice_core(Some(&dst), Some(&src), &mut [0; 4], flags(), |_| unreachable!(), |_| unreachable!()),
+            Ok(4)
+        );
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn splice_full_empty_and_short_capacity_are_lossless() {
+        use crate::kassert_eq;
+        let src = PipeObject::new_pipe().map_err(|_| "source")?;
+        let dst = PipeObject::new_pipe().map_err(|_| "destination")?;
+        let flags = || SpliceFlags { nonblock: true, duplicate: false, unix: false };
+        kassert_eq!(
+            splice_core(Some(&src), Some(&dst), &mut [0; 1], flags(), |_| unreachable!(), |_| unreachable!()),
+            Err(errno::EAGAIN)
+        );
+        kassert_eq!(src.write_partial_bytes(b"abcd", true), Ok(4));
+        let fill = alloc::vec![42; dst.capacity()];
+        kassert_eq!(dst.write_partial_bytes(&fill, true), Ok(fill.len()));
+        kassert_eq!(
+            splice_core(Some(&src), Some(&dst), &mut [0; 4], flags(), |_| unreachable!(), |_| unreachable!()),
+            Err(errno::EAGAIN)
+        );
+        kassert_eq!(src.fionread(), 4);
+        kassert_eq!(dst.read_with(2, true, |_, b| b.len()), Ok(2));
+        kassert_eq!(
+            splice_core(Some(&src), Some(&dst), &mut [0; 4], flags(), |_| unreachable!(), |_| unreachable!()),
+            Ok(2)
+        );
+        kassert_eq!(src.fionread(), 2);
+        let mut tail = Vec::new();
+        kassert_eq!(
+            src.read_with(4, true, |_, b| {
+                tail.extend_from_slice(b);
+                b.len()
+            }),
+            Ok(2)
+        );
+        kassert_eq!(tail, b"cd");
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn splice_unix_admission_precedes_pipe_lock() {
+        use crate::kassert_eq;
+        let dst = PipeObject::new_pipe().map_err(|_| "destination")?;
+        let flags = SpliceFlags { nonblock: true, duplicate: false, unix: true };
+        let mut admitted = 0;
+        let mut locked = false;
+        let result = splice_core(
+            None,
+            Some(&dst),
+            &mut [0; 1],
+            flags,
+            |buf| {
+                let thread = sched::current().unwrap();
+                admitted = thread.unix_admitted.load(Ordering::Relaxed);
+                locked = dst.pipe.try_lock().is_none();
+                buf[0] = 19;
+                Ok(1)
+            },
+            |_| unreachable!(),
+        );
+        kassert_eq!(result, Ok(1));
+        kassert_eq!(admitted, 2);
+        kassert_eq!(locked, true);
+        kassert_eq!(sched::current().unwrap().unix_admitted.load(Ordering::Relaxed), 0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn splice_pair_waits_for_lower_address_before_locking_higher() {
+        use crate::linux::syscall::poll::ktest_pollable::wait_for;
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let a = PipeObject::new_pipe().map_err(|_| "pipe a")?;
+            let b = PipeObject::new_pipe().map_err(|_| "pipe b")?;
+            let (low, high) = if Arc::as_ptr(&a) < Arc::as_ptr(&b) { (a, b) } else { (b, a) };
+            kassert_eq!(high.write_partial_bytes(b"x", true), Ok(1));
+            let low_guard = low.pipe.lock();
+            let src = Arc::clone(&high);
+            let dst = Arc::clone(&low);
+            let worker = process::spawn_test_thread(move |_| {
+                splice_core(
+                    Some(&src),
+                    Some(&dst),
+                    &mut [0; 1],
+                    SpliceFlags { nonblock: false, duplicate: false, unix: false },
+                    |_| unreachable!(),
+                    |_| unreachable!(),
+                )
+                .unwrap_or(0) as u64
+            })?;
+            wait_for(|| worker.blocked())?;
+            kassert!(high.pipe.try_lock().is_some());
+            drop(low_guard);
+            kassert_eq!(worker.join()?, 1);
+            Ok(())
+        })?
+    }
+);

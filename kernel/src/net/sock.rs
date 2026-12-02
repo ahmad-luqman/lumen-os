@@ -97,15 +97,16 @@ pub struct UserSpan {
 }
 
 /// Backing storage for [`UserIovec`]: user-space `iovec` spans (normal socket
-/// syscalls) or a kernel bounce buffer (`sendfile(2)`).
+/// syscalls), a kernel send buffer, or a KernelOut receive buffer (`splice`).
 #[derive(Debug, Clone, Copy)]
 enum IovecSrc<'a> {
     User(&'a [UserSpan]),
     Kernel(&'a [u8]),
+    KernelOut(&'a [core::cell::Cell<u8>]),
 }
 
 /// Borrowed slice of user-memory spans (or a kernel bounce buffer for
-/// `sendfile`) passed to [`SockOps::send`] and [`SockOps::recv`].
+/// `sendfile` / `splice`, including KernelOut for receives) passed to [`SockOps::send`] and [`SockOps::recv`].
 ///
 /// Receive copies and queue commits share the family's Lock 0 I/O lock.
 /// Sends may copy into private storage before locking. User copies never
@@ -133,6 +134,13 @@ impl<'a> UserIovec<'a> {
         Self { src: IovecSrc::Kernel(buf), total: buf.len() }
     }
 
+    /// Borrow a kernel receive buffer without exposing a user address. The
+    /// exclusive borrow lasts as long as the vector and every copy of it.
+    pub fn from_kernel_output(buf: &'a mut [u8]) -> Self {
+        let total = buf.len();
+        Self { src: IovecSrc::KernelOut(core::cell::Cell::from_mut(buf).as_slice_of_cells()), total }
+    }
+
     /// Total byte length across all spans (capped at [`MAX_RW_COUNT`]).
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // used by family implementations (C1/C3/C4/C6)
     pub const fn total_len(&self) -> usize {
@@ -158,6 +166,12 @@ impl<'a> UserIovec<'a> {
         let spans = match self.src {
             IovecSrc::Kernel(buf) => {
                 dst[..limit].copy_from_slice(&buf[offset..offset + limit]);
+                return Ok(limit);
+            }
+            IovecSrc::KernelOut(buf) => {
+                for (dst, src) in dst[..limit].iter_mut().zip(&buf[offset..offset + limit]) {
+                    *dst = src.get();
+                }
                 return Ok(limit);
             }
             IovecSrc::User(spans) => spans,
@@ -192,6 +206,13 @@ impl<'a> UserIovec<'a> {
     pub fn copy_to_user_partial(&self, mut offset: usize, src: &[u8]) -> usize {
         let spans = match self.src {
             IovecSrc::User(spans) => spans,
+            IovecSrc::KernelOut(buf) => {
+                let n = src.len().min(self.total.saturating_sub(offset));
+                for (dst, src) in buf[offset.min(buf.len())..][..n].iter().zip(&src[..n]) {
+                    dst.set(*src);
+                }
+                return n;
+            }
             IovecSrc::Kernel(_) => {
                 log::error!(target: "net", "UserIovec::copy_to_user_partial called on send-only kernel buffer");
                 debug_assert!(false, "UserIovec::from_kernel is send-only");
@@ -308,6 +329,7 @@ impl InFlightFile {
 // `InFlightFile` while holding any 00a/00b/00c lock, Lock 0, or spinlock.
 impl Drop for InFlightFile {
     fn drop(&mut self) {
+        crate::net::unix_gc::assert_no_admission();
         // SAFETY: `self.0` is never read again after `Drop` (`into_file_ref`
         // suppresses `Drop` via `ManuallyDrop::new(self)`).
         let file = unsafe { ManuallyDrop::take(&mut self.0) };
@@ -326,6 +348,8 @@ impl Drop for InFlightFile {
 /// skipped, an unknown or unimplemented `SOL_SOCKET` type `-EINVAL`.
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // read by family SockOps implementations (C1/C3/C4/C6)
 pub struct SendIo<'a> {
+    /// Only splice callbacks defer inline loopback while holding a pipe lock.
+    pub under_pipe_lock: bool,
     pub iov: UserIovec<'a>,
     pub to: Option<SockAddr>,
     pub named: bool,
@@ -333,6 +357,22 @@ pub struct SendIo<'a> {
     pub creds: Option<Ucred>,
     pub flags: u32,
     pub nonblock: bool,
+}
+
+#[cfg(feature = "ktest")]
+impl<'a> SendIo<'a> {
+    pub fn kernel(buf: &'a [u8], nonblock: bool) -> Self {
+        Self {
+            under_pipe_lock: false,
+            iov: UserIovec::from_kernel(buf),
+            to: None,
+            named: false,
+            rights: Vec::new(),
+            creds: None,
+            flags: 0,
+            nonblock,
+        }
+    }
 }
 
 /// One receive's user side: spans and flags.

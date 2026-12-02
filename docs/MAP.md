@@ -717,7 +717,23 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mem_memfd_seal_write_races_mmap_atomically`), `task.rs` wires `RLIMIT_AS` into `execve`, and `mod.rs`'s `RLIMIT_FSIZE`
   helpers (`fsize_write_budget`, `fsize_check_limits`, `check_fsize_newsize`)
   are wired into `fd.rs`, `io.rs` and `meta.rs`, with `check_fsize_fallocate`
-  kept ready for C2 #602);
+  wired into mode-zero fallocate by C2 #602);
+  C2 (#602, closes #535/#512) routes splice/tee/vmsplice and pipe sendfile
+  through `linux/pipe.rs::splice_core`: ordered pipe locks, bounded bounce buffers,
+  prefix commits, nonblocking waits and deferred pipe notifications. `syscall/pipe.rs`
+  owns pipe/socket/file adapters and copied vmsplice vectors; `syscall/io.rs` owns
+  positional vectors, v2 current-position handling and mode-zero fallocate.
+  Tmpfs `fallocate` rolls back newly allocated holes on failure and publishes size
+  on success; ext4 `extend_zeroed_chunk` selects EOF under the inode lock. `net/sock.rs::UserIovec::from_kernel_output` provides borrowed
+  kernel receive storage; `net/unix_gc.rs::SpliceAdmission` reuses admission taken
+  before the pipe lock, with `sched::Thread::unix_admitted` tracking outer/queue
+  ownership. Only sends under a pipe lock (`under_pipe_lock`, splice) defer
+  UDP/ICMP loopback delivery to the network worker (`net/{udp,icmp,inet}.rs`);
+  sendfile delivers inline. Non-pipe sendfile and copy_file_range use stack buffers. B2 seal and
+  C1 modify-event integration points are marked in the adapters.
+  `test_linux_io.py` embeds and cross-compiles the M10 C2 scenario program offline.
+  Tty splice is rejected; the kernel-buffer adapters were renamed to
+  `Tty::write_kernel` / `TtyEnd::write_kernel` and are used by sendfile.
   `m10_stubs_return_enosys` checks stub dispatch,
   logging, all by-decision probes and preservation of the whole frame except `rax`.
   `mod.rs` `dispatch` (each number in one arm, its constant as the pattern; M7's,

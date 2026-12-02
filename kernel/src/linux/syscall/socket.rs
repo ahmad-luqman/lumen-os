@@ -409,8 +409,16 @@ fn recv_spans(sock: &dyn SockOps, spans: &[UserSpan], nonblock: bool) -> Result<
 /// Linux v6.12 `net/socket.c:1148`): sets `MSG_EOR` on `SOCK_SEQPACKET`.
 fn send_spans(sock: &dyn SockOps, spans: &[UserSpan], nonblock: bool) -> Result<u64, u32> {
     let flags = if sock.kind() == SockKind::Seqpacket { MSG_EOR } else { 0 };
-    let mut io =
-        SendIo { iov: UserIovec::new(spans), to: None, named: false, rights: Vec::new(), creds: None, flags, nonblock };
+    let mut io = SendIo {
+        under_pipe_lock: false,
+        iov: UserIovec::new(spans),
+        to: None,
+        named: false,
+        rights: Vec::new(),
+        creds: None,
+        flags,
+        nonblock,
+    };
     sock.send(&mut io).map(|n| n as u64)
 }
 
@@ -529,6 +537,7 @@ fn do_sendto(fd: Fd, buf: UserPtr, len: u64, flags: u32, addr: UserPtr, addrlen:
         _ => (false, None),
     };
     let mut io = SendIo {
+        under_pipe_lock: false,
         iov: UserIovec::new(&span),
         to,
         named,
@@ -616,7 +625,8 @@ fn send_one_msg(file: &IoFile, sock: &dyn SockOps, msg: UserPtr, flags: u32) -> 
     }
     let iov = UserIovec::new(&spans);
     let total = iov.total_len();
-    let mut io = SendIo { iov, to, named, rights, creds, flags, nonblock: nonblock(file, flags) };
+    let mut io =
+        SendIo { under_pipe_lock: false, iov, to, named, rights, creds, flags, nonblock: nonblock(file, flags) };
     let sent = sock.send(&mut io)?;
     // Any unconsumed `io.rights` drop here, outside every socket lock.
     drop(io);

@@ -130,7 +130,7 @@ impl IcmpState {
             return Err(errno::EINVAL);
         }
         let to = io.to.as_ref().map(|a| icmp_endpoint(socket.family(), a)).transpose()?;
-        send_datagram(socket, &data, to, io.nonblock, io.flags)
+        send_datagram(socket, &data, to, io.nonblock, io.flags, !io.under_pipe_lock)
     }
     pub(super) fn recv(&self, socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
         if io.flags & MSG_OOB != 0 {
@@ -298,6 +298,7 @@ crate::ktest!(
             let do_send = |s: &Arc<InetSocket>, nonblock: bool| -> Result<usize, u32> {
                 let spans = [UserSpan { base: buf_va, len: echo.len() }];
                 let mut io = SendIo {
+                    under_pipe_lock: false,
                     iov: UserIovec::new(&spans),
                     to: Some(lo_addr),
                     named: true,
@@ -328,6 +329,7 @@ crate::ktest!(
             let blocker = process::spawn_test_thread(move |_| {
                 let spans = [UserSpan { base: buf_va, len: echo.len() }];
                 let mut io = SendIo {
+                    under_pipe_lock: false,
                     iov: UserIovec::new(&spans),
                     to: Some(lo_addr),
                     named: true,
@@ -352,6 +354,7 @@ crate::ktest!(
             let drainer = process::spawn_test_thread(move |_| {
                 let spans = [UserSpan { base: buf_va, len: echo.len() }];
                 let mut io = SendIo {
+                    under_pipe_lock: false,
                     iov: UserIovec::new(&spans),
                     to: Some(lo_addr),
                     named: true,
