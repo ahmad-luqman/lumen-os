@@ -604,7 +604,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `inotify_all_vfs_events_and_deletion_checkpoints`,
   `inotify_flags_excl_unlink_oneshot_fionread_and_poll`, and
   `inotify_proc_sys_limits_and_ram_scaling`),
-  and `vfs/procfs.rs` (writable `sys/net/ipv4/ip_local_port_range` and
+  and `vfs/procfs.rs` (#635: `ReadSequence` keeps generated content per
+  `linux::process::KernelFile`, shared by dup/fork, refreshed on a nonempty
+  read at offset zero and freed at close; scalar/vector and positional reads
+  and file transfers use `KernelFile::read_at`; regression
+  `procfs_meminfo_read_sequence_is_consistent`; writable `sys/net/ipv4/ip_local_port_range` and
   `sys/fs/inotify/{max_user_instances,max_queued_events,max_user_watches}` (#601), `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,statm,status,uid_map}`, `cpuinfo`,
   `meminfo` (#600/#529: owned-only `MemTotal`, clean/unpinned ext4
   `MemAvailable` (approximate, skips busy caches), Lumen pressure event counters (the 2 GiB gate checks fresh I/O-phase increments; failed-fault reclaim evicts clean pages only, with dirty writeback guarded by a 256-frame reserve), global `Dirty`/`Writeback`/`Shmem` page counters (including shared-anonymous

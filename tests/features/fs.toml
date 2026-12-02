@@ -641,3 +641,8 @@ tests = ["ktest:lumen_kernel::vfs::page_cache::pressure_reclaimd_wakes_from_slee
 name = "Meminfo counts usable frames once and excludes dirty and pinned ext4 pages from MemAvailable (#600, #529)"
 milestone = "M10"
 tests = ["ktest:lumen_kernel::vfs::procfs::pressure_meminfo_excludes_dirty_and_pinned_pages_from_available"]
+
+[[feature]]
+name = "Procfs generated contents stay consistent across chunked reads per open description; rewind regenerates (#635)"
+milestone = "M10"
+tests = ["ktest:lumen_kernel::vfs::procfs::procfs_meminfo_read_sequence_is_consistent"]

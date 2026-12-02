@@ -50,7 +50,7 @@ pub(super) fn partial(done: usize, err: u32) -> Result<u64, u32> {
 /// across `read_at`. Not on procfs: `/proc/<pid>/maps` takes the address
 /// space's Lock 1 in `read_at`, and Lock 1 comes before Lock 2.
 fn offset_lock_across_read(inode: &dyn VfsInode) -> bool {
-    inode.dev_id() != DevId::PROCFS
+    inode.dev_id() != DevId::PROCFS && !inode.as_any().is_some_and(|i| i.is::<crate::vfs::procfs::ProcfsInode>())
 }
 
 /// `n`, the bytes a filesystem says it moved of a `want`-byte chunk,
@@ -75,14 +75,14 @@ fn read_chunk(file: &KernelFile, kbuf: &mut [u8]) -> Result<(u64, u64), VfsError
     if offset_lock_across_read(&**file.inode()) {
         let mut off = file.offset.lock();
         let pos = *off;
-        let end = pos.saturating_add(checked_len(file.inode().read_at(pos, kbuf)?, kbuf.len())? as u64);
+        let end = pos.saturating_add(checked_len(file.read_at(pos, kbuf)?, kbuf.len())? as u64);
         *off = end;
         return Ok((pos, end));
     }
     let pos = *file.offset.lock();
     #[cfg(feature = "ktest")]
     process::position_window::hold(file, process::position_window::Point::Snapshot);
-    let end = pos.saturating_add(checked_len(file.inode().read_at(pos, kbuf)?, kbuf.len())? as u64);
+    let end = pos.saturating_add(checked_len(file.read_at(pos, kbuf)?, kbuf.len())? as u64);
     let mut off = file.offset.lock();
     // Defensive under Lock 0: no other position-based call can move it.
     debug_assert_eq!(*off, pos, "procfs offset changed under Lock 0");

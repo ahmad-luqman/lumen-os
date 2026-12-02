@@ -205,6 +205,7 @@ enum FileObj {
 /// and optional exclusive kernel object ([`FileObj`]).
 pub struct KernelFile {
     inner: OpenFile<KernelVfsLock<u64>>,
+    proc_read: crate::vfs::procfs::ReadSequence,
     /// Active in-flight syscall references (`Fd::file`, `poll`).
     #[cfg(feature = "ktest")]
     io_refs: AtomicU32,
@@ -223,12 +224,19 @@ impl KernelFile {
     fn from_open_file(inner: OpenFile<KernelVfsLock<u64>>) -> Self {
         Self {
             inner,
+            proc_read: crate::vfs::procfs::ReadSequence::new(),
             #[cfg(feature = "ktest")]
             io_refs: AtomicU32::new(0),
             end_refs: AtomicU32::new(1),
             obj: None,
             epitems: SpinLock::new(crate::linux::epoll::EpWatchers::new()),
         }
+    }
+
+    /// Read bytes using this description's procfs sequence when generated.
+    /// Procfs callers must release the offset lock before entering here.
+    pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        self.proc_read.read(&**self.inode(), offset, buf)
     }
 
     /// Wrap an already-checked VFS open (`open_inode_guarded`).
@@ -447,6 +455,7 @@ impl KernelFile {
         // anonymous objects and inode-pollable files) detaches from watching
         // epoll instances (B5 #476; ARCHITECTURE section 10).
         crate::linux::epoll::release_file(self);
+        self.proc_read.clear();
         match &self.obj {
             Some(FileObj::Pipe(pipe)) => {
                 let end = pipe.end.lock().take();
