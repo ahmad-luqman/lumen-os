@@ -521,12 +521,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `quota_use`, a mount's `QuotaUse` for `mount`, #324; `mknod` FIFOs with
   a boxed `FifoSlot` (`Option<Box<FifoSlot>>`, #386) and `Node::Socket`
   (`S_IFSOCK`, #478), and `statfs`, #391; M10 B2 #597: kernel-internal `memfd`
-  tmpfs on `MEMFD_DEV` `0:11` (`new_memfd`, `memfd_path`, `memfd_used_bytes`),
-  `Seals` (`F_SEAL_SEAL`/`SHRINK`/`GROW`/`WRITE`/`FUTURE_WRITE`) in
-  `Node::File` preset to `F_SEAL_SEAL` on ordinary regular tmpfs files and
-  non-sealing memfds, `get_seals`/`add_seals`/`check_mmap_seals` enforcing
-  `Mappers::writable_vmas` under Lock 4, page-floor `F_SEAL_GROW` partial
-  writes, `truncate` and `punch_pages` seal checks, and ktest
+  tmpfs on `DevId::MEMFD` `0:11` (`MemfdSealing`, `new_memfd`, `memfd_path`,
+  `memfd_statfs`, `memfd_used_bytes`, `st_nlink == 0`), `Seals`
+  (`F_SEAL_SEAL`/`SHRINK`/`GROW`/`WRITE`/`FUTURE_WRITE`/`EXEC`, `ANY_WRITE`)
+  in `Node::File` preset to `F_SEAL_SEAL` on ordinary regular tmpfs files and
+  memfds without `MFD_ALLOW_SEALING` (or `F_SEAL_EXEC` with `MFD_NOEXEC_SEAL`),
+  `get_seals`/`add_seals` (only `add_seals` reads `Mappers::writable_vmas`
+  under Lock 4; `try_add_writable_mapping` checks seals and raises
+  `writable_vmas` together under Lock 4 returning `MmapSeal`), 2 MiB
+  large-folio `F_SEAL_GROW` span checks (`SHMEM_MAX_FOLIO_SIZE`,
+  `write_at_with_remaining`, `append_with_remaining`), `truncate`, `set_mode`
+  (`F_SEAL_EXEC`), and `punch_pages` seal checks, `as_tmpfs` helper, and ktest
   `tmpfs_memfd_and_regular_file_seals`),
   `vfs/devfs.rs` (`null`, `zero`, `random`, `urandom`, `tty`, `console`,
   `ptmx` with `TerminalOpen::{Ptmx, Alias, Console}` and `terminal_open`, #388, #389;
@@ -693,12 +698,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   each replaced by its issue (`proc.rs` implements B3's (#598) `getrlimit`/
   `setrlimit`/`getgroups`/`setgroups` and full 16-resource cross-process
   `prlimit64`, `mem.rs` wires `RLIMIT_AS`/`RLIMIT_DATA` into `mmap`/`mprotect`/
-  `brk` and implements B2's (#597) `memfd_create` (with `KernelFile::new_memfd`
-  in `process.rs`, `UserVmError::Permission` + Lock 1 -> Lock 4 `check_mmap_seals`
-  in `mm/user_vm.rs`, `/proc/<pid>/fd` memfd reopen naming and page-aligned write
-  chunking in `fd.rs`, `F_ADD_SEALS`/`F_GET_SEALS` in `lock.rs`, and ktests
+  `brk` and implements B2's (#597) `memfd_create` (`MFD_CLOEXEC`,
+  `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, `MFD_EXEC`, with `KernelFile::new_memfd`
+  in `process.rs`, `UserVmError::Permission` + Lock 1 -> Lock 4
+  `try_add_writable_mapping` + ktest `mmap_file_with_seal_hook` in
+  `mm/user_vm.rs`, `/proc/<pid>/fd` memfd reopen naming and 2 MiB folio
+  `F_SEAL_GROW` span checks in `fd.rs` and `io.rs`, `fstatfs` `TMPFS_MAGIC` in
+  `sys.rs`, `F_ADD_SEALS`/`F_GET_SEALS` in `lock.rs`, and ktests
   `mem_memfd_create_validation_and_proc_fd`,
-  `mem_memfd_seals_mmap_mprotect_and_future_write`, and
+  `mem_memfd_seals_mmap_mprotect_and_future_write`,
+  `mem_memfd_mmap_blocks_seal_write_deterministically`, and
   `mem_memfd_seal_write_races_mmap_atomically`), `task.rs` wires `RLIMIT_AS` into `execve`, and `mod.rs`'s `RLIMIT_FSIZE`
   helpers (`fsize_write_budget`, `fsize_check_limits`, `check_fsize_newsize`)
   are wired into `fd.rs`, `io.rs` and `meta.rs`, with `check_fsize_fallocate`
@@ -1202,7 +1211,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `procfs` (`/proc`'s `ProcKind`s incl. `PidStatm` (#598), their inode numbers, types, modes,
   `WritePolicy`, `INIT_NET_NS_NAME`, and `is_live` predicates (#549), `ProcFd`:
   an fd in `0..MAX_FDS`, `ProcFd::parse`, and `parse_canonical_u32`: one
-  name per number), `DevId::NSFS` (`0:10`), `StatFs::NSFS`, `WritePolicy`, and
+  name per number), `DevId::NSFS` (`0:10`), `DevId::MEMFD` (`0:11`, #597), `StatFs::NSFS`, `WritePolicy`, and
   `VfsInode::{write_policy, pseudo_path}` (#549), `pseudo` (what devfs and procfs share: `fill_readdir`,
   a listing keyed by entry, and `fixed_namespace_ops!`, the seven namespace
   operations each `-EROFS`), `ext4` (#292, #294: what the ext4 adapter encodes and

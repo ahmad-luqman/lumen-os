@@ -538,12 +538,14 @@ milestone = "M10"
 tests = ["cargo:lumen-inotify"]
 
 [[feature]]
-name = "memfd_create and file seals on tmpfs inodes (#597): kernel-internal memfd tmpfs (0:11) with `/memfd:<name> (deleted)` in `/proc/<pid>/fd` and `/proc/<pid>/maps`, `MFD_CLOEXEC`/`MFD_ALLOW_SEALING` (`MFD_HUGETLB` and unknown flags `-EINVAL`), preset `F_SEAL_SEAL` on unsealed memfds and ordinary regular tmpfs files (`-EINVAL` on non-regular/non-tmpfs), `F_SEAL_SHRINK`/`GROW` (incl. Linux's page-floor partial write truncation), `F_SEAL_WRITE` (`-EBUSY` while `Mappers::writable_vmas > 0`, racing `mmap` atomically under Lock 1 -> Lock 4 and stripping `may_write` on post-seal shared mappings), and `F_SEAL_FUTURE_WRITE`"
+name = "memfd_create and file seals on tmpfs inodes (#597): kernel-internal memfd tmpfs (`DevId::MEMFD`, 0:11) with `st_nlink == 0`, `fstatfs` `TMPFS_MAGIC`, `/memfd:<name> (deleted)` in `/proc/<pid>/fd` and `/proc/<pid>/maps`, `MFD_CLOEXEC`/`MFD_ALLOW_SEALING`/`MFD_NOEXEC_SEAL`/`MFD_EXEC` (`MFD_HUGETLB`, `MFD_NOEXEC_SEAL|MFD_EXEC`, and unknown flags `-EINVAL`), preset `F_SEAL_SEAL` on memfds without `MFD_ALLOW_SEALING` and ordinary regular tmpfs files (`-EINVAL` on non-regular/non-tmpfs), `F_SEAL_SHRINK`/`GROW` (Linux v6.12 2 MiB large-folio span checks across `write`, `writev`, `pwrite64`, `sendfile`, `copy_file_range`, and `O_APPEND`), `F_SEAL_EXEC` (chmod exec-bit lock and expansion on executable memfds), `F_SEAL_WRITE` (`-EBUSY` while `Mappers::writable_vmas > 0`, racing `mmap` atomically under Lock 1 -> Lock 4 and stripping `may_write` on post-seal shared mappings), and `F_SEAL_FUTURE_WRITE`"
 milestone = "M10"
 tests = [
+    "cargo:lumen-vfs",
     "ktest:lumen_kernel::vfs::tmpfs::tmpfs_memfd_and_regular_file_seals",
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_memfd_create_validation_and_proc_fd",
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_memfd_seals_mmap_mprotect_and_future_write",
+    "ktest:lumen_kernel::linux::syscall::mem::tests::mem_memfd_mmap_blocks_seal_write_deterministically",
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_memfd_seal_write_races_mmap_atomically",
     "scenario:test_linux_vm::test_memfd_seals",
 ]

@@ -399,10 +399,11 @@ fn with_space(f: impl FnOnce(&alloc::sync::Arc<crate::mm::user_vm::AddressSpace>
 const MFD_NAME_MAX_LEN: usize = lumen_vfs::NAME_MAX - 6;
 
 /// Supported `memfd_create` flags (`MFD_HUGETLB` and all other flags are `-EINVAL`).
-const MFD_SUPPORTED_FLAGS: u32 = general::MFD_CLOEXEC | general::MFD_ALLOW_SEALING;
+const MFD_SUPPORTED_FLAGS: u32 =
+    general::MFD_CLOEXEC | general::MFD_ALLOW_SEALING | general::MFD_NOEXEC_SEAL | general::MFD_EXEC;
 
 /// `memfd_create(name, flags)` (319): create an anonymous regular file on the
-/// kernel-internal `memfd` tmpfs (`0:11`).
+/// kernel-internal `memfd` tmpfs (`DevId::MEMFD`).
 pub(super) fn sys_memfd_create(name: UserPtr, flags: u32) -> u64 {
     match memfd_create(name, flags) {
         Ok(fd) => fd,
@@ -414,15 +415,26 @@ fn memfd_create(name: UserPtr, flags: u32) -> Result<u64, u32> {
     if flags & !MFD_SUPPORTED_FLAGS != 0 {
         return Err(errno::EINVAL);
     }
+    let noexec = flags & general::MFD_NOEXEC_SEAL != 0;
+    let exec = flags & general::MFD_EXEC != 0;
+    if noexec && exec {
+        return Err(errno::EINVAL);
+    }
     let name = copy_cstr_from_user(name.addr(), MFD_NAME_MAX_LEN).map_err(|e| match e {
         CopyError::Fault => errno::EFAULT,
         CopyError::TooLong => errno::EINVAL,
     })?;
     let slot = process::reserve_current_fd().map_err(|e| e.to_errno())?;
-    let allow_sealing = flags & general::MFD_ALLOW_SEALING != 0;
+    let sealing = if noexec {
+        tmpfs::MemfdSealing::NoExecSeal
+    } else if flags & general::MFD_ALLOW_SEALING != 0 {
+        tmpfs::MemfdSealing::AllowSealing
+    } else {
+        tmpfs::MemfdSealing::Sealed
+    };
     let cloexec = flags & general::MFD_CLOEXEC != 0;
-    let (inode, path) = tmpfs::new_memfd(&name, allow_sealing).map_err(|e| e.to_errno())?;
-    let file = KernelFile::new_memfd(inode, path).map_err(|e| e.to_errno())?;
+    let inode = tmpfs::new_memfd(&name, sealing).map_err(|e| e.to_errno())?;
+    let file = KernelFile::new_memfd(inode).map_err(|e| e.to_errno())?;
     let fd = slot.install(file, cloexec);
     Ok(fd as u64)
 }

@@ -245,8 +245,9 @@ impl KernelFile {
     }
 
     /// Construct an `O_RDWR` open file description for a `memfd_create` inode
-    /// on the kernel-internal `memfd` tmpfs (`0:11`).
-    pub fn new_memfd(inode: Arc<dyn VfsInode>, path: Arc<[u8]>) -> Result<Self, VfsError> {
+    /// on the kernel-internal `memfd` tmpfs (`DevId::MEMFD`).
+    pub fn new_memfd(inode: Arc<dyn VfsInode>) -> Result<Self, VfsError> {
+        let path = crate::vfs::tmpfs::memfd_path(&*inode).ok_or(VfsError::Inval)?;
         Ok(Self::from_open_file(OpenFile::new_unchecked_flags(inode, path, OpenFlags::from_bits(OpenFlags::O_RDWR))?))
     }
 

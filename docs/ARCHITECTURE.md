@@ -6209,8 +6209,8 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 | `mremap` (25) | cpp20, node; flags `0`, `MREMAP_MAYMOVE` | shrink, grow in place, move with `MREMAP_MAYMOVE`, `MREMAP_FIXED`; `MREMAP_DONTUNMAP` `-EINVAL` (unseen, by decision) | B1 |
 | `madvise` (28) | go, node, rust: `MADV_DONTNEED` (4), `MADV_DONTFORK` (10), `MADV_NOHUGEPAGE` (15) | below | B1 |
 | `mlock` (149), `munlock` (150), `mlockall` (151), `munlockall` (152), `mlock2` (325) | A4 only | accounting (below) | B1 |
-| `memfd_create` (319) | A4 only (ROADMAP) | an inode on an internal `tmpfs`; `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`; `MFD_HUGETLB` `-EINVAL` | B2 |
-| `fcntl` `F_ADD_SEALS`, `F_GET_SEALS` | A4 | `F_SEAL_SEAL`, `SHRINK`, `GROW`, `WRITE`, `FUTURE_WRITE` on memfds; a regular `tmpfs` file reports a preset `F_SEAL_SEAL` (`F_ADD_SEALS` `-EPERM`); other files `-EINVAL` | B2 |
+| `memfd_create` (319) | A4 only (ROADMAP) | an inode on an internal `tmpfs`; `MFD_CLOEXEC`, `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, `MFD_EXEC` (`MFD_NOEXEC_SEAL\|MFD_EXEC` and `MFD_HUGETLB` `-EINVAL`) | B2 |
+| `fcntl` `F_ADD_SEALS`, `F_GET_SEALS` | A4 | `F_SEAL_SEAL`, `SHRINK`, `GROW`, `WRITE`, `FUTURE_WRITE`, `EXEC` on memfds; a regular `tmpfs` file reports a preset `F_SEAL_SEAL` (`F_ADD_SEALS` `-EPERM`); other files `-EINVAL` | B2 |
 | `getrlimit` (97), `setrlimit` (160) | go: 437 `getrlimit` | `prlimit64` on the caller | B3 |
 | `prlimit64` (302) | all four; reads `STACK`, `RSS`, `NOFILE`, `AS`; sets only `RLIMIT_STACK` (64 MiB, 58 calls from go, rust-cargo and cpp20) | every resource stored; enforcement below | B3 |
 | `getgroups` (115), `setgroups` (116) | node: 6 `getgroups` | an empty supplementary list; `setgroups` `-EPERM` unless root (stored, no effect) | B3 |
@@ -6276,16 +6276,16 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - **Limits**, as Linux's `can_do_mlock`: a caller without `CAP_IPC_LOCK` whose `RLIMIT_MEMLOCK` is 0 gets `-EPERM`, and one over its limit gets `-ENOMEM` (`mlock`, `mlock2`; `mlockall` likewise).
   - `MCL_FUTURE` locks future mappings in the count; `MCL_ONFAULT` and `MLOCK_ONFAULT` are accepted.
 - **memfd** (B2):
-  - **Backing:** a regular inode in a kernel-internal `tmpfs` instance. It has no per-mount quota and is charged to the shared `tmpfs` cap (memory pressure, below). Its name in `/proc/self/fd` is `/memfd:<name> (deleted)`.
-  - **Seals** live in the inode. Writes, `ftruncate`, `fallocate` and shared writable `mmap`/`mprotect` check them, as Linux's shmem does (`shmem_file_write_iter`, `shmem_setattr`, `shmem_fallocate`, `memfd_check_seals_mmap`).
-    - A memfd made without `MFD_ALLOW_SEALING` starts with `F_SEAL_SEAL`, so `F_ADD_SEALS` gives `-EPERM`.
+  - **Backing:** a regular inode in a kernel-internal `tmpfs` instance (`DevId::MEMFD`, `0:11`, `st_nlink == 0`, `fstatfs` `TMPFS_MAGIC`). It has no per-mount quota and is charged to the shared `tmpfs` cap (B5; memory pressure, below). Its name in `/proc/self/fd` is `/memfd:<name> (deleted)`.
+  - **Seals** live in the inode. Writes, `ftruncate`, `fallocate`, `chmod` (`F_SEAL_EXEC`) and shared writable `mmap`/`mprotect` check them, as Linux's shmem does (`shmem_file_write_iter`, `shmem_setattr`, `shmem_fallocate`, `memfd_check_seals_mmap`).
+    - A memfd made without `MFD_ALLOW_SEALING` (and without `MFD_NOEXEC_SEAL`) starts with `F_SEAL_SEAL`, so `F_ADD_SEALS` gives `-EPERM`. `MFD_NOEXEC_SEAL` gives mode `0666`, preset `F_SEAL_EXEC`, and allows sealing; adding `F_SEAL_EXEC` to an executable memfd also adds `F_SEAL_SHRINK|GROW|WRITE|FUTURE_WRITE`, and `F_SEAL_EXEC` prevents `chmod` from changing execute bits (`0111`).
     - A regular `tmpfs` file has the same preset `F_SEAL_SEAL`: `F_GET_SEALS` returns it and `F_ADD_SEALS` gives `-EPERM`.
     - Any other file gives `-EINVAL`.
   - **`F_SEAL_WRITE` needs no shared writable mapping alive (`-EBUSY`).** The inode keeps an atomic count of the `MAP_SHARED` VMAs that may be written: the fd was opened for writing (Linux's `VM_SHARED | VM_MAYWRITE`, its `i_mmap_writable` since 6.7).
     - The count is fixed when the VMA is created, and `mprotect` doesn't change it. A read-only shared mapping of a writable memfd still blocks the seal, as on Linux.
     - **Raised under Lock 1** by `mmap`, by `fork_copy` (not for `MADV_DONTFORK` VMAs), by a VMA split (partial `munmap`, `mprotect` or `mremap`) and by `mremap`.
     - **Lowered** by unmap, exit and `execve`'s teardown, each after the range's TLB shootdown (section 5's unmap order). So no stale writable TLB entry can outlive a count of 0.
-    - **New mappings:** `mmap` raises the count first, then checks the seals under the inode's Lock 4 (taking Lock 4 under Lock 1 is in order), and undoes the raise if a seal refuses.
+    - **New mappings:** `mmap` checks the seals and raises the count together under the inode's Lock 4 (taking Lock 4 under Lock 1 is in order), undoing the tentative raise if `map_locked` fails.
     - **`F_ADD_SEALS`** checks the count under Lock 4. So a seal and a new writable mapping can't both succeed, and no path takes another process's Lock 1.
     - **After a write seal**, a new shared mapping gets no may-write permission, so `mprotect(PROT_WRITE)` on it is refused (Linux's `seal_check_write`).
   - **`F_SEAL_FUTURE_WRITE`** refuses new writable shared mappings and writes, but keeps existing mappings.
@@ -10236,7 +10236,8 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     from M8, `0:5` for `/dev/pts` and `0:6` for the unmounted `pipefs`,
     section 10; `0:7` for `/dev/shm`, #433; from M9, `0:8` for unmounted
     `sockfs`, `0:9` for unmounted `anon_inodefs`, and `0:10` for unmounted
-    `nsfs` (#549); each a named `DevId` constant or subsystem constant),
+    `nsfs` (#549); from M10, `0:11` for unmounted `memfd` (`DevId::MEMFD`,
+    #597); each a named `DevId` constant or subsystem constant),
     so `st_dev` is unique and cross-mount `rename`/`link` returns `-EXDEV`.
   - **`VfsTables<F: LockFamily>` (#264):** the three tables above, each
     behind its own lock (Lock 9, sub-order `MountTable -> DentryCache ->

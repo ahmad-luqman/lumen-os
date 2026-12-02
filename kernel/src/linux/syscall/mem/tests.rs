@@ -803,14 +803,22 @@ crate::ktest!(
 
 crate::ktest!(
     fn mem_memfd_create_validation_and_proc_fd() {
-        // #597: memfd_create argument/flag validation, /proc/self/fd naming and
+        // #597: memfd_create argument/flag validation (incl. MFD_NOEXEC_SEAL and
+        // MFD_EXEC), st_nlink == 0, fstatfs TMPFS_MAGIC, /proc/self/fd naming and
         // reopen (sharing inode/seals and preserving `/memfd:<name> (deleted)`),
-        // F_ADD_SEALS/F_GET_SEALS across memfd, tmpfs, ext4, dir, pipe, O_PATH.
+        // F_ADD_SEALS/F_GET_SEALS ordering across memfd, tmpfs, ext4, dir, pipe,
+        // O_PATH, and Linux v6.12 2 MiB large-folio F_SEAL_GROW across write,
+        // writev, pwrite64, sendfile, copy_file_range, and O_APPEND.
         use super::super::at::{self, Dirfd};
-        use super::super::fd::{ktest_open, ktest_user_path, sys_lseek, sys_openat, sys_read, sys_write};
+        use super::super::fd::{
+            ktest_open, ktest_user_path, sys_fstat, sys_lseek, sys_openat, sys_read, sys_write, sys_writev,
+        };
+        use super::super::io::{sys_copy_file_range, sys_pwrite64, sys_sendfile};
         use super::super::lock::sys_fcntl;
+        use super::super::meta::{sys_fchmod, sys_ftruncate};
         use super::super::ns::sys_readlinkat;
         use super::super::pipe::sys_pipe2;
+        use super::super::sys::sys_fstatfs;
         use super::sys_memfd_create;
         use crate::linux::process::current_cloexec;
         use crate::vfs::tmpfs;
@@ -822,12 +830,12 @@ crate::ktest!(
         in_test_process(move |_| {
             let base_quota = tmpfs::memfd_used_bytes();
 
-            // Invalid flags rejected before user pointer dereference.
+            // Invalid flags (and MFD_NOEXEC_SEAL | MFD_EXEC together) rejected
+            // before user pointer dereference.
             for bad_flags in [
                 general::MFD_HUGETLB,
                 general::MFD_HUGETLB | general::MFD_HUGE_2MB,
-                general::MFD_NOEXEC_SEAL,
-                general::MFD_EXEC,
+                general::MFD_NOEXEC_SEAL | general::MFD_EXEC,
                 1 << 20,
             ] {
                 kassert_eq!(sys_memfd_create(at::reg(0), bad_flags), e(errno::EINVAL));
@@ -853,7 +861,75 @@ crate::ktest!(
             kassert_eq!(sys_fcntl(fd_max, general::F_GETFL, 0), u64::from(OpenFlags::O_RDWR));
             kassert_eq!(sys_fcntl(fd_max, general::F_GET_SEALS, 0), u64::from(general::F_SEAL_SEAL));
             kassert_eq!(sys_fcntl(fd_max, general::F_ADD_SEALS, u64::from(general::F_SEAL_SHRINK)), e(errno::EPERM));
+            let stat_va = KTEST_USER_VA + 10240;
+            let read_stat = |fd: Fd| -> Result<general::stat, &'static str> {
+                kassert_eq!(sys_fstat(fd, at::reg(stat_va)), 0);
+                let mut raw = [0u8; size_of::<general::stat>()];
+                copy_from_user(&mut raw, stat_va).map_err(|_| "copy stat")?;
+                // SAFETY: `general::stat` is a 144-byte C POD struct with valid bit patterns.
+                Ok(unsafe { core::ptr::read_unaligned(raw.as_ptr().cast::<general::stat>()) })
+            };
+            let st_max = read_stat(fd_max)?;
+            kassert_eq!((st_max.st_mode & 0o7777, st_max.st_nlink, st_max.st_size), (0o777, 0, 0));
             kassert_eq!(sys_close(fd_max), 0);
+
+            // MFD_NOEXEC_SEAL (without MFD_ALLOW_SEALING): mode 0o666, nlink 0,
+            // preset F_SEAL_EXEC, allows further sealing, blocks exec chmod.
+            let noexec_name = ktest_user_path(1, b"noexec")?;
+            let noexec_fd: Fd = at::reg(sys_memfd_create(noexec_name, general::MFD_NOEXEC_SEAL));
+            kassert!(noexec_fd.raw() >= 3);
+            let st_noexec = read_stat(noexec_fd)?;
+            kassert_eq!((st_noexec.st_mode & 0o7777, st_noexec.st_nlink), (0o666, 0));
+            kassert_eq!(sys_fcntl(noexec_fd, general::F_GET_SEALS, 0), u64::from(general::F_SEAL_EXEC));
+            kassert_eq!(sys_fchmod(noexec_fd, at::reg(0o777)), e(errno::EPERM));
+            kassert_eq!(sys_fchmod(noexec_fd, at::reg(0o600)), 0);
+            kassert_eq!(read_stat(noexec_fd)?.st_mode & 0o7777, 0o600);
+            kassert_eq!(sys_fcntl(noexec_fd, general::F_ADD_SEALS, u64::from(general::F_SEAL_SHRINK)), 0);
+            kassert_eq!(
+                sys_fcntl(noexec_fd, general::F_GET_SEALS, 0),
+                u64::from(general::F_SEAL_EXEC | general::F_SEAL_SHRINK)
+            );
+            kassert_eq!(sys_close(noexec_fd), 0);
+
+            // MFD_EXEC: mode 0o777; preset F_SEAL_SEAL unless MFD_ALLOW_SEALING is also set.
+            let exec_locked: Fd = at::reg(sys_memfd_create(noexec_name, general::MFD_EXEC));
+            kassert!(exec_locked.raw() >= 3);
+            kassert_eq!(read_stat(exec_locked)?.st_mode & 0o7777, 0o777);
+            kassert_eq!(sys_fcntl(exec_locked, general::F_GET_SEALS, 0), u64::from(general::F_SEAL_SEAL));
+            kassert_eq!(sys_close(exec_locked), 0);
+            let exec_open: Fd = at::reg(sys_memfd_create(noexec_name, general::MFD_EXEC | general::MFD_ALLOW_SEALING));
+            kassert!(exec_open.raw() >= 3);
+            kassert_eq!(read_stat(exec_open)?.st_mode & 0o7777, 0o777);
+            kassert_eq!(sys_fcntl(exec_open, general::F_GET_SEALS, 0), 0);
+            kassert_eq!(sys_close(exec_open), 0);
+
+            // fstatfs on a memfd returns TMPFS_MAGIC with the memfd quota numbers.
+            let sfs_va = KTEST_USER_VA + 10752;
+            let read_statfs = |fd: Fd| -> Result<[u64; 15], &'static str> {
+                kassert_eq!(sys_fstatfs(fd, at::reg(sfs_va)), 0);
+                let mut raw = [0u8; 15 * 8];
+                copy_from_user(&mut raw, sfs_va).map_err(|_| "copy statfs")?;
+                let mut words = [0u64; 15];
+                for (dst, chunk) in words.iter_mut().zip(raw.as_chunks::<8>().0) {
+                    *dst = u64::from_ne_bytes(*chunk);
+                }
+                Ok(words)
+            };
+            {
+                let sfd: Fd = at::reg(sys_memfd_create(noexec_name, 0));
+                kassert!(sfd.raw() >= 3);
+                let before = read_statfs(sfd)?;
+                kassert_eq!(before[0], lumen_vfs::fs::StatFs::TMPFS);
+                kassert_eq!(before[1], P);
+                kassert!(before[2] >= before[3]);
+                let page_va = KTEST_USER_VA + 6144;
+                copy_to_user(page_va, &[0x5a; 4096]).map_err(|_| "copy page")?;
+                kassert_eq!(sys_write(sfd, at::reg(page_va), 4096), 4096);
+                let after = read_statfs(sfd)?;
+                kassert_eq!(after[0], lumen_vfs::fs::StatFs::TMPFS);
+                kassert!(after[3] < before[3]);
+                kassert_eq!(sys_close(sfd), 0);
+            }
 
             // Empty name and name containing '/' both succeed and report `/memfd:<name> (deleted)`.
             let readlink_buf = KTEST_USER_VA + 5120;
@@ -878,15 +954,27 @@ crate::ktest!(
             }
 
             // Reopen via `/proc/self/fd/<fd>`: shares data and seals, keeps `/memfd:<name> (deleted)`,
-            // O_RDONLY cannot F_ADD_SEALS (-EPERM) but can F_GET_SEALS, O_TRUNC respects F_SEAL_SHRINK.
+            // O_RDONLY cannot F_ADD_SEALS (-EPERM, checked before -EINVAL on bad bits) but can
+            // F_GET_SEALS, O_TRUNC respects F_SEAL_SHRINK (> 0 -> -EPERM; == 0 -> succeeds).
             let name_ptr = ktest_user_path(1, b"shared-memfd")?;
             let fd: Fd = at::reg(sys_memfd_create(name_ptr, general::MFD_ALLOW_SEALING));
             kassert!(fd.raw() >= 3);
+            let proc_path = ktest_user_path(2, format!("/proc/self/fd/{}", fd.raw()).as_bytes())?;
+            // O_TRUNC at size 0 under F_SEAL_SHRINK succeeds (no shrink occurs).
+            kassert_eq!(sys_fcntl(fd, general::F_ADD_SEALS, u64::from(general::F_SEAL_SHRINK)), 0);
+            let trunc_zero: Fd = at::reg(sys_openat(
+                Dirfd::Cwd,
+                proc_path,
+                OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_TRUNC),
+                at::reg(0),
+            ));
+            kassert!(trunc_zero.raw() >= 3);
+            kassert_eq!(sys_close(trunc_zero), 0);
+
             let data_ptr = KTEST_USER_VA + 6144;
             copy_to_user(data_ptr, b"hello memfd").map_err(|_| "copy data")?;
             kassert_eq!(sys_write(fd, at::reg(data_ptr), 11), 11);
 
-            let proc_path = ktest_user_path(2, format!("/proc/self/fd/{}", fd.raw()).as_bytes())?;
             let ro: Fd =
                 at::reg(sys_openat(Dirfd::Cwd, proc_path, OpenFlags::from_bits(OpenFlags::O_RDONLY), at::reg(0)));
             kassert!(ro.raw() >= 3);
@@ -896,10 +984,10 @@ crate::ktest!(
             kassert_eq!(sys_read(ro, at::reg(read_buf), 11), 11);
             copy_from_user(&mut got, read_buf).map_err(|_| "copy read")?;
             kassert_eq!(&got, b"hello memfd");
-            kassert_eq!(sys_fcntl(ro, general::F_GET_SEALS, 0), 0);
-            kassert_eq!(sys_fcntl(ro, general::F_ADD_SEALS, u64::from(general::F_SEAL_SHRINK)), e(errno::EPERM));
-            kassert_eq!(sys_fcntl(fd, general::F_ADD_SEALS, u64::from(general::F_SEAL_SHRINK)), 0);
             kassert_eq!(sys_fcntl(ro, general::F_GET_SEALS, 0), u64::from(general::F_SEAL_SHRINK));
+            kassert_eq!(sys_fcntl(ro, general::F_ADD_SEALS, u64::from(general::F_SEAL_GROW)), e(errno::EPERM));
+            // FMODE_WRITE (-EPERM) is checked before unknown seal bits (-EINVAL).
+            kassert_eq!(sys_fcntl(ro, general::F_ADD_SEALS, 1 << 20), e(errno::EPERM));
             // O_TRUNC through /proc/self/fd fails with -EPERM under F_SEAL_SHRINK when size > 0.
             kassert_eq!(
                 sys_openat(
@@ -910,7 +998,7 @@ crate::ktest!(
                 ),
                 e(errno::EPERM)
             );
-            // Unknown seal bit -> -EINVAL even when F_SEAL_SEAL is added later.
+            // Unknown seal bit is validated (-EINVAL) before the F_SEAL_SEAL check (-EPERM).
             kassert_eq!(sys_fcntl(fd, general::F_ADD_SEALS, u64::from(general::F_SEAL_SEAL)), 0);
             kassert_eq!(sys_fcntl(fd, general::F_ADD_SEALS, 1 << 20), e(errno::EINVAL));
             kassert_eq!(sys_fcntl(fd, general::F_ADD_SEALS, 0), e(errno::EPERM));
@@ -950,24 +1038,95 @@ crate::ktest!(
             kassert_eq!(sys_close(wfd), 0);
             drop(tmp);
 
-            // Unaligned-offset F_SEAL_GROW write through sys_write truncates at page floor.
-            let gname = ktest_user_path(1, b"unaligned-grow")?;
-            let gfd: Fd = at::reg(sys_memfd_create(gname, general::MFD_ALLOW_SEALING));
-            kassert!(gfd.raw() >= 3);
-            let big_va = sys_mmap(0, 2 * P, RW, PRIVATE | u64::from(general::MAP_ANONYMOUS), u64::MAX, 0);
+            // Linux v6.12 2 MiB large-folio F_SEAL_GROW table across pwrite64,
+            // write, writev, sendfile, copy_file_range, and O_APPEND.
+            const FOLIO: u64 = tmpfs::SHMEM_MAX_FOLIO_SIZE; // 2 MiB = 2_097_152
+            const FOUR_MIB: u64 = 2 * FOLIO;
+            let big_va = sys_mmap(0, FOUR_MIB, READ, PRIVATE | u64::from(general::MAP_ANONYMOUS), u64::MAX, 0);
             kassert!(big_va < (1u64 << 47));
-            let zeros = alloc::vec![0x11u8; 6500];
-            copy_to_user(big_va, &zeros).map_err(|_| "copy 6500")?;
-            kassert_eq!(sys_write(gfd, at::reg(big_va), 6500), 6500);
-            kassert_eq!(sys_fcntl(gfd, general::F_ADD_SEALS, u64::from(general::F_SEAL_GROW)), 0);
-            kassert_eq!(sys_lseek(gfd, 2000, general::SEEK_SET), 2000);
-            let pattern_5000 = alloc::vec![0x22u8; 5000];
-            copy_to_user(big_va, &pattern_5000).map_err(|_| "copy 5000")?;
-            // 2000 + 5000 = 7000 > 6500: page 0 (2000..4096 = 2096 bytes) fits, page 1 crosses EOF.
-            kassert_eq!(sys_write(gfd, at::reg(big_va), 5000), 2096);
-            kassert_eq!(sys_lseek(gfd, 0, general::SEEK_CUR), 4096);
-            kassert_eq!(sys_munmap(big_va, 2 * P), 0);
-            kassert_eq!(sys_close(gfd), 0);
+
+            // Source memfd of 4 MiB (sparse, zero frames allocated) for sendfile & copy_file_range.
+            let src_name = ktest_user_path(1, b"grow-src")?;
+            let src_fd: Fd = at::reg(sys_memfd_create(src_name, 0));
+            kassert!(src_fd.raw() >= 3);
+            kassert_eq!(sys_ftruncate(src_fd, FOUR_MIB), 0);
+
+            let gname = ktest_user_path(2, b"grow-table")?;
+            let cases: &[(u64, u64, u64, Result<u64, u32>)] = &[
+                (4196, 0, 8192, Err(errno::EPERM)),
+                (12388, 0, 16384, Err(errno::EPERM)),
+                (FOLIO + 100, 0, FOUR_MIB, Ok(FOLIO)),
+                (FOLIO + 100, 4096, FOUR_MIB, Ok(FOLIO - 4096)),
+            ];
+            let iov_va = KTEST_USER_VA + 12288;
+            let off_in_va = KTEST_USER_VA + 12352;
+            let off_out_va = KTEST_USER_VA + 12360;
+            for &(file_size, off, len, expected) in cases {
+                let want = match expected {
+                    Ok(n) => n,
+                    Err(code) => e(code),
+                };
+                let gfd: Fd = at::reg(sys_memfd_create(gname, general::MFD_ALLOW_SEALING));
+                kassert!(gfd.raw() >= 3);
+                kassert_eq!(sys_ftruncate(gfd, file_size), 0);
+                kassert_eq!(sys_fcntl(gfd, general::F_ADD_SEALS, u64::from(general::F_SEAL_GROW)), 0);
+
+                // pwrite64
+                kassert_eq!(sys_pwrite64(gfd, at::reg(big_va), len, off), want);
+                // write
+                kassert_eq!(sys_lseek(gfd, off, general::SEEK_SET), off);
+                kassert_eq!(sys_write(gfd, at::reg(big_va), len), want);
+                // writev (split across two iovecs so the whole request spans both)
+                let split = 2048u64;
+                let mut iovs = [0u8; 32];
+                iovs[0..8].copy_from_slice(&big_va.to_ne_bytes());
+                iovs[8..16].copy_from_slice(&split.to_ne_bytes());
+                iovs[16..24].copy_from_slice(&(big_va + split).to_ne_bytes());
+                iovs[24..32].copy_from_slice(&(len - split).to_ne_bytes());
+                copy_to_user(iov_va, &iovs).map_err(|_| "copy iovs")?;
+                kassert_eq!(sys_lseek(gfd, off, general::SEEK_SET), off);
+                kassert_eq!(sys_writev(gfd, at::reg(iov_va), 2), want);
+                // sendfile
+                copy_to_user(off_in_va, &0i64.to_ne_bytes()).map_err(|_| "copy sf off")?;
+                kassert_eq!(sys_lseek(gfd, off, general::SEEK_SET), off);
+                kassert_eq!(sys_sendfile(gfd, src_fd, at::reg(off_in_va), len), want);
+                // copy_file_range (same DevId::MEMFD superblock)
+                copy_to_user(off_in_va, &0i64.to_ne_bytes()).map_err(|_| "copy cfr in")?;
+                copy_to_user(off_out_va, &(off as i64).to_ne_bytes()).map_err(|_| "copy cfr out")?;
+                kassert_eq!(sys_copy_file_range(src_fd, at::reg(off_in_va), gfd, at::reg(off_out_va), len, 0), want);
+                kassert_eq!(read_stat(gfd)?.st_size as u64, file_size);
+                kassert_eq!(sys_close(gfd), 0);
+            }
+
+            // Unaligned offset straddling the 2 MiB boundary + O_APPEND under F_SEAL_GROW.
+            {
+                let gfd: Fd = at::reg(sys_memfd_create(gname, general::MFD_ALLOW_SEALING));
+                kassert!(gfd.raw() >= 3);
+                kassert_eq!(sys_ftruncate(gfd, FOLIO + 100), 0);
+                let fill = [0x11u8; 100];
+                let fill_va = KTEST_USER_VA + 6144;
+                copy_to_user(fill_va, &fill).map_err(|_| "copy fill")?;
+                kassert_eq!(sys_pwrite64(gfd, at::reg(fill_va), 100, FOLIO), 100);
+                kassert_eq!(sys_fcntl(gfd, general::F_ADD_SEALS, u64::from(general::F_SEAL_GROW)), 0);
+                kassert_eq!(sys_lseek(gfd, FOLIO - 2000, general::SEEK_SET), FOLIO - 2000);
+                kassert_eq!(sys_write(gfd, at::reg(big_va), 4096), 2000);
+                kassert_eq!(sys_lseek(gfd, 0, general::SEEK_CUR), FOLIO);
+                // O_APPEND write and pwrite64 both fail with -EPERM under F_SEAL_GROW.
+                let gproc = ktest_user_path(3, format!("/proc/self/fd/{}", gfd.raw()).as_bytes())?;
+                let app: Fd = at::reg(sys_openat(
+                    Dirfd::Cwd,
+                    gproc,
+                    OpenFlags::from_bits(OpenFlags::O_RDWR | OpenFlags::O_APPEND),
+                    at::reg(0),
+                ));
+                kassert!(app.raw() >= 3);
+                kassert_eq!(sys_write(app, at::reg(fill_va), 16), e(errno::EPERM));
+                kassert_eq!(sys_pwrite64(app, at::reg(fill_va), 16, 0), e(errno::EPERM));
+                kassert_eq!(sys_close(app), 0);
+                kassert_eq!(sys_close(gfd), 0);
+            }
+            kassert_eq!(sys_close(src_fd), 0);
+            kassert_eq!(sys_munmap(big_va, FOUR_MIB), 0);
 
             // All memfds closed: internal memfd quota returns to baseline.
             kassert_eq!(tmpfs::memfd_used_bytes(), base_quota);
@@ -980,13 +1139,16 @@ crate::ktest!(
     fn mem_memfd_seals_mmap_mprotect_and_future_write() {
         // #597: F_SEAL_WRITE requires writable_vmas == 0 (even read-only shared
         // mappings of a writable fd block it with -EBUSY, with no partial seal
-        // applied), strips may_write on post-seal shared mappings so mprotect
-        // gives -EACCES, keeps MAP_PRIVATE writable; F_SEAL_FUTURE_WRITE allows
-        // existing mappings, blocks writes/MADV_REMOVE/new writable mappings.
-        use super::super::at;
-        use super::super::fd::{ktest_user_path, sys_lseek, sys_read, sys_write};
+        // applied; O_RDONLY reopen shared mappings do NOT block it), strips
+        // may_write on post-seal shared mappings so mprotect gives -EACCES and
+        // they do not block a subsequent F_SEAL_WRITE, keeps MAP_PRIVATE
+        // writable; F_SEAL_FUTURE_WRITE allows existing mappings, blocks
+        // writes/MADV_REMOVE/new writable mappings; F_SEAL_EXEC expands on exec
+        // memfds (blocked by writable mappings) and stays standalone on non-exec.
+        use super::super::at::{self, Dirfd};
+        use super::super::fd::{ktest_user_path, sys_lseek, sys_openat, sys_read, sys_write};
         use super::super::lock::sys_fcntl;
-        use super::super::meta::sys_ftruncate;
+        use super::super::meta::{sys_fchmod, sys_ftruncate};
         use super::sys_memfd_create;
 
         in_test_process(|_| {
@@ -1028,6 +1190,22 @@ crate::ktest!(
             kassert_eq!(sys_munmap(post_ro, P), 0);
             kassert_eq!(sys_close(fd), 0);
 
+            // A MAP_SHARED mapping through an O_RDONLY reopen does NOT block F_SEAL_WRITE.
+            let ro_name = ktest_user_path(1, b"ro-reopen-map")?;
+            let rw_fd: Fd = at::reg(sys_memfd_create(ro_name, general::MFD_ALLOW_SEALING));
+            kassert!(rw_fd.raw() >= 3);
+            kassert_eq!(sys_ftruncate(rw_fd, P), 0);
+            let proc_path = ktest_user_path(2, format!("/proc/self/fd/{}", rw_fd.raw()).as_bytes())?;
+            let ro_fd: Fd =
+                at::reg(sys_openat(Dirfd::Cwd, proc_path, OpenFlags::from_bits(OpenFlags::O_RDONLY), at::reg(0)));
+            kassert!(ro_fd.raw() >= 3);
+            let ro_reopen_map = map(P, READ, SHARED, ro_fd, 0)?;
+            kassert_eq!(sys_fcntl(rw_fd, general::F_ADD_SEALS, u64::from(general::F_SEAL_WRITE)), 0);
+            kassert_eq!(sys_mprotect(ro_reopen_map, P, RW), e(errno::EACCES));
+            kassert_eq!(sys_munmap(ro_reopen_map, P), 0);
+            kassert_eq!(sys_close(ro_fd), 0);
+            kassert_eq!(sys_close(rw_fd), 0);
+
             // F_SEAL_FUTURE_WRITE: succeeds with existing shared mappings, keeps them
             // usable (incl. mprotect on pre-seal mapping), blocks writes, MADV_REMOVE,
             // and new writable shared mappings (stripping may_write on new RO ones).
@@ -1061,24 +1239,140 @@ crate::ktest!(
             let post_ro = map(P, READ, SHARED, ffd, 0)?;
             kassert_eq!(sys_mprotect(post_ro, P, RW), e(errno::EACCES));
 
-            kassert_eq!(sys_munmap(post_ro, P), 0);
+            // Once pre-seal mappings are unmapped, the stripped post-seal RO shared
+            // mapping (and the earlier refused RW mmap) must NOT block F_SEAL_WRITE.
             kassert_eq!(sys_munmap(pre_ro, P), 0);
             kassert_eq!(sys_munmap(pre_rw, P), 0);
+            kassert_eq!(sys_fcntl(ffd, general::F_ADD_SEALS, u64::from(general::F_SEAL_WRITE)), 0);
+            kassert_eq!(sys_munmap(post_ro, P), 0);
             kassert_eq!(sys_close(ffd), 0);
+
+            // F_SEAL_EXEC on executable (0o777) memfd implies WRITE and hits -EBUSY
+            // with a live writable shared mapping; on non-exec (0o666) memfd it
+            // succeeds alongside a writable shared mapping and adds only F_SEAL_EXEC.
+            let ename = ktest_user_path(1, b"exec-mmap")?;
+            let efd: Fd = at::reg(sys_memfd_create(ename, general::MFD_ALLOW_SEALING));
+            kassert!(efd.raw() >= 3);
+            kassert_eq!(sys_ftruncate(efd, P), 0);
+            let emap = map(P, RW, SHARED, efd, 0)?;
+            kassert_eq!(sys_fcntl(efd, general::F_ADD_SEALS, u64::from(general::F_SEAL_EXEC)), e(errno::EBUSY));
+            kassert_eq!(sys_fcntl(efd, general::F_GET_SEALS, 0), 0);
+            kassert_eq!(sys_munmap(emap, P), 0);
+            kassert_eq!(sys_fcntl(efd, general::F_ADD_SEALS, u64::from(general::F_SEAL_EXEC)), 0);
+            let all_exec_seals = general::F_SEAL_EXEC
+                | general::F_SEAL_SHRINK
+                | general::F_SEAL_GROW
+                | general::F_SEAL_WRITE
+                | general::F_SEAL_FUTURE_WRITE;
+            kassert_eq!(sys_fcntl(efd, general::F_GET_SEALS, 0), u64::from(all_exec_seals));
+            kassert_eq!(sys_fchmod(efd, at::reg(0o666)), e(errno::EPERM));
+            kassert_eq!(sys_fchmod(efd, at::reg(0o755)), 0);
+            kassert_eq!(sys_close(efd), 0);
+
+            let nefd: Fd = at::reg(sys_memfd_create(ename, general::MFD_ALLOW_SEALING));
+            kassert!(nefd.raw() >= 3);
+            kassert_eq!(sys_ftruncate(nefd, P), 0);
+            kassert_eq!(sys_fchmod(nefd, at::reg(0o666)), 0);
+            let nemap = map(P, RW, SHARED, nefd, 0)?;
+            kassert_eq!(sys_fcntl(nefd, general::F_ADD_SEALS, u64::from(general::F_SEAL_EXEC)), 0);
+            kassert_eq!(sys_fcntl(nefd, general::F_GET_SEALS, 0), u64::from(general::F_SEAL_EXEC));
+            kassert_eq!(sys_fchmod(nefd, at::reg(0o766)), e(errno::EPERM));
+            kassert_eq!(sys_munmap(nemap, P), 0);
+            kassert_eq!(sys_close(nefd), 0);
             Ok(())
         })?
     }
 );
 
 crate::ktest!(
+    fn mem_memfd_mmap_blocks_seal_write_deterministically() {
+        // #597: deterministic seam after `try_add_writable_mapping` returns
+        // `Writable` and before `map_locked`/`sync_writable_vmas`: calling
+        // `add_seals(WRITE)` inside the seam must return `Err(Busy)`, then
+        // `mmap` succeeds with seals still `NONE`; if `map_locked` fails, the
+        // tentative count rolls back to 0 so `add_seals(WRITE)` succeeds.
+        use crate::mm::user_vm::{AddressSpace, MapLock, MappedFile, Sharing, UserVmError};
+        use crate::vfs::tmpfs::{self, MemfdSealing, Seals};
+        use lumen_vfs::{OpenFile, VfsError};
+        use lumen_vm::{MapPlace, Prot};
+
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let inode = tmpfs::new_memfd(b"det-race", MemfdSealing::AllowSealing).map_err(|_| "new_memfd")?;
+        inode.truncate(P).map_err(|_| "truncate")?;
+        let path = tmpfs::memfd_path(&*inode).ok_or("memfd_path")?;
+        let of = OpenFile::<crate::vfs::KernelVfsLock<u64>>::new_unchecked_flags(
+            Arc::clone(&inode),
+            path,
+            OpenFlags::from_bits(OpenFlags::O_RDWR),
+        )
+        .map_err(|_| "openfile")?;
+
+        // 1. Success path: seal attempt inside the seam sees Busy; mmap lands and seals stay NONE.
+        let mut hook_res = None;
+        let va = space
+            .mmap_file_with_seal_hook(
+                MapPlace::Hint(None),
+                P,
+                Prot::READ | Prot::WRITE,
+                MappedFile::of(&of, true),
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+                || {
+                    hook_res = Some(tmpfs::add_seals(&*inode, Seals::WRITE));
+                },
+            )
+            .map_err(|_| "mmap_file_with_seal_hook")?;
+        kassert_eq!(hook_res, Some(Err(VfsError::Busy)));
+        kassert_eq!(tmpfs::get_seals(&*inode), Ok(Seals::NONE));
+        let tmp = tmpfs::as_tmpfs(&*inode).ok_or("TmpfsInode")?;
+        kassert_eq!(tmp.mappers().writable_vmas(), 1);
+
+        // 2. Failure rollback path: collide via FixedNoReplace on `va` after
+        // `try_add_writable_mapping` raises the tentative count; unmap `va` first
+        // and place an anonymous mapping at `va` so `writable_vmas` starts at 0.
+        space.munmap(va, P).map_err(|_| "munmap")?;
+        kassert_eq!(tmp.mappers().writable_vmas(), 0);
+        let blocker = space
+            .mmap_anon(
+                va,
+                P,
+                Prot::READ,
+                u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS | general::MAP_FIXED_NOREPLACE),
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "blocker")?;
+        let mut rollback_hook_res = None;
+        let failed = space.mmap_file_with_seal_hook(
+            MapPlace::FixedNoReplace(blocker),
+            P,
+            Prot::READ | Prot::WRITE,
+            MappedFile::of(&of, true),
+            0,
+            Sharing::Shared,
+            MapLock::UNLIMITED,
+            || {
+                rollback_hook_res = Some(tmpfs::add_seals(&*inode, Seals::WRITE));
+            },
+        );
+        kassert_eq!(failed, Err(UserVmError::Vm(lumen_vm::VmError::Exists)));
+        kassert_eq!(rollback_hook_res, Some(Err(VfsError::Busy)));
+        kassert_eq!(tmp.mappers().writable_vmas(), 0);
+        kassert_eq!(tmpfs::add_seals(&*inode, Seals::WRITE), Ok(()));
+        space.teardown();
+        Ok(())
+    }
+);
+
+crate::ktest!(
     fn mem_memfd_seal_write_races_mmap_atomically() {
-        // #597: concurrent mmap(MAP_SHARED|PROT_WRITE) and F_ADD_SEALS(F_SEAL_WRITE)
-        // on the same memfd can never both succeed (mmap raises writable_vmas
-        // under Lock 1 before checking seals under Lock 4; F_ADD_SEALS checks
-        // writable_vmas under Lock 4).
+        // #597: SMP smoke test for concurrent mmap(MAP_SHARED|PROT_WRITE) and
+        // F_ADD_SEALS(F_SEAL_WRITE) on the same memfd (never both succeed; see
+        // `mem_memfd_mmap_blocks_seal_write_deterministically` for the
+        // deterministic seam check).
         use crate::mm::user_vm::{AddressSpace, MapLock, MappedFile, Sharing};
         use crate::sched;
-        use crate::vfs::tmpfs::{self, Seals, TmpfsInode};
+        use crate::vfs::tmpfs::{self, MemfdSealing, Seals};
         use core::sync::atomic::{AtomicBool, AtomicU8, Ordering};
         use lumen_vfs::OpenFile;
         use lumen_vm::{MapPlace, Prot};
@@ -1090,8 +1384,9 @@ crate::ktest!(
         let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
 
         for round in 0..ROUNDS {
-            let (inode, path) = tmpfs::new_memfd(b"race", true).map_err(|_| "new_memfd")?;
+            let inode = tmpfs::new_memfd(b"race", MemfdSealing::AllowSealing).map_err(|_| "new_memfd")?;
             inode.truncate(P).map_err(|_| "truncate")?;
+            let path = tmpfs::memfd_path(&*inode).ok_or("memfd_path")?;
             let of = OpenFile::<crate::vfs::KernelVfsLock<u64>>::new_unchecked_flags(
                 Arc::clone(&inode),
                 path,
@@ -1156,7 +1451,7 @@ crate::ktest!(
                     space.munmap(va, P).map_err(|_| "munmap")?;
                 }
                 (Err(crate::mm::user_vm::UserVmError::Permission), 1) => {
-                    // F_SEAL_WRITE won; mmap returned EPERM and undid its tentative count.
+                    // F_SEAL_WRITE won; mmap returned EPERM without raising writable_vmas.
                     kassert_eq!(tmpfs::get_seals(&*inode), Ok(Seals::WRITE));
                 }
                 (Ok(va), 1) => {
@@ -1168,7 +1463,7 @@ crate::ktest!(
                 }
                 _ => return Err("unexpected race outcome"),
             }
-            let tmp = inode.as_any().and_then(|a| a.downcast_ref::<TmpfsInode>()).ok_or("TmpfsInode")?;
+            let tmp = tmpfs::as_tmpfs(&*inode).ok_or("TmpfsInode")?;
             kassert_eq!(tmp.mappers().writable_vmas(), 0);
         }
         space.teardown();
