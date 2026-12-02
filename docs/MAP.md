@@ -606,10 +606,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `inotify_proc_sys_limits_and_ram_scaling`),
   and `vfs/procfs.rs` (#635: `FileObj::ProcSeq` owns a `ReadSequence` per
   open file description, shared by dup/fork/SCM_RIGHTS. The first non-empty
-  read generates content; reads at the last read's end reuse it, any other
-  offset (including zero) regenerates it; empty reads do nothing. Last close
-  frees it. Fallible formatting returns ENOMEM; retained capacity is budgeted
-  to min(RAM/64, 16 MiB), with counted per-call fallback on overflow. Sysctls
+  read generates content; offset zero always regenerates, nonzero reads at
+  the last read's end reuse it; empty reads do nothing. EOF and last close
+  free content. EOF retains its position. Lock 0a spans read/readv, and
+  EFAULT rewinds read_pos along with f_pos. Fallible formatting returns ENOMEM; retained capacity is budgeted
+  to min(RAM/64, 16 MiB), with warned/counted per-call fallback on overflow (`LumenProcSnapshotFallbacks`). Sysctls
   generate per read. Scalar/vector/positional reads and file transfers use
   `KernelFile::read_at`; regressions `procfs_meminfo_read_sequence_is_consistent`,
   `procfs_snapshot_budget_and_allocation_failure`, and
@@ -628,7 +629,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `lstat`/lookup/readdir succeeding while `readlink`/follow return `-ENOENT`,
   and held link after reap returning `-EACCES`, #537, #549; `mounts`: an errored
   ext4 volume
-  `ro,errors=remount-ro`, `format_mounts_of`, #349; `/proc/<pid>/maps` from
+  `ro,errors=remount-ro`, `try_format_mounts_of`, #349; `/proc/<pid>/maps` from
   `AddressSpace::try_format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/statm`
   from `process::try_process_statm` (`AddressSpace::statm` + `Statm::Display`,
   zeroed for zombies, #598); `/proc/<pid>/exe`
@@ -695,7 +696,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Process::rlimit_checked` (`Rlimit`, `RlimitKind`), with `Process::nofile_soft`
   (bounding fd allocation and `poll`'s `nfds`, #435), `Process::vm_limits`,
   `Process::fsize_soft` and `Process::memlock_soft` (#598)),
-  `lookup`/`lookup_thread`/`lookup_task_process`/`process_statm` (#598), `fork_current`, `de_thread` (#381, #382),
+  `lookup`/`lookup_thread`/`lookup_task_process`/`try_process_statm` (#598), `fork_current`, `de_thread` (#381, #382),
   `register_current` and `take_current` (a run's takedown in the design's
   exit order: detach, unlink, release `mm`/`files`/`fs`, then the tree, its
   `NoMem` retried), `install_current_fd`/`insert_current_fd`/

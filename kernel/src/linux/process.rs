@@ -237,8 +237,16 @@ impl KernelFile {
     /// Procfs callers must release the offset lock before entering here.
     pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         match &self.obj {
-            Some(FileObj::ProcSeq(seq)) => seq.read(&**self.inode(), offset, buf),
+            Some(FileObj::ProcSeq(seq)) => seq.read(offset, buf),
             _ => self.inode().read_at(offset, buf),
+        }
+    }
+
+    /// Hold procfs Lock 0a across every chunk/span and copy-out of read/readv.
+    pub(crate) fn read_sequence(&self) -> Option<crate::vfs::procfs::SequenceRead<'_>> {
+        match &self.obj {
+            Some(FileObj::ProcSeq(seq)) => Some(seq.lock()),
+            _ => None,
         }
     }
 
@@ -597,6 +605,7 @@ impl Cwd {
         Ok(Self { guard, path: Arc::from(path) })
     }
 
+    /// Underlying inode; description-aware reads must use [`KernelFile::read_at`].
     pub fn inode(&self) -> &Arc<dyn VfsInode> {
         self.guard.inode()
     }
@@ -2453,19 +2462,17 @@ pub fn process_maps(pid: u32) -> Option<Vec<u8>> {
     Some(space.map_or_else(Vec::new, |space| space.format_maps()))
 }
 
+/// Fallible maps text: NoEnt if absent, NoMem on allocation failure.
+/// Zombies without an mm return empty text; all process locks are released.
 pub fn try_process_maps(pid: u32) -> Result<Vec<u8>, VfsError> {
     let space = active(pid).ok_or(VfsError::NoEnt)?.address_space();
     space.map_or_else(|| Ok(Vec::new()), |space| space.try_format_maps())
 }
 
-pub fn try_process_statm(pid: u32) -> Result<Vec<u8>, VfsError> {
-    use core::fmt::Write;
-    let statm = active(pid).ok_or(VfsError::NoEnt)?.address_space().map(|s| s.statm()).unwrap_or_default();
-    let mut out = alloc::string::String::new();
-    // Seven usize fields, spaces and newline; reserve before formatting.
-    out.try_reserve(7 * 20 + 7).map_err(|_| VfsError::NoMem)?;
-    let _ = write!(out, "{statm}");
-    Ok(out.into_bytes())
+/// Page counts for statm; NoEnt if absent. Zombies without an mm report zeros.
+/// This query does not allocate; formatting allocation errors belong to procfs.
+pub fn try_process_statm(pid: u32) -> Result<crate::mm::user_vm::Statm, VfsError> {
+    Ok(active(pid).ok_or(VfsError::NoEnt)?.address_space().map(|s| s.statm()).unwrap_or_default())
 }
 
 /// The kernel thread `pid`'s leader runs on (its id in `sched::threads()`,
@@ -5663,6 +5670,50 @@ crate::ktest!(
             })?;
             child.join()??;
             kassert_eq!(sched::pending_user_exits(), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn procfs_sequence_serializes_positional_contenders() {
+        use crate::kassert_eq;
+        in_test_process(|_| {
+            let file = open_kernel_file(b"/proc/version", OpenFlags::O_RDONLY, 0).map_err(|_| "open version")?;
+            let fd = install_current_fd(file, false).map_err(|_| "install version")? as u64;
+            let file = current_file(fd as i32).ok_or("version fd")?;
+            let mut expected = [0; 2];
+            kassert_eq!(file.read_at(0, &mut expected), Ok(2));
+            for vector in [false, true] {
+                kassert_eq!(hazard_call(general::__NR_lseek, fd, 0, 0, 0), 0);
+                let got = position_race(
+                    &file,
+                    position_window::Point::ReadCopy,
+                    move |_| {
+                        if !vector {
+                            return hazard_read(fd, KTEST_USER_VA, 2);
+                        }
+                        let iov = KTEST_USER_VA + 8192;
+                        for i in 0..2u64 {
+                            crate::user::copy_to_user(iov + i * 16, &(KTEST_USER_VA + i).to_ne_bytes())
+                                .map_err(|_| "iov base")?;
+                            crate::user::copy_to_user(iov + i * 16 + 8, &1u64.to_ne_bytes()).map_err(|_| "iov len")?;
+                        }
+                        kassert_eq!(hazard_call(general::__NR_readv, fd, iov, 2, 0), 2);
+                        let mut bytes = alloc::vec![0; 2];
+                        crate::user::copy_from_user(&mut bytes, KTEST_USER_VA).map_err(|_| "readv bytes")?;
+                        Ok(bytes)
+                    },
+                    move |_| {
+                        let va = KTEST_USER_VA + 4096;
+                        kassert_eq!(hazard_call(general::__NR_pread64, fd, va, 1, 1), 1);
+                        let mut bytes = alloc::vec![0; 1];
+                        crate::user::copy_from_user(&mut bytes, va).map_err(|_| "pread bytes")?;
+                        Ok(bytes)
+                    },
+                )?;
+                kassert_eq!(got.as_slice(), &[expected[0], expected[1], expected[1]]);
+            }
             Ok(())
         })?
     }

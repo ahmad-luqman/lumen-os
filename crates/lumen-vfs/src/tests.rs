@@ -5506,6 +5506,7 @@ fn list_mounts_and_mounts_with_fs_ask_the_filesystems_after_releasing_lock9() {
     };
     let expected = vec![info(DevId::ROOT, "ext4", "/", false, false), info(DevId::TMPFS, "tmpfs", "/mnt", true, false)];
     assert_eq!(env.list_mounts(), expected);
+    assert_eq!(env.try_list_mounts().unwrap(), env.list_mounts());
     let mounts = env.mounts_with_fs();
     let rows: Vec<MountInfo> = mounts.iter().map(|(row, _)| row.clone()).collect();
     assert_eq!(rows, expected);
@@ -5517,6 +5518,7 @@ fn list_mounts_and_mounts_with_fs_ask_the_filesystems_after_releasing_lock9() {
     root_fs.errored.store(true, Ordering::Release);
     let errored = vec![info(DevId::ROOT, "ext4", "/", true, true), info(DevId::TMPFS, "tmpfs", "/mnt", true, false)];
     assert_eq!(env.list_mounts(), errored);
+    assert_eq!(env.try_list_mounts().unwrap(), env.list_mounts());
     let rows: Vec<MountInfo> = env.mounts_with_fs().into_iter().map(|(row, _)| row).collect();
     assert_eq!(rows, errored);
 }

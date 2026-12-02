@@ -2736,6 +2736,7 @@ impl AddressSpace {
         self.try_format_maps().expect("test maps formatting")
     }
 
+    /// Format maps; NoMem means allocation failure (partial output is discarded).
     pub fn try_format_maps(&self) -> Result<Vec<u8>, lumen_vfs::VfsError> {
         use lumen_vm::maps::{FileInfo, MapsLayout};
         let mut out = Vec::new();

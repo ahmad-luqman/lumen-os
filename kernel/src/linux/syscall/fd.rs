@@ -74,7 +74,11 @@ pub(super) fn checked_len(n: usize, want: usize) -> Result<usize, VfsError> {
 /// it: `(where it began, where it ended)`. Under the offset's lock across
 /// the `read_at` where [`offset_lock_across_read`] allows; else from a
 /// snapshot of the offset, moved after only if nothing moved it meanwhile.
-fn read_chunk(file: &KernelFile, kbuf: &mut [u8]) -> Result<(u64, u64), VfsError> {
+fn read_chunk(
+    file: &KernelFile,
+    kbuf: &mut [u8],
+    sequence: &mut Option<crate::vfs::procfs::SequenceRead<'_>>,
+) -> Result<(u64, u64), VfsError> {
     if offset_lock_across_read(&**file.inode()) {
         let mut off = file.offset.lock();
         let pos = *off;
@@ -85,7 +89,11 @@ fn read_chunk(file: &KernelFile, kbuf: &mut [u8]) -> Result<(u64, u64), VfsError
     let pos = *file.offset.lock();
     #[cfg(feature = "ktest")]
     process::position_window::hold(file, process::position_window::Point::Snapshot);
-    let end = pos.saturating_add(checked_len(file.read_at(pos, kbuf)?, kbuf.len())? as u64);
+    let n = match sequence {
+        Some(seq) => seq.read(pos, kbuf)?,
+        None => file.read_at(pos, kbuf)?,
+    };
+    let end = pos.saturating_add(checked_len(n, kbuf.len())? as u64);
     let mut off = file.offset.lock();
     // Defensive under Lock 0: no other position-based call can move it.
     debug_assert_eq!(*off, pos, "procfs offset changed under Lock 0");
@@ -101,7 +109,12 @@ fn read_chunk(file: &KernelFile, kbuf: &mut [u8]) -> Result<(u64, u64), VfsError
 /// has one (a regular file, procfs file or directory). A chunk the copy
 /// refuses is given back; the equality guard remains necessary for devices,
 /// whose offset another call can move without Lock 0.
-pub(super) fn read_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<u64, u32> {
+fn read_file(
+    file: &KernelFile,
+    user_buf: u64,
+    count: u64,
+    sequence: &mut Option<crate::vfs::procfs::SequenceRead<'_>>,
+) -> Result<u64, u32> {
     if file.inode().inode_type() == InodeType::Dir {
         return Err(errno::EISDIR);
     }
@@ -118,7 +131,7 @@ pub(super) fn read_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<
         let Some(addr) = user_buf.checked_add(done as u64) else {
             return partial(done, errno::EFAULT);
         };
-        let (pos, end) = match read_chunk(file, &mut kbuf[..want]) {
+        let (pos, end) = match read_chunk(file, &mut kbuf[..want], sequence) {
             Ok(range) => range,
             Err(e) => return partial(done, vfs(e)),
         };
@@ -132,6 +145,9 @@ pub(super) fn read_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<
             let mut off = file.offset.lock();
             if *off == end {
                 *off = pos;
+                if let Some(seq) = sequence {
+                    seq.rewind(pos);
+                }
             }
             return partial(done, errno::EFAULT);
         }
@@ -326,7 +342,9 @@ fn read(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     if file.inode().is_tty() {
         return read_tty(&file, buf.addr(), count);
     }
-    let n = read_file(&file, buf.addr(), count)?;
+    let mut sequence = file.read_sequence();
+    let n = read_file(&file, buf.addr(), count, &mut sequence)?;
+    drop(sequence);
     drop(_pos);
     if n > 0 {
         crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);
@@ -610,6 +628,7 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
             None => Ok(0),
         };
     }
+    let mut sequence = file.read_sequence();
     // Any other file: every span in turn, stopping at a short span: EOF,
     // or an error past a page boundary, which the next call returns if it
     // happens again (the page cache's short count, #321).
@@ -624,7 +643,7 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
             break;
         }
         let want = span.len.min(room as u64);
-        match read_file(&file, span.base, want) {
+        match read_file(&file, span.base, want, &mut sequence) {
             Ok(n) => {
                 total += n as usize;
                 if n < want {
@@ -637,6 +656,7 @@ fn readv(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
             }
         }
     }
+    drop(sequence);
     drop(_pos);
     if total > 0 {
         crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);

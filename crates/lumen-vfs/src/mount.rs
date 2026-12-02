@@ -13,6 +13,9 @@ use crate::fs::{FileSystem, VfsInode};
 use crate::fsnotify::{FsEvent, FsNotifyHooks};
 use crate::types::{DevId, Ino, InodeType};
 
+/// Filesystem references and mount paths copied under Lock 9.
+pub type MountSnapshot = Vec<(Arc<dyn FileSystem>, String)>;
+
 /// Summary of an active mount for `/proc/mounts` and the `mount` command.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MountInfo {
@@ -235,12 +238,21 @@ impl MountTable {
     /// Lock 9. As with [`snapshot_filesystems`](Self::snapshot_filesystems),
     /// if `umount` runs meanwhile, the caller may drop a filesystem's last
     /// reference.
-    pub fn snapshot_mounts(&self) -> Vec<(Arc<dyn FileSystem>, String)> {
-        let mut out = Vec::with_capacity(self.mounts.len() + usize::from(self.root.is_some()));
+    pub fn snapshot_mounts(&self) -> MountSnapshot {
+        self.try_snapshot_mounts().expect("mount snapshot allocation")
+    }
+
+    /// Snapshot mount references and paths; NoMem means allocation failure.
+    pub fn try_snapshot_mounts(&self) -> Result<MountSnapshot, VfsError> {
+        let mut out = Vec::new();
+        out.try_reserve_exact(self.mounts.len() + usize::from(self.root.is_some())).map_err(|_| VfsError::NoMem)?;
         for rec in self.root.iter().chain(self.mounts.values()) {
-            out.push((Arc::clone(&rec.fs), rec.mount_path.clone()));
+            let mut path = String::new();
+            path.try_reserve_exact(rec.mount_path.len()).map_err(|_| VfsError::NoMem)?;
+            path.push_str(&rec.mount_path);
+            out.push((Arc::clone(&rec.fs), path));
         }
-        out
+        Ok(out)
     }
 }
 
@@ -384,7 +396,7 @@ pub trait VfsCacheOps {
 ///
 /// Strict sub-order `MountTable -> DentryCache -> InodeCache`. Never holds
 /// any of the three across `FileSystem::root_inode()`, `read_only()` and
-/// `name()` (`fs_read_only`, `list_mounts`, `mounts_with_fs`),
+/// `name()` (`fs_read_only`, `list_mounts`, `try_list_mounts`, `mounts_with_fs`),
 /// `VfsInode::inode_type()` (`mount` asks its mountpoint's first), Locks
 /// 1–8, or the drop of an inode or filesystem `Arc` it lets go of (#320):
 /// the inodes `umount` evicts and the mountpoint it unmounts, a refused
@@ -536,19 +548,7 @@ impl<F: LockFamily> VfsTables<F> {
 
     /// Fallible snapshot for procfs generation; filesystem queries happen outside Lock 9.
     pub fn try_list_mounts(&self) -> Result<Vec<MountInfo>, VfsError> {
-        let mounts = {
-            let table = self.mounts.lock();
-            let mut out = Vec::new();
-            out.try_reserve_exact(table.mounts.len() + usize::from(table.root.is_some()))
-                .map_err(|_| VfsError::NoMem)?;
-            for rec in table.root.iter().chain(table.mounts.values()) {
-                let mut path = String::new();
-                path.try_reserve_exact(rec.mount_path.len()).map_err(|_| VfsError::NoMem)?;
-                path.push_str(&rec.mount_path);
-                out.push((Arc::clone(&rec.fs), path));
-            }
-            out
-        };
+        let mounts = self.mounts.lock().try_snapshot_mounts()?;
         let mut out = Vec::new();
         out.try_reserve_exact(mounts.len()).map_err(|_| VfsError::NoMem)?;
         for (fs, path) in mounts {

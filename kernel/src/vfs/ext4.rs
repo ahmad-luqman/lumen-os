@@ -10232,7 +10232,10 @@ crate::ktest!(
             let rows = m.tables.list_mounts();
             kassert!(rows.len() == 1 && rows[0].read_only && rows[0].errored);
             kassert_eq!(mode_cell(&m), Value::Text(String::from("ro,errors")));
-            kassert_eq!(crate::vfs::procfs::format_mounts_of(rows), "/dev/vda / ext4 ro,errors=remount-ro 0 0\n");
+            kassert_eq!(
+                crate::vfs::procfs::try_format_mounts_of(rows).map_err(|_| "format mounts")?,
+                "/dev/vda / ext4 ro,errors=remount-ro 0 0\n"
+            );
         }
         Ok(())
     }

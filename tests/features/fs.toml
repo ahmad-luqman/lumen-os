@@ -643,6 +643,6 @@ milestone = "M10"
 tests = ["ktest:lumen_kernel::vfs::procfs::pressure_meminfo_excludes_dirty_and_pinned_pages_from_available"]
 
 [[feature]]
-name = "Procfs per-open-description snapshots continue at read_pos, regenerate otherwise, share dup/fork/SCM_RIGHTS lifetime, free at last close, use fallible budgeted generation with per-call fallback; sysctls generate per read (#635)"
+name = "Procfs snapshots share dup, regenerate at offset zero and discontinuities, reuse nonzero continuations, release at EOF/close, use budgeted generation with per-call fallback; sysctls generate per read (#635)"
 milestone = "M10"
-tests = ["ktest:lumen_kernel::vfs::procfs::procfs_meminfo_read_sequence_is_consistent", "ktest:lumen_kernel::vfs::procfs::procfs_snapshot_budget_and_allocation_failure", "ktest:lumen_kernel::vfs::procfs::procfs_sysctl_reads_are_not_snapshots"]
+tests = ["ktest:lumen_kernel::vfs::procfs::procfs_meminfo_read_sequence_is_consistent", "ktest:lumen_kernel::vfs::procfs::procfs_snapshot_budget_and_allocation_failure", "ktest:lumen_kernel::vfs::procfs::procfs_sysctl_reads_are_not_snapshots", "ktest:lumen_kernel::vfs::procfs::procfs_empty_reset_and_eof_refund", "ktest:lumen_kernel::vfs::procfs::procfs_exited_status_does_not_charge", "ktest:lumen_kernel::linux::process::procfs_sequence_serializes_positional_contenders"]

@@ -245,6 +245,7 @@ fn pad(out: &mut Counted<'_>) {
 /// an anonymous one by `layout` (`[heap]`, `[stack]`) or `images` (each
 /// range's file as `image_file` shows it). Bytes, not text: a path is
 /// written as its bytes, UTF-8 or not.
+/// Returns Err on allocation failure; `out` may contain partial output.
 pub fn try_write_maps<'a, 'n, F, I, R>(
     out: &mut Vec<u8>,
     vmas: impl IntoIterator<Item = &'a Vma>,
