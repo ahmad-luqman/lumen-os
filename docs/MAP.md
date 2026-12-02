@@ -2224,13 +2224,22 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `merge-junit`, `junit_results` (which ignores `<skipped/>`) sees exactly one
   result per test; shared helpers `_require_runtime_rootfs`, `_runtime_guest`,
   `_run_driver`, `_record_runtime_metrics`, `_shutdown_and_fsck`, and
-  `_preserve_runtime_logs` (D2–D4)
-  plus `_assert_x86_64_elf` (D2, D4); feature rows in `tests/features/runtimes.toml`:
+  `_preserve_runtime_logs` (D1–D4)
+  plus `_assert_x86_64_elf` (D1, D2, D4); feature rows in `tests/features/runtimes.toml`:
   D2 `test_rustc_tiny_smoke` and `test_rustc_cargo_with_proc_macro` #604
   checking the pinned `rustc 1.83.0` version, one-file compilation, `/opt/m10/run.sh rust`,
   and a fresh offline locked build of the pinned workspace reporting proc-macro,
   vendor, build-script and thread results; ext4 cache/temp/target directories,
   shared metrics, the frame floor, log artifacts, `e2fsck` and persisted ELF checks;
+  D1 `test_go_run_smoke` and `test_go_build_goroutines_and_http` #603 use
+  those shared helpers for pinned Go 1.23.9 version/run/test/build and #581's
+  unchanged `/opt/m10/run.sh go` with its `file://` GOPROXY fixture and an
+  assertion on its saved `census.local/workload` test success line; D1's extra
+  program supplies printed WaitGroup/channel fanout and HTTP results and checks
+  NumCPU/GOMAXPROCS against guest SMP from Lumen's affinity mask; frame floors,
+  flat elapsed-time/version metrics, log artifacts and persisted report/ELF
+  checks after sync/e2fsck; sources, home and all caches live on ext4 in
+  `/work-go`, with per-step and driver watchdogs budgeted for shard 1.
   D3 `test_node_eval_smoke` and `test_node_v8_jit_libuv_http_and_npm` #605
   running `node --version`/`node -e`, `/opt/m10/run.sh node`, and a staged
   offline `npm install --install-links` (verified `Type: directory`) + `npm test

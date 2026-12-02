@@ -1451,6 +1451,14 @@ def _load_test_runtimes():
     return mod
 
 
+def test_go_driver_scales_step_watchdogs(monkeypatch):
+    mod = _load_test_runtimes()
+    monkeypatch.setenv("LUMEN_TIMEOUT_SCALE", "2")
+    script = mod._go_driver(full=True)
+    assert f"TERM {2 * mod._GO_STEP_TIMEOUT} go test" in script
+    assert f"QUIT {2 * mod._GO_STEP_TIMEOUT} ./main" in script
+
+
 def test_runtime_shard_assignment_and_merged_heavy_gate(tmp_path, monkeypatch):
     """Every `@pytest.mark.heavy` function in `test_runtimes.py` is mapped in
     `_RUNTIME_SHARDS`, runs on exactly one heavy shard (distributed across all
