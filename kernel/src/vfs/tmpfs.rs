@@ -20,7 +20,7 @@ use lumen_vfs::{
 };
 
 use crate::linux::general;
-use crate::mm::user_vm::Mappers;
+use crate::mm::user_vm::{Mappers, WritableReservation};
 use crate::sync::{SleepMutex, SleepMutexGuard};
 use crate::time;
 
@@ -37,10 +37,10 @@ pub const SHMEM_MAX_FOLIO_SIZE: u64 = 2 * 1024 * 1024;
 
 /// File seals stored on a regular `tmpfs` / `memfd` inode (`F_SEAL_*`).
 ///
-/// Ordinary `tmpfs` files and memfds created without `MFD_ALLOW_SEALING`
-/// (or `MFD_NOEXEC_SEAL`) start with [`Seals::SEAL`] set, so `F_GET_SEALS`
+/// Ordinary `tmpfs` files and memfds created without either `MFD_ALLOW_SEALING`
+/// or `MFD_NOEXEC_SEAL` start with [`Seals::SEAL`] set, so `F_GET_SEALS`
 /// reports it and `F_ADD_SEALS` returns `-EPERM`.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Seals(u32);
 
 impl Seals {
@@ -93,13 +93,13 @@ pub enum MemfdSealing {
 
 /// Outcome of checking write seals and reserving a tentative writable-VMA slot
 /// for a new `MAP_SHARED` mapping whose open description allows writing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum MmapSeal {
-    /// No write seal is active; `Mappers::writable_vmas` has been raised by 1
-    /// under Lock 4 so a concurrent `F_ADD_SEALS(F_SEAL_WRITE)` cannot race
-    /// ahead. The caller must release that tentative +1 once
-    /// `sync_writable_vmas` commits the permanent count (or on failure).
-    Writable,
+pub(crate) enum MmapSeal<'a> {
+    /// No write seal is active; carries the RAII [`WritableReservation`] that
+    /// raised `Mappers::writable_vmas` by 1 under Lock 4 so a concurrent
+    /// `F_ADD_SEALS(F_SEAL_WRITE)` cannot race ahead. Dropping it releases the
+    /// tentative `+1` once `sync_writable_vmas` commits the permanent count (or
+    /// on failure).
+    Writable(WritableReservation<'a>),
     /// A write seal is active and `!write_prot`; `writable_vmas` was not
     /// raised, and the caller must clear `may_write` so later
     /// `mprotect(PROT_WRITE)` returns `-EACCES`.
@@ -153,31 +153,23 @@ pub fn new_memfd(name: &[u8], sealing: MemfdSealing) -> Result<Arc<dyn VfsInode>
         MemfdSealing::AllowSealing => (0o777, Seals::NONE),
         MemfdSealing::NoExecSeal => (0o666, Seals::EXEC),
     };
-    let node = Node::File { seals, memfd_name: Some(path) };
-    let inode = TmpfsInode::new_child(&shared, node, mode, 0, true)?;
+    let node = Node::File(seals);
+    let inode = TmpfsInode::new_child(&shared, node, mode, 0, true, Some(path))?;
     Ok(inode as Arc<dyn VfsInode>)
 }
 
 /// If `inode` is a `memfd_create` inode, return its `/memfd:<name>` display path
-/// (without ` (deleted)`). Lock-free for all non-memfd inodes.
+/// (without ` (deleted)`). Always lock-free.
 pub fn memfd_path(inode: &dyn VfsInode) -> Option<Arc<[u8]>> {
-    let tmp = as_tmpfs(inode)?;
-    if tmp.shared.dev != DevId::MEMFD {
-        return None;
-    }
-    match &tmp.meta.lock().node {
-        Node::File { memfd_name, .. } => memfd_name.clone(),
-        _ => None,
-    }
+    as_tmpfs(inode)?.memfd_name.clone()
 }
 
 /// Filesystem statistics for the unmounted kernel-internal `memfd` tmpfs
-/// (`DevId::MEMFD`), reporting `TMPFS_MAGIC` (`0x01021994`) with its quota
-/// numbers.
+/// (`DevId::MEMFD`), matching Linux v6.12 `shmem_statfs` on the `SB_KERNMOUNT`
+/// internal shm mount: `TMPFS_MAGIC` (`0x01021994`) with zero block/file
+/// counts while the quota is unbounded (B5 wires the shared cap).
 pub fn memfd_statfs() -> lumen_vfs::fs::StatFs {
-    let shared = memfd_shared();
-    let quota = &shared.quota;
-    lumen_vfs::fs::StatFs::quota(quota.limit_bytes() as u64, quota.used_bytes() as u64, charge::INODE_COST as u64)
+    lumen_vfs::fs::StatFs { magic: lumen_vfs::fs::StatFs::TMPFS, ..Default::default() }
 }
 
 /// Read the active seals of a regular `tmpfs` / `memfd` inode (`F_GET_SEALS`).
@@ -191,12 +183,12 @@ pub fn get_seals(inode: &dyn VfsInode) -> Result<Seals, VfsError> {
 /// atomically under Lock 4.
 ///
 /// Refuses with `Inval` for non-regular/non-tmpfs inodes, `Perm` if
-/// `F_SEAL_SEAL` is already set, and `Busy` if `F_SEAL_WRITE` is newly
-/// requested while any shared may-write VMA maps the inode (applying no seal
-/// on failure). Following Linux v6.12 `memfd_add_seals`, adding `F_SEAL_EXEC`
-/// while any execute mode bit (`0o111`) is set also adds
-/// `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE` before
-/// the writable-mapping check.
+/// `F_SEAL_SEAL` is already set, and `Busy` if the caller's `add` mask newly
+/// requests `F_SEAL_WRITE` while any shared may-write VMA maps the inode
+/// (applying no seal on failure). Following Linux v6.12 `memfd_add_seals`,
+/// after the writable-mapping check, adding `F_SEAL_EXEC` while any execute
+/// mode bit (`0o111`) is set also adds
+/// `F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE`.
 pub fn add_seals(inode: &dyn VfsInode, mut add: Seals) -> Result<(), VfsError> {
     let tmp = as_tmpfs(inode).filter(|t| t.inode_type == InodeType::File).ok_or(VfsError::Inval)?;
     let mut meta = tmp.meta.lock();
@@ -205,11 +197,11 @@ pub fn add_seals(inode: &dyn VfsInode, mut add: Seals) -> Result<(), VfsError> {
     if seals.contains(Seals::SEAL) {
         return Err(VfsError::Perm);
     }
-    if add.contains(Seals::EXEC) && exec_bits {
-        add = add.union(Seals::SHRINK).union(Seals::GROW).union(Seals::ANY_WRITE);
-    }
     if add.contains(Seals::WRITE) && !seals.contains(Seals::WRITE) && tmp.mappers.writable_vmas() != 0 {
         return Err(VfsError::Busy);
+    }
+    if add.contains(Seals::EXEC) && exec_bits {
+        add = add.union(Seals::SHRINK).union(Seals::GROW).union(Seals::ANY_WRITE);
     }
     *seals = seals.union(add);
     Ok(())
@@ -283,6 +275,7 @@ impl Tmpfs {
             _charged: InodeCharge::uncharged_root(&shared.quota),
             open_count: AtomicU32::new(0),
             detached: AtomicBool::new(false),
+            memfd_name: None,
             fifo: None,
             meta: SleepMutex::new(TmpfsMeta {
                 mode: 0o755,
@@ -431,12 +424,8 @@ impl TmpfsMeta {
 /// What only one kind of inode has. An inode's kind is fixed when it is
 /// made, its `inode_type` taken from it ([`Node::inode_type`]).
 enum Node {
-    /// Regular file: its data is in the inode's `pages`, its seals in `seals`,
-    /// and `memfd_name` is `Some` (`/memfd:<name>`) only for `memfd_create`.
-    File {
-        seals: Seals,
-        memfd_name: Option<Arc<[u8]>>,
-    },
+    /// Regular file: its data is in the inode's `pages`, its seals here.
+    File(Seals),
     Dir(Dir),
     /// The target, as given (charged to the quota with the inode).
     Symlink(Box<[u8]>),
@@ -449,7 +438,7 @@ enum Node {
 impl Node {
     fn inode_type(&self) -> InodeType {
         match self {
-            Node::File { .. } => InodeType::File,
+            Node::File(_) => InodeType::File,
             Node::Dir(_) => InodeType::Dir,
             Node::Symlink(_) => InodeType::Symlink,
             Node::Fifo => InodeType::Fifo,
@@ -459,14 +448,14 @@ impl Node {
 
     fn seals(&self) -> Option<Seals> {
         match self {
-            Node::File { seals, .. } => Some(*seals),
+            Node::File(seals) => Some(*seals),
             _ => None,
         }
     }
 
     fn seals_mut(&mut self) -> Option<&mut Seals> {
         match self {
-            Node::File { seals, .. } => Some(seals),
+            Node::File(seals) => Some(seals),
             _ => None,
         }
     }
@@ -514,14 +503,12 @@ mod charge {
     /// directory's [`DIR_COST`], a symlink's target, a FIFO's slot, or a
     /// memfd's `/memfd:<name>` `Arc<[u8]>` (its bytes plus an `Arc`'s two
     /// reference-count words in one heap block).
-    fn inode_cost(node: &Node) -> usize {
+    fn inode_cost(node: &Node, memfd_name: Option<&Arc<[u8]>>) -> usize {
+        // `Arc<[u8]>` stores strong/weak counts (2 words) inline with the slice.
         INODE_COST
+            + memfd_name.map_or(0, |n| heap_block(n.len() + 2 * size_of::<usize>()))
             + match node {
-                Node::File { memfd_name, .. } => {
-                    // `Arc<[u8]>` stores strong/weak counts (2 words) inline with the slice.
-                    memfd_name.as_ref().map_or(0, |n| heap_block(n.len() + 2 * size_of::<usize>()))
-                }
-                Node::Socket => 0,
+                Node::File(_) | Node::Socket => 0,
                 Node::Dir(_) => DIR_COST,
                 Node::Symlink(target) => heap_block(target.len()),
                 Node::Fifo => heap_block(size_of::<crate::linux::pipe::FifoSlot>()),
@@ -600,8 +587,12 @@ mod charge {
 
     impl InodeCharge {
         /// Reserve what an inode of `node`'s kind costs, or `NoSpc`.
-        pub(super) fn reserve(quota: &Arc<QuotaCounter>, node: &Node) -> Result<Self, VfsError> {
-            Reserved::new(quota, inode_cost(node)).map(|reserved| Self { _reserved: reserved })
+        pub(super) fn reserve(
+            quota: &Arc<QuotaCounter>,
+            node: &Node,
+            memfd_name: Option<&Arc<[u8]>>,
+        ) -> Result<Self, VfsError> {
+            Reserved::new(quota, inode_cost(node, memfd_name)).map(|reserved| Self { _reserved: reserved })
         }
 
         /// The root's, which is free (one per mount): only [`super::Tmpfs::new`]
@@ -823,6 +814,8 @@ pub struct TmpfsInode {
     _charged: InodeCharge,
     open_count: AtomicU32,
     detached: AtomicBool,
+    /// Immutable `/memfd:<name>` display path (present iff created by `memfd_create`).
+    memfd_name: Option<Arc<[u8]>>,
     /// FIFO pipe attachment slot (present iff `inode_type == InodeType::Fifo`).
     fifo: Option<Box<crate::linux::pipe::FifoSlot>>,
     meta: SleepMutex<TmpfsMeta>,
@@ -856,13 +849,12 @@ impl TmpfsInode {
     /// inspects `writable_vmas` under Lock 4, a concurrent
     /// `F_ADD_SEALS(F_SEAL_WRITE)` and a new writable shared mapping can never
     /// both succeed.
-    pub(crate) fn try_add_writable_mapping(&self, write_prot: bool) -> MmapSeal {
+    pub(crate) fn try_add_writable_mapping(&self, write_prot: bool) -> MmapSeal<'_> {
         let meta = self.meta.lock();
         if meta.node.seals().is_some_and(|s| s.intersects(Seals::ANY_WRITE)) {
             return if write_prot { MmapSeal::Refuse } else { MmapSeal::StripMayWrite };
         }
-        self.mappers.add_writable_vmas(1);
-        MmapSeal::Writable
+        MmapSeal::Writable(self.mappers.reserve_writable_vma())
     }
 
     /// Borrow the FIFO attachment slot when this inode is a named pipe.
@@ -945,11 +937,12 @@ impl TmpfsInode {
         mode: u16,
         nlink: u32,
         detached: bool,
+        memfd_name: Option<Arc<[u8]>>,
     ) -> Result<Arc<Self>, VfsError> {
-        let charged = InodeCharge::reserve(&shared.quota, &node)?;
+        let charged = InodeCharge::reserve(&shared.quota, &node, memfd_name.as_ref())?;
         let size = match &node {
             Node::Symlink(target) => target.len(),
-            Node::File { .. } | Node::Dir(_) | Node::Fifo | Node::Socket => 0,
+            Node::File(_) | Node::Dir(_) | Node::Fifo | Node::Socket => 0,
         };
         let fifo = matches!(node, Node::Fifo).then(|| Box::new(crate::linux::pipe::FifoSlot::new()));
         let now = time::realtime_timespec();
@@ -963,6 +956,7 @@ impl TmpfsInode {
             _charged: charged,
             open_count: AtomicU32::new(0),
             detached: AtomicBool::new(detached),
+            memfd_name,
             fifo,
             meta: SleepMutex::new(TmpfsMeta {
                 mode: mode & 0o7777,
@@ -1186,7 +1180,7 @@ impl VfsInode for TmpfsInode {
     ) -> Result<Arc<dyn VfsInode>, VfsError> {
         let node = match inode_type {
             // Ordinary tmpfs files start with `F_SEAL_SEAL` preset, as Linux's shmem.
-            InodeType::File => Node::File { seals: Seals::SEAL, memfd_name: None },
+            InodeType::File => Node::File(Seals::SEAL),
             InodeType::Fifo => Node::Fifo,
             InodeType::Socket => Node::Socket,
             _ => return Err(VfsError::Perm),
@@ -1204,7 +1198,7 @@ impl VfsInode for TmpfsInode {
         }
         let children = &mut meta.dir_mut()?.children;
         let entry = children.reserve_new(name)?;
-        let child = Self::new_child(&self.shared, node, mode, 1, false)?;
+        let child = Self::new_child(&self.shared, node, mode, 1, false, None)?;
         children.add(Arc::clone(&child), entry);
         let now = time::realtime_timespec();
         meta.mtime = now;
@@ -1228,7 +1222,7 @@ impl VfsInode for TmpfsInode {
         let children = &mut meta.dir_mut()?.children;
         let entry = children.reserve_new(name)?;
         let dir = Dir { children: Children::new(Arc::clone(&self.shared.quota)), parent: Arc::downgrade(&self_arc) };
-        let child = Self::new_child(&self.shared, Node::Dir(dir), mode, 2, false)?;
+        let child = Self::new_child(&self.shared, Node::Dir(dir), mode, 2, false, None)?;
         children.add(Arc::clone(&child), entry);
         meta.nlink = meta.nlink.saturating_add(1);
         let now = time::realtime_timespec();
@@ -1392,7 +1386,7 @@ impl VfsInode for TmpfsInode {
         }
         let children = &mut meta.dir_mut()?.children;
         let entry = children.reserve_new(name)?;
-        let child = Self::new_child(&self.shared, Node::Symlink(Box::from(target)), 0o777, 1, false)?;
+        let child = Self::new_child(&self.shared, Node::Symlink(Box::from(target)), 0o777, 1, false, None)?;
         children.add(Arc::clone(&child), entry);
         let now = time::realtime_timespec();
         meta.mtime = now;
@@ -1403,7 +1397,7 @@ impl VfsInode for TmpfsInode {
     fn readlink(&self) -> Result<Vec<u8>, VfsError> {
         match &self.meta.lock().node {
             Node::Symlink(target) => Ok(target.to_vec()),
-            Node::File { .. } | Node::Dir(_) | Node::Fifo | Node::Socket => Err(VfsError::Inval),
+            Node::File(_) | Node::Dir(_) | Node::Fifo | Node::Socket => Err(VfsError::Inval),
         }
     }
 
@@ -2304,7 +2298,10 @@ crate::ktest!(
             kassert_eq!(add_seals(&*m, Seals::NONE), Err(VfsError::Perm));
             let sfs = memfd_statfs();
             kassert_eq!(sfs.magic, lumen_vfs::fs::StatFs::TMPFS);
-            kassert!(sfs.blocks >= sfs.free_blocks);
+            kassert_eq!(
+                (sfs.blocks, sfs.free_blocks, sfs.available_blocks, sfs.files, sfs.free_files),
+                (0, 0, 0, 0, 0)
+            );
         }
         kassert_eq!(memfd_used_bytes(), quota_before);
 

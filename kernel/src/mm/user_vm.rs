@@ -580,6 +580,17 @@ pub struct Mappers {
     writable_vmas: AtomicU64,
 }
 
+/// RAII reservation holding one tentative `+1` on [`Mappers::writable_vmas`]
+/// from [`Mappers::reserve_writable_vma`] until `sync_writable_vmas` commits
+/// the permanent count (or until a failed `mmap` unwinds).
+pub(crate) struct WritableReservation<'a>(&'a Mappers);
+
+impl Drop for WritableReservation<'_> {
+    fn drop(&mut self) {
+        self.0.sub_writable_vmas(1);
+    }
+}
+
 impl Mappers {
     /// Number of shared VMAs whose original descriptor permits writes.
     /// Read under Lock 4 by `F_ADD_SEALS(F_SEAL_WRITE)`; `mprotect` never grants may-write.
@@ -587,7 +598,15 @@ impl Mappers {
         self.writable_vmas.load(Ordering::Acquire)
     }
 
-    pub(crate) fn add_writable_vmas(&self, n: u64) {
+    /// Reserve one tentative writable-VMA count (`+1`) and return an RAII guard
+    /// that subtracts it on drop. Called under Lock 4 by
+    /// `TmpfsInode::try_add_writable_mapping`.
+    pub(crate) fn reserve_writable_vma(&self) -> WritableReservation<'_> {
+        self.add_writable_vmas(1);
+        WritableReservation(self)
+    }
+
+    fn add_writable_vmas(&self, n: u64) {
         self.writable_vmas.fetch_add(n, Ordering::AcqRel);
     }
     fn sub_writable_vmas(&self, n: u64) {
@@ -1644,8 +1663,8 @@ impl AddressSpace {
 
     /// Ktest-only variant of [`Self::mmap_file`] that runs `after_seal_check`
     /// right after `TmpfsInode::try_add_writable_mapping` returns `Writable`
-    /// (with Lock 1 held and Lock 4 released) and before `map_locked` /
-    /// `sync_writable_vmas`.
+    /// or `StripMayWrite` (with Lock 1 held and Lock 4 released) and before
+    /// `map_locked` / `sync_writable_vmas`.
     #[cfg(feature = "ktest")]
     #[allow(clippy::too_many_arguments)]
     pub fn mmap_file_with_seal_hook(
@@ -1745,26 +1764,24 @@ impl AddressSpace {
         // For shared may-write mappings of tmpfs/memfd inodes, check seals and
         // raise `writable_vmas` together under Lock 4 (Lock 1 -> Lock 4 is in
         // order) so a concurrent `F_SEAL_WRITE` and a new writable mapping
-        // cannot both succeed. If `Writable`, hold the tentative +1 until
-        // `sync_writable_vmas` commits the permanent count (or undo it if
-        // `map_locked` fails).
-        struct TentativeWritable<'a>(&'a Mappers);
-        impl Drop for TentativeWritable<'_> {
-            fn drop(&mut self) {
-                self.0.sub_writable_vmas(1);
-            }
-        }
-        let mut _tentative = None;
+        // cannot both succeed. `MmapSeal::Writable` carries the RAII
+        // `WritableReservation` guard, which stays live until
+        // `sync_writable_vmas` commits the permanent count (and releases the
+        // tentative +1 either way on return).
+        let mut _reservation = None;
         if shared
             && may_write
             && let Some(tmpfs) = tmpfs::as_tmpfs(&*inode)
         {
             match tmpfs.try_add_writable_mapping(prot.write()) {
-                MmapSeal::Writable => {
-                    _tentative = Some(TentativeWritable(tmpfs.mappers()));
+                MmapSeal::Writable(res) => {
+                    _reservation = Some(res);
                     after_seal_check();
                 }
-                MmapSeal::StripMayWrite => may_write = false,
+                MmapSeal::StripMayWrite => {
+                    may_write = false;
+                    after_seal_check();
+                }
                 MmapSeal::Refuse => return Err(UserVmError::Permission),
             }
         }

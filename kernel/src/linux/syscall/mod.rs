@@ -111,10 +111,19 @@ const UIO_MAXIOV: isize = 1024;
 /// Maximum bytes transferred in one `write`/`getrandom` loop chunk (matches `shell::CHUNK`).
 const IO_CHUNK: usize = 512;
 
-/// Cap total bytes processed in a single read/write-family call (`read`,
-/// `write`, `readv`, `writev`, `pread64`, `pwrite64`) so one syscall cannot
-/// monopolize a CPU indefinitely.
+/// Cap total bytes processed in a single read-family call (`read`, `readv`,
+/// `pread64`) and non-regular-file write-family call (`write`, `writev`,
+/// `pwrite64`) so one syscall cannot monopolize a CPU indefinitely.
+/// Regular-file writes use `MAX_RW_COUNT` (`fd::write_cap`) with per-chunk
+/// fatal-signal checks.
 pub(crate) const MAX_SINGLE_IO: usize = 1024 * 1024;
+
+/// True when the current thread has a pending fatal signal (such as `SIGKILL`),
+/// used by multi-chunk I/O loops to stop promptly like Linux's
+/// `fatal_signal_pending(current)`.
+pub(super) fn fatal_signal_pending() -> bool {
+    crate::sched::with_current(|t| t.fatal_pending()).unwrap_or(false)
+}
 
 /// Raw Linux x86-64 `struct iovec` layout (16 bytes, zero padding).
 #[repr(C)]

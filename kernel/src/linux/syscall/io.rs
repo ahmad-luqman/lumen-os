@@ -14,7 +14,7 @@
 use alloc::vec::Vec;
 
 use super::at::{Fd, UserPtr};
-use super::fd::{FILE_CHUNK, checked_len, partial, vfs, write_chunk_with_remaining, write_chunks_from_user};
+use super::fd::{FILE_CHUNK, checked_len, partial, vfs, write_cap, write_chunk, write_chunks_from_user};
 use super::not_implemented;
 use super::{MAX_SINGLE_IO, copy_pod_from_user, copy_pod_to_user, finish};
 use crate::linux::errno;
@@ -61,7 +61,8 @@ fn positional_file(fd: Fd) -> Result<IoFile, u32> {
 /// it, a chunk (4 KiB of the transfer) whose copy faults ends the transfer
 /// there, the chunks before it counted. `EINVAL` if the transfer would end
 /// past `i64::MAX` (`rw_verify_area`, on the whole count). Then `count`
-/// capped at `MAX_SINGLE_IO`, as `read` and `write` cap it.
+/// capped at `cap` (`MAX_SINGLE_IO` for reads and non-regular writes;
+/// `MAX_RW_COUNT` for regular-file `pwrite64`).
 fn transfer_len(buf: UserPtr, pos: u64, count: u64, cap: usize) -> Result<usize, u32> {
     if !user_range_valid(buf.addr(), usize::try_from(count).unwrap_or(usize::MAX)) {
         return Err(errno::EFAULT);
@@ -137,8 +138,7 @@ fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
     file.require_writable().map_err(vfs)?;
-    let cap = if file.inode().inode_type() == InodeType::File { MAX_RW_COUNT } else { MAX_SINGLE_IO };
-    let limit = transfer_len(buf, pos, count, cap)?;
+    let limit = transfer_len(buf, pos, count, write_cap(&**file.inode()))?;
     let append = file.status_flags() & OpenFlags::O_APPEND != 0;
     if limit == 0 && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount {
         let res = if append { file.inode().append(&[]).map(|(_, n)| n) } else { file.inode().write_at(pos, &[]) };
@@ -229,6 +229,18 @@ fn store_pos(file: Option<&KernelFile>, ptr: UserPtr, pos: i64) -> Result<(), u3
     Ok(())
 }
 
+/// Linux v6.12 `do_splice_direct` -> `splice_direct_to_actor` internal pipe
+/// batch size (`PIPE_DEF_BUFFERS * PAGE_SIZE` = 16 * 4 KiB = 64 KiB): both
+/// `sendfile` and `copy_file_range` read at most one 64 KiB round (clamped to
+/// source EOF) before calling `vfs_iter_write`, so `F_SEAL_GROW` sees at most
+/// the bytes remaining in the current 64 KiB round.
+const SPLICE_ROUND: usize = 16 * FILE_CHUNK;
+
+/// Remaining bytes in the current 64 KiB splice round starting at `total == 0`.
+fn splice_round_remaining(total: usize) -> usize {
+    SPLICE_ROUND - (total % SPLICE_ROUND)
+}
+
 /// Write one `sendfile` bounce chunk to `out_file`, holding only `out_file`'s
 /// locks (never `in_file`'s; ARCHITECTURE section 9 Lock 0 one at a time).
 ///
@@ -278,7 +290,7 @@ fn write_sendfile_chunk(
     let max_file = (i64::MAX as u64 - pos).min(usize::MAX as u64) as usize;
     let cap = chunk.len().min(max_file);
     let rem = request_remaining.min(max_file);
-    write_chunk_with_remaining(out_file, &chunk[..cap], rem).map(|(_, w)| w).map_err(vfs)
+    write_chunk(out_file, &chunk[..cap], rem).map(|(_, w)| w).map_err(vfs)
 }
 
 /// `sendfile(out_fd, in_fd, offset, count)` (40), matching Linux v6.12
@@ -357,6 +369,9 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
     let mut total = 0usize;
 
     while total < limit {
+        if super::fatal_signal_pending() {
+            return partial(total, errno::EINTR);
+        }
         let want = (limit - total).min(FILE_CHUNK);
         // Read phase: hold only `in_file`'s locks, never `out_file`'s.
         let (n, in_rem) = {
@@ -399,7 +414,7 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
             })? as usize;
         }
         let write_len = n.min(limit - total);
-        let write_rem = in_rem.min(limit - total).max(write_len);
+        let write_rem = splice_round_remaining(total).min(in_rem).min(limit - total).max(write_len);
         // Write phase: hold only `out_file`'s locks, never `in_file`'s.
         let w = match write_sendfile_chunk(&out_file, &kbuf[..write_len], total == 0, write_rem) {
             Ok(w) => w,
@@ -525,12 +540,15 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
     let mut kbuf = [0u8; FILE_CHUNK];
     let mut total = 0usize;
     while total < limit {
+        if super::fatal_signal_pending() {
+            if total == 0 {
+                return Err(errno::EINTR);
+            }
+            break;
+        }
         let want = (limit - total).min(FILE_CHUNK);
-        let n = match in_file
-            .inode()
-            .read_at(pos_in + total as u64, &mut kbuf[..want])
-            .and_then(|n| checked_len(n, want))
-        {
+        let rpos = pos_in + total as u64;
+        let n = match in_file.inode().read_at(rpos, &mut kbuf[..want]).and_then(|n| checked_len(n, want)) {
             Ok(n) => n,
             Err(e) => {
                 if total == 0 {
@@ -542,11 +560,22 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
         if n == 0 {
             break;
         }
+        let in_rem = if n < want {
+            n
+        } else {
+            let size = in_file.inode().stat().map_or(0, |m| m.size);
+            if size >= rpos.saturating_add(n as u64) {
+                (size - rpos).min((limit - total) as u64) as usize
+            } else {
+                limit - total
+            }
+        };
+        let write_rem = splice_round_remaining(total).min(in_rem).min(limit - total).max(n);
         let w = match crate::vfs::tmpfs::write_at_with_remaining(
             &**out_file.inode(),
             pos_out + total as u64,
             &kbuf[..n],
-            limit - total,
+            write_rem,
         )
         .and_then(|w| checked_len(w, n))
         {

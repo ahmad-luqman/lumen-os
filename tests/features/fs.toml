@@ -546,6 +546,7 @@ tests = [
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_memfd_create_validation_and_proc_fd",
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_memfd_seals_mmap_mprotect_and_future_write",
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_memfd_mmap_blocks_seal_write_deterministically",
+    "ktest:lumen_kernel::linux::syscall::mem::tests::mem_large_write_stops_on_fatal_signal",
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_memfd_seal_write_races_mmap_atomically",
     "scenario:test_linux_vm::test_memfd_seals",
 ]

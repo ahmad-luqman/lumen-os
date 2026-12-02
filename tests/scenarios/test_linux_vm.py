@@ -328,6 +328,7 @@ static void test_names_flags_and_procfs(void) {
     struct statfs sfs;
     assert(fstatfs(fempty, &sfs) == 0);
     assert(sfs.f_type == TMPFS_MAGIC && sfs.f_bsize == (long)P);
+    assert(sfs.f_blocks == 0 && sfs.f_bfree == 0 && sfs.f_bavail == 0 && sfs.f_files == 0 && sfs.f_ffree == 0);
     assert(close(fempty) == 0);
 
     /* MFD_NOEXEC_SEAL: mode 0666, st_nlink == 0, preset F_SEAL_EXEC, allows sealing, blocks exec chmod. */
@@ -495,6 +496,39 @@ static void test_shrink_and_grow_seals(void) {
         assert(close(fd) == 0);
     }
 
+    /* Linux v6.12 do_splice_direct 64 KiB round + source-EOF clamp for
+     * sendfile and copy_file_range under F_SEAL_GROW. */
+    struct {
+        size_t dst_size;
+        size_t src_size;
+        size_t req_len;
+        ssize_t expected;
+    } splice_cases[] = {
+        {96UL * 1024UL, 128UL * 1024UL, 128UL * 1024UL, 65536},
+        {100000UL, four_mib, 200000UL, 65536},
+        {4196UL, 4096UL, 8192UL, 4096},
+        {8UL * 1024UL, 8UL * 1024UL, 1024UL * 1024UL, 8192},
+    };
+    for (size_t i = 0; i < sizeof(splice_cases) / sizeof(splice_cases[0]); ++i) {
+        int sfd = do_memfd_create("splice-src", 0);
+        assert(sfd >= 0 && ftruncate(sfd, (off_t)splice_cases[i].src_size) == 0);
+        int dfd = do_memfd_create("splice-dst", MFD_ALLOW_SEALING);
+        assert(dfd >= 0 && ftruncate(dfd, (off_t)splice_cases[i].dst_size) == 0);
+        assert(fcntl(dfd, F_ADD_SEALS, F_SEAL_GROW) == 0);
+
+        off_t in_off = 0;
+        assert(lseek(dfd, 0, SEEK_SET) == 0);
+        assert(sendfile(dfd, sfd, &in_off, splice_cases[i].req_len) == splice_cases[i].expected);
+
+        in_off = 0;
+        off_t out_off = 0;
+        assert(do_copy_file_range(sfd, &in_off, dfd, &out_off, splice_cases[i].req_len) == splice_cases[i].expected);
+
+        struct stat st;
+        assert(fstat(dfd, &st) == 0 && (size_t)st.st_size == splice_cases[i].dst_size);
+        assert(close(dfd) == 0 && close(sfd) == 0);
+    }
+
     /* F_SEAL_GROW and F_SEAL_SHRINK on ftruncate. */
     int fd = do_memfd_create("grow-shrink", MFD_ALLOW_SEALING);
     assert(fd >= 0);
@@ -610,20 +644,23 @@ static void test_write_and_future_write_seals(void) {
     assert(munmap(ro_reopen, P) == 0);
     assert(close(rofd) == 0 && close(rwfd) == 0);
 
-    /* F_SEAL_EXEC on exec (0777) memfd expands to SHRINK|GROW|WRITE|FUTURE_WRITE. */
+    /* F_SEAL_EXEC on exec (0777) memfd: Linux v6.12 checks writable mappings
+     * only when the caller's mask contains F_SEAL_WRITE, then expands F_SEAL_EXEC
+     * to SHRINK|GROW|WRITE|FUTURE_WRITE; plain F_SEAL_EXEC succeeds while mapped. */
     int efd = do_memfd_create("exec-seal", MFD_ALLOW_SEALING);
     assert(efd >= 0 && ftruncate(efd, (off_t)P) == 0);
     unsigned char *em = mmap(NULL, P, PROT_READ | PROT_WRITE, MAP_SHARED, efd, 0);
     assert(em != MAP_FAILED);
     errno = 0;
-    assert(fcntl(efd, F_ADD_SEALS, F_SEAL_EXEC) == -1 && errno == EBUSY);
-    assert(munmap(em, P) == 0);
+    assert(fcntl(efd, F_ADD_SEALS, F_SEAL_EXEC | F_SEAL_WRITE) == -1 && errno == EBUSY);
+    assert(fcntl(efd, F_GET_SEALS) == 0);
     assert(fcntl(efd, F_ADD_SEALS, F_SEAL_EXEC) == 0);
     assert(fcntl(efd, F_GET_SEALS) ==
            (F_SEAL_EXEC | F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_FUTURE_WRITE));
     errno = 0;
     assert(fchmod(efd, 0666) == -1 && errno == EPERM);
     assert(fchmod(efd, 0755) == 0);
+    assert(munmap(em, P) == 0);
     assert(close(efd) == 0);
 }
 
