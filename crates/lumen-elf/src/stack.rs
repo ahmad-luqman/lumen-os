@@ -1,17 +1,20 @@
 //! System V AMD64 / `musl` initial user stack builder.
 //!
-//! Lays out the initial stack following Linux v6.12 `fs/exec.c` and
-//! `fs/binfmt_elf.c::create_elf_tables` from high address (`stack_top`) down to
-//! `rsp`: an 8-byte zero end marker, `execfn`, `envp` strings, `argv` strings
-//! (contiguous and ascending, with `argv[0]` at the lowest string address),
-//! 0..15 alignment pad bytes, 16 `AT_RANDOM` bytes, optional 8-byte alignment
-//! pad, `auxv`, `envp` pointers + null, `argv` pointers + null, and `argc` at
-//! `[rsp]` into a caller-provided stack buffer representing
-//! `[stack_top - buf.len() .. stack_top)`.
+//! Lays out the initial stack from high address (`stack_top`) down to `rsp`
+//! into a caller-provided stack buffer representing
+//! `[stack_top - buf.len() .. stack_top)`:
+//! - String area (Linux v6.12 `fs/exec.c` order): an 8-byte zero end marker,
+//!   `execfn`, `envp` strings, and `argv` strings laid out contiguously in
+//!   ascending order (`argv[0]` lowest).
+//! - Below the string area, Lumen follows `create_elf_tables`' order without
+//!   `arch_align_stack`'s random gap or an `AT_PLATFORM` string: 0..15 zero
+//!   alignment pad bytes, 16 `AT_RANDOM` bytes, optional 8-byte alignment pad,
+//!   `auxv`, `envp` pointers + null, `argv` pointers + null, and `argc` at
+//!   `[rsp]`.
 //!
-//! Guarantees `%rsp % 16 == 0` at `argc` and `AT_RANDOM % 16 == 0` for every
-//! combination of `argc`, `envc`, and string lengths, performs zero heap
-//! allocations, and never modifies `buf` on error.
+//! Guarantees `%rsp % 16 == 0` at `argc` and `AT_RANDOM % 16 == 0` (a Lumen
+//! guarantee) for every combination of `argc`, `envc`, and string lengths,
+//! performs zero heap allocations, and never modifies `buf` on error.
 
 use core::fmt;
 
@@ -55,8 +58,8 @@ pub const AT_EXECFN: u64 = 31;
 pub const DEFAULT_CLKTCK: u64 = 100;
 
 /// Trailing zero word reserved at `[stack_top - 8 .. stack_top)` above `execfn`,
-/// matching Linux `fs/exec.c` (`PAGE_SIZE * MAX_ARG_PAGES - sizeof(void *)`).
-const END_MARKER_BYTES: usize = 8;
+/// matching Linux `fs/exec.c::__bprm_mm_init` (`bprm->p = vma->vm_end - sizeof(void *)`).
+pub(crate) const END_MARKER_BYTES: usize = 8;
 
 /// Metadata written into the Linux / System V auxiliary vector (`auxv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -181,15 +184,17 @@ const fn checked_align_up_16(n: usize) -> Option<usize> {
 ///
 /// `buf` represents user virtual addresses `[stack_top - buf.len() .. stack_top)`.
 ///
-/// Layout from high address (`stack_top`) down to `rsp` (matching Linux v6.12
-/// `fs/exec.c` and `fs/binfmt_elf.c::create_elf_tables`):
+/// Layout from high address (`stack_top`) down to `rsp`. Items 1–4 match Linux
+/// v6.12 `fs/exec.c`; below them Lumen follows `create_elf_tables`' order
+/// without `arch_align_stack`'s random gap or an `AT_PLATFORM` string, with
+/// 16-byte `AT_RANDOM` alignment guaranteed by Lumen:
 /// 1. 8-byte zero end marker at `[stack_top - 8 .. stack_top)`
 /// 2. `execfn` NUL-terminated string directly below the end marker
 /// 3. `envp` NUL-terminated strings in ascending order directly below `execfn`
 /// 4. `argv` NUL-terminated strings in ascending order directly below `envp`
-///    (`argv[0]` lowest; contiguous: `argv[i]` end + 1 == `argv[i + 1]`,
-///    `argv[argc - 1]` end + 1 == `envp[0]`)
-/// 5. 0..15 zero bytes so `AT_RANDOM` is 16-byte aligned
+///    (`argv[0]` lowest; contiguous: `argv[i]` end + 1 == `argv[i + 1]`, and
+///    `argv[argc - 1]` end + 1 == `envp[0]`, or `execfn` when `envc == 0`)
+/// 5. 0..15 zero bytes so `AT_RANDOM` is 16-byte aligned (Lumen guarantee)
 /// 6. 16 random bytes (`AT_RANDOM`)
 /// 7. Optional 8-byte zero pad when `1 + argc + 1 + envc + 1` is odd
 /// 8. `auxv` `(key, value)` pairs ending with `(AT_NULL, 0)`
@@ -274,38 +279,29 @@ pub fn build_initial_stack(
     // 1. argc at [rsp]
     write_u64(buf, &mut ptr_cursor, argv.len() as u64);
 
-    // 2. argv strings (ascending, contiguous) and argv pointer array
-    for &arg in argv {
-        let va = stack_bottom + str_cursor as u64;
-        buf[str_cursor..str_cursor + arg.len()].copy_from_slice(arg);
-        str_cursor += arg.len() + 1;
-        write_u64(buf, &mut ptr_cursor, va);
+    // 2. argv and envp strings (ascending, contiguous) and their NULL-terminated pointer arrays
+    for strings in [argv, envp] {
+        for &s in strings {
+            let va = stack_bottom + str_cursor as u64;
+            buf[str_cursor..str_cursor + s.len()].copy_from_slice(s);
+            str_cursor += s.len() + 1;
+            write_u64(buf, &mut ptr_cursor, va);
+        }
+        write_u64(buf, &mut ptr_cursor, 0);
     }
-    // argv NULL terminator
-    write_u64(buf, &mut ptr_cursor, 0);
 
-    // 3. envp strings (ascending, contiguous directly above argv) and envp pointer array
-    for &env in envp {
-        let va = stack_bottom + str_cursor as u64;
-        buf[str_cursor..str_cursor + env.len()].copy_from_slice(env);
-        str_cursor += env.len() + 1;
-        write_u64(buf, &mut ptr_cursor, va);
-    }
-    // envp NULL terminator
-    write_u64(buf, &mut ptr_cursor, 0);
-
-    // 4. execfn string directly above envp and below the 8-byte zero end marker
+    // 3. execfn string directly above envp and below the 8-byte zero end marker
     let execfn_vaddr = stack_bottom + str_cursor as u64;
     buf[str_cursor..str_cursor + execfn.len()].copy_from_slice(execfn);
     str_cursor += execfn.len() + 1;
     debug_assert_eq!(str_cursor, buf.len() - END_MARKER_BYTES);
 
-    // 5. 16 random bytes (16-byte aligned below all strings)
+    // 4. 16 random bytes (16-byte aligned below all strings)
     let random_off = buf.len() - random_top_dist;
     buf[random_off..random_off + 16].copy_from_slice(&random);
     let random_vaddr = stack_bottom + random_off as u64;
 
-    // 6. Auxiliary vector pairs
+    // 5. Auxiliary vector pairs
     let mut write_aux = |key: u64, val: u64| {
         write_u64(buf, &mut ptr_cursor, key);
         write_u64(buf, &mut ptr_cursor, val);
@@ -373,6 +369,63 @@ mod tests {
         rest[..nul].to_vec()
     }
 
+    /// Verify the Linux-order string layout (`argv`, `envp`, `execfn`, 8-byte
+    /// zero end marker) and zero-padded `AT_RANDOM` gap by walking `argc`,
+    /// `argv`, and `envp` pointers starting at `info.rsp`.
+    ///
+    /// Returns `(auxv_start, random_gap)`: the virtual address of the first
+    /// `auxv` pair and the `0..16`-byte padding between `AT_RANDOM + 16` and
+    /// the lowest string address.
+    fn assert_linux_string_layout(
+        buf: &[u8],
+        stack_bottom: u64,
+        info: &InitialStack,
+        argv: &[&[u8]],
+        envp: &[&[u8]],
+        execfn: &[u8],
+    ) -> (u64, u64) {
+        let stack_top = stack_bottom + buf.len() as u64;
+        let mut cur = info.rsp;
+        assert_eq!(read_u64_at(buf, stack_bottom, cur), argv.len() as u64);
+        cur += 8;
+
+        let mut lowest_str = None;
+        let mut next = None;
+        for strings in [argv, envp] {
+            for &expected in strings {
+                let ptr = read_u64_at(buf, stack_bottom, cur);
+                assert!(ptr >= stack_bottom && ptr < stack_top);
+                assert_eq!(read_cstr_at(buf, stack_bottom, ptr), expected);
+                if let Some(want) = next {
+                    assert_eq!(ptr, want);
+                } else {
+                    lowest_str = Some(ptr);
+                }
+                next = Some(ptr + expected.len() as u64 + 1);
+                cur += 8;
+            }
+            assert_eq!(read_u64_at(buf, stack_bottom, cur), 0);
+            cur += 8;
+        }
+
+        if let Some(want) = next {
+            assert_eq!(info.execfn_vaddr, want);
+        }
+        assert_eq!(read_cstr_at(buf, stack_bottom, info.execfn_vaddr), execfn);
+        assert_eq!(info.execfn_vaddr + execfn.len() as u64 + 1, stack_top - END_MARKER_BYTES as u64);
+        assert_eq!(&buf[buf.len() - END_MARKER_BYTES..], &[0u8; END_MARKER_BYTES]);
+
+        let lowest_str = lowest_str.unwrap_or(info.execfn_vaddr);
+        let rand_end = info.random_vaddr + 16;
+        let gap = lowest_str.wrapping_sub(rand_end);
+        assert!(gap < 16);
+        let pad_start = usize::try_from(rand_end - stack_bottom).unwrap();
+        let pad_end = usize::try_from(lowest_str - stack_bottom).unwrap();
+        assert!(buf[pad_start..pad_end].iter().all(|&b| b == 0));
+
+        (cur, gap)
+    }
+
     #[test]
     fn alignment_and_layout_across_all_even_odd_argc_envc_combinations() {
         let all_args: [&[u8]; 3] = [b"/bin/busybox", b"ash", b"-s"];
@@ -401,62 +454,7 @@ mod tests {
                     let frame_start = buf.len() - info.bytes_written;
                     assert!(buf[..frame_start].iter().all(|&b| b == 0xCC));
 
-                    let mut cur = info.rsp;
-
-                    // argc
-                    assert_eq!(read_u64_at(&buf, stack_bottom, cur), argc as u64);
-                    cur += 8;
-
-                    // argv pointers + NULL
-                    let mut argv_ptrs = Vec::with_capacity(argc);
-                    for &expected in argv {
-                        let ptr = read_u64_at(&buf, stack_bottom, cur);
-                        assert!(ptr >= stack_bottom && ptr < stack_top);
-                        assert_eq!(read_cstr_at(&buf, stack_bottom, ptr), expected);
-                        argv_ptrs.push(ptr);
-                        cur += 8;
-                    }
-                    assert_eq!(read_u64_at(&buf, stack_bottom, cur), 0);
-                    cur += 8;
-
-                    // envp pointers + NULL
-                    let mut envp_ptrs = Vec::with_capacity(envc);
-                    for &expected in envp {
-                        let ptr = read_u64_at(&buf, stack_bottom, cur);
-                        assert!(ptr >= stack_bottom && ptr < stack_top);
-                        assert_eq!(read_cstr_at(&buf, stack_bottom, ptr), expected);
-                        envp_ptrs.push(ptr);
-                        cur += 8;
-                    }
-                    assert_eq!(read_u64_at(&buf, stack_bottom, cur), 0);
-                    cur += 8;
-
-                    // Ascending contiguous string order: argv[0..] < envp[0..] < execfn < end marker.
-                    for i in 0..argc.saturating_sub(1) {
-                        assert_eq!(argv_ptrs[i] + argv[i].len() as u64 + 1, argv_ptrs[i + 1]);
-                    }
-                    for i in 0..envc.saturating_sub(1) {
-                        assert_eq!(envp_ptrs[i] + envp[i].len() as u64 + 1, envp_ptrs[i + 1]);
-                    }
-                    if argc > 0 && envc > 0 {
-                        assert_eq!(argv_ptrs[argc - 1] + argv[argc - 1].len() as u64 + 1, envp_ptrs[0]);
-                    }
-                    if envc > 0 {
-                        assert_eq!(envp_ptrs[envc - 1] + envp[envc - 1].len() as u64 + 1, info.execfn_vaddr);
-                    } else if argc > 0 {
-                        assert_eq!(argv_ptrs[argc - 1] + argv[argc - 1].len() as u64 + 1, info.execfn_vaddr);
-                    }
-                    assert_eq!(info.execfn_vaddr + execfn.len() as u64 + 1, stack_top - END_MARKER_BYTES as u64);
-                    assert_eq!(&buf[buf.len() - END_MARKER_BYTES..], &[0u8; END_MARKER_BYTES]);
-
-                    let lowest_str =
-                        argv_ptrs.first().or_else(|| envp_ptrs.first()).copied().unwrap_or(info.execfn_vaddr);
-                    let rand_end = info.random_vaddr + 16;
-                    assert!(rand_end <= lowest_str);
-                    assert!(lowest_str - rand_end < 16);
-                    let pad_start = usize::try_from(rand_end - stack_bottom).unwrap();
-                    let pad_end = usize::try_from(lowest_str - stack_bottom).unwrap();
-                    assert!(buf[pad_start..pad_end].iter().all(|&b| b == 0));
+                    let (mut cur, _) = assert_linux_string_layout(&buf, stack_bottom, &info, argv, envp, execfn);
 
                     // auxv pairs
                     let mut pairs = Vec::new();
@@ -859,6 +857,7 @@ mod tests {
 
         // Sweep execfn length across all 16 alignment residues so the padding
         // between AT_RANDOM and argv[0] hits every value 0..=15.
+        let mut seen_gaps = 0u16;
         for execfn_len in 0..=15 {
             let execfn = vec![b'e'; execfn_len];
             let argv: [&[u8]; 3] = [b"node", b"-e", b"process.title='x'"];
@@ -870,47 +869,30 @@ mod tests {
             assert_eq!(info.rsp % 16, 0);
             assert_eq!(info.random_vaddr % 16, 0);
 
-            let a0 = read_u64_at(&buf, stack_bottom, info.rsp + 8);
-            let a1 = read_u64_at(&buf, stack_bottom, info.rsp + 16);
-            let a2 = read_u64_at(&buf, stack_bottom, info.rsp + 24);
-            let e0 = read_u64_at(&buf, stack_bottom, info.rsp + 40);
-            let e1 = read_u64_at(&buf, stack_bottom, info.rsp + 48);
+            let (_, gap) = assert_linux_string_layout(&buf, stack_bottom, &info, &argv, &envp, &execfn);
+            seen_gaps |= 1u16 << gap;
 
-            // Exact ascending contiguous order matching Linux fs/exec.c.
-            assert_eq!(a0 + argv[0].len() as u64 + 1, a1);
-            assert_eq!(a1 + argv[1].len() as u64 + 1, a2);
-            assert_eq!(a2 + argv[2].len() as u64 + 1, e0);
-            assert_eq!(e0 + envp[0].len() as u64 + 1, e1);
-            assert_eq!(e1 + envp[1].len() as u64 + 1, info.execfn_vaddr);
-            assert_eq!(info.execfn_vaddr + execfn.len() as u64 + 1, stack_top - END_MARKER_BYTES as u64);
-
-            // 8-byte zero end marker sits at [stack_top - 8 .. stack_top).
-            assert_eq!(read_u64_at(&buf, stack_bottom, stack_top - 8), 0);
-
-            // libuv's uv_setup_args title span calculation: positive and exact.
-            let title_end = a2 + argv[2].len() as u64;
-            assert!(title_end > a0);
-            assert_eq!(title_end - a0, (argv[0].len() + 1 + argv[1].len() + 1 + argv[2].len()) as u64);
-
-            // AT_RANDOM bytes sit strictly below argv[0] without overlapping it.
+            // AT_RANDOM bytes stay intact below the string area.
             let rand_off = usize::try_from(info.random_vaddr - stack_bottom).unwrap();
             assert_eq!(&buf[rand_off..rand_off + 16], &random);
-            assert!(info.random_vaddr + 16 <= a0);
-            assert!(a0 - (info.random_vaddr + 16) < 16);
         }
+        assert_eq!(seen_gaps, u16::MAX);
+
+        // Empty envp: last argv string ends right before execfn.
+        let mut buf = vec![0x55u8; 1024];
+        let stack_bottom = USER_STACK_TOP - buf.len() as u64;
+        let argv_only: [&[u8]; 2] = [b"node", b"--version"];
+        let info =
+            build_initial_stack(&mut buf, USER_STACK_TOP, &argv_only, &[], b"/usr/bin/node", random, &auxv).unwrap();
+        assert_linux_string_layout(&buf, stack_bottom, &info, &argv_only, &[], b"/usr/bin/node");
 
         // Empty strings remain strictly ascending and contiguous through execfn and the end marker.
         let mut buf = vec![0x55u8; 1024];
         let stack_bottom = USER_STACK_TOP - buf.len() as u64;
-        let info = build_initial_stack(&mut buf, USER_STACK_TOP, &[b"", b""], &[b""], b"", random, &auxv).unwrap();
-        let a0 = read_u64_at(&buf, stack_bottom, info.rsp + 8);
-        let a1 = read_u64_at(&buf, stack_bottom, info.rsp + 16);
-        let e0 = read_u64_at(&buf, stack_bottom, info.rsp + 32);
-        assert_eq!(a0 + 1, a1);
-        assert_eq!(a1 + 1, e0);
-        assert_eq!(e0 + 1, info.execfn_vaddr);
-        assert_eq!(info.execfn_vaddr + 1, USER_STACK_TOP - 8);
-        assert_eq!(read_u64_at(&buf, stack_bottom, USER_STACK_TOP - 8), 0);
+        let empty_argv: [&[u8]; 2] = [b"", b""];
+        let empty_envp: [&[u8]; 1] = [b""];
+        let info = build_initial_stack(&mut buf, USER_STACK_TOP, &empty_argv, &empty_envp, b"", random, &auxv).unwrap();
+        assert_linux_string_layout(&buf, stack_bottom, &info, &empty_argv, &empty_envp, b"");
     }
 
     #[test]

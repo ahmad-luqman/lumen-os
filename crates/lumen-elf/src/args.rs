@@ -245,9 +245,10 @@ impl ArgBudget {
 
 /// The budget figure for normalized argv, envp and execfn, not the stack size.
 ///
-/// String bytes include execfn and NULs. The two NULL pointer slots, argc word,
-/// AT_RANDOM, auxv and padding are outside Linux's budget. The stack builder
-/// needs those in addition to these strings and live argv/envp pointers.
+/// String bytes include execfn and NULs. The 8-byte end marker, two NULL pointer
+/// slots, argc word, AT_RANDOM, auxv and padding are outside Linux's budget. The
+/// stack builder needs those in addition to these strings and live argv/envp
+/// pointers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ArgSizes {
     argc: usize,
@@ -318,7 +319,7 @@ mod tests {
     use super::*;
     use crate::{
         shebang::parse,
-        stack::{StackBuildError, USER_STACK_TOP, build_initial_stack, sample_auxv},
+        stack::{END_MARKER_BYTES, StackBuildError, USER_STACK_TOP, build_initial_stack, sample_auxv},
     };
     use alloc::vec;
 
@@ -587,7 +588,8 @@ mod tests {
                         let strings = sizes.string_bytes();
                         let table = sizes.pointer_bytes() + 3 * 8; // argc + both NULL slots
                         // Strings + 8-byte zero end marker at stack top, 16-byte aligned above AT_RANDOM.
-                        let required = (strings + 8).div_ceil(16) * 16 + 16 + table.div_ceil(16) * 16 + aux_bytes;
+                        let required =
+                            (strings + END_MARKER_BYTES).div_ceil(16) * 16 + 16 + table.div_ceil(16) * 16 + aux_bytes;
                         let mut buf = vec![0xcc; required];
                         let built = build_initial_stack(&mut buf, USER_STACK_TOP, argv, envp, &execfn, [42; 16], &auxv)
                             .unwrap();

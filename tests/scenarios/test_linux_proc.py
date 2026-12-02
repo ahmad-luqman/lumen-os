@@ -693,6 +693,7 @@ def test_initial_stack_argv_envp_layout(boot, tmp_path):
     assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
         "shell-load-layout",
         "execve-argv-envp-layout",
+        "execve-null-envp-layout",
         "execve-empty-envp-layout",
     ], out
     assert re.search(rf"linux: {PROC} exit=0 leaked_frames=0\b", out), out

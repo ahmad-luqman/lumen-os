@@ -548,79 +548,61 @@ fn random_fresh() -> R {
     eq("unlink samples", sys(SYS_UNLINK, [path.as_ptr() as u64, 0, 0, 0, 0, 0]), 0)
 }
 
-/// Byte length of a NUL-terminated string on the initial stack.
+/// Default initial user stack top (`docs/ARCHITECTURE.md` §5; mirrors `lumen_elf::stack::USER_STACK_TOP`).
+const USER_STACK_TOP: usize = 0x0000_7fff_f000_0000;
+
+/// Verify Linux-order initial stack string layout and `AT_EXECFN`/`AT_RANDOM` placement:
+/// - `args` and `environ` strings are contiguous and ascending (`cur == next; next += len + 1`),
+///   with `envc == expected_envc`;
+/// - `AT_EXECFN` immediately follows the last string, matches `expected_execfn`, and its
+///   trailing 8-byte zero end marker terminates exactly at [`USER_STACK_TOP`];
+/// - `AT_RANDOM` is 16-byte aligned and sits 0..15 bytes below `args[0]`.
 ///
-/// # Safety
-/// `p` must point to a valid, live NUL-terminated string.
-unsafe fn cstr_len(p: *const u8) -> usize {
-    let mut n = 0;
-    // SAFETY: caller guarantees `p` points to a readable NUL-terminated string.
-    while unsafe { *p.add(n) } != 0 {
-        n += 1;
-    }
-    n
-}
-
+/// Returns `(argv0, argv_last_nul)`, where `argv0` is the address of `args[0]` and
+/// `argv_last_nul` is the address of `args[args.len() - 1]`'s terminating NUL byte.
 fn verify_stack_layout(
-    argc: c_int,
-    argv: *const *const u8,
+    args: &[&[u8]],
     expected_execfn: &[u8],
-    expected_envc: Option<usize>,
+    expected_envc: usize,
 ) -> Result<(usize, usize), common::Fail> {
-    ensure("argc >= 2", argc >= 2, i64::from(argc))?;
-    let argc = argc as usize;
-    // SAFETY: musl's startup passes the kernel's live `argv` array of length `argc`.
-    let argv0_ptr = unsafe { *argv };
-    let argv0 = argv0_ptr as usize;
-    ensure("argv[0] non-null", argv0 != 0, 0)?;
-    // SAFETY: `argv[0]` is a valid NUL-terminated string on the initial stack.
-    let mut prev_end = argv0 + unsafe { cstr_len(argv0_ptr) };
-    for i in 1..argc {
-        // SAFETY: `i < argc`, so `argv[i]` is a valid initial-stack C string pointer.
-        let ptr = unsafe { *argv.add(i) };
-        let cur = ptr as usize;
-        ensure("argv ascending contiguous", cur == prev_end + 1, cur as i64)?;
-        // SAFETY: `ptr` points to a valid NUL-terminated string on the initial stack.
-        prev_end = cur + unsafe { cstr_len(ptr) };
-    }
-    let argv_last_end = prev_end;
-    ensure("libuv title span positive", argv_last_end > argv0, argv_last_end.wrapping_sub(argv0) as i64)?;
-
+    ensure("argc >= 2", args.len() >= 2, args.len() as i64)?;
+    let argv0 = args[0].as_ptr() as usize;
+    let mut next = argv0;
     let mut envc = 0usize;
-    let mut last_str_end = argv_last_end;
-    loop {
-        // SAFETY: musl retains the kernel's NULL-terminated `environ` pointer array.
-        let env_ptr = unsafe { *environ.add(envc) };
-        if env_ptr.is_null() {
-            break;
+
+    let env_iter = core::iter::from_fn(|| {
+        // SAFETY: musl retains the kernel's NULL-terminated initial `environ` pointer array.
+        let p = unsafe { *environ.add(envc) };
+        if p.is_null() {
+            return None;
         }
-        let cur = env_ptr as usize;
-        if envc == 0 {
-            ensure("argv[last] end + 1 == envp[0]", cur == argv_last_end + 1, cur as i64)?;
-        } else {
-            ensure("envp ascending contiguous", cur == last_str_end + 1, cur as i64)?;
-        }
-        // SAFETY: `env_ptr` points to a valid NUL-terminated string on the initial stack.
-        last_str_end = cur + unsafe { cstr_len(env_ptr) };
         envc += 1;
+        // SAFETY: `p` is a live NUL-terminated C string from the initial stack.
+        Some(unsafe { common::arg(p) })
+    });
+    for s in args.iter().copied().chain(env_iter) {
+        let cur = s.as_ptr() as usize;
+        ensure("argv/envp ascending contiguous", cur == next, cur as i64)?;
+        next = cur + s.len() + 1;
     }
-    if let Some(want_envc) = expected_envc {
-        eq("envc", envc as i64, want_envc as i64)?;
-    }
+    eq("envc", envc as i64, expected_envc as i64)?;
+
+    let last_arg = args[args.len() - 1];
+    let argv_last_nul = last_arg.as_ptr() as usize + last_arg.len();
 
     // SAFETY: musl reads AT_EXECFN from the kernel's auxiliary vector.
-    let execfn = unsafe { getauxval(AT_EXECFN) };
-    ensure("AT_EXECFN non-null", execfn != 0, 0)?;
-    ensure("execfn directly above envp/argv", execfn == last_str_end + 1, execfn as i64)?;
-    // SAFETY: AT_EXECFN points to a valid NUL-terminated string on the initial stack.
-    let execfn_len = unsafe { cstr_len(execfn as *const u8) };
-    // SAFETY: `execfn` has `execfn_len` readable bytes before its NUL terminator.
-    let execfn_bytes = unsafe { core::slice::from_raw_parts(execfn as *const u8, execfn_len) };
-    ensure("AT_EXECFN matches executable path", execfn_bytes == expected_execfn, execfn_len as i64)?;
+    let execfn_addr = unsafe { getauxval(AT_EXECFN) };
+    ensure("AT_EXECFN non-null", execfn_addr != 0, 0)?;
+    ensure("execfn directly above envp/argv", execfn_addr == next, execfn_addr as i64)?;
+    // SAFETY: `AT_EXECFN` points to a live NUL-terminated string on the initial stack.
+    let execfn_bytes = unsafe { common::arg(execfn_addr as *const u8) };
+    ensure("AT_EXECFN matches executable path", execfn_bytes == expected_execfn, execfn_bytes.len() as i64)?;
 
-    let end_marker = execfn + execfn_len + 1;
-    ensure("stack_top 16-byte aligned", (end_marker + 8).is_multiple_of(16), (end_marker + 8) as i64)?;
-    // SAFETY: the 8-byte zero end marker sits at `[stack_top - 8 .. stack_top)` on the mapped top stack page.
+    let end_marker = execfn_addr + execfn_bytes.len() + 1;
+    ensure("end marker ends at USER_STACK_TOP", end_marker.wrapping_add(8) == USER_STACK_TOP, end_marker as i64)?;
+    // SAFETY: `execfn_addr` lies on the initial stack (validated via `AT_EXECFN` above) and
+    // `end_marker + 8 == USER_STACK_TOP`, so `[end_marker .. USER_STACK_TOP)` is bounded
+    // within the mapped top of the user stack.
     let marker = unsafe { core::slice::from_raw_parts(end_marker as *const u8, 8) };
     ensure("8-byte zero end marker", marker == [0u8; 8], 0)?;
 
@@ -628,62 +610,46 @@ fn verify_stack_layout(
     let random = unsafe { getauxval(AT_RANDOM) };
     ensure("AT_RANDOM non-null", random != 0, 0)?;
     ensure("AT_RANDOM 16-byte aligned", random.is_multiple_of(16), random as i64)?;
-    ensure("AT_RANDOM below argv[0]", random + 16 <= argv0, argv0.wrapping_sub(random) as i64)?;
-    ensure("AT_RANDOM padding < 16", argv0 - (random + 16) < 16, (argv0 - (random + 16)) as i64)?;
+    let gap = argv0.wrapping_sub(random.wrapping_add(16));
+    ensure("AT_RANDOM 0..15 bytes below argv[0]", gap < 16, gap as i64)?;
 
-    Ok((argv0, argv_last_end))
+    Ok((argv0, argv_last_nul))
 }
 
-fn execve_argv_envp_layout() -> R {
+fn exec_layout_child(mode: &CStr, extra: &[&CStr], env: Option<&[u64]>) -> R {
     let pid = fork()?;
     if pid == 0 {
-        let args = [
-            SELF.as_ptr() as u64,
-            c"exec-stack-layout-child".as_ptr() as u64,
-            c"title-write".as_ptr() as u64,
-            c"arg-two".as_ptr() as u64,
-            c"longer-arg-three".as_ptr() as u64,
-            0,
-        ];
-        let env = [c"E0=alpha".as_ptr() as u64, c"E1=beta".as_ptr() as u64, c"E2=gamma".as_ptr() as u64, 0];
-        sys(SYS_EXECVE, [SELF.as_ptr() as u64, args.as_ptr() as u64, env.as_ptr() as u64, 0, 0, 0]);
+        let mut args = [0u64; 8];
+        debug_assert!(extra.len() + 4 <= args.len());
+        args[0] = SELF.as_ptr() as u64;
+        args[1] = c"exec-stack-layout-child".as_ptr() as u64;
+        args[2] = mode.as_ptr() as u64;
+        for (i, s) in extra.iter().enumerate() {
+            args[3 + i] = s.as_ptr() as u64;
+        }
+        let env_ptr = env.map_or(0, |e| e.as_ptr() as u64);
+        let ret = sys(SYS_EXECVE, [SELF.as_ptr() as u64, args.as_ptr() as u64, env_ptr, 0, 0, 0]);
+        say!("FAIL exec: {ret}");
         exit(99);
     }
     wait(pid, 42)
 }
 
-fn execve_empty_envp_layout() -> R {
-    let pid = fork()?;
-    if pid == 0 {
-        let args = [
-            SELF.as_ptr() as u64,
-            c"exec-stack-layout-child".as_ptr() as u64,
-            c"empty-env".as_ptr() as u64,
-            c"tail".as_ptr() as u64,
-            0,
-        ];
-        exec(SELF, &args);
-        exit(99);
-    }
-    wait(pid, 42)
-}
-
-pub fn child_stack_layout(argc: c_int, argv: *const *const u8) -> c_int {
+pub fn child_stack_layout(args: &[&[u8]]) -> c_int {
     let result = (|| -> R {
-        ensure("child argc >= 3", argc >= 3, i64::from(argc))?;
-        // SAFETY: `argc >= 3`, so `argv[2]` is a valid initial-stack C string.
-        let mode = unsafe { common::arg(*argv.add(2)) };
+        let mode = *args.get(2).ok_or(common::Fail { what: "child argc >= 3", got: args.len() as i64 })?;
         let expected_envc = match mode {
-            b"title-write" => Some(3),
-            b"empty-env" => Some(0),
+            b"title-write" => 3,
+            b"null-envp" | b"empty-envp" => 0,
             _ => return Err(common::Fail { what: "unknown child stack layout mode", got: 0 }),
         };
-        let (argv0, argv_last_end) = verify_stack_layout(argc, argv, SELF.to_bytes(), expected_envc)?;
+        let (argv0, argv_last_nul) = verify_stack_layout(args, SELF.to_bytes(), expected_envc)?;
         if mode == b"title-write" {
-            // Mirror libuv's uv_set_process_title("x") over [argv[0] ..= argv_last_end].
-            let span = argv_last_end - argv0;
+            // Mirror libuv's uv_set_process_title("x") over [argv[0] ..= argv_last_nul].
+            let span = argv_last_nul - argv0;
             ensure("title span >= 2", span >= 2, span as i64)?;
-            // SAFETY: `[argv0 ..= argv_last_end]` is this child's writable argv string region.
+            // SAFETY: `[argv0 ..= argv_last_nul]` is this child's writable argv string region
+            // on the initial stack, ending strictly before `environ[0]`.
             unsafe {
                 let base = argv0 as *mut u8;
                 *base = b'x';
@@ -692,7 +658,7 @@ pub fn child_stack_layout(argc: c_int, argv: *const *const u8) -> c_int {
             // SAFETY: `argv0` now holds `"x\0"`.
             let new_title = unsafe { common::arg(argv0 as *const u8) };
             ensure("rewritten process title", new_title == b"x", new_title.len() as i64)?;
-            // SAFETY: `environ[0]` and `AT_EXECFN` lie strictly above `argv_last_end` and remain intact.
+            // SAFETY: `environ[0]` and `AT_EXECFN` lie strictly above `argv_last_nul` and remain intact.
             unsafe {
                 let env0 = common::arg(*environ);
                 ensure("envp[0] untouched by title write", env0 == b"E0=alpha", env0.len() as i64)?;
@@ -710,10 +676,15 @@ pub fn child_stack_layout(argc: c_int, argv: *const *const u8) -> c_int {
     }
 }
 
-pub fn stack_layout(argc: c_int, argv: *const *const u8) -> c_int {
+pub fn stack_layout(args: &[&[u8]]) -> c_int {
+    let env = [c"E0=alpha".as_ptr() as u64, c"E1=beta".as_ptr() as u64, c"E2=gamma".as_ptr() as u64, 0];
+    let empty_env = [0u64];
     common::run_checks(&[
-        ("shell-load-layout", &|| verify_stack_layout(argc, argv, SELF.to_bytes(), Some(3)).map(|_| ())),
-        ("execve-argv-envp-layout", &execve_argv_envp_layout),
-        ("execve-empty-envp-layout", &execve_empty_envp_layout),
+        ("shell-load-layout", &|| verify_stack_layout(args, SELF.to_bytes(), 3).map(|_| ())),
+        ("execve-argv-envp-layout", &|| {
+            exec_layout_child(c"title-write", &[c"arg-two", c"longer-arg-three"], Some(&env))
+        }),
+        ("execve-null-envp-layout", &|| exec_layout_child(c"null-envp", &[c"tail"], None)),
+        ("execve-empty-envp-layout", &|| exec_layout_child(c"empty-envp", &[c"tail"], Some(&empty_env))),
     ])
 }

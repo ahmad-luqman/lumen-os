@@ -1089,8 +1089,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   bounded header-only parsing `parse_headers`/`parse_headers_with_pie_base`/
   `parse_interp_headers`, `validate_interp`, `tests/allocations.rs`, #381),
   `stack` (`build_initial_stack`, `AuxvInfo`, `InitialStack`, `StackBuildError`:
-  Linux v6.12 initial user stack layout with 8-byte zero end marker, `execfn`,
-  ascending contiguous `argv` then `envp` strings, 16-byte aligned `AT_RANDOM`
+  8-byte zero end marker, then `execfn`, then `envp` and `argv` strings below
+  it, contiguous and ascending (`argv[0]` lowest), 16-byte aligned `AT_RANDOM`
   and `%rsp`, #623)
   (host-tested); `shebang`
   (#343: a `#!` header from a file's first `BINPRM_BUF_SIZE` (256) bytes,
