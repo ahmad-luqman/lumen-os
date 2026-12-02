@@ -15,6 +15,8 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 OUT=${1:-$ROOT/build/alpine-gvisor.ext4}
 MINIROOTFS=${MINIROOTFS:-$ROOT/build/deps/alpine-minirootfs}
 GVISOR_DIR=${GVISOR_DIR:-$ROOT/build/gvisor-tests}
+BUILD_TARGET=gvisor-tests
+[[ "${GVISOR_DIR%/}" == */gvisor-mm-tests ]] && BUILD_TARGET=gvisor-mm-tests
 
 # mkrootfs.sh's UUID with "M9" (4d39) for "M7" (4d37).
 FIXED_UUID=4c756d65-6e2d-4d39-8000-000000000001
@@ -25,12 +27,12 @@ if [[ ! -f "$MINIROOTFS/.version" || ! -e "$MINIROOTFS/lib/ld-musl-x86_64.so.1" 
 fi
 
 if [[ ! -f "$GVISOR_DIR/tests.txt" ]]; then
-    echo "mkrootfs-gvisor: gVisor tests not found in $GVISOR_DIR; run \`make gvisor-tests\` first" >&2
+    echo "mkrootfs-gvisor: gVisor tests not found in $GVISOR_DIR; run \`make $BUILD_TARGET\` first" >&2
     exit 1
 fi
 
 if [[ ! -f "$GVISOR_DIR/not-built.txt" ]]; then
-    echo "mkrootfs-gvisor: $GVISOR_DIR/not-built.txt missing; run \`make gvisor-tests\` first" >&2
+    echo "mkrootfs-gvisor: $GVISOR_DIR/not-built.txt missing; run \`make $BUILD_TARGET\` first" >&2
     exit 1
 fi
 
@@ -41,7 +43,7 @@ if [[ -s "$GVISOR_DIR/not-built.txt" ]]; then
 fi
 
 if [[ ! -f "$GVISOR_DIR/targets.txt" ]]; then
-    echo "mkrootfs-gvisor: $GVISOR_DIR/targets.txt missing; run \`make gvisor-tests\` first" >&2
+    echo "mkrootfs-gvisor: $GVISOR_DIR/targets.txt missing; run \`make $BUILD_TARGET\` first" >&2
     exit 1
 fi
 

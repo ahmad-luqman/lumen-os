@@ -325,11 +325,23 @@ gvisor-tests: deps-zig ## Fetch pinned gVisor/gtest/Abseil; cross-build static x
 
 # #490: deterministic Alpine minirootfs + pinned gVisor socket binaries
 # (build/alpine-gvisor.ext4). Separate from `rootfs`/`rootfs-dev` and `test`.
+GVISOR_IMAGE_DEPS := tools/mkrootfs-gvisor.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version
 .PHONY: rootfs-gvisor
-$(BUILD)/alpine-gvisor.ext4: tools/mkrootfs-gvisor.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version $(wildcard $(BUILD)/gvisor-tests/tests.txt $(BUILD)/gvisor-tests/build-report.json)
+$(BUILD)/alpine-gvisor.ext4: $(GVISOR_IMAGE_DEPS) $(wildcard $(BUILD)/gvisor-tests/tests.txt $(BUILD)/gvisor-tests/build-report.json)
 	tools/mkrootfs-gvisor.sh $@
 
 rootfs-gvisor: $(BUILD)/alpine-gvisor.ext4 ## Build deterministic Alpine gVisor test image (build/alpine-gvisor.ext4)
+
+# Separate mm/signal binaries and image for the heavy M10 gate.
+.PHONY: gvisor-mm-tests rootfs-gvisor-mm
+gvisor-mm-tests: deps-zig ## Cross-build the pinned mm/signal gVisor subset
+	tools/fetch-gvisor-tests.sh
+	GVISOR_TEST_SUITE=mm tools/build-gvisor-tests.sh
+
+$(BUILD)/alpine-gvisor-mm.ext4: $(GVISOR_IMAGE_DEPS) $(wildcard $(BUILD)/gvisor-mm-tests/tests.txt $(BUILD)/gvisor-mm-tests/build-report.json)
+	GVISOR_DIR=$(BUILD)/gvisor-mm-tests tools/mkrootfs-gvisor.sh $@
+
+rootfs-gvisor-mm: $(BUILD)/alpine-gvisor-mm.ext4 ## Build deterministic Alpine mm/signal gVisor image
 
 # Clear this tier's evidence before any preflight/build can fail. KVM is
 # mandatory even when no heavy scenarios have been added yet (#486).
@@ -363,12 +375,3 @@ $(BUILD)/alpine-runtimes.ext4: tools/mkrootfs-runtimes.sh tools/alpine-image-lib
 
 rootfs-runtimes: $(BUILD)/alpine-runtimes.ext4 ## Build the deterministic M10 runtime image with offline sources
 
-.PHONY: gvisor-mm-tests rootfs-gvisor-mm
-gvisor-mm-tests: deps-zig ## Cross-build the pinned mm/signal gVisor subset
-	tools/fetch-gvisor-tests.sh
-	GVISOR_TEST_SUITE=mm tools/build-gvisor-tests.sh
-
-$(BUILD)/alpine-gvisor-mm.ext4: tools/mkrootfs-gvisor.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version $(wildcard $(BUILD)/gvisor-mm-tests/tests.txt $(BUILD)/gvisor-mm-tests/build-report.json)
-	GVISOR_DIR=$(BUILD)/gvisor-mm-tests tools/mkrootfs-gvisor.sh $@
-
-rootfs-gvisor-mm: $(BUILD)/alpine-gvisor-mm.ext4 ## Build deterministic Alpine mm/signal gVisor image

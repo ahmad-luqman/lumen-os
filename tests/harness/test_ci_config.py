@@ -601,6 +601,7 @@ def assert_heavy_workflow(workflow):
     assert (
         workflow.index("  changes:") < workflow.index("  heavy:") < workflow.index("  heavy-gate:")
     )
+    assert "gvisor(?:-mm)?-tests|rootfs-gvisor(?:-mm)?" in workflow
     assert "fail-fast: false" in workflow
     assert "shard: [1, 2, 3, 4]" in workflow
     assert "LUMEN_GVISOR_SHARD: ${{ matrix.shard }}/4" in workflow

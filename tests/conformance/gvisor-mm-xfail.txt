@@ -2,7 +2,7 @@
 # Socket-list syntax: <binary:Suite.Case> [kind] # <reason> #<issue number>.
 # All entries use strict fail: PASS, SKIP, TIMEOUT and ERROR are not excused.
 #
-# Evidence: the PR's host TCG run and heavy KVM run, checked against sources and section 8.
+# Evidence: #634's host TCG run and heavy KVM run, checked against sources and section 8.
 # The four ExceptionTest cases (#599) fail only under TCG: QEMU raises no
 # #AC/#XM and no x87 #MF without fwait; KVM runs keep them strict.
 # SigtimedwaitTest.NullTimeoutReturnsEINTR is a native timeout, not an xfail.

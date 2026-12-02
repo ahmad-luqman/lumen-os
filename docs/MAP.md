@@ -1956,7 +1956,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `make gvisor-mm-tests rootfs-gvisor-mm`. The heavy workflow builds the
   mm image and splits both suites independently with `LUMEN_GVISOR_SHARD`;
   mm binaries use the default duration pending KVM measurements; refresh with
-  `python -m lumen_harness.gvisor durations --suite mm <reports-dir>`. Separate
+  `PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor durations --suite mm <reports-dir>`. Separate
   `LUMEN_GVISOR_MM_REPORT` artifacts prevent overwriting socket reports.
   `_gvisor_executor` associates warnings with exact cases, and
   `_unexpected_gvisor_logs` allows file-backed SIGBUS only for eleven named

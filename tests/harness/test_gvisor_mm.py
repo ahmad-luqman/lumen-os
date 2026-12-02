@@ -1,15 +1,31 @@
-"""#582: offline mm/signal selection and native-reference plumbing."""
+"""#582/#607: offline mm/signal selection and native-reference plumbing."""
 
 import ast
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import subprocess
 import sys
 
 import pytest
 from lumen_harness import REPO_ROOT, gvisor, gvisor_guest, libctest
+
+_SIGBUS_LINE = (
+    "[    1.000000] WARN  user: pid 42: killed by signal 7: "
+    "file-backed page fault error=0x6 rip=0x401000 cr2=0x70000000"
+)
+_PARAM_CASE = "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/3"
+
+
+def _conformance_module():
+    spec = importlib.util.spec_from_file_location(
+        "d5_conformance", REPO_ROOT / "tests/scenarios/test_conformance.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def test_gvisor_mm_build_selects_complete_closures(tmp_path):
@@ -265,17 +281,8 @@ def test_gvisor_scenario_rejects_native_timeout_by_default(monkeypatch, tmp_path
         )
 
 
-def _conformance_module():
-    spec = importlib.util.spec_from_file_location(
-        "d5_conformance", REPO_ROOT / "tests/scenarios/test_conformance.py"
-    )
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
 def test_mm_xfails_are_strict_native_passes():
-    """Xfails require FAIL; a native-timeout case accepts any Lumen verdict."""
+    """Xfails are strict FAIL entries on native passes; the single native timeout is not listed"""
     baseline = gvisor.read_native(gvisor.MM_NATIVE_FILE, allow_timeout=True)
     xfail = gvisor.load_xfail(gvisor.MM_XFAIL_FILE)
     assert {case for case, verdict in baseline.items() if verdict == "timeout"} == {
@@ -296,10 +303,7 @@ def test_mm_xfails_are_strict_native_passes():
 @pytest.mark.parametrize("error", ["0x4", "0x6"])
 def test_sigbus_logs_require_exact_case_and_message(error):
     module = _conformance_module()
-    line = (
-        "[    1.000000] WARN  user: pid 42: killed by signal 7: "
-        f"file-backed page fault error={error} rip=0x401000 cr2=0x70000000"
-    )
+    line = _SIGBUS_LINE.replace("error=0x6", f"error={error}")
     baseline = gvisor.read_native(gvisor.MM_NATIVE_FILE, allow_timeout=True)
     for case in module._GVISOR_SIGBUS_CASES:
         assert baseline[case] == "pass"
@@ -377,13 +381,6 @@ def test_mm_heavy_workflow_builds_and_keeps_separate_evidence():
     assert all(not shard.is_subset and shard.junit_shard for shard in shards)
 
 
-_SIGBUS_LINE = (
-    "[    1.000000] WARN  user: pid 42: killed by signal 7: "
-    "file-backed page fault error=0x6 rip=0x401000 cr2=0x70000000"
-)
-_PARAM_CASE = "ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/3"
-
-
 def test_parameterized_sigbus_through_executor(tmp_path):
     module = _conformance_module()
 
@@ -402,19 +399,26 @@ def test_parameterized_sigbus_through_executor(tmp_path):
     assert module._unexpected_gvisor_logs(session.kernel_logs, "kvm", log_cases) == []
 
 
-@pytest.mark.parametrize("mode", ["unlisted", "missing", "allowed", "shutdown"])
+@pytest.mark.parametrize(
+    "mode", ["unlisted", "missing", "allowed", "shutdown", "count", "native_missing"]
+)
 def test_gvisor_suite_fake_machine_gates_logs_and_missing_binary(monkeypatch, tmp_path, mode):
-    import re
-
     module = _conformance_module()
     case = "MMapFileTest.ReadSharedTruncatePartialPage" if mode == "unlisted" else _PARAM_CASE
     suite, name = case.split(".")
     image = tmp_path / "image.ext4"
     image.touch()
     native = tmp_path / "native.txt"
-    native.write_text(f"mmap_test:{case}\n")
+    native.write_text(
+        f"mmap_test:{case}\n" + ("mremap_test:M.A\n" if mode == "native_missing" else "")
+    )
     for key in ("LUMEN_GVISOR_SHARD", "LUMEN_GVISOR_BINARIES", "LUMEN_GVISOR_MM_REPORT"):
         monkeypatch.delenv(key, raising=False)
+
+    mm_report = tmp_path / "extra-mm.json"
+    socket_report = tmp_path / "extra-socket.json"
+    monkeypatch.setenv("LUMEN_GVISOR_MM_REPORT", str(mm_report))
+    monkeypatch.setenv("LUMEN_GVISOR_REPORT", str(socket_report))
 
     class Machine:
         output = ""
@@ -427,10 +431,10 @@ def test_gvisor_suite_fake_machine_gates_logs_and_missing_binary(monkeypatch, tm
             elif line.startswith(("LIST ", "CASE ")):
                 cmd, token, *_ = line.split()
                 if cmd == "LIST":
-                    body = f"{suite}.\n  {name}\n"
                     if mode == "missing":
-                        body = "/gvisor/mmap_test: not found\n"
-                    code = 127 if mode == "missing" else 0
+                        body, code = "/gvisor/mmap_test: not found\n", 127
+                    else:
+                        body, code = f"{suite}.\n  {name}\n", 0
                 else:
                     self.output += _SIGBUS_LINE + "\n"
                     body = (
@@ -459,7 +463,13 @@ def test_gvisor_suite_fake_machine_gates_logs_and_missing_binary(monkeypatch, tm
             return module.EXIT_SUCCESS
 
     machine = Machine()
-    monkeypatch.setattr(module, "boot_with_virtio_rng", lambda *a, **k: machine)
+    boot_calls = []
+
+    def boot_machine(*args, **kwargs):
+        boot_calls.append(True)
+        return machine
+
+    monkeypatch.setattr(module, "boot_with_virtio_rng", boot_machine)
     monkeypatch.setattr(module, "copy_dev_rootfs", lambda *a, **k: image)
     monkeypatch.setattr(module, "debugfs", lambda *a, **k: "mmap_test\n")
     monkeypatch.setattr(module, "e2fsck_check", lambda *a: None)
@@ -477,11 +487,17 @@ def test_gvisor_suite_fake_machine_gates_logs_and_missing_binary(monkeypatch, tm
             build=tmp_path,
             native=native,
             xfail={},
-            expected_count=1,
+            expected_count=2 if mode == "count" else 1,
             report_name="gvisor-mm-report.json",
             report_env="LUMEN_GVISOR_MM_REPORT",
         )
 
+    if mode in ("count", "native_missing"):
+        with pytest.raises(AssertionError, match="mmap_test" if mode == "count" else "mremap_test"):
+            run_suite()
+        assert not boot_calls
+        assert not mm_report.exists() and not socket_report.exists()
+        return
     if mode == "allowed":
         run_suite()
     else:
@@ -491,6 +507,8 @@ def test_gvisor_suite_fake_machine_gates_logs_and_missing_binary(monkeypatch, tm
             run_suite()
     report = json.loads((tmp_path / "gvisor-mm-report.json").read_text())
     assert not (tmp_path / "gvisor-report.json").exists()
+    assert json.loads(mm_report.read_text()) == report
+    assert not socket_report.exists()
     assert report["environment"]["unexpected_kernel_logs"] == (
         [_SIGBUS_LINE] if mode in ("unlisted", "shutdown") else []
     )
@@ -520,3 +538,44 @@ def test_mm_durations_select_reference_and_find_distinct_artifacts(tmp_path, cap
     }
     assert gvisor.main(["durations", str(tmp_path), "--suite", "mm", "--allow-partial"]) == 0
     assert ast.literal_eval(capsys.readouterr().out) == {"mmap_test": 2.0}
+
+
+def test_sigbus_allowlist_tracks_native_parameterized_cases():
+    module = _conformance_module()
+    native = gvisor.read_native(gvisor.MM_NATIVE_FILE, allow_timeout=True)
+    parameterized = {case for case in native if re.search(r"\.SigBusDeath/\d+$", case)}
+    assert parameterized
+    assert parameterized <= module._GVISOR_SIGBUS_CASES
+    assert module._GVISOR_SIGBUS_CASES <= {
+        case for case, verdict in native.items() if verdict == "pass"
+    }
+
+
+@pytest.mark.parametrize("suite", ["socket", "mm"])
+def test_durations_suite_uses_matching_xfail_and_rejects_conflicting_baseline(
+    tmp_path, monkeypatch, capsys, suite
+):
+    calls = []
+    monkeypatch.setattr(gvisor, "binary_durations", lambda *a, **kw: calls.append(kw) or {})
+    assert gvisor.main(["durations", str(tmp_path), "--suite", suite]) == 0
+    expected = gvisor.MM_XFAIL_FILE if suite == "mm" else gvisor.XFAIL_FILE
+    assert calls[0]["xfail"] == gvisor.load_xfail(expected)
+    other = gvisor.NATIVE_FILE if suite == "mm" else gvisor.MM_NATIVE_FILE
+    with pytest.raises(SystemExit) as error:
+        gvisor.main(["durations", str(tmp_path), "--suite", suite, "--baseline", str(other)])
+    assert error.value.code == 2
+    assert "--baseline conflicts with --suite" in capsys.readouterr().err
+    assert len(calls) == 1
+
+
+def test_durations_default_covers_both_suites(tmp_path, monkeypatch):
+    calls = []
+    monkeypatch.setattr(gvisor, "binary_durations", lambda *a, **kw: calls.append(kw) or {})
+    assert gvisor.main(["durations", str(tmp_path)]) == 0
+    assert calls[0]["baseline"] == (
+        gvisor.read_native(gvisor.NATIVE_FILE)
+        | gvisor.read_native(gvisor.MM_NATIVE_FILE, allow_timeout=True)
+    )
+    assert calls[0]["xfail"] == (
+        gvisor.load_xfail(gvisor.XFAIL_FILE) | gvisor.load_xfail(gvisor.MM_XFAIL_FILE)
+    )

@@ -1055,6 +1055,9 @@ def build_rules(text: str, package: str) -> dict[str, Rule]:
     return rules
 
 
+REPORT_GLOBS = ("gvisor-report*.json", "gvisor-mm-report*.json")
+
+
 def binary_durations(
     paths: Iterable[Path],
     *,
@@ -1081,12 +1084,10 @@ def binary_durations(
     if listed_timeout_s <= 0 or not math.isfinite(listed_timeout_s):
         raise ValueError("listed_timeout_s must be finite and positive")
     reference = (
-        {}
-        if allow_partial and isinstance(baseline, Path) and not baseline.exists()
-        else read_native(baseline, allow_timeout=True)
-        if isinstance(baseline, Path)
-        else baseline
+        read_native(baseline, allow_timeout=True) if isinstance(baseline, Path) else baseline
     )
+    if not reference:
+        raise ValueError("durations require a non-empty native reference")
     reference_binaries = {case.split(":", 1)[0] for case in reference}
     report_files: list[Path] = []
     for raw_path in paths:
@@ -1095,17 +1096,12 @@ def binary_durations(
             report_files.append(path)
         elif path.is_dir():
             report_files.extend(
-                sorted(
-                    p
-                    for pattern in ("gvisor-report*.json", "gvisor-mm-report*.json")
-                    for p in path.rglob(pattern)
-                    if p.is_file()
-                )
+                sorted(p for pattern in REPORT_GLOBS for p in path.rglob(pattern) if p.is_file())
             )
         else:
             raise ValueError(f"report path does not exist: {path}")
     if not report_files:
-        raise ValueError("no gvisor-report*.json or gvisor-mm-report*.json files found")
+        raise ValueError(f"no {' or '.join(REPORT_GLOBS)} files found")
     totals: dict[str, float] = {}
     seen_runs: dict[str, dict] = {}
     for report_file in report_files:
@@ -1113,7 +1109,7 @@ def binary_durations(
         if report.get("schema") != 3 or not isinstance(report.get("binaries"), dict):
             raise ValueError(f"{report_file}: expected schema-3 gVisor report")
         for binary, run in report["binaries"].items():
-            if reference and binary not in reference_binaries:
+            if binary not in reference_binaries:
                 continue
             if not _BINARY.fullmatch(binary):
                 raise ValueError(f"{report_file}: invalid binary name {binary!r}")
@@ -1196,7 +1192,7 @@ def main(argv: list[str] | None = None) -> int:
     durations_cmd = sub.add_parser("durations")
     durations_cmd.add_argument("reports", nargs="+", type=Path)
     durations_cmd.add_argument("--baseline", type=Path)
-    durations_cmd.add_argument("--suite", choices=("socket", "mm"), default="socket")
+    durations_cmd.add_argument("--suite", choices=("socket", "mm"))
     durations_cmd.add_argument("--xfail", type=Path, default=None)
     durations_cmd.add_argument("--listed-timeout", type=float, default=GUEST_LISTED_TIMEOUT_S)
     durations_cmd.add_argument("--allow-partial", action="store_true")
@@ -1221,7 +1217,33 @@ def main(argv: list[str] | None = None) -> int:
         )
         return 0
     if args.command == "durations":
-        xfail = load_xfail(args.xfail) if args.xfail is not None else None
+        suites = {
+            "socket": (NATIVE_FILE, XFAIL_FILE),
+            "mm": (MM_NATIVE_FILE, MM_XFAIL_FILE),
+        }
+        selected_suites = [suites[args.suite]] if args.suite else list(suites.values())
+        baseline = (
+            read_native(args.baseline, allow_timeout=True)
+            if args.baseline is not None
+            else {
+                case: verdict
+                for native, _ in selected_suites
+                for case, verdict in read_native(native, allow_timeout=True).items()
+            }
+        )
+        if args.suite and args.baseline is not None:
+            suite_reference = read_native(suites[args.suite][0], allow_timeout=True)
+            if baseline.keys() - suite_reference.keys():
+                parser.error(f"--baseline conflicts with --suite {args.suite}")
+        xfail = (
+            load_xfail(args.xfail)
+            if args.xfail is not None
+            else {
+                case: entry
+                for _, path in selected_suites
+                for case, entry in load_xfail(path).items()
+            }
+        )
         sys.stdout.write(
             format_binary_durations(
                 binary_durations(
@@ -1229,8 +1251,7 @@ def main(argv: list[str] | None = None) -> int:
                     xfail=xfail,
                     listed_timeout_s=args.listed_timeout,
                     allow_partial=args.allow_partial,
-                    baseline=args.baseline
-                    or (MM_NATIVE_FILE if args.suite == "mm" else NATIVE_FILE),
+                    baseline=baseline,
                 )
             )
         )

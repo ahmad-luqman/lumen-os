@@ -109,9 +109,8 @@ _GVISOR_ALLOWED_WARN = re.compile(
 )
 
 
-# These exact cases deliberately access pages beyond the backing object's EOF.
-# The case verdict still has to pass; SIGBUS in any other case remains loud.
-# SIGBUS is limited to EOF cases; trap lines stay global for deliberate user traps across suites.
+# These exact cases touch past the backing object's EOF; their verdict must
+# still pass. Trap lines stay global via _GVISOR_ALLOWED_WARN across suites.
 _GVISOR_SIGBUS_CASES = frozenset(
     {
         "mmap_test:MMapDeathTest.TruncateAfterCOWBreak",
@@ -129,7 +128,7 @@ _GVISOR_SIGBUS_WARN = re.compile(
 
 
 def _gvisor_executor(session, log_cases):
-    """Associate newly collected logs with the exact case, including retries."""
+    """Associate logs with exact cases/retries; relies on kernel_logs being append-only."""
 
     def execute(cmd, binary, arg, log, timeout_s):
         before = len(session.kernel_logs)
@@ -194,7 +193,8 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts, request, pytestconfig):
     unexpected WARN/ERROR lines (excluding host-timed warnings and deliberate
     `WARN  user: pid ...: killed by signal ...` lines from tests that provoke
     user traps, where gtest's own verdict decides whether the signal was
-    expected). Local subset runs (`LUMEN_GVISOR_BINARIES`, forbidden in CI)
+    expected). File-backed SIGBUS is exempt only in the exact EOF death cases
+    named by _GVISOR_SIGBUS_CASES. Local subset runs (`LUMEN_GVISOR_BINARIES`, forbidden in CI)
     write their report and check the selected binaries, then skip so they
     cannot record a green heavy-tier pass.
     """

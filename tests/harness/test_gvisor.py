@@ -1812,6 +1812,8 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
             hang_on_case: bool = False,
             isolation_fail: bool = False,
             bad_frame: bool = False,
+            missing_begin: bool = False,
+            marker_warn: bool = False,
             case_rc: int = 0,
             case_timed_out: int = 0,
         ):
@@ -1822,6 +1824,8 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
             self.hang_on_case = hang_on_case
             self.isolation_fail = isolation_fail
             self.bad_frame = bad_frame
+            self.missing_begin = missing_begin
+            self.marker_warn = marker_warn
             self.case_rc = case_rc
             self.case_timed_out = case_timed_out
 
@@ -1833,7 +1837,10 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
             self.sent.append(line)
             self.buf += line + "\n"
             if line.startswith("linux /bin/busybox ash "):
-                self.buf += "\nGVISOR_READY\n"
+                self.buf += "\n"
+                if self.marker_warn:
+                    self.buf += "[    0.100000] WARN  net: before ready\n"
+                self.buf += "GVISOR_READY\n"
             elif line.startswith("LIST "):
                 _, tok, _bin, _to = line.split(" ", 3)
                 self.buf += f"\nGVISOR_BEGIN {tok}\nE.\n  A\n\nGVISOR_END {tok} 0 0\n"
@@ -1841,6 +1848,11 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
                 if self.hang_on_case:
                     return
                 _, tok, _bin, _to, _case = line.split(" ", 4)
+                if self.missing_begin:
+                    self.buf += (
+                        f"[    0.400000] WARN  net: missing begin warning\nGVISOR_END {tok} 0 0\n"
+                    )
+                    return
                 if self.bad_frame:
                     self.buf += (
                         "[    0.400000] WARN  net: malformed frame warning\n"
@@ -1861,7 +1873,9 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
                     f"\nGVISOR_BEGIN {tok}\n"
                     "[    0.500000] INFO  net: packet\n"
                     + GOOD
-                    + f"\nGVISOR_END {tok} {self.case_rc} {self.case_timed_out}\n"
+                    + "\n"
+                    + ("[    0.600000] WARN  net: before end\n" if self.marker_warn else "")
+                    + f"GVISOR_END {tok} {self.case_rc} {self.case_timed_out}\n"
                 )
             elif line == "QUIT":
                 self.buf += (
@@ -1942,6 +1956,21 @@ def test_guest_session_protocol_and_error_handling(tmp_path):
     ):
         session_frame.execute("CASE", "eventfd_test", "E.A", tmp_path / "frame2.log", 10)
     assert len(frame_fail.sent) == sent_after_frame
+
+    missing = gvisor_guest.GuestSession(FakeMachine(missing_begin=True)).start()
+    with pytest.raises(gvisor_guest.GuestRunnerError, match="found 0"):
+        missing.execute("CASE", "eventfd_test", "E.A", tmp_path / "missing.log", 10)
+    assert missing.kernel_logs == ["[    0.400000] WARN  net: missing begin warning"]
+    assert missing.broken is not None
+
+    with gvisor_guest.GuestSession(FakeMachine(marker_warn=True)) as marked:
+        marked.execute("CASE", "eventfd_test", "E.A", tmp_path / "marked.log", 10)
+    assert marked.kernel_logs == [
+        "[    0.100000] WARN  net: before ready",
+        "[    0.400000] WARN  net: logged during case",
+        "[    0.500000] INFO  net: packet",
+        "[    0.600000] WARN  net: before end",
+    ]
 
     iso_fail = FakeMachine(isolation_fail=True)
     session_iso = gvisor_guest.GuestSession(iso_fail).start()
@@ -3112,7 +3141,7 @@ def test_native_listed_timeout_keeps_watchdog_without_retry(tmp_path, monkeypatc
     assert not run.retries and not run.errors
 
 
-def test_durations_partial_does_not_require_baseline(tmp_path, capsys):
+def test_durations_partial_requires_baseline(tmp_path):
     report = gvisor.report_data(
         ["eventfd_test"],
         {
@@ -3124,13 +3153,12 @@ def test_durations_partial_does_not_require_baseline(tmp_path, capsys):
     )
     path = tmp_path / "gvisor-report.json"
     path.write_text(json.dumps(report))
-    assert (
+    with pytest.raises((ValueError, FileNotFoundError)):
         gvisor.main(
             ["durations", str(path), "--allow-partial", "--baseline", str(tmp_path / "absent")]
         )
-        == 0
-    )
-    assert '"eventfd_test": 2.0' in capsys.readouterr().out
+    with pytest.raises(ValueError, match="non-empty native reference"):
+        gvisor.binary_durations([path], baseline={}, allow_partial=True)
 
 
 @pytest.mark.parametrize("allow_timeout,expected_status", [(False, 2), (True, 1)])
