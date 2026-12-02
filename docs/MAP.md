@@ -2223,13 +2223,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `_RUNTIME_SHARDS` pinning D1–D4 across the 4 heavy shards so after
   `merge-junit`, `junit_results` (which ignores `<skipped/>`) sees exactly one
   result per test; shared helpers `_require_runtime_rootfs`, `_runtime_guest`,
-  `_run_driver`, `_record_runtime_metrics`, and `_shutdown_and_fsck` (D3, D4)
-  plus `_assert_x86_64_elf` (D4); feature rows in `tests/features/runtimes.toml`:
+  `_run_driver`, `_record_runtime_metrics`, `_shutdown_and_fsck`, and
+  `_preserve_runtime_logs` (D2–D4)
+  plus `_assert_x86_64_elf` (D2, D4); feature rows in `tests/features/runtimes.toml`:
   D2 `test_rustc_tiny_smoke` and `test_rustc_cargo_with_proc_macro` #604
-  running `rustc --version`, one-file compilation, `/opt/m10/run.sh rust`,
+  checking the pinned `rustc 1.83.0` version, one-file compilation, `/opt/m10/run.sh rust`,
   and a fresh offline locked build of the pinned workspace reporting proc-macro,
   vendor, build-script and thread results; ext4 cache/temp/target directories,
-  shared metrics/frame floors, log artifacts, `e2fsck` and persisted ELF checks;
+  shared metrics, the frame floor, log artifacts, `e2fsck` and persisted ELF checks;
   D3 `test_node_eval_smoke` and `test_node_v8_jit_libuv_http_and_npm` #605
   running `node --version`/`node -e`, `/opt/m10/run.sh node`, and a staged
   offline `npm install --install-links` (verified `Type: directory`) + `npm test

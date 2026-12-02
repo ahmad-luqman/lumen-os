@@ -1478,8 +1478,8 @@ def test_runtime_shard_assignment_and_merged_heavy_gate(tmp_path, monkeypatch):
     expected_shards = {
         "test_go_run_smoke": 1,
         "test_go_build_goroutines_and_http": 1,
-        "test_rustc_tiny_smoke": 2,
-        "test_rustc_cargo_with_proc_macro": 2,
+        "test_rustc_tiny_smoke": 4,
+        "test_rustc_cargo_with_proc_macro": 4,
         "test_node_eval_smoke": 3,
         "test_node_v8_jit_libuv_http_and_npm": 3,
         "test_cpp20_multifile_build": 4,
@@ -1627,3 +1627,78 @@ def test_runtime_autouse_shard_fixture_wires_skip_and_ci_fail(tmp_path):
     assert (
         "1 failed" in owner_ci.stdout and "build/alpine-runtimes.ext4 is missing" in owner_ci.stdout
     ), owner_ci.stdout
+
+
+@pytest.mark.parametrize("damage", [None, "truncated", "zero-tail", "missing-table"])
+@pytest.mark.parametrize("elf_type", [1, 2, 3])
+def test_runtime_elf_requires_persisted_section_table(tmp_path, monkeypatch, damage, elf_type):
+    """A valid ELF header alone must not let an incompletely persisted file pass."""
+    import struct
+
+    mod = _load_test_runtimes()
+    data = bytearray(192)
+    data[:6] = b"\x7fELF\x02\x01"
+    struct.pack_into("<HH", data, 16, elf_type, 62)
+    struct.pack_into("<Q", data, 0x28, 64)
+    struct.pack_into("<HH", data, 0x3A, 64, 2)
+    data[132] = 1  # SHT_PROGBITS in the second section; first is SHT_NULL.
+    if damage == "truncated":
+        del data[160:]
+    elif damage == "zero-tail":
+        data[64:] = bytes(128)
+    elif damage == "missing-table":
+        struct.pack_into("<Q", data, 0x28, 0)
+        struct.pack_into("<HH", data, 0x3A, 0, 0)
+    monkeypatch.setattr(mod, "dump_regular", lambda *_: bytes(data))
+
+    def check():
+        mod._assert_x86_64_elf(tmp_path / "disk", "/app", tmp_path / "app", elf_types={elf_type})
+
+    if damage is None:
+        check()
+    else:
+        with pytest.raises(AssertionError):
+            check()
+
+
+@pytest.mark.parametrize("broken", [None, "interrupt", "sync"])
+def test_runtime_failure_flushes_before_close_and_reports_missing_logs(
+    tmp_path, monkeypatch, caplog, broken
+):
+    """Even a failed interruption/sync must allow closing and artifact recovery."""
+    from types import SimpleNamespace
+
+    mod = _load_test_runtimes()
+    events = []
+
+    def interrupt(data):
+        events.append(("interrupt", data))
+        if broken == "interrupt":
+            raise RuntimeError("interrupt failed")
+
+    machine = SimpleNamespace(
+        proc=SimpleNamespace(poll=lambda: None),
+        send=interrupt,
+        close=lambda: events.append("close"),
+    )
+
+    def sync(m, cmd, timeout):
+        assert m is machine
+        events.append((cmd, timeout))
+        if broken == "sync":
+            raise RuntimeError("sync failed")
+        return "sync: ok\n"
+
+    def dump(*_):
+        events.append("dump")
+        return False
+
+    monkeypatch.setattr(mod, "run", sync)
+    monkeypatch.setattr(mod, "_try_dump_artifact", dump)
+    mod._preserve_runtime_logs(
+        machine, tmp_path / "disk", {"/build.log": tmp_path / "build.log"}, failed=True
+    )
+    assert events == [("interrupt", "\x03"), ("sync", 180), "close", "dump"]
+    assert "Could not dump runtime artifact /build.log" in caplog.text
+    if broken:
+        assert f"Could not {broken} runtime guest" in caplog.text

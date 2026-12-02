@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
 import os
 import re
 import struct
@@ -37,19 +38,16 @@ from lumen_harness.rootfs import (
 )
 from lumen_harness.shell import PROMPT, assert_frame_floor, mem_frames, parse_kv_lines, run
 
-# Heavy-shard assignment for M10 D1-D4 so each runtime gate runs on exactly one
-# of heavy.yml's 4 KVM shards (`LUMEN_GVISOR_SHARD=i/4`) and D1-D4 execute in
-# parallel. Placed by measured shard durations on main before D4 (re-check as
-# D1-D2 land); keeps Go and Node off shard 2, which also runs `test_mm_scale`.
-# D3 (shard 3) and D4 (shard 4) are implemented here; D1-D2 entries reserve
-# shards for the exact test names in docs/ARCHITECTURE.md section 8's M10 issue
-# table (parallel lanes must use those names). Local unsharded runs (unset
-# `LUMEN_GVISOR_SHARD`) run every test.
+# Heavy-shard assignment: D2-D4 are implemented; D1 reserves the exact test
+# names in ARCHITECTURE section 8. Keep Rust off shard 2 (27.5 min on main,
+# including test_mm_scale); shard 4 was 13.3 min, shard 3 16.4, shard 1 22.2.
+# Each gate runs once across heavy.yml's four KVM shards. Local unsharded
+# runs (unset LUMEN_GVISOR_SHARD) run every test.
 _RUNTIME_SHARDS: dict[str, int] = {
     "test_go_run_smoke": 1,
     "test_go_build_goroutines_and_http": 1,
-    "test_rustc_tiny_smoke": 2,
-    "test_rustc_cargo_with_proc_macro": 2,
+    "test_rustc_tiny_smoke": 4,
+    "test_rustc_cargo_with_proc_macro": 4,
     "test_node_eval_smoke": 3,
     "test_node_v8_jit_libuv_http_and_npm": 3,
     "test_cpp20_multifile_build": 4,
@@ -83,7 +81,8 @@ def _runtime_shard_gate(request: pytest.FixtureRequest) -> None:
 
 _RUNTIME_IMAGE = BUILD_DIR / "alpine-runtimes.ext4"
 _RUNTIME_BOOT_TIMEOUT = 120
-_CPP20_BUILD_TIMEOUT = 1200
+_CPP20_BUILD_TIMEOUT = 300
+_ELF_EXEC_TYPES = {2, 3}  # ET_EXEC or PIE ET_DYN
 _CPP20_EXPECTED_FORMATTED = "total=312 [w1=33,w2=63,w3=93,w4=123]"
 _CPP20_EXPECTED_REPORT = f"{_CPP20_EXPECTED_FORMATTED}\n"
 
@@ -329,6 +328,7 @@ def _runtime_guest(
     *,
     memory_mib: int = 2048,
     smp: int = 2,
+    logs: Mapping[str, Path] | None = None,
 ) -> Iterator[_RuntimeGuest]:
     """Clone `alpine-runtimes.ext4`, stage `files`, boot a guest with
     virtio-rng, yield `_RuntimeGuest`, and clean up both in `finally`."""
@@ -349,7 +349,13 @@ def _runtime_guest(
         m.expect(PROMPT, _RUNTIME_BOOT_TIMEOUT)
         cpu_label = "CPU" if smp == 1 else "CPUs"
         assert f"INFO  smp: {smp} {cpu_label} online\n" in m.output, m.output
-        yield _RuntimeGuest(m, disk, memory_mib, smp)
+        failed = True
+        try:
+            yield _RuntimeGuest(m, disk, memory_mib, smp)
+            failed = False
+        finally:
+            if logs:
+                _preserve_runtime_logs(m, disk, logs, failed=failed)
     finally:
         if m is not None:
             # Machine.close() is idempotent, so closing again after _shutdown_and_fsck is safe.
@@ -444,6 +450,26 @@ def _try_dump_artifact(disk: Path, guest_path: str, dest: Path) -> bool:
     return True
 
 
+def _preserve_runtime_logs(
+    m: Machine, disk: Path, logs: Mapping[str, Path], *, failed: bool
+) -> None:
+    """Flush guest page-cache logs after interruption before closing QEMU."""
+    logger = logging.getLogger(__name__)
+    if failed and m.proc is not None and m.proc.poll() is None:
+        try:
+            m.send("\x03")
+        except Exception:
+            logger.warning("Could not interrupt runtime guest", exc_info=True)
+        try:
+            assert run(m, "sync", 180) == "sync: ok\n"
+        except Exception:
+            logger.warning("Could not sync runtime guest logs", exc_info=True)
+    m.close()
+    for guest_path, dest in logs.items():
+        if not _try_dump_artifact(disk, guest_path, dest):
+            logger.warning("Could not dump runtime artifact %s to %s", guest_path, dest)
+
+
 def _assert_x86_64_elf(disk: Path, guest_path: str, dest: Path, *, elf_types: set[int]) -> None:
     """Assert `guest_path` is a persisted regular x86-64 ELF of an expected `e_type`."""
     data = dump_regular(disk, guest_path, dest)
@@ -451,6 +477,13 @@ def _assert_x86_64_elf(disk: Path, guest_path: str, dest: Path, *, elf_types: se
     assert data[:6] == b"\x7fELF\x02\x01", data[:16]
     e_type, e_machine = struct.unpack_from("<HH", data, 16)
     assert e_type in elf_types and e_machine == 62, (guest_path, e_type, e_machine)
+    e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
+    e_shentsize, e_shnum = struct.unpack_from("<HH", data, 0x3A)
+    assert e_shoff >= 64 and e_shentsize == 64 and e_shnum > 0, guest_path
+    section_end = e_shoff + e_shnum * e_shentsize
+    assert len(data) >= section_end, (guest_path, len(data), section_end)
+    # These compiler outputs have non-null sections; reject zero-filled tails too.
+    assert any(data[e_shoff + e_shentsize : section_end]), guest_path
 
 
 @pytest.mark.heavy
@@ -483,6 +516,10 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
             "/work-cpp20/app/main.cpp": _CPP20_MAIN_CPP,
             "/work-cpp20/app/Makefile": _CPP20_MAKEFILE,
             "/work-cpp20/run-d4.sh": _CPP20_DRIVER_SH,
+        },
+        logs={
+            "/work-cpp20/m10-build.log": artifacts / "m10-cpp.log",
+            "/work-cpp20/app/build.log": artifacts / "cpp-build.log",
         },
     ) as guest:
         m, disk = guest.machine, guest.disk
@@ -543,13 +580,13 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
             disk, "/work-cpp20/m10/cpp/libsum.so", dump_dir / "libsum.so", elf_types={3}
         )
         _assert_x86_64_elf(
-            disk, "/work-cpp20/m10/cpp/main", dump_dir / "m10-main", elf_types={2, 3}
+            disk, "/work-cpp20/m10/cpp/main", dump_dir / "m10-main", elf_types=_ELF_EXEC_TYPES
         )
         _assert_x86_64_elf(
             disk, "/work-cpp20/app/libmath20.so", dump_dir / "libmath20.so", elf_types={3}
         )
         _assert_x86_64_elf(disk, "/work-cpp20/app/worker.o", dump_dir / "worker.o", elf_types={1})
-        _assert_x86_64_elf(disk, "/work-cpp20/app/app", dump_dir / "app", elf_types={2, 3})
+        _assert_x86_64_elf(disk, "/work-cpp20/app/app", dump_dir / "app", elf_types=_ELF_EXEC_TYPES)
         report_bytes = dump_regular(
             disk, "/work-cpp20/app/fs_out/report.txt", dump_dir / "report.txt"
         )
@@ -1031,137 +1068,145 @@ def test_node_v8_jit_libuv_http_and_npm(boot, tmp_path, artifacts, request):
             "/work-node/app/app.cjs": _NODE_APP_CJS,
             "/work-node/run-d3.sh": _NODE_FULL_DRIVER_SH,
         },
+        logs={
+            "/work-node/m10-node.log": artifacts / "m10-node.log",
+            "/work-node/app/install.log": artifacts / "install.log",
+        },
     ) as guest:
         m, disk = guest.machine, guest.disk
-        dumped_logs = False
-        try:
-            done, elapsed_s = _run_driver(m, "ash /work-node/run-d3.sh", timeout=_NODE_FULL_TIMEOUT)
+        done, elapsed_s = _run_driver(m, "ash /work-node/run-d3.sh", timeout=_NODE_FULL_TIMEOUT)
 
-            kv = parse_kv_lines(
-                done.output.splitlines(),
-                [
-                    "node-version",
-                    "npm-version",
-                    "m10-offline-node",
-                    "npm-pkg",
-                    "jit-sum",
-                    "jit-status",
-                    "wasm-result",
-                    "wasm-mem-val",
-                    "wasm-oob-trap",
-                    "wasm-grow-result",
-                    "wasm-grow-mem-val",
-                    "wasm-grow-oob-trap",
-                    "wasm-vmsize-before-kib",
-                    "wasm-vmsize-after-kib",
-                    "wasm-vmrss-kib",
-                    "wasm-vmpte-kib",
-                    "wasm-largest-none-before-kib",
-                    "wasm-largest-none-after-kib",
-                    "timer-elapsed-ms",
-                    "fs-watch",
-                    "worker-result",
-                    "http-status",
-                    "http-body",
-                ],
-            )
-            jit_status = int(kv["jit-status"])
-            timer_elapsed_ms = int(kv["timer-elapsed-ms"])
-            vm_before_kib = int(kv["wasm-vmsize-before-kib"])
-            vm_after_kib = int(kv["wasm-vmsize-after-kib"])
-            vm_delta_kib = vm_after_kib - vm_before_kib
-            vm_rss_kib = int(kv["wasm-vmrss-kib"])
-            vm_pte_kib = int(kv["wasm-vmpte-kib"])
-            largest_none_before_kib = int(kv["wasm-largest-none-before-kib"])
-            largest_none_after_kib = int(kv["wasm-largest-none-after-kib"])
+        kv = parse_kv_lines(
+            done.output.splitlines(),
+            [
+                "node-version",
+                "npm-version",
+                "m10-offline-node",
+                "npm-pkg",
+                "jit-sum",
+                "jit-status",
+                "wasm-result",
+                "wasm-mem-val",
+                "wasm-oob-trap",
+                "wasm-grow-result",
+                "wasm-grow-mem-val",
+                "wasm-grow-oob-trap",
+                "wasm-vmsize-before-kib",
+                "wasm-vmsize-after-kib",
+                "wasm-vmrss-kib",
+                "wasm-vmpte-kib",
+                "wasm-largest-none-before-kib",
+                "wasm-largest-none-after-kib",
+                "timer-elapsed-ms",
+                "fs-watch",
+                "worker-result",
+                "http-status",
+                "http-body",
+            ],
+        )
+        jit_status = int(kv["jit-status"])
+        timer_elapsed_ms = int(kv["timer-elapsed-ms"])
+        vm_before_kib = int(kv["wasm-vmsize-before-kib"])
+        vm_after_kib = int(kv["wasm-vmsize-after-kib"])
+        vm_delta_kib = vm_after_kib - vm_before_kib
+        vm_rss_kib = int(kv["wasm-vmrss-kib"])
+        vm_pte_kib = int(kv["wasm-vmpte-kib"])
+        largest_none_before_kib = int(kv["wasm-largest-none-before-kib"])
+        largest_none_after_kib = int(kv["wasm-largest-none-after-kib"])
 
-            # Record metrics before kv assertions so a failed check still keeps
-            # the measured values in artifacts and JUnit properties.
-            _record_runtime_metrics(
-                guest,
-                artifacts,
-                request,
-                workload="node",
-                elapsed_s=elapsed_s,
-                node_version=kv["node-version"],
-                npm_version=kv["npm-version"],
-                jit_status=jit_status,
-                timer_elapsed_ms=timer_elapsed_ms,
-                wasm_vmsize_before_kib=vm_before_kib,
-                wasm_vmsize_after_kib=vm_after_kib,
-                wasm_vmsize_delta_kib=vm_delta_kib,
-                wasm_vmrss_kib=vm_rss_kib,
-                wasm_vmpte_kib=vm_pte_kib,
-                wasm_largest_none_before_kib=largest_none_before_kib,
-                wasm_largest_none_after_kib=largest_none_after_kib,
-            )
+        # Record metrics before kv assertions so a failed check still keeps
+        # the measured values in artifacts and JUnit properties.
+        _record_runtime_metrics(
+            guest,
+            artifacts,
+            request,
+            workload="node",
+            elapsed_s=elapsed_s,
+            node_version=kv["node-version"],
+            npm_version=kv["npm-version"],
+            jit_status=jit_status,
+            timer_elapsed_ms=timer_elapsed_ms,
+            wasm_vmsize_before_kib=vm_before_kib,
+            wasm_vmsize_after_kib=vm_after_kib,
+            wasm_vmsize_delta_kib=vm_delta_kib,
+            wasm_vmrss_kib=vm_rss_kib,
+            wasm_vmpte_kib=vm_pte_kib,
+            wasm_largest_none_before_kib=largest_none_before_kib,
+            wasm_largest_none_after_kib=largest_none_after_kib,
+        )
 
-            assert _NODE_VERSION_RE.fullmatch(kv["node-version"]), kv
-            assert _NPM_VERSION_RE.fullmatch(kv["npm-version"]), kv
-            assert kv["m10-offline-node"] == "ok", kv
-            assert kv["npm-pkg"] == _NODE_EXPECTED_PKG, kv
-            assert kv["jit-sum"] == _NODE_EXPECTED_JIT_SUM, kv
-            assert jit_status & _V8_OPTIMIZED_BIT, kv
-            assert kv["wasm-result"] == _NODE_EXPECTED_WASM_RESULT, kv
-            assert kv["wasm-mem-val"] == _NODE_EXPECTED_WASM_MEM, kv
-            assert kv["wasm-oob-trap"] == "ok", kv
-            assert kv["wasm-grow-result"] == _NODE_EXPECTED_WASM_GROW_RESULT, kv
-            assert kv["wasm-grow-mem-val"] == _NODE_EXPECTED_WASM_GROW_MEM, kv
-            assert kv["wasm-grow-oob-trap"] == "ok", kv
-            assert vm_before_kib > 0 and vm_after_kib > 0 and vm_rss_kib > 0, kv
-            assert vm_delta_kib >= _NODE_WASM_RESERVATION_FLOOR_KIB, (vm_delta_kib, kv)
-            assert vm_pte_kib >= 0, kv
-            assert largest_none_before_kib >= 0, kv
-            assert largest_none_after_kib >= _NODE_WASM_GUARD_FLOOR_KIB, (
-                largest_none_after_kib,
-                kv,
-            )
-            assert timer_elapsed_ms >= _NODE_TIMER_FLOOR_MS, kv
-            assert kv["fs-watch"] == "change:watched.txt", kv
-            assert kv["worker-result"] == _NODE_EXPECTED_WORKER, kv
-            assert kv["http-status"] == "200", kv
-            assert kv["http-body"] == _NODE_EXPECTED_HTTP, kv
+        assert _NODE_VERSION_RE.fullmatch(kv["node-version"]), kv
+        assert _NPM_VERSION_RE.fullmatch(kv["npm-version"]), kv
+        assert kv["m10-offline-node"] == "ok", kv
+        assert kv["npm-pkg"] == _NODE_EXPECTED_PKG, kv
+        assert kv["jit-sum"] == _NODE_EXPECTED_JIT_SUM, kv
+        assert jit_status & _V8_OPTIMIZED_BIT, kv
+        assert kv["wasm-result"] == _NODE_EXPECTED_WASM_RESULT, kv
+        assert kv["wasm-mem-val"] == _NODE_EXPECTED_WASM_MEM, kv
+        assert kv["wasm-oob-trap"] == "ok", kv
+        assert kv["wasm-grow-result"] == _NODE_EXPECTED_WASM_GROW_RESULT, kv
+        assert kv["wasm-grow-mem-val"] == _NODE_EXPECTED_WASM_GROW_MEM, kv
+        assert kv["wasm-grow-oob-trap"] == "ok", kv
+        assert vm_before_kib > 0 and vm_after_kib > 0 and vm_rss_kib > 0, kv
+        assert vm_delta_kib >= _NODE_WASM_RESERVATION_FLOOR_KIB, (vm_delta_kib, kv)
+        assert vm_pte_kib >= 0, kv
+        assert largest_none_before_kib >= 0, kv
+        assert largest_none_after_kib >= _NODE_WASM_GUARD_FLOOR_KIB, (
+            largest_none_after_kib,
+            kv,
+        )
+        assert timer_elapsed_ms >= _NODE_TIMER_FLOOR_MS, kv
+        assert kv["fs-watch"] == "change:watched.txt", kv
+        assert kv["worker-result"] == _NODE_EXPECTED_WORKER, kv
+        assert kv["http-status"] == "200", kv
+        assert kv["http-body"] == _NODE_EXPECTED_HTTP, kv
 
-            _shutdown_and_fsck(m, disk)
+        _shutdown_and_fsck(m, disk)
 
-            dump_regular(disk, "/work-node/m10-node.log", artifacts / "m10-node.log")
-            dump_regular(disk, "/work-node/app/install.log", artifacts / "install.log")
-            dumped_logs = True
+        dump_regular(disk, "/work-node/m10-node.log", artifacts / "m10-node.log")
+        dump_regular(disk, "/work-node/app/install.log", artifacts / "install.log")
 
-            _assert_installed_package_dir(disk, "/work-node/m10/node/node_modules", "census-local")
-            _assert_installed_package_dir(disk, "/work-node/app/node_modules", "lumen-local-pkg")
-            assert {"async.txt", "watched.txt", "report.txt"} <= debugfs_names(
-                disk, "/work-node/app/fs_out"
-            )
+        _assert_installed_package_dir(disk, "/work-node/m10/node/node_modules", "census-local")
+        _assert_installed_package_dir(disk, "/work-node/app/node_modules", "lumen-local-pkg")
+        assert {"async.txt", "watched.txt", "report.txt"} <= debugfs_names(
+            disk, "/work-node/app/fs_out"
+        )
 
-            dump_dir = tmp_path / "node-dump"
-            dump_dir.mkdir(exist_ok=True)
-            async_bytes = dump_regular(
-                disk, "/work-node/app/fs_out/async.txt", dump_dir / "async.txt"
-            )
-            assert async_bytes == _NODE_ASYNC_BODY.encode("utf-8"), async_bytes
-            report_bytes = dump_regular(
-                disk, "/work-node/app/fs_out/report.txt", dump_dir / "report.txt"
-            )
-            assert report_bytes == _NODE_EXPECTED_REPORT.encode("utf-8"), report_bytes
-            watched_bytes = dump_regular(
-                disk, "/work-node/app/fs_out/watched.txt", dump_dir / "watched.txt"
-            )
-            assert watched_bytes == b"after", watched_bytes
-        finally:
-            if not dumped_logs:
-                m.close()
-                _try_dump_artifact(disk, "/work-node/m10-node.log", artifacts / "m10-node.log")
-                _try_dump_artifact(disk, "/work-node/app/install.log", artifacts / "install.log")
+        dump_dir = tmp_path / "node-dump"
+        dump_dir.mkdir(exist_ok=True)
+        async_bytes = dump_regular(disk, "/work-node/app/fs_out/async.txt", dump_dir / "async.txt")
+        assert async_bytes == _NODE_ASYNC_BODY.encode("utf-8"), async_bytes
+        report_bytes = dump_regular(
+            disk, "/work-node/app/fs_out/report.txt", dump_dir / "report.txt"
+        )
+        assert report_bytes == _NODE_EXPECTED_REPORT.encode("utf-8"), report_bytes
+        watched_bytes = dump_regular(
+            disk, "/work-node/app/fs_out/watched.txt", dump_dir / "watched.txt"
+        )
+        assert watched_bytes == b"after", watched_bytes
 
 
-_RUST_VERSION_RE = re.compile(r"rustc \d+\.\d+\.\d+(?: \([^\r\n]+\))?")
+# Shard 4 worst-case watchdog budget: D2's 180 + 900 s drivers and D4's
+# 300 s driver = 23 min (all three passed locally under TCG in 146 s total).
+# Three 120 s boots + three 120 s normal syncs + three 30 s exits = 13.5 min.
+# Allow another three 180 s recovery syncs (9 min), even if normal syncs fail.
+# Adding main's entire 13.3 min shard-4 baseline (conservatively including
+# its measured C++ run/setup again) gives 58.8 min under heavy.yml's 60 min.
+# Host image copying/fsck and runner stalls remain risks near the job limit;
+# watchdogs are failure bounds, never assertions on workload performance.
+_RUST_SMOKE_TIMEOUT = 180
+_RUST_CARGO_TIMEOUT = 900
+_RUST_VERSION_PREFIX = "rustc 1.83.0 "  # tools/alpine-runtimes.lock: rust 1.83.0-r1
+_RUST_EXPECTED_ANSWER = "42"  # census_mac::answer!() and census_dep::answer()
+_RUST_EXPECTED_THREADS = str(4 * 4096 * 42)
 _RUST_SMOKE_MAIN = r"""fn main() {
     let sum: u64 = (1..=100).sum();
     assert_eq!(sum, 5050);
     println!("rustc-smoke={sum}");
 }
 """
+# Only src/main.rs is swapped: print results for Python assertions while
+# preserving the pinned macro, dependency, build script and workspace.
 _RUST_CARGO_MAIN = r"""fn main() {
     let mac = census_mac::answer!();
     let dep = census_dep::answer();
@@ -1187,13 +1232,22 @@ printf 'step=rustc-version start\n'
 rust_version=$(rustc --version)
 printf 'rust-version=%s\n' "$rust_version"
 printf 'step=rustc-build start\n'
-if ! timeout 300 rustc --edition=2021 main.rs -o tiny > build.log 2>&1; then
+rc=0
+timeout 100 rustc --edition=2021 main.rs -o tiny > build.log 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
     cat build.log
+    printf 'rustc-build-rc=%s\n' "$rc"
     exit 11
 fi
 printf 'step=rustc-run start\n'
-result=$(timeout 60 ./tiny)
-printf '%s\n' "$result"
+rc=0
+timeout 60 ./tiny > run.log 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    cat run.log
+    printf 'rustc-run-rc=%s\n' "$rc"
+    exit 12
+fi
+cat run.log
 """
 _RUST_CARGO_DRIVER_SH = r"""set -eu
 export PATH=/bin:/usr/bin
@@ -1204,34 +1258,54 @@ mkdir -p "$HOME" "$TMPDIR" /work-rust/m10
 printf 'step=rustc-version start\n'
 rust_version=$(rustc --version)
 printf 'rust-version=%s\n' "$rust_version"
+cargo_version=$(cargo --version)
+printf 'cargo-version=%s\n' "$cargo_version"
 
 printf 'step=m10-offline-rust start\n'
-cp -a /opt/m10/run.sh /opt/m10/rust /work-rust/m10/
+cp -a /opt/m10/run.sh /opt/m10/rust /work-rust/m10/ || { echo "rust-copy-m10-failed" >&2; exit 20; }
 # run.sh executes ./target/debug/census, so its target must stay at that path.
 export CARGO_TARGET_DIR=/work-rust/m10/rust/target
-test ! -e "$CARGO_TARGET_DIR"
-if ! timeout 600 sh /work-rust/m10/run.sh rust > /work-rust/m10-rust.log 2>&1; then
+test ! -e "$CARGO_TARGET_DIR" || {
+    printf 'rust-target-exists=%s\n' "$CARGO_TARGET_DIR" >&2
+    exit 23
+}
+rc=0
+timeout 400 sh /work-rust/m10/run.sh rust > /work-rust/m10-rust.log 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
     cat /work-rust/m10-rust.log
+    printf 'm10-rust-rc=%s\n' "$rc"
     exit 12
 fi
 printf 'm10-offline-rust=ok\n'
 
 printf 'step=cargo-build start\n'
-cp -a /opt/m10/rust /work-rust/project
-cp /work-rust/main.rs /work-rust/project/src/main.rs
+cp -a /opt/m10/rust /work-rust/project || { echo "rust-copy-project-failed" >&2; exit 21; }
+cp /work-rust/main.rs /work-rust/project/src/main.rs || { echo "rust-copy-main-failed" >&2; exit 22; }
 cd /work-rust/project
 export CARGO_HOME=/work-rust/cargo-home
 export CARGO_TARGET_DIR=/work-rust/target
 mkdir -p "$CARGO_HOME"
-test ! -e "$CARGO_TARGET_DIR"
+test ! -e "$CARGO_TARGET_DIR" || {
+    printf 'cargo-target-exists=%s\n' "$CARGO_TARGET_DIR" >&2
+    exit 24
+}
 # Keep the image's pinned workspace, lockfile, vendor checksums, macro and build script.
-if ! timeout 600 cargo build --offline --locked > /work-rust/build.log 2>&1; then
+rc=0
+timeout 400 cargo build --offline --locked > /work-rust/build.log 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
     cat /work-rust/build.log
+    printf 'cargo-build-rc=%s\n' "$rc"
     exit 13
 fi
 printf 'step=cargo-run start\n'
-result=$(timeout 60 "$CARGO_TARGET_DIR/debug/census")
-printf '%s\n' "$result"
+rc=0
+timeout 60 "$CARGO_TARGET_DIR/debug/census" > /work-rust/run.log 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
+    cat /work-rust/run.log
+    printf 'cargo-run-rc=%s\n' "$rc"
+    exit 14
+fi
+cat /work-rust/run.log
 """
 
 
@@ -1249,29 +1323,31 @@ def test_rustc_tiny_smoke(boot, tmp_path, artifacts, request):
             "/work-rust-smoke/main.rs": _RUST_SMOKE_MAIN,
             "/work-rust-smoke/run-d2.sh": _RUST_SMOKE_DRIVER_SH,
         },
+        logs={
+            "/work-rust-smoke/build.log": artifacts / "rustc-build.log",
+            "/work-rust-smoke/run.log": artifacts / "rustc-run.log",
+        },
     ) as guest:
         m, disk = guest.machine, guest.disk
-        try:
-            done, elapsed_s = _run_driver(m, "ash /work-rust-smoke/run-d2.sh", timeout=420)
-            kv = parse_kv_lines(done.output.splitlines(), ["rust-version", "rustc-smoke"])
-            _record_runtime_metrics(
-                guest,
-                artifacts,
-                request,
-                workload="rust-smoke",
-                elapsed_s=elapsed_s,
-                rust_version=kv["rust-version"],
-                result=kv["rustc-smoke"],
-            )
-            assert _RUST_VERSION_RE.fullmatch(kv["rust-version"]), kv
-            assert kv["rustc-smoke"] == "5050", kv
-            _shutdown_and_fsck(m, disk, sync_timeout=180)
-            _assert_x86_64_elf(
-                disk, "/work-rust-smoke/tiny", tmp_path / "rust-tiny", elf_types={2, 3}
-            )
-        finally:
-            m.close()
-            _try_dump_artifact(disk, "/work-rust-smoke/build.log", artifacts / "rustc-build.log")
+        done, elapsed_s = _run_driver(
+            m, "ash /work-rust-smoke/run-d2.sh", timeout=_RUST_SMOKE_TIMEOUT
+        )
+        kv = parse_kv_lines(done.output.splitlines(), ["rust-version", "rustc-smoke"])
+        _record_runtime_metrics(
+            guest,
+            artifacts,
+            request,
+            workload="rust-smoke",
+            elapsed_s=elapsed_s,
+            rust_version=kv["rust-version"],
+            result=kv["rustc-smoke"],
+        )
+        assert kv["rust-version"].startswith(_RUST_VERSION_PREFIX), kv
+        assert kv["rustc-smoke"] == "5050", kv
+        _shutdown_and_fsck(m, disk)
+        _assert_x86_64_elf(
+            disk, "/work-rust-smoke/tiny", tmp_path / "rust-tiny", elf_types=_ELF_EXEC_TYPES
+        )
 
 
 @pytest.mark.heavy
@@ -1280,7 +1356,7 @@ def test_rustc_cargo_with_proc_macro(boot, tmp_path, artifacts, request):
 
     Run #581's workload unchanged, then build a fresh copy whose binary prints
     the macro, vendored dependency, build-script and joined-thread results.
-    Keep caches and temporaries on ext4; check frame floors, fsck and both ELFs.
+    Keep caches and temporaries on ext4; check the frame floor, fsck and both ELFs.
     """
     with _runtime_guest(
         boot,
@@ -1289,46 +1365,55 @@ def test_rustc_cargo_with_proc_macro(boot, tmp_path, artifacts, request):
             "/work-rust/main.rs": _RUST_CARGO_MAIN,
             "/work-rust/run-d2.sh": _RUST_CARGO_DRIVER_SH,
         },
+        logs={
+            "/work-rust/m10-rust.log": artifacts / "m10-rust.log",
+            "/work-rust/build.log": artifacts / "cargo-build.log",
+            "/work-rust/run.log": artifacts / "cargo-run.log",
+        },
     ) as guest:
         m, disk = guest.machine, guest.disk
-        try:
-            done, elapsed_s = _run_driver(m, "ash /work-rust/run-d2.sh", timeout=1380)
-            kv = parse_kv_lines(
-                done.output.splitlines(),
-                [
-                    "rust-version",
-                    "m10-offline-rust",
-                    "cargo-macro",
-                    "cargo-vendor",
-                    "cargo-build",
-                    "cargo-threads",
-                ],
-            )
-            _record_runtime_metrics(
-                guest,
-                artifacts,
-                request,
-                workload="rust-cargo",
-                elapsed_s=elapsed_s,
-                results=kv,
-            )
-            assert _RUST_VERSION_RE.fullmatch(kv["rust-version"]), kv
-            assert kv["m10-offline-rust"] == "ok", kv
-            assert kv["cargo-macro"] == "42", kv
-            assert kv["cargo-vendor"] == "42", kv
-            assert kv["cargo-build"] == "ready", kv
-            assert kv["cargo-threads"] == "688128", kv
-            _shutdown_and_fsck(m, disk, sync_timeout=180)
-            _assert_x86_64_elf(
-                disk, "/work-rust/target/debug/census", tmp_path / "rust-census", elf_types={2, 3}
-            )
-            _assert_x86_64_elf(
-                disk,
-                "/work-rust/m10/rust/target/debug/census",
-                tmp_path / "m10-rust-census",
-                elf_types={2, 3},
-            )
-        finally:
-            m.close()
-            _try_dump_artifact(disk, "/work-rust/m10-rust.log", artifacts / "m10-rust.log")
-            _try_dump_artifact(disk, "/work-rust/build.log", artifacts / "cargo-build.log")
+        done, elapsed_s = _run_driver(m, "ash /work-rust/run-d2.sh", timeout=_RUST_CARGO_TIMEOUT)
+        kv = parse_kv_lines(
+            done.output.splitlines(),
+            [
+                "rust-version",
+                "cargo-version",
+                "m10-offline-rust",
+                "cargo-macro",
+                "cargo-vendor",
+                "cargo-build",
+                "cargo-threads",
+            ],
+        )
+        _record_runtime_metrics(
+            guest,
+            artifacts,
+            request,
+            workload="rust-cargo",
+            elapsed_s=elapsed_s,
+            rust_version=kv["rust-version"],
+            cargo_version=kv["cargo-version"],
+            cargo_macro=kv["cargo-macro"],
+            cargo_vendor=kv["cargo-vendor"],
+            cargo_build=kv["cargo-build"],
+            cargo_threads=kv["cargo-threads"],
+        )
+        assert kv["rust-version"].startswith(_RUST_VERSION_PREFIX), kv
+        assert kv["m10-offline-rust"] == "ok", kv
+        assert kv["cargo-macro"] == _RUST_EXPECTED_ANSWER, kv
+        assert kv["cargo-vendor"] == _RUST_EXPECTED_ANSWER, kv
+        assert kv["cargo-build"] == "ready", kv
+        assert kv["cargo-threads"] == _RUST_EXPECTED_THREADS, kv
+        _shutdown_and_fsck(m, disk)
+        _assert_x86_64_elf(
+            disk,
+            "/work-rust/target/debug/census",
+            tmp_path / "rust-census",
+            elf_types=_ELF_EXEC_TYPES,
+        )
+        _assert_x86_64_elf(
+            disk,
+            "/work-rust/m10/rust/target/debug/census",
+            tmp_path / "m10-rust-census",
+            elf_types=_ELF_EXEC_TYPES,
+        )
