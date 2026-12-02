@@ -362,3 +362,13 @@ $(BUILD)/alpine-runtimes.ext4: tools/mkrootfs-runtimes.sh tools/alpine-image-lib
 	tools/mkrootfs-runtimes.sh $@
 
 rootfs-runtimes: $(BUILD)/alpine-runtimes.ext4 ## Build the deterministic M10 runtime image with offline sources
+
+.PHONY: gvisor-mm-tests rootfs-gvisor-mm
+gvisor-mm-tests: deps-zig ## Cross-build the pinned mm/signal gVisor subset
+	tools/fetch-gvisor-tests.sh
+	GVISOR_TEST_SUITE=mm tools/build-gvisor-tests.sh
+
+$(BUILD)/alpine-gvisor-mm.ext4: tools/mkrootfs-gvisor.sh tools/ext4-image.sh tools/alpine-lock.py tools/ext4-signed-hash.sh $(BUILD)/deps/alpine-minirootfs/.version $(wildcard $(BUILD)/gvisor-mm-tests/tests.txt $(BUILD)/gvisor-mm-tests/build-report.json)
+	GVISOR_DIR=$(BUILD)/gvisor-mm-tests tools/mkrootfs-gvisor.sh $@
+
+rootfs-gvisor-mm: $(BUILD)/alpine-gvisor-mm.ext4 ## Build deterministic Alpine mm/signal gVisor image

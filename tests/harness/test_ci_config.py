@@ -1008,6 +1008,12 @@ def test_heavy_pr_filter_selects_only_relevant_changes(
         "rootfs-runtimes",
         "$(BUILD)/deps/alpine-runtimes/.lock",
         "$(BUILD)/alpine-runtimes.ext4",
+        "gvisor-tests",
+        "rootfs-gvisor",
+        "gvisor-mm-tests",
+        "rootfs-gvisor-mm",
+        "$(BUILD)/alpine-gvisor.ext4",
+        "$(BUILD)/alpine-gvisor-mm.ext4",
         "test-host",
         "build",
     ],
@@ -1025,6 +1031,12 @@ def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
         "rootfs-runtimes:\n\trootfs\n"
         "$(BUILD)/deps/alpine-runtimes/.lock:\n\tlock\n"
         "$(BUILD)/alpine-runtimes.ext4:\n\timage\n"
+        "gvisor-tests:\n\timage\n"
+        "rootfs-gvisor:\n\timage\n"
+        "gvisor-mm-tests:\n\timage\n"
+        "rootfs-gvisor-mm:\n\timage\n"
+        "$(BUILD)/alpine-gvisor.ext4:\n\timage\n"
+        "$(BUILD)/alpine-gvisor-mm.ext4:\n\timage\n"
     )
     after = before.replace(target + ":\n\t", target + ":\n\tchanged ")
     revision = "origin/main...HEAD"

@@ -223,6 +223,10 @@ GuestExecutor = Callable[[str, str, str, Path, float], tuple[str, int, bool]]
 class GuestRunnerError(RuntimeError):
     """Transport, framing, isolation, or guest-hang error in the serial gVisor runner."""
 
+    def __init__(self, message: str, kernel_logs: list[str] | None = None):
+        super().__init__(message)
+        self.kernel_logs = kernel_logs or []
+
 
 class _SessionState(enum.Enum):
     NEW = "new"
@@ -244,11 +248,14 @@ def parse_guest_frame(chunk: str, token: str, expected_cmd: str) -> tuple[str, l
     begin_rx = re.compile(rf"(?:^|\n)GVISOR_BEGIN {re.escape(token)}\n")
     matches = list(begin_rx.finditer(clean))
     if len(matches) != 1:
-        raise GuestRunnerError(f"expected 1 GVISOR_BEGIN {token} marker, found {len(matches)}")
+        raise GuestRunnerError(
+            f"expected 1 GVISOR_BEGIN {token} marker, found {len(matches)}", logs
+        )
     before = [line for line in clean[: matches[0].start()].splitlines() if line]
     if before != [expected_cmd]:
         raise GuestRunnerError(
-            f"unexpected output before GVISOR_BEGIN {token}: {before!r} (expected [{expected_cmd!r}])"
+            f"unexpected output before GVISOR_BEGIN {token}: {before!r} (expected [{expected_cmd!r}])",
+            logs,
         )
     return clean[matches[0].end() :], logs
 
@@ -484,6 +491,7 @@ class GuestSession:
         try:
             text, logs = parse_guest_frame(raw_chunk, token, line)
         except GuestRunnerError as error:
+            self.kernel_logs.extend(error.kernel_logs)
             raise self._fail(str(error)) from error
         self.kernel_logs.extend(logs)
         if end.group(2) == "2":
@@ -506,7 +514,9 @@ class GuestSession:
             return
         self._machine.send_line("QUIT")
         try:
-            bye = self._machine.expect(r"(?:^|\n)GVISOR_BYE\n", 30.0)
+            bye = self._machine.expect(r"(?:^|(?<=\n))GVISOR_BYE\n", 30.0)
+            _, logs = split_logs(bye.string[self._cursor : bye.start()])
+            self.kernel_logs.extend(logs)
             prompt = self._machine.expect(PROMPT, 30.0)
         except AssertionError as error:
             raise self._fail(f"guest runner did not exit cleanly: {error}") from error

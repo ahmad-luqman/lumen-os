@@ -479,7 +479,7 @@ tests = [
 ]
 
 [[feature]]
-name = "gVisor mm/signal spike plumbing (#582): separate offline build profile, complete source closures, native failure propagation and reference/image routing; native reference measured and gated; Lumen measured, ungated"
+name = "gVisor mm/signal spike plumbing (#582): separate offline build profile, complete source closures, native failure propagation and reference/image routing; native reference measured and gated"
 milestone = "M10"
 tests = [
     "harness:test_ci_config::test_gvisor_mm_reference_workflow_records_and_uploads_native_baseline",
@@ -516,7 +516,10 @@ milestone = "M10"
 tests = [
     "harness:test_gvisor_mm::test_gvisor_mm_scenario_uses_separate_reference_and_image",
     "harness:test_gvisor_mm::test_mm_xfails_are_strict_native_passes",
-    "harness:test_gvisor_mm::test_sigbus_logs_require_exact_case_and_message",
+    "harness:test_gvisor_mm::test_sigbus_logs_require_exact_case_and_message[*]",
+    "harness:test_gvisor_mm::test_parameterized_sigbus_through_executor",
+    "harness:test_gvisor_mm::test_gvisor_suite_fake_machine_gates_logs_and_missing_binary[*]",
+    "harness:test_gvisor_mm::test_mm_durations_select_reference_and_find_distinct_artifacts",
     "harness:test_gvisor_mm::test_gvisor_executor_attributes_only_case_logs",
     "harness:test_gvisor_mm::test_mm_heavy_workflow_builds_and_keeps_separate_evidence",
 ]

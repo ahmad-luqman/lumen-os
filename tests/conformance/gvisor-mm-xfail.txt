@@ -2,8 +2,9 @@
 # Socket-list syntax: <binary:Suite.Case> [kind] # <reason> #<issue number>.
 # All entries use strict fail: PASS, SKIP, TIMEOUT and ERROR are not excused.
 #
-# Evidence: build/d5-run1 (TCG), checked against sources and section 8.
-# The four ExceptionTest hardware cases are NOT xfails: #599 requires KVM.
+# Evidence: the PR's host TCG run and heavy KVM run, checked against sources and section 8.
+# The four ExceptionTest cases (#599) fail only under TCG: QEMU raises no
+# #AC/#XM and no x87 #MF without fwait; KVM runs keep them strict.
 # SigtimedwaitTest.NullTimeoutReturnsEINTR is a native timeout, not an xfail.
 # MREMAP_DONTUNMAP is unsupported by decision (#579), but this pinned subset
 # has no such case: do not manufacture stale entries.
@@ -19,9 +20,9 @@ mlock_test:MlockTest.RlimitMemlockInsufficient # capset cannot drop CAP_IPC_LOCK
 mlock_test:MlockTest.RlimitMemlockZero # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
 mlock_test:MremapLockedTest.RlimitMemlockInsufficient # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
 mlock_test:MremapLockedTest.RlimitMemlockZero # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
-mmap_test:MMapNoFixtureTest.Map32Bit # MAP_32BIT is accepted and ignored by decision (section 8 mmap table); placement stays top-down #579
-mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/0 # EFAULT precedes source-tail/destination unmap; Linux v6.12 unmaps before failing; backlog #631
-mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/1 # EFAULT precedes source-tail/destination unmap; Linux v6.12 unmaps before failing; backlog #631
+mmap_test:MMapNoFixtureTest.Map32Bit # MAP_32BIT is accepted and ignored by decision (section 8 mmap table); placement stays top-down #578
+mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/0 # EFAULT precedes source-tail/destination unmap; Linux v6.12 unmaps before failing (Lumen reports 6.6; the test skips these checks on Linux >= 6.17); backlog #631
+mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/1 # EFAULT precedes source-tail/destination unmap; Linux v6.12 unmaps before failing (Lumen reports 6.6; the test skips these checks on Linux >= 6.17); backlog #631
 rlimits_test:RlimitTest.ParseProcPidLimits # /proc/self/limits is absent (ENOENT); backlog #632
 rlimits_test:RlimitTest.SetRlimitHigher # reads missing /proc/self/limits after successful limit reduction; backlog #632
 rlimits_test:RlimitTest.UnprivilegedSetRlimit # capset cannot drop CAP_SYS_RESOURCE; hard-limit raise remains privileged by decision (section 8, B3) #540

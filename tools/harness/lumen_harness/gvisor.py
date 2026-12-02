@@ -72,6 +72,10 @@ MM_BINARIES = {
 IMAGE = BUILD_DIR / "alpine-gvisor.ext4"
 XFAIL_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-xfail.txt"
 NATIVE_FILE = REPO_ROOT / "tests" / "conformance" / "gvisor-native.txt"
+MM_BUILD = BUILD_DIR / "gvisor-mm-tests"
+MM_IMAGE = BUILD_DIR / "alpine-gvisor-mm.ext4"
+MM_NATIVE_FILE = NATIVE_FILE.with_name("gvisor-mm-native.txt")
+MM_XFAIL_FILE = XFAIL_FILE.with_name("gvisor-mm-xfail.txt")
 CASE_TIMEOUT_S = 300
 # Outer per-case watchdog for the guest runner: ~11x above the slowest measured
 # passes (5.5 s native in reference run 46279011722, 5.0 s KVM in run
@@ -1062,8 +1066,9 @@ def binary_durations(
     """Compute per-binary total durations (seconds) from schema-3 gVisor reports.
 
     Accepts report JSON files and/or directories searched recursively for
-    `gvisor-report*.json`. Deduplicates equal-content binary entries (the
-    scenario always writes the report to both `test-results/` and
+    `gvisor-report*.json` and `gvisor-mm-report*.json`. Ignores binaries outside
+    the reference. Deduplicates equal-content binary entries (the scenario
+    always writes the report to both `test-results/` and
     `test-artifacts/`, and the artifacts copy is kept on failure) while
     rejecting conflicting duplicates. Rejects any binary with runner `errors`,
     `not_run` cases, or missing per-case durations, sums durations over `cases`
@@ -1082,17 +1087,25 @@ def binary_durations(
         if isinstance(baseline, Path)
         else baseline
     )
+    reference_binaries = {case.split(":", 1)[0] for case in reference}
     report_files: list[Path] = []
     for raw_path in paths:
         path = Path(raw_path)
         if path.is_file():
             report_files.append(path)
         elif path.is_dir():
-            report_files.extend(sorted(p for p in path.rglob("gvisor-report*.json") if p.is_file()))
+            report_files.extend(
+                sorted(
+                    p
+                    for pattern in ("gvisor-report*.json", "gvisor-mm-report*.json")
+                    for p in path.rglob(pattern)
+                    if p.is_file()
+                )
+            )
         else:
             raise ValueError(f"report path does not exist: {path}")
     if not report_files:
-        raise ValueError("no gvisor-report*.json files found")
+        raise ValueError("no gvisor-report*.json or gvisor-mm-report*.json files found")
     totals: dict[str, float] = {}
     seen_runs: dict[str, dict] = {}
     for report_file in report_files:
@@ -1100,6 +1113,8 @@ def binary_durations(
         if report.get("schema") != 3 or not isinstance(report.get("binaries"), dict):
             raise ValueError(f"{report_file}: expected schema-3 gVisor report")
         for binary, run in report["binaries"].items():
+            if reference and binary not in reference_binaries:
+                continue
             if not _BINARY.fullmatch(binary):
                 raise ValueError(f"{report_file}: invalid binary name {binary!r}")
             if binary in seen_runs:
@@ -1180,7 +1195,8 @@ def main(argv: list[str] | None = None) -> int:
     record.add_argument("--output", type=Path, required=True)
     durations_cmd = sub.add_parser("durations")
     durations_cmd.add_argument("reports", nargs="+", type=Path)
-    durations_cmd.add_argument("--baseline", type=Path, default=NATIVE_FILE)
+    durations_cmd.add_argument("--baseline", type=Path)
+    durations_cmd.add_argument("--suite", choices=("socket", "mm"), default="socket")
     durations_cmd.add_argument("--xfail", type=Path, default=None)
     durations_cmd.add_argument("--listed-timeout", type=float, default=GUEST_LISTED_TIMEOUT_S)
     durations_cmd.add_argument("--allow-partial", action="store_true")
@@ -1189,9 +1205,7 @@ def main(argv: list[str] | None = None) -> int:
         header_source = (
             args.output
             if args.output.exists()
-            else (
-                NATIVE_FILE.with_name("gvisor-mm-native.txt") if args.allow_timeout else NATIVE_FILE
-            )
+            else (MM_NATIVE_FILE if args.allow_timeout else NATIVE_FILE)
         )
         header = ""
         for line in header_source.read_text().splitlines():
@@ -1215,7 +1229,8 @@ def main(argv: list[str] | None = None) -> int:
                     xfail=xfail,
                     listed_timeout_s=args.listed_timeout,
                     allow_partial=args.allow_partial,
-                    baseline=args.baseline,
+                    baseline=args.baseline
+                    or (MM_NATIVE_FILE if args.suite == "mm" else NATIVE_FILE),
                 )
             )
         )

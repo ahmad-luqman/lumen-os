@@ -111,6 +111,7 @@ _GVISOR_ALLOWED_WARN = re.compile(
 
 # These exact cases deliberately access pages beyond the backing object's EOF.
 # The case verdict still has to pass; SIGBUS in any other case remains loud.
+# SIGBUS is limited to EOF cases; trap lines stay global for deliberate user traps across suites.
 _GVISOR_SIGBUS_CASES = frozenset(
     {
         "mmap_test:MMapDeathTest.TruncateAfterCOWBreak",
@@ -128,7 +129,7 @@ _GVISOR_SIGBUS_WARN = re.compile(
 
 
 def _gvisor_executor(session, log_cases):
-    """Associate newly collected logs with the exact command, including retries."""
+    """Associate newly collected logs with the exact case, including retries."""
 
     def execute(cmd, binary, arg, log, timeout_s):
         before = len(session.kernel_logs)
@@ -145,17 +146,22 @@ def _gvisor_executor(session, log_cases):
 def _unexpected_gvisor_logs(
     logs: list[str], accel: str, log_cases: dict[int, str] | None = None
 ) -> list[str]:
-    return [
-        line
-        for index, line in enumerate(logs)
-        if level_of(line) in LOUD
-        and not is_host_timed(line, accel)
-        and _GVISOR_ALLOWED_WARN.match(without_stamp(line)) is None
-        and not (
-            (log_cases or {}).get(index) in _GVISOR_SIGBUS_CASES
-            and _GVISOR_SIGBUS_WARN.fullmatch(without_stamp(line))
-        )
-    ]
+    log_cases = log_cases or {}
+    unexpected = []
+    for index, line in enumerate(logs):
+        text = without_stamp(line)
+        if (
+            level_of(line) in LOUD
+            and not is_host_timed(line, accel)
+            and _GVISOR_ALLOWED_WARN.match(text) is None
+            and not _is_case_sigbus(text, log_cases.get(index))
+        ):
+            unexpected.append(line)
+    return unexpected
+
+
+def _is_case_sigbus(text: str, case: str | None) -> bool:
+    return case in _GVISOR_SIGBUS_CASES and _GVISOR_SIGBUS_WARN.fullmatch(text) is not None
 
 
 @pytest.mark.heavy
@@ -212,7 +218,9 @@ def test_gvisor_mm_suite(boot, tmp_path, artifacts, request, pytestconfig):
 
     The native musl sigtimedwait timeout keeps its short watchdog, without an
     xfail. Hardware exception cases remain strict: KVM supplies the evidence
-    for #AC/#XM and waiting x87 instructions that TCG does not implement.
+    for #AC/#XM and x87 #MF without fwait that TCG does not implement.
+    A local TCG run is expected to fail on the four ExceptionTest cases.
+    Build with `make gvisor-mm-tests rootfs-gvisor-mm`.
     LUMEN_GVISOR_SHARD splits this suite independently across the heavy jobs;
     unmeasured binaries use gvisor_guest's default duration until KVM reports
     provide weights. Reports use LUMEN_GVISOR_MM_REPORT, separate from sockets.
@@ -223,13 +231,15 @@ def test_gvisor_mm_suite(boot, tmp_path, artifacts, request, pytestconfig):
         artifacts,
         request,
         pytestconfig,
-        image=gvisor.IMAGE.with_name("alpine-gvisor-mm.ext4"),
-        build=gvisor.BUILD.with_name("gvisor-mm-tests"),
-        native=gvisor.NATIVE_FILE.with_name("gvisor-mm-native.txt"),
-        xfail=gvisor.load_xfail(gvisor.XFAIL_FILE.with_name("gvisor-mm-xfail.txt")),
+        image=gvisor.MM_IMAGE,
+        build=gvisor.MM_BUILD,
+        native=gvisor.MM_NATIVE_FILE,
+        xfail=gvisor.load_xfail(gvisor.MM_XFAIL_FILE),
         expected_count=len(gvisor.MM_BINARIES),
         report_env="LUMEN_GVISOR_MM_REPORT",
         allow_native_timeout=True,
+        report_name="gvisor-mm-report.json",
+        build_command="make gvisor-mm-tests rootfs-gvisor-mm",
     )
 
 
@@ -247,11 +257,13 @@ def _run_gvisor_suite(
     expected_count,
     allow_native_timeout=False,
     report_env="LUMEN_GVISOR_REPORT",
+    report_name="gvisor-report.json",
+    build_command="make gvisor-tests rootfs-gvisor",
 ):
     if not image.is_file():
         if os.environ.get("CI") and sys.platform == "linux":
-            pytest.fail(f"{image} is missing: build the selected gVisor image first")
-        pytest.skip(f"no {image}; build the selected gVisor image first")
+            pytest.fail(f"{image} is missing: run `{build_command}`")
+        pytest.skip(f"no {image}; run `{build_command}`")
 
     if not native.is_file():
         pytest.fail(f"missing {native}: re-record the native reference on Linux")
@@ -286,7 +298,7 @@ def _run_gvisor_suite(
     m.expect(PROMPT, 60)
 
     logs_dir = artifacts / "logs"
-    report_path = artifacts / "gvisor-report.json"
+    report_path = artifacts / report_name
     problems_path = artifacts / "gvisor-problems.txt"
     extra_report = os.environ.get(report_env, "").strip()
     runs: dict[str, gvisor.Run] = {}
