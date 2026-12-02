@@ -14,7 +14,7 @@
   "node/local/census-local-1.0.0.tgz": "022a84e669743c83dcdccd65485cdb7dfe2047eefb3f2648b25b77ec1b045d8d",
   "node/local/index.cjs": "1737ef29ba647e558b55fccbdaebad1b5737bc2528f166d42d062e240a25c766",
   "node/local/package.json": "7567ab30a9dd9aa6bbbe9bbbfe37a77eed72feda51add65757352f497dfe0fbe",
-  "node/main.cjs": "91e234706eb8a27f0ac128b93ed48468291cc39c80a56e3360970dc8e1289540",
+  "node/main.cjs": "4960d3261486b63ceffbd24ced6a76bfde7fb368ab6030bdf9eb0defcacc3bb4",
   "node/package.json": "e7471f81f6018bd9c0d80230d3657b37d05fee38a73ef49668dbb7b717baa73d",
   "run.sh": "c86a31bb1ca956c953a388e0f80f4d0293506e59f7a9100f501f94fbccd1632c",
   "rust/.cargo/config.toml": "a01b87e607d6f4575906dde605ff16d4a9425389f78230f99f7a5af516637391",

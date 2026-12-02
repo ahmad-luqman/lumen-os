@@ -2189,15 +2189,19 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   floors and outcomes only, with autouse `_runtime_shard_gate` /
   `_RUNTIME_SHARDS` pinning D1–D4 across the 4 heavy shards so after
   `merge-junit`, `junit_results` (which ignores `<skipped/>`) sees exactly one
-  result per test; helpers `_require_runtime_rootfs` and `_assert_x86_64_elf`
-  for D1–D4; feature rows in `tests/features/runtimes.toml`:
+  result per test; shared helpers `_require_runtime_rootfs`, `_runtime_guest`,
+  `_run_driver`, `_record_runtime_metrics`, and `_shutdown_and_fsck` (D3, D4)
+  plus `_assert_x86_64_elf` (D4); feature rows in `tests/features/runtimes.toml`:
   D3 `test_node_eval_smoke` and `test_node_v8_jit_libuv_http_and_npm` #605
   running `node --version`/`node -e`, `/opt/m10/run.sh node`, and a staged
-  offline `npm install` + Node app exercising V8 JIT, WebAssembly linear memory
-  (recording `/proc/self/statm`, `/proc/self/status` `VmPTE`, and largest
-  `PROT_NONE` VMA in `/proc/self/maps`), `fs/promises`, libuv
-  timers, `fs.watch` inotify, `worker_threads`, and loopback HTTP with `e2fsck`
-  and persisted file checks;
+  offline `npm install --install-links` (verified `Type: directory`) + `npm test
+  --offline` exercising deterministic V8 optimizing JIT, WebAssembly linear
+  memory (OOB guard-page trap recovery, `memory.grow`, >= 8 GiB `VmSize`
+  reservation floor, `/proc/self/statm`, `/proc/self/status` `VmPTE`, and
+  largest `PROT_NONE` VMA in `/proc/self/maps` before/after), `fs/promises`,
+  libuv timer floor, `fs.watch` change event (libuv inotify backend),
+  `worker_threads`, and loopback HTTP with `e2fsck`, log artifact capture, and
+  persisted file checks;
   D4 `test_cpp20_multifile_build` #606 running `/opt/m10/run.sh cpp` plus a
   parallel `make -j2` multi-file C++20 build exercising `<thread>`,
   `<filesystem>`, `std::format`, concepts, and cross-`.so` exception unwinding
