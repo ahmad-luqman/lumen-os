@@ -25,7 +25,14 @@ import pytest
 from lumen_harness import BUILD_DIR
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
 from lumen_harness.gvisor_guest import Shard
-from lumen_harness.qemu import EXIT_SUCCESS, Devices, ExpectTimeout, Machine, default_accel
+from lumen_harness.qemu import (
+    EXIT_SUCCESS,
+    Devices,
+    ExpectTimeout,
+    Machine,
+    default_accel,
+    timeout_scale,
+)
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import (
     BusyboxRun,
@@ -41,9 +48,9 @@ from lumen_harness.shell import PROMPT, assert_frame_floor, mem_frames, parse_kv
 
 logger = logging.getLogger(__name__)
 
-# Heavy-shard assignment: D2-D4 are implemented; D1 reserves the exact test
-# names in ARCHITECTURE section 8. Keep Rust off shard 2 (27.5 min on main,
-# including test_mm_scale); shard 4 was 14 min, shard 3 16.4, shard 1 22.2.
+# Heavy-shard assignment: D1-D4 use the test names in ARCHITECTURE section 8.
+# Keep Rust off shard 2 (27.5 min on main, including test_mm_scale);
+# shard 4 was 14 min, shard 3 16.4, shard 1 22.2.
 # Each gate runs once across heavy.yml's four KVM shards. Local unsharded
 # runs (unset LUMEN_GVISOR_SHARD) run every test.
 # Shard 3 runs its quarter of gVisor (~7 min on KVM) plus both Node gates inside
@@ -62,6 +69,15 @@ logger = logging.getLogger(__name__)
 # its measured C++ run/setup again) gives 59.5 min under heavy.yml's 60 min.
 # Host image copying/fsck and runner stalls remain risks near the job limit;
 # watchdogs are failure bounds, never assertions on workload performance.
+# Shard 1: main's ~22 min + D1's 300 + 600 s drivers (15 min), two
+# 120 s boots + two 120 s normal syncs + two 30 s exits (9 min), plus
+# two failure-path 30 s prompt waits + 180 s recovery syncs (7 min) =
+# ~53 min, leaving ~7 min for copying/fsck and host stalls under 60 min.
+# The 7 min recovery allowance is a worst case overlapping the normal path.
+# A revision without the #581 workload measured 6 s / 21 s on KVM with
+# go1.23.9; these are observations, not timing assertions. The driver watchdog
+# bounds the whole script; step watchdogs only name the hung step. Their sum
+# exceeds the driver timeout, so a late hang under slow TCG may lose the QUIT dump.
 _RUNTIME_SHARDS: dict[str, int] = {
     "test_go_run_smoke": 1,
     "test_go_build_goroutines_and_http": 1,
@@ -1468,3 +1484,303 @@ def test_rustc_cargo_with_proc_macro(boot, tmp_path, artifacts, request):
             tmp_path / "m10-rust-census",
             elf_types=_ELF_EXEC_TYPES,
         )
+
+
+_GO_SMOKE_TIMEOUT = 300
+_GO_FULL_TIMEOUT = 600
+_GO_STEP_TIMEOUT = 240
+_GO_VERSION_TIMEOUT = 30
+_GO_COMPILE_ALLOWANCE = 90
+_GO_VERSION = "go version go1.23.9 linux/amd64"  # tools/alpine-runtimes.lock
+_GO_EXPECTED_COUNT = 64
+_GO_EXPECTED_SUM = sum(n * n for n in range(1, _GO_EXPECTED_COUNT + 1))
+_GO_EXPECTED_HTTP = f"count={_GO_EXPECTED_COUNT} sum={_GO_EXPECTED_SUM}"
+_GO_MOD = "module lumen.local/gate\n\ngo 1.23\n"
+_GO_HELLO = 'package main\nimport "fmt"\nfunc main() { fmt.Println("hello=lumen-go") }\n'
+_GO_MAIN = r"""package main
+
+import (
+    "fmt"
+    "io"
+    "net"
+    "net/http"
+    "os"
+    "runtime"
+    "sync"
+)
+
+const wantCount, wantSum = @COUNT@, @SUM@
+
+func fanout() (int, int) {
+    jobs := make(chan int)
+    results := make(chan int)
+    var wg sync.WaitGroup
+    for worker := 0; worker < 8; worker++ {
+        wg.Add(1)
+        go func() {
+            defer wg.Done()
+            for n := range jobs {
+                results <- n * n
+            }
+        }()
+    }
+    go func() {
+        // Keep the input literal independent of the expected count.
+        for n := 1; n <= 64; n++ {
+            jobs <- n
+        }
+        close(jobs)
+        wg.Wait()
+        close(results)
+    }()
+    count, total := 0, 0
+    for n := range results {
+        count++
+        total += n
+    }
+    return count, total
+}
+
+func main() {
+    procs := runtime.GOMAXPROCS(0)
+    count, total := fanout()
+    if count != wantCount || total != wantSum {
+        panic(fmt.Sprintf("fanout: count=%d sum=%d", count, total))
+    }
+    runtime.GC()
+    listener, err := net.Listen("tcp", "127.0.0.1:0")
+    if err != nil {
+        panic(err)
+    }
+    wantBody := fmt.Sprintf("count=%d sum=%d", count, total)
+    server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+        if r.Method != "GET" || r.URL.Path != "/fanout" {
+            http.Error(w, "unexpected request", http.StatusBadRequest)
+            return
+        }
+        fmt.Fprint(w, wantBody)
+    })}
+    served := make(chan struct{})
+    go func() {
+        err := server.Serve(listener)
+        if err != http.ErrServerClosed {
+            fmt.Fprintln(os.Stderr, "Serve:", err)
+            os.Exit(1)
+        }
+        close(served)
+    }()
+    // No proxy or external network, and no short guest-clock deadline:
+    // the step's timeout and the driver watchdog bound a stalled exchange.
+    transport := &http.Transport{Proxy: nil}
+    client := &http.Client{Transport: transport}
+    response, err := client.Get("http://" + listener.Addr().String() + "/fanout")
+    if err != nil {
+        panic(err)
+    }
+    body, err := io.ReadAll(response.Body)
+    closeErr := response.Body.Close()
+    if err != nil || closeErr != nil || response.StatusCode != 200 || string(body) != wantBody {
+        panic(fmt.Sprintf("HTTP: status=%d body=%q read=%v close=%v", response.StatusCode, body, err, closeErr))
+    }
+    transport.CloseIdleConnections()
+    if err := server.Close(); err != nil {
+        panic(err)
+    }
+    <-served
+    fmt.Printf("numcpu=%d\n", runtime.NumCPU())
+    fmt.Printf("gomaxprocs=%d\ngoroutines-count=%d\ngoroutines-sum=%d\n", procs, count, total)
+    fmt.Printf("http-status=%d\nhttp-body=%s\nhttp-closed=ok\n", response.StatusCode, body)
+}
+""".replace("@COUNT@", str(_GO_EXPECTED_COUNT)).replace("@SUM@", str(_GO_EXPECTED_SUM))
+_GO_TEST = r"""package main
+
+import "testing"
+
+func TestFanout(t *testing.T) {
+    count, total := fanout()
+    if count != wantCount || total != wantSum {
+        t.Fatalf("fanout: count=%d sum=%d", count, total)
+    }
+}
+"""
+_GO_ENV_SH = r"""set -eu
+export PATH=/bin:/usr/bin
+export HOME=/work-go/home GOPATH=/work-go/gopath GOCACHE=/work-go/cache
+export GOTMPDIR=/work-go/tmp TMPDIR=/work-go/tmp
+export GOPROXY=off GOSUMDB=off GOTOOLCHAIN=local
+export GOPRIVATE= GONOPROXY= GONOSUMDB= GOFLAGS=-mod=readonly
+mkdir -p "$HOME" "$GOPATH" "$GOCACHE" "$GOTMPDIR"
+cd /work-go/app
+step() {
+    name=$1 code=$2 log=$3 signal=$4 seconds=$5
+    shift 5
+    printf 'step=%s start\n' "$name"
+    rc=0
+    # BusyBox signals only the direct child; Go compile/test children are orphaned on TERM.
+    timeout -k 10 -s "$signal" "$seconds" "$@" > "$log" 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        cat "$log" || true
+        case "$rc" in
+            124|131|137|143) printf 'step=%s timed-out\n' "$name" ;;
+        esac
+        # After SIGQUIT the Go runtime exits 2, just like a panic; the log says which.
+        printf '%s-rc=%s\n' "$name" "$rc"
+        exit "$code"
+    fi
+}
+"""
+
+
+def _go_driver(*, full: bool) -> str:
+    """Return the smoke or full ash script; watchdogs scale with timeout_scale().
+
+    Failed steps exit 10-15 (20 for copy, 21/22 for cache cleanup) and print
+    <step>-rc=, plus timed-out for watchdog signal/timeout exit codes.
+    """
+    scale = timeout_scale()
+    step_timeout = max(1, int(_GO_STEP_TIMEOUT * scale))
+    version_timeout = max(1, int(_GO_VERSION_TIMEOUT * scale))
+    test_timeout = max(1, int(max(30, _GO_STEP_TIMEOUT - _GO_COMPILE_ALLOWANCE) * scale))
+    script = (
+        _GO_ENV_SH
+        + rf"""
+step go-version 10 /work-go/version.log TERM {version_timeout} go version
+printf 'go-version='
+cat /work-go/version.log
+"""
+    )
+    if not full:
+        script += rf"""
+step go-run 11 /work-go/run.log TERM {step_timeout} go run .
+cat /work-go/run.log
+"""
+    else:
+        script += rf"""
+mkdir -p /work-go/m10
+cp -a /opt/m10/run.sh /opt/m10/go /opt/m10/go-proxy /work-go/m10/ || {{
+    echo "go-copy-m10-failed" >&2
+    exit 20
+}}
+step m10-offline-go 15 /work-go/m10-go.log TERM {step_timeout} sh /work-go/m10/run.sh go
+printf 'm10-offline-go=ok\n'
+# The pinned workload's own caches (GOCACHE and GOPATH under its base) are
+# removed to make room on the image for the supplemental build.
+# Its built binary (go/main) stays for the on-disk ELF check.
+[ -d /work-go/m10/go-build ] && [ -d /work-go/m10/go-cache ] || {{ echo go-cache-missing >&2; exit 21; }}
+rm -rf /work-go/m10/go-build /work-go/m10/go-cache || {{ echo go-cache-rm-failed >&2; exit 22; }}
+step go-test 12 /work-go/test.log TERM {step_timeout} go test -timeout {test_timeout}s -count=1 -v ./...
+printf 'go-test=ok\n'
+step go-build 13 /work-go/build.log TERM {step_timeout} go build -o /work-go/app/main .
+# The image's BusyBox timeout supports -s SIG; QUIT dumps Go goroutines.
+step go-binary 14 /work-go/run.log QUIT {step_timeout} ./main
+cat /work-go/run.log
+"""
+    return script
+
+
+@pytest.mark.heavy
+def test_go_run_smoke(boot, tmp_path, artifacts, request):
+    """D1 (#603): offline Alpine Go compiles and runs hello on a 2 GiB guest.
+
+    Check the version, hello output, frame floor and persisted output after
+    sync/e2fsck. Sources, home, temporary files and caches all live on ext4.
+    """
+    with _runtime_guest(
+        boot,
+        tmp_path,
+        {
+            "/work-go/app/go.mod": _GO_MOD,
+            "/work-go/app/main.go": _GO_HELLO,
+            "/work-go/run-d1.sh": _go_driver(full=False),
+        },
+        logs={f"/work-go/{name}": artifacts / name for name in ("version.log", "run.log")},
+    ) as guest:
+        m, disk = guest.machine, guest.disk
+        done, elapsed_s = _run_driver(m, "ash /work-go/run-d1.sh", timeout=_GO_SMOKE_TIMEOUT)
+        kv = parse_kv_lines(done.output.splitlines(), ["go-version", "hello"])
+        _record_runtime_metrics(
+            guest,
+            artifacts,
+            request,
+            workload="go-smoke",
+            elapsed_s=elapsed_s,
+            go_version=kv["go-version"],
+        )
+        assert kv["go-version"] == _GO_VERSION, kv
+        assert kv["hello"] == "lumen-go", kv
+        _shutdown_and_fsck(m, disk)
+    assert (artifacts / "run.log").read_bytes() == b"hello=lumen-go\n"
+
+
+@pytest.mark.heavy
+def test_go_build_goroutines_and_http(boot, tmp_path, artifacts, request):
+    """D1 (#603): offline go test/build and an ext4 binary's goroutine/HTTP gate.
+
+    Run #581's pinned file:// GOPROXY workload unchanged. The extra program
+    supplies printed WaitGroup/channel fanout and HTTP results it lacks, and
+    checks NumCPU/GOMAXPROCS against the guest SMP from Lumen's affinity mask.
+    Check same-process loopback HTTP and clean server shutdown, frame floor,
+    persisted ELF/report and sync/e2fsck. Compiler/test child processes must
+    finish with pidfd support unavailable on Lumen; this checks the outcome,
+    not the fallback syscalls.
+    """
+    with _runtime_guest(
+        boot,
+        tmp_path,
+        {
+            "/work-go/app/go.mod": _GO_MOD,
+            "/work-go/app/main.go": _GO_MAIN,
+            "/work-go/app/main_test.go": _GO_TEST,
+            "/work-go/run-d1.sh": _go_driver(full=True),
+        },
+        logs={
+            f"/work-go/{name}": artifacts / name
+            for name in ("version.log", "m10-go.log", "test.log", "build.log", "run.log")
+        },
+    ) as guest:
+        m, disk = guest.machine, guest.disk
+        done, elapsed_s = _run_driver(m, "ash /work-go/run-d1.sh", timeout=_GO_FULL_TIMEOUT)
+        report_keys = [
+            "numcpu",
+            "gomaxprocs",
+            "goroutines-count",
+            "goroutines-sum",
+            "http-status",
+            "http-body",
+            "http-closed",
+        ]
+        kv = parse_kv_lines(
+            done.output.splitlines(), ["go-version", "m10-offline-go", "go-test", *report_keys]
+        )
+        _record_runtime_metrics(
+            guest,
+            artifacts,
+            request,
+            workload="go-build",
+            elapsed_s=elapsed_s,
+            go_version=kv["go-version"],
+        )
+        assert kv["go-version"] == _GO_VERSION, kv
+        assert kv["go-test"] == "ok", kv
+        assert kv["m10-offline-go"] == "ok", kv
+        assert int(kv["numcpu"]) == guest.smp, kv
+        assert int(kv["gomaxprocs"]) == guest.smp, kv
+        assert int(kv["goroutines-count"]) == _GO_EXPECTED_COUNT, kv
+        assert int(kv["goroutines-sum"]) == _GO_EXPECTED_SUM, kv
+        assert kv["http-status"] == "200", kv
+        assert kv["http-body"] == _GO_EXPECTED_HTTP, kv
+        assert kv["http-closed"] == "ok", kv
+        _shutdown_and_fsck(m, disk)
+        _assert_x86_64_elf(
+            disk, "/work-go/app/main", tmp_path / "go-main", elf_types=_ELF_EXEC_TYPES
+        )
+        _assert_x86_64_elf(
+            disk, "/work-go/m10/go/main", tmp_path / "m10-go-main", elf_types=_ELF_EXEC_TYPES
+        )
+    report = "".join(f"{key}={kv[key]}\n" for key in report_keys)
+    assert (artifacts / "run.log").read_bytes() == report.encode()
+    test_log = (artifacts / "test.log").read_text()
+    assert "--- PASS: TestFanout" in test_log and "\nPASS\n" in test_log, test_log
+
+    m10_log = (artifacts / "m10-go.log").read_text()
+    assert re.search(r"^ok[ \t]+census\.local/workload[ \t]+", m10_log, re.MULTILINE), m10_log

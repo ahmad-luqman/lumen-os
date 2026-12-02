@@ -28,3 +28,13 @@ tests = [
     "scenario:test_runtimes::test_rustc_tiny_smoke",
     "scenario:test_runtimes::test_rustc_cargo_with_proc_macro",
 ]
+
+# D1 (#603): Alpine Go smoke and goroutine/HTTP build gates.
+[[feature]]
+name = "Alpine Go run, test and build (pinned file:// GOPROXY workload test success, goroutines, channels, WaitGroup and loopback net/http on ext4; 2 GiB KVM heavy tier, #603, D1)"
+milestone = "M10"
+tier = "heavy"
+tests = [
+    "scenario:test_runtimes::test_go_run_smoke",
+    "scenario:test_runtimes::test_go_build_goroutines_and_http",
+]
