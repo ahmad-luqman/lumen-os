@@ -3,6 +3,7 @@
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::fmt;
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use crate::error::VfsError;
 use crate::locks::AdvisoryLocks;
@@ -106,6 +107,14 @@ pub trait VfsInode: Send + Sync {
 
     /// Decrement explicit open-reference count, returning the new value.
     fn dec_open_count(&self) -> u32;
+
+    /// Per-inode atomic inotify watch counter for the lock-free unwatched fast
+    /// path (M10 C1, #601). `Some(&AtomicU32)` on filesystems that embed a
+    /// counter (`ext4`, `tmpfs`); `None` on pseudo-filesystems that fall back
+    /// to the global untracked counter.
+    fn watch_counter(&self) -> Option<&AtomicU32> {
+        None
+    }
 
     /// True if this inode has been detached-unlinked (`st_nlink == 0` while open).
     ///
@@ -341,6 +350,7 @@ pub fn append_without_end<I: VfsInode + ?Sized>(inode: &I, buf: &[u8]) -> Result
 /// sleeping lock.
 pub struct OpenGuard {
     inode: Arc<dyn VfsInode>,
+    released: AtomicBool,
 }
 
 /// Why [`OpenGuard::try_new`] refused a reference, kept apart inside the
@@ -377,7 +387,7 @@ impl OpenGuard {
     /// Opens go through [`OpenGuard::try_new`] (or `open_inode_guarded`).
     pub fn new_unchecked(inode: Arc<dyn VfsInode>) -> Self {
         inode.inc_open_count();
-        Self { inode }
+        Self { inode, released: AtomicBool::new(false) }
     }
 
     /// Acquire an open reference on `inode`, then check that the inode
@@ -404,7 +414,7 @@ impl OpenGuard {
     pub(crate) fn try_new_or_refused(inode: Arc<dyn VfsInode>) -> Result<Self, Refused> {
         inode.inc_open_count();
         // On an error `guard` drops and gives the reference back.
-        let guard = Self { inode };
+        let guard = Self { inode, released: AtomicBool::new(false) };
         let meta = guard.inode.stat().map_err(Refused::Stat)?;
         // `is_detached` after `stat`, never before: a detach sets both under
         // the lock `stat` took, so a zero `nlink` read there comes with its
@@ -420,18 +430,46 @@ impl OpenGuard {
     pub fn inode(&self) -> &Arc<dyn VfsInode> {
         &self.inode
     }
+
+    /// Release this guard's open reference before [`Drop`], returning the
+    /// remaining `open_count` if this call performed the decrement (idempotent).
+    ///
+    /// Keeps the `Arc<dyn VfsInode>` alive so callers can inspect the inode
+    /// (e.g. checking `IN_DELETE_SELF` at last close) after `open_count` drops.
+    pub fn release_early(&self) -> Option<u32> {
+        if !self.released.swap(true, Ordering::AcqRel) {
+            debug_assert!(
+                self.inode.open_count() > 0,
+                "open count of inode {:?}:{} already 0 before OpenGuard::release_early",
+                self.inode.dev_id(),
+                self.inode.ino()
+            );
+            Some(self.inode.dec_open_count())
+        } else {
+            None
+        }
+    }
 }
 
 /// A clone is another open reference on the same inode, never refused
 /// (unlike [`OpenGuard::try_new`]): the inode is already open.
 impl Clone for OpenGuard {
     fn clone(&self) -> Self {
+        debug_assert!(
+            !self.released.load(Ordering::Acquire),
+            "OpenGuard cloned after release_early on inode {:?}:{}",
+            self.inode.dev_id(),
+            self.inode.ino()
+        );
         Self::new_unchecked(Arc::clone(&self.inode))
     }
 }
 
 impl Drop for OpenGuard {
     fn drop(&mut self) {
+        if *self.released.get_mut() {
+            return;
+        }
         // This guard's own reference is still counted, so the count is at
         // least 1 here unless a reference was given back twice.
         debug_assert!(

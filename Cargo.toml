@@ -124,6 +124,7 @@ lumen-pipe = { path = "crates/lumen-pipe" }
 lumen-tty = { path = "crates/lumen-tty" }
 lumen-eventfd = { path = "crates/lumen-eventfd" }
 lumen-epoll = { path = "crates/lumen-epoll" }
+lumen-inotify = { path = "crates/lumen-inotify" }
 lumen-sockabi = { path = "crates/lumen-sockabi" }
 lumen-unix = { path = "crates/lumen-unix" }
 # M9 network stack dependency, licensed 0BSD.

@@ -152,6 +152,9 @@ fn follow_scripts(
         let mut head = [0; shebang::BINPRM_BUF_SIZE];
         let len = file.source.len().map_err(|e| e.to_errno())?.min(head.len() as u64) as usize;
         file.source.read_exact(0, &mut head[..len]).map_err(|e| e.to_errno())?;
+        if len > 0 {
+            file.source.notify_access();
+        }
         let Some(script) = shebang::parse(&head[..len]).map_err(|e| exec_errno(e.errno()))? else { break };
         let original = argv.refs()?;
         let rewritten = budget.rewrite(&script, &spelling, &original).map_err(|e| exec_errno(e.errno()))?;

@@ -10,6 +10,7 @@ use crate::cache::{DentryCache, DentryTarget, InodeCache, Released};
 use crate::error::VfsError;
 use crate::fd::{LockFamily, VfsLock};
 use crate::fs::{FileSystem, VfsInode};
+use crate::fsnotify::{FsEvent, FsNotifyHooks};
 use crate::types::{DevId, Ino, InodeType};
 
 /// Summary of an active mount for `/proc/mounts` and the `mount` command.
@@ -366,6 +367,15 @@ pub trait VfsCacheOps {
     /// == 0`, not detached; its number possibly another inode's): the
     /// caller refuses such a one, as `resolve::removed_dir_parent` does.
     fn inode_removed_dir_parent(&self, dir: &Arc<dyn VfsInode>) -> Option<Arc<dyn VfsInode>>;
+
+    /// Allocate a nonzero rename cookie shared across inotify instances.
+    fn next_notify_cookie(&self) -> u32 {
+        0
+    }
+
+    /// Deliver one post-lock filesystem notification (`ops.rs`, `umount`).
+    /// Must only be called with no Lock 1–9b held.
+    fn emit_fsnotify(&self, _event: FsEvent<'_>) {}
 }
 
 /// The Lock-9 VFS lookup tables (#264): the kernel's (`vfs::KernelVfsTables`,
@@ -393,6 +403,7 @@ pub struct VfsTables<F: LockFamily> {
     mounts: F::Lock<MountTable>,
     dentries: F::Lock<DentryCache>,
     inodes: F::Lock<InodeCache>,
+    hooks: Option<FsNotifyHooks>,
 }
 
 impl<F: LockFamily> VfsTables<F> {
@@ -408,7 +419,18 @@ impl<F: LockFamily> VfsTables<F> {
         dentries: F::Lock<DentryCache>,
         inodes: F::Lock<InodeCache>,
     ) -> Self {
-        Self { mounts, dentries, inodes }
+        Self { mounts, dentries, inodes, hooks: None }
+    }
+
+    /// Like [`from_locks`](Self::from_locks), installing post-lock filesystem
+    /// notification hooks (inotify) invoked by `ops.rs` and `umount`.
+    pub const fn from_locks_with_hooks(
+        mounts: F::Lock<MountTable>,
+        dentries: F::Lock<DentryCache>,
+        inodes: F::Lock<InodeCache>,
+        hooks: FsNotifyHooks,
+    ) -> Self {
+        Self { mounts, dentries, inodes, hooks: Some(hooks) }
     }
 
     /// Empty tables: [`DentryCache::DEFAULT_CAPACITY`] names and
@@ -420,6 +442,16 @@ impl<F: LockFamily> VfsTables<F> {
             F::Lock::new(MountTable::new()),
             F::Lock::new(DentryCache::with_default_capacity()),
             F::Lock::new(InodeCache::new()),
+        )
+    }
+
+    /// Empty tables with post-lock filesystem notification hooks installed.
+    pub fn with_hooks(hooks: FsNotifyHooks) -> Self {
+        Self::from_locks_with_hooks(
+            F::Lock::new(MountTable::new()),
+            F::Lock::new(DentryCache::with_default_capacity()),
+            F::Lock::new(InodeCache::new()),
+            hooks,
         )
     }
 
@@ -475,7 +507,9 @@ impl<F: LockFamily> VfsTables<F> {
         };
         drop(evicted);
         let MountRecord { fs, parent_mountpoint, mount_path, .. } = record;
+        let dev = fs.dev_id();
         drop((parent_mountpoint, mount_path));
+        self.emit_fsnotify(FsEvent::Unmount { dev });
         Ok(fs)
     }
 
@@ -826,5 +860,15 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         };
         self.drop_pruned(dropped, None);
         parent
+    }
+
+    fn next_notify_cookie(&self) -> u32 {
+        self.hooks.map_or(0, |h| (h.next_cookie)())
+    }
+
+    fn emit_fsnotify(&self, event: FsEvent<'_>) {
+        if let Some(h) = self.hooks {
+            (h.emit)(event);
+        }
     }
 }

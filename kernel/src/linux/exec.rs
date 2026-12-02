@@ -14,7 +14,7 @@ use lumen_vfs::VfsError;
 use lumen_vm::{INTERP_BASE, PIE_BASE};
 
 use crate::linux::errno;
-use crate::mm::user_vm::{AddressSpace, ElfImage, ImageFile, ImageSource, LoadedProgram, UserVmError};
+use crate::mm::user_vm::{AddressSpace, ElfImage, ExecGuard, ImageFile, ImageSource, LoadedProgram, UserVmError};
 use crate::vfs;
 
 /// Why a binary could not be loaded. The read and interpreter errors name
@@ -100,22 +100,33 @@ pub fn open_path(cwd: Option<&Arc<dyn lumen_vfs::VfsInode>>, path: &[u8]) -> Res
             None
         }
     };
-    open_inode(named.resolved.inode, identity)
+    let watch_parent = named.resolved.parent.as_ref().map(|(p, n)| lumen_vfs::WatchParent::new(p, n));
+    open_inode_with_parent(named.resolved.inode, identity, watch_parent)
 }
 
 /// Hold an executable inode open through loading. Non-regular files or files
 /// with no execute bit return EACCES; this does not deny concurrent writes.
-pub fn open_inode(
+fn open_inode_with_parent(
     inode: alloc::sync::Arc<dyn lumen_vfs::VfsInode>,
     path: Option<Arc<[u8]>>,
+    watch_parent: Option<lumen_vfs::WatchParent>,
 ) -> Result<ExecFile, VfsError> {
     let guard = lumen_vfs::OpenGuard::try_new(inode)?;
     let inode = guard.inode();
-    if inode.inode_type() != lumen_vfs::InodeType::File || inode.stat()?.mode & 0o111 == 0 {
+    let mode = match inode.stat() {
+        Ok(m) => m.mode,
+        Err(e) => {
+            vfs::inotify::release_open(&guard);
+            return Err(e);
+        }
+    };
+    if inode.inode_type() != lumen_vfs::InodeType::File || mode & 0o111 == 0 {
+        vfs::inotify::release_open(&guard);
         return Err(VfsError::Acces);
     }
+    vfs::inotify::notify_open_inode(inode, watch_parent.as_ref(), lumen_inotify::IN_OPEN, true);
     let image = path.map(|path| ImageFile::of(inode.as_ref(), path));
-    Ok(ExecFile { source: ImageSource::File(guard), image })
+    Ok(ExecFile { source: ImageSource::File(Arc::new(ExecGuard::new(guard, watch_parent))), image })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -161,6 +172,7 @@ impl Image {
         }
         let mut head = [0; EHDR_SIZE];
         source.read_exact(0, &mut head).map_err(read_error)?;
+        source.notify_access();
         let header = ElfHeader::parse(&head).map_err(bad)?;
         let range = header.phdr_range();
         if range.end > size {

@@ -519,6 +519,7 @@ dependencies = [
  "lumen-futex",
  "lumen-gfx",
  "lumen-heap",
+ "lumen-inotify",
  "lumen-input",
  "lumen-mm",
  "lumen-net",

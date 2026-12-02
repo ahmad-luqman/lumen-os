@@ -6,10 +6,11 @@ use alloc::vec::Vec;
 use core::cell::{RefCell, RefMut};
 use core::fmt;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::error::VfsError;
 use crate::fs::{OpenGuard, VfsInode};
+use crate::fsnotify::WatchParent;
 use crate::ops::Opened;
 use crate::types::{AccessMode, InodeType, OpenFlags};
 use crate::{MAX_FDS, next_open_file_id};
@@ -97,6 +98,19 @@ pub struct OpenFile<L: VfsLock<u64> = LocalLock<u64>> {
     /// contract on [`VfsInode::readdir`](crate::VfsInode::readdir)).
     pub dir_cursor: L,
     open_guard: OpenGuard,
+    /// Shared reference count across this open description and any active
+    /// `mmap` mappings cloned from it: `IN_CLOSE_*` fires only when the last
+    /// holder (last fd close or last `munmap`) decrements it to 0.
+    close_refs: Arc<AtomicU32>,
+    /// True once this description's own reference in `close_refs` was released.
+    close_released: AtomicBool,
+    /// Weak reference to the parent directory and final component name at open
+    /// time, for inotify directory-watch child events (including deferred
+    /// FIFO/char-device `IN_OPEN`, `IN_ACCESS`, `IN_MODIFY`, `IN_ATTRIB`, and
+    /// `IN_CLOSE_*`). Holding a `Weak` avoids pinning unwatched parents in
+    /// memory or delaying tmpfs quota return; any watched parent is pinned by
+    /// its watch in `INOTIFY_WATCHES`.
+    watch_parent: Option<WatchParent>,
 }
 
 impl<L: VfsLock<u64>> OpenFile<L> {
@@ -119,7 +133,7 @@ impl<L: VfsLock<u64>> OpenFile<L> {
     /// order), any of Locks 5 to 9, or a spinlock.
     pub fn new_unchecked_flags(inode: Arc<dyn VfsInode>, path: Arc<[u8]>, flags: OpenFlags) -> Result<Self, VfsError> {
         flags.access_mode()?;
-        Self::build(OpenGuard::try_new(inode)?, path, flags)
+        Self::build(OpenGuard::try_new(inode)?, path, flags, None)
     }
 
     /// Construct a new open file description with `fd_refs = 1` from what
@@ -127,11 +141,16 @@ impl<L: VfsLock<u64>> OpenFile<L> {
     /// takes that open's reference over (no second count) and its checked
     /// flags. Never sleeps.
     pub fn from_opened(opened: Opened) -> Result<Self, VfsError> {
-        let (guard, path, flags) = opened.into_parts();
-        Self::build(guard, path, flags)
+        let (guard, path, flags, watch_parent) = opened.into_parts();
+        Self::build(guard, path, flags, watch_parent)
     }
 
-    fn build(guard: OpenGuard, path: Arc<[u8]>, flags: OpenFlags) -> Result<Self, VfsError> {
+    fn build(
+        guard: OpenGuard,
+        path: Arc<[u8]>,
+        flags: OpenFlags,
+        watch_parent: Option<WatchParent>,
+    ) -> Result<Self, VfsError> {
         let access_mode = flags.access_mode()?;
         let is_path = flags.is_path();
         let status_bits = if is_path { 0 } else { flags.status_bits() };
@@ -146,6 +165,9 @@ impl<L: VfsLock<u64>> OpenFile<L> {
             offset: L::new(0),
             dir_cursor: L::new(0),
             open_guard: guard,
+            close_refs: Arc::new(AtomicU32::new(1)),
+            close_released: AtomicBool::new(false),
+            watch_parent,
         })
     }
 
@@ -171,6 +193,45 @@ impl<L: VfsLock<u64>> OpenFile<L> {
     /// inode whose process has ended (its `stat()` says `ENOENT`).
     pub fn open_guard(&self) -> &OpenGuard {
         &self.open_guard
+    }
+
+    /// Borrow the raw weak parent directory and child name recorded at open
+    /// time without upgrading the `Weak` (so callers can check watch counters
+    /// before performing an atomic `Weak::upgrade`).
+    pub fn watch_parent_raw(&self) -> Option<&WatchParent> {
+        self.watch_parent.as_ref()
+    }
+
+    /// Acquire a shared close-notification reference for a file mapping cloned
+    /// from this open description so `IN_CLOSE_*` is deferred until both the
+    /// last fd close and the last `munmap` have completed.
+    pub fn clone_close_ref(&self) -> Arc<AtomicU32> {
+        let prev = self.close_refs.fetch_add(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "cloning close_ref after last close");
+        Arc::clone(&self.close_refs)
+    }
+
+    /// Release this description's own close-notification reference (idempotent).
+    /// Returns `Some(remaining)` on the first release (`Some(0)` means no
+    /// mappings still hold this description and the caller should emit
+    /// `IN_CLOSE_*`), or `None` if already released.
+    pub fn release_close_ref(&self) -> Option<u32> {
+        if self.close_released.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        let prev = self.close_refs.fetch_sub(1, Ordering::AcqRel);
+        debug_assert!(prev > 0, "close_refs underflow");
+        Some(prev - 1)
+    }
+
+    /// Release this description's open-reference count early (at last close or
+    /// drop of an uninstalled description, before `Drop`) so `IN_DELETE_SELF`
+    /// sees `open_count == 0` while the `Arc<dyn VfsInode>` remains borrowable.
+    ///
+    /// **Precondition:** no further [`Self::open_guard`] clones or I/O may run
+    /// on this description after this call.
+    pub fn release_open_guard(&self) -> Option<u32> {
+        self.open_guard.release_early()
     }
 
     /// The access mode the open checked (meaningless for `O_PATH`).

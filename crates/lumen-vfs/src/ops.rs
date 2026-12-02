@@ -41,6 +41,7 @@ use alloc::vec::Vec;
 use crate::cache::DentryTarget;
 use crate::error::VfsError;
 use crate::fs::{OpenGuard, Refused, VfsInode};
+use crate::fsnotify::{self, FsEvent, ResolvedParent, WatchParent};
 use crate::mount::VfsCacheOps;
 use crate::resolve::{
     Final, MAX_INODE_RACE_RETRIES, ResolveFlags, check_write_policy, cross_mounts_down, resolve_and_unify_magic_target,
@@ -248,6 +249,24 @@ fn lookup_and_unify_inode(
     Ok(first_inode.expect("loop ran at least once"))
 }
 
+/// True if `inode` was detached, renumbered, lost a link below `below_nlink`,
+/// or disappeared (`NoEnt`), calling `stat()` at most once.
+fn entry_gone(inode: &dyn VfsInode, orig_ino: Ino, below_nlink: u32) -> bool {
+    inode.is_detached()
+        || inode.ino() != orig_ino
+        || match inode.stat() {
+            Ok(m) => m.nlink < below_nlink,
+            Err(VfsError::NoEnt) => true,
+            Err(_) => false,
+        }
+}
+
+/// True if `inode` might have an inotify watch attached (fast lock-free check
+/// before allocating a rename cookie).
+fn maybe_watched(inode: &Arc<dyn VfsInode>) -> bool {
+    inode.watch_counter().is_none_or(|c| c.load(core::sync::atomic::Ordering::Acquire) != 0)
+}
+
 /// What [`open_inode_guarded`] opened: the open reference it took, the path
 /// and the flags the open checked, for
 /// [`OpenFile::from_opened`](crate::fd::OpenFile::from_opened). The flags
@@ -258,6 +277,7 @@ pub struct Opened {
     guard: OpenGuard,
     path: Arc<[u8]>,
     flags: OpenFlags,
+    watch_parent: Option<WatchParent>,
 }
 
 impl Opened {
@@ -276,8 +296,8 @@ impl Opened {
         self.flags
     }
 
-    pub(crate) fn into_parts(self) -> (OpenGuard, Arc<[u8]>, OpenFlags) {
-        (self.guard, self.path, self.flags)
+    pub(crate) fn into_parts(self) -> (OpenGuard, Arc<[u8]>, OpenFlags, Option<WatchParent>) {
+        (self.guard, self.path, self.flags, self.watch_parent)
     }
 }
 
@@ -304,8 +324,17 @@ pub fn open_inode(
     mode: u16,
     umask: u16,
 ) -> Result<(Arc<dyn VfsInode>, Vec<u8>), VfsError> {
-    let (guard, path_str, _) = open_inode_guarded(env, start_dir, path, flags, mode, umask)?.into_parts();
-    Ok((Arc::clone(guard.inode()), path_str.to_vec()))
+    // Kernel-internal opens drop their guard immediately and never install a
+    // descriptor (so they never emit a matching `IN_CLOSE_*`). Skip `IN_OPEN`
+    // while still emitting `IN_CREATE`/`IN_MODIFY` on mutation and checking
+    // deletion if a concurrent unlink raced the temporary guard.
+    let (guard, path_str, _, _) =
+        open_inode_guarded_inner(env, start_dir, path, flags, mode, umask, false, &mut |_| {})?.into_parts();
+    let inode = Arc::clone(guard.inode());
+    if guard.release_early() == Some(0) {
+        env.emit_fsnotify(FsEvent::CheckDelete { inode: &inode });
+    }
+    Ok((inode, path_str.to_vec()))
 }
 
 /// [`open_inode`] returning the open reference it took, as an [`Opened`] for
@@ -353,19 +382,37 @@ pub fn open_inode_guarded_with_truncate_error(
     umask: u16,
     on_truncate_error: &mut dyn FnMut(&dyn VfsInode),
 ) -> Result<Opened, VfsError> {
+    open_inode_guarded_inner(env, start_dir, path, flags, mode, umask, true, on_truncate_error)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn open_inode_guarded_inner(
+    env: &dyn VfsCacheOps,
+    start_dir: Option<&Arc<dyn VfsInode>>,
+    path: &[u8],
+    flags: OpenFlags,
+    mode: u16,
+    umask: u16,
+    emit_open: bool,
+    on_truncate_error: &mut dyn FnMut(&dyn VfsInode),
+) -> Result<Opened, VfsError> {
     for _ in 0..=MAX_CREAT_RACE_RETRIES {
-        if let Some((guard, path)) = open_once(env, start_dir, path, flags, mode, umask, on_truncate_error)? {
-            return Ok(Opened { guard, path, flags });
+        if let Some((guard, path, watch_parent)) =
+            open_once(env, start_dir, path, flags, mode, umask, emit_open, on_truncate_error)?
+        {
+            return Ok(Opened { guard, path, flags, watch_parent });
         }
     }
     Err(VfsError::Exist)
 }
 
-/// What one attempt of [`open_inode_guarded`] opened: the reference and the path.
-type OpenedOnce = (OpenGuard, Arc<[u8]>);
+/// What one attempt of [`open_inode_guarded`] opened: the reference, path, and
+/// optional weak parent + name for inotify directory-watch events.
+type OpenedOnce = (OpenGuard, Arc<[u8]>, Option<WatchParent>);
 
 /// One attempt of [`open_inode_guarded`]: `Ok(None)` when an `O_CREAT` open
 /// found a file that an unlink freed before the reference went up.
+#[allow(clippy::too_many_arguments)]
 fn open_once(
     env: &dyn VfsCacheOps,
     start_dir: Option<&Arc<dyn VfsInode>>,
@@ -373,6 +420,7 @@ fn open_once(
     flags: OpenFlags,
     mode: u16,
     umask: u16,
+    emit_open: bool,
     on_truncate_error: &mut dyn FnMut(&dyn VfsInode),
 ) -> Result<Option<OpenedOnce>, VfsError> {
     if flags.has_tmpfile() {
@@ -389,12 +437,13 @@ fn open_once(
             path,
             ResolveFlags { follow_final: !flags.has_nofollow(), empty_path: false, require_dir: flags.has_directory() },
         )?;
+        let watch_parent = resolved.parent.map(|(p, n)| WatchParent::new(&p, &n));
         let guard = OpenGuard::try_new(resolved.inode)?;
         let path_str = guard.inode().pseudo_path().map(Arc::from).unwrap_or(path_str);
-        return Ok(Some((guard, path_str)));
+        return Ok(Some((guard, path_str, watch_parent)));
     }
 
-    let inode = if flags.has_creat() {
+    let (inode, parent_info): (Arc<dyn VfsInode>, Option<ResolvedParent>) = if flags.has_creat() {
         let mut symlink_depth = 0usize;
         let mut first_hop = true;
         let mut cur_start_dir: Option<Arc<dyn VfsInode>> = start_dir.map(Arc::clone);
@@ -403,21 +452,21 @@ fn open_once(
         'follow: loop {
             let target = resolve_parent_with_depth(env, cur_start_dir.as_ref(), &cur_path, &mut symlink_depth)?;
             // `.` or `..` (without `O_EXCL`): the directory it names.
-            let mut dots_dir = |dots: &[u8]| -> Result<Arc<dyn VfsInode>, VfsError> {
-                Ok(resolve_path_with_depth(
+            let mut dots_dir = |dots: &[u8]| -> Result<(Arc<dyn VfsInode>, Option<ResolvedParent>), VfsError> {
+                let r = resolve_path_with_depth(
                     env,
                     Some(&target.parent),
                     dots,
                     ResolveFlags { follow_final: !flags.has_nofollow(), empty_path: false, require_dir: true },
                     &mut symlink_depth,
-                )?
-                .inode)
+                )?;
+                Ok((r.inode, r.parent))
             };
             // Rustc doesn't count this guarded arm toward covering every
             // case: a case added to `Final` needs adding to it by hand.
             let name = match target.final_component() {
                 Final::Root | Final::Dot | Final::DotDot if flags.has_excl() => return Err(VfsError::Exist),
-                Final::Root => break 'follow cross_mounts_down(env, Arc::clone(&target.parent)),
+                Final::Root => break 'follow (cross_mounts_down(env, Arc::clone(&target.parent)), None),
                 Final::Dot => break 'follow dots_dir(b".")?,
                 Final::DotDot => break 'follow dots_dir(b"..")?,
                 Final::Name(name) => name,
@@ -537,14 +586,29 @@ fn open_once(
                 None => run_creat()?,
             }
             match step.expect("run_creat returns Ok only after setting step") {
-                CreatStep::Created(guard) => return Ok(Some((guard, path_str))),
+                CreatStep::Created(guard) => {
+                    // Lock 3 has dropped; deliver IN_CREATE, then (for fd opens)
+                    // IN_OPEN on parent first, then child (Linux order).
+                    env.emit_fsnotify(FsEvent::on_child(&target.parent, fsnotify::CREATE, 0, name));
+                    if emit_open {
+                        env.emit_fsnotify(FsEvent::on_child(&target.parent, fsnotify::OPEN, 0, name));
+                        env.emit_fsnotify(FsEvent::on_self(guard.inode(), fsnotify::OPEN));
+                    }
+                    let watch_parent = Some(WatchParent::new(&target.parent, name));
+                    return Ok(Some((guard, path_str, watch_parent)));
+                }
                 CreatStep::Done(existing) => {
                     // Follow stacked mountpoints if `existing` is a mountpoint directory.
-                    let existing = cross_mounts_down(env, existing);
-                    if target.has_trailing_slash && existing.inode_type() != InodeType::Dir {
+                    let crossed = cross_mounts_down(env, Arc::clone(&existing));
+                    let parent = if Arc::ptr_eq(&crossed, &existing) {
+                        Some((Arc::clone(&target.parent), name.to_vec()))
+                    } else {
+                        None
+                    };
+                    if target.has_trailing_slash && crossed.inode_type() != InodeType::Dir {
                         return Err(VfsError::NotDir);
                     }
-                    break 'follow existing;
+                    break 'follow (crossed, parent);
                 }
                 CreatStep::FollowSymlink(existing) => {
                     symlink_depth += 1;
@@ -556,7 +620,7 @@ fn open_once(
                         if target.has_trailing_slash && resolved.inode_type() != InodeType::Dir {
                             return Err(VfsError::NotDir);
                         }
-                        break 'follow resolved;
+                        break 'follow (resolved, None);
                     }
                     let mut link_target = existing.readlink()?;
                     if link_target.is_empty() {
@@ -582,13 +646,13 @@ fn open_once(
             }
         }
     } else {
-        resolve_path(
+        let resolved = resolve_path(
             env,
             start_dir,
             path,
             ResolveFlags { follow_final: !flags.has_nofollow(), empty_path: false, require_dir: flags.has_directory() },
-        )?
-        .inode
+        )?;
+        (resolved.inode, resolved.parent)
     };
 
     if inode.inode_type() == InodeType::Symlink {
@@ -619,16 +683,46 @@ fn open_once(
         Err(Refused::Freed) if flags.has_creat() => return Ok(None),
         Err(r) => return Err(r.into()),
     };
-    if flags.has_trunc()
-        && guard.inode().inode_type() == InodeType::File
-        && let Err(e) = guard.inode().truncate(0)
-    {
-        on_truncate_error(&**guard.inode());
-        return Err(e);
+    let mut did_truncate = false;
+    if flags.has_trunc() && guard.inode().inode_type() == InodeType::File {
+        if let Err(e) = guard.inode().truncate(0) {
+            on_truncate_error(&**guard.inode());
+            if guard.release_early() == Some(0) {
+                env.emit_fsnotify(FsEvent::CheckDelete { inode: guard.inode() });
+            }
+            return Err(e);
+        }
+        did_truncate = true;
     }
 
+    // All VFS locks are released here; emit IN_OPEN before IN_MODIFY (O_TRUNC),
+    // parent event before child's own event (Linux order).
+    // Anon/Socket fail openat with -ENXIO, and Fifo/CharDevice defer IN_OPEN to
+    // openat after open_fifo and devpts::open succeed so failed opens never emit
+    // an unpaired IN_OPEN.
+    let itype = guard.inode().inode_type();
+    let isdir = fsnotify::isdir_bit(&**guard.inode());
+    let emit_open_here = emit_open
+        && match itype {
+            InodeType::File | InodeType::Dir | InodeType::Symlink | InodeType::BlockDevice => true,
+            InodeType::Fifo | InodeType::CharDevice | InodeType::Socket | InodeType::Anon => false,
+        };
+    if emit_open_here {
+        if let Some((ref p, ref n)) = parent_info {
+            env.emit_fsnotify(FsEvent::on_child(p, fsnotify::OPEN | isdir, 0, n));
+        }
+        env.emit_fsnotify(FsEvent::on_self(guard.inode(), fsnotify::OPEN | isdir));
+    }
+    if did_truncate {
+        if let Some((ref p, ref n)) = parent_info {
+            env.emit_fsnotify(FsEvent::on_child(p, fsnotify::MODIFY, 0, n));
+        }
+        env.emit_fsnotify(FsEvent::on_self(guard.inode(), fsnotify::MODIFY));
+    }
+
+    let watch_parent = parent_info.map(|(p, n)| WatchParent::new(&p, &n));
     let path_str = guard.inode().pseudo_path().map(Arc::from).unwrap_or(path_str);
-    Ok(Some((guard, path_str)))
+    Ok(Some((guard, path_str, watch_parent)))
 }
 
 /// `mkdirat(2)`: create a directory with `(mode & 0o7777) & !umask`. The
@@ -663,6 +757,7 @@ pub fn mkdir_at(
         Some(fs) => fs.with_rename_lock(&mut run)?,
         None => run()?,
     }
+    env.emit_fsnotify(FsEvent::on_child(&target.parent, fsnotify::CREATE | fsnotify::ISDIR, 0, name));
     Ok(created_dir.expect("mkdir run returns Ok only after setting created_dir"))
 }
 
@@ -708,6 +803,7 @@ pub fn mknod_at(
         Some(fs) => fs.with_rename_lock(&mut run)?,
         None => run()?,
     }
+    env.emit_fsnotify(FsEvent::on_child(&target.parent, fsnotify::CREATE, 0, name));
     Ok(created_node.expect("mknod run returns Ok only after setting created_node"))
 }
 
@@ -739,6 +835,8 @@ pub fn unlink_at(
     }
 
     let fs_opt = env.fs_by_dev(target.parent.dev_id());
+    let mut removed_child: Option<Arc<dyn VfsInode>> = None;
+    let mut post_err: Option<VfsError> = None;
     let mut run = || -> Result<(), VfsError> {
         let (_, since_gen) = env.cache_gens();
         let raw_child = target.parent.lookup(name)?;
@@ -757,7 +855,8 @@ pub fn unlink_at(
 
             let old_dev = child.dev_id();
             let old_ino = child.ino();
-            let removing_last_link = child.stat()?.nlink <= 1;
+            let old_nlink = child.stat()?.nlink;
+            let removing_last_link = old_nlink <= 1;
 
             env.dentry_invalidate(target.parent.dev_id(), target.parent.ino(), name);
             let removal_guard = if removing_last_link {
@@ -781,6 +880,11 @@ pub fn unlink_at(
                 // operation the volume errored under), and a lookup racing it may have
                 // cached the old name meanwhile.
                 env.dentry_invalidate(target.parent.dev_id(), target.parent.ino(), name);
+                if entry_gone(&*child, old_ino, old_nlink) {
+                    removed_child = Some(child);
+                    post_err = Some(err);
+                    return Ok(());
+                }
                 return Err(err);
             }
 
@@ -789,17 +893,12 @@ pub fn unlink_at(
                 if removed_arc.is_none() {
                     evict_if_cached_zombie(env, old_dev, old_ino);
                 }
-            } else {
-                let last_gone = child.is_detached()
-                    || child.ino() != old_ino
-                    || matches!(child.stat(), Ok(m) if m.nlink == 0)
-                    || matches!(child.stat(), Err(VfsError::NoEnt));
-                if last_gone {
-                    evict_zombie_inode(env, old_dev, old_ino);
-                }
+            } else if entry_gone(&*child, old_ino, 1) {
+                evict_zombie_inode(env, old_dev, old_ino);
             }
 
             env.dentry_invalidate(target.parent.dev_id(), target.parent.ino(), name);
+            removed_child = Some(child);
             Ok(())
         } else {
             if child.inode_type() != InodeType::Dir {
@@ -811,6 +910,7 @@ pub fn unlink_at(
 
             let old_dev = child.dev_id();
             let old_ino = child.ino();
+            let old_nlink = child.stat()?.nlink;
             env.dentry_invalidate(target.parent.dev_id(), target.parent.ino(), name);
             env.dentry_invalidate_dir(old_dev, old_ino);
             let (guard, removed_arc_opt) = InodeRemovalGuard::begin(env, old_dev, old_ino, since_gen);
@@ -835,6 +935,11 @@ pub fn unlink_at(
                 // operation the volume errored under), and a lookup racing it may have
                 // cached the old name meanwhile.
                 env.dentry_invalidate(target.parent.dev_id(), target.parent.ino(), name);
+                if entry_gone(&*child, old_ino, old_nlink) {
+                    removed_child = Some(child);
+                    post_err = Some(err);
+                    return Ok(());
+                }
                 return Err(err);
             }
             let _ = guard.finish();
@@ -843,14 +948,31 @@ pub fn unlink_at(
             }
             env.dentry_invalidate(target.parent.dev_id(), target.parent.ino(), name);
             env.dentry_invalidate_dir(old_dev, old_ino);
+            removed_child = Some(child);
             Ok(())
         }
     };
 
     match fs_opt {
-        Some(fs) => fs.with_rename_lock(&mut run),
-        None => run(),
+        Some(fs) => fs.with_rename_lock(&mut run)?,
+        None => run()?,
     }
+    let child = removed_child.expect("unlink run returns Ok only after setting removed_child");
+    // Linux order: for an unopened target, DELETE_SELF + IGNORED precede the
+    // parent's DELETE; an open/mapped target defers DELETE_SELF + IGNORED to
+    // last close/unmap, after DELETE.
+    if !remove_dir {
+        env.emit_fsnotify(FsEvent::on_self(&child, fsnotify::ATTRIB));
+        env.emit_fsnotify(FsEvent::CheckDelete { inode: &child });
+        env.emit_fsnotify(FsEvent::on_child(&target.parent, fsnotify::DELETE, 0, name));
+    } else {
+        env.emit_fsnotify(FsEvent::CheckDelete { inode: &child });
+        env.emit_fsnotify(FsEvent::on_child(&target.parent, fsnotify::DELETE | fsnotify::ISDIR, 0, name));
+    }
+    if let Some(err) = post_err {
+        return Err(err);
+    }
+    Ok(())
 }
 
 /// `linkat(2)`: create a hard link. A new name in use is `-EEXIST` (with a
@@ -917,9 +1039,12 @@ pub fn link_at(
     };
 
     match fs_opt {
-        Some(fs) => fs.with_rename_lock(&mut run),
-        None => run(),
+        Some(fs) => fs.with_rename_lock(&mut run)?,
+        None => run()?,
     }
+    env.emit_fsnotify(FsEvent::on_self(&old.inode, fsnotify::ATTRIB));
+    env.emit_fsnotify(FsEvent::on_child(&new_target.parent, fsnotify::CREATE, 0, new_name));
+    Ok(())
 }
 
 /// `symlinkat(2)`: create a symbolic link with verbatim non-empty `target`.
@@ -966,6 +1091,7 @@ pub fn symlink_at(
         Some(fs) => fs.with_rename_lock(&mut run)?,
         None => run()?,
     }
+    env.emit_fsnotify(FsEvent::on_child(&parent.parent, fsnotify::CREATE, 0, name));
     Ok(created_sym.expect("symlink run returns Ok only after setting created_sym"))
 }
 
@@ -1052,7 +1178,27 @@ pub fn rename_at2(
         return Err(VfsError::RoFs);
     }
 
+    enum RenameOutcome {
+        NoOp,
+        Exchanged {
+            old_inode: Arc<dyn VfsInode>,
+            new_inode: Arc<dyn VfsInode>,
+            epoch: u64,
+        },
+        Moved {
+            old_inode: Arc<dyn VfsInode>,
+            overwritten: Option<Arc<dyn VfsInode>>,
+            epoch: u64,
+            post_err: Option<VfsError>,
+        },
+        FailedVictimGone {
+            victim: Arc<dyn VfsInode>,
+            err: VfsError,
+        },
+    }
+
     let fs_opt = env.fs_by_dev(dev);
+    let mut outcome = RenameOutcome::NoOp;
     let mut run = || -> Result<(), VfsError> {
         // The checks below follow Linux's `do_renameat2` and `vfs_rename`, in
         // their order: the old name's `-ENOENT`; `RENAME_NOREPLACE`'s
@@ -1140,7 +1286,13 @@ pub fn rename_at2(
             // On a failure too (see unlink's).
             env.dentry_invalidate(old_target.parent.dev_id(), old_target.parent.ino(), old_name);
             env.dentry_invalidate(new_target.parent.dev_id(), new_target.parent.ino(), new_name);
-            return res;
+            res?;
+            outcome = RenameOutcome::Exchanged {
+                old_inode,
+                new_inode: new_inode_opt.expect("RENAME_EXCHANGE verified new_inode_opt"),
+                epoch: fsnotify::bump_rename_epoch(),
+            };
+            return Ok(());
         }
 
         struct PendingRenameRemoval<'a> {
@@ -1197,6 +1349,22 @@ pub fn rename_at2(
             // On a failure too (see unlink's).
             env.dentry_invalidate(old_target.parent.dev_id(), old_target.parent.ino(), old_name);
             env.dentry_invalidate(new_target.parent.dev_id(), new_target.parent.ino(), new_name);
+            let moved = new_target.parent.lookup(new_name).is_ok_and(|cur| cur.lock_id() == old_inode.lock_id());
+            if moved {
+                outcome = RenameOutcome::Moved {
+                    old_inode,
+                    overwritten: new_inode_opt,
+                    epoch: fsnotify::bump_rename_epoch(),
+                    post_err: Some(err),
+                };
+                return Ok(());
+            }
+            if let Some((new_inode, orig_ino, _)) = last_link_info
+                && entry_gone(&*new_inode, orig_ino, 1)
+            {
+                outcome = RenameOutcome::FailedVictimGone { victim: new_inode, err };
+                return Ok(());
+            }
             return Err(err);
         }
 
@@ -1209,14 +1377,10 @@ pub fn rename_at2(
                 evict_if_cached_zombie(env, pending_dev, pending_ino);
             }
         }
-        if let Some((new_inode, orig_ino, false)) = last_link_info {
-            let last_gone = new_inode.is_detached()
-                || new_inode.ino() != orig_ino
-                || matches!(new_inode.stat(), Ok(m) if m.nlink == 0)
-                || matches!(new_inode.stat(), Err(VfsError::NoEnt));
-            if last_gone {
-                evict_zombie_inode(env, new_inode.dev_id(), orig_ino);
-            }
+        if let Some((new_inode, orig_ino, false)) = last_link_info
+            && entry_gone(&*new_inode, orig_ino, 1)
+        {
+            evict_zombie_inode(env, new_inode.dev_id(), orig_ino);
         }
 
         env.dentry_invalidate(old_target.parent.dev_id(), old_target.parent.ino(), old_name);
@@ -1225,11 +1389,94 @@ pub fn rename_at2(
             env.dentry_invalidate_dir(d_dev, d_ino);
         }
 
+        outcome = RenameOutcome::Moved {
+            old_inode,
+            overwritten: new_inode_opt,
+            epoch: fsnotify::bump_rename_epoch(),
+            post_err: None,
+        };
         Ok(())
     };
 
     match fs_opt {
-        Some(fs) => fs.with_rename_lock(&mut run),
-        None => run(),
+        Some(fs) => fs.with_rename_lock(&mut run)?,
+        None => run()?,
     }
+
+    let need_cookie = maybe_watched(&old_target.parent) || maybe_watched(&new_target.parent);
+    match outcome {
+        RenameOutcome::NoOp => {}
+        RenameOutcome::FailedVictimGone { victim, err } => {
+            env.emit_fsnotify(FsEvent::on_self(&victim, fsnotify::ATTRIB | fsnotify::isdir_bit(&*victim)));
+            env.emit_fsnotify(FsEvent::CheckDelete { inode: &victim });
+            return Err(err);
+        }
+        RenameOutcome::Exchanged { old_inode, new_inode, epoch } => {
+            let c1 = if need_cookie { env.next_notify_cookie() } else { 0 };
+            let c2 = if need_cookie { env.next_notify_cookie() } else { 0 };
+            let old_isdir = fsnotify::isdir_bit(&*old_inode);
+            let new_isdir = fsnotify::isdir_bit(&*new_inode);
+            if old_inode.open_count() > 0 {
+                env.emit_fsnotify(FsEvent::Renamed {
+                    inode: &old_inode,
+                    old_parent: &old_target.parent,
+                    old_name,
+                    new_parent: &new_target.parent,
+                    new_name,
+                    epoch,
+                });
+            }
+            if new_inode.open_count() > 0 {
+                env.emit_fsnotify(FsEvent::Renamed {
+                    inode: &new_inode,
+                    old_parent: &new_target.parent,
+                    old_name: new_name,
+                    new_parent: &old_target.parent,
+                    new_name: old_name,
+                    epoch,
+                });
+            }
+            env.emit_fsnotify(FsEvent::on_child(&old_target.parent, fsnotify::MOVED_FROM | old_isdir, c1, old_name));
+            env.emit_fsnotify(FsEvent::on_child(&new_target.parent, fsnotify::MOVED_TO | old_isdir, c1, new_name));
+            env.emit_fsnotify(FsEvent::on_self(&old_inode, fsnotify::MOVE_SELF));
+            env.emit_fsnotify(FsEvent::on_child(&new_target.parent, fsnotify::MOVED_FROM | new_isdir, c2, new_name));
+            env.emit_fsnotify(FsEvent::on_child(&old_target.parent, fsnotify::MOVED_TO | new_isdir, c2, old_name));
+            env.emit_fsnotify(FsEvent::on_self(&new_inode, fsnotify::MOVE_SELF));
+        }
+        RenameOutcome::Moved { old_inode, overwritten, epoch, post_err } => {
+            let cookie = if need_cookie { env.next_notify_cookie() } else { 0 };
+            let old_isdir = fsnotify::isdir_bit(&*old_inode);
+            // Linux order: MOVED_FROM, MOVED_TO, overwritten target's ATTRIB
+            // (with ISDIR for a directory victim), source's MOVE_SELF (never
+            // ISDIR), then overwritten target's DELETE_SELF + IGNORED.
+            if old_inode.open_count() > 0 {
+                env.emit_fsnotify(FsEvent::Renamed {
+                    inode: &old_inode,
+                    old_parent: &old_target.parent,
+                    old_name,
+                    new_parent: &new_target.parent,
+                    new_name,
+                    epoch,
+                });
+            }
+            env.emit_fsnotify(FsEvent::on_child(
+                &old_target.parent,
+                fsnotify::MOVED_FROM | old_isdir,
+                cookie,
+                old_name,
+            ));
+            env.emit_fsnotify(FsEvent::on_child(&new_target.parent, fsnotify::MOVED_TO | old_isdir, cookie, new_name));
+            if let Some(ref target) = overwritten {
+                env.emit_fsnotify(FsEvent::on_self(target, fsnotify::ATTRIB | fsnotify::isdir_bit(&**target)));
+            }
+            env.emit_fsnotify(FsEvent::on_self(&old_inode, fsnotify::MOVE_SELF));
+            if let Some(ref target) = overwritten {
+                env.emit_fsnotify(FsEvent::CheckDelete { inode: target });
+            }
+            if let Some(err) = post_err {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
 }

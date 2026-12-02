@@ -34,10 +34,10 @@ const PATH_FLAGS: u32 = AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH;
 /// The inode `path` names from `dirfd`: `flags` checked first (anything
 /// but `AT_SYMLINK_NOFOLLOW` and `AT_EMPTY_PATH` is `-EINVAL`), then the
 /// path copied in (empty only with `AT_EMPTY_PATH`) and resolved by
-/// `at::lookup`.
-fn lookup(dirfd: Dirfd, path: UserPtr, flags: AtFlags) -> Result<Arc<dyn VfsInode>, u32> {
+/// `at::lookup_resolved`.
+fn lookup_resolved(dirfd: Dirfd, path: UserPtr, flags: AtFlags) -> Result<lumen_vfs::ResolvedPath, u32> {
     let flags = flags.validate(PATH_FLAGS).map_err(vfs)?;
-    at::lookup(dirfd, &UserPath::copy_in(path, flags.has_empty_path())?, flags)
+    at::lookup_resolved(dirfd, &UserPath::copy_in(path, flags.has_empty_path())?, flags)
 }
 
 /// The open file on `fd` for a change through it: `-EBADF` if it isn't
@@ -64,17 +64,19 @@ fn writable_mount(inode: &dyn VfsInode) -> Result<(), u32> {
 
 /// Set `inode`'s permission and special bits (`mode & 0o7777`): a symlink's
 /// mode can't change (`-EOPNOTSUPP`, as Linux 6.6's `notify_change` says).
-fn chmod(inode: &dyn VfsInode, mode: Mode) -> Result<u64, u32> {
-    writable_mount(inode)?;
+fn chmod(inode: &Arc<dyn VfsInode>, mode: Mode) -> Result<(), u32> {
+    writable_mount(&**inode)?;
     if inode.inode_type() == InodeType::Symlink {
         return Err(errno::EOPNOTSUPP);
     }
-    inode.set_mode(mode.perm()).map_err(vfs)?;
-    Ok(0)
+    inode.set_mode(mode.perm()).map_err(vfs)
 }
 
 fn fchmodat(dirfd: Dirfd, path: UserPtr, mode: Mode, flags: AtFlags) -> Result<u64, u32> {
-    chmod(&*lookup(dirfd, path, flags)?, mode)
+    let resolved = lookup_resolved(dirfd, path, flags)?;
+    chmod(&resolved.inode, mode)?;
+    crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_ATTRIB);
+    Ok(0)
 }
 
 /// `chmod(path, mode)` (90): `fchmodat(AT_FDCWD, path, mode)`.
@@ -84,7 +86,11 @@ pub(super) fn sys_chmod(path: UserPtr, mode: Mode) -> u64 {
 
 /// `fchmod(fd, mode)` (91).
 pub(super) fn sys_fchmod(fd: Fd, mode: Mode) -> u64 {
-    finish(open_file(fd).and_then(|file| chmod(&**file.inode(), mode)))
+    finish(open_file(fd).and_then(|file| {
+        chmod(file.inode(), mode)?;
+        crate::vfs::inotify::notify_fd_change(&file, lumen_inotify::IN_ATTRIB);
+        Ok(0)
+    }))
 }
 
 /// `fchmodat(dirfd, path, mode)` (268): following symlinks. Three arguments
@@ -109,14 +115,22 @@ fn id(raw: u32) -> Option<u32> {
 /// `VfsInode::set_owner` also drops the set-id bits a chown drops
 /// (`lumen_vfs::mode_after_chown`), in the same hold of the inode's lock
 /// and the same disk write: a failed chown changes nothing.
-fn chown(inode: &dyn VfsInode, uid: u32, gid: u32) -> Result<u64, u32> {
-    writable_mount(inode)?;
-    inode.set_owner(id(uid), id(gid)).map_err(vfs)?;
-    Ok(0)
+/// Returns `true` when at least one of `uid`/`gid` was supplied (`chown(f, -1, -1)`
+/// emits no inotify event on Linux).
+fn chown(inode: &Arc<dyn VfsInode>, uid: u32, gid: u32) -> Result<bool, u32> {
+    let uid = id(uid);
+    let gid = id(gid);
+    writable_mount(&**inode)?;
+    inode.set_owner(uid, gid).map_err(vfs)?;
+    Ok(uid.is_some() || gid.is_some())
 }
 
 fn fchownat(dirfd: Dirfd, path: UserPtr, uid: u32, gid: u32, flags: AtFlags) -> Result<u64, u32> {
-    chown(&*lookup(dirfd, path, flags)?, uid, gid)
+    let resolved = lookup_resolved(dirfd, path, flags)?;
+    if chown(&resolved.inode, uid, gid)? {
+        crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_ATTRIB);
+    }
+    Ok(0)
 }
 
 /// `chown(path, uid, gid)` (92): following symlinks.
@@ -126,7 +140,12 @@ pub(super) fn sys_chown(path: UserPtr, uid: u32, gid: u32) -> u64 {
 
 /// `fchown(fd, uid, gid)` (93).
 pub(super) fn sys_fchown(fd: Fd, uid: u32, gid: u32) -> u64 {
-    finish(open_file(fd).and_then(|file| chown(&**file.inode(), uid, gid)))
+    finish(open_file(fd).and_then(|file| {
+        if chown(file.inode(), uid, gid)? {
+            crate::vfs::inotify::notify_fd_change(&file, lumen_inotify::IN_ATTRIB);
+        }
+        Ok(0)
+    }))
 }
 
 /// `lchown(path, uid, gid)` (94): the symlink itself.
@@ -170,16 +189,19 @@ fn utimensat(dirfd: Dirfd, path: UserPtr, times: UserPtr, flags: AtFlags) -> Res
     {
         return Ok(0);
     }
-    // The open file, for `futimens`, held while its inode changes.
-    let (inode, _file) = match dirfd {
+    // The open file (for `futimens`) or path-resolved target, held while its inode changes.
+    let target = match dirfd {
         Dirfd::Fd(fd) if path.is_null() => {
             if flags.0 != 0 {
                 return Err(errno::EINVAL);
             }
-            let file = open_file(fd)?;
-            (Arc::clone(file.inode()), Some(file))
+            Err(open_file(fd)?)
         }
-        _ => (lookup(dirfd, path, flags)?, None),
+        _ => Ok(lookup_resolved(dirfd, path, flags)?),
+    };
+    let inode = match &target {
+        Ok(resolved) => &resolved.inode,
+        Err(file) => file.inode(),
     };
     let (atime, mtime) = match raw {
         None => (SetTime::Now, SetTime::Now),
@@ -187,8 +209,20 @@ fn utimensat(dirfd: Dirfd, path: UserPtr, times: UserPtr, flags: AtFlags) -> Res
             (SetTime::from_raw(asec, ansec).map_err(vfs)?, SetTime::from_raw(msec, mnsec).map_err(vfs)?)
         }
     };
-    writable_mount(&*inode)?;
+    writable_mount(&**inode)?;
     inode.set_times(atime, mtime).map_err(vfs)?;
+    // Linux v6.12 `fsnotify_change` (dentry event, not filtered by IN_EXCL_UNLINK):
+    // atime-only -> IN_ACCESS, mtime-only -> IN_MODIFY, both -> IN_ATTRIB.
+    // Both-UTIME_OMIT returned early above.
+    let mask = match (atime, mtime) {
+        (_, SetTime::Omit) => lumen_inotify::IN_ACCESS,
+        (SetTime::Omit, _) => lumen_inotify::IN_MODIFY,
+        (_, _) => lumen_inotify::IN_ATTRIB,
+    };
+    match &target {
+        Ok(resolved) => crate::vfs::inotify::notify_resolved(resolved, mask),
+        Err(file) => crate::vfs::inotify::notify_fd_change(file, mask),
+    }
     Ok(0)
 }
 
@@ -210,15 +244,15 @@ fn length(raw: u64) -> Result<u64, u32> {
 /// page wholly past the old end, and every shrink (`truncate`, `ftruncate`,
 /// `openat(O_TRUNC)`) unmapped every mapped space's pages past the end it
 /// made; any leaf past the new end is cleared all the same.
-fn resize(inode: &dyn VfsInode, len: u64) -> Result<u64, u32> {
-    writable_mount(inode)?;
-    super::check_fsize_newsize(inode, len)?;
+fn resize(inode: &Arc<dyn VfsInode>, len: u64) -> Result<(), u32> {
+    writable_mount(&**inode)?;
+    super::check_fsize_newsize(&**inode, len)?;
     if let Err(e) = inode.truncate(len) {
-        unmap_past_size_now(inode, len);
+        unmap_past_size_now(&**inode, len);
         return Err(vfs(e));
     }
-    super::unmap_past(inode, len);
-    Ok(0)
+    super::unmap_past(&**inode, len);
+    Ok(())
 }
 
 /// After a failed truncate, invalidate mappings even if ext4's
@@ -249,13 +283,15 @@ fn unmap_past_observed_size(inode: &dyn VfsInode, len: u64, observed: Result<u64
 
 fn truncate(path: UserPtr, len: u64) -> Result<u64, u32> {
     let len = length(len)?;
-    let inode = lookup(Dirfd::Cwd, path, AtFlags(0))?;
-    match inode.inode_type() {
+    let resolved = lookup_resolved(Dirfd::Cwd, path, AtFlags(0))?;
+    match resolved.inode.inode_type() {
         InodeType::File => {}
         InodeType::Dir => return Err(errno::EISDIR),
         _ => return Err(errno::EINVAL),
     }
-    resize(&*inode, len)
+    resize(&resolved.inode, len)?;
+    crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_MODIFY);
+    Ok(0)
 }
 
 fn ftruncate(fd: Fd, len: u64) -> Result<u64, u32> {
@@ -266,7 +302,9 @@ fn ftruncate(fd: Fd, len: u64) -> Result<u64, u32> {
     if !file.is_writable() || file.inode().inode_type() != InodeType::File {
         return Err(errno::EINVAL);
     }
-    resize(&**file.inode(), len)
+    resize(file.inode(), len)?;
+    crate::vfs::inotify::notify_fd_change(&file, lumen_inotify::IN_MODIFY);
+    Ok(0)
 }
 
 /// `truncate(path, length)` (76): following symlinks. `-EINVAL` for a

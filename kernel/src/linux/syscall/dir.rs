@@ -185,6 +185,7 @@ fn getdents64(fd: Fd, dirp: UserPtr, count: u32) -> Result<u64, u32> {
         }
         return Err(e.to_errno());
     }
+    crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);
     Ok(buf.len() as u64)
 }
 

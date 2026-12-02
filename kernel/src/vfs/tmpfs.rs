@@ -274,6 +274,7 @@ impl Tmpfs {
             inode_type: InodeType::Dir,
             _charged: InodeCharge::uncharged_root(&shared.quota),
             open_count: AtomicU32::new(0),
+            watch_count: AtomicU32::new(0),
             detached: AtomicBool::new(false),
             memfd_name: None,
             fifo: None,
@@ -813,6 +814,7 @@ pub struct TmpfsInode {
     /// names (nothing for the root), given back when it is dropped.
     _charged: InodeCharge,
     open_count: AtomicU32,
+    watch_count: AtomicU32,
     detached: AtomicBool,
     /// Immutable `/memfd:<name>` display path (present iff created by `memfd_create`).
     memfd_name: Option<Arc<[u8]>>,
@@ -1012,6 +1014,7 @@ impl TmpfsInode {
             inode_type: node.inode_type(),
             _charged: charged,
             open_count: AtomicU32::new(0),
+            watch_count: AtomicU32::new(0),
             detached: AtomicBool::new(detached),
             memfd_name,
             fifo,
@@ -1169,6 +1172,10 @@ impl VfsInode for TmpfsInode {
 
     fn dec_open_count(&self) -> u32 {
         self.open_count.fetch_sub(1, Ordering::AcqRel) - 1
+    }
+
+    fn watch_counter(&self) -> Option<&AtomicU32> {
+        Some(&self.watch_count)
     }
 
     fn is_detached(&self) -> bool {

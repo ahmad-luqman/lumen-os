@@ -6373,45 +6373,47 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 
 **inotify (C1; sections 9 and 10).**
 - **Objects:**
-  - An inotify fd is a `Pollable` file holding lumen-inotify's `Inotify<WatchKey>`.
+  - An inotify fd is a `Pollable` file holding lumen-inotify's `Inotify<WatchKey>` (`O(log N)` `by_wd`/`by_key` `BTreeMap` indices).
   - **The key** is the inode's `lock_id`, which is stable for the inode's life. `ino` is no key: a detached unlink renumbers it (`next_detached_ino`), and a freed `ext4` number can be reused.
   - **Each watch holds an `Arc` to its inode**, as Linux's mark pins the inode. So the inode, and its watch count, can't be evicted and reloaded while watched.
-  - **Limits:** each user has a `User` account. `/proc/sys/fs/inotify/max_user_instances` is 128 and `max_queued_events` 16384. `max_user_watches` scales with RAM as Linux's does (about 1% of memory, clamped to 8192–1048576), since node's `fs.watch` on a large tree can need more than 8192. All three are writable as root.
-  - **The registry:** a global `INOTIFY_WATCHES` maps a `WatchKey` to its watchers: (instance, wd) pairs, holding instances by weak reference.
-- **The fast path is lock-free.** Each watched inode keeps an atomic count of the watches on it. An operation on an inode with a zero count records nothing and never touches `INOTIFY_WATCHES`, so unwatched reads and writes cost one load.
+  - **Limits:** one global `DEFAULT_USER` account (SpinLock, level 10c) is shared across all uids — a deviation from Linux's per-uid accounts, since Lumen runs everything as root. `/proc/sys/fs/inotify/max_user_instances` defaults to 128 and `max_queued_events` to 16384; only `max_user_watches` scales with RAM (1% of physical RAM divided by `INOTIFY_WATCH_COST` ≈ 1.3 KiB, clamped to 8192–1048576), since node's `fs.watch` on a large tree can need more than 8192. All three are writable as root (`proc_dointvec_minmax` / `proc_doulongvec_minmax` semantics).
+  - **The registry:** a global `INOTIFY_WATCHES` (Lock 9c) maps a `WatchKey` to its watchers: (instance, wd) pairs, holding instances by weak reference. `OPEN_RENAMES` (also Lock 9c, never held with `INOTIFY_WATCHES` or 9d) tracks current `(parent, name)` overrides keyed by open epoch for open inodes (files and open directories; unopened `cwd`-less directories have `open_count == 0` and record nothing) moved by `rename_at2`.
+- **The fast path is lock-free for data, attribute, and close operations.** `TOTAL_WATCHES` makes unwatched data/attribute/close operations a single atomic load without upgrading `watch_parent` or consulting any lock (renames of open inodes deliberately record `OPEN_RENAMES` even while unwatched, and clear it unconditionally when `open_count` reaches 0, so a watch added after a rename still sees the moved path). When watches exist, watched `ext4` and `tmpfs` inodes expose a per-inode atomic count (`VfsInode::watch_counter`), and `DIR_WATCHES` skips `watch_parent` upgrades when no directory watch is active.
   - A watch added while an operation is running may miss that operation's event, as with Linux, where a mark added mid-operation races the same way.
-- **Hooks.** Each operation Linux reports collects its events into a small on-stack list while it holds its locks.
+- **Hooks.** Each operation Linux reports emits its notifications one event at a time (`VfsCacheOps::emit_fsnotify`) only after releasing Locks 1–9b.
   - **Path operations** live in lumen-vfs's ops (`crates/lumen-vfs/src/ops.rs`), which call the `VfsInode` methods:
-    - `open_inode` (`IN_OPEN`; `IN_CREATE` when it creates through `VfsInode::create`);
-    - `mkdir_at`, `mknod_at`, `symlink_at` (`IN_CREATE`);
-    - `link_at` (`IN_CREATE` on the directory, `IN_ATTRIB` on the inode);
-    - `unlink_at`, which also does `rmdir` through `remove_dir`: `IN_DELETE` on the parent, and for a file `IN_ATTRIB` on the inode on every unlink, its last link included (Linux's `fsnotify_link_count`);
-    - `rename_at2` (`IN_MOVED_FROM`/`IN_MOVED_TO` with one cookie, across directories too, plus `IN_MOVE_SELF`).
-  - **Data and attribute operations** live in each filesystem's `VfsInode` methods and the syscall layer (`kernel/src/vfs/{ext4,tmpfs}.rs`, `kernel/src/linux/syscall/{io,fd}.rs`):
-    - `write_at` and `truncate` (`IN_MODIFY`);
-    - `set_mode`, `set_owner` and `set_times` (`IN_ATTRIB`);
-    - `read_at` (`IN_ACCESS`);
-    - last close (`IN_CLOSE_WRITE` or `IN_CLOSE_NOWRITE`).
-  - **Deletion:** `IN_DELETE_SELF`, then `IN_IGNORED`, is sent once the inode is gone from the user's view: no links, no open file (`open_count` 0) and no file mapping (`Mappers` empty). The watches' own references don't count.
-    - The condition is checked at four points with no lock 1–9b held: after `unlink_at` drops its locks, after `rename_at2` drops its locks for a destination it replaced (the filesystem's `rename` removes that inode, not `unlink_at`; editors' atomic saves do this), at last close, and after the last unmap's shootdown.
-    - When it holds, the hook delivers the two events, removes the inode's registry entries (9c) and drops the watches' `Arc`s, so the inode can then be freed.
+    - `open_inode_guarded` (`IN_CREATE` on create, then `IN_OPEN`, then `IN_MODIFY` on `O_TRUNC` — parent event before child's own; `Fifo` and `CharDevice` defer `IN_OPEN` to `openat` after `open_fifo`/`devpts::open` succeed; kernel-internal `open_inode` skips `IN_OPEN` so it never emits an unpaired open);
+    - `mkdir_at`, `mknod_at`, `symlink_at` (`IN_CREATE`, with `IN_ISDIR` for directories);
+    - `link_at` (`IN_ATTRIB` on the inode, `IN_CREATE` on the directory);
+    - `unlink_at`, which also does `rmdir` through `remove_dir`: for an unopened target, `IN_ATTRIB` (file only) and `IN_DELETE_SELF` + `IN_IGNORED` precede the parent's `IN_DELETE` (with `IN_ISDIR` for `rmdir`); for an open/mapped target, `IN_DELETE_SELF` + `IN_IGNORED` are deferred to the last close/unmap, after `IN_DELETE`;
+    - `rename_at2`: `IN_MOVED_FROM` / `IN_MOVED_TO` (shared cookie, `IN_ISDIR` for dirs), victim's `IN_ATTRIB` (with `IN_ISDIR` for a directory victim), source's `IN_MOVE_SELF` (never `IN_ISDIR`), then victim's `IN_DELETE_SELF` + `IN_IGNORED` if unopened; `RENAME_EXCHANGE` emits two cookies with per-side `IN_ISDIR`. Open inodes record `FsEvent::Renamed` (with a monotonic rename epoch) into `OPEN_RENAMES` so subsequent per-fd events follow the file's current `(parent, name)` while a later open through a hard link at the old name keeps its own name.
+  - **Data, attribute, close, and exec operations** live in the syscall layer (`kernel/src/linux/syscall/{fd,io,meta,dir,task}.rs`), `kernel/src/linux/exec.rs`, `kernel/src/linux/process.rs`, and `kernel/src/mm/user_vm.rs` (not inside `ext4`/`tmpfs` `VfsInode` methods, since `fd.rs` holds Lock 2 across `read_at`/`write_at` and the syscall layer carries the open description's parent directory and name):
+    - `read`/`readv`/`pread64`/`getdents64`/`sendfile`/`copy_file_range` (and named FIFO reads) emit `IN_ACCESS`;
+    - `write`/`writev`/`pwrite64`/`truncate`/`ftruncate`/`sendfile`/`copy_file_range` (and named FIFO writes) emit `IN_MODIFY`;
+    - `chmod`/`chown` emit `IN_ATTRIB` (`chown(-1, -1)` emits nothing); `utimensat`/`futimens` emit `IN_ACCESS` (atime-only), `IN_MODIFY` (mtime-only), or `IN_ATTRIB` (both), matching Linux `fsnotify_change`;
+    - `execve` emits `IN_OPEN` (`linux/exec.rs`), `IN_ACCESS` (`linux/exec.rs` for ELF headers and `linux/syscall/task.rs` for `#!` scripts), and `IN_CLOSE_NOWRITE` via `mm/user_vm.rs::ExecGuard` held in `AddressSpace` until process exit or replacement `execve` (`AddressSpace::teardown`);
+    - `IN_CLOSE_WRITE` / `IN_CLOSE_NOWRITE` (skipping `O_PATH`) fire when the last reference to the open description goes (`KernelFile::release_end` when unmapped, or `mm/user_vm.rs::finish_gone_files` on the last `munmap` / teardown when a mapping outlives `close(fd)`).
+    - Within one instance, the parent directory's event always precedes the child inode's own event.
+  - **Deletion:** `IN_DELETE_SELF`, then `IN_IGNORED` (never `IN_ISDIR`), is sent once the inode is gone from the user's view: no links, no open file (`open_count` 0) and no file mapping (`Mappers` empty). The watches' own references don't count.
+    - The condition is checked with no Lock 1–9b held at every point that can satisfy it: after `unlink_at`/`rmdir` drops its locks (including ext4 post-removal errors where the entry is already gone), after `rename_at2` drops its locks for a destination it replaced, at last close or drop of an uninstalled `KernelFile`/`ExecGuard`, after the last unmap's TLB shootdown (`GoneFiles`), after `add_watch` inserts a new watch (alongside a mount-liveness re-check for racing `umount`), and on `cwd` drop / process exit.
+    - When it holds, the hook removes the inode's registry entries (9c), delivers `IN_DELETE_SELF` then `IN_IGNORED` (9d), wakes readers/pollers after 9d drops, and drops the watches' `Arc`s so the inode can be freed.
     - This is Linux's `fsnotify_inoderemove` at the last dentry reference with `i_nlink` 0 (not eviction; the mark's pin isn't counted), followed by `fsnotify_clear_marks_by_inode`.
-    - So an open-but-unlinked watched file keeps its watch, and its `IN_MODIFY` and `IN_CLOSE_WRITE` events, until its last close.
-    - Unmounting a filesystem also sends `IN_IGNORED`.
-- **Delivery comes after the locks drop.**
-  - When the operation holds no lock numbered 1 through 9b (Lock 0 and level 00 may still be held), it looks its inodes up in `INOTIFY_WATCHES` (9c, cloning the watcher list) and delivers to each instance under that instance's lock (9d, `Inotify::deliver`).
-  - Readers and subscribers are woken after 9d is released. So inotify never nests inside a VFS lock, and a lumen-inotify allocation never runs under a page-table or frame lock.
-  - **Ordering:** delivery after the locks drop can reorder events from two racing operations on one directory (a create and an unlink of the same name may arrive as `IN_DELETE` before `IN_CREATE`). Linux orders them under the parent's `i_rwsem`. This is a deviation, recorded here; no runtime depends on the order of racing operations.
-- **Adding and removing watches takes two phases.** 9c and 9d are never held together. One instance's adds and removes are serialized by its watch-change lock (a Lock 0, held across the whole `inotify_add_watch` or `inotify_rm_watch`, path lookup included).
-  - `inotify_add_watch` updates the instance (9d), then, only if lumen-inotify allocated a new wd (not for a mask change or a second path to an already watched inode), the registry (9c) and the inode's count.
+    - So an open-but-unlinked watched file keeps its watch, and its `IN_MODIFY` and `IN_CLOSE_WRITE` events, until its last close (or last unmap).
+    - Unmounting a filesystem (`VfsTables::umount`) sends `IN_UNMOUNT` (with `IN_ISDIR` on directory watches) then `IN_IGNORED` and detaches all watches on that device.
+- **Delivery comes after Locks 1–9b drop.**
+  - When the operation holds no Lock 1–9b (Lock 0 and level 00 may still be held), it looks its inodes up in `INOTIFY_WATCHES` (9c, cloning the watcher list) and delivers to each instance under that instance's lock (9d, `Inotify::deliver`).
+  - Readers and subscribers are woken after 9d is released. So inotify never nests inside Locks 1–9b, and a lumen-inotify allocation never runs under a page-table or frame lock.
+  - **Ordering:** delivery after Locks 1–9b drop can reorder events from two racing operations on one directory (a create and an unlink of the same name may arrive as `IN_DELETE` before `IN_CREATE`). Linux orders them under the parent's `i_rwsem`. This is a deviation, recorded here; no runtime depends on the order of racing operations.
+- **Adding and removing watches takes two phases.** 9c and 9d are never held together. One instance's adds, removes, and close teardown are serialized by its watch-change lock (a Lock 0, held across `inotify_add_watch`, `inotify_rm_watch`, and `close`, path lookup included).
+  - `inotify_add_watch` validates `mask` (`-EINVAL`) before looking up `fd` (`-EBADF`), updates the instance (9d), then — only if lumen-inotify allocated a new wd — updates the registry (9c) and watch counts. After Lock 0 drops, a new watch re-checks both mount liveness (racing `umount`) and deletion (racing `unlink`).
   - `inotify_rm_watch` and `IN_ONESHOT` removal (lumen-inotify's `deliver` reports `removed`) undo them in reverse.
   - Registry entries are removed by (instance, wd), never by key, so a removal can't delete a watch another `add_watch` just made on the same inode.
-- **Reading never copies under a lock.** `read` decides the short-buffer `-EINVAL` before popping anything, and only when no event fits at all; with events already copied it returns their bytes. It then pops whole events into a kernel buffer under 9d, releases 9d, and copies out.
+- **Reading never copies under a lock.** `read` decides the short-buffer `-EINVAL` before popping anything, and only when no event fits at all; with events already copied it returns their bytes. It pops one event at a time via `Inotify::read_one` into a kernel staging buffer under 9d, releases 9d, and copies out — so a faulting `copy_to_user` loses at most that single event and returns `-EFAULT` even if earlier events were copied (matching Linux v6.12 `inotify_read`). `readv` calls `read` once per iovec with the fd's `O_NONBLOCK` flag, stopping on any short read or error (matching Linux's `do_loop_readv_writev` over `inotify_fops.read`).
   - Blocking `read` gives `-EAGAIN` when nonblocking.
   - `FIONREAD` reports the queued bytes.
 - **The adapter owns:**
   - path flags: `IN_ONLYDIR` and `IN_DONT_FOLLOW` at `inotify_add_watch`;
-  - `IN_EXCL_UNLINK` filtering at delivery.
+  - `IN_EXCL_UNLINK` filtering at delivery, computed from the inode (`is_detached` / `nlink == 0`) and applied to both parent and file-self watches on path events only (`IN_OPEN`, data `IN_ACCESS`/`IN_MODIFY`, `IN_CLOSE_*`), never on dentry attribute/truncate/utimes changes (`fsnotify_change`).
 - **Not covered, as Linux:** a change made through a shared writable `mmap` sends no `IN_MODIFY`; Linux never sends one for mmap writes.
 
 **splice, `sendfile` and `copy_file_range` (C2; section 10's pipes).**
@@ -10780,15 +10782,18 @@ order: a lock may be taken while holding only locks above it.
     a user copy or with any lock 1–9a, and nothing allocates under it;
     socket `notify` and `Arc<InetSocket>` drops run only after it is
     released
- 9c. INOTIFY_WATCHES (SleepMutex; M10, designed in #579): the inotify watch
-    registry (WatchKey, the inode's lock_id, to (instance, wd) watchers),
-    taken with no lock 1-9b held (Lock 0 and level 00 may be); held only to
-    clone, add or remove entries; never with 9d, never across a user copy
+ 9c. INOTIFY_WATCHES and OPEN_RENAMES (SleepMutex; M10, designed in #579):
+    INOTIFY_WATCHES is the inotify watch registry (WatchKey, the inode's
+    lock_id, to (instance, wd) watchers), and OPEN_RENAMES tracks epoch-keyed
+    (parent, name) overrides for renamed open descriptions; taken with no
+    lock 1-9b held (Lock 0 and level 00 may be); never held together, never
+    with 9d, never across a user copy, and never dropping pinned inode Arcs
+    or parent Weaks while held
  9d. An inotify instance's lock (SleepMutex; M10): lumen-inotify's queue,
     one instance at a time, with no lock 1-9c held; delivery, add/remove
-    watch, and read's pop into a kernel buffer; never across a user copy
-    (read copies out after releasing it); its PollHead (10e) is woken
-    after it is released
+    watch, and read's single-event pop into a kernel buffer; never across a
+    user copy (read copies out after releasing it); its PollHead (10e) is
+    woken after it is released
 10. IRQ-off SpinLocks, in this sub-order:
     a. PROCS (the process table: lumen-proc's ProcTree, processes and
        threads; not a leaf: Process::signal and the locks below nest
@@ -10810,7 +10815,7 @@ order: a lock may be taken while holding only locks above it.
        from M9: KernelFile::epitems, UNIX_BOUND, UNIX_ABSTRACT,
        UNIX_INFLIGHT, a UnixSocket's state, a datagram socket's
        SendBudget (taken briefly under a receiver's Lock 0 queue lock), an
-       InetSocket's options, an eventfd's or timerfd's counter, and TIMERS
+       InetSocket's options, an eventfd's or timerfd's counter, `inotify::DEFAULT_USER` (M10, #601), and TIMERS
        with its timerfd entries: a timerfd's counter, then TIMERS (the
        worker moves expired entries out of TIMERS before it takes a
        counter), the one nesting among these (section 10)

@@ -94,7 +94,11 @@ fn pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     if file.inode().inode_type() == InodeType::Dir {
         return Err(errno::EISDIR);
     }
-    read_at_into_user(&**file.inode(), pos, buf.addr(), limit)
+    let n = read_at_into_user(&**file.inode(), pos, buf.addr(), limit)?;
+    if n > 0 {
+        crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);
+    }
+    Ok(n)
 }
 
 /// The read side's chunk loop: up to `limit` bytes of `inode` from `pos`
@@ -149,14 +153,18 @@ fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let limit = super::fsize_write_budget(&**file.inode(), limit as u64, || {
         if append { Ok(file.inode().stat().map_err(vfs)?.size) } else { Ok(pos) }
     })? as usize;
-    write_chunks_from_user(buf.addr(), limit, |done, chunk| {
+    let n = write_chunks_from_user(buf.addr(), limit, |done, chunk| {
         let remaining = limit - done;
         if append {
             crate::vfs::tmpfs::append_with_remaining(&**file.inode(), chunk, remaining).map(|(_, n)| n)
         } else {
             crate::vfs::tmpfs::write_at_with_remaining(&**file.inode(), pos + done as u64, chunk, remaining)
         }
-    })
+    })?;
+    if n > 0 {
+        crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+    }
+    Ok(n)
 }
 
 /// Whether `fsync` can sync `inode`: a regular file or directory. A
@@ -379,9 +387,11 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
     let same_desc = in_file.id() == out_file.id();
     let mut total = 0usize;
     let mut buffer = [0; FILE_CHUNK];
+    let mut err = None;
     while total < limit {
         if super::fatal_signal_pending() {
-            return partial(total, errno::EINTR);
+            err = Some(errno::EINTR);
+            break;
         }
         let want = (limit - total).min(FILE_CHUNK);
         let mut read_count = 0;
@@ -431,7 +441,10 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
         };
         let n = match n {
             Ok(n) => n,
-            Err(e) => return partial(total, e),
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
         };
         if out_pipe.is_none() && n != 0 && (ppos.is_some() || !same_desc) {
             let _in_pos = ppos.is_none().then(|| in_file.lock_pos());
@@ -443,7 +456,14 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
         }
     }
 
-    Ok(total as u64)
+    if total > 0 {
+        crate::vfs::inotify::notify_fd(&in_file, lumen_inotify::IN_ACCESS);
+        crate::vfs::inotify::notify_fd(&out_file, lumen_inotify::IN_MODIFY);
+    }
+    match err {
+        Some(e) => partial(total, e),
+        None => Ok(total as u64),
+    }
 }
 
 /// Publish a committed prefix; caller holds the file position lock when needed.
@@ -599,6 +619,8 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
     // Linux v6.12 `SYSCALL_DEFINE6(copy_file_range)` (`fs/read_write.c:1704-1722`):
     // update both sides when `total > 0`, even if writing `off_in` back faults (`-EFAULT`).
     if total > 0 {
+        crate::vfs::inotify::notify_fd(&in_file, lumen_inotify::IN_ACCESS);
+        crate::vfs::inotify::notify_fd(&out_file, lumen_inotify::IN_MODIFY);
         let r_in = store_pos(PosDst::new(&in_file, off_in), (pos_in + total as u64) as i64);
         let r_out = store_pos(PosDst::new(&out_file, off_out), (pos_out + total as u64) as i64);
         r_in?;
@@ -1645,8 +1667,12 @@ fn positional_vector(fd: Fd, iov: UserPtr, iovcnt: u64, offset: u64, write: bool
                     break;
                 }
             }
-            Err(e) => return partial(done, e),
+            Err(e) if done == 0 => return Err(e),
+            Err(_) => break,
         }
+    }
+    if done > 0 {
+        crate::vfs::inotify::notify_fd(&file, if write { lumen_inotify::IN_MODIFY } else { lumen_inotify::IN_ACCESS });
     }
     Ok(done as u64)
 }
@@ -1688,8 +1714,8 @@ fn fallocate(fd: Fd, mode: u32, offset: i64, len: i64) -> Result<u64, u32> {
     } else {
         return Err(errno::EOPNOTSUPP);
     }
-    // C1 (#601) hook: every successful fallocate emits IN_MODIFY, including
-    // allocations that leave i_size unchanged.
+    // Successful allocations notify even when i_size is unchanged.
+    crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
     Ok(0)
 }
 

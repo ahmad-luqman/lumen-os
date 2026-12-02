@@ -545,14 +545,44 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   0:5, `PTY_MAX` = 256, `TtyEnd` open-description lifetime, `open`
   allocating PTY pairs on `/dev/ptmx` and resolving `/dev/tty` and
   `/dev/console`, `console_file`),
-  `vfs/anon.rs` (M9 B0, #471: unmounted anonymous inodes on `ANON_DEV` `0:9`
+  `vfs/anon.rs` (M9 B0, #471; M10 C1, #601: unmounted anonymous inodes on `ANON_DEV` `0:9`
   with shared `ANON_INO`, `InodeType::Anon` giving `st_mode == 0600` with no
   `S_IFMT` bits, and `AnonKind`/`AnonInode`/`new_inode` naming
-  `anon_inode:[eventpoll]`, `anon_inode:[eventfd]` and `anon_inode:[timerfd]`;
+  `anon_inode:[eventpoll]`, `anon_inode:[eventfd]`, `anon_inode:[timerfd]`, and
+  `anon_inode:inotify` (#601, no brackets per Linux v6.12);
   `noop_llseek` and `/proc/<pid>/fd/N` reopen `-ENXIO` unless `O_PATH` live in
   `linux/syscall/fd.rs`, `pread64`/`pwrite64` `-ESPIPE` in `linux/syscall/io.rs`,
-  and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`)
-  and `vfs/procfs.rs` (writable `sys/net/ipv4/ip_local_port_range`, `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,statm,status,uid_map}`, `cpuinfo`,
+  and `mmap` `-ENODEV` in `vfs/page_cache.rs`'s `page_cache::mappable`),
+  `vfs/inotify.rs` (M10 C1, #601: kernel inotify adapter over `lumen-inotify` with
+  `TOTAL_WATCHES` / `DIR_WATCHES` and per-inode `VfsInode::watch_counter` on `ext4`
+  and `tmpfs` giving a single-load unwatched fast path for data/attribute/close ops,
+  Lock 0 `watch_lock` serializing two-phase watch attach/detach/close, Lock 9c
+  `INOTIFY_WATCHES` keyed by `lock_id` pinning watched `Arc<dyn VfsInode>` and Lock 9c
+  `OPEN_RENAMES` tracking epoch-keyed renamed open descriptions (never held together
+  or with 9d; `Arc`s/`Weak`s dropped outside locks), Lock 9d per-instance queue with
+  `KernelPollHead` (`POLLIN | POLLRDNORM`) and `WaitQueue` woken after 9d drops,
+  single-event pop-and-copy `read` copying to user outside 9d, `FIONREAD`,
+  `IN_ONLYDIR`/`IN_DONT_FOLLOW`/`IN_EXCL_UNLINK` (path events only, parent and self)/
+  `IN_ONESHOT`/`IN_MASK_ADD`/`IN_MASK_CREATE`, VFS hooks via `lumen-vfs::FsNotifyHooks`,
+  syscall-layer `notify_fd`/`notify_fd_change`/`notify_resolved`, deferred `mmap`
+  close in `mm/user_vm.rs::finish_gone_files`, and `ExecGuard` held on `AddressSpace`
+  until teardown (parent before child), deletion checkpoints on unlink/rmdir (incl.
+  ext4 post-removal errors), rename overwrite, last close / uninstalled `KernelFile`
+  or `ExecGuard` drop, post-unmap shootdown (`mm/user_vm.rs::GoneFiles`),
+  post-`add_watch` insert (plus mount-liveness `umount` re-check), and `cwd` drop /
+  process exit, `IN_UNMOUNT` (with `IN_ISDIR` on directories) on `umount`, and
+  `/proc/sys/fs/inotify/*` sysctls (default 128 instances / 16384 queued events;
+  `max_user_watches` RAM-scaled via `INOTIFY_WATCH_COST` ≈ 1.3 KiB);
+  Transfer hooks cover splice/tee/vmsplice (including FIFO endpoints), sendfile,
+  copy_file_range, positional vectors, and every successful fallocate.
+  ktests `inotify_c2_transfers_vectors_and_fallocate`,
+  `inotify_memfd_inode_access_and_modify`,
+  `inotify_watch_counts_and_lifecycle_on_tmpfs_and_ext4`,
+  `inotify_all_vfs_events_and_deletion_checkpoints`,
+  `inotify_flags_excl_unlink_oneshot_fionread_and_poll`, and
+  `inotify_proc_sys_limits_and_ram_scaling`),
+  and `vfs/procfs.rs` (writable `sys/net/ipv4/ip_local_port_range` and
+  `sys/fs/inotify/{max_user_instances,max_queued_events,max_user_watches}` (#601), `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,statm,status,uid_map}`, `cpuinfo`,
   `meminfo`, `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
   opens, `truncate`/`ftruncate`, `chown`, and `utimensat` succeed (`chmod`
   `-EPERM`), and every write returns `-EPERM` regardless of offset, size, or
@@ -609,7 +639,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   in-flight `IoFile` refcount guard (`file_ref()` metadata-only clone),
   `epitems: SpinLock<EpWatchers>` (10c leaf, #476),
   `obj: Option<FileObj>` holding `Pipe(PipePoll)`, `Tty(TtyPoll)`,
-  `Anon(AnonObj)` with `AnonObj::{Epoll,kind,pollable,release}` (#476), or
+  `Anon(AnonObj)` with `AnonObj::{Epoll,EventFd,TimerFd,Inotify,kind,pollable,release}` (#476, #477, #601), or
   `Sock(Arc<dyn SockOps>)` via `new_sock`/`sock()`, and `pollable()`,
   #379, #386, #388, #471, #472, #476), `process/clone.rs` (`ProcessClone`, `clone_flags`: fork,
   vfork and thread clone validation, #380, #382), `process/table.rs`
@@ -1226,11 +1256,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `PollDefer` with crate-private construction/drain,
   deterministic requeue-during-run and concurrent notification tests,
   #374, #476), the namespace operations (`open_inode`, `open_inode_guarded_with_truncate_error` (#414), `mkdir_at`, `mknod_at` (#386),
-  `unlink_at`, `rename_at2`, ...), `flock` and POSIX record locks (each
+  `unlink_at`, `rename_at2`, ...; post-lock `fsnotify::{FsEvent,FsNotifyHooks,WatchParent,ResolvedParent,isdir_bit,bump_rename_epoch}`
+  delivery via `VfsTables::{from_locks_with_hooks,with_hooks}`, `VfsInode::watch_counter`,
+  `OpenGuard::release_early`, and `OpenFile::{watch_parent_raw,clone_close_ref,release_close_ref,release_open_guard}`, #601), `flock` and POSIX record locks (each
   call saying what it `released`: `FlockOutcome`, `RecordLockOutcome`,
   whose `WouldBlock` alone names the holder; `PosixWaitGraph`, who waits
   for whom, for `EDEADLK`, its search's `WaitSearch`),
-  `procfs` (`/proc`'s `ProcKind`s incl. `PidStatm` (#598), their inode numbers, types, modes,
+  `procfs` (`/proc`'s `ProcKind`s incl. `PidStatm` (#598) and `SysFs`/`SysInotify`/`InotifyLimit(InotifyLimit)`
+  plus `parse_proc_sysctl_int` (#601), their inode numbers, types, modes,
   `WritePolicy`, `INIT_NET_NS_NAME`, and `is_live` predicates (#549), `ProcFd`:
   an fd in `0..MAX_FDS`, `ProcFd::parse`, and `parse_canonical_u32`: one
   name per number), `DevId::NSFS` (`0:10`), `DevId::MEMFD` (`0:11`, #597), `StatFs::NSFS`, `WritePolicy`, and
@@ -1319,16 +1352,23 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `User`/`Limits` share atomic instance/watch quotas; `Inotify<K>` owns cyclic
   watch descriptors, mask updates, one-shot/removal notifications and the
   bounded event queue (consecutive merge and one pending overflow marker).
-  `Event` owns raw names and encodes padded UAPI records; `read`, `fionread`
-  and `readable` expose queue state; `Cookies` supplies rename-pair cookies.
-  `src/tests.rs` covers allocation/reuse, masks, limits, merge, overflow,
-  encoding, short reads, readiness, move cookies and IN_IGNORED. VFS path
-  resolution, unlink filtering, syscall copies and Pollable wiring belong
-  to the later kernel issue. Adapter entry points: `User::new`, `User::create`,
-  `Event::new`, `Cookies::next_cookie`, `check_mask`, `add_watch`,
-  `remove_watch`, `deliver`, `queue_overflow`, `read`, `fionread`, `wd_of`,
-  and `Errno::to_errno`. `tests/zero_alloc.rs` checks allocation-free reads
-  and overflow reporting, plus fallible queue growth.
+  `Event` owns raw names and encodes padded UAPI records; `read`, `read_one`,
+  `peek_len`, `fionread` and `readable` expose queue state; `Cookies` supplies
+  rename-pair cookies. `src/tests.rs` covers allocation/reuse, masks, limits,
+  merge, overflow, encoding, short reads, readiness, move cookies and
+  IN_IGNORED. VFS path resolution, unlink filtering, syscall copies and Pollable
+  wiring live in `kernel/src/vfs/inotify.rs` (#601). Adapter entry points:
+  `User::new`, `User::create`, `Event::new`, `Cookies::next_cookie`, `check_mask`,
+  `add_watch`, `remove_watch`, `deliver`, `queue_overflow`, `read`, `read_one`,
+  `peek_len`, `fionread`, `wd_of`, and `Errno::to_errno`. `tests/zero_alloc.rs`
+  checks allocation-free reads, `clear_watches`, and overflow reporting, plus
+  fallible queue growth. #601 replaces linear watch scans with `O(log N)`
+  `BTreeMap` indices (`by_wd`/`by_key`), makes `User` limits dynamically
+  updatable via `AtomicUsize` (`User::set_max_user_watches`,
+  `User::set_max_user_instances`, `User::set_max_queued_events`, capturing
+  `max_queued_events` at instance creation), adds zero-alloc
+  `Inotify::clear_watches` (`mem::take`), `read_one`/`peek_len`, and
+  `const Cookies::new`.
 - `crates/lumen-eventfd`: Linux `eventfd` counter and `timerfd` expiry-count
   logic (M9, #458; #450, PR #469): `EventCounter` (`new`, `write`, `read`,
   `write_bytes`, `read_bytes`, `readable`, `writable`, `count`,
@@ -2106,7 +2146,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   syscalls, MT stress, POSIX shared memory and semaphores on `/dev/shm`
   #433, `test_sigsegv_ucontext_recovery` #599), `test_linux_io.py` (`poll`/`select` on console,
   pipes/FIFOs, PTY termios/job control, `ash -i` console job control,
-  `ptyrun`'s console relay, #437; epoll and pwait, #476),
+  `ptyrun`'s console relay, #437; epoll and pwait, #476;
+  `test_inotify_watch`, #601),
   `test_linux_vm.py` (cross-CPU `munmap`/`mprotect` TLB shootdowns),
   `test_mm_scale.py` (#583, M10 heavy measurement spike): isolated 2/4 GiB
   q35 guests, allocator reservation sizes/heap snapshots, census and 4/8/32 GiB

@@ -351,12 +351,6 @@ fn log_unknown_once(nr: u64) {
     }
 }
 
-/// Log once per boot and return `-ENOSYS`.
-fn not_implemented(nr: u32) -> u64 {
-    log_unknown_once(u64::from(nr));
-    neg_errno(errno::ENOSYS)
-}
-
 /// Dispatch one Linux x86-64 syscall (`rax` = nr, `rdi`/`rsi`/`rdx`/`r10`/`r8`/`r9` = args).
 pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
     let nr = frame.rax;
@@ -1406,7 +1400,7 @@ crate::ktest!(
             328,
         ];
         crate::kassert!(M10_SYSCALLS.iter().map(|&(nr, _)| nr).eq(table));
-        let stubbed = [253, 254, 255, 294];
+        let stubbed: [u32; 0] = [];
         crate::linux::process::in_test_process(move |_| -> crate::ktest::TestResult {
             // Probe all by-decision calls as well (no explicit arm).
             for nr in stubbed.into_iter().chain(crate::linux::ENOSYS_BY_DECISION_NAMES.iter().map(|&(nr, _)| nr)) {

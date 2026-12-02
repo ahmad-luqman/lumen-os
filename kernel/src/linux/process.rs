@@ -83,7 +83,7 @@ use crate::vfs::KernelVfsLock;
 /// Anonymous-inode kernel object held in [`KernelFile`] (`vfs/anon.rs`,
 /// dev `0:9`; ARCHITECTURE sections 8 and 10).
 ///
-/// The objects behind anonymous inodes: B5's epoll and B6's eventfd/timerfd.
+/// The objects behind anonymous inodes: B5's epoll, B6's eventfd/timerfd, and C1's inotify.
 pub enum AnonObj {
     /// `epoll` instance (`anon_inode:[eventpoll]`, B5 #476).
     Epoll(Arc<crate::linux::epoll::Epoll>),
@@ -91,15 +91,18 @@ pub enum AnonObj {
     EventFd(Arc<crate::linux::evfd::EventFd>),
     /// `timerfd` expiry counter (`anon_inode:[timerfd]`; B6, #477).
     TimerFd(Arc<crate::linux::evfd::TimerFd>),
+    /// `inotify` instance (`anon_inode:inotify`; M10 C1, #601).
+    Inotify(Arc<crate::vfs::inotify::InotifyInstance>),
 }
 
 impl AnonObj {
-    /// The anonymous-inode kind (`eventpoll`, `eventfd`, or `timerfd`).
+    /// The anonymous-inode kind (`eventpoll`, `eventfd`, `timerfd`, or `inotify`).
     pub fn kind(&self) -> crate::vfs::anon::AnonKind {
         match self {
             Self::Epoll(_) => crate::vfs::anon::AnonKind::EventPoll,
             Self::EventFd(_) => crate::vfs::anon::AnonKind::EventFd,
             Self::TimerFd(_) => crate::vfs::anon::AnonKind::TimerFd,
+            Self::Inotify(_) => crate::vfs::anon::AnonKind::Inotify,
         }
     }
 
@@ -109,6 +112,7 @@ impl AnonObj {
             Self::Epoll(ep) => &**ep,
             Self::EventFd(ev) => &**ev,
             Self::TimerFd(tf) => &**tf,
+            Self::Inotify(ino) => &**ino,
         }
     }
 
@@ -118,7 +122,7 @@ impl AnonObj {
     /// `.read`/`.read_iter`, so `vfs_read` gives `-EINVAL`).
     pub fn read_u64(&self, nonblock: bool) -> Result<u64, u32> {
         match self {
-            Self::Epoll(_) => Err(errno::EINVAL),
+            Self::Epoll(_) | Self::Inotify(_) => Err(errno::EINVAL),
             Self::EventFd(ev) => ev.read_u64(nonblock),
             Self::TimerFd(tf) => tf.read_u64(nonblock),
         }
@@ -132,14 +136,16 @@ impl AnonObj {
             Self::Epoll(_) => false,
             Self::EventFd(_) => true,
             Self::TimerFd(_) => false,
+            Self::Inotify(_) => false,
         }
     }
 
     /// Object-own teardown called once when the description's last end
     /// reference drops ([`KernelFile::release_end`], outside locks 00–10) or
     /// when a never-installed [`KernelFile`] is dropped: an epoll instance
-    /// closing its own set (B5), a timerfd disarming (B6). Each variant's
-    /// teardown must be idempotent.
+    /// closing its own set (B5), a timerfd disarming (B6), or an inotify
+    /// instance detaching its watches (C1). Each variant's teardown must be
+    /// idempotent.
     ///
     /// Target-side `epoll::release_file` (detaching a watched description from
     /// every watching epoll instance) runs for every description kind (pipes,
@@ -150,6 +156,7 @@ impl AnonObj {
             Self::Epoll(ep) => ep.close(),
             Self::EventFd(_) => {}
             Self::TimerFd(tf) => tf.disarm(),
+            Self::Inotify(ino) => ino.close(),
         }
     }
 }
@@ -452,6 +459,15 @@ impl KernelFile {
             Some(FileObj::Sock(sock)) => sock.release(),
             None => {}
         }
+        // Last fd close: emit IN_CLOSE_* only if no active mmap still holds
+        // this open description (otherwise `finish_gone_files` emits it on the
+        // last unmap), then release our OpenGuard early and run last-open cleanup.
+        if self.inner.release_close_ref() == Some(0) && !self.inner.is_path() {
+            let mask =
+                if self.inner.is_writable() { lumen_inotify::IN_CLOSE_WRITE } else { lumen_inotify::IN_CLOSE_NOWRITE };
+            crate::vfs::inotify::notify_fd(self, mask);
+        }
+        crate::vfs::inotify::release_open(self.inner.open_guard());
     }
 }
 
@@ -495,6 +511,10 @@ impl Drop for KernelFile {
             }
             Some(FileObj::Tty(_)) | None => {}
         }
+        // Uninstalled descriptions (e.g. interrupted FIFO open, failed devpts::open,
+        // -ENXIO on anon/socket) skip `release_end` but still hold an OpenGuard;
+        // run the last-open cleanup if this drop releases the last open ref.
+        crate::vfs::inotify::release_open(self.inner.open_guard());
     }
 }
 
@@ -1031,7 +1051,11 @@ impl Process {
             files.leave(pid);
         }
         let fs = self.fs.lock().take();
+        let cwd_inode = fs.as_ref().map(|f| f.with_inner(|inner| Arc::clone(inner.cwd().inode())));
         drop(fs);
+        if let Some(inode) = cwd_inode {
+            crate::vfs::inotify::recheck_after_drop(&inode);
+        }
         let exe = self.exe_path.lock().take();
         drop(exe);
     }
@@ -2310,7 +2334,9 @@ pub fn current_cwd() -> (Arc<dyn VfsInode>, Arc<[u8]>) {
 /// after its lock is released (`chdir`, `fchdir`).
 pub fn set_current_cwd(cwd: Cwd) {
     let old = with_current_fs(|fs| fs.swap_cwd(cwd));
+    let inode = Arc::clone(old.inode());
     drop(old);
+    crate::vfs::inotify::recheck_after_drop(&inode);
 }
 
 /// The current process's file mode creation mask.
@@ -3449,6 +3475,10 @@ pub(crate) struct KtestThread<R> {
 impl<R> KtestThread<R> {
     pub(crate) fn thread(&self) -> &sched::Thread {
         self.handle.thread()
+    }
+
+    pub(crate) fn handle(&self) -> &sched::JoinHandle {
+        &self.handle
     }
 
     pub(crate) fn finished(&self) -> bool {

@@ -42,6 +42,8 @@ pub enum AnonKind {
     EventFd,
     /// `timerfd` instance (`anon_inode:[timerfd]`).
     TimerFd,
+    /// `inotify` instance (`anon_inode:inotify`, Linux v6.12 `fs/notify/inotify/inotify_user.c`).
+    Inotify,
 }
 
 impl AnonKind {
@@ -51,6 +53,7 @@ impl AnonKind {
             Self::EventPoll => "anon_inode:[eventpoll]",
             Self::EventFd => "anon_inode:[eventfd]",
             Self::TimerFd => "anon_inode:[timerfd]",
+            Self::Inotify => "anon_inode:inotify",
         }
     }
 }
@@ -268,6 +271,7 @@ crate::ktest!(
             (AnonKind::EventPoll, "anon_inode:[eventpoll]"),
             (AnonKind::EventFd, "anon_inode:[eventfd]"),
             (AnonKind::TimerFd, "anon_inode:[timerfd]"),
+            (AnonKind::Inotify, "anon_inode:inotify"),
         ];
 
         process::in_test_process(move |pid| {
