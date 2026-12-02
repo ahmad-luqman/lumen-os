@@ -211,11 +211,7 @@ fn splice(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, fl
                     if pos.checked_add(buf.len() as u64).is_none_or(|end| end > i64::MAX as u64) {
                         return Err(errno::EINVAL);
                     }
-                    let n = input
-                        .inode()
-                        .read_at(pos, buf)
-                        .and_then(|n| super::fd::checked_len(n, buf.len()))
-                        .map_err(vfs)?;
+                    let n = input.read_at(pos, buf).and_then(|n| super::fd::checked_len(n, buf.len())).map_err(vfs)?;
                     // The destination pipe is locked and has room for this entire
                     // read, so its commit cannot reject this prefix.
                     super::io::advance_pos(&input, pos_in.as_mut(), pos, n);

@@ -94,7 +94,7 @@ fn pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     if file.inode().inode_type() == InodeType::Dir {
         return Err(errno::EISDIR);
     }
-    let n = read_at_into_user(&**file.inode(), pos, buf.addr(), limit)?;
+    let n = read_at_into_user(&file, pos, buf.addr(), limit)?;
     if n > 0 {
         crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);
     }
@@ -105,7 +105,7 @@ fn pread64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
 /// into user memory at `user_buf`, a chunk at a time until EOF or a short
 /// read. A read error or a copy out that faults ends it: the bytes moved
 /// by then if any, else the errno.
-fn read_at_into_user(inode: &dyn VfsInode, pos: u64, user_buf: u64, limit: usize) -> Result<u64, u32> {
+fn read_at_into_user(file: &KernelFile, pos: u64, user_buf: u64, limit: usize) -> Result<u64, u32> {
     let mut kbuf = [0u8; FILE_CHUNK];
     let mut done = 0usize;
     while done < limit {
@@ -113,7 +113,7 @@ fn read_at_into_user(inode: &dyn VfsInode, pos: u64, user_buf: u64, limit: usize
         let Some(addr) = user_buf.checked_add(done as u64) else {
             return partial(done, errno::EFAULT);
         };
-        let n = match inode.read_at(pos + done as u64, &mut kbuf[..want]).and_then(|n| checked_len(n, want)) {
+        let n = match file.read_at(pos + done as u64, &mut kbuf[..want]).and_then(|n| checked_len(n, want)) {
             Ok(n) => n,
             Err(e) => return partial(done, vfs(e)),
         };
@@ -400,8 +400,7 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
         let mut read = |buf: &mut [u8]| {
             let _in_pos = ppos.is_none().then(|| in_file.lock_pos());
             let cap = buf.len().min((i64::MAX as u64).saturating_sub(read_pos) as usize);
-            read_count =
-                in_file.inode().read_at(read_pos, &mut buf[..cap]).and_then(|n| checked_len(n, cap)).map_err(vfs)?;
+            read_count = in_file.read_at(read_pos, &mut buf[..cap]).and_then(|n| checked_len(n, cap)).map_err(vfs)?;
             if out_pipe.is_some() {
                 advance_pos(&in_file, ppos.as_deref_mut(), read_pos, read_count);
             }
@@ -579,7 +578,7 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
         }
         let want = (limit - total).min(FILE_CHUNK);
         let rpos = pos_in + total as u64;
-        let n = match in_file.inode().read_at(rpos, &mut buffer[..want]).and_then(|n| checked_len(n, want)) {
+        let n = match in_file.read_at(rpos, &mut buffer[..want]).and_then(|n| checked_len(n, want)) {
             Ok(n) => n,
             Err(e) => {
                 if total == 0 {
@@ -1658,7 +1657,7 @@ fn positional_vector(fd: Fd, iov: UserPtr, iovcnt: u64, offset: u64, write: bool
                 }
             })
         } else {
-            read_at_into_user(&**file.inode(), pos + done as u64, span.base, want)
+            read_at_into_user(&file, pos + done as u64, span.base, want)
         };
         match result {
             Ok(n) => {

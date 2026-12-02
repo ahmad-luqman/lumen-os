@@ -2725,18 +2725,24 @@ impl AddressSpace {
 
     /// Format `/proc/<pid>/maps` strictly under Lock 1 (`AddressSpace::inner`),
     /// with no `PROCS`, process or `VfsInode` locks held. The lines themselves
-    /// are `lumen_vm::maps::write_maps`'s; the files they name are resolved
+    /// are `lumen_vm::maps::try_write_maps`'s; the files they name are resolved
     /// here: a file mapping's from `mapped_files` (its inode's device and
     /// number now, which read no lock, deleted once detached by an unlink,
     /// and the path it was opened by), an ELF image's from the ranges
     /// `commit_loaded_elf` recorded. Bytes: a path is its bytes, UTF-8 or
     /// not (#268).
+    #[cfg(feature = "ktest")]
     pub fn format_maps(&self) -> Vec<u8> {
+        self.try_format_maps().expect("test maps formatting")
+    }
+
+    /// Format maps; NoMem means allocation failure (partial output is discarded).
+    pub fn try_format_maps(&self) -> Result<Vec<u8>, lumen_vfs::VfsError> {
         use lumen_vm::maps::{FileInfo, MapsLayout};
         let mut out = Vec::new();
         let inner = self.inner.lock();
         if inner.torn_down {
-            return out;
+            return Ok(out);
         }
         let layout = MapsLayout {
             brk_initial: inner.brk.initial(),
@@ -2767,8 +2773,9 @@ impl AddressSpace {
                 deleted: inode.is_detached(),
             })
         };
-        lumen_vm::maps::write_maps(&mut out, inner.vmas.iter(), &layout, &inner.images, image_file, files);
-        out
+        lumen_vm::maps::try_write_maps(&mut out, inner.vmas.iter(), &layout, &inner.images, image_file, files)
+            .map_err(|_| lumen_vfs::VfsError::NoMem)?;
+        Ok(out)
     }
 
     /// What `msync(2)` over page-aligned `[start, end)` (`start < end`)

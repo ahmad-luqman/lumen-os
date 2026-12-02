@@ -160,15 +160,20 @@ struct Line<'a> {
 
 /// A line's bytes appended to the listing, counted for the padding: text
 /// through [`Counted::text`] (or `fmt::Write`, for the fields), a path's raw
-/// bytes through [`Counted::bytes`]. Appending to a `Vec` can't fail.
+/// bytes through [`Counted::bytes`], with fallible reservation.
 struct Counted<'w> {
     out: &'w mut Vec<u8>,
     written: usize,
+    failed: bool,
 }
 
 impl Counted<'_> {
     fn bytes(&mut self, b: &[u8]) {
         self.written += b.len();
+        if self.failed || self.out.try_reserve(b.len()).is_err() {
+            self.failed = true;
+            return;
+        }
         self.out.extend_from_slice(b);
     }
 
@@ -186,7 +191,7 @@ impl fmt::Write for Counted<'_> {
 
 impl Line<'_> {
     /// Write the line (with its `\n`).
-    fn write(&self, out: &mut Vec<u8>) {
+    fn write(&self, out: &mut Vec<u8>) -> fmt::Result {
         let (start, end, offset) = (self.start, self.end, self.offset);
         let r = if self.prot.read() { 'r' } else { '-' };
         let w = if self.prot.write() { 'w' } else { '-' };
@@ -196,8 +201,8 @@ impl Line<'_> {
             Name::File(f) => (f.major, f.minor, f.ino),
             Name::None | Name::Label(_) => (0, 0, 0),
         };
-        let mut out = Counted { out, written: 0 };
-        // `Counted`'s `write_str` is always `Ok`.
+        let mut out = Counted { out, written: 0, failed: false };
+        // Allocation failure is sticky through raw path writes too.
         let _ = write!(out, "{start:08x}-{end:08x} {r}{w}{x}{sp} {offset:08x} {major:02x}:{minor:02x} {ino}");
         match self.name {
             Name::None => {}
@@ -221,6 +226,7 @@ impl Line<'_> {
             }
         }
         out.text("\n");
+        if out.failed { Err(fmt::Error) } else { Ok(()) }
     }
 }
 
@@ -239,14 +245,16 @@ fn pad(out: &mut Counted<'_>) {
 /// an anonymous one by `layout` (`[heap]`, `[stack]`) or `images` (each
 /// range's file as `image_file` shows it). Bytes, not text: a path is
 /// written as its bytes, UTF-8 or not.
-pub fn write_maps<'a, 'n, F, I, R>(
+/// Returns Err on allocation failure; `out` may contain partial output.
+pub fn try_write_maps<'a, 'n, F, I, R>(
     out: &mut Vec<u8>,
     vmas: impl IntoIterator<Item = &'a Vma>,
     layout: &MapsLayout,
     images: &'n [ImageRange<F>],
     image_file: I,
     files: R,
-) where
+) -> fmt::Result
+where
     I: Fn(&'n F) -> FileInfo<'n>,
     R: Fn(u64) -> Option<FileInfo<'n>>,
 {
@@ -256,11 +264,12 @@ pub fn write_maps<'a, 'n, F, I, R>(
         let (start, end, prot) = (vma.start, vma.end, vma.prot);
         if let Backing::File(fm) = vma.backing {
             let name = files(fm.file_id).map_or(Name::None, Name::File);
-            Line { start, end, prot, shared: fm.shared, offset: fm.offset, name }.write(out);
+            Line { start, end, prot, shared: fm.shared, offset: fm.offset, name }.write(out)?;
             continue;
         }
         if vma.start >= layout.stack_bottom && vma.end <= layout.stack_top {
-            Line { start, end, prot, shared: vma.backing.is_shared(), offset: 0, name: Name::Label(STACK) }.write(out);
+            Line { start, end, prot, shared: vma.backing.is_shared(), offset: 0, name: Name::Label(STACK) }
+                .write(out)?;
             continue;
         }
         // Split at the heap's edges and the images' ranges' edges: no edge
@@ -276,10 +285,11 @@ pub fn write_maps<'a, 'n, F, I, R>(
             } else {
                 (Name::None, 0)
             };
-            Line { start: at, end: next, prot, shared: vma.backing.is_shared(), offset, name }.write(out);
+            Line { start: at, end: next, prot, shared: vma.backing.is_shared(), offset, name }.write(out)?;
             at = next;
         }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -292,6 +302,20 @@ mod tests {
 
     use super::*;
     use crate::{Brk, FileMapping, MapPlace, PAGE_SIZE, USER_MAX, USER_MIN, USER_STACK_BOTTOM, USER_STACK_TOP, VmaMap};
+
+    fn write_maps<'a, 'n, F, I, R>(
+        out: &mut Vec<u8>,
+        vmas: impl IntoIterator<Item = &'a Vma>,
+        layout: &MapsLayout,
+        images: &'n [ImageRange<F>],
+        image_file: I,
+        files: R,
+    ) where
+        I: Fn(&'n F) -> FileInfo<'n>,
+        R: Fn(u64) -> Option<FileInfo<'n>>,
+    {
+        try_write_maps(out, vmas, layout, images, image_file, files).unwrap();
+    }
 
     const P: u64 = PAGE_SIZE;
     const RW: Prot = Prot::READ.union(Prot::WRITE);

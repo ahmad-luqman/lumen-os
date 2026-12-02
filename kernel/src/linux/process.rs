@@ -193,6 +193,7 @@ impl Pollable for TtyPoll {
 ///
 /// B5 (`epoll`) appends its variant to [`AnonObj`].
 enum FileObj {
+    ProcSeq(crate::vfs::procfs::ReadSequence),
     Pipe(PipePoll),
     Tty(TtyPoll),
     Anon(AnonObj),
@@ -212,7 +213,7 @@ pub struct KernelFile {
     /// starting at 1. Transitioning 1 -> 0 runs [`Self::release_end`] once.
     end_refs: AtomicU32,
     /// Exclusive kernel-side object (pipe/FIFO, terminal, anonymous object,
-    /// or socket in B1).
+    /// socket, or procfs read sequence).
     obj: Option<FileObj>,
     /// Epoll instances currently watching this description (level-10c leaf,
     /// B5 #476; ARCHITECTURE sections 9 and 10).
@@ -221,13 +222,31 @@ pub struct KernelFile {
 
 impl KernelFile {
     fn from_open_file(inner: OpenFile<KernelVfsLock<u64>>) -> Self {
+        let obj = crate::vfs::procfs::read_sequence_for(&**inner.inode()).map(FileObj::ProcSeq);
         Self {
             inner,
             #[cfg(feature = "ktest")]
             io_refs: AtomicU32::new(0),
             end_refs: AtomicU32::new(1),
-            obj: None,
+            obj,
             epitems: SpinLock::new(crate::linux::epoll::EpWatchers::new()),
+        }
+    }
+
+    /// Read bytes using this description's procfs sequence when generated.
+    /// Procfs callers must release the offset lock before entering here.
+    pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        match &self.obj {
+            Some(FileObj::ProcSeq(seq)) => seq.read(offset, buf),
+            _ => self.inode().read_at(offset, buf),
+        }
+    }
+
+    /// Hold procfs Lock 0a across every chunk/span and copy-out of read/readv.
+    pub(crate) fn read_sequence(&self) -> Option<crate::vfs::procfs::SequenceRead<'_>> {
+        match &self.obj {
+            Some(FileObj::ProcSeq(seq)) => Some(seq.lock()),
+            _ => None,
         }
     }
 
@@ -380,7 +399,7 @@ impl KernelFile {
             Some(FileObj::Tty(tty)) => Some(tty),
             Some(FileObj::Anon(anon)) => Some(anon.pollable()),
             Some(FileObj::Sock(sock)) => Some(&**sock),
-            None => self.inner.inode().pollable(),
+            Some(FileObj::ProcSeq(_)) | None => self.inner.inode().pollable(),
         }
     }
 
@@ -457,6 +476,7 @@ impl KernelFile {
             Some(FileObj::Tty(tty)) => tty.0.release(),
             Some(FileObj::Anon(anon)) => anon.release(),
             Some(FileObj::Sock(sock)) => sock.release(),
+            Some(FileObj::ProcSeq(seq)) => seq.clear(),
             None => {}
         }
         // Last fd close: emit IN_CLOSE_* only if no active mmap still holds
@@ -509,7 +529,7 @@ impl Drop for KernelFile {
                     sock.release();
                 }
             }
-            Some(FileObj::Tty(_)) | None => {}
+            Some(FileObj::ProcSeq(_)) | Some(FileObj::Tty(_)) | None => {}
         }
         // Uninstalled descriptions (e.g. interrupted FIFO open, failed devpts::open,
         // -ENXIO on anon/socket) skip `release_end` but still hold an OpenGuard;
@@ -585,6 +605,7 @@ impl Cwd {
         Ok(Self { guard, path: Arc::from(path) })
     }
 
+    /// Underlying inode; description-aware reads must use [`KernelFile::read_at`].
     pub fn inode(&self) -> &Arc<dyn VfsInode> {
         self.guard.inode()
     }
@@ -2435,18 +2456,23 @@ pub fn process_address_space(pid: u32) -> Option<Arc<AddressSpace>> {
 /// [`active_pids`]; empty while it has no address space (its takedown, a
 /// zombie), as Linux's for a process with no `mm`. Formatted under the
 /// space's Lock 1, every process lock released.
+#[cfg(feature = "ktest")]
 pub fn process_maps(pid: u32) -> Option<Vec<u8>> {
     let space = active(pid)?.address_space();
     Some(space.map_or_else(Vec::new, |space| space.format_maps()))
 }
 
-/// `/proc/<pid>/statm`'s text for `pid`: `None` unless it is one of
-/// [`active_pids`]; all zeros when it has no address space (a zombie,
-/// matching Linux `proc_pid_statm`). Counted under Lock 1 with every process
-/// lock released, formatted after.
-pub fn process_statm(pid: u32) -> Option<Vec<u8>> {
-    let statm = active(pid)?.address_space().map(|space| space.statm()).unwrap_or_default();
-    Some(alloc::format!("{statm}").into_bytes())
+/// Fallible maps text: NoEnt if absent, NoMem on allocation failure.
+/// Zombies without an mm return empty text; all process locks are released.
+pub fn try_process_maps(pid: u32) -> Result<Vec<u8>, VfsError> {
+    let space = active(pid).ok_or(VfsError::NoEnt)?.address_space();
+    space.map_or_else(|| Ok(Vec::new()), |space| space.try_format_maps())
+}
+
+/// Page counts for statm; NoEnt if absent. Zombies without an mm report zeros.
+/// This query does not allocate; formatting allocation errors belong to procfs.
+pub fn try_process_statm(pid: u32) -> Result<crate::mm::user_vm::Statm, VfsError> {
+    Ok(active(pid).ok_or(VfsError::NoEnt)?.address_space().map(|s| s.statm()).unwrap_or_default())
 }
 
 /// The kernel thread `pid`'s leader runs on (its id in `sched::threads()`,
@@ -5644,6 +5670,50 @@ crate::ktest!(
             })?;
             child.join()??;
             kassert_eq!(sched::pending_user_exits(), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn procfs_sequence_serializes_positional_contenders() {
+        use crate::kassert_eq;
+        in_test_process(|_| {
+            let file = open_kernel_file(b"/proc/version", OpenFlags::O_RDONLY, 0).map_err(|_| "open version")?;
+            let fd = install_current_fd(file, false).map_err(|_| "install version")? as u64;
+            let file = current_file(fd as i32).ok_or("version fd")?;
+            let mut expected = [0; 2];
+            kassert_eq!(file.read_at(0, &mut expected), Ok(2));
+            for vector in [false, true] {
+                kassert_eq!(hazard_call(general::__NR_lseek, fd, 0, 0, 0), 0);
+                let got = position_race(
+                    &file,
+                    position_window::Point::ReadCopy,
+                    move |_| {
+                        if !vector {
+                            return hazard_read(fd, KTEST_USER_VA, 2);
+                        }
+                        let iov = KTEST_USER_VA + 8192;
+                        for i in 0..2u64 {
+                            crate::user::copy_to_user(iov + i * 16, &(KTEST_USER_VA + i).to_ne_bytes())
+                                .map_err(|_| "iov base")?;
+                            crate::user::copy_to_user(iov + i * 16 + 8, &1u64.to_ne_bytes()).map_err(|_| "iov len")?;
+                        }
+                        kassert_eq!(hazard_call(general::__NR_readv, fd, iov, 2, 0), 2);
+                        let mut bytes = alloc::vec![0; 2];
+                        crate::user::copy_from_user(&mut bytes, KTEST_USER_VA).map_err(|_| "readv bytes")?;
+                        Ok(bytes)
+                    },
+                    move |_| {
+                        let va = KTEST_USER_VA + 4096;
+                        kassert_eq!(hazard_call(general::__NR_pread64, fd, va, 1, 1), 1);
+                        let mut bytes = alloc::vec![0; 1];
+                        crate::user::copy_from_user(&mut bytes, va).map_err(|_| "pread bytes")?;
+                        Ok(bytes)
+                    },
+                )?;
+                kassert_eq!(got.as_slice(), &[expected[0], expected[1], expected[1]]);
+            }
             Ok(())
         })?
     }

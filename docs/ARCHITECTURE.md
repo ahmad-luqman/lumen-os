@@ -5503,7 +5503,25 @@ stack, the offset's lock (Lock 2) held across each chunk's `read_at`/
 given back to the offset). On procfs the offset's lock isn't held across
 `read_at` (`/proc/<pid>/maps` takes Lock 1 there): the chunk is read at a
 snapshot of the offset, which moves after only if nothing moved it
-meanwhile. An `O_APPEND` write goes through `VfsInode::append`, one chunk
+meanwhile. Generated procfs seq-file content is held per open file description
+from the first non-empty read. Offset zero always regenerates, even after an
+empty generation; nonzero reads at the previous read's end reuse it, and
+other offsets regenerate. Empty reads do nothing. A continuation returning
+zero at the content length releases the content and charge, retaining the
+EOF position so further continuations return zero without generation.
+Lumen keeps the whole file, stricter than Linux's per-buffer records for
+maps/mounts/cpuinfo. The description is shared by dup/fork/SCM_RIGHTS; last
+close releases any retained content. Generation is fallible (ENOMEM);
+retained capacity has a global min(RAM/64, 16 MiB) budget. Budget exhaustion
+falls back to per-call generation, so reads may tear again; the first fallback
+warns, and `LumenProcSnapshotFallbacks` in meminfo counts every fallback.
+Sysctls generate per read. Lock 0a is held across a whole `read`/`readv`,
+including all chunks, spans and user copies. Failed copy-out rewinds both
+f_pos and read_pos, retaining bytes for a nonzero retry (zero still resets).
+Positional reads and transfers use the same sequence; transfer calls and
+positional vectors lock per chunk, so a concurrent pread can regenerate
+between their chunks. An `O_APPEND`
+write goes through `VfsInode::append`, one chunk
 at a time (a write over 4 KiB can have another appender's data land
 between its chunks). `close` takes the entry out under the table's lock
 and, after it, releases every current table member's POSIX record locks
@@ -6426,7 +6444,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 - **Not covered, as Linux:** a change made through a shared writable `mmap` sends no `IN_MODIFY`; Linux never sends one for mmap writes.
 
 **splice, `sendfile` and `copy_file_range` (C2; section 10's pipes).**
-- **One core:** `pipe::splice_core` moves bytes between a pipe and a file, socket or another pipe in chunks of at most 64 KiB, through a caller-provided buffer allocated once per syscall. Non-pipe `sendfile` and `copy_file_range` use direct inode reads/writes through a stack buffer. M10 doesn't share page-cache pages with pipes.
+- **One core:** `pipe::splice_core` moves bytes between a pipe and a file, socket or another pipe in chunks of at most 64 KiB, through a caller-provided buffer allocated once per syscall. Non-pipe `sendfile` and `copy_file_range` read through `KernelFile::read_at` (including its procfs sequence) and write through the inode, using a stack buffer. M10 doesn't share page-cache pages with pipes.
 - **One pipe to itself is `-EINVAL`, checked before any lock** (both ends, or a FIFO opened twice, share one `PipeObject`), as Linux's `splice_pipe_to_pipe` and `do_tee`.
 - **Locking follows Linux** (`pipe_double_lock`, the pipe lock held across `iter_file_splice_write` and `splice_to_socket`):
   - **pipe ↔ file:** the pipe's Lock 0 is held across one chunk, and the file side's `OpenFile::pos` (also Lock 0) and its locks 1–9 are taken under it.
@@ -10566,7 +10584,22 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     `/dev/shm` (`0:7`, mode 1777, its own quota of the default 32 MiB; POSIX
     shared memory and named semaphores, musl's `shm_open`/`sem_open`).
 - **`/proc` (`procfs`, `dev = 0:4`):** read-only dynamically generated views
-  (`st_size == 0` on virtual regular files, matching Linux):
+  (`st_size == 0` on virtual regular files, matching Linux). Seq-file views
+  are generated on the first non-empty read per open file description. Offset
+  zero always regenerates (including after empty content); nonzero continuation
+  at read_pos reuses the snapshot; other offsets regenerate. Empty reads leave
+  it unchanged. Lumen retains the whole file, stricter than Linux's per-buffer
+  records for maps/mounts/cpuinfo. A zero-byte continuation at content.len()
+  frees content and charge but remembers EOF, so further continuations return
+  zero. dup/fork/SCM_RIGHTS share the description; last close frees content.
+  Allocation is fallible (ENOMEM). Retained capacity is charged to a global
+  min(RAM/64, `PROC_SNAPSHOT_MAX_BYTES` = 16 MiB) budget. Exceeding it uses
+  per-call generation, so reads may tear again; the first fallback warns and
+  every fallback increments meminfo's `LumenProcSnapshotFallbacks` counter.
+  `/proc/sys` handlers generate per read. Lock 0a spans all chunks/iovecs and
+  copy-out of read/readv; EFAULT rewinds read_pos with f_pos so a nonzero retry
+  reuses the bytes (offset zero still resets). Positional vectors/transfers
+  lock per chunk; a concurrent pread may regenerate between their chunks.
   - `/proc/self` → symlink to `<current_pid>`; `/proc/<pid>` resolves for the
     calling process's PID. None of these per-process nodes is ever in
     `DentryCache` or `InodeCache` (`cacheable()` is `false`), so each lookup
@@ -10598,7 +10631,7 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     memory at load, are named by the ranges the loader (`commit_loaded_elf`)
     records (each segment's file bytes, at its file offset; its `.bss`
     past them anonymous), trimmed by any unmap over them; the lines'
-    formatting is `lumen_vm::maps`'s, host-tested), enabling `musl`'s `pthread_getattr_np` and runtime stack/mapping
+    formatting is `lumen_vm::maps::try_write_maps`'s, host-tested), enabling `musl`'s `pthread_getattr_np` and runtime stack/mapping
     discovery (empty for a process with no address space, its takedown or
     a zombie, as Linux's). Generated lock-order-safely by cloning
     `Arc<AddressSpace>` under `Process::mm` (found through `PROCS`), releasing
@@ -10761,6 +10794,10 @@ order: a lock may be taken while holding only locks above it.
     every chunk, released across a blocking wait as a pipe's is; Linux's
     lock_sock), a unix connection's StreamPair, a unix
     socket's DgramQueue or a Listener (sections 7 and 10)
+ 0a. Procfs `ReadSequence` (SleepMutex), per open file description: after
+    Lock 0's `OpenFile::pos` or a pipe's Lock 0, before Lock 1. Positional
+    reads take it without pos. Held across read/readv and copy-out; generation
+    and user copies may take Lock 1. Never acquire it under Lock 2 or a SpinLock.
  1. AddressSpace::inner (SleepMutex); two only in fork_copy, the parent's
     then the child's (the child is new: nothing else holds it)
  1a. The TLB shootdown board, SHOOTDOWN (SleepMutex): taken only under

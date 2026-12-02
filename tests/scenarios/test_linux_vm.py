@@ -204,6 +204,7 @@ def _pressure_meminfo(m):
         "Writeback",
         "Shmem",
     } <= fields.keys(), out
+    assert re.search(r"^LumenProcSnapshotFallbacks: 0$", out, re.MULTILINE), out
     assert fields["MemFree"] <= fields["MemAvailable"] <= fields["MemTotal"], out
     return fields
 

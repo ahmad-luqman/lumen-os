@@ -2,8 +2,19 @@
 //! shared initial network namespace inode on unmounted `nsfs` (`DevId::NSFS`,
 //! `dev = 0:10`).
 //!
-//! All regular virtual files report `st_size == 0` in `stat()` and generate
-//! fresh content dynamically on `read_at()`. The root-writable `0644`
+//! Virtual regular files report `st_size == 0`. Seq-file content is generated
+//! on the first non-empty read per open file description; reads continuing at
+//! the preceding read's end reuse it only for nonzero offsets. Zero always
+//! regenerates it, even after empty content. EOF releases content and charge,
+//! remembering its position for further zero-result continuations. Empty reads leave it alone. dup/fork/SCM_RIGHTS share the
+//! open description. Last close frees its snapshot. Fallible generation returns
+//! ENOMEM; retained allocation capacity is budgeted to min(RAM/64, 16 MiB),
+//! with warned/counted per-call generation on budget overflow (reads may tear).
+//! Lumen keeps the whole file, stricter than Linux's per-buffer records.
+//! Lock 0a spans read/readv and copy-out; EFAULT rewinds read_pos with f_pos
+//! for a nonzero retry. Offset zero still resets. Positional vectors and
+//! transfers lock per chunk; a concurrent pread can regenerate mid-transfer. Direct inode and sysctl reads
+//! generate per call. The root-writable `0644`
 //! `/proc/sys/net/ipv4/ip_local_port_range` controls the stack's runtime range.
 //! `/proc/<pid>/{uid_map,gid_map}`
 //! report mode `0644` and permit write opens, `truncate`/`ftruncate`, `chown`,
@@ -24,7 +35,7 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt::Write as _;
-use core::sync::atomic::{AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
 use lumen_vfs::pseudo::fill_readdir;
 use lumen_vfs::{
@@ -36,7 +47,7 @@ use crate::arch;
 use crate::linux::{self, process};
 use crate::mm::frame;
 use crate::smp;
-use crate::sync::SleepMutex;
+use crate::sync::{SleepMutex, SleepMutexGuard};
 use crate::time;
 
 use super::page_cache;
@@ -158,6 +169,168 @@ pub struct ProcfsInode {
     locks: SleepMutex<AdvisoryLocks>,
 }
 
+/// Global maximum retained snapshot bytes, further limited to RAM / 64.
+const PROC_SNAPSHOT_MAX_BYTES: usize = 16 * 1024 * 1024;
+static SNAPSHOT_BYTES: AtomicUsize = AtomicUsize::new(0);
+static SNAPSHOT_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) fn is_procfs(inode: &dyn VfsInode) -> bool {
+    inode.dev_id() == DevId::PROCFS || inode.as_any().is_some_and(|i| i.is::<ProcfsInode>())
+}
+
+pub(crate) fn read_sequence_for(inode: &dyn VfsInode) -> Option<ReadSequence> {
+    let proc = inode.as_any()?.downcast_ref::<ProcfsInode>()?;
+    let (generate, mode) = proc.generate_content()?;
+    matches!(mode, ReadMode::Snapshot).then(|| ReadSequence { state: SleepMutex::new(None), generate, kind: proc.kind })
+}
+
+struct Charge(usize);
+impl Charge {
+    fn try_new(bytes: usize, budget: usize) -> Option<Self> {
+        SNAPSHOT_BYTES
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |used| used.checked_add(bytes).filter(|&n| n <= budget))
+            .ok()
+            .map(|_| Self(bytes))
+    }
+}
+impl Drop for Charge {
+    fn drop(&mut self) {
+        SNAPSHOT_BYTES.fetch_sub(self.0, Ordering::Relaxed);
+    }
+}
+
+struct Snapshot {
+    // None remembers EOF without retaining an allocation or charge.
+    content: Option<(Vec<u8>, Charge)>,
+    read_pos: u64,
+}
+static SNAPSHOT_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Per open file description: dup/fork/SCM_RIGHTS share this mutex and content.
+/// Lock 0a follows pos (or a pipe's Lock 0), precedes Lock 1, and must never
+/// be acquired under Lock 2 or a SpinLock. Positional reads take it without pos.
+pub(crate) struct ReadSequence {
+    state: SleepMutex<Option<Snapshot>>,
+    generate: ContentGenerator,
+    kind: ProcKind,
+}
+pub(crate) struct SequenceRead<'a> {
+    state: SleepMutexGuard<'a, Option<Snapshot>>,
+    sequence: &'a ReadSequence,
+}
+impl ReadSequence {
+    pub(crate) fn lock(&self) -> SequenceRead<'_> {
+        SequenceRead { state: self.state.lock(), sequence: self }
+    }
+    pub(crate) fn read(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        self.lock().read(offset, buf)
+    }
+    pub(crate) fn clear(&self) {
+        *self.state.lock() = None;
+    }
+}
+impl SequenceRead<'_> {
+    pub(crate) fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
+        self.read_budget(
+            offset,
+            buf,
+            || (frame::counts().owned.saturating_mul(page_cache::PAGE_SIZE) / 64).min(PROC_SNAPSHOT_MAX_BYTES),
+            true,
+        )
+    }
+    fn read_budget(
+        &mut self,
+        offset: u64,
+        buf: &mut [u8],
+        budget: impl FnOnce() -> usize,
+        warn: bool,
+    ) -> Result<usize, VfsError> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        if offset == 0 || self.state.as_ref().is_some_and(|s| s.read_pos != offset) {
+            *self.state = None;
+        }
+        let snapshot = match &mut *self.state {
+            Some(snapshot) => snapshot,
+            slot @ None => {
+                let content = (self.sequence.generate)(self.sequence.kind)?;
+                let bytes = content.capacity();
+                let budget = budget();
+                let Some(charge) = Charge::try_new(bytes, budget) else {
+                    SNAPSHOT_FALLBACKS.fetch_add(1, Ordering::Relaxed);
+                    // Tests inject tiny budgets without triggering the production warning.
+                    if warn && !SNAPSHOT_WARNED.swap(true, Ordering::Relaxed) {
+                        log::warn!(target: "procfs", "snapshot budget exhausted ({bytes} bytes requested, {budget} byte budget); reads may tear");
+                    }
+                    return Ok(slice_read(&content, offset, buf));
+                };
+                slot.insert(Snapshot { content: Some((content, charge)), read_pos: offset })
+            }
+        };
+        let Some((content, _)) = &snapshot.content else {
+            return Ok(0);
+        };
+        let n = slice_read(content, offset, buf);
+        if n == 0 && offset == content.len() as u64 {
+            snapshot.content = None;
+        }
+        snapshot.read_pos = offset.saturating_add(n as u64);
+        Ok(n)
+    }
+    /// Undo a failed copy-out while retaining the bytes for a nonzero retry.
+    pub(crate) fn rewind(&mut self, pos: u64) {
+        if let Some(snapshot) = self.state.as_mut() {
+            snapshot.read_pos = pos;
+        }
+    }
+}
+
+/// Sticky allocation failure lets formatting finish without infallible growth.
+#[derive(Default)]
+struct FallibleText {
+    text: String,
+    failed: bool,
+}
+impl core::fmt::Write for FallibleText {
+    fn write_str(&mut self, text: &str) -> core::fmt::Result {
+        self.reserve(text.len())?;
+        self.text.push_str(text);
+        Ok(())
+    }
+}
+impl FallibleText {
+    fn reserve(&mut self, additional: usize) -> core::fmt::Result {
+        if self.failed || self.text.try_reserve(additional).is_err() {
+            self.failed = true;
+            return Err(core::fmt::Error);
+        }
+        Ok(())
+    }
+    fn finish(self) -> Result<String, VfsError> {
+        if self.failed { Err(VfsError::NoMem) } else { Ok(self.text) }
+    }
+}
+fn try_format(args: core::fmt::Arguments<'_>) -> Result<Vec<u8>, VfsError> {
+    let mut out = FallibleText::default();
+    let _ = out.write_fmt(args);
+    Ok(out.finish()?.into_bytes())
+}
+
+enum ReadMode {
+    Snapshot,
+    PerRead,
+}
+
+fn try_bytes(bytes: &[u8]) -> Result<Vec<u8>, VfsError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(bytes.len()).map_err(|_| VfsError::NoMem)?;
+    out.extend_from_slice(bytes);
+    Ok(out)
+}
+
+type ContentGenerator = fn(ProcKind) -> Result<Vec<u8>, VfsError>;
+
 impl ProcfsInode {
     fn spawn(&self, kind: ProcKind) -> Arc<Self> {
         debug_assert_ne!(kind, ProcKind::InitNetNs, "InitNetNs must come from init_net_ns()");
@@ -172,6 +345,72 @@ impl ProcfsInode {
         })
     }
 
+    /// The single dispatch table for generated kinds; selecting it does not allocate.
+    fn generate_content(&self) -> Option<(ContentGenerator, ReadMode)> {
+        use ReadMode::{PerRead, Snapshot};
+        Some(match self.kind {
+            ProcKind::LocalPortRange => (
+                |_| {
+                    let (min, max) = crate::net::stack::NetStack::get().local_port_range();
+                    try_format(format_args!("{min}\t{max}\n"))
+                },
+                PerRead,
+            ),
+            ProcKind::InotifyLimit(_) => (
+                |kind| {
+                    let ProcKind::InotifyLimit(limit) = kind else { unreachable!() };
+                    try_format(format_args!("{}\n", super::inotify::get_limit(limit)))
+                },
+                PerRead,
+            ),
+            ProcKind::Cpuinfo => (|_| Ok(format_cpuinfo()?.into_bytes()), Snapshot),
+            ProcKind::Meminfo => (|_| Ok(format_meminfo()?.into_bytes()), Snapshot),
+            ProcKind::Mounts | ProcKind::PidMounts(_) => (|_| Ok(format_mounts()?.into_bytes()), Snapshot),
+            ProcKind::Version => (|_| format_version(), Snapshot),
+            ProcKind::PidMaps(_) => (
+                |kind| {
+                    let ProcKind::PidMaps(pid) = kind else { unreachable!() };
+                    process::try_process_maps(pid)
+                },
+                Snapshot,
+            ),
+            ProcKind::PidStatm(_) => (
+                |kind| {
+                    let ProcKind::PidStatm(pid) = kind else { unreachable!() };
+                    process::try_process_statm(pid).and_then(|statm| try_format(format_args!("{statm}")))
+                },
+                Snapshot,
+            ),
+            ProcKind::PidStatus(_) => (
+                |kind| {
+                    let ProcKind::PidStatus(pid) = kind else { unreachable!() };
+                    if !process::has_pid(pid) {
+                        return Err(VfsError::NoEnt);
+                    }
+                    let mut text = FallibleText::default();
+                    let _ = writeln!(text, "Pid:\t{pid}");
+                    if let Some(space) = process::process_address_space(pid) {
+                        let status = space.vm_status();
+                        let _ = writeln!(text, "VmLck:\t{} kB", status.locked_bytes / 1024);
+                        let _ = writeln!(text, "VmPTE:\t{} kB", status.page_table_bytes / 1024);
+                    }
+                    Ok(text.finish()?.into_bytes())
+                },
+                Snapshot,
+            ),
+            ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => (
+                |kind| {
+                    let (ProcKind::PidUidMap(pid) | ProcKind::PidGidMap(pid)) = kind else { unreachable!() };
+                    if !process::has_pid(pid) {
+                        return Err(VfsError::NoEnt);
+                    }
+                    try_bytes(INIT_ID_MAP)
+                },
+                Snapshot,
+            ),
+            _ => return None,
+        })
+    }
     /// Error for mutating operations that are always refused on this inode:
     /// `-EPERM` for immutable `nsfs` inodes (`S_IMMUTABLE`), `-EROFS` for
     /// read-only `procfs` nodes.
@@ -192,8 +431,8 @@ fn cstr_i8(buf: &[i8]) -> &str {
     core::str::from_utf8(bytes).unwrap_or("")
 }
 
-fn format_cpuinfo() -> String {
-    let mut out = String::new();
+fn format_cpuinfo() -> Result<String, VfsError> {
+    let mut out = FallibleText::default();
     let (max_leaf, b0, c0, d0) = arch::cpuid(0);
     let mut vendor = [0u8; 12];
     vendor[0..4].copy_from_slice(&b0.to_le_bytes());
@@ -228,7 +467,7 @@ fn format_cpuinfo() -> String {
     };
     let (_, _, _, edx_ext) = if max_ext >= 0x8000_0001 { arch::cpuid(0x8000_0001) } else { (0, 0, 0, 0) };
 
-    let mut flags = String::new();
+    let mut flags = FallibleText::default();
     let std_edx = [
         (0, "fpu"),
         (3, "pse"),
@@ -246,25 +485,26 @@ fn format_cpuinfo() -> String {
     ];
     for (bit, name) in std_edx {
         if (edx1 & (1 << bit)) != 0 {
-            if !flags.is_empty() {
-                flags.push(' ');
+            if !flags.text.is_empty() {
+                let _ = flags.write_str(" ");
             }
-            flags.push_str(name);
+            let _ = flags.write_str(name);
         }
     }
     if (ecx1 & (1 << 0)) != 0 {
-        flags.push_str(" sse3");
+        let _ = flags.write_str(" sse3");
     }
     if (ecx1 & (1 << 31)) != 0 {
-        flags.push_str(" hypervisor");
+        let _ = flags.write_str(" hypervisor");
     }
     if (edx_ext & (1 << 20)) != 0 {
-        flags.push_str(" nx");
+        let _ = flags.write_str(" nx");
     }
     if (edx_ext & (1 << 29)) != 0 {
-        flags.push_str(" lm");
+        let _ = flags.write_str(" lm");
     }
 
+    let flags = flags.finish()?;
     let mhz = time::tsc().map_or(0, |c| c.hz() / 1_000_000);
     for cpu_idx in 0..arch::MAX_CPUS {
         let Some(lapic) = smp::online_lapic_id(cpu_idx) else {
@@ -279,12 +519,12 @@ fn format_cpuinfo() -> String {
         let _ = writeln!(out, "cpu MHz\t\t: {mhz}.000");
         let _ = writeln!(out, "apicid\t\t: {lapic}");
         let _ = writeln!(out, "flags\t\t: {flags}");
-        out.push('\n');
+        let _ = out.write_str("\n");
     }
-    out
+    out.finish()
 }
 
-fn format_meminfo() -> String {
+fn format_meminfo() -> Result<String, VfsError> {
     let counts = frame::counts();
     let total_kb = counts.owned.saturating_mul(4);
     let free_kb = counts.free.saturating_mul(4);
@@ -292,7 +532,7 @@ fn format_meminfo() -> String {
         page_cache::total_cached_pages().saturating_add(crate::mm::user_vm::shared_anon_pages()).saturating_mul(4);
     let reclaimable_kb = page_cache::reclaimable_pages().saturating_mul(4);
     let avail_kb = free_kb.saturating_add(reclaimable_kb).min(total_kb);
-    let mut out = String::new();
+    let mut out = FallibleText::default();
     let _ = writeln!(out, "MemTotal:       {total_kb:8} kB");
     let _ = writeln!(out, "MemFree:        {free_kb:8} kB");
     let _ = writeln!(out, "MemAvailable:   {avail_kb:8} kB");
@@ -303,20 +543,21 @@ fn format_meminfo() -> String {
     let _ = writeln!(out, "Writeback:      {:8} kB", writeback.saturating_mul(4));
     let _ = writeln!(out, "Shmem:          {:8} kB", shmem.saturating_mul(4));
     // Lumen extensions: monotonically increasing event/page counts, not kB.
+    let _ = writeln!(out, "LumenProcSnapshotFallbacks: {}", SNAPSHOT_FALLBACKS.load(Ordering::Relaxed));
     let _ = writeln!(out, "LumenLowMemSets: {}", crate::mm::frame::LOW_MEM_SETS.load(Ordering::Relaxed));
     let _ = writeln!(out, "LumenReclaimPasses: {}", page_cache::RECLAIM_PASSES.load(Ordering::Relaxed));
     let _ = writeln!(out, "LumenReclaimFreed: {}", page_cache::RECLAIM_FREED.load(Ordering::Relaxed));
     let _ = writeln!(out, "LumenFaultRetries: {}", page_cache::FAULT_RETRIES.load(Ordering::Relaxed));
-    out
+    out.finish()
 }
 
-fn format_mounts() -> String {
-    format_mounts_of(super::list_mounts())
+fn format_mounts() -> Result<String, VfsError> {
+    try_format_mounts_of(super::try_list_mounts()?)
 }
 
 /// `/proc/mounts`' text for `mounts` (the ktests' own tables' too).
-pub(crate) fn format_mounts_of(mounts: Vec<lumen_vfs::MountInfo>) -> String {
-    let mut out = String::new();
+pub(crate) fn try_format_mounts_of(mounts: Vec<lumen_vfs::MountInfo>) -> Result<String, VfsError> {
+    let mut out = FallibleText::default();
     for m in mounts {
         // Outside the ktests the only ext4 mount is the root, always the first
         // virtio-blk disk `vfs::init` found; `/dev` has no block nodes yet, so
@@ -333,17 +574,17 @@ pub(crate) fn format_mounts_of(mounts: Vec<lumen_vfs::MountInfo>) -> String {
         };
         let _ = writeln!(out, "{source} {} {} {mode} 0 0", m.mount_path, m.fs_name);
     }
-    out
+    out.finish()
 }
 
-fn format_version() -> String {
+fn format_version() -> Result<Vec<u8>, VfsError> {
     let uts = linux::default_utsname();
-    format!(
+    try_format(format_args!(
         "{} version {} (lumen@lumen-os) (rustc) {}\n",
         cstr_i8(&uts.sysname),
         cstr_i8(&uts.release),
         cstr_i8(&uts.version),
-    )
+    ))
 }
 
 fn slice_read(data: &[u8], offset: u64, dst: &mut [u8]) -> usize {
@@ -359,6 +600,10 @@ fn slice_read(data: &[u8], offset: u64, dst: &mut [u8]) -> usize {
 }
 
 impl VfsInode for ProcfsInode {
+    fn as_any(&self) -> Option<&dyn core::any::Any> {
+        Some(self)
+    }
+
     fn lock_id(&self) -> u64 {
         self.lock_id
     }
@@ -726,44 +971,13 @@ impl VfsInode for ProcfsInode {
         if self.inode_type() != InodeType::File {
             return Err(VfsError::Inval);
         }
-        match self.kind {
-            ProcKind::PidUidMap(pid) | ProcKind::PidGidMap(pid) => {
-                if !Self::pid_exists(pid) {
-                    return Err(VfsError::NoEnt);
-                }
-                return Ok(slice_read(INIT_ID_MAP, offset, buf));
-            }
-            // Linux v6.12 `fs/nsfs.c`: `ns_file_operations` has no read op.
-            ProcKind::InitNetNs => return Err(VfsError::Inval),
-            _ => {}
+        // Linux v6.12 fs/nsfs.c: ns_file_operations has no read op.
+        let (generate, _) = self.generate_content().ok_or(VfsError::Inval)?;
+        if buf.is_empty() {
+            return Ok(0);
         }
-        let text = match self.kind {
-            ProcKind::LocalPortRange => {
-                let (min, max) = crate::net::stack::NetStack::get().local_port_range();
-                format!("{min}\t{max}\n").into_bytes()
-            }
-            ProcKind::InotifyLimit(limit) => format!("{}\n", super::inotify::get_limit(limit)).into_bytes(),
-            ProcKind::Cpuinfo => format_cpuinfo().into_bytes(),
-            ProcKind::Meminfo => format_meminfo().into_bytes(),
-            ProcKind::Mounts | ProcKind::PidMounts(_) => format_mounts().into_bytes(),
-            ProcKind::Version => format_version().into_bytes(),
-            ProcKind::PidMaps(pid) => process::process_maps(pid).ok_or(VfsError::NoEnt)?,
-            ProcKind::PidStatm(pid) => process::process_statm(pid).ok_or(VfsError::NoEnt)?,
-            ProcKind::PidStatus(pid) => {
-                if !process::has_pid(pid) {
-                    return Err(VfsError::NoEnt);
-                }
-                let mut text = format!("Pid:\t{pid}\n");
-                if let Some(space) = process::process_address_space(pid) {
-                    let status = space.vm_status();
-                    let _ = writeln!(text, "VmLck:\t{} kB", status.locked_bytes / 1024);
-                    let _ = writeln!(text, "VmPTE:\t{} kB", status.page_table_bytes / 1024);
-                }
-                text.into_bytes()
-            }
-            _ => return Err(VfsError::Inval),
-        };
-        Ok(slice_read(&text, offset, buf))
+        let content = generate(self.kind)?;
+        Ok(slice_read(&content, offset, buf))
     }
 
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError> {
@@ -1837,25 +2051,310 @@ crate::ktest!(
         let mnt = ktest_files::fault_ext4(243)?;
         super::EXT4_FILESYSTEMS.lock().push(Arc::clone(&mnt.fs));
         let result = (|| {
-            let baseline = format_meminfo();
+            let baseline = format_meminfo().map_err(|_| "meminfo")?;
             let base_available = available_cache(&baseline)?;
             let data = ktest_files::pattern(3 * page_cache::PAGE_SIZE, 21);
             let file = ktest_files::file(&mnt.root, "meminfo", &data)?;
             let pinned = page_cache::mmap_page(&file, 0).map_err(|_| "pin")?;
-            let dirty = format_meminfo();
+            let dirty = format_meminfo().map_err(|_| "meminfo")?;
             kassert_eq!(field(&dirty, "MemTotal")?, frame::counts().owned * 4);
             kassert_eq!(available_cache(&dirty)?, base_available);
             kassert_eq!(field(&dirty, "Dirty")?, field(&baseline, "Dirty")? + 12);
             file.sync(false).map_err(|_| "sync")?;
-            let clean = format_meminfo();
+            let clean = format_meminfo().map_err(|_| "meminfo")?;
             kassert_eq!(available_cache(&clean)?, base_available + 8); // two clean, one pinned
             kassert_eq!(field(&clean, "Dirty")?, field(&baseline, "Dirty")?);
             kassert_eq!(field(&clean, "Writeback")?, 0);
             drop(pinned);
-            kassert_eq!(available_cache(&format_meminfo())?, base_available + 12);
+            kassert_eq!(available_cache(&format_meminfo().map_err(|_| "meminfo")?)?, base_available + 12);
             Ok(())
         })();
         super::EXT4_FILESYSTEMS.lock().retain(|fs| fs.dev_id() != mnt.fs.dev_id());
         result
+    }
+);
+
+crate::ktest!(
+    fn procfs_meminfo_read_sequence_is_consistent() {
+        use crate::linux::general;
+        use crate::net::sock::ktest_support::syscall;
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::OpenFlags;
+
+        // Ktests have no kreclaimd. Restore the diagnostic even on assertion failure.
+        struct Restore(usize);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                page_cache::RECLAIM_PASSES.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore(page_cache::RECLAIM_PASSES.swap(9, Ordering::Relaxed));
+        process::in_test_process(|_| {
+            let file =
+                process::open_kernel_file(b"/proc/meminfo", OpenFlags::O_RDONLY, 0).map_err(|_| "open meminfo")?;
+            let fd = process::install_current_fd(file, false).map_err(|_| "install meminfo")? as u64;
+            let held = process::current_file(fd as i32).ok_or("held meminfo")?;
+            let va = process::KTEST_USER_VA;
+            let mut chunk = [0; 7];
+            kassert_eq!(syscall(general::__NR_read, [fd, va, 7, 0, 0, 0]), 7);
+            copy_from_user(&mut chunk, va).map_err(|_| "first chunk")?;
+            let mut tail = [0; 2048];
+            let mut got = chunk.to_vec();
+            // dup shares both position and snapshot, while independent opens don't.
+            let dup = syscall(general::__NR_dup, [fd, 0, 0, 0, 0, 0]);
+            kassert!((dup as i64) >= 0);
+            for i in 0..512 {
+                page_cache::RECLAIM_PASSES.store(10_000 + i, Ordering::Relaxed);
+                if i == 3 {
+                    kassert_eq!(syscall(general::__NR_close, [dup, 0, 0, 0, 0, 0]), 0);
+                }
+                let reader = if i < 3 && i % 2 != 0 { dup } else { fd };
+                let n = syscall(general::__NR_read, [reader, va, 7, 0, 0, 0]);
+                kassert!(n <= 7);
+                if n == 0 {
+                    break;
+                }
+                copy_from_user(&mut chunk[..n as usize], va).map_err(|_| "chunk")?;
+                got.extend_from_slice(&chunk[..n as usize]);
+            }
+            kassert!(core::str::from_utf8(&got).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 9\n"));
+            let expected = got;
+            kassert_eq!(syscall(general::__NR_read, [fd, va, 7, 0, 0, 0]), 0);
+            page_cache::RECLAIM_PASSES.store(123_456, Ordering::Relaxed);
+            let other =
+                process::open_kernel_file(b"/proc/meminfo", OpenFlags::O_RDONLY, 0).map_err(|_| "independent open")?;
+            // A first read at a nonzero offset must initialize its own snapshot.
+            let n = other.read_at(1, &mut tail).map_err(|_| "nonzero first read")?;
+            kassert!(core::str::from_utf8(&tail[..n]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 123456\n"));
+            // Empty reads do not disturb the EOF continuation, even at zero.
+            kassert_eq!(held.read_at(0, &mut []), Ok(0));
+            kassert_eq!(syscall(general::__NR_pread64, [fd, va, 2048, expected.len() as u64, 0, 0]), 0);
+            // A non-continuation offset after EOF regenerates, including nonzero.
+            let n = syscall(general::__NR_pread64, [fd, va, 2048, 1, 0, 0]);
+            kassert!(n > 0 && n <= 2048);
+            copy_from_user(&mut tail[..n as usize], va).map_err(|_| "fresh tail")?;
+            kassert!(
+                core::str::from_utf8(&tail[..n as usize]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 123456\n")
+            );
+            // Positional reads at zero regenerate but do not move f_pos.
+            let n = syscall(general::__NR_pread64, [fd, va, 2048, 0, 0, 0]);
+            kassert!(n > 0 && n <= 2048);
+            copy_from_user(&mut tail[..n as usize], va).map_err(|_| "pread result")?;
+            kassert!(
+                core::str::from_utf8(&tail[..n as usize]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 123456\n")
+            );
+            kassert_eq!(
+                syscall(general::__NR_lseek, [fd, 0, general::SEEK_CUR.into(), 0, 0, 0]),
+                expected.len() as u64
+            );
+            page_cache::RECLAIM_PASSES.store(42, Ordering::Relaxed);
+            kassert_eq!(syscall(general::__NR_lseek, [fd, 0, general::SEEK_SET.into(), 0, 0, 0]), 0);
+            let n = syscall(general::__NR_read, [fd, va, 2048, 0, 0, 0]);
+            kassert!(n > 0 && n <= 2048);
+            copy_from_user(&mut tail[..n as usize], va).map_err(|_| "rewound result")?;
+            kassert!(
+                core::str::from_utf8(&tail[..n as usize]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 42\n")
+            );
+            // Positional transfer continues the same sequence without changing f_pos.
+            kassert_eq!(held.read_at(0, &mut chunk), Ok(7));
+            page_cache::RECLAIM_PASSES.store(999_999, Ordering::Relaxed);
+            let out = process::open_kernel_file(
+                b"/tmp/proc-seq-transfer",
+                OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC,
+                0o600,
+            )
+            .map_err(|_| "transfer output")?;
+            let outfd = process::install_current_fd(out, false).map_err(|_| "install output")? as u64;
+            let output = process::current_file(outfd as i32).ok_or("output file")?;
+            let offva = va + 4096;
+            copy_to_user(offva, &7u64.to_ne_bytes()).map_err(|_| "offset")?;
+            let n = syscall(general::__NR_sendfile, [outfd, fd, offva, 2048, 0, 0]);
+            kassert!(n > 0 && n <= 2048);
+            kassert_eq!(output.read_at(0, &mut tail), Ok(n as usize));
+            kassert!(
+                core::str::from_utf8(&tail[..n as usize]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 42\n")
+            );
+            let mut off = [0; 8];
+            copy_from_user(&mut off, offva).map_err(|_| "offset result")?;
+            kassert_eq!(u64::from_ne_bytes(off), n + 7);
+            kassert_eq!(syscall(general::__NR_close, [outfd, 0, 0, 0, 0, 0]), 0);
+            // A forward jump, unlike a continuation, must observe a new generation.
+            kassert_eq!(held.read_at(0, &mut chunk), Ok(7));
+            page_cache::RECLAIM_PASSES.store(314_159, Ordering::Relaxed);
+            let n = syscall(general::__NR_pread64, [fd, va, 2048, 100, 0, 0]);
+            kassert!(n > 0 && n <= 2048);
+            copy_from_user(&mut tail[..n as usize], va).map_err(|_| "forward jump")?;
+            kassert!(
+                core::str::from_utf8(&tail[..n as usize]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 314159\n")
+            );
+
+            // Failed copy-out at a nonzero offset preserves the generated bytes.
+            kassert_eq!(syscall(general::__NR_lseek, [fd, 0, 0, 0, 0, 0]), 0);
+            kassert_eq!(syscall(general::__NR_read, [fd, va, 7, 0, 0, 0]), 7);
+            kassert_eq!(
+                syscall(general::__NR_read, [fd, 0, 2048, 0, 0, 0]) as i64,
+                -(crate::linux::errno::EFAULT as i64)
+            );
+            page_cache::RECLAIM_PASSES.store(271_828, Ordering::Relaxed);
+            let n = syscall(general::__NR_read, [fd, va, 2048, 0, 0, 0]);
+            kassert!(n > 0 && n <= 2048);
+            copy_from_user(&mut tail[..n as usize], va).map_err(|_| "retry bytes")?;
+            kassert!(
+                core::str::from_utf8(&tail[..n as usize]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 314159\n")
+            );
+
+            // Pipe splice uses the same description's continuation.
+            kassert_eq!(held.read_at(0, &mut chunk), Ok(7));
+            page_cache::RECLAIM_PASSES.store(161_803, Ordering::Relaxed);
+            kassert_eq!(syscall(general::__NR_pipe2, [offva, 0, 0, 0, 0, 0]), 0);
+            let mut pipefds = [0; 8];
+            copy_from_user(&mut pipefds, offva).map_err(|_| "pipe fds")?;
+            let rd = u32::from_ne_bytes(pipefds[..4].try_into().unwrap()) as u64;
+            let wr = u32::from_ne_bytes(pipefds[4..].try_into().unwrap()) as u64;
+            copy_to_user(offva, &7u64.to_ne_bytes()).map_err(|_| "splice offset")?;
+            let n = syscall(general::__NR_splice, [fd, offva, wr, 0, 2048, 0]);
+            kassert!(n > 0 && n <= 2048);
+            kassert_eq!(syscall(general::__NR_read, [rd, va, n, 0, 0, 0]), n);
+            copy_from_user(&mut tail[..n as usize], va).map_err(|_| "splice bytes")?;
+            kassert!(
+                core::str::from_utf8(&tail[..n as usize]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 271828\n")
+            );
+            for end in [rd, wr] {
+                kassert_eq!(syscall(general::__NR_close, [end, 0, 0, 0, 0, 0]), 0);
+            }
+
+            // Positional vectors continue the sequence too.
+            kassert_eq!(held.read_at(0, &mut chunk), Ok(7));
+            page_cache::RECLAIM_PASSES.store(141_421, Ordering::Relaxed);
+            copy_to_user(offva, &va.to_ne_bytes()).map_err(|_| "iov base")?;
+            copy_to_user(offva + 8, &2048u64.to_ne_bytes()).map_err(|_| "iov len")?;
+            let n = syscall(general::__NR_preadv, [fd, offva, 1, 7, 0, 0]);
+            kassert!(n > 0 && n <= 2048);
+            copy_from_user(&mut tail[..n as usize], va).map_err(|_| "preadv bytes")?;
+            kassert!(
+                core::str::from_utf8(&tail[..n as usize]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 161803\n")
+            );
+            // Keep only the Arc, not an I/O/end reference: last close frees content.
+            kassert_eq!(held.read_at(0, &mut chunk), Ok(7));
+            let charged = SNAPSHOT_BYTES.load(Ordering::Relaxed);
+            kassert_eq!(syscall(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
+            kassert!(SNAPSHOT_BYTES.load(Ordering::Relaxed) < charged);
+            page_cache::RECLAIM_PASSES.store(777_777, Ordering::Relaxed);
+            let n = held.read_at(7, &mut tail).map_err(|_| "after close continuation")?;
+            kassert!(core::str::from_utf8(&tail[..n]).map_err(|_| "utf8")?.contains("LumenReclaimPasses: 777777\n"));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn procfs_snapshot_budget_and_allocation_failure() {
+        use crate::{kassert, kassert_eq};
+        let inode = super::resolve_path_from_root("/proc/version").map_err(|_| "version")?;
+        let seq = read_sequence_for(&*inode).ok_or("sequence")?;
+        let baseline = SNAPSHOT_BYTES.load(Ordering::Relaxed);
+        let fallbacks = SNAPSHOT_FALLBACKS.load(Ordering::Relaxed);
+        let mut buf = [0; 8];
+        kassert_eq!(seq.lock().read_budget(3, &mut buf, || 1, false), Ok(8));
+        let expected = format_version().map_err(|_| "version bytes")?;
+        kassert_eq!(&buf, &expected[3..11]);
+        kassert_eq!(SNAPSHOT_FALLBACKS.load(Ordering::Relaxed), fallbacks + 1);
+        kassert!(
+            format_meminfo()
+                .map_err(|_| "meminfo")?
+                .contains(&format!("LumenProcSnapshotFallbacks: {}\n", fallbacks + 1))
+        );
+        kassert_eq!(SNAPSHOT_BYTES.load(Ordering::Relaxed), baseline);
+        kassert!(seq.state.lock().is_none());
+        kassert_eq!(seq.read(0, &mut buf), Ok(8));
+        kassert!(SNAPSHOT_BYTES.load(Ordering::Relaxed) > baseline);
+        seq.clear();
+        kassert_eq!(SNAPSHOT_BYTES.load(Ordering::Relaxed), baseline);
+        kassert_eq!(seq.read(0, &mut buf), Ok(8));
+        drop(seq);
+        kassert_eq!(SNAPSHOT_BYTES.load(Ordering::Relaxed), baseline);
+        let mut text = FallibleText::default();
+        kassert!(text.reserve(usize::MAX).is_err());
+        kassert_eq!(text.finish(), Err(VfsError::NoMem));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn procfs_sysctl_reads_are_not_snapshots() {
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::OpenFlags;
+        for path in [
+            "/proc/sys/net/ipv4/ip_local_port_range",
+            "/proc/sys/fs/inotify/max_user_instances",
+            "/proc/sys/fs/inotify/max_queued_events",
+            "/proc/sys/fs/inotify/max_user_watches",
+        ] {
+            let inode = super::resolve_path_from_root(path).map_err(|_| "sysctl inode")?;
+            kassert!(read_sequence_for(&*inode).is_none());
+        }
+        let file = process::open_kernel_file(b"/proc/sys/fs/inotify/max_user_instances", OpenFlags::O_RDONLY, 0)
+            .map_err(|_| "sysctl")?;
+        kassert!(read_sequence_for(&**file.inode()).is_none());
+        let mut original = [0; 32];
+        let n = file.read_at(0, &mut original).map_err(|_| "original limit")?;
+        struct Restore(Arc<dyn VfsInode>, Vec<u8>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = self.0.write_at(0, &self.1);
+            }
+        }
+        let _restore = Restore(Arc::clone(file.inode()), original[..n].to_vec());
+        file.inode().write_at(0, b"12345\n").map_err(|_| "set limit")?;
+        let mut buf = [0; 32];
+        kassert_eq!(file.read_at(0, &mut buf[..1]), Ok(1));
+        file.inode().write_at(0, b"16789\n").map_err(|_| "change limit")?;
+        kassert_eq!(file.read_at(1, &mut buf), Ok(5));
+        kassert_eq!(&buf[..5], b"6789\n");
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn procfs_empty_reset_and_eof_refund() {
+        use crate::{kassert, kassert_eq};
+        static GENERATIONS: AtomicUsize = AtomicUsize::new(0);
+        GENERATIONS.store(0, Ordering::Relaxed);
+        let seq = ReadSequence {
+            state: SleepMutex::new(None),
+            kind: ProcKind::Version,
+            generate: |_| {
+                if GENERATIONS.fetch_add(1, Ordering::Relaxed) == 0 { Ok(Vec::new()) } else { try_bytes(b"abcdef") }
+            },
+        };
+        let baseline = SNAPSHOT_BYTES.load(Ordering::Relaxed);
+        let mut buf = [0; 8];
+        kassert_eq!(seq.read(0, &mut buf), Ok(0));
+        kassert_eq!(seq.read(0, &mut buf), Ok(6));
+        kassert_eq!(&buf[..6], b"abcdef");
+        kassert!(SNAPSHOT_BYTES.load(Ordering::Relaxed) > baseline);
+        // Continuations must not even compute the budget again.
+        kassert_eq!(seq.lock().read_budget(6, &mut buf, || panic!("budget on continuation"), false), Ok(0));
+        kassert_eq!(SNAPSHOT_BYTES.load(Ordering::Relaxed), baseline);
+        kassert_eq!(seq.read(6, &mut buf), Ok(0));
+        kassert_eq!(GENERATIONS.load(Ordering::Relaxed), 2);
+        kassert!(seq.state.lock().as_ref().is_some_and(|s| s.content.is_none() && s.read_pos == 6));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn procfs_exited_status_does_not_charge() {
+        use crate::{kassert, kassert_eq};
+        let file = process::in_test_process(|_| {
+            process::open_kernel_file(b"/proc/self/status", lumen_vfs::OpenFlags::O_RDONLY, 0)
+                .map_err(|_| "open status")
+        })??;
+        let baseline = SNAPSHOT_BYTES.load(Ordering::Relaxed);
+        kassert_eq!(file.read_at(0, &mut [0; 64]), Err(VfsError::NoEnt));
+        kassert!(file.read_sequence().ok_or("status sequence")?.state.is_none());
+        kassert_eq!(SNAPSHOT_BYTES.load(Ordering::Relaxed), baseline);
+        Ok(())
     }
 );
