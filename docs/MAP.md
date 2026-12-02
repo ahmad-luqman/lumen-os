@@ -1945,8 +1945,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   heavy-tier gate on loopback only with incremental schema-3 reports and is
   mapped in `tests/features/net.toml` (`tier = "heavy"`).
   `.github/workflows/heavy.yml` runs 4 parallel duration-balanced matrix shards
-  (60-minute limit, uploading
-  `gvisor-report-<i>.json` and per-shard JUnit artifacts with `overwrite: true`)
+  (60-minute limit, always building `build/alpine-runtimes.ext4` with cached
+  `build/deps/alpine-runtimes` packages — `ci.yml` never builds it — and
+  uploading `gvisor-report-<i>.json` and per-shard JUnit artifacts with
+  `overwrite: true`)
   and a downstream `heavy-gate` job downloads the shard JUnit artifacts
   (`pattern`/`merge-multiple`), merges them via `lumen_harness merge-junit`
   (failing on any missing shard), and runs `status --check --tier heavy`, which
@@ -1978,7 +1980,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `tools/mkrootfs-runtimes.sh` (#581), `tools/alpine-runtimes.{txt,lock}`:
   opt-in `make deps-runtimes rootfs-runtimes`, shared Alpine lock/fetch/stage,
   `tools/alpine-image-lib.sh` and ext4 helpers, producing
-  `build/alpine-runtimes.ext4` (`lumen-runtimes`). The lead resolves the lock on a networked host; no placeholder lock is shipped.
+  `build/alpine-runtimes.ext4` (`lumen-runtimes`; `heavy.yml` always builds it
+  with cached packages, while `ci.yml` never does). The lead resolves the lock on a networked host; no placeholder lock is shipped.
   `tools/runtimes/` holds small D1–D4 sources installed at `/opt/m10`:
   Go file proxy, Cargo vendor/proc-macro/build script, npm local tarball, C++20.
   `tools/runtime-sources.py` generates deterministic archives and verifies every
@@ -2141,8 +2144,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   floors and outcomes only, with autouse `_runtime_shard_gate` /
   `_RUNTIME_SHARDS` pinning D1–D4 across the 4 heavy shards so after
   `merge-junit`, `junit_results` (which ignores `<skipped/>`) sees exactly one
-  result per test; shared `_require_runtime_rootfs` and `_assert_x86_64_elf`;
-  feature rows in `tests/features/runtimes.toml`:
+  result per test; helpers `_require_runtime_rootfs` and `_assert_x86_64_elf`
+  for D1–D4 (only D4 so far); feature rows in `tests/features/runtimes.toml`:
   D4 `test_cpp20_multifile_build` #606 running `/opt/m10/run.sh cpp` plus a
   parallel `make -j2` multi-file C++20 build exercising `<thread>`,
   `<filesystem>`, `std::format`, concepts, and cross-`.so` exception unwinding

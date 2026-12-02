@@ -577,6 +577,10 @@ def assert_heavy_workflow(workflow):
         "tools/alpine-image-lib.sh",
         "tools/alpine-lock.py",
         "tools/fetch-alpine-packages.sh",
+        "tools/fetch-deps.sh",
+        "tools/mirror-alpine-packages.sh",
+        "tools/harness/lumen_harness/rootfs.py",
+        "tools/harness/lumen_harness/shell.py",
     } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
@@ -964,6 +968,10 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tools/alpine-image-lib.sh", "+pass\n", True),
         ("tools/alpine-lock.py", "+pass\n", True),
         ("tools/fetch-alpine-packages.sh", "+pass\n", True),
+        ("tools/fetch-deps.sh", "+pass\n", True),
+        ("tools/mirror-alpine-packages.sh", "+pass\n", True),
+        ("tools/harness/lumen_harness/rootfs.py", "+pass\n", True),
+        ("tools/harness/lumen_harness/shell.py", "+pass\n", True),
         ("tools/harness/lumen_harness/gvisor_guest.py", "", True),
         (".github/workflows/heavy.yml", "", True),
         ("tools/harness/lumen_harness/status.py", "", True),
@@ -1027,15 +1035,7 @@ def test_heavy_pr_filter_limits_makefile_changes_to_heavy_and_status(
     }
     run, output = run_heavy_filter(tmp_path, heavy_git_stub_dir, responses)
     assert run.returncode == 0, run.stdout + run.stderr
-    expected = target in (
-        "test-heavy",
-        "status",
-        "status-check",
-        "deps-runtimes",
-        "rootfs-runtimes",
-        "$(BUILD)/deps/alpine-runtimes/.lock",
-        "$(BUILD)/alpine-runtimes.ext4",
-    )
+    expected = target not in ("test-host", "build")
     assert output == f"run={str(expected).lower()}\n"
 
 
@@ -1554,7 +1554,10 @@ def test_runtime_rootfs_missing_fails_in_ci_and_skips_locally(tmp_path, monkeypa
     monkeypatch.setenv("CI", "true")
     monkeypatch.setattr(mod.sys, "platform", "linux")
     with pytest.raises(pytest.fail.Exception, match="build/alpine-runtimes.ext4 is missing"):
-        mod._require_runtime_rootfs()
+        try:
+            mod._require_runtime_rootfs()
+        except pytest.skip.Exception as exc:
+            raise AssertionError(f"CI skipped instead of failing: {exc}") from exc
 
     monkeypatch.delenv("CI", raising=False)
     with pytest.raises(pytest.skip.Exception, match="no build/alpine-runtimes.ext4"):
@@ -1564,3 +1567,52 @@ def test_runtime_rootfs_missing_fails_in_ci_and_skips_locally(tmp_path, monkeypa
     present.write_bytes(b"img")
     monkeypatch.setattr(mod, "_RUNTIME_IMAGE", present)
     assert mod._require_runtime_rootfs() == present
+
+
+def test_runtime_autouse_shard_fixture_wires_skip_and_ci_fail(tmp_path):
+    """Subprocess pytest confirms the autouse shard fixture runs before boot:
+    shard 1/4 skips on shard mismatch, shard 4/4 reaches the missing-image
+    check (skipping locally, failing on Linux CI) without booting QEMU."""
+    base_env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTEST_ADDOPTS", "CI", "LUMEN_GVISOR_SHARD")
+    }
+    base_env["PYTHONPATH"] = str(REPO_ROOT / "tools/harness")
+
+    def run_runtimes(shard: str, *, ci_linux: bool = False) -> subprocess.CompletedProcess[str]:
+        env = {**base_env, "LUMEN_GVISOR_SHARD": shard}
+        if ci_linux:
+            env["CI"] = "true"
+        platform_patch = "sys.platform = 'linux'; " if ci_linux else ""
+        code = (
+            "import sys; from pathlib import Path; import pytest, lumen_harness; "
+            f"{platform_patch}"
+            "lumen_harness.BUILD_DIR = Path(sys.argv[1]); "
+            "sys.exit(pytest.main("
+            "['tests/scenarios/test_runtimes.py', '-m', 'heavy', '-rs', '-p', 'no:xdist']))"
+        )
+        return subprocess.run(
+            [sys.executable, "-c", code, str(tmp_path)],
+            cwd=REPO_ROOT,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    other = run_runtimes("1/4")
+    assert other.returncode == 0, other.stdout + other.stderr
+    assert "1 skipped" in other.stdout and "runs on heavy shard 4/4" in other.stdout, other.stdout
+
+    owner_local = run_runtimes("4/4")
+    assert owner_local.returncode == 0, owner_local.stdout + owner_local.stderr
+    assert (
+        "1 skipped" in owner_local.stdout and "no build/alpine-runtimes.ext4" in owner_local.stdout
+    ), owner_local.stdout
+
+    owner_ci = run_runtimes("4/4", ci_linux=True)
+    assert owner_ci.returncode == 1, owner_ci.stdout + owner_ci.stderr
+    assert (
+        "1 failed" in owner_ci.stdout and "build/alpine-runtimes.ext4 is missing" in owner_ci.stdout
+    ), owner_ci.stdout

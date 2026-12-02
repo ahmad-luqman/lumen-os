@@ -236,13 +236,12 @@ def assert_frame_floor(
     m: Machine,
     floor_mib: int = 64,
     *,
-    timeout: float = 10,
     frames: tuple[int, int, int, str] | None = None,
 ) -> int:
     """Assert `mem`'s free-frame low-water mark since boot stayed at or above
     `floor_mib` MiB (`min <= free <= owned`), and return the low-water mark."""
     free_frames, owned_frames, min_free_frames, mem_out = (
-        mem_frames(m, timeout=timeout) if frames is None else frames
+        mem_frames(m) if frames is None else frames
     )
     assert min_free_frames <= free_frames <= owned_frames, mem_out
     assert min_free_frames * 4096 >= floor_mib * 1024 * 1024, (

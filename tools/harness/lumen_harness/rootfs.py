@@ -107,15 +107,15 @@ class BusyboxRun(NamedTuple):
     raw: str
 
 
-def run_busybox(m, args: str) -> BusyboxRun:
+def run_busybox(m, args: str, *, timeout: float = 60) -> BusyboxRun:
     """Run `/bin/busybox <args>` on machine `m` (booted with a rootfs) from
-    the serial shell, waiting up to 60 seconds for the prompt after it.
+    the serial shell, waiting up to `timeout` seconds for the prompt after it.
     Raises AssertionError, with the output, unless its
     last line is the `linux:` line giving the exit code and leaked frames
     (`BUSYBOX_EXIT`)."""
     from . import shell
 
-    raw = shell.run(m, f"linux /bin/busybox {args}", 60)
+    raw = shell.run(m, f"linux /bin/busybox {args}", timeout)
     lines = raw.splitlines()
     done = BUSYBOX_EXIT.fullmatch(lines[-1]) if lines else None
     assert done, f"no `linux: /bin/busybox exit=...` line last:\n{raw}"
@@ -207,7 +207,6 @@ def stage_guest_files(
     tmp_path: Path,
     files: Mapping[str, str],
     *,
-    stage_name: str = "guest-stage",
     tool: Path | None = None,
 ) -> None:
     """Write each `guest_path -> content` file into `disk` before QEMU opens it.
@@ -216,7 +215,7 @@ def stage_guest_files(
     `/work-cpp20`) is absent beforehand so staging always starts fresh, then
     creates only the needed parent directories below it.
     """
-    stage_dir = tmp_path / stage_name
+    stage_dir = tmp_path / "guest-stage"
     stage_dir.mkdir(exist_ok=True)
     root_names = debugfs_names(disk, "/", tool=tool)
     top_dirs = {Path(p).parts[1] for p in files if len(Path(p).parts) >= 3}

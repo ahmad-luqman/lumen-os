@@ -22,24 +22,24 @@ from lumen_harness.gvisor_guest import Shard
 from lumen_harness.qemu import EXIT_SUCCESS, Devices, default_accel
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import (
-    BUSYBOX_EXIT,
     copy_dev_rootfs,
     debugfs,
     debugfs_names,
     dump_regular,
     e2fsck_check,
+    run_busybox,
     stage_guest_files,
 )
 from lumen_harness.shell import PROMPT, assert_frame_floor, mem_frames, parse_kv_lines, run
 
 # Heavy-shard assignment for M10 D1-D4 so each runtime gate runs on exactly one
 # of heavy.yml's 4 KVM shards (`LUMEN_GVISOR_SHARD=i/4`) and D1-D4 execute in
-# parallel. Placed by measured shard durations (shard 1: 22.2 m, shard 2:
-# 27.6 m with `test_mm_scale`, shard 3: 16.4 m, shard 4: 13.2 m; limit 60 m;
-# re-check as D1-D3 land). The D1-D3 entries reserve shards for the exact test
-# names in docs/ARCHITECTURE.md section 8's M10 issue table (parallel lanes
-# must use those names). Local unsharded runs (unset `LUMEN_GVISOR_SHARD`) run
-# every test.
+# parallel. Placed by measured shard durations on main before D4 (re-check as
+# D1-D3 land); keeps Go and Node off shard 2, which also runs `test_mm_scale`.
+# The D1-D3 entries reserve shards for the exact test names in
+# docs/ARCHITECTURE.md section 8's M10 issue table (parallel lanes must use
+# those names). Local unsharded runs (unset `LUMEN_GVISOR_SHARD`) run every
+# test.
 _RUNTIME_SHARDS: dict[str, int] = {
     "test_go_run_smoke": 1,
     "test_go_build_goroutines_and_http": 1,
@@ -79,7 +79,6 @@ def _runtime_shard_gate(request: pytest.FixtureRequest) -> None:
 _RUNTIME_IMAGE = BUILD_DIR / "alpine-runtimes.ext4"
 _CPP20_BOOT_TIMEOUT = 120
 _CPP20_BUILD_TIMEOUT = 1200
-_CPP20_FRAME_FLOOR_MIB = 64
 _CPP20_EXPECTED_FORMATTED = "total=312 [w1=33,w2=63,w3=93,w4=123]"
 _CPP20_EXPECTED_REPORT = f"{_CPP20_EXPECTED_FORMATTED}\n"
 
@@ -308,14 +307,13 @@ def _require_runtime_rootfs() -> Path:
     return _RUNTIME_IMAGE
 
 
-def _assert_x86_64_elf(disk: Path, guest_path: str, dest: Path, *, elf_types: set[int]) -> int:
+def _assert_x86_64_elf(disk: Path, guest_path: str, dest: Path, *, elf_types: set[int]) -> None:
     """Assert `guest_path` is a persisted regular x86-64 ELF of an expected `e_type`."""
     data = dump_regular(disk, guest_path, dest)
     assert len(data) >= 64, f"{guest_path} too small ({len(data)} B)"
     assert data[:6] == b"\x7fELF\x02\x01", data[:16]
     e_type, e_machine = struct.unpack_from("<HH", data, 16)
     assert e_type in elf_types and e_machine == 62, (guest_path, e_type, e_machine)
-    return len(data)
 
 
 @pytest.mark.heavy
@@ -354,7 +352,6 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
                 "/work-cpp20/app/Makefile": _CPP20_MAKEFILE,
                 "/work-cpp20/run-d4.sh": _CPP20_DRIVER_SH,
             },
-            stage_name="cpp20-stage",
         )
         m = boot_with_virtio_rng(
             boot,
@@ -367,17 +364,14 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
         assert "INFO  smp: 2 CPUs online\n" in m.output, m.output
 
         started = time.monotonic()
-        raw = run(m, "linux /bin/busybox ash /work-cpp20/run-d4.sh", _CPP20_BUILD_TIMEOUT)
+        done = run_busybox(m, "ash /work-cpp20/run-d4.sh", timeout=_CPP20_BUILD_TIMEOUT)
         elapsed_s = time.monotonic() - started
 
-        lines = raw.splitlines()
-        done = BUSYBOX_EXIT.fullmatch(lines[-1]) if lines else None
-        assert done, f"no `linux: /bin/busybox exit=...` line last:\n{raw}"
-        assert int(done.group(1)) == 0, raw
+        assert done.status == 0, done.raw
         assert CRASH_BEGIN not in m.output
 
         kv = parse_kv_lines(
-            lines[:-1],
+            done.output.splitlines(),
             [
                 "g++-version",
                 "m10-offline-cpp",
@@ -408,7 +402,7 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
 
         frames = mem_frames(m)
         free_frames, owned_frames, _, _ = frames
-        min_free_frames = assert_frame_floor(m, _CPP20_FRAME_FLOOR_MIB, frames=frames)
+        min_free_frames = assert_frame_floor(m, frames=frames)
 
         # Observational metrics only (never asserted against timing ceilings).
         metrics = {

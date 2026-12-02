@@ -21,7 +21,8 @@ on:
       - 'tools/harness/lumen_harness/gvisor.py'
       - 'tools/harness/lumen_harness/gvisor_guest.py'
       - 'tests/conformance/gvisor-*'
-      # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime image and sources.
+      # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime image, sources,
+      # and harness helpers used by test_runtimes.py.
       - 'tools/runtimes/**'
       - 'tools/alpine-runtimes.*'
       - 'tools/mkrootfs-runtimes.sh'
@@ -29,6 +30,10 @@ on:
       - 'tools/alpine-image-lib.sh'
       - 'tools/alpine-lock.py'
       - 'tools/fetch-alpine-packages.sh'
+      - 'tools/fetch-deps.sh'
+      - 'tools/mirror-alpine-packages.sh'
+      - 'tools/harness/lumen_harness/rootfs.py'
+      - 'tools/harness/lumen_harness/shell.py'
   schedule:
     - cron: '23 3 * * *'
 
@@ -107,6 +112,10 @@ jobs:
                   "tools/alpine-image-lib.sh",
                   "tools/alpine-lock.py",
                   "tools/fetch-alpine-packages.sh",
+                  "tools/fetch-deps.sh",
+                  "tools/mirror-alpine-packages.sh",
+                  "tools/harness/lumen_harness/rootfs.py",
+                  "tools/harness/lumen_harness/shell.py",
               }
               needed = bool(whole_files.intersection(paths)) or any(
                   p.startswith("tools/runtimes/") for p in paths
