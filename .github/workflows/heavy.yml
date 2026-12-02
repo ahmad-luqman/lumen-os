@@ -77,6 +77,7 @@ jobs:
                   "tools/harness/lumen_harness/__main__.py",
                   "tests/conftest.py",
                   "tests/scenarios/test_conformance.py",
+                  "tests/scenarios/test_runtimes.py",
                   "tools/harness/lumen_harness/gvisor.py",
                   "tools/harness/lumen_harness/gvisor_guest.py",
                   "tools/mkrootfs-gvisor.sh",
@@ -172,6 +173,24 @@ jobs:
           key: ${{ steps.gvisor-sources.outputs.cache-primary-key }}
       - name: Cross-build the gVisor subset and its image
         run: make gvisor-tests rootfs-gvisor
+      # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime packages and
+      # image for test_runtimes.py (kept out of ci.yml).
+      - name: Restore M10 runtime packages
+        id: runtime-packages
+        uses: actions/cache/restore@v6
+        with:
+          path: build/deps/alpine-runtimes
+          key: alpine-runtimes-${{ runner.os }}-${{ hashFiles('tools/alpine-runtimes.lock', 'tools/fetch-alpine-packages.sh', 'tools/alpine-lock.py') }}
+      - name: Fetch and verify pinned M10 runtime packages
+        run: make deps-runtimes
+      - name: Save verified M10 runtime packages before building
+        if: steps.runtime-packages.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: build/deps/alpine-runtimes
+          key: ${{ steps.runtime-packages.outputs.cache-primary-key }}
+      - name: Build the M10 runtime image
+        run: make rootfs-runtimes
       - name: Heavy QEMU scenarios
         id: scenarios
         env:

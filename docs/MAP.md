@@ -2136,7 +2136,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `boot_with_virtio_rng`, #560: M8 D4 musl `libc-test` core against
   `tests/conformance/libc-test-xfail.txt`, #396; M9 D4 `@pytest.mark.heavy`
   `test_gvisor_socket_suite` against `gvisor-native.txt` and
-  `gvisor-xfail.txt`, #490), and `test_smp.py` (incl. MT stress, #390).
+  `gvisor-xfail.txt`, #490), `test_runtimes.py` (M10 heavy-tier runtime gates
+  on 2 GiB guests from `build/alpine-runtimes.ext4`, work directories on ext4,
+  floors and outcomes only, with `_RUNTIME_SHARDS`/`_require_runtime_shard`
+  pinning D1–D4 across the 4 heavy shards so `merge-junit` sees one result per
+  test; feature rows in `tests/features/runtimes.toml`:
+  D4 `test_cpp20_multifile_build` #606 running `/opt/m10/run.sh cpp` plus a
+  parallel `make -j2` multi-file C++20 build exercising `<thread>`,
+  `<filesystem>`, `std::format`, concepts, and cross-`.so` exception unwinding
+  with `e2fsck` and persisted ELF checks), and `test_smp.py` (incl. MT stress, #390).
   `tests/harness/`: harness self-tests (incl. `test_crash.py` (#492),
   `test_rng.py` (#496), `test_rootfs.py`,
   `test_rootfs_dev.py`, `test_libctest.py`,

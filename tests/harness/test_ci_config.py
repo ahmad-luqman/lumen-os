@@ -596,6 +596,12 @@ def assert_heavy_workflow(workflow):
     )
     assert "heavy-junit-${{ github.run_id }}" not in workflow
     [kvm] = [s for s in steps if "name: Enable and require KVM" in s]
+    [runtime_restore] = [s for s in steps if "name: Restore M10 runtime packages" in s]
+    [runtime_fetch] = [s for s in steps if "run: make deps-runtimes" in s]
+    [runtime_save] = [
+        s for s in steps if "name: Save verified M10 runtime packages before building" in s
+    ]
+    [runtime_build] = [s for s in steps if "run: make rootfs-runtimes" in s]
     [scenarios] = [s for s in steps if "run: make test-heavy" in s]
     [junit_upload] = [s for s in steps if "name: Upload shard JUnit for heavy feature gate" in s]
     [shard_upload] = [s for s in steps if "name: Upload heavy results and failure artifacts" in s]
@@ -607,6 +613,10 @@ def assert_heavy_workflow(workflow):
     assert (
         steps.index(selection)
         < steps.index(kvm)
+        < steps.index(runtime_restore)
+        < steps.index(runtime_fetch)
+        < steps.index(runtime_save)
+        < steps.index(runtime_build)
         < steps.index(scenarios)
         < steps.index(junit_upload)
         < steps.index(shard_upload)
@@ -616,6 +626,20 @@ def assert_heavy_workflow(workflow):
         < steps.index(gate_upload)
         < steps.index(require_shards)
     )
+    assert "id: runtime-packages" in runtime_restore
+    assert "uses: actions/cache/restore@v6" in runtime_restore
+    assert "path: build/deps/alpine-runtimes" in runtime_restore
+    assert (
+        "hashFiles('tools/alpine-runtimes.lock', 'tools/fetch-alpine-packages.sh', "
+        "'tools/alpine-lock.py')"
+    ) in runtime_restore
+    assert re.search(r"^        run: make deps-runtimes$", runtime_fetch, re.MULTILINE)
+    assert "if: steps.runtime-packages.outputs.cache-hit != 'true'" in runtime_save
+    assert "uses: actions/cache/save@v6" in runtime_save
+    assert "path: build/deps/alpine-runtimes" in runtime_save
+    assert "key: ${{ steps.runtime-packages.outputs.cache-primary-key }}" in runtime_save
+    assert re.search(r"^        run: make rootfs-runtimes$", runtime_build, re.MULTILINE)
+    assert "rootfs-runtimes" not in ci
     assert kvm.index("udevadm trigger") < kvm.index("udevadm settle") < kvm.index("test -c")
     assert "test -c /dev/kvm && test -r /dev/kvm && test -w /dev/kvm" in kvm
     assert "exit 1" in kvm
@@ -668,6 +692,8 @@ def test_heavy_workflow_is_pinned_and_kvm_only():
     ("before", "after"),
     [
         ("run: make test-heavy", "run: make test-heavy || true"),
+        ("run: make deps-runtimes", "run: make deps-runtimes || true"),
+        ("run: make rootfs-runtimes", "run: make rootfs-runtimes || true"),
         ("status --check --tier heavy", "status --check --tier heavy || true"),
         ("          sudo udevadm settle\n", ""),
         (
@@ -921,6 +947,7 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tests/scenarios/test_net.py", "-pytestmark = pytest.mark.heavy\n", True),
         ("tests/scenarios/test_net.py", "+    assert tcp_echo()\n", False),
         ("tests/scenarios/test_conformance.py", "+    assert socket_suite()\n", True),
+        ("tests/scenarios/test_runtimes.py", "+    assert cpp20()\n", True),
         ("tools/harness/lumen_harness/gvisor_guest.py", "", True),
         (".github/workflows/heavy.yml", "", True),
         ("tools/harness/lumen_harness/status.py", "", True),
@@ -1363,3 +1390,78 @@ def test_runtime_workflow_covers_image_inputs_and_failure_reporting():
     check = ci_step("tools/mirror-alpine-packages.sh check", job_id="host")
     assert "tools/mirror-alpine-packages.sh check tools/alpine-runtimes.lock" in check
     assert "fetch-alpine-packages" not in check
+
+
+def test_runtime_shard_assignment_and_merged_heavy_gate(tmp_path, monkeypatch):
+    """Each M10 runtime gate runs on exactly one heavy shard (distributed across
+    all 4 shards for D1-D4), runs unsharded locally, and produces a single
+    result per test after merge-junit for the heavy feature gate."""
+    path = REPO_ROOT / "tests/scenarios/test_runtimes.py"
+    spec = importlib.util.spec_from_file_location("_lumen_test_runtimes", path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    shards = mod._RUNTIME_SHARDS
+    assert set(shards.values()) == {1, 2, 3, 4}, shards
+    assert "test_cpp20_multifile_build" in shards
+
+    # Unset LUMEN_GVISOR_SHARD: every runtime gate runs locally without skipping.
+    monkeypatch.delenv("LUMEN_GVISOR_SHARD", raising=False)
+    for name in shards:
+        mod._require_runtime_shard(name)
+
+    # Sharded runs: every runtime gate runs on exactly one shard for total=4 and total=2.
+    for total in (4, 2):
+        for name in shards:
+            ran_on = []
+            for idx in range(1, total + 1):
+                monkeypatch.setenv("LUMEN_GVISOR_SHARD", f"{idx}/{total}")
+                try:
+                    mod._require_runtime_shard(name)
+                except pytest.skip.Exception:
+                    continue
+                ran_on.append(idx)
+            assert len(ran_on) == 1, (name, total, ran_on)
+
+    # Simulate 4 heavy shards merging JUnit (3 skipped + 1 executed for D4) and
+    # verify merge-junit + junit_results + feature_status against runtimes.toml.
+    [cpp_feature] = [
+        f
+        for f in status.load_features()
+        if f["area"] == "runtimes"
+        and "scenario:test_runtimes::test_cpp20_multifile_build" in f["tests"]
+    ]
+    assert cpp_feature["tier"] == "heavy"
+    owner = shards["test_cpp20_multifile_build"]
+    for owner_ok in (True, False):
+        shard_xmls = []
+        for idx in range(1, 5):
+            xml_path = tmp_path / f"scenarios-heavy-{owner_ok}-{idx}.xml"
+            if idx == owner:
+                body = "" if owner_ok else '<failure message="boom"/>'
+            else:
+                body = '<skipped type="pytest.skip" message="other shard"/>'
+            xml_path.write_text(
+                '<testsuite name="pytest">'
+                '<properties><property name="commit" value="deadbeef"/></properties>'
+                '<testcase classname="tests.scenarios.test_runtimes" '
+                f'name="test_cpp20_multifile_build">{body}</testcase>'
+                "</testsuite>"
+            )
+            shard_xmls.append(xml_path)
+        merged = tmp_path / f"scenarios-heavy-{owner_ok}.xml"
+        assert status.merge_junit(merged, shard_xmls) == 0
+        assert status.report_is_current(merged, "deadbeef")
+        # Exactly one non-skipped testcase survives into junit_results.
+        non_skipped = [
+            tc
+            for tc in ET.parse(merged).iter("testcase")
+            if tc.find("skipped") is None and tc.get("name") == "test_cpp20_multifile_build"
+        ]
+        assert len(non_skipped) == 1
+        results = status.junit_results(merged, "scenario")
+        assert results == {"scenario:test_runtimes::test_cpp20_multifile_build": owner_ok}
+        assert status.feature_status(cpp_feature["tests"], results) == (
+            "pass" if owner_ok else "fail"
+        )

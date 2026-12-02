@@ -1,0 +1,10 @@
+# Features: M10 Tier-1 runtime gates (heavy tier, KVM). See tests/features/README.md for the format.
+
+# D4 (#606): Alpine g++ C++20 multi-file build gate.
+[[feature]]
+name = "Alpine g++ C++20 multi-file build (<thread>, <filesystem>, std::format, shared library and exception unwinding on ext4; 2 GiB KVM heavy tier, #606, D4)"
+milestone = "M10"
+tier = "heavy"
+tests = [
+    "scenario:test_runtimes::test_cpp20_multifile_build",
+]
