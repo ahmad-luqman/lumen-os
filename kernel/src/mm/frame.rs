@@ -28,7 +28,7 @@
 //! against the memory map and the list.
 
 use core::mem::size_of;
-use core::sync::atomic::AtomicU32;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use limine::memory_map::{Entry, EntryType};
 use log::{debug, info, warn};
 use lumen_mm::frame::{RefError, RefTable, Remaining};
@@ -108,6 +108,31 @@ impl State {
 }
 
 static STATE: SpinLock<Option<State>> = SpinLock::new(None);
+/// Allocation pressure notification. The allocator never wakes or reclaims.
+pub static LOW_MEM: AtomicBool = AtomicBool::new(false);
+pub(crate) static LOW_MEM_SETS: AtomicUsize = AtomicUsize::new(0);
+static BOOT_FRAMES: AtomicUsize = AtomicUsize::new(0);
+
+/// Usable frames after boot reservations, before any allocations.
+pub fn usable_frames() -> usize {
+    BOOT_FRAMES.load(Ordering::Relaxed)
+}
+
+/// Free-frame threshold below which allocations request reclaim.
+pub fn low_mem_threshold() -> usize {
+    (usable_frames() / 64).max(4 * 1024 * 1024 / FRAME_SIZE as usize)
+}
+
+fn allocate_frames(f: impl FnOnce(&mut FrameAllocator<'static>) -> Option<u64>) -> Option<PhysFrame> {
+    let (allocated, free) = with_frames(|frames| (f(frames), frames.free_frames()));
+    // Lock 10 has been released. Callers may still hold other locks or run
+    // in interrupt context: only atomic pressure accounting is permitted.
+    if allocated.is_none() || free < low_mem_threshold() {
+        LOW_MEM.store(true, Ordering::Release);
+        LOW_MEM_SETS.fetch_add(1, Ordering::Relaxed);
+    }
+    allocated.map(frame)
+}
 /// Boot-reserved atomic user-frame counts. A leaf lock: after initialization
 /// it is taken only to copy out the table, never held while taking another
 /// lock. Count updates use the atomics after releasing it.
@@ -323,6 +348,7 @@ pub fn init(hhdm: u64) {
     let held = ram.checked_sub(free as u64).expect("allocator owns more frames than the map has RAM");
     info!(target: "mem", "frames: {free} usable, {held} reserved");
 
+    BOOT_FRAMES.store(frames.owned_frames(), Ordering::Relaxed);
     *STATE.lock() = Some(State { frames, reserved, min_free: free });
 }
 
@@ -362,7 +388,7 @@ pub fn counts() -> Counts {
 /// on drop.
 #[must_use = "dropping the frame leaks it"]
 pub fn alloc() -> Option<PhysFrame> {
-    with_frames(|f| f.alloc()).map(frame)
+    allocate_frames(|f| f.alloc())
 }
 
 /// Allocate one 4 KiB frame filled with zeros (page tables need this).
@@ -382,7 +408,7 @@ pub fn alloc_zeroed() -> Option<PhysFrame> {
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first users: DMA buffers
 #[must_use = "dropping the frames leaks them"]
 pub fn alloc_contiguous(count: usize, align_frames: usize) -> Option<PhysFrame> {
-    with_frames(|f| f.alloc_contiguous(count, align_frames)).map(frame)
+    allocate_frames(|f| f.alloc_contiguous(count, align_frames))
 }
 
 /// Return a frame from [`alloc`] or [`alloc_zeroed`].
@@ -1576,3 +1602,45 @@ crate::ktest!(
         Ok(())
     }
 );
+
+crate::ktest!(
+    fn pressure_allocator_sets_flag_on_success_and_failure() {
+        use crate::{kassert, kassert_eq};
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LOW_MEM.store(self.0, Ordering::Release);
+            }
+        }
+        let _restore = Restore(LOW_MEM.load(Ordering::Acquire));
+        let free = free_frames();
+        let notifications = LOW_MEM_SETS.load(Ordering::Relaxed);
+        let _usable = override_usable_frames(free * 64);
+        LOW_MEM.store(false, Ordering::Release);
+        let one = alloc_owned().ok_or("frame")?;
+        kassert!(LOW_MEM.load(Ordering::Acquire));
+        drop(one);
+        LOW_MEM.store(false, Ordering::Release);
+        kassert_eq!(alloc_contiguous(free + 1, 1), None);
+        kassert!(LOW_MEM.load(Ordering::Acquire));
+        let pair = alloc_contiguous(2, 1).ok_or("pair")?;
+        let flagged = LOW_MEM.load(Ordering::Acquire);
+        // SAFETY: this test owns both contiguous frames and never mapped them.
+        unsafe { free_contiguous(pair, 2) }.map_err(|_| "free pair")?;
+        kassert!(flagged);
+        kassert!(LOW_MEM_SETS.load(Ordering::Relaxed) >= notifications + 3);
+        kassert_eq!(free_frames(), free);
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+pub(crate) fn override_usable_frames(value: usize) -> impl Drop {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            BOOT_FRAMES.store(self.0, Ordering::Relaxed);
+        }
+    }
+    Restore(BOOT_FRAMES.swap(value, Ordering::Relaxed))
+}

@@ -684,6 +684,8 @@ static STOP_REAPER: AtomicBool = AtomicBool::new(false);
 static PENDING: AtomicUsize = AtomicUsize::new(0);
 /// What the reaper waits on.
 static ENDED: WaitQueue = WaitQueue::new();
+/// Admission waits here for an ended app to be joined and its slot freed.
+static REAPED: WaitQueue = WaitQueue::new();
 
 /// How many apps may be listed at once (loading until joined) here:
 /// `MAX_APPS`, or fewer on a smaller machine (worked out at the first
@@ -995,6 +997,7 @@ fn reaper() {
             handle.join();
             TABLE.lock().entries.retain(|e| e.state.id != id);
             PENDING.fetch_sub(1, Ordering::AcqRel);
+            REAPED.wake_all();
         }
     }
 }
@@ -1088,6 +1091,17 @@ impl Drop for Launched {
 /// entry under the table's lock, its thread spawned and its handle stored,
 /// then the gate opened. The launched app, or the line `run` prints.
 pub(super) fn launch(name: &str, args: &[String], without: Grants) -> Result<Launched, String> {
+    launch_with_slots(name, args, without, slot_count())
+}
+
+/// The same admission path with an explicit budget, also exercised with a
+/// single slot by the ktests regardless of the boot machine's memory.
+pub(super) fn launch_with_slots(
+    name: &str,
+    args: &[String],
+    without: Grants,
+    slots: usize,
+) -> Result<Launched, String> {
     ensure_reaper();
     let Some(app) = find_app(name) else { return Err(format!("run: no app {name}")) };
     let manifest = precheck(app.module).map_err(|why| format!("run: {name}: {why}"))?;
@@ -1099,17 +1113,30 @@ pub(super) fn launch(name: &str, args: &[String], without: Grants) -> Result<Lau
             grants = grants.with(g);
         }
     }
-    let state = {
+    let can_wait = sched::can_block_now();
+    let state = loop {
         let mut table = TABLE.lock();
         let running = table.entries.len();
-        if running >= slot_count() {
+        if running >= slots {
+            // Starting the reaper does not mean it has run. Keep the slot
+            // charged until the join completes, but do not reject a launch
+            // merely because an already-ended app is still being reaped.
+            if can_wait
+                && REAPER_THREAD.lock().is_some()
+                && let Some(ended) = table.entries.iter().find(|e| e.state.has_ended())
+            {
+                let id = ended.state.id;
+                drop(table);
+                REAPED.wait_until(|| !TABLE.lock().entries.iter().any(|e| e.state.id == id));
+                continue;
+            }
             return Err(format!("run: {name}: {running} apps running already"));
         }
         let id = table.next_id;
         table.next_id += 1;
         let state = Arc::new(AppState::new(id, app.name));
         table.entries.push(Entry { state: state.clone(), thread: Thread::Starting });
-        state
+        break state;
     };
     let id = state.id;
     let thread_state = state.clone();

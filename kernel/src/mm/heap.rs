@@ -40,8 +40,10 @@ use core::ops::Range;
 use core::ptr::{self, NonNull};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
-use lumen_heap::{CheckError, FreeList, Heap, Stats};
+use lumen_heap::{CheckError, FreeList, Stats};
 use lumen_mm::FRAME_SIZE;
+type Heap = lumen_heap::Heap<16>;
+
 #[cfg(feature = "ktest")]
 use lumen_mm::paging::MapError;
 

@@ -319,6 +319,11 @@ VFS_HOLDABLE_LINES = (*VFS_SWEEP_LINES, *VFS_ERRORED_LINES)
 # and ext4_mount_unlink_inode_table_device_failure_is_read_only.
 VFS_ERRORED_UNGUARDED = 14
 VFS_EXACT_LINES = {
+    # #600: shared-cap refusals warn once, then re-arm after release.
+    r"WARN  vfs: shared tmpfs cap: used=\d+ limit=\d+ bytes; ktest 0:241 \(200 bytes\) used=0 bytes \(ENOSPC\)": 1,
+    r"WARN  vfs: shared tmpfs cap: used=\d+ limit=\d+ bytes; tmpfs 0:249 \(1048576 bytes\) used=\d+ bytes \(ENOSPC\)": 2,
+    r"WARN  vfs: shared tmpfs cap: used=\d+ limit=\d+ bytes; memfd used=\d+ bytes \(ENOSPC\)": 1,
+    r"ERROR vfs: quota leak test 0:248 \(10 bytes\): dropped with 10 bytes still reserved": 1,
     # #355: count/ownership failures in both mapping formats, dangling
     # dirents (one from a real failed device write), and an unreadable bitmap.
     # Only proven inconsistency recommends e2fsck.

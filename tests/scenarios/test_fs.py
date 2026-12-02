@@ -62,8 +62,8 @@ def mount_rows(m):
     return without_quota(mount_table(m))
 
 
-# A tmpfs mount's quota limit in bytes: page_cache::TMPFS_DEFAULT_QUOTA_PAGES
-# pages of 4 KiB.
+# The tmpfs quota floor in bytes, used by the default 256 MiB guest:
+# page_cache::TMPFS_DEFAULT_QUOTA_PAGES pages of 4 KiB.
 TMPFS_LIMIT = 32 << 20
 
 

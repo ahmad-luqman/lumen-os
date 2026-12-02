@@ -20,7 +20,7 @@ impl Arena {
     }
 
     /// A heap over `[skew, skew + len)` of the arena.
-    fn heap(&self, skew: usize, len: usize) -> Heap {
+    fn heap(&self, skew: usize, len: usize) -> Heap<16> {
         assert!(skew + len <= self.layout.size());
         let mut heap = Heap::empty();
         // SAFETY: the range is inside the arena, which outlives the heap in
@@ -46,7 +46,7 @@ fn layout(size: usize, align: usize) -> Layout {
 }
 
 /// Free a block the test allocated, asserting the heap accepts it.
-fn free(heap: &mut Heap, p: NonNull<u8>, l: Layout) {
+fn free<const N: usize>(heap: &mut Heap<N>, p: NonNull<u8>, l: Layout) {
     // SAFETY: every caller passes a block it got from `heap.alloc(l)`.
     unsafe { heap.dealloc(p, l) }.unwrap();
 }
@@ -162,7 +162,7 @@ fn refused_frees_change_nothing() {
     let c = heap.alloc(l).unwrap();
     free(&mut heap, b, l);
     let (stats, list) = (heap.stats(), heap.check().unwrap());
-    let refused = |heap: &mut Heap, p: NonNull<u8>, l: Layout| {
+    let refused = |heap: &mut Heap<16>, p: NonNull<u8>, l: Layout| {
         // SAFETY: each call is one the heap must refuse without touching
         // memory outside its free list.
         unsafe { heap.dealloc(p, l) }.unwrap_err()
@@ -308,7 +308,7 @@ fn check_reports_more_used_than_the_heap_has() {
 #[test]
 fn exhaustion_returns_none_and_changes_nothing() {
     let arena = Arena::new(4096);
-    let mut empty = Heap::empty();
+    let mut empty = Heap::<0>::empty();
     assert_eq!(empty.alloc(layout(16, 16)), None);
     assert_eq!(empty.check().unwrap(), FreeList::default());
     let mut heap = arena.heap(0, 1024);
@@ -510,4 +510,127 @@ fn randomized_stress_with_invariant_checks() {
         let size = heap.stats().size;
         assert_eq!(heap.check().unwrap(), FreeList { blocks: 1, bytes: size, largest: size }, "seed {seed:#x}");
     }
+}
+
+#[test]
+fn repeated_io_buffers_skip_fragmented_prefix_without_changing_first_fit() {
+    for count in [256, 4096] {
+        let arena = Arena::new(1024 * 1024);
+        let mut heap = arena.heap(0, arena.layout.size());
+        let small = layout(16, 16);
+        let live = layout(48, 16);
+        let io = layout(4096, 16);
+        let mut holes = Vec::new();
+        let mut pins = Vec::new();
+        for _ in 0..count {
+            holes.push(heap.alloc(small).unwrap());
+            pins.push(heap.alloc(live).unwrap());
+        }
+        for hole in holes {
+            free(&mut heap, hole, small);
+        }
+        let buffer = heap.alloc(io).unwrap(); // one initial prefix traversal
+        free(&mut heap, buffer, io);
+        heap.visited = 0;
+        for _ in 0..128 {
+            let next = heap.alloc(io).unwrap();
+            assert_eq!(next, buffer);
+            free(&mut heap, next, io);
+        }
+        assert_eq!(heap.visited, 128, "one node per allocation; no prefix walk on free, with {count} holes");
+        // Enlarging an earlier hole must invalidate the hint: preserve first
+        // fit, rather than permanently stranding the fragmented prefix.
+        for pin in pins.iter().take(65) {
+            free(&mut heap, *pin, live);
+        }
+        let earlier = heap.alloc(io).unwrap();
+        assert_eq!(arena.offset(earlier), 0);
+        free(&mut heap, earlier, io);
+        for pin in pins.into_iter().skip(65) {
+            free(&mut heap, pin, live);
+        }
+        assert_eq!(heap.check().unwrap().blocks, 1);
+        assert_eq!(heap.stats().used, 0);
+    }
+}
+
+#[test]
+fn search_hints_match_uncached_first_fit_with_alignment_growth_and_reuse() {
+    let a = Arena::new(1024 * 1024);
+    let b = Arena::new(1024 * 1024);
+    let mut fast = a.heap(16, 128 * 1024);
+    let mut reference = Heap::<0>::empty();
+    // SAFETY: this disjoint arena outlives the reference heap.
+    unsafe { reference.init(b.ptr.add(16), 128 * 1024) };
+    let mut live = Vec::new();
+    let mut rng = Rng(0x600);
+    for step in 0..20_000 {
+        if step == 10_000 {
+            // SAFETY: both arenas have this unused, contiguous suffix.
+            unsafe {
+                fast.extend(128 * 1024);
+                reference.extend(128 * 1024);
+            }
+        }
+        if live.is_empty() || rng.below(100) < 60 {
+            let l = layout(1 + rng.below(8192) as usize, 1 << rng.below(13));
+            let x = fast.alloc(l);
+            let y = reference.alloc(l);
+            assert_eq!(x.map(|p| a.offset(p)), y.map(|p| b.offset(p)), "step {step}");
+            if let (Some(x), Some(y)) = (x, y) {
+                live.push((x, y, l));
+            }
+        } else {
+            let (x, y, l) = live.swap_remove(rng.below(live.len() as u64) as usize);
+            free(&mut fast, x, l);
+            free(&mut reference, y, l);
+        }
+        assert_eq!(fast.check().unwrap(), reference.check().unwrap());
+    }
+}
+
+#[test]
+fn failed_search_then_coalescing_and_splitting_finds_every_block_once() {
+    let arena = Arena::new(64 * 1024);
+    let mut heap = arena.heap(0, arena.layout.size());
+    let small = layout(16, 16);
+    let large = layout(128, 64);
+    let mut blocks = Vec::new();
+    while let Some(p) = heap.alloc(small) {
+        blocks.push(p);
+    }
+    for i in (0..blocks.len()).step_by(2) {
+        free(&mut heap, blocks[i], small);
+    }
+    // Cache a failed search through thousands of isolated holes.
+    assert_eq!(heap.alloc(large), None);
+    // Merge across the last cached predecessor, then split that merged hole.
+    let last = blocks.len() - 1;
+    for i in (last - 14..=last).step_by(2) {
+        free(&mut heap, blocks[i], small);
+    }
+    let p = heap.alloc(large).expect("coalesced suffix fits");
+    assert_eq!(arena.offset(p), (last - 15) * 16);
+    free(&mut heap, p, large);
+    // Consume a cached predecessor with a different layout. Overwrite payloads
+    // so a stale node cannot accidentally keep looking like valid metadata.
+    let mut reused = Vec::new();
+    while let Some(p) = heap.alloc(small) {
+        let off = arena.offset(p);
+        assert!(off / 16 > last - 15 || (off / 16).is_multiple_of(2));
+        assert!(!reused.contains(&p), "block handed out twice: {off}");
+        // SAFETY: this live allocation owns 16 writable bytes.
+        unsafe { p.as_ptr().write_bytes(0xa5, 16) };
+        reused.push(p);
+    }
+    assert_eq!(reused.len(), blocks.len() / 2 + 8);
+    assert_eq!(heap.check().unwrap().bytes, 0);
+    for p in reused {
+        free(&mut heap, p, small);
+    }
+    for i in (1..last - 14).step_by(2) {
+        free(&mut heap, blocks[i], small);
+    }
+    assert_eq!(heap.check().unwrap(), FreeList { blocks: 1, bytes: arena.layout.size(), largest: arena.layout.size() });
+    assert_eq!(heap.alloc(layout(arena.layout.size(), 16)), Some(arena.ptr));
 }

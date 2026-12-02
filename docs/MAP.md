@@ -220,6 +220,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mm/frame.rs`: physical frame allocator, its reservations, `OwnedFrame`,
   (#557: `mm/stack.rs::live_frames` counts live kernel-stack frames for leak
   diagnostics alongside `paging::heap_pt_frames`);
+  #600: `usable_frames` retains boot usable RAM; failed allocations and allocations below the low watermark set
+  `LOW_MEM` after releasing the frame lock, without waking or reclaiming.
   `Counts::min_free` (free-frame low-water mark; `LowWaterGuard` in ktests, #394);
   `REFS`, one count per frame of the bitmap's span (reserved by name as
   `frame refcounts`; lumen-mm's `RefTable`), and `UserFrame` (#375: a
@@ -296,7 +298,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   leaves refaulted), the copy-on-write split (`split_private_leaf`: reuse at
   count 1, else copy, shoot down, then release), `users` with
   `add_user`/`drop_user` (teardown at 0), and `active_mask`/`switch_loaded`
-  driving `mm::tlb::shoot_down` across active CPUs (#376); `pinned_pages`, `writable_maps` and
+  driving `mm::tlb::shoot_down` across active CPUs (#376);
+  #600: `handle_page_fault` retains Lock 1 across one reclaim-and-retry after
+  `OutOfMemory`; `resolve_page_fault` performs each attempt; `pinned_pages`, `writable_maps` and
   `mapped_files` (`KeptFile`: a mapping's open reference and path; the
   `MappedFile` that `mmap_file` takes also carries its description's
   shared-write right, `O_RDWR` or not, which only `mmap_file` reads, into
@@ -398,7 +402,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   debt), one reader of wasmi's answers (`step`: a host function's recorded `Stop`), each app's `Life`
   (one phase, moving only forward, and one `Outcome`, the first recorded; `finish`; a load failure
   printed by `run` or logged once, `start_line`, `stopped_by`), `kill` waiting at most `KILL_WAIT_NS`
-  (`kill_outcome`, `Phase::place`), the `app-reaper` joining ended apps; `apps` (records), `run`,
+  (`kill_outcome`, `Phase::place`), the `app-reaper` joining ended apps (full-table admission waits for an ended app
+  to be joined before retrying, including on a single-slot machine); `apps` (records), `run`,
   `kill`; `desktop_apps` and `start`, the launcher's); `app/window.rs` the window and text calls (#206:
   `AppWindow`, an app's one window on the live desktop with the event in hand (`Held`) and `text_draw`'s
   scratch surface; the canvas copied in by rows; `window_wait`
@@ -461,9 +466,22 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   in-memory block device those files' ktests use too (`fail_device_writes`:
   the block cache's writes back failing, #331), stays in `mod.rs`);
   `vfs/page_cache.rs` the frame-backed `PageCache` shared by ext4 and tmpfs
-  (dirty and writable-map tracking, the soft 32 MiB ext4 reclaim and its
-  64 MiB hard cap, one check, `admit_unreclaimable`, for a dirty or mapped
-  page, `QuotaCounter` (bytes; a leak logged when dropped), the detached-inode
+  (#600: `init_limits` scales ext4, tmpfs and detached budgets from usable RAM;
+  `QuotaCounter::for_mount` charges the mount then `SHARED_TMPFS_QUOTA`,
+  rolling back on refusal; `for_memfd` backs the internal memfd tmpfs, charging pages and inode metadata to only the shared ceiling.
+  `kreclaimd` (not spawned in ktest builds) waits for pressure on a queue whose
+  single waiter capacity is reserved before spawn and retained across waits (other
+  queues still free empty buffers); a ktest checks buffer identity and retained capacity after each of eight timed waits without refusing other threads' allocations; CPU 0's timer checks `LOW_MEM` every 100 ms and only wakes it when set, so idle ticks record nothing. It accepts sleep-safe wakes and
+  backs off to 5 s without progress and re-arms pressure below the high watermark so pinned windows do not strand a reclaimable suffix; `reclaim_for_memory` serves fault retries
+  and the worker; `maybe_reclaim_ext4_pages` wakes kreclaimd and reclaims below the free-memory low threshold. Dirty and writable-map tracking, ext4 soft reclaim and hard cap
+  with 32/64 MiB floors (ext4 leaves the high/low free-frame watermarks as headroom,
+  rather than capping reclaimable data at RAM/8); clean eviction and dirty reclaim
+  inspect at most 256 entries using separate persistent per-inode cursors, with
+  age ordering within the clean window and full snapshots retained for fsync.
+  Reclaim writeback skips pinned/writably mapped pages before charging its quota;
+  an ext4 ktest covers reclaim beyond a writable-mapped dirty prefix.
+  Deterministic ktests cover synthetic 4 GiB limits and scan counts/cursor progress. One check, `admit_unreclaimable`, for a dirty or mapped
+  page, `QuotaCounter` (bytes; a leak logged and its shared charge released when dropped), the detached-inode
   quota; `read_into`/`write_from`/`resize`/`map_page`, the page I/O ext4 and
   tmpfs share, #264; a failure past the first page a short count (`page::short_count`), #321; `mmap_page`,
   re-exported as `vfs::mmap_page`: an ext4 or tmpfs file's own cached page
@@ -474,7 +492,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   for `mm::user_vm`'s file-backed ktests and `linux::syscall::io`'s
   positional I/O, `fsync` and `sync` ktests); `vfs/ext4.rs`
   the writable adapter over `ext4plus` and the `BlockCache` (writeback,
-  Gate 6 open-unlinked detach, `rmdir`/`rename`/inline-symlink workarounds,
+  Gate 6 open-unlinked detach (#600 regression test: quota refusal preserves the
+  entry and reclaimable data, rolls back partial reservations, and closing
+  lets unlink bypass the detached quota), `rmdir`/`rename`/inline-symlink workarounds,
   undoing a namespace operation's disk changes after a write error, then
   `errors=remount-ro`: the first failed device write, told by the block
   cache's `first_failure` (`LatchableCache`, the controls only the caches
@@ -519,12 +539,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `vfs/tmpfs.rs` (its quota charging inodes, directory entries and symlink
   targets besides pages, #267: `charge`, the cost model, `InodeCharge`,
   `EntryCharge` and `Children`, the only code reserving or giving one back;
+  `KTEST_METADATA_ROOM` stays below one page: five short-named files or a
+  directory plus two files after #600/#601; the quota/rmdir ktest fills its
+  data quota with the latter metadata already present;
   `quota_use`, a mount's `QuotaUse` for `mount`, #324; `mknod` FIFOs with
   a boxed `FifoSlot` (`Option<Box<FifoSlot>>`, #386) and `Node::Socket`
   (`S_IFSOCK`, #478), and `statfs`, #391; M10 B2 #597: kernel-internal `memfd`
   tmpfs on `DevId::MEMFD` `0:11` (`MemfdSealing`, `new_memfd`, lock-free
   `memfd_path` from `TmpfsInode::memfd_name`, `memfd_statfs` reporting
-  `TMPFS_MAGIC` with zero counts while quota is unbounded, `memfd_used_bytes`,
+  `TMPFS_MAGIC` with zero counts for the internal shm mount; the shared memory cap is not a mount size, `memfd_used_bytes`,
   `st_nlink == 0`), `Seals` (`F_SEAL_SEAL`/`SHRINK`/`GROW`/`WRITE`/
   `FUTURE_WRITE`/`EXEC`, `ANY_WRITE`) in `Node::File` preset to `F_SEAL_SEAL`
   on ordinary regular tmpfs files and memfds without either `MFD_ALLOW_SEALING`
@@ -583,7 +606,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `inotify_proc_sys_limits_and_ram_scaling`),
   and `vfs/procfs.rs` (writable `sys/net/ipv4/ip_local_port_range` and
   `sys/fs/inotify/{max_user_instances,max_queued_events,max_user_watches}` (#601), `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,statm,status,uid_map}`, `cpuinfo`,
-  `meminfo`, `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
+  `meminfo` (#600/#529: owned-only `MemTotal`, clean/unpinned ext4
+  `MemAvailable` (approximate, skips busy caches), Lumen pressure event counters (the 2 GiB gate checks fresh I/O-phase increments; failed-fault reclaim evicts clean pages only, with dirty writeback guarded by a 256-frame reserve), global `Dirty`/`Writeback`/`Shmem` page counters (including shared-anonymous
+  object pages and tmpfs/memfd data in `Shmem`, unreclaimable without swap); ext4
+  `write_back_page` holds the writeback counter guard), `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
   opens, `truncate`/`ftruncate`, `chown`, and `utimensat` succeed (`chmod`
   `-EPERM`), and every write returns `-EPERM` regardless of offset, size, or
   task reap; `ns/net` resolving to one kernel-wide shared immutable
@@ -1204,7 +1230,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   underflow and re-initialisation refused; host-tested incl. a model and
   racing last decrements).
 - `crates/lumen-heap`: heap allocator logic (address-ordered free list,
-  coalescing; host-tested, incl. a randomized stress test against a shadow map).
+  coalescing; the kernel opts into `Heap<16>` while apps use the uncached
+  default `Heap<0>` to avoid fuel overhead. Layout-specific search predecessors skip already-rejected
+  fragments and accelerate nearby frees without changing first-fit placement.
+  Insertions/enlargements invalidate a hint when an earlier block fits; removal
+  repairs references to the removed node. Host tests compare hinted and uncached
+  placement and count 128 search-loop iterations for 128 repeated I/O buffers behind 4096
+  holes, plus randomized stress against a shadow map and exhaustive reuse after
+  failed searches, coalescing across cached predecessors, and splitting).
 - `crates/lumen-vm`: the `flags` module owns `VmaFlags`, flag-range
   splitting, fork filtering, locked-byte totals and remap metadata changes.
   A process's user address space as logic: the user

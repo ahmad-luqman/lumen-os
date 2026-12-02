@@ -190,9 +190,28 @@ pub(crate) fn snapshot_cached_inodes() -> Vec<Arc<dyn VfsInode>> {
 /// root volume, and the ktests' volumes), for reclaim: the
 /// filesystems' list is copied first, then each one's live inodes under its
 /// own Lock 6, held only while copying (`Ext4FileSystem::snapshot_live`).
+/// Allocation failure skips a filesystem or stops the pass; reclaim never
+/// panics just because its snapshot cannot grow.
 pub(crate) fn snapshot_live_ext4_inodes() -> Vec<Arc<ext4::Ext4Inode>> {
-    let filesystems = EXT4_FILESYSTEMS.lock().clone();
-    filesystems.iter().flat_map(|fs| fs.snapshot_live()).collect()
+    let mut filesystems = Vec::new();
+    {
+        let live = EXT4_FILESYSTEMS.lock();
+        if page_cache::reclaim_reserve(&mut filesystems, live.len()).is_err() {
+            return Vec::new();
+        }
+        filesystems.extend(live.iter().cloned());
+    }
+    let mut out = Vec::new();
+    for fs in filesystems {
+        let Ok(live) = fs.snapshot_live() else {
+            continue;
+        };
+        if page_cache::reclaim_reserve(&mut out, live.len()).is_err() {
+            break;
+        }
+        out.extend(live);
+    }
+    out
 }
 
 /// Flush all dirty `PageCache` pages, metadata, mounted filesystems, and
@@ -240,8 +259,6 @@ fn has_ext4_magic(cache: &dyn ext4::BlockCacheBackend) -> Result<bool, lumen_bca
     Ok(u16::from_le_bytes(magic) == 0xef53)
 }
 
-const TMPFS_DEFAULT_QUOTA_BYTES: usize = page_cache::TMPFS_DEFAULT_QUOTA_PAGES * page_cache::PAGE_SIZE;
-
 /// Initialize the kernel VFS and mount `/`, `/tmp`, `/dev`, `/proc`, `/dev/pts`, and `/dev/shm`.
 ///
 /// Called from `kmain_on_kernel_stack` right after `drivers::probe_all()` and
@@ -256,6 +273,8 @@ const TMPFS_DEFAULT_QUOTA_BYTES: usize = page_cache::TMPFS_DEFAULT_QUOTA_PAGES *
 /// the mounts that succeeded. `/dev/pts` and `/dev/shm` are devfs's fixed
 /// directories, present wherever `/dev` is mounted, on a read-only root too.
 pub fn init() {
+    page_cache::init_limits();
+    let tmpfs_quota_bytes = page_cache::tmpfs_default_quota_bytes();
     let mut devs = crate::blk::devices();
     devs.sort_by_key(|e| e.dev.addr());
 
@@ -297,7 +316,7 @@ pub fn init() {
         }
         None => {
             debug!(target: "vfs", "no ext4 volume found; mounting tmpfs fallback at /");
-            tmpfs::Tmpfs::new(DevId::ROOT, TMPFS_DEFAULT_QUOTA_BYTES)
+            tmpfs::Tmpfs::new(DevId::ROOT, tmpfs_quota_bytes)
         }
     };
 
@@ -309,7 +328,7 @@ pub fn init() {
     let root_inode = root_fs.root_inode();
     let root_ro = root_fs.read_only();
 
-    let tmp_fs = tmpfs::Tmpfs::new(DevId::TMPFS, TMPFS_DEFAULT_QUOTA_BYTES);
+    let tmp_fs = tmpfs::Tmpfs::new(DevId::TMPFS, tmpfs_quota_bytes);
     // `/tmp` shows the mounted root, not the mountpoint under it: world
     // writable with the sticky bit, as on Linux.
     if let Err(e) = tmp_fs.root_inode().set_mode(0o1777) {
@@ -341,7 +360,7 @@ pub fn init() {
         Err(e) => warn!(target: "vfs", "can't mount /dev/pts: {e:?}"),
     }
     // A separate tmpfs for musl's POSIX shared memory and named semaphores.
-    let shm_fs = tmpfs::Tmpfs::new(DevId::DEV_SHM, TMPFS_DEFAULT_QUOTA_BYTES);
+    let shm_fs = tmpfs::Tmpfs::new(DevId::DEV_SHM, tmpfs_quota_bytes);
     match shm_fs.root_inode().set_mode(0o1777) {
         Err(e) => warn!(target: "vfs", "can't make /dev/shm 1777: {e:?}"),
         Ok(()) => match resolve_path_from_root("/dev/shm").and_then(|mp| TABLES.mount(mp, "/dev/shm", shm_fs)) {
@@ -349,6 +368,7 @@ pub fn init() {
             Err(e) => warn!(target: "vfs", "can't mount /dev/shm: {e:?}"),
         },
     }
+    page_cache::start_reclaimd();
     let others = if mounted.is_empty() { String::new() } else { format!(" +{mounted}") };
     info!(target: "vfs", "mounted / ({}, {}){others}", root_fs.name(), if root_ro { "ro" } else { "rw" });
 }
@@ -628,7 +648,7 @@ fn run_dev_tmp_proc_checks() -> Result<String, String> {
     check_proc_of_a_process()
 }
 
-/// `/tmp`: mode 1777, 32 MiB quota configured, charged on write and returned
+/// `/tmp`: mode 1777, RAM-scaled quota configured, charged on write and returned
 /// on unlink and the last close, and open-unlinked detach (#507, #510;
 /// `-ENOSPC` enforcement and release on truncate/unlink are covered by the
 /// small-mount tmpfs ktests).
@@ -649,8 +669,9 @@ fn check_tmp() -> Result<(), String> {
     // `/tmp` during the check (true for the serial ktests; `vfstest
     // dev-tmp-proc` is a diagnostic).
     let quota_before = tmp_quota()?;
-    if quota_before.limit_bytes != TMPFS_DEFAULT_QUOTA_BYTES {
-        return Err(format!("/tmp quota limit {}, expected {TMPFS_DEFAULT_QUOTA_BYTES}", quota_before.limit_bytes));
+    let tmpfs_quota_bytes = page_cache::tmpfs_default_quota_bytes();
+    if quota_before.limit_bytes != tmpfs_quota_bytes {
+        return Err(format!("/tmp quota limit {}, expected {tmpfs_quota_bytes}", quota_before.limit_bytes));
     }
 
     // `O_EXCL` fails clearly with `Exist` if an earlier `vfstest write` left

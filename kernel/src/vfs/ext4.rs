@@ -1351,8 +1351,9 @@ impl Ext4FsInner {
         Ok(rdev_from_i_block(word(0), word(1)))
     }
 
-    fn snapshot_live(&mut self) -> Vec<Arc<Ext4Inode>> {
-        let mut out = Vec::with_capacity(self.live_inodes.len());
+    fn snapshot_live(&mut self) -> Result<Vec<Arc<Ext4Inode>>, VfsError> {
+        let mut out = Vec::new();
+        super::page_cache::reclaim_reserve(&mut out, self.live_inodes.len())?;
         self.live_inodes.retain(|_, w| {
             if let Some(arc) = w.upgrade() {
                 out.push(arc);
@@ -1361,7 +1362,7 @@ impl Ext4FsInner {
                 false
             }
         });
-        out
+        Ok(out)
     }
 }
 
@@ -1651,8 +1652,8 @@ impl Ext4FileSystem {
     }
 
     /// Every live inode (dead entries pruned), for reclaim and `sync`; Lock 6
-    /// is held only while copying.
-    pub fn snapshot_live(&self) -> Vec<Arc<Ext4Inode>> {
+    /// is held only while copying; allocation failure is reported as `NoMem`.
+    pub fn snapshot_live(&self) -> Result<Vec<Arc<Ext4Inode>>, VfsError> {
         self.shared.state.lock().snapshot_live()
     }
 
@@ -1710,7 +1711,7 @@ impl FileSystem for Ext4FileSystem {
             return Err(VfsError::Io);
         }
         let _op = self.shared.op("sync");
-        let live = self.snapshot_live();
+        let live = self.snapshot_live()?;
         let mut first_err: Option<VfsError> = None;
         for inode in live {
             // A detached inode returns before it locks or reads anything.
@@ -2157,7 +2158,7 @@ impl Ext4Inode {
             return Ok(None);
         }
         let page_off = page_idx * PAGE_SIZE as u64;
-        page.swap_dirty(false);
+        let _writeback = page.begin_writeback();
         let mut bounce = [0u8; PAGE_SIZE];
         page.read_bytes(0, &mut bounce[..valid]);
         let res = {
@@ -2176,9 +2177,10 @@ impl Ext4Inode {
         res.map(Some)
     }
 
-    /// Write back every dirty page (Lock 4 -> Lock 5 -> Lock 6 -> 7 -> 8),
+    /// Write back up to `max_evict` dirty pages (Lock 4 -> Lock 5 -> Lock 6 -> 7 -> 8),
     /// then evict every page it wrote that is still clean and unpinned, then
-    /// up to `max_evict` minus those more clean pages, oldest first. A page
+    /// up to `max_evict` minus those more clean pages, oldest within a bounded
+    /// scan window first. Both snapshots resume from persistent cursors. A page
     /// whose write fails for another reason (`NoSpc`, a read) stays dirty
     /// (and is never evicted); the others are still written. A failed device
     /// write stops the writeback there, the rest left dirty, and on a volume
@@ -2200,10 +2202,18 @@ impl Ext4Inode {
         }
         let file_size = meta.size;
         let mut pages = self.pages.lock();
-        let dirty = pages.collect_dirty();
+        let Ok(dirty) = pages.collect_dirty_batch(max_evict) else {
+            return 0;
+        };
         let mut flushed_indices = Vec::new();
+        if super::page_cache::reclaim_reserve(&mut flushed_indices, dirty.len().min(max_evict)).is_err() {
+            return 0;
+        }
         let mut failed = false;
-        for (page_idx, page) in dirty {
+        for (page_idx, page) in dirty.into_iter().take(max_evict) {
+            if crate::mm::frame::free_frames() < super::page_cache::WRITEBACK_RESERVE_FRAMES {
+                break;
+            }
             match self.write_back_page(page_idx, &page, file_size) {
                 Ok(Some(blocks_512)) => {
                     meta.blocks_512 = blocks_512;
@@ -2250,7 +2260,7 @@ impl Ext4Inode {
         let mut first_err: Option<VfsError> = None;
         if self.inode_type == InodeType::File {
             let pages = self.pages.lock();
-            for (page_idx, page) in pages.collect_dirty() {
+            for (page_idx, page) in pages.collect_dirty()? {
                 match self.write_back_page(page_idx, &page, file_size) {
                     Ok(Some(blocks_512)) => meta.blocks_512 = blocks_512,
                     Ok(None) => {}
@@ -7641,6 +7651,71 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn ext4_open_unlink_quota_failure_keeps_reclaimable_data() {
+        use self::ktest_util::*;
+        use crate::{kassert, kassert_eq};
+        use page_cache::{DETACHED_QUOTA, SHARED_TMPFS_QUOTA};
+
+        let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 600)?;
+        // Reproduce both refusal of already-cached data and a partial detach
+        // fault-in rolled back when the next page exceeds the quota. This is
+        // the heavy pressure guest's open-unlink failure, scaled to two pages.
+        for cold in [false, true] {
+            let f = m.root.create(b"quota", 0o644).map_err(|_| "create")?;
+            let data = pattern(2 * PAGE_SIZE, 7);
+            f.write_at(0, &data).map_err(|_| "write")?;
+            f.sync(false).map_err(|_| "sync")?;
+            let inode = m.fs.lookup_live_by_lock_id(f.lock_id()).ok_or("live")?;
+            if cold {
+                kassert_eq!(inode.reclaim_clean_pages(2), 2);
+            }
+            let cached = page_cache::ext4_cached_pages();
+            let shared = SHARED_TMPFS_QUOTA.used_bytes();
+            let detached = DETACHED_QUOTA.used_pages();
+            let mut reservation = DetachedQuotaGuard::new();
+            reservation
+                .try_reserve(DETACHED_QUOTA.limit_bytes() / PAGE_SIZE - detached - 1)
+                .map_err(|_| "reserve all but one page")?;
+            let reserved = DETACHED_QUOTA.used_pages();
+            let writes = m.cache.writes.load(Ordering::Acquire);
+            f.inc_open_count();
+            // Warm the temporary detach allocations, then count physical
+            // frames across the same failure: a partially faulted page must
+            // be freed, not just removed from the quota counters.
+            let first = m.root.unlink(b"quota");
+            let frames = crate::mm::frame::free_frames();
+            let second = m.root.unlink(b"quota");
+            let frames_after = crate::mm::frame::free_frames();
+            f.dec_open_count();
+            kassert_eq!(first, Err(VfsError::NoSpc));
+            kassert_eq!(second, Err(VfsError::NoSpc));
+            kassert_eq!(frames_after, frames);
+            kassert_eq!(m.cache.writes.load(Ordering::Acquire), writes);
+            kassert_eq!(DETACHED_QUOTA.used_pages(), reserved);
+            kassert_eq!(SHARED_TMPFS_QUOTA.used_bytes(), shared);
+            kassert_eq!(page_cache::ext4_cached_pages(), cached);
+            kassert!(!f.is_detached());
+            kassert!(!m.fs.errored());
+            kassert_eq!(m.root.lookup(b"quota").map_err(|_| "entry retained")?.lock_id(), f.lock_id());
+            let mut read = vec![0; data.len()];
+            kassert_eq!(f.read_at(0, &mut read).map_err(|_| "read after refusal")?, data.len());
+            kassert_eq!(read, data);
+            // The failed detach leaves ordinary linked cache pages, which
+            // reclaim can still release. Closing also lets unlink bypass the
+            // detached quota even while it remains full.
+            let frames = crate::mm::frame::free_frames();
+            kassert_eq!(inode.reclaim_clean_pages(2), 2);
+            kassert_eq!(crate::mm::frame::free_frames(), frames + 2);
+            m.root.unlink(b"quota").map_err(|_| "closed unlink")?;
+            kassert_eq!(DETACHED_QUOTA.used_pages(), reserved);
+            drop(reservation);
+            kassert_eq!(DETACHED_QUOTA.used_pages(), detached);
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
     fn ext4_open_unlink_of_a_sparse_file_scans_a_bounded_range() {
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
@@ -9986,8 +10061,7 @@ crate::ktest!(
         use self::ktest_util::*;
         use crate::{kassert, kassert_eq};
         let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 361)?;
-        super::EXT4_FILESYSTEMS.lock().push(Arc::clone(&m.fs));
-        let res = (|| -> Result<Result<usize, VfsError>, &'static str> {
+        let res = page_cache::with_reclaim_visible(&m.fs, || -> Result<Result<usize, VfsError>, &'static str> {
             let a = m.root.create(b"a", 0o644).map_err(|_| "create a")?;
             kassert_eq!(a.write_at(0, &pattern(4 * PAGE_SIZE, 3)).map_err(|_| "write a")?, 4 * PAGE_SIZE);
             let b = m.root.create(b"b", 0o644).map_err(|_| "create b")?;
@@ -10002,8 +10076,7 @@ crate::ktest!(
             m.cache.clear();
             kassert_eq!(taken, 0);
             Ok(res)
-        })();
-        super::EXT4_FILESYSTEMS.lock().retain(|e| !Arc::ptr_eq(e, &m.fs));
+        });
         kassert_eq!(res?, Err(VfsError::RoFs));
         kassert!(went_read_only(&m));
         Ok(())
@@ -11089,6 +11162,36 @@ crate::ktest!(
         m.root.unlink(b"sock").map_err(|_| "unlink sock")?;
         kassert_eq!(free_inodes(&m.fs), free_i);
         kassert_eq!(mount_check_report(&image(&m)?), Ok(AllocationReport { leaked_blocks: 0 }));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_reclaim_dirty_skips_writable_mapped_prefix() {
+        use self::ktest_util::*;
+        use crate::{kassert, kassert_eq};
+        const MAX_EVICT: usize = 2;
+        const PREFIX: usize = MAX_EVICT + 1;
+        let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 222)?;
+        let f = m.root.create(b"mapped-prefix", 0o644).map_err(|_| "create")?;
+        let data = pattern((PREFIX + MAX_EVICT) * PAGE_SIZE, 9);
+        f.write_at(0, &data).map_err(|_| "write")?;
+        let f4 = m.fs.lookup_live_by_lock_id(f.lock_id()).ok_or("live")?;
+        let mut maps = Vec::new();
+        let mut writable = Vec::new();
+        for idx in 0..PREFIX {
+            let mapped = super::page_cache::mmap_page(&f, idx as u64).map_err(|_| "map")?;
+            writable.push(mapped.map_writable());
+            maps.push(mapped);
+        }
+        kassert_eq!(f4.reclaim_dirty_pages(MAX_EVICT), MAX_EVICT);
+        kassert_eq!(f4.pages.lock().len(), PREFIX);
+        for mapped in &maps {
+            kassert!(mapped.page().is_dirty());
+        }
+        kassert_eq!(read_all(&f)?, data);
+        drop(writable);
+        drop(maps);
         Ok(())
     }
 );

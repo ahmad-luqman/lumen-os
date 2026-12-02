@@ -175,6 +175,9 @@ impl fmt::Display for LayoutClash {
     }
 }
 
+#[cfg(feature = "ktest")]
+static FAULT_FAILURES: crate::sync::SpinLock<(u64, usize)> = crate::sync::SpinLock::new((0, 0));
+
 /// Outcome of [`AddressSpace::handle_page_fault`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultResult {
@@ -392,6 +395,13 @@ pub fn prot_from_linux(raw: u64) -> Option<Prot> {
 // IDs can outlive objects in futex queues. Never wrap or reuse an ID, even
 // after the last VMA disappears; keys retain no object/frame reference.
 static NEXT_SHARED_ANON_ID: AtomicU64 = AtomicU64::new(1);
+static SHARED_ANON_PAGES: AtomicUsize = AtomicUsize::new(0);
+
+/// Resident object pages, counted once across fork/aliases. Without swap these
+/// pages cannot be reclaimed, even when no present leaf maps them.
+pub fn shared_anon_pages() -> usize {
+    SHARED_ANON_PAGES.load(Ordering::Relaxed)
+}
 
 /// Shared anonymous storage outlives individual leaves. Offsets, rather than
 /// virtual addresses, identify pages across fork and zero-size mremap aliases.
@@ -415,7 +425,9 @@ impl SharedAnon {
         let mut pages = self.pages.lock();
         let page = match pages.entry(offset) {
             alloc::collections::btree_map::Entry::Vacant(slot) => {
-                slot.insert(frame::alloc_user().ok_or(MapError::OutOfMemory)?)
+                let page = frame::alloc_user().ok_or(MapError::OutOfMemory)?;
+                SHARED_ANON_PAGES.fetch_add(1, Ordering::Relaxed);
+                slot.insert(page)
             }
             alloc::collections::btree_map::Entry::Occupied(slot) => slot.into_mut(),
         };
@@ -426,7 +438,12 @@ impl SharedAnon {
     fn remove(self: &Arc<Self>, start: u64, end: u64) {
         // Drop the object's references first. Existing leaves keep their
         // frames alive until each space completes its shootdown.
-        drop_range(&mut self.pages.lock(), start, end);
+        {
+            let mut pages = self.pages.lock();
+            let before = pages.len();
+            drop_range(&mut pages, start, end);
+            SHARED_ANON_PAGES.fetch_sub(before - pages.len(), Ordering::Relaxed);
+        }
         let spaces = self.spaces.lock().clone();
         for space in spaces.into_iter().filter_map(|s| s.upgrade()) {
             let mut inner = space.inner.lock();
@@ -446,6 +463,12 @@ impl SharedAnon {
                 }
             }
         }
+    }
+}
+
+impl Drop for SharedAnon {
+    fn drop(&mut self) {
+        SHARED_ANON_PAGES.fetch_sub(self.pages.get_mut().len(), Ordering::Relaxed);
     }
 }
 
@@ -2243,6 +2266,9 @@ impl AddressSpace {
     /// File faults hold Lock 1 (`inner`) while [`mmap_page`] takes the
     /// inode's Locks 4 and 5 (and reads the disk), and while a
     /// copy-on-write copy takes Lock 5 (ARCHITECTURE section 9).
+    /// On OOM, wake kreclaimd and reclaim once under Lock 1, possibly doing
+    /// synchronous ext4 writeback, then retry. This applies to every caller,
+    /// including kernel user-copy fixups, MADV_POPULATE and stack growth.
     pub fn handle_page_fault(&self, fault_addr: u64, error_code: u64) -> FaultResult {
         // Defensive RSVD guard (bit 3): `idt.rs` panics on RSVD before reaching
         // here, and direct callers must never map a frame for an RSVD fault.
@@ -2263,6 +2289,36 @@ impl AddressSpace {
         let is_exec = (error_code & FAULT_FETCH) != 0;
 
         let mut inner = self.inner.lock();
+        let first = self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec);
+        if first != FaultResult::OutOfMemory {
+            return first;
+        }
+        crate::vfs::page_cache::FAULT_RETRIES.fetch_add(1, Ordering::Relaxed);
+        crate::vfs::page_cache::wake_reclaimd();
+        crate::vfs::page_cache::reclaim_for_memory();
+        self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec)
+    }
+
+    fn injected_fault_failure(&self) -> bool {
+        #[cfg(feature = "ktest")]
+        {
+            let mut failures = FAULT_FAILURES.lock();
+            if failures.0 == self.root.as_u64() && failures.1 > 0 {
+                failures.1 -= 1;
+                return true;
+            }
+        }
+        false
+    }
+
+    fn resolve_page_fault(
+        &self,
+        inner: &mut AddressSpaceInner,
+        fault_addr: u64,
+        is_write: bool,
+        from_user: bool,
+        is_exec: bool,
+    ) -> FaultResult {
         if inner.torn_down {
             return FaultResult::Invalid;
         }
@@ -2290,11 +2346,11 @@ impl AddressSpace {
                     return FaultResult::Resolved;
                 }
                 if m.user && is_write && !m.writable && !m.shared && !vma.backing.is_shared() {
-                    return self.split_private_leaf(&mut inner, page_va, m.phys, prot_to_attrs(vma.prot));
+                    return self.split_private_leaf(inner, page_va, m.phys, prot_to_attrs(vma.prot));
                 }
                 return match vma.backing {
                     Backing::File(fm) if is_write && m.shared => {
-                        self.store_to_shared_leaf(&mut inner, &vma, fm, page_va, from_user)
+                        self.store_to_shared_leaf(inner, &vma, fm, page_va, from_user)
                     }
                     _ => FaultResult::Invalid,
                 };
@@ -2307,8 +2363,8 @@ impl AddressSpace {
         }
 
         if let Backing::File(fm) = vma.backing {
-            return match file_page(&mut inner, &vma, fm, page_va, from_user) {
-                Ok(mapped) => self.map_file_page(&mut inner, &vma, fm, page_va, is_write, &mapped),
+            return match file_page(inner, &vma, fm, page_va, from_user) {
+                Ok(mapped) => self.map_file_page(inner, &vma, fm, page_va, is_write, &mapped),
                 Err(fail) => fail,
             };
         }
@@ -2322,8 +2378,12 @@ impl AddressSpace {
                 return FaultResult::Invalid;
             }
         }
+        if self.injected_fault_failure() {
+            return FaultResult::OutOfMemory;
+        }
+
         if let Backing::SharedAnon { .. } = vma.backing {
-            let Some((object, offset)) = shared_anon_page(&inner, &vma, page_va.as_u64()) else {
+            let Some((object, offset)) = shared_anon_page(inner, &vma, page_va.as_u64()) else {
                 return FaultResult::BusError;
             };
             // SAFETY: Lock 1 is held, this shared anonymous leaf is missing.
@@ -2456,13 +2516,16 @@ impl AddressSpace {
         // teardown path from freeing it, and the pin stored in
         // `pinned_pages` below (before `mapped` lets go of its own) keeps it
         // allocated for as long as the PTE maps it.
-        if let Err(err) =
-            // SAFETY: Lock 1 and the cache pin protect this missing leaf, as above.
-            unsafe {
-                paging::map_user_page_counted(self.root, page_va, page.phys_frame(), attrs, &self.table_pages)
+        let result = if self.injected_fault_failure() {
+            Err(MapError::OutOfMemory)
+        } else {
+            // SAFETY: Lock 1 and the cache pin protect this missing leaf.
+            unsafe { paging::map_user_page_counted(self.root, page_va, page.phys_frame(), attrs, &self.table_pages) }
+        };
+        if let Err(err) = result {
+            if let Some(guard) = guard {
+                guard.release_without_dirty();
             }
-        {
-            drop(guard); // the PTE never became writable
             return map_error_fault(err);
         }
         let pinned_before = inner.pinned_pages.insert(page_va.as_u64(), Arc::clone(page));
@@ -2688,7 +2751,7 @@ impl AddressSpace {
             let Some(m) = inner.mapped_files.get(&id) else {
                 // Every VMA's file is in `mapped_files` (`file_page` relies
                 // on it too): a miss is a bug, shown as `00:00 0`.
-                if !MAPS_MISS_WARNED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                if !MAPS_MISS_WARNED.swap(true, Ordering::Relaxed) {
                     log::error!(target: "mm", "maps: file {id} of a VMA isn't in mapped_files (a bug)");
                 }
                 debug_assert!(false, "a mapped file missing from mapped_files: {id}");
@@ -3042,6 +3105,8 @@ fn file_page(
 /// that order (ARCHITECTURE section 5's unmap order). Without the ktests
 /// these are no-ops.
 pub(crate) mod release_order {
+    #[cfg(feature = "ktest")]
+    use core::sync::atomic::Ordering;
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub(crate) enum Step {
         Cleared,
@@ -3088,7 +3153,7 @@ pub(crate) mod release_order {
     #[inline]
     pub(crate) fn record(frame: u64, step: Step) {
         #[cfg(feature = "ktest")]
-        if log::ON.load(core::sync::atomic::Ordering::Acquire) {
+        if log::ON.load(Ordering::Acquire) {
             let mut log = log::LOG.lock();
             if log.on && log.len < log.steps.len() {
                 let at = log.len;
@@ -3106,13 +3171,13 @@ pub(crate) mod release_order {
         let mut log = log::LOG.lock();
         log.len = 0;
         log.on = true;
-        log::ON.store(true, core::sync::atomic::Ordering::Release);
+        log::ON.store(true, Ordering::Release);
     }
 
     /// Stop recording and return the steps.
     #[cfg(feature = "ktest")]
     pub(crate) fn stop() -> alloc::vec::Vec<(u64, Step)> {
-        log::ON.store(false, core::sync::atomic::Ordering::Release);
+        log::ON.store(false, Ordering::Release);
         let mut log = log::LOG.lock();
         log.on = false;
         let (steps, len) = (log.steps, log.len);
@@ -7073,6 +7138,140 @@ crate::ktest!(
         let _active = crate::sched::UserSpaceGuard::enter(space.clone());
         crate::user::copy_to_user(a, b"live").map_err(|_| "store new page")?;
         kassert_eq!(ktest_files::read(&file, 0, 4)?, b"live");
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_user_fault_retries_once_and_preserves_oom() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let addr = space
+            .mmap_anon(
+                0,
+                2 * PAGE_SIZE,
+                Prot::READ | Prot::WRITE,
+                u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS),
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "mmap")?;
+        let reclaims = crate::vfs::page_cache::RECLAIM_CALLS.load(Ordering::Relaxed);
+        let failure = inject_fault_failures(space.root.as_u64(), 1);
+        kassert_eq!(space.handle_page_fault(addr, 6), FaultResult::Resolved);
+        kassert!(paging::walk_user(space.root, VirtAddr::new(addr).unwrap()).mapping().is_some());
+        drop(failure);
+        let failure = inject_fault_failures(space.root.as_u64(), 3);
+        kassert_eq!(space.handle_page_fault(addr + PAGE_SIZE, 6), FaultResult::OutOfMemory);
+        kassert_eq!(FAULT_FAILURES.lock().1, 1); // exactly two attempts, never a third
+        kassert_eq!(crate::vfs::page_cache::RECLAIM_CALLS.load(Ordering::Relaxed), reclaims + 2);
+        kassert!(paging::walk_user(space.root, VirtAddr::new(addr + PAGE_SIZE).unwrap()).mapping().is_none());
+        drop(failure);
+        kassert_eq!(space.handle_page_fault(addr + PAGE_SIZE, 6), FaultResult::Resolved);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_shared_anon_accounting_and_retry() {
+        use crate::{kassert, kassert_eq};
+        let base = page_cache::memory_counters().shmem;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = space
+            .map_anon_at(MapPlace::Hint(None), 2 * PAGE_SIZE, RW, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "shared")?;
+        kassert_eq!(page_cache::memory_counters().shmem, base);
+        let failure = inject_fault_failures(space.root.as_u64(), 1);
+        kassert_eq!(space.handle_page_fault(a, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        kassert_eq!(page_cache::memory_counters().shmem, base + 1);
+        drop(failure);
+        let failure = inject_fault_failures(space.root.as_u64(), 3);
+        kassert_eq!(space.handle_page_fault(a + PAGE_SIZE, FAULT_USER | FAULT_WRITE), FaultResult::OutOfMemory);
+        kassert_eq!(FAULT_FAILURES.lock().1, 1);
+        kassert_eq!(page_cache::memory_counters().shmem, base + 1);
+        drop(failure);
+        let child = space.fork_copy().map_err(|_| "fork")?;
+        // Fork populates the remaining shared object page, not one copy per mm.
+        kassert_eq!(page_cache::memory_counters().shmem, base + 2);
+        let cached = page_cache::reclaimable_pages();
+        page_cache::reclaim_for_memory();
+        kassert_eq!(page_cache::memory_counters().shmem, base + 2);
+        kassert!(page_cache::reclaimable_pages() <= cached);
+        space.madvise(a, a + PAGE_SIZE, general::MADV_REMOVE as i32).map_err(|_| "remove")?;
+        kassert_eq!(page_cache::memory_counters().shmem, base + 1);
+        space.teardown();
+        kassert_eq!(page_cache::memory_counters().shmem, base + 1);
+        child.teardown();
+        kassert_eq!(page_cache::memory_counters().shmem, base);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_stack_retry_preserves_commit_and_as_limit() {
+        use crate::kassert_eq;
+        let space = AddressSpace::new().map_err(|_| "space")?;
+        let bottom = USER_STACK_TOP - 4 * PAGE_SIZE;
+        {
+            let mut inner = space.inner.lock();
+            inner.vmas.map_stack(bottom, 4 * PAGE_SIZE, RW).map_err(|_| "stack")?;
+            inner.stack_bottom = bottom;
+        }
+        let a = USER_STACK_TOP - PAGE_SIZE;
+        space.rlimit_as.store(PAGE_SIZE, Ordering::Release);
+        let failure = inject_fault_failures(space.root.as_u64(), 1);
+        kassert_eq!(space.handle_page_fault(a, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        kassert_eq!(space.inner.lock().stack_committed, a);
+        let calls = page_cache::RECLAIM_CALLS.load(Ordering::Relaxed);
+        kassert_eq!(space.handle_page_fault(a - PAGE_SIZE, FAULT_USER | FAULT_WRITE), FaultResult::Invalid);
+        kassert_eq!(page_cache::RECLAIM_CALLS.load(Ordering::Relaxed), calls);
+        space.rlimit_as.store(u64::MAX, Ordering::Release);
+        drop(failure);
+        let failure = inject_fault_failures(space.root.as_u64(), 3);
+        kassert_eq!(space.handle_page_fault(a - PAGE_SIZE, FAULT_USER | FAULT_WRITE), FaultResult::OutOfMemory);
+        kassert_eq!(FAULT_FAILURES.lock().1, 1);
+        kassert_eq!(space.inner.lock().stack_committed, a);
+        drop(failure);
+        kassert_eq!(space.handle_page_fault(a - PAGE_SIZE, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        kassert_eq!(space.inner.lock().stack_committed, a - PAGE_SIZE);
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+fn inject_fault_failures(root: u64, count: usize) -> impl Drop {
+    struct Restore((u64, usize));
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            *FAULT_FAILURES.lock() = self.0;
+        }
+    }
+    let previous = core::mem::replace(&mut *FAULT_FAILURES.lock(), (root, count));
+    Restore(previous)
+}
+
+crate::ktest!(
+    fn pressure_failed_file_fault_preserves_clean_page() {
+        use crate::{kassert, kassert_eq};
+        let mnt = ktest_files::fault_ext4(245)?;
+        let file = ktest_files::file(&mnt.root, "fault", b"clean")?;
+        file.sync(false).map_err(|_| "sync")?;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x7800_0000;
+        space
+            .mmap_file(MapPlace::Fixed(a), PAGE_SIZE, RW, file_vm_open(&file)?, 0, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "mmap")?;
+        let mapped = mmap_page(&file, 0).map_err(|_| "pin")?;
+        let before = page_cache::memory_counters().dirty;
+        {
+            let _failure = inject_fault_failures(space.root.as_u64(), 2);
+            kassert_eq!(space.handle_page_fault(a, FAULT_USER | FAULT_WRITE), FaultResult::OutOfMemory);
+        }
+        kassert!(!mapped.page().is_dirty());
+        kassert_eq!(mapped.page().writable_maps(), 0);
+        kassert_eq!(page_cache::memory_counters().dirty, before);
+        kassert!(file_vm_leaf(&space, a).is_none());
+        kassert_eq!(space.handle_page_fault(a, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        kassert!(file_vm_leaf(&space, a).is_some_and(|m| m.writable));
         Ok(())
     }
 );

@@ -175,12 +175,18 @@ def test_heap_command_reports_usage(boot):
     # (filesystem, shared state, quota, root inode), mount-path string,
     # and two dentry-cache name allocations. Measured over two settled boots
     # of 7c0e054a: 152 live blocks (144 before /dev/shm).
-    # Keep the same five-block margin; the rest
-    # of what the heap mapped is free.
+    # B5 (#600), measured over three settled boots each: main 9687f484
+    # has 156 live blocks, B5 9b726b3b has 158. The two extra blocks are
+    # kreclaimd's Thread Arc and its wait queue's buffer. Its stack uses
+    # physical frames, not heap blocks; the shared tmpfs quota and memory
+    # counters are statics and add no allocations. Keep the same five-block
+    # margin above 158. #600's inline page-cache cursors and #601's inline
+    # inode watch counters grow existing blocks, not the live-block count;
+    # neither requires raising this budget. The rest of the mapped heap is free.
     # (`discovery_keeps_nothing_it_does_not_return` checks that ACPI
     # discovery frees what it doesn't keep.)
     assert heap["base"] == HEAP_BASE, heap
-    assert 0 < heap["live"] <= 157, (
+    assert 0 < heap["live"] <= 163, (
         f"{heap}: nothing kept at boot (did acpi::init fail?), or a leak"
     )
     assert 0 < heap["largest"] <= heap["free"] < heap["mapped"], heap

@@ -2557,13 +2557,38 @@ pub enum Wake {
 
 /// Threads waiting for something; whoever makes it happen wakes them.
 /// Dropping one with threads waiting panics (they would never wake).
-pub struct WaitQueue {
+/// `RETAIN` keeps reserved capacity across waits/wakes for memory reclaim;
+/// it changes no instance layout. The default releases empty buffers.
+pub struct WaitQueue<const RETAIN: bool = false> {
     waiters: SpinLock<VecDeque<Arc<Thread>>>,
 }
 
 impl WaitQueue {
-    pub const fn new() -> WaitQueue {
+    pub const fn new() -> Self {
         WaitQueue { waiters: SpinLock::new(VecDeque::new()) }
+    }
+}
+
+impl WaitQueue<true> {
+    pub const fn new_retained() -> Self {
+        WaitQueue { waiters: SpinLock::new(VecDeque::new()) }
+    }
+}
+
+impl<const RETAIN: bool> WaitQueue<RETAIN> {
+    /// Reserve before starting a memory-reclaim worker. With `RETAIN`,
+    /// waits and wakes keep this capacity; ordinary queues still release it.
+    pub fn reserve_waiter(&self) -> Result<(), alloc::collections::TryReserveError> {
+        self.waiters.lock().try_reserve_exact(1)
+    }
+
+    /// Snapshot the first buffer slice and capacity without allocating.
+    /// For the reclaim worker's single-slot queue, the slice starts at the
+    /// same slot even when empty. The pointer is for comparison only.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn waiter_buffer(&self) -> (*const (), usize) {
+        let waiters = self.waiters.lock();
+        (waiters.as_slices().0.as_ptr().cast(), waiters.capacity())
     }
 
     /// Block the running thread until `ready()`. `ready` is checked with the
@@ -2716,11 +2741,16 @@ impl WaitQueue {
 
     /// Take `me` off the queue, if it is still on, and return the emptied
     /// buffer to drop once interrupts are restored (matching `wake_all`, so a
-    /// queue woken via `wake_one` does not keep an empty allocation).
+    /// queue woken via `wake_one` does not keep an empty allocation), unless
+    /// this queue explicitly retains its preallocated capacity.
     fn forget(&self, me: &Arc<Thread>) -> VecDeque<Arc<Thread>> {
         let mut waiters = self.waiters.lock();
         waiters.retain(|w| !Arc::ptr_eq(w, me));
-        if waiters.is_empty() && waiters.capacity() > 0 { core::mem::take(&mut *waiters) } else { VecDeque::new() }
+        if !RETAIN && waiters.is_empty() && waiters.capacity() > 0 {
+            core::mem::take(&mut *waiters)
+        } else {
+            VecDeque::new()
+        }
     }
 
     /// Wake the longest-waiting thread; whether there was one (a thread
@@ -2751,20 +2781,24 @@ impl WaitQueue {
     }
 
     /// Wake every waiting thread; how many it woke. The queue's list is
-    /// freed after the wakes, here.
+    /// freed after the wakes, here, unless `RETAIN` keeps the capacity.
     pub fn wake_all(&self) -> usize {
+        if RETAIN {
+            let count = self.waiters.lock().len();
+            return (0..count).filter(|_| self.wake_one()).count();
+        }
         let all = core::mem::take(&mut *self.waiters.lock());
         all.into_iter().filter(|t| wake(t.clone())).count()
     }
 }
 
-impl Default for WaitQueue {
-    fn default() -> WaitQueue {
-        WaitQueue::new()
+impl<const RETAIN: bool> Default for WaitQueue<RETAIN> {
+    fn default() -> Self {
+        Self { waiters: SpinLock::new(VecDeque::new()) }
     }
 }
 
-impl Drop for WaitQueue {
+impl<const RETAIN: bool> Drop for WaitQueue<RETAIN> {
     fn drop(&mut self) {
         assert!(self.waiters.lock().is_empty(), "a wait queue dropped with threads waiting on it");
     }
