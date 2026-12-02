@@ -5,7 +5,8 @@ const fs = require('node:fs');
 const http = require('node:http');
 const { once } = require('node:events');
 const { Worker } = require('node:worker_threads');
-const timeout = setTimeout(() => { throw new Error('runtime workload timed out'); }, 20000);
+// Generous watchdog (not a tight timing ceiling; CLAUDE.md "Tests on a busy host").
+const timeout = setTimeout(() => { throw new Error('runtime workload timed out'); }, 600000);
 async function main() {
     assert.equal(require('census-local'), 42);
     // () -> i32, exported answer returns 42.

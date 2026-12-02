@@ -1475,10 +1475,18 @@ def test_runtime_shard_assignment_and_merged_heavy_gate(tmp_path, monkeypatch):
         and any(_is_heavy_mark(dec) for dec in node.decorator_list)
     }
     shards = mod._RUNTIME_SHARDS
+    expected_shards = {
+        "test_go_run_smoke": 1,
+        "test_go_build_goroutines_and_http": 1,
+        "test_rustc_tiny_smoke": 2,
+        "test_rustc_cargo_with_proc_macro": 2,
+        "test_node_eval_smoke": 3,
+        "test_node_v8_jit_libuv_http_and_npm": 3,
+        "test_cpp20_multifile_build": 4,
+    }
     assert heavy_funcs, "expected at least one @pytest.mark.heavy test in test_runtimes.py"
     assert heavy_funcs <= set(shards), sorted(heavy_funcs - set(shards))
-    assert set(shards.values()) == {1, 2, 3, 4}, shards
-    assert shards["test_cpp20_multifile_build"] == 4
+    assert shards == expected_shards, shards
 
     # Unmapped test fails loudly with KeyError both unsharded and on every shard.
     monkeypatch.delenv("LUMEN_GVISOR_SHARD", raising=False)
@@ -1506,8 +1514,8 @@ def test_runtime_shard_assignment_and_merged_heavy_gate(tmp_path, monkeypatch):
                     continue
                 ran_on.append(idx)
             assert len(ran_on) == 1, (name, total, ran_on)
-            if total == 4 and name == "test_cpp20_multifile_build":
-                assert ran_on == [4]
+            if total == 4:
+                assert ran_on == [expected_shards[name]]
 
     # Simulate 4 heavy shards merging JUnit (3 skipped + 1 executed for D4) and
     # verify merge-junit + junit_results + feature_status against runtimes.toml.
@@ -1571,8 +1579,10 @@ def test_runtime_rootfs_missing_fails_in_ci_and_skips_locally(tmp_path, monkeypa
 
 def test_runtime_autouse_shard_fixture_wires_skip_and_ci_fail(tmp_path):
     """Subprocess pytest confirms the autouse shard fixture runs before boot:
-    shard 1/4 skips on shard mismatch, shard 4/4 reaches the missing-image
-    check (skipping locally, failing on Linux CI) without booting QEMU."""
+    selecting only `test_cpp20_multifile_build` so new runtime tests do not
+    change the counts, shard 1/4 skips on shard mismatch and shard 4/4 reaches
+    the missing-image check (skipping locally, failing on Linux CI) without
+    booting QEMU."""
     base_env = {
         k: v
         for k, v in os.environ.items()
@@ -1590,7 +1600,8 @@ def test_runtime_autouse_shard_fixture_wires_skip_and_ci_fail(tmp_path):
             f"{platform_patch}"
             "lumen_harness.BUILD_DIR = Path(sys.argv[1]); "
             "sys.exit(pytest.main("
-            "['tests/scenarios/test_runtimes.py', '-m', 'heavy', '-rs', '-p', 'no:xdist']))"
+            "['tests/scenarios/test_runtimes.py', '-k', 'test_cpp20_multifile_build', "
+            "'-m', 'heavy', '-rs', '-p', 'no:xdist']))"
         )
         return subprocess.run(
             [sys.executable, "-c", code, str(tmp_path)],
