@@ -3,7 +3,9 @@
 Lumen is a hobby/teaching OS in Rust for x86-64 UEFI (Limine, QEMU q35 first).
 Read `docs/ARCHITECTURE.md` before changing interfaces; `docs/ROADMAP.md` lists
 milestones with test-based exit criteria; `docs/STATUS.md` is generated;
-`docs/MAP.md` says where everything lives (read an area's entry first).
+`docs/MAP.md` says where everything lives (read an area's entry first);
+`docs/USING.md` is the user guide (keep it current when commands, keys or
+`make run` switches change).
 
 ## Commands
 

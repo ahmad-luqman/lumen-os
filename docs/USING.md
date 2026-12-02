@@ -1,0 +1,324 @@
+# Using Lumen
+
+A guide to booting Lumen in QEMU and using it: the shell, the virtual
+terminals, the desktop and its apps, and Linux programs. It describes what
+you can type. To see which features have automated tests, read
+[STATUS.md](STATUS.md) (hard rule 1: a feature not listed there is not
+known to work).
+
+- [Booting](#booting)
+- [The shell](#the-shell)
+- [Virtual terminals](#virtual-terminals)
+- [The desktop](#the-desktop)
+- [WASM apps](#wasm-apps)
+- [Linux programs](#linux-programs)
+- [Looking inside the kernel](#looking-inside-the-kernel)
+- [Sound, demos and scripts](#sound-demos-and-scripts)
+- [Boot options](#boot-options)
+- [Troubleshooting](#troubleshooting)
+
+## Booting
+
+```bash
+make deps          # once: pinned Limine, OVMF, busybox, Alpine
+make run           # build if needed, then boot in a QEMU window
+```
+
+`make run` takes these switches. Any value turns a switch on, `0`
+included, so leave a switch out to keep it off:
+
+| Switch | What it does |
+|---|---|
+| `DESKTOP=1` | boot straight into the desktop (`build/lumen-desktop.iso`) |
+| `ROOTFS=1` | attach the Alpine root filesystem (`make rootfs` builds it first; see [Linux programs](#linux-programs)) |
+| `SOUND=1` | add virtio-sound on the host's audio, for `beep` and `play` (QEMU 8.2 or later; `LUMEN_AUDIO=<driver>` picks the audio driver) |
+| `HEADLESS=1` | no window; use the serial shell only (over SSH, for example) |
+
+For example, `make run DESKTOP=1 ROOTFS=1 SOUND=1`.
+
+`make run` gives you two consoles:
+
+- **The QEMU window** shows the screen: four virtual terminals and the
+  desktop. It takes the keyboard and mouse.
+- **Your host terminal** carries the serial line: the boot log, then a
+  `lumen>` shell of its own.
+
+To leave:
+
+- `shutdown` powers the machine off (ACPI S5), and `reboot` restarts it.
+- In the host terminal, **Ctrl-A x** quits QEMU at once, and **Ctrl-A c**
+  switches to the QEMU monitor and back.
+- `exit` works only on the test images (`lumen.qemu_exit`), not under
+  `make run`.
+
+QEMU's own log goes to `build/run/qemu.log`.
+
+## The shell
+
+Every console runs the same built-in shell. `help` lists every command
+with its usage, and Tab completes command names and many arguments
+(`crash <Tab>`, `run <Tab>`).
+
+### Line editing
+
+| Keys | Action |
+|---|---|
+| Up/Down, Ctrl-P/Ctrl-N | older and newer lines from the history (`history` lists them) |
+| Left/Right, Ctrl-B/Ctrl-F | move the cursor\* |
+| Home/End, Ctrl-A/Ctrl-E | jump to the start or end of the line\* |
+| Backspace; Delete, Ctrl-D | delete before the cursor; at the cursor\* |
+| Ctrl-U; Ctrl-K; Ctrl-W | delete to the start; to the end\*; the word before the cursor |
+| Ctrl-C | drop the line, or stop a running command that waits for keys |
+| Ctrl-L | clear the screen\* |
+| Tab | complete |
+
+\* Only on the screen and in terminal windows. The serial shell runs in
+plain mode: the cursor stays at the end of the line. Boot with `lumen.ansi`
+to give the serial shell full line editing (see
+[Boot options](#boot-options)).
+
+Words are quoted the way a POSIX shell quotes them (`'...'`, `"..."`,
+backslashes), and `#` starts a comment.
+
+### Pipelines
+
+Many system commands output **records** (rows with named columns), not
+plain text. Filters after a `|` work on either:
+
+```text
+cpus | where busy > 50          # rows whose column compares (=, !=, <, >, <=, >=; ~ means "contains")
+threads | sort ticks desc | first 5
+cpus | where cpu >= 1 | select cpu busy
+lspci | grep virtio
+dmesg | count
+```
+
+The filters are `grep <text>`, `where <column> <op> <value>`,
+`sort <column> [desc]`, `first <n>`, `count` and `select <column>...`.
+
+### Commands by topic
+
+| Topic | Commands |
+|---|---|
+| Basics | `help`, `echo`, `clear`, `history`, `seq <n>`, `sleep <ms>`, `date`, `uptime` |
+| Consoles | `vt [n]`, `term`, `terminal`, `colors` |
+| Desktop | `desktop`, `theme [light\|dark]`, `windows`, `ui tree`, `ui invoke` |
+| Apps | `run`, `apps`, `kill <id>` |
+| Linux | `linux`, `ps`, `mount`, `sync` |
+| System | `cpus`, `mem`, `heap`, `threads`, `irqs`, `ticks`, `clocks`, `lspci`, `blk`, `net`, `kbd`, `mouse`, `serial`, `random`, `dmesg` |
+| Live views | `top`, `perf top`, `trace` |
+| Fun | `life`, `mandelbrot`, `beep`, `play`, `volume`, `sound`, `rhai` |
+| Power | `shutdown`, `reboot` |
+| Testing the kernel | `crash`, `int3`, `usertest`, `wasm`, `font`, `vfstest`, `screenshot` |
+
+## Virtual terminals
+
+The screen has four virtual terminals, each with its own shell and
+scrollback.
+
+- **Alt+F1 to Alt+F4** show terminal 1 to 4. `vt <n>` does the same from
+  the shell, and `vt` alone says which one is shown.
+- **Shift+PageUp / Shift+PageDown** scroll the shown terminal back and
+  forward.
+- `clear` empties the screen and the scrollback.
+
+A command that draws on the screen, such as `life`, `mandelbrot` or a
+`rhai` drawing demo, takes over its terminal until a key ends it.
+
+## The desktop
+
+Type `desktop` in any shell, or boot with `make run DESKTOP=1`. The
+desktop runs alongside the terminals:
+
+- Alt+F1 to Alt+F4 switch back to a terminal. Your windows keep running,
+  and `desktop` brings you back to them.
+- `theme dark` and `theme light` switch the theme for every window.
+
+### Mouse and windows
+
+- Click a window to focus it and bring it to the front. Keys go to the
+  focused window.
+- Drag a window by its title bar.
+- The title bar has a minimize button `_` and a close button `x`.
+- The **taskbar** runs along the bottom. On the left is the **Launcher**
+  menu, then a button for each window (a click restores the window, raises
+  it and gives it focus), and on the right a clock.
+
+The Launcher opens a **Terminal** window, which runs its own shell, as the
+`terminal` command does. It also opens **Mandelbrot**, **Life** and
+**Counter**, the toolkit demo, and starts each bundled app that may open
+windows.
+
+### Scripting the desktop
+
+Every window publishes an automation tree: buttons, labels, lists and text
+fields, as records. Scripts and the tests use it the way a person uses the
+mouse:
+
+```text
+windows                          # windows from front to back: id, title, focus, ...
+ui tree                          # every node of every window
+ui tree <window>                 # one window's nodes
+ui invoke <node> press           # press a button, as a click does
+ui invoke <node> set_value 42    # also: select, focus, close
+```
+
+## WASM apps
+
+Apps are WebAssembly modules that run sandboxed inside the kernel. Each
+one runs on its own thread with a fuel budget, a fixed amount of memory,
+and only the capabilities ("grants") its manifest asks for. A buggy app
+can end itself, never the kernel.
+
+Most apps open a window, so start the desktop first.
+
+```text
+run                         # list the bundled apps
+run calculator              # start one; it prints the app's id
+apps                        # running apps: id, state, fuel, memory, windows
+kill <id>                   # end an app
+run --without time clock    # withhold a grant (time, desktop or trace)
+```
+
+| App | What it is | Keys |
+|---|---|---|
+| `calculator` | a calculator with exact decimals | digits, `. + - * / =`, Enter (`=`), Backspace, Escape (clear) |
+| `clock` | an analog clock face and the time, from the RTC (UTC) | none |
+| `comet` | an original snake-style game | the arrow keys steer |
+| `editor` | a text editor (the text lives in memory) | arrows, Home/End, PageUp/PageDown, Ctrl+Z undo, Ctrl+Y redo; `run editor --no-blink` keeps the cursor solid |
+| `life` | Conway's Game of Life with a list of patterns | the Start, Stop and Step buttons |
+| `viewer` | an image viewer for its bundled PNGs | the arrow keys pan a large image |
+| `xray` | a live view of what each CPU runs, read from the kernel's trace rings | the Pause and Resume buttons |
+| `template` | the starting point for `make app NAME=<name>` | shows the keys you type |
+
+To write your own app, run `make app NAME=foo`. It copies
+`apps/template` to `apps/foo`, and `make build` bundles it into the
+kernel.
+
+## Linux programs
+
+Lumen runs unmodified x86-64 Linux binaries.
+
+**Without a disk**, two programs come built into the boot image:
+
+```text
+linux                              # list the boot modules
+linux hello
+linux busybox cat /proc/version
+```
+
+**With the Alpine root filesystem**, you get a full userland:
+
+```bash
+make rootfs           # builds build/alpine-rootfs.ext4 (the Alpine minirootfs)
+make run ROOTFS=1
+```
+
+The kernel mounts the disk's ext4 volume at `/`, then adds `/tmp`, `/dev`,
+`/proc` and `/dev/pts`. Run programs by path:
+
+```text
+linux /bin/busybox ash -i          # an interactive shell (Ctrl-D or `exit` leaves it)
+linux /bin/busybox ls -l /etc
+ps                                 # Linux processes: pid, parent, threads, name
+mount                              # what is mounted where
+sync                               # write everything to the disk
+```
+
+The disk is attached read-write, so changes persist in
+`build/alpine-rootfs.ext4`. To start over with a fresh image, delete it and
+run `make rootfs` again.
+
+**The developer image** adds gcc, g++, make, git, sqlite3, vim, curl,
+python3 and ruby. `make run` doesn't attach it, so boot it through the
+harness:
+
+```bash
+make deps-dev rootfs-dev
+PYTHONPATH=tools/harness uv run --frozen python -m lumen_harness run \
+    --iso build/lumen.iso --rootfs build/alpine-dev.ext4
+```
+
+```text
+linux /usr/bin/python3 -c "print(2 ** 100)"
+linux /bin/busybox ash -i          # then: cc, make, git, vim, sqlite3, ...
+```
+
+`make run` has no network card. The network stack (virtio-net,
+TCP/UDP, DHCP) is used by the test scenarios, so `net` and `curl` have no
+network to reach under `make run`.
+
+## Looking inside the kernel
+
+Lumen is a teaching OS, so most of its state can be read from the shell:
+
+| Command | Shows |
+|---|---|
+| `cpus` | each CPU's scheduler, ticks, load and threads |
+| `threads`, `ps` | kernel threads; Linux processes |
+| `mem`, `heap` | physical frames, the heap and its free list, kernel stacks |
+| `irqs`, `ticks` | the I/O APIC's inputs and interrupts per vector; timer ticks |
+| `lspci`, `blk`, `net` | PCI devices and their drivers; block devices; the network device |
+| `top` | CPUs, interrupts, heap and threads once a second (`q` quits) |
+| `perf top` | the functions the CPUs spend their time in, sampled on the timer tick |
+| `trace [n]` | this CPU's last trace events; `trace xray <cpu>` one CPU's |
+| `dmesg` | the newest log lines |
+
+`crash <kind>` faults on purpose and prints a symbolized crash report:
+try `crash pf` (a page fault), `crash ud`, `crash gp`, `crash df` or
+`crash panic`. Tab after `crash ` lists every kind. Add `thread` to fault
+in a new kernel thread instead of the shell's.
+
+## Sound, demos and scripts
+
+```text
+life                     # Conway's Game of Life in the terminal (life <pattern> [generations])
+mandelbrot               # drawn by one CPU, then by all of them
+beep 880 300             # a square wave: Hz and milliseconds (needs SOUND=1)
+play t=140 C4/8 E4/8 G4/4 r/8    # a melody; w=sine changes the waveform; q stops it
+volume 50
+rhai                     # a rhai scripting REPL
+rhai -e "40 + 2"
+rhai demo fib            # built-in demos (Tab after `rhai demo ` lists them)
+```
+
+Rhai scripts can read the machine (`cpus()`, `mem()`, `uptime()`,
+`trace(n)`, `random()`), and can `beep` and draw on the terminal
+(`draw_pixel`, `draw_rect`, `draw_text`, `clear`). Ctrl-C stops a script.
+
+## Boot options
+
+Kernel command-line flags are baked into the ISO by `CMDLINE`. The ISO is
+rebuilt only when its inputs change, so delete it first:
+
+```bash
+rm -f build/lumen.iso && make run CMDLINE="lumen.ansi lumen.keymap=uk"
+```
+
+The flags stay in `build/lumen.iso` until it is rebuilt. Run
+`rm -f build/lumen.iso && make run` to go back to the defaults.
+
+| Flag | Effect |
+|---|---|
+| `lumen.ansi` | full line editing on the serial shell |
+| `lumen.keymap=<name>` | keyboard layout: `us` (default), `uk`, `de`, `fr`, `no`, `se`, `jp`, `dvorak`, `colemak` |
+| `lumen.theme=<light\|dark>` | the desktop's theme at boot |
+| `lumen.desktop` | start the desktop at boot (what `DESKTOP=1` does) |
+| `lumen.log=<level>` | log level: `error`, `warn`, `info`, `debug`, `trace` |
+
+## Troubleshooting
+
+- **The screen doesn't react to keys.** Click into the QEMU window so it
+  has the keyboard. The serial shell on your host terminal works
+  regardless.
+- **The mouse pointer doesn't show.** It is drawn after the first time
+  the mouse moves over the window.
+- **`rootfs image not found`.** Run `make rootfs` (or `make rootfs-dev`)
+  first.
+- **QEMU exits with 1 when `SOUND=1` is set.** The host's audio driver
+  may be missing. `qemu-system-x86_64 -audiodev help` lists the drivers,
+  and `LUMEN_AUDIO=<driver>` picks one.
+- **The kernel crashed.** The report on serial names the faulting
+  function. To debug it, run `make debug`, which starts QEMU paused with
+  gdb attached at `kmain`. [CLAUDE.md](../CLAUDE.md) explains how to read
+  the test artifacts.
