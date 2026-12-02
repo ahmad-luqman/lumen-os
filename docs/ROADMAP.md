@@ -323,32 +323,86 @@ milestone.
 | Memory pressure & allocator scaling: page-cache and `tmpfs` limits that scale with RAM (today fixed at 32/64 MiB), reclaim from a low-watermark thread and the fault path, `MemAvailable`/`Dirty:` (#529), the OOM kill kept for anonymous memory (no swap in M10) | PR tier: `scenario:test_linux_vm::test_meminfo_and_ram_scaled_limits`; Heavy tier (`tier = "heavy"`): `scenario:test_linux_vm::test_page_cache_reclaim_under_memory_pressure` |
 | **M10 Tier-1 Runtime CI Matrix (all unmodified Alpine binaries from a pre-baked `ext4` image):** smoke tests and full compiler/runtime builds all in the heavy KVM job (`tier = "heavy"`), since the 1.4 GiB image stays out of `ci.yml` (#592) | Heavy tier: `scenario:test_runtimes::test_go_run_smoke`, `scenario:test_runtimes::test_rustc_tiny_smoke`, `scenario:test_runtimes::test_node_eval_smoke`, `scenario:test_runtimes::test_go_build_goroutines_and_http`, `scenario:test_runtimes::test_rustc_cargo_with_proc_macro` (exercises `dlopen` + `flock` + LLVM linking), `scenario:test_runtimes::test_node_v8_jit_libuv_http_and_npm`, `scenario:test_runtimes::test_cpp20_multifile_build` |
 
+## Between M10 and M11: compatibility cleanup
+
+The post-M10 gap review (on `47e9ebf4`: 196 of 382 x86-64 syscalls
+dispatched; the M8, M9 and M10 censuses 99.99% covered; gVisor sockets
+7,802/8,031 and mm/signal 479/498) found small gaps that real software or the
+gVisor gates hit. Two waves close them before M11 starts, one PR each. Wave A
+changes `ENOSYS_BY_DECISION`, an interface, so its own PR first updates
+ARCHITECTURE section 8's "Stays `-ENOSYS`" list.
+
+| Feature | Exit criteria (tests) |
+|---|---|
+| Wave A, small syscalls and procfs: `prctl(PR_SET_PDEATHSIG)` and parent-death signal delivery (#628), `/proc/filesystems` and `/proc/<pid>/comm` (#629), `/proc/<pid>/limits` from the live rlimits (#632), `fadvise64` and `readahead` (accepted advice, 0), the `sched_*` policy calls answering `SCHED_OTHER` at priority 0 (real-time policies refused), `times` (from `getrusage`'s counts), `close_range`, `syncfs`, `membarrier` (`MEMBARRIER_CMD_QUERY` and the private expedited commands; every census so far has called it), `gettimeofday` and `time` | `scenario:test_linux_proc::test_post_m10_small_syscalls`; `inotify_test:Inotify.Exec`, `Inotify.KernfsBasic`, `Inotify.KernfsDynamicFileAcrossSave`, `rlimits_test:RlimitTest.ParseProcPidLimits` and `RlimitTest.SetRlimitHigher` leave `tests/conformance/gvisor-mm-xfail.txt` (`scenario:test_conformance::test_gvisor_mm_suite` fails on a listed case that passes) |
+| Wave B, robustness and M10's leftovers: the OOM kill picks the process with the largest resident set (not the one whose fault found no frame) and logs the victim and its size; M10's edge cases #611, #613, #619, #620, #631, #633 (and #622 if small) | `scenario:test_linux_vm::test_oom_kills_largest_process` (a small guest, a growing allocator beside an idle shell: the allocator dies, the shell answers); each issue's own test; the #631 and #633 cases leave `gvisor-mm-xfail.txt` |
+
 ## M11: Lumen integration (desktop, capabilities, snapshots, X-ray, Claude)
 
 Re-attach Lumen's distinguishing architecture on top of the full Linux
 ecosystem.
 
+Two choices come first, in M11's design PR:
+
+- **Sandboxes via the Linux API or Lumen-native.** The plan is the Linux
+  subset (`capset` drops, `unshare`/`setns` for mount and network namespaces,
+  bind mounts, `pivot_root`/`chroot`, `PR_SET_NO_NEW_PRIVS`, the `setuid`
+  family) backed by Lumen capabilities: unmodified tools work, and #540's
+  gVisor cases (the six `mlock_test` `RLIMIT_MEMLOCK` cases,
+  `rlimits_test:RlimitTest.UnprivilegedSetRlimit` and the socket ones) become
+  its tests.
+- **Snapshots by OverlayFS or block-level CoW.** OverlayFS keeps whiteouts and
+  opaque directories in `trusted.*` xattrs, so it brings the xattr syscalls
+  (#630) in as a prerequisite; block-level CoW does not, and the xattr calls
+  then answer `-EOPNOTSUPP` (what callers such as `cp -a`, `tar` and
+  `shutil.copystat` handle) until #630.
+
 | Feature | Exit criteria (tests) |
 |---|---|
 | Desktop terminal windows backed by real PTYs: M4's `termwin` runs Alpine `ash`/`bash`, `vim`, `cargo`, `node` with `ui tree`/`ui invoke` automation | `scenario:test_gui::test_terminal_window_runs_linux_shell_over_pty` |
-| Capability-scoped Linux sandboxes (Principle 2): per-process VFS mount namespaces and network allowlists so agents/apps get scoped roots instead of ambient authority | `scenario:test_sandbox::test_scoped_mount_namespace_blocks_escape`, `scenario:test_sandbox::test_network_policy_blocks_disallowed_peer` |
-| Snapshots & instant agent undo (Principle 3): OverlayFS or block-level CoW snapshots over `ext4` (or LumenFS) with `snap`/`undo` | `scenario:test_fs::test_snapshot_restore_exact_on_rootfs` |
-| X-ray for Linux workloads (Principle 4): extend `lumen-xray` to trace Linux syscalls, `#PF`/CoW faults, `futex` waits, and cross-CPU migrations live | `scenario:test_xray::test_xray_traces_linux_syscalls_and_faults` |
-| Claude in userspace: native Claude CLI/SDK/agent running inside a capability-scoped sandbox with real userspace TLS, per-step snapshot/undo, capability prompts, and hash-chained audit log | `cargo:lumen-audit`, `scenario:test_agent::test_userspace_agent_undo_and_capability_denial` (against local mock Messages API) |
+| Capability-scoped Linux sandboxes (Principle 2): per-process VFS mount namespaces and network allowlists so agents/apps get scoped roots instead of ambient authority; capability drops (#540), the `setuid`/`setgid`/`setres*id` family so a sandbox can also run as an unprivileged uid, and a memory budget per sandbox (Wave B's OOM victim choice made per sandbox) | `scenario:test_sandbox::test_scoped_mount_namespace_blocks_escape`, `scenario:test_sandbox::test_network_policy_blocks_disallowed_peer`, `scenario:test_sandbox::test_sandbox_drops_capabilities_and_uid`, `scenario:test_sandbox::test_sandbox_memory_budget_kills_inside_only`; #540's cases leave `gvisor-mm-xfail.txt` and `gvisor-xfail.txt` |
+| Snapshots & instant agent undo (Principle 3): OverlayFS or block-level CoW snapshots over `ext4` (or LumenFS) with `snap`/`undo`; with OverlayFS, the xattr syscalls (#630) | `scenario:test_fs::test_snapshot_restore_exact_on_rootfs`; with OverlayFS, `inotify_test:Inotify.Xattr` and `InotifyTest.NotifyNoDeadlock` leave `gvisor-mm-xfail.txt` |
+| X-ray for Linux workloads (Principle 4): extend `lumen-xray` to trace Linux syscalls, `#PF`/CoW faults, `futex` waits, and cross-CPU migrations live. This is Lumen's `strace`: `ptrace` stays unplanned (only `gdb` inside the guest would need it) | `scenario:test_xray::test_xray_traces_linux_syscalls_and_faults` |
+| Claude in userspace: native Claude CLI/SDK/agent running inside a capability-scoped sandbox with real userspace TLS, per-step snapshot/undo, capability prompts, and hash-chained audit log. Lumen's sandbox replaces the CLI's own Linux sandboxing (bubblewrap/seccomp, which stay unimplemented) | `cargo:lumen-audit`, `scenario:test_agent::test_userspace_agent_undo_and_capability_denial` (against local mock Messages API) |
 
 ## M12: GUI ecosystem and real hardware
 
 - **Wayland compositor bridge (optional GUI ecosystem):** expose a Wayland
   socket (`wl_shm` first, then `virtio-gpu` 3D / Mesa) from Lumen's M4
   compositor so unmodified Linux GUI apps (SDL/GTK/Qt/browsers) render in
-  Lumen windows. Exit: `scenario:test_wayland::test_weston_simple_shm_renders`.
+  Lumen windows. Brings in `signalfd`/`signalfd4` (libwayland-server's event
+  loop uses them for signal sources) and, if XWayland is in scope, SysV shared
+  memory (#432's `shm*` part, for MIT-SHM). Exit:
+  `scenario:test_wayland::test_weston_simple_shm_renders`.
 - **Real hardware & product polish:** UEFI on a real x86-64 laptop, NVMe/AHCI,
-  USB HID (xHCI), `e1000e` NIC, installer & login (`argon2`), and `uACPI` (if
-  needed on target laptops). Exit: the scenario suite on QEMU with
-  `-device nvme`, `qemu-xhci`, `e1000e`, plus a manual hardware checklist in
-  the PR.
+  USB HID (xHCI), `e1000e` NIC, installer & login (`argon2`, on M11's `setuid`
+  family), `uACPI` (if needed on target laptops), and a vDSO for
+  `clock_gettime`/`gettimeofday`/`time`/`getcpu` (Go and Node read the clock
+  constantly; designed per architecture, since M13 needs an ARM64 one). Exit:
+  the scenario suite on QEMU with `-device nvme`, `qemu-xhci`, `e1000e`, plus
+  a manual hardware checklist in the PR; the vDSO by
+  `scenario:test_linux_proc::test_vdso_clock_gettime_without_syscall`.
 
 ## M13: ARM64 port
 
 QEMU `virt` (and UTM) running the Alpine `aarch64` rootfs and the same runtime
-matrix on both x86-64 and ARM64 in CI.
+matrix on both x86-64 and ARM64 in CI. ARM64's generic syscall table has no
+legacy forms (`open`, `stat`, `creat`, `getdents`, `utime`, `utimes`, ...),
+so the x86-64-only legacy calls still `-ENOSYS` (`creat`, `getdents`,
+`utime`, `utimes`, `futimesat`) stay unplanned.
+
+## Unplanned and backlog
+
+Not in a milestone; revisit when a test of real software hits one:
+
+- **Backlog issues:** PI futexes (#397, libc-test's last real gap), musl after
+  1.2.5 (#398), SysV message queues and semaphores (#432), network edge cases
+  (#544, #545, #547).
+- **Stays `-ENOSYS` by decision** (every known caller probes and falls back):
+  `io_uring`, `pidfd_*`, `clone3`, `rseq`, `futex_waitv`, `userfaultfd`,
+  memory protection keys, `execveat`.
+- **Unplanned:** `ptrace` (X-ray covers tracing), `seccomp`, `bpf`,
+  `perf_event_open`, Landlock, Linux AIO, NUMA, kexec, kernel modules, the new
+  mount API, quotas, POSIX message queues.
+- **Swap:** a later, separate milestone (anonymous memory is never paged out;
+  M10's reclaim covers file pages only).
