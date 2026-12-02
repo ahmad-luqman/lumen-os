@@ -26,9 +26,9 @@ OVMF_SHA256=8ae4d2d73161cc2335f5675d3b8b6edfa0642301679764a246940488ea3ce20d
 # Note: Alpine point-release bumps remove older `-rN` .apk URLs from dl-cdn.
 # If this URL returns 404 in the future, bump BUSYBOX_VERSION and BUSYBOX_SHA256
 # to the current v3.21 (or newer) busybox-static package.
-BUSYBOX_VERSION=1.37.0-r14
+BUSYBOX_VERSION=1.37.0-r15
 BUSYBOX_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/main/x86_64/busybox-static-${BUSYBOX_VERSION}.apk"
-BUSYBOX_SHA256=feef45f02f31ee30b6b47eed9b643a0f99e63a21a08a90e7c680066a712405bd
+BUSYBOX_SHA256=70b3e33622ef605102f3d0d589ff8bc3aa7f7b10438348f7e78b867225f5f92c
 
 ALPINE_MINIROOTFS_VERSION=3.21.10
 ALPINE_MINIROOTFS_URL="https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/x86_64/alpine-minirootfs-${ALPINE_MINIROOTFS_VERSION}-x86_64.tar.gz"
