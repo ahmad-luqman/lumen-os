@@ -17,6 +17,7 @@ import struct
 import sys
 import time
 from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Set as AbstractSet
 from pathlib import Path
 from typing import NamedTuple
 
@@ -24,7 +25,7 @@ import pytest
 from lumen_harness import BUILD_DIR
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
 from lumen_harness.gvisor_guest import Shard
-from lumen_harness.qemu import EXIT_SUCCESS, Devices, Machine, default_accel
+from lumen_harness.qemu import EXIT_SUCCESS, Devices, ExpectTimeout, Machine, default_accel
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import (
     BusyboxRun,
@@ -38,11 +39,29 @@ from lumen_harness.rootfs import (
 )
 from lumen_harness.shell import PROMPT, assert_frame_floor, mem_frames, parse_kv_lines, run
 
+logger = logging.getLogger(__name__)
+
 # Heavy-shard assignment: D2-D4 are implemented; D1 reserves the exact test
 # names in ARCHITECTURE section 8. Keep Rust off shard 2 (27.5 min on main,
-# including test_mm_scale); shard 4 was 13.3 min, shard 3 16.4, shard 1 22.2.
+# including test_mm_scale); shard 4 was 14 min, shard 3 16.4, shard 1 22.2.
 # Each gate runs once across heavy.yml's four KVM shards. Local unsharded
 # runs (unset LUMEN_GVISOR_SHARD) run every test.
+# Shard 3 runs its quarter of gVisor (~7 min on KVM) plus both Node gates inside
+# heavy.yml's 60-minute job timeout. All steps inside run-d3.sh (/opt/m10/run.sh
+# node with its 600 s watchdog in main.cjs, `timeout 300 npm install`, and
+# app.cjs with its 240 s unref'd watchdog) share the single Python driver
+# watchdog `_NODE_FULL_TIMEOUT = 900` s (15 min). Combined with
+# `_NODE_SMOKE_TIMEOUT = 300` s (5 min), two 120 s boots + two 120 s syncs
+# (8 min), ~7 min for gVisor shard 3, ~8 min build/setup, and a 180 s
+# recovery sync gives ~46 min (14 min headroom under 60 min).
+# Shard 4 worst-case watchdog budget: D2's 180 + 900 s drivers and D4's
+# 300 s driver = 23 min (all three passed locally under TCG in 146 s total).
+# Three 120 s boots + three 120 s normal syncs + three 30 s exits = 13.5 min.
+# Allow another three 180 s recovery syncs (9 min), even if normal syncs fail.
+# Adding main's entire 14 min shard-4 baseline (conservatively including
+# its measured C++ run/setup again) gives 59.5 min under heavy.yml's 60 min.
+# Host image copying/fsck and runner stalls remain risks near the job limit;
+# watchdogs are failure bounds, never assertions on workload performance.
 _RUNTIME_SHARDS: dict[str, int] = {
     "test_go_run_smoke": 1,
     "test_go_build_goroutines_and_http": 1,
@@ -81,8 +100,11 @@ def _runtime_shard_gate(request: pytest.FixtureRequest) -> None:
 
 _RUNTIME_IMAGE = BUILD_DIR / "alpine-runtimes.ext4"
 _RUNTIME_BOOT_TIMEOUT = 120
+_RUNTIME_RECOVERY_SYNC_TIMEOUT = 180
 _CPP20_BUILD_TIMEOUT = 300
-_ELF_EXEC_TYPES = {2, 3}  # ET_EXEC or PIE ET_DYN
+_ELF_REL = frozenset({1})
+_ELF_DYN = frozenset({3})
+_ELF_EXEC_TYPES = frozenset({2, 3})  # ET_EXEC or PIE ET_DYN
 _CPP20_EXPECTED_FORMATTED = "total=312 [w1=33,w2=63,w3=93,w4=123]"
 _CPP20_EXPECTED_REPORT = f"{_CPP20_EXPECTED_FORMATTED}\n"
 
@@ -331,7 +353,10 @@ def _runtime_guest(
     logs: Mapping[str, Path] | None = None,
 ) -> Iterator[_RuntimeGuest]:
     """Clone `alpine-runtimes.ext4`, stage `files`, boot a guest with
-    virtio-rng, yield `_RuntimeGuest`, and clean up both in `finally`."""
+    virtio-rng, yield `_RuntimeGuest`, and clean up both in `finally`.
+
+    `logs=` maps guest files to artifact paths for best-effort recovery,
+    including interruption and sync when the body raises."""
     assert smp >= 1, smp
     runtime_image = _require_runtime_rootfs()
     disk: Path | None = None
@@ -359,9 +384,15 @@ def _runtime_guest(
     finally:
         if m is not None:
             # Machine.close() is idempotent, so closing again after _shutdown_and_fsck is safe.
-            m.close()
+            try:
+                m.close()
+            except Exception:
+                logger.warning("Could not close runtime guest", exc_info=True)
         if disk is not None:
-            disk.unlink(missing_ok=True)
+            try:
+                disk.unlink(missing_ok=True)
+            except Exception:
+                logger.warning("Could not remove runtime disk %s", disk, exc_info=True)
 
 
 def _run_driver(m: Machine, cmd: str, *, timeout: float) -> tuple[BusyboxRun, float]:
@@ -442,10 +473,11 @@ def _assert_installed_package_dir(
 
 
 def _try_dump_artifact(disk: Path, guest_path: str, dest: Path) -> bool:
-    """Best-effort copy of a regular guest file into `artifacts` on failure paths."""
+    """Best-effort copy of a regular guest file; returns False instead of raising."""
     try:
         dump_regular(disk, guest_path, dest)
-    except (AssertionError, RuntimeError):
+    except Exception:
+        logger.warning("Could not copy runtime artifact %s to %s", guest_path, dest, exc_info=True)
         return False
     return True
 
@@ -453,24 +485,38 @@ def _try_dump_artifact(disk: Path, guest_path: str, dest: Path) -> bool:
 def _preserve_runtime_logs(
     m: Machine, disk: Path, logs: Mapping[str, Path], *, failed: bool
 ) -> None:
-    """Flush guest page-cache logs after interruption before closing QEMU."""
-    logger = logging.getLogger(__name__)
+    """Best-effort log recovery: interrupt a failed workload, await the shell,
+    sync, close QEMU, then copy logs without masking the original failure.
+    """
     if failed and m.proc is not None and m.proc.poll() is None:
         try:
             m.send("\x03")
+            with contextlib.suppress(ExpectTimeout):
+                m.expect(PROMPT, 30)
         except Exception:
             logger.warning("Could not interrupt runtime guest", exc_info=True)
         try:
-            assert run(m, "sync", 180) == "sync: ok\n"
+            out = run(m, "sync", _RUNTIME_RECOVERY_SYNC_TIMEOUT, keep_logs=True)
+            assert "sync: ok" in out, out
         except Exception:
             logger.warning("Could not sync runtime guest logs", exc_info=True)
-    m.close()
+    try:
+        m.close()
+    except Exception:
+        logger.warning("Could not close runtime guest", exc_info=True)
     for guest_path, dest in logs.items():
-        if not _try_dump_artifact(disk, guest_path, dest):
-            logger.warning("Could not dump runtime artifact %s to %s", guest_path, dest)
+        try:
+            if not _try_dump_artifact(disk, guest_path, dest):
+                logger.warning("Could not dump runtime artifact %s to %s", guest_path, dest)
+        except Exception:
+            logger.warning(
+                "Could not dump runtime artifact %s to %s", guest_path, dest, exc_info=True
+            )
 
 
-def _assert_x86_64_elf(disk: Path, guest_path: str, dest: Path, *, elf_types: set[int]) -> None:
+def _assert_x86_64_elf(
+    disk: Path, guest_path: str, dest: Path, *, elf_types: AbstractSet[int]
+) -> None:
     """Assert `guest_path` is a persisted regular x86-64 ELF of an expected `e_type`."""
     data = dump_regular(disk, guest_path, dest)
     assert len(data) >= 64, f"{guest_path} too small ({len(data)} B)"
@@ -479,11 +525,24 @@ def _assert_x86_64_elf(disk: Path, guest_path: str, dest: Path, *, elf_types: se
     assert e_type in elf_types and e_machine == 62, (guest_path, e_type, e_machine)
     e_shoff = struct.unpack_from("<Q", data, 0x28)[0]
     e_shentsize, e_shnum = struct.unpack_from("<HH", data, 0x3A)
-    assert e_shoff >= 64 and e_shentsize == 64 and e_shnum > 0, guest_path
+    detail = (
+        f"{guest_path}: e_shoff={e_shoff}, e_shentsize={e_shentsize}, "
+        f"e_shnum={e_shnum}, len(data)={len(data)}"
+    )
+    assert e_shnum > 1, f"ELF needs non-null sections: {detail}"
+    assert e_shoff >= 64 and e_shentsize == 64, f"Invalid section header table: {detail}"
     section_end = e_shoff + e_shnum * e_shentsize
-    assert len(data) >= section_end, (guest_path, len(data), section_end)
-    # These compiler outputs have non-null sections; reject zero-filled tails too.
-    assert any(data[e_shoff + e_shentsize : section_end]), guest_path
+    assert len(data) >= section_end, f"Truncated section header table: {detail}"
+    assert any(data[e_shoff + e_shentsize : section_end]), f"Zero section table: {detail}"
+    sections = []
+    for offset in range(e_shoff, section_end, e_shentsize):
+        sh_type = struct.unpack_from("<I", data, offset + 4)[0]
+        sh_offset, sh_size = struct.unpack_from("<QQ", data, offset + 24)
+        if sh_type != 8:  # SHT_NOBITS occupies no file bytes.
+            sections.append((sh_offset + sh_size, sh_offset))
+    extent, start = max(sections, default=(0, 0))
+    assert len(data) >= extent, f"Truncated section data (extent={extent}): {detail}"
+    assert any(data[start:extent]), f"Zero final section (extent={extent}): {detail}"
 
 
 @pytest.mark.heavy
@@ -577,15 +636,17 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
         # ET_DYN (3) for shared libraries and PIE executables; ET_EXEC (2) also
         # allowed for executables; ET_REL (1) for object files.
         _assert_x86_64_elf(
-            disk, "/work-cpp20/m10/cpp/libsum.so", dump_dir / "libsum.so", elf_types={3}
+            disk, "/work-cpp20/m10/cpp/libsum.so", dump_dir / "libsum.so", elf_types=_ELF_DYN
         )
         _assert_x86_64_elf(
             disk, "/work-cpp20/m10/cpp/main", dump_dir / "m10-main", elf_types=_ELF_EXEC_TYPES
         )
         _assert_x86_64_elf(
-            disk, "/work-cpp20/app/libmath20.so", dump_dir / "libmath20.so", elf_types={3}
+            disk, "/work-cpp20/app/libmath20.so", dump_dir / "libmath20.so", elf_types=_ELF_DYN
         )
-        _assert_x86_64_elf(disk, "/work-cpp20/app/worker.o", dump_dir / "worker.o", elf_types={1})
+        _assert_x86_64_elf(
+            disk, "/work-cpp20/app/worker.o", dump_dir / "worker.o", elf_types=_ELF_REL
+        )
         _assert_x86_64_elf(disk, "/work-cpp20/app/app", dump_dir / "app", elf_types=_ELF_EXEC_TYPES)
         report_bytes = dump_regular(
             disk, "/work-cpp20/app/fs_out/report.txt", dump_dir / "report.txt"
@@ -595,14 +656,6 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
         assert "-std=c++20" in build_log and "libmath20.so" in build_log, build_log
 
 
-# Shard 3 runs its quarter of gVisor (~7 min on KVM) plus both Node gates inside
-# heavy.yml's 60-minute job timeout. All steps inside run-d3.sh (/opt/m10/run.sh
-# node with its 600 s watchdog in main.cjs, `timeout 300 npm install`, and
-# app.cjs with its 240 s unref'd watchdog) share the single Python driver
-# watchdog `_NODE_FULL_TIMEOUT = 900` s (15 min). Combined with
-# `_NODE_SMOKE_TIMEOUT = 300` s (5 min), two 120 s boots + two 120 s syncs
-# (8 min), ~7 min for gVisor shard 3, and ~8 min build/setup, worst-case
-# shard-3 wall time is ~43 min (17 min headroom under 60 min).
 _NODE_SMOKE_TIMEOUT = 300
 _NODE_FULL_TIMEOUT = 900
 _NODE_VERSION_RE = re.compile(r"v\d+\.\d+\.\d+")
@@ -962,9 +1015,10 @@ printf 'm10-offline-node=ok\n'
 
 printf 'step=node-app-npm-install start\n'
 cd /work-node/app
-if ! timeout 300 npm install --offline --ignore-scripts --no-audit --no-fund --install-links \
-    --cache "$npm_config_cache" file:../pkg > install.log 2>&1; then
-    rc=$?
+rc=0
+timeout 300 npm install --offline --ignore-scripts --no-audit --no-fund --install-links \
+    --cache "$npm_config_cache" file:../pkg > install.log 2>&1 || rc=$?
+if [ "$rc" -ne 0 ]; then
     printf 'npm-install-failed rc=%d\n' "$rc" >&2
     cat install.log
     exit 12
@@ -1163,9 +1217,6 @@ def test_node_v8_jit_libuv_http_and_npm(boot, tmp_path, artifacts, request):
 
         _shutdown_and_fsck(m, disk)
 
-        dump_regular(disk, "/work-node/m10-node.log", artifacts / "m10-node.log")
-        dump_regular(disk, "/work-node/app/install.log", artifacts / "install.log")
-
         _assert_installed_package_dir(disk, "/work-node/m10/node/node_modules", "census-local")
         _assert_installed_package_dir(disk, "/work-node/app/node_modules", "lumen-local-pkg")
         assert {"async.txt", "watched.txt", "report.txt"} <= debugfs_names(
@@ -1186,19 +1237,12 @@ def test_node_v8_jit_libuv_http_and_npm(boot, tmp_path, artifacts, request):
         assert watched_bytes == b"after", watched_bytes
 
 
-# Shard 4 worst-case watchdog budget: D2's 180 + 900 s drivers and D4's
-# 300 s driver = 23 min (all three passed locally under TCG in 146 s total).
-# Three 120 s boots + three 120 s normal syncs + three 30 s exits = 13.5 min.
-# Allow another three 180 s recovery syncs (9 min), even if normal syncs fail.
-# Adding main's entire 13.3 min shard-4 baseline (conservatively including
-# its measured C++ run/setup again) gives 58.8 min under heavy.yml's 60 min.
-# Host image copying/fsck and runner stalls remain risks near the job limit;
-# watchdogs are failure bounds, never assertions on workload performance.
 _RUST_SMOKE_TIMEOUT = 180
 _RUST_CARGO_TIMEOUT = 900
 _RUST_VERSION_PREFIX = "rustc 1.83.0 "  # tools/alpine-runtimes.lock: rust 1.83.0-r1
+_CARGO_VERSION_PREFIX = "cargo 1.83.0 "  # tools/alpine-runtimes.lock
 _RUST_EXPECTED_ANSWER = "42"  # census_mac::answer!() and census_dep::answer()
-_RUST_EXPECTED_THREADS = str(4 * 4096 * 42)
+_RUST_EXPECTED_THREADS = str(4 * 4096 * int(_RUST_EXPECTED_ANSWER))
 _RUST_SMOKE_MAIN = r"""fn main() {
     let sum: u64 = (1..=100).sum();
     assert_eq!(sum, 5050);
@@ -1237,6 +1281,7 @@ timeout 100 rustc --edition=2021 main.rs -o tiny > build.log 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
     cat build.log
     printf 'rustc-build-rc=%s\n' "$rc"
+    case "$rc" in 124|143) printf 'step=rustc-build timed-out\n' ;; esac
     exit 11
 fi
 printf 'step=rustc-run start\n'
@@ -1245,6 +1290,7 @@ timeout 60 ./tiny > run.log 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
     cat run.log
     printf 'rustc-run-rc=%s\n' "$rc"
+    case "$rc" in 124|143) printf 'step=rustc-run timed-out\n' ;; esac
     exit 12
 fi
 cat run.log
@@ -1258,6 +1304,7 @@ mkdir -p "$HOME" "$TMPDIR" /work-rust/m10
 printf 'step=rustc-version start\n'
 rust_version=$(rustc --version)
 printf 'rust-version=%s\n' "$rust_version"
+printf 'step=cargo-version start\n'
 cargo_version=$(cargo --version)
 printf 'cargo-version=%s\n' "$cargo_version"
 
@@ -1270,10 +1317,11 @@ test ! -e "$CARGO_TARGET_DIR" || {
     exit 23
 }
 rc=0
-timeout 400 sh /work-rust/m10/run.sh rust > /work-rust/m10-rust.log 2>&1 || rc=$?
+timeout 350 sh /work-rust/m10/run.sh rust > /work-rust/m10-rust.log 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
     cat /work-rust/m10-rust.log
     printf 'm10-rust-rc=%s\n' "$rc"
+    case "$rc" in 124|143) printf 'step=m10-rust timed-out\n' ;; esac
     exit 12
 fi
 printf 'm10-offline-rust=ok\n'
@@ -1291,10 +1339,11 @@ test ! -e "$CARGO_TARGET_DIR" || {
 }
 # Keep the image's pinned workspace, lockfile, vendor checksums, macro and build script.
 rc=0
-timeout 400 cargo build --offline --locked > /work-rust/build.log 2>&1 || rc=$?
+timeout 350 cargo build --offline --locked > /work-rust/build.log 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
     cat /work-rust/build.log
     printf 'cargo-build-rc=%s\n' "$rc"
+    case "$rc" in 124|143) printf 'step=cargo-build timed-out\n' ;; esac
     exit 13
 fi
 printf 'step=cargo-run start\n'
@@ -1303,6 +1352,7 @@ timeout 60 "$CARGO_TARGET_DIR/debug/census" > /work-rust/run.log 2>&1 || rc=$?
 if [ "$rc" -ne 0 ]; then
     cat /work-rust/run.log
     printf 'cargo-run-rc=%s\n' "$rc"
+    case "$rc" in 124|143) printf 'step=cargo-run timed-out\n' ;; esac
     exit 14
 fi
 cat /work-rust/run.log
@@ -1399,6 +1449,7 @@ def test_rustc_cargo_with_proc_macro(boot, tmp_path, artifacts, request):
             cargo_threads=kv["cargo-threads"],
         )
         assert kv["rust-version"].startswith(_RUST_VERSION_PREFIX), kv
+        assert kv["cargo-version"].startswith(_CARGO_VERSION_PREFIX), kv
         assert kv["m10-offline-rust"] == "ok", kv
         assert kv["cargo-macro"] == _RUST_EXPECTED_ANSWER, kv
         assert kv["cargo-vendor"] == _RUST_EXPECTED_ANSWER, kv

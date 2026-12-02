@@ -12,11 +12,13 @@ import json
 import os
 import re
 import shlex
+import struct
 import subprocess
 import sys
 import textwrap
 import xml.etree.ElementTree as ET
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from lumen_harness import REPO_ROOT, status
@@ -1629,26 +1631,40 @@ def test_runtime_autouse_shard_fixture_wires_skip_and_ci_fail(tmp_path):
     ), owner_ci.stdout
 
 
-@pytest.mark.parametrize("damage", [None, "truncated", "zero-tail", "missing-table"])
+@pytest.mark.parametrize("layout", ["table-last", "go"])
+@pytest.mark.parametrize(
+    "damage", [None, "truncated", "zero-tail", "missing-table", "bad-shoff", "null-only"]
+)
 @pytest.mark.parametrize("elf_type", [1, 2, 3])
-def test_runtime_elf_requires_persisted_section_table(tmp_path, monkeypatch, damage, elf_type):
+def test_runtime_elf_requires_persisted_section_table(
+    tmp_path, monkeypatch, damage, elf_type, layout
+):
     """A valid ELF header alone must not let an incompletely persisted file pass."""
-    import struct
-
     mod = _load_test_runtimes()
-    data = bytearray(192)
+    data = bytearray(256)
+    shoff, payload = (128, 64) if layout == "table-last" else (64, 192)
     data[:6] = b"\x7fELF\x02\x01"
     struct.pack_into("<HH", data, 16, elf_type, 62)
-    struct.pack_into("<Q", data, 0x28, 64)
+    struct.pack_into("<Q", data, 0x28, shoff)
     struct.pack_into("<HH", data, 0x3A, 64, 2)
-    data[132] = 1  # SHT_PROGBITS in the second section; first is SHT_NULL.
+    struct.pack_into("<I", data, shoff + 64 + 4, 1)  # SHT_PROGBITS
+    struct.pack_into("<QQ", data, shoff + 64 + 24, payload, 64)
+    data[payload : payload + 64] = b"x" * 64
     if damage == "truncated":
-        del data[160:]
+        del data[224:]
     elif damage == "zero-tail":
-        data[64:] = bytes(128)
+        data[224:] = bytes(32)
+        if layout == "go":
+            data[payload:] = bytes(64)
+        else:
+            data[shoff + 64 :] = bytes(64)
     elif damage == "missing-table":
         struct.pack_into("<Q", data, 0x28, 0)
         struct.pack_into("<HH", data, 0x3A, 0, 0)
+    elif damage == "bad-shoff":
+        struct.pack_into("<Q", data, 0x28, 0)
+    elif damage == "null-only":
+        struct.pack_into("<H", data, 0x3C, 1)
     monkeypatch.setattr(mod, "dump_regular", lambda *_: bytes(data))
 
     def check():
@@ -1657,17 +1673,21 @@ def test_runtime_elf_requires_persisted_section_table(tmp_path, monkeypatch, dam
     if damage is None:
         check()
     else:
-        with pytest.raises(AssertionError):
+        message = {
+            "bad-shoff": "Invalid section header table",
+            "null-only": "ELF needs non-null sections",
+        }.get(damage)
+        with pytest.raises(AssertionError, match=message) as exc:
             check()
+        for field in ("/app", "e_shoff=", "e_shentsize=", "e_shnum=", "len(data)="):
+            assert field in str(exc.value)
 
 
-@pytest.mark.parametrize("broken", [None, "interrupt", "sync"])
+@pytest.mark.parametrize("broken", [None, "interrupt", "prompt", "sync", "close", "dump"])
 def test_runtime_failure_flushes_before_close_and_reports_missing_logs(
     tmp_path, monkeypatch, caplog, broken
 ):
     """Even a failed interruption/sync must allow closing and artifact recovery."""
-    from types import SimpleNamespace
-
     mod = _load_test_runtimes()
     events = []
 
@@ -1676,29 +1696,115 @@ def test_runtime_failure_flushes_before_close_and_reports_missing_logs(
         if broken == "interrupt":
             raise RuntimeError("interrupt failed")
 
+    def expect(prompt, timeout):
+        events.append(("prompt", prompt, timeout))
+        if broken == "prompt":
+            raise mod.ExpectTimeout("prompt missing")
+
+    def close():
+        events.append("close")
+        if broken == "close":
+            raise RuntimeError("close failed")
+
     machine = SimpleNamespace(
+        expect=expect,
         proc=SimpleNamespace(poll=lambda: None),
         send=interrupt,
-        close=lambda: events.append("close"),
+        close=close,
     )
 
-    def sync(m, cmd, timeout):
+    def sync(m, cmd, timeout, *, keep_logs):
+        assert keep_logs
         assert m is machine
         events.append((cmd, timeout))
         if broken == "sync":
             raise RuntimeError("sync failed")
-        return "sync: ok\n"
+        return "kernel noise\nsync: ok\nmore noise\n"
 
     def dump(*_):
         events.append("dump")
+        if broken == "dump":
+            raise OSError("dump failed")
         return False
 
     monkeypatch.setattr(mod, "run", sync)
     monkeypatch.setattr(mod, "_try_dump_artifact", dump)
     mod._preserve_runtime_logs(
-        machine, tmp_path / "disk", {"/build.log": tmp_path / "build.log"}, failed=True
+        machine,
+        tmp_path / "disk",
+        {"/build.log": tmp_path / "build.log", "/run.log": tmp_path / "run.log"},
+        failed=True,
     )
-    assert events == [("interrupt", "\x03"), ("sync", 180), "close", "dump"]
+    expected = [("interrupt", "\x03")]
+    if broken != "interrupt":
+        expected.append(("prompt", mod.PROMPT, 30))
+    expected.extend([("sync", mod._RUNTIME_RECOVERY_SYNC_TIMEOUT), "close", "dump", "dump"])
+    assert events == expected
     assert "Could not dump runtime artifact /build.log" in caplog.text
-    if broken:
+    if broken in ("interrupt", "sync", "close"):
         assert f"Could not {broken} runtime guest" in caplog.text
+    if broken != "sync":
+        assert "Could not sync runtime guest" not in caplog.text
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_runtime_guest_wires_failure_log_recovery(tmp_path, monkeypatch, failed):
+    """The context body controls recovery; failures retain their original exception."""
+    mod = _load_test_runtimes()
+    events = []
+    disk = tmp_path / "disk"
+    disk.touch()
+
+    class Machine:
+        proc = SimpleNamespace(poll=lambda: None)
+        output = "INFO  smp: 2 CPUs online\n"
+
+        def expect(self, prompt, timeout):
+            events.append(("expect", prompt, timeout))
+
+        def send(self, data):
+            events.append(("send", data))
+
+        def close(self):
+            events.append("close")
+
+    machine = Machine()
+
+    def boot(*args, **kwargs):
+        return machine
+
+    monkeypatch.setattr(mod, "Machine", Machine)
+    monkeypatch.setattr(mod, "_require_runtime_rootfs", lambda: tmp_path / "source")
+    monkeypatch.setattr(mod, "copy_dev_rootfs", lambda *a, **kw: disk)
+    monkeypatch.setattr(mod, "stage_guest_files", lambda *a: None)
+    monkeypatch.setattr(mod, "boot_with_virtio_rng", lambda boot, *a, **kw: boot(*a, **kw))
+    preserve = mod._preserve_runtime_logs
+
+    def record_preserve(*args, **kwargs):
+        events.append(("failed", kwargs["failed"]))
+        preserve(*args, **kwargs)
+
+    def sync(m, cmd, timeout, *, keep_logs):
+        events.append((cmd, timeout, keep_logs))
+        return "sync: ok\n"
+
+    monkeypatch.setattr(mod, "_preserve_runtime_logs", record_preserve)
+    monkeypatch.setattr(mod, "run", sync)
+    monkeypatch.setattr(mod, "_try_dump_artifact", lambda *a: True)
+    error = RuntimeError("body failed")
+
+    def body():
+        with mod._runtime_guest(boot, tmp_path, {}, logs={"/log": tmp_path / "log"}):
+            if failed:
+                raise error
+
+    if failed:
+        with pytest.raises(RuntimeError) as exc:
+            body()
+        assert exc.value is error
+    else:
+        body()
+    assert ("failed", failed) in events
+    assert (("send", "\x03") in events) == failed
+    assert (("sync", mod._RUNTIME_RECOVERY_SYNC_TIMEOUT, True) in events) == failed
+    assert not disk.exists()
