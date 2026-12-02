@@ -31,8 +31,12 @@
 //!   that keeps blocks inside the heap and in order isn't caught by the
 //!   walks; [`Heap::check`] finds it through the accounting.
 //!
-//! Both operations walk the free list: O(free blocks). Size classes for small
-//! objects can sit in front of this later, behind the same interface.
+//! Opt-in layout-specific search hints remember rejected prefixes;
+//! frees use those same predecessors to seek nearby addresses. Repeated I/O
+//! buffers after a growing prefix of small holes therefore amortize that walk,
+//! rather than rescanning all cache metadata on every page. First-fit placement
+//! and coalescing are unchanged. Cold searches or hint churn still cost
+//! O(free blocks); this is not a general constant-time allocator.
 //!
 //! The list stores offsets from `base`, and every pointer handed out is
 //! derived from `base`, so the host tests run with real pointer provenance.
@@ -191,8 +195,22 @@ impl fmt::Display for CheckError {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Search {
+    size: usize,
+    align: usize,
+    // Every node through this predecessor failed this layout's fit test.
+    prev: usize,
+}
+
+const EMPTY_SEARCH: Search = Search { size: 0, align: 0, prev: NIL };
+
 /// A heap over one growable span of memory. See the crate docs.
-pub struct Heap {
+///
+/// `SEARCH_SLOTS` bounds cached layout-specific predecessors. The default (0)
+/// omits caching and its per-operation bookkeeping for fuel-metered WASM apps.
+/// The kernel uses `Heap<16>` to amortize searches across fragmented prefixes.
+pub struct Heap<const SEARCH_SLOTS: usize = 0> {
     /// Start of the span; `None` until [`Heap::init`].
     base: Option<NonNull<u8>>,
     len: usize,
@@ -200,29 +218,43 @@ pub struct Heap {
     head: usize,
     used: usize,
     live: usize,
+    searches: [Search; SEARCH_SLOTS],
+    next_search: usize,
+    #[cfg(test)]
+    visited: usize,
 }
 
 // SAFETY: the heap owns the memory it manages (its `init` and `extend`
 // contracts), so moving it to another thread moves that ownership; it is
 // only read or written through `&self`/`&mut self`.
-unsafe impl Send for Heap {}
+unsafe impl<const SEARCH_SLOTS: usize> Send for Heap<SEARCH_SLOTS> {}
 
-impl fmt::Debug for Heap {
+impl<const SEARCH_SLOTS: usize> fmt::Debug for Heap<SEARCH_SLOTS> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Heap").field("base", &self.base).field("stats", &self.stats()).finish()
     }
 }
 
-impl Default for Heap {
+impl<const SEARCH_SLOTS: usize> Default for Heap<SEARCH_SLOTS> {
     fn default() -> Self {
         Self::empty()
     }
 }
 
-impl Heap {
+impl<const SEARCH_SLOTS: usize> Heap<SEARCH_SLOTS> {
     /// A heap with no memory: every allocation fails until [`Heap::init`].
     pub const fn empty() -> Self {
-        Heap { base: None, len: 0, head: NIL, used: 0, live: 0 }
+        Heap {
+            base: None,
+            len: 0,
+            head: NIL,
+            used: 0,
+            live: 0,
+            searches: [EMPTY_SEARCH; SEARCH_SLOTS],
+            next_search: 0,
+            #[cfg(test)]
+            visited: 0,
+        }
     }
 
     /// Start managing `[base, base + len)`, all of it free. `len` may be 0
@@ -303,14 +335,34 @@ impl Heap {
         let size = block_size(layout)?;
         let align = block_align(layout);
         let base_addr = base.addr().get();
-        let (mut prev, mut cur) = (NIL, self.head);
+        let slot = if SEARCH_SLOTS == 0 {
+            None
+        } else {
+            Some(self.searches.iter().position(|s| s.size == size && s.align == align).unwrap_or_else(|| {
+                let slot = self.next_search;
+                self.next_search = (slot + 1) % SEARCH_SLOTS;
+                self.searches[slot] = Search { size, align, prev: NIL };
+                slot
+            }))
+        };
+        let mut prev = slot.map_or(NIL, |slot| self.searches[slot].prev);
+        let mut cur = if prev == NIL { self.head } else { self.free_node(prev).next };
         while cur != NIL {
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
             let n = self.free_node(cur);
             // The alignment is of the address, not the offset.
             let aligned = (base_addr + cur).checked_next_multiple_of(align)? - base_addr;
             let end = aligned.checked_add(size)?;
             let block_end = cur + n.size;
             if end <= block_end {
+                // Removing this node must repair every cached predecessor.
+                // A retained alignment prefix is still a free-list node.
+                if aligned == cur {
+                    self.forget_search_node(cur, prev);
+                }
                 let tail = block_end - end;
                 let after = if tail > 0 {
                     self.set(end, Node { size: tail, next: n.next });
@@ -324,6 +376,9 @@ impl Heap {
                 } else {
                     self.link(prev, after);
                 }
+                if let Some(slot) = slot {
+                    self.searches[slot].prev = if aligned > cur { cur } else { prev };
+                }
                 self.used += size;
                 self.live += 1;
                 // SAFETY: `aligned + size <= cur + n.size <= len`
@@ -332,6 +387,9 @@ impl Heap {
                 return Some(unsafe { base.add(aligned) });
             }
             (prev, cur) = (cur, n.next);
+        }
+        if let Some(slot) = slot {
+            self.searches[slot].prev = prev;
         }
         None
     }
@@ -357,8 +415,16 @@ impl Heap {
         if !off.is_multiple_of(GRANULE) || !addr.is_multiple_of(layout.align()) {
             return Err(FreeError::Misaligned);
         }
-        let (mut prev, mut cur) = (NIL, self.head);
+        // Cached predecessors are also fingers into the address-ordered
+        // list. Start at the closest one below this allocation, avoiding
+        // another walk over the same small holes on each transient free.
+        let mut prev = self.searches.iter().map(|s| s.prev).filter(|&p| p != NIL && p < off).max().unwrap_or(NIL);
+        let mut cur = if prev == NIL { self.head } else { self.free_node(prev).next };
         while cur != NIL && cur < off {
+            #[cfg(test)]
+            {
+                self.visited += 1;
+            }
             (prev, cur) = (cur, self.free_node(cur).next);
         }
         // Overlapping the free block below (it may have absorbed this one
@@ -376,6 +442,7 @@ impl Heap {
         };
         let (size_merged, next) = if cur != NIL && off + size == cur {
             let n = self.free_node(cur);
+            self.forget_search_node(cur, prev);
             (size + n.size, n.next)
         } else {
             (size, cur)
@@ -472,7 +539,28 @@ impl Heap {
         unsafe { ptr.read() }
     }
 
+    fn forget_search_node(&mut self, off: usize, prev: usize) {
+        for search in &mut self.searches {
+            if search.prev == off {
+                search.prev = prev;
+            }
+        }
+    }
+
     fn set(&mut self, off: usize, node: Node) {
+        let base = self.base.expect("heap initialized").addr().get();
+        for search in &mut self.searches {
+            if search.size != 0 && search.prev != NIL && off <= search.prev {
+                let fits = (base + off)
+                    .checked_next_multiple_of(search.align)
+                    .and_then(|start| start.checked_add(search.size))
+                    .is_some_and(|end| end <= base + off + node.size);
+                if fits {
+                    // A new or enlarged earlier hole could now be first fit.
+                    search.prev = NIL;
+                }
+            }
+        }
         let ptr = self.node_ptr(off);
         // SAFETY: as in `node`; `&mut self` makes the write exclusive.
         unsafe { ptr.write(node) }

@@ -4,6 +4,7 @@
 
 import re
 
+import pytest
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs
@@ -184,6 +185,77 @@ def _run_m10_vm(boot, tmp_path, mode):
     out = run(m, f"linux /m10_vm {mode}", 180, allow=warning)
     assert "M10_VM_OK" in out, out
     assert re.search(r"linux: /m10_vm exit=0 leaked_frames=0\b", out), out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def _pressure_meminfo(m):
+    out = run(m, "vfstest cat /proc/meminfo")
+    fields = {
+        key: int(value)
+        for key, value in re.findall(r"^([A-Za-z]+):\s+(\d+) kB$", out, re.MULTILINE)
+    }
+    assert {
+        "MemTotal",
+        "MemFree",
+        "MemAvailable",
+        "Cached",
+        "Dirty",
+        "Writeback",
+        "Shmem",
+    } <= fields.keys(), out
+    assert fields["MemFree"] <= fields["MemAvailable"] <= fields["MemTotal"], out
+    return fields
+
+
+def test_meminfo_and_ram_scaled_limits(boot, tmp_path):
+    """#600/#529: stable owned MemTotal, scaled mount limits, dirty and shmem lifecycle."""
+    from lumen_harness.shell import mem_frames
+
+    # Above the old floor so a fixed 32 MiB mount quota cannot pass.
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        memory="512M",
+        devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),
+    )
+    m.expect(r"lumen> ", 60)
+    boot_frames = re.search(r"mem: frames: (\d+) usable,", m.output)
+    assert boot_frames, m.output
+    assert "mm: kreclaimd spawned" in m.output, m.output
+    expected_limit = max(int(boot_frames[1]) // 8, 8192) * 4096
+    mount = run(m, "mount")
+    rows = [line.split() for line in mount.splitlines() if line.strip()]
+    for path in ("/tmp", "/dev/shm"):
+        matches = [row for row in rows if row[0] == path]
+        assert len(matches) == 1, mount
+        row = matches[0]
+        assert len(row) == 6, mount
+        assert row[1] == "tmpfs" and int(row[-1]) == expected_limit, mount
+    sync = run(m, "sync", 120)
+    assert sync.strip() == "sync: ok", sync
+    before = _pressure_meminfo(m)
+    _, owned, _, _ = mem_frames(m)
+    assert before["MemTotal"] == owned * 4
+    for path in ("/tmp/pressure.bin", "/pressure.bin"):
+        out = run(m, f"vfstest write-pattern {path} 1048576", 120)
+        assert "wrote 1048576" in out, out
+    written = _pressure_meminfo(m)
+    assert written["MemTotal"] == before["MemTotal"]
+    assert written["Shmem"] == before["Shmem"] + 1024
+    assert written["Dirty"] >= before["Dirty"] + 1024
+    sync = run(m, "sync", 120)
+    assert sync.strip() == "sync: ok", sync
+    synced = _pressure_meminfo(m)
+    assert synced["Dirty"] == 0 and synced["Writeback"] == 0
+    for path in ("/tmp/pressure.bin", "/pressure.bin"):
+        verified = run(m, f"vfstest verify-pattern {path} 1048576", 120)
+        assert "verify-pattern: ok (1048576)" in verified, verified
+        removed = run(m, f"vfstest unlink {path}")
+        assert "unlink: ok" in removed, removed
+    after = _pressure_meminfo(m)
+    assert after["MemTotal"] == before["MemTotal"]
+    assert after["Shmem"] == before["Shmem"]
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
 
@@ -714,5 +786,269 @@ def test_memfd_seals(boot, tmp_path):
     out = run(m, "linux /m10_memfd", 180)
     assert "M10_MEMFD_OK" in out, out
     assert re.search(r"linux: /m10_memfd exit=0 leaked_frames=0\b", out), out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+# Built offline with the existing Rust musl sysroot; no crate dependencies.
+_PRESSURE_GUEST = r"""
+use std::collections::BTreeMap;
+use std::fs::{File, read_to_string, remove_file};
+use std::io::{Read, Write};
+use std::os::fd::FromRawFd;
+unsafe extern "C" {
+    fn pipe(fds: *mut i32) -> i32;
+    fn fork() -> i32;
+    fn waitpid(pid: i32, status: *mut i32, options: i32) -> i32;
+}
+fn info() -> BTreeMap<String, u64> {
+    read_to_string("/proc/meminfo").unwrap().lines().map(|line| {
+        let mut words = line.split_whitespace();
+        let key = words.next().unwrap().trim_end_matches(':').to_owned();
+        (key, words.next().unwrap().parse().unwrap())
+    }).collect()
+}
+fn channel() -> (File, File) {
+    let mut fds = [-1; 2];
+    // SAFETY: the two-element array is writable; successful pipe returns owned fds.
+    assert_eq!(unsafe { pipe(fds.as_mut_ptr()) }, 0);
+    // SAFETY: each new fd is transferred to exactly one File.
+    unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
+}
+fn progress(message: std::fmt::Arguments<'_>) {
+    println!("pressure: {message}");
+    std::io::stdout().flush().unwrap();
+}
+fn main() {
+    let total = info()["MemTotal"];
+    let low_kb = (total / 64).max(4096);
+    let soft_kb = (total / 8).max(32768);
+    let baseline = info();
+    progress(format_args!("pressure probe total_kb={total} low_kb={low_kb}"));
+    // Prime clean cache, then consume free RAM plus half that cache. Repeat
+    // until the worker has made progress; event floors only. Fault retry
+    // is covered deterministically by ktests, not by a scheduling race.
+    for attempt in 0..8 {
+        let mut seed = File::create("/pressure-seed").unwrap();
+        let chunk = [0x5a; 65536];
+        for _ in 0..(soft_kb * 3 / 4 / 64) { seed.write_all(&chunk).unwrap(); }
+        seed.sync_all().unwrap();
+        let start = info();
+        let reclaimable = start["MemAvailable"] - start["MemFree"];
+        assert!(reclaimable >= low_kb * 2);
+        let mut probe = vec![0u8; ((start["MemFree"] + reclaimable / 2) * 1024) as usize];
+        let mut waited = false;
+        for i in (0..probe.len()).step_by(4096) {
+            // SAFETY: i indexes our owned live vector; volatile forces a fault.
+            unsafe { probe.as_mut_ptr().add(i).write_volatile(0x91); }
+            if !waited && i % (256 * 1024) == 0 && info()["MemFree"] < low_kb {
+                // Keep the holder live until kreclaimd has made real progress.
+                for wait in 0..100000 {
+                    let now = info();
+                    if now["LumenReclaimPasses"] > start["LumenReclaimPasses"] { break; }
+                    assert!(wait < 99999, "reclaim probe exhausted: {now:?}");
+                    std::thread::yield_now();
+                }
+                waited = true;
+            }
+        }
+        drop(probe);
+        drop(seed);
+        remove_file("/pressure-seed").unwrap();
+        let after = info();
+        if after["LumenReclaimPasses"] > baseline["LumenReclaimPasses"] { break; }
+        assert!(attempt < 7, "pressure probes exhausted: {after:?}");
+        progress(format_args!("repeat pressure probe until the worker reclaims"));
+    }
+    let io_baseline = info();
+    let held_bytes = (total * 1024 / 2) as usize;
+    // Round up to whole chunks across 16 files: at least twice owned RAM.
+    let chunks = (total * 1024 * 2).div_ceil(16 * 65536);
+    let io_bytes = chunks * 16 * 65536;
+    progress(format_args!("start total_kb={total} held_bytes={held_bytes} io_bytes={io_bytes}"));
+    let (mut ready_r, mut ready_w) = channel();
+    let (mut release_r, mut release_w) = channel();
+    // SAFETY: single-threaded program; both branches use only their own memory/fds.
+    let pid = unsafe { fork() };
+    assert!(pid >= 0);
+    if pid == 0 {
+        drop(ready_r); drop(release_w);
+        let mut held = vec![0u8; held_bytes];
+        for i in (0..held.len()).step_by(4096) {
+            // SAFETY: i is within this exclusively owned vector.
+            unsafe { held.as_mut_ptr().add(i).write_volatile(0xa5); }
+            if i % (16 * 1024 * 1024) == 0 {
+                progress(format_args!("holder touched={} of {held_bytes}", i + 4096));
+            }
+        }
+        progress(format_args!("holder ready"));
+        ready_w.write_all(b"R").unwrap();
+        let mut release = [0];
+        release_r.read_exact(&mut release).unwrap();
+        assert_eq!(release, *b"D");
+        for i in (0..held.len()).step_by(4096) {
+            // SAFETY: i remains within the live vector.
+            assert_eq!(unsafe { held.as_ptr().add(i).read_volatile() }, 0xa5);
+        }
+        progress(format_args!("holder verified"));
+        return;
+    }
+    drop(ready_w); drop(release_r);
+    let mut ready = [0];
+    ready_r.read_exact(&mut ready).unwrap();
+    assert_eq!(ready, *b"R");
+    progress(format_args!("write phase"));
+    let mut peak = 0;
+    let mut sample = || {
+        let snapshot = info();
+        assert_eq!(snapshot["MemTotal"], total);
+        peak = peak.max(snapshot["Cached"] - snapshot["Shmem"]);
+    };
+    // Retain all files until the read phase. Twice owned RAM in file data
+    // with half of RAM held anonymously proves growth beyond the fixed cap.
+    let mut buffer = vec![0u8; 65536];
+    for file in 0..16u8 {
+        buffer.fill(file + 1);
+        let mut out = File::create(format!("/pressure-{file}")).unwrap();
+        for chunk in 0..chunks {
+            out.write_all(&buffer).unwrap();
+            if (chunk + 1) % 256 == 0 || chunk + 1 == chunks {
+                sample();
+                progress(format_args!("write file={file} bytes={} of {io_bytes}",
+                    (u64::from(file) * chunks + chunk + 1) * 65536));
+            }
+        }
+    }
+    // Second phase: consume the remaining headroom so read preflight crosses
+    // the low watermark even when half-RAM plus the soft cache target fits.
+    let headroom = info()["MemFree"].saturating_sub(low_kb / 2);
+    let mut pressure = vec![0u8; (headroom * 1024) as usize];
+    for i in (0..pressure.len()).step_by(4096) {
+        // SAFETY: i is within the live vector; retain it through all reads.
+        unsafe { pressure.as_mut_ptr().add(i).write_volatile(0x71); }
+    }
+    progress(format_args!("read/verify phase"));
+    for file in 0..16u8 {
+        let path = format!("/pressure-{file}");
+        let mut input = File::open(&path).unwrap();
+        for chunk in 0..chunks {
+            input.read_exact(&mut buffer).unwrap();
+            assert!(buffer.iter().all(|&byte| byte == file + 1));
+            if (chunk + 1) % 256 == 0 || chunk + 1 == chunks {
+                sample();
+                progress(format_args!("read file={file} bytes={} of {io_bytes}",
+                    (u64::from(file) * chunks + chunk + 1) * 65536));
+            }
+        }
+        assert_eq!(input.read(&mut buffer).unwrap(), 0);
+        // Close before unlink: open-unlinked ext4 data uses the separate
+        // non-evictable detached quota (32 MiB here), below this file size.
+        drop(input);
+        remove_file(path).unwrap();
+    }
+    let after = info(); // snapshot the I/O phase before releasing the holder
+    progress(format_args!("files verified/removed; releasing holder"));
+    release_w.write_all(b"D").unwrap();
+    let mut status = -1;
+    // SAFETY: pid names our child and status points to writable storage.
+    assert_eq!(unsafe { waitpid(pid, &mut status, 0) }, pid);
+    assert_eq!(status, 0); // the anonymous-memory holder also survived
+    // Both design floors reject the old fixed 32/64 MiB limits.
+    assert!(peak > 65536 && peak > total / 16, "peak={peak} total={total}");
+    for key in ["LumenLowMemSets", "LumenReclaimPasses"] {
+        let delta = after[key] - io_baseline[key];
+        assert!(delta >= 1, "I/O phase {key} did not advance: {after:?}");
+        println!("pressure-io-counter {key}={delta}");
+    }
+    drop(pressure);
+    for key in ["LumenLowMemSets", "LumenReclaimPasses", "LumenReclaimFreed"] {
+        let delta = after[key] - baseline[key];
+        assert!(delta >= 1, "{key} did not advance");
+        println!("pressure-counter {key}={delta}");
+    }
+    println!("pressure-ok total={total} peak={peak} written={io_bytes} read={io_bytes}");
+    std::io::stdout().flush().unwrap();
+}
+"""
+
+
+def _pressure_binary(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    source = tmp_path / "pressure.rs"
+    binary = tmp_path / "pressure"
+    source.write_text(_PRESSURE_GUEST)
+    sysroot = subprocess.check_output(["rustc", "--print", "sysroot"], text=True).strip()
+    host = subprocess.check_output(["rustc", "--print", "host-tuple"], text=True).strip()
+    linker = Path(sysroot) / "lib" / "rustlib" / host / "bin" / "rust-lld"
+    subprocess.run(
+        [
+            "rustc",
+            "--edition=2024",
+            "-O",
+            "--target=x86_64-unknown-linux-musl",
+            "-C",
+            f"linker={linker}",
+            "-C",
+            "linker-flavor=ld.lld",
+            "-C",
+            "target-feature=+crt-static",
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+    )
+    return binary
+
+
+@pytest.mark.heavy
+def test_page_cache_reclaim_under_memory_pressure(boot, tmp_path):
+    """#600: 2 GiB, half-RAM holder, twice-RAM I/O, then read pressure."""
+    import subprocess
+
+    from lumen_harness.rootfs import debugfs, find_e2fsprogs
+
+    disk = copy_rootfs(tmp_path)
+    # Expand the existing ext4 filesystem offline, retaining its boot programs.
+    with disk.open("r+b") as image:
+        image.truncate(6 * 1024**3)
+    _, e2fsck = find_e2fsprogs()
+    subprocess.run([str(e2fsck.parent / "resize2fs"), str(disk)], check=True)
+    # Check filesystem geometry, not just the backing file length.
+    header = subprocess.check_output([str(e2fsck.parent / "dumpe2fs"), "-h", str(disk)], text=True)
+    geometry = {
+        key: int(value)
+        for key, value in re.findall(
+            r"^(Block count|Free blocks|Block size):\s+(\d+)$", header, re.MULTILINE
+        )
+    }
+    assert geometry["Block count"] * geometry["Block size"] == 6 * 1024**3, header
+    assert geometry["Free blocks"] * geometry["Block size"] > 4 * 1024**3 + 64 * 1024**2, header
+    binary = _pressure_binary(tmp_path)
+    debugfs(disk, f'write "{binary}" /pressure-test', write=True)
+    debugfs(disk, "set_inode_field /pressure-test mode 0100755", write=True)
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        memory="2G",
+        devices=Devices(blk_image=disk, rng=True),
+    )
+    m.expect(r"lumen> ", 180)
+    out = run(m, "linux /pressure-test", 1800)
+    match = re.search(r"pressure-ok total=(\d+) peak=(\d+) written=(\d+) read=(\d+)", out)
+    assert match, out
+    total, peak, written, read = map(int, match.groups())
+    assert written == read and written >= total * 1024 * 2, out
+    # Floor only: cache residency varies with reclaim scheduling on busy hosts.
+    assert peak > max(65536, total // 16), out
+    for key in ("LumenLowMemSets", "LumenReclaimPasses", "LumenReclaimFreed"):
+        counter = re.search(rf"pressure-counter {key}=(\d+)", out)
+        assert counter and int(counter[1]) >= 1, out
+    for key in ("LumenLowMemSets", "LumenReclaimPasses"):
+        counter = re.search(rf"pressure-io-counter {key}=(\d+)", out)
+        assert counter and int(counter[1]) >= 1, out
+    assert "linux: /pressure-test exit=0 " in out, out
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS

@@ -32,43 +32,85 @@ use crate::sync::SleepMutex;
 
 pub use lumen_vfs::page::PAGE_SIZE;
 
-/// Soft global reclaim target for live `ext4` page-cache frames (32 MiB = 8192 pages).
+/// Floor for the soft global reclaim target for live `ext4` page-cache frames (32 MiB = 8192 pages).
 pub const EXT4_SOFT_LIMIT_PAGES: usize = 8192;
-/// Hard limit on live `ext4` page-cache frames (64 MiB): past it, after a
+/// Floor for the hard limit on live `ext4` page-cache frames (64 MiB): past it, after a
 /// reclaim attempt, `ext4` writes that need a new page fail with `-ENOSPC`
 /// (or return short). Reclaim can only stay above it when writeback keeps
 /// failing (a full or failing disk) or pages are pinned, so this bounds the
 /// memory a writer can fill with pages that never reach the disk.
 pub const EXT4_HARD_LIMIT_PAGES: usize = 2 * EXT4_SOFT_LIMIT_PAGES;
-/// Default `tmpfs` memory quota (32 MiB = 8192 pages' worth), which its
+/// Floor for the default `tmpfs` memory quota (32 MiB = 8192 pages' worth), which its
 /// pages share with, since #267, its inodes, names and symlink targets.
-/// `vfs::init` gives it to `/tmp` and to a diskless `/`; `mount` shows it,
-/// in bytes, as their `limit`, which `test_fs.py`'s `TMPFS_LIMIT` copies.
+/// `tmpfs_default_quota_bytes` scales it from usable RAM; `mount` reports
+/// the resulting per-mount byte limit.
 pub const TMPFS_DEFAULT_QUOTA_PAGES: usize = 8192;
-/// Non-evictable quota for open-unlinked detached `ext4` inodes (32 MiB = 8192 pages).
+/// Floor for the non-evictable quota for open-unlinked detached `ext4` inodes (32 MiB = 8192 pages).
 pub const DETACHED_QUOTA_PAGES: usize = 8192;
+
+static DIRTY_PAGES: AtomicUsize = AtomicUsize::new(0);
+static WRITEBACK_PAGES: AtomicUsize = AtomicUsize::new(0);
+static SHMEM_PAGES: AtomicUsize = AtomicUsize::new(0);
 
 static EXT4_CACHED_PAGES: AtomicUsize = AtomicUsize::new(0);
 static TOTAL_CACHED_PAGES: AtomicUsize = AtomicUsize::new(0);
 static DETACHED_CACHED_PAGES: AtomicUsize = AtomicUsize::new(0);
 static ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
-/// The soft and hard limits in force: the constants above, lowered only by
-/// ktests (`set_ext4_limits_for_test`) so a test needn't fill 32 MiB.
+/// RAM-scaled soft and hard budgets, with the constants above as floors.
+/// Ktests may temporarily override them through `set_ext4_limits_for_test`.
 static EXT4_SOFT_LIMIT: AtomicUsize = AtomicUsize::new(EXT4_SOFT_LIMIT_PAGES);
 static EXT4_HARD_LIMIT: AtomicUsize = AtomicUsize::new(EXT4_HARD_LIMIT_PAGES);
 
-/// The soft reclaim target in force (see [`EXT4_SOFT_LIMIT_PAGES`]).
+/// RAM fraction in pages, with a minimum budget.
+fn scaled(divisor: usize, floor: usize) -> usize {
+    (frame::usable_frames() / divisor).max(floor)
+}
+
+fn default_ext4_limits() -> (usize, usize) {
+    ext4_limits_for_frames(frame::usable_frames())
+}
+
+// Leave allocator headroom rather than limiting reclaimable file data to 1/8 RAM.
+fn ext4_limits_for_frames(usable: usize) -> (usize, usize) {
+    let low = (usable / 64).max(1024);
+    let high = (usable / 32).max(2 * low);
+    (usable.saturating_sub(high).max(EXT4_SOFT_LIMIT_PAGES), usable.saturating_sub(low).max(EXT4_HARD_LIMIT_PAGES))
+}
+
+/// Configure RAM-scaled budgets before mounting filesystems.
+pub fn init_limits() {
+    let (soft, hard) = default_ext4_limits();
+    EXT4_SOFT_LIMIT.store(soft, Ordering::Relaxed);
+    EXT4_HARD_LIMIT.store(hard, Ordering::Relaxed);
+    DETACHED_QUOTA.limit_bytes.store(scaled(16, DETACHED_QUOTA_PAGES) * PAGE_SIZE, Ordering::Relaxed);
+    SHARED_TMPFS_QUOTA.limit_bytes.store(scaled(4, 3 * TMPFS_DEFAULT_QUOTA_PAGES) * PAGE_SIZE, Ordering::Relaxed);
+}
+
+/// Per-mount byte budget, including metadata charges.
+pub fn tmpfs_default_quota_bytes() -> usize {
+    scaled(8, TMPFS_DEFAULT_QUOTA_PAGES) * PAGE_SIZE
+}
+
+/// Shared tmpfs budget. The internal memfd tmpfs reserves here alone; mounted tmpfs
+/// quotas reserve their own counter first, then this counter.
+pub static SHARED_TMPFS_QUOTA: QuotaCounter = QuotaCounter::new_pages("tmpfs/memfd", 3 * TMPFS_DEFAULT_QUOTA_PAGES);
+
+/// RAM-scaled soft reclaim target (usable frames minus the high watermark), with
+/// [`EXT4_SOFT_LIMIT_PAGES`] as the floor.
 pub fn ext4_soft_limit() -> usize {
     EXT4_SOFT_LIMIT.load(Ordering::Relaxed)
 }
 
 /// Whether the live `ext4` pages have reached the hard limit
-/// ([`EXT4_HARD_LIMIT_PAGES`]), so no new page reclaim can't drop (a dirty
+/// (usable frames minus the low watermark, with [`EXT4_HARD_LIMIT_PAGES`] as the floor),
+/// so no new page reclaim can't drop (a dirty
 /// one, or a mapping's) may be added: [`PageCache::admit_unreclaimable`].
 fn ext4_at_hard_limit() -> bool {
     EXT4_CACHED_PAGES.load(Ordering::Relaxed) >= EXT4_HARD_LIMIT.load(Ordering::Relaxed)
 }
 
+/// Re-armed below the shared cap minus one sixteenth of the cap.
+static SHARED_CAP_WARNED: AtomicBool = AtomicBool::new(false);
 /// A new page was refused at the hard limit since the cache last fell back
 /// under the soft limit: one warning per crossing.
 static HARD_LIMIT_WARNED: AtomicBool = AtomicBool::new(false);
@@ -95,7 +137,7 @@ fn note_hard_limit_refusal() {
 /// Lower (or restore, with `None`) the soft and hard limits for a ktest.
 #[cfg(feature = "ktest")]
 pub fn set_ext4_limits_for_test(limits: Option<(usize, usize)>) {
-    let (soft, hard) = limits.unwrap_or((EXT4_SOFT_LIMIT_PAGES, EXT4_HARD_LIMIT_PAGES));
+    let (soft, hard) = limits.unwrap_or_else(default_ext4_limits);
     EXT4_SOFT_LIMIT.store(soft, Ordering::Relaxed);
     EXT4_HARD_LIMIT.store(hard, Ordering::Relaxed);
 }
@@ -116,30 +158,93 @@ pub fn detached_cached_pages() -> usize {
     DETACHED_CACHED_PAGES.load(Ordering::Relaxed)
 }
 
+/// Approximate live meminfo counters, in pages. Only linked ext4 pages
+/// contribute dirty/writeback; tmpfs and shared-anonymous
+/// object data contribute shmem, not metadata. Neither is reclaimable without swap.
+#[derive(Debug, PartialEq, Eq)]
+pub struct MemoryCounters {
+    pub dirty: usize,
+    pub writeback: usize,
+    pub shmem: usize,
+}
+
+/// Atomic page counts; shared-anonymous object pages contribute to shmem.
+pub fn memory_counters() -> MemoryCounters {
+    MemoryCounters {
+        dirty: DIRTY_PAGES.load(Ordering::Relaxed),
+        writeback: WRITEBACK_PAGES.load(Ordering::Relaxed),
+        shmem: SHMEM_PAGES.load(Ordering::Relaxed).saturating_add(crate::mm::user_vm::shared_anon_pages()),
+    }
+}
+
+/// Approximate clean ext4 pages held by their cache alone; busy inodes are skipped.
+/// Snapshot locks are released before taking each page-cache lock; callers hold no lock numbered 3–10.
+pub fn reclaimable_pages() -> usize {
+    super::snapshot_live_ext4_inodes()
+        .iter()
+        .map(|inode| {
+            let Some(cache) = inode.page_cache_lock().try_lock() else {
+                return 0;
+            };
+            if !cache.writes_back() {
+                return 0;
+            }
+            cache.pages.values().filter(|p| !p.is_dirty() && Arc::strong_count(p) == 1).count()
+        })
+        .sum()
+}
+
 /// Lock-free atomic memory quota, counted in bytes: `tmpfs`'s (its pages,
 /// and since #267 its inodes, directory entries and symlink targets) and
 /// Gate 6 detach's (pages only). The `_pages` methods count whole pages.
-/// The count never passes the limit. A quota dropped with bytes still
-/// reserved logs an error: its owner leaked them.
+/// The local count never passes its limit; shared-cap refusal rolls back a
+/// transient local bump before returning false. A quota dropped with bytes still
+/// reserved logs an error and releases its shared-cap charge: its owner leaked them.
 #[derive(Debug)]
 pub struct QuotaCounter {
     /// What the quota is for, named in its log lines.
     name: &'static str,
     /// The mount it bounds (a `tmpfs`'s), also named in its log lines.
     dev: Option<DevId>,
-    limit_bytes: usize,
+    /// Charge the shared cap after the local reservation; roll back on refusal.
+    shared_tmpfs: bool,
+    limit_bytes: AtomicUsize,
     used_bytes: AtomicUsize,
 }
 
 impl QuotaCounter {
     /// A quota of `limit_pages` pages.
     pub const fn new_pages(name: &'static str, limit_pages: usize) -> Self {
-        Self { name, dev: None, limit_bytes: limit_pages.saturating_mul(PAGE_SIZE), used_bytes: AtomicUsize::new(0) }
+        Self {
+            name,
+            dev: None,
+            shared_tmpfs: false,
+            limit_bytes: AtomicUsize::new(limit_pages.saturating_mul(PAGE_SIZE)),
+            used_bytes: AtomicUsize::new(0),
+        }
     }
 
     /// The quota of `limit_bytes` bytes bounding the mount `dev`.
     pub const fn for_mount(name: &'static str, dev: DevId, limit_bytes: usize) -> Self {
-        Self { name, dev: Some(dev), limit_bytes, used_bytes: AtomicUsize::new(0) }
+        Self {
+            name,
+            dev: Some(dev),
+            shared_tmpfs: true,
+            limit_bytes: AtomicUsize::new(limit_bytes),
+            used_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    /// The kernel-internal memfd quota: only the shared tmpfs
+    /// cap can refuse them. The local count tracks balanced releases.
+    pub const fn for_memfd() -> Self {
+        Self {
+            name: "memfd",
+            dev: None,
+            shared_tmpfs: true,
+            limit_bytes: AtomicUsize::new(usize::MAX),
+            used_bytes: AtomicUsize::new(0),
+        }
     }
 
     /// Reserve `pages` pages, or `false` if that would pass the limit. A
@@ -161,11 +266,20 @@ impl QuotaCounter {
             let Some(next) = cur.checked_add(bytes) else {
                 return false;
             };
-            if next > self.limit_bytes {
+            if next > self.limit_bytes() {
                 return false;
             }
             match self.used_bytes.compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire) {
-                Ok(_) => return true,
+                Ok(_) => {
+                    if self.shared_tmpfs && !SHARED_TMPFS_QUOTA.try_reserve_bytes(bytes) {
+                        self.used_bytes.fetch_sub(bytes, Ordering::AcqRel);
+                        if !SHARED_CAP_WARNED.swap(true, Ordering::AcqRel) {
+                            log::warn!(target: "vfs", "shared tmpfs cap: used={} limit={} bytes; {self} used={} bytes (ENOSPC)", SHARED_TMPFS_QUOTA.used_bytes(), SHARED_TMPFS_QUOTA.limit_bytes(), self.used_bytes());
+                        }
+                        return false;
+                    }
+                    return true;
+                }
                 Err(actual) => cur = actual,
             }
         }
@@ -191,6 +305,13 @@ impl QuotaCounter {
                 Err(actual) => cur = actual,
             }
         }
+        if self.shared_tmpfs {
+            SHARED_TMPFS_QUOTA.release_bytes(bytes.min(cur));
+            let limit = SHARED_TMPFS_QUOTA.limit_bytes();
+            if SHARED_TMPFS_QUOTA.used_bytes() < limit - limit / 16 {
+                SHARED_CAP_WARNED.store(false, Ordering::Release);
+            }
+        }
         if bytes > cur {
             log::error!(target: "vfs", "quota {self}: released {bytes} bytes with only {cur} reserved");
         }
@@ -208,19 +329,22 @@ impl QuotaCounter {
     }
 
     /// The most that may be reserved at once.
-    pub const fn limit_bytes(&self) -> usize {
-        self.limit_bytes
+    pub fn limit_bytes(&self) -> usize {
+        self.limit_bytes.load(Ordering::Relaxed)
     }
 }
 
 /// `name`, the mount if one, and the limit: `tmpfs 0:2 (33554432 bytes)`.
+/// The internal memfd counter has no local limit to display.
 impl fmt::Display for QuotaCounter {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.name)?;
         if let Some(dev) = self.dev {
             write!(f, " {dev}")?;
+        } else if self.shared_tmpfs {
+            return Ok(());
         }
-        write!(f, " ({} bytes)", self.limit_bytes)
+        write!(f, " ({} bytes)", self.limit_bytes())
     }
 }
 
@@ -234,6 +358,9 @@ impl Drop for QuotaCounter {
     fn drop(&mut self) {
         let left = *self.used_bytes.get_mut();
         if left != 0 {
+            if self.shared_tmpfs {
+                self.release_bytes(left);
+            }
             log::error!(target: "vfs", "quota {self}: dropped with {left} bytes still reserved");
         }
     }
@@ -256,8 +383,22 @@ pub enum CacheOwner {
 pub struct CachePage {
     frame: OwnedFrame,
     dirty: AtomicBool,
+    // Leaf lock: serializes dirty/map/membership changes with global accounting.
+    // Held only over atomic operations, never allocation, waking or sleeping.
+    counted_ext4: crate::sync::SpinLock<bool>,
     writable_maps: AtomicU32,
     last_access: AtomicU64,
+}
+
+/// Pages currently being copied back to ext4. Dropping the guard ends the
+/// count on success and on every error return.
+#[must_use]
+pub(super) struct WritebackGuard(());
+
+impl Drop for WritebackGuard {
+    fn drop(&mut self) {
+        WRITEBACK_PAGES.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl CachePage {
@@ -272,6 +413,7 @@ impl CachePage {
         Ok(Self {
             frame,
             dirty: AtomicBool::new(false),
+            counted_ext4: crate::sync::SpinLock::new(false),
             writable_maps: AtomicU32::new(0),
             last_access: AtomicU64::new(ACCESS_SEQ.fetch_add(1, Ordering::Relaxed)),
         })
@@ -382,14 +524,44 @@ impl CachePage {
     /// writable `MAP_SHARED` mapping made or found dirty.
     #[inline]
     pub(super) fn set_dirty(&self) {
-        self.dirty.store(true, Ordering::Release);
+        self.swap_dirty(true);
     }
 
     /// Atomically swap `dirty`, returning the previous value: writeback's
     /// clear, `vfs` only.
     #[inline]
     pub(super) fn swap_dirty(&self, val: bool) -> bool {
-        self.dirty.swap(val, Ordering::AcqRel)
+        self.with_dirty_accounting(|_| self.dirty.swap(val, Ordering::AcqRel))
+    }
+
+    fn contributes(&self, counted: bool) -> bool {
+        counted && (self.dirty.load(Ordering::Acquire) || self.writable_maps.load(Ordering::Acquire) > 0)
+    }
+
+    fn with_dirty_accounting<R>(&self, update: impl FnOnce(&mut bool) -> R) -> R {
+        let mut counted = self.counted_ext4.lock();
+        let before = self.contributes(*counted);
+        let result = update(&mut counted);
+        let after = self.contributes(*counted);
+        if before != after {
+            if after {
+                DIRTY_PAGES.fetch_add(1, Ordering::Relaxed);
+            } else {
+                DIRTY_PAGES.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
+        result
+    }
+
+    fn count_ext4(&self, counted: bool) {
+        self.with_dirty_accounting(|state| *state = counted);
+    }
+
+    #[must_use = "keep the guard alive throughout writeback"]
+    pub(super) fn begin_writeback(&self) -> WritebackGuard {
+        WRITEBACK_PAGES.fetch_add(1, Ordering::Relaxed);
+        self.swap_dirty(false);
+        WritebackGuard(())
     }
 
     /// How many `PRESENT | WRITABLE | PTE_SHARED` mappings the page has.
@@ -399,12 +571,13 @@ impl CachePage {
     }
 
     /// One more `PRESENT | WRITABLE | PTE_SHARED` mapping of this page.
-    /// Outside the ktests only [`MappedPage::map_writable`] calls it, with
-    /// [`set_dirty`](Self::set_dirty), and the [`WritableMap`] it returns
+    /// Outside the ktests only [`MappedPage::map_writable`] calls it, and the [`WritableMap`] it returns
     /// makes the matching [`dec_writable_maps`](Self::dec_writable_maps).
     #[inline]
     pub(super) fn inc_writable_maps(&self) {
-        self.writable_maps.fetch_add(1, Ordering::AcqRel);
+        self.with_dirty_accounting(|_| {
+            self.writable_maps.fetch_add(1, Ordering::AcqRel);
+        });
     }
 
     /// One `PRESENT | WRITABLE | PTE_SHARED` mapping of this page is gone.
@@ -426,9 +599,17 @@ impl CachePage {
     /// calls it, and the VM core drops one only after that flush.
     #[inline]
     pub(super) fn dec_writable_maps(&self) {
-        self.dirty.store(true, Ordering::Release);
-        let prev = self.writable_maps.fetch_sub(1, Ordering::AcqRel);
-        debug_assert!(prev > 0, "writable_maps underflow");
+        self.release_writable_map(true);
+    }
+
+    fn release_writable_map(&self, dirty: bool) {
+        self.with_dirty_accounting(|_| {
+            if dirty {
+                self.dirty.store(true, Ordering::Release);
+            }
+            let prev = self.writable_maps.fetch_sub(1, Ordering::AcqRel);
+            debug_assert!(prev > 0, "writable_maps underflow");
+        });
     }
 
     /// Copy the page's first `valid` bytes into `dst` and zero the rest of
@@ -456,6 +637,12 @@ impl CachePage {
             core::ptr::write_bytes(dst_ptr.add(valid), 0, PAGE_SIZE - valid);
         }
         self.touch();
+    }
+}
+
+impl Drop for CachePage {
+    fn drop(&mut self) {
+        self.count_ext4(false);
     }
 }
 
@@ -516,17 +703,16 @@ impl MappedPage {
         mapped_read_only(&*self.owner)
     }
 
-    /// Count one `PRESENT | WRITABLE | PTE_SHARED` mapping of the page: mark
-    /// it dirty and raise its writable-mapping count together, before the
+    /// Count one `PRESENT | WRITABLE | PTE_SHARED` mapping of the page: raise
+    /// its writable-mapping count (which contributes to dirty accounting), before the
     /// caller makes the PTE writable. The returned [`WritableMap`] lowers
     /// the count again when dropped, which the VM core does only after the
     /// PTE is cleared or made read-only and the TLB flushed (ARCHITECTURE
     /// section 5's unmap order). This is the one way to count a mapping.
     #[must_use = "dropping the guard uncounts the mapping at once"]
     pub(crate) fn map_writable(&self) -> WritableMap {
-        self.page.set_dirty();
         self.page.inc_writable_maps();
-        WritableMap { page: Arc::clone(&self.page) }
+        WritableMap { page: Arc::clone(&self.page), installed: true }
     }
 
     /// The inode's cached page itself (not a copy). Holding the `Arc` (a
@@ -558,22 +744,27 @@ impl MappedPage {
 /// One `PRESENT | WRITABLE | PTE_SHARED` user mapping of a cached page,
 /// counted in its `writable_maps` while the guard lives (#255).
 ///
-/// Only [`MappedPage::map_writable`] makes one, marking the page dirty and
-/// raising the count together; `Drop` lowers the count (which marks the
+/// Only [`MappedPage::map_writable`] makes one, raising the count; `Drop` lowers the count (which marks the
 /// page dirty first, #266). `Drop` can't know whether the PTE is gone and
 /// the TLB flushed, so the VM core keeps each guard beside its PTE and
 /// drops it only after clearing or downgrading the PTE and flushing
 /// (ARCHITECTURE section 5's unmap order). A `fork` that copies a
 /// writable shared PTE would count it again with a second guard of its
-/// own. `Drop` takes no lock (in the ktests, it takes the release-order
+/// own. `Drop` takes the counted_ext4 atomic-only leaf lock (in the ktests, it takes the release-order
 /// recorder's only while a test records).
 pub(crate) struct WritableMap {
     page: Arc<CachePage>,
+    installed: bool,
 }
 
 impl WritableMap {
+    /// Cancel a reservation whose writable PTE was never installed.
+    pub(crate) fn release_without_dirty(mut self) {
+        self.installed = false;
+    }
+
     /// The PTE's hardware `DIRTY` bit was found set: mark the page dirty.
-    /// (The guard marks it when made and when dropped as well, so this only
+    /// (The guard counts it while live and marks it when dropped, so this only
     /// says it sooner, for a walk that downgrades or clears the PTE, like
     /// `mprotect`'s.)
     pub(crate) fn note_pte_dirty(&self) {
@@ -583,7 +774,11 @@ impl WritableMap {
 
 impl Drop for WritableMap {
     fn drop(&mut self) {
-        self.page.dec_writable_maps();
+        if self.installed {
+            self.page.dec_writable_maps();
+        } else {
+            self.page.release_writable_map(false);
+        }
         crate::mm::user_vm::release_order::record(
             self.page.phys_frame().as_u64(),
             crate::mm::user_vm::release_order::Step::Released,
@@ -881,15 +1076,33 @@ pub(crate) mod ktest_files {
 pub struct PageCache {
     owner: CacheOwner,
     pages: BTreeMap<u64, Arc<CachePage>>,
+    clean_cursor: u64,
+    dirty_cursor: u64,
+    #[cfg(feature = "ktest")]
+    reclaim_visited: usize,
 }
 
 impl PageCache {
     pub fn new_ext4() -> Self {
-        Self { owner: CacheOwner::Ext4, pages: BTreeMap::new() }
+        Self {
+            owner: CacheOwner::Ext4,
+            pages: BTreeMap::new(),
+            clean_cursor: 0,
+            dirty_cursor: 0,
+            #[cfg(feature = "ktest")]
+            reclaim_visited: 0,
+        }
     }
 
     pub fn new_tmpfs(quota: Arc<QuotaCounter>) -> Self {
-        Self { owner: CacheOwner::Tmpfs(quota), pages: BTreeMap::new() }
+        Self {
+            owner: CacheOwner::Tmpfs(quota),
+            pages: BTreeMap::new(),
+            clean_cursor: 0,
+            dirty_cursor: 0,
+            #[cfg(feature = "ktest")]
+            reclaim_visited: 0,
+        }
     }
 
     #[inline]
@@ -920,6 +1133,7 @@ impl PageCache {
         }
         match &self.owner {
             CacheOwner::Ext4 => {
+                page.count_ext4(true);
                 EXT4_CACHED_PAGES.fetch_add(1, Ordering::Relaxed);
                 TOTAL_CACHED_PAGES.fetch_add(1, Ordering::Relaxed);
             }
@@ -928,6 +1142,7 @@ impl PageCache {
                     return Err(VfsError::NoSpc);
                 }
                 TOTAL_CACHED_PAGES.fetch_add(1, Ordering::Relaxed);
+                SHMEM_PAGES.fetch_add(1, Ordering::Relaxed);
             }
             CacheOwner::Detached => {
                 if !DETACHED_QUOTA.try_reserve_pages(1) {
@@ -1159,6 +1374,9 @@ impl PageCache {
     /// last page's tail.
     fn drop_from(&mut self, start_page: u64) {
         let removed = self.pages.split_off(&start_page);
+        for page in removed.values() {
+            page.count_ext4(false);
+        }
         self.release_accounting(removed.len());
     }
 
@@ -1187,33 +1405,64 @@ impl PageCache {
     }
 
     /// Collect `(page_index, Arc<CachePage>)` in ascending order for all dirty pages.
-    pub fn collect_dirty(&self) -> Vec<(u64, Arc<CachePage>)> {
-        self.pages.iter().filter(|(_, p)| p.is_dirty()).map(|(&idx, p)| (idx, Arc::clone(p))).collect()
+    pub fn collect_dirty(&self) -> Result<Vec<(u64, Arc<CachePage>)>, VfsError> {
+        let mut out = Vec::new();
+        // Writable-map changes can dirty pages without Lock 5. Reserve for
+        // every page so the collection cannot grow infallibly mid-snapshot.
+        reclaim_reserve(&mut out, self.pages.len())?;
+        out.extend(self.pages.iter().filter(|(_, p)| p.is_dirty()).map(|(&idx, p)| (idx, Arc::clone(p))));
+        Ok(out)
     }
 
-    /// Collect clean `ext4` eviction candidates (`Arc::strong_count == 1 && !is_dirty()`)
-    /// sorted oldest `last_access` first.
+    /// Inspect at most one batch, resuming after the previous batch. Sorting
+    /// only this window retains local age preference without a full-cache scan.
     pub fn evict_clean_oldest(&mut self, max_evict: usize) -> usize {
         if !matches!(self.owner, CacheOwner::Ext4) || max_evict == 0 {
             return 0;
         }
-        let mut candidates: Vec<(u64, u64)> = self
-            .pages
-            .iter()
-            .filter(|(_, p)| !p.is_dirty() && Arc::strong_count(p) == 1)
-            .map(|(&idx, p)| (p.last_access(), idx))
-            .collect();
-        candidates.sort_unstable();
-        let mut evicted = 0usize;
-        for (_, idx) in candidates.into_iter().take(max_evict) {
-            if self.pages.remove(&idx).is_some() {
-                evicted += 1;
+        let mut candidates = Vec::new();
+        let budget = self.pages.len().min(RECLAIM_BATCH_PAGES);
+        if reclaim_reserve(&mut candidates, budget).is_err() {
+            return 0;
+        }
+        if self.pages.range(self.clean_cursor..).next().is_none() {
+            self.clean_cursor = 0;
+        }
+        for (&idx, p) in self.pages.range(self.clean_cursor..).take(budget) {
+            #[cfg(feature = "ktest")]
+            {
+                self.reclaim_visited += 1;
+            }
+            self.clean_cursor = idx.saturating_add(1);
+            if !p.is_dirty() && Arc::strong_count(p) == 1 {
+                candidates.push((p.last_access(), idx));
             }
         }
-        if evicted > 0 {
-            self.release_accounting(evicted);
+        candidates.sort_unstable();
+        candidates.into_iter().take(max_evict).map(|(_, idx)| self.evict_if_clean_unpinned(&[idx])).sum()
+    }
+
+    /// Bounded reclaim writeback snapshot: pins and writable mappings cannot
+    /// be evicted, so do not spend the writeback quota on them. Fsync still
+    /// uses the complete snapshot, including mapped pages.
+    pub(super) fn collect_dirty_batch(&mut self, max_pages: usize) -> Result<Vec<(u64, Arc<CachePage>)>, VfsError> {
+        let budget = self.pages.len().min(RECLAIM_BATCH_PAGES);
+        let mut out = Vec::new();
+        reclaim_reserve(&mut out, budget)?;
+        if self.pages.range(self.dirty_cursor..).next().is_none() {
+            self.dirty_cursor = 0;
         }
-        evicted
+        for (&idx, p) in self.pages.range(self.dirty_cursor..).take(budget) {
+            #[cfg(feature = "ktest")]
+            {
+                self.reclaim_visited += 1;
+            }
+            self.dirty_cursor = idx.saturating_add(1);
+            if p.is_dirty() && Arc::strong_count(p) == 1 && p.writable_maps() == 0 && out.len() < max_pages {
+                out.push((idx, Arc::clone(p)));
+            }
+        }
+        Ok(out)
     }
 
     /// Evict specific clean pages if still `!is_dirty() && Arc::strong_count == 1`.
@@ -1240,6 +1489,9 @@ impl PageCache {
     /// in [`DETACHED_QUOTA`].
     pub fn commit_detached(&mut self, extra_pages: Vec<(u64, Arc<CachePage>)>) {
         debug_assert!(matches!(self.owner, CacheOwner::Ext4));
+        for page in self.pages.values() {
+            page.count_ext4(false);
+        }
         let existing = self.pages.len();
         let added = extra_pages.len();
         if existing > 0 {
@@ -1265,6 +1517,7 @@ impl PageCache {
                 EXT4_CACHED_PAGES.fetch_sub(count, Ordering::Relaxed);
             }
             CacheOwner::Tmpfs(quota) => {
+                SHMEM_PAGES.fetch_sub(count, Ordering::Relaxed);
                 quota.release_pages(count);
             }
             CacheOwner::Detached => {
@@ -1277,6 +1530,9 @@ impl PageCache {
 
 impl Drop for PageCache {
     fn drop(&mut self) {
+        for page in self.pages.values() {
+            page.count_ext4(false);
+        }
         let count = self.pages.len();
         if count > 0 {
             self.release_accounting(count);
@@ -1320,6 +1576,165 @@ impl Drop for DetachedQuotaGuard {
     }
 }
 
+// Dirty writeback needs heap headroom for ext4plus and block-cache metadata.
+pub(super) const WRITEBACK_RESERVE_FRAMES: usize = 256;
+
+const RECLAIM_BATCH_PAGES: usize = 256;
+
+const RECLAIM_INTERVAL_NS: u64 = 100_000_000;
+const RECLAIM_MAX_BACKOFF_NS: u64 = 5_000_000_000;
+static RECLAIM_WAIT: crate::sched::WaitQueue<true> = crate::sched::WaitQueue::new_retained();
+static RECLAIM_WAKE: AtomicBool = AtomicBool::new(false);
+static RECLAIM_NOT_BEFORE: AtomicU64 = AtomicU64::new(0);
+
+/// CPU 0's timer checks pressure every 100 ms without scheduling an idle
+/// worker. With LOW_MEM clear, it produces no `switch` trace events while
+/// the shell prints the boot trace. `wake_one` keeps its buffer; the live worker
+/// owns the thread, so this wake neither allocates nor frees in IRQ context.
+pub fn reclaim_tick(tick: u64) {
+    if !cfg!(feature = "ktest") && tick.is_multiple_of(RECLAIM_INTERVAL_NS / 1_000_000) {
+        wake_reclaimd();
+    }
+}
+
+/// Notify kreclaimd from a sleep-safe point, with no lock numbered 3–10.
+/// Explicit wakes respect no-progress backoff just as timer wakes do.
+pub fn wake_reclaimd() {
+    if frame::LOW_MEM.load(Ordering::Acquire) && crate::time::now_ns() >= RECLAIM_NOT_BEFORE.load(Ordering::Acquire) {
+        RECLAIM_WAKE.store(true, Ordering::Release);
+        RECLAIM_WAIT.wake_one();
+    }
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) static RECLAIM_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+/// Fault retry: reclaim toward the free-frame high watermark using only
+/// clean eviction. Dirty writeback may allocate infallibly and is left to
+/// preflight and kreclaimd. Searches a full cursor cycle before giving up
+/// on clean pages behind dirty or pinned windows.
+/// The caller holds no lock numbered 3–10; Lock 1 is permitted.
+pub fn reclaim_for_memory() -> usize {
+    reclaim_to_free_frames_mode(high_watermark(), false)
+}
+
+pub fn high_watermark() -> usize {
+    (frame::usable_frames() / 32).max(2 * frame::low_mem_threshold())
+}
+
+fn reclaim_to_free_frames(high: usize) -> usize {
+    reclaim_to_free_frames_mode(high, true)
+}
+
+fn reclaim_to_free_frames_mode(high: usize, writeback: bool) -> usize {
+    #[cfg(feature = "ktest")]
+    RECLAIM_CALLS.fetch_add(1, Ordering::Relaxed);
+    let mut reclaimed = 0;
+    // An empty window is not proof that the whole cache is unreclaimable:
+    // a dirty/pinned prefix may hide clean pages needed by a failed fault.
+    // One extra window covers a cursor initially near the end of an inode.
+    let mut empty_windows = ext4_cached_pages().div_ceil(RECLAIM_BATCH_PAGES) + 1;
+    loop {
+        let free = frame::free_frames();
+        if free >= high {
+            break;
+        }
+        let cached = ext4_cached_pages();
+        if cached == 0 {
+            break;
+        }
+        reclaim_ext4_to_target_mode(cached.saturating_sub(high - free), writeback);
+        let progress = cached.saturating_sub(ext4_cached_pages());
+        reclaimed += progress;
+        if progress == 0 {
+            // Background/preflight passes can resume on their next wake.
+            // Fault retry must search past a non-reclaimable prefix now.
+            if writeback {
+                break;
+            }
+            empty_windows -= 1;
+            if empty_windows == 0 {
+                break;
+            }
+        } else {
+            empty_windows = ext4_cached_pages().div_ceil(RECLAIM_BATCH_PAGES) + 1;
+        }
+    }
+    reclaimed
+}
+
+/// Start the free-memory worker after mounting. The normal kernel owns the
+/// detached thread for its lifetime; ktests drive bounded passes explicitly
+/// so allocator exhaustion tests cannot race a background allocation.
+pub fn start_reclaimd() {
+    if !cfg!(feature = "ktest") {
+        if RECLAIM_WAIT.reserve_waiter().is_err() {
+            log::warn!(target: "mm", "could not reserve kreclaimd waiter");
+            return;
+        }
+        spawn_reclaimd(|| crate::sched::spawn("kreclaimd", reclaim_loop));
+    }
+}
+
+fn spawn_reclaimd(start: impl FnOnce() -> Result<crate::sched::JoinHandle, crate::sched::SpawnError>) {
+    match start() {
+        Ok(_) => log::info!(target: "mm", "kreclaimd spawned"),
+        Err(error) => log::warn!(target: "mm", "could not spawn kreclaimd: {error}"),
+    }
+}
+
+fn reclaim_delay(previous: u64, reclaimed: usize) -> u64 {
+    if reclaimed == 0 { (previous * 2).min(RECLAIM_MAX_BACKOFF_NS) } else { RECLAIM_INTERVAL_NS }
+}
+
+fn reclaim_wake_ready(now: u64) -> bool {
+    now >= RECLAIM_NOT_BEFORE.load(Ordering::Acquire) && RECLAIM_WAKE.swap(false, Ordering::AcqRel)
+}
+
+fn reclaim_loop() {
+    let mut interval = RECLAIM_INTERVAL_NS;
+    loop {
+        RECLAIM_WAIT.wait_until(|| reclaim_wake_ready(crate::time::now_ns()));
+        interval = reclaim_step(crate::time::now_ns(), interval);
+    }
+}
+
+fn reclaim_step(now: u64, interval: u64) -> u64 {
+    if now < RECLAIM_NOT_BEFORE.load(Ordering::Acquire) || !frame::LOW_MEM.swap(false, Ordering::AcqRel) {
+        return interval;
+    }
+    let progress = reclaim_to_free_frames(high_watermark());
+    if progress > 0 {
+        RECLAIM_PASSES.fetch_add(1, Ordering::Relaxed);
+        RECLAIM_FREED.fetch_add(progress, Ordering::Relaxed);
+    }
+    // A bounded window may contain only pinned pages. Keep the request
+    // pending until the high watermark is reached, including when nobody
+    // allocates again. The timer still observes NOT_BEFORE, so a pinned
+    // cache backs off instead of spinning.
+    if frame::free_frames() < high_watermark() {
+        frame::LOW_MEM.store(true, Ordering::Release);
+    }
+    let interval = reclaim_delay(interval, progress);
+    RECLAIM_NOT_BEFORE.store(now.saturating_add(interval), Ordering::Release);
+    interval
+}
+
+pub(crate) static RECLAIM_PASSES: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static RECLAIM_FREED: AtomicUsize = AtomicUsize::new(0);
+pub(crate) static FAULT_RETRIES: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(feature = "ktest")]
+static FAIL_RECLAIM_RESERVE: AtomicUsize = AtomicUsize::new(0);
+
+pub(super) fn reclaim_reserve<T>(out: &mut Vec<T>, additional: usize) -> Result<(), VfsError> {
+    #[cfg(feature = "ktest")]
+    if FAIL_RECLAIM_RESERVE.try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_sub(1)) == Ok(1) {
+        return Err(VfsError::NoMem);
+    }
+    out.try_reserve(additional).map_err(|_| VfsError::NoMem)
+}
+
 /// Soft global reclaim for `ext4` `PageCache` frames when above the soft
 /// limit ([`EXT4_SOFT_LIMIT_PAGES`]).
 ///
@@ -1327,6 +1742,10 @@ impl Drop for DetachedQuotaGuard {
 /// `ext4` filesystem's live inodes under its Lock 6, released, then takes
 /// 4 -> 5 -> 6 -> 7 -> 8 per inode), with interrupts enabled.
 pub fn maybe_reclaim_ext4_pages() {
+    wake_reclaimd();
+    if frame::free_frames() < frame::low_mem_threshold() {
+        reclaim_to_free_frames(high_watermark());
+    }
     let soft = ext4_soft_limit();
     if EXT4_CACHED_PAGES.load(Ordering::Relaxed) <= soft {
         HARD_LIMIT_WARNED.store(false, Ordering::Release);
@@ -1338,6 +1757,10 @@ pub fn maybe_reclaim_ext4_pages() {
 /// Reclaim unpinned `ext4` `PageCache` frames down to `target_pages`. Same
 /// precondition as [`maybe_reclaim_ext4_pages`].
 pub fn reclaim_ext4_to_target(target_pages: usize) {
+    reclaim_ext4_to_target_mode(target_pages, true);
+}
+
+fn reclaim_ext4_to_target_mode(target_pages: usize, writeback: bool) {
     if EXT4_CACHED_PAGES.load(Ordering::Relaxed) <= target_pages {
         return;
     }
@@ -1357,8 +1780,16 @@ pub fn reclaim_ext4_to_target(target_pages: usize) {
         inode.reclaim_clean_pages(excess);
     }
 
+    // ext4plus and the block cache allocate infallibly during writeback.
+    // A failed fault must only evict clean pages, even if pass 1 freed RAM.
+    if !writeback {
+        return;
+    }
     // Pass 2: if still over target, flush dirty ext4 pages and evict if unpinned.
     for inode in &inodes {
+        if frame::free_frames() < WRITEBACK_RESERVE_FRAMES {
+            break;
+        }
         let cur = EXT4_CACHED_PAGES.load(Ordering::Relaxed);
         if cur <= target_pages {
             return;
@@ -1964,7 +2395,7 @@ crate::ktest!(
         kassert_eq!(q.used_bytes(), 3 * PAGE_SIZE + 1);
         drop(q); // with those still reserved: the leak's line
         let mut g = DetachedQuotaGuard::new();
-        kassert_eq!(g.try_reserve(DETACHED_QUOTA_PAGES + 1).err(), Some(VfsError::NoSpc));
+        kassert_eq!(g.try_reserve(DETACHED_QUOTA.limit_bytes() / PAGE_SIZE + 1).err(), Some(VfsError::NoSpc));
         Ok(())
     }
 );
@@ -1975,10 +2406,10 @@ crate::ktest!(
         // dirty pages back) before it runs. Reclaim reaches the file through
         // its filesystem in `EXT4_FILESYSTEMS` (each one's live inodes); the
         // mount in `TABLES` is only for opening it by path. The limits in
-        // force outside this test: 32 MiB soft, twice that hard.
+        // force outside this test scale with RAM, with 32/64 MiB floors.
         crate::kassert_eq!(EXT4_SOFT_LIMIT_PAGES * PAGE_SIZE, 32 << 20);
         crate::kassert_eq!(EXT4_HARD_LIMIT_PAGES, 2 * EXT4_SOFT_LIMIT_PAGES);
-        use crate::vfs::{EXT4_FILESYSTEMS, TABLES, ext4};
+        use crate::vfs::{TABLES, ext4};
         use crate::{kassert, kassert_eq};
         use lumen_bcache::BlockCache;
         use lumen_vfs::{FileSystem, OpenFlags, mkdir_at, open_inode, unlink_at};
@@ -1991,10 +2422,9 @@ crate::ktest!(
         let fs = ext4::Ext4FileSystem::mount(Arc::clone(&bcache), devid, false).map_err(|_| "mount")?;
         let mp = mkdir_at(&TABLES, None, b"/tmp/soft_limit_mnt", 0o755, 0).map_err(|_| "mkdir mnt")?;
         let (mp_dev, mp_ino) = (mp.dev_id(), mp.ino());
-        EXT4_FILESYSTEMS.lock().push(Arc::clone(&fs));
         TABLES.mount(mp, "/tmp/soft_limit_mnt", Arc::clone(&fs) as Arc<dyn FileSystem>).map_err(|_| "mount")?;
 
-        let result = (|| -> Result<(), &'static str> {
+        let result = with_reclaim_visible(&fs, || -> Result<(), &'static str> {
             let (f, _) = open_inode(
                 &TABLES,
                 None,
@@ -2029,10 +2459,666 @@ crate::ktest!(
             kassert_eq!(f.read_at(0, &mut back).map_err(|_| "read back")?, data.len());
             kassert_eq!(back, data); // the dirty pages were written, not dropped
             Ok(())
-        })();
+        });
         let umounted = TABLES.umount(mp_dev, mp_ino).map(drop).map_err(|_| "umount");
-        EXT4_FILESYSTEMS.lock().retain(|e| e.dev_id() != devid);
         let unlinked = unlink_at(&TABLES, None, b"/tmp/soft_limit_mnt", true).map(drop).map_err(|_| "rmdir mnt");
         result.and(umounted).and(unlinked)
+    }
+);
+
+#[cfg(feature = "ktest")]
+pub(super) fn with_reclaim_visible<T>(fs: &Arc<super::ext4::Ext4FileSystem>, run: impl FnOnce() -> T) -> T {
+    super::EXT4_FILESYSTEMS.lock().push(Arc::clone(fs));
+    let result = run();
+    super::EXT4_FILESYSTEMS.lock().retain(|entry| !Arc::ptr_eq(entry, fs));
+    result
+}
+
+#[cfg(feature = "ktest")]
+struct SharedQuotaHold(usize);
+#[cfg(feature = "ktest")]
+impl Drop for SharedQuotaHold {
+    fn drop(&mut self) {
+        SHARED_TMPFS_QUOTA.release_bytes(self.0);
+    }
+}
+
+crate::ktest!(
+    fn pressure_shared_quota_rolls_back_mount_and_releases_bytes() {
+        use crate::{kassert, kassert_eq};
+        let before = SHARED_TMPFS_QUOTA.used_bytes();
+        let reserve = SHARED_TMPFS_QUOTA.limit_bytes() - before - 100;
+        kassert!(SHARED_TMPFS_QUOTA.try_reserve_bytes(reserve));
+        let held = SharedQuotaHold(reserve);
+        let a = QuotaCounter::for_mount("ktest", DevId::makedev(0, 240), 200);
+        let b = QuotaCounter::for_mount("ktest", DevId::makedev(0, 241), 200);
+        kassert!(a.try_reserve_bytes(60));
+        kassert!(!b.try_reserve_bytes(41));
+        kassert_eq!(b.used_bytes(), 0);
+        kassert_eq!(SHARED_TMPFS_QUOTA.used_bytes(), before + reserve + 60);
+        kassert!(b.try_reserve_bytes(40));
+        kassert!(!a.try_reserve_bytes(1));
+        let memfd = QuotaCounter::for_memfd();
+        kassert!(!memfd.try_reserve_bytes(1));
+        kassert_eq!(memfd.used_bytes(), 0);
+        kassert_eq!(a.used_bytes(), 60);
+        a.release_bytes(60);
+        kassert!(memfd.try_reserve_bytes(60));
+        memfd.release_bytes(60);
+        kassert!(b.try_reserve_bytes(60));
+        b.release_bytes(100);
+        drop(held);
+        kassert_eq!(SHARED_TMPFS_QUOTA.used_bytes(), before);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_dirty_writeback_and_shmem_accounting() {
+        use crate::kassert_eq;
+        let base = memory_counters();
+        let expect = |d, w, s| -> Result<(), &'static str> {
+            kassert_eq!(
+                memory_counters(),
+                MemoryCounters { dirty: base.dirty + d, writeback: base.writeback + w, shmem: base.shmem + s }
+            );
+            Ok(())
+        };
+        let mut cache = PageCache::new_ext4();
+        let page = Arc::new(CachePage::new_zeroed().map_err(|_| "frame")?);
+        page.set_dirty();
+        cache.insert_new(0, Arc::clone(&page)).map_err(|_| "insert")?;
+        page.set_dirty(); // repeated dirtying counts once
+        expect(1, 0, 0)?;
+        {
+            let _writeback = page.begin_writeback();
+            expect(0, 1, 0)?;
+            page.set_dirty(); // a failed write or a concurrent unmap
+        }
+        expect(1, 0, 0)?;
+        page.inc_writable_maps();
+        {
+            let _writeback = page.begin_writeback();
+            expect(1, 1, 0)?;
+        }
+        page.dec_writable_maps();
+        expect(1, 0, 0)?;
+        cache.remove_from(0); // a pinned truncated page no longer contributes
+        kassert_eq!(memory_counters(), base);
+        page.set_dirty();
+        drop(page);
+        let mut tmp = PageCache::new_tmpfs(Arc::new(QuotaCounter::new_pages("ktest", 1)));
+        tmp.map_page(0, PAGE_SIZE as u64, CachePage::new_zeroed).map_err(|_| "tmp page")?;
+        expect(0, 0, 1)?;
+        drop(tmp);
+        kassert_eq!(memory_counters(), base);
+        let mut memfd = PageCache::new_tmpfs(Arc::new(QuotaCounter::for_memfd()));
+        memfd.map_page(0, PAGE_SIZE as u64, CachePage::new_zeroed).map_err(|_| "memfd page")?;
+        expect(0, 0, 1)?;
+        drop(memfd);
+        kassert_eq!(memory_counters(), base);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaim_keeps_pinned_pages_and_writes_dirty_pages() {
+        use crate::{kassert, kassert_eq};
+        let mnt = ktest_files::fault_ext4(242)?;
+        with_reclaim_visible(&mnt.fs, || {
+            let data = ktest_files::pattern(3 * PAGE_SIZE, 17);
+            let file = ktest_files::file(&mnt.root, "pressure", &data)?;
+            let pin = mmap_page(&file, 0).map_err(|_| "pin")?;
+            file.sync(false).map_err(|_| "sync")?;
+            let cache = page_cache_lock(&*file).ok_or("cache")?;
+            let reclaimable = reclaimable_pages();
+            kassert!(reclaimable >= 2);
+            file.write_at(PAGE_SIZE as u64, b"x").map_err(|_| "dirty")?;
+            kassert_eq!(reclaimable_pages(), reclaimable - 1);
+            kassert!(reclaim_to_free_frames(usize::MAX) >= 2);
+            kassert_eq!(cache.lock().len(), 1);
+            kassert!(Arc::ptr_eq(cache.lock().get(0).ok_or("pinned")?, pin.page()));
+            drop(pin);
+            kassert!(reclaim_to_free_frames(usize::MAX) >= 1);
+            kassert_eq!(cache.lock().len(), 0);
+            let mut expected = data;
+            expected[PAGE_SIZE] = b'x';
+            kassert_eq!(ktest_files::read(&file, 0, expected.len())?, expected);
+            Ok(())
+        })
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaim_backoff_is_bounded_and_resets_on_progress() {
+        use crate::kassert_eq;
+        let mut delay = RECLAIM_INTERVAL_NS;
+        for expected in [200, 400, 800, 1600, 3200, 5000, 5000] {
+            delay = reclaim_delay(delay, 0);
+            kassert_eq!(delay, expected * 1_000_000);
+        }
+        kassert_eq!(reclaim_delay(delay, 1), RECLAIM_INTERVAL_NS);
+        let saved = RECLAIM_NOT_BEFORE.swap(5000, Ordering::AcqRel);
+        let wake = RECLAIM_WAKE.swap(true, Ordering::AcqRel);
+        let before = reclaim_wake_ready(4999);
+        let at = reclaim_wake_ready(5000);
+        let consumed = reclaim_wake_ready(5001);
+        RECLAIM_NOT_BEFORE.store(saved, Ordering::Release);
+        RECLAIM_WAKE.store(wake, Ordering::Release);
+        kassert_eq!((before, at, consumed), (false, true, false));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_boot_limits_follow_usable_ram() {
+        use crate::kassert_eq;
+        let f = frame::usable_frames();
+        kassert_eq!(default_ext4_limits(), (ext4_soft_limit(), EXT4_HARD_LIMIT.load(Ordering::Relaxed)));
+        kassert_eq!(scaled(8, TMPFS_DEFAULT_QUOTA_PAGES) * PAGE_SIZE, tmpfs_default_quota_bytes());
+        kassert_eq!(ext4_soft_limit(), ext4_limits_for_frames(f).0);
+        kassert_eq!(EXT4_HARD_LIMIT.load(Ordering::Relaxed), ext4_limits_for_frames(f).1);
+        kassert_eq!(tmpfs_default_quota_bytes(), (f / 8).max(8192) * PAGE_SIZE);
+        kassert_eq!(DETACHED_QUOTA.limit_bytes(), (f / 16).max(8192) * PAGE_SIZE);
+        kassert_eq!(SHARED_TMPFS_QUOTA.limit_bytes(), (f / 4).max(24576) * PAGE_SIZE);
+        set_ext4_limits_for_test(Some((1, 2)));
+        let changed = (ext4_soft_limit(), EXT4_HARD_LIMIT.load(Ordering::Relaxed));
+        set_ext4_limits_for_test(None);
+        kassert_eq!(changed, (1, 2));
+        kassert_eq!(ext4_soft_limit(), ext4_limits_for_frames(f).0);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaimd_wakes_from_sleep_safe_point() {
+        RECLAIM_WAIT.reserve_waiter().map_err(|_| "reserve waiter")?;
+        use crate::{kassert, kassert_eq};
+        let _state = PressureState::save();
+        RECLAIM_WAKE.store(false, Ordering::Release);
+        RECLAIM_NOT_BEFORE.store(0, Ordering::Release);
+        frame::LOW_MEM.store(true, Ordering::Release);
+        let entered = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicBool::new(false));
+        let (thread_entered, thread_done) = (Arc::clone(&entered), Arc::clone(&done));
+        let worker = crate::sched::spawn("ktest-reclaim", move || {
+            RECLAIM_WAIT.wait_until(|| {
+                thread_entered.store(true, Ordering::Release);
+                reclaim_wake_ready(crate::time::now_ns())
+            });
+            thread_done.store(true, Ordering::Release);
+        })
+        .map_err(|_| "spawn")?;
+        while !entered.load(Ordering::Acquire) {
+            crate::sched::yield_now();
+        }
+        kassert!(!done.load(Ordering::Acquire));
+        wake_reclaimd();
+        worker.join();
+        kassert!(done.load(Ordering::Acquire));
+        kassert_eq!(RECLAIM_WAKE.load(Ordering::Acquire), false);
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+struct PressureState(bool, bool, u64);
+#[cfg(feature = "ktest")]
+impl PressureState {
+    fn save() -> Self {
+        Self(
+            frame::LOW_MEM.load(Ordering::Acquire),
+            RECLAIM_WAKE.load(Ordering::Acquire),
+            RECLAIM_NOT_BEFORE.load(Ordering::Acquire),
+        )
+    }
+}
+#[cfg(feature = "ktest")]
+impl Drop for PressureState {
+    fn drop(&mut self) {
+        frame::LOW_MEM.store(self.0, Ordering::Release);
+        RECLAIM_WAKE.store(self.1, Ordering::Release);
+        RECLAIM_NOT_BEFORE.store(self.2, Ordering::Release);
+    }
+}
+
+crate::ktest!(
+    fn pressure_reclaim_step_gates_and_backs_off() {
+        use crate::{kassert, kassert_eq};
+        let _state = PressureState::save();
+        let _usable = frame::override_usable_frames(1024);
+        kassert_eq!(high_watermark(), 2048);
+        RECLAIM_NOT_BEFORE.store(0, Ordering::Release);
+        frame::LOW_MEM.store(false, Ordering::Release);
+        RECLAIM_WAKE.store(false, Ordering::Release);
+        wake_reclaimd();
+        kassert!(!RECLAIM_WAKE.load(Ordering::Acquire));
+        let calls = RECLAIM_CALLS.load(Ordering::Relaxed);
+        kassert_eq!(reclaim_step(100, 10), 10);
+        kassert_eq!(RECLAIM_CALLS.load(Ordering::Relaxed), calls);
+        RECLAIM_NOT_BEFORE.store(u64::MAX, Ordering::Release);
+        frame::LOW_MEM.store(true, Ordering::Release);
+        wake_reclaimd();
+        kassert!(!RECLAIM_WAKE.load(Ordering::Acquire));
+        kassert_eq!(reclaim_step(100, 10), 10);
+        kassert!(frame::LOW_MEM.load(Ordering::Acquire));
+        RECLAIM_NOT_BEFORE.store(100, Ordering::Release);
+        kassert_eq!(reclaim_step(100, 10), 20);
+        kassert_eq!(RECLAIM_NOT_BEFORE.load(Ordering::Acquire), 120);
+        kassert!(!frame::LOW_MEM.load(Ordering::Acquire));
+        kassert_eq!(RECLAIM_CALLS.load(Ordering::Relaxed), calls + 1);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_quota_drop_and_real_tmpfs_shared_cap() {
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::FileSystem;
+        let before = SHARED_TMPFS_QUOTA.used_bytes();
+        {
+            let leaked = QuotaCounter::for_mount("leak test", DevId::makedev(0, 248), 10);
+            kassert!(leaked.try_reserve_bytes(10));
+        }
+        kassert_eq!(SHARED_TMPFS_QUOTA.used_bytes(), before);
+        let mount = super::tmpfs::Tmpfs::new(DevId::makedev(0, 249), 1024 * 1024);
+        let root = mount.root_inode();
+        let file = ktest_files::file(&root, "cap", b"")?;
+        kassert!(mount.used_bytes() + PAGE_SIZE < 1024 * 1024);
+        let mut log_buffer = alloc::vec![0; crate::klog::RING_BYTES];
+        let mut warnings = || {
+            let (n, _) = crate::klog::copy_recent(&mut log_buffer);
+            core::str::from_utf8(&log_buffer[..n]).unwrap().matches("WARN  vfs: shared tmpfs cap:").count()
+        };
+        let warning_base = warnings();
+        let fill = SHARED_TMPFS_QUOTA.limit_bytes() - SHARED_TMPFS_QUOTA.used_bytes();
+        kassert!(SHARED_TMPFS_QUOTA.try_reserve_bytes(fill));
+        let mut held = SharedQuotaHold(fill);
+        SHARED_CAP_WARNED.store(false, Ordering::Release);
+        kassert_eq!(file.write_at(0, b"x"), Err(VfsError::NoSpc));
+        kassert!(SHARED_CAP_WARNED.load(Ordering::Acquire));
+        kassert_eq!(warnings(), warning_base + 1);
+        kassert_eq!(file.write_at(0, b"x"), Err(VfsError::NoSpc));
+        kassert_eq!(warnings(), warning_base + 1);
+        let memfd = Arc::new(QuotaCounter::for_memfd());
+        let mut cache = PageCache::new_tmpfs(Arc::clone(&memfd));
+        let page = Arc::new(CachePage::new_zeroed().map_err(|_| "frame")?);
+        kassert_eq!(cache.insert_new(0, page), Err(VfsError::NoSpc));
+        kassert_eq!(memfd.used_bytes(), 0);
+        SHARED_TMPFS_QUOTA.release_bytes(PAGE_SIZE);
+        held.0 -= PAGE_SIZE;
+        kassert_eq!(file.write_at(0, b"x"), Ok(1));
+        file.truncate(0).map_err(|_| "truncate")?;
+        kassert!(SHARED_CAP_WARNED.load(Ordering::Acquire));
+        drop(held);
+        kassert_eq!(file.write_at(0, b"x"), Ok(1));
+        file.truncate(0).map_err(|_| "truncate")?;
+        kassert!(!SHARED_CAP_WARNED.load(Ordering::Acquire));
+        let fill = SHARED_TMPFS_QUOTA.limit_bytes() - SHARED_TMPFS_QUOTA.used_bytes();
+        kassert!(SHARED_TMPFS_QUOTA.try_reserve_bytes(fill));
+        let _held = SharedQuotaHold(fill);
+        kassert_eq!(file.write_at(0, b"x"), Err(VfsError::NoSpc));
+        kassert_eq!(warnings(), warning_base + 2);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_memfd_shared_cap_and_close() {
+        use super::tmpfs::{self, MemfdSealing};
+        use crate::linux::process::KernelFile;
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::FileSystem;
+
+        let before = SHARED_TMPFS_QUOTA.used_bytes();
+        let memfd_before = tmpfs::memfd_used_bytes();
+        let shmem_before = memory_counters().shmem;
+        let mount = tmpfs::Tmpfs::new(DevId::makedev(0, 250), 1024 * 1024);
+        let root = mount.root_inode();
+        let local = ktest_files::file(&root, "room", b"")?;
+        let inode = tmpfs::new_memfd(b"pressure", MemfdSealing::Sealed).map_err(|_| "memfd")?;
+        let memfd = KernelFile::new_memfd(inode).map_err(|_| "open memfd")?;
+        kassert!(tmpfs::memfd_used_bytes() > memfd_before); // inode and name
+        let inode_bytes = tmpfs::memfd_used_bytes();
+        // Reserve the rest synthetically, leaving exactly one real data page.
+        // Exercise the boot-sized cap without allocating a quarter of guest RAM.
+        let fill = SHARED_TMPFS_QUOTA.limit_bytes() - SHARED_TMPFS_QUOTA.used_bytes() - PAGE_SIZE;
+        kassert!(SHARED_TMPFS_QUOTA.try_reserve_bytes(fill));
+        let held = SharedQuotaHold(fill);
+        kassert_eq!(memfd.inode().write_at(0, b"x"), Ok(1));
+        kassert_eq!(tmpfs::memfd_used_bytes(), inode_bytes + PAGE_SIZE);
+        kassert_eq!(memory_counters().shmem, shmem_before + 1);
+        kassert_eq!(SHARED_TMPFS_QUOTA.used_bytes(), SHARED_TMPFS_QUOTA.limit_bytes());
+        kassert!(mount.used_bytes() + PAGE_SIZE < 1024 * 1024);
+        let result = memfd.inode().write_at(PAGE_SIZE as u64, b"y");
+        kassert_eq!(result, Err(VfsError::NoSpc));
+        kassert_eq!(result.map_err(|e| -(i64::from(e.to_errno()))), Err(-28)); // -ENOSPC
+        kassert_eq!(local.write_at(0, b"z"), Err(VfsError::NoSpc));
+        let charged = SHARED_TMPFS_QUOTA.used_bytes() - (tmpfs::memfd_used_bytes() - memfd_before);
+        drop(memfd); // last open description: both inode and data charges return
+        kassert_eq!(tmpfs::memfd_used_bytes(), memfd_before);
+        kassert_eq!(SHARED_TMPFS_QUOTA.used_bytes(), charged);
+        kassert_eq!(memory_counters().shmem, shmem_before);
+        kassert_eq!(local.write_at(0, b"z"), Ok(1));
+        drop(held);
+        drop(local);
+        drop(root);
+        drop(mount);
+        kassert_eq!(SHARED_TMPFS_QUOTA.used_bytes(), before);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_cancelled_writable_map_stays_clean() {
+        use crate::{kassert, kassert_eq};
+        let mnt = ktest_files::fault_ext4(247)?;
+        let file = ktest_files::file(&mnt.root, "cancel", b"data")?;
+        file.sync(false).map_err(|_| "sync")?;
+        let mapped = mmap_page(&file, 0).map_err(|_| "map")?;
+        let before = memory_counters().dirty;
+        kassert!(!mapped.page().is_dirty());
+        let guard = mapped.map_writable();
+        kassert_eq!(memory_counters().dirty, before + 1);
+        guard.release_without_dirty();
+        kassert!(!mapped.page().is_dirty());
+        kassert_eq!(mapped.page().writable_maps(), 0);
+        kassert_eq!(memory_counters().dirty, before);
+        drop(mapped.map_writable());
+        kassert!(mapped.page().is_dirty());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaim_failure_busy_meminfo_and_watermark() {
+        use crate::{kassert, kassert_eq};
+        let _state = PressureState::save();
+        let mnt = ktest_files::fault_ext4(246)?;
+        with_reclaim_visible(&mnt.fs, || {
+            let file = ktest_files::file(&mnt.root, "pressure", &ktest_files::pattern(4 * PAGE_SIZE, 23))?;
+            file.sync(false).map_err(|_| "sync")?;
+            let cache = page_cache_lock(&*file).ok_or("cache")?;
+            let baseline = reclaimable_pages();
+            {
+                let _busy = cache.lock();
+                kassert_eq!(reclaimable_pages(), baseline - 4);
+            }
+            {
+                let _usable = frame::override_usable_frames(1024);
+                kassert!(frame::free_frames() >= high_watermark());
+                kassert_eq!(reclaim_for_memory(), 0);
+                kassert_eq!(cache.lock().len(), 4);
+                let mut held = Vec::new();
+                held.try_reserve(frame::free_frames()).map_err(|_| "reserve held")?;
+                while frame::free_frames() > high_watermark() - 2 {
+                    held.push(frame::alloc_owned().ok_or("hold frame")?);
+                }
+                kassert!(reclaim_for_memory() >= 2);
+                kassert!(frame::free_frames() >= high_watermark());
+                kassert!(cache.lock().len() > 0);
+                drop(held);
+            }
+            // Refill the test file after the bounded pass.
+            let mut refill = [0; 4 * PAGE_SIZE];
+            file.read_at(0, &mut refill).map_err(|_| "refill")?;
+            struct Fail;
+            impl Drop for Fail {
+                fn drop(&mut self) {
+                    FAIL_RECLAIM_RESERVE.store(0, Ordering::Relaxed);
+                }
+            }
+            {
+                let _fail = Fail;
+                // Outer filesystem snapshot, Ext4FsInner snapshot, output reserve.
+                for nth in 1..=3 {
+                    FAIL_RECLAIM_RESERVE.store(nth, Ordering::Relaxed);
+                    let snapshot = super::snapshot_live_ext4_inodes();
+                    kassert_eq!(FAIL_RECLAIM_RESERVE.load(Ordering::Relaxed), 0);
+                    if nth == 1 || nth == 3 {
+                        kassert!(snapshot.is_empty());
+                    }
+                }
+                FAIL_RECLAIM_RESERVE.store(1, Ordering::Relaxed);
+                kassert_eq!(cache.lock().evict_clean_oldest(4), 0);
+                FAIL_RECLAIM_RESERVE.store(1, Ordering::Relaxed);
+                kassert!(matches!(cache.lock().collect_dirty(), Err(VfsError::NoMem)));
+                FAIL_RECLAIM_RESERVE.store(1, Ordering::Relaxed);
+                kassert_eq!(reclaim_to_free_frames(usize::MAX), 0);
+            }
+            // Raise the low threshold above free RAM: pre-read reclaim must work
+            // even though the cache is below its soft target.
+            let _usable = frame::override_usable_frames((frame::free_frames() + 8) * 64);
+            let passes = RECLAIM_PASSES.load(Ordering::Relaxed);
+            let freed = RECLAIM_FREED.load(Ordering::Relaxed);
+            RECLAIM_NOT_BEFORE.store(0, Ordering::Release);
+            frame::LOW_MEM.store(true, Ordering::Release);
+            kassert_eq!(reclaim_step(1000, RECLAIM_MAX_BACKOFF_NS), RECLAIM_INTERVAL_NS);
+            kassert!(RECLAIM_PASSES.load(Ordering::Relaxed) > passes);
+            kassert!(RECLAIM_FREED.load(Ordering::Relaxed) >= freed + 4);
+            kassert_eq!(cache.lock().len(), 0);
+            // Repopulate below the soft limit, then exercise the read preflight.
+            let mut byte = [0];
+            file.read_at(0, &mut byte).map_err(|_| "read")?;
+            kassert_eq!(cache.lock().len(), 1);
+            maybe_reclaim_ext4_pages();
+            kassert_eq!(cache.lock().len(), 0);
+            Ok(())
+        })
+    }
+);
+
+crate::ktest!(
+    fn pressure_dirty_reclaim_reserves_bound_and_exhaustion() {
+        use crate::{kassert, kassert_eq};
+        let _state = PressureState::save();
+        let mnt = ktest_files::fault_ext4(245)?;
+        let file = ktest_files::file(&mnt.root, "dirty-reserves", &ktest_files::pattern(3 * PAGE_SIZE, 41))?;
+        let inode = file.as_any().and_then(|a| a.downcast_ref::<super::ext4::Ext4Inode>()).ok_or("ext4")?;
+        let cache = page_cache_lock(&*file).ok_or("cache")?;
+        let dirty = || cache.lock().collect_dirty().map(|v| v.len()).map_err(|_| "dirty snapshot");
+        kassert_eq!(dirty()?, 3);
+        // Directly reach Ext4FsInner::snapshot_live, independently of other mounts.
+        FAIL_RECLAIM_RESERVE.store(1, Ordering::Relaxed);
+        let snapshot = mnt.fs.snapshot_live();
+        kassert!(matches!(snapshot, Err(VfsError::NoMem)));
+        for nth in 1..=2 {
+            FAIL_RECLAIM_RESERVE.store(nth, Ordering::Relaxed);
+            let evicted = inode.reclaim_dirty_pages(1);
+            let remaining = FAIL_RECLAIM_RESERVE.swap(0, Ordering::Relaxed);
+            kassert_eq!(remaining, 0);
+            kassert_eq!(evicted, 0);
+            kassert_eq!(dirty()?, 3);
+        }
+        kassert_eq!(inode.reclaim_dirty_pages(1), 1);
+        kassert_eq!(dirty()?, 2); // removing .take(max_evict) writes all three
+        with_reclaim_visible(&mnt.fs, || {
+            // Even with abundant RAM, a failed-fault pass never writes dirt.
+            reclaim_to_free_frames_mode(usize::MAX, false);
+            kassert_eq!(dirty()?, 2);
+            let mut held = Vec::new();
+            held.try_reserve(frame::free_frames()).map_err(|_| "hold reserve")?;
+            while let Some(frame) = frame::alloc_owned() {
+                held.push(frame);
+            }
+            let before = frame::free_frames();
+            let reclaimed = reclaim_for_memory();
+            let written = inode.reclaim_dirty_pages(1);
+            let after = frame::free_frames();
+            drop(held); // restore RAM before assertions or diagnostic allocation
+            kassert_eq!(before, 0);
+            kassert_eq!(reclaimed, 0);
+            kassert_eq!(written, 0);
+            kassert_eq!(after, 0);
+            kassert_eq!(dirty()?, 2);
+            Ok(())
+        })
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaimd_spawn_failure_is_nonfatal() {
+        let mut attempted = false;
+        spawn_reclaimd(|| {
+            attempted = true;
+            Err(crate::sched::SpawnError::NoMemory)
+        });
+        crate::kassert!(attempted);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaim_reservation_overflow_is_fallible() {
+        let mut buffer = Vec::<u8>::new();
+        crate::kassert_eq!(reclaim_reserve(&mut buffer, usize::MAX), Err(VfsError::NoMem));
+        crate::kassert!(buffer.is_empty());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_cache_budget_uses_ram_beyond_one_eighth() {
+        use crate::kassert_eq;
+        // Synthetic 4 GiB: 3968 MiB cache target, 128 MiB free headroom.
+        let frames = 4 * 1024 * 1024 * 1024usize / PAGE_SIZE;
+        kassert_eq!(ext4_limits_for_frames(frames), (frames - frames / 32, frames - frames / 64));
+        kassert_eq!(ext4_limits_for_frames(1024), (8192, 16384));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaim_scans_bounded_windows_and_advances() {
+        use crate::{kassert, kassert_eq};
+        let mut cache = PageCache::new_ext4();
+        for idx in 0..(3 * RECLAIM_BATCH_PAGES) as u64 {
+            let page = Arc::new(CachePage::new_zeroed().map_err(|_| "frame")?);
+            if idx < RECLAIM_BATCH_PAGES as u64 {
+                page.set_dirty();
+            }
+            cache.insert_new(idx, page).map_err(|_| "insert")?;
+        }
+        // Dirty prefix must not cause a scan of the entire cache; the next
+        // call must move past it, and pinned pages must survive that call.
+        let pin = Arc::clone(cache.pages.get(&(RECLAIM_BATCH_PAGES as u64)).ok_or("pin")?);
+        kassert_eq!(cache.evict_clean_oldest(1), 0);
+        kassert_eq!(cache.reclaim_visited, RECLAIM_BATCH_PAGES);
+        kassert_eq!(cache.evict_clean_oldest(1), 1);
+        kassert_eq!(cache.reclaim_visited, 2 * RECLAIM_BATCH_PAGES);
+        kassert!(cache.pages.contains_key(&(RECLAIM_BATCH_PAGES as u64)));
+        drop(pin);
+        let dirty = cache.collect_dirty_batch(1).map_err(|_| "snapshot")?;
+        kassert_eq!(dirty.len(), 1);
+        kassert_eq!(cache.reclaim_visited, 3 * RECLAIM_BATCH_PAGES);
+        drop(dirty);
+        kassert_eq!(cache.dirty_count(), RECLAIM_BATCH_PAGES);
+        // The next dirty window advances across clean pages, also bounded.
+        kassert!(cache.collect_dirty_batch(1).map_err(|_| "snapshot")?.is_empty());
+        kassert_eq!(cache.reclaim_visited, 4 * RECLAIM_BATCH_PAGES);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaimd_wait_cycles_do_not_allocate() {
+        use crate::{kassert, kassert_eq};
+        let queue = crate::sched::WaitQueue::new_retained();
+        queue.reserve_waiter().map_err(|_| "reserve waiter")?;
+        let (buffer, capacity) = queue.waiter_buffer();
+        kassert!(capacity >= 1);
+        for _ in 0..8 {
+            // A real block/deadline/forget cycle, not an already-ready wait.
+            let ready = queue.wait_until_or_deadline(crate::time::now_ns() + 1_000_000, || false);
+            kassert!(!ready);
+            // Inspect before the next wait: freeing and then allocating at
+            // the same address must not hide a regression in forget().
+            // Keep other threads' heap allocations available while blocked.
+            let (after_buffer, after_capacity) = queue.waiter_buffer();
+            kassert!(after_capacity >= 1);
+            kassert_eq!(after_capacity, capacity);
+            kassert_eq!(after_buffer, buffer);
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaim_rearms_until_dirty_suffix_after_backoff() {
+        use crate::{kassert, kassert_eq};
+        let _state = PressureState::save();
+        let mnt = ktest_files::fault_ext4(244)?;
+        let prefix = 2 * RECLAIM_BATCH_PAGES + 1;
+        let file = ktest_files::file(&mnt.root, "pinned-prefix", b"")?;
+        // Only the suffix needs disk blocks. The pinned prefix is synthetic
+        // cached data inside a sparse file, so this uses the small test disk.
+        file.truncate(((prefix + 1) * PAGE_SIZE) as u64).map_err(|_| "truncate")?;
+        let cache = page_cache_lock(&*file).ok_or("cache")?;
+        let mut pins = Vec::new();
+        {
+            let mut pages = cache.lock();
+            for idx in 0..=prefix {
+                let page = Arc::new(CachePage::new_zeroed().map_err(|_| "frame")?);
+                page.set_dirty();
+                if idx < prefix {
+                    pins.push(Arc::clone(&page));
+                }
+                pages.insert_new(idx as u64, page).map_err(|_| "insert")?;
+            }
+        }
+        with_reclaim_visible(&mnt.fs, || {
+            let _usable = frame::override_usable_frames((frame::free_frames() + 8) * 64);
+            RECLAIM_NOT_BEFORE.store(0, Ordering::Release);
+            frame::LOW_MEM.store(true, Ordering::Release);
+            let mut now = 1000;
+            let mut delay = RECLAIM_INTERVAL_NS;
+            for _ in 0..2 {
+                delay = reclaim_step(now, delay);
+                kassert!(frame::LOW_MEM.load(Ordering::Acquire));
+                kassert_eq!(cache.lock().len(), prefix + 1);
+                let calls = RECLAIM_CALLS.load(Ordering::Relaxed);
+                kassert_eq!(reclaim_step(now + delay - 1, delay), delay);
+                kassert_eq!(RECLAIM_CALLS.load(Ordering::Relaxed), calls);
+                now += delay;
+            }
+            kassert_eq!(reclaim_step(now, delay), RECLAIM_INTERVAL_NS);
+            kassert_eq!(cache.lock().len(), prefix);
+            kassert_eq!(pins.len(), prefix);
+            Ok(())
+        })
+    }
+);
+
+crate::ktest!(
+    fn pressure_reclaim_large_inode_counts_each_window() {
+        use crate::{kassert, kassert_eq};
+        let mnt = ktest_files::fault_ext4(243)?;
+        let file = ktest_files::file(&mnt.root, "scan-count", b"")?;
+        let inode = file.as_any().and_then(|a| a.downcast_ref::<super::ext4::Ext4Inode>()).ok_or("inode")?;
+        let cache = page_cache_lock(&*file).ok_or("cache")?;
+        let mut pins = Vec::new();
+        let pages = 16 * RECLAIM_BATCH_PAGES;
+        {
+            let mut cache = cache.lock();
+            for idx in 0..pages {
+                let page = Arc::new(CachePage::new_zeroed().map_err(|_| "frame")?);
+                page.set_dirty();
+                pins.push(Arc::clone(&page));
+                cache.insert_new(idx as u64, page).map_err(|_| "insert")?;
+            }
+        }
+        // More than a complete cursor cycle. A collect-all-then-take or
+        // linear cursor seek must count the entries it examines here too.
+        for call in 0..20 {
+            cache.lock().reclaim_visited = 0;
+            kassert_eq!(inode.reclaim_clean_pages(1), 0);
+            kassert_eq!(cache.lock().reclaim_visited, RECLAIM_BATCH_PAGES);
+            kassert_eq!(cache.lock().clean_cursor, ((call % 16 + 1) * RECLAIM_BATCH_PAGES) as u64);
+            let dirty = cache.lock().collect_dirty_batch(1).map_err(|_| "dirty batch")?;
+            kassert!(dirty.is_empty());
+            kassert_eq!(cache.lock().reclaim_visited, 2 * RECLAIM_BATCH_PAGES);
+        }
+        kassert_eq!(cache.lock().len(), pages);
+        Ok(())
     }
 );

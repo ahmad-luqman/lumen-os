@@ -113,15 +113,15 @@ pub(crate) enum MmapSeal<'a> {
 const MEMFD_PATH_PREFIX: &[u8] = b"/memfd:";
 
 /// Kernel-internal `tmpfs` shared state backing `memfd_create` inodes
-/// (`DevId::MEMFD`). Quota is unbounded (`usize::MAX`) until B5 (#600) wires
-/// the shared `tmpfs`/memfd memory cap into this `QuotaCounter`.
+/// (`DevId::MEMFD`). Pages and inode metadata charge the shared tmpfs/memfd
+/// cap, with no per-mount limit.
 static MEMFD_SHARED: SleepMutex<Option<Arc<TmpfsShared>>> = SleepMutex::new(None);
 
 fn memfd_shared() -> Arc<TmpfsShared> {
     Arc::clone(MEMFD_SHARED.lock().get_or_insert_with(|| {
         Arc::new(TmpfsShared {
             dev: DevId::MEMFD,
-            quota: Arc::new(QuotaCounter::for_mount("memfd", DevId::MEMFD, usize::MAX)),
+            quota: Arc::new(QuotaCounter::for_memfd()),
             next_ino: AtomicU64::new(2),
         })
     }))
@@ -167,7 +167,8 @@ pub fn memfd_path(inode: &dyn VfsInode) -> Option<Arc<[u8]>> {
 /// Filesystem statistics for the unmounted kernel-internal `memfd` tmpfs
 /// (`DevId::MEMFD`), matching Linux v6.12 `shmem_statfs` on the `SB_KERNMOUNT`
 /// internal shm mount: `TMPFS_MAGIC` (`0x01021994`) with zero block/file
-/// counts while the quota is unbounded (B5 wires the shared cap).
+/// counts. The shared memory cap is not a size limit on this internal mount,
+/// so it does not change the B2 statfs ABI.
 pub fn memfd_statfs() -> lumen_vfs::fs::StatFs {
     lumen_vfs::fs::StatFs { magic: lumen_vfs::fs::StatFs::TMPFS, ..Default::default() }
 }
@@ -330,10 +331,11 @@ pub struct QuotaUse {
 /// of data pages exactly where a quota of only those pages would, as long
 /// as the files' charges ([`INODE_COST`] and [`entry_cost`] each, a
 /// directory's [`DIR_COST`] too) fit in it: five files named with up to 16
-/// bytes at most (688 bytes each with B7's mappers list), or one directory
-/// and three such files (both checked below at compile time). Past that the
-/// files' charges take the data's room: creating them still works, but the
-/// mount runs out of data pages early.
+/// bytes at most (768 bytes each in the ktest build), or one directory
+/// and two such files (3,344 bytes; both bounds checked below at compile
+/// time). A directory and three files cost 4,112 bytes after #600/#601.
+/// Past these bounds the files' charges take the data's room: creating
+/// them still works, but the mount runs out of data pages early.
 #[cfg(feature = "ktest")]
 pub(crate) const KTEST_METADATA_ROOM: usize = PAGE_SIZE - 1;
 
@@ -341,7 +343,7 @@ pub(crate) const KTEST_METADATA_ROOM: usize = PAGE_SIZE - 1;
 const _: () = {
     let file = INODE_COST + entry_cost(16);
     assert!(5 * file <= KTEST_METADATA_ROOM);
-    assert!(INODE_COST + DIR_COST + entry_cost(16) + 3 * file <= KTEST_METADATA_ROOM);
+    assert!(INODE_COST + DIR_COST + entry_cost(16) + 2 * file <= KTEST_METADATA_ROOM);
 };
 
 impl FileSystem for Tmpfs {

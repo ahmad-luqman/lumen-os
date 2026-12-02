@@ -965,7 +965,34 @@ crate::ktest!(
         crate::kassert!(!runtime::reaper_running());
         crate::kassert!(runtime::listed(first.state.id));
         // The next run starts it, and both apps are joined and gone.
-        let second = runtime::launch("hello", &[], Grants::NONE).map_err(|_| "hello didn't launch again")?;
+        let second = runtime::launch("hello", &[], Grants::NONE).map_err(|why| {
+            crate::ktest::diag(format_args!("{why}"));
+            "hello didn't launch again"
+        })?;
+        crate::kassert!(runtime::reaper_running());
+        let (a, b) = (first.state.id, second.state.id);
+        crate::kassert!(wait_for(10_000, || !runtime::listed(a) && !runtime::listed(b)));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn a_restarted_reaper_frees_the_only_slot_before_admission() {
+        // Whatever ran before: no reaper.
+        runtime::stop_reaper();
+        crate::kassert!(!runtime::reaper_running());
+        // Its spawn fails once: the app still runs and ends, but nothing
+        // joins it, so it keeps its entry (and its slot).
+        runtime::FAIL_REAPER_SPAWN.store(true, core::sync::atomic::Ordering::Release);
+        let first = runtime::launch_with_slots("hello", &[], Grants::NONE, 1).map_err(|_| "hello didn't launch")?;
+        crate::kassert!(wait_for(10_000, || first.state.has_ended()));
+        crate::kassert!(!runtime::reaper_running());
+        crate::kassert!(runtime::listed(first.state.id));
+        // The next run starts it, and both apps are joined and gone.
+        let second = runtime::launch_with_slots("hello", &[], Grants::NONE, 1).map_err(|why| {
+            crate::ktest::diag(format_args!("{why}"));
+            "hello didn't launch again"
+        })?;
         crate::kassert!(runtime::reaper_running());
         let (a, b) = (first.state.id, second.state.id);
         crate::kassert!(wait_for(10_000, || !runtime::listed(a) && !runtime::listed(b)));

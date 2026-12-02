@@ -301,3 +301,12 @@ tests = [
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_locked_syscalls_and_invalidate",
     "ktest:lumen_kernel::linux::syscall::mem::tests::mem_mremap_as_limit_and_root_memlock_bypass",
 ]
+
+[[feature]]
+name = "Kernel heap amortizes repeated searches through fragmented prefixes; uncached app heaps preserve fuel budgets, and failed searches followed by coalescing and splitting retain every free block"
+milestone = "M7"
+tests = [
+    "cargo:lumen-heap",
+    "scenario:test_apps::test_editor_a_key_costs_a_fraction_of_a_full_repaint",
+    "scenario:test_apps::test_a_tree_the_sdk_cant_publish_answers_failed",
+]

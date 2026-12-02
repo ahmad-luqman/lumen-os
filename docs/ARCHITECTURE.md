@@ -1389,7 +1389,10 @@ with a sparse 16 KiB frame).
 ### Kernel heap (built in M1)
 
 `kernel/src/mm/heap.rs` is the `#[global_allocator]`; the algorithm is the
-host-tested `crates/lumen-heap`. One contiguous span grows up from the
+host-tested `crates/lumen-heap`. The kernel uses `Heap<16>` to cache
+layout-specific rejected search prefixes; fuel-metered WASM apps use the
+uncached default `Heap<0>`. Both preserve first-fit placement and coalescing.
+One contiguous span grows up from the
 heap window's base (the heap holds its `Window` token): when no free block
 fits, the heap maps fresh frames at its end (read-write, no-execute,
 write-back, through `paging::map`) and appends them. It grows by its own size, between 64 KiB and 4 MiB, or by
@@ -2154,6 +2157,11 @@ CPUs (the IPI is tested; how soon a thread runs depends on the host).
   so a waker that sets it and then wakes can't be missed; a thread woken by
   another CPU before it has switched out is neither lost nor queued twice;
   a ktest hands a turn between two CPUs 6000 times).
+  Memory reclaim uses `WaitQueue<true>`: `new_retained` plus a fallible
+  `reserve_waiter` before spawning the sole waiter keeps one slot across
+  waits and wakes, so enqueueing under pressure does not allocate. The
+  default `WaitQueue` still releases empty buffers; the retention policy
+  adds no per-queue storage or new heap block to the worker's boot budget.
   `WaitQueue::wait_until_or_deadline(deadline, cond)` waits at most until
   `deadline` (whether `cond` held): the thread is on the queue and on its
   CPU's sleepers at once, and whichever of a waker and the tick that
@@ -6276,7 +6284,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - **Limits**, as Linux's `can_do_mlock`: a caller without `CAP_IPC_LOCK` whose `RLIMIT_MEMLOCK` is 0 gets `-EPERM`, and one over its limit gets `-ENOMEM` (`mlock`, `mlock2`; `mlockall` likewise).
   - `MCL_FUTURE` locks future mappings in the count; `MCL_ONFAULT` and `MLOCK_ONFAULT` are accepted.
 - **memfd** (B2):
-  - **Backing:** a regular inode in a kernel-internal `tmpfs` instance (`DevId::MEMFD`, `0:11`, `st_nlink == 0`, `fstatfs` `TMPFS_MAGIC`). It has no per-mount quota and is charged to the shared `tmpfs` cap (B5; memory pressure, below). Its name in `/proc/self/fd` is `/memfd:<name> (deleted)`.
+  - **Backing:** a regular inode in a kernel-internal `tmpfs` instance (`DevId::MEMFD`, `0:11`, `st_nlink == 0`, `fstatfs` `TMPFS_MAGIC`). It has no per-mount quota and is charged to the shared `tmpfs` cap (B5; memory pressure, below). The internal mount retains B2’s zero block/file counts in `fstatfs`: the shared memory cap is not a per-mount size. Its name in `/proc/self/fd` is `/memfd:<name> (deleted)`.
   - **Seals** live in the inode. Writes (including `pwritev` and pipe-to-file `splice`), `ftruncate`, `MADV_REMOVE`'s punch, mode-zero `fallocate`, `chmod` (`F_SEAL_EXEC`) and shared writable `mmap`/`mprotect` check them, as Linux's shmem does (`shmem_file_write_iter`, `shmem_setattr`, `shmem_fallocate`, `memfd_check_seals_mmap`). Mode-zero `fallocate` checks only `F_SEAL_GROW` when extending EOF; write seals do not block allocation. Positional vectors pass the whole remaining request to the seal-aware write path. Direct copies check GROW against each 64 KiB round clamped to source EOF; pipe-to-file splice checks the available round before consuming pipe data.
     - A memfd made without `MFD_ALLOW_SEALING` (and without `MFD_NOEXEC_SEAL`) starts with `F_SEAL_SEAL`, so `F_ADD_SEALS` gives `-EPERM`. `MFD_NOEXEC_SEAL` gives mode `0666`, preset `F_SEAL_EXEC`, and allows sealing; adding `F_SEAL_EXEC` to an executable memfd also adds `F_SEAL_SHRINK|GROW|WRITE|FUTURE_WRITE` (after any caller-requested `F_SEAL_WRITE` writable-mapping check), and `F_SEAL_EXEC` prevents `chmod` from changing execute bits (`0111`).
     - A regular `tmpfs` file has the same preset `F_SEAL_SEAL`: `F_GET_SEALS` returns it and `F_ADD_SEALS` gives `-EPERM`.
@@ -6339,25 +6347,25 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - `maybe_reclaim_ext4_pages` runs before an `ext4` read, write or `mmap_page` takes Lock 4. Above the soft limit, `reclaim_ext4_to_target` evicts clean pages oldest first in each inode, then writes dirty pages back synchronously and evicts them.
   - It never drops a page anything else holds. A page mapped into an address space is pinned by that space's `Arc`, so reclaim never needs another process's Lock 1.
   - It takes Locks 4 through 8 and requires that no lock numbered 3 through 10 is held (Locks 00, 0, 1, 1a and 2 may be), so the fault path (Lock 1 held) already calls it.
-  - There is no flusher thread and no free-memory trigger.
+  - There is no periodic flusher; the free-memory trigger below also runs from this preflight.
 - **What M10 adds:**
   - **Limits follow the guest.** At boot, `vfs::page_cache` sets the limits from usable frames (`F`), replacing the fixed constants. Each keeps its old value as a floor.
     - `ext4`: soft target `F/8` (floor 32 MiB), hard cap `F/4` (floor 64 MiB).
-    - `tmpfs`: each mount's default quota `F/8` (floor 32 MiB), for `/tmp`, `/dev/shm` and a diskless `/`. Without swap these pages can't be reclaimed, and per-mount quotas alone would let three mounts pin three eighths of RAM. So all `tmpfs` mounts and memfds also share one cap of `max(F/4, 96 MiB)`. The floor is the three mounts' floors, so the default 256 MiB test guest keeps today's independent 32 MiB per mount.
+    - `tmpfs`: each mount's default quota `F/8` (floor 32 MiB), for `/tmp`, `/dev/shm` and a diskless `/`. Without swap these pages can't be reclaimed, and per-mount quotas alone would let three mounts pin three eighths of RAM. So all `tmpfs` mounts also share one cap of `max(F/4, 96 MiB)`. The floor is the three mounts' floors, so the default 256 MiB test guest keeps today's independent 32 MiB per mount.
       - **What it counts:** the cap charges what the per-mount quota charges today (pages plus, since #267, inodes, names and symlink targets).
-      - **Charge order:** the mount's counter first, then the shared cap; a refusal at the cap rolls back the mount charge. memfd charges the cap alone.
+      - **Charge order:** the mount's counter first, then the shared cap; a refusal at the cap rolls back the mount charge. The internal memfd tmpfs uses `QuotaCounter::for_memfd()` to charge pages and inode metadata to the cap alone.
       - **Refusal:** `-ENOSPC`, as the quota's. `mount` keeps reporting the per-mount limit.
     - The detached-inode quota: `F/16` (floor 32 MiB).
     - A 2 GiB guest gets 256 MiB soft, 512 MiB hard, and 256 MiB per `tmpfs` mount within a 512 MiB shared cap.
     - The ktest override (`set_ext4_limits_for_test`) stays.
   - **A free-memory trigger.**
-    - **The flag:** the frame allocator only sets an atomic `LOW_MEM` flag when a successful allocation leaves free frames below `F/64` (floor 4 MiB), after it releases its own lock. It never wakes a thread: allocations run under page-table and SpinLock-level locks, and from interrupt context.
-    - **The thread:** a reclaim thread (`kreclaimd`), holding no lock when it starts a pass, runs today's two passes until free frames reach `F/32` or a pass reclaims nothing.
-    - **When it runs:** it checks `LOW_MEM` from a 100 ms timer, and is also woken explicitly from sleep-safe points: the user fault path before its retry, and the pre-reclaim before Lock 4.
-    - **Backoff:** after a pass that made no progress (memory mostly anonymous, `tmpfs`, pinned or mapped, or an errored volume's dirty pages, which reclaim keeps), it clears the flag and doubles its timer up to 5 s until a pass makes progress again, so it never spins or runs a fruitless pass ten times a second.
-  - **A retry on a failed user fault.** When a frame allocation fails, the user fault path (Lock 1 only) calls reclaim and retries once.
+    - **The flag:** the frame allocator sets an atomic `LOW_MEM` flag (and increments its diagnostic notification counter) when allocation fails or leaves free frames below `F/64` (floor 4 MiB), after it releases its own lock. It never wakes a thread: allocations run under page-table and SpinLock-level locks, and from interrupt context.
+    - **The thread:** a reclaim thread (`kreclaimd`), holding no lock when it starts a pass, runs today's two passes until free frames reach `max(F/32, 2 * low_mem_threshold())` or a pass reclaims nothing.
+    - **When it runs:** CPU 0's timer checks `LOW_MEM` every 100 ms and wakes the blocked worker only when set and past backoff (idle ticks produce no worker switches or logs). It is also woken explicitly from sleep-safe points: the user fault path before its retry, and the pre-reclaim before Lock 4.
+    - **Backoff:** after a pass that made no progress (memory mostly anonymous, `tmpfs`, pinned or mapped, or an errored volume's dirty pages, which reclaim keeps), it consumes the flag and doubles its timer up to 5 s until a pass makes progress again, so it never spins or runs a fruitless pass ten times a second.
+  - **A retry on a failed user fault.** When a frame allocation fails, `handle_page_fault` (Lock 1 only) wakes kreclaimd, calls clean-only reclaim and retries once. Dirty writeback can allocate infallibly in ext4plus and the block cache, so it stays with preflight/kreclaimd and stops below a 256-frame reserve. Every caller receives this behavior, including kernel user-copy fixups, `MADV_POPULATE` and stack growth.
     - The frame allocator never reclaims itself: page-cache fills allocate under Locks 4 and 5, and the CoW copy under Lock 1.
-    - A page-cache fill that finds no frame returns `-ENOMEM` as today, after the pre-reclaim it already does before Lock 4.
+    - A page-cache fill that finds no frame returns `-ENOMEM` as today, after its pre-reclaim before Lock 4, which also calls `reclaim_for_memory` below the low threshold even below the cache soft target.
   - **No periodic write-back in M10:** dirty pages reach the disk through `sync`, `fsync`, `msync` and reclaim, as today. A timed flusher would need a dirtied-at time per page and an error path to `fsync`. That is left for later.
 - **Out of memory.**
   - A user page fault that still finds no frame after that retry ends the process with `SIGKILL` and the existing `WARN mm` line. This is today's behaviour, never a hang.
@@ -6365,9 +6373,10 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - `mmap`, `brk` and `mremap` return `-ENOMEM` only for limits and address-space exhaustion; they don't allocate frames up front.
   - Kernel allocations keep their fallible paths (`try_reserve`).
 - **`/proc/meminfo`** (#529):
-  - adds `Dirty:` (a global dirty-page count kept beside `EXT4_CACHED_PAGES`), `Writeback:` and `Shmem:` (`tmpfs` and memfd pages);
-  - changes `MemAvailable:` from free plus all `ext4` cache to free plus reclaimable cache (clean, unpinned `ext4` pages);
+  - adds `Dirty:` (a global dirty-page count kept beside `EXT4_CACHED_PAGES`), `Writeback:` and `Shmem:` (`tmpfs`, memfd and shared-anonymous object pages; `Cached` includes these too);
+  - changes `MemAvailable:` from free plus all `ext4` cache to free plus approximate reclaimable cache (clean, unpinned `ext4` pages, skipping busy inode page-cache locks);
   - fixes `MemTotal:`, which adds free frames to `owned` though `owned` already includes them (`frame::counts`; `sysinfo` and the shell already use `owned` alone).
+- **Lumen meminfo extensions:** `LumenLowMemSets`, `LumenReclaimPasses` (worker passes with progress), `LumenReclaimFreed` (worker pages freed), and `LumenFaultRetries` are cumulative counts, not kB. Ktest builds do not spawn kreclaimd; tests drive `reclaim_step` with fake times.
 - **Kernel heap:** it grows on demand from 64 KiB to 4 MiB a step and never shrinks (section 5). Its 1 TiB virtual window is far beyond any guest. A5's 16,384-VMA probe left 1,027 frames, which is heap growth plus page tables.
   - M10 keeps this design. A 2–4 GiB workload's kernel allocations are bounded by frames, not by the heap, and D1–D4's kernel use is small next to their user memory.
 
@@ -6453,6 +6462,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - Their fixtures are small (A3: peak RSS at most 250 MiB, wall times of 0.5 to 14 s natively), so they exercise correctness, not memory pressure.
   - Their time budgets are unmeasured on Lumen until each gate's PR. The one Lumen data point is `ext4` reads at about 19 MB/s under KVM (A5).
 - **The reclaim gate** (`test_linux_vm::test_page_cache_reclaim_under_memory_pressure`, heavy) brings its own synthetic load: it writes and re-reads files totalling twice the guest's RAM while a process holds half of RAM in anonymous memory.
+  - RAM sizes use owned `MemTotal`: the holder uses half of it and I/O rounds twice it up to whole chunks. A bounded preliminary probe exercises the reclaim worker; a second read phase consumes remaining headroom and asserts fresh low-memory and reclaim-pass counter increments.
   - It runs on a 2 GiB guest and asserts floors and outcomes only: completion, no OOM kill of the reader, and `Cached` minus `Shmem` (the `ext4` part) rising above both the old fixed 64 MiB hard cap and `MemTotal/16` from the numbers the guest printed. A kernel that kept the fixed limits fails it.
 - **D5** (`test_conformance::test_gvisor_mm_suite`, heavy; ROADMAP's earlier name `test_gvisor_mm_and_signal_suite` is retired) gates #582's 17 binaries.
   - **Its xfail list** (`tests/conformance/gvisor-mm-xfail.txt`, the socket list's format) is written last. Every line names an open B, C or by-decision issue, and every natively passing case Lumen still fails must be on it.
@@ -6473,7 +6483,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 | B2 | memfd and seals | B0 | `memfd_create`, `Seals` on tmpfs inodes, `F_ADD_SEALS`/`F_GET_SEALS`; `scenario:test_linux_vm::test_memfd_seals`, ktests | `kernel/src/vfs/tmpfs.rs`, `kernel/src/linux/syscall/{mem,fd,lock}.rs`, `tests/scenarios/test_linux_vm.py`, `tests/features/fs.toml` | 8, 9 |
 | B3 | resource limits, `statm`, groups | B0 | `prlimit64` enforcement points (`RLIMIT_AS`, `DATA`, `MEMLOCK`, `FSIZE`), `getrlimit`/`setrlimit`, `getgroups`/`setgroups`, `/proc/<pid>/statm`; `scenario:test_linux_proc::test_rlimit_as_data_and_fsize` | `kernel/src/linux/process.rs`, `kernel/src/linux/syscall/*.rs`, `kernel/src/vfs/procfs.rs`, `tests/scenarios/test_linux_proc.py`, `tests/features/process.toml` | 8, 9 |
 | B4 | signals: alignment checks, CPU-time itimers, the FP exception cases under KVM, a ucontext regression scenario | B0 | CR0.AM, `ITIMER_VIRTUAL`/`ITIMER_PROF`, the floating-point exception cases measured under KVM; `scenario:test_linux_proc::test_sigsegv_ucontext_recovery` | `kernel/src/arch/x86_64/{fpu,idt,cpu}.rs`, `kernel/src/linux/signal.rs`, `kernel/src/linux/{timer,syscall/timer}.rs`, `kernel/src/sched.rs`, `tests/scenarios/test_linux_proc.py`, `tests/features/process.toml` | 6, 8 |
-| B5 | memory pressure: RAM-scaled limits, reclaim, `kreclaimd`, meminfo | B0 | the RAM-scaled limits, the shared `tmpfs`/memfd cap, `kreclaimd` and `LOW_MEM`, the fault-path retry, `MemAvailable`/`Dirty`/`Writeback`/`Shmem` and the `MemTotal` fix; `scenario:test_linux_vm::test_meminfo_and_ram_scaled_limits` (PR tier), `scenario:test_linux_vm::test_page_cache_reclaim_under_memory_pressure` (heavy), ktests | `kernel/src/vfs/{page_cache,mod,tmpfs,procfs}.rs`, `kernel/src/mm/{frame,user_vm}.rs`, `kernel/src/user.rs`, `kernel/src/linux/signal.rs`, `tests/scenarios/test_linux_vm.py`, `tests/features/fs.toml` | 5, 9 |
+| B5 | memory pressure: RAM-scaled limits, reclaim, `kreclaimd`, meminfo | B0 | the RAM-scaled limits, the shared `tmpfs` cap, `kreclaimd` and `LOW_MEM`, the fault-path retry, `MemAvailable`/`Dirty`/`Writeback`/`Shmem` and the `MemTotal` fix; `scenario:test_linux_vm::test_meminfo_and_ram_scaled_limits` (PR tier), `scenario:test_linux_vm::test_page_cache_reclaim_under_memory_pressure` (heavy), ktests | `kernel/src/vfs/{page_cache,mod,tmpfs,procfs}.rs`, `kernel/src/mm/{frame,user_vm}.rs`, `kernel/src/user.rs`, `kernel/src/linux/signal.rs`, `tests/scenarios/test_linux_vm.py`, `tests/features/fs.toml` | 5, 9 |
 | C1 | inotify | B0 | the VFS hooks, the per-inode watch count, `INOTIFY_WATCHES`, the `Pollable` adapter, `/proc/sys/fs/inotify/*`; `scenario:test_linux_io::test_inotify_watch` | `crates/lumen-vfs`, `kernel/src/vfs/{inotify,ext4,tmpfs}.rs` (`inotify.rs` new), `kernel/src/linux/syscall/{fd,io}.rs`, `tests/scenarios/test_linux_io.py`, `tests/features/fs.toml` | 9, 10 |
 | C2 | splice core: `splice`, `tee`, `vmsplice`, `sendfile`, `copy_file_range`; `preadv`/`pwritev`; `fallocate` (closes #535, #512) | B0 | `pipe::splice_core`; `scenario:test_linux_io::test_splice_tee_sendfile_copy_file_range`, `scenario:test_linux_io::test_preadv_pwritev_fallocate`, ktests | `kernel/src/linux/pipe.rs`, `kernel/src/linux/syscall/{io,pipe}.rs`, `tests/scenarios/test_linux_io.py`, `tests/features/fs.toml` | 9, 10 |
 | D1 | go gate | B1, B3, C2 | `scenario:test_runtimes::test_go_run_smoke`, `scenario:test_runtimes::test_go_build_goroutines_and_http` (both heavy) | `tests/scenarios/test_runtimes.py` (new), `tests/features/runtimes.toml` (new) | 15 |
@@ -8358,7 +8368,9 @@ thread (started by the first `run`; a failed spawn of it is logged once
 and retried by every later `run`, so ended apps keep their slots until a
 later `run` starts it, never for good) waits on `ENDED`; for each ended
 entry it takes the `JoinHandle` under the lock, joins outside it, then
-removes the entry, which frees the slot. So `apps` lists an app until it
+removes the entry, which frees the slot and wakes admission waiters. A launch
+with a full table and an ended app waits for that entry to be joined when
+the reaper is running, then retries admission under the table lock. So `apps` lists an app until it
 is joined (`ending`, then `ended`, meanwhile). Tests confirm the join by the thread id from the
 app's `apps` record (two copies of one app share `app:<name>`), gone
 from `threads`.
@@ -10811,7 +10823,8 @@ order: a lock may be taken while holding only locks above it.
        on every CPU via `sched::tick` -> `timer::on_cpu_tick` after dropping
        `CPUS[cpu]`, with `irq::depth() == 0` and no allocation, whenever
        `CPU_ITIMERS_ARMED != 0`)
-    c. each a leaf but for the heap, none taken with another of them:
+    c. CachePage::counted_ext4 is an IRQ-off leaf held over atomics only
+       (no allocation or waking). The following are each a leaf but for the heap, none taken with another of them:
        Process::mm, Process::files and Process::fs (the Option<Arc> slots),
        Process::exe_path, Process::console and Process::exit (B1's M7
        state), Files::table, FsState::inner, TIMERS, CPU_TIMER_PROCS (leaf

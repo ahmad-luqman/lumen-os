@@ -663,6 +663,11 @@ crate::ktest!(
         // 1. tmpfs multi-page -ENOSPC short-write + truncate extend does not leak unwritten data.
         let tfs = tmpfs::Tmpfs::new(DevId::makedev(0, 120), page_cache::PAGE_SIZE + tmpfs::KTEST_METADATA_ROOM);
         let root = tfs.root_inode();
+        // Exercise the directory-plus-two-files metadata bound before filling
+        // the data quota. #600/#601 made a directory plus three files exceed
+        // KTEST_METADATA_ROOM; that fixture would lose its only data page.
+        let d = root.mkdir(b"gone_dir", 0o755).map_err(|_| "mkdir gone_dir")?;
+        let _empty = root.create(b"empty.bin", 0o644).map_err(|_| "tmpfs create empty.bin")?;
         let f = root.create(b"short.bin", 0o644).map_err(|_| "tmpfs create short.bin")?;
         let two_pages = vec![0xA5u8; 2 * page_cache::PAGE_SIZE];
         kassert_eq!(f.write_at(0, &two_pages).map_err(|_| "short write")?, page_cache::PAGE_SIZE);
@@ -677,7 +682,6 @@ crate::ktest!(
         kassert!(extended.iter().all(|&b| b == 0));
 
         // 2. tmpfs rmdir (open_count == 0) blocks subsequent create/mkdir/symlink with NoEnt.
-        let d = root.mkdir(b"gone_dir", 0o755).map_err(|_| "mkdir gone_dir")?;
         kassert_eq!(d.open_count(), 0);
         root.rmdir(b"gone_dir").map_err(|_| "rmdir gone_dir")?;
         kassert!(matches!(d.create(b"f", 0o644), Err(VfsError::NoEnt)));

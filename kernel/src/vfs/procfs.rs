@@ -286,10 +286,11 @@ fn format_cpuinfo() -> String {
 
 fn format_meminfo() -> String {
     let counts = frame::counts();
-    let total_kb = (counts.owned + counts.free).saturating_mul(4);
+    let total_kb = counts.owned.saturating_mul(4);
     let free_kb = counts.free.saturating_mul(4);
-    let cached_kb = page_cache::total_cached_pages().saturating_mul(4);
-    let reclaimable_kb = page_cache::ext4_cached_pages().saturating_mul(4);
+    let cached_kb =
+        page_cache::total_cached_pages().saturating_add(crate::mm::user_vm::shared_anon_pages()).saturating_mul(4);
+    let reclaimable_kb = page_cache::reclaimable_pages().saturating_mul(4);
     let avail_kb = free_kb.saturating_add(reclaimable_kb).min(total_kb);
     let mut out = String::new();
     let _ = writeln!(out, "MemTotal:       {total_kb:8} kB");
@@ -297,6 +298,15 @@ fn format_meminfo() -> String {
     let _ = writeln!(out, "MemAvailable:   {avail_kb:8} kB");
     let _ = writeln!(out, "Buffers:               0 kB");
     let _ = writeln!(out, "Cached:         {cached_kb:8} kB");
+    let page_cache::MemoryCounters { dirty, writeback, shmem } = page_cache::memory_counters();
+    let _ = writeln!(out, "Dirty:          {:8} kB", dirty.saturating_mul(4));
+    let _ = writeln!(out, "Writeback:      {:8} kB", writeback.saturating_mul(4));
+    let _ = writeln!(out, "Shmem:          {:8} kB", shmem.saturating_mul(4));
+    // Lumen extensions: monotonically increasing event/page counts, not kB.
+    let _ = writeln!(out, "LumenLowMemSets: {}", crate::mm::frame::LOW_MEM_SETS.load(Ordering::Relaxed));
+    let _ = writeln!(out, "LumenReclaimPasses: {}", page_cache::RECLAIM_PASSES.load(Ordering::Relaxed));
+    let _ = writeln!(out, "LumenReclaimFreed: {}", page_cache::RECLAIM_FREED.load(Ordering::Relaxed));
+    let _ = writeln!(out, "LumenFaultRetries: {}", page_cache::FAULT_RETRIES.load(Ordering::Relaxed));
     out
 }
 
@@ -1806,5 +1816,46 @@ crate::ktest!(
                 },
             )
         })?
+    }
+);
+
+crate::ktest!(
+    fn pressure_meminfo_excludes_dirty_and_pinned_pages_from_available() {
+        use crate::{kassert_eq, vfs::page_cache::ktest_files};
+        use lumen_vfs::FileSystem;
+        fn field(text: &str, name: &str) -> Result<usize, &'static str> {
+            text.lines()
+                .find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    (key == name).then(|| value.split_whitespace().next()?.parse().ok()).flatten()
+                })
+                .ok_or("meminfo field")
+        }
+        fn available_cache(text: &str) -> Result<usize, &'static str> {
+            Ok(field(text, "MemAvailable")? - field(text, "MemFree")?)
+        }
+        let mnt = ktest_files::fault_ext4(243)?;
+        super::EXT4_FILESYSTEMS.lock().push(Arc::clone(&mnt.fs));
+        let result = (|| {
+            let baseline = format_meminfo();
+            let base_available = available_cache(&baseline)?;
+            let data = ktest_files::pattern(3 * page_cache::PAGE_SIZE, 21);
+            let file = ktest_files::file(&mnt.root, "meminfo", &data)?;
+            let pinned = page_cache::mmap_page(&file, 0).map_err(|_| "pin")?;
+            let dirty = format_meminfo();
+            kassert_eq!(field(&dirty, "MemTotal")?, frame::counts().owned * 4);
+            kassert_eq!(available_cache(&dirty)?, base_available);
+            kassert_eq!(field(&dirty, "Dirty")?, field(&baseline, "Dirty")? + 12);
+            file.sync(false).map_err(|_| "sync")?;
+            let clean = format_meminfo();
+            kassert_eq!(available_cache(&clean)?, base_available + 8); // two clean, one pinned
+            kassert_eq!(field(&clean, "Dirty")?, field(&baseline, "Dirty")?);
+            kassert_eq!(field(&clean, "Writeback")?, 0);
+            drop(pinned);
+            kassert_eq!(available_cache(&format_meminfo())?, base_available + 12);
+            Ok(())
+        })();
+        super::EXT4_FILESYSTEMS.lock().retain(|fs| fs.dev_id() != mnt.fs.dev_id());
+        result
     }
 );

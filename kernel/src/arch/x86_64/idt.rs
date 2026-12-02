@@ -889,6 +889,7 @@ fn dispatch(frame: &mut TrapFrame) {
             if cpu == 0 {
                 crate::term::on_tick(tick);
                 crate::linux::timer::on_tick();
+                crate::vfs::page_cache::reclaim_tick(tick);
             }
             crate::sched::tick(frame.cs & 3 == 3);
         }

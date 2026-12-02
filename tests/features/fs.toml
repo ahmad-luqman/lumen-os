@@ -593,3 +593,51 @@ tests = [
     "ktest:lumen_kernel::vfs::inotify::tests::inotify_proc_sys_limits_and_ram_scaling",
     "scenario:test_linux_io::test_inotify_watch",
 ]
+
+[[feature]]
+name = "M10 RAM-scaled cache/tmpfs budgets, shared tmpfs accounting, pressure reclaim and one fault retry; accurate meminfo (#600, #529)"
+milestone = "M10"
+tests = [
+    "scenario:test_linux_vm::test_meminfo_and_ram_scaled_limits",
+    "ktest:lumen_kernel::mm::frame::pressure_allocator_sets_flag_on_success_and_failure",
+    "ktest:lumen_kernel::mm::user_vm::pressure_user_fault_retries_once_and_preserves_oom",
+    "ktest:lumen_kernel::mm::user_vm::pressure_failed_file_fault_preserves_clean_page",
+    "ktest:lumen_kernel::mm::user_vm::pressure_shared_anon_accounting_and_retry",
+    "ktest:lumen_kernel::mm::user_vm::pressure_stack_retry_preserves_commit_and_as_limit",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaimd_spawn_failure_is_nonfatal",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_dirty_reclaim_reserves_bound_and_exhaustion",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaim_reservation_overflow_is_fallible",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaim_step_gates_and_backs_off",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_quota_drop_and_real_tmpfs_shared_cap",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_memfd_shared_cap_and_close",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_cancelled_writable_map_stays_clean",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaim_failure_busy_meminfo_and_watermark",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_shared_quota_rolls_back_mount_and_releases_bytes",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_dirty_writeback_and_shmem_accounting",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaim_keeps_pinned_pages_and_writes_dirty_pages",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaim_backoff_is_bounded_and_resets_on_progress",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_boot_limits_follow_usable_ram",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaimd_wait_cycles_do_not_allocate",
+    "ktest:lumen_kernel::vfs::ext4::ext4_reclaim_dirty_skips_writable_mapped_prefix",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_cache_budget_uses_ram_beyond_one_eighth",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaim_scans_bounded_windows_and_advances",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaim_large_inode_counts_each_window",
+    "ktest:lumen_kernel::vfs::page_cache::pressure_reclaim_rearms_until_dirty_suffix_after_backoff",
+    "ktest:lumen_kernel::vfs::ext4::ext4_open_unlink_quota_failure_keeps_reclaimable_data",
+]
+
+[[feature]]
+name = "M10 pressure gate: 2 GiB guest holds half MemTotal anonymously, writes and verifies twice MemTotal, exceeds both 64 MiB and MemTotal/16 cache floors; second read-pressure phase advances counters (#600)"
+milestone = "M10"
+tier = "heavy"
+tests = ["scenario:test_linux_vm::test_page_cache_reclaim_under_memory_pressure"]
+
+[[feature]]
+name = "Sleep-safe pressure notification wakes an already waiting kreclaimd queue without losing the event (#600)"
+milestone = "M10"
+tests = ["ktest:lumen_kernel::vfs::page_cache::pressure_reclaimd_wakes_from_sleep_safe_point"]
+
+[[feature]]
+name = "Meminfo counts usable frames once and excludes dirty and pinned ext4 pages from MemAvailable (#600, #529)"
+milestone = "M10"
+tests = ["ktest:lumen_kernel::vfs::procfs::pressure_meminfo_excludes_dirty_and_pinned_pages_from_available"]
