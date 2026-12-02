@@ -6512,8 +6512,15 @@ No D gate depends on B5: A3's fixtures exert no memory pressure, so the reclaim 
   16-byte-aligned at `_start` (`argc` at `[rsp]`, inserting an 8-byte pad above
   `auxv` whenever `1 + argc + 1 + envc + 1` is odd), and **every other GPR is
   zeroed** (especially `%rdx = 0`, which SysV AMD64 `_start` treats as an
-  `atexit` function pointer). Stack contents top-down: `argv`/`envp` strings,
-  `execfn` string, 16 random bytes for `AT_RANDOM` (from `crate::rng`), the
+  `atexit` function pointer). Stack contents top-down: in the string area
+  (Linux v6.12 `fs/exec.c` order, #623), an 8-byte zero end marker, the
+  `execfn` string, and the `envp` then `argv` strings laid out contiguously in
+  ascending order below it (`argv[0]` lowest; the last `argv` string ends right
+  before `envp[0]`, or right before `execfn` when `envc == 0`; libuv's
+  process-title code relies on `argv` being contiguous and ascending); below the string area, Lumen follows
+  `create_elf_tables`' order without `arch_align_stack`'s random gap or an
+  `AT_PLATFORM` string: 0..15 zero pad bytes so `AT_RANDOM` is 16-byte aligned
+  (a Lumen guarantee), 16 random bytes for `AT_RANDOM` (from `crate::rng`), the
   auxiliary vector (`AT_PHDR` = mapped user VA `load_bias + PT_PHDR.p_vaddr` or
   `load_bias + seg.p_vaddr + (e_phoff - seg.p_offset)` in the `PT_LOAD`
   covering `e_phoff`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ = 4096`, `AT_ENTRY`,

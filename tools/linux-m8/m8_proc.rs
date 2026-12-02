@@ -69,6 +69,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         [_, b"exec-byte", ..] => exec::child_byte(),
         [_, b"exec-unnamed"] => exec::child_unnamed(),
         [_, b"exec-random"] => exec::child_random(),
+        [_, b"exec-stack-layout", ..] => exec::stack_layout(&args[..n]),
+        [_, b"exec-stack-layout-child", ..] => exec::child_stack_layout(&args[..n]),
         [_, b"exec-check", ..] => exec::child_check(&args[..n]),
         [_, b"signal-spin"] => signals::spin(),
         [_, b"signals"] => signals::signals(),
@@ -169,6 +171,7 @@ const SIGUSR2: u64 = 12;
 const SIG_BLOCK: u64 = 0;
 const SS_DISABLE: u64 = 2;
 const AT_RANDOM: usize = 25;
+const AT_EXECFN: usize = 31;
 const SYS_RENAME: u64 = 82;
 const SYS_LSEEK: u64 = 8;
 const SIG_SETMASK: u64 = 2;
