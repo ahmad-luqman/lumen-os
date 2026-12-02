@@ -1590,7 +1590,8 @@ def test_runtime_autouse_shard_fixture_wires_skip_and_ci_fail(tmp_path):
             f"{platform_patch}"
             "lumen_harness.BUILD_DIR = Path(sys.argv[1]); "
             "sys.exit(pytest.main("
-            "['tests/scenarios/test_runtimes.py', '-m', 'heavy', '-rs', '-p', 'no:xdist']))"
+            "['tests/scenarios/test_runtimes.py', '-k', 'test_cpp20_multifile_build', "
+            "'-m', 'heavy', '-rs', '-p', 'no:xdist']))"
         )
         return subprocess.run(
             [sys.executable, "-c", code, str(tmp_path)],

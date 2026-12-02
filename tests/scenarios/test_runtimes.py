@@ -465,3 +465,530 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
             m.close()
         if disk is not None:
             disk.unlink(missing_ok=True)
+
+
+_NODE_BOOT_TIMEOUT = 120
+_NODE_SMOKE_TIMEOUT = 600
+_NODE_FULL_TIMEOUT = 1200
+_NODE_EXPECTED_EVAL = "338350"
+_NODE_EXPECTED_JIT_SUM = "1499999500000"
+_NODE_EXPECTED_PKG = "140"
+_NODE_EXPECTED_WASM_RESULT = "130"
+_NODE_EXPECTED_WASM_MEM = "123"
+_NODE_EXPECTED_WORKER = "77"
+_NODE_EXPECTED_HTTP = "ok:42:140"
+_NODE_EXPECTED_REPORT = (
+    f"pkg={_NODE_EXPECTED_PKG} jit={_NODE_EXPECTED_JIT_SUM} "
+    f"wasm={_NODE_EXPECTED_WASM_RESULT} worker={_NODE_EXPECTED_WORKER} "
+    f"http={_NODE_EXPECTED_HTTP}\n"
+)
+
+_NODE_SMOKE_DRIVER_SH = r"""set -eu
+export PATH=/bin:/usr/bin
+export HOME=/work-node-smoke/home
+export TMPDIR=/work-node-smoke/tmp
+mkdir -p "$HOME" "$TMPDIR"
+
+printf 'node-version=%s\n' "$(node --version)"
+printf 'node-eval=%s\n' "$(node -e 'let s = 0; for (let i = 1; i <= 100; i++) s += i * i; console.log(s);')"
+"""
+
+_NODE_LOCAL_PKG_JSON = r"""{
+  "name": "lumen-local-pkg",
+  "version": "1.0.0",
+  "main": "index.cjs"
+}
+"""
+
+_NODE_LOCAL_PKG_INDEX_CJS = r"""'use strict';
+
+exports.weightedSum = function weightedSum(xs) {
+    let total = 0;
+    for (let i = 0; i < xs.length; i++) {
+        total += xs[i] * (i + 1);
+    }
+    return total;
+};
+"""
+
+_NODE_APP_PACKAGE_JSON = r"""{
+  "name": "lumen-node-app",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node app.cjs"
+  }
+}
+"""
+
+_NODE_APP_CJS = r"""'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const fsp = require('node:fs/promises');
+const http = require('node:http');
+const { once } = require('node:events');
+const { Worker } = require('node:worker_threads');
+const localPkg = require('lumen-local-pkg');
+
+function readProcStatmKiB() {
+    const parts = fs.readFileSync('/proc/self/statm', 'utf8').trim().split(/\s+/);
+    return {
+        sizeKiB: Number(parts[0]) * 4,
+        rssKiB: Number(parts[1]) * 4,
+    };
+}
+
+function readProcStatusKiB(field) {
+    const text = fs.readFileSync('/proc/self/status', 'utf8');
+    const re = new RegExp(`^${field}:\\s+(\\d+)\\s+kB$`, 'm');
+    const match = text.match(re);
+    return match ? Number(match[1]) : -1;
+}
+
+function readLargestProtNoneKiB() {
+    const lines = fs.readFileSync('/proc/self/maps', 'utf8').trim().split('\n');
+    let largestBytes = 0;
+    for (const line of lines) {
+        const parts = line.split(/\s+/);
+        if (parts.length >= 2 && parts[1].startsWith('---')) {
+            const [startHex, endHex] = parts[0].split('-');
+            const span = Number(BigInt('0x' + endHex) - BigInt('0x' + startHex));
+            if (span > largestBytes) {
+                largestBytes = span;
+            }
+        }
+    }
+    return Math.floor(largestBytes / 1024);
+}
+
+// (module
+//   (memory (export "mem") 1)
+//   (func (export "store_and_add") (param i32 i32) (result i32)
+//     local.get 0
+//     local.get 1
+//     i32.store
+//     local.get 0
+//     i32.load
+//     i32.const 7
+//     i32.add))
+const WASM_WITH_MEMORY = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00,
+    0x05, 0x03, 0x01, 0x00, 0x01,
+    0x07, 0x17, 0x02,
+    0x03, 0x6d, 0x65, 0x6d, 0x02, 0x00,
+    0x0d, 0x73, 0x74, 0x6f, 0x72, 0x65, 0x5f, 0x61, 0x6e, 0x64, 0x5f, 0x61, 0x64, 0x64, 0x00, 0x00,
+    0x0a, 0x13, 0x01, 0x11, 0x00,
+    0x20, 0x00, 0x20, 0x01, 0x36, 0x02, 0x00,
+    0x20, 0x00, 0x28, 0x02, 0x00,
+    0x41, 0x07, 0x6a, 0x0b,
+]);
+
+function hot(x) {
+    return (x * 3 + 1) | 0;
+}
+
+async function main() {
+    const pkgValue = localPkg.weightedSum([10, 20, 30]);
+    assert.equal(pkgValue, 140);
+
+    let jitSum = 0;
+    for (let i = 0; i < 1000000; i++) {
+        jitSum += hot(i);
+    }
+    assert.equal(jitSum, 1499999500000);
+
+    // Measure VmSize/VmRSS (/proc/self/statm), VmPTE (/proc/self/status), and
+    // largest PROT_NONE VMA (/proc/self/maps) around WebAssembly linear-memory
+    // creation so D3 captures V8's guard-region reservation on Lumen
+    // (ARCHITECTURE section 8).
+    const statmBefore = readProcStatmKiB();
+    const { instance } = await WebAssembly.instantiate(WASM_WITH_MEMORY);
+    const wasmResult = instance.exports.store_and_add(16, 123);
+    const wasmMemVal = new DataView(instance.exports.mem.buffer).getInt32(16, true);
+    const statmAfter = readProcStatmKiB();
+    const vmPteKiB = readProcStatusKiB('VmPTE');
+    const largestNoneKiB = readLargestProtNoneKiB();
+    assert.equal(wasmResult, 130);
+    assert.equal(wasmMemVal, 123);
+
+    await fsp.mkdir('fs_out', { recursive: true });
+    await fsp.writeFile('fs_out/async.txt', 'libuv-fs-promises\n', 'utf8');
+    const asyncText = await fsp.readFile('fs_out/async.txt', 'utf8');
+    const asyncStat = await fsp.stat('fs_out/async.txt');
+    assert.equal(asyncText, 'libuv-fs-promises\n');
+    assert.equal(asyncStat.size, Buffer.byteLength('libuv-fs-promises\n'));
+
+    let timerFired = 0;
+    await new Promise((resolve) => {
+        setTimeout(() => {
+            timerFired = 1;
+            resolve();
+        }, 25);
+    });
+    assert.equal(timerFired, 1);
+
+    await fsp.writeFile('fs_out/watched.txt', 'before', 'utf8');
+    const watcher = fs.watch('fs_out/watched.txt');
+    const changed = once(watcher, 'change');
+    await fsp.writeFile('fs_out/watched.txt', 'after', 'utf8');
+    await changed;
+    watcher.close();
+    const watchedText = await fsp.readFile('fs_out/watched.txt', 'utf8');
+    assert.equal(watchedText, 'after');
+
+    const worker = new Worker(
+        `const { parentPort, workerData } = require('node:worker_threads');
+         parentPort.postMessage(workerData.reduce((a, b) => a + b * b, 0));`,
+        { eval: true, workerData: [4, 5, 6] }
+    );
+    const workerExited = once(worker, 'exit');
+    const [workerResult] = await once(worker, 'message');
+    assert.deepEqual(await workerExited, [0]);
+    assert.equal(workerResult, 77);
+
+    const server = http.createServer((req, res) => {
+        const url = new URL(req.url, 'http://127.0.0.1');
+        if (url.pathname !== '/compute') {
+            res.writeHead(404);
+            res.end('not-found');
+            return;
+        }
+        const n = Number(url.searchParams.get('n'));
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, double: n * 2, pkg: pkgValue }));
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const port = server.address().port;
+    const httpReply = await new Promise((resolve, reject) => {
+        http.get(`http://127.0.0.1:${port}/compute?n=21`, (res) => {
+            let body = '';
+            res.setEncoding('utf8');
+            res.on('data', (chunk) => {
+                body += chunk;
+            });
+            res.on('error', reject);
+            res.on('end', () => resolve({ status: res.statusCode, body }));
+        }).on('error', reject);
+    });
+    const serverClosed = once(server, 'close');
+    server.close();
+    await serverClosed;
+    assert.equal(httpReply.status, 200);
+    const parsed = JSON.parse(httpReply.body);
+    assert.deepEqual(parsed, { ok: true, double: 42, pkg: 140 });
+    const httpSummary = `${parsed.ok ? 'ok' : 'err'}:${parsed.double}:${parsed.pkg}`;
+
+    const report = `pkg=${pkgValue} jit=${jitSum} wasm=${wasmResult} worker=${workerResult} http=${httpSummary}\n`;
+    await fsp.writeFile('fs_out/report.txt', report, 'utf8');
+    const reportStat = await fsp.stat('fs_out/report.txt');
+    assert.equal(reportStat.size, Buffer.byteLength(report));
+
+    console.log(`npm-pkg=${pkgValue}`);
+    console.log(`jit-sum=${jitSum}`);
+    console.log(`wasm-result=${wasmResult}`);
+    console.log(`wasm-mem-val=${wasmMemVal}`);
+    console.log(`wasm-vmsize-before-kib=${statmBefore.sizeKiB}`);
+    console.log(`wasm-vmsize-after-kib=${statmAfter.sizeKiB}`);
+    console.log(`wasm-vmrss-kib=${statmAfter.rssKiB}`);
+    console.log(`wasm-vmpte-kib=${vmPteKiB}`);
+    console.log(`wasm-largest-none-kib=${largestNoneKiB}`);
+    console.log(`fs-promises-size=${asyncStat.size}`);
+    console.log(`timer-fired=${timerFired}`);
+    console.log(`fs-watch=ok`);
+    console.log(`worker-result=${workerResult}`);
+    console.log(`http-status=${httpReply.status}`);
+    console.log(`http-body=${httpSummary}`);
+    console.log(`report-size=${reportStat.size}`);
+}
+
+main().catch((err) => {
+    console.error(err);
+    process.exit(1);
+});
+"""
+
+_NODE_FULL_DRIVER_SH = r"""set -eu
+export PATH=/bin:/usr/bin
+export HOME=/work-node/home
+export TMPDIR=/work-node/tmp
+export npm_config_cache=/work-node/npm-cache
+mkdir -p "$HOME" "$TMPDIR" "$npm_config_cache" /work-node/m10
+
+printf 'node-version=%s\n' "$(node --version)"
+printf 'npm-version=%s\n' "$(npm --version)"
+
+printf 'step=m10-offline-node start\n'
+cp -a /opt/m10/run.sh /opt/m10/node /work-node/m10/
+if ! sh /work-node/m10/run.sh node > /work-node/m10-node.log 2>&1; then
+    cat /work-node/m10-node.log
+    exit 11
+fi
+printf 'm10-offline-node=ok\n'
+
+printf 'step=node-app-npm-install start\n'
+cd /work-node/app
+if ! npm install --offline --ignore-scripts --no-audit --no-fund --install-links \
+    --cache "$npm_config_cache" file:../pkg > install.log 2>&1; then
+    cat install.log
+    exit 12
+fi
+printf 'step=node-app-run start\n'
+node app.cjs
+"""
+
+
+@pytest.mark.heavy
+def test_node_eval_smoke(boot, tmp_path, artifacts, request):
+    """M10 D3 (#605): Alpine Node.js smoke check on a 2 GiB guest.
+
+    Uses `build/alpine-runtimes.ext4` (#581/#592) with work directories, `HOME`,
+    and `TMPDIR` on the ext4 image (never `/tmp`), asserting outcomes and
+    floors only:
+    - runs `node --version` and `node -e` computing a deterministic sum;
+    - checks the post-run free-frame low-water floor (`mem`), clean `sync`,
+      and `e2fsck -fn`.
+    """
+    runtime_image = _require_runtime_rootfs()
+    disk: Path | None = None
+    m = None
+    try:
+        disk = copy_dev_rootfs(tmp_path, src=runtime_image, name="alpine-runtimes.ext4")
+        stage_guest_files(
+            disk,
+            tmp_path,
+            {
+                "/work-node-smoke/run-d3-smoke.sh": _NODE_SMOKE_DRIVER_SH,
+            },
+        )
+        m = boot_with_virtio_rng(
+            boot,
+            "qemutest",
+            memory="2048M",
+            extra=["-smp", "2"],
+            devices=Devices(blk_image=disk, rng=True),
+        )
+        m.expect(PROMPT, _NODE_BOOT_TIMEOUT)
+        assert "INFO  smp: 2 CPUs online\n" in m.output, m.output
+
+        started = time.monotonic()
+        done = run_busybox(m, "ash /work-node-smoke/run-d3-smoke.sh", timeout=_NODE_SMOKE_TIMEOUT)
+        elapsed_s = time.monotonic() - started
+
+        assert done.status == 0, done.raw
+        assert CRASH_BEGIN not in m.output
+
+        kv = parse_kv_lines(
+            done.output.splitlines(),
+            [
+                "node-version",
+                "node-eval",
+            ],
+        )
+        assert kv["node-version"].startswith("v"), kv
+        assert kv["node-eval"] == _NODE_EXPECTED_EVAL, kv
+
+        frames = mem_frames(m)
+        free_frames, owned_frames, _, _ = frames
+        min_free_frames = assert_frame_floor(m, frames=frames)
+
+        # Observational metrics only (never asserted against timing ceilings).
+        metrics = {
+            "workload": "node-smoke",
+            "accelerator": default_accel(),
+            "guest_mib": 2048,
+            "smp": 2,
+            "node_version": kv["node-version"],
+            "wall_seconds": round(elapsed_s, 3),
+            "free_frames": free_frames,
+            "owned_frames": owned_frames,
+            "min_free_frames": min_free_frames,
+        }
+        (artifacts / "node-smoke-metrics.json").write_text(
+            json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        for key, value in metrics.items():
+            request.node.user_properties.append((f"node_smoke_{key}", value))
+
+        assert run(m, "sync", 120) == "sync: ok\n"
+        m.send_line("exit")
+        assert m.wait_exit(30) == EXIT_SUCCESS
+        m.close()
+        m = None
+
+        e2fsck_check(disk)
+    finally:
+        if m is not None:
+            m.close()
+        if disk is not None:
+            disk.unlink(missing_ok=True)
+
+
+@pytest.mark.heavy
+def test_node_v8_jit_libuv_http_and_npm(boot, tmp_path, artifacts, request):
+    """M10 D3 (#605): Alpine Node.js V8 JIT, libuv, HTTP, and offline npm gate.
+
+    Uses `build/alpine-runtimes.ext4` (#581/#592) with work directories, `HOME`,
+    `TMPDIR`, and npm cache on the ext4 image (never `/tmp`), asserting outcomes
+    and floors only:
+    - runs `#581`'s pinned offline `/opt/m10/run.sh node` (`npm install --offline`
+      of `census-local-1.0.0.tgz` and `npm test --offline`: V8 hot loop, Wasm,
+      `worker_threads`, loopback HTTP, and `fs.watch` inotify) from a writable
+      ext4 copy;
+    - installs a staged local `file:` package offline (`npm install --offline
+      --install-links`) into `/work-node/app` and runs `app.cjs` exercising
+      `require` of the installed package, a 1M-iteration V8 JIT hot loop,
+      WebAssembly linear memory (recording `/proc/self/statm` VmSize/VmRSS,
+      `/proc/self/status` VmPTE, and largest `/proc/self/maps` `PROT_NONE`
+      reservation around instantiation for V8 guard-region measurement), `fs/promises`,
+      libuv timers, `fs.watch` inotify, `worker_threads`, and an in-process
+      loopback `127.0.0.1` HTTP server/client exchange;
+    - checks the post-run free-frame low-water floor (`mem`), clean `sync`,
+      `e2fsck -fn`, and persisted `node_modules` and report file on disk.
+    """
+    runtime_image = _require_runtime_rootfs()
+    disk: Path | None = None
+    m = None
+    try:
+        disk = copy_dev_rootfs(tmp_path, src=runtime_image, name="alpine-runtimes.ext4")
+        stage_guest_files(
+            disk,
+            tmp_path,
+            {
+                "/work-node/pkg/package.json": _NODE_LOCAL_PKG_JSON,
+                "/work-node/pkg/index.cjs": _NODE_LOCAL_PKG_INDEX_CJS,
+                "/work-node/app/package.json": _NODE_APP_PACKAGE_JSON,
+                "/work-node/app/app.cjs": _NODE_APP_CJS,
+                "/work-node/run-d3.sh": _NODE_FULL_DRIVER_SH,
+            },
+        )
+        m = boot_with_virtio_rng(
+            boot,
+            "qemutest",
+            memory="2048M",
+            extra=["-smp", "2"],
+            devices=Devices(blk_image=disk, rng=True),
+        )
+        m.expect(PROMPT, _NODE_BOOT_TIMEOUT)
+        assert "INFO  smp: 2 CPUs online\n" in m.output, m.output
+
+        started = time.monotonic()
+        done = run_busybox(m, "ash /work-node/run-d3.sh", timeout=_NODE_FULL_TIMEOUT)
+        elapsed_s = time.monotonic() - started
+
+        assert done.status == 0, done.raw
+        assert CRASH_BEGIN not in m.output
+
+        kv = parse_kv_lines(
+            done.output.splitlines(),
+            [
+                "node-version",
+                "npm-version",
+                "m10-offline-node",
+                "npm-pkg",
+                "jit-sum",
+                "wasm-result",
+                "wasm-mem-val",
+                "wasm-vmsize-before-kib",
+                "wasm-vmsize-after-kib",
+                "wasm-vmrss-kib",
+                "wasm-vmpte-kib",
+                "wasm-largest-none-kib",
+                "fs-promises-size",
+                "timer-fired",
+                "fs-watch",
+                "worker-result",
+                "http-status",
+                "http-body",
+                "report-size",
+            ],
+        )
+        assert kv["node-version"].startswith("v"), kv
+        assert kv["npm-version"], kv
+        assert kv["m10-offline-node"] == "ok", kv
+        assert kv["npm-pkg"] == _NODE_EXPECTED_PKG, kv
+        assert kv["jit-sum"] == _NODE_EXPECTED_JIT_SUM, kv
+        assert kv["wasm-result"] == _NODE_EXPECTED_WASM_RESULT, kv
+        assert kv["wasm-mem-val"] == _NODE_EXPECTED_WASM_MEM, kv
+        vm_before_kib = int(kv["wasm-vmsize-before-kib"])
+        vm_after_kib = int(kv["wasm-vmsize-after-kib"])
+        vm_rss_kib = int(kv["wasm-vmrss-kib"])
+        vm_pte_kib = int(kv["wasm-vmpte-kib"])
+        largest_none_kib = int(kv["wasm-largest-none-kib"])
+        assert vm_before_kib > 0 and vm_after_kib > 0 and vm_rss_kib > 0, kv
+        assert vm_pte_kib >= 0 and largest_none_kib >= 0, kv
+        assert int(kv["fs-promises-size"]) == len(b"libuv-fs-promises\n"), kv
+        assert kv["timer-fired"] == "1", kv
+        assert kv["fs-watch"] == "ok", kv
+        assert kv["worker-result"] == _NODE_EXPECTED_WORKER, kv
+        assert kv["http-status"] == "200", kv
+        assert kv["http-body"] == _NODE_EXPECTED_HTTP, kv
+        assert int(kv["report-size"]) == len(_NODE_EXPECTED_REPORT.encode("utf-8")), kv
+
+        frames = mem_frames(m)
+        free_frames, owned_frames, _, _ = frames
+        min_free_frames = assert_frame_floor(m, frames=frames)
+
+        # Observational metrics only (never asserted against timing ceilings).
+        metrics = {
+            "workload": "node",
+            "accelerator": default_accel(),
+            "guest_mib": 2048,
+            "smp": 2,
+            "node_version": kv["node-version"],
+            "npm_version": kv["npm-version"],
+            "wall_seconds": round(elapsed_s, 3),
+            "wasm_vmsize_before_kib": vm_before_kib,
+            "wasm_vmsize_after_kib": vm_after_kib,
+            "wasm_vmsize_delta_kib": vm_after_kib - vm_before_kib,
+            "wasm_vmrss_kib": vm_rss_kib,
+            "wasm_vmpte_kib": vm_pte_kib,
+            "wasm_largest_none_kib": largest_none_kib,
+            "free_frames": free_frames,
+            "owned_frames": owned_frames,
+            "min_free_frames": min_free_frames,
+        }
+        (artifacts / "node-metrics.json").write_text(
+            json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
+        for key, value in metrics.items():
+            request.node.user_properties.append((f"node_{key}", value))
+
+        assert run(m, "sync", 120) == "sync: ok\n"
+        m.send_line("exit")
+        assert m.wait_exit(30) == EXIT_SUCCESS
+        m.close()
+        m = None
+
+        e2fsck_check(disk)
+
+        assert "census-local" in debugfs_names(disk, "/work-node/m10/node/node_modules")
+        assert {"index.cjs", "package.json"} <= debugfs_names(
+            disk, "/work-node/m10/node/node_modules/census-local"
+        )
+        assert "lumen-local-pkg" in debugfs_names(disk, "/work-node/app/node_modules")
+        assert {"index.cjs", "package.json"} <= debugfs_names(
+            disk, "/work-node/app/node_modules/lumen-local-pkg"
+        )
+        assert {"async.txt", "watched.txt", "report.txt"} <= debugfs_names(
+            disk, "/work-node/app/fs_out"
+        )
+
+        dump_dir = tmp_path / "node-dump"
+        dump_dir.mkdir(exist_ok=True)
+        report_bytes = dump_regular(
+            disk, "/work-node/app/fs_out/report.txt", dump_dir / "report.txt"
+        )
+        assert report_bytes == _NODE_EXPECTED_REPORT.encode("utf-8"), report_bytes
+        watched_bytes = dump_regular(
+            disk, "/work-node/app/fs_out/watched.txt", dump_dir / "watched.txt"
+        )
+        assert watched_bytes == b"after", watched_bytes
+    finally:
+        if m is not None:
+            m.close()
+        if disk is not None:
+            disk.unlink(missing_ok=True)

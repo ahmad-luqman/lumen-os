@@ -8,3 +8,13 @@ tier = "heavy"
 tests = [
     "scenario:test_runtimes::test_cpp20_multifile_build",
 ]
+
+# D3 (#605): Alpine Node.js (V8 JIT, libuv, WebAssembly, worker_threads, HTTP) and offline npm gate.
+[[feature]]
+name = "Alpine Node.js and offline npm gate (node -e smoke, V8 JIT hot loop, WebAssembly linear memory, libuv fs/promises, timers, fs.watch inotify, worker_threads, loopback HTTP, and offline npm install on ext4; 2 GiB KVM heavy tier, #605, D3)"
+milestone = "M10"
+tier = "heavy"
+tests = [
+    "scenario:test_runtimes::test_node_eval_smoke",
+    "scenario:test_runtimes::test_node_v8_jit_libuv_http_and_npm",
+]
