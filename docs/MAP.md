@@ -604,11 +604,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `inotify_all_vfs_events_and_deletion_checkpoints`,
   `inotify_flags_excl_unlink_oneshot_fionread_and_poll`, and
   `inotify_proc_sys_limits_and_ram_scaling`),
-  and `vfs/procfs.rs` (#635: `ReadSequence` keeps generated content per
-  `linux::process::KernelFile`, shared by dup/fork, refreshed on a nonempty
-  read at offset zero and freed at close; scalar/vector and positional reads
-  and file transfers use `KernelFile::read_at`; regression
-  `procfs_meminfo_read_sequence_is_consistent`; writable `sys/net/ipv4/ip_local_port_range` and
+  and `vfs/procfs.rs` (#635: `FileObj::ProcSeq` owns a `ReadSequence` per
+  open file description, shared by dup/fork/SCM_RIGHTS. The first non-empty
+  read generates content; reads at the last read's end reuse it, any other
+  offset (including zero) regenerates it; empty reads do nothing. Last close
+  frees it. Fallible formatting returns ENOMEM; retained capacity is budgeted
+  to min(RAM/64, 16 MiB), with counted per-call fallback on overflow. Sysctls
+  generate per read. Scalar/vector/positional reads and file transfers use
+  `KernelFile::read_at`; regressions `procfs_meminfo_read_sequence_is_consistent`,
+  `procfs_snapshot_budget_and_allocation_failure`, and
+  `procfs_sysctl_reads_are_not_snapshots`; writable `sys/net/ipv4/ip_local_port_range` and
   `sys/fs/inotify/{max_user_instances,max_queued_events,max_user_watches}` (#601), `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,statm,status,uid_map}`, `cpuinfo`,
   `meminfo` (#600/#529: owned-only `MemTotal`, clean/unpinned ext4
   `MemAvailable` (approximate, skips busy caches), Lumen pressure event counters (the 2 GiB gate checks fresh I/O-phase increments; failed-fault reclaim evicts clean pages only, with dirty writeback guarded by a 256-frame reserve), global `Dirty`/`Writeback`/`Shmem` page counters (including shared-anonymous
@@ -624,8 +629,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and held link after reap returning `-EACCES`, #537, #549; `mounts`: an errored
   ext4 volume
   `ro,errors=remount-ro`, `format_mounts_of`, #349; `/proc/<pid>/maps` from
-  `AddressSpace::format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/statm`
-  from `process::process_statm` (`AddressSpace::statm` + `Statm::Display`,
+  `AddressSpace::try_format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/statm`
+  from `process::try_process_statm` (`AddressSpace::statm` + `Statm::Display`,
   zeroed for zombies, #598); `/proc/<pid>/exe`
   updated on `execve`, #381; the node
   kinds, inode numbers, liveness predicates, fds and numeric names

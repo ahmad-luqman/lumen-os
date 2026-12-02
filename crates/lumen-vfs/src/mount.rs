@@ -534,6 +534,29 @@ impl<F: LockFamily> VfsTables<F> {
         self.mounts_with_fs().into_iter().map(|(info, _)| info).collect()
     }
 
+    /// Fallible snapshot for procfs generation; filesystem queries happen outside Lock 9.
+    pub fn try_list_mounts(&self) -> Result<Vec<MountInfo>, VfsError> {
+        let mounts = {
+            let table = self.mounts.lock();
+            let mut out = Vec::new();
+            out.try_reserve_exact(table.mounts.len() + usize::from(table.root.is_some()))
+                .map_err(|_| VfsError::NoMem)?;
+            for rec in table.root.iter().chain(table.mounts.values()) {
+                let mut path = String::new();
+                path.try_reserve_exact(rec.mount_path.len()).map_err(|_| VfsError::NoMem)?;
+                path.push_str(&rec.mount_path);
+                out.push((Arc::clone(&rec.fs), path));
+            }
+            out
+        };
+        let mut out = Vec::new();
+        out.try_reserve_exact(mounts.len()).map_err(|_| VfsError::NoMem)?;
+        for (fs, path) in mounts {
+            out.push(MountInfo::of(fs.as_ref(), path));
+        }
+        Ok(out)
+    }
+
     /// [`list_mounts`](Self::list_mounts)' rows, each with its mount's
     /// filesystem, from one snapshot: for a caller that asks a filesystem
     /// for more than [`MountInfo`] holds (the kernel's `mount`, which asks

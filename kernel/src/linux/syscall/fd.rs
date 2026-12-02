@@ -26,7 +26,9 @@ use crate::linux::process::FileRef;
 use crate::linux::process::{self, AnonObj, ConsoleIo, KernelFile, with_current_console};
 use crate::linux::{errno, general, ioctl};
 use crate::user::{CopyError, copy_from_user, copy_to_user};
-use lumen_vfs::{DevId, InodeType, OpenFlags, SeekFrom, VfsError, VfsInode, VfsLock};
+#[cfg(feature = "ktest")]
+use lumen_vfs::DevId;
+use lumen_vfs::{InodeType, OpenFlags, SeekFrom, VfsError, VfsInode, VfsLock};
 
 /// Bytes moved per step between a file and user memory: the bounce buffer,
 /// on the stack (no heap, so a run's frame count is unchanged).
@@ -50,7 +52,8 @@ pub(super) fn partial(done: usize, err: u32) -> Result<u64, u32> {
 /// across `read_at`. Not on procfs: `/proc/<pid>/maps` takes the address
 /// space's Lock 1 in `read_at`, and Lock 1 comes before Lock 2.
 fn offset_lock_across_read(inode: &dyn VfsInode) -> bool {
-    inode.dev_id() != DevId::PROCFS && !inode.as_any().is_some_and(|i| i.is::<crate::vfs::procfs::ProcfsInode>())
+    // Same predicate as open-time sequence selection, including non-default proc mounts.
+    !crate::vfs::procfs::is_procfs(inode)
 }
 
 /// `n`, the bytes a filesystem says it moved of a `want`-byte chunk,

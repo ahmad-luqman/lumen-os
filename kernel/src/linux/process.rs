@@ -193,6 +193,7 @@ impl Pollable for TtyPoll {
 ///
 /// B5 (`epoll`) appends its variant to [`AnonObj`].
 enum FileObj {
+    ProcSeq(crate::vfs::procfs::ReadSequence),
     Pipe(PipePoll),
     Tty(TtyPoll),
     Anon(AnonObj),
@@ -205,7 +206,6 @@ enum FileObj {
 /// and optional exclusive kernel object ([`FileObj`]).
 pub struct KernelFile {
     inner: OpenFile<KernelVfsLock<u64>>,
-    proc_read: crate::vfs::procfs::ReadSequence,
     /// Active in-flight syscall references (`Fd::file`, `poll`).
     #[cfg(feature = "ktest")]
     io_refs: AtomicU32,
@@ -213,7 +213,7 @@ pub struct KernelFile {
     /// starting at 1. Transitioning 1 -> 0 runs [`Self::release_end`] once.
     end_refs: AtomicU32,
     /// Exclusive kernel-side object (pipe/FIFO, terminal, anonymous object,
-    /// or socket in B1).
+    /// socket, or procfs read sequence).
     obj: Option<FileObj>,
     /// Epoll instances currently watching this description (level-10c leaf,
     /// B5 #476; ARCHITECTURE sections 9 and 10).
@@ -222,13 +222,13 @@ pub struct KernelFile {
 
 impl KernelFile {
     fn from_open_file(inner: OpenFile<KernelVfsLock<u64>>) -> Self {
+        let obj = crate::vfs::procfs::read_sequence_for(&**inner.inode()).map(FileObj::ProcSeq);
         Self {
             inner,
-            proc_read: crate::vfs::procfs::ReadSequence::new(),
             #[cfg(feature = "ktest")]
             io_refs: AtomicU32::new(0),
             end_refs: AtomicU32::new(1),
-            obj: None,
+            obj,
             epitems: SpinLock::new(crate::linux::epoll::EpWatchers::new()),
         }
     }
@@ -236,7 +236,10 @@ impl KernelFile {
     /// Read bytes using this description's procfs sequence when generated.
     /// Procfs callers must release the offset lock before entering here.
     pub(crate) fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
-        self.proc_read.read(&**self.inode(), offset, buf)
+        match &self.obj {
+            Some(FileObj::ProcSeq(seq)) => seq.read(&**self.inode(), offset, buf),
+            _ => self.inode().read_at(offset, buf),
+        }
     }
 
     /// Wrap an already-checked VFS open (`open_inode_guarded`).
@@ -388,7 +391,7 @@ impl KernelFile {
             Some(FileObj::Tty(tty)) => Some(tty),
             Some(FileObj::Anon(anon)) => Some(anon.pollable()),
             Some(FileObj::Sock(sock)) => Some(&**sock),
-            None => self.inner.inode().pollable(),
+            Some(FileObj::ProcSeq(_)) | None => self.inner.inode().pollable(),
         }
     }
 
@@ -455,7 +458,6 @@ impl KernelFile {
         // anonymous objects and inode-pollable files) detaches from watching
         // epoll instances (B5 #476; ARCHITECTURE section 10).
         crate::linux::epoll::release_file(self);
-        self.proc_read.clear();
         match &self.obj {
             Some(FileObj::Pipe(pipe)) => {
                 let end = pipe.end.lock().take();
@@ -466,6 +468,7 @@ impl KernelFile {
             Some(FileObj::Tty(tty)) => tty.0.release(),
             Some(FileObj::Anon(anon)) => anon.release(),
             Some(FileObj::Sock(sock)) => sock.release(),
+            Some(FileObj::ProcSeq(seq)) => seq.clear(),
             None => {}
         }
         // Last fd close: emit IN_CLOSE_* only if no active mmap still holds
@@ -518,7 +521,7 @@ impl Drop for KernelFile {
                     sock.release();
                 }
             }
-            Some(FileObj::Tty(_)) | None => {}
+            Some(FileObj::ProcSeq(_)) | Some(FileObj::Tty(_)) | None => {}
         }
         // Uninstalled descriptions (e.g. interrupted FIFO open, failed devpts::open,
         // -ENXIO on anon/socket) skip `release_end` but still hold an OpenGuard;
@@ -2444,18 +2447,25 @@ pub fn process_address_space(pid: u32) -> Option<Arc<AddressSpace>> {
 /// [`active_pids`]; empty while it has no address space (its takedown, a
 /// zombie), as Linux's for a process with no `mm`. Formatted under the
 /// space's Lock 1, every process lock released.
+#[cfg(feature = "ktest")]
 pub fn process_maps(pid: u32) -> Option<Vec<u8>> {
     let space = active(pid)?.address_space();
     Some(space.map_or_else(Vec::new, |space| space.format_maps()))
 }
 
-/// `/proc/<pid>/statm`'s text for `pid`: `None` unless it is one of
-/// [`active_pids`]; all zeros when it has no address space (a zombie,
-/// matching Linux `proc_pid_statm`). Counted under Lock 1 with every process
-/// lock released, formatted after.
-pub fn process_statm(pid: u32) -> Option<Vec<u8>> {
-    let statm = active(pid)?.address_space().map(|space| space.statm()).unwrap_or_default();
-    Some(alloc::format!("{statm}").into_bytes())
+pub fn try_process_maps(pid: u32) -> Result<Vec<u8>, VfsError> {
+    let space = active(pid).ok_or(VfsError::NoEnt)?.address_space();
+    space.map_or_else(|| Ok(Vec::new()), |space| space.try_format_maps())
+}
+
+pub fn try_process_statm(pid: u32) -> Result<Vec<u8>, VfsError> {
+    use core::fmt::Write;
+    let statm = active(pid).ok_or(VfsError::NoEnt)?.address_space().map(|s| s.statm()).unwrap_or_default();
+    let mut out = alloc::string::String::new();
+    // Seven usize fields, spaces and newline; reserve before formatting.
+    out.try_reserve(7 * 20 + 7).map_err(|_| VfsError::NoMem)?;
+    let _ = write!(out, "{statm}");
+    Ok(out.into_bytes())
 }
 
 /// The kernel thread `pid`'s leader runs on (its id in `sched::threads()`,

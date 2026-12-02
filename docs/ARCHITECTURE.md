@@ -5503,7 +5503,15 @@ stack, the offset's lock (Lock 2) held across each chunk's `read_at`/
 given back to the offset). On procfs the offset's lock isn't held across
 `read_at` (`/proc/<pid>/maps` takes Lock 1 there): the chunk is read at a
 snapshot of the offset, which moves after only if nothing moved it
-meanwhile. An `O_APPEND` write goes through `VfsInode::append`, one chunk
+meanwhile. Generated procfs seq-file content is held per open file description
+from the first non-empty read while reads continue at the previous read's end;
+any other offset (including zero) regenerates it, and empty reads do nothing.
+The description and snapshot are shared by dup/fork/SCM_RIGHTS and freed at
+last close. Generation is fallible (ENOMEM); retained allocation capacity has
+a global min(RAM/64, 16 MiB) budget (`PROC_SNAPSHOT_MAX_BYTES`), with per-call
+generation and a fallback counter when it cannot fit. Sysctls generate per
+read. Positional reads and transfers use the same sequence. An `O_APPEND`
+write goes through `VfsInode::append`, one chunk
 at a time (a write over 4 KiB can have another appender's data land
 between its chunks). `close` takes the entry out under the table's lock
 and, after it, releases every current table member's POSIX record locks
@@ -10566,7 +10574,16 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     `/dev/shm` (`0:7`, mode 1777, its own quota of the default 32 MiB; POSIX
     shared memory and named semaphores, musl's `shm_open`/`sem_open`).
 - **`/proc` (`procfs`, `dev = 0:4`):** read-only dynamically generated views
-  (`st_size == 0` on virtual regular files, matching Linux):
+  (`st_size == 0` on virtual regular files, matching Linux). Seq-file views
+  are generated on the first non-empty read per open file description, kept
+  while reads continue at the preceding read's end, and regenerated on any
+  other offset (including zero); empty reads leave the sequence unchanged.
+  dup/fork/SCM_RIGHTS share the open description and its snapshot; last close
+  frees it. Allocation is fallible (ENOMEM). Retained capacity is charged to
+  a global min(RAM/64, `PROC_SNAPSHOT_MAX_BYTES` = 16 MiB) budget; exceeding
+  it serves that read by per-call generation without retaining the result and
+  increments `SNAPSHOT_FALLBACKS` (visible to ktests). `/proc/sys` handlers
+  generate per read, without snapshots.
   - `/proc/self` → symlink to `<current_pid>`; `/proc/<pid>` resolves for the
     calling process's PID. None of these per-process nodes is ever in
     `DentryCache` or `InodeCache` (`cacheable()` is `false`), so each lookup
@@ -10598,7 +10615,7 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     memory at load, are named by the ranges the loader (`commit_loaded_elf`)
     records (each segment's file bytes, at its file offset; its `.bss`
     past them anonymous), trimmed by any unmap over them; the lines'
-    formatting is `lumen_vm::maps`'s, host-tested), enabling `musl`'s `pthread_getattr_np` and runtime stack/mapping
+    formatting is `lumen_vm::maps::try_write_maps`'s, host-tested), enabling `musl`'s `pthread_getattr_np` and runtime stack/mapping
     discovery (empty for a process with no address space, its takedown or
     a zombie, as Linux's). Generated lock-order-safely by cloning
     `Arc<AddressSpace>` under `Process::mm` (found through `PROCS`), releasing
@@ -10761,6 +10778,9 @@ order: a lock may be taken while holding only locks above it.
     every chunk, released across a blocking wait as a pipe's is; Linux's
     lock_sock), a unix connection's StreamPair, a unix
     socket's DgramQueue or a Listener (sections 7 and 10)
+ 0a. Procfs `ReadSequence` (SleepMutex), per open file description: after
+    Lock 0's `OpenFile::pos` or a pipe's Lock 0, before Lock 1. Positional
+    reads take it without pos. Never acquire it under Lock 2 or a SpinLock.
  1. AddressSpace::inner (SleepMutex); two only in fork_copy, the parent's
     then the child's (the child is new: nothing else holds it)
  1a. The TLB shootdown board, SHOOTDOWN (SleepMutex): taken only under

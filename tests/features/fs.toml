@@ -643,6 +643,6 @@ milestone = "M10"
 tests = ["ktest:lumen_kernel::vfs::procfs::pressure_meminfo_excludes_dirty_and_pinned_pages_from_available"]
 
 [[feature]]
-name = "Procfs generated contents stay consistent across chunked reads per open description; rewind regenerates (#635)"
+name = "Procfs per-open-description snapshots continue at read_pos, regenerate otherwise, share dup/fork/SCM_RIGHTS lifetime, free at last close, use fallible budgeted generation with per-call fallback; sysctls generate per read (#635)"
 milestone = "M10"
-tests = ["ktest:lumen_kernel::vfs::procfs::procfs_meminfo_read_sequence_is_consistent"]
+tests = ["ktest:lumen_kernel::vfs::procfs::procfs_meminfo_read_sequence_is_consistent", "ktest:lumen_kernel::vfs::procfs::procfs_snapshot_budget_and_allocation_failure", "ktest:lumen_kernel::vfs::procfs::procfs_sysctl_reads_are_not_snapshots"]

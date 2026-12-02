@@ -165,7 +165,12 @@ pub fn tables() -> &'static KernelVfsTables {
     &TABLES
 }
 
-/// Snapshot all active mounts (`VfsTables::list_mounts`).
+/// Fallibly snapshot all active mounts (`VfsTables::try_list_mounts`).
+pub fn try_list_mounts() -> Result<Vec<MountInfo>, VfsError> {
+    TABLES.try_list_mounts()
+}
+
+#[cfg(feature = "ktest")]
 pub fn list_mounts() -> Vec<MountInfo> {
     TABLES.list_mounts()
 }
