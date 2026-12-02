@@ -1085,9 +1085,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `crates/lumen-demo`: fixed-point Mandelbrot, dealing image rows to CPUs
   in bands, and Game of Life with its patterns (host-tested; the `life`
   command's and the Life app's, a path dependency of `apps/`, #202).
-- `crates/lumen-elf`: ELF symbol-table reader and `loader` (`ElfHeader`,
+- `crates/lumen-elf`: ELF symbol-table reader, `loader` (`ElfHeader`,
   bounded header-only parsing `parse_headers`/`parse_headers_with_pie_base`/
-  `parse_interp_headers`, `validate_interp`, `tests/allocations.rs`, #381)
+  `parse_interp_headers`, `validate_interp`, `tests/allocations.rs`, #381),
+  `stack` (`build_initial_stack`, `AuxvInfo`, `InitialStack`, `StackBuildError`:
+  Linux v6.12 initial user stack layout with 8-byte zero end marker, `execfn`,
+  ascending contiguous `argv` then `envp` strings, 16-byte aligned `AT_RANDOM`
+  and `%rsp`, #623)
   (host-tested); `shebang`
   (#343: a `#!` header from a file's first `BINPRM_BUF_SIZE` (256) bytes,
   as Linux's `load_script`: `parse` giving a `Shebang` (interpreter, at most

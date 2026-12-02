@@ -679,3 +679,23 @@ def test_sigsegv_ucontext_recovery(boot, tmp_path):
     assert "FAIL" not in out, out
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def test_initial_stack_argv_envp_layout(boot, tmp_path):
+    """#623: initial stack argv/envp strings are contiguous and ascending below
+    AT_EXECFN and the 8-byte zero end marker (libuv process.title)."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    warm_up(m)
+    out = run(m, f"linux {PROC} exec-stack-layout first second", 120)
+    assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
+        "shell-load-layout",
+        "execve-argv-envp-layout",
+        "execve-empty-envp-layout",
+    ], out
+    assert re.search(rf"linux: {PROC} exit=0 leaked_frames=0\b", out), out
+    assert "FAIL" not in out, out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS

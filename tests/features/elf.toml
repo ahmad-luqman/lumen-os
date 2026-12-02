@@ -57,3 +57,11 @@ tests = ["ktest:lumen_kernel::linux::exec::exec_load_releases_heap_and_frames"]
 name = "Shell loading and execve share AT_RANDOM fallback and warn once without a seeded RNG"
 milestone = "M8"
 tests = ["scenario:test_linux_proc::test_exec_uses_unseeded_random_fallback"]
+
+[[feature]]
+name = "Linux-order initial user stack strings (#623): ascending contiguous argv then envp below AT_EXECFN and an 8-byte zero end marker, 16-byte aligned AT_RANDOM and rsp (libuv process.title)"
+milestone = "M10"
+tests = [
+    "cargo:lumen-elf",
+    "scenario:test_linux_proc::test_initial_stack_argv_envp_layout",
+]

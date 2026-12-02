@@ -586,7 +586,8 @@ mod tests {
                         assert_eq!((sizes.argc(), sizes.envc()), (argv.len(), envp.len()));
                         let strings = sizes.string_bytes();
                         let table = sizes.pointer_bytes() + 3 * 8; // argc + both NULL slots
-                        let required = strings.div_ceil(16) * 16 + 16 + table.div_ceil(16) * 16 + aux_bytes;
+                        // Strings + 8-byte zero end marker at stack top, 16-byte aligned above AT_RANDOM.
+                        let required = (strings + 8).div_ceil(16) * 16 + 16 + table.div_ceil(16) * 16 + aux_bytes;
                         let mut buf = vec![0xcc; required];
                         let built = build_initial_stack(&mut buf, USER_STACK_TOP, argv, envp, &execfn, [42; 16], &auxv)
                             .unwrap();
