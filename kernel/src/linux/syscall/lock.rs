@@ -272,6 +272,21 @@ fn fcntl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
             let pipe = file.pipe().ok_or(errno::EBADF)?;
             pipe.set_capacity(argi as u32).map(|cap| cap as u64)
         }
+        general::F_GET_SEALS => {
+            let seals = crate::vfs::tmpfs::get_seals(&**file.inode()).map_err(vfs)?;
+            Ok(u64::from(seals.bits()))
+        }
+        general::F_ADD_SEALS => {
+            // Linux v6.12 `memfd_add_seals`: require `FMODE_WRITE` (`-EPERM`),
+            // then validate seal bits (`-EINVAL`), then check inode type and
+            // apply atomically under Lock 4.
+            if !file.is_writable() {
+                return Err(errno::EPERM);
+            }
+            let seals = crate::vfs::tmpfs::Seals::from_bits(argi as u32).ok_or(errno::EINVAL)?;
+            crate::vfs::tmpfs::add_seals(&**file.inode(), seals).map_err(vfs)?;
+            Ok(0)
+        }
         _ => Err(errno::EINVAL),
     }
 }

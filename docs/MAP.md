@@ -258,8 +258,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (`paging::map_user_page_counted` charges table allocations), sized shared
   anonymous objects with VMA-owned identity and offsets for fork/remap aliases and hole
   invalidation; `tmpfs::TmpfsInode::punch_pages` and `PageCache::punch_pages`
-  invalidate mapper leaves before and after removing file storage (#596),
-  and `Mappers::writable_vmas` for shared may-write VMA accounting;
+  invalidate mapper leaves before and after removing file storage (#596;
+  `MADV_REMOVE` returns `-EPERM` under `F_SEAL_WRITE`/`F_SEAL_FUTURE_WRITE`, #597),
+  and `Mappers::writable_vmas` + `WritableReservation` for shared may-write VMA accounting;
   `m10_remap_moves_frames_and_fork_omits_flagged_pages` and
   `m10_remap_rekeys_cache_pins_and_writable_guards` exercise remapping;
   `m10_future_lock_growth_and_populate_permissions` checks lock limits and
@@ -520,7 +521,21 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `EntryCharge` and `Children`, the only code reserving or giving one back;
   `quota_use`, a mount's `QuotaUse` for `mount`, #324; `mknod` FIFOs with
   a boxed `FifoSlot` (`Option<Box<FifoSlot>>`, #386) and `Node::Socket`
-  (`S_IFSOCK`, #478), and `statfs`, #391),
+  (`S_IFSOCK`, #478), and `statfs`, #391; M10 B2 #597: kernel-internal `memfd`
+  tmpfs on `DevId::MEMFD` `0:11` (`MemfdSealing`, `new_memfd`, lock-free
+  `memfd_path` from `TmpfsInode::memfd_name`, `memfd_statfs` reporting
+  `TMPFS_MAGIC` with zero counts while quota is unbounded, `memfd_used_bytes`,
+  `st_nlink == 0`), `Seals` (`F_SEAL_SEAL`/`SHRINK`/`GROW`/`WRITE`/
+  `FUTURE_WRITE`/`EXEC`, `ANY_WRITE`) in `Node::File` preset to `F_SEAL_SEAL`
+  on ordinary regular tmpfs files and memfds without either `MFD_ALLOW_SEALING`
+  or `MFD_NOEXEC_SEAL` (or `F_SEAL_EXEC` with `MFD_NOEXEC_SEAL`),
+  `get_seals`/`add_seals` (only `add_seals` reads `Mappers::writable_vmas`
+  under Lock 4; `try_add_writable_mapping` checks seals and returns
+  `MmapSeal::Writable(WritableReservation)` under Lock 4), 2 MiB large-folio
+  `F_SEAL_GROW` span checks (`SHMEM_MAX_FOLIO_SIZE`,
+  `write_at_with_remaining`, `append_with_remaining`), `truncate`, `set_mode`
+  (`F_SEAL_EXEC`), and `punch_pages` seal checks, `as_tmpfs` helper, and ktest
+  `tmpfs_memfd_and_regular_file_seals`),
   `vfs/devfs.rs` (`null`, `zero`, `random`, `urandom`, `tty`, `console`,
   `ptmx` with `TerminalOpen::{Ptmx, Alias, Console}` and `terminal_open`, #388, #389;
   `DevKind::MountDir`, the fixed `pts` and `shm` directories other
@@ -686,7 +701,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   each replaced by its issue (`proc.rs` implements B3's (#598) `getrlimit`/
   `setrlimit`/`getgroups`/`setgroups` and full 16-resource cross-process
   `prlimit64`, `mem.rs` wires `RLIMIT_AS`/`RLIMIT_DATA` into `mmap`/`mprotect`/
-  `brk`, `task.rs` wires `RLIMIT_AS` into `execve`, and `mod.rs`'s `RLIMIT_FSIZE`
+  `brk` and implements B2's (#597) `memfd_create` (`MFD_CLOEXEC`,
+  `MFD_ALLOW_SEALING`, `MFD_NOEXEC_SEAL`, `MFD_EXEC`, with `KernelFile::new_memfd`
+  in `process.rs`, `UserVmError::Permission` + Lock 1 -> Lock 4
+  `try_add_writable_mapping` (`WritableReservation`) + ktest-only seam
+  `AddressSpace::mmap_file_with_seal_hook` in `mm/user_vm.rs`, `/proc/<pid>/fd`
+  memfd reopen naming, `MAX_RW_COUNT` regular-file write cap (`write_cap`),
+  per-chunk `fatal_signal_pending` checks, and 2 MiB folio / 64 KiB
+  `SPLICE_ROUND` `F_SEAL_GROW` span checks in `fd.rs` and `io.rs`, `fstatfs`
+  `TMPFS_MAGIC` (zero counts) in `sys.rs`, `F_ADD_SEALS`/`F_GET_SEALS` in
+  `lock.rs`, and ktests `mem_memfd_create_validation_and_proc_fd`,
+  `mem_memfd_seals_mmap_mprotect_and_future_write`,
+  `mem_memfd_mmap_blocks_seal_write_deterministically`,
+  `mem_large_write_stops_on_fatal_signal`, and
+  `mem_memfd_seal_write_races_mmap_atomically`), `task.rs` wires `RLIMIT_AS` into `execve`, and `mod.rs`'s `RLIMIT_FSIZE`
   helpers (`fsize_write_budget`, `fsize_check_limits`, `check_fsize_newsize`)
   are wired into `fd.rs`, `io.rs` and `meta.rs`, with `check_fsize_fallocate`
   kept ready for C2 #602);
@@ -1189,7 +1217,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `procfs` (`/proc`'s `ProcKind`s incl. `PidStatm` (#598), their inode numbers, types, modes,
   `WritePolicy`, `INIT_NET_NS_NAME`, and `is_live` predicates (#549), `ProcFd`:
   an fd in `0..MAX_FDS`, `ProcFd::parse`, and `parse_canonical_u32`: one
-  name per number), `DevId::NSFS` (`0:10`), `StatFs::NSFS`, `WritePolicy`, and
+  name per number), `DevId::NSFS` (`0:10`), `DevId::MEMFD` (`0:11`, #597), `StatFs::NSFS`, `WritePolicy`, and
   `VfsInode::{write_policy, pseudo_path}` (#549), `pseudo` (what devfs and procfs share: `fill_readdir`,
   a listing keyed by entry, and `fixed_namespace_ops!`, the seven namespace
   operations each `-EROFS`), `ext4` (#292, #294: what the ext4 adapter encodes and

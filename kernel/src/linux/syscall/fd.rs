@@ -141,17 +141,27 @@ pub(super) fn read_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<
     Ok(done as u64)
 }
 
+/// Per-call byte cap for `write`/`writev`/`pwrite64`: `MAX_RW_COUNT` on
+/// regular files (matching Linux `rw_verify_area`, `sendfile`, and
+/// `copy_file_range`), and `MAX_SINGLE_IO` on special files.
+pub(super) fn write_cap(inode: &dyn VfsInode) -> usize {
+    if inode.inode_type() == InodeType::File { crate::net::sock::MAX_RW_COUNT } else { MAX_SINGLE_IO }
+}
+
 /// Write one chunk (already in kernel memory) to `file` under its offset's
 /// lock: at the offset, or with `O_APPEND` at the end through
-/// `VfsInode::append` (the end found and written in one hold of the inode's
-/// lock). The offset moves past what was written; returns where it began
+/// `tmpfs::append_with_remaining` / `VfsInode::append` (the end found and
+/// written in one hold of the inode's lock). `request_remaining` is the full
+/// remaining byte count of the surrounding syscall (or current splice round;
+/// at least `chunk.len()`) so `F_SEAL_GROW` evaluates each 2 MiB folio span
+/// accurately. The offset moves past what was written; returns where it began
 /// and how much.
-pub(super) fn write_chunk(file: &KernelFile, chunk: &[u8]) -> Result<(u64, usize), VfsError> {
+pub(super) fn write_chunk(file: &KernelFile, chunk: &[u8], request_remaining: usize) -> Result<(u64, usize), VfsError> {
     let mut off = file.offset.lock();
     let (pos, n) = if file.status_flags() & OpenFlags::O_APPEND != 0 {
-        file.inode().append(chunk)?
+        crate::vfs::tmpfs::append_with_remaining(&**file.inode(), chunk, request_remaining)?
     } else {
-        (*off, file.inode().write_at(*off, chunk)?)
+        (*off, crate::vfs::tmpfs::write_at_with_remaining(&**file.inode(), *off, chunk, request_remaining)?)
     };
     let n = checked_len(n, chunk.len())?;
     *off = pos.saturating_add(n as u64);
@@ -161,9 +171,10 @@ pub(super) fn write_chunk(file: &KernelFile, chunk: &[u8]) -> Result<(u64, usize
 /// Compute the byte budget for a `write`/`writev` of `count` bytes to `file`
 /// (caller holds `file.lock_pos()`), enforcing `RLIMIT_FSIZE` once across the
 /// whole call so a multi-iovec short write at the limit never sends a spurious
-/// `SIGXFSZ`.
+/// `SIGXFSZ`. Regular files use `MAX_RW_COUNT` (`write_cap`); special files
+/// keep `MAX_SINGLE_IO`.
 fn write_file_budget(file: &KernelFile, count: u64) -> Result<usize, u32> {
-    let capped = count.min(MAX_SINGLE_IO as u64);
+    let capped = count.min(write_cap(&**file.inode()) as u64);
     super::fsize_write_budget(&**file.inode(), capped, || {
         if file.status_flags() & OpenFlags::O_APPEND != 0 {
             Ok(file.inode().stat().map_err(vfs)?.size)
@@ -174,37 +185,45 @@ fn write_file_budget(file: &KernelFile, count: u64) -> Result<usize, u32> {
     .map(|n| n as usize)
 }
 
-/// Write up to `limit` bytes (already checked against `MAX_SINGLE_IO` and
-/// `RLIMIT_FSIZE`) from user memory at `user_buf` to `file` at its offset.
-fn write_file_checked(file: &KernelFile, user_buf: u64, limit: usize) -> Result<u64, u32> {
+/// Write up to `limit` bytes (already checked against the per-call cap and
+/// `RLIMIT_FSIZE`) from user memory at `user_buf` to `file` at its offset,
+/// reporting `request_remaining` bytes left in the full syscall (which may
+/// exceed `limit` across `writev` iovecs).
+fn write_file_checked(file: &KernelFile, user_buf: u64, limit: usize, request_remaining: usize) -> Result<u64, u32> {
     // Linux v6.12 `vfs_write` still calls `->write` for `count == 0`, so
     // `WritePolicy::SkipRoMount` virtual control files (`uid_map`/`gid_map`)
     // enforce `-EPERM` even on a zero-length write.
     if limit == 0 && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount {
-        return write_chunk(file, &[]).map(|(_, n)| n as u64).map_err(vfs);
+        return write_chunk(file, &[], 0).map(|(_, n)| n as u64).map_err(vfs);
     }
-    write_chunks_from_user(user_buf, limit, |_, chunk| write_chunk(file, chunk).map(|(_, n)| n))
+    write_chunks_from_user(user_buf, limit, |done, chunk| {
+        write_chunk(file, chunk, request_remaining - done).map(|(_, n)| n)
+    })
 }
 
-/// Write up to `count` bytes (at most `MAX_SINGLE_IO`, capped by `RLIMIT_FSIZE`)
-/// from user memory at `user_buf` to `file` at its offset, a chunk at a time:
-/// each copied in first, then written under the offset's lock. With `O_APPEND`
-/// each chunk goes through `VfsInode::append`, which finds the end and writes
-/// there in one hold of the inode's lock, so appenders on other open files
-/// can't write over it; a write longer than one chunk (4 KiB) can have another
-/// appender's data land between its chunks.
+/// Write up to `count` bytes (capped by `write_cap` and `RLIMIT_FSIZE`) from
+/// user memory at `user_buf` to `file` at its offset, a chunk at a time: each
+/// copied in first, then written under the offset's lock. With `O_APPEND` each
+/// chunk goes through `tmpfs::append_with_remaining` (delegating to
+/// `VfsInode::append` on non-tmpfs), which finds the end and writes there in
+/// one hold of the inode's lock, so appenders on other open files can't write
+/// over it; a write longer than one chunk (4 KiB) can have another appender's
+/// data land between its chunks.
 pub(super) fn write_file(file: &KernelFile, user_buf: u64, count: u64) -> Result<u64, u32> {
     let limit = write_file_budget(file, count)?;
-    write_file_checked(file, user_buf, limit)
+    write_file_checked(file, user_buf, limit, limit)
 }
 
 /// The write side's chunk loop (`write`'s and `pwrite64`'s): copy up to
-/// `limit` bytes in from user memory at `user_buf`, a chunk (4 KiB) at a
+/// `limit` bytes in from user memory at `user_buf`, a chunk (up to 4 KiB) at a
 /// time into a bounce buffer on the stack, and hand each to `write(done,
 /// chunk)` (`done`: the bytes written before it), which says how many it
-/// wrote. Until all of it, a short write, a copy that faults or an error:
-/// the bytes written by then if any, else the errno. No lock is held
-/// across a copy in except the caller's position lock, when applicable.
+/// wrote. Checks for a pending fatal signal before each chunk (matching Linux
+/// `generic_perform_write`'s per-folio `fatal_signal_pending` check), stopping
+/// with the bytes written so far or `-EINTR` if none. Until all of it, a short
+/// write, a copy that faults or an error: the bytes written by then if any,
+/// else the errno. No lock is held across a copy in except the caller's
+/// position lock, when applicable.
 pub(super) fn write_chunks_from_user(
     user_buf: u64,
     limit: usize,
@@ -213,6 +232,9 @@ pub(super) fn write_chunks_from_user(
     let mut kbuf = [0u8; FILE_CHUNK];
     let mut done = 0usize;
     while done < limit {
+        if super::fatal_signal_pending() {
+            return partial(done, errno::EINTR);
+        }
         let want = (limit - done).min(FILE_CHUNK);
         let Some(addr) = user_buf.checked_add(done as u64) else {
             return partial(done, errno::EFAULT);
@@ -639,7 +661,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount
         && iovs.iter().all(|s| s.len == 0)
     {
-        return write_chunk(&file, &[]).map(|(_, n)| n as u64).map_err(vfs);
+        return write_chunk(&file, &[], 0).map(|(_, n)| n as u64).map_err(vfs);
     }
     let total_planned: u64 = iovs.iter().map(|s| s.len).sum();
     let budget = write_file_budget(&file, total_planned)?;
@@ -656,7 +678,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         let wrote = match tty {
             _ if file.tty().is_some() => file.tty().unwrap().write(span.base, want, file.is_nonblock()),
             Some(io) => write_from_user(io, span.base, want).map(|n| n as u64),
-            None => write_file_checked(&file, span.base, want as usize),
+            None => write_file_checked(&file, span.base, want as usize, room),
         };
         match wrote {
             Ok(n) => {
@@ -697,7 +719,9 @@ fn openat(dirfd: Dirfd, path: UserPtr, flags: OpenFlags, mode: Mode) -> Result<u
         // unmap every address space's pages, as `truncate` does.
         super::unmap_past(&**file.inode(), 0);
     }
-    if file.inode().pseudo_path().is_none()
+    if let Some(memfd_path) = crate::vfs::tmpfs::memfd_path(&**file.inode()) {
+        file.path = memfd_path;
+    } else if file.inode().pseudo_path().is_none()
         && let Some(full) = start.display_path(&file.path)
     {
         file.path = full;
@@ -1241,7 +1265,7 @@ fn ktest_append_from_every_cpu(inode: &alloc::sync::Arc<dyn VfsInode>) -> crate:
             scope.spawn_on(cpu, "append-ktest", move || {
                 for i in 0..PER_CPU {
                     let rec = alloc::format!("{n:02}:{i:04}\n");
-                    if write_chunk(&files[n % 2], rec.as_bytes()).map(|(_, w)| w) != Ok(RECORD) {
+                    if write_chunk(&files[n % 2], rec.as_bytes(), RECORD).map(|(_, w)| w) != Ok(RECORD) {
                         refused_ref.fetch_add(1, Ordering::Relaxed);
                     }
                 }

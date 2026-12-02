@@ -159,6 +159,8 @@ pub enum UserVmError {
     /// `mmap` of a file with no pages to map: anything but a regular `ext4`
     /// or `tmpfs` file.
     NoDev,
+    /// `mmap` refused by a file seal (`-EPERM`).
+    Permission,
     ImageRead(VfsError),
 }
 
@@ -180,7 +182,7 @@ impl UserVmError {
             UserVmError::Stack(_) => errno::E2BIG,
             UserVmError::NoDev => errno::ENODEV,
             UserVmError::LockedLimit => errno::EAGAIN,
-            UserVmError::LockPermission => errno::EPERM,
+            UserVmError::LockPermission | UserVmError::Permission => errno::EPERM,
             UserVmError::ImageRead(e) => e.to_errno(),
         }
     }
@@ -214,6 +216,7 @@ impl fmt::Display for UserVmError {
             UserVmError::NoDev => f.write_str("the file can't be mapped"),
             UserVmError::LockedLimit => f.write_str("memory-lock limit exceeded"),
             UserVmError::LockPermission => f.write_str("memory locking is not permitted"),
+            UserVmError::Permission => f.write_str("file seal prevents mapping"),
             UserVmError::ImageRead(e) => write!(f, "executable read: {e}"),
         }
     }
@@ -577,12 +580,30 @@ pub struct Mappers {
     writable_vmas: AtomicU64,
 }
 
+/// RAII reservation holding one tentative `+1` on [`Mappers::writable_vmas`]
+/// from [`Mappers::reserve_writable_vma`] until `sync_writable_vmas` commits
+/// the permanent count (or until a failed `mmap` unwinds).
+pub(crate) struct WritableReservation<'a>(&'a Mappers);
+
+impl Drop for WritableReservation<'_> {
+    fn drop(&mut self) {
+        self.0.sub_writable_vmas(1);
+    }
+}
+
 impl Mappers {
     /// Number of shared VMAs whose original descriptor permits writes.
-    /// B2 uses this count for F_SEAL_WRITE; mprotect never grants may-write.
-    #[allow(dead_code)] // consumed by the parallel memfd/seals lane (#597)
+    /// Read under Lock 4 by `F_ADD_SEALS(F_SEAL_WRITE)`; `mprotect` never grants may-write.
     pub fn writable_vmas(&self) -> u64 {
         self.writable_vmas.load(Ordering::Acquire)
+    }
+
+    /// Reserve one tentative writable-VMA count (`+1`) and return an RAII guard
+    /// that subtracts it on drop. Called under Lock 4 by
+    /// `TmpfsInode::try_add_writable_mapping`.
+    pub(crate) fn reserve_writable_vma(&self) -> WritableReservation<'_> {
+        self.add_writable_vmas(1);
+        WritableReservation(self)
     }
 
     fn add_writable_vmas(&self, n: u64) {
@@ -662,7 +683,9 @@ pub struct MappedFile {
     /// mount with `EROFS`, but an `ext4` volume can go read-only after the
     /// open, `errors=remount-ro`, #349, so the caller says;
     /// `OpenFile::new_unchecked_flags`, which skips the open's check, is
-    /// the ktests' alone.)
+    /// used only by ktests and kernel-internal constructors such as
+    /// `KernelFile::new_memfd`, `new_anon`, `new_pipe_end`, `new_tty_end`,
+    /// and `new_sock`.)
     may_write: bool,
 }
 
@@ -1638,6 +1661,36 @@ impl AddressSpace {
         self.mmap_file_with_limits(place, len, prot, file, offset, sharing, VmLimits::UNLIMITED, lock)
     }
 
+    /// Ktest-only variant of [`Self::mmap_file`] that runs `after_seal_check`
+    /// right after `TmpfsInode::try_add_writable_mapping` returns `Writable`
+    /// or `StripMayWrite` (with Lock 1 held and Lock 4 released) and before
+    /// `map_locked` / `sync_writable_vmas`.
+    #[cfg(feature = "ktest")]
+    #[allow(clippy::too_many_arguments)]
+    pub fn mmap_file_with_seal_hook(
+        self: &Arc<Self>,
+        place: MapPlace,
+        len: u64,
+        prot: Prot,
+        file: MappedFile,
+        offset: u64,
+        sharing: Sharing,
+        lock: MapLock,
+        after_seal_check: impl FnOnce(),
+    ) -> Result<u64, UserVmError> {
+        self.mmap_file_with_limits_inner(
+            place,
+            len,
+            prot,
+            file,
+            offset,
+            sharing,
+            VmLimits::UNLIMITED,
+            lock,
+            after_seal_check,
+        )
+    }
+
     /// Register a lazy file-backed VMA over `[offset, offset + len)` of the
     /// file `file` holds open (`mmap(2)` of a file descriptor, whose open
     /// reference it is), shared or private as `sharing` says, enforcing
@@ -1673,17 +1726,34 @@ impl AddressSpace {
         limits: VmLimits,
         lock: MapLock,
     ) -> Result<u64, UserVmError> {
+        self.mmap_file_with_limits_inner(place, len, prot, file, offset, sharing, limits, lock, || {})
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn mmap_file_with_limits_inner(
+        self: &Arc<Self>,
+        place: MapPlace,
+        len: u64,
+        prot: Prot,
+        file: MappedFile,
+        offset: u64,
+        sharing: Sharing,
+        limits: VmLimits,
+        lock: MapLock,
+        after_seal_check: impl FnOnce(),
+    ) -> Result<u64, UserVmError> {
+        use crate::vfs::tmpfs::{self, MmapSeal};
+
         let MappedFile { kept, may_write } = file;
-        let (shared, may_write) = match sharing {
+        let (shared, mut may_write) = match sharing {
             Sharing::Private => (false, true),
             Sharing::Shared => (true, may_write),
         };
-        let inode = kept.inode();
-        if !page_cache::mappable(&**inode) {
+        let inode = Arc::clone(kept.inode());
+        if !page_cache::mappable(&*inode) {
             return Err(UserVmError::NoDev);
         }
-        let file_id = file_id_of(&**inode);
-        let mapping = FileMapping { file_id, offset, shared, may_write };
+        let file_id = file_id_of(&*inode);
         // Declared before `inner`, so dropped after it is released.
         let mut spare = Some(kept);
         let mut gone_files = Vec::new();
@@ -1691,6 +1761,31 @@ impl AddressSpace {
         if inner.torn_down {
             return Err(UserVmError::OutOfMemory);
         }
+        // For shared may-write mappings of tmpfs/memfd inodes, check seals and
+        // raise `writable_vmas` together under Lock 4 (Lock 1 -> Lock 4 is in
+        // order) so a concurrent `F_SEAL_WRITE` and a new writable mapping
+        // cannot both succeed. `MmapSeal::Writable` carries the RAII
+        // `WritableReservation` guard, which stays live until
+        // `sync_writable_vmas` commits the permanent count (and releases the
+        // tentative +1 either way on return).
+        let mut _reservation = None;
+        if shared
+            && may_write
+            && let Some(tmpfs) = tmpfs::as_tmpfs(&*inode)
+        {
+            match tmpfs.try_add_writable_mapping(prot.write()) {
+                MmapSeal::Writable(res) => {
+                    _reservation = Some(res);
+                    after_seal_check();
+                }
+                MmapSeal::StripMayWrite => {
+                    may_write = false;
+                    after_seal_check();
+                }
+                MmapSeal::Refuse => return Err(UserVmError::Permission),
+            }
+        }
+        let mapping = FileMapping { file_id, offset, shared, may_write };
         let stack = inner.stack_bounds();
         let mapped = inner
             .map_locked(lock, |vmas| vmas.map_with_limits(place, len, prot, Backing::File(mapping), limits, stack))?;
@@ -5346,7 +5441,7 @@ impl AddressSpace {
                     }
                     Backing::File(fm) => {
                         let inode = inner.mapped_files.get(&fm.file_id).expect("mapped file").inode().clone();
-                        if !inode.as_any().is_some_and(|a| a.is::<crate::vfs::tmpfs::TmpfsInode>()) {
+                        if crate::vfs::tmpfs::as_tmpfs(&*inode).is_none() {
                             return Err(errno::EOPNOTSUPP);
                         }
                         let offset = fm.offset + cursor - vma.start;
@@ -5362,11 +5457,10 @@ impl AddressSpace {
                         space.invalidate_file_range(id, a, b);
                     }
                     before_punch();
-                    inode
-                        .as_any()
-                        .and_then(|i| i.downcast_ref::<crate::vfs::tmpfs::TmpfsInode>())
+                    crate::vfs::tmpfs::as_tmpfs(&*inode)
                         .expect("checked tmpfs")
-                        .punch_pages(a, b);
+                        .punch_pages(a, b)
+                        .map_err(|e| e.to_errno())?;
                     after_punch();
                     for space in page_cache::page_cache_mappers(&*inode).expect("mappers").snapshot() {
                         space.invalidate_file_range(id, a, b);
@@ -6699,7 +6793,8 @@ crate::ktest!(
                     file.as_any()
                         .and_then(|i| i.downcast_ref::<crate::vfs::tmpfs::TmpfsInode>())
                         .ok_or("tmpfs")?
-                        .punch_pages(0, 3 * PAGE_SIZE);
+                        .punch_pages(0, 3 * PAGE_SIZE)
+                        .map_err(|_| "punch_pages")?;
                     kassert!(cache_pin.ok_or("cache pin")?.upgrade().is_none());
                 }
             }

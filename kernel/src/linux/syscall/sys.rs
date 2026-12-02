@@ -127,6 +127,14 @@ fn statfs(dev: lumen_vfs::DevId, buf: UserPtr) -> Result<u64, u32> {
         write_words(buf, stats.words(dev, false))?;
         return Ok(0);
     }
+    if dev == lumen_vfs::DevId::MEMFD {
+        // Linux v6.12 `mm/shmem.c`: `memfd` inodes live on the unmounted
+        // kernel-internal `tmpfs` (`shm_mnt`), so `fstatfs` reports
+        // `TMPFS_MAGIC` (`0x01021994`) with its quota numbers.
+        let stats = crate::vfs::tmpfs::memfd_statfs();
+        write_words(buf, stats.words(dev, false))?;
+        return Ok(0);
+    }
     let fs = crate::vfs::tables().fs_by_dev(dev).ok_or(errno::ENODEV)?;
     let stats = fs.statfs().map_err(VfsError::to_errno)?;
     write_words(buf, stats.words(dev, fs.read_only()))?;

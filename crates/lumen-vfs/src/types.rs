@@ -31,6 +31,8 @@ impl DevId {
     /// Internal namespace filesystem (`0:10`, nsfs, never mounted; `0:8` is
     /// `sockfs` and `0:9` is `anon_inodefs`).
     pub const NSFS: Self = Self::makedev(0, 10);
+    /// Internal `memfd_create` tmpfs (`0:11`, never mounted).
+    pub const MEMFD: Self = Self::makedev(0, 11);
 
     /// Encode `(major, minor)` using Linux's canonical `gnu_dev_makedev` layout.
     pub const fn makedev(major: u32, minor: u32) -> Self {
