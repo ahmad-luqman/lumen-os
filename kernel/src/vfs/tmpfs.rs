@@ -861,6 +861,63 @@ impl TmpfsInode {
     pub(crate) fn fifo_slot(&self) -> Option<&crate::linux::pipe::FifoSlot> {
         self.fifo.as_deref()
     }
+    /// Mode-zero shmem allocation publishes size only after all pages exist.
+    /// Linux shmem_fallocate checks F_SEAL_GROW only when end exceeds i_size;
+    /// WRITE/FUTURE_WRITE seals do not prohibit mode-zero allocation.
+    pub(crate) fn fallocate(&self, start: u64, end: u64) -> Result<(), u32> {
+        self.fallocate_with(start, end, |_| Ok(()))
+    }
+
+    // The page boundary hook permits deterministic allocation-failure tests.
+    fn fallocate_with(
+        &self,
+        start: u64,
+        end: u64,
+        mut before_page: impl FnMut(u64) -> Result<(), u32>,
+    ) -> Result<(), u32> {
+        use crate::linux::errno;
+        let mut meta = self.meta.lock();
+        if end > meta.size && meta.node.seals().is_some_and(|s| s.contains(Seals::GROW)) {
+            return Err(errno::EPERM);
+        }
+        let mut pages = self.pages.lock();
+        let first = start / PAGE_SIZE as u64;
+        let last = end.div_ceil(PAGE_SIZE as u64);
+        let quota = &self.shared.quota;
+        if last - first > (quota.limit_bytes() / PAGE_SIZE) as u64 {
+            return Err(errno::ENOSPC);
+        }
+        let missing = (first..last).filter(|&index| pages.get(index).is_none()).count();
+        if missing > quota.limit_bytes().saturating_sub(quota.used_bytes()) / PAGE_SIZE {
+            return Err(errno::ENOSPC);
+        }
+        let mut inserted = alloc::vec::Vec::new();
+        let result = (|| {
+            for index in first..last {
+                if crate::sched::current_sigpending() {
+                    return Err(errno::EINTR);
+                }
+                if pages.get(index).is_none() {
+                    before_page(index)?;
+                    inserted.try_reserve(1).map_err(|_| errno::ENOMEM)?;
+                    pages.map_page(index, end, CachePage::new_zeroed).map_err(|e| e.to_errno())?;
+                    inserted.push(index);
+                }
+            }
+            Ok(())
+        })();
+        if result.is_err() {
+            for index in inserted {
+                pages.punch_pages(index, index + 1);
+            }
+            return result;
+        }
+        meta.size = meta.size.max(end);
+        let now = time::realtime_timespec();
+        meta.mtime = now;
+        meta.ctime = now;
+        Ok(())
+    }
 
     /// `write_at` at `offset`, or at the end (`append`, `None`): the size is
     /// read under the same hold of `meta` (Lock 4) the write is made in.
@@ -2417,6 +2474,33 @@ crate::ktest!(
         }
 
         kassert_eq!(memfd_used_bytes(), quota_before);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn tmpfs_fallocate_rolls_back_new_holes_on_interruption() {
+        use crate::linux::errno;
+        use crate::{kassert, kassert_eq};
+        let volume = crate::vfs::page_cache::ktest_files::TmpfsVolume::new(606, 16384);
+        let file = volume.root.create(b"rollback", 0o600).map_err(|_| "create")?;
+        let inode = file.as_any().and_then(|a| a.downcast_ref::<TmpfsInode>()).ok_or("tmpfs")?;
+        kassert_eq!(file.write_at(8192, b"kept"), Ok(4));
+        let size = file.stat().map_err(|_| "stat")?.size;
+        let used = inode.shared.quota.used_bytes();
+        kassert_eq!(
+            inode.fallocate_with(0, 16384, |index| { if index == 1 { Err(errno::EINTR) } else { Ok(()) } }),
+            Err(errno::EINTR)
+        );
+        kassert_eq!(file.stat().map_err(|_| "stat")?.size, size);
+        kassert_eq!(inode.shared.quota.used_bytes(), used);
+        kassert!(inode.pages.lock().get(0).is_none());
+        let mut bytes = [0; 4];
+        kassert_eq!(file.read_at(8192, &mut bytes), Ok(4));
+        kassert_eq!(bytes, *b"kept");
+        kassert_eq!(inode.fallocate(0, 16384), Ok(()));
+        kassert!(inode.pages.lock().get(0).is_some());
+        kassert_eq!(file.stat().map_err(|_| "stat")?.size, 16384);
         Ok(())
     }
 );

@@ -72,13 +72,12 @@ impl TtyEnd {
     pub(crate) fn read(&self, addr: u64, count: u64, nonblock: bool) -> Result<u64, u32> {
         self.tty.read(self.master, addr, count, nonblock)
     }
+    pub(crate) fn write_kernel(&self, bytes: &[u8], nonblock: bool) -> Result<u64, u32> {
+        self.tty.write_kernel(self.master, bytes, nonblock)
+    }
+
     pub(crate) fn write(&self, addr: u64, count: u64, nonblock: bool) -> Result<u64, u32> {
         self.tty.write(self.master, addr, count, nonblock)
-    }
-    /// Write kernel-owned `data` to this terminal end (used by `sendfile(2)`).
-    /// Callers pass slices of at most `FILE_CHUNK` (4 KiB).
-    pub(crate) fn write_bytes(&self, data: &[u8], nonblock: bool) -> Result<u64, u32> {
-        self.tty.write_bytes(self.master, data, nonblock)
     }
     pub(crate) fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64, u32> {
         self.tty.ioctl(self.master, cmd, arg)

@@ -1716,6 +1716,7 @@ crate::ktest!(
             }
             let send_spans = [UserSpan { base: tx_va, len: 1 }];
             let mut sio = SendIo {
+                under_pipe_lock: false,
                 iov: UserIovec::new(&send_spans),
                 to: Some(dst_b2),
                 named: true,
@@ -1748,6 +1749,7 @@ crate::ktest!(
                 d.set_opt(SockOpt::KeepAlive, &OptVal::Int(0)).map_err(|_| "touch dummy 2")?;
             }
             let mut sio2 = SendIo {
+                under_pipe_lock: false,
                 iov: UserIovec::new(&send_spans),
                 to: Some(dst_ov),
                 named: true,
@@ -1787,6 +1789,7 @@ crate::ktest!(
             let pause_all = PausedWorker::worker_only();
             for dst in dsts {
                 let mut s_io = SendIo {
+                    under_pipe_lock: false,
                     iov: UserIovec::new(&send_spans),
                     to: Some(dst),
                     named: true,
@@ -2294,5 +2297,48 @@ crate::ktest!(
         kassert_eq!(handle_ifreq(ioctl::TCGETS, Family::Inet, &both_v4, &mut raw), Err(errno::ENOTTY));
 
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn kernel_datagram_send_delivers_inline_without_pipe_lock() {
+        use super::icmp::{IcmpKind, IcmpState};
+        use super::inet::{InetSocket, Proto};
+        use super::sock::{RecvIo, SendIo, SockOps, UserIovec};
+        use crate::kassert_eq;
+        use crate::linux::process;
+        use lumen_sockabi::{Family, SockAddr};
+        process::in_test_process(|_| {
+            let lo = SockAddr::Inet(core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 0));
+            for proto in [Proto::Udp, Proto::Icmp(IcmpState::new(IcmpKind::Ping))] {
+                let ping = matches!(proto, Proto::Icmp(_));
+                let receiver = InetSocket::new(Family::Inet, proto).map_err(|_| "receiver")?;
+                receiver.bind(&lo).map_err(|_| "bind")?;
+                let sender = if ping {
+                    Arc::clone(&receiver)
+                } else {
+                    InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "sender")?
+                };
+                let dst = if ping { lo } else { receiver.local_name().map_err(|_| "name")? };
+                let packet = [8, 0, 0, 0, 0x12, 0x34, 0, 1];
+                let pause = PausedWorker::worker_only();
+                let mut io = SendIo {
+                    under_pipe_lock: false,
+                    iov: UserIovec::from_kernel(&packet),
+                    to: Some(dst),
+                    named: true,
+                    rights: Vec::new(),
+                    creds: None,
+                    flags: 0,
+                    nonblock: true,
+                };
+                kassert_eq!(sender.send(&mut io), Ok(packet.len()));
+                let mut bytes = [0; 64];
+                let mut recv = RecvIo { iov: UserIovec::from_kernel_output(&mut bytes), flags: 0, nonblock: true };
+                kassert_eq!(receiver.recv(&mut recv).map_err(|_| "inline receive")?.bytes, packet.len());
+                drop(pause);
+            }
+            Ok(())
+        })?
     }
 );

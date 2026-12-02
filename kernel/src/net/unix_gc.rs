@@ -45,18 +45,42 @@ const GATE_CLOSED: usize = 1 << (usize::BITS - 1);
 pub(crate) fn assert_no_admission() {
     if let Some(thread) = sched::current() {
         assert!(
-            !thread.unix_admitted.load(Ordering::Relaxed),
+            thread.unix_admitted.load(Ordering::Relaxed) == 0,
             "nested unix admission, collection or socket wait under admission"
         );
     }
 }
 
-struct QueueAdmission(Arc<sched::Thread>);
+struct QueueAdmission(Arc<sched::Thread>, bool);
+
+/// Admission held before a splice takes its pipe lock. Queue operations borrow
+/// it one at a time; readiness waits still assert that all admission is gone.
+pub(crate) struct SpliceAdmission(QueueAdmission);
+
+impl SpliceAdmission {
+    pub(crate) fn enter() -> Self {
+        assert_no_admission();
+        let admission = QueueAdmission::enter();
+        admission.0.unix_admitted.store(2, Ordering::Relaxed);
+        Self(admission)
+    }
+}
+
+impl Drop for SpliceAdmission {
+    fn drop(&mut self) {
+        assert_eq!(self.0.0.unix_admitted.load(Ordering::Relaxed), 2);
+    }
+}
 
 impl QueueAdmission {
     fn try_enter() -> Option<Self> {
-        assert_no_admission();
         let thread = sched::current().expect("unix admission requires a thread");
+        let state = thread.unix_admitted.load(Ordering::Relaxed);
+        assert!(state == 0 || state == 2, "nested unix queue admission");
+        if state == 2 {
+            thread.unix_admitted.store(3, Ordering::Relaxed);
+            return Some(Self(thread, true));
+        }
         assert!(!thread.unix_frozen_collector.load(Ordering::Relaxed), "frozen unix collector cannot take admission");
         UNIX_GC_GATE
             .try_update(Ordering::Acquire, Ordering::Relaxed, |n| {
@@ -68,12 +92,11 @@ impl QueueAdmission {
                 }
             })
             .ok()?;
-        thread.unix_admitted.store(true, Ordering::Relaxed);
-        Some(Self(thread))
+        thread.unix_admitted.store(1, Ordering::Relaxed);
+        Some(Self(thread, false))
     }
 
     fn enter() -> Self {
-        assert_no_admission();
         assert_eq!(crate::arch::irq::depth(), 0, "unix gate acquired under SpinLock");
         loop {
             if let Some(guard) = Self::try_enter() {
@@ -86,7 +109,11 @@ impl QueueAdmission {
 
 impl Drop for QueueAdmission {
     fn drop(&mut self) {
-        self.0.unix_admitted.store(false, Ordering::Relaxed);
+        if self.1 {
+            assert_eq!(self.0.unix_admitted.swap(2, Ordering::Relaxed), 3);
+            return;
+        }
+        self.0.unix_admitted.store(0, Ordering::Relaxed);
         if UNIX_GC_GATE.fetch_sub(1, Ordering::Release) == GATE_CLOSED + 1 {
             GATE_WAITERS.wake_all();
         }
@@ -2667,4 +2694,12 @@ mod ktests {
             Ok(())
         })?
     }
+}
+
+/// Exercise splice admission while the collector excludes queue operations.
+#[cfg(feature = "ktest")]
+pub(crate) fn with_frozen_queues_for_test<T>(f: impl FnOnce() -> T) -> T {
+    let held = GcHeld::lock();
+    let _frozen = FrozenQueues::acquire(&held);
+    f()
 }

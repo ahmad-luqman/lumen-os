@@ -1812,3 +1812,10 @@ impl lumen_bcache::BlockDevice for MemBlkDev {
         Ok(())
     }
 }
+
+/// Position selection under an inode's metadata lock.
+pub(crate) enum WritePos {
+    At(u64),
+    Append,
+    Extend { start: u64, end: u64 },
+}

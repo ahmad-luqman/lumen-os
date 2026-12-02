@@ -659,6 +659,7 @@ pub(crate) mod ktest_support {
     }
     pub fn send_spans(sock: &InetSocket, spans: &[UserSpan], flags: u32, nonblock: bool) -> Result<usize, u32> {
         let mut io = SendIo {
+            under_pipe_lock: false,
             iov: UserIovec::new(spans),
             to: None,
             named: false,

@@ -408,12 +408,11 @@ impl Tty {
         })
     }
 
-    /// Write kernel-owned `data` to this terminal (used by `sendfile(2)`).
-    /// Callers pass slices of at most `FILE_CHUNK` (4 KiB), so no `MAX_SINGLE_IO`
-    /// capping is needed here.
-    pub(crate) fn write_bytes(&self, master: bool, data: &[u8], nonblock: bool) -> Result<u64, u32> {
-        self.write_with(master, data.len(), nonblock, |done, dst| {
-            dst.copy_from_slice(&data[done..done + dst.len()]);
+    /// Kernel-buffer adapter; callers pass at most FILE_CHUNK bytes and
+    /// must hold no pipe or VFS lock.
+    pub(crate) fn write_kernel(&self, master: bool, bytes: &[u8], nonblock: bool) -> Result<u64, u32> {
+        self.write_with(master, bytes.len(), nonblock, |done, dst| {
+            dst.copy_from_slice(&bytes[done..done + dst.len()]);
             Ok(())
         })
     }

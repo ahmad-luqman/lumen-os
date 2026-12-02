@@ -139,42 +139,6 @@ socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDiff
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/7 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/8 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
 socket_filesystem_test:FilesystemUnixSockets/UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged/9 # CAP_SYS_ADMIN drop requires capset capability changes (EPERM until M11); never reaches SCM_CREDENTIALS check #540
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/0 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/1 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/10 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/11 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/2 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/3 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/4 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/5 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/6 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/7 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/8 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.LargeSpliceFromPipe/9 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/0 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/1 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/10 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/11 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/2 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/3 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/4 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/5 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/6 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/7 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/8 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceFromPipe/9 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/0 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/1 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/10 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/11 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/2 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/3 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/4 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/5 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/6 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/7 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/8 timeout # splice(2) is ENOSYS #535
-socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.SpliceToPipe/9 timeout # splice(2) is ENOSYS #535
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/0 # 100 concurrent pairs plus overlapping backlog-5 LISTEN pools exceed the 32 MiB socket budget (modelled by concurrent_listener_pools_exhaust_budget_and_refund_on_close) #545
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/1 # 100 concurrent pairs plus overlapping backlog-5 LISTEN pools exceed the 32 MiB socket budget (modelled by concurrent_listener_pools_exhaust_budget_and_refund_on_close) #545
 socket_ip_tcp_generic_loopback_test:AllTCPSockets/TCPSocketPairTest.TCPResetDuringClose/10 # 100 concurrent pairs plus overlapping backlog-5 LISTEN pools exceed the 32 MiB socket budget (modelled by concurrent_listener_pools_exhaust_budget_and_refund_on_close) #545

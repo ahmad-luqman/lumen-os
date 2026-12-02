@@ -119,7 +119,7 @@ pub(super) fn send(socket: &InetSocket, io: &mut SendIo<'_>) -> Result<usize, u3
         let _send = socket.send_lock.lock();
         io.iov.copy_from_user(0, &mut data)?;
     }
-    send_datagram(socket, &data, to, io.nonblock, io.flags)
+    send_datagram(socket, &data, to, io.nonblock, io.flags, !io.under_pipe_lock)
 }
 
 pub(super) fn recv(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
@@ -168,6 +168,7 @@ fn udp_peer_endpoint(family: Family, addr: &SockAddr) -> Result<(IpEndpoint, Rou
 #[cfg(feature = "ktest")]
 fn send_io<'a>(spans: &'a [super::sock::UserSpan], to: Option<SockAddr>, nonblock: bool) -> SendIo<'a> {
     SendIo {
+        under_pipe_lock: false,
         iov: super::sock::UserIovec::new(spans),
         to,
         named: to.is_some(),

@@ -402,8 +402,9 @@ pub struct Thread {
     /// Deferred `SCM_RIGHTS` descriptor drops for non-recursive `AF_UNIX`
     /// socket release (M9 C2, #479; ARCHITECTURE section 10).
     deferred_release: crate::sync::SleepMutex<crate::net::unix_gc::DeferredRelease>,
-    /// Shared AF_UNIX admission; accessed only by unix_gc (#514).
-    pub(crate) unix_admitted: AtomicBool,
+    /// AF_UNIX admission state, owned by unix_gc (#514, #602): 0 none,
+    /// 1 queue, 2 outer splice, 3 queue borrowing the outer admission.
+    pub(crate) unix_admitted: AtomicU8,
     /// Frozen collector marker; accessed only by unix_gc (#514).
     pub(crate) unix_frozen_collector: AtomicBool,
 }
@@ -523,7 +524,7 @@ impl Thread {
             fatal_pending: AtomicBool::new(false),
             wait_kind: AtomicU8::new(WaitKind::Uninterruptible as u8),
             deferred_release: crate::sync::SleepMutex::new(crate::net::unix_gc::DeferredRelease::new()),
-            unix_admitted: AtomicBool::new(false),
+            unix_admitted: AtomicU8::new(0),
             unix_frozen_collector: AtomicBool::new(false),
         }
     }

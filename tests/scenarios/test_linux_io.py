@@ -441,3 +441,274 @@ def test_epoll_edge_and_level_triggered(boot, tmp_path):
     assert CRASH_BEGIN not in m.output[start:]
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+M10_IO_SOURCE = r"""
+#define _GNU_SOURCE
+#undef NDEBUG
+#include <assert.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <limits.h>
+#include <netinet/in.h>
+#include <pthread.h>
+#include <termios.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/sendfile.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
+#include <unistd.h>
+static int file(void) {
+    char name[]="/tmp/c2-XXXXXX";
+    int fd=mkstemp(name); assert(fd>=0); assert(unlink(name)==0); return fd;
+}
+static void bytes(int fd, const char *expected, size_t n) {
+    char buf[64]; assert(n<=sizeof(buf));
+    assert(read(fd,buf,n)==(ssize_t)n); assert(!memcmp(buf,expected,n));
+}
+static volatile sig_atomic_t signals;
+static void xfsz(int sig) { assert(sig==SIGXFSZ); ++signals; }
+struct transfer { int in, out; size_t len; };
+static void *splice_all(void *arg) {
+    struct transfer *t=arg; size_t done=0;
+    while (done<t->len) {
+        ssize_t n=splice(t->in,0,t->out,0,t->len-done,0);
+        assert(n>0); done+=(size_t)n;
+    }
+    return 0;
+}
+static void large_tcp(int client,int server,int *p) {
+    size_t len=1<<20;
+    assert(fcntl(p[1],F_SETPIPE_SZ,len)>=(int)len);
+    char *sent=malloc(len), *got=malloc(len); assert(sent && got);
+    for (size_t i=0;i<len;i++) sent[i]=(char)(i*17+3);
+    assert(write(p[1],sent,len)==(ssize_t)len);
+    int small=4096; assert(setsockopt(client,SOL_SOCKET,SO_SNDBUF,&small,sizeof(small))==0);
+    struct transfer t={p[0],client,len}; pthread_t thread;
+    assert(pthread_create(&thread,0,splice_all,&t)==0);
+    size_t done=0;
+    while(done<len) { ssize_t n=read(server,got+done,len-done); assert(n>0); done+=n; }
+    assert(pthread_join(thread,0)==0); assert(!memcmp(sent,got,len));
+    free(sent); free(got);
+    /* Empty socket receive: producer and splicer run concurrently. The kernel
+       ktest separately proves the splicer reached its blocked state. */
+    t=(struct transfer){client,p[1],6};
+    assert(pthread_create(&thread,0,splice_all,&t)==0);
+    assert(write(server,"wake!!",6)==6);
+    assert(pthread_join(thread,0)==0); bytes(p[0],"wake!!",6);
+}
+static void sendfile_edges(void) {
+    int in=file(),out=file(); assert(write(in,"abcdefghij",10)==10);
+    assert(lseek(in,0,SEEK_SET)==0); assert(lseek(out,LLONG_MAX-1,SEEK_SET)==LLONG_MAX-1);
+    errno=0; assert(sendfile(out,in,0,10)==-1 && errno==EINVAL);
+    struct stat st; assert(fstat(out,&st)==0 && st.st_size==0);
+    assert(lseek(in,0,SEEK_CUR)==0);
+    int self=file(); assert(write(self,"x",1)==1); off_t offset=0;
+    assert(sendfile(self,self,&offset,0xa00000)==0xa00000 && offset==0xa00000);
+    assert(fstat(self,&st)==0 && st.st_size==0xa00001); close(self);
+    int master=posix_openpt(O_RDWR|O_NOCTTY); assert(master>=0);
+    assert(grantpt(master)==0 && unlockpt(master)==0);
+    int slave=open(ptsname(master),O_RDWR|O_NOCTTY); assert(slave>=0);
+    offset=0; assert(sendfile(slave,in,&offset,10)==10); bytes(master,"abcdefghij",10);
+    int console=open("/dev/console",O_WRONLY|O_NOCTTY); assert(console>=0);
+    offset=0; assert(sendfile(console,in,&offset,10)==10); close(console);
+    close(slave); close(master); close(in); close(out);
+}
+static void transfers(void) {
+    int a[2],b[2],s[2]; assert(pipe(a)==0 && pipe(b)==0);
+    int in=file(),out=file(); assert(write(in,"abcdef",6)==6);
+    off_t p=0;
+    assert(splice(in,&p,a[1],0,6,0)==6 && p==6);
+    assert(lseek(in,0,SEEK_CUR)==6);
+    assert(tee(a[0],b[1],6,SPLICE_F_NONBLOCK)==6);
+    bytes(b[0],"abcdef",6);
+    p=3; assert(splice(a[0],0,out,&p,4,0)==4 && p==7);
+    bytes(a[0],"ef",2);
+    assert(lseek(out,0,SEEK_CUR)==0);
+    char got[16]={0}; assert(pread(out,got,7,0)==7);
+    assert(!memcmp(got,"\0\0\0abcd",7));
+    errno=0; assert(splice(a[0],0,a[1],0,1,0)==-1 && errno==EINVAL);
+    errno=0; assert(tee(a[0],a[1],1,0)==-1 && errno==EINVAL);
+    errno=0; assert(splice(a[0],0,b[1],0,1,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN);
+    p=1; errno=0;
+    assert(splice(a[0],0,out,&p,LLONG_MAX,SPLICE_F_NONBLOCK)==-1 && errno==EINVAL && p==1);
+    off_t *ro=mmap(0,4096,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    assert(ro!=MAP_FAILED); *ro=0; assert(mprotect(ro,4096,PROT_READ)==0);
+    errno=0; assert(splice(a[0],0,out,ro,1,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN);
+    assert(*ro==0); assert(munmap(ro,4096)==0);
+    p=LLONG_MAX; errno=0;
+    assert(splice(in,&p,a[1],0,1,0)==-1 && errno==EINVAL);
+    assert(lseek(in,0,SEEK_SET)==0);
+    assert(splice(in,0,a[1],0,2,0)==2 && lseek(in,0,SEEK_CUR)==2);
+    bytes(a[0],"ab",2);
+    struct iovec v[2]={{"ABC",3},{"DEF",3}};
+    assert(vmsplice(a[1],v,2,SPLICE_F_GIFT)==6);
+    assert(splice(a[0],0,b[1],0,6,0)==6); bytes(b[0],"ABCDEF",6);
+    assert(socketpair(AF_UNIX,SOCK_STREAM,0,s)==0);
+    errno=0; assert(splice(s[0],0,a[1],0,1,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN);
+    assert(fcntl(a[1],F_SETFL,O_NONBLOCK)==0);
+    errno=0; assert(splice(s[0],0,a[1],0,1,0)==-1 && errno==EAGAIN);
+    assert(fcntl(a[1],F_SETFL,0)==0);
+    for (int kind=SOCK_DGRAM; kind<=SOCK_SEQPACKET; kind+=SOCK_SEQPACKET-SOCK_DGRAM) {
+        int d[2]; assert(socketpair(AF_UNIX,kind,0,d)==0);
+        assert(write(d[0],"one",3)==3 && write(d[0],"two",3)==3);
+        assert(splice(d[1],0,a[1],0,3,0)==3); bytes(a[0],"one",3);
+        assert(splice(d[1],0,a[1],0,6,0)==3); bytes(a[0],"two",3);
+        close(d[0]); close(d[1]);
+    }
+    off_t invalid=0; errno=0;
+    assert(splice(a[0],0,s[0],&invalid,1,SPLICE_F_NONBLOCK)==-1 && errno==EINVAL);
+    errno=0; assert(splice(s[0],&invalid,a[1],0,1,SPLICE_F_NONBLOCK)==-1 && errno==EINVAL);
+    int zero=open("/dev/zero",O_RDONLY); assert(zero>=0);
+    assert(splice(zero,0,a[1],0,4,0)==4); bytes(a[0],"\0\0\0\0",4); close(zero);
+    assert(write(a[1],"socket",6)==6);
+    assert(splice(a[0],0,s[0],0,6,0)==6); bytes(s[1],"socket",6);
+    assert(write(s[1],"return",6)==6);
+    assert(splice(s[0],0,a[1],0,6,0)==6); bytes(a[0],"return",6);
+    int listener=socket(AF_INET,SOCK_STREAM,0),client=socket(AF_INET,SOCK_STREAM,0);
+    assert(listener>=0 && client>=0);
+    struct sockaddr_in addr={.sin_family=AF_INET,.sin_addr={.s_addr=htonl(INADDR_LOOPBACK)}};
+    assert(bind(listener,(struct sockaddr *)&addr,sizeof(addr))==0 && listen(listener,1)==0);
+    socklen_t addrlen=sizeof(addr);
+    assert(getsockname(listener,(struct sockaddr *)&addr,&addrlen)==0);
+    assert(connect(client,(struct sockaddr *)&addr,sizeof(addr))==0);
+    int server=accept(listener,0,0); assert(server>=0);
+    assert(write(a[1],"tcp-out",7)==7);
+    assert(splice(a[0],0,client,0,4096,0)==7); bytes(server,"tcp-out",7);
+    assert(write(server,"tcp-in",6)==6);
+    assert(splice(client,0,a[1],0,6,0)==6); bytes(a[0],"tcp-in",6);
+    large_tcp(client,server,a);
+    close(server); close(client); close(listener);
+    int udp=socket(AF_INET,SOCK_DGRAM,0),udp_peer=socket(AF_INET,SOCK_DGRAM,0);
+    assert(udp>=0 && udp_peer>=0); addr.sin_port=0;
+    assert(bind(udp_peer,(struct sockaddr *)&addr,sizeof(addr))==0);
+    addrlen=sizeof(addr); assert(getsockname(udp_peer,(struct sockaddr *)&addr,&addrlen)==0);
+    assert(connect(udp,(struct sockaddr *)&addr,sizeof(addr))==0);
+    char packet[8192],reply[8192]; memset(packet,23,sizeof(packet));
+    assert(write(a[1],packet,sizeof(packet))==(ssize_t)sizeof(packet));
+    assert(splice(a[0],0,udp,0,sizeof(packet),0)==(ssize_t)sizeof(packet));
+    assert(recv(udp_peer,reply,sizeof(reply),0)==(ssize_t)sizeof(reply));
+    assert(!memcmp(packet,reply,sizeof(packet)));
+    assert(write(udp,"input",5)==5);
+    assert(splice(udp_peer,0,a[1],0,16,0)==5); bytes(a[0],"input",5);
+    int datagram=file(); assert(write(datagram,packet,sizeof(packet))==(ssize_t)sizeof(packet));
+    off_t datapos=0; assert(sendfile(udp,datagram,&datapos,1024)==1024);
+    assert(recv(udp_peer,reply,sizeof(reply),MSG_DONTWAIT)==1024);
+    assert(!memcmp(packet,reply,1024)); close(datagram); close(udp); close(udp_peer);
+    p=0; assert(sendfile(a[1],in,&p,6)==6 && p==6); bytes(a[0],"abcdef",6);
+    p=LLONG_MAX; errno=0; assert(sendfile(out,in,&p,1)==-1 && errno==EINVAL);
+    assert(lseek(in,0,SEEK_SET)==0); assert(sendfile(in,in,0,6)==6);
+    assert(lseek(in,0,SEEK_CUR)==6);
+    off_t q=0; p=0;
+    assert(copy_file_range(in,&p,out,&q,6,0)==6 && p==6 && q==6);
+    assert(pread(out,got,6,0)==6 && !memcmp(got,"abcdef",6));
+    int cross=open("/dev/shm/c2-cross",O_CREAT|O_RDWR|O_TRUNC,0600); assert(cross>=0);
+    errno=0; assert(copy_file_range(in,0,cross,0,1,0)==-1 && errno==EXDEV);
+    assert(close(cross)==0 && unlink("/dev/shm/c2-cross")==0);
+    /* Fill a non-O_NONBLOCK pipe. SPLICE_F_NONBLOCK must independently win. */
+    int cap=fcntl(b[1],F_GETPIPE_SZ); assert(cap>0);
+    char *fill=malloc(cap); assert(fill); memset(fill,7,cap);
+    assert(write(b[1],fill,cap)==cap); free(fill);
+    p=0; errno=0; assert(splice(in,&p,b[1],0,6,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN && p==0);
+    assert(read(b[0],got,2)==2);
+    assert(splice(in,&p,b[1],0,6,SPLICE_F_NONBLOCK)==2 && p==2);
+    errno=0; assert(vmsplice(b[1],v,2,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN);
+    assert(write(a[1],"X",1)==1);
+    errno=0; assert(tee(a[0],b[1],1,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN);
+    bytes(a[0],"X",1);
+    int nullfd=open("/dev/null",O_WRONLY); assert(nullfd>=0);
+    assert(write(a[1],"discard",7)==7);
+    assert(splice(a[0],0,nullfd,0,7,0)==7); close(nullfd);
+    assert(write(a[1],"123456",6)==6);
+    struct rlimit old,lim; assert(getrlimit(RLIMIT_FSIZE,&old)==0); lim=old; lim.rlim_cur=3;
+    assert(signal(SIGXFSZ,xfsz)!=SIG_ERR); assert(setrlimit(RLIMIT_FSIZE,&lim)==0);
+    p=0; assert(splice(a[0],0,out,&p,6,0)==3 && p==3 && signals==0);
+    bytes(a[0],"456",3);
+    assert(setrlimit(RLIMIT_FSIZE,&old)==0);
+    close(in); close(out); close(a[0]); close(a[1]); close(b[0]); close(b[1]); close(s[0]); close(s[1]);
+}
+static void vectors(void) {
+    int fd=file(); char a[]="ab",b[]="cdef",got[32];
+    struct iovec v[2]={{a,2},{b,4}};
+    assert(syscall(SYS_pwritev,fd,v,2,5L,0L)==6);
+    assert(lseek(fd,0,SEEK_CUR)==0);
+    memset(a,0,2); memset(b,0,4);
+    assert(syscall(SYS_preadv,fd,v,2,5L,0L)==6);
+    assert(!memcmp(a,"ab",2) && !memcmp(b,"cdef",4));
+    assert(syscall(SYS_pwritev2,fd,v,2,-1L,0L,0L)==6);
+    assert(lseek(fd,0,SEEK_CUR)==6);
+    assert(lseek(fd,0,SEEK_SET)==0);
+    assert(syscall(SYS_preadv2,fd,v,2,-1L,0L,0L)==6);
+    assert(lseek(fd,0,SEEK_CUR)==6);
+    for (long flags=1; flags<=7; ++flags) {
+        assert(syscall(SYS_pwritev2,fd,v,2,0L,0L,flags)==6);
+        assert(syscall(SYS_preadv2,fd,v,2,0L,0L,flags)==6);
+    }
+    errno=0; assert(syscall(SYS_pwritev2,fd,v,2,0L,0L,0x80000000L)==-1 && errno==EOPNOTSUPP);
+    errno=0; assert(syscall(SYS_preadv,fd,v,2,-1L,0L)==-1 && errno==EINVAL);
+    assert(fallocate(fd,0,0,9000)==0);
+    struct stat st; assert(fstat(fd,&st)==0 && st.st_size==9000);
+    assert(lseek(fd,0,SEEK_CUR)==6);
+    assert(pread(fd,got,6,0)==6 && !memcmp(got,"abcdef",6));
+    assert(pread(fd,got,sizeof(got),11)==sizeof(got));
+    for (size_t i=0;i<sizeof(got);++i) assert(got[i]==0);
+    assert(fallocate(fd,0,0,2)==0 && fstat(fd,&st)==0 && st.st_size==9000);
+    errno=0; assert(fallocate(fd,FALLOC_FL_KEEP_SIZE,0,1)==-1 && errno==EOPNOTSUPP);
+    errno=0; assert(fallocate(fd,0,LLONG_MAX,1)==-1 && errno==EFBIG);
+    struct rlimit old,lim; assert(getrlimit(RLIMIT_FSIZE,&old)==0); lim=old; lim.rlim_cur=3;
+    assert(signal(SIGXFSZ,xfsz)!=SIG_ERR); assert(setrlimit(RLIMIT_FSIZE,&lim)==0);
+    assert(syscall(SYS_pwritev,fd,v,2,0L,0L)==3 && signals==0);
+    errno=0; assert(syscall(SYS_pwritev,fd,v,2,3L,0L)==-1 && errno==EFBIG && signals==1);
+    errno=0; assert(fallocate(fd,0,0,10000)==-1 && errno==EFBIG && signals==2);
+    assert(setrlimit(RLIMIT_FSIZE,&old)==0);
+    close(fd);
+}
+int main(int argc,char **argv) {
+    assert(argc==2);
+    if (!strcmp(argv[1],"splice")) { transfers(); sendfile_edges(); } else vectors();
+    puts("M10_IO_OK"); return 0;
+}
+"""
+
+
+def _run_m10_io(boot, tmp_path, mode):
+    import os
+    import subprocess
+
+    from lumen_harness import BUILD_DIR
+
+    source = tmp_path / "m10_io.c"
+    binary = tmp_path / "m10_io"
+    source.write_text(M10_IO_SOURCE)
+    subprocess.run(
+        [str(BUILD_DIR / "deps/zig/zig"), "cc", "-target", "x86_64-linux-musl",
+         "-static", "-pthread", "-O2", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
+        env={**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(tmp_path / "cache"),
+             "ZIG_LOCAL_CACHE_DIR": str(tmp_path / "local")},
+        check=True,
+    )  # fmt: skip
+    disk = copy_rootfs(tmp_path)
+    debugfs(disk, f'write "{binary}" /m10_io', write=True)
+    m = boot_shell(boot, devices=Devices(blk_image=disk, rng=True))
+    out = run(m, f"linux /m10_io {mode}", 180)
+    assert "M10_IO_OK" in out, out
+    assert re.search(r"linux: /m10_io exit=0 leaked_frames=-?\d+\b", out), out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def test_splice_tee_sendfile_copy_file_range(boot, tmp_path):
+    """Check bytes, offsets, socket directions, nonblocking pressure and limits."""
+    _run_m10_io(boot, tmp_path, "splice")
+
+
+def test_preadv_pwritev_fallocate(boot, tmp_path):
+    """Check vector offsets, v2 position updates, zero extension and SIGXFSZ."""
+    _run_m10_io(boot, tmp_path, "vectors")

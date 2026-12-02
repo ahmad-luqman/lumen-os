@@ -6215,10 +6215,10 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 | `prlimit64` (302) | all four; reads `STACK`, `RSS`, `NOFILE`, `AS`; sets only `RLIMIT_STACK` (64 MiB, 58 calls from go, rust-cargo and cpp20) | every resource stored; enforcement below | B3 |
 | `getgroups` (115), `setgroups` (116) | node: 6 `getgroups` | an empty supplementary list; `setgroups` `-EPERM` unless root (stored, no effect) | B3 |
 | `setitimer` (38), `getitimer` (36) with `ITIMER_VIRTUAL`, `ITIMER_PROF` | A4 (`SigIretTest`) | the CPU-time itimers (below); `ITIMER_REAL` is M8's | B4 |
-| `preadv` (295), `pwritev` (296), `preadv2` (327), `pwritev2` (328) | node: 607 `pwritev` | M8's `readv`/`writev` at an offset; `preadv2`/`pwritev2` with offset -1 use and advance the file position; `RWF_*` flags `-EOPNOTSUPP` except 0 | C2 |
+| `preadv` (295), `pwritev` (296), `preadv2` (327), `pwritev2` (328) | node: 607 `pwritev` | M8's `readv`/`writev` at an offset; `preadv2`/`pwritev2` with offset -1 use and advance the file position; `RWF_HIPRI` accepted as a hint; `RWF_DSYNC`/`RWF_SYNC` sync after writes; `RWF_NOWAIT` (no nonblocking cache path) and unknown flags `-EOPNOTSUPP` | C2 |
 | `fallocate` (285) | go: 6 (`cmd/link`'s output file, error ignored) | mode 0 only: extends the file to `offset + len` with zero-filled pages through the page cache (no block preallocation; the vendored `ext4` allocates at write-back); every other mode, `FALLOC_FL_KEEP_SIZE` included, `-EOPNOTSUPP`, which `cmd/link` ignores | C2 |
 | `splice` (275), `tee` (276), `vmsplice` (278) | A4 (#535) | one pipe-splice core (below) | C2 |
-| `sendfile` (40), `copy_file_range` (326) | go: 6 `copy_file_range` | moved onto the same core; `SendFileTest.Overflow` and `SendFileToSelf` | C2 |
+| `sendfile` (40), `copy_file_range` (326) | go: 6 `copy_file_range` | pipe sendfile uses the splice core; other transfers use stack buffers; `SendFileTest.Overflow` and `SendFileToSelf` | C2 |
 | `inotify_init` (253), `inotify_init1` (294), `inotify_add_watch` (254), `inotify_rm_watch` (255) | node: `inotify_init1(IN_NONBLOCK\|IN_CLOEXEC)`, mask `0xfc6` | below | C1 |
 
 **Structures (x86-64 Linux v6.12 layouts, all little-endian).**
@@ -6277,7 +6277,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - `MCL_FUTURE` locks future mappings in the count; `MCL_ONFAULT` and `MLOCK_ONFAULT` are accepted.
 - **memfd** (B2):
   - **Backing:** a regular inode in a kernel-internal `tmpfs` instance (`DevId::MEMFD`, `0:11`, `st_nlink == 0`, `fstatfs` `TMPFS_MAGIC`). It has no per-mount quota and is charged to the shared `tmpfs` cap (B5; memory pressure, below). Its name in `/proc/self/fd` is `/memfd:<name> (deleted)`.
-  - **Seals** live in the inode. Writes, `ftruncate`, `MADV_REMOVE`'s punch (`fallocate` is C2 #602), `chmod` (`F_SEAL_EXEC`) and shared writable `mmap`/`mprotect` check them, as Linux's shmem does (`shmem_file_write_iter`, `shmem_setattr`, `shmem_fallocate`, `memfd_check_seals_mmap`).
+  - **Seals** live in the inode. Writes (including `pwritev` and pipe-to-file `splice`), `ftruncate`, `MADV_REMOVE`'s punch, mode-zero `fallocate`, `chmod` (`F_SEAL_EXEC`) and shared writable `mmap`/`mprotect` check them, as Linux's shmem does (`shmem_file_write_iter`, `shmem_setattr`, `shmem_fallocate`, `memfd_check_seals_mmap`). Mode-zero `fallocate` checks only `F_SEAL_GROW` when extending EOF; write seals do not block allocation. Positional vectors pass the whole remaining request to the seal-aware write path. Direct copies check GROW against each 64 KiB round clamped to source EOF; pipe-to-file splice checks the available round before consuming pipe data.
     - A memfd made without `MFD_ALLOW_SEALING` (and without `MFD_NOEXEC_SEAL`) starts with `F_SEAL_SEAL`, so `F_ADD_SEALS` gives `-EPERM`. `MFD_NOEXEC_SEAL` gives mode `0666`, preset `F_SEAL_EXEC`, and allows sealing; adding `F_SEAL_EXEC` to an executable memfd also adds `F_SEAL_SHRINK|GROW|WRITE|FUTURE_WRITE` (after any caller-requested `F_SEAL_WRITE` writable-mapping check), and `F_SEAL_EXEC` prevents `chmod` from changing execute bits (`0111`).
     - A regular `tmpfs` file has the same preset `F_SEAL_SEAL`: `F_GET_SEALS` returns it and `F_ADD_SEALS` gives `-EPERM`.
     - Any other file gives `-EINVAL`.
@@ -6326,7 +6326,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - `RLIMIT_AS`: `mmap`, `brk` (returns unchanged break per Linux `sys_brk`), demand stack growth (`SIGSEGV`, as `acct_stack_growth`), and `execve` (new image ELF segments plus initial 128 KiB committed stack) fail past it (`mmap_test` `ExceedLimitAS`); `mremap` checks growth under the address-space lock before mutation. Only the stack reservation VMA's committed low-water extent counts, not the full `RLIMIT_STACK` reservation. Decided deviation: `execve` checks `RLIMIT_AS` before the point of no return and returns `-ENOMEM` to the caller's intact address space, whereas Linux fails after flushing the old image (`SIGSEGV`).
   - `RLIMIT_DATA`: `brk` (`check_data_rlimit` before the shrink/grow split, plus `may_expand_vm`) and every private writable mapping that isn't a stack, file-backed ones included (ld.so's data segments; Linux's `is_data_mapping`, since 4.7), in `mmap` and `mprotect` (`mprotect_fixup` when non-data pages become data); `mremap` checks growth under the address-space lock before mutation.
   - `RLIMIT_MEMLOCK`: the syscall reads the stored soft limit through `Process::memlock_soft`. All current Lumen callers are root with `CAP_IPC_LOCK`, so current and future locks bypass both the byte limit and zero-limit `EPERM` (Linux `can_do_mlock`/`mlock_future_ok`). Internal VM APIs still accept finite limits for unprivileged-policy tests.
-  - `RLIMIT_FSIZE`: a write that starts at or past the limit sends process-directed `SIGXFSZ` (`si_code = SI_USER`, `si_pid = tgid`) and fails with `-EFBIG`; one that crosses it is cut short at the limit without `SIGXFSZ` (Linux's `generic_write_check_limits`). `copy_file_range` checks `pos_out >= limit` even for `len == 0` (`generic_copy_file_checks`); `sendfile` checks on the first write step (so `in_fd` at EOF returns `0` with no signal; `sendfile` refuses `O_APPEND` on regular outputs with `-EINVAL`). `truncate`/`ftruncate` past the limit send process-directed `SIGXFSZ` and fail with `-EFBIG` (`inode_newsize_ok`); size-extending `fallocate` / `FALLOC_FL_KEEP_SIZE` exemption helper (`check_fsize_fallocate`) is ready and wired by C2 (#602), not enforced yet. Known deviation: the `RLIMIT_FSIZE` byte budget is computed once per call outside the lock that orders the write (`O_APPEND` `write`/`writev`/`pwrite64` read the inode size before `append`; `sendfile` reads the shared offset under a `lock_pos` released before writing); Linux re-checks under `inode_lock`, so concurrent writers to the same inode can overshoot by up to one call's budget (`<= MAX_RW_COUNT` for regular-file writes and `sendfile`).
+  - `RLIMIT_FSIZE`: a write that starts at or past the limit sends process-directed `SIGXFSZ` (`si_code = SI_USER`, `si_pid = tgid`) and fails with `-EFBIG`; one that crosses it is cut short at the limit without `SIGXFSZ` (Linux's `generic_write_check_limits`). `copy_file_range` checks `pos_out >= limit` even for `len == 0` (`generic_copy_file_checks`); `sendfile` checks on the first write step (so `in_fd` at EOF returns `0` with no signal; `sendfile` refuses `O_APPEND` on regular outputs with `-EINVAL`). `truncate`/`ftruncate` past the limit send process-directed `SIGXFSZ` and fail with `-EFBIG` (`inode_newsize_ok`); mode-zero `fallocate` enforces the limit through `check_fsize_fallocate`. Its `FALLOC_FL_KEEP_SIZE` exemption is unreachable until nonzero modes are supported. Known deviation: the `RLIMIT_FSIZE` byte budget is computed once per call outside the lock that orders the write (`O_APPEND` `write`/`writev`/`pwrite64` read the inode size before `append`; `sendfile` reads the shared offset under a `lock_pos` released before writing); Linux re-checks under `inode_lock`, so concurrent writers to the same inode can overshoot by up to one call's budget (`<= MAX_RW_COUNT` for regular-file writes and `sendfile`).
 - **Stored and reported only, with reasons:**
   - `RLIMIT_CPU`: no CPU-time accounting per limit in M10.
   - `RLIMIT_CORE`: Lumen writes no core files.
@@ -6415,13 +6415,13 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 - **Not covered, as Linux:** a change made through a shared writable `mmap` sends no `IN_MODIFY`; Linux never sends one for mmap writes.
 
 **splice, `sendfile` and `copy_file_range` (C2; section 10's pipes).**
-- **One core:** `pipe::splice_core` moves bytes between a pipe and a file, socket or another pipe in chunks of at most 64 KiB, through a kernel bounce page. M10 doesn't share page-cache pages with pipes.
+- **One core:** `pipe::splice_core` moves bytes between a pipe and a file, socket or another pipe in chunks of at most 64 KiB, through a caller-provided buffer allocated once per syscall. Non-pipe `sendfile` and `copy_file_range` use direct inode reads/writes through a stack buffer. M10 doesn't share page-cache pages with pipes.
 - **One pipe to itself is `-EINVAL`, checked before any lock** (both ends, or a FIFO opened twice, share one `PipeObject`), as Linux's `splice_pipe_to_pipe` and `do_tee`.
 - **Locking follows Linux** (`pipe_double_lock`, the pipe lock held across `iter_file_splice_write` and `splice_to_socket`):
   - **pipe ↔ file:** the pipe's Lock 0 is held across one chunk, and the file side's `OpenFile::pos` (also Lock 0) and its locks 1–9 are taken under it.
   - **pipe ↔ socket:** the pipe's Lock 0 is held across one chunk, and the socket's I/O lock (also Lock 0) is taken under it. For an `AF_UNIX` socket, its `UNIX_GC_GATE` admission (level 00d) is taken before the pipe's lock, as 00d requires.
   - **pipe → pipe and `tee`:** both pipe locks are taken in ascending `PipeObject` address (pipes have no `lock_id`).
-  - **A tty** as either side is `-EINVAL` in M10 (a deviation: Linux splices to a tty). `Tty::lock` (9a) is never held with a Lock 0, and no runtime splices to a terminal.
+  - **A tty** as either side of `splice` is `-EINVAL` in M10 (a decided deviation: Linux supports tty splice). Non-pipe `sendfile` retains the tty/pty adapter and holds no pipe or position lock while writing a terminal. `Tty::lock` (9a) is never held with a Lock 0, and no runtime splices to a terminal.
   - These are the only exceptions to Lock 0's one-at-a-time rule (the lock-order table). No path takes a file's `pos` and then a pipe's lock, so they add no cycle.
   - A blocking wait releases every lock first, as a pipe read's does.
 - **Commit rule for each chunk, under those locks:**
@@ -6430,17 +6430,20 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - pipe → file or pipe consumes from the source pipe only what was written.
   - A full or nonblocking sink therefore loses and duplicates nothing.
   - Each pipe's sequence counters advance under its lock, and its `PollHead` is woken after the locks drop.
-- **What sits on the core:**
+- **Transfer adapters:**
   - `splice`: pipe to file, file to pipe, pipe to pipe; offsets as Linux.
     - `SPLICE_F_NONBLOCK` is not a hint: an empty source pipe or a full destination pipe returns `-EAGAIN` instead of waiting, even when neither fd has `O_NONBLOCK` (`splice_test:SpliceTest.NonBlocking`). The same flag makes `tee` and `vmsplice` nonblocking on their pipes.
+    - AF_UNIX input honors socket `O_NONBLOCK`, `SPLICE_F_NONBLOCK`, and output-pipe `O_NONBLOCK`. TCP input uses only socket `O_NONBLOCK`, ignoring the splice flag as Linux v6.12 does. UDP and Unix datagram/seqpacket inputs use one copied receive per call.
     - `SPLICE_F_MORE` and `SPLICE_F_MOVE` are hints and are accepted.
   - `tee`: pipe to pipe without consuming.
-  - `vmsplice`: user iovecs to a pipe as a copy; `SPLICE_F_GIFT` ignored.
+  - `vmsplice`: copied user iovecs to a pipe and pipe to user iovecs; `SPLICE_F_GIFT` ignored. Like v6.12, only `SPLICE_F_NONBLOCK` controls pipe waits here, not the descriptor’s `O_NONBLOCK`.
   - `sendfile`, which keeps its M9 behaviour plus #512's edges, and fixes the two `sendfile_test` cases Lumen fails:
     - `SendFileTest.Overflow`: an offset plus count past `LLONG_MAX` is `-EINVAL`, from `rw_verify_area`.
     - `SendFileTest.SendFileToSelf`: in and out on the same file, which Linux allows. Today's read and write phases take `pos` one after the other, never both at once, and the same-descriptor check stops the shared offset being advanced twice.
   - `copy_file_range`: file to file through the page cache, with `-EXDEV` whenever source and destination are on different superblocks, as Linux v6.12 does for filesystems without `->copy_file_range` (`ext4` and `tmpfs` have none).
-- **`splice_test`'s 7 timeouts** today are blocked waits on the missing call. Each case's wait follows pipe readiness (section 10).
+- **Socket progress:** pipe→blocking TCP releases the pipe before socket-full waits, retries under the pipe/socket lock order, and continues until the requested count or pipe exhaustion. `SendIo::under_pipe_lock` defers datagram loopback only for splice callbacks; sendfile retains synchronous loopback delivery.
+- **Allocation deviations:** mode-zero tmpfs allocation fills holes and rolls back new pages on error before publishing size. Ext4 currently creates zero pages in the cache; these do **not** reserve disk space. Holes below EOF are not zero-cached (tmpfs fills them). Its retained partial size follows v6.12 `ext4_alloc_file_blocks` (size advances after each successful allocation); the allocation remains cache-backed rather than disk preallocation. Ext4 stops only for fatal pending signals; tmpfs stops for any pending signal. All other fallocate modes return `-EOPNOTSUPP`.
+- **Character devices:** non-tty read adapters such as `/dev/zero` support copied splice reads. Tty splice remains the explicit Lock 9a deviation above.
 
 **Gates and the xfail list (section 15).**
 - **D1–D4** (go, rust/cargo, node/npm, g++) run unmodified Alpine binaries from #581's `build/alpine-runtimes.ext4` on 2 GiB guests under KVM, all in the heavy tier, smoke tests included. The 1.4 GiB image stays out of `ci.yml`, as #592's test asserts, so ROADMAP's PR-tier smoke tests move to the heavy job. The PR tier keeps the syscall-level scenarios.
@@ -11028,7 +11031,7 @@ standard Linux IPC primitives:
 
 ### Pipes and FIFOs (C7)
 
-**M10 (designed in #579):** `splice`, `tee`, `vmsplice`, `sendfile` and `copy_file_range` share one pipe-splice core (section 8's M10 subsection). An inotify fd is a `Pollable` file on the readiness interface below.
+**M10 (designed in #579):** `splice`, `tee`, `vmsplice` and pipe-output `sendfile` share one pipe-splice core; non-pipe `sendfile` and `copy_file_range` copy through stack buffers (section 8's M10 subsection). An inotify fd is a `Pollable` file on the readiness interface below.
 
 
 - **The object:** `pipe2` makes one `PipeObject { pipe: SleepMutex<lumen_pipe::Pipe>,

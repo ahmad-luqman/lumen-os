@@ -3929,6 +3929,7 @@ mod ktests {
     ) -> Result<usize, u32> {
         use crate::net::sock::{UserIovec, UserSpan};
         sock.send(&mut SendIo {
+            under_pipe_lock: false,
             iov: UserIovec::new(&[UserSpan { base, len }]),
             named: to.is_some(),
             to,
@@ -5639,6 +5640,7 @@ mod ktests {
                         let zero_thread = process::spawn_test_thread(move |_| {
                             process::set_current_blocked(Blocked::new(SigSet::of(&[Signal::PIPE])));
                             let res = acc_zero.send(&mut SendIo {
+                                under_pipe_lock: false,
                                 iov: UserIovec::new(&[]),
                                 named: false,
                                 to: None,

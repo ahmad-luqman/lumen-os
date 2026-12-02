@@ -742,8 +742,8 @@ pub(super) fn prepared<P, S: PartialEq, R>(
 /// `block_on`. Finite durations are already quantized up to whole ticks
 /// derived from `lumen_sockabi::TIMEOUT_HZ` by `Timeval::to_timeout`, so no
 /// additional rounding is performed here. Shared with `net::tcp`, `net::udp`,
-/// `net::icmp`, and `net::unix`.
-pub(super) fn deadline(timeout: Timeout) -> Option<u64> {
+/// `net::icmp`, `net::unix`, and splice retries after releasing pipe locks.
+pub(crate) fn deadline(timeout: Timeout) -> Option<u64> {
     match timeout {
         Timeout::Infinite => None,
         Timeout::Immediate => Some(0),
@@ -844,6 +844,7 @@ pub(super) fn send_datagram(
     to: Option<IpEndpoint>,
     nonblock: bool,
     flags: u32,
+    inline_loopback: bool,
 ) -> Result<usize, u32> {
     let dl = deadline(socket.opts().lock().sndtimeo);
     loop {
@@ -859,7 +860,7 @@ pub(super) fn send_datagram(
         drop(send);
         match result {
             Ok((n, is_lo)) => {
-                if is_lo {
+                if is_lo && inline_loopback {
                     NetStack::get().poll_loopback_inline(socket.id());
                 }
                 return Ok(n);
@@ -1228,6 +1229,7 @@ crate::ktest!(
             crate::user::copy_to_user(va, b"x").map_err(|_| "copy payload")?;
             let spans = [UserSpan { base: va, len: 1 }];
             let mut io = SendIo {
+                under_pipe_lock: false,
                 iov: UserIovec::new(&spans),
                 to: Some(loopback(false, 1234)),
                 named: true,
@@ -1275,6 +1277,7 @@ crate::ktest!(
                 copy_to_user(tx_va, payload).map_err(|_| "copy_to_user")?;
                 let send_spans = [UserSpan { base: tx_va, len: payload.len() }];
                 let mut sio = SendIo {
+                    under_pipe_lock: false,
                     iov: UserIovec::new(&send_spans),
                     to: Some(dst),
                     named: true,
@@ -1308,6 +1311,7 @@ crate::ktest!(
             copy_to_user(tx_va, &req).map_err(|_| "copy ping req")?;
             let p_send = [UserSpan { base: tx_va, len: req.len() }];
             let mut pio = SendIo {
+                under_pipe_lock: false,
                 iov: UserIovec::new(&p_send),
                 to: Some(loopback(false, 0)),
                 named: true,
@@ -1368,6 +1372,7 @@ crate::ktest!(
             let one_span = [UserSpan { base: tx_va, len: 1 }];
             for o in &others {
                 let mut oio = SendIo {
+                    under_pipe_lock: false,
                     iov: UserIovec::new(&one_span),
                     to: Some(dst_ahead),
                     named: true,
@@ -1382,6 +1387,7 @@ crate::ktest!(
             copy_to_user(tx_va, b"behind-16").map_err(|_| "copy behind-16")?;
             let mine_span = [UserSpan { base: tx_va, len: 9 }];
             let mut mio = SendIo {
+                under_pipe_lock: false,
                 iov: UserIovec::new(&mine_span),
                 to: Some(dst_mine),
                 named: true,
