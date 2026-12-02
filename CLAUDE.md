@@ -16,7 +16,9 @@ make rootfs-dev      # deterministic Alpine M8/M9 developer image (build/alpine-
 make deps-zig        # pinned zig C cross-compiler for host-built Linux test binaries (sha256-checked)
 make libc-test       # fetch musl libc-test (pinned commit) and build it with zig into build/libc-test/
 make gvisor-tests    # fetch pinned gVisor/gtest/Abseil and cross-build static syscall tests with zig
+make gvisor-mm-tests # cross-build the pinned 17-binary mm/signal gVisor subset
 make rootfs-gvisor   # deterministic Alpine gVisor test image (build/alpine-gvisor.ext4: minirootfs + 34 static binaries)
+make rootfs-gvisor-mm # deterministic Alpine mm/signal gVisor image (build/alpine-gvisor-mm.ext4)
 make app NAME=foo    # a new app: apps/foo copied from apps/template (tools/new-app.sh); `make build` bundles it
 make run             # QEMU with a window, serial on your terminal (Ctrl-A x quits; HEADLESS=1; SOUND=1 for beep/play; DESKTOP=1 starts the desktop; ROOTFS=1 attaches build/alpine-rootfs.ext4 via virtio-blk)
 make debug           # QEMU paused + gdb attached, stopped at kmain

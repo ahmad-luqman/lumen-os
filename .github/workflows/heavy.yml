@@ -76,6 +76,8 @@ jobs:
                   if line and not line[0].isspace() and not line.startswith("#"):
                       selected = bool(re.match(
                           r"(?:test-heavy|status|status-check|deps-runtimes|rootfs-runtimes"
+                          r"|gvisor(?:-mm)?-tests|rootfs-gvisor(?:-mm)?"
+                          r"|\$\(BUILD\)/alpine-gvisor(?:-mm)?\.ext4"
                           r"|\$\(BUILD\)/deps/alpine-runtimes/\.lock"
                           r"|\$\(BUILD\)/alpine-runtimes\.ext4)\s*:",
                           line,
@@ -105,6 +107,8 @@ jobs:
                   "tools/fetch-gvisor-tests.sh",
                   "tests/conformance/gvisor-native.txt",
                   "tests/conformance/gvisor-xfail.txt",
+                  "tests/conformance/gvisor-mm-native.txt",
+                  "tests/conformance/gvisor-mm-xfail.txt",
                   "tools/alpine-runtimes.lock",
                   "tools/alpine-runtimes.txt",
                   "tools/mkrootfs-runtimes.sh",
@@ -204,6 +208,8 @@ jobs:
           key: ${{ steps.gvisor-sources.outputs.cache-primary-key }}
       - name: Cross-build the gVisor subset and its image
         run: make gvisor-tests rootfs-gvisor
+      - name: Cross-build the M10 mm/signal subset and its image
+        run: make gvisor-mm-tests rootfs-gvisor-mm
       # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime packages and
       # image for test_runtimes.py (kept out of ci.yml).
       - name: Restore M10 runtime packages
@@ -229,13 +235,17 @@ jobs:
           HEAVY_JUNIT: build/test-results/scenarios-heavy-${{ matrix.shard }}.xml
           # Kept on success too, so the lead can review every per-case outcome.
           LUMEN_GVISOR_REPORT: build/test-results/gvisor-report-${{ matrix.shard }}.json
+          LUMEN_GVISOR_MM_REPORT: build/test-results/gvisor-mm-report-${{ matrix.shard }}.json
         run: make test-heavy
 
       # The gVisor gate always writes its report when it runs (#490); a missing
       # report after the scenarios ran means it never got that far.
-      - name: Require the gVisor report
+      - name: Require both gVisor reports
         if: ${{ !cancelled() && steps.scenarios.outcome != 'skipped' }}
-        run: test -s "build/test-results/gvisor-report-${{ matrix.shard }}.json" || { echo "::error::gvisor-report-${{ matrix.shard }}.json missing"; exit 1; }
+        run: |
+          for report in gvisor-report gvisor-mm-report; do
+            test -s "build/test-results/${report}-${{ matrix.shard }}.json" || { echo "::error::${report} shard ${{ matrix.shard }} missing"; exit 1; }
+          done
 
       - name: Upload shard JUnit for heavy feature gate
         if: always()
@@ -256,6 +266,7 @@ jobs:
           path: |
             build/test-results/scenarios-heavy-${{ matrix.shard }}.xml
             build/test-results/gvisor-report-${{ matrix.shard }}.json
+            build/test-results/gvisor-mm-report-${{ matrix.shard }}.json
             build/test-results/rng-retries
             build/test-results/mm-scale
             build/test-artifacts

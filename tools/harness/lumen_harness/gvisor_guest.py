@@ -10,15 +10,18 @@ without reaching `shell`/`klog`/`qemu`.
 
 Shards are balanced by measured per-binary duration (`BINARY_DURATIONS_S`) with
 deterministic greedy longest-first assignment (`shard_binaries`). Refresh the
-table from downloaded heavy-shard reports with:
+table for BOTH suites from downloaded heavy-shard reports with:
 
     PYTHONPATH=tools/harness python3 -m lumen_harness.gvisor \\
         durations <downloaded heavy-results dir>
 
-Post-#550 reports need no extra flag. Pre-#550 reports (such as run
-46314735754, from which the checked-in table was derived) need
-`--xfail tests/conformance/gvisor-xfail.txt` to project each `timeout`-listed
-case once at `GUEST_LISTED_TIMEOUT_S`.
+The default uses the union of both native references and xfail lists; download
+both suites' reports. `--suite socket` or `--suite mm` refreshes only that
+suite (with its matching xfail list); merge both outputs before replacing the
+shared table. The selected xfail lists project each `timeout`-listed case once
+at `GUEST_LISTED_TIMEOUT_S`, including pre-#550 reports such as socket run
+46314735754. Use `--xfail <historical-xfail-file>` to override those lists when
+refreshing from older evidence.
 """
 
 from __future__ import annotations
@@ -223,6 +226,10 @@ GuestExecutor = Callable[[str, str, str, Path, float], tuple[str, int, bool]]
 class GuestRunnerError(RuntimeError):
     """Transport, framing, isolation, or guest-hang error in the serial gVisor runner."""
 
+    def __init__(self, message: str, kernel_logs: list[str] | None = None):
+        super().__init__(message)
+        self.kernel_logs = kernel_logs or []
+
 
 class _SessionState(enum.Enum):
     NEW = "new"
@@ -244,11 +251,14 @@ def parse_guest_frame(chunk: str, token: str, expected_cmd: str) -> tuple[str, l
     begin_rx = re.compile(rf"(?:^|\n)GVISOR_BEGIN {re.escape(token)}\n")
     matches = list(begin_rx.finditer(clean))
     if len(matches) != 1:
-        raise GuestRunnerError(f"expected 1 GVISOR_BEGIN {token} marker, found {len(matches)}")
+        raise GuestRunnerError(
+            f"expected 1 GVISOR_BEGIN {token} marker, found {len(matches)}", logs
+        )
     before = [line for line in clean[: matches[0].start()].splitlines() if line]
     if before != [expected_cmd]:
         raise GuestRunnerError(
-            f"unexpected output before GVISOR_BEGIN {token}: {before!r} (expected [{expected_cmd!r}])"
+            f"unexpected output before GVISOR_BEGIN {token}: {before!r} (expected [{expected_cmd!r}])",
+            logs,
         )
     return clean[matches[0].end() :], logs
 
@@ -442,7 +452,7 @@ class GuestSession:
         before = len(self._machine.output)
         self._machine.send_line(f"linux /bin/busybox ash {self._runner_path}")
         try:
-            ready = self._machine.expect(r"(?:^|\n)GVISOR_READY\n", self._start_timeout_s)
+            ready = self._machine.expect(r"(?:^|(?<=\n))GVISOR_READY\n", self._start_timeout_s)
         except AssertionError as error:
             raise self._fail(f"guest runner did not start: {error}") from error
         _, logs = split_logs(ready.string[before : ready.start()])
@@ -472,7 +482,7 @@ class GuestSession:
         timeout_arg = str(max(1, math.ceil(timeout_s)))
         line = f"{cmd} {token} {binary} {timeout_arg}" + (f" {arg}" if arg else "")
         self._machine.send_line(line)
-        end_rx = rf"(?:^|\n)GVISOR_END {re.escape(token)} (\d+) ([012])\n"
+        end_rx = rf"(?:^|(?<=\n))GVISOR_END {re.escape(token)} (\d+) ([012])\n"
         try:
             end = self._machine.expect(end_rx, timeout_s + self._host_grace_s)
         except AssertionError as error:
@@ -484,8 +494,11 @@ class GuestSession:
         try:
             text, logs = parse_guest_frame(raw_chunk, token, line)
         except GuestRunnerError as error:
+            self.kernel_logs.extend(error.kernel_logs)
             raise self._fail(str(error)) from error
         self.kernel_logs.extend(logs)
+        # Remove the runner's separator only after collecting complete log lines.
+        text = text.removesuffix("\n")
         if end.group(2) == "2":
             raise self._fail(
                 f"guest runner isolation error during {cmd} {binary} {arg}: {text.strip()}"
@@ -506,7 +519,9 @@ class GuestSession:
             return
         self._machine.send_line("QUIT")
         try:
-            bye = self._machine.expect(r"(?:^|\n)GVISOR_BYE\n", 30.0)
+            bye = self._machine.expect(r"(?:^|(?<=\n))GVISOR_BYE\n", 30.0)
+            _, logs = split_logs(bye.string[self._cursor : bye.start()])
+            self.kernel_logs.extend(logs)
             prompt = self._machine.expect(PROMPT, 30.0)
         except AssertionError as error:
             raise self._fail(f"guest runner did not exit cleanly: {error}") from error

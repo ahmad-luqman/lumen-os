@@ -109,14 +109,58 @@ _GVISOR_ALLOWED_WARN = re.compile(
 )
 
 
-def _unexpected_gvisor_logs(logs: list[str], accel: str) -> list[str]:
-    return [
-        line
-        for line in logs
-        if level_of(line) in LOUD
-        and not is_host_timed(line, accel)
-        and _GVISOR_ALLOWED_WARN.match(without_stamp(line)) is None
-    ]
+# These exact cases touch past the backing object's EOF; their verdict must
+# still pass. Trap lines stay global via _GVISOR_ALLOWED_WARN across suites.
+_GVISOR_SIGBUS_CASES = frozenset(
+    {
+        "mmap_test:MMapDeathTest.TruncateAfterCOWBreak",
+        "mmap_test:MMapFileTest.MapOffsetBeyondEnd",
+        "mmap_test:MMapFileTest.ReadSharedTruncateSIGBUS",
+        "mmap_test:MMapFileTest.WriteSharedTruncateSIGBUS",
+        *(f"mmap_test:ReadWriteSharedPrivate/MMapFileParamTest.SigBusDeath/{i}" for i in range(6)),
+        "mremap_test:MremapDeathTest.SharedAnon",
+    }
+)
+_GVISOR_SIGBUS_WARN = re.compile(
+    r"WARN  user: pid \d+: killed by signal 7: file-backed page fault "
+    r"error=0x[46] rip=0x[0-9a-f]+ cr2=0x[0-9a-f]+$"
+)
+
+
+def _gvisor_executor(session, log_cases):
+    """Associate logs with exact cases/retries; relies on kernel_logs being append-only."""
+
+    def execute(cmd, binary, arg, log, timeout_s):
+        before = len(session.kernel_logs)
+        try:
+            return session.execute(cmd, binary, arg, log, timeout_s)
+        finally:
+            if cmd == "CASE":
+                for index in range(before, len(session.kernel_logs)):
+                    log_cases[index] = f"{binary}:{arg}"
+
+    return execute
+
+
+def _unexpected_gvisor_logs(
+    logs: list[str], accel: str, log_cases: dict[int, str] | None = None
+) -> list[str]:
+    log_cases = log_cases or {}
+    unexpected = []
+    for index, line in enumerate(logs):
+        text = without_stamp(line)
+        if (
+            level_of(line) in LOUD
+            and not is_host_timed(line, accel)
+            and _GVISOR_ALLOWED_WARN.match(text) is None
+            and not _is_case_sigbus(text, log_cases.get(index))
+        ):
+            unexpected.append(line)
+    return unexpected
+
+
+def _is_case_sigbus(text: str, case: str | None) -> bool:
+    return case in _GVISOR_SIGBUS_CASES and _GVISOR_SIGBUS_WARN.fullmatch(text) is not None
 
 
 @pytest.mark.heavy
@@ -149,7 +193,8 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts, request, pytestconfig):
     unexpected WARN/ERROR lines (excluding host-timed warnings and deliberate
     `WARN  user: pid ...: killed by signal ...` lines from tests that provoke
     user traps, where gtest's own verdict decides whether the signal was
-    expected). Local subset runs (`LUMEN_GVISOR_BINARIES`, forbidden in CI)
+    expected). File-backed SIGBUS is exempt only in the exact EOF death cases
+    named by _GVISOR_SIGBUS_CASES. Local subset runs (`LUMEN_GVISOR_BINARIES`, forbidden in CI)
     write their report and check the selected binaries, then skip so they
     cannot record a green heavy-tier pass.
     """
@@ -168,19 +213,17 @@ def test_gvisor_socket_suite(boot, tmp_path, artifacts, request, pytestconfig):
 
 
 @pytest.mark.heavy
-@pytest.mark.skipif(
-    not os.environ.get("LUMEN_GVISOR_MM"), reason="#582 spike: set LUMEN_GVISOR_MM=1"
-)
 def test_gvisor_mm_suite(boot, tmp_path, artifacts, request, pytestconfig):
-    """#582 spike: measure the mm/signal subset against the lead's native reference.
+    """M10 D5 (#607): gate all 17 mm/signal binaries against reviewed xfails.
 
-    Build with GVISOR_TEST_SUITE=mm tools/build-gvisor-tests.sh, then stage
-    with GVISOR_DIR=build/gvisor-mm-tests tools/mkrootfs-gvisor.sh
-    build/alpine-gvisor-mm.ext4. The native baseline is committed. With
-    xfail={} this is expected to fail until D5 writes the xfail list. Re-record
-    on Linux with tools/run-gvisor-mm-native.sh. The existing
-    LUMEN_GVISOR_BINARIES selector and per-case reports apply unchanged.
-    Opt in with LUMEN_GVISOR_MM=1; Lumen has been measured but remains ungated.
+    The native musl sigtimedwait timeout keeps its short watchdog, without an
+    xfail. Hardware exception cases remain strict: KVM supplies the evidence
+    for #AC/#XM and x87 #MF without fwait that TCG does not implement.
+    A local TCG run is expected to fail on the four ExceptionTest cases.
+    Build with `make gvisor-mm-tests rootfs-gvisor-mm`.
+    LUMEN_GVISOR_SHARD splits this suite independently across the heavy jobs;
+    unmeasured binaries use gvisor_guest's default duration until KVM reports
+    provide weights. Reports use LUMEN_GVISOR_MM_REPORT, separate from sockets.
     """
     _run_gvisor_suite(
         boot,
@@ -188,12 +231,15 @@ def test_gvisor_mm_suite(boot, tmp_path, artifacts, request, pytestconfig):
         artifacts,
         request,
         pytestconfig,
-        image=gvisor.IMAGE.with_name("alpine-gvisor-mm.ext4"),
-        build=gvisor.BUILD.with_name("gvisor-mm-tests"),
-        native=gvisor.NATIVE_FILE.with_name("gvisor-mm-native.txt"),
-        xfail={},
+        image=gvisor.MM_IMAGE,
+        build=gvisor.MM_BUILD,
+        native=gvisor.MM_NATIVE_FILE,
+        xfail=gvisor.load_xfail(gvisor.MM_XFAIL_FILE),
         expected_count=len(gvisor.MM_BINARIES),
+        report_env="LUMEN_GVISOR_MM_REPORT",
         allow_native_timeout=True,
+        report_name="gvisor-mm-report.json",
+        build_command="make gvisor-mm-tests rootfs-gvisor-mm",
     )
 
 
@@ -210,11 +256,14 @@ def _run_gvisor_suite(
     xfail,
     expected_count,
     allow_native_timeout=False,
+    report_env="LUMEN_GVISOR_REPORT",
+    report_name="gvisor-report.json",
+    build_command="make gvisor-tests rootfs-gvisor",
 ):
     if not image.is_file():
         if os.environ.get("CI") and sys.platform == "linux":
-            pytest.fail(f"{image} is missing: build the selected gVisor image first")
-        pytest.skip(f"no {image}; build the selected gVisor image first")
+            pytest.fail(f"{image} is missing: run `{build_command}`")
+        pytest.skip(f"no {image}; run `{build_command}`")
 
     if not native.is_file():
         pytest.fail(f"missing {native}: re-record the native reference on Linux")
@@ -249,9 +298,9 @@ def _run_gvisor_suite(
     m.expect(PROMPT, 60)
 
     logs_dir = artifacts / "logs"
-    report_path = artifacts / "gvisor-report.json"
+    report_path = artifacts / report_name
     problems_path = artifacts / "gvisor-problems.txt"
-    extra_report = os.environ.get("LUMEN_GVISOR_REPORT", "").strip()
+    extra_report = os.environ.get(report_env, "").strip()
     runs: dict[str, gvisor.Run] = {}
     started = time.monotonic()
     env_info = {
@@ -279,12 +328,14 @@ def _run_gvisor_suite(
 
     save_report()
     session = gvisor_guest.GuestSession(m)
+    log_cases: dict[int, str] = {}
+    execute = _gvisor_executor(session, log_cases)
     try:
         with session:
             for idx, binary in enumerate(selected, 1):
                 bin_started = time.monotonic()
                 runs[binary] = gvisor_guest.run_guest_binary(
-                    session.execute,
+                    execute,
                     binary,
                     logs=logs_dir,
                     xfail=xfail,
@@ -307,7 +358,7 @@ def _run_gvisor_suite(
     except gvisor_guest.GuestRunnerError:
         assert session.broken is not None
     finally:
-        unexpected_logs = _unexpected_gvisor_logs(session.kernel_logs, accel)
+        unexpected_logs = _unexpected_gvisor_logs(session.kernel_logs, accel, log_cases)
         report = save_report(unexpected_logs)
 
     problems = gvisor.compare_binaries(selected, runs, baseline, xfail)

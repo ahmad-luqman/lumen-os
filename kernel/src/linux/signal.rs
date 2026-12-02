@@ -138,10 +138,7 @@ pub fn force_sigsegv(failed: Option<Signal>, reason: frame::FailureReason) {
 
 fn terminate(sig: Signal, fault: Option<UserFault>) -> ! {
     let exit = fault.map(UserFault::into_exit).unwrap_or(crate::user::UserExit::Signaled(sig));
-    let (pid, is_test) = process::record_exit(exit);
-    if is_test {
-        crate::user::note_exit_status(128 + sig.number() as i32);
-    }
+    let pid = process::current_process().pid();
     let failure = process::current_thread().take_frame_failure();
     if let Some(failure) = failure.filter(|_| sig == Signal::SEGV) {
         log::info!(target: "signal", "pid {pid}: could not deliver SIG{}: {}", failure.signal.number(), failure.reason);
@@ -157,6 +154,12 @@ fn terminate(sig: Signal, fault: Option<UserFault>) -> ! {
                 log::warn!(target: "user", "pid {pid}: killed by signal 11: invalid user return rip={rip:#x}")
             }
         }
+    }
+    // Publish diagnostics before record_exit wakes the parent, which may start
+    // the next test case as soon as it observes the terminal state.
+    let (_, is_test) = process::record_exit(exit);
+    if is_test {
+        crate::user::note_exit_status(128 + sig.number() as i32);
     }
     // SAFETY: signal delivery runs on the current user's kernel stack; all
     // signal/table guards and owning references have been dropped.
