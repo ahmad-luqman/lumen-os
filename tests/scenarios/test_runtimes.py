@@ -1153,3 +1153,182 @@ def test_node_v8_jit_libuv_http_and_npm(boot, tmp_path, artifacts, request):
                 m.close()
                 _try_dump_artifact(disk, "/work-node/m10-node.log", artifacts / "m10-node.log")
                 _try_dump_artifact(disk, "/work-node/app/install.log", artifacts / "install.log")
+
+
+_RUST_VERSION_RE = re.compile(r"rustc \d+\.\d+\.\d+(?: \([^\r\n]+\))?")
+_RUST_SMOKE_MAIN = r"""fn main() {
+    let sum: u64 = (1..=100).sum();
+    assert_eq!(sum, 5050);
+    println!("rustc-smoke={sum}");
+}
+"""
+_RUST_CARGO_MAIN = r"""fn main() {
+    let mac = census_mac::answer!();
+    let dep = census_dep::answer();
+    let build = env!("CENSUS_BUILD");
+    let workers: Vec<_> = (0..4).map(|_| std::thread::spawn(|| {
+        let data = vec![census_mac::answer!(); 4096];
+        data.iter().sum::<u64>()
+    })).collect();
+    let sum: u64 = workers.into_iter().map(|w| w.join().unwrap()).sum();
+    println!("cargo-macro={mac}");
+    println!("cargo-vendor={dep}");
+    println!("cargo-build={build}");
+    println!("cargo-threads={sum}");
+}
+"""
+_RUST_SMOKE_DRIVER_SH = r"""set -eu
+export PATH=/bin:/usr/bin
+export HOME=/work-rust-smoke/home
+export TMPDIR=/work-rust-smoke/tmp
+mkdir -p "$HOME" "$TMPDIR"
+cd /work-rust-smoke
+printf 'step=rustc-version start\n'
+rust_version=$(rustc --version)
+printf 'rust-version=%s\n' "$rust_version"
+printf 'step=rustc-build start\n'
+if ! timeout 300 rustc --edition=2021 main.rs -o tiny > build.log 2>&1; then
+    cat build.log
+    exit 11
+fi
+printf 'step=rustc-run start\n'
+result=$(timeout 60 ./tiny)
+printf '%s\n' "$result"
+"""
+_RUST_CARGO_DRIVER_SH = r"""set -eu
+export PATH=/bin:/usr/bin
+export HOME=/work-rust/home
+export TMPDIR=/work-rust/tmp
+export CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=2
+mkdir -p "$HOME" "$TMPDIR" /work-rust/m10
+printf 'step=rustc-version start\n'
+rust_version=$(rustc --version)
+printf 'rust-version=%s\n' "$rust_version"
+
+printf 'step=m10-offline-rust start\n'
+cp -a /opt/m10/run.sh /opt/m10/rust /work-rust/m10/
+# run.sh executes ./target/debug/census, so its target must stay at that path.
+export CARGO_TARGET_DIR=/work-rust/m10/rust/target
+test ! -e "$CARGO_TARGET_DIR"
+if ! timeout 600 sh /work-rust/m10/run.sh rust > /work-rust/m10-rust.log 2>&1; then
+    cat /work-rust/m10-rust.log
+    exit 12
+fi
+printf 'm10-offline-rust=ok\n'
+
+printf 'step=cargo-build start\n'
+cp -a /opt/m10/rust /work-rust/project
+cp /work-rust/main.rs /work-rust/project/src/main.rs
+cd /work-rust/project
+export CARGO_HOME=/work-rust/cargo-home
+export CARGO_TARGET_DIR=/work-rust/target
+mkdir -p "$CARGO_HOME"
+test ! -e "$CARGO_TARGET_DIR"
+# Keep the image's pinned workspace, lockfile, vendor checksums, macro and build script.
+if ! timeout 600 cargo build --offline --locked > /work-rust/build.log 2>&1; then
+    cat /work-rust/build.log
+    exit 13
+fi
+printf 'step=cargo-run start\n'
+result=$(timeout 60 "$CARGO_TARGET_DIR/debug/census")
+printf '%s\n' "$result"
+"""
+
+
+@pytest.mark.heavy
+def test_rustc_tiny_smoke(boot, tmp_path, artifacts, request):
+    """M10 D2 (#604): rustc compiles and runs a one-file program on ext4.
+
+    Check the version, computed output, frame floor, clean filesystem, and
+    persisted x86-64 executable on a 2 GiB guest; timings are observational.
+    """
+    with _runtime_guest(
+        boot,
+        tmp_path,
+        {
+            "/work-rust-smoke/main.rs": _RUST_SMOKE_MAIN,
+            "/work-rust-smoke/run-d2.sh": _RUST_SMOKE_DRIVER_SH,
+        },
+    ) as guest:
+        m, disk = guest.machine, guest.disk
+        try:
+            done, elapsed_s = _run_driver(m, "ash /work-rust-smoke/run-d2.sh", timeout=420)
+            kv = parse_kv_lines(done.output.splitlines(), ["rust-version", "rustc-smoke"])
+            _record_runtime_metrics(
+                guest,
+                artifacts,
+                request,
+                workload="rust-smoke",
+                elapsed_s=elapsed_s,
+                rust_version=kv["rust-version"],
+                result=kv["rustc-smoke"],
+            )
+            assert _RUST_VERSION_RE.fullmatch(kv["rust-version"]), kv
+            assert kv["rustc-smoke"] == "5050", kv
+            _shutdown_and_fsck(m, disk, sync_timeout=180)
+            _assert_x86_64_elf(
+                disk, "/work-rust-smoke/tiny", tmp_path / "rust-tiny", elf_types={2, 3}
+            )
+        finally:
+            m.close()
+            _try_dump_artifact(disk, "/work-rust-smoke/build.log", artifacts / "rustc-build.log")
+
+
+@pytest.mark.heavy
+def test_rustc_cargo_with_proc_macro(boot, tmp_path, artifacts, request):
+    """M10 D2 (#604): offline locked Cargo builds the pinned proc-macro workspace.
+
+    Run #581's workload unchanged, then build a fresh copy whose binary prints
+    the macro, vendored dependency, build-script and joined-thread results.
+    Keep caches and temporaries on ext4; check frame floors, fsck and both ELFs.
+    """
+    with _runtime_guest(
+        boot,
+        tmp_path,
+        {
+            "/work-rust/main.rs": _RUST_CARGO_MAIN,
+            "/work-rust/run-d2.sh": _RUST_CARGO_DRIVER_SH,
+        },
+    ) as guest:
+        m, disk = guest.machine, guest.disk
+        try:
+            done, elapsed_s = _run_driver(m, "ash /work-rust/run-d2.sh", timeout=1380)
+            kv = parse_kv_lines(
+                done.output.splitlines(),
+                [
+                    "rust-version",
+                    "m10-offline-rust",
+                    "cargo-macro",
+                    "cargo-vendor",
+                    "cargo-build",
+                    "cargo-threads",
+                ],
+            )
+            _record_runtime_metrics(
+                guest,
+                artifacts,
+                request,
+                workload="rust-cargo",
+                elapsed_s=elapsed_s,
+                results=kv,
+            )
+            assert _RUST_VERSION_RE.fullmatch(kv["rust-version"]), kv
+            assert kv["m10-offline-rust"] == "ok", kv
+            assert kv["cargo-macro"] == "42", kv
+            assert kv["cargo-vendor"] == "42", kv
+            assert kv["cargo-build"] == "ready", kv
+            assert kv["cargo-threads"] == "688128", kv
+            _shutdown_and_fsck(m, disk, sync_timeout=180)
+            _assert_x86_64_elf(
+                disk, "/work-rust/target/debug/census", tmp_path / "rust-census", elf_types={2, 3}
+            )
+            _assert_x86_64_elf(
+                disk,
+                "/work-rust/m10/rust/target/debug/census",
+                tmp_path / "m10-rust-census",
+                elf_types={2, 3},
+            )
+        finally:
+            m.close()
+            _try_dump_artifact(disk, "/work-rust/m10-rust.log", artifacts / "m10-rust.log")
+            _try_dump_artifact(disk, "/work-rust/build.log", artifacts / "cargo-build.log")
