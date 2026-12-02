@@ -15,12 +15,20 @@ on:
       - 'pyproject.toml'
       # D4 (#490): the gVisor gate's runner, image, baseline and xfail list.
       - 'tools/*gvisor*'
-      # #530: the shared ext4 builder behind the gVisor image.
+      # #530: the shared ext4 builder behind the gVisor and runtime images.
       - 'tools/ext4-image.sh'
       - 'tools/ext4-signed-hash.sh'
       - 'tools/harness/lumen_harness/gvisor.py'
       - 'tools/harness/lumen_harness/gvisor_guest.py'
       - 'tests/conformance/gvisor-*'
+      # M10 D1-D4 (#581, #592, #606): the pinned Alpine runtime image and sources.
+      - 'tools/runtimes/**'
+      - 'tools/alpine-runtimes.*'
+      - 'tools/mkrootfs-runtimes.sh'
+      - 'tools/runtime-sources.py'
+      - 'tools/alpine-image-lib.sh'
+      - 'tools/alpine-lock.py'
+      - 'tools/fetch-alpine-packages.sh'
   schedule:
     - cron: '23 3 * * *'
 
@@ -61,7 +69,12 @@ jobs:
               selected = False
               for line in text.splitlines():
                   if line and not line[0].isspace() and not line.startswith("#"):
-                      selected = bool(re.match(r"(?:test-heavy|status|status-check)\s*:", line))
+                      selected = bool(re.match(
+                          r"(?:test-heavy|status|status-check|deps-runtimes|rootfs-runtimes"
+                          r"|\$\(BUILD\)/deps/alpine-runtimes/\.lock"
+                          r"|\$\(BUILD\)/alpine-runtimes\.ext4)\s*:",
+                          line,
+                      ))
                   if selected:
                       blocks.append(line)
               return blocks
@@ -87,8 +100,17 @@ jobs:
                   "tools/fetch-gvisor-tests.sh",
                   "tests/conformance/gvisor-native.txt",
                   "tests/conformance/gvisor-xfail.txt",
+                  "tools/alpine-runtimes.lock",
+                  "tools/alpine-runtimes.txt",
+                  "tools/mkrootfs-runtimes.sh",
+                  "tools/runtime-sources.py",
+                  "tools/alpine-image-lib.sh",
+                  "tools/alpine-lock.py",
+                  "tools/fetch-alpine-packages.sh",
               }
-              needed = bool(whole_files.intersection(paths))
+              needed = bool(whole_files.intersection(paths)) or any(
+                  p.startswith("tools/runtimes/") for p in paths
+              )
               for path in filter(None, paths):
                   if needed:
                       break

@@ -32,11 +32,13 @@ from lumen_harness.rootfs import (
     copy_rootfs,
     debugfs,
     debugfs_names,
+    dump_regular,
     e2fsck_check,
     run_busybox,
+    stage_guest_files,
     warm_up,
 )
-from lumen_harness.shell import PROMPT, blk_dirty, mem_frames, parse_kv_lines, run
+from lumen_harness.shell import PROMPT, assert_frame_floor, blk_dirty, parse_kv_lines, run
 
 BOOT_TIMEOUT = 60
 MINIROOTFS = BUILD_DIR / "deps" / "alpine-minirootfs"
@@ -441,18 +443,6 @@ def _require_dev_rootfs() -> None:
         pytest.skip("no build/alpine-dev.ext4 (run `make rootfs-dev`)")
 
 
-def _assert_frame_floor(m: Machine, floor_mib: int = 64) -> int:
-    """Assert `mem`'s free-frame low-water mark since boot stayed at or above
-    `floor_mib` MiB (`min <= free <= owned`), and return the low-water mark."""
-    free_frames, owned_frames, min_free_frames, mem_out = mem_frames(m)
-    assert min_free_frames <= free_frames <= owned_frames, mem_out
-    assert min_free_frames * 4096 >= floor_mib * 1024 * 1024, (
-        f"free-frame low-water mark since boot fell below {floor_mib} MiB: "
-        f"{min_free_frames} frames ({min_free_frames * 4096 / (1024 * 1024):.1f} MiB)\n{mem_out}"
-    )
-    return min_free_frames
-
-
 def test_gcc_gpp_compile_cpp_and_shared_lib(boot, tmp_path):
     """D2: unmodified Alpine gcc/g++ and GNU make on the developer image at 512 MiB.
 
@@ -627,7 +617,7 @@ printf 'j2=ok\n'
     assert j2_done.output.splitlines() == ["j2=ok"], j2_done.raw
     assert CRASH_BEGIN not in m.output
 
-    _assert_frame_floor(m)
+    assert_frame_floor(m)
 
     assert run(m, "sync", 60) == "sync: ok\n"
     m.send_line("exit")
@@ -1657,15 +1647,6 @@ print(f"cext-so-sha256={so_sha256}")
 """
 
 
-def _dump_regular(disk: Path, guest_path: str, dest: Path) -> bytes:
-    """Assert `guest_path` is a regular file on `disk`, dump it to `dest`, and
-    return its bytes."""
-    stat_out = debugfs(disk, f"stat {guest_path}")
-    assert "Type: regular" in stat_out, stat_out
-    debugfs(disk, f'dump {guest_path} "{dest}"')
-    return dest.read_bytes()
-
-
 def _assert_persisted_elf_so(
     disk: Path,
     guest_path: str,
@@ -1678,7 +1659,7 @@ def _assert_persisted_elf_so(
     """Assert `guest_path` is a persisted regular x86-64 ELF shared object on
     `disk` matching `expected_size` and `expected_sha256`, and byte-for-byte
     equal to `copy` (`(copy_guest_path, copy_dump_dest)`)."""
-    so_bytes = _dump_regular(disk, guest_path, dest)
+    so_bytes = dump_regular(disk, guest_path, dest)
     assert len(so_bytes) == expected_size, (len(so_bytes), expected_size)
     actual_sha256 = hashlib.sha256(so_bytes).hexdigest()
     assert actual_sha256 == expected_sha256, (
@@ -1687,7 +1668,7 @@ def _assert_persisted_elf_so(
     assert so_bytes[:6] == b"\x7fELF\x02\x01", so_bytes[:16]
     assert struct.unpack_from("<HH", so_bytes, 16) == (3, 62), so_bytes[:20]
     copy_path, copy_dest = copy
-    other_bytes = _dump_regular(disk, copy_path, copy_dest)
+    other_bytes = dump_regular(disk, copy_path, copy_dest)
     assert other_bytes == so_bytes, (
         f"{copy_path} ({len(other_bytes)} B) != {guest_path} ({len(so_bytes)} B)"
     )
@@ -1703,9 +1684,9 @@ def _record_a3_footprint(
     deleted_file_bytes: int = 0,
 ) -> None:
     """Record A3's build footprint properties from `kv` (`prefix`), `blk_dirty(m)`
-    and `_assert_frame_floor(m)`.
+    and `assert_frame_floor(m)`.
 
-    Asserts only the 64 MiB free-frame low-water floor (`_assert_frame_floor`)
+    Asserts only the 64 MiB free-frame low-water floor (`assert_frame_floor`)
     and `/proc/meminfo` non-negative / 4 KiB-multiple sanity checks; recorded
     A3 measurements are never asserted against bounds. When `deleted_file_bytes`
     is non-zero, those bytes and their `ceil(deleted_file_bytes / 4096)` 4 KiB
@@ -1735,34 +1716,7 @@ def _record_a3_footprint(
     record_property(f"{prefix}_total_page_cache_pages_before", cached_before_kb // 4)
     record_property(f"{prefix}_total_page_cache_pages_after", cached_after_kb // 4)
     record_property(f"{prefix}_blk_dirty_blocks", blk_dirty(m))
-    record_property("min_free_frames", _assert_frame_floor(m))
-
-
-def _stage_guest_files(disk: Path, tmp_path: Path, files: dict[str, str]) -> None:
-    """Write each `guest_path -> content` file into `disk` before QEMU opens it.
-
-    Asserts each top-level staging directory (e.g. `/d2-py`, `/d3-ruby`) is
-    absent beforehand so staging always starts fresh, then creates only the
-    needed parent directories below it.
-    """
-    stage_dir = tmp_path / "guest-stage"
-    stage_dir.mkdir(exist_ok=True)
-    root_names = debugfs_names(disk, "/")
-    top_dirs = {Path(p).parts[1] for p in files if len(Path(p).parts) >= 3}
-    for name in sorted(top_dirs):
-        assert name not in root_names, f"staging directory /{name} already exists on {disk}"
-    created: set[str] = {"/"}
-    for guest_path in files:
-        for parent in reversed(Path(guest_path).parents):
-            parent_str = str(parent)
-            if parent_str in created:
-                continue
-            debugfs(disk, f"mkdir {parent_str}", write=True)
-            created.add(parent_str)
-    for idx, (guest_path, content) in enumerate(files.items()):
-        local = stage_dir / f"{idx}-{Path(guest_path).name}"
-        local.write_text(content, encoding="utf-8")
-        debugfs(disk, f'write "{local}" {guest_path}', write=True)
+    record_property("min_free_frames", assert_frame_floor(m))
 
 
 def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_property):
@@ -1860,7 +1814,7 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
         python3_version = net.versions["python3"].split("-", 1)[0]
         sqlite_version = net.versions["sqlite-libs"].split("-", 1)[0]
         disk = net.prepare_image(tmp_path, src=BUILD_DIR / "alpine-dev.ext4")
-        _stage_guest_files(
+        stage_guest_files(
             disk,
             tmp_path,
             {
@@ -1991,7 +1945,7 @@ def test_python3_asyncio_sqlite_and_c_ext(boot, artifacts, tmp_path, record_prop
     )
 
     dumped_db = tmp_path / "app.db"
-    _dump_regular(disk, "/d2-py/app.db", dumped_db)
+    dump_regular(disk, "/d2-py/app.db", dumped_db)
     with sqlite3.connect(dumped_db) as conn:
         assert conn.execute("PRAGMA integrity_check;").fetchall() == [("ok",)]
         assert conn.execute("SELECT COUNT(*), SUM(val) FROM items;").fetchall() == [
@@ -2464,7 +2418,7 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
         fixture_index_sha256 = hashlib.sha256(fixture_index_body).hexdigest()
         (net.web / "ruby-d3.txt").write_bytes(fixture_body)
         disk = net.prepare_image(tmp_path, src=BUILD_DIR / "alpine-dev.ext4")
-        _stage_guest_files(
+        stage_guest_files(
             disk,
             tmp_path,
             {
@@ -2628,10 +2582,10 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
         assert connected == ["1", "2", "3"], services_log
 
     e2fsck_check(disk)
-    built_gem = _dump_regular(
+    built_gem = dump_regular(
         disk, "/d3-ruby/gem_src/lumen_native-0.1.0.gem", tmp_path / "built.gem"
     )
-    cached_gem = _dump_regular(
+    cached_gem = dump_regular(
         disk, "/d3-ruby/gems/cache/lumen_native-0.1.0.gem", tmp_path / "cached.gem"
     )
     assert len(built_gem) > 0, "built .gem is empty"
@@ -2639,7 +2593,7 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
         f"cached .gem ({len(cached_gem)} B) != built .gem ({len(built_gem)} B)"
     )
 
-    gemspec_bytes = _dump_regular(
+    gemspec_bytes = dump_regular(
         disk,
         "/d3-ruby/gems/specifications/lumen_native-0.1.0.gemspec",
         tmp_path / "lumen_native.gemspec",
@@ -2649,7 +2603,7 @@ def test_ruby_http_fibers_and_native_gem(boot, artifacts, tmp_path, record_prope
         gemspec_text
     )
 
-    make_out = _dump_regular(disk, f"{ext_dir}/gem_make.out", tmp_path / "gem_make.out").decode(
+    make_out = dump_regular(disk, f"{ext_dir}/gem_make.out", tmp_path / "gem_make.out").decode(
         "utf-8"
     )
     assert re.search(r"^/usr/bin/ruby extconf\.rb$", make_out, re.MULTILINE), make_out

@@ -232,6 +232,26 @@ def mem_frames(m: Machine, *, timeout: float = 10) -> tuple[int, int, int, str]:
     return int(match["free"]), int(match["owned"]), int(match["low"]), out
 
 
+def assert_frame_floor(
+    m: Machine,
+    floor_mib: int = 64,
+    *,
+    timeout: float = 10,
+    frames: tuple[int, int, int, str] | None = None,
+) -> int:
+    """Assert `mem`'s free-frame low-water mark since boot stayed at or above
+    `floor_mib` MiB (`min <= free <= owned`), and return the low-water mark."""
+    free_frames, owned_frames, min_free_frames, mem_out = (
+        mem_frames(m, timeout=timeout) if frames is None else frames
+    )
+    assert min_free_frames <= free_frames <= owned_frames, mem_out
+    assert min_free_frames * 4096 >= floor_mib * 1024 * 1024, (
+        f"free-frame low-water mark since boot fell below {floor_mib} MiB: "
+        f"{min_free_frames} frames ({min_free_frames * 4096 / (1024 * 1024):.1f} MiB)\n{mem_out}"
+    )
+    return min_free_frames
+
+
 def blk_dirty(m: Machine, *, timeout: float = 10) -> int:
     """How many 4 KiB blocks the block cache holds dirty (`blk | select dirty`,
     requiring a single block device row)."""

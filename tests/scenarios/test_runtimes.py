@@ -26,44 +26,57 @@ from lumen_harness.rootfs import (
     copy_dev_rootfs,
     debugfs,
     debugfs_names,
+    dump_regular,
     e2fsck_check,
+    stage_guest_files,
 )
-from lumen_harness.shell import PROMPT, mem_frames, parse_kv_lines, run
+from lumen_harness.shell import PROMPT, assert_frame_floor, mem_frames, parse_kv_lines, run
 
 # Heavy-shard assignment for M10 D1-D4 so each runtime gate runs on exactly one
 # of heavy.yml's 4 KVM shards (`LUMEN_GVISOR_SHARD=i/4`) and D1-D4 execute in
-# parallel. D4 (the lightest runtime gate) shares shard 2 with `test_mm_scale`.
-# Local unsharded runs (unset `LUMEN_GVISOR_SHARD`) run every test.
+# parallel. Placed by measured shard durations (shard 1: 22.2 m, shard 2:
+# 27.6 m with `test_mm_scale`, shard 3: 16.4 m, shard 4: 13.2 m; limit 60 m;
+# re-check as D1-D3 land). The D1-D3 entries reserve shards for the exact test
+# names in docs/ARCHITECTURE.md section 8's M10 issue table (parallel lanes
+# must use those names). Local unsharded runs (unset `LUMEN_GVISOR_SHARD`) run
+# every test.
 _RUNTIME_SHARDS: dict[str, int] = {
     "test_go_run_smoke": 1,
     "test_go_build_goroutines_and_http": 1,
-    "test_cpp20_multifile_build": 2,
-    "test_rustc_tiny_smoke": 3,
-    "test_rustc_cargo_with_proc_macro": 3,
-    "test_node_eval_smoke": 4,
-    "test_node_v8_jit_libuv_http_and_npm": 4,
+    "test_rustc_tiny_smoke": 2,
+    "test_rustc_cargo_with_proc_macro": 2,
+    "test_node_eval_smoke": 3,
+    "test_node_v8_jit_libuv_http_and_npm": 3,
+    "test_cpp20_multifile_build": 4,
 }
 
 
 def _require_runtime_shard(test_name: str) -> None:
     """Skip `test_name` unless it belongs to the active `LUMEN_GVISOR_SHARD`.
 
+    Raises `KeyError` loudly if `test_name` is missing from `_RUNTIME_SHARDS`.
     Non-gVisor heavy tests emit no `<property name="shard">` on their JUnit
     testcase: `n - 1` shards record `<skipped/>` and the single owning shard
-    records the real outcome, so `merge-junit` and `status --check --tier heavy`
-    see exactly one result per test.
+    records the real outcome, so after `merge-junit`, `junit_results` (which
+    ignores `<skipped/>`) sees exactly one result per test.
     """
+    slot = _RUNTIME_SHARDS[test_name]
     raw = os.environ.get("LUMEN_GVISOR_SHARD", "").strip()
     if not raw:
         return
     shard = Shard.parse(raw)
-    slot = _RUNTIME_SHARDS[test_name]
     target = ((slot - 1) % shard.total) + 1
     if shard.index != target:
         pytest.skip(f"{test_name} runs on heavy shard {target}/{shard.total} (current: {shard})")
 
 
-_CPP20_IMAGE = BUILD_DIR / "alpine-runtimes.ext4"
+@pytest.fixture(autouse=True)
+def _runtime_shard_gate(request: pytest.FixtureRequest) -> None:
+    """Enforce single-shard execution by test name for every test in this file."""
+    _require_runtime_shard(request.node.originalname)
+
+
+_RUNTIME_IMAGE = BUILD_DIR / "alpine-runtimes.ext4"
 _CPP20_BOOT_TIMEOUT = 120
 _CPP20_BUILD_TIMEOUT = 1200
 _CPP20_FRAME_FLOOR_MIB = 64
@@ -284,52 +297,20 @@ printf 'make-uptodate=ok\n'
 """
 
 
-def _cpp20_require_runtime_rootfs() -> Path:
+def _require_runtime_rootfs() -> Path:
     """Skip locally when `build/alpine-runtimes.ext4` is absent; fail on Linux CI."""
-    if not _CPP20_IMAGE.is_file():
+    if not _RUNTIME_IMAGE.is_file():
         if os.environ.get("CI") and sys.platform == "linux":
             pytest.fail(
                 "build/alpine-runtimes.ext4 is missing: run `make deps-runtimes rootfs-runtimes` first"
             )
         pytest.skip("no build/alpine-runtimes.ext4 (run `make deps-runtimes rootfs-runtimes`)")
-    return _CPP20_IMAGE
+    return _RUNTIME_IMAGE
 
 
-def _cpp20_stage_files(disk: Path, tmp_path: Path, files: dict[str, str]) -> None:
-    """Write `guest_path -> content` fixtures into `disk` before QEMU opens it."""
-    stage_dir = tmp_path / "cpp20-stage"
-    stage_dir.mkdir(exist_ok=True)
-    root_names = debugfs_names(disk, "/")
-    top_dirs = {Path(p).parts[1] for p in files if len(Path(p).parts) >= 3}
-    for name in sorted(top_dirs):
-        assert name not in root_names, f"staging directory /{name} already exists on {disk}"
-    created: set[str] = {"/"}
-    for guest_path in files:
-        for parent in reversed(Path(guest_path).parents):
-            parent_str = str(parent)
-            if parent_str in created:
-                continue
-            debugfs(disk, f"mkdir {parent_str}", write=True)
-            created.add(parent_str)
-    for idx, (guest_path, content) in enumerate(files.items()):
-        local = stage_dir / f"{idx}-{Path(guest_path).name}"
-        local.write_text(content, encoding="utf-8")
-        debugfs(disk, f'write "{local}" {guest_path}', write=True)
-
-
-def _cpp20_dump_regular(disk: Path, guest_path: str, dest: Path) -> bytes:
-    """Assert `guest_path` is a regular file on `disk`, dump it to `dest`, and return its bytes."""
-    stat_out = debugfs(disk, f"stat {guest_path}")
-    assert "Type: regular" in stat_out, stat_out
-    debugfs(disk, f'dump {guest_path} "{dest}"')
-    return dest.read_bytes()
-
-
-def _cpp20_assert_x86_64_elf(
-    disk: Path, guest_path: str, dest: Path, *, elf_types: set[int]
-) -> int:
+def _assert_x86_64_elf(disk: Path, guest_path: str, dest: Path, *, elf_types: set[int]) -> int:
     """Assert `guest_path` is a persisted regular x86-64 ELF of an expected `e_type`."""
-    data = _cpp20_dump_regular(disk, guest_path, dest)
+    data = dump_regular(disk, guest_path, dest)
     assert len(data) >= 64, f"{guest_path} too small ({len(data)} B)"
     assert data[:6] == b"\x7fELF\x02\x01", data[:16]
     e_type, e_machine = struct.unpack_from("<HH", data, 16)
@@ -356,13 +337,12 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
     - checks the post-build free-frame low-water floor (`mem`), clean `sync`,
       `e2fsck -fn`, and persisted ELF outputs and report file on disk.
     """
-    _require_runtime_shard("test_cpp20_multifile_build")
-    runtime_image = _cpp20_require_runtime_rootfs()
+    runtime_image = _require_runtime_rootfs()
     disk: Path | None = None
     m = None
     try:
         disk = copy_dev_rootfs(tmp_path, src=runtime_image, name="alpine-runtimes.ext4")
-        _cpp20_stage_files(
+        stage_guest_files(
             disk,
             tmp_path,
             {
@@ -374,6 +354,7 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
                 "/work-cpp20/app/Makefile": _CPP20_MAKEFILE,
                 "/work-cpp20/run-d4.sh": _CPP20_DRIVER_SH,
             },
+            stage_name="cpp20-stage",
         )
         m = boot_with_virtio_rng(
             boot,
@@ -425,12 +406,9 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
         assert kv["exception-dtor"] == "2", kv
         assert kv["make-uptodate"] == "ok", kv
 
-        free_frames, owned_frames, min_free_frames, mem_out = mem_frames(m)
-        assert min_free_frames <= free_frames <= owned_frames, mem_out
-        assert min_free_frames * 4096 >= _CPP20_FRAME_FLOOR_MIB * 1024 * 1024, (
-            f"free-frame low-water mark fell below {_CPP20_FRAME_FLOOR_MIB} MiB: "
-            f"{min_free_frames} frames\n{mem_out}"
-        )
+        frames = mem_frames(m)
+        free_frames, owned_frames, _, _ = frames
+        min_free_frames = assert_frame_floor(m, _CPP20_FRAME_FLOOR_MIB, frames=frames)
 
         # Observational metrics only (never asserted against timing ceilings).
         metrics = {
@@ -469,21 +447,20 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
 
         dump_dir = tmp_path / "cpp20-dump"
         dump_dir.mkdir(exist_ok=True)
-        # ET_DYN (3) for shared libraries and PIE executables; ET_EXEC (2) also allowed for executables; ET_REL (1) for objects.
-        _cpp20_assert_x86_64_elf(
+        # ET_DYN (3) for shared libraries and PIE executables; ET_EXEC (2) also
+        # allowed for executables; ET_REL (1) for object files.
+        _assert_x86_64_elf(
             disk, "/work-cpp20/m10/cpp/libsum.so", dump_dir / "libsum.so", elf_types={3}
         )
-        _cpp20_assert_x86_64_elf(
+        _assert_x86_64_elf(
             disk, "/work-cpp20/m10/cpp/main", dump_dir / "m10-main", elf_types={2, 3}
         )
-        _cpp20_assert_x86_64_elf(
+        _assert_x86_64_elf(
             disk, "/work-cpp20/app/libmath20.so", dump_dir / "libmath20.so", elf_types={3}
         )
-        _cpp20_assert_x86_64_elf(
-            disk, "/work-cpp20/app/worker.o", dump_dir / "worker.o", elf_types={1}
-        )
-        _cpp20_assert_x86_64_elf(disk, "/work-cpp20/app/app", dump_dir / "app", elf_types={2, 3})
-        report_bytes = _cpp20_dump_regular(
+        _assert_x86_64_elf(disk, "/work-cpp20/app/worker.o", dump_dir / "worker.o", elf_types={1})
+        _assert_x86_64_elf(disk, "/work-cpp20/app/app", dump_dir / "app", elf_types={2, 3})
+        report_bytes = dump_regular(
             disk, "/work-cpp20/app/fs_out/report.txt", dump_dir / "report.txt"
         )
         assert report_bytes == _CPP20_EXPECTED_REPORT.encode("utf-8"), report_bytes
