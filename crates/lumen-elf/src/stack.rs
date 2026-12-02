@@ -59,7 +59,7 @@ pub const DEFAULT_CLKTCK: u64 = 100;
 
 /// Trailing zero word reserved at `[stack_top - 8 .. stack_top)` above `execfn`,
 /// matching Linux `fs/exec.c::__bprm_mm_init` (`bprm->p = vma->vm_end - sizeof(void *)`).
-pub(crate) const END_MARKER_BYTES: usize = 8;
+const END_MARKER_BYTES: usize = 8;
 
 /// Metadata written into the Linux / System V auxiliary vector (`auxv`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -412,8 +412,8 @@ mod tests {
             assert_eq!(info.execfn_vaddr, want);
         }
         assert_eq!(read_cstr_at(buf, stack_bottom, info.execfn_vaddr), execfn);
-        assert_eq!(info.execfn_vaddr + execfn.len() as u64 + 1, stack_top - END_MARKER_BYTES as u64);
-        assert_eq!(&buf[buf.len() - END_MARKER_BYTES..], &[0u8; END_MARKER_BYTES]);
+        assert_eq!(info.execfn_vaddr + execfn.len() as u64 + 1, stack_top - 8);
+        assert_eq!(&buf[buf.len() - 8..], &[0u8; 8]);
 
         let lowest_str = lowest_str.unwrap_or(info.execfn_vaddr);
         let rand_end = info.random_vaddr + 16;
@@ -496,10 +496,9 @@ mod tests {
                         assert_eq!(read_u64_at(&buf, stack_bottom, cur), 0);
                     }
 
-                    // Verify AT_RANDOM bytes and AT_EXECFN string
+                    // Verify AT_RANDOM bytes
                     let rand_off = usize::try_from(info.random_vaddr - stack_bottom).unwrap();
                     assert_eq!(&buf[rand_off..rand_off + 16], &random);
-                    assert_eq!(read_cstr_at(&buf, stack_bottom, info.execfn_vaddr), execfn);
                 }
             }
         }
@@ -851,8 +850,10 @@ mod tests {
 
     #[test]
     fn argv_envp_execfn_ascending_contiguous_layout_and_end_marker() {
+        assert_eq!(END_MARKER_BYTES, 8);
         let auxv = sample_auxv(None);
         let random = [0xa5u8; 16];
+        let argv: [&[u8]; 3] = [b"node", b"-e", b"process.title='x'"];
         let envp: [&[u8]; 2] = [b"NODE_ENV=test", b"PATH=/usr/bin"];
 
         // Sweep execfn length across all 16 alignment residues so the padding
@@ -860,12 +861,10 @@ mod tests {
         let mut seen_gaps = 0u16;
         for execfn_len in 0..=15 {
             let execfn = vec![b'e'; execfn_len];
-            let argv: [&[u8]; 3] = [b"node", b"-e", b"process.title='x'"];
             let mut buf = vec![0x55u8; 4096];
-            let stack_top = USER_STACK_TOP;
-            let stack_bottom = stack_top - buf.len() as u64;
+            let stack_bottom = USER_STACK_TOP - buf.len() as u64;
 
-            let info = build_initial_stack(&mut buf, stack_top, &argv, &envp, &execfn, random, &auxv).unwrap();
+            let info = build_initial_stack(&mut buf, USER_STACK_TOP, &argv, &envp, &execfn, random, &auxv).unwrap();
             assert_eq!(info.rsp % 16, 0);
             assert_eq!(info.random_vaddr % 16, 0);
 

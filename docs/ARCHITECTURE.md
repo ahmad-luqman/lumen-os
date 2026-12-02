@@ -6516,8 +6516,8 @@ No D gate depends on B5: A3's fixtures exert no memory pressure, so the reclaim 
   (Linux v6.12 `fs/exec.c` order, #623), an 8-byte zero end marker, the
   `execfn` string, and the `envp` then `argv` strings laid out contiguously in
   ascending order below it (`argv[0]` lowest; the last `argv` string ends right
-  before `envp[0]`, or right before `execfn` when `envc == 0`: libuv's
-  process-title code relies on this); below the string area, Lumen follows
+  before `envp[0]`, or right before `execfn` when `envc == 0`; libuv's
+  process-title code relies on `argv` being contiguous and ascending); below the string area, Lumen follows
   `create_elf_tables`' order without `arch_align_stack`'s random gap or an
   `AT_PLATFORM` string: 0..15 zero pad bytes so `AT_RANDOM` is 16-byte aligned
   (a Lumen guarantee), 16 random bytes for `AT_RANDOM` (from `crate::rng`), the

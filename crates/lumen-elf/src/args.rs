@@ -319,7 +319,7 @@ mod tests {
     use super::*;
     use crate::{
         shebang::parse,
-        stack::{END_MARKER_BYTES, StackBuildError, USER_STACK_TOP, build_initial_stack, sample_auxv},
+        stack::{StackBuildError, USER_STACK_TOP, build_initial_stack, sample_auxv},
     };
     use alloc::vec;
 
@@ -588,8 +588,7 @@ mod tests {
                         let strings = sizes.string_bytes();
                         let table = sizes.pointer_bytes() + 3 * 8; // argc + both NULL slots
                         // Strings + 8-byte zero end marker at stack top, 16-byte aligned above AT_RANDOM.
-                        let required =
-                            (strings + END_MARKER_BYTES).div_ceil(16) * 16 + 16 + table.div_ceil(16) * 16 + aux_bytes;
+                        let required = (strings + 8).div_ceil(16) * 16 + 16 + table.div_ceil(16) * 16 + aux_bytes;
                         let mut buf = vec![0xcc; required];
                         let built = build_initial_stack(&mut buf, USER_STACK_TOP, argv, envp, &execfn, [42; 16], &auxv)
                             .unwrap();

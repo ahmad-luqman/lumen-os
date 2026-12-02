@@ -548,7 +548,7 @@ fn random_fresh() -> R {
     eq("unlink samples", sys(SYS_UNLINK, [path.as_ptr() as u64, 0, 0, 0, 0, 0]), 0)
 }
 
-/// Default initial user stack top (`docs/ARCHITECTURE.md` §5; mirrors `lumen_elf::stack::USER_STACK_TOP`).
+/// Default initial user stack top (`docs/ARCHITECTURE.md` §5; mirrors `lumen_vm::USER_STACK_TOP`).
 const USER_STACK_TOP: usize = 0x0000_7fff_f000_0000;
 
 /// Verify Linux-order initial stack string layout and `AT_EXECFN`/`AT_RANDOM` placement:
@@ -580,9 +580,12 @@ fn verify_stack_layout(
         // SAFETY: `p` is a live NUL-terminated C string from the initial stack.
         Some(unsafe { common::arg(p) })
     });
-    for s in args.iter().copied().chain(env_iter) {
+    for (idx, s) in args.iter().copied().chain(env_iter).enumerate() {
         let cur = s.as_ptr() as usize;
-        ensure("argv/envp ascending contiguous", cur == next, cur as i64)?;
+        if cur != next {
+            say!("FAIL stack-layout string[{idx}]: expected {next:#x}, got {cur:#x}");
+            return Err(common::Fail { what: "argv/envp ascending contiguous", got: cur as i64 });
+        }
         next = cur + s.len() + 1;
     }
     eq("envc", envc as i64, expected_envc as i64)?;
@@ -596,13 +599,25 @@ fn verify_stack_layout(
     ensure("execfn directly above envp/argv", execfn_addr == next, execfn_addr as i64)?;
     // SAFETY: `AT_EXECFN` points to a live NUL-terminated string on the initial stack.
     let execfn_bytes = unsafe { common::arg(execfn_addr as *const u8) };
-    ensure("AT_EXECFN matches executable path", execfn_bytes == expected_execfn, execfn_bytes.len() as i64)?;
+    if execfn_bytes != expected_execfn {
+        let mismatch = execfn_bytes
+            .iter()
+            .zip(expected_execfn.iter())
+            .position(|(a, b)| a != b)
+            .unwrap_or(execfn_bytes.len().min(expected_execfn.len()));
+        say!(
+            "FAIL AT_EXECFN at {execfn_addr:#x}: mismatch at byte {mismatch} (len {}, expected {})",
+            execfn_bytes.len(),
+            expected_execfn.len()
+        );
+        return Err(common::Fail { what: "AT_EXECFN matches executable path", got: mismatch as i64 });
+    }
 
     let end_marker = execfn_addr + execfn_bytes.len() + 1;
     ensure("end marker ends at USER_STACK_TOP", end_marker.wrapping_add(8) == USER_STACK_TOP, end_marker as i64)?;
-    // SAFETY: `execfn_addr` lies on the initial stack (validated via `AT_EXECFN` above) and
-    // `end_marker + 8 == USER_STACK_TOP`, so `[end_marker .. USER_STACK_TOP)` is bounded
-    // within the mapped top of the user stack.
+    // SAFETY: `execfn_addr` directly follows the initial-stack argv/envp strings (checked above)
+    // and `end_marker + 8 == USER_STACK_TOP`, so `[end_marker .. USER_STACK_TOP)` is within the
+    // mapped top of the user stack.
     let marker = unsafe { core::slice::from_raw_parts(end_marker as *const u8, 8) };
     ensure("8-byte zero end marker", marker == [0u8; 8], 0)?;
 
@@ -617,17 +632,17 @@ fn verify_stack_layout(
 }
 
 fn exec_layout_child(mode: &CStr, extra: &[&CStr], env: Option<&[u64]>) -> R {
+    let mut args = [0u64; 8];
+    ensure("exec_layout_child extra args fit buffer", extra.len() + 4 <= args.len(), extra.len() as i64)?;
+    args[0] = SELF.as_ptr() as u64;
+    args[1] = c"exec-stack-layout-child".as_ptr() as u64;
+    args[2] = mode.as_ptr() as u64;
+    for (i, s) in extra.iter().enumerate() {
+        args[3 + i] = s.as_ptr() as u64;
+    }
+    let env_ptr = env.map_or(0, |e| e.as_ptr() as u64);
     let pid = fork()?;
     if pid == 0 {
-        let mut args = [0u64; 8];
-        debug_assert!(extra.len() + 4 <= args.len());
-        args[0] = SELF.as_ptr() as u64;
-        args[1] = c"exec-stack-layout-child".as_ptr() as u64;
-        args[2] = mode.as_ptr() as u64;
-        for (i, s) in extra.iter().enumerate() {
-            args[3 + i] = s.as_ptr() as u64;
-        }
-        let env_ptr = env.map_or(0, |e| e.as_ptr() as u64);
         let ret = sys(SYS_EXECVE, [SELF.as_ptr() as u64, args.as_ptr() as u64, env_ptr, 0, 0, 0]);
         say!("FAIL exec: {ret}");
         exit(99);
@@ -638,13 +653,13 @@ fn exec_layout_child(mode: &CStr, extra: &[&CStr], env: Option<&[u64]>) -> R {
 pub fn child_stack_layout(args: &[&[u8]]) -> c_int {
     let result = (|| -> R {
         let mode = *args.get(2).ok_or(common::Fail { what: "child argc >= 3", got: args.len() as i64 })?;
-        let expected_envc = match mode {
-            b"title-write" => 3,
-            b"null-envp" | b"empty-envp" => 0,
+        let (expected_envc, rewrite_title) = match mode {
+            b"title-write" => (3, true),
+            b"null-envp" | b"empty-envp" => (0, false),
             _ => return Err(common::Fail { what: "unknown child stack layout mode", got: 0 }),
         };
         let (argv0, argv_last_nul) = verify_stack_layout(args, SELF.to_bytes(), expected_envc)?;
-        if mode == b"title-write" {
+        if rewrite_title {
             // Mirror libuv's uv_set_process_title("x") over [argv[0] ..= argv_last_nul].
             let span = argv_last_nul - argv0;
             ensure("title span >= 2", span >= 2, span as i64)?;

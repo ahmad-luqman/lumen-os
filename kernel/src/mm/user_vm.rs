@@ -25,6 +25,8 @@ use lumen_vm::{
     VmError, VmLimits, Vma, VmaFlags, VmaMap, is_data_vma, vma_charged_len,
 };
 
+const _: () = assert!(lumen_elf::stack::USER_STACK_TOP == lumen_vm::USER_STACK_TOP);
+
 use super::tlb::{self, Shoot};
 use super::{frame, paging};
 use crate::arch;
