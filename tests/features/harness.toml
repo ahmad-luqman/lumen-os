@@ -489,7 +489,7 @@ tests = [
     "harness:test_gvisor::test_unfinished_case_retains_failure_markers[*]",
     "harness:test_gvisor_mm::test_gvisor_scenario_rejects_native_timeout_by_default",
     "harness:test_gvisor::test_native_cli_timeout_policy_and_baseline[*]",
-    "harness:test_gvisor::test_durations_partial_does_not_require_baseline",
+    "harness:test_gvisor::test_durations_partial_requires_baseline",
     "harness:test_gvisor::test_native_listed_timeout_keeps_watchdog_without_retry",
     "harness:test_gvisor_mm::test_gvisor_scenario_passes_baseline_to_guest_runner",
     "harness:test_gvisor_mm::test_mm_binary_names",
