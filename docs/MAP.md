@@ -2196,12 +2196,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   running `node --version`/`node -e`, `/opt/m10/run.sh node`, and a staged
   offline `npm install --install-links` (verified `Type: directory`) + `npm test
   --offline` exercising deterministic V8 optimizing JIT, WebAssembly linear
-  memory (OOB guard-page trap recovery, `memory.grow`, >= 8 GiB `VmSize`
-  reservation floor, `/proc/self/statm`, `/proc/self/status` `VmPTE`, and
-  largest `PROT_NONE` VMA in `/proc/self/maps` before/after), `fs/promises`,
-  libuv timer floor, `fs.watch` change event (libuv inotify backend),
-  `worker_threads`, and loopback HTTP with `e2fsck`, log artifact capture, and
-  persisted file checks;
+  memory (OOB `RuntimeError` before and after `memory.grow(1)` together with
+  >= 8 GiB `VmSize` delta and `PROT_NONE` guard-region floors in trap-handler
+  mode showing the `SIGSEGV -> trap handler -> RuntimeError` path; recording
+  `/proc/self/statm`, `/proc/self/status` `VmPTE`, and largest `PROT_NONE` VMA
+  in `/proc/self/maps` before/after), `fs/promises`, libuv timer floor,
+  `fs.watch` (no event before the write; a change event on `watched.txt` after
+  it; Linux libuv: inotify), `worker_threads`, and loopback HTTP with `e2fsck`,
+  log artifact capture, and persisted file checks;
   D4 `test_cpp20_multifile_build` #606 running `/opt/m10/run.sh cpp` plus a
   parallel `make -j2` multi-file C++20 build exercising `<thread>`,
   `<filesystem>`, `std::format`, concepts, and cross-`.so` exception unwinding

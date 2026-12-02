@@ -1487,7 +1487,6 @@ def test_runtime_shard_assignment_and_merged_heavy_gate(tmp_path, monkeypatch):
     assert heavy_funcs, "expected at least one @pytest.mark.heavy test in test_runtimes.py"
     assert heavy_funcs <= set(shards), sorted(heavy_funcs - set(shards))
     assert shards == expected_shards, shards
-    assert set(shards.values()) == {1, 2, 3, 4}, shards
 
     # Unmapped test fails loudly with KeyError both unsharded and on every shard.
     monkeypatch.delenv("LUMEN_GVISOR_SHARD", raising=False)

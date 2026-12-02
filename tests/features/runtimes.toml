@@ -11,7 +11,7 @@ tests = [
 
 # D3 (#605): Alpine Node.js (V8 optimizing JIT, WebAssembly guard-page trap/grow, libuv, worker_threads, HTTP) and offline npm gate.
 [[feature]]
-name = "Alpine Node.js and offline npm gate (node --version/node -e smoke, deterministic V8 optimizing JIT, WebAssembly linear memory with OOB trap recovery, memory.grow and >= 8 GiB reservation floor, libuv fs/promises, timer floor, fs.watch change event via libuv inotify backend, worker_threads, loopback HTTP, offline npm install --install-links and npm test on ext4; 2 GiB KVM heavy tier, #605, D3)"
+name = "Alpine Node.js and offline npm gate (node --version/node -e smoke, deterministic V8 optimizing JIT, WebAssembly linear memory with OOB RuntimeError before/after memory.grow and >= 8 GiB reservation/guard floors, libuv fs/promises, timer floor, fs.watch quiet-window then change event on watched.txt (Linux libuv: inotify), worker_threads, loopback HTTP, offline npm install --install-links and npm test on ext4; 2 GiB KVM heavy tier, #605, D3)"
 milestone = "M10"
 tier = "heavy"
 tests = [

@@ -15,8 +15,9 @@ import re
 import struct
 import sys
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from lumen_harness import BUILD_DIR
@@ -311,12 +312,27 @@ def _require_runtime_rootfs() -> Path:
     return _RUNTIME_IMAGE
 
 
+class _RuntimeGuest(NamedTuple):
+    """Live runtime-gate guest plus its backing ext4 copy and sizing."""
+
+    machine: Machine
+    disk: Path
+    memory_mib: int
+    smp: int
+
+
 @contextlib.contextmanager
 def _runtime_guest(
-    boot, tmp_path: Path, files: Mapping[str, str]
-) -> Iterator[tuple[Machine, Path]]:
-    """Clone `alpine-runtimes.ext4`, stage `files`, boot a 2 GiB 2-vCPU guest
-    with virtio-rng, yield `(machine, disk)`, and clean up both in `finally`."""
+    boot,
+    tmp_path: Path,
+    files: Mapping[str, str],
+    *,
+    memory_mib: int = 2048,
+    smp: int = 2,
+) -> Iterator[_RuntimeGuest]:
+    """Clone `alpine-runtimes.ext4`, stage `files`, boot a guest with
+    virtio-rng, yield `_RuntimeGuest`, and clean up both in `finally`."""
+    assert smp >= 1, smp
     runtime_image = _require_runtime_rootfs()
     disk: Path | None = None
     m: Machine | None = None
@@ -326,15 +342,17 @@ def _runtime_guest(
         m = boot_with_virtio_rng(
             boot,
             "qemutest",
-            memory="2048M",
-            extra=["-smp", "2"],
+            memory=f"{memory_mib}M",
+            extra=["-smp", str(smp)],
             devices=Devices(blk_image=disk, rng=True),
         )
         m.expect(PROMPT, _RUNTIME_BOOT_TIMEOUT)
-        assert "INFO  smp: 2 CPUs online\n" in m.output, m.output
-        yield m, disk
+        cpu_label = "CPU" if smp == 1 else "CPUs"
+        assert f"INFO  smp: {smp} {cpu_label} online\n" in m.output, m.output
+        yield _RuntimeGuest(m, disk, memory_mib, smp)
     finally:
         if m is not None:
+            # Machine.close() is idempotent, so closing again after _shutdown_and_fsck is safe.
             m.close()
         if disk is not None:
             disk.unlink(missing_ok=True)
@@ -351,50 +369,79 @@ def _run_driver(m: Machine, cmd: str, *, timeout: float) -> tuple[BusyboxRun, fl
 
 
 def _record_runtime_metrics(
-    m: Machine,
+    guest: _RuntimeGuest,
     artifacts: Path,
     request: pytest.FixtureRequest,
     *,
-    prefix: str,
     workload: str,
     elapsed_s: float,
     **extra: object,
-) -> dict[str, object]:
-    """Check the free-frame low-water floor and record observational metrics."""
-    frames = mem_frames(m)
-    free_frames, owned_frames, _, _ = frames
-    min_free_frames = assert_frame_floor(m, frames=frames)
+) -> None:
+    """Record observational metrics and then assert the free-frame floor."""
+    frames = mem_frames(guest.machine)
+    free_frames, owned_frames, min_free_frames, _ = frames
 
     # Observational metrics only (never asserted against timing ceilings).
-    metrics: dict[str, object] = {
+    standard: dict[str, object] = {
         "workload": workload,
         "accelerator": default_accel(),
-        "guest_mib": 2048,
-        "smp": 2,
+        "guest_mib": guest.memory_mib,
+        "smp": guest.smp,
         "wall_seconds": round(elapsed_s, 3),
         "free_frames": free_frames,
         "owned_frames": owned_frames,
         "min_free_frames": min_free_frames,
-        **extra,
     }
+    overlap = extra.keys() & standard.keys()
+    assert not overlap, f"extra metric keys collide with standard keys: {sorted(overlap)}"
+    metrics = {**standard, **extra}
+
+    # Write metrics and JUnit properties before asserting the frame floor so a
+    # floor failure still preserves the measured numbers.
     (artifacts / f"{workload}-metrics.json").write_text(
         json.dumps(metrics, indent=2, sort_keys=True) + "\n", encoding="utf-8"
     )
+    prefix = workload.replace("-", "_")
     for key, value in metrics.items():
         # Append directly to user_properties rather than calling
         # `record_property` to avoid pytest's xunit2 PytestWarning while
         # still emitting `<property>` entries in `scenarios-heavy.xml`.
         request.node.user_properties.append((f"{prefix}_{key}", value))
-    return metrics
+
+    assert_frame_floor(guest.machine, frames=frames)
 
 
-def _shutdown_and_fsck(m: Machine, disk: Path) -> None:
+def _shutdown_and_fsck(m: Machine, disk: Path, *, sync_timeout: float = 120) -> None:
     """Sync ext4, exit QEMU cleanly, close the guest, and run `e2fsck -fn`."""
-    assert run(m, "sync", 120) == "sync: ok\n"
+    assert run(m, "sync", sync_timeout) == "sync: ok\n"
     m.send_line("exit")
     assert m.wait_exit(30) == EXIT_SUCCESS
     m.close()
     e2fsck_check(disk)
+
+
+def _assert_installed_package_dir(
+    disk: Path,
+    node_modules: str,
+    name: str,
+    *,
+    expected_files: Collection[str] = ("index.cjs", "package.json"),
+) -> None:
+    """Assert `node_modules/name` is a real directory (not a symlink) holding `expected_files`."""
+    assert name in debugfs_names(disk, node_modules)
+    pkg_dir = f"{node_modules}/{name}"
+    pkg_stat = debugfs(disk, f"stat {pkg_dir}")
+    assert "Type: directory" in pkg_stat, pkg_stat
+    assert set(expected_files) <= debugfs_names(disk, pkg_dir)
+
+
+def _try_dump_artifact(disk: Path, guest_path: str, dest: Path) -> bool:
+    """Best-effort copy of a regular guest file into `artifacts` on failure paths."""
+    try:
+        dump_regular(disk, guest_path, dest)
+    except (AssertionError, RuntimeError):
+        return False
+    return True
 
 
 def _assert_x86_64_elf(disk: Path, guest_path: str, dest: Path, *, elf_types: set[int]) -> None:
@@ -437,7 +484,8 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
             "/work-cpp20/app/Makefile": _CPP20_MAKEFILE,
             "/work-cpp20/run-d4.sh": _CPP20_DRIVER_SH,
         },
-    ) as (m, disk):
+    ) as guest:
+        m, disk = guest.machine, guest.disk
         done, elapsed_s = _run_driver(m, "ash /work-cpp20/run-d4.sh", timeout=_CPP20_BUILD_TIMEOUT)
 
         kv = parse_kv_lines(
@@ -457,6 +505,15 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
                 "make-uptodate",
             ],
         )
+        _record_runtime_metrics(
+            guest,
+            artifacts,
+            request,
+            workload="cpp20",
+            elapsed_s=elapsed_s,
+            gpp_version=kv["g++-version"],
+        )
+
         assert kv["g++-version"], kv
         assert kv["m10-offline-cpp"] == "ok", kv
         assert int(kv["cpp-std"]) >= 202002, kv
@@ -469,16 +526,6 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
         assert kv["exception-caught"] == "empty-span", kv
         assert kv["exception-dtor"] == "2", kv
         assert kv["make-uptodate"] == "ok", kv
-
-        _record_runtime_metrics(
-            m,
-            artifacts,
-            request,
-            prefix="cpp20",
-            workload="cpp20",
-            elapsed_s=elapsed_s,
-            gpp_version=kv["g++-version"],
-        )
 
         _shutdown_and_fsck(m, disk)
 
@@ -511,14 +558,19 @@ def test_cpp20_multifile_build(boot, tmp_path, artifacts, request):
         assert "-std=c++20" in build_log and "libmath20.so" in build_log, build_log
 
 
-# Shard 3 runs gVisor (~7 min on KVM) plus both Node gates inside heavy.yml's
-# 60-minute job timeout. Keeping smoke <= 300 s and full <= 900 s (with a
-# 600 s unref'd in-guest watchdog in app.cjs and 600 s in /opt/m10/node/main.cjs)
-# leaves comfortable headroom even if a run hits its watchdog.
+# Shard 3 runs its quarter of gVisor (~7 min on KVM) plus both Node gates inside
+# heavy.yml's 60-minute job timeout. All steps inside run-d3.sh (/opt/m10/run.sh
+# node with its 600 s watchdog in main.cjs, `timeout 300 npm install`, and
+# app.cjs with its 240 s unref'd watchdog) share the single Python driver
+# watchdog `_NODE_FULL_TIMEOUT = 900` s (15 min). Combined with
+# `_NODE_SMOKE_TIMEOUT = 300` s (5 min), two 120 s boots + two 120 s syncs
+# (8 min), ~7 min for gVisor shard 3, and ~8 min build/setup, worst-case
+# shard-3 wall time is ~43 min (17 min headroom under 60 min).
 _NODE_SMOKE_TIMEOUT = 300
 _NODE_FULL_TIMEOUT = 900
 _NODE_VERSION_RE = re.compile(r"v\d+\.\d+\.\d+")
 _NPM_VERSION_RE = re.compile(r"\d+\.\d+\.\d+")
+_V8_OPTIMIZED_BIT = 16
 _NODE_EXPECTED_EVAL = "338350"
 _NODE_EXPECTED_PKG = "140"
 _NODE_EXPECTED_JIT_SUM = "149995000"
@@ -526,7 +578,11 @@ _NODE_EXPECTED_WASM_RESULT = "130"
 _NODE_EXPECTED_WASM_MEM = "123"
 _NODE_EXPECTED_WASM_GROW_RESULT = "328"
 _NODE_EXPECTED_WASM_GROW_MEM = "321"
-_NODE_WASM_GUARD_FLOOR_KIB = 8 * 1024 * 1024
+# V8's x86-64 trap-handler Wasm cage reserves ~10 GiB (measured on Lumen) with
+# an 8 GiB guard region minus the two committed 64 KiB pages (128 KiB) at its
+# base after memory.grow(1). Both are address-space floors, never timing.
+_NODE_WASM_RESERVATION_FLOOR_KIB = 8 * 1024 * 1024
+_NODE_WASM_GUARD_FLOOR_KIB = 8 * 1024 * 1024 - 128
 _NODE_ASYNC_BODY = "libuv-fs-promises\n"
 _NODE_TIMER_FLOOR_MS = 25
 _NODE_EXPECTED_WORKER = "77"
@@ -601,12 +657,12 @@ process.on('exit', (code) => {
     }
 });
 
-// Generous unref'd watchdog well below the Python driver timeout so a stuck
-// async step names itself rather than hanging silently.
+// Unref'd 240 s watchdog for app.cjs within run-d3.sh's shared 900 s Python
+// driver timeout (which also covers /opt/m10/run.sh node and npm install).
 const watchdog = setTimeout(() => {
     console.error(`node app watchdog expired during step=${currentStep}`);
     process.exit(71);
-}, 600_000);
+}, 240_000);
 watchdog.unref();
 
 function beginStep(name) {
@@ -708,20 +764,22 @@ async function main() {
     assert.equal(wasmResult, 130);
     assert.equal(wasmMemVal, 123);
 
-    // Out-of-bounds store hits the guard region -> SIGSEGV -> V8 trap handler
-    // -> WebAssembly.RuntimeError, proving trap recovery works.
-    assert.throws(
-        () => instance.exports.store_and_add(65536, 1),
-        (err) => err instanceof WebAssembly.RuntimeError && /memory access out of bounds/i.test(err.message)
-    );
+    // Together with the >= 8 GiB reservation floors (trap-handler mode) checked
+    // below, these out-of-bounds RuntimeErrors show the SIGSEGV -> trap handler
+    // -> RuntimeError path before and after memory.grow(1).
+    const isOobError = (err) =>
+        err instanceof WebAssembly.RuntimeError && /memory access out of bounds/i.test(err.message);
+    assert.throws(() => instance.exports.store_and_add(65536, 1), isOobError);
 
-    // Growing linear memory by one 64 KiB page makes offset 65536 writable.
+    // Growing linear memory by one 64 KiB page makes offset 65536 writable and
+    // moves the out-of-bounds boundary to 131072.
     const prevPages = instance.exports.mem.grow(1);
     assert.equal(prevPages, 1);
     const wasmGrowResult = instance.exports.store_and_add(65536, 321);
     const wasmGrowMemVal = new DataView(instance.exports.mem.buffer).getInt32(65536, true);
     assert.equal(wasmGrowResult, 328);
     assert.equal(wasmGrowMemVal, 321);
+    assert.throws(() => instance.exports.store_and_add(131072, 1), isOobError);
 
     const statmAfter = readProcStatmKiB();
     const vmPteKiB = readProcStatusKiB('VmPTE');
@@ -743,22 +801,23 @@ async function main() {
 
     beginStep('fs-watch');
     await fsp.writeFile('fs_out/watched.txt', 'before', 'utf8');
-    let watchSeq = 0;
-    let writeSeq = 0;
-    let eventSeq = 0;
+    let earlyEvent = null;
     const watcher = fs.watch('fs_out/watched.txt');
     const changed = new Promise((resolve, reject) => {
         watcher.once('change', (eventType, filename) => {
-            eventSeq = ++watchSeq;
-            resolve({ eventType, filename });
+            earlyEvent = { eventType, filename };
+            resolve(earlyEvent);
         });
         watcher.once('error', reject);
     });
-    writeSeq = ++watchSeq;
+    // Quiet window: two setImmediate turns plus a >= 50 ms wait with no write.
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    assert.equal(earlyEvent, null, `unexpected fs.watch event before write: ${JSON.stringify(earlyEvent)}`);
     await fsp.writeFile('fs_out/watched.txt', 'after', 'utf8');
     const watchEvent = await changed;
     watcher.close();
-    assert.ok(writeSeq > 0 && eventSeq > writeSeq, `event preceded write: ${writeSeq} vs ${eventSeq}`);
     assert.equal(watchEvent.eventType, 'change');
     assert.equal(watchEvent.filename, 'watched.txt');
     const watchedText = await fsp.readFile('fs_out/watched.txt', 'utf8');
@@ -823,19 +882,18 @@ async function main() {
     console.log(`wasm-oob-trap=ok`);
     console.log(`wasm-grow-result=${wasmGrowResult}`);
     console.log(`wasm-grow-mem-val=${wasmGrowMemVal}`);
+    console.log(`wasm-grow-oob-trap=ok`);
     console.log(`wasm-vmsize-before-kib=${statmBefore.sizeKiB}`);
     console.log(`wasm-vmsize-after-kib=${statmAfter.sizeKiB}`);
     console.log(`wasm-vmrss-kib=${statmAfter.rssKiB}`);
     console.log(`wasm-vmpte-kib=${vmPteKiB}`);
     console.log(`wasm-largest-none-before-kib=${largestNoneBeforeKiB}`);
     console.log(`wasm-largest-none-after-kib=${largestNoneAfterKiB}`);
-    console.log(`fs-promises-size=${asyncStat.size}`);
     console.log(`timer-elapsed-ms=${timerElapsedMs}`);
     console.log(`fs-watch=${watchEvent.eventType}:${watchEvent.filename}`);
     console.log(`worker-result=${workerResult}`);
     console.log(`http-status=${httpReply.status}`);
     console.log(`http-body=${httpSummary}`);
-    console.log(`report-size=${reportStat.size}`);
     done = true;
 }
 
@@ -867,13 +925,20 @@ printf 'm10-offline-node=ok\n'
 
 printf 'step=node-app-npm-install start\n'
 cd /work-node/app
-if ! npm install --offline --ignore-scripts --no-audit --no-fund --install-links \
+if ! timeout 300 npm install --offline --ignore-scripts --no-audit --no-fund --install-links \
     --cache "$npm_config_cache" file:../pkg > install.log 2>&1; then
+    rc=$?
+    printf 'npm-install-failed rc=%d\n' "$rc" >&2
     cat install.log
     exit 12
 fi
 printf 'step=node-app-run start\n'
-npm test --offline --silent
+if ! npm test --offline --silent; then
+    for log in "$npm_config_cache"/_logs/*-debug-*.log; do
+        [ -f "$log" ] && tail -n 80 "$log" >&2
+    done
+    exit 13
+fi
 """
 
 
@@ -895,7 +960,8 @@ def test_node_eval_smoke(boot, tmp_path, artifacts, request):
         {
             "/work-node-smoke/run-d3-smoke.sh": _NODE_SMOKE_DRIVER_SH,
         },
-    ) as (m, disk):
+    ) as guest:
+        m, disk = guest.machine, guest.disk
         done, elapsed_s = _run_driver(
             m, "ash /work-node-smoke/run-d3-smoke.sh", timeout=_NODE_SMOKE_TIMEOUT
         )
@@ -907,18 +973,17 @@ def test_node_eval_smoke(boot, tmp_path, artifacts, request):
                 "node-eval",
             ],
         )
-        assert _NODE_VERSION_RE.fullmatch(kv["node-version"]), kv
-        assert kv["node-eval"] == _NODE_EXPECTED_EVAL, kv
-
         _record_runtime_metrics(
-            m,
+            guest,
             artifacts,
             request,
-            prefix="node_smoke",
             workload="node-smoke",
             elapsed_s=elapsed_s,
             node_version=kv["node-version"],
         )
+
+        assert _NODE_VERSION_RE.fullmatch(kv["node-version"]), kv
+        assert kv["node-eval"] == _NODE_EXPECTED_EVAL, kv
 
         _shutdown_and_fsck(m, disk)
 
@@ -940,15 +1005,16 @@ def test_node_v8_jit_libuv_http_and_npm(boot, tmp_path, artifacts, request):
       - `require` of the installed local package;
       - deterministic V8 optimizing JIT compilation (`--allow-natives-syntax`
         `%OptimizeFunctionOnNextCall` + `%GetOptimizationStatus & 16`);
-      - WebAssembly linear memory read/write, out-of-bounds guard-page trap
-        recovery (`WebAssembly.RuntimeError`), `memory.grow(1)`, and a >= 8 GiB
-        `VmSize` guard-region reservation floor (recording `/proc/self/statm`,
-        `/proc/self/status` `VmPTE`, and largest `/proc/self/maps` `PROT_NONE`
-        VMA before and after instantiation);
-      - libuv `fs/promises` (confirming epoll/threadpool fallback with
-        `io_uring` at `-ENOSYS`), a timer elapsed floor (`>= 25 ms`), and
-        `fs.watch` change event (`change`, `watched.txt`, ordered after the
-        write; libuv inotify backend);
+      - WebAssembly linear memory read/write, out-of-bounds `RuntimeError`
+        before and after `memory.grow(1)` (which together with the >= 8 GiB
+        `VmSize` delta and `PROT_NONE` guard-region floors in trap-handler mode
+        show the `SIGSEGV -> trap handler -> RuntimeError` path; recording
+        `/proc/self/statm`, `/proc/self/status` `VmPTE`, and largest
+        `/proc/self/maps` `PROT_NONE` VMA before and after instantiation);
+      - libuv `fs/promises` (`io_uring` returns `-ENOSYS`; the fallback path
+        isn't observed), a timer elapsed floor (`>= 25 ms`), and `fs.watch`
+        (no event before the write; a `change` event on `watched.txt` after it;
+        Linux libuv: inotify);
       - `worker_threads` message/exit and an in-process loopback `127.0.0.1`
         HTTP server/client JSON exchange;
     - checks the post-run free-frame low-water floor (`mem`), clean `sync`,
@@ -965,118 +1031,125 @@ def test_node_v8_jit_libuv_http_and_npm(boot, tmp_path, artifacts, request):
             "/work-node/app/app.cjs": _NODE_APP_CJS,
             "/work-node/run-d3.sh": _NODE_FULL_DRIVER_SH,
         },
-    ) as (m, disk):
-        done, elapsed_s = _run_driver(m, "ash /work-node/run-d3.sh", timeout=_NODE_FULL_TIMEOUT)
+    ) as guest:
+        m, disk = guest.machine, guest.disk
+        dumped_logs = False
+        try:
+            done, elapsed_s = _run_driver(m, "ash /work-node/run-d3.sh", timeout=_NODE_FULL_TIMEOUT)
 
-        kv = parse_kv_lines(
-            done.output.splitlines(),
-            [
-                "node-version",
-                "npm-version",
-                "m10-offline-node",
-                "npm-pkg",
-                "jit-sum",
-                "jit-status",
-                "wasm-result",
-                "wasm-mem-val",
-                "wasm-oob-trap",
-                "wasm-grow-result",
-                "wasm-grow-mem-val",
-                "wasm-vmsize-before-kib",
-                "wasm-vmsize-after-kib",
-                "wasm-vmrss-kib",
-                "wasm-vmpte-kib",
-                "wasm-largest-none-before-kib",
-                "wasm-largest-none-after-kib",
-                "fs-promises-size",
-                "timer-elapsed-ms",
-                "fs-watch",
-                "worker-result",
-                "http-status",
-                "http-body",
-                "report-size",
-            ],
-        )
-        assert _NODE_VERSION_RE.fullmatch(kv["node-version"]), kv
-        assert _NPM_VERSION_RE.fullmatch(kv["npm-version"]), kv
-        assert kv["m10-offline-node"] == "ok", kv
-        assert kv["npm-pkg"] == _NODE_EXPECTED_PKG, kv
-        assert kv["jit-sum"] == _NODE_EXPECTED_JIT_SUM, kv
-        assert int(kv["jit-status"]) & 16, kv
-        assert kv["wasm-result"] == _NODE_EXPECTED_WASM_RESULT, kv
-        assert kv["wasm-mem-val"] == _NODE_EXPECTED_WASM_MEM, kv
-        assert kv["wasm-oob-trap"] == "ok", kv
-        assert kv["wasm-grow-result"] == _NODE_EXPECTED_WASM_GROW_RESULT, kv
-        assert kv["wasm-grow-mem-val"] == _NODE_EXPECTED_WASM_GROW_MEM, kv
-        vm_before_kib = int(kv["wasm-vmsize-before-kib"])
-        vm_after_kib = int(kv["wasm-vmsize-after-kib"])
-        vm_delta_kib = vm_after_kib - vm_before_kib
-        vm_rss_kib = int(kv["wasm-vmrss-kib"])
-        vm_pte_kib = int(kv["wasm-vmpte-kib"])
-        largest_none_before_kib = int(kv["wasm-largest-none-before-kib"])
-        largest_none_after_kib = int(kv["wasm-largest-none-after-kib"])
-        assert vm_before_kib > 0 and vm_after_kib > 0 and vm_rss_kib > 0, kv
-        assert vm_delta_kib >= _NODE_WASM_GUARD_FLOOR_KIB, (vm_delta_kib, kv)
-        assert vm_pte_kib >= 0, kv
-        assert largest_none_before_kib >= 0 and largest_none_after_kib >= 0, kv
-        assert int(kv["fs-promises-size"]) == len(_NODE_ASYNC_BODY.encode("utf-8")), kv
-        assert int(kv["timer-elapsed-ms"]) >= _NODE_TIMER_FLOOR_MS, kv
-        assert kv["fs-watch"] == "change:watched.txt", kv
-        assert kv["worker-result"] == _NODE_EXPECTED_WORKER, kv
-        assert kv["http-status"] == "200", kv
-        assert kv["http-body"] == _NODE_EXPECTED_HTTP, kv
-        assert int(kv["report-size"]) == len(_NODE_EXPECTED_REPORT.encode("utf-8")), kv
+            kv = parse_kv_lines(
+                done.output.splitlines(),
+                [
+                    "node-version",
+                    "npm-version",
+                    "m10-offline-node",
+                    "npm-pkg",
+                    "jit-sum",
+                    "jit-status",
+                    "wasm-result",
+                    "wasm-mem-val",
+                    "wasm-oob-trap",
+                    "wasm-grow-result",
+                    "wasm-grow-mem-val",
+                    "wasm-grow-oob-trap",
+                    "wasm-vmsize-before-kib",
+                    "wasm-vmsize-after-kib",
+                    "wasm-vmrss-kib",
+                    "wasm-vmpte-kib",
+                    "wasm-largest-none-before-kib",
+                    "wasm-largest-none-after-kib",
+                    "timer-elapsed-ms",
+                    "fs-watch",
+                    "worker-result",
+                    "http-status",
+                    "http-body",
+                ],
+            )
+            jit_status = int(kv["jit-status"])
+            timer_elapsed_ms = int(kv["timer-elapsed-ms"])
+            vm_before_kib = int(kv["wasm-vmsize-before-kib"])
+            vm_after_kib = int(kv["wasm-vmsize-after-kib"])
+            vm_delta_kib = vm_after_kib - vm_before_kib
+            vm_rss_kib = int(kv["wasm-vmrss-kib"])
+            vm_pte_kib = int(kv["wasm-vmpte-kib"])
+            largest_none_before_kib = int(kv["wasm-largest-none-before-kib"])
+            largest_none_after_kib = int(kv["wasm-largest-none-after-kib"])
 
-        _record_runtime_metrics(
-            m,
-            artifacts,
-            request,
-            prefix="node",
-            workload="node",
-            elapsed_s=elapsed_s,
-            node_version=kv["node-version"],
-            npm_version=kv["npm-version"],
-            jit_status=int(kv["jit-status"]),
-            timer_elapsed_ms=int(kv["timer-elapsed-ms"]),
-            wasm_vmsize_before_kib=vm_before_kib,
-            wasm_vmsize_after_kib=vm_after_kib,
-            wasm_vmsize_delta_kib=vm_delta_kib,
-            wasm_vmrss_kib=vm_rss_kib,
-            wasm_vmpte_kib=vm_pte_kib,
-            wasm_largest_none_before_kib=largest_none_before_kib,
-            wasm_largest_none_after_kib=largest_none_after_kib,
-        )
+            # Record metrics before kv assertions so a failed check still keeps
+            # the measured values in artifacts and JUnit properties.
+            _record_runtime_metrics(
+                guest,
+                artifacts,
+                request,
+                workload="node",
+                elapsed_s=elapsed_s,
+                node_version=kv["node-version"],
+                npm_version=kv["npm-version"],
+                jit_status=jit_status,
+                timer_elapsed_ms=timer_elapsed_ms,
+                wasm_vmsize_before_kib=vm_before_kib,
+                wasm_vmsize_after_kib=vm_after_kib,
+                wasm_vmsize_delta_kib=vm_delta_kib,
+                wasm_vmrss_kib=vm_rss_kib,
+                wasm_vmpte_kib=vm_pte_kib,
+                wasm_largest_none_before_kib=largest_none_before_kib,
+                wasm_largest_none_after_kib=largest_none_after_kib,
+            )
 
-        _shutdown_and_fsck(m, disk)
+            assert _NODE_VERSION_RE.fullmatch(kv["node-version"]), kv
+            assert _NPM_VERSION_RE.fullmatch(kv["npm-version"]), kv
+            assert kv["m10-offline-node"] == "ok", kv
+            assert kv["npm-pkg"] == _NODE_EXPECTED_PKG, kv
+            assert kv["jit-sum"] == _NODE_EXPECTED_JIT_SUM, kv
+            assert jit_status & _V8_OPTIMIZED_BIT, kv
+            assert kv["wasm-result"] == _NODE_EXPECTED_WASM_RESULT, kv
+            assert kv["wasm-mem-val"] == _NODE_EXPECTED_WASM_MEM, kv
+            assert kv["wasm-oob-trap"] == "ok", kv
+            assert kv["wasm-grow-result"] == _NODE_EXPECTED_WASM_GROW_RESULT, kv
+            assert kv["wasm-grow-mem-val"] == _NODE_EXPECTED_WASM_GROW_MEM, kv
+            assert kv["wasm-grow-oob-trap"] == "ok", kv
+            assert vm_before_kib > 0 and vm_after_kib > 0 and vm_rss_kib > 0, kv
+            assert vm_delta_kib >= _NODE_WASM_RESERVATION_FLOOR_KIB, (vm_delta_kib, kv)
+            assert vm_pte_kib >= 0, kv
+            assert largest_none_before_kib >= 0, kv
+            assert largest_none_after_kib >= _NODE_WASM_GUARD_FLOOR_KIB, (
+                largest_none_after_kib,
+                kv,
+            )
+            assert timer_elapsed_ms >= _NODE_TIMER_FLOOR_MS, kv
+            assert kv["fs-watch"] == "change:watched.txt", kv
+            assert kv["worker-result"] == _NODE_EXPECTED_WORKER, kv
+            assert kv["http-status"] == "200", kv
+            assert kv["http-body"] == _NODE_EXPECTED_HTTP, kv
 
-        dump_regular(disk, "/work-node/m10-node.log", artifacts / "m10-node.log")
-        dump_regular(disk, "/work-node/app/install.log", artifacts / "install.log")
+            _shutdown_and_fsck(m, disk)
 
-        assert "census-local" in debugfs_names(disk, "/work-node/m10/node/node_modules")
-        census_pkg_stat = debugfs(disk, "stat /work-node/m10/node/node_modules/census-local")
-        assert "Type: directory" in census_pkg_stat, census_pkg_stat
-        assert {"index.cjs", "package.json"} <= debugfs_names(
-            disk, "/work-node/m10/node/node_modules/census-local"
-        )
-        assert "lumen-local-pkg" in debugfs_names(disk, "/work-node/app/node_modules")
-        local_pkg_stat = debugfs(disk, "stat /work-node/app/node_modules/lumen-local-pkg")
-        assert "Type: directory" in local_pkg_stat, local_pkg_stat
-        assert {"index.cjs", "package.json"} <= debugfs_names(
-            disk, "/work-node/app/node_modules/lumen-local-pkg"
-        )
-        assert {"async.txt", "watched.txt", "report.txt"} <= debugfs_names(
-            disk, "/work-node/app/fs_out"
-        )
+            dump_regular(disk, "/work-node/m10-node.log", artifacts / "m10-node.log")
+            dump_regular(disk, "/work-node/app/install.log", artifacts / "install.log")
+            dumped_logs = True
 
-        dump_dir = tmp_path / "node-dump"
-        dump_dir.mkdir(exist_ok=True)
-        async_bytes = dump_regular(disk, "/work-node/app/fs_out/async.txt", dump_dir / "async.txt")
-        assert async_bytes == _NODE_ASYNC_BODY.encode("utf-8"), async_bytes
-        report_bytes = dump_regular(
-            disk, "/work-node/app/fs_out/report.txt", dump_dir / "report.txt"
-        )
-        assert report_bytes == _NODE_EXPECTED_REPORT.encode("utf-8"), report_bytes
-        watched_bytes = dump_regular(
-            disk, "/work-node/app/fs_out/watched.txt", dump_dir / "watched.txt"
-        )
-        assert watched_bytes == b"after", watched_bytes
+            _assert_installed_package_dir(disk, "/work-node/m10/node/node_modules", "census-local")
+            _assert_installed_package_dir(disk, "/work-node/app/node_modules", "lumen-local-pkg")
+            assert {"async.txt", "watched.txt", "report.txt"} <= debugfs_names(
+                disk, "/work-node/app/fs_out"
+            )
+
+            dump_dir = tmp_path / "node-dump"
+            dump_dir.mkdir(exist_ok=True)
+            async_bytes = dump_regular(
+                disk, "/work-node/app/fs_out/async.txt", dump_dir / "async.txt"
+            )
+            assert async_bytes == _NODE_ASYNC_BODY.encode("utf-8"), async_bytes
+            report_bytes = dump_regular(
+                disk, "/work-node/app/fs_out/report.txt", dump_dir / "report.txt"
+            )
+            assert report_bytes == _NODE_EXPECTED_REPORT.encode("utf-8"), report_bytes
+            watched_bytes = dump_regular(
+                disk, "/work-node/app/fs_out/watched.txt", dump_dir / "watched.txt"
+            )
+            assert watched_bytes == b"after", watched_bytes
+        finally:
+            if not dumped_logs:
+                m.close()
+                _try_dump_artifact(disk, "/work-node/m10-node.log", artifacts / "m10-node.log")
+                _try_dump_artifact(disk, "/work-node/app/install.log", artifacts / "install.log")
