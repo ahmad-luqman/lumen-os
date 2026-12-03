@@ -286,7 +286,7 @@ def test_null_memory_fields_are_missing():
 
 
 OOM_LOG = "[    1.000000] WARN  mm: pid 42: out of memory resolving a user page fault at cr2 0x123 (rip 0x456); ending the process\n"
-OOM_KILL_LOG = "[    1.000000] WARN  mm: out of memory: killed pid 42 (mm-scale) rss 8192 kB, faulting pid 42\n"
+OOM_KILL_LOG = "[    1.000000] WARN  mm: out of memory: killed pid 42 (mm-scale) rss 8192 kB, faulting pid 43\n"
 OOM_LOGS = (OOM_LOG, OOM_KILL_LOG)
 
 
@@ -436,3 +436,15 @@ def test_snapshot_progress_bytes(progress):
         )
     )
     assert not errors and rows[2]["progress_bytes"] == progress
+
+
+@pytest.mark.parametrize("probe", ["cache", "fork"])
+def test_capacity_kill_checks_all_victims(probe):
+    text = (
+        OOM_KILL_LOG.replace("killed pid 42", "killed pid 7")
+        + OOM_KILL_LOG
+        + transcript({"metric": "start", "mode": probe, "pid": 42}, code=137, suffix=" signal=9")
+    )
+    rows, outcome, errors = analyze(text, probe)
+    assert not errors and outcome == "capacity_kill"
+    assert rows[-1]["verdict"] == "pass"

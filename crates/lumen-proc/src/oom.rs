@@ -34,6 +34,8 @@ mod tests {
         }
         let huge = Candidate { rss: u64::MAX, tables: 2, ..a };
         assert_eq!(choose_victim([huge, b].into_iter()), Some(2));
+        let smaller_newer = Candidate { pid: 4, rss: u64::MAX, tables: 1, order: huge.order + 1, ..huge };
+        assert_eq!(choose_victim([huge, smaller_newer].into_iter()), Some(2));
     }
 
     #[test]
@@ -58,16 +60,16 @@ mod tests {
     fn ineligible_candidates_cannot_win() {
         let eligible =
             Candidate { pid: 2, order: 1, rss: 1, tables: 0, init: false, zombie: false, vfork_sharing: false };
-        for excluded in [
-            Candidate { init: true, ..eligible },
-            Candidate { zombie: true, ..eligible },
-            Candidate { vfork_sharing: true, ..eligible },
-        ] {
+        let excluded_vfork = Candidate { pid: 3, order: 2, vfork_sharing: true, ..eligible };
+        for excluded in [Candidate { init: true, ..eligible }, Candidate { zombie: true, ..eligible }, excluded_vfork] {
             let excluded = Candidate { pid: 3, order: 99, rss: 100, ..excluded };
             assert_eq!(choose_victim([excluded].into_iter()), None);
             assert_eq!(choose_victim([eligible, excluded].into_iter()), Some(2));
         }
         // Once its parent no longer shares the space, a vfork child is eligible.
-        assert_eq!(choose_victim([eligible, Candidate { pid: 3, order: 2, ..eligible }].into_iter()), Some(3));
+        assert_eq!(
+            choose_victim([eligible, Candidate { vfork_sharing: false, ..excluded_vfork }].into_iter()),
+            Some(3)
+        );
     }
 }

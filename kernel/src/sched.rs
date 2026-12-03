@@ -2603,11 +2603,10 @@ pub enum KillableWake {
 
 #[cfg(feature = "ktest")]
 static FAIL_WAIT_RESERVE: AtomicBool = AtomicBool::new(false);
-#[cfg(feature = "ktest")]
-static WAIT_RESERVE_FAILURES: AtomicUsize = AtomicUsize::new(0);
 
 /// Fail only the reserving wait entry, without denying unrelated allocations.
 #[cfg(feature = "ktest")]
+#[must_use]
 pub(crate) fn fail_wait_reservation() -> impl Drop {
     struct Restore(bool);
     impl Drop for Restore {
@@ -2616,11 +2615,6 @@ pub(crate) fn fail_wait_reservation() -> impl Drop {
         }
     }
     Restore(FAIL_WAIT_RESERVE.swap(true, Ordering::SeqCst))
-}
-
-#[cfg(feature = "ktest")]
-pub(crate) fn wait_reservation_failures() -> usize {
-    WAIT_RESERVE_FAILURES.load(Ordering::SeqCst)
 }
 
 impl WaitQueue<true> {
@@ -2759,7 +2753,6 @@ impl<const RETAIN: bool> WaitQueue<RETAIN> {
                 let additional = 1;
                 #[cfg(feature = "ktest")]
                 let additional = if reserve && FAIL_WAIT_RESERVE.load(Ordering::SeqCst) {
-                    WAIT_RESERVE_FAILURES.fetch_add(1, Ordering::SeqCst);
                     usize::MAX // Guaranteed capacity overflow, without allocating.
                 } else {
                     additional

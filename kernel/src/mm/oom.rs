@@ -13,6 +13,8 @@ const VICTIM: u8 = 1;
 const REAPED: u8 = 2;
 static OOM_PENDING: AtomicUsize = AtomicUsize::new(0);
 static OOM_GEN: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "ktest")]
+static OOM_POLLS: AtomicUsize = AtomicUsize::new(0);
 static OOM_WAIT: sched::WaitQueue<true> = sched::WaitQueue::new_retained();
 
 /// Per-space victim identity; a reaped space can never be marked again.
@@ -23,7 +25,7 @@ impl Record {
         Self(AtomicU8::new(NONE))
     }
 
-    pub(crate) fn is_victim(&self) -> bool {
+    pub(super) fn is_victim(&self) -> bool {
         self.0.load(Ordering::SeqCst) == VICTIM
     }
 
@@ -38,12 +40,16 @@ impl Record {
         true
     }
 
-    /// Called after teardown releases all leaves, tables and Lock 1, never
+    /// Called after teardown releases all user leaves, lower-half tables and Lock 1, never
     /// from Drop: a final Arc may be dropped under a scheduler queue lock.
     pub(super) fn reaped(&self) {
         if self.0.swap(REAPED, Ordering::SeqCst) == VICTIM {
+            // Publish freed memory before pending reaches zero.
+            OOM_GEN.fetch_add(1, Ordering::SeqCst);
             let old = OOM_PENDING.fetch_sub(1, Ordering::SeqCst);
             debug_assert!(old > 0);
+            // A waiter that sampled the first bump while pending was nonzero
+            // still needs a later generation before wake_all.
             OOM_GEN.fetch_add(1, Ordering::SeqCst);
             OOM_WAIT.wake_all();
         }
@@ -56,39 +62,61 @@ pub(crate) struct KillReport {
     pub rss_pages: u64,
     pub comm: lumen_trace::ThreadName,
     pub killed: bool,
+    pub sharers_killed: u32,
+    // Pins the allocation for sharer identity; its last drop must be outside PROCS.
+    pub space: Arc<AddressSpace>,
     // Dropped outside PROCS: it may be the last scheduler Thread reference.
     pub held: Option<Arc<sched::Thread>>,
 }
 
+#[must_use]
 pub(crate) enum Decision {
-    /// Retry after a generation change, a failed mark, or a detached mm.
+    /// Retry the last chance, a generation change after pending read zero,
+    /// a failed mark, or a winner whose mm (or entry) vanished.
     Retry,
     /// Another victim is pending; wait for a generation different from this one.
     Wait(u64),
     /// Selection marked a space and killed its live, non-exiting sharers.
-    Victim { seen: u64, report: KillReport },
+    Victim(Victim),
     /// No eligible candidate has a nonzero footprint.
     Fallback,
 }
 
 /// Permission to mark a candidate after the generation and pending checks.
 /// Production callers keep PROCS held from this check through mark and kill.
+#[must_use]
 pub(crate) struct Selection {
     seen: u64,
 }
 
-impl Selection {
-    pub(crate) fn mark(&self, record: &Record) -> bool {
-        record.mark()
-    }
+/// One successful mark; consuming it completes exactly one victim decision.
+#[must_use]
+pub(crate) struct Marked {
+    seen: u64,
+}
 
-    pub(crate) fn victim(self, report: KillReport) -> Decision {
-        Decision::Victim { seen: self.seen, report }
+/// A marked victim with the generation captured before selection.
+pub(crate) struct Victim {
+    seen: u64,
+    report: KillReport,
+}
+
+impl Selection {
+    /// Consume the token so one selection cannot mark multiple spaces.
+    pub(crate) fn mark(self, record: &Record) -> Result<Marked, Decision> {
+        if record.mark() { Ok(Marked { seen: self.seen }) } else { Err(Decision::Retry) }
     }
 }
 
-/// Capture generation before pending, then recheck after observing zero.
-/// A completed teardown between the loads earns a retry instead of another kill.
+impl Marked {
+    pub(crate) fn victim(self, report: KillReport) -> Decision {
+        Decision::Victim(Victim { seen: self.seen, report })
+    }
+}
+
+/// Last chance first: consume it and Retry if generation moved since began.
+/// Otherwise capture generation before pending and recheck after observing zero:
+/// a teardown completing between these loads earns Retry instead of another kill.
 pub(crate) fn before_selection(began: u64, last_chance: &mut bool) -> Result<Selection, Decision> {
     let seen = OOM_GEN.load(Ordering::SeqCst);
     if seen != began && !*last_chance {
@@ -127,7 +155,9 @@ pub enum Recovered {
 }
 
 fn dying(space: &AddressSpace) -> bool {
-    space.oom.is_victim() || process::try_current_thread().is_some_and(|t| t.process().oom_exiting())
+    space.oom.is_victim()
+        || sched::with_current(|t| t.fatal_pending()).unwrap_or(false)
+        || process::try_current_thread().is_some_and(|t| t.process().oom_exiting())
 }
 
 fn retry(space: &AddressSpace, addr: u64, error_code: u64) -> Option<Recovered> {
@@ -140,7 +170,8 @@ fn retry(space: &AddressSpace, addr: u64, error_code: u64) -> Option<Recovered> 
 }
 
 /// Recover a fault in the current thread's space, with no lock held and IRQs
-/// enabled (or disabled for good during shutdown, which halts this CPU first).
+/// enabled, or turned off for good by another CPU's crash report or reboot
+/// (this CPU then halts in crash::halt_if_stopping_elsewhere).
 /// Retry once before deciding; then loop through last chance, pending teardown,
 /// or selection/kill/teardown and retry. A completed wait uses the last chance.
 /// Reservation failure polls without allocation. No timeout and no waiting for
@@ -149,6 +180,10 @@ pub fn recover(space: &AddressSpace, addr: u64, error_code: u64) -> Recovered {
     crate::crash::halt_if_stopping_elsewhere();
     debug_assert!(
         (crate::arch::irq::enabled() || crate::arch::irq::disabled_for_good()) && crate::arch::irq::depth() == 0
+    );
+    debug_assert!(
+        sched::current_address_space().is_none_or(|current| core::ptr::eq(&*current, space)),
+        "recover requires the current thread's address space"
     );
     let began = OOM_GEN.load(Ordering::SeqCst);
     let mut last_chance = false;
@@ -166,15 +201,15 @@ pub fn recover(space: &AddressSpace, addr: u64, error_code: u64) -> Recovered {
         let wait = match process::oom_decide(began, &mut last_chance) {
             Decision::Retry => None,
             Decision::Wait(seen) => Some(seen),
-            Decision::Victim { seen, report } => {
-                let KillReport { pid, rss_pages, comm, killed, held } = report;
-                drop(held);
+            Decision::Victim(Victim { seen, report }) => {
+                let KillReport { pid, rss_pages, comm, killed, sharers_killed, space: pinned, held } = report;
+                drop((held, pinned));
                 let faulter = process::try_current_pid().unwrap_or(0);
                 if killed {
                     let kb = rss_pages * (lumen_vm::PAGE_SIZE / 1024);
                     log::warn!(target: "mm", "out of memory: killed pid {pid} ({comm}) rss {kb} kB, faulting pid {faulter}");
                 } else {
-                    log::info!(target: "mm", "out of memory: waiting for exiting pid {pid} ({comm}), faulting pid {faulter}");
+                    log::info!(target: "mm", "out of memory: waiting for exiting pid {pid} ({comm}), faulting pid {faulter}, killed {sharers_killed} sharing processes");
                 }
                 Some(seen)
             }
@@ -188,10 +223,14 @@ pub fn recover(space: &AddressSpace, addr: u64, error_code: u64) -> Recovered {
                 Ok(sched::KillableWake::Killed) => return Recovered::Dying,
                 Ok(sched::KillableWake::Woken) => {}
                 Err(_) => {
+                    let faulter = process::try_current_pid().unwrap_or(0);
+                    log::info!(target: "mm", "out of memory: no room to queue pid {faulter}'s wait; polling for teardown");
                     while OOM_GEN.load(Ordering::SeqCst) == seen {
-                        if dying(space) || sched::with_current(|t| t.fatal_pending()).unwrap_or(false) {
+                        if dying(space) {
                             return Recovered::Dying;
                         }
+                        #[cfg(feature = "ktest")]
+                        OOM_POLLS.fetch_add(1, Ordering::SeqCst);
                         sched::yield_now();
                     }
                 }
@@ -218,6 +257,7 @@ pub(crate) fn test_choice() -> Option<Option<u32>> {
 }
 
 #[cfg(feature = "ktest")]
+#[must_use]
 pub(crate) fn test_candidates(views: &[Candidate]) -> impl Drop + use<> {
     struct Restore(Option<[Option<Candidate>; 8]>);
     impl Drop for Restore {
@@ -263,18 +303,21 @@ crate::ktest!(
         kassert!(before_selection(began, &mut last).is_ok());
         kassert!(!last); // Plentiful frames alone never skip selection.
         let space = AddressSpace::new().map_err(|_| "space")?;
-        kassert!(space.oom.mark());
-        kassert!(!space.oom.mark()); // Failed exchanges undo their pending increment.
+        let first_mark = space.oom.mark();
+        let duplicate_mark = space.oom.mark(); // Failed exchanges undo their increment.
         let decision = before_selection(began, &mut last);
         space.teardown();
+        kassert!(first_mark && !duplicate_mark);
         kassert!(matches!(decision, Err(Decision::Wait(seen)) if seen == began));
         kassert_eq!(OOM_PENDING.load(Ordering::SeqCst), 0);
-        kassert_eq!(OOM_GEN.load(Ordering::SeqCst), began + 1);
-        kassert!(!space.oom.mark()); // Reaped cannot become a fresh victim.
+        kassert_eq!(OOM_GEN.load(Ordering::SeqCst), began + 2);
+        let reaped_mark = space.oom.mark();
+        space.teardown();
+        kassert!(!reaped_mark); // Reaped cannot become a fresh victim.
         kassert!(matches!(before_selection(began, &mut last), Err(Decision::Retry)));
         kassert!(before_selection(began, &mut last).is_ok()); // last chance only once
         space.teardown();
-        kassert_eq!(OOM_GEN.load(Ordering::SeqCst), began + 1);
+        kassert_eq!(OOM_GEN.load(Ordering::SeqCst), began + 2);
         // Fail only this queue reservation; the error must restore IRQs and
         // return without blocking or affecting other heap users.
         let queue = sched::WaitQueue::new_retained();
@@ -289,6 +332,8 @@ crate::ktest!(
 
 #[cfg(feature = "ktest")]
 const TEST_ADDR: u64 = 0x6500_0000;
+#[cfg(feature = "ktest")]
+const USER_WRITE: u64 = (1 << 2) | (1 << 1); // FAULT_USER | FAULT_WRITE
 
 #[cfg(feature = "ktest")]
 fn test_space() -> Result<Arc<AddressSpace>, &'static str> {
@@ -331,6 +376,24 @@ impl TestGate {
 }
 
 #[cfg(feature = "ktest")]
+struct GatedVictim {
+    space: Arc<AddressSpace>,
+    gate: Arc<TestGate>,
+    pid: u32,
+    handle: sched::JoinHandle,
+}
+
+#[cfg(feature = "ktest")]
+fn gated_victim() -> Result<GatedVictim, &'static str> {
+    let space = test_space()?;
+    let gate = Arc::new(TestGate::default());
+    let release = Arc::clone(&gate);
+    let (pid, handle) = process::oom_test_child(Arc::clone(&space), move || release.wait())?;
+    space.drop_user();
+    Ok(GatedVictim { space, gate, pid, handle })
+}
+
+#[cfg(feature = "ktest")]
 fn blocked_on_oom(thread: &sched::Thread) -> bool {
     // The suite's outer watchdog diagnoses a wedged wait; no timing assertion.
     loop {
@@ -367,14 +430,14 @@ crate::ktest!(
             let addr = lazy_page(&faulter)?;
             let failure = inject_fault_failures(faulter.root().as_u64(), 2);
             let target = Arc::clone(&faulter);
-            let waiter = process::spawn_test_thread(move |_| recover(&target, addr, 6))?;
+            let waiter = process::spawn_test_thread(move |_| recover(&target, addr, USER_WRITE))?;
             let blocked = blocked_on_oom(waiter.thread());
             drop(failure);
             let both_killed = process::oom_test_has_kernel_kill(first) && process::oom_test_has_kernel_kill(second);
             let second_addr = lazy_page(&faulter)?;
             let failure = inject_fault_failures(faulter.root().as_u64(), 2);
             let target = Arc::clone(&faulter);
-            let second_waiter = process::spawn_test_thread(move |_| recover(&target, second_addr, 6))?;
+            let second_waiter = process::spawn_test_thread(move |_| recover(&target, second_addr, USER_WRITE))?;
             let second_blocked = blocked_on_oom(second_waiter.thread());
             drop(failure);
 
@@ -387,7 +450,7 @@ crate::ktest!(
             let result = Arc::new(crate::sync::SpinLock::new(None));
             let out = Arc::clone(&result);
             let (third, third_handle) = process::oom_test_child(Arc::clone(&third_space), move || {
-                *out.lock() = Some(recover(&target, third_addr, 6));
+                *out.lock() = Some(recover(&target, third_addr, USER_WRITE));
             })?;
             third_space.drop_user();
             let third_blocked = blocked_on_oom(third_handle.thread());
@@ -418,7 +481,7 @@ crate::ktest!(
             kassert!(still_waiting);
             kassert_eq!(recovered, Recovered::Resolved);
             kassert_eq!(second_recovered, Recovered::Resolved);
-            kassert_eq!(OOM_GEN.load(Ordering::SeqCst), seen + 1);
+            kassert_eq!(OOM_GEN.load(Ordering::SeqCst), seen + 2);
             kassert_eq!(OOM_PENDING.load(Ordering::SeqCst), 0);
             kassert_eq!(victim.rss_pages(), 0);
             Ok(())
@@ -432,14 +495,15 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         process::in_test_process(|_| {
             let faulter = sched::current_address_space().ok_or("faulter")?;
-            let lazy_page = || lazy_page(&faulter);
             for unmap in [false, true] {
-                let addr = lazy_page()?;
-                let victim = test_space()?;
-                let gate = Arc::new(TestGate::default());
-                let release = Arc::clone(&gate);
-                let (pid, handle) = process::oom_test_child(Arc::clone(&victim), move || release.wait())?;
-                victim.drop_user();
+                let addr = lazy_page(&faulter)?;
+                let GatedVictim { space: victim, gate, pid, handle } = gated_victim()?;
+                let sharer = if unmap {
+                    let release = Arc::clone(&gate);
+                    Some(process::oom_test_child(Arc::clone(&victim), move || release.wait())?)
+                } else {
+                    None
+                };
                 if unmap {
                     // An exiting winner is marked and waited for, but gets
                     // no additional kill (so no kill WARN).
@@ -447,20 +511,24 @@ crate::ktest!(
                 }
                 let _source = test_candidates(&[view(pid, 1, 100, 3)]);
                 let failures = inject_fault_failures(faulter.root().as_u64(), 4);
-                kassert_eq!(faulter.handle_page_fault(addr, 6), FaultResult::OutOfMemory);
+                kassert_eq!(faulter.handle_page_fault(addr, USER_WRITE), FaultResult::OutOfMemory);
                 let target = Arc::clone(&faulter);
-                let waiter = process::spawn_test_thread(move |_| recover(&target, addr, 6))?;
+                let waiter = process::spawn_test_thread(move |_| recover(&target, addr, USER_WRITE))?;
                 let blocked = blocked_on_oom(waiter.thread());
                 let sent = process::oom_test_has_kernel_kill(pid);
+                let sharer_killed = sharer.as_ref().is_some_and(|(pid, _)| process::oom_test_has_kernel_kill(*pid));
                 if unmap {
                     faulter.munmap(addr, 4096).map_err(|_| "unmap during wait")?;
                 }
                 gate.release();
                 let status = process::ktest_reap(pid, handle)?;
+                let sharer_status = sharer.map(|(pid, handle)| process::ktest_reap(pid, handle)).transpose()?;
                 let result = waiter.join()?;
                 drop(failures);
                 kassert!(blocked);
                 kassert_eq!(sent, !unmap);
+                kassert_eq!(sharer_killed, unmap);
+                kassert_eq!(sharer_status, if unmap { Some(9) } else { None });
                 kassert_eq!(status, if unmap { 0 } else { 9 });
                 kassert_eq!(result, if unmap { Recovered::Failed(FaultFailure::Invalid) } else { Recovered::Resolved });
                 kassert_eq!(victim.rss_pages(), 0);
@@ -471,27 +539,15 @@ crate::ktest!(
             // Each handle_page_fault consumes two failures. Six cover the
             // caller's fault, recovery's initial retry and the first wake's
             // retry. The second wake must retry successfully, not kill again.
-            let addr = lazy_page()?;
-            let first_space = test_space()?;
-            let second_space = test_space()?;
-            let third_space = test_space()?;
-            let third_gate = Arc::new(TestGate::default());
-            let release = Arc::clone(&third_gate);
-            let (third, third_handle) = process::oom_test_child(Arc::clone(&third_space), move || release.wait())?;
-            third_space.drop_user();
-            let first_gate = Arc::new(TestGate::default());
-            let second_gate = Arc::new(TestGate::default());
-            let release = Arc::clone(&first_gate);
-            let (first, first_handle) = process::oom_test_child(Arc::clone(&first_space), move || release.wait())?;
-            let release = Arc::clone(&second_gate);
-            let (second, second_handle) = process::oom_test_child(Arc::clone(&second_space), move || release.wait())?;
-            first_space.drop_user();
-            second_space.drop_user();
+            let addr = lazy_page(&faulter)?;
+            let GatedVictim { space: _, gate: first_gate, pid: first, handle: first_handle } = gated_victim()?;
+            let GatedVictim { space: _, gate: second_gate, pid: second, handle: second_handle } = gated_victim()?;
+            let GatedVictim { space: _, gate: third_gate, pid: third, handle: third_handle } = gated_victim()?;
             let first_source = test_candidates(&[view(first, 1, 100, 3)]);
             let failures = inject_fault_failures(faulter.root().as_u64(), 6);
-            kassert_eq!(faulter.handle_page_fault(addr, 6), FaultResult::OutOfMemory);
+            kassert_eq!(faulter.handle_page_fault(addr, USER_WRITE), FaultResult::OutOfMemory);
             let target = Arc::clone(&faulter);
-            let waiter = process::spawn_test_thread(move |_| recover(&target, addr, 6))?;
+            let waiter = process::spawn_test_thread(move |_| recover(&target, addr, USER_WRITE))?;
             let first_blocked = blocked_on_oom(waiter.thread());
             let second_source = test_candidates(&[view(second, 2, 100, 3)]);
             first_gate.release();
@@ -517,14 +573,22 @@ crate::ktest!(
             faulter.munmap(addr, 4096).map_err(|_| "second-victim unmap")?;
 
             let _source = test_candidates(&[]);
-            let addr = lazy_page()?;
+            // The ring-3 Resolved arm returns without queuing any signal.
+            let trap =
+                crate::arch::idt::TrapFrame { vector: 14, error_code: USER_WRITE, rip: 0x400000, ..Default::default() };
+            let resolved_addr = lazy_page(&faulter)?;
+            crate::linux::signal::exception(&trap, resolved_addr, false, true);
+            kassert!(!sched::current_sigpending());
+            let addr = lazy_page(&faulter)?;
             let _failure = inject_fault_failures(faulter.root().as_u64(), 4);
-            kassert_eq!(recover(&faulter, addr, 6), Recovered::Fallback);
+            kassert_eq!(recover(&faulter, addr, USER_WRITE), Recovered::Fallback);
             // The real ring-3 fallback arm retries, then queues SI_KERNEL SIGKILL.
-            let trap = crate::arch::idt::TrapFrame { vector: 14, error_code: 6, rip: 0x400000, ..Default::default() };
             crate::linux::signal::exception(&trap, addr, false, true);
             kassert!(process::oom_test_has_kernel_kill(process::current_process().pid()));
-            kassert_eq!(recover(&faulter, addr, 6), Recovered::Dying);
+            kassert_eq!(recover(&faulter, addr, USER_WRITE), Recovered::Dying);
+            let _dying_failure = inject_fault_failures(faulter.root().as_u64(), 2);
+            // Exact fallback counts require Dying to return silently here.
+            crate::linux::signal::exception(&trap, addr, false, true);
             Ok(())
         })?
     }
@@ -537,17 +601,13 @@ crate::ktest!(
         process::in_test_process(|_| {
             let faulter = sched::current_address_space().ok_or("faulter")?;
             let addr = lazy_page(&faulter)?;
-            let victim = test_space()?;
-            let gate = Arc::new(TestGate::default());
-            let release = Arc::clone(&gate);
-            let (pid, handle) = process::oom_test_child(Arc::clone(&victim), move || release.wait())?;
-            victim.drop_user();
+            let GatedVictim { space: _, gate, pid, handle } = gated_victim()?;
             let _source = test_candidates(&[view(pid, 1, 100, 3)]);
             let failure = inject_fault_failures(faulter.root().as_u64(), 2);
-            kassert_eq!(faulter.handle_page_fault(addr, 6), FaultResult::OutOfMemory);
+            kassert_eq!(faulter.handle_page_fault(addr, USER_WRITE), FaultResult::OutOfMemory);
             drop(failure);
             // The caller failed, but frames are available before recover enters.
-            let result = recover(&faulter, addr, 6);
+            let result = recover(&faulter, addr, USER_WRITE);
             let killed = process::oom_test_has_kernel_kill(pid);
             gate.release();
             let status = process::ktest_reap(pid, handle)?;
@@ -574,9 +634,9 @@ crate::ktest!(
             let (pid, handle) = process::oom_test_child(Arc::clone(&space), move || {
                 release.wait();
                 // The last thread is in robust-list cleanup, before group exit.
-                process::current_thread().mark_exiting();
+                process::oom_test_mark_exiting();
                 let _failure = inject_fault_failures(target.root().as_u64(), 4);
-                let recovered = recover(&target, addr, 6);
+                let recovered = recover(&target, addr, USER_WRITE);
                 let writable = crate::user::fault_in_writable(addr);
                 *out.lock() =
                     Some((recovered, writable, process::oom_test_has_kernel_kill(process::current_process().pid())));
@@ -601,14 +661,9 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         process::in_test_process(|_| {
             let faulter = sched::current_address_space().ok_or("faulter")?;
-            let lazy_page = || lazy_page(&faulter);
             for unmap in [false, true] {
-                let addr = lazy_page()?;
-                let victim = test_space()?;
-                let gate = Arc::new(TestGate::default());
-                let release = Arc::clone(&gate);
-                let (pid, handle) = process::oom_test_child(Arc::clone(&victim), move || release.wait())?;
-                victim.drop_user();
+                let addr = lazy_page(&faulter)?;
+                let GatedVictim { space: _, gate, pid, handle } = gated_victim()?;
                 if unmap {
                     process::lookup(pid).ok_or("victim")?.record_exit(crate::user::UserExit::Exited(0));
                 }
@@ -628,7 +683,7 @@ crate::ktest!(
                 kassert_eq!(result, if unmap { Err(FaultIn::Fault) } else { Ok(()) });
             }
             let _source = test_candidates(&[]);
-            let addr = lazy_page()?;
+            let addr = lazy_page(&faulter)?;
             let _failure = inject_fault_failures(faulter.root().as_u64(), 4);
             kassert_eq!(fault_in_writable(addr), Err(FaultIn::OutOfMemory));
             Ok(())
@@ -639,48 +694,76 @@ crate::ktest!(
 crate::ktest!(
     fn oom_reservation_failure_polls_for_teardown() {
         use super::user_vm::inject_fault_failures;
+        use crate::linux::general;
         use crate::{kassert, kassert_eq};
+        use lumen_signal::{
+            Signal,
+            pending::{SenderClass, SigInfo},
+        };
         process::in_test_process(|_| {
-            let faulter = sched::current_address_space().ok_or("faulter")?;
-            let addr = lazy_page(&faulter)?;
-            let victim = test_space()?;
-            let gate = Arc::new(TestGate::default());
-            let release = Arc::clone(&gate);
-            let (pid, handle) = process::oom_test_child(Arc::clone(&victim), move || release.wait())?;
-            victim.drop_user();
-            let _source = test_candidates(&[view(pid, 1, 100, 3)]);
-            let _failure = inject_fault_failures(faulter.root().as_u64(), 2);
-            let resident_before = faulter.statm().resident;
-            let reservation = sched::fail_wait_reservation();
-            let seen = sched::wait_reservation_failures();
-            let result = Arc::new(crate::sync::SpinLock::new(None));
-            let out = Arc::clone(&result);
-            let target = Arc::clone(&faulter);
-            let waiter = process::spawn_test_thread(move |_| {
-                let recovered = recover(&target, addr, 6);
-                *out.lock() = Some(recovered);
-                recovered
-            })?;
-            while sched::wait_reservation_failures() == seen {
-                sched::yield_now();
+            for kill_poller in [false, true] {
+                let victim = gated_victim()?;
+                let faulter = test_space()?;
+                let addr = lazy_page(&faulter)?;
+                let resident_before = faulter.statm().resident;
+                let _source = test_candidates(&[view(victim.pid, 1, 100, 3)]);
+                let _failure = inject_fault_failures(faulter.root().as_u64(), 2);
+                let reservation = sched::fail_wait_reservation();
+                let polls = OOM_POLLS.load(Ordering::SeqCst);
+                let result = Arc::new(crate::sync::SpinLock::new(None));
+                let out = Arc::clone(&result);
+                let target = Arc::clone(&faulter);
+                let (pid, handle) = process::oom_test_child(Arc::clone(&faulter), move || {
+                    let recovered = recover(&target, addr, USER_WRITE);
+                    *out.lock() = Some((recovered, target.statm().resident));
+                })?;
+                faulter.drop_user();
+                while OOM_POLLS.load(Ordering::SeqCst) == polls
+                    && result.lock().is_none()
+                    && handle.thread().state() != sched::State::Dead
+                {
+                    sched::yield_now();
+                }
+                // The seam proves entry into the poll while the victim stays gated.
+                // A premature return breaks the loop too; cleanup precedes assertions.
+                let polled = OOM_POLLS.load(Ordering::SeqCst) != polls;
+                let before_teardown = *result.lock();
+                let pending = OOM_PENDING.load(Ordering::SeqCst);
+                let killed = process::oom_test_has_kernel_kill(victim.pid);
+                let (status, pending_after_kill, victim_status) = if kill_poller {
+                    process::send_process_checked(
+                        pid as i32,
+                        Ok(Some(SigInfo::new(Signal::KILL, general::SI_KERNEL as i32))),
+                        SenderClass::Other,
+                    )
+                    .map_err(|_| "kill polling faulter")?;
+                    let status = process::ktest_reap(pid, handle)?;
+                    let pending = OOM_PENDING.load(Ordering::SeqCst);
+                    victim.gate.release();
+                    (status, pending, process::ktest_reap(victim.pid, victim.handle)?)
+                } else {
+                    victim.gate.release();
+                    let victim_status = process::ktest_reap(victim.pid, victim.handle)?;
+                    (process::ktest_reap(pid, handle)?, 1, victim_status)
+                };
+                drop(reservation);
+                kassert!(polled);
+                kassert_eq!(before_teardown, None);
+                kassert_eq!(pending, 1);
+                kassert_eq!(pending_after_kill, 1);
+                kassert!(killed);
+                kassert_eq!(victim_status, 9);
+                kassert_eq!(status, if kill_poller { 9 } else { 0 });
+                kassert_eq!(
+                    *result.lock(),
+                    Some(if kill_poller {
+                        (Recovered::Dying, resident_before)
+                    } else {
+                        (Recovered::Resolved, resident_before + 1)
+                    })
+                );
+                kassert_eq!(OOM_PENDING.load(Ordering::SeqCst), 0);
             }
-            // Let an erroneous immediate return become visible before freeing
-            // the victim. No timing assertion: pending and completion are state.
-            sched::yield_now();
-            let before_teardown = *result.lock();
-            let pending = OOM_PENDING.load(Ordering::SeqCst);
-            let killed = process::oom_test_has_kernel_kill(pid);
-            gate.release();
-            let status = process::ktest_reap(pid, handle)?;
-            let recovered = waiter.join()?;
-            drop(reservation);
-            kassert_eq!(before_teardown, None);
-            kassert_eq!(pending, 1);
-            kassert!(killed);
-            kassert_eq!(status, 9);
-            kassert_eq!(recovered, Recovered::Resolved);
-            // Resolved must mean the retry installed the formerly absent leaf.
-            kassert_eq!(faulter.statm().resident, resident_before + 1);
             Ok(())
         })?
     }
@@ -722,7 +805,7 @@ crate::ktest!(
             kassert_eq!(stopped.status(), lumen_proc::WaitStatus::Stopped(Signal::STOP));
             let _source = test_candidates(&[view(pid, 1, 100, 3)]);
             let _failure = inject_fault_failures(faulter.root().as_u64(), 2);
-            let result = recover(&faulter, addr, 6);
+            let result = recover(&faulter, addr, USER_WRITE);
             let status = process::ktest_reap(pid, handle)?;
             kassert_eq!(result, Recovered::Resolved);
             kassert_eq!(status, 9);

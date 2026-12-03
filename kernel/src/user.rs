@@ -558,7 +558,8 @@ pub enum FaultIn {
 /// wait killably for its teardown. A retry that finds the page gone is `Fault`;
 /// `OutOfMemory` means the caller is dying (no WARN) or recovery fell back (WARN).
 /// Takes Lock 1: called with no lock held and IRQs enabled (or disabled for good
-/// during shutdown, in which case recovery halts this CPU first).
+/// by another CPU's crash report or reboot, which halts this CPU in
+/// crash::halt_if_stopping_elsewhere).
 pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     debug_assert!(
         (arch::irq::enabled() || arch::irq::disabled_for_good()) && arch::irq::depth() == 0,
@@ -570,11 +571,12 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     let space = sched::current_address_space().ok_or(FaultIn::Fault)?;
     // A kernel-mode write (error code bit 1, not bit 2): what a store from a
     // user copy would raise.
-    match space.handle_page_fault(addr, 1 << 1) {
+    let error_code = 1 << 1;
+    match space.handle_page_fault(addr, error_code) {
         crate::mm::user_vm::FaultResult::Resolved => Ok(()),
         crate::mm::user_vm::FaultResult::OutOfMemory => {
             use crate::mm::oom::{self, Recovered};
-            match oom::recover(&space, addr, 1 << 1) {
+            match oom::recover(&space, addr, error_code) {
                 Recovered::Resolved => Ok(()),
                 Recovered::Failed(_) => Err(FaultIn::Fault),
                 Recovered::Dying => Err(FaultIn::OutOfMemory),

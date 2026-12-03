@@ -2704,8 +2704,9 @@ impl AddressSpace {
     /// its user there, #372); a space no process adopted is torn down
     /// directly. Direct teardown retires users to zero and asserts there was
     /// at most one user. Repeated calls are harmless. Finally, after releasing
-    /// every frame and Lock 1, the first call publishes Reaped; an OOM victim
-    /// decrements OOM_PENDING, bumps OOM_GEN and wakes OOM_WAIT.
+    /// every user leaf, lower-half table and Lock 1, the first call publishes
+    /// Reaped; an OOM victim bumps OOM_GEN, decrements OOM_PENDING, bumps
+    /// OOM_GEN again and wakes OOM_WAIT.
     ///
     /// Must be called only after switching `CR3` back to `kernel_root()`, with
     /// interrupts enabled and no `SpinLock` held: it may block while waiting
@@ -7304,6 +7305,7 @@ crate::ktest!(
 );
 
 #[cfg(feature = "ktest")]
+#[must_use]
 pub(crate) fn inject_fault_failures(root: u64, count: usize) -> impl Drop {
     struct Restore((u64, usize));
     impl Drop for Restore {

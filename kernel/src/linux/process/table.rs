@@ -651,11 +651,9 @@ impl ProcTable {
         true
     }
 
-    fn oom_candidate(&self, process: &Process) -> Option<lumen_proc::oom::Candidate> {
+    pub(super) fn oom_candidate(&self, process: &Process) -> Option<lumen_proc::oom::Candidate> {
         let pid = process.pid();
-        if matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
-            return None;
-        }
+        let zombie = matches!(self.tree.state(pid), Some(ProcState::Zombie(_)));
         let (pointer, rss, tables) = {
             let mm = process.mm.lock();
             let space = mm.as_ref()?;
@@ -676,19 +674,14 @@ impl ProcTable {
             rss,
             tables,
             init: pid == INIT_PID,
-            zombie: false,
+            zombie,
             vfork_sharing,
         })
     }
 
     /// No allocation and no Lock 1: read counters, mark one space, and kill
     /// all its non-exiting sharers before releasing PROCS.
-    pub(super) fn oom_decide(
-        &mut self,
-        began: u64,
-        last_chance: &mut bool,
-        pinned_space: &mut Option<Arc<AddressSpace>>,
-    ) -> crate::mm::oom::Decision {
+    pub(super) fn oom_decide(&mut self, began: u64, last_chance: &mut bool) -> crate::mm::oom::Decision {
         use crate::mm::oom::{self, Decision, KillReport};
         let selection = match oom::before_selection(began, last_chance) {
             Ok(selection) => selection,
@@ -704,34 +697,35 @@ impl ProcTable {
             debug_assert!(false, "OOM winner {pid} not in PROCS");
             return Decision::Retry;
         };
-        let rss_pages = {
+        let (marked, space, rss_pages) = {
             let mm = process.mm.lock();
             let Some(space) = mm.as_ref() else { return Decision::Retry };
-            if !selection.mark(&space.oom) {
-                return Decision::Retry;
-            }
-            *pinned_space = Some(Arc::clone(space));
-            space.rss_pages()
+            let marked = match selection.mark(&space.oom) {
+                Ok(marked) => marked,
+                Err(decision) => return decision,
+            };
+            (marked, Arc::clone(space), space.rss_pages())
         };
-        let space = pinned_space.as_ref().expect("marked space pinned for sharer identity");
         let mut killed = false;
+        let mut sharers_killed = 0;
         for (&other_pid, other) in &self.procs {
             // Keep the marked allocation pinned even if its process detaches
             // mm during teardown; a reused address must never match a sharer.
-            let shares = other_pid != INIT_PID && other.mm.lock().as_ref().is_some_and(|mm| Arc::ptr_eq(mm, space));
+            let shares = other_pid != INIT_PID && other.mm.lock().as_ref().is_some_and(|mm| Arc::ptr_eq(mm, &space));
             if shares {
                 let tid = self.find_alive_thread(other_pid);
-                if Self::oom_kill_group(&mut self.tree, other, tid) && other_pid == pid {
-                    killed = true;
+                if Self::oom_kill_group(&mut self.tree, other, tid) {
+                    if other_pid == pid {
+                        killed = true;
+                    } else {
+                        sharers_killed += 1;
+                    }
                 }
             }
         }
         let held = self.threads.get(&pid).and_then(|t| t.scheduler_thread());
-        let comm = held.as_ref().map_or_else(
-            || sched::TaskName::from_comm(&process.exited_leader_comm.lock().unwrap_or([0; 16])).display(),
-            |thread| thread.name(),
-        );
-        selection.victim(KillReport { pid, rss_pages, comm, killed, held })
+        let comm = sched::TaskName::from_comm(&process.leader_comm(held.as_deref())).display();
+        marked.victim(KillReport { pid, rss_pages, comm, killed, sharers_killed, space, held })
     }
 
     /// The table hold pins identities through continue and parent notification.

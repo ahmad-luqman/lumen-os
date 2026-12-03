@@ -105,6 +105,11 @@ def memory_phase(text):
     }
 
 
+def _oom_victim(log):
+    match = re.search(OOM_KILL_WARNING, log) or re.search(OOM_FALLBACK_WARNING, log)
+    return int(match["victim"]) if match else None
+
+
 def analyze(
     transcript,
     probe,
@@ -174,11 +179,8 @@ def analyze(
     probe_pid = starts[0].get("pid") if starts else None
     capacity_kill = bool(
         probe in ("cache", "fork")
-        and any(
-            match and int(match["victim"]) == probe_pid
-            for log in logs
-            for match in [re.search(OOM_KILL_WARNING, log) or re.search(OOM_FALLBACK_WARNING, log)]
-        )
+        and probe_pid is not None
+        and any(_oom_victim(log) == probe_pid for log in logs)
         and exit_fields
         and exit_fields["exit_code"] == 137
         and exit_fields["signal"] == 9

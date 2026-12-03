@@ -7096,8 +7096,8 @@ Each behaviour below was checked against Linux v6.12's source. Where Lumen diffe
 
 ##### B1 (#643, designed in #645, built in #646): the OOM victim is the largest address space
 
-B1 replaces M10's faulting-process kill with the process that has the
-largest memory footprint, as Linux's OOM killer chooses. Recovery retries
+B1 replaces M10's choice of the faulting process with the process that has
+the largest memory footprint, as Linux's OOM killer chooses. Recovery retries
 before selection and after each victim's teardown.
 
 **Where it runs.**
@@ -7108,8 +7108,9 @@ before selection and after each victim's teardown.
   (see "Shared files"). It
   runs the protocol below and is called with interrupts on and no lock
   held, on the current thread's address space. It first calls
-  `crash::halt_if_stopping_elsewhere`; the IRQ assertion also accepts
-  `disabled_for_good()` during shutdown. It has three callers:
+  `crash::halt_if_stopping_elsewhere`; IRQs may instead be turned off for
+  good by another CPU's crash report or reboot, which halts this CPU there.
+  The IRQ assertion accepts `disabled_for_good()`. It has three callers:
   - the `oom` arm of `linux::signal::exception`, which `idt.rs`'s `#PF`
     handler reaches through `user_exception` (`idt.rs` doesn't change);
   - `user::fault_in_writable`, whose contract already promises no lock
@@ -7126,7 +7127,7 @@ before selection and after each victim's teardown.
     kill or the ongoing exit ends the faulter on its way out. `fault_in_writable` returns `FaultIn::OutOfMemory` without
     its WARN; futex's `-ENOMEM` then can't be seen, since the task dies
     first.
-  - **`Fallback`:** see step 6. The arm logs today's line (it has the `rip`)
+  - **`Fallback`:** see **The fallback** below. The arm logs M10's line (it has the `rip`)
     and ends the faulter with `SIGKILL` and `SI_KERNEL`.
     `fault_in_writable` returns `FaultIn::OutOfMemory` and keeps its
     existing WARN.
@@ -7196,16 +7197,22 @@ before selection and after each victim's teardown.
 - **Marking order:** increment `OOM_PENDING`, then do the exchange; if the
   exchange fails, undo the increment. So the count never dips below zero.
 - **Teardown** (`teardown()`, the last `drop_user`, which runs with no lock
-  held) does `swap(Reaped)` once its frames are released and Lock 1 is
-  dropped. If the old value was `Victim`, it decrements `OOM_PENDING`,
-  then bumps `OOM_GEN` (`SeqCst`), then wakes `OOM_WAIT`, in that order.
+  held) does `swap(Reaped)` after releasing every user leaf, lower-half
+  table and Lock 1. If the old value was `Victim`, it bumps `OOM_GEN`,
+  decrements `OOM_PENDING`, bumps `OOM_GEN` again (all `SeqCst`), then
+  wakes `OOM_WAIT`, in that order. The first bump makes freed memory
+  visible before pending reaches zero; the second lets a waiter that saw
+  the first bump while pending was nonzero observe progress too.
   - `Drop` doesn't wake: `release_previous` can drop the last reference
     under a run-queue lock (level 10f), where taking a wait-queue lock is
     forbidden. It only does `debug_assert!(oom != Victim)`.
 - **Encapsulation:** the flag and the two counters are private to
   `mm::oom`. `before_selection` returns `Result<Selection, Decision>`;
   only a `Selection` token, whose generation field is private, can mark
-  a record from outside the module. Production selection holds PROCS
+  a record from outside the module. Marking consumes the token and returns
+  `Result<Marked, Decision>`; consuming `Marked` with its `KillReport`
+  constructs `Decision::Victim(Victim)`, whose fields are private. These
+  tokens and decisions are `must_use`. Production selection holds PROCS
   throughout the check, mark and kill.
 - **Clone during a kill:** a `CLONE_VM` child created during the kill is
   refused, because `link_child` rechecks the parent's group exit
@@ -7231,7 +7238,10 @@ before selection and after each victim's teardown.
     the sharers takes the child with it. If the parent is gone, the child
     is scored.
 - **"Exiting" means:** `SIGKILL` is pending, or the group exit has started
-  (`SignalState::ending()`).
+  (`SignalState::ending()`). This includes an `execve` whose `de_thread`
+  has queued private `SIGKILL`s to its siblings. **Lumen departs:** that
+  process keeps running with its new image once the old space is torn down;
+  Linux's group `SIGKILL` would fail the exec.
 - **Exiting processes are scored like any other.**
   - The kill step sends `SIGKILL` only to groups that aren't already
     exiting, and logs the WARN only if it sent one to the winner. Otherwise
@@ -7259,10 +7269,11 @@ before selection and after each victim's teardown.
   - It is host-tested. The kernel builds the candidates under `PROCS`
     without allocating.
 - **The kernel adapter:** `ProcTable::oom_candidate` returns early for
-  zombies and missing address spaces, reads counters, and derives the
-  eligibility flags. Host tests cover filtering in `lumen_proc::oom`.
-- **Step 2's result** is a kernel type, `Decision`: `Retry`,
-  `Wait(seen)`, `Victim { .. }` or `Fallback`. `Wait` comes from
+  missing address spaces, reads counters, and derives eligibility flags,
+  including `zombie` from the process tree. Host tests cover filtering in
+  `lumen_proc::oom`; a ktest checks the real adapter's inputs.
+- **Decide's result** is a kernel type, `Decision`: `Retry`,
+  `Wait(seen)`, `Victim(Victim)` or `Fallback`. `Wait` comes from
   `OOM_PENDING`, before the walk.
 
 **Locks and the no-allocation rule.**
@@ -7270,9 +7281,10 @@ before selection and after each victim's teardown.
   (10a) hold. Under it, each candidate's `Process::mm` (10c, a leaf) is
   taken briefly to read the two counters through the `Option<Arc>`
   without cloning it. The winner alone is pinned through the sharer walk;
-  that pin is released by `process::oom_decide` after PROCS unlocks, before
-  recovery receives its `Decision`. Separately, never together with
-  `Process::mm`, the candidate's `Process::signal` (10b) is read for "fatal pending".
+  that pin travels in `KillReport` with the scheduler thread reference and
+  is dropped in `recover` after PROCS unlocks. Separately, never together
+  with `Process::mm`, each sharer's `Process::signal` (10b) is taken by the
+  kill, to skip groups already exiting and to queue `SIGKILL`.
 - **The kill** goes through a new `ProcTable` entry point that sends
   `SIGKILL` (`SI_KERNEL`) to one live thread of each target thread group,
   inside the same hold, reusing `send_locked`'s thread-directed path. A
@@ -7281,16 +7293,17 @@ before selection and after each victim's teardown.
   `send_to` builds a `Vec` of candidate threads, so it isn't used. A
   standard signal's pending slot is a fixed array (`lumen-signal`'s
   `standard: [None; 31]`).
-- **The log line's values** are copied to the stack under `PROCS`:
+- **The WARN or INFO line's values** are copied to the stack under `PROCS`:
   - the pids;
   - `rss_pages`, converted to kB using `PAGE_SIZE / 1024`;
   - the comm: the leader thread's sanitized `TaskName` display, or the
     sanitized `exited_leader_comm` once the leader has exited.
 
   Any `Arc<Thread>` cloned to read the comm is dropped after `PROCS` is
-  released, as `try_process_comm` does. The WARN is logged after that.
+  released, as `try_process_comm` does. Both use `Process::leader_comm`.
+  The WARN or INFO is logged after that.
 - **The wait queue:** `OOM_WAIT` is a `WaitQueue::new_retained()`.
-  - `reserve_waiter()` reserves room for one more waiter than
+  - `reserve_waiter()` isn't used: it reserves room for one more waiter than
     the current length, so two faulters that reserve before either
     pushes still make the second `push_back` allocate.
   - `WaitQueue<true>::wait_killable_reserving` does `try_reserve(1)` and
@@ -7311,23 +7324,24 @@ before selection and after each victim's teardown.
    space is marked `Victim`, return `Dying`. Linux checks
    `task_will_free_mem(current)` first (`mm/oom_kill.c:1126`), and its
    `pagefault_out_of_memory` returns on a fatal signal (line 1192).
-   Steps 2, 4 and 6 repeat this check.
+   **Decide**, **Wait for the teardown** and **The fallback** repeat this
+   check. The current scheduler thread's `fatal_pending` also means dying.
 2. **Decide** in one `PROCS` hold:
    1. Load `seen = OOM_GEN` (`SeqCst`) before anything else. A teardown
       that finishes after this point is never missed.
    2. **Last chance**, at most once per `recover` call: if `OOM_GEN`
       differs from its value when `recover` began, another victim's
-      teardown has just freed memory. Release `PROCS` and go to step 5.
+      teardown has just freed memory. Release `PROCS` and go to **Retry**.
       Linux makes one last allocation try under `oom_lock`
       (`__alloc_pages_may_oom`, `mm/page_alloc.c:3597–3607`, "to catch a
       parallel oom killing"). A completed wait consumes this last chance:
       its immediate retry already covers the newly freed memory.
-   3. **`OOM_PENDING > 0`:** release `PROCS` and go to step 4 with `seen`.
+   3. **`OOM_PENDING > 0`:** release `PROCS` and go to **Wait for the teardown** with `seen`.
    4. **Recheck:** after pending reads zero, load `OOM_GEN` again. If it
       differs from `seen`, return `Retry` without consuming the last chance.
    5. **Otherwise choose:**
       - **A winner:** mark its space `Victim` (increment, exchange; on a
-        failed exchange, undo and return `Retry` to step 5, since teardown
+        failed exchange, undo and return `Retry` to **Retry**, since teardown
         already ran). A winner whose mm detached also returns `Retry`; a
         missing winner pid asserts, since PROCS pins process identity.
         Send `SIGKILL` to every group sharing the space that isn't
@@ -7335,7 +7349,7 @@ before selection and after each victim's teardown.
         skips global init here too (`mm/oom_kill.c:973–979`). Release
         `PROCS`. Log the WARN if the winner itself was sent `SIGKILL`,
         otherwise log the exiting-winner INFO line.
-      - **`None`:** release `PROCS` and go to step 6.
+      - **`None`:** release `PROCS` and go to **The fallback**.
 3. **The victim is the faulter's own space** (the faulter's process, or a
    process sharing its space): return `Dying`. The faulter's own pending
    `SIGKILL` (or its ongoing exit cleanup) ends it, with no wait and no retry.
@@ -7358,7 +7372,7 @@ before selection and after each victim's teardown.
    Call `handle_page_fault` again with no lock held.
    - **`Resolved`:** return `Resolved`.
    - **`Invalid` or `BusError`:** return `Failed(Invalid)` or `Failed(Bus)`.
-   - **`OutOfMemory`:** go back to step 1.
+   - **`OutOfMemory`:** go back to **Already dying**.
 
    The loop is bounded. The last chance runs at most once per call, and
    every other pass either kills a new process, waits for a teardown, or
@@ -7372,9 +7386,9 @@ before selection and after each victim's teardown.
    M10's line unchanged: `pid <m>: out of memory resolving a user page fault at
    cr2 <addr> (rip <addr>); ending the process`.
 
-**Lumen departs, during exit cleanup.** A thread that is already exiting
-and hits OOM in `fault_in_writable` (robust-list cleanup, `owner_died`)
-gets `Dying`. Its cleanup stops, so waiters on a shared robust mutex don't
+**Lumen departs, during exit cleanup.** An exiting thread whose own space
+is chosen while resolving OOM in `fault_in_writable` (robust-list cleanup,
+`owner_died`) gets `Dying`. Its cleanup stops, so waiters on a shared robust mutex don't
 see `OWNER_DIED`. Linux lets the dying task use memory reserves and finish
 (`mm/oom_kill.c:1126–1130`).
 
@@ -7389,27 +7403,39 @@ interface:
 
   - `<comm>` is at most 15 bytes, read as above.
   - `<kB>` is `rss_pages * (PAGE_SIZE / 1024)` at selection, not the score.
-  - `<m>` is the faulter's process pid, as today's line prints it. It
+  - `<m>` is the faulter's process pid, as M10's line prints it. It
     equals `<n>` when the faulter is its own victim, and is 0 when the
     faulter has no Linux process.
 - **An exiting winner:** when selection sends no kill to the winner:
 
   ```text
-  INFO  mm: out of memory: waiting for exiting pid <n> (<comm>), faulting pid <m>
+  INFO  mm: out of memory: waiting for exiting pid <n> (<comm>), faulting pid <m>, killed <k> sharing processes
+  ```
+
+  `<k>` counts other sharing processes newly sent `SIGKILL`, usually 0.
+- **A failed wait reservation:** once before polling, never once per pass:
+
+  ```text
+  INFO  mm: out of memory: no room to queue pid <m>'s wait; polling for teardown
   ```
 
 - **The fallback:** M10's WARN, as above.
 
-`test_ktest.py` checks exactly seven kill WARNs, one ring-3 fallback and
-one writable fallback. Dying emits no writable WARN. `klog.py` has named patterns beside `UNDERRUN_WARNING` (not `HOST_TIMED`
-entries: the code, not the host, decides whether they appear):
+`test_ktest.py` checks exactly eight kill WARNs, one ring-3 fallback, one
+writable fallback, three exiting-winner INFOs (sharer counts 0, 0 and 1),
+and two polling INFOs. Dying emits neither fallback WARN. `klog.py` has
+named patterns beside `UNDERRUN_WARNING` (not `HOST_TIMED` entries: the code, not the host, decides whether they appear):
 - `OOM_KILL_WARNING`, with groups `victim`, `comm`, `kb` and `faulter`;
-- `OOM_FALLBACK_WARNING`, M10's line with a `victim` group.
+- `OOM_FALLBACK_WARNING`, M10's line with a `victim` group;
+- `OOM_WRITABLE_FALLBACK_WARNING`, the writable caller's fallback;
+- `OOM_EXITING_INFO`, with `victim`, `comm`, `faulter` and `sharers`;
+- `OOM_POLL_INFO`, with `faulter`.
 
-`lumen_harness/mm_scale.py`'s `capacity_kill` accepts either pattern only
-when its victim matches the PID in the probe's start record, alongside
+`lumen_harness/mm_scale.py`'s `capacity_kill` accepts either kill or ring-3
+fallback pattern only when its victim matches the PID in the probe's start record, alongside
 exit 137 / signal 9. The probe prints that PID before allocating. Harness
-tests reject mismatched or absent PIDs. `test_mm_scale[*]` is heavy, so B1's
+tests reject mismatched or absent PIDs and check every kill line, even when
+the first names another victim. `test_mm_scale[*]` is heavy, so B1's
 PR needs a heavy run on KVM.
 
 **B1's tests:**
@@ -7448,7 +7474,16 @@ PR needs a heavy run on KVM.
     - the largest score wins, and `tables` counts in it;
     - pid 1, zombies and a `vfork` child with a live parent are skipped;
     - on a tie, the larger `usage_slot` wins;
-    - `OOM_PENDING > 0` gives `Decision::Wait`.
+    - `OOM_PENDING > 0` gives `Decision::Wait`;
+    - a failed exchange undoes its pending increment, and a reaped space
+      cannot be marked again;
+    - the last chance is used once, and failed reservation restores IRQs
+      without blocking.
+  - **`oom_candidate_matches_process_state`**: real process entries supply
+    RSS and nonzero table counts, monotonic `usage_slot`, ordinary eligibility,
+    and vfork exclusion only while sharing the parent's space. A zombie
+    snapshot retains a borrowed mm to exercise the real tree-state flag;
+    the adapter returns `None` after mm detachment and after reap.
   - **`oom_rss_counter_matches_statm`**: after each step, `rss_pages()`
     equals `statm().resident`. The steps, in this order:
     1. a demand fault;
@@ -7466,17 +7501,21 @@ PR needs a heavy run on KVM.
   - **`oom_kills_sharers_and_waits_for_teardown`**:
     1. Two test processes share a space of their own, not the fixture's.
     2. Both get `SIGKILL`.
-    3. A second faulter thread, confirmed blocked on `OOM_WAIT` before
-       anything else happens, wakes when the space's teardown bumps
-       `OOM_GEN`.
+    3. Two faulter threads, each confirmed blocked on `OOM_WAIT`, stay
+       blocked after the first sharer exits (pending still 1) and wake
+       when the last sharer's teardown bumps `OOM_GEN` twice.
     4. A third, confirmed blocked and then killed, returns `Dying`.
   - **`oom_recover_retries_and_falls_back`**, driving `recover` through
     `inject_fault_failures` (at least 4, since each `handle_page_fault`
     uses two) and the candidate seam:
     - a retry succeeds after a real victim's teardown;
     - the address is unmapped while the faulter waits, so the retry
-      returns `Failed`;
-    - with no candidate, `recover` returns `Fallback`;
+      returns `Failed`; that exiting winner is waited for without another
+      kill, while its non-exiting sharer gets `SIGKILL` (INFO count 1);
+    - with no candidate, `recover` returns `Fallback`; the real ring-3
+      arm queues an `SI_KERNEL` SIGKILL, then both `recover` and a second
+      exception return silently as `Dying`;
+    - the ring-3 `Resolved` arm leaves no signal pending;
     - after the second victim's teardown, a live gated third candidate gets
       no kill: the wake must retry before deciding again.
   - **`oom_initial_retry_avoids_another_victim`**: a caller's exhausted fault
@@ -7487,7 +7526,10 @@ PR needs a heavy run on KVM.
   - **`oom_writable_fault_results`**: successful recovery returns `Ok`, a
     lost mapping returns `Fault`, and no candidate returns `OutOfMemory`.
   - **`oom_reservation_failure_polls_for_teardown`**: a queue-only failure
-    polls until teardown, then installs the missing leaf without fallback.
+    advances `OOM_POLLS` while the victim is gated, with no result yet.
+    One iteration releases the victim and installs the missing leaf; the
+    other kills the polling child first, observing `Dying`, status 9 and
+    pending still 1 before releasing the victim. Neither uses fallback.
   - **`oom_kill_resumes_stopped_victim`**: SIGKILL cancels a confirmed
     SIGSTOP, the victim exits, and recovery resolves.
 - **Lumen's scenario risk** (noted in B1's PR): unlike the scale probe's
@@ -7496,10 +7538,11 @@ PR needs a heavy run on KVM.
   fails, so the test fails fast instead of waiting for a WARN.
 - **Host tests:**
   - `lumen-proc`'s `oom` module: eligibility, ordering, ties and `None`;
-  - `test_mm_scale.py` and `tests/harness/test_klog.py` for the two
-    patterns.
-- **Feature row:** in `mm.toml`, naming the scenario, the nine ktests and
-  `cargo:lumen-proc`. The PR also needs a heavy run (`test_mm_scale`).
+  - `test_mm_scale.py` and `tests/harness/test_klog.py` for victim identity,
+    both kill patterns, and the writable fallback and INFO interfaces.
+- **Feature rows:** two rows in `mm.toml`, together naming the scenario,
+  ten ktests, harness tests and `cargo:lumen-proc`. Both name
+  `scenario:test_ktest::test_in_kernel_tests_pass` for the exact log checks. The PR also needs a heavy run (`test_mm_scale`).
 
 ##### B2 (#611, #613, #631): `mm` edge cases
 

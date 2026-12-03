@@ -324,6 +324,8 @@ tests = [
     "harness:test_klog::test_oom_kill_warning_fields_and_not_host_timed[*]",
     "harness:test_klog::test_oom_fallback_warning_is_exact_and_not_host_timed",
     "harness:test_mm_scale::test_capacity_kill_requires_kernel_oom[*]",
+    "scenario:test_ktest::test_in_kernel_tests_pass",
+    "harness:test_mm_scale::test_capacity_kill_checks_all_victims[*]",
 ]
 
 [[feature]]
@@ -336,4 +338,9 @@ tests = [
     "ktest:lumen_kernel::mm::oom::oom_writable_fault_results",
     "ktest:lumen_kernel::mm::oom::oom_reservation_failure_polls_for_teardown",
     "ktest:lumen_kernel::mm::oom::oom_kill_resumes_stopped_victim",
+    "scenario:test_ktest::test_in_kernel_tests_pass",
+    "ktest:lumen_kernel::linux::process::oom_candidate_matches_process_state",
+    "harness:test_klog::test_oom_exiting_info_fields[*]",
+    "harness:test_klog::test_oom_poll_info_fields",
+    "harness:test_klog::test_oom_writable_fallback_warning_is_exact_and_not_host_timed",
 ]

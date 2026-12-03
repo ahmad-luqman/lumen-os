@@ -16,16 +16,21 @@ KTEST_FIRST = (
 )
 
 
-# Deliberate OOM protocol warnings (#643), separate from host-timed warnings.
-# Four original kills, plus writable recovery, reservation polling and stopped victim.
-# One ring-3 fallback and one writable fallback; Dying emits no writable WARN.
-EXPECTED_OOM_WARNINGS = (
-    (klog.OOM_KILL_WARNING, 7),
+# Deliberate OOM protocol lines (#643), separate from host-timed warnings.
+# Kill WARNs: oom_kills_sharers_and_waits_for_teardown (1),
+# oom_recover_retries_and_falls_back (3), oom_writable_fault_results (1),
+# oom_reservation_failure_polls_for_teardown (2), oom_kill_resumes_stopped_victim (1).
+# Exiting INFOs: oom_exit_cleanup_does_not_wait_for_itself (0 sharers killed),
+# oom_recover_retries_and_falls_back (1), oom_writable_fault_results (0).
+# Poll INFOs: both oom_reservation_failure_polls_for_teardown iterations.
+# Fallbacks: oom_recover_retries_and_falls_back (ring-3) and
+# oom_writable_fault_results (writable); their Dying paths must stay silent.
+EXPECTED_OOM_LINES = (
+    (klog.OOM_KILL_WARNING, 8),
     (klog.OOM_FALLBACK_WARNING, 1),
-    (
-        r"WARN  mm: out of memory resolving a writable user fault at cr2 0x[0-9a-f]+; giving FaultIn::OutOfMemory$",
-        1,
-    ),
+    (klog.OOM_WRITABLE_FALLBACK_WARNING, 1),
+    (klog.OOM_EXITING_INFO, 3),
+    (klog.OOM_POLL_INFO, 2),
 )
 
 
@@ -205,10 +210,13 @@ def test_in_kernel_tests_pass(boot):
     assert "after a reset" not in out
     check_vfs_log_lines(out)
     check_held_back_lines(out)
-    for expected, count in EXPECTED_OOM_WARNINGS:
+    for expected, count in EXPECTED_OOM_LINES:
         assert len(re.findall(expected, out, re.MULTILINE)) == count, (
-            f"wrong OOM warning count: {expected}"
+            f"wrong OOM line count: {expected}"
         )
+    exiting = list(re.finditer(klog.OOM_EXITING_INFO, out, re.MULTILINE))
+    assert sorted(int(match["sharers"]) for match in exiting) == [0, 0, 1]
+    assert all(match["comm"] == "oom-victim" for match in exiting)
     # Issue #3: the trace cost per event is printed as a TAP diagnostic.
     assert re.search(r"^# trace: \d+ TSC ticks per event", out, re.MULTILINE), (
         "no trace cost diagnostic"
