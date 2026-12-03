@@ -1449,7 +1449,9 @@ reserves room in its queues so the timer never allocates.
   calls `lumen_exception_dispatch`.
 - **Vector map** (`arch/x86_64/idt.rs`): 0-31 CPU exceptions; 0x20-0x2f the
   8259 PICs, remapped there and masked (only a spurious IRQ 7 or 15 should
-  arrive); 0x30-0x3d unused (ktests raise 0x30 and 0x31); 0x3e the
+  arrive); 0x30-0x3c unused (ktests raise 0x30 and 0x31); 0x3d the
+  `MEMBARRIER` IPI (Wave A, "Between M10 and M11" in section 8), handled
+  lock-free (a fence, then an acknowledgement); 0x3e the
   `TLB_SHOOTDOWN` IPI (M8, B5), handled lock-free by `mm::tlb::on_shootdown_ipi`; 0x3f the `WAKEUP` IPI, whose handler also
   catches up a retired-stack TLB flush (section 4, "Other CPUs"); 0x40 the local APIC
   timer; 0x50 + n global system interrupt n (GSIs 0-63, up to 0x8f),
@@ -5371,7 +5373,8 @@ Lumen runs two kinds of user code:
   `futex_waitv`, the scheduler-policy calls, `signalfd*` and `times` make up
   `ENOSYS_BY_DECISION` in `tools/harness/lumen_harness/syscalls.py` ("Stays
   `-ENOSYS` in M8" / "Stays `-ENOSYS` (or refused) in M9" below; `sendmmsg`
-  and `recvmmsg` moved to implemented in #539). M7's, M8's and M9's handlers follow
+  and `recvmmsg` moved to implemented in #539; Wave A, "Between M10 and M11"
+  below, implements the membarrier, scheduler-policy and times calls). M7's, M8's and M9's handlers follow
   three rules:
   1. **Decode first.** An M7 or M8 arm decodes each register with
      `syscall/at.rs`'s `reg` into the handler's parameter type, as Linux
@@ -5779,7 +5782,7 @@ number, flag, errno and struct layout below from `linux-raw-sys`. In
 | 297 | `rt_tgsigqueueinfo(tgid, tid, sig, info)` | copy `info` first (`-EFAULT`); then `tgid`/`tid <= 0` gives `-EINVAL`; otherwise as `rt_sigqueueinfo`, to one thread | C5 |
 | 302 | `prlimit64(pid, res, new, old)` | M6's checks; a write to `RLIMIT_STACK` (`rlim_cur > rlim_max` `-EINVAL`) is kept and used by the next `execve` (its stack and argument budget, section 8). Since #435, `RLIMIT_NOFILE` and `RLIMIT_NPROC` writes are kept per process (inherited across `fork`, kept across `execve`) and enforced: `open`, `openat`, `pipe`, `pipe2` and `dup` return `-EMFILE` with no free fd below the soft limit; `dup2`/`dup3` to a target at or past it `-EBADF`; `fcntl(F_DUPFD*)` with `arg` at or past it `-EINVAL`; `poll`/`ppoll` with `nfds` past it `-EINVAL`; the kernel's own installs (`Stdio`, the fork and exec copies) aren't limited; and an `RLIMIT_NOFILE` hard limit above `MAX_FDS` (1024) is refused with `-EPERM`, as Linux refuses one above `nr_open`; `fork`, `vfork` and `clone` return `-EAGAIN` once the extant user tasks (processes other than init, non-leader threads, unreaped zombies) reach the soft `RLIMIT_NPROC`. Unlike Linux, which exempts uid 0 and tasks with `CAP_SYS_RESOURCE`/`CAP_SYS_ADMIN`, root is not exempt: Lumen has one uid, 0, and no capabilities, so an exemption would make the limit unenforceable (libc-test's `pthread_atfork-errno-clobber` sets it to 0 and expects `fork` to fail). Since M10 B3 (#598), all 16 resources are stored per process, any live process or thread id is accepted as `pid`, and `RLIMIT_AS`, `RLIMIT_DATA` and `RLIMIT_FSIZE` are enforced (`mremap` growth and `RLIMIT_MEMLOCK` helpers wired by B1 #596; `fallocate` helper wired by C2 #602; see "Resource limits (B3)" below). The census: gcc and g++ raise the stack to 64 MiB and `cc1`/`cc1plus` read it back | C12 |
 | 309 | `getcpu(cpu, node, cache)` | the current CPU's index and node 0 (either pointer may be `NULL`); with no vDSO, musl's `sched_getcpu` makes this syscall | C12 |
-| 324 | `membarrier(cmd, flags, cpu_id)` | **`-ENOSYS`**: musl registers `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` when it starts a thread, ignores the result, and its barrier falls back to signalling each thread (the census: git, pthread, vim over the pty); stays `-ENOSYS` in M9, whose census saw only that registration (cmd `0x10`) | — |
+| 324 | `membarrier(cmd, flags, cpu_id)` | **`-ENOSYS`**: musl registers `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` when it starts a thread, ignores the result, and its barrier falls back to signalling each thread (the census: git, pthread, vim over the pty); stays `-ENOSYS` in M9, whose census saw only that registration (cmd `0x10`); Wave A implements it ("Between M10 and M11" below) | — |
 
 **Changed M6 and M7 rows.** `read`, `write`, `readv`, `writev` (0, 1, 19,
 20) reach pipes, FIFOs and ttys (section 10): a blocking one interrupted
@@ -5811,7 +5814,8 @@ from #451's census) and keeps the rest. This list is
 B0's `ENOSYS_BY_DECISION`, and its census coverage check
 (`harness:test_syscalls::test_m8_table_covers_the_census`) fails if a
 census syscall is in neither `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS`
-nor that list.
+nor that list. Wave A ("Between M10 and M11" below) later implements the
+membarrier, scheduler-policy and times calls.
 
 - **M9 (Networking & async I/O):** designed in #450, the next
   subsection.
@@ -6190,7 +6194,8 @@ the rest:
   is never sent.
 
 This list is B0's `ENOSYS_BY_DECISION` change (the census coverage check
-is described under "B0's stubs").
+is described under "B0's stubs"). Wave A ("Between M10 and M11" below)
+later implements the membarrier, scheduler-policy and times calls.
 
 #### M10 runtimes: VM, signals, limits, pressure, inotify and splice (designed in #579)
 
@@ -6258,7 +6263,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - `sigcontext` is 256 bytes: `r8`–`r15`, `rdi`, `rsi`, `rbp`, `rbx`, `rdx`, `rax`, `rcx`, `rsp`, `rip`, `eflags`, `cs`/`gs`/`fs`/`ss` (u16 each), `err`, `trapno`, `oldmask`, `cr2`, an `fpstate` pointer and 8 reserved u64s.
   - `fpstate` points at a 64-byte-aligned XSAVE image with the `FP_XSTATE` magic when the CPU has XSAVE, otherwise the 512-byte FXSAVE image with zeroed `sw_reserved`.
 
-**Stays `-ENOSYS` in M10, and why.** `membarrier` and `clone3` are already in `ENOSYS_BY_DECISION` (`syscalls.py`). B0 adds `io_uring_*`, `pidfd_*`, `rseq`, `userfaultfd` and `pkey_*`. Each runtime probes the call and has a fallback. On Linux the calls succeeded (the census shows `io_uring_enter` ran 20 times), so the census can't show the fallback path. The fallbacks below are cited from the runtimes' sources, and D1–D3 confirm them on Lumen:
+**Stays `-ENOSYS` in M10, and why.** `membarrier` and `clone3` are already in `ENOSYS_BY_DECISION` (`syscalls.py`). B0 adds `io_uring_*`, `pidfd_*`, `rseq`, `userfaultfd` and `pkey_*`. Each runtime probes the call and has a fallback. On Linux the calls succeeded (the census shows `io_uring_enter` ran 20 times), so the census can't show the fallback path. The fallbacks below are cited from the runtimes' sources, and D1–D3 confirm them on Lumen. (Wave A, "Between M10 and M11" below, later implements the first of them.)
 - **`membarrier` (324):**
   - The census saw 19 calls of `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` (`0x10`), whose result musl ignores (M8's row).
   - It saw one `MEMBARRIER_CMD_PRIVATE_EXPEDITED` (`0x8`): musl's `__membarrier` after rust-cargo loaded a library with TLS. On `-ENOSYS` musl signals every thread instead (`src/linux/membarrier.c`), which M8 supports.
@@ -6522,21 +6527,43 @@ No D gate depends on B5: A3's fixtures exert no memory pressure, so the reclaim 
 
 The post-M10 gap review (ROADMAP, "Between M10 and M11") found small calls
 that real software or the gVisor gates reach. Some sit in
-`ENOSYS_BY_DECISION`; the others are not dispatched at all. Wave A
-implements them in one PR, after this section lands (the decision list is
-an interface). Each behaviour below was checked against Linux v6.12's
-source; a place where Lumen differs says so ("Lumen departs").
+`ENOSYS_BY_DECISION`; the others are not dispatched at all. This section
+lands first, because the decision list is an interface. Wave A then ships
+as two PRs on disjoint files, one writer each:
+- **A1 (#640), the syscalls:** every row of the table below except `prctl`,
+  plus the harness changes. Its test is
+  `scenario:test_linux_proc::test_post_m10_small_syscalls`.
+- **A2 (#628, #629, #632), the parent-death signal and procfs.** Its test
+  is `scenario:test_linux_proc::test_pdeathsig_and_procfs`, plus host
+  tests and the five gVisor xfail removals.
 
-**What changes in `syscalls.py`.** Wave A's PR moves `membarrier`, the
-seven scheduler-policy calls (142–148) and `times` out of
-`ENOSYS_BY_DECISION`, and adds every syscall in the table below to a new
-`PLANNED["post-M10"]` set. The new arms go in a `POST_M10_SYSCALLS` table
-appended in `kernel/src/linux/mod.rs`, like `M10_SYSCALLS`. The harness
-tests that pin `ENOSYS_BY_DECISION` change in the same PR:
-`test_m10_table_covers_the_census` holds the set exactly, and the M8/M9
-checks require it to share nothing with the implemented tables. The set
-goes from 25 names to 16: M8/M9's 14 minus the 9 Wave A takes, plus M10's
-11.
+Each behaviour below was checked against Linux v6.12's source. Where Lumen
+differs, the text says "Lumen departs".
+
+**What changes in the harness and the kernel tables (A1).**
+- **`syscalls.py`:** `membarrier`, the seven scheduler-policy calls
+  (142–148) and `times` leave `ENOSYS_BY_DECISION`. The set goes from 25
+  names to 16: Wave A takes 9 of M8/M9's 14, and M10's 11 stay. Every
+  syscall in the table below except `prctl` joins a new
+  `PLANNED["post-M10"]` set. `prctl` stays in `PLANNED["M8"]`, since Wave A
+  only adds two options to it.
+- **The new table:** the new arms go in a `POST_M10_SYSCALLS` table
+  appended in `kernel/src/linux/mod.rs`, after `M10_SYSCALLS`, with each
+  row tagged `(#640)`.
+- **Harness changes in the same PR:**
+  - `kernel_tables` learns the new table name: its `_TABLE` pattern and its
+    unread-table guard both match only `M<n>_SYSCALLS` today. A self-test
+    proves that renaming the table fails.
+  - The `set(tables)` assertions in the census tests widen to match.
+  - `classify` and the report know `post-M10`: a planned call that isn't
+    dispatched shows as `post-M10`, and a dispatched one as `implemented`.
+    After A1 the moved calls show as `implemented`.
+- **Tests that pin `ENOSYS_BY_DECISION`:** `test_m8_table_covers_the_census`
+  holds the set exactly. It, `test_m9_table_covers_the_census` and the
+  `classify` test stop expecting `membarrier` in it.
+- **Kernel mirrors:** `table_syscall_name`'s chain and `log_abi_summary`
+  take the new table, and `ENOSYS_BY_DECISION_NAMES` and its ktest shrink
+  to the 16.
 
 **Stays `-ENOSYS` (or refused) after Wave A, and why:**
 - **`-ENOSYS`:** `clone3`, `execveat`, `futex_waitv`, `signalfd` and
@@ -6547,90 +6574,283 @@ goes from 25 names to 16: M8/M9's 14 minus the 9 Wave A takes, plus M10's
   `PRIVATE_EXPEDITED` and `REGISTER_PRIVATE_EXPEDITED`. Lumen departs:
   Linux v6.12 serves `GLOBAL`, `GLOBAL_EXPEDITED`,
   `REGISTER_GLOBAL_EXPEDITED`, the `SYNC_CORE` pair, the `RSEQ` pair (with
-  `CONFIG_RSEQ`) and `GET_REGISTRATIONS`. No census calls them, and
-  `QUERY`'s mask tells a caller what is served (musl and the runtimes only
-  register and use the private expedited barrier).
+  `CONFIG_RSEQ`) and `GET_REGISTRATIONS`. No census calls them. `QUERY`'s
+  mask tells a caller what is served, and musl and the runtimes only
+  register and use the private expedited barrier.
 
-**The calls** (#640, beside #628, #629 and #632).
+**The calls** (#640, beside #628, #629 and #632). The module in brackets,
+under `kernel/src/linux/syscall/`, owns each handler.
 
 | Syscall | Wave A behaviour | Issue |
 |---|---|---|
-| `gettimeofday` (96) | `tv` from `CLOCK_REALTIME`, as `clock_gettime` reads it, then `tz` (when not null) gets `{0, 0}` (UTC, no DST); either may be null. Linux writes `tv` before it copies `tz`, so a bad `tz` returns `-EFAULT` with `tv` already written; Lumen does the same. This is the syscall path for callers that don't go through musl's `clock_gettime`; M12's vDSO later answers both in user space. | #640 |
-| `time` (201) | `CLOCK_REALTIME`'s seconds, also stored at `tloc` when it isn't null; `-EFAULT` on a bad `tloc`. | #640 |
-| `times` (100) | `struct tms` (four `clock_t`, 32 bytes): `tms_utime` and `tms_stime` from `getrusage(RUSAGE_SELF)`'s counts, `tms_cutime` and `tms_cstime` from `RUSAGE_CHILDREN`'s, in `AT_CLKTCK` units (USER_HZ, 100 per second, rounded down). `buf` may be null. Returns the time since boot in the same units, as Linux returns `jiffies_64_to_clock_t(get_jiffies_64())`. `-EFAULT` on a bad `buf`. | #640 |
-| `sched_setparam` (142), `sched_getparam` (143), `sched_setscheduler` (144), `sched_getscheduler` (145), `sched_get_priority_max` (146), `sched_get_priority_min` (147), `sched_rr_get_interval` (148) | Lumen has one policy, so it answers as Linux does for an unprivileged thread under `SCHED_OTHER` with `RLIMIT_RTPRIO` 0. `pid` 0 is the caller; a negative `pid` is `-EINVAL`; a `pid` naming no thread is `-ESRCH`. `sched_getscheduler` returns `SCHED_OTHER` (0); `sched_getparam` writes priority 0. `sched_setscheduler` accepts `SCHED_OTHER` at priority 0. Lumen departs: it accepts `SCHED_RESET_ON_FORK` or'd in but ignores it (Linux records it and `sched_getscheduler` reports it back). `SCHED_FIFO` and `SCHED_RR` are `-EPERM`. Lumen departs again: `SCHED_BATCH`, `SCHED_IDLE`, `SCHED_DEADLINE`, `SCHED_EXT` and unknown policies are `-EINVAL`, although Linux accepts BATCH and IDLE; no census call uses them. A non-zero priority under `SCHED_OTHER` is `-EINVAL`, and `sched_setparam` accepts priority 0 only. A null `param` is `-EINVAL`, a bad one `-EFAULT`. `sched_get_priority_max` and `min`, as Linux v6.12: `SCHED_FIFO` and `SCHED_RR` give 99 and 1; `SCHED_OTHER`, `BATCH`, `IDLE`, `DEADLINE` and `EXT` give 0; anything else is `-EINVAL`. `sched_rr_get_interval` writes the scheduler's slice to its `timespec`: `sched::SLICE_TICKS` ticks at `time::TICK_HZ`, which is 10 ms. | #640 |
-| `prctl` (157): `PR_SET_PDEATHSIG`, `PR_GET_PDEATHSIG` | See the parent-death signal below. Other unknown options still answer `-EINVAL`. | #628 |
-| `readahead` (187) | Linux's checks, then 0: `-EBADF` unless `fd` is open for reading (an `O_PATH` descriptor is `-EBADF`), and `-EINVAL` unless it is a regular file or a block device. It may fill the page cache; the tests check only the result. | #640 |
-| `fadvise64` (221) | `POSIX_FADV_NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`, `DONTNEED` and `NOREUSE` (0–5) answer 0 with no effect. Errors are checked in Linux's order: `-EBADF` for a bad or `O_PATH` descriptor, then `-ESPIPE` for a pipe or FIFO, then `-EINVAL` for a negative `len` or another advice. A socket, which has a mapping in Linux, answers 0. | #640 |
-| `syncfs` (306) | Writes back the filesystem `fd` lives on: its dirty page cache, the filesystem, then its block cache, as `vfs::sync_all` does for every mount. 0 on success; `-EBADF` for a bad or `O_PATH` descriptor; `-EIO` if the write-back failed. A filesystem with no backing store (`tmpfs`, `proc`, `devpts`, the `/dev` filesystem, pipes, sockets) answers 0. | #640 |
-| `membarrier` (324) | `flags` must be 0 (`-EINVAL`). `MEMBARRIER_CMD_QUERY` (0) returns the served commands, `PRIVATE_EXPEDITED` and `REGISTER_PRIVATE_EXPEDITED` (`0x18`). `REGISTER_PRIVATE_EXPEDITED` (`0x10`) marks the caller's address space registered and returns 0. `PRIVATE_EXPEDITED` (`0x8`) on an unregistered address space is `-EPERM`, as Linux. Otherwise it sends an IPI to every other CPU now running a thread of the caller's address space (the TLB shootdown's targeting, section 5) and waits for each to acknowledge before it returns 0. Taking the interrupt serializes that CPU, so every store it made before the IPI is visible to the caller afterwards. The registration belongs to the address space. `CLONE_VM` threads share it. `fork` copies it, since Linux's `dup_mm` copies `membarrier_state` with the rest of the `mm_struct`. `execve` clears it (`membarrier_exec_mmap`). Every census so far has called it (M10's list above). | #640 |
-| `close_range` (436) | Closes every open descriptor in `first..=last` (`last` clamped to the table's size). `CLOSE_RANGE_CLOEXEC` sets `FD_CLOEXEC` on them instead. `CLOSE_RANGE_UNSHARE` first gives the caller its own copy of a descriptor table shared through `CLONE_FILES`. `first > last` or another flag bit is `-EINVAL`. Each close is `close`'s: record locks, `epoll` registrations, and a pipe's or PTY's other end are woken as for `close`. | #640 |
+| `gettimeofday` (96) [`proc.rs`, beside `clock_gettime`] | `tv` from `CLOCK_REALTIME`, as `clock_gettime` reads it, then `tz` (when not null) gets `{0, 0}` (UTC, no DST); either may be null. Linux writes `tv` before it copies `tz`, so a bad `tz` returns `-EFAULT` with `tv` already written; Lumen does the same. This is the syscall path for callers that don't go through musl's `clock_gettime`. M12's vDSO later answers `gettimeofday`, `time` and `clock_gettime` in user space. | #640 |
+| `time` (201) [`proc.rs`] | `CLOCK_REALTIME`'s seconds, also stored at `tloc` when it isn't null; `-EFAULT` on a bad `tloc`. | #640 |
+| `times` (100) [`sys.rs`] | `struct tms` (four `clock_t`, 32 bytes): `tms_utime` and `tms_stime` from `getrusage(RUSAGE_SELF)`'s counts, `tms_cutime` and `tms_cstime` from `RUSAGE_CHILDREN`'s, in `AT_CLKTCK` units (USER_HZ, 100 per second, rounded down). `buf` may be null. `-EFAULT` on a bad `buf`. Returns the ticks since boot in the same units. Lumen departs: Linux returns `jiffies_64_to_clock_t(get_jiffies_64())`, and its jiffies start at `INITIAL_JIFFIES`, not 0. POSIX gives only differences a meaning, and the tests check only differences and floors. | #640 |
+| `sched_setparam` (142), `sched_getparam` (143), `sched_setscheduler` (144), `sched_getscheduler` (145), `sched_get_priority_max` (146), `sched_get_priority_min` (147), `sched_rr_get_interval` (148) [`sys.rs`, beside `sched_getaffinity`] | See "The scheduler-policy calls" below. | #640 |
+| `prctl` (157): `PR_SET_PDEATHSIG`, `PR_GET_PDEATHSIG` [`sys.rs`] | See the parent-death signal below. Options Lumen doesn't implement still answer `-EINVAL`. | #628 |
+| `readahead` (187) [`io.rs`] | Linux's checks, then 0. `-EBADF` unless `fd` is open for reading (an `O_PATH` descriptor is `-EBADF`). `-EINVAL` unless it is a regular file or a block device; procfs and tmpfs regular files qualify. `-EINVAL` when `count` is above `i64::MAX`, through Linux's `generic_fadvise` length check. It may fill the page cache; the tests check only the result. | #640 |
+| `fadvise64` (221) [`io.rs`] | `POSIX_FADV_NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`, `DONTNEED` and `NOREUSE` (0–5) answer 0 with no effect. Errors come in Linux's order: `-EBADF` for a bad or `O_PATH` descriptor, then `-ESPIPE` for a pipe or FIFO, then `-EINVAL` for a negative `len` or another advice. Every other descriptor answers 0: sockets, directories, devices, ttys, anonymous files and procfs, as Linux's no-op backing-device branch does. | #640 |
+| `syncfs` (306) [`io.rs`, beside `fsync`] | Writes back the filesystem `fd` lives on, found by the file's device among the mounts: its dirty page cache, the filesystem, then its block cache, as `vfs::sync_all` does for every mount. A descriptor whose device matches no mount answers 0: pipes, sockets, memfd and namespace files. So does a filesystem with no backing store (`tmpfs`, `procfs`, `devpts`, `devfs`). `-EBADF` for a bad or `O_PATH` descriptor. Otherwise it returns 0 or the first write-back error (`-EIO`, `-ENOSPC`). Lumen departs: Linux reports a write-back error once per descriptor, and only if it happened after the descriptor was opened (`errseq`). Lumen has no per-descriptor error state, so an errored ext4 volume (#349) answers `-EIO` on every call. A read-only mount answers 0. A ktest covers the `-EIO` path with the page cache's write-failure injection. | #640 |
+| `membarrier` (324) [`mem.rs`] | See "`membarrier`" below. | #640 |
+| `close_range` (436) [`fd.rs`] | See "`close_range`" below. | #640 |
 
-**The parent-death signal (#628).** `PR_SET_PDEATHSIG` stores a signal
-number on the calling *thread*: 0 clears it, and a number Linux's
-`valid_signal` refuses (past 64) is `-EINVAL`. `PR_GET_PDEATHSIG` writes
-it as an `int` to `arg2` (`-EFAULT` on a bad pointer).
-- `fork`, `vfork` and `clone` give the child 0 (Linux's `copy_process`).
-- `execve` keeps it, except for a set-ID binary, which clears it. Lumen
-  runs no set-ID binaries until M11's `setuid` family, so that clearing
-  arrives with M11.
+**The scheduler-policy calls.** Lumen has one policy, `SCHED_OTHER` at
+priority 0. A `pid` of 0 means the caller.
+- **`sched_setscheduler`** checks in Linux's order (`do_sched_setscheduler`,
+  then `__sched_setscheduler`):
+  1. a negative `policy` is `-EINVAL`;
+  2. a null `param` or a negative `pid` is `-EINVAL`;
+  3. a bad `param` pointer is `-EFAULT`;
+  4. a `pid` naming no thread is `-ESRCH`;
+  5. a policy Lumen doesn't serve is `-EINVAL` (see below);
+  6. a priority above 99 is `-EINVAL`;
+  7. a priority that doesn't fit the policy is `-EINVAL`: non-zero under
+     `SCHED_OTHER`, or 0 under `SCHED_FIFO` or `SCHED_RR`;
+  8. `SCHED_FIFO` and `SCHED_RR` at priority 1..99 are `-EPERM`.
+
+  `SCHED_OTHER` at priority 0 succeeds.
+- **Departures in `sched_setscheduler`:**
+  - **`-EPERM` is unconditional.** Lumen's uid is 0 and its default
+    `RLIMIT_RTPRIO` is unlimited, and Linux would accept a real-time policy
+    under either. Wave A doesn't change the rlimit defaults, so
+    `/proc/<pid>/limits` shows the live, unlimited value.
+  - **Policies refused:** `SCHED_BATCH`, `SCHED_IDLE`, `SCHED_EXT` and
+    unknown policies are `-EINVAL` (step 5), although Linux accepts BATCH
+    and IDLE; no census uses them. `SCHED_DEADLINE` is `-EINVAL` in Linux
+    too, because a `sched_param` carries no deadline.
+  - **`SCHED_RESET_ON_FORK`** or'd into the policy is accepted and
+    ignored; Linux records it and `sched_getscheduler` reports it back.
+- **The other calls:**
+  - `sched_setparam` uses the same order without the policy steps, so it
+    accepts priority 0 only.
+  - `sched_getparam`: a null `param` or a negative `pid` is `-EINVAL`, then
+    `-ESRCH`, then priority 0 is written (`-EFAULT` on a bad pointer).
+  - `sched_getscheduler`: a negative `pid` is `-EINVAL`, then `-ESRCH`,
+    then it returns `SCHED_OTHER` (0).
+  - `sched_get_priority_max` and `sched_get_priority_min`, as in Linux
+    v6.12: `SCHED_FIFO` and `SCHED_RR` give 99 and 1; `SCHED_OTHER`,
+    `BATCH`, `IDLE`, `DEADLINE` and `EXT` give 0; anything else is
+    `-EINVAL`.
+  - `sched_rr_get_interval`: a negative `pid` is `-EINVAL`, then `-ESRCH`,
+    then it writes the scheduler's slice to its `timespec`, `-EFAULT` on a
+    bad or null pointer. The slice is `sched::SLICE_TICKS` ticks at
+    `time::TICK_HZ`, which is 10 ms.
+
+**`membarrier`.**
+- **Arguments:** `flags` must be 0 (`-EINVAL`).
+  - `MEMBARRIER_CMD_QUERY` (0) returns the served commands,
+    `PRIVATE_EXPEDITED` and `REGISTER_PRIVATE_EXPEDITED` (`0x18`).
+  - `REGISTER_PRIVATE_EXPEDITED` (`0x10`) marks the caller's address space
+    registered and returns 0.
+  - `PRIVATE_EXPEDITED` (`0x8`) on an unregistered address space is
+    `-EPERM`, as in Linux.
+  - Once registered, `PRIVATE_EXPEDITED` never fails.
+- **The registration** is an `AtomicBool` on `AddressSpace`, beside
+  `active`. Only `REGISTER` sets it, and nothing clears it while the space
+  lives. `CLONE_VM` threads share it. `fork`'s copy of the space sets it
+  too, since Linux's `dup_mm` copies `membarrier_state` with the rest of
+  the `mm_struct`. `execve` starts a fresh space, so the registration is
+  cleared, as Linux's `membarrier_exec_mmap` does.
+- **The barrier** uses its own IPI, vector `0x3d` (`MEMBARRIER`, section
+  6's vector map), and not the TLB shootdown's board, which is taken under
+  the space's Lock 1 for the whole wait and always flushes. The caller:
+  1. holds no lock, issues a `SeqCst` fence, and reads
+     `AddressSpace::active` less its own CPU (exactly the CPUs that have
+     the space loaded, as section 5's shootdown targets);
+  2. sends `0x3d` to each, with interrupts left enabled;
+  3. waits for each target to acknowledge or to clear its bit in `active`,
+     as `shoot_down` does: it logs a WARN after 2 s, keeps waiting, and a
+     `SIGKILL` doesn't cut the wait short;
+  4. issues a `SeqCst` fence before returning 0.
+
+  The handler is lock-free: it issues a `SeqCst` fence, then acknowledges
+  with a Release store that the caller reads with Acquire. A CPU that
+  switches the space in after step 1 is covered by the switch's
+  `fetch_or` on `active` before its `CR3` write.
+- **Tests:** a ktest runs a thread of the space on another CPU and checks
+  that the target mask equals `active` less the caller's CPU, and that
+  the acknowledgement count went up. The scenario boots with `-smp 2`.
+- Every census so far has called `membarrier` (M10's list above).
+
+**`close_range`.**
+- **Arguments:** `first` and `last` are the low 32 bits of their
+  registers, unsigned. `close_range(3, ~0U, 0)`, which is what `closefrom`
+  sends, closes everything from 3 up. `last` is clamped to the table's
+  size. `first > last`, or any other flag bit, is `-EINVAL`.
+- **Closing:** under `Files::table`, every open descriptor in
+  `first..=last` is taken out of the table. The lock is released, then
+  `close`'s release runs on each file: record locks, `epoll`
+  registrations, and a pipe's or PTY's other end are woken as for
+  `close`. The call is not atomic against a sharer's concurrent `open` or
+  `dup`; as in Linux, a descriptor that lands in the range meanwhile may or
+  may not be closed.
+- **`CLOSE_RANGE_CLOEXEC`** sets `FD_CLOEXEC` on the descriptors in the
+  range instead of closing them.
+- **`CLOSE_RANGE_UNSHARE`:** when the table is shared through `CLONE_FILES`,
+  the caller gets its own copy without the range, as Linux's `dup_fd`
+  punches the hole. Nothing is closed in the shared table, and the other
+  sharers' descriptors, record locks and pipe ends are untouched. With an
+  unshared table, `UNSHARE` changes nothing. `UNSHARE` with `CLOEXEC`
+  copies every descriptor and marks the copies in the range.
+
+**The parent-death signal (#628, A2).**
+- **The setting:** `PR_SET_PDEATHSIG` stores a signal number on the calling
+  *thread*, as an atomic on the kernel `UserThread`. Only that thread sets
+  it; the creator's exit reads it under `PROCS`. 0 clears it. A number
+  Linux's `valid_signal` refuses (past 64) is `-EINVAL`.
+  `PR_GET_PDEATHSIG` writes it as an `int` to `arg2` (`-EFAULT` on a bad
+  pointer).
+- **Inheritance:** `fork`, `vfork` and `clone` give the child 0 (Linux's
+  `copy_process`). `execve` keeps it, except for a set-ID binary, which
+  clears it; so does a change of effective or filesystem IDs (Linux's
+  `commit_creds`). Lumen runs neither until M11's `setuid` family, so that
+  clearing arrives with M11.
 - **Who counts as the parent.** On Linux a child's `real_parent` is the
-  thread that created it. When that thread exits, `forget_original_parent`
-  reparents its children, possibly to another thread of the same group, so
-  the process can survive and still send the signal: Linux's well-known
-  edge. For each thread of each child that has a non-zero setting, it sends
-  that signal to the child's whole thread group (`group_send_sig_info`,
-  `PIDTYPE_TGID`). So a child whose threads each set one gets one signal
-  per thread.
+  thread that created it.
+  - When that thread exits, `forget_original_parent` reparents its
+    children to `find_alive_thread`: the oldest thread of the same group
+    that isn't exiting. If none is left, they go to a subreaper or init.
+  - For each thread of each child that has a non-zero setting, it then
+    sends that signal to the child's whole thread group
+    (`group_send_sig_info`, `PIDTYPE_TGID`). So a child whose threads each
+    set one gets one signal per thread.
+  - The process can survive and still send the signal: Linux's
+    well-known edge. Each hop signals again: when the adopting sibling
+    exits in turn, and once more when the last thread goes and the child
+    moves to init.
+  - The siginfo is Linux's `SEND_SIG_NOINFO`: `si_code` `SI_USER`,
+    `si_pid` the dying thread's tgid, `si_uid` its uid (0). Reparenting
+    happens before the send, so `getppid()` in the handler already shows
+    the new parent.
 - **New state.** Lumen's process tree records only the parent process
   today. Wave A adds the creating thread's tid to each child, in
-  `lumen-proc`'s model (host-tested) and its kernel mirror. When that
-  thread exits, Lumen reparents and sends the signals as Linux does, under
-  the process tree's lock, in the order the children were created.
+  `lumen-proc`'s model (host-tested) and its kernel mirror. `lumen-proc`'s
+  "Not modelled" list loses `PR_SET_PDEATHSIG`.
+  - **Invariant:** a child's creator tid always names a live thread of
+    its parent. It is updated in the same `PROCS` hold as
+    `unlink_thread`, `take_leader_tid` (a non-leader's `execve` re-keys
+    its tid to the pid, and its children follow) and `exit_in_tree`.
+  - **The new creator:** `lumen-proc` doesn't know whether the leader
+    thread is alive (`Proc.tids` leaves it out), so the kernel passes the
+    new creator in. It is the leader if it is alive, else the first live
+    thread in `tids` order. A child reparented to init gets init's tid.
+  - **Who sends:** the model returns the (child, signal) pairs to send,
+    and the kernel sends them in the same `PROCS` hold, as `send_process`
+    already does. A thread that isn't the last one does this in step 2 of
+    `take_current`. The last thread does it once, after `exit_in_tree`
+    succeeds; `exit_in_tree`'s `NoMem` retries send nothing.
+  - **`execve`'s sibling teardown** (`de_thread`) runs the same hook for
+    each sibling it ends.
 
-**procfs (#629, #632).**
+**procfs (#629, #632, A2).**
 - **`/proc/filesystems`** lists every filesystem type `/proc/mounts` can
-  name, one per line, in a fixed order: `nodev\t<name>` for a type with no
-  block device (`tmpfs`, `proc`, `devpts` and the `/dev` filesystem's
-  name), `\text4` for ext4.
-- **`/proc/<pid>/comm`** is the name of the task the node names, the one
-  `PR_SET_NAME` and `execve` set (at most 15 bytes), and a newline. A write
-  works as Linux's `comm_write`: at most 15 bytes are taken, a trailing
-  newline included (Linux doesn't strip it), and the write returns the full
-  count. A writer outside the task's thread group gets `-EINVAL`, and a
-  task that has gone gets `-ESRCH`.
-- **`/proc/<pid>/limits`** reflects the live rlimits (#598) in Linux's
-  layout: a heading line `Limit` / `Soft Limit` / `Hard Limit` / `Units` in
-  columns of 25, 20, 20 and 10 characters, then one row per resource in
-  `RLIMIT_*` order, with Linux's names ("Max cpu time", "Max file size",
-  ... "Max realtime timeout") and units (`seconds`, `bytes`, `processes`,
-  `files`, `locks`, `signals`, `us`, blank where Linux leaves it blank).
-  `RLIM64_INFINITY` prints as `unlimited`. Reading after
-  `setrlimit`/`prlimit64` shows the new values. The implementing PR pins
-  the exact text against Linux's `proc_pid_limits` in a host test.
-- **Stable identity:** a procfs node keeps one inode, and one watch
-  identity, for as long as what it names exists. Looking up the same
-  `/proc/filesystems` or `/proc/<pid>/comm` twice gives the same inode
-  number and the same inotify watch descriptor (#629: today each lookup
-  spawns a fresh lock id). Reading one sends `IN_OPEN`, `IN_ACCESS` and
-  `IN_CLOSE_NOWRITE` to its watches.
+  name, as `FileSystem::name()` spells it, one per line in this fixed
+  order: `\text4`, then `nodev\ttmpfs`, `nodev\tprocfs`, `nodev\tdevpts`
+  and `nodev\tdevfs`. Lumen departs: Linux's names are `proc` and
+  `devtmpfs`, but Lumen's file must agree with its own `/proc/mounts`. A
+  host test or ktest pins the exact text.
+- **`/proc/<pid>/comm`** (mode 0644) is the name of the process's leader
+  thread (tid equal to pid), the one `PR_SET_NAME` and `execve` set (at
+  most 15 bytes), and a newline.
+  - When the leader thread exits while siblings live, and while the
+    process is a zombie, its name is kept on the `Process`, as
+    `exited_leader_nice` keeps its nice value. `/proc/<tid>` for a
+    non-leader stays `-ENOENT` until task directories exist.
+  - A write works as Linux's `comm_write`. At most 15 bytes are taken, a
+    trailing newline included (Linux doesn't strip it). A 0-byte write
+    sets the empty name. The file offset is ignored, and the write returns
+    the full count.
+  - Write errors come in Linux's order: `-EFAULT` for a bad buffer, then
+    `-ESRCH` for a reaped task, then `-EINVAL` for a writer outside the
+    task's thread group.
+  - A read through a descriptor held after the process is reaped is
+    `-ESRCH`.
+  - A write sends `IN_MODIFY` to its watches.
+- **`/proc/<pid>/limits`** (mode 0444) reflects the live rlimits (#598),
+  through `Process::rlimit`, in Linux's layout (`proc_pid_limits`):
+  - The heading is `"%-25s %-20s %-20s %-10s\n"` with `Limit`,
+    `Soft Limit`, `Hard Limit` and `Units`.
+  - Then one row per resource, in `RLIMIT_*` order: the name as
+    `"%-25s "`, each limit as `"%-20s "` (`unlimited` for
+    `RLIM64_INFINITY`) or `"%-20lu "`, then the unit as `"%-10s"` and
+    `\n`. A row with no unit ends after the hard limit's trailing space,
+    with `\n`.
+  - Names and units are Linux's: "Max cpu time" ... "Max realtime
+    timeout"; `seconds`, `bytes`, `processes`, `files`, `locks`, `signals`,
+    `us`, or none.
+  - Reading after `setrlimit` or `prlimit64` shows the new values. A
+    zombie shows its last limits, and a read through a descriptor held
+    after the process is reaped is `-ESRCH`. A host test pins the exact
+    text.
+- `comm` and `limits` join `/proc/<pid>`'s directory listings.
+- **Stable identity.** Inode numbers are already stable (`pid_ino` and the
+  fixed files' numbers). What changes on every lookup today is the inode's
+  `lock_id` (#629). Inotify keys a watch on it, and it must stay globally
+  unique, because it is Lock 4's ordering key.
+  - **The cache:** procfs keeps its inodes in a cache of `Weak` references
+    keyed by `ProcKind`, under a short-held leaf lock, never taken under
+    another procfs or VFS lock. A lookup returns the live inode when there
+    is one, so its `lock_id`, its inode number and its watches stay the
+    same.
+  - **Lifetime:** reaping a pid prunes its entries, so a reused pid gets
+    fresh nodes. The fixed files are strong singletons.
+  - **Scope:** the fixed files and the per-pid regular files.
+    Directories and `fd/<n>` links keep today's behaviour.
+  - **Events:** opening and reading a node sends `IN_OPEN`, `IN_ACCESS`
+    and `IN_CLOSE_NOWRITE` to its watches.
 
-**Tests (ROADMAP's exit criteria):**
-- `scenario:test_linux_proc::test_post_m10_small_syscalls` runs a static
-  test binary in `tools/linux-m8/` (a new mode) through every row above,
-  each error case included, plus the parent-death signal (including the
-  creating thread exiting while its process lives on) and the three procfs
-  files.
-- The gVisor mm/signal gate drops the cases Wave A fixes from
+**Tests (ROADMAP's exit criteria).** No test asserts a timing ceiling:
+- **`times` and `gettimeofday`:** only floors and differences, such as
+  `clock_gettime` before ≤ `gettimeofday` ≤ `clock_gettime` after.
+- **The parent-death signal:** waits with a blocking `sigwaitinfo`, never
+  a sleep.
+
+**A1's tests:**
+- **`scenario:test_linux_proc::test_post_m10_small_syscalls`** runs a
+  static test binary in `tools/linux-m8/` (a new mode), under `-smp 2`,
+  through every A1 row above, each error case included. It also covers:
+  - `membarrier`: `QUERY` gives `0x18`; `-EPERM` before registering and 0
+    after; a forked child succeeds without registering; after `execve` the
+    call is `-EPERM` again; a non-zero `flags` and the `GLOBAL` command
+    are `-EINVAL`;
+  - `close_range`: after `CLOEXEC` a descriptor is still open with
+    `F_GETFD` showing `FD_CLOEXEC`, and it is gone after `execve`;
+    `UNSHARE` from a `CLONE_FILES` thread leaves the sibling's descriptor
+    open; `close_range(3, ~0U, 0)` succeeds; closing a pipe's write end
+    gives its reader EOF.
+- **Ktests:** the `membarrier` target-mask ktest above, and `syncfs`'s
+  `-EIO` through write-failure injection.
+- **Harness:** the `ENOSYS_BY_DECISION` checks above.
+
+**A2's tests:**
+- **`scenario:test_linux_proc::test_pdeathsig_and_procfs`** covers:
+  - **the signal**, with distinct real-time signals: a sibling that didn't
+    create the child exits first and nothing arrives; the creator exits
+    and exactly one signal arrives; a child with two threads that each set
+    a signal receives both; `PR_GET_PDEATHSIG` in a forked child reads 0;
+    the setting survives `execve`; 65 is `-EINVAL`; a bad `arg2` is
+    `-EFAULT`;
+  - **the procfs files and identity**, repeating the gVisor kernfs checks
+    because the gVisor mm suite runs only under `make test-heavy`. On
+    `/proc/filesystems`, `/proc/self/comm` and `/proc/self/limits`:
+    `st_ino` is equal across two lookups, a second `inotify_add_watch`
+    gives the same descriptor, and a read then close sends `IN_OPEN`,
+    `IN_ACCESS` and `IN_CLOSE_NOWRITE`.
+  - **`comm` writes:** 15 bytes with the newline kept, the full count
+    returned, and `-EINVAL` from another thread group.
+- **Host tests:** the creator-tid model in `lumen-proc` (reparent to the
+  oldest live sibling, signal pairs per hop), and the exact text of
+  `/proc/<pid>/limits` and `/proc/filesystems`.
+- **The gVisor mm/signal gate** drops the cases A2 fixes from
   `tests/conformance/gvisor-mm-xfail.txt`. `test_gvisor_mm_suite` fails
   while a listed case passes, so each fix must remove its line:
-  `inotify_test:Inotify.Exec` (#628), `Inotify.KernfsBasic` and
-  `Inotify.KernfsDynamicFileAcrossSave` (#629),
-  `rlimits_test:RlimitTest.ParseProcPidLimits` and
-  `RlimitTest.SetRlimitHigher` (#632).
-- Wave A's harness checks: `test_m10_table_covers_the_census` with the
-  smaller `ENOSYS_BY_DECISION`, and the report classifying the moved calls
-  as `post-M10`.
+  - `inotify_test:Inotify.Exec` (#628);
+  - `Inotify.KernfsBasic` and `Inotify.KernfsDynamicFileAcrossSave`
+    (#629);
+  - `rlimits_test:RlimitTest.ParseProcPidLimits` and
+    `RlimitTest.SetRlimitHigher` (#632).
+
+  The suite is heavy, so A2's PR needs a heavy run on KVM.
 
 ### ELF64 loader and initial stack (static M6 built #234/#237; dynamic `PT_INTERP` loader built #255, designed in #246; `dlopen` through ld-musl's file `mmap` built #255, M7)
 

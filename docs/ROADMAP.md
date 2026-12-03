@@ -328,13 +328,15 @@ milestone.
 The post-M10 gap review (on `47e9ebf4`: 196 of 382 x86-64 syscalls
 dispatched; the M8, M9 and M10 censuses 99.99% covered; gVisor sockets
 7,802/8,031 and mm/signal 479/498) found small gaps that real software or the
-gVisor gates hit. Two waves close them before M11 starts, one PR each. Wave A
-changes `ENOSYS_BY_DECISION`, an interface, so its own PR first updates
-ARCHITECTURE section 8's "Stays `-ENOSYS`" list.
+gVisor gates hit. Two waves close them before M11 starts. Wave A
+changes `ENOSYS_BY_DECISION`, an interface, so a design PR (#639) first adds
+section 8's Wave A subsection, with its "Stays `-ENOSYS` after Wave A" list.
+Wave A then ships as two PRs on disjoint files: A1 (#640) the syscalls, A2
+(#628, #629, #632) the parent-death signal and procfs.
 
 | Feature | Exit criteria (tests) |
 |---|---|
-| Wave A, small syscalls and procfs: `prctl(PR_SET_PDEATHSIG)` and parent-death signal delivery (#628), `/proc/filesystems` and `/proc/<pid>/comm` (#629), `/proc/<pid>/limits` from the live rlimits (#632), `fadvise64` and `readahead` (accepted advice, 0), the `sched_*` policy calls answering `SCHED_OTHER` at priority 0 (real-time policies refused), `times` (from `getrusage`'s counts), `close_range`, `syncfs`, `membarrier` (`MEMBARRIER_CMD_QUERY` and the private expedited commands; every census so far has called it), `gettimeofday` and `time` | `scenario:test_linux_proc::test_post_m10_small_syscalls`; `inotify_test:Inotify.Exec`, `Inotify.KernfsBasic`, `Inotify.KernfsDynamicFileAcrossSave`, `rlimits_test:RlimitTest.ParseProcPidLimits` and `RlimitTest.SetRlimitHigher` leave `tests/conformance/gvisor-mm-xfail.txt` (`scenario:test_conformance::test_gvisor_mm_suite` fails on a listed case that passes) |
+| Wave A, small syscalls and procfs: `prctl(PR_SET_PDEATHSIG)` and parent-death signal delivery (#628), `/proc/filesystems` and `/proc/<pid>/comm` (#629), `/proc/<pid>/limits` from the live rlimits (#632), `fadvise64` and `readahead` (accepted advice, 0), the `sched_*` policy calls answering `SCHED_OTHER` at priority 0 (real-time policies refused), `times` (from `getrusage`'s counts), `close_range`, `syncfs`, `membarrier` (`MEMBARRIER_CMD_QUERY` and the private expedited commands; every census so far has called it), `gettimeofday` and `time` | `scenario:test_linux_proc::test_post_m10_small_syscalls` (A1) and `scenario:test_linux_proc::test_pdeathsig_and_procfs` (A2); `inotify_test:Inotify.Exec`, `Inotify.KernfsBasic`, `Inotify.KernfsDynamicFileAcrossSave`, `rlimits_test:RlimitTest.ParseProcPidLimits` and `RlimitTest.SetRlimitHigher` leave `tests/conformance/gvisor-mm-xfail.txt` (`scenario:test_conformance::test_gvisor_mm_suite` fails on a listed case that passes) |
 | Wave B, robustness and M10's leftovers: the OOM kill picks the process with the largest resident set (not the one whose fault found no frame) and logs the victim and its size; M10's edge cases #611, #613, #619, #620, #631, #633 (and #622 if small) | `scenario:test_linux_vm::test_oom_kills_largest_process` (a small guest, a growing allocator beside an idle shell: the allocator dies, the shell answers); each issue's own test; the #631 and #633 cases leave `gvisor-mm-xfail.txt` |
 
 ## M11: Lumen integration (desktop, capabilities, snapshots, X-ray, Claude)
