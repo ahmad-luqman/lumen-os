@@ -5327,7 +5327,7 @@ timers, allocation bounds and readiness wakes using made-up time.
 QEMU; real-hardware drivers (NVMe, AHCI, xHCI HID, a common NIC) in M12
 behind the same traits.
 
-## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #644; capability namespaces M11)
+## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645; capability namespaces M11)
 
 Lumen runs two kinds of user code:
 
@@ -5342,7 +5342,7 @@ Lumen runs two kinds of user code:
    namespaces and network allowlists, preserving Principle 2 (no ambient
    authority for agents) without requiring custom `libc` or runtime forks.
 
-### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450; M10 designed in #579; Wave A designed in #639; Wave B designed in #644)
+### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450; M10 designed in #579; Wave A designed in #639; Wave B designed in #645)
 
 - **Register convention:** identical to Linux x86-64. Syscall number in `rax`;
   up to 6 arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` (`r10` replaces
@@ -11742,7 +11742,7 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     objects that fit within already mapped capacity; a loader ktest also
     checks exact live heap bytes after teardown.
 
-### Global lock ordering (M7–M10; M8's locks designed in #336, M9's in #450, M10's in #579, Wave B's in #644)
+### Global lock ordering (M7–M10; M8's locks designed in #336, M9's in #450, M10's in #579, Wave B's in #645)
 
 Every lock in the VM/storage/VFS stack, M8's process, signal and IPC
 locks, and M9's socket and epoll locks, obeys a strict acyclic total
