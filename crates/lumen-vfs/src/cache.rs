@@ -620,6 +620,8 @@ impl DentryCache {
     }
 
     /// Insert or update a dentry mapping. Never caches `.`, `..`, or empty names.
+    /// Skips insertion if the eviction queue cannot grow; the resolved inode
+    /// remains usable without a cached name.
     pub fn insert(&mut self, parent_dev: DevId, parent_ino: Ino, name: &[u8], target: DentryTarget) {
         if self.max_entries == 0 || name == b"." || name == b".." || name.is_empty() {
             return;
@@ -640,6 +642,11 @@ impl DentryCache {
         }
         if self.order.len() >= self.max_entries.saturating_mul(2) {
             self.compact_order();
+        }
+        // Cache publication must not abort a successful lookup when this
+        // potentially large queue allocation fails (including during exec).
+        if self.order.try_reserve(1).is_err() {
+            return;
         }
         let gen_id = self.next_gen;
         self.next_gen = self.next_gen.wrapping_add(1);

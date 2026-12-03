@@ -792,7 +792,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `PipeInode` for anonymous `pipefs` on dev 0:6, `FifoSlot` and
   `open_fifo` for ext4/tmpfs FIFOs; Wave B B3 #633 uses page-slot
   writability for poll, writer waits and resize, with `SpliceSource` carrying
-  page alignment to `splice_core` and slot-preserving splice/tee transfers);
+  page alignment to `splice_core` and slot-preserving splice/tee transfers;
+  `pipe_page_cells_and_descriptions_release_heap` checks that resizing and
+  dropping both ends returns all live heap allocations, including unread cells);
   `linux/evfd.rs` (M9 B6, #477: `EventFd` over `SpinLock<EventCounter>` with
   `readers_seq`/`writers_seq`, `readers`/`writers` `WaitQueue`s and
   `KernelPollHead`, and `TimerFd` over `SpinLock<TimerCount>` on `TimerClock`
@@ -1374,7 +1376,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   mount with its filesystem; `InodeCache` dropping no inode under Lock 9,
   handing back each one it lets go, `Released`, #320, and keeping removed
   directories' parents for `..`, `record_removed_dir`/`removed_dir_parent`,
-  #318), `OpenFile` (its inode,
+  #318; B3 integration #619/#633: `DentryCache::insert` reserves eviction-queue
+  growth fallibly and skips caching on failure, preserving the resolved inode;
+  `tests/dentry_oom.rs` forces the 40 KiB growth failure seen under exec's
+  allocation-refusal seam and checks recovery, FIFO eviction and invalidation), `OpenFile` (its inode,
   `inode()`, read from its `OpenGuard`, #264; M7's `inc_fd_ref`/`dec_fd_ref`)
   and the `FdTable` (`MAX_FDS` fds; `reserve`/`install`/`cancel`,
   `FdReservation`, `try_preallocated`, `src/tests/hazards.rs`, #379, #381;

@@ -1321,6 +1321,29 @@ pub fn new_pipe(nonblock: bool) -> Result<(KernelFile, KernelFile), u32> {
 }
 
 crate::ktest!(
+    fn pipe_page_cells_and_descriptions_release_heap() {
+        use crate::{kassert, kassert_eq};
+        let before = crate::mm::heap::stats();
+        let (reader, writer) = new_pipe(true).map_err(|_| "pipe pair")?;
+        let pipe = writer.pipe().ok_or("pipe")?;
+        let weak = Arc::downgrade(pipe);
+        kassert_eq!(pipe.set_capacity(131072), Ok(131072));
+        kassert_eq!(pipe.write_partial_bytes(b"unread", true), Ok(6));
+        kassert_eq!(pipe.set_capacity(4096), Ok(4096));
+        drop(reader);
+        kassert_eq!(pipe.end_counts(), (0, 1));
+        drop(writer);
+        kassert!(weak.upgrade().is_none());
+        drop(weak);
+        let after = crate::mm::heap::stats();
+        // The heap may keep mapped free pages after growth. Live allocations,
+        // including unread cells and both descriptions, must all be returned.
+        kassert_eq!((after.used, after.live), (before.used, before.live));
+        Ok(())
+    }
+);
+
+crate::ktest!(
     fn splice_commit_and_tee_preserve_unaccepted_bytes() {
         use crate::{kassert, kassert_eq};
         let src = PipeObject::new_pipe().map_err(|_| "source")?;

@@ -667,3 +667,8 @@ tests = [
     "scenario:test_linux_io::test_pipes_and_poll",
     "scenario:test_linux_io::test_splice_tee_sendfile_copy_file_range",
 ]
+
+[[feature]]
+name = "Wave B B3 integration (#619, #633): failed dentry eviction-queue growth skips caching without aborting exec; pipe cells and descriptions release their heap allocations"
+milestone = "post-M10"
+tests = ["cargo:lumen-vfs", "ktest:lumen_kernel::linux::exec::streaming_exec_keeps_sources_and_uses_sized_stack", "ktest:lumen_kernel::linux::pipe::pipe_page_cells_and_descriptions_release_heap"]
