@@ -310,3 +310,37 @@ tests = [
     "scenario:test_apps::test_editor_a_key_costs_a_fraction_of_a_full_repaint",
     "scenario:test_apps::test_a_tree_the_sdk_cant_publish_answers_failed",
 ]
+
+[[feature]]
+name = "OOM selects the largest resident plus page-table footprint, kills sharers, and retries after teardown (#643)"
+milestone = "M10"
+tests = [
+    "cargo:lumen-proc",
+    "ktest:lumen_kernel::mm::oom::oom_choose_victim_over_made_up_scores",
+    "ktest:lumen_kernel::mm::user_vm::oom_rss_counter_matches_statm",
+    "ktest:lumen_kernel::mm::oom::oom_kills_sharers_and_waits_for_teardown",
+    "ktest:lumen_kernel::mm::oom::oom_recover_retries_and_falls_back",
+    "scenario:test_linux_vm::test_oom_kills_largest_process",
+    "harness:test_klog::test_oom_kill_warning_fields_and_not_host_timed[*]",
+    "harness:test_klog::test_oom_fallback_warning_is_exact_and_not_host_timed",
+    "harness:test_mm_scale::test_capacity_kill_requires_kernel_oom[*]",
+    "scenario:test_ktest::test_in_kernel_tests_pass",
+    "harness:test_mm_scale::test_capacity_kill_checks_all_victims[*]",
+]
+
+[[feature]]
+name = "OOM recovery retries before killing, polls failed reservations, and handles exit cleanup and stopped victims (#643)"
+milestone = "M10"
+tests = [
+    "cargo:lumen-proc",
+    "ktest:lumen_kernel::mm::oom::oom_initial_retry_avoids_another_victim",
+    "ktest:lumen_kernel::mm::oom::oom_exit_cleanup_does_not_wait_for_itself",
+    "ktest:lumen_kernel::mm::oom::oom_writable_fault_results",
+    "ktest:lumen_kernel::mm::oom::oom_reservation_failure_polls_for_teardown",
+    "ktest:lumen_kernel::mm::oom::oom_kill_resumes_stopped_victim",
+    "scenario:test_ktest::test_in_kernel_tests_pass",
+    "ktest:lumen_kernel::linux::process::oom_candidate_matches_process_state",
+    "harness:test_klog::test_oom_exiting_info_fields[*]",
+    "harness:test_klog::test_oom_poll_info_fields",
+    "harness:test_klog::test_oom_writable_fallback_warning_is_exact_and_not_host_timed",
+]

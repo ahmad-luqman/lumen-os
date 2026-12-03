@@ -311,6 +311,11 @@ pub(crate) struct TaskName {
     bytes: [u8; 16],
 }
 impl TaskName {
+    /// Sanitized display snapshot, including for a retained exited leader comm.
+    pub(crate) fn display(self) -> ThreadName {
+        self.display
+    }
+
     /// At most fifteen raw comm bytes, NUL-terminated and zero-padded,
     /// with a separately sanitized display name, without allocating.
     /// Each invalid UTF-8 sequence displays as `?`.
@@ -2586,7 +2591,47 @@ impl WaitQueue {
     }
 }
 
+/// Completion of a killable wait without a deadline.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillableWake {
+    /// The readiness predicate is true.
+    Woken,
+    /// A fatal signal or group exit interrupted the wait.
+    Killed,
+}
+
+#[cfg(feature = "ktest")]
+static FAIL_WAIT_RESERVE: AtomicBool = AtomicBool::new(false);
+
+/// Fail only the reserving wait entry, without denying unrelated allocations.
+#[cfg(feature = "ktest")]
+#[must_use]
+pub(crate) fn fail_wait_reservation() -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FAIL_WAIT_RESERVE.store(self.0, Ordering::SeqCst);
+        }
+    }
+    Restore(FAIL_WAIT_RESERVE.swap(true, Ordering::SeqCst))
+}
+
 impl WaitQueue<true> {
+    /// Wait killably with fallible queue growth. Reservation and enqueue share
+    /// one lock hold, so concurrent waiters cannot consume each other's slot.
+    /// No deadline; readiness reads only atomics, as for wait_killable.
+    pub fn wait_killable_reserving(
+        &self,
+        ready: impl FnMut() -> bool,
+    ) -> Result<KillableWake, alloc::collections::TryReserveError> {
+        self.block_reserving(WaitKind::Killable, None, ready, true).map(|wake| match wake {
+            Wake::Woken => KillableWake::Woken,
+            Wake::Interrupted => KillableWake::Killed,
+            Wake::TimedOut => unreachable!("a wait without a deadline cannot time out"),
+        })
+    }
+
     pub const fn new_retained() -> Self {
         WaitQueue { waiters: SpinLock::new(VecDeque::new()) }
     }
@@ -2661,9 +2706,25 @@ impl<const RETAIN: bool> WaitQueue<RETAIN> {
         self.block(WaitKind::Killable, deadline, ready)
     }
 
+    /// Whether a test's thread is enqueued here and actually blocked.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn has_blocked_waiter(&self, thread: &Thread) -> bool {
+        self.waiters.lock().iter().any(|t| core::ptr::eq(t.as_ref(), thread) && t.state() == State::Blocked)
+    }
+
     /// Every wait: block, as `kind` says, until `ready()`, `deadline` or
     /// what interrupts a wait of that kind.
-    fn block(&self, kind: WaitKind, deadline: Option<u64>, mut ready: impl FnMut() -> bool) -> Wake {
+    fn block(&self, kind: WaitKind, deadline: Option<u64>, ready: impl FnMut() -> bool) -> Wake {
+        self.block_reserving(kind, deadline, ready, false).expect("infallible wait")
+    }
+
+    fn block_reserving(
+        &self,
+        kind: WaitKind,
+        deadline: Option<u64>,
+        mut ready: impl FnMut() -> bool,
+        reserve: bool,
+    ) -> Result<Wake, alloc::collections::TryReserveError> {
         if !can_block() {
             // Or halt for another CPU's crash report (#106).
             crate::crash::halt_if_stopping_elsewhere();
@@ -2687,7 +2748,19 @@ impl<const RETAIN: bool> WaitQueue<RETAIN> {
                 if let Some(answer) = answer {
                     drop(waiters);
                     arch::irq::restore(were_on);
-                    return answer;
+                    return Ok(answer);
+                }
+                let additional = 1;
+                #[cfg(feature = "ktest")]
+                let additional = if reserve && FAIL_WAIT_RESERVE.load(Ordering::SeqCst) {
+                    usize::MAX // Guaranteed capacity overflow, without allocating.
+                } else {
+                    additional
+                };
+                if reserve && let Err(error) = waiters.try_reserve(additional) {
+                    drop(waiters);
+                    arch::irq::restore(were_on);
+                    return Err(error);
                 }
                 // On the queue first, before the run queue's lock: pushing
                 // may allocate, and that lock is kept short (the timer

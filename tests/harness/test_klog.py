@@ -9,6 +9,11 @@ from lumen_harness.klog import (
     HELD_BACK,
     HOLDING,
     HOST_TIMED,
+    OOM_EXITING_INFO,
+    OOM_FALLBACK_WARNING,
+    OOM_KILL_WARNING,
+    OOM_POLL_INFO,
+    OOM_WRITABLE_FALLBACK_WARNING,
     UNDERRUNS,
     is_host_timed,
     unexpected_warnings,
@@ -137,3 +142,69 @@ def test_held_back_lines_are_read_and_a_summarys_copy_is_no_log_line():
     assert HELD_BACK.search(
         "ok 9 - x\nlumen> [    1.000000] INFO  klog: 2 more held back, the last: WARN  a: b\n"
     )
+
+
+@pytest.mark.parametrize("comm", ["big", "", "name ) ( space", "é?odd"])
+def test_oom_kill_warning_fields_and_not_host_timed(comm):
+    line = f"WARN  mm: out of memory: killed pid 42 ({comm}) rss 8192 kB, faulting pid 43"
+    found = re.fullmatch(OOM_KILL_WARNING, line)
+    assert found and found.groupdict() == {
+        "victim": "42",
+        "comm": comm,
+        "kb": "8192",
+        "faulter": "43",
+    }
+    stamped = f"[    1.000000] {line}"
+    assert unexpected_warnings(stamped + "\n", accel="tcg") == [stamped]
+    assert not re.search(OOM_FALLBACK_WARNING, line)
+    assert not re.search(OOM_KILL_WARNING, line + " extra")
+    assert not re.search(OOM_KILL_WARNING, line.replace("WARN  mm:", "ERROR mm:"))
+
+
+def test_oom_fallback_warning_is_exact_and_not_host_timed():
+    line = (
+        "WARN  mm: pid 42: out of memory resolving a user page fault at cr2 0x123 "
+        "(rip 0x456); ending the process"
+    )
+    assert re.fullmatch(OOM_FALLBACK_WARNING, line)
+    assert not re.search(OOM_KILL_WARNING, line)
+    assert not re.search(OOM_FALLBACK_WARNING, line + " extra")
+    assert not re.search(OOM_FALLBACK_WARNING, line.replace("user page", "kernel user copy's"))
+    stamped = f"[    1.000000] {line}"
+    assert unexpected_warnings(stamped + "\n", accel="tcg") == [stamped]
+
+
+@pytest.mark.parametrize("sharers", [0, 1, 2])
+def test_oom_exiting_info_fields(sharers):
+    line = (
+        "INFO  mm: out of memory: waiting for exiting pid 42 (oom-victim), "
+        f"faulting pid 43, killed {sharers} sharing processes"
+    )
+    found = re.fullmatch(OOM_EXITING_INFO, line)
+    assert found and found.groupdict() == {
+        "victim": "42",
+        "comm": "oom-victim",
+        "faulter": "43",
+        "sharers": str(sharers),
+    }
+    assert not re.search(OOM_EXITING_INFO, line + " extra")
+    assert not re.search(OOM_EXITING_INFO, line.replace("INFO ", "WARN "))
+
+
+def test_oom_poll_info_fields():
+    line = "INFO  mm: out of memory: no room to queue pid 43's wait; polling for teardown"
+    found = re.fullmatch(OOM_POLL_INFO, line)
+    assert found and found.groupdict() == {"faulter": "43"}
+    assert not re.search(OOM_POLL_INFO, line + " extra")
+    assert not re.search(OOM_POLL_INFO, line.replace("INFO ", "WARN "))
+
+
+def test_oom_writable_fallback_warning_is_exact_and_not_host_timed():
+    line = (
+        "WARN  mm: out of memory resolving a writable user fault at cr2 0x123; "
+        "giving FaultIn::OutOfMemory"
+    )
+    assert re.fullmatch(OOM_WRITABLE_FALLBACK_WARNING, line)
+    assert not re.search(OOM_WRITABLE_FALLBACK_WARNING, line + " extra")
+    stamped = f"[    1.000000] {line}"
+    assert unexpected_warnings(stamped + "\n", accel="tcg") == [stamped]

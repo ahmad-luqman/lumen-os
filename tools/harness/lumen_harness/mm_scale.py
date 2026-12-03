@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 
 from lumen_harness.crash import BEGIN
+from lumen_harness.klog import OOM_FALLBACK_WARNING, OOM_KILL_WARNING
 from lumen_harness.shell import split_logs
 
 MIB = 1024**2
@@ -104,6 +105,11 @@ def memory_phase(text):
     }
 
 
+def _oom_victim(log):
+    match = re.search(OOM_KILL_WARNING, log) or re.search(OOM_FALLBACK_WARNING, log)
+    return int(match["victim"]) if match else None
+
+
 def analyze(
     transcript,
     probe,
@@ -138,6 +144,7 @@ def analyze(
                 "cpus_requested",
                 "readers",
                 "vmas_intended",
+                "pid",
                 "exit_code",
                 "signal",
             ):
@@ -169,15 +176,11 @@ def analyze(
     if outcome != "returned":
         errors.append(outcome)
     exit_fields = parse_exit(text)
+    probe_pid = starts[0].get("pid") if starts else None
     capacity_kill = bool(
         probe in ("cache", "fork")
-        and any(
-            re.search(
-                r"WARN\s+mm: pid \d+: out of memory resolving a user page fault .*ending the process",
-                log,
-            )
-            for log in logs
-        )
+        and probe_pid is not None
+        and any(_oom_victim(log) == probe_pid for log in logs)
         and exit_fields
         and exit_fields["exit_code"] == 137
         and exit_fields["signal"] == 9

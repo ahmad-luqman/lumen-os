@@ -256,6 +256,28 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   MMIO window, crash-report walk; `protect_user_range_with`, one walk
   deciding each user leaf's rights, #375). `arch/x86_64/paging.rs`: CR3, TLB, NX/WP,
   PAT.
+  `mm/oom.rs` (#643): `recover` selects under `process::oom_decide` / `ProcTable::oom_decide`,
+  marks the per-space `Record` through consuming `Selection` → `Marked` tokens,
+  sends allocation-free thread-directed SI_KERNEL kills through `oom_kill_group`
+  to every sharer not already exiting, then waits killably for teardown.
+  `dying` checks `UserThread::is_exiting` before retry or selection, so
+  robust-futex exit cleanup cannot kill another process before group exit.
+  An initial retry avoids unnecessary kills; queue reservation failure yields
+  until teardown without allocating. Exiting winners emit INFO with the number
+  of sharer kills; polling emits one INFO.
+  `OOM_PENDING` / `OOM_GEN` serialize victims and close teardown/wait races;
+  `sched::WaitQueue::wait_killable_reserving` reserves and enqueues in one hold.
+  `lumen_proc::oom::choose_victim` filters eligibility and orders RSS plus
+  table pages, breaking ties by `usage_slot`. Ring-3 exceptions and
+  `user::fault_in_writable` share recovery. The ten #643 ktests cover selection,
+  RSS versus statm, sharer teardown/wakes, retries, lost mappings, fallback,
+  thread-only exit cleanup with a larger candidate, writable faults, deterministic
+  reservation polling (including a killed
+  faulter), stopped victims and the real `ProcTable::oom_candidate` adapter;
+  `test_linux_vm::test_oom_kills_largest_process` checks distinct victim/faulter
+  identities and survival. `klog.py` owns the kill/fallback WARN and
+  exiting/poll INFO patterns; `mm_scale.py` uses the kill and ring-3 fallback
+  patterns for capacity-kill outcomes.
   `mm/user_vm.rs`: per-process address spaces (`AddressSpace`: VMAs,
   ELF loading, streaming `from_images_with_stack` from `ImageSource` with
   `rlimit`-sized stack (#381), anonymous and file-backed `mmap` (`mmap_file`, `Sharing`,
@@ -264,7 +286,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `invalidate_file_from`, `Mappers` and `invalidate_file_mappings`
   (cross-space truncation invalidation + shootdown, #378), `futex_key`
   (`linux::futex::KeyResolution`, #383), teardown (every counted frame released);
-  also `mremap`, VMA inheritance/lock flags,
+  #643: `rss_pages`, counted by `map_leaf` / `unmap_leaves` at every leaf
+  install/removal (including both mremap sites); teardown publishes `Reaped`
+  only after releasing every user leaf, lower-half table and Lock 1; Drop only asserts no victim remains.
+  Also `mremap`, VMA inheritance/lock flags,
   lock accounting, advice handling, `vm_status` for procfs's VmLck/VmPTE
   (`paging::map_user_page_counted` charges table allocations), sized shared
   anonymous objects with VMA-owned identity and offsets for fork/remap aliases and hole

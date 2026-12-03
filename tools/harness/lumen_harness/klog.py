@@ -88,6 +88,26 @@ PIT_FALLBACK_WARNING = (
 UNDERRUN_WARNING = r"WARN  sound: a sound found the queue empty (?P<n>\d+) times \(underruns\)"
 
 
+# OOM decisions are code-driven, never HOST_TIMED allowances.
+OOM_KILL_WARNING = (
+    r"WARN  mm: out of memory: killed pid (?P<victim>\d+) \((?P<comm>[^\n]*)\) "
+    r"rss (?P<kb>\d+) kB, faulting pid (?P<faulter>\d+)$"
+)
+OOM_FALLBACK_WARNING = (
+    r"WARN  mm: pid (?P<victim>\d+): out of memory resolving a user page fault at cr2 0x[0-9a-f]+ "
+    r"\(rip 0x[0-9a-f]+\); ending the process$"
+)
+
+OOM_WRITABLE_FALLBACK_WARNING = r"WARN  mm: out of memory resolving a writable user fault at cr2 0x[0-9a-f]+; giving FaultIn::OutOfMemory$"
+OOM_EXITING_INFO = (
+    r"INFO  mm: out of memory: waiting for exiting pid (?P<victim>\d+) \((?P<comm>[^\n]*)\), "
+    r"faulting pid (?P<faulter>\d+), killed (?P<sharers>\d+) sharing processes$"
+)
+OOM_POLL_INFO = (
+    r"INFO  mm: out of memory: no room to queue pid (?P<faulter>\d+)'s wait; polling for teardown$"
+)
+
+
 @dataclass(frozen=True)
 class HostTimed:
     """A warning a loaded host can cause on its own: stalling the vCPU

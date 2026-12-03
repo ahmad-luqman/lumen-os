@@ -8,6 +8,7 @@ from lumen_harness.mm_scale import GIB, OUTCOMES, analyze, boot_timeline, memory
 
 
 def transcript(*rows, code=0, suffix=""):
+    rows = [{"pid": 42, **r} if r.get("metric") == "start" else r for r in rows]
     return (
         "\n".join("MM_SCALE " + json.dumps(r) for r in rows)
         + f"\nlinux: /mm-scale exit={code}{suffix} leaked_frames=0\n"
@@ -285,6 +286,8 @@ def test_null_memory_fields_are_missing():
 
 
 OOM_LOG = "[    1.000000] WARN  mm: pid 42: out of memory resolving a user page fault at cr2 0x123 (rip 0x456); ending the process\n"
+OOM_KILL_LOG = "[    1.000000] WARN  mm: out of memory: killed pid 42 (mm-scale) rss 8192 kB, faulting pid 43\n"
+OOM_LOGS = (OOM_LOG, OOM_KILL_LOG)
 
 
 @pytest.mark.parametrize(
@@ -328,12 +331,17 @@ def test_non_capacity_probe_sigkill_fails(probe):
 
 
 @pytest.mark.parametrize("probe", ["cache", "fork"])
-@pytest.mark.parametrize("log", ["", OOM_LOG, OOM_LOG.split("] ")[1]])
-def test_capacity_kill_requires_kernel_oom(probe, log):
+@pytest.mark.parametrize("log", ["", *OOM_LOGS, *(log.split("] ")[1] for log in OOM_LOGS)])
+@pytest.mark.parametrize("probe_pid", [42, 43, None])
+def test_capacity_kill_requires_kernel_oom(probe, log, probe_pid):
     rows, outcome, errors = analyze(
-        log + transcript({"metric": "start", "mode": probe}, code=137, suffix=" signal=9"), probe
+        log
+        + transcript(
+            {"metric": "start", "mode": probe, "pid": probe_pid}, code=137, suffix=" signal=9"
+        ),
+        probe,
     )
-    if log == OOM_LOG:
+    if log in OOM_LOGS and probe_pid == 42:
         assert not errors and outcome == "capacity_kill"
         assert rows[-1]["verdict"] == "pass" and rows[-1]["reasons"]
         assert not rows[-1]["helper_done"]
@@ -428,3 +436,15 @@ def test_snapshot_progress_bytes(progress):
         )
     )
     assert not errors and rows[2]["progress_bytes"] == progress
+
+
+@pytest.mark.parametrize("probe", ["cache", "fork"])
+def test_capacity_kill_checks_all_victims(probe):
+    text = (
+        OOM_KILL_LOG.replace("killed pid 42", "killed pid 7")
+        + OOM_KILL_LOG
+        + transcript({"metric": "start", "mode": probe, "pid": 42}, code=137, suffix=" signal=9")
+    )
+    rows, outcome, errors = analyze(text, probe)
+    assert not errors and outcome == "capacity_kill"
+    assert rows[-1]["verdict"] == "pass"

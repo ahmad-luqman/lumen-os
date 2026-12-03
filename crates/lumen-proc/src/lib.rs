@@ -107,6 +107,8 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod oom;
+
 mod errno;
 mod exit;
 mod pid;

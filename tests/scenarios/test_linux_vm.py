@@ -155,25 +155,30 @@ int main(int argc, char **argv) {
 """
 
 
-def _run_m10_vm(boot, tmp_path, mode):
+def _guest_disk(tmp_path, name, source):
+    """Compile a static probe and install it only in a disposable rootfs copy."""
     import os
     import subprocess
 
     from lumen_harness import BUILD_DIR
     from lumen_harness.rootfs import debugfs
 
-    source = tmp_path / "m10_vm.c"
-    binary = tmp_path / "m10_vm"
-    source.write_text(M10_VM_SOURCE)
+    path, binary = tmp_path / f"{name}.c", tmp_path / name
+    path.write_text(source)
     subprocess.run(
         [str(BUILD_DIR / "deps/zig/zig"), "cc", "-target", "x86_64-linux-musl",
-         "-static", "-O2", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
+         "-static", "-O2", "-Wall", "-Wextra", "-Werror", str(path), "-o", str(binary)],
         env={**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(tmp_path / "cache"),
              "ZIG_LOCAL_CACHE_DIR": str(tmp_path / "local")},
         check=True,
     )  # fmt: skip
     disk = copy_rootfs(tmp_path)
-    debugfs(disk, f'write "{binary}" /m10_vm', write=True)
+    debugfs(disk, f'write "{binary}" /{name}', write=True)
+    return disk
+
+
+def _run_m10_vm(boot, tmp_path, mode):
+    disk = _guest_disk(tmp_path, "m10_vm", M10_VM_SOURCE)
     m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(blk_image=disk, rng=True))
     m.expect(r"lumen> ", 60)
     warning = (
@@ -749,39 +754,7 @@ int main(void) {
 
 def test_memfd_seals(boot, tmp_path):
     """M10 B2 (#597): memfd_create flags/names, /proc/<pid>/fd reopen, and seals."""
-    import os
-    import subprocess
-
-    from lumen_harness import BUILD_DIR
-    from lumen_harness.rootfs import debugfs
-
-    source = tmp_path / "m10_memfd.c"
-    binary = tmp_path / "m10_memfd"
-    source.write_text(MEMFD_SEALS_SOURCE)
-    subprocess.run(
-        [
-            str(BUILD_DIR / "deps/zig/zig"),
-            "cc",
-            "-target",
-            "x86_64-linux-musl",
-            "-static",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(source),
-            "-o",
-            str(binary),
-        ],
-        env={
-            **os.environ,
-            "ZIG_GLOBAL_CACHE_DIR": str(tmp_path / "cache"),
-            "ZIG_LOCAL_CACHE_DIR": str(tmp_path / "local"),
-        },
-        check=True,
-    )
-    disk = copy_rootfs(tmp_path)
-    debugfs(disk, f'write "{binary}" /m10_memfd', write=True)
+    disk = _guest_disk(tmp_path, "m10_memfd", MEMFD_SEALS_SOURCE)
     m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(blk_image=disk, rng=True))
     m.expect(r"lumen> ", 60)
     out = run(m, "linux /m10_memfd", 180)
@@ -1051,5 +1024,122 @@ def test_page_cache_reclaim_under_memory_pressure(boot, tmp_path):
         counter = re.search(rf"pressure-io-counter {key}=(\d+)", out)
         assert counter and int(counter[1]) >= 1, out
     assert "linux: /pressure-test exit=0 " in out, out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+OOM_GUEST_SOURCE = r"""
+#define _GNU_SOURCE
+#undef NDEBUG
+#include <assert.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/prctl.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#ifndef MADV_POPULATE_WRITE
+#define MADV_POPULATE_WRITE 23
+#endif
+#define P 4096UL
+static size_t available(void) {
+    char text[8192];
+    int fd = open("/proc/meminfo", O_RDONLY); assert(fd >= 0);
+    ssize_t n = read(fd, text, sizeof(text)-1); assert(n > 0);
+    text[n] = 0; assert(close(fd) == 0);
+    char *line = strstr(text, "MemAvailable:"); assert(line);
+    return strtoul(line + strlen("MemAvailable:"), NULL, 10) * 1024;
+}
+int main(void) {
+    setbuf(stdout, NULL);
+    size_t mem = available(); /* One snapshot shared by both children. */
+    int ready[2], gate[2]; assert(pipe(ready) == 0 && pipe(gate) == 0);
+    printf("oom driver pid=%d available=%zu\n", getpid(), mem);
+    pid_t big = fork(); assert(big >= 0);
+    if (!big) {
+        close(ready[0]); close(gate[0]); close(gate[1]);
+        assert(prctl(PR_SET_NAME, "oom-big") == 0);
+        size_t size = (mem / P * 70 / 100) * P;
+        printf("oom big pid=%d size=%zu\n", getpid(), size);
+        void *p = mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED || madvise(p, size, MADV_POPULATE_WRITE) != 0) {
+            puts("oom populate failed"); _exit(2); /* EOF wakes the driver. */
+        }
+        puts("oom filled");
+        assert(write(ready[1], "F", 1) == 1); close(ready[1]);
+        for (;;) pause();
+    }
+    pid_t small = fork(); assert(small >= 0);
+    if (!small) {
+        close(ready[0]); close(ready[1]); close(gate[1]);
+        assert(prctl(PR_SET_NAME, "oom-small") == 0);
+        printf("oom small pid=%d\n", getpid());
+        char token; assert(read(gate[0], &token, 1) == 1 && token == 'G'); close(gate[0]);
+        size_t size = (mem / P * 50 / 100) * P;
+        volatile unsigned char *p = mmap(NULL, size, PROT_READ|PROT_WRITE,
+                                        MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
+        assert(p != MAP_FAILED);
+        /* Plain stores force ring-3 faults; MADV_POPULATE would return ENOMEM. */
+        for (size_t i = 0; i < size; i += P) p[i] = 0x63;
+        puts("oom small done"); _exit(0);
+    }
+    close(ready[1]); close(gate[0]);
+    char token;
+    if (read(ready[0], &token, 1) != 1 || token != 'F') {
+        kill(big, SIGKILL); kill(small, SIGKILL);
+        waitpid(big, NULL, 0); waitpid(small, NULL, 0);
+        puts("oom populate failed"); return 2;
+    }
+    close(ready[0]); assert(write(gate[1], "G", 1) == 1); close(gate[1]);
+    int st;
+    assert(waitpid(small, &st, 0) == small);
+    printf("oom small exit=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+    assert(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    assert(waitpid(big, &st, 0) == big);
+    printf("oom big exit=%d\n", WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st));
+    assert(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL);
+    puts("OOM_OK"); return 0;
+}
+"""
+
+
+def test_oom_kills_largest_process(boot, tmp_path):
+    """#643: Big is killed by Small's ring-3 fault; Small and the driver survive."""
+    from lumen_harness.klog import OOM_FALLBACK_WARNING, OOM_KILL_WARNING
+    from lumen_harness.shell import read_output, wait_for_output
+
+    disk = _guest_disk(tmp_path, "oom", OOM_GUEST_SOURCE)
+    # 128 MiB fails in Limine's high-memory allocator before kernel entry.
+    m = boot_with_virtio_rng(
+        boot, "qemutest", memory="256M", devices=Devices(blk_image=disk, rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    start = len(m.output)
+    m.send_line("linux /oom")
+    # The 180 s waits are hang guards, not elapsed-time assertions. Include setup failure so
+    # a failed populate cannot leave the test waiting for a nonexistent kill.
+    event = wait_for_output(
+        m, start, rf"(?m:{OOM_KILL_WARNING})|oom populate failed|linux: /oom exit=", 180
+    )
+    assert event.groupdict().get("victim") is not None, m.output[start:]
+    out = read_output(m, "linux /oom", 180, allow=OOM_KILL_WARNING)
+    pids = {name: int(pid) for name, pid in re.findall(r"oom (driver|big|small) pid=(\d+)", out)}
+    assert pids.keys() == {"driver", "big", "small"}, out
+    kills = [re.search(OOM_KILL_WARNING, line) for line in out.logs]
+    kills = [match for match in kills if match]
+    assert len(kills) == 1, out.logs
+    assert int(kills[0]["victim"]) == pids["big"], out.logs
+    assert int(kills[0]["faulter"]) == pids["small"], out.logs
+    big_size = int(re.search(r"oom big pid=\d+ size=(\d+)", out)[1])
+    assert kills[0]["comm"] == "oom-big"
+    assert int(kills[0]["kb"]) * 1024 >= big_size
+    assert not any(re.search(OOM_FALLBACK_WARNING, line) for line in out.logs)
+    for line in ("oom filled", "oom small done", "oom small exit=0", "oom big exit=137", "OOM_OK"):
+        assert line in out, out
+    assert "linux: /oom exit=0 " in out, out
+    assert "oom-shell-alive" in run(m, "echo oom-shell-alive")
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS

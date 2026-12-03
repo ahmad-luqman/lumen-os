@@ -291,7 +291,7 @@ int main(int argc, char **argv) {
         puts("MM_SCALE {\"metric\":\"exec_child\",\"errno\":0}");
         return 0;
     }
-    printf("MM_SCALE {\"metric\":\"start\",\"mode\":\"%s\",\"bytes\":", argv[1]);
+    printf("MM_SCALE {\"metric\":\"start\",\"mode\":\"%s\",\"pid\":%d,\"bytes\":", argv[1], (int)getpid());
     if (argc == 3) printf("%llu", strtoull(argv[2], NULL, 10));
     else fputs("null", stdout);
     puts("}");

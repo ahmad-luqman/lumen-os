@@ -1031,6 +1031,16 @@ impl Process {
         self.signal.lock().ctty = tty;
     }
 
+    /// The leader's raw comm, or the retained one after the leader exited.
+    pub(super) fn leader_comm(&self, leader: Option<&sched::Thread>) -> [u8; 16] {
+        leader.map_or_else(|| self.exited_leader_comm.lock().unwrap_or([0; 16]), |t| t.comm())
+    }
+
+    /// A group exit or queued SIGKILL makes this process already dying for OOM.
+    pub(crate) fn oom_exiting(&self) -> bool {
+        self.signal.lock().oom_exiting()
+    }
+
     /// Its address space (a clone, dropped by the caller with no lock
     /// held), until its takedown.
     pub(crate) fn address_space(&self) -> Option<Arc<AddressSpace>> {
@@ -1701,7 +1711,8 @@ impl UserThread {
         self.exiting.store(true, Ordering::Release);
     }
 
-    pub(super) fn is_exiting(&self) -> bool {
+    /// True once this thread begins exit, including cleanup before any group exit.
+    pub(crate) fn is_exiting(&self) -> bool {
         self.exiting.load(Ordering::Acquire)
     }
 }
@@ -1710,6 +1721,12 @@ impl UserThread {
 /// `Process::signal`, which may nest under it, and before the leaf locks.
 /// The tree allocates under it.
 static PROCS: SpinLock<ProcTable> = SpinLock::new(ProcTable::new(PID_MAX));
+
+/// Decide, mark and signal in one process-table hold. Owning references in
+/// the result are released by recovery only after this guard is gone.
+pub(crate) fn oom_decide(began: u64, last_chance: &mut bool) -> crate::mm::oom::Decision {
+    PROCS.lock().oom_decide(began, last_chance)
+}
 
 /// Each process's `RusageSlot` value: any unique number, taken before its
 /// pid exists.
@@ -2646,10 +2663,7 @@ pub fn try_process_comm(proc: &Arc<Process>) -> Result<Vec<u8>, VfsError> {
             let kernel = leader.scheduler_thread();
             (leader, kernel)
         });
-        let comm = held
-            .as_ref()
-            .and_then(|(_, kernel)| kernel.as_ref())
-            .map_or_else(|| proc.exited_leader_comm.lock().unwrap_or([0; 16]), |k| k.comm());
+        let comm = proc.leader_comm(held.as_ref().and_then(|(_, kernel)| kernel.as_deref()));
         (comm, held)
     };
     drop(held);
@@ -4727,7 +4741,7 @@ fn ktest_fork_child(run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedC
 }
 
 #[cfg(feature = "ktest")]
-fn ktest_reap(pid: u32, handle: sched::JoinHandle) -> Result<i32, &'static str> {
+pub(crate) fn ktest_reap(pid: u32, handle: sched::JoinHandle) -> Result<i32, &'static str> {
     handle.join();
     let report =
         wait_child(wait4_request(pid as i32, 0).map_err(|_| "request")?).map_err(|_| "wait")?.ok_or("no child exit")?;
@@ -6111,6 +6125,129 @@ crate::ktest!(
                 kassert_eq!(hazard_call(general::__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED as u64, 0, 0, 0), 0);
                 Ok(None)
             })
+        })?
+    }
+);
+
+/// Start a real child on a separately owned OOM-test space. The test retains
+/// its original user until all sharers have been published, then drops it.
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_child(
+    space: Arc<AddressSpace>,
+    run: impl FnOnce() + Send + 'static,
+) -> Result<(u32, sched::JoinHandle), &'static str> {
+    let caller = current_thread();
+    let new = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None);
+    if !space.add_user() {
+        return Err("retired OOM fixture space");
+    }
+    *new.process.mm.lock() = Some(Arc::clone(&space));
+    let child = Arc::new(UserThread::new(Arc::clone(&new.process)));
+    let parked = ParkedChild::spawn("oom-victim", space, Arc::clone(&child), 0, move || {
+        run();
+        record_exit(UserExit::Exited(0));
+        drop(take_current());
+    })
+    .map_err(|_| "spawn OOM child")?;
+    let pid = PROCS.lock().link_child(&caller, &child, ProcessClone::FORK).map_err(|_| "link OOM child")?;
+    new.linked();
+    Ok((pid, parked.start()))
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_has_kernel_kill(pid: u32) -> bool {
+    lookup(pid).is_some_and(|p| {
+        p.signal
+            .lock()
+            .pending
+            .any(|info| *info == lumen_signal::pending::SigInfo::new(Signal::KILL, general::SI_KERNEL as i32))
+    })
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_is_stopped(pid: u32) -> bool {
+    lookup(pid).is_some_and(|p| p.stopped.load(Ordering::SeqCst))
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_mark_exiting() {
+    current_thread().mark_exiting();
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_candidate(pid: u32) -> Option<lumen_proc::oom::Candidate> {
+    let table = PROCS.lock();
+    let process = table.lookup(pid)?;
+    table.oom_candidate(&process)
+}
+
+crate::ktest!(
+    fn oom_candidate_matches_process_state() {
+        use crate::{kassert, kassert_eq};
+        in_test_process(|_| {
+            let space = Arc::new(AddressSpace::new().map_err(|_| "candidate space")?);
+            space
+                .map_eager_with_bytes(KTEST_USER_VA, 4096, lumen_vm::Prot::READ | lumen_vm::Prot::WRITE, &[])
+                .map_err(|_| "candidate leaf")?;
+            let gate = Arc::new(VforkDone::new());
+            let release = Arc::clone(&gate);
+            let (first, first_handle) = oom_test_child(Arc::clone(&space), move || release.wait())?;
+            let release = Arc::clone(&gate);
+            let (second, second_handle) = oom_test_child(Arc::clone(&space), move || release.wait())?;
+            space.drop_user();
+            let first_process = lookup(first).ok_or("first candidate")?;
+            let second_process = lookup(second).ok_or("second candidate")?;
+            let plain = oom_test_candidate(first);
+            let later = oom_test_candidate(second);
+            let rss = space.rss_pages();
+            let tables = space.table_pages();
+            // A vfork completion alone does not imply sharing with the parent.
+            *first_process.vfork_done.lock() = Some(Arc::new(VforkDone::new()));
+            let different_parent_mm = oom_test_candidate(first);
+            drop(first_process.vfork_done.lock().take());
+
+            let parent_space = sched::current_address_space().ok_or("parent space")?;
+            let release = Arc::clone(&gate);
+            let (shared, shared_handle) = oom_test_child(parent_space, move || release.wait())?;
+            let shared_process = lookup(shared).ok_or("sharing candidate")?;
+            *shared_process.vfork_done.lock() = Some(Arc::new(VforkDone::new()));
+            let vfork = oom_test_candidate(shared);
+            drop(shared_process.vfork_done.lock().take());
+            let ordinary_sharer = oom_test_candidate(shared);
+
+            gate.complete();
+            first_handle.join();
+            // Normal exit detaches mm before publishing the zombie. Lend the
+            // retained space for this snapshot so the real tree's zombie bit
+            // reaches the adapter instead of its no-mm return. No user is added;
+            // the borrowed mm is removed before any further exit/reap operation.
+            let detached = oom_test_candidate(first);
+            *first_process.mm.lock() = Some(Arc::clone(&space));
+            let zombie = oom_test_candidate(first);
+            drop(first_process.mm.lock().take());
+            let report = wait_child(wait4_request(first as i32, 0).map_err(|_| "request")?)
+                .map_err(|_| "wait")?
+                .ok_or("candidate exit")?;
+            let reaped = oom_test_candidate(first);
+            let second_status = ktest_reap(second, second_handle)?;
+            let shared_status = ktest_reap(shared, shared_handle)?;
+
+            let plain = plain.ok_or("plain snapshot")?;
+            let later = later.ok_or("later snapshot")?;
+            kassert_eq!((plain.rss, plain.tables), (rss, tables));
+            kassert!(rss > 0 && tables > 0);
+            kassert_eq!(plain.order, first_process.usage_slot);
+            kassert_eq!(later.order, second_process.usage_slot);
+            kassert!(later.order > plain.order);
+            kassert!(!plain.init && !plain.zombie && !plain.vfork_sharing);
+            kassert!(!different_parent_mm.ok_or("different mm snapshot")?.vfork_sharing);
+            kassert!(vfork.ok_or("vfork snapshot")?.vfork_sharing);
+            kassert!(!ordinary_sharer.ok_or("ordinary sharer snapshot")?.vfork_sharing);
+            kassert_eq!(detached, None);
+            kassert!(zombie.ok_or("zombie snapshot")?.zombie);
+            kassert_eq!(reaped, None);
+            kassert_eq!((report.status().word(), second_status, shared_status), (0, 0, 0));
+            Ok(())
         })?
     }
 );
