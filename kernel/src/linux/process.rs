@@ -777,8 +777,8 @@ pub struct Process {
     /// Its signal dispositions, and each thread's mask.
     signal: SpinLock<SignalState>,
     /// Lock-free mirror of the soft `RLIMIT_AS` (`u64::MAX` for unlimited),
-    /// published by `publish_rlimit_as` at construction in `Process::new`,
-    /// then under `signal` in `inherit_signals` and `rlimit_checked`
+    /// initialized from the `SignalState` passed to `Process::new`, then
+    /// published under `signal` in `inherit_signals` and `rlimit_checked`
     /// so demand stack-growth faults read the faulting process's limit before
     /// taking `AddressSpace` Lock 1.
     rlimit_as_soft: AtomicU64,
@@ -860,14 +860,15 @@ impl Process {
         allow_test_syscalls: bool,
         exe_path: Option<Arc<[u8]>>,
     ) -> Self {
-        let process = Self {
+        let rlimit_as_soft = AtomicU64::new(signal.rlimits.get(RlimitKind::As).soft());
+        Self {
             pid: AtomicU32::new(0),
             mm: SpinLock::new(mm),
             files: SpinLock::new(files),
             files_access: FilesAccess::new(),
             fs: SpinLock::new(fs),
             signal: SpinLock::new(signal),
-            rlimit_as_soft: AtomicU64::new(u64::MAX),
+            rlimit_as_soft,
             exe_path: SpinLock::new(exe_path),
             groups: SpinLock::new(Groups::new(Vec::new())),
             usage_slot: NEXT_USAGE_SLOT.fetch_add(1, Ordering::Relaxed),
@@ -891,11 +892,10 @@ impl Process {
             stop_seq: AtomicU64::new(0),
             stop_wait: sched::WaitQueue::new(),
             vfork_done: SpinLock::new(None),
-        };
-        process.publish_rlimit_as(&process.signal.lock());
-        process
+        }
     }
 
+    /// Publish the soft RLIMIT_AS from `sig`; call with `signal` held.
     fn publish_rlimit_as(&self, sig: &SignalState) {
         self.rlimit_as_soft.store(sig.rlimits.get(RlimitKind::As).soft(), Ordering::Release);
     }
@@ -942,10 +942,10 @@ impl Process {
         Ok(old)
     }
 
-    /// Lock-free snapshot of the current soft `RLIMIT_AS` (`u64::MAX` for
+    /// Fault-path-only lock-free mirror of soft `RLIMIT_AS` (`u64::MAX` for
     /// unlimited), for demand stack-growth checks before Lock 1.
     #[inline]
-    pub fn rlimit_as_soft(&self) -> u64 {
+    fn rlimit_as_soft(&self) -> u64 {
         self.rlimit_as_soft.load(Ordering::Acquire)
     }
 
@@ -4761,6 +4761,7 @@ fn ktest_fork_child(run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedC
     ktest_fork_child_with(general::CLONE_VM | general::SIGCHLD, run)
 }
 
+/// As `ktest_fork_child`, with explicit clone `flags`.
 #[cfg(feature = "ktest")]
 fn ktest_fork_child_with(flags: u32, run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedChild), &'static str> {
     let caller = current_thread();
@@ -4791,6 +4792,7 @@ pub(crate) fn in_test_child(
     in_test_child_with(general::CLONE_VM | general::SIGCHLD, f)
 }
 
+/// As `in_test_child`, with explicit clone `flags`.
 #[cfg(feature = "ktest")]
 fn in_test_child_with(
     flags: u32,

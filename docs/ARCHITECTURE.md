@@ -6388,7 +6388,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
     - **The thread:** a reclaim thread (`kreclaimd`), holding no lock when it starts a pass, runs today's two passes until free frames reach `max(F/32, 2 * low_mem_threshold())` or a pass reclaims nothing.
     - **When it runs:** CPU 0's timer checks `LOW_MEM` every 100 ms and wakes the blocked worker only when set and past backoff (idle ticks produce no worker switches or logs). It is also woken explicitly from sleep-safe points: the user fault path before its retry, and the pre-reclaim before Lock 4.
     - **Backoff:** after a pass that made no progress (memory mostly anonymous, `tmpfs`, pinned or mapped, or an errored volume's dirty pages, which reclaim keeps), it consumes the flag and doubles its timer up to 5 s until a pass makes progress again, so it never spins or runs a fruitless pass ten times a second.
-  - **A retry on a failed user fault.** When a frame allocation fails, `handle_page_fault` (Lock 1 only) wakes kreclaimd, calls clean-only reclaim and retries once. Dirty writeback can allocate infallibly in ext4plus and the block cache, so it stays with preflight/kreclaimd and stops below a 256-frame reserve. Every caller receives this behavior, including kernel user-copy fixups, `MADV_POPULATE` and stack growth.
+  - **A retry on a failed user fault.** When a frame allocation fails, `handle_page_fault_with` (Lock 1 only) wakes kreclaimd, calls clean-only reclaim and retries once. Dirty writeback can allocate infallibly in ext4plus and the block cache, so it stays with preflight/kreclaimd and stops below a 256-frame reserve. Every caller receives this behavior, including kernel user-copy fixups, `MADV_POPULATE` and stack growth.
     - The frame allocator never reclaims itself: page-cache fills allocate under Locks 4 and 5, and the CoW copy under Lock 1.
     - A page-cache fill that finds no frame returns `-ENOMEM` as today, after its pre-reclaim before Lock 4, which also calls `reclaim_for_memory` below the low threshold even below the cache soft target.
   - **No periodic write-back in M10:** dirty pages reach the disk through `sync`, `fsync`, `msync` and reclaim, as today. A timed flusher would need a dirtied-at time per page and an error path to `fsync`. That is left for later.
@@ -7322,7 +7322,7 @@ before selection and after each victim's teardown.
 
 **The protocol** (`oom::recover`), with no lock held and interrupts on:
 0. **Initial retry:** capture `began = OOM_GEN`. Unless already dying,
-   retry `handle_page_fault` once before selecting anything. This catches
+   retry `handle_page_fault_with` once before selecting anything. This catches
    frames freed between the caller's exhausted fault and entry to recovery.
    Return `Resolved` or `Failed` immediately; on OOM continue below.
 1. **Already dying:** if the faulter's thread or process is exiting, or its own
@@ -7374,7 +7374,7 @@ before selection and after each victim's teardown.
      Lumen's long waits (pipes, sockets, futexes, child state, record
      locks) are killable.
 5. **Retry:** after a wait (including polling), mark the last chance used.
-   Call `handle_page_fault` again with no lock held.
+   Call `handle_page_fault_with` again with no lock held.
    - **`Resolved`:** return `Resolved`.
    - **`Invalid` or `BusError`:** return `Failed(Invalid)` or `Failed(Bus)`.
    - **`OutOfMemory`:** go back to **Already dying**.
@@ -7572,13 +7572,14 @@ PR needs a heavy run on KVM.
     - **Pass the limit in:** the fault path takes it as an argument,
       `handle_page_fault_with(addr, error_code, growth: StackGrowth)`,
       where `StackGrowth` is `Allow { rlimit_as }` or `Deny`.
-      - `idt.rs`'s `#PF` arm and B1's retry in `oom::recover` pass
-        `Allow`, with the faulting process's soft limit read before
-        Lock 1.
+      - `idt.rs`'s `#PF` arm and the ring-3 OOM arm's call to
+        `oom::recover` pass `Allow`, with the faulting process's soft limit
+        read before Lock 1. `recover` passes its caller's policy unchanged
+        (`Deny` from `fault_in_writable`).
       - The read is lock-free: a per-`Process` `AtomicU64` mirror of the
-        soft `RLIMIT_AS`. `publish_rlimit_as` initializes it in
-        `Process::new` and updates it under `Process::signal` in two places:
-        `inherit_signals` (fork and clone copy the parent's
+        soft `RLIMIT_AS`, initialized from the `SignalState` passed to
+        `Process::new`. `publish_rlimit_as` updates it under `Process::signal`
+        in two places: `inherit_signals` (fork and clone copy the parent's
         rlimits there, after `Process::new` built default ones) and the
         `RLIMIT_AS` arm of `rlimit_checked`, inside its lock hold.
       - With no Linux thread (`try_current_thread` on kernel threads and
@@ -7617,14 +7618,20 @@ PR needs a heavy run on KVM.
          path, to the space's current `statm().size` in bytes.
       2. Below `stack_committed`, the direct fault is `Invalid` and
          `copy_to_user` fails through the `#PF` fixup arm.
-      3. A forked child of the limited process inherits its limit (the
-         mirror's initialisation).
+      3. A forked child of the limited process inherits its limit through
+         the publish in `inherit_signals`.
       4. After reaping the child, the parent, with its higher limit,
          successfully copies to the same page.
     - **A second ktest,** run inside the space (`UserSpaceGuard::enter`):
       below `stack_committed`, `fault_in_writable` gives
       `FaultIn::Fault` (`-EFAULT`) and `MADV_POPULATE_WRITE` gives
       exactly `-ENOMEM`, and `stack_committed` doesn't move.
+    - **`oom_retry_keeps_stack_growth_policy`:** an unlimited stack-growth
+      fault exhausts two injected allocation failures, then resolves on
+      recovery's first retry. Both direct recovery and the ring-3 OOM arm
+      map the page, lower `stack_committed` and leave no signal pending.
+      A tight limit rejects growth before injected OOM, so the limited
+      retry policy remains untested.
     - **The `mm.toml` row** also gates
       `test_linux_proc::test_rlimit_as_data_and_fsize`.
 - **#613, an `mremap` that moves stack pages takes them out of the stack
@@ -7696,10 +7703,12 @@ PR needs a heavy run on KVM.
        `[addr+new_len, addr+old_len)` and sets `old_len = new_len`.
        `MREMAP_DONTUNMAP` requires `old_len == new_len`, so it never
        reaches this step.
-    3. Only then come `vma_to_resize`'s checks (lines 849–869): the span
-       `-EFAULT`, `VM_DONTEXPAND`'s `-EFAULT`, mlock's `-EAGAIN`,
-       `may_expand_vm`'s `-ENOMEM`. After them come `MREMAP_DONTUNMAP`'s
-       own `may_expand_vm` check (937–941) and `get_unmapped_area`.
+    3. Only then come `vma_to_resize`'s checks (lines 839–869): the
+       private zero-length `-EINVAL` (839), the span `-EFAULT`, the
+       pgoff-overflow `-EINVAL` (856–859), `VM_DONTEXPAND`'s `-EFAULT`,
+       mlock's `-EAGAIN`, and `may_expand_vm`'s `-ENOMEM`. After them come
+       `MREMAP_DONTUNMAP`'s own `may_expand_vm` check (937–941) and
+       `get_unmapped_area`.
 
     So a fixed call failing any of those has already unmapped the
     destination, and a shrinking one has also unmapped the source tail.
@@ -7730,6 +7739,10 @@ PR needs a heavy run on KVM.
       intact. The limit sits below the post-unmap size plus the growth.
     - **File destination:** refused FIXED growth releases a shared writable
       tmpfs destination's leaves, cache pin, mapping and writable-VMA count.
+    - **Exec-image destination:** `madvise_preserves_elf_image_bytes_and_execution`
+      moves an anonymous page onto image-named `.data`, checks that the old
+      image range no longer covers it, then discards and refaults zeroes.
+      The shrinking shared-file case also checks both source head pins.
     - **Positive growth:** FIXED growth succeeds when it fits only after
       releasing the destination's charge.
     - **`MREMAP_DONTUNMAP` flag rejection:** Lumen refuses every such call

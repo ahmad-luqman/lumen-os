@@ -603,6 +603,47 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn oom_retry_keeps_stack_growth_policy() {
+        use super::user_vm::{file_vm_leaf, inject_fault_failures};
+        use crate::{kassert, kassert_eq};
+        use lumen_vm::PAGE_SIZE;
+        process::in_test_process(|_| {
+            let space = sched::current_address_space().ok_or("faulter")?;
+            let (_, committed) = space.install_test_stack(8, 2)?;
+            let base = space.statm().size;
+            let growth = StackGrowth::Allow { rlimit_as: u64::MAX };
+            let _source = test_candidates(&[]);
+            for (index, below) in [committed - PAGE_SIZE, committed - 2 * PAGE_SIZE].into_iter().enumerate() {
+                let before = space.stack_committed_for_test();
+                let failure = inject_fault_failures(space.root().as_u64(), 2);
+                kassert_eq!(space.handle_page_fault_with(below, USER_WRITE, growth), FaultResult::OutOfMemory);
+                kassert_eq!(space.stack_committed_for_test(), before);
+                kassert!(file_vm_leaf(&space, below).is_none());
+                drop(failure);
+                // Frames are available before recovery's first retry. Exercise
+                // both the explicit caller policy and the real ring-3 OOM arm.
+                if index == 0 {
+                    kassert_eq!(recover(&space, below, USER_WRITE, growth), Recovered::Resolved);
+                } else {
+                    let trap = crate::arch::idt::TrapFrame {
+                        vector: 14,
+                        error_code: USER_WRITE,
+                        rip: 0x400000,
+                        ..Default::default()
+                    };
+                    crate::linux::signal::exception(&trap, below, false, true);
+                }
+                kassert!(file_vm_leaf(&space, below).is_some());
+                kassert_eq!(space.stack_committed_for_test(), below);
+                kassert_eq!(space.statm().size, base + index as u64 + 1);
+                kassert!(!sched::current_sigpending());
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
     fn oom_initial_retry_avoids_another_victim() {
         use super::user_vm::inject_fault_failures;
         use crate::{kassert, kassert_eq};

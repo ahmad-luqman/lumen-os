@@ -502,7 +502,7 @@ impl StackBounds {
         Self { bottom, committed }
     }
 
-    /// Whether `addr` is in the uncommitted part of a stack reservation VMA.
+    /// Whether `addr` is uncommitted stack reservation space; `addr` must lie in `vma`.
     pub const fn uncommitted(self, vma: &Vma, addr: u64) -> bool {
         matches!(vma.stack, StackRole::Reservation) && addr < self.committed
     }
@@ -527,7 +527,7 @@ pub const fn is_data_vma(vma: &Vma) -> bool {
 /// VMA (including `StackRole::Moved`), `vma.start`.
 #[inline]
 pub const fn charged_start(vma: &Vma, stack: StackBounds) -> u64 {
-    if matches!(vma.stack, StackRole::Reservation) && stack.committed > vma.start { stack.committed } else { vma.start }
+    if stack.uncommitted(vma, vma.start) { stack.committed } else { vma.start }
 }
 
 /// Virtual bytes of `vma` charged to `RLIMIT_AS` and `/proc/<pid>/statm`:

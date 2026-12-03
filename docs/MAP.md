@@ -353,6 +353,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `mremap` performing `MREMAP_FIXED` destination and shrinking-tail unmaps
   before `vma_to_resize` checks (#631); ktests
   `linux::process::rlimit_as_stack_growth_is_per_clone_vm_process`,
+  `mm::oom::oom_retry_keeps_stack_growth_policy`,
+  `madvise_preserves_elf_image_bytes_and_execution` (FIXED destination image trim),
   `stack_growth_denied_for_gup_paths`,
   `mremap_moved_stack_preserves_accounting_and_stops_growth`,
   `mremap_fixed_unmap_order_and_dontunmap_rejection`),
@@ -1324,7 +1326,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   file-backed (`Backing`, `Backing::is_shared`, `FileMapping`), the `VmaMap` (sorted
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
   `map_stack` (`Vma::stack: StackRole { None, Reservation, Moved }`, #613), `unmap`, `protect`/`protect_with_limits`, coalescing,
-  `VmLimits`, `StackBounds`, `is_data_mapping`/`is_data_vma`/`charged_start`/`vma_charged_len`,
+  `VmLimits`, `StackBounds::uncommitted`, `is_data_mapping`/`is_data_vma`/`charged_start`/`vma_charged_len`,
   `check_expand`, `check_mremap_growth`, #598), the `Brk` cursor (`set`/`set_with_limits`,
   `with_limit_and_data`, #598), and `maps`
   (`write_maps`: `/proc/<pid>/maps` lines, the heap split at the break's

@@ -350,6 +350,8 @@ name = "Wave B mm edge cases (#611, #613, #631): per-process lock-free RLIMIT_AS
 milestone = "post-M10"
 tests = [
     "cargo:lumen-vm",
+    "ktest:lumen_kernel::mm::oom::oom_retry_keeps_stack_growth_policy",
+    "ktest:lumen_kernel::mm::user_vm::madvise_preserves_elf_image_bytes_and_execution",
     "ktest:lumen_kernel::linux::process::rlimit_as_stack_growth_is_per_clone_vm_process",
     "ktest:lumen_kernel::mm::user_vm::stack_growth_denied_for_gup_paths",
     "ktest:lumen_kernel::mm::user_vm::mremap_moved_stack_preserves_accounting_and_stops_growth",
