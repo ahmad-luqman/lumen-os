@@ -1711,7 +1711,8 @@ impl UserThread {
         self.exiting.store(true, Ordering::Release);
     }
 
-    pub(super) fn is_exiting(&self) -> bool {
+    /// True once this thread begins exit, including cleanup before any group exit.
+    pub(crate) fn is_exiting(&self) -> bool {
         self.exiting.load(Ordering::Acquire)
     }
 }

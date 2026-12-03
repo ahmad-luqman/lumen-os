@@ -260,6 +260,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   marks the per-space `Record` through consuming `Selection` → `Marked` tokens,
   sends allocation-free thread-directed SI_KERNEL kills through `oom_kill_group`
   to every sharer not already exiting, then waits killably for teardown.
+  `dying` checks `UserThread::is_exiting` before retry or selection, so
+  robust-futex exit cleanup cannot kill another process before group exit.
   An initial retry avoids unnecessary kills; queue reservation failure yields
   until teardown without allocating. Exiting winners emit INFO with the number
   of sharer kills; polling emits one INFO.
@@ -269,7 +271,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   table pages, breaking ties by `usage_slot`. Ring-3 exceptions and
   `user::fault_in_writable` share recovery. The ten #643 ktests cover selection,
   RSS versus statm, sharer teardown/wakes, retries, lost mappings, fallback,
-  exit cleanup, writable faults, deterministic reservation polling (including a killed
+  thread-only exit cleanup with a larger candidate, writable faults, deterministic
+  reservation polling (including a killed
   faulter), stopped victims and the real `ProcTable::oom_candidate` adapter;
   `test_linux_vm::test_oom_kills_largest_process` checks distinct victim/faulter
   identities and survival. `klog.py` owns the kill/fallback WARN and

@@ -7123,7 +7123,7 @@ before selection and after each victim's teardown.
     the non-oom path would (`SIGSEGV` with `cpu_fault`'s code, or
     `SIGBUS`); `fault_in_writable` returns `FaultIn::Fault`.
   - **`Dying`:** the faulter's space is marked `Victim`, its own `SIGKILL`
-    is pending, or its group is already exiting. The arm returns, and the
+    is pending, or its thread or group is already exiting. The arm returns, and the
     kill or the ongoing exit ends the faulter on its way out. `fault_in_writable` returns `FaultIn::OutOfMemory` without
     its WARN; futex's `-ENOMEM` then can't be seen, since the task dies
     first.
@@ -7237,9 +7237,14 @@ before selection and after each victim's teardown.
     `in_vfork`, `mm/oom_kill.c:222`). The parent is scored, and the kill of
     the sharers takes the child with it. If the parent is gone, the child
     is scored.
-- **"Exiting" means:** `SIGKILL` is pending, or the group exit has started
-  (`SignalState::ending()`). This includes an `execve` whose `de_thread`
-  has queued private `SIGKILL`s to its siblings. **Lumen departs:** that
+- **"Exiting" means:** for a candidate process, `SIGKILL` is pending or
+  group exit has started (`SignalState::ending()`). For the faulter,
+  `UserThread::is_exiting()` also suffices: `take_current()` sets it before
+  robust-futex cleanup, even for `SYS_exit` while siblings survive and no
+  group exit starts. A thread exiting alone does not exclude its whole
+  process from victim selection. The candidate-process rule includes an
+  `execve` whose `de_thread` has queued private `SIGKILL`s to its siblings.
+  **Lumen departs:** that
   process keeps running with its new image once the old space is torn down;
   Linux's group `SIGKILL` would fail the exec.
 - **Exiting processes are scored like any other.**
@@ -7320,7 +7325,7 @@ before selection and after each victim's teardown.
    retry `handle_page_fault` once before selecting anything. This catches
    frames freed between the caller's exhausted fault and entry to recovery.
    Return `Resolved` or `Failed` immediately; on OOM continue below.
-1. **Already dying:** if the faulter's process is exiting, or its own
+1. **Already dying:** if the faulter's thread or process is exiting, or its own
    space is marked `Victim`, return `Dying`. Linux checks
    `task_will_free_mem(current)` first (`mm/oom_kill.c:1126`), and its
    `pagefault_out_of_memory` returns on a fatal signal (line 1192).
@@ -7386,10 +7391,12 @@ before selection and after each victim's teardown.
    M10's line unchanged: `pid <m>: out of memory resolving a user page fault at
    cr2 <addr> (rip <addr>); ending the process`.
 
-**Lumen departs, during exit cleanup.** An exiting thread whose own space
-is chosen while resolving OOM in `fault_in_writable` (robust-list cleanup,
-`owner_died`) gets `Dying`. Its cleanup stops, so waiters on a shared robust mutex don't
-see `OWNER_DIED`. Linux lets the dying task use memory reserves and finish
+**Lumen departs, during exit cleanup.** A thread already marked exiting
+gets `Dying` on OOM in `fault_in_writable` (robust-list cleanup,
+`owner_died`), before selecting a victim or waiting. This holds before
+any group exit and when siblings survive `SYS_exit`. No OOM kill or INFO
+line is emitted. Its cleanup stops, so waiters on a shared robust mutex
+don't see `OWNER_DIED`. Linux lets the dying task use memory reserves and finish
 (`mm/oom_kill.c:1126–1130`).
 
 **The log lines** (target `mm`). Tests match these, so they are an
@@ -7422,7 +7429,7 @@ interface:
 - **The fallback:** M10's WARN, as above.
 
 `test_ktest.py` checks exactly eight kill WARNs, one ring-3 fallback, one
-writable fallback, three exiting-winner INFOs (sharer counts 0, 0 and 1),
+writable fallback, two exiting-winner INFOs (sharer counts 0 and 1),
 and two polling INFOs. Dying emits neither fallback WARN. `klog.py` has
 named patterns beside `UNDERRUN_WARNING` (not `HOST_TIMED` entries: the code, not the host, decides whether they appear):
 - `OOM_KILL_WARNING`, with groups `victim`, `comm`, `kb` and `faulter`;
@@ -7520,9 +7527,10 @@ PR needs a heavy run on KVM.
       no kill: the wake must retry before deciding again.
   - **`oom_initial_retry_avoids_another_victim`**: a caller's exhausted fault
     can resolve at recovery entry without killing the live candidate.
-  - **`oom_exit_cleanup_does_not_wait_for_itself`**: no live thread remains
-    to signal, but marking its own space returns `Dying`; teardown drains
-    pending and the writable caller emits no WARN.
+  - **`oom_exit_cleanup_does_not_wait_for_itself`**: a thread marked exiting,
+    with no group exit or fatal signal, returns `Dying` despite a larger
+    gated candidate. The candidate gets no kill, pending stays zero, and
+    neither recovery nor the writable caller emits an OOM line.
   - **`oom_writable_fault_results`**: successful recovery returns `Ok`, a
     lost mapping returns `Fault`, and no candidate returns `OutOfMemory`.
   - **`oom_reservation_failure_polls_for_teardown`**: a queue-only failure

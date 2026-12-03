@@ -148,7 +148,7 @@ pub enum Recovered {
     Resolved,
     /// The retry found a permanent fault.
     Failed(FaultFailure),
-    /// The current space is a victim or the current process is exiting.
+    /// The current space is a victim, or the current thread or process is exiting.
     Dying,
     /// No candidate remains; the caller applies its existing OOM fallback.
     Fallback,
@@ -157,7 +157,7 @@ pub enum Recovered {
 fn dying(space: &AddressSpace) -> bool {
     space.oom.is_victim()
         || sched::with_current(|t| t.fatal_pending()).unwrap_or(false)
-        || process::try_current_thread().is_some_and(|t| t.process().oom_exiting())
+        || process::try_current_thread().is_some_and(|t| t.is_exiting() || t.process().oom_exiting())
 }
 
 fn retry(space: &AddressSpace, addr: u64, error_code: u64) -> Option<Recovered> {
@@ -172,7 +172,9 @@ fn retry(space: &AddressSpace, addr: u64, error_code: u64) -> Option<Recovered> 
 /// Recover a fault in the current thread's space, with no lock held and IRQs
 /// enabled, or turned off for good by another CPU's crash report or reboot
 /// (this CPU then halts in crash::halt_if_stopping_elsewhere).
-/// Retry once before deciding; then loop through last chance, pending teardown,
+/// An exiting thread returns Dying before retrying, selecting or waiting, even
+/// before its group starts exit. Otherwise retry once before deciding; then loop
+/// through last chance, pending teardown,
 /// or selection/kill/teardown and retry. A completed wait uses the last chance.
 /// Reservation failure polls without allocation. No timeout and no waiting for
 /// the faulter's own victim space; callers deliver Dying/Fallback on return.
@@ -626,6 +628,12 @@ crate::ktest!(
         process::in_test_process(|_| {
             let space = test_space()?;
             let addr = lazy_page(&space)?;
+            let other = gated_victim()?;
+            other
+                .space
+                .map_eager_with_bytes(TEST_ADDR + 4096, 4096, lumen_vm::Prot::READ | lumen_vm::Prot::WRITE, &[])
+                .map_err(|_| "larger candidate leaf")?;
+            let larger = other.space.rss_pages() > space.rss_pages();
             let gate = Arc::new(TestGate::default());
             let release = Arc::clone(&gate);
             let result = Arc::new(crate::sync::SpinLock::new(None));
@@ -633,20 +641,42 @@ crate::ktest!(
             let target = Arc::clone(&space);
             let (pid, handle) = process::oom_test_child(Arc::clone(&space), move || {
                 release.wait();
-                // The last thread is in robust-list cleanup, before group exit.
+                // SYS_exit starts thread exit before cleanup, independently of
+                // group exit. Neither a group kill nor fatal_pending may mask it.
                 process::oom_test_mark_exiting();
+                let me = process::current_thread();
+                let state = (
+                    me.is_exiting(),
+                    me.process().oom_exiting(),
+                    sched::with_current(|t| t.fatal_pending()).unwrap_or(false),
+                );
                 let _failure = inject_fault_failures(target.root().as_u64(), 4);
                 let recovered = recover(&target, addr, USER_WRITE);
                 let writable = crate::user::fault_in_writable(addr);
-                *out.lock() =
-                    Some((recovered, writable, process::oom_test_has_kernel_kill(process::current_process().pid())));
+                *out.lock() = Some((state, recovered, writable));
             })?;
             space.drop_user();
-            let _source = test_candidates(&[view(pid, 1, 100, 3)]);
+            let _source = test_candidates(&[
+                view(pid, 1, space.rss_pages(), space.table_pages()),
+                view(other.pid, 2, other.space.rss_pages(), other.space.table_pages()),
+            ]);
             gate.release();
+            // A broken recovery can block on the larger victim. Detect that,
+            // release the gate for cleanup, then fail instead of hanging.
+            let blocked = blocked_on_oom(handle.thread());
+            let killed = process::oom_test_has_kernel_kill(other.pid);
+            let pending = OOM_PENDING.load(Ordering::SeqCst);
+            other.gate.release();
+            let other_status = process::ktest_reap(other.pid, other.handle)?;
             let status = process::ktest_reap(pid, handle)?;
-            kassert_eq!(status, 0);
-            kassert_eq!(*result.lock(), Some((Recovered::Dying, Err(crate::user::FaultIn::OutOfMemory), false)));
+            kassert!(larger);
+            kassert!(!blocked && !killed);
+            kassert_eq!(pending, 0);
+            kassert_eq!((status, other_status), (0, 0));
+            kassert_eq!(
+                *result.lock(),
+                Some(((true, false, false), Recovered::Dying, Err(crate::user::FaultIn::OutOfMemory)))
+            );
             kassert!(!space.oom.is_victim());
             kassert_eq!(OOM_PENDING.load(Ordering::SeqCst), 0);
             Ok(())
