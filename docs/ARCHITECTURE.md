@@ -878,7 +878,9 @@ loaded into `CR3` when switching to one of its threads) and a VMA interval tree
     and error, and only a `debug` line for a kernel user copy); only `NoMem`
     is `OutOfMemory` instead, which for a ring-3 fault logs one `WARN` from
     `mm` (out of memory resolving a user page fault) before the process
-    ends as for any fatal fault. For a partial
+    ends as for any fatal fault (Wave B's victim choice, section 8's
+    "Between M10 and M11: Wave B", is designed to replace this with a kill
+    of the process with the largest badness score). For a partial
     final page (`file_off < file_size < file_off + 4096`), bytes past
     `file_size` are zero-filled; writes past `file_size` never extend the file
     (writeback clamps to `min(4096, file_size - page_off)`, and subsequent file
@@ -5327,7 +5329,7 @@ timers, allocation bounds and readiness wakes using made-up time.
 QEMU; real-hardware drivers (NVMe, AHCI, xHCI HID, a common NIC) in M12
 behind the same traits.
 
-## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; capability namespaces M11)
+## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645; capability namespaces M11)
 
 Lumen runs two kinds of user code:
 
@@ -5342,7 +5344,7 @@ Lumen runs two kinds of user code:
    namespaces and network allowlists, preserving Principle 2 (no ambient
    authority for agents) without requiring custom `libc` or runtime forks.
 
-### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450; M10 designed in #579; Wave A designed in #639)
+### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450; M10 designed in #579; Wave A designed in #639; Wave B designed in #645)
 
 - **Register convention:** identical to Linux x86-64. Syscall number in `rax`;
   up to 6 arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` (`r10` replaces
@@ -6391,8 +6393,9 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
     - A page-cache fill that finds no frame returns `-ENOMEM` as today, after its pre-reclaim before Lock 4, which also calls `reclaim_for_memory` below the low threshold even below the cache soft target.
   - **No periodic write-back in M10:** dirty pages reach the disk through `sync`, `fsync`, `msync` and reclaim, as today. A timed flusher would need a dirtied-at time per page and an error path to `fsync`. That is left for later.
 - **Out of memory.**
-  - A user page fault that still finds no frame after that retry ends the process with `SIGKILL` and the existing `WARN mm` line. This is today's behaviour, never a hang.
-  - It is a deviation: Linux's OOM killer picks a victim by badness score, which need not be the faulting task.
+  - M10: a user page fault that still finds no frame after that retry ends the faulting process with `SIGKILL` and the existing `WARN mm` line, never a hang. That deviates from Linux, whose OOM killer picks a victim by badness score.
+  - Wave B (#643, "Between M10 and M11" below) is designed to replace the deviation. A ring-3 fault, or `fault_in_writable`, kills the process with the largest badness score (resident pages plus page-table pages; possibly the faulter itself), as Linux's OOM killer chooses, then waits for the victim's teardown and retries (a Lumen choice: Linux lets user space refault). The M10 line stays only as a fallback.
+  - A kernel user copy's fault still returns `-EFAULT` with its WARN.
   - `mmap`, `brk` and `mremap` return `-ENOMEM` only for limits and address-space exhaustion; they don't allocate frames up front.
   - Kernel allocations keep their fallible paths (`try_reserve`).
 - **`/proc/meminfo`** (#529):
@@ -7052,6 +7055,743 @@ trips it):
 
   The suite is heavy, so A2's PR needs a heavy run on KVM. A change under
   `tests/conformance/gvisor-*` starts it.
+
+#### Between M10 and M11: Wave B, OOM victim choice and M10's edge cases (ROADMAP's compatibility cleanup)
+
+Wave B (#644) is the second half of ROADMAP's "Between M10 and M11". It
+ships as three PRs, one writer each, with the few shared files listed below:
+- **B1 (#643), the OOM victim.** Test:
+  `scenario:test_linux_vm::test_oom_kills_largest_process`, plus ktests.
+- **B2 (#611, #613, #631), `mm` edge cases.** Its own ktests and host
+  tests, and two gVisor xfail removals.
+- **B3 (#619, #620, #633), file and pipe edge cases.** Its own ktests and
+  host tests, and one gVisor xfail removal.
+
+#622 (six inotify naming cases) stays in the backlog. Most of its items
+need a dentry identity or an opening generation that Lumen doesn't have, so
+none of them is small enough for B3.
+
+Each PR adds its own `tests/features/` rows, naming only its own tests:
+B1 in `mm.toml`, B2 in `mm.toml`, B3 in `fs.toml`. The xfail removals need
+no row, because `harness.toml`'s heavy `test_gvisor_mm_suite` row gates
+them. B2 and B3 each need a heavy run on KVM; a change under
+`tests/conformance/gvisor-*` starts it.
+
+**Shared files.** Whichever PR merges second rebases onto the other:
+- **`kernel/src/mm/user_vm.rs`** (B1 and B2):
+  - B1 routes the leaf installs and removals through its two counting
+    wrappers. Two of those call sites, the page-cache leaf install and the
+    source unmap, are inside `AddressSpace::mremap`, and B1 changes only
+    those two calls there.
+  - B2 changes `mremap`'s logic (#613, #631), the fault entry's limit
+    (#611) and `madvise`'s populate loop.
+- **`kernel/src/linux/signal.rs` and `kernel/src/user.rs`:** both call
+  B1's `oom::recover`. B2 adds its `StackGrowth` argument, and B2 also
+  changes `fault_in_writable`'s `handle_page_fault` call.
+- **`tests/features/mm.toml`** (B1 and B2), and
+  **`tests/scenarios/test_linux_vm.py`** (B1 and B3): each PR adds its
+  own entries.
+
+Each behaviour below was checked against Linux v6.12's source. Where Lumen differs, the text says "Lumen departs".
+
+##### B1 (#643): the OOM victim is the largest address space
+
+Today (M10's **Out of memory** above), a ring-3 fault that finds no frame
+after reclaim's retry kills the faulting process. B1 is designed to kill the
+process with the largest memory footprint instead, as Linux's OOM killer
+does.
+
+**Where it runs.**
+- **The helper:** `mm::oom::recover(space, addr, error_code) ->
+  Recovered`. `Recovered` is one of `Resolved`, `Failed(FaultResult)`
+  (`Invalid` or `BusError`), `Dying` or `Fallback`. B2 adds a
+  `StackGrowth` argument, which `recover` passes unchanged to its retry
+  (see "Shared files"). It
+  runs the protocol below and is called with interrupts on and no lock
+  held. It has three callers:
+  - the `oom` arm of `linux::signal::exception`, which `idt.rs`'s `#PF`
+    handler reaches through `user_exception` (`idt.rs` doesn't change);
+  - `user::fault_in_writable`, whose contract already promises no lock
+    held and interrupts on: futex's fault-in;
+  - B1's ktests.
+- **Results by caller:**
+  - **`Resolved`:** the arm returns to ring 3, which re-executes the
+    instruction; `fault_in_writable` returns `Ok`.
+  - **`Failed`:** a retry found the mapping gone. The arm delivers it as
+    the non-oom path would (`SIGSEGV` with `cpu_fault`'s code, or
+    `SIGBUS`); `fault_in_writable` returns `FaultIn::Fault`.
+  - **`Dying`:** the faulter's own `SIGKILL` is pending, or its group is
+    already exiting. The arm returns, and the kill ends the faulter on its
+    way out. `fault_in_writable` returns `FaultIn::OutOfMemory` without
+    its WARN; futex's `-ENOMEM` then can't be seen, since the task dies
+    first.
+  - **`Fallback`:** see step 6. The arm logs today's line (it has the `rip`)
+    and ends the faulter with `SIGKILL` and `SI_KERNEL`.
+    `fault_in_writable` returns `FaultIn::OutOfMemory` and keeps its
+    existing WARN.
+- **A faulter with no Linux process** (a kernel thread, a ktest) is never
+  a candidate and never `Dying`; steps 1 and 3 don't apply to it.
+- **A kernel user copy's fault keeps `-EFAULT`** and its WARN (`idt.rs`,
+  "out of memory resolving a kernel user copy's fault"). It can't wait:
+  it may run under Lock 0 or level 00 locks. **Lumen departs:**
+  - Linux's fixup also returns `-EFAULT` on `VM_FAULT_OOM`
+    (`kernelmode_fixup_or_oops`, `arch/x86/mm/fault.c:1428–1435`). But
+    there the copy's own page allocation has already run the OOM killer,
+    and it usually succeeds.
+  - In Lumen, a `read(2)` into a fresh buffer at OOM returns `-EFAULT` and
+    kills nothing.
+  - `madvise(MADV_POPULATE_*)`'s `-ENOMEM` differs the same way.
+- **`mmap`, `brk` and `mremap`** keep M10's rule: `-ENOMEM` only for
+  limits and address-space exhaustion.
+
+**The RSS counter.**
+- **What it counts:** `AddressSpace` gains `rss_pages: AtomicU64`, the
+  number of user leaves in its page tables. That is the same set
+  `statm()`'s `resident` walk counts: counted private leaves,
+  shared-anonymous leaves, page-cache (`PTE_SHARED`) leaves, and
+  `PROT_NONE` leaves, which keep their frame. Linux's `get_mm_rss` adds
+  `MM_FILEPAGES`, `MM_ANONPAGES` and `MM_SHMEMPAGES`, counted per PTE
+  (`include/linux/mm.h`), so a page shared by two address spaces counts in
+  both, as here.
+- **No walk under the fault.** The counter is kept at map and unmap time,
+  under Lock 1, with `Relaxed` adds; selection reads it without Lock 1.
+- **Two wrappers do the counting:**
+  - `AddressSpace::map_leaf`, around `paging::map_user_page_counted`
+    (+1 on success);
+  - `AddressSpace::unmap_leaves`, around `paging::unmap_user_range` (−1
+    per leaf its callback sees).
+
+  Every call site in `user_vm.rs` uses them, so a future site can't
+  forget to count. Today's sites:
+  - the three installs: `map_user_frame` (every counted leaf),
+    `map_file_page`, and `mremap`'s page-cache leaf;
+  - the four removals: `unmap_range_locked`, the CoW split's single-leaf
+    unmap in `split_private_leaf`, `Drop`'s final unmap, and `mremap`'s
+    source unmap. The last one clears moved leaves without going through
+    `unmap_range_locked`.
+- **Teardown** ends with the counter at 0, and a `debug_assert` checks it.
+  Debug assertions are on in every build (`[profile.release]`).
+- **The badness score** is `rss_pages + table_pages`. `table_pages` is the
+  existing count of lower-half page-table frames, without the root. Linux's
+  `oom_badness` (`mm/oom_kill.c:231`) is `get_mm_rss + MM_SWAPENTS +
+  pgtables/PAGE_SIZE`; Lumen has no swap entries. `oom_score_adj` and
+  `/proc/<pid>/oom_*` are out of scope, so the adjustment is always 0.
+- **`statm()` keeps its walk.** It isn't on the fault path. A ktest checks
+  that `rss_pages()` equals `statm().resident` after every step of a
+  sequence (B1's tests below).
+
+**The victim record.**
+- **The flag:** each `AddressSpace` gains `oom: AtomicU8`, one of `None`,
+  `Victim` or `Reaped`, like Linux's `MMF_OOM_VICTIM`.
+- **Two global atomics:**
+  - `OOM_PENDING: AtomicUsize`, the number of spaces in state `Victim`;
+  - `OOM_GEN: AtomicU64`, bumped whenever a victim's teardown finishes.
+- **Marking:** selection marks the winner with
+  `compare_exchange(None → Victim)` and increments `OOM_PENDING`. The
+  exchange fails once the space has been torn down, so the record can't go
+  stale.
+- **Marking order:** increment `OOM_PENDING`, then do the exchange; if the
+  exchange fails, undo the increment. So the count never dips below zero.
+- **Teardown** (`teardown()`, the last `drop_user`, which runs with no lock
+  held) does `swap(Reaped)` once its frames are released and Lock 1 is
+  dropped. If the old value was `Victim`, it decrements `OOM_PENDING`,
+  then bumps `OOM_GEN` (`SeqCst`), then wakes `OOM_WAIT`, in that order.
+  - `Drop` doesn't wake: `release_previous` can drop the last reference
+    under a run-queue lock (level 10f), where taking a wait-queue lock is
+    forbidden. It only does `debug_assert!(oom != Victim)`.
+- **Encapsulation:** the flag and the two counters are private to
+  `mm::oom`.
+- **Clone during a kill:** a `CLONE_VM` child created during the kill is
+  refused, because `link_child` rechecks the parent's group exit
+  (`EINTR`).
+- **Why this is safe:** the flag lives in the space itself, so a freed and
+  reused address can't match an old record (no ABA). Teardown takes no
+  lock for it, and the waiter's condition reads only an atomic.
+
+**Victim selection.**
+- **The unit is the address space.** Killing one `CLONE_VM` sharer frees
+  nothing while another process still uses the space. Linux scores tasks
+  but then kills every process sharing the victim's mm
+  (`__oom_kill_process`, `mm/oom_kill.c:967–989`). Lumen does the same.
+- **Candidates:** every live, non-zombie process in `PROCS` with an
+  address space, except:
+  - **pid 1** (`oom_unkillable_task`, `mm/oom_kill.c:163–170`: global
+    init). It is the reaper, with no user thread and an empty placeholder
+    space.
+  - **Kernel threads and WASM apps.** They aren't in `PROCS` and own no
+    `AddressSpace`.
+  - **A `vfork` child whose live parent still shares its space** (Linux's
+    `in_vfork`, `mm/oom_kill.c:222`). The parent is scored, and the kill of
+    the sharers takes the child with it. If the parent is gone, the child
+    is scored.
+- **"Exiting" means:** `SIGKILL` is pending, or the group exit has started
+  (`SignalState::ending()`).
+- **Exiting processes are scored like any other.**
+  - The kill step sends `SIGKILL` only to groups that aren't already
+    exiting, and logs the WARN only if it sent one to the winner.
+  - If the winner and every process sharing its space are exiting
+    (vfork children included), the space is marked `Victim` and nothing
+    is sent; the faulter waits for its teardown. This is Linux's
+    `task_will_free_mem` path (`mm/oom_kill.c:869–914`, used at 1025–1030
+    and 1121–1130).
+  - The sharers are examined only for the chosen winner, so the walk
+    stays O(n).
+- **The choice:** the highest score wins. A tie goes to the newest
+  process, the larger `usage_slot`, which is the existing monotonic
+  `NEXT_USAGE_SLOT` stamp taken in `Process::new`. Pids wrap, so they
+  can't give the order. In Linux, `for_each_process` walks oldest first
+  and replaces the chosen task on equal points (`points <
+  oc->chosen_points` skips only smaller scores, line 343), so the later
+  task wins.
+- **Pure logic in a crate:** `crates/lumen-proc/src/oom.rs`.
+  - `choose_victim(candidates: impl Iterator<Item = Candidate>) ->
+    Option<u32>` takes candidates `{ pid, order, rss, tables }` and
+    returns the winner's pid, or `None` when no candidate has a nonzero
+    score.
+  - It is host-tested. The kernel builds the candidates under `PROCS`
+    without allocating.
+- **The kernel adapter:** `candidate_of(view) -> Option<Candidate>`, which
+  ktests feed made-up views. It filters out pid 1, zombies, processes
+  with no space, and `vfork` children as above.
+- **Step 2's result** is a kernel type, `Decision`: `Retry`,
+  `Wait(seen)`, `Victim { .. }` or `Fallback`. `Wait` comes from
+  `OOM_PENDING`, before the walk.
+
+**Locks and the no-allocation rule.**
+- **No new lock.** Selection, the mark and the kill happen in one `PROCS`
+  (10a) hold. Under it, each candidate's `Process::mm` (10c, a leaf) is
+  taken briefly to read the two counters through the `Option<Arc>`
+  without cloning it. Separately, never together with `Process::mm`, the
+  candidate's `Process::signal` (10b) is read for "fatal pending".
+- **The kill** goes through a new `ProcTable` entry point that sends
+  `SIGKILL` (`SI_KERNEL`) to one live thread of each target thread group,
+  inside the same hold (`send_to(process, Some(tid))`'s path). A `SIGKILL` to any thread starts the group exit
+  (`process/signal.rs`, the `kills_by_default` branch). The group-wide
+  `send_to` builds a `Vec` of candidate threads, so it isn't used. A
+  standard signal's pending slot is a fixed array (`lumen-signal`'s
+  `standard: [None; 31]`).
+- **The log line's values** are copied to the stack under `PROCS`:
+  - the pids;
+  - the kB;
+  - the comm: the leader thread's sanitized `TaskName` display, or the
+    sanitized `exited_leader_comm` once the leader has exited.
+
+  Any `Arc<Thread>` cloned to read the comm is dropped after `PROCS` is
+  released, as `try_process_comm` does. The WARN is logged after that.
+- **The wait queue:** `OOM_WAIT` is a `WaitQueue::new_retained()`.
+  - Today's `reserve_waiter()` reserves room for one more waiter than
+    the current length, so two faulters that reserve before either
+    pushes still make the second `push_back` allocate.
+  - B1 adds a `WaitQueue` entry point that does `try_reserve(1)` and the
+    `push_back` in one hold of the queue's lock, then blocks killably. A
+    failed reservation returns an error, and `recover` returns
+    `Fallback`.
+- **Nothing allocates under `PROCS`** (the walk iterates the existing
+  `BTreeMap`s), and no page-table lock or Lock 1 is held across the walk.
+  Section 9's lock list doesn't change.
+
+**The protocol** (`oom::recover`), with no lock held and interrupts on:
+1. **Already dying:** if the faulter's process is exiting, or its own
+   space is marked `Victim`, return `Dying`. Linux checks
+   `task_will_free_mem(current)` first (`mm/oom_kill.c:1126`), and its
+   `pagefault_out_of_memory` returns on a fatal signal (line 1192).
+   Steps 2, 4 and 6 repeat this check.
+2. **Decide** in one `PROCS` hold:
+   1. Load `seen = OOM_GEN` (`SeqCst`) before anything else. A teardown
+      that finishes after this point is never missed.
+   2. **Last chance**, at most once per `recover` call: if `OOM_GEN`
+      differs from its value when `recover` began, another victim's
+      teardown has just freed memory. Release `PROCS` and go to step 5.
+      Linux makes one last allocation try under `oom_lock`
+      (`__alloc_pages_may_oom`, `mm/page_alloc.c:3597–3607`, "to catch a
+      parallel oom killing").
+   3. **`OOM_PENDING > 0`:** release `PROCS` and go to step 4 with `seen`.
+   4. **Otherwise choose:**
+      - **A winner:** mark its space `Victim` (increment, exchange; on a
+        failed exchange, undo and go to step 5, since its teardown already
+        ran). Send `SIGKILL` to every group sharing the space that isn't
+        already exiting (`Arc::ptr_eq`). Pid 1 is never among them; Linux
+        skips global init here too (`mm/oom_kill.c:973–979`). Release
+        `PROCS`. Log the WARN if the winner itself was sent `SIGKILL`.
+      - **`None`:** release `PROCS` and go to step 6.
+3. **The victim is the faulter's own space** (the faulter's process, or a
+   process sharing its space): return `Dying`. The faulter's own pending
+   `SIGKILL` (or its group exit) ends it, with no wait and no retry.
+4. **Wait for the teardown:**
+   - Enqueue on `OOM_WAIT` through the reserving entry point, then wait
+     killably until `OOM_GEN != seen`. If the reservation fails, go to
+     step 6.
+   - **The wait is killable:** a `SIGKILL` sent to the faulter (another
+     faulter chose it) ends the wait (`Wake::Interrupted`), and `recover`
+     returns `Dying`.
+   - **No timeout.** The wait ends on the teardown, not on a time.
+   - **Lumen departs:** Linux's `oom_reaper` unmaps a victim's memory even
+     while the victim is blocked. Lumen has none, so a victim blocked in an
+     uninterruptible wait delays the faulter until it leaves that wait.
+     Lumen's long waits (pipes, sockets, futexes, child state, record
+     locks) are killable.
+5. **Retry:** call `handle_page_fault` again with no lock held.
+   - **`Resolved`:** return `Resolved`.
+   - **`Invalid` or `BusError`:** return `Failed`.
+   - **`OutOfMemory`:** go back to step 1.
+
+   The loop is bounded. The last chance runs at most once per call, and
+   every other pass either kills a new process, waits for a teardown, or
+   picks the faulter's own space: a ring-3 faulter holds leaves, so it is
+   always a candidate. In Linux, user space likewise refaults
+   (`pagefault_out_of_memory` only warns, `fault.c:1437–1442`), and the
+   next allocation runs the OOM killer again (`mm/page_alloc.c`).
+6. **The fallback:** return `Fallback`. This happens for `None` (no
+   candidate has a nonzero score, which is practically unreachable for a
+   ring-3 faulter) or a failed wait-queue reservation (a heap allocation
+   failing at OOM: rare, but reachable). The ring-3 arm logs today's
+   line unchanged: `pid <m>: out of memory resolving a user page fault at
+   cr2 <addr> (rip <addr>); ending the process`.
+
+**Lumen departs, during exit cleanup.** A thread that is already exiting
+and hits OOM in `fault_in_writable` (robust-list cleanup, `owner_died`)
+gets `Dying`. Its cleanup stops, so waiters on a shared robust mutex don't
+see `OWNER_DIED`. Linux lets the dying task use memory reserves and finish
+(`mm/oom_kill.c:1126–1130`).
+
+**The log lines** (target `mm`). Tests match these, so they are an
+interface:
+- **A kill:** exactly one line per winner sent `SIGKILL`; sharers get no line of their
+  own, as in Linux:
+
+  ```text
+  WARN  mm: out of memory: killed pid <n> (<comm>) rss <kB> kB, faulting pid <m>
+  ```
+
+  - `<comm>` is at most 15 bytes, read as above.
+  - `<kB>` is `rss_pages * 4` at selection, not the score.
+  - `<m>` is the faulter's process pid, as today's line prints it. It
+    equals `<n>` when the faulter is its own victim.
+- **The fallback:** today's WARN, as above.
+
+`test_ktest.py`'s list of expected ktest WARNs gains both lines, since
+B1's ktests produce them. `klog.py` gains named patterns beside `UNDERRUN_WARNING` (not `HOST_TIMED`
+entries: the code, not the host, decides whether they appear):
+- `OOM_KILL_WARNING`, with groups `victim`, `comm`, `kb` and `faulter`;
+- `OOM_FALLBACK_WARNING`, today's line.
+
+`lumen_harness/mm_scale.py`'s `capacity_kill` matches today's line only.
+After B1, the scale probe, running alone, is killed through
+`OOM_KILL_WARNING`. B1 changes `capacity_kill` to accept either pattern,
+importing both from `klog.py`, and updates `tests/harness/test_mm_scale.py`
+(its `OOM_LOG`) to test both. `test_mm_scale[*]` is heavy, so B1's PR needs
+a heavy run on KVM.
+
+**B1's tests:**
+- **`scenario:test_linux_vm::test_oom_kills_largest_process`**, on the
+  smallest guest that runs the probe (at most 512 MiB). The probe follows
+  `test_linux_vm`'s existing pattern:
+  1. A driver reads `MemAvailable` from `/proc/meminfo` once, prints its
+     own pid, and forks two children. Both print their pids.
+     - **Big** populates 70% of `MemAvailable` with
+       `MADV_POPULATE_WRITE`, prints `filled`, then sleeps.
+     - **Small** waits on a pipe the driver writes after reading `filled`.
+       It then touches pages with plain stores (ring-3 faults) until it has
+       touched 50% of that `MemAvailable`, prints `small done`, and exits
+       0. That is more than the memory left free, so Small's fault finds
+       no frame, and Small's resident set is still below Big's.
+  2. The scenario waits for the WARN with no time ceiling, passing
+     `allow=OOM_KILL_WARNING`.
+  3. It asserts:
+     - the WARN's `victim` is Big and its `faulter` is Small (victim ≠
+       faulter, which a kill-the-faulter mutant fails);
+     - the driver reaps Big with `WTERMSIG == SIGKILL` (it prints 137);
+     - Small exits 0 after `small done`;
+     - no `OOM_FALLBACK_WARNING` line appears;
+     - a shell command run afterwards answers (liveness only).
+  4. It asserts nothing about `leaked_frames`: reclaim makes that number
+     negative.
+- **Ktests.** Two seams make selection reachable in a ktest guest, where
+  frames are plentiful: `recover`'s last chance never fires unless
+  `OOM_GEN` moved, and a ktest-only candidate source replaces the `PROCS`
+  walk with made-up views. Ktests run one at a time, so the OOM globals
+  don't race another ktest.
+  - **`oom_choose_victim_over_made_up_scores`**, through `candidate_of`
+    over made-up views:
+    - the largest score wins, and `tables` counts in it;
+    - pid 1, zombies and a `vfork` child with a live parent are skipped;
+    - on a tie, the larger `usage_slot` wins;
+    - `OOM_PENDING > 0` gives `Decision::Wait`.
+  - **`oom_rss_counter_matches_statm`**: after each step, `rss_pages()`
+    equals `statm().resident`. The steps, in this order:
+    1. a demand fault;
+    2. a `PROT_NONE` leaf;
+    3. a file map and its fault;
+    4. `fork_copy` (both spaces);
+    5. a CoW split in the child (so the split really unmaps a shared leaf);
+    6. `MADV_DONTNEED`;
+    7. an `mremap` move of private and page-cache leaves;
+    8. `munmap`;
+    9. teardown, which leaves 0.
+
+    A mutant that skips any wrapper's count at one of these sites fails it.
+    `Drop`'s unmap is checked only by its `debug_assert`.
+  - **`oom_kills_sharers_and_waits_for_teardown`**:
+    1. Two test processes share a space of their own, not the fixture's.
+    2. Both get `SIGKILL`.
+    3. A second faulter thread, confirmed blocked on `OOM_WAIT` before
+       anything else happens, wakes when the space's teardown bumps
+       `OOM_GEN`.
+    4. A third, confirmed blocked and then killed, returns `Dying`.
+  - **`oom_recover_retries_and_falls_back`**, driving `recover` through
+    `inject_fault_failures` (at least 4, since each `handle_page_fault`
+    uses two) and the candidate seam:
+    - a retry succeeds after a real victim's teardown;
+    - the address is unmapped while the faulter waits, so the retry
+      returns `Failed`;
+    - with no candidate, `recover` returns `Fallback`.
+- **Lumen's scenario risk** (noted in B1's PR): unlike today's
+  `capacity_kill`, the guest stays near zero free frames from Big's kill
+  until its exit. Big exits nonzero at once if `MADV_POPULATE_WRITE`
+  fails, so the test fails fast instead of waiting for a WARN.
+- **Host tests:**
+  - `lumen-proc`'s `oom` module: ordering, ties and `None`;
+  - `test_mm_scale.py` and `tests/harness/test_klog.py` for the two
+    patterns.
+- **Feature row:** in `mm.toml`, naming the scenario, the four ktests and
+  `cargo:lumen-proc`. The PR also needs a heavy run (`test_mm_scale`).
+
+##### B2 (#611, #613, #631): `mm` edge cases
+
+- **#611, `RLIMIT_AS` for stack growth comes from the faulting process.**
+  - **Linux:** `acct_stack_growth` (`mm/mmap.c:1011`) calls
+    `may_expand_vm`, which reads `rlimit(RLIMIT_AS)`, that is
+    `current->signal` (`mm/mmap.c:2010`). That is the faulting task's
+    limit, even when `clone(CLONE_VM)` without `CLONE_THREAD` shares the
+    mm between processes with different limits.
+  - **Lumen today:** one cached `AddressSpace::rlimit_as`, overwritten by
+    whichever sharer last called `setrlimit`.
+  - **Fix:**
+    - **Remove the cache:** `AddressSpace::rlimit_as`, `set_rlimit_as`
+      and the writes at fork (`user_vm.rs`, `fork_copy_inner`), at exec's
+      commit (`commit_loaded_elf`) and in `Process::rlimit_checked`
+      (`process.rs`).
+    - **Keep two different uses:** `exec.rs`'s `rlimit_as` (the ELF load
+      check) and `process/signal.rs`'s `vm_limits()` (mmap's check) stay.
+    - **Pass the limit in:** the fault path takes it as an argument,
+      `handle_page_fault_with(addr, error_code, growth: StackGrowth)`,
+      where `StackGrowth` is `Allow { rlimit_as }` or `Deny`.
+      - `idt.rs`'s `#PF` arm and B1's retry in `oom::recover` pass
+        `Allow`, with the faulting process's soft limit read before
+        Lock 1.
+      - The read is lock-free: a per-`Process` `AtomicU64` mirror of the
+        soft `RLIMIT_AS`. It is written under `Process::signal` in two
+        places: `inherit_signals` (fork and clone copy the parent's
+        rlimits there, after `Process::new` built default ones) and the
+        `RLIMIT_AS` arm of `rlimit_checked`, inside its lock hold.
+      - A thread with no Linux process (kernel threads and ktests use
+        `try_current_thread`) gets `Allow { rlimit_as: u64::MAX }`.
+    - **`handle_page_fault(addr, error_code)`** stays as a wrapper for the
+      ktests. It builds `StackGrowth` from the current thread through the
+      same helper `idt.rs` uses.
+    - **B1's `oom::recover`** gains a `StackGrowth` argument and passes it
+      unchanged to its retry: `Allow` from the ring-3 arm, `Deny` from
+      `fault_in_writable`.
+  - **Paths that copy pages in don't grow the stack (Linux's GUP):**
+    `user::fault_in_writable` and `madvise`'s `MADV_POPULATE_*` loop
+    (`user_vm.rs`) pass `Deny`.
+    - In v6.12, GUP never expands a stack (`gup_vma_lookup`,
+      `mm/gup.c:1326–1358`), and both are GUP paths in Linux: futex's
+      `fault_in_user_writeable` and `madvise_populate`.
+    - So a futex word's write fault-in below `stack_committed` is
+      `-EFAULT`. A futex read through a user copy still grows the stack,
+      in Linux and in Lumen.
+    - The populate loop treats reservation pages below `stack_committed`
+      as unmapped, so `MADV_POPULATE_*` there is `-ENOMEM`, as for Linux's
+      unmapped range, not the `-EFAULT` a plain `Invalid` would give.
+    - This changes behaviour, and it gets a test.
+  - **Remote accesses:** Linux's `__access_remote_vm` (ptrace,
+    `/proc/<pid>/mem`) does call `expand_stack`, charged against the
+    accessor's limit (`mm/memory.c`). Lumen has no such path today; one
+    added later must pass the accessor's limit.
+  - **Tests:**
+    - **A ktest:** two processes share one space through
+      `CLONE_VM | SIGCHLD`, and the faults are built through the same
+      helper `idt.rs` uses.
+      1. The child sets its `RLIMIT_AS` through the `setrlimit` syscall
+         path, to the space's current `statm().size` in bytes.
+      2. It touches the page just below `stack_committed`: `SIGSEGV`.
+      3. The parent, with its higher limit, touches the same page and
+         succeeds.
+      4. A forked child of the limited process inherits its limit (the
+         mirror's initialisation).
+    - **A second ktest,** run inside the space (`UserSpaceGuard::enter`):
+      below `stack_committed`, `fault_in_writable` gives
+      `FaultIn::Fault` (`-EFAULT`) and `MADV_POPULATE_WRITE` gives
+      exactly `-ENOMEM`, and `stack_committed` doesn't move.
+    - **The `mm.toml` row.**
+- **#613, an `mremap` that moves stack pages takes them out of the stack
+  reservation.**
+  - **Linux:**
+    - `move_vma` copies the VMA with `copy_vma` (`mm/mremap.c:714`),
+      through `vm_area_dup` (`mm/vma.c:1665`), or merges it into a
+      neighbour (`vma_merge_new_range`, `mm/vma.c:1640`).
+    - Either way the moved VMA keeps `VM_GROWSDOWN` (`VM_STACK`), and
+      `vm_stat_account` charges its full length to `total_vm` and
+      `stack_vm` (`mm/mremap.c:769`, `mm/mmap.c:2033`).
+    - So it counts against `RLIMIT_AS` in full, and never against
+      `RLIMIT_DATA` (`is_data_mapping`, `mm/vma.h:391`).
+  - **Lumen today:** the destination keeps `is_stack` (`lumen-vm`'s
+    `validate_remap`, `crates/lumen-vm/src/flags.rs`). So `charged_start`
+    clamps it to `stack_committed` and charges nothing, and a later refault
+    of a discarded page treats the distance to the stack as growth.
+  - **Fix:** `Vma::is_stack: bool` becomes `Vma::stack: StackRole`, one of
+    `None`, `Reservation` (exec's stack and its split pieces: today's
+    `true`) or `Moved`.
+    - **When:** a remap whose source is a `Reservation` piece and whose
+      destination is a different address (a move, not an in-place resize)
+      gives the destination `Moved`.
+    - **What it may move:** only committed reservation pages (at or above
+      `stack_committed`). A source range reaching below it is `-EFAULT`:
+      in Linux there is no VMA there. Without this rule, moving
+      uncommitted pages would turn a zero charge into a full one and get
+      past `RLIMIT_AS`, since the growth check runs only when
+      `new_len > old_len`.
+    - **Moving again:** a `Moved` source stays `Moved`, including a move
+      back into the reservation's range. `Moved` merges with `Moved` only:
+      never with `Reservation` or a plain mapping.
+    - **What `Moved` means:**
+      - It is charged in full, as in Linux.
+      - It is not a data mapping (`is_data_vma`, the mprotect preview's
+        data check), and statm counts it in its data+stack field.
+      - A fault there is an ordinary demand fault, never stack growth.
+      - Fork copies it.
+      - It never merges with a `Reservation` piece.
+    - **Lumen departs:** a `Moved` VMA doesn't grow down. Linux's keeps
+      `VM_GROWSDOWN` and could expand on a fault in the gap below it. No
+      test or census does this.
+  - **Tests:**
+    - **lumen-vm host tests:**
+      - the existing `stack_identity_...` test now expects `Moved`;
+      - `is_data_vma` is false for `Moved`;
+      - fork keeps `Moved`;
+      - a moved heap stays `None`;
+      - an in-place resize (`dest == old`) stays `Reservation`;
+      - `Moved` never merges with `Reservation`;
+      - moving uncommitted pages is refused.
+    - **The host repro from the issue:** moving one committed page keeps
+      `total_bytes` at 131072.
+    - **A ktest:** move a populated stack page, then check that:
+      - `statm().size` and `data_stack` are unchanged;
+      - an `mmap` that would exceed `RLIMIT_AS` by that page is refused;
+      - a refault after `MADV_DONTNEED` doesn't move `stack_committed`.
+- **#631, a failed fixed `mremap` keeps v6.12's side effects.**
+  - **Linux:** `mremap_to` (`mm/mremap.c:912–933`) runs in this order:
+    1. Only with `MREMAP_FIXED`, it unmaps the destination
+       `[new_addr, +new_len)`.
+    2. If `old_len > new_len`, it unmaps the source tail
+       `[addr+new_len, addr+old_len)` and sets `old_len = new_len`.
+       `MREMAP_DONTUNMAP` requires `old_len == new_len`, so it never
+       reaches this step.
+    3. Only then come `vma_to_resize`'s checks (lines 849–869): the span
+       `-EFAULT`, `VM_DONTEXPAND`'s `-EFAULT`, mlock's `-EAGAIN`,
+       `may_expand_vm`'s `-ENOMEM`. After them come `MREMAP_DONTUNMAP`'s
+       own `may_expand_vm` check (937–941) and `get_unmapped_area`.
+
+    So a fixed call failing any of those has already unmapped the
+    destination, and a shrinking one has also unmapped the source tail.
+    The source's head stays mapped. A `MREMAP_DONTUNMAP` call without
+    `MREMAP_FIXED` unmaps nothing.
+  - **Lumen today:** `AddressSpace::mremap` returns `-EFAULT` first, and
+    runs its growth check (`check_mremap_growth`) before any unmap.
+  - **Fix:**
+    - Do Linux's unmaps, in Linux's order: the destination only with
+      `MREMAP_FIXED`, and the source tail only when shrinking. Both run
+      ahead of every check listed above.
+    - Each unmap uses munmap's full sequence, as mremap's shrink path
+      already does: `vmas.unmap_discard`, `unmap_range_locked`
+      (shootdowns and reference release), `ImageRange::trim` and
+      `release_unmapped_files`.
+    - This applies to private and shared mappings.
+    - The checks that precede Linux's unmaps stay first: alignment,
+      `TASK_SIZE`, overlap and map count.
+  - **Tests:**
+    - `mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/0`
+      and `/1` leave `gvisor-mm-xfail.txt`.
+    - **A ktest, the shrinking case:** after the `-EFAULT`, the destination
+      and the source tail have no leaves, the source head keeps its
+      leaves, and a pinned frame from the tail drops its reference.
+    - **The growing case:** a fixed growing remap refused for `RLIMIT_AS`
+      returns `-ENOMEM`, the destination has no leaves, and the source is
+      intact. The limit sits below the post-unmap size plus the growth.
+    - **`MREMAP_DONTUNMAP` without `MREMAP_FIXED`:** a failing call unmaps
+      nothing.
+    - The checks look at leaves and reference counts, not the global
+      `frame::counts`, which other CPUs change.
+- **B2 owns:**
+  - `kernel/src/mm/user_vm.rs`: `mremap`, the fault entry and its
+    `StackGrowth`, `madvise`'s populate loop, and the removal of
+    `rlimit_as`;
+  - `crates/lumen-vm`;
+  - `kernel/src/linux/process.rs`'s mirror and `rlimit_checked` line;
+  - the one-line `handle_page_fault` calls in `idt.rs` and `user.rs`;
+  - the ktests that call `set_rlimit_as` (`syscall/proc.rs`, and
+    `user_vm.rs`'s pressure ktest);
+  - the two xfail lines.
+
+  B2 shares `user_vm.rs` and `user.rs` with B1, and `oom::recover` (B1's)
+  gets B2's `StackGrowth` argument. Whichever PR merges second adds it.
+
+##### B3 (#619, #620, #633): file and pipe edge cases
+
+- **The page-slot model** (#633). In Linux, a pipe holds at most
+  `max_usage` buffers (slots), each within one page. Each slot has its own
+  offset in its page, its length, and a merge flag.
+  - **Writes merge** (`pipe_write`, `fs/pipe.c:473–494`):
+    `chars = total_len & (PAGE_SIZE-1)` bytes go into the last buffer when
+    it is mergeable and `offset + len + chars <= PAGE_SIZE`. The rest fills
+    new slots a page at a time.
+  - **File → pipe splices never merge.** They add one slot per source page
+    piece (`splice_folio_into_pipe`, `mm/filemap.c:2844–2865`: each piece
+    is `min(PAGE_SIZE - offset, size)`).
+  - **Pipe → pipe splices** move whole buffers, keeping their merge flag.
+    A partial move copies the bytes into a new slot and clears the flag
+    (`fs/splice.c:1816–1845`).
+  - **`tee`** copies slots and clears the flag (`fs/splice.c:1936–1937`).
+  - **`vmsplice`** adds one unmergeable slot per user-page piece
+    (`iter_to_pipe`, `fs/splice.c:1448–1490`).
+  - **Space:**
+    - `do_splice_read` caps a file read at the free slots times
+      `PAGE_SIZE` (`fs/splice.c:971–972`), and `splice_folio_into_pipe`
+      splits it per page. So a source starting mid-page fits one page's
+      remainder fewer bytes.
+    - A pipe→pipe splice moves at most one buffer per free slot.
+    - `wait_for_space` blocks while `pipe_full(head, tail, max_usage)`
+      (`fs/splice.c:1271`, `pipe_fs_i.h:169`).
+    - A pipe is writable, and poll gives `POLLOUT`, when a slot is free
+      (`fs/pipe.c:417–425, 695`).
+    - A read that began with the pipe full wakes writers, whether or not
+      it frees a slot (`fs/pipe.c:274, 401`).
+    - `pipe_resize_ring` refuses a size below the occupied slots with
+      `-EBUSY`.
+  - **The merge comes first.** A `write` to a full pipe whose last slot is
+    mergeable and has room for `chars` still merges those bytes, on the
+    write's first step only. It then waits for slots for the rest.
+  - **Lumen today:** `lumen-pipe` is a byte ring. Splices clamp to the free
+    bytes (`pipe.rs`'s `splice_core`), and `writable()` means at least
+    `PIPE_BUF` bytes free.
+  - **The change:**
+    - **Storage:**
+      - `lumen-pipe`'s buffer becomes `max_usage` page cells. Each
+        occupied slot records `{ offset, len, mergeable }`, so there is no
+        separate byte ring to disagree with.
+      - **Invariant:** every occupied slot has `0 < len` and
+        `offset + len <= PAGE_SIZE`, and the pipe's byte count is the sum
+        of the slots' lengths.
+      - The ring's write index is named `head`, as in Linux. Today's
+        `head` is the read index, and it is renamed.
+      - Creation and `F_SETPIPE_SZ` allocate the cells and slot records
+        together, all or nothing, with the same fallible allocation as
+        today. A resize copies the slots in order, keeping their offsets,
+        and wakes writers when the pipe grows.
+    - **Slot-level entry points in `lumen-pipe`**, because a byte buffer
+      followed by `Pipe::write` would merge and lose slot boundaries:
+      - `push_slot(bytes, offset)` never merges;
+      - `move_slots(src, dst, max)`, for pipe→pipe: whole buffers move
+        with their offset and merge flag, and a partial move copies the
+        bytes into a new unmergeable slot. Each pipe keeps its own cells,
+        so pipes of different capacities work.
+      - `tee_slots(src, dst, max)` copies slots and clears the merge flag.
+
+      `splice_core` and `syscall/pipe.rs` call these instead of
+      `peek`/`write`.
+    - **Pieces by source:**
+      - **A page-cache file (ext4, tmpfs, memfd):** one piece per page,
+        starting at the file offset's position in its page.
+      - **Procfs, devices and other copied sources:** offset 0, one page
+        per piece, as Linux's `copy_splice_read`.
+      - **A socket:** offset 0, one page per piece.
+      - **`vmsplice`:** one piece per user-page piece of each iovec.
+    - **`splice_core`** receives the source kind and its in-page offset,
+      and caps a file read at the free slots × `PAGE_SIZE` less that
+      offset. So it never reads bytes the pipe can't take.
+    - **Every rule above is modelled:**
+      - writes with the merge first;
+      - each source's pieces, and `tee`;
+      - writability and `POLLOUT` by slot;
+      - writer wakeups on a read that began full, as Linux.
+
+      A writer, splice, tee or vmsplice waits while every slot is in use,
+      even with bytes free (after a write's merge). `F_SETPIPE_SZ` below
+      the occupied slot count is `-EBUSY`. `FIONREAD` stays a byte count,
+      and `PIPE_BUF` atomicity holds.
+    - **Existing `lumen-pipe` host tests change to Linux's results.** The
+      implementer recomputes each under the rules above, and the PR lists
+      the old and new values:
+      - `partial_nonblocking_writes`: a 2-slot pipe holding 4096 + 3096
+        bytes takes 500 of a 4596-byte nonblocking write (the merge),
+        then finds it full; the later reads change to match.
+      - `sub_pipe_buf_waiter_is_woken_by_small_read_and_wake_signals`: a
+        500-byte read of a full pipe still wakes writers, but
+        `can_progress` is false until a slot frees. The 300-byte write
+        then takes a new slot and fills the pipe again.
+      - `set_capacity_rounding_bounds_and_ebusy` and the exact-boundary
+        wrap test reuse freed bytes in a one-page pipe, which is
+        `WouldBlock` under slots.
+
+      Every other `lumen-pipe` test must still pass.
+  - **Tests:**
+    - `splice_test:SpliceTest.ToPipeWithSmallCapacityDoesNotSpin` leaves
+      `gvisor-mm-xfail.txt`. It splices into a one-page pipe holding 3968
+      bytes and expects the call to block until a signal interrupts it.
+    - `lumen-pipe` host tests for the merge rule, including the slot
+      offset after a read, each splice source's slots, full by slots,
+      writer wakeups and `-EBUSY`.
+    - A ktest: a splice from a file into that nearly full pipe is
+      confirmed blocked before the signal is sent. Then, with a handler
+      installed without `SA_RESTART`, it returns exactly `-EINTR`, having
+      consumed nothing, with the file offset unchanged.
+- **#619, `F_SEAL_GROW` rounds follow the source's page alignment.** It
+  doesn't depend on the slot model.
+  - **Linux:** `sendfile` and `copy_file_range` across files go through
+    `do_splice_direct`, in rounds through a 16-slot internal pipe. A
+    round from a source at offset `o` holds at most
+    `16 * PAGE_SIZE - (o % PAGE_SIZE)` bytes, because the partial first
+    page is one slot. See `shmem_file_splice_read`, which stops at
+    `pipe_full` (`mm/shmem.c:3341`), and `filemap_splice_read`
+    (`mm/filemap.c:2909–2961`), both splitting per page through
+    `splice_folio_into_pipe` (`mm/filemap.c:2853`).
+  - **Lumen today:** `syscall/io.rs`'s `splice_round_remaining` ignores
+    `o`.
+  - **Fix:** the round is `16 * PAGE_SIZE - (o % PAGE_SIZE)`, a change to
+    `splice_round_remaining` alone. `write_locked`'s `F_SEAL_GROW` check
+    then sees Linux's spans.
+  - **Tests:** the issue's case goes in the `F_SEAL_GROW` ktest table and in
+    `test_linux_vm::test_memfd_seals`. Copying 131072 bytes from source
+    offset 1 into a 65535-byte sealed destination at offset 0 transfers
+    65535 bytes, and the next call answers `-EPERM`.
+- **#620, `pwritev2` with `RWF_DSYNC` or `RWF_SYNC` syncs the file it
+  wrote.**
+  - **Linux:** `generic_write_sync` (`include/linux/fs.h:2868–2879`) calls
+    `vfs_fsync_range` on `iocb->ki_filp`, the same `struct file` the write
+    used, over the bytes just written. A sync error replaces the count.
+  - **Lumen today:** `syscall/io.rs` looks the descriptor up again after
+    the write.
+  - **Fix:** keep the write's `IoFile` across the write and its sync, and
+    sync that file's inode. Range syncing isn't required: a whole-file
+    sync is a superset, as `fsync` does today.
+  - **Tests:** a ktest writes an ext4 file. A seam between the write and
+    the sync does two things inline:
+    - arms `Ext4Volume::fail_writes` on the written file's volume, after
+      the write, as the `syncfs` ktest does;
+    - calls `dup2` to put a tmpfs file on the descriptor.
+
+    The call returns `-EIO`, the written file's sync result. A re-resolving
+    mutant syncs the tmpfs file and returns the count.
+- **B3 owns:**
+  - `kernel/src/linux/syscall/io.rs` and `syscall/pipe.rs` (`vmsplice`,
+    `tee`);
+  - `kernel/src/linux/pipe.rs`;
+  - `crates/lumen-pipe`;
+  - `test_linux_vm.py`'s `test_memfd_seals` case (B1 adds a different
+    test to the same file);
+  - B3's `fs.toml` row;
+  - the #633 xfail line.
 
 ### ELF64 loader and initial stack (static M6 built #234/#237; dynamic `PT_INTERP` loader built #255, designed in #246; `dlopen` through ld-musl's file `mmap` built #255, M7)
 
