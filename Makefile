@@ -123,6 +123,14 @@ $(BUILD)/linux/m8_proc: tools/linux-m8/signal_waits.rs tools/linux-m8/signals.rs
 $(BUILD)/linux/m8_proc: tools/linux-m8/threads.rs tools/linux-m8/timers.rs
 $(BUILD)/linux/m8_proc: tools/linux-m8/sessions.rs
 
+# Wave A's static raw-syscall probe (#640).
+$(BUILD)/linux/m8_post_m10: tools/linux-m8/m8_post_m10.rs tools/linux-m8/post_m10.rs tools/linux-m8/common.rs rust-toolchain.toml
+	@mkdir -p $(BUILD)/linux
+	SYSROOT=$$(rustc --print sysroot) && HOST=$$(rustc --print host-tuple) && \
+	rustc --edition 2024 -O --target x86_64-unknown-linux-musl -C panic=abort \
+		-C linker="$$SYSROOT/lib/rustlib/$$HOST/bin/rust-lld" -C linker-flavor=ld.lld \
+		-C target-feature=+crt-static -C strip=symbols $< -o $@
+
 # M9's (#471; ARCHITECTURE section 15, "M9's tests"); each `mod common;`s
 # tools/linux-m9/common.rs.
 M9_LINUX := m9_net m9_unix m9_io m9_proc dnsd
@@ -131,7 +139,7 @@ $(M9_LINUX_OUT): $(BUILD)/linux/%: tools/linux-m9/%.rs tools/linux-m9/common.rs 
 	$(MUSL_EXE)
 
 # Every Linux test binary: built by `build`, staged by both images.
-LINUX_TEST_BINS := $(BUILD)/linux/hello $(BUILD)/linux/m7_test $(BUILD)/linux/m7_vfs $(BUILD)/linux/libm7.so $(M8_LINUX_OUT) $(M9_LINUX_OUT)
+LINUX_TEST_BINS := $(BUILD)/linux/hello $(BUILD)/linux/m7_test $(BUILD)/linux/m7_vfs $(BUILD)/linux/libm7.so $(M8_LINUX_OUT) $(BUILD)/linux/m8_post_m10 $(M9_LINUX_OUT)
 
 # Two kernels: the normal one (the shells) and the in-kernel test build.
 # `| apps`: built first (order-only: the kernel rebuilds when cargo says).

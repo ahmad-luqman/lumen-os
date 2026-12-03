@@ -575,7 +575,7 @@ def test_posix_shm_failure_releases_peer(boot, tmp_path, stage, failure):
 
 def test_m9_small_syscalls(boot, tmp_path):
     """M9 C7 (#484): sendfile, copy_file_range, getresuid/getresgid,
-    madvise(MADV_FREE/MADV_DONTNEED), CPU-time clocks, and membarrier(0x10) staying -ENOSYS;
+    madvise(MADV_FREE/MADV_DONTNEED), CPU-time clocks, and membarrier(0x10) registration;
     capget/capset (#537); and /proc/<pid>/{uid_map,gid_map,ns/net} as Linux
     v6.12 answers them (#549)."""
     m = boot_with_virtio_rng(
@@ -595,7 +595,7 @@ def test_m9_small_syscalls(boot, tmp_path):
             "getresuid-getresgid",
             "madvise-free",
             "cputime-clocks",
-            "membarrier-enosys",
+            "membarrier-register",
             "capget-capset",
             "proc-id-map-ns",
         ], out
@@ -698,5 +698,32 @@ def test_initial_stack_argv_envp_layout(boot, tmp_path):
     ], out
     assert re.search(rf"linux: {PROC} exit=0 leaked_frames=0\b", out), out
     assert "FAIL" not in out, out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def test_post_m10_small_syscalls(boot, tmp_path):
+    """#640: Wave A raw ABI, check order, shared files and fork/exec state."""
+    m = boot_with_virtio_rng(
+        boot,
+        "qemutest",
+        extra=["-smp", "2"],
+        devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True),
+    )
+    m.expect(r"lumen> ", 60)
+    out = run(m, "linux /usr/local/bin/m8_post_m10 post-m10-small-syscalls", 180)
+    assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
+        "wall-time",
+        "times",
+        "scheduler-policy",
+        "advice-syncfs",
+        "membarrier",
+        "close-range-boundaries",
+        "close-range-unshare",
+        "exec-clears-registration-and-cloexec",
+        "exec-reset",
+    ], out
+    assert "FAIL" not in out, out
+    assert "linux: /usr/local/bin/m8_post_m10 exit=0 " in out, out
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS

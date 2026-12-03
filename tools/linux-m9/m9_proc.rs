@@ -1,6 +1,6 @@
 //! `m9_proc`: M9's ring-3 checks of C7's census leftovers (`sendfile`,
 //! `copy_file_range`, `getresuid`/`getresgid`, `madvise(MADV_FREE)`,
-//! CPU-time clocks, and `membarrier(0x10)` staying `-ENOSYS`;
+//! CPU-time clocks, and `membarrier(0x10)` registering private expedited barriers;
 //! `tests/scenarios/test_linux_proc.py`, ARCHITECTURE section 15).
 
 #![no_std]
@@ -610,8 +610,8 @@ fn check_cputime_clocks() -> R {
     Ok(())
 }
 
-fn check_membarrier_enosys() -> R {
-    eq("membarrier(0x10)", sys(SYS_MEMBARRIER, [0x10, 0, 0, 0, 0, 0]), ENOSYS)
+fn check_membarrier_register() -> R {
+    eq("membarrier(0x10)", sys(SYS_MEMBARRIER, [0x10, 0, 0, 0, 0, 0]), 0)
 }
 
 fn capget(hdr: *mut CapHeader, data: *mut CapData) -> i64 {
@@ -1425,7 +1425,7 @@ pub unsafe extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
             ("getresuid-getresgid", &check_getresuid_getresgid),
             ("madvise-free", &check_madvise_free),
             ("cputime-clocks", &check_cputime_clocks),
-            ("membarrier-enosys", &check_membarrier_enosys),
+            ("membarrier-register", &check_membarrier_register),
             ("capget-capset", &check_capget_capset),
             ("proc-id-map-ns", &check_proc_id_map_and_ns),
         ]),

@@ -435,3 +435,25 @@ fn memfd_create(name: UserPtr, flags: u32) -> Result<u64, u32> {
     let fd = slot.install(file, cloexec);
     Ok(fd as u64)
 }
+
+/// Private expedited barriers are registered per address space, shared by CLONE_VM.
+pub(super) fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> u64 {
+    if flags != 0 {
+        return neg_errno(errno::EINVAL);
+    }
+    match cmd {
+        0 => 0x18,
+        0x10 => with_space(|s| {
+            s.register_membarrier();
+            Ok(0)
+        }),
+        0x8 => with_space(|s| {
+            if !s.membarrier_registered() {
+                return Err(errno::EPERM);
+            }
+            crate::mm::membarrier::private_expedited(s);
+            Ok(0)
+        }),
+        _ => neg_errno(errno::EINVAL),
+    }
+}

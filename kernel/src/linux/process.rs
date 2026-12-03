@@ -1254,15 +1254,88 @@ pub fn prepare_exec_files() -> Result<PreparedFiles, u32> {
 /// the last other sharer has left. No page-table or frame-allocator lock is
 /// held. The exclusive lease waits for reservations without spinlocks held.
 pub fn commit_unshare(prepared: PreparedFiles) {
+    commit_unshare_range(prepared, None, false, &mut Vec::new());
+}
+
+/// Install a private copy with an optional punched-out range. Storage for
+/// `punched` is reserved before the exclusive lease and all spinlocks.
+fn commit_unshare_range(
+    prepared: PreparedFiles,
+    range: Option<(u32, u32)>,
+    cloexec: bool,
+    punched: &mut Vec<FileRef>,
+) -> bool {
     let process = current_process();
     let access = process.files_access.write();
     let old = process.files.lock().clone().expect("live process's files");
-    if old.users() > 1 {
-        old.copy_exec_into(&prepared.0, process.pid());
-        let replaced = process.files.lock().replace(prepared.0).expect("live process's files");
-        drop(access);
-        replaced.leave(process.pid());
+    if old.users() <= 1 {
+        return false;
     }
+    old.copy_range_into(&prepared.0, process.pid(), range.filter(|_| !cloexec), punched);
+    if cloexec && let Some((first, last)) = range {
+        // Finish the private copy before publication, so a concurrent
+        // CLONE_FILES cannot inherit a partially marked table.
+        prepared.0.with_table(|table| {
+            for fd in first..=last.min(lumen_vfs::MAX_FDS as u32 - 1) {
+                let _ = table.set_cloexec(fd as i32, true);
+            }
+        });
+    }
+    let replaced = process.files.lock().replace(prepared.0).expect("live process's files");
+    // The process has stopped sharing. Release only its locks on omitted
+    // files, without touching the other members' descriptors or pipe ends.
+    for file in punched.drain(..) {
+        release_locks(&file, LockOwners::Pid(process.pid()), false);
+    }
+    drop(access);
+    replaced.leave(process.pid());
+    true
+}
+
+/// Close or mark an inclusive range, optionally separating CLONE_FILES sharers.
+/// Each removal follows close's lease/closing/table/release protocol.
+pub fn close_range(first: u32, last: u32, cloexec: bool, unshare: bool) -> Result<(), u32> {
+    let shared = || {
+        let files = current_process().files.lock().clone().expect("live files");
+        files.users() > 1
+    };
+    if unshare && shared() {
+        let prepared = prepare_exec_files()?;
+        let mut punched = Vec::new();
+        if !cloexec {
+            punched.try_reserve_exact(lumen_vfs::MAX_FDS).map_err(|_| errno::ENOMEM)?;
+        }
+        let copied = commit_unshare_range(prepared, Some((first, last)), cloexec, &mut punched);
+        if copied {
+            return Ok(());
+        }
+    }
+    let last = last.min(lumen_vfs::MAX_FDS as u32 - 1);
+    let process = current_process();
+    let mut next = first;
+    while next <= last {
+        let _access = process.files_access.read();
+        let files = process.files.lock().clone().expect("live process's files");
+        let _closing = files.closing();
+        let found = files.with_table(|table| {
+            let fd = table.iter_open().map(|(fd, _)| fd).find(|&fd| fd as u32 >= next && fd as u32 <= last)?;
+            let removed = if cloexec {
+                table.set_cloexec(fd, true).expect("open slot");
+                None
+            } else {
+                Some(table.remove(fd).expect("open slot").file)
+            };
+            Some((fd, removed))
+        });
+        let Some((fd, removed)) = found else {
+            break;
+        };
+        if let Some(file) = removed {
+            release_fd(&files, file);
+        }
+        next = fd as u32 + 1;
+    }
+    Ok(())
 }
 
 /// Ktest helper: reserve the replacement before waiting for open reservations.
@@ -4250,6 +4323,7 @@ crate::ktest!(
 #[derive(Clone, Copy)]
 enum LockCleanup {
     Exit,
+    Range,
     Close,
     Dup,
     Replace,
@@ -4310,6 +4384,7 @@ fn shared_files_lock_cleanup(cleanup: LockCleanup) -> crate::ktest::TestResult {
         let before = lock(probe, general::F_GETLK);
         let released = match cleanup {
             LockCleanup::Exit => Ok(()),
+            LockCleanup::Range => close_range(fd as u32, fd as u32, false, false).map_err(|_| VfsError::Io),
             LockCleanup::Close => close_current_fd(fd),
             LockCleanup::Dup => dup_current_fd(0, fd, false).map(|_| ()),
             LockCleanup::Replace => insert_current_fd(fd, replacement),
@@ -5716,5 +5791,68 @@ crate::ktest!(
             }
             Ok(())
         })?
+    }
+);
+
+crate::ktest!(
+    fn close_range_unshare_releases_only_callers_record_locks() {
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::{FlockSpec, LockContext};
+        in_test_process(|pid| {
+            let file = open_kernel_file(b"/tmp/close-range-locks", OpenFlags::O_CREAT | OpenFlags::O_RDWR, 0o600)
+                .map_err(|_| "open")?;
+            let fd = install_current_fd(file, false).map_err(|_| "install")?;
+            let file = current_file(fd).ok_or("file")?;
+            let peer = pid + 100_000;
+            let mut acquired = true;
+            file.inode()
+                .with_locks_mut(&mut |locks| {
+                    for (owner, start) in [(pid, 0), (peer, 20)] {
+                        acquired &= locks
+                            .setlk(
+                                owner,
+                                FlockSpec {
+                                    l_type: general::F_WRLCK as i16,
+                                    l_whence: 0,
+                                    l_start: start,
+                                    l_len: 10,
+                                    l_pid: 0,
+                                },
+                                LockContext { cur_offset: 0, file_size: 0, readable: true, writable: true },
+                                false,
+                            )
+                            .is_ok();
+                    }
+                })
+                .map_err(|_| "acquire locks")?;
+            kassert!(acquired);
+            let old = current_process().files.lock().clone().ok_or("files")?;
+            let sharer = old.share();
+            sharer.enrol(peer);
+            let before = file.fd_ref_count();
+            let result = close_range(fd as u32, fd as u32, false, true);
+            let mut counts = (usize::MAX, usize::MAX);
+            file.inode()
+                .with_locks_mut(&mut |locks| {
+                    counts = (locks.posix_lock_count(pid), locks.posix_lock_count(peer));
+                    let _ = locks.release_posix_for_pid(peer);
+                })
+                .map_err(|_| "inspect locks")?;
+            let old_open = old.with_table(|table| table.get(fd).is_some());
+            let retained = file.fd_ref_count();
+            sharer.leave(peer);
+            kassert_eq!(result, Ok(()));
+            kassert_eq!(counts, (0, 1));
+            kassert!(old_open);
+            kassert!(current_file(fd).is_none());
+            kassert_eq!(retained, before);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn close_range_shared_releases_all_members_record_locks() {
+        shared_files_lock_cleanup(LockCleanup::Range)
     }
 );

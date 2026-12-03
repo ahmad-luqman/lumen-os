@@ -5,6 +5,7 @@
 
 pub mod frame;
 pub mod heap;
+pub mod membarrier;
 pub mod paging;
 pub mod stack;
 pub mod tlb;

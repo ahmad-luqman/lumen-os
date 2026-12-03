@@ -258,18 +258,21 @@ PLANNED: dict[str, frozenset[str]] = {
         "fallocate", "inotify_init1", "preadv", "pwritev", "memfd_create",
         "mlock2", "preadv2", "pwritev2",
     }),
+    "post-M10": frozenset({
+        "gettimeofday", "time", "times", "sched_setparam", "sched_getparam",
+        "sched_setscheduler", "sched_getscheduler", "sched_get_priority_max",
+        "sched_get_priority_min", "sched_rr_get_interval", "readahead",
+        "fadvise64", "syncfs", "membarrier", "close_range",
+    }),
 }
 # fmt: on
 
 # The syscalls M8–M10 leave -ENOSYS by decisions in ARCHITECTURE section 8:
-# M8/M9's membarrier, clone3, execveat, futex_waitv, scheduler-policy calls,
-# signalfd, signalfd4 and times; `Stays -ENOSYS in M10, and why` adds runtime
+# After Wave A: clone3, execveat, futex_waitv, signalfd and signalfd4; `Stays -ENOSYS in M10, and why` adds runtime
 # probes with fallbacks and unseen family members.
 # fmt: off
 ENOSYS_BY_DECISION: frozenset[str] = frozenset({
-    "membarrier", "clone3", "execveat", "futex_waitv", "sched_setparam",
-    "sched_getparam", "sched_setscheduler", "sched_getscheduler", "sched_get_priority_max",
-    "sched_get_priority_min", "sched_rr_get_interval", "signalfd", "signalfd4", "times",
+    "clone3", "execveat", "futex_waitv", "signalfd", "signalfd4",
     "io_uring_setup", "io_uring_enter", "io_uring_register",
     "pidfd_open", "pidfd_send_signal", "pidfd_getfd", "rseq", "userfaultfd",
     "pkey_mprotect", "pkey_alloc", "pkey_free",
@@ -990,13 +993,15 @@ def design_enosys(architecture_md: str) -> set[str]:
 # The kernel's syscall tables (kernel/src/linux/mod.rs): `pub const M6_SYSCALLS:
 # &[(u32, &str)] = &[ ... ];` and its M7–M10 siblings, each row
 # `(general::__NR_<name>, "<name>"),`.
-_TABLE = re.compile(r"pub const (M\d+)_SYSCALLS: &\[\(u32, &str\)\] = &\[(.*?)\];", re.DOTALL)
+_TABLE = re.compile(
+    r"pub const (M\d+|POST_M10)_SYSCALLS: &\[\(u32, &str\)\] = &\[(.*?)\];", re.DOTALL
+)
 _ROW = re.compile(r'\(general::__NR_(\w+), "(\w+)"\),?')
 
 
 def kernel_tables(linux_mod_rs: str) -> dict[str, list[str]]:
     """The syscall names in each of `kernel/src/linux/mod.rs`'s tables, by
-    milestone (`M6`–`M10`), in their order (a name twice is kept,
+    milestone (`M6`–`M10`, `post-M10`), in their order (a name twice is kept,
     for the caller to refuse). A row whose constant and name differ, a name
     x86-64 doesn't have, anything in a table that isn't a row, a table declared
     in a shape this can't read, or no tables at all is a `CensusError`."""
@@ -1013,10 +1018,12 @@ def kernel_tables(linux_mod_rs: str) -> dict[str, list[str]]:
         if rest := _ROW.sub("", body).strip():
             raise CensusError(f"{milestone}_SYSCALLS: not a row: {rest.split()[0]!r}")
         tables[milestone] = names
-    if unread := sorted(set(re.findall(r"pub const (M\d+)_SYSCALLS\b", code)) - set(tables)):
+    if unread := sorted(set(re.findall(r"pub const (\w+)_SYSCALLS\b", code)) - set(tables)):
         raise CensusError(f"a table of a shape this can't read: {', '.join(unread)}_SYSCALLS")
     if not tables:
         raise CensusError("no `pub const M<n>_SYSCALLS` tables")
+    if "POST_M10" in tables:
+        tables["post-M10"] = tables.pop("POST_M10")
     return tables
 
 
@@ -1030,7 +1037,7 @@ def uncovered(census_names: Iterable[str], tables: dict[str, list[str]]) -> list
 
 def classify(name: str, implemented: set[str]) -> str:
     """`implemented`, `ENOSYS` (by decision), the milestone planning it
-    (`M8`, `M9`, `M10`), or `unplanned`."""
+    (`M8`, `M9`, `M10`, `post-M10`), or `unplanned`."""
     if name in implemented:
         return "implemented"
     if name in ENOSYS_BY_DECISION:
@@ -1131,7 +1138,7 @@ def _probe_call(syscalls_map: dict, name: str) -> str:
     return f"{entry['calls']} calls ({', '.join(entry['workloads'])})"
 
 
-_REPORT_SECTIONS = ("unplanned", "M10", "ENOSYS", "M8", "M9", "implemented")
+_REPORT_SECTIONS = ("unplanned", "post-M10", "M10", "ENOSYS", "M8", "M9", "implemented")
 
 
 def _classified_rows(data: dict, baseline: set[str], verbose: bool) -> dict[str, list[str]]:

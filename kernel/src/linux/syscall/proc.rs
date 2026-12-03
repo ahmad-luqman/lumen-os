@@ -83,6 +83,33 @@ pub(super) fn sys_clock_gettime(clockid: u64, tp: u64) -> u64 {
     }
 }
 
+/// Write realtime in microseconds before the optional UTC timezone.
+pub(super) fn sys_gettimeofday(tv: UserPtr, tz: UserPtr) -> u64 {
+    finish((|| {
+        if !tv.is_null() {
+            let (sec, nsec) = crate::time::realtime_sec_nsec();
+            copy_to_user(tv.addr(), &sec.to_ne_bytes()).map_err(CopyError::to_errno)?;
+            let usec_addr = tv.addr().checked_add(8).ok_or(errno::EFAULT)?;
+            copy_to_user(usec_addr, &(nsec / 1000).to_ne_bytes()).map_err(CopyError::to_errno)?;
+        }
+        if !tz.is_null() {
+            copy_to_user(tz.addr(), &[0; 8]).map_err(CopyError::to_errno)?;
+        }
+        Ok(0)
+    })())
+}
+
+/// Return realtime seconds, optionally also storing them at `tloc`.
+pub(super) fn sys_time(tloc: UserPtr) -> u64 {
+    finish((|| {
+        let (sec, _) = crate::time::realtime_sec_nsec();
+        if !tloc.is_null() {
+            copy_to_user(tloc.addr(), &sec.to_ne_bytes()).map_err(CopyError::to_errno)?;
+        }
+        Ok(sec)
+    })())
+}
+
 fn do_prlimit(
     target: &Process,
     resource: u64,

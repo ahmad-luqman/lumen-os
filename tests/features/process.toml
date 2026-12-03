@@ -209,7 +209,7 @@ tests = [
 ]
 
 [[feature]]
-name = "M9 C7 small syscalls: sendfile, copy_file_range, getresuid/getresgid, madvise(MADV_FREE), and CPU-time clocks"
+name = "M9 C7 small syscalls: sendfile, copy_file_range, getresuid/getresgid, madvise(MADV_FREE), CPU-time clocks, and membarrier registration"
 milestone = "M9"
 tests = [
     "scenario:test_linux_proc::test_m9_small_syscalls",
@@ -259,4 +259,25 @@ tests = [
     "ktest:lumen_kernel::linux::process::timer::cpu_itimer_countdown_user_and_prof_semantics",
     "ktest:lumen_kernel::linux::process::timer::cpu_itimer_live_tick_delivers_sigprof",
     "ktest:lumen_kernel::linux::syscall::timer::cpu_itimer_syscall_abi_validation",
+]
+
+
+[[feature]]
+name = "Wave A small syscalls (#640): realtime, accounting, scheduler policies, advice, syncfs, membarrier, and close_range"
+milestone = "post-M10"
+tests = [
+    "scenario:test_linux_proc::test_post_m10_small_syscalls",
+    "ktest:lumen_kernel::mm::membarrier::membarrier_targets_active_remote_cpu",
+    "ktest:lumen_kernel::linux::syscall::io::syncfs_flushes_mount_and_reports_eio",
+    "ktest:lumen_kernel::linux::process::close_range_unshare_releases_only_callers_record_locks",
+    "ktest:lumen_kernel::linux::process::close_range_shared_releases_all_members_record_locks",
+    "ktest:lumen_kernel::arch::x86_64::idt::vector_map_boundaries",
+    "ktest:lumen_kernel::linux::m8_abi_constants_match_spec",
+    "ktest:lumen_kernel::linux::m9_abi_constants_match_spec",
+    "harness:test_syscalls::test_post_m10_table_and_renamed_table_guard",
+    "harness:test_syscalls::test_m8_table_covers_the_census",
+    "harness:test_syscalls::test_m9_table_covers_the_census",
+    "harness:test_syscalls::test_m10_table_covers_the_census",
+    "harness:test_syscalls::test_report_classifies_against_the_dispatch_table",
+    "harness:test_syscalls::test_m9_report_lists_m10_rows_the_gate_needs",
 ]

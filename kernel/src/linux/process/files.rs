@@ -92,12 +92,24 @@ impl Files {
         Ok(Self { table: SpinLock::new(Shared { fds, members }), close_access: FilesAccess::new() })
     }
 
-    /// Fill a prepared empty table without allocation, preserving open descriptions and CLOEXEC.
-    pub(super) fn copy_exec_into(&self, prepared: &Self, member: u32) {
+    /// Fill a prepared empty table without allocation, preserving descriptions and CLOEXEC
+    /// outside `range`. Omitted descriptions are retained in `punched` for caller lock cleanup;
+    /// its capacity must cover every omitted slot before entering this method.
+    pub(super) fn copy_range_into(
+        &self,
+        prepared: &Self,
+        member: u32,
+        range: Option<(u32, u32)>,
+        punched: &mut Vec<FileRef>,
+    ) {
         let source = self.table.lock();
         let mut target = prepared.table.lock();
         assert!(target.members.is_empty() && target.fds.open_count() == 0);
         for (fd, entry) in source.fds.iter_open() {
+            if range.is_some_and(|(first, last)| (first..=last).contains(&(fd as u32))) {
+                punched.push(Arc::clone(&entry.file));
+                continue;
+            }
             target.fds.insert_at(fd, Arc::clone(&entry.file), entry.cloexec).expect("preallocated slot");
             entry.file.inc_fd_ref();
         }
