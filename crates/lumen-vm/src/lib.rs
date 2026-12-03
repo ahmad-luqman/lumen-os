@@ -327,11 +327,10 @@ impl Backing {
 }
 
 /// Relationship of a [`Vma`] to the initial user stack reservation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StackRole {
     /// Ordinary non-stack mapping: charged in full and counted toward
     /// `RLIMIT_DATA` when private and writable.
-    #[default]
     None,
     /// `exec`-created user stack reservation (or a split piece kept in place):
     /// charged only from `stack_committed` upward, excluded from `RLIMIT_DATA`,
@@ -353,10 +352,8 @@ impl StackRole {
 
     #[inline]
     const fn same_role(self, other: Self) -> bool {
-        matches!(
-            (self, other),
-            (Self::None, Self::None) | (Self::Reservation, Self::Reservation) | (Self::Moved, Self::Moved)
-        )
+        // Derived PartialEq is not const-callable.
+        self as u8 == other as u8
     }
 }
 
@@ -504,6 +501,11 @@ impl StackBounds {
     pub const fn new(bottom: u64, committed: u64) -> Self {
         Self { bottom, committed }
     }
+
+    /// Whether `addr` is in the uncommitted part of a stack reservation VMA.
+    pub const fn uncommitted(self, vma: &Vma, addr: u64) -> bool {
+        matches!(vma.stack, StackRole::Reservation) && addr < self.committed
+    }
 }
 
 /// Linux v6.12 `is_data_mapping`: every private writable mapping that is not a
@@ -637,8 +639,9 @@ impl VmaMap {
         if cursor >= USER_MIN && cursor - USER_MIN >= len { Some(cursor - len) } else { None }
     }
 
-    /// Total charged virtual bytes across every VMA in this table (stack VMAs
-    /// count only their committed extent `[stack.committed, USER_STACK_TOP)`).
+    /// Total charged virtual bytes: `StackRole::Reservation` VMAs count only
+    /// their committed extent `[stack.committed, USER_STACK_TOP)`; `Moved` and
+    /// every other VMA count their full length.
     pub fn total_bytes(&self, stack: StackBounds) -> u64 {
         self.vmas.values().fold(0u64, |acc, v| acc.saturating_add(vma_charged_len(v, stack)))
     }
@@ -708,17 +711,16 @@ impl VmaMap {
     }
 
     /// Enforce `RLIMIT_AS` and `RLIMIT_DATA` for growing or duplicating `vma`
-    /// by `grow_bytes` (page-aligned) in `mremap`, optionally replacing
-    /// `replace` (`MREMAP_FIXED`).
+    /// by `grow_bytes` (page-aligned) in `mremap`. FIXED callers must first
+    /// unmap the destination so its charge has already been released.
     pub fn check_mremap_growth(
         &self,
         limits: VmLimits,
         stack: StackBounds,
         vma: &Vma,
         grow_bytes: u64,
-        replace: Option<(u64, u64)>,
     ) -> Result<(), VmError> {
-        self.check_expand(limits, stack, grow_bytes, is_data_vma(vma), replace)
+        self.check_expand(limits, stack, grow_bytes, is_data_vma(vma), None)
     }
 
     /// Map a region of `len` bytes (rounded up to [`PAGE_SIZE`]) backed by
@@ -2456,9 +2458,9 @@ mod tests {
         assert_eq!(map.data_bytes(), 3 * P);
         // mremap growth helper refuses growing a data mapping past RLIMIT_DATA, allows non-data.
         let pf_vma = *map.find(pf.start).unwrap();
-        assert_eq!(map.check_mremap_growth(data_limit, stack, &pf_vma, P, None), Err(VmError::NoMem));
+        assert_eq!(map.check_mremap_growth(data_limit, stack, &pf_vma, P), Err(VmError::NoMem));
         // Replacing existing 1P VMA `pa` while growing `pf` by 1P has net_add = 0 -> allowed.
-        assert_eq!(map.check_mremap_growth(data_limit, stack, &pf_vma, P, Some((pa.start, pa.end))), Ok(()));
+        assert_eq!(map.check_expand(data_limit, stack, P, is_data_vma(&pf_vma), Some((pa.start, pa.end))), Ok(()));
         // Valgrind workaround: soft=0, hard=4P allows mmap up to 4P (current 3P + 1P), refuses 5P.
         let vg_limit = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 0, rlimit_data_max: 4 * P };
         assert_eq!(map.check_expand(vg_limit, stack, P, true, None), Ok(()));

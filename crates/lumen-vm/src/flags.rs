@@ -60,7 +60,7 @@ impl VmaMap {
     ) -> Result<Vma, VmError> {
         validate_user_range(dest, new_len)?;
         let source = *self.find(old_start).ok_or(VmError::InvalidRange)?;
-        if matches!(source.stack, StackRole::Reservation) && old_start < stack.committed {
+        if stack.uncommitted(&source, old_start) {
             return Err(VmError::InvalidRange);
         }
         let delta = old_start.checked_sub(source.start).ok_or(VmError::InvalidRange)?;
@@ -198,6 +198,22 @@ mod tests {
     }
 
     #[test]
+    fn uncommitted_stack_boundary_and_roles() {
+        let mut map = VmaMap::new();
+        let committed = USER_STACK_TOP - 2 * PAGE_SIZE;
+        let bottom = committed - 2 * PAGE_SIZE;
+        let stack = StackBounds::new(bottom, committed);
+        map.map_stack(bottom, 4 * PAGE_SIZE, Prot::READ | Prot::WRITE).unwrap();
+        let reservation = *map.find(bottom).unwrap();
+        assert!(stack.uncommitted(&reservation, committed - PAGE_SIZE));
+        assert!(!stack.uncommitted(&reservation, committed));
+        assert!(!stack.uncommitted(&reservation, committed + PAGE_SIZE));
+        for role in [StackRole::None, StackRole::Moved] {
+            assert!(!stack.uncommitted(&Vma { stack: role, ..reservation }, bottom));
+        }
+    }
+
+    #[test]
     fn moved_stack_repro_keeps_total_bytes_and_stack_roles() {
         let mut map = VmaMap::new();
         let p = PAGE_SIZE;
@@ -216,7 +232,7 @@ mod tests {
         assert_eq!(map, before);
 
         // Moving one committed stack page drops Reservation -> Moved, keeping total_bytes at 131072.
-        let src = USER_STACK_TOP - 2 * p;
+        let src = committed;
         map.remap_to(src, p, USER_MIN, p, stack).unwrap();
         let moved = *map.find(USER_MIN).unwrap();
         assert_eq!(moved.stack, StackRole::Moved);

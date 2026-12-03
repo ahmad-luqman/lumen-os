@@ -573,6 +573,7 @@ mod tests {
 
     crate::ktest!(
         fn rlimit_as_data_and_fsize_enforced_in_kernel() {
+            use crate::mm::user_vm::StackGrowth;
             const P: u64 = 4096;
             process::in_test_process(|_| {
                 let space = sched::current_address_space().ok_or("space")?;
@@ -684,7 +685,7 @@ mod tests {
                     loaded.handle_page_fault_with(
                         grow_target,
                         (1 << 1) | (1 << 2),
-                        crate::mm::user_vm::StackGrowth::Allow { rlimit_as: u64::MAX },
+                        StackGrowth::Allow { rlimit_as: u64::MAX },
                     ),
                     crate::mm::user_vm::FaultResult::Resolved
                 );
@@ -697,7 +698,7 @@ mod tests {
                     loaded.handle_page_fault_with(
                         grow_target - P,
                         (1 << 1) | (1 << 2),
-                        crate::mm::user_vm::StackGrowth::Allow { rlimit_as: s_grown * P },
+                        StackGrowth::Allow { rlimit_as: s_grown * P },
                     ),
                     crate::mm::user_vm::FaultResult::Invalid
                 );

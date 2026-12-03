@@ -353,5 +353,6 @@ tests = [
     "ktest:lumen_kernel::linux::process::rlimit_as_stack_growth_is_per_clone_vm_process",
     "ktest:lumen_kernel::mm::user_vm::stack_growth_denied_for_gup_paths",
     "ktest:lumen_kernel::mm::user_vm::mremap_moved_stack_preserves_accounting_and_stops_growth",
-    "ktest:lumen_kernel::mm::user_vm::mremap_failed_fixed_unmaps_match_linux_v6_12",
+    "ktest:lumen_kernel::mm::user_vm::mremap_fixed_unmap_order_and_dontunmap_rejection",
+    "scenario:test_linux_proc::test_rlimit_as_data_and_fsize",
 ]

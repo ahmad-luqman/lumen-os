@@ -269,7 +269,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `sched::WaitQueue::wait_killable_reserving` reserves and enqueues in one hold.
   `lumen_proc::oom::choose_victim` filters eligibility and orders RSS plus
   table pages, breaking ties by `usage_slot`. Ring-3 exceptions and
-  `user::fault_in_writable` share recovery. The ten #643 ktests cover selection,
+  `user::fault_in_writable` share recovery, passing a `StackGrowth`
+  (`current_stack_growth()` from ring 3, `Deny` from writable fault-in, #611). The ten #643 ktests cover selection,
   RSS versus statm, sharer teardown/wakes, retries, lost mappings, fallback,
   thread-only exit cleanup with a larger candidate, writable faults, deterministic
   reservation polling (including a killed
@@ -333,7 +334,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   count 1, else copy, shoot down, then release), `users` with
   `add_user`/`drop_user` (teardown at 0), and `active_mask`/`switch_loaded`
   driving `mm::tlb::shoot_down` across active CPUs (#376);
-  #600: `handle_page_fault` retains Lock 1 across one reclaim-and-retry after
+  #600: `handle_page_fault_with` retains Lock 1 across one reclaim-and-retry after
   `OutOfMemory`; `resolve_page_fault` performs each attempt; `pinned_pages`, `writable_maps` and
   `mapped_files` (`KeptFile`: a mapping's open reference and path; the
   `MappedFile` that `mmap_file` takes also carries its description's
@@ -354,7 +355,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `linux::process::rlimit_as_stack_growth_is_per_clone_vm_process`,
   `stack_growth_denied_for_gup_paths`,
   `mremap_moved_stack_preserves_accounting_and_stops_growth`,
-  `mremap_failed_fixed_unmaps_match_linux_v6_12`),
+  `mremap_fixed_unmap_order_and_dontunmap_rejection`),
   `mmap_anon_with_limits`/`map_anon_at_with_limits`/`mmap_file_with_limits`/
   `mprotect_with_limits`/`brk_with_limits`, and `mremap` growth checks (#598);
   `release_order`, the ktests' unmap-order recorder).
@@ -747,7 +748,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   Linux resources, #598) read and replaced through `Process::rlimit`/
   `Process::rlimit_checked` (`Rlimit`, `RlimitKind`), with `Process::nofile_soft`
   (bounding fd allocation and `poll`'s `nfds`, #435), `Process::vm_limits`,
-  `Process::fsize_soft` and `Process::memlock_soft` (#598)),
+  `Process::fsize_soft` and `Process::memlock_soft` (#598), and the lock-free
+  `Process::rlimit_as_soft` mirror read by `current_stack_growth` (#611)),
   `lookup`/`active`/`is_active_process`/`lookup_thread`/`lookup_task_process`/
   `try_process_comm`/`write_process_comm`/`process_rlimits`/
   `try_process_maps`/`process_statm` (#598, #629, #632), `fork_current`, `de_thread` (#381, #382),

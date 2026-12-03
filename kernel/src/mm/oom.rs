@@ -339,6 +339,11 @@ const TEST_ADDR: u64 = 0x6500_0000;
 const USER_WRITE: u64 = (1 << 2) | (1 << 1); // FAULT_USER | FAULT_WRITE
 
 #[cfg(feature = "ktest")]
+fn recover_now(space: &AddressSpace, addr: u64) -> Recovered {
+    recover(space, addr, USER_WRITE, process::current_stack_growth())
+}
+
+#[cfg(feature = "ktest")]
 fn test_space() -> Result<Arc<AddressSpace>, &'static str> {
     let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
     space
@@ -433,18 +438,14 @@ crate::ktest!(
             let addr = lazy_page(&faulter)?;
             let failure = inject_fault_failures(faulter.root().as_u64(), 2);
             let target = Arc::clone(&faulter);
-            let waiter = process::spawn_test_thread(move |_| {
-                recover(&target, addr, USER_WRITE, crate::linux::process::current_stack_growth())
-            })?;
+            let waiter = process::spawn_test_thread(move |_| recover_now(&target, addr))?;
             let blocked = blocked_on_oom(waiter.thread());
             drop(failure);
             let both_killed = process::oom_test_has_kernel_kill(first) && process::oom_test_has_kernel_kill(second);
             let second_addr = lazy_page(&faulter)?;
             let failure = inject_fault_failures(faulter.root().as_u64(), 2);
             let target = Arc::clone(&faulter);
-            let second_waiter = process::spawn_test_thread(move |_| {
-                recover(&target, second_addr, USER_WRITE, crate::linux::process::current_stack_growth())
-            })?;
+            let second_waiter = process::spawn_test_thread(move |_| recover_now(&target, second_addr))?;
             let second_blocked = blocked_on_oom(second_waiter.thread());
             drop(failure);
 
@@ -457,8 +458,7 @@ crate::ktest!(
             let result = Arc::new(crate::sync::SpinLock::new(None));
             let out = Arc::clone(&result);
             let (third, third_handle) = process::oom_test_child(Arc::clone(&third_space), move || {
-                *out.lock() =
-                    Some(recover(&target, third_addr, USER_WRITE, crate::linux::process::current_stack_growth()));
+                *out.lock() = Some(recover_now(&target, third_addr));
             })?;
             third_space.drop_user();
             let third_blocked = blocked_on_oom(third_handle.thread());
@@ -521,9 +521,7 @@ crate::ktest!(
                 let failures = inject_fault_failures(faulter.root().as_u64(), 4);
                 kassert_eq!(faulter.handle_page_fault(addr, USER_WRITE), FaultResult::OutOfMemory);
                 let target = Arc::clone(&faulter);
-                let waiter = process::spawn_test_thread(move |_| {
-                    recover(&target, addr, USER_WRITE, crate::linux::process::current_stack_growth())
-                })?;
+                let waiter = process::spawn_test_thread(move |_| recover_now(&target, addr))?;
                 let blocked = blocked_on_oom(waiter.thread());
                 let sent = process::oom_test_has_kernel_kill(pid);
                 let sharer_killed = sharer.as_ref().is_some_and(|(pid, _)| process::oom_test_has_kernel_kill(*pid));
@@ -557,9 +555,7 @@ crate::ktest!(
             let failures = inject_fault_failures(faulter.root().as_u64(), 6);
             kassert_eq!(faulter.handle_page_fault(addr, USER_WRITE), FaultResult::OutOfMemory);
             let target = Arc::clone(&faulter);
-            let waiter = process::spawn_test_thread(move |_| {
-                recover(&target, addr, USER_WRITE, crate::linux::process::current_stack_growth())
-            })?;
+            let waiter = process::spawn_test_thread(move |_| recover_now(&target, addr))?;
             let first_blocked = blocked_on_oom(waiter.thread());
             let second_source = test_candidates(&[view(second, 2, 100, 3)]);
             first_gate.release();
@@ -593,17 +589,11 @@ crate::ktest!(
             kassert!(!sched::current_sigpending());
             let addr = lazy_page(&faulter)?;
             let _failure = inject_fault_failures(faulter.root().as_u64(), 4);
-            kassert_eq!(
-                recover(&faulter, addr, USER_WRITE, crate::linux::process::current_stack_growth()),
-                Recovered::Fallback
-            );
+            kassert_eq!(recover_now(&faulter, addr), Recovered::Fallback);
             // The real ring-3 fallback arm retries, then queues SI_KERNEL SIGKILL.
             crate::linux::signal::exception(&trap, addr, false, true);
             kassert!(process::oom_test_has_kernel_kill(process::current_process().pid()));
-            kassert_eq!(
-                recover(&faulter, addr, USER_WRITE, crate::linux::process::current_stack_growth()),
-                Recovered::Dying
-            );
+            kassert_eq!(recover_now(&faulter, addr), Recovered::Dying);
             let _dying_failure = inject_fault_failures(faulter.root().as_u64(), 2);
             // Exact fallback counts require Dying to return silently here.
             crate::linux::signal::exception(&trap, addr, false, true);
@@ -625,7 +615,7 @@ crate::ktest!(
             kassert_eq!(faulter.handle_page_fault(addr, USER_WRITE), FaultResult::OutOfMemory);
             drop(failure);
             // The caller failed, but frames are available before recover enters.
-            let result = recover(&faulter, addr, USER_WRITE, crate::linux::process::current_stack_growth());
+            let result = recover_now(&faulter, addr);
             let killed = process::oom_test_has_kernel_kill(pid);
             gate.release();
             let status = process::ktest_reap(pid, handle)?;
@@ -667,7 +657,7 @@ crate::ktest!(
                     sched::with_current(|t| t.fatal_pending()).unwrap_or(false),
                 );
                 let _failure = inject_fault_failures(target.root().as_u64(), 4);
-                let recovered = recover(&target, addr, USER_WRITE, crate::linux::process::current_stack_growth());
+                let recovered = recover_now(&target, addr);
                 let writable = crate::user::fault_in_writable(addr);
                 *out.lock() = Some((state, recovered, writable));
             })?;
@@ -760,7 +750,7 @@ crate::ktest!(
                 let out = Arc::clone(&result);
                 let target = Arc::clone(&faulter);
                 let (pid, handle) = process::oom_test_child(Arc::clone(&faulter), move || {
-                    let recovered = recover(&target, addr, USER_WRITE, crate::linux::process::current_stack_growth());
+                    let recovered = recover_now(&target, addr);
                     *out.lock() = Some((recovered, target.statm().resident));
                 })?;
                 faulter.drop_user();
@@ -851,7 +841,7 @@ crate::ktest!(
             kassert_eq!(stopped.status(), lumen_proc::WaitStatus::Stopped(Signal::STOP));
             let _source = test_candidates(&[view(pid, 1, 100, 3)]);
             let _failure = inject_fault_failures(faulter.root().as_u64(), 2);
-            let result = recover(&faulter, addr, USER_WRITE, crate::linux::process::current_stack_growth());
+            let result = recover_now(&faulter, addr);
             let status = process::ktest_reap(pid, handle)?;
             kassert_eq!(result, Recovered::Resolved);
             kassert_eq!(status, 9);
