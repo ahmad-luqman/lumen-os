@@ -94,7 +94,7 @@ OOM_KILL_WARNING = (
     r"rss (?P<kb>\d+) kB, faulting pid (?P<faulter>\d+)$"
 )
 OOM_FALLBACK_WARNING = (
-    r"WARN  mm: pid \d+: out of memory resolving a user page fault at cr2 0x[0-9a-f]+ "
+    r"WARN  mm: pid (?P<victim>\d+): out of memory resolving a user page fault at cr2 0x[0-9a-f]+ "
     r"\(rip 0x[0-9a-f]+\); ending the process$"
 )
 

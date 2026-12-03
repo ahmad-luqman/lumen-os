@@ -139,6 +139,7 @@ def analyze(
                 "cpus_requested",
                 "readers",
                 "vmas_intended",
+                "pid",
                 "exit_code",
                 "signal",
             ):
@@ -170,10 +171,13 @@ def analyze(
     if outcome != "returned":
         errors.append(outcome)
     exit_fields = parse_exit(text)
+    probe_pid = starts[0].get("pid") if starts else None
     capacity_kill = bool(
         probe in ("cache", "fork")
         and any(
-            re.search(OOM_KILL_WARNING, log) or re.search(OOM_FALLBACK_WARNING, log) for log in logs
+            match and int(match["victim"]) == probe_pid
+            for log in logs
+            for match in [re.search(OOM_KILL_WARNING, log) or re.search(OOM_FALLBACK_WARNING, log)]
         )
         and exit_fields
         and exit_fields["exit_code"] == 137

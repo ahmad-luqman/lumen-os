@@ -17,7 +17,16 @@ KTEST_FIRST = (
 
 
 # Deliberate OOM protocol warnings (#643), separate from host-timed warnings.
-EXPECTED_OOM_WARNINGS = (klog.OOM_KILL_WARNING, klog.OOM_FALLBACK_WARNING)
+# Four original kills, plus writable recovery, reservation polling and stopped victim.
+# One ring-3 fallback and one writable fallback; Dying emits no writable WARN.
+EXPECTED_OOM_WARNINGS = (
+    (klog.OOM_KILL_WARNING, 7),
+    (klog.OOM_FALLBACK_WARNING, 1),
+    (
+        r"WARN  mm: out of memory resolving a writable user fault at cr2 0x[0-9a-f]+; giving FaultIn::OutOfMemory$",
+        1,
+    ),
+)
 
 
 def boot_ktests(boot, cmdline=None):
@@ -196,8 +205,10 @@ def test_in_kernel_tests_pass(boot):
     assert "after a reset" not in out
     check_vfs_log_lines(out)
     check_held_back_lines(out)
-    for expected in EXPECTED_OOM_WARNINGS:
-        assert re.search(expected, out, re.MULTILINE), f"missing deliberate OOM warning: {expected}"
+    for expected, count in EXPECTED_OOM_WARNINGS:
+        assert len(re.findall(expected, out, re.MULTILINE)) == count, (
+            f"wrong OOM warning count: {expected}"
+        )
     # Issue #3: the trace cost per event is printed as a TAP diagnostic.
     assert re.search(r"^# trace: \d+ TSC ticks per event", out, re.MULTILINE), (
         "no trace cost diagnostic"

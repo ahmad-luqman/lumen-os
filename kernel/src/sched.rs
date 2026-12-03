@@ -2591,7 +2591,53 @@ impl WaitQueue {
     }
 }
 
+/// Completion of a killable wait without a deadline.
+#[must_use]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KillableWake {
+    /// The readiness predicate is true.
+    Woken,
+    /// A fatal signal or group exit interrupted the wait.
+    Killed,
+}
+
+#[cfg(feature = "ktest")]
+static FAIL_WAIT_RESERVE: AtomicBool = AtomicBool::new(false);
+#[cfg(feature = "ktest")]
+static WAIT_RESERVE_FAILURES: AtomicUsize = AtomicUsize::new(0);
+
+/// Fail only the reserving wait entry, without denying unrelated allocations.
+#[cfg(feature = "ktest")]
+pub(crate) fn fail_wait_reservation() -> impl Drop {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FAIL_WAIT_RESERVE.store(self.0, Ordering::SeqCst);
+        }
+    }
+    Restore(FAIL_WAIT_RESERVE.swap(true, Ordering::SeqCst))
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn wait_reservation_failures() -> usize {
+    WAIT_RESERVE_FAILURES.load(Ordering::SeqCst)
+}
+
 impl WaitQueue<true> {
+    /// Wait killably with fallible queue growth. Reservation and enqueue share
+    /// one lock hold, so concurrent waiters cannot consume each other's slot.
+    /// No deadline; readiness reads only atomics, as for wait_killable.
+    pub fn wait_killable_reserving(
+        &self,
+        ready: impl FnMut() -> bool,
+    ) -> Result<KillableWake, alloc::collections::TryReserveError> {
+        self.block_reserving(WaitKind::Killable, None, ready, true).map(|wake| match wake {
+            Wake::Woken => KillableWake::Woken,
+            Wake::Interrupted => KillableWake::Killed,
+            Wake::TimedOut => unreachable!("a wait without a deadline cannot time out"),
+        })
+    }
+
     pub const fn new_retained() -> Self {
         WaitQueue { waiters: SpinLock::new(VecDeque::new()) }
     }
@@ -2666,16 +2712,6 @@ impl<const RETAIN: bool> WaitQueue<RETAIN> {
         self.block(WaitKind::Killable, deadline, ready)
     }
 
-    /// Wait killably with fallible queue growth. Reservation and enqueue share
-    /// one lock hold, so concurrent waiters cannot consume each other's slot.
-    /// No deadline; readiness reads only atomics, as for `wait_killable`.
-    pub fn wait_killable_reserving(
-        &self,
-        ready: impl FnMut() -> bool,
-    ) -> Result<Wake, alloc::collections::TryReserveError> {
-        self.block_reserving(WaitKind::Killable, None, ready, true)
-    }
-
     /// Whether a test's thread is enqueued here and actually blocked.
     #[cfg(feature = "ktest")]
     pub(crate) fn has_blocked_waiter(&self, thread: &Thread) -> bool {
@@ -2720,7 +2756,15 @@ impl<const RETAIN: bool> WaitQueue<RETAIN> {
                     arch::irq::restore(were_on);
                     return Ok(answer);
                 }
-                if reserve && let Err(error) = waiters.try_reserve(1) {
+                let additional = 1;
+                #[cfg(feature = "ktest")]
+                let additional = if reserve && FAIL_WAIT_RESERVE.load(Ordering::SeqCst) {
+                    WAIT_RESERVE_FAILURES.fetch_add(1, Ordering::SeqCst);
+                    usize::MAX // Guaranteed capacity overflow, without allocating.
+                } else {
+                    additional
+                };
+                if reserve && let Err(error) = waiters.try_reserve(additional) {
                     drop(waiters);
                     arch::irq::restore(were_on);
                     return Err(error);

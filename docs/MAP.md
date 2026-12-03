@@ -257,14 +257,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   deciding each user leaf's rights, #375). `arch/x86_64/paging.rs`: CR3, TLB, NX/WP,
   PAT.
   `mm/oom.rs` (#643): `recover` selects under `process::oom_decide` / `ProcTable::oom_decide`,
-  marks the per-space `Record`, sends allocation-free thread-directed SI_KERNEL kills
-  through `oom_kill_group` to every live sharer, then waits killably for teardown.
+  marks the per-space `Record` through a `Selection` token, sends allocation-free
+  thread-directed SI_KERNEL kills through `oom_kill_group` to every live sharer, then waits killably for teardown.
+  An initial retry avoids unnecessary kills; queue reservation failure yields
+  until teardown without allocating. Exiting winners emit INFO instead of WARN.
   `OOM_PENDING` / `OOM_GEN` serialize victims and close teardown/wait races;
   `sched::WaitQueue::wait_killable_reserving` reserves and enqueues in one hold.
-  `candidate_of` filters eligibility; `lumen-proc::oom::choose_victim` orders RSS plus
+  `lumen_proc::oom::choose_victim` filters eligibility and orders RSS plus
   table pages, breaking ties by `usage_slot`. Ring-3 exceptions and
-  `user::fault_in_writable` share recovery. The four #643 ktests cover selection,
-  RSS versus statm, sharer teardown/wakes, retry, lost mappings and fallback;
+  `user::fault_in_writable` share recovery. The nine #643 ktests cover selection,
+  RSS versus statm, sharer teardown/wakes, retries, lost mappings, fallback,
+  exit cleanup, writable faults, reservation polling and stopped victims;
   `test_linux_vm::test_oom_kills_largest_process` checks distinct victim/faulter
   identities and survival. `klog.py` owns the kill/fallback WARN patterns,
   also used by `mm_scale.py` for capacity-kill outcomes.

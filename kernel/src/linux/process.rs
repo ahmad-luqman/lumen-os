@@ -1033,8 +1033,7 @@ impl Process {
 
     /// A group exit or queued SIGKILL makes this process already dying for OOM.
     pub(crate) fn oom_exiting(&self) -> bool {
-        let state = self.signal.lock();
-        state.ending() || state.pending.any(|info| info.signal() == Signal::KILL)
+        self.signal.lock().oom_exiting()
     }
 
     /// Its address space (a clone, dropped by the caller with no lock
@@ -1703,7 +1702,7 @@ impl UserThread {
         self.pdeath_signal.store(sig.map_or(0, Signal::number), Ordering::Relaxed);
     }
 
-    pub(super) fn mark_exiting(&self) {
+    pub(crate) fn mark_exiting(&self) {
         self.exiting.store(true, Ordering::Release);
     }
 
@@ -1720,7 +1719,12 @@ static PROCS: SpinLock<ProcTable> = SpinLock::new(ProcTable::new(PID_MAX));
 /// Decide, mark and signal in one process-table hold. Owning references in
 /// the result are released by recovery only after this guard is gone.
 pub(crate) fn oom_decide(began: u64, last_chance: &mut bool) -> crate::mm::oom::Decision {
-    PROCS.lock().oom_decide(began, last_chance)
+    // Pin the allocation throughout the sharer walk, but release it after
+    // PROCS: the last AddressSpace drop may free page-table frames.
+    let mut pinned_space = None;
+    let decision = PROCS.lock().oom_decide(began, last_chance, &mut pinned_space);
+    drop(pinned_space);
+    decision
 }
 
 /// Each process's `RusageSlot` value: any unique number, taken before its
@@ -4739,7 +4743,7 @@ fn ktest_fork_child(run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedC
 }
 
 #[cfg(feature = "ktest")]
-fn ktest_reap(pid: u32, handle: sched::JoinHandle) -> Result<i32, &'static str> {
+pub(crate) fn ktest_reap(pid: u32, handle: sched::JoinHandle) -> Result<i32, &'static str> {
     handle.join();
     let report =
         wait_child(wait4_request(pid as i32, 0).map_err(|_| "request")?).map_err(|_| "wait")?.ok_or("no child exit")?;
@@ -6153,11 +6157,6 @@ pub(crate) fn oom_test_child(
 }
 
 #[cfg(feature = "ktest")]
-pub(crate) fn oom_test_reap(pid: u32, handle: sched::JoinHandle) -> Result<i32, &'static str> {
-    ktest_reap(pid, handle)
-}
-
-#[cfg(feature = "ktest")]
 pub(crate) fn oom_test_has_kernel_kill(pid: u32) -> bool {
     lookup(pid).is_some_and(|p| {
         p.signal
@@ -6165,4 +6164,9 @@ pub(crate) fn oom_test_has_kernel_kill(pid: u32) -> bool {
             .pending
             .any(|info| *info == lumen_signal::pending::SigInfo::new(Signal::KILL, general::SI_KERNEL as i32))
     })
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_is_stopped(pid: u32) -> bool {
+    lookup(pid).is_some_and(|p| p.stopped.load(Ordering::SeqCst))
 }

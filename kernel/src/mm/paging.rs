@@ -545,7 +545,7 @@ pub unsafe fn map_user_page(root: PhysFrame, virt: VirtAddr, phys: PhysFrame, at
 /// `phys` instead names a page-cache frame the caller keeps allocated
 /// (pinned) for as long as the leaf maps it: no unmap or teardown
 /// path frees a `PTE_SHARED` leaf's frame.
-pub unsafe fn map_user_page_counted(
+pub(in crate::mm) unsafe fn map_user_page_counted(
     root: PhysFrame,
     virt: VirtAddr,
     phys: PhysFrame,
@@ -606,7 +606,12 @@ pub struct UserLeaf {
 /// lower half. Retire each removed leaf from the TLB, then release the
 /// reference each non-shared leaf held with `UserFrame::from_leaf` / drop.
 /// Only raw, uncounted paging ktest leaves may be returned with `frame::free`.
-pub unsafe fn unmap_user_range(root: PhysFrame, start: u64, end: u64, mut on_unmapped: impl FnMut(UserLeaf)) {
+pub(in crate::mm) unsafe fn unmap_user_range(
+    root: PhysFrame,
+    start: u64,
+    end: u64,
+    mut on_unmapped: impl FnMut(UserLeaf),
+) {
     assert_ne!(root, kernel_root(), "unmap_user_range must never mutate kernel_root()");
     assert!(start.is_multiple_of(FRAME_SIZE) && end.is_multiple_of(FRAME_SIZE) && start <= end);
     let mut addr = start;

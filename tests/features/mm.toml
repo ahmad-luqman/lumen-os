@@ -325,3 +325,15 @@ tests = [
     "harness:test_klog::test_oom_fallback_warning_is_exact_and_not_host_timed",
     "harness:test_mm_scale::test_capacity_kill_requires_kernel_oom[*]",
 ]
+
+[[feature]]
+name = "OOM recovery retries before killing, polls failed reservations, and handles exit cleanup and stopped victims (#643)"
+milestone = "M10"
+tests = [
+    "cargo:lumen-proc",
+    "ktest:lumen_kernel::mm::oom::oom_initial_retry_avoids_another_victim",
+    "ktest:lumen_kernel::mm::oom::oom_exit_cleanup_does_not_wait_for_itself",
+    "ktest:lumen_kernel::mm::oom::oom_writable_fault_results",
+    "ktest:lumen_kernel::mm::oom::oom_reservation_failure_polls_for_teardown",
+    "ktest:lumen_kernel::mm::oom::oom_kill_resumes_stopped_victim",
+]

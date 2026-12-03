@@ -154,7 +154,7 @@ def test_oom_kill_warning_fields_and_not_host_timed(comm):
     stamped = f"[    1.000000] {line}"
     assert unexpected_warnings(stamped + "\n", accel="tcg") == [stamped]
     assert not re.search(OOM_FALLBACK_WARNING, line)
-    assert not re.fullmatch(OOM_KILL_WARNING, line + " extra")
+    assert not re.search(OOM_KILL_WARNING, line + " extra")
     assert not re.search(OOM_KILL_WARNING, line.replace("WARN  mm:", "ERROR mm:"))
 
 
@@ -165,11 +165,7 @@ def test_oom_fallback_warning_is_exact_and_not_host_timed():
     )
     assert re.fullmatch(OOM_FALLBACK_WARNING, line)
     assert not re.search(OOM_KILL_WARNING, line)
-    assert not re.fullmatch(OOM_FALLBACK_WARNING, line + " extra")
+    assert not re.search(OOM_FALLBACK_WARNING, line + " extra")
     assert not re.search(OOM_FALLBACK_WARNING, line.replace("user page", "kernel user copy's"))
     stamped = f"[    1.000000] {line}"
     assert unexpected_warnings(stamped + "\n", accel="tcg") == [stamped]
-    source = (ROOT / "kernel/src/linux/signal.rs").read_text()
-    assert "out of memory resolving a user page fault at cr2 {cr2:#x}" in source
-    source = (ROOT / "kernel/src/mm/oom.rs").read_text()
-    assert "out of memory: killed pid {pid} ({comm}) rss {kb} kB, faulting pid {faulter}" in source

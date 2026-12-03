@@ -155,25 +155,30 @@ int main(int argc, char **argv) {
 """
 
 
-def _run_m10_vm(boot, tmp_path, mode):
+def _guest_disk(tmp_path, name, source):
+    """Compile a static probe and install it only in a disposable rootfs copy."""
     import os
     import subprocess
 
     from lumen_harness import BUILD_DIR
     from lumen_harness.rootfs import debugfs
 
-    source = tmp_path / "m10_vm.c"
-    binary = tmp_path / "m10_vm"
-    source.write_text(M10_VM_SOURCE)
+    path, binary = tmp_path / f"{name}.c", tmp_path / name
+    path.write_text(source)
     subprocess.run(
         [str(BUILD_DIR / "deps/zig/zig"), "cc", "-target", "x86_64-linux-musl",
-         "-static", "-O2", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
+         "-static", "-O2", "-Wall", "-Wextra", "-Werror", str(path), "-o", str(binary)],
         env={**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(tmp_path / "cache"),
              "ZIG_LOCAL_CACHE_DIR": str(tmp_path / "local")},
         check=True,
     )  # fmt: skip
     disk = copy_rootfs(tmp_path)
-    debugfs(disk, f'write "{binary}" /m10_vm', write=True)
+    debugfs(disk, f'write "{binary}" /{name}', write=True)
+    return disk
+
+
+def _run_m10_vm(boot, tmp_path, mode):
+    disk = _guest_disk(tmp_path, "m10_vm", M10_VM_SOURCE)
     m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(blk_image=disk, rng=True))
     m.expect(r"lumen> ", 60)
     warning = (
@@ -749,39 +754,7 @@ int main(void) {
 
 def test_memfd_seals(boot, tmp_path):
     """M10 B2 (#597): memfd_create flags/names, /proc/<pid>/fd reopen, and seals."""
-    import os
-    import subprocess
-
-    from lumen_harness import BUILD_DIR
-    from lumen_harness.rootfs import debugfs
-
-    source = tmp_path / "m10_memfd.c"
-    binary = tmp_path / "m10_memfd"
-    source.write_text(MEMFD_SEALS_SOURCE)
-    subprocess.run(
-        [
-            str(BUILD_DIR / "deps/zig/zig"),
-            "cc",
-            "-target",
-            "x86_64-linux-musl",
-            "-static",
-            "-O2",
-            "-Wall",
-            "-Wextra",
-            "-Werror",
-            str(source),
-            "-o",
-            str(binary),
-        ],
-        env={
-            **os.environ,
-            "ZIG_GLOBAL_CACHE_DIR": str(tmp_path / "cache"),
-            "ZIG_LOCAL_CACHE_DIR": str(tmp_path / "local"),
-        },
-        check=True,
-    )
-    disk = copy_rootfs(tmp_path)
-    debugfs(disk, f'write "{binary}" /m10_memfd', write=True)
+    disk = _guest_disk(tmp_path, "m10_memfd", MEMFD_SEALS_SOURCE)
     m = boot_with_virtio_rng(boot, "qemutest", devices=Devices(blk_image=disk, rng=True))
     m.expect(r"lumen> ", 60)
     out = run(m, "linux /m10_memfd", 180)
@@ -1089,8 +1062,8 @@ int main(void) {
     if (!big) {
         close(ready[0]); close(gate[0]); close(gate[1]);
         assert(prctl(PR_SET_NAME, "oom-big") == 0);
-        printf("oom big pid=%d\n", getpid());
         size_t size = (mem / P * 70 / 100) * P;
+        printf("oom big pid=%d size=%zu\n", getpid(), size);
         void *p = mmap(NULL, size, PROT_READ|PROT_WRITE, MAP_PRIVATE|MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED || madvise(p, size, MADV_POPULATE_WRITE) != 0) {
             puts("oom populate failed"); _exit(2); /* EOF wakes the driver. */
@@ -1135,25 +1108,10 @@ int main(void) {
 
 def test_oom_kills_largest_process(boot, tmp_path):
     """#643: Big is killed by Small's ring-3 fault; Small and the driver survive."""
-    import os
-    import subprocess
-
-    from lumen_harness import BUILD_DIR
     from lumen_harness.klog import OOM_FALLBACK_WARNING, OOM_KILL_WARNING
-    from lumen_harness.rootfs import debugfs
     from lumen_harness.shell import read_output, wait_for_output
 
-    source, binary = tmp_path / "oom.c", tmp_path / "oom"
-    source.write_text(OOM_GUEST_SOURCE)
-    subprocess.run(
-        [str(BUILD_DIR / "deps/zig/zig"), "cc", "-target", "x86_64-linux-musl",
-         "-static", "-O2", "-Wall", "-Wextra", "-Werror", str(source), "-o", str(binary)],
-        env={**os.environ, "ZIG_GLOBAL_CACHE_DIR": str(tmp_path / "cache"),
-             "ZIG_LOCAL_CACHE_DIR": str(tmp_path / "local")},
-        check=True,
-    )  # fmt: skip
-    disk = copy_rootfs(tmp_path)
-    debugfs(disk, f'write "{binary}" /oom', write=True)
+    disk = _guest_disk(tmp_path, "oom", OOM_GUEST_SOURCE)
     # 128 MiB fails in Limine's high-memory allocator before kernel entry.
     m = boot_with_virtio_rng(
         boot, "qemutest", memory="256M", devices=Devices(blk_image=disk, rng=True)
@@ -1161,7 +1119,7 @@ def test_oom_kills_largest_process(boot, tmp_path):
     m.expect(r"lumen> ", 60)
     start = len(m.output)
     m.send_line("linux /oom")
-    # Wait for the event, never assert elapsed time. Include setup failure so
+    # The 180 s waits are hang guards, not elapsed-time assertions. Include setup failure so
     # a failed populate cannot leave the test waiting for a nonexistent kill.
     event = wait_for_output(
         m, start, rf"(?m:{OOM_KILL_WARNING})|oom populate failed|linux: /oom exit=", 180
@@ -1175,8 +1133,9 @@ def test_oom_kills_largest_process(boot, tmp_path):
     assert len(kills) == 1, out.logs
     assert int(kills[0]["victim"]) == pids["big"], out.logs
     assert int(kills[0]["faulter"]) == pids["small"], out.logs
-    assert pids["big"] != pids["small"]
-    assert kills[0]["comm"] == "oom-big" and int(kills[0]["kb"]) > 0
+    big_size = int(re.search(r"oom big pid=\d+ size=(\d+)", out)[1])
+    assert kills[0]["comm"] == "oom-big"
+    assert int(kills[0]["kb"]) * 1024 >= big_size
     assert not any(re.search(OOM_FALLBACK_WARNING, line) for line in out.logs)
     for line in ("oom filled", "oom small done", "oom small exit=0", "oom big exit=137", "OOM_OK"):
         assert line in out, out

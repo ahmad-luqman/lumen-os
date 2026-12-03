@@ -367,6 +367,11 @@ impl SignalState {
     pub(super) fn ending(&self) -> bool {
         self.group_exit.is_some()
     }
+    /// Group exit or any queued SIGKILL forbids another OOM kill.
+    /// The pending check also covers private kills used during de_thread.
+    pub(super) fn oom_exiting(&self) -> bool {
+        self.ending() || self.pending.any(|info| info.signal() == Signal::KILL)
+    }
     pub(super) fn record_exit(&mut self) {
         self.group_exit.get_or_insert(GroupEnd::Exit);
     }

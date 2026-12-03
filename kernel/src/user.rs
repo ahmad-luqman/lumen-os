@@ -554,8 +554,11 @@ pub enum FaultIn {
 /// [`cmpxchg_u32`] there succeeds unless the page goes away again.
 /// `Err(FaultIn::Fault)` for an address outside the user range, a thread
 /// with no address space, or a page that can't be written (unmapped,
-/// read-only, a bus error); `OutOfMemory` is separate and logged. Takes the
-/// address space's Lock 1: called with no lock held and interrupts on.
+/// read-only, a bus error). On OOM, recovery may kill the largest process and
+/// wait killably for its teardown. A retry that finds the page gone is `Fault`;
+/// `OutOfMemory` means the caller is dying (no WARN) or recovery fell back (WARN).
+/// Takes Lock 1: called with no lock held and IRQs enabled (or disabled for good
+/// during shutdown, in which case recovery halts this CPU first).
 pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     debug_assert!(
         (arch::irq::enabled() || arch::irq::disabled_for_good()) && arch::irq::depth() == 0,

@@ -8,6 +8,7 @@ from lumen_harness.mm_scale import GIB, OUTCOMES, analyze, boot_timeline, memory
 
 
 def transcript(*rows, code=0, suffix=""):
+    rows = [{"pid": 42, **r} if r.get("metric") == "start" else r for r in rows]
     return (
         "\n".join("MM_SCALE " + json.dumps(r) for r in rows)
         + f"\nlinux: /mm-scale exit={code}{suffix} leaked_frames=0\n"
@@ -331,11 +332,16 @@ def test_non_capacity_probe_sigkill_fails(probe):
 
 @pytest.mark.parametrize("probe", ["cache", "fork"])
 @pytest.mark.parametrize("log", ["", *OOM_LOGS, *(log.split("] ")[1] for log in OOM_LOGS)])
-def test_capacity_kill_requires_kernel_oom(probe, log):
+@pytest.mark.parametrize("probe_pid", [42, 43, None])
+def test_capacity_kill_requires_kernel_oom(probe, log, probe_pid):
     rows, outcome, errors = analyze(
-        log + transcript({"metric": "start", "mode": probe}, code=137, suffix=" signal=9"), probe
+        log
+        + transcript(
+            {"metric": "start", "mode": probe, "pid": probe_pid}, code=137, suffix=" signal=9"
+        ),
+        probe,
     )
-    if log in OOM_LOGS:
+    if log in OOM_LOGS and probe_pid == 42:
         assert not errors and outcome == "capacity_kill"
         assert rows[-1]["verdict"] == "pass" and rows[-1]["reasons"]
         assert not rows[-1]["helper_done"]

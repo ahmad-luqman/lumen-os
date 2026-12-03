@@ -1082,6 +1082,8 @@ pub struct AddressSpace {
     root: PhysFrame,
     /// Allocated lower-half page-table frames, excluding the root and kernel tables.
     table_pages: AtomicUsize,
+    /// User leaves (private, shared-anon, PTE_SHARED and PROT_NONE): statm's
+    /// resident set, maintained by map_leaf/unmap_leaves.
     rss_pages: AtomicU64,
     pub(crate) oom: super::oom::Record,
     inner: SleepMutex<AddressSpaceInner>,
@@ -1135,8 +1137,9 @@ impl AddressSpace {
     /// Install one leaf and account for it only on success.
     ///
     /// # Safety
-    /// The caller holds Lock 1 (or exclusive ownership), supplies a missing
-    /// user leaf and keeps its frame live, with exclusive private write access.
+    /// The caller holds Lock 1 (or exclusive lower-half ownership), the leaf
+    /// is missing, and phys meets paging::map_user_page_counted's rules: a
+    /// counted private reference, or a pinned cache frame with attrs.shared().
     unsafe fn map_leaf(&self, va: VirtAddr, phys: PhysFrame, attrs: Attrs) -> Result<(), MapError> {
         // SAFETY: caller guarantees the mapping's lifetime, rights and exclusion.
         unsafe { paging::map_user_page_counted(self.root, va, phys, attrs, &self.table_pages) }?;
@@ -2700,7 +2703,9 @@ impl AddressSpace {
     /// `drop_user` calls this at zero (a Linux process's takedown gives up
     /// its user there, #372); a space no process adopted is torn down
     /// directly. Direct teardown retires users to zero and asserts there was
-    /// at most one user. Repeated calls are harmless.
+    /// at most one user. Repeated calls are harmless. Finally, after releasing
+    /// every frame and Lock 1, the first call publishes Reaped; an OOM victim
+    /// decrements OOM_PENDING, bumps OOM_GEN and wakes OOM_WAIT.
     ///
     /// Must be called only after switching `CR3` back to `kernel_root()`, with
     /// interrupts enabled and no `SpinLock` held: it may block while waiting

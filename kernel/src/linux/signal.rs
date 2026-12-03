@@ -174,7 +174,8 @@ pub fn force_debug_trap(code: DebugCode, rip: u64) {
     );
 }
 
-/// Translate a synchronous CPU fault after VM resolution, on the owning stack.
+/// Translate a synchronous CPU fault on the owning stack. An OOM fault first
+/// runs mm::oom::recover, which may kill a victim and block killably.
 pub fn exception(trap: &arch::idt::TrapFrame, cr2: u64, bus: bool, oom: bool) {
     let debug = {
         let _irq = arch::irq::push_off();
@@ -183,34 +184,22 @@ pub fn exception(trap: &arch::idt::TrapFrame, cr2: u64, bus: bool, oom: bool) {
     if let Some(debug) = debug {
         force_debug_trap(debug.code, debug.rip);
     }
-    let (sig, code, addr, fault) = if oom {
-        use crate::mm::oom::{self, Recovered};
-        use crate::mm::user_vm::FaultResult;
+    let bus = if oom {
+        use crate::mm::oom::{self, FaultFailure, Recovered};
         let space = sched::current_address_space().expect("ring-3 fault has an address space");
         match oom::recover(&space, cr2, trap.error_code) {
             Recovered::Resolved | Recovered::Dying => return,
-            Recovered::Failed(FaultResult::BusError) => (
-                Signal::BUS,
-                general::BUS_ADRERR as i32,
-                cr2,
-                Some(UserFault::Bus { rip: trap.rip, cr2, error_code: trap.error_code }),
-            ),
-            Recovered::Failed(FaultResult::Invalid) => {
-                let Some((code, addr)) = cpu_fault(trap, cr2) else { return };
-                (
-                    vector_signal(trap.vector),
-                    code,
-                    addr,
-                    Some(UserFault::Trap { vector: trap.vector, error_code: trap.error_code, rip: trap.rip, cr2 }),
-                )
-            }
-            Recovered::Failed(_) => unreachable!("recovery returns only invalid or bus failures"),
+            Recovered::Failed(FaultFailure::Bus) => true,
+            Recovered::Failed(FaultFailure::Invalid) => false,
             Recovered::Fallback => {
                 log::warn!(target: "mm", "pid {}: out of memory resolving a user page fault at cr2 {cr2:#x} (rip {:#x}); ending the process", process::current_process().pid(), trap.rip);
-                (Signal::KILL, general::SI_KERNEL as i32, 0, None)
+                return force_fault(SigInfo::fault(Signal::KILL, general::SI_KERNEL as i32, 0), None);
             }
         }
-    } else if bus {
+    } else {
+        bus
+    };
+    let (sig, code, addr, fault) = if bus {
         (
             Signal::BUS,
             general::BUS_ADRERR as i32,

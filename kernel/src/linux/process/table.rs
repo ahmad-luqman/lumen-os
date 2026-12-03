@@ -629,33 +629,37 @@ impl ProcTable {
         Ok(())
     }
 
-    /// Send one thread-directed SI_KERNEL kill per live group, without the
-    /// allocating process-directed target-selection path. SIGKILL starts the
-    /// whole group exit. Exiting groups receive no duplicate signal or log.
-    fn oom_kill_group(&self, process: &Process) -> bool {
-        if process.pid() == INIT_PID {
-            return false;
-        }
-        let Some(tid) = self.find_alive_thread(process.pid()) else { return false };
+    /// Send one thread-directed SI_KERNEL SIGKILL to the first live thread
+    /// of this group. Exiting groups receive no duplicate signal or WARN.
+    fn oom_kill_group(tree: &mut ProcTree, process: &Process, tid: Option<u32>) -> bool {
+        let Some(tid) = tid else { return false };
         let mut state = process.signal.lock();
-        if state.ending() || state.pending.any(|info| info.signal() == Signal::KILL) {
+        if state.oom_exiting() {
             return false;
         }
-        state
-            .send_result(Some(tid), SigInfo::new(Signal::KILL, general::SI_KERNEL as i32), SenderClass::Other, None)
-            .expect("fixed standard SIGKILL slot");
-        if state.ending() {
-            let _ = state.cancel_stop(process);
-        }
+        let (result, change) = Self::send_locked(
+            tree,
+            process,
+            &mut state,
+            Some(tid),
+            SigInfo::new(Signal::KILL, general::SI_KERNEL as i32),
+            SenderClass::Other,
+            None,
+        );
+        result.expect("live tid and fixed standard SIGKILL slot");
+        debug_assert!(change.is_none(), "SIGKILL has no continue notification");
         true
     }
 
     fn oom_candidate(&self, process: &Process) -> Option<lumen_proc::oom::Candidate> {
-        use crate::mm::oom::{CandidateView, candidate_of};
         let pid = process.pid();
+        if matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
+            return None;
+        }
         let (pointer, rss, tables) = {
             let mm = process.mm.lock();
-            mm.as_ref().map_or((None, 0, 0), |space| (Some(Arc::as_ptr(space)), space.rss_pages(), space.table_pages()))
+            let space = mm.as_ref()?;
+            (Arc::as_ptr(space), space.rss_pages(), space.table_pages())
         };
         // Never nest two Process::mm leaves or take vfork_done under mm.
         let vfork = process.vfork_done.lock().is_some();
@@ -665,55 +669,69 @@ impl ProcTable {
                 .parent(pid)
                 .flatten()
                 .and_then(|p| self.procs.get(&p).filter(|_| !matches!(self.tree.state(p), Some(ProcState::Zombie(_)))))
-                .is_some_and(|parent| parent.mm.lock().as_ref().is_some_and(|mm| Some(Arc::as_ptr(mm)) == pointer));
-        candidate_of(CandidateView {
-            candidate: lumen_proc::oom::Candidate { pid, order: process.usage_slot, rss, tables },
-            zombie: matches!(self.tree.state(pid), Some(ProcState::Zombie(_))),
-            has_mm: pointer.is_some(),
+                .is_some_and(|parent| parent.mm.lock().as_ref().is_some_and(|mm| Arc::as_ptr(mm) == pointer));
+        Some(lumen_proc::oom::Candidate {
+            pid,
+            order: process.usage_slot,
+            rss,
+            tables,
+            init: pid == INIT_PID,
+            zombie: false,
             vfork_sharing,
         })
     }
 
     /// No allocation and no Lock 1: read counters, mark one space, and kill
     /// all its non-exiting sharers before releasing PROCS.
-    pub(super) fn oom_decide(&self, began: u64, last_chance: &mut bool) -> crate::mm::oom::Decision {
+    pub(super) fn oom_decide(
+        &mut self,
+        began: u64,
+        last_chance: &mut bool,
+        pinned_space: &mut Option<Arc<AddressSpace>>,
+    ) -> crate::mm::oom::Decision {
         use crate::mm::oom::{self, Decision, KillReport};
-        let (seen, decision) = oom::before_selection(began, last_chance);
-        if let Some(decision) = decision {
-            return decision;
-        }
+        let selection = match oom::before_selection(began, last_chance) {
+            Ok(selection) => selection,
+            Err(decision) => return decision,
+        };
         let choose = || lumen_proc::oom::choose_victim(self.procs.values().filter_map(|p| self.oom_candidate(p)));
         #[cfg(feature = "ktest")]
         let winner = oom::test_choice().unwrap_or_else(choose);
         #[cfg(not(feature = "ktest"))]
         let winner = choose();
         let Some(pid) = winner else { return Decision::Fallback };
-        let Some(process) = self.procs.get(&pid) else { return Decision::Retry };
-        let (space, rss) = {
+        let Some(process) = self.procs.get(&pid) else {
+            debug_assert!(false, "OOM winner {pid} not in PROCS");
+            return Decision::Retry;
+        };
+        let rss_pages = {
             let mm = process.mm.lock();
             let Some(space) = mm.as_ref() else { return Decision::Retry };
-            if !space.oom.mark() {
+            if !selection.mark(&space.oom) {
                 return Decision::Retry;
             }
-            (Arc::clone(space), space.rss_pages())
+            *pinned_space = Some(Arc::clone(space));
+            space.rss_pages()
         };
-        let mut sent = false;
+        let space = pinned_space.as_ref().expect("marked space pinned for sharer identity");
+        let mut killed = false;
         for (&other_pid, other) in &self.procs {
-            let shares = other_pid != INIT_PID && other.mm.lock().as_ref().is_some_and(|mm| Arc::ptr_eq(mm, &space));
-            if shares && self.oom_kill_group(other) && other_pid == pid {
-                sent = true;
+            // Keep the marked allocation pinned even if its process detaches
+            // mm during teardown; a reused address must never match a sharer.
+            let shares = other_pid != INIT_PID && other.mm.lock().as_ref().is_some_and(|mm| Arc::ptr_eq(mm, space));
+            if shares {
+                let tid = self.find_alive_thread(other_pid);
+                if Self::oom_kill_group(&mut self.tree, other, tid) && other_pid == pid {
+                    killed = true;
+                }
             }
         }
-        let held = if sent { self.threads.get(&pid).and_then(|t| t.scheduler_thread()) } else { None };
-        let report = sent.then(|| KillReport {
-            pid,
-            rss,
-            comm: held.as_ref().map_or_else(
-                || sched::TaskName::from_comm(&process.exited_leader_comm.lock().unwrap_or([0; 16])).display(),
-                |thread| thread.name(),
-            ),
-        });
-        Decision::Victim { seen, space, report, held }
+        let held = self.threads.get(&pid).and_then(|t| t.scheduler_thread());
+        let comm = held.as_ref().map_or_else(
+            || sched::TaskName::from_comm(&process.exited_leader_comm.lock().unwrap_or([0; 16])).display(),
+            |thread| thread.name(),
+        );
+        selection.victim(KillReport { pid, rss_pages, comm, killed, held })
     }
 
     /// The table hold pins identities through continue and parent notification.
@@ -723,7 +741,7 @@ impl ProcTable {
             return Ok(());
         }
         let mut state = process.signal.lock();
-        let (result, change) = self.send_locked(process, &mut state, tid, info, sender, None);
+        let (result, change) = Self::send_locked(&mut self.tree, process, &mut state, tid, info, sender, None);
         drop(state);
         if let Some((change, status)) = change {
             self.notify_change(process.pid(), change, status);
@@ -732,7 +750,7 @@ impl ProcTable {
     }
 
     fn send_locked(
-        &mut self,
+        tree: &mut ProcTree,
         process: &Process,
         state: &mut SignalState,
         tid: Option<u32>,
@@ -748,10 +766,9 @@ impl ProcTable {
                 // this PROCS hold, then replace it with the continued status.
                 // Waiters cannot see that intermediate tree state; only the
                 // CONT notification selected below is sent.
-                let _ = self.tree.stop(process.pid(), signal).expect("live continuing process");
+                let _ = tree.stop(process.pid(), signal).expect("live continuing process");
             }
-            self.tree
-                .cont(process.pid())
+            tree.cont(process.pid())
                 .ok()
                 .map(|change| (change, cancelled.map_or(lumen_proc::WaitStatus::Continued, |(_, status)| status)))
         } else {
@@ -778,7 +795,8 @@ impl ProcTable {
                 .map(|(&tid, _)| Some(tid)),
         };
         let (result, change) = match (info, target) {
-            (Some(info), Some(tid)) => self.send_locked(
+            (Some(info), Some(tid)) => Self::send_locked(
+                &mut self.tree,
                 process,
                 &mut state,
                 tid,
@@ -804,7 +822,8 @@ impl ProcTable {
             if !timer::take_pending_cpu_timer(process, &mut state, kind) || process.pid() == INIT_PID {
                 continue;
             }
-            let (result, change) = self.send_locked(
+            let (result, change) = Self::send_locked(
+                &mut self.tree,
                 process,
                 &mut state,
                 None,
