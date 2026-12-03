@@ -69,26 +69,16 @@ fn read_and_write_perform_zero_allocations() {
     let large_buf = [0xCDu8; PIPE_BUF + 1024];
     let mut read_buf = [0u8; 3000];
 
+    let mut other = Pipe::try_new().unwrap();
     let (_, io_allocs) = count_allocs(|| {
-        // Keep the pipe non-empty so head advances across the 8 KiB ring wrap
-        // boundary rather than resetting to 0.
-        assert_eq!(pipe.write(&[0x11; 3500]), WriteOutcome::Wrote(3500));
-        assert_eq!(pipe.read(&mut read_buf), ReadOutcome::Read(3000));
-        // 500 bytes at [3000..3500]; next 4096-byte writes and reads wrap past 8192 in most iterations.
+        // Repeatedly wrap the slot indices, preserving a partial first page.
         for _ in 0..32 {
+            assert_eq!(pipe.write(&[0x11; 3500]), WriteOutcome::Wrote(3500));
+            assert_eq!(pipe.read(&mut read_buf), ReadOutcome::Read(3000));
             assert_eq!(pipe.write(&atomic_buf), WriteOutcome::Wrote(PIPE_BUF));
-            assert!(pipe.readable());
             assert!(!pipe.writable());
-            assert!(!pipe.reader_hung_up());
-            assert!(!pipe.writer_error());
-            assert_eq!(pipe.fionread(), 500 + PIPE_BUF);
-
-            // Partial non-blocking write fills the remaining 3596 bytes across the wrap.
-            assert_eq!(pipe.write(&large_buf), WriteOutcome::Wrote(2 * PAGE_SIZE - 500 - PIPE_BUF));
-            assert_eq!(pipe.write(&atomic_buf), WriteOutcome::WouldBlock);
             assert_eq!(pipe.write(&large_buf), WriteOutcome::WouldBlock);
-
-            // Same-size and failing set_capacity must also allocate nothing.
+            assert_eq!(pipe.fionread(), 500 + PIPE_BUF);
             assert_eq!(
                 pipe.set_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY),
                 Ok(Resized { capacity: 2 * PAGE_SIZE, wake_writers: false })
@@ -99,42 +89,17 @@ fn read_and_write_perform_zero_allocations() {
                 Err(SetCapacityError::OverLimit)
             );
             assert_eq!(pipe.set_capacity((1usize << 31) + 1, DEFAULT_MAX_CAPACITY), Err(SetCapacityError::Invalid));
-
-            // Drain back down to 500 bytes (bounded loop, never resetting head to 0).
-            let mut drained = 0usize;
-            let target = 2 * PAGE_SIZE - 500;
-            for _ in 0..16 {
-                let want = (target - drained).min(read_buf.len());
-                if want == 0 {
-                    break;
-                }
-                match pipe.read(&mut read_buf[..want]) {
-                    ReadOutcome::Read(n) => drained += n,
-                    other => panic!("unexpected read: {other:?}"),
-                }
-            }
-            assert_eq!(drained, target);
-            assert_eq!(pipe.fionread(), 500);
+            let PeekOutcome::Data(peeked) = pipe.peek(&mut read_buf) else {
+                panic!("data");
+            };
+            assert_eq!(peeked.commit_prefix(200), Consumed { n: 200, wake_writers: true });
+            let PeekOutcome::Data(peeked) = pipe.peek(&mut read_buf) else {
+                panic!("data");
+            };
+            assert_eq!(peeked.commit(), Consumed { n: 3000, wake_writers: true });
+            assert_eq!(pipe.read(&mut read_buf), ReadOutcome::Read(1396));
+            assert!(pipe.is_empty());
         }
-
-        // Position head at 8000 (500 bytes spanning [8000..8192] and [0..308])
-        // so peek and commit_prefix/commit also execute their wrap-around path.
-        assert_eq!(pipe.write(&atomic_buf), WriteOutcome::Wrote(PIPE_BUF));
-        assert_eq!(pipe.write(&[0x22; 520]), WriteOutcome::Wrote(520));
-        assert_eq!(pipe.read(&mut read_buf), ReadOutcome::Read(3000));
-        assert_eq!(pipe.read(&mut read_buf[..1616]), ReadOutcome::Read(1616));
-        assert_eq!(pipe.fionread(), 500);
-        let PeekOutcome::Data(peeked) = pipe.peek(&mut read_buf) else {
-            panic!("expected wrapped Data");
-        };
-        assert_eq!(peeked.len(), 500);
-        assert_eq!(peeked.commit_prefix(200), Consumed { n: 200, wake_writers: false });
-        let PeekOutcome::Data(rest) = pipe.peek(&mut read_buf) else {
-            panic!("expected rest Data");
-        };
-        assert_eq!(rest.commit(), Consumed { n: 300, wake_writers: false });
-        assert_eq!(pipe.fionread(), 0);
-        assert_eq!(pipe.read(&mut read_buf), ReadOutcome::WouldBlock);
 
         // Exercise WriteProgress::step across Continue, NeedSpace (partial and
         // zero), ChunkError, and Done with zero allocations.
@@ -147,7 +112,7 @@ fn read_and_write_perform_zero_allocations() {
         assert_eq!(pipe.read(&mut read_buf), ReadOutcome::Read(3000));
         assert_eq!(
             progress.step(&mut pipe, &atomic_buf),
-            Ok(WriteStep::Done { total: 3 * PIPE_BUF, wake_next_writer: true })
+            Ok(WriteStep::Done { total: 3 * PIPE_BUF, wake_next_writer: false })
         );
 
         // Drain the rest (bounded).
@@ -158,6 +123,11 @@ fn read_and_write_perform_zero_allocations() {
             let _ = pipe.read(&mut read_buf);
         }
         assert!(pipe.is_empty());
+
+        assert_eq!(pipe.push_slot(b"piece", 17), WriteOutcome::Wrote(5));
+        assert_eq!(lumen_pipe::tee_slots(&pipe, &mut other, 2), 2);
+        assert_eq!(lumen_pipe::move_slots(&mut pipe, &mut other, 5).n, 5);
+        assert_eq!(other.read(&mut read_buf), ReadOutcome::Read(7));
 
         // Open/release ends, EOF, and Broken paths.
         pipe.open_writer();

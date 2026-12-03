@@ -702,6 +702,11 @@ pub(super) fn sys_writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> u64 {
 
 fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     let file = fd.file()?;
+    writev_file(&file, iov, iovcnt)
+}
+
+/// Write through the retained description, including current-position updates.
+pub(super) fn writev_file(file: &process::IoFile, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     let _pos = file.lock_pos();
     file.require_writable().map_err(vfs)?;
     // Linux v6.12 `fs/read_write.c` `vfs_writev` checks `FMODE_CAN_WRITE`
@@ -772,7 +777,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         })?;
         drop(_pos);
         if n > 0 {
-            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+            crate::vfs::inotify::notify_fd(file, lumen_inotify::IN_MODIFY);
         }
         return Ok(n);
     }
@@ -794,7 +799,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
                 break;
             }
             let want = span.len.min(room);
-            match write_single_shot(&file, span.base, want, max) {
+            match write_single_shot(file, span.base, want, max) {
                 Ok(n) => {
                     total += n;
                     if n < want {
@@ -809,7 +814,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         }
         drop(_pos);
         if total > 0 {
-            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+            crate::vfs::inotify::notify_fd(file, lumen_inotify::IN_MODIFY);
         }
         return match err {
             Some(e) => partial(total as usize, e),
@@ -821,10 +826,10 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount
         && iovs.iter().all(|s| s.len == 0)
     {
-        return write_chunk(&file, &[], 0).map(|(_, n)| n as u64).map_err(vfs);
+        return write_chunk(file, &[], 0).map(|(_, n)| n as u64).map_err(vfs);
     }
     let total_planned: u64 = iovs.iter().map(|s| s.len).sum();
-    let budget = write_file_budget(&file, total_planned)?;
+    let budget = write_file_budget(file, total_planned)?;
     let mut total = 0usize;
     let mut err = None;
     for span in iovs {
@@ -839,7 +844,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         let wrote = match tty {
             _ if file.tty().is_some() => file.tty().unwrap().write(span.base, want, file.is_nonblock()),
             Some(io) => write_from_user(io, span.base, want).map(|n| n as u64),
-            None => write_file_checked(&file, span.base, want as usize, room),
+            None => write_file_checked(file, span.base, want as usize, room),
         };
         match wrote {
             Ok(n) => {
@@ -856,7 +861,7 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
     }
     drop(_pos);
     if total > 0 && tty.is_none() && file.tty().is_none() {
-        crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+        crate::vfs::inotify::notify_fd(file, lumen_inotify::IN_MODIFY);
     }
     match err {
         Some(e) => partial(total, e),

@@ -321,8 +321,8 @@ VFS_SWEEP_LINES = (
 )
 # The volume's `errors=remount-ro` line (#349): once per ext4 volume a
 # failed write makes read-only, so once per leg of every write-fault sweep
-# (held back, inside their guards; so is any ktest erroring more than one
-# volume) and once in each other ktest that fails a write, printed outside
+# (held back, inside their guards) and once per failed volume in other
+# write-failure ktests, printed outside
 # any guard: counted as present, those outside guards exactly
 # (`VFS_ERRORED_UNGUARDED`). One call site, so a guard prints it at most once.
 VFS_ERRORED_LINES = (
@@ -333,7 +333,7 @@ VFS_ERRORED_LINES = (
     ),
 )
 VFS_HOLDABLE_LINES = (*VFS_SWEEP_LINES, *VFS_ERRORED_LINES)
-# The ktests erroring one volume outside a guard, one line each: the
+# The volumes errored outside a guard, one line each: the
 # writeback ktests (a sync stopping at a failing inode, a failing page's
 # EIO, reclaim's write error, a write whose reclaim fails), vfs::tests'
 # sync stopping at a failed write and flush/reclaim write error, io's sync
@@ -342,7 +342,8 @@ VFS_HOLDABLE_LINES = (*VFS_SWEEP_LINES, *VFS_ERRORED_LINES)
 # the device write failing part-way through a sync (#349), and
 # ext4_allocation_corruption_keeps_the_first_failure_cause's device-first leg,
 # and ext4_mount_unlink_inode_table_device_failure_is_read_only.
-VFS_ERRORED_UNGUARDED = 14
+# #620 adds four independently failed pwritev2 volumes.
+VFS_ERRORED_UNGUARDED = 18
 VFS_EXACT_LINES = {
     # #600: shared-cap refusals warn once, then re-arm after release.
     r"WARN  vfs: shared tmpfs cap: used=\d+ limit=\d+ bytes; ktest 0:241 \(200 bytes\) used=0 bytes \(ENOSPC\)": 1,
@@ -382,8 +383,9 @@ VFS_EXACT_LINES = {
     # ext4_block_bitmap_mismatch_fails_read_only_without_reallocation and
     # four of ext4_block_bitmap_padding_is_never_allocated.
     # #640 adds syncfs_flushes_mount_and_reports_eio's failed page writeback.
+    # #620 adds four pwritev2 sync/offset variants after inline dup2.
     rf"WARN  vfs: ext4 {_DEV} inode \d+: writeback of page \d+ \(offset \d+\) failed: NoSpc": 1,
-    rf"WARN  vfs: ext4 {_DEV} inode \d+: writeback of page \d+ \(offset \d+\) failed: Io": 18,
+    rf"WARN  vfs: ext4 {_DEV} inode \d+: writeback of page \d+ \(offset \d+\) failed: Io": 22,
     # Those same seven corrupt block-allocation legs: the precise group,
     # bitmap and operation in their one errors=remount-ro line (#350).
     (

@@ -652,9 +652,9 @@ fn check_nonblock_and_setpipe_sz() -> R {
         0,
     )?;
     eq("atomic refusal kept 100", i64::from(queued), 100)?;
-    eq("4097 partial 3996", sys(SYS_WRITE, [p[1] as u64, large.as_ptr() as u64, 4097, 0, 0, 0]), 3996)?;
+    eq("4097 partial 1", sys(SYS_WRITE, [p[1] as u64, large.as_ptr() as u64, 4097, 0, 0, 0]), 1)?;
     let mut drain = [0; 4096];
-    eq("drain deterministic row", sys(SYS_READ, [p[0] as u64, drain.as_mut_ptr() as u64, 4096, 0, 0, 0]), 4096)?;
+    eq("drain deterministic row", sys(SYS_READ, [p[0] as u64, drain.as_mut_ptr() as u64, 4096, 0, 0, 0]), 101)?;
     let page = [0x5Au8; 4096];
     eq("fill 4096", sys(SYS_WRITE, [p[1] as u64, page.as_ptr() as u64, 4096, 0, 0, 0]), 4096)?;
     eq("nonblock write full", sys(SYS_WRITE, [p[1] as u64, page.as_ptr() as u64, 1, 0, 0, 0]), EAGAIN)?;
@@ -686,14 +686,14 @@ fn check_pipe_writev_and_faults() -> R {
     let mut out = [0u8; 4096];
     write_exact_all(p[1], &payload[..100])?;
     let spans = [IoVec { base: payload.as_ptr() as u64, len: 4096 }, IoVec { base: payload.as_ptr() as u64, len: 1 }];
-    eq("writev total 4097 partial 3996", sys(SYS_WRITEV, [p[1] as u64, spans.as_ptr() as u64, 2, 0, 0, 0]), 3996)?;
-    eq("writev drain", sys(SYS_READ, [p[0] as u64, out.as_mut_ptr() as u64, 4096, 0, 0, 0]), 4096)?;
-    ensure("writev bytes", out.iter().all(|&b| b == 0x42), 0)?;
+    eq("writev total 4097 partial 1", sys(SYS_WRITEV, [p[1] as u64, spans.as_ptr() as u64, 2, 0, 0, 0]), 1)?;
+    eq("writev drain", sys(SYS_READ, [p[0] as u64, out.as_mut_ptr() as u64, 4096, 0, 0, 0]), 101)?;
+    ensure("writev bytes", out[..101].iter().all(|&b| b == 0x42), 0)?;
     let split =
         [IoVec { base: payload.as_ptr() as u64, len: 2000 }, IoVec { base: payload.as_ptr() as u64, len: 2097 }];
     write_exact_all(p[1], &payload[..100])?;
-    eq("writev partial crosses spans", sys(SYS_WRITEV, [p[1] as u64, split.as_ptr() as u64, 2, 0, 0, 0]), 3996)?;
-    eq("writev second drain", sys(SYS_READ, [p[0] as u64, out.as_mut_ptr() as u64, 4096, 0, 0, 0]), 4096)?;
+    eq("writev partial merge", sys(SYS_WRITEV, [p[1] as u64, split.as_ptr() as u64, 2, 0, 0, 0]), 1)?;
+    eq("writev second drain", sys(SYS_READ, [p[0] as u64, out.as_mut_ptr() as u64, 4096, 0, 0, 0]), 101)?;
     close(p[0])?;
     close(p[1])?;
     for flags in [0, O_NONBLOCK] {

@@ -577,15 +577,17 @@ static void test_shrink_and_grow_seals(void) {
     /* Linux v6.12 do_splice_direct 64 KiB round + source-EOF clamp for
      * sendfile and copy_file_range under F_SEAL_GROW. */
     struct {
+        off_t src_offset;
         size_t dst_size;
         size_t src_size;
         size_t req_len;
         ssize_t expected;
     } splice_cases[] = {
-        {96UL * 1024UL, 128UL * 1024UL, 128UL * 1024UL, 65536},
-        {100000UL, four_mib, 200000UL, 65536},
-        {4196UL, 4096UL, 8192UL, 4096},
-        {8UL * 1024UL, 8UL * 1024UL, 1024UL * 1024UL, 8192},
+        {1, 65535UL, 131073UL, 131072UL, 65535},
+        {0, 96UL * 1024UL, 128UL * 1024UL, 128UL * 1024UL, 65536},
+        {0, 100000UL, four_mib, 200000UL, 65536},
+        {0, 4196UL, 4096UL, 8192UL, 4096},
+        {0, 8UL * 1024UL, 8UL * 1024UL, 1024UL * 1024UL, 8192},
     };
     for (size_t i = 0; i < sizeof(splice_cases) / sizeof(splice_cases[0]); ++i) {
         int sfd = do_memfd_create("splice-src", 0);
@@ -594,13 +596,28 @@ static void test_shrink_and_grow_seals(void) {
         assert(dfd >= 0 && ftruncate(dfd, (off_t)splice_cases[i].dst_size) == 0);
         assert(fcntl(dfd, F_ADD_SEALS, F_SEAL_GROW) == 0);
 
-        off_t in_off = 0;
+        off_t in_off = splice_cases[i].src_offset;
         assert(lseek(dfd, 0, SEEK_SET) == 0);
         assert(sendfile(dfd, sfd, &in_off, splice_cases[i].req_len) == splice_cases[i].expected);
 
-        in_off = 0;
+        assert(in_off == splice_cases[i].src_offset + splice_cases[i].expected);
+        if (i == 0) {
+            errno = 0;
+            assert(sendfile(dfd, sfd, &in_off, 131072) == -1 && errno == EPERM);
+            assert(in_off == 65536 && lseek(dfd, 0, SEEK_CUR) == 65535);
+        }
+
+        in_off = splice_cases[i].src_offset;
         off_t out_off = 0;
         assert(do_copy_file_range(sfd, &in_off, dfd, &out_off, splice_cases[i].req_len) == splice_cases[i].expected);
+
+        assert(in_off == splice_cases[i].src_offset + splice_cases[i].expected);
+        assert(out_off == splice_cases[i].expected);
+        if (i == 0) {
+            errno = 0;
+            assert(do_copy_file_range(sfd, &in_off, dfd, &out_off, 131072) == -1 && errno == EPERM);
+            assert(in_off == 65536 && out_off == 65535);
+        }
 
         struct stat st;
         assert(fstat(dfd, &st) == 0 && (size_t)st.st_size == splice_cases[i].dst_size);

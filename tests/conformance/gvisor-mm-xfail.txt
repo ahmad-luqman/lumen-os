@@ -19,4 +19,3 @@ mlock_test:MremapLockedTest.RlimitMemlockInsufficient # capset cannot drop CAP_I
 mlock_test:MremapLockedTest.RlimitMemlockZero # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
 mmap_test:MMapNoFixtureTest.Map32Bit # MAP_32BIT is accepted and ignored by decision (section 8 mmap table); placement stays top-down #578
 rlimits_test:RlimitTest.UnprivilegedSetRlimit # capset cannot drop CAP_SYS_RESOURCE; hard-limit raise remains privileged by decision (section 8, B3) #540
-splice_test:SpliceTest.ToPipeWithSmallCapacityDoesNotSpin # splice copies 128 spare bytes into a partially filled page instead of waiting for a free pipe slot; backlog #633

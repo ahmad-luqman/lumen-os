@@ -1,6 +1,6 @@
 //! Pipes and FIFOs (M8, C7; ARCHITECTURE section 10).
 //!
-//! Wires `lumen-pipe`'s byte ring and state machine into kernel wait queues,
+//! Wires `lumen-pipe`'s page slots and state machine into kernel wait queues,
 //! readiness (`Pollable` / `KernelPollHead`), anonymous `pipefs` inodes
 //! (dev `0:6`), and the `FifoSlot` embedded on tmpfs and ext4 FIFO inodes.
 //!
@@ -127,7 +127,7 @@ impl PipeObject {
     }
 
     fn has_space(pipe: &Pipe) -> bool {
-        pipe.fionread() < pipe.capacity()
+        pipe.writable()
     }
 
     fn wake_writers_if_space(&self) {
@@ -344,66 +344,49 @@ impl PipeObject {
         limit: usize,
         fill: &mut impl FnMut(usize, &mut [u8]) -> Result<(), u32>,
     ) -> Result<u64, u32> {
-        let mut written = 0usize;
+        let mut progress = WriteProgress::new(limit);
         let mut kbuf = [0u8; PIPE_BUF];
         let mut pipe = self.pipe.lock();
-
-        while written < limit {
+        let result = loop {
+            // Check before copying, including when the user pointer is invalid.
             if pipe.writer_error() {
-                drop(pipe);
-                if written > 0 {
-                    self.notify_readers();
-                }
-                deliver_sigpipe();
-                return if written > 0 { Ok(written as u64) } else { Err(errno::EPIPE) };
+                break Err(errno::EPIPE);
             }
-            let avail = pipe.capacity() - pipe.fionread();
-            let chunk_len = if limit <= PIPE_BUF {
-                if avail < limit {
-                    drop(pipe);
-                    return Err(errno::EAGAIN);
-                }
-                limit
-            } else {
-                if avail == 0 {
-                    break;
-                }
-                (limit - written).min(avail).min(kbuf.len())
-            };
-            if fill(written, &mut kbuf[..chunk_len]).is_err() {
-                drop(pipe);
-                if written > 0 {
-                    self.notify_readers();
-                    return Ok(written as u64);
-                }
-                return Err(errno::EFAULT);
+            if !progress.can_progress(&pipe) {
+                break match progress.interrupted() {
+                    InterruptedWrite::Partial(n) => Ok(n as u64),
+                    InterruptedWrite::Restart => Err(errno::EAGAIN),
+                };
             }
-            match pipe.write(&kbuf[..chunk_len]) {
-                WriteOutcome::Wrote(n) => {
-                    written += n;
-                    if n > 0 {
-                        self.read_seq.fetch_add(1, Ordering::Release);
-                    }
-                }
-                WriteOutcome::WouldBlock => break,
-                WriteOutcome::Broken => {
-                    drop(pipe);
-                    if written > 0 {
-                        self.notify_readers();
-                    }
-                    deliver_sigpipe();
-                    return if written > 0 { Ok(written as u64) } else { Err(errno::EPIPE) };
+            let range = progress.next_copy(&pipe, kbuf.len());
+            if fill(range.start, &mut kbuf[..range.len()]).is_err() {
+                break match progress.faulted() {
+                    lumen_pipe::FaultedWrite::Partial(n) => Ok(n as u64),
+                    lumen_pipe::FaultedWrite::Fault => Err(errno::EFAULT),
+                };
+            }
+            match progress.step(&mut pipe, &kbuf[..range.len()]) {
+                Ok(WriteStep::Done { total, .. }) => break Ok(total as u64),
+                Ok(WriteStep::Continue { .. } | WriteStep::NeedSpace { .. }) => {}
+                Ok(WriteStep::Broken { .. }) => break Err(errno::EPIPE),
+                Err(err) => {
+                    log::error!(target: "pipe", "invalid write chunk: {err:?}");
+                    break Err(errno::EIO);
                 }
             }
+        };
+        let wrote = matches!(progress.interrupted(), InterruptedWrite::Partial(_));
+        if wrote {
+            self.read_seq.fetch_add(1, Ordering::Release);
         }
-
         drop(pipe);
-        if written > 0 {
+        if wrote {
             self.notify_readers();
-            Ok(written as u64)
-        } else {
-            Err(errno::EAGAIN)
         }
+        if result == Err(errno::EPIPE) {
+            deliver_sigpipe();
+        }
+        result
     }
 
     fn write_blocking(
@@ -424,8 +407,10 @@ impl PipeObject {
         let mut interrupted = false;
 
         loop {
-            let range = progress.next_chunk(kbuf.len());
+            let mut pipe = self.pipe.lock();
+            let range = progress.next_copy(&pipe, kbuf.len());
             if fill(range.start, &mut kbuf[..range.len()]).is_err() {
+                drop(pipe);
                 if slept {
                     self.wake_writers_if_space();
                 }
@@ -435,7 +420,6 @@ impl PipeObject {
                 };
             }
 
-            let mut pipe = self.pipe.lock();
             let step = match progress.step(&mut pipe, &kbuf[..range.len()]) {
                 Ok(step) => step,
                 Err(err) => {
@@ -633,8 +617,31 @@ impl PipeObject {
     }
 }
 
+/// Page layout of a non-pipe source. Copied devices and sockets start at zero;
+/// cached files and vmsplice preserve the source page's offset.
+#[derive(Clone, Copy)]
+pub enum SpliceSource {
+    Copied,
+    Page { offset: usize },
+}
+
+impl SpliceSource {
+    pub fn file(file: &KernelFile, pos: u64) -> Self {
+        let cached = file.inode().as_any().is_some_and(|a| a.is::<TmpfsInode>() || a.is::<Ext4Inode>());
+        if cached { Self::Page { offset: pos as usize % PIPE_BUF } } else { Self::Copied }
+    }
+
+    pub fn offset(self) -> usize {
+        match self {
+            Self::Copied => 0,
+            Self::Page { offset } => offset,
+        }
+    }
+}
+
 /// Per-transfer waiting, duplication and socket admission policy.
 pub struct SpliceFlags {
+    pub source: SpliceSource,
     /// Return EAGAIN instead of waiting for a pipe's readiness.
     pub nonblock: bool,
     /// Preserve the source pipe's bytes (tee).
@@ -691,6 +698,8 @@ pub fn splice_core(
         };
         let mut wait = None;
         let mut broken = false;
+        let mut wake_writers = false;
+        let mut now_writable = false;
         let result = (|| {
             if let Some(p) = dst.as_ref()
                 && p.writer_error()
@@ -708,11 +717,31 @@ pub fn splice_core(
                 wait = Some((&obj.readers, &obj.read_seq, obj.read_seq.load(Ordering::Acquire)));
                 return Err(errno::EAGAIN);
             }
-            let want = dst.as_ref().map_or(buffer.len(), |p| buffer.len().min(p.capacity() - p.fionread()));
+            let offset = flags.source.offset();
+            let want = dst
+                .as_ref()
+                .map_or(buffer.len(), |p| buffer.len().min((p.free_slots() * PIPE_BUF).saturating_sub(offset)));
             if want == 0 {
                 let obj = sink.unwrap();
                 wait = Some((&obj.writers, &obj.write_seq, obj.write_seq.load(Ordering::Acquire)));
                 return Err(errno::EAGAIN);
+            }
+            if let (Some(input), Some(output)) = (src.as_mut(), dst.as_mut()) {
+                let n = if flags.duplicate {
+                    lumen_pipe::tee_slots(input, output, buffer.len())
+                } else {
+                    let consumed = lumen_pipe::move_slots(input, output, buffer.len());
+                    wake_writers = consumed.wake_writers;
+                    now_writable = input.writable();
+                    consumed.n
+                };
+                if n != 0 {
+                    if !flags.duplicate {
+                        source.unwrap().write_seq.fetch_add(1, Ordering::Release);
+                    }
+                    sink.unwrap().read_seq.fetch_add(1, Ordering::Release);
+                }
+                return Ok(n);
             }
             let mut peeked = None;
             let n = if let Some(p) = src.as_mut() {
@@ -735,11 +764,18 @@ pub fn splice_core(
                 return Ok(0);
             }
             let accepted = if let Some(p) = dst.as_mut() {
-                match p.write(&buffer[..n]) {
-                    WriteOutcome::Wrote(n) => n,
-                    WriteOutcome::Broken => return Err(errno::EPIPE),
-                    WriteOutcome::WouldBlock => return Err(errno::EAGAIN),
+                let mut done = 0;
+                let mut offset = offset;
+                while done < n {
+                    let end = n.min(done + PIPE_BUF - offset);
+                    match p.push_slot(&buffer[done..end], offset) {
+                        WriteOutcome::Wrote(_) => {}
+                        _ => return Err(errno::EIO), // reserved under this lock
+                    }
+                    done = end;
+                    offset = 0;
                 }
+                done
             } else {
                 write(&buffer[..n])?
             };
@@ -752,7 +788,8 @@ pub fn splice_core(
             if !flags.duplicate
                 && let Some(data) = peeked
             {
-                let _ = data.commit_prefix(accepted);
+                wake_writers = data.commit_prefix(accepted).wake_writers;
+                now_writable = src.as_ref().is_some_and(|p| p.writable());
             }
             if accepted != 0 {
                 if !flags.duplicate
@@ -778,8 +815,12 @@ pub fn splice_core(
             if !flags.duplicate
                 && let Some(obj) = source
             {
-                obj.writers.wake_all();
-                obj.poll.notify(PollMask::OUT | PollMask::WRNORM);
+                if wake_writers {
+                    obj.writers.wake_all();
+                }
+                if wake_writers && now_writable {
+                    obj.poll.notify(PollMask::OUT | PollMask::WRNORM);
+                }
             }
             if let Some(obj) = sink {
                 obj.notify_readers();
@@ -1285,7 +1326,7 @@ crate::ktest!(
         let src = PipeObject::new_pipe().map_err(|_| "source")?;
         let dst = PipeObject::new_pipe().map_err(|_| "destination")?;
         kassert_eq!(src.write_partial_bytes(b"abcdef", true), Ok(6));
-        let flags = || SpliceFlags { nonblock: true, duplicate: false, unix: false };
+        let flags = || SpliceFlags { source: SpliceSource::Copied, nonblock: true, duplicate: false, unix: false };
         kassert_eq!(
             splice_core(Some(&src), None, &mut [0; 6], flags(), |_| unreachable!(), |_| Err(errno::ENOSPC)),
             Err(errno::ENOSPC)
@@ -1347,7 +1388,7 @@ crate::ktest!(
         use crate::kassert_eq;
         let src = PipeObject::new_pipe().map_err(|_| "source")?;
         let dst = PipeObject::new_pipe().map_err(|_| "destination")?;
-        let flags = || SpliceFlags { nonblock: true, duplicate: false, unix: false };
+        let flags = || SpliceFlags { source: SpliceSource::Copied, nonblock: true, duplicate: false, unix: false };
         kassert_eq!(
             splice_core(Some(&src), Some(&dst), &mut [0; 1], flags(), |_| unreachable!(), |_| unreachable!()),
             Err(errno::EAGAIN)
@@ -1363,6 +1404,12 @@ crate::ktest!(
         kassert_eq!(dst.read_with(2, true, |_, b| b.len()), Ok(2));
         kassert_eq!(
             splice_core(Some(&src), Some(&dst), &mut [0; 4], flags(), |_| unreachable!(), |_| unreachable!()),
+            Err(errno::EAGAIN)
+        );
+        kassert_eq!(src.fionread(), 4);
+        kassert_eq!(dst.read_with(4094, true, |_, b| b.len()), Ok(4094));
+        kassert_eq!(
+            splice_core(Some(&src), Some(&dst), &mut [0; 2], flags(), |_| unreachable!(), |_| unreachable!()),
             Ok(2)
         );
         kassert_eq!(src.fionread(), 2);
@@ -1383,7 +1430,7 @@ crate::ktest!(
     fn splice_unix_admission_precedes_pipe_lock() {
         use crate::kassert_eq;
         let dst = PipeObject::new_pipe().map_err(|_| "destination")?;
-        let flags = SpliceFlags { nonblock: true, duplicate: false, unix: true };
+        let flags = SpliceFlags { source: SpliceSource::Copied, nonblock: true, duplicate: false, unix: true };
         let mut admitted = 0;
         let mut locked = false;
         let result = splice_core(
@@ -1425,7 +1472,7 @@ crate::ktest!(
                     Some(&src),
                     Some(&dst),
                     &mut [0; 1],
-                    SpliceFlags { nonblock: false, duplicate: false, unix: false },
+                    SpliceFlags { source: SpliceSource::Copied, nonblock: false, duplicate: false, unix: false },
                     |_| unreachable!(),
                     |_| unreachable!(),
                 )

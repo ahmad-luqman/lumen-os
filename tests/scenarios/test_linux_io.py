@@ -618,7 +618,7 @@ static void transfers(void) {
     assert(write(b[1],fill,cap)==cap); free(fill);
     p=0; errno=0; assert(splice(in,&p,b[1],0,6,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN && p==0);
     assert(read(b[0],got,2)==2);
-    assert(splice(in,&p,b[1],0,6,SPLICE_F_NONBLOCK)==2 && p==2);
+    errno=0; assert(splice(in,&p,b[1],0,6,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN && p==0);
     errno=0; assert(vmsplice(b[1],v,2,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN);
     assert(write(a[1],"X",1)==1);
     errno=0; assert(tee(a[0],b[1],1,SPLICE_F_NONBLOCK)==-1 && errno==EAGAIN);

@@ -790,7 +790,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `readers`/`writers` `WaitQueue`s and `KernelPollHead`, `read`/`write`/
   `set_capacity`/`fionread`/`poll_open`/`deliver_sigpipe`, `PipeEnd`,
   `PipeInode` for anonymous `pipefs` on dev 0:6, `FifoSlot` and
-  `open_fifo` for ext4/tmpfs FIFOs);
+  `open_fifo` for ext4/tmpfs FIFOs; Wave B B3 #633 uses page-slot
+  writability for poll, writer waits and resize, with `SpliceSource` carrying
+  page alignment to `splice_core` and slot-preserving splice/tee transfers);
   `linux/evfd.rs` (M9 B6, #477: `EventFd` over `SpinLock<EventCounter>` with
   `readers_seq`/`writers_seq`, `readers`/`writers` `WaitQueue`s and
   `KernelPollHead`, and `TimerFd` over `SpinLock<TimerCount>` on `TimerClock`
@@ -853,6 +855,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   prefix commits, nonblocking waits and deferred pipe notifications. `syscall/pipe.rs`
   owns pipe/socket/file adapters and copied vmsplice vectors; `syscall/io.rs` owns
   positional vectors, v2 current-position handling and mode-zero fallocate.
+  Wave B B3 (#619/#620/#633): `io.rs::splice_round_remaining` keeps
+  source-aligned 16-slot rounds and caps bounce chunks at round boundaries;
+  `pwritev2` retains one `IoFile` through writeback, using the borrowed
+  `fd.rs::writev_file` for offset -1. `syscall/pipe.rs::vmsplice` adds one
+  unmergeable slot per user-page piece of each iovec. Ktests
+  `io_seal_grow_splice_rounds_follow_source_alignment`,
+  `io_pwritev2_sync_keeps_written_file_across_dup2`,
+  `splice_nearly_full_pipe_eintr_preserves_source_and_offset` and
+  `vmsplice_iovecs_keep_page_slots_and_poll_backpressure` check these paths;
+  `test_linux_vm.py::test_memfd_seals` includes the 65535-byte unaligned round.
+  The B3 row in `tests/features/fs.toml` gates these tests and the pipe/splice
+  scenarios. The small-capacity splice case leaves `gvisor-mm-xfail.txt`;
+  the existing M8 `m8_io.rs` fixtures use merge-first counts, and
+  `test_ktest.py` counts the four deliberate pwritev2 writeback failures.
   Tmpfs `fallocate` rolls back newly allocated holes on failure and publishes size
   on success; ext4 `extend_zeroed_chunk` selects EOF under the inode lock. `net/sock.rs::UserIovec::from_kernel_output` provides borrowed
   kernel receive storage; `net/unix_gc.rs::SpliceAdmission` reuses admission taken
@@ -1431,13 +1447,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `altstack` (`AltStack::configure`, `SS_AUTODISARM`); `abi` (the frame's
   layouts, pinned) (host-tested).
 - `crates/lumen-pipe`: a POSIX pipe as logic (M8, #342; ARCHITECTURE
-  section 10): `Pipe` (a byte ring of `DEFAULT_CAPACITY`, `set_capacity`
+  section 10; Wave B B3 #633): `Pipe` (a ring of page cells and
+  `{offset, len, mergeable}` slot metadata, `head` as the write index, `set_capacity`
   for `F_SETPIPE_SZ`, `PIPE_BUF` writes all or nothing, `peek` and a
   `Peeked` committed after the copy out, reader and writer counts,
   `Released::Last`, `readable`/`writable`/`reader_hung_up`/`writer_error`,
   `fionread`; `fifo`, no ends open), `WriteProgress` (a blocking write's
-  chunks and its wake rules; `WriteStep`, `InterruptedWrite`,
-  `FaultedWrite`) (host-tested, incl. no allocation outside creation and
+  merge-first chunks, `next_copy` and slot-based wake rules; `WriteStep`, `InterruptedWrite`,
+  `FaultedWrite`), `push_slot` (unmergeable page pieces), `move_slots`
+  (whole-slot flags retained, partial copies unmergeable), `tee_slots`
+  (unmergeable copies), `free_slots` (backpressure and shrink admission),
+  and an independent deque-of-slots randomized model (host-tested, incl.
+  no allocation outside creation and
   `set_capacity`, `tests/zero_alloc.rs`).
 - `crates/lumen-epoll`: `epoll(7)` interest sets, ready lists and nested-set
   loop checks as logic (M9, #455; ARCHITECTURE sections 9 and 10), split

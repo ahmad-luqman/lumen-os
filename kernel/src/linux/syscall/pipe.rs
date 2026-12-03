@@ -186,7 +186,15 @@ fn splice(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, fl
         if super::fatal_signal_pending() {
             break super::fd::partial(total, errno::EINTR);
         }
-        let want = (limit - total).min(if dst.is_none() || packet_input { pipe::SPLICE_CHUNK } else { 4096 });
+        let want = (limit - total).min(pipe::SPLICE_CHUNK);
+        // Capture once before waiting, as Linux's splice loff_t does. The
+        // same position determines page pieces and the eventual read.
+        let read_pos = if src.is_none() && input_sock.is_none() {
+            pos_in.map_or_else(|| super::io::file_pos(&input) as u64, |p| p as u64)
+        } else {
+            0
+        };
+        let layout = pipe::SpliceSource::file(&input, read_pos);
         let mut received = None;
         let socket_blocked = core::cell::Cell::new(false);
         let mut attempt = |retry: bool| {
@@ -195,7 +203,7 @@ fn splice(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, fl
                 src.map(|p| &**p),
                 dst.map(|p| &**p),
                 &mut buffer[..want],
-                pipe::SpliceFlags { nonblock: nonblock || total > 0 || retry, duplicate: false, unix },
+                pipe::SpliceFlags { source: layout, nonblock: nonblock || total > 0 || retry, duplicate: false, unix },
                 |buf| {
                     if let Some(sock) = input_sock {
                         let mut io = RecvIo { iov: UserIovec::from_kernel_output(buf), flags: 0, nonblock: true };
@@ -212,7 +220,7 @@ fn splice(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, fl
                         }
                     }
                     let _guard = input.lock_pos();
-                    let pos = pos_in.map_or_else(|| *input.offset.lock(), |p| p as u64);
+                    let pos = read_pos;
                     if pos.checked_add(buf.len() as u64).is_none_or(|end| end > i64::MAX as u64) {
                         return Err(errno::EINVAL);
                     }
@@ -321,6 +329,7 @@ fn tee(fd_in: Fd, fd_out: Fd, len: u64, flags: u32) -> Result<u64, u32> {
         Some(dst),
         &mut buffer,
         pipe::SpliceFlags {
+            source: pipe::SpliceSource::Copied,
             nonblock: flags & SPLICE_NONBLOCK != 0 || input.is_nonblock() || output.is_nonblock(),
             duplicate: true,
             unix: false,
@@ -350,6 +359,50 @@ fn vmsplice(fd: Fd, iov: UserPtr, nr_segs: u64, flags: u32) -> Result<u64, u32> 
     let writing = file.access_mode().can_write();
     let spans = super::copy_iovecs(iov.addr(), nr_segs)?;
     let count = spans.iter().map(|s| s.len).sum::<u64>().min(pipe::SPLICE_CHUNK as u64) as usize;
+    if writing {
+        let mut buffer = [0; 4096];
+        let mut total = 0;
+        for span in &spans {
+            let mut within = 0;
+            while within < span.len as usize && total < count {
+                let addr = span.base.checked_add(within as u64).ok_or(errno::EFAULT)?;
+                let offset = addr as usize % 4096;
+                let want = (span.len as usize - within).min(count - total).min(4096 - offset);
+                let result = pipe::splice_core(
+                    None,
+                    Some(pipe),
+                    &mut buffer[..want],
+                    pipe::SpliceFlags {
+                        source: pipe::SpliceSource::Page { offset },
+                        nonblock: flags & SPLICE_NONBLOCK != 0 || total > 0,
+                        duplicate: false,
+                        unix: false,
+                    },
+                    |buf| {
+                        crate::user::copy_from_user(buf, addr).map_err(|_| errno::EFAULT)?;
+                        Ok(buf.len())
+                    },
+                    |_| unreachable!(),
+                );
+                match result {
+                    Ok(n) => {
+                        total += n;
+                        within += n;
+                    }
+                    Err(e) => {
+                        if total > 0 {
+                            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+                        }
+                        return super::fd::partial(total, e);
+                    }
+                }
+            }
+        }
+        if total > 0 {
+            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+        }
+        return Ok(total as u64);
+    }
     let walk = |len: usize, copy: &mut dyn FnMut(usize, u64, usize) -> Result<(), CopyError>| {
         let mut done = 0;
         let result = (|| {
@@ -379,7 +432,12 @@ fn vmsplice(fd: Fd, iov: UserPtr, nr_segs: u64, flags: u32) -> Result<u64, u32> 
         (!writing).then_some(&**pipe),
         writing.then_some(&**pipe),
         &mut buffer,
-        pipe::SpliceFlags { nonblock: flags & SPLICE_NONBLOCK != 0, duplicate: false, unix: false },
+        pipe::SpliceFlags {
+            source: pipe::SpliceSource::Copied,
+            nonblock: flags & SPLICE_NONBLOCK != 0,
+            duplicate: false,
+            unix: false,
+        },
         |buf| walk(buf.len(), &mut |done, addr, n| crate::user::copy_from_user(&mut buf[done..done + n], addr)),
         |buf| walk(buf.len(), &mut |done, addr, n| crate::user::copy_to_user(addr, &buf[done..done + n])),
     )?;
@@ -422,9 +480,9 @@ crate::ktest!(
             kassert_eq!(sys_write(bw, at::reg(base + 4096), 4096), 4096);
             let writer = process::spawn_test_thread(move |_| sys_splice(a, at::reg(0), bw, at::reg(0), 2, 0))?;
             wait_for(|| writer.blocked())?;
-            kassert_eq!(sys_read(b, at::reg(base + 4096), 1), 1);
-            kassert_eq!(writer.join()?, 1);
-            kassert_eq!(a.file().map_err(|_| "source fd")?.pipe().ok_or("source pipe")?.fionread(), 1);
+            kassert_eq!(sys_read(b, at::reg(base + 4096), 4096), 4096);
+            kassert_eq!(writer.join()?, 2);
+            kassert_eq!(a.file().map_err(|_| "source fd")?.pipe().ok_or("source pipe")?.fionread(), 0);
             for fd in [a, aw, b, bw] {
                 kassert_eq!(super::fd::sys_close(fd), 0);
             }
@@ -447,7 +505,12 @@ crate::ktest!(
                         None,
                         Some(&worker_dst),
                         &mut [0; 1],
-                        pipe::SpliceFlags { nonblock: true, duplicate: false, unix: true },
+                        pipe::SpliceFlags {
+                            source: pipe::SpliceSource::Copied,
+                            nonblock: true,
+                            duplicate: false,
+                            unix: true,
+                        },
                         |buf| {
                             buf[0] = 42;
                             Ok(1)
@@ -601,6 +664,137 @@ crate::ktest!(
             crate::user::copy_from_user(&mut got, base + 4096).map_err(|_| "got")?;
             kassert_eq!(got, [7]);
             kassert_eq!(sys_splice(at::reg(999), at::reg(1), at::reg(999), at::reg(1), 0, u32::MAX), 0);
+            for fd in [r, w] {
+                kassert_eq!(super::fd::sys_close(fd), 0);
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn splice_nearly_full_pipe_eintr_preserves_source_and_offset() {
+        use super::fd::{ktest_open, ktest_unlink, sys_close, sys_lseek, sys_read, sys_write};
+        use super::poll::ktest_pollable::wait_for;
+        use crate::linux::signal;
+        use crate::{kassert, kassert_eq, user::copy_to_user};
+        use lumen_signal::{Signal, restart::SyscallExit};
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let src = ktest_open(0, b"/tmp/b3-splice", OpenFlags::O_RDWR | OpenFlags::O_CREAT | OpenFlags::O_TRUNC)?;
+            let file = src.file().map_err(|_| "file")?;
+            kassert_eq!(file.inode().write_at(0, b"source"), Ok(6));
+            process::set_current_action(
+                Signal::USR1,
+                process::KernelSigaction {
+                    handler: 0x400100,
+                    restorer: 0x400200,
+                    flags: u64::from(general::SA_RESTORER),
+                    mask: 0,
+                },
+            );
+            for explicit in [false, true] {
+                kassert_eq!(sys_pipe(at::reg(base)), 0);
+                // SAFETY: two initialized i32 values have no padding or invalid bit patterns.
+                let pair = unsafe { super::copy_pod_from_user::<[i32; 2]>(base) }.map_err(|_| "fds")?;
+                let (r, w): (Fd, Fd) = (at::reg(pair[0] as u64), at::reg(pair[1] as u64));
+                kassert_eq!(super::lock::sys_fcntl(w, general::F_SETPIPE_SZ, 4096), 4096);
+                copy_to_user(base + 4096, &[7; 3968]).map_err(|_| "fill")?;
+                kassert_eq!(sys_write(w, at::reg(base + 4096), 3968), 3968);
+                kassert_eq!(sys_lseek(src, 1, general::SEEK_SET), 1);
+                copy_to_user(base + 16, &1i64.to_ne_bytes()).map_err(|_| "offset")?;
+                let tid = alloc::sync::Arc::new(core::sync::atomic::AtomicU32::new(0));
+                let worker_tid = alloc::sync::Arc::clone(&tid);
+                let worker = process::spawn_test_thread(move |id| -> Result<u64, &'static str> {
+                    worker_tid.store(id, core::sync::atomic::Ordering::Release);
+                    let result = sys_splice(src, at::reg(if explicit { base + 16 } else { 0 }), w, at::reg(0), 5, 0);
+                    let mut frame = crate::arch::syscall::SyscallFrame {
+                        rax: result,
+                        rip: 0x400002,
+                        rsp: base + process::KTEST_USER_LEN,
+                        cs: 0x23,
+                        ss: 0x1b,
+                        rflags: 0x202,
+                        ..Default::default()
+                    };
+                    kassert!(signal::exit_to_user(&mut frame, SyscallExit::new(u64::from(general::__NR_splice))));
+                    kassert_eq!(frame.rip, 0x400100);
+                    frame.rsp += 8;
+                    frame.r11 = 0x202;
+                    signal::frame::restore(&mut frame).map_err(|_| "sigreturn")?;
+                    Ok(frame.rax)
+                })?;
+                wait_for(|| worker.blocked() || worker.finished())?;
+                let blocked = worker.blocked();
+                if blocked {
+                    process::send_thread(
+                        None,
+                        tid.load(core::sync::atomic::Ordering::Acquire),
+                        Some(lumen_signal::pending::SigInfo::new(Signal::USR1, 0)),
+                        lumen_signal::pending::SenderClass::SiUser,
+                    )
+                    .map_err(|_| "send signal")?;
+                }
+                let result = worker.join()?;
+                kassert!(blocked);
+                kassert_eq!(result?, super::neg_errno(errno::EINTR));
+                kassert_eq!(sys_lseek(src, 0, general::SEEK_CUR), 1);
+                // SAFETY: every i64 bit pattern is valid.
+                let offset = unsafe { super::copy_pod_from_user::<i64>(base + 16) }.map_err(|_| "offset")?;
+                kassert_eq!(offset, 1);
+                kassert_eq!(r.file().map_err(|_| "read fd")?.pipe().ok_or("pipe")?.fionread(), 3968);
+                kassert_eq!(sys_read(r, at::reg(base + 4096), 4096), 3968);
+                let mut got = [0; 3968];
+                crate::user::copy_from_user(&mut got, base + 4096).map_err(|_| "bytes")?;
+                kassert!(got.iter().all(|b| *b == 7));
+                let mut source = [0; 6];
+                kassert_eq!(file.inode().read_at(0, &mut source), Ok(6));
+                kassert_eq!(source, *b"source");
+                kassert_eq!(sys_close(r), 0);
+                kassert_eq!(sys_close(w), 0);
+            }
+            kassert_eq!(sys_close(src), 0);
+            ktest_unlink(b"/tmp/b3-splice").map_err(|_| "unlink")?;
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn vmsplice_iovecs_keep_page_slots_and_poll_backpressure() {
+        use crate::{kassert, kassert_eq, user::copy_to_user};
+        use lumen_vfs::PollMask;
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            kassert_eq!(sys_pipe(at::reg(base)), 0);
+            // SAFETY: two initialized i32 values have no padding or invalid bit patterns.
+            let pair = unsafe { super::copy_pod_from_user::<[i32; 2]>(base) }.map_err(|_| "fds")?;
+            let (r, w): (Fd, Fd) = (at::reg(pair[0] as u64), at::reg(pair[1] as u64));
+            kassert_eq!(super::lock::sys_fcntl(w, general::F_SETPIPE_SZ, 8192), 8192);
+            copy_to_user(base + 4095, b"ABC").map_err(|_| "data")?;
+            let iov = [base + 4095, 2u64, base + 4097, 1];
+            // SAFETY: an initialized u64 array has no padding.
+            unsafe { copy_pod_to_user(base + 16, &iov) }.map_err(|_| "iov")?;
+            // The first iovec uses both slots; the next cannot reuse its tail.
+            kassert_eq!(sys_vmsplice(w, at::reg(base + 16), 2, SPLICE_NONBLOCK), 2);
+            let file = w.file().map_err(|_| "write fd")?;
+            let pipe = file.pipe().ok_or("pipe")?;
+            let (mask, _) = pipe.poll_open(lumen_vfs::AccessMode::WriteOnly, 0, None);
+            kassert!(!mask.intersects(PollMask::OUT));
+            kassert_eq!(super::lock::sys_fcntl(w, general::F_SETPIPE_SZ, 4096), super::neg_errno(errno::EBUSY));
+            kassert_eq!(super::lock::sys_fcntl(w, general::F_SETFL, u64::from(OpenFlags::O_NONBLOCK)), 0);
+            kassert_eq!(super::fd::sys_write(w, at::reg(base + 4097), 1), super::neg_errno(errno::EAGAIN));
+            kassert_eq!(super::fd::sys_read(r, at::reg(base + 8192), 2), 2);
+            // Distinct short iovecs on the same page also get distinct slots.
+            let iov = [base + 4096, 1u64, base + 4097, 1];
+            // SAFETY: an initialized u64 array has no padding.
+            unsafe { copy_pod_to_user(base + 16, &iov) }.map_err(|_| "iov")?;
+            kassert_eq!(sys_vmsplice(w, at::reg(base + 16), 2, SPLICE_NONBLOCK), 2);
+            kassert_eq!(super::lock::sys_fcntl(w, general::F_SETPIPE_SZ, 4096), super::neg_errno(errno::EBUSY));
+            kassert_eq!(super::fd::sys_read(r, at::reg(base + 8192), 2), 2);
+            let mut got = [0; 2];
+            crate::user::copy_from_user(&mut got, base + 8192).map_err(|_| "readback")?;
+            kassert_eq!(got, *b"BC");
             for fd in [r, w] {
                 kassert_eq!(super::fd::sys_close(fd), 0);
             }
