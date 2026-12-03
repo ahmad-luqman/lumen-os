@@ -438,16 +438,19 @@ fn memfd_create(name: UserPtr, flags: u32) -> Result<u64, u32> {
 
 /// Private expedited barriers are registered per address space, shared by CLONE_VM.
 pub(super) fn sys_membarrier(cmd: i32, flags: u32, _cpu_id: i32) -> u64 {
+    use general::membarrier_cmd::*;
     if flags != 0 {
         return neg_errno(errno::EINVAL);
     }
     match cmd {
-        0 => 0x18,
-        0x10 => with_space(|s| {
+        cmd if cmd == MEMBARRIER_CMD_QUERY as i32 => {
+            (MEMBARRIER_CMD_PRIVATE_EXPEDITED as u64) | (MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED as u64)
+        }
+        cmd if cmd == MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED as i32 => with_space(|s| {
             s.register_membarrier();
             Ok(0)
         }),
-        0x8 => with_space(|s| {
+        cmd if cmd == MEMBARRIER_CMD_PRIVATE_EXPEDITED as i32 => with_space(|s| {
             if !s.membarrier_registered() {
                 return Err(errno::EPERM);
             }

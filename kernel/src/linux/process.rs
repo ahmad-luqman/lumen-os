@@ -1254,86 +1254,105 @@ pub fn prepare_exec_files() -> Result<PreparedFiles, u32> {
 /// the last other sharer has left. No page-table or frame-allocator lock is
 /// held. The exclusive lease waits for reservations without spinlocks held.
 pub fn commit_unshare(prepared: PreparedFiles) {
-    commit_unshare_range(prepared, None, false, &mut Vec::new());
+    commit_unshare_range(prepared, RangeOp::None, &mut Vec::new()).expect("exec uses an uninterruptible lease");
 }
 
-/// Install a private copy with an optional punched-out range. Storage for
-/// `punched` is reserved before the exclusive lease and all spinlocks.
-fn commit_unshare_range(
-    prepared: PreparedFiles,
-    range: Option<(u32, u32)>,
-    cloexec: bool,
-    punched: &mut Vec<FileRef>,
-) -> bool {
+const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
+const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
+
+/// Validated close_range flags; no unknown bits reach descriptor operations.
+#[derive(Clone, Copy)]
+pub struct CloseRangeFlags(u32);
+impl CloseRangeFlags {
+    pub fn from_bits(bits: u32) -> Result<Self, u32> {
+        if bits & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
+            return Err(errno::EINVAL);
+        }
+        Ok(Self(bits))
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RangeOp {
+    None,
+    Punch(u32, u32),
+    Mark(u32, u32),
+}
+
+/// Mark the bounded range in a single table hold, without closing descriptions.
+fn mark_cloexec(table: &mut FdTable<FileRef>, first: u32, last: u32) {
+    for fd in first..=last {
+        let _ = table.set_cloexec(fd as i32, true);
+    }
+}
+
+/// Install a private copy, returning true if copied (including the range operation),
+/// false if the table stopped being shared. For Punch, close_range reserves MAX_FDS
+/// entries in `punched` before this call. An interrupted lease returns before any
+/// descriptor changes; exec's None operation keeps its uninterruptible lease.
+fn commit_unshare_range(prepared: PreparedFiles, op: RangeOp, punched: &mut Vec<FileRef>) -> Result<bool, u32> {
     let process = current_process();
-    let access = process.files_access.write();
+    let access = if matches!(op, RangeOp::None) {
+        process.files_access.write()
+    } else {
+        process.files_access.write_interruptible()?
+    };
     let old = process.files.lock().clone().expect("live process's files");
     if old.users() <= 1 {
-        return false;
+        return Ok(false);
     }
-    old.copy_range_into(&prepared.0, process.pid(), range.filter(|_| !cloexec), punched);
-    if cloexec && let Some((first, last)) = range {
-        // Finish the private copy before publication, so a concurrent
-        // CLONE_FILES cannot inherit a partially marked table.
-        prepared.0.with_table(|table| {
-            for fd in first..=last.min(lumen_vfs::MAX_FDS as u32 - 1) {
-                let _ = table.set_cloexec(fd as i32, true);
-            }
-        });
+    let omitted = match op {
+        RangeOp::Punch(first, last) => Some((first, last)),
+        _ => None,
+    };
+    old.copy_range_into(&prepared.0, process.pid(), omitted, punched);
+    if let RangeOp::Mark(first, last) = op {
+        // Publish only after marking: concurrent CLONE_FILES sees a finished copy.
+        prepared.0.with_table(|table| mark_cloexec(table, first, last));
     }
     let replaced = process.files.lock().replace(prepared.0).expect("live process's files");
-    // The process has stopped sharing. Release only its locks on omitted
-    // files, without touching the other members' descriptors or pipe ends.
     for file in punched.drain(..) {
         release_locks(&file, LockOwners::Pid(process.pid()), false);
     }
     drop(access);
     replaced.leave(process.pid());
-    true
+    Ok(true)
 }
 
 /// Close or mark an inclusive range, optionally separating CLONE_FILES sharers.
-/// Each removal follows close's lease/closing/table/release protocol.
-pub fn close_range(first: u32, last: u32, cloexec: bool, unshare: bool) -> Result<(), u32> {
-    let shared = || {
-        let files = current_process().files.lock().clone().expect("live files");
-        files.users() > 1
-    };
-    if unshare && shared() {
-        let prepared = prepare_exec_files()?;
-        let mut punched = Vec::new();
-        if !cloexec {
-            punched.try_reserve_exact(lumen_vfs::MAX_FDS).map_err(|_| errno::ENOMEM)?;
-        }
-        let copied = commit_unshare_range(prepared, Some((first, last)), cloexec, &mut punched);
-        if copied {
-            return Ok(());
-        }
-    }
+/// Each removal uses close_current_fd's lease/closing/table/release protocol.
+pub fn close_range(first: u32, last: u32, flags: CloseRangeFlags) -> Result<(), u32> {
     let last = last.min(lumen_vfs::MAX_FDS as u32 - 1);
     let process = current_process();
-    let mut next = first;
-    while next <= last {
-        let _access = process.files_access.read();
-        let files = process.files.lock().clone().expect("live process's files");
-        let _closing = files.closing();
-        let found = files.with_table(|table| {
-            let fd = table.iter_open().map(|(fd, _)| fd).find(|&fd| fd as u32 >= next && fd as u32 <= last)?;
-            let removed = if cloexec {
-                table.set_cloexec(fd, true).expect("open slot");
-                None
+    let mark = flags.0 & CLOSE_RANGE_CLOEXEC != 0;
+    if flags.0 & CLOSE_RANGE_UNSHARE != 0 {
+        let files = process.files.lock().clone().expect("live files");
+        if files.users() > 1 {
+            let prepared = prepare_exec_files()?;
+            let mut punched = Vec::new();
+            let op = if mark {
+                RangeOp::Mark(first, last)
             } else {
-                Some(table.remove(fd).expect("open slot").file)
+                punched.try_reserve_exact(lumen_vfs::MAX_FDS).map_err(|_| errno::ENOMEM)?;
+                RangeOp::Punch(first, last)
             };
-            Some((fd, removed))
-        });
-        let Some((fd, removed)) = found else {
-            break;
-        };
-        if let Some(file) = removed {
-            release_fd(&files, file);
+            if commit_unshare_range(prepared, op, &mut punched)? {
+                return Ok(()); // The private copy already has the range operation applied.
+            }
         }
-        next = fd as u32 + 1;
+    }
+    if mark {
+        process.with_files(|table| mark_cloexec(table, first, last));
+    } else {
+        let mut next = first as usize;
+        while let Some(fd) = process.with_files(|table| table.next_open(next)).flatten() {
+            if fd as u32 > last {
+                break;
+            }
+            // A concurrent closer may already have removed this slot, as in Linux.
+            let _ = close_current_fd(fd);
+            next = fd as usize + 1;
+        }
     }
     Ok(())
 }
@@ -4384,7 +4403,7 @@ fn shared_files_lock_cleanup(cleanup: LockCleanup) -> crate::ktest::TestResult {
         let before = lock(probe, general::F_GETLK);
         let released = match cleanup {
             LockCleanup::Exit => Ok(()),
-            LockCleanup::Range => close_range(fd as u32, fd as u32, false, false).map_err(|_| VfsError::Io),
+            LockCleanup::Range => close_range(fd as u32, fd as u32, CloseRangeFlags(0)).map_err(|_| VfsError::Io),
             LockCleanup::Close => close_current_fd(fd),
             LockCleanup::Dup => dup_current_fd(0, fd, false).map(|_| ()),
             LockCleanup::Replace => insert_current_fd(fd, replacement),
@@ -5830,7 +5849,7 @@ crate::ktest!(
             let sharer = old.share();
             sharer.enrol(peer);
             let before = file.fd_ref_count();
-            let result = close_range(fd as u32, fd as u32, false, true);
+            let result = close_range(fd as u32, fd as u32, CloseRangeFlags(CLOSE_RANGE_UNSHARE));
             let mut counts = (usize::MAX, usize::MAX);
             file.inode()
                 .with_locks_mut(&mut |locks| {
@@ -5854,5 +5873,77 @@ crate::ktest!(
 crate::ktest!(
     fn close_range_shared_releases_all_members_record_locks() {
         shared_files_lock_cleanup(LockCleanup::Range)
+    }
+);
+
+crate::ktest!(
+    fn close_range_unshare_interrupts_descriptor_reservation() {
+        use crate::{kassert, kassert_eq};
+        use core::sync::atomic::AtomicBool;
+        in_test_process(|_| {
+            let ready = Arc::new(VforkDone::new());
+            let done = Arc::new(AtomicBool::new(false));
+            let calling = Arc::new(AtomicBool::new(false));
+            let reserved = Arc::new(AtomicBool::new(false));
+            let caller = sched::current().ok_or("caller")?;
+            let fd =
+                install_current_fd(open_kernel_file(b"/dev/null", OpenFlags::O_RDWR, 0).map_err(|_| "open")?, false)
+                    .map_err(|_| "install")?;
+            let (r, d, c, held, kernel) =
+                (ready.clone(), done.clone(), calling.clone(), reserved.clone(), caller.clone());
+            let (_, parked) = ktest_sibling(move || {
+                let slot = reserve_current_fd();
+                held.store(slot.is_ok(), Ordering::SeqCst);
+                r.complete();
+                // Rescue an uninterruptible-wait mutant instead of hanging the suite.
+                while !d.load(Ordering::SeqCst) {
+                    if c.load(Ordering::SeqCst) && kernel.state() == sched::State::Blocked {
+                        break;
+                    }
+                    sched::yield_now();
+                }
+                drop(slot);
+                record_thread_exit(UserExit::Exited(0));
+            })?;
+            let sibling = parked.start();
+            ready.wait();
+            let (result, unchanged, private_after) = with_test_shared_files(|| {
+                let old = current_process().files.lock().clone().unwrap();
+                caller.set_sigpending();
+                calling.store(true, Ordering::SeqCst);
+                let result =
+                    hazard_call(general::__NR_close_range, fd as u64, fd as u64, u64::from(CLOSE_RANGE_UNSHARE), 0);
+                sched::clear_current_sigpending();
+                done.store(true, Ordering::SeqCst);
+                sibling.join();
+                let unchanged =
+                    current_file(fd).is_some() && Arc::ptr_eq(&old, &current_process().files.lock().clone().unwrap());
+                let retry = close_range(fd as u32, fd as u32, CloseRangeFlags(CLOSE_RANGE_UNSHARE));
+                (result, unchanged, retry == Ok(()) && current_file(fd).is_none())
+            });
+            kassert!(reserved.load(Ordering::SeqCst));
+            kassert_eq!(result as i64, -(lumen_signal::restart::RestartCode::NoIntr as i64));
+            kassert!(unchanged);
+            kassert!(private_after);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn membarrier_syscall_acknowledges_remote_cpu() {
+        use crate::kassert_eq;
+        use general::membarrier_cmd::*;
+        in_test_process(|_| {
+            kassert_eq!(
+                hazard_call(general::__NR_membarrier, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED as u64, 0, 0, 0),
+                0
+            );
+            let space = current_process().address_space().ok_or("process space")?;
+            crate::mm::membarrier::check_remote_ack(space.clone(), || {
+                kassert_eq!(hazard_call(general::__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED as u64, 0, 0, 0), 0);
+                Ok(space.active_mask())
+            })
+        })?
     }
 );

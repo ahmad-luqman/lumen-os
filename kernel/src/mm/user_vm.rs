@@ -12,7 +12,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use lumen_elf::loader::{ElfLoadError, LoadedElf, MappedRange, PageAction, Perm};
 use lumen_elf::stack::{AuxvInfo, InitialStack, StackBuildError, build_initial_stack};
@@ -1071,8 +1071,9 @@ pub struct AddressSpace {
     /// loaded in `CR3`. Set before `write_cr3`, cleared after switching away
     /// ([`Self::switch_loaded`]).
     active: AtomicU64,
-    /// Private expedited registration persists until this space is destroyed.
-    membarrier_registered: core::sync::atomic::AtomicBool,
+    /// Private expedited registration is shared by CLONE_VM, copied by fork,
+    /// and cleared by exec through creation of a fresh address space.
+    membarrier_registered: AtomicBool,
     /// Cached soft `RLIMIT_AS` (`u64::MAX` for unlimited), kept in sync by
     /// `exec`, `fork`, and `Process::rlimit_checked` so demand stack-growth
     /// faults can enforce `RLIMIT_AS` (`acct_stack_growth`) without taking
@@ -1092,7 +1093,7 @@ impl AddressSpace {
         Ok(Self {
             users: AtomicU32::new(1),
             active: AtomicU64::new(0),
-            membarrier_registered: core::sync::atomic::AtomicBool::new(false),
+            membarrier_registered: AtomicBool::new(false),
             rlimit_as: AtomicU64::new(u64::MAX),
             root,
             table_pages: AtomicUsize::new(0),

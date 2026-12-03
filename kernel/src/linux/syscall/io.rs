@@ -18,10 +18,8 @@ use alloc::vec::Vec;
 use super::at::{Fd, UserPtr};
 use super::fd::{FILE_CHUNK, checked_len, partial, vfs, write_cap, write_chunk, write_chunks_from_user};
 use super::{MAX_SINGLE_IO, copy_pod_from_user, copy_pod_to_user, finish};
-use crate::linux::errno;
-#[cfg(feature = "ktest")]
-use crate::linux::general;
 use crate::linux::process::{IoFile, KernelFile};
+use crate::linux::{errno, general};
 use crate::net::sock::{MAX_RW_COUNT, SendIo, SockKind, UserIovec};
 use crate::user::{CopyError, copy_to_user, user_range_valid};
 use lumen_vfs::{InodeType, OpenFlags, VfsCacheOps, VfsInode, VfsLock};
@@ -214,13 +212,19 @@ pub(super) fn sys_sync() -> u64 {
     0
 }
 
-/// Flush the descriptor's filesystem, including its dirty pages and block cache.
+/// Flush the descriptor's filesystem, including dirty pages and the block cache.
+/// A descriptor whose device matches no mount answers 0.
 pub(super) fn sys_syncfs(fd: Fd) -> u64 {
     finish((|| {
         let file = fd.file()?;
         file.require_non_path().map_err(vfs)?;
         if let Some(fs) = crate::vfs::tables().fs_by_dev(file.inode().dev_id()) {
-            fs.sync().map_err(vfs)?;
+            fs.sync().map_err(|e| {
+                if e == lumen_vfs::VfsError::NoMem {
+                    log::warn!(target: "vfs", "syncfs: cannot allocate the live-inode snapshot");
+                }
+                vfs(e)
+            })?;
         }
         Ok(0)
     })())
@@ -234,7 +238,7 @@ pub(super) fn sys_fadvise64(fd: Fd, _offset: i64, len: i64, advice: i32) -> u64 
         if file.inode().inode_type() == InodeType::Fifo {
             return Err(errno::ESPIPE);
         }
-        if len < 0 || !(0..=5).contains(&advice) {
+        if len < 0 || !(general::POSIX_FADV_NORMAL as i32..=general::POSIX_FADV_NOREUSE as i32).contains(&advice) {
             return Err(errno::EINVAL);
         }
         Ok(0)
@@ -2043,7 +2047,21 @@ crate::ktest!(
                 copy_to_user(va, b"mount flush").map_err(|_| "copy")?;
                 kassert_eq!(sys_pwrite64(other, at::reg(va), 11, 0), 11);
                 kassert!(ktest_on_device(&vol, 641, "g")?.is_none_or(|bytes| bytes.is_empty()));
-                kassert_eq!(sys_syncfs(fd), 0);
+                let second = Ext4Volume::new(643)?;
+                ktest_with_mounted(&second, "/tmp/syncfs-second-640", || {
+                    let other_mount =
+                        ktest_open(0, b"/tmp/syncfs-second-640/f", OpenFlags::O_CREAT | OpenFlags::O_RDWR)?;
+                    kassert_eq!(sys_pwrite64(other_mount, at::reg(va), 11, 0), 11);
+                    second.fail_writes(true);
+                    let result = sys_syncfs(fd);
+                    second.fail_writes(false);
+                    kassert_eq!(result, 0);
+                    // Syncing every mount would either fail or persist this unrelated data.
+                    kassert!(ktest_on_device(&second, 644, "f")?.is_none_or(|bytes| bytes.is_empty()));
+                    kassert_eq!(sys_syncfs(other_mount), 0);
+                    kassert_eq!(sys_close(other_mount), 0);
+                    Ok(())
+                })?;
                 kassert_eq!(ktest_on_device(&vol, 642, "g")?, Some(b"mount flush".to_vec()));
                 kassert_eq!(sys_pwrite64(other, at::reg(va), 11, 0), 11);
                 vol.fail_writes(true);

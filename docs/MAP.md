@@ -242,11 +242,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   only outside critical sections, `still_stuck` after a timeout), and
   user address-space TLB shootdowns (#376: synchronous `shoot_down` over
   vector `0x3e`, `arch::idt::TLB_SHOOTDOWN`, handled by `on_shootdown_ipi`,
-  `FULL_FLUSH_PAGES`, `STALL_WARN_NS`).
+  `FULL_FLUSH_PAGES`, `STALL_WARN_NS`, shared `wait_for_ipis` done-predicate loop).
   `mm/membarrier.rs` (#640): lock-free `MEMBARRIER_ACKS`, private expedited
   barriers on active CPUs through `idt::MEMBARRIER` (0x3d), retrying busy ICR
   sends and waiting with interrupts enabled. `membarrier_targets_active_remote_cpu`
-  checks a real remote acknowledgement; `user_vm::AddressSpace` retains registration
+  checks a real remote acknowledgement with up to three stable-target tries;
+  `process::membarrier_syscall_acknowledges_remote_cpu` covers the syscall dispatch
+  path; `user_vm::AddressSpace` retains registration
   across fork and starts unregistered on exec. The initial stall warning is
   host-timed in `klog.py`.
   `mm/paging.rs`: the kernel's page tables (HHDM, W^X image, map/unmap,
@@ -707,14 +709,15 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `register_current` and `take_current` (a run's takedown in the design's
   exit order: detach, unlink, release `mm`/`files`/`fs`, then the tree, its
   `NoMem` retried), `install_current_fd`/`insert_current_fd`/
-  `dup_current_fd`(`_from`)/`close_current_fd`, and #640 `close_range`
-  (`prepare_exec_files`/`commit_unshare_range`: preallocated private copies,
-  CLOEXEC, and caller-only record lock cleanup for omitted descriptors;
+  `dup_current_fd`(`_from`)/`close_current_fd` (close and exit releasing
+  POSIX and `flock` locks outside `PROCS`, `release_fd`, `release_inflight_file`),
+  and #640 `close_range` (`CloseRangeFlags`, `RangeOp`, shared `mark_cloexec`;
+  `prepare_exec_files`/`commit_unshare_range`: preallocated private copies and
+  interruptible reservation waits returning ERESTARTNOINTR before changes).
   `close_range_unshare_releases_only_callers_record_locks` and
-  `close_range_shared_releases_all_members_record_locks` pin both cleanup paths)
-  (close and exit releasing
-  POSIX and `flock` locks outside `PROCS`, `release_fd`,
-  `release_inflight_file`), `ps_rows` for the shell's `ps`,
+  `close_range_shared_releases_all_members_record_locks` pin both cleanup paths;
+  `close_range_unshare_interrupts_descriptor_reservation` covers interruption
+  and retry after a sibling drops its reservation. `ps_rows` for the shell's `ps`,
   the advisory locks' wait queue and release count (`lock_releases`,
   `locks_released`, `wait_for_lock_release`: `F_SETLKW` and blocking
   `flock`, #254), `Stdio` (fds 0/1/2 on `/dev/console` bound to the console
@@ -1310,6 +1313,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `inode()`, read from its `OpenGuard`, #264; M7's `inc_fd_ref`/`dec_fd_ref`)
   and the `FdTable` (`MAX_FDS` fds; `reserve`/`install`/`cancel`,
   `FdReservation`, `try_preallocated`, `src/tests/hazards.rs`, #379, #381;
+  #640 `next_open` scans from the previous descriptor, host-tested by
+  `next_open_skips_holes_and_reservations`;
   the limit-taking family `alloc_below`, `alloc_from_below`,
   `reserve_below`, `insert_at_below`, what syscalls use under
   `RLIMIT_NOFILE`, #435),
@@ -2155,9 +2160,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   tree left for fsck), and `lock-hold`/`lock-probe`, two processes at once,
   every check a raw syscall by number); `tools/linux-m8/` (#371): M8's
   test programs, built the same way into `build/linux/` and staged in both
-  images, sharing `common.rs` (the raw `syscall`, `say!`, argv, `Fail`):
+  images, sharing `common.rs` (the raw `syscall`, `say!`, argv, `Fail`,
+  #640 `wait` and `child_end`):
   `m8_post_m10` (#640, static `Makefile` target) registers the
-  `post-m10-small-syscalls` and exec-image modes in `post_m10.rs`:
+  `post-m10-small-syscalls` and `post-m10-image` modes in `post_m10.rs`:
   raw ABI/error ordering, clock/accounting brackets, fork/exec membarrier
   registration, and inclusive close_range/CLOEXEC/CLONE_FILES checks, booted
   on two CPUs by `test_linux_proc::test_post_m10_small_syscalls`;

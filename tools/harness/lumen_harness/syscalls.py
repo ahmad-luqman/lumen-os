@@ -230,6 +230,8 @@ PRESENCE_LABELS = frozenset({"new_limit"})
 # (test_m8_table_covers_the_census). M9/M10 match their design tables;
 # M10 lists only its 23 new numbers (#595).
 # fmt: off
+POST_M10 = "post-M10"
+
 PLANNED: dict[str, frozenset[str]] = {
     "M8": frozenset({
         "fork", "vfork", "clone", "execve", "wait4", "waitid", "futex", "nanosleep",
@@ -258,7 +260,7 @@ PLANNED: dict[str, frozenset[str]] = {
         "fallocate", "inotify_init1", "preadv", "pwritev", "memfd_create",
         "mlock2", "preadv2", "pwritev2",
     }),
-    "post-M10": frozenset({
+    POST_M10: frozenset({
         "gettimeofday", "time", "times", "sched_setparam", "sched_getparam",
         "sched_setscheduler", "sched_getscheduler", "sched_get_priority_max",
         "sched_get_priority_min", "sched_rr_get_interval", "readahead",
@@ -267,9 +269,9 @@ PLANNED: dict[str, frozenset[str]] = {
 }
 # fmt: on
 
-# The syscalls M8–M10 leave -ENOSYS by decisions in ARCHITECTURE section 8:
-# After Wave A: clone3, execveat, futex_waitv, signalfd and signalfd4; `Stays -ENOSYS in M10, and why` adds runtime
-# probes with fallbacks and unseen family members.
+# ARCHITECTURE section 8's decided -ENOSYS calls after Wave A:
+# clone3, execveat, futex_waitv and signalfd*, plus M10's runtime probes
+# with fallbacks and their unseen family members.
 # fmt: off
 ENOSYS_BY_DECISION: frozenset[str] = frozenset({
     "clone3", "execveat", "futex_waitv", "signalfd", "signalfd4",
@@ -991,7 +993,7 @@ def design_enosys(architecture_md: str) -> set[str]:
 
 
 # The kernel's syscall tables (kernel/src/linux/mod.rs): `pub const M6_SYSCALLS:
-# &[(u32, &str)] = &[ ... ];` and its M7–M10 siblings, each row
+# &[(u32, &str)] = &[ ... ];`, its M7–M10 siblings and POST_M10_SYSCALLS, each row
 # `(general::__NR_<name>, "<name>"),`.
 _TABLE = re.compile(
     r"pub const (M\d+|POST_M10)_SYSCALLS: &\[\(u32, &str\)\] = &\[(.*?)\];", re.DOTALL
@@ -1023,7 +1025,7 @@ def kernel_tables(linux_mod_rs: str) -> dict[str, list[str]]:
     if not tables:
         raise CensusError("no `pub const M<n>_SYSCALLS` tables")
     if "POST_M10" in tables:
-        tables["post-M10"] = tables.pop("POST_M10")
+        tables[POST_M10] = tables.pop("POST_M10")
     return tables
 
 
@@ -1138,7 +1140,7 @@ def _probe_call(syscalls_map: dict, name: str) -> str:
     return f"{entry['calls']} calls ({', '.join(entry['workloads'])})"
 
 
-_REPORT_SECTIONS = ("unplanned", "post-M10", "M10", "ENOSYS", "M8", "M9", "implemented")
+_REPORT_SECTIONS = ("unplanned", POST_M10, "M10", "ENOSYS", "M8", "M9", "implemented")
 
 
 def _classified_rows(data: dict, baseline: set[str], verbose: bool) -> dict[str, list[str]]:

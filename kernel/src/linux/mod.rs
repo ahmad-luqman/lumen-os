@@ -176,8 +176,8 @@ pub const M7_SYSCALLS: &[(u32, &str)] = &[
 ];
 
 /// The 60 Linux x86-64 syscalls M8 adds (`docs/ARCHITECTURE.md` section 8's
-/// M8 table, less the rows M6 or M7 already has and the two that stay
-/// `-ENOSYS`, `sendfile` (40) and `membarrier` (324)). `poll` (7) is one:
+/// M8 table, less the rows M6 or M7 already has and the then-refused
+/// `sendfile` (40, now in M9) and `membarrier` (324, now in post-M10)). `poll` (7) is one:
 /// M6 dispatches it, but M6's table of 30 never listed it. Each has its own
 /// arm in `syscall::dispatch`; B0 (#371) made the others stubs returning
 /// `-ENOSYS` until the issue the design names for each replaces it.

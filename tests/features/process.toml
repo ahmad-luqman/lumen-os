@@ -280,4 +280,7 @@ tests = [
     "harness:test_syscalls::test_m10_table_covers_the_census",
     "harness:test_syscalls::test_report_classifies_against_the_dispatch_table",
     "harness:test_syscalls::test_m9_report_lists_m10_rows_the_gate_needs",
+    "ktest:lumen_kernel::linux::process::close_range_unshare_interrupts_descriptor_reservation",
+    "ktest:lumen_kernel::linux::process::membarrier_syscall_acknowledges_remote_cpu",
+    "cargo:lumen-vfs",
 ]

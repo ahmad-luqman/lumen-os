@@ -523,7 +523,7 @@ pub(in crate::mm) fn shoot_down(space: &AddressSpace, what: Shoot) {
     let mut board = SHOOTDOWN.lock();
     // Step (1): interrupts off so this thread cannot migrate between flushing
     // itself, reading `active`, publishing the request, and sending the IPIs.
-    let (generation, targets, mut sent) = {
+    let (generation, targets, sent) = {
         let _irq = arch::irq::push_off();
         let (_, targets) = flush_here(space, flush, Some(flushed_cpu));
         if targets == 0 {
@@ -546,17 +546,45 @@ pub(in crate::mm) fn shoot_down(space: &AddressSpace, what: Shoot) {
         arch::irq::enabled() && arch::irq::depth() == 0,
         "tlb::shoot_down waiting with interrupts off or a SpinLock held"
     );
+    wait_for_ipis(
+        space,
+        targets,
+        sent,
+        |cpu| ACKED[cpu].load(Ordering::Acquire) >= generation,
+        send_shootdown,
+        |remaining, unsent, first, secs| {
+            if first {
+                warn!(target: "mm", "cpus {remaining:#x} haven't answered TLB shootdown within 2 s (unsent {unsent:#x}, still waiting)");
+            } else {
+                warn!(target: "mm", "cpus {remaining:#x} still haven't answered TLB shootdown after {secs} s (unsent {unsent:#x})");
+            }
+        },
+    );
+}
+
+/// Wait with interrupts enabled for each target's acknowledgement or departure.
+/// Retry busy ICR sends, honor a remote crash, and report stalls without giving up.
+pub(in crate::mm) fn wait_for_ipis(
+    space: &AddressSpace,
+    targets: u64,
+    mut sent: u64,
+    done: impl Fn(usize) -> bool,
+    send: impl Fn(usize) -> bool,
+    mut stalled: impl FnMut(u64, u64, bool, u64),
+) {
+    debug_assert!(arch::irq::enabled() && arch::irq::depth() == 0);
     let mut timer = WaitTimer::new();
     loop {
+        crate::crash::halt_if_stopping_elsewhere();
         let active = space.active_mask();
         let mut remaining = 0u64;
-        for i in (0..MAX_CPUS).filter(|&i| targets & (1u64 << i) != 0) {
-            let bit = 1u64 << i;
-            if active & bit == 0 || ACKED[i].load(Ordering::Acquire) >= generation {
+        for cpu in (0..MAX_CPUS).filter(|&cpu| targets & (1u64 << cpu) != 0) {
+            let bit = 1u64 << cpu;
+            if active & bit == 0 || done(cpu) {
                 continue;
             }
             remaining |= bit;
-            if sent & bit == 0 && send_shootdown(i) {
+            if sent & bit == 0 && send(cpu) {
                 sent |= bit;
             }
         }
@@ -564,18 +592,7 @@ pub(in crate::mm) fn shoot_down(space: &AddressSpace, what: Shoot) {
             return;
         }
         if let Some((first, secs)) = timer.poll() {
-            let unsent = remaining & !sent;
-            if first {
-                warn!(
-                    target: "mm",
-                    "cpus {remaining:#x} haven't answered TLB shootdown within 2 s (unsent {unsent:#x}, still waiting)"
-                );
-            } else {
-                warn!(
-                    target: "mm",
-                    "cpus {remaining:#x} still haven't answered TLB shootdown after {secs} s (unsent {unsent:#x})"
-                );
-            }
+            stalled(remaining, remaining & !sent, first, secs);
         }
         core::hint::spin_loop();
     }

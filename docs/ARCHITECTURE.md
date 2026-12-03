@@ -5369,9 +5369,9 @@ Lumen runs two kinds of user code:
   handlers by B5 (#476). The remaining B0 stubs live in `evfd.rs`
   plus C7's in `io.rs`, `mem.rs` and `sys.rs` (including
   `sendfile`, moved from M8's `-ENOSYS` list to an M9 stub until C7). Of the
-  M8 and M9 tables' decided refusals, `membarrier`, `clone3`, `execveat`,
-  `futex_waitv`, the scheduler-policy calls, `signalfd*` and `times` make up
-  `ENOSYS_BY_DECISION` in `tools/harness/lumen_harness/syscalls.py` ("Stays
+  M8 and M9 tables' decided refusals, only `clone3`, `execveat`,
+  `futex_waitv` and `signalfd*` remain in `ENOSYS_BY_DECISION` in
+  `tools/harness/lumen_harness/syscalls.py` ("Stays
   `-ENOSYS` in M8" / "Stays `-ENOSYS` (or refused) in M9" below; `sendmmsg`
   and `recvmmsg` moved to implemented in #539; Wave A, "Between M10 and M11"
   below, implements the membarrier, scheduler-policy and times calls). M7's, M8's and M9's handlers follow
@@ -6619,7 +6619,7 @@ under `kernel/src/linux/syscall/`, owns each handler.
 | `prctl` (157): `PR_SET_PDEATHSIG`, `PR_GET_PDEATHSIG` [`sys.rs`, new arms in `sys_prctl`] | See the parent-death signal below. Options Lumen doesn't implement still answer `-EINVAL`. This row is A2's. | #628 |
 | `readahead` (187) [`io.rs`] | Linux's checks, then 0. `-EBADF` unless `fd` is open for reading (an `O_PATH` descriptor is `-EBADF`). `-EINVAL` unless it is a regular file or a block device; procfs and tmpfs regular files qualify. `-EINVAL` when `count` is above `i64::MAX`, through Linux's `generic_fadvise` length check. It may fill the page cache; the tests check only the result. | #640 |
 | `fadvise64` (221) [`io.rs`] | `POSIX_FADV_NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`, `DONTNEED` and `NOREUSE` (0–5) answer 0 with no effect. Errors come in Linux's order: `-EBADF` for a bad or `O_PATH` descriptor, then `-ESPIPE` for a pipe or FIFO, then `-EINVAL` for a negative `len` or another advice. Every other descriptor answers 0: sockets, directories, devices, ttys, anonymous files and procfs, as Linux's no-op backing-device branch does. | #640 |
-| `syncfs` (306) [`io.rs`, beside `fsync`] | Writes back the filesystem `fd` lives on, found from the file's `st_dev` (not `st_rdev`) through `tables().fs_by_dev`: its dirty page cache, the filesystem, then its block cache, as `vfs::sync_all` does for every mount. A descriptor whose device matches no mount answers 0, unlike `fstatfs`'s `-ENODEV`: pipes, sockets, memfd and namespace files. So does a filesystem with no backing store (`tmpfs`, `procfs`, `devpts`, `devfs`). `-EBADF` for a bad or `O_PATH` descriptor. Otherwise it returns 0 or the first write-back error (`-EIO`, `-ENOSPC`). Lumen departs: Linux reports a write-back error once per descriptor, and only if it happened after the descriptor was opened (`errseq`). Lumen has no per-descriptor error state, so an errored ext4 volume (#349, shown `ro,errors=remount-ro`) answers `-EIO` on every call, as ext4's `sync` checks. A volume mounted read-only answers 0. A ktest covers the `-EIO` path through `Ext4Volume::fail_writes` (`page_cache.rs`, #254's `fsync` seam), on a volume mounted through `Ext4Volume::fs()` so that the device lookup finds it. | #640 |
+| `syncfs` (306) [`io.rs`, beside `fsync`] | Writes back the filesystem `fd` lives on, found from the file's `st_dev` (not `st_rdev`) through `tables().fs_by_dev`: its dirty page cache, the filesystem, then its block cache, as `vfs::sync_all` does for every mount. A descriptor whose device matches no mount answers 0, unlike `fstatfs`'s `-ENODEV`: pipes, sockets, memfd and namespace files. So does a filesystem with no backing store (`tmpfs`, `procfs`, `devpts`, `devfs`). `-EBADF` for a bad or `O_PATH` descriptor. Otherwise it returns 0 or the first write-back error (`-EIO`, `-ENOSPC`). Lumen departs: failure to allocate ext4's live-inode snapshot logs a `vfs` WARN and returns `-ENOMEM`. Linux reports a write-back error once per descriptor, and only if it happened after the descriptor was opened (`errseq`). Lumen has no per-descriptor error state, so an errored ext4 volume (#349, shown `ro,errors=remount-ro`) answers `-EIO` on every call, as ext4's `sync` checks. A volume mounted read-only answers 0. A ktest covers the `-EIO` path through `Ext4Volume::fail_writes` (`page_cache.rs`, #254's `fsync` seam), on a volume mounted through `Ext4Volume::fs()` so that the device lookup finds it. | #640 |
 | `membarrier` (324) [`mem.rs`] | See "`membarrier`" below. | #640 |
 | `close_range` (436) [`fd.rs`] | See "`close_range`" below. | #640 |
 
@@ -6748,8 +6748,11 @@ priority 0. A `pid` of 0 means the caller.
     range, through exec's `prepare_exec_files` / `commit_unshare` path. The
     copy's storage is reserved before any lock is taken, the copy is
     installed under the exclusive `files_access` lease, and `users() > 1`
-    is checked again there. A failed reservation is `-ENOMEM`, and nothing
-    is closed. Nothing is closed in the shared table either, and the
+    is checked again there. Lumen departs: it waits for a sibling's in-flight
+    descriptor reservation; a signal interrupts the wait (Linux never blocks).
+    The interrupted call returns `-ERESTARTNOINTR` before changing descriptors;
+    a fatal signal ends the wait too. A failed reservation is `-ENOMEM`, and
+    nothing is closed. Nothing is closed in the shared table either, and the
     other sharers' descriptors and pipe ends are untouched.
   - **Record locks:** after the swap, with no spinlock held, the call
     releases the caller's POSIX record locks on each file it punched out
@@ -15380,7 +15383,7 @@ every scenario check is one `ok` line of a `tools/linux-m8` mode):
     `-ENOMEM` and a file mapping `-EINVAL`;
   - `CLOCK_PROCESS_CPUTIME_ID` and `CLOCK_THREAD_CPUTIME_ID` advance by at
     least a tick across a spin of several ticks;
-  - `membarrier(0x10)` stays `-ENOSYS`.
+  - `membarrier(0x10)` registers private expedited barriers and answers 0.
 - `scenario:test_net::test_connection_and_epoll_stress` (C8):
   - 500 sequential connections and 50 bursts of 8 over loopback, on all
     CPUs;

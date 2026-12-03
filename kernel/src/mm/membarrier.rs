@@ -2,17 +2,19 @@
 
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
-use super::tlb::WaitTimer;
+use super::tlb::wait_for_ipis;
 use super::user_vm::AddressSpace;
 use crate::arch::percpu::MAX_CPUS;
 use crate::{arch, smp};
+
+const _: () = assert!(MAX_CPUS <= 64);
 
 static MEMBARRIER_ACKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Fence and acknowledge without taking any lock, including during a remote wait.
 pub fn on_ipi() {
     fence(Ordering::SeqCst);
-    MEMBARRIER_ACKS[arch::cpu_index()].fetch_add(1, Ordering::Release);
+    MEMBARRIER_ACKS[arch::cpu_index()].fetch_add(1, Ordering::SeqCst);
 }
 
 fn send(cpu: usize) -> bool {
@@ -46,66 +48,77 @@ fn barrier(space: &AddressSpace) -> u64 {
             sent |= bit;
         }
     }
-    let mut timer = WaitTimer::new();
-    loop {
-        crate::crash::halt_if_stopping_elsewhere();
-        let active = space.active_mask();
-        let mut remaining = 0;
-        for (cpu, &count) in seen.iter().enumerate() {
-            let bit = 1u64 << cpu;
-            if targets & active & bit == 0 || MEMBARRIER_ACKS[cpu].load(Ordering::Acquire) != count {
-                continue;
-            }
-            remaining |= bit;
-            if sent & bit == 0 && send(cpu) {
-                sent |= bit;
-            }
-        }
-        if remaining == 0 {
-            break;
-        }
-        if let Some((first, secs)) = timer.poll() {
-            let unsent = remaining & !sent;
+    wait_for_ipis(
+        space,
+        targets,
+        sent,
+        |cpu| MEMBARRIER_ACKS[cpu].load(Ordering::Acquire) != seen[cpu],
+        send,
+        |remaining, unsent, first, secs| {
             if first {
                 log::warn!(target: "mm", "cpus {remaining:#x} haven't answered membarrier within 2 s (unsent {unsent:#x}, still waiting)");
             } else {
                 log::warn!(target: "mm", "cpus {remaining:#x} still haven't answered membarrier after {secs} s (unsent {unsent:#x})");
             }
-        }
-        core::hint::spin_loop();
-    }
+        },
+    );
     fence(Ordering::SeqCst);
     targets
 }
 
+/// Run against a pinned remote worker; only a try with no remote context switch
+/// counts. Stop and join the worker on every result, including a failed syscall.
+#[cfg(feature = "ktest")]
+pub(crate) fn check_remote_ack(
+    space: alloc::sync::Arc<AddressSpace>,
+    mut call: impl FnMut() -> Result<u64, &'static str>,
+) -> crate::ktest::TestResult {
+    use crate::{kassert, sched};
+    use alloc::sync::Arc;
+    use core::sync::atomic::AtomicBool;
+    let here = arch::cpu_index();
+    let target = (0..MAX_CPUS)
+        .find(|&cpu| cpu != here && smp::online_lapic_id(cpu).is_some())
+        .ok_or("membarrier requires two CPUs")?;
+    let stop = Arc::new(AtomicBool::new(false));
+    let worker_stop = stop.clone();
+    let worker = sched::spawn_user_pinned_on(target, "mbar-target", space.clone(), move || {
+        while !worker_stop.load(Ordering::Acquire) {
+            core::hint::spin_loop();
+        }
+    })
+    .map_err(|_| "spawn target")?;
+    let result = (|| {
+        let bit = 1u64 << target;
+        for _ in 0..3 {
+            if !sched::yield_until(|| space.active_mask() & bit != 0) {
+                continue;
+            }
+            let switches = sched::switch_count(target);
+            if space.active_mask() & bit == 0 {
+                continue;
+            }
+            let before = MEMBARRIER_ACKS[target].load(Ordering::Acquire);
+            let targets = call()?;
+            let after = MEMBARRIER_ACKS[target].load(Ordering::Acquire);
+            let active = space.active_mask();
+            if switches == sched::switch_count(target) && active & bit != 0 {
+                kassert!(targets & bit != 0);
+                if after.wrapping_sub(before) >= 1 {
+                    return Ok(());
+                }
+            }
+        }
+        Err("no stable remote target acknowledged in three tries")
+    })();
+    stop.store(true, Ordering::Release);
+    worker.join();
+    result
+}
+
 crate::ktest!(
     fn membarrier_targets_active_remote_cpu() {
-        use crate::{kassert, sched};
-        use alloc::sync::Arc;
-        use core::sync::atomic::AtomicBool;
-        let here = arch::cpu_index();
-        let target = (0..MAX_CPUS)
-            .find(|&cpu| cpu != here && smp::online_lapic_id(cpu).is_some())
-            .ok_or("membarrier requires two CPUs")?;
-        let space = Arc::new(AddressSpace::new().map_err(|_| "new space")?);
-        let stop = Arc::new(AtomicBool::new(false));
-        let worker_stop = stop.clone();
-        let worker = sched::spawn_user_pinned_on(target, "mbar-target", space.clone(), move || {
-            while !worker_stop.load(Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-        })
-        .map_err(|_| "spawn target")?;
-        let bit = 1u64 << target;
-        let ready = sched::yield_until(|| space.active_mask() & bit != 0);
-        let before = MEMBARRIER_ACKS[target].load(Ordering::Acquire);
-        let targets = if ready { barrier(&space) } else { 0 };
-        let after = MEMBARRIER_ACKS[target].load(Ordering::Acquire);
-        stop.store(true, Ordering::Release);
-        worker.join();
-        kassert!(ready);
-        kassert!(targets & bit != 0);
-        kassert!(after.wrapping_sub(before) >= 1);
-        Ok(())
+        let space = alloc::sync::Arc::new(AddressSpace::new().map_err(|_| "new space")?);
+        check_remote_ack(space.clone(), || Ok(barrier(&space)))
     }
 );

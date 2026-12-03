@@ -379,12 +379,13 @@ pub const MSI_LAST: u8 = 0xef;
 /// Free: no source uses 0x30-0x3c (ktests raise 0x30 and 0x31 by `int`).
 #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
 pub const UNUSED: u8 = 0x30;
+/// Private expedited barrier IPI, handled lock-free by `mm::membarrier::on_ipi`
+/// and an EOI.
+pub const MEMBARRIER: u8 = 0x3d;
 /// An IPI that shoots down stale user TLB translations on another CPU
 /// (`mm::tlb::shoot_down`): handled lock-free by `mm::tlb::on_shootdown_ipi`
 /// and an EOI.
 pub const TLB_SHOOTDOWN: u8 = 0x3e;
-/// Lock-free private expedited memory barrier IPI.
-pub const MEMBARRIER: u8 = 0x3d;
 /// An IPI that wakes its CPU (`smp::run_on`, `smp::wake`) and has it catch
 /// up retired TLB generations (`mm::tlb::sync`): handled by
 /// `mm::tlb::catch_up` and an EOI.
@@ -566,8 +567,8 @@ pub fn vector_use(vector: u8) -> VectorUse {
         0..=31 => VectorUse::Exception,
         v @ PIC_BASE..=PIC_LAST => VectorUse::Pic(v - PIC_BASE),
         TIMER => VectorUse::Timer,
-        TLB_SHOOTDOWN => VectorUse::TlbShootdown,
         MEMBARRIER => VectorUse::Membarrier,
+        TLB_SHOOTDOWN => VectorUse::TlbShootdown,
         WAKEUP => VectorUse::Wakeup,
         v @ IOAPIC_BASE..=IOAPIC_LAST => VectorUse::Gsi(v - IOAPIC_BASE),
         v @ MSI_BASE..=MSI_LAST => VectorUse::Msi(v - MSI_BASE),

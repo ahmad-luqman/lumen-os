@@ -18,28 +18,40 @@ impl FilesAccess {
         Self { state: AtomicUsize::new(0), seq: AtomicU64::new(0), waiters: sched::WaitQueue::new() }
     }
 
-    fn acquire(&self, exclusive: bool) {
+    fn acquire(&self, exclusive: bool, interruptible: bool) -> Result<(), u32> {
         loop {
             let seen = self.seq.load(Ordering::SeqCst);
             let state = self.state.load(Ordering::Acquire);
             if state != FILES_EXCLUSIVE && (!exclusive || state == 0) {
                 let next = if exclusive { FILES_EXCLUSIVE } else { state.checked_add(1).expect("fd leases overflow") };
                 if self.state.compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    return;
+                    return Ok(());
                 }
                 continue;
             }
-            self.waiters.wait_until(|| self.seq.load(Ordering::SeqCst) != seen);
+            let changed = || self.seq.load(Ordering::SeqCst) != seen;
+            if interruptible {
+                if self.waiters.wait_interruptible(None, changed) == sched::Wake::Interrupted {
+                    return Err(lumen_signal::restart::RestartCode::NoIntr as u32);
+                }
+            } else {
+                self.waiters.wait_until(changed);
+            }
         }
     }
 
     pub(super) fn read(&self) -> FilesAccessGuard<'_> {
-        self.acquire(false);
+        self.acquire(false, false).expect("uninterruptible lease");
         FilesAccessGuard { access: self, exclusive: false }
     }
     pub(super) fn write(&self) -> FilesAccessGuard<'_> {
-        self.acquire(true);
+        self.acquire(true, false).expect("uninterruptible lease");
         FilesAccessGuard { access: self, exclusive: true }
+    }
+
+    pub(super) fn write_interruptible(&self) -> Result<FilesAccessGuard<'_>, u32> {
+        self.acquire(true, true)?;
+        Ok(FilesAccessGuard { access: self, exclusive: true })
     }
 
     fn release(&self, exclusive: bool) {
@@ -107,6 +119,7 @@ impl Files {
         assert!(target.members.is_empty() && target.fds.open_count() == 0);
         for (fd, entry) in source.fds.iter_open() {
             if range.is_some_and(|(first, last)| (first..=last).contains(&(fd as u32))) {
+                debug_assert!(punched.len() < punched.capacity(), "punched storage must be reserved before locking");
                 punched.push(Arc::clone(&entry.file));
                 continue;
             }
@@ -346,7 +359,7 @@ struct FilesLease {
 
 impl FilesLease {
     fn read(owner: Arc<Process>) -> Self {
-        owner.files_access.acquire(false);
+        owner.files_access.acquire(false, false).expect("uninterruptible lease");
         Self { owner }
     }
 }
