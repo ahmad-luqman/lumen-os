@@ -9,6 +9,8 @@ from lumen_harness.klog import (
     HELD_BACK,
     HOLDING,
     HOST_TIMED,
+    OOM_FALLBACK_WARNING,
+    OOM_KILL_WARNING,
     UNDERRUNS,
     is_host_timed,
     unexpected_warnings,
@@ -137,3 +139,37 @@ def test_held_back_lines_are_read_and_a_summarys_copy_is_no_log_line():
     assert HELD_BACK.search(
         "ok 9 - x\nlumen> [    1.000000] INFO  klog: 2 more held back, the last: WARN  a: b\n"
     )
+
+
+@pytest.mark.parametrize("comm", ["big", "", "name ) ( space", "é?odd"])
+def test_oom_kill_warning_fields_and_not_host_timed(comm):
+    line = f"WARN  mm: out of memory: killed pid 42 ({comm}) rss 8192 kB, faulting pid 43"
+    found = re.fullmatch(OOM_KILL_WARNING, line)
+    assert found and found.groupdict() == {
+        "victim": "42",
+        "comm": comm,
+        "kb": "8192",
+        "faulter": "43",
+    }
+    stamped = f"[    1.000000] {line}"
+    assert unexpected_warnings(stamped + "\n", accel="tcg") == [stamped]
+    assert not re.search(OOM_FALLBACK_WARNING, line)
+    assert not re.fullmatch(OOM_KILL_WARNING, line + " extra")
+    assert not re.search(OOM_KILL_WARNING, line.replace("WARN  mm:", "ERROR mm:"))
+
+
+def test_oom_fallback_warning_is_exact_and_not_host_timed():
+    line = (
+        "WARN  mm: pid 42: out of memory resolving a user page fault at cr2 0x123 "
+        "(rip 0x456); ending the process"
+    )
+    assert re.fullmatch(OOM_FALLBACK_WARNING, line)
+    assert not re.search(OOM_KILL_WARNING, line)
+    assert not re.fullmatch(OOM_FALLBACK_WARNING, line + " extra")
+    assert not re.search(OOM_FALLBACK_WARNING, line.replace("user page", "kernel user copy's"))
+    stamped = f"[    1.000000] {line}"
+    assert unexpected_warnings(stamped + "\n", accel="tcg") == [stamped]
+    source = (ROOT / "kernel/src/linux/signal.rs").read_text()
+    assert "out of memory resolving a user page fault at cr2 {cr2:#x}" in source
+    source = (ROOT / "kernel/src/mm/oom.rs").read_text()
+    assert "out of memory: killed pid {pid} ({comm}) rss {kb} kB, faulting pid {faulter}" in source

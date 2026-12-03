@@ -5,6 +5,7 @@ import re
 from dataclasses import dataclass
 
 from lumen_harness.crash import BEGIN
+from lumen_harness.klog import OOM_FALLBACK_WARNING, OOM_KILL_WARNING
 from lumen_harness.shell import split_logs
 
 MIB = 1024**2
@@ -172,11 +173,7 @@ def analyze(
     capacity_kill = bool(
         probe in ("cache", "fork")
         and any(
-            re.search(
-                r"WARN\s+mm: pid \d+: out of memory resolving a user page fault .*ending the process",
-                log,
-            )
-            for log in logs
+            re.search(OOM_KILL_WARNING, log) or re.search(OOM_FALLBACK_WARNING, log) for log in logs
         )
         and exit_fields
         and exit_fields["exit_code"] == 137

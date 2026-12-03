@@ -16,6 +16,10 @@ KTEST_FIRST = (
 )
 
 
+# Deliberate OOM protocol warnings (#643), separate from host-timed warnings.
+EXPECTED_OOM_WARNINGS = (klog.OOM_KILL_WARNING, klog.OOM_FALLBACK_WARNING)
+
+
 def boot_ktests(boot, cmdline=None):
     """The ktest machine: with other CPUs online (idle), so the per-CPU
     state, the heap, the stack registry and the frame allocator are tested
@@ -192,6 +196,8 @@ def test_in_kernel_tests_pass(boot):
     assert "after a reset" not in out
     check_vfs_log_lines(out)
     check_held_back_lines(out)
+    for expected in EXPECTED_OOM_WARNINGS:
+        assert re.search(expected, out, re.MULTILINE), f"missing deliberate OOM warning: {expected}"
     # Issue #3: the trace cost per event is printed as a TAP diagnostic.
     assert re.search(r"^# trace: \d+ TSC ticks per event", out, re.MULTILINE), (
         "no trace cost diagnostic"

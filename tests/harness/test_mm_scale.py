@@ -285,6 +285,8 @@ def test_null_memory_fields_are_missing():
 
 
 OOM_LOG = "[    1.000000] WARN  mm: pid 42: out of memory resolving a user page fault at cr2 0x123 (rip 0x456); ending the process\n"
+OOM_KILL_LOG = "[    1.000000] WARN  mm: out of memory: killed pid 42 (mm-scale) rss 8192 kB, faulting pid 42\n"
+OOM_LOGS = (OOM_LOG, OOM_KILL_LOG)
 
 
 @pytest.mark.parametrize(
@@ -328,12 +330,12 @@ def test_non_capacity_probe_sigkill_fails(probe):
 
 
 @pytest.mark.parametrize("probe", ["cache", "fork"])
-@pytest.mark.parametrize("log", ["", OOM_LOG, OOM_LOG.split("] ")[1]])
+@pytest.mark.parametrize("log", ["", *OOM_LOGS, *(log.split("] ")[1] for log in OOM_LOGS)])
 def test_capacity_kill_requires_kernel_oom(probe, log):
     rows, outcome, errors = analyze(
         log + transcript({"metric": "start", "mode": probe}, code=137, suffix=" signal=9"), probe
     )
-    if log == OOM_LOG:
+    if log in OOM_LOGS:
         assert not errors and outcome == "capacity_kill"
         assert rows[-1]["verdict"] == "pass" and rows[-1]["reasons"]
         assert not rows[-1]["helper_done"]

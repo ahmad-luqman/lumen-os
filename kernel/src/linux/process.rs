@@ -1031,6 +1031,12 @@ impl Process {
         self.signal.lock().ctty = tty;
     }
 
+    /// A group exit or queued SIGKILL makes this process already dying for OOM.
+    pub(crate) fn oom_exiting(&self) -> bool {
+        let state = self.signal.lock();
+        state.ending() || state.pending.any(|info| info.signal() == Signal::KILL)
+    }
+
     /// Its address space (a clone, dropped by the caller with no lock
     /// held), until its takedown.
     pub(crate) fn address_space(&self) -> Option<Arc<AddressSpace>> {
@@ -1710,6 +1716,12 @@ impl UserThread {
 /// `Process::signal`, which may nest under it, and before the leaf locks.
 /// The tree allocates under it.
 static PROCS: SpinLock<ProcTable> = SpinLock::new(ProcTable::new(PID_MAX));
+
+/// Decide, mark and signal in one process-table hold. Owning references in
+/// the result are released by recovery only after this guard is gone.
+pub(crate) fn oom_decide(began: u64, last_chance: &mut bool) -> crate::mm::oom::Decision {
+    PROCS.lock().oom_decide(began, last_chance)
+}
 
 /// Each process's `RusageSlot` value: any unique number, taken before its
 /// pid exists.
@@ -6114,3 +6126,43 @@ crate::ktest!(
         })?
     }
 );
+
+/// Start a real child on a separately owned OOM-test space. The test retains
+/// its original user until all sharers have been published, then drops it.
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_child(
+    space: Arc<AddressSpace>,
+    run: impl FnOnce() + Send + 'static,
+) -> Result<(u32, sched::JoinHandle), &'static str> {
+    let caller = current_thread();
+    let new = NewProcess::empty(ConsoleState::new(ConsoleIo::Capture, Vec::new()), false, None);
+    if !space.add_user() {
+        return Err("retired OOM fixture space");
+    }
+    *new.process.mm.lock() = Some(Arc::clone(&space));
+    let child = Arc::new(UserThread::new(Arc::clone(&new.process)));
+    let parked = ParkedChild::spawn("oom-victim", space, Arc::clone(&child), 0, move || {
+        run();
+        record_exit(UserExit::Exited(0));
+        drop(take_current());
+    })
+    .map_err(|_| "spawn OOM child")?;
+    let pid = PROCS.lock().link_child(&caller, &child, ProcessClone::FORK).map_err(|_| "link OOM child")?;
+    new.linked();
+    Ok((pid, parked.start()))
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_reap(pid: u32, handle: sched::JoinHandle) -> Result<i32, &'static str> {
+    ktest_reap(pid, handle)
+}
+
+#[cfg(feature = "ktest")]
+pub(crate) fn oom_test_has_kernel_kill(pid: u32) -> bool {
+    lookup(pid).is_some_and(|p| {
+        p.signal
+            .lock()
+            .pending
+            .any(|info| *info == lumen_signal::pending::SigInfo::new(Signal::KILL, general::SI_KERNEL as i32))
+    })
+}

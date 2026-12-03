@@ -256,6 +256,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   MMIO window, crash-report walk; `protect_user_range_with`, one walk
   deciding each user leaf's rights, #375). `arch/x86_64/paging.rs`: CR3, TLB, NX/WP,
   PAT.
+  `mm/oom.rs` (#643): `recover` selects under `process::oom_decide` / `ProcTable::oom_decide`,
+  marks the per-space `Record`, sends allocation-free thread-directed SI_KERNEL kills
+  through `oom_kill_group` to every live sharer, then waits killably for teardown.
+  `OOM_PENDING` / `OOM_GEN` serialize victims and close teardown/wait races;
+  `sched::WaitQueue::wait_killable_reserving` reserves and enqueues in one hold.
+  `candidate_of` filters eligibility; `lumen-proc::oom::choose_victim` orders RSS plus
+  table pages, breaking ties by `usage_slot`. Ring-3 exceptions and
+  `user::fault_in_writable` share recovery. The four #643 ktests cover selection,
+  RSS versus statm, sharer teardown/wakes, retry, lost mappings and fallback;
+  `test_linux_vm::test_oom_kills_largest_process` checks distinct victim/faulter
+  identities and survival. `klog.py` owns the kill/fallback WARN patterns,
+  also used by `mm_scale.py` for capacity-kill outcomes.
   `mm/user_vm.rs`: per-process address spaces (`AddressSpace`: VMAs,
   ELF loading, streaming `from_images_with_stack` from `ImageSource` with
   `rlimit`-sized stack (#381), anonymous and file-backed `mmap` (`mmap_file`, `Sharing`,
@@ -264,7 +276,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `invalidate_file_from`, `Mappers` and `invalidate_file_mappings`
   (cross-space truncation invalidation + shootdown, #378), `futex_key`
   (`linux::futex::KeyResolution`, #383), teardown (every counted frame released);
-  also `mremap`, VMA inheritance/lock flags,
+  #643: `rss_pages`, counted by `map_leaf` / `unmap_leaves` at every leaf
+  install/removal (including both mremap sites); teardown publishes `Reaped`
+  only after releasing frames and Lock 1; Drop only asserts no victim remains.
+  Also `mremap`, VMA inheritance/lock flags,
   lock accounting, advice handling, `vm_status` for procfs's VmLck/VmPTE
   (`paging::map_user_page_counted` charges table allocations), sized shared
   anonymous objects with VMA-owned identity and offsets for fork/remap aliases and hole

@@ -570,8 +570,16 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     match space.handle_page_fault(addr, 1 << 1) {
         crate::mm::user_vm::FaultResult::Resolved => Ok(()),
         crate::mm::user_vm::FaultResult::OutOfMemory => {
-            log::warn!(target: "mm", "out of memory resolving a writable user fault at cr2 {addr:#x}; giving FaultIn::OutOfMemory");
-            Err(FaultIn::OutOfMemory)
+            use crate::mm::oom::{self, Recovered};
+            match oom::recover(&space, addr, 1 << 1) {
+                Recovered::Resolved => Ok(()),
+                Recovered::Failed(_) => Err(FaultIn::Fault),
+                Recovered::Dying => Err(FaultIn::OutOfMemory),
+                Recovered::Fallback => {
+                    log::warn!(target: "mm", "out of memory resolving a writable user fault at cr2 {addr:#x}; giving FaultIn::OutOfMemory");
+                    Err(FaultIn::OutOfMemory)
+                }
+            }
         }
         crate::mm::user_vm::FaultResult::Invalid | crate::mm::user_vm::FaultResult::BusError => Err(FaultIn::Fault),
     }

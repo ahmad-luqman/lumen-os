@@ -325,7 +325,7 @@ unsafe fn map_user_frame(
     assert!(!attrs.shared(), "a counted leaf cannot be a page-cache leaf");
     // SAFETY: caller holds Lock 1 and supplies valid root/address/rights;
     // the token keeps the frame allocated until the leaf takes it.
-    unsafe { paging::map_user_page_counted(space.root, va, reference.frame(), attrs, &space.table_pages) }?;
+    unsafe { space.map_leaf(va, reference.frame(), attrs) }?;
     let _ = reference.into_raw();
     Ok(())
 }
@@ -1082,6 +1082,8 @@ pub struct AddressSpace {
     root: PhysFrame,
     /// Allocated lower-half page-table frames, excluding the root and kernel tables.
     table_pages: AtomicUsize,
+    rss_pages: AtomicU64,
+    pub(crate) oom: super::oom::Record,
     inner: SleepMutex<AddressSpaceInner>,
 }
 
@@ -1097,6 +1099,8 @@ impl AddressSpace {
             rlimit_as: AtomicU64::new(u64::MAX),
             root,
             table_pages: AtomicUsize::new(0),
+            rss_pages: AtomicU64::new(0),
+            oom: super::oom::Record::new(),
             inner: SleepMutex::new(AddressSpaceInner {
                 stack_bottom: USER_STACK_BOTTOM,
                 stack_committed: USER_STACK_TOP,
@@ -1116,6 +1120,45 @@ impl AddressSpace {
                 fail_remap_reserve: false,
             }),
         })
+    }
+
+    /// Resident user leaves, including shared and PROT_NONE leaves, without a walk.
+    pub(crate) fn rss_pages(&self) -> u64 {
+        self.rss_pages.load(Ordering::Relaxed)
+    }
+
+    /// Lower-half page-table frames, excluding the root, without taking Lock 1.
+    pub(crate) fn table_pages(&self) -> u64 {
+        self.table_pages.load(Ordering::Relaxed) as u64
+    }
+
+    /// Install one leaf and account for it only on success.
+    ///
+    /// # Safety
+    /// The caller holds Lock 1 (or exclusive ownership), supplies a missing
+    /// user leaf and keeps its frame live, with exclusive private write access.
+    unsafe fn map_leaf(&self, va: VirtAddr, phys: PhysFrame, attrs: Attrs) -> Result<(), MapError> {
+        // SAFETY: caller guarantees the mapping's lifetime, rights and exclusion.
+        unsafe { paging::map_user_page_counted(self.root, va, phys, attrs, &self.table_pages) }?;
+        self.rss_pages.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// Remove and uncount every populated leaf, including PROT_NONE.
+    ///
+    /// # Safety
+    /// The caller exclusively owns the lower half (Lock 1 or &mut self),
+    /// supplies an aligned user range, and retires translations before freeing
+    /// each removed frame or cache pin, as paging::unmap_user_range requires.
+    unsafe fn unmap_leaves(&self, start: u64, end: u64, mut removed: impl FnMut(paging::UserLeaf)) {
+        // SAFETY: the caller guarantees exclusion, range and retirement order.
+        unsafe {
+            paging::unmap_user_range(self.root, start, end, |leaf| {
+                let before = self.rss_pages.fetch_sub(1, Ordering::Relaxed);
+                debug_assert!(before > 0, "resident leaf count underflow");
+                removed(leaf);
+            });
+        }
     }
 
     /// Update the cached soft `RLIMIT_AS` used by demand stack-growth faults.
@@ -2474,7 +2517,7 @@ impl AddressSpace {
         // SAFETY: Lock 1 excludes mutations. Retain the old reference until
         // its translation is retired below; unmap retains the table frames.
         unsafe {
-            paging::unmap_user_range(self.root, va.as_u64(), va.as_u64() + PAGE_SIZE, |leaf| {
+            self.unmap_leaves(va.as_u64(), va.as_u64() + PAGE_SIZE, |leaf| {
                 assert!(leaf.phys == old && !leaf.was_shared, "split must remove the counted old leaf");
                 removed = Some(leaf);
             });
@@ -2535,7 +2578,7 @@ impl AddressSpace {
             Err(MapError::OutOfMemory)
         } else {
             // SAFETY: Lock 1 and the cache pin protect this missing leaf.
-            unsafe { paging::map_user_page_counted(self.root, page_va, page.phys_frame(), attrs, &self.table_pages) }
+            unsafe { self.map_leaf(page_va, page.phys_frame(), attrs) }
         };
         if let Err(err) = result {
             if let Some(guard) = guard {
@@ -2729,6 +2772,8 @@ impl AddressSpace {
         drop(inner);
         finish_gone_files(gone_files.into_values());
         drop(exe_files);
+        debug_assert_eq!(self.rss_pages(), 0);
+        self.oom.reaped();
     }
 
     /// [`format_maps`](Self::format_maps) as text, for the ktests that
@@ -2943,7 +2988,7 @@ impl AddressSpace {
         // translations on every active CPU; cache writable guards and pins are
         // dropped only after the final shootdown.
         unsafe {
-            paging::unmap_user_range(self.root, start, end, |leaf| {
+            self.unmap_leaves(start, end, |leaf| {
                 leaves += 1;
                 release_order::step(&leaf, release_order::Step::Cleared);
                 note_shared_leaf(writable, &leaf);
@@ -3284,19 +3329,19 @@ impl Drop for AddressSpace {
         assert_eq!(active, 0, "AddressSpace dropped while active on CPUs {active:#x}");
         // No sleeping lock needed: `&mut self` guarantees exclusive access, so
         // `Drop` is safe even inside `sched::finish_switch` with interrupts off.
-        let inner = self.inner.get_mut();
-        if inner.torn_down {
+        debug_assert!(!self.oom.is_victim(), "a victim must finish teardown before Drop");
+        if self.inner.get_mut().torn_down {
             // SAFETY: lower half was already cleared by `teardown()`; only the
             // bare L4 root frame remains to be freed.
             unsafe { frame::free(self.root) }.expect("freeing user L4 root frame");
         } else {
-            let writable = &inner.writable_maps;
+            let writable = core::mem::take(&mut self.inner.get_mut().writable_maps);
             // SAFETY: no CPU holds this root, and &mut self excludes any
             // concurrent page-table mutation. Release leaves first so the
             // paging teardown sees only exclusively owned empty tables.
             unsafe {
-                paging::unmap_user_range(self.root, USER_MIN, USER_MAX, |leaf| {
-                    note_shared_leaf(writable, &leaf);
+                self.unmap_leaves(USER_MIN, USER_MAX, |leaf| {
+                    note_shared_leaf(&writable, &leaf);
                     // SAFETY: the leaf is removed, no CPU holds this root,
                     // and PCIDE=0 retired translations on switching away.
                     release_removed_leaf(&leaf);
@@ -3309,11 +3354,13 @@ impl Drop for AddressSpace {
             // No CPU holds this `CR3`: that was the flush. Dropping each
             // `Mapped` unregisters from its inode's leaf `Mappers` spinlock
             // and drops its open reference (taking no sleeping lock).
-            inner.writable_maps.clear();
+            drop(writable);
+            let inner = self.inner.get_mut();
             inner.pinned_pages.clear();
             inner.mapped_files.clear();
             inner.exe_files.clear();
         }
+        debug_assert_eq!(self.rss_pages(), 0);
     }
 }
 
@@ -6003,15 +6050,7 @@ impl AddressSpace {
                 let pin = Arc::clone(inner.pinned_pages.get(&va.as_u64()).expect("cache leaf pin"));
                 // SAFETY: Lock 1 is held, destination is clear, and the cloned
                 // cache pin keeps the read-only alias alive.
-                let result = unsafe {
-                    paging::map_user_page_counted(
-                        self.root,
-                        new_va,
-                        leaf.phys,
-                        attrs.with_shared(true),
-                        &self.table_pages,
-                    )
-                };
+                let result = unsafe { self.map_leaf(new_va, leaf.phys, attrs.with_shared(true)) };
                 if result.is_ok() {
                     inner.pinned_pages.insert(new_va.as_u64(), pin);
                 }
@@ -6038,7 +6077,7 @@ impl AddressSpace {
             // SAFETY: Lock 1 excludes mutation; the destination aliases hold
             // all moved references until the old range has been shot down.
             unsafe {
-                paging::unmap_user_range(self.root, old, old + copy_len, |leaf| {
+                self.unmap_leaves(old, old + copy_len, |leaf| {
                     note_shared_leaf(&inner.writable_maps, &leaf);
                 });
             }
@@ -7260,7 +7299,7 @@ crate::ktest!(
 );
 
 #[cfg(feature = "ktest")]
-fn inject_fault_failures(root: u64, count: usize) -> impl Drop {
+pub(crate) fn inject_fault_failures(root: u64, count: usize) -> impl Drop {
     struct Restore((u64, usize));
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -7294,6 +7333,79 @@ crate::ktest!(
         kassert!(file_vm_leaf(&space, a).is_none());
         kassert_eq!(space.handle_page_fault(a, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
         kassert!(file_vm_leaf(&space, a).is_some_and(|m| m.writable));
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn oom_rss_counter_matches_statm() {
+        use crate::{kassert, kassert_eq};
+        fn check(space: &AddressSpace, expected: u64) -> crate::ktest::TestResult {
+            kassert_eq!(space.statm().resident, expected);
+            kassert_eq!(space.rss_pages(), expected);
+            Ok(())
+        }
+        let parent = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let a = 0x3100_0000;
+        parent
+            .map_anon_at(MapPlace::Fixed(a), 3 * PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "anonymous VMA")?;
+        check(&parent, 0)?;
+        kassert_eq!(parent.handle_page_fault(a, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        check(&parent, 1)?;
+        parent.mprotect(a, PAGE_SIZE, Prot::NONE).map_err(|_| "PROT_NONE")?;
+        check(&parent, 1)?;
+        parent.mprotect(a, PAGE_SIZE, RW).map_err(|_| "restore RW")?;
+        let vol = ktest_files::TmpfsVolume::new(643, 8 * PAGE_SIZE as usize);
+        let file = ktest_files::file(&vol.root, "rss", &[0x43; PAGE_SIZE as usize])?;
+        let f = 0x3200_0000;
+        parent
+            .mmap_file(MapPlace::Fixed(f), PAGE_SIZE, RW, file_vm_open(&file)?, 0, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "file VMA")?;
+        kassert_eq!(parent.handle_page_fault(f, FAULT_USER), FaultResult::Resolved);
+        kassert!(ktest_any_leaf(&parent, f)?.shared);
+        check(&parent, 2)?;
+        let child = parent.fork_copy().map_err(|_| "fork")?;
+        check(&parent, 2)?;
+        // fork_copy deliberately leaves page-cache leaves to refault.
+        check(&child, 1)?;
+        let old = ktest_any_leaf(&parent, a)?.phys;
+        kassert_eq!(frame::user_count(old), 2);
+        kassert_eq!(child.handle_page_fault(a, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        kassert!(ktest_any_leaf(&child, a)?.phys != old);
+        check(&child, 1)?;
+        check(&parent, 2)?;
+        child.madvise(a, a + PAGE_SIZE, general::MADV_DONTNEED as i32).map_err(|_| "DONTNEED")?;
+        check(&child, 0)?;
+        kassert_eq!(child.handle_page_fault(a, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        check(&child, 1)?;
+        kassert_eq!(child.handle_page_fault(f, FAULT_USER), FaultResult::Resolved);
+        check(&child, 2)?;
+        for (source, target) in [(a, 0x3300_0000), (f, 0x3400_0000)] {
+            kassert_eq!(
+                child.mremap(
+                    source,
+                    PAGE_SIZE,
+                    PAGE_SIZE,
+                    u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                    target,
+                    u64::MAX,
+                    VmLimits::UNLIMITED
+                ),
+                Ok(target)
+            );
+            kassert!(file_vm_leaf(&child, source).is_none());
+            check(&child, 2)?;
+        }
+        for (target, count) in [(0x3300_0000, 1), (0x3400_0000, 0)] {
+            child.munmap(target, PAGE_SIZE).map_err(|_| "munmap")?;
+            check(&child, count)?;
+        }
+        // Teardown must uncount live leaves too, not just an already empty space.
+        parent.teardown();
+        child.teardown();
+        check(&parent, 0)?;
+        check(&child, 0)?;
         Ok(())
     }
 );

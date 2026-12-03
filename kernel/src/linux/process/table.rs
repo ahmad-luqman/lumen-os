@@ -629,6 +629,93 @@ impl ProcTable {
         Ok(())
     }
 
+    /// Send one thread-directed SI_KERNEL kill per live group, without the
+    /// allocating process-directed target-selection path. SIGKILL starts the
+    /// whole group exit. Exiting groups receive no duplicate signal or log.
+    fn oom_kill_group(&self, process: &Process) -> bool {
+        if process.pid() == INIT_PID {
+            return false;
+        }
+        let Some(tid) = self.find_alive_thread(process.pid()) else { return false };
+        let mut state = process.signal.lock();
+        if state.ending() || state.pending.any(|info| info.signal() == Signal::KILL) {
+            return false;
+        }
+        state
+            .send_result(Some(tid), SigInfo::new(Signal::KILL, general::SI_KERNEL as i32), SenderClass::Other, None)
+            .expect("fixed standard SIGKILL slot");
+        if state.ending() {
+            let _ = state.cancel_stop(process);
+        }
+        true
+    }
+
+    fn oom_candidate(&self, process: &Process) -> Option<lumen_proc::oom::Candidate> {
+        use crate::mm::oom::{CandidateView, candidate_of};
+        let pid = process.pid();
+        let (pointer, rss, tables) = {
+            let mm = process.mm.lock();
+            mm.as_ref().map_or((None, 0, 0), |space| (Some(Arc::as_ptr(space)), space.rss_pages(), space.table_pages()))
+        };
+        // Never nest two Process::mm leaves or take vfork_done under mm.
+        let vfork = process.vfork_done.lock().is_some();
+        let vfork_sharing = vfork
+            && self
+                .tree
+                .parent(pid)
+                .flatten()
+                .and_then(|p| self.procs.get(&p).filter(|_| !matches!(self.tree.state(p), Some(ProcState::Zombie(_)))))
+                .is_some_and(|parent| parent.mm.lock().as_ref().is_some_and(|mm| Some(Arc::as_ptr(mm)) == pointer));
+        candidate_of(CandidateView {
+            candidate: lumen_proc::oom::Candidate { pid, order: process.usage_slot, rss, tables },
+            zombie: matches!(self.tree.state(pid), Some(ProcState::Zombie(_))),
+            has_mm: pointer.is_some(),
+            vfork_sharing,
+        })
+    }
+
+    /// No allocation and no Lock 1: read counters, mark one space, and kill
+    /// all its non-exiting sharers before releasing PROCS.
+    pub(super) fn oom_decide(&self, began: u64, last_chance: &mut bool) -> crate::mm::oom::Decision {
+        use crate::mm::oom::{self, Decision, KillReport};
+        let (seen, decision) = oom::before_selection(began, last_chance);
+        if let Some(decision) = decision {
+            return decision;
+        }
+        let choose = || lumen_proc::oom::choose_victim(self.procs.values().filter_map(|p| self.oom_candidate(p)));
+        #[cfg(feature = "ktest")]
+        let winner = oom::test_choice().unwrap_or_else(choose);
+        #[cfg(not(feature = "ktest"))]
+        let winner = choose();
+        let Some(pid) = winner else { return Decision::Fallback };
+        let Some(process) = self.procs.get(&pid) else { return Decision::Retry };
+        let (space, rss) = {
+            let mm = process.mm.lock();
+            let Some(space) = mm.as_ref() else { return Decision::Retry };
+            if !space.oom.mark() {
+                return Decision::Retry;
+            }
+            (Arc::clone(space), space.rss_pages())
+        };
+        let mut sent = false;
+        for (&other_pid, other) in &self.procs {
+            let shares = other_pid != INIT_PID && other.mm.lock().as_ref().is_some_and(|mm| Arc::ptr_eq(mm, &space));
+            if shares && self.oom_kill_group(other) && other_pid == pid {
+                sent = true;
+            }
+        }
+        let held = if sent { self.threads.get(&pid).and_then(|t| t.scheduler_thread()) } else { None };
+        let report = sent.then(|| KillReport {
+            pid,
+            rss,
+            comm: held.as_ref().map_or_else(
+                || sched::TaskName::from_comm(&process.exited_leader_comm.lock().unwrap_or([0; 16])).display(),
+                |thread| thread.name(),
+            ),
+        });
+        Decision::Victim { seen, space, report, held }
+    }
+
     /// The table hold pins identities through continue and parent notification.
     fn send_to(&mut self, process: &Process, tid: Option<u32>, info: SigInfo, sender: SenderClass) -> Result<(), u32> {
         // The kernel's reaper has no user thread and cannot be killed or stopped.
