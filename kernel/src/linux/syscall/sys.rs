@@ -2,11 +2,12 @@
 
 use super::at::{Dirfd, Fd, UserPath, UserPtr, lookup};
 use super::{finish, neg_errno};
-use crate::linux::{errno, general, process};
+use crate::linux::{errno, general, prctl, process};
 use crate::time::TICK_HZ;
 use crate::{sched, user};
 
 use alloc::sync::Arc;
+use lumen_signal::Signal;
 use lumen_vfs::{AtFlags, VfsCacheOps, VfsError};
 
 const USER_HZ: u64 = 100;
@@ -203,8 +204,20 @@ pub(super) fn sys_sysinfo(info: UserPtr) -> u64 {
 
 pub(super) fn sys_prctl(option: i32, arg2: u64, _arg3: u64, _arg4: u64, _arg5: u64) -> u64 {
     finish((|| {
-        match option {
-            15 => {
+        match option as u32 {
+            prctl::PR_SET_PDEATHSIG => {
+                let sig = if arg2 == 0 {
+                    None
+                } else {
+                    Some(u32::try_from(arg2).ok().and_then(Signal::new).ok_or(errno::EINVAL)?)
+                };
+                process::current_thread().set_pdeath_signal(sig);
+            }
+            prctl::PR_GET_PDEATHSIG => {
+                let sig = process::current_thread().pdeath_signal().map_or(0, Signal::number) as i32;
+                user::copy_to_user(arg2, &sig.to_ne_bytes()).map_err(|_| errno::EFAULT)?;
+            }
+            prctl::PR_SET_NAME => {
                 let mut bytes = [0; 16];
                 for (i, byte) in bytes[..15].iter_mut().enumerate() {
                     let addr = arg2.checked_add(i as u64).ok_or(errno::EFAULT)?;
@@ -216,7 +229,7 @@ pub(super) fn sys_prctl(option: i32, arg2: u64, _arg3: u64, _arg4: u64, _arg5: u
                 bytes[15] = 0;
                 sched::set_current_comm(bytes);
             }
-            16 => user::copy_to_user(arg2, &thread(0)?.comm()).map_err(|_| errno::EFAULT)?,
+            prctl::PR_GET_NAME => user::copy_to_user(arg2, &thread(0)?.comm()).map_err(|_| errno::EFAULT)?,
             _ => return Err(errno::EINVAL),
         }
         Ok(0)

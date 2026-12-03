@@ -122,7 +122,7 @@ $(M8_LINUX_OUT): $(BUILD)/linux/%: tools/linux-m8/%.rs tools/linux-m8/common.rs 
 
 $(BUILD)/linux/m8_proc: tools/linux-m8/signal_waits.rs tools/linux-m8/signals.rs tools/linux-m8/exec.rs tools/linux-m8/futex.rs tools/linux-m8/small.rs
 $(BUILD)/linux/m8_proc: tools/linux-m8/threads.rs tools/linux-m8/timers.rs
-$(BUILD)/linux/m8_proc: tools/linux-m8/sessions.rs
+$(BUILD)/linux/m8_proc: tools/linux-m8/sessions.rs tools/linux-m8/pdeath_procfs.rs
 
 # Wave A's static raw-syscall probe (#640).
 $(BUILD)/linux/m8_post_m10: tools/linux-m8/m8_post_m10.rs tools/linux-m8/post_m10.rs tools/linux-m8/common.rs rust-toolchain.toml

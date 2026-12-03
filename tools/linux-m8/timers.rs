@@ -1,5 +1,5 @@
 //! C13 ring-3 timer checks. Confirm effects before proceeding; time checks are floors.
-use crate::common::{self, R, ensure, eq, ok, sys};
+use crate::common::{self, R, ensure, eq, nap, ok, sys};
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 
@@ -40,9 +40,6 @@ fn now(clock: u64) -> Result<u64, common::Fail> {
     let mut ts = [0u64; 2];
     eq("clock", sys(228, [clock, ts.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
     Ok(ts[0] * 1_000_000_000 + ts[1])
-}
-fn nap() {
-    sys(7, [0, 0, 1, 0, 0, 0]);
 }
 fn wait_count(count: u64) -> R {
     while COUNT.load(SeqCst) < count {

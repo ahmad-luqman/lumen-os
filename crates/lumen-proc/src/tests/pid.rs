@@ -207,3 +207,17 @@ fn retaining_a_pid_prunes_expired_terminal_reservations() {
     assert_eq!(t.retained_pid_entries(), 1);
     drop(live);
 }
+
+#[test]
+#[should_panic(expected = "outside")]
+fn set_last_rejects_zero() {
+    let mut a = PidAllocator::new(10);
+    a.set_last(0);
+}
+
+#[test]
+#[should_panic(expected = "outside")]
+fn set_last_rejects_above_max() {
+    let mut a = PidAllocator::new(10);
+    a.set_last(11);
+}

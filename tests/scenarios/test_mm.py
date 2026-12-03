@@ -182,11 +182,17 @@ def test_heap_command_reports_usage(boot):
     # counters are statics and add no allocations. Keep the same five-block
     # margin above 158. #600's inline page-cache cursors and #601's inline
     # inode watch counters grow existing blocks, not the live-block count;
-    # neither requires raising this budget. The rest of the mapped heap is free.
+    # neither requires raising this budget. Wave A (#628, #632), measured
+    # locally: main 186e3b1f has 158 live blocks, this branch 174. The 16
+    # extra blocks are procfs's per-mount state: the design's strong fixed
+    # singletons (the files and directories under /proc that aren't per pid,
+    # previously made anew on each lookup) and the shared state that holds
+    # them and the per-pid inode cache. Keep the five-block margin above 174.
+    # The rest of the mapped heap is free.
     # (`discovery_keeps_nothing_it_does_not_return` checks that ACPI
     # discovery frees what it doesn't keep.)
     assert heap["base"] == HEAP_BASE, heap
-    assert 0 < heap["live"] <= 163, (
+    assert 0 < heap["live"] <= 179, (
         f"{heap}: nothing kept at boot (did acpi::init fail?), or a leak"
     )
     assert 0 < heap["largest"] <= heap["free"] < heap["mapped"], heap

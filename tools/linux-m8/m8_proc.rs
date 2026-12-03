@@ -14,6 +14,7 @@
 mod common;
 mod exec;
 mod futex;
+mod pdeath_procfs;
 mod sessions;
 mod signal_waits;
 mod signals;
@@ -23,7 +24,7 @@ mod timers;
 
 use core::ffi::c_int;
 
-const USAGE: &str = "usage: m8_proc fork-wait|signal-spin|signals|faults|signal-bad <kind>|signal-fatal blocked|ignored|signal-hold|signal-probe <pid>|signal-wait restart|eintr|signal-kill <pid>|ucontext-recovery";
+const USAGE: &str = "usage: m8_proc fork-wait|signal-spin|signals|faults|signal-bad <kind>|signal-fatal blocked|ignored|signal-hold|signal-probe <pid>|signal-wait restart|eintr|signal-kill <pid>|ucontext-recovery|pdeath-procfs";
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
@@ -83,6 +84,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         [_, b"signal-wait", b"eintr"] => signals::wait(false),
         [_, b"signal-kill", pid] => signals::kill(pid),
         [_, b"ucontext-recovery"] => signals::ucontext_recovery(),
+        [_, b"pdeath-procfs"] => pdeath_procfs::run(),
+        [_, b"pdeath-exec-child"] => pdeath_procfs::exec_child(),
         _ => {
             say!("{USAGE}");
             common::USAGE_EXIT
@@ -368,23 +371,8 @@ fn autoreap() -> R {
     Ok(())
 }
 
-fn proc_path(pid: u32) -> [u8; 32] {
-    let mut path = [0u8; 32];
-    path[..6].copy_from_slice(b"/proc/");
-    let mut digits = [0u8; 10];
-    let (mut n, mut count) = (pid, 0);
-    loop {
-        digits[count] = b'0' + (n % 10) as u8;
-        count += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    for i in 0..count {
-        path[6 + i] = digits[count - 1 - i];
-    }
-    path
+fn proc_path<'a>(buf: &'a mut [u8; 64], pid: u32) -> &'a [u8] {
+    common::format_proc_path(buf, pid, b"")
 }
 
 fn orphan() -> R {
@@ -414,7 +402,8 @@ fn orphan() -> R {
     let grandchild = shared.word(3).load(SeqCst);
     // Wait for init to remove the orphan before the root's exact frame count.
     // Only the scenario's outer hang guard applies; this isn't a time bound.
-    let path = proc_path(grandchild);
+    let mut path_buf = [0u8; 64];
+    let path = proc_path(&mut path_buf, grandchild);
     loop {
         let fd = sys(SYS_OPEN, [path.as_ptr() as u64, 0, 0, 0, 0, 0]);
         if fd == -ENOENT {

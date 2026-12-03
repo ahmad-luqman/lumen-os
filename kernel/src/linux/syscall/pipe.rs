@@ -135,6 +135,11 @@ fn splice(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, fl
     if !splice_endpoint_ok(&input) || !splice_endpoint_ok(&output) {
         return Err(errno::EINVAL);
     }
+    // Linux v6.12 `do_splice`: files with `.write` only (no `.splice_write`,
+    // e.g. `/proc/<pid>/{comm,uid_map,gid_map}`) cannot be splice outputs.
+    if !output.inode().write_shape().allows_splice_write() {
+        return Err(errno::EINVAL);
+    }
     if dst.is_none() && output.status_flags() & OpenFlags::O_APPEND != 0 {
         return Err(errno::EINVAL);
     }

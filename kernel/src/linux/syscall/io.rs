@@ -22,7 +22,7 @@ use crate::linux::process::{IoFile, KernelFile};
 use crate::linux::{errno, general};
 use crate::net::sock::{MAX_RW_COUNT, SendIo, SockKind, UserIovec};
 use crate::user::{CopyError, copy_to_user, user_range_valid};
-use lumen_vfs::{InodeType, OpenFlags, VfsCacheOps, VfsInode, VfsLock};
+use lumen_vfs::{InodeType, OpenFlags, VfsCacheOps, VfsInode, VfsLock, WriteShape};
 
 // A positional transfer's checks come in Linux's order (`ksys_pread64`,
 // `vfs_read`; `pwrite64` the same, without the last):
@@ -141,6 +141,11 @@ pub(super) fn sys_pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> u64
 fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
+    // Linux v6.12 `fs/proc/base.c::comm_open` (`seq_open`) clears `FMODE_PWRITE`,
+    // so positional writes to single-shot control files return `-ESPIPE`.
+    if matches!(file.inode().write_shape(), WriteShape::SingleShot { .. }) {
+        return Err(errno::ESPIPE);
+    }
     file.require_writable().map_err(vfs)?;
     let limit = transfer_len(buf, pos, count, write_cap(&**file.inode()))?;
     let append = file.status_flags() & OpenFlags::O_APPEND != 0;
@@ -408,7 +413,10 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
     if out_pipe.is_none() && out_file.status_flags() & OpenFlags::O_APPEND != 0 {
         return Err(errno::EINVAL);
     }
-    if out_file.anon().is_some() || out_file.inode().inode_type() == InodeType::Dir {
+    if out_file.anon().is_some()
+        || out_file.inode().inode_type() == InodeType::Dir
+        || !out_file.inode().write_shape().allows_splice_write()
+    {
         return Err(errno::EINVAL);
     }
     // rw_verify_area(WRITE) precedes all copying, using the capped count.
@@ -1644,6 +1652,9 @@ pub(super) fn sys_pwritev2(fd: Fd, iov: UserPtr, iovcnt: u64, pos_l: u64, pos_h:
 fn positional_vector(fd: Fd, iov: UserPtr, iovcnt: u64, offset: u64, write: bool) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
+    if write && matches!(file.inode().write_shape(), WriteShape::SingleShot { .. }) {
+        return Err(errno::ESPIPE);
+    }
     if write {
         file.require_writable().map_err(vfs)?;
     } else {

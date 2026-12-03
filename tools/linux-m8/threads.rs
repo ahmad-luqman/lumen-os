@@ -1,5 +1,5 @@
 //! C3: musl pthreads and exact clone/exec/exit ABI checks.
-use crate::common::{R, ensure};
+use crate::common::{R, ensure, nap};
 use crate::*;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::Ordering::SeqCst;
@@ -33,9 +33,6 @@ fn join(thread: usize, expected: usize) -> R {
     // SAFETY: thread is a successfully created, joinable, unjoined pthread.
     eq("pthread_join", unsafe { pthread_join(thread, &mut result) } as i64, 0)?;
     eq("pthread result", result as usize as i64, expected as i64)
-}
-fn nap() {
-    sys(SYS_POLL, [0, 0, 1, 0, 0, 0]);
 }
 fn await_release() {
     while RELEASE.load(SeqCst) == 0 {

@@ -1,7 +1,7 @@
 //! `/proc`'s node kinds, inode numbers and numeric names: the pure parts of
 //! the kernel's procfs (`kernel/src/vfs/procfs.rs`).
 //!
-//! The fixed `/proc` nodes have inode numbers 1..=10, and the shared initial
+//! The fixed `/proc` nodes have inode numbers 1..=16, and the shared initial
 //! network namespace target ([`ProcKind::InitNetNs`], on [`DevId::NSFS`]) has
 //! [`INO_INIT_NET_NS`] (`0xf000_0000`, Linux's `PROC_DYNAMIC_FIRST`). A
 //! per-process node's number is `pid_ino`: bit 48 marks it (`DETACHED_INO_BIT`
@@ -14,7 +14,7 @@
 //! [`DevId::NSFS`]: crate::DevId::NSFS
 
 use crate::MAX_FDS;
-use crate::types::{InodeType, WritePolicy};
+use crate::types::{InodeType, WritePolicy, WriteShape};
 use crate::{DETACHED_INO_BIT, VfsError};
 
 /// `/proc` itself.
@@ -38,12 +38,78 @@ const INO_SYS_INOTIFY: u64 = 12;
 const INO_INOTIFY_MAX_USER_INSTANCES: u64 = 13;
 const INO_INOTIFY_MAX_QUEUED_EVENTS: u64 = 14;
 const INO_INOTIFY_MAX_USER_WATCHES: u64 = 15;
+/// `/proc/filesystems`.
+const INO_FILESYSTEMS: u64 = 16;
 /// Initial network namespace inode number (`net:[4026531840]`, Linux v6.12's
 /// `PROC_DYNAMIC_FIRST`, `init_net`'s usual `ns.inum`).
 /// Shared across every process: Lumen has one network namespace.
 pub const INO_INIT_NET_NS: u64 = 0xf000_0000;
 /// Canonical `readlink` and `/proc/<pid>/fd/<n>` name for [`ProcKind::InitNetNs`].
 pub const INIT_NET_NS_NAME: &[u8] = b"net:[4026531840]";
+
+/// Static contents of `/proc/filesystems` in Linux's `<prefix>\t<name>\n`
+/// layout: block-backed `ext4` (empty prefix) followed by the `nodev`
+/// filesystems Lumen mounts (`tmpfs`, `procfs`, `devpts`, `devfs`), matching
+/// their `FileSystem::name()` strings.
+pub const FILESYSTEMS_TEXT: &str = "\text4\nnodev\ttmpfs\nnodev\tprocfs\nnodev\tdevpts\nnodev\tdevfs\n";
+
+/// Number of Linux `RLIMIT_*` resource slots (`RLIM_NLIMITS`).
+pub const RLIM_NLIMITS: usize = 16;
+
+/// Linux v6.12 `fs/proc/base.c::lnames` in `RLIMIT_*` order (`0..RLIM_NLIMITS`).
+const LIMIT_NAMES: [(&str, Option<&str>); RLIM_NLIMITS] = [
+    ("Max cpu time", Some("seconds")),
+    ("Max file size", Some("bytes")),
+    ("Max data size", Some("bytes")),
+    ("Max stack size", Some("bytes")),
+    ("Max core file size", Some("bytes")),
+    ("Max resident set", Some("bytes")),
+    ("Max processes", Some("processes")),
+    ("Max open files", Some("files")),
+    ("Max locked memory", Some("bytes")),
+    ("Max address space", Some("bytes")),
+    ("Max file locks", Some("locks")),
+    ("Max pending signals", Some("signals")),
+    ("Max msgqueue size", Some("bytes")),
+    ("Max nice priority", None),
+    ("Max realtime priority", None),
+    ("Max realtime timeout", Some("us")),
+];
+
+/// Formats one rlimit bound (`u64::MAX` as `"unlimited"`), respecting width
+/// and alignment from the surrounding format string.
+struct LimitVal(u64);
+
+impl core::fmt::Display for LimitVal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == u64::MAX { f.pad("unlimited") } else { self.0.fmt(f) }
+    }
+}
+
+/// Formats an optional `/proc/<pid>/limits` unit column (`{:<10}` or empty).
+struct UnitCol(Option<&'static str>);
+
+impl core::fmt::Display for UnitCol {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(unit) => write!(f, "{unit:<10}"),
+            None => Ok(()),
+        }
+    }
+}
+
+/// Format `/proc/<pid>/limits` in Linux v6.12 `proc_pid_limits` layout.
+///
+/// `limits` holds `(soft, hard)` in `RLIMIT_*` order (`u64::MAX` prints as
+/// `unlimited`). Rows without a unit end right after the hard limit's
+/// trailing space with `\n`.
+pub fn write_pid_limits(out: &mut impl core::fmt::Write, limits: &[(u64, u64); RLIM_NLIMITS]) -> core::fmt::Result {
+    out.write_str("Limit                     Soft Limit           Hard Limit           Units     \n")?;
+    for (&(name, unit), &(soft, hard)) in LIMIT_NAMES.iter().zip(limits.iter()) {
+        writeln!(out, "{name:<25} {:<20} {:<20} {}", LimitVal(soft), LimitVal(hard), UnitCol(unit))?;
+    }
+    Ok(())
+}
 
 /// `/proc/<pid>`'s tag.
 const TAG_PID_DIR: u64 = 0;
@@ -66,6 +132,10 @@ const TAG_PID_NS_NET: u64 = 8;
 /// `/proc/<pid>/statm`'s tag.
 const TAG_PID_STATM: u64 = 9;
 const TAG_PID_STATUS: u64 = 10;
+/// `/proc/<pid>/comm`'s tag.
+const TAG_PID_COMM: u64 = 11;
+/// `/proc/<pid>/limits`'s tag.
+const TAG_PID_LIMITS: u64 = 12;
 /// `/proc/<pid>/fd/<fd>`'s tag is this plus the fd.
 const TAG_PID_FD_BASE: u64 = 0x1000;
 
@@ -79,10 +149,13 @@ const _: () = {
     // An fd's tag stays below 2^16, and apart from the other tags.
     assert!(MAX_FDS as u64 <= 0x1_0000 - TAG_PID_FD_BASE);
     assert!(TAG_PID_STATM < TAG_PID_STATUS);
-    assert!(TAG_PID_STATUS < TAG_PID_FD_BASE);
+    assert!(TAG_PID_STATUS < TAG_PID_COMM);
+    assert!(TAG_PID_COMM < TAG_PID_LIMITS);
+    assert!(TAG_PID_LIMITS < TAG_PID_FD_BASE);
     // The fixed nodes are below every per-process one, and the largest
     // per-process one is below `DETACHED_INO_BIT`.
-    assert!(INO_INOTIFY_MAX_USER_WATCHES < INO_INIT_NET_NS);
+    assert!(INO_INOTIFY_MAX_USER_WATCHES < INO_FILESYSTEMS);
+    assert!(INO_FILESYSTEMS < INO_INIT_NET_NS);
     assert!(INO_INIT_NET_NS < pid_ino(0, 0));
     assert!(pid_ino(u32::MAX, 0xffff) < DETACHED_INO_BIT);
 };
@@ -139,7 +212,7 @@ impl TryFrom<i32> for ProcFd {
 }
 
 /// Which `/proc/sys/fs/inotify/*` tunable a [`ProcKind::InotifyLimit`] names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum InotifyLimit {
     /// `/proc/sys/fs/inotify/max_user_instances`.
     MaxUserInstances,
@@ -150,7 +223,7 @@ pub enum InotifyLimit {
 }
 
 /// What a procfs node is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum ProcKind {
     /// `/proc`.
     Root,
@@ -174,6 +247,8 @@ pub enum ProcKind {
     Meminfo,
     /// `/proc/mounts`.
     Mounts,
+    /// `/proc/filesystems`.
+    Filesystems,
     /// `/proc/version`.
     Version,
     /// `/proc/self`, a symlink to the caller's `<pid>`.
@@ -188,6 +263,10 @@ pub enum ProcKind {
     PidMaps(u32),
     /// `/proc/<pid>/status`.
     PidStatus(u32),
+    /// `/proc/<pid>/comm`.
+    PidComm(u32),
+    /// `/proc/<pid>/limits`.
+    PidLimits(u32),
     /// `/proc/<pid>/fd`.
     PidFdDir(u32),
     /// `/proc/<pid>/mounts`.
@@ -242,6 +321,7 @@ impl ProcKind {
             Self::Cpuinfo => INO_CPUINFO,
             Self::Meminfo => INO_MEMINFO,
             Self::Mounts => INO_MOUNTS,
+            Self::Filesystems => INO_FILESYSTEMS,
             Self::Version => INO_VERSION,
             Self::SelfLink => INO_SELF,
             Self::InitNetNs => INO_INIT_NET_NS,
@@ -249,6 +329,8 @@ impl ProcKind {
             Self::PidExe(p) => pid_ino(p, TAG_PID_EXE),
             Self::PidMaps(p) => pid_ino(p, TAG_PID_MAPS),
             Self::PidStatus(p) => pid_ino(p, TAG_PID_STATUS),
+            Self::PidComm(p) => pid_ino(p, TAG_PID_COMM),
+            Self::PidLimits(p) => pid_ino(p, TAG_PID_LIMITS),
             Self::PidFdDir(p) => pid_ino(p, TAG_PID_FD_DIR),
             Self::PidMounts(p) => pid_ino(p, TAG_PID_MOUNTS),
             Self::PidUidMap(p) => pid_ino(p, TAG_PID_UID_MAP),
@@ -278,9 +360,12 @@ impl ProcKind {
             | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
+            | Self::Filesystems
             | Self::Version
             | Self::InitNetNs
             | Self::PidStatus(_)
+            | Self::PidComm(_)
+            | Self::PidLimits(_)
             | Self::PidMaps(_)
             | Self::PidMounts(_)
             | Self::PidUidMap(_)
@@ -290,10 +375,11 @@ impl ProcKind {
     }
 
     /// Whether the VFS may keep this node in its dentry and inode caches.
-    /// A per-process node goes when its process or fd does, and pids only
-    /// grow, so caching them would keep stale names and gain an entry per
-    /// (pid, tag) for good (#263). `self` names a different process for
-    /// each caller, so it stays out too. `InitNetNs` lives on the unmounted
+    /// A per-process node goes when its process or fd does, and pids can be
+    /// reused after reap, so the VFS caches stay clear of them (#263); the
+    /// kernel's procfs instead caches per-pid nodes per mount, bound to a
+    /// `Weak<Process>` and evicted on reuse. `self` names a different process
+    /// for each caller, so it stays out too. `InitNetNs` lives on the unmounted
     /// `DevId::NSFS` device and is already held as the single kernel-wide
     /// `INIT_NET_NS` inode, so it stays out of `InodeCache` as well. Fixed per
     /// node: the VFS asks under Lock 9.
@@ -310,12 +396,15 @@ impl ProcKind {
             | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
+            | Self::Filesystems
             | Self::Version => true,
             Self::SelfLink
             | Self::InitNetNs
             | Self::PidDir(_)
             | Self::PidExe(_)
             | Self::PidStatus(_)
+            | Self::PidComm(_)
+            | Self::PidLimits(_)
             | Self::PidMaps(_)
             | Self::PidFdDir(_)
             | Self::PidMounts(_)
@@ -329,25 +418,44 @@ impl ProcKind {
     }
 
     /// Write-open, `access(..., W_OK)`, and metadata-mutation policy:
-    /// writable sysctls and `uid_map`/`gid_map` skip `/proc`'s read-only mount check so `write_at`
-    /// (sysctl update or `-EPERM` in the initial user namespace) and metadata hooks run,
+    /// writable sysctls, `comm`, and `uid_map`/`gid_map` skip `/proc`'s
+    /// read-only mount check so `write_at` (sysctl update, process-name update,
+    /// or `-EPERM` in the initial user namespace) and metadata hooks run,
     /// `InitNetNs` is immutable (`-EPERM`), and all other nodes follow normal
     /// read-only mount rules (`-EROFS`).
     pub const fn write_policy(self) -> WritePolicy {
         match self {
-            Self::LocalPortRange | Self::InotifyLimit(_) | Self::PidUidMap(_) | Self::PidGidMap(_) => {
-                WritePolicy::SkipRoMount
-            }
+            Self::LocalPortRange
+            | Self::InotifyLimit(_)
+            | Self::PidComm(_)
+            | Self::PidUidMap(_)
+            | Self::PidGidMap(_) => WritePolicy::SkipRoMount,
             Self::InitNetNs => WritePolicy::Immutable,
             _ => WritePolicy::Normal,
         }
     }
 
+    /// How write syscalls drive writes to this node: `/proc/<pid>/comm` is a
+    /// 15-byte [`WriteShape::SingleShot`] (no `FMODE_PWRITE`, no
+    /// `.splice_write`), `/proc/<pid>/{uid_map,gid_map}` have `.write` only
+    /// ([`WriteShape::NoSplice`]), and all other nodes use [`WriteShape::Stream`].
+    pub const fn write_shape(self) -> WriteShape {
+        match self {
+            Self::PidComm(_) => WriteShape::SingleShot { max: 15 },
+            Self::PidUidMap(_) | Self::PidGidMap(_) => WriteShape::NoSplice,
+            _ => WriteShape::Stream,
+        }
+    }
+
     /// The node's permission bits: directories `0555`, symlinks `0777`,
-    /// writable sysctls and `uid_map`/`gid_map` `0644`, other files `0444`.
+    /// writable sysctls, `comm`, and `uid_map`/`gid_map` `0644`, other files `0444`.
     pub const fn mode(self) -> u16 {
         match self {
-            Self::LocalPortRange | Self::InotifyLimit(_) | Self::PidUidMap(_) | Self::PidGidMap(_) => 0o644,
+            Self::LocalPortRange
+            | Self::InotifyLimit(_)
+            | Self::PidComm(_)
+            | Self::PidUidMap(_)
+            | Self::PidGidMap(_) => 0o644,
             _ => match self.inode_type() {
                 InodeType::Dir => 0o555,
                 InodeType::Symlink => 0o777,
@@ -356,17 +464,22 @@ impl ProcKind {
         }
     }
 
-    /// Whether this node is still live given the caller's process and fd
-    /// predicates: fixed nodes and the shared [`Self::InitNetNs`] stay live;
+    /// Pure kind-level liveness given the caller's process and fd predicates:
+    /// fixed nodes and the shared [`Self::InitNetNs`] stay live;
     /// `/proc/<pid>/fd/<fd>` dies when the fd closes; every other per-process
     /// node (including `/proc/<pid>/ns/net`, whose `lstat`/`lookup`/`readdir`
     /// stay live on an unreaped zombie as in Linux `fs/proc/namespaces.c`)
-    /// lives until the process is reaped.
+    /// lives until the process is reaped. The kernel additionally binds
+    /// per-pid inodes to a `Weak<Process>` so a reaped process's inode does not
+    /// stay live across PID reuse, while keeping an already-opened
+    /// `/proc/<pid>/mounts` readable after reap.
     pub fn is_live(self, has_pid: impl FnOnce(u32) -> bool, has_fd: impl FnOnce(u32, ProcFd) -> bool) -> bool {
         match self {
             Self::PidDir(p)
             | Self::PidExe(p)
             | Self::PidStatus(p)
+            | Self::PidComm(p)
+            | Self::PidLimits(p)
             | Self::PidMaps(p)
             | Self::PidFdDir(p)
             | Self::PidMounts(p)
@@ -387,6 +500,7 @@ impl ProcKind {
             | Self::Cpuinfo
             | Self::Meminfo
             | Self::Mounts
+            | Self::Filesystems
             | Self::Version
             | Self::SelfLink
             | Self::InitNetNs => true,
@@ -488,12 +602,13 @@ mod tests {
         ProcFd::try_from(n).unwrap()
     }
 
-    fn all_kinds(p: u32) -> [ProcKind; 19] {
+    fn all_kinds(p: u32) -> [ProcKind; 22] {
         [
             ProcKind::Root,
             ProcKind::Cpuinfo,
             ProcKind::Meminfo,
             ProcKind::Mounts,
+            ProcKind::Filesystems,
             ProcKind::Version,
             ProcKind::SelfLink,
             ProcKind::InitNetNs,
@@ -501,6 +616,8 @@ mod tests {
             ProcKind::PidExe(p),
             ProcKind::PidMaps(p),
             ProcKind::PidStatus(p),
+            ProcKind::PidComm(p),
+            ProcKind::PidLimits(p),
             ProcKind::PidFdDir(p),
             ProcKind::PidMounts(p),
             ProcKind::PidUidMap(p),
@@ -545,6 +662,9 @@ mod tests {
         assert_eq!(ProcKind::PidExe(p).ino(), base + 1);
         assert_eq!(ProcKind::PidMaps(p).ino(), base + 2);
         assert_eq!(ProcKind::PidStatus(p).ino(), base + 10);
+        assert_eq!(ProcKind::PidComm(p).ino(), base + 11);
+        assert_eq!(ProcKind::PidLimits(p).ino(), base + 12);
+        assert_eq!(ProcKind::Filesystems.ino(), 16);
         assert_eq!(ProcKind::PidFdDir(p).ino(), base + 3);
         assert_eq!(ProcKind::PidMounts(p).ino(), base + 4);
         assert_eq!(ProcKind::PidUidMap(p).ino(), base + 5);
@@ -574,6 +694,8 @@ mod tests {
             TAG_PID_NS_NET,
             TAG_PID_STATM,
             TAG_PID_STATUS,
+            TAG_PID_COMM,
+            TAG_PID_LIMITS,
         ];
         let mut seen = BTreeSet::new();
         for tag in fixed_tags {
@@ -634,6 +756,7 @@ mod tests {
             (ProcKind::Cpuinfo, InodeType::File, 0o444),
             (ProcKind::Meminfo, InodeType::File, 0o444),
             (ProcKind::Mounts, InodeType::File, 0o444),
+            (ProcKind::Filesystems, InodeType::File, 0o444),
             (ProcKind::Version, InodeType::File, 0o444),
             (ProcKind::SelfLink, InodeType::Symlink, 0o777),
             (ProcKind::InitNetNs, InodeType::File, 0o444),
@@ -641,6 +764,8 @@ mod tests {
             (ProcKind::PidExe(p), InodeType::Symlink, 0o777),
             (ProcKind::PidMaps(p), InodeType::File, 0o444),
             (ProcKind::PidStatus(p), InodeType::File, 0o444),
+            (ProcKind::PidComm(p), InodeType::File, 0o644),
+            (ProcKind::PidLimits(p), InodeType::File, 0o444),
             (ProcKind::PidFdDir(p), InodeType::Dir, 0o555),
             (ProcKind::PidMounts(p), InodeType::File, 0o444),
             (ProcKind::PidUidMap(p), InodeType::File, 0o644),
@@ -659,11 +784,23 @@ mod tests {
     fn write_policy_matches_linux() {
         for kind in all_kinds(9) {
             let want = match kind {
-                ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => WritePolicy::SkipRoMount,
+                ProcKind::PidComm(_) | ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => WritePolicy::SkipRoMount,
                 ProcKind::InitNetNs => WritePolicy::Immutable,
                 _ => WritePolicy::Normal,
             };
             assert_eq!(kind.write_policy(), want, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn write_shape_matches_linux() {
+        for kind in all_kinds(9) {
+            let want = match kind {
+                ProcKind::PidComm(_) => WriteShape::SingleShot { max: 15 },
+                ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => WriteShape::NoSplice,
+                _ => WriteShape::Stream,
+            };
+            assert_eq!(kind.write_shape(), want, "{kind:?}");
         }
     }
 
@@ -677,6 +814,7 @@ mod tests {
             ProcKind::Cpuinfo,
             ProcKind::Meminfo,
             ProcKind::Mounts,
+            ProcKind::Filesystems,
             ProcKind::Version,
             ProcKind::SelfLink,
             ProcKind::InitNetNs,
@@ -699,6 +837,7 @@ mod tests {
                     | ProcKind::Cpuinfo
                     | ProcKind::Meminfo
                     | ProcKind::Mounts
+                    | ProcKind::Filesystems
                     | ProcKind::Version
                     | ProcKind::SelfLink
                     | ProcKind::InitNetNs
@@ -712,7 +851,12 @@ mod tests {
         for kind in all_kinds(9) {
             let cacheable = matches!(
                 kind,
-                ProcKind::Root | ProcKind::Cpuinfo | ProcKind::Meminfo | ProcKind::Mounts | ProcKind::Version
+                ProcKind::Root
+                    | ProcKind::Cpuinfo
+                    | ProcKind::Meminfo
+                    | ProcKind::Mounts
+                    | ProcKind::Filesystems
+                    | ProcKind::Version
             );
             assert_eq!(kind.cacheable(), cacheable, "{kind:?}");
             // The kernel's ktest tells the uncacheable ones by number: `self`,
@@ -855,5 +999,52 @@ mod tests {
             assert_eq!(parse_proc_sysctl_int(text.as_bytes(), 0), Ok((want, consumed)), "{text:?}");
         }
         assert_eq!(parse_proc_sysctl_int(b"invalid", 1), Ok((None, 7)));
+    }
+
+    #[test]
+    fn filesystems_text_formats_mounted_fs_names() {
+        let specs = [(false, "ext4"), (true, "tmpfs"), (true, "procfs"), (true, "devpts"), (true, "devfs")];
+        let mut expected = std::string::String::new();
+        for (nodev, name) in specs {
+            if nodev {
+                expected.push_str("nodev");
+            }
+            expected.push('\t');
+            expected.push_str(name);
+            expected.push('\n');
+        }
+        assert_eq!(FILESYSTEMS_TEXT, expected);
+    }
+
+    #[test]
+    fn pid_limits_text_matches_linux_format() {
+        let mut limits = [(u64::MAX, u64::MAX); RLIM_NLIMITS];
+        limits[0] = (60, 120);
+        limits[3] = (8_388_608, u64::MAX);
+        limits[7] = (1024, 1024);
+        limits[13] = (0, 20);
+        limits[14] = (0, 0);
+        limits[15] = (500_000, u64::MAX);
+        let mut out = std::string::String::new();
+        write_pid_limits(&mut out, &limits).unwrap();
+        let expected = "\
+Limit                     Soft Limit           Hard Limit           Units     \n\
+Max cpu time              60                   120                  seconds   \n\
+Max file size             unlimited            unlimited            bytes     \n\
+Max data size             unlimited            unlimited            bytes     \n\
+Max stack size            8388608              unlimited            bytes     \n\
+Max core file size        unlimited            unlimited            bytes     \n\
+Max resident set          unlimited            unlimited            bytes     \n\
+Max processes             unlimited            unlimited            processes \n\
+Max open files            1024                 1024                 files     \n\
+Max locked memory         unlimited            unlimited            bytes     \n\
+Max address space         unlimited            unlimited            bytes     \n\
+Max file locks            unlimited            unlimited            locks     \n\
+Max pending signals       unlimited            unlimited            signals   \n\
+Max msgqueue size         unlimited            unlimited            bytes     \n\
+Max nice priority         0                    20                   \n\
+Max realtime priority     0                    0                    \n\
+Max realtime timeout      500000               unlimited            us        \n";
+        assert_eq!(out, expected);
     }
 }

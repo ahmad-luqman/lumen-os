@@ -12,8 +12,8 @@ use std::cell::Cell;
 use std::ptr;
 
 use lumen_proc::{
-    Controlling, Errno, Error, ExitError, ExitStatus, ProcTree, Report, RusageSlot, Sigttou, WCONTINUED, WEXITED,
-    WNOHANG, WNOWAIT, WUNTRACED, WaitReady,
+    Controlling, Errno, Error, ExitError, ExitStatus, ProcTree, RekeyCursor, Report, RusageSlot, Sigttou, WCONTINUED,
+    WEXITED, WNOHANG, WNOWAIT, WUNTRACED, WaitReady,
 };
 use lumen_signal::Signal;
 
@@ -263,6 +263,8 @@ fn a_reaping_wait_never_allocates() {
 fn the_calls_that_neither_allocate_nor_free_dont() {
     let mut t = tree();
     let b = t.fork(INIT, slot()).unwrap();
+    let d = t.fork_by(b, b, slot()).unwrap();
+    let tb = t.add_thread(b).unwrap();
     let c = t.fork(INIT, slot()).unwrap();
     let z = t.fork(INIT, slot()).unwrap();
     exit(&mut t, z, INIT);
@@ -286,6 +288,13 @@ fn the_calls_that_neither_allocate_nor_free_dont() {
         assert!(t.tcsetpgrp(c, tty, INIT as i32, Sigttou::Delivered).is_ok());
         let _ = (t.is_orphaned_pgrp(INIT), t.is_busy(INIT), t.pgrp_members(INIT).count(), t.children(INIT).len());
         let _ = (t.threads(b).len(), t.len(), t.is_empty(), t.nproc_task_count(), t.allows_new_task(10));
+        assert_eq!(t.creator(d), Some(Some(b)));
+        let (matched, next) = t.rekey_creator_next(b, b, Some(tb), RekeyCursor::START).unwrap().unwrap();
+        assert_eq!(matched, d);
+        assert_eq!(t.rekey_creator_next(b, b, Some(tb), next), Ok(None));
+        assert_eq!(t.creator(d), Some(Some(tb)));
+        assert_eq!(t.rekey_creator(b, tb, Some(b)), Ok(()));
+        assert_eq!(t.creator(d), Some(Some(b)));
         // A refused removal: the leader's tid.
         assert!(t.remove_thread(b, b).is_err());
     });

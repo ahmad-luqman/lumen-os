@@ -727,3 +727,25 @@ def test_post_m10_small_syscalls(boot, tmp_path):
     assert "linux: /usr/local/bin/m8_post_m10 exit=0 " in out, out
     m.send_line("exit")
     assert m.wait_exit(10) == EXIT_SUCCESS
+
+
+def test_pdeathsig_and_procfs(boot, tmp_path):
+    """Wave A A2 (#628, #629, #632): PR_SET_PDEATHSIG/PR_GET_PDEATHSIG
+    multi-hop parent-death delivery, /proc/filesystems, /proc/<pid>/comm,
+    /proc/<pid>/limits, and stable procfs inotify identity."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    warm_up(m)
+    out = run(m, f"linux {PROC} pdeath-procfs", 120)
+    assert re.findall(r"^ok (.+)$", out, re.MULTILINE) == [
+        "pdeath-three-exits",
+        "pdeath-args-and-inheritance",
+        "procfs-files-and-inotify",
+        "procfs-comm-writes",
+    ], out
+    assert f"linux: {PROC} exit=0 " in out, out
+    assert "FAIL" not in out, out
+    m.send_line("exit")
+    assert m.wait_exit(10) == EXIT_SUCCESS

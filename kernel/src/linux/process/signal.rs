@@ -165,6 +165,11 @@ impl Rlimits {
         self.slots[kind.index()]
     }
 
+    /// Snapshot all `RLIM_NLIMITS` `(soft, hard)` pairs in `RLIMIT_*` order.
+    pub(super) fn all(self) -> [(u64, u64); RLIM_NLIMITS] {
+        core::array::from_fn(|i| (self.slots[i].soft(), self.slots[i].hard()))
+    }
+
     pub(super) const fn nproc(self) -> Rlimit {
         self.get(RlimitKind::Nproc)
     }
@@ -956,14 +961,19 @@ pub fn current_pending() -> SigSet {
 }
 
 /// Build Linux `SEND_SIG_NOINFO` siginfo (`si_code = SI_USER`, `si_pid = pid`,
-/// `si_uid = 0`, as `send_sig` -> `do_send_sig_info` produces).
-fn self_siginfo(sig: Signal, pid: u32) -> SigInfo {
-    debug_assert!(!sig.is_realtime());
+/// `si_uid = 0`, as `send_sig` / `group_send_sig_info(..., SEND_SIG_NOINFO)` produce).
+pub(super) fn user_noinfo_siginfo(sig: Signal, pid: u32) -> SigInfo {
     let mut bytes = [0; 128];
     bytes[8..12].copy_from_slice(&(general::SI_USER as i32).to_le_bytes());
     bytes[16..20].copy_from_slice(&pid.to_le_bytes());
     // Lumen currently has only uid 0, as sys_kill's sender_info does.
     SigInfo::from_user(sig, bytes)
+}
+
+/// Build Linux `SEND_SIG_NOINFO` siginfo for a standard signal.
+fn self_siginfo(sig: Signal, pid: u32) -> SigInfo {
+    debug_assert!(!sig.is_realtime());
+    user_noinfo_siginfo(sig, pid)
 }
 
 /// Queue a standard signal on the calling thread (`SIGPIPE` from `pipe_write`),

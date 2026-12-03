@@ -364,3 +364,72 @@ pub fn child_end(result: R) -> ! {
     }
     exit_group(0)
 }
+
+/// Sleep briefly (1 ms via `poll(NULL, 0, 1)`) while waiting on another thread or process.
+pub fn nap() {
+    sys(SYS_POLL, [0, 0, 1, 0, 0, 0]);
+}
+
+/// Format a NUL-terminated `/proc/<pid><suffix>\0` path into `buf`.
+pub fn format_proc_path<'a>(buf: &'a mut [u8; 64], pid: u32, suffix: &[u8]) -> &'a [u8] {
+    let mut pos = 0;
+    let prefix = b"/proc/";
+    buf[pos..pos + prefix.len()].copy_from_slice(prefix);
+    pos += prefix.len();
+    let mut tmp = [0u8; 10];
+    let mut n = 0;
+    let mut v = pid;
+    loop {
+        tmp[n] = b'0' + (v % 10) as u8;
+        n += 1;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    for i in (0..n).rev() {
+        buf[pos] = tmp[i];
+        pos += 1;
+    }
+    buf[pos..pos + suffix.len()].copy_from_slice(suffix);
+    pos += suffix.len();
+    buf[pos] = 0;
+    &buf[..=pos]
+}
+
+/// Raw `clone(2)` spawning a thread onto `stack` that calls `entry(arg)` and
+/// never returns.
+///
+/// # Safety
+/// `stack` must point to the top of a valid writable mapping that outlives the
+/// thread, `arg` must stay valid while `entry` uses it, and `tid` must stay
+/// valid until `CLONE_CHILD_CLEARTID` finishes.
+#[unsafe(naked)]
+pub unsafe extern "C" fn clone_raw_thread(
+    stack: u64,
+    flags: u64,
+    entry: extern "C" fn(*mut core::ffi::c_void) -> !,
+    arg: *mut core::ffi::c_void,
+    tid: *mut u32,
+) -> i64 {
+    core::arch::naked_asm!(
+        "and rdi, -16",
+        "sub rdi, 16",
+        "mov [rdi], rdx",
+        "mov [rdi + 8], rcx",
+        "mov rdx, r8",
+        "mov r10, r8",
+        "xchg rdi, rsi",
+        "xor r8d, r8d",
+        "mov eax, 56",
+        "syscall",
+        "test rax, rax",
+        "jnz 2f",
+        "mov rax, [rsp]",
+        "mov rdi, [rsp + 8]",
+        "add rsp, 16",
+        "call rax",
+        "ud2",
+        "2: ret",
+    );
+}

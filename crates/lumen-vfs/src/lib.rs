@@ -58,7 +58,7 @@ pub use resolve::{
 };
 pub use types::{
     AccessMask, AccessMode, AtFlags, DevId, DirEntry, Escaped, Ino, InodeType, Metadata, OpenFlags, RenameFlags,
-    SeekFrom, SetTime, Timespec, WritePolicy, mode_after_chown,
+    SeekFrom, SetTime, Timespec, WritePolicy, WriteShape, mode_after_chown,
 };
 
 /// Suffix on a detached open file's displayed path.
