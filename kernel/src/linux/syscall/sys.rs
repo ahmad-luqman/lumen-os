@@ -60,7 +60,7 @@ fn set_policy(pid: i32, policy: i32, param: UserPtr) -> Result<u64, u32> {
     let mut bytes = [0; 4];
     user::copy_from_user(&mut bytes, param.addr()).map_err(|_| errno::EFAULT)?;
     let _target = thread(pid)?; // Negative pid was checked before copying param.
-    let policy = policy as u32 & !general::SCHED_RESET_ON_FORK; // SCHED_RESET_ON_FORK is accepted and ignored.
+    let policy = policy as u32 & !general::SCHED_RESET_ON_FORK; // Accepted and ignored.
     let priority = i32::from_ne_bytes(bytes);
     if !matches!(policy, general::SCHED_NORMAL | general::SCHED_FIFO | general::SCHED_RR)
         || !(0..=99).contains(&priority)
@@ -121,7 +121,7 @@ pub(super) fn sys_sched_get_priority_min(policy: i32) -> u64 {
 pub(super) fn sys_sched_rr_get_interval(pid: i32, interval: UserPtr) -> u64 {
     finish((|| {
         let _target = policy_thread(pid)?;
-        let ns = u64::from(sched::SLICE_TICKS) * 1_000_000_000 / crate::time::TICK_HZ;
+        let ns = u64::from(sched::SLICE_TICKS) * 1_000_000_000 / TICK_HZ;
         super::time::write_timespec(interval.addr(), ns)?;
         Ok(0)
     })())

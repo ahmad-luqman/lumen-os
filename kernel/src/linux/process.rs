@@ -40,8 +40,8 @@ mod table;
 #[path = "timer.rs"]
 pub mod timer;
 
-use files::FilesAccess;
 pub use files::{Files, FsInner, FsState, ReservedFd};
+use files::{FilesAccess, FilesAccessGuard};
 #[cfg(feature = "ktest")]
 pub use signal::send_thread;
 pub use signal::{
@@ -1254,7 +1254,8 @@ pub fn prepare_exec_files() -> Result<PreparedFiles, u32> {
 /// the last other sharer has left. No page-table or frame-allocator lock is
 /// held. The exclusive lease waits for reservations without spinlocks held.
 pub fn commit_unshare(prepared: PreparedFiles) {
-    commit_unshare_range(prepared, RangeOp::None, &mut Vec::new()).expect("exec uses an uninterruptible lease");
+    let process = current_process();
+    commit_unshare_range(prepared, RangeOp::None, &mut Vec::new(), process.files_access.write());
 }
 
 const CLOSE_RANGE_UNSHARE: u32 = 1 << 1;
@@ -1262,14 +1263,27 @@ const CLOSE_RANGE_CLOEXEC: u32 = 1 << 2;
 
 /// Validated close_range flags; no unknown bits reach descriptor operations.
 #[derive(Clone, Copy)]
-pub struct CloseRangeFlags(u32);
+pub(crate) struct CloseRangeFlags(u32);
 impl CloseRangeFlags {
-    pub fn from_bits(bits: u32) -> Result<Self, u32> {
+    pub(crate) fn from_bits(bits: u32) -> Result<Self, u32> {
         if bits & !(CLOSE_RANGE_UNSHARE | CLOSE_RANGE_CLOEXEC) != 0 {
             return Err(errno::EINVAL);
         }
         Ok(Self(bits))
     }
+
+    pub(crate) fn cloexec(self) -> bool {
+        self.0 & CLOSE_RANGE_CLOEXEC != 0
+    }
+
+    pub(crate) fn unshare(self) -> bool {
+        self.0 & CLOSE_RANGE_UNSHARE != 0
+    }
+}
+
+enum Unshared {
+    Copied,
+    NotShared,
 }
 
 #[derive(Clone, Copy)]
@@ -1286,20 +1300,20 @@ fn mark_cloexec(table: &mut FdTable<FileRef>, first: u32, last: u32) {
     }
 }
 
-/// Install a private copy, returning true if copied (including the range operation),
-/// false if the table stopped being shared. For Punch, close_range reserves MAX_FDS
-/// entries in `punched` before this call. An interrupted lease returns before any
-/// descriptor changes; exec's None operation keeps its uninterruptible lease.
-fn commit_unshare_range(prepared: PreparedFiles, op: RangeOp, punched: &mut Vec<FileRef>) -> Result<bool, u32> {
+/// Install a private copy, including the range operation, or report NotShared.
+/// For Punch, close_range reserves MAX_FDS entries in `punched` before this call.
+/// The caller supplies its exclusive files_access lease: exec waits uninterruptibly,
+/// whereas close_range may return a restart error before entering this function.
+fn commit_unshare_range(
+    prepared: PreparedFiles,
+    op: RangeOp,
+    punched: &mut Vec<FileRef>,
+    access: FilesAccessGuard<'_>,
+) -> Unshared {
     let process = current_process();
-    let access = if matches!(op, RangeOp::None) {
-        process.files_access.write()
-    } else {
-        process.files_access.write_interruptible()?
-    };
     let old = process.files.lock().clone().expect("live process's files");
     if old.users() <= 1 {
-        return Ok(false);
+        return Unshared::NotShared;
     }
     let omitted = match op {
         RangeOp::Punch(first, last) => Some((first, last)),
@@ -1316,16 +1330,16 @@ fn commit_unshare_range(prepared: PreparedFiles, op: RangeOp, punched: &mut Vec<
     }
     drop(access);
     replaced.leave(process.pid());
-    Ok(true)
+    Unshared::Copied
 }
 
 /// Close or mark an inclusive range, optionally separating CLONE_FILES sharers.
 /// Each removal uses close_current_fd's lease/closing/table/release protocol.
-pub fn close_range(first: u32, last: u32, flags: CloseRangeFlags) -> Result<(), u32> {
+pub(crate) fn close_range(first: u32, last: u32, flags: CloseRangeFlags) -> Result<(), u32> {
     let last = last.min(lumen_vfs::MAX_FDS as u32 - 1);
     let process = current_process();
-    let mark = flags.0 & CLOSE_RANGE_CLOEXEC != 0;
-    if flags.0 & CLOSE_RANGE_UNSHARE != 0 {
+    let mark = flags.cloexec();
+    if flags.unshare() {
         let files = process.files.lock().clone().expect("live files");
         if files.users() > 1 {
             let prepared = prepare_exec_files()?;
@@ -1336,7 +1350,8 @@ pub fn close_range(first: u32, last: u32, flags: CloseRangeFlags) -> Result<(), 
                 punched.try_reserve_exact(lumen_vfs::MAX_FDS).map_err(|_| errno::ENOMEM)?;
                 RangeOp::Punch(first, last)
             };
-            if commit_unshare_range(prepared, op, &mut punched)? {
+            let access = process.files_access.write_interruptible()?;
+            if matches!(commit_unshare_range(prepared, op, &mut punched, access), Unshared::Copied) {
                 return Ok(()); // The private copy already has the range operation applied.
             }
         }
@@ -4403,7 +4418,9 @@ fn shared_files_lock_cleanup(cleanup: LockCleanup) -> crate::ktest::TestResult {
         let before = lock(probe, general::F_GETLK);
         let released = match cleanup {
             LockCleanup::Exit => Ok(()),
-            LockCleanup::Range => close_range(fd as u32, fd as u32, CloseRangeFlags(0)).map_err(|_| VfsError::Io),
+            LockCleanup::Range => {
+                close_range(fd as u32, fd as u32, CloseRangeFlags::from_bits(0).unwrap()).map_err(|_| VfsError::Io)
+            }
             LockCleanup::Close => close_current_fd(fd),
             LockCleanup::Dup => dup_current_fd(0, fd, false).map(|_| ()),
             LockCleanup::Replace => insert_current_fd(fd, replacement),
@@ -5849,7 +5866,7 @@ crate::ktest!(
             let sharer = old.share();
             sharer.enrol(peer);
             let before = file.fd_ref_count();
-            let result = close_range(fd as u32, fd as u32, CloseRangeFlags(CLOSE_RANGE_UNSHARE));
+            let result = close_range(fd as u32, fd as u32, CloseRangeFlags::from_bits(CLOSE_RANGE_UNSHARE).unwrap());
             let mut counts = (usize::MAX, usize::MAX);
             file.inode()
                 .with_locks_mut(&mut |locks| {
@@ -5918,7 +5935,7 @@ crate::ktest!(
                 sibling.join();
                 let unchanged =
                     current_file(fd).is_some() && Arc::ptr_eq(&old, &current_process().files.lock().clone().unwrap());
-                let retry = close_range(fd as u32, fd as u32, CloseRangeFlags(CLOSE_RANGE_UNSHARE));
+                let retry = close_range(fd as u32, fd as u32, CloseRangeFlags::from_bits(CLOSE_RANGE_UNSHARE).unwrap());
                 (result, unchanged, retry == Ok(()) && current_file(fd).is_none())
             });
             kassert!(reserved.load(Ordering::SeqCst));
@@ -5942,7 +5959,7 @@ crate::ktest!(
             let space = current_process().address_space().ok_or("process space")?;
             crate::mm::membarrier::check_remote_ack(space.clone(), || {
                 kassert_eq!(hazard_call(general::__NR_membarrier, MEMBARRIER_CMD_PRIVATE_EXPEDITED as u64, 0, 0, 0), 0);
-                Ok(space.active_mask())
+                Ok(None)
             })
         })?
     }

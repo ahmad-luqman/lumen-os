@@ -6619,7 +6619,7 @@ under `kernel/src/linux/syscall/`, owns each handler.
 | `prctl` (157): `PR_SET_PDEATHSIG`, `PR_GET_PDEATHSIG` [`sys.rs`, new arms in `sys_prctl`] | See the parent-death signal below. Options Lumen doesn't implement still answer `-EINVAL`. This row is A2's. | #628 |
 | `readahead` (187) [`io.rs`] | Linux's checks, then 0. `-EBADF` unless `fd` is open for reading (an `O_PATH` descriptor is `-EBADF`). `-EINVAL` unless it is a regular file or a block device; procfs and tmpfs regular files qualify. `-EINVAL` when `count` is above `i64::MAX`, through Linux's `generic_fadvise` length check. It may fill the page cache; the tests check only the result. | #640 |
 | `fadvise64` (221) [`io.rs`] | `POSIX_FADV_NORMAL`, `RANDOM`, `SEQUENTIAL`, `WILLNEED`, `DONTNEED` and `NOREUSE` (0–5) answer 0 with no effect. Errors come in Linux's order: `-EBADF` for a bad or `O_PATH` descriptor, then `-ESPIPE` for a pipe or FIFO, then `-EINVAL` for a negative `len` or another advice. Every other descriptor answers 0: sockets, directories, devices, ttys, anonymous files and procfs, as Linux's no-op backing-device branch does. | #640 |
-| `syncfs` (306) [`io.rs`, beside `fsync`] | Writes back the filesystem `fd` lives on, found from the file's `st_dev` (not `st_rdev`) through `tables().fs_by_dev`: its dirty page cache, the filesystem, then its block cache, as `vfs::sync_all` does for every mount. A descriptor whose device matches no mount answers 0, unlike `fstatfs`'s `-ENODEV`: pipes, sockets, memfd and namespace files. So does a filesystem with no backing store (`tmpfs`, `procfs`, `devpts`, `devfs`). `-EBADF` for a bad or `O_PATH` descriptor. Otherwise it returns 0 or the first write-back error (`-EIO`, `-ENOSPC`). Lumen departs: failure to allocate ext4's live-inode snapshot logs a `vfs` WARN and returns `-ENOMEM`. Linux reports a write-back error once per descriptor, and only if it happened after the descriptor was opened (`errseq`). Lumen has no per-descriptor error state, so an errored ext4 volume (#349, shown `ro,errors=remount-ro`) answers `-EIO` on every call, as ext4's `sync` checks. A volume mounted read-only answers 0. A ktest covers the `-EIO` path through `Ext4Volume::fail_writes` (`page_cache.rs`, #254's `fsync` seam), on a volume mounted through `Ext4Volume::fs()` so that the device lookup finds it. | #640 |
+| `syncfs` (306) [`io.rs`, beside `fsync`] | Writes back the filesystem `fd` lives on, found from the file's `st_dev` (not `st_rdev`) through `tables().fs_by_dev`: its dirty page cache, the filesystem, then its block cache, as `vfs::sync_all` does for every mount. A descriptor whose device matches no mount answers 0, unlike `fstatfs`'s `-ENODEV`: pipes, sockets, memfd and namespace files. So does a filesystem with no backing store (`tmpfs`, `procfs`, `devpts`, `devfs`). `-EBADF` for a bad or `O_PATH` descriptor. Otherwise it returns 0 or the first write-back error (`-EIO`, `-ENOSPC`). Lumen departs twice: (1) failure to allocate ext4's live-inode snapshot logs a `vfs` WARN naming the device and returns `-ENOMEM`; (2) Linux reports a write-back error once per descriptor, and only if it happened after the descriptor was opened (`errseq`). Lumen has no per-descriptor error state, so an errored ext4 volume (#349, shown `ro,errors=remount-ro`) answers `-EIO` on every call, as ext4's `sync` checks. A volume mounted read-only answers 0. A ktest covers the `-EIO` path through `Ext4Volume::fail_writes` (`page_cache.rs`, #254's `fsync` seam), on a volume mounted through `Ext4Volume::fs()` so that the device lookup finds it. | #640 |
 | `membarrier` (324) [`mem.rs`] | See "`membarrier`" below. | #640 |
 | `close_range` (436) [`fd.rs`] | See "`close_range`" below. | #640 |
 
@@ -6701,8 +6701,8 @@ priority 0. A `pid` of 0 means the caller.
      calls `crash::halt_if_stopping_elsewhere()` and logs a WARN after 2 s
      and keeps waiting; a `SIGKILL` doesn't cut the wait short;
   4. issues a `SeqCst` fence before returning 0.
-- **The handler** is lock-free: a `SeqCst` fence, then a `fetch_add` with
-  Release on its CPU's count, which the caller reads with Acquire.
+- **The handler** is lock-free: a `SeqCst` fence, then a `SeqCst`
+  `fetch_add` on its CPU's count, which the caller reads with Acquire.
   - **Concurrent callers:** two IPIs pending on one CPU merge into one
     delivery. Its single fence follows both callers' fences, so the one
     count increase serves both.
@@ -6748,8 +6748,9 @@ priority 0. A `pid` of 0 means the caller.
     range, through exec's `prepare_exec_files` / `commit_unshare` path. The
     copy's storage is reserved before any lock is taken, the copy is
     installed under the exclusive `files_access` lease, and `users() > 1`
-    is checked again there. Lumen departs: it waits for a sibling's in-flight
-    descriptor reservation; a signal interrupts the wait (Linux never blocks).
+    is checked again there. Lumen departs: it waits for another thread's
+    in-flight descriptor lease (e.g. a reservation across a blocking `accept`
+    or FIFO `open`); a signal interrupts the wait (Linux never blocks).
     The interrupted call returns `-ERESTARTNOINTR` before changing descriptors;
     a fatal signal ends the wait too. A failed reservation is `-ENOMEM`, and
     nothing is closed. Nothing is closed in the shared table either, and the
@@ -6952,11 +6953,23 @@ trips it):
     the child and leaves the other process's descriptors open. Closing a
     pipe's write end gives its reader EOF.
 - **Ktests:**
-  - **`membarrier` targets:** another thread of the space spins with the
+  - **`membarrier_targets_active_remote_cpu`:** another thread of the space spins with the
     space loaded on another CPU, its bit in `active` confirmed before the
     call. The target mask is non-empty and holds that CPU, and when the
     call returns that CPU's count has risen by at least 1.
-  - **`syncfs`:** `-EIO` through `Ext4Volume::fail_writes`.
+  - **`membarrier_syscall_acknowledges_remote_cpu`:** REGISTER then
+    PRIVATE_EXPEDITED through syscall dispatch in the test process's own space;
+    a stable remote worker's acknowledgement count rises. Both acknowledgement
+    tests allow up to three tries, counting only tries with no target switch.
+  - **`close_range_unshare_interrupts_descriptor_reservation`:** a pending
+    signal interrupts the exclusive lease with `-ERESTARTNOINTR` and nothing
+    closed; retry succeeds once the sibling releases its reservation.
+  - **`close_range_unshare_releases_only_callers_record_locks`** and
+    **`close_range_shared_releases_all_members_record_locks`** check both
+    record-lock cleanup paths.
+  - **`syncfs_flushes_mount_and_reports_eio`:** `-EIO` through
+    `Ext4Volume::fail_writes`, and an unrelated volume stays unflushed both
+    while writable and while its device fails writes.
   - **Vector `0x3d`:** `vector_use(0x3d)`.
 - **Harness:** the `ENOSYS_BY_DECISION` checks and the `kernel_tables`
   self-test above.

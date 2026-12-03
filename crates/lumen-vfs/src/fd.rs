@@ -400,16 +400,20 @@ impl<F> FdTable<F> {
 
     /// Lowest open descriptor at or above `from`, skipping holes and reservations.
     pub fn next_open(&self, from: usize) -> Option<i32> {
-        self.slots.iter().enumerate().skip(from).find_map(|(fd, entry)| entry.as_ref().map(|_| fd as i32))
+        self.next_matching(from, |_| true)
     }
 
     /// Lowest open CLOEXEC descriptor at or above `from`, skipping empty slots.
     pub fn next_cloexec(&self, from: usize) -> Option<i32> {
+        self.next_matching(from, |entry| entry.cloexec)
+    }
+
+    fn next_matching(&self, from: usize, matches: impl Fn(&FdEntry<F>) -> bool) -> Option<i32> {
         self.slots
             .iter()
             .enumerate()
             .skip(from)
-            .find_map(|(fd, entry)| entry.as_ref().filter(|e| e.cloexec).map(|_| fd as i32))
+            .find_map(|(fd, entry)| entry.as_ref().filter(|entry| matches(entry)).map(|_| fd as i32))
     }
 
     /// Borrow descriptor `fd`, if open.

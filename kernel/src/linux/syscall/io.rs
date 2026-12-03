@@ -219,12 +219,7 @@ pub(super) fn sys_syncfs(fd: Fd) -> u64 {
         let file = fd.file()?;
         file.require_non_path().map_err(vfs)?;
         if let Some(fs) = crate::vfs::tables().fs_by_dev(file.inode().dev_id()) {
-            fs.sync().map_err(|e| {
-                if e == lumen_vfs::VfsError::NoMem {
-                    log::warn!(target: "vfs", "syncfs: cannot allocate the live-inode snapshot");
-                }
-                vfs(e)
-            })?;
+            fs.sync().map_err(vfs)?;
         }
         Ok(0)
     })())
@@ -2052,6 +2047,8 @@ crate::ktest!(
                     let other_mount =
                         ktest_open(0, b"/tmp/syncfs-second-640/f", OpenFlags::O_CREAT | OpenFlags::O_RDWR)?;
                     kassert_eq!(sys_pwrite64(other_mount, at::reg(va), 11, 0), 11);
+                    kassert_eq!(sys_syncfs(fd), 0);
+                    kassert!(ktest_on_device(&second, 645, "f")?.is_none_or(|bytes| bytes.is_empty()));
                     second.fail_writes(true);
                     let result = sys_syncfs(fd);
                     second.fail_writes(false);

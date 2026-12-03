@@ -18,7 +18,30 @@ impl FilesAccess {
         Self { state: AtomicUsize::new(0), seq: AtomicU64::new(0), waiters: sched::WaitQueue::new() }
     }
 
-    fn acquire(&self, exclusive: bool, interruptible: bool) -> Result<(), u32> {
+    fn acquire(&self, exclusive: bool) {
+        let result = self.acquire_loop(exclusive, |seen| {
+            self.waiters.wait_until(|| self.seq.load(Ordering::SeqCst) != seen);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        match result {
+            Ok(()) => (),
+            Err(never) => match never {},
+        }
+    }
+
+    fn acquire_interruptible(&self, exclusive: bool) -> Result<(), u32> {
+        self.acquire_loop(exclusive, |seen| {
+            if self.waiters.wait_interruptible(None, || self.seq.load(Ordering::SeqCst) != seen)
+                == sched::Wake::Interrupted
+            {
+                Err(lumen_signal::restart::RestartCode::NoIntr as u32)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn acquire_loop<E>(&self, exclusive: bool, mut wait: impl FnMut(u64) -> Result<(), E>) -> Result<(), E> {
         loop {
             let seen = self.seq.load(Ordering::SeqCst);
             let state = self.state.load(Ordering::Acquire);
@@ -29,28 +52,21 @@ impl FilesAccess {
                 }
                 continue;
             }
-            let changed = || self.seq.load(Ordering::SeqCst) != seen;
-            if interruptible {
-                if self.waiters.wait_interruptible(None, changed) == sched::Wake::Interrupted {
-                    return Err(lumen_signal::restart::RestartCode::NoIntr as u32);
-                }
-            } else {
-                self.waiters.wait_until(changed);
-            }
+            wait(seen)?;
         }
     }
 
     pub(super) fn read(&self) -> FilesAccessGuard<'_> {
-        self.acquire(false, false).expect("uninterruptible lease");
+        self.acquire(false);
         FilesAccessGuard { access: self, exclusive: false }
     }
     pub(super) fn write(&self) -> FilesAccessGuard<'_> {
-        self.acquire(true, false).expect("uninterruptible lease");
+        self.acquire(true);
         FilesAccessGuard { access: self, exclusive: true }
     }
 
     pub(super) fn write_interruptible(&self) -> Result<FilesAccessGuard<'_>, u32> {
-        self.acquire(true, true)?;
+        self.acquire_interruptible(true)?;
         Ok(FilesAccessGuard { access: self, exclusive: true })
     }
 
@@ -359,7 +375,7 @@ struct FilesLease {
 
 impl FilesLease {
     fn read(owner: Arc<Process>) -> Self {
-        owner.files_access.acquire(false, false).expect("uninterruptible lease");
+        owner.files_access.acquire(false);
         Self { owner }
     }
 }

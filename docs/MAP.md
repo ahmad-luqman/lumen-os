@@ -242,7 +242,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   only outside critical sections, `still_stuck` after a timeout), and
   user address-space TLB shootdowns (#376: synchronous `shoot_down` over
   vector `0x3e`, `arch::idt::TLB_SHOOTDOWN`, handled by `on_shootdown_ipi`,
-  `FULL_FLUSH_PAGES`, `STALL_WARN_NS`, shared `wait_for_ipis` done-predicate loop).
+  `FULL_FLUSH_PAGES`, `STALL_WARN_NS`, shared `wait_for_ipis` done-predicate loop
+  and stall-warning formatting).
   `mm/membarrier.rs` (#640): lock-free `MEMBARRIER_ACKS`, private expedited
   barriers on active CPUs through `idt::MEMBARRIER` (0x3d), retrying busy ICR
   sends and waiting with interrupts enabled. `membarrier_targets_active_remote_cpu`
@@ -519,7 +520,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (link, unlink, `roll_back`, `finish`) and a held target (`hold_target`,
   then `put_back_target` or `retire_target`); a removed child's end
   through `ChildFate`/`settle_child`; `snapshot_live`, reclaim's and
-  `sync`'s inodes; a device's number read
+  `sync`'s inodes (#640: snapshot allocation errors warn with the device here,
+  for both sync and syncfs); a device's number read
   raw from `i_block`, `read_rdev`, #292; the times through `times`'
   `InodeTimes`, clamped on load and by every setter and stored by `store`/
   `store_ctime`, and `new_inode`, the one way to make an inode, #294;
@@ -711,7 +713,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `NoMem` retried), `install_current_fd`/`insert_current_fd`/
   `dup_current_fd`(`_from`)/`close_current_fd` (close and exit releasing
   POSIX and `flock` locks outside `PROCS`, `release_fd`, `release_inflight_file`),
-  and #640 `close_range` (`CloseRangeFlags`, `RangeOp`, shared `mark_cloexec`;
+  and #640 `close_range` (`CloseRangeFlags`, `RangeOp`, `Unshared`, shared `mark_cloexec`;
   `prepare_exec_files`/`commit_unshare_range`: preallocated private copies and
   interruptible reservation waits returning ERESTARTNOINTR before changes).
   `close_range_unshare_releases_only_callers_record_locks` and
@@ -1313,7 +1315,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `inode()`, read from its `OpenGuard`, #264; M7's `inc_fd_ref`/`dec_fd_ref`)
   and the `FdTable` (`MAX_FDS` fds; `reserve`/`install`/`cancel`,
   `FdReservation`, `try_preallocated`, `src/tests/hazards.rs`, #379, #381;
-  #640 `next_open` scans from the previous descriptor, host-tested by
+  #640 `next_open(from)`: the lowest open descriptor at or above `from`, host-tested by
   `next_open_skips_holes_and_reservations`;
   the limit-taking family `alloc_below`, `alloc_from_below`,
   `reserve_below`, `insert_at_below`, what syscalls use under

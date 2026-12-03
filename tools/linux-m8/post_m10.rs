@@ -1,9 +1,26 @@
 //! Wave A (#640): raw syscall ABI checks, with no wall-clock ceilings.
-use crate::common::{self, *};
+use crate::common::*;
 
 const BAD: u64 = 1;
 const MISSING: u64 = 0x7fff_ffff;
 const SELF: &[u8] = b"/usr/local/bin/m8_post_m10\0";
+
+const F_GETFD: u64 = 1;
+const P_PID: u64 = 1;
+const WEXITED: u64 = 4;
+const WNOWAIT: u64 = 0x0100_0000;
+const SCHED_RESET_ON_FORK: u64 = 0x4000_0000;
+const MEMBARRIER_CMD_QUERY: u64 = 0;
+const MEMBARRIER_CMD_GLOBAL: u64 = 1;
+const MEMBARRIER_CMD_GLOBAL_EXPEDITED: u64 = 2;
+const MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED: u64 = 4;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED: u64 = 8;
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED: u64 = 16;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 32;
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE: u64 = 64;
+const MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ: u64 = 128;
+const MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ: u64 = 256;
+const MEMBARRIER_CMD_GET_REGISTRATIONS: u64 = 512;
 
 fn call(nr: u64, a: u64, b: u64, c: u64) -> i64 {
     sys(nr, [a, b, c, 0, 0, 0])
@@ -11,16 +28,16 @@ fn call(nr: u64, a: u64, b: u64, c: u64) -> i64 {
 fn ptr<T>(value: &mut T) -> u64 {
     value as *mut T as u64
 }
-fn getfd(fd: i64) -> i64 {
-    call(SYS_FCNTL, fd as u64, 1, 0)
+fn getfd(fd: i32) -> i64 {
+    call(SYS_FCNTL, fd as u64, F_GETFD, 0)
 }
-fn open(path: &[u8], flags: u64) -> Result<i64, common::Fail> {
-    ok("open", call(SYS_OPEN, path.as_ptr() as u64, flags, 0o600))
+fn open(path: &[u8], flags: u64) -> Result<i32, Fail> {
+    ok("open", call(SYS_OPEN, path.as_ptr() as u64, flags, 0o600)).map(|fd| fd as i32)
 }
 fn range(first: u64, last: u64, flags: u64) -> i64 {
     call(SYS_CLOSE_RANGE, first, last, flags)
 }
-fn clock(id: u64) -> Result<u64, common::Fail> {
+fn clock(id: u64) -> Result<u64, Fail> {
     let mut ts = [0u64; 2];
     eq("clock", call(SYS_CLOCK_GETTIME, id, ts.as_mut_ptr() as u64, 0), 0)?;
     Ok(ts[0] * 1_000_000_000 + ts[1])
@@ -50,7 +67,7 @@ fn wall_time() -> R {
     ensure("time bracket", before <= seconds && seconds <= null as u64 && null as u64 <= after, value)?;
     eq("bad time pointer", call(SYS_TIME, BAD, 0, 0), EFAULT)
 }
-fn usage(who: u64) -> Result<[u64; 2], common::Fail> {
+fn usage(who: u64) -> Result<[u64; 2], Fail> {
     let mut raw = [0u64; 18];
     eq("rusage", call(SYS_GETRUSAGE, who, raw.as_mut_ptr() as u64, 0), 0)?;
     Ok([raw[0] * 100 + raw[1] / 10_000, raw[2] * 100 + raw[3] / 10_000])
@@ -114,10 +131,10 @@ fn scheduler() -> R {
         ensure("ten ms slice", ts == [0, 10_000_000], ts[1] as i64)?;
     }
     eq("nice unchanged", call(SYS_GETPRIORITY, 0, 0, 0), 13)?;
-    eq("reset on fork ignored", call(SYS_SCHED_SETSCHEDULER, 0, 0x4000_0000, p), 0)?;
+    eq("reset on fork ignored", call(SYS_SCHED_SETSCHEDULER, 0, SCHED_RESET_ON_FORK, p), 0)?;
     eq("reset not reported", call(SYS_SCHED_GETSCHEDULER, 0, 0, 0), 0)?;
     eq("low policy bits", call(SYS_SCHED_SETSCHEDULER, 0, 1 << 32, p), 0)?;
-    for policy in [0u64, 1, 2, 3, 5, 6, 7, 99, u64::MAX, 0x4000_0000] {
+    for policy in [0u64, 1, 2, 3, 5, 6, 7, 99, u64::MAX, SCHED_RESET_ON_FORK] {
         let rt = policy == 1 || policy == 2;
         let known = matches!(policy, 0 | 1 | 2 | 3 | 5 | 6 | 7);
         for (nr, realtime) in [(SYS_SCHED_GET_PRIORITY_MAX, 99), (SYS_SCHED_GET_PRIORITY_MIN, 1)] {
@@ -174,17 +191,17 @@ fn scheduler() -> R {
     }
     let child = ok("fork zombie", sys(SYS_FORK, [0; 6]))?;
     if child == 0 {
-        common::exit_group(0);
+        exit_group(0);
     }
     let mut info = [0u64; 16];
-    eq("waitid WNOWAIT", sys(SYS_WAITID, [1, child as u64, info.as_mut_ptr() as u64, 4 | 0x1000000, 0, 0]), 0)?;
+    eq("waitid WNOWAIT", sys(SYS_WAITID, [P_PID, child as u64, info.as_mut_ptr() as u64, WEXITED | WNOWAIT, 0, 0]), 0)?;
     let zombie_result = call(SYS_SCHED_GETSCHEDULER, child as u64, 0, 0);
     wait(child)?;
     eq("zombie ESRCH", zombie_result, ESRCH)?;
     eq("restore nice", call(SYS_SETPRIORITY, 0, 0, 0), 0)
 }
 fn advice_sync() -> R {
-    let [r, w] = common::pipe(0)?;
+    let [r, w] = pipe(0)?;
     for fd in [r, w] {
         eq("pipe advice before advice/length", sys(SYS_FADVISE64, [fd as u64, 0, u64::MAX, 99, 0, 0]), ESPIPE)?;
         eq("pipe syncfs", call(SYS_SYNCFS, fd as u64, 0, 0), 0)?;
@@ -218,25 +235,25 @@ fn advice_sync() -> R {
         )?;
         eq("readahead huge count", call(SYS_READAHEAD, fd as u64, 0, 1u64 << 63), EINVAL)?;
         eq("syncfs mounted or anonymous", call(SYS_SYNCFS, fd as u64, 0, 0), 0)?;
-        close(fd as i32)?;
+        close(fd)?;
     }
     // Current devfs has no block nodes; exercise virtio-blk when one is exposed.
     match open(b"/dev/vda\0", 0) {
         Ok(fd) => {
             eq("block readahead", call(SYS_READAHEAD, fd as u64, 0, 4096), 0)?;
-            close(fd as i32)?;
+            close(fd)?;
         }
         Err(f) if f.got == ENOENT => {}
         Err(f) => return Err(f),
     }
-    let anon = ok("eventfd", call(SYS_EVENTFD2, 0, 0, 0))?;
-    let memfd = ok("memfd", call(SYS_MEMFD_CREATE, c"wave-a".as_ptr() as u64, 0, 0))?;
-    let socket = ok("socket", call(SYS_SOCKET, 1, 1, 0))?;
+    let anon = ok("eventfd", call(SYS_EVENTFD2, 0, 0, 0))? as i32;
+    let memfd = ok("memfd", call(SYS_MEMFD_CREATE, c"wave-a".as_ptr() as u64, 0, 0))? as i32;
+    let socket = ok("socket", call(SYS_SOCKET, 1, 1, 0))? as i32;
     for fd in [anon, memfd, socket] {
         eq("anonymous advice", sys(SYS_FADVISE64, [fd as u64, 0, 0, 4, 0, 0]), 0)?;
         eq("anonymous syncfs", call(SYS_SYNCFS, fd as u64, 0, 0), 0)?;
         eq("anonymous readahead", call(SYS_READAHEAD, fd as u64, 0, 0), if fd == memfd { 0 } else { EINVAL })?;
-        close(fd as i32)?;
+        close(fd)?;
     }
     let path = open(b"/tmp/post-m10\0", 0x200000)?;
     for fd in [path, -1] {
@@ -244,27 +261,47 @@ fn advice_sync() -> R {
         eq("bad or O_PATH readahead", call(SYS_READAHEAD, fd as u64, 0, 1u64 << 63), EBADF)?;
         eq("bad or O_PATH syncfs", call(SYS_SYNCFS, fd as u64, 0, 0), EBADF)?;
     }
-    close(path as i32)?;
+    close(path)?;
     let write = open(b"/tmp/post-m10\0", 1)?;
     eq("write-only readahead", call(SYS_READAHEAD, write as u64, 0, 0), EBADF)?;
     eq("write-only advice", sys(SYS_FADVISE64, [write as u64, 0, 0, 0, 0, 0]), 0)?;
-    close(write as i32)
+    close(write)
 }
 fn membarrier() -> R {
-    eq("query", call(SYS_MEMBARRIER, 0, 0, u64::MAX), 0x18)?;
-    eq("unregistered", call(SYS_MEMBARRIER, 8, 0, 0), EPERM)?;
-    for cmd in [0, 8, 16, 1] {
+    eq("query", call(SYS_MEMBARRIER, MEMBARRIER_CMD_QUERY, 0, u64::MAX), 0x18)?;
+    eq("unregistered", call(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0), EPERM)?;
+    for cmd in [
+        MEMBARRIER_CMD_QUERY,
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED,
+        MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+        MEMBARRIER_CMD_GLOBAL,
+    ] {
         eq("flags first", call(SYS_MEMBARRIER, cmd, 1, 0), EINVAL)?;
     }
-    for cmd in [1, 2, 4, 32, 64, 128, 256, 512, 24, u64::MAX] {
+    for cmd in [
+        MEMBARRIER_CMD_GLOBAL,
+        MEMBARRIER_CMD_GLOBAL_EXPEDITED,
+        MEMBARRIER_CMD_REGISTER_GLOBAL_EXPEDITED,
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED_SYNC_CORE,
+        MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_SYNC_CORE,
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED_RSEQ,
+        MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED_RSEQ,
+        MEMBARRIER_CMD_GET_REGISTRATIONS,
+        MEMBARRIER_CMD_PRIVATE_EXPEDITED | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED,
+        u64::MAX,
+    ] {
         eq("unsupported command", call(SYS_MEMBARRIER, cmd, 0, 0), EINVAL)?;
     }
-    eq("register low words", call(SYS_MEMBARRIER, (1 << 32) | 16, 1 << 32, u64::MAX), 0)?;
-    eq("register idempotent", call(SYS_MEMBARRIER, 16, 0, 0), 0)?;
-    eq("private expedited", call(SYS_MEMBARRIER, 8, 0, 0), 0)?;
+    eq(
+        "register low words",
+        call(SYS_MEMBARRIER, (1 << 32) | MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 1 << 32, u64::MAX),
+        0,
+    )?;
+    eq("register idempotent", call(SYS_MEMBARRIER, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0), 0)?;
+    eq("private expedited", call(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0), 0)?;
     let child = ok("fork registered", sys(SYS_FORK, [0; 6]))?;
     if child == 0 {
-        child_end(eq("fork inherits registration", call(SYS_MEMBARRIER, 8, 0, 0), 0));
+        child_end(eq("fork inherits registration", call(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0), 0));
     }
     wait(child)
 }
@@ -284,8 +321,8 @@ fn boundaries() -> R {
     eq("last plus one", getfd(103), 0)?;
     close(100)?;
     close(103)?;
-    close(fd as i32)?;
-    let [r, w] = common::pipe(0)?;
+    close(fd)?;
+    let [r, w] = pipe(0)?;
     eq("close write end", range(w as u64, w as u64, 0), 0)?;
     let mut byte = 0u8;
     eq("pipe EOF", call(SYS_READ, r as u64, ptr(&mut byte), 1), 0)?;
@@ -308,7 +345,7 @@ fn exec_reset() -> R {
     let child = ok("fork exec", sys(SYS_FORK, [0; 6]))?;
     if child == 0 {
         child_end((|| {
-            eq("register before exec", call(SYS_MEMBARRIER, 16, 0, 0), 0)?;
+            eq("register before exec", call(SYS_MEMBARRIER, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0), 0)?;
             let fd = open(b"/dev/null\0", 0)?;
             for target in [100, 101, 102] {
                 eq("dup exec", call(SYS_DUP2, fd as u64, target, 0), target as i64)?;
@@ -325,8 +362,8 @@ fn exec_reset() -> R {
     wait(child)
 }
 pub fn image() -> i32 {
-    common::run_checks(&[("exec-clears-registration-and-cloexec", &|| {
-        eq("exec clears registration", call(SYS_MEMBARRIER, 8, 0, 0), EPERM)?;
+    run_checks(&[("exec-clears-registration-and-cloexec", &|| {
+        eq("exec clears registration", call(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0), EPERM)?;
         eq("exec closes marked", getfd(101), EBADF)?;
         eq("exec keeps lower", getfd(100), 0)?;
         eq("exec keeps upper", getfd(102), 0)
@@ -350,15 +387,16 @@ unsafe extern "C" fn clone_files(stack: u64, fd: u64, flags: u64) -> i64 {
 }
 extern "C" fn files_child(fd: u64, flags: u64) -> ! {
     child_end((|| {
-        eq("CLONE_VM shares registration", call(SYS_MEMBARRIER, 8, 0, 0), 0)?;
+        eq("CLONE_VM shares registration", call(SYS_MEMBARRIER, MEMBARRIER_CMD_PRIVATE_EXPEDITED, 0, 0), 0)?;
         eq("shared UNSHARE", range(fd, fd, flags), 0)?;
-        eq("child range effect", getfd(fd as i64), if flags & 4 != 0 { 1 } else { EBADF })?;
-        eq("child neighbor retained", getfd(fd as i64 + 1), 0)
+        eq("child range effect", getfd(fd as i32), if flags & 4 != 0 { 1 } else { EBADF })?;
+        eq("child neighbor retained", getfd(fd as i32 + 1), 0)
     })())
 }
 fn unshare() -> R {
+    eq("register before CLONE_VM", call(SYS_MEMBARRIER, MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED, 0, 0), 0)?;
     for flags in [2, 6] {
-        let [r, w] = common::pipe(0)?;
+        let [r, w] = pipe(0)?;
         let fd = open(b"/dev/null\0", 0)?;
         eq("neighbor", call(SYS_DUP2, fd as u64, w as u64 + 1, 0), w as i64 + 1)?;
         let mut stack = [0u8; 32 * 1024];
@@ -367,7 +405,7 @@ fn unshare() -> R {
             clone_files(stack.as_mut_ptr() as u64 + stack.len() as u64, w as u64, flags)
         })?;
         wait(child)?;
-        eq("parent fd untouched", getfd(w as i64), 0)?;
+        eq("parent fd untouched", getfd(w), 0)?;
         let mut byte = 0x5au8;
         eq("parent write end alive", call(SYS_WRITE, w as u64, ptr(&mut byte), 1), 1)?;
         byte = 0;
@@ -375,12 +413,12 @@ fn unshare() -> R {
         eq("parent pipe byte", byte as i64, 0x5a)?;
         close(r)?;
         close(w)?;
-        close(fd as i32)?;
+        close(fd)?;
     }
     Ok(())
 }
 pub fn run() -> i32 {
-    common::run_checks(&[
+    run_checks(&[
         ("wall-time", &wall_time),
         ("times", &times),
         ("scheduler-policy", &scheduler),

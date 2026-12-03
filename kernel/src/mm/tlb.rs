@@ -541,36 +541,25 @@ pub(in crate::mm) fn shoot_down(space: &AddressSpace, what: Shoot) {
 
     // Step (2): spin with interrupts enabled so this CPU keeps answering
     // interrupts, shootdowns, and `WAKEUP` IPIs while waiting for targets.
-    crate::crash::halt_if_stopping_elsewhere();
-    debug_assert!(
-        arch::irq::enabled() && arch::irq::depth() == 0,
-        "tlb::shoot_down waiting with interrupts off or a SpinLock held"
-    );
     wait_for_ipis(
         space,
         targets,
         sent,
         |cpu| ACKED[cpu].load(Ordering::Acquire) >= generation,
         send_shootdown,
-        |remaining, unsent, first, secs| {
-            if first {
-                warn!(target: "mm", "cpus {remaining:#x} haven't answered TLB shootdown within 2 s (unsent {unsent:#x}, still waiting)");
-            } else {
-                warn!(target: "mm", "cpus {remaining:#x} still haven't answered TLB shootdown after {secs} s (unsent {unsent:#x})");
-            }
-        },
+        "TLB shootdown",
     );
 }
 
 /// Wait with interrupts enabled for each target's acknowledgement or departure.
-/// Retry busy ICR sends, honor a remote crash, and report stalls without giving up.
+/// Retry busy ICR sends and report stalls without giving up.
 pub(in crate::mm) fn wait_for_ipis(
     space: &AddressSpace,
     targets: u64,
     mut sent: u64,
     done: impl Fn(usize) -> bool,
     send: impl Fn(usize) -> bool,
-    mut stalled: impl FnMut(u64, u64, bool, u64),
+    what: &str,
 ) {
     debug_assert!(arch::irq::enabled() && arch::irq::depth() == 0);
     let mut timer = WaitTimer::new();
@@ -592,7 +581,12 @@ pub(in crate::mm) fn wait_for_ipis(
             return;
         }
         if let Some((first, secs)) = timer.poll() {
-            stalled(remaining, remaining & !sent, first, secs);
+            let unsent = remaining & !sent;
+            if first {
+                warn!(target: "mm", "cpus {remaining:#x} haven't answered {what} within 2 s (unsent {unsent:#x}, still waiting)");
+            } else {
+                warn!(target: "mm", "cpus {remaining:#x} still haven't answered {what} after {secs} s (unsent {unsent:#x})");
+            }
         }
         core::hint::spin_loop();
     }

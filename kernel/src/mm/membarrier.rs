@@ -23,7 +23,7 @@ fn send(cpu: usize) -> bool {
 }
 
 /// Fence every CPU running `space`; no lock may be held and interrupts must be enabled.
-/// Switching away also completes a target, and switching in supplies its own barrier.
+/// The caller checks registration. Switching away also completes a target, and switching in supplies its own barrier.
 pub fn private_expedited(space: &AddressSpace) {
     let _ = barrier(space);
 }
@@ -54,24 +54,19 @@ fn barrier(space: &AddressSpace) -> u64 {
         sent,
         |cpu| MEMBARRIER_ACKS[cpu].load(Ordering::Acquire) != seen[cpu],
         send,
-        |remaining, unsent, first, secs| {
-            if first {
-                log::warn!(target: "mm", "cpus {remaining:#x} haven't answered membarrier within 2 s (unsent {unsent:#x}, still waiting)");
-            } else {
-                log::warn!(target: "mm", "cpus {remaining:#x} still haven't answered membarrier after {secs} s (unsent {unsent:#x})");
-            }
-        },
+        "membarrier",
     );
     fence(Ordering::SeqCst);
     targets
 }
 
 /// Run against a pinned remote worker; only a try with no remote context switch
-/// counts. Stop and join the worker on every result, including a failed syscall.
+/// counts. A call that exposes its target mask returns Some(mask); syscalls return
+/// None, with the acknowledgement checked either way. Stop and join the worker on every result, including a failed syscall.
 #[cfg(feature = "ktest")]
 pub(crate) fn check_remote_ack(
     space: alloc::sync::Arc<AddressSpace>,
-    mut call: impl FnMut() -> Result<u64, &'static str>,
+    mut call: impl FnMut() -> Result<Option<u64>, &'static str>,
 ) -> crate::ktest::TestResult {
     use crate::{kassert, sched};
     use alloc::sync::Arc;
@@ -103,7 +98,9 @@ pub(crate) fn check_remote_ack(
             let after = MEMBARRIER_ACKS[target].load(Ordering::Acquire);
             let active = space.active_mask();
             if switches == sched::switch_count(target) && active & bit != 0 {
-                kassert!(targets & bit != 0);
+                if let Some(targets) = targets {
+                    kassert!(targets & bit != 0);
+                }
                 if after.wrapping_sub(before) >= 1 {
                     return Ok(());
                 }
@@ -119,6 +116,6 @@ pub(crate) fn check_remote_ack(
 crate::ktest!(
     fn membarrier_targets_active_remote_cpu() {
         let space = alloc::sync::Arc::new(AddressSpace::new().map_err(|_| "new space")?);
-        check_remote_ack(space.clone(), || Ok(barrier(&space)))
+        check_remote_ack(space.clone(), || Ok(Some(barrier(&space))))
     }
 );
