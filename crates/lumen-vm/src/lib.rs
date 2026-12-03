@@ -326,6 +326,37 @@ impl Backing {
     }
 }
 
+/// Relationship of a [`Vma`] to the initial user stack reservation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackRole {
+    /// Ordinary non-stack mapping: charged in full and counted toward
+    /// `RLIMIT_DATA` when private and writable.
+    None,
+    /// `exec`-created user stack reservation (or a split piece kept in place):
+    /// charged only from `stack_committed` upward, excluded from `RLIMIT_DATA`,
+    /// and eligible for demand downward stack growth.
+    Reservation,
+    /// Pages moved out of a `Reservation` by `mremap`: charged in full,
+    /// excluded from `RLIMIT_DATA`, counted in `statm.data_stack`, never grown
+    /// downward, and coalesced only with other `Moved` VMAs.
+    Moved,
+}
+
+impl StackRole {
+    /// Whether this VMA is stack-typed (`Reservation` or `Moved`): excluded
+    /// from `RLIMIT_DATA` and counted in `statm.data_stack`.
+    #[inline]
+    pub const fn is_stack(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    #[inline]
+    const fn same_role(self, other: Self) -> bool {
+        // Derived PartialEq is not const-callable.
+        self as u8 == other as u8
+    }
+}
+
 /// A single non-empty, page-aligned virtual memory area `[start, end)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Vma {
@@ -334,12 +365,13 @@ pub struct Vma {
     pub end: u64,
     pub prot: Prot,
     pub backing: Backing,
-    /// Whether this VMA is (a split piece of) the `exec`-created user stack
-    /// reservation (charged by its committed low-water mark rather than its
-    /// full reservation, and excluded from `RLIMIT_DATA`). User `mmap`s placed
-    /// inside `[stack_bottom, USER_STACK_TOP)` have `is_stack == false`, never
-    /// coalesce with the stack reservation, and are charged in full.
-    pub is_stack: bool,
+    /// Stack relationship: [`StackRole::Reservation`] for (split pieces of) the
+    /// `exec`-created user stack reservation (charged from `stack_committed`
+    /// upward), [`StackRole::Moved`] for pages moved out of it by `mremap`
+    /// (charged in full, still excluded from `RLIMIT_DATA`), and
+    /// [`StackRole::None`] for every other mapping (including user `mmap`s
+    /// placed inside `[stack_bottom, USER_STACK_TOP)`).
+    pub stack: StackRole,
 }
 
 impl Vma {
@@ -371,7 +403,7 @@ impl Vma {
         }
         match self.backing.advance(sub_start - self.start) {
             Some(backing) => {
-                Some(Self { start: sub_start, end: sub_end, prot, backing, is_stack: self.is_stack, flags: self.flags })
+                Some(Self { start: sub_start, end: sub_end, prot, backing, stack: self.stack, flags: self.flags })
             }
             None => None,
         }
@@ -383,7 +415,7 @@ impl Vma {
         if self.start >= self.end
             || self.end != next.start
             || self.prot.0 != next.prot.0
-            || self.is_stack != next.is_stack
+            || !self.stack.same_role(next.stack)
             || self.flags.bits() != next.flags.bits()
         {
             return false;
@@ -469,26 +501,33 @@ impl StackBounds {
     pub const fn new(bottom: u64, committed: u64) -> Self {
         Self { bottom, committed }
     }
+
+    /// Whether `addr` is uncommitted stack reservation space; `addr` must lie in `vma`.
+    pub const fn uncommitted(self, vma: &Vma, addr: u64) -> bool {
+        matches!(vma.stack, StackRole::Reservation) && addr < self.committed
+    }
 }
 
 /// Linux v6.12 `is_data_mapping`: every private writable mapping that is not a
-/// stack counts against `RLIMIT_DATA` (anonymous and file-backed alike).
+/// stack (`StackRole::Reservation` or `StackRole::Moved`) counts against
+/// `RLIMIT_DATA` (anonymous and file-backed alike).
 #[inline]
-pub const fn is_data_mapping(prot: Prot, backing: Backing, is_stack: bool) -> bool {
-    prot.write() && !backing.is_shared() && !is_stack
+pub const fn is_data_mapping(prot: Prot, backing: Backing, stack: StackRole) -> bool {
+    prot.write() && !backing.is_shared() && !stack.is_stack()
 }
 
 /// Whether `vma` counts against `RLIMIT_DATA` (Linux v6.12 `is_data_mapping`).
 #[inline]
 pub const fn is_data_vma(vma: &Vma) -> bool {
-    is_data_mapping(vma.prot, vma.backing, vma.is_stack)
+    is_data_mapping(vma.prot, vma.backing, vma.stack)
 }
 
-/// First charged address of `vma`: for a stack reservation VMA, clamped up to
-/// `stack.committed`; for every other VMA, `vma.start`.
+/// First charged address of `vma`: for a stack reservation VMA
+/// (`StackRole::Reservation`), clamped up to `stack.committed`; for every other
+/// VMA (including `StackRole::Moved`), `vma.start`.
 #[inline]
 pub const fn charged_start(vma: &Vma, stack: StackBounds) -> u64 {
-    if vma.is_stack && stack.committed > vma.start { stack.committed } else { vma.start }
+    if stack.uncommitted(vma, vma.start) { stack.committed } else { vma.start }
 }
 
 /// Virtual bytes of `vma` charged to `RLIMIT_AS` and `/proc/<pid>/statm`:
@@ -600,8 +639,9 @@ impl VmaMap {
         if cursor >= USER_MIN && cursor - USER_MIN >= len { Some(cursor - len) } else { None }
     }
 
-    /// Total charged virtual bytes across every VMA in this table (stack VMAs
-    /// count only their committed extent `[stack.committed, USER_STACK_TOP)`).
+    /// Total charged virtual bytes: `StackRole::Reservation` VMAs count only
+    /// their committed extent `[stack.committed, USER_STACK_TOP)`; `Moved` and
+    /// every other VMA count their full length.
     pub fn total_bytes(&self, stack: StackBounds) -> u64 {
         self.vmas.values().fold(0u64, |acc, v| acc.saturating_add(vma_charged_len(v, stack)))
     }
@@ -671,17 +711,16 @@ impl VmaMap {
     }
 
     /// Enforce `RLIMIT_AS` and `RLIMIT_DATA` for growing or duplicating `vma`
-    /// by `grow_bytes` (page-aligned) in `mremap`, optionally replacing
-    /// `replace` (`MREMAP_FIXED`).
+    /// by `grow_bytes` (page-aligned) in `mremap`. FIXED callers must first
+    /// unmap the destination so its charge has already been released.
     pub fn check_mremap_growth(
         &self,
         limits: VmLimits,
         stack: StackBounds,
         vma: &Vma,
         grow_bytes: u64,
-        replace: Option<(u64, u64)>,
     ) -> Result<(), VmError> {
-        self.check_expand(limits, stack, grow_bytes, is_data_vma(vma), replace)
+        self.check_expand(limits, stack, grow_bytes, is_data_vma(vma), None)
     }
 
     /// Map a region of `len` bytes (rounded up to [`PAGE_SIZE`]) backed by
@@ -749,7 +788,7 @@ impl VmaMap {
             }
         };
 
-        let vma = Vma { flags: crate::VmaFlags::NONE, start, end, prot, backing, is_stack: false };
+        let vma = Vma { flags: crate::VmaFlags::NONE, start, end, prot, backing, stack: StackRole::None };
         self.check_expand(limits, stack, aligned_len, is_data_vma(&vma), replace)?;
         let unmapped = if replace.is_some() { self.unmap_range_unchecked(start, end) } else { Vec::new() };
         self.insert_and_merge(vma);
@@ -757,7 +796,7 @@ impl VmaMap {
     }
 
     /// Register the `exec`-created user stack reservation `[start, start + len)`
-    /// (`is_stack == true`). Refuses overlapping mappings with [`VmError::Exists`].
+    /// (`stack == StackRole::Reservation`). Refuses overlapping mappings with [`VmError::Exists`].
     pub fn map_stack(&mut self, start: u64, len: u64, prot: Prot) -> Result<u64, VmError> {
         if len == 0 {
             return Err(VmError::InvalidRange);
@@ -773,7 +812,7 @@ impl VmaMap {
             end,
             prot,
             backing: Backing::Anonymous,
-            is_stack: true,
+            stack: StackRole::Reservation,
         });
         Ok(start)
     }
@@ -879,7 +918,7 @@ impl VmaMap {
                 end: mid_end,
                 prot,
                 backing: vma.backing,
-                is_stack: vma.is_stack,
+                stack: vma.stack,
             };
             if is_data_vma(&new_vma) && !is_data_vma(&vma) {
                 added_data = added_data.saturating_add(mid_end - mid_start);
@@ -1301,7 +1340,7 @@ mod tests {
                     end: base + 4 * P,
                     prot: RW,
                     backing: ANON,
-                    is_stack: false
+                    stack: StackRole::None
                 },
                 Vma {
                     flags: crate::VmaFlags::NONE,
@@ -1309,7 +1348,7 @@ mod tests {
                     end: base + 8 * P,
                     prot: RX,
                     backing: ANON,
-                    is_stack: false
+                    stack: StackRole::None
                 },
             ]
         );
@@ -1323,7 +1362,7 @@ mod tests {
                     end: base + 2 * P,
                     prot: RW,
                     backing: ANON,
-                    is_stack: false
+                    stack: StackRole::None
                 },
                 Vma {
                     flags: crate::VmaFlags::NONE,
@@ -1331,7 +1370,7 @@ mod tests {
                     end: base + 8 * P,
                     prot: Prot::READ,
                     backing: ANON,
-                    is_stack: false
+                    stack: StackRole::None
                 },
                 Vma {
                     flags: crate::VmaFlags::NONE,
@@ -1339,7 +1378,7 @@ mod tests {
                     end: base + 10 * P,
                     prot: RX,
                     backing: ANON,
-                    is_stack: false
+                    stack: StackRole::None
                 },
             ]
         );
@@ -1379,7 +1418,7 @@ mod tests {
                 end: base + 5 * P,
                 prot: RW,
                 backing: ANON,
-                is_stack: false
+                stack: StackRole::None
             }]
         );
         assert_eq!(map.len(), 2);
@@ -1401,7 +1440,7 @@ mod tests {
                     end: base + 3 * P,
                     prot: RW,
                     backing: ANON,
-                    is_stack: false
+                    stack: StackRole::None
                 },
                 Vma {
                     flags: crate::VmaFlags::NONE,
@@ -1409,7 +1448,7 @@ mod tests {
                     end: base + 6 * P,
                     prot: RW,
                     backing: ANON,
-                    is_stack: false
+                    stack: StackRole::None
                 },
             ]
         );
@@ -1481,7 +1520,14 @@ mod tests {
         assert_eq!(brk.mapped_end(), init + P);
         assert_eq!(
             map.find(init).unwrap(),
-            &Vma { flags: crate::VmaFlags::NONE, start: init, end: init + P, prot: RW, backing: ANON, is_stack: false }
+            &Vma {
+                flags: crate::VmaFlags::NONE,
+                start: init,
+                end: init + P,
+                prot: RW,
+                backing: ANON,
+                stack: StackRole::None
+            }
         );
 
         // Grow within same page -> no new VMA change.
@@ -1523,7 +1569,7 @@ mod tests {
                 end: init + 4 * P,
                 prot: RW,
                 backing: ANON,
-                is_stack: false
+                stack: StackRole::None
             }]
         );
         assert_eq!(brk.mapped_end(), init + 2 * P);
@@ -1548,7 +1594,7 @@ mod tests {
                 end: init + 2 * P,
                 prot: RW,
                 backing: ANON,
-                is_stack: false
+                stack: StackRole::None
             }]
         );
         assert_eq!(brk.mapped_end(), init);
@@ -1617,7 +1663,7 @@ mod tests {
                                 end: e,
                                 prot,
                                 backing: ANON,
-                                is_stack: false,
+                                stack: StackRole::None,
                             });
                         }
                     }
@@ -1788,7 +1834,7 @@ mod tests {
                 end: base + 5 * P,
                 prot: RW,
                 backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_3000, shared: true, may_write: true }),
-                is_stack: false,
+                stack: StackRole::None,
             }]
         );
         assert_eq!(
@@ -1800,7 +1846,7 @@ mod tests {
                     end: base + 3 * P,
                     prot: RW,
                     backing: Backing::File(fm),
-                    is_stack: false
+                    stack: StackRole::None
                 },
                 Vma {
                     flags: VmaFlags::NONE,
@@ -1808,7 +1854,7 @@ mod tests {
                     end: base + 8 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
-                    is_stack: false,
+                    stack: StackRole::None,
                 },
             ]
         );
@@ -1824,7 +1870,7 @@ mod tests {
                     end: base + 3 * P,
                     prot: RW,
                     backing: Backing::File(fm),
-                    is_stack: false
+                    stack: StackRole::None
                 },
                 Vma {
                     flags: VmaFlags::NONE,
@@ -1832,7 +1878,7 @@ mod tests {
                     end: base + 6 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
-                    is_stack: false,
+                    stack: StackRole::None,
                 },
                 Vma {
                     flags: VmaFlags::NONE,
@@ -1840,7 +1886,7 @@ mod tests {
                     end: base + 7 * P,
                     prot: Prot::READ,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_6000, shared: true, may_write: true }),
-                    is_stack: false,
+                    stack: StackRole::None,
                 },
                 Vma {
                     flags: VmaFlags::NONE,
@@ -1848,7 +1894,7 @@ mod tests {
                     end: base + 8 * P,
                     prot: RW,
                     backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_7000, shared: true, may_write: true }),
-                    is_stack: false,
+                    stack: StackRole::None,
                 },
             ]
         );
@@ -1864,7 +1910,7 @@ mod tests {
                 end: base + 8 * P,
                 prot: RW,
                 backing: Backing::File(FileMapping { file_id: 7, offset: 0x1_5000, shared: true, may_write: true }),
-                is_stack: false,
+                stack: StackRole::None,
             }
         );
 
@@ -1882,7 +1928,7 @@ mod tests {
                 shared: false,
                 may_write: true,
             }),
-            is_stack: false,
+            stack: StackRole::None,
         };
         assert_eq!(max_vma.subrange(base + P, base + 2 * P, Prot::READ), None);
         assert_invariants(&map);
@@ -1909,7 +1955,7 @@ mod tests {
                 end: base + 6 * P,
                 prot: Prot::READ,
                 backing: Backing::File(fm(1, 0x0, true, false)),
-                is_stack: false
+                stack: StackRole::None
             }
         );
 
@@ -1937,7 +1983,7 @@ mod tests {
             end: base + 2 * P,
             prot: Prot::READ,
             backing: Backing::File(fm(1, u64::MAX - P + 1, false, true)),
-            is_stack: false,
+            stack: StackRole::None,
         };
         let b = Vma {
             flags: VmaFlags::NONE,
@@ -1945,7 +1991,7 @@ mod tests {
             end: base + 3 * P,
             prot: Prot::READ,
             backing: Backing::File(fm(1, 0, false, true)),
-            is_stack: false,
+            stack: StackRole::None,
         };
         assert!(!a.can_merge_with(&b));
         assert_invariants(&map);
@@ -2002,7 +2048,7 @@ mod tests {
                 end: base + 4 * P,
                 prot: RW,
                 backing: Backing::File(FileMapping { file_id: 21, offset: 0x1_2000, shared: false, may_write: true }),
-                is_stack: false,
+                stack: StackRole::None,
             }]
         );
         assert_eq!(
@@ -2014,7 +2060,7 @@ mod tests {
                     end: base + 2 * P,
                     prot: RW,
                     backing: Backing::File(fm),
-                    is_stack: false
+                    stack: StackRole::None
                 },
                 Vma {
                     flags: crate::VmaFlags::NONE,
@@ -2022,7 +2068,7 @@ mod tests {
                     end: base + 4 * P,
                     prot: RW,
                     backing: ANON,
-                    is_stack: false
+                    stack: StackRole::None
                 },
                 Vma {
                     flags: VmaFlags::NONE,
@@ -2035,7 +2081,7 @@ mod tests {
                         shared: false,
                         may_write: true,
                     }),
-                    is_stack: false,
+                    stack: StackRole::None,
                 },
             ]
         );
@@ -2051,7 +2097,7 @@ mod tests {
                 end: base + 4 * P,
                 prot: RW,
                 backing: ANON,
-                is_stack: false
+                stack: StackRole::None
             }]
         );
         assert_eq!(map.len(), 1);
@@ -2063,7 +2109,7 @@ mod tests {
                 end: base + 6 * P,
                 prot: RW,
                 backing: Backing::File(fm),
-                is_stack: false
+                stack: StackRole::None
             }
         );
         assert_invariants(&map);
@@ -2153,7 +2199,7 @@ mod tests {
                                 end: e,
                                 prot,
                                 backing: to_vma_backing(pb),
-                                is_stack: false,
+                                stack: StackRole::None,
                             });
                         }
                         prev_pb = Some((prot, pb));
@@ -2412,9 +2458,9 @@ mod tests {
         assert_eq!(map.data_bytes(), 3 * P);
         // mremap growth helper refuses growing a data mapping past RLIMIT_DATA, allows non-data.
         let pf_vma = *map.find(pf.start).unwrap();
-        assert_eq!(map.check_mremap_growth(data_limit, stack, &pf_vma, P, None), Err(VmError::NoMem));
+        assert_eq!(map.check_mremap_growth(data_limit, stack, &pf_vma, P), Err(VmError::NoMem));
         // Replacing existing 1P VMA `pa` while growing `pf` by 1P has net_add = 0 -> allowed.
-        assert_eq!(map.check_mremap_growth(data_limit, stack, &pf_vma, P, Some((pa.start, pa.end))), Ok(()));
+        assert_eq!(map.check_expand(data_limit, stack, P, is_data_vma(&pf_vma), Some((pa.start, pa.end))), Ok(()));
         // Valgrind workaround: soft=0, hard=4P allows mmap up to 4P (current 3P + 1P), refuses 5P.
         let vg_limit = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 0, rlimit_data_max: 4 * P };
         assert_eq!(map.check_expand(vg_limit, stack, P, true, None), Ok(()));
@@ -2486,9 +2532,9 @@ mod tests {
         let zero_headroom = VmLimits { rlimit_as: 3 * P, ..VmLimits::UNLIMITED };
         assert_eq!(map.map_with_limits(MapPlace::Fixed(deep), P, RW, ANON, zero_headroom, stack), Err(VmError::NoMem));
         map.map_with_limits(MapPlace::Fixed(deep), P, RW, ANON, small_as, stack).unwrap();
-        assert!(!map.find(deep).unwrap().is_stack);
-        assert!(map.find(stack_bottom).unwrap().is_stack);
-        assert!(map.find(deep + P).unwrap().is_stack);
+        assert_eq!(map.find(deep).unwrap().stack, StackRole::None);
+        assert_eq!(map.find(stack_bottom).unwrap().stack, StackRole::Reservation);
+        assert_eq!(map.find(deep + P).unwrap().stack, StackRole::Reservation);
         assert_eq!(map.total_bytes(stack), 4 * P);
         assert_eq!(map.data_bytes(), P);
         map.unmap(deep, P).unwrap();

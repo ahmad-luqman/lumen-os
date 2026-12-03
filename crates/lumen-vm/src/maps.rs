@@ -301,7 +301,9 @@ mod tests {
     use std::vec::Vec;
 
     use super::*;
-    use crate::{Brk, FileMapping, MapPlace, PAGE_SIZE, USER_MAX, USER_MIN, USER_STACK_BOTTOM, USER_STACK_TOP, VmaMap};
+    use crate::{
+        Brk, FileMapping, MapPlace, PAGE_SIZE, StackRole, USER_MAX, USER_MIN, USER_STACK_BOTTOM, USER_STACK_TOP, VmaMap,
+    };
 
     fn write_maps<'a, 'n, F, I, R>(
         out: &mut Vec<u8>,
@@ -329,7 +331,7 @@ mod tests {
         let vmas = [
             anon(0x10000, 0x11000, RW),
             Vma {
-                is_stack: false,
+                stack: StackRole::None,
                 flags: crate::VmaFlags::NONE,
                 start: 0x12000,
                 end: 0x13000,
@@ -337,7 +339,7 @@ mod tests {
                 backing: Backing::SharedAnon { object_id: 1, offset: 0 },
             },
             Vma {
-                is_stack: false,
+                stack: StackRole::None,
                 flags: crate::VmaFlags::NONE,
                 start: 0x14000,
                 end: 0x15000,
@@ -359,7 +361,7 @@ mod tests {
             end: USER_STACK_TOP,
             prot: RW,
             backing: Backing::SharedAnon { object_id: 1, offset: 0 },
-            is_stack: true,
+            stack: StackRole::Reservation,
         };
         let line = maps([&stack], &LAYOUT);
         assert!(line.contains(" rw-s 00000000 00:00 0"));
@@ -381,7 +383,7 @@ mod tests {
     }
 
     fn anon(start: u64, end: u64, prot: Prot) -> Vma {
-        Vma { is_stack: false, flags: crate::VmaFlags::NONE, start, end, prot, backing: Backing::Anonymous }
+        Vma { stack: StackRole::None, flags: crate::VmaFlags::NONE, start, end, prot, backing: Backing::Anonymous }
     }
 
     fn file(start: u64, end: u64, prot: Prot, offset: u64, shared: bool) -> Vma {
@@ -390,7 +392,7 @@ mod tests {
 
     fn file_id(file_id: u64, start: u64, end: u64, prot: Prot, offset: u64, shared: bool) -> Vma {
         let fm = FileMapping { file_id, offset, shared, may_write: !shared };
-        Vma { is_stack: false, flags: crate::VmaFlags::NONE, start, end, prot, backing: Backing::File(fm) }
+        Vma { stack: StackRole::None, flags: crate::VmaFlags::NONE, start, end, prot, backing: Backing::File(fm) }
     }
 
     /// Files 7 and 1 resolve; any other id to nothing.

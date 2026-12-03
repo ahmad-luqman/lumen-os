@@ -776,6 +776,12 @@ pub struct Process {
     fs: SpinLock<Option<Arc<FsState>>>,
     /// Its signal dispositions, and each thread's mask.
     signal: SpinLock<SignalState>,
+    /// Lock-free mirror of the soft `RLIMIT_AS` (`u64::MAX` for unlimited),
+    /// initialized from the `SignalState` passed to `Process::new`, then
+    /// published under `signal` in `inherit_signals` and `rlimit_checked`
+    /// so demand stack-growth faults read the faulting process's limit before
+    /// taking `AddressSpace` Lock 1.
+    rlimit_as_soft: AtomicU64,
     /// The executable's canonical byte path for `/proc/<pid>/exe`, when known.
     /// A snapshot: subsequent renames can leave it stale.
     exe_path: SpinLock<Option<Arc<[u8]>>>,
@@ -854,6 +860,7 @@ impl Process {
         allow_test_syscalls: bool,
         exe_path: Option<Arc<[u8]>>,
     ) -> Self {
+        let rlimit_as_soft = AtomicU64::new(signal.rlimits.get(RlimitKind::As).soft());
         Self {
             pid: AtomicU32::new(0),
             mm: SpinLock::new(mm),
@@ -861,6 +868,7 @@ impl Process {
             files_access: FilesAccess::new(),
             fs: SpinLock::new(fs),
             signal: SpinLock::new(signal),
+            rlimit_as_soft,
             exe_path: SpinLock::new(exe_path),
             groups: SpinLock::new(Groups::new(Vec::new())),
             usage_slot: NEXT_USAGE_SLOT.fetch_add(1, Ordering::Relaxed),
@@ -885,6 +893,11 @@ impl Process {
             stop_wait: sched::WaitQueue::new(),
             vfork_done: SpinLock::new(None),
         }
+    }
+
+    /// Publish the soft RLIMIT_AS from `sig`; call with `signal` held.
+    fn publish_rlimit_as(&self, sig: &SignalState) {
+        self.rlimit_as_soft.store(sig.rlimits.get(RlimitKind::As).soft(), Ordering::Release);
     }
 
     /// Store its pid, once: panics if it already has one.
@@ -921,14 +934,19 @@ impl Process {
     /// Read or atomically replace one per-process resource limit, enforcing
     /// that raising the hard limit requires root (`is_root`, else `EPERM`).
     pub fn rlimit_checked(&self, kind: RlimitKind, new: Option<Rlimit>, is_root: bool) -> Result<Rlimit, u32> {
-        let old = self.signal.lock().rlimits.exchange(kind, new, is_root)?;
-        if kind == RlimitKind::As
-            && let Some(new) = new
-            && let Some(mm) = self.address_space()
-        {
-            mm.set_rlimit_as(new.soft());
+        let mut sig = self.signal.lock();
+        let old = sig.rlimits.exchange(kind, new, is_root)?;
+        if kind == RlimitKind::As && new.is_some() {
+            self.publish_rlimit_as(&sig);
         }
         Ok(old)
+    }
+
+    /// Fault-path-only lock-free mirror of soft `RLIMIT_AS` (`u64::MAX` for
+    /// unlimited), for demand stack-growth checks before Lock 1.
+    #[inline]
+    fn rlimit_as_soft(&self) -> u64 {
+        self.rlimit_as_soft.load(Ordering::Acquire)
     }
 
     /// Snapshot `RLIMIT_AS` and `RLIMIT_DATA` for virtual-memory growth checks.
@@ -1117,7 +1135,9 @@ impl Process {
     }
 
     fn inherit_signals(&self, parent: &SignalState) {
-        *self.signal.lock() = parent.fork_copy();
+        let mut sig = self.signal.lock();
+        *sig = parent.fork_copy();
+        self.publish_rlimit_as(&sig);
     }
 
     /// Publish a child state change before waking every waiter. The tree
@@ -1781,6 +1801,15 @@ pub fn current_thread() -> Arc<UserThread> {
 /// The current thread's process (see [`current_thread`]).
 pub fn current_process() -> Arc<Process> {
     Arc::clone(current_thread().process())
+}
+
+/// Demand stack-growth policy for the current thread's page fault: reads the
+/// current Linux process's lock-free soft `RLIMIT_AS` mirror before Lock 1, or
+/// returns unlimited (`u64::MAX`) when there is no current Linux thread
+/// (kernel threads and bare ktest threads).
+pub fn current_stack_growth() -> crate::mm::user_vm::StackGrowth {
+    let rlimit_as = try_current_thread().map_or(u64::MAX, |t| t.process().rlimit_as_soft());
+    crate::mm::user_vm::StackGrowth::Allow { rlimit_as }
 }
 
 /// The process `pid`, live or a zombie, while `PROCS` holds it.
@@ -4729,8 +4758,14 @@ crate::ktest!(
 /// Link a real child behind its start gate, sharing the fixture's VM.
 #[cfg(feature = "ktest")]
 fn ktest_fork_child(run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedChild), &'static str> {
+    ktest_fork_child_with(general::CLONE_VM | general::SIGCHLD, run)
+}
+
+/// As `ktest_fork_child`, with explicit clone `flags`.
+#[cfg(feature = "ktest")]
+fn ktest_fork_child_with(flags: u32, run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedChild), &'static str> {
     let caller = current_thread();
-    let request = clone_flags(general::CLONE_VM | general::SIGCHLD, 0).unwrap();
+    let request = clone_flags(flags, 0).unwrap();
     let new = Process::copy_for_fork(caller.process(), request.bits()).map_err(|_| "copy child")?;
     let child = Arc::new(UserThread::new(Arc::clone(&new.process)));
     let parked = ParkedChild::spawn("signal-child", new.process.address_space().unwrap(), Arc::clone(&child), 0, run)
@@ -4754,9 +4789,18 @@ pub(crate) fn ktest_reap(pid: u32, handle: sched::JoinHandle) -> Result<i32, &'s
 pub(crate) fn in_test_child(
     f: impl FnOnce(u32) -> crate::ktest::TestResult + Send + 'static,
 ) -> crate::ktest::TestResult {
+    in_test_child_with(general::CLONE_VM | general::SIGCHLD, f)
+}
+
+/// As `in_test_child`, with explicit clone `flags`.
+#[cfg(feature = "ktest")]
+fn in_test_child_with(
+    flags: u32,
+    f: impl FnOnce(u32) -> crate::ktest::TestResult + Send + 'static,
+) -> crate::ktest::TestResult {
     let result = Arc::new(SpinLock::new(None));
     let out = Arc::clone(&result);
-    let (pid, parked) = ktest_fork_child(move || {
+    let (pid, parked) = ktest_fork_child_with(flags, move || {
         let value = f(current_process().pid());
         record_thread_exit(UserExit::Exited(0));
         let _ = take_current();
@@ -6247,6 +6291,72 @@ crate::ktest!(
             kassert!(zombie.ok_or("zombie snapshot")?.zombie);
             kassert_eq!(reaped, None);
             kassert_eq!((report.status().word(), second_status, shared_status), (0, 0, 0));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn rlimit_as_stack_growth_is_per_clone_vm_process() {
+        use crate::mm::user_vm::{FaultResult, StackGrowth};
+        use crate::user::copy_to_user;
+        use crate::{kassert, kassert_eq};
+        const P: u64 = lumen_vm::PAGE_SIZE;
+        const FAULT_USER_WRITE: u64 = (1 << 1) | (1 << 2);
+
+        // Outside any Linux process (bare kernel thread), stack growth is unlimited.
+        kassert_eq!(current_stack_growth(), StackGrowth::Allow { rlimit_as: u64::MAX });
+
+        in_test_process(|_| -> crate::ktest::TestResult {
+            let parent_space = current_process().address_space().ok_or("parent space")?;
+            let (_bottom, committed) = parent_space.install_test_stack(8, 2)?;
+            let target_page = committed - P;
+            let base_pages = parent_space.statm().size;
+            let base_bytes = base_pages * P;
+
+            let shared_space = Arc::clone(&parent_space);
+            in_test_child(move |_| {
+                let my_space = current_process().address_space().ok_or("child space")?;
+                kassert!(Arc::ptr_eq(&shared_space, &my_space));
+                // 1. Set the child's RLIMIT_AS through setrlimit to the
+                //    shared space's current statm size in bytes.
+                let mut raw = [0u8; 16];
+                raw[0..8].copy_from_slice(&base_bytes.to_le_bytes());
+                raw[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+                let rlim_va = KTEST_USER_VA + 256;
+                copy_to_user(rlim_va, &raw).map_err(|_| "write rlimit")?;
+                kassert_eq!(hazard_call(general::__NR_setrlimit, u64::from(general::RLIMIT_AS), rlim_va, 0, 0), 0);
+                kassert_eq!(current_stack_growth(), StackGrowth::Allow { rlimit_as: base_bytes });
+
+                // 2. The direct policy and the real #PF user-copy fixup both
+                //    refuse growth below stack_committed at this limit.
+                kassert_eq!(
+                    my_space.handle_page_fault_with(target_page, FAULT_USER_WRITE, current_stack_growth()),
+                    FaultResult::Invalid
+                );
+                kassert!(copy_to_user(target_page, b"x").is_err());
+                kassert_eq!(my_space.statm().size, base_pages);
+
+                // 3. A forked child inherits the limited process's mirror.
+                in_test_child_with(general::SIGCHLD, move |_| {
+                    kassert_eq!(current_stack_growth(), StackGrowth::Allow { rlimit_as: base_bytes });
+                    let gc_space = current_process().address_space().ok_or("gc space")?;
+                    kassert_eq!(
+                        gc_space.handle_page_fault_with(target_page, FAULT_USER_WRITE, current_stack_growth()),
+                        FaultResult::Invalid
+                    );
+                    Ok(())
+                })
+            })?;
+
+            // 4. The parent keeps its unlimited RLIMIT_AS and succeeds on the same page.
+            kassert_eq!(current_stack_growth(), StackGrowth::Allow { rlimit_as: u64::MAX });
+            copy_to_user(target_page, b"x").map_err(|_| "parent user copy growth")?;
+            kassert_eq!(
+                parent_space.handle_page_fault_with(target_page, FAULT_USER_WRITE, current_stack_growth()),
+                FaultResult::Resolved
+            );
+            kassert_eq!(parent_space.statm().size, base_pages + 1);
             Ok(())
         })?
     }

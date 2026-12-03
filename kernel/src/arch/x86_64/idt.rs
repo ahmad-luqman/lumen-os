@@ -814,7 +814,9 @@ fn dispatch(frame: &mut TrapFrame) {
                 // `AddressSpace`. Drop `Arc<AddressSpace>` before step 4 so a
                 // fatal unwind never leaks a reference.
                 let fault = if in_user_range {
-                    crate::sched::current_address_space().map(|space| space.handle_page_fault(cr2, frame.error_code))
+                    let growth = crate::linux::process::current_stack_growth();
+                    crate::sched::current_address_space()
+                        .map(|space| space.handle_page_fault_with(cr2, frame.error_code, growth))
                 } else {
                     None
                 };

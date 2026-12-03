@@ -24,10 +24,17 @@ impl VmaFlags {
 
 impl VmaMap {
     /// Replace a mapped range with the same backing and flags at `dest`.
-    /// Looks up the live source and validates single-VMA coverage and offsets
-    /// before mutation. The caller retires replaced PTEs.
-    pub fn remap_to(&mut self, old_start: u64, old_len: u64, dest: u64, new_len: u64) -> Result<Vec<Vma>, VmError> {
-        let mapped = self.validate_remap(old_start, old_len, dest, new_len)?;
+    /// Looks up the live source and validates single-VMA coverage, committed
+    /// stack bounds, and offsets before mutation. The caller retires replaced PTEs.
+    pub fn remap_to(
+        &mut self,
+        old_start: u64,
+        old_len: u64,
+        dest: u64,
+        new_len: u64,
+        stack: StackBounds,
+    ) -> Result<Vec<Vma>, VmError> {
+        let mapped = self.validate_remap(old_start, old_len, dest, new_len, stack)?;
         let end = mapped.end;
         if old_len != 0 {
             self.unmap(old_start, old_len)?;
@@ -37,9 +44,25 @@ impl VmaMap {
         Ok(replaced)
     }
     /// Validate a remap without cloning or mutating the VMA tree.
-    pub fn validate_remap(&self, old_start: u64, old_len: u64, dest: u64, new_len: u64) -> Result<Vma, VmError> {
+    ///
+    /// Moving pages out of a [`StackRole::Reservation`] VMA to a different
+    /// address marks the destination [`StackRole::Moved`]; an in-place resize
+    /// (`dest == old_start`) retains [`StackRole::Reservation`]. Uncommitted
+    /// reservation pages (`old_start < stack.committed`) are refused with
+    /// [`VmError::InvalidRange`].
+    pub fn validate_remap(
+        &self,
+        old_start: u64,
+        old_len: u64,
+        dest: u64,
+        new_len: u64,
+        stack: StackBounds,
+    ) -> Result<Vma, VmError> {
         validate_user_range(dest, new_len)?;
         let source = *self.find(old_start).ok_or(VmError::InvalidRange)?;
+        if stack.uncommitted(&source, old_start) {
+            return Err(VmError::InvalidRange);
+        }
         let delta = old_start.checked_sub(source.start).ok_or(VmError::InvalidRange)?;
         if old_start >= source.end || old_start.checked_add(old_len).is_none_or(|end| end > source.end) {
             return Err(VmError::InvalidRange);
@@ -48,19 +71,24 @@ impl VmaMap {
         if let Some(offset) = backing.offset() {
             offset.checked_add(new_len).ok_or(VmError::InvalidRange)?;
         }
-        Ok(Vma {
-            start: dest,
-            end: dest + new_len,
-            prot: source.prot,
-            backing,
-            flags: source.flags,
-            is_stack: source.is_stack,
-        })
+        let role = match source.stack {
+            StackRole::None => StackRole::None,
+            StackRole::Reservation if dest == old_start => StackRole::Reservation,
+            StackRole::Reservation | StackRole::Moved => StackRole::Moved,
+        };
+        Ok(Vma { start: dest, end: dest + new_len, prot: source.prot, backing, flags: source.flags, stack: role })
     }
     /// Commit a validated remap without cloning the tree or allocating range lists.
     /// B-tree node insertion still uses the allocator's infallible API.
-    pub fn remap_in_place(&mut self, old: u64, old_len: u64, dest: u64, new_len: u64) -> Result<(), VmError> {
-        let mapped = self.validate_remap(old, old_len, dest, new_len)?;
+    pub fn remap_in_place(
+        &mut self,
+        old: u64,
+        old_len: u64,
+        dest: u64,
+        new_len: u64,
+        stack: StackBounds,
+    ) -> Result<(), VmError> {
+        let mapped = self.validate_remap(old, old_len, dest, new_len, stack)?;
         if old_len != 0 {
             self.unmap_discard(old, old_len)?;
         }
@@ -149,21 +177,117 @@ mod tests {
         let mut map = VmaMap::new();
         let a = USER_STACK_BOTTOM;
         let p = PAGE_SIZE;
-        map.map_stack(a, 3 * p, Prot::READ).unwrap();
+        let stack = StackBounds::new(a, a);
+        map.map_stack(a, 3 * p, Prot::READ | Prot::WRITE).unwrap();
         map.set_flag(a + p, p, VmaFlags::LOCKED, true).unwrap();
         assert_eq!(map.iter().count(), 3);
-        assert!(map.iter().all(|v| v.is_stack));
+        assert!(map.iter().all(|v| v.stack == StackRole::Reservation));
         let middle = *map.find(a + p).unwrap();
         assert!(middle.flags.contains(VmaFlags::LOCKED));
-        let ordinary = Vma { is_stack: false, ..*map.find(a + 2 * p).unwrap() };
+        let ordinary = Vma { stack: StackRole::None, ..*map.find(a + 2 * p).unwrap() };
         assert!(!map.find(a).unwrap().can_merge_with(&Vma { start: a + p, end: a + 2 * p, ..ordinary }));
-        map.remap_to(a + p, p, USER_MIN, p).unwrap();
+        map.remap_to(a + p, p, USER_MIN, p, stack).unwrap();
         let moved = map.find(USER_MIN).unwrap();
-        assert!(moved.is_stack && moved.flags.contains(VmaFlags::LOCKED));
+        assert_eq!(moved.stack, StackRole::Moved);
+        assert!(moved.flags.contains(VmaFlags::LOCKED));
+        assert!(!is_data_vma(moved));
         let child = map.fork_map();
-        assert!(child.find(USER_MIN).unwrap().is_stack);
+        assert_eq!(child.find(USER_MIN).unwrap().stack, StackRole::Moved);
         assert!(!child.find(USER_MIN).unwrap().flags.contains(VmaFlags::LOCKED));
         assert!(map.find(USER_MIN).unwrap().flags.contains(VmaFlags::LOCKED));
+    }
+
+    #[test]
+    fn uncommitted_stack_boundary_and_roles() {
+        let mut map = VmaMap::new();
+        let committed = USER_STACK_TOP - 2 * PAGE_SIZE;
+        let bottom = committed - 2 * PAGE_SIZE;
+        let stack = StackBounds::new(bottom, committed);
+        map.map_stack(bottom, 4 * PAGE_SIZE, Prot::READ | Prot::WRITE).unwrap();
+        let reservation = *map.find(bottom).unwrap();
+        assert!(stack.uncommitted(&reservation, committed - PAGE_SIZE));
+        assert!(!stack.uncommitted(&reservation, committed));
+        assert!(!stack.uncommitted(&reservation, committed + PAGE_SIZE));
+        for role in [StackRole::None, StackRole::Moved] {
+            assert!(!stack.uncommitted(&Vma { stack: role, ..reservation }, bottom));
+        }
+    }
+
+    #[test]
+    fn moved_stack_repro_keeps_total_bytes_and_stack_roles() {
+        let mut map = VmaMap::new();
+        let p = PAGE_SIZE;
+        let bottom = USER_STACK_TOP - 256 * p;
+        let committed = USER_STACK_TOP - 32 * p; // 128 KiB = 131072 bytes
+        let stack = StackBounds::new(bottom, committed);
+        let rw = Prot::READ | Prot::WRITE;
+        map.map_stack(bottom, 256 * p, rw).unwrap();
+        assert_eq!(map.total_bytes(stack), 131_072);
+        assert_eq!(map.data_bytes(), 0);
+
+        // Moving one uncommitted reservation page is refused and leaves the map unchanged.
+        let before = map.clone();
+        assert_eq!(map.remap_to(committed - p, p, USER_MIN, p, stack), Err(VmError::InvalidRange));
+        assert_eq!(map.remap_in_place(committed - p, p, committed - p, p, stack), Err(VmError::InvalidRange));
+        assert_eq!(map, before);
+
+        // Moving one committed stack page drops Reservation -> Moved, keeping total_bytes at 131072.
+        let src = committed;
+        map.remap_to(src, p, USER_MIN, p, stack).unwrap();
+        let moved = *map.find(USER_MIN).unwrap();
+        assert_eq!(moved.stack, StackRole::Moved);
+        assert!(!is_data_vma(&moved));
+        assert_eq!(map.total_bytes(stack), 131_072);
+        assert_eq!(map.data_bytes(), 0);
+
+        // mprotect preview treats Moved as non-data even under 0 RLIMIT_DATA.
+        let zero_data = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 0, rlimit_data_max: 0 };
+        map.protect_with_limits(USER_MIN, p, Prot::READ, zero_data, stack).unwrap();
+        map.protect_with_limits(USER_MIN, p, rw, zero_data, stack).unwrap();
+        assert_eq!(map.data_bytes(), 0);
+
+        // Fork preserves Moved and full accounting.
+        let child = map.fork_map();
+        assert_eq!(child.find(USER_MIN).unwrap().stack, StackRole::Moved);
+        assert_eq!(child.total_bytes(stack), 131_072);
+        assert_eq!(child.data_bytes(), 0);
+
+        // Moving a Moved VMA back into the stack reservation stays Moved and never merges with Reservation.
+        let back = committed - 4 * p;
+        map.remap_to(USER_MIN, p, back, p, stack).unwrap();
+        let returned = map.find(back).unwrap();
+        assert_eq!(returned.stack, StackRole::Moved);
+        assert_eq!(returned.len(), p);
+        assert_eq!(map.find(back - p).unwrap().stack, StackRole::Reservation);
+        assert_eq!(map.find(back + p).unwrap().stack, StackRole::Reservation);
+        assert_eq!(map.total_bytes(stack), 131_072);
+
+        // Moved merges with adjacent Moved, never with Reservation or None.
+        let src2 = USER_STACK_TOP - 4 * p;
+        map.remap_to(src2, p, back + p, p, stack).unwrap();
+        let merged = map.find(back).unwrap();
+        assert_eq!(merged.stack, StackRole::Moved);
+        assert_eq!(merged.len(), 2 * p);
+        assert_eq!(map.total_bytes(stack), 131_072);
+
+        // In-place resize (`dest == old`) of a committed Reservation piece keeps Reservation.
+        let tail = USER_STACK_TOP - p;
+        map.remap_in_place(tail, p, tail, p, stack).unwrap();
+        assert_eq!(map.find(tail).unwrap().stack, StackRole::Reservation);
+        // Shrink a committed Reservation piece in place: stays Reservation.
+        let res_chunk = USER_STACK_TOP - 8 * p;
+        map.remap_in_place(res_chunk, 2 * p, res_chunk, p, stack).unwrap();
+        assert_eq!(map.find(res_chunk).unwrap().stack, StackRole::Reservation);
+
+        // A moved ordinary heap/anon mapping stays StackRole::None and never merges with Moved.
+        let heap = USER_MIN + 16 * p;
+        map.map_anon(MapPlace::Fixed(heap), p, rw).unwrap();
+        assert_eq!(map.find(heap).unwrap().stack, StackRole::None);
+        map.remap_to(heap, p, back + 2 * p, p, stack).unwrap();
+        let moved_heap = map.find(back + 2 * p).unwrap();
+        assert_eq!(moved_heap.stack, StackRole::None);
+        assert_eq!(moved_heap.len(), p);
+        assert_eq!(map.find(back).unwrap().len(), 2 * p);
     }
 
     #[test]
@@ -202,7 +326,7 @@ mod tests {
         map.map_file(MapPlace::Fixed(a), 4 * PAGE_SIZE, Prot::READ, file).unwrap();
         map.set_flag(a, 4 * PAGE_SIZE, VmaFlags::LOCKED, true).unwrap();
         map.map_fixed_noreplace(b, 4 * PAGE_SIZE, Prot::READ).unwrap();
-        let removed = map.remap_to(a + PAGE_SIZE, 2 * PAGE_SIZE, b + PAGE_SIZE, PAGE_SIZE).unwrap();
+        let removed = map.remap_to(a + PAGE_SIZE, 2 * PAGE_SIZE, b + PAGE_SIZE, PAGE_SIZE, StackBounds::EMPTY).unwrap();
         assert_eq!(removed.len(), 1);
         assert_eq!((removed[0].start, removed[0].end), (b + PAGE_SIZE, b + 2 * PAGE_SIZE));
         assert!(map.find(a + PAGE_SIZE).is_none());
@@ -215,12 +339,12 @@ mod tests {
         assert!(moved.flags.contains(VmaFlags::LOCKED));
         assert_eq!(map.locked_bytes(), 3 * PAGE_SIZE);
         let source = *moved;
-        map.remap_in_place(source.start, 0, b + 8 * PAGE_SIZE, PAGE_SIZE).unwrap();
+        map.remap_in_place(source.start, 0, b + 8 * PAGE_SIZE, PAGE_SIZE, StackBounds::EMPTY).unwrap();
         assert_eq!(map.find(source.start), Some(&source));
         assert_eq!(map.find(b + 8 * PAGE_SIZE).unwrap().backing, source.backing);
         let before = map.clone();
         assert_eq!(
-            map.remap_in_place(source.start + 4 * PAGE_SIZE, PAGE_SIZE, b, PAGE_SIZE),
+            map.remap_in_place(source.start + 4 * PAGE_SIZE, PAGE_SIZE, b, PAGE_SIZE, StackBounds::EMPTY),
             Err(VmError::InvalidRange)
         );
         assert_eq!(map, before);
@@ -256,7 +380,7 @@ mod review_tests {
             prot: Prot::READ,
             backing: first,
             flags: VmaFlags::NONE,
-            is_stack: false,
+            stack: StackRole::None,
         };
         let right =
             Vma { start: a + PAGE_SIZE, end: a + 2 * PAGE_SIZE, backing: second.advance(PAGE_SIZE).unwrap(), ..left };
@@ -264,16 +388,16 @@ mod review_tests {
         map.map(MapPlace::Fixed(a), PAGE_SIZE, Prot::READ, first).unwrap();
         map.map(MapPlace::Fixed(a + PAGE_SIZE), PAGE_SIZE, Prot::READ, second).unwrap();
         assert_eq!(map.len(), 2);
-        map.remap_in_place(a, 0, a + 8 * PAGE_SIZE, 2 * PAGE_SIZE).unwrap();
+        map.remap_in_place(a, 0, a + 8 * PAGE_SIZE, 2 * PAGE_SIZE, StackBounds::EMPTY).unwrap();
         assert_eq!(map.find(a + PAGE_SIZE).unwrap().backing, second);
         assert_eq!(map.find(a + 8 * PAGE_SIZE).unwrap().backing, first);
         map.map(MapPlace::Fixed(a + PAGE_SIZE), PAGE_SIZE, Prot::READ, first).unwrap();
         assert_eq!(map.find(a).unwrap().len(), PAGE_SIZE); // discontiguous offsets
         map.map(MapPlace::Fixed(a + PAGE_SIZE), PAGE_SIZE, Prot::READ, first.advance(PAGE_SIZE).unwrap()).unwrap();
         assert_eq!(map.find(a).unwrap().len(), 2 * PAGE_SIZE);
-        map.remap_in_place(a, 2 * PAGE_SIZE, a, PAGE_SIZE).unwrap();
-        map.remap_in_place(a, PAGE_SIZE, a, 2 * PAGE_SIZE).unwrap();
-        map.remap_in_place(a, 2 * PAGE_SIZE, a + 16 * PAGE_SIZE, 4 * PAGE_SIZE).unwrap();
+        map.remap_in_place(a, 2 * PAGE_SIZE, a, PAGE_SIZE, StackBounds::EMPTY).unwrap();
+        map.remap_in_place(a, PAGE_SIZE, a, 2 * PAGE_SIZE, StackBounds::EMPTY).unwrap();
+        map.remap_in_place(a, 2 * PAGE_SIZE, a + 16 * PAGE_SIZE, 4 * PAGE_SIZE, StackBounds::EMPTY).unwrap();
         assert_eq!(map.find(a + 16 * PAGE_SIZE).unwrap().backing, first);
     }
 
@@ -285,7 +409,10 @@ mod review_tests {
         map.map_anon(MapPlace::Fixed(a + PAGE_SIZE), PAGE_SIZE, Prot::WRITE).unwrap();
         let before = map.clone();
         for (start, len) in [(a, 2 * PAGE_SIZE), (a + 3 * PAGE_SIZE, PAGE_SIZE)] {
-            assert_eq!(map.remap_in_place(start, len, a + 8 * PAGE_SIZE, PAGE_SIZE), Err(VmError::InvalidRange));
+            assert_eq!(
+                map.remap_in_place(start, len, a + 8 * PAGE_SIZE, PAGE_SIZE, StackBounds::EMPTY),
+                Err(VmError::InvalidRange)
+            );
             assert_eq!(map, before);
         }
         for backing in [
@@ -299,7 +426,10 @@ mod review_tests {
         ] {
             map.map(MapPlace::Fixed(a), PAGE_SIZE, Prot::READ, backing).unwrap();
             let before = map.clone();
-            assert_eq!(map.remap_in_place(a, PAGE_SIZE, a + 8 * PAGE_SIZE, 2 * PAGE_SIZE), Err(VmError::InvalidRange));
+            assert_eq!(
+                map.remap_in_place(a, PAGE_SIZE, a + 8 * PAGE_SIZE, 2 * PAGE_SIZE, StackBounds::EMPTY),
+                Err(VmError::InvalidRange)
+            );
             assert_eq!(map, before);
         }
     }

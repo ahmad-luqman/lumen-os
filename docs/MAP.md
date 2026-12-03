@@ -269,7 +269,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `sched::WaitQueue::wait_killable_reserving` reserves and enqueues in one hold.
   `lumen_proc::oom::choose_victim` filters eligibility and orders RSS plus
   table pages, breaking ties by `usage_slot`. Ring-3 exceptions and
-  `user::fault_in_writable` share recovery. The ten #643 ktests cover selection,
+  `user::fault_in_writable` share recovery, passing a `StackGrowth`
+  (`current_stack_growth()` from ring 3, `Deny` from writable fault-in, #611). The ten #643 ktests cover selection,
   RSS versus statm, sharer teardown/wakes, retries, lost mappings, fallback,
   thread-only exit cleanup with a larger candidate, writable faults, deterministic
   reservation polling (including a killed
@@ -333,7 +334,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   count 1, else copy, shoot down, then release), `users` with
   `add_user`/`drop_user` (teardown at 0), and `active_mask`/`switch_loaded`
   driving `mm::tlb::shoot_down` across active CPUs (#376);
-  #600: `handle_page_fault` retains Lock 1 across one reclaim-and-retry after
+  #600: `handle_page_fault_with` retains Lock 1 across one reclaim-and-retry after
   `OutOfMemory`; `resolve_page_fault` performs each attempt; `pinned_pages`, `writable_maps` and
   `mapped_files` (`KeptFile`: a mapping's open reference and path; the
   `MappedFile` that `mmap_file` takes also carries its description's
@@ -345,7 +346,18 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and `statm` (resident/shared/text/data+stack pages, counting `PROT_NONE`
   leaves as resident, `text_pages` from `PF_X` ELF segments, stack reservation
   charged by its `stack_committed` low-water mark with 128 KiB initial expansion
-  and `rlimit_as`-checked demand stack growth), `set_rlimit_as`,
+  and `StackGrowth`-checked demand stack growth via `handle_page_fault_with`,
+  using `Process::rlimit_as_soft` / `current_stack_growth` for `#PF` and
+  `StackGrowth::Deny` for `fault_in_writable` and `MADV_POPULATE_*` (#611);
+  `StackRole::Moved` stack pages charged in full and never grown (#613);
+  `mremap` performing `MREMAP_FIXED` destination and shrinking-tail unmaps
+  before `vma_to_resize` checks (#631); ktests
+  `linux::process::rlimit_as_stack_growth_is_per_clone_vm_process`,
+  `mm::oom::oom_retry_keeps_stack_growth_policy`,
+  `madvise_preserves_elf_image_bytes_and_execution` (FIXED destination image trim),
+  `stack_growth_denied_for_gup_paths`,
+  `mremap_moved_stack_preserves_accounting_and_stops_growth`,
+  `mremap_fixed_unmap_order_and_dontunmap_rejection`),
   `mmap_anon_with_limits`/`map_anon_at_with_limits`/`mmap_file_with_limits`/
   `mprotect_with_limits`/`brk_with_limits`, and `mremap` growth checks (#598);
   `release_order`, the ktests' unmap-order recorder).
@@ -738,7 +750,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   Linux resources, #598) read and replaced through `Process::rlimit`/
   `Process::rlimit_checked` (`Rlimit`, `RlimitKind`), with `Process::nofile_soft`
   (bounding fd allocation and `poll`'s `nfds`, #435), `Process::vm_limits`,
-  `Process::fsize_soft` and `Process::memlock_soft` (#598)),
+  `Process::fsize_soft` and `Process::memlock_soft` (#598), and the lock-free
+  `Process::rlimit_as_soft` mirror read by `current_stack_growth` (#611)),
   `lookup`/`active`/`is_active_process`/`lookup_thread`/`lookup_task_process`/
   `try_process_comm`/`write_process_comm`/`process_rlimits`/
   `try_process_maps`/`process_statm` (#598, #629, #632), `fork_current`, `de_thread` (#381, #382),
@@ -1312,8 +1325,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   anonymous (`Backing::Anonymous` private, `Backing::SharedAnon` with object identity and offset) or
   file-backed (`Backing`, `Backing::is_shared`, `FileMapping`), the `VmaMap` (sorted
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
-  `map_stack` (`Vma::is_stack`), `unmap`, `protect`/`protect_with_limits`, coalescing,
-  `VmLimits`, `StackBounds`, `is_data_mapping`/`is_data_vma`/`charged_start`/`vma_charged_len`,
+  `map_stack` (`Vma::stack: StackRole { None, Reservation, Moved }`, #613), `unmap`, `protect`/`protect_with_limits`, coalescing,
+  `VmLimits`, `StackBounds::uncommitted`, `is_data_mapping`/`is_data_vma`/`charged_start`/`vma_charged_len`,
   `check_expand`, `check_mremap_growth`, #598), the `Brk` cursor (`set`/`set_with_limits`,
   `with_limit_and_data`, #598), and `maps`
   (`write_maps`: `/proc/<pid>/maps` lines, the heap split at the break's

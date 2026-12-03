@@ -178,7 +178,18 @@ impl fmt::Display for LayoutClash {
 #[cfg(feature = "ktest")]
 static FAULT_FAILURES: crate::sync::SpinLock<(u64, usize)> = crate::sync::SpinLock::new((0, 0));
 
-/// Outcome of [`AddressSpace::handle_page_fault`].
+/// Policy for demand downward stack growth during a page fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StackGrowth {
+    /// Permit downward growth of a [`lumen_vm::StackRole::Reservation`] VMA up to the
+    /// faulting process's soft `RLIMIT_AS` (`u64::MAX` for unlimited).
+    Allow { rlimit_as: u64 },
+    /// Disallow stack growth (Linux GUP paths: `fault_in_writable`,
+    /// `MADV_POPULATE_*`).
+    Deny,
+}
+
+/// Outcome of [`AddressSpace::handle_page_fault_with`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultResult {
     /// Fault was resolved by demand-paging (or spurious TLB refresh); retry.
@@ -488,8 +499,8 @@ struct AddressSpaceInner {
     /// `exec` to `max(stack_bottom, align_down(eager_start - 128 KiB))`
     /// (matching Linux `setup_arg_pages`'s initial downward expansion), and
     /// lowered only by stack-growth page faults after passing `RLIMIT_AS`
-    /// (never by `mmap`). Only `[stack_committed, USER_STACK_TOP)` of the
-    /// `is_stack` reservation VMA is charged to `RLIMIT_AS` and `/proc/<pid>/statm`.
+    /// (never by `mmap`). Only `[stack_committed, USER_STACK_TOP)` of a
+    /// [`lumen_vm::StackRole::Reservation`] VMA is charged to `RLIMIT_AS` and `/proc/<pid>/statm`.
     stack_committed: u64,
     /// Page count of the main executable's code (`PF_X`) segments, matching
     /// Linux's `(PAGE_ALIGN(end_code) - (start_code & PAGE_MASK)) >> PAGE_SHIFT`
@@ -1074,11 +1085,6 @@ pub struct AddressSpace {
     /// Private expedited registration is shared by CLONE_VM, copied by fork,
     /// and cleared by exec through creation of a fresh address space.
     membarrier_registered: AtomicBool,
-    /// Cached soft `RLIMIT_AS` (`u64::MAX` for unlimited), kept in sync by
-    /// `exec`, `fork`, and `Process::rlimit_checked` so demand stack-growth
-    /// faults can enforce `RLIMIT_AS` (`acct_stack_growth`) without taking
-    /// process signal locks under Lock 1.
-    rlimit_as: AtomicU64,
     root: PhysFrame,
     /// Allocated lower-half page-table frames, excluding the root and kernel tables.
     table_pages: AtomicUsize,
@@ -1098,7 +1104,6 @@ impl AddressSpace {
             users: AtomicU32::new(1),
             active: AtomicU64::new(0),
             membarrier_registered: AtomicBool::new(false),
-            rlimit_as: AtomicU64::new(u64::MAX),
             root,
             table_pages: AtomicUsize::new(0),
             rss_pages: AtomicU64::new(0),
@@ -1162,12 +1167,6 @@ impl AddressSpace {
                 removed(leaf);
             });
         }
-    }
-
-    /// Update the cached soft `RLIMIT_AS` used by demand stack-growth faults.
-    #[inline]
-    pub fn set_rlimit_as(&self, limit: u64) {
-        self.rlimit_as.store(limit, Ordering::Release);
     }
 
     /// Register private expedited barriers for every thread sharing this space.
@@ -1396,7 +1395,6 @@ impl AddressSpace {
         copied.stack_bottom = parent.stack_bottom;
         copied.stack_committed = parent.stack_committed;
         copied.text_pages = parent.text_pages;
-        child.rlimit_as.store(self.rlimit_as.load(Ordering::Acquire), Ordering::Release);
         copied.images = parent.images.clone();
         copied.shmem = parent
             .shmem
@@ -1696,7 +1694,6 @@ impl AddressSpace {
         inner.stack_bottom = stack.bottom;
         inner.stack_committed = stack_committed;
         inner.text_pages = text_pages;
-        self.rlimit_as.store(rlimit_as, Ordering::Release);
         for image in core::iter::once(main).chain(interp) {
             if let Some(file) = image.file {
                 name_image_locked(&mut inner.images, image.plan, file);
@@ -1941,7 +1938,7 @@ impl AddressSpace {
     /// refuses `mmap` of one that isn't (`EACCES`), and the syscall checks
     /// that before calling this.
     ///
-    /// Nothing is mapped until a fault ([`Self::handle_page_fault`]). Takes
+    /// Nothing is mapped until a fault ([`Self::handle_page_fault_with`]). Takes
     /// `self: &Arc<Self>` so it can register this space on the inode's
     /// [`Mappers`] list (via [`Mapped`]) when inserting the file's
     /// `mapped_files` entry under Lock 1, before any fault can map a page of
@@ -2233,7 +2230,7 @@ impl AddressSpace {
         for vma in inner.vmas.iter() {
             let pages = vma_charged_len(vma, stack) / PAGE_SIZE;
             size = size.saturating_add(pages);
-            if vma.is_stack || is_data_vma(vma) {
+            if vma.stack.is_stack() || is_data_vma(vma) {
                 data_stack = data_stack.saturating_add(pages);
             }
             let anon_shared = matches!(vma.backing, Backing::SharedAnon { .. });
@@ -2297,7 +2294,37 @@ impl AddressSpace {
         Ok(KeyResolution::Key(key))
     }
 
-    /// Resolve a demand-paging `#PF` at `fault_addr` with CPU `error_code`.
+    /// Install a `pages`-page stack reservation at the top of user space with
+    /// `committed_pages` initially committed, returning `(bottom, committed)`.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn install_test_stack(&self, pages: u64, committed_pages: u64) -> Result<(u64, u64), &'static str> {
+        let bottom = USER_STACK_TOP - pages * PAGE_SIZE;
+        let committed = USER_STACK_TOP - committed_pages * PAGE_SIZE;
+        let mut inner = self.inner.lock();
+        inner.vmas.map_stack(bottom, pages * PAGE_SIZE, Prot::READ | Prot::WRITE).map_err(|_| "map_stack")?;
+        inner.stack_bottom = bottom;
+        inner.stack_committed = committed;
+        Ok((bottom, committed))
+    }
+
+    /// Inspect the stack low-water mark from sibling-module ktests.
+    #[cfg(feature = "ktest")]
+    pub(crate) fn stack_committed_for_test(&self) -> u64 {
+        self.inner.lock().stack_committed
+    }
+
+    /// Resolve a demand-paging `#PF` at `fault_addr` with CPU `error_code`,
+    /// reading the current thread's stack-growth `RLIMIT_AS` policy via
+    /// [`crate::linux::process::current_stack_growth`].
+    #[cfg(feature = "ktest")]
+    pub fn handle_page_fault(&self, fault_addr: u64, error_code: u64) -> FaultResult {
+        self.handle_page_fault_with(fault_addr, error_code, crate::linux::process::current_stack_growth())
+    }
+
+    /// Resolve a demand-paging `#PF` at `fault_addr` with CPU `error_code` and
+    /// explicit stack-growth policy `growth`. Only `StackRole::Reservation`
+    /// grows: below `stack_committed`, `Deny` or growth exceeding
+    /// `Allow { rlimit_as }` returns `Invalid`. `Moved` never grows.
     ///
     /// Must be called with interrupts enabled and `irq::depth() == 0` (step 3
     /// of the `#PF` interrupt protocol). Rejects unmapped addresses, `PROT_NONE`,
@@ -2330,7 +2357,7 @@ impl AddressSpace {
     /// On OOM, wake kreclaimd and reclaim once under Lock 1, possibly doing
     /// synchronous ext4 writeback, then retry. This applies to every caller,
     /// including kernel user-copy fixups, MADV_POPULATE and stack growth.
-    pub fn handle_page_fault(&self, fault_addr: u64, error_code: u64) -> FaultResult {
+    pub fn handle_page_fault_with(&self, fault_addr: u64, error_code: u64, growth: StackGrowth) -> FaultResult {
         // Defensive RSVD guard (bit 3): `idt.rs` panics on RSVD before reaching
         // here, and direct callers must never map a frame for an RSVD fault.
         if (error_code & FAULT_RESERVED) != 0 {
@@ -2350,14 +2377,14 @@ impl AddressSpace {
         let is_exec = (error_code & FAULT_FETCH) != 0;
 
         let mut inner = self.inner.lock();
-        let first = self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec);
+        let first = self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec, growth);
         if first != FaultResult::OutOfMemory {
             return first;
         }
         crate::vfs::page_cache::FAULT_RETRIES.fetch_add(1, Ordering::Relaxed);
         crate::vfs::page_cache::wake_reclaimd();
         crate::vfs::page_cache::reclaim_for_memory();
-        self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec)
+        self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec, growth)
     }
 
     fn injected_fault_failure(&self) -> bool {
@@ -2379,6 +2406,7 @@ impl AddressSpace {
         is_write: bool,
         from_user: bool,
         is_exec: bool,
+        growth: StackGrowth,
     ) -> FaultResult {
         if inner.torn_down {
             return FaultResult::Invalid;
@@ -2430,11 +2458,15 @@ impl AddressSpace {
             };
         }
 
-        // Enforce `RLIMIT_AS` before extending the committed stack low-water mark
-        // (Linux v6.12 `mm/mmap.c::acct_stack_growth` -> `may_expand_vm` -> SIGSEGV).
-        if vma.is_stack && page_va.as_u64() < inner.stack_committed {
+        // Enforce `StackGrowth` and `RLIMIT_AS` before extending the committed
+        // stack low-water mark (Linux v6.12 `mm/mmap.c::acct_stack_growth` ->
+        // `may_expand_vm` -> SIGSEGV; GUP paths pass `StackGrowth::Deny`).
+        if inner.stack_bounds().uncommitted(&vma, page_va.as_u64()) {
+            let StackGrowth::Allow { rlimit_as } = growth else {
+                return FaultResult::Invalid;
+            };
             let grow = inner.stack_committed - page_va.as_u64();
-            let limits = VmLimits { rlimit_as: self.rlimit_as.load(Ordering::Acquire), ..VmLimits::UNLIMITED };
+            let limits = VmLimits { rlimit_as, ..VmLimits::UNLIMITED };
             if inner.vmas.check_expand(limits, inner.stack_bounds(), grow, false, None).is_err() {
                 return FaultResult::Invalid;
             }
@@ -2458,7 +2490,7 @@ impl AddressSpace {
         if let Err(err) = unsafe { map_zeroed_user_page(self, page_va, prot_to_attrs(vma.prot)) } {
             return map_error_fault(err);
         }
-        if vma.is_stack && page_va.as_u64() < inner.stack_committed {
+        if inner.stack_bounds().uncommitted(&vma, page_va.as_u64()) {
             inner.stack_committed = page_va.as_u64();
         }
         FaultResult::Resolved
@@ -5840,15 +5872,24 @@ impl AddressSpace {
                     {
                         let inner = self.inner.lock();
                         let vma = inner.vmas.find(addr).ok_or(errno::ENOMEM)?;
+                        // Linux v6.12's __get_user_pages with FOLL_MADV_POPULATE
+                        // uses vma_lookup (mm/gup.c:1441-1446): below the stack
+                        // VMA there is no mapping, so -ENOMEM and no growth.
+                        if inner.stack_bounds().uncommitted(vma, addr) {
+                            return Err(errno::ENOMEM);
+                        }
                         if (advice == general::MADV_POPULATE_READ && !vma.prot.read())
                             || (advice == general::MADV_POPULATE_WRITE && !vma.prot.write())
                         {
                             return Err(errno::EINVAL);
                         }
                     }
-                    match self
-                        .handle_page_fault(addr, if advice == general::MADV_POPULATE_WRITE { FAULT_WRITE } else { 0 })
-                    {
+                    // Deny is a backstop behind the -ENOMEM pre-check above.
+                    match self.handle_page_fault_with(
+                        addr,
+                        if advice == general::MADV_POPULATE_WRITE { FAULT_WRITE } else { 0 },
+                        StackGrowth::Deny,
+                    ) {
                         FaultResult::Resolved => (),
                         FaultResult::OutOfMemory => return Err(errno::ENOMEM),
                         _ => return Err(errno::EFAULT),
@@ -5900,9 +5941,78 @@ impl AddressSpace {
     }
 }
 
+/// Reserved leaf and image buffers consumed by one mremap move.
+struct MoveBuffers {
+    leaves: Vec<(VirtAddr, lumen_mm::paging::Mapping)>,
+    images: Vec<ImageRange<Arc<ImageFile>>>,
+}
+
 impl AddressSpace {
+    /// Fallibly reserve moving `[old, copy_end)` before any destructive step;
+    /// the ktest failure seam is consumed per call. `extra_image_slots` counts
+    /// the caller's trim splits in `inner.images` only: ImageRange::trim's own
+    /// `tails` pushes remain infallible.
+    fn reserve_move_buffers(
+        &self,
+        inner: &mut AddressSpaceInner,
+        old: u64,
+        copy_end: u64,
+        extra_image_slots: usize,
+    ) -> Result<MoveBuffers, u32> {
+        let mut cursor = old;
+        let mut count = 0;
+        while next_user_leaf(self.root, &mut cursor, copy_end).is_some() {
+            count += 1;
+        }
+        #[cfg(feature = "ktest")]
+        if core::mem::take(&mut inner.fail_remap_reserve) {
+            count = usize::MAX;
+        }
+        let mut leaves = Vec::new();
+        leaves.try_reserve_exact(count).map_err(|_| errno::ENOMEM)?;
+        let copy_images = inner.images.iter().filter(|r| r.start.max(old) < r.end.min(copy_end)).count();
+        let mut images = Vec::new();
+        images.try_reserve_exact(copy_images).map_err(|_| errno::ENOMEM)?;
+        inner.images.try_reserve(copy_images + extra_image_slots).map_err(|_| errno::ENOMEM)?;
+        Ok(MoveBuffers { leaves, images })
+    }
+
+    /// Unmap without a removed-VMA list, retire leaves, trim image names and
+    /// release unused files/shmem: the same effect as munmap's unmap_vmas_locked
+    /// path. Declare `gone` before taking Lock 1 so files close after unlocking.
+    /// Err comes only from range validation, before any change.
+    fn unmap_discard_locked(
+        &self,
+        inner: &mut AddressSpaceInner,
+        start: u64,
+        end: u64,
+        gone: &mut GoneFiles,
+    ) -> Result<(), VmError> {
+        inner.vmas.unmap_discard(start, end - start)?;
+        self.unmap_range_locked(inner, start, end);
+        ImageRange::trim(&mut inner.images, start, end);
+        release_unmapped_files(inner, gone);
+        Ok(())
+    }
+
+    /// Discard a shrinking remap's source tail, preserving its EINVAL checks.
+    fn unmap_source_tail(
+        &self,
+        inner: &mut AddressSpaceInner,
+        old: u64,
+        old_len: u64,
+        new_len: u64,
+        gone: &mut GoneFiles,
+    ) -> Result<(), u32> {
+        let tail = old.checked_add(new_len).ok_or(errno::EINVAL)?;
+        let end = old.checked_add(old_len).ok_or(errno::EINVAL)?;
+        self.unmap_discard_locked(inner, tail, end, gone).map_err(|_| errno::EINVAL)
+    }
+
     /// Resize one mapping, moving populated frames without copying their data.
     /// Old translations are retired before any old reference is released.
+    /// A failed FIXED call may already have unmapped the destination and,
+    /// when shrinking, the source tail, as in Linux v6.12.
     #[allow(clippy::too_many_arguments)]
     pub fn mremap(
         &self,
@@ -5918,10 +6028,12 @@ impl AddressSpace {
             static WARNED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
             warn_once(&WARNED, format_args!("unsupported mremap MREMAP_DONTUNMAP"));
         }
-        let old_len = lumen_vm::align_up_page(old_len).ok_or(errno::EINVAL)?;
+        let mut old_len = lumen_vm::align_up_page(old_len).ok_or(errno::EINVAL)?;
         let new_len = lumen_vm::align_up_page(new_len).ok_or(errno::EINVAL)?;
+        let fixed = flags & u64::from(general::MREMAP_FIXED) != 0;
+        let maymove = flags & u64::from(general::MREMAP_MAYMOVE) != 0;
         if flags & !u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED) != 0
-            || (flags & u64::from(general::MREMAP_FIXED) != 0 && flags & u64::from(general::MREMAP_MAYMOVE) == 0)
+            || (fixed && !maymove)
             || !old.is_multiple_of(PAGE_SIZE)
             || new_len == 0
         {
@@ -5929,126 +6041,134 @@ impl AddressSpace {
         }
         let mut gone = GoneFiles::new();
         let mut inner = self.inner.lock();
-        // Linux v6.12 looks up the source first, then validates FIXED bounds.
-        // Non-FIXED shrink/equality precedes single-VMA extent validation;
-        // FIXED zero-size duplication unmaps the destination before relookup.
-        let source = *inner.vmas.find(old).ok_or(errno::EFAULT)?;
-        if flags & u64::from(general::MREMAP_FIXED) != 0 {
-            let end = target.checked_add(new_len).ok_or(errno::EINVAL)?;
+        // Linux v6.12 looks up the source first (`mm/mremap.c:1043`).
+        // Uncommitted stack reservation pages below `stack_committed` are not
+        // mapped in Linux and fail with `-EFAULT`. Moving them would turn a
+        // zero charge into a full one and dodge RLIMIT_AS on moves that don't
+        // grow (the growth check runs only when `new_len > old_len`).
+        let mut source = *inner.vmas.find(old).ok_or(errno::EFAULT)?;
+        if inner.stack_bounds().uncommitted(&source, old) {
+            return Err(errno::EFAULT);
+        }
+        if fixed {
+            let dest_end = target.checked_add(new_len).ok_or(errno::EINVAL)?;
             if !target.is_multiple_of(PAGE_SIZE)
                 || target < USER_MIN
-                || end > USER_MAX
-                || (target < old.saturating_add(old_len) && old < end)
+                || dest_end > USER_MAX
+                || (target < old.saturating_add(old_len) && old < dest_end)
             {
                 return Err(errno::EINVAL);
             }
         }
-        if flags & u64::from(general::MREMAP_FIXED) == 0 && old_len >= new_len {
+        // Non-FIXED shrink/equality precedes single-VMA extent validation
+        // (`mm/mremap.c:1088-1103`).
+        if !fixed && old_len >= new_len {
             if old_len > new_len {
-                let tail = old.checked_add(new_len).ok_or(errno::EINVAL)?;
-                let end = old.checked_add(old_len).ok_or(errno::EINVAL)?;
-                inner.vmas.unmap_discard(tail, end - tail).map_err(|_| errno::EINVAL)?;
-                self.unmap_range_locked(&mut inner, tail, end);
-                ImageRange::trim(&mut inner.images, tail, end);
-                release_unmapped_files(&mut inner, &mut gone);
+                self.unmap_source_tail(&mut inner, old, old_len, new_len, &mut gone)?;
             }
             return Ok(old);
         }
-        if old_len == 0 && flags & u64::from(general::MREMAP_FIXED) != 0 && target <= old && old < target + new_len {
-            inner.vmas.unmap_discard(target, new_len).expect("validated destination");
-            self.unmap_range_locked(&mut inner, target, target + new_len);
-            ImageRange::trim(&mut inner.images, target, target + new_len);
-            release_unmapped_files(&mut inner, &mut gone);
-            return Err(errno::EFAULT);
+
+        // Pre-reserve move buffers for FIXED before destructive unmaps (like
+        // Linux's pre-unmap map-count check at `mm/mremap.c:909`), so
+        // a failed reservation preserves both source and destination.
+        let copy_len = old_len.min(new_len);
+        let copy_end = old.saturating_add(copy_len).min(USER_MAX);
+        let mut reserved = if fixed {
+            // +2: one destination split, and one from the shrinking tail
+            // unmap or the final source trim.
+            Some(self.reserve_move_buffers(&mut inner, old, copy_end, 2)?)
+        } else {
+            None
+        };
+        if fixed {
+            // Linux v6.12 `mremap_to` (`mm/mremap.c:912-928`):
+            // 1. Unmap destination `[target, target + new_len)`.
+            // 2. If shrinking (`old_len > new_len`), unmap source tail
+            //    `[old + new_len, old + old_len)` and clamp `old_len = new_len`.
+            // Both run ahead of `vma_to_resize` checks.
+            let dest_end = target + new_len;
+            self.unmap_discard_locked(&mut inner, target, dest_end, &mut gone).expect("validated destination");
+
+            if old_len > new_len {
+                self.unmap_source_tail(&mut inner, old, old_len, new_len, &mut gone)?;
+                old_len = new_len;
+            }
+
+            // Re-lookup source for `vma_to_resize` (also catches `old_len == 0`
+            // when the destination unmap removed the VMA at `old`).
+            source = *inner.vmas.find(old).ok_or(errno::EFAULT)?;
+        }
+
+        // `vma_to_resize` checks (`mm/mremap.c:839-869`).
+        if old_len == 0 && !source.backing.is_shared() {
+            return Err(errno::EINVAL);
         }
         let old_end = old.checked_add(old_len).filter(|e| *e <= USER_MAX).ok_or(errno::EFAULT)?;
         if old_end > source.end {
             return Err(errno::EFAULT);
         }
-        if old_len == 0 && !source.backing.is_shared() {
-            return Err(errno::EINVAL);
+        debug_assert_eq!(copy_end, old_end);
+
+        let stack = inner.stack_bounds();
+        // Check offset overflow, mlock limit, and RLIMIT_AS/RLIMIT_DATA for growth
+        // (`mm/mremap.c:856-869`). For FIXED, destination is already unmapped so
+        // `locked_bytes` and `total_bytes` already reflect the post-unmap state.
+        if new_len > old_len {
+            if let Some(offset) = source.backing.advance(old - source.start).and_then(|b| b.offset()) {
+                offset.checked_add(new_len).ok_or(errno::EINVAL)?;
+            }
+            if source.flags.contains(VmaFlags::LOCKED)
+                && inner.vmas.locked_bytes().saturating_add(new_len - old_len) > limit
+            {
+                return Err(errno::EAGAIN);
+            }
+            inner.vmas.check_mremap_growth(limits, stack, &source, new_len - old_len).map_err(|_| errno::ENOMEM)?;
         }
-        let dest = if flags & u64::from(general::MREMAP_FIXED) != 0 {
+
+        let dest = if fixed {
             target
         } else if old_len != 0
-            && (new_len <= old_len
-                || (old_end == source.end
-                    && old
-                        .checked_add(new_len)
-                        .is_some_and(|end| end <= USER_MAX && !inner.vmas.overlaps(old_end, end))))
+            && old_end == source.end
+            && old.checked_add(new_len).is_some_and(|end| end <= USER_MAX && !inner.vmas.overlaps(old_end, end))
         {
             old
         } else {
-            if flags & u64::from(general::MREMAP_MAYMOVE) == 0 {
+            if !maymove {
                 return Err(errno::ENOMEM);
             }
             inner.vmas.find_free_top_down(new_len, MMAP_TOP).ok_or(errno::ENOMEM)?
         };
-        // Check growth under the same address-space lock as the mutation.
-        // FIXED replacement releases the destination's AS/DATA charge.
-        if new_len > old_len {
-            let replace = (flags & u64::from(general::MREMAP_FIXED) != 0).then_some((dest, dest + new_len));
-            inner
-                .vmas
-                .check_mremap_growth(limits, inner.stack_bounds(), &source, new_len - old_len, replace)
-                .map_err(|_| errno::ENOMEM)?;
-        }
-        inner.vmas.validate_remap(old, old_len, dest, new_len).map_err(|_| errno::EINVAL)?;
-        let replaced_locked: u64 = inner
-            .vmas
-            .overlapping(dest, dest + new_len)
-            .filter(|v| v.flags.contains(VmaFlags::LOCKED))
-            .map(|v| v.end.min(dest + new_len) - v.start.max(dest))
-            .sum();
-        let locked = inner.vmas.locked_bytes().saturating_sub(if dest == old { 0 } else { replaced_locked });
-        if new_len > old_len
-            && source.flags.contains(VmaFlags::LOCKED)
-            && locked.saturating_add(new_len - old_len) > limit
-        {
-            return Err(errno::EAGAIN);
-        }
+        inner.vmas.validate_remap(old, old_len, dest, new_len, stack).map_err(|_| errno::EINVAL)?;
         if dest == old && old_len != 0 {
-            inner.vmas.remap_in_place(old, old_len, dest, new_len).expect("validated remap");
+            inner.vmas.remap_in_place(old, old_len, dest, new_len, stack).expect("validated remap");
             sync_writable_vmas(&mut inner);
             return Ok(old);
         }
+
+        // For non-FIXED moves, reserve move buffers now (nothing was unmapped yet).
+        debug_assert!(old_len <= new_len && old_len == copy_len);
+        let MoveBuffers { mut leaves, mut images } = match reserved.take() {
+            Some(buffers) => buffers,
+            // +1: the final source trim may split one image range.
+            None => self.reserve_move_buffers(&mut inner, old, old_end, 1)?,
+        };
         // Zero-size duplication copies metadata only: refault by backing offset.
-        // In particular, destination replacement may retire source leaves.
-        let copy_len = old_len.min(new_len);
         let mut cursor = old;
-        let mut count = 0;
-        while next_user_leaf(self.root, &mut cursor, old + copy_len).is_some() {
-            count += 1;
-        }
-        cursor = old;
-        let mut leaves = Vec::new();
-        #[cfg(feature = "ktest")]
-        if core::mem::take(&mut inner.fail_remap_reserve) {
-            count = usize::MAX;
-        }
-        leaves.try_reserve_exact(count).map_err(|_| errno::ENOMEM)?;
-        while let Some((va, leaf)) = next_user_leaf(self.root, &mut cursor, old + copy_len) {
+        while let Some((va, leaf)) = next_user_leaf(self.root, &mut cursor, old_end) {
             leaves.push((va, leaf));
         }
-        let image_ranges = inner.images.iter().filter_map(|r| {
+        images.extend(inner.images.iter().filter_map(|r| {
             let a = r.start.max(old);
-            let b = r.end.min(old + copy_len);
+            let b = r.end.min(old_end);
             (a < b).then(|| ImageRange {
                 start: dest + a - old,
                 end: dest + b - old,
                 offset: r.offset + a - r.start,
                 file: r.file.clone(),
             })
-        });
-        let mut images = Vec::new();
-        images.try_reserve_exact(inner.images.len()).map_err(|_| errno::ENOMEM)?;
-        images.extend(image_ranges);
-        inner.images.try_reserve(images.len()).map_err(|_| errno::ENOMEM)?;
-        // Remove the destination before installing aliases. Source metadata
-        // remains intact on an allocation failure.
-        self.unmap_range_locked(&mut inner, dest, dest + new_len);
-        ImageRange::trim(&mut inner.images, dest, dest + new_len);
-        inner.vmas.unmap_discard(dest, new_len).expect("validated destination");
+        }));
+        // Destination is already clear (unmapped above for FIXED, free for non-FIXED).
         for (va, leaf) in &leaves {
             let new_va = VirtAddr::new(dest + va.as_u64() - old).expect("validated destination");
             let attrs = if leaf.present { Attrs::for_user(true, false, leaf.executable) } else { Attrs::USER_NONE };
@@ -6083,11 +6203,11 @@ impl AddressSpace {
             // SAFETY: Lock 1 excludes mutation; the destination aliases hold
             // all moved references until the old range has been shot down.
             unsafe {
-                self.unmap_leaves(old, old + copy_len, |leaf| {
+                self.unmap_leaves(old, old_end, |leaf| {
                     note_shared_leaf(&inner.writable_maps, &leaf);
                 });
             }
-            tlb::shoot_down(self, Shoot::Pages(old..old + copy_len));
+            tlb::shoot_down(self, Shoot::Pages(old..old_end));
             for (va, leaf) in &leaves {
                 let new_va = dest + va.as_u64() - old;
                 if leaf.shared {
@@ -6099,9 +6219,6 @@ impl AddressSpace {
                     // SAFETY: the source leaf was cleared exactly once and retired.
                     drop(unsafe { frame::UserFrame::from_leaf(leaf.phys) });
                 }
-            }
-            if new_len < old_len {
-                self.unmap_range_locked(&mut inner, old + new_len, old_end);
             }
         }
         for (va, leaf) in &leaves {
@@ -6116,7 +6233,7 @@ impl AddressSpace {
             ImageRange::trim(&mut inner.images, old, old_end);
         }
         inner.images.extend(images);
-        inner.vmas.remap_in_place(old, old_len, dest, new_len).expect("validated remap");
+        inner.vmas.remap_in_place(old, old_len, dest, new_len, stack).expect("validated remap");
         release_unmapped_files(&mut inner, &mut gone);
         Ok(dest)
     }
@@ -6177,6 +6294,36 @@ crate::ktest!(
                 space.mremap(TEXT, 0, PAGE_SIZE, u64::from(general::MREMAP_MAYMOVE), 0, u64::MAX, VmLimits::UNLIMITED),
                 Err(errno::EINVAL)
             );
+        }
+        {
+            let _active = UserSpaceGuard::enter(space.clone());
+            // Pure BSS is unnamed; DATA (including its partial BSS tail) has
+            // real exec-created image metadata that the destination unmap must trim.
+            kassert!(space.inner.lock().images.iter().any(|r| r.start <= DATA && DATA < r.end));
+            let anon = space
+                .map_anon_at(MapPlace::Hint(None), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+                .map_err(|_| "anonymous remap source")?;
+            copy_to_user(anon, b"moved").map_err(|_| "source bytes")?;
+            kassert_eq!(
+                space.mremap(
+                    anon,
+                    PAGE_SIZE,
+                    PAGE_SIZE,
+                    u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED),
+                    DATA,
+                    u64::MAX,
+                    VmLimits::UNLIMITED
+                ),
+                Ok(DATA)
+            );
+            kassert!(!space.inner.lock().images.iter().any(|r| r.start < DATA + PAGE_SIZE && DATA < r.end));
+            let mut bytes = [0; 5];
+            copy_from_user(&mut bytes, DATA).map_err(|_| "moved bytes")?;
+            kassert_eq!(&bytes, b"moved");
+            kassert_eq!(space.madvise(DATA, DATA + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+            kassert!(file_vm_leaf(&space, DATA).is_none());
+            copy_from_user(&mut bytes, DATA).map_err(|_| "anonymous refault")?;
+            kassert_eq!(bytes, [0; 5]);
         }
         let (exit, _) = run_elf_process("ktest-advice", space, prog.entry, prog.rsp, ConsoleIo::Capture, None)?;
         kassert_eq!(exit, UserExit::Exited(42));
@@ -7284,21 +7431,27 @@ crate::ktest!(
             inner.stack_bottom = bottom;
         }
         let a = USER_STACK_TOP - PAGE_SIZE;
-        space.rlimit_as.store(PAGE_SIZE, Ordering::Release);
+        let tight = StackGrowth::Allow { rlimit_as: PAGE_SIZE };
+        let unlimited = StackGrowth::Allow { rlimit_as: u64::MAX };
         let failure = inject_fault_failures(space.root.as_u64(), 1);
-        kassert_eq!(space.handle_page_fault(a, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        kassert_eq!(space.handle_page_fault_with(a, FAULT_USER | FAULT_WRITE, tight), FaultResult::Resolved);
         kassert_eq!(space.inner.lock().stack_committed, a);
         let calls = page_cache::RECLAIM_CALLS.load(Ordering::Relaxed);
-        kassert_eq!(space.handle_page_fault(a - PAGE_SIZE, FAULT_USER | FAULT_WRITE), FaultResult::Invalid);
+        kassert_eq!(space.handle_page_fault_with(a - PAGE_SIZE, FAULT_USER | FAULT_WRITE, tight), FaultResult::Invalid);
         kassert_eq!(page_cache::RECLAIM_CALLS.load(Ordering::Relaxed), calls);
-        space.rlimit_as.store(u64::MAX, Ordering::Release);
         drop(failure);
         let failure = inject_fault_failures(space.root.as_u64(), 3);
-        kassert_eq!(space.handle_page_fault(a - PAGE_SIZE, FAULT_USER | FAULT_WRITE), FaultResult::OutOfMemory);
+        kassert_eq!(
+            space.handle_page_fault_with(a - PAGE_SIZE, FAULT_USER | FAULT_WRITE, unlimited),
+            FaultResult::OutOfMemory
+        );
         kassert_eq!(FAULT_FAILURES.lock().1, 1);
         kassert_eq!(space.inner.lock().stack_committed, a);
         drop(failure);
-        kassert_eq!(space.handle_page_fault(a - PAGE_SIZE, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        kassert_eq!(
+            space.handle_page_fault_with(a - PAGE_SIZE, FAULT_USER | FAULT_WRITE, unlimited),
+            FaultResult::Resolved
+        );
         kassert_eq!(space.inner.lock().stack_committed, a - PAGE_SIZE);
         Ok(())
     }
@@ -7413,6 +7566,342 @@ crate::ktest!(
         child.teardown();
         check(&parent, 0)?;
         check(&child, 0)?;
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn stack_growth_denied_for_gup_paths() {
+        use crate::sched::UserSpaceGuard;
+        use crate::user::{FaultIn, copy_to_user, fault_in_writable};
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let (_bottom, committed) = space.install_test_stack(8, 2)?;
+        let below = committed - PAGE_SIZE;
+        let _active = UserSpaceGuard::enter(space.clone());
+
+        // Below `stack_committed`, GUP paths (`fault_in_writable` and
+        // `MADV_POPULATE_*`) never grow the stack.
+        kassert_eq!(fault_in_writable(below), Err(FaultIn::Fault));
+        kassert_eq!(space.inner.lock().stack_committed, committed);
+        kassert!(file_vm_leaf(&space, below).is_none());
+
+        kassert_eq!(space.madvise(below, below + PAGE_SIZE, general::MADV_POPULATE_WRITE as i32), Err(errno::ENOMEM));
+        kassert_eq!(space.inner.lock().stack_committed, committed);
+        kassert!(file_vm_leaf(&space, below).is_none());
+
+        kassert_eq!(space.madvise(below, below + PAGE_SIZE, general::MADV_POPULATE_READ as i32), Err(errno::ENOMEM));
+        kassert_eq!(space.inner.lock().stack_committed, committed);
+        kassert!(file_vm_leaf(&space, below).is_none());
+
+        // Committed reservation pages at or above `stack_committed` still populate.
+        kassert_eq!(space.madvise(committed, committed + PAGE_SIZE, general::MADV_POPULATE_WRITE as i32), Ok(()));
+        kassert!(file_vm_leaf(&space, committed).is_some());
+        kassert_eq!(fault_in_writable(USER_STACK_TOP - PAGE_SIZE), Ok(()));
+        kassert!(file_vm_leaf(&space, USER_STACK_TOP - PAGE_SIZE).is_some());
+        kassert_eq!(space.inner.lock().stack_committed, committed);
+
+        // Control: an ordinary user copy faults through `#PF` (`StackGrowth::Allow`)
+        // and grows the stack down to `below`.
+        copy_to_user(below, b"grow").map_err(|_| "user copy growth")?;
+        kassert_eq!(space.inner.lock().stack_committed, below);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn mremap_moved_stack_preserves_accounting_and_stops_growth() {
+        use crate::{kassert, kassert_eq};
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let (_bottom, committed) = space.install_test_stack(64, 32)?;
+        let src = committed;
+        let dst = 0x1000_0000;
+        let fixed = u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED);
+
+        // Populate a committed stack page.
+        kassert_eq!(space.handle_page_fault(src, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        let before = space.statm();
+        kassert_eq!(before.size, 32);
+        kassert_eq!(before.data_stack, 32);
+
+        // An uncommitted source must fail before destroying a live FIXED destination.
+        space
+            .map_anon_at(MapPlace::Fixed(dst), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+            .map_err(|_| "destination")?;
+        kassert_eq!(space.handle_page_fault(dst, FAULT_USER | FAULT_WRITE), FaultResult::Resolved);
+        let destination_vma = *space.inner.lock().vmas.find(dst).ok_or("destination VMA")?;
+        let destination_leaf = ktest_any_leaf(&space, dst)?;
+        kassert_eq!(
+            space.mremap(committed - PAGE_SIZE, PAGE_SIZE, PAGE_SIZE, fixed, dst, u64::MAX, VmLimits::UNLIMITED),
+            Err(errno::EFAULT)
+        );
+        kassert_eq!(*space.inner.lock().vmas.find(dst).ok_or("preserved VMA")?, destination_vma);
+        kassert_eq!(ktest_any_leaf(&space, dst)?, destination_leaf);
+        kassert_eq!(
+            space.mremap(committed - 2 * PAGE_SIZE, 2 * PAGE_SIZE, PAGE_SIZE, 0, 0, u64::MAX, VmLimits::UNLIMITED),
+            Err(errno::EFAULT)
+        );
+        space.munmap(dst, PAGE_SIZE).map_err(|_| "unmap destination")?;
+
+        // Move exactly the lowest committed page out of the reservation.
+        kassert_eq!(space.mremap(src, PAGE_SIZE, PAGE_SIZE, fixed, dst, u64::MAX, VmLimits::UNLIMITED), Ok(dst));
+        kassert_eq!(space.inner.lock().vmas.find(dst).ok_or("moved vma")?.stack, lumen_vm::StackRole::Moved);
+
+        // `statm().size` and `data_stack` are unchanged (moved page charged in full).
+        let after = space.statm();
+        kassert_eq!(after.size, before.size);
+        kassert_eq!(after.data_stack, before.data_stack);
+
+        // An `mmap` that would exceed `RLIMIT_AS` by one page is refused.
+        let tight_as = VmLimits { rlimit_as: before.size * PAGE_SIZE, ..VmLimits::UNLIMITED };
+        kassert!(matches!(
+            space.mmap_anon_with_limits(
+                0,
+                PAGE_SIZE,
+                Prot::READ,
+                u64::from(general::MAP_PRIVATE | general::MAP_ANONYMOUS),
+                tight_as,
+                MapLock::UNLIMITED,
+            ),
+            Err(UserVmError::Vm(VmError::NoMem))
+        ));
+
+        // Discarding and refaulting the moved page is an ordinary demand fault
+        // and does not lower `stack_committed`.
+        kassert_eq!(space.madvise(dst, dst + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        kassert!(file_vm_leaf(&space, dst).is_none());
+        let tight = StackGrowth::Allow { rlimit_as: space.statm().size * PAGE_SIZE };
+        kassert_eq!(space.handle_page_fault_with(dst, FAULT_USER | FAULT_WRITE, tight), FaultResult::Resolved);
+        kassert_eq!(space.madvise(dst, dst + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        kassert_eq!(space.madvise(dst, dst + PAGE_SIZE, general::MADV_POPULATE_WRITE as i32), Ok(()));
+        kassert_eq!(space.madvise(dst, dst + PAGE_SIZE, general::MADV_DONTNEED as i32), Ok(()));
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            kassert_eq!(crate::user::fault_in_writable(dst), Ok(()));
+        }
+        kassert_eq!(space.inner.lock().stack_committed, committed);
+        kassert_eq!(space.statm().size, before.size);
+
+        // `Moved` is not a data mapping: mprotect RO -> RW passes under 0 RLIMIT_DATA.
+        let zero_data = VmLimits { rlimit_as: u64::MAX, rlimit_data_cur: 0, rlimit_data_max: 0 };
+        space.mprotect_with_limits(dst, PAGE_SIZE, Prot::READ, zero_data).map_err(|_| "ro")?;
+        space.mprotect_with_limits(dst, PAGE_SIZE, RW, zero_data).map_err(|_| "rw")?;
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn mremap_fixed_unmap_order_and_dontunmap_rejection() {
+        use crate::{kassert, kassert_eq};
+        let fixed = u64::from(general::MREMAP_MAYMOVE | general::MREMAP_FIXED);
+        let a = 0x5200_0000;
+        let b = 0x5400_0000;
+
+        // Positive order (before the failure cases): 3P before unmap, 1P afterwards, plus 1P
+        // growth fits exactly at 2P. Checking growth before unmap would fail.
+        {
+            let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+            space
+                .map_anon_at(MapPlace::Fixed(a), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+                .map_err(|_| "source")?;
+            space
+                .map_anon_at(MapPlace::Fixed(b), 2 * PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+                .map_err(|_| "destination")?;
+            kassert_eq!(space.handle_page_fault(a, FAULT_WRITE), FaultResult::Resolved);
+            let source = ktest_any_leaf(&space, a)?.phys;
+            let tight = VmLimits { rlimit_as: 2 * PAGE_SIZE, ..VmLimits::UNLIMITED };
+            kassert_eq!(space.mremap(a, PAGE_SIZE, 2 * PAGE_SIZE, fixed, b, u64::MAX, tight), Ok(b));
+            kassert_eq!(space.statm().size, 2);
+            kassert!(!space.contains_vma(a));
+            kassert_eq!(ktest_any_leaf(&space, b)?.phys, source);
+        }
+
+        // 1. Shrinking across split VMAs (private and shared anonymous):
+        //    destination and source tail lose their VMAs/leaves/refs; source head stays.
+        for sharing in [Sharing::Private, Sharing::Shared] {
+            let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+            space.map_anon_at(MapPlace::Fixed(a), 3 * PAGE_SIZE, RW, sharing, MapLock::UNLIMITED).map_err(|_| "src")?;
+            space.map_anon_at(MapPlace::Fixed(b), 2 * PAGE_SIZE, RW, sharing, MapLock::UNLIMITED).map_err(|_| "dst")?;
+            for va in [a, a + PAGE_SIZE, a + 2 * PAGE_SIZE, b, b + PAGE_SIZE] {
+                kassert_eq!(space.handle_page_fault(va, FAULT_WRITE), FaultResult::Resolved);
+            }
+            // Split [a, a + 3P) into [a, a + P) (RW) and [a + P, a + 3P) (R).
+            space.mprotect(a + PAGE_SIZE, 2 * PAGE_SIZE, Prot::READ).map_err(|_| "split")?;
+
+            let head0 = ktest_any_leaf(&space, a)?.phys;
+            let head1 = ktest_any_leaf(&space, a + PAGE_SIZE)?.phys;
+            let tail = ktest_any_leaf(&space, a + 2 * PAGE_SIZE)?.phys;
+            let dst0 = ktest_any_leaf(&space, b)?.phys;
+            let dst1 = ktest_any_leaf(&space, b + PAGE_SIZE)?.phys;
+            let tail_refs_before = frame::user_count(tail);
+
+            kassert_eq!(
+                space.mremap(a, 3 * PAGE_SIZE, 2 * PAGE_SIZE, fixed, b, u64::MAX, VmLimits::UNLIMITED),
+                Err(errno::EFAULT)
+            );
+            // Destination is unmapped and its frames dropped their refs.
+            kassert!(!space.contains_vma(b));
+            kassert!(!space.contains_vma(b + PAGE_SIZE));
+            kassert!(file_vm_leaf(&space, b).is_none());
+            kassert!(file_vm_leaf(&space, b + PAGE_SIZE).is_none());
+            kassert_eq!(frame::user_count(dst0), 0);
+            kassert_eq!(frame::user_count(dst1), 0);
+            // Source tail is unmapped and dropped one reference.
+            kassert!(!space.contains_vma(a + 2 * PAGE_SIZE));
+            kassert!(file_vm_leaf(&space, a + 2 * PAGE_SIZE).is_none());
+            kassert_eq!(frame::user_count(tail), tail_refs_before - 1);
+            // Source head kept its VMAs and leaves.
+            kassert!(space.contains_vma(a));
+            kassert!(space.contains_vma(a + PAGE_SIZE));
+            kassert_eq!(ktest_any_leaf(&space, a)?.phys, head0);
+            kassert_eq!(ktest_any_leaf(&space, a + PAGE_SIZE)?.phys, head1);
+            space.teardown();
+        }
+
+        // 1b. File-backed shared mapping shrinking across split VMAs releases
+        //     the tail cache pin and destination leaves while preserving head pins/leaves.
+        {
+            let vol = ktest_files::TmpfsVolume::new(631, 16 * PAGE_SIZE as usize);
+            let file = ktest_files::file(&vol.root, "shrink-across", &vec![0x5au8; 3 * PAGE_SIZE as usize])?;
+            let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+            space
+                .mmap_file(
+                    MapPlace::Fixed(a),
+                    3 * PAGE_SIZE,
+                    RW,
+                    file_vm_open(&file)?,
+                    0,
+                    Sharing::Shared,
+                    MapLock::UNLIMITED,
+                )
+                .map_err(|_| "file src")?;
+            space
+                .map_anon_at(MapPlace::Fixed(b), 2 * PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+                .map_err(|_| "dst")?;
+            for va in [a, a + PAGE_SIZE, a + 2 * PAGE_SIZE, b, b + PAGE_SIZE] {
+                kassert_eq!(space.handle_page_fault(va, FAULT_WRITE), FaultResult::Resolved);
+            }
+            space.mprotect(a + PAGE_SIZE, 2 * PAGE_SIZE, Prot::READ).map_err(|_| "split file")?;
+            let tail_page = Arc::clone(space.inner.lock().pinned_pages.get(&(a + 2 * PAGE_SIZE)).ok_or("pin")?);
+            let tail_refs = Arc::strong_count(&tail_page);
+            kassert_eq!(
+                space.mremap(a, 3 * PAGE_SIZE, 2 * PAGE_SIZE, fixed, b, u64::MAX, VmLimits::UNLIMITED),
+                Err(errno::EFAULT)
+            );
+            kassert!(file_vm_leaf(&space, b).is_none());
+            kassert!(file_vm_leaf(&space, b + PAGE_SIZE).is_none());
+            kassert!(file_vm_leaf(&space, a + 2 * PAGE_SIZE).is_none());
+            kassert!(!space.inner.lock().pinned_pages.contains_key(&(a + 2 * PAGE_SIZE)));
+            kassert_eq!(Arc::strong_count(&tail_page), tail_refs - 1);
+            kassert!(file_vm_leaf(&space, a).is_some());
+            kassert!(file_vm_leaf(&space, a + PAGE_SIZE).is_some());
+            kassert!(space.inner.lock().pinned_pages.contains_key(&a));
+            kassert!(space.inner.lock().pinned_pages.contains_key(&(a + PAGE_SIZE)));
+            drop(tail_page);
+            space.teardown();
+        }
+
+        // 2. Fixed growing remap refused for `RLIMIT_AS`: returns -ENOMEM,
+        //    destination has no leaves, source is intact.
+        {
+            let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+            space
+                .map_anon_at(MapPlace::Fixed(a), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+                .map_err(|_| "src")?;
+            space
+                .map_anon_at(MapPlace::Fixed(b), 2 * PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+                .map_err(|_| "dst")?;
+            for va in [a, b, b + PAGE_SIZE] {
+                kassert_eq!(space.handle_page_fault(va, FAULT_WRITE), FaultResult::Resolved);
+            }
+            let src_frame = ktest_any_leaf(&space, a)?.phys;
+            let dst0 = ktest_any_leaf(&space, b)?.phys;
+            let dst1 = ktest_any_leaf(&space, b + PAGE_SIZE)?.phys;
+            // Post-unmap size is 1P; growth is +1P -> needs 2P, limit is 1P.
+            let tight = VmLimits { rlimit_as: PAGE_SIZE, ..VmLimits::UNLIMITED };
+            kassert_eq!(space.mremap(a, PAGE_SIZE, 2 * PAGE_SIZE, fixed, b, u64::MAX, tight), Err(errno::ENOMEM));
+            kassert!(!space.contains_vma(b));
+            kassert!(!space.contains_vma(b + PAGE_SIZE));
+            kassert!(file_vm_leaf(&space, b).is_none());
+            kassert!(file_vm_leaf(&space, b + PAGE_SIZE).is_none());
+            kassert_eq!(frame::user_count(dst0), 0);
+            kassert_eq!(frame::user_count(dst1), 0);
+            kassert!(space.contains_vma(a));
+            kassert_eq!(ktest_any_leaf(&space, a)?.phys, src_frame);
+            kassert_eq!(frame::user_count(src_frame), 1);
+            space.teardown();
+        }
+
+        // 2b. Failed FIXED growth releases the last writable shared file
+        // destination, including its cache pin, open reference and mapper count.
+        {
+            let vol = ktest_files::TmpfsVolume::new(647, 8 * PAGE_SIZE as usize);
+            let file = ktest_files::file(&vol.root, "fixed-destination", &vec![0x63; 2 * PAGE_SIZE as usize])?;
+            let counts = page_cache::page_cache_mappers(&*file).ok_or("mappers")?;
+            let opens = file.open_count();
+            let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+            space
+                .map_anon_at(MapPlace::Fixed(a), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+                .map_err(|_| "source")?;
+            space
+                .mmap_file(
+                    MapPlace::Fixed(b),
+                    2 * PAGE_SIZE,
+                    RW,
+                    file_vm_open(&file)?,
+                    0,
+                    Sharing::Shared,
+                    MapLock::UNLIMITED,
+                )
+                .map_err(|_| "file destination")?;
+            kassert_eq!(space.handle_page_fault(b, FAULT_WRITE), FaultResult::Resolved);
+            kassert_eq!(space.file_page_counts(), (1, 1));
+            kassert_eq!(space.mapped_file_count(), 1);
+            kassert_eq!(counts.writable_vmas(), 1);
+            let pin = Arc::clone(space.inner.lock().pinned_pages.get(&b).ok_or("pin")?);
+            let refs = Arc::strong_count(&pin);
+            let tight = VmLimits { rlimit_as: PAGE_SIZE, ..VmLimits::UNLIMITED };
+            kassert_eq!(space.mremap(a, PAGE_SIZE, 2 * PAGE_SIZE, fixed, b, u64::MAX, tight), Err(errno::ENOMEM));
+            kassert!(!space.contains_vma(b));
+            kassert!(file_vm_leaf(&space, b).is_none());
+            kassert!(file_vm_leaf(&space, b + PAGE_SIZE).is_none());
+            kassert_eq!(space.file_page_counts(), (0, 0));
+            // Both the leaf pin and WritableMap own an Arc to this cache page.
+            kassert_eq!(Arc::strong_count(&pin), refs - 2);
+            kassert_eq!(pin.writable_maps(), 0);
+            kassert_eq!(space.mapped_file_count(), 0);
+            kassert_eq!(counts.writable_vmas(), 0);
+            kassert_eq!(file.open_count(), opens);
+        }
+
+        // 3. Lumen refuses every MREMAP_DONTUNMAP by decision at flag validation,
+        // before lookup. This checks flag rejection, not Linux unmap order:
+        // Linux accepts MAYMOVE|DONTUNMAP for this equal-length mapping.
+        {
+            let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+            space
+                .map_anon_at(MapPlace::Fixed(a), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+                .map_err(|_| "src")?;
+            space
+                .map_anon_at(MapPlace::Fixed(b), PAGE_SIZE, RW, Sharing::Private, MapLock::UNLIMITED)
+                .map_err(|_| "dst")?;
+            kassert_eq!(space.handle_page_fault(a, FAULT_WRITE), FaultResult::Resolved);
+            kassert_eq!(space.handle_page_fault(b, FAULT_WRITE), FaultResult::Resolved);
+            let src_frame = ktest_any_leaf(&space, a)?.phys;
+            let dst_frame = ktest_any_leaf(&space, b)?.phys;
+            let dontunmap = u64::from(general::MREMAP_MAYMOVE | general::MREMAP_DONTUNMAP);
+            kassert_eq!(
+                space.mremap(a, PAGE_SIZE, PAGE_SIZE, dontunmap, b, u64::MAX, VmLimits::UNLIMITED),
+                Err(errno::EINVAL)
+            );
+            kassert!(space.contains_vma(a));
+            kassert!(space.contains_vma(b));
+            kassert_eq!(ktest_any_leaf(&space, a)?.phys, src_frame);
+            kassert_eq!(ktest_any_leaf(&space, b)?.phys, dst_frame);
+            kassert_eq!(frame::user_count(src_frame), 1);
+            kassert_eq!(frame::user_count(dst_frame), 1);
+            space.teardown();
+        }
         Ok(())
     }
 );

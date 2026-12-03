@@ -5329,7 +5329,7 @@ timers, allocation bounds and readiness wakes using made-up time.
 QEMU; real-hardware drivers (NVMe, AHCI, xHCI HID, a common NIC) in M12
 behind the same traits.
 
-## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646; capability namespaces M11)
+## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647; capability namespaces M11)
 
 Lumen runs two kinds of user code:
 
@@ -5344,7 +5344,7 @@ Lumen runs two kinds of user code:
    namespaces and network allowlists, preserving Principle 2 (no ambient
    authority for agents) without requiring custom `libc` or runtime forks.
 
-### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450; M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646)
+### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450; M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647)
 
 - **Register convention:** identical to Linux x86-64. Syscall number in `rax`;
   up to 6 arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` (`r10` replaces
@@ -6356,8 +6356,8 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 - `prlimit64` stores every resource per process: soft not above hard, raising the hard limit only as root. The census reads `STACK`, `RSS`, `NOFILE` and `AS`, and sets only `RLIMIT_STACK` (which works since M8).
 - **Enforced:**
   - `RLIMIT_STACK`, `RLIMIT_NOFILE` and `RLIMIT_NPROC`, as since M8 (C12, #435).
-  - `RLIMIT_AS`: `mmap`, `brk` (returns unchanged break per Linux `sys_brk`), demand stack growth (`SIGSEGV`, as `acct_stack_growth`), and `execve` (new image ELF segments plus initial 128 KiB committed stack) fail past it (`mmap_test` `ExceedLimitAS`); `mremap` checks growth under the address-space lock before mutation. Only the stack reservation VMA's committed low-water extent counts, not the full `RLIMIT_STACK` reservation. Decided deviation: `execve` checks `RLIMIT_AS` before the point of no return and returns `-ENOMEM` to the caller's intact address space, whereas Linux fails after flushing the old image (`SIGSEGV`).
-  - `RLIMIT_DATA`: `brk` (`check_data_rlimit` before the shrink/grow split, plus `may_expand_vm`) and every private writable mapping that isn't a stack, file-backed ones included (ld.so's data segments; Linux's `is_data_mapping`, since 4.7), in `mmap` and `mprotect` (`mprotect_fixup` when non-data pages become data); `mremap` checks growth under the address-space lock before mutation.
+  - `RLIMIT_AS`: `mmap`, `brk` (returns unchanged break per Linux `sys_brk`), demand stack growth (`SIGSEGV`, as `acct_stack_growth`), and `execve` (new image ELF segments plus initial 128 KiB committed stack) fail past it (`mmap_test` `ExceedLimitAS`); `mremap` checks growth under the address-space lock; with `MREMAP_FIXED` the destination (and a shrinking call's source tail) is already unmapped, as in v6.12 `mremap_to` (B2, #631). Only the stack reservation VMA's committed low-water extent counts, not the full `RLIMIT_STACK` reservation. Decided deviation: `execve` checks `RLIMIT_AS` before the point of no return and returns `-ENOMEM` to the caller's intact address space, whereas Linux fails after flushing the old image (`SIGSEGV`).
+  - `RLIMIT_DATA`: `brk` (`check_data_rlimit` before the shrink/grow split, plus `may_expand_vm`) and every private writable mapping that isn't a stack, file-backed ones included (ld.so's data segments; Linux's `is_data_mapping`, since 4.7), in `mmap` and `mprotect` (`mprotect_fixup` when non-data pages become data); `mremap` checks growth under the address-space lock; with `MREMAP_FIXED` the destination (and a shrinking call's source tail) is already unmapped, as in v6.12 `mremap_to` (B2, #631).
   - `RLIMIT_MEMLOCK`: the syscall reads the stored soft limit through `Process::memlock_soft`. All current Lumen callers are root with `CAP_IPC_LOCK`, so current and future locks bypass both the byte limit and zero-limit `EPERM` (Linux `can_do_mlock`/`mlock_future_ok`). Internal VM APIs still accept finite limits for unprivileged-policy tests.
   - `RLIMIT_FSIZE`: a write that starts at or past the limit sends process-directed `SIGXFSZ` (`si_code = SI_USER`, `si_pid = tgid`) and fails with `-EFBIG`; one that crosses it is cut short at the limit without `SIGXFSZ` (Linux's `generic_write_check_limits`). `copy_file_range` checks `pos_out >= limit` even for `len == 0` (`generic_copy_file_checks`); `sendfile` checks on the first write step (so `in_fd` at EOF returns `0` with no signal; `sendfile` refuses `O_APPEND` on regular outputs with `-EINVAL`). `truncate`/`ftruncate` past the limit send process-directed `SIGXFSZ` and fail with `-EFBIG` (`inode_newsize_ok`); mode-zero `fallocate` enforces the limit through `check_fsize_fallocate`. Its `FALLOC_FL_KEEP_SIZE` exemption is unreachable until nonzero modes are supported. Known deviation: the `RLIMIT_FSIZE` byte budget is computed once per call outside the lock that orders the write (`O_APPEND` `write`/`writev`/`pwrite64` read the inode size before `append`; `sendfile` reads the shared offset under a `lock_pos` released before writing); Linux re-checks under `inode_lock`, so concurrent writers to the same inode can overshoot by up to one call's budget (`<= MAX_RW_COUNT` for regular-file writes and `sendfile`).
 - **Stored and reported only, with reasons:**
@@ -6388,7 +6388,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
     - **The thread:** a reclaim thread (`kreclaimd`), holding no lock when it starts a pass, runs today's two passes until free frames reach `max(F/32, 2 * low_mem_threshold())` or a pass reclaims nothing.
     - **When it runs:** CPU 0's timer checks `LOW_MEM` every 100 ms and wakes the blocked worker only when set and past backoff (idle ticks produce no worker switches or logs). It is also woken explicitly from sleep-safe points: the user fault path before its retry, and the pre-reclaim before Lock 4.
     - **Backoff:** after a pass that made no progress (memory mostly anonymous, `tmpfs`, pinned or mapped, or an errored volume's dirty pages, which reclaim keeps), it consumes the flag and doubles its timer up to 5 s until a pass makes progress again, so it never spins or runs a fruitless pass ten times a second.
-  - **A retry on a failed user fault.** When a frame allocation fails, `handle_page_fault` (Lock 1 only) wakes kreclaimd, calls clean-only reclaim and retries once. Dirty writeback can allocate infallibly in ext4plus and the block cache, so it stays with preflight/kreclaimd and stops below a 256-frame reserve. Every caller receives this behavior, including kernel user-copy fixups, `MADV_POPULATE` and stack growth.
+  - **A retry on a failed user fault.** When a frame allocation fails, `handle_page_fault_with` (Lock 1 only) wakes kreclaimd, calls clean-only reclaim and retries once. Dirty writeback can allocate infallibly in ext4plus and the block cache, so it stays with preflight/kreclaimd and stops below a 256-frame reserve. Every caller receives this behavior, including kernel user-copy fixups, `MADV_POPULATE` and stack growth.
     - The frame allocator never reclaims itself: page-cache fills allocate under Locks 4 and 5, and the CoW copy under Lock 1.
     - A page-cache fill that finds no frame returns `-ENOMEM` as today, after its pre-reclaim before Lock 4, which also calls `reclaim_for_memory` below the low threshold even below the cache soft target.
   - **No periodic write-back in M10:** dirty pages reach the disk through `sync`, `fsync`, `msync` and reclaim, as today. A timed flusher would need a dirtied-at time per page and an error path to `fsync`. That is left for later.
@@ -7101,9 +7101,9 @@ the largest memory footprint, as Linux's OOM killer chooses. Recovery retries
 before selection and after each victim's teardown.
 
 **Where it runs.**
-- **The helper:** `mm::oom::recover(space, addr, error_code) ->
+- **The helper:** `mm::oom::recover(space, addr, error_code, growth) ->
   Recovered`. `Recovered` is one of `Resolved`, `Failed(FaultFailure)`
-  (`Invalid` or `Bus`), `Dying` or `Fallback`. B2 adds a
+  (`Invalid` or `Bus`), `Dying` or `Fallback`. B2 added the
   `StackGrowth` argument, which `recover` passes unchanged to its retry
   (see "Shared files"). It
   runs the protocol below and is called with interrupts on and no lock
@@ -7322,7 +7322,7 @@ before selection and after each victim's teardown.
 
 **The protocol** (`oom::recover`), with no lock held and interrupts on:
 0. **Initial retry:** capture `began = OOM_GEN`. Unless already dying,
-   retry `handle_page_fault` once before selecting anything. This catches
+   retry `handle_page_fault_with` once before selecting anything. This catches
    frames freed between the caller's exhausted fault and entry to recovery.
    Return `Resolved` or `Failed` immediately; on OOM continue below.
 1. **Already dying:** if the faulter's thread or process is exiting, or its own
@@ -7374,7 +7374,7 @@ before selection and after each victim's teardown.
      Lumen's long waits (pipes, sockets, futexes, child state, record
      locks) are killable.
 5. **Retry:** after a wait (including polling), mark the last chance used.
-   Call `handle_page_fault` again with no lock held.
+   Call `handle_page_fault_with` again with no lock held.
    - **`Resolved`:** return `Resolved`.
    - **`Invalid` or `BusError`:** return `Failed(Invalid)` or `Failed(Bus)`.
    - **`OutOfMemory`:** go back to **Already dying**.
@@ -7552,7 +7552,7 @@ PR needs a heavy run on KVM.
   ten ktests, harness tests and `cargo:lumen-proc`. Both name
   `scenario:test_ktest::test_in_kernel_tests_pass` for the exact log checks. The PR also needs a heavy run (`test_mm_scale`).
 
-##### B2 (#611, #613, #631): `mm` edge cases
+##### B2 (#611, #613, #631, designed in #645, built in #647): `mm` edge cases
 
 - **#611, `RLIMIT_AS` for stack growth comes from the faulting process.**
   - **Linux:** `acct_stack_growth` (`mm/mmap.c:1011`) calls
@@ -7560,7 +7560,7 @@ PR needs a heavy run on KVM.
     `current->signal` (`mm/mmap.c:2010`). That is the faulting task's
     limit, even when `clone(CLONE_VM)` without `CLONE_THREAD` shares the
     mm between processes with different limits.
-  - **Lumen today:** one cached `AddressSpace::rlimit_as`, overwritten by
+  - **Before B2:** one cached `AddressSpace::rlimit_as`, overwritten by
     whichever sharer last called `setrlimit`.
   - **Fix:**
     - **Remove the cache:** `AddressSpace::rlimit_as`, `set_rlimit_as`
@@ -7572,16 +7572,18 @@ PR needs a heavy run on KVM.
     - **Pass the limit in:** the fault path takes it as an argument,
       `handle_page_fault_with(addr, error_code, growth: StackGrowth)`,
       where `StackGrowth` is `Allow { rlimit_as }` or `Deny`.
-      - `idt.rs`'s `#PF` arm and B1's retry in `oom::recover` pass
-        `Allow`, with the faulting process's soft limit read before
-        Lock 1.
+      - `idt.rs`'s `#PF` arm and the ring-3 OOM arm's call to
+        `oom::recover` pass `Allow`, with the faulting process's soft limit
+        read before Lock 1. `recover` passes its caller's policy unchanged
+        (`Deny` from `fault_in_writable`).
       - The read is lock-free: a per-`Process` `AtomicU64` mirror of the
-        soft `RLIMIT_AS`. It is written under `Process::signal` in two
-        places: `inherit_signals` (fork and clone copy the parent's
+        soft `RLIMIT_AS`, initialized from the `SignalState` passed to
+        `Process::new`. `publish_rlimit_as` updates it under `Process::signal`
+        in two places: `inherit_signals` (fork and clone copy the parent's
         rlimits there, after `Process::new` built default ones) and the
         `RLIMIT_AS` arm of `rlimit_checked`, inside its lock hold.
-      - A thread with no Linux process (kernel threads and ktests use
-        `try_current_thread`) gets `Allow { rlimit_as: u64::MAX }`.
+      - With no Linux thread (`try_current_thread` on kernel threads and
+        bare ktest threads), the policy is `Allow { rlimit_as: u64::MAX }`.
     - **`handle_page_fault(addr, error_code)`** stays as a wrapper for the
       ktests. It builds `StackGrowth` from the current thread through the
       same helper `idt.rs` uses.
@@ -7591,9 +7593,12 @@ PR needs a heavy run on KVM.
   - **Paths that copy pages in don't grow the stack (Linux's GUP):**
     `user::fault_in_writable` and `madvise`'s `MADV_POPULATE_*` loop
     (`user_vm.rs`) pass `Deny`.
-    - In v6.12, GUP never expands a stack (`gup_vma_lookup`,
-      `mm/gup.c:1326–1358`), and both are GUP paths in Linux: futex's
-      `fault_in_user_writeable` and `madvise_populate`.
+    - In v6.12, writable fault-in follows `fixup_user_fault` to
+      `gup_vma_lookup` (`mm/gup.c:1326–1358, 1636`), which never grows
+      the stack and yields `-EFAULT` below its VMA.
+    - `MADV_POPULATE_*` follows `__get_user_pages` with
+      `FOLL_MADV_POPULATE` to `vma_lookup` (`mm/gup.c:1441–1446`):
+      below the stack VMA it returns `-ENOMEM`, without growth.
     - So a futex word's write fault-in below `stack_committed` is
       `-EFAULT`. A futex read through a user copy still grows the stack,
       in Linux and in Lumen.
@@ -7607,20 +7612,28 @@ PR needs a heavy run on KVM.
     added later must pass the accessor's limit.
   - **Tests:**
     - **A ktest:** two processes share one space through
-      `CLONE_VM | SIGCHLD`, and the faults are built through the same
-      helper `idt.rs` uses.
+      `CLONE_VM | SIGCHLD`. Direct faults use the same policy helper
+      as `idt.rs`, and user copies exercise the real `#PF` fixup arm.
       1. The child sets its `RLIMIT_AS` through the `setrlimit` syscall
          path, to the space's current `statm().size` in bytes.
-      2. It touches the page just below `stack_committed`: `SIGSEGV`.
-      3. The parent, with its higher limit, touches the same page and
-         succeeds.
-      4. A forked child of the limited process inherits its limit (the
-         mirror's initialisation).
+      2. Below `stack_committed`, the direct fault is `Invalid` and
+         `copy_to_user` fails through the `#PF` fixup arm.
+      3. A forked child of the limited process inherits its limit through
+         the publish in `inherit_signals`.
+      4. After reaping the child, the parent, with its higher limit,
+         successfully copies to the same page.
     - **A second ktest,** run inside the space (`UserSpaceGuard::enter`):
       below `stack_committed`, `fault_in_writable` gives
       `FaultIn::Fault` (`-EFAULT`) and `MADV_POPULATE_WRITE` gives
       exactly `-ENOMEM`, and `stack_committed` doesn't move.
-    - **The `mm.toml` row.**
+    - **`oom_retry_keeps_stack_growth_policy`:** an unlimited stack-growth
+      fault exhausts two injected allocation failures, then resolves on
+      recovery's first retry. Both direct recovery and the ring-3 OOM arm
+      map the page, lower `stack_committed` and leave no signal pending.
+      A tight limit rejects growth before injected OOM, so the limited
+      retry policy remains untested.
+    - **The `mm.toml` row** also gates
+      `test_linux_proc::test_rlimit_as_data_and_fsize`.
 - **#613, an `mremap` that moves stack pages takes them out of the stack
   reservation.**
   - **Linux:**
@@ -7632,7 +7645,7 @@ PR needs a heavy run on KVM.
       `stack_vm` (`mm/mremap.c:769`, `mm/mmap.c:2033`).
     - So it counts against `RLIMIT_AS` in full, and never against
       `RLIMIT_DATA` (`is_data_mapping`, `mm/vma.h:391`).
-  - **Lumen today:** the destination keeps `is_stack` (`lumen-vm`'s
+  - **Before B2:** the destination keeps `is_stack` (`lumen-vm`'s
     `validate_remap`, `crates/lumen-vm/src/flags.rs`). So `charged_start`
     clamps it to `stack_committed` and charges nothing, and a later refault
     of a discarded page treats the distance to the stack as growth.
@@ -7669,13 +7682,19 @@ PR needs a heavy run on KVM.
       - a moved heap stays `None`;
       - an in-place resize (`dest == old`) stays `Reservation`;
       - `Moved` never merges with `Reservation`;
-      - moving uncommitted pages is refused.
+      - moving uncommitted pages is refused;
+      - moving exactly `stack_committed` succeeds and preserves accounting;
+      - `StackBounds::uncommitted` checks the boundary and all three roles.
     - **The host repro from the issue:** moving one committed page keeps
       `total_bytes` at 131072.
-    - **A ktest:** move a populated stack page, then check that:
+    - **A ktest:** refuse uncommitted FIXED moves without changing a live
+      destination and refuse uncommitted non-FIXED shrinking; move a
+      populated page exactly at `stack_committed`, then check that:
       - `statm().size` and `data_stack` are unchanged;
       - an `mmap` that would exceed `RLIMIT_AS` by that page is refused;
-      - a refault after `MADV_DONTNEED` doesn't move `stack_committed`.
+      - refaulting at the exact `RLIMIT_AS`, `MADV_POPULATE_WRITE`, and
+        `fault_in_writable` all succeed after `MADV_DONTNEED`, without
+        moving `stack_committed`.
 - **#631, a failed fixed `mremap` keeps v6.12's side effects.**
   - **Linux:** `mremap_to` (`mm/mremap.c:912–933`) runs in this order:
     1. Only with `MREMAP_FIXED`, it unmaps the destination
@@ -7684,16 +7703,18 @@ PR needs a heavy run on KVM.
        `[addr+new_len, addr+old_len)` and sets `old_len = new_len`.
        `MREMAP_DONTUNMAP` requires `old_len == new_len`, so it never
        reaches this step.
-    3. Only then come `vma_to_resize`'s checks (lines 849–869): the span
-       `-EFAULT`, `VM_DONTEXPAND`'s `-EFAULT`, mlock's `-EAGAIN`,
-       `may_expand_vm`'s `-ENOMEM`. After them come `MREMAP_DONTUNMAP`'s
-       own `may_expand_vm` check (937–941) and `get_unmapped_area`.
+    3. Only then come `vma_to_resize`'s checks (lines 839–869): the
+       private zero-length `-EINVAL` (839), the span `-EFAULT`, the
+       pgoff-overflow `-EINVAL` (856–859), `VM_DONTEXPAND`'s `-EFAULT`,
+       mlock's `-EAGAIN`, and `may_expand_vm`'s `-ENOMEM`. After them come
+       `MREMAP_DONTUNMAP`'s own `may_expand_vm` check (937–941) and
+       `get_unmapped_area`.
 
     So a fixed call failing any of those has already unmapped the
     destination, and a shrinking one has also unmapped the source tail.
     The source's head stays mapped. A `MREMAP_DONTUNMAP` call without
     `MREMAP_FIXED` unmaps nothing.
-  - **Lumen today:** `AddressSpace::mremap` returns `-EFAULT` first, and
+  - **Before B2:** `AddressSpace::mremap` returns `-EFAULT` first, and
     runs its growth check (`check_mremap_growth`) before any unmap.
   - **Fix:**
     - Do Linux's unmaps, in Linux's order: the destination only with
@@ -7705,7 +7726,8 @@ PR needs a heavy run on KVM.
       `release_unmapped_files`.
     - This applies to private and shared mappings.
     - The checks that precede Linux's unmaps stay first: alignment,
-      `TASK_SIZE`, overlap and map count.
+      `TASK_SIZE` and overlap. Lumen has no `max_map_count`; its
+      move-buffer reservation stays before the destructive unmaps.
   - **Tests:**
     - `mremap_test:PrivateShared/MremapParamTest.Fixed_ShrinkingAcrossVMAs/0`
       and `/1` leave `gvisor-mm-xfail.txt`.
@@ -7715,8 +7737,18 @@ PR needs a heavy run on KVM.
     - **The growing case:** a fixed growing remap refused for `RLIMIT_AS`
       returns `-ENOMEM`, the destination has no leaves, and the source is
       intact. The limit sits below the post-unmap size plus the growth.
-    - **`MREMAP_DONTUNMAP` without `MREMAP_FIXED`:** a failing call unmaps
-      nothing.
+    - **File destination:** refused FIXED growth releases a shared writable
+      tmpfs destination's leaves, cache pin, mapping and writable-VMA count.
+    - **Exec-image destination:** `madvise_preserves_elf_image_bytes_and_execution`
+      moves an anonymous page onto image-named `.data`, checks that the old
+      image range no longer covers it, then discards and refaults zeroes.
+      The shrinking shared-file case also checks both source head pins.
+    - **Positive growth:** FIXED growth succeeds when it fits only after
+      releasing the destination's charge.
+    - **`MREMAP_DONTUNMAP` flag rejection:** Lumen refuses every such call
+      by decision before lookup, so nothing is unmapped. This tests the
+      flag gate, not Linux unmap order; Linux accepts equal-length
+      `MAYMOVE | DONTUNMAP` for this mapping.
     - The checks look at leaves and reference counts, not the global
       `frame::counts`, which other CPUs change.
 - **B2 owns:**
