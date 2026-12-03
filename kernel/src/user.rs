@@ -570,13 +570,15 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     }
     let space = sched::current_address_space().ok_or(FaultIn::Fault)?;
     // A kernel-mode write (error code bit 1, not bit 2): what a store from a
-    // user copy would raise.
+    // user copy would raise. Linux's GUP (`gup_vma_lookup`) never expands a
+    // stack VMA, so pass `StackGrowth::Deny`, and keep it for the OOM retry.
     let error_code = 1 << 1;
-    match space.handle_page_fault(addr, error_code) {
+    let growth = crate::mm::user_vm::StackGrowth::Deny;
+    match space.handle_page_fault_with(addr, error_code, growth) {
         crate::mm::user_vm::FaultResult::Resolved => Ok(()),
         crate::mm::user_vm::FaultResult::OutOfMemory => {
             use crate::mm::oom::{self, Recovered};
-            match oom::recover(&space, addr, error_code) {
+            match oom::recover(&space, addr, error_code, growth) {
                 Recovered::Resolved => Ok(()),
                 Recovered::Failed(_) => Err(FaultIn::Fault),
                 Recovered::Dying => Err(FaultIn::OutOfMemory),

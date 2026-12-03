@@ -344,3 +344,14 @@ tests = [
     "harness:test_klog::test_oom_poll_info_fields",
     "harness:test_klog::test_oom_writable_fallback_warning_is_exact_and_not_host_timed",
 ]
+
+[[feature]]
+name = "Wave B mm edge cases (#611, #613, #631): per-process lock-free RLIMIT_AS mirror for CLONE_VM stack growth and GUP StackGrowth::Deny on fault_in_writable/MADV_POPULATE_*; Vma::stack StackRole { None, Reservation, Moved } preserving full accounting and stopping growth after moving committed stack pages; Linux v6.12 MREMAP_FIXED destination and shrinking-tail unmap order before vma_to_resize checks"
+milestone = "post-M10"
+tests = [
+    "cargo:lumen-vm",
+    "ktest:lumen_kernel::linux::process::rlimit_as_stack_growth_is_per_clone_vm_process",
+    "ktest:lumen_kernel::mm::user_vm::stack_growth_denied_for_gup_paths",
+    "ktest:lumen_kernel::mm::user_vm::mremap_moved_stack_preserves_accounting_and_stops_growth",
+    "ktest:lumen_kernel::mm::user_vm::mremap_failed_fixed_unmaps_match_linux_v6_12",
+]

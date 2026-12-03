@@ -7101,9 +7101,9 @@ the largest memory footprint, as Linux's OOM killer chooses. Recovery retries
 before selection and after each victim's teardown.
 
 **Where it runs.**
-- **The helper:** `mm::oom::recover(space, addr, error_code) ->
+- **The helper:** `mm::oom::recover(space, addr, error_code, growth) ->
   Recovered`. `Recovered` is one of `Resolved`, `Failed(FaultFailure)`
-  (`Invalid` or `Bus`), `Dying` or `Fallback`. B2 adds a
+  (`Invalid` or `Bus`), `Dying` or `Fallback`. B2 added the
   `StackGrowth` argument, which `recover` passes unchanged to its retry
   (see "Shared files"). It
   runs the protocol below and is called with interrupts on and no lock

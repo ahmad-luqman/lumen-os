@@ -345,7 +345,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and `statm` (resident/shared/text/data+stack pages, counting `PROT_NONE`
   leaves as resident, `text_pages` from `PF_X` ELF segments, stack reservation
   charged by its `stack_committed` low-water mark with 128 KiB initial expansion
-  and `rlimit_as`-checked demand stack growth), `set_rlimit_as`,
+  and `StackGrowth`-checked demand stack growth via `handle_page_fault_with`,
+  using `Process::rlimit_as_soft` / `current_stack_growth` for `#PF` and
+  `StackGrowth::Deny` for `fault_in_writable` and `MADV_POPULATE_*` (#611);
+  `StackRole::Moved` stack pages charged in full and never grown (#613);
+  `mremap` performing `MREMAP_FIXED` destination and shrinking-tail unmaps
+  before `vma_to_resize` checks (#631); ktests
+  `linux::process::rlimit_as_stack_growth_is_per_clone_vm_process`,
+  `stack_growth_denied_for_gup_paths`,
+  `mremap_moved_stack_preserves_accounting_and_stops_growth`,
+  `mremap_failed_fixed_unmaps_match_linux_v6_12`),
   `mmap_anon_with_limits`/`map_anon_at_with_limits`/`mmap_file_with_limits`/
   `mprotect_with_limits`/`brk_with_limits`, and `mremap` growth checks (#598);
   `release_order`, the ktests' unmap-order recorder).
@@ -1312,7 +1321,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   anonymous (`Backing::Anonymous` private, `Backing::SharedAnon` with object identity and offset) or
   file-backed (`Backing`, `Backing::is_shared`, `FileMapping`), the `VmaMap` (sorted
   by start in a `BTreeMap`: `map`/`map_with_limits` with `MapPlace` hint/fixed/no-replace,
-  `map_stack` (`Vma::is_stack`), `unmap`, `protect`/`protect_with_limits`, coalescing,
+  `map_stack` (`Vma::stack: StackRole { None, Reservation, Moved }`, #613), `unmap`, `protect`/`protect_with_limits`, coalescing,
   `VmLimits`, `StackBounds`, `is_data_mapping`/`is_data_vma`/`charged_start`/`vma_charged_len`,
   `check_expand`, `check_mremap_growth`, #598), the `Brk` cursor (`set`/`set_with_limits`,
   `with_limit_and_data`, #598), and `maps`

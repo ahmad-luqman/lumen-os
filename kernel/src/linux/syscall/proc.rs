@@ -679,10 +679,13 @@ mod tests {
                 // is preserved across `fork_copy`, and fails (`FaultResult::Invalid` -> SIGSEGV)
                 // when growth would exceed `RLIMIT_AS`.
                 let s_before_grow = loaded.statm().size;
-                loaded.set_rlimit_as(u64::MAX);
                 let grow_target = lumen_vm::USER_STACK_TOP - (32 + 4 + 64) * P;
                 kassert_eq!(
-                    loaded.handle_page_fault(grow_target, (1 << 1) | (1 << 2)),
+                    loaded.handle_page_fault_with(
+                        grow_target,
+                        (1 << 1) | (1 << 2),
+                        crate::mm::user_vm::StackGrowth::Allow { rlimit_as: u64::MAX },
+                    ),
                     crate::mm::user_vm::FaultResult::Resolved
                 );
                 let s_grown = loaded.statm().size;
@@ -690,9 +693,12 @@ mod tests {
                 let forked = loaded.fork_copy().map_err(|_| "fork_copy stack_committed")?;
                 kassert_eq!(forked.statm().size, s_grown);
                 forked.teardown();
-                loaded.set_rlimit_as(s_grown * P);
                 kassert_eq!(
-                    loaded.handle_page_fault(grow_target - P, (1 << 1) | (1 << 2)),
+                    loaded.handle_page_fault_with(
+                        grow_target - P,
+                        (1 << 1) | (1 << 2),
+                        crate::mm::user_vm::StackGrowth::Allow { rlimit_as: s_grown * P },
+                    ),
                     crate::mm::user_vm::FaultResult::Invalid
                 );
                 kassert_eq!(loaded.statm().size, s_grown);

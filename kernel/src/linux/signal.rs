@@ -187,7 +187,7 @@ pub fn exception(trap: &arch::idt::TrapFrame, cr2: u64, bus: bool, oom: bool) {
     let bus = if oom {
         use crate::mm::oom::{self, FaultFailure, Recovered};
         let space = sched::current_address_space().expect("ring-3 fault has an address space");
-        match oom::recover(&space, cr2, trap.error_code) {
+        match oom::recover(&space, cr2, trap.error_code, process::current_stack_growth()) {
             Recovered::Resolved | Recovered::Dying => return,
             Recovered::Failed(FaultFailure::Bus) => true,
             Recovered::Failed(FaultFailure::Invalid) => false,
