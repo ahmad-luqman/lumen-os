@@ -14,7 +14,7 @@
 //! [`DevId::NSFS`]: crate::DevId::NSFS
 
 use crate::MAX_FDS;
-use crate::types::{InodeType, WritePolicy};
+use crate::types::{InodeType, WritePolicy, WriteShape};
 use crate::{DETACHED_INO_BIT, VfsError};
 
 /// `/proc` itself.
@@ -435,6 +435,18 @@ impl ProcKind {
         }
     }
 
+    /// How write syscalls drive writes to this node: `/proc/<pid>/comm` is a
+    /// 15-byte [`WriteShape::SingleShot`] (no `FMODE_PWRITE`, no
+    /// `.splice_write`), `/proc/<pid>/{uid_map,gid_map}` have `.write` only
+    /// ([`WriteShape::NoSplice`]), and all other nodes use [`WriteShape::Stream`].
+    pub const fn write_shape(self) -> WriteShape {
+        match self {
+            Self::PidComm(_) => WriteShape::SingleShot { max: 15 },
+            Self::PidUidMap(_) | Self::PidGidMap(_) => WriteShape::NoSplice,
+            _ => WriteShape::Stream,
+        }
+    }
+
     /// The node's permission bits: directories `0555`, symlinks `0777`,
     /// writable sysctls, `comm`, and `uid_map`/`gid_map` `0644`, other files `0444`.
     pub const fn mode(self) -> u16 {
@@ -777,6 +789,18 @@ mod tests {
                 _ => WritePolicy::Normal,
             };
             assert_eq!(kind.write_policy(), want, "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn write_shape_matches_linux() {
+        for kind in all_kinds(9) {
+            let want = match kind {
+                ProcKind::PidComm(_) => WriteShape::SingleShot { max: 15 },
+                ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => WriteShape::NoSplice,
+                _ => WriteShape::Stream,
+            };
+            assert_eq!(kind.write_shape(), want, "{kind:?}");
         }
     }
 

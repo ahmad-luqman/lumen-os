@@ -17,20 +17,25 @@
 //! generate per call. The root-writable `0644`
 //! `/proc/sys/net/ipv4/ip_local_port_range` controls the stack's runtime range.
 //! `/proc/filesystems` (`0444`) lists Lumen's mounted filesystem types.
-//! `/proc/<pid>/comm` (`0644`, single-shot write via `fd.rs`, `pwrite64`
-//! `-ESPIPE`) reads and updates the leader's 15-byte comm; `/proc/<pid>/limits`
-//! (`0444`) formats the process's `RLIMIT_*` table. Each mount caches per-pid
-//! inodes weakly in `ProcfsShared::pid_cache`, binding them to `Weak<Process>`
-//! so `lock_id` and inotify watches stay stable while a process lives and split
-//! cleanly on PID reuse without aliasing: all bound per-pid regular files
-//! (`comm`, `limits`, `maps`, `statm`, `status`, `uid_map`, `gid_map`) read
-//! through the pinned `Arc<Process>` and return `-ESRCH` once reaped, while an
-//! already-opened `/proc/<pid>/mounts` stays readable after reap (matching
-//! Linux's pinned namespace). `/proc/<pid>/{comm,uid_map,gid_map}`
+//! `/proc/<pid>/comm` (`0644`, single-shot write via `WriteShape::SingleShot`
+//! in `fd.rs`, `pwrite64`/`pwritev` `-ESPIPE`, `sendfile`/`splice` `-EINVAL`)
+//! reads and updates the leader's 15-byte comm; `/proc/<pid>/limits` (`0444`)
+//! formats the process's `RLIMIT_*` table. Each mount caches per-pid inodes
+//! weakly in `ProcfsShared::pid_cache`, binding them to `Weak<Process>` so
+//! `lock_id` and inotify watches stay stable while a process lives and split
+//! cleanly on PID reuse: bound per-pid regular-file reads/writes (`comm`,
+//! `limits`, `maps`, `statm`, `status`) read through the pinned `Arc<Process>`
+//! without aliasing and return `-ESRCH` once reaped, while already-opened
+//! `/proc/<pid>/{mounts,uid_map,gid_map}` stay readable after reap (matching
+//! Linux's pinned mount/user namespaces). Per-pid directory `lookup`/`readdir`
+//! still resolve by numeric pid (open-at through a held stale directory fd can
+//! see a reused pid), while directory `stat`/setattr liveness follows the
+//! `Weak<Process>` binding. `/proc/<pid>/{comm,uid_map,gid_map}`
 //! report mode `0644` and permit write opens, `truncate`/`ftruncate`, `chown`,
 //! and `utimensat` (`chmod` returns `-EPERM`, matching Linux `proc_setattr`);
 //! `uid_map`/`gid_map` writes always return `-EPERM` regardless of offset,
-//! size, or task reap
+//! size, or task reap (`WriteShape::NoSplice` refuses `sendfile`/`splice` with
+//! `-EINVAL`, matching Linux's `.write`-only fops)
 //! (Linux `proc_uid_map_write`/`proc_gid_map_write` check `!ns->parent` before
 //! `map_write`, and Lumen has only the initial user namespace). Magic symlinks
 //! (`/proc/<pid>/fd/*` and `/proc/<pid>/ns/net`) implement `resolve_magic_link()`
@@ -51,7 +56,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use lumen_vfs::pseudo::fill_readdir;
 use lumen_vfs::{
     AdvisoryLocks, DevId, DirEntry, FileSystem, Ino, InodeType, Metadata, SetTime, Timespec, VfsError, VfsInode,
-    WritePolicy, next_lock_id,
+    WritePolicy, WriteShape, next_lock_id,
 };
 
 use crate::arch;
@@ -76,7 +81,7 @@ const INIT_ID_MAP: &[u8] = b"         0          0 4294967295\n";
 
 /// A `readdir` entry for `kind`, named `name`.
 /// `/proc`'s `readdir` cursor for pid 0: a process's directory is keyed
-/// by this plus its pid, past the fixed entries' 0 to 7.
+/// by this plus its pid, past the fixed entries' 0 to 8.
 const PROC_PID_CURSOR: u64 = 0x100;
 
 /// `/proc/<pid>/fd`'s `readdir` cursor for fd 0, past `.` and `..`.
@@ -172,6 +177,14 @@ const fn fixed_index(kind: ProcKind) -> Option<usize> {
     }
 }
 
+const _: () = {
+    let mut i = 0;
+    while i < FIXED_KINDS.len() {
+        assert!(matches!(fixed_index(FIXED_KINDS[i]), Some(idx) if idx == i));
+        i += 1;
+    }
+};
+
 /// Single kernel-wide initial network namespace inode on `DevId::NSFS` (`0:10`),
 /// shared across every `procfs` mount so every `/proc/<pid>/ns/net` resolves
 /// to the exact same `Arc` (matching Linux's `init_net.ns`).
@@ -204,7 +217,7 @@ struct ProcfsShared {
 
 impl ProcfsShared {
     fn root(&self) -> &Arc<ProcfsInode> {
-        &self.fixed[0]
+        &self.fixed[fixed_index(ProcKind::Root).expect("root in FIXED_KINDS")]
     }
 
     fn fixed_inode(&self, kind: ProcKind) -> Option<Arc<ProcfsInode>> {
@@ -227,40 +240,32 @@ impl ProcfsShared {
         target: &Arc<process::Process>,
     ) -> Result<Arc<ProcfsInode>, VfsError> {
         debug_assert!(!matches!(kind, ProcKind::InitNetNs | ProcKind::PidFdLink(_, _)));
-        // Declared before the lock guard so any displaced `Arc` drops after
-        // `pid_cache` is released.
-        let mut displaced_node: Option<Arc<ProcfsInode>> = None;
-        let mut displaced_proc: Option<Arc<process::Process>> = None;
+        // Declared before the lock guard so any deferred `Arc` (either a
+        // replaced stale node or a kept live node checked during a collision)
+        // drops only after `pid_cache` is released.
+        let mut deferred_node: Option<Arc<ProcfsInode>> = None;
+        let mut deferred_proc: Option<Arc<process::Process>> = None;
         let res = {
             let mut cache = self.pid_cache.lock();
             match cache.binary_search_by_key(&kind, |&(k, _)| k) {
                 Ok(idx) => {
+                    let mut existing_live = false;
                     if let Some(existing) = cache[idx].1.upgrade() {
                         if existing.same_process(target) {
-                            Ok(existing)
-                        } else {
-                            let existing_live = match existing.process.upgrade() {
-                                Some(p) => {
-                                    let live = process::is_active_process(&p);
-                                    displaced_proc = Some(p);
-                                    live
-                                }
-                                None => false,
-                            };
-                            displaced_node = Some(existing);
-                            if existing_live {
-                                Ok(self.new_inode(kind, Arc::downgrade(target)))
-                            } else {
-                                let candidate = self.new_inode(kind, Arc::downgrade(target));
-                                cache[idx].1 = Arc::downgrade(&candidate);
-                                Ok(candidate)
-                            }
+                            return Ok(existing);
                         }
-                    } else {
-                        let candidate = self.new_inode(kind, Arc::downgrade(target));
-                        cache[idx].1 = Arc::downgrade(&candidate);
-                        Ok(candidate)
+                        existing_live = existing.process.upgrade().is_some_and(|p| {
+                            let live = process::is_active_process(&p);
+                            deferred_proc = Some(p);
+                            live
+                        });
+                        deferred_node = Some(existing);
                     }
+                    let candidate = self.new_inode(kind, Arc::downgrade(target));
+                    if !existing_live {
+                        cache[idx].1 = Arc::downgrade(&candidate);
+                    }
+                    Ok(candidate)
                 }
                 Err(_) => {
                     cache.retain(|(_, w)| w.strong_count() > 0);
@@ -275,7 +280,7 @@ impl ProcfsShared {
                 }
             }
         };
-        drop((displaced_node, displaced_proc));
+        drop((deferred_node, deferred_proc));
         res
     }
 
@@ -348,10 +353,6 @@ static SNAPSHOT_FALLBACKS: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn is_procfs(inode: &dyn VfsInode) -> bool {
     inode.dev_id() == DevId::PROCFS || inode.as_any().is_some_and(|i| i.is::<ProcfsInode>())
-}
-
-pub(crate) fn is_pid_comm(inode: &dyn VfsInode) -> bool {
-    inode.as_any().and_then(|a| a.downcast_ref::<ProcfsInode>()).is_some_and(|p| matches!(p.kind, ProcKind::PidComm(_)))
 }
 
 pub(crate) fn read_sequence_for(inode: &dyn VfsInode) -> Option<ReadSequence> {
@@ -608,7 +609,7 @@ impl ProcfsInode {
             ProcKind::PidComm(_) => (|_, proc_weak| process::try_process_comm(&bound(proc_weak)?), Snapshot),
             ProcKind::PidLimits(_) => (
                 |_, proc_weak| {
-                    let limits = process::try_process_rlimits(&bound(proc_weak)?)?;
+                    let limits = process::process_rlimits(&bound(proc_weak)?);
                     let mut text = FallibleText::default();
                     let _ = lumen_vfs::procfs::write_pid_limits(&mut text, &limits);
                     Ok(text.finish()?.into_bytes())
@@ -618,7 +619,8 @@ impl ProcfsInode {
             ProcKind::PidMaps(_) => (|_, proc_weak| process::try_process_maps(&bound(proc_weak)?), Snapshot),
             ProcKind::PidStatm(_) => (
                 |_, proc_weak| {
-                    process::try_process_statm(&bound(proc_weak)?).and_then(|statm| try_format(format_args!("{statm}")))
+                    let statm = process::process_statm(&bound(proc_weak)?);
+                    try_format(format_args!("{statm}"))
                 },
                 Snapshot,
             ),
@@ -627,7 +629,7 @@ impl ProcfsInode {
                     let proc = bound(proc_weak)?;
                     let mut text = FallibleText::default();
                     let _ = writeln!(text, "Pid:\t{}", proc.pid());
-                    if let Some(space) = process::process_address_space(&proc) {
+                    if let Some(space) = proc.address_space() {
                         let status = space.vm_status();
                         let _ = writeln!(text, "VmLck:\t{} kB", status.locked_bytes / 1024);
                         let _ = writeln!(text, "VmPTE:\t{} kB", status.page_table_bytes / 1024);
@@ -636,13 +638,10 @@ impl ProcfsInode {
                 },
                 Snapshot,
             ),
-            ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => (
-                |_, proc_weak| {
-                    let _proc = bound(proc_weak)?;
-                    try_bytes(INIT_ID_MAP)
-                },
-                Snapshot,
-            ),
+            // Linux pins the user namespace at open (`proc_id_map_open`), so an
+            // already-opened `/proc/<pid>/{uid_map,gid_map}` stays readable
+            // after the process is reaped (lookup still requires an active process).
+            ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => (|_, _| try_bytes(INIT_ID_MAP), Snapshot),
             _ => return None,
         })
     }
@@ -902,6 +901,10 @@ impl VfsInode for ProcfsInode {
         self.kind.write_policy()
     }
 
+    fn write_shape(&self) -> WriteShape {
+        self.kind.write_shape()
+    }
+
     fn pseudo_path(&self) -> Option<&'static [u8]> {
         matches!(self.kind, ProcKind::InitNetNs).then_some(INIT_NET_NS_NAME)
     }
@@ -1043,7 +1046,7 @@ impl VfsInode for ProcfsInode {
     /// a listing resumed after processes came and went (`/proc`) or fds were
     /// opened and closed (`/proc/<pid>/fd`) lists every entry that stayed
     /// exactly once (`VfsInode::readdir`'s contract), as Linux's procfs:
-    /// `/proc`'s fixed entries 0 to 7, then [`PROC_PID_CURSOR`] plus the pid
+    /// `/proc`'s fixed entries 0 to 8, then [`PROC_PID_CURSOR`] plus the pid
     /// (`active_pids` is sorted); `/proc/<pid>/fd`'s `.` and `..` 0 and 1,
     /// then 2 plus the fd (`process_open_fds` ascends); a `/proc/<pid>`'s
     /// fixed entries their index. An entry's `next_cursor` is its key plus 1.
@@ -1940,10 +1943,10 @@ crate::ktest!(
         //   `readlink` and following `ns/net` (`resolve_magic_link`, `open`,
         //   `stat`) give `-ENOENT` (`exit_task_namespaces`);
         // - after reap: per-pid nodes give `-ENOENT` on `stat`, `lookup`,
-        //   `readdir`, `read_at`, `truncate`, while a held `uid_map`/`gid_map`
-        //   still gives `-EPERM` on `write_at` (Linux pins the user namespace
-        //   at open) and a held `ns/net` gives `-EACCES` on `readlink` and
-        //   `resolve_magic_link` (`get_proc_task` fails);
+        //   `readdir`, `truncate`, while a held `uid_map`/`gid_map` still
+        //   serves `INIT_ID_MAP` on `read_at` and gives `-EPERM` on `write_at`
+        //   (Linux pins the user namespace at open) and a held `ns/net` gives
+        //   `-EACCES` on `readlink` and `resolve_magic_link` (`get_proc_task` fails);
         // - the shared `InitNetNs` inode stays live throughout.
         use crate::{kassert, kassert_eq};
         use lumen_vfs::{OpenFlags, ResolveFlags, readlink_at, resolve_path};
@@ -2028,9 +2031,11 @@ crate::ktest!(
                     kassert_eq!(held.pid_dir.readdir(0, &mut entries, 16).err(), Some(VfsError::NoEnt));
                     for map in [&held.uid_map, &held.gid_map] {
                         kassert_eq!(map.stat().err(), Some(VfsError::NoEnt));
-                        kassert_eq!(map.read_at(0, &mut buf).err(), Some(VfsError::Srch));
-                        // Linux pins the user namespace at open, so writes to a
-                        // held uid_map/gid_map past reap still fail `-EPERM`.
+                        // Linux pins the user namespace at open (`proc_id_map_open`),
+                        // so reads and writes on a held uid_map/gid_map past reap
+                        // still return `INIT_ID_MAP` and `-EPERM` respectively.
+                        let n = map.read_at(0, &mut buf).map_err(|_| "reaped read id_map")?;
+                        kassert_eq!(&buf[..n], INIT_ID_MAP);
                         kassert_eq!(map.write_at(0, b"0 0 1\n").err(), Some(VfsError::Perm));
                         kassert_eq!(map.truncate(0).err(), Some(VfsError::NoEnt));
                     }
@@ -2608,7 +2613,9 @@ crate::ktest!(
             limits: Arc<dyn VfsInode>,
             status: Arc<dyn VfsInode>,
             maps: Arc<dyn VfsInode>,
+            statm: Arc<dyn VfsInode>,
             mounts: Arc<dyn VfsInode>,
+            uid_map: Arc<dyn VfsInode>,
             proc_ref: Arc<process::Process>,
         }
 
@@ -2619,7 +2626,7 @@ crate::ktest!(
             let fs_n = fs1.read_at(0, &mut fs_buf).map_err(|_| "read filesystems")?;
             kassert_eq!(&fs_buf[..fs_n], lumen_vfs::procfs::FILESYSTEMS_TEXT.as_bytes());
 
-            // Child 1: hold comm, limits, status, maps, and mounts across live -> zombie -> reap.
+            // Child 1: hold comm, limits, status, maps, statm, mounts, and uid_map across live -> zombie -> reap.
             let mut reused_pid = 0u32;
             let mut old_held: Option<Child1Held> = None;
             process::with_test_child_lifecycle(
@@ -2630,8 +2637,10 @@ crate::ktest!(
                     let limits = resolve_stable(&format!("/proc/{child_pid}/limits"))?;
                     let status = resolve_stable(&format!("/proc/{child_pid}/status"))?;
                     let maps = resolve_stable(&format!("/proc/{child_pid}/maps"))?;
+                    let statm = resolve_stable(&format!("/proc/{child_pid}/statm"))?;
                     let mounts = resolve_stable(&format!("/proc/{child_pid}/mounts"))?;
-                    Ok(Child1Held { comm, limits, status, maps, mounts, proc_ref })
+                    let uid_map = resolve_stable(&format!("/proc/{child_pid}/uid_map"))?;
+                    Ok(Child1Held { comm, limits, status, maps, statm, mounts, uid_map, proc_ref })
                 },
                 |_child_pid, held| {
                     // Zombie still serves exact kept leader comm and last limits.
@@ -2646,15 +2655,18 @@ crate::ktest!(
                 |_child_pid, held| {
                     // Reaped: bound regular files return -ESRCH (even while `proc_ref`
                     // keeps the old `Arc<Process>` alive in memory), while `mounts`
-                    // stays readable (Linux pins the namespace at open).
+                    // and `uid_map` stay readable (Linux pins mount/user namespaces at open).
                     let mut buf = [0u8; 256];
                     kassert_eq!(held.comm.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(held.comm.write_at(0, b"dead"), Err(VfsError::Srch));
                     kassert_eq!(held.limits.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(held.status.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(held.maps.read_at(0, &mut buf), Err(VfsError::Srch));
+                    kassert_eq!(held.statm.read_at(0, &mut buf), Err(VfsError::Srch));
                     let mn = held.mounts.read_at(0, &mut buf).map_err(|_| "reaped mounts read")?;
                     kassert!(mn > 0);
+                    let un = held.uid_map.read_at(0, &mut buf).map_err(|_| "reaped uid_map read")?;
+                    kassert_eq!(&buf[..un], INIT_ID_MAP);
                     old_held = Some(held);
                     Ok(())
                 },
@@ -2673,10 +2685,12 @@ crate::ktest!(
                     let new_limits = resolve_stable(&format!("/proc/{child2_pid}/limits"))?;
                     let new_status = resolve_stable(&format!("/proc/{child2_pid}/status"))?;
                     let new_maps = resolve_stable(&format!("/proc/{child2_pid}/maps"))?;
+                    let new_statm = resolve_stable(&format!("/proc/{child2_pid}/statm"))?;
                     kassert!(new_comm.lock_id() != old.comm.lock_id());
                     kassert!(new_limits.lock_id() != old.limits.lock_id());
                     kassert!(new_status.lock_id() != old.status.lock_id());
                     kassert!(new_maps.lock_id() != old.maps.lock_id());
+                    kassert!(new_statm.lock_id() != old.statm.lock_id());
                     kassert!(!Arc::ptr_eq(&new_comm, &old.comm));
 
                     // Stale-target lookup for reaped child 1 must NOT evict child 2's live cached node.
@@ -2692,13 +2706,16 @@ crate::ktest!(
                         .map_err(|_| "resolve after stale")?;
                     kassert!(Arc::ptr_eq(&after_stale, &new_comm));
 
-                    // Old held nodes stay dead and never alias the reused pid; mounts still reads.
+                    // Old held nodes stay dead and never alias the reused pid; mounts & uid_map still read.
                     kassert_eq!(old.comm.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(old.limits.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(old.status.read_at(0, &mut buf), Err(VfsError::Srch));
                     kassert_eq!(old.maps.read_at(0, &mut buf), Err(VfsError::Srch));
+                    kassert_eq!(old.statm.read_at(0, &mut buf), Err(VfsError::Srch));
                     let mn = old.mounts.read_at(0, &mut buf).map_err(|_| "reused old mounts read")?;
                     kassert!(mn > 0);
+                    let un = old.uid_map.read_at(0, &mut buf).map_err(|_| "reused old uid_map read")?;
+                    kassert_eq!(&buf[..un], INIT_ID_MAP);
                     // New nodes read child 2's live data.
                     let cn = new_comm.read_at(0, &mut buf).map_err(|_| "new comm read")?;
                     kassert_eq!(&buf[..cn], b"signal-child\n");

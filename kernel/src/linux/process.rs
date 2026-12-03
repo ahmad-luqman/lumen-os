@@ -790,10 +790,10 @@ pub struct Process {
     exited_leader_nice: SpinLock<Option<i8>>,
     /// The exited leader's raw Linux comm, retained while siblings live or as a zombie.
     exited_leader_comm: SpinLock<Option<[u8; 16]>>,
-    /// The exited leader's `PR_SET_PDEATHSIG` signal, retained while siblings
-    /// still live so a parent exit still delivers it (Linux `for_each_thread`
-    /// still visits an exited leader).
-    exited_leader_pdeath: SpinLock<Option<Signal>>,
+    /// The exited leader's `PR_SET_PDEATHSIG` signal number (`0` when disabled),
+    /// saved by `unlink_thread` when the leader exits and cleared by
+    /// `take_leader_tid` when a non-leader execs and assumes the leader tid.
+    exited_leader_pdeath: AtomicU32,
     /// M7's console state (until the console is a tty).
     console: SpinLock<ConsoleState>,
     allow_test_syscalls: bool,
@@ -868,7 +868,7 @@ impl Process {
             children_ticks: [const { AtomicU64::new(0) }; 2],
             exited_leader_nice: SpinLock::new(None),
             exited_leader_comm: SpinLock::new(None),
-            exited_leader_pdeath: SpinLock::new(None),
+            exited_leader_pdeath: AtomicU32::new(0),
             console: SpinLock::new(console),
             allow_test_syscalls,
             exit: SpinLock::new(None),
@@ -1033,8 +1033,19 @@ impl Process {
 
     /// Its address space (a clone, dropped by the caller with no lock
     /// held), until its takedown.
-    fn address_space(&self) -> Option<Arc<AddressSpace>> {
+    pub(crate) fn address_space(&self) -> Option<Arc<AddressSpace>> {
         self.mm.lock().clone()
+    }
+
+    /// The exited leader's `PR_SET_PDEATHSIG` signal (`None` when disabled or
+    /// after `take_leader_tid` clears it).
+    pub(super) fn exited_leader_pdeath(&self) -> Option<Signal> {
+        Signal::new(self.exited_leader_pdeath.load(Ordering::Relaxed))
+    }
+
+    /// Record or clear the exited leader's `PR_SET_PDEATHSIG` signal.
+    pub(super) fn set_exited_leader_pdeath(&self, sig: Option<Signal>) {
+        self.exited_leader_pdeath.store(sig.map_or(0, Signal::number), Ordering::Relaxed);
     }
 
     /// `f` on its descriptor table, under the table's lock (a leaf but for
@@ -1756,10 +1767,6 @@ pub fn current_process() -> Arc<Process> {
 }
 
 /// The process `pid`, live or a zombie, while `PROCS` holds it.
-///
-/// Per-pid procfs inodes resolve through [`active`] at lookup time and pin a
-/// `Weak<Process>`, so already-open bound per-pid regular files fail with
-/// `-ESRCH` after reap rather than observing a recycled pid.
 pub fn lookup(pid: u32) -> Option<Arc<Process>> {
     PROCS.lock().lookup(pid)
 }
@@ -2601,6 +2608,11 @@ pub fn has_namespaces(pid: u32) -> bool {
 
 /// The process `pid` if it is one of [`active_pids`] (a clone, `PROCS`
 /// released before returning).
+///
+/// Per-pid procfs inodes resolve through `active` at lookup time and pin a
+/// `Weak<Process>`, so already-open bound per-pid regular files (`comm`,
+/// `limits`, `maps`, `statm`, `status`) fail with `-ESRCH` after reap rather
+/// than observing a recycled pid.
 pub(crate) fn active(pid: u32) -> Option<Arc<Process>> {
     if pid == INIT_PID {
         return None;
@@ -2630,13 +2642,15 @@ pub fn try_process_comm(proc: &Arc<Process>) -> Result<Vec<u8>, VfsError> {
         if !is_active_arc(&procs, proc) {
             return Err(VfsError::Srch);
         }
-        if let Some(leader) = procs.lookup_thread(pid) {
+        let held = procs.lookup_thread(pid).map(|leader| {
             let kernel = leader.scheduler_thread();
-            let comm = kernel.as_ref().map_or_else(|| proc.exited_leader_comm.lock().unwrap_or([0; 16]), |k| k.comm());
-            (comm, Some((leader, kernel)))
-        } else {
-            (proc.exited_leader_comm.lock().unwrap_or([0; 16]), None)
-        }
+            (leader, kernel)
+        });
+        let comm = held
+            .as_ref()
+            .and_then(|(_, kernel)| kernel.as_ref())
+            .map_or_else(|| proc.exited_leader_comm.lock().unwrap_or([0; 16]), |k| k.comm());
+        (comm, held)
     };
     drop(held);
     let len = comm.iter().position(|&b| b == 0).unwrap_or(15);
@@ -2664,17 +2678,17 @@ pub fn write_process_comm(target: &Arc<Process>, buf: &[u8]) -> Result<usize, Vf
         } else if !caller.as_ref().is_some_and(|c| Arc::ptr_eq(c.process(), target)) {
             result = Err(VfsError::Inval);
             None
-        } else if let Some(leader) = procs.lookup_thread(pid) {
-            let kernel = leader.scheduler_thread();
-            if let Some(kernel) = kernel.as_ref() {
+        } else {
+            let held = procs.lookup_thread(pid).map(|leader| {
+                let kernel = leader.scheduler_thread();
+                (leader, kernel)
+            });
+            if let Some(kernel) = held.as_ref().and_then(|(_, kernel)| kernel.as_ref()) {
                 kernel.set_comm(buf);
             } else {
                 *target.exited_leader_comm.lock() = Some(sched::comm_bytes(buf));
             }
-            Some((leader, kernel))
-        } else {
-            *target.exited_leader_comm.lock() = Some(sched::comm_bytes(buf));
-            None
+            held
         }
     };
     drop(held);
@@ -2682,25 +2696,15 @@ pub fn write_process_comm(target: &Arc<Process>, buf: &[u8]) -> Result<usize, Vf
     result
 }
 
-/// Snapshot all `RLIM_NLIMITS` rlimits for the pinned process `proc`, or
-/// [`VfsError::Srch`] if the process has been reaped.
-pub fn try_process_rlimits(proc: &Arc<Process>) -> Result<[(u64, u64); signal::RLIM_NLIMITS], VfsError> {
-    if !is_active_process(proc) {
-        return Err(VfsError::Srch);
-    }
-    Ok(proc.all_rlimits())
+/// Snapshot all `RLIM_NLIMITS` rlimits for a `bound()` `Arc<Process>`.
+pub fn process_rlimits(proc: &Arc<Process>) -> [(u64, u64); signal::RLIM_NLIMITS] {
+    proc.all_rlimits()
 }
 
 /// Override the PID allocator cursor in ktests to test deterministic PID reuse.
 #[cfg(feature = "ktest")]
 pub(crate) fn set_last_pid_for_test(last: u32) -> u32 {
     PROCS.lock().set_last_pid_for_test(last)
-}
-
-/// Clone the `Arc<AddressSpace>` for the pinned process `proc`, every lock
-/// released before returning.
-pub fn process_address_space(proc: &Arc<Process>) -> Option<Arc<AddressSpace>> {
-    proc.address_space()
 }
 
 /// `/proc/<pid>/maps`' text for `pid`: `None` unless it is one of
@@ -2713,25 +2717,19 @@ pub fn process_maps(pid: u32) -> Option<Vec<u8>> {
     Some(space.map_or_else(Vec::new, |space| space.format_maps()))
 }
 
-/// Fallible maps text for the pinned process `proc`: `Srch` if reaped, `NoMem`
-/// on allocation failure. Zombies without an mm return empty text; all process
-/// locks are released.
+/// Fallible maps text for a `bound()` `Arc<Process>`: `NoMem` on allocation
+/// failure. Zombies without an mm return empty text; all process locks are
+/// released.
 pub fn try_process_maps(proc: &Arc<Process>) -> Result<Vec<u8>, VfsError> {
-    if !is_active_process(proc) {
-        return Err(VfsError::Srch);
-    }
     let space = proc.address_space();
     space.map_or_else(|| Ok(Vec::new()), |space| space.try_format_maps())
 }
 
-/// Page counts for statm on the pinned process `proc`: `Srch` if reaped.
-/// Zombies without an mm report zeros. This query does not allocate;
-/// formatting allocation errors belong to procfs.
-pub fn try_process_statm(proc: &Arc<Process>) -> Result<crate::mm::user_vm::Statm, VfsError> {
-    if !is_active_process(proc) {
-        return Err(VfsError::Srch);
-    }
-    Ok(proc.address_space().map(|s| s.statm()).unwrap_or_default())
+/// Page counts for statm on a `bound()` `Arc<Process>`. Zombies without an mm
+/// report zeros. Does not allocate; formatting allocation errors belong to
+/// procfs.
+pub fn process_statm(proc: &Arc<Process>) -> crate::mm::user_vm::Statm {
+    proc.address_space().map(|s| s.statm()).unwrap_or_default()
 }
 
 /// The kernel thread `pid`'s leader runs on (its id in `sched::threads()`,
@@ -4428,7 +4426,7 @@ crate::ktest!(
             replace_current_mm(Arc::clone(&new));
             kassert_eq!(old.users(), 0);
             kassert!(Arc::ptr_eq(&new, &sched::current_address_space().ok_or("scheduler mm")?));
-            kassert!(Arc::ptr_eq(&new, &process_address_space(&process).ok_or("process mm")?));
+            kassert!(Arc::ptr_eq(&new, &process.address_space().ok_or("process mm")?));
             let mut byte = [0];
             crate::user::copy_from_user(&mut byte, KTEST_USER_VA).map_err(|_| "read new mapping")?;
             kassert_eq!(byte, [0x5a]);

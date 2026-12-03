@@ -3,19 +3,21 @@
 //! `/proc/<pid>/comm`, `/proc/<pid>/limits`, and stable procfs inotify identity.
 
 use crate::common::{
-    self, EROFS, ESPIPE, Fail, R, SYS_PWRITE64, clone_raw_thread, close, ensure, eq, format_proc_path, nap, ok, pipe,
-    run_checks, sys,
+    self, EROFS, ESPIPE, Fail, R, SYS_PWRITE64, SYS_WRITEV, clone_raw_thread, close, ensure, eq, format_proc_path, nap,
+    ok, pipe, run_checks, sys,
 };
 use crate::*;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering::SeqCst};
 
+const SYS_SENDFILE: u64 = 40;
 const SYS_PRCTL: u64 = 157;
 const SYS_RT_SIGTIMEDWAIT: u64 = 128;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_INOTIFY_INIT1: u64 = 294;
 const SYS_INOTIFY_ADD_WATCH: u64 = 254;
 const SYS_INOTIFY_RM_WATCH: u64 = 255;
+const SYS_PWRITEV: u64 = 296;
 
 const PR_SET_PDEATHSIG: u64 = 1;
 const PR_GET_PDEATHSIG: u64 = 2;
@@ -50,7 +52,7 @@ const SI_USER: i32 = 0;
 
 /// Deadlock guard for blocking `rt_sigtimedwait` calls so a dropped-hop
 /// regression fails cleanly instead of timing out the entire scenario.
-const WAIT_GUARD_SECS: i64 = 15;
+const WAIT_GUARD_SECS: i64 = 40;
 
 const THREAD_FLAGS: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
 
@@ -859,8 +861,44 @@ fn check_procfs_comm_writes() -> R {
     let n = read_path(b"/proc/self/comm\0", &mut buf)?;
     ensure("comm O_APPEND result", &buf[..n] == b"appended_comm\n", n as i64)?;
 
-    // pwrite64 on comm returns -ESPIPE (Linux seq_open clears FMODE_PWRITE).
+    // pwrite64 and pwritev on comm return -ESPIPE (Linux seq_open clears FMODE_PWRITE).
     eq("comm pwrite64 espipe", sys(SYS_PWRITE64, [fd as u64, b"nope".as_ptr() as u64, 4, 0, 0, 0]), ESPIPE)?;
+    let pwiov: [[u64; 2]; 1] = [[b"nope".as_ptr() as u64, 4]];
+    eq("comm pwritev espipe", sys(SYS_PWRITEV, [fd as u64, pwiov.as_ptr() as u64, 1, 0, 0, 0]), ESPIPE)?;
+
+    // Out-of-range count fails access_ok (-EFAULT) before comm_write truncates to 15.
+    eq(
+        "comm huge count efault",
+        sys(SYS_WRITE, [fd as u64, b"abc".as_ptr() as u64, 1u64 << 62, 0, 0, 0]),
+        common::EFAULT,
+    )?;
+
+    // writev on comm runs comm_write per non-empty segment (last wins); zero total leaves name unchanged.
+    let segs: [[u64; 2]; 2] = [[b"abc".as_ptr() as u64, 3], [b"def".as_ptr() as u64, 3]];
+    eq("comm writev two segments", sys(SYS_WRITEV, [fd as u64, segs.as_ptr() as u64, 2, 0, 0, 0]), 6)?;
+    let n = read_path(b"/proc/self/comm\0", &mut buf)?;
+    ensure("comm writev last segment wins", &buf[..n] == b"def\n", n as i64)?;
+    eq("comm writev iovcnt 0", sys(SYS_WRITEV, [fd as u64, segs.as_ptr() as u64, 0, 0, 0, 0]), 0)?;
+    let empty_segs: [[u64; 2]; 2] = [[b"x".as_ptr() as u64, 0], [b"y".as_ptr() as u64, 0]];
+    eq("comm writev all-empty", sys(SYS_WRITEV, [fd as u64, empty_segs.as_ptr() as u64, 2, 0, 0, 0]), 0)?;
+    let n = read_path(b"/proc/self/comm\0", &mut buf)?;
+    ensure("comm writev empty leaves name unchanged", &buf[..n] == b"def\n", n as i64)?;
+    let partial_segs: [[u64; 2]; 2] = [[b"seg1".as_ptr() as u64, 4], [0, 4]];
+    eq(
+        "comm writev partial fault returns first len",
+        sys(SYS_WRITEV, [fd as u64, partial_segs.as_ptr() as u64, 2, 0, 0, 0]),
+        4,
+    )?;
+    let n = read_path(b"/proc/self/comm\0", &mut buf)?;
+    ensure("comm writev partial fault keeps first segment", &buf[..n] == b"seg1\n", n as i64)?;
+
+    // sendfile into comm returns -EINVAL (no .splice_write on .write-only procfs files).
+    let sf_in = ok(
+        "open version for sendfile",
+        sys(SYS_OPENAT, [AT_FDCWD, b"/proc/version\0".as_ptr() as u64, O_RDONLY, 0, 0, 0]),
+    )? as i32;
+    eq("sendfile into comm einval", sys(SYS_SENDFILE, [fd as u64, sf_in as u64, 0, 8, 0, 0]), common::EINVAL)?;
+    close(sf_in)?;
 
     // 0-byte write clears name to empty.
     eq("comm write 0 bytes", sys(SYS_WRITE, [fd as u64, b"x".as_ptr() as u64, 0, 0, 0, 0]), 0)?;

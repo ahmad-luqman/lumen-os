@@ -8,7 +8,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use crate::error::VfsError;
 use crate::locks::AdvisoryLocks;
 use crate::poll::Pollable;
-use crate::types::{DevId, DirEntry, Ino, InodeType, Metadata, RenameFlags, SetTime, WritePolicy};
+use crate::types::{DevId, DirEntry, Ino, InodeType, Metadata, RenameFlags, SetTime, WritePolicy, WriteShape};
 
 /// Mounted filesystem interface (`ext4`, `tmpfs`, `devfs`, `procfs`).
 pub trait FileSystem: Send + Sync {
@@ -178,6 +178,12 @@ pub trait VfsInode: Send + Sync {
     /// for both `open_once` and `check_access`.
     fn write_policy(&self) -> WritePolicy {
         WritePolicy::Normal
+    }
+
+    /// How `write`/`writev`/`pwrite*`/`sendfile`/`splice` drive writes to this
+    /// inode (default: [`WriteShape::Stream`]).
+    fn write_shape(&self) -> WriteShape {
+        WriteShape::Stream
     }
 
     /// Synthetic display path for `/proc/<pid>/fd/<n>` (e.g. `net:[4026531840]`

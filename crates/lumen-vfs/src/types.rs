@@ -287,6 +287,34 @@ pub enum WritePolicy {
     Immutable,
 }
 
+/// How write syscalls (`write`, `writev`, `pwrite64`, `pwritev`, `sendfile`,
+/// `splice`) drive writes to an inode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WriteShape {
+    /// Ordinary stream/positional file: chunked writes advancing `f_pos` and
+    /// eligible as a `sendfile`/`splice` output target.
+    Stream,
+    /// Virtual control file with `.write` only (no `.splice_write`, e.g.
+    /// `/proc/<pid>/{uid_map,gid_map}`): ordinary `write`/`writev`/`pwrite*`,
+    /// but refused (`-EINVAL`) as a `sendfile`/`splice` output target.
+    NoSplice,
+    /// Single-shot virtual control file (Linux `seq_open` + `.write` without
+    /// `FMODE_PWRITE` or `.splice_write`, e.g. `/proc/<pid>/comm`): each
+    /// `write` (and each non-empty `writev` segment) copies at most `max`
+    /// bytes, calls `write_at(0, ...)` once, leaves `f_pos` unchanged, handles
+    /// `O_APPEND` identically, returns the full count, refuses
+    /// `pwrite64`/`pwritev` with `-ESPIPE`, and refuses `sendfile`/`splice`
+    /// output with `-EINVAL`.
+    SingleShot { max: usize },
+}
+
+impl WriteShape {
+    /// True if `sendfile` and `splice` may write into an inode with this shape.
+    pub const fn allows_splice_write(self) -> bool {
+        matches!(self, Self::Stream)
+    }
+}
+
 /// File access mode (`O_RDONLY`, `O_WRONLY`, `O_RDWR`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AccessMode {

@@ -1,5 +1,5 @@
 //! C4 raw futex/sleep ABI checks and musl's process-shared robust mutex.
-use crate::common::{self, R, ensure, eq, ok, sys};
+use crate::common::{self, R, ensure, eq, nap, ok, sys};
 use crate::*;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering::SeqCst};
@@ -24,9 +24,6 @@ fn now(clock: u64) -> Result<u64, common::Fail> {
     let mut ts = Timespec::of(0);
     eq("clock_gettime", sys(SYS_CLOCK_GETTIME, [clock, &mut ts as *mut _ as u64, 0, 0, 0, 0]), 0)?;
     Ok(ts.sec as u64 * NS + ts.nsec as u64)
-}
-fn nap() {
-    sys(SYS_POLL, [0, 0, 1, 0, 0, 0]);
 }
 fn fx(addr: u64, op: u64, val: u64, timeout: u64, dest: u64, bits: u64) -> i64 {
     sys(SYS_FUTEX, [addr, op, val, timeout, dest, bits])

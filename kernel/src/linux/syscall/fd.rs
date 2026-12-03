@@ -25,10 +25,10 @@ use super::{
 use crate::linux::process::FileRef;
 use crate::linux::process::{self, AnonObj, ConsoleIo, KernelFile, with_current_console};
 use crate::linux::{errno, general, ioctl};
-use crate::user::{CopyError, copy_from_user, copy_to_user};
+use crate::user::{CopyError, copy_from_user, copy_to_user, user_range_valid};
 #[cfg(feature = "ktest")]
 use lumen_vfs::DevId;
-use lumen_vfs::{InodeType, OpenFlags, SeekFrom, VfsError, VfsInode, VfsLock};
+use lumen_vfs::{InodeType, OpenFlags, SeekFrom, VfsError, VfsInode, VfsLock, WriteShape};
 
 /// Bytes moved per step between a file and user memory: the bounce buffer,
 /// on the stack (no heap, so a run's frame count is unchanged).
@@ -352,6 +352,27 @@ fn read(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     Ok(n)
 }
 
+/// Single-shot write (`WriteShape::SingleShot`, e.g. `/proc/<pid>/comm`):
+/// checks `user_range_valid` (matching Linux's `access_ok`), copies at most
+/// `min(count, max)` bytes, calls `write_at(0, ...)` once, leaves `f_pos`
+/// unchanged, handles `O_APPEND` identically, and returns `count` (capped at
+/// `write_cap`).
+fn write_single_shot(file: &KernelFile, user_buf: u64, count: u64, max: usize) -> Result<u64, u32> {
+    let len = usize::try_from(count).unwrap_or(usize::MAX);
+    if !user_range_valid(user_buf, len) {
+        return Err(errno::EFAULT);
+    }
+    let ret = count.min(write_cap(&**file.inode()) as u64);
+    let take = (ret as usize).min(max);
+    let mut kbuf = [0u8; 64];
+    debug_assert!(take <= kbuf.len());
+    if take > 0 {
+        copy_from_user(&mut kbuf[..take], user_buf).map_err(|_| errno::EFAULT)?;
+    }
+    file.inode().write_at(0, &kbuf[..take]).map_err(vfs)?;
+    Ok(ret)
+}
+
 pub(super) fn sys_write(fd: Fd, buf: UserPtr, count: u64) -> u64 {
     finish(write(fd, buf, count))
 }
@@ -385,23 +406,13 @@ fn write(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     if file.inode().is_tty() {
         return write_from_user(current_io(), buf.addr(), count).map(|n| n as u64);
     }
-    // Linux v6.12 `fs/proc/base.c::comm_write`: single-shot write copying at
-    // most 15 bytes from user memory, leaving `f_pos` unchanged, accepting
-    // `O_APPEND` identically, returning `count` (capped at `MAX_RW_COUNT`),
-    // and emitting `IN_MODIFY` when `count > 0`.
-    if crate::vfs::procfs::is_pid_comm(&**file.inode()) {
-        let ret = count.min(write_cap(&**file.inode()) as u64);
-        let take = (ret as usize).min(15);
-        let mut kbuf = [0u8; 15];
-        if take > 0 {
-            copy_from_user(&mut kbuf[..take], buf.addr()).map_err(|_| errno::EFAULT)?;
-        }
-        file.inode().write_at(0, &kbuf[..take]).map_err(vfs)?;
+    if let WriteShape::SingleShot { max } = file.inode().write_shape() {
+        let n = write_single_shot(&file, buf.addr(), count, max)?;
         drop(_pos);
-        if ret > 0 {
+        if n > 0 {
             crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
         }
-        return Ok(ret);
+        return Ok(n);
     }
     let n = write_file(&file, buf.addr(), count)?;
     drop(_pos);
@@ -766,28 +777,44 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         return Ok(n);
     }
     let tty = file.inode().is_tty().then(current_io);
-    if crate::vfs::procfs::is_pid_comm(&**file.inode()) {
-        let total_planned: u64 = iovs.iter().map(|s| s.len).sum();
-        let ret = total_planned.min(write_cap(&**file.inode()) as u64);
-        let mut kbuf = [0u8; 15];
-        let mut copied = 0usize;
+    if let WriteShape::SingleShot { max } = file.inode().write_shape() {
+        // Linux v6.12 `vfs_writev` + `do_loop_readv_writev`: total length 0
+        // returns 0 without invoking `.write`; otherwise each non-empty segment
+        // runs `.write` in turn (last segment wins), stopping on a fault with
+        // the bytes written so far, and emitting `IN_MODIFY` once if > 0.
+        let cap = write_cap(&**file.inode()) as u64;
+        let mut total = 0u64;
+        let mut err = None;
         for span in &iovs {
-            if copied == kbuf.len() {
-                break;
-            }
-            let take = (span.len as usize).min(kbuf.len() - copied);
-            if take == 0 {
+            if span.len == 0 {
                 continue;
             }
-            copy_from_user(&mut kbuf[copied..copied + take], span.base).map_err(|_| errno::EFAULT)?;
-            copied += take;
+            let room = cap - total;
+            if room == 0 {
+                break;
+            }
+            let want = span.len.min(room);
+            match write_single_shot(&file, span.base, want, max) {
+                Ok(n) => {
+                    total += n;
+                    if n < want {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
         }
-        file.inode().write_at(0, &kbuf[..copied]).map_err(vfs)?;
         drop(_pos);
-        if ret > 0 {
+        if total > 0 {
             crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
         }
-        return Ok(ret);
+        return match err {
+            Some(e) => partial(total as usize, e),
+            None => Ok(total),
+        };
     }
     if tty.is_none()
         && file.tty().is_none()

@@ -305,7 +305,7 @@ impl ProcTable {
             self.tree.rekey_creator(pid, old, Some(pid)).expect("exec caller's children re-keyed");
             *thread.process().exited_leader_nice.lock() = None;
             *thread.process().exited_leader_comm.lock() = None;
-            *thread.process().exited_leader_pdeath.lock() = None;
+            thread.process().set_exited_leader_pdeath(None);
         }
         *thread.process().leader_exit.lock() = None;
         // A completed stop can still be recorded in the tree after siglock's
@@ -346,7 +346,7 @@ impl ProcTable {
             panic!("thread {tid} of {pid} unlinked: {e}");
         }
         if tid == pid {
-            *thread.process().exited_leader_pdeath.lock() = thread.pdeath_signal();
+            thread.process().set_exited_leader_pdeath(thread.pdeath_signal());
         }
         if let Some(kernel) = thread.scheduler_thread() {
             if tid == pid {
@@ -392,31 +392,34 @@ impl ProcTable {
         self.tree.threads(pid).iter().copied().find(|&tid| self.threads.get(&tid).is_some_and(|t| !t.is_exiting()))
     }
 
+    /// `PR_SET_PDEATHSIG` for slot `i` of `child_pid`: slot `0` is the leader
+    /// (live thread or `exited_leader_pdeath`), slots `1..` are its non-leader
+    /// threads in `tree.threads(child_pid)` order. `None` past the last thread.
+    fn pdeath_at(&self, child: &Process, child_pid: u32, i: usize) -> Option<Option<Signal>> {
+        if i == 0 {
+            Some(self.threads.get(&child_pid).map_or_else(|| child.exited_leader_pdeath(), |t| t.pdeath_signal()))
+        } else {
+            let &tid = self.tree.threads(child_pid).get(i - 1)?;
+            Some(self.threads.get(&tid).and_then(|t| t.pdeath_signal()))
+        }
+    }
+
     /// Deliver `PR_SET_PDEATHSIG` for every thread of `child_pid` that set one
     /// (including an exited leader whose siblings still live, matching Linux's
     /// `for_each_thread`), as `SEND_SIG_NOINFO` (`SI_USER`,
     /// `si_pid = sender_tgid`, `si_uid = 0`) to `child_pid`'s whole thread
-    /// group. Caller holds `PROCS` with no `Process::signal` lock held.
+    /// group. Returns early without sending when `child_pid` is already a
+    /// zombie. Caller holds `PROCS` with no `Process::signal` lock held.
     fn send_pdeathsig(&mut self, child_pid: u32, sender_tgid: u32) {
         if matches!(self.tree.state(child_pid), Some(ProcState::Zombie(_))) {
             return;
         }
         let Some(child) = self.procs.get(&child_pid).cloned() else { return };
         let mut i = 0;
-        loop {
-            let sig = if i == 0 {
-                match self.threads.get(&child_pid) {
-                    Some(leader) => leader.pdeath_signal(),
-                    None => *child.exited_leader_pdeath.lock(),
-                }
-            } else {
-                let Some(&tid) = self.tree.threads(child_pid).get(i - 1) else {
-                    break;
-                };
-                self.threads.get(&tid).and_then(|t| t.pdeath_signal())
-            };
+        while let Some(sig) = self.pdeath_at(&child, child_pid, i) {
             i += 1;
             if let Some(sig) = sig {
+                // Linux's `forget_original_parent` likewise ignores delivery errors.
                 let _ = self.send_to(&child, None, user_noinfo_siginfo(sig, sender_tgid), SenderClass::SiUser);
             }
         }
@@ -890,18 +893,25 @@ crate::ktest!(
         let init = process_with_signal(init_sig);
         table.link_init(&init).map_err(|_| "init")?;
 
-        // Create grandparent -> parent -> child, then exit grandparent so parent
-        // becomes a child of INIT_PID (autoreaped on exit), exercising both the
-        // zombie-leader pdeathsig path and the `INIT_PID.children` suffix shift
-        // in `exit_in_tree`.
+        // Create grandparent -> {bystander, parent -> child}, then exit
+        // grandparent so both `bystander` (older) and `parent` become children
+        // of INIT_PID. When `parent` exits and is autoreaped by INIT_PID,
+        // `child` gets USR1 (proving the suffix shift doesn't skip it) while
+        // `bystander` (armed with USR2) must NOT be signalled (proving the
+        // suffix scan doesn't step back into older INIT_PID children).
         let gp = Arc::new(UserThread::unbound_for_ktest(process_with_signal(SignalState::new())));
         let gp_pid = table.link_root(&gp).ok_or("grandparent")?;
+        let bystander_proc = process_with_signal(SignalState::new());
+        let bystander = Arc::new(UserThread::unbound_for_ktest(Arc::clone(&bystander_proc)));
+        let bystander_pid = table.link_child(&gp, &bystander, ProcessClone::FORK).map_err(|_| "bystander")?;
         let parent_proc = process_with_signal(SignalState::new());
         let parent = Arc::new(UserThread::unbound_for_ktest(Arc::clone(&parent_proc)));
         let parent_pid = table.link_child(&gp, &parent, ProcessClone::FORK).map_err(|_| "parent")?;
         drop(table.unlink_thread(&gp));
         drop(table.exit_in_tree(gp_pid, ExitStatus::Exited(0)).map_err(|_| "gp exit")?);
+        kassert_eq!(table.tree.parent(bystander_pid), Some(Some(INIT_PID)));
         kassert_eq!(table.tree.parent(parent_pid), Some(Some(INIT_PID)));
+        bystander.set_pdeath_signal(Some(Signal::USR2));
 
         let child_proc = process_with_signal(SignalState::new());
         let child_leader = Arc::new(UserThread::unbound_for_ktest(Arc::clone(&child_proc)));
@@ -915,12 +925,14 @@ crate::ktest!(
         table.reparent_thread_exit(child_pid, child_pid);
         table.check()?;
 
-        // Parent exits and is autoreaped by INIT_PID; child is reparented and receives USR1.
+        // Parent exits and is autoreaped by INIT_PID; child is reparented and receives USR1,
+        // while the older bystander child of INIT_PID does not receive USR2.
         drop(table.unlink_thread(&parent));
         let gone = table.exit_in_tree(parent_pid, ExitStatus::Exited(0)).map_err(|_| "parent exit")?;
         kassert_eq!(gone.len(), 1);
         kassert_eq!(table.tree.parent(child_pid), Some(Some(INIT_PID)));
         kassert!(child_proc.thread_pending_signals(child_sibling.tid()).contains(Signal::USR1));
+        kassert!(!bystander_proc.thread_pending_signals(bystander.tid()).contains(Signal::USR2));
         table.check()?;
         Ok(())
     }

@@ -371,12 +371,8 @@ fn autoreap() -> R {
     Ok(())
 }
 
-fn proc_path(pid: u32) -> [u8; 32] {
-    let mut full = [0u8; 64];
-    let slice = common::format_proc_path(&mut full, pid, b"");
-    let mut path = [0u8; 32];
-    path[..slice.len()].copy_from_slice(slice);
-    path
+fn proc_path<'a>(buf: &'a mut [u8; 64], pid: u32) -> &'a [u8] {
+    common::format_proc_path(buf, pid, b"")
 }
 
 fn orphan() -> R {
@@ -406,7 +402,8 @@ fn orphan() -> R {
     let grandchild = shared.word(3).load(SeqCst);
     // Wait for init to remove the orphan before the root's exact frame count.
     // Only the scenario's outer hang guard applies; this isn't a time bound.
-    let path = proc_path(grandchild);
+    let mut path_buf = [0u8; 64];
+    let path = proc_path(&mut path_buf, grandchild);
     loop {
         let fd = sys(SYS_OPEN, [path.as_ptr() as u64, 0, 0, 0, 0, 0]);
         if fd == -ENOENT {

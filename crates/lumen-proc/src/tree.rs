@@ -214,10 +214,7 @@ impl ProcTree {
     /// fallible reservation, allocates infallibly (the process's node and
     /// its two index entries).
     pub fn fork(&mut self, parent: u32, rusage_slot: RusageSlot) -> Result<u32, Error> {
-        let (pgid, sid) = {
-            let p = self.live(parent, Role::Parent)?;
-            (p.pgid, p.sid)
-        };
+        let (pgid, sid) = self.parent_ids(parent)?;
         self.fork_live(parent, (parent != INIT_PID).then_some(parent), pgid, sid, rusage_slot)
     }
 
@@ -229,14 +226,16 @@ impl ProcTree {
     /// is [`INIT_PID`] or `creator` is neither `parent` nor one of `parent`'s
     /// added threads. Allocates identically to [`ProcTree::fork`].
     pub fn fork_by(&mut self, parent: u32, creator: u32, rusage_slot: RusageSlot) -> Result<u32, Error> {
-        let (pgid, sid) = {
-            let p = self.live(parent, Role::Parent)?;
-            (p.pgid, p.sid)
-        };
+        let (pgid, sid) = self.parent_ids(parent)?;
         if !self.is_process_tid(parent, creator) {
             return Err(Bug::NotThread { pid: parent, tid: creator }.into());
         }
         self.fork_live(parent, Some(creator), pgid, sid, rusage_slot)
+    }
+
+    fn parent_ids(&self, parent: u32) -> Result<(u32, u32), Bug> {
+        let p = self.live(parent, Role::Parent)?;
+        Ok((p.pgid, p.sid))
     }
 
     fn fork_live(

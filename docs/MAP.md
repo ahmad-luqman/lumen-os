@@ -625,7 +625,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `KernelFile::read_at`; regressions `procfs_meminfo_read_sequence_is_consistent`,
   `procfs_snapshot_budget_and_allocation_failure`, and
   `procfs_sysctl_reads_are_not_snapshots`; writable `sys/net/ipv4/ip_local_port_range` and
-  `sys/fs/inotify/{max_user_instances,max_queued_events,max_user_watches}` (#601), `filesystems` (#629: fixed 0444 list matching `/proc/mounts`), `self`, `<pid>/{comm,exe,fd,gid_map,limits,maps,mounts,ns/net,statm,status,uid_map}` (#629, #632: `comm` 0644 with kept exited-leader name, `is_pid_comm`, single-shot write in `fd.rs` leaving `f_pos` unchanged and `O_APPEND` working, `pwrite64`/`pwritev` `-ESPIPE` in `io.rs`; `limits` 0444 from live `Process::all_rlimits`; `bound()` pins `Weak<Process>` on all bound per-pid regular files `comm`/`limits`/`maps`/`statm`/`status`/`uid_map`/`gid_map` returning `-ESRCH` once reaped while `/proc/<pid>/mounts` stays readable after reap; `FIXED_KINDS` strong singletons, shared `PID_DIR_ENTRIES`, per-`Procfs`-mount `SleepMutex` `Weak` inode cache keyed by `ProcKind` with live-entry preservation on stale-target collisions, `-ENOMEM` on insert failure, and ktest `procfs_pid_reuse_replaces_cached_inode_and_expires_old_weak`), `cpuinfo`,
+  `sys/fs/inotify/{max_user_instances,max_queued_events,max_user_watches}` (#601), `filesystems` (#629: fixed 0444 list matching `/proc/mounts`), `self`, `<pid>/{comm,exe,fd,gid_map,limits,maps,mounts,ns/net,statm,status,uid_map}` (#629, #632: `comm` 0644 with kept exited-leader name, `WriteShape::SingleShot { max: 15 }` for single-shot `write` / per-segment `writev` in `fd.rs` leaving `f_pos` unchanged and `O_APPEND` working, `pwrite64`/`pwritev` `-ESPIPE` in `io.rs`, and `sendfile`/`splice` `-EINVAL` for `comm`/`uid_map`/`gid_map` via `WriteShape`; `limits` 0444 from live `Process::all_rlimits`; `bound()` pins `Weak<Process>` on `comm`/`limits`/`maps`/`statm`/`status` returning `-ESRCH` once reaped while already-opened `/proc/<pid>/{mounts,uid_map,gid_map}` stay readable after reap; `FIXED_KINDS` strong singletons, shared `PID_DIR_ENTRIES`, per-`Procfs`-mount `SleepMutex` `Weak` inode cache keyed by `ProcKind` with live-entry preservation on stale-target collisions, `-ENOMEM` on insert failure, and ktest `procfs_pid_reuse_replaces_cached_inode_and_expires_old_weak`), `cpuinfo`,
   `meminfo` (#600/#529: owned-only `MemTotal`, clean/unpinned ext4
   `MemAvailable` (approximate, skips busy caches), Lumen pressure event counters (the 2 GiB gate checks fresh I/O-phase increments; failed-fault reclaim evicts clean pages only, with dirty writeback guarded by a 256-frame reserve), global `Dirty`/`Writeback`/`Shmem` page counters (including shared-anonymous
   object pages and tmpfs/memfd data in `Shmem`, unreclaimable without swap); ext4
@@ -641,7 +641,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   ext4 volume
   `ro,errors=remount-ro`, `try_format_mounts_of`, #349; `/proc/<pid>/maps` from
   `AddressSpace::try_format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/statm`
-  from `process::try_process_statm` (`AddressSpace::statm` + `Statm::Display`,
+  from `process::process_statm` (`AddressSpace::statm` + `Statm::Display`,
   zeroed for zombies, #598); `/proc/<pid>/exe`
   updated on `execve`, #381; the node
   kinds, inode numbers, liveness predicates, fds and numeric names
@@ -678,9 +678,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   ascending-sorted supplementary gids refcount-bumped on read and shared on
   fork, kept on exec, #598), console state, `exit`, each written only through
   its owner methods such as `record_exit`; `exited_leader_comm` (#629) and
-  `exited_leader_pdeath` (#628) preserve an exited leader's comm and pdeathsig
-  while siblings live), `UserThread` (a tid, its process,
-  `clear_child_tid`, robust list, `pdeath_signal` (`Option<Signal>`) and `exiting` flag (#628); held in the scheduler thread's
+  `exited_leader_pdeath` (`AtomicU32` with `Option<Signal>` accessors, #628)
+  preserve an exited leader's comm and pdeathsig while siblings live),
+  `UserThread` (a tid, its process,
+  `clear_child_tid`, robust list, `pdeath_signal` (`AtomicU32` with `Option<Signal>` accessors) and `exiting` flag (#628); held in the scheduler thread's
   `UserThreadState::linux`, so a syscall finds it lock-free through
   `current_thread`/`current_process`), `KernelFile` (`id()` exposing
   `OpenFile::id` from `lumen_vfs::next_open_file_id`, combined `end_refs`
@@ -714,8 +715,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (bounding fd allocation and `poll`'s `nfds`, #435), `Process::vm_limits`,
   `Process::fsize_soft` and `Process::memlock_soft` (#598)),
   `lookup`/`active`/`is_active_process`/`lookup_thread`/`lookup_task_process`/
-  `try_process_comm`/`write_process_comm`/`try_process_rlimits`/
-  `process_address_space`/`try_process_maps`/`try_process_statm` (#598, #629, #632), `fork_current`, `de_thread` (#381, #382),
+  `try_process_comm`/`write_process_comm`/`process_rlimits`/
+  `try_process_maps`/`process_statm` (#598, #629, #632), `fork_current`, `de_thread` (#381, #382),
   `register_current` and `take_current` (a run's takedown in the design's
   exit order: detach, unlink, release `mm`/`files`/`fs`, then the tree, its
   `NoMem` retried), `install_current_fd`/`insert_current_fd`/
@@ -1342,10 +1343,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   for whom, for `EDEADLK`, its search's `WaitSearch`),
   `procfs` (`/proc`'s `ProcKind`s incl. `Filesystems` + `FILESYSTEMS_TEXT`, `PidComm`, `PidLimits` + `RLIM_NLIMITS`/`write_pid_limits` (#629, #632), `PidStatm` (#598) and `SysFs`/`SysInotify`/`InotifyLimit(InotifyLimit)`
   plus `parse_proc_sysctl_int` (#601), their inode numbers, types, modes,
-  `WritePolicy`, `INIT_NET_NS_NAME`, and `is_live` predicates (#549), `ProcFd`:
+  `WritePolicy`, `WriteShape`, `INIT_NET_NS_NAME`, and `is_live` predicates (#549, #629), `ProcFd`:
   an fd in `0..MAX_FDS`, `ProcFd::parse`, and `parse_canonical_u32`: one
-  name per number), `DevId::NSFS` (`0:10`), `DevId::MEMFD` (`0:11`, #597), `StatFs::NSFS`, `WritePolicy`, and
-  `VfsInode::{write_policy, pseudo_path}` (#549), `pseudo` (what devfs and procfs share: `fill_readdir`,
+  name per number), `DevId::NSFS` (`0:10`), `DevId::MEMFD` (`0:11`, #597), `StatFs::NSFS`, `WritePolicy`, `WriteShape`, and
+  `VfsInode::{write_policy, write_shape, pseudo_path}` (#549, #629), `pseudo` (what devfs and procfs share: `fill_readdir`,
   a listing keyed by entry, and `fixed_namespace_ops!`, the seven namespace
   operations each `-EROFS`), `ext4` (#292, #294: what the ext4 adapter encodes and
   decodes itself, a device node's `i_block` as `st_rdev` and Linux's signed times
