@@ -2152,3 +2152,15 @@ fn inotify_rm_watch(fd: Fd, wd: i32) -> Result<u64, u32> {
     inst.rm_watch(wd)?;
     Ok(0)
 }
+
+/// Close or mark an inclusive descriptor range after Linux's raw argument checks.
+pub(super) fn sys_close_range(first: u32, last: u32, flags: u32) -> u64 {
+    finish((|| {
+        let flags = process::CloseRangeFlags::from_bits(flags)?;
+        if first > last {
+            return Err(errno::EINVAL);
+        }
+        process::close_range(first, last, flags)?;
+        Ok(0)
+    })())
+}

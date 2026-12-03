@@ -2907,6 +2907,7 @@ def test_make_rootfs_dev_rebuilds_after_a_lock_or_stager_change(tmp_path, newer)
         "linux/m7_test",
         "linux/m7_vfs",
         *(f"linux/{n}" for n in M8_PROGRAMS),
+        "linux/m8_post_m10",
         *(f"linux/{n}" for n in M9_PROGRAMS),
         "deps/alpine-packages/.lock",
         "alpine-dev.ext4",
@@ -2934,6 +2935,8 @@ def test_make_rootfs_dev_rebuilds_after_a_lock_or_stager_change(tmp_path, newer)
                         "threads",
                         "sessions",
                         "timers",
+                        "post_m10",
+                        "m8_post_m10",
                         *M8_PROGRAMS,
                     )
                 ),

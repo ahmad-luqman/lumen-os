@@ -216,7 +216,7 @@ HOST_TIMED = (
     HostTimed(
         r"WARN  mm: cpus 0x[0-9a-f]+ haven't answered TLB shootdown within 2 s \(unsent 0x[0-9a-f]+, still waiting\)$",
         "kernel/src/mm/tlb.rs",
-        "haven't answered TLB shootdown within 2 s (unsent {unsent:#x}, still waiting)",
+        "haven't answered {what} within 2 s (unsent {unsent:#x}, still waiting)",
         (
             "WARN  mm: cpus 0x6 haven't answered TLB shootdown within 2 s (unsent 0x0, still waiting)",
         ),
@@ -238,6 +238,15 @@ HOST_TIMED = (
         "the sound thread late past the 160 ms queued (or QEMU returning periods in a burst after a "
         "stall); test_sound checks the count `sound` shows is the warnings' sum, at most one per 8 "
         "periods (the queue's depth), and none for a sound of 8 periods or fewer",
+    ),
+    HostTimed(
+        r"WARN  mm: cpus 0x[0-9a-f]+ haven't answered membarrier within 2 s \(unsent 0x[0-9a-f]+, still waiting\)$",
+        "kernel/src/mm/tlb.rs",
+        "haven't answered {what} within 2 s (unsent {unsent:#x}, still waiting)",
+        ("WARN  mm: cpus 0x2 haven't answered membarrier within 2 s (unsent 0x0, still waiting)",),
+        ("WARN  mm: cpus 0x2 still haven't answered membarrier after 4 s (unsent 0x0)",),
+        "a target vCPU can stall before answering vector 0x3d; the caller keeps waiting, "
+        "and subsequent warnings remain unexpected (#640)",
     ),
 )
 UNDERRUNS = re.compile(UNDERRUN_WARNING)

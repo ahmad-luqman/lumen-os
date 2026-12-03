@@ -1199,6 +1199,68 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
             SyscallReturn::Sysret
         }
 
+        // Post-M10 Wave A (#640).
+        Ok(general::__NR_gettimeofday) => {
+            frame.rax = proc::sys_gettimeofday(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_time) => {
+            frame.rax = proc::sys_time(reg(frame.rdi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_times) => {
+            frame.rax = sys::sys_times(reg(frame.rdi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_sched_setparam) => {
+            frame.rax = sys::sys_sched_setparam(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_sched_getparam) => {
+            frame.rax = sys::sys_sched_getparam(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_sched_setscheduler) => {
+            frame.rax = sys::sys_sched_setscheduler(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_sched_getscheduler) => {
+            frame.rax = sys::sys_sched_getscheduler(reg(frame.rdi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_sched_get_priority_max) => {
+            frame.rax = sys::sys_sched_get_priority_max(reg(frame.rdi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_sched_get_priority_min) => {
+            frame.rax = sys::sys_sched_get_priority_min(reg(frame.rdi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_sched_rr_get_interval) => {
+            frame.rax = sys::sys_sched_rr_get_interval(reg(frame.rdi), reg(frame.rsi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_readahead) => {
+            frame.rax = io::sys_readahead(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_fadvise64) => {
+            frame.rax = io::sys_fadvise64(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx), reg(frame.r10));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_syncfs) => {
+            frame.rax = io::sys_syncfs(reg(frame.rdi));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_membarrier) => {
+            frame.rax = mem::sys_membarrier(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_close_range) => {
+            frame.rax = fd::sys_close_range(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
+            SyscallReturn::Sysret
+        }
+
         _ => {
             if current_process().allow_test_syscalls()
                 && let Some(ret) = crate::user::dispatch_test_syscall(frame)

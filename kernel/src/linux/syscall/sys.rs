@@ -3,9 +3,14 @@
 use super::at::{Dirfd, Fd, UserPath, UserPtr, lookup};
 use super::{finish, neg_errno};
 use crate::linux::{errno, general, process};
+use crate::time::TICK_HZ;
 use crate::{sched, user};
+
 use alloc::sync::Arc;
 use lumen_vfs::{AtFlags, VfsCacheOps, VfsError};
+
+const USER_HZ: u64 = 100;
+const _: () = assert!(TICK_HZ >= USER_HZ && TICK_HZ.is_multiple_of(USER_HZ));
 
 pub(super) fn sys_sched_yield() -> u64 {
     sched::yield_now();
@@ -40,6 +45,106 @@ pub(super) fn sys_sched_getaffinity(tid: i32, len: u32, mask: UserPtr) -> u64 {
     })())
 }
 
+/// Validate a live policy target; negative Linux pid_t values are EINVAL.
+fn policy_thread(pid: i32) -> Result<Arc<sched::Thread>, u32> {
+    if pid < 0 {
+        return Err(errno::EINVAL);
+    }
+    thread(pid)
+}
+
+fn set_policy(pid: i32, policy: i32, param: UserPtr) -> Result<u64, u32> {
+    if policy < 0 || pid < 0 || param.is_null() {
+        return Err(errno::EINVAL);
+    }
+    let mut bytes = [0; 4];
+    user::copy_from_user(&mut bytes, param.addr()).map_err(|_| errno::EFAULT)?;
+    let _target = thread(pid)?; // Negative pid was checked before copying param.
+    let policy = policy as u32 & !general::SCHED_RESET_ON_FORK; // Accepted and ignored.
+    let priority = i32::from_ne_bytes(bytes);
+    if !matches!(policy, general::SCHED_NORMAL | general::SCHED_FIFO | general::SCHED_RR)
+        || !(0..=99).contains(&priority)
+        || (policy == general::SCHED_NORMAL && priority != 0)
+        || (policy != general::SCHED_NORMAL && priority == 0)
+    {
+        return Err(errno::EINVAL);
+    }
+    if policy != general::SCHED_NORMAL {
+        return Err(errno::EPERM);
+    }
+    Ok(0)
+}
+
+/// Accept SCHED_OTHER at priority zero without changing the target's nice value.
+pub(super) fn sys_sched_setscheduler(pid: i32, policy: i32, param: UserPtr) -> u64 {
+    finish(set_policy(pid, policy, param))
+}
+
+pub(super) fn sys_sched_setparam(pid: i32, param: UserPtr) -> u64 {
+    // SCHED_NORMAL stands for Linux's SETPARAM_POLICY: every target is SCHED_OTHER.
+    finish(set_policy(pid, general::SCHED_NORMAL as i32, param))
+}
+
+pub(super) fn sys_sched_getparam(pid: i32, param: UserPtr) -> u64 {
+    finish((|| {
+        if param.is_null() {
+            return Err(errno::EINVAL);
+        }
+        let _target = policy_thread(pid)?;
+        user::copy_to_user(param.addr(), &0i32.to_ne_bytes()).map_err(|_| errno::EFAULT)?;
+        Ok(0)
+    })())
+}
+
+pub(super) fn sys_sched_getscheduler(pid: i32) -> u64 {
+    finish(policy_thread(pid).map(|_| u64::from(general::SCHED_NORMAL)))
+}
+
+fn policy_priority(policy: i32, realtime: u64) -> u64 {
+    match policy as u32 {
+        general::SCHED_FIFO | general::SCHED_RR => realtime,
+        general::SCHED_NORMAL
+        | general::SCHED_BATCH
+        | general::SCHED_IDLE
+        | general::SCHED_DEADLINE
+        | general::SCHED_EXT => 0,
+        _ => neg_errno(errno::EINVAL),
+    }
+}
+pub(super) fn sys_sched_get_priority_max(policy: i32) -> u64 {
+    policy_priority(policy, 99)
+}
+pub(super) fn sys_sched_get_priority_min(policy: i32) -> u64 {
+    policy_priority(policy, 1)
+}
+
+pub(super) fn sys_sched_rr_get_interval(pid: i32, interval: UserPtr) -> u64 {
+    finish((|| {
+        let _target = policy_thread(pid)?;
+        let ns = u64::from(sched::SLICE_TICKS) * 1_000_000_000 / TICK_HZ;
+        super::time::write_timespec(interval.addr(), ns)?;
+        Ok(0)
+    })())
+}
+
+/// Write CPU accounting and return ticks since boot in AT_CLKTCK units
+/// (USER_HZ = 100), rounded down.
+pub(super) fn sys_times(buf: UserPtr) -> u64 {
+    finish((|| {
+        if !buf.is_null() {
+            let process = process::current_process();
+            let own = process::process_time(process.pid());
+            let children = process.children_time();
+            let clock_ticks = |ticks: u64| ticks / (TICK_HZ / USER_HZ);
+            write_words(
+                buf,
+                [clock_ticks(own[0]), clock_ticks(own[1]), clock_ticks(children[0]), clock_ticks(children[1])],
+            )?;
+        }
+        Ok(crate::time::now_ns() / (1_000_000_000 / USER_HZ))
+    })())
+}
+
 pub(super) fn sys_getpriority(which: i32, who: i32) -> u64 {
     finish(process::priority(which, who, None))
 }
@@ -48,7 +153,7 @@ pub(super) fn sys_setpriority(which: i32, who: i32, prio: i32) -> u64 {
     finish(process::priority(which, who, Some(prio)).map(|_| 0))
 }
 
-fn write_words<const N: usize>(ptr: UserPtr, words: [u64; N]) -> Result<(), u32> {
+pub(super) fn write_words<const N: usize>(ptr: UserPtr, words: [u64; N]) -> Result<(), u32> {
     // Integer serialization avoids exposing padding in Linux's ABI structures.
     for (i, word) in words.into_iter().enumerate() {
         let addr = ptr.addr().checked_add((i * 8) as u64).ok_or(errno::EFAULT)?;

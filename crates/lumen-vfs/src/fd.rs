@@ -398,13 +398,22 @@ impl<F> FdTable<F> {
         Ok(Self { slots, reserved: BTreeMap::new() })
     }
 
+    /// Lowest open descriptor at or above `from`, skipping holes and reservations.
+    pub fn next_open(&self, from: usize) -> Option<i32> {
+        self.next_matching(from, |_| true)
+    }
+
     /// Lowest open CLOEXEC descriptor at or above `from`, skipping empty slots.
     pub fn next_cloexec(&self, from: usize) -> Option<i32> {
+        self.next_matching(from, |entry| entry.cloexec)
+    }
+
+    fn next_matching(&self, from: usize, matches: impl Fn(&FdEntry<F>) -> bool) -> Option<i32> {
         self.slots
             .iter()
             .enumerate()
             .skip(from)
-            .find_map(|(fd, entry)| entry.as_ref().filter(|e| e.cloexec).map(|_| fd as i32))
+            .find_map(|(fd, entry)| entry.as_ref().filter(|entry| matches(entry)).map(|_| fd as i32))
     }
 
     /// Borrow descriptor `fd`, if open.
@@ -603,6 +612,23 @@ impl<F> FdTable<F> {
 #[cfg(test)]
 mod exec_tests {
     use super::*;
+    #[test]
+    fn next_open_skips_holes_and_reservations() {
+        let mut table = FdTable::new();
+        assert_eq!(table.next_open(0), None);
+        let reserved = table.reserve_below(MAX_FDS).unwrap();
+        table.insert_at(2, 20, false).unwrap();
+        table.insert_at(4, 40, true).unwrap();
+        assert_eq!(table.next_open(0), Some(2));
+        assert_eq!(table.next_open(2), Some(2));
+        assert_eq!(table.next_open(3), Some(4));
+        assert_eq!(table.next_open(5), None);
+        assert_eq!(table.next_open(usize::MAX), None);
+        table.remove(2).unwrap();
+        assert_eq!(table.next_open(0), Some(4));
+        table.cancel(reserved);
+    }
+
     #[test]
     fn preallocated_table_keeps_capacity_through_insert_and_remove() {
         let mut table = FdTable::try_preallocated().unwrap();

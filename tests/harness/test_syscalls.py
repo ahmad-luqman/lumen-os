@@ -507,7 +507,7 @@ def test_report_classifies_against_the_dispatch_table():
     assert classify("clone", implemented) == "M8"
     assert classify("socket", implemented) == "M9"
     assert classify("mremap", implemented) == "M10"
-    assert classify("membarrier", implemented) == "ENOSYS"
+    assert classify("membarrier", implemented) == "post-M10"
     assert classify("ptrace", implemented) == "unplanned"
     data = {
         "meta": {"workloads": ["ash", "make"], "alpine": "3.21.10", "kernel": "6.6"},
@@ -525,10 +525,10 @@ def test_report_classifies_against_the_dispatch_table():
     assert "Census of ash, make on Alpine 3.21.10 (kernel 6.6): 7 syscalls." in text
     headers = [
         "unplanned (1):",
-        "ENOSYS (1):",
         "M8 (2):",
         "M9 (1):",
         "M10 (1):",
+        "post-M10 (1):",
         "implemented (1):",
     ]
     at = [text.index(h) for h in headers]
@@ -649,7 +649,7 @@ def test_m8_table_covers_the_census():
     each of its numbers dispatched, and no decided -ENOSYS one dispatched or
     in a table."""
     tables = syscalls.kernel_tables(LINUX_MOD_RS.read_text())
-    assert set(tables) == {"M6", "M7", "M8", "M9", "M10"}
+    assert set(tables) == {"M6", "M7", "M8", "M9", "M10", "post-M10"}
     rows = [name for names in tables.values() for name in names]
     assert len(rows) == len(set(rows)), "a syscall in two tables, or twice in one"
     assert (len(tables["M6"]), len(tables["M7"]), len(tables["M8"])) == (30, 47, 60)
@@ -667,16 +667,18 @@ def test_m8_table_covers_the_census():
     implemented = syscalls.dispatched(DISPATCH_FILE.read_text())
     assert set(tables["M8"]) <= implemented
     assert not syscalls.ENOSYS_BY_DECISION & implemented
-    # `membarrier` stays -ENOSYS; `sendfile`, `recvmmsg`, and `sendmmsg` moved
+    # Wave A implements membarrier; sendfile, recvmmsg and sendmmsg moved
     # to M9_SYSCALLS.
-    assert "membarrier" in census_names & syscalls.ENOSYS_BY_DECISION
+    assert "membarrier" in census_names & set(tables["post-M10"])
     assert {"sendfile", "recvmmsg", "sendmmsg"} <= set(tables["M9"])
     assert syscalls.ENOSYS_BY_DECISION == M10_ENOSYS | {
-        "membarrier", "clone3", "execveat", "futex_waitv",
-        "sched_setparam", "sched_getparam", "sched_setscheduler", "sched_getscheduler",
-        "sched_get_priority_max", "sched_get_priority_min", "sched_rr_get_interval",
-        "signalfd", "signalfd4", "times",
-    }  # fmt: skip
+        "clone3",
+        "execveat",
+        "futex_waitv",
+        "signalfd",
+        "signalfd4",
+    }
+    assert len(syscalls.ENOSYS_BY_DECISION) == 16
 
 
 ARMS_RS = """
@@ -1216,7 +1218,7 @@ def test_m9_report_lists_m10_rows_the_gate_needs(tmp_path, capsys):
     order = [
         "unplanned (1):",
         "M10 rows seen in the M9 census (2):",
-        "ENOSYS_BY_DECISION seen in the M9 census (3):",
+        "ENOSYS_BY_DECISION seen in the M9 census (2):",
         "CPU-time clocks seen in the M9 census (2):",
         "M9 planned (29):",
         "M6-M8 tables (5):",
@@ -1233,9 +1235,10 @@ def test_m9_report_lists_m10_rows_the_gate_needs(tmp_path, capsys):
     assert "io_uring_setup" not in m10
     assert " read " not in m10
 
-    # ENOSYS_BY_DECISION rows (3 syscalls only); CPU-time clocks on their own block.
-    enosys = sections["ENOSYS_BY_DECISION seen in the M9 census (3):"]
-    for name in ("times", "signalfd4", "clone3"):
+    assert re.search(r"^ +100 times ", sections["post-M10 (1):"], re.MULTILINE)
+    # ENOSYS_BY_DECISION rows (2 syscalls only); CPU-time clocks on their own block.
+    enosys = sections["ENOSYS_BY_DECISION seen in the M9 census (2):"]
+    for name in ("signalfd4", "clone3"):
         assert re.search(rf"^ +\d+ {name} ", enosys, re.MULTILINE), enosys
     assert "sendfile" not in enosys
     assert "recvmmsg" not in enosys
@@ -1310,7 +1313,7 @@ def test_m9_table_covers_the_census():
     each of its numbers is dispatched, and no decided -ENOSYS syscall is
     dispatched or in a table."""
     tables = syscalls.kernel_tables(LINUX_MOD_RS.read_text())
-    assert set(tables) == {"M6", "M7", "M8", "M9", "M10"}
+    assert set(tables) == {"M6", "M7", "M8", "M9", "M10", "post-M10"}
     rows = [name for names in tables.values() for name in names]
     assert len(rows) == len(set(rows)), "a syscall in two tables, or twice in one"
     assert (len(tables["M6"]), len(tables["M7"]), len(tables["M8"]), len(tables["M9"])) == (
@@ -1332,8 +1335,8 @@ def test_m9_table_covers_the_census():
     implemented = syscalls.dispatched(DISPATCH_FILE.read_text())
     assert set(tables["M9"]) <= implemented
     assert not syscalls.ENOSYS_BY_DECISION & implemented
-    assert census_names & syscalls.ENOSYS_BY_DECISION == {"membarrier"}
-    assert {"membarrier", "signalfd", "signalfd4"} <= syscalls.ENOSYS_BY_DECISION
+    assert census_names & syscalls.ENOSYS_BY_DECISION == set()
+    assert {"signalfd", "signalfd4"} <= syscalls.ENOSYS_BY_DECISION
 
 
 # Hand-written x86-64 strace -X raw fixture, not a measured Linux census.
@@ -1845,3 +1848,48 @@ def test_m10_table_covers_the_census():
     assert syscalls.uncovered([*census_names, "ptrace"], tables) == ["ptrace"]
     without_mremap = {**tables, "M10": [n for n in m10 if n != "mremap"]}
     assert syscalls.uncovered(census_names, without_mremap) == ["mremap"]
+
+
+def test_post_m10_table_and_renamed_table_guard():
+    source = LINUX_MOD_RS.read_text()
+    tables = syscalls.kernel_tables(source)
+    expected = {
+        "gettimeofday",
+        "time",
+        "times",
+        "sched_setparam",
+        "sched_getparam",
+        "sched_setscheduler",
+        "sched_getscheduler",
+        "sched_get_priority_max",
+        "sched_get_priority_min",
+        "sched_rr_get_interval",
+        "readahead",
+        "fadvise64",
+        "syncfs",
+        "membarrier",
+        "close_range",
+    }
+    assert set(tables["post-M10"]) == expected == syscalls.PLANNED["post-M10"]
+    implemented = syscalls.dispatched(DISPATCH_FILE.read_text())
+    for name in expected:
+        assert classify(name, set()) == "post-M10"
+        assert classify(name, implemented) == "implemented"
+    with pytest.raises(CensusError, match="a shape this can't read"):
+        syscalls.kernel_tables(source.replace("POST_M10_SYSCALLS:", "POST_M11_SYSCALLS:"))
+    with pytest.raises(CensusError, match="a shape this can't read"):
+        syscalls.kernel_tables(
+            source.replace(
+                "POST_M10_SYSCALLS: &[(u32, &str)]", "POST_M10_SYSCALLS: &[(u32, &'static str)]"
+            )
+        )
+    data = {
+        "meta": {"workloads": ["probe"], "alpine": "3.21", "kernel": "6.12"},
+        "syscalls": {
+            name: {"nr": X86_64[name], "calls": 1, "workloads": ["probe"]} for name in expected
+        },
+    }
+    assert "implemented (15):" in report(data, implemented)
+    assert "post-M10 (15):" in report(data, set())
+    assert "post-M10 (15):" in syscalls.report_m9(data, tables)
+    assert "post-M10 (15):" in syscalls.report_m10(data, tables)

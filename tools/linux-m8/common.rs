@@ -230,7 +230,33 @@ pub const SYS_PPOLL: u64 = 271;
 pub const SYS_DUP3: u64 = 292;
 pub const SYS_PIPE2: u64 = 293;
 
+pub const SYS_OPEN: u64 = 2;
+pub const SYS_SOCKET: u64 = 41;
+pub const SYS_GETTIMEOFDAY: u64 = 96;
+pub const SYS_GETRUSAGE: u64 = 98;
+pub const SYS_TIMES: u64 = 100;
+pub const SYS_GETPRIORITY: u64 = 140;
+pub const SYS_SETPRIORITY: u64 = 141;
+pub const SYS_SCHED_SETPARAM: u64 = 142;
+pub const SYS_SCHED_GETPARAM: u64 = 143;
+pub const SYS_SCHED_SETSCHEDULER: u64 = 144;
+pub const SYS_SCHED_GETSCHEDULER: u64 = 145;
+pub const SYS_SCHED_GET_PRIORITY_MAX: u64 = 146;
+pub const SYS_SCHED_GET_PRIORITY_MIN: u64 = 147;
+pub const SYS_SCHED_RR_GET_INTERVAL: u64 = 148;
+pub const SYS_READAHEAD: u64 = 187;
+pub const SYS_TIME: u64 = 201;
+pub const SYS_FADVISE64: u64 = 221;
+pub const SYS_WAITID: u64 = 247;
+pub const SYS_EVENTFD2: u64 = 290;
+pub const SYS_SYNCFS: u64 = 306;
+pub const SYS_MEMFD_CREATE: u64 = 319;
+pub const SYS_MEMBARRIER: u64 = 324;
+pub const SYS_CLOSE_RANGE: u64 = 436;
+
 pub const EPERM: i64 = -1;
+pub const ENOENT: i64 = -2;
+pub const ESRCH: i64 = -3;
 /// Positive errno returned by libc posix_spawn, unlike raw syscall errors.
 pub const ENOENT_POSITIVE: i32 = 2;
 pub const ENXIO: i64 = -6;
@@ -321,4 +347,20 @@ pub fn fstat_mode(fd: i32) -> Result<u32, Fail> {
     let mut stat = [0u8; 144];
     eq("fstat", sys(SYS_FSTAT, [fd as u64, stat.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
     Ok(u32::from_le_bytes(stat[24..28].try_into().unwrap()))
+}
+
+/// Wait for a child and require normal exit status zero.
+pub fn wait(pid: i64) -> R {
+    let mut status = -1i32;
+    eq("wait", sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]), pid)?;
+    eq("child status", status as i64, 0)
+}
+
+/// Report a child's check failure and terminate the child's whole process.
+pub fn child_end(result: R) -> ! {
+    if let Err(f) = result {
+        say!("FAIL child: {} (got {})", f.what, f.got);
+        exit_group(1);
+    }
+    exit_group(0)
 }

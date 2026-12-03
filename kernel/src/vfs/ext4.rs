@@ -1711,7 +1711,9 @@ impl FileSystem for Ext4FileSystem {
             return Err(VfsError::Io);
         }
         let _op = self.shared.op("sync");
-        let live = self.snapshot_live()?;
+        let live = self.snapshot_live().inspect_err(|e| {
+            warn!(target: "vfs", "sync: ext4 {:?} live-inode snapshot: {e:?}", self.shared.dev);
+        })?;
         let mut first_err: Option<VfsError> = None;
         for inode in live {
             // A detached inode returns before it locks or reads anything.

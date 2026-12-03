@@ -242,7 +242,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   only outside critical sections, `still_stuck` after a timeout), and
   user address-space TLB shootdowns (#376: synchronous `shoot_down` over
   vector `0x3e`, `arch::idt::TLB_SHOOTDOWN`, handled by `on_shootdown_ipi`,
-  `FULL_FLUSH_PAGES`, `STALL_WARN_NS`).
+  `FULL_FLUSH_PAGES`, `STALL_WARN_NS`, shared `wait_for_ipis` done-predicate loop
+  and stall-warning formatting).
+  `mm/membarrier.rs` (#640): lock-free `MEMBARRIER_ACKS`, private expedited
+  barriers on active CPUs through `idt::MEMBARRIER` (0x3d), retrying busy ICR
+  sends and waiting with interrupts enabled. `membarrier_targets_active_remote_cpu`
+  checks a real remote acknowledgement with up to three stable-target tries;
+  `process::membarrier_syscall_acknowledges_remote_cpu` covers the syscall dispatch
+  path; `user_vm::AddressSpace` retains registration
+  across fork and starts unregistered on exec. The initial stall warning is
+  host-timed in `klog.py`.
   `mm/paging.rs`: the kernel's page tables (HHDM, W^X image, map/unmap,
   MMIO window, crash-report walk; `protect_user_range_with`, one walk
   deciding each user leaf's rights, #375). `arch/x86_64/paging.rs`: CR3, TLB, NX/WP,
@@ -511,7 +520,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (link, unlink, `roll_back`, `finish`) and a held target (`hold_target`,
   then `put_back_target` or `retire_target`); a removed child's end
   through `ChildFate`/`settle_child`; `snapshot_live`, reclaim's and
-  `sync`'s inodes; a device's number read
+  `sync`'s inodes (#640: snapshot allocation errors warn with the device here,
+  for both sync and syncfs); a device's number read
   raw from `i_block`, `read_rdev`, #292; the times through `times`'
   `InodeTimes`, clamped on load and by every setter and stored by `store`/
   `store_ctime`, and `new_inode`, the one way to make an inode, #294;
@@ -640,7 +650,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `linux-raw-sys` re-exports (incl. `net` declared in `kernel/Cargo.toml`, #471),
   `M6_SYSCALLS`, `M7_SYSCALLS`, `M8_SYSCALLS` and `M9_SYSCALLS` (36 new M9
   numbers, #471, #537, #539), and `M10_SYSCALLS` (23 new numbers with
-  B1–B3/C1–C2 owner tags, #595) (the numbers, `syscall_name`; pinned by the
+  B1–B3/C1–C2 owner tags, #595), and `POST_M10_SYSCALLS` (15 Wave A calls,
+  #640) (the numbers, `syscall_name`; pinned by the
   `abi_constants_match_spec`, `m7_abi_constants_match_spec`,
   `m8_abi_constants_match_spec`, `m9_abi_constants_match_spec` and
   `netdev_ioctl_abi_constants_match_spec` ktests,
@@ -688,7 +699,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   count, #435), `check` cross-checking them in the ktests), `process/files.rs` (`Files`: the 1024-slot FD table of
   `KernelFile`s, shared/exclusive `FilesAccess` leases, `ReservedFd`
   with `install`/`install_inflight`,
-  `fork_copy`, `prepare_exec`/`copy_exec_into`; `FsState`/`FsInner` for
+  `fork_copy`, `prepare_exec`/`copy_range_into`; `FsState`/`FsInner` for
   `Cwd` and umask, #379, #380, #381, #472), `process/signal.rs` (`SignalState`,
   `ThreadSignals`, `Delivery`, `HandlerDelivery`, group exit/stop/cont,
   `wait_signal`, `sigaltstack`, `ctty`, #384, #385, #388; `Rlimits` (all 16
@@ -701,8 +712,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   exit order: detach, unlink, release `mm`/`files`/`fs`, then the tree, its
   `NoMem` retried), `install_current_fd`/`insert_current_fd`/
   `dup_current_fd`(`_from`)/`close_current_fd` (close and exit releasing
-  POSIX and `flock` locks outside `PROCS`, `release_fd`,
-  `release_inflight_file`), `ps_rows` for the shell's `ps`,
+  POSIX and `flock` locks outside `PROCS`, `release_fd`, `release_inflight_file`),
+  and #640 `close_range` (`CloseRangeFlags`, `RangeOp`, `Unshared`, shared `mark_cloexec`;
+  `prepare_exec_files`/`commit_unshare_range`: preallocated private copies and
+  interruptible reservation waits returning ERESTARTNOINTR before changes).
+  `close_range_unshare_releases_only_callers_record_locks` and
+  `close_range_shared_releases_all_members_record_locks` pin both cleanup paths;
+  `close_range_unshare_interrupts_descriptor_reservation` covers interruption
+  and retry after a sibling drops its reservation. `ps_rows` for the shell's `ps`,
   the advisory locks' wait queue and release count (`lock_releases`,
   `locks_released`, `wait_for_lock_release`: `F_SETLKW` and blocking
   `flock`, #254), `Stdio` (fds 0/1/2 on `/dev/console` bound to the console
@@ -812,8 +829,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `copy_file_range` in `io.rs`, `madvise`, `mremap`, `mlock`/`mlock2`/`munlock`, and `mlockall`/`munlockall` in `mem.rs` (VMA operations and VmLck/VmPTE in `mm/user_vm.rs`), `getresuid`/
   `getresgid`, `capget`/`capset` (#537: `cap_validate_magic`, fixed root `CAP_FULL_SET` until M11, NULL-data version probe, `-EPERM` on drops/other pids) and CPU-time `clock_getres` in `sys.rs`, and CPU-time
   `clock_gettime` helpers (`CLOCK_PROCESS_CPUTIME_ID`/`CLOCK_THREAD_CPUTIME_ID`)
-  in `time.rs` called from `proc.rs`; `membarrier`, `clone3`, `execveat`,
-  `futex_waitv`, the scheduler-policy calls, `signalfd*`, `times`, `io_uring_*`,
+  in `time.rs` called from `proc.rs`; #640 adds `gettimeofday`/`time` in
+  `proc.rs`, `times` and the seven scheduler-policy handlers in `sys.rs`,
+  `readahead`/`fadvise64`/`syncfs` in `io.rs` (including the mounted ext4
+  `syncfs_flushes_mount_and_reports_eio` ktest), `membarrier` in `mem.rs`, and
+  `close_range` in `fd.rs`. `clone3`, `execveat`,
+  `futex_waitv`, `signalfd*`, `io_uring_*`,
   `pidfd_*`, `rseq`, `userfaultfd` and `pkey_*` make up `ENOSYS_BY_DECISION` in `tools/harness/lumen_harness/syscalls.py`
   (ARCHITECTURE section 8; `recvmmsg` and `sendmmsg` moved to `M9_SYSCALLS`
   in #539)), `unmap_past`
@@ -1294,6 +1315,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `inode()`, read from its `OpenGuard`, #264; M7's `inc_fd_ref`/`dec_fd_ref`)
   and the `FdTable` (`MAX_FDS` fds; `reserve`/`install`/`cancel`,
   `FdReservation`, `try_preallocated`, `src/tests/hazards.rs`, #379, #381;
+  #640 `next_open(from)`: the lowest open descriptor at or above `from`, host-tested by
+  `next_open_skips_holes_and_reservations`;
   the limit-taking family `alloc_below`, `alloc_from_below`,
   `reserve_below`, `insert_at_below`, what syscalls use under
   `RLIMIT_NOFILE`, #435),
@@ -1888,6 +1911,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   lengths, protections, advice, signal/altstack flags, probes and limits),
   without treating table membership as semantic coverage; fixture tests in
   `test_syscalls.py` cover M10 parsing and validate the recorded workflow census;
+  #640 adds `PLANNED["post-M10"]`, reduces the ENOSYS list to 16, reads
+  `POST_M10_SYSCALLS` as `post-M10`, and tests table renaming and both historical
+  report sections in `test_post_m10_table_and_renamed_table_guard`.
   #595's `test_m10_table_covers_the_census` pins all design rows, owner tags,
   dispatch/stubs, `PLANNED["M10"]`, and the `ENOSYS_BY_DECISION` additions
   (`io_uring_*`, `pidfd_*`, `rseq`, `userfaultfd`, `pkey_*`); and
@@ -2136,7 +2162,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   tree left for fsck), and `lock-hold`/`lock-probe`, two processes at once,
   every check a raw syscall by number); `tools/linux-m8/` (#371): M8's
   test programs, built the same way into `build/linux/` and staged in both
-  images, sharing `common.rs` (the raw `syscall`, `say!`, argv, `Fail`):
+  images, sharing `common.rs` (the raw `syscall`, `say!`, argv, `Fail`,
+  #640 `wait` and `child_end`):
+  `m8_post_m10` (#640, static `Makefile` target) registers the
+  `post-m10-small-syscalls` and `post-m10-image` modes in `post_m10.rs`:
+  raw ABI/error ordering, clock/accounting brackets, fork/exec membarrier
+  registration, and inclusive close_range/CLOEXEC/CLONE_FILES checks, booted
+  on two CPUs by `test_linux_proc::test_post_m10_small_syscalls`;
   `m8_proc` (`fork-wait`, plus submodules `exec.rs` (#381), `signals.rs`
   (#384, #599: `ucontext-recovery` covering `SIGSEGV` ucontext recovery,
   `#AC`, x87 `#MF`, SSE `#XM`, `ITIMER_VIRTUAL`/`ITIMER_PROF`),

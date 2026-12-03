@@ -19,17 +19,40 @@ impl FilesAccess {
     }
 
     fn acquire(&self, exclusive: bool) {
+        let result = self.acquire_loop(exclusive, |seen| {
+            self.waiters.wait_until(|| self.seq.load(Ordering::SeqCst) != seen);
+            Ok::<(), core::convert::Infallible>(())
+        });
+        match result {
+            Ok(()) => (),
+            Err(never) => match never {},
+        }
+    }
+
+    fn acquire_interruptible(&self, exclusive: bool) -> Result<(), u32> {
+        self.acquire_loop(exclusive, |seen| {
+            if self.waiters.wait_interruptible(None, || self.seq.load(Ordering::SeqCst) != seen)
+                == sched::Wake::Interrupted
+            {
+                Err(lumen_signal::restart::RestartCode::NoIntr as u32)
+            } else {
+                Ok(())
+            }
+        })
+    }
+
+    fn acquire_loop<E>(&self, exclusive: bool, mut wait: impl FnMut(u64) -> Result<(), E>) -> Result<(), E> {
         loop {
             let seen = self.seq.load(Ordering::SeqCst);
             let state = self.state.load(Ordering::Acquire);
             if state != FILES_EXCLUSIVE && (!exclusive || state == 0) {
                 let next = if exclusive { FILES_EXCLUSIVE } else { state.checked_add(1).expect("fd leases overflow") };
                 if self.state.compare_exchange(state, next, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-                    return;
+                    return Ok(());
                 }
                 continue;
             }
-            self.waiters.wait_until(|| self.seq.load(Ordering::SeqCst) != seen);
+            wait(seen)?;
         }
     }
 
@@ -40,6 +63,11 @@ impl FilesAccess {
     pub(super) fn write(&self) -> FilesAccessGuard<'_> {
         self.acquire(true);
         FilesAccessGuard { access: self, exclusive: true }
+    }
+
+    pub(super) fn write_interruptible(&self) -> Result<FilesAccessGuard<'_>, u32> {
+        self.acquire_interruptible(true)?;
+        Ok(FilesAccessGuard { access: self, exclusive: true })
     }
 
     fn release(&self, exclusive: bool) {
@@ -92,12 +120,25 @@ impl Files {
         Ok(Self { table: SpinLock::new(Shared { fds, members }), close_access: FilesAccess::new() })
     }
 
-    /// Fill a prepared empty table without allocation, preserving open descriptions and CLOEXEC.
-    pub(super) fn copy_exec_into(&self, prepared: &Self, member: u32) {
+    /// Fill a prepared empty table without allocation, preserving descriptions and CLOEXEC
+    /// outside `range`. Omitted descriptions are retained in `punched` for caller lock cleanup;
+    /// its capacity must cover every omitted slot before entering this method.
+    pub(super) fn copy_range_into(
+        &self,
+        prepared: &Self,
+        member: u32,
+        range: Option<(u32, u32)>,
+        punched: &mut Vec<FileRef>,
+    ) {
         let source = self.table.lock();
         let mut target = prepared.table.lock();
         assert!(target.members.is_empty() && target.fds.open_count() == 0);
         for (fd, entry) in source.fds.iter_open() {
+            if range.is_some_and(|(first, last)| (first..=last).contains(&(fd as u32))) {
+                debug_assert!(punched.len() < punched.capacity(), "punched storage must be reserved before locking");
+                punched.push(Arc::clone(&entry.file));
+                continue;
+            }
             target.fds.insert_at(fd, Arc::clone(&entry.file), entry.cloexec).expect("preallocated slot");
             entry.file.inc_fd_ref();
         }

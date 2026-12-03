@@ -356,8 +356,9 @@ VFS_EXACT_LINES = {
     # Corruption adds three legs of
     # ext4_block_bitmap_mismatch_fails_read_only_without_reallocation and
     # four of ext4_block_bitmap_padding_is_never_allocated.
+    # #640 adds syncfs_flushes_mount_and_reports_eio's failed page writeback.
     rf"WARN  vfs: ext4 {_DEV} inode \d+: writeback of page \d+ \(offset \d+\) failed: NoSpc": 1,
-    rf"WARN  vfs: ext4 {_DEV} inode \d+: writeback of page \d+ \(offset \d+\) failed: Io": 17,
+    rf"WARN  vfs: ext4 {_DEV} inode \d+: writeback of page \d+ \(offset \d+\) failed: Io": 18,
     # Those same seven corrupt block-allocation legs: the precise group,
     # bitmap and operation in their one errors=remount-ro line (#350).
     (
@@ -395,8 +396,9 @@ VFS_EXACT_LINES = {
     # (vfs_sync_stops_at_a_failed_write_and_reports_it's,
     # ext4_sync_stops_at_the_first_failed_write's, and
     # ext4_nothing_reaches_the_device_after_the_first_failed_write's: one
-    # each, the sync stopping at the inode whose write failed, #349)
-    rf"WARN  vfs: sync: ext4 {_DEV} inode \d+: Io": 3,
+    # each, the sync stopping at the inode whose write failed, #349);
+    # #640 adds syncfs_flushes_mount_and_reports_eio.
+    rf"WARN  vfs: sync: ext4 {_DEV} inode \d+: Io": 4,
     # linux::syscall::io: io_fsync_writes_an_ext4_file_back_and_reports_eio's
     # `fsync` with the block cache's sync failing, and
     # io_sync_flushes_every_mounted_filesystem's `sync` with one volume's;

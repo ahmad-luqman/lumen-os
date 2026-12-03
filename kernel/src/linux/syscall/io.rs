@@ -18,13 +18,11 @@ use alloc::vec::Vec;
 use super::at::{Fd, UserPtr};
 use super::fd::{FILE_CHUNK, checked_len, partial, vfs, write_cap, write_chunk, write_chunks_from_user};
 use super::{MAX_SINGLE_IO, copy_pod_from_user, copy_pod_to_user, finish};
-use crate::linux::errno;
-#[cfg(feature = "ktest")]
-use crate::linux::general;
 use crate::linux::process::{IoFile, KernelFile};
+use crate::linux::{errno, general};
 use crate::net::sock::{MAX_RW_COUNT, SendIo, SockKind, UserIovec};
 use crate::user::{CopyError, copy_to_user, user_range_valid};
-use lumen_vfs::{InodeType, OpenFlags, VfsInode, VfsLock};
+use lumen_vfs::{InodeType, OpenFlags, VfsCacheOps, VfsInode, VfsLock};
 
 // A positional transfer's checks come in Linux's order (`ksys_pread64`,
 // `vfs_read`; `pwrite64` the same, without the last):
@@ -212,6 +210,46 @@ pub(super) fn sys_fdatasync(fd: Fd) -> u64 {
 pub(super) fn sys_sync() -> u64 {
     let _ = crate::vfs::sync_all();
     0
+}
+
+/// Flush the descriptor's filesystem, including dirty pages and the block cache.
+/// A descriptor whose device matches no mount answers 0.
+pub(super) fn sys_syncfs(fd: Fd) -> u64 {
+    finish((|| {
+        let file = fd.file()?;
+        file.require_non_path().map_err(vfs)?;
+        if let Some(fs) = crate::vfs::tables().fs_by_dev(file.inode().dev_id()) {
+            fs.sync().map_err(vfs)?;
+        }
+        Ok(0)
+    })())
+}
+
+/// Accept Linux's six advisory hints after descriptor, pipe and length checks.
+pub(super) fn sys_fadvise64(fd: Fd, _offset: i64, len: i64, advice: i32) -> u64 {
+    finish((|| {
+        let file = fd.file()?;
+        file.require_non_path().map_err(vfs)?;
+        if file.inode().inode_type() == InodeType::Fifo {
+            return Err(errno::ESPIPE);
+        }
+        if len < 0 || !(general::POSIX_FADV_NORMAL as i32..=general::POSIX_FADV_NOREUSE as i32).contains(&advice) {
+            return Err(errno::EINVAL);
+        }
+        Ok(0)
+    })())
+}
+
+/// Accept readahead on readable regular files and block devices.
+pub(super) fn sys_readahead(fd: Fd, _offset: i64, count: u64) -> u64 {
+    finish((|| {
+        let file = fd.file()?;
+        file.require_readable().map_err(vfs)?;
+        if !matches!(file.inode().inode_type(), InodeType::File | InodeType::BlockDevice) || count > i64::MAX as u64 {
+            return Err(errno::EINVAL);
+        }
+        Ok(0)
+    })())
 }
 
 /// Copy a user `loff_t` offset in when `ptr` is non-null, returning `None`
@@ -1986,6 +2024,52 @@ crate::ktest!(
                 }
             }
             Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn syncfs_flushes_mount_and_reports_eio() {
+        use crate::vfs::page_cache::ktest_files::Ext4Volume;
+        use crate::{kassert, kassert_eq};
+        let _held = crate::klog::hold_repeats("vfs");
+        process::in_test_process(|_| {
+            let vol = Ext4Volume::new(640)?;
+            ktest_with_mounted(&vol, "/tmp/syncfs-640", || {
+                let fd = ktest_open(0, b"/tmp/syncfs-640/f", OpenFlags::O_CREAT | OpenFlags::O_RDWR)?;
+                let other = ktest_open(0, b"/tmp/syncfs-640/g", OpenFlags::O_CREAT | OpenFlags::O_RDWR)?;
+                let va = process::KTEST_USER_VA;
+                copy_to_user(va, b"mount flush").map_err(|_| "copy")?;
+                kassert_eq!(sys_pwrite64(other, at::reg(va), 11, 0), 11);
+                kassert!(ktest_on_device(&vol, 641, "g")?.is_none_or(|bytes| bytes.is_empty()));
+                let second = Ext4Volume::new(643)?;
+                ktest_with_mounted(&second, "/tmp/syncfs-second-640", || {
+                    let other_mount =
+                        ktest_open(0, b"/tmp/syncfs-second-640/f", OpenFlags::O_CREAT | OpenFlags::O_RDWR)?;
+                    kassert_eq!(sys_pwrite64(other_mount, at::reg(va), 11, 0), 11);
+                    kassert_eq!(sys_syncfs(fd), 0);
+                    kassert!(ktest_on_device(&second, 645, "f")?.is_none_or(|bytes| bytes.is_empty()));
+                    second.fail_writes(true);
+                    let result = sys_syncfs(fd);
+                    second.fail_writes(false);
+                    kassert_eq!(result, 0);
+                    // Syncing every mount would either fail or persist this unrelated data.
+                    kassert!(ktest_on_device(&second, 644, "f")?.is_none_or(|bytes| bytes.is_empty()));
+                    kassert_eq!(sys_syncfs(other_mount), 0);
+                    kassert_eq!(sys_close(other_mount), 0);
+                    Ok(())
+                })?;
+                kassert_eq!(ktest_on_device(&vol, 642, "g")?, Some(b"mount flush".to_vec()));
+                kassert_eq!(sys_pwrite64(other, at::reg(va), 11, 0), 11);
+                vol.fail_writes(true);
+                let result = sys_syncfs(fd);
+                vol.fail_writes(false);
+                kassert_eq!(result, super::neg_errno(errno::EIO));
+                kassert_eq!(sys_syncfs(fd), super::neg_errno(errno::EIO));
+                kassert_eq!(sys_close(other), 0);
+                kassert_eq!(sys_close(fd), 0);
+                Ok(())
+            })
         })?
     }
 );

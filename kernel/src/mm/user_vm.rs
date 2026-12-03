@@ -12,7 +12,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use lumen_elf::loader::{ElfLoadError, LoadedElf, MappedRange, PageAction, Perm};
 use lumen_elf::stack::{AuxvInfo, InitialStack, StackBuildError, build_initial_stack};
@@ -1071,6 +1071,9 @@ pub struct AddressSpace {
     /// loaded in `CR3`. Set before `write_cr3`, cleared after switching away
     /// ([`Self::switch_loaded`]).
     active: AtomicU64,
+    /// Private expedited registration is shared by CLONE_VM, copied by fork,
+    /// and cleared by exec through creation of a fresh address space.
+    membarrier_registered: AtomicBool,
     /// Cached soft `RLIMIT_AS` (`u64::MAX` for unlimited), kept in sync by
     /// `exec`, `fork`, and `Process::rlimit_checked` so demand stack-growth
     /// faults can enforce `RLIMIT_AS` (`acct_stack_growth`) without taking
@@ -1090,6 +1093,7 @@ impl AddressSpace {
         Ok(Self {
             users: AtomicU32::new(1),
             active: AtomicU64::new(0),
+            membarrier_registered: AtomicBool::new(false),
             rlimit_as: AtomicU64::new(u64::MAX),
             root,
             table_pages: AtomicUsize::new(0),
@@ -1118,6 +1122,16 @@ impl AddressSpace {
     #[inline]
     pub fn set_rlimit_as(&self, limit: u64) {
         self.rlimit_as.store(limit, Ordering::Release);
+    }
+
+    /// Register private expedited barriers for every thread sharing this space.
+    pub fn register_membarrier(&self) {
+        self.membarrier_registered.store(true, Ordering::Release);
+    }
+
+    /// Whether private expedited barriers have been registered on this space.
+    pub fn membarrier_registered(&self) -> bool {
+        self.membarrier_registered.load(Ordering::Acquire)
     }
 
     /// Bitmask of CPUs that currently have this address space loaded in `CR3`.
@@ -1324,6 +1338,7 @@ impl AddressSpace {
         // Declared first: rollback drops the child (and its `Mapped` entries)
         // only after both Lock 1s are released.
         let child = Arc::new(Self::new()?);
+        child.membarrier_registered.store(self.membarrier_registered(), Ordering::Release);
         let parent = self.inner.lock();
         if parent.torn_down {
             debug_assert!(false, "fork_copy requires a live parent");
