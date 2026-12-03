@@ -6823,7 +6823,9 @@ priority 0. A `pid` of 0 means the caller.
   - **Who sends:** the model re-keys the children and returns or iterates
     them with their new creator, without allocating. In the same `PROCS`
     hold the kernel reads each child thread's setting (the leader through
-    `threads.get(pid)`, the others through the tree's thread list) and
+    `threads.get(pid)`, or `Process::exited_leader_pdeath` when the leader
+    exited while siblings still live, matching Linux's `for_each_thread`;
+    the others through the tree's thread list) and
     sends. It sends only after the dying process's own `signal` guard is
     dropped, so two processes' `signal` locks never nest; this is
     `PROCS`, then the child's `signal`, as `send_to` already does.
@@ -6855,10 +6857,14 @@ priority 0. A `pid` of 0 means the caller.
     updates the kept name, and `take_leader_tid` clears it as it clears
     `exited_leader_nice`. `/proc/<tid>` for a non-leader stays `-ENOENT`
     until task directories exist.
-  - **Writes** work as Linux's `comm_write`. At most 15 bytes are taken, a
-    trailing newline included (Linux doesn't strip it), and an embedded
-    NUL ends the name. A 0-byte write sets the empty name. The file offset
-    is ignored, and the write returns the full count. Errors come in
+  - **Writes** work as Linux's `comm_write`. A single-shot write path in
+    `fd.rs` copies at most `min(count, 15)` bytes from user memory and calls
+    `write_at` once, keeping a trailing newline (Linux doesn't strip it) and
+    stopping at an embedded NUL. A 0-byte write sets the empty name. `write`
+    and `writev` (including `O_APPEND`) leave `f_pos` unchanged, return the
+    full count (capped at `MAX_RW_COUNT`), and emit `IN_MODIFY` when
+    `count > 0`; `pwrite64`/`pwritev` on `comm` return `-ESPIPE` (`seq_open`
+    clears `FMODE_PWRITE`). Errors come in
     Linux's order: `-EFAULT` for a bad buffer, then `-ESRCH` for a process
     that has gone, then `-EINVAL` for a writer outside the thread group.
   - Section 4's `TaskName` "only the owner changes it" gains this one
@@ -6881,9 +6887,14 @@ priority 0. A `pid` of 0 means the caller.
 - **Binding to the process.** Today a per-pid node names its process by
   pid number only, so after the pid is reused an old descriptor sees the
   new process (the procfs section's numeric-pid deviation). Wave A's
-  per-pid regular files instead hold a `Weak<Process>`, taken under
-  `PROCS` at lookup. A read or write whose `Weak` no longer upgrades is
-  `-ESRCH`, as Linux's `get_proc_task` gives on its pinned `struct pid`.
+  bound per-pid regular files (`comm`, `limits`, `maps`, `statm`, `status`,
+  `uid_map`, `gid_map`) instead hold a `Weak<Process>`, taken under
+  `PROCS` at lookup, and read through the pinned `Arc<Process>` (no reads
+  by numeric pid). A read or write whose `Weak` no longer upgrades (or is
+  no longer registered in `PROCS`) returns `-ESRCH`, as Linux's
+  `proc_single_show` / `m_start` / `get_proc_task` give on a pinned
+  `struct pid`. `/proc/<pid>/mounts` still checks liveness at lookup time
+  but stays readable after reap (matching Linux's pinned mount namespace).
   Directories and `fd/<n>` links keep today's behaviour.
 - **Stable identity.** Inode numbers are already stable (`pid_ino` and the
   fixed files' numbers). What changes on every lookup today is the inode's
@@ -6895,13 +6906,19 @@ priority 0. A `pid` of 0 means the caller.
     its watches stay the same.
   - **Pid reuse:** a per-pid entry counts only while its node's
     `Weak<Process>` is pointer-equal to the process the lookup found under
-    `PROCS`; otherwise the lookup replaces it. A reused pid therefore gets
-    fresh nodes by construction, and reaping needs no prune hook and no
-    lock order against `PROCS`. Dead entries are swept on insert. The fixed
-    files are strong singletons.
-  - **The cache lock** is a section-9 leaf, beside `procfs::INIT_NET_NS`.
-    Nothing is taken under it, and it may be taken under Lock 0 and level
-    00 (`inotify_add_watch` holds its watch lock across the path lookup).
+    `PROCS`; on a mismatch, the lookup replaces the entry only when the
+    cached node's own process is gone (otherwise the lookup's target is
+    stale, so it leaves the live entry intact and returns an uncached node
+    for the stale target). A reused pid therefore gets fresh nodes by
+    construction, and reaping needs no prune hook. Dead entries are swept
+    on insert. The fixed files are strong singletons.
+  - **The cache lock** is a section-9 `SleepMutex` leaf beside
+    `procfs::INIT_NET_NS`: `try_reserve`/`retain`/`Arc::new` may allocate
+    under it, and a PID-reuse collision may check `is_active_process`
+    (`PROCS`, level 10a); no other VFS lock is taken under it, displaced
+    `Arc`s drop only after release, and it may be taken under Lock 0 and
+    level 00 (`inotify_add_watch` holds its watch lock across the path
+    lookup).
     An upgraded `Arc` is never dropped while the lock is held.
   - **Memory:** a lookup whose cache insert fails is `-ENOMEM`. It never
     hands out an uncached node, which would silently split the node's
@@ -11110,13 +11127,14 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     calling process's PID. None of these per-process nodes is ever in
     `DentryCache` or `InodeCache` (`cacheable()` is `false`), so each lookup
     asks `procfs` whether the process or fd still exists. Nor is `self`,
-    which names whichever process asks. Open descriptions retain numeric
-    pids, not pinned identities: after pid reuse an old `/proc/<pid>/...`
-    descriptor can observe the new process. This differs from Linux's
-    pinned `struct pid`; C1 documents the difference rather than changing
-    procfs ownership. Wave A ("Between M10 and M11" in section 8) binds
-    `comm` and `limits` to their `Process` and keeps a per-mount inode
-    cache for the fixed files and per-pid regular files.
+    which names whichever process asks. Wave A ("Between M10 and M11" in
+    section 8) binds all per-pid regular files (`comm`, `limits`, `maps`,
+    `statm`, `status`, `uid_map`, `gid_map`) to a `Weak<Process>` (reading
+    through the pinned `Arc<Process>` and returning `-ESRCH` once reaped,
+    while keeping an already-opened `/proc/<pid>/mounts` readable after
+    reap) and keeps a per-mount inode cache for the fixed files and per-pid
+    nodes; directories and `fd/<n>` links keep numeric-pid lookup
+    semantics.
   - `/proc/<pid>/exe` → symlink to the reached executable's absolute identity,
     with symlinks and dot components resolved. PT_INTERP uses the same rule.
     It expands its stored path in the caller's resolver, sharing the 40-link

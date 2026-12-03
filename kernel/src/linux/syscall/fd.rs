@@ -385,6 +385,24 @@ fn write(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
     if file.inode().is_tty() {
         return write_from_user(current_io(), buf.addr(), count).map(|n| n as u64);
     }
+    // Linux v6.12 `fs/proc/base.c::comm_write`: single-shot write copying at
+    // most 15 bytes from user memory, leaving `f_pos` unchanged, accepting
+    // `O_APPEND` identically, returning `count` (capped at `MAX_RW_COUNT`),
+    // and emitting `IN_MODIFY` when `count > 0`.
+    if crate::vfs::procfs::is_pid_comm(&**file.inode()) {
+        let ret = count.min(write_cap(&**file.inode()) as u64);
+        let take = (ret as usize).min(15);
+        let mut kbuf = [0u8; 15];
+        if take > 0 {
+            copy_from_user(&mut kbuf[..take], buf.addr()).map_err(|_| errno::EFAULT)?;
+        }
+        file.inode().write_at(0, &kbuf[..take]).map_err(vfs)?;
+        drop(_pos);
+        if ret > 0 {
+            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+        }
+        return Ok(ret);
+    }
     let n = write_file(&file, buf.addr(), count)?;
     drop(_pos);
     if n > 0 {
@@ -748,6 +766,29 @@ fn writev(fd: Fd, iov: UserPtr, iovcnt: u64) -> Result<u64, u32> {
         return Ok(n);
     }
     let tty = file.inode().is_tty().then(current_io);
+    if crate::vfs::procfs::is_pid_comm(&**file.inode()) {
+        let total_planned: u64 = iovs.iter().map(|s| s.len).sum();
+        let ret = total_planned.min(write_cap(&**file.inode()) as u64);
+        let mut kbuf = [0u8; 15];
+        let mut copied = 0usize;
+        for span in &iovs {
+            if copied == kbuf.len() {
+                break;
+            }
+            let take = (span.len as usize).min(kbuf.len() - copied);
+            if take == 0 {
+                continue;
+            }
+            copy_from_user(&mut kbuf[copied..copied + take], span.base).map_err(|_| errno::EFAULT)?;
+            copied += take;
+        }
+        file.inode().write_at(0, &kbuf[..copied]).map_err(vfs)?;
+        drop(_pos);
+        if ret > 0 {
+            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
+        }
+        return Ok(ret);
+    }
     if tty.is_none()
         && file.tty().is_none()
         && file.inode().write_policy() == lumen_vfs::WritePolicy::SkipRoMount

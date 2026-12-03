@@ -57,10 +57,10 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use log::{info, warn};
-use lumen_proc::{ExitAction, ExitError, ExitStatus, INIT_PID, ProcState, ProcTree, RusageSlot};
+use lumen_proc::{ExitAction, ExitError, ExitStatus, INIT_PID, ProcState, ProcTree, RekeyCursor, RusageSlot};
 #[cfg(feature = "ktest")]
 use lumen_signal::SigSet;
 use lumen_signal::{Blocked, Signal};
@@ -790,6 +790,10 @@ pub struct Process {
     exited_leader_nice: SpinLock<Option<i8>>,
     /// The exited leader's raw Linux comm, retained while siblings live or as a zombie.
     exited_leader_comm: SpinLock<Option<[u8; 16]>>,
+    /// The exited leader's `PR_SET_PDEATHSIG` signal, retained while siblings
+    /// still live so a parent exit still delivers it (Linux `for_each_thread`
+    /// still visits an exited leader).
+    exited_leader_pdeath: SpinLock<Option<Signal>>,
     /// M7's console state (until the console is a tty).
     console: SpinLock<ConsoleState>,
     allow_test_syscalls: bool,
@@ -802,7 +806,7 @@ pub struct Process {
     exec_wait: sched::WaitQueue,
     /// A shell/root runner remains alive after its Linux thread leaves, so
     /// its join reports the whole group's outcome and captured output.
-    run_waiting: core::sync::atomic::AtomicBool,
+    run_waiting: AtomicBool,
     run_result: SpinLock<Option<Ended>>,
     run_wait: sched::WaitQueue,
     /// Waiters for child state changes (wait4/waitid).
@@ -810,7 +814,7 @@ pub struct Process {
     /// Published before a child-event wake to close the check/enqueue race.
     child_seq: AtomicU64,
     /// Mirror of group_stop, published under signal before any park or wake.
-    stopped: core::sync::atomic::AtomicBool,
+    stopped: AtomicBool,
     /// Advances on cancellation so a new stop cannot hide a previous continue.
     stop_seq: AtomicU64,
     stop_wait: sched::WaitQueue,
@@ -864,18 +868,19 @@ impl Process {
             children_ticks: [const { AtomicU64::new(0) }; 2],
             exited_leader_nice: SpinLock::new(None),
             exited_leader_comm: SpinLock::new(None),
+            exited_leader_pdeath: SpinLock::new(None),
             console: SpinLock::new(console),
             allow_test_syscalls,
             exit: SpinLock::new(None),
             leader_exit: SpinLock::new(None),
             live_threads: AtomicUsize::new(0),
             exec_wait: sched::WaitQueue::new(),
-            run_waiting: core::sync::atomic::AtomicBool::new(false),
+            run_waiting: AtomicBool::new(false),
             run_result: SpinLock::new(None),
             run_wait: sched::WaitQueue::new(),
             child_events: sched::WaitQueue::new(),
             child_seq: AtomicU64::new(0),
-            stopped: core::sync::atomic::AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
             stop_seq: AtomicU64::new(0),
             stop_wait: sched::WaitQueue::new(),
             vfork_done: SpinLock::new(None),
@@ -1561,7 +1566,7 @@ pub struct UserThread {
     /// `prctl(PR_SET_PDEATHSIG)` signal number (0 = disabled; 1..=64).
     pdeath_signal: AtomicU32,
     /// Set at the start of `take_current` (matching Linux's `PF_EXITING`).
-    exiting: core::sync::atomic::AtomicBool,
+    exiting: AtomicBool,
 }
 
 impl UserThread {
@@ -1578,7 +1583,7 @@ impl UserThread {
             vfork_done: SpinLock::new(None),
             exit: SpinLock::new(None),
             pdeath_signal: AtomicU32::new(0),
-            exiting: core::sync::atomic::AtomicBool::new(false),
+            exiting: AtomicBool::new(false),
         }
     }
 
@@ -1671,15 +1676,14 @@ impl UserThread {
         self.clear_child_tid.load(Ordering::Relaxed)
     }
 
-    /// The thread's `PR_SET_PDEATHSIG` signal number (`0` when disabled).
-    pub fn pdeath_signal(&self) -> u32 {
-        self.pdeath_signal.load(Ordering::Acquire)
+    /// The thread's `PR_SET_PDEATHSIG` signal (`None` when disabled).
+    pub fn pdeath_signal(&self) -> Option<Signal> {
+        Signal::new(self.pdeath_signal.load(Ordering::Relaxed))
     }
 
-    /// Set the thread's `PR_SET_PDEATHSIG` signal number (`0..=64`).
-    pub fn set_pdeath_signal(&self, sig: u32) {
-        debug_assert!(sig <= 64);
-        self.pdeath_signal.store(sig, Ordering::Release);
+    /// Set or clear (`None`) the thread's `PR_SET_PDEATHSIG` signal.
+    pub fn set_pdeath_signal(&self, sig: Option<Signal>) {
+        self.pdeath_signal.store(sig.map_or(0, Signal::number), Ordering::Relaxed);
     }
 
     pub(super) fn mark_exiting(&self) {
@@ -1753,9 +1757,9 @@ pub fn current_process() -> Arc<Process> {
 
 /// The process `pid`, live or a zombie, while `PROCS` holds it.
 ///
-/// Procfs currently resolves numeric pids anew on each access: an already
-/// open /proc/<pid>/... description can therefore observe a recycled pid.
-/// Unlike Linux's pinned struct pid, these descriptions do not pin identity.
+/// Per-pid procfs inodes resolve through [`active`] at lookup time and pin a
+/// `Weak<Process>`, so already-open bound per-pid regular files fail with
+/// `-ESRCH` after reap rather than observing a recycled pid.
 pub fn lookup(pid: u32) -> Option<Arc<Process>> {
     PROCS.lock().lookup(pid)
 }
@@ -2034,13 +2038,21 @@ fn warn_due(last: Option<u64>, now: u64) -> bool {
 ///    `CR3` back on the kernel's tables); complete_vfork then releases its parent;
 /// 2. in one `PROCS` hold it leaves `PROCS` (and its process's signal
 ///    state), retargeting pending signals and completing stop participation;
+///    an exiting leader saves its nice, raw comm, and `pdeath_signal` on
+///    `Process`; on a non-last thread exit, `reparent_thread_exit` re-keys
+///    that thread's children to the oldest live sibling and delivers their
+///    `PR_SET_PDEATHSIG` (or clears their creator to `None` when every
+///    remaining thread is already exiting);
 /// 3. the last thread gives up its address space (torn down at its last user),
 ///    its POSIX locks even with a shared table, its descriptor-table user
 ///    (last user closes descriptors and releases flock), its working directory and
 ///    its executable's path;
 /// 4. it exits in the tree with how its run ended (`SIGKILL` if nothing
 ///    was recorded), pid 1 its reaper, leaving `PROCS` once the tree
-///    releases it; an exit the heap refuses is retried, every millisecond.
+///    releases it, and delivers `PR_SET_PDEATHSIG` to its remaining live
+///    children (after orphaned-pgrp `SIGHUP`/`SIGCONT`, a noted departure
+///    from Linux's `exit_notify` order); an exit the heap refuses is retried,
+///    every millisecond.
 pub fn take_current() -> Ended {
     sched::begin_user_exit();
     let current = current_thread();
@@ -2073,9 +2085,11 @@ pub fn take_current() -> Ended {
             }
             state.record_exit();
         } else {
-            // Non-last thread exit: reparent this thread's children to the oldest
-            // live sibling and deliver PR_SET_PDEATHSIG (dying process's signal
-            // lock is not held).
+            // Non-last thread exit (dying process's signal lock is not held):
+            // re-key this thread's children to the oldest live sibling and
+            // deliver PR_SET_PDEATHSIG, or clear their creator to `None` when
+            // every remaining thread is already exiting so step 4's
+            // `exit_in_tree` delivers PR_SET_PDEATHSIG once on reparent to pid 1.
             t.reparent_thread_exit(pid, thread.tid());
         }
         (unlinked, last)
@@ -2587,24 +2601,23 @@ pub fn has_namespaces(pid: u32) -> bool {
 
 /// The process `pid` if it is one of [`active_pids`] (a clone, `PROCS`
 /// released before returning).
-fn active(pid: u32) -> Option<Arc<Process>> {
+pub(crate) fn active(pid: u32) -> Option<Arc<Process>> {
     if pid == INIT_PID {
         return None;
     }
     lookup(pid)
 }
 
-/// Public lookup of an active (non-init, live or unreaped zombie) process for
-/// procfs per-pid binding.
-pub fn lookup_active(pid: u32) -> Option<Arc<Process>> {
-    active(pid)
+/// True if `proc` is registered (live or unreaped zombie) under its pid in `procs`.
+fn is_active_arc(procs: &ProcTable, proc: &Arc<Process>) -> bool {
+    let pid = proc.pid();
+    pid != INIT_PID && procs.contains_arc(pid, proc)
 }
 
 /// True if `proc` is still registered (live or unreaped zombie) in `PROCS`
 /// under its pid.
 pub fn is_active_process(proc: &Arc<Process>) -> bool {
-    let pid = proc.pid();
-    pid != INIT_PID && PROCS.lock().contains_arc(pid, proc)
+    is_active_arc(&PROCS.lock(), proc)
 }
 
 /// Format `/proc/<pid>/comm` for the pinned process `proc`: the leader
@@ -2614,12 +2627,12 @@ pub fn try_process_comm(proc: &Arc<Process>) -> Result<Vec<u8>, VfsError> {
     let pid = proc.pid();
     let (comm, held) = {
         let procs = PROCS.lock();
-        if pid == INIT_PID || !procs.contains_arc(pid, proc) {
+        if !is_active_arc(&procs, proc) {
             return Err(VfsError::Srch);
         }
         if let Some(leader) = procs.lookup_thread(pid) {
             let kernel = leader.scheduler_thread();
-            let comm = kernel.as_ref().map_or([0; 16], |k| k.comm());
+            let comm = kernel.as_ref().map_or_else(|| proc.exited_leader_comm.lock().unwrap_or([0; 16]), |k| k.comm());
             (comm, Some((leader, kernel)))
         } else {
             (proc.exited_leader_comm.lock().unwrap_or([0; 16]), None)
@@ -2645,7 +2658,7 @@ pub fn write_process_comm(target: &Arc<Process>, buf: &[u8]) -> Result<usize, Vf
     let mut result = Ok(buf.len());
     let held = {
         let procs = PROCS.lock();
-        if pid == INIT_PID || !procs.contains_arc(pid, target) {
+        if !is_active_arc(&procs, target) {
             result = Err(VfsError::Srch);
             None
         } else if !caller.as_ref().is_some_and(|c| Arc::ptr_eq(c.process(), target)) {
@@ -2656,17 +2669,11 @@ pub fn write_process_comm(target: &Arc<Process>, buf: &[u8]) -> Result<usize, Vf
             if let Some(kernel) = kernel.as_ref() {
                 kernel.set_comm(buf);
             } else {
-                let end = buf.iter().take(15).position(|&b| b == 0).unwrap_or(buf.len().min(15));
-                let mut bytes = [0u8; 16];
-                bytes[..end].copy_from_slice(&buf[..end]);
-                *target.exited_leader_comm.lock() = Some(bytes);
+                *target.exited_leader_comm.lock() = Some(sched::comm_bytes(buf));
             }
             Some((leader, kernel))
         } else {
-            let end = buf.iter().take(15).position(|&b| b == 0).unwrap_or(buf.len().min(15));
-            let mut bytes = [0u8; 16];
-            bytes[..end].copy_from_slice(&buf[..end]);
-            *target.exited_leader_comm.lock() = Some(bytes);
+            *target.exited_leader_comm.lock() = Some(sched::comm_bytes(buf));
             None
         }
     };
@@ -2675,9 +2682,9 @@ pub fn write_process_comm(target: &Arc<Process>, buf: &[u8]) -> Result<usize, Vf
     result
 }
 
-/// Snapshot all 16 rlimits for the pinned process `proc`, or
+/// Snapshot all `RLIM_NLIMITS` rlimits for the pinned process `proc`, or
 /// [`VfsError::Srch`] if the process has been reaped.
-pub fn try_process_rlimits(proc: &Arc<Process>) -> Result<[(u64, u64); 16], VfsError> {
+pub fn try_process_rlimits(proc: &Arc<Process>) -> Result<[(u64, u64); signal::RLIM_NLIMITS], VfsError> {
     if !is_active_process(proc) {
         return Err(VfsError::Srch);
     }
@@ -2686,13 +2693,14 @@ pub fn try_process_rlimits(proc: &Arc<Process>) -> Result<[(u64, u64); 16], VfsE
 
 /// Override the PID allocator cursor in ktests to test deterministic PID reuse.
 #[cfg(feature = "ktest")]
-pub(crate) fn set_last_pid_for_ktest(last: u32) -> u32 {
-    PROCS.lock().set_last_pid_for_ktest(last)
+pub(crate) fn set_last_pid_for_test(last: u32) -> u32 {
+    PROCS.lock().set_last_pid_for_test(last)
 }
 
-/// Clone the `Arc<AddressSpace>` for `pid`, every lock released before returning.
-pub fn process_address_space(pid: u32) -> Option<Arc<AddressSpace>> {
-    active(pid)?.address_space()
+/// Clone the `Arc<AddressSpace>` for the pinned process `proc`, every lock
+/// released before returning.
+pub fn process_address_space(proc: &Arc<Process>) -> Option<Arc<AddressSpace>> {
+    proc.address_space()
 }
 
 /// `/proc/<pid>/maps`' text for `pid`: `None` unless it is one of
@@ -2705,17 +2713,25 @@ pub fn process_maps(pid: u32) -> Option<Vec<u8>> {
     Some(space.map_or_else(Vec::new, |space| space.format_maps()))
 }
 
-/// Fallible maps text: NoEnt if absent, NoMem on allocation failure.
-/// Zombies without an mm return empty text; all process locks are released.
-pub fn try_process_maps(pid: u32) -> Result<Vec<u8>, VfsError> {
-    let space = active(pid).ok_or(VfsError::NoEnt)?.address_space();
+/// Fallible maps text for the pinned process `proc`: `Srch` if reaped, `NoMem`
+/// on allocation failure. Zombies without an mm return empty text; all process
+/// locks are released.
+pub fn try_process_maps(proc: &Arc<Process>) -> Result<Vec<u8>, VfsError> {
+    if !is_active_process(proc) {
+        return Err(VfsError::Srch);
+    }
+    let space = proc.address_space();
     space.map_or_else(|| Ok(Vec::new()), |space| space.try_format_maps())
 }
 
-/// Page counts for statm; NoEnt if absent. Zombies without an mm report zeros.
-/// This query does not allocate; formatting allocation errors belong to procfs.
-pub fn try_process_statm(pid: u32) -> Result<crate::mm::user_vm::Statm, VfsError> {
-    Ok(active(pid).ok_or(VfsError::NoEnt)?.address_space().map(|s| s.statm()).unwrap_or_default())
+/// Page counts for statm on the pinned process `proc`: `Srch` if reaped.
+/// Zombies without an mm report zeros. This query does not allocate;
+/// formatting allocation errors belong to procfs.
+pub fn try_process_statm(proc: &Arc<Process>) -> Result<crate::mm::user_vm::Statm, VfsError> {
+    if !is_active_process(proc) {
+        return Err(VfsError::Srch);
+    }
+    Ok(proc.address_space().map(|s| s.statm()).unwrap_or_default())
 }
 
 /// The kernel thread `pid`'s leader runs on (its id in `sched::threads()`,
@@ -4398,7 +4414,7 @@ crate::ktest!(
 crate::ktest!(
     fn replace_mm_keeps_process_and_thread_in_agreement() {
         use crate::{kassert, kassert_eq};
-        in_test_process(|pid| {
+        in_test_process(|_pid| {
             let process = current_process();
             let old = process.address_space().ok_or("old mm")?;
             let new = Arc::new(AddressSpace::new().map_err(|_| "new mm")?);
@@ -4412,7 +4428,7 @@ crate::ktest!(
             replace_current_mm(Arc::clone(&new));
             kassert_eq!(old.users(), 0);
             kassert!(Arc::ptr_eq(&new, &sched::current_address_space().ok_or("scheduler mm")?));
-            kassert!(Arc::ptr_eq(&new, &process_address_space(pid).ok_or("process mm")?));
+            kassert!(Arc::ptr_eq(&new, &process_address_space(&process).ok_or("process mm")?));
             let mut byte = [0];
             crate::user::copy_from_user(&mut byte, KTEST_USER_VA).map_err(|_| "read new mapping")?;
             kassert_eq!(byte, [0x5a]);

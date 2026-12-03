@@ -3,16 +3,15 @@
 //! `/proc/<pid>/comm`, `/proc/<pid>/limits`, and stable procfs inotify identity.
 
 use crate::common::{
-    self, EAGAIN, EFAULT, EINVAL, EROFS, Fail, R, SYS_PWRITE64, close, ensure, eq, ok, pipe, run_checks, sys,
+    self, EROFS, ESPIPE, Fail, R, SYS_PWRITE64, clone_raw_thread, close, ensure, eq, format_proc_path, nap, ok, pipe,
+    run_checks, sys,
 };
 use crate::*;
 use core::ffi::{c_int, c_void};
 use core::sync::atomic::{AtomicI64, AtomicU32, Ordering::SeqCst};
 
 const SYS_PRCTL: u64 = 157;
-const SYS_GETPPID: u64 = 110;
 const SYS_RT_SIGTIMEDWAIT: u64 = 128;
-const SYS_TGKILL: u64 = 234;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_INOTIFY_INIT1: u64 = 294;
 const SYS_INOTIFY_ADD_WATCH: u64 = 254;
@@ -25,6 +24,7 @@ const PR_GET_NAME: u64 = 16;
 
 const RLIMIT_FSIZE: u64 = 1;
 const RLIMIT_NOFILE: u64 = 7;
+const RLIMIT_NICE: u64 = 13;
 
 const IN_NONBLOCK: u64 = 0x800;
 const IN_ACCESS: u32 = 0x0000_0001;
@@ -32,62 +32,36 @@ const IN_MODIFY: u32 = 0x0000_0002;
 const IN_CLOSE_WRITE: u32 = 0x0000_0008;
 const IN_CLOSE_NOWRITE: u32 = 0x0000_0010;
 const IN_OPEN: u32 = 0x0000_0020;
+const IN_IGNORED: u32 = 0x8000;
 
 const O_RDONLY: u64 = 0;
 const O_WRONLY: u64 = 1;
 const O_RDWR: u64 = 2;
 const O_TRUNC: u64 = 0o1000;
+const O_APPEND: u64 = 0o2000;
 const AT_FDCWD: u64 = (-100i64) as u64;
 
-const ESRCH: i64 = -3;
+const PROT_NONE: u64 = 0;
+const PROT_RW: u64 = PROT_READ | PROT_WRITE;
+const MAP_PRIVATE_ANON: u64 = MAP_PRIVATE | MAP_ANONYMOUS;
+
+const NEG_ESRCH: i64 = -ESRCH;
 const SI_USER: i32 = 0;
+
+/// Deadlock guard for blocking `rt_sigtimedwait` calls so a dropped-hop
+/// regression fails cleanly instead of timing out the entire scenario.
+const WAIT_GUARD_SECS: i64 = 15;
 
 const THREAD_FLAGS: u64 = CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD;
 
-fn nap() {
-    sys(SYS_POLL, [0, 0, 1, 0, 0, 0]);
-}
+const PDEATH_SIG: u64 = 35;
+const CHILD_SIG_A: u64 = 36;
+const CHILD_SIG_B: u64 = 37;
+const EXEC_PDEATH_SIG: u64 = 38;
 
 fn exit_thread(code: u64) -> ! {
     sys(SYS_EXIT, [code, 0, 0, 0, 0, 0]);
     common::exit_group(code)
-}
-
-/// Raw `clone(2)` spawning a thread onto `stack` that calls `entry(arg)` and
-/// never returns.
-///
-/// # Safety
-/// `stack` must point to the top of a valid writable mapping that outlives the
-/// thread, `arg` must stay valid while `entry` uses it, and `tid` must stay
-/// valid until `CLONE_CHILD_CLEARTID` finishes.
-#[unsafe(naked)]
-unsafe extern "C" fn clone_raw_thread(
-    stack: u64,
-    flags: u64,
-    entry: extern "C" fn(*mut c_void) -> !,
-    arg: *mut c_void,
-    tid: *mut u32,
-) -> i64 {
-    core::arch::naked_asm!(
-        "and rdi, -16",
-        "sub rdi, 16",
-        "mov [rdi], rdx",
-        "mov [rdi + 8], rcx",
-        "mov rdx, r8",
-        "mov r10, r8",
-        "xchg rdi, rsi",
-        "xor r8d, r8d",
-        "mov eax, 56",
-        "syscall",
-        "test rax, rax",
-        "jnz 2f",
-        "mov rax, [rsp]",
-        "mov rdi, [rsp + 8]",
-        "add rsp, 16",
-        "call rax",
-        "ud2",
-        "2: ret",
-    );
 }
 
 fn read_all(fd: i32, out: &mut [u8]) -> Result<usize, Fail> {
@@ -111,36 +85,8 @@ fn read_path(path: &[u8], out: &mut [u8]) -> Result<usize, Fail> {
     res
 }
 
-fn format_proc_path<'a>(buf: &'a mut [u8; 64], pid: i64, suffix: &[u8]) -> &'a [u8] {
-    let mut pos = 0;
-    let prefix = b"/proc/";
-    buf[pos..pos + prefix.len()].copy_from_slice(prefix);
-    pos += prefix.len();
-    let mut tmp = [0u8; 20];
-    let mut n = 0;
-    let mut v = pid as u64;
-    if v == 0 {
-        tmp[0] = b'0';
-        n = 1;
-    } else {
-        while v > 0 {
-            tmp[n] = b'0' + (v % 10) as u8;
-            v /= 10;
-            n += 1;
-        }
-    }
-    for i in (0..n).rev() {
-        buf[pos] = tmp[i];
-        pos += 1;
-    }
-    buf[pos..pos + suffix.len()].copy_from_slice(suffix);
-    pos += suffix.len();
-    buf[pos] = 0;
-    &buf[..=pos]
-}
-
 fn wait_thread_gone(tgid: i64, tid: i64) {
-    while sys(SYS_TGKILL, [tgid as u64, tid as u64, 0, 0, 0, 0]) != ESRCH {
+    while sys(SYS_TGKILL, [tgid as u64, tid as u64, 0, 0, 0, 0]) != NEG_ESRCH {
         nap();
     }
 }
@@ -157,10 +103,51 @@ fn si_pid(si: &[u8; 128]) -> i32 {
     i32::from_ne_bytes(si[16..20].try_into().unwrap())
 }
 
-// ---- Check 1: deterministic L / T1 / T2 three-exit pdeathsig test ----
+fn sigtimedwait_guarded(mask: u64, si: &mut [u8; 128]) -> i64 {
+    let ts = [WAIT_GUARD_SECS, 0i64];
+    sys(SYS_RT_SIGTIMEDWAIT, [&mask as *const _ as u64, si.as_mut_ptr() as u64, ts.as_ptr() as u64, 8, 0, 0])
+}
+
+fn sigtimedwait_poll(mask: u64, si: &mut [u8; 128]) -> i64 {
+    let zero = [0i64; 2];
+    sys(SYS_RT_SIGTIMEDWAIT, [&mask as *const _ as u64, si.as_mut_ptr() as u64, zero.as_ptr() as u64, 8, 0, 0])
+}
+
+fn write_byte(fd: i32, byte: u8) -> bool {
+    sys(SYS_WRITE, [fd as u64, &byte as *const _ as u64, 1, 0, 0, 0]) == 1
+}
+
+fn read_byte(fd: i32) -> Option<u8> {
+    let mut b = [0u8; 1];
+    if sys(SYS_READ, [fd as u64, b.as_mut_ptr() as u64, 1, 0, 0, 0]) == 1 { Some(b[0]) } else { None }
+}
+
+/// Fork a child that runs `f(result_wr)` and exits; wait for it and check that
+/// it exited 0 and wrote a single `0u8` status byte to the result pipe.
+fn fork_report(name: &'static str, f: impl FnOnce(i32)) -> R {
+    let result_pipe = pipe(0)?;
+    let pid = ok(name, sys(SYS_FORK, [0; 6]))?;
+    if pid == 0 {
+        let _ = close(result_pipe[0]);
+        f(result_pipe[1]);
+        common::exit_group(0);
+    }
+    close(result_pipe[1])?;
+    let mut status = 0i32;
+    eq(name, sys(SYS_WAIT4, [pid as u64, &mut status as *mut _ as u64, 0, 0, 0, 0]), pid)?;
+    eq("sub-parent exit status", status as i64, 0)?;
+    let mut out = [0u8; 4];
+    let n = read_all(result_pipe[0], &mut out)?;
+    close(result_pipe[0])?;
+    eq("result byte count", n as i64, 1)?;
+    eq(name, out[0] as i64, 0)
+}
+
+// ---- Check 1: deterministic multi-hop pdeathsig (T2->T1->L, T1->T2->L, exit_group) ----
 
 struct ThreeExitState {
     parent_pid: i64,
+    t1_first: bool,
     t1_tid: AtomicI64,
     t2_tid: AtomicU32,
     t1_ctid: AtomicU32,
@@ -170,13 +157,16 @@ struct ThreeExitState {
     t1_exit: AtomicU32,
     ready_rd: i32,
     ready_wr: i32,
+    step_rd: i32,
+    step_wr: i32,
+    t2_done_rd: i32,
+    t2_done_wr: i32,
     result_wr: i32,
 }
 
-const PDEATH_SIG: u64 = 35;
-
 extern "C" fn t2_worker(arg: *mut c_void) -> ! {
-    // SAFETY: `ThreeExitState` lives in the sub-parent's static/stack until all threads exit.
+    // SAFETY: `ThreeExitState` lives on the sub-parent leader's stack, and the
+    // leader waits for `wait_thread_gone` on T2 before returning or exiting.
     let st = unsafe { &*(arg as *const ThreeExitState) };
     while st.t2_exit.load(SeqCst) == 0 {
         nap();
@@ -185,7 +175,8 @@ extern "C" fn t2_worker(arg: *mut c_void) -> ! {
 }
 
 extern "C" fn t1_worker(arg: *mut c_void) -> ! {
-    // SAFETY: `ThreeExitState` lives until L exits after T1 is confirmed gone.
+    // SAFETY: `ThreeExitState` lives on the sub-parent leader's stack, and the
+    // leader waits for `wait_thread_gone` on T1 before returning or exiting.
     let st = unsafe { &*(arg as *const ThreeExitState) };
     let my_tid = sys(SYS_GETTID, [0; 6]);
     st.t1_tid.store(my_tid, SeqCst);
@@ -194,18 +185,15 @@ extern "C" fn t1_worker(arg: *mut c_void) -> ! {
     }
     let child = sys(SYS_FORK, [0; 6]);
     if child == 0 {
-        // Grandchild: block PDEATH_SIG, arm PR_SET_PDEATHSIG, notify T1.
-        let _ = sys(SYS_CLOSE, [st.ready_rd as u64, 0, 0, 0, 0, 0]);
-        let code = grandchild_run(st.parent_pid, st.ready_wr);
-        let b = [code];
-        let _ = sys(SYS_WRITE, [st.result_wr as u64, b.as_ptr() as u64, 1, 0, 0, 0]);
-        let _ = sys(SYS_CLOSE, [st.result_wr as u64, 0, 0, 0, 0, 0]);
+        let _ = close(st.ready_rd);
+        let _ = close(st.step_rd);
+        let _ = close(st.t2_done_wr);
+        let code = grandchild_run(st.parent_pid, st.t1_first, st.ready_wr, st.step_wr, st.t2_done_rd);
+        let _ = write_byte(st.result_wr, code);
+        let _ = close(st.result_wr);
         common::exit_group(0)
     }
-    // Wait for child to finish setting PR_SET_PDEATHSIG before letting T2 exit.
-    let mut ready = [0u8; 1];
-    let n = sys(SYS_READ, [st.ready_rd as u64, ready.as_mut_ptr() as u64, 1, 0, 0, 0]);
-    if child < 0 || n != 1 || ready[0] != b'R' {
+    if child < 0 || read_byte(st.ready_rd) != Some(b'R') {
         st.t1_forked.store(2, SeqCst);
         exit_thread(1)
     }
@@ -216,7 +204,7 @@ extern "C" fn t1_worker(arg: *mut c_void) -> ! {
     exit_thread(0)
 }
 
-fn grandchild_run(parent_pid: i64, ready_wr: i32) -> u8 {
+fn grandchild_run(parent_pid: i64, t1_first: bool, ready_wr: i32, step_wr: i32, t2_done_rd: i32) -> u8 {
     let mask = sig_bit(PDEATH_SIG);
     if sys(SYS_RT_SIGPROCMASK, [SIG_BLOCK, &mask as *const _ as u64, 0, 8, 0, 0]) != 0 {
         return 1;
@@ -230,20 +218,37 @@ fn grandchild_run(parent_pid: i64, ready_wr: i32) -> u8 {
     {
         return 3;
     }
-    let b = [b'R'];
-    if sys(SYS_WRITE, [ready_wr as u64, b.as_ptr() as u64, 1, 0, 0, 0]) != 1 {
+    if !write_byte(ready_wr, b'R') {
         return 4;
     }
-    let _ = sys(SYS_CLOSE, [ready_wr as u64, 0, 0, 0, 0, 0]);
+    let _ = close(ready_wr);
 
-    // Expect signal #1 (T1 exit -> reparented to L) and signal #2 (L exit -> reparented to init).
+    // Signal #1: T1 exit hops creator to oldest live sibling L.
     let mut si1 = [0u8; 128];
-    let r1 = sys(SYS_RT_SIGTIMEDWAIT, [&mask as *const _ as u64, si1.as_mut_ptr() as u64, 0, 8, 0, 0]);
+    let r1 = sigtimedwait_guarded(mask, &mut si1);
     if r1 != PDEATH_SIG as i64 || si_code(&si1) != SI_USER || si_pid(&si1) as i64 != parent_pid {
         return 5;
     }
+    if t1_first {
+        // Tell L we received T1's signal, wait for T2 to exit, and confirm T2
+        // produced 0 signals (proving T1 hopped to oldest sibling L, not T2).
+        if !write_byte(step_wr, b'1') || read_byte(t2_done_rd) != Some(b'2') {
+            return 8;
+        }
+        let mut si_mid = [0u8; 128];
+        if sigtimedwait_poll(mask, &mut si_mid) != common::EAGAIN {
+            return 9;
+        }
+        if !write_byte(step_wr, b'3') {
+            return 10;
+        }
+    }
+    let _ = close(step_wr);
+    let _ = close(t2_done_rd);
+
+    // Signal #2: L exit reparents to init.
     let mut si2 = [0u8; 128];
-    let r2 = sys(SYS_RT_SIGTIMEDWAIT, [&mask as *const _ as u64, si2.as_mut_ptr() as u64, 0, 8, 0, 0]);
+    let r2 = sigtimedwait_guarded(mask, &mut si2);
     if r2 != PDEATH_SIG as i64 || si_code(&si2) != SI_USER || si_pid(&si2) as i64 != parent_pid {
         return 6;
     }
@@ -251,30 +256,27 @@ fn grandchild_run(parent_pid: i64, ready_wr: i32) -> u8 {
         nap();
     }
     // Zero-timeout sigtimedwait must find no 3rd signal.
-    let zero = [0i64; 2];
     let mut si3 = [0u8; 128];
-    let r3 =
-        sys(SYS_RT_SIGTIMEDWAIT, [&mask as *const _ as u64, si3.as_mut_ptr() as u64, zero.as_ptr() as u64, 8, 0, 0]);
-    if r3 != EAGAIN {
+    if sigtimedwait_poll(mask, &mut si3) != common::EAGAIN {
         return 7;
     }
     0
 }
 
-fn check_pdeath_three_exits() -> R {
-    let result_pipe = pipe(0)?;
-    let sub = ok("fork sub-parent", sys(SYS_FORK, [0; 6]))?;
-    if sub == 0 {
-        let _ = sys(SYS_CLOSE, [result_pipe[0] as u64, 0, 0, 0, 0, 0]);
+fn run_three_exits(name: &'static str, t1_first: bool) -> R {
+    fork_report(name, |result_wr| {
         let Ok(ready_pipe) = pipe(0) else { common::exit_group(10) };
+        let Ok(step_pipe) = pipe(0) else { common::exit_group(10) };
+        let Ok(t2_done_pipe) = pipe(0) else { common::exit_group(10) };
         let parent_pid = sys(SYS_GETPID, [0; 6]);
-        let s1 = sys(SYS_MMAP, [0, 65536, 3, 0x22, u64::MAX, 0]);
-        let s2 = sys(SYS_MMAP, [0, 65536, 3, 0x22, u64::MAX, 0]);
+        let s1 = sys(SYS_MMAP, [0, 65536, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0]);
+        let s2 = sys(SYS_MMAP, [0, 65536, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0]);
         if s1 < 0 || s2 < 0 {
             common::exit_group(11);
         }
         let st = ThreeExitState {
             parent_pid,
+            t1_first,
             t1_tid: AtomicI64::new(0),
             t2_tid: AtomicU32::new(0),
             t1_ctid: AtomicU32::new(0),
@@ -284,10 +286,15 @@ fn check_pdeath_three_exits() -> R {
             t1_exit: AtomicU32::new(0),
             ready_rd: ready_pipe[0],
             ready_wr: ready_pipe[1],
-            result_wr: result_pipe[1],
+            step_rd: step_pipe[0],
+            step_wr: step_pipe[1],
+            t2_done_rd: t2_done_pipe[0],
+            t2_done_wr: t2_done_pipe[1],
+            result_wr,
         };
         let flags = THREAD_FLAGS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
-        // SAFETY: `s1`, `s2`, and `st` stay live until both threads are confirmed exited via `tgkill`.
+        // SAFETY: `s1` and `s2` are disjoint 64 KiB writable stacks and `st`
+        // stays on this stack frame until both workers are confirmed gone.
         let t1 = unsafe {
             clone_raw_thread(
                 s1 as u64 + 65536,
@@ -314,33 +321,127 @@ fn check_pdeath_three_exits() -> R {
         while st.t1_forked.load(SeqCst) == 0 {
             nap();
         }
-        if st.t1_forked.load(SeqCst) != 1 || st.t1_tid.load(SeqCst) != t1 || t1 == parent_pid {
+        if st.t1_forked.load(SeqCst) != 1 || st.t1_tid.load(SeqCst) != t1 {
             common::exit_group(13);
         }
-        // Close our copies of pipes before exiting so main observes EOF once grandchild finishes.
-        let _ = sys(SYS_CLOSE, [ready_pipe[0] as u64, 0, 0, 0, 0, 0]);
-        let _ = sys(SYS_CLOSE, [ready_pipe[1] as u64, 0, 0, 0, 0, 0]);
-        let _ = sys(SYS_CLOSE, [result_pipe[1] as u64, 0, 0, 0, 0, 0]);
+        // Close unused pipe ends before exiting so main observes EOF once grandchild finishes.
+        let _ = close(ready_pipe[0]);
+        let _ = close(ready_pipe[1]);
+        let _ = close(step_pipe[1]);
+        let _ = close(t2_done_pipe[0]);
+        let _ = close(result_wr);
 
-        // 1. T2 exits via SYS_exit, confirmed gone via tgkill == -ESRCH.
-        st.t2_exit.store(1, SeqCst);
-        wait_thread_gone(parent_pid, t2);
-        // 2. T1 exits via SYS_exit, confirmed gone via tgkill == -ESRCH.
-        st.t1_exit.store(1, SeqCst);
-        wait_thread_gone(parent_pid, t1);
-        // 3. Leader L exits via SYS_exit (not exit_group).
+        if t1_first {
+            // 1. T1 exits while L and T2 both live -> hops to oldest live sibling L (1 signal).
+            st.t1_exit.store(1, SeqCst);
+            wait_thread_gone(parent_pid, t1);
+            if read_byte(step_pipe[0]) != Some(b'1') {
+                common::exit_group(14);
+            }
+            // 2. T2 exits -> 0 signals.
+            st.t2_exit.store(1, SeqCst);
+            wait_thread_gone(parent_pid, t2);
+            if !write_byte(t2_done_pipe[1], b'2') || read_byte(step_pipe[0]) != Some(b'3') {
+                common::exit_group(15);
+            }
+        } else {
+            // 1. T2 exits -> 0 signals.
+            st.t2_exit.store(1, SeqCst);
+            wait_thread_gone(parent_pid, t2);
+            // 2. T1 exits -> hops to L (1 signal).
+            st.t1_exit.store(1, SeqCst);
+            wait_thread_gone(parent_pid, t1);
+        }
+        let _ = close(step_pipe[0]);
+        let _ = close(t2_done_pipe[1]);
+        // 3. Leader L exits via SYS_exit (not exit_group) -> hops to init (1 signal).
         exit_thread(0);
-    }
-    close(result_pipe[1])?;
-    let mut status = 0i32;
-    eq("wait sub-parent", sys(SYS_WAIT4, [sub as u64, &mut status as *mut _ as u64, 0, 0, 0, 0]), sub)?;
-    eq("sub-parent exit status", status as i64, 0)?;
+    })
+}
 
-    let mut out = [0u8; 4];
-    let n = read_all(result_pipe[0], &mut out)?;
-    close(result_pipe[0])?;
-    eq("grandchild result byte count", n as i64, 1)?;
-    eq("grandchild check result", out[0] as i64, 0)
+struct ExitGroupState {
+    sib_ctid: AtomicU32,
+    sib_ready: AtomicU32,
+}
+
+extern "C" fn exit_group_sib(arg: *mut c_void) -> ! {
+    // SAFETY: `ExitGroupState` lives on the sub-parent's stack until `exit_group`
+    // terminates all threads of the process together.
+    let st = unsafe { &*(arg as *const ExitGroupState) };
+    st.sib_ready.store(1, SeqCst);
+    loop {
+        nap();
+    }
+}
+
+fn check_pdeath_exit_group() -> R {
+    fork_report("pdeath exit_group mt parent", |result_wr| {
+        let Ok(ready_pipe) = pipe(0) else { common::exit_group(20) };
+        let parent_pid = sys(SYS_GETPID, [0; 6]);
+        let stk = sys(SYS_MMAP, [0, 65536, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0]);
+        if stk < 0 {
+            common::exit_group(21);
+        }
+        let st = ExitGroupState { sib_ctid: AtomicU32::new(0), sib_ready: AtomicU32::new(0) };
+        let flags = THREAD_FLAGS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+        // SAFETY: `stk` is a 64 KiB writable mapping and `st` stays live on this
+        // stack frame until `common::exit_group(0)` ends every thread.
+        let sib = unsafe {
+            clone_raw_thread(
+                stk as u64 + 65536,
+                flags,
+                exit_group_sib,
+                &st as *const _ as *mut c_void,
+                &st.sib_ctid as *const _ as *mut u32,
+            )
+        };
+        if sib <= 0 {
+            common::exit_group(22);
+        }
+        while st.sib_ready.load(SeqCst) == 0 {
+            nap();
+        }
+        let child = sys(SYS_FORK, [0; 6]);
+        if child == 0 {
+            let _ = close(ready_pipe[0]);
+            let mask = sig_bit(PDEATH_SIG);
+            let mut code = 0u8;
+            if sys(SYS_RT_SIGPROCMASK, [SIG_BLOCK, &mask as *const _ as u64, 0, 8, 0, 0]) != 0
+                || sys(SYS_PRCTL, [PR_SET_PDEATHSIG, PDEATH_SIG, 0, 0, 0, 0]) != 0
+                || !write_byte(ready_pipe[1], b'R')
+            {
+                code = 1;
+            }
+            let _ = close(ready_pipe[1]);
+            if code == 0 {
+                let mut si = [0u8; 128];
+                let r = sigtimedwait_guarded(mask, &mut si);
+                if r != PDEATH_SIG as i64 || si_code(&si) != SI_USER || si_pid(&si) as i64 != parent_pid {
+                    code = 2;
+                } else {
+                    while sys(SYS_GETPPID, [0; 6]) != 1 {
+                        nap();
+                    }
+                }
+            }
+            let _ = write_byte(result_wr, code);
+            let _ = close(result_wr);
+            common::exit_group(0);
+        }
+        let _ = close(ready_pipe[1]);
+        let _ = close(result_wr);
+        if child < 0 || read_byte(ready_pipe[0]) != Some(b'R') {
+            common::exit_group(23);
+        }
+        let _ = close(ready_pipe[0]);
+        common::exit_group(0);
+    })
+}
+
+fn check_pdeath_three_exits() -> R {
+    run_three_exits("pdeath T2->T1->L", false)?;
+    run_three_exits("pdeath oldest-sibling T1->T2->L", true)?;
+    check_pdeath_exit_group()
 }
 
 // ---- Check 2: argument checks, inheritance, exec preservation, two-thread child ----
@@ -351,11 +452,9 @@ struct TwoThreadChildState {
     sib_exit: AtomicU32,
 }
 
-const CHILD_SIG_A: u64 = 36;
-const CHILD_SIG_B: u64 = 37;
-
 extern "C" fn child_sib_worker(arg: *mut c_void) -> ! {
-    // SAFETY: `TwoThreadChildState` outlives this sibling thread.
+    // SAFETY: `TwoThreadChildState` lives on the child leader's stack until
+    // the leader confirms this sibling has exited via `wait_thread_gone`.
     let st = unsafe { &*(arg as *const TwoThreadChildState) };
     if sys(SYS_PRCTL, [PR_SET_PDEATHSIG, CHILD_SIG_B, 0, 0, 0, 0]) != 0 {
         st.sib_ready.store(2, SeqCst);
@@ -374,18 +473,19 @@ pub fn exec_child() -> c_int {
         say!("FAIL pdeath-exec-child: PR_GET_PDEATHSIG failed");
         return 1;
     }
-    if sig != 38 {
-        say!("FAIL pdeath-exec-child: expected 38, got {sig}");
+    if sig != EXEC_PDEATH_SIG as i32 {
+        say!("FAIL pdeath-exec-child: expected {EXEC_PDEATH_SIG}, got {sig}");
         return 2;
     }
     0
 }
 
 fn check_pdeath_args_and_inheritance() -> R {
-    // Validation: 65 and upper-32-bit-nonzero values are -EINVAL; bad ptr is -EFAULT; 0..=64 ok.
-    eq("pdeath 65 einval", sys(SYS_PRCTL, [PR_SET_PDEATHSIG, 65, 0, 0, 0, 0]), EINVAL)?;
-    eq("pdeath high bits einval", sys(SYS_PRCTL, [PR_SET_PDEATHSIG, (1u64 << 32) | 9, 0, 0, 0, 0]), EINVAL)?;
-    eq("pdeath bad ptr efault", sys(SYS_PRCTL, [PR_GET_PDEATHSIG, 0, 0, 0, 0, 0]), EFAULT)?;
+    // PR_SET_PDEATHSIG rejects > 64 (including nonzero upper 32 bits) with -EINVAL;
+    // PR_GET_PDEATHSIG rejects bad user pointers with -EFAULT; 0..=64 succeeds.
+    eq("pdeath 65 einval", sys(SYS_PRCTL, [PR_SET_PDEATHSIG, 65, 0, 0, 0, 0]), common::EINVAL)?;
+    eq("pdeath high bits einval", sys(SYS_PRCTL, [PR_SET_PDEATHSIG, (1u64 << 32) | 9, 0, 0, 0, 0]), common::EINVAL)?;
+    eq("pdeath bad ptr efault", sys(SYS_PRCTL, [PR_GET_PDEATHSIG, 0, 0, 0, 0, 0]), common::EFAULT)?;
     eq("pdeath set 64", sys(SYS_PRCTL, [PR_SET_PDEATHSIG, 64, 0, 0, 0, 0]), 0)?;
     let mut got: i32 = -1;
     eq("pdeath get 64", sys(SYS_PRCTL, [PR_GET_PDEATHSIG, &mut got as *mut _ as u64, 0, 0, 0, 0]), 0)?;
@@ -398,7 +498,7 @@ fn check_pdeath_args_and_inheritance() -> R {
         if sys(SYS_PRCTL, [PR_GET_PDEATHSIG, &mut s as *mut _ as u64, 0, 0, 0, 0]) != 0 || s != 0 {
             common::exit_group(10);
         }
-        if sys(SYS_PRCTL, [PR_SET_PDEATHSIG, 38, 0, 0, 0, 0]) != 0 {
+        if sys(SYS_PRCTL, [PR_SET_PDEATHSIG, EXEC_PDEATH_SIG, 0, 0, 0, 0]) != 0 {
             common::exit_group(11);
         }
         let prog = b"/usr/local/bin/m8_proc\0";
@@ -418,26 +518,23 @@ fn check_pdeath_args_and_inheritance() -> R {
     eq("pdeath value 0", got as i64, 0)?;
 
     // Two-thread child: leader sets CHILD_SIG_A, sibling sets CHILD_SIG_B -> receives both on parent exit.
-    let result_pipe = pipe(0)?;
-    let sub = ok("fork two-thread sub-parent", sys(SYS_FORK, [0; 6]))?;
-    if sub == 0 {
-        let _ = sys(SYS_CLOSE, [result_pipe[0] as u64, 0, 0, 0, 0, 0]);
+    fork_report("two-thread child received both", |result_wr| {
         let Ok(ready_pipe) = pipe(0) else { common::exit_group(20) };
         let child = sys(SYS_FORK, [0; 6]);
         if child == 0 {
-            let _ = sys(SYS_CLOSE, [ready_pipe[0] as u64, 0, 0, 0, 0, 0]);
+            let _ = close(ready_pipe[0]);
             let mask = sig_bit(CHILD_SIG_A) | sig_bit(CHILD_SIG_B);
             if sys(SYS_RT_SIGPROCMASK, [SIG_BLOCK, &mask as *const _ as u64, 0, 8, 0, 0]) != 0 {
-                let _ = sys(SYS_WRITE, [result_pipe[1] as u64, b"\x01".as_ptr() as u64, 1, 0, 0, 0]);
+                let _ = write_byte(result_wr, 1);
                 common::exit_group(0);
             }
             if sys(SYS_PRCTL, [PR_SET_PDEATHSIG, CHILD_SIG_A, 0, 0, 0, 0]) != 0 {
-                let _ = sys(SYS_WRITE, [result_pipe[1] as u64, b"\x02".as_ptr() as u64, 1, 0, 0, 0]);
+                let _ = write_byte(result_wr, 2);
                 common::exit_group(0);
             }
-            let stk = sys(SYS_MMAP, [0, 65536, 3, 0x22, u64::MAX, 0]);
+            let stk = sys(SYS_MMAP, [0, 65536, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0]);
             if stk < 0 {
-                let _ = sys(SYS_WRITE, [result_pipe[1] as u64, b"\x03".as_ptr() as u64, 1, 0, 0, 0]);
+                let _ = write_byte(result_wr, 3);
                 common::exit_group(0);
             }
             let st = TwoThreadChildState {
@@ -460,58 +557,43 @@ fn check_pdeath_args_and_inheritance() -> R {
                 nap();
             }
             if sib <= 0 || st.sib_ready.load(SeqCst) != 1 {
-                let _ = sys(SYS_WRITE, [result_pipe[1] as u64, b"\x04".as_ptr() as u64, 1, 0, 0, 0]);
+                let _ = write_byte(result_wr, 4);
                 common::exit_group(0);
             }
-            let _ = sys(SYS_WRITE, [ready_pipe[1] as u64, b"G".as_ptr() as u64, 1, 0, 0, 0]);
-            let _ = sys(SYS_CLOSE, [ready_pipe[1] as u64, 0, 0, 0, 0, 0]);
+            let _ = write_byte(ready_pipe[1], b'G');
+            let _ = close(ready_pipe[1]);
             let mut si = [0u8; 128];
-            let s1 = sys(SYS_RT_SIGTIMEDWAIT, [&mask as *const _ as u64, si.as_mut_ptr() as u64, 0, 8, 0, 0]);
-            let s2 = sys(SYS_RT_SIGTIMEDWAIT, [&mask as *const _ as u64, si.as_mut_ptr() as u64, 0, 8, 0, 0]);
-            let zero = [0i64; 2];
-            let s3 = sys(
-                SYS_RT_SIGTIMEDWAIT,
-                [&mask as *const _ as u64, si.as_mut_ptr() as u64, zero.as_ptr() as u64, 8, 0, 0],
-            );
+            let s1 = sigtimedwait_guarded(mask, &mut si);
+            let s2 = sigtimedwait_guarded(mask, &mut si);
+            let s3 = sigtimedwait_poll(mask, &mut si);
             let me = sys(SYS_GETPID, [0; 6]);
             st.sib_exit.store(1, SeqCst);
             wait_thread_gone(me, sib);
             let got_both = (s1 == CHILD_SIG_A as i64 && s2 == CHILD_SIG_B as i64)
                 || (s1 == CHILD_SIG_B as i64 && s2 == CHILD_SIG_A as i64);
-            let res = if got_both && s3 == EAGAIN { 0u8 } else { 5u8 };
-            let _ = sys(SYS_WRITE, [result_pipe[1] as u64, &res as *const _ as u64, 1, 0, 0, 0]);
-            let _ = sys(SYS_CLOSE, [result_pipe[1] as u64, 0, 0, 0, 0, 0]);
+            let res = if got_both && s3 == common::EAGAIN { 0u8 } else { 5u8 };
+            let _ = write_byte(result_wr, res);
+            let _ = close(result_wr);
             common::exit_group(0);
         }
-        let _ = sys(SYS_CLOSE, [ready_pipe[1] as u64, 0, 0, 0, 0, 0]);
-        let _ = sys(SYS_CLOSE, [result_pipe[1] as u64, 0, 0, 0, 0, 0]);
-        let mut ready = [0u8; 1];
-        if child < 0 || sys(SYS_READ, [ready_pipe[0] as u64, ready.as_mut_ptr() as u64, 1, 0, 0, 0]) != 1 {
+        let _ = close(ready_pipe[1]);
+        let _ = close(result_wr);
+        if child < 0 || read_byte(ready_pipe[0]) != Some(b'G') {
             common::exit_group(21);
         }
-        let _ = sys(SYS_CLOSE, [ready_pipe[0] as u64, 0, 0, 0, 0, 0]);
+        let _ = close(ready_pipe[0]);
         exit_thread(0);
-    }
-    close(result_pipe[1])?;
-    eq("wait two-thread sub-parent", sys(SYS_WAIT4, [sub as u64, &mut status as *mut _ as u64, 0, 0, 0, 0]), sub)?;
-    eq("two-thread sub-parent status", status as i64, 0)?;
-    let mut out = [0u8; 4];
-    let n = read_all(result_pipe[0], &mut out)?;
-    close(result_pipe[0])?;
-    eq("two-thread child result count", n as i64, 1)?;
-    eq("two-thread child received both", out[0] as i64, 0)
+    })
 }
 
 // ---- Check 3: /proc/filesystems, /proc/self/limits, and stable inotify identity ----
-
-const IN_IGNORED: u32 = 0x8000;
 
 fn drain_inotify_masks(ifd: i32, want_wd: i32) -> Result<u32, Fail> {
     let mut buf = [0u8; 512];
     let mut seen = 0u32;
     loop {
         let n = sys(SYS_READ, [ifd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]);
-        if n == EAGAIN || n == 0 {
+        if n == common::EAGAIN || n == 0 {
             break;
         }
         let n = ok("inotify read", n)? as usize;
@@ -550,7 +632,7 @@ fn check_procfs_files_and_inotify() -> R {
         EROFS,
     )?;
 
-    // /proc/self/limits: mode 0444, reflects live prlimit64 updates.
+    // /proc/self/limits: mode 0444, reflects live prlimit64 updates (including unitless RLIMIT_NICE).
     let lim_fd =
         ok("open limits", sys(SYS_OPENAT, [AT_FDCWD, b"/proc/self/limits\0".as_ptr() as u64, O_RDONLY, 0, 0, 0]))?
             as i32;
@@ -565,6 +647,10 @@ fn check_procfs_files_and_inotify() -> R {
         let new_nofile = [128u64, 256u64];
         if sys(SYS_PRLIMIT64, [0, RLIMIT_NOFILE, new_nofile.as_ptr() as u64, 0, 0, 0]) != 0 {
             common::exit_group(2);
+        }
+        let new_nice = [0u64, 20u64];
+        if sys(SYS_PRLIMIT64, [0, RLIMIT_NICE, new_nice.as_ptr() as u64, 0, 0, 0]) != 0 {
+            common::exit_group(7);
         }
         let mut lbuf = [0u8; 2048];
         let Ok(n) = read_path(b"/proc/self/limits\0", &mut lbuf) else { common::exit_group(3) };
@@ -585,7 +671,7 @@ fn check_procfs_files_and_inotify() -> R {
             if line == "Max open files            128                  256                  files     " {
                 saw_nofile = true;
             }
-            if line == "Max nice priority         unlimited            unlimited            " {
+            if line == "Max nice priority         0                    20                   " {
                 saw_nice = true;
             }
         }
@@ -645,7 +731,27 @@ fn check_procfs_files_and_inotify() -> R {
     close(ifd)
 }
 
-// ---- Check 4: /proc/<pid>/comm writes, exited leader, other thread group, reaped ESRCH ----
+// ---- Check 4: /proc/<pid>/comm single-shot writes, cross-process, live/exited leader, ESRCH ----
+
+struct LiveSiblingCommState {
+    sib_ctid: AtomicU32,
+    done: AtomicU32,
+}
+
+extern "C" fn live_leader_sib(arg: *mut c_void) -> ! {
+    // SAFETY: `LiveSiblingCommState` lives on the leader's stack until the
+    // leader observes `wait_thread_gone` on this sibling.
+    let st = unsafe { &*(arg as *const LiveSiblingCommState) };
+    let fd = sys(SYS_OPENAT, [AT_FDCWD, b"/proc/self/comm\0".as_ptr() as u64, O_WRONLY, 0, 0, 0]);
+    if fd < 0 {
+        st.done.store(2, SeqCst);
+        exit_thread(1);
+    }
+    let n = sys(SYS_WRITE, [fd as u64, b"live_sib_comm".as_ptr() as u64, 13, 0, 0, 0]);
+    let _ = close(fd as i32);
+    st.done.store(if n == 13 { 1 } else { 3 }, SeqCst);
+    exit_thread(0)
+}
 
 struct ExitedLeaderCommState {
     leader_tid: i64,
@@ -655,7 +761,8 @@ struct ExitedLeaderCommState {
 }
 
 extern "C" fn exited_leader_sib(arg: *mut c_void) -> ! {
-    // SAFETY: `ExitedLeaderCommState` lives on the heap mapping for the process's life.
+    // SAFETY: `ExitedLeaderCommState` lives in the `mmap`'d region created by
+    // the leader, which stays mapped until this last thread exits the process.
     let st = unsafe { &*(arg as *const ExitedLeaderCommState) };
     st.sib_ready.store(1, SeqCst);
     wait_thread_gone(st.leader_tid, st.leader_tid);
@@ -671,7 +778,7 @@ extern "C" fn exited_leader_sib(arg: *mut c_void) -> ! {
             code = 2;
         } else {
             let n = sys(SYS_WRITE, [wfd as u64, b"from_sibling".as_ptr() as u64, 12, 0, 0, 0]);
-            let _ = sys(SYS_CLOSE, [wfd as u64, 0, 0, 0, 0, 0]);
+            let _ = close(wfd as i32);
             if n != 12 {
                 code = 3;
             }
@@ -683,8 +790,8 @@ extern "C" fn exited_leader_sib(arg: *mut c_void) -> ! {
             _ => code = 4,
         }
     }
-    let _ = sys(SYS_WRITE, [st.result_wr as u64, &code as *const _ as u64, 1, 0, 0, 0]);
-    let _ = sys(SYS_CLOSE, [st.result_wr as u64, 0, 0, 0, 0, 0]);
+    let _ = write_byte(st.result_wr, code);
+    let _ = close(st.result_wr);
     exit_thread(0)
 }
 
@@ -712,15 +819,48 @@ fn check_procfs_comm_writes() -> R {
     eq("PR_GET_NAME agrees", sys(SYS_PRCTL, [PR_GET_NAME, pr_name.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
     ensure("PR_GET_NAME bytes", &pr_name == b"0123456789abcd\n\0", 0)?;
 
-    // Embedded NUL stops name; full count still returned.
-    eq("comm write embedded nul", sys(SYS_WRITE, [fd as u64, b"abc\0def".as_ptr() as u64, 7, 0, 0, 0]), 7)?;
+    // 5000-byte single-shot write: returns 5000, sets name once from bytes 0..15 (never buf[4096..]).
+    let mut big = [b'B'; 5000];
+    big[..15].copy_from_slice(b"FIRST_FIFTEEN_X");
+    eq(
+        "comm write 5000 returns 5000",
+        sys(SYS_WRITE, [fd as u64, big.as_ptr() as u64, big.len() as u64, 0, 0, 0]),
+        5000,
+    )?;
     let n = read_path(b"/proc/self/comm\0", &mut buf)?;
-    ensure("comm embedded nul", &buf[..n] == b"abc\n", n as i64)?;
+    ensure("comm 5000-byte keeps first 15", &buf[..n] == b"FIRST_FIFTEEN_X\n", n as i64)?;
 
-    // Offset ignored via pwrite64.
-    eq("comm pwrite64 nonzero offset", sys(SYS_PWRITE64, [fd as u64, b"pwrite_ok".as_ptr() as u64, 9, 10, 0, 0]), 9)?;
+    // Embedded NUL stops name; full count returned; f_pos stays 0 so read on the same fd sees "abc\n".
+    eq("comm write embedded nul", sys(SYS_WRITE, [fd as u64, b"abc\0def".as_ptr() as u64, 7, 0, 0, 0]), 7)?;
+    let n = read_all(fd, &mut buf)?;
+    ensure("comm read-after-write on same fd", &buf[..n] == b"abc\n", n as i64)?;
+
+    // Buffer with only 15 mapped bytes before a PROT_NONE guard page: count=20 copies only 15 and returns 20.
+    let guard_map = ok("mmap guard pages", sys(SYS_MMAP, [0, 8192, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0]))? as u64;
+    eq("mprotect guard page", sys(SYS_MPROTECT, [guard_map + 4096, 4096, PROT_NONE, 0, 0, 0]), 0)?;
+    let edge_ptr = (guard_map + 4096 - 15) as *mut u8;
+    // SAFETY: `guard_map..guard_map + 4096` is a freshly mmapped writable page,
+    // so the 15 bytes ending at `guard_map + 4096` are wholly mapped and writable.
+    unsafe {
+        core::ptr::copy_nonoverlapping(b"guarded_15bytes".as_ptr(), edge_ptr, 15);
+    }
+    eq("comm write 15-mapped count 20", sys(SYS_WRITE, [fd as u64, edge_ptr as u64, 20, 0, 0, 0]), 20)?;
+    eq("munmap guard pages", sys(SYS_MUNMAP, [guard_map, 8192, 0, 0, 0, 0]), 0)?;
     let n = read_path(b"/proc/self/comm\0", &mut buf)?;
-    ensure("comm pwrite64 result", &buf[..n] == b"pwrite_ok\n", n as i64)?;
+    ensure("comm 15-mapped result", &buf[..n] == b"guarded_15bytes\n", n as i64)?;
+
+    // O_APPEND write succeeds through the same single-shot path.
+    let app_fd = ok(
+        "open comm O_APPEND",
+        sys(SYS_OPENAT, [AT_FDCWD, b"/proc/self/comm\0".as_ptr() as u64, O_WRONLY | O_APPEND, 0, 0, 0]),
+    )? as i32;
+    eq("comm O_APPEND write", sys(SYS_WRITE, [app_fd as u64, b"appended_comm".as_ptr() as u64, 13, 0, 0, 0]), 13)?;
+    close(app_fd)?;
+    let n = read_path(b"/proc/self/comm\0", &mut buf)?;
+    ensure("comm O_APPEND result", &buf[..n] == b"appended_comm\n", n as i64)?;
+
+    // pwrite64 on comm returns -ESPIPE (Linux seq_open clears FMODE_PWRITE).
+    eq("comm pwrite64 espipe", sys(SYS_PWRITE64, [fd as u64, b"nope".as_ptr() as u64, 4, 0, 0, 0]), ESPIPE)?;
 
     // 0-byte write clears name to empty.
     eq("comm write 0 bytes", sys(SYS_WRITE, [fd as u64, b"x".as_ptr() as u64, 0, 0, 0, 0]), 0)?;
@@ -729,29 +869,39 @@ fn check_procfs_comm_writes() -> R {
     close(fd)?;
     eq("restore comm", sys(SYS_PRCTL, [PR_SET_NAME, orig.as_ptr() as u64, 0, 0, 0, 0]), 0)?;
 
-    // Cross-thread-group write: valid buf -> -EINVAL; bad buf -> -EFAULT (before -EINVAL).
-    // Also hold child's comm & limits fds across reap -> -ESRCH (and -EFAULT precedes -ESRCH).
+    // Cross-process comm read + write checks + reaped -ESRCH:
+    // Child sets PR_SET_NAME("target"), parent reads /proc/<child>/comm == "target\n",
+    // checks cross-group write (-EINVAL / -EFAULT) and post-reap -ESRCH on held comm & limits.
+    let ready = pipe(0)?;
     let gate = pipe(0)?;
     let child = ok("fork comm target", sys(SYS_FORK, [0; 6]))?;
     if child == 0 {
-        let _ = sys(SYS_CLOSE, [gate[1] as u64, 0, 0, 0, 0, 0]);
-        let mut b = [0u8; 1];
-        let _ = sys(SYS_READ, [gate[0] as u64, b.as_mut_ptr() as u64, 1, 0, 0, 0]);
+        let _ = close(ready[0]);
+        let _ = close(gate[1]);
+        let _ = sys(SYS_PRCTL, [PR_SET_NAME, b"target\0".as_ptr() as u64, 0, 0, 0, 0]);
+        let _ = write_byte(ready[1], b'R');
+        let _ = close(ready[1]);
+        let _ = read_byte(gate[0]);
         common::exit_group(0);
     }
+    close(ready[1])?;
     close(gate[0])?;
+    ensure("comm target ready", read_byte(ready[0]) == Some(b'R'), 0)?;
+    close(ready[0])?;
     let mut pbuf = [0u8; 64];
-    let comm_path = format_proc_path(&mut pbuf, child, b"/comm");
+    let comm_path = format_proc_path(&mut pbuf, child as u32, b"/comm");
+    let cn = read_path(comm_path, &mut buf)?;
+    ensure("cross-process comm reads target", &buf[..cn] == b"target\n", cn as i64)?;
     let cfd = ok("open child comm", sys(SYS_OPENAT, [AT_FDCWD, comm_path.as_ptr() as u64, O_RDWR, 0, 0, 0]))? as i32;
     let mut lbuf = [0u8; 64];
-    let lim_path = format_proc_path(&mut lbuf, child, b"/limits");
+    let lim_path = format_proc_path(&mut lbuf, child as u32, b"/limits");
     let lfd = ok("open child limits", sys(SYS_OPENAT, [AT_FDCWD, lim_path.as_ptr() as u64, O_RDONLY, 0, 0, 0]))? as i32;
     eq(
         "other group comm valid buf -> EINVAL",
         sys(SYS_WRITE, [cfd as u64, b"nope".as_ptr() as u64, 4, 0, 0, 0]),
-        EINVAL,
+        common::EINVAL,
     )?;
-    eq("other group comm bad buf -> EFAULT", sys(SYS_WRITE, [cfd as u64, 0, 4, 0, 0, 0]), EFAULT)?;
+    eq("other group comm bad buf -> EFAULT", sys(SYS_WRITE, [cfd as u64, 0, 4, 0, 0, 0]), common::EFAULT)?;
     // Let child exit and reap it.
     close(gate[1])?;
     let mut status = 0i32;
@@ -759,37 +909,75 @@ fn check_procfs_comm_writes() -> R {
     eq(
         "reaped comm read -> ESRCH",
         sys(SYS_READ, [cfd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]),
-        ESRCH,
+        NEG_ESRCH,
     )?;
-    eq("reaped comm write valid -> ESRCH", sys(SYS_WRITE, [cfd as u64, b"dead".as_ptr() as u64, 4, 0, 0, 0]), ESRCH)?;
-    eq("reaped comm write bad buf -> EFAULT", sys(SYS_WRITE, [cfd as u64, 0, 4, 0, 0, 0]), EFAULT)?;
+    eq(
+        "reaped comm write valid -> ESRCH",
+        sys(SYS_WRITE, [cfd as u64, b"dead".as_ptr() as u64, 4, 0, 0, 0]),
+        NEG_ESRCH,
+    )?;
+    eq("reaped comm write bad buf -> EFAULT", sys(SYS_WRITE, [cfd as u64, 0, 4, 0, 0, 0]), common::EFAULT)?;
     eq(
         "reaped limits read -> ESRCH",
         sys(SYS_READ, [lfd as u64, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0, 0]),
-        ESRCH,
+        NEG_ESRCH,
     )?;
     close(cfd)?;
     close(lfd)?;
 
+    // Non-leader sibling writes /proc/self/comm while leader is alive -> leader's PR_GET_NAME updates.
+    fork_report("live sibling updates leader comm", |result_wr| {
+        let stk = sys(SYS_MMAP, [0, 65536, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0]);
+        if stk < 0 {
+            let _ = write_byte(result_wr, 1);
+            common::exit_group(0);
+        }
+        let st = LiveSiblingCommState { sib_ctid: AtomicU32::new(0), done: AtomicU32::new(0) };
+        let flags = THREAD_FLAGS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
+        // SAFETY: `stk` and `st` stay live until `wait_thread_gone` confirms the sibling exited.
+        let sib = unsafe {
+            clone_raw_thread(
+                stk as u64 + 65536,
+                flags,
+                live_leader_sib,
+                &st as *const _ as *mut c_void,
+                &st.sib_ctid as *const _ as *mut u32,
+            )
+        };
+        if sib <= 0 {
+            let _ = write_byte(result_wr, 2);
+            common::exit_group(0);
+        }
+        let me = sys(SYS_GETPID, [0; 6]);
+        wait_thread_gone(me, sib);
+        let mut got = [0u8; 16];
+        let ok_pr = sys(SYS_PRCTL, [PR_GET_NAME, got.as_mut_ptr() as u64, 0, 0, 0, 0]) == 0;
+        let code = if st.done.load(SeqCst) == 1 && ok_pr && &got == b"live_sib_comm\0\0\0" { 0 } else { 3 };
+        let _ = write_byte(result_wr, code);
+        let _ = close(result_wr);
+        common::exit_group(0);
+    })?;
+
     // Exited leader keeps comm while sibling lives, and sibling's write updates it.
-    let res_pipe = pipe(0)?;
-    let proc_pid = ok("fork exited-leader comm", sys(SYS_FORK, [0; 6]))?;
-    if proc_pid == 0 {
-        let _ = sys(SYS_CLOSE, [res_pipe[0] as u64, 0, 0, 0, 0, 0]);
+    fork_report("exited-leader comm check", |result_wr| {
         let _ = sys(SYS_PRCTL, [PR_SET_NAME, b"leader0\0".as_ptr() as u64, 0, 0, 0, 0]);
-        let mem = sys(SYS_MMAP, [0, 65536 + 4096, 3, 0x22, u64::MAX, 0]);
+        let mem = sys(SYS_MMAP, [0, 65536 + 4096, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0]);
         if mem < 0 {
             common::exit_group(1);
         }
         let st_ptr = mem as *mut ExitedLeaderCommState;
         let leader_tid = sys(SYS_GETPID, [0; 6]);
-        // SAFETY: `mem` is a freshly mmapped page-aligned writable region.
+        // SAFETY: `mem` is a freshly mmapped page-aligned writable region of
+        // 4096 + 65536 bytes: the first page holds `ExitedLeaderCommState`
+        // (aligned and well under 4096 bytes) and the remaining 64 KiB is the
+        // non-overlapping stack for `exited_leader_sib`, staying mapped until
+        // the sibling exits the process.
         unsafe {
             st_ptr.write(ExitedLeaderCommState {
                 leader_tid,
                 sib_ctid: AtomicU32::new(0),
                 sib_ready: AtomicU32::new(0),
-                result_wr: res_pipe[1],
+                result_wr,
             });
             let st = &*st_ptr;
             let flags = THREAD_FLAGS | CLONE_PARENT_SETTID | CLONE_CHILD_CLEARTID;
@@ -808,18 +996,7 @@ fn check_procfs_comm_writes() -> R {
             }
         }
         exit_thread(0);
-    }
-    close(res_pipe[1])?;
-    eq(
-        "wait exited-leader proc",
-        sys(SYS_WAIT4, [proc_pid as u64, &mut status as *mut _ as u64, 0, 0, 0, 0]),
-        proc_pid,
-    )?;
-    let mut out = [0u8; 4];
-    let n = read_all(res_pipe[0], &mut out)?;
-    close(res_pipe[0])?;
-    eq("exited-leader comm result count", n as i64, 1)?;
-    eq("exited-leader comm check", out[0] as i64, 0)
+    })
 }
 
 pub fn run() -> c_int {

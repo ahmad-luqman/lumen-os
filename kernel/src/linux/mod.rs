@@ -1244,6 +1244,8 @@ crate::ktest!(
         crate::kassert_eq!(general::RUSAGE_SELF, 0);
         crate::kassert_eq!(general::RUSAGE_CHILDREN, -1);
         crate::kassert_eq!(general::RUSAGE_THREAD, 1);
+        crate::kassert_eq!(prctl::PR_SET_PDEATHSIG, 1);
+        crate::kassert_eq!(prctl::PR_GET_PDEATHSIG, 2);
         crate::kassert_eq!(prctl::PR_SET_NAME, 15);
         crate::kassert_eq!(prctl::PR_GET_NAME, 16);
         crate::kassert_eq!(general::EXT4_SUPER_MAGIC, 0xef53);
@@ -1791,7 +1793,7 @@ struct Spun {
 /// always end) and join it.
 #[cfg(feature = "ktest")]
 fn run_spinning(exec: Exec, module_name: &'static str, argv0: &'static str) -> Result<Spun, &'static str> {
-    use crate::linux::process::{active_pids, process_address_space, process_exe_path, process_thread_id};
+    use crate::linux::process::{active, active_pids, process_address_space, process_exe_path, process_thread_id};
     use crate::sync::SpinLock;
     use crate::user::copy_to_user;
 
@@ -1806,7 +1808,9 @@ fn run_spinning(exec: Exec, module_name: &'static str, argv0: &'static str) -> R
     let deadline = crate::time::now_ns() + 5_000_000_000;
     let mut seen = None;
     while seen.is_none() && crate::time::now_ns() < deadline {
-        seen = active_pids().first().map(|&pid| (pid, process_exe_path(pid), process_address_space(pid)));
+        seen = active_pids()
+            .first()
+            .map(|&pid| (pid, process_exe_path(pid), active(pid).and_then(|p| process_address_space(&p))));
         if seen.is_none() {
             crate::sched::yield_now();
         }

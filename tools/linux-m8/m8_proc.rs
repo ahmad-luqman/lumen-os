@@ -24,7 +24,7 @@ mod timers;
 
 use core::ffi::c_int;
 
-const USAGE: &str = "usage: m8_proc fork-wait|signal-spin|signals|faults|signal-bad <kind>|signal-fatal blocked|ignored|signal-hold|signal-probe <pid>|signal-wait restart|eintr|signal-kill <pid>|ucontext-recovery";
+const USAGE: &str = "usage: m8_proc fork-wait|signal-spin|signals|faults|signal-bad <kind>|signal-fatal blocked|ignored|signal-hold|signal-probe <pid>|signal-wait restart|eintr|signal-kill <pid>|ucontext-recovery|pdeath-procfs";
 
 #[unsafe(no_mangle)]
 pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
@@ -372,21 +372,10 @@ fn autoreap() -> R {
 }
 
 fn proc_path(pid: u32) -> [u8; 32] {
+    let mut full = [0u8; 64];
+    let slice = common::format_proc_path(&mut full, pid, b"");
     let mut path = [0u8; 32];
-    path[..6].copy_from_slice(b"/proc/");
-    let mut digits = [0u8; 10];
-    let (mut n, mut count) = (pid, 0);
-    loop {
-        digits[count] = b'0' + (n % 10) as u8;
-        count += 1;
-        n /= 10;
-        if n == 0 {
-            break;
-        }
-    }
-    for i in 0..count {
-        path[6 + i] = digits[count - 1 - i];
-    }
+    path[..slice.len()].copy_from_slice(slice);
     path
 }
 

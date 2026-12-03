@@ -276,8 +276,9 @@ pub enum WritePolicy {
     /// only, not on metadata mutations).
     Normal,
     /// Writable virtual control file on a read-only pseudo-filesystem (e.g.
-    /// `procfs`'s `/proc/<pid>/{uid_map,gid_map}`): skips the read-only mount
-    /// `RoFs` check so `write_at` and `setattr`/`truncate` hooks decide.
+    /// `procfs`'s writable sysctls and `/proc/<pid>/{comm,uid_map,gid_map}`):
+    /// skips the read-only mount `RoFs` check so `write_at` and
+    /// `setattr`/`truncate` hooks decide.
     SkipRoMount,
     /// Immutable inode (Linux `S_IMMUTABLE`, e.g. `nsfs`): write/truncate
     /// opens, `W_OK`, and metadata mutations fail with `Perm`, checked after

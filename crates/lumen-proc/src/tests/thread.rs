@@ -4,7 +4,7 @@
 use alloc::vec::Vec;
 
 use super::{INIT, bug, exit, fork, slot, tree, user};
-use crate::{Bug, Controlling, Errno, ProcTree, Role, Sigttou, Tcsetpgrp};
+use crate::{Bug, Controlling, Errno, ProcTree, RekeyCursor, Role, Sigttou, Tcsetpgrp};
 
 #[test]
 fn a_tid_is_handed_out_as_the_next_pid_would_be() {
@@ -281,16 +281,19 @@ fn creator_tid_tracks_hops_exec_and_reparenting_to_init() {
     assert_eq!(t.creator(c2), Some(Some(t1)));
     t.check_invariants();
 
-    // T2 exits: owns no children, so rekey reports nothing and leaves others alone.
+    // T2 exits: owns no children, so rekey_creator_next reports nothing and leaves others alone.
     t.remove_thread(root, t2).unwrap();
-    let mut hopped = Vec::new();
-    t.rekey_creator(root, t2, Some(root), |c| hopped.push(c)).unwrap();
-    assert!(hopped.is_empty());
+    assert_eq!(t.rekey_creator_next(root, t2, Some(root), RekeyCursor::START), Ok(None));
     assert_eq!((t.creator(c1), t.creator(c_leader), t.creator(c2)), (Some(Some(t1)), Some(Some(root)), Some(Some(t1))));
 
     // T1 exits: its children c1 and c2 hop in children-list order to oldest live sibling (L).
     t.remove_thread(root, t1).unwrap();
-    t.rekey_creator(root, t1, Some(root), |c| hopped.push(c)).unwrap();
+    let mut hopped = Vec::new();
+    let mut cursor = RekeyCursor::START;
+    while let Some((child, next)) = t.rekey_creator_next(root, t1, Some(root), cursor).unwrap() {
+        hopped.push(child);
+        cursor = next;
+    }
     assert_eq!(hopped, [c1, c2]);
     assert_eq!(
         (t.creator(c1), t.creator(c_leader), t.creator(c2)),
@@ -299,16 +302,12 @@ fn creator_tid_tracks_hops_exec_and_reparenting_to_init() {
 
     // Add t3 and let leader exit: all three hop to oldest live sibling t3.
     let t3 = t.add_thread(root).unwrap();
-    hopped.clear();
-    t.rekey_creator(root, root, Some(t3), |c| hopped.push(c)).unwrap();
-    assert_eq!(hopped, [c1, c_leader, c2]);
+    t.rekey_creator(root, root, Some(t3)).unwrap();
     assert_eq!((t.creator(c1), t.creator(c_leader), t.creator(c2)), (Some(Some(t3)), Some(Some(t3)), Some(Some(t3))));
 
     // Non-leader t3 execs (take_leader_tid): remove t3, then rekey t3 -> root.
     t.remove_thread(root, t3).unwrap();
-    hopped.clear();
-    t.rekey_creator(root, t3, Some(root), |c| hopped.push(c)).unwrap();
-    assert_eq!(hopped, [c1, c_leader, c2]);
+    t.rekey_creator(root, t3, Some(root)).unwrap();
     assert_eq!(
         (t.creator(c1), t.creator(c_leader), t.creator(c2)),
         (Some(Some(root)), Some(Some(root)), Some(Some(root)))
@@ -316,8 +315,14 @@ fn creator_tid_tracks_hops_exec_and_reparenting_to_init() {
     t.check_invariants();
 
     // Invalid rekey targets are refused without mutating children.
-    assert_eq!(t.rekey_creator_next(root, root, Some(t3), 0), bug(Bug::NotThread { pid: root, tid: t3 }));
-    assert_eq!(t.rekey_creator_next(999, 999, None, 0), bug(Bug::NotLive { pid: 999, role: Role::Caller }));
+    assert_eq!(
+        t.rekey_creator_next(root, root, Some(t3), RekeyCursor::START),
+        bug(Bug::NotThread { pid: root, tid: t3 })
+    );
+    assert_eq!(
+        t.rekey_creator_next(999, 999, None, RekeyCursor::START),
+        bug(Bug::NotLive { pid: 999, role: Role::Caller })
+    );
     assert_eq!(t.creator(c1), Some(Some(root)));
 
     // Process exit to pid 1 reparents all children with creator = None.

@@ -141,6 +141,11 @@ pub(super) fn sys_pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> u64
 fn pwrite64(fd: Fd, buf: UserPtr, count: u64, offset: u64) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
+    // Linux v6.12 `fs/proc/base.c::comm_open` (`seq_open`) clears `FMODE_PWRITE`,
+    // so positional writes to `/proc/<pid>/comm` return `-ESPIPE`.
+    if crate::vfs::procfs::is_pid_comm(&**file.inode()) {
+        return Err(errno::ESPIPE);
+    }
     file.require_writable().map_err(vfs)?;
     let limit = transfer_len(buf, pos, count, write_cap(&**file.inode()))?;
     let append = file.status_flags() & OpenFlags::O_APPEND != 0;
@@ -1644,6 +1649,9 @@ pub(super) fn sys_pwritev2(fd: Fd, iov: UserPtr, iovcnt: u64, pos_l: u64, pos_h:
 fn positional_vector(fd: Fd, iov: UserPtr, iovcnt: u64, offset: u64, write: bool) -> Result<u64, u32> {
     let pos = nonnegative(offset)?;
     let file = positional_file(fd)?;
+    if write && crate::vfs::procfs::is_pid_comm(&**file.inode()) {
+        return Err(errno::ESPIPE);
+    }
     if write {
         file.require_writable().map_err(vfs)?;
     } else {

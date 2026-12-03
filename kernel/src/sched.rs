@@ -296,6 +296,15 @@ impl UserSlot {
     }
 }
 
+/// Copy at most 15 bytes of `comm` before the first NUL into a
+/// NUL-terminated, zero-padded 16-byte Linux comm buffer.
+pub(crate) fn comm_bytes(comm: &[u8]) -> [u8; 16] {
+    let end = comm.iter().take(15).position(|&b| b == 0).unwrap_or(comm.len().min(15));
+    let mut bytes = [0; 16];
+    bytes[..end].copy_from_slice(&comm[..end]);
+    bytes
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct TaskName {
     display: ThreadName,
@@ -306,9 +315,8 @@ impl TaskName {
     /// with a separately sanitized display name, without allocating.
     /// Each invalid UTF-8 sequence displays as `?`.
     pub(crate) fn from_comm(comm: &[u8]) -> Self {
-        let end = comm.iter().take(15).position(|&b| b == 0).unwrap_or(comm.len().min(15));
-        let mut bytes = [0; 16];
-        bytes[..end].copy_from_slice(&comm[..end]);
+        let bytes = comm_bytes(comm);
+        let end = bytes.iter().position(|&b| b == 0).unwrap_or(15);
         let mut display_bytes = [0; 15];
         let mut len = 0;
         // Valid chunks plus one ASCII byte per invalid sequence cannot
@@ -575,7 +583,10 @@ impl Thread {
     }
 
     /// Replace this thread's Linux comm and sanitized display snapshot under one leaf lock.
-    pub fn set_comm(&self, bytes: &[u8]) {
+    ///
+    /// Called by `linux::process::write_process_comm` when updating a target
+    /// thread group's leader name via `/proc/<pid>/comm`.
+    pub(crate) fn set_comm(&self, bytes: &[u8]) {
         *self.name.lock() = TaskName::from_comm(bytes);
     }
 

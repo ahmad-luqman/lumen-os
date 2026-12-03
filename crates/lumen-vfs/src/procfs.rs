@@ -1,7 +1,7 @@
 //! `/proc`'s node kinds, inode numbers and numeric names: the pure parts of
 //! the kernel's procfs (`kernel/src/vfs/procfs.rs`).
 //!
-//! The fixed `/proc` nodes have inode numbers 1..=10, and the shared initial
+//! The fixed `/proc` nodes have inode numbers 1..=16, and the shared initial
 //! network namespace target ([`ProcKind::InitNetNs`], on [`DevId::NSFS`]) has
 //! [`INO_INIT_NET_NS`] (`0xf000_0000`, Linux's `PROC_DYNAMIC_FIRST`). A
 //! per-process node's number is `pid_ino`: bit 48 marks it (`DETACHED_INO_BIT`
@@ -47,12 +47,17 @@ pub const INO_INIT_NET_NS: u64 = 0xf000_0000;
 /// Canonical `readlink` and `/proc/<pid>/fd/<n>` name for [`ProcKind::InitNetNs`].
 pub const INIT_NET_NS_NAME: &[u8] = b"net:[4026531840]";
 
-/// Fixed contents of `/proc/filesystems` (mode 0444), matching every
-/// `FileSystem::name()` `/proc/mounts` can list in fixed order.
+/// Static contents of `/proc/filesystems` in Linux's `<prefix>\t<name>\n`
+/// layout: block-backed `ext4` (empty prefix) followed by the `nodev`
+/// filesystems Lumen mounts (`tmpfs`, `procfs`, `devpts`, `devfs`), matching
+/// their `FileSystem::name()` strings.
 pub const FILESYSTEMS_TEXT: &str = "\text4\nnodev\ttmpfs\nnodev\tprocfs\nnodev\tdevpts\nnodev\tdevfs\n";
 
-/// Linux v6.12 `fs/proc/base.c::lnames` in `RLIMIT_*` order (`0..16`).
-pub const LIMIT_NAMES: [(&str, Option<&str>); 16] = [
+/// Number of Linux `RLIMIT_*` resource slots (`RLIM_NLIMITS`).
+pub const RLIM_NLIMITS: usize = 16;
+
+/// Linux v6.12 `fs/proc/base.c::lnames` in `RLIMIT_*` order (`0..RLIM_NLIMITS`).
+const LIMIT_NAMES: [(&str, Option<&str>); RLIM_NLIMITS] = [
     ("Max cpu time", Some("seconds")),
     ("Max file size", Some("bytes")),
     ("Max data size", Some("bytes")),
@@ -71,29 +76,37 @@ pub const LIMIT_NAMES: [(&str, Option<&str>); 16] = [
     ("Max realtime timeout", Some("us")),
 ];
 
+/// Formats one rlimit bound (`u64::MAX` as `"unlimited"`), respecting width
+/// and alignment from the surrounding format string.
+struct LimitVal(u64);
+
+impl core::fmt::Display for LimitVal {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == u64::MAX { f.pad("unlimited") } else { self.0.fmt(f) }
+    }
+}
+
+/// Formats an optional `/proc/<pid>/limits` unit column (`{:<10}` or empty).
+struct UnitCol(Option<&'static str>);
+
+impl core::fmt::Display for UnitCol {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            Some(unit) => write!(f, "{unit:<10}"),
+            None => Ok(()),
+        }
+    }
+}
+
 /// Format `/proc/<pid>/limits` in Linux v6.12 `proc_pid_limits` layout.
 ///
 /// `limits` holds `(soft, hard)` in `RLIMIT_*` order (`u64::MAX` prints as
 /// `unlimited`). Rows without a unit end right after the hard limit's
 /// trailing space with `\n`.
-pub fn write_pid_limits(out: &mut impl core::fmt::Write, limits: &[(u64, u64); 16]) -> core::fmt::Result {
+pub fn write_pid_limits(out: &mut impl core::fmt::Write, limits: &[(u64, u64); RLIM_NLIMITS]) -> core::fmt::Result {
     out.write_str("Limit                     Soft Limit           Hard Limit           Units     \n")?;
     for (&(name, unit), &(soft, hard)) in LIMIT_NAMES.iter().zip(limits.iter()) {
-        if soft == u64::MAX {
-            write!(out, "{name:<25} {:<20} ", "unlimited")?;
-        } else {
-            write!(out, "{name:<25} {soft:<20} ")?;
-        }
-        if hard == u64::MAX {
-            write!(out, "{:<20} ", "unlimited")?;
-        } else {
-            write!(out, "{hard:<20} ")?;
-        }
-        if let Some(unit) = unit {
-            writeln!(out, "{unit:<10}")?;
-        } else {
-            writeln!(out)?;
-        }
+        writeln!(out, "{name:<25} {:<20} {:<20} {}", LimitVal(soft), LimitVal(hard), UnitCol(unit))?;
     }
     Ok(())
 }
@@ -362,10 +375,11 @@ impl ProcKind {
     }
 
     /// Whether the VFS may keep this node in its dentry and inode caches.
-    /// A per-process node goes when its process or fd does, and pids only
-    /// grow, so caching them would keep stale names and gain an entry per
-    /// (pid, tag) for good (#263). `self` names a different process for
-    /// each caller, so it stays out too. `InitNetNs` lives on the unmounted
+    /// A per-process node goes when its process or fd does, and pids can be
+    /// reused after reap, so the VFS caches stay clear of them (#263); the
+    /// kernel's procfs instead caches per-pid nodes per mount, bound to a
+    /// `Weak<Process>` and evicted on reuse. `self` names a different process
+    /// for each caller, so it stays out too. `InitNetNs` lives on the unmounted
     /// `DevId::NSFS` device and is already held as the single kernel-wide
     /// `INIT_NET_NS` inode, so it stays out of `InodeCache` as well. Fixed per
     /// node: the VFS asks under Lock 9.
@@ -404,8 +418,9 @@ impl ProcKind {
     }
 
     /// Write-open, `access(..., W_OK)`, and metadata-mutation policy:
-    /// writable sysctls and `uid_map`/`gid_map` skip `/proc`'s read-only mount check so `write_at`
-    /// (sysctl update or `-EPERM` in the initial user namespace) and metadata hooks run,
+    /// writable sysctls, `comm`, and `uid_map`/`gid_map` skip `/proc`'s
+    /// read-only mount check so `write_at` (sysctl update, process-name update,
+    /// or `-EPERM` in the initial user namespace) and metadata hooks run,
     /// `InitNetNs` is immutable (`-EPERM`), and all other nodes follow normal
     /// read-only mount rules (`-EROFS`).
     pub const fn write_policy(self) -> WritePolicy {
@@ -437,12 +452,15 @@ impl ProcKind {
         }
     }
 
-    /// Whether this node is still live given the caller's process and fd
-    /// predicates: fixed nodes and the shared [`Self::InitNetNs`] stay live;
+    /// Pure kind-level liveness given the caller's process and fd predicates:
+    /// fixed nodes and the shared [`Self::InitNetNs`] stay live;
     /// `/proc/<pid>/fd/<fd>` dies when the fd closes; every other per-process
     /// node (including `/proc/<pid>/ns/net`, whose `lstat`/`lookup`/`readdir`
     /// stay live on an unreaped zombie as in Linux `fs/proc/namespaces.c`)
-    /// lives until the process is reaped.
+    /// lives until the process is reaped. The kernel additionally binds
+    /// per-pid inodes to a `Weak<Process>` so a reaped process's inode does not
+    /// stay live across PID reuse, while keeping an already-opened
+    /// `/proc/<pid>/mounts` readable after reap.
     pub fn is_live(self, has_pid: impl FnOnce(u32) -> bool, has_fd: impl FnOnce(u32, ProcFd) -> bool) -> bool {
         match self {
             Self::PidDir(p)
@@ -960,13 +978,23 @@ mod tests {
     }
 
     #[test]
-    fn filesystems_text_matches_lumen_mounts() {
-        assert_eq!(FILESYSTEMS_TEXT, "\text4\nnodev\ttmpfs\nnodev\tprocfs\nnodev\tdevpts\nnodev\tdevfs\n");
+    fn filesystems_text_formats_mounted_fs_names() {
+        let specs = [(false, "ext4"), (true, "tmpfs"), (true, "procfs"), (true, "devpts"), (true, "devfs")];
+        let mut expected = std::string::String::new();
+        for (nodev, name) in specs {
+            if nodev {
+                expected.push_str("nodev");
+            }
+            expected.push('\t');
+            expected.push_str(name);
+            expected.push('\n');
+        }
+        assert_eq!(FILESYSTEMS_TEXT, expected);
     }
 
     #[test]
     fn pid_limits_text_matches_linux_format() {
-        let mut limits = [(u64::MAX, u64::MAX); 16];
+        let mut limits = [(u64::MAX, u64::MAX); RLIM_NLIMITS];
         limits[0] = (60, 120);
         limits[3] = (8_388_608, u64::MAX);
         limits[7] = (1024, 1024);

@@ -39,8 +39,9 @@
 //! and `tcsetpgrp`'s `pgrp`) are taken as `i32` so their negative values get
 //! Linux's errors. Signals are `lumen_signal::Signal`s.
 //!
-//! Errors are per call. The calls made on behalf of a user (`fork`,
-//! `add_thread`, `remove_thread`, `wait*`, `setsid`, `setpgid`, `getpgid`,
+//! Errors are per call. The calls made on behalf of a user (`fork`, `fork_by`,
+//! `add_thread`, `remove_thread`, `rekey_creator`, `rekey_creator_next`,
+//! `wait*`, `setsid`, `setpgid`, `getpgid`,
 //! `getsid`, `tcsetpgrp`) return [`Error`]: an [`Errno`] for the user, or a
 //! [`Bug`], a wrong or stale pid from the kernel, which maps to no `errno`. The others say only what can
 //! happen to them: [`ProcTree::exit`] an [`ExitError`], [`ProcTree::exec`]
@@ -74,12 +75,12 @@
 //! - **Infallible allocation (a known gap):** stable `BTreeMap`/`BTreeSet`
 //!   have no fallible insert. A new process takes three B-tree inserts (its
 //!   node and its two index entries; [`ProcTree::spawn_init`],
-//!   [`ProcTree::spawn_root`], [`ProcTree::fork`]), a new thread one (its
+//!   [`ProcTree::spawn_root`], [`ProcTree::fork`], [`ProcTree::fork_by`]), a new thread one (its
 //!   tid's index entry; [`ProcTree::add_thread`]), and [`ProcTree::setsid`]
 //!   and [`ProcTree::setpgid`] move index entries; any of them can abort on
 //!   out-of-memory, and the kernel issue must settle it. A review counted up
-//!   to 8 allocations in a `fork` (node splits), 7 in a `spawn_root`, 4 in a
-//!   `setsid` and 2 in a `setpgid`; only `fork`'s reservation in the
+//!   to 8 allocations in a `fork`/`fork_by` (node splits), 7 in a `spawn_root`, 4 in a
+//!   `setsid` and 2 in a `setpgid`; only `fork`/`fork_by`'s reservation in the
 //!   parent's children list and `add_thread`'s in the process's thread list
 //!   are fallible (`ENOMEM`, the tree unchanged). These calls can also free.
 //!   [`ProcTree::retain_pid`] allocates an Arc and an index entry for a new
@@ -91,9 +92,11 @@
 //!   `wait` and `remove_thread` never allocate rests on liballoc's current
 //!   `BTreeMap::remove` and `Vec::retain`; `tests/alloc.rs` checks it with a
 //!   counting allocator.
-//! - **Neither:** the lookups (including [`ProcTree::pgrp_members`]), the
+//! - **Neither:** the lookups (including [`ProcTree::pgrp_members`] and
+//!   [`ProcTree::creator`]), the
 //!   request builders, a `wait` that doesn't reap, a refused
-//!   [`ProcTree::remove_thread`], [`ProcTree::exec`], [`ProcTree::stop`],
+//!   [`ProcTree::remove_thread`], [`ProcTree::rekey_creator`],
+//!   [`ProcTree::rekey_creator_next`], [`ProcTree::exec`], [`ProcTree::stop`],
 //!   [`ProcTree::cont`], [`ProcTree::getpgid`], [`ProcTree::getsid`] and
 //!   [`ProcTree::tcsetpgrp`]; `tests/alloc.rs` checks that they neither
 //!   allocate nor free.
@@ -122,7 +125,7 @@ pub use pid::{FIRST_PID, INIT_PID};
 pub use session::{Controlling, Sigttou, Tcsetpgrp};
 pub use slot::{RusageSlot, SlotRef};
 pub use status::{CLD_CONTINUED, CLD_DUMPED, CLD_EXITED, CLD_KILLED, CLD_STOPPED, ChildInfo, ExitStatus, WaitStatus};
-pub use tree::{PidRef, ProcState, ProcTree, StateChange};
+pub use tree::{PidRef, ProcState, ProcTree, RekeyCursor, StateChange};
 pub use wait::{
     __WALL, __WCLONE, __WNOTHREAD, P_ALL, P_PGID, P_PID, P_PIDFD, Report, WCONTINUED, WEXITED, WNOHANG, WNOWAIT,
     WSTOPPED, WUNTRACED, WaitOptions, WaitReady, WaitRequest,

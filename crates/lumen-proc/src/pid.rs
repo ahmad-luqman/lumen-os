@@ -50,9 +50,15 @@ impl PidAllocator {
 
     /// Override `last` so a test can force deterministic PID reuse; returns
     /// the previous value.
+    ///
+    /// # Panics
+    ///
+    /// If `last` is outside `INIT_PID..=max` (`0` would make the next search
+    /// start at [`INIT_PID`], and values above `max` break the allocator's
+    /// invariant).
     #[cfg(any(test, feature = "test-util"))]
     pub fn set_last(&mut self, last: u32) -> u32 {
-        assert!(last <= self.max, "last pid {last} exceeds max {}", self.max);
+        assert!((INIT_PID..=self.max).contains(&last), "last pid {last} outside {INIT_PID}..={}", self.max);
         core::mem::replace(&mut self.last, last)
     }
 

@@ -45,7 +45,24 @@ pub(crate) struct Proc {
     /// other roots), or one whose parent exited without a reaper.
     pub(crate) parent: Option<u32>,
     /// The thread in `parent` that created or adopted this process, for
-    /// `PR_SET_PDEATHSIG`: `None` for roots and children of [`INIT_PID`].
+    /// `PR_SET_PDEATHSIG`.
+    ///
+    /// `None` in two cases: (1) roots and children of [`INIT_PID`] (which has
+    /// no user threads), and (2) children whose creating thread exited while
+    /// every remaining thread of `parent` was already exiting (so no live
+    /// sibling could adopt them; they stay `None` until the last thread's
+    /// [`ProcTree::exit`] reparents them).
+    ///
+    /// Note the dead-tid window: after a thread leaves the tree via
+    /// [`ProcTree::remove_thread`] (or while the last thread tears down before
+    /// [`ProcTree::exit`]), `creator` briefly holds that dead tid until
+    /// [`ProcTree::rekey_creator`] / [`ProcTree::rekey_creator_next`] or
+    /// [`ProcTree::exit`] updates it.
+    ///
+    /// In the model, [`ProcTree::exit`] with a non-[`INIT_PID`] reaper assigns
+    /// `Some(reaper)` (the reaper's leader tid); the kernel only ever passes
+    /// `Some(INIT_PID)` as reaper, so a non-init reaper whose leader already
+    /// exited is model-only.
     pub(crate) creator: Option<u32>,
     /// In Linux's children-list order: each child appended when forked or
     /// adopted (a dead parent's children appended in their order).
@@ -90,6 +107,20 @@ impl PidRef {
     pub fn number(&self) -> u32 {
         *self.0
     }
+}
+
+/// Scan cursor for [`ProcTree::rekey_creator_next`].
+///
+/// Start at [`RekeyCursor::START`] (or [`Default::default`]) and pass each
+/// returned cursor back until [`ProcTree::rekey_creator_next`] returns
+/// `Ok(None)`. Only valid while the parent's children list is unchanged
+/// between calls (typically within one lock hold).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RekeyCursor(usize);
+
+impl RekeyCursor {
+    /// Cursor at the start of a parent's children list.
+    pub const START: Self = Self(0);
 }
 
 /// Every process the kernel knows, by pid, with the POSIX process-tree rules.
@@ -183,7 +214,11 @@ impl ProcTree {
     /// fallible reservation, allocates infallibly (the process's node and
     /// its two index entries).
     pub fn fork(&mut self, parent: u32, rusage_slot: RusageSlot) -> Result<u32, Error> {
-        self.fork_with_creator(parent, (parent != INIT_PID).then_some(parent), rusage_slot)
+        let (pgid, sid) = {
+            let p = self.live(parent, Role::Parent)?;
+            (p.pgid, p.sid)
+        };
+        self.fork_live(parent, (parent != INIT_PID).then_some(parent), pgid, sid, rusage_slot)
     }
 
     /// Like [`ProcTree::fork`], recording `creator` (either `parent` itself
@@ -192,20 +227,26 @@ impl ProcTree {
     ///
     /// [`Bug::NotLive`] if `parent` isn't live; [`Bug::NotThread`] if `parent`
     /// is [`INIT_PID`] or `creator` is neither `parent` nor one of `parent`'s
-    /// added threads.
+    /// added threads. Allocates identically to [`ProcTree::fork`].
     pub fn fork_by(&mut self, parent: u32, creator: u32, rusage_slot: RusageSlot) -> Result<u32, Error> {
-        self.live(parent, Role::Parent)?;
-        if !self.is_process_tid(parent, creator) {
-            return Err(Bug::NotThread { pid: parent, tid: creator }.into());
-        }
-        self.fork_with_creator(parent, Some(creator), rusage_slot)
-    }
-
-    fn fork_with_creator(&mut self, parent: u32, creator: Option<u32>, rusage_slot: RusageSlot) -> Result<u32, Error> {
         let (pgid, sid) = {
             let p = self.live(parent, Role::Parent)?;
             (p.pgid, p.sid)
         };
+        if !self.is_process_tid(parent, creator) {
+            return Err(Bug::NotThread { pid: parent, tid: creator }.into());
+        }
+        self.fork_live(parent, Some(creator), pgid, sid, rusage_slot)
+    }
+
+    fn fork_live(
+        &mut self,
+        parent: u32,
+        creator: Option<u32>,
+        pgid: u32,
+        sid: u32,
+        rusage_slot: RusageSlot,
+    ) -> Result<u32, Error> {
         self.proc_mut(parent).children.try_reserve(1).map_err(|_| Errno::NoMem)?;
         let pid = self.alloc_pid()?;
         self.insert(pid, Some(parent), creator, pgid, sid, rusage_slot);
@@ -214,9 +255,9 @@ impl ProcTree {
         Ok(pid)
     }
 
-    /// Re-key the next child of `pid` (scanning `children(pid)` from `start`)
+    /// Re-key the next child of `pid` (scanning `children(pid)` from `cursor`)
     /// whose creator is `Some(from_tid)` to `to_tid`, returning
-    /// `Some((child_pid, next_start))` or `None` when none remains.
+    /// `Some((child_pid, next_cursor))` or `None` when none remains.
     ///
     /// Used on a non-last thread's exit (handing its children to the oldest
     /// live sibling, or `None` when every remaining thread is already exiting)
@@ -227,8 +268,8 @@ impl ProcTree {
         pid: u32,
         from_tid: u32,
         to_tid: Option<u32>,
-        start: usize,
-    ) -> Result<Option<(u32, usize)>, Error> {
+        cursor: RekeyCursor,
+    ) -> Result<Option<(u32, RekeyCursor)>, Error> {
         self.live(pid, Role::Caller)?;
         if let Some(to) = to_tid
             && !self.is_process_tid(pid, to)
@@ -236,30 +277,22 @@ impl ProcTree {
             return Err(Bug::NotThread { pid, tid: to }.into());
         }
         let len = self.proc(pid).children.len();
-        for i in start..len {
+        for i in cursor.0..len {
             let c = self.proc(pid).children[i];
             if self.proc(c).creator == Some(from_tid) {
                 self.proc_mut(c).creator = to_tid;
-                return Ok(Some((c, i + 1)));
+                return Ok(Some((c, RekeyCursor(i + 1))));
             }
         }
         Ok(None)
     }
 
     /// Re-key every child of `pid` whose creator is `Some(from_tid)` to
-    /// `to_tid` in children-list order, invoking `on_child(child_pid)` for
-    /// each matched child. Neither allocates nor frees.
-    pub fn rekey_creator(
-        &mut self,
-        pid: u32,
-        from_tid: u32,
-        to_tid: Option<u32>,
-        mut on_child: impl FnMut(u32),
-    ) -> Result<(), Error> {
-        let mut idx = 0;
-        while let Some((child, next)) = self.rekey_creator_next(pid, from_tid, to_tid, idx)? {
-            idx = next;
-            on_child(child);
+    /// `to_tid` in children-list order. Neither allocates nor frees.
+    pub fn rekey_creator(&mut self, pid: u32, from_tid: u32, to_tid: Option<u32>) -> Result<(), Error> {
+        let mut cursor = RekeyCursor::START;
+        while let Some((_, next)) = self.rekey_creator_next(pid, from_tid, to_tid, cursor)? {
+            cursor = next;
         }
         Ok(())
     }
@@ -494,8 +527,17 @@ impl ProcTree {
     }
 
     /// The tid in `pid`'s parent that created (or adopted) `pid`:
-    /// `Some(Some(tid))` for a child of a user process, `Some(None)` for a
-    /// root or a child of [`INIT_PID`], `None` if `pid` isn't in the tree.
+    /// `Some(Some(tid))` for a child of a user thread, `Some(None)` for a
+    /// root, a child of [`INIT_PID`], or a child whose creating thread exited
+    /// while every remaining thread of the parent was already exiting (until
+    /// the last thread's [`ProcTree::exit`] reparents it), and `None` if `pid`
+    /// isn't in the tree.
+    ///
+    /// Between a thread's [`ProcTree::remove_thread`] (or the last thread's
+    /// teardown) and the matching [`ProcTree::rekey_creator`] /
+    /// [`ProcTree::exit`], `creator` briefly holds that dead tid. Reparenting
+    /// to a non-[`INIT_PID`] reaper sets `Some(reaper)` (the reaper's leader
+    /// tid; model-only, since the kernel always reparents to [`INIT_PID`]).
     pub fn creator(&self, pid: u32) -> Option<Option<u32>> {
         self.procs.get(&pid).map(|p| p.creator)
     }
