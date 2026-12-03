@@ -344,7 +344,8 @@ impl From<&str> for TaskName {
 /// `on_cpu` owner, or is available for a new owner under its run queue lock.
 pub struct Thread {
     id: u64,
-    /// Leaf lock; only this thread changes its name after construction.
+    /// Leaf lock; normally only this thread changes its name after construction
+    /// (one exception: a `/proc/<pid>/comm` write from another thread of the group).
     name: SpinLock<TaskName>,
     /// Its queue's CPU, or the CPU it last ran on; changed under both queues.
     cpu: AtomicUsize,
@@ -571,6 +572,11 @@ impl Thread {
     /// Linux comm bytes, NUL-terminated and zero-filled to sixteen bytes.
     pub fn comm(&self) -> [u8; 16] {
         self.name.lock().bytes
+    }
+
+    /// Replace this thread's Linux comm and sanitized display snapshot under one leaf lock.
+    pub fn set_comm(&self, bytes: &[u8]) {
+        *self.name.lock() = TaskName::from_comm(bytes);
     }
 
     /// The queue CPU, or the CPU this thread last ran on.

@@ -48,6 +48,14 @@ impl PidAllocator {
         self.max
     }
 
+    /// Override `last` so a test can force deterministic PID reuse; returns
+    /// the previous value.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_last(&mut self, last: u32) -> u32 {
+        assert!(last <= self.max, "last pid {last} exceeds max {}", self.max);
+        core::mem::replace(&mut self.last, last)
+    }
+
     /// The first number after the last one handed out, wrapping past the
     /// maximum to [`FIRST_PID`], for which `busy` is false; or `EAGAIN` if
     /// `busy` holds for every number in `FIRST_PID..=max`.

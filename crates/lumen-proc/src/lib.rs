@@ -30,7 +30,9 @@
 //! - **tids**: a thread's number from the same allocator
 //!   ([`ProcTree::add_thread`], [`ProcTree::remove_thread`]; the leader's
 //!   tid is the pid), so no tid is ever a live pid, pgid or sid; a process's
-//!   exit frees any it still has.
+//!   exit frees any it still has. Each child also records its creating thread's
+//!   tid ([`ProcTree::fork_by`], [`ProcTree::creator`], [`ProcTree::rekey_creator`],
+//!   [`ProcTree::rekey_creator_next`]) for `PR_SET_PDEATHSIG` reparenting per hop.
 //!
 //! Ids are plain `u32`s; arguments a syscall passes signed (`wait4`'s `pid`,
 //! `waitid`'s `idtype` and `id`, `setpgid`'s two, `getpgid`'s, `getsid`'s
@@ -53,9 +55,7 @@
 //! returns, and says through `exit`'s `autoreap` which parents ignore
 //! `SIGCHLD`), `rusage` accounting (the tree only carries each
 //! process's token), controlling-terminal acquisition and hangup,
-//! `CLONE_PARENT`, ptrace, child subreapers, and `PR_SET_PDEATHSIG` (the
-//! kernel reads [`ProcTree::children`] before [`ProcTree::exit`] to signal
-//! them).
+//! `CLONE_PARENT`, ptrace, and child subreapers.
 //!
 //! # Allocation
 //!

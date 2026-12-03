@@ -286,6 +286,9 @@ fn the_calls_that_neither_allocate_nor_free_dont() {
         assert!(t.tcsetpgrp(c, tty, INIT as i32, Sigttou::Delivered).is_ok());
         let _ = (t.is_orphaned_pgrp(INIT), t.is_busy(INIT), t.pgrp_members(INIT).count(), t.children(INIT).len());
         let _ = (t.threads(b).len(), t.len(), t.is_empty(), t.nproc_task_count(), t.allows_new_task(10));
+        let _ = t.creator(b);
+        assert_eq!(t.rekey_creator_next(b, b, Some(b), 0), Ok(None));
+        assert_eq!(t.rekey_creator(b, b, Some(b), |_| ()), Ok(()));
         // A refused removal: the leader's tid.
         assert!(t.remove_thread(b, b).is_err());
     });

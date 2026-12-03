@@ -248,3 +248,96 @@ fn nproc_task_count_tracks_processes_threads_and_zombies_without_init() {
     let _ = exit_full(&mut t, root, ExitStatus::exited(0), Some(INIT), &[]);
     assert_eq!(t.nproc_task_count(), 0);
 }
+
+#[test]
+fn creator_tid_tracks_hops_exec_and_reparenting_to_init() {
+    use super::exit_full;
+    use crate::ExitStatus;
+
+    let mut t = tree();
+    // Init, roots, and children of init have no creator tid.
+    assert_eq!(t.creator(INIT), Some(None));
+    let root = t.spawn_root(slot(0)).unwrap();
+    assert_eq!(t.creator(root), Some(None));
+    let init_child = fork(&mut t, INIT);
+    assert_eq!(t.creator(init_child), Some(None));
+    assert_eq!(t.creator(999), None);
+
+    // fork_by refuses init, wrong-process tids, and non-live parents.
+    assert_eq!(t.fork_by(INIT, INIT, slot(0)), bug(Bug::NotThread { pid: INIT, tid: INIT }));
+    let other_tid = t.add_thread(init_child).unwrap();
+    assert_eq!(t.fork_by(root, other_tid, slot(0)), bug(Bug::NotThread { pid: root, tid: other_tid }));
+    assert_eq!(t.fork_by(root, 999, slot(0)), bug(Bug::NotThread { pid: root, tid: 999 }));
+    assert_eq!(t.fork_by(999, 999, slot(0)), bug(Bug::NotLive { pid: 999, role: Role::Parent }));
+
+    // Parent `root` has leader L (= root) and siblings t1, t2.
+    let t1 = t.add_thread(root).unwrap();
+    let t2 = t.add_thread(root).unwrap();
+    let c1 = t.fork_by(root, t1, slot(0)).unwrap();
+    let c_leader = t.fork_by(root, root, slot(0)).unwrap();
+    let c2 = t.fork_by(root, t1, slot(0)).unwrap();
+    assert_eq!(t.creator(c1), Some(Some(t1)));
+    assert_eq!(t.creator(c_leader), Some(Some(root)));
+    assert_eq!(t.creator(c2), Some(Some(t1)));
+    t.check_invariants();
+
+    // T2 exits: owns no children, so rekey reports nothing and leaves others alone.
+    t.remove_thread(root, t2).unwrap();
+    let mut hopped = Vec::new();
+    t.rekey_creator(root, t2, Some(root), |c| hopped.push(c)).unwrap();
+    assert!(hopped.is_empty());
+    assert_eq!((t.creator(c1), t.creator(c_leader), t.creator(c2)), (Some(Some(t1)), Some(Some(root)), Some(Some(t1))));
+
+    // T1 exits: its children c1 and c2 hop in children-list order to oldest live sibling (L).
+    t.remove_thread(root, t1).unwrap();
+    t.rekey_creator(root, t1, Some(root), |c| hopped.push(c)).unwrap();
+    assert_eq!(hopped, [c1, c2]);
+    assert_eq!(
+        (t.creator(c1), t.creator(c_leader), t.creator(c2)),
+        (Some(Some(root)), Some(Some(root)), Some(Some(root)))
+    );
+
+    // Add t3 and let leader exit: all three hop to oldest live sibling t3.
+    let t3 = t.add_thread(root).unwrap();
+    hopped.clear();
+    t.rekey_creator(root, root, Some(t3), |c| hopped.push(c)).unwrap();
+    assert_eq!(hopped, [c1, c_leader, c2]);
+    assert_eq!((t.creator(c1), t.creator(c_leader), t.creator(c2)), (Some(Some(t3)), Some(Some(t3)), Some(Some(t3))));
+
+    // Non-leader t3 execs (take_leader_tid): remove t3, then rekey t3 -> root.
+    t.remove_thread(root, t3).unwrap();
+    hopped.clear();
+    t.rekey_creator(root, t3, Some(root), |c| hopped.push(c)).unwrap();
+    assert_eq!(hopped, [c1, c_leader, c2]);
+    assert_eq!(
+        (t.creator(c1), t.creator(c_leader), t.creator(c2)),
+        (Some(Some(root)), Some(Some(root)), Some(Some(root)))
+    );
+    t.check_invariants();
+
+    // Invalid rekey targets are refused without mutating children.
+    assert_eq!(t.rekey_creator_next(root, root, Some(t3), 0), bug(Bug::NotThread { pid: root, tid: t3 }));
+    assert_eq!(t.rekey_creator_next(999, 999, None, 0), bug(Bug::NotLive { pid: 999, role: Role::Caller }));
+    assert_eq!(t.creator(c1), Some(Some(root)));
+
+    // Process exit to pid 1 reparents all children with creator = None.
+    let _ = exit_full(&mut t, root, ExitStatus::exited(0), Some(INIT), &[]);
+    for c in [c1, c_leader, c2] {
+        assert_eq!(t.parent(c), Some(Some(INIT)));
+        assert_eq!(t.creator(c), Some(None));
+    }
+    t.check_invariants();
+
+    // Exit to a non-init reaper sets creator to the reaper's leader; exit without a reaper clears it.
+    let sub = fork(&mut t, INIT);
+    let mid = t.fork_by(sub, sub, slot(0)).unwrap();
+    let leaf = t.fork_by(mid, mid, slot(0)).unwrap();
+    let _ = exit_full(&mut t, mid, ExitStatus::exited(0), Some(sub), &[]);
+    assert_eq!(t.parent(leaf), Some(Some(sub)));
+    assert_eq!(t.creator(leaf), Some(Some(sub)));
+    t.check_invariants();
+    let _ = exit_full(&mut t, sub, ExitStatus::exited(0), None, &[]);
+    assert_eq!(t.parent(leaf), Some(None));
+    assert_eq!(t.creator(leaf), Some(None));
+    t.check_invariants();
+}

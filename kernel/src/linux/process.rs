@@ -788,6 +788,8 @@ pub struct Process {
     children_ticks: [AtomicU64; 2],
     /// The exited leader's nice, retained until the process is reaped.
     exited_leader_nice: SpinLock<Option<i8>>,
+    /// The exited leader's raw Linux comm, retained while siblings live or as a zombie.
+    exited_leader_comm: SpinLock<Option<[u8; 16]>>,
     /// M7's console state (until the console is a tty).
     console: SpinLock<ConsoleState>,
     allow_test_syscalls: bool,
@@ -861,6 +863,7 @@ impl Process {
             dead_ticks: [const { AtomicU64::new(0) }; 2],
             children_ticks: [const { AtomicU64::new(0) }; 2],
             exited_leader_nice: SpinLock::new(None),
+            exited_leader_comm: SpinLock::new(None),
             console: SpinLock::new(console),
             allow_test_syscalls,
             exit: SpinLock::new(None),
@@ -902,6 +905,12 @@ impl Process {
     /// exceeds [`lumen_vfs::MAX_FDS`].
     pub fn rlimit(&self, kind: RlimitKind, new: Option<Rlimit>) -> Result<Rlimit, u32> {
         self.rlimit_checked(kind, new, true)
+    }
+
+    /// Snapshot all 16 per-process resource limits as `(soft, hard)` pairs in
+    /// `RLIMIT_*` order (for `/proc/<pid>/limits`).
+    pub fn all_rlimits(&self) -> [(u64, u64); 16] {
+        self.signal.lock().rlimits.all()
     }
 
     /// Read or atomically replace one per-process resource limit, enforcing
@@ -1549,6 +1558,10 @@ pub struct UserThread {
     /// Completion for CLONE_THREAD | CLONE_VFORK, owned by this task alone.
     vfork_done: SpinLock<Option<Arc<VforkDone>>>,
     exit: SpinLock<Option<UserExit>>,
+    /// `prctl(PR_SET_PDEATHSIG)` signal number (0 = disabled; 1..=64).
+    pdeath_signal: AtomicU32,
+    /// Set at the start of `take_current` (matching Linux's `PF_EXITING`).
+    exiting: core::sync::atomic::AtomicBool,
 }
 
 impl UserThread {
@@ -1564,6 +1577,8 @@ impl UserThread {
             run_owner: false,
             vfork_done: SpinLock::new(None),
             exit: SpinLock::new(None),
+            pdeath_signal: AtomicU32::new(0),
+            exiting: core::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -1654,6 +1669,25 @@ impl UserThread {
     /// `set_tid_address`'s pointer (0 if none was set).
     pub fn clear_child_tid(&self) -> u64 {
         self.clear_child_tid.load(Ordering::Relaxed)
+    }
+
+    /// The thread's `PR_SET_PDEATHSIG` signal number (`0` when disabled).
+    pub fn pdeath_signal(&self) -> u32 {
+        self.pdeath_signal.load(Ordering::Acquire)
+    }
+
+    /// Set the thread's `PR_SET_PDEATHSIG` signal number (`0..=64`).
+    pub fn set_pdeath_signal(&self, sig: u32) {
+        debug_assert!(sig <= 64);
+        self.pdeath_signal.store(sig, Ordering::Release);
+    }
+
+    pub(super) fn mark_exiting(&self) {
+        self.exiting.store(true, Ordering::Release);
+    }
+
+    pub(super) fn is_exiting(&self) -> bool {
+        self.exiting.load(Ordering::Acquire)
     }
 }
 
@@ -2010,6 +2044,7 @@ fn warn_due(last: Option<u64>, now: u64) -> bool {
 pub fn take_current() -> Ended {
     sched::begin_user_exit();
     let current = current_thread();
+    current.mark_exiting();
     super::futex::release_user_sync(
         &current,
         current.process().live_threads.load(Ordering::SeqCst) > 1
@@ -2037,6 +2072,11 @@ pub fn take_current() -> Ended {
                 process.exit.lock().get_or_insert(UserExit::Signaled(sig));
             }
             state.record_exit();
+        } else {
+            // Non-last thread exit: reparent this thread's children to the oldest
+            // live sibling and deliver PR_SET_PDEATHSIG (dying process's signal
+            // lock is not held).
+            t.reparent_thread_exit(pid, thread.tid());
         }
         (unlinked, last)
     };
@@ -2552,6 +2592,102 @@ fn active(pid: u32) -> Option<Arc<Process>> {
         return None;
     }
     lookup(pid)
+}
+
+/// Public lookup of an active (non-init, live or unreaped zombie) process for
+/// procfs per-pid binding.
+pub fn lookup_active(pid: u32) -> Option<Arc<Process>> {
+    active(pid)
+}
+
+/// True if `proc` is still registered (live or unreaped zombie) in `PROCS`
+/// under its pid.
+pub fn is_active_process(proc: &Arc<Process>) -> bool {
+    let pid = proc.pid();
+    pid != INIT_PID && PROCS.lock().contains_arc(pid, proc)
+}
+
+/// Format `/proc/<pid>/comm` for the pinned process `proc`: the leader
+/// thread's raw comm bytes (up to 15 bytes before NUL) plus `\n`, or
+/// [`VfsError::Srch`] if the process has been reaped.
+pub fn try_process_comm(proc: &Arc<Process>) -> Result<Vec<u8>, VfsError> {
+    let pid = proc.pid();
+    let (comm, held) = {
+        let procs = PROCS.lock();
+        if pid == INIT_PID || !procs.contains_arc(pid, proc) {
+            return Err(VfsError::Srch);
+        }
+        if let Some(leader) = procs.lookup_thread(pid) {
+            let kernel = leader.scheduler_thread();
+            let comm = kernel.as_ref().map_or([0; 16], |k| k.comm());
+            (comm, Some((leader, kernel)))
+        } else {
+            (proc.exited_leader_comm.lock().unwrap_or([0; 16]), None)
+        }
+    };
+    drop(held);
+    let len = comm.iter().position(|&b| b == 0).unwrap_or(15);
+    let mut out = Vec::new();
+    out.try_reserve_exact(len + 1).map_err(|_| VfsError::NoMem)?;
+    out.extend_from_slice(&comm[..len]);
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// Write `/proc/<pid>/comm` for the pinned process `target` (Linux v6.12
+/// `comm_write`): `-ESRCH` if `target` has been reaped, `-EINVAL` if the
+/// caller is outside `target`'s thread group, otherwise updates the leader's
+/// raw comm (at most 15 bytes, stopping at NUL, keeping trailing newlines) and
+/// returns `buf.len()`.
+pub fn write_process_comm(target: &Arc<Process>, buf: &[u8]) -> Result<usize, VfsError> {
+    let pid = target.pid();
+    let caller = try_current_thread();
+    let mut result = Ok(buf.len());
+    let held = {
+        let procs = PROCS.lock();
+        if pid == INIT_PID || !procs.contains_arc(pid, target) {
+            result = Err(VfsError::Srch);
+            None
+        } else if !caller.as_ref().is_some_and(|c| Arc::ptr_eq(c.process(), target)) {
+            result = Err(VfsError::Inval);
+            None
+        } else if let Some(leader) = procs.lookup_thread(pid) {
+            let kernel = leader.scheduler_thread();
+            if let Some(kernel) = kernel.as_ref() {
+                kernel.set_comm(buf);
+            } else {
+                let end = buf.iter().take(15).position(|&b| b == 0).unwrap_or(buf.len().min(15));
+                let mut bytes = [0u8; 16];
+                bytes[..end].copy_from_slice(&buf[..end]);
+                *target.exited_leader_comm.lock() = Some(bytes);
+            }
+            Some((leader, kernel))
+        } else {
+            let end = buf.iter().take(15).position(|&b| b == 0).unwrap_or(buf.len().min(15));
+            let mut bytes = [0u8; 16];
+            bytes[..end].copy_from_slice(&buf[..end]);
+            *target.exited_leader_comm.lock() = Some(bytes);
+            None
+        }
+    };
+    drop(held);
+    drop(caller);
+    result
+}
+
+/// Snapshot all 16 rlimits for the pinned process `proc`, or
+/// [`VfsError::Srch`] if the process has been reaped.
+pub fn try_process_rlimits(proc: &Arc<Process>) -> Result<[(u64, u64); 16], VfsError> {
+    if !is_active_process(proc) {
+        return Err(VfsError::Srch);
+    }
+    Ok(proc.all_rlimits())
+}
+
+/// Override the PID allocator cursor in ktests to test deterministic PID reuse.
+#[cfg(feature = "ktest")]
+pub(crate) fn set_last_pid_for_ktest(last: u32) -> u32 {
+    PROCS.lock().set_last_pid_for_ktest(last)
 }
 
 /// Clone the `Arc<AddressSpace>` for `pid`, every lock released before returning.

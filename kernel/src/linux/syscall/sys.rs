@@ -204,6 +204,16 @@ pub(super) fn sys_sysinfo(info: UserPtr) -> u64 {
 pub(super) fn sys_prctl(option: i32, arg2: u64, _arg3: u64, _arg4: u64, _arg5: u64) -> u64 {
     finish((|| {
         match option {
+            1 => {
+                if arg2 > 64 {
+                    return Err(errno::EINVAL);
+                }
+                process::current_thread().set_pdeath_signal(arg2 as u32);
+            }
+            2 => {
+                let sig = process::current_thread().pdeath_signal() as i32;
+                user::copy_to_user(arg2, &sig.to_ne_bytes()).map_err(|_| errno::EFAULT)?;
+            }
             15 => {
                 let mut bytes = [0; 16];
                 for (i, byte) in bytes[..15].iter_mut().enumerate() {

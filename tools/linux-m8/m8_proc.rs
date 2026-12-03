@@ -14,6 +14,7 @@
 mod common;
 mod exec;
 mod futex;
+mod pdeath_procfs;
 mod sessions;
 mod signal_waits;
 mod signals;
@@ -83,6 +84,8 @@ pub extern "C" fn main(argc: c_int, argv: *const *const u8) -> c_int {
         [_, b"signal-wait", b"eintr"] => signals::wait(false),
         [_, b"signal-kill", pid] => signals::kill(pid),
         [_, b"ucontext-recovery"] => signals::ucontext_recovery(),
+        [_, b"pdeath-procfs"] => pdeath_procfs::run(),
+        [_, b"pdeath-exec-child"] => pdeath_procfs::exec_child(),
         _ => {
             say!("{USAGE}");
             common::USAGE_EXIT

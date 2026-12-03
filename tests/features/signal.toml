@@ -67,3 +67,8 @@ tests = ["cargo:lumen-signal", "ktest:lumen_kernel::linux::process::timer::user_
 name = "Pending timer remainder, refused one-shots, sleeping delivery and private exec cleanup"
 milestone = "M8"
 tests = ["cargo:lumen-signal", "ktest:lumen_kernel::linux::process::timer::pending_timer_remainder_preserves_delivery_accounting", "ktest:lumen_kernel::linux::process::timer::refused_oneshot_expiry_reports_loss", "ktest:lumen_kernel::linux::process::timer::sleeping_timer_waiter_accounts_overruns_on_resume", "ktest:lumen_kernel::linux::process::timer::exec_discards_private_timer_and_retains_user_siginfo"]
+
+[[feature]]
+name = "Wave A prctl(PR_SET_PDEATHSIG/PR_GET_PDEATHSIG) and per-hop parent-death signal delivery (#628): per-thread atomic setting cleared on fork and preserved across execve, lumen-proc creator-tid tracking and zero-alloc re-keying on non-last thread exit, non-leader exec and process exit, SEND_SIG_NOINFO (SI_USER, si_pid = tgid) to the child thread group"
+milestone = "post-M10"
+tests = ["cargo:lumen-proc", "scenario:test_linux_proc::test_pdeathsig_and_procfs"]

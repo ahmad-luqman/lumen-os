@@ -2937,6 +2937,7 @@ def test_make_rootfs_dev_rebuilds_after_a_lock_or_stager_change(tmp_path, newer)
                         "timers",
                         "post_m10",
                         "m8_post_m10",
+                        "pdeath_procfs",
                         *M8_PROGRAMS,
                     )
                 ),

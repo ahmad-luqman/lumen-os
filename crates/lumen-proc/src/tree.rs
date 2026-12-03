@@ -44,6 +44,9 @@ pub(crate) struct Proc {
     /// `None` for a root: a process the kernel started itself (init and
     /// other roots), or one whose parent exited without a reaper.
     pub(crate) parent: Option<u32>,
+    /// The thread in `parent` that created or adopted this process, for
+    /// `PR_SET_PDEATHSIG`: `None` for roots and children of [`INIT_PID`].
+    pub(crate) creator: Option<u32>,
     /// In Linux's children-list order: each child appended when forked or
     /// adopted (a dead parent's children appended in their order).
     pub(crate) children: Vec<u32>,
@@ -154,7 +157,7 @@ impl ProcTree {
         if self.is_busy(INIT_PID) {
             return Err(SpawnInitError::NumberBusy);
         }
-        self.insert(INIT_PID, None, INIT_PID, INIT_PID, rusage_slot);
+        self.insert(INIT_PID, None, None, INIT_PID, INIT_PID, rusage_slot);
         Ok(())
     }
 
@@ -164,13 +167,15 @@ impl ProcTree {
     /// [`NoFreePid`] when no pid is free. Allocates infallibly.
     pub fn spawn_root(&mut self, rusage_slot: RusageSlot) -> Result<u32, NoFreePid> {
         let pid = self.alloc_pid().map_err(|_| NoFreePid)?;
-        self.insert(pid, None, pid, pid, rusage_slot);
+        self.insert(pid, None, None, pid, pid, rusage_slot);
         Ok(pid)
     }
 
     /// `fork`: a new child of `parent`, last in its children list, in its
     /// group and session, running, not exec'd, taking its `rusage_slot`
-    /// until it leaves the tree.
+    /// until it leaves the tree. The creating thread defaults to `parent`'s
+    /// leader (`None` for [`INIT_PID`], which has no user threads); use
+    /// [`ProcTree::fork_by`] when a specific thread (leader or sibling) forks.
     ///
     /// [`Bug::NotLive`] if `parent` isn't live; `ENOMEM` if room for the
     /// child in the parent's children list can't be reserved; `EAGAIN` when
@@ -178,16 +183,85 @@ impl ProcTree {
     /// fallible reservation, allocates infallibly (the process's node and
     /// its two index entries).
     pub fn fork(&mut self, parent: u32, rusage_slot: RusageSlot) -> Result<u32, Error> {
+        self.fork_with_creator(parent, (parent != INIT_PID).then_some(parent), rusage_slot)
+    }
+
+    /// Like [`ProcTree::fork`], recording `creator` (either `parent` itself
+    /// for its leader or one of `parent`'s added tids) as the creating thread
+    /// for `PR_SET_PDEATHSIG`.
+    ///
+    /// [`Bug::NotLive`] if `parent` isn't live; [`Bug::NotThread`] if `parent`
+    /// is [`INIT_PID`] or `creator` is neither `parent` nor one of `parent`'s
+    /// added threads.
+    pub fn fork_by(&mut self, parent: u32, creator: u32, rusage_slot: RusageSlot) -> Result<u32, Error> {
+        self.live(parent, Role::Parent)?;
+        if !self.is_process_tid(parent, creator) {
+            return Err(Bug::NotThread { pid: parent, tid: creator }.into());
+        }
+        self.fork_with_creator(parent, Some(creator), rusage_slot)
+    }
+
+    fn fork_with_creator(&mut self, parent: u32, creator: Option<u32>, rusage_slot: RusageSlot) -> Result<u32, Error> {
         let (pgid, sid) = {
             let p = self.live(parent, Role::Parent)?;
             (p.pgid, p.sid)
         };
         self.proc_mut(parent).children.try_reserve(1).map_err(|_| Errno::NoMem)?;
         let pid = self.alloc_pid()?;
-        self.insert(pid, Some(parent), pgid, sid, rusage_slot);
+        self.insert(pid, Some(parent), creator, pgid, sid, rusage_slot);
         // No allocation: the room was reserved above.
         self.proc_mut(parent).children.push(pid);
         Ok(pid)
+    }
+
+    /// Re-key the next child of `pid` (scanning `children(pid)` from `start`)
+    /// whose creator is `Some(from_tid)` to `to_tid`, returning
+    /// `Some((child_pid, next_start))` or `None` when none remains.
+    ///
+    /// Used on a non-last thread's exit (handing its children to the oldest
+    /// live sibling, or `None` when every remaining thread is already exiting)
+    /// and on a non-leader's `execve` (`to_tid = Some(pid)`). Neither
+    /// allocates nor frees.
+    pub fn rekey_creator_next(
+        &mut self,
+        pid: u32,
+        from_tid: u32,
+        to_tid: Option<u32>,
+        start: usize,
+    ) -> Result<Option<(u32, usize)>, Error> {
+        self.live(pid, Role::Caller)?;
+        if let Some(to) = to_tid
+            && !self.is_process_tid(pid, to)
+        {
+            return Err(Bug::NotThread { pid, tid: to }.into());
+        }
+        let len = self.proc(pid).children.len();
+        for i in start..len {
+            let c = self.proc(pid).children[i];
+            if self.proc(c).creator == Some(from_tid) {
+                self.proc_mut(c).creator = to_tid;
+                return Ok(Some((c, i + 1)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Re-key every child of `pid` whose creator is `Some(from_tid)` to
+    /// `to_tid` in children-list order, invoking `on_child(child_pid)` for
+    /// each matched child. Neither allocates nor frees.
+    pub fn rekey_creator(
+        &mut self,
+        pid: u32,
+        from_tid: u32,
+        to_tid: Option<u32>,
+        mut on_child: impl FnMut(u32),
+    ) -> Result<(), Error> {
+        let mut idx = 0;
+        while let Some((child, next)) = self.rekey_creator_next(pid, from_tid, to_tid, idx)? {
+            idx = next;
+            on_child(child);
+        }
+        Ok(())
     }
 
     /// `execve` by `pid` succeeded: from now on its parent's `setpgid` on it
@@ -419,6 +493,13 @@ impl ProcTree {
         self.procs.get(&pid).map(|p| p.parent)
     }
 
+    /// The tid in `pid`'s parent that created (or adopted) `pid`:
+    /// `Some(Some(tid))` for a child of a user process, `Some(None)` for a
+    /// root or a child of [`INIT_PID`], `None` if `pid` isn't in the tree.
+    pub fn creator(&self, pid: u32) -> Option<Option<u32>> {
+        self.procs.get(&pid).map(|p| p.creator)
+    }
+
     /// `pid`'s children in children-list order (empty if it isn't in the tree).
     pub fn children(&self, pid: u32) -> &[u32] {
         self.procs.get(&pid).map_or(&[], |p| &p.children)
@@ -564,12 +645,27 @@ impl ProcTree {
         Ok(pid)
     }
 
-    fn insert(&mut self, pid: u32, parent: Option<u32>, pgid: u32, sid: u32, rusage_slot: RusageSlot) {
+    /// Whether `tid` is a valid thread id of non-init process `pid` (either
+    /// its leader `pid` or one of its added threads).
+    fn is_process_tid(&self, pid: u32, tid: u32) -> bool {
+        pid != INIT_PID && (tid == pid || self.tids.get(&tid) == Some(&pid))
+    }
+
+    fn insert(
+        &mut self,
+        pid: u32,
+        parent: Option<u32>,
+        creator: Option<u32>,
+        pgid: u32,
+        sid: u32,
+        rusage_slot: RusageSlot,
+    ) {
         let slot = rusage_slot.into_raw();
         self.procs.insert(
             pid,
             Proc {
                 parent,
+                creator,
                 children: Vec::new(),
                 pgid,
                 sid,
@@ -655,6 +751,13 @@ impl ProcTree {
         self.procs.get(&pid).map(|p| p.execed)
     }
 
+    /// Override the PID allocator's cursor so a test can deterministically
+    /// reuse a reaped PID; returns the previous cursor.
+    #[cfg(any(test, feature = "test-util"))]
+    pub fn set_last_pid_for_test(&mut self, last: u32) -> u32 {
+        self.pids.set_last(last)
+    }
+
     /// Checks every structural invariant, panicking on the first broken one
     /// (host tests, and the kernel's ktests through the `test-util`
     /// feature).
@@ -668,6 +771,9 @@ impl ProcTree {
             sessions.insert((p.sid, pid));
             let sid = *group_sid.entry(p.pgid).or_insert(p.sid);
             assert_eq!(sid, p.sid, "group {} spans sessions {sid} and {}", p.pgid, p.sid);
+            if p.parent.is_none() || p.parent == Some(INIT_PID) {
+                assert_eq!(p.creator, None, "{pid} without a user parent has creator {:?}", p.creator);
+            }
             if let Some(pp) = p.parent {
                 let parent = self.procs.get(&pp).expect("parent missing");
                 assert!(parent.state.is_live(), "{pid}'s parent {pp} is a zombie");

@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 use lumen_signal::Signal;
 
 use crate::tree::ProcState;
-use crate::{Bug, ExitError, ExitStatus, ProcTree, Role, RusageSlot};
+use crate::{Bug, ExitError, ExitStatus, INIT_PID, ProcTree, Role, RusageSlot};
 
 /// One thing the kernel must do after [`ProcTree::exit`]. Each carries only
 /// signals to send and slots to free: no further tree change is needed, and
@@ -305,8 +305,11 @@ impl ProcTree {
         let mut list = core::mem::take(&mut self.proc_mut(pid).children);
         match reaper {
             Some(r) => {
+                let new_creator = (r != INIT_PID).then_some(r);
                 for &c in &list {
-                    self.proc_mut(c).parent = Some(r);
+                    let child = self.proc_mut(c);
+                    child.parent = Some(r);
+                    child.creator = new_creator;
                 }
                 let start = self.proc(r).children.len();
                 // No allocation: the room was reserved above.
@@ -328,7 +331,9 @@ impl ProcTree {
                     }
                 }
                 for &c in &list[..n] {
-                    self.proc_mut(c).parent = None;
+                    let child = self.proc_mut(c);
+                    child.parent = None;
+                    child.creator = None;
                 }
                 list.drain(..n);
             }

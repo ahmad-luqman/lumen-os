@@ -625,7 +625,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `KernelFile::read_at`; regressions `procfs_meminfo_read_sequence_is_consistent`,
   `procfs_snapshot_budget_and_allocation_failure`, and
   `procfs_sysctl_reads_are_not_snapshots`; writable `sys/net/ipv4/ip_local_port_range` and
-  `sys/fs/inotify/{max_user_instances,max_queued_events,max_user_watches}` (#601), `self`, `<pid>/{exe,fd,gid_map,maps,mounts,ns/net,statm,status,uid_map}`, `cpuinfo`,
+  `sys/fs/inotify/{max_user_instances,max_queued_events,max_user_watches}` (#601), `filesystems` (#629: fixed 0444 list matching `/proc/mounts`), `self`, `<pid>/{comm,exe,fd,gid_map,limits,maps,mounts,ns/net,statm,status,uid_map}` (#629, #632: `comm` 0644 with kept exited-leader name and `comm_write` semantics; `limits` 0444 from live `Process::all_rlimits`; per-pid regular files bind `Weak<Process>` returning `-ESRCH` once reaped; per-`Procfs`-mount strong fixed singletons + section-9-leaf `Weak` inode cache keyed by `ProcKind` with pointer-equality PID-reuse isolation, `-ENOMEM` on insert failure, and ktest `procfs_pid_reuse_replaces_cached_inode_and_expires_old_weak`), `cpuinfo`,
   `meminfo` (#600/#529: owned-only `MemTotal`, clean/unpinned ext4
   `MemAvailable` (approximate, skips busy caches), Lumen pressure event counters (the 2 GiB gate checks fresh I/O-phase increments; failed-fault reclaim evicts clean pages only, with dirty writeback guarded by a 256-frame reserve), global `Dirty`/`Writeback`/`Shmem` page counters (including shared-anonymous
   object pages and tmpfs/memfd data in `Shmem`, unreclaimable without swap); ext4
@@ -678,7 +678,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   ascending-sorted supplementary gids refcount-bumped on read and shared on
   fork, kept on exec, #598), console state, `exit`, each written only through
   its owner methods such as `record_exit`), `UserThread` (a tid, its process,
-  `clear_child_tid`, robust list; held in the scheduler thread's
+  `clear_child_tid`, robust list, `pdeath_signal` atomic and `exiting` flag (#628); held in the scheduler thread's
   `UserThreadState::linux`, so a syscall finds it lock-free through
   `current_thread`/`current_process`), `KernelFile` (`id()` exposing
   `OpenFile::id` from `lumen_vfs::next_open_file_id`, combined `end_refs`
@@ -692,8 +692,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   vfork and thread clone validation, #380, #382), `process/table.rs`
   (`ProcTable` behind `PROCS`: lumen-proc's tree, processes by pid, threads
   by tid, `WaitResult`, `link_init`/`link_root`/`link_thread`/
-  `unlink_thread`/`exit_in_tree`/`wait`/`setsid`/`setpgid`/`getpgid`/
-  `getsid`/`priority`/`process_time`, `deliver_cpu_timers` (#599), `check_nproc` (fork and thread
+  `unlink_thread`/`exit_in_tree`/`reparent_thread_exit`/`wait`/`setsid`/`setpgid`/`getpgid`/
+  `getsid`/`priority`/`process_time` (#628: `PR_SET_PDEATHSIG`/`PR_GET_PDEATHSIG` in `sys.rs`, per-hop `reparent_thread_exit` and `exit_in_tree` delivery with `SEND_SIG_NOINFO`; #629: `exited_leader_comm` kept on `Process` for `/proc/<pid>/comm`), `deliver_cpu_timers` (#599), `check_nproc` (fork and thread
   clone against `RLIMIT_NPROC` through lumen-proc's `allows_new_task`,
   after `check_clone`; root not exempt; `nproc_task_count` the ktests'
   count, #435), `check` cross-checking them in the ktests), `process/files.rs` (`Files`: the 1024-slot FD table of
@@ -1332,7 +1332,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   call saying what it `released`: `FlockOutcome`, `RecordLockOutcome`,
   whose `WouldBlock` alone names the holder; `PosixWaitGraph`, who waits
   for whom, for `EDEADLK`, its search's `WaitSearch`),
-  `procfs` (`/proc`'s `ProcKind`s incl. `PidStatm` (#598) and `SysFs`/`SysInotify`/`InotifyLimit(InotifyLimit)`
+  `procfs` (`/proc`'s `ProcKind`s incl. `Filesystems` + `FILESYSTEMS_TEXT`, `PidComm`, `PidLimits` + `LIMIT_NAMES`/`write_pid_limits` (#629, #632), `PidStatm` (#598) and `SysFs`/`SysInotify`/`InotifyLimit(InotifyLimit)`
   plus `parse_proc_sysctl_int` (#601), their inode numbers, types, modes,
   `WritePolicy`, `INIT_NET_NS_NAME`, and `is_live` predicates (#549), `ProcFd`:
   an fd in `0..MAX_FDS`, `ProcFd::parse`, and `parse_canonical_u32`: one
@@ -1569,6 +1569,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Tcsetpgrp`, `PidRef`/`retain_pid` (#388), `pgrp_members`,
   `is_orphaned_pgrp`; a process's threads,
   `add_thread`/`remove_thread`/`threads`, their tids busy, #372;
+  creating-thread tracking `fork_by`/`creator`/`rekey_creator`/`rekey_creator_next` (#628);
   `nproc_task_count`, the tasks `RLIMIT_NPROC` counts, and
   `allows_new_task`, the soft-limit check, #435;
   `check_invariants` behind `test-util`), `WaitStatus` (`word`,
