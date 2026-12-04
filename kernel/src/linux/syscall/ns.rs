@@ -108,6 +108,7 @@ fn linkat(olddirfd: Dirfd, old: UserPtr, newdirfd: Dirfd, new: UserPtr, flags: A
     let old = UserPath::copy_in(old, flags.has_empty_path())?;
     let new = UserPath::copy_in(new, false)?;
     let held = if flags.has_empty_path()
+        && old.is_empty()
         && let Dirfd::Fd(fd) = olddirfd
     {
         let file = fd.file()?;

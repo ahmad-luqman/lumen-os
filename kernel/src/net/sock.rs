@@ -600,14 +600,16 @@ pub struct SockInode {
 impl SockInode {
     fn new(ino: Ino) -> Self {
         let now = time::realtime_timespec();
+        // Linux v6.12 sock_alloc: also applies to socketpair and accepted sockets.
+        let creds = crate::vfs::cred::current();
         Self {
             lock_id: next_lock_id(),
             ino,
             open_count: AtomicU32::new(0),
             meta: SleepMutex::new(SockMeta {
                 mode: 0o777,
-                uid: 0,
-                gid: 0,
+                uid: creds.uids().fs,
+                gid: creds.gids().fs,
                 atime: now,
                 mtime: now,
                 ctime: now,

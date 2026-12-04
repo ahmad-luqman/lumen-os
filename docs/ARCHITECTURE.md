@@ -8510,8 +8510,11 @@ call sites below.
   Both translate through the receiver's visible_id. User signal info, kernel
   SI_USER, SIGCHLD and waitid similarly report sender/child real uids through
   the receiving namespace.
-- `inotify_add_watch` requires read access. `linkat(AT_EMPTY_PATH)` allows
-  identical open credentials or CAP_DAC_READ_SEARCH, checking EBADF first.
+- `inotify_add_watch` requires read access. `linkat(AT_EMPTY_PATH)` with an
+  empty old path and an fd requires identical open credentials or
+  CAP_DAC_READ_SEARCH, checking EBADF first. A nonempty old path uses normal
+  resolution, ignoring the flag's descriptor credential check (and ignoring
+  olddirfd entirely for an absolute path).
 - Errno order: unknown namespace flags and NEWNS/NEWUSER with CLONE_FS give
   EINVAL before privilege errors; THREAD without SIGHAND and SIGHAND without
   VM also precede namespace EPERM. Unshare SYSVSEM is a no-op even with
@@ -8585,6 +8588,12 @@ original error is returned. Passing ownership into the filesystem create
 interfaces is a separate follow-up PR. Writable filesystems own set-ID
 removal in write/truncate/fallocate; the shared write-fault path retains
 remove_privs because it bypasses filesystem writes.
+Anonymous pipe and socket inodes take the creator's fsuid/fsgid directly in
+their constructors, before descriptor installation, as Linux's `get_pipe_inode`
+and `sock_alloc` do. This covers `pipe2`, `socket`, both `socketpair` ends and
+the new socket from `accept`/`accept4` (the accepting caller's IDs, not the
+listener's owner). Owners can chmod/chown these descriptors; a pipe's 0600
+mode permits its creator to reopen it through `/proc/self/fd/N`.
 
 **Rollout.** Kernel-launched `linux` commands start as root with full sets.
 Sandbox commands and processes that drop privilege exercise the enforcement

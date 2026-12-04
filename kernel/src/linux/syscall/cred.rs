@@ -207,6 +207,115 @@ mod tests {
     use lumen_cred::*;
 
     crate::ktest!(
+        fn credentials_anonymous_pipe_and_socket_creator_fsids() {
+            use super::super::{at, fd, meta, pipe, socket};
+            use crate::linux::net;
+            use lumen_vfs::OpenFlags;
+            process::in_test_process(|_| {
+                let base = process::KTEST_USER_VA;
+                // Keep a root-owned listener across both credential changes:
+                // accept must use the accepting caller, not the listener owner.
+                let listener = socket::sys_socket(net::AF_UNIX as i32, net::SOCK_STREAM as i32, 0);
+                kassert!((listener as i64) >= 0);
+                let name = b"\x01\x00\x00cred-owner-accept";
+                crate::user::copy_to_user(base + 512, name).map_err(|_| "address")?;
+                kassert_eq!(socket::sys_bind(at::reg(listener), at::reg(base + 512), name.len() as i32), 0);
+                kassert_eq!(socket::sys_listen(at::reg(listener), 2), 0);
+                // First exercise an unprivileged owner, then distinguish fs IDs
+                // from real/effective IDs and from each other.
+                for (creds, uid, gid) in [
+                    (Creds::sandbox(1000, 1000, 0).map_err(|_| "sandbox")?, 1000, 1000),
+                    (Creds::root().setfsgid(2000).1.setfsuid(1000).1, 1000, 2000),
+                ] {
+                    kassert_eq!(change(|_| Ok(creds.clone())), 0);
+                    let check = |number: u64| -> Result<(), &'static str> {
+                        kassert!((number as i64) >= 0);
+                        kassert_eq!(fd::sys_fstat(at::reg(number), at::reg(base + 256)), 0);
+                        // SAFETY: Linux stat contains only integers with explicit
+                        // padding fields; every bit pattern is valid.
+                        let st = unsafe { super::super::copy_pod_from_user::<general::stat>(base + 256) }
+                            .map_err(|_| "stat")?;
+                        kassert_eq!((st.st_uid, st.st_gid), (uid, gid));
+                        kassert_eq!(meta::sys_fchmod(at::reg(number), at::reg(0o600)), 0);
+                        kassert_eq!(meta::sys_fchown(at::reg(number), uid, gid), 0);
+                        Ok(())
+                    };
+                    kassert_eq!(pipe::sys_pipe2(at::reg(base), OpenFlags::from_bits(0)), 0);
+                    // SAFETY: two i32s have no padding and all bit patterns are valid.
+                    let ends =
+                        unsafe { super::super::copy_pod_from_user::<[i32; 2]>(base) }.map_err(|_| "pipe ends")?;
+                    for end in ends {
+                        check(end as u64)?;
+                    }
+                    let path = alloc::format!("/proc/self/fd/{}\0", ends[0]);
+                    crate::user::copy_to_user(base + 64, path.as_bytes()).map_err(|_| "procfd path")?;
+                    let reopened =
+                        fd::sys_open(at::reg(base + 64), OpenFlags::from_bits(general::O_RDONLY), at::reg(0));
+                    kassert!((reopened as i64) >= 0);
+                    kassert_eq!(fd::sys_close(at::reg(reopened)), 0);
+                    for end in ends {
+                        kassert_eq!(fd::sys_close(at::reg(end as u64)), 0);
+                    }
+                    let client = socket::sys_socket(net::AF_UNIX as i32, net::SOCK_STREAM as i32, 0);
+                    check(client)?;
+                    kassert_eq!(socket::sys_connect(at::reg(client), at::reg(base + 512), name.len() as i32), 0);
+                    let accepted = socket::sys_accept(at::reg(listener), at::reg(0), at::reg(0));
+                    check(accepted)?;
+                    kassert_eq!(fd::sys_close(at::reg(accepted)), 0);
+                    kassert_eq!(fd::sys_close(at::reg(client)), 0);
+                    kassert_eq!(
+                        socket::sys_socketpair(net::AF_UNIX as i32, net::SOCK_STREAM as i32, 0, at::reg(base)),
+                        0
+                    );
+                    // SAFETY: two i32s have no padding and all bit patterns are valid.
+                    let pair =
+                        unsafe { super::super::copy_pod_from_user::<[i32; 2]>(base) }.map_err(|_| "socket pair")?;
+                    for end in pair {
+                        check(end as u64)?;
+                        kassert_eq!(fd::sys_close(at::reg(end as u64)), 0);
+                    }
+                }
+                kassert_eq!(fd::sys_close(at::reg(listener)), 0);
+                Ok(())
+            })?
+        }
+    );
+
+    crate::ktest!(
+        fn credentials_linkat_nonempty_path_ignores_empty_path_flag() {
+            use super::super::{at, ns};
+            process::in_test_process(|_| {
+                let base = process::KTEST_USER_VA;
+                let source = b"/tmp/cred-link-nonempty-source";
+                let dest = b"/tmp/cred-link-nonempty-dest";
+                let file = process::open_kernel_file(source, general::O_CREAT, 0o600).map_err(|_| "source")?;
+                let ino = file.inode().ino();
+                crate::user::copy_to_user(base, b"/tmp/cred-link-nonempty-source\0").map_err(|_| "old path")?;
+                crate::user::copy_to_user(base + 64, b"/tmp/cred-link-nonempty-dest\0").map_err(|_| "new path")?;
+                kassert_eq!(
+                    ns::sys_linkat(
+                        at::reg(u64::MAX),
+                        at::reg(base),
+                        at::reg((-100i64) as u64),
+                        at::reg(base + 64),
+                        at::reg(u64::from(general::AT_EMPTY_PATH))
+                    ),
+                    0
+                );
+                let linked = process::open_kernel_file(dest, general::O_RDONLY, 0).map_err(|_| "dest")?;
+                kassert_eq!(linked.inode().ino(), ino);
+                kassert_eq!(file.inode().stat().map_err(|_| "nlink")?.nlink, 2);
+                drop(linked);
+                drop(file);
+                for path in [dest.as_slice(), source.as_slice()] {
+                    lumen_vfs::ops::unlink_at(crate::vfs::tables(), None, path, false).map_err(|_| "unlink")?;
+                }
+                Ok(())
+            })?
+        }
+    );
+
+    crate::ktest!(
         fn credentials_linkat_open_creds_noexec_and_readonly_order() {
             use super::super::{at, meta, ns, stat};
             use lumen_vfs::{VfsCacheOps, mount::MountPolicy};

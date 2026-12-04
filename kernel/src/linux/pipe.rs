@@ -1241,6 +1241,8 @@ pub struct PipeInode {
 impl PipeInode {
     fn new(ino: Ino, pipe: Arc<PipeObject>) -> Self {
         let now = time::realtime_timespec();
+        // Linux v6.12 get_pipe_inode: ownership belongs to the creator's fs IDs.
+        let creds = crate::vfs::cred::current();
         Self {
             lock_id: next_lock_id(),
             ino,
@@ -1248,8 +1250,8 @@ impl PipeInode {
             open_count: AtomicU32::new(0),
             meta: SleepMutex::new(PipeMeta {
                 mode: 0o600,
-                uid: 0,
-                gid: 0,
+                uid: creds.uids().fs,
+                gid: creds.gids().fs,
                 atime: now,
                 mtime: now,
                 ctime: now,
