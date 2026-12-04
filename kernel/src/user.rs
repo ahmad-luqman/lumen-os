@@ -1024,6 +1024,11 @@ fn spawn_ring3_with_hooks(
     let result_slot: ResultSlot = Arc::new(SpinLock::new(None));
     let out = result_slot.clone();
     let pinned = allow_test_syscalls || dr0_target.is_some();
+    // Snapshot on the spawning thread: the PTY slave belongs to its fsuid,
+    // and the new scheduler thread has no Linux credentials until registered.
+    let pty_creds = matches!(io, ConsoleIo::Pty(_)).then(crate::vfs::cred::current);
+    let no_new_privs = crate::linux::process::try_current_thread()
+        .is_some_and(|thread| thread.process().no_new_privs.load(Ordering::Acquire));
     let run = move || {
         let pty = match &io {
             ConsoleIo::Pty(tty) => Some(Arc::clone(tty)),
@@ -1034,6 +1039,13 @@ fn spawn_ring3_with_hooks(
             console.activate();
         }
         let setup: Result<(), &'static str> = (|| {
+            if let Some(creds) = &pty_creds {
+                let process = crate::linux::process::current_process();
+                process
+                    .update_creds(|_| Ok((creds.as_ref().clone(), ())))
+                    .map_err(|_| "cannot inherit PTY credentials")?;
+                process.no_new_privs.store(no_new_privs, Ordering::Release);
+            }
             if let Some(tty) = &pty {
                 tty.acquire_leader().map_err(|_| "cannot acquire controlling PTY")?;
                 tty.unlock_slave();

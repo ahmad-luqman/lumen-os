@@ -74,6 +74,7 @@
 //! `debug` level.
 
 mod at;
+pub(crate) mod cred;
 mod dir;
 mod epoll;
 mod evfd;
@@ -425,8 +426,20 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
             frame.rax = dir::sys_getcwd(reg(frame.rdi), reg(frame.rsi));
             SyscallReturn::Sysret
         }
-        Ok(general::__NR_getuid | general::__NR_getgid | general::__NR_geteuid | general::__NR_getegid) => {
-            frame.rax = 0;
+        Ok(general::__NR_getuid) => {
+            frame.rax = cred::sys_getuid();
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_getgid) => {
+            frame.rax = cred::sys_getgid();
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_geteuid) => {
+            frame.rax = cred::sys_geteuid();
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_getegid) => {
+            frame.rax = cred::sys_getegid();
             SyscallReturn::Sysret
         }
         Ok(general::__NR_getppid) => task::sys_getppid(frame),
@@ -883,6 +896,38 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
         }
         Ok(general::__NR_getcpu) => {
             frame.rax = sys::sys_getcpu(reg(frame.rdi), reg(frame.rsi), reg(frame.rdx));
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_unshare) => {
+            frame.rax = cred::sys_unshare(frame.rdi as u32);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setns) => {
+            frame.rax = cred::sys_setns(reg(frame.rdi), frame.rsi as u32);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setuid) => {
+            frame.rax = cred::sys_setuid(frame.rdi as u32);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setgid) => {
+            frame.rax = cred::sys_setgid(frame.rdi as u32);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setreuid) => {
+            frame.rax = cred::sys_setreuid(frame.rdi as u32, frame.rsi as u32);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setregid) => {
+            frame.rax = cred::sys_setregid(frame.rdi as u32, frame.rsi as u32);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setresuid) => {
+            frame.rax = cred::sys_setresuid(frame.rdi as u32, frame.rsi as u32, frame.rdx as u32);
+            SyscallReturn::Sysret
+        }
+        Ok(general::__NR_setresgid) => {
+            frame.rax = cred::sys_setresgid(frame.rdi as u32, frame.rsi as u32, frame.rdx as u32);
             SyscallReturn::Sysret
         }
         Ok(general::__NR_setfsuid) => {
@@ -1454,12 +1499,11 @@ crate::ktest!(
 crate::ktest!(
     fn m10_stubs_return_enosys() {
         use crate::linux::M10_SYSCALLS;
-        // `table` pins M10_SYSCALLS until M10 ends. `stubbed` lists the numbers
+        // `setgroups` moved to M11_SYSCALLS (#653). This pins the remaining M10 rows. `stubbed` lists the numbers
         // still answered by a stub; each B/C issue removes its numbers from
         // `stubbed` only.
         let table = [
-            25, 97, 115, 116, 149, 150, 151, 152, 160, 253, 254, 255, 275, 276, 278, 285, 294, 295, 296, 319, 325, 327,
-            328,
+            25, 97, 115, 149, 150, 151, 152, 160, 253, 254, 255, 275, 276, 278, 285, 294, 295, 296, 319, 325, 327, 328,
         ];
         crate::kassert!(M10_SYSCALLS.iter().map(|&(nr, _)| nr).eq(table));
         let stubbed: [u32; 0] = [];

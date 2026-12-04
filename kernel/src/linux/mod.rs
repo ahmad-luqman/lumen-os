@@ -14,6 +14,7 @@ mod init;
 pub mod modules;
 pub mod pipe;
 pub mod process;
+pub mod sandbox;
 pub mod signal;
 pub mod syscall;
 
@@ -205,8 +206,6 @@ pub const M8_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_setpgid, "setpgid"),
     (general::__NR_setsid, "setsid"),
     (general::__NR_getpgid, "getpgid"),
-    (general::__NR_setfsuid, "setfsuid"),
-    (general::__NR_setfsgid, "setfsgid"),
     (general::__NR_getsid, "getsid"),
     (general::__NR_rt_sigpending, "rt_sigpending"),
     (general::__NR_rt_sigtimedwait, "rt_sigtimedwait"),
@@ -218,7 +217,6 @@ pub const M8_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_fstatfs, "fstatfs"),
     (general::__NR_getpriority, "getpriority"),
     (general::__NR_setpriority, "setpriority"),
-    (general::__NR_prctl, "prctl"),
     (general::__NR_tkill, "tkill"),
     (general::__NR_futex, "futex"),
     (general::__NR_sched_setaffinity, "sched_setaffinity"),
@@ -270,8 +268,6 @@ pub const M9_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_getsockopt, "getsockopt"),
     (general::__NR_getresuid, "getresuid"),
     (general::__NR_getresgid, "getresgid"),
-    (general::__NR_capget, "capget"),
-    (general::__NR_capset, "capset"),
     (general::__NR_epoll_create, "epoll_create"),
     (general::__NR_epoll_wait, "epoll_wait"),
     (general::__NR_epoll_ctl, "epoll_ctl"),
@@ -295,7 +291,6 @@ pub const M10_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_mremap, "mremap"),                       // B1 (#596)
     (general::__NR_getrlimit, "getrlimit"),                 // B3 (#598)
     (general::__NR_getgroups, "getgroups"),                 // B3 (#598)
-    (general::__NR_setgroups, "setgroups"),                 // B3 (#598)
     (general::__NR_mlock, "mlock"),                         // B1 (#596)
     (general::__NR_munlock, "munlock"),                     // B1 (#596)
     (general::__NR_mlockall, "mlockall"),                   // B1 (#596)
@@ -336,6 +331,24 @@ pub const POST_M10_SYSCALLS: &[(u32, &str)] = &[
     (general::__NR_close_range, "close_range"),                       // (#640)
 ];
 
+/// M11 S1 credential and namespace calls, including previously stubbed adapters.
+pub const M11_SYSCALLS: &[(u32, &str)] = &[
+    (general::__NR_setuid, "setuid"),
+    (general::__NR_setgid, "setgid"),
+    (general::__NR_setreuid, "setreuid"),
+    (general::__NR_setregid, "setregid"),
+    (general::__NR_setresuid, "setresuid"),
+    (general::__NR_setresgid, "setresgid"),
+    (general::__NR_setfsuid, "setfsuid"),
+    (general::__NR_setfsgid, "setfsgid"),
+    (general::__NR_capget, "capget"),
+    (general::__NR_capset, "capset"),
+    (general::__NR_setgroups, "setgroups"),
+    (general::__NR_prctl, "prctl"),
+    (general::__NR_unshare, "unshare"),
+    (general::__NR_setns, "setns"),
+];
+
 /// The syscalls ARCHITECTURE section 8 leaves `-ENOSYS` by decision (M8–M10),
 /// named for logs only; kept equal to syscalls.py's ENOSYS_BY_DECISION by
 /// test_m10_table_covers_the_census.
@@ -367,6 +380,7 @@ fn table_syscall_name(nr: u32) -> Option<&'static str> {
         .chain(M9_SYSCALLS)
         .chain(M10_SYSCALLS)
         .chain(POST_M10_SYSCALLS)
+        .chain(M11_SYSCALLS)
         .find_map(|&(num, name)| (num == nr).then_some(name))
 }
 
@@ -426,12 +440,13 @@ pub fn log_abi_summary() {
     let mods = modules::list();
     log::debug!(
         target: "linux",
-        "abi: {} M6 syscalls, {} M7, {} M8, {} M9, {} M10, {} post-M10 (#{uname_nr} {uname_name}: {} {} {}, -ENOSYS={}), {} boot module(s)",
+        "abi: {} M6 syscalls, {} M7, {} M8, {} M9, {} M10, {} M11, {} post-M10 (#{uname_nr} {uname_name}: {} {} {}, -ENOSYS={}), {} boot module(s)",
         M6_SYSCALLS.len(),
         M7_SYSCALLS.len(),
         M8_SYSCALLS.len(),
         M9_SYSCALLS.len(),
         M10_SYSCALLS.len(),
+        M11_SYSCALLS.len(),
         POST_M10_SYSCALLS.len(),
         read_uts_field(&uts.sysname),
         read_uts_field(&uts.release),
@@ -1021,8 +1036,6 @@ crate::ktest!(
             (109, "setpgid"),
             (112, "setsid"),
             (121, "getpgid"),
-            (122, "setfsuid"),
-            (123, "setfsgid"),
             (124, "getsid"),
             (127, "rt_sigpending"),
             (128, "rt_sigtimedwait"),
@@ -1034,7 +1047,6 @@ crate::ktest!(
             (138, "fstatfs"),
             (140, "getpriority"),
             (141, "setpriority"),
-            (157, "prctl"),
             (200, "tkill"),
             (202, "futex"),
             (203, "sched_setaffinity"),
@@ -1059,7 +1071,7 @@ crate::ktest!(
             (297, "rt_tgsigqueueinfo"),
             (309, "getcpu"),
         ];
-        crate::kassert_eq!(M8_SYSCALLS.len(), 60);
+        crate::kassert_eq!(M8_SYSCALLS.len(), 57);
         crate::kassert_eq!(m8_rows.len(), M8_SYSCALLS.len());
         for &(nr, name) in m6_rows {
             crate::kassert_eq!(tables_of(nr), (true, false, false, false));
@@ -1448,8 +1460,6 @@ crate::ktest!(
             (55, "getsockopt"),
             (118, "getresuid"),
             (120, "getresgid"),
-            (125, "capget"),
-            (126, "capset"),
             (213, "epoll_create"),
             (232, "epoll_wait"),
             (233, "epoll_ctl"),
@@ -1466,7 +1476,7 @@ crate::ktest!(
             (326, "copy_file_range"),
             (441, "epoll_pwait2"),
         ];
-        crate::kassert_eq!(M9_SYSCALLS.len(), 36);
+        crate::kassert_eq!(M9_SYSCALLS.len(), 34);
         crate::kassert_eq!(m9_rows.len(), M9_SYSCALLS.len());
         crate::kassert_eq!(tables_of(228), (true, false, false, false));
         crate::kassert_eq!(table_syscall_name(228), Some("clock_gettime"));

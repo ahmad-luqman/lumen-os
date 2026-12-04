@@ -243,6 +243,7 @@ tests = [
     "scenario:test_gui::test_terminal_window_runs_shell",
     "scenario:test_gui::test_pty_window_runs_ash_and_resizes",
     "ktest:lumen_kernel::termwin::pty_spawn_sets_stdio_session_and_ctty",
+    "ktest:lumen_kernel::termwin::pty_spawn_inherits_credentials_and_can_reopen_slave",
     "ktest:lumen_kernel::termwin::pty_spawn_shares_stdio_description_and_releases_refs_on_exit",
     "ktest:lumen_kernel::termwin::pty_resize_sends_one_sigwinch_on_change_only",
     "ktest:lumen_kernel::termwin::ui_tree_answers_while_pty_master_is_full",

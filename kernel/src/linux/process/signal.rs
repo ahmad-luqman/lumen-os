@@ -191,11 +191,16 @@ impl Rlimits {
     ///
     /// Enforces `hard <= MAX_FDS` (`EPERM`, matching Linux's `sysctl_nr_open`
     /// ceiling) on `RLIMIT_NOFILE` writes and refuses raising the hard limit
-    /// unless `is_root` (`CAP_SYS_RESOURCE`, `EPERM`).
-    pub(super) fn exchange(&mut self, kind: RlimitKind, new: Option<Rlimit>, is_root: bool) -> Result<Rlimit, u32> {
+    /// unless `can_raise_limit` (`CAP_SYS_RESOURCE`, `EPERM`).
+    pub(super) fn exchange(
+        &mut self,
+        kind: RlimitKind,
+        new: Option<Rlimit>,
+        can_raise_limit: bool,
+    ) -> Result<Rlimit, u32> {
         let old = self.slots[kind.index()];
         if let Some(new) = new {
-            if !is_root && new.hard > old.hard {
+            if !can_raise_limit && new.hard > old.hard {
                 return Err(errno::EPERM);
             }
             if kind == RlimitKind::Nofile && new.hard > lumen_vfs::MAX_FDS as u64 {
@@ -554,8 +559,13 @@ impl SignalState {
         t.saved_mask = None;
         self.set_blocked(tid, mask);
     }
-    pub(super) fn send(&mut self, tid: Option<u32>, info: SigInfo, sender: SenderClass) -> Result<(), u32> {
-        self.send_result(tid, info, sender, None).map(|_| ())
+    /// Trusted delivery after permission checking, or from a privileged kernel sender.
+    pub(super) fn send_thread_privileged(&mut self, tid: u32, info: SigInfo, sender: SenderClass) -> Result<(), u32> {
+        self.send_result(Some(tid), info, sender, None).map(|_| ())
+    }
+    /// Trusted process-directed counterpart of send_thread_privileged.
+    pub(super) fn send_process_privileged(&mut self, info: SigInfo, sender: SenderClass) -> Result<(), u32> {
+        self.send_result(None, info, sender, None).map(|_| ())
     }
     pub(super) fn send_result(
         &mut self,
@@ -630,7 +640,7 @@ impl SignalState {
             self.threads.get_mut(&tid).expect("current signal tid").fault = fault;
         }
         debug_assert!(!sig.is_realtime());
-        self.send(Some(tid), info, SenderClass::SiUser).expect("standard forced signal");
+        self.send_thread_privileged(tid, info, SenderClass::SiUser).expect("standard forced signal");
     }
     fn force_frame_failure(
         &mut self,
@@ -971,30 +981,33 @@ pub fn current_pending() -> SigSet {
 }
 
 /// Build Linux `SEND_SIG_NOINFO` siginfo (`si_code = SI_USER`, `si_pid = pid`,
-/// `si_uid = 0`, as `send_sig` / `group_send_sig_info(..., SEND_SIG_NOINFO)` produce).
-pub(super) fn user_noinfo_siginfo(sig: Signal, pid: u32) -> SigInfo {
+/// `si_uid = sender real uid`, as `send_sig` / `group_send_sig_info(..., SEND_SIG_NOINFO)` produce).
+pub(super) fn user_noinfo_siginfo(sig: Signal, pid: u32, uid: u32) -> SigInfo {
     let mut bytes = [0; 128];
     bytes[8..12].copy_from_slice(&(general::SI_USER as i32).to_le_bytes());
     bytes[16..20].copy_from_slice(&pid.to_le_bytes());
-    // Lumen currently has only uid 0, as sys_kill's sender_info does.
+    bytes[20..24].copy_from_slice(&uid.to_le_bytes());
     SigInfo::from_user(sig, bytes)
 }
 
 /// Build Linux `SEND_SIG_NOINFO` siginfo for a standard signal.
-fn self_siginfo(sig: Signal, pid: u32) -> SigInfo {
+fn self_siginfo(sig: Signal, pid: u32, uid: u32) -> SigInfo {
     debug_assert!(!sig.is_realtime());
-    user_noinfo_siginfo(sig, pid)
+    user_noinfo_siginfo(sig, pid, uid)
 }
 
 /// Queue a standard signal on the calling thread (`SIGPIPE` from `pipe_write`),
 /// honouring `SIG_IGN` and the thread's blocked mask (Linux `send_sig`).
 pub fn send_current_signal(sig: Signal) {
     let me = current_thread();
-    let info = self_siginfo(sig, me.process().pid());
+    let info = visible_siginfo(
+        self_siginfo(sig, me.process().pid(), crate::vfs::cred::current().uids().real),
+        &me.process().creds(),
+    );
     me.process()
         .signal
         .lock()
-        .send(Some(me.tid()), info, SenderClass::SiUser)
+        .send_thread_privileged(me.tid(), info, SenderClass::SiUser)
         .expect("current thread is linked and standard signals cannot exhaust the queue");
 }
 
@@ -1003,8 +1016,11 @@ pub fn send_current_signal(sig: Signal) {
 /// `send_sig_info(SEND_SIG_NOINFO)` -> `do_send_sig_info(..., PIDTYPE_TGID)`).
 pub fn send_current_process_signal(sig: Signal) {
     let me = current_process();
-    let info = self_siginfo(sig, me.pid());
-    me.signal.lock().send(None, info, SenderClass::SiUser).expect("process-directed standard signal cannot fail");
+    let info = visible_siginfo(self_siginfo(sig, me.pid(), crate::vfs::cred::current().uids().real), &me.creds());
+    me.signal
+        .lock()
+        .send_process_privileged(info, SenderClass::SiUser)
+        .expect("process-directed standard signal cannot fail");
 }
 
 crate::ktest!(
@@ -1227,7 +1243,7 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         let mut state = one_thread_state();
         state.group_stop = Some(GroupStop { generation: 1, signal: Signal::STOP, remaining: 0 });
-        state.send(Some(9), SigInfo::new(Signal::TERM, 0), SenderClass::Other).map_err(|_| "send TERM")?;
+        state.send_thread_privileged(9, SigInfo::new(Signal::TERM, 0), SenderClass::Other).map_err(|_| "send TERM")?;
         kassert!(!state.ending());
         let slot = state.thread(9).unwrap().slot;
         kassert!(state.pending.pending(slot).unwrap().contains(Signal::TERM));
@@ -1237,7 +1253,7 @@ crate::ktest!(
         kassert_eq!(state.fatal_signal(), None); // exit step 1 records the decision
         let mut state = one_thread_state();
         state.group_stop = Some(GroupStop { generation: 1, signal: Signal::STOP, remaining: 0 });
-        state.send(Some(9), SigInfo::new(Signal::KILL, 0), SenderClass::Other).map_err(|_| "send KILL")?;
+        state.send_thread_privileged(9, SigInfo::new(Signal::KILL, 0), SenderClass::Other).map_err(|_| "send KILL")?;
         kassert!(matches!(state.next(9), Delivery::Fatal(Signal::KILL, None)));
         Ok(())
     }
@@ -1287,7 +1303,9 @@ crate::ktest!(
         let fault = UserFault::Trap { vector: 14, error_code: 4, rip: 0x400000, cr2: 0x12345000 };
         let mut state = one_thread_state();
         state.set_action(Signal::USR1, KernelSigaction { handler: 0x400000, ..Default::default() });
-        state.send(Some(9), SigInfo::new(Signal::USR1, 0), SenderClass::Other).map_err(|_| "send handler")?;
+        state
+            .send_thread_privileged(9, SigInfo::new(Signal::USR1, 0), SenderClass::Other)
+            .map_err(|_| "send handler")?;
         state.force(9, SigInfo::fault(Signal::SEGV, 1, 0x12345000), false, Some(fault));
         state.force(9, SigInfo::fault(Signal::ILL, 2, 0x400000), false, None);
         let Delivery::Fatal(sig, diagnostic) = state.next(9) else { return Err("handler preceded fatal signal") };
@@ -1297,7 +1315,7 @@ crate::ktest!(
         let mut state = one_thread_state();
         state.set_action(Signal::SEGV, KernelSigaction { handler: 0x400000, ..Default::default() });
         state.force(9, SigInfo::fault(Signal::SEGV, 1, 0x12345000), false, Some(fault));
-        state.send(Some(9), SigInfo::new(Signal::KILL, 0), SenderClass::Other).map_err(|_| "send kill")?;
+        state.send_thread_privileged(9, SigInfo::new(Signal::KILL, 0), SenderClass::Other).map_err(|_| "send kill")?;
         let Delivery::Fatal(sig, diagnostic) = state.next(9) else { return Err("kill did not win") };
         kassert_eq!(sig, Signal::KILL);
         // A superseded fault must not replace the kill's exit status.
@@ -1388,3 +1406,14 @@ crate::ktest!(
         })?
     }
 );
+
+/// Translate only layouts carrying sender ids; timer and fault payloads are opaque.
+pub(super) fn visible_siginfo(info: SigInfo, receiver: &lumen_cred::Creds) -> SigInfo {
+    let mut bytes = *info.bytes();
+    let code = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
+    if code == general::SI_USER as i32 || code == general::SI_TKILL || code == general::SI_QUEUE {
+        let uid = u32::from_le_bytes(bytes[20..24].try_into().unwrap());
+        bytes[20..24].copy_from_slice(&receiver.visible_id(uid).to_le_bytes());
+    }
+    SigInfo::from_user(info.signal(), bytes)
+}

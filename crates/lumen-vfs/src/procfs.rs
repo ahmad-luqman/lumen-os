@@ -255,6 +255,13 @@ pub enum ProcKind {
     SelfLink,
     /// Shared target of `/proc/<pid>/ns/net` (the single initial network namespace).
     InitNetNs,
+    /// Shared initial mount namespace identity.
+    InitMntNs,
+    /// User namespace setgroups policy.
+    PidSetgroups(u32),
+    UserNs(u64),
+    PidNsUser(u32),
+    PidNsMnt(u32),
     /// `/proc/<pid>`.
     PidDir(u32),
     /// `/proc/<pid>/exe`.
@@ -325,6 +332,11 @@ impl ProcKind {
             Self::Version => INO_VERSION,
             Self::SelfLink => INO_SELF,
             Self::InitNetNs => INO_INIT_NET_NS,
+            Self::InitMntNs => INO_INIT_NET_NS + 1,
+            Self::PidSetgroups(p) => pid_ino(p, 13),
+            Self::UserNs(id) => 0x1_0000_0000 + id,
+            Self::PidNsUser(p) => pid_ino(p, 14),
+            Self::PidNsMnt(p) => pid_ino(p, 15),
             Self::PidDir(p) => pid_ino(p, TAG_PID_DIR),
             Self::PidExe(p) => pid_ino(p, TAG_PID_EXE),
             Self::PidMaps(p) => pid_ino(p, TAG_PID_MAPS),
@@ -354,7 +366,12 @@ impl ProcKind {
             | Self::PidDir(_)
             | Self::PidFdDir(_)
             | Self::PidNsDir(_) => InodeType::Dir,
-            Self::SelfLink | Self::PidExe(_) | Self::PidNsNet(_) | Self::PidFdLink(_, _) => InodeType::Symlink,
+            Self::SelfLink
+            | Self::PidExe(_)
+            | Self::PidNsNet(_)
+            | Self::PidNsUser(_)
+            | Self::PidNsMnt(_)
+            | Self::PidFdLink(_, _) => InodeType::Symlink,
             Self::LocalPortRange
             | Self::InotifyLimit(_)
             | Self::Cpuinfo
@@ -363,6 +380,8 @@ impl ProcKind {
             | Self::Filesystems
             | Self::Version
             | Self::InitNetNs
+            | Self::InitMntNs
+            | Self::UserNs(_)
             | Self::PidStatus(_)
             | Self::PidComm(_)
             | Self::PidLimits(_)
@@ -370,6 +389,7 @@ impl ProcKind {
             | Self::PidMounts(_)
             | Self::PidUidMap(_)
             | Self::PidGidMap(_)
+            | Self::PidSetgroups(_)
             | Self::PidStatm(_) => InodeType::File,
         }
     }
@@ -400,6 +420,8 @@ impl ProcKind {
             | Self::Version => true,
             Self::SelfLink
             | Self::InitNetNs
+            | Self::InitMntNs
+            | Self::UserNs(_)
             | Self::PidDir(_)
             | Self::PidExe(_)
             | Self::PidStatus(_)
@@ -410,8 +432,11 @@ impl ProcKind {
             | Self::PidMounts(_)
             | Self::PidUidMap(_)
             | Self::PidGidMap(_)
+            | Self::PidSetgroups(_)
             | Self::PidNsDir(_)
             | Self::PidNsNet(_)
+            | Self::PidNsUser(_)
+            | Self::PidNsMnt(_)
             | Self::PidStatm(_)
             | Self::PidFdLink(_, _) => false,
         }
@@ -429,8 +454,9 @@ impl ProcKind {
             | Self::InotifyLimit(_)
             | Self::PidComm(_)
             | Self::PidUidMap(_)
-            | Self::PidGidMap(_) => WritePolicy::SkipRoMount,
-            Self::InitNetNs => WritePolicy::Immutable,
+            | Self::PidGidMap(_)
+            | Self::PidSetgroups(_) => WritePolicy::SkipRoMount,
+            Self::InitNetNs | Self::InitMntNs | Self::UserNs(_) => WritePolicy::Immutable,
             _ => WritePolicy::Normal,
         }
     }
@@ -442,7 +468,7 @@ impl ProcKind {
     pub const fn write_shape(self) -> WriteShape {
         match self {
             Self::PidComm(_) => WriteShape::SingleShot { max: 15 },
-            Self::PidUidMap(_) | Self::PidGidMap(_) => WriteShape::NoSplice,
+            Self::PidUidMap(_) | Self::PidGidMap(_) | Self::PidSetgroups(_) => WriteShape::NoSplice,
             _ => WriteShape::Stream,
         }
     }
@@ -451,11 +477,13 @@ impl ProcKind {
     /// writable sysctls, `comm`, and `uid_map`/`gid_map` `0644`, other files `0444`.
     pub const fn mode(self) -> u16 {
         match self {
+            Self::PidFdDir(_) => 0o500,
             Self::LocalPortRange
             | Self::InotifyLimit(_)
             | Self::PidComm(_)
             | Self::PidUidMap(_)
-            | Self::PidGidMap(_) => 0o644,
+            | Self::PidGidMap(_)
+            | Self::PidSetgroups(_) => 0o644,
             _ => match self.inode_type() {
                 InodeType::Dir => 0o555,
                 InodeType::Symlink => 0o777,
@@ -485,8 +513,11 @@ impl ProcKind {
             | Self::PidMounts(p)
             | Self::PidUidMap(p)
             | Self::PidGidMap(p)
+            | Self::PidSetgroups(p)
             | Self::PidNsDir(p)
             | Self::PidNsNet(p)
+            | Self::PidNsUser(p)
+            | Self::PidNsMnt(p)
             | Self::PidStatm(p) => has_pid(p),
             Self::PidFdLink(p, fd) => has_fd(p, fd),
             Self::Root
@@ -503,7 +534,9 @@ impl ProcKind {
             | Self::Filesystems
             | Self::Version
             | Self::SelfLink
-            | Self::InitNetNs => true,
+            | Self::InitNetNs
+            | Self::InitMntNs
+            | Self::UserNs(_) => true,
         }
     }
 }
@@ -766,7 +799,7 @@ mod tests {
             (ProcKind::PidStatus(p), InodeType::File, 0o444),
             (ProcKind::PidComm(p), InodeType::File, 0o644),
             (ProcKind::PidLimits(p), InodeType::File, 0o444),
-            (ProcKind::PidFdDir(p), InodeType::Dir, 0o555),
+            (ProcKind::PidFdDir(p), InodeType::Dir, 0o500),
             (ProcKind::PidMounts(p), InodeType::File, 0o444),
             (ProcKind::PidUidMap(p), InodeType::File, 0o644),
             (ProcKind::PidGidMap(p), InodeType::File, 0o644),

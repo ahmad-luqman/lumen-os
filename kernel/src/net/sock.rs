@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use lumen_sockabi::{Family, OptVal, SockAddr, SockOpt, Ucred};
 use lumen_vfs::{
     AccessMode, AdvisoryLocks, DevId, DirEntry, Ino, InodeType, Metadata, OpenFlags, PollDefer, PollMask, PollWaker,
-    Pollable, SetTime, Timespec, VfsError, VfsInode, mode_after_chown, next_lock_id,
+    Pollable, SetTime, Timespec, VfsError, VfsInode, next_lock_id,
 };
 
 use crate::linux::process::{self, FileRef, KernelFile};
@@ -276,20 +276,38 @@ impl<'a> UserIovec<'a> {
 /// level 00c, Lock 0s, and `Thread::deferred_release`). Never drop an
 /// `InFlightFile` while holding any 00a/00b/00c lock, Lock 0, or spinlock
 /// (ARCHITECTURE section 9's end-release rule).
-pub struct InFlightFile(ManuallyDrop<FileRef>);
+pub struct InFlightFile(
+    ManuallyDrop<FileRef>,
+    /// Sender's real-uid charge, retained across peeks and credential changes.
+    /// None only for from_fresh, which is installed directly and never queued.
+    Option<Arc<core::sync::atomic::AtomicUsize>>,
+);
 
 impl InFlightFile {
+    /// Charge or uncharge this right under UNIX_INFLIGHT; atomics only.
+    /// A from_fresh value must never enter a queue (the expect enforces that).
+    pub(super) fn queued_for_user(&self, queued: bool) {
+        let count = self.1.as_ref().expect("queued rights originate from a sender fd");
+        if queued {
+            count.fetch_add(1, Ordering::AcqRel);
+        } else {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     /// Resolve `fd` in the current process's FD table into an [`InFlightFile`],
     /// raising its counted FD/end reference under `Files::table`.
     pub fn from_fd(fd: i32) -> Result<Self, u32> {
-        process::clone_current_fd_ref(fd).map(|f| Self(ManuallyDrop::new(f))).ok_or(errno::EBADF)
+        let file = process::clone_current_fd_ref(fd).ok_or(errno::EBADF)?;
+        let count = super::unix_gc::user_counter(crate::vfs::cred::current().uids().real);
+        Ok(Self(ManuallyDrop::new(file), Some(count)))
     }
 
     /// Wrap a freshly created, uninstalled [`KernelFile`] (whose initial
     /// `fd_refs` and `end_refs` are already 1) for installation into a
     /// `ReservedFd`.
     pub(crate) fn from_fresh(file: KernelFile) -> Self {
-        Self(ManuallyDrop::new(Arc::new(file)))
+        Self(ManuallyDrop::new(Arc::new(file)), None)
     }
 
     /// Borrow the underlying open file description.
@@ -311,7 +329,9 @@ impl InFlightFile {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: `this` is wrapped in `ManuallyDrop`, so `InFlightFile::drop`
         // will not run; ownership of the counted `FileRef` moves to the caller.
-        unsafe { ManuallyDrop::take(&mut this.0) }
+        let file = unsafe { ManuallyDrop::take(&mut this.0) };
+        drop(this.1.take());
+        file
     }
     /// Duplicate this in-flight descriptor's counted FD/end reference.
     /// Private to `crate::net`: production callers must go through
@@ -319,7 +339,7 @@ impl InFlightFile {
     /// socket bumps `gc_seq` (CVE-2021-0920 guard).
     pub(super) fn clone_for_peek(&self) -> Self {
         self.0.inc_fd_ref();
-        Self(ManuallyDrop::new(Arc::clone(&self.0)))
+        Self(ManuallyDrop::new(Arc::clone(&self.0)), self.1.clone())
     }
 }
 
@@ -580,14 +600,16 @@ pub struct SockInode {
 impl SockInode {
     fn new(ino: Ino) -> Self {
         let now = time::realtime_timespec();
+        // Linux v6.12 sock_alloc: also applies to socketpair and accepted sockets.
+        let creds = crate::vfs::cred::current();
         Self {
             lock_id: next_lock_id(),
             ino,
             open_count: AtomicU32::new(0),
             meta: SleepMutex::new(SockMeta {
                 mode: 0o777,
-                uid: 0,
-                gid: 0,
+                uid: creds.uids().fs,
+                gid: creds.gids().fs,
                 atime: now,
                 mtime: now,
                 ctime: now,
@@ -676,14 +698,21 @@ impl VfsInode for SockInode {
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let creds = crate::vfs::cred::current();
         let mut meta = self.meta.lock();
+        let mode = creds.mode_after_chown(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: false,
+        });
         if let Some(u) = uid {
             meta.uid = u;
         }
         if let Some(g) = gid {
             meta.gid = g;
         }
-        meta.mode = mode_after_chown(InodeType::Socket, meta.mode);
+        meta.mode = mode;
         meta.ctime = time::realtime_timespec();
         Ok(())
     }
@@ -779,19 +808,14 @@ mod net_admin_ktest {
     }
 }
 
-/// Whether the calling process holds `CAP_NET_ADMIN` in the initial user
-/// namespace (Linux v6.12 `net/core/sock.c`: `sockopt_capable(CAP_NET_ADMIN)`
-/// at lines 1332/1354 for `SO_SNDBUFFORCE`/`SO_RCVBUFFORCE`, and
-/// `sockopt_capable(CAP_NET_ADMIN)` at line 1294 for nonzero `SO_DEBUG`).
-///
-/// Every process in Lumen runs as root with `CAP_FULL_SET` in the initial user
-/// namespace until M11 (matching `sys_capget`/`sys_capset`, #537).
+/// Linux v6.12 `ns_capable(sock_net(sk)->user_ns, CAP_NET_ADMIN)`.
+/// Only initial-namespace effective credentials confer this authority.
 pub(super) fn capable_net_admin() -> bool {
     #[cfg(feature = "ktest")]
     if net_admin_ktest::denied() {
         return false;
     }
-    true
+    crate::vfs::cred::current().capable(lumen_cred::CAP_NET_ADMIN)
 }
 
 /// Default `SO_PEERCRED` value when no peer credentials are recorded
@@ -877,12 +901,20 @@ mod ktest_factory {
 /// `-EAFNOSUPPORT` until C3 UDP, C4 TCP, and C6 ICMP plug their constructors
 /// in here.
 pub fn create_socket(family: Family, kind: SockKind, protocol: i32) -> Result<Arc<dyn SockOps>, u32> {
+    if matches!(family, Family::Inet | Family::Inet6)
+        && kind == SockKind::Raw
+        && !crate::vfs::cred::current().capable(lumen_cred::CAP_NET_RAW)
+    {
+        return Err(errno::EPERM);
+    }
     #[cfg(feature = "ktest")]
     if let Some(res) = ktest_factory::try_single(family, kind, protocol) {
         return res;
     }
     match (family, kind, protocol) {
-        (Family::Unix, _, _) => super::unix::create_socket(kind, protocol),
+        (Family::Unix, _, _) => {
+            super::unix::create_socket(if kind == SockKind::Raw { SockKind::Dgram } else { kind }, protocol)
+        }
         (Family::Inet, SockKind::Dgram | SockKind::Raw, lumen_sockabi::IPPROTO_ICMP)
         | (Family::Inet6, SockKind::Dgram | SockKind::Raw, lumen_sockabi::IPPROTO_ICMPV6) => {
             super::icmp::socket(family, kind)
@@ -3008,7 +3040,7 @@ crate::ktest!(
 );
 
 #[cfg(feature = "ktest")]
-mod sol_socket_ktest_helpers {
+pub(crate) mod sol_socket_ktest_helpers {
     use super::ktest_support::syscall;
     use crate::linux::{general, net, process};
     use crate::user::{copy_from_user, copy_to_user};
@@ -3412,5 +3444,27 @@ crate::ktest!(
         })?;
         super::stack::resources_return_to((0, 0));
         res
+    }
+);
+
+crate::ktest!(
+    fn credentials_unix_raw_and_ping_low_identifier() {
+        use crate::kassert_eq;
+        process::in_test_process(|_| {
+            process::current_process()
+                .update_creds(|_| Ok((lumen_cred::Creds::sandbox(19006, 19006, 0).unwrap(), ())))
+                .map_err(|_| "uid")?;
+            let unix = create_socket(Family::Unix, SockKind::Raw, 0).map_err(|_| "Unix raw")?;
+            unix.release();
+            let ping = create_socket(Family::Inet, SockKind::Dgram, lumen_sockabi::IPPROTO_ICMP).map_err(|_| "ping")?;
+            let result = ping.bind(&SockAddr::Inet(core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 80)));
+            ping.release();
+            kassert_eq!(result, Ok(()));
+            kassert_eq!(
+                create_socket(Family::Inet, SockKind::Raw, lumen_sockabi::IPPROTO_ICMP).err(),
+                Some(errno::EPERM)
+            );
+            Ok(())
+        })?
     }
 );

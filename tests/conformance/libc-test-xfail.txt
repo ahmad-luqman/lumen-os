@@ -51,3 +51,6 @@ src/functional/ipc_shm-static.exe # SysV shared memory is not implemented in M8 
 src/functional/ipc_shm.exe # SysV shared memory is not implemented in M8 (ENOSYS) #432
 src/functional/pthread_robust-static.exe # robust mutex test also requests unsupported PI futexes #397
 src/functional/pthread_robust.exe # robust mutex test also requests unsupported PI futexes #397
+
+src/regression/pthread_atfork-errno-clobber.exe # root is exempt from RLIMIT_NPROC, as on Linux; libc-test runs as root #653
+src/regression/pthread_atfork-errno-clobber-static.exe # root is exempt from RLIMIT_NPROC, as on Linux; libc-test runs as root #653

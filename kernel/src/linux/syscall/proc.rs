@@ -10,16 +10,13 @@ use zerocopy::IntoBytes;
 use super::at::UserPtr;
 use super::{IO_CHUNK, copy_pod_from_user, copy_pod_to_user, finish, neg_errno};
 use crate::arch;
-use crate::linux::process::{Groups, Process, Rlimit, RlimitKind, current_process, lookup_task_process};
+use crate::linux::process::{Process, Rlimit, RlimitKind, current_process, lookup_task_process};
 use crate::linux::{ARCH_GET_FS, ARCH_SET_FS, default_utsname, errno, general};
 use crate::sched;
 use crate::user::{CopyError, USER_MAX, copy_from_user, copy_to_user, user_range_valid};
 
 /// Linux `NGROUPS_MAX` (`include/uapi/linux/limits.h`).
-const NGROUPS_MAX: usize = 65_536;
-
-/// Linux `INVALID_GID` (`(gid_t)-1`), refused by `groups_from_user` (`-EINVAL`).
-const INVALID_GID: u32 = u32::MAX;
+const NGROUPS_MAX: usize = lumen_cred::NGROUPS_MAX;
 
 const _: () = {
     assert!(core::mem::size_of::<general::rlimit>() == core::mem::size_of::<general::rlimit64>());
@@ -112,14 +109,14 @@ fn do_prlimit(
     target: &Process,
     resource: u64,
     new_raw: Option<general::rlimit64>,
-    is_root: bool,
+    can_raise_limit: bool,
 ) -> Result<Rlimit, u32> {
     let kind = u32::try_from(resource).ok().and_then(RlimitKind::from_raw).ok_or(errno::EINVAL)?;
     let new = match new_raw {
         Some(r) => Some(Rlimit::new(r.rlim_cur, r.rlim_max).ok_or(errno::EINVAL)?),
         None => None,
     };
-    target.rlimit_checked(kind, new, is_root)
+    target.rlimit_checked(kind, new, can_raise_limit)
 }
 
 fn put_rlimit(addr: u64, rlim: Rlimit) -> Result<(), u32> {
@@ -128,7 +125,7 @@ fn put_rlimit(addr: u64, rlim: Rlimit) -> Result<(), u32> {
     unsafe { copy_pod_to_user(addr, &raw) }.map_err(CopyError::to_errno)
 }
 
-fn prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64, is_root: bool) -> Result<u64, u32> {
+fn prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64, can_raise_limit: bool) -> Result<u64, u32> {
     let new_raw = if new_limit != 0 {
         // SAFETY: `rlimit64` is two `u64`s with no padding; every bit pattern is valid.
         Some(unsafe { copy_pod_from_user::<general::rlimit64>(new_limit) }.map_err(CopyError::to_errno)?)
@@ -141,7 +138,11 @@ fn prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64, is_root: b
         let id = u32::try_from(pid).ok().filter(|&p| p <= i32::MAX as u32).ok_or(errno::ESRCH)?;
         lookup_task_process(id).ok_or(errno::ESRCH)?
     };
-    let old = do_prlimit(&target, resource, new_raw, is_root)?;
+    let caller = current_process();
+    if caller.pid() != target.pid() && !crate::vfs::cred::current().may_prlimit(&target.creds()) {
+        return Err(errno::EPERM);
+    }
+    let old = do_prlimit(&target, resource, new_raw, can_raise_limit)?;
     if old_limit != 0 {
         put_rlimit(old_limit, old)?;
     }
@@ -149,7 +150,13 @@ fn prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64, is_root: b
 }
 
 pub(super) fn sys_prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64) -> u64 {
-    finish(prlimit64(pid, resource, new_limit, old_limit, true))
+    finish(prlimit64(
+        pid,
+        resource,
+        new_limit,
+        old_limit,
+        crate::vfs::cred::current().capable(lumen_cred::CAP_SYS_RESOURCE),
+    ))
 }
 
 fn fill_insecure_fallback(state: &mut u64, dst: &mut [u8]) {
@@ -223,13 +230,13 @@ fn getrlimit(resource: u32, rlim: UserPtr) -> Result<u64, u32> {
 /// `setrlimit(resource, rlim)` (160): `prlimit64` write on the caller (`rlimit64`
 /// layout on x86-64; copies `rlim` first, refusing NULL with `-EFAULT`).
 pub(super) fn sys_setrlimit(resource: u32, rlim: UserPtr) -> u64 {
-    finish(setrlimit(resource, rlim, true))
+    finish(setrlimit(resource, rlim, crate::vfs::cred::current().capable(lumen_cred::CAP_SYS_RESOURCE)))
 }
 
-fn setrlimit(resource: u32, rlim: UserPtr, is_root: bool) -> Result<u64, u32> {
+fn setrlimit(resource: u32, rlim: UserPtr, can_raise_limit: bool) -> Result<u64, u32> {
     // SAFETY: `rlimit64` is two `u64`s with no padding; every bit pattern is valid.
     let raw = unsafe { copy_pod_from_user::<general::rlimit64>(rlim.addr()) }.map_err(CopyError::to_errno)?;
-    do_prlimit(&current_process(), u64::from(resource), Some(raw), is_root)?;
+    do_prlimit(&current_process(), u64::from(resource), Some(raw), can_raise_limit)?;
     Ok(0)
 }
 
@@ -253,38 +260,37 @@ fn getgroups(size: i32, list: UserPtr) -> Result<u64, u32> {
         return Err(errno::EINVAL);
     }
     if count > 0 {
-        copy_to_user(list.addr(), groups.as_bytes()).map_err(CopyError::to_errno)?;
+        let creds = crate::vfs::cred::current();
+        for (i, gid) in groups.iter().enumerate() {
+            copy_to_user(list.addr() + (i * 4) as u64, &creds.visible_id(*gid).to_ne_bytes())
+                .map_err(CopyError::to_errno)?;
+        }
     }
     Ok(count as u64)
 }
 
 /// `setgroups(size, list)` (116): replace the caller's supplementary group IDs
-/// (`-EPERM` unless root; `-EINVAL` if `size < 0`, `size > NGROUPS_MAX`, or
-/// any gid is `(gid_t)-1`). Stored sorted ascending, no permission effect in M10.
+/// (`-EPERM` without CAP_SETGID; `-EINVAL` if `size < 0`, `size > NGROUPS_MAX`, or
+/// any gid is `(gid_t)-1`). Stored sorted ascending and used by DAC checks.
 pub(super) fn sys_setgroups(size: i32, list: UserPtr) -> u64 {
-    finish(setgroups(size, list, true))
+    finish(setgroups(size, list))
 }
 
-fn setgroups(size: i32, list: UserPtr, is_root: bool) -> Result<u64, u32> {
-    if !is_root {
-        return Err(errno::EPERM);
-    }
+fn setgroups(size: i32, list: UserPtr) -> Result<u64, u32> {
+    crate::vfs::cred::current().may_setgroups().map_err(super::cred::error)?;
     if size < 0 || (size as usize) > NGROUPS_MAX {
         return Err(errno::EINVAL);
     }
     let count = size as usize;
     if count == 0 {
-        current_process().set_groups(Groups::new(Vec::new()));
+        current_process().update_creds(|c| c.setgroups(Vec::new()).map(|c| (c, ())).map_err(super::cred::error))?;
         return Ok(0);
     }
     let mut groups = Vec::new();
     groups.try_reserve_exact(count).map_err(|_| errno::ENOMEM)?;
     groups.resize(count, 0u32);
     copy_from_user(groups.as_mut_slice().as_mut_bytes(), list.addr()).map_err(CopyError::to_errno)?;
-    if groups.contains(&INVALID_GID) {
-        return Err(errno::EINVAL);
-    }
-    current_process().set_groups(Groups::new(groups));
+    current_process().update_creds(|c| c.setgroups(groups.clone()).map(|c| (c, ())).map_err(super::cred::error))?;
     Ok(0)
 }
 
@@ -528,7 +534,16 @@ mod tests {
                 kassert_eq!(call(general::__NR_setgroups, [1, 0, 0, 0, 0, 0]), neg_errno(errno::EFAULT));
                 copy_to_user(va, &u32::MAX.to_le_bytes()).map_err(|_| "copy invalid gid")?;
                 kassert_eq!(call(general::__NR_setgroups, [1, va, 0, 0, 0, 0]), neg_errno(errno::EINVAL));
-                kassert_eq!(setgroups(0, at::reg(0), false), Err(errno::EPERM));
+                let old = crate::vfs::cred::current();
+                current_process()
+                    .update_creds(|c| {
+                        c.capset(c.caps().effective & !(1 << lumen_cred::CAP_SETGID), c.caps().permitted, 0)
+                            .map(|c| (c, ()))
+                            .map_err(super::super::cred::error)
+                    })
+                    .map_err(|_| "drop setgid")?;
+                kassert_eq!(setgroups(0, at::reg(0)), Err(errno::EPERM));
+                current_process().update_creds(|_| Ok(((*old).clone(), ()))).map_err(|_| "restore")?;
                 // Previous valid list stays intact after all failures.
                 kassert_eq!(&*current_process().groups(), &[7, 7, 42, 100]);
 
@@ -536,7 +551,10 @@ mod tests {
                 process::in_test_child(|_| {
                     let me = current_process();
                     kassert_eq!(&*me.groups(), &[7, 7, 42, 100]);
-                    me.set_groups(Groups::new(alloc::vec![999]));
+                    me.update_creds(|c| {
+                        c.setgroups(alloc::vec![999]).map(|c| (c, ())).map_err(super::super::cred::error)
+                    })
+                    .map_err(|_| "setgroups")?;
                     kassert_eq!(&*me.groups(), &[999]);
                     Ok(())
                 })?;
@@ -869,7 +887,7 @@ mod tests {
                 let si_uid = u32::from_le_bytes(raw[20..24].try_into().unwrap());
                 kassert_eq!(si_code, general::SI_USER as i32);
                 kassert_eq!(si_pid, current_process().pid());
-                kassert_eq!(si_uid, 0);
+                kassert_eq!(si_uid, crate::vfs::cred::current().visible_id(crate::vfs::cred::current().uids().real));
 
                 // truncate / ftruncate: exact limit OK, past limit -EFBIG + SIGXFSZ, shrink and
                 // same-size truncate from above limit OK without SIGXFSZ.

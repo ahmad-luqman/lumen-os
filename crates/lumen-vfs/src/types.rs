@@ -107,7 +107,7 @@ impl InodeType {
     /// A special file (character or block device, FIFO, socket), as
     /// Linux's `special_file()`: its data isn't stored on its filesystem,
     /// so a read-only mount doesn't refuse writing to it: `open_inode` and
-    /// `check_access` skip their `-EROFS` for one, as Linux's
+    /// `faccessat` skip their `-EROFS` for one, as Linux's
     /// `do_dentry_open` and `do_faccessat` do (and `may_open`'s
     /// `sb_permission` refuses only regular files, directories and
     /// symlinks).
@@ -215,15 +215,10 @@ impl Metadata {
     }
 }
 
-/// The mode a change of owner leaves on an inode of type `inode_type`
-/// ([`VfsInode::set_owner`](crate::VfsInode::set_owner)'s rule): on anything
-/// but a directory, setuid goes, and setgid too when group-execute is set
-/// (a setgid file without it marks mandatory locking and keeps the bit); a
-/// directory keeps both; a `-1, -1` chown too. This is Linux's
-/// `chown_common` for a caller with `CAP_FSETID`. Every Lumen process is
-/// root, so Lumen applies it to every chown; a non-root caller would also
-/// need `setattr_should_drop_sgid`'s group check (dropping setgid without
-/// group-execute when not in the file's group).
+/// Baseline mode for `chown_common`: directories retain both bits; other
+/// inodes lose SUID and executable SGID even for CAP_FSETID. This inode-only
+/// baseline has no caller credentials. Kernel filesystems use lumen-cred's
+/// `Creds::mode_after_chown` for the additional non-member SGID rule.
 pub const fn mode_after_chown(inode_type: InodeType, mode: u16) -> u16 {
     const S_ISUID: u16 = 0o4000;
     const S_ISGID: u16 = 0o2000;

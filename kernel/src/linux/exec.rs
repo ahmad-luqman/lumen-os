@@ -113,14 +113,17 @@ fn open_inode_with_parent(
 ) -> Result<ExecFile, VfsError> {
     let guard = lumen_vfs::OpenGuard::try_new(inode)?;
     let inode = guard.inode();
-    let mode = match inode.stat() {
-        Ok(m) => m.mode,
+    let metadata = match inode.stat() {
+        Ok(m) => m,
         Err(e) => {
             vfs::inotify::release_open(&guard);
             return Err(e);
         }
     };
-    if inode.inode_type() != lumen_vfs::InodeType::File || mode & 0o111 == 0 {
+    if inode.inode_type() != lumen_vfs::InodeType::File
+        || crate::vfs::cred::path(&**inode).noexec()
+        || !crate::vfs::cred::current().may_access(crate::vfs::cred::file(&metadata), lumen_cred::Access::EXECUTE)
+    {
         vfs::inotify::release_open(&guard);
         return Err(VfsError::Acces);
     }
@@ -232,6 +235,38 @@ impl Exec {
             None
         };
         Ok(Self { main, interp })
+    }
+
+    /// File facts for `bprm_fill_uid` and `cap_bprm_creds_from_file` (Linux v6.12).
+    pub(crate) fn credential_facts(&self) -> Result<lumen_cred::ExecFile, ExecError> {
+        let metadata = match &self.main.source {
+            ImageSource::File(file) => Some(file.inode().stat().map_err(|err| ExecError::Read {
+                path: String::from_utf8_lossy(self.main.path().unwrap_or(b"")).into_owned(),
+                err,
+            })?),
+            ImageSource::Bytes(_) => None,
+        };
+        Ok(lumen_cred::ExecFile {
+            file_uid: metadata.as_ref().map_or(0, |m| m.uid),
+            file_gid: metadata.as_ref().map_or(0, |m| m.gid),
+            mode: metadata.as_ref().map_or(0o755, |m| m.mode),
+            nosuid: match &self.main.source {
+                ImageSource::File(f) => crate::vfs::cred::path(&**f.inode()).nosuid(),
+                _ => false,
+            },
+            interpreter: match self.interp.as_ref().map(|i| &i.source) {
+                Some(ImageSource::File(f)) => {
+                    Some(crate::vfs::cred::file(&f.inode().stat().map_err(|err| ExecError::InterpRead {
+                        path: String::from_utf8_lossy(self.interp_path().unwrap_or(b"")).into_owned(),
+                        err,
+                    })?))
+                }
+                _ => None,
+            },
+        })
+    }
+    pub(crate) fn has_interp(&self) -> bool {
+        self.interp.is_some()
     }
 
     /// The loaded main image's path, for /proc/pid/exe.
@@ -785,5 +820,58 @@ crate::ktest!(
         kassert_eq!(crate::mm::heap::stats().used, used);
         kassert_eq!(crate::mm::frame::free_frames(), frames);
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn credentials_exec_transitions_and_auxv() {
+        use crate::{kassert_eq, linux::process};
+        use lumen_cred::{CAP_FULL_SET, CAP_NET_BIND_SERVICE, Creds};
+        use lumen_elf::{
+            loader::ET_DYN,
+            stack::{AT_EGID, AT_EUID, AT_GID, AT_SECURE, AT_UID},
+        };
+        process::in_test_process(|_| {
+            let fixture = ExecFixture::new("/tmp/cred-exec", &test_interp(ET_DYN, 0, 0x1000, 0x100, &[]))?;
+            let inode = vfs::resolve_path_from_root("/tmp/cred-exec").map_err(|_| "executable")?;
+            let bind = 1 << CAP_NET_BIND_SERVICE;
+            for (creds, nnp, shared, mode, euid, caps, secure) in [
+                (Creds::root(), false, false, 0o755, 0, CAP_FULL_SET, false),
+                (Creds::root().setuid(1000).map_err(|_| "setuid")?, false, false, 0o4755, 0, CAP_FULL_SET, true),
+                (Creds::sandbox(1000, 1000, 0).map_err(|_| "sandbox")?, true, false, 0o4755, 1000, 0, false),
+                (Creds::sandbox(1000, 1000, 0).map_err(|_| "sandbox")?, false, true, 0o4755, 1000, 0, true),
+                (Creds::sandbox(1000, 1000, bind).map_err(|_| "grant")?, true, false, 0o755, 1000, bind, false),
+            ] {
+                inode.set_mode(mode).map_err(|_| "mode")?;
+                let exec = Exec::from_path("/tmp/cred-exec").map_err(|_| "open exec")?;
+                let facts = exec.credential_facts().map_err(|_| "facts")?;
+                let result = creds.exec(facts, nnp, shared);
+                let p = process::current_process();
+                p.update_creds(|_| Ok((result.creds.clone(), ()))).map_err(|_| "commit")?;
+                kassert_eq!(p.creds().uids().effective, euid);
+                kassert_eq!(p.creds().caps().permitted, caps);
+                let (space, program) =
+                    exec.load_seeded(&[b"cred-exec"], &[], b"/tmp/cred-exec", [1; 16]).map_err(|_| "load")?;
+                space.set_exec_ids(program.rsp + 32, false, &result).map_err(|_| "patch auxv")?;
+                let previous = p.address_space().ok_or("previous mm")?;
+                assert!(previous.add_user());
+                process::replace_current_mm(Arc::new(space));
+                let aux = read_test_auxv(program.rsp);
+                process::replace_current_mm(previous);
+                let aux = aux?;
+                for (key, value) in [
+                    (AT_UID, result.creds.uids().real as u64),
+                    (AT_EUID, euid as u64),
+                    (AT_GID, result.creds.gids().real as u64),
+                    (AT_EGID, result.creds.gids().effective as u64),
+                    (AT_SECURE, u64::from(secure)),
+                ] {
+                    kassert_eq!(aux.iter().find(|(k, _)| *k == key).map(|(_, v)| *v), Some(value));
+                }
+                p.update_creds(|_| Ok((Creds::root(), ()))).map_err(|_| "restore")?;
+            }
+            drop(fixture);
+            Ok(())
+        })?
     }
 );

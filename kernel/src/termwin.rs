@@ -1859,6 +1859,59 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn pty_spawn_inherits_credentials_and_can_reopen_slave() {
+        use crate::{
+            kassert, kassert_eq,
+            linux::{general, process},
+        };
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let caller = process::current_process();
+            let creds = lumen_cred::Creds::sandbox(1001, 1002, 0).map_err(|_| "sandbox creds")?;
+            caller.update_creds(|_| Ok((creds.clone(), ()))).map_err(|_| "set creds")?;
+            caller.no_new_privs.store(true, Ordering::Release);
+            let (tty, mut master) = test_pty()?;
+            let path = format!("/dev/pts/{}\0", tty.number);
+            const DATA: u32 = 0x0060_0000;
+            let mut c = crate::user::CodeBuf::new();
+            c.mov_eax(general::__NR_openat);
+            c.mov_edi((-100i32) as u32);
+            c.mov_esi(DATA);
+            c.mov_edx(general::O_RDWR | general::O_NOCTTY);
+            c.mov_r10d(0);
+            c.syscall();
+            c.bytes(&[0x48, 0x85, 0xc0, 0x79, 0x0c]); // test rax, rax; jns past exit
+            c.exit_group_imm(1);
+            c.bytes(&[0x89, 0xc7]); // mov edi, eax: close the reopened slave
+            c.mov_eax(general::__NR_close);
+            c.syscall();
+            c.mov_eax(general::__NR_read);
+            c.mov_edi(0);
+            c.mov_esi(DATA + 128);
+            c.mov_edx(1);
+            c.syscall();
+            c.exit_group_imm(0);
+            let mut child = spawn_pty_program_for_test("ktest-pty-cred", &c.into_vec(), path.as_bytes(), tty, None)?;
+            let check = (|| -> crate::ktest::TestResult {
+                let child_proc = process::lookup(child.pid()).ok_or("child missing")?;
+                kassert_eq!(*child_proc.creds(), creds);
+                kassert!(child_proc.no_new_privs.load(Ordering::Acquire));
+                let fd = child_proc.fd_file(0).ok_or("stdin missing")?;
+                let meta = fd.inode().stat().map_err(|_| "slave stat")?;
+                kassert_eq!(meta.uid, creds.uids().fs);
+                kassert_eq!(meta.gid, 5);
+                Ok(())
+            })();
+            let _ = master.tty().write_master_nonblock(b"x\n");
+            let exit = child.join();
+            master.close();
+            check?;
+            kassert_eq!(exit, Some(UserExit::Exited(0)));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
     fn pty_spawn_shares_stdio_description_and_releases_refs_on_exit() {
         // Fds 0, 1 and 2 of a PTY process share a single `/dev/pts/N` slave
         // open file description counted once per descriptor (`fd_ref_count == 3`),
@@ -2259,7 +2312,7 @@ crate::ktest!(
             let mut raw = [0u8; 36];
             raw[17 + crate::linux::general::VMIN as usize] = 1;
             crate::user::copy_to_user(base, &raw).map_err(|_| "copy termios")?;
-            tty.ioctl(false, crate::linux::ioctl::TCSETS, base).map_err(|_| "TCSETS")?;
+            tty.ioctl(false, crate::linux::ioctl::TCSETS, base, true).map_err(|_| "TCSETS")?;
 
             let req = b"\x1b[6n";
             crate::user::copy_to_user(base + 64, req).map_err(|_| "copy dsr")?;

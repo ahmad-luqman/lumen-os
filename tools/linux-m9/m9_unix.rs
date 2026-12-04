@@ -1694,9 +1694,68 @@ fn check_c2_credentials_passcred_and_autobind() -> R {
     Ok(())
 }
 
-/// C2: with `RLIMIT_NOFILE` lowered to 8 and one descriptor a message, the
-/// ninth send succeeds and the tenth returns `-ETOOMANYREFS`.
+/// C2: with `RLIMIT_NOFILE` lowered to 8 and one descriptor per message,
+/// root's tenth send succeeds via the capability exemption. After closing
+/// those queued rights, a forked child at the same real uid drops
+/// `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN` from effective and permitted sets:
+/// sends 1..=9 succeed and the tenth returns `-ETOOMANYREFS`.
 fn check_c2_inflight_cap_etoomanyrefs() -> R {
+    check_inflight_sends(1)?;
+
+    // The root control closed its sockets before fork, releasing all queued
+    // rights charged to uid 0 so the child starts with no in-flight fds.
+    let pid = ok("fork inflight cap", sys(SYS_FORK, [0; 6]))? as i32;
+    if pid == 0 {
+        let res = (|| -> R {
+            const SYS_CAPGET: u64 = 125;
+            const SYS_CAPSET: u64 = 126;
+            const CAP_SYS_ADMIN: u32 = 21;
+            const CAP_SYS_RESOURCE: u32 = 24;
+            #[repr(C)]
+            struct CapHeader {
+                version: u32,
+                pid: i32,
+            }
+            #[repr(C)]
+            #[derive(Clone, Copy, Default)]
+            struct CapData {
+                effective: u32,
+                permitted: u32,
+                inheritable: u32,
+            }
+            let mut header = CapHeader { version: 0x2008_0522, pid: 0 };
+            let mut data = [CapData::default(); 2];
+            eq(
+                "capget inflight child",
+                sys(SYS_CAPGET, [&mut header as *mut CapHeader as u64, data.as_mut_ptr() as u64, 0, 0, 0, 0]),
+                0,
+            )?;
+            let exemptions = (1 << CAP_SYS_RESOURCE) | (1 << CAP_SYS_ADMIN);
+            data[0].effective &= !exemptions;
+            data[0].permitted &= !exemptions;
+            eq(
+                "capset drop inflight exemptions",
+                sys(SYS_CAPSET, [&header as *const CapHeader as u64, data.as_ptr() as u64, 0, 0, 0, 0]),
+                0,
+            )?;
+            check_inflight_sends(ETOOMANYREFS)
+        })();
+        if let Err(Fail { what, got }) = res {
+            say!("FAIL scm_rights_inflight_cap_etoomanyrefs child: {what} (got {got})");
+            exit_group(1);
+        }
+        exit_group(0);
+    }
+    let mut status = 0i32;
+    eq(
+        "wait4 inflight child",
+        sys(SYS_WAIT4, [pid as u64, &mut status as *mut i32 as u64, 0, 0, 0, 0]),
+        i64::from(pid),
+    )?;
+    eq("inflight child exit 0", i64::from(status), 0)
+}
+
+fn check_inflight_sends(tenth_result: i64) -> R {
     let mut orig = Rlimit64 { rlim_cur: 0, rlim_max: 0 };
     eq("prlimit64 get NOFILE", sys(SYS_PRLIMIT64, [0, RLIMIT_NOFILE, 0, &mut orig as *mut Rlimit64 as u64, 0, 0]), 0)?;
     let sv = socketpair(SOCK_DGRAM)?;
@@ -1709,15 +1768,17 @@ fn check_c2_inflight_cap_etoomanyrefs() -> R {
         for _ in 0..9 {
             eq("send under/at cap (1..=9)", send_rights(sv[0], b"x", &[p[1]]), 1)?;
         }
-        eq("10th send -> ETOOMANYREFS", send_rights(sv[0], b"x", &[p[1]]), ETOOMANYREFS)?;
+        let what = if tenth_result == 1 { "root 10th send succeeds" } else { "10th send -> ETOOMANYREFS" };
+        eq(what, send_rights(sv[0], b"x", &[p[1]]), tenth_result)?;
         Ok(())
     })();
 
-    let _ = sys(SYS_PRLIMIT64, [0, RLIMIT_NOFILE, &orig as *const Rlimit64 as u64, 0, 0, 0]);
+    let restored = sys(SYS_PRLIMIT64, [0, RLIMIT_NOFILE, &orig as *const Rlimit64 as u64, 0, 0, 0]);
     for fd in [sv[1], sv[0], p[0], p[1]] {
         close(fd)?;
     }
-    res
+    res?;
+    eq("prlimit64 restore NOFILE", restored, 0)
 }
 
 /// C2: unreachable in-flight cycle holding a pipe's write end is collected

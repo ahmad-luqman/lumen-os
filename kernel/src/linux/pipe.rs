@@ -28,7 +28,7 @@ use lumen_pipe::{
 use lumen_signal::Signal;
 use lumen_vfs::{
     AccessMode, AdvisoryLocks, DevId, DirEntry, Ino, InodeType, Metadata, OpenFlags, PollGuard, PollMask, PollWaker,
-    Pollable, SetTime, Timespec, VfsError, VfsInode, mode_after_chown, next_lock_id,
+    Pollable, SetTime, Timespec, VfsError, VfsInode, next_lock_id,
 };
 
 use crate::linux::process::{self, KernelFile};
@@ -1241,6 +1241,8 @@ pub struct PipeInode {
 impl PipeInode {
     fn new(ino: Ino, pipe: Arc<PipeObject>) -> Self {
         let now = time::realtime_timespec();
+        // Linux v6.12 get_pipe_inode: ownership belongs to the creator's fs IDs.
+        let creds = crate::vfs::cred::current();
         Self {
             lock_id: next_lock_id(),
             ino,
@@ -1248,8 +1250,8 @@ impl PipeInode {
             open_count: AtomicU32::new(0),
             meta: SleepMutex::new(PipeMeta {
                 mode: 0o600,
-                uid: 0,
-                gid: 0,
+                uid: creds.uids().fs,
+                gid: creds.gids().fs,
                 atime: now,
                 mtime: now,
                 ctime: now,
@@ -1338,14 +1340,21 @@ impl VfsInode for PipeInode {
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let creds = crate::vfs::cred::current();
         let mut meta = self.meta.lock();
+        let mode = creds.mode_after_chown(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: false,
+        });
         if let Some(u) = uid {
             meta.uid = u;
         }
         if let Some(g) = gid {
             meta.gid = g;
         }
-        meta.mode = mode_after_chown(InodeType::Fifo, meta.mode);
+        meta.mode = mode;
         meta.ctime = time::realtime_timespec();
         Ok(())
     }

@@ -27,7 +27,7 @@ fi
 "$ROOT/tools/ext4-image.sh" --check
 
 STAGE=$(mktemp -d "${TMPDIR:-/tmp}/lumen-rootfs.XXXXXX")
-trap 'rm -rf "$STAGE"' EXIT
+trap 'rm -rf "$STAGE"; rm -f "$STAGE-metadata"' EXIT
 
 COPYFILE_DISABLE=1 cp -a "$MINIROOTFS/." "$STAGE/"
 rm -f "$STAGE/.version"
@@ -54,9 +54,24 @@ else
     echo "mkrootfs: warning: $LINUX_DIR not found; building rootfs without build/linux/* binaries" >&2
 fi
 
+: > "$STAGE-metadata"
+if [[ -f "$STAGE/usr/local/bin/m11_cred" ]]; then
+    cp "$STAGE/usr/local/bin/m11_cred" "$STAGE/usr/local/bin/m11_cred_suid"
+    chmod 4755 "$STAGE/usr/local/bin/m11_cred_suid"
+    printf 'sif /usr/local/bin/m11_cred_suid mode 0104755\n' >> "$STAGE-metadata"
+    mkdir -p "$STAGE/srv"
+    printf 'credential test secret\n' > "$STAGE/srv/secret"
+    chmod 0600 "$STAGE/srv/secret"
+fi
+
 if [[ -f "$STAGE/usr/local/lib/libm7.so" ]]; then
     PYTHONPATH="$ROOT/tools/harness" uv run --frozen --project "$ROOT" \
         python -m lumen_harness.rootfs "$STAGE/usr/local/lib/libm7.so" --rootfs-dir "$STAGE" --no-interp
+fi
+# S1's credential probe is static; T's window probe below is dynamic musl.
+if [[ -f "$STAGE/usr/local/bin/m11_cred" ]]; then
+    PYTHONPATH="$ROOT/tools/harness" uv run --frozen --project "$ROOT" \
+        python -m lumen_harness.rootfs "$STAGE/usr/local/bin/m11_cred" --rootfs-dir "$STAGE" --no-interp
 fi
 for bin in m7_test m7_vfs m8_proc m8_io m8_vm ptyrun m8_pty m9_net m9_unix m9_io m9_proc dnsd m11_winch; do
     if [[ -f "$STAGE/usr/local/bin/$bin" ]]; then
@@ -65,4 +80,4 @@ for bin in m7_test m7_vfs m8_proc m8_io m8_vm ptyrun m8_pty m9_net m9_unix m9_io
     fi
 done
 
-"$ROOT/tools/ext4-image.sh" "$STAGE" "$OUT" lumen-rootfs "$FIXED_UUID" "$ROOTFS_SIZE"
+"$ROOT/tools/ext4-image.sh" "$STAGE" "$OUT" lumen-rootfs "$FIXED_UUID" "$ROOTFS_SIZE" "" "$STAGE-metadata"

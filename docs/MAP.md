@@ -735,7 +735,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Anon(AnonObj)` with `AnonObj::{Epoll,EventFd,TimerFd,Inotify,kind,pollable,release}` (#476, #477, #601), or
   `Sock(Arc<dyn SockOps>)` via `new_sock`/`sock()`, and `pollable()`,
   #379, #386, #388, #471, #472, #476), `process/clone.rs` (`ProcessClone`, `clone_flags`: fork,
-  vfork and thread clone validation, #380, #382), `process/table.rs`
+  vfork and thread clone validation, #380, #382; #653 keeps legacy clone's
+  CSIGNAL byte out of namespace checks, covered by
+  `clone_thread_accepts_every_exit_signal_byte`), `process/table.rs`
   (`ProcTable` behind `PROCS`: lumen-proc's tree, processes by pid, threads
   by tid, `WaitResult`, `link_init`/`link_root`/`link_thread`/
   `unlink_thread`/`exit_in_tree`/`reparent_thread_exit`/`wait`/`setsid`/`setpgid`/`getpgid`/
@@ -915,7 +917,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   B5's (#476) `epoll_create`/`epoll_create1`/`epoll_ctl`/`epoll_wait`/
   `epoll_pwait`/`epoll_pwait2`, and C7 (#484) implements `sendfile` and
   `copy_file_range` in `io.rs`, `madvise`, `mremap`, `mlock`/`mlock2`/`munlock`, and `mlockall`/`munlockall` in `mem.rs` (VMA operations and VmLck/VmPTE in `mm/user_vm.rs`), `getresuid`/
-  `getresgid`, `capget`/`capset` (#537: `cap_validate_magic`, fixed root `CAP_FULL_SET` until M11, NULL-data version probe, `-EPERM` on drops/other pids) and CPU-time `clock_getres` in `sys.rs`, and CPU-time
+  `getresgid`, `capget`/`capset` (#537, #653: `cap_validate_magic`, credential snapshots and checked subset transitions, NULL-data version probe) and CPU-time `clock_getres` in `sys.rs`, and CPU-time
   `clock_gettime` helpers (`CLOCK_PROCESS_CPUTIME_ID`/`CLOCK_THREAD_CPUTIME_ID`)
   in `time.rs` called from `proc.rs`; #640 adds `gettimeofday`/`time` in
   `proc.rs`, `times` and the seven scheduler-policy handlers in `sys.rs`,
@@ -1193,7 +1195,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `scm_rights_recv_efault_matches_linux_and_leaks_no_fds`,
   `scm_rights_peek_efault_no_control_preserves_message_and_fd`, #546)), and
   `net/unix_gc.rs` (M9 C2, #479: level-10c `UNIX_INFLIGHT` slab registry with
-  zero spinlock allocations, opaque `GcSlot`, `total_inflight`/`unix_inflight`
+  zero spinlock allocations, opaque `GcSlot`, ktest-only `total_inflight` and per-socket `unix_inflight`
   counters, and `gc_seq` bumped only when an `AF_UNIX` socket enters, leaves,
   or is peek-cloned via `peek_clone`; `check_inflight_cap` enforcing soft
   `RLIMIT_NOFILE` -> `-ETOOMANYREFS` after a synchronous collection
@@ -1659,6 +1661,47 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (#508), full-backlog `WouldBlock`, `pending`, `close`/`PendingConnections`)
   (host-tested, incl. a Linux-loop randomized model, `tests/zero_alloc.rs`, and
   `tests/oom.rs`).
+- M11 S1 credential integration (#653): `linux/process.rs` owns the
+  `SpinLock<Credentials>` compare-and-swap loop (credential and uid-counter Arcs), dumpable/NNP, inheritance and
+  commit side effects; `process/table.rs` maintains per-real-uid NPROC charges
+  at link/reap/uid migration and enforces signals and nice changes. Unchecked
+  signal-state delivery is named send_thread_privileged/send_process_privileged;
+  tty/orphan delivery uses the privileged process path.
+  `linux/syscall/cred.rs` adapts set-ID calls, credential prctls and namespace
+  validation; `sys.rs` adapts capget/capset and affinity; `proc.rs` handles
+  groups and rlimits; `futex.rs` gates robust-list reads. `exec.rs`,
+  `syscall/task.rs` and `mm/user_vm.rs` apply exec credentials and auxv IDs,
+  noexec mapping restrictions and shared-write set-ID removal.
+  `vfs/cred.rs` supplies the required paired VFS permission/init_owner hooks; host `lumen-vfs`'s resolve,
+  ops and mount modules handle directory search, namespace mutations, mount
+  flags, create_owned rollback and MountPolicy's writer bound. Metadata/access calls check
+  DAC and ownership; tmpfs/ext4 strip set-ID bits before data changes.
+  `vfs/procfs.rs` exposes IDs, capability sets and nsfs identities with
+  ptrace checks; `devpts.rs` assigns slave ownership. Networking call sites
+  enforce effective capabilities, UNIX pathname access and SCM credentials;
+  `unix_gc.rs` charges in-flight rights by real uid; `tty.rs` checks tty
+  stealing and the read-mode rule after own-session/leader/busy checks. `linux/sandbox.rs` and the shell command
+  launch bounded ambient grants. `tools/linux-m11/m11_cred.c`, rootfs staging,
+  `tests/scenarios/test_sandbox.py` and `tests/features/sandbox.toml` exercise
+  the launcher, set-ID control and denied operations. `tools/ext4-image.sh`
+  accepts builder metadata overrides so set-ID staging works on hosts that
+  strip these mode bits; `tests/harness/test_rootfs.py` verifies the resulting
+  image. M11 syscall census ownership and argument checks live in
+  `tools/harness/lumen_harness/syscalls.py` and `tests/harness/test_syscalls.py`.
+- `crates/lumen-cred` (#653, M11 S1): host-tested `no_std` credential
+  decision logic. `Creds` owns private
+  IDs, sorted `Arc<[u32]>` groups, capability sets, securebits and `UserNs`.
+  `ids.rs` owns checked set-ID transitions and filesystem capability fixups;
+  `caps.rs` owns capset subset rules, bounding drops, securebit locks and
+  ambient reductions; `exec.rs` owns the set-ID/root/ambient/NNP transform
+  and secure-exec/dumpable outputs. `permission.rs` owns DAC, real-ID access,
+  sticky-directory, chmod/chown, write-time set-ID removal, signal and ptrace
+  decisions, plus init_owner/Owner, may_fork/resource_exempt, may_renice,
+  may_prlimit, may_send_ucred and owner_or_capable. Child capability sets are reported separately and never grant
+  authority through `capable`. `tests/transitions.rs` checks Linux v6.12
+  edge cases and S1 departures; `tests/r2.rs` covers reviewer mutants and
+  round 2 regressions; `tests/invariant.rs` checks fixed-seed
+  sequences of all credential transitions and confinement to sandbox grants.
 - `crates/lumen-proc`: the POSIX process tree as logic (M8, #341;
   ARCHITECTURE section 8): `ProcTree` (pids from 2 to a maximum, wrapping,
   never one in use as a pid, pgid or sid; `spawn_init`, `spawn_root`,

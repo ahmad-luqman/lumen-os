@@ -20,7 +20,7 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use lumen_vfs::pseudo::fill_readdir;
 use lumen_vfs::{
     AccessMode, AdvisoryLocks, DevId, DirEntry, FileSystem, Ino, InodeType, Metadata, PollGuard, PollMask, PollWaker,
-    Pollable, SetTime, Timespec, VfsError, VfsInode, mode_after_chown, next_lock_id,
+    Pollable, SetTime, Timespec, VfsError, VfsInode, next_lock_id,
 };
 
 use crate::klog;
@@ -306,7 +306,14 @@ impl VfsInode for DevfsInode {
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let creds = crate::vfs::cred::current();
         let mut meta = self.changeable_meta()?;
+        let mode = creds.mode_after_chown(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: self.inode_type() == InodeType::Dir,
+        });
         if let Some(u) = uid {
             meta.uid = u;
         }
@@ -314,7 +321,7 @@ impl VfsInode for DevfsInode {
             meta.gid = g;
         }
         // In the same hold (`VfsInode::set_owner`'s contract).
-        meta.mode = mode_after_chown(self.inode_type(), meta.mode);
+        meta.mode = mode;
         meta.ctime = time::realtime_timespec();
         Ok(())
     }

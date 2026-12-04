@@ -21,9 +21,18 @@ pub(super) struct WaitResult {
     pub ready: lumen_proc::WaitReady,
     pub gone: Option<Arc<Process>>,
     pub ticks: [u64; 2],
+    pub uid: u32,
 }
 
 impl ProcTable {
+    /// `commit_creds` clears every thread's parent-death signal in Lumen.
+    pub(super) fn clear_pdeath_signals(&self, process: &Process) {
+        for thread in self.threads.values().filter(|t| core::ptr::eq(t.process().as_ref(), process)) {
+            thread.set_pdeath_signal(None);
+        }
+        process.set_exited_leader_pdeath(None);
+    }
+
     pub(super) fn with_tty_processes<R>(
         &mut self,
         f: impl FnOnce(&mut ProcTree, &BTreeMap<u32, Arc<Process>>) -> R,
@@ -39,9 +48,15 @@ impl ProcTable {
     /// Check clone eligibility and `RLIMIT_NPROC` in one order for `fork_current`,
     /// `link_child` and `link_thread`: `EINTR` (exiting/fatal), `ERESTARTNOINTR`
     /// (exec/stop/pending signal), or `EAGAIN` (`RLIMIT_NPROC` exceeded).
-    pub(super) fn check_nproc(&self, signal: &SignalState) -> Result<(), u32> {
+    pub(super) fn check_nproc(&self, process: &Process, signal: &SignalState) -> Result<(), u32> {
         signal.check_clone()?;
-        if !self.tree.allows_new_task(signal.rlimits.nproc().soft()) {
+        let c = process.creds();
+        let limit = signal.rlimits.nproc().soft();
+        if limit == u64::MAX || c.may_fork(0, 0) {
+            return Ok(());
+        }
+        let count = process.creds.lock().tasks.load(Ordering::Relaxed);
+        if !c.may_fork(count, limit) {
             return Err(errno::EAGAIN);
         }
         Ok(())
@@ -77,35 +92,71 @@ impl ProcTable {
         let matches = |tid: u32, pid: u32| match which {
             0 => tid == if who == 0 { caller.tid() } else { who as u32 },
             1 => self.tree.getpgid(caller.process().pid(), pid as i32).ok() == Some(group as u32),
-            _ => who == 0,
+            _ => self.procs.get(&pid).is_some_and(|p| {
+                p.creds().uids().real == if who == 0 { caller.process().creds().uids().real } else { who as u32 }
+            }),
+        };
+        let c = crate::vfs::cred::current();
+        let checked_nice = |target: &Process, old: i8, nice: i32| -> Result<i8, u32> {
+            let nice = nice.clamp(-20, 19) as i8;
+            if !c.may_renice(&target.creds()) {
+                return Err(errno::EPERM);
+            }
+            if nice < old
+                && !c.capable(lumen_cred::CAP_SYS_NICE)
+                && (20 - i32::from(nice)) as u64 > target.signal.lock().rlimits.get(RlimitKind::Nice).soft()
+            {
+                return Err(errno::EACCES);
+            }
+            Ok(nice)
         };
         let mut best = None;
+        let mut last_error = None;
         for (&tid, thread) in &self.threads {
             if matches(tid, thread.process().pid())
                 && let Some(kernel) = thread.scheduler_thread()
             {
                 if let Some(nice) = nice {
-                    kernel.set_nice(nice);
+                    match checked_nice(thread.process(), kernel.nice(), nice) {
+                        Ok(nice) => kernel.set_nice(i32::from(nice)),
+                        Err(e) => {
+                            last_error = Some(e);
+                            continue;
+                        }
+                    }
                 }
                 let value = (20 - i32::from(kernel.nice())) as u64;
                 best = Some(best.unwrap_or(0).max(value));
             }
         }
-        // Linux retains the leader task until reap, even after its last
-        // runnable thread and scheduler state have gone away.
+        // Snapshot the retained leader's nice before taking any other lock.
         for (&pid, process) in &self.procs {
             if !matches(pid, pid) {
                 continue;
             }
-            let mut retained = process.exited_leader_nice.lock();
-            if let Some(value) = retained.as_mut() {
-                if let Some(nice) = nice {
-                    *value = nice.clamp(-20, 19) as i8;
-                }
-                best = Some(best.unwrap_or(0).max((20 - i32::from(*value)) as u64));
+            let old = *process.exited_leader_nice.lock();
+            if let Some(old) = old {
+                let value = if let Some(nice) = nice {
+                    match checked_nice(process, old, nice) {
+                        Ok(nice) => {
+                            *process.exited_leader_nice.lock() = Some(nice);
+                            nice
+                        }
+                        Err(e) => {
+                            last_error = Some(e);
+                            continue;
+                        }
+                    }
+                } else {
+                    old
+                };
+                best = Some(best.unwrap_or(0).max((20 - i32::from(value)) as u64));
             }
         }
-        best.ok_or(errno::ESRCH)
+        match last_error {
+            Some(e) => Err(e),
+            None => best.ok_or(errno::ESRCH),
+        }
     }
 
     /// Record a successful single-threaded exec in the process tree.
@@ -124,13 +175,6 @@ impl ProcTable {
     #[cfg(feature = "ktest")]
     pub(super) fn set_last_pid_for_test(&mut self, last: u32) -> u32 {
         self.tree.set_last_pid_for_test(last)
-    }
-    /// Look up `pid` only if it is live (not an unreaped zombie).
-    pub(super) fn live_process(&self, pid: u32) -> Option<Arc<Process>> {
-        if matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
-            return None;
-        }
-        self.procs.get(&pid).cloned()
     }
     pub(super) fn lookup_thread(&self, tid: u32) -> Option<Arc<UserThread>> {
         self.threads.get(&tid).cloned()
@@ -179,9 +223,16 @@ impl ProcTable {
             }
             _ => [0; 2],
         };
+        let uid = match &ready {
+            lumen_proc::WaitReady::Reported(report) => {
+                self.procs.get(&report.pid()).expect("reported child").creds().uids().real
+            }
+            _ => 0,
+        };
         let gone = match &ready {
             lumen_proc::WaitReady::Reported(lumen_proc::Report::Reaped { pid, .. }) => {
                 let gone = self.procs.remove(pid).expect("reaped process in PROCS");
+                gone.charge_tasks(-1);
                 for (counter, ticks) in parent.children_ticks.iter().zip(ticks) {
                     counter.fetch_add(ticks, Ordering::Relaxed);
                 }
@@ -190,7 +241,7 @@ impl ProcTable {
             }
             _ => None,
         };
-        Ok(WaitResult { ready, gone, ticks })
+        Ok(WaitResult { ready, gone, ticks, uid })
     }
 
     /// Link `init` as pid 1 (`ProcTree::spawn_init`), setting its pid, or
@@ -232,7 +283,7 @@ impl ProcTable {
         request: ProcessClone,
     ) -> Result<u32, u32> {
         let signal = parent.process().signal.lock();
-        self.check_nproc(&signal)?;
+        self.check_nproc(parent.process(), &signal)?;
         let child = thread.process();
         // PROCS is held and the child is unreachable until insert_process:
         // no other thread can take its signal lock while we hold the parent's.
@@ -264,7 +315,10 @@ impl ProcTable {
         signal: &mut SignalState,
     ) -> Result<u32, u32> {
         let pid = thread.process().pid();
-        let tid = match self.check_nproc(signal).and_then(|()| self.tree.add_thread(pid).map_err(tree_errno)) {
+        let tid = match self
+            .check_nproc(thread.process(), signal)
+            .and_then(|()| self.tree.add_thread(pid).map_err(tree_errno))
+        {
             Ok(tid) => tid,
             Err(e) => {
                 signal.cancel_thread(signals);
@@ -302,6 +356,7 @@ impl ProcTable {
             thread.exchange_tid(old, pid);
             self.threads.insert(pid, entry);
             self.tree.remove_thread(pid, old).expect("exec caller's old tid");
+            thread.process().charge_tasks(-1);
             self.tree.rekey_creator(pid, old, Some(pid)).expect("exec caller's children re-keyed");
             *thread.process().exited_leader_nice.lock() = None;
             *thread.process().exited_leader_comm.lock() = None;
@@ -333,6 +388,7 @@ impl ProcTable {
         let displaced = self.threads.insert(tid, Arc::clone(thread));
         assert!(displaced.is_none(), "tid {tid} handed out while in PROCS");
         thread.process().live_threads.fetch_add(1, Ordering::SeqCst);
+        thread.process().charge_tasks(1);
     }
 
     /// Unlink `thread`: out of `threads`, its process's signal state and,
@@ -345,6 +401,10 @@ impl ProcTable {
         {
             panic!("thread {tid} of {pid} unlinked: {e}");
         }
+        if tid != pid {
+            thread.process().charge_tasks(-1);
+        }
+        // Linux retains a leader until reap, even after its thread has exited.
         if tid == pid {
             thread.process().set_exited_leader_pdeath(thread.pdeath_signal());
         }
@@ -407,10 +467,10 @@ impl ProcTable {
     /// Deliver `PR_SET_PDEATHSIG` for every thread of `child_pid` that set one
     /// (including an exited leader whose siblings still live, matching Linux's
     /// `for_each_thread`), as `SEND_SIG_NOINFO` (`SI_USER`,
-    /// `si_pid = sender_tgid`, `si_uid = 0`) to `child_pid`'s whole thread
+    /// `si_pid = sender_tgid`, `si_uid = sender real uid`) to `child_pid`'s whole thread
     /// group. Returns early without sending when `child_pid` is already a
     /// zombie. Caller holds `PROCS` with no `Process::signal` lock held.
-    fn send_pdeathsig(&mut self, child_pid: u32, sender_tgid: u32) {
+    fn send_pdeathsig(&mut self, child_pid: u32, sender: &Process) {
         if matches!(self.tree.state(child_pid), Some(ProcState::Zombie(_))) {
             return;
         }
@@ -420,7 +480,10 @@ impl ProcTable {
             i += 1;
             if let Some(sig) = sig {
                 // Linux's `forget_original_parent` likewise ignores delivery errors.
-                let _ = self.send_to(&child, None, user_noinfo_siginfo(sig, sender_tgid), SenderClass::SiUser);
+                let info = user_noinfo_siginfo(sig, sender.pid(), sender.creds().uids().real);
+                if self.signal_permission_as(sender, &child, Some(info)).is_ok() {
+                    let _ = self.send_to(&child, None, info, SenderClass::SiUser);
+                }
             }
         }
     }
@@ -432,13 +495,14 @@ impl ProcTable {
     /// `exit_in_tree` reparents those children to pid 1 and delivers their
     /// `PR_SET_PDEATHSIG` once.
     pub(super) fn reparent_thread_exit(&mut self, pid: u32, exiting_tid: u32) {
+        let sender = self.procs.get(&pid).expect("exiting process").clone();
         if let Some(next) = self.find_alive_thread(pid) {
             let mut cursor = RekeyCursor::START;
             while let Some((child_pid, next_cursor)) =
                 self.tree.rekey_creator_next(pid, exiting_tid, Some(next), cursor).expect("live parent rekey")
             {
                 cursor = next_cursor;
-                self.send_pdeathsig(child_pid, pid);
+                self.send_pdeathsig(child_pid, &sender);
             }
         } else {
             self.tree.rekey_creator(pid, exiting_tid, None).expect("live parent clear creator");
@@ -461,7 +525,7 @@ impl ProcTable {
     /// for its parent's wait stays. `NoMem` (nothing changed) if the
     /// heap refuses the tree's reservations or room for that list.
     pub(super) fn exit_in_tree(&mut self, pid: u32, status: ExitStatus) -> Result<Vec<Arc<Process>>, ExitError> {
-        assert!(self.procs.contains_key(&pid), "pid {pid} exits while not in PROCS");
+        let sender = self.procs.get(&pid).expect("exiting process").clone();
         assert!(self.no_thread_left(pid), "pid {pid} exits with a thread still linked");
         // At most itself and each zombie child leave.
         let mut gone = Vec::new();
@@ -474,17 +538,25 @@ impl ProcTable {
         for action in outcome {
             match action {
                 ExitAction::Released { child, .. } => {
-                    gone.push(self.procs.remove(&child).expect("released process"));
+                    let process = self.procs.remove(&child).expect("released process");
+                    process.charge_tasks(-1);
+                    gone.push(process);
                 }
                 ExitAction::Notify { parent, child, status, released } => {
-                    Self::notify_child(self.procs.get(&parent).expect("live parent"), child, status.into());
+                    Self::notify_child(
+                        self.procs.get(&parent).expect("live parent"),
+                        self.procs.get(&child).expect("notified child"),
+                        status.into(),
+                    );
                     if released.is_some() {
-                        gone.push(self.procs.remove(&child).expect("released zombie"));
+                        let process = self.procs.remove(&child).expect("released zombie");
+                        process.charge_tasks(-1);
+                        gone.push(process);
                     }
                 }
                 ExitAction::HangupThenContinue { pgid } => {
                     for signal in [Signal::HUP, Signal::CONT] {
-                        let _ = self.send_process(
+                        let _ = self.send_process_privileged(
                             INIT_PID,
                             -(pgid as i32),
                             Ok(Some(SigInfo::new(signal, general::SI_KERNEL as i32))),
@@ -501,7 +573,7 @@ impl ProcTable {
         while i < self.tree.children(INIT_PID).len() {
             let child_pid = self.tree.children(INIT_PID)[i];
             i += 1;
-            self.send_pdeathsig(child_pid, pid);
+            self.send_pdeathsig(child_pid, &sender);
         }
         Ok(gone)
     }
@@ -579,6 +651,25 @@ impl ProcTable {
         }
         rows.into_values().collect()
     }
+    /// Linux `kill_ok_by_cred` and the session-local SIGCONT exception.
+    fn signal_permission(&self, target: &Process, info: Option<SigInfo>) -> Result<(), u32> {
+        let Some(thread) = try_current_thread() else {
+            debug_assert!(crate::sched::current_address_space().is_none(), "user mm without Linux thread");
+            return Ok(());
+        };
+        self.signal_permission_as(thread.process(), target, info)
+    }
+
+    fn signal_permission_as(&self, caller: &Process, target: &Process, info: Option<SigInfo>) -> Result<(), u32> {
+        let cont = info.is_some_and(|i| i.signal() == Signal::CONT)
+            && self.tree.getsid(caller.pid(), 0).ok() == self.tree.getsid(caller.pid(), target.pid() as i32).ok();
+        if caller.creds().may_signal(&target.creds(), caller.pid() == target.pid(), cont) {
+            Ok(())
+        } else {
+            Err(errno::EPERM)
+        }
+    }
+
     pub(super) fn send_thread(
         &mut self,
         tgid: Option<u32>,
@@ -590,7 +681,9 @@ impl ProcTable {
         if tgid.is_some_and(|pid| pid != t.process().pid()) {
             return Err(errno::ESRCH);
         }
-        if let Some(info) = info? {
+        let info = info?;
+        self.signal_permission(t.process(), info)?;
+        if let Some(info) = info {
             self.send_to(t.process(), Some(tid), info, sender)?;
         }
         Ok(())
@@ -602,9 +695,35 @@ impl ProcTable {
         info: Result<Option<SigInfo>, u32>,
         sender: SenderClass,
     ) -> Result<(), u32> {
+        self.send_process_as(caller, pid, info, sender, false)
+    }
+
+    /// Trusted kernel delivery, equivalent to Linux's SEND_SIG_PRIV.
+    pub(super) fn send_process_privileged(
+        &mut self,
+        caller: u32,
+        pid: i32,
+        info: Result<Option<SigInfo>, u32>,
+        sender: SenderClass,
+    ) -> Result<(), u32> {
+        self.send_process_as(caller, pid, info, sender, true)
+    }
+
+    fn send_process_as(
+        &mut self,
+        caller: u32,
+        pid: i32,
+        info: Result<Option<SigInfo>, u32>,
+        sender: SenderClass,
+        privileged: bool,
+    ) -> Result<(), u32> {
         if pid > 0 {
             let process = self.procs.get(&(pid as u32)).cloned().ok_or(errno::ESRCH)?;
-            if let Some(info) = info? {
+            let info = info?;
+            if !privileged {
+                self.signal_permission(&process, info)?;
+            }
+            if let Some(info) = info {
                 self.send_to(&process, None, info, sender)?;
             }
             return Ok(());
@@ -621,12 +740,17 @@ impl ProcTable {
         if targets.is_empty() {
             return Err(errno::ESRCH);
         }
-        if let Some(info) = info? {
-            for process in targets {
-                self.send_to(&process, None, info, sender)?;
+        let info = info?;
+        let mut allowed = false;
+        for process in targets {
+            if privileged || self.signal_permission(&process, info).is_ok() {
+                allowed = true;
+                if let Some(info) = info {
+                    self.send_to(&process, None, info, sender)?;
+                }
             }
         }
-        Ok(())
+        if allowed || pid == -1 { Ok(()) } else { Err(errno::EPERM) }
     }
 
     /// Whether session `sid` has any live (non-zombie) member process.
@@ -772,6 +896,7 @@ impl ProcTable {
         if process.pid() == INIT_PID {
             return Ok(());
         }
+        let info = super::signal::visible_siginfo(info, &process.creds());
         let mut state = process.signal.lock();
         let (result, change) = Self::send_locked(&mut self.tree, process, &mut state, tid, info, sender, None);
         drop(state);
@@ -891,11 +1016,15 @@ impl ProcTable {
 
     fn notify_change(&self, child: u32, change: lumen_proc::StateChange, status: lumen_proc::WaitStatus) {
         if let lumen_proc::StateChange::Changed { parent: Some(parent) } = change {
-            Self::notify_child(self.procs.get(&parent).expect("live parent"), child, status);
+            Self::notify_child(
+                self.procs.get(&parent).expect("live parent"),
+                self.procs.get(&child).expect("notified child"),
+                status,
+            );
         }
     }
 
-    fn notify_child(parent: &Process, child: u32, status: lumen_proc::WaitStatus) {
+    fn notify_child(parent: &Process, child: &Process, status: lumen_proc::WaitStatus) {
         parent.child_changed();
         let mut state = parent.signal.lock();
         let action = state.action(Signal::CHLD);
@@ -908,9 +1037,12 @@ impl ProcTable {
         let status = status.siginfo();
         let mut bytes = [0; 128];
         bytes[8..12].copy_from_slice(&status.code.to_ne_bytes());
-        bytes[16..20].copy_from_slice(&child.to_ne_bytes());
+        bytes[16..20].copy_from_slice(&child.pid().to_ne_bytes());
+        bytes[20..24].copy_from_slice(&parent.creds().visible_id(child.creds().uids().real).to_ne_bytes());
         bytes[24..28].copy_from_slice(&status.status.to_ne_bytes());
-        state.send(None, SigInfo::from_user(Signal::CHLD, bytes), SenderClass::SiUser).expect("standard SIGCHLD");
+        state
+            .send_process_privileged(SigInfo::from_user(Signal::CHLD, bytes), SenderClass::SiUser)
+            .expect("standard SIGCHLD");
     }
 }
 
@@ -1072,6 +1204,55 @@ crate::ktest!(
         kassert!(child_proc.thread_pending_signals(child_sibling.tid()).contains(Signal::USR1));
         kassert!(!bystander_proc.thread_pending_signals(bystander.tid()).contains(Signal::USR2));
         table.check()?;
+        Ok(())
+    }
+);
+
+impl Drop for ProcTable {
+    fn drop(&mut self) {
+        for process in self.procs.values() {
+            let count = process.charged_tasks.load(Ordering::Relaxed);
+            process.charge_tasks(-(count as i64));
+        }
+    }
+}
+
+crate::ktest!(
+    fn credentials_pdeath_checks_exiting_parent() {
+        use crate::{kassert, kassert_eq};
+        fn process() -> Arc<Process> {
+            Arc::new(Process::new(
+                None,
+                None,
+                None,
+                SignalState::new(),
+                ConsoleState::new(ConsoleIo::Capture, Vec::new()),
+                false,
+                None,
+            ))
+        }
+        let mut table = ProcTable::new(PID_MAX);
+        let init = process();
+        table.link_init(&init).map_err(|_| "init")?;
+        let parent = Arc::new(UserThread::unbound_for_ktest(process()));
+        table.link_root(&parent).ok_or("parent")?;
+        let child = Arc::new(UserThread::unbound_for_ktest(process()));
+        let pid = table.link_child(&parent, &child, ProcessClone::FORK).map_err(|_| "child")?;
+        child.set_pdeath_signal(Some(Signal::USR1));
+        child.process().signal.lock().set_blocked(pid, Blocked::new(lumen_signal::SigSet::of(&[Signal::USR1])));
+        parent
+            .process()
+            .update_creds(|_| Ok((lumen_cred::Creds::sandbox(19005, 19005, 0).unwrap(), ())))
+            .map_err(|_| "drop parent")?;
+        table.send_pdeathsig(pid, parent.process());
+        kassert!(!child.process().thread_pending_signals(pid).contains(Signal::USR1));
+        child
+            .process()
+            .update_creds(|_| Ok((lumen_cred::Creds::sandbox(19005, 19005, 0).unwrap(), ())))
+            .map_err(|_| "same uid")?;
+        child.set_pdeath_signal(Some(Signal::USR1));
+        table.send_pdeathsig(pid, parent.process());
+        kassert_eq!(child.process().thread_pending_signals(pid).contains(Signal::USR1), true);
         Ok(())
     }
 );

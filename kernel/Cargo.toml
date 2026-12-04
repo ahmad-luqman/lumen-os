@@ -24,6 +24,7 @@ log.workspace = true
 lumen-acpi.workspace = true
 lumen-app-api.workspace = true
 lumen-bcache.workspace = true
+lumen-cred = { path = "../crates/lumen-cred" }
 lumen-demo.workspace = true
 lumen-elf.workspace = true
 lumen-epoll.workspace = true

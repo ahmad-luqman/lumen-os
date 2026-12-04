@@ -85,7 +85,7 @@ pub struct AuxvInfo {
     pub gid: u64,
     /// `AT_EGID`: effective GID.
     pub egid: u64,
-    /// `AT_SECURE`: secure mode flag (`0`).
+    /// `AT_SECURE`: secure-exec flag; the kernel fills it from the exec credential transform.
     pub secure: u64,
     /// `AT_CLKTCK`: clock ticks per second (`100`).
     pub clktck: u64,

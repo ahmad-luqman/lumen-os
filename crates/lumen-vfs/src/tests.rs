@@ -844,7 +844,7 @@ impl VfsInode for MemInode {
 }
 
 fn setup_vfs() -> (TestTables, Arc<MemFs>) {
-    let tables = TestTables::new();
+    let tables = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
     let root_fs = MemFs::new(DevId::ROOT, "ext4", false);
     tables.mount_root(root_fs.clone()).unwrap();
     (tables, root_fs)
@@ -1069,7 +1069,6 @@ fn magic_symlinks_and_rofs_exempt_chardev() {
     let (null_inode, _) =
         open_inode(&env, None, b"/dev/null", OpenFlags(OpenFlags::O_WRONLY | OpenFlags::O_TRUNC), 0, 0).unwrap();
     assert_eq!(null_inode.inode_type(), InodeType::CharDevice);
-    assert_eq!(check_access(&env, &null_inode, AccessMask(AccessMask::W_OK), 0, 0), Ok(()));
     // A namespace change on the read-only mount returns EROFS.
     assert_eq!(
         open_inode(&env, None, b"/dev/newfile", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0)
@@ -1996,18 +1995,6 @@ fn hard_links_access_checks_and_symlink_creation_edges() {
     assert_eq!(symlink_at(&env, b"", None, b"/empty_sym").unwrap_err(), VfsError::NoEnt);
     assert_eq!(symlink_at(&env, b"/sub", None, b"/new_sym/").unwrap_err(), VfsError::NoEnt);
     assert_eq!(symlink_at(&env, b"/sub", None, b"/sub/").unwrap_err(), VfsError::Exist);
-
-    // access(2) checks for root vs non-root uid/gid/other
-    orig.set_owner(Some(1000), Some(1000)).unwrap();
-    orig.set_mode(0o640).unwrap();
-    assert_eq!(check_access(&env, &orig, AccessMask(AccessMask::R_OK | AccessMask::W_OK), 1000, 1000), Ok(()));
-    assert_eq!(check_access(&env, &orig, AccessMask(AccessMask::W_OK), 2000, 1000), Err(VfsError::Acces));
-    assert_eq!(check_access(&env, &orig, AccessMask(AccessMask::R_OK), 2000, 1000), Ok(()));
-    assert_eq!(check_access(&env, &orig, AccessMask(AccessMask::R_OK), 2000, 2000), Err(VfsError::Acces));
-    // Root X_OK requires at least one execute bit on non-dirs
-    assert_eq!(check_access(&env, &orig, AccessMask(AccessMask::X_OK), 0, 0), Err(VfsError::Acces));
-    orig.set_mode(0o641).unwrap();
-    assert_eq!(check_access(&env, &orig, AccessMask(AccessMask::X_OK), 0, 0), Ok(()));
 }
 
 #[test]
@@ -2299,7 +2286,7 @@ fn dotdot_unifies_through_inode_cache_and_crosses_stacked_mounts() {
         }
     }
 
-    let env = TestTables::new();
+    let env = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
     let mem_fs = MemFs::new(DevId::ROOT, "fresh", false);
     let fresh_fs = Arc::new(FreshRootFs { inner: Arc::clone(&mem_fs) });
     env.mount_root(fresh_fs).unwrap();
@@ -2620,7 +2607,7 @@ fn post_mutation_dentry_invalidation_and_fd_ref_sync() {
 
     impl SpyEnv {
         fn new(root: Arc<MemFs>) -> Self {
-            let inner = TestTables::new();
+            let inner = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
             inner.mount_root(root).unwrap();
             Self { inner, invalidations: AtomicU32::new(0), dir_invalidations: AtomicU32::new(0) }
         }
@@ -2829,7 +2816,7 @@ fn post_mutation_dentry_invalidation_and_fd_ref_sync() {
 #[test]
 fn unchallenged_edges_tmpfile_link_empty_path_and_access() {
     let (env, _) = setup_vfs();
-    let dir = mkdir_at(&env, None, b"/dir", 0o755, 0).unwrap();
+    let _dir = mkdir_at(&env, None, b"/dir", 0o755, 0).unwrap();
 
     // 1. O_TMPFILE -> EOPNOTSUPP across access modes and flags.
     for extra in [OpenFlags::O_RDONLY, OpenFlags::O_RDWR, OpenFlags::O_WRONLY | OpenFlags::O_EXCL] {
@@ -2856,50 +2843,12 @@ fn unchallenged_edges_tmpfile_link_empty_path_and_access() {
         VfsError::NoEnt
     );
     drop(guard);
-
-    // 3. check_access uid/gid/mode edges.
-    let (acc_file, _) =
-        open_inode(&env, None, b"/dir/acc", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o077, 0).unwrap();
-    acc_file.set_owner(Some(1000), Some(1000)).unwrap();
-
-    // Invalid mask -> EINVAL.
-    assert_eq!(check_access(&env, &acc_file, AccessMask(1 << 4), 1000, 1000), Err(VfsError::Inval));
-    // F_OK succeeds even with 0000 mode.
-    acc_file.set_mode(0o000).unwrap();
-    assert_eq!(check_access(&env, &acc_file, AccessMask(AccessMask::F_OK), 2000, 2000), Ok(()));
-    // Owner bits take precedence over group/other even when group/other are 7.
-    acc_file.set_mode(0o077).unwrap();
-    assert_eq!(check_access(&env, &acc_file, AccessMask(AccessMask::R_OK), 1000, 1000), Err(VfsError::Acces));
-    assert_eq!(check_access(&env, &acc_file, AccessMask(AccessMask::W_OK), 1000, 2000), Err(VfsError::Acces));
-    assert_eq!(check_access(&env, &acc_file, AccessMask(AccessMask::X_OK), 1000, 2000), Err(VfsError::Acces));
-    // Group bits take precedence over other bits when uid != owner && gid == file.gid.
-    acc_file.set_mode(0o707).unwrap();
-    assert_eq!(check_access(&env, &acc_file, AccessMask(AccessMask::R_OK), 2000, 1000), Err(VfsError::Acces));
-    assert_eq!(check_access(&env, &acc_file, AccessMask(AccessMask::R_OK), 2000, 2000), Ok(()));
-    // Root bypasses R_OK/W_OK on 0000 file and X_OK on 0000 dir, but fails X_OK on 0000 file.
-    acc_file.set_mode(0o000).unwrap();
-    dir.set_mode(0o000).unwrap();
-    assert_eq!(check_access(&env, &acc_file, AccessMask(AccessMask::R_OK | AccessMask::W_OK), 0, 0), Ok(()));
-    assert_eq!(check_access(&env, &acc_file, AccessMask(AccessMask::X_OK), 0, 0), Err(VfsError::Acces));
-    assert_eq!(check_access(&env, &dir, AccessMask(AccessMask::X_OK), 0, 0), Ok(()));
-    // ROFS blocks W_OK even for uid == 0 unless exempt (a special file).
-    let ro_mp = mkdir_at(&env, None, b"/ro_acc", 0o755, 0).unwrap();
-    let ro_fs = MemFs::new(DevId::makedev(0, 34), "rofs", true);
-    let ro_reg =
-        MemInode::new_file(DevId::makedev(0, 34), 99, 0o666, Arc::clone(&ro_fs.registry), Arc::clone(&ro_fs.next_ino));
-    ro_fs.root.inner.lock().unwrap().children.insert(b"non_exempt".to_vec(), ro_reg);
-    let ro_exempt: Arc<dyn VfsInode> = ro_fs.add_char_device(&ro_fs.root, b"exempt", 0o666, DevId::makedev(1, 3));
-    env.mount(ro_mp, "/ro_acc", ro_fs).unwrap();
-    let non_exempt = resolve_path(&env, None, b"/ro_acc/non_exempt", ResolveFlags::default()).unwrap().inode;
-    assert_eq!(check_access(&env, &non_exempt, AccessMask(AccessMask::F_OK), 0, 0), Ok(()));
-    assert_eq!(check_access(&env, &non_exempt, AccessMask(AccessMask::W_OK), 0, 0), Err(VfsError::RoFs));
-    assert_eq!(check_access(&env, &ro_exempt, AccessMask(AccessMask::W_OK), 0, 0), Ok(()));
 }
 
 /// #291: on a read-only mount, `access(W_OK)` and a write open agree. The
 /// special files (character and block devices, FIFOs, sockets) pass, as
 /// Linux's `special_file()`; a regular file, a directory and a symlink get
-/// `EROFS` from `check_access`. A write open of a regular file is `EROFS`;
+/// `EROFS` from `faccessat`. A write open of a regular file is `EROFS`;
 /// a directory's is `EISDIR` and a symlink's (`O_NOFOLLOW`) `ELOOP`, both
 /// checked first, as Linux's `do_open` and `may_open` order them.
 #[test]
@@ -2930,7 +2879,6 @@ fn rofs_exempts_every_special_file_in_access_and_open() {
 
     let nofollow = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
     let inode = |name: &str| resolve_path(&env, None, format!("/ro/{name}").as_bytes(), nofollow).unwrap().inode;
-    let w_ok = AccessMask(AccessMask::W_OK);
     let open = |name: &str, bits: u32| {
         open_inode(&env, None, format!("/ro/{name}").as_bytes(), OpenFlags(bits), 0, 0).map(|(i, _)| i.inode_type())
     };
@@ -2939,15 +2887,9 @@ fn rofs_exempts_every_special_file_in_access_and_open() {
     for (name, ty) in special {
         let node = inode(name);
         assert_eq!(node.inode_type(), ty);
-        assert_eq!(check_access(&env, &node, w_ok, 0, 0), Ok(()), "{name}: access(W_OK)");
         for bits in writes {
             assert_eq!(open(name, bits), Ok(ty), "{name}: open({bits:#o})");
         }
-    }
-    for name in ["file", "dir", "link"] {
-        let node = inode(name);
-        assert_eq!(check_access(&env, &node, w_ok, 0, 0), Err(VfsError::RoFs), "{name}: access(W_OK)");
-        assert_eq!(check_access(&env, &node, AccessMask(AccessMask::R_OK), 0, 0), Ok(()), "{name}: R_OK");
     }
     for bits in writes {
         assert_eq!(open("file", bits), Err(VfsError::RoFs), "file: open({bits:#o})");
@@ -3735,7 +3677,7 @@ type TestTables = VfsTables<TestLocks>;
 /// Tables built as the kernel's are (`VfsTables::new`), with `root`
 /// mounted at `/`.
 fn mounted_tables(root: Arc<dyn FileSystem>) -> Arc<TestTables> {
-    let env = Arc::new(TestTables::new());
+    let env = Arc::new(TestTables::new(|_, _| Ok(()), |_, _| Ok(())));
     env.mount_root(root).unwrap();
     env
 }
@@ -3747,6 +3689,8 @@ fn mounted_tables_with(root: Arc<dyn FileSystem>, dentry_capacity: usize, remova
         TestLock::new(MountTable::new()),
         TestLock::new(DentryCache::new(dentry_capacity)),
         TestLock::new(InodeCache::with_removal_history(removal_history)),
+        |_, _| Ok(()),
+        |_, _| Ok(()),
     ));
     env.mount_root(root).unwrap();
     env
@@ -5267,7 +5211,13 @@ fn refused_mounts_drop_their_arcs_after_releasing_lock9() {
     };
     let fresh = |name: &[u8]| root.lookup(name).unwrap();
 
-    refused("no root mounted", &TestTables::new(), fresh(b"d"), DevId::TMPFS, VfsError::NoEnt);
+    refused(
+        "no root mounted",
+        &TestTables::new(|_, _| Ok(()), |_, _| Ok(())),
+        fresh(b"d"),
+        DevId::TMPFS,
+        VfsError::NoEnt,
+    );
     let env = mounted_tables(Arc::clone(&root_fs) as Arc<dyn FileSystem>);
     refused("a mountpoint that isn't a directory", &env, fresh(b"f"), DevId::TMPFS, VfsError::NotDir);
     refused("a filesystem already mounted (its device)", &env, fresh(b"d"), DevId::ROOT, VfsError::Busy);
@@ -5309,7 +5259,7 @@ fn mount_seeds_losing_to_a_cached_root_drop_after_releasing_lock9() {
     inner.handle_drops.expect(1, "mount's losing root", || env.mount(mp, "/mnt", fs as Arc<dyn FileSystem>).unwrap());
     assert!(Arc::ptr_eq(&env.inode_get(DevId::TMPFS, seeded.ino()).unwrap(), &seeded), "mount: the cached root lost");
 
-    let env = TestTables::new();
+    let env = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
     let fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let inner = Arc::clone(&fs.inner);
     let seeded = env.inode_get_or_insert(fs.root_inode());
@@ -8578,7 +8528,7 @@ fn gate_vfs(names: &[&str]) -> Gate {
         })
         .collect();
     let rename_lock = Arc::new(Mutex::new(()));
-    let env = TestTables::new();
+    let env = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
     env.mount_root(Arc::new(GateFs { root: Arc::clone(&root), rename_lock: Arc::clone(&rename_lock) })).unwrap();
     Gate { env, root, files, rename_lock }
 }
@@ -8962,7 +8912,7 @@ fn not_a_name_errno_per_operation_ahead_of_erofs() {
     open_inode(&env, None, b"/f", OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDWR), 0o644, 0).unwrap();
     let ro_mp = mkdir_at(&env, None, b"/ro", 0o755, 0).unwrap();
     env.mount(ro_mp, "/ro", MemFs::new(DevId::makedev(0, 72), "rofs", true)).unwrap();
-    let ro_root = TestTables::new();
+    let ro_root = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
     ro_root.mount_root(MemFs::new(DevId::ROOT, "ext4", true)).unwrap();
 
     let creat = OpenFlags(OpenFlags::O_CREAT | OpenFlags::O_RDONLY);
@@ -10066,10 +10016,6 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
         open_inode_guarded(&env, None, b"/ro/plain", OpenFlags::from_bits(OpenFlags::O_WRONLY), 0, 0).err(),
         Some(VfsError::RoFs)
     );
-    assert_eq!(
-        check_access(&env, &(Arc::clone(&plain) as Arc<dyn VfsInode>), AccessMask(AccessMask::W_OK), 0, 0),
-        Err(VfsError::RoFs)
-    );
 
     // 2. Virtual control file (`WritePolicy::SkipRoMount`, like uid_map) opens
     //    O_WRONLY / O_RDWR / O_TRUNC on the read-only mount, passes root W_OK,
@@ -10092,7 +10038,6 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
         assert_eq!(opened.path(), b"/ro/uid_map");
         assert_eq!(opened.inode().write_at(0, b"0 0 1\n"), Err(VfsError::Perm));
     }
-    assert_eq!(check_access(&env, &id_map, AccessMask(AccessMask::W_OK), 0, 0), Ok(()));
 
     // 2b. Immutable inode on a read-only mount fails with RoFs (not Perm):
     //     pins Linux's `sb_permission` preceding `IS_IMMUTABLE` in both open and access.
@@ -10117,7 +10062,6 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
         );
     }
     assert_eq!(ro_imm_trunc.load(Ordering::Relaxed), 0);
-    assert_eq!(check_access(&env, &ro_imm, AccessMask(AccessMask::W_OK), 0, 0), Err(VfsError::RoFs));
 
     // 3. Immutable unmounted nsfs target behind a magic symlink:
     //    - O_RDONLY and O_PATH succeed and adopt `pseudo_path`;
@@ -10181,7 +10125,6 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
         );
     }
     assert_eq!(ns_trunc.load(Ordering::Relaxed), 0);
-    assert_eq!(check_access(&env, &ns_target, AccessMask(AccessMask::W_OK), 0, 0), Err(VfsError::Perm));
     assert!(env.inode_get(DevId::NSFS, procfs::INO_INIT_NET_NS).is_none());
 
     // 4. A magic symlink returning `Some(Err(e))` fails traversal directly
@@ -10245,31 +10188,6 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
 }
 
 #[test]
-fn local_port_range_policy_denies_non_root_writes() {
-    let (env, _) = setup_vfs();
-    let kind = procfs::ProcKind::LocalPortRange;
-    let registry: InodeRegistry = Arc::new(Mutex::new(BTreeMap::new()));
-    let next_ino = Arc::new(AtomicU64::new(20));
-    let inner = MemInode::new_file(DevId::PROCFS, kind.ino(), kind.mode(), registry, next_ino);
-    let inode: Arc<dyn VfsInode> = Arc::new(SpecialPolicyInode {
-        inner,
-        dev: DevId::PROCFS,
-        cacheable: kind.cacheable(),
-        write_policy: kind.write_policy(),
-        pseudo_path: None,
-        magic_result: None,
-        magic_calls: Arc::new(AtomicU64::new(0)),
-        readlink_calls: Arc::new(AtomicU64::new(0)),
-        truncate_calls: Arc::new(AtomicU64::new(0)),
-    });
-    assert_eq!(check_access(&env, &inode, AccessMask(AccessMask::W_OK), 0, 0), Ok(()));
-    for (uid, gid) in [(1000, 0), (1000, 1000)] {
-        assert_eq!(check_access(&env, &inode, AccessMask(AccessMask::W_OK), uid, gid), Err(VfsError::Acces));
-        assert_eq!(check_access(&env, &inode, AccessMask(AccessMask::R_OK), uid, gid), Ok(()));
-    }
-}
-
-#[test]
 fn fsnotify_ops_and_umount_hooks() {
     use crate::fsnotify::{self, FsEvent, FsNotifyHooks};
     use std::cell::RefCell;
@@ -10318,7 +10236,8 @@ fn fsnotify_ops_and_umount_hooks() {
         LOG.with(|log| core::mem::take(&mut *log.borrow_mut()))
     }
 
-    let env = VfsTables::<TestLocks>::with_hooks(FsNotifyHooks { next_cookie, emit: record });
+    let env =
+        VfsTables::<TestLocks>::with_hooks(FsNotifyHooks { next_cookie, emit: record }, |_, _| Ok(()), |_, _| Ok(()));
     let root_fs = MemFs::new(DevId::makedev(0, 1), "memfs", false);
     env.mount_root(Arc::clone(&root_fs) as Arc<dyn FileSystem>).unwrap();
     let root_id = root_fs.root_inode().lock_id();
@@ -10752,7 +10671,8 @@ fn fsnotify_post_removal_error_still_emits_and_checks_delete() {
         LOG.with(|log| core::mem::take(&mut *log.borrow_mut()))
     }
 
-    let env = VfsTables::<TestLocks>::with_hooks(FsNotifyHooks { next_cookie: || 1, emit });
+    let env =
+        VfsTables::<TestLocks>::with_hooks(FsNotifyHooks { next_cookie: || 1, emit }, |_, _| Ok(()), |_, _| Ok(()));
     let inner = MemFs::new(DevId::makedev(0, 77), "memfs", false);
     let root: Arc<dyn VfsInode> = Arc::new(PostErrDir(inner.root_inode()));
     let root_id = root.lock_id();
@@ -10808,4 +10728,105 @@ fn fsnotify_post_removal_error_still_emits_and_checks_delete() {
         ]
     );
     drop(open_s);
+}
+
+#[test]
+fn creation_failure_unlinks_every_entry_kind() {
+    let (env, root) = setup_vfs();
+    let env = env.with_credentials(|_, _| Ok(()), |_, _| Err(VfsError::Perm));
+    assert_eq!(open_inode(&env, None, b"/file", OpenFlags(OpenFlags::O_CREAT), 0o755, 0).err(), Some(VfsError::Perm));
+    assert_eq!(mkdir_at(&env, None, b"/dir", 0o755, 0).err(), Some(VfsError::Perm));
+    assert_eq!(mknod_at(&env, None, b"/node", InodeType::File, 0o755, 0, DevId::default()).err(), Some(VfsError::Perm));
+    assert_eq!(symlink_at(&env, b"target", None, b"/link").err(), Some(VfsError::Perm));
+    for name in [b"file".as_slice(), b"dir", b"node", b"link"] {
+        assert_eq!(root.root.lookup(name).err(), Some(VfsError::NoEnt));
+    }
+}
+
+#[test]
+fn final_parent_search_and_cross_directory_rename_permissions() {
+    use crate::mount::Permission;
+    let (env, _) = setup_vfs();
+    let a = mkdir_at(&env, None, b"/a", 0o777, 0).unwrap();
+    mkdir_at(&env, None, b"/b", 0o777, 0).unwrap();
+    let child = mkdir_at(&env, None, b"/a/child", 0o555, 0).unwrap();
+    let victim = mkdir_at(&env, None, b"/b/victim", 0o555, 0).unwrap();
+    let env = env.with_credentials(
+        |inode, permission| {
+            let mask = match permission {
+                Permission::Access(m) | Permission::AccessReal(m) => m,
+                _ => return Ok(()),
+            };
+            if inode.stat()?.mode & u16::from(mask) == u16::from(mask) { Ok(()) } else { Err(VfsError::Acces) }
+        },
+        |_, _| Ok(()),
+    );
+    assert_eq!(rename_at2(&env, None, b"/a/child", None, b"/b/child", RenameFlags(0)), Err(VfsError::Acces));
+    child.set_mode(0o777).unwrap();
+    assert_eq!(
+        rename_at2(&env, None, b"/a/child", None, b"/b/victim", RenameFlags(RenameFlags::EXCHANGE)),
+        Err(VfsError::Acces)
+    );
+    victim.set_mode(0o777).unwrap();
+    assert_eq!(rename_at2(&env, None, b"/a/child", None, b"/b/victim", RenameFlags(RenameFlags::EXCHANGE)), Ok(()));
+    a.set_mode(0).unwrap();
+    assert_eq!(resolve_parent(&env, None, b"/a/child").err(), Some(VfsError::Acces));
+    assert_eq!(resolve_parent(&env, Some(&a), b"child").err(), Some(VfsError::Acces));
+    assert_eq!(crate::resolve_parent_real_access(&env, Some(&a), b"child").err(), Some(VfsError::Acces));
+    assert_eq!(
+        open_inode(&env, None, b"/a/child", OpenFlags(OpenFlags::O_CREAT), 0o755, 0).err(),
+        Some(VfsError::Acces)
+    );
+    assert_eq!(mkdir_at(&env, None, b"/a/child", 0o755, 0).err(), Some(VfsError::Acces));
+    let env = env.with_credentials(
+        |_, op| if matches!(op, Permission::AccessReal(_)) { Err(VfsError::Acces) } else { Ok(()) },
+        |_, _| Ok(()),
+    );
+    assert!(resolve_parent(&env, Some(&a), b"child").is_ok());
+    assert_eq!(crate::resolve_parent_real_access(&env, Some(&a), b"child").err(), Some(VfsError::Acces));
+}
+
+#[test]
+fn creating_linking_and_renaming_into_a_directory_need_its_write_and_search() {
+    use crate::mount::Permission;
+    let (env, _) = setup_vfs();
+    mkdir_at(&env, None, b"/ro", 0o555, 0).unwrap();
+    open_inode(&env, None, b"/src", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).unwrap();
+    let env = env.with_credentials(
+        |inode, permission| {
+            let mask = match permission {
+                Permission::Access(m) | Permission::AccessReal(m) => m,
+                _ => return Ok(()),
+            };
+            if inode.stat()?.mode & u16::from(mask) == u16::from(mask) { Ok(()) } else { Err(VfsError::Acces) }
+        },
+        |_, _| Ok(()),
+    );
+    assert_eq!(open_inode(&env, None, b"/ro/x", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).err(), Some(VfsError::Acces));
+    assert_eq!(mkdir_at(&env, None, b"/ro/d", 0o755, 0).err(), Some(VfsError::Acces));
+    assert_eq!(link_at(&env, None, b"/src", None, b"/ro/l", false, false).err(), Some(VfsError::Acces));
+    assert_eq!(rename_at2(&env, None, b"/src", None, b"/ro/r", RenameFlags(0)).err(), Some(VfsError::Acces));
+}
+
+#[test]
+fn mkdir_masks_requested_setid_bits() {
+    let (env, _) = setup_vfs();
+    let dir = mkdir_at(&env, None, b"/masked", 0o7777, 0).unwrap();
+    assert_eq!(dir.stat().unwrap().mode & 0o7777, 0o1777);
+}
+
+#[test]
+fn creation_rollback_error_preserves_initialization_error() {
+    let (env, root) = setup_vfs();
+    // Remove the name during the initialization failure, so the rollback's
+    // unlink fails with ENOENT. The caller must still receive the initial EPERM.
+    let env = env.with_credentials(
+        |_, _| Ok(()),
+        |_, parent| {
+            parent.unlink(b"failed")?;
+            Err(VfsError::Perm)
+        },
+    );
+    assert_eq!(open_inode(&env, None, b"/failed", OpenFlags(OpenFlags::O_CREAT), 0o755, 0).err(), Some(VfsError::Perm));
+    assert_eq!(root.root.lookup(b"failed").err(), Some(VfsError::NoEnt));
 }

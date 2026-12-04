@@ -135,10 +135,15 @@ fn read_info(info: UserPtr) -> Result<[u8; 128], u32> {
     copy_from_user(&mut bytes, info.addr()).map_err(|e| e.to_errno())?;
     Ok(bytes)
 }
-fn queued_info(target: i32, sig: i32, bytes: [u8; 128]) -> Result<Result<Option<SigInfo>, u32>, u32> {
+fn queued_info(target: i32, sig: i32, mut bytes: [u8; 128]) -> Result<Result<Option<SigInfo>, u32>, u32> {
     let code = i32::from_le_bytes(bytes[8..12].try_into().unwrap());
     if (code >= 0 || code == general::SI_TKILL) && target as u32 != current_thread().tid() {
         return Err(errno::EPERM);
+    }
+    // Only sender layouts contain si_uid here; SI_TIMER uses this word for
+    // si_overrun and must retain the supplied timer payload.
+    if code == general::SI_USER as i32 || code == general::SI_TKILL || code == general::SI_QUEUE {
+        bytes[20..24].copy_from_slice(&crate::vfs::cred::current().uids().real.to_le_bytes());
     }
     Ok(signal_info(sig, bytes))
 }
@@ -219,6 +224,7 @@ fn sender_info(sig: i32, code: i32) -> Result<Option<SigInfo>, u32> {
     let mut bytes = [0; 128];
     bytes[8..12].copy_from_slice(&code.to_le_bytes());
     bytes[16..20].copy_from_slice(&current_process().pid().to_le_bytes());
+    bytes[20..24].copy_from_slice(&crate::vfs::cred::current().uids().real.to_le_bytes());
     signal_info(sig, bytes)
 }
 /// kill(pid, sig) (62): find process/group targets before checking the signal number.
@@ -538,6 +544,28 @@ crate::ktest!(
             })();
             process::remove_ktest_thread(&extra);
             checked
+        })?
+    }
+);
+
+crate::ktest!(
+    fn credentials_signal_sender_uid_and_namespace() {
+        use crate::{kassert_eq, linux::process};
+        use lumen_signal::Blocked;
+        process::in_test_process(|pid| {
+            let p = current_process();
+            p.update_creds(|_| Ok((lumen_cred::Creds::sandbox(1000, 1000, 0).unwrap(), ()))).map_err(|_| "uid")?;
+            set_current_blocked(Blocked::new(SigSet::of(&[Signal::USR1])));
+            for expected in [1000, 65534] {
+                if expected == 65534 {
+                    p.update_creds(|c| c.new_user_namespace(19001).map(|c| (c, ())).map_err(|_| errno::EPERM))
+                        .map_err(|_| "namespace")?;
+                }
+                kassert_eq!(sys_kill(pid as i32, Signal::USR1.number() as i32), 0);
+                let info = current_thread().wait_signal(SigSet::of(&[Signal::USR1]), None).map_err(|_| "dequeue")?;
+                kassert_eq!(u32::from_le_bytes(info.bytes()[20..24].try_into().unwrap()), expected);
+            }
+            Ok(())
         })?
     }
 );

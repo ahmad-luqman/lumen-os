@@ -10,6 +10,7 @@
 //! this file's code).
 
 pub mod anon;
+pub(crate) mod cred;
 pub mod devfs;
 pub mod devpts;
 pub mod ext4;
@@ -157,6 +158,8 @@ static TABLES: KernelVfsTables = KernelVfsTables::from_locks_with_hooks(
     KernelVfsLock::new_const(DentryCache::with_default_capacity()),
     KernelVfsLock::new_const(InodeCache::new()),
     lumen_vfs::FsNotifyHooks { next_cookie: inotify::next_cookie, emit: inotify::emit_from_vfs },
+    cred::permission,
+    cred::created,
 );
 /// Mounted ext4 filesystems (including ktest/procfs volumes) for the
 /// page-cache reclaimer (#579). (`sync_all` uses `snapshot_filesystems`.)
