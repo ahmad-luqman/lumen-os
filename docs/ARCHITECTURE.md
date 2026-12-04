@@ -7959,27 +7959,32 @@ PR needs a heavy run on KVM.
 
 #### M11: Lumen integration (designed in #651)
 
-M11 (its epic is filed once this design merges) puts Lumen's own principles back on top of the Linux ABI:
-Principle 2 (no ambient authority) as Linux-API sandboxes, Principle 3
-(everything can be undone) as block-level copy-on-write snapshots, and
-Principle 4 (everything can be seen) as X-ray for Linux workloads. It also
-puts the desktop's terminal windows on real PTYs and runs a Claude agent in
-userspace inside a sandbox.
+M11 puts Lumen's own principles back on top of the Linux ABI. Its epic is
+filed once this design merges.
+- **Principle 2** (no ambient authority) becomes Linux-API sandboxes.
+- **Principle 3** (everything can be undone) becomes block-level
+  copy-on-write snapshots.
+- **Principle 4** (everything can be seen) becomes X-ray for Linux
+  workloads.
 
-**The two choices ROADMAP left open** (the user chose both on 2026-12-04):
-- **Sandboxes go through the Linux API.** They use `capset` drops, the
+It also puts the desktop's terminal windows on real PTYs, and runs a Claude
+agent in userspace inside a sandbox.
+
+**The two choices ROADMAP left open.** The user chose both on 2026-12-04:
+- **Sandboxes go through the Linux API.** That means `capset` drops, the
   `setuid` family, `PR_SET_NO_NEW_PRIVS`, `unshare`/`setns` for mount and
-  network namespaces, bind mounts, `pivot_root` and `chroot`. Unmodified
-  tools (busybox `unshare`, `nsenter`, `setpriv`, `chroot`, `pivot_root`, all
-  in the pinned images) work, and #540's gVisor cases become tests. Two
-  things have no Linux API, the peer allowlist and the memory budget, so
-  they come from Lumen's `sandbox` shell command only (S3).
-- **Snapshots are block-level CoW under ext4**, not OverlayFS. So #630
-  (xattrs) is not a prerequisite and stays in the backlog: the xattr calls
-  keep answering `-EOPNOTSUPP`. The cost is that undo works on a whole
-  volume, not per file (N).
+  network namespaces, bind mounts, `pivot_root` and `chroot`.
+  - Unmodified tools work: busybox `unshare`, `nsenter`, `setpriv`, `chroot`
+    and `pivot_root`, all in the pinned images.
+  - #540's gVisor cases become tests.
+  - Two things have no Linux API, the peer allowlist and the memory budget.
+    They come only from Lumen's `sandbox` shell command (S3).
+- **Snapshots are block-level CoW under ext4**, not OverlayFS.
+  - #630 (xattrs) is therefore not a prerequisite and stays in the backlog;
+    the xattr calls keep answering `-EOPNOTSUPP`.
+  - The cost is that undo works on a whole volume, not per file (N1, N2).
 
-**Lanes.** Seven PRs, one writer each, in four waves. A wave starts once its
+**Lanes.** Nine PRs, one writer each, in five waves. A wave starts once its
 dependencies have merged:
 
 | Lane | Wave | Depends on | Writer |
@@ -7987,393 +7992,563 @@ dependencies have merged:
 | T: PTY terminal windows | wave 1 | none | agy |
 | S1: credentials, capabilities, the minimal user namespace | wave 1 | none | Codex |
 | S2: mount namespaces | wave 2 | S1 | Codex |
-| X: X-ray for Linux workloads | wave 2 | none (after T in the review queue) | agy |
+| X: X-ray for Linux workloads | wave 2 | none | agy |
 | S3: network namespaces, the peer allowlist, the memory budget | wave 3 | S2 | Codex |
-| N: snapshots, `snap` and `undo` | wave 3 | none (after S2 in the review queue) | agy |
-| C: Claude in userspace | wave 4 | S1, S2, S3, N | Codex |
+| N1: the snapshot store, `snap`, commit, recovery | wave 3 | none | agy |
+| N2: live `undo` | wave 4 | N1, S2 | agy |
+| C1: the audit log | wave 4 | N1 | Codex |
+| C2: Claude in userspace | wave 5 | S1, S2, S3, N2, C1 | Codex |
 
-C can be deferred or split without touching the other six: nothing else
-depends on it.
+Nothing depends on C2, so it can be deferred without touching the other
+eight.
 
-**Shared files.** Lanes in one wave own disjoint files. Where a later lane
-extends an earlier lane's file, the earlier one has merged first:
-- `kernel/src/linux/sandbox.rs`, the `sandbox` shell command: S1 creates it
-  (`--uid`, `--gid`, `--caps`), S2 adds `--root` and `--bind`, S3 adds
-  `--net` and `--mem`, and C calls it.
-- `kernel/src/linux/process.rs` (`Process` fields): S1 adds `creds`, S2 adds
-  `mnt_ns`, S3 adds `net_ns` and `budget`.
-- `tools/harness/lumen_harness/syscalls.py` and the kernel's syscall tables:
-  S1 adds the credential calls and `unshare`/`setns` with only
-  `CLONE_NEWUSER`; S2 adds the mount calls and extends `unshare`/`setns` to
-  `CLONE_NEWNS`; S3 extends them to `CLONE_NEWNET`.
-- `tests/scenarios/test_sandbox.py`: S1 creates it; S2 and S3 add their own
+**Shared files.** Lanes in one wave own disjoint files, except where this
+list says otherwise. Where a later lane extends an earlier lane's file, the
+earlier lane has merged first. Whichever PR of a pair merges second
+rebases:
+- **`kernel/src/linux/process.rs`** (T and S1, both wave 1):
+  - T adds `ConsoleIo::Pty`, and moves `vt_key_to_bytes` (`:3033`) out to
+    `lumen-term`;
+  - S1 adds the `Process` credential fields.
+  - Later, S2 adds `mnt_ns`, S3 adds `net_ns` and `budget`, and X adds the
+    per-process counters.
+- **`kernel/src/linux/sandbox.rs`,** the `sandbox` shell command: S1 creates
+  it (`--uid`, `--gid`, `--caps`), S2 adds `--root` and `--bind`, S3 adds
+  `--net` and `--mem`, and C2 calls it.
+- **`kernel/src/mm/user_vm.rs`:** S3 (the budget's reservation at
+  `map_leaf`) and N2 (the fault path's gate retry). They are in different
+  waves.
+- **`tools/harness/lumen_harness/syscalls.py`** and the kernel's syscall
+  tables:
+  - S1 adds the credential calls, plus `unshare`/`setns` with
+    `CLONE_NEWUSER` and `CLONE_NEWCGROUP`;
+  - S2 adds the mount calls and `CLONE_NEWNS`;
+  - S3 adds `CLONE_NEWNET`.
+- **`tests/scenarios/test_sandbox.py`:** S1 creates it; S2 and S3 add their
   tests.
-- `tools/harness/lumen_harness/klog.py`: each lane adds its own lines, which
-  are listed below.
+- **`tools/harness/lumen_harness/klog.py`:** each lane adds its own lines,
+  listed below.
+- **ARCHITECTURE rows elsewhere that lanes update:**
+  - the clone table's "`CLONE_NEW*` → -EINVAL (namespaces are M11's)" row
+    (S1, S2, S3);
+  - the ELF loader's `AT_SECURE = 0` (S1);
+  - section 9's lock list (below);
+  - section 13's mitigations (each lane marks what it built).
+- **`tests/features/` rows:**
+  - T in `gui.toml`;
+  - S1–S3 in a new `sandbox.toml`;
+  - N1 and N2 in `fs.toml`;
+  - X in `xray.toml`;
+  - C1 and C2 in a new `agent.toml`.
 
-Each lane adds its rows to `tests/features/`: T in `gui.toml`, S1–S3 in a new
-`sandbox.toml`, N in `fs.toml`, X in `xray.toml`, C in a new `agent.toml`.
+  A heavy scenario gets a feature of its own, with only `scenario:` patterns
+  (`tests/features/README.md`). Its lane extends `heavy.yml`'s change filter
+  to its files, and names the shard and its minute budget in the PR.
+- **Docs:** each lane updates its `docs/MAP.md` entry, and `docs/USING.md`
+  for each new command, key or `make run` switch it adds.
 
 **Linux v6.12 references.** Excerpts are in
 `~/.claude/lumen-lanes/linux-ref-m11/`; the lead copies them into each
 worktree's `build/linux-ref/`. Every behaviour below was checked against
 them. Where Lumen differs, the text says "Lumen departs".
 
-**`ENOSYS_BY_DECISION` doesn't change; it stays at 16.** M11 dispatches
-`setuid`, `setgid`, `setreuid`, `setregid`, `setresuid`, `setresgid`,
-`unshare`, `setns`, `mount`, `umount2`, `pivot_root` and `chroot`, which
-fall through to `-ENOSYS` today. It also makes `setfsuid`/`setfsgid`,
-`capget`/`capset`, `setgroups` and the credential `prctl`s real. They go in
-an `M11_SYSCALLS` cluster in `syscalls.py`. The namespaces Lumen doesn't
-build (`CLONE_NEWPID`, `CLONE_NEWUTS`, `CLONE_NEWIPC`, `CLONE_NEWCGROUP`,
-`CLONE_NEWTIME`) answer `-EINVAL` in `unshare` and `clone`, as v6.12 does
-when built without them (`copy_pid_ns`, `include/linux/pid_namespace.h:94`;
-`copy_utsname`, `include/linux/utsname.h:58`; `copy_net_ns`,
-`include/net/net_namespace.h:211`). `CLONE_NEWNS`, `CLONE_NEWNET` and
-`CLONE_NEWUSER` are accepted.
+**`ENOSYS_BY_DECISION` doesn't change; it stays at 16.**
+- **Newly dispatched:** `setuid`, `setgid`, `setreuid`, `setregid`,
+  `setresuid`, `setresgid`, `unshare`, `setns`, `mount`, `umount2`,
+  `pivot_root` and `chroot`. Today they fall through to `-ENOSYS`.
+- **Made real:** `setfsuid`/`setfsgid`, `capget`/`capset`, `setgroups` and
+  the credential `prctl`s.
+- All of them go into an `M11_SYSCALLS` cluster in `syscalls.py`.
+- **Still `-ENOSYS`:** `sethostname`, `setdomainname`, `reboot`, `swapon`
+  and `settimeofday` stay undispatched, as today.
 
-**#540 after M11.**
-- **S1 removes:** the seven `gvisor-mm-xfail.txt` lines (`mlock_test`'s six
-  `RlimitMemlock*` cases and `rlimits_test:RlimitTest.UnprivilegedSetRlimit`),
-  and from `gvisor-xfail.txt` the 36
-  `UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged` lines and the 96
-  `SetSocketRecvBufForce{AboveMax,WithoutCapability}` lines.
-  - The cases drop an effective capability with gVisor's `AutoCapability`
-    (`test/util/linux_capability_util.h:57`, a `capset` that clears one
-    effective bit and later sets it again from permitted).
-  - The 96 `SO_RCVBUFFORCE` lines also need `unshare(CLONE_NEWUSER)` to
-    succeed in a forked child, which then must get `-EPERM`
-    (`socket_generic_test_cases.cc:491`). That is why S1 builds a minimal
-    user namespace.
-- **S3 removes** the six `BindConnectInSubNamespace` lines (they need
-  `unshare(CLONE_NEWNET)` and `setns` back).
-- **The two `PeerCredAcrossPIDNamespace` lines need `CLONE_NEWPID`, which M11
-  doesn't build.** S1 re-tags them to a backlog issue, and ROADMAP's exit text
-  says so.
+**Namespace flags.** In `unshare` and `clone`:
+1. A namespace flag without `CAP_SYS_ADMIN` answers `-EPERM` first, as
+   `unshare_nsproxy_namespaces` and `copy_namespaces` check privilege before
+   anything else (`kernel/nsproxy.c:224`, `:165`).
+2. Then the namespaces Lumen doesn't build (`CLONE_NEWPID`, `CLONE_NEWUTS`,
+   `CLONE_NEWIPC`, `CLONE_NEWTIME`) answer `-EINVAL`. That is what v6.12 does
+   when built without them: `copy_pid_ns` (`include/linux/pid_namespace.h:94`),
+   `copy_utsname` (`include/linux/utsname.h:58`), `copy_ipcs`
+   (`include/linux/ipc_namespace.h:154`) and `copy_time_ns`
+   (`include/linux/time_namespace.h`).
+3. `CLONE_NEWCGROUP` succeeds and changes nothing, as v6.12 without cgroups
+   does (`include/linux/cgroup.h:793`).
+4. `CLONE_NEWNS`, `CLONE_NEWNET` and `CLONE_NEWUSER` are built
+   (`CLONE_NEWUSER` needs no privilege).
+
+**Lumen departs: credentials and namespaces belong to the process (thread
+group), not to each thread.**
+- A raw `setuid`, `unshare` or `setns` from one thread changes them for every
+  thread.
+- musl's `setuid()` already applies the call to every thread (`__synccall`),
+  so for libc callers the result is the same as Linux's.
+- With one set per group, no thread is left with the old, larger privilege
+  or the old root.
+
+**#540 after M11:**
+- **S1 removes:**
+  - the seven `gvisor-mm-xfail.txt` lines: `mlock_test`'s six
+    `RlimitMemlock*` cases and `rlimits_test:RlimitTest.UnprivilegedSetRlimit`;
+  - from `gvisor-xfail.txt`, the 36
+    `UnixSocketPairCmsgTest.CredPassDifferentPIDUnprivileged` lines and the
+    96 `SetSocketRecvBufForce{AboveMax,WithoutCapability}` lines.
+
+  These cases drop an effective capability with gVisor's `AutoCapability`
+  (`test/util/linux_capability_util.h:153`): a `capset` that clears one
+  effective bit, and later sets it again from permitted. The 96
+  `SO_RCVBUFFORCE` lines also need `unshare(CLONE_NEWUSER)` to succeed in a
+  forked child, which then must get `-EPERM`
+  (`socket_generic_test_cases.cc:491`). That is why S1 builds a minimal user
+  namespace.
+- **S3 removes** the six `BindConnectInSubNamespace` lines. They need
+  `unshare(CLONE_NEWNET)` and `setns(fd, 0)` back.
+- **Two `PeerCredAcrossPIDNamespace` lines stay xfail.** They need
+  `CLONE_NEWPID`, which M11 doesn't build. S1 re-tags them to a backlog
+  issue, and ROADMAP's exit text says so.
+
+Two heavy rows gate the removals: `harness.toml`'s
+`test_gvisor_socket_suite` and `test_gvisor_mm_suite`.
 
 ##### T: terminal windows on real PTYs
 
 **What changes.** Today a terminal window (`termwin.rs`) runs the kernel
 shell through `fmt::Write`, and the `linux` command refuses to run in one
-(`linux/mod.rs:530`). T adds a second kind of window beside it, a **PTY
-window**. The kernel-shell window and its eight `test_gui` tests stay as they
-are.
+(`linux/mod.rs:536`). T adds a second kind of window beside it, a **PTY
+window**. The kernel-shell window and its eight `test_gui` tests stay as
+they are.
 
-- `terminal linux [cmd args…]` (and a launcher entry, "Linux terminal",
-  shown when an ext4 root is mounted) opens a PTY window running `cmd`. The
-  default is `/bin/sh -l`, or `$SHELL` from the environment the `linux`
-  command uses.
-- The window allocates a pair with `devpts::allocate_master()` and opens the
-  slave as fds 0, 1 and 2 of a new Linux process. That process is a session
-  leader (`setsid` done in the kernel before exec) with the slave as its
-  controlling tty (`Tty::acquire`). The kernel-side spawn is a new
-  `ConsoleIo::Pty(Arc<Tty>)`, whose stdio files are ordinary `TtyEnd` slave
-  descriptions; nothing else about the process differs from `linux`'s.
-- **Output:** the window's owner thread reads the master (a non-blocking
-  read woken through the tty's `PollHead`) and feeds the bytes to
-  `lumen_term::Terminal` through the same VT parser the virtual consoles use
-  for Linux output. Replies the terminal owes (DSR cursor position `ESC[6n`,
-  DA `ESC[c`; vim asks for both) go back into the master.
-- **Input:** keys go through `vt_key_to_bytes` (`linux/process.rs:3034`),
-  the encoder the virtual consoles already use, moved into `lumen-term` so a
-  host test can pin it. T extends it with the application cursor-key mode:
-  `lumen-term` tracks DECCKM (`ESC[?1h`/`ESC[?1l`), and arrows send
-  `ESC O A` instead of `ESC [ A` while it is set, as xterm does. vim and less
-  set it.
-- **Window size.** The grid is no longer fixed at 80×24 for PTY windows: a
-  `Size {cols, rows}` lives in the window's `Shared`. Windows can't be
-  resized by dragging today, so a resize comes from the shell command
-  `term size <window> <cols> <rows>` or the automation action `resize`
-  (below).
-  - **The order:** the window's client area changes (T adds
-    `desktop::Handle::resize`), then the grid, then `TIOCSWINSZ` on the
-    master.
-  - The tty already sends `SIGWINCH` to the foreground group when the size
-    changes (`tty.rs:627`). That matches Linux's `tty_do_resize`
-    (`drivers/tty/tty_io.c`), which signals the foreground pgrp only on a
-    real change.
-  - The window opens with `TIOCSWINSZ` already set to its grid, so `stty
-    size` is right from the first prompt.
-- **Close.** Closing the window closes the master. The tty's existing
-  hang-up (`Tty::close(master)`, `tty.rs:192`) sends `SIGHUP` and `SIGCONT`
-  to the session leader, as Linux's `pty_close` → `tty_vhangup` does. The
-  window waits up to the `linux` command's grace period for the session to
-  exit, then the owner exits whether or not it did. An exit of the session
-  leader prints `[process exited with status N]` in the window and leaves it
-  open until closed.
+**Opening one.**
+- `terminal linux [cmd args…]` opens a PTY window running `cmd`. The default
+  is `/bin/sh -l`.
+- There is also a launcher entry, "Linux terminal", shown when an ext4 root
+  is mounted.
+- The window opens at 80×24, the kernel-shell window's grid.
+- **The pair.** It allocates a pair with `devpts::allocate_master()` (made
+  `pub(crate)`). It opens the slave as fds 0, 1 and 2 of a new Linux process.
+- **The process.** The process is a session leader (`setsid` done in the
+  kernel before exec), with the slave as its controlling tty
+  (`Tty::acquire`).
+- **The spawn.** The kernel-side spawn is a new `ConsoleIo::Pty(Arc<Tty>)`.
+  Its stdio files are ordinary `TtyEnd` slave descriptions. Nothing else
+  about the process differs from `linux`'s.
+- `TIOCSWINSZ` is set to the grid before the process starts, so `stty size`
+  is right from the first prompt.
+
+**Output.**
+- The window's owner thread reads the master without blocking. It
+  subscribes to the tty's `PollHead` *before* its final empty read, so no
+  wakeup is lost.
+- It feeds the bytes to `lumen_term::Terminal` through the VT parser the
+  virtual consoles use for Linux output.
+- Some replies are owed to the program: DSR's cursor position (`ESC[6n`)
+  and DA (`ESC[c`), which vim asks for. These are queued under
+  `Shared::term`, and written to the master after it is released.
+
+**Input.**
+- Keys go through `vt_key_to_bytes`, the encoder the virtual consoles
+  already use.
+- It moves into `lumen-term`, so a host test can pin it, together with its
+  `tty.rs:974` wrapper (the VT's Enter and Backspace overrides). Its output
+  buffer grows from 4 bytes to 8, so `ESC[15~` (F5) fits.
+- T adds the application cursor-key mode. `lumen-term` tracks DECCKM
+  (`ESC[?1h`/`ESC[?1l`). While it is set, arrows send `ESC O A` instead of
+  `ESC [ A`, as xterm does; vim and less set it. The virtual consoles get the
+  same mode, since they share the encoder.
+- **Writes to the master never block.** Bytes that don't fit wait in a
+  pending buffer (at most 4 KiB; past that, keys are dropped and counted, as
+  `Shared::give` does today). That way, a program that stops reading can't
+  hang the window.
+
+**Window size.**
+- PTY windows keep a `Size {cols, rows}` in the window's `Shared`, in place
+  of the fixed 80×24.
+- Windows can't be resized by dragging today. A resize therefore comes from
+  the shell command `term size <window> <cols> <rows>`, or from the
+  automation action `resize` (below).
+- The steps run in this order:
+  1. the window's client area changes (T adds `desktop::Handle::resize`);
+  2. the grid changes;
+  3. `TIOCSWINSZ` is issued on the master.
+- The tty already sends `SIGWINCH` to the foreground group when the size
+  changes (`tty.rs:627`). Linux's `pty_resize` (`drivers/tty/pty.c:285`)
+  does the same on a real change only. It also signals the master's own
+  group, which here is a kernel window with no group.
+
+**Close.**
+- Closing the window closes the master. The tty's existing hang-up
+  (`Tty::close(master)`, `tty.rs:192`) sends `SIGHUP` and `SIGCONT` to the
+  session leader, as Linux's `pty_close` → `tty_vhangup` does.
+- The window's owner exits after the `linux` command's grace period, whether
+  or not the session has exited.
+- If the session leader exits first, the window prints `[process exited
+  with status N]` and stays open until it is closed.
 
 **Automation.** Today terminal windows publish no nodes (`termwin.rs:263`
-refuses every request). T gives both kinds of terminal window one child node:
-- **role** `terminal`, **name** `text`;
-- **value:** the visible grid's text, rows joined by `\n`, trailing spaces
-  trimmed, at most 64 KiB;
-- **actions:**
+refuses every request). T gives both kinds of terminal window one child
+node:
+- **Node:** role `terminal`, name `text`.
+- **Value:** the visible grid's text, with rows joined by `\n` and trailing
+  spaces trimmed, at most 64 KiB.
+- **Actions:**
   - `type <text>`: bytes to the master, or keys to the kernel shell;
   - `key <name>`: one named key, encoded as above;
   - `resize <cols>x<rows>`: PTY windows only.
 
 `ui tree` then shows the text, and `ui invoke <window> type "vim x\r"` drives
-it. `term text` stays as it is. The existing tests that expect a terminal
+it. `term text` stays as it is. Existing tests that expect a terminal
 window's tree to be its root row alone change in this PR.
 
 **Images.**
 - `ash` and `vim` are in the developer image.
 - `node` and `cargo` are only in the runtimes image
   (`tools/alpine-runtimes.lock`).
-- `bash` is in neither: T adds `bash` (and `vim`, which the runtimes image
-  lacks) to `tools/alpine-runtimes.txt` and its lock. The lead uploads the
-  new `.apk` files to the `alpine-apk-mirror` release before the lane's CI
-  run. This is a package addition in the lane's own PR, not a toolchain bump.
+- `bash` is in neither. T adds `bash`, and `vim` (which the runtimes image
+  lacks), to `tools/alpine-runtimes.txt` and its lock.
+- The lead uploads the new `.apk` files to the `alpine-apk-mirror` release
+  before the lane's CI run. This is a package addition in the lane's own PR,
+  not a toolchain bump.
 
 **Locks.**
-- `Shared::term`, `Shared::keys` and `OPEN` stay leaves. Nothing is taken or
+- `Shared::term`, `Shared::keys` and `OPEN` stay leaves: nothing is taken or
   allocated under them.
-- The owner thread reads and writes the master with no termwin lock held,
-  so `Tty::lock` (9a) is never taken under a termwin lock, nor a termwin lock
+- The owner thread reads and writes the master with no termwin lock held. So
+  `Tty::lock` (9a) is never taken under a termwin lock, nor a termwin lock
   under 9a.
-- Section 9's 9a entry gets one clarification. "Never held with any lock
-  0–9" means no lock of levels 0–9 is taken while 9a is held. The levels 10a
-  `PROCS`, 10b `Process::signal` and the devpts `SLAVES` leaf (10c, now
-  listed) are taken under it, as `tty.rs`'s header says.
 
-**Log lines** (in `klog.py`):
+**Log lines** (added to `klog.py`):
 - `INFO  termwin: pty window N runs pid P (comm) on /dev/pts/K`
 - `INFO  termwin: pty window N: pid P exited with status S`
 
 **Tests.**
-- **The exit criterion:**
-  `scenario:test_gui::test_terminal_window_runs_linux_shell_over_pty`, heavy,
-  on the runtimes image with a 2 GiB guest under KVM, as `test_runtimes` is.
-  It opens a PTY window and drives it only through `ui invoke`, checking each
-  step with `ui tree`'s text:
-  - `ash`: `echo $$`, then `tty` prints `/dev/pts/N`;
-  - `bash -c 'stty size'`;
-  - `vim`: insert, `:wq`, then `cat` shows the line;
-  - `node -e 'console.log(6*7)'`;
-  - `cargo new` and `cargo run` of a hello-world printing its text.
-
-  It also resizes to 100×30 and checks two things:
-  - `stty size` now prints `30 100`;
-  - a shell `trap` on `WINCH` printed exactly one line.
+- **Exit criterion:** the heavy feature `gui-pty-heavy`, made of
+  `scenario:test_gui::test_terminal_window_runs_linux_shell_over_pty`.
+  - It runs on the runtimes image, with a 2 GiB guest under KVM, as
+    `test_runtimes` does.
+  - It opens a PTY window, and drives it only through `ui invoke`, checking
+    each step with `ui tree`'s text:
+    - `ash`: `echo $$`, then `tty` prints `/dev/pts/N`;
+    - `bash -c 'stty size'` prints `24 80`;
+    - `vim`: insert a line, `:wq`, then `cat` shows the line;
+    - `node -e 'console.log(6*7)'`;
+    - `cargo new`, then `cargo run`, of a hello-world that prints its text.
+  - It then sets `trap 'echo W' WINCH`, resizes to 100×30, and types `echo
+    marker`. It checks two things:
+    - `stty size` prints `30 100`;
+    - exactly one `W` line appears before `marker`.
 - **Non-heavy:** `scenario:test_gui::test_pty_window_runs_ash_and_resizes`
-  on the developer image (ash, `stty size`, the resize, the `WINCH` trap,
-  close-on-exit).
-- **Host tests:** `cargo:lumen-term` for the key encoder (normal and
-  application cursor modes, Ctrl and Alt, function keys) and the DSR and DA
+  on the developer image. It covers ash, `stty size`, the resize with its
+  `WINCH` count, an `exit` that prints the exit line and leaves the window
+  open, and closing it.
+- **Host tests:** `cargo:lumen-term` covers the key encoder (normal and
+  application cursor modes, Ctrl and Alt, F1–F12) and the DSR and DA
   replies.
-- **Ktests:** the PTY spawn's stdio, session and controlling tty; a resize
-  with an unchanged size sends no `SIGWINCH`.
-- **No golden image.** No terminal-window test uses one today. The text
-  through automation checks more than pixels, and a prompt's pixels depend on
-  timing. Pixel probes check the colours, as `test_a_terminal_window_*` do.
+- **Ktests:**
+  - the PTY spawn's stdio, session and controlling tty;
+  - a resize to an unchanged size sends no `SIGWINCH`;
+  - a full master leaves the window responsive.
+- **No golden image.**
+  - No terminal-window test uses one today.
+  - The text through automation checks more than pixels would.
+  - A prompt's pixels depend on timing.
+  - Pixel probes check the colours, as the `test_a_terminal_window_*` tests
+    do.
 
 ##### S1: credentials, capabilities and the minimal user namespace
 
-**Credentials.**
-- `crates/lumen-cred` (new, host-tested, `no_std`) holds all the decision
-  logic as pure functions over a `Creds` value. The kernel adds only storage
-  and call sites:
+**Credentials.** `crates/lumen-cred` is new: host-tested and `no_std`. It
+holds all the decision logic, as pure functions over `Creds`. The kernel adds
+only storage and call sites.
 
-  ```rust
-  pub struct Creds {
-      pub uid: u32, pub euid: u32, pub suid: u32, pub fsuid: u32,
-      pub gid: u32, pub egid: u32, pub sgid: u32, pub fsgid: u32,
-      pub groups: Arc<[u32]>,            // sorted; replaces Process::groups
-      pub cap_permitted: CapSet,         // u64 bitmasks over CAP_LAST_CAP = 40
-      pub cap_effective: CapSet,
-      pub cap_inheritable: CapSet,
-      pub cap_bset: CapSet,              // bounding set
-      pub securebits: u32,               // SECBIT_* (securebits.h)
-      pub user_ns: UserNs,               // Initial | Child(u64 id)
-  }
-  ```
+```rust
+pub struct Creds {                      // fields private; built only by lumen-cred's checked transitions
+    uid: u32, euid: u32, suid: u32, fsuid: u32,
+    gid: u32, egid: u32, sgid: u32, fsgid: u32,
+    groups: Arc<[u32]>,                 // sorted; replaces Process::groups
+    permitted: CapSet,                  // u64 bitmasks, CAP_LAST_CAP = 40
+    effective: CapSet,
+    inheritable: CapSet,
+    ambient: CapSet,                    // only the kernel's sandbox grant sets it (below)
+    bset: CapSet,                       // bounding set
+    securebits: u32,                    // SECBIT_* (include/uapi/linux/securebits.h)
+    user_ns: UserNs,                    // Initial | Child(u64 id, parent)
+}
+```
 
-  `cap_ambient` is always empty (below). `Creds` is immutable once shared.
-- `Process::creds: SpinLock<Arc<Creds>>` (a 10c leaf, in place of the
-  `groups` leaf). Readers clone the `Arc` out and drop the guard before using
-  it; writers build a new `Creds` and swap it in. `Process::no_new_privs:
-  AtomicBool` and `Process::dumpable: AtomicU8` sit beside it.
-- **Lumen departs: credentials belong to the process (thread group), not to
-  each thread.** A raw `setuid` syscall from one thread changes them for all.
-  musl's `setuid()` already applies the call to every thread (`__synccall`),
-  so the result for libc callers is the same as Linux's. With one set per
-  group, no thread is left holding the old, larger privilege.
-- `fork`/`clone` copy the `Arc`. `execve` computes new credentials (below).
-  The kernel's first process and kernel-launched `linux` commands start as
-  root with full sets, as today.
-- `commit` (one function) does what `commit_creds` does
-  (`kernel/cred.c:392`): when euid, egid, fsuid or fsgid changes, or a
-  capability set loses a bit, `dumpable` becomes 0 (`suid_dumpable`'s
-  default) and the process's parent-death signal is cleared (Wave A's
-  `PR_SET_PDEATHSIG`).
+- **Storage.** `Process::creds: SpinLock<Arc<Creds>>` is a 10c leaf, and
+  replaces the `groups` leaf. Beside it sit `Process::no_new_privs:
+  AtomicBool` and `Process::dumpable: AtomicU8`.
+- **Reading.** Readers clone the `Arc` out and drop the guard before using
+  it.
+- **Updating.** A writer reads the `Arc`, computes the new `Creds` with no
+  lock held, then swaps it in under the guard. The swap happens only if
+  `Arc::ptr_eq` against the value it computed from; otherwise it retries.
+  Two threads' `capset` and `setresuid` therefore can't lose each other's
+  change. `execve` goes through the same loop.
+- **Inheritance.** `fork`/`clone` copy the `Arc`; `execve` computes new
+  credentials (below).
+- **Starting credentials.** The kernel's first process, and kernel-launched
+  `linux` commands, start as root with Linux's initial credentials
+  (`kernel/cred.c:55`):
+  - inheritable and ambient empty;
+  - bset, permitted and effective holding bits 0..=40.
+- **`commit` does what `commit_creds` does** (`kernel/cred.c:392`). It runs
+  when euid, egid, fsuid or fsgid changes, or when permitted *gains* a bit
+  (`cred_cap_issubset`, `:353`). Then:
+  1. `dumpable` is set to 0 (`suid_dumpable`'s default), with a Release
+     store, *before* the new `Arc` is swapped in, which is Linux's
+     `smp_wmb` order (`:412`).
+  2. Every thread's parent-death signal is cleared. That is Wave A's
+     `PR_SET_PDEATHSIG`, kept per thread in Lumen, as musl's every-thread
+     `setuid` clears it on Linux.
 
-**The syscalls.** Each follows the v6.12 function named:
+**The syscalls.** Each follows the v6.12 function named.
 - **`setuid`** (`__sys_setuid`, `kernel/sys.c:619`):
-  - with `CAP_SETUID`: sets uid, euid, suid and fsuid;
-  - otherwise, if the argument equals uid or suid: sets euid and fsuid;
+  - `-1` answers `-EINVAL`;
+  - with `CAP_SETUID`: it sets uid, euid, suid and fsuid;
+  - otherwise, if the argument equals uid or suid: it sets euid and fsuid;
   - otherwise: `-EPERM`.
-- **`setreuid`** (`:538`), **`setresuid`** (`:676`), **`setfsuid`** (`:872`,
-  which returns the old fsuid and never fails), and the gid twins
-  (`__sys_setgid` `:447` and the rest).
-- **Each uid change** runs `cap_task_fix_setuid`
-  (`security/commoncap.c:1124`) → `cap_emulate_setxuid` (`:1085`):
-  - leaving uid 0 in all of uid, euid and suid without `SECBIT_KEEP_CAPS`
-    clears permitted and effective;
-  - euid 0 → non-0 clears effective;
-  - euid non-0 → 0 sets effective to permitted;
-  - an fsuid change moves the five filesystem capabilities the same way.
-- **`setgroups`** (`kernel/groups.c:198`): needs `CAP_SETGID`
-  (`may_setgroups`, `:185`). Today's `is_root = true` goes.
+- **The rest of the family:**
+  - **`setreuid`** (`:538`);
+  - **`setresuid`** (`:676`);
+  - **`setfsuid`** (`:872`), which returns the old fsuid and never fails;
+  - the gid twins (`__sys_setgid` `:447` and the rest).
+- **Each uid change** runs `cap_task_fix_setuid` (`security/commoncap.c:1124`),
+  which calls `cap_emulate_setxuid` (`:1085`):
+  - If at least one of the old uid, euid and suid was 0, none of the new ones
+    is, and `SECBIT_KEEP_CAPS` is clear: permitted, effective and ambient are
+    cleared.
+  - euid 0 → non-0 clears effective.
+  - euid non-0 → 0 sets effective to permitted.
+  - An fsuid change from 0 clears, and a change to 0 restores, the eight
+    filesystem capabilities in effective. Those eight are `CAP_FS_SET`:
+    CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, MKNOD,
+    LINUX_IMMUTABLE, MAC_OVERRIDE (`include/linux/capability.h:57`).
+- **`setgroups`** (`kernel/groups.c:198`) needs `CAP_SETGID` (`may_setgroups`,
+  `:185`). Today's hard-coded `is_root = true` goes.
 - **`capget`/`capset`** (`kernel/capability.c:141`, `:220`):
-  - **Versions:** v1, v2 and v3 headers. A bad version writes back
-    `_LINUX_CAPABILITY_VERSION_3` and answers `-EINVAL`.
-  - **Targets:** `capset` works only on the caller (pid 0 or its own;
-    otherwise `-EPERM`, `:237`). `capget` reads any pid.
+  - **Header versions:**
+    - v1, v2 and v3 headers are accepted;
+    - a bad version writes back `_LINUX_CAPABILITY_VERSION_3`, then answers
+      `-EINVAL`;
+    - the exception is `capget` with NULL data, which answers 0. That is the
+      version probe libcap uses (`:150`).
+  - **Targets:** `capset` works only on the caller: pid 0 or its own,
+    otherwise `-EPERM` (`:237`). `capget` reads any pid.
   - **The rules** are `cap_capset` (`commoncap.c:243`):
     - new inheritable ⊆ old inheritable ∪ old permitted (unless the caller
       has `CAP_SETPCAP`), and ⊆ old inheritable ∪ bounding set;
     - new permitted ⊆ old permitted;
-    - new effective ⊆ new permitted.
+    - new effective ⊆ new permitted;
+    - ambient keeps only bits still in both permitted and inheritable.
 - **`prctl`:**
-  - `PR_SET_NO_NEW_PRIVS` (arg2 must be 1 and arg3–5 zero, else `-EINVAL`;
-    it can't be cleared) and `PR_GET_NO_NEW_PRIVS` (`kernel/sys.c:2619`);
-  - `PR_CAPBSET_READ`, and `PR_CAPBSET_DROP`, which needs `CAP_SETPCAP`
-    (`cap_prctl_drop`, `commoncap.c:1235`);
+  - `PR_SET_NO_NEW_PRIVS` (`kernel/sys.c:2619`): arg2 must be 1 and arg3–5
+    zero, else `-EINVAL`. It can't be cleared.
+  - `PR_GET_NO_NEW_PRIVS`.
+  - `PR_CAPBSET_READ`, and `PR_CAPBSET_DROP` (`CAP_SETPCAP`; `cap_prctl_drop`,
+    `commoncap.c:1235`). An invalid cap answers `-EINVAL`.
   - `PR_GET_SECUREBITS`, and `PR_SET_SECUREBITS` (`:1300`), which needs
-    `CAP_SETPCAP` and refuses to change a locked bit;
-  - `PR_GET_KEEPCAPS` and `PR_SET_KEEPCAPS` (`:1332`);
+    `CAP_SETPCAP` and refuses to change a locked bit.
+  - `PR_GET_KEEPCAPS` and `PR_SET_KEEPCAPS` (`:1332`).
   - `PR_GET_DUMPABLE` and `PR_SET_DUMPABLE` with 0 or 1 (`kernel/sys.c:2483`).
-- **`PR_CAP_AMBIENT`** (`:1347`) is implemented with an always-empty ambient
-  set: `IS_SET` answers 0, `CLEAR_ALL` answers 0, and `RAISE` answers
-  `-EPERM`. Linux allows `RAISE` only when the cap is both permitted and
-  inheritable and `SECBIT_NO_CAP_AMBIENT_RAISE` is clear.
-  - **Lumen departs:** it refuses `RAISE` always, so a capability never
-    survives an exec as a non-root uid.
-  - Nothing in the images or gVisor's pinned subset raises one; S1 checks
-    this with a grep of the pinned gVisor sources and notes it in the PR.
-- **`/proc/<pid>/status`** gains `Uid:`, `Gid:` (real, effective, saved,
+- **`PR_CAP_AMBIENT`** (`:1347`):
+  - `IS_SET` answers the bit;
+  - `LOWER` and `CLEAR_ALL` work as in Linux;
+  - an invalid cap answers `-EINVAL`;
+  - **Lumen departs:** `RAISE` always answers `-EPERM`. Linux allows it when
+    the cap is in both permitted and inheritable and
+    `SECBIT_NO_CAP_AMBIENT_RAISE` is clear. Only the kernel's `sandbox`
+    grant fills ambient. S1 greps the pinned gVisor subset for `RAISE` and
+    notes in the PR that nothing raises one.
+- **`/proc/<pid>/status`** gains `Uid:` and `Gid:` (real, effective, saved,
   fs), `Groups:`, `CapInh:`, `CapPrm:`, `CapEff:`, `CapBnd:`, `CapAmb:` and
-  `NoNewPrivs:`, formatted as `fs/proc/array.c` does.
+  `NoNewPrivs:`, formatted as `fs/proc/array.c` does. A child-namespace
+  caller sees the values shown below.
 
-**`execve`** applies `bprm_fill_uid` (`fs/exec.c:1612`) and
-`cap_bprm_creds_from_file` (`commoncap.c:886`):
-- **Set-user-ID and set-group-ID bits are honoured** (Lumen has none today),
-  except in three cases, which are Linux's:
-  - the mount is `nosuid`;
-  - `no_new_privs` is set;
-  - the file isn't executable by the caller.
+**`execve`.** It applies `bprm_fill_uid` (`fs/exec.c:1612`),
+`cap_bprm_creds_from_file` (`commoncap.c:886`) and `begin_new_exec`'s
+dumpable rule.
+- **Set-user-ID and set-group-ID bits are honoured.** Lumen has none today.
+  The bits are ignored in any of these five cases, each Linux's:
+  1. the mount is `nosuid` (S2);
+  2. `no_new_privs` is set;
+  3. the caller can't exec the file;
+  4. the caller is in a child user namespace: the file's ids have no mapping
+     there (`fs/exec.c:1646`);
+  5. the caller's `FsState` is shared with another process
+     (`LSM_UNSAFE_SHARE`, `:1605`, which `commoncap.c:917` then cuts back).
 
   Set-group-ID needs `S_IXGRP` too.
-- **There are no file capabilities:** the `security.capability` xattr can't
+- **There are no file capabilities.** The `security.capability` xattr can't
   exist while xattrs answer `-EOPNOTSUPP`, so `has_fcap` is always false.
-- **Root gets the bounding set:** when the new uid or euid is 0 and
-  `SECBIT_NOROOT` is clear, permitted becomes bset ∪ inheritable
-  (`handle_privileged_root`, `:789`), and effective is set when the euid is
-  0.
-- **Under `no_new_privs`,** any gain in permitted is cut back to the old
-  permitted, and euid and egid fall back to uid and gid (`:917–928`).
-- **Afterwards,** suid and fsuid become euid, sgid and fsgid become egid,
-  and `SECBIT_KEEP_CAPS` is cleared.
-- **`AT_SECURE`** is 1 when the exec raised privilege (`:966`), so ld-musl
-  ignores `LD_*`.
+- **The transform:**
+  1. **Root.** When the new uid or euid is 0 and `SECBIT_NOROOT` is clear,
+     permitted becomes bset ∪ inheritable (`handle_privileged_root`, `:789`),
+     and effective is set if the euid is 0.
+  2. **Unsafe execs.** Under `no_new_privs`, or `LSM_UNSAFE_SHARE`, any gain
+     in permitted is cut back to the old permitted, and euid/egid fall back
+     to uid/gid (`:917`).
+  3. **Ambient.** It is cleared by a set-ID exec, and otherwise survives.
+     permitted then gains ambient.
+  4. **Effective.** It becomes permitted when the euid is 0, and ambient
+     otherwise.
+  5. **Saved ids.** suid and fsuid become euid; sgid and fsgid become egid;
+     `SECBIT_KEEP_CAPS` is cleared.
+- **`dumpable`** goes back to 1 unless any of these holds (`fs/exec.c:1320`,
+  `:1342`):
+  - euid ≠ uid or egid ≠ gid;
+  - the file isn't readable by the caller (`would_dump`);
+  - the exec raised privilege.
+
+  A raised exec also clears the parent-death signal.
+- **`AT_SECURE`** is 1 when the exec raised privilege (`commoncap.c:966`), so
+  ld-musl ignores `LD_*`.
 
 **The capability invariant.** Linux's credentials *can* regain capabilities:
-- an exec as uid 0 refills permitted from the bounding set;
-- an euid change back to 0 refills effective from permitted.
+an exec as uid 0 refills permitted from the bounding set, and an euid change
+back to 0 refills effective. So the invariant M11 tests is the one Linux
+actually has. It is stated over the capabilities checks honour, which are
+those of an initial-namespace credential; a child-namespace credential
+counts as none:
+1. **The bounding set never grows.** No call adds a bit to it.
+2. **Permitted, inheritable and ambient never grow,** except in two cases:
+   - an exec as uid or euid 0, or of a set-user-ID-root file. Permitted is
+     then refilled only up to bset ∪ inheritable.
+   - an exec carrying ambient. Permitted then gains only ambient, which is
+     itself ⊆ permitted ∩ inheritable from before.
 
-So the invariant M11 tests is the one Linux actually has:
-1. The bounding set never grows: no call adds a bit to it.
-2. Permitted never grows, except at an exec that either:
-   - runs as uid or euid 0, refilled only up to bset ∪ inheritable; or
-   - executes a set-user-ID-root file, refilled only up to bset ∪ inheritable
-     too.
-
-   With `no_new_privs` set, neither path applies, and permitted never grows.
-3. Effective is always ⊆ permitted, and inheritable is always ⊆ inheritable
-   ∪ bset as it was.
+   With `no_new_privs` set, the root and set-user-ID cases don't apply.
+3. **Effective ⊆ permitted, and ambient ⊆ permitted ∩ inheritable,** always.
 
 A sandbox sets `no_new_privs`, drops the bounding set to its grant, and runs
-as a non-0 uid. So nothing inside it can ever hold a capability outside its
-grant: not by `capset`, `setuid`, exec, nor a set-user-ID file. `lumen-cred`'s
-host tests check the invariant over random sequences of every transition (a
-property test with a fixed seed), and the pr-test-analyzer's mutant
-"`capset` can raise permitted" must fail them.
+as a non-0 uid that is its own. So nothing inside it can ever hold a
+capability outside its grant: not by `capset`, `setuid`, exec, a set-user-ID
+file, nor `unshare(CLONE_NEWUSER)`.
+
+`lumen-cred`'s host tests check the invariant over random sequences of every
+transition, `CLONE_NEWUSER` included. It is a property test with a fixed
+seed. The pr-test-analyzer's mutant "`capset` can raise permitted" must fail
+them.
 
 **Enforcement.** Today `open`, `chmod`, `chown`, `kill` and `execve` check
-nothing, and new files are owned by 0. S1 adds these checks. All of them use
-the **effective** sets; filesystem checks use **fsuid/fsgid** and the
-groups:
+nothing, and new files are owned by 0. S1 adds the checks below.
+- **The rules for every row:**
+  - A capability check is `capable(cap)`: the bit is in the caller's
+    *effective* set, and the caller's `user_ns` is `Initial`.
+  - Filesystem checks use **fsuid/fsgid** and the groups, except
+    `faccessat` without `AT_EACCESS`, which uses the real ids as Linux does.
+- **S1 owns the mount flags too.** The per-mount flags (`RDONLY`, `NOSUID`,
+  `NODEV`, `NOEXEC`) are checked through one `Path`-taking helper per flag.
+  S1 adds the call sites with today's single mount; S2 makes the flags per
+  mount.
 
-| Call(s) | Check (v6.12) | Capability that overrides |
+| Call(s) | Check (v6.12) | Overriding capability |
 |---|---|---|
-| path walk (each directory) | search (`x`) via `generic_permission` (`fs/namei.c:406`, `acl_permission_check` `:345`); `lumen_vfs::check_access` already does the mode-bit part | `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` |
-| `open`/`openat`/`creat` | read or write on the file per `O_ACCMODE`; `O_TRUNC` needs write; creating needs write+search on the parent | `CAP_DAC_OVERRIDE` (read and search on directories also `CAP_DAC_READ_SEARCH`) |
-| `execve`, `mmap(PROT_EXEC)` of a file | exec bit for the caller; for root at least one `x` bit | `CAP_DAC_OVERRIDE` (not for the "some `x` bit" rule) |
-| `unlink`/`rmdir`/`rename` | write+search on the parent; sticky directories need ownership of the file or the directory (`may_delete`) | `CAP_FOWNER` for sticky, `CAP_DAC_OVERRIDE` |
+| path walk (each directory) | search (`x`) via `generic_permission` (`fs/namei.c:406`, `acl_permission_check` `:345`); `lumen_vfs::check_access` already has the mode-bit part | `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` |
+| `open`/`openat`/`creat` | read or write per `O_ACCMODE`; `O_TRUNC` needs write; creating needs write+search on the parent; opening a device node on a `nodev` mount → `EACCES` | `CAP_DAC_OVERRIDE` (for read and search on directories, also `CAP_DAC_READ_SEARCH`) |
+| `truncate`, `ftruncate` | write permission (`truncate`), a writable description (`ftruncate`) | `CAP_DAC_OVERRIDE` |
+| `faccessat`/`faccessat2` | as `open`, but with the real ids unless `AT_EACCESS` | as `open` |
+| `execve` | exec bit for the caller (for root, at least one `x` bit); a `noexec` mount → `EACCES` | `CAP_DAC_OVERRIDE` (not for the "some `x` bit" rule) |
+| `mmap`/`mprotect` with `PROT_EXEC` of a file | the description must be readable (as today); a `noexec` mount → `EPERM` (`mm/mmap.c:413`). No exec-bit check, as Linux | none |
+| every modifying call: `open` for write, `creat`, `mkdir`, `mknod`, `unlink`, `rmdir`, `rename`, `link`, `symlink`, `chmod`, `chown`, `utimensat`, `truncate`, a shared writable `mmap`/`mprotect` | `mnt_want_write`: the path's mount isn't `RDONLY` → else `EROFS`; the mount is the one in the description's `OpenGuard` | none |
+| `unlink`/`rmdir`/`rename` | write+search on the parent; a sticky directory needs ownership of the file or the directory (`may_delete`) | `CAP_FOWNER` for sticky, `CAP_DAC_OVERRIDE` |
 | `chmod`/`fchmod` | owner (fsuid == i_uid); a non-member's set-group-ID bit is cleared | `CAP_FOWNER`; `CAP_FSETID` keeps set-group-ID |
-| `chown`/`lchown`/`fchown` | uid change: none; gid change: owner and member of the new gid; set-ID bits cleared on change (`mode_after_chown` exists) | `CAP_CHOWN` |
-| `utimensat` to explicit times | owner | `CAP_FOWNER` |
+| `chown`/`lchown`/`fchown` | uid change: never without the cap; gid change: owner and member of the new gid; set-ID bits cleared on a change (`mode_after_chown` exists) | `CAP_CHOWN` |
+| `utimensat` | explicit times: owner; `NULL` or `UTIME_NOW`: owner or write permission | `CAP_FOWNER` (explicit), `CAP_DAC_OVERRIDE` (now) |
 | new file, directory, node, symlink | owner = fsuid; group = fsgid, or the parent's gid if the parent is set-group-ID | none |
-| `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` | same thread group, or caller's uid or euid equals the target's uid or suid (`kill_ok_by_cred`, `kernel/signal.c:814`); `SIGCONT` within the session always (`:830`) | `CAP_KILL` |
-| `setpriority`/`sched_setaffinity` on another process | caller euid equals target uid or euid | `CAP_SYS_NICE` |
+| a devpts slave at allocation | owner = the opener's fsuid, group `tty` (5), mode 0620, as `devpts_pty_new` | none |
+| `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` | same thread group, or the caller's uid or euid equals the target's uid or suid (`kill_ok_by_cred`, `kernel/signal.c:814`); `SIGCONT` within the session always (`:849`) | `CAP_KILL` |
+| `setpriority`, `sched_setaffinity` on another process; lowering nice | the caller's euid equals the target's uid or euid; lowering → `EACCES` | `CAP_SYS_NICE` |
 | `setrlimit`/`prlimit64` raising a hard limit; `prlimit64` on another process | `rlimit_checked(.., is_root)` gets the real answer | `CAP_SYS_RESOURCE` |
-| `mlock`, `MAP_LOCKED`, `mlockall` past `RLIMIT_MEMLOCK` | `effective_memlock_limit` | `CAP_IPC_LOCK` |
-| `SO_RCVBUFFORCE`, `SO_SNDBUFFORCE`, `SO_DEBUG` | `capable_net_admin()` gets the real answer | `CAP_NET_ADMIN` |
-| `bind` to a port < 1024 | — | `CAP_NET_BIND_SERVICE` |
-| `SCM_CREDENTIALS` with another pid, uid or gid | the sender's own ids only | `CAP_SYS_ADMIN`, `CAP_SETUID`, `CAP_SETGID` |
-| `sethostname`, `setdomainname`, `reboot`, `swapon`, `settimeofday` | — | `CAP_SYS_ADMIN`, `CAP_SYS_BOOT`, `CAP_SYS_TIME` |
-| `/proc/<pid>/{fd/*,exe,maps,environ}`, and S2's `root`, `cwd` | `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` (`kernel/ptrace.c:276`, `fs/proc/base.c:709`): same group, or all six ids equal and the target dumpable | `CAP_SYS_PTRACE` |
-| `capset`, `setuid` family, `setgroups`, `PR_CAPBSET_DROP` | as above | `CAP_SETPCAP`, `CAP_SETUID`, `CAP_SETGID` |
+| `mlock`, `MAP_LOCKED`, `mlockall` past `RLIMIT_MEMLOCK` | `effective_memlock_limit` (`mem.rs:339`) gets the real answer | `CAP_IPC_LOCK` |
+| `SO_RCVBUFFORCE`, `SO_SNDBUFFORCE` → `EPERM`; `SO_DEBUG` → `EACCES` (`net/core/sock.c:1294`) | `capable_net_admin()` gets the real answer | `CAP_NET_ADMIN` |
+| `socket(SOCK_RAW)` and raw ICMP | → `EPERM` | `CAP_NET_RAW` |
+| `bind` to a port below 1024 | → `EACCES` | `CAP_NET_BIND_SERVICE` |
+| `AF_UNIX` `connect`/`sendto` to a pathname | write permission on the socket's inode (`net/unix/af_unix.c:1128`) → `EACCES` | `CAP_DAC_OVERRIDE` |
+| `SCM_CREDENTIALS` naming another pid, uid or gid | → `EPERM` | `CAP_SYS_ADMIN`, `CAP_SETUID`, `CAP_SETGID` |
+| `AF_UNIX` in-flight fd limit (`unix_gc.rs:9`) | the real check (`too_many_unix_fds`) | `CAP_SYS_RESOURCE`, `CAP_SYS_ADMIN` |
+| `TIOCSCTTY` with arg 1 (stealing a tty) | → `EPERM` (`drivers/tty/tty_jobctrl.c:390`) | `CAP_SYS_ADMIN` |
+| `/proc/<pid>/{fd/*,exe,maps,environ,ns/*}`, S2's `root` and `cwd`; `get_robust_list` on another thread | `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` (`kernel/ptrace.c:276`, `fs/proc/base.c:709`) → `EACCES`/`EPERM`, as Linux per file | `CAP_SYS_PTRACE` |
+| `capset`, the `setuid` family, `setgroups`, `PR_CAPBSET_DROP` | as above | `CAP_SETPCAP`, `CAP_SETUID`, `CAP_SETGID` |
 
-- **Rollout.** Every process that runs today runs as root with full sets,
-  and each check passes for root as before. So the enforcement changes
-  behaviour only once something drops privilege. Two places are the
-  exception: open and exec on files with no permission bits for anyone, and
-  `CAP_DAC_OVERRIDE`'s exec rule. Those get ktests.
-- **Sweep.** The sweep of `tools/linux-m7`…`linux-m10` and
-  `tests/scenarios` for errno expectations that assumed root, such as an
-  `EACCES` that root never saw or ownership 0 on files created as another
-  uid, is part of S1.
-- **Lumen departs:** no ACLs (`posix_acl` needs xattrs), and no
-  `CAP_LINUX_IMMUTABLE`, since there's no `chattr`.
+**`ptrace_may_access`** follows Linux's order. Access is allowed if any of
+these holds:
+1. the target is in the same thread group;
+2. all six of the target's uid/euid/suid and gid/egid/sgid equal the caller's
+   fsuid/fsgid, **and** the target's permitted set is a subset of the
+   caller's effective set (`cap_ptrace_access_check`,
+   `security/commoncap.c:135`);
+3. the caller holds `CAP_SYS_PTRACE`.
+
+Then the target must be dumpable, unless the caller has `CAP_SYS_PTRACE`.
+
+**Rollout.**
+- Every process that runs today runs as root with full sets, and every check
+  passes for root as before. One exception: exec of a file with no `x` bit
+  for anyone, which root couldn't do anyway.
+- So the enforcement changes behaviour only once something drops privilege.
+- S1 sweeps `tools/linux-m7`…`linux-m10` and `tests/scenarios` for errno
+  expectations that assumed root. It also sweeps the hard-coded root sites:
+  `mem.rs:339`, `proc.rs`'s `is_root`, `sock.rs`'s `capable_net_admin`,
+  `futex.rs:99`, `stat.rs`'s `ROOT_ID`, `meta.rs`'s chown comment, and
+  `ns.rs:37`.
+- **Lumen departs:**
+  - there are no ACLs, since `posix_acl` needs xattrs;
+  - no call checks `CAP_LINUX_IMMUTABLE`, since there's no `chattr`.
 
 **The minimal user namespace.**
-- `unshare(CLONE_NEWUSER)` and `clone(CLONE_NEWUSER)` succeed for any
-  caller. Linux allows unprivileged callers, though it refuses a threaded
-  caller with `-EINVAL` and one in a `chroot` with `-EPERM`
-  (`kernel/user_namespace.c`'s `create_user_ns`); Lumen does the same.
-- **The new credentials:**
-  - `user_ns = Child(id)`;
-  - uid and gid are the overflow ids 65534 until a map is written;
-  - full permitted and effective sets *in the child namespace*.
-- **What they mean:** every Lumen capability check is against the initial
-  namespace, and a credential in a child namespace passes none of them. So
-  `SO_RCVBUFFORCE` answers `-EPERM`, as the gVisor case expects.
-- **Lumen departs on two points:**
-  - **No namespace is owned by a child user namespace,** so after
+- **Who can create one.** `unshare(CLONE_NEWUSER)` and `clone(CLONE_NEWUSER)`
+  succeed for any caller, with Linux's refusals:
+  - `-EINVAL` for a multi-threaded caller (`check_unshare_flags`,
+    `kernel/fork.c:3200`);
+  - `-EINVAL` for `clone` with `CLONE_FS` (`:2138`);
+  - `-EPERM` in a `chroot`, and for a nested namespace whose ids are
+    unmapped (`kernel/user_namespace.c:113`).
+- **Lumen departs: what a child namespace changes.** The stored ids and
+  capability sets don't change, and `user_ns` becomes `Child`. In Linux the
+  kernel ids don't change either. Linux also gives the creator full sets in
+  the child, and the bounding set becomes `CAP_FULL_SET`
+  (`kernel/user_namespace.c:43–53`). Lumen keeps the old bounding set, so
+  invariant 1 holds unchanged.
+- **What the caller is shown.** A child-namespace caller sees itself as
+  Linux shows an unmapped one:
+  - `getuid`, `getgid`, `stat` owners and status ids show the overflow ids,
+    65534;
+  - `capget` and status show the full sets the creator would hold there.
+- **What it can do.** Every Lumen check goes through `capable()`, which a
+  child namespace never passes. So `SO_RCVBUFFORCE` answers `-EPERM`, as the
+  gVisor case expects. Its ids still count as its real ids for file access
+  and `kill`, as on Linux.
+- **More Lumen departures:**
+  - **No namespace is owned by a child user namespace.** So after
     `unshare(CLONE_NEWUSER)`, `unshare(CLONE_NEWNS)` answers `-EPERM`. Linux
-    allows it, which is how `unshare -r` makes rootless containers. A user
-    namespace in M11 is therefore a pure privilege drop.
-  - **`/proc/<pid>/uid_map`, `gid_map` and `setgroups` stay read-only.**
-    Writes answer `-EPERM`, as today.
-- `/proc/<pid>/ns/user` is an nsfs inode, one per namespace. `setns` on it
-  answers `-EPERM`: Linux requires `CAP_SYS_ADMIN` in the target namespace,
-  which no Lumen credential holds for a child.
+    allows that, which is how `unshare -r` makes rootless containers. In M11,
+    a user namespace is a pure privilege drop.
+  - **The id maps can't be written.** `/proc/<pid>/uid_map`, `gid_map` and
+    `setgroups` answer `-EPERM`, as today.
+  - **`setns` into a user namespace answers `-EPERM`,** even for
+    initial-namespace root, which Linux would allow (`nsenter -U`). Linux's
+    `-EINVAL` cases come first: the caller's own namespace, a threaded
+    caller, or a shared `FsState` (`user_namespace.c:1346`).
+- **`/proc/<pid>/ns/user`** is an nsfs inode, one per namespace.
 
 **The `sandbox` command (S1's part).**
-- **Usage:** `sandbox [--uid N] [--gid N] [--caps cap,cap…] -- cmd args…`
-  runs a Linux program as the `linux` command does, after:
-  - setting uid, euid, suid and fsuid to N (default 1000; S2 and C give each
-    sandbox its own uid from 100000 up);
-  - clearing the groups;
-  - setting the bounding set and permitted to `--caps` (default empty), and
-    effective to permitted;
-  - setting `no_new_privs`.
-- **Who builds the credentials:** the kernel, directly, so there is no
-  transition to check. The process starts with only its three stdio
-  descriptors, so no descriptor from outside exists.
-- **Log line:**
-  `INFO  sandbox: sandbox N: pid P (comm) uid U caps 0x… nnp`.
+- **Usage:** `sandbox [--uid N] [--gid N] [--caps cap,cap…] -- cmd args…`. It
+  runs a Linux program as the `linux` command does.
+- **What it sets:**
+  - **Ids:** uid, euid, suid and fsuid all become N. With no `--uid`, each
+    sandbox gets its own uid, 100000 + its number. `--uid 0` is refused.
+  - **Groups:** cleared.
+  - **Capabilities:** the bounding set, permitted, inheritable and ambient
+    are set to `--caps` (default empty), and effective to permitted. The
+    grant is in ambient, so it survives exec for the non-root uid.
+  - **Flags:** `no_new_privs` is set, and `dumpable` is 0.
+- **Who builds the credentials:** the kernel builds them directly, so there
+  is no transition to check.
+- **Descriptors:** the process starts with only the descriptors the command
+  hands it: its three stdio descriptors, plus C2's control channel. No other
+  descriptor from outside exists.
+- **Log line:** `INFO  sandbox: sandbox N: pid P (comm) uid U caps 0x… nnp`.
 
 **Locks.** `Process::creds` is a 10c leaf: nothing is taken or allocated
 under it. Checks run on a cloned `Arc` with no lock held. The `Groups` leaf
@@ -8381,572 +8556,820 @@ goes away.
 
 **Tests.**
 - **Exit criterion:**
-  `scenario:test_sandbox::test_sandbox_drops_capabilities_and_uid`. It runs
-  `sandbox --uid 1000 -- …` with busybox `setpriv -d` and a new probe,
-  `tools/linux-m11/m11_cred.c`, and checks:
-  - `/proc/self/status`'s `Uid`, `CapEff`, `CapBnd` and `NoNewPrivs`;
-  - `capset` raising a bit → `EPERM`;
-  - `setuid(0)` → `EPERM`;
-  - `kill(1, 0)` → `EPERM`;
-  - opening a mode-0600 root file → `EACCES`;
-  - `chown` → `EPERM`;
-  - a set-user-ID-root copy of `id` still printing uid 1000 (under
-    `no_new_privs`).
-
-  Then, outside the sandbox, as root, `setpriv --nnp` and a capability drop
-  show the same sets.
-- `cargo:lumen-cred`, including the invariant property test.
-- **Ktests:** exec transitions (root, set-user-ID, `no_new_privs`), `commit`
-  clearing dumpable and the parent-death signal, `ptrace_may_access`.
-- The gVisor removals listed above, gated by the heavy
-  `test_gvisor_suite`/`test_gvisor_mm_suite` rows.
+  `scenario:test_sandbox::test_sandbox_drops_capabilities_and_uid`.
+  - It runs the new probe `tools/linux-m11/m11_cred.c` (staged by S1 in the
+    minirootfs). The probe prints `getresuid`, `/proc/self/status`'s
+    capability lines and `NoNewPrivs`, and tries each refused call.
+  - Inside `sandbox -- m11_cred`, it checks:
+    - the uid is ≥ 100000;
+    - `CapEff`, `CapBnd` and `CapAmb` are 0;
+    - `NoNewPrivs` is 1;
+    - `capset` raising a bit → `EPERM`;
+    - `setuid(0)` → `EPERM`;
+    - `kill(1, 0)` → `EPERM`;
+    - opening a mode-0600 root file → `EACCES`;
+    - `chown` → `EPERM`;
+    - `/proc/1/root` → `EACCES`.
+  - **The set-user-ID control.** A set-user-ID-root copy of `m11_cred` shows
+    two things:
+    - run by uid 1000 with `no_new_privs` clear (through `su` from root),
+      euid is 0 and `CapPrm` is full;
+    - inside the sandbox, euid is the sandbox uid and `CapPrm` is 0.
+  - **The grant.** `sandbox --caps net_bind_service -- m11_cred --exec-self`
+    shows the grant surviving exec.
+  - **Outside the sandbox.** As root, `setpriv --nnp --inh-caps -all -d`
+    shows `NoNewPrivs: 1` and an empty `CapInh`.
+- **Host tests:** `cargo:lumen-cred`, including the invariant property test.
+- **Ktests:**
+  - exec transitions: root, set-user-ID, `no_new_privs`, `LSM_UNSAFE_SHARE`,
+    ambient;
+  - `commit` clearing dumpable before the swap, and clearing every thread's
+    parent-death signal;
+  - the compare-and-swap retry with two racing threads;
+  - `ptrace_may_access`, including the permitted-subset rule.
+- **gVisor:** the removals listed above.
 
 ##### S2: mount namespaces, bind mounts, `pivot_root` and `chroot`
 
-**The mount model has to change first.** Today's `MountTable` is one global
-map keyed by mountpoint `(dev, ino)`, and a filesystem can be mounted only
-once (`mount.rs:121`). Bind mounts and namespaces need Linux's model: a mount
-is an object, and a path is a (mount, inode) pair.
+**The mount model changes first.** Today's `MountTable` is one global map
+keyed by mountpoint `(dev, ino)`, and a filesystem can be mounted only once
+(`mount.rs:121`). Bind mounts and namespaces need Linux's model: a mount is
+an object, and a path is a (mount, inode) pair.
 
 ```rust
 // crates/lumen-vfs (host-tested)
 pub struct Mount {
-    pub id: MountId,                    // unique, never reused
-    pub fs: Arc<dyn FileSystem>,
-    pub root: Ino,                      // the subtree root: the fs root, or a bind's directory
-    pub flags: MntFlags,                // RDONLY, NOSUID, NODEV, NOEXEC, NOATIME (per mount)
-    parent: Option<(MountId, Ino)>,     // where it sits; None for the namespace root or a detached mount
+    id: MountId,                        // unique, never reused
+    fs: Arc<dyn FileSystem>,
+    root: Ino,                          // the subtree root: the fs root, or a bind's directory
+    flags: AtomicU32,                   // RDONLY, NOSUID, NODEV, NOEXEC, NOATIME; changed by remount
 }
 pub struct MntNamespace {
-    pub id: u64,
-    tree: KernelVfsLock<MountTree>,     // mounts by id, children by (parent id, mountpoint ino)
+    id: u64,
+    tree: KernelVfsLock<MountTree>,     // mounts by id; each mount's parent (id, mountpoint ino);
+                                        // children by (parent id, mountpoint ino); the root mount
 }
-pub struct Path { pub mnt: Arc<Mount>, pub inode: Arc<dyn VfsInode> }
+pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields private: built only by
+                                                                // resolution, so inode is under mnt.root
 ```
 
-- **Who owns what:**
-  - `Process::mnt_ns: SpinLock<Arc<MntNamespace>>`, a 10c leaf;
-  - `FsState` gains `root: Path` beside `cwd`, which becomes a `Path`.
-  - Open files keep the `Path` they were opened through (their `OpenGuard`
-    gains the mount).
-- **The dentry cache** keys on `(MountId, parent ino, name)` where it keys on
-  `(dev, ino, name)` today. Inode identity stays `(dev, ino)`, shared by
-  every mount of the filesystem.
+- **Ownership:**
+  - `Process::mnt_ns: SpinLock<Arc<MntNamespace>>` is a 10c leaf.
+  - `FsState` gains `root: Path` beside `cwd`, and `cwd` becomes a `Path`.
+  - An open file keeps the `Path` it was opened through: its `OpenGuard`
+    gains the mount.
+  - A mount's parent and its place in the tree live in `MountTree`, never in
+    the shared `Arc<Mount>`, so attach, detach and `pivot_root` change only
+    the tree.
+- **The dentry cache keeps its `(dev, parent ino, name)` key.** That way, an
+  unlink or rename through one mount invalidates the entry for every mount of
+  the filesystem: binds, and other namespaces' copies. Linux's dcache is per
+  superblock in the same way.
+- **Mount crossings** are looked up separately, in the caller's `MountTree`,
+  by `(mount id, mountpoint ino)`.
 - **Resolution** (`resolve.rs`) carries a `Path`:
   - **Absolute paths and absolute symlink targets** restart at the caller's
-    `root`, not the global root (`:516`, `:613`).
-  - **`..`** follows `follow_dotdot` (`fs/namei.c`, `step_into` `:1886` and
-    its `path_equal(&nd->path, &nd->root)` checks at `:1930`/`:1970`):
-    - at the caller's root it stays put;
-    - at a mount's root (the mount's `root` inode, which for a bind is the
-      bound directory, not the filesystem root) it moves to the parent
-      mount's mountpoint and repeats;
-    - otherwise it takes the parent directory.
+    `root`, not at the global root (`:516`, `:613`).
+  - **`..`** follows `follow_dotdot` (`fs/namei.c`: `step_into` `:1886`; its
+    `path_equal(&nd->path, &nd->root)` checks at `:1930` and `:1970`;
+    `path_connected` at `:659`):
+    1. At the caller's root, it stays put.
+    2. At a mount's root, it moves to the parent mount's mountpoint and
+       repeats. A mount's root is its `root` inode, which for a bind is the
+       bound directory, not the filesystem root.
+    3. Otherwise it takes the parent directory. If the mount isn't at its
+       filesystem's root, and that parent isn't at or under the mount's
+       `root`, the walk answers `-ENOENT` (`fs/namei.c:1985`). A directory
+       renamed out of a bind's subtree can't be climbed out of.
   - **Mounting on a mountpoint** goes to the topmost mount there.
   - **Magic links** (`/proc/<pid>/{cwd,root,exe,fd/*}`) give the target's
     `Path`, after S1's `ptrace_may_access`. `cwd` and `root` are new procfs
     entries.
 
-**The syscalls:**
+**The syscalls.**
 - **`unshare(CLONE_NEWNS)`** (`ksys_unshare`, `kernel/fork.c:3263`;
   `unshare_nsproxy_namespaces`, `kernel/nsproxy.c:213`):
-  - needs `CAP_SYS_ADMIN`, and implies `CLONE_FS`, so a shared `FsState` is
-    copied first;
+  - it needs `CAP_SYS_ADMIN`;
+  - it implies `CLONE_FS`, so a shared `FsState` is copied first;
   - the new namespace is a copy of the caller's tree (`copy_mnt_ns`,
     `fs/namespace.c:3916`): new `Mount` objects over the same filesystems and
     roots;
   - the caller's root and cwd move to the copies of their mounts.
-- **`clone(CLONE_NEWNS)`:** the same, for the child. It needs
-  `CAP_SYS_ADMIN`, and with `CLONE_FS` answers `-EINVAL`, as Linux does.
-- **`setns(fd, CLONE_NEWNS or 0)`** (`kernel/nsproxy.c:546`;
-  `mntns_install`, `fs/namespace.c:5747`):
+- **`clone(CLONE_NEWNS)`** does the same for the child. It needs
+  `CAP_SYS_ADMIN`; with `CLONE_FS` it answers `-EINVAL`, as Linux does.
+- **`setns(fd, 0 or CLONE_NEWNS)`** (`kernel/nsproxy.c:546`; `mntns_install`,
+  `fs/namespace.c:5747`):
   - `fd` is `/proc/<pid>/ns/mnt`, an nsfs inode bound to the namespace;
+  - opening it passes `ptrace_may_access`;
   - the caller needs `CAP_SYS_ADMIN` and `CAP_SYS_CHROOT`;
-  - a shared `FsState` (users > 1) gives `-EINVAL`;
+  - a shared `FsState` (users > 1) answers `-EINVAL`;
   - root and cwd become the namespace's root.
 - **`mount(src, target, fstype, flags, data)`** (`path_mount`, `:3759`) needs
-  `CAP_SYS_ADMIN`, and does exactly these:
-  - **`MS_BIND`** (with `MS_REC`, the submounts copied too):
-    `do_loopback` (`:2755`). It makes a new `Mount` of `src`'s filesystem
-    with `root` = `src`'s inode, attached at `target`. The source must be in
-    the caller's namespace.
+  `CAP_SYS_ADMIN`. It does exactly the following:
+  - **`MS_BIND`**, optionally with `MS_REC` to copy the submounts too
+    (`do_loopback`, `:2755`):
+    - it makes a new `Mount` of `src`'s filesystem, with `root` = `src`'s
+      inode;
+    - attaches it at `target`;
+    - the source must be in the caller's namespace.
   - **`MS_REMOUNT | MS_BIND`** with `MS_RDONLY`, `MS_NOSUID`, `MS_NODEV`,
-    `MS_NOEXEC` or `MS_NOATIME`: `do_reconfigure_mnt` (`:2978`). It changes
-    one mount's flags and nothing else. This is how a read-only bind is made
-    (bind, then remount).
-  - **Propagation types:** `MS_PRIVATE` (with or without `MS_REC`) succeeds
-    and changes nothing (`do_change_type`, `:2696`). Every Lumen mount is
-    private, so `unshare`(1)'s `--propagation private` default works.
-    `MS_SHARED`, `MS_SLAVE` and `MS_UNBINDABLE` answer `-EINVAL`. Lumen
-    departs here: Linux accepts them. Lumen has no propagation, and refusing
-    is better than claiming to propagate.
-  - **New mounts** of `tmpfs` (a new instance, with `size=` and `mode=`),
-    `proc` (a new procfs instance; without a PID namespace it lists every
-    process, but S1's `ptrace_may_access` guards each magic link) and
-    `devpts` (`newinstance` refused with `-EINVAL`; the one devpts mounted
-    again).
-  - **Anything else:**
-    - `ext4` from a block device, `MS_MOVE` and other fstypes:
-      `-EINVAL`/`-ENODEV`, as Linux answers for an unknown type;
-    - a remount of a filesystem (not `MS_BIND`): `-EINVAL`, except `MS_RDONLY`
-      on `/`, which keeps today's `errors=remount-ro` path only.
+    `MS_NOEXEC` or `MS_NOATIME` (`do_reconfigure_mnt`, `:2978`): it changes
+    one mount's flags and nothing else. This is how a read-only bind is made:
+    bind, then remount.
+  - **`MS_PRIVATE`** (with or without `MS_REC`) succeeds and changes nothing
+    (`do_change_type`, `:2696`). Every Lumen mount is private, so `unshare`'s
+    `--propagation private` default works.
+    - **Lumen departs:** `MS_SHARED`, `MS_SLAVE` and `MS_UNBINDABLE` answer
+      `-EINVAL`. Linux accepts them, but Lumen has no propagation, and
+      refusing is better than claiming to propagate.
+  - **New mounts:**
+    - **`tmpfs`:** a new instance, with `size=` and `mode=`.
+    - **`proc`:** a new procfs instance. With no PID namespace it lists every
+      process; S1's `ptrace_may_access` guards each magic link.
+    - **`devtmpfs`/`devfs`:** a new devfs instance with only the nodes the
+      data string names (`nodes=null,zero,…`, a Lumen option).
+    - **`devpts`:** the one devpts again.
+      - **Lumen departs:** `newinstance` is accepted and ignored, so the
+        mount is not a new instance. Linux makes every devpts mount one
+        (`fs/devpts/inode.c:486`); Lumen's PTYs are shared.
+  - **Lumen departs on the rest:**
+    - `ext4` from a block device, `MS_MOVE` and other filesystem types answer
+      `-EINVAL`, `-ENODEV` for an unknown type;
+    - a plain remount (not `MS_BIND`) answers `-EINVAL`, except `MS_RDONLY`
+      on `/`, which keeps today's `errors=remount-ro` path.
 - **`umount2(target, flags)`** (`:2039`; `can_umount` `:1988`):
-  - needs `CAP_SYS_ADMIN`; the target must be a mount root in the caller's
-    namespace;
-  - `-EBUSY` while it has submounts or is anyone's root or cwd (without
-    `MNT_DETACH`);
-  - **`MNT_DETACH`** unlinks it from the tree at once. Open files, cwds and
-    roots inside keep the detached `Mount` alive, as Linux's lazy umount
-    does.
-  - `MNT_FORCE` answers `-EINVAL`, and `UMOUNT_NOFOLLOW` is honoured.
-- **`pivot_root(new, put_old)`** (`:4338`), with Linux's checks in Linux's
-  order:
-  - `CAP_SYS_ADMIN`;
-  - both paths are directories;
-  - `new` and the current root are mount roots (`-EINVAL` otherwise, so
-    callers bind `new` onto itself first);
-  - `new` ≠ the current root's mount (`-EBUSY`);
-  - `put_old` is at or under `new`;
-  - `new` is under the current root.
+  - it needs `CAP_SYS_ADMIN`;
+  - the target must be a mount root in the caller's namespace;
+  - **busy:** like `propagate_mount_busy(mnt, 2)` (`:1921`), a mount is busy
+    while anything beyond the tree holds its `Arc`: open files, cwds, roots,
+    submounts. It answers `-EBUSY` unless `MNT_DETACH` is given. The count is
+    read under the tree lock.
+  - **`MNT_DETACH`** unlinks it from the tree at once. Holders keep the
+    detached `Mount` alive, as Linux's lazy umount does.
+  - **`MNT_FORCE`** is accepted and acts as a plain umount. Lumen's
+    filesystems have no `umount_begin`, which is all it adds in Linux.
+  - **`UMOUNT_NOFOLLOW`** is honoured.
+- **`pivot_root(new, put_old)`** (`:4338`) checks in Linux's order
+  (`:4346–4402`):
+  1. `CAP_SYS_ADMIN`, else `-EPERM`;
+  2. both paths resolve as directories;
+  3. `new` is unlinked → `-ENOENT`;
+  4. `new`'s mount, or `put_old`'s mount, is the current root's mount →
+     `-EBUSY`;
+  5. the current root isn't a mount root → `-EINVAL`;
+  6. "not attached": the current root's mount is the namespace's root mount
+     (Lumen's replacement for `mnt_has_parent`, since Lumen keeps no parent
+     above the namespace root), so that check passes; `new` must have a
+     parent in the tree, else `-EINVAL`;
+  7. `new` isn't a mount root → `-EINVAL` (so callers bind `new` onto itself
+     first);
+  8. `put_old` isn't at or under `new` → `-EINVAL`;
+  9. `new` isn't under the current root → `-EINVAL`.
 
-  The old root mount is attached at `put_old` and `new` becomes the
+  Then the old root mount is attached at `put_old`, and `new` becomes the
   namespace's root. Every process in the namespace whose root or cwd was the
   old root moves to `new`, as `chroot_fs_refs` does.
-- **`chroot(path)`** (`fs/open.c:603`): needs search on `path` and
-  `CAP_SYS_CHROOT`, then sets root. **cwd is not changed,** as in Linux:
-  `chroot` alone confines nothing for a process that keeps a cwd outside.
-  That is why sandboxes use `pivot_root` and drop `CAP_SYS_CHROOT`.
+- **`chroot(path)`** (`fs/open.c:603`):
+  - it needs search permission on `path` and `CAP_SYS_CHROOT`, then sets
+    root;
+  - **cwd is not changed,** as in Linux. So `chroot` alone confines nothing
+    for a process that keeps a cwd outside. That is why sandboxes use
+    `pivot_root` and drop `CAP_SYS_CHROOT`.
 
 **Escapes, and what stops each.** A mount namespace confines a process only
-together with its credentials and its descriptors. Each vector, and what
-stops it:
+together with its credentials and its descriptors:
 
 | Vector | Stopped by | How |
 |---|---|---|
 | `..` from the root | kernel (Linux) | `follow_dotdot` stays at `root` |
 | `..` from a bind mount's root | kernel (Linux) | moves to the mountpoint in the caller's tree; the filesystem directory above the bound directory is never reached |
+| `..` from a directory renamed out of a bind's subtree | kernel (Linux) | `path_connected` → `ENOENT` |
 | an absolute symlink, or `..` inside a symlink target | kernel (Linux) | targets resolve from the caller's root |
 | `chroot` with cwd outside (the classic escape) | credentials | the sandbox has no `CAP_SYS_CHROOT`; `chroot` → `EPERM` |
-| `setns` into another mount namespace, or `mount`/`umount2`/`pivot_root` | credentials | no `CAP_SYS_ADMIN` (and a child user namespace never has it, S1) |
-| a directory fd opened outside, then `openat(fd, "..")` or `fchdir(fd)` | launcher | Linux doesn't confine an fd: `..` clamps only at `root` (`step_into`), so an outside directory fd escapes on Linux too. Lumen keeps Linux's rule. The `sandbox` command starts the program with only its stdio, so no such fd exists, and SCM_RIGHTS from outside needs a socket the namespace can't reach (S3 gives each sandbox its own network namespace, so abstract sockets differ; a pathname socket needs its file to be visible) |
-| `/proc/<pid>/root` or `cwd` of an outside process | credentials | S1's `ptrace_may_access`: a different uid (each sandbox gets its own) and no `CAP_SYS_PTRACE` → `EACCES` |
-| `/proc/<pid>/fd/N` of an outside process | credentials | the same check |
-| `open_by_handle_at` | kernel | not dispatched (`-ENOSYS`, as today; `CAP_DAC_READ_SEARCH` would be needed on Linux anyway) |
+| `setns` into another mount namespace, or `mount`/`umount2`/`pivot_root` | credentials | no `CAP_SYS_ADMIN` (a child user namespace never has it, S1) |
+| a directory fd opened outside, then `openat(fd, "..")` or `fchdir(fd)` | launcher | Linux doesn't confine an fd: `..` clamps only at `root` (`step_into`), so an outside directory fd escapes on Linux too. Lumen keeps Linux's rule. The `sandbox` command hands the program only its stdio (and C2's control channel), so no such fd exists. |
+| an fd passed in over `SCM_RIGHTS` | credentials, kernel | abstract sockets are per network namespace (S3); a pathname socket must be visible in the sandbox's tree (its default root has no `/run`, `/var`, `/srv` or `/home`) and writable by its uid (S1) |
+| `/proc/<pid>/root`, `cwd`, `fd/N` or `ns/*` of an outside process | credentials | S1's `ptrace_may_access`: a different uid (each sandbox has its own), non-dumpable sandboxes, and no `CAP_SYS_PTRACE` → `EACCES` |
+| a set-user-ID file inside a bind | credentials, mount flags | `no_new_privs`, and the sandbox's binds are `nosuid` |
+| `open_by_handle_at` | kernel | not dispatched (`-ENOSYS`, as today; on Linux it needs `CAP_DAC_READ_SEARCH` anyway) |
 
-**The `sandbox` command (S2's part):**
-- **`--root DIR`** (default: a read-only bind of `/`) and **`--bind
-  SRC:DST[:ro]`**, repeatable.
-- **What the kernel does,** by Linux steps, before exec:
-  1. a new mount namespace;
-  2. a bind of `DIR` onto itself;
-  3. the binds under it, each remounted `nosuid,nodev`, plus `ro` where
+**The `sandbox` command (S2's part).**
+- **Options:** `--root DIR` and `--bind SRC:DST[:ro]` (repeatable).
+- **The default root, with no `--root`:**
+  - a new `tmpfs`;
+  - read-only binds of `/bin`, `/lib`, `/usr` and `/etc`;
+  - not all of `/`: services' sockets and other users' files stay out of
+    sight.
+- **What the kernel does before exec,** as Linux steps:
+  1. creates a new mount namespace;
+  2. binds `DIR` onto itself (or mounts the default tmpfs);
+  3. adds the binds under it, each remounted `nosuid,nodev`, plus `ro` where
      asked;
-  4. a new `tmpfs` at `/tmp`, a new `proc` at `/proc`, and a bind of `/dev`
-     reduced to `null`, `zero`, `full`, `random`, `urandom`, `tty`, `ptmx`
-     and `pts`;
-  5. `pivot_root` onto `DIR`, `umount2(put_old, MNT_DETACH)`, and `chdir("/")`.
+  4. mounts a new `tmpfs` at `/tmp` (`nosuid,nodev,size=64M`), a new `proc`
+     at `/proc`, and a new devfs at `/dev` with `null`, `zero`, `full`,
+     `random`, `urandom`, `tty`, `ptmx` and `pts`;
+  5. runs `pivot_root` onto `DIR`, then `umount2(put_old, MNT_DETACH)`, then
+     `chdir("/")`.
 - **Log line:** `INFO  sandbox: sandbox N: root DIR, M binds, mount ns K`.
+- **Staging:** S2 stages `/srv/box`, `/srv/data` and its probes in the
+  minirootfs (`tools/mkrootfs.sh`).
 
 **Locks.**
-- Level 9 becomes `MntNamespace::tree` → `DentryCache` → `InodeCache`.
+- **Level 9** becomes `MntNamespace::tree` → `DentryCache` → `InodeCache`.
   - One namespace's tree at a time: `unshare` builds the copy into a tree
     nobody else can see yet, holding only the source tree.
   - The tree is still never held across locks 1–8 or I/O.
-- `Process::mnt_ns` is a 10c leaf.
-- `FsState::inner` keeps its level. It now hands out two `Path`s, each
-  cloned out before the guard drops.
-- `pivot_root`'s root/cwd sweep takes `PROCS` (10a), collects the
-  `FsState`s, releases it, then updates each under its own 10c guard, never
-  with the tree held.
+- **`Process::mnt_ns`** is a 10c leaf. `FsState::inner` keeps its level, and
+  now hands out two `Path`s.
+- **Dropping.** Section 9's take-out-then-drop rule extends to
+  `Arc<MntNamespace>`, `Arc<Mount>` (inside a `Path`), `Arc<Creds>` and
+  `Arc<NetNs>`. Dropping the last one can tear down a tmpfs or procfs
+  instance, which sleeps, so it never happens under a spinlock.
+- **The `pivot_root` sweep:**
+  1. takes `PROCS` (10a) and collects the `FsState`s;
+  2. releases `PROCS`;
+  3. updates each `FsState` under its own 10c guard, never with the tree
+     held.
 
 **Tests.**
 - **Exit criterion:**
-  `scenario:test_sandbox::test_scoped_mount_namespace_blocks_escape`. It
-  runs `sandbox --root /srv/box --bind /srv/data:/data:ro -- m11_escape`
-  (new probe, `tools/linux-m11/m11_escape.c`) and checks:
-  - each escape vector in the table answers what the table says;
-  - `/data` is read-only (`EROFS`);
-  - a set-user-ID file in `/data` doesn't raise (`nosuid`);
-  - `/proc/self/mountinfo` lists only the sandbox's mounts.
-
-  It then runs busybox `unshare -m` and `pivot_root` as root outside the
-  sandbox, to show the plain Linux path works for an unmodified tool.
-- **`cargo:lumen-vfs`:**
-  - the mount tree, `..` at a bind root, absolute symlinks under a moved
-    root;
-  - `copy_mnt_ns`, and `pivot_root`'s checks in order;
-  - `MNT_DETACH` keeping open paths alive;
-  - the mutant "`..` at the caller's root walks up" must fail them.
-- **Ktests:** procfs `mountinfo` per namespace, `setns` with a shared
-  `FsState`, `chroot` not moving cwd.
+  `scenario:test_sandbox::test_scoped_mount_namespace_blocks_escape`.
+  - It runs `sandbox --root /srv/box --bind /srv/data:/data:ro -- m11_escape`
+    (the new probe `tools/linux-m11/m11_escape.c`), and checks:
+    - each escape vector in the table answers what the table says;
+    - `/data` is read-only (`EROFS`) for every modifying call in S1's
+      `mnt_want_write` row;
+    - `/proc/self/mountinfo` lists only the sandbox's mounts.
+  - **`nosuid` is tested without `no_new_privs`.** As uid 1000 outside a
+    sandbox, a set-user-ID-root probe raises on a plain mount, but not
+    through a `nosuid` bind of the same directory.
+  - **The plain Linux path.** As root outside the sandbox, busybox
+    `unshare -m` plus `pivot_root` works for an unmodified tool.
+- **Host tests:** `cargo:lumen-vfs`.
+  - It covers the mount tree, `..` at a bind root, `path_connected`, and
+    absolute symlinks under a moved root.
+  - It covers `copy_mnt_ns`, `pivot_root`'s checks in order, `umount2`'s
+    busy count, and `MNT_DETACH` keeping open paths alive.
+  - The mutant "`..` at the caller's root walks up" must fail it.
+- **Ktests:**
+  - procfs `mountinfo` per namespace;
+  - `setns` with a shared `FsState`;
+  - `chroot` not moving cwd.
 
 ##### S3: network namespaces, the peer allowlist and the memory budget
 
 **Network namespaces.**
-- Today there is one `NetStack` (`net/stack.rs:22`) holding `lo` and `eth0`.
-- S3 adds `NetNs { id, stack: NetStack, uplink: Option<Arc<NetPolicy>> }`.
-  The boot namespace is today's stack, with `eth0`. Every other namespace
-  gets its own `lumen_net::Stack` with only its own loopback (127.0.0.1/8
-  and ::1), and its own port table.
-- `Process::net_ns: SpinLock<Arc<NetNs>>` (10c). A socket keeps the
-  namespace it was created in, as Linux's `sock_net` does: `setns` doesn't
-  move existing sockets.
-- **`unshare(CLONE_NEWNET)`/`clone(CLONE_NEWNET)`** need `CAP_SYS_ADMIN` and
-  give a loopback-only namespace with no uplink.
-- **`setns(fd, CLONE_NEWNET)`** (`netns_install`,
+- **Today:** one `NetStack` (`net/stack.rs:22`, reached through
+  `NetStack::get() -> &'static`) holds `lo` and `eth0`.
+- **The struct.** S3 adds `NetNs { id, stack: NetStack, uplink:
+  SpinLock<Option<Arc<NetPolicy>>> }`.
+  - The boot namespace is today's stack, with `eth0`.
+  - Every other namespace gets its own `lumen_net::Stack` of the same type,
+    with `eth: None`: only its own loopback (127.0.0.1/8 and ::1), and its
+    own port table.
+  - **Lumen departs:** a new namespace's `lo` is up. In Linux it starts down
+    until `ip link set lo up` (`drivers/net/loopback.c`). Lumen has no
+    `ip link`.
+- **Ownership.** `Process::net_ns: SpinLock<Arc<NetNs>>` is a 10c leaf.
+  - A socket holds `Arc<NetNs>` for the namespace it was created in, as
+    Linux's `sock_net` does. `setns` doesn't move existing sockets.
+  - A namespace is freed when its last process and socket are gone.
+  - The one `polling` net thread polls every live namespace's stack, found
+    through `NET_NAMESPACES`, a registry of `Weak`s.
+- **`unshare(CLONE_NEWNET)` and `clone(CLONE_NEWNET)`** need `CAP_SYS_ADMIN`.
+  They give a loopback-only namespace with no uplink.
+- **`setns(fd, 0 or CLONE_NEWNET)`** (`netns_install`,
   `net/core/net_namespace.c:1454`) needs `CAP_SYS_ADMIN`.
-  `/proc/<pid>/ns/net` becomes one nsfs inode per namespace (today all share
-  `DevId::NSFS`).
-- **Abstract `AF_UNIX` names are per namespace** (`unix_find_abstract`,
-  `net/unix/af_unix.c:1159`, takes the `net`). `UNIX_ABSTRACT`'s key gains
-  the namespace id. Pathname sockets stay keyed by inode: they are reached
-  through the filesystem, which S2 scopes.
+- **`/proc/<pid>/ns/net`** becomes one nsfs inode per namespace. Today they
+  all share `DevId::NSFS`.
+- **Abstract `AF_UNIX` names are per namespace.** `unix_find_abstract`
+  (`net/unix/af_unix.c:1159`) takes the `net`, and `UNIX_ABSTRACT`'s key
+  gains the namespace id. Pathname sockets stay keyed by inode: they are
+  reached through the filesystem, which S2 scopes.
 
-**The peer allowlist (Lumen's policy; no Linux API).**
+**The peer allowlist.** This is Lumen's policy; Linux has no API for it.
 - **`NetPolicy`** is `Vec<Peer { net: IpPrefix, ports: RangeInclusive<u16>,
-  proto: Tcp|Udp|Any }>`, over addresses, not hostnames (there's no DNS in
-  the kernel). An empty list allows nothing.
-- **Only the `sandbox` command builds one:**
-  `--net none|allow=10.0.2.2:8443,10.0.2.3/32:53/udp,…`.
-  - `--net none` (the default) gives a loopback-only namespace.
+  proto: Tcp|Udp|Any }>`.
+  - It matches addresses, not hostnames: there's no DNS in the kernel.
+  - An empty list allows nothing.
+- **Only the `sandbox` command builds one:** `--net
+  none|allow=10.0.2.100:8443,10.0.2.3/32:53/udp,…`.
+  - `--net none`, the default, gives a loopback-only namespace.
   - `--net allow=…` gives a namespace whose `uplink` is the policy.
-- **The uplink.** A socket in a namespace with an uplink routes 127/8 and ::1
+- **The uplink.** A socket in a namespace with an uplink sends 127/8 and ::1
   to its own loopback, and everything else through the boot namespace's
-  `eth0`. Every `connect`, `sendto`/`sendmsg` destination, and the peer of
-  each datagram received, is checked against the policy first.
-  - A refused `connect` or send answers **`-EACCES`**, as Landlock's network
-    rules do (`LANDLOCK_ACCESS_NET_CONNECT_TCP`). A refused incoming
-    datagram is dropped.
-  - `bind`/`listen` on non-loopback addresses answer `-EACCES`: a sandbox
-    can't serve the outside.
-  - Uplinked sockets share the boot namespace's ephemeral port range.
-- **A member can't widen it:**
-  - the namespace's policy is immutable;
-  - `unshare(CLONE_NEWNET)` only narrows, to no uplink;
-  - `setns` to another namespace needs `CAP_SYS_ADMIN`, which a sandbox
-    doesn't hold;
+  `eth0`.
+  - **Which stack.** A socket's stack is fixed by its first `bind`,
+    `connect` or send. Later, a destination on the other stack answers
+    `-ENETUNREACH`.
+  - **Checks.** These are checked against the policy first:
+    - every `connect`;
+    - every `sendto`/`sendmsg` destination;
+    - the peer of each datagram received.
+  - **Refusals.**
+    - A refused `connect` or send answers **`-EACCES`**, as Landlock's
+      network rules do (`LANDLOCK_ACCESS_NET_CONNECT_TCP`).
+    - A refused incoming datagram is dropped.
+    - The boot namespace's own addresses, such as 10.0.2.15, are refused
+      unless a rule names them exactly.
+  - **Listening.**
+    - `listen` on any non-loopback address answers `-EACCES`, the wildcard
+      included: a sandbox can't serve the outside.
+    - A wildcard UDP `bind` succeeds, and receives only from loopback and
+      allowed peers.
+  - **Ports.** Uplinked sockets share the boot namespace's ephemeral port
+    range.
+- **Only the kernel replaces a policy, and only with a superset.** C2's
+  granted connect does this, by swapping the `uplink` `Arc`. A member can't
+  widen its policy:
+  - `unshare(CLONE_NEWNET)` only narrows it, to no uplink;
+  - `setns` to another namespace needs `CAP_SYS_ADMIN`;
   - fork and exec keep the namespace.
-- **Log line** (rate-limited to one per second per sandbox; the count of
-  the rest goes in the next line):
+- **The refusal log line** is rate-limited to one per second per sandbox. The
+  next line carries the count of the rest:
   `WARN  sandbox: sandbox N: denied connect from pid P (comm) to A:PORT/tcp`.
+- **Auditing.** A denial also queues a `denied_connect` record for C1's
+  audit worker. The append happens there, never under 9b.
 
-**The memory budget (Lumen's policy; no Linux API).**
-- **`MemBudget { id, limit_pages, charged: AtomicU64, pending: AtomicBool }`**,
-  held as `Process::budget: Option<Arc<MemBudget>>` and set only by `sandbox
-  --mem SIZE`.
-  - fork inherits it, and exec keeps it.
-  - No syscall changes or sheds it; `setns` doesn't touch it.
+**The memory budget.** This is also Lumen's policy, with no Linux API.
+- **The struct:** `MemBudget { id, limit_pages, charged: AtomicU64, pending:
+  AtomicBool }`. It is held as `Process::budget: Option<Arc<MemBudget>>`, and
+  set only by `sandbox --mem SIZE`.
+  - Fork inherits it, and exec keeps it.
+  - No syscall changes or sheds it, and `setns` doesn't touch it.
   - Each `AddressSpace` records the budget of the process that created it.
-- **Charged:** what Wave B's OOM score counts. That is each resident page
-  mapped into the address space (anonymous, CoW copies and file pages, the
-  same pages `rss_pages` counts, so a page shared between two address
-  spaces is charged to each), plus page-table pages.
-- **Not charged:**
+- **What is charged:** what Wave B's OOM score counts.
+  - Each resident page mapped into the address space: anonymous pages, CoW
+    copies and file pages, the same pages `rss_pages` counts. So a page
+    shared by two address spaces is charged to each.
+  - Plus page-table pages.
+- **What is not charged:**
   - the page cache beyond what is mapped;
-  - tmpfs and `/dev/shm` contents (their own quotas apply);
+  - tmpfs and `/dev/shm` contents, which have their own quotas;
   - pipe and socket buffers;
   - the kernel heap and kernel stacks.
 
-  Lumen departs from cgroup v2's `memory.max`, which charges the page cache
-  and tmpfs.
-- **Where:** the charge happens where `rss_pages` is incremented
-  (`map_leaf`, `user_vm.rs:1151`) and the uncharge where it's decremented
-  (`unmap_leaves`, `:1165`). The check runs before the frame is allocated:
-  `resolve_page_fault`, the populate paths (`MAP_POPULATE`, `mlock`,
-  `madvise`) and `fault_in_writable` call `budget.try_charge(n)`. A refusal
-  is `VmError::NoMem` with the budget as its cause.
+  **Lumen departs** from cgroup v2's `memory.max`, which charges the page
+  cache and tmpfs.
+- **Reserve, then consume:**
+  - **Reserving.** `try_charge(n)` reserves pages before any frame is taken.
+    It is called from:
+    - `resolve_page_fault`;
+    - the populate paths (`MAP_POPULATE`, `mlock`, `madvise`);
+    - `fault_in_writable`.
+  - **Consuming.** `map_leaf` (`user_vm.rs:1151`) consumes one reservation
+    where it increments `rss_pages`.
+  - **Returning.** A fault that loses its race returns the reservation.
+  - **Uncharging.** `unmap_leaves` (`:1165`) uncharges.
+  - **Page tables.** Page-table pages are charged unconditionally where
+    they're counted, under 10i, with a plain atomic add. They can push the
+    charge past the limit by a few pages; the next `try_charge` sees it.
+  - **Fork.** Fork charges the child's copied resident pages up front, and
+    answers `-ENOMEM` if they don't fit.
+  - **A refusal** is `VmError::NoMem`, with the budget as its cause.
 - **What a refusal does.** It goes to Wave B's `oom::recover` with a
   **scope**: `Scope::Global` (today's) or `Scope::Budget(Arc<MemBudget>)`.
-  - **Victims:** under one `PROCS` hold, `oom_decide` filters candidates to
-    the processes whose address space carries the same budget.
-    `choose_victim`'s rule (largest rss + tables; ties to the newest) is
-    unchanged. The faulter itself may be the victim, and processes outside
-    the sandbox are never candidates.
-  - **The in-flight flag:** the budget's own `pending` flag plays the part
-    of `OOM_PENDING`, so a kill in one sandbox doesn't hold up another or a
-    global OOM. `OOM_GEN`/`OOM_WAIT` are shared: a teardown anywhere bumps
-    the generation, and every waiter rechecks its own condition, which is
-    the budget's charge for a budget wait.
-  - **When the frame allocator itself is empty,** that is a global OOM
-    whatever the budget. The global scope may still pick a sandboxed
-    process.
+  - **Choosing the victim.** Under one `PROCS` hold, `oom_decide` filters
+    candidates to processes whose address space carries the same budget.
+    `choose_victim`'s rule doesn't change: largest rss plus tables, ties to
+    the newest. The faulter may be the victim. Processes outside the sandbox
+    are never candidates.
+  - **The pending flag.** The budget's own `pending` flag plays the part of
+    `OOM_PENDING`. So a kill in one sandbox doesn't hold up another sandbox,
+    or a global OOM.
+  - **Waiting.** `OOM_GEN`/`OOM_WAIT` are shared. A teardown anywhere bumps
+    the generation, and every waiter rechecks its own condition (for a budget
+    wait, the budget's charge).
+  - **An empty frame allocator** is a global OOM whatever the budget. The
+    global scope may still pick a sandboxed process.
 - **Log line:** `WARN  mm: out of memory in sandbox N (limit K kB): killed
-  pid P (comm) rss R kB, faulting pid F`. `mm_scale.py`'s `capacity_kill`
-  pattern doesn't need to change: the global line is unchanged.
+  pid P (comm) rss R kB, faulting pid F`. The global line is unchanged, so
+  `mm_scale.py`'s `capacity_kill` pattern stays as it is.
 
 **#540's network cases.** The six `BindConnectInSubNamespace` lines leave
 `gvisor-xfail.txt`.
 
 **Locks.**
-- `NetStack::inner` stays 9b, now one per namespace. Code holds at most
-  one; an uplinked socket's operation takes the boot namespace's 9b, never
-  its own namespace's at the same time.
-- `NET_NAMESPACES` (the nsfs registry) and `Process::net_ns` are 10c
-  leaves.
-- `MemBudget` is atomics only. `try_charge` is a CAS loop called with no
-  page-table or frame lock held (before the frame allocation), so it never
-  allocates under 10i.
+- `NetStack::inner` stays 9b, now one per namespace.
+  - Code holds at most one.
+  - An uplinked socket's operation takes the boot namespace's 9b, never its
+    own namespace's at the same time.
+- `NET_NAMESPACES`, `Process::net_ns` and `NetNs::uplink` are 10c leaves.
+- `MemBudget` is atomics only.
+  - `try_charge` is a CAS loop, called before the frame allocation with no
+    page-table or frame lock held.
+  - The page-table charge is one atomic add, which never allocates.
 
 **Tests.**
 - **Exit criteria:**
-  - `scenario:test_sandbox::test_network_policy_blocks_disallowed_peer`:
-    - the harness listens on two host ports, reached as `10.0.2.2:P1` and
-      `:P2` through QEMU's user network;
-    - `sandbox --net allow=10.0.2.2:P1 -- m11_net` connects to P1 (succeeds,
-      echo checked) and to P2 (`EACCES`, plus the `WARN` line), binds
-      127.0.0.1 and connects to it (its own loopback works), and finds the
-      boot namespace's abstract socket unreachable;
-    - busybox `unshare -n` as root outside a sandbox gives a namespace where
-      10.0.2.2 is `ENETUNREACH`.
-  - `scenario:test_sandbox::test_sandbox_memory_budget_kills_inside_only`:
-    - outside the sandbox, a 96 MiB process fills its pages and parks;
-    - `sandbox --mem 32M` runs two processes: a 24 MiB parked one and a hog
-      that touches pages until the budget refuses;
-    - the larger process inside the sandbox dies with 137, plus the
-      sandbox's `WARN` line;
-    - the outside process, though larger, survives; the shell answers.
-- `cargo:lumen-net` (namespaces, the policy matcher) and `cargo:lumen-proc`
-  (victim choice per scope).
-- **Ktests:** charge and uncharge balance across fork, exec, `munmap` and
-  exit; `try_charge` refusal without a frame taken.
+  - **`scenario:test_sandbox::test_network_policy_blocks_disallowed_peer`.**
+    - The harness runs two `NetFixture` echo services, at `10.0.2.100:P1` and
+      `:P2`. Scenarios use `restrict=on` and fixtures (`netfix.py`), never
+      host ports.
+    - `sandbox --net allow=10.0.2.100:P1 -- m11_net` checks:
+      - a connect to P1 succeeds, and the echo comes back;
+      - a connect to P2 answers `EACCES`, the `WARN` line appears, and P2's
+        fixture saw zero connections;
+      - binding 127.0.0.1 and connecting to it works (its own loopback);
+      - the boot namespace's abstract socket is unreachable. The test starts
+        that socket's listener with `linux` before the sandbox.
+    - As root outside a sandbox, busybox `unshare -n` gives a namespace where
+      10.0.2.100 answers `ENETUNREACH`.
+    - The UDP rules are covered only by host tests and a ktest: guestfwd is
+      TCP-only. The PR notes this as not tested in a scenario.
+  - **`scenario:test_sandbox::test_sandbox_memory_budget_kills_inside_only`.**
+    - Outside the sandbox, a 96 MiB process fills its pages and parks.
+    - `sandbox --mem 32M` runs two processes:
+      - a 24 MiB one that fills and parks;
+      - one that touches a fixed 16 MiB, then prints `done` and exits 0.
+    - The 24 MiB process dies with 137, and the sandbox's `WARN` line names
+      it.
+    - The 16 MiB one prints `done`.
+    - The outside process, though larger, survives, and the shell answers.
+- **Host tests:** `cargo:lumen-net` (namespaces, the policy matcher, stack
+  choice) and `cargo:lumen-proc` (victim choice per scope).
+- **Ktests:**
+  - charge and uncharge balance across fork, exec, `munmap` and exit;
+  - a refused `try_charge` takes no frame;
+  - a lost fault race returns its reservation.
 
-##### N: block-level snapshots, `snap` and `undo`
+##### N1: the snapshot store, `snap`, commit and recovery
 
 **Where the CoW blocks live.**
-- **A snapshot store**, a second virtio-blk disk, holds them. The root
-  image (64 MiB by default) has no room of its own, and putting a volume's
-  snapshots outside the volume is also what keeps them, and the audit log
-  (C), untouched by an undo.
-- **Attaching it:**
-  - `make run SNAP=1` attaches `build/lumen-snapstore.img`, 256 MiB, sparse,
-    created zero-filled by make;
-  - the harness's `--snapstore` does the same for scenarios.
-- **Recognition:** the kernel takes a virtio-blk device as the store when
-  its first 4 KiB block is all zeroes (it then formats it) or starts with
-  the store's magic. A store is never mounted as a filesystem.
+- **A snapshot store,** a second virtio-blk disk, holds them. There are two
+  reasons:
+  - the root image (64 MiB by default) has no room of its own;
+  - keeping a volume's snapshots outside the volume keeps them, and C1's
+    audit log, untouched by an undo.
+- **Creating the store.** `make run SNAP=1` attaches
+  `build/lumen-snapstore.img`, 256 MiB. The harness adds `Devices.snapstore:
+  Path`, a second drive kept across boots.
+  - A host tool, `tools/mksnapstore.py`, called by make and by the harness,
+    writes the store's header to a fresh sparse file.
+- **Recognising it.** The kernel takes a virtio-blk device as the store only
+  if it starts with the store's magic. It never formats a disk:
+  `test_blk`'s zero-filled scratch disks, and any blank disk a user attaches,
+  stay untouched.
+- **Isolating it.** A store is never mounted. `blk write` refuses both the
+  store and the snapshotted volume's base device.
 
-**The design: redirect-on-write layers.**
-- `crates/lumen-snap` (new, host-tested, `no_std`) holds the format and the
-  logic.
-- The kernel wraps the root volume's device in a `SnapDevice` that
-  implements `BlockDevice`, between `BlockCache` and `VirtioBlkDevice`.
-  `BlkEntry`'s cache becomes `BlockCache<Arc<dyn BlockDevice>>`.
+**Redirect-on-write layers.**
+- **The code.** `crates/lumen-snap` is new: host-tested and `no_std`. It
+  holds the format and the logic.
+- **The device.** The kernel wraps the root volume's device in a
+  `SnapDevice`, which implements `BlockDevice` and sits between
+  `BlockCache` and `VirtioBlkDevice`. `BlkEntry`'s cache becomes
+  `BlockCache<Arc<dyn BlockDevice>>`. `SnapDevice` splits multi-block and
+  partial-block requests into its 4 KiB blocks.
 - **With no snapshot taken,** every read and write passes straight to the
   base device.
-- **A snapshot** starts a new **layer**. While any layer exists, the base
-  device is never written:
-  - a write goes to a fresh block in the store, and the top layer's map
-    records `volume block → store block`;
-  - a read takes the newest layer whose map has the block, else the base.
-- **Store layout:**
-  - a header (magic, version, the volume's identity: ext4 UUID and block
-    count);
-  - a layer table (id, parent, state `Open|Sealed|Dropping|Committing`,
-    created time, label);
-  - an append-only map log (`layer, vblock, sblock` records in 4 KiB pages,
-    each with a checksum);
-  - a free-block bitmap;
-  - C's audit region (a fixed 16 MiB range at the end).
+- **Snapshots and layers.** **Snapshot N** is the volume's state when **layer
+  N** began. Taking one seals the current top layer, if any, and starts layer
+  N as the **Open** layer.
+  - **The base is frozen.** While any layer exists, the base device is never
+    written.
+  - **Writes.** A write goes to a fresh block in the store, and the Open
+    layer's map records `volume block → store block`.
+  - **Reads.** A read takes the newest layer that has the block, through one
+    merged index (`volume block → (layer, store block)`), else the base. It
+    doesn't walk the layers.
+  - **Limit.** There are at most 64 layers. Past that, `snap` answers
+    `ENOSPC`.
+- **The store layout:**
+  - **Header:** the magic, the version, and the volume identity. The
+    identity is a SHA-256 of the base's superblock and group descriptors,
+    taken at the first snapshot. The ext4 UUID can't serve, because
+    `tools/ext4-image.sh` fixes it, and the base never changes while layers
+    exist.
+  - **Layer table:** each layer's id, parent, state (`Open|Sealed|Dropping|
+    Committing`), created time, label, and where its map is. There are two
+    copies, A and B, each with a sequence number and a checksum. An update
+    writes the older copy, and a torn write leaves the other intact.
+  - **Map region:** each Sealed layer's map is written once, when it is
+    sealed, in checksummed 4 KiB pages. The Open layer's map lives only in
+    memory, until a seal or a clean shutdown writes it.
+  - **Free blocks:** rebuilt at boot from the Sealed maps; not stored.
+  - **C1's audit region:** a fixed 16 MiB range at the end.
+- **Order of updates.** In-memory state changes only after the durable write
+  it depends on has succeeded. A failed store write or flush trips the
+  volume's latch, which C1 and boot recovery then resolve.
 
 **Reaching a clean point.** ext4 has no journal here, so a snapshot is only
-as good as the volume's state when it's taken. `snap`:
-1. closes the volume's **snap gate** (below) and waits until no ext4
-   operation is in flight;
-2. runs `sync_all` for the volume: dirty file pages, then the inode table,
-   then the `BlockCache`, then the device flush;
-3. writes the new layer's table entry (the old top becomes `Sealed`) and
-   flushes the store;
-4. opens the gate.
+as good as the volume's state when it's taken. `snap` runs these steps:
+1. Quiesce: N1 waits for in-flight ext4 operations through the volume's
+   existing `WriteOp` count (`ext4.rs:1452`), refusing new ones meanwhile.
+   N2 replaces this with the snap gate.
+2. Run `sync_all` for the volume, in order: dirty file pages, the inode
+   table, the `BlockCache`, then the device flush.
+3. Seal the old top: write its map, then the new layer table (A/B), then
+   flush the store.
+4. Let operations resume.
 
-At step 3's flush the volume is exactly what an unmount would leave: all
-metadata written and no operation half done. That is the clean point a
+At step 3's flush, the volume is exactly what an unmount would leave: all
+metadata written and no operation half done. That is the clean point that a
 crash or an undo returns to. The scenario checks it with `e2fsck -fn`.
 
-**The snap gate.**
-- **What it is:** a per-volume counter of operations in flight, with a
-  per-thread depth. Every ext4 `VfsInode`/`FileSystem` entry point and the
-  page-fault path for an ext4 file page calls `gate.enter()` at its top.
-- **Waiting:** only at depth 0, and only while `snap`, `undo` or a commit
-  holds the gate closed. A nested entry, such as a user-copy fault inside a
-  read, passes, so the gate can't deadlock on itself.
-- **Ordering:** it is outside section 9's order. It is taken before any
-  numbered lock, never under one, and the closer waits with no lock held.
+**Commit.** `snap commit` folds every layer into the base, so the base
+matches the current state and the store is empty again. It is crash-safe
+through a redo rule:
+1. quiesce and sync;
+2. write the Open layer's map;
+3. mark all layers `Committing`, then flush;
+4. for each volume block in the merged index, copy **only its newest copy**
+   to the base (the read rule), then flush the base;
+5. clear the layers, then flush the store.
 
-**`undo`: what happens to everything stale.** `undo` drops the top layer
-(`undo all` drops every layer) and returns the volume to that layer's clean
-point:
-1. Close the gate and wait for operations in flight.
-2. **Dirty data written after the snapshot is discarded, not written.** That
-   covers dirty page-cache pages of the volume's inodes, and dirty
-   `BlockCache` blocks: they belong to the layer being dropped.
-3. Mark the layer `Dropping` in the store and flush. This is the commit
-   point.
-4. Free its store blocks and remove it from the table. Flush.
-5. **Invalidate,** in lock order, every cache above the device:
-   - every `BlockCache` block of the volume (`BlockCache::invalidate_all`,
-     new);
-   - the ext4plus instance, replaced by a fresh one mounted over the same
-     cache: superblock, group descriptors and bitmaps re-read;
-   - every page-cache page of the volume's inodes, unmapped from every
-     address space that maps it (TLB shootdown included), so the next fault
-     reads the restored contents;
-   - dentry-cache entries of the volume's mounts.
-6. **Revalidate live inodes.** Each in-memory inode still referenced (open
-   files, cwds, roots, mapped files, running executables) is re-read by
-   inode number:
-   - same ext4 `i_generation` and file type: it refreshes size, mode, times
-     and extents, and keeps working;
-   - otherwise (freed, reused, type changed) it becomes **stale**: every
-     operation on it answers `-ESTALE`; a mapping of it faults `SIGBUS`; a
-     stale cwd resolves nothing (`-ENOENT`), and `chdir` away still works.
-7. Open the gate.
+A crash between steps 3 and 5 redoes step 4 at the next boot. The copy is
+idempotent: the store still holds every block. Commit refuses while the
+volume's latch is TRIPPED or FROZEN.
 
-Processes keep running. A program whose binary didn't change keeps running,
-because its pages refault identical. **Lumen departs:** no Linux filesystem
-rolls back under live processes. The closest is NFS's `ESTALE`, which this
-borrows.
+**Undo in N1 takes effect at the next boot.**
+- `undo` and `undo N` mark the layers above N, and layer N's contents,
+  `Dropping`. The volume goes read-only until reboot, logging `INFO  snap:
+  undo to snapshot N takes effect at the next boot`.
+- Boot recovery then finishes the drop.
+- N2 replaces this with a live undo.
 
-- **A FROZEN volume** (the `errors=remount-ro` latch) refuses `snap` and
-  `undo` with `EROFS`: its state is unknown.
-- **A full store** fails the write that needs a block. The volume then
-  trips its latch with the cause `snapshot store full`: read-only until
-  reboot, as for any write failure. `snap` refuses at more than 90% use.
+**Boot recovery.** The kernel opens the store before mounting the root, and
+checks the volume identity. A mismatch logs `ERROR` and ignores the store.
+- **`Committing`:** the commit is redone.
+- **`Dropping`:** the drop is finished.
+- **An Open layer** is kept only when it was written at a clean shutdown.
+  `shutdown` and `reboot` call `sync_all` and write the Open map, with a
+  `clean` mark in the table.
+- **Otherwise (a crash),** the Open layer is emptied: the volume returns to
+  snapshot N, its last clean point.
+  - **Lumen departs:** an `fsync` after snapshot N isn't durable across a
+    crash while a snapshot exists.
+  - The log line: `WARN  snap: crash recovery emptied the open layer N (M
+    blocks); the volume is at snapshot N`.
+- **Torn writes:** a map page or a table copy that fails its checksum is
+  ignored. A Sealed layer whose map can't be read is dropped with an `ERROR`.
 
-**Commit.**
-- `snap commit` folds every layer into the base, so the base matches the
-  volume's current state and the store is empty again.
-- **Crash-safe through a redo rule:**
-  1. close the gate and sync;
-  2. mark all layers `Committing` and flush;
-  3. copy each mapped block, newest layer first, to the base, then flush the
-     base;
-  4. clear the layers and flush the store.
-- **A crash between steps 2 and 4** redoes step 3 at the next boot. The copy
-  is idempotent: the store still holds every block.
-
-**Boot recovery.**
-- The kernel opens the store before mounting the root and checks the volume
-  identity. A mismatch logs `ERROR` and ignores the store.
-- **`Committing`** redoes the commit.
-- **`Dropping`** finishes the drop.
-- **An `Open` top layer** is kept only when the store's clean flag is set.
-  That flag is set by a clean shutdown's final sync (`shutdown`/`reboot` →
-  `sync_all`) and cleared by the first write after it.
-- **A dirty `Open` layer** (a crash) is dropped: the volume returns to its
-  last clean point, losing the writes since that snapshot. Log line:
-  `WARN  snap: crash recovery dropped the open layer N (M blocks); the
-  volume is at snapshot N-1`.
-- The map log's per-page checksum drops a torn last page.
+**A full store.**
+- `snap` refuses at more than 90% use.
+- A write that finds no free block trips the volume's latch, with the new
+  cause `BlockError::StoreFull`, and the volume goes read-only. Unlike the
+  other trips, this one has a known state: N2's `undo` is allowed from it and
+  clears it, and so does a reboot, which empties the Open layer.
+- **Lumen departs** from dm-snapshot, which invalidates the snapshot instead.
+- There is no per-sandbox store quota. A sandbox writing heavily after a
+  snapshot can fill the store and make the volume read-only until an undo.
+  This is a named risk, for a backlog issue.
 
 **Shell commands** (USING.md gets each one):
 - `snap [label]`: takes a snapshot and prints its id;
 - `snap list`: id, label, time, blocks;
 - `snap commit`;
-- `snap status`: store size and use, clean flag;
+- `snap status`: store size and use, and the clean mark;
 - `undo`: back to the latest snapshot;
 - `undo all`: back to the first;
-- `undo N`: back to snapshot N, dropping every layer above it.
+- `undo N`: back to snapshot N.
 
 **Locks.**
-- New level **7a, `SnapDevice::state`** (`SleepMutex`): the layer table,
-  maps and store allocator. Taken under `BlockCache` (7), and it takes
-  `BlockDevice` (8) on the base and the store. No allocation happens under
-  it while a page-table or frame lock is held; it's never taken in those
-  paths.
-- `undo` and commit take the gate, then locks 3 to 8 in order, per step.
-  They never hold a page-table lock while calling into the VFS: the unmap
-  step takes `AddressSpace::inner` (1) per space, from a list collected
-  under `PROCS` and released first.
+- **New level 7a, `SnapDevice::state`** (a `SleepMutex`) covers the layer
+  table, the maps, the index and the store allocator.
+  - It is taken under `BlockCache` (7).
+  - It takes Lock 8 of the base and of the store **one at a time**, never
+    both together.
+  - Nothing allocates under it in a page-table or frame-lock path. It is
+    never taken in those paths.
 
 **Log lines:**
 - `INFO  snap: snapshot N taken (label L)`
-- `INFO  snap: undo to snapshot N: dropped M layer(s), K blocks; S stale
-  inode(s)`
 - `INFO  snap: committed M layer(s), K blocks`
-- the crash-recovery `WARN` above;
+- the recovery `WARN` above
 - `ERROR snap: store on blkN belongs to another volume; ignored`
 
 **Tests.**
-- **Exit criterion:** `scenario:test_fs::test_snapshot_restore_exact_on_rootfs`
-  (with `--snapstore`). It boots the minirootfs image, then:
-  - `snap`;
-  - Linux programs create, modify, rename and delete files, plus one large
-    file, and a process keeps a file open and mapped across the undo;
-  - `undo`;
-  - every file's sha256 matches the pre-snapshot listing;
-  - the open file is stale (`ESTALE`) or refreshed, as its fate says;
-  - after `shutdown`, `e2fsck -fn` on the image (with the store's state
-    applied, which is none after undo) is clean, and the base image's bytes
-    equal its pre-snapshot bytes.
+- **Host tests:** `cargo:lumen-snap`.
+  - Layer maps, the merged index, read precedence, the A/B table, and
+    checksums.
+  - **Power loss at every flush boundary** of `snap`, `commit`, the N1 undo,
+    and recovery (`MemBlockDevice::simulate_power_loss`). Each is followed by
+    recovery to an exact, known state.
+  - The mutant "commit copies the oldest copy last" must fail them.
+- **Scenario:** `scenario:test_fs::test_snapshot_survives_crash_and_commit`
+  (with `--snapstore`).
+  - It runs `snap`, then writes and `fsync`s a file, and checks `snap
+    status` shows a non-empty Open layer.
+  - It kills QEMU through QMP `quit`.
+  - On the second boot, the recovery line appears, and the file is back at
+    snapshot N.
+  - Then it writes again and runs `snap commit`. After a clean shutdown,
+    `e2fsck -fn` on the base image is clean, and the store is empty.
+- **Ktests:**
+  - the quiesce waiting for an in-flight write;
+  - request splitting;
+  - `blk write` refusing the store.
 
-  A second boot with a crash injected (QMP `quit` without sync) between a
-  write and the next `snap` checks the recovery line and an exact return.
-- `cargo:lumen-snap`:
-  - layer maps, read precedence, the store format and checksums;
-  - **power loss at every flush boundary** of `snap`, `undo` and `commit`
-    (`MemBlockDevice::simulate_power_loss`), each followed by recovery to an
-    exact, known state;
-  - the mutant "commit marks layers clear before copying" must fail them.
-- **Ktests:** the gate's nested entry; revalidation (same generation,
-  freed, reused); invalidation unmapping a mapped page.
+##### N2: live `undo`
+
+**The snap gate.** It replaces N1's quiesce.
+- **What it is:** a per-volume count of operations in flight. It has one
+  lock, a `closed` flag and a `WaitQueue`, plus a per-thread depth.
+- **Entering:** at its top, every ext4 `VfsInode`/`FileSystem` entry point
+  calls `gate.enter()`.
+  - **Who waits:** only an entry at depth 0, and only while `snap`, `undo`
+    or a commit holds the gate closed.
+  - **No lost wakeups:** a waiter enqueues, then rechecks `closed`, then
+    sleeps.
+  - **Nested entries pass,** such as a user-copy fault inside a read. So the
+    gate can't deadlock on itself.
+  - **Waits are uninterruptible,** and are never held while the operation
+    itself blocks.
+- **What may be held at entry:** Lock 0 (`OpenFile::pos`, a socket or pipe
+  lock). No lock from 1 to 10 may be held.
+- **The fault path** holds Lock 1 (`AddressSpace::inner`) when it first sees
+  an ext4 file page.
+  - It calls `gate.try_enter()` there.
+  - If the gate is closed, it drops Lock 1, waits at the gate with no lock
+    held, and returns a new `FaultResult::Retry`. The fault then repeats,
+    like Linux's `VM_FAULT_RETRY`.
+- **Writeback from outside an entry point:** reclaim's dirty pass
+  (`page_cache.rs:1786`), from kreclaimd and from the fault path's
+  `reclaim_for_memory`.
+  - It calls `try_enter()`.
+  - While the gate is closed it skips dirty ext4 pages, and evicts only
+    clean ones.
+- **Blocking waits leave the gate first,** and re-enter after:
+  - an ext4 FIFO's `open` or `read`;
+  - `F_SETLKW` and `flock`;
+  - a fault's `OOM_WAIT`.
+
+  File release on exit doesn't enter the gate until the address space is
+  freed.
+- **The closer:**
+  - it holds a depth-1 token, so its own `sync_all`, remount and copies pass;
+  - it waits killably for the count to reach 0;
+  - after 10 s it gives up, reopens the gate, and answers `EBUSY`.
+- **Section 9.** The gate is outside the order: it is entered before any
+  lock from 1 to 10, and the closer waits with no lock held.
+
+**`undo`: what happens to everything stale.** `undo N` returns the volume to
+snapshot N. Layer N is emptied and stays the Open layer, so snapshot N can be
+undone to again. Layers above N are dropped. (`undo` means the latest
+snapshot; `undo all` means the first.) The steps:
+1. Close the gate.
+2. **Unmap first.** For every page-cache page of the volume's inodes,
+   `invalidate_file_mappings` (`user_vm.rs:759`) unmaps it from every address
+   space that maps it, with the TLB shootdown. That way, no writable shared
+   mapping can dirty it again.
+   - Private pages already copied on write are anonymous memory, and are left
+     alone.
+3. **Discard; don't write back.** Dirty data written after the snapshot
+   belongs to the layers being dropped. That covers the volume's dirty
+   page-cache pages and its dirty `BlockCache` blocks.
+4. **Commit point.** Mark the layers being dropped `Dropping`, and flush.
+5. **Free.** Free their store blocks, clear layer N's map, rewrite the table,
+   and flush.
+6. **Invalidate,** in lock order:
+   - every `BlockCache` block of the volume (`BlockCache::invalidate_all`, a
+     new call);
+   - the ext4plus instance, replaced by a fresh one mounted over the same
+     cache, which re-reads the superblock, group descriptors and bitmaps;
+   - every page-cache page of the volume's inodes;
+   - dentry-cache entries for the volume's device.
+7. **Revalidate live inodes.** Each in-memory inode still referenced is
+   re-read by inode number. References include open files, cwds, roots,
+   mapped files, running executables and mountpoints.
+   - **Unchanged:** the same ext4 `i_generation` and file type. The inode
+     refreshes its size, mode, times and extents, and keeps working.
+   - **Otherwise** (freed, reused, or type changed), it becomes **stale**:
+     - it leaves the inode registry, so a reused number can't find it;
+     - every operation on it answers `-ESTALE`;
+     - a mapping of it faults `SIGBUS`;
+     - a stale cwd resolves nothing (`-ENOENT`), though `chdir` away still
+       works;
+     - a mount whose mountpoint or bind root is stale is detached, as
+       `MNT_DETACH` would.
+   - **Detached inodes,** open but unlinked, exist only in memory under
+     their own numbers. Steps 3, 6 and 7 skip them.
+8. **Reopen the gate.**
+
+**Generations have to be unique.**
+- ext4plus writes `i_generation` 0 for every new inode
+  (`vendor/ext4plus/src/inode.rs:266`). With that, a number reused after the
+  snapshot would pass step 7 and expose another file.
+- N2 gives each new inode a fresh generation from a per-volume counter. The
+  counter is stored in the superblock's `s_reserved` word Lumen already
+  owns, or else seeded from the RNG at mount.
+- It is a vendor change, marked `Lumen (#n)`.
+
+**What processes see.**
+- Processes keep running.
+- A program whose binary didn't change keeps running, because its pages
+  refault identical.
+- **Lumen departs:** no Linux filesystem rolls back under live processes.
+  The closest is NFS's `ESTALE`, which this borrows.
+
+**The latch.**
+- A **FROZEN** volume (`errors=remount-ro`) refuses `snap` and `undo` with
+  `EROFS`: its state is unknown.
+- A **StoreFull** trip is the exception. `undo` is allowed from it, and
+  clears it.
+
+**Locks.**
+- `undo` takes the gate, then locks 3 to 8 in order, per step.
+- Step 2 never holds a page-table lock while it calls into the VFS. It goes
+  through the inode's mappers list, as `invalidate_file_mappings` does
+  today.
+
+**Log line:** `INFO  snap: undo to snapshot N: dropped M layer(s), K blocks;
+S stale inode(s)`.
+
+**Tests.**
+- **Exit criterion:** `scenario:test_fs::test_snapshot_restore_exact_on_rootfs`,
+  with `--snapstore`. It boots the minirootfs image, then:
+  1. runs `snap`, and the harness hashes the base image file right after
+     `snap` returns;
+  2. has Linux programs create, modify, rename and delete files, plus one
+     large file;
+  3. keeps two files open and mapped across the undo:
+     - `a`, which existed before the snapshot and is modified in place, must
+       be refreshed, and its mapping reads the pre-snapshot bytes;
+     - `b`, created after the snapshot, must answer `ESTALE`, and its mapping
+       faults `SIGBUS`;
+  4. runs `undo`;
+  5. checks every file's sha256 against the pre-snapshot listing;
+  6. runs `snap commit`, then `shutdown`;
+  7. checks that `e2fsck -fn` on the base image is clean. Before the commit,
+     the base image's hash still equals step 1's.
+- **Ktests:**
+  - the gate: a nested entry, the fault retry with the gate closed, reclaim
+    skipping dirty pages, the closer's `EBUSY` timeout;
+  - revalidation: same generation, freed, and reused with the same type;
+  - invalidation unmapping a mapped page;
+  - generation uniqueness across a free and a reallocation.
+- **The mutant** "revalidation ignores `i_generation`" must fail the reuse
+  ktest.
 
 ##### X: X-ray for Linux workloads
 
 **Events.** Four new kinds go to a new stream, `Stream::Linux = 2`. They keep
-the 56-byte event record and the app ABI. `Event::pid` (always 0 today)
-becomes the Linux thread-group id for these kinds, and stays 0 for kernel
+the 56-byte event record and the app ABI. `Event::pid` is always 0 today. For
+these kinds it becomes the Linux thread-group id; it stays 0 for kernel
 events.
 
 | Kind | Num | args |
 |---|---|---|
 | `SYSCALL` | 9 | `[nr, ret as u64, duration ticks, tid]`, one event at the syscall's exit (a blocking call is one event, with its whole duration) |
-| `PAGE_FAULT` | 10 | `[cr2, err \| outcome << 32, rip, ticks]`, outcome `Anon=1, File=2, Cow=3, Stack=4, Spurious=5, Segv=6, Bus=7, Oom=8` |
+| `PAGE_FAULT` | 10 | `[cr2, err \| outcome << 32, rip, ticks]`; outcome `Anon=1, File=2, Cow=3, Stack=4, Spurious=5, Segv=6, Bus=7, Oom=8` |
 | `FUTEX_WAIT` | 11 | `[uaddr, waited ticks, result errno as u64, op]`, at the wait's end |
-| `MIGRATE` | 12 | `[tid, from cpu, to cpu, reason]`, reason `Balance=1, Affinity=2, Wake=3` |
+| `MIGRATE` | 12 | `[tid, from cpu, to cpu, reason]`; reason `Balance=1, Affinity=2, Wake=3` |
 
-**Trace points:**
-- `SYSCALL`: after dispatch in `user::dispatch_syscall` (`user.rs:784`),
-  before signal delivery;
-- `PAGE_FAULT`: at the end of the ring-3 #PF arm (`idt.rs` vector 14), from
-  `handle_page_fault_with`'s result; `Cow` when `split_private_leaf` ran;
-- `FUTEX_WAIT`: in `linux::futex::wait` (`futex.rs:129`) after the wait
-  queue returns;
-- `MIGRATE`: in `sched::move_ready` (`sched.rs:1919`) and at `route_ready`'s
-  cross-CPU placement, for user threads only.
+**Trace points.**
+- **`SYSCALL`:** after dispatch in `user::dispatch_syscall` (`user.rs:785`),
+  before signal delivery.
+- **`PAGE_FAULT`:** at the end of the ring-3 #PF arm (`idt.rs`, vector 14),
+  from `handle_page_fault_with`'s result.
+  - `FaultResult::Resolved` gains the outcome, set where it's decided: `Cow`
+    when `split_private_leaf` ran, `File` in `map_file_page`, and so on.
+- **`FUTEX_WAIT`:** in `linux::futex::wait` (`futex.rs:129`), after the wait
+  queue returns.
+- **`MIGRATE`:** in `sched::move_ready` (`sched.rs:1919`), and at
+  `route_ready`'s cross-CPU placement. User threads only.
 
-**Off by default, and what "off" costs.**
+**Off by default.**
 - Linux workloads make syscalls far faster than a 4096-event ring holds, so
-  recording is **off** until asked.
-- `trace::LINUX: AtomicU64` holds `Off`, `All` or `Pid(tgid)`, set by:
-  - `trace linux on [pid]` / `trace linux off` in the shell;
-  - the X-ray app, through a new host call `trace_linux(h, mode, pid)` that
-    the `Trace` grant gates.
-- **Off,** each trace point costs one relaxed load and a branch.
+  recording is **off** until asked for.
+- `trace::LINUX: AtomicU64` holds `Off`, `All` or `Pid(tgid)`. Two things
+  set it:
+  - `trace linux on [pid]` and `trace linux off` in the shell;
+  - the X-ray app, through a new host call `trace_linux(h, mode, pid)`,
+    gated by the `Trace` grant.
+- **Off, each trace point costs one relaxed load and a branch.**
 
-**Loss accounting.**
-- The ring wraps as today (overwriting, with `dropped()` and the reader's
-  `missed`).
-- Beside it, per-CPU **counters** count every event the filter accepted,
-  whether or not the ring kept it: syscalls, faults by outcome, futex waits,
-  migrations. A new host call, `trace_linux_counts`, reads them.
-- So the X-ray view's totals are exact, and only its recent-event list is
-  lossy. It shows "N lost" from the counters minus the events read.
+**Exact counts beside a lossy ring.**
+- The ring wraps as it does today: it overwrites, with `dropped()` and the
+  reader's `missed`.
+- **Per-process counters.** Each `Process` also gets counters, as atomics.
+  They count every event the filter accepted for that process, whether or
+  not the ring kept it:
+  - syscalls, by number for the 64 commonest and one bucket for the rest;
+  - faults, by outcome;
+  - futex waits, and their total wait;
+  - migrations.
+- **Reading them.** A new host call, `trace_linux_counts(h, buf)`, copies
+  every live process's counters. A process's counters die with it.
+- So the view's totals are exact, and only its recent-event list is lossy.
+  It shows "N lost": the counters minus the events read.
 
-**The app's live view.**
-- `apps/xray` gains a **Linux** page (a tab beside the CPU view), refreshed
-  each 0.5 s as today:
-  - per process: syscalls/s and the top five syscalls by count (names from
+**The app's live view.** `apps/xray` gains a **Linux** page, a tab beside the
+CPU view, refreshed every 0.5 s as today.
+- **Per process:**
+  - syscalls/s, and the top five syscalls by count (names from
     `lumen-trace`'s table, which X adds);
   - faults by outcome;
   - futex waits and total wait time;
-  - migrations;
-  - a scrolling list of the latest events.
+  - migrations.
+- A scrolling list of the latest events.
 - The page is an automation node (role `table`), so `ui tree` reads it.
-- `lumen-xray` gains the aggregation (`LinuxView`), host-tested over
-  made-up events.
+- `lumen-xray` gains the aggregation, `LinuxView`, host-tested over made-up
+  events and counters.
 - `--replay` covers the new kinds for the golden.
 
-**Locks:** none new. The ring stays lock-free. The counters and the filter
+**Locks:** none new. The ring stays lock-free; the counters and the filter
 are atomics.
 
 **Log lines:**
@@ -8955,177 +9378,245 @@ are atomics.
 
 **Tests.**
 - **Exit criterion:**
-  `scenario:test_xray::test_xray_traces_linux_syscalls_and_faults`. It
-  starts the X-ray app with `trace`, and switches to the Linux page through
-  `ui invoke`. It then runs a probe, `tools/linux-m11/m11_xray.c`, which:
-  - makes exactly 1000 `getppid` calls;
-  - touches 64 fresh anonymous pages;
-  - forks and writes 32 pages (32 CoW faults in the child);
-  - waits on a futex that another thread wakes.
-
-  The page's counts must show the probe's pid with at least those numbers.
-  At-least because ld-musl and exit add calls; exact counts on made-up input
-  belong to the host tests.
-- `cargo:lumen-trace` (the kinds, names) and `cargo:lumen-xray`
-  (`LinuxView`).
+  `scenario:test_xray::test_xray_traces_linux_syscalls_and_faults`.
+  - It starts the X-ray app with `trace`, switches to the Linux page through
+    `ui invoke`, and turns tracing on for all.
+  - It runs the probe `tools/linux-m11/m11_xray.c`, which:
+    1. makes exactly 1000 `getppid` calls;
+    2. touches 64 fresh anonymous pages;
+    3. touches 32 more, then forks;
+    4. in the child, writes those 32 pages (32 CoW faults) and prints its
+       pid;
+    5. waits on a futex that another thread wakes;
+    6. parks both processes on stdin.
+  - The harness polls `ui tree`. It checks that the parent's row shows at
+    least 1000 `getppid`, at least 64 `Anon` faults and at least one futex
+    wait, and that the child's row shows at least 32 `Cow`. Then it releases
+    the probe.
+  - The checks are floors: ld-musl and exit add calls, and exact counts on
+    made-up input belong to the host tests.
+- **Host tests:** `cargo:lumen-trace` (the kinds and names) and
+  `cargo:lumen-xray` (`LinuxView`).
 - **Ktests:**
-  - with the filter off, a burst of syscalls and faults writes zero Linux
-    events and leaves the counters at zero (a count, not a timing);
-  - with the filter on a pid, other pids write none;
-  - each kind's args layout.
-- **The golden:** `app-xray.png` is re-recorded only if the CPU page changes
-  (it shouldn't). The Linux page gets `app-xray-linux.png` from a replay
-  file.
+  - with the filter off, a burst of syscalls and faults writes no Linux
+    events, and leaves the counters unchanged (a count, not a timing);
+  - with the filter on one pid, other pids write none;
+  - each kind's args layout;
+  - each fault outcome.
+- **Goldens:**
+  - `app-xray.png` is re-recorded only if the CPU page changes, which it
+    shouldn't;
+  - the Linux page gets `app-xray-linux.png`, from a replay file.
 
-##### C: Claude in userspace
+##### C1: the audit log
+
+- **The crate.** `crates/lumen-audit` is new and host-tested.
+- **The record:**
+
+  ```text
+  seq u64 | time u64 | agent u32 | kind u16 | len u16 | payload [len] | prev [32] | hash [32]
+  hash = SHA-256(prev ‖ seq ‖ time ‖ agent ‖ kind ‖ len ‖ payload)
+  ```
+
+  - Integers are fixed-width little-endian.
+  - The payload is length-prefixed and at most 400 bytes, so no two
+    different records hash alike.
+- **SHA-256** comes from RustCrypto's `sha2` (MIT/Apache-2.0, elected MIT),
+  with `default-features = false` and `force-soft`.
+  - It needs to build for `x86_64-unknown-none` with `make audit` passing.
+  - Otherwise, it is hand-written in the crate against NIST's test vectors.
+- **Where it lives:** N1's store audit region, in fixed 512-byte slots,
+  append-only.
+  - A torn last write fails its hash and is ignored.
+  - Earlier slots are never rewritten.
+  - The region holds 32,768 records. When full, appends fail, and C2 then
+    stops the agent: it fails closed.
+  - Each append is flushed before its caller continues.
+- **Anchoring the chain.** Each append logs `INFO  audit: record S head
+  HASH` on serial. `audit verify [HASH]` walks the chain, and checks the head
+  against a given hash. A chain with no anchor detects only corruption, not a
+  rewrite of its tail, and the doc says so.
+- **The API:**
+  - `append(kind, agent, payload)` is called from a worker thread, with
+    records queued from anywhere (S3's denials included). It is never called
+    under a lock below Lock 0.
+  - `verify(head)`.
+  - `records(from)`.
+- **Kinds:** `session_start`, `step`, `grant_request`, `grant`, `deny`,
+  `denied_connect`, `undo`, `session_end`.
+- **Shell:** `audit` shows the last records, and `audit verify [head]`.
+- **Locks.** Writes to the region take N1's 7a lock, one Lock 8 at a time.
+  The queue is a 10c leaf.
+- **Tests:**
+  - `cargo:lumen-audit`: chain building, verification, tamper cases (a
+    flipped byte, a truncated tail with and without an anchor, a rewritten
+    tail), the framing, and SHA-256 against NIST vectors.
+  - a ktest that appends across a reboot of the store;
+  - `scenario:test_agent::test_audit_survives_undo_and_detects_tamper`,
+    non-heavy: records survive an `undo`, and a byte flipped in the region by
+    the harness (through a second boot) makes `audit verify` name that seq.
+
+##### C2: Claude in userspace
 
 **Scope.**
 - **In:** an agent that runs as an unmodified userspace program inside a
-  sandbox, and talks TLS through the M9 stack to a Messages API. The kernel
-  snapshots the volume before each step, asks the user before a new
-  capability, and appends every step and decision to a hash-chained audit
-  log. The scenario uses a local mock API.
-- **Out, to the backlog with their own issues:** section 12's keychain, the
-  desktop's Ask Claude bar, agent lanes with pause and resume in the UI,
-  time-limited grants, and Claude Code itself. The CLI isn't licensed for
-  redistribution in an image, and it brings its own bubblewrap/seccomp
-  sandbox, which Lumen leaves unimplemented.
+  sandbox, and talks TLS through the M9 stack to a Messages API.
+  - The kernel snapshots the volume on each step request.
+  - It asks the user before granting a new network peer.
+  - It appends every step and decision to C1's audit log.
+  - The scenario uses a mock API.
+- **Out, to the backlog with their own issues:**
+  - section 12's keychain;
+  - the desktop's Ask Claude bar and capability dialog (M11's prompts are
+    console-only);
+  - agent lanes with pause and resume in the UI;
+  - time-limited grants, and grants other than a network peer;
+  - Claude Code itself. Its CLI isn't licensed for redistribution in an
+    image, and it brings its own bubblewrap/seccomp sandbox, which Lumen
+    leaves unimplemented.
 
 **The agent program.**
-- `tools/lumen-agent/agent.mjs` runs on `node` from the runtimes image. It
-  uses the official Anthropic TypeScript SDK (`@anthropic-ai/sdk`, MIT),
-  pinned by version and sha256 in `tools/lumen-agent/sdk.lock`. Like the
-  Alpine packages, it is fetched by `make deps-agent` from the npm registry,
-  with the mirror release as fallback.
-- It installs into `build/deps/agent/`, and `make rootfs-agent` stages it
-  into a new image, `build/alpine-agent.ext4`: the runtimes image, plus the
-  SDK, the agent and the test CA's certificate.
-- **The loop:** it sends the task to the Messages API with three tools:
-  - `read_file`;
-  - `write_file`;
-  - `run`, a shell command inside the sandbox.
+- **The code.** `tools/lumen-agent/agent.mjs` runs on `node` from the
+  runtimes image. It uses the official Anthropic TypeScript SDK
+  (`@anthropic-ai/sdk`, MIT).
+- **Fetching the SDK.** It is pinned by version and sha256 in
+  `tools/lumen-agent/sdk.lock`. Like the Alpine packages, `make deps-agent`
+  fetches it from the npm registry, with the mirror release as a fallback.
+- **The image.** It installs into `build/deps/agent/`. `make rootfs-agent`
+  stages a new image, `build/alpine-agent.ext4`: the runtimes image plus the
+  SDK and the agent.
+- **The loop:**
+  - It sends the task to the Messages API with four tools: `read_file`,
+    `write_file`, `run` (a shell command inside the sandbox) and
+    `request_grant`.
+  - It executes each `tool_use` locally, after the step protocol below, and
+    continues until `end_turn`.
+- **Configuration.** The base URL and key come from the environment
+  (`ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`); the scenario's key is a
+  dummy.
+  - **Lumen departs** from section 12's "never in agent memory": a key in the
+    agent's environment is interim, until the keychain.
 
-  It executes each `tool_use` locally, after the step protocol below, and
-  continues until `end_turn`.
-- Base URL, model and key come from the environment (`ANTHROPIC_BASE_URL`,
-  `ANTHROPIC_API_KEY`). The scenario uses a dummy key, which the mock
-  accepts.
-
-**The sandbox, and the step protocol.**
-- **`agent [--net allow=…] [--mem SIZE] -- task text`**, a new shell
-  command, runs `sandbox` with:
-  - a new uid (100000 + n);
-  - the agent workspace `/srv/agent` as the read-write root, with `/usr` and
-    `/etc/ssl` bound read-only;
-  - `--net allow=` defaulting to the API's address;
-  - `--mem` defaulting to 512 MiB;
-  - no capabilities;
-  - `no_new_privs`.
-- **The control channel.** It passes the agent one extra descriptor, fd 3,
-  an `AgentControl` file. That is the only way out of the sandbox besides
-  the allowed peer.
-- **The protocol** is newline-delimited JSON on fd 3, one request and one
-  reply at a time:
-  - `{"op":"step","tool":…,"input_sha256":…}` comes before every tool
-    execution. The kernel takes `snap` (label `agent N step K`), appends a
-    `step` audit record, and replies `{"ok":true,"snapshot":id}`. **A tool
-    runs only after its snapshot exists.**
-  - `{"op":"grant","kind":"net","peer":"A:P"}` (or
-    `{"kind":"write","path":…}` outside the workspace) asks for more
-    authority. The kernel prints a prompt on the console and in a desktop
-    dialog:
-    `agent N asks to connect to A:P. Allow? (agent allow N | agent deny N)`.
-    It waits for the user's `agent allow|deny N`, appends a `grant` record,
-    and replies. On allow, the sandbox's policy is replaced with a new,
-    larger one, which only the kernel can do. The agent can't answer its own
-    prompt: the command runs in the kernel shell, which no sandbox reaches.
-  - `{"op":"done","summary":…}` comes at the end.
-- **Who may snapshot:** only the kernel, on a step request, or the user, with
-  `snap` and `agent undo`. A sandboxed process has no other path to the snap
+**The sandbox and the step protocol.**
+- **`agent --api A:P [--mem SIZE] -- task text`**, a new shell command,
+  starts the agent **in the background**:
+  - It prints `agent N started` and returns to the shell prompt.
+  - The agent's stdout and stderr go to a kernel pipe, printed on the console
+    with each line prefixed `[agent N] `. A sandboxed program therefore can't
+    forge a kernel log line or a prompt.
+  - `agent stop N` kills it.
+- **What `agent` passes to `sandbox`:**
+  - a new uid;
+  - the agent workspace `/srv/agent` as the read-write root, with `/bin`,
+    `/lib`, `/usr` and `/etc/ssl` bound read-only, plus the new `/dev`,
+    `/proc` and `/tmp`;
+  - `--net allow=A:P`;
+  - `--mem`, default 512 MiB;
+  - no capabilities, and `no_new_privs`.
+- **The control channel.** `agent` passes one extra descriptor: fd 3, an
+  `AgentControl` file opened `O_CLOEXEC`, so `run`'s children don't inherit
+  it. It is the only way out of the sandbox besides the allowed peers.
+- **The protocol:** newline-delimited JSON on fd 3, one request and one reply
+  at a time, each line at most 4 KiB.
+  - **`{"op":"step","tool":…,"input_sha256":…}`** comes before every tool
+    execution.
+    - The kernel takes `snap` (label `agent N step K`), appends a `step`
+      record, and replies `{"ok":true,"snapshot":id}`.
+    - There are at most 60 steps per session.
+    - The agent runs a tool only after this reply. That ordering is the
+      agent's promise, and the kernel can't enforce it. What the kernel
+      guarantees is that every snapshot and grant is logged, in order.
+  - **`{"op":"grant","kind":"net","peer":"A:P"}`** asks for more authority.
+    - The kernel parses `peer` to one exact IPv4 address and port, or answers
+      `ok:false`.
+    - It prints the prompt on the console and appends `grant_request`:
+      `agent N asks to connect to A:P (request N.R). Answer: agent allow N.R | agent deny N.R`.
+    - It waits for the user's answer, appends `grant` or `deny`, and replies.
+    - On allow, the kernel replaces the sandbox's policy with a superset
+      (S3).
+    - The agent can't answer its own prompt. The command runs in the kernel
+      shell, and the agent's output is a prefixed pipe, not the console's
+      input.
+  - **`{"op":"done","summary":…}`** appends `session_end`.
+  - **Failures fail closed:** a refused `snap`, a failed audit append, or 60
+    steps reached. The kernel replies `{"ok":false,"error":…}`, and the agent
+    exits.
+- **Who may snapshot:** only the kernel, on a step request; or the user,
+  with `snap` and `agent undo`. A sandboxed process has no other path to the
   store.
-- **Undo:** `agent undo [K|all]` undoes to step K's snapshot, or the
-  session's first, through N's `undo`, and appends an `undo` record. Undo is
-  whole-volume (N), so the shell says so when other writes happened outside
-  the workspace since that step.
-
-**The audit log.**
-- `crates/lumen-audit` (new, host-tested) defines the record:
-  `{seq, time, agent, kind, payload, prev: [u8; 32], hash: [u8; 32]}`,
-  where `hash = SHA-256(prev ‖ seq ‖ time ‖ agent ‖ kind ‖ payload)`.
-- **SHA-256** comes from RustCrypto's `sha2` (MIT/Apache-2.0, elected MIT)
-  with `default-features = false` and `force-soft`, provided it builds for
-  `x86_64-unknown-none` and `make audit` passes. Otherwise it is
-  hand-written in the crate against NIST's test vectors.
-- **Where it lives:** the store's audit region (N), never the snapshotted
-  volume, so `undo` can't rewind it.
-- **Durability:** each append is flushed before the step's reply.
-- **Shell:** `audit` shows the last records; `audit verify` walks the chain
-  and prints the head hash, or the first bad seq.
-- **Kinds:** `session_start`, `step`, `grant_request`, `grant`, `deny`,
-  `denied_connect` (from S3's policy), `undo`, `session_end`.
+- **Undo:**
+  - `agent undo [K|all]` undoes to step K's snapshot, or the session's
+    first, through N2's `undo`, and appends an `undo` record.
+  - Undo is whole-volume. The shell says so when other writes happened
+    outside the workspace since that step.
 
 **TLS to the mock.**
-- The harness runs the mock Messages API, `tools/harness/lumen_harness/mock_claude.py`,
-  on the host, over Python's `ssl`, reached as `10.0.2.2:P`.
-- Its certificate is signed by a test-only CA. The CA's certificate and key
-  are committed under `tests/fixtures/agent-ca/`, with a README saying they
-  are trusted nowhere but the mock. The certificate is valid 2025–2125, so
-  the guest clock (the RTC, which QEMU sets from the host) is always inside
-  the window.
-- The image puts the CA in `/etc/ssl/certs/lumen-test-ca.pem`, and the agent
-  runs with `NODE_EXTRA_CA_CERTS` set to it.
+- **The mock:** the harness runs a mock Messages API as a `NetFixture` HTTPS
+  service at `10.0.2.100:P` (`tools/harness/lumen_harness/mock_claude.py`).
+- **Trust:** it uses netfix's per-run CA, which `prepare_image` installs into
+  the image's trust store. No CA is committed.
+- **Clock:** the guest clock comes from the RTC, which QEMU sets from the
+  host, so the run's certificate is valid.
+- **The agent's config:** it runs with `NODE_EXTRA_CA_CERTS` set to that CA.
+  `agent --api` sets `ANTHROPIC_BASE_URL` and the default allow.
 - **The mock's script:**
   1. a `tool_use` writing `hello.txt`;
-  2. a `run` of `wget http://10.0.2.2:P2/` (not allowed, so S3 refuses it
-     and the agent asks for a grant, which the test denies);
-  3. `end_turn`.
+  2. a `run` of `wget http://10.0.2.100:P2/`, which S3 refuses
+     (`denied_connect`);
+  3. a `request_grant` for `10.0.2.100:P2`, which the test denies;
+  4. `end_turn`.
 
 **Log lines:**
 - `INFO  agent: agent N started (pid P, uid U, sandbox S)`
 - `INFO  agent: agent N step K: TOOL (snapshot M)`
-- `INFO  agent: agent N asks for KIND SCOPE (prompt N.R)`
-- `INFO  agent: agent N: grant N.R allowed|denied by the user`
+- `INFO  agent: agent N asks to connect to A:P (request N.R)`
+- `INFO  agent: agent N: request N.R allowed|denied by the user`
 - `INFO  agent: agent N done: STATUS`
-- `INFO  audit: verified R records, head HASH`
 
 **Locks.**
-- `AgentControl`'s request lock is a whole-call `SleepMutex` at level 0,
-  like a pipe's.
-- The audit region's writes go through N's 7a lock.
-- The prompt wait is an interruptible wait with no lock held.
+- `AgentControl`'s request lock is a whole-call `SleepMutex` at level 0, like
+  a pipe's.
+- It is **released before** `snap` and before the prompt wait. The request
+  handler then holds nothing while the gate closes or the user answers.
+- The prompt wait is interruptible, by `agent stop` or the agent's exit.
 
 **Tests.**
-- **Exit criterion:**
-  `scenario:test_agent::test_userspace_agent_undo_and_capability_denial`,
-  heavy, on the agent image with `--snapstore`. It runs the mock script
-  above and checks:
+- **Exit criterion:** the heavy feature `agent-heavy`, made of
+  `scenario:test_agent::test_userspace_agent_undo_and_capability_denial`.
+  It runs on the agent image with `--snapstore`, runs the mock script above,
+  and checks:
   - `hello.txt` exists after step 1;
-  - the grant prompt appears and `agent deny` answers it; `wget` fails, and
-    the agent reports it;
+  - the grant prompt appears, and `agent deny N.R` answers it;
+  - `wget` failed, and the agent reports it;
   - `agent undo all` removes `hello.txt`;
-  - `audit verify` passes with the expected kinds in order: `session_start`,
-    `step`, `step`, `grant_request`, `deny`, `denied_connect`, `undo`;
-  - a byte flipped in the audit region by the harness (through a second
-    boot) makes `audit verify` name that seq.
-- `cargo:lumen-audit`: chain building, verification, the tamper cases, and
-  SHA-256 against NIST vectors.
-- **Ktests:** the control channel's framing; the order "step reply only
-  after snapshot".
+  - `audit verify` passes, with the kinds in this order: `session_start`,
+    `step`, `step`, `denied_connect` (one or more), `step`, `grant_request`,
+    `deny`, `session_end`, `undo`.
+- **Ktests:**
+  - the control channel's framing and its 4 KiB limit;
+  - the step reply comes only after the snapshot;
+  - fail-closed on a refused `snap`;
+  - fd 3 doesn't survive an exec.
 
 ##### Lock order changes (section 9)
 
 M11 adds:
-- **level 7a**, `SnapDevice::state` (N);
+- **level 7a**, `SnapDevice::state` (N1);
 - **10c leaves:**
   - `Process::creds` (S1, replacing `Process::groups`);
   - `Process::mnt_ns` (S2);
-  - `Process::net_ns` and `NET_NAMESPACES` (S3);
+  - `Process::net_ns`, `NET_NAMESPACES` and `NetNs::uplink` (S3);
+  - C1's audit queue;
   - the devpts `SLAVES` table, already there but unlisted (T).
 
-It also changes three things:
-- level 9's head becomes the per-namespace `MntNamespace::tree` (S2);
-- 9b becomes one `NetStack::inner` per namespace, at most one held (S3);
-- the snap gate is noted as outside the order (N).
+M11 changes:
+- level 9's head, which becomes the per-namespace `MntNamespace::tree` (S2);
+- 9b, which becomes one `NetStack::inner` per namespace, with at most one
+  held (S3);
+- the take-out-then-drop rule, which extends to `Arc<Creds>`,
+  `Arc<MntNamespace>`, `Arc<Mount>` and `Arc<NetNs>` (S1, S2, S3).
+
+M11 notes the snap gate as outside the order (N2).
 
 Each lane edits only its own lines in section 9.
 
@@ -10392,7 +10883,7 @@ Lumen's Principle 2 (no ambient authority) holds in two layers:
 | VFS mount namespace (`Dir` subtree grants) | Scoped directory mounts for Linux processes/agents (read-only or read-write) | designed (M11, S2) |
 | Network policy (`Net` allowlist) | Per-sandbox address/port/protocol filter over BSD sockets | designed (M11, S3) |
 | `AppActions` | Named automation-tree actions in one GUI window | planned (after M11) |
-| `Snapshot` | Read-only snapshot view or restore right over a sandbox root | planned (after M11; M11's snapshots are the kernel's and the user's, N) |
+| `Snapshot` | Read-only snapshot view or restore right over a sandbox root | planned (after M11; M11's snapshots are the kernel's and the user's, N1 and N2) |
 
 ### Apps: WASM modules in the kernel (M5: designed in #195, built by #196 to #208)
 
@@ -13437,11 +13928,14 @@ order: a lock may be taken while holding only locks above it.
     allocator only sets the atomic LOW_MEM flag
  6. Ext4 / Tmpfs filesystem lock (SleepMutex)
  7. BlockCache lock (SleepMutex)
- 7a. SnapDevice::state (SleepMutex; M11, N): the snapshot layer table,
-    block maps and store allocator; taken under BlockCache, takes the base
-    and store devices' Lock 8. The per-volume snap gate is outside this
-    order: entered at an ext4 operation's top before any numbered lock,
-    never under one, and waited on only at depth 0 with no lock held
+ 7a. SnapDevice::state (SleepMutex; M11, N1): the snapshot layer table,
+    block maps, merged index and store allocator, and C1's audit region
+    writes; taken under BlockCache, takes the base's and the store's Lock 8
+    one at a time, never both. The per-volume snap gate (N2) is outside
+    this order: entered at an ext4 operation's top with at most a Lock 0
+    held, never with a lock 1–10 (the fault path try-enters under Lock 1,
+    and on a closed gate drops it, waits and retries the fault), and its
+    closer waits with no lock held
  8. BlockDevice request lock (SleepMutex)
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):
     MountTable -> DentryCache -> InodeCache (from M11's S2 the head is the
@@ -13495,8 +13989,9 @@ order: a lock may be taken while holding only locks above it.
        Process::mm, Process::files and Process::fs (the Option<Arc> slots),
        Process::exe_path, Process::console and Process::exit (B1's M7
        state), M11's Process::creds (replacing Process::groups),
-       Process::mnt_ns, Process::net_ns and NET_NAMESPACES, the devpts
-       SLAVES table (taken under Tty::lock), Files::table, FsState::inner, TIMERS, CPU_TIMER_PROCS (leaf
+       Process::mnt_ns, Process::net_ns, NET_NAMESPACES, NetNs::uplink and
+       C1's audit queue, the devpts SLAVES table (taken under Tty::lock),
+       Files::table, FsState::inner, TIMERS, CPU_TIMER_PROCS (leaf
        under Process::signal, allocates on arm, #599), an inode's mappers list
        (section 5), FIFO slot and `PipePoll::end` (section 10), and `syscall/lock.rs`'s POSIX_WAITERS (a
        PosixWaitGraph record's insert and removal allocate and free under
@@ -13657,7 +14152,11 @@ and `ktest:lumen_kernel::linux::syscall::lock::setlkw_records_each_waiting_threa
   (`flock`/POSIX locks) or drops the `Arc`. The same for an
   `Arc<AddressSpace>` (`Process::mm`), an `Arc<Process>` leaving `PROCS`,
   and the `Weak<Process>` entries leaving `TIMERS` (upgraded, and the
-  `Arc` dropped, only after `TIMERS` is released).
+  `Arc` dropped, only after `TIMERS` is released). From M11, the same for
+  an `Arc<Creds>` (`Process::creds`), an `Arc<MntNamespace>`
+  (`Process::mnt_ns`), an `Arc<Mount>` inside a `Path` (`FsState::inner`,
+  `MountTree`) and an `Arc<NetNs>` (`Process::net_ns`, a socket): the last
+  one's drop can tear down a tmpfs, procfs or network stack, which sleeps.
 - Dropping an `IoFile`, an `InFlightFile`, or the last `FileRef`, or calling
   `release_fd` or `dec_fd_ref`, may release a pipe end and take Lock 0, and
   from M9 runs the epoll release hook (level 00a/00b), a socket's release,
@@ -13704,8 +14203,8 @@ explicitly granted subtrees (`..` stops at the process's root). Block-level
 copy-on-write snapshots under ext4, with their blocks on a separate snapshot
 store disk, back `snap`/`undo`, so an agent session takes a snapshot before
 each step and supports "undo a step" and "undo all" (Principle 3). The design
-is section 8's "M11: Lumen integration": S2 for mount namespaces, N for
-snapshots.
+is section 8's "M11: Lumen integration": S2 for mount namespaces, N1 and N2
+for snapshots.
 
 ## 10. IPC (pipes, FIFOs, readiness and PTYs designed in #336, M8; `AF_UNIX`, `epoll`, `eventfd` and `timerfd` designed in #450, M9)
 
@@ -16044,7 +16543,7 @@ networking and runtime stack is up (M9–M10):
   Downloads* to move files inside `~/Downloads` for this session?") and can
   grant it narrowed, time-limited, and revocable.
 
-M11 (section 8's "M11: Lumen integration", lane C) builds the agent runtime
+M11 (section 8's "M11: Lumen integration", lanes C1 and C2) builds the agent runtime
 in a sandbox, the per-step snapshots, the capability prompts (granted for the
 session; time limits and revocation stay planned) and the audit log. The
 keychain, the Ask Claude bar and the desktop's agent lanes stay planned.
@@ -16091,6 +16590,26 @@ kernel. The kernel is the trusted computing base.
   crash or explain flows send data to Claude only with consent.
 - **Kill switch:** pause and stop for any lane, effective immediately
   (capabilities revoked, process suspended).
+
+
+**What M11 builds** (section 8's "M11: Lumen integration"):
+- **least privilege:** credentials, mount namespaces and network
+  namespaces with an address allowlist (not hostnames), and a memory budget;
+- **capability prompts:** console-only, for a network peer, granted for
+  the session;
+- **the audit log:** hash-chained on the snapshot store, outside the
+  snapshotted volume, with the head logged on serial (not included in
+  snapshots);
+- **undo:** whole-volume snapshots before each agent step;
+- **a stop command:** `agent stop`.
+
+Still planned:
+- time-boxed and revocable grants, and grants other than a network peer;
+- `Net` capabilities that name hosts;
+- `AppActions` grants;
+- the desktop's provenance marks, pause and resume;
+- the separation of secrets from network access (the API key sits in the
+  agent's environment until the keychain).
 
 ## 14. Observability (M1 and M5)
 

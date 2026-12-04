@@ -364,13 +364,14 @@ The two choices, made by the user on 2026-12-04 in M11's design PR:
   on a separate snapshot store disk, and undo is whole-volume. #630 (xattrs)
   stays in the backlog: the xattr calls keep answering `-EOPNOTSUPP`.
 
-**Lanes:** seven PRs, one writer each, in four waves:
+**Lanes:** nine PRs, one writer each, in five waves:
 - wave 1: T (PTY terminal windows) and S1 (credentials, capabilities, the
   minimal user namespace);
 - wave 2: S2 (mount namespaces) and X (X-ray for Linux);
 - wave 3: S3 (network namespaces, the peer allowlist, the memory budget) and
-  N (snapshots);
-- wave 4: C (Claude in userspace), which can be deferred without touching
+  N1 (the snapshot store, `snap`, commit and crash recovery);
+- wave 4: N2 (live `undo`) and C1 (the audit log);
+- wave 5: C2 (Claude in userspace), which can be deferred without touching
   the others.
 
 **#540:** M11 removes its capability, user-namespace and network-namespace
@@ -385,9 +386,11 @@ move to a backlog issue.
 | S1: credentials and capabilities. The `setuid`/`setgid`/`setres*id` family, `capget`/`capset`, the bounding set, `PR_SET_NO_NEW_PRIVS`, set-user-ID exec, permission checks on the effective ids and capabilities, and the minimal `CLONE_NEWUSER` | `scenario:test_sandbox::test_sandbox_drops_capabilities_and_uid`, `cargo:lumen-cred`; #540's capability and user-namespace cases leave `gvisor-mm-xfail.txt` and `gvisor-xfail.txt` |
 | S2: capability-scoped mount namespaces (Principle 2). `unshare`/`setns(CLONE_NEWNS)`, bind mounts and read-only remounts, `pivot_root`, `chroot`, and `..` stopping at the root | `scenario:test_sandbox::test_scoped_mount_namespace_blocks_escape`, `cargo:lumen-vfs` |
 | S3: network namespaces and a peer allowlist, plus a memory budget per sandbox (Wave B's OOM victim choice made per sandbox) | `scenario:test_sandbox::test_network_policy_blocks_disallowed_peer`, `scenario:test_sandbox::test_sandbox_memory_budget_kills_inside_only`, `cargo:lumen-net`, `cargo:lumen-proc`; #540's `BindConnectInSubNamespace` cases leave `gvisor-xfail.txt` |
-| N: snapshots and instant agent undo (Principle 3). Block-level CoW layers over the ext4 root, with `snap`, `undo` and `snap commit`, crash recovery to the last clean snapshot, and live inodes revalidated or made stale after an undo | `scenario:test_fs::test_snapshot_restore_exact_on_rootfs`, `cargo:lumen-snap` |
+| N1: the snapshot store (Principle 3). Block-level redirect-on-write layers over the ext4 root on a separate store disk, `snap` and `snap commit`, and crash recovery to the last clean snapshot | `scenario:test_fs::test_snapshot_survives_crash_and_commit`, `cargo:lumen-snap` |
+| N2: instant undo (Principle 3). Live `undo` to any snapshot behind a snap gate, with live inodes revalidated or made stale (`ESTALE`/`SIGBUS`) | `scenario:test_fs::test_snapshot_restore_exact_on_rootfs` |
 | X: X-ray for Linux workloads (Principle 4). Syscalls, `#PF`/CoW faults, `futex` waits and CPU migrations, traced on demand with exact counters beside the lossy ring. This is Lumen's `strace`: `ptrace` stays unplanned (only `gdb` inside the guest would need it) | `scenario:test_xray::test_xray_traces_linux_syscalls_and_faults`, `cargo:lumen-trace`, `cargo:lumen-xray` |
-| C: Claude in userspace. An agent on the official Anthropic SDK runs inside a sandbox, with TLS through the M9 stack, a kernel snapshot before each step, capability prompts the user answers, and a hash-chained audit log on the snapshot store. Lumen's sandbox replaces bubblewrap/seccomp, which stay unimplemented. The keychain, the Ask bar and agent lanes in the UI stay planned | `cargo:lumen-audit`, `scenario:test_agent::test_userspace_agent_undo_and_capability_denial` (heavy, against a local mock Messages API) |
+| C1: the audit log. A hash-chained, append-only log on the snapshot store, which an undo never rewinds | `cargo:lumen-audit`, `scenario:test_agent::test_audit_survives_undo_and_detects_tamper` |
+| C2: Claude in userspace. An agent on the official Anthropic SDK runs inside a sandbox, with TLS through the M9 stack, a kernel snapshot on each step request, console prompts the user answers, and every step in C1's log. Lumen's sandbox replaces bubblewrap/seccomp, which stay unimplemented. The keychain, the Ask bar and agent lanes in the UI stay planned | `scenario:test_agent::test_userspace_agent_undo_and_capability_denial` (heavy, against a local mock Messages API) |
 
 ## M12: GUI ecosystem and real hardware
 
