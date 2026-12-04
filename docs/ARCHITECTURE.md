@@ -8506,6 +8506,7 @@ nothing, and new files are owned by 0. S1 adds the checks below.
 | `unlink`/`rmdir`/`rename` | write+search on the parent; a sticky directory needs ownership of the file or the directory (`may_delete`) | `CAP_FOWNER` for sticky, `CAP_DAC_OVERRIDE` |
 | `chmod`/`fchmod` | owner (fsuid == i_uid); a non-member's set-group-ID bit is cleared | `CAP_FOWNER`; `CAP_FSETID` keeps set-group-ID |
 | `chown`/`lchown`/`fchown` | uid change: never without the cap; gid change: owner and member of the new gid; set-ID bits cleared on a change (`mode_after_chown` exists) | `CAP_CHOWN` |
+| `write`, `pwrite`, `writev`, `truncate`/`ftruncate`, `fallocate`, `copy_file_range`/`sendfile` into a file, and the first write fault on a shared writable mapping | `file_remove_privs`/`should_remove_suid` (`fs/inode.c`, `mm/filemap.c`): `S_ISUID` is cleared, and `S_ISGID` when `S_IXGRP` is set, before the data changes. Today's `Ext4Inode::write_locked` clears neither | `CAP_FSETID` keeps them |
 | `utimensat` | explicit times: owner; `NULL` or `UTIME_NOW`: owner or write permission | `CAP_FOWNER` (explicit), `CAP_DAC_OVERRIDE` (now) |
 | new file, directory, node, symlink | owner = fsuid; group = fsgid, or the parent's gid if the parent is set-group-ID | none |
 | a devpts slave at allocation | owner = the opener's fsuid, group `tty` (5), mode 0620, as Linux's devpts mounted `gid=5,mode=620` (`devpts_pty_new`) | none |
@@ -8673,6 +8674,9 @@ goes away.
   - `commit` clearing dumpable before the swap, and clearing every thread's
     parent-death signal;
   - the compare-and-swap retry with two racing threads;
+  - a write, a truncate and a shared-mapping store by a non-owner without
+    `CAP_FSETID` clear a writable file's set-user-ID bit (and set-group-ID
+    with `S_IXGRP`); with `CAP_FSETID` they stay;
   - `ptrace_may_access`, including the thread-group shortcut, the
     permitted-subset rule, and a child-namespace root refused on
     `/proc/P/root`;
