@@ -2304,7 +2304,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   blocked through ps before writes, timeout floors and normal/interrupted
   pwait mask restoration; C8 #485: mixed TCP socket/eventfd/timerfd epoll
   check and `epoll-stress` for 4 processes x 1000 pipe/eventfd descriptors
-  across all CPUs), `m9_proc` (B0 skeleton) and `dnsd` (C3 #480: loopback UDP
+  across all CPUs), `m9_proc` (C7 small syscalls and B3 rlimits; #649
+  pins sendfile into a pipe holding a 100-byte prefix to 15 free slots,
+  61440 bytes, with offset and payload checks in `test_m9_small_syscalls`)
+  and `dnsd` (C3 #480: loopback UDP
   DNS responder on `127.0.0.1:53` answering A/AAAA for one CLI name, NOERROR
   NODATA for other types, NXDOMAIN for other names, modeled on
   `local_server.py`'s `dns_reply`; `m9_net udp` checks IPv4/IPv6 boundaries,
