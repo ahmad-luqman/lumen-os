@@ -676,6 +676,14 @@ tests = [
     "scenario:test_linux_vm::test_memfd_seals",
     "scenario:test_linux_io::test_pipes_and_poll",
     "scenario:test_linux_io::test_splice_tee_sendfile_copy_file_range",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_large_write_uses_free_slots_beyond_copy_buffer",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_wakes_blocked_reader",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_and_tee_wake_blocked_destination_reader",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_draining_full_source_notifies_pollout",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_readerless_and_last_reader_close_deliver_sigpipe",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_blocking_mid_iovec_keeps_partial_count",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_blocked_signal_returns_eintr_without_queuing",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_file_final_chunk_keeps_partial_page",
 ]
 
 [[feature]]

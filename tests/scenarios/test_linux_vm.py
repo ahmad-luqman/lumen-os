@@ -575,7 +575,8 @@ static void test_shrink_and_grow_seals(void) {
     }
 
     /* Linux v6.12 do_splice_direct 64 KiB round + source-EOF clamp for
-     * sendfile and copy_file_range under F_SEAL_GROW. */
+     * sendfile and copy_file_range under F_SEAL_GROW. src_offset shortens
+     * the first round by src_offset % PAGE_SIZE; later rounds are full. */
     struct {
         off_t src_offset;
         size_t dst_size;

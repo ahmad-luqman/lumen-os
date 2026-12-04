@@ -1,5 +1,5 @@
 //! Verifies that `Pipe::read`, `Pipe::peek`, `Peeked::commit`,
-//! `Peeked::commit_prefix`, `Pipe::write`, `WriteProgress::step`, `fionread`,
+//! `Peeked::commit_prefix`, `Pipe::write`, `WriteProgress::step`, `next_copy`, `free_slots`, `fionread`,
 //! readiness predicates, and no-op/failing `set_capacity` perform zero heap
 //! allocations, using a counting global allocator in its own test binary (as
 //! in `crates/lumen-app-api/tests/decode_peak.rs`).
@@ -104,6 +104,8 @@ fn read_and_write_perform_zero_allocations() {
         // Exercise WriteProgress::step across Continue, NeedSpace (partial and
         // zero), ChunkError, and Done with zero allocations.
         let mut progress = WriteProgress::new(3 * PIPE_BUF);
+        assert_eq!(pipe.free_slots(), 2);
+        assert_eq!(progress.next_copy(&pipe, PAGE_SIZE), 0..PAGE_SIZE);
         assert_eq!(progress.step(&mut pipe, &[]), Err(ChunkError::Empty));
         assert_eq!(progress.step(&mut pipe, &atomic_buf), Ok(WriteStep::Continue { wrote_now: PIPE_BUF }));
         assert_eq!(progress.step(&mut pipe, &atomic_buf), Ok(WriteStep::NeedSpace { wrote_now: PIPE_BUF }));

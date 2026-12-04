@@ -246,7 +246,8 @@ pub enum ChunkError {
     TooLong,
     /// An atomic write (`total <= PIPE_BUF`) was given a partial slice; atomic
     /// writes must be supplied as the full remainder so they commit
-    /// all-or-nothing.
+    /// all-or-nothing. Also rejects a non-atomic chunk shorter than its
+    /// pending first merge.
     SplitAtomic,
 }
 
@@ -265,8 +266,8 @@ pub enum WriteStep {
     },
     /// Consumed `wrote_now` bytes from `next` (all or a prefix of `next`);
     /// more bytes remain and [`WriteProgress::can_progress`] is still `true`,
-    /// so the caller may immediately fetch [`WriteProgress::next_chunk`] and
-    /// step again without sleeping.
+    /// so the caller may immediately fetch [`WriteProgress::next_copy`] and
+    /// step again under the same pipe lock without sleeping.
     Continue { wrote_now: usize },
     /// Consumed `wrote_now` bytes from `next` (`0` if the pipe lacked the
     /// required room); more bytes remain and the caller must sleep until
@@ -402,7 +403,8 @@ impl WriteProgress {
     /// Returns [`ChunkError::TooLong`] if `next.len()` exceeds remaining bytes,
     /// [`ChunkError::Empty`] if `next` is empty while bytes remain, or
     /// [`ChunkError::SplitAtomic`] if an atomic write (`total <= PIPE_BUF`) is
-    /// given fewer bytes than its full remainder.
+    /// given fewer bytes than its full remainder, or a non-atomic chunk is
+    /// shorter than the pending first merge.
     ///
     /// Never allocates.
     pub fn step(&mut self, pipe: &mut Pipe, next: &[u8]) -> Result<WriteStep, ChunkError> {
@@ -1535,18 +1537,19 @@ mod tests {
         let dummy = vec![0x99; 6000];
         assert_eq!(p.write(&dummy), WriteOutcome::Wrote(6000));
         assert_eq!(p.read(&mut vec![0u8; 5500]), ReadOutcome::Read(5500));
-        // 500 bytes at [5500..6000]; write 4500 bytes that wrap past 8192.
+        // The second cell retains 500 bytes. Merge 404, then put the
+        // remaining 4096 bytes in the freed first cell.
         let wrapped = ramp(0, 4500);
         assert_eq!(p.write(&wrapped), WriteOutcome::Wrote(4500));
         assert_eq!(p.fionread(), 5000);
 
-        // 4096 < 5000 -> Busy, capacity and contents unchanged.
+        // Two occupied slots cannot shrink to one, regardless of byte count.
         assert_eq!(p.set_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY), Err(SetCapacityError::Busy));
         assert_eq!(p.capacity(), 2 * PAGE_SIZE);
         assert_eq!(p.fionread(), 5000);
 
-        // Drain 1000 bytes so 4000 bytes remain, still wrapped across offset 8192
-        // (head at 6500, tail at 2308), then shrink directly to 1 page.
+        // Drain 1000 bytes, emptying the second cell; the first retains
+        // 4000 bytes in one occupied slot and can shrink to one page.
         let mut prefix = vec![0u8; 1000];
         assert_eq!(p.read(&mut prefix), ReadOutcome::Read(1000));
         assert_eq!(&prefix[..500], &vec![0x99; 500][..]);
@@ -1669,7 +1672,7 @@ mod tests {
         assert_eq!(r.read(&mut [0u8; 100]), ReadOutcome::Read(100));
         let wrapped = ramp(5, 100);
         assert_eq!(r.write(&wrapped), WriteOutcome::WouldBlock);
-        // Reading PAGE_SIZE - 100 advances head from 100 to exact PAGE_SIZE -> wraps to 0.
+        // Consuming the rest frees the cell; head is the slot write index.
         let mut body = vec![0u8; PAGE_SIZE - 100];
         assert_eq!(r.read(&mut body), ReadOutcome::Read(PAGE_SIZE - 100));
         assert!(body.iter().all(|&b| b == 0xB1));
@@ -1682,6 +1685,7 @@ mod tests {
 
     #[test]
     fn write_progress_chunked_interleaving_threshold_and_interrupts() {
+        assert_eq!(WriteProgress::new(3 * PAGE_SIZE).next_chunk(PAGE_SIZE + 100), 0..PAGE_SIZE);
         // 1) Large chunked blocking write driven purely by next_chunk() (no shadow offset)
         // on a 2-page pipe interleaved with reads; bounded loops prevent runaway.
         let mut p = Pipe::with_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
@@ -1876,6 +1880,7 @@ mod tests {
         assert_eq!(write.written(), 0);
         assert_eq!(write.next_copy(&pipe, PAGE_SIZE), 0..100);
         assert_eq!(write.step(&mut pipe, &[1; 100]), Ok(WriteStep::Continue { wrote_now: 100 }));
+        assert_eq!(write.written(), 100);
     }
 
     #[test]

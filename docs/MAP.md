@@ -852,7 +852,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   helpers (`fsize_write_budget`, `fsize_check_limits`, `check_fsize_newsize`)
   are wired into `fd.rs`, `io.rs` and `meta.rs`, with `check_fsize_fallocate`
   wired into mode-zero fallocate by C2 #602);
-  C2 (#602, closes #535/#512) routes splice/tee/vmsplice and pipe sendfile
+  C2 (#602, closes #535/#512) routes splice/tee/vmsplice reads and pipe sendfile
   through `linux/pipe.rs::splice_core`: ordered pipe locks, bounded bounce buffers,
   prefix commits, nonblocking waits and deferred pipe notifications. `syscall/pipe.rs`
   owns pipe/socket/file adapters and copied vmsplice vectors; `syscall/io.rs` owns
@@ -866,7 +866,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   through `PipeObject::push_user_pieces`; `SpliceFlags::len` lets pipe-pair
   moves and tee preserve slots beyond the copy-buffer bound. `splice_core_with_read`
   and `SpliceRead::buffer` select the read cap inside the file-position lock,
-  preserving implicit-offset serialization after pipe waits (#649);
+  preserving implicit-offset serialization after pipe waits (#649). Non-final
+  chunks end at source-page boundaries; pipe pairs allocate no bounce buffer,
+  and vmsplice writes use the MAX_RW_COUNT cap. `push_reserved` centralizes
+  reserved-slot failures. `ktest_drain` shares content readback;
   `splice_implicit_position_and_layout_follow_lseek_while_blocked` checks
   changed alignment, data and offsets, plus explicit-offset isolation. Ktests
   `io_seal_grow_splice_rounds_follow_source_alignment`,
@@ -876,6 +879,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   multi-slot tmpfs/memfd and ext4/copy-source geometry, large uneven
   pipe-pair transfers, slot/merge preservation, source-writer wakeups and
   `vmsplice_user_pieces_stay_adjacent_under_one_lock` have regression ktests.
+  Round-2 #649 ktests also cover large/final file chunks, 128 KiB vmsplice,
+  blocked reader wakes (vmsplice/splice/tee), source POLLOUT notifications,
+  readerless and last-reader-close SIGPIPE, mid-iovec partial counts, and
+  blocked vmsplice EINTR, with rescue paths for blocked workers.
   `test_linux_vm.py::test_memfd_seals` includes the 65535-byte unaligned round.
   The B3 row in `tests/features/fs.toml` gates these tests and the pipe/splice
   scenarios. The small-capacity splice case leaves `gvisor-mm-xfail.txt`;
@@ -1389,8 +1396,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   #318; found by Wave B's combined ktests (#649): `DentryCache::insert` reserves eviction-queue
   growth fallibly before eviction and skips caching on failure, preserving
   existing entries and the resolved inode;
-  `tests/dentry_oom.rs` forces the 40 KiB growth failure seen under exec's
-  allocation-refusal seam and checks recovery, FIFO eviction and invalidation), `OpenFile` (its inode,
+  `tests/dentry_oom.rs` refuses allocations from 32 KiB, pinning the 40 KiB
+  growth failure with the pinned toolchain under exec's allocation-refusal
+  seam, and checks recovery, FIFO eviction and invalidation), `OpenFile` (its inode,
   `inode()`, read from its `OpenGuard`, #264; M7's `inc_fd_ref`/`dec_fd_ref`)
   and the `FdTable` (`MAX_FDS` fds; `reserve`/`install`/`cancel`,
   `FdReservation`, `try_preallocated`, `src/tests/hazards.rs`, #379, #381;
@@ -1475,7 +1483,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (unmergeable copies), `free_slots` (backpressure and shrink admission),
   and an independent deque-of-slots randomized model (host-tested, incl.
   no allocation outside creation and
-  `set_capacity`, `tests/zero_alloc.rs`).
+  `set_capacity`, `tests/zero_alloc.rs`, including `next_copy`/`free_slots`;
+  #649 pins whole-page `next_chunk` rounding and `written` after a merge).
 - `crates/lumen-epoll`: `epoll(7)` interest sets, ready lists and nested-set
   loop checks as logic (M9, #455; ARCHITECTURE sections 9 and 10), split
   across two locks: `EpollSet<K, T>` behind B5's sleep mutex (`ep->mtx`:

@@ -683,20 +683,21 @@ fn check_pipe_writev_and_faults() -> R {
     let p = pipe(O_NONBLOCK)?;
     eq("writev capacity", sys(SYS_FCNTL, [p[1] as u64, F_SETPIPE_SZ, 4096, 0, 0, 0]), 4096)?;
     let payload = [0x42; 4097];
+    let second = [0x43u8; 2097];
     let mut out = [0u8; 4096];
     write_exact_all(p[1], &payload[..100])?;
-    let spans = [IoVec { base: payload.as_ptr() as u64, len: 4096 }, IoVec { base: payload.as_ptr() as u64, len: 1 }];
+    let spans = [IoVec { base: payload.as_ptr() as u64, len: 4096 }, IoVec { base: second.as_ptr() as u64, len: 1 }];
     eq("writev total 4097 partial 1", sys(SYS_WRITEV, [p[1] as u64, spans.as_ptr() as u64, 2, 0, 0, 0]), 1)?;
     eq("writev drain", sys(SYS_READ, [p[0] as u64, out.as_mut_ptr() as u64, 4096, 0, 0, 0]), 101)?;
     ensure("writev bytes", out[..101].iter().all(|&b| b == 0x42), 0)?;
-    let split =
-        [IoVec { base: payload.as_ptr() as u64, len: 2000 }, IoVec { base: payload.as_ptr() as u64, len: 2097 }];
+    let split = [IoVec { base: payload.as_ptr() as u64, len: 2000 }, IoVec { base: second.as_ptr() as u64, len: 2097 }];
     write_exact_all(p[1], &payload[..100])?;
     eq("writev partial merge", sys(SYS_WRITEV, [p[1] as u64, split.as_ptr() as u64, 2, 0, 0, 0]), 1)?;
     eq("writev second drain", sys(SYS_READ, [p[0] as u64, out.as_mut_ptr() as u64, 4096, 0, 0, 0]), 101)?;
     eq("writev partial crosses spans", sys(SYS_WRITEV, [p[1] as u64, split.as_ptr() as u64, 2, 0, 0, 0]), 4096)?;
     eq("writev crossing drain", sys(SYS_READ, [p[0] as u64, out.as_mut_ptr() as u64, 4096, 0, 0, 0]), 4096)?;
-    ensure("writev crossing bytes", out.iter().all(|&b| b == 0x42), 0)?;
+    ensure("writev crossing first span", out[..2000].iter().all(|&b| b == 0x42), 0)?;
+    ensure("writev crossing second span", out[2000..].iter().all(|&b| b == 0x43), 0)?;
     close(p[0])?;
     close(p[1])?;
     for flags in [0, O_NONBLOCK] {

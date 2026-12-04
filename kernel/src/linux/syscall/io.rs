@@ -304,15 +304,16 @@ pub(super) fn store_pos(dst: PosDst<'_>, pos: i64) -> Result<(), u32> {
 /// `sendfile` and `copy_file_range` read at most one 64 KiB round (clamped to
 /// source EOF) before calling `vfs_iter_write`, so `F_SEAL_GROW` sees at most
 /// the bytes remaining in the current round. Its first round holds
-/// SPLICE_ROUND - start % PAGE_SIZE bytes, where start is the call's initial
+/// SPLICE_ROUND - start bytes, where start is the call's initial
 /// source layout offset; copied sources use zero. Later rounds are full.
 const SPLICE_ROUND: usize = 16 * lumen_pipe::PAGE_SIZE;
 
 /// Remaining bytes in a 16-slot round. `start` is the layout offset of the
 /// call's initial source position (zero for copied sources), never its current
-/// position. First round: SPLICE_ROUND - start % PAGE_SIZE; later rounds are full.
+/// position. First round: SPLICE_ROUND - start; later rounds are full.
 fn splice_round_remaining(total: usize, start: usize) -> usize {
-    SPLICE_ROUND - ((total + start % lumen_pipe::PAGE_SIZE) % SPLICE_ROUND)
+    debug_assert!(start < lumen_pipe::PAGE_SIZE);
+    SPLICE_ROUND - ((total + start) % SPLICE_ROUND)
 }
 
 /// Shared socket adapter; only splice callbacks run under a pipe lock.
@@ -445,13 +446,14 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
             break;
         }
         let mut read_count = 0;
-        // Capture before waiting for pipe capacity; read after capacity exists.
+        // Linux do_sendfile snapshots the implicit position before the wait.
+        // Keep that behavior here; splice separately preserves main's pos serialization.
         let read_pos = ppos.as_ref().map_or_else(|| file_pos(&in_file) as u64, |p| **p as u64);
         let layout = crate::linux::pipe::SpliceSource::file(&in_file, read_pos);
-        let want = (limit - total)
-            .min(FILE_CHUNK)
-            .min(splice_round_remaining(total, round_start))
-            .min(if out_pipe.is_some() { lumen_pipe::PAGE_SIZE - layout.offset() } else { FILE_CHUNK });
+        let mut want = (limit - total).min(FILE_CHUNK).min(splice_round_remaining(total, round_start));
+        if out_pipe.is_some() {
+            want = want.min(lumen_pipe::PAGE_SIZE - layout.offset());
+        }
         let mut read = |buf: &mut [u8]| {
             let _in_pos = ppos.is_none().then(|| in_file.lock_pos());
             let cap = buf.len().min((i64::MAX as u64).saturating_sub(read_pos) as usize);
@@ -462,18 +464,17 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
             Ok(read_count)
         };
         let n = if let Some(pipe) = out_pipe {
-            crate::linux::pipe::splice_core(
+            crate::linux::pipe::splice_core_with_read(
                 None,
                 Some(pipe),
                 &mut buffer[..want],
                 crate::linux::pipe::SpliceFlags {
                     len: want,
-                    source: layout,
                     nonblock: out_file.is_nonblock() || total > 0,
                     duplicate: false,
                     unix: false,
                 },
-                read,
+                |request| read(request.buffer(layout)),
                 |_| unreachable!(),
             )
         } else {
@@ -709,7 +710,7 @@ fn ktest_user_bytes(addr: u64, len: usize) -> Result<alloc::vec::Vec<u8>, &'stat
 
 /// Read one `i64` offset from user memory (ktests).
 #[cfg(feature = "ktest")]
-fn ktest_user_i64(addr: u64) -> Result<i64, &'static str> {
+pub(super) fn ktest_user_i64(addr: u64) -> Result<i64, &'static str> {
     let raw = ktest_user_bytes(addr, 8)?;
     Ok(i64::from_ne_bytes(raw.try_into().unwrap()))
 }
@@ -1275,7 +1276,7 @@ crate::ktest!(
                 kassert!(ktest_user_bytes(buf_va, n)? == big_pat[read_pos..read_pos + n]);
                 read_pos += n;
             }
-            // A pipe holding 100 bytes has 15 free slots: splice takes 61440 bytes.
+            // A pipe holding 100 bytes has 15 free slots: sendfile takes 61440 bytes.
             let prefix = [0xabu8; 100];
             copy_to_user(buf_va, &prefix).map_err(|_| "pipe 100 prefix")?;
             kassert_eq!(sys_write(b_wr, at::reg(buf_va), 100), 100);
@@ -2240,14 +2241,7 @@ crate::ktest!(
                 kassert_eq!(obj.fionread(), expected);
                 kassert_eq!(obj.free_slots(), 0);
                 kassert_eq!(sys_write(w, at::reg(base + 16), 1), neg_errno(errno::EAGAIN));
-                let mut got = Vec::with_capacity(expected);
-                kassert_eq!(
-                    obj.read_with(expected, true, |_, b| {
-                        got.extend_from_slice(b);
-                        b.len()
-                    }),
-                    Ok(expected as u64)
-                );
+                let got = super::pipe::ktest_drain(&obj, expected)?;
                 kassert!(got == data[100..100 + expected]);
                 for fd in [src, r, w] {
                     kassert_eq!(sys_close(fd), 0);

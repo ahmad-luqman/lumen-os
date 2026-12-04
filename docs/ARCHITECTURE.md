@@ -6452,7 +6452,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
 - **Not covered, as Linux:** a change made through a shared writable `mmap` sends no `IN_MODIFY`; Linux never sends one for mmap writes.
 
 **splice, `sendfile` and `copy_file_range` (C2; section 10's pipes).**
-- **One core:** `pipe::splice_core` moves bytes between a pipe and a file, socket or another pipe in chunks of at most 64 KiB, through a caller-provided buffer allocated once per syscall. Non-pipe `sendfile` and `copy_file_range` read through `KernelFile::read_at` (including its procfs sequence) and write through the inode, using a stack buffer. M10 doesn't share page-cache pages with pipes.
+- **One core:** `pipe::splice_core` moves bytes between a pipe and a file or socket in chunks of at most 64 KiB, through a caller-provided buffer allocated once per syscall. Pipe pairs move/copy slots against the remaining syscall length, without allocating a bounce buffer. Non-pipe `sendfile` and `copy_file_range` read through `KernelFile::read_at` (including its procfs sequence) and write through the inode, using a stack buffer. M10 doesn't share page-cache pages with pipes.
 - **One pipe to itself is `-EINVAL`, checked before any lock** (both ends, or a FIFO opened twice, share one `PipeObject`), as Linux's `splice_pipe_to_pipe` and `do_tee`.
 - **Locking follows Linux** (`pipe_double_lock`, the pipe lock held across `iter_file_splice_write` and `splice_to_socket`):
   - **pipe ↔ file:** the pipe's Lock 0 is held across one chunk, and the file side's `OpenFile::pos` (also Lock 0) and its locks 1–9 are taken under it.
@@ -6468,12 +6468,12 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - A full or nonblocking sink therefore loses and duplicates nothing.
   - Each pipe's sequence counters advance under its lock, and its `PollHead` is woken after the locks drop.
 - **Transfer adapters:**
-  - `splice`: pipe to file, file to pipe, pipe to pipe; offsets as Linux.
+  - `splice`: pipe to file, file to pipe, pipe to pipe; the implicit-position serialization departure is recorded in Wave B B3 below.
     - `SPLICE_F_NONBLOCK` is not a hint: an empty source pipe or a full destination pipe returns `-EAGAIN` instead of waiting, even when neither fd has `O_NONBLOCK` (`splice_test:SpliceTest.NonBlocking`). The same flag makes `tee` and `vmsplice` nonblocking on their pipes.
     - AF_UNIX input honors socket `O_NONBLOCK`, `SPLICE_F_NONBLOCK`, and output-pipe `O_NONBLOCK`. TCP input uses only socket `O_NONBLOCK`, ignoring the splice flag as Linux v6.12 does. UDP and Unix datagram/seqpacket inputs use one copied receive per call.
     - `SPLICE_F_MORE` and `SPLICE_F_MOVE` are hints and are accepted.
   - `tee`: pipe to pipe without consuming.
-  - `vmsplice`: copied user iovecs to a pipe and pipe to user iovecs; `SPLICE_F_GIFT` ignored. Like v6.12, only `SPLICE_F_NONBLOCK` controls pipe waits here, not the descriptor’s `O_NONBLOCK`.
+  - `vmsplice`: copied user iovecs to a pipe through `PipeObject::push_user_pieces`, and pipe to user iovecs through `splice_core`; `SPLICE_F_GIFT` ignored. Writes are capped at `MAX_RW_COUNT` and free slots; reads retain the 64 KiB copy-buffer cap. Like v6.12, only `SPLICE_F_NONBLOCK` controls pipe waits here, not the descriptor’s `O_NONBLOCK`.
   - `sendfile`, which keeps its M9 behaviour plus #512's edges, and fixes the two `sendfile_test` cases Lumen fails:
     - `SendFileTest.Overflow`: an offset plus count past `LLONG_MAX` is `-EINVAL`, from `rw_verify_area`.
     - `SendFileTest.SendFileToSelf`: in and out on the same file, which Linux allows. Today's read and write phases take `pos` one after the other, never both at once, and the same-descriptor check stops the shared offset being advanced twice.
@@ -7783,8 +7783,8 @@ PR needs a heavy run on KVM.
   - **`tee`** copies slots and clears the flag (`fs/splice.c:1936–1937`).
   - **`vmsplice`** adds one unmergeable slot per user-page piece
     (`iter_to_pipe`, `fs/splice.c:1448–1490`). The write direction holds
-    Lock 0 across all pieces, waits for a free slot only before the first
-    piece, and keeps the partial count on a later fault or full pipe
+    `pipe->mutex` (Lumen's Lock 0) across all pieces, waits for a free slot
+    only before the first piece, and keeps the partial count on a later fault or full pipe
     (`vmsplice_to_pipe`, `fs/splice.c:1555–1559`).
   - **Space:**
     - `do_splice_read` caps a file read at the free slots times
@@ -7815,7 +7815,7 @@ PR needs a heavy run on KVM.
     `PIPE_BUF` bytes free.
   - **The change:**
     - **Storage:**
-      - `lumen-pipe`'s buffer becomes `max_usage` page cells. Each
+      - `lumen-pipe`'s buffer contains `max_usage` page cells. Each
         occupied slot records `{ offset, len, mergeable }`, so there is no
         separate byte ring to disagree with.
       - **Invariant:** every occupied slot has `0 < len` and
@@ -7825,7 +7825,7 @@ PR needs a heavy run on KVM.
         `head` was the read index; it is now `tail`.
       - Creation and `F_SETPIPE_SZ` allocate the cells and slot records
         together, all or nothing, with the same fallible allocation as
-        today. A resize copies the slots in order, keeping their offsets,
+        before B3. A resize copies the slots in order, keeping their offsets,
         and wakes writers when the pipe grows.
     - **Slot-level entry points in `lumen-pipe`**, because a byte buffer
       followed by `Pipe::write` would merge and lose slot boundaries:
@@ -7836,8 +7836,9 @@ PR needs a heavy run on KVM.
         so pipes of different capacities work.
       - `tee_slots(src, dst, max)` copies slots and clears the merge flag.
 
-      `splice_core` and `syscall/pipe.rs` call these instead of
-      `peek`/`write`.
+      `splice_core` uses the slot APIs for pipe-pair and file→pipe
+      transfers; `push_user_pieces` inserts vmsplice pieces through
+      `push_slot`. Pipe→file still uses `peek` and prefix commits.
     - **Pieces by source:**
       - **A regular page-cache file (ext4, tmpfs, memfd):** one piece per page,
         starting at the file offset's position in its page.
@@ -7847,14 +7848,24 @@ PR needs a heavy run on KVM.
       - **`vmsplice`:** one piece per user-page piece of each iovec.
     - **`splice_core`** receives the source kind and its in-page offset,
       and caps a file read at the free slots × `PAGE_SIZE` less that
-      offset. So it never reads bytes the pipe can't take.
+      offset. So it never reads bytes the pipe can't take. Non-final
+      copy chunks end at a source-page boundary when more request bytes
+      and destination capacity follow; a final chunk retains its partial
+      page. The syscall compares short reads with that actual read cap.
+      Pipe-pair splice and tee allocate no bounce buffer. Vmsplice writes
+      are capped at `MAX_RW_COUNT` and free slots, not 64 KiB; reads keep
+      the 64 KiB copy-buffer cap.
       For `splice` with an implicit file offset, `splice_core_with_read`
       lets the callback select its `SpliceRead` buffer layout after capacity
       exists. Position lookup, layout/cap selection, reading and position
       publication share one `OpenFile::pos` hold; no position lock spans the
       capacity wait. Explicit offsets retain the caller's supplied position.
       **Lumen departs:** this preserves main's implicit-offset serialization;
-      Linux v6.12 `do_splice` reads and writes `f_pos` unlocked.
+      Linux v6.12 `do_splice` snapshots `f_pos` before the capacity wait
+      and stores it afterwards, unlocked (`fs/splice.c:1369/1379/1382`).
+      An `lseek` during that wait is overwritten in Linux, but honoured
+      in Lumen. `sendfile` retains Linux `do_sendfile`'s pre-wait snapshot;
+      this splice serialization departure does not extend to sendfile.
     - **Every rule above is modelled:**
       - writes with the merge first;
       - each source's pieces, and `tee`;
@@ -7865,9 +7876,8 @@ PR needs a heavy run on KVM.
       even with bytes free (after a write's merge). `F_SETPIPE_SZ` below
       the occupied slot count is `-EBUSY`. `FIONREAD` stays a byte count,
       and `PIPE_BUF` atomicity holds.
-    - **Existing `lumen-pipe` host tests change to Linux's results.** The
-      implementer recomputes each under the rules above, and the PR lists
-      the old and new values:
+    - **Existing `lumen-pipe` host tests changed to Linux's results.**
+      PR #649 lists their old and new values under these rules:
       - `partial_nonblocking_writes`: a 2-slot pipe holding 4096 + 3096
         bytes takes 500 of a 4596-byte nonblocking write (the merge),
         then finds it full; the later reads change to match.
@@ -7879,7 +7889,7 @@ PR needs a heavy run on KVM.
         wrap test reuse freed bytes in a one-page pipe, which is
         `WouldBlock` under slots.
 
-      Every other `lumen-pipe` test must still pass.
+      Every other `lumen-pipe` test still passes.
   - **Tests:**
     - `splice_test:SpliceTest.ToPipeWithSmallCapacityDoesNotSpin` leaves
       `gvisor-mm-xfail.txt`. It splices into a one-page pipe holding 3968
@@ -12529,7 +12539,7 @@ standard Linux IPC primitives:
 
 ### Pipes and FIFOs (C7)
 
-**M10 (designed in #579):** `splice`, `tee`, `vmsplice` and pipe-output `sendfile` share one pipe-splice core; non-pipe `sendfile` and `copy_file_range` copy through stack buffers (section 8's M10 subsection). An inotify fd is a `Pollable` file on the readiness interface below.
+**M10 (designed in #579; B3 built in #649):** `splice`, `tee`, vmsplice reads and pipe-output `sendfile` share one pipe-splice core; vmsplice writes use `PipeObject::push_user_pieces`; non-pipe `sendfile` and `copy_file_range` copy through stack buffers (section 8's M10 subsection). An inotify fd is a `Pollable` file on the readiness interface below.
 
 
 - **The object:** `pipe2` makes one `PipeObject { pipe: SleepMutex<lumen_pipe::Pipe>,
