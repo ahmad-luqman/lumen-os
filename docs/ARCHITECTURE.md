@@ -9308,7 +9308,8 @@ matches the current state and the store is empty again. The gate stays
 closed from step 1 to step 5; writers wait for the whole copy. It is
 crash-safe through a redo rule:
 1. close the gate and sync;
-2. write the Open layer's map;
+2. write the Open layer's map pages, then flush, so they are durable before
+   the table that names them;
 3. mark all layers `Committing`, then flush;
 4. for each volume block in the merged index, copy **only its newest copy**
    to the base (the read rule), then flush the base;
@@ -9343,8 +9344,16 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
   commit point.
 - **The `clean` mark.** Mounting the volume read-write clears `clean`
   durably (table, flush) before the first store write. `shutdown` and
-  `reboot` sync the root ext4, write the Open map, and set `clean`, only
-  when the latch is healthy.
+  `reboot` set it, only when the latch is healthy, and keep writers out
+  from the sync to power-off (today's path only syncs, and other CPUs keep
+  running, `power.rs`):
+  1. close the gate: drain, write-protect shared mappings, sync the root
+     ext4;
+  2. write the Open map pages, flush, then write the table with `clean`
+     set, flush;
+  3. power off while still holding the `GateClosed` token, so no write
+     follows the mark;
+  4. if power-off returns, clear `clean` durably before dropping the token.
 - **An Open layer** is kept only when `clean` is set.
 - **Otherwise (a crash),** the Open layer is emptied: the volume returns to
   snapshot N, its last clean point.
@@ -9434,12 +9443,17 @@ snapshot; `undo all` means the first.) Everything after step 4 that needs
 memory allocates it before step 4; if it can't, `undo` answers `ENOMEM`
 before its commit point. The steps:
 1. Close the gate (N1). Drain only; no sync.
-2. **Unmap first.** For every page-cache page of the volume's inodes,
-   `invalidate_file_mappings` (`user_vm.rs:759`) unmaps it from every address
-   space that maps it, with the TLB shootdown. That way, no writable shared
+2. **Unmap first.** For every page-cache page of the volume's inodes, a new
+   undo mode of the file invalidation unmaps it from every address space
+   that maps it, with the TLB shootdown. That way, no writable shared
    mapping can dirty it again.
-   - Private pages already copied on write are anonymous memory, and are left
-     alone.
+   - **It removes only page-cache-backed leaves.** Private pages already
+     copied on write are anonymous memory, and stay mapped: a running
+     program keeps its own modified data. Today's `invalidate_file_mappings`
+     (`user_vm.rs:759`) can't be reused as is: `invalidate_file_from` unmaps
+     whole file-backed VMA ranges through `unmap_range_locked`, private
+     copies included. N2 adds the leaf-selective mode beside it, with a
+     ktest that a CoW'd private page survives an undo.
 3. **Discard; don't write back.** Dirty data written after the snapshot
    belongs to the layers being dropped. That covers the volume's dirty
    page-cache pages and its dirty `BlockCache` blocks.
