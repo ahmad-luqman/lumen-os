@@ -1015,11 +1015,48 @@ fn answer_closes(wm: &mut Wm, rng: &mut Rng, out: &Outcome, outs: &mut Vec<Outco
 }
 
 #[test]
+fn resize_damages_shrunk_area_clamps_edges_and_rejects_panels() {
+    let mut wm = wm();
+    let (panel, _) = wm.open_panel("panel", 4);
+    let id = open(&mut wm, 4, 2, 16, 12);
+    let old = frame(&wm, id);
+
+    // Grow: client size updates and both old and new frames are damaged.
+    let out = wm.resize(id, 20, 14).expect("grow");
+    let grown = frame(&wm, id);
+    assert_eq!(wm.client(id).map(|c| (c.w(), c.h())), Some((20, 14)));
+    assert!(covers(&out, old) && covers(&out, grown));
+
+    // Shrink: damage covers every pixel of `old - new` (kills dropping `damage.add(old)`).
+    let out = wm.resize(id, 8, 6).expect("shrink");
+    let shrunk = frame(&wm, id);
+    assert_eq!(wm.client(id).map(|c| (c.w(), c.h())), Some((8, 6)));
+    assert!(covers(&out, grown), "shrink damage must cover old frame minus new frame");
+    assert!(covers(&out, shrunk));
+
+    // Same size produces no damage.
+    let same = wm.resize(id, 8, 6).expect("same size");
+    assert!(same.damage.is_empty());
+
+    // Edge clamp: a window placed near the left edge with a wide frame is
+    // clamped back into the reachable strip when shrunk (kills skipping `clamp`).
+    let edge = open(&mut wm, -19, 2, 20, 6);
+    assert_eq!(frame(&wm, edge).x(), clamped(frame(&wm, edge).w(), wm.work_height(), -19, 2).0);
+    let out = wm.resize(edge, 6, 6).expect("edge shrink");
+    let after = frame(&wm, edge);
+    assert_eq!((after.x(), after.y()), clamped(after.w(), wm.work_height(), -19, 2));
+    assert!(covers(&out, after));
+
+    // Panels cannot be resized.
+    assert!(wm.resize(panel, 10, 10).is_none());
+}
+
+#[test]
 fn repainting_only_the_damage_matches_repainting_everything() {
     let buttons = [L, R, Buttons::MIDDLE];
     let (mut clicks, mut drags, mut follows, mut downs) = (0, 0, 0, 0);
     let (mut grab_seconds, mut held_resumes) = (0, 0);
-    let (mut minimized, mut restored, mut panel_presses) = (0, 0, 0);
+    let (mut minimized, mut restored, mut panel_presses, mut resized) = (0, 0, 0, 0);
     for (n, seed) in [1, 0xdead_beef, 0x1234_5678_9abc_def1, 42, 7, 0x5eed].into_iter().enumerate() {
         let mut rng = Rng(seed);
         let mut wm = wm();
@@ -1039,7 +1076,7 @@ fn repainting_only_the_damage_matches_repainting_everything() {
             let shown: Vec<WindowId> =
                 wm.windows().iter().filter(|w| !w.is_panel() && !w.is_minimized()).map(|w| w.id()).collect();
             let mut outs = Vec::new();
-            match rng.range(0, 18) {
+            match rng.range(0, 19) {
                 0 | 1 if ids_now.len() < 6 => {
                     let (x, y) = (rng.range(-10, W as i32 + 5), rng.range(-10, H as i32 + 5));
                     let (id, out) = wm.open("w", rng.range(0, 20) as u32, rng.range(0, 14) as u32, x, y);
@@ -1058,6 +1095,13 @@ fn repainting_only_the_damage_matches_repainting_everything() {
                 17 => {
                     let got = rng.pick(&ids_now).and_then(|id| wm.restore(id));
                     restored += u32::from(got.is_some());
+                    outs.extend(got);
+                }
+                18 => {
+                    let got = rng
+                        .pick(&ids_now)
+                        .and_then(|id| wm.resize(id, rng.range(1, 24) as u32, rng.range(1, 16) as u32));
+                    resized += u32::from(got.is_some());
                     outs.extend(got);
                 }
                 3 => outs.extend(rng.pick(&ids_now).and_then(|id| wm.focus(id))),
@@ -1237,9 +1281,10 @@ fn repainting_only_the_damage_matches_repainting_everything() {
             && held_resumes >= 5
             && minimized >= 10
             && restored >= 10
-            && panel_presses >= 10,
+            && panel_presses >= 10
+            && resized >= 10,
         "close-box clicks {clicks}, drags {drags} (followed {follows} times), first presses {downs}, \
          second buttons in a grab {grab_seconds}, resumes with buttons held {held_resumes}, \
-         minimized {minimized}, restored {restored}, presses on the panel {panel_presses}"
+         minimized {minimized}, restored {restored}, presses on the panel {panel_presses}, resized {resized}"
     );
 }

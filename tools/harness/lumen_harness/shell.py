@@ -45,6 +45,9 @@ if TYPE_CHECKING:
     from lumen_harness.qemu import Machine
 
 PROMPT = "lumen> "
+# Opt-in for newline-terminated tables: quoted cells may contain `lumen> `.
+# Ordinary commands can end without a newline, so keep their unanchored prompt.
+PROMPT_LINE = rf"(?<=\n){re.escape(PROMPT)}"
 
 
 class Output(str):
@@ -106,14 +109,16 @@ def run(
     *,
     keep_logs: bool = False,
     allow: str | None = None,
+    prompt: str = PROMPT,
 ) -> Output:
     """Run `line` in the serial shell: what it printed between its echo and
     the next prompt (waiting up to `timeout` seconds for the prompt), the
     log's lines taken out unless `keep_logs`. Raises AssertionError if a
     WARN or ERROR line came with it, from the prompt before its echo on,
-    that doesn't match `allow`; `keep_logs` skips that check."""
+    that doesn't match `allow`; `keep_logs` skips that check. `prompt` overrides
+    the completion regex for callers with a stricter output contract."""
     m.send_line(line)
-    return read_output(m, line, timeout, keep_logs=keep_logs, allow=allow)
+    return read_output(m, line, timeout, keep_logs=keep_logs, allow=allow, prompt=prompt)
 
 
 def read_output(
@@ -123,11 +128,12 @@ def read_output(
     *,
     keep_logs: bool = False,
     allow: str | None = None,
+    prompt: str = PROMPT,
 ) -> Output:
     """`run`'s reading, for a `line` already sent (in pieces, say)."""
     if keep_logs and allow is not None:
         raise ValueError("keep_logs leaves the log lines in: nothing to allow")
-    echo, end = _echo_and_prompt(m, line, timeout)
+    echo, end = _echo_and_prompt(m, line, timeout, prompt)
     output = m.output
     out = output[echo.end() : end.start()]
     if keep_logs:
@@ -138,7 +144,9 @@ def read_output(
     return Output(text, logs)
 
 
-def _echo_and_prompt(m: Machine, line: str, timeout: float) -> tuple[re.Match[str], re.Match[str]]:
+def _echo_and_prompt(
+    m: Machine, line: str, timeout: float, prompt: str = PROMPT
+) -> tuple[re.Match[str], re.Match[str]]:
     """Wait for `line`'s echo (up to 10 s, or `timeout` if shorter), then
     the prompt after it (`timeout` s)."""
     try:
@@ -146,7 +154,7 @@ def _echo_and_prompt(m: Machine, line: str, timeout: float) -> tuple[re.Match[st
     except ExpectTimeout as e:
         tail = m.output[-2000:]
         raise ExpectTimeout(f"no echo of {line!r}\n--- last serial output ---\n{tail}") from e
-    return echo, m.expect(PROMPT, timeout)
+    return echo, m.expect(prompt, timeout)
 
 
 def run_dmesg(m: Machine, line: str = "dmesg", *, allow: str | None = None) -> list[str]:

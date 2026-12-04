@@ -67,7 +67,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
 from lumen_harness.qmp import BUTTONS, qcodes_for
-from lumen_harness.shell import run
+from lumen_harness.shell import PROMPT_LINE, run
 
 if TYPE_CHECKING:
     from lumen_harness.qemu import Machine
@@ -737,7 +737,8 @@ def records_or_none(
 ) -> list[dict[str, str]]:
     """`line`'s records (a table starting with column `first`), or none if
     it says `<command>: no desktop`; any other line it says is an error."""
-    out = run(m, line, allow=allow)
+    # Table rows and diagnostics end in newlines; quoted cells can contain prompts.
+    out = run(m, line, allow=allow, prompt=PROMPT_LINE)
     if out.strip().endswith(": no desktop"):
         return []
     return parse_records(out, first)
@@ -1055,7 +1056,7 @@ def invoke(
     retries = 0
     held_until: float | None = None
     while retries < tries:
-        out = run(m, line, 10, allow=allow)
+        out = run(m, line, 10, allow=allow, prompt=PROMPT_LINE)
         got = parse_invoke(out)
         if got is not None:
             return replace(got, retries=retries)

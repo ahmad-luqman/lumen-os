@@ -450,6 +450,42 @@ enum RunError {
     Run(&'static str),
 }
 
+// `linux`'s exact environment is checked by `m8_proc`.
+const LINUX_ENVP: [&[u8]; 3] = [b"PATH=/bin:/usr/bin", b"HOME=/", b"TERM=vt100"];
+// PTY windows run interactive shells that need the M8/M11 probes in `/usr/local/bin`.
+const PTY_ENVP: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/", b"TERM=vt100"];
+
+/// Resolve an executable by VFS path (`/…`) or Limine boot module name.
+/// A binary read by path runs under its file's name; a boot module under the
+/// module's name. The path arm's `"linux"` fallback is only used if the path
+/// is not valid UTF-8.
+fn resolve_exec(name: &str) -> Result<(Exec, &'static str), String> {
+    let (exec, module_name) = if name.starts_with('/') {
+        (Exec::from_path(name), "linux")
+    } else {
+        let Some(module) = modules::find(name) else {
+            return Err(alloc::format!("unknown binary '{name}' (run 'linux' to list)"));
+        };
+        (Exec::from_image(Cow::Borrowed(module.bytes)), module.name)
+    };
+    let exec = match exec {
+        Ok(exec) => exec,
+        Err(e @ ExecError::Read { .. }) => return Err(alloc::format!("{e}")),
+        Err(e) => return Err(alloc::format!("failed to load '{name}': {e}")),
+    };
+    Ok((exec, module_name))
+}
+
+/// Thread name for a Linux executable launched as `execfn` (falling back to
+/// `module_name` for boot modules or non-UTF-8 paths).
+fn thread_name_for(execfn: &[u8], module_name: &'static str) -> ThreadName {
+    if execfn.starts_with(b"/") {
+        ThreadName::from_path(core::str::from_utf8(execfn).unwrap_or(module_name))
+    } else {
+        ThreadName::new(module_name)
+    }
+}
+
 /// Load `exec` and run it in ring 3 on `io` until it ends, on a thread named
 /// after the file it was read from (its path's last component, cut as
 /// [`ThreadName`] cuts, as Linux names a process: `/usr/local/bin/hello`
@@ -465,26 +501,20 @@ fn run_exec(
     execfn: &[u8],
     io: ConsoleIo,
 ) -> Result<(UserExit, i64), RunError> {
-    let envp: [&[u8]; 3] = [b"PATH=/bin:/usr/bin", b"HOME=/", b"TERM=vt100"];
-
     // Pre-warm kernel heap so process/VMA/stack metadata reuses mapped heap
     // pages and physical frame accounting reflects only user-space frames.
     let _warm: Vec<u8> = vec![0u8; 32 * 1024];
     drop(_warm);
 
     // Establish the cache and heap high-water mark before exact frame accounting.
-    let (warm, _) = exec.load(argv, &envp, execfn).map_err(RunError::Load)?;
+    let (warm, _) = exec.load(argv, &LINUX_ENVP, execfn).map_err(RunError::Load)?;
     warm.teardown();
     drop(warm);
     let before = frame::free_frames();
-    let (space, prog) = exec.load(argv, &envp, execfn).map_err(RunError::Load)?;
+    let (space, prog) = exec.load(argv, &LINUX_ENVP, execfn).map_err(RunError::Load)?;
     let space = Arc::new(space);
     let exe_path = exec.exe_path();
-    let thread_name = if execfn.starts_with(b"/") {
-        ThreadName::from_path(core::str::from_utf8(execfn).unwrap_or(module_name))
-    } else {
-        ThreadName::new(module_name)
-    };
+    let thread_name = thread_name_for(execfn, module_name);
     let (exit, frames_after) =
         run_elf_process(thread_name, space, prog.entry, prog.rsp, io, exe_path).map_err(RunError::Run)?;
     let leaked = before as i64 - frames_after as i64;
@@ -515,20 +545,7 @@ impl PreparedPty {
     pub(crate) fn prepare(args: &[String]) -> Result<Self, String> {
         let args: Vec<String> =
             if args.is_empty() { vec![String::from("/bin/sh"), String::from("-l")] } else { args.to_vec() };
-        let name = &args[0];
-        let (exec, module_name) = if name.starts_with('/') {
-            (Exec::from_path(name), "linux")
-        } else {
-            let Some(module) = modules::find(name) else {
-                return Err(alloc::format!("unknown binary '{name}' (run 'linux' to list)"));
-            };
-            (Exec::from_image(Cow::Borrowed(module.bytes)), module.name)
-        };
-        let exec = match exec {
-            Ok(exec) => exec,
-            Err(e @ ExecError::Read { .. }) => return Err(alloc::format!("{e}")),
-            Err(e) => return Err(alloc::format!("failed to load '{name}': {e}")),
-        };
+        let (exec, module_name) = resolve_exec(&args[0])?;
         Ok(Self { exec, module_name, args })
     }
 
@@ -540,19 +557,14 @@ impl PreparedPty {
         tty: Arc<crate::tty::Tty>,
         wake_on_exit: Option<crate::desktop::Waker>,
     ) -> Result<(crate::user::SpawnedElf, String), String> {
-        let envp: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/", b"TERM=vt100"];
         let argv: Vec<&[u8]> = self.args.iter().map(String::as_bytes).collect();
         let execfn = self.args[0].as_bytes();
         let (space, prog) = self
             .exec
-            .load(&argv, &envp, execfn)
+            .load(&argv, &PTY_ENVP, execfn)
             .map_err(|e| alloc::format!("failed to load '{}': {e}", self.args[0]))?;
         let exe_path = self.exec.exe_path();
-        let thread_name = if execfn.starts_with(b"/") {
-            ThreadName::from_path(core::str::from_utf8(execfn).unwrap_or(self.module_name))
-        } else {
-            ThreadName::new(self.module_name)
-        };
+        let thread_name = thread_name_for(execfn, self.module_name);
         let comm = String::from(thread_name.as_str());
         let spawned = crate::user::spawn_elf_process(
             thread_name,
@@ -602,22 +614,9 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     };
 
     let name = &args[0];
-    // Open and validate both images here; their segment bytes stream during load.
-    // A binary read by path runs under its file's name (`run_exec`), a
-    // boot module under the module's. The path arm's `"linux"` is never
-    // used: `Exec::from_path` always records the path.
-    let (exec, module_name) = if name.starts_with('/') {
-        (Exec::from_path(name), "linux")
-    } else {
-        let Some(module) = modules::find(name) else {
-            return ctx.fail(format_args!("linux: unknown binary '{name}' (run 'linux' to list)"));
-        };
-        (Exec::from_image(Cow::Borrowed(module.bytes)), module.name)
-    };
-    let exec = match exec {
-        Ok(exec) => exec,
-        Err(e @ ExecError::Read { .. }) => return ctx.fail(format_args!("linux: {e}")),
-        Err(e) => return ctx.fail(format_args!("linux: failed to load '{name}': {e}")),
+    let (exec, module_name) = match resolve_exec(name) {
+        Ok(resolved) => resolved,
+        Err(msg) => return ctx.fail(format_args!("linux: {msg}")),
     };
 
     let argv: Vec<&[u8]> = args.iter().map(|s| s.as_bytes()).collect();
@@ -628,10 +627,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     };
 
     let signal = exit.signal().map_or(0, |sig| sig.number());
-    let status = match exit {
-        UserExit::Exited(code) => code,
-        _ => 128 + signal as i32,
-    };
+    let status = exit.status();
     match exit {
         UserExit::Exited(_) => {
             let _ = writeln!(ctx.out, "linux: {name} exit={status} leaked_frames={leaked_frames}");

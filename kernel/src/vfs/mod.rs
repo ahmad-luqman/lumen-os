@@ -158,7 +158,8 @@ static TABLES: KernelVfsTables = KernelVfsTables::from_locks_with_hooks(
     KernelVfsLock::new_const(InodeCache::new()),
     lumen_vfs::FsNotifyHooks { next_cookie: inotify::next_cookie, emit: inotify::emit_from_vfs },
 );
-/// Mounted ext4 filesystems, for the page-cache reclaimer (#579) and `sync`.
+/// Mounted ext4 filesystems (including ktest/procfs volumes) for the
+/// page-cache reclaimer (#579). (`sync_all` uses `snapshot_filesystems`.)
 static EXT4_FILESYSTEMS: SleepMutex<Vec<Arc<ext4::Ext4FileSystem>>> = SleepMutex::new(Vec::new());
 /// Whether an ext4 volume was mounted as `/` at boot (used by the desktop
 /// launcher to decide whether to show "Linux terminal").

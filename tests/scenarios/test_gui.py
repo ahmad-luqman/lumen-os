@@ -4,15 +4,12 @@ resuming it). ARCHITECTURE section 11."""
 
 from __future__ import annotations
 
-import os
 import re
-import sys
 import time
 from pathlib import Path
 
 import pytest
-from lumen_harness import BUILD_DIR, gui
-from lumen_harness.gvisor_guest import Shard
+from lumen_harness import BUILD_DIR, gui, require_heavy_shard, require_image
 from lumen_harness.image import assert_matches_golden, compare
 from lumen_harness.klog import TERMWIN_PTY_EXITED_INFO, TERMWIN_PTY_RUNS_INFO
 from lumen_harness.qemu import EXIT_SUCCESS, Devices, Machine
@@ -757,6 +754,24 @@ def test_terminal_window_runs_shell(boot):
         return {TERM_TEXT_RGB, TERM_BG_RGB} <= seen
 
     screendump_until(m, "blink.png", both_looks, 2)
+    # Kernel-shell window's `terminal` automation node (M11 T, #652):
+    # `type` + `key Enter` reaches the shell and `resize` is refused.
+    term_node = gui.node(gui.ui_tree(m, second), "terminal", "text")
+    assert term_node["actions"] == "type,key,resize,focus", term_node
+    assert gui.invoke(m, term_node["id"], "type", "echo hi", animating=True).row is not None
+    assert gui.invoke(m, term_node["id"], "key", "Enter", animating=True).row is not None
+    gui.wait_for(
+        m,
+        "shell terminal node shows hi",
+        lambda: _pty_lines(m, second),
+        lambda ls: "hi" in ls,
+        15,
+    )
+    assert "hi" in read_window(m, second).rows
+    refused = gui.invoke(m, term_node["id"], "resize", "90x30", animating=True)
+    assert refused.row is None and "only PTY terminal windows can be resized" in refused.message, (
+        refused
+    )
 
 
 def test_terminal_windows_settle_only_when_idle(boot):
@@ -1551,40 +1566,11 @@ def test_the_launcher_answers_with_the_new_window_s_button(boot):
 _UI_NL = "\ufffd"
 _DEV_IMAGE = BUILD_DIR / "alpine-dev.ext4"
 _RUNTIME_IMAGE = BUILD_DIR / "alpine-runtimes.ext4"
-# Heavy shard 2 has the most headroom in `.github/workflows/heavy.yml`
-# (`test_runtimes.py` puts Go on 1, Node on 3, Rust/C++ on 4).
-_PTY_HEAVY_SHARD = 2
-
-
-def _require_dev_rootfs() -> Path:
-    """Skip locally when `build/alpine-dev.ext4` hasn't been built; fail on Linux CI."""
-    if not _DEV_IMAGE.is_file():
-        if os.environ.get("CI") and sys.platform == "linux":
-            pytest.fail("build/alpine-dev.ext4 is missing: CI runs `make rootfs-dev` first")
-        pytest.skip("no build/alpine-dev.ext4 (run `make rootfs-dev`)")
-    return _DEV_IMAGE
-
-
-def _require_runtime_rootfs() -> Path:
-    """Skip locally when `build/alpine-runtimes.ext4` is absent; fail on Linux CI."""
-    if not _RUNTIME_IMAGE.is_file():
-        if os.environ.get("CI") and sys.platform == "linux":
-            pytest.fail(
-                "build/alpine-runtimes.ext4 is missing: run `make deps-runtimes rootfs-runtimes` first"
-            )
-        pytest.skip("no build/alpine-runtimes.ext4 (run `make deps-runtimes rootfs-runtimes`)")
-    return _RUNTIME_IMAGE
-
-
-def _require_pty_heavy_shard(test_name: str) -> None:
-    """Run the heavy PTY gate once across heavy.yml's KVM shards."""
-    raw = os.environ.get("LUMEN_GVISOR_SHARD", "").strip()
-    if not raw:
-        return
-    shard = Shard.parse(raw)
-    target = ((_PTY_HEAVY_SHARD - 1) % shard.total) + 1
-    if shard.index != target:
-        pytest.skip(f"{test_name} runs on heavy shard {target}/{shard.total} (current: {shard})")
+# Heavy shard 3 had the most headroom on main's last heavy run (19.8 min vs
+# shard 1 29.6, shard 2 44.6, shard 4 24.9) and keeps Rust (`cargo run`) off
+# shard 2 (`test_runtimes.py`). Worst-case watchdog sum for the heavy PTY gate
+# is ~25.5 min (total ~45.3 min on shard 3 under heavy.yml's 60 min limit).
+_PTY_HEAVY_SHARD = 3
 
 
 def _open_pty_terminal(m: Machine, cmd: str = "") -> str:
@@ -1644,20 +1630,30 @@ def _wait_pty_line(m: Machine, wid: str, what: str, predicate, timeout: float = 
 def test_pty_window_runs_ash_and_resizes(boot, tmp_path):
     """M11 T (#652) PR-tier PTY terminal gate on `alpine-dev.ext4`:
 
-    - `"Linux terminal"` appears in the launcher when an ext4 root is mounted;
-    - `terminal linux` opens a PTY window running `/bin/sh -l` (ash) and logs
+    - `"Linux terminal"` appears in the launcher when an ext4 root is mounted,
+      and pressing it opens a PTY window running `/bin/sh -l` (ash) and logs
       `TERMWIN_PTY_RUNS_INFO`;
     - driven through its `terminal` automation node (`type`, `key`, `resize`)
       and `ui tree`: `stty size` reports `24 80`, foreground `m11_winch`
       reports no `W` line before resize and `W <n> 30 100` (`n >= 1`) after
       resizing to 100x30 (`term size`), `stty size` reports `30 100`, `ui invoke`
-      `resize 80x24` shrinks it back;
-    - `exit` prints `[process exited with status 0]`, logs
-      `TERMWIN_PTY_EXITED_INFO`, and keeps the window open until closed;
-    - closing the window removes it and its owner thread, with `desktop check`
-      `(0, 0)` and a clean synced ext4 image.
+      `resize 80x24` shrinks it back, and `term size` errors (bad id, 0 size,
+      non-PTY window) are rejected;
+    - DECCKM (`ESC[?1h` / `ESC[?1l`) switches `key Up` between `^[OA` and `^[[A`;
+    - unfocused PTY window wakes for `sleep 1; echo late` and for `exit 7`
+      (after closing slave fds so only `open_pty`'s exit waker fires), prints
+      `[process exited with status 7]`, logs `TERMWIN_PTY_EXITED_INFO`, and
+      stays open until closed;
+    - `terminal linux /bin/sh -c 'echo EXPLICIT_CMD; trap "" HUP; sleep 600 & sleep 600'`
+      runs with an explicit command and closing it leaves no `sleep` thread;
+    - `desktop check` `(0, 0)` and a clean synced ext4 image.
     """
-    _require_dev_rootfs()
+    require_image(
+        _DEV_IMAGE,
+        "make rootfs-dev",
+        label="build/alpine-dev.ext4",
+        ci_hint="CI runs `make rootfs-dev` first",
+    )
     disk = copy_dev_rootfs(tmp_path)
     m = boot_shells(boot, memory="512M", devices=Devices(blk_image=disk, tablet=True))
     gui.start_desktop(m)
@@ -1667,10 +1663,32 @@ def test_pty_window_runs_ash_and_resizes(boot, tmp_path):
     assert gui.invoke(m, launcher["id"], "press").row is not None
     items = [r["name"] for r in gui.taskbar(m) if r["role"] == "menuitem"]
     assert items == ["Terminal", "Linux terminal", *LAUNCHER_ITEMS[1:]], items
-    # Fold the launcher menu back before continuing.
-    assert gui.invoke(m, launcher["id"], "press").row is not None
 
-    wid = _open_pty_terminal(m)
+    # Press "Linux terminal" in the Launcher to open the PTY window.
+    before_wids = {w["id"] for w in gui.windows(m)}
+    entry = gui.node(gui.taskbar(m), "menuitem", "Linux terminal")
+    got = gui.invoke(
+        m,
+        entry["id"],
+        "press",
+        allow=r"WARN  exec: AT_RANDOM: no seeded RNG; using TSC/time fallback$",
+    )
+    assert got.message == f"ui invoke: ran; node {entry['id']} is gone", got
+    new_windows = gui.wait_for(
+        m,
+        "Linux terminal window opened",
+        lambda: [w for w in gui.windows(m) if w["id"] not in before_wids],
+        lambda ws: len(ws) == 1,
+        30,
+    )
+    wid = new_windows[0]["id"]
+    gui.wait_ui(
+        m,
+        f"window {wid}'s terminal node",
+        lambda rows: any(r["role"] == "terminal" and r["name"] == "text" for r in rows),
+        window=wid,
+        timeout=30,
+    )
     runs_match = re.search(TERMWIN_PTY_RUNS_INFO, m.output, re.MULTILINE)
     assert runs_match is not None and runs_match["window"] == wid, m.output
 
@@ -1721,30 +1739,76 @@ def test_pty_window_runs_ash_and_resizes(boot, tmp_path):
         30,
     )
 
-    # Exit the shell: prints the exit line, logs TERMWIN_PTY_EXITED_INFO, and
-    # leaves the window open until closed.
-    _pty_send_line(m, nid, "exit")
+    # DECCKM in a PTY: ESC[?1h switches Up to ^[OA; ESC[?1l restores ^[[A.
+    _pty_send_line(m, nid, r"printf '\033[?1h'; cat -v")
+    _pty_key(m, nid, "Up")
+    _pty_key(m, nid, "Enter")
+    _pty_key(m, nid, "Ctrl+d")
+    _wait_pty_line(m, wid, "DECCKM Up -> ^[OA", lambda ls: "^[OA" in ls, 30)
+    _pty_send_line(m, nid, r"printf '\033[?1l'; cat -v")
+    _pty_key(m, nid, "Up")
+    _pty_key(m, nid, "Enter")
+    _pty_key(m, nid, "Ctrl+d")
+    _wait_pty_line(m, wid, "normal Up -> ^[[A", lambda ls: "^[[A" in ls, 30)
+
+    # `term size` error cases: bad id, zero cols/rows, and a non-PTY window.
+    assert "no terminal window 99999" in run(m, "term size 99999 80 24")
+    assert "invalid terminal size 0x24" in run(m, f"term size {wid} 0 24")
+    assert "invalid terminal size 80x0" in run(m, f"term size {wid} 80 0")
+    shell_wid = open_terminal(m)
+    assert "only PTY terminal windows can be resized" in run(m, f"term size {shell_wid} 90 30")
+
+    # Lost wakeups + non-zero exit status: `shell_wid` is now focused, so `wid`
+    # is unfocused (no 500 ms blink wakeup). Output from `sleep 1; echo late`
+    # wakes `wid` via `subscribe_poll`, and `exit 7` after closing fds 0/1/2
+    # wakes `wid` via `open_pty`'s `wake_on_exit`.
+    assert gui.one(gui.windows(m), f"window {wid}", id=wid)["focused"] == "no"
+    _pty_send_line(m, nid, "sleep 1; echo late; exec >/dev/null 2>&1 <&-; sleep 1; exit 7")
+    _wait_pty_line(m, wid, "unfocused late output", lambda ls: "late" in ls, 30)
     _wait_pty_line(
         m,
         wid,
-        "process exited line",
-        lambda ls: "[process exited with status 0]" in ls,
+        "unfocused process exited with status 7",
+        lambda ls: "[process exited with status 7]" in ls,
         30,
     )
+    assert gui.one(gui.windows(m), f"window {wid}", id=wid)["focused"] == "no"
     exited_match = re.search(TERMWIN_PTY_EXITED_INFO, m.output, re.MULTILINE)
     assert (
-        exited_match is not None and exited_match["window"] == wid and exited_match["status"] == "0"
+        exited_match is not None and exited_match["window"] == wid and exited_match["status"] == "7"
     ), m.output
     assert any(w["id"] == wid for w in gui.windows(m))
 
-    # Close the window through its root node and verify clean teardown.
-    root = gui.ui_tree(m, wid)[0]
-    assert run(m, f"ui invoke {root['id']} close", 30) == f"ui invoke: window {wid} closed\n"
+    # Close both windows and verify clean teardown.
+    for close_wid in (wid, shell_wid):
+        root = gui.ui_tree(m, close_wid)[0]
+        assert (
+            run(m, f"ui invoke {root['id']} close", 30) == f"ui invoke: window {close_wid} closed\n"
+        )
     gui.wait_for(
         m,
-        f"PTY window {wid} closed",
+        "first PTY and shell windows closed",
         lambda: ([w["id"] for w in gui.windows(m)], thread_names(m)),
-        lambda got: wid not in got[0] and "terminal" not in got[1],
+        lambda got: wid not in got[0] and shell_wid not in got[0] and "terminal" not in got[1],
+        30,
+    )
+
+    # Item 1 & 8: `terminal linux <cmd>` with an explicit command that ignores
+    # SIGHUP and forks a background `sleep 600`; closing the window must kill
+    # the entire session so no `sleep` thread survives.
+    wid2 = _open_pty_terminal(
+        m,
+        """/bin/sh -c 'echo EXPLICIT_CMD; trap "" HUP; sleep 600 & sleep 600'""",
+    )
+    _wait_pty_line(m, wid2, "explicit command output", lambda ls: "EXPLICIT_CMD" in ls, 30)
+    gui.wait_for(m, "sleep thread running", lambda: thread_names(m), lambda t: "sleep" in t, 30)
+    root2 = gui.ui_tree(m, wid2)[0]
+    assert run(m, f"ui invoke {root2['id']} close", 30) == f"ui invoke: window {wid2} closed\n"
+    gui.wait_for(
+        m,
+        "close kills whole session (no sleep left)",
+        lambda: ([w["id"] for w in gui.windows(m)], thread_names(m)),
+        lambda got: wid2 not in got[0] and "terminal" not in got[1] and "sleep" not in got[1],
         30,
     )
     gui.wait_settled(m)
@@ -1772,8 +1836,10 @@ def test_terminal_window_runs_linux_shell_over_pty(boot, tmp_path):
       verify `W` appears before the exact `marker` line and `stty size` prints
       `30 100`.
     """
-    _require_pty_heavy_shard("test_terminal_window_runs_linux_shell_over_pty")
-    runtime_image = _require_runtime_rootfs()
+    require_heavy_shard("test_terminal_window_runs_linux_shell_over_pty", _PTY_HEAVY_SHARD)
+    runtime_image = require_image(
+        _RUNTIME_IMAGE, "make deps-runtimes rootfs-runtimes", label="build/alpine-runtimes.ext4"
+    )
     disk = copy_dev_rootfs(tmp_path, src=runtime_image, name="alpine-runtimes.ext4")
     m: Machine | None = None
     try:

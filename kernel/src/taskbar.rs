@@ -217,6 +217,9 @@ impl Taskbar {
         let app = |name: &str| crate::app::start(name).map(|id| format!("app {id}"));
         match name {
             "Terminal" => window(crate::termwin::open()),
+            // Note: opening a PTY window reads and loads `/bin/sh` from ext4
+            // synchronously on the taskbar thread, briefly stalling clock
+            // ticks and further launcher clicks until the window opens.
             LINUX_TERMINAL_ITEM => window(crate::termwin::open_pty(&[])),
             "Mandelbrot" => window(crate::demo::open_mandelbrot_window()),
             "Life" => app(LIFE_APP),

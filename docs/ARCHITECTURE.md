@@ -8013,9 +8013,9 @@ rebases:
   - S2 adds `mnt_ns` and X adds the per-process counters (both wave 2; X
     merges first, S2 rebases); S3 adds `net_ns` and `budget`.
 - **`kernel/src/vfs/devpts.rs` and `kernel/src/tty.rs`** (T and S1, wave 1):
-  T makes `allocate_master` `pub(crate)` (`devpts.rs:153`) and moves the
-  `tty.rs:974` key wrapper out; S1 sets a slave's owner at allocation and
-  adds the `TIOCSCTTY` steal check (`tty.rs:635`). T merges first.
+  T adds `devpts::allocate_pty` and `devpts::pty_slave_file` (`devpts.rs`) and
+  moves the `tty.rs` key wrapper out; S1 sets a slave's owner at allocation and
+  adds the `TIOCSCTTY` steal check (`tty.rs`). T merges first.
 - **`kernel/src/mm/user_vm.rs` and `kernel/src/arch/x86_64/idt.rs`:** X
   (wave 2) gives `FaultResult::Resolved` its outcome; N1 (wave 3) adds
   `FaultResult::Retry`, the write-protect pass and the gate's try-enter;
@@ -8149,14 +8149,20 @@ they are.
   wrapper (it is private today and takes the locked `TtyInner`,
   `tty.rs:215`).
 - The window opens at 80×24, the kernel-shell window's grid.
-- **The pair.** It allocates a pair with `devpts::allocate_master()` (made
-  `pub(crate)`). It opens the slave as fds 0, 1 and 2 of a new Linux process.
+- **The pair.** It allocates a locked pair with `devpts::allocate_pty()`, opens
+  the slave via `devpts::pty_slave_file` (the kernel-only opener of a locked
+  slave) as fds 0, 1 and 2 of a new Linux process, and keeps the slave locked
+  until the child has acquired it.
 - **The process.** The process is a session leader (`setsid` done in the
-  kernel before exec), with the slave as its controlling tty
-  (`Tty::acquire`).
+  kernel before exec), acquires the slave as its controlling tty
+  (`Tty::acquire_leader`, failing the spawn cleanly on error rather than
+  panicking) and then unlocks the slave (`Tty::unlock_slave`). Its session id
+  is pinned by a `PidRef` taken before `spawn_elf_process` returns.
 - **The spawn.** The kernel-side spawn is a new `ConsoleIo::Pty(Arc<Tty>)`.
-  Its stdio files are ordinary `TtyEnd` slave descriptions. Nothing else
-  about the process differs from `linux`'s.
+  Its stdio files are ordinary `TtyEnd` slave descriptions, and opening
+  `/dev/console` from a PTY session answers `ENXIO`. `TERM` stays `vt100` in
+  M11 (`PATH=/usr/local/bin:/bin:/usr/bin`, `HOME=/`). Nothing else about the
+  process differs from `linux`'s.
 - `TIOCSWINSZ` is set to the grid before the process starts, so `stty size`
   is right from the first prompt.
 
@@ -8181,8 +8187,13 @@ they are.
   `ESC [ A`, as xterm does; vim and less set it. The virtual consoles get the
   same mode, since they share the encoder.
 - **Writes to the master never block.** Bytes that don't fit wait in a
-  pending buffer (at most 4 KiB; past that, keys are dropped and counted, as
-  `Shared::give` does today). That way, a program that stops reading can't
+  pending buffer (at most 4 KiB; each key or reply is queued all-or-nothing so
+  no partial escape sequence is ever queued, `type` text is cut only at a UTF-8
+  boundary, and drops are counted — keyboard drops warn once per window, while
+  `ui invoke` `type`/`key` answer `Failed` when anything is dropped). AltGr
+  compositions on ISO layouts (including ASCII symbols like `@ { [ \ | ~` on
+  `de`) get no `ESC` prefix, while Left Alt (and Right Alt on layouts without
+  AltGr such as `us`) stay Meta. That way, a program that stops reading can't
   hang the window.
 
 **Window size.**
@@ -8202,11 +8213,20 @@ they are.
   group, which here is a kernel window with no group.
 
 **Close.**
-- Closing the window closes the master. The tty's existing hang-up
-  (`Tty::close(master)`, `tty.rs:192`) sends `SIGHUP` and `SIGCONT` to the
-  session leader, as Linux's `pty_close` → `tty_vhangup` does.
-- If the session is still running, the window's owner waits 2 s for the
-  session leader to exit, then sends `SIGKILL` to the session, then exits.
+- Closing the window marks `Shared::closed` immediately (so `term text` and
+  `term size` stop finding it and any pending resize waiter wakes with
+  `"window closed"`), unsubscribes the poll guard, closes the master, and
+  drops the window handle so the window leaves the desktop immediately.
+- `Tty::close(master)` saves the foreground group on the session leader as
+  `tty_old_pgrp` before disassociating, and sends `SIGHUP` and `SIGCONT` to
+  the session leader (`tty_jobctrl.c:221-225`). When the leader later exits
+  with no controlling tty, `take_current` sends `SIGHUP` + `SIGCONT` to that
+  saved `tty_old_pgrp` (`disassociate_ctty(1)`, `tty_jobctrl.c:287-300`).
+- After master close, if any live process remains in the pinned session (`sid`),
+  the owner waits up to 2 s for the session to empty (skipped if already
+  empty), then repeats `signal_session(sid, KILL)` under one `PROCS` hold
+  until no live member remains (bounded), regardless of whether the leader had
+  already exited.
 - If the session leader exits first, the window prints `[process exited
   with status N]` and stays open until it is closed.
 
@@ -8236,8 +8256,9 @@ window's tree to be its root row alone change in this PR.
   not a toolchain bump.
 
 **Locks.**
-- `Shared::term`, `Shared::keys` and `OPEN` stay leaves: nothing is taken or
-  allocated under them.
+- `Shared::term`, `Shared::keys`, `Shared::resize_req` and `OPEN` stay leaves:
+  nothing is taken or allocated under them. `Tty::lock` (9a) is never taken
+  under any termwin or desktop `SpinLock`.
 - The owner thread reads and writes the master with no termwin lock held. So
   `Tty::lock` (9a) is never taken under a termwin lock, nor a termwin lock
   under 9a.
@@ -16113,10 +16134,12 @@ from what they compare.
 | a window's lock | its committed surface, its event queue, its flags, its toolkit's published tree | 16 rows of a commit or a blit, one queue operation, putting a tree in place, copying a tree for `ui tree` or scanning it for a node |
 | a `ui invoke` reply's lock (`ui::ReplyCell`, #156) | the reply's state | one transition (a leaf: taken under its wait queue's lock by the asker's wake-up check, and never held across a wake) |
 | `vt::CUT` | the cut | a read or a write (a leaf) |
-| `termwin::OPEN` (#155) | the terminal windows open, weakly, for `term text <window>` | a push or a look-up (a leaf) |
-| a terminal window's grid (#155) | its `Terminal` | a write of the shell's output, a drawing of what changed, a copy of its cells (a leaf: nothing taken or allocated under it) |
-| a terminal window's keys (#155) | the keys for its shell (at most 128) | a push or a pop (a leaf) |
+| `termwin::OPEN` (#155, #652) | the terminal windows open, weakly, for `term text <window>` and `term size <window>` | a push or a look-up (a leaf) |
+| a terminal window's grid (`Shared::term`, #155, #652) | its `Terminal` | a write of shell or PTY output, `apply_resize`'s pre-allocated buffer swap, a drawing of what changed, a copy of its cells (a leaf: nothing taken or allocated under it) |
+| a terminal window's keys (`Shared::keys`, #155) | the keys for its shell (at most 128) | a push or a pop (a leaf) |
 | a terminal window's `key_wait` | the shell waiting for a key | a wait or a wake (its predicate takes the keys' lock) |
+| a terminal window's `resize_req` (`Shared::resize_req`, #652) | one pending `term size` request for a PTY owner | a store or a take (a leaf: never held across `apply_pty_resize` or `Tty::lock`) |
+| a resize reply's lock (`ResizeReply`, #652) | the `Option<Result<(), String>>` reply slot and its `WaitQueue` | storing/taking the reply (a leaf: never held across `wake_all`; the waiter's predicate takes it under the wait queue's lock) |
 | `desktop::BOOT_WALLPAPER` | the embedded wallpaper's decode, once done (#154) | a read or a write of two `Arc`s (a leaf: nothing allocated or freed under it) |
 | `desktop::DONE`'s wait-queue lock | the threads waiting for an answer, for the compositor to catch up, or for a window `ui invoke <root> close` closes (`close_window`) | a wake, or a wait's predicate, which takes `COMPOSITOR` (so this lock comes before it, and no wake is made holding `COMPOSITOR`) |
 | `term`'s screen lock | the terminals; and each row the compositor presents | one row of a present: at most 800 holds for a full present |
@@ -16357,16 +16380,15 @@ step lower each pair: `desktop::open_window_at`). `kernel/src/termwin.rs`.
   and the owner's join until it returns (not tested).
 - `term text <window>` prints a terminal window's rows as `term text` does
   the screen's (the harness's `screen.read_window`/`expect_window`).
-- **M11 (T) changes this:** every terminal window gets one child node, role
-  `terminal`, and PTY windows can be resized (section 8's "T: terminal
-  windows on real PTYs"). Until T merges:
-- **Requests:** a terminal window has no toolkit and publishes no nodes, so
-  `ui invoke` reaches only its root (the compositor answers `focus`;
-  `close` comes as `WindowEvent::Close`); a request that still reaches its
-  owner is answered "no node" (`ui::refuse`, as the demo windows do),
-  never dropped.
+- **M11 (T, #652):** both kernel-shell and PTY terminal windows publish one
+  child node (role `terminal`, name `text`, value the visible rows joined by
+  `\n`, ≤ 64 KiB) supporting `type`, `key`, `resize` (PTY windows only) and
+  `focus`; requests naming any other node id are answered `no node`, never
+  dropped. PTY windows resize via `term size <window> <cols> <rows>` or
+  `ui invoke <node> resize <cols>x<rows>` (client area → grid → `TIOCSWINSZ`).
 - Not yet: the mouse in a terminal window (pointer events are ignored),
-  theme colours, resizing. Not tested: a failed spawn of either thread.
+  theme colours, interactive drag-resizing. Not tested: a failed spawn of
+  either thread, or `set_winsize` ordering relative to `WindowHandle::resize`.
 
 Tests: `scenario:test_gui::test_terminal_window_runs_shell` (two windows,
 focus by clicking; `echo hello` typed lands in the second only, by `term
@@ -16410,8 +16432,8 @@ pub struct AutomationNode {     // fields private; one constructor per role
 }
 pub struct NodeId(NonZeroU64);  // private; NodeId::fresh(), NodeId::get()
 pub enum Value { Text(String), Checked(bool), Selected(Option<usize>) }
-pub enum Action { Press, SetValue(String), Select, Focus, Close, Minimize, Restore }
-pub enum ActionKind { Press, SetValue, Select, Focus, Close, Minimize, Restore }
+pub enum Action { Press, SetValue(String), Select, Focus, Close, Minimize, Restore, Type(String), Key(String), Resize { cols: u16, rows: u16 } }
+pub enum ActionKind { Press, SetValue, Select, Focus, Close, Minimize, Restore, Type, Key, Resize }
 impl Role { pub fn actions(self) -> &'static [ActionKind]; }
 ```
 
@@ -16422,8 +16444,9 @@ impl Role { pub fn actions(self) -> &'static [ActionKind]; }
   the raw number (`NodeId::get()`): `ui invoke 12 press` looks up 12, and
   text never becomes a `NodeId`; an id kept after its window closed names
   nothing. The compositor owns each window's root node (role `window`,
-  name the title); a toolkit window's widgets hang under it, and a window
-  without a toolkit (a terminal, a demo) has the root alone. Window ids
+  name the title); a toolkit window's widgets hang under it, a terminal window
+  publishes one `terminal` child node, and a window without a toolkit (a demo)
+  has the root alone. Window ids
   are a separate count.
 - **Roles** (a host test checks each role's value kind, actions and the
   state flags it may carry; a new role is added here first). A role's
@@ -16458,8 +16481,9 @@ impl Role { pub fn actions(self) -> &'static [ActionKind]; }
   checks `press` and a click give the same state, and that every action a
   widget's role lists reaches a handler). Errors change nothing. The
   asker's own come first: no desktop, a node that doesn't exist (or whose
-  window closed), wrong arguments (`set_value` takes one, the others
-  none), an action a window's root doesn't take, "window <id> busy" (its
+  window closed), wrong arguments (`set_value`, `type`, `key` and `resize`
+  take one, the others none), an action a window's root doesn't take, "window
+  <id> busy" (its
   queue is full) and "window <id> closed". The owner's: an action its
   role doesn't list, a `disabled` node, and a node it no longer has. An
   action that ran and then lost its node answers that it ran (`ran; node

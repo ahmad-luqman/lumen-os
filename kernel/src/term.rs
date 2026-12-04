@@ -114,7 +114,8 @@ static DRAWING: AtomicUsize = AtomicUsize::new(0);
 /// way on another CPU runs until that CPU is stopped).
 static STOPPED: AtomicBool = AtomicBool::new(false);
 /// Lock-free mirror of each virtual terminal's DECCKM state (`ESC[?1h`/`l`),
-/// read by the tty input thread without taking `SCREEN`.
+/// read by the tty input thread and `process::{read_vt,stdin_ready}` without
+/// taking `SCREEN`.
 static APP_CURSOR: [AtomicBool; VTS] = [const { AtomicBool::new(false) }; VTS];
 
 /// Whether virtual terminal `vt` currently has DECCKM (application cursor-key

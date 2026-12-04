@@ -335,13 +335,13 @@ def test_tab_completion(boot):
     confirmed_keys(m, "a", ["tab"])
     expect_screen(m, r"^lumen> crash panic$")
     # `term` and `terminal` (#155) share their first four letters: Tab
-    # stops there, a second lists both, then a space and Tab complete
-    # `term`'s argument.
+    # stops there, a second lists both. `term` takes `text` or `size`
+    # (#652), so a space and `t` then Tab complete `text`.
     confirmed_keys(m, ["ctrl", "u"], "te", ["tab"])
     expect_screen(m, r"^lumen> term$")
     confirmed_keys(m, ["tab"])
     expect_screen(m, r"^term  terminal\nlumen> term$")
-    confirmed_keys(m, " ", ["tab"])
+    confirmed_keys(m, " t", ["tab"])
     expect_screen(m, r"^lumen> term text$")
     confirmed_keys(m, ["ctrl", "u"], "cl", ["tab"])
     expect_screen(m, r"^clear  clocks\nlumen> cl$")

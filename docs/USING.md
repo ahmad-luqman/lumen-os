@@ -148,7 +148,12 @@ The Launcher opens a **Terminal** window, which runs its own shell, as the
 `terminal` command does. When an ext4 rootfs is mounted, it also lists
 **Linux terminal**, which opens a PTY terminal window running `/bin/sh -l`
 over `/dev/pts/N` (or run `terminal linux [cmd args...]` from the shell, and
-`term size <window> <cols> <rows>` to resize a PTY window). The Launcher also
+`term size <window> <cols> <rows>` to resize a PTY window — note that
+`term size` takes a window id while `ui invoke` takes a node id). PTY
+processes start with `TERM=vt100`, `HOME=/`, and
+`PATH=/usr/local/bin:/bin:/usr/bin` (`TERM` stays `vt100` in M11, so
+terminfo-driven programs like `vim` run without colour and keys like Delete,
+Home and F5+ rely on `/etc/inputrc` rather than terminfo). The Launcher also
 opens **Mandelbrot**, **Life** and **Counter**, the toolkit demo, and starts
 each bundled app that may open windows.
 

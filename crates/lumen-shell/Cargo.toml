@@ -9,12 +9,12 @@ license.workspace = true
 unicode-width.workspace = true
 # Key codes and modifiers for `Key::from_press` (#151).
 lumen-input.workspace = true
+# Terminal key representation for `Key::from_term_key` (#652).
+lumen-term.workspace = true
 
 [dev-dependencies]
 # The splitter is checked against shlex on random lines (tests/split_oracle.rs).
 shlex = { workspace = true, features = ["std"] }
-# The editor's output is checked on a terminal (src/tests.rs).
-lumen-term.workspace = true
 
 [lints]
 workspace = true

@@ -852,33 +852,3 @@ enum Sent {
     Move,
     Up(Button),
 }
-
-#[cfg(test)]
-mod resize_tests {
-    use super::*;
-    use crate::geom::Metrics;
-
-    #[test]
-    fn resize_updates_client_and_damages_old_and_new_frames() {
-        let mut wm = Wm::new(1280, 800, Metrics::DESKTOP);
-        let (panel, _) = wm.open_panel("Taskbar", 32);
-        let (id, _) = wm.open("Term", 568, 392, 24, 56);
-        let old = wm.window(id).unwrap().frame();
-        assert_eq!(wm.client(id).unwrap().w(), 568);
-        assert_eq!(wm.client(id).unwrap().h(), 392);
-
-        let out = wm.resize(id, 708, 488).expect("resized");
-        let new = wm.window(id).unwrap().frame();
-        assert_eq!(wm.client(id).unwrap().w(), 708);
-        assert_eq!(wm.client(id).unwrap().h(), 488);
-        assert!(out.damage.rects().iter().any(|r| r.intersect(&old).is_some()));
-        assert!(out.damage.rects().iter().any(|r| r.intersect(&new).is_some()));
-
-        // Same size produces no damage.
-        let same = wm.resize(id, 708, 488).expect("same size");
-        assert!(same.damage.is_empty());
-
-        // Panels cannot be resized.
-        assert!(wm.resize(panel, 100, 100).is_none());
-    }
-}

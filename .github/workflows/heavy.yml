@@ -34,19 +34,11 @@ on:
       - 'tools/mirror-alpine-packages.sh'
       - 'tools/harness/lumen_harness/rootfs.py'
       - 'tools/harness/lumen_harness/shell.py'
-      # M11 T (#652): PTY terminal windows and their heavy gate in test_gui.py.
+      # M11 T (#652): PTY terminal windows and their heavy gate in test_gui.py
+      # (`tests/scenarios/**` and `tools/alpine-runtimes.*` are already above).
       - 'kernel/src/termwin.rs'
-      - 'kernel/src/desktop.rs'
-      - 'kernel/src/tty.rs'
       - 'kernel/src/vfs/devpts.rs'
-      - 'kernel/src/linux/process.rs'
-      - 'kernel/src/linux/mod.rs'
       - 'crates/lumen-term/**'
-      - 'crates/lumen-ui/**'
-      - 'crates/lumen-wm/**'
-      - 'tools/harness/lumen_harness/gui.py'
-      - 'tools/harness/lumen_harness/klog.py'
-      - 'tools/linux-m11/**'
   schedule:
     - cron: '23 3 * * *'
 
@@ -133,23 +125,13 @@ jobs:
                   "tools/mirror-alpine-packages.sh",
                   "tools/harness/lumen_harness/rootfs.py",
                   "tools/harness/lumen_harness/shell.py",
-                  "tests/scenarios/test_gui.py",
                   "kernel/src/termwin.rs",
-                  "kernel/src/desktop.rs",
-                  "kernel/src/tty.rs",
                   "kernel/src/vfs/devpts.rs",
-                  "kernel/src/linux/process.rs",
-                  "kernel/src/linux/mod.rs",
-                  "tools/harness/lumen_harness/gui.py",
-                  "tools/harness/lumen_harness/klog.py",
               }
               needed = bool(whole_files.intersection(paths)) or any(
                   p.startswith((
                       "tools/runtimes/",
                       "crates/lumen-term/",
-                      "crates/lumen-ui/",
-                      "crates/lumen-wm/",
-                      "tools/linux-m11/",
                   ))
                   for p in paths
               )
@@ -160,6 +142,14 @@ jobs:
                       merge_base = git("merge-base", base, "HEAD").strip()
                       needed = targets(git("show", merge_base + ":Makefile")) != targets(git("show", "HEAD:Makefile"))
                   patch = git("diff", "--no-ext-diff", "--unified=0", revision, "--", path)
+                  if path == "tests/scenarios/test_gui.py" and any(
+                      re.search(
+                          r"\b(?:test_terminal_window_runs_linux_shell_over_pty|_PTY_HEAVY_SHARD)\b",
+                          line,
+                      )
+                      for line in patch.splitlines()
+                  ):
+                      needed = True
                   changed = [line[1:] for line in patch.splitlines()
                              if line.startswith(("+", "-")) and not line.startswith(("+++", "---"))]
                   if any(re.search(r"\bmark\.heavy\b", line) for line in changed):

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import pytest
 from lumen_harness import gui
+from qemu_fakes import FakeMachine
 
 # Hand-written in the shape kernel/src/ui.rs prints (lumen-shell's table:
 # two spaces in, columns two apart and padded); the widths here are
@@ -121,6 +122,17 @@ def test_quoted_cells_are_one_value_each():
 def test_an_error_line_is_not_a_table():
     with pytest.raises(AssertionError, match="not a table starting with 'id'"):
         gui.parse_records("ui tree: no window 99\n", "id")
+
+
+@pytest.mark.parametrize("command", ["ui tree 3", "ui invoke 17 focus"])
+def test_table_readers_ignore_prompts_in_quoted_values(command):
+    row = ROW.replace(" - ", ' "lumen> echo hi" ')
+    machine = FakeMachine(f"lumen> {command}\n{row}lumen> ")
+    if command == "ui tree 3":
+        result = gui.ui_tree(machine, 3)[0]
+    else:
+        result = gui.invoke(machine, 17, "focus").row
+    assert result is not None and result["value"] == "lumen> echo hi"
 
 
 class FakeShell:

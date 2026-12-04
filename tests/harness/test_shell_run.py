@@ -9,6 +9,7 @@ from lumen_harness import rootfs
 from lumen_harness.klog import LOG_LINE, is_log_line, level_of, stamp_capturing
 from lumen_harness.qemu import ExpectTimeout
 from lumen_harness.shell import (
+    PROMPT_LINE,
     Output,
     allowed,
     assert_frame_floor,
@@ -121,6 +122,25 @@ def test_the_echo_starts_after_the_prompt_or_a_newline():
     # A log line whose message ends with the command's text isn't its echo.
     m = FakeMachine("lumen> [    1.000000] INFO  shell: typed mouse\nmouse\nout\nlumen> ")
     assert run(m, "mouse") == "out\n"
+
+
+def test_midline_prompt_in_output_does_not_truncate():
+    # `ui tree` on a kernel-shell terminal window quotes `"lumen> ..."` inside
+    # the value cell; only a prompt starting a new line ends the command.
+    row = '    25       5      1  terminal  text  "lumen> echo hi\ufffdhi\ufffdlumen>"\n'
+    m = FakeMachine(f"lumen> ui tree 2\n{row}lumen> ")
+    assert run(m, "ui tree 2", prompt=PROMPT_LINE) == row
+
+
+@pytest.mark.parametrize("body", ["", "no trailing newline", 'ends in a quote"'])
+def test_default_prompt_accepts_output_without_a_newline(body):
+    assert run(FakeMachine(f"lumen> x\n{body}lumen> "), "x") == body
+
+
+@pytest.mark.parametrize("body", ["", "row\n", f"row\n{INFO}\n"])
+def test_table_prompt_accepts_empty_output_and_logs(body):
+    out = run(FakeMachine(f"lumen> x\n{body}lumen> "), "x", prompt=PROMPT_LINE)
+    assert out == split_logs(body)[0]
 
 
 def test_only_log_lines_may_sit_inside_the_echo():

@@ -392,6 +392,21 @@ pub enum Offer {
     Toolkit,
 }
 
+/// Why [`Event::request`] could not encode an automation action for a WASM app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RequestError {
+    /// A `set_value` text past [`SET_VALUE_BYTES`].
+    TooLong,
+    /// A terminal-only action (`type`, `key`, `resize`) with no app wire form.
+    Unsupported,
+}
+
+impl From<TooLong> for RequestError {
+    fn from(_: TooLong) -> Self {
+        Self::TooLong
+    }
+}
+
 /// A request's `set_value` text past [`SET_VALUE_BYTES`]: refused (wrong
 /// arguments) before it becomes an [`Event`].
 pub use crate::wire::TooLong;
@@ -408,9 +423,9 @@ impl Event {
         Event::Theme { theme: id.into(), palette: palette.into() }
     }
 
-    /// A request to the app's node `node`, or [`TooLong`] for a `set_value`
-    /// text past [`SET_VALUE_BYTES`].
-    pub fn request(node: u64, action: &lumen_ui::Action) -> Result<Event, TooLong> {
+    /// A request to the app's node `node`, or [`RequestError`] if a `set_value`
+    /// text exceeds [`SET_VALUE_BYTES`] or the action has no app wire form.
+    pub fn request(node: u64, action: &lumen_ui::Action) -> Result<Event, RequestError> {
         let action = match action {
             lumen_ui::Action::Press => Action::Press,
             lumen_ui::Action::SetValue(text) => Action::SetValue(SetValue::try_from(text.as_str())?),
@@ -419,9 +434,9 @@ impl Event {
             lumen_ui::Action::Close => Action::Close,
             lumen_ui::Action::Minimize => Action::Minimize,
             lumen_ui::Action::Restore => Action::Restore,
-            // Terminal-only actions are never delivered to WASM apps.
+            // Terminal-only actions have no wire form and are never delivered to WASM apps.
             lumen_ui::Action::Type(_) | lumen_ui::Action::Key(_) | lumen_ui::Action::Resize { .. } => {
-                return Err(TooLong);
+                return Err(RequestError::Unsupported);
             }
         };
         Ok(Event::Request { node, action })
@@ -691,7 +706,7 @@ mod tests {
             lumen_ui::Action::Key(String::from("Enter")),
             lumen_ui::Action::Resize { cols: 80, rows: 24 },
         ] {
-            assert_eq!(Event::request(3, &term_only), Err(TooLong));
+            assert_eq!(Event::request(3, &term_only), Err(RequestError::Unsupported));
         }
         for a in actions {
             let Ok(Event::Request { node: 3, action }) = Event::request(3, &a) else { panic!("{a:?}") };
@@ -818,10 +833,13 @@ mod tests {
         let at = lumen_ui::Action::SetValue("v".repeat(SET_VALUE_BYTES));
         assert!(Event::request(7, &at).is_ok());
         let past = lumen_ui::Action::SetValue("v".repeat(SET_VALUE_BYTES + 1));
-        assert_eq!(Event::request(7, &past), Err(TooLong));
+        assert_eq!(Event::request(7, &past), Err(RequestError::TooLong));
         // Bytes, not characters: 256 two-byte characters are at the cap.
         assert!(Event::request(7, &lumen_ui::Action::SetValue("é".repeat(SET_VALUE_BYTES / 2))).is_ok());
-        assert_eq!(Event::request(7, &lumen_ui::Action::SetValue("é".repeat(SET_VALUE_BYTES / 2 + 1))), Err(TooLong));
+        assert_eq!(
+            Event::request(7, &lumen_ui::Action::SetValue("é".repeat(SET_VALUE_BYTES / 2 + 1))),
+            Err(RequestError::TooLong)
+        );
         for (ui, wire) in [
             (lumen_ui::Action::Press, Action::Press),
             (lumen_ui::Action::Select, Action::Select),

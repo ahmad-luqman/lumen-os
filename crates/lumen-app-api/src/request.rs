@@ -37,7 +37,10 @@ pub fn take<S>(started: Option<S>, node: Option<(u64, Role)>, action: &Action) -
     }
     match Event::request(local, action) {
         Ok(event) => Taken::Deliver { started, event },
-        Err(_) => Taken::Answer { started, error: InvokeError::Arguments },
+        Err(crate::event::RequestError::TooLong) => Taken::Answer { started, error: InvokeError::Arguments },
+        Err(crate::event::RequestError::Unsupported) => {
+            Taken::Answer { started, error: InvokeError::NotAllowed(role, kind) }
+        }
     }
 }
 

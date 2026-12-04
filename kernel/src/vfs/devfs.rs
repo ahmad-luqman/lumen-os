@@ -347,11 +347,11 @@ impl VfsInode for DevfsInode {
                 }
             }
             DevKind::Tty => match process::try_current_io() {
-                Some(io) => Ok(process::read_console(io, buf)),
+                Some(io) => Ok(process::read_console(&io, buf)),
                 None => Err(VfsError::NoDev),
             },
             DevKind::Console => match process::try_current_io() {
-                Some(io) => Ok(process::read_console(io, buf)),
+                Some(io) => Ok(process::read_console(&io, buf)),
                 None => Ok(0),
             },
         }
@@ -364,14 +364,14 @@ impl VfsInode for DevfsInode {
             DevKind::Null | DevKind::Zero | DevKind::Random | DevKind::Urandom => Ok(buf.len()),
             DevKind::Tty => match process::try_current_io() {
                 Some(io) => {
-                    process::write_console(io, buf);
+                    process::write_console(&io, buf);
                     Ok(buf.len())
                 }
                 None => Err(VfsError::NoDev),
             },
             DevKind::Console => match process::try_current_io() {
                 Some(io) => {
-                    process::write_console(io, buf);
+                    process::write_console(&io, buf);
                     Ok(buf.len())
                 }
                 None => {
@@ -455,7 +455,7 @@ impl Pollable for DevfsInode {
         if writable {
             mask |= PollMask::OUT | PollMask::WRNORM;
         }
-        if readable && process::stdin_ready(io) {
+        if readable && process::stdin_ready(&io) {
             mask |= PollMask::IN | PollMask::RDNORM;
         }
         (mask, guard)

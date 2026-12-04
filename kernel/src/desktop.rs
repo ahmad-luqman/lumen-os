@@ -1131,8 +1131,8 @@ impl WindowHandle {
     }
 
     /// Resize the window's client area to `width` x `height` (M11, T: PTY
-    /// terminal windows). Allocates both replacement surfaces before taking
-    /// any lock, swaps the committed surface atomically with `Wm::resize`,
+    /// terminal windows). Allocates both replacement surfaces outside any
+    /// lock, swaps the committed surface atomically with `Wm::resize`,
     /// damages the old and new frames, and drops the old surfaces outside the
     /// locks. The caller redraws and commits the new client surface.
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), OpenError> {

@@ -3,8 +3,9 @@
 //!
 //! Installs a `SIGWINCH` handler (without `SA_RESTART`), prints
 //! `m11_winch: ready`, and on each `SIGWINCH` reads `TIOCGWINSZ` and prints
-//! `W <n> <rows> <cols>`. Exits cleanly on `q`, Ctrl-D/EOF, `POLLHUP`, or
-//! `SIGINT`/`SIGHUP`.
+//! `W <n> <rows> <cols>`. Exits cleanly with status 0 on `q`, EOF (Ctrl-D in
+//! canonical mode), or `POLLHUP`; `SIGINT`/`SIGHUP` use default signal
+//! termination.
 //!
 //! Cross-compiled with `$(MUSL_EXE)` into `build/linux/m11_winch` and staged at
 //! `/usr/local/bin/m11_winch` in both `alpine-rootfs.ext4` and `alpine-dev.ext4`.

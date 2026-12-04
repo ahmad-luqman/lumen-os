@@ -45,7 +45,7 @@
 //! The shell's `kbd` shows how it went ([`stats`]).
 
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use log::{debug, info, warn};
 use lumen_input::{AfterDrop, KeyDecoder, Mods, Presses};
@@ -61,21 +61,31 @@ use crate::sched::WaitQueue;
 use crate::sync::SpinLock;
 use crate::{arch, cmdline, time};
 
-/// A layout's name for `lumen.keymap=`, and how to make it.
-type NamedLayout = (&'static str, fn() -> AnyLayout);
+/// A layout's name for `lumen.keymap=`, whether it has an AltGr (ISO Level 3)
+/// layer, and how to make it.
+type NamedLayout = (&'static str, bool, fn() -> AnyLayout);
 
 /// The layouts `lumen.keymap=` can name; the first is the default.
 const LAYOUTS: [NamedLayout; 9] = [
-    ("us", || AnyLayout::Us104Key(Us104Key)),
-    ("uk", || AnyLayout::Uk105Key(Uk105Key)),
-    ("de", || AnyLayout::De105Key(De105Key)),
-    ("fr", || AnyLayout::Azerty(Azerty)),
-    ("no", || AnyLayout::No105Key(No105Key)),
-    ("se", || AnyLayout::FiSe105Key(FiSe105Key)),
-    ("jp", || AnyLayout::Jis109Key(Jis109Key)),
-    ("dvorak", || AnyLayout::Dvorak104Key(Dvorak104Key)),
-    ("colemak", || AnyLayout::Colemak(Colemak)),
+    ("us", false, || AnyLayout::Us104Key(Us104Key)),
+    ("uk", true, || AnyLayout::Uk105Key(Uk105Key)),
+    ("de", true, || AnyLayout::De105Key(De105Key)),
+    ("fr", true, || AnyLayout::Azerty(Azerty)),
+    ("no", true, || AnyLayout::No105Key(No105Key)),
+    ("se", true, || AnyLayout::FiSe105Key(FiSe105Key)),
+    ("jp", false, || AnyLayout::Jis109Key(Jis109Key)),
+    ("dvorak", false, || AnyLayout::Dvorak104Key(Dvorak104Key)),
+    ("colemak", false, || AnyLayout::Colemak(Colemak)),
 ];
+
+/// Whether the active keyboard layout has an AltGr layer (published once in
+/// [`init`] for lock-free reads by terminal key encoders).
+static LAYOUT_HAS_ALTGR: AtomicBool = AtomicBool::new(false);
+
+/// Whether the active keyboard layout uses Right Alt as AltGr.
+pub fn layout_has_altgr() -> bool {
+    LAYOUT_HAS_ALTGR.load(Ordering::Relaxed)
+}
 
 /// `pc-keyboard`'s set 1 decoder, with the key events for the desktop's
 /// ring (`lumen_input::KeyDecoder`, #151).
@@ -233,12 +243,12 @@ impl fmt::Display for InitError {
     }
 }
 
-/// The layout `value` names (`lumen.keymap=`'s), and whether it was one we
-/// know; `us` for no value or an unknown one.
-fn choose_layout(value: Option<&str>) -> (&'static str, AnyLayout, bool) {
-    match LAYOUTS.iter().find(|(name, _)| *name == value.unwrap_or("us")) {
-        Some(&(name, layout)) => (name, layout(), true),
-        None => (LAYOUTS[0].0, LAYOUTS[0].1(), false),
+/// The layout `value` names (`lumen.keymap=`'s), whether it has an AltGr
+/// layer, and whether it was one we know; `us` for no value or an unknown one.
+fn choose_layout(value: Option<&str>) -> (&'static str, bool, AnyLayout, bool) {
+    match LAYOUTS.iter().find(|(name, _, _)| *name == value.unwrap_or("us")) {
+        Some(&(name, has_altgr, layout)) => (name, has_altgr, layout(), true),
+        None => (LAYOUTS[0].0, LAYOUTS[0].1, LAYOUTS[0].2(), false),
     }
 }
 
@@ -252,9 +262,10 @@ fn new_decoder(layout: AnyLayout) -> Decoder {
 pub fn init() {
     assert!(STATUS.lock().is_none(), "keyboard::init runs once");
     let asked = cmdline::value("lumen.keymap");
-    let (name, layout, known) = choose_layout(asked);
+    let (name, has_altgr, layout, known) = choose_layout(asked);
+    LAYOUT_HAS_ALTGR.store(has_altgr, Ordering::Relaxed);
     if let (false, Some(asked)) = (known, asked) {
-        let names: alloc::vec::Vec<&str> = LAYOUTS.iter().map(|(n, _)| *n).collect();
+        let names: alloc::vec::Vec<&str> = LAYOUTS.iter().map(|(n, _, _)| *n).collect();
         warn!(target: "kbd", "unknown keymap '{asked}' (known: {}); using us", names.join(" "));
     }
     *KEYBOARD.lock() =
@@ -803,7 +814,7 @@ crate::ktest!(
 /// Every character set-1 scancodes `bytes` make in layout `name`.
 #[cfg(feature = "ktest")]
 fn decode_all(name: &str, bytes: &[u8]) -> alloc::string::String {
-    let mut decoder = new_decoder(choose_layout(Some(name)).1);
+    let mut decoder = new_decoder(choose_layout(Some(name)).2);
     let mut it = bytes.iter().copied();
     core::iter::from_fn(|| decode(&mut decoder, || it.next(), &mut AfterDrop::new(QUEUE.dropped()), |_| {}))
         .filter_map(|k| match k {
@@ -846,7 +857,7 @@ crate::ktest!(
         // left shift 0x2a (released 0xaa), left Alt 0x38 (0xb8), F2 0x3c
         // (0xbc).
         use crate::kassert_eq;
-        let mut decoder = new_decoder(choose_layout(Some("us")).1);
+        let mut decoder = new_decoder(choose_layout(Some("us")).2);
         let bytes = [
             0x2a, 0xe0, 0x49, 0xe0, 0xc9, 0xaa, 0xe0, 0x51, 0xe0, 0xd1, 0x1e, 0x9e, 0x38, 0x3c, 0xbc, 0xb8, 0x3c, 0xbc,
         ];
@@ -880,14 +891,14 @@ crate::ktest!(
     fn keymap_names_choose_a_layout() {
         // Every listed name is known; none, or an unknown name, is `us`.
         use crate::{kassert, kassert_eq};
-        for (name, _) in LAYOUTS {
-            let (chosen, _, known) = choose_layout(Some(name));
-            kassert!(known && chosen == name);
+        for (name, has_altgr, _) in LAYOUTS {
+            let (chosen, chosen_altgr, _, known) = choose_layout(Some(name));
+            kassert!(known && chosen == name && chosen_altgr == has_altgr);
         }
-        let (name, _, known) = choose_layout(None);
-        kassert_eq!((name, known), ("us", true));
-        let (name, _, known) = choose_layout(Some("klingon"));
-        kassert_eq!((name, known), ("us", false));
+        let (name, has_altgr, _, known) = choose_layout(None);
+        kassert_eq!((name, has_altgr, known), ("us", false, true));
+        let (name, has_altgr, _, known) = choose_layout(Some("klingon"));
+        kassert_eq!((name, has_altgr, known), ("us", false, false));
         Ok(())
     }
 );

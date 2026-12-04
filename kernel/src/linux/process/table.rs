@@ -629,6 +629,44 @@ impl ProcTable {
         Ok(())
     }
 
+    /// Whether session `sid` has any live (non-zombie) member process.
+    pub(super) fn session_has_live_members(&self, sid: u32) -> bool {
+        self.procs.keys().any(|&pid| {
+            pid != INIT_PID
+                && self.tree.sid(pid) == Some(sid)
+                && !matches!(self.tree.state(pid), Some(ProcState::Zombie(_)))
+        })
+    }
+
+    /// Send `signal` to every live (non-zombie) process in session `sid` under
+    /// one `PROCS` hold, so a pid reused after a snapshot can never be hit.
+    /// Returns the number of live members signaled.
+    pub(super) fn signal_session(&mut self, sid: u32, signal: Signal) -> usize {
+        let info = SigInfo::new(signal, general::SI_KERNEL as i32);
+        let mut count = 0;
+        let mut notified: Vec<(u32, lumen_proc::StateChange, lumen_proc::WaitStatus)> = Vec::new();
+        for (&pid, process) in &self.procs {
+            if pid == INIT_PID || self.tree.sid(pid) != Some(sid) {
+                continue;
+            }
+            if matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
+                continue;
+            }
+            count += 1;
+            let mut state = process.signal.lock();
+            let (_result, change) =
+                Self::send_locked(&mut self.tree, process, &mut state, None, info, SenderClass::SiUser, None);
+            drop(state);
+            if let Some((change, status)) = change {
+                notified.push((pid, change, status));
+            }
+        }
+        for (pid, change, status) in notified {
+            self.notify_change(pid, change, status);
+        }
+        count
+    }
+
     /// Send one thread-directed SI_KERNEL SIGKILL to the first live thread
     /// of this group. Exiting groups receive no duplicate signal or WARN.
     fn oom_kill_group(tree: &mut ProcTree, process: &Process, tid: Option<u32>) -> bool {

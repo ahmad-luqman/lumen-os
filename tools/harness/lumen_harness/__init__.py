@@ -2,6 +2,7 @@
 
 import os
 import re
+import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -58,3 +59,34 @@ def artifact_dir(root: Path, nodeid: str) -> Path:
     tests/scenarios and tests/harness/test_artifacts.py, whose stems differ.)"""
     file, _, test = nodeid.partition("::")
     return root / Path(file).stem / re.sub(r"[^A-Za-z0-9_.-]+", "_", test)
+
+
+def require_image(
+    path: Path, hint: str, *, label: str | None = None, ci_hint: str | None = None
+) -> Path:
+    """Skip locally when `path` hasn't been built; fail on Linux CI."""
+    import pytest
+
+    if not path.is_file():
+        shown = label or (
+            str(path.relative_to(REPO_ROOT)) if path.is_relative_to(REPO_ROOT) else str(path)
+        )
+        if os.environ.get("CI") and sys.platform == "linux":
+            pytest.fail(f"{shown} is missing: {ci_hint or f'run `{hint}` first'}")
+        pytest.skip(f"no {shown} (run `{hint}`)")
+    return path
+
+
+def require_heavy_shard(name: str, slot: int) -> None:
+    """Run a non-gVisor heavy test once across `heavy.yml`'s KVM shards."""
+    import pytest
+
+    from .gvisor_guest import Shard
+
+    raw = os.environ.get("LUMEN_GVISOR_SHARD", "").strip()
+    if not raw:
+        return
+    shard = Shard.parse(raw)
+    target = ((slot - 1) % shard.total) + 1
+    if shard.index != target:
+        pytest.skip(f"{name} runs on heavy shard {target}/{shard.total} (current: {shard})")

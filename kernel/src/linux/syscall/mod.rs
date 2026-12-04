@@ -1274,7 +1274,7 @@ pub fn dispatch(frame: &mut SyscallFrame) -> SyscallReturn {
     }
 }
 
-fn read_into_user(io: ConsoleIo, user_buf: u64, count: u64) -> Result<usize, u32> {
+fn read_into_user(io: &ConsoleIo, user_buf: u64, count: u64) -> Result<usize, u32> {
     if count == 0 {
         return Ok(0);
     }
@@ -1292,7 +1292,7 @@ fn read_into_user(io: ConsoleIo, user_buf: u64, count: u64) -> Result<usize, u32
     Ok(n)
 }
 
-fn write_from_user(io: ConsoleIo, user_buf: u64, count: u64) -> Result<usize, u32> {
+fn write_from_user(io: &ConsoleIo, user_buf: u64, count: u64) -> Result<usize, u32> {
     if count == 0 {
         return Ok(0);
     }
@@ -1308,7 +1308,7 @@ fn write_from_user(io: ConsoleIo, user_buf: u64, count: u64) -> Result<usize, u3
         if copy_from_user(&mut kbuf[..chunk], addr).is_err() {
             return if written == 0 { Err(errno::EFAULT) } else { Ok(written) };
         }
-        crate::linux::process::write_console(io.clone(), &kbuf[..chunk]);
+        crate::linux::process::write_console(io, &kbuf[..chunk]);
         written += chunk;
     }
     Ok(written)

@@ -42,11 +42,12 @@ pub mod timer;
 
 pub use files::{Files, FsInner, FsState, ReservedFd};
 use files::{FilesAccess, FilesAccessGuard};
+pub(crate) use signal::current_pending;
 #[cfg(feature = "ktest")]
 pub use signal::send_thread;
 pub use signal::{
-    Delivery, HandlerDelivery, Rlimit, RlimitKind, SignalState, current_pending, send_current_process_signal,
-    send_current_signal, send_process_checked, send_thread_checked,
+    Delivery, HandlerDelivery, Rlimit, RlimitKind, SignalState, send_current_process_signal, send_current_signal,
+    send_process_checked, send_thread_checked,
 };
 use table::ProcTable;
 
@@ -638,14 +639,14 @@ impl Stdio {
     /// VFS mounts `/dev` at boot, so only a broken boot sees one). Opens
     /// files, so may sleep: never call it holding a spinlock.
     pub fn open() -> Result<Self, VfsError> {
-        Self::open_console(ConsoleIo::Capture)
+        Self::open_console(&ConsoleIo::Capture)
     }
 
     /// Open each stdio description once, binding physical consoles to their tty
     /// and PTY processes to their `/dev/pts/N` slave.
-    pub(crate) fn open_console(io: ConsoleIo) -> Result<Self, VfsError> {
+    pub(crate) fn open_console(io: &ConsoleIo) -> Result<Self, VfsError> {
         let opened = match io {
-            ConsoleIo::Pty(tty) => Self::open_pty(&tty),
+            ConsoleIo::Pty(tty) => Self::open_pty(tty),
             other => match crate::tty::console(other) {
                 Some(tty) => Self::open_bound(b"/dev/console", Some(tty)),
                 None => Self::open_from(b"/dev/console"),
@@ -1094,6 +1095,17 @@ impl Process {
     /// and terminal-driven changes additionally hold the TTY lock.
     pub(crate) fn replace_controlling_tty(&self, tty: Option<Arc<crate::tty::Tty>>) {
         self.signal.lock().ctty = tty;
+    }
+
+    /// Replace `tty_old_pgrp` under the signal lock, returning the previous
+    /// reference so callers can drop it outside every spinlock.
+    pub(crate) fn replace_tty_old_pgrp(&self, pgrp: Option<lumen_proc::PidRef>) -> Option<lumen_proc::PidRef> {
+        core::mem::replace(&mut self.signal.lock().tty_old_pgrp, pgrp)
+    }
+
+    /// Take and clear `tty_old_pgrp` under the signal lock.
+    pub(crate) fn take_tty_old_pgrp(&self) -> Option<lumen_proc::PidRef> {
+        self.signal.lock().tty_old_pgrp.take()
     }
 
     /// The leader's raw comm, or the retained one after the leader exited.
@@ -1565,7 +1577,7 @@ impl StartGate {
 }
 
 /// Drop before NewProcess: cancellation joins before its resources retire.
-struct ParkedChild {
+pub(crate) struct ParkedChild {
     gate: Arc<StartGate>,
     handle: Option<sched::JoinHandle>,
 }
@@ -1595,7 +1607,7 @@ impl ParkedChild {
         Ok(Self { gate, handle: Some(handle) })
     }
 
-    fn start(mut self) -> sched::JoinHandle {
+    pub(crate) fn start(mut self) -> sched::JoinHandle {
         self.gate.open(Gate::Start);
         self.handle.take().expect("parked child's handle")
     }
@@ -2045,10 +2057,20 @@ pub fn waitid_request(idtype: i32, id: i32, options: u32) -> Result<lumen_proc::
 /// Start a new session and process group led by the caller; returns the new sid.
 pub fn setsid() -> Result<u32, u32> {
     let caller = current_process();
-    let mut table = PROCS.lock();
-    let sid = table.setsid(caller.pid())?;
-    caller.replace_controlling_tty(None);
+    let (sid, old_pgrp) = {
+        let mut table = PROCS.lock();
+        let sid = table.setsid(caller.pid())?;
+        caller.replace_controlling_tty(None);
+        let old_pgrp = caller.replace_tty_old_pgrp(None);
+        (sid, old_pgrp)
+    };
+    drop(old_pgrp);
     Ok(sid)
+}
+
+/// Pin `pid` (preventing PID/SID reuse) until the returned [`PidRef`] drops.
+pub(crate) fn retain_pid(pid: u32) -> Option<lumen_proc::PidRef> {
+    with_tty_processes(|tree, _| tree.retain_pid(pid))
 }
 
 /// Run terminal identity checks with the tree pinned; only signal locks may nest.
@@ -2067,15 +2089,16 @@ pub(crate) fn tty_signal(target: i32, signal: Signal) {
     );
 }
 
-/// Send `signal` to every live process in session `sid` (used when a PTY
-/// terminal window closes and its session outlives the 2 s SIGHUP grace).
-pub(crate) fn signal_session(sid: u32, signal: Signal) {
-    let pids: Vec<u32> = with_tty_processes(|tree, processes| {
-        processes.keys().copied().filter(|&pid| tree.sid(pid) == Some(sid)).collect()
-    });
-    for pid in pids {
-        tty_signal(pid as i32, signal);
-    }
+/// Whether session `sid` has any live (non-zombie) member process.
+pub(crate) fn session_has_live_members(sid: u32) -> bool {
+    PROCS.lock().session_has_live_members(sid)
+}
+
+/// Send `signal` to every live process in session `sid` under one `PROCS` hold
+/// (used when a PTY terminal window closes and session members outlive the 2 s
+/// SIGHUP grace). Returns the number of live members signaled.
+pub(crate) fn signal_session(sid: u32, signal: Signal) -> usize {
+    PROCS.lock().signal_session(sid, signal)
 }
 
 /// Move `pid` (0: caller) into process group `pgid` (0: target's pid).
@@ -2223,8 +2246,14 @@ pub fn take_current() -> Ended {
         return Ended { pid, exit: Some(own_exit), stdout: Vec::new() };
     }
     let exit = process.take_exit();
-    if let Some(tty) = process.controlling_tty() {
-        tty.leader_exit(pid);
+    let detached = if let Some(tty) = process.controlling_tty() { tty.leader_exit(pid) } else { false };
+    let old_pgrp = process.take_tty_old_pgrp();
+    if !detached && let Some(group) = old_pgrp {
+        // Linux `disassociate_ctty(1)` (`tty_jobctrl.c:287-300`): the session
+        // leader exited after its controlling tty was already hung up; send
+        // SIGHUP + SIGCONT to the foreground pgrp saved at hangup time.
+        tty_signal(-(group.number() as i32), Signal::HUP);
+        tty_signal(-(group.number() as i32), Signal::CONT);
     }
     process.release_resources();
     debug_assert!(process.released(), "pid {pid} exits in the tree before giving up mm, files and fs");
@@ -3006,7 +3035,7 @@ impl ConsoleState {
 ///
 /// Never called while holding a spinlock; for `Capture` it takes the
 /// process's console state briefly to append up to `CAPTURE_STDOUT_LIMIT`.
-pub fn write_console(io: ConsoleIo, bytes: &[u8]) {
+pub fn write_console(io: &ConsoleIo, bytes: &[u8]) {
     if bytes.is_empty() {
         return;
     }
@@ -3104,7 +3133,7 @@ pub(crate) fn kbd_to_term_key(key: KbdKey) -> lumen_term::encode::TermKey {
 }
 
 /// Whether stdin currently has data available without blocking (or EOF in capture mode).
-pub fn stdin_ready(io: ConsoleIo) -> bool {
+pub fn stdin_ready(io: &ConsoleIo) -> bool {
     match io {
         ConsoleIo::Capture => true,
         ConsoleIo::Serial => with_current_console(|c| c.has_unread()) || serial_in::available(),
@@ -3117,7 +3146,7 @@ pub fn stdin_ready(io: ConsoleIo) -> bool {
                 let app_cursor = crate::term::application_cursor(vt.index());
                 let n = lumen_term::encode::encode_key(
                     kbd_to_term_key(key),
-                    lumen_term::encode::EncodeOpts::console(app_cursor),
+                    lumen_term::encode::EncodeOpts::console(app_cursor).with_altgr(crate::keyboard::layout_has_altgr()),
                     &mut enc,
                 );
                 if n > 0 {
@@ -3135,17 +3164,17 @@ pub fn stdin_ready(io: ConsoleIo) -> bool {
 /// at least 1 byte arrives (or returning `0` on EOF).
 ///
 /// Must be called with interrupts enabled and no `SpinLock` held.
-pub fn read_console(io: ConsoleIo, dst: &mut [u8]) -> usize {
+pub fn read_console(io: &ConsoleIo, dst: &mut [u8]) -> usize {
     read_console_inner(io, dst, false).expect("uninterruptible console read")
 }
 
 /// A console read interrupted before its first byte returns ERESTARTSYS.
 /// Once a byte has been consumed, the short read wins over a pending signal.
-pub fn read_console_interruptible(io: ConsoleIo, dst: &mut [u8]) -> Result<usize, u32> {
+pub fn read_console_interruptible(io: &ConsoleIo, dst: &mut [u8]) -> Result<usize, u32> {
     read_console_inner(io, dst, true)
 }
 
-fn read_console_inner(io: ConsoleIo, dst: &mut [u8], interruptible: bool) -> Result<usize, u32> {
+fn read_console_inner(io: &ConsoleIo, dst: &mut [u8], interruptible: bool) -> Result<usize, u32> {
     if dst.is_empty() {
         return Ok(0);
     }
@@ -3170,7 +3199,7 @@ fn read_console_inner(io: ConsoleIo, dst: &mut [u8], interruptible: bool) -> Res
             n
         })),
         ConsoleIo::Serial => read_serial(dst, interruptible),
-        ConsoleIo::Vt(vt) => read_vt(vt, dst, interruptible),
+        ConsoleIo::Vt(vt) => read_vt(*vt, dst, interruptible),
         ConsoleIo::Pty(_) => Ok(0),
     }
 }
@@ -3188,15 +3217,15 @@ impl lumen_vfs::PollWaker for ConsoleReadWait {
 
 /// Subscribe before rechecking input, so an IRQ cannot fall between the
 /// empty read and the park. VT input retains its existing periodic recheck.
-fn wait_console(io: ConsoleIo) -> Result<(), u32> {
+fn wait_console(io: &ConsoleIo) -> Result<(), u32> {
     let wait =
         Arc::new(ConsoleReadWait { queue: sched::WaitQueue::new(), fired: core::sync::atomic::AtomicBool::new(false) });
-    let _guard = if io == ConsoleIo::Serial {
+    let _guard = if *io == ConsoleIo::Serial {
         Some(serial_in::subscribe_poll(Arc::clone(&wait) as Arc<dyn lumen_vfs::PollWaker>))
     } else {
         None
     };
-    if stdin_ready(io.clone()) {
+    if stdin_ready(io) {
         return Ok(());
     }
     let deadline = Some(crate::time::now_ns().saturating_add(5_000_000));
@@ -3205,7 +3234,7 @@ fn wait_console(io: ConsoleIo) -> Result<(), u32> {
     // read and cause the rescue byte to beat the pending signal.
     #[cfg(feature = "ktest")]
     let deadline =
-        if io == ConsoleIo::Serial && SERIAL_READ_PHASE.load(Ordering::SeqCst) != 0 { None } else { deadline };
+        if *io == ConsoleIo::Serial && SERIAL_READ_PHASE.load(Ordering::SeqCst) != 0 { None } else { deadline };
     if wait.queue.wait_interruptible(deadline, || wait.fired.load(Ordering::SeqCst)) == sched::Wake::Interrupted {
         Err(super::signal::ERESTARTSYS)
     } else {
@@ -3224,7 +3253,7 @@ fn read_serial(dst: &mut [u8], interruptible: bool) -> Result<usize, u32> {
             #[cfg(feature = "ktest")]
             serial_read_window();
             if interruptible {
-                wait_console(ConsoleIo::Serial)?;
+                wait_console(&ConsoleIo::Serial)?;
             } else {
                 serial_in::wait();
             }
@@ -3298,7 +3327,7 @@ fn read_vt(vt: VtId, dst: &mut [u8], interruptible: bool) -> Result<usize, u32> 
             match crate::vt::read_key(vt.index()) {
                 Some(key) => key,
                 None => {
-                    wait_console(ConsoleIo::Vt(vt))?;
+                    wait_console(&ConsoleIo::Vt(vt))?;
                     continue;
                 }
             }
@@ -4806,7 +4835,7 @@ crate::ktest!(
 
 /// Link a real child behind its start gate, sharing the fixture's VM.
 #[cfg(feature = "ktest")]
-fn ktest_fork_child(run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedChild), &'static str> {
+pub(crate) fn ktest_fork_child(run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedChild), &'static str> {
     ktest_fork_child_with(general::CLONE_VM | general::SIGCHLD, run)
 }
 
@@ -5142,7 +5171,7 @@ crate::ktest!(
             }
             let _reset = Reset;
             with_current_console(|c| c.io = ConsoleIo::Serial);
-            kassert!(!stdin_ready(ConsoleIo::Serial));
+            kassert!(!stdin_ready(&ConsoleIo::Serial));
             for restart in [false, true] {
                 set_current_action(
                     Signal::INT,

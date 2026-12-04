@@ -62,11 +62,15 @@ suite inputs, and the M10 runtime image and harness inputs (`tools/runtimes/**`,
 `tools/runtime-sources.py`, `tools/alpine-image-lib.sh`,
 `tools/alpine-lock.py`, `tools/fetch-alpine-packages.sh`,
 `tools/fetch-deps.sh`, `tools/mirror-alpine-packages.sh`,
-`tools/harness/lumen_harness/rootfs.py`, `tools/harness/lumen_harness/shell.py`).
+`tools/harness/lumen_harness/rootfs.py`, `tools/harness/lumen_harness/shell.py`),
+and M11 lane T's PTY terminal files (`kernel/src/termwin.rs`,
+`kernel/src/vfs/devpts.rs`, `crates/lumen-term/**`).
 After checkout, a cheap first job compares `origin/<base>...HEAD`. It enables the
 KVM job only for changed feature `tier` lines, added/removed `mark.heavy`
 lines, changes anywhere in the known heavy scenario files `test_conformance.py`
-and `test_runtimes.py`, heavy.yml, status.py, conftest.py, `__main__.py`, the
+and `test_runtimes.py`, changes to the heavy PTY test in `test_gui.py`,
+`kernel/src/termwin.rs`, `kernel/src/vfs/devpts.rs`, `crates/lumen-term/**`,
+heavy.yml, status.py, conftest.py, `__main__.py`, the
 gVisor or M10 runtime image/harness inputs, or changes to Makefile's
 `test-heavy`, `status`, `status-check`, `deps-runtimes`, `rootfs-runtimes`,
 `$(BUILD)/deps/alpine-runtimes/.lock`, or `$(BUILD)/alpine-runtimes.ext4`

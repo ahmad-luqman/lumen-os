@@ -11,10 +11,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
 import re
 import struct
-import sys
 import time
 from collections.abc import Collection, Iterator, Mapping
 from collections.abc import Set as AbstractSet
@@ -22,9 +20,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from lumen_harness import BUILD_DIR
+from lumen_harness import BUILD_DIR, require_heavy_shard, require_image
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
-from lumen_harness.gvisor_guest import Shard
 from lumen_harness.qemu import (
     EXIT_SUCCESS,
     Devices,
@@ -49,7 +46,9 @@ from lumen_harness.shell import PROMPT, assert_frame_floor, mem_frames, parse_kv
 logger = logging.getLogger(__name__)
 
 # Heavy-shard assignment: D1-D4 use the test names in ARCHITECTURE section 8.
-# Keep Rust off shard 2 (27.5 min on main, including test_mm_scale);
+# Keep Rust off shard 2 (27.5 min on main, including test_mm_scale; `test_gui.py`
+# also puts its heavy PTY gate on shard 3, which had the most headroom at ~19.8 min
+# on main's last heavy run).
 # shard 4 was 14 min, shard 3 16.4, shard 1 22.2.
 # Each gate runs once across heavy.yml's four KVM shards. Local unsharded
 # runs (unset LUMEN_GVISOR_SHARD) run every test.
@@ -98,14 +97,7 @@ def _require_runtime_shard(test_name: str) -> None:
     records the real outcome, so after `merge-junit`, `junit_results` (which
     ignores `<skipped/>`) sees exactly one result per test.
     """
-    slot = _RUNTIME_SHARDS[test_name]
-    raw = os.environ.get("LUMEN_GVISOR_SHARD", "").strip()
-    if not raw:
-        return
-    shard = Shard.parse(raw)
-    target = ((slot - 1) % shard.total) + 1
-    if shard.index != target:
-        pytest.skip(f"{test_name} runs on heavy shard {target}/{shard.total} (current: {shard})")
+    require_heavy_shard(test_name, _RUNTIME_SHARDS[test_name])
 
 
 @pytest.fixture(autouse=True)
@@ -340,13 +332,9 @@ printf 'make-uptodate=ok\n'
 
 def _require_runtime_rootfs() -> Path:
     """Skip locally when `build/alpine-runtimes.ext4` is absent; fail on Linux CI."""
-    if not _RUNTIME_IMAGE.is_file():
-        if os.environ.get("CI") and sys.platform == "linux":
-            pytest.fail(
-                "build/alpine-runtimes.ext4 is missing: run `make deps-runtimes rootfs-runtimes` first"
-            )
-        pytest.skip("no build/alpine-runtimes.ext4 (run `make deps-runtimes rootfs-runtimes`)")
-    return _RUNTIME_IMAGE
+    return require_image(
+        _RUNTIME_IMAGE, "make deps-runtimes rootfs-runtimes", label="build/alpine-runtimes.ext4"
+    )
 
 
 class _RuntimeGuest(NamedTuple):

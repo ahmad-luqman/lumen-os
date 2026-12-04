@@ -27,15 +27,25 @@ pub struct EncodeOpts {
     pub mode: KeyMode,
     /// DECCKM (`ESC[?1h` / `ESC[?1l`): application cursor keys (`ESC O A`).
     pub app_cursor: bool,
+    /// Whether the active keyboard layout has an AltGr (ISO Level 3) layer.
+    /// When `true`, Right Alt is AltGr rather than Meta (`ESC`), and
+    /// Ctrl+Left Alt compositions are sent literally instead of `ESC`+ctrl.
+    /// When `false` (e.g. `us`), Right Alt acts as Meta just like Left Alt.
+    pub has_altgr: bool,
 }
 
 impl EncodeOpts {
     pub const fn tty(app_cursor: bool) -> Self {
-        Self { mode: KeyMode::Tty, app_cursor }
+        Self { mode: KeyMode::Tty, app_cursor, has_altgr: false }
     }
 
     pub const fn console(app_cursor: bool) -> Self {
-        Self { mode: KeyMode::Console, app_cursor }
+        Self { mode: KeyMode::Console, app_cursor, has_altgr: false }
+    }
+
+    pub const fn with_altgr(mut self, has_altgr: bool) -> Self {
+        self.has_altgr = has_altgr;
+        self
     }
 }
 
@@ -53,7 +63,7 @@ pub enum TermKey {
 }
 
 /// Convert a desktop `KeyEvent`'s press fields into a [`TermKey`].
-pub fn from_key_event(code: KeyCode, text: Option<char>, mods: Mods) -> TermKey {
+fn from_key_event(code: KeyCode, text: Option<char>, mods: Mods) -> TermKey {
     match code {
         KeyCode::Return | KeyCode::NumpadEnter => TermKey::Enter { mods },
         KeyCode::Backspace => TermKey::Backspace { mods },
@@ -79,6 +89,12 @@ pub fn encode_key_event(
     encode_key(from_key_event(code, text, mods), opts, out)
 }
 
+/// Whether Alt acts as Meta (`ESC` prefix / xterm modifier +2): Left Alt is
+/// always Meta; Right Alt is Meta only on layouts without an AltGr layer.
+fn is_meta_alt(mods: Mods, has_altgr: bool) -> bool {
+    mods.is_lalt() || (mods.is_ralt() && !has_altgr)
+}
+
 /// Encode `key` into `out`, returning the number of bytes written (`0` for
 /// keys that emit no terminal bytes, such as bare modifiers).
 pub fn encode_key(key: TermKey, opts: EncodeOpts, out: &mut [u8; MAX_KEY_BYTES]) -> usize {
@@ -88,17 +104,17 @@ pub fn encode_key(key: TermKey, opts: EncodeOpts, out: &mut [u8; MAX_KEY_BYTES])
                 KeyMode::Tty => b'\r',
                 KeyMode::Console => b'\n',
             };
-            put_with_alt(out, mods.is_alt(), b)
+            put_with_alt(out, is_meta_alt(mods, opts.has_altgr), b)
         }
         TermKey::Backspace { mods } => {
             let b = match opts.mode {
                 KeyMode::Tty => 0x7f,
                 KeyMode::Console => 0x08,
             };
-            put_with_alt(out, mods.is_alt(), b)
+            put_with_alt(out, is_meta_alt(mods, opts.has_altgr), b)
         }
-        TermKey::Char { ch, mods } => encode_char(ch, mods, opts.mode, out),
-        TermKey::Raw { code, mods } => encode_raw(code, mods, opts.app_cursor, out),
+        TermKey::Char { ch, mods } => encode_char(ch, mods, opts, out),
+        TermKey::Raw { code, mods } => encode_raw(code, mods, opts, out),
     }
 }
 
@@ -113,17 +129,31 @@ fn put_with_alt(out: &mut [u8; MAX_KEY_BYTES], alt: bool, byte: u8) -> usize {
     }
 }
 
-fn encode_char(ch: char, mods: Mods, mode: KeyMode, out: &mut [u8; MAX_KEY_BYTES]) -> usize {
-    // AltGr on non-ASCII layouts produces a composed Unicode character; don't
-    // prepend ESC for that, but do prepend ESC for plain Alt or Ctrl+Alt.
-    let alt = mods.is_alt() && !(mods.is_altgr() && !mods.is_ctrl() && !ch.is_ascii());
+fn encode_char(ch: char, mods: Mods, opts: EncodeOpts, out: &mut [u8; MAX_KEY_BYTES]) -> usize {
+    // On layouts with AltGr, Right Alt (without Ctrl) composes both ASCII
+    // (`@ { [ \ | ~`) and non-ASCII (`é €`) characters with no ESC prefix.
+    // Ctrl+Left Alt also acts as AltGr in pc-keyboard: when it produces a
+    // composed non-control, non-letter character (e.g. `@` on `de`), emit it
+    // literally rather than turning it into `ESC` + `ctrl_byte` (`ESC NUL`).
+    let altgr_ctrl_composed = opts.has_altgr
+        && mods.is_altgr()
+        && mods.is_ctrl()
+        && !((ch as u32) < 0x20 || ch == '\u{7f}' || ch.is_ascii_alphabetic());
+    if altgr_ctrl_composed {
+        let mut tmp = [0u8; 4];
+        let bytes = ch.encode_utf8(&mut tmp).as_bytes();
+        out[..bytes.len()].copy_from_slice(bytes);
+        return bytes.len();
+    }
+
+    let alt = is_meta_alt(mods, opts.has_altgr);
     if mods.is_ctrl() {
         let ctrl = if (ch as u32) < 0x20 || ch == '\u{7f}' { Some(ch as u8) } else { ctrl_byte(ch) };
         if let Some(b) = ctrl {
             return put_with_alt(out, alt, b);
         }
     }
-    let mapped = if mode == KeyMode::Console && ch == '\r' { '\n' } else { ch };
+    let mapped = if opts.mode == KeyMode::Console && ch == '\r' { '\n' } else { ch };
     let mut tmp = [0u8; 4];
     let bytes = mapped.encode_utf8(&mut tmp).as_bytes();
     if alt {
@@ -140,20 +170,20 @@ fn ctrl_byte(ch: char) -> Option<u8> {
     match ch {
         'a'..='z' => Some(ch as u8 - b'a' + 1),
         'A'..='Z' => Some(ch as u8 - b'A' + 1),
-        '@' | ' ' => Some(0x00),
-        '[' => Some(0x1b),
-        '\\' => Some(0x1c),
-        ']' => Some(0x1d),
-        '^' => Some(0x1e),
-        '_' => Some(0x1f),
+        '@' | ' ' | '2' => Some(0x00),
+        '[' | '3' => Some(0x1b),
+        '\\' | '4' => Some(0x1c),
+        ']' | '5' => Some(0x1d),
+        '^' | '6' => Some(0x1e),
+        '_' | '/' | '7' => Some(0x1f),
         '?' => Some(0x7f),
         _ => None,
     }
 }
 
 /// Xterm modifier parameter (`1 + shift + 2*alt + 4*ctrl`), `1` if unmodified.
-fn xterm_mod(mods: Mods) -> u8 {
-    1 + u8::from(mods.is_shifted()) + 2 * u8::from(mods.is_alt()) + 4 * u8::from(mods.is_ctrl())
+fn xterm_mod(mods: Mods, has_altgr: bool) -> u8 {
+    1 + u8::from(mods.is_shifted()) + 2 * u8::from(is_meta_alt(mods, has_altgr)) + 4 * u8::from(mods.is_ctrl())
 }
 
 fn write_csi_final(out: &mut [u8; MAX_KEY_BYTES], prefix: u8, param: u8, final_byte: u8) -> usize {
@@ -188,16 +218,17 @@ fn write_csi_tilde(out: &mut [u8; MAX_KEY_BYTES], code: &[u8], param: u8) -> usi
     n + 1
 }
 
-fn encode_raw(code: KeyCode, mods: Mods, app_cursor: bool, out: &mut [u8; MAX_KEY_BYTES]) -> usize {
-    let param = xterm_mod(mods);
-    let cursor_prefix = if app_cursor { b'O' } else { b'[' };
+fn encode_raw(code: KeyCode, mods: Mods, opts: EncodeOpts, out: &mut [u8; MAX_KEY_BYTES]) -> usize {
+    let param = xterm_mod(mods, opts.has_altgr);
+    let cursor_prefix = if opts.app_cursor { b'O' } else { b'[' };
+    let meta = is_meta_alt(mods, opts.has_altgr);
     match code {
         KeyCode::ArrowUp => write_csi_final(out, cursor_prefix, param, b'A'),
         KeyCode::ArrowDown => write_csi_final(out, cursor_prefix, param, b'B'),
         KeyCode::ArrowRight => write_csi_final(out, cursor_prefix, param, b'C'),
         KeyCode::ArrowLeft => write_csi_final(out, cursor_prefix, param, b'D'),
-        KeyCode::Home => write_csi_final(out, b'[', param, b'H'),
-        KeyCode::End => write_csi_final(out, b'[', param, b'F'),
+        KeyCode::Home => write_csi_final(out, cursor_prefix, param, b'H'),
+        KeyCode::End => write_csi_final(out, cursor_prefix, param, b'F'),
         KeyCode::Insert => write_csi_tilde(out, b"2", param),
         KeyCode::Delete => write_csi_tilde(out, b"3", param),
         KeyCode::PageUp => write_csi_tilde(out, b"5", param),
@@ -214,18 +245,65 @@ fn encode_raw(code: KeyCode, mods: Mods, app_cursor: bool, out: &mut [u8; MAX_KE
         KeyCode::F10 => write_csi_tilde(out, b"21", param),
         KeyCode::F11 => write_csi_tilde(out, b"23", param),
         KeyCode::F12 => write_csi_tilde(out, b"24", param),
-        KeyCode::Escape => put_with_alt(out, mods.is_alt(), 0x1b),
+        KeyCode::Escape => put_with_alt(out, meta, 0x1b),
         KeyCode::Tab => {
-            if mods.is_shifted() && !mods.is_alt() && !mods.is_ctrl() {
+            if mods.is_shifted() && !meta && !mods.is_ctrl() {
                 out[..3].copy_from_slice(b"\x1b[Z");
                 3
             } else {
-                put_with_alt(out, mods.is_alt(), b'\t')
+                put_with_alt(out, meta, b'\t')
             }
         }
         _ => 0,
     }
 }
+
+type ModApply = fn(Mods) -> Mods;
+
+const MOD_PREFIXES: &[(&str, ModApply)] = &[
+    ("ctrl+", Mods::with_ctrl),
+    ("c-", Mods::with_ctrl),
+    ("alt+", Mods::with_alt),
+    ("m-", Mods::with_alt),
+    ("shift+", Mods::with_shift),
+    ("s-", Mods::with_shift),
+];
+
+const RAW_KEY_NAMES: &[(&str, KeyCode)] = &[
+    ("escape", KeyCode::Escape),
+    ("esc", KeyCode::Escape),
+    ("tab", KeyCode::Tab),
+    ("up", KeyCode::ArrowUp),
+    ("arrowup", KeyCode::ArrowUp),
+    ("down", KeyCode::ArrowDown),
+    ("arrowdown", KeyCode::ArrowDown),
+    ("left", KeyCode::ArrowLeft),
+    ("arrowleft", KeyCode::ArrowLeft),
+    ("right", KeyCode::ArrowRight),
+    ("arrowright", KeyCode::ArrowRight),
+    ("home", KeyCode::Home),
+    ("end", KeyCode::End),
+    ("insert", KeyCode::Insert),
+    ("ins", KeyCode::Insert),
+    ("delete", KeyCode::Delete),
+    ("del", KeyCode::Delete),
+    ("pageup", KeyCode::PageUp),
+    ("pgup", KeyCode::PageUp),
+    ("pagedown", KeyCode::PageDown),
+    ("pgdn", KeyCode::PageDown),
+    ("f1", KeyCode::F1),
+    ("f2", KeyCode::F2),
+    ("f3", KeyCode::F3),
+    ("f4", KeyCode::F4),
+    ("f5", KeyCode::F5),
+    ("f6", KeyCode::F6),
+    ("f7", KeyCode::F7),
+    ("f8", KeyCode::F8),
+    ("f9", KeyCode::F9),
+    ("f10", KeyCode::F10),
+    ("f11", KeyCode::F11),
+    ("f12", KeyCode::F12),
+];
 
 /// Parse an automation `key <name>` argument (such as `Enter`, `Escape`,
 /// `Up`, `F5`, `Ctrl+c`, `Alt+x`, `Shift+Tab`) into a [`TermKey`].
@@ -235,28 +313,18 @@ pub fn parse_key_name(name: &str) -> Option<TermKey> {
     }
     let mut rest = name;
     let mut mods = Mods::NONE;
-    loop {
-        if let Some(after) = strip_prefix_ci(rest, "ctrl+").or_else(|| strip_prefix_ci(rest, "c-")) {
-            if after.is_empty() {
-                break;
+    'mods: loop {
+        for &(prefix, apply) in MOD_PREFIXES {
+            if let Some(after) = strip_prefix_ci(rest, prefix) {
+                if after.is_empty() {
+                    break 'mods;
+                }
+                mods = apply(mods);
+                rest = after;
+                continue 'mods;
             }
-            mods = mods.with_ctrl();
-            rest = after;
-        } else if let Some(after) = strip_prefix_ci(rest, "alt+").or_else(|| strip_prefix_ci(rest, "m-")) {
-            if after.is_empty() {
-                break;
-            }
-            mods = mods.with_alt();
-            rest = after;
-        } else if let Some(after) = strip_prefix_ci(rest, "shift+").or_else(|| strip_prefix_ci(rest, "s-")) {
-            if after.is_empty() {
-                break;
-            }
-            mods = mods.with_shift();
-            rest = after;
-        } else {
-            break;
         }
+        break;
     }
 
     if eq_ci(rest, "enter") || eq_ci(rest, "return") {
@@ -269,59 +337,7 @@ pub fn parse_key_name(name: &str) -> Option<TermKey> {
         return Some(TermKey::Char { ch: ' ', mods });
     }
 
-    let raw = if eq_ci(rest, "escape") || eq_ci(rest, "esc") {
-        Some(KeyCode::Escape)
-    } else if eq_ci(rest, "tab") {
-        Some(KeyCode::Tab)
-    } else if eq_ci(rest, "up") || eq_ci(rest, "arrowup") {
-        Some(KeyCode::ArrowUp)
-    } else if eq_ci(rest, "down") || eq_ci(rest, "arrowdown") {
-        Some(KeyCode::ArrowDown)
-    } else if eq_ci(rest, "left") || eq_ci(rest, "arrowleft") {
-        Some(KeyCode::ArrowLeft)
-    } else if eq_ci(rest, "right") || eq_ci(rest, "arrowright") {
-        Some(KeyCode::ArrowRight)
-    } else if eq_ci(rest, "home") {
-        Some(KeyCode::Home)
-    } else if eq_ci(rest, "end") {
-        Some(KeyCode::End)
-    } else if eq_ci(rest, "insert") || eq_ci(rest, "ins") {
-        Some(KeyCode::Insert)
-    } else if eq_ci(rest, "delete") || eq_ci(rest, "del") {
-        Some(KeyCode::Delete)
-    } else if eq_ci(rest, "pageup") || eq_ci(rest, "pgup") {
-        Some(KeyCode::PageUp)
-    } else if eq_ci(rest, "pagedown") || eq_ci(rest, "pgdn") {
-        Some(KeyCode::PageDown)
-    } else if eq_ci(rest, "f1") {
-        Some(KeyCode::F1)
-    } else if eq_ci(rest, "f2") {
-        Some(KeyCode::F2)
-    } else if eq_ci(rest, "f3") {
-        Some(KeyCode::F3)
-    } else if eq_ci(rest, "f4") {
-        Some(KeyCode::F4)
-    } else if eq_ci(rest, "f5") {
-        Some(KeyCode::F5)
-    } else if eq_ci(rest, "f6") {
-        Some(KeyCode::F6)
-    } else if eq_ci(rest, "f7") {
-        Some(KeyCode::F7)
-    } else if eq_ci(rest, "f8") {
-        Some(KeyCode::F8)
-    } else if eq_ci(rest, "f9") {
-        Some(KeyCode::F9)
-    } else if eq_ci(rest, "f10") {
-        Some(KeyCode::F10)
-    } else if eq_ci(rest, "f11") {
-        Some(KeyCode::F11)
-    } else if eq_ci(rest, "f12") {
-        Some(KeyCode::F12)
-    } else {
-        None
-    };
-
-    if let Some(code) = raw {
+    if let Some(&(_, code)) = RAW_KEY_NAMES.iter().find(|&&(key, _)| eq_ci(rest, key)) {
         return Some(TermKey::Raw { code, mods });
     }
 

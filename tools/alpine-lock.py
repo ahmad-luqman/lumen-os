@@ -808,7 +808,7 @@ HANDLED_SCRIPTS: dict[tuple[str, str, str], str] = {
         "bash",
         ".post-install",
         "8d3f6002c8da057110c04bb8e823d2a90e555df1cec438833cd1768ef293bbf8",
-    ): "only runs `add-shell /bin/bash`; nothing in the image reads /etc/shells (no chsh or login) (#652)",
+    ): "only runs `add-shell /bin/bash`; busybox `su` checks /etc/shells for non-root users, which nothing Lumen runs invokes (#652)",
     (
         "bash",
         ".post-upgrade",

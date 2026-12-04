@@ -284,10 +284,10 @@ fn read_tty(file: &KernelFile, user_buf: u64, count: u64) -> Result<u64, u32> {
         return tty.read(user_buf, count, file.is_nonblock());
     }
     let io = current_io();
-    if count != 0 && file.is_nonblock() && !process::stdin_ready(io.clone()) {
+    if count != 0 && file.is_nonblock() && !process::stdin_ready(&io) {
         return Err(errno::EAGAIN);
     }
-    read_into_user(io, user_buf, count).map(|n| n as u64)
+    read_into_user(&io, user_buf, count).map(|n| n as u64)
 }
 
 /// Read one 8-byte `u64` from an `eventfd` or `timerfd` into `user_buf`.
@@ -404,7 +404,7 @@ fn write(fd: Fd, buf: UserPtr, count: u64) -> Result<u64, u32> {
         return tty.write(buf.addr(), count, file.is_nonblock());
     }
     if file.inode().is_tty() {
-        return write_from_user(current_io(), buf.addr(), count).map(|n| n as u64);
+        return write_from_user(&current_io(), buf.addr(), count).map(|n| n as u64);
     }
     if let WriteShape::SingleShot { max } = file.inode().write_shape() {
         let n = write_single_shot(&file, buf.addr(), count, max)?;
@@ -847,7 +847,7 @@ pub(super) fn writev_file(file: &process::IoFile, iov: UserPtr, iovcnt: u64) -> 
         let want = span.len.min(room as u64);
         let wrote = match tty {
             _ if file.tty().is_some() => file.tty().unwrap().write(span.base, want, file.is_nonblock()),
-            Some(ref io) => write_from_user(io.clone(), span.base, want).map(|n| n as u64),
+            Some(ref io) => write_from_user(io, span.base, want).map(|n| n as u64),
             None => write_file_checked(file, span.base, want as usize, room),
         };
         match wrote {
@@ -1243,7 +1243,7 @@ crate::ktest!(
             with_current_console(|c| c.io = ConsoleIo::Serial);
             copy_to_user(int_at, &1i32.to_le_bytes()).map_err(|_| "copy the int")?;
             let set = sys_ioctl(at::reg(0), ioctl::FIONBIO, int_at);
-            let pending = process::stdin_ready(ConsoleIo::Serial);
+            let pending = process::stdin_ready(&ConsoleIo::Serial);
             let read = sys_read(at::reg(0), at::reg(process::KTEST_USER_VA + 2048), 4);
             with_current_console(|c| c.io = io);
             kassert_eq!(set, 0);

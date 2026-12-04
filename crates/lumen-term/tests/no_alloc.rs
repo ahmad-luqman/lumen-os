@@ -65,6 +65,8 @@ fn writing_never_allocates() {
         input.push(0xff); // invalid UTF-8
     }
     let mut t = lumen_term::Terminal::new(80, 25, 200);
+    // Prepare resize buffers outside the counted window (as `termwin::apply_pty_resize` does).
+    let resize_bufs = lumen_term::Terminal::prepare_resize(100, 30, 200);
     COUNTING.with(|c| c.set(true));
     let before = ALLOCATIONS.load(Ordering::Relaxed);
     for chunk in input.chunks(7) {
@@ -76,9 +78,12 @@ fn writing_never_allocates() {
     t.write(b"\x1b[?1h\x1b[6n\x1b[5n\x1b[c\x1b[>c\x1b[?1l");
     let mut replies = [0u8; 64];
     let _ = t.take_replies(&mut replies);
+    let old_bufs = t.apply_resize(resize_bufs);
     t.write(b"\x1b[2J\x1b[3J\x1bc");
     let after = ALLOCATIONS.load(Ordering::Relaxed);
     COUNTING.with(|c| c.set(false));
-    assert_eq!(after - before, 0, "writing allocated {} times", after - before);
+    drop(old_bufs);
+    assert_eq!(after - before, 0, "writing/apply_resize allocated {} times", after - before);
+    assert_eq!((t.cols(), t.rows()), (100, 30));
     assert_eq!(t.scrollback_len(), 0);
 }

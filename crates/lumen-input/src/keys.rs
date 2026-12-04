@@ -101,6 +101,16 @@ impl Mods {
         self.has(Self::LCTRL | Self::RCTRL)
     }
 
+    /// Left Alt held.
+    pub const fn is_lalt(self) -> bool {
+        self.has(Self::LALT)
+    }
+
+    /// Right Alt (AltGr on ISO layouts) held.
+    pub const fn is_ralt(self) -> bool {
+        self.has(Self::RALT)
+    }
+
     /// Either Alt held.
     pub const fn is_alt(self) -> bool {
         self.has(Self::LALT | Self::RALT)
@@ -133,6 +143,11 @@ impl Mods {
     /// With left Alt held too.
     pub const fn with_alt(self) -> Mods {
         Mods(self.0 | Self::LALT)
+    }
+
+    /// With right Alt (AltGr) held too.
+    pub const fn with_ralt(self) -> Mods {
+        Mods(self.0 | Self::RALT)
     }
 
     /// With Num Lock on too.
@@ -612,7 +627,10 @@ mod tests {
         let n = Mods::NONE;
         assert!(n.with_shift().is_shifted() && !n.with_shift().is_ctrl());
         assert!(n.with_ctrl().is_ctrl() && !n.with_ctrl().is_alt());
-        assert!(n.with_alt().is_alt() && !n.with_alt().is_altgr());
+        assert!(n.with_alt().is_alt() && n.with_alt().is_lalt() && !n.with_alt().is_ralt() && !n.with_alt().is_altgr());
+        assert!(
+            n.with_ralt().is_alt() && !n.with_ralt().is_lalt() && n.with_ralt().is_ralt() && n.with_ralt().is_altgr()
+        );
         assert!(n.with_numlock().numlock() && !n.with_numlock().is_shifted());
         // The same bits as pc-keyboard's left keys.
         let m = Modifiers { lshift: true, lctrl: true, numlock: true, ..Default::default() };

@@ -143,6 +143,8 @@ struct Grid {
     /// Pending terminal replies (DSR/DA), fixed-size so `write` never allocates.
     replies: [u8; REPLY_CAP],
     reply_len: usize,
+    /// Replies dropped because `replies` had no room.
+    replies_dropped: u64,
     /// Rows of the view changed since the renderer last took them.
     dirty: Vec<bool>,
     scroll: Option<Scroll>,
@@ -185,6 +187,7 @@ impl Grid {
             application_cursor: false,
             replies: [0; REPLY_CAP],
             reply_len: 0,
+            replies_dropped: 0,
             dirty: vec![true; rows],
             scroll: None,
         };
@@ -279,20 +282,7 @@ impl Grid {
     /// Blank any half of a wide character left alone on `row` (by erasing,
     /// inserting, deleting or overwriting cells).
     fn fix_wide(&mut self, row: usize) {
-        let r = self.row_mut(row);
-        for c in 0..r.len() {
-            let cell = r[c];
-            let lone = if cell.flags.contains(Flags::WIDE) {
-                !r.get(c + 1).is_some_and(|n| n.flags.contains(Flags::SPACER))
-            } else if cell.flags.contains(Flags::SPACER) {
-                c == 0 || !r[c - 1].flags.contains(Flags::WIDE)
-            } else {
-                false
-            };
-            if lone {
-                r[c] = Cell::blank(cell.bg);
-            }
-        }
+        fix_wide_slice(self.row_mut(row));
     }
 
     /// Erase `cols` of `row` (clamped to the line).
@@ -461,12 +451,14 @@ impl Grid {
     }
 
     /// Queue a terminal reply (`ESC[...R`, `ESC[?1;2c`, etc.) without
-    /// allocating; drops the whole reply if the fixed buffer has no room so
-    /// partial escape sequences are never emitted.
+    /// allocating; drops the whole reply and counts it if the fixed buffer has
+    /// no room so partial escape sequences are never emitted.
     fn push_reply(&mut self, bytes: &[u8]) {
         if bytes.len() <= REPLY_CAP - self.reply_len {
             self.replies[self.reply_len..self.reply_len + bytes.len()].copy_from_slice(bytes);
             self.reply_len += bytes.len();
+        } else {
+            self.replies_dropped += 1;
         }
     }
 
@@ -936,9 +928,9 @@ impl Terminal {
         self.grid.application_cursor
     }
 
-    /// Whether any DSR/DA reply bytes are queued for the program.
-    pub fn has_replies(&self) -> bool {
-        self.grid.reply_len > 0
+    /// Number of DSR/DA replies dropped because the fixed reply buffer was full.
+    pub fn replies_dropped(&self) -> u64 {
+        self.grid.replies_dropped
     }
 
     /// Drain queued DSR/DA reply bytes into `dst`, returning how many bytes
@@ -976,8 +968,8 @@ impl Terminal {
     /// without allocating, returning the old buffers for the caller to drop
     /// outside any lock. Preserves existing screen and scrollback rows
     /// (clamped/padded to the new width), keeps the cursor row visible when
-    /// shrinking vertically, resets the scroll region and view offset, and
-    /// marks every row dirty.
+    /// shrinking vertically, resets the scroll region, tab stops, and view
+    /// offset, and marks every row dirty.
     pub fn apply_resize(&mut self, mut bufs: ResizeBuffers) -> ResizeBuffers {
         let g = &mut self.grid;
         let new_cols = bufs.cols;
@@ -1050,13 +1042,34 @@ impl Terminal {
         g.touch_all();
         bufs
     }
+}
 
-    /// Resize the terminal to `cols` x `rows` (allocating new buffers).
-    pub fn resize(&mut self, cols: usize, rows: usize) {
-        let bufs = Self::prepare_resize(cols, rows, self.grid.capacity);
-        let old = self.apply_resize(bufs);
-        drop(old);
+/// Join visible terminal rows with `\n`, capped at `cap` bytes on a UTF-8 char
+/// boundary (never splitting a multibyte character).
+pub fn join_rows_capped<S: AsRef<str>>(rows: &[S], cap: usize) -> alloc::string::String {
+    let total = rows.iter().map(|r| r.as_ref().len()).sum::<usize>() + rows.len().saturating_sub(1);
+    let mut out = alloc::string::String::with_capacity(total.min(cap));
+    for (i, row) in rows.iter().enumerate() {
+        let row = row.as_ref();
+        if i > 0 {
+            if out.len() >= cap {
+                break;
+            }
+            out.push('\n');
+        }
+        let rem = cap.saturating_sub(out.len());
+        if row.len() <= rem {
+            out.push_str(row);
+        } else {
+            let mut cut = rem;
+            while cut > 0 && !row.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&row[..cut]);
+            break;
+        }
     }
+    out
 }
 
 #[cfg(test)]
