@@ -24,6 +24,14 @@ pub(super) struct WaitResult {
 }
 
 impl ProcTable {
+    /// `commit_creds` clears every thread's parent-death signal in Lumen.
+    pub(super) fn clear_pdeath_signals(&self, process: &Process) {
+        for thread in self.threads.values().filter(|t| core::ptr::eq(t.process().as_ref(), process)) {
+            thread.set_pdeath_signal(None);
+        }
+        process.set_exited_leader_pdeath(None);
+    }
+
     pub(super) fn with_tty_processes<R>(
         &mut self,
         f: impl FnOnce(&mut ProcTree, &BTreeMap<u32, Arc<Process>>) -> R,
@@ -77,7 +85,9 @@ impl ProcTable {
         let matches = |tid: u32, pid: u32| match which {
             0 => tid == if who == 0 { caller.tid() } else { who as u32 },
             1 => self.tree.getpgid(caller.process().pid(), pid as i32).ok() == Some(group as u32),
-            _ => who == 0,
+            _ => self.procs.get(&pid).is_some_and(|p| {
+                p.creds().uids().real == if who == 0 { caller.process().creds().uids().real } else { who as u32 }
+            }),
         };
         let mut best = None;
         for (&tid, thread) in &self.threads {
@@ -85,6 +95,19 @@ impl ProcTable {
                 && let Some(kernel) = thread.scheduler_thread()
             {
                 if let Some(nice) = nice {
+                    let c = caller.process().creds();
+                    let target = thread.process().creds();
+                    if !c.capable(lumen_cred::CAP_SYS_NICE) {
+                        if c.uids().effective != target.uids().real && c.uids().effective != target.uids().effective {
+                            return Err(errno::EPERM);
+                        }
+                        if nice.clamp(-20, 19) < i32::from(kernel.nice())
+                            && (20 - nice.clamp(-20, 19)) as u64
+                                > thread.process().signal.lock().rlimits.get(RlimitKind::Nice).soft()
+                        {
+                            return Err(errno::EACCES);
+                        }
+                    }
                     kernel.set_nice(nice);
                 }
                 let value = (20 - i32::from(kernel.nice())) as u64;
@@ -96,6 +119,21 @@ impl ProcTable {
         for (&pid, process) in &self.procs {
             if !matches(pid, pid) {
                 continue;
+            }
+            if let Some(nice) = nice {
+                let c = caller.process().creds();
+                let target = process.creds();
+                if !c.capable(lumen_cred::CAP_SYS_NICE) {
+                    if c.uids().effective != target.uids().real && c.uids().effective != target.uids().effective {
+                        return Err(errno::EPERM);
+                    }
+                    let limit = process.signal.lock().rlimits.get(RlimitKind::Nice).soft();
+                    if process.exited_leader_nice.lock().is_some_and(|old| nice.clamp(-20, 19) < i32::from(old))
+                        && (20 - nice.clamp(-20, 19)) as u64 > limit
+                    {
+                        return Err(errno::EACCES);
+                    }
+                }
             }
             let mut retained = process.exited_leader_nice.lock();
             if let Some(value) = retained.as_mut() {
@@ -579,6 +617,21 @@ impl ProcTable {
         }
         rows.into_values().collect()
     }
+    /// Linux `kill_ok_by_cred` and the session-local SIGCONT exception.
+    fn signal_permission(&self, target: &Process, info: Option<SigInfo>) -> Result<(), u32> {
+        let Some(thread) = try_current_thread() else {
+            return Ok(());
+        };
+        let caller = thread.process();
+        let cont = info.is_some_and(|i| i.signal() == Signal::CONT)
+            && self.tree.getsid(caller.pid(), 0).ok() == self.tree.getsid(caller.pid(), target.pid() as i32).ok();
+        if caller.creds().may_signal(&target.creds(), caller.pid() == target.pid(), cont) {
+            Ok(())
+        } else {
+            Err(errno::EPERM)
+        }
+    }
+
     pub(super) fn send_thread(
         &mut self,
         tgid: Option<u32>,
@@ -590,7 +643,9 @@ impl ProcTable {
         if tgid.is_some_and(|pid| pid != t.process().pid()) {
             return Err(errno::ESRCH);
         }
-        if let Some(info) = info? {
+        let info = info?;
+        self.signal_permission(t.process(), info)?;
+        if let Some(info) = info {
             self.send_to(t.process(), Some(tid), info, sender)?;
         }
         Ok(())
@@ -604,7 +659,9 @@ impl ProcTable {
     ) -> Result<(), u32> {
         if pid > 0 {
             let process = self.procs.get(&(pid as u32)).cloned().ok_or(errno::ESRCH)?;
-            if let Some(info) = info? {
+            let info = info?;
+            self.signal_permission(&process, info)?;
+            if let Some(info) = info {
                 self.send_to(&process, None, info, sender)?;
             }
             return Ok(());
@@ -621,12 +678,17 @@ impl ProcTable {
         if targets.is_empty() {
             return Err(errno::ESRCH);
         }
-        if let Some(info) = info? {
-            for process in targets {
-                self.send_to(&process, None, info, sender)?;
+        let info = info?;
+        let mut allowed = false;
+        for process in targets {
+            if self.signal_permission(&process, info).is_ok() {
+                allowed = true;
+                if let Some(info) = info {
+                    self.send_to(&process, None, info, sender)?;
+                }
             }
         }
-        Ok(())
+        if allowed { Ok(()) } else { Err(errno::EPERM) }
     }
 
     /// Send one thread-directed SI_KERNEL SIGKILL to the first live thread

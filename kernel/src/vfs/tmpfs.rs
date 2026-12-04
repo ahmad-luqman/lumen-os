@@ -942,6 +942,9 @@ impl TmpfsInode {
         if self.inode_type != InodeType::File {
             return Err(VfsError::Inval);
         }
+        if !buf.is_empty() {
+            super::cred::remove_privs(self)?;
+        }
         let mut meta = self.meta.lock();
         let offset = offset.unwrap_or(meta.size);
         if buf.is_empty() {
@@ -1673,6 +1676,7 @@ impl VfsInode for TmpfsInode {
     }
 
     fn truncate(&self, new_size: u64) -> Result<(), VfsError> {
+        super::cred::remove_privs(self)?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }

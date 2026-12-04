@@ -9947,7 +9947,7 @@ Each lane keeps its own lines in section 9 current.
   auxiliary vector (`AT_PHDR` = mapped user VA `load_bias + PT_PHDR.p_vaddr` or
   `load_bias + seg.p_vaddr + (e_phoff - seg.p_offset)` in the `PT_LOAD`
   covering `e_phoff`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ = 4096`, `AT_ENTRY`,
-  `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID`, `AT_SECURE = 0`, `AT_CLKTCK = 100`,
+  `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID` from exec credentials, `AT_SECURE` from S1’s secure-exec transform (#653), `AT_CLKTCK = 100`,
   `AT_EXECFN`, `AT_RANDOM`, `AT_NULL`; `AT_BASE` is omitted or 0 for static
   PIE), `envp` pointers + null, `argv` pointers + null, and `argc` at `[rsp]`.
 - **M6 scope for `busybox ash`:** M6 runs embedded/test static `musl` binaries
@@ -10412,7 +10412,7 @@ this order, each `-EINVAL`:
 | `CLONE_CHILD_SETTID` | the child's tid written to `child_tid` in the child's memory by the child itself, with no lock held, before it first returns to user mode (a fault ignored, as Linux's `schedule_tail`) |
 | `CLONE_CHILD_CLEARTID` | `clear_child_tid = child_tid` |
 | `CLONE_SYSVSEM`, `CLONE_DETACHED`, `CLONE_IO`, `CLONE_PTRACE`, `CLONE_UNTRACED` | accepted, no effect (no System V semaphores, no ptrace; `CLONE_DETACHED` is ignored by Linux's `clone` too) |
-| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `-EINVAL` (not modelled by lumen-proc; no pidfds; namespaces are M11's) |
+| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `CLONE_NEWUSER` creates S1’s unmapped child user namespace; `CLONE_NEWCGROUP` is a privileged no-op. Other namespace flags check initial-namespace `CAP_SYS_ADMIN` first (`-EPERM`), then return `-EINVAL` until built; `CLONE_PARENT`/`CLONE_PIDFD` remain `-EINVAL` (#653). |
 | `CLONE_CLEAR_SIGHAND`, `CLONE_INTO_CGROUP` | `clone3`-only flags above bit 31; they cannot reach legacy `clone` after its 32-bit mask (`clone3` stays `-ENOSYS`) |
 
 The census (#337) saw exactly two flag sets: `0x4111` (`posix_spawn`'s

@@ -1868,6 +1868,9 @@ impl Ext4Inode {
             page_cache::maybe_reclaim_ext4_pages();
         }
 
+        if !buf.is_empty() {
+            super::cred::remove_privs(self)?;
+        }
         let mut meta = self.meta.lock();
         let detached = self.is_detached();
         if !detached && meta.nlink == 0 {
@@ -5260,6 +5263,7 @@ impl VfsInode for Ext4Inode {
     }
 
     fn truncate(&self, new_size: u64) -> Result<(), VfsError> {
+        super::cred::remove_privs(self)?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }

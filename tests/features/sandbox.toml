@@ -1,0 +1,45 @@
+# M11 S1: credentials, capabilities, and the unmapped user namespace (#653).
+[[feature]]
+name = "Credential transitions and fixed-seed capability invariant"
+milestone = "M11"
+tests = ["cargo:lumen-cred"]
+
+[[feature]]
+name = "Credential commit ordering, concurrent updates, and credential prctls"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::linux::syscall::cred::tests::credentials_commit_dumpable_and_all_pdeath_signals",
+    "ktest:lumen_kernel::linux::syscall::cred::tests::credentials_compare_and_swap_retries_racing_threads",
+    "ktest:lumen_kernel::linux::syscall::cred::tests::credentials_prctl_validates_and_never_raises_ambient",
+]
+
+[[feature]]
+name = "Exec credentials, auxiliary vector, and write-time set-ID removal"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::linux::exec::credentials_exec_transitions_and_auxv",
+    "ktest:lumen_kernel::mm::user_vm::credentials_file_remove_privs_write_truncate_and_shared_store",
+]
+
+[[feature]]
+name = "Minimal user namespaces and ptrace permission checks"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::linux::syscall::cred::tests::credentials_child_namespace_ids_caps_and_net_admin",
+    "ktest:lumen_kernel::linux::syscall::cred::tests::credentials_ptrace_thread_group_subset_and_child_root",
+]
+
+[[feature]]
+name = "Sandbox uid, capability confinement, set-ID control, and ambient exec"
+milestone = "M11"
+tests = ["scenario:test_sandbox::test_sandbox_drops_capabilities_and_uid"]
+
+[[feature]]
+name = "Mount restrictions and writable mapping references"
+milestone = "M11"
+tests = ["cargo:lumen-vfs", "ktest:lumen_kernel::mm::user_vm::credentials_mount_noexec_and_mapping_write_reference"]
+
+[[feature]]
+name = "Deterministic set-user-ID-root probe staging"
+milestone = "M11"
+tests = ["harness:test_rootfs::test_ext4_image_metadata_overrides_preserve_setid_root"]

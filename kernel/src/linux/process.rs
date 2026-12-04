@@ -57,7 +57,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use log::{info, warn};
 use lumen_proc::{ExitAction, ExitError, ExitStatus, INIT_PID, ProcState, ProcTree, RekeyCursor, RusageSlot};
@@ -785,9 +785,10 @@ pub struct Process {
     /// The executable's canonical byte path for `/proc/<pid>/exe`, when known.
     /// A snapshot: subsequent renames can leave it stale.
     exe_path: SpinLock<Option<Arc<[u8]>>>,
-    /// Supplementary group IDs (`getgroups`/`setgroups`; level-10c leaf,
-    /// immutable ascending-sorted slice shared across `fork`, kept across `execve`).
-    groups: SpinLock<Groups>,
+    /// Immutable credentials; level-10c leaf, never held while allocating.
+    creds: SpinLock<Arc<lumen_cred::Creds>>,
+    pub(crate) no_new_privs: AtomicBool,
+    pub(crate) dumpable: AtomicU8,
     /// Its `RusageSlot`'s value in `PROCS`' tree.
     usage_slot: u64,
     dead_ticks: [AtomicU64; 2],
@@ -828,26 +829,17 @@ pub struct Process {
     vfork_done: SpinLock<Option<Arc<VforkDone>>>,
 }
 
-/// Immutable, ascending-sorted supplementary group list. Cloning is an `Arc`
-/// refcount bump (no allocation under `Process::groups`'s `SpinLock` or on
-/// `fork`).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Groups(Arc<[u32]>);
-
-impl Groups {
-    /// Create an ascending-sorted group list from `gids` (the sole constructor).
-    pub fn new(mut gids: Vec<u32>) -> Self {
-        gids.sort_unstable();
-        Self(Arc::from(gids))
+/// Shared immutable initial credentials for PID 1, fresh processes and kernel
+/// VFS callers. This leaf never allocates or drops the last Arc under its lock.
+pub(crate) fn initial_creds() -> Arc<lumen_cred::Creds> {
+    static INITIAL: SpinLock<Option<Arc<lumen_cred::Creds>>> = SpinLock::new(None);
+    if let Some(creds) = INITIAL.lock().as_ref() {
+        return creds.clone();
     }
-}
-
-impl core::ops::Deref for Groups {
-    type Target = [u32];
-
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+    let candidate = Arc::new(lumen_cred::Creds::root());
+    let creds = INITIAL.lock().get_or_insert_with(|| candidate.clone()).clone();
+    drop(candidate);
+    creds
 }
 
 impl Process {
@@ -870,7 +862,9 @@ impl Process {
             signal: SpinLock::new(signal),
             rlimit_as_soft,
             exe_path: SpinLock::new(exe_path),
-            groups: SpinLock::new(Groups::new(Vec::new())),
+            creds: SpinLock::new(initial_creds()),
+            no_new_privs: AtomicBool::new(false),
+            dumpable: AtomicU8::new(1),
             usage_slot: NEXT_USAGE_SLOT.fetch_add(1, Ordering::Relaxed),
             dead_ticks: [const { AtomicU64::new(0) }; 2],
             children_ticks: [const { AtomicU64::new(0) }; 2],
@@ -972,16 +966,73 @@ impl Process {
         soft as usize
     }
 
-    /// Snapshot the process's supplementary group IDs (refcount bump only).
-    pub fn groups(&self) -> Groups {
-        self.groups.lock().clone()
+    /// A credential snapshot, usable only after the leaf guard is released.
+    pub fn creds(&self) -> Arc<lumen_cred::Creds> {
+        self.creds.lock().clone()
     }
 
-    /// Replace the process's supplementary group IDs, dropping the previous
-    /// list after releasing the lock.
-    pub fn set_groups(&self, groups: Groups) {
-        let old = core::mem::replace(&mut *self.groups.lock(), groups);
+    /// Linux v6.12 `kernel/cred.c:commit_creds`, with process-wide credentials.
+    /// Computation and allocation happen outside the leaf; failed comparisons
+    /// retry the entire transition so concurrent changes cannot be lost.
+    pub fn update_creds<R>(
+        &self,
+        mut change: impl FnMut(&lumen_cred::Creds) -> Result<(lumen_cred::Creds, R), u32>,
+    ) -> Result<R, u32> {
+        loop {
+            let old = self.creds();
+            let (new, result) = change(&old)?;
+            let reset = old.commit_resets_dumpable(&new);
+            let new = Arc::new(new);
+            let retired = {
+                let mut slot = self.creds.lock();
+                if !Arc::ptr_eq(&slot, &old) {
+                    drop(slot);
+                    continue;
+                }
+                if reset {
+                    self.dumpable.store(0, Ordering::Release);
+                }
+                core::mem::replace(&mut *slot, new)
+            };
+            drop(retired);
+            if reset {
+                self.clear_pdeath_signals();
+            }
+            return Ok(result);
+        }
+    }
+
+    /// Clear all live threads and a retained leader only after credential publication.
+    pub fn clear_pdeath_signals(&self) {
+        PROCS.lock().clear_pdeath_signals(self);
+    }
+
+    pub fn groups(&self) -> lumen_cred::Groups {
+        self.creds().groups()
+    }
+
+    pub fn has_extra_threads(&self) -> bool {
+        PROCS.lock().has_extra_threads(self.pid())
+    }
+
+    pub fn prepare_unshare_fs(&self) -> Result<Arc<FsState>, u32> {
+        let fs = self.fs.lock().clone().expect("live fs");
+        Ok(Arc::new(fs.fork_copy().map_err(|e| e.to_errno())?))
+    }
+    pub fn commit_unshare_fs(&self, fs: Arc<FsState>) {
+        let old = self.fs.lock().replace(fs);
         drop(old);
+    }
+
+    pub fn shared_fs(&self) -> bool {
+        self.fs.lock().as_ref().is_some_and(|fs| Arc::strong_count(fs) > 1)
+    }
+
+    /// Linux `ptrace_may_access`: snapshot creds before the Acquire dumpable load.
+    pub fn ptrace_may_access(&self, target: &Self, mode: lumen_cred::PtraceMode) -> bool {
+        let caller = self.creds();
+        let other = target.creds();
+        caller.ptrace_may_access(&other, mode, self.pid() == target.pid(), target.dumpable.load(Ordering::Acquire) == 1)
     }
 
     /// CPU ticks accumulated by children reaped by this process.
@@ -1160,9 +1211,17 @@ impl Process {
     fn copy_for_fork(parent: &Arc<Self>, flags: u32) -> Result<NewProcess, u32> {
         let console = parent.console.lock().fork_copy();
         let exe = parent.exe_path.lock().clone();
-        let groups = parent.groups();
+        let creds = parent.creds();
+        let creds = if flags & general::CLONE_NEWUSER != 0 {
+            Arc::new(crate::linux::syscall::cred::child_namespace(&creds)?)
+        } else {
+            creds
+        };
         let new = NewProcess::empty(console, parent.allow_test_syscalls, exe);
-        *new.process.groups.lock() = groups;
+        let retired = core::mem::replace(&mut *new.process.creds.lock(), creds);
+        drop(retired);
+        new.process.no_new_privs.store(parent.no_new_privs.load(Ordering::Acquire), Ordering::Release);
+        new.process.dumpable.store(parent.dumpable.load(Ordering::Acquire), Ordering::Release);
         let fs = parent.fs.lock().clone().expect("live process's fs");
         let child_fs =
             if flags & general::CLONE_FS != 0 { fs } else { Arc::new(fs.fork_copy().map_err(|e| e.to_errno())?) };
@@ -1427,7 +1486,7 @@ pub(crate) fn close_range(first: u32, last: u32, flags: CloseRangeFlags) -> Resu
     Ok(())
 }
 
-/// Ktest helper: reserve the replacement before waiting for open reservations.
+/// Reserve the replacement before waiting for outstanding open reservations.
 #[cfg(feature = "ktest")]
 pub fn unshare_current_files() -> Result<(), u32> {
     commit_unshare(prepare_exec_files()?);

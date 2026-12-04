@@ -324,8 +324,13 @@ fn single_span(buf: UserPtr, len: u64) -> Result<UserSpan, u32> {
 }
 
 /// Validate `SCM_CREDENTIALS` pid: any existing process or thread passes
-/// (every Lumen process has root capabilities), else `-ESRCH`.
+/// with CAP_SYS_ADMIN (the caller always passes), else EPERM; absent -> ESRCH.
 fn check_cred_pid(pid: i32) -> Result<(), u32> {
+    if pid != process::current_process().pid() as i32
+        && !process::current_process().creds().capable(lumen_cred::CAP_SYS_ADMIN)
+    {
+        return Err(errno::EPERM);
+    }
     if pid <= 0 {
         return Err(errno::ESRCH);
     }
@@ -383,7 +388,21 @@ fn parse_send_cmsgs(
             }
             SCM_CREDENTIALS => {
                 let ucred = cmsg.decode_creds().map_err(Errno::to_errno)?;
+                let c = process::current_process().creds();
+                if c.user_ns() != lumen_cred::UserNs::Initial {
+                    return Err(errno::EINVAL);
+                }
                 check_cred_pid(ucred.pid)?;
+                if ![c.uids().real, c.uids().effective, c.uids().saved].contains(&ucred.uid)
+                    && !c.capable(lumen_cred::CAP_SETUID)
+                {
+                    return Err(errno::EPERM);
+                }
+                if ![c.gids().real, c.gids().effective, c.gids().saved].contains(&ucred.gid)
+                    && !c.capable(lumen_cred::CAP_SETGID)
+                {
+                    return Err(errno::EPERM);
+                }
                 creds = Some(ucred);
             }
             _ => return Err(errno::EINVAL),

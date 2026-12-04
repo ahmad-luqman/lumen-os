@@ -13,6 +13,75 @@ use crate::fs::{FileSystem, VfsInode};
 use crate::fsnotify::{FsEvent, FsNotifyHooks};
 use crate::types::{DevId, Ino, InodeType};
 
+/// Restrictions and writable descriptions on one mount. Linux v6.12
+/// `fs/namespace.c:mnt_make_readonly` excludes new writers atomically.
+#[derive(Default)]
+pub struct MountPolicy(core::sync::atomic::AtomicU64);
+impl MountPolicy {
+    pub const RDONLY: u64 = 1 << 60;
+    pub const NOSUID: u64 = 1 << 61;
+    pub const NODEV: u64 = 1 << 62;
+    pub const NOEXEC: u64 = 1 << 63;
+    const FLAGS: u64 = Self::RDONLY | Self::NOSUID | Self::NODEV | Self::NOEXEC;
+    pub fn flags(&self) -> u64 {
+        self.0.load(core::sync::atomic::Ordering::Acquire) & Self::FLAGS
+    }
+    pub fn set_flags(&self, flags: u64) -> Result<(), VfsError> {
+        if flags & !Self::FLAGS != 0 {
+            return Err(VfsError::Inval);
+        }
+        self.0
+            .try_update(core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire, |old| {
+                let writers = old & !Self::FLAGS;
+                if flags & Self::RDONLY != 0 && writers != 0 { None } else { Some(writers | flags) }
+            })
+            .map(|_| ())
+            .map_err(|_| VfsError::Busy)
+    }
+    pub fn writer(self: &Arc<Self>) -> Result<MountWriter, VfsError> {
+        self.0
+            .try_update(core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire, |old| {
+                if old & Self::RDONLY != 0 { None } else { old.checked_add(1) }
+            })
+            .map_err(|_| VfsError::RoFs)?;
+        Ok(MountWriter(self.clone()))
+    }
+}
+pub struct MountWriter(Arc<MountPolicy>);
+impl Clone for MountWriter {
+    fn clone(&self) -> Self {
+        self.0.writer().expect("existing writer excludes readonly remount")
+    }
+}
+impl Drop for MountWriter {
+    fn drop(&mut self) {
+        self.0.0.fetch_sub(1, core::sync::atomic::Ordering::Release);
+    }
+}
+/// A path on today's single mount of each filesystem. S2 supplies mount
+/// identity separately from the inode when bind mounts become possible.
+pub struct Path<'a> {
+    pub inode: &'a dyn VfsInode,
+    pub mounts: &'a dyn VfsCacheOps,
+}
+impl Path<'_> {
+    fn flag(&self, flag: u64) -> bool {
+        self.mounts.mount_policy(self.inode.dev_id()).is_some_and(|p| p.flags() & flag != 0)
+    }
+    pub fn readonly(&self) -> bool {
+        self.flag(MountPolicy::RDONLY) || self.mounts.fs_read_only(self.inode.dev_id())
+    }
+    pub fn nosuid(&self) -> bool {
+        self.flag(MountPolicy::NOSUID)
+    }
+    pub fn nodev(&self) -> bool {
+        self.flag(MountPolicy::NODEV)
+    }
+    pub fn noexec(&self) -> bool {
+        self.flag(MountPolicy::NOEXEC)
+    }
+}
+
 /// Filesystem references and mount paths copied under Lock 9.
 pub type MountSnapshot = Vec<(Arc<dyn FileSystem>, String)>;
 
@@ -40,6 +109,7 @@ impl MountInfo {
 }
 
 struct MountRecord {
+    policy: Arc<MountPolicy>,
     mount_id: u64,
     fs: Arc<dyn FileSystem>,
     fs_root_ino: Ino,
@@ -90,6 +160,7 @@ impl MountTable {
         }
         let mount_id = self.alloc_mount_id();
         self.root = Some(MountRecord {
+            policy: Arc::new(MountPolicy::default()),
             mount_id,
             fs: Arc::clone(fs),
             fs_root_ino,
@@ -131,6 +202,7 @@ impl MountTable {
         self.mounts.insert(
             mp_key,
             MountRecord {
+                policy: Arc::new(MountPolicy::default()),
                 mount_id,
                 fs: Arc::clone(fs),
                 fs_root_ino,
@@ -164,6 +236,15 @@ impl MountTable {
     /// Return the global root filesystem, if mounted.
     pub fn root_fs(&self) -> Option<Arc<dyn FileSystem>> {
         self.root.as_ref().map(|r| Arc::clone(&r.fs))
+    }
+
+    pub fn policy(&self, dev: DevId) -> Option<Arc<MountPolicy>> {
+        if let Some(root) = &self.root
+            && root.fs.dev_id() == dev
+        {
+            return Some(root.policy.clone());
+        }
+        self.mounts.get(self.dev_to_mp.get(&dev)?).map(|r| r.policy.clone())
     }
 
     /// Look up a mounted filesystem by its `DevId`.
@@ -271,7 +352,24 @@ impl MountTable {
 /// calls them only when the inode was unified with an already cached one,
 /// which a non-cacheable inode never is; `link_at` is safe only because no
 /// writable filesystem has non-cacheable inodes.)
+/// Credential checks run without cache-table locks. Created runs before publication.
+#[derive(Clone, Copy)]
+pub enum Permission<'a> {
+    Access(u8),
+    AccessReal(u8),
+    Created(&'a dyn VfsInode),
+    Delete(&'a dyn VfsInode),
+    Write,
+}
+type PermissionHook = for<'a> fn(&dyn VfsInode, Permission<'a>) -> Result<(), VfsError>;
+
 pub trait VfsCacheOps {
+    fn mount_policy(&self, _dev: DevId) -> Option<Arc<MountPolicy>> {
+        None
+    }
+    fn permission(&self, _inode: &dyn VfsInode, _operation: Permission<'_>) -> Result<(), VfsError> {
+        Ok(())
+    }
     fn root_inode(&self) -> Result<Arc<dyn VfsInode>, VfsError>;
     fn is_global_root(&self, dev: DevId, ino: Ino) -> bool;
     fn mount_at(&self, dev: DevId, ino: Ino) -> Option<Arc<dyn FileSystem>>;
@@ -416,9 +514,15 @@ pub struct VfsTables<F: LockFamily> {
     dentries: F::Lock<DentryCache>,
     inodes: F::Lock<InodeCache>,
     hooks: Option<FsNotifyHooks>,
+    permission: Option<PermissionHook>,
 }
 
 impl<F: LockFamily> VfsTables<F> {
+    pub const fn with_permission(mut self, hook: PermissionHook) -> Self {
+        self.permission = Some(hook);
+        self
+    }
+
     /// Tables over the given locks, which must hold empty tables (seeded
     /// ones would bypass the invariants `mount_root`, `mount` and `umount`
     /// keep across the three, such as the root inode being cached): the way
@@ -431,7 +535,7 @@ impl<F: LockFamily> VfsTables<F> {
         dentries: F::Lock<DentryCache>,
         inodes: F::Lock<InodeCache>,
     ) -> Self {
-        Self { mounts, dentries, inodes, hooks: None }
+        Self { mounts, dentries, inodes, hooks: None, permission: None }
     }
 
     /// Like [`from_locks`](Self::from_locks), installing post-lock filesystem
@@ -442,7 +546,7 @@ impl<F: LockFamily> VfsTables<F> {
         inodes: F::Lock<InodeCache>,
         hooks: FsNotifyHooks,
     ) -> Self {
-        Self { mounts, dentries, inodes, hooks: Some(hooks) }
+        Self { mounts, dentries, inodes, hooks: Some(hooks), permission: None }
     }
 
     /// Empty tables: [`DentryCache::DEFAULT_CAPACITY`] names and
@@ -617,6 +721,13 @@ impl<F: LockFamily> Default for VfsTables<F> {
 
 /// The `Released` rule (#320): [`VfsTables::with_inodes`].
 impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
+    fn mount_policy(&self, dev: DevId) -> Option<Arc<MountPolicy>> {
+        self.mounts.lock().policy(dev)
+    }
+    fn permission(&self, inode: &dyn VfsInode, operation: Permission<'_>) -> Result<(), VfsError> {
+        self.permission.map_or(Ok(()), |hook| hook(inode, operation))
+    }
+
     fn root_inode(&self) -> Result<Arc<dyn VfsInode>, VfsError> {
         let root_fs = self.mounts.lock().root_fs().ok_or(VfsError::NoEnt)?;
         Ok(root_fs.root_inode())
@@ -651,8 +762,11 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         // does before `root_inode()` (`fs_by_dev` still asks the root
         // filesystem's `dev_id()` under it; the struct doc lists what runs
         // under the guards).
-        let fs = self.mounts.lock().fs_by_dev(dev);
-        fs.is_some_and(|fs| fs.read_only())
+        let (fs, policy) = {
+            let mounts = self.mounts.lock();
+            (mounts.fs_by_dev(dev), mounts.policy(dev))
+        };
+        policy.is_some_and(|p| p.flags() & MountPolicy::RDONLY != 0) || fs.is_some_and(|fs| fs.read_only())
     }
 
     fn fs_by_dev(&self, dev: DevId) -> Option<Arc<dyn FileSystem>> {
@@ -893,5 +1007,28 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         if let Some(h) = self.hooks {
             (h.emit)(event);
         }
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    #[test]
+    fn mount_readonly_excludes_writers_and_preserves_restrictions() {
+        let policy = Arc::new(MountPolicy::default());
+        let restrictions = MountPolicy::NOSUID | MountPolicy::NODEV | MountPolicy::NOEXEC;
+        policy.set_flags(restrictions).unwrap();
+        let writer = policy.writer().unwrap();
+        let mapping = writer.clone();
+        assert_eq!(policy.set_flags(restrictions | MountPolicy::RDONLY), Err(VfsError::Busy));
+        drop(writer);
+        assert_eq!(policy.set_flags(MountPolicy::RDONLY), Err(VfsError::Busy));
+        assert_eq!(policy.flags(), restrictions);
+        drop(mapping);
+        policy.set_flags(restrictions | MountPolicy::RDONLY).unwrap();
+        assert!(matches!(policy.writer(), Err(VfsError::RoFs)));
+        assert_eq!(policy.set_flags(1), Err(VfsError::Inval));
+        policy.set_flags(restrictions).unwrap();
+        assert!(policy.writer().is_ok());
     }
 }

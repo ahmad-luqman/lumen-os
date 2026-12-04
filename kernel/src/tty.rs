@@ -636,6 +636,9 @@ impl Tty {
                 if state.hung_up {
                     return Err(errno::EIO);
                 }
+                if arg == 1 && !process::current_process().creds().capable(lumen_cred::CAP_SYS_ADMIN) {
+                    return Err(errno::EPERM);
+                }
                 self.acquire(&mut state, arg == 1)?;
             }
             ioctl::TIOCNOTTY => {

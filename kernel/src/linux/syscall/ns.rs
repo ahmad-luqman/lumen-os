@@ -107,6 +107,9 @@ fn linkat(olddirfd: Dirfd, old: UserPtr, newdirfd: Dirfd, new: UserPtr, flags: A
     let flags = flags.validate(AtFlags::AT_SYMLINK_FOLLOW | AtFlags::AT_EMPTY_PATH).map_err(VfsError::to_errno)?;
     let old = UserPath::copy_in(old, flags.has_empty_path())?;
     let new = UserPath::copy_in(new, false)?;
+    if old.is_empty() && !crate::vfs::cred::current().capable(lumen_cred::CAP_DAC_READ_SEARCH) {
+        return Err(errno::ENOENT);
+    }
     let old_start = at::start_dir(olddirfd, &old)?;
     let new_start = at::start_dir(newdirfd, &new)?;
     Start::link(&old_start, &old, &new_start, &new, flags.has_symlink_follow(), flags.has_empty_path())?;

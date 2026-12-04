@@ -188,11 +188,18 @@ def test_heap_command_reports_usage(boot):
     # singletons (the files and directories under /proc that aren't per pid,
     # previously made anew on each lookup) and the shared state that holds
     # them and the per-pid inode cache. Keep the five-block margin above 174.
+    # M11 S1 (#653), measured over two settled boots on db23dade: 180 live
+    # blocks (174 before), matching the count from the code. The extra blocks
+    # are six MountPolicy Arcs, one each for /, /tmp, /dev, /proc, /dev/pts and
+    # /dev/shm. The shared initial Creds Arc
+    # replaces pid 1's former empty groups Arc; empty groups now use a static
+    # slice and the initial user namespace is inline. Keep the five-block
+    # margin above 180.
     # The rest of the mapped heap is free.
     # (`discovery_keeps_nothing_it_does_not_return` checks that ACPI
     # discovery frees what it doesn't keep.)
     assert heap["base"] == HEAP_BASE, heap
-    assert 0 < heap["live"] <= 179, (
+    assert 0 < heap["live"] <= 185, (
         f"{heap}: nothing kept at boot (did acpi::init fail?), or a leak"
     )
     assert 0 < heap["largest"] <= heap["free"] < heap["mapped"], heap

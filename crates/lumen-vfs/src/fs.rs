@@ -355,6 +355,7 @@ pub fn append_without_end<I: VfsInode + ?Sized>(inode: &I, buf: &[u8]) -> Result
 /// `Drop` performs only an atomic decrement (`dec_open_count`) — never a
 /// sleeping lock.
 pub struct OpenGuard {
+    writer: Option<crate::mount::MountWriter>,
     inode: Arc<dyn VfsInode>,
     released: AtomicBool,
 }
@@ -393,7 +394,7 @@ impl OpenGuard {
     /// Opens go through [`OpenGuard::try_new`] (or `open_inode_guarded`).
     pub fn new_unchecked(inode: Arc<dyn VfsInode>) -> Self {
         inode.inc_open_count();
-        Self { inode, released: AtomicBool::new(false) }
+        Self { inode, writer: None, released: AtomicBool::new(false) }
     }
 
     /// Acquire an open reference on `inode`, then check that the inode
@@ -420,7 +421,7 @@ impl OpenGuard {
     pub(crate) fn try_new_or_refused(inode: Arc<dyn VfsInode>) -> Result<Self, Refused> {
         inode.inc_open_count();
         // On an error `guard` drops and gives the reference back.
-        let guard = Self { inode, released: AtomicBool::new(false) };
+        let guard = Self { inode, writer: None, released: AtomicBool::new(false) };
         let meta = guard.inode.stat().map_err(Refused::Stat)?;
         // `is_detached` after `stat`, never before: a detach sets both under
         // the lock `stat` took, so a zero `nlink` read there comes with its
@@ -432,6 +433,13 @@ impl OpenGuard {
         Ok(guard)
     }
 
+    /// Pin a writable mount through the lifetime of this open reference.
+    pub fn hold_mount_writer(&mut self, env: &dyn crate::mount::VfsCacheOps) -> Result<(), VfsError> {
+        if self.writer.is_none() && self.inode.inode_type() == InodeType::File {
+            self.writer = env.mount_policy(self.inode.dev_id()).map(|p| p.writer()).transpose()?;
+        }
+        Ok(())
+    }
     /// Borrow the guarded inode.
     pub fn inode(&self) -> &Arc<dyn VfsInode> {
         &self.inode
@@ -467,7 +475,9 @@ impl Clone for OpenGuard {
             self.inode.dev_id(),
             self.inode.ino()
         );
-        Self::new_unchecked(Arc::clone(&self.inode))
+        let mut cloned = Self::new_unchecked(Arc::clone(&self.inode));
+        cloned.writer = self.writer.clone();
+        cloned
     }
 }
 

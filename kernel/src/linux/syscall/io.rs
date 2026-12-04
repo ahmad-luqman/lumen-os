@@ -1780,6 +1780,7 @@ fn fallocate(fd: Fd, mode: u32, offset: i64, len: i64) -> Result<u64, u32> {
         _ => return Err(errno::ENODEV),
     }
     super::check_fsize_fallocate(&**file.inode(), mode, offset, len)?;
+    crate::vfs::cred::remove_privs(file.inode().as_ref()).map_err(vfs)?;
     let end = offset.checked_add(len).ok_or(errno::EFBIG)? as u64;
     let any = file.inode().as_any().ok_or(errno::EOPNOTSUPP)?;
     if let Some(inode) = any.downcast_ref::<crate::vfs::tmpfs::TmpfsInode>() {

@@ -6,7 +6,7 @@
 //!   `unix_attach_fds` `net/unix/af_unix.c:1845-1856`):**
 //!   `TOTAL_INFLIGHT` counts every queued descriptor (of any file kind).
 //!   Lumen choices (ARCHITECTURE section 10): a single global count (one uid,
-//!   0), no `CAP_SYS_ADMIN`/`CAP_SYS_RESOURCE` exemption (everyone is root),
+//!   shared by users), with `CAP_SYS_ADMIN`/`CAP_SYS_RESOURCE` exemptions,
 //!   checked in `sendmsg` before socket locks, running one synchronous
 //!   collection before refusing with `-ETOOMANYREFS` if `TOTAL_INFLIGHT` still
 //!   exceeds soft `RLIMIT_NOFILE`.
@@ -574,14 +574,16 @@ fn bump_gc_seq() {
 ///
 /// Lumen choices (ARCHITECTURE sections 8 and 10): checked before peer/socket
 /// state checks; uses a single global `TOTAL_INFLIGHT` count (one uid, 0);
-/// has no `CAP_SYS_ADMIN`/`CAP_SYS_RESOURCE` exemption (everyone is root);
+/// honours `CAP_SYS_ADMIN`/`CAP_SYS_RESOURCE` exemptions;
 /// runs any sticky `GC_PENDING` work first; and when `TOTAL_INFLIGHT` exceeds
 /// soft `RLIMIT_NOFILE`, completes a synchronous collection (with an exclusive
 /// final walk if traffic exhausts `MAX_GC_RESTARTS`) before refusing with
 /// `-ETOOMANYREFS` if the count still exceeds the limit.
 pub fn check_inflight_cap() -> Result<(), u32> {
+    let c = process::current_process().creds();
+    let exempt = c.capable(lumen_cred::CAP_SYS_RESOURCE) || c.capable(lumen_cred::CAP_SYS_ADMIN);
     let limit = process::current_process().nofile_soft();
-    if total_inflight() > limit {
+    if !exempt && total_inflight() > limit {
         collect_sync();
         return if total_inflight() > process::current_process().nofile_soft() {
             Err(errno::ETOOMANYREFS)
@@ -1590,6 +1592,13 @@ mod ktests {
                 .rlimit(RlimitKind::Nofile, Some(Rlimit::new(8, 1024).ok_or("rlimit 8")?))
                 .map_err(|_| "set rlimit 8")?;
 
+            proc.update_creds(|c| {
+                let bits = (1 << lumen_cred::CAP_SYS_RESOURCE) | (1 << lumen_cred::CAP_SYS_ADMIN);
+                c.capset(c.caps().effective & !bits, c.caps().permitted, c.caps().inheritable)
+                    .map(|c| (c, ()))
+                    .map_err(|_| errno::EPERM)
+            })
+            .map_err(|_| "drop inflight exemptions")?;
             // With RLIMIT_NOFILE = 8 and one descriptor a message:
             // sends 1..=9 succeed (count before 9th is 8, not > 8), 10th is -ETOOMANYREFS.
             for i in 1..=9 {

@@ -151,13 +151,15 @@ pub(crate) fn console_file(file: KernelFile, tty: Arc<Tty>) -> Result<KernelFile
 }
 
 fn allocate_master() -> Result<(Arc<PtyInode>, Arc<Tty>), u32> {
+    let owner = super::cred::current().uids().fs;
     let mut slots = SLAVES.lock();
     let number = slots.iter().position(Option::is_none).ok_or(errno::ENOSPC)?;
     let tty = Tty::new(number as u32)?;
     let ino = NEXT_INO.fetch_add(2, Ordering::Relaxed);
-    let slave = PtyInode::new(Some(Arc::clone(&tty)), false, ino);
+    let slave = PtyInode::new_owned(Some(Arc::clone(&tty)), false, ino, owner, 5);
     let master = PtyInode::new(Some(Arc::clone(&tty)), true, ino + 1);
-    slots[number] = Some(slave);
+    slots[number] = Some(slave.clone());
+    drop(slots);
     Ok((master, tty))
 }
 
@@ -187,6 +189,9 @@ struct PtyInode {
 
 impl PtyInode {
     fn new(tty: Option<Arc<Tty>>, master: bool, ino: u64) -> Arc<Self> {
+        Self::new_owned(tty, master, ino, 0, 0)
+    }
+    fn new_owned(tty: Option<Arc<Tty>>, master: bool, ino: u64, uid: u32, gid: u32) -> Arc<Self> {
         let dir = tty.is_none();
         let now = crate::time::realtime_timespec();
         let rdev = tty.as_ref().map_or(DevId::makedev(0, 0), |tty| {
@@ -212,8 +217,8 @@ impl PtyInode {
                     0o620
                 },
                 nlink: if dir { 2 } else { 1 },
-                uid: 0,
-                gid: 0,
+                uid,
+                gid,
                 rdev,
                 size: 0,
                 blksize: 4096,

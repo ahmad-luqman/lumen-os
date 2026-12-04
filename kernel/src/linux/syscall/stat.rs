@@ -10,22 +10,12 @@
 //! `faccessat2` with `AT_FDCWD` and no flags, and `faccessat` one over
 //! `faccessat2` with its own dirfd and no flags.
 //!
-//! Every Lumen process runs as uid and gid 0, so `access` follows Linux's
-//! rules for root (`lumen_vfs::check_access`): `R_OK` passes; `W_OK` too,
-//! but on a read-only mount it is `-EROFS`; `X_OK` needs an execute bit or a
-//! directory; `F_OK` is existence alone. A special file (device node, FIFO
-//! or socket: `InodeType::is_special`) is exempt from that `-EROFS`,
-//! as on Linux and as `open` agrees (#291). devfs is a writable mount
-//! (#301), so `/dev` itself passes `W_OK` too, as on Linux.
-//! With the real and effective ids the same, `AT_EACCESS` changes nothing.
+//! Access checks use real credentials unless AT_EACCESS is specified.
 
 use super::at::{Dirfd, UserPath, UserPtr, lookup, write_stat, write_statx};
 use super::finish;
 use crate::linux::general;
-use lumen_vfs::{AccessMask, AtFlags, Metadata, VfsError, check_access};
-
-/// The uid and gid every Lumen process runs as (no credentials yet).
-const ROOT_ID: u32 = 0;
+use lumen_vfs::{AccessMask, AtFlags, Metadata, VfsError};
 
 /// The flags `newfstatat` and `statx` take, as Linux's `vfs_statx` does.
 /// `AT_NO_AUTOMOUNT` (Lumen has no automounts; GNU `stat` passes it) and the
@@ -118,8 +108,25 @@ fn faccessat2(dirfd: Dirfd, path: UserPtr, mode: AccessMask, flags: AtFlags) -> 
     // A `NULL` path is `-EFAULT`, `AT_EMPTY_PATH` or not: Linux reads it as
     // `""` only for `fstatat` and `statx`.
     let path = UserPath::copy_in(path, flags.has_empty_path())?;
-    let inode = lookup(dirfd, &path, flags)?;
-    check_access(crate::vfs::tables(), &inode, mode, ROOT_ID, ROOT_ID).map_err(VfsError::to_errno)?;
+    let inode = if flags.0 & general::AT_EACCESS != 0 {
+        lookup(dirfd, &path, flags)?
+    } else {
+        super::at::lookup_real_access(dirfd, &path, flags)?
+    };
+    let creds = crate::vfs::cred::current();
+    let file = crate::vfs::cred::file(&inode.stat().map_err(VfsError::to_errno)?);
+    let access = lumen_cred::Access::new(mode.0 & 4 != 0, mode.0 & 2 != 0, mode.0 & 1 != 0);
+    if mode.0 & 2 != 0 {
+        lumen_vfs::check_write_policy(crate::vfs::tables(), inode.as_ref(), true).map_err(VfsError::to_errno)?;
+    }
+    let allowed = if flags.0 & general::AT_EACCESS != 0 {
+        creds.may_access(file, access)
+    } else {
+        creds.may_access_real(file, access)
+    };
+    if !allowed {
+        return Err(crate::linux::errno::EACCES);
+    }
     Ok(0)
 }
 

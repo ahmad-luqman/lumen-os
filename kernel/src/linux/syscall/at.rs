@@ -415,6 +415,19 @@ pub(super) fn lookup(dirfd: Dirfd, path: &UserPath, flags: AtFlags) -> Result<Ar
     Ok(lookup_resolved(dirfd, path, flags)?.inode)
 }
 
+/// access(2) uses real credentials for search as well as the final inode.
+pub(super) fn lookup_real_access(dirfd: Dirfd, path: &UserPath, flags: AtFlags) -> Result<Arc<dyn VfsInode>, u32> {
+    let start = start_dir(dirfd, path)?;
+    let how = ResolveFlags {
+        follow_final: !flags.has_symlink_nofollow(),
+        empty_path: flags.has_empty_path(),
+        ..ResolveFlags::default()
+    };
+    Ok(lumen_vfs::resolve::resolve_path_real_access(tables(), start.dir(), path.as_bytes(), how)
+        .map_err(VfsError::to_errno)?
+        .inode)
+}
+
 /// Like [`lookup`], returning the full [`ResolvedPath`] (including parent
 /// directory and child name for inotify attribute/truncate notifications).
 pub(super) fn lookup_resolved(dirfd: Dirfd, path: &UserPath, flags: AtFlags) -> Result<ResolvedPath, u32> {
@@ -430,7 +443,10 @@ pub(super) fn lookup_resolved(dirfd: Dirfd, path: &UserPath, flags: AtFlags) -> 
 /// Write `m` as Linux's `struct stat` to `buf` (`fstat`, the `stat`
 /// family): `-EFAULT` for a bad buffer. Must be called with no lock held.
 pub(super) fn write_stat(buf: UserPtr, m: &Metadata) -> Result<(), u32> {
-    let st = stat_from_metadata(m);
+    let mut st = stat_from_metadata(m);
+    let creds = crate::vfs::cred::current();
+    st.st_uid = creds.visible_id(st.st_uid);
+    st.st_gid = creds.visible_id(st.st_gid);
     // SAFETY: `general::stat` is 144 bytes of integers with an explicit
     // `__pad0` and no implicit padding, all initialized.
     unsafe { super::copy_pod_to_user(buf.addr(), &st) }.map_err(CopyError::to_errno)
@@ -439,7 +455,10 @@ pub(super) fn write_stat(buf: UserPtr, m: &Metadata) -> Result<(), u32> {
 /// Write `m` as Linux's `struct statx` to `buf` (`statx`): `-EFAULT` for a
 /// bad buffer. Must be called with no lock held.
 pub(super) fn write_statx(buf: UserPtr, m: &Metadata) -> Result<(), u32> {
-    let stx = statx_from_metadata(m);
+    let mut stx = statx_from_metadata(m);
+    let creds = crate::vfs::cred::current();
+    stx.stx_uid = creds.visible_id(stx.stx_uid);
+    stx.stx_gid = creds.visible_id(stx.stx_gid);
     // SAFETY: `general::statx` is 256 bytes of integers with explicit spare
     // fields and no implicit padding, all initialized.
     unsafe { super::copy_pod_to_user(buf.addr(), &stx) }.map_err(CopyError::to_errno)

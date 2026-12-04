@@ -26,7 +26,15 @@ impl ProcessClone {
 
 /// Validate M8's process-clone flags before allocating anything.
 pub(crate) fn clone_flags(flags: u32, tls: u64) -> Result<ProcessClone, u32> {
-    let allowed = general::CSIGNAL
+    // Legacy clone's low byte is CSIGNAL, including 0x80 (CLONE_NEWTIME
+    // for unshare). It must never participate in namespace validation.
+    crate::linux::syscall::cred::namespace_flags(flags & !general::CSIGNAL)?;
+    if flags & general::CLONE_NEWUSER != 0 && flags & (general::CLONE_FS | general::CLONE_THREAD) != 0 {
+        return Err(errno::EINVAL);
+    }
+    let allowed = general::CLONE_NEWUSER
+        | general::CLONE_NEWCGROUP
+        | general::CSIGNAL
         | general::CLONE_VM
         | general::CLONE_FS
         | general::CLONE_FILES
@@ -57,3 +65,33 @@ pub(crate) fn clone_flags(flags: u32, tls: u64) -> Result<ProcessClone, u32> {
     }
     Ok(ProcessClone(flags))
 }
+
+crate::ktest!(
+    fn clone_thread_accepts_every_exit_signal_byte() {
+        use crate::linux::process;
+        use crate::{kassert, kassert_eq};
+
+        process::in_test_process(|_| {
+            let thread = general::CLONE_THREAD
+                | general::CLONE_VM
+                | general::CLONE_SIGHAND
+                | general::CLONE_FS
+                | general::CLONE_FILES
+                | general::CLONE_PARENT_SETTID
+                | general::CLONE_CHILD_CLEARTID;
+            // The ignored byte must not require namespace capabilities either.
+            for creds in [lumen_cred::Creds::root(), lumen_cred::Creds::sandbox(1000, 1000, 0).unwrap()] {
+                process::current_process()
+                    .update_creds(|_| Ok((creds.clone(), ())))
+                    .map_err(|_| "set test credentials")?;
+                for signal in 0..=general::CSIGNAL {
+                    let request = clone_flags(thread | signal, 0).map_err(|_| "thread exit signal rejected")?;
+                    kassert!(request.is_thread());
+                    kassert_eq!(request.bits() & !general::CSIGNAL, thread);
+                }
+                kassert!(clone_flags(general::SIGCHLD, 0).is_ok());
+            }
+            Ok(())
+        })?
+    }
+);

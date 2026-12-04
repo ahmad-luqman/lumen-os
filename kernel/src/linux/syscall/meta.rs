@@ -69,7 +69,10 @@ fn chmod(inode: &Arc<dyn VfsInode>, mode: Mode) -> Result<(), u32> {
     if inode.inode_type() == InodeType::Symlink {
         return Err(errno::EOPNOTSUPP);
     }
-    inode.set_mode(mode.perm()).map_err(vfs)
+    let mode = crate::vfs::cred::current()
+        .chmod(crate::vfs::cred::file(&inode.stat().map_err(vfs)?), mode.perm())
+        .map_err(super::cred::error)?;
+    inode.set_mode(mode).map_err(vfs)
 }
 
 fn fchmodat(dirfd: Dirfd, path: UserPtr, mode: Mode, flags: AtFlags) -> Result<u64, u32> {
@@ -111,13 +114,16 @@ fn id(raw: u32) -> Option<u32> {
     (raw != u32::MAX).then_some(raw)
 }
 
-/// Set `inode`'s owner and group. The process is root, so any id goes.
+/// Apply Linux's owner/group checks before mutating inode metadata.
 /// `VfsInode::set_owner` also drops the set-id bits a chown drops
 /// (`lumen_vfs::mode_after_chown`), in the same hold of the inode's lock
 /// and the same disk write: a failed chown changes nothing.
 /// Returns `true` when at least one of `uid`/`gid` was supplied (`chown(f, -1, -1)`
 /// emits no inotify event on Linux).
 fn chown(inode: &Arc<dyn VfsInode>, uid: u32, gid: u32) -> Result<bool, u32> {
+    crate::vfs::cred::current()
+        .may_chown(crate::vfs::cred::file(&inode.stat().map_err(vfs)?), uid, gid)
+        .map_err(super::cred::error)?;
     let uid = id(uid);
     let gid = id(gid);
     writable_mount(&**inode)?;
@@ -210,6 +216,15 @@ fn utimensat(dirfd: Dirfd, path: UserPtr, times: UserPtr, flags: AtFlags) -> Res
         }
     };
     writable_mount(&**inode)?;
+    let creds = crate::vfs::cred::current();
+    let meta = inode.stat().map_err(vfs)?;
+    if creds.uids().fs != meta.uid && !creds.capable(lumen_cred::CAP_FOWNER) {
+        if matches!((atime, mtime), (SetTime::Now, SetTime::Now)) {
+            crate::vfs::cred::access(inode.as_ref(), lumen_cred::Access::WRITE).map_err(vfs)?;
+        } else {
+            return Err(errno::EPERM);
+        }
+    }
     inode.set_times(atime, mtime).map_err(vfs)?;
     // Linux v6.12 `fsnotify_change` (dentry event, not filtered by IN_EXCL_UNLINK):
     // atime-only -> IN_ACCESS, mtime-only -> IN_MODIFY, both -> IN_ATTRIB.
@@ -247,6 +262,7 @@ fn length(raw: u64) -> Result<u64, u32> {
 fn resize(inode: &Arc<dyn VfsInode>, len: u64) -> Result<(), u32> {
     writable_mount(&**inode)?;
     super::check_fsize_newsize(&**inode, len)?;
+    crate::vfs::cred::remove_privs(inode.as_ref()).map_err(vfs)?;
     if let Err(e) = inode.truncate(len) {
         unmap_past_size_now(&**inode, len);
         return Err(vfs(e));
@@ -289,6 +305,7 @@ fn truncate(path: UserPtr, len: u64) -> Result<u64, u32> {
         InodeType::Dir => return Err(errno::EISDIR),
         _ => return Err(errno::EINVAL),
     }
+    crate::vfs::cred::access(resolved.inode.as_ref(), lumen_cred::Access::WRITE).map_err(vfs)?;
     resize(&resolved.inode, len)?;
     crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_MODIFY);
     Ok(0)

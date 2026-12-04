@@ -30,6 +30,17 @@ pub(super) fn sys_sched_setaffinity(tid: i32, len: u32, mask: UserPtr) -> u64 {
         if len != 0 {
             user::copy_from_user(&mut bytes[..(len as usize).min(8)], mask.addr()).map_err(|_| errno::EFAULT)?;
         }
+        let caller = process::current_process();
+        let target =
+            if tid == 0 { caller.clone() } else { process::lookup_task_process(tid as u32).ok_or(errno::ESRCH)? };
+        let c = caller.creds();
+        let t = target.creds();
+        if c.uids().effective != t.uids().real
+            && c.uids().effective != t.uids().effective
+            && !c.capable(lumen_cred::CAP_SYS_NICE)
+        {
+            return Err(errno::EPERM);
+        }
         thread(tid)?.set_affinity(u64::from_ne_bytes(bytes)).map_err(|_| errno::EINVAL)?;
         Ok(0)
     })())
@@ -203,6 +214,9 @@ pub(super) fn sys_sysinfo(info: UserPtr) -> u64 {
 }
 
 pub(super) fn sys_prctl(option: i32, arg2: u64, _arg3: u64, _arg4: u64, _arg5: u64) -> u64 {
+    if let Some(result) = super::cred::prctl(option as u32, arg2, _arg3, _arg4, _arg5) {
+        return result;
+    }
     finish((|| {
         match option as u32 {
             prctl::PR_SET_PDEATHSIG => {
@@ -304,47 +318,37 @@ pub(super) fn sys_getcpu(cpu: UserPtr, node: UserPtr, _cache: UserPtr) -> u64 {
     })())
 }
 
-pub(super) fn sys_setfsuid(_uid: u32) -> u64 {
-    0
+pub(super) fn sys_setfsuid(uid: u32) -> u64 {
+    finish(process::current_process().update_creds(|c| {
+        let (old, new) = c.setfsuid(uid);
+        Ok((new, u64::from(old)))
+    }))
 }
-pub(super) fn sys_setfsgid(_gid: u32) -> u64 {
-    0
+pub(super) fn sys_setfsgid(gid: u32) -> u64 {
+    finish(process::current_process().update_creds(|c| {
+        let (old, new) = c.setfsgid(gid);
+        Ok((new, u64::from(old)))
+    }))
 }
 
-/// Write three zero `u32` IDs (`uid_t` / `gid_t`) in Linux v6.12 `kernel/sys.c`
-/// order (`ruid`/`rgid`, `euid`/`egid`, `suid`/`sgid`). Every process is root
-/// until M11.
-fn write_res_ids(r: UserPtr, e: UserPtr, s: UserPtr) -> Result<u64, u32> {
-    let zero = 0u32.to_ne_bytes();
-    for ptr in [r, e, s] {
-        user::copy_to_user(ptr.addr(), &zero).map_err(|_| errno::EFAULT)?;
+fn write_res_ids(r: UserPtr, e: UserPtr, s: UserPtr, uid: bool) -> Result<u64, u32> {
+    let creds = process::current_process().creds();
+    let ids = if uid { creds.uids() } else { creds.gids() };
+    for (ptr, id) in [r, e, s].into_iter().zip([ids.real, ids.effective, ids.saved]) {
+        user::copy_to_user(ptr.addr(), &creds.visible_id(id).to_ne_bytes()).map_err(|_| errno::EFAULT)?;
     }
     Ok(0)
 }
 
-/// `getresuid(ruid, euid, suid)` (118): write 0 to each pointer (`-EFAULT`).
-pub(super) fn sys_getresuid(ruid: UserPtr, euid: UserPtr, suid: UserPtr) -> u64 {
-    finish(write_res_ids(ruid, euid, suid))
+pub(super) fn sys_getresuid(r: UserPtr, e: UserPtr, s: UserPtr) -> u64 {
+    finish(write_res_ids(r, e, s, true))
 }
-
-/// `getresgid(rgid, egid, sgid)` (120): write 0 to each pointer (`-EFAULT`).
-pub(super) fn sys_getresgid(rgid: UserPtr, egid: UserPtr, sgid: UserPtr) -> u64 {
-    finish(write_res_ids(rgid, egid, sgid))
+pub(super) fn sys_getresgid(r: UserPtr, e: UserPtr, s: UserPtr) -> u64 {
+    finish(write_res_ids(r, e, s, false))
 }
 
 /// Full capability mask for Linux v6.12 (`CAP_FULL_SET`: bits `0..=CAP_LAST_CAP`).
 const CAP_FULL_SET: u64 = (1u64 << (general::CAP_LAST_CAP + 1)) - 1;
-
-/// Fixed root capability payload until M11 (`effective` = `permitted` =
-/// `CAP_FULL_SET`, `inheritable` = 0).
-const CAP_ROOT_DATA: [general::__user_cap_data_struct; 2] = [
-    general::__user_cap_data_struct { effective: CAP_FULL_SET as u32, permitted: CAP_FULL_SET as u32, inheritable: 0 },
-    general::__user_cap_data_struct {
-        effective: (CAP_FULL_SET >> 32) as u32,
-        permitted: (CAP_FULL_SET >> 32) as u32,
-        inheritable: 0,
-    },
-];
 
 /// Validated Linux capability header version (`cap_validate_magic`).
 #[derive(Clone, Copy)]
@@ -408,8 +412,7 @@ const fn cap_bytes(count: usize) -> usize {
 
 /// `capget(hdrp, datap)` (125): Linux v6.12 `kernel/capability.c::capget`.
 ///
-/// Every process in Lumen is root until M11 and reports fixed root capability
-/// sets (`effective` = `permitted` = `CAP_FULL_SET`, `inheritable` = 0).
+/// Reads the target process snapshot, including cosmetic child namespace sets.
 pub(super) fn sys_capget(header: UserPtr, dataptr: UserPtr) -> u64 {
     finish((|| {
         let ver = cap_validate_magic(header)?;
@@ -423,13 +426,19 @@ pub(super) fn sys_capget(header: UserPtr, dataptr: UserPtr) -> u64 {
         if pid < 0 {
             return Err(errno::EINVAL);
         }
-        if pid != 0 && !process::id_exists(pid as u32) {
-            return Err(errno::ESRCH);
-        }
-        // SAFETY: `__user_cap_data_struct` is three `u32` fields with no
-        // padding and `tocopy <= CAP_ROOT_DATA.len()` (both asserted at
-        // compile time below).
-        let bytes = unsafe { core::slice::from_raw_parts(CAP_ROOT_DATA.as_ptr().cast::<u8>(), cap_bytes(tocopy)) };
+        let target = if pid == 0 {
+            process::current_process()
+        } else {
+            process::lookup_task_process(pid as u32).ok_or(errno::ESRCH)?
+        };
+        let caps = target.creds().caps();
+        let data: [general::__user_cap_data_struct; 2] = core::array::from_fn(|i| general::__user_cap_data_struct {
+            effective: (caps.effective >> (i * 32)) as u32,
+            permitted: (caps.permitted >> (i * 32)) as u32,
+            inheritable: (caps.inheritable >> (i * 32)) as u32,
+        });
+        // SAFETY: two initialized structures of three u32s, no padding; tocopy <= 2.
+        let bytes = unsafe { core::slice::from_raw_parts(data.as_ptr().cast::<u8>(), cap_bytes(tocopy)) };
         user::copy_to_user(dataptr.addr(), bytes).map_err(|_| errno::EFAULT)?;
         Ok(0)
     })())
@@ -437,11 +446,7 @@ pub(super) fn sys_capget(header: UserPtr, dataptr: UserPtr) -> u64 {
 
 /// `capset(hdrp, datap)` (126): Linux v6.12 `kernel/capability.c::capset`.
 ///
-/// Every process in Lumen has fixed root capabilities until M11. Accepts the
-/// current root set (`effective` = `permitted` = `CAP_FULL_SET`, `inheritable`
-/// = 0, after masking unknown bits above `CAP_LAST_CAP`) for `pid == 0` or the
-/// calling thread's TID, and refuses any other target or capability change
-/// (including v1's implicit drop of caps 32..=40) with `-EPERM`.
+/// Applies checked subset rules to the caller's shared process credentials.
 pub(super) fn sys_capset(header: UserPtr, dataptr: UserPtr) -> u64 {
     finish((|| {
         let Some(tocopy) = cap_validate_magic(header)?.data_count() else {
@@ -451,22 +456,19 @@ pub(super) fn sys_capset(header: UserPtr, dataptr: UserPtr) -> u64 {
         if pid != 0 && u32::try_from(pid).ok() != Some(process::current_thread().tid()) {
             return Err(errno::EPERM);
         }
-        let mut data =
-            [general::__user_cap_data_struct { effective: 0, permitted: 0, inheritable: 0 }; CAP_ROOT_DATA.len()];
+        let mut data = [general::__user_cap_data_struct { effective: 0, permitted: 0, inheritable: 0 }; 2];
         // SAFETY: `__user_cap_data_struct` is three `u32` fields with no
         // padding, every bit pattern is valid, and `tocopy <= data.len()`
-        // (`data.len() == CAP_ROOT_DATA.len()`, asserted at compile time below).
+        // (`data.len() == 2`, asserted at compile time below).
         let bytes = unsafe { core::slice::from_raw_parts_mut(data.as_mut_ptr().cast::<u8>(), cap_bytes(tocopy)) };
         user::copy_from_user(bytes, dataptr.addr()).map_err(|_| errno::EFAULT)?;
         let join = |lo: u32, hi: u32| (u64::from(lo) | (u64::from(hi) << 32)) & CAP_FULL_SET;
         let effective = join(data[0].effective, data[1].effective);
         let permitted = join(data[0].permitted, data[1].permitted);
         let inheritable = join(data[0].inheritable, data[1].inheritable);
-        if effective == CAP_FULL_SET && permitted == CAP_FULL_SET && inheritable == 0 {
-            Ok(0)
-        } else {
-            Err(errno::EPERM)
-        }
+        process::current_process().update_creds(|old| {
+            old.capset(effective, permitted, inheritable).map(|new| (new, 0)).map_err(super::cred::error)
+        })
     })())
 }
 
@@ -475,8 +477,8 @@ const _: () = {
     assert!(core::mem::size_of::<general::statfs>() == 15 * 8);
     assert!(core::mem::size_of::<crate::linux::system::sysinfo>() == 14 * 8);
     assert!(core::mem::size_of::<general::__user_cap_data_struct>() == 3 * 4);
-    assert!(general::_LINUX_CAPABILITY_U32S_1 as usize <= CAP_ROOT_DATA.len());
-    assert!(general::_LINUX_CAPABILITY_U32S_3 as usize <= CAP_ROOT_DATA.len());
+    assert!(general::_LINUX_CAPABILITY_U32S_1 as usize <= 2);
+    assert!(general::_LINUX_CAPABILITY_U32S_3 as usize <= 2);
     assert!(CAP_FULL_SET == 0x0000_01ff_ffff_ffff);
 };
 
@@ -1093,7 +1095,7 @@ mod tests {
                 write_cap_data(data_va, &[[FULL_LO, FULL_LO, 0], [0xffff_ffff, 0xffff_ffff, 0xffff_fe00]])?;
                 kassert_eq!(sys_capset(hdr, data), 0);
 
-                // Dropping any effective or permitted cap, or raising a valid inheritable cap -> -EPERM.
+                // Capability drops and bounded inheritable additions succeed; effective must remain a subset.
                 let drops: [[[u32; 3]; 2]; 5] = [
                     [[FULL_LO & !(1 << general::CAP_NET_RAW), FULL_LO, 0], [FULL_HI, FULL_HI, 0]],
                     [[FULL_LO, FULL_LO, 0], [FULL_HI & !(1 << (general::CAP_CHECKPOINT_RESTORE - 32)), FULL_HI, 0]],
@@ -1101,15 +1103,24 @@ mod tests {
                     [[FULL_LO, FULL_LO, 1], [FULL_HI, FULL_HI, 0]],
                     [[FULL_LO, FULL_LO, 0], [FULL_HI, FULL_HI, 1 << (general::CAP_CHECKPOINT_RESTORE - 32)]],
                 ];
-                for dropped in &drops {
+                for (index, dropped) in drops.iter().enumerate() {
+                    process::current_process()
+                        .update_creds(|_| Ok((lumen_cred::Creds::root(), ())))
+                        .map_err(|_| "reset fixture")?;
                     write_cap_data(data_va, dropped)?;
-                    kassert_eq!(sys_capset(hdr, data), neg_errno(errno::EPERM));
+                    kassert_eq!(sys_capset(hdr, data), if index == 2 { neg_errno(errno::EPERM) } else { 0 });
                 }
+                process::current_process()
+                    .update_creds(|_| Ok((lumen_cred::Creds::root(), ())))
+                    .map_err(|_| "reset fixture")?;
 
-                // Version 1 implicitly drops caps 32..=40 -> -EPERM.
+                // Version 1 implicitly drops caps 32..=40.
                 write_cap_hdr(hdr_va, general::_LINUX_CAPABILITY_VERSION_1, 0)?;
                 write_cap_data(data_va, &ROOT_DATA)?;
-                kassert_eq!(sys_capset(hdr, data), neg_errno(errno::EPERM));
+                kassert_eq!(sys_capset(hdr, data), 0);
+                process::current_process()
+                    .update_creds(|_| Ok((lumen_cred::Creds::root(), ())))
+                    .map_err(|_| "reset fixture")?;
 
                 // Targeting any pid other than 0 or self tid -> -EPERM (checked before data copy).
                 for other in [1i32, -1, 999_999] {

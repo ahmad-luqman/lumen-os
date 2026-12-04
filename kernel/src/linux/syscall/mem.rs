@@ -330,13 +330,13 @@ fn memlock_limit() -> u64 {
     current_process().memlock_soft()
 }
 
-/// All Lumen callers are root with CAP_IPC_LOCK. Like Linux can_do_mlock
+/// Like Linux v6.12 can_do_mlock
 /// and mlock_future_ok, capability bypasses both zero-limit EPERM and the
 /// byte limit for current/future locks. Keep the stored limit separate so
 /// introducing credentials only requires replacing this capability decision.
 fn effective_memlock_limit() -> u64 {
     let soft = memlock_limit();
-    let capable_ipc_lock = true;
+    let capable_ipc_lock = current_process().creds().capable(lumen_cred::CAP_IPC_LOCK);
     if capable_ipc_lock { u64::MAX } else { soft }
 }
 

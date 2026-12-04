@@ -879,6 +879,7 @@ impl Drop for KeptFile {
 /// mappers list (taking only the level 10c leaf spinlock, never a sleeping
 /// lock).
 struct Mapped {
+    mount_writer: Option<lumen_vfs::mount::MountWriter>,
     writable_vmas: u64,
     tracks_writable: bool,
     /// Scratch count computed before retiring the previous writable-VMA charge.
@@ -890,12 +891,20 @@ struct Mapped {
 impl Mapped {
     fn register(kept: KeptFile, space: &Arc<AddressSpace>) -> Self {
         page_cache::page_cache_mappers(&**kept.inode()).expect("every mapped file has a mappers list").register(space);
-        Self { kept, space: Arc::downgrade(space), writable_vmas: 0, tracks_writable: false, next_writable_vmas: 0 }
+        Self {
+            kept,
+            space: Arc::downgrade(space),
+            writable_vmas: 0,
+            tracks_writable: false,
+            next_writable_vmas: 0,
+            mount_writer: None,
+        }
     }
 
     fn fork_for(&self, child: &Arc<AddressSpace>) -> Self {
         let mut mapped = Self::register(self.kept.clone(), child);
         mapped.tracks_writable = self.tracks_writable;
+        mapped.mount_writer = self.mount_writer.clone();
         mapped
     }
 
@@ -1987,6 +1996,20 @@ impl AddressSpace {
         if !page_cache::mappable(&*inode) {
             return Err(UserVmError::NoDev);
         }
+        let noexec = crate::vfs::cred::path(&*inode).noexec();
+        if noexec && prot.exec() {
+            return Err(UserVmError::Permission);
+        }
+        use lumen_vfs::mount::VfsCacheOps;
+        let mut mount_writer = if shared && may_write {
+            crate::vfs::tables()
+                .mount_policy(inode.dev_id())
+                .map(|p| p.writer())
+                .transpose()
+                .map_err(|_| UserVmError::Vm(VmError::Access))?
+        } else {
+            None
+        };
         let file_id = file_id_of(&*inode);
         // Declared before `inner`, so dropped after it is released.
         let mut spare = Some(kept);
@@ -2023,11 +2046,18 @@ impl AddressSpace {
         let stack = inner.stack_bounds();
         let mapped = inner
             .map_locked(lock, |vmas| vmas.map_with_limits(place, len, prot, Backing::File(mapping), limits, stack))?;
+        if noexec {
+            inner.vmas.set_flag(mapped.start, len, VmaFlags::NOEXEC, true)?;
+        }
         if let alloc::collections::btree_map::Entry::Vacant(slot) = inner.mapped_files.entry(file_id) {
             slot.insert(Mapped::register(spare.take().expect("taken once"), self));
         }
         if shared && may_write {
-            inner.mapped_files.get_mut(&file_id).expect("registered file").tracks_writable = true;
+            let mapped = inner.mapped_files.get_mut(&file_id).expect("registered file");
+            mapped.tracks_writable = true;
+            if mapped.mount_writer.is_none() {
+                mapped.mount_writer = mount_writer.take();
+            }
         }
         self.unmap_vmas_locked(&mut inner, &mapped.unmapped, &mut gone_files);
         sync_writable_vmas(&mut inner);
@@ -2126,6 +2156,11 @@ impl AddressSpace {
             if read_only {
                 return Err(UserVmError::Vm(VmError::Access));
             }
+        }
+        if prot.exec()
+            && inner.vmas.overlapping(addr, addr.saturating_add(len)).any(|v| v.flags.contains(VmaFlags::NOEXEC))
+        {
+            return Err(UserVmError::Vm(VmError::Access));
         }
         let stack = inner.stack_bounds();
         inner.vmas.protect_with_limits(addr, len, prot, limits, stack)?;
@@ -2600,6 +2635,14 @@ impl AddressSpace {
         if !writable {
             attrs = attrs.without_writable();
         }
+        if writable
+            && crate::vfs::cred::remove_privs(
+                inner.mapped_files.get(&fm.file_id).expect("mapped file").guard().inode().as_ref(),
+            )
+            .is_err()
+        {
+            return FaultResult::BusError;
+        }
         let guard = writable.then(|| mapped.map_writable());
         let page = mapped.page();
         debug_assert!(!writable || page.writable_maps() > 0, "a shared PTE made writable uncounted");
@@ -2700,6 +2743,13 @@ impl AddressSpace {
             // A page the cache has let go: map the one the file has now.
             self.unmap_page_locked(inner, page_va);
             return self.map_file_page(inner, vma, fm, page_va, true, &mapped);
+        }
+        if crate::vfs::cred::remove_privs(
+            inner.mapped_files.get(&fm.file_id).expect("mapped file").guard().inode().as_ref(),
+        )
+        .is_err()
+        {
+            return FaultResult::BusError;
         }
         // Dirty promotion: counted before the PTE becomes writable.
         if !fm.may_write {
@@ -2952,6 +3002,32 @@ impl AddressSpace {
         }
         if hole || covered < end {
             return Err(crate::linux::errno::ENOMEM);
+        }
+        Ok(())
+    }
+
+    /// Fill credential auxv values on a fresh, unpublished initial stack.
+    /// The caller supplies the auxv start and whether AT_BASE was emitted.
+    pub(crate) fn set_exec_ids(
+        &self,
+        aux_start: u64,
+        has_base: bool,
+        result: &lumen_cred::ExecResult,
+    ) -> Result<(), UserVmError> {
+        let _inner = self.inner.lock();
+        let c = &result.creds;
+        let ids = [
+            c.visible_id(c.uids().real) as u64,
+            c.visible_id(c.uids().effective) as u64,
+            c.visible_id(c.gids().real) as u64,
+            c.visible_id(c.gids().effective) as u64,
+            u64::from(result.secure),
+        ];
+        for (i, id) in ids.iter().enumerate() {
+            self.write_mapped_bytes_locked(
+                aux_start + ((5 + usize::from(has_base) + i) * 16 + 8) as u64,
+                &id.to_ne_bytes(),
+            )?;
         }
         Ok(())
     }
@@ -3329,6 +3405,9 @@ fn sync_writable_vmas(inner: &mut AddressSpaceInner) {
         }
         mapped.writable_vmas = count;
         mapped.tracks_writable = count != 0;
+        if count == 0 {
+            mapped.mount_writer = None;
+        }
     }
 }
 
@@ -7902,6 +7981,139 @@ crate::ktest!(
             kassert_eq!(frame::user_count(dst_frame), 1);
             space.teardown();
         }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn credentials_file_remove_privs_write_truncate_and_shared_store() {
+        use crate::{kassert_eq, linux::process};
+        process::in_test_process(|_| {
+            file_vm_on_both(653, |dir| {
+                let file = ktest_files::file(dir, "setid", &[0; PAGE_SIZE as usize])?;
+                let p = process::current_process();
+                for privileged in [false, true] {
+                    p.update_creds(|_| {
+                        let c = if privileged {
+                            lumen_cred::Creds::root().setfsuid(1000).1
+                        } else {
+                            lumen_cred::Creds::sandbox(1000, 1000, 0).map_err(|_| 22u32)?
+                        };
+                        // fsuid=1000 removes FS caps; restore just FSETID for the control.
+                        let c = if privileged {
+                            c.capset(1 << lumen_cred::CAP_FSETID, c.caps().permitted, 0).map_err(|_| 22u32)?
+                        } else {
+                            c
+                        };
+                        Ok((c, ()))
+                    })
+                    .map_err(|_| "credentials")?;
+                    for operation in 0..3 {
+                        file.set_mode(0o6777).map_err(|_| "setid mode")?;
+                        match operation {
+                            0 => {
+                                file.write_at(0, b"w").map_err(|_| "write")?;
+                            }
+                            1 => {
+                                file.truncate(PAGE_SIZE).map_err(|_| "truncate")?;
+                            }
+                            _ => {
+                                let space = Arc::new(AddressSpace::new().map_err(|_| "address space")?);
+                                let va = space
+                                    .mmap_file(
+                                        MapPlace::Hint(None),
+                                        PAGE_SIZE,
+                                        RW,
+                                        file_vm_open(&file)?,
+                                        0,
+                                        Sharing::Shared,
+                                        MapLock::UNLIMITED,
+                                    )
+                                    .map_err(|_| "shared map")?;
+                                let previous = process::current_process().address_space().ok_or("previous mm")?;
+                                assert!(previous.add_user());
+                                process::replace_current_mm(space.clone());
+                                let stored = crate::user::copy_to_user(va, b"s");
+                                process::replace_current_mm(previous);
+                                stored.map_err(|_| "shared store")?;
+                            }
+                        }
+                        kassert_eq!(
+                            file.stat().map_err(|_| "stat")?.mode & 0o6000,
+                            if privileged { 0o6000 } else { 0 }
+                        );
+                        let mut data = [0];
+                        file.read_at(0, &mut data).map_err(|_| "read")?;
+                        kassert_eq!(data[0], if operation == 2 { b's' } else { b'w' });
+                    }
+                }
+                p.update_creds(|_| Ok((lumen_cred::Creds::root(), ()))).map_err(|_| "restore")?;
+                Ok(())
+            })
+        })?
+    }
+);
+
+crate::ktest!(
+    fn credentials_mount_noexec_and_mapping_write_reference() {
+        use crate::{kassert_eq, vfs};
+        use lumen_vfs::mount::{MountPolicy, VfsCacheOps};
+        let fixture = crate::linux::exec::ExecFixture::new("/tmp/cred-mount", &[0; PAGE_SIZE as usize])?;
+        let policy = vfs::tables().mount_policy(fixture.inode.dev_id()).ok_or("mount policy")?;
+        struct Restore(Arc<MountPolicy>, u64);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                self.0.set_flags(self.1).expect("restore mount flags");
+            }
+        }
+        let _restore = Restore(policy.clone(), policy.flags());
+        policy.set_flags(MountPolicy::NOEXEC | MountPolicy::NOSUID | MountPolicy::NODEV).map_err(|_| "flags")?;
+        kassert_eq!(vfs::cred::path(&*fixture.inode).nosuid(), true);
+        kassert_eq!(vfs::cred::path(&*fixture.inode).nodev(), true);
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        kassert_eq!(
+            space.mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                Prot::READ | Prot::EXEC,
+                file_vm_open(&fixture.inode)?,
+                0,
+                Sharing::Private,
+                MapLock::UNLIMITED
+            ),
+            Err(UserVmError::Permission)
+        );
+        let read = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                Prot::READ,
+                file_vm_open_ro(&fixture.inode)?,
+                0,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "read mapping")?;
+        policy.set_flags(0).map_err(|_| "clear noexec")?;
+        kassert_eq!(space.mprotect(read, PAGE_SIZE, Prot::READ | Prot::EXEC), Err(UserVmError::Vm(VmError::Access)));
+        // The first map kept a read-only description. A later shared writable
+        // map must still pin the mount after its own description has closed.
+        let write = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE,
+                RW,
+                file_vm_open(&fixture.inode)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "write mapping")?;
+        kassert_eq!(policy.set_flags(MountPolicy::RDONLY), Err(VfsError::Busy));
+        space.munmap(write, PAGE_SIZE).map_err(|_| "unmap writer")?;
+        kassert_eq!(policy.set_flags(MountPolicy::RDONLY), Ok(()));
+        kassert_eq!(vfs::cred::path(&*fixture.inode).readonly(), true);
+        space.munmap(read, PAGE_SIZE).map_err(|_| "unmap reader")?;
         Ok(())
     }
 );

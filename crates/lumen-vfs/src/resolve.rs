@@ -404,6 +404,16 @@ pub fn resolve_path(
     resolve_path_with_depth(env, start_dir, path, flags, &mut symlink_depth)
 }
 
+/// Resolve using access(2)'s real-id search permissions on every directory.
+pub fn resolve_path_real_access(
+    env: &dyn VfsCacheOps,
+    start: Option<&Arc<dyn VfsInode>>,
+    path: &[u8],
+    flags: ResolveFlags,
+) -> Result<ResolvedPath, VfsError> {
+    resolve_path_inner(env, start, path, flags, &mut 0, None, true)
+}
+
 /// Resolve an executable's inode and absolute identity. Ordinary links and
 /// dot components are followed; the final name is joined to its physical parent.
 /// A magic file link's textual identity is followed with the same symlink budget,
@@ -426,34 +436,41 @@ pub fn resolve_named_path(
 ) -> Result<NamedPath, VfsError> {
     let mut depth = 0;
     let mut location = None;
-    let first = resolve_path_inner(env, start_dir, path, flags, &mut depth, Some(&mut location))?;
+    let first = resolve_path_inner(env, start_dir, path, flags, &mut depth, Some(&mut location), false)?;
     let identity = (|| {
         loop {
             match location.take() {
                 Some(PathIdentity::Named(path)) => return path,
                 Some(PathIdentity::Magic { parent, path }) => {
                     let path = path?;
-                    let next =
-                        match resolve_path_inner(env, Some(&parent), &path, flags, &mut depth, Some(&mut location)) {
-                            Ok(next) => next,
-                            Err(VfsError::NoEnt)
-                                if first.inode.is_detached()
-                                    && path.starts_with(b"/")
-                                    && path.ends_with(crate::DELETED_SUFFIX) =>
-                            {
-                                let parent = resolve_parent_with_depth(env, Some(&parent), &path, &mut depth)?;
-                                if parent.parent.dev_id() != first.inode.dev_id() {
-                                    return Err(VfsError::NoEnt);
-                                }
-                                let name = match parent.final_component() {
-                                    Final::Name(name) => name,
-                                    _ => return Err(VfsError::NoEnt),
-                                };
-                                let path = named_child_path(env, &parent.parent, name)?;
-                                return Ok(path);
+                    let next = match resolve_path_inner(
+                        env,
+                        Some(&parent),
+                        &path,
+                        flags,
+                        &mut depth,
+                        Some(&mut location),
+                        false,
+                    ) {
+                        Ok(next) => next,
+                        Err(VfsError::NoEnt)
+                            if first.inode.is_detached()
+                                && path.starts_with(b"/")
+                                && path.ends_with(crate::DELETED_SUFFIX) =>
+                        {
+                            let parent = resolve_parent_with_depth(env, Some(&parent), &path, &mut depth)?;
+                            if parent.parent.dev_id() != first.inode.dev_id() {
+                                return Err(VfsError::NoEnt);
                             }
-                            Err(error) => return Err(error),
-                        };
+                            let name = match parent.final_component() {
+                                Final::Name(name) => name,
+                                _ => return Err(VfsError::NoEnt),
+                            };
+                            let path = named_child_path(env, &parent.parent, name)?;
+                            return Ok(path);
+                        }
+                        Err(error) => return Err(error),
+                    };
                     if next.inode.dev_id() != first.inode.dev_id() || next.inode.ino() != first.inode.ino() {
                         return Err(VfsError::NoEnt);
                     }
@@ -480,9 +497,10 @@ pub(crate) fn resolve_path_with_depth(
     flags: ResolveFlags,
     symlink_depth: &mut usize,
 ) -> Result<ResolvedPath, VfsError> {
-    resolve_path_inner(env, start_dir, path, flags, symlink_depth, None)
+    resolve_path_inner(env, start_dir, path, flags, symlink_depth, None, false)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_path_inner(
     env: &dyn VfsCacheOps,
     start_dir: Option<&Arc<dyn VfsInode>>,
@@ -490,6 +508,7 @@ fn resolve_path_inner(
     flags: ResolveFlags,
     symlink_depth: &mut usize,
     mut identity: Option<&mut Option<PathIdentity>>,
+    real_access: bool,
 ) -> Result<ResolvedPath, VfsError> {
     if path.len() >= PATH_MAX {
         return Err(VfsError::NameTooLong);
@@ -538,6 +557,10 @@ fn resolve_path_inner(
             return Err(VfsError::NotDir);
         }
 
+        env.permission(
+            &*cur,
+            if real_access { crate::mount::Permission::AccessReal(1) } else { crate::mount::Permission::Access(1) },
+        )?;
         let rem = &rest_buf[cursor..];
         let (comp_len, tail_start) = match rem.iter().position(|&b| b == b'/') {
             Some(pos) => (pos, cursor + pos),
@@ -875,7 +898,7 @@ pub fn check_write_policy(
 ) -> Result<(), VfsError> {
     let policy = inode.write_policy();
     let skip_ro = policy == WritePolicy::SkipRoMount || (allow_special_on_ro && inode.inode_type().is_special());
-    if !skip_ro && env.fs_read_only(inode.dev_id()) {
+    if !skip_ro && (crate::mount::Path { inode, mounts: env }).readonly() {
         return Err(VfsError::RoFs);
     }
     if policy == WritePolicy::Immutable {

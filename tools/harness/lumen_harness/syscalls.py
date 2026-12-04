@@ -235,14 +235,14 @@ POST_M10 = "post-M10"
 PLANNED: dict[str, frozenset[str]] = {
     "M8": frozenset({
         "fork", "vfork", "clone", "execve", "wait4", "waitid", "futex", "nanosleep",
-        "clock_nanosleep", "clock_getres", "getrusage", "prctl", "statfs", "fstatfs",
+        "clock_nanosleep", "clock_getres", "getrusage", "statfs", "fstatfs",
         "rt_sigreturn", "sigaltstack", "kill", "tkill", "tgkill", "rt_sigpending", "rt_sigsuspend",
         "rt_sigtimedwait", "pipe", "pipe2", "dup", "dup2", "dup3", "poll", "ppoll", "select",
         "pselect6", "setsid", "setpgid", "getpgid", "getsid", "sched_yield", "sched_getaffinity",
         "sched_setaffinity", "getpriority", "setpriority",
         "sysinfo", "pause", "alarm", "getitimer", "setitimer", "timer_create", "timer_settime",
-        "timer_gettime", "timer_getoverrun", "timer_delete", "mknod", "mknodat", "setfsuid",
-        "setfsgid", "getcpu", "set_robust_list", "get_robust_list", "rt_sigqueueinfo",
+        "timer_gettime", "timer_getoverrun", "timer_delete", "mknod", "mknodat",
+        "getcpu", "set_robust_list", "get_robust_list", "rt_sigqueueinfo",
         "rt_tgsigqueueinfo", "restart_syscall",
     }),
     "M9": frozenset({
@@ -251,15 +251,16 @@ PLANNED: dict[str, frozenset[str]] = {
         "getpeername", "setsockopt", "getsockopt", "epoll_create", "epoll_create1", "epoll_ctl",
         "epoll_wait", "epoll_pwait", "epoll_pwait2", "eventfd", "eventfd2", "timerfd_create",
         "timerfd_settime", "timerfd_gettime", "sendfile", "copy_file_range", "getresuid",
-        "getresgid", "madvise", "capget", "capset",
+        "getresgid", "madvise",
     }),
     "M10": frozenset({
-        "mremap", "getrlimit", "getgroups", "setgroups", "mlock",
+        "mremap", "getrlimit", "getgroups", "mlock",
         "munlock", "mlockall", "munlockall", "setrlimit", "inotify_init",
         "inotify_add_watch", "inotify_rm_watch", "splice", "tee", "vmsplice",
         "fallocate", "inotify_init1", "preadv", "pwritev", "memfd_create",
         "mlock2", "preadv2", "pwritev2",
     }),
+    "M11": frozenset({"setuid", "setgid", "setreuid", "setregid", "setresuid", "setresgid", "setfsuid", "setfsgid", "capget", "capset", "setgroups", "prctl", "unshare", "setns"}),
     POST_M10: frozenset({
         "gettimeofday", "time", "times", "sched_setparam", "sched_getparam",
         "sched_setscheduler", "sched_getscheduler", "sched_get_priority_max",
@@ -720,8 +721,8 @@ M8_ARGS: dict[str, int] = {
     "timer_gettime": 2, "timer_getoverrun": 1, "timer_delete": 1,
     # sys
     "sched_yield": 0, "sched_setaffinity": 3, "sched_getaffinity": 3, "getpriority": 2,
-    "setpriority": 3, "getrusage": 2, "sysinfo": 1, "prctl": 5, "statfs": 2, "fstatfs": 2,
-    "clock_getres": 2, "getcpu": 3, "setfsuid": 1, "setfsgid": 1,
+    "setpriority": 3, "getrusage": 2, "sysinfo": 1, "statfs": 2, "fstatfs": 2,
+    "clock_getres": 2, "getcpu": 3,
 }
 
 # How many arguments each of M9_SYSCALLS takes: Linux's x86-64 signatures
@@ -741,7 +742,7 @@ M9_ARGS: dict[str, int] = {
     # C7
     "madvise": 3, "sendfile": 4, "copy_file_range": 6, "getresuid": 3, "getresgid": 3,
     # #537
-    "capget": 2, "capset": 2,
+
 }
 # fmt: on
 
@@ -766,9 +767,26 @@ M10_ARGS: dict[str, int] = {
 }
 # fmt: on
 
+M11_ARGS: dict[str, int] = {
+    "setuid": 1,
+    "setgid": 1,
+    "setreuid": 2,
+    "setregid": 2,
+    "setresuid": 3,
+    "setresgid": 3,
+    "setfsuid": 1,
+    "setfsgid": 1,
+    "capget": 2,
+    "capset": 2,
+    "setgroups": 2,
+    "prctl": 5,
+    "unshare": 1,
+    "setns": 2,
+}
+
 # Expected argument counts for every syscall whose arm is checked for exact
 # register count and exclusivity.
-EXPECTED_ARGS: dict[str, int] = {**M8_ARGS, **M9_ARGS, **M10_ARGS}
+EXPECTED_ARGS: dict[str, int] = {**M8_ARGS, **M9_ARGS, **M10_ARGS, **M11_ARGS}
 
 # The arms written inline in `dispatch`, calling no handler (M6's), by their
 # first syscall.
@@ -1140,7 +1158,7 @@ def _probe_call(syscalls_map: dict, name: str) -> str:
     return f"{entry['calls']} calls ({', '.join(entry['workloads'])})"
 
 
-_REPORT_SECTIONS = ("unplanned", POST_M10, "M10", "ENOSYS", "M8", "M9", "implemented")
+_REPORT_SECTIONS = ("unplanned", POST_M10, "M11", "M10", "ENOSYS", "M8", "M9", "implemented")
 
 
 def _classified_rows(data: dict, baseline: set[str], verbose: bool) -> dict[str, list[str]]:

@@ -791,7 +791,7 @@ pub(super) fn capable_net_admin() -> bool {
     if net_admin_ktest::denied() {
         return false;
     }
-    true
+    crate::vfs::cred::current().capable(lumen_cred::CAP_NET_ADMIN)
 }
 
 /// Default `SO_PEERCRED` value when no peer credentials are recorded
@@ -877,6 +877,9 @@ mod ktest_factory {
 /// `-EAFNOSUPPORT` until C3 UDP, C4 TCP, and C6 ICMP plug their constructors
 /// in here.
 pub fn create_socket(family: Family, kind: SockKind, protocol: i32) -> Result<Arc<dyn SockOps>, u32> {
+    if kind == SockKind::Raw && !crate::vfs::cred::current().capable(lumen_cred::CAP_NET_RAW) {
+        return Err(errno::EPERM);
+    }
     #[cfg(feature = "ktest")]
     if let Some(res) = ktest_factory::try_single(family, kind, protocol) {
         return res;
@@ -3008,7 +3011,7 @@ crate::ktest!(
 );
 
 #[cfg(feature = "ktest")]
-mod sol_socket_ktest_helpers {
+pub(crate) mod sol_socket_ktest_helpers {
     use super::ktest_support::syscall;
     use crate::linux::{general, net, process};
     use crate::user::{copy_from_user, copy_to_user};

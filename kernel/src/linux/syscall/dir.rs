@@ -307,6 +307,7 @@ fn set_cwd(guard: OpenGuard, fallback: impl FnOnce() -> Arc<[u8]>) -> Result<u64
     if guard.inode().inode_type() != InodeType::Dir {
         return Err(errno::ENOTDIR);
     }
+    crate::vfs::cred::access(guard.inode().as_ref(), lumen_cred::Access::EXECUTE).map_err(VfsError::to_errno)?;
     let computed = lumen_vfs::compute_cwd_path(crate::vfs::tables(), guard.inode());
     let (path, unexpected) = kept_cwd_path(computed, fallback);
     if let Some(e) = unexpected

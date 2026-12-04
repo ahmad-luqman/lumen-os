@@ -11,11 +11,4 @@
 inotify_test:Inotify.ExcludeUnlinkMultipleChildren # IN_EXCL_UNLINK tests inode nlink, not the unlinked open dentry; surviving hard link leaks IN_MODIFY; backlog #622
 inotify_test:Inotify.Xattr # setxattr is unimplemented (ENOSYS); backlog #630
 inotify_test:InotifyTest.NotifyNoDeadlock # xattr worker fails at setxattr (ENOSYS), no observed deadlock; backlog #630
-mlock_test:MapLockedTest.RlimitMemlockInsufficient # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
-mlock_test:MapLockedTest.RlimitMemlockZero # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
-mlock_test:MlockTest.RlimitMemlockInsufficient # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
-mlock_test:MlockTest.RlimitMemlockZero # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
-mlock_test:MremapLockedTest.RlimitMemlockInsufficient # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
-mlock_test:MremapLockedTest.RlimitMemlockZero # capset cannot drop CAP_IPC_LOCK; fixed root capabilities until M11 by decision (section 8, B3) #540
 mmap_test:MMapNoFixtureTest.Map32Bit # MAP_32BIT is accepted and ignored by decision (section 8 mmap table); placement stays top-down #578
-rlimits_test:RlimitTest.UnprivilegedSetRlimit # capset cannot drop CAP_SYS_RESOURCE; hard-limit raise remains privileged by decision (section 8, B3) #540

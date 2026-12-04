@@ -104,6 +104,9 @@ pub(super) fn sys_get_robust_list(pid: i32, head_ptr: UserPtr, len_ptr: UserPtr)
         } else {
             process::lookup_thread(pid as u32).ok_or(errno::ESRCH)?
         };
+        if !process::current_process().ptrace_may_access(thread.process(), lumen_cred::PtraceMode::Real) {
+            return Err(errno::EPERM);
+        }
         let head = thread.robust_list();
         user::copy_to_user(len_ptr.addr(), &(size_of::<general::robust_list_head>() as u64).to_ne_bytes())
             .map_err(|_| errno::EFAULT)?;

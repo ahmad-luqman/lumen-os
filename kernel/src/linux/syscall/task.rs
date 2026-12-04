@@ -110,7 +110,7 @@ fn execve(path: UserPtr, argv: UserPtr, envp: UserPtr) -> Result<crate::mm::user
     let (file, argv) = follow_scripts(file, path.as_bytes(), argv, &mut budget)?;
     let (prepared, program) = prepare_exec(file, argv, envp, path.as_bytes(), stack)?;
     process::de_thread()?;
-    commit_exec(prepared);
+    commit_exec(prepared)?;
     Ok(program)
 }
 
@@ -176,6 +176,9 @@ struct PreparedExec {
     files: process::PreparedFiles,
     exe: Option<alloc::sync::Arc<[u8]>>,
     name: crate::sched::TaskName,
+    credential_facts: lumen_cred::Exec,
+    aux_start: u64,
+    has_base: bool,
 }
 
 fn prepare_exec(
@@ -187,20 +190,59 @@ fn prepare_exec(
 ) -> Result<(PreparedExec, crate::mm::user_vm::LoadedProgram), u32> {
     let exe = file.image.as_ref().map(|image| alloc::sync::Arc::clone(&image.path));
     let exec = crate::linux::exec::Exec::from_source(file.source, file.image, open_exec).map_err(|e| e.to_errno())?;
+    let caller = current_process();
+    let credential_facts = exec
+        .credential_facts(
+            &caller.creds(),
+            caller.no_new_privs.load(core::sync::atomic::Ordering::Acquire),
+            caller.shared_fs(),
+        )
+        .map_err(|e| e.to_errno())?;
+    let has_base = exec.has_interp();
+    let argc = argv.refs()?.len();
+    let envc = envp.refs()?.len();
     let rlimit_as = current_process().vm_limits().rlimit_as;
     let (space, program) =
         exec.load_with_stack(&argv.refs()?, &envp.refs()?, execfn, stack, rlimit_as).map_err(|e| e.to_errno())?;
     let files = process::prepare_exec_files()?;
     let name = crate::sched::TaskName::from_comm(execfn.rsplit(|&b| b == b'/').next().unwrap_or_default());
-    Ok((PreparedExec { space: alloc::sync::Arc::new(space), files, exe, name }, program))
+    Ok((
+        PreparedExec {
+            space: alloc::sync::Arc::new(space),
+            files,
+            exe,
+            name,
+            credential_facts,
+            aux_start: program.rsp + ((argc + envc + 3) * 8) as u64,
+            has_base,
+        },
+        program,
+    ))
 }
 
 /// Commit a fully prepared replacement without a recoverable error.
-fn commit_exec(prepared: PreparedExec) {
+fn commit_exec(prepared: PreparedExec) -> Result<(), u32> {
     // Point of no return: release the old image's userspace synchronization.
     let thread = current_thread();
     let old = crate::sched::current_address_space().expect("exec in user space");
+
+    let p = current_process();
+    let result = p.update_creds(|old| {
+        let mut facts = prepared.credential_facts;
+        facts.no_new_privs = p.no_new_privs.load(core::sync::atomic::Ordering::Acquire);
+        facts.shared_fs = p.shared_fs();
+        let file = lumen_cred::File { uid: facts.file_uid, gid: facts.file_gid, mode: facts.mode, directory: false };
+        facts.executable = old.may_access(file, lumen_cred::Access::EXECUTE);
+        facts.readable = old.may_access(file, lumen_cred::Access::READ);
+        let result = old.exec(facts).map_err(super::cred::error)?;
+        Ok((result.creds.clone(), result))
+    })?;
     crate::linux::futex::release_user_sync(&thread, old.users() > 1);
+    p.dumpable.store(u8::from(result.dumpable), core::sync::atomic::Ordering::Release);
+    if result.clear_pdeathsig {
+        p.clear_pdeath_signals();
+    }
+    prepared.space.set_exec_ids(prepared.aux_start, prepared.has_base, &result).expect("fresh initial stack");
     process::commit_unshare(prepared.files);
     process::finish_exec();
     current_process().complete_vfork();
@@ -212,6 +254,7 @@ fn commit_exec(prepared: PreparedExec) {
     crate::sched::set_current_fs_base(0);
     crate::sched::set_restart_block(None);
     crate::sched::set_current_name(prepared.name);
+    Ok(())
 }
 
 fn exec_errno(error: lumen_elf::Errno) -> u32 {

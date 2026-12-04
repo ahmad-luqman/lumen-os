@@ -706,15 +706,15 @@ fn check_capget_capset() -> R {
         eq("capset same set", capset(&mut hdr, expected.as_ptr()), 0)?;
     }
 
-    // 7. capset: dropping a capability returns -EPERM (gVisor SetCapability(cap, false) pattern).
+    // 7. capset: dropping effective capabilities succeeds (gVisor SetCapability(cap, false) pattern).
     let mut dropped = expected;
     dropped[0].effective &= !(1 << CAP_NET_RAW);
     hdr = CapHeader { version: LINUX_CAPABILITY_VERSION_3, pid: 0 };
-    eq("capset drop CAP_NET_RAW", capset(&mut hdr, dropped.as_ptr()), EPERM)?;
+    eq("capset drop CAP_NET_RAW", capset(&mut hdr, dropped.as_ptr()), 0)?;
 
     dropped = expected;
     dropped[1].effective &= !(1 << (CAP_CHECKPOINT_RESTORE - 32));
-    eq("capset drop CAP_CHECKPOINT_RESTORE", capset(&mut hdr, dropped.as_ptr()), EPERM)?;
+    eq("capset drop CAP_CHECKPOINT_RESTORE", capset(&mut hdr, dropped.as_ptr()), 0)?;
 
     // 8. capset: non-self / negative pid -> -EPERM; bad version -> writes VERSION_3 & -EINVAL; NULL data -> -EFAULT.
     for other in [1, -1] {

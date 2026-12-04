@@ -271,7 +271,9 @@ const DGRAM_SLOT_BYTES: usize = size_of::<Datagram<InFlightFile, (), DgramSender
 const LISTENER_SLOT_BYTES: usize = size_of::<usize>() * 4;
 
 fn current_ucred() -> UnixUcred {
-    UnixUcred::new(process::current_process().pid() as i32, 0, 0)
+    let p = process::current_process();
+    let c = p.creds();
+    UnixUcred::new(p.pid() as i32, c.uids().real, c.gids().real)
 }
 
 const fn to_unix_cred(c: AbiUcred) -> UnixUcred {
@@ -452,6 +454,7 @@ fn lookup_unix_target(name: &UnixName, unix_type: UnixType) -> Result<Arc<UnixSo
             if resolved.inode.inode_type() != InodeType::Socket {
                 return Err(errno::ECONNREFUSED);
             }
+            crate::vfs::cred::access(resolved.inode.as_ref(), lumen_cred::Access::WRITE).map_err(VfsError::to_errno)?;
             let key = (resolved.inode.dev_id(), resolved.inode.ino());
             let weak = UNIX_BOUND
                 .lock()

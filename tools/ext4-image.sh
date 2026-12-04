@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Assemble a deterministic ext4 image from a staged directory (#530).
 #
-#   tools/ext4-image.sh (--check | STAGE OUT LABEL UUID SIZE [INODES])
+#   tools/ext4-image.sh (--check | STAGE OUT LABEL UUID SIZE [INODES [METADATA_COMMANDS]])
 #
 # Rewrites mtimes inside STAGE in place (bottom-up to a fixed epoch), creates
 # OUT's parent directory, builds the ext4 filesystem into temporary file
@@ -65,8 +65,8 @@ if (( $# == 1 )) && [[ "$1" == "--check" ]]; then
     exit 0
 fi
 
-if (( $# < 5 || $# > 6 )); then
-    echo "usage: $0 (--check | STAGE OUT LABEL UUID SIZE [INODES])" >&2
+if (( $# < 5 || $# > 7 )); then
+    echo "usage: $0 (--check | STAGE OUT LABEL UUID SIZE [INODES [METADATA_COMMANDS]])" >&2
     exit 2
 fi
 
@@ -76,6 +76,7 @@ LABEL=$3
 UUID=$4
 SIZE=$5
 INODES=${6:-}
+METADATA_COMMANDS=${7:-}
 
 if [[ -z "$OUT" ]]; then
     echo "$TAG: OUT must be non-empty" >&2
@@ -204,6 +205,13 @@ LC_ALL=C awk -v epoch="$FIXED_EPOCH" '
     BEGIN { norm(2) }
     /^Inode [0-9]+ is marked in use$/ { norm($2) }
 ' "$DBG_DIR/testi.out" > "$DBG_DIR/sif.cmd"
+
+# Builder-provided debugfs metadata overrides run inside the temporary image,
+# before fsck and atomic publication. This supports set-ID modes even on hosts
+# whose sandbox silently removes those bits from staged files (#653).
+if [[ -n "$METADATA_COMMANDS" ]]; then
+    cat "$METADATA_COMMANDS" >> "$DBG_DIR/sif.cmd"
+fi
 
 if [[ ! -s "$DBG_DIR/sif.cmd" ]]; then
     echo "$TAG: debugfs produced empty inode normalization script" >&2
