@@ -231,7 +231,7 @@ fn check_sendfile_pipe() -> R {
     eq("sendfile full pipe eagain", sendfile(pw, in_fd, Some(&mut stuck_off), 512), EAGAIN)?;
     eq("eagain offset untouched", stuck_off, 100)?;
 
-    // Drain exactly 4096 bytes (pipe is now 60 KiB full, 4096 bytes free):
+    // Drain exactly 4096 bytes, freeing one whole slot (15 remain occupied):
     // non-blocking sendfile of 6000 bytes transfers partial 4096, updates *offset,
     // and the next call returns -EAGAIN with *offset untouched.
     let mut drain = [0u8; 4096];
@@ -242,7 +242,7 @@ fn check_sendfile_pipe() -> R {
     eq("sendfile after partial eagain", sendfile(pw, in_fd, Some(&mut part_off), LEN - 4096), EAGAIN)?;
     eq("sendfile after partial off untouched", part_off, 4096)?;
 
-    // 4. Blocking pipe with NO reader: sending > 64 KiB fills exact pipe capacity
+    // 4. Blocking pipe with no concurrent reader: > 64 KiB fills all 16 slots
     // (65536) and returns without hanging (Linux `splice_file_to_pipe`).
     let big_w = open_path(BIG_PATH, O_RDWR | O_CREAT | O_TRUNC, 0o644)?;
     let mut blk = [0u8; 4096];
@@ -269,13 +269,14 @@ fn check_sendfile_pipe() -> R {
         ensure("blocking pipe payload match", check[..n] == blk[..n], checked as i64)?;
         checked += n;
     }
-    // Pipe holding 100 bytes takes all 65436 remaining bytes without hanging.
+    // A 100-byte prefix occupies one slot; sendfile takes 15 pages and returns without hanging.
+    // Linux v6.12: fs/splice.c:971-972 caps free slots; mm/filemap.c:2851-2864 adds slots without merging.
     let prefix = [0xabu8; 100];
     write_all(bw, &prefix)?;
     eq("rewind big_in", lseek(big_in, 0, SEEK_SET)?, 0)?;
-    const PART_CAP: usize = PIPE_CAP - 100;
-    eq("sendfile blocking pipe 100+65436", sendfile(bw, big_in, None, BIG_LEN), PART_CAP as i64)?;
-    eq("blocking pipe 65436 offset", lseek(big_in, 0, SEEK_CUR)?, PART_CAP as i64)?;
+    const PART_CAP: usize = 15 * PAGE_SIZE;
+    eq("sendfile blocking pipe 100+61440", sendfile(bw, big_in, None, BIG_LEN), PART_CAP as i64)?;
+    eq("blocking pipe 61440 offset", lseek(big_in, 0, SEEK_CUR)?, PART_CAP as i64)?;
     let mut got_prefix = [0u8; 100];
     read_exact(br, &mut got_prefix)?;
     ensure("blocking pipe 100 prefix", got_prefix == prefix, 0)?;
@@ -284,7 +285,7 @@ fn check_sendfile_pipe() -> R {
         let n = (PART_CAP - checked).min(check.len());
         fill_pattern(&mut blk[..n], (checked / 4096) as u8);
         read_exact(br, &mut check[..n])?;
-        ensure("blocking pipe 65436 payload", check[..n] == blk[..n], checked as i64)?;
+        ensure("blocking pipe 61440 payload", check[..n] == blk[..n], checked as i64)?;
         checked += n;
     }
     close(br)?;

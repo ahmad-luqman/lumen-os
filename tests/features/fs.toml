@@ -651,3 +651,42 @@ tests = ["ktest:lumen_kernel::vfs::procfs::procfs_meminfo_read_sequence_is_consi
 name = "Wave A procfs (#629, #632): /proc/filesystems (0444), /proc/<pid>/comm (0644, kept exited-leader name, single-shot write and per-segment writev leaving f_pos unchanged with O_APPEND support, pwrite64/pwritev -ESPIPE, and sendfile/splice -EINVAL on comm/uid_map/gid_map), /proc/<pid>/limits (0444, live rlimits in Linux format), Weak<Process> binding for comm/limits/maps/statm/status (-ESRCH once reaped; /proc/<pid>/{mounts,uid_map,gid_map} stay readable after reap), and per-Procfs-mount Weak inode cache with stable lock_id/inotify identity and PID-reuse isolation"
 milestone = "post-M10"
 tests = ["cargo:lumen-vfs", "ktest:lumen_kernel::vfs::procfs::procfs_pid_reuse_replaces_cached_inode_and_expires_old_weak", "scenario:test_linux_proc::test_pdeathsig_and_procfs"]
+
+[[feature]]
+name = "Wave B B3 (#619, #620, #633): source-aligned sealed splice rounds, pwritev2 sync on the retained file, page-slot pipe backpressure and merge-first writes"
+milestone = "post-M10"
+tests = [
+    "cargo:lumen-pipe",
+    "ktest:lumen_kernel::linux::pipe::pipe_page_cells_and_descriptions_release_heap",
+    "ktest:lumen_kernel::linux::pipe::vmsplice_user_pieces_stay_adjacent_under_one_lock",
+    "ktest:lumen_kernel::linux::pipe::partial_write_fixture_obeys_slot_backpressure",
+    "ktest:lumen_kernel::linux::syscall::io::io_sendfile_page_sources_fill_multiple_and_single_slots",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_file_page_pieces_fill_slots_without_overconsuming",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_copied_device_uses_zero_offset_pieces",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_and_tee_preserve_slot_counts_and_merge_flags",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_and_tee_large_uneven_slots_use_remaining_length",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_draining_full_pipe_wakes_blocked_writer",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_implicit_position_and_layout_follow_lseek_while_blocked",
+    "ktest:lumen_kernel::linux::syscall::io::io_seal_grow_splice_rounds_follow_source_alignment",
+    "ktest:lumen_kernel::linux::syscall::io::io_pwritev2_sync_keeps_written_file_across_dup2",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_nearly_full_pipe_eintr_preserves_source_and_offset",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_iovecs_keep_page_slots_and_poll_backpressure",
+    "ktest:lumen_kernel::linux::pipe::splice_full_empty_and_short_capacity_are_lossless",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_blocked_waits_release_both_pipes_and_wake",
+    "scenario:test_linux_vm::test_memfd_seals",
+    "scenario:test_linux_io::test_pipes_and_poll",
+    "scenario:test_linux_io::test_splice_tee_sendfile_copy_file_range",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_large_write_uses_free_slots_beyond_copy_buffer",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_wakes_blocked_reader",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_and_tee_wake_blocked_destination_reader",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_draining_full_source_notifies_pollout",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_readerless_and_last_reader_close_deliver_sigpipe",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_blocking_mid_iovec_keeps_partial_count",
+    "ktest:lumen_kernel::linux::syscall::pipe::vmsplice_blocked_signal_returns_eintr_without_queuing",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_file_final_chunk_keeps_partial_page",
+]
+
+[[feature]]
+name = "Wave B integration (#649): failed dentry eviction-queue growth skips caching without eviction or aborting exec"
+milestone = "post-M10"
+tests = ["cargo:lumen-vfs", "ktest:lumen_kernel::linux::exec::streaming_exec_keeps_sources_and_uses_sized_stack"]

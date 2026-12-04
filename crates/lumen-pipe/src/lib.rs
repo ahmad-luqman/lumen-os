@@ -1,6 +1,6 @@
 //! Pure `no_std + alloc` POSIX pipe ring buffer and semantics.
 //!
-//! Models the byte buffer, capacity rules (`F_SETPIPE_SZ`), `PIPE_BUF` write
+//! Models page slots, capacity rules (`F_SETPIPE_SZ`), `PIPE_BUF` write
 //! atomicity, partial writes, EOF and broken-pipe (`-EPIPE`/`SIGPIPE`)
 //! decisions, `FIONREAD`, borrow-guarded `peek`/`commit`, readiness predicates,
 //! and explicit wake signals for Linux/POSIX pipes (`fs/pipe.c`, `pipe(7)`).
@@ -16,7 +16,8 @@
 //! [`Pipe::with_capacity`]) or when [`Pipe::set_capacity`] changes the buffer
 //! size. [`Pipe::read`], [`Pipe::peek`], [`Peeked::commit`],
 //! [`Peeked::commit_prefix`], [`Pipe::write`], [`WriteProgress::step`],
-//! [`Pipe::fionread`], and all readiness predicates never allocate.
+//! [`Pipe::push_slot`], [`move_slots`], [`tee_slots`], [`WriteProgress::next_copy`],
+//! [`Pipe::free_slots`], [`Pipe::fionread`], and all readiness predicates never allocate.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -101,7 +102,7 @@ pub enum SetCapacityError {
     Invalid,
     /// Rounded capacity exceeds `max_bytes` while growing (`-EPERM`).
     OverLimit,
-    /// Rounded capacity is smaller than the bytes currently queued (`-EBUSY`).
+    /// Rounded capacity is smaller than the occupied page slots (`-EBUSY`).
     Busy,
     /// Fallible heap allocation for the pipe buffer failed (`-ENOMEM`).
     NoMemory,
@@ -182,9 +183,8 @@ pub enum PeekOutcome<'a> {
 pub struct Consumed {
     /// Number of bytes removed from the pipe.
     pub n: usize,
-    /// `true` if `n > 0` and the pipe was not [`Pipe::writable`] before the
-    /// read; the kernel must wake all waiting writers (see the wake rules on
-    /// [`WriteProgress`]: writers wait for different amounts).
+    /// `true` if `n > 0` and all slots were occupied before the read; wake
+    /// waiting writers even when this read leaves the first slot occupied.
     pub wake_writers: bool,
 }
 
@@ -232,16 +232,7 @@ impl Peeked<'_> {
     /// Never consumes more bytes than were peeked and never panics.
     pub fn commit_prefix(self, k: usize) -> Consumed {
         let n = k.min(self.len);
-        let was_writable = self.pipe.writable();
-        if n > 0 {
-            let cap = self.pipe.buf.len();
-            self.pipe.head = (self.pipe.head + n) % cap;
-            self.pipe.len -= n;
-            if self.pipe.len == 0 {
-                self.pipe.head = 0;
-            }
-        }
-        Consumed { n, wake_writers: n > 0 && !was_writable }
+        self.pipe.consume(n)
     }
 }
 
@@ -255,7 +246,8 @@ pub enum ChunkError {
     TooLong,
     /// An atomic write (`total <= PIPE_BUF`) was given a partial slice; atomic
     /// writes must be supplied as the full remainder so they commit
-    /// all-or-nothing.
+    /// all-or-nothing. Also rejects a non-atomic chunk shorter than its
+    /// pending first merge.
     SplitAtomic,
 }
 
@@ -267,15 +259,15 @@ pub enum WriteStep {
     Done {
         /// Total bytes written.
         total: usize,
-        /// `true` if `total > 0` and any buffer space remains free; the kernel
+        /// `true` if `total > 0` and a slot remains free; the kernel
         /// wakes the waiting writers (Linux's `wake_next_writer`; a safeguard
         /// with non-exclusive waits, see the wake rules on [`WriteProgress`]).
         wake_next_writer: bool,
     },
     /// Consumed `wrote_now` bytes from `next` (all or a prefix of `next`);
     /// more bytes remain and [`WriteProgress::can_progress`] is still `true`,
-    /// so the caller may immediately fetch [`WriteProgress::next_chunk`] and
-    /// step again without sleeping.
+    /// so the caller may immediately fetch [`WriteProgress::next_copy`] and
+    /// step again under the same pipe lock without sleeping.
     Continue { wrote_now: usize },
     /// Consumed `wrote_now` bytes from `next` (`0` if the pipe lacked the
     /// required room); more bytes remain and the caller must sleep until
@@ -284,7 +276,7 @@ pub enum WriteStep {
     /// No open readers remain (`SIGPIPE`).
     ///
     /// `written` is the number of bytes already transferred in earlier steps.
-    /// Per Linux `fs/pipe.c` (`anon_pipe_write`), the kernel delivers `SIGPIPE`
+    /// Per Linux `fs/pipe.c` (`pipe_write`), the kernel delivers `SIGPIPE`
     /// and returns `written` if `written > 0`, or `-EPIPE` if `written == 0`.
     Broken { written: usize },
 }
@@ -308,230 +300,43 @@ pub enum InterruptedWrite {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultedWrite {
     /// At least one byte was already written before the fault; return this
-    /// partial byte count to userspace (matching Linux `anon_pipe_write`).
+    /// partial byte count to userspace (matching Linux `pipe_write`).
     Partial(usize),
     /// Nothing was written yet; return `-EFAULT`.
     Fault,
 }
 
-/// State machine driving a blocking `write(2)` of any size across chunked
-/// copies from userspace and lock/wait/retry iterations.
+/// Tracks one logical write across copies and waits. The first step may merge
+/// `total % PAGE_SIZE` bytes into the last mergeable slot. Later steps require
+/// a free slot, even if a partial read left unused bytes in an occupied cell.
+/// Atomic writes (at most `PIPE_BUF`) must be supplied whole. Larger writes
+/// use whole-page chunks of at most `max`, apart from the final remainder.
+/// Copy buffers must hold at least one page, so copying cannot introduce
+/// artificial page boundaries.
 ///
-/// POSIX permits splitting writes larger than [`PIPE_BUF`]; Linux's
-/// `anon_pipe_write` merges a sub-page remainder into the last buffer first and
-/// then fills page slots one at a time, sleeping for a free slot. Here, a
-/// non-atomic write (`total > PIPE_BUF`) steps only when at least
-/// `min(remaining, PIPE_BUF)` bytes are free — the byte-ring counterpart of a
-/// free page slot — so a large writer cannot refill every freed byte and
-/// starve small atomic writers or thrash on tiny reads. Writes of at most
-/// [`PIPE_BUF`] bytes remain strictly atomic and require only their own length
-/// in free space.
+/// A read that began full wakes writers even if no slot was freed. Growing
+/// the pipe and releasing its last reader also wake writers. A departing
+/// writer that slept wakes other writers when `writable()` is true. Every
+/// positive write wakes readers. The kernel drops pipe locks before waking
+/// or waiting, and retries the progress predicate after every wake.
 ///
-/// Intentionally neither `Copy` nor `Clone`: stepping a stale copy would
-/// duplicate bytes into the pipe:
-///
+/// Intentionally neither `Copy` nor `Clone`:
 /// ```compile_fail
 /// use lumen_pipe::WriteProgress;
 /// let p = WriteProgress::new(16);
 /// let _dup = p.clone();
 /// ```
-///
-/// # Wake rules (writer and reader wait queues)
-///
-/// Writer waits are **not exclusive**: wake **all** waiting writers, and let
-/// each recheck [`WriteProgress::can_progress`] and sleep again if it still
-/// cannot step. Writers wait for different amounts (an atomic write for its
-/// whole length, a larger write for `min(remaining, PIPE_BUF)`), so waking a
-/// single writer could pick one that still cannot progress while another that
-/// can stays asleep: a 4096-byte writer queued before a 300-byte writer, and a
-/// 300-byte read. Linux can wake one writer exclusively (`wr_wait`) only because
-/// every Linux writer waits for the same thing, one free slot.
-///
-/// - **Writer wake rule 1:** a read (`commit` / `commit_prefix`) that frees
-///   `>= 1` byte from a pipe that was not [`Pipe::writable`] before the read
-///   returns [`Consumed::wake_writers`] `== true` -> wake all waiting writers
-///   (and pollers when `writable()` becomes true).
-/// - **Writer wake rule 2:** a growing [`Pipe::set_capacity`] returns
-///   [`Resized::wake_writers`] `== true` -> wake waiting writers and pollers.
-/// - **Writer wake rule 3:** a writer that leaves after having slept, by
-///   **any** exit (`Done`, `Broken`, copy fault, or interrupted), wakes the
-///   waiting writers if any space is free (`pipe.fionread() < pipe.capacity()`,
-///   provided directly as [`WriteStep::Done::wake_next_writer`] on `Done`).
-///   With non-exclusive waits this is a cheap safeguard rather than a
-///   necessity: a writer only takes space, so it cannot make another eligible.
-/// - **Reader wake rules:** a write that copies `>= 1` byte wakes waiting
-///   readers; a reader that leaves data queued (`!pipe.is_empty()` after
-///   `commit` / `commit_prefix`) wakes the next reader (Linux `wake_next_reader`);
-///   [`Released::Last`] on either end wakes **all** waiters on the opposite end
-///   and all pollers (`wake_up_interruptible_all`).
-///
-/// # Blocking kernel write loop
-///
-/// Check readers **before** the first `copy_from_user` so a bad pointer with no
-/// readers returns `SIGPIPE` + `-EPIPE` rather than `-EFAULT`. On an
-/// interrupted wait, retake the lock and step once more before checking the
-/// signal, returning [`WriteProgress::interrupted`] only if that step is
-/// [`WriteStep::NeedSpace`]. A [`ChunkError`] indicates a kernel bug: log it
-/// and return `-EIO` (never `.expect()`).
-///
-/// ```ignore
-/// if user_len == 0 {
-///     return Ok(0);
-/// }
-/// if inode.lock().writer_error() {
-///     deliver_sigpipe_to_current();
-///     return Err(EPIPE);
-/// }
-/// let mut progress = WriteProgress::new(user_len);
-/// let mut kbuf = [0u8; PIPE_BUF];
-/// let mut slept = false;
-/// let mut interrupted = false;
-/// loop {
-///     let range = progress.next_chunk(kbuf.len());
-///     if copy_from_user(&mut kbuf[..range.len()], user_ptr + range.start).is_err() {
-///         if slept {
-///             let pipe = inode.lock();
-///             if pipe.fionread() < pipe.capacity() {
-///                 drop(pipe);
-///                 inode.wake_next_writer();
-///             }
-///         }
-///         return match progress.faulted() {
-///             FaultedWrite::Partial(n) => Ok(n),
-///             FaultedWrite::Fault => Err(EFAULT),
-///         };
-///     }
-///     let step = {
-///         let mut pipe = inode.lock();
-///         match progress.step(&mut pipe, &kbuf[..range.len()]) {
-///             Ok(step) => step,
-///             Err(err) => {
-///                 log::error!("pipe: invalid write chunk: {err:?}");
-///                 let wake = slept && pipe.fionread() < pipe.capacity();
-///                 drop(pipe);
-///                 if wake {
-///                     inode.wake_next_writer();
-///                 }
-///                 return Err(EIO);
-///             }
-///         }
-///     };
-///     match step {
-///         WriteStep::Done { total, wake_next_writer } => {
-///             if total > 0 {
-///                 inode.wake_readers();
-///             }
-///             if wake_next_writer {
-///                 inode.wake_next_writer();
-///             }
-///             return Ok(total);
-///         }
-///         WriteStep::Continue { wrote_now } => {
-///             if wrote_now > 0 {
-///                 inode.wake_readers();
-///             }
-///         }
-///         WriteStep::NeedSpace { wrote_now } => {
-///             if wrote_now > 0 {
-///                 inode.wake_readers();
-///             }
-///             if interrupted {
-///                 if slept {
-///                     let pipe = inode.lock();
-///                     if pipe.fionread() < pipe.capacity() {
-///                         drop(pipe);
-///                         inode.wake_next_writer();
-///                     }
-///                 }
-///                 return match progress.interrupted() {
-///                     InterruptedWrite::Partial(n) => Ok(n),
-///                     InterruptedWrite::Restart => Err(ERESTARTSYS),
-///                 };
-///             }
-///             slept = true;
-///             interrupted = wait_for_write_progress(&inode, &progress).is_interrupted();
-///         }
-///         WriteStep::Broken { written } => {
-///             if slept {
-///                 let pipe = inode.lock();
-///                 if pipe.fionread() < pipe.capacity() {
-///                     drop(pipe);
-///                     inode.wake_next_writer();
-///                 }
-///             }
-///             deliver_sigpipe_to_current();
-///             return if written > 0 { Ok(written) } else { Err(EPIPE) };
-///         }
-///     }
-/// }
-/// ```
-///
-/// # Non-blocking (`O_NONBLOCK`) kernel write loop
-///
-/// For `user_len <= PIPE_BUF`, check `writer_error()` first, copy all
-/// `user_len` bytes into `kbuf`, and call [`Pipe::write`] once. For
-/// `user_len > PIPE_BUF` with chunked copies, loop under the pipe `SleepMutex`
-/// so partial writes up to `free` bytes never trip the `<= PIPE_BUF` atomic
-/// rule on a small chunk:
-///
-/// ```ignore
-/// if user_len == 0 {
-///     return Ok(0);
-/// }
-/// let mut written = 0usize;
-/// let mut kbuf = [0u8; PIPE_BUF];
-/// let mut pipe = inode.lock();
-/// while written < user_len {
-///     if pipe.writer_error() {
-///         deliver_sigpipe_to_current();
-///         return if written > 0 { Ok(written) } else { Err(EPIPE) };
-///     }
-///     let avail = pipe.capacity() - pipe.fionread();
-///     let chunk_len = if user_len <= PIPE_BUF {
-///         if avail < user_len {
-///             return Err(EAGAIN);
-///         }
-///         user_len
-///     } else {
-///         if avail == 0 {
-///             break;
-///         }
-///         (user_len - written).min(avail).min(kbuf.len())
-///     };
-///     if copy_from_user(&mut kbuf[..chunk_len], user_ptr + written).is_err() {
-///         if written > 0 {
-///             drop(pipe);
-///             inode.wake_readers(); // earlier chunks queued data: wake before returning
-///             return Ok(written);
-///         }
-///         return Err(EFAULT);
-///     }
-///     match pipe.write(&kbuf[..chunk_len]) {
-///         WriteOutcome::Wrote(n) => written += n,
-///         WriteOutcome::WouldBlock => break,
-///         WriteOutcome::Broken => {
-///             deliver_sigpipe_to_current();
-///             return if written > 0 { Ok(written) } else { Err(EPIPE) };
-///         }
-///     }
-/// }
-/// if written > 0 {
-///     inode.wake_readers();
-///     Ok(written)
-/// } else {
-///     Err(EAGAIN)
-/// }
-/// ```
 #[derive(Debug, PartialEq, Eq)]
 pub struct WriteProgress {
     total: usize,
     written: usize,
+    merge_pending: bool,
 }
 
 impl WriteProgress {
     /// Start tracking a blocking write of `total` bytes.
     pub const fn new(total: usize) -> Self {
-        Self { total, written: 0 }
+        Self { total, written: 0, merge_pending: true }
     }
 
     const fn is_atomic(&self) -> bool {
@@ -542,17 +347,36 @@ impl WriteProgress {
         self.total - self.written
     }
 
-    /// Byte range within the caller's write buffer to supply to the next
-    /// [`WriteProgress::step`] call, capped at `max` bytes for non-atomic
-    /// writes.
-    ///
-    /// For atomic writes (`total <= PIPE_BUF`), always returns the entire
-    /// remainder (`0..total`) regardless of `max` so the write can commit
-    /// all-or-nothing. Returns an empty range (`total..total`) once complete.
-    pub const fn next_chunk(&self, max: usize) -> Range<usize> {
+    /// Bytes already committed by this logical write.
+    pub const fn written(&self) -> usize {
+        self.written
+    }
+
+    fn pending_merge(&self, pipe: &Pipe) -> usize {
+        if self.merge_pending { pipe.merge_len(self.total) } else { 0 }
+    }
+
+    /// Next copy range, bounded by `copy_capacity` (at least one page).
+    /// Non-final chunks of non-atomic writes are whole pages. Atomic writes
+    /// are supplied whole; a completed write returns an empty range.
+    pub const fn next_chunk(&self, copy_capacity: usize) -> Range<usize> {
+        debug_assert!(copy_capacity >= PAGE_SIZE);
         let rem = self.remaining();
+        let max = copy_capacity / PAGE_SIZE * PAGE_SIZE;
         let len = if self.is_atomic() || rem <= max { rem } else { max };
         self.written..(self.written + len)
+    }
+
+    /// Copy range for a caller holding the pipe lock through copying and step.
+    /// A possible first merge copies exactly its prefix, so faults in later
+    /// pages cannot prevent that prefix from being committed. `max` is the
+    /// copy buffer's capacity and must be at least one page.
+    pub fn next_copy(&self, pipe: &Pipe, max: usize) -> Range<usize> {
+        debug_assert!(max >= PAGE_SIZE);
+        let merge = self.pending_merge(pipe);
+        let range = if merge != 0 { self.written..self.written + merge } else { self.next_chunk(max) };
+        debug_assert!(range.len() <= max);
+        range
     }
 
     /// Whether calling [`WriteProgress::step`] on `pipe` will either finish,
@@ -560,27 +384,27 @@ impl WriteProgress {
     /// of the check).
     pub fn can_progress(&self, pipe: &Pipe) -> bool {
         let rem = self.remaining();
-        rem == 0 || pipe.readers == 0 || pipe.allowed(rem, true) > 0
+        rem == 0 || pipe.readers == 0 || pipe.writable() || self.pending_merge(pipe) != 0
     }
 
     /// Execute one non-sleeping iteration of the blocking write against `pipe`,
     /// consuming a prefix of `next`.
     ///
-    /// Check order (matching Linux `fs/pipe.c` `anon_pipe_write`):
+    /// Check order (matching Linux `fs/pipe.c` `pipe_write`):
     /// 1. Validate `next` against the remaining byte count.
     /// 2. If nothing remains (including `WriteProgress::new(0)` with `&[]`),
     ///    return [`WriteStep::Done`] before checking readers.
     /// 3. If no readers remain, return [`WriteStep::Broken`] before writing
     ///    any byte.
-    /// 4. Otherwise write up to `next.len()` bytes if the pipe meets the
-    ///    progress threshold (`min(remaining, PIPE_BUF)`).
+    /// 4. Merge once if possible, otherwise fill free page slots.
     ///
     /// # Errors
     ///
     /// Returns [`ChunkError::TooLong`] if `next.len()` exceeds remaining bytes,
     /// [`ChunkError::Empty`] if `next` is empty while bytes remain, or
     /// [`ChunkError::SplitAtomic`] if an atomic write (`total <= PIPE_BUF`) is
-    /// given fewer bytes than its full remainder.
+    /// given fewer bytes than its full remainder, or a non-atomic chunk is
+    /// shorter than the pending first merge.
     ///
     /// Never allocates.
     pub fn step(&mut self, pipe: &mut Pipe, next: &[u8]) -> Result<WriteStep, ChunkError> {
@@ -601,15 +425,24 @@ impl WriteProgress {
             return Ok(WriteStep::Broken { written: self.written });
         }
 
-        let allowed = pipe.allowed(rem, true);
-        if allowed == 0 {
+        let merge = self.pending_merge(pipe);
+        // A merge is one indivisible copy, like an atomic sub-page write.
+        if merge > next.len() {
+            return Err(ChunkError::SplitAtomic);
+        }
+        self.merge_pending = false;
+        let n = if merge != 0 {
+            pipe.merge_bytes(&next[..merge]);
+            merge
+        } else {
+            pipe.push_write_slots(next)
+        };
+        if n == 0 {
             return Ok(WriteStep::NeedSpace { wrote_now: 0 });
         }
-        let n = allowed.min(next.len());
-        pipe.push_bytes(&next[..n]);
         self.written += n;
         if self.remaining() == 0 {
-            Ok(WriteStep::Done { total: self.total, wake_next_writer: pipe.free_space() > 0 })
+            Ok(WriteStep::Done { total: self.total, wake_next_writer: pipe.writable() })
         } else if self.can_progress(pipe) {
             Ok(WriteStep::Continue { wrote_now: n })
         } else {
@@ -630,14 +463,16 @@ impl WriteProgress {
     }
 }
 
-/// A POSIX pipe byte ring buffer with open reader/writer file-description counts.
+/// A POSIX pipe page-slot ring with open reader/writer file-description counts.
 ///
 /// The kernel must protect a `Pipe` with a `SleepMutex` (never an IRQ-off
 /// `SpinLock`), since [`Pipe::set_capacity`] allocates and copies under it and
 /// read/write paths may copy to/from user memory while holding it.
 pub struct Pipe {
-    buf: Vec<u8>,
+    cells: Vec<Cell>,
     head: usize,
+    tail: usize,
+    used: usize,
     len: usize,
     readers: usize,
     writers: usize,
@@ -646,7 +481,7 @@ pub struct Pipe {
 impl fmt::Debug for Pipe {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Pipe")
-            .field("capacity", &self.buf.len())
+            .field("capacity", &self.capacity())
             .field("len", &self.len)
             .field("readers", &self.readers)
             .field("writers", &self.writers)
@@ -654,16 +489,26 @@ impl fmt::Debug for Pipe {
     }
 }
 
-fn alloc_buf(cap: usize) -> Result<Vec<u8>, NoMemory> {
-    let mut buf = Vec::new();
-    buf.try_reserve_exact(cap).map_err(|_| NoMemory)?;
-    buf.resize(cap, 0);
-    Ok(buf)
+// Each occupied cell has 0 < len and offset + len <= PAGE_SIZE. The byte
+// count is the sum of occupied lengths; head is the next write index.
+#[derive(Clone)]
+struct Cell {
+    bytes: [u8; PAGE_SIZE],
+    offset: usize,
+    len: usize,
+    mergeable: bool,
+}
+
+fn alloc_buf(cap: usize) -> Result<Vec<Cell>, NoMemory> {
+    let mut cells = Vec::new();
+    cells.try_reserve_exact(cap / PAGE_SIZE).map_err(|_| NoMemory)?;
+    cells.resize_with(cap / PAGE_SIZE, || Cell { bytes: [0; PAGE_SIZE], offset: 0, len: 0, mergeable: false });
+    Ok(cells)
 }
 
 impl Pipe {
-    const fn with_buf(buf: Vec<u8>, readers: usize, writers: usize) -> Self {
-        Self { buf, head: 0, len: 0, readers, writers }
+    const fn with_buf(cells: Vec<Cell>, readers: usize, writers: usize) -> Self {
+        Self { cells, head: 0, tail: 0, used: 0, len: 0, readers, writers }
     }
 
     /// Create an anonymous pipe with [`DEFAULT_CAPACITY`] (16 pages = 64 KiB),
@@ -708,7 +553,7 @@ impl Pipe {
     /// Current buffer capacity in bytes (always a power-of-two multiple of
     /// [`PAGE_SIZE`]).
     pub const fn capacity(&self) -> usize {
-        self.buf.len()
+        self.cells.len() * PAGE_SIZE
     }
 
     /// Whether the pipe holds zero unread bytes.
@@ -722,8 +567,15 @@ impl Pipe {
         self.len
     }
 
+    #[cfg(test)]
     const fn free_space(&self) -> usize {
-        self.buf.len() - self.len
+        self.capacity() - self.len
+    }
+
+    /// Unoccupied slots (`max_usage - occupancy`). Zero is Linux's
+    /// `pipe_full`; slot occupancy governs writability, POLLOUT and shrink EBUSY.
+    pub const fn free_slots(&self) -> usize {
+        self.cells.len() - self.used
     }
 
     /// Number of open read file descriptions.
@@ -795,8 +647,8 @@ impl Pipe {
     /// - Rounds `bytes` up to a power-of-two multiple of [`PAGE_SIZE`] (at
     ///   least one page).
     /// - Enforces `max_bytes` against the *rounded* size only when growing
-    ///   (`new_cap > capacity()`); shrinking is always permitted unless queued
-    ///   bytes would not fit.
+    ///   (`new_cap > capacity()`); shrinking is always permitted unless occupied
+    ///   slots would not fit.
     /// - If `new_cap == capacity()`, returns `Ok(Resized { capacity, wake_writers: false })`
     ///   without allocating. When growing succeeds, `wake_writers` is `true`.
     ///
@@ -804,9 +656,7 @@ impl Pipe {
     ///
     /// - [`SetCapacityError::Invalid`] (`-EINVAL`): `bytes > (1 << 31)`.
     /// - [`SetCapacityError::OverLimit`] (`-EPERM`): growing past `max_bytes`.
-    /// - [`SetCapacityError::Busy`] (`-EBUSY`): `fionread() > new_cap` (checked
-    ///   by bytes before allocating; Linux compares occupied page slots so it
-    ///   can refuse some shrinks this byte ring accepts).
+    /// - [`SetCapacityError::Busy`] (`-EBUSY`): occupied slots exceed the new size.
     /// - [`SetCapacityError::NoMemory`] (`-ENOMEM`): allocation failed; the
     ///   existing buffer and queued bytes stay intact.
     pub fn set_capacity(&mut self, bytes: usize, max_bytes: usize) -> Result<Resized, SetCapacityError> {
@@ -815,55 +665,66 @@ impl Pipe {
         if new_cap > old_cap && new_cap > max_bytes {
             return Err(SetCapacityError::OverLimit);
         }
-        if self.len > new_cap {
+        if self.used > new_cap / PAGE_SIZE {
             return Err(SetCapacityError::Busy);
         }
         if new_cap == old_cap {
             return Ok(Resized { capacity: new_cap, wake_writers: false });
         }
 
-        let mut new_buf = alloc_buf(new_cap)?;
-        self.copy_out(&mut new_buf[..self.len]);
-        self.buf = new_buf;
-        self.head = 0;
+        let mut cells = alloc_buf(new_cap)?;
+        for (i, cell) in cells.iter_mut().take(self.used).enumerate() {
+            *cell = self.slot(i).clone();
+        }
+        self.cells = cells;
+        self.tail = 0;
+        self.head = self.used % self.cells.len();
         Ok(Resized { capacity: new_cap, wake_writers: new_cap > old_cap })
     }
 
-    /// Attempt one non-blocking write of `data` into the pipe (Linux
-    /// `fs/pipe.c` `anon_pipe_write`, `pipe(7)`).
-    ///
-    /// Blocking writes should use [`WriteProgress`] instead.
-    ///
-    /// Rules guaranteed:
-    /// - An empty write (`data.is_empty()`) returns [`WriteOutcome::Wrote`]
-    ///   with `0` immediately, even when full or when no readers remain.
-    /// - For any non-empty write, if no readers remain, returns
-    ///   [`WriteOutcome::Broken`] before checking buffer space.
-    /// - Writes of at most [`PIPE_BUF`] bytes are atomic (all-or-nothing):
-    ///   returns [`WriteOutcome::WouldBlock`] if fewer than `data.len()` bytes
-    ///   are free.
-    /// - Writes larger than [`PIPE_BUF`] write what fits (partial write) and
-    ///   return [`WriteOutcome::WouldBlock`] only when zero bytes are free.
-    ///
-    /// Never allocates.
+    /// Attempt one logical nonblocking write. Empty writes succeed even with
+    /// no readers; nonempty readerless writes are broken. Merge the sub-page
+    /// remainder first, then fill free slots. Writes at most `PIPE_BUF` are
+    /// all-or-nothing. Never allocates.
     pub fn write(&mut self, data: &[u8]) -> WriteOutcome {
-        if data.is_empty() {
-            return WriteOutcome::Wrote(0);
+        let mut progress = WriteProgress::new(data.len());
+        loop {
+            let next = &data[progress.written..];
+            match progress.step(self, next).expect("complete write slice") {
+                WriteStep::Done { total, .. } => return WriteOutcome::Wrote(total),
+                WriteStep::Continue { .. } => {}
+                WriteStep::NeedSpace { .. } => {
+                    return if progress.written == 0 {
+                        WriteOutcome::WouldBlock
+                    } else {
+                        WriteOutcome::Wrote(progress.written)
+                    };
+                }
+                WriteStep::Broken { .. } => return WriteOutcome::Broken,
+            }
         }
-        if self.readers == 0 {
+    }
+
+    /// Add exactly one unmergeable page piece. Returns `Broken` with no
+    /// readers (checked first). Empty or out-of-page pieces are caller bugs:
+    /// debug builds assert; release builds return `WouldBlock`. A full pipe
+    /// also returns `WouldBlock`, without changing bytes. Never allocates.
+    pub fn push_slot(&mut self, bytes: &[u8], offset: usize) -> WriteOutcome {
+        if self.writer_error() {
             return WriteOutcome::Broken;
         }
-        let n = self.allowed(data.len(), false);
-        if n == 0 {
+        let valid = !bytes.is_empty() && offset < PAGE_SIZE && bytes.len() <= PAGE_SIZE - offset;
+        debug_assert!(valid, "a slot must hold a nonempty piece within one page");
+        if !valid || !self.writable() {
             return WriteOutcome::WouldBlock;
         }
-        self.push_bytes(&data[..n]);
-        WriteOutcome::Wrote(n)
+        self.insert(bytes, offset, false);
+        WriteOutcome::Wrote(bytes.len())
     }
 
     /// Non-destructively copy up to `dst.len()` queued bytes into `dst` in FIFO
     /// order, returning a [`Peeked`] borrow guard that commits or abandons the
-    /// read (Linux `fs/pipe.c` `anon_pipe_read`).
+    /// read (Linux `fs/pipe.c` `pipe_read`).
     ///
     /// - An empty `dst` yields `PeekOutcome::Data` with `len() == 0`.
     /// - If empty and no writers remain, returns [`PeekOutcome::Eof`].
@@ -876,7 +737,7 @@ impl Pipe {
     /// `wake_writers`) before looping while more data is queued and user space
     /// remains. If `copy_to_user` faults on a chunk, drop [`Peeked`] so those
     /// bytes stay queued, and return the bytes committed so far — or `-EFAULT`
-    /// if none were committed yet (Linux `anon_pipe_read`). When returning with
+    /// if none were committed yet (Linux `pipe_read`). When returning with
     /// data still queued (`!pipe.is_empty()`), wake the next waiting reader.
     ///
     /// Never allocates.
@@ -918,18 +779,10 @@ impl Pipe {
         self.len > 0 || self.writers == 0
     }
 
-    /// Write-end room readiness at the time of the check: `true` when a write
-    /// of up to [`PIPE_BUF`] bytes fits now (`capacity - fionread >= PIPE_BUF`).
-    ///
-    /// This is the byte-ring counterpart of Linux `fs/pipe.c` `pipe_poll`'s
-    /// `!pipe_full(head, tail, pipe->max_usage)`. Because Linux counts page
-    /// slots rather than bytes, Linux can report full earlier; this predicate
-    /// is true whenever Linux sets `EPOLLOUT`, and sometimes when it does not.
-    /// As in `pipe_poll`, it checks room alone and is independent of
-    /// `readers()`; a missing reader is reported separately by
-    /// [`Pipe::writer_error`] (`EPOLLERR`).
+    /// Slot-based write readiness (`POLLOUT`), independent of reader count.
+    /// A merge can succeed even when this is false.
     pub const fn writable(&self) -> bool {
-        self.free_space() >= PIPE_BUF
+        self.free_slots() != 0
     }
 
     /// `POLLHUP` for the read end: `true` when no writers remain open.
@@ -951,40 +804,122 @@ impl Pipe {
         self.readers == 0
     }
 
-    /// Return how many bytes of a `len`-byte write may be copied now: `0` if
-    /// `free_space()` is below the progress threshold, otherwise
-    /// `len.min(free_space())`.
-    ///
-    /// - Blocking (`WriteProgress`): threshold is `len.min(PIPE_BUF)`.
-    /// - Non-blocking (`Pipe::write`): threshold is `len` for atomic writes
-    ///   (`len <= PIPE_BUF`), else `1`.
-    fn allowed(&self, len: usize, blocking: bool) -> usize {
-        let free = self.free_space();
-        let need = if blocking || len <= PIPE_BUF { len.min(PIPE_BUF) } else { 1 };
-        if free < need { 0 } else { len.min(free) }
+    fn last_index(&self) -> usize {
+        (self.head + self.cells.len() - 1) % self.cells.len()
     }
 
-    fn push_bytes(&mut self, src: &[u8]) {
-        let n = src.len();
-        debug_assert!(n <= self.free_space());
-        let cap = self.buf.len();
-        let tail = (self.head + self.len) % cap;
-        let first = n.min(cap - tail);
-        self.buf[tail..tail + first].copy_from_slice(&src[..first]);
-        let second = n - first;
-        self.buf[..second].copy_from_slice(&src[first..]);
-        self.len += n;
+    fn slot(&self, i: usize) -> &Cell {
+        debug_assert!(i < self.used);
+        &self.cells[(self.tail + i) % self.cells.len()]
+    }
+
+    fn merge_len(&self, total: usize) -> usize {
+        let chars = total % PAGE_SIZE;
+        if self.used == 0 || chars == 0 {
+            return 0;
+        }
+        let last = &self.cells[self.last_index()];
+        if last.mergeable && last.offset + last.len + chars <= PAGE_SIZE { chars } else { 0 }
+    }
+
+    fn merge_bytes(&mut self, bytes: &[u8]) {
+        let index = self.last_index();
+        let cell = &mut self.cells[index];
+        let end = cell.offset + cell.len;
+        cell.bytes[end..end + bytes.len()].copy_from_slice(bytes);
+        cell.len += bytes.len();
+        self.len += bytes.len();
+    }
+
+    fn insert(&mut self, bytes: &[u8], offset: usize, mergeable: bool) {
+        debug_assert!(self.writable() && !bytes.is_empty() && offset + bytes.len() <= PAGE_SIZE);
+        let cell = &mut self.cells[self.head];
+        cell.bytes[offset..offset + bytes.len()].copy_from_slice(bytes);
+        cell.offset = offset;
+        cell.len = bytes.len();
+        cell.mergeable = mergeable;
+        self.head = (self.head + 1) % self.cells.len();
+        self.used += 1;
+        self.len += bytes.len();
+    }
+
+    fn push_write_slots(&mut self, bytes: &[u8]) -> usize {
+        let mut n = 0;
+        for piece in bytes.chunks(PAGE_SIZE).take(self.free_slots()) {
+            self.insert(piece, 0, true);
+            n += piece.len();
+        }
+        n
+    }
+
+    fn consume(&mut self, n: usize) -> Consumed {
+        debug_assert!(n <= self.len);
+        let wake_writers = n != 0 && !self.writable();
+        let mut left = n;
+        while left != 0 {
+            let cell = &mut self.cells[self.tail];
+            let take = left.min(cell.len);
+            cell.offset += take;
+            cell.len -= take;
+            left -= take;
+            if cell.len == 0 {
+                self.tail = (self.tail + 1) % self.cells.len();
+                self.used -= 1;
+            }
+        }
+        self.len -= n;
+        Consumed { n, wake_writers }
     }
 
     fn copy_out(&self, dst: &mut [u8]) -> usize {
-        let n = dst.len().min(self.len);
-        let cap = self.buf.len();
-        let first = n.min(cap - self.head);
-        dst[..first].copy_from_slice(&self.buf[self.head..self.head + first]);
-        let second = n - first;
-        dst[first..n].copy_from_slice(&self.buf[..second]);
-        n
+        let mut done = 0;
+        for i in 0..self.used {
+            let cell = self.slot(i);
+            let n = cell.len.min(dst.len() - done);
+            dst[done..done + n].copy_from_slice(&cell.bytes[cell.offset..cell.offset + n]);
+            done += n;
+            if done == dst.len() {
+                break;
+            }
+        }
+        done
     }
+}
+
+/// Move page pieces between independently allocated pipes. Whole slots keep
+/// their offset and merge flag; a partial destination slot cannot merge.
+/// Returns consumption and the source's writer-wakeup decision. Never allocates.
+pub fn move_slots(src: &mut Pipe, dst: &mut Pipe, max: usize) -> Consumed {
+    let n = transfer_slots(src, dst, max, false);
+    src.consume(n)
+}
+
+/// Copy page pieces without consuming the source. Copied slots cannot merge.
+/// Never allocates and returns zero if the destination has no readers or slots.
+#[must_use]
+pub fn tee_slots(src: &Pipe, dst: &mut Pipe, max: usize) -> usize {
+    transfer_slots(src, dst, max, true)
+}
+
+fn transfer_slots(src: &Pipe, dst: &mut Pipe, max: usize, duplicate: bool) -> usize {
+    if dst.writer_error() {
+        return 0;
+    }
+    let mut done = 0;
+    for i in 0..src.used.min(dst.free_slots()) {
+        let cell = src.slot(i);
+        let n = cell.len.min(max - done);
+        if n == 0 {
+            break;
+        }
+        dst.insert(
+            &cell.bytes[cell.offset..cell.offset + n],
+            cell.offset,
+            !duplicate && n == cell.len && cell.mergeable,
+        );
+        done += n;
+    }
+    done
 }
 
 fn release_end(count: &mut usize) -> Released {
@@ -1144,16 +1079,16 @@ mod tests {
                 100,
                 WriteOutcome::Wrote(100),
                 true,
-                WriteStep::Done { total: 100, wake_next_writer: true },
+                WriteStep::Done { total: 100, wake_next_writer: false },
             ),
             (PAGE_SIZE, 99, 100, WriteOutcome::WouldBlock, false, WriteStep::NeedSpace { wrote_now: 0 }),
             (
                 PAGE_SIZE,
                 PIPE_BUF - 1,
                 PIPE_BUF + 1,
-                WriteOutcome::Wrote(PIPE_BUF - 1),
-                false,
-                WriteStep::NeedSpace { wrote_now: 0 },
+                WriteOutcome::Wrote(1),
+                true,
+                WriteStep::NeedSpace { wrote_now: 1 },
             ),
             (PAGE_SIZE, 0, PIPE_BUF + 1, WriteOutcome::WouldBlock, false, WriteStep::NeedSpace { wrote_now: 0 }),
             (
@@ -1176,9 +1111,9 @@ mod tests {
                 DEFAULT_CAPACITY,
                 PIPE_BUF - 1,
                 PIPE_BUF + 1,
-                WriteOutcome::Wrote(PIPE_BUF - 1),
-                false,
-                WriteStep::NeedSpace { wrote_now: 0 },
+                WriteOutcome::Wrote(1),
+                true,
+                WriteStep::NeedSpace { wrote_now: 1 },
             ),
             (
                 DEFAULT_CAPACITY,
@@ -1246,15 +1181,15 @@ mod tests {
         assert_eq!(p.free_space(), 1000);
 
         let payload = ramp(7, PIPE_BUF + 500);
-        assert_eq!(p.write(&payload), WriteOutcome::Wrote(1000));
-        assert_eq!(p.free_space(), 0);
-        assert_eq!(p.write(&payload[1000..]), WriteOutcome::WouldBlock);
+        assert_eq!(p.write(&payload), WriteOutcome::Wrote(500));
+        assert_eq!(p.free_space(), 500);
+        assert_eq!(p.write(&payload[500..]), WriteOutcome::WouldBlock);
         assert_eq!(p.write(&[]), WriteOutcome::Wrote(0));
 
         let mut out = vec![0u8; 2 * PAGE_SIZE];
-        assert_eq!(p.read(&mut out), ReadOutcome::Read(2 * PAGE_SIZE));
+        assert_eq!(p.read(&mut out), ReadOutcome::Read(2 * PAGE_SIZE - 500));
         assert_eq!(&out[..seed.len()], &seed[..]);
-        assert_eq!(&out[seed.len()..], &payload[..1000]);
+        assert_eq!(&out[seed.len()..seed.len() + 500], &payload[..500]);
 
         // Writing more than the full pipe capacity into an empty pipe writes
         // exactly `capacity()` bytes.
@@ -1369,7 +1304,8 @@ mod tests {
     #[test]
     fn peeked_guard_preserves_bytes_on_drop_and_reports_wake_signals() {
         let mut p = Pipe::with_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
-        // Position head at PAGE_SIZE - 5 without emptying so "ABCDEFGHIJ" wraps across PAGE_SIZE.
+        // Two cells, both occupied: peek crosses a real slot boundary.
+        let _ = p.set_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
         assert_eq!(p.write(&vec![0x22; PAGE_SIZE - 5]), WriteOutcome::Wrote(PAGE_SIZE - 5));
         assert_eq!(p.write(b"ABCDE"), WriteOutcome::Wrote(5));
         assert_eq!(p.read(&mut vec![0u8; PAGE_SIZE - 5]), ReadOutcome::Read(PAGE_SIZE - 5));
@@ -1400,7 +1336,7 @@ mod tests {
         assert_eq!(peeked.commit_prefix(0), Consumed { n: 0, wake_writers: false });
         assert_eq!(p.fionread(), 10);
 
-        // commit_prefix(7) on a 1-page pipe (was not writable!) wakes writers.
+        // Both slots were occupied at entry: committing across them wakes writers.
         let PeekOutcome::Data(peeked) = p.peek(&mut dst2[..7]) else {
             panic!("expected Data");
         };
@@ -1414,7 +1350,7 @@ mod tests {
         };
         assert_eq!(peeked.len(), 3);
         assert_eq!(&tail[..3], b"HIJ");
-        assert_eq!(peeked.commit_prefix(99), Consumed { n: 3, wake_writers: true });
+        assert_eq!(peeked.commit_prefix(99), Consumed { n: 3, wake_writers: false });
         assert!(p.is_empty());
 
         // Empty pipe with open writer: WouldBlock for non-empty dst, Data(0) for empty dst.
@@ -1436,13 +1372,8 @@ mod tests {
 
     #[test]
     fn sub_pipe_buf_waiter_is_woken_by_small_read_and_wake_signals() {
-        // Reproduces the round-2 deadlock scenario on a 64 KiB pipe:
-        // 1) Pipe holds 65,300 bytes (free = 236 < PIPE_BUF, so !writable()).
-        // 2) Child blocks writing 300 bytes (can_progress is false).
-        // 3) Parent reads 500 bytes -> free = 736 (still !writable()!), yet
-        //    Consumed::wake_writers MUST be true so the 300-byte writer wakes.
-        // 4) Child writes 300 bytes -> Done { total: 300, wake_next_writer: true }
-        //    because 436 bytes remain free for another small writer.
+        // A small read wakes a full pipe's writers, but cannot make a slot
+        // available until it drains the first page completely.
         let mut p = Pipe::try_new().unwrap();
         let initial = vec![0x42; 65_300];
         assert_eq!(p.write(&initial), WriteOutcome::Wrote(65_300));
@@ -1459,11 +1390,17 @@ mod tests {
         };
         let consumed = peeked.commit();
         assert_eq!(consumed, Consumed { n: 500, wake_writers: true });
-        assert!(!p.writable(), "pipe must still be below PIPE_BUF free");
+        assert!(!p.writable(), "no slot frees until the first page drains");
         assert!(!p.is_empty(), "data still queued");
 
+        assert!(!child.can_progress(&p));
+        assert_eq!(child.step(&mut p, &child_data), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
+        let PeekOutcome::Data(rest) = p.peek(&mut vec![0; PAGE_SIZE - 500]) else {
+            panic!("data");
+        };
+        assert_eq!(rest.commit(), Consumed { n: PAGE_SIZE - 500, wake_writers: true });
         assert!(child.can_progress(&p));
-        assert_eq!(child.step(&mut p, &child_data), Ok(WriteStep::Done { total: 300, wake_next_writer: true }));
+        assert_eq!(child.step(&mut p, &child_data), Ok(WriteStep::Done { total: 300, wake_next_writer: false }));
 
         // Reading when the pipe was ALREADY writable() does NOT need to wake writers.
         let mut q = Pipe::try_new().unwrap();
@@ -1600,18 +1537,19 @@ mod tests {
         let dummy = vec![0x99; 6000];
         assert_eq!(p.write(&dummy), WriteOutcome::Wrote(6000));
         assert_eq!(p.read(&mut vec![0u8; 5500]), ReadOutcome::Read(5500));
-        // 500 bytes at [5500..6000]; write 4500 bytes that wrap past 8192.
+        // The second cell retains 500 bytes. Merge 404, then put the
+        // remaining 4096 bytes in the freed first cell.
         let wrapped = ramp(0, 4500);
         assert_eq!(p.write(&wrapped), WriteOutcome::Wrote(4500));
         assert_eq!(p.fionread(), 5000);
 
-        // 4096 < 5000 -> Busy, capacity and contents unchanged.
+        // Two occupied slots cannot shrink to one, regardless of byte count.
         assert_eq!(p.set_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY), Err(SetCapacityError::Busy));
         assert_eq!(p.capacity(), 2 * PAGE_SIZE);
         assert_eq!(p.fionread(), 5000);
 
-        // Drain 1000 bytes so 4000 bytes remain, still wrapped across offset 8192
-        // (head at 6500, tail at 2308), then shrink directly to 1 page.
+        // Drain 1000 bytes, emptying the second cell; the first retains
+        // 4000 bytes in one occupied slot and can shrink to one page.
         let mut prefix = vec![0u8; 1000];
         assert_eq!(p.read(&mut prefix), ReadOutcome::Read(1000));
         assert_eq!(&prefix[..500], &vec![0x99; 500][..]);
@@ -1628,16 +1566,17 @@ mod tests {
         assert_eq!(&after_shrink[..], &wrapped[500..]);
         assert!(p.is_empty());
 
-        // Wrapped grow from 1 page to 4 pages preserves wrapped bytes and sets wake_writers.
+        // Consumed prefix bytes are not reusable; grow preserves the partial slot.
         assert_eq!(p.write(&vec![0x77; 3500]), WriteOutcome::Wrote(3500));
         assert_eq!(p.read(&mut vec![0u8; 3000]), ReadOutcome::Read(3000));
         let wrapped_grow = ramp(3, 3000);
-        assert_eq!(p.write(&wrapped_grow), WriteOutcome::Wrote(3000));
+        assert_eq!(p.write(&wrapped_grow), WriteOutcome::WouldBlock);
         assert_eq!(
             p.set_capacity(3 * PAGE_SIZE, DEFAULT_MAX_CAPACITY),
             Ok(Resized { capacity: 4 * PAGE_SIZE, wake_writers: true })
         );
         assert_eq!(p.capacity(), 4 * PAGE_SIZE);
+        assert_eq!(p.write(&wrapped_grow), WriteOutcome::Wrote(3000));
         let mut grown_out = vec![0u8; 3500];
         assert_eq!(p.read(&mut grown_out), ReadOutcome::Read(3500));
         assert_eq!(&grown_out[..500], &vec![0x77; 500][..]);
@@ -1676,11 +1615,11 @@ mod tests {
 
     #[test]
     fn ring_wrap_around_preserves_order() {
-        let mut p = Pipe::with_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
+        let mut p = Pipe::with_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
         let mut next_in: u64 = 0;
         let mut next_out: u64 = 0;
 
-        // Prime-sized interleaved writes and reads wrapping the 4096-byte ring
+        // Prime-sized interleaved writes and reads wrapping the two-slot ring
         // roughly eight times without ever emptying it.
         assert_eq!(p.write(&[0u8; 1]), WriteOutcome::Wrote(1));
         next_in += 1;
@@ -1689,10 +1628,10 @@ mod tests {
         let read_sizes = [173, 401, 613, 251, 521, 353];
         for round in 0..80 {
             let wlen = write_sizes[round % write_sizes.len()];
-            if p.free_space() >= wlen {
-                let data = ramp(next_in, wlen);
-                assert_eq!(p.write(&data), WriteOutcome::Wrote(wlen));
-                next_in += wlen as u64;
+            let data = ramp(next_in, wlen);
+            if let WriteOutcome::Wrote(n) = p.write(&data) {
+                assert_eq!(n, wlen);
+                next_in += n as u64;
             }
             let rlen = read_sizes[round % read_sizes.len()].min(p.fionread().saturating_sub(1));
             if rlen > 0 {
@@ -1709,14 +1648,16 @@ mod tests {
         expect_seq(&drain, next_out, "drain");
         assert!(p.is_empty());
 
-        // Exact boundary wraps with head at cap - 2, cap - 1, and wrapping to cap (0).
+        // A nearly drained full cell cannot reuse its prefix; growth adds a new cell.
         for head_pos in [PAGE_SIZE - 2, PAGE_SIZE - 1] {
             let mut q = Pipe::with_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
             let keep = PAGE_SIZE - head_pos;
             assert_eq!(q.write(&vec![0xA5; PAGE_SIZE]), WriteOutcome::Wrote(PAGE_SIZE));
             assert_eq!(q.read(&mut vec![0u8; head_pos]), ReadOutcome::Read(head_pos));
-            // `keep` bytes now sit at [head_pos..PAGE_SIZE]; fill the rest at [0..head_pos].
+            // `keep` bytes still occupy the one cell, despite its consumed prefix.
             let span = ramp(1, head_pos);
+            assert_eq!(q.write(&span), WriteOutcome::WouldBlock);
+            let _ = q.set_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
             assert_eq!(q.write(&span), WriteOutcome::Wrote(head_pos));
             assert_eq!(q.fionread(), PAGE_SIZE);
             let mut full_out = vec![0u8; PAGE_SIZE];
@@ -1725,16 +1666,17 @@ mod tests {
             assert_eq!(&full_out[keep..], &span[..]);
         }
 
-        // Head reaching exact cap wraps cleanly to 0 while data remains queued.
+        // The cell becomes reusable only after its final byte is consumed.
         let mut r = Pipe::with_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
         assert_eq!(r.write(&vec![0xB1; PAGE_SIZE]), WriteOutcome::Wrote(PAGE_SIZE));
         assert_eq!(r.read(&mut [0u8; 100]), ReadOutcome::Read(100));
         let wrapped = ramp(5, 100);
-        assert_eq!(r.write(&wrapped), WriteOutcome::Wrote(100));
-        // Reading PAGE_SIZE - 100 advances head from 100 to exact PAGE_SIZE -> wraps to 0.
+        assert_eq!(r.write(&wrapped), WriteOutcome::WouldBlock);
+        // Consuming the rest frees the cell; head is the slot write index.
         let mut body = vec![0u8; PAGE_SIZE - 100];
         assert_eq!(r.read(&mut body), ReadOutcome::Read(PAGE_SIZE - 100));
         assert!(body.iter().all(|&b| b == 0xB1));
+        assert_eq!(r.write(&wrapped), WriteOutcome::Wrote(100));
         let mut tail = [0u8; 100];
         assert_eq!(r.read(&mut tail), ReadOutcome::Read(100));
         assert_eq!(tail[..], wrapped[..]);
@@ -1743,6 +1685,7 @@ mod tests {
 
     #[test]
     fn write_progress_chunked_interleaving_threshold_and_interrupts() {
+        assert_eq!(WriteProgress::new(3 * PAGE_SIZE).next_chunk(PAGE_SIZE + 100), 0..PAGE_SIZE);
         // 1) Large chunked blocking write driven purely by next_chunk() (no shadow offset)
         // on a 2-page pipe interleaved with reads; bounded loops prevent runaway.
         let mut p = Pipe::with_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
@@ -1818,62 +1761,41 @@ mod tests {
         assert!(p.is_empty(), "pipe did not drain within {MAX_LOOP_STEPS} steps");
         assert_eq!(received, payload);
 
-        // 2) Non-atomic chunk larger than free space: verifies allowed.min(next.len())
-        // clamps cleanly without overwriting queued bytes.
+        // A page-multiple write must not merge the 100 free tail bytes.
         let mut clamp_pipe = Pipe::with_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
-        let prefill_len = 2 * PAGE_SIZE - (PIPE_BUF + 100);
-        let prefill = vec![0x5A; prefill_len];
-        assert_eq!(clamp_pipe.write(&prefill), WriteOutcome::Wrote(prefill_len));
-        assert_eq!(clamp_pipe.free_space(), PIPE_BUF + 100);
+        let prefill = vec![0x5A; PIPE_BUF - 100];
+        assert_eq!(clamp_pipe.write(&prefill), WriteOutcome::Wrote(prefill.len()));
         let big_chunk = ramp(3, 2 * PIPE_BUF);
         let mut clamp_prog = WriteProgress::new(3 * PIPE_BUF);
-        assert_eq!(
-            clamp_prog.step(&mut clamp_pipe, &big_chunk),
-            Ok(WriteStep::NeedSpace { wrote_now: PIPE_BUF + 100 })
-        );
-        assert_eq!(clamp_prog.next_chunk(2 * PIPE_BUF), (PIPE_BUF + 100)..(3 * PIPE_BUF));
-        let mut full_read = vec![0u8; 2 * PAGE_SIZE];
-        assert_eq!(clamp_pipe.read(&mut full_read), ReadOutcome::Read(2 * PAGE_SIZE));
-        assert_eq!(&full_read[..prefill_len], &prefill[..]);
-        assert_eq!(&full_read[prefill_len..], &big_chunk[..PIPE_BUF + 100]);
+        assert_eq!(clamp_prog.step(&mut clamp_pipe, &big_chunk), Ok(WriteStep::NeedSpace { wrote_now: PIPE_BUF }));
+        assert_eq!(clamp_prog.next_chunk(2 * PIPE_BUF), PIPE_BUF..3 * PIPE_BUF);
+        let mut full_read = vec![0; 2 * PAGE_SIZE];
+        assert_eq!(clamp_pipe.read(&mut full_read), ReadOutcome::Read(2 * PAGE_SIZE - 100));
+        assert_eq!(&full_read[..prefill.len()], &prefill);
+        assert_eq!(&full_read[prefill.len()..2 * PAGE_SIZE - 100], &big_chunk[..PIPE_BUF]);
 
-        // 3) Non-atomic threshold vs small atomic writer, plus interrupted() and faulted().
         let mut q = Pipe::with_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
         assert_eq!(q.write(&vec![0x10; PAGE_SIZE]), WriteOutcome::Wrote(PAGE_SIZE));
         let data5k = ramp(0, 5000);
-        let mut large = WriteProgress::new(data5k.len());
-        assert!(!large.can_progress(&q));
+        let mut large = WriteProgress::new(5000);
         assert_eq!(large.step(&mut q, &data5k[..PIPE_BUF]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
         assert_eq!(large.interrupted(), InterruptedWrite::Restart);
         assert_eq!(large.faulted(), FaultedWrite::Fault);
-
-        // Free 300 bytes (< PIPE_BUF): large writer still cannot progress, while
-        // a 300-byte atomic writer CAN progress (needs only its own length).
-        assert_eq!(q.read(&mut [0u8; 300]), ReadOutcome::Read(300));
-        assert!(!large.can_progress(&q));
-        assert_eq!(large.step(&mut q, &data5k[..PIPE_BUF]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
-
-        let small_data = ramp(9, 300);
-        let mut small_atomic = WriteProgress::new(300);
-        // Atomic next_chunk always returns the full remainder even when max < total.
-        assert_eq!(small_atomic.next_chunk(64), 0..300);
-        assert!(small_atomic.can_progress(&q));
-        assert_eq!(small_atomic.step(&mut q, &small_data), Ok(WriteStep::Done { total: 300, wake_next_writer: false }));
-
-        // Drain full page: large writer writes 4096 bytes, leaving 904 remaining.
-        assert_eq!(q.read(&mut vec![0u8; PAGE_SIZE]), ReadOutcome::Read(PAGE_SIZE));
+        assert_eq!(q.read(&mut [0; 300]), ReadOutcome::Read(300));
+        let mut small = WriteProgress::new(300);
+        assert_eq!(small.next_chunk(PAGE_SIZE), 0..300);
+        assert!(!small.can_progress(&q));
+        assert_eq!(small.step(&mut q, &[7; 300]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
+        assert_eq!(q.read(&mut vec![0; PAGE_SIZE - 300]), ReadOutcome::Read(PAGE_SIZE - 300));
         assert!(large.can_progress(&q));
         assert_eq!(large.step(&mut q, &data5k[..PIPE_BUF]), Ok(WriteStep::NeedSpace { wrote_now: PIPE_BUF }));
         assert_eq!(large.interrupted(), InterruptedWrite::Partial(PIPE_BUF));
         assert_eq!(large.faulted(), FaultedWrite::Partial(PIPE_BUF));
         assert_eq!(large.next_chunk(PIPE_BUF), PIPE_BUF..5000);
-
-        // Tail has 904 bytes remaining (< PIPE_BUF): needs 904 free (not 4096).
-        assert_eq!(q.read(&mut [0u8; 903]), ReadOutcome::Read(903));
+        assert_eq!(q.read(&mut [0; 904]), ReadOutcome::Read(904));
         assert!(!large.can_progress(&q));
         assert_eq!(large.step(&mut q, &data5k[PIPE_BUF..]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
-        assert_eq!(q.read(&mut [0u8; 1]), ReadOutcome::Read(1));
-        assert!(large.can_progress(&q));
+        assert_eq!(q.read(&mut vec![0; PIPE_BUF - 904]), ReadOutcome::Read(PIPE_BUF - 904));
         assert_eq!(
             large.step(&mut q, &data5k[PIPE_BUF..]),
             Ok(WriteStep::Done { total: 5000, wake_next_writer: false })
@@ -1883,7 +1805,7 @@ mod tests {
         // 4) ChunkError cases including exact PIPE_BUF boundary (no panics on bad chunks).
         let mut err_pipe = Pipe::try_new().unwrap();
         let mut p_pipe_buf = WriteProgress::new(PIPE_BUF);
-        assert_eq!(p_pipe_buf.next_chunk(100), 0..PIPE_BUF);
+        assert_eq!(p_pipe_buf.next_chunk(PAGE_SIZE), 0..PIPE_BUF);
         assert_eq!(p_pipe_buf.step(&mut err_pipe, &vec![0u8; PIPE_BUF - 1]), Err(ChunkError::SplitAtomic));
         assert_eq!(p_pipe_buf.step(&mut err_pipe, &vec![0u8; PIPE_BUF + 1]), Err(ChunkError::TooLong));
         assert_eq!(p_pipe_buf.step(&mut err_pipe, &[]), Err(ChunkError::Empty));
@@ -1894,301 +1816,345 @@ mod tests {
         assert_eq!(p_pipe_buf.step(&mut err_pipe, &[0u8; 1]), Err(ChunkError::TooLong));
 
         let mut p_over = WriteProgress::new(PIPE_BUF + 1);
-        assert_eq!(p_over.next_chunk(100), 0..100);
+        assert_eq!(p_over.next_chunk(PAGE_SIZE), 0..PIPE_BUF);
         assert_eq!(p_over.step(&mut err_pipe, &[]), Err(ChunkError::Empty));
         assert_eq!(p_over.step(&mut err_pipe, &vec![0u8; PIPE_BUF + 2]), Err(ChunkError::TooLong));
 
         let mut p_zero = WriteProgress::new(0);
-        assert_eq!(p_zero.next_chunk(100), 0..0);
+        assert_eq!(p_zero.next_chunk(PAGE_SIZE), 0..0);
         assert_eq!(p_zero.step(&mut err_pipe, &[0u8; 1]), Err(ChunkError::TooLong));
         assert_eq!(p_zero.step(&mut err_pipe, &[]), Ok(WriteStep::Done { total: 0, wake_next_writer: false }));
     }
 
     #[test]
+    fn merge_is_attempted_on_first_step_only() {
+        let mut pipe = Pipe::with_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
+        assert_eq!(pipe.write(&[1; 2 * PAGE_SIZE]), WriteOutcome::Wrote(2 * PAGE_SIZE));
+        let data = [2; PAGE_SIZE + 10];
+        let mut write = WriteProgress::new(data.len());
+        assert_eq!(write.step(&mut pipe, &data[..PAGE_SIZE]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
+        assert_eq!(pipe.read(&mut [0; PAGE_SIZE]), ReadOutcome::Read(PAGE_SIZE));
+        assert_eq!(pipe.write(b"x"), WriteOutcome::Wrote(1));
+        assert!(!write.can_progress(&pipe));
+        assert_eq!(write.next_copy(&pipe, PAGE_SIZE), 0..PAGE_SIZE);
+        assert_eq!(write.step(&mut pipe, &data[..PAGE_SIZE]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
+        assert_eq!(write.written(), 0);
+        assert_eq!(pipe.fionread(), PAGE_SIZE + 1);
+    }
+
+    #[test]
+    fn slot_entry_points_reject_invalid_pieces_and_readerless_destinations() {
+        for (bytes, offset) in [(b"".as_slice(), 0), (b"a", PAGE_SIZE), (b"ab", PAGE_SIZE - 1)] {
+            let mut pipe = Pipe::try_new().unwrap();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pipe.push_slot(bytes, offset)));
+            if cfg!(debug_assertions) {
+                assert!(outcome.is_err());
+            } else {
+                assert_eq!(outcome.unwrap(), WriteOutcome::WouldBlock);
+            }
+            assert_eq!(pipe.fionread(), 0);
+            assert_eq!(pipe.free_slots(), DEFAULT_CAPACITY / PAGE_SIZE);
+        }
+        let mut src = Pipe::try_new().unwrap();
+        let mut dst = Pipe::try_new().unwrap();
+        assert_eq!(src.write(b"keep"), WriteOutcome::Wrote(4));
+        assert_eq!(dst.release_reader(), Released::Last);
+        assert_eq!(dst.push_slot(b"x", 0), WriteOutcome::Broken);
+        assert_eq!(dst.push_slot(b"", PAGE_SIZE), WriteOutcome::Broken);
+        assert_eq!(tee_slots(&src, &mut dst, 4), 0);
+        assert_eq!(move_slots(&mut src, &mut dst, 4), Consumed { n: 0, wake_writers: false });
+        assert_eq!(dst.fionread(), 0);
+        let mut bytes = [0; 4];
+        assert_eq!(src.read(&mut bytes), ReadOutcome::Read(4));
+        assert_eq!(&bytes, b"keep");
+    }
+
+    #[test]
+    fn short_merge_chunk_is_rejected_without_consuming_merge_attempt() {
+        let mut pipe = Pipe::try_new().unwrap();
+        assert_eq!(pipe.write(b"abc"), WriteOutcome::Wrote(3));
+        let mut write = WriteProgress::new(PAGE_SIZE + 100);
+        assert_eq!(write.next_copy(&pipe, PAGE_SIZE), 0..100);
+        assert_eq!(write.step(&mut pipe, &[1; 50]), Err(ChunkError::SplitAtomic));
+        assert_eq!(pipe.fionread(), 3);
+        assert_eq!(write.written(), 0);
+        assert_eq!(write.next_copy(&pipe, PAGE_SIZE), 0..100);
+        assert_eq!(write.step(&mut pipe, &[1; 100]), Ok(WriteStep::Continue { wrote_now: 100 }));
+        assert_eq!(write.written(), 100);
+    }
+
+    #[test]
+    fn merge_first_respects_read_offset_and_runs_once() {
+        let mut pipe = Pipe::with_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
+        assert_eq!(pipe.write(&vec![1; 3968]), WriteOutcome::Wrote(3968));
+        assert_eq!(pipe.read(&mut [0; 3000]), ReadOutcome::Read(3000));
+        assert!(!pipe.writable());
+        assert_eq!(pipe.write(&[2; 129]), WriteOutcome::WouldBlock);
+        let mut write = WriteProgress::new(PAGE_SIZE + 128);
+        assert!(write.can_progress(&pipe));
+        assert_eq!(write.next_copy(&pipe, PAGE_SIZE), 0..128);
+        assert_eq!(write.step(&mut pipe, &[2; PAGE_SIZE]), Ok(WriteStep::NeedSpace { wrote_now: 128 }));
+        assert_eq!(pipe.fionread(), 1096);
+        assert_eq!(pipe.read(&mut [0; 100]), ReadOutcome::Read(100));
+        assert!(!write.can_progress(&pipe));
+        assert_eq!(write.step(&mut pipe, &[3; PAGE_SIZE]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
+        assert_eq!(pipe.read(&mut vec![0; 996]), ReadOutcome::Read(996));
+        // An intervening writer must not enable another merge for this write.
+        assert_eq!(pipe.write(b"x"), WriteOutcome::Wrote(1));
+        assert!(!write.can_progress(&pipe));
+    }
+
+    #[test]
+    fn splice_slots_never_merge_and_shrink_counts_slots() {
+        let mut p = Pipe::with_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
+        assert_eq!(p.write(&vec![1; 3968]), WriteOutcome::Wrote(3968));
+        // Kills a splice implementation that calls write, even though bytes fit.
+        assert_eq!(p.push_slot(&[2; 128], 0), WriteOutcome::WouldBlock);
+        assert_eq!(p.fionread(), 3968);
+        assert_eq!(p.write(&[3; 128]), WriteOutcome::Wrote(128));
+        assert_eq!(p.read(&mut vec![0; PAGE_SIZE]), ReadOutcome::Read(PAGE_SIZE));
+        let _ = p.set_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
+        // A file at 4095, or two vmsplice iovecs, occupies two separate cells.
+        assert_eq!(p.push_slot(b"a", PAGE_SIZE - 1), WriteOutcome::Wrote(1));
+        assert_eq!(p.push_slot(b"b", 17), WriteOutcome::Wrote(1));
+        assert_eq!(p.fionread(), 2);
+        assert!(!p.writable());
+        assert_eq!(p.set_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY), Err(SetCapacityError::Busy));
+        assert_eq!(p.read(&mut [0]), ReadOutcome::Read(1));
+        assert_eq!(
+            p.set_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY),
+            Ok(Resized { capacity: PAGE_SIZE, wake_writers: false })
+        );
+        // Resize retains offset and unmergeability, even with nearly a page free.
+        assert_eq!(p.cells[p.tail].offset, 17);
+        assert_eq!(p.write(b"c"), WriteOutcome::WouldBlock);
+        assert_eq!(p.read(&mut [0]), ReadOutcome::Read(1));
+        // Copied sources start at offset zero but still never merge.
+        assert_eq!(p.push_slot(b"socket/device", 0), WriteOutcome::Wrote(13));
+        assert_eq!(p.push_slot(b"next", 0), WriteOutcome::WouldBlock);
+    }
+
+    #[test]
+    fn move_and_tee_preserve_pieces_and_merge_flags() {
+        let mut src = Pipe::try_new().unwrap();
+        let mut dst = Pipe::with_capacity(PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
+        assert_eq!(src.write(b"abcdef"), WriteOutcome::Wrote(6));
+        assert_eq!(src.read(&mut [0; 2]), ReadOutcome::Read(2));
+        assert_eq!(tee_slots(&src, &mut dst, 4), 4);
+        assert_eq!(src.fionread(), 4);
+        assert_eq!(dst.cells[dst.tail].offset, 2);
+        assert_eq!(dst.write(b"x"), WriteOutcome::WouldBlock);
+        let mut bytes = [0; 4];
+        assert_eq!(dst.read(&mut bytes), ReadOutcome::Read(4));
+        assert_eq!(&bytes, b"cdef");
+        assert_eq!(move_slots(&mut src, &mut dst, 2).n, 2);
+        assert_eq!(dst.write(b"x"), WriteOutcome::WouldBlock);
+        assert_eq!(dst.read(&mut bytes), ReadOutcome::Read(2));
+        assert_eq!(&bytes[..2], b"cd");
+        assert_eq!(move_slots(&mut src, &mut dst, 4).n, 2);
+        assert_eq!(dst.cells[dst.tail].offset, 4);
+        assert_eq!(dst.write(b"x"), WriteOutcome::Wrote(1));
+        assert_eq!(dst.read(&mut bytes), ReadOutcome::Read(3));
+        assert_eq!(&bytes[..3], b"efx");
+        assert!(src.is_empty());
+    }
+
+    // Independent model: a deque of page pieces and no ring indices or cells.
+    #[derive(Clone)]
+    struct ModelSlot {
+        bytes: VecDeque<u8>,
+        offset: usize,
+        mergeable: bool,
+    }
+    struct Model {
+        slots: VecDeque<ModelSlot>,
+        capacity: usize,
+    }
+    impl Model {
+        fn bytes(&self) -> Vec<u8> {
+            self.slots.iter().flat_map(|s| s.bytes.iter().copied()).collect()
+        }
+        fn merge(&self, total: usize) -> usize {
+            let n = total % PAGE_SIZE;
+            if self.slots.back().is_some_and(|s| s.mergeable && s.offset + s.bytes.len() + n <= PAGE_SIZE) {
+                n
+            } else {
+                0
+            }
+        }
+        fn step(&mut self, bytes: &[u8], merge: usize) -> usize {
+            if merge != 0 {
+                self.slots.back_mut().unwrap().bytes.extend(&bytes[..merge]);
+                return merge;
+            }
+            let mut n = 0;
+            for page in bytes.chunks(PAGE_SIZE) {
+                if self.slots.len() == self.capacity {
+                    break;
+                }
+                self.slots.push_back(ModelSlot { bytes: page.iter().copied().collect(), offset: 0, mergeable: true });
+                n += page.len();
+            }
+            n
+        }
+        fn consume(&mut self, mut n: usize) {
+            while n != 0 {
+                let first = self.slots.front_mut().unwrap();
+                let take = n.min(first.bytes.len());
+                first.bytes.drain(..take);
+                first.offset += take;
+                n -= take;
+                if first.bytes.is_empty() {
+                    self.slots.pop_front();
+                }
+            }
+        }
+        fn check(&self, pipe: &mut Pipe) {
+            let bytes = self.bytes();
+            assert_eq!(pipe.fionread(), bytes.len());
+            assert_eq!(pipe.free_slots(), self.capacity - self.slots.len());
+            assert_eq!(pipe.writable(), self.slots.len() < self.capacity);
+            assert_eq!(pipe.capacity(), self.capacity * PAGE_SIZE);
+            let mut actual = vec![0; bytes.len()];
+            drop(pipe.peek(&mut actual));
+            assert_eq!(actual, bytes);
+            let mut sum = 0;
+            for i in 0..pipe.used {
+                let cell = pipe.slot(i);
+                assert!(cell.len > 0 && cell.offset + cell.len <= PAGE_SIZE);
+                let expected = &self.slots[i];
+                assert_eq!(
+                    (cell.offset, cell.len, cell.mergeable),
+                    (expected.offset, expected.bytes.len(), expected.mergeable)
+                );
+                sum += cell.len;
+            }
+            assert_eq!(sum, pipe.fionread());
+        }
+    }
+
+    #[test]
     fn randomized_model_matches_vecdeque() {
         let mut rng = SplitMix64(0xDEAD_BEEF_CAFE_0342);
-        let max_cap = 8 * PAGE_SIZE;
-
-        for initial_cap in [PAGE_SIZE, 2 * PAGE_SIZE, 4 * PAGE_SIZE] {
-            let mut pipe = Pipe::with_capacity(initial_cap, max_cap).unwrap();
-            let mut model: VecDeque<u8> = VecDeque::new();
-            let mut model_cap = initial_cap;
-            let mut model_readers: usize = 1;
-            let mut model_writers: usize = 1;
-            let mut byte_seq: u64 = 0;
-
-            let mut inflight: Option<(WriteProgress, Vec<u8>, usize)> = None;
-
-            for step in 0..3_000 {
-                let op = rng.gen_range(100);
-                if op < 30 {
-                    // Non-blocking Pipe::write checked by independent laws.
-                    let len = match rng.gen_range(8) {
-                        0 => 0,
-                        1 => 1 + rng.gen_range(64),
-                        2 => PIPE_BUF - 1,
-                        3 => PIPE_BUF,
-                        4 => PIPE_BUF + 1,
-                        5 => 1 + rng.gen_range(PIPE_BUF),
-                        6 => PIPE_BUF + 1 + rng.gen_range(2 * PAGE_SIZE),
-                        _ => model_cap - model.len(),
-                    };
-                    let data = ramp(byte_seq, len);
-                    byte_seq = byte_seq.wrapping_add(len as u64);
-                    let free_before = model_cap - model.len();
-                    let len_before = model.len();
-                    let got = pipe.write(&data);
-
-                    match got {
-                        WriteOutcome::Wrote(n) => {
-                            if data.is_empty() {
-                                assert_eq!(n, 0, "step {step}");
-                            } else {
-                                assert!(model_readers > 0, "step {step}: wrote with no readers");
-                                assert!(n > 0 && n <= data.len(), "step {step}: bad wrote count {n}");
-                                if data.len() <= PIPE_BUF {
-                                    assert_eq!(n, data.len(), "step {step}: split atomic write");
-                                    assert!(free_before >= data.len(), "step {step}");
-                                } else {
-                                    assert_eq!(n, data.len().min(free_before), "step {step}");
-                                }
-                                model.extend(&data[..n]);
-                            }
-                            assert_eq!(pipe.fionread(), len_before + n, "step {step}");
+        for cap in [1, 2, 4] {
+            let mut p = Pipe::with_capacity(cap * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
+            let mut model = Model { slots: VecDeque::new(), capacity: cap };
+            for _ in 0..3000 {
+                match rng.gen_range(7) {
+                    0 | 1 => {
+                        let data = ramp(rng.next_u64() & 255, rng.gen_range(3 * PAGE_SIZE));
+                        let merge = model.merge(data.len());
+                        let mut n = model.step(&data, merge);
+                        if merge != 0 {
+                            n += model.step(&data[n..], 0);
                         }
-                        WriteOutcome::WouldBlock => {
-                            assert!(!data.is_empty() && model_readers > 0, "step {step}");
-                            if data.len() <= PIPE_BUF {
-                                assert!(free_before < data.len(), "step {step}");
+                        let expected =
+                            if n == 0 && !data.is_empty() { WriteOutcome::WouldBlock } else { WriteOutcome::Wrote(n) };
+                        assert_eq!(p.write(&data), expected);
+                    }
+                    2 => {
+                        let data = ramp(3, 1 + rng.gen_range(3 * PAGE_SIZE));
+                        let mut progress = WriteProgress::new(data.len());
+                        let mut done = 0;
+                        let mut first = true;
+                        for _ in 0..16 {
+                            let range = progress.next_chunk(PAGE_SIZE);
+                            let merge = if first { model.merge(data.len()) } else { 0 };
+                            let can = done == data.len() || model.slots.len() < model.capacity || merge != 0;
+                            assert_eq!(progress.can_progress(&p), can);
+                            let n = model.step(&data[range], merge);
+                            first = false;
+                            done += n;
+                            let expected = if done == data.len() {
+                                WriteStep::Done { total: done, wake_next_writer: model.slots.len() < model.capacity }
+                            } else if model.slots.len() < model.capacity {
+                                WriteStep::Continue { wrote_now: n }
                             } else {
-                                assert_eq!(free_before, 0, "step {step}");
+                                WriteStep::NeedSpace { wrote_now: n }
+                            };
+                            let range = progress.next_chunk(PAGE_SIZE);
+                            assert_eq!(progress.step(&mut p, &data[range]), Ok(expected));
+                            if !matches!(expected, WriteStep::Continue { .. }) {
+                                break;
                             }
-                            assert_eq!(pipe.fionread(), len_before, "step {step}");
-                        }
-                        WriteOutcome::Broken => {
-                            assert!(!data.is_empty() && model_readers == 0, "step {step}");
-                            assert_eq!(pipe.fionread(), len_before, "step {step}");
                         }
                     }
-                } else if op < 50 {
-                    // Interleaved chunked WriteProgress step using the spec's `total <= PIPE_BUF`.
-                    if inflight.is_none() {
-                        let total = match rng.gen_range(5) {
-                            0 => 0,
-                            1 => 1 + rng.gen_range(200),
-                            2 => PIPE_BUF,
-                            3 => PIPE_BUF + 1,
-                            _ => PIPE_BUF + 1 + rng.gen_range(2 * PAGE_SIZE),
+                    3 => {
+                        let queued = model.bytes();
+                        let want = rng.gen_range(2 * PAGE_SIZE);
+                        let mut actual = vec![0; want];
+                        match p.peek(&mut actual) {
+                            PeekOutcome::Data(peek) => {
+                                let n = want.min(queued.len());
+                                assert_eq!(&actual[..n], &queued[..n]);
+                                let take = rng.gen_range(n + 1);
+                                assert_eq!(
+                                    peek.commit_prefix(take),
+                                    Consumed { n: take, wake_writers: take > 0 && model.slots.len() == model.capacity }
+                                );
+                                model.consume(take);
+                            }
+                            PeekOutcome::WouldBlock => assert!(queued.is_empty() && want != 0),
+                            PeekOutcome::Eof => panic!("writers remain"),
+                        }
+                    }
+                    4 => {
+                        let cap = 1 << rng.gen_range(4);
+                        let expected = if cap < model.slots.len() {
+                            Err(SetCapacityError::Busy)
+                        } else {
+                            let wake_writers = cap > model.capacity;
+                            model.capacity = cap;
+                            Ok(Resized { capacity: cap * PAGE_SIZE, wake_writers })
                         };
-                        let data = ramp(byte_seq, total);
-                        byte_seq = byte_seq.wrapping_add(total as u64);
-                        inflight = Some((WriteProgress::new(total), data, 0));
+                        assert_eq!(p.set_capacity(cap * PAGE_SIZE, DEFAULT_MAX_CAPACITY), expected);
                     }
-                    let (mut prog, data, mut off) = inflight.take().unwrap();
-                    let total = data.len();
-                    let rem = total - off;
-                    let is_atomic_spec = total <= PIPE_BUF;
-                    let max_chunk = 1 + rng.gen_range(PIPE_BUF + 256);
-                    let range = prog.next_chunk(max_chunk);
-                    let expected_len = if is_atomic_spec { rem } else { rem.min(max_chunk) };
-                    assert_eq!(range, off..(off + expected_len), "step {step}: next_chunk");
-
-                    let free_before = model_cap - model.len();
-                    let can_before = prog.can_progress(&pipe);
-                    let res = prog.step(&mut pipe, &data[range.clone()]).unwrap();
-
-                    match res {
-                        WriteStep::Done { total: n, wake_next_writer } => {
-                            assert!(can_before, "step {step}");
-                            assert_eq!(n, total, "step {step}");
-                            if rem > 0 {
-                                assert!(model_readers > 0, "step {step}");
-                                assert_eq!(range.len(), rem, "step {step}");
-                                assert!(free_before >= rem, "step {step}");
-                                model.extend(&data[off..]);
-                                assert_eq!(wake_next_writer, model_cap - model.len() > 0, "step {step}");
-                            } else {
-                                assert!(!wake_next_writer, "step {step}");
-                            }
-                        }
-                        WriteStep::Continue { wrote_now } => {
-                            assert!(can_before && model_readers > 0, "step {step}");
-                            assert!(wrote_now > 0 && wrote_now <= range.len(), "step {step}");
-                            assert!(free_before >= rem.min(PIPE_BUF), "step {step}");
-                            model.extend(&data[off..off + wrote_now]);
-                            off += wrote_now;
-                            assert!(prog.can_progress(&pipe), "step {step}: Continue without progress");
-                            inflight = Some((prog, data, off));
-                        }
-                        WriteStep::NeedSpace { wrote_now } => {
-                            assert!(model_readers > 0, "step {step}");
-                            assert_eq!(can_before, wrote_now > 0, "step {step}");
-                            if wrote_now == 0 {
-                                assert!(free_before < rem.min(PIPE_BUF), "step {step}");
-                            } else {
-                                assert!(!is_atomic_spec, "step {step}: split atomic WriteProgress");
-                                assert!(free_before >= rem.min(PIPE_BUF), "step {step}");
-                                model.extend(&data[off..off + wrote_now]);
-                                off += wrote_now;
-                            }
-                            assert!(!prog.can_progress(&pipe), "step {step}: NeedSpace while can_progress");
-                            inflight = Some((prog, data, off));
-                        }
-                        WriteStep::Broken { written } => {
-                            assert!(can_before && model_readers == 0, "step {step}");
-                            assert_eq!(written, off, "step {step}");
-                        }
+                    5 => {
+                        let offset = rng.gen_range(PAGE_SIZE);
+                        let bytes = ramp(11, 1 + rng.gen_range(PAGE_SIZE - offset));
+                        let expected = if model.slots.len() == model.capacity {
+                            WriteOutcome::WouldBlock
+                        } else {
+                            model.slots.push_back(ModelSlot {
+                                bytes: bytes.iter().copied().collect(),
+                                offset,
+                                mergeable: false,
+                            });
+                            WriteOutcome::Wrote(bytes.len())
+                        };
+                        assert_eq!(p.push_slot(&bytes, offset), expected);
                     }
-                } else if op < 82 {
-                    // Read or Peeked borrow-guard path.
-                    let len = match rng.gen_range(5) {
-                        0 => 0,
-                        1 => 1 + rng.gen_range(64),
-                        2 => 1 + rng.gen_range(PIPE_BUF),
-                        3 => PIPE_BUF + rng.gen_range(PAGE_SIZE),
-                        _ => model.len().max(1),
-                    };
-                    let mut buf = vec![0xEE; len];
-                    if rng.gen_range(3) == 0 {
-                        let was_writable = model_cap - model.len() >= PIPE_BUF;
-                        let queued_before = model.len();
-                        match pipe.peek(&mut buf) {
-                            PeekOutcome::Data(peeked) => {
-                                let n = peeked.len();
-                                assert_eq!(n, len.min(queued_before), "step {step}: peek len");
-                                let expected_bytes: Vec<u8> = model.iter().take(n).copied().collect();
-                                assert_eq!(&buf[..n], &expected_bytes[..], "step {step}: peek data");
-                                assert!(buf[n..].iter().all(|&b| b == 0xEE), "step {step}: peek overwrote");
-                                match rng.gen_range(3) {
-                                    0 => {
-                                        // Drop without committing (-EFAULT path).
-                                        drop(peeked);
-                                    }
-                                    1 => {
-                                        let c = peeked.commit();
-                                        assert_eq!(
-                                            c,
-                                            Consumed { n, wake_writers: n > 0 && !was_writable },
-                                            "step {step}: commit"
-                                        );
-                                        model.drain(..n);
-                                    }
-                                    _ => {
-                                        let k = if n == 0 { 0 } else { rng.gen_range(n + 3) };
-                                        let expected_n = k.min(n);
-                                        let c = peeked.commit_prefix(k);
-                                        assert_eq!(
-                                            c,
-                                            Consumed { n: expected_n, wake_writers: expected_n > 0 && !was_writable },
-                                            "step {step}: commit_prefix"
-                                        );
-                                        model.drain(..expected_n);
-                                    }
-                                }
+                    _ => {
+                        let mut dst = Pipe::with_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
+                        let max = rng.gen_range(2 * PAGE_SIZE);
+                        let tee = rng.gen_range(2) == 0;
+                        let mut target = Model { slots: VecDeque::new(), capacity: 2 };
+                        let mut n = 0;
+                        for slot in model.slots.iter().take(2) {
+                            let take = slot.bytes.len().min(max - n);
+                            if take == 0 {
+                                break;
                             }
-                            PeekOutcome::Eof => {
-                                assert!(len > 0 && queued_before == 0 && model_writers == 0, "step {step}");
-                            }
-                            PeekOutcome::WouldBlock => {
-                                assert!(len > 0 && queued_before == 0 && model_writers > 0, "step {step}");
-                            }
+                            target.slots.push_back(ModelSlot {
+                                bytes: slot.bytes.iter().take(take).copied().collect(),
+                                offset: slot.offset,
+                                mergeable: !tee && take == slot.bytes.len() && slot.mergeable,
+                            });
+                            n += take;
                         }
-                    } else {
-                        let queued_before = model.len();
-                        let got = pipe.read(&mut buf);
-                        match got {
-                            ReadOutcome::Read(n) => {
-                                assert_eq!(n, len.min(queued_before), "step {step}: read len");
-                                let expected_bytes: Vec<u8> = model.drain(..n).collect();
-                                assert_eq!(&buf[..n], &expected_bytes[..], "step {step}: read data");
-                                assert!(buf[n..].iter().all(|&b| b == 0xEE), "step {step}: read overwrote");
-                            }
-                            ReadOutcome::Eof => {
-                                assert!(len > 0 && queued_before == 0 && model_writers == 0, "step {step}");
-                            }
-                            ReadOutcome::WouldBlock => {
-                                assert!(len > 0 && queued_before == 0 && model_writers > 0, "step {step}");
-                            }
+                        if tee {
+                            assert_eq!(tee_slots(&p, &mut dst, max), n);
+                        } else {
+                            assert_eq!(
+                                move_slots(&mut p, &mut dst, max),
+                                Consumed { n, wake_writers: n > 0 && model.slots.len() == model.capacity }
+                            );
+                            model.consume(n);
                         }
-                    }
-                } else if op < 92 {
-                    // set_capacity (including shrinking over a smaller limit).
-                    let req = match rng.gen_range(7) {
-                        0 => 0,
-                        1 => rng.gen_range(PAGE_SIZE + 1),
-                        2 => PAGE_SIZE + rng.gen_range(max_cap),
-                        3 => max_cap,
-                        4 => max_cap + 1,
-                        5 => (1usize << 31) + 1,
-                        _ => usize::MAX,
-                    };
-                    let lim = if rng.gen_range(4) == 0 { 2 * PAGE_SIZE } else { max_cap };
-                    let expected = match round_capacity(req) {
-                        None => Err(SetCapacityError::Invalid),
-                        Some(r) if r > model_cap && r > lim => Err(SetCapacityError::OverLimit),
-                        Some(r) if model.len() > r => Err(SetCapacityError::Busy),
-                        Some(r) => {
-                            let wake_writers = r > model_cap;
-                            model_cap = r;
-                            Ok(Resized { capacity: r, wake_writers })
-                        }
-                    };
-                    assert_eq!(pipe.set_capacity(req, lim), expected, "step {step}: set_capacity({req}, {lim})");
-                } else {
-                    // Open/release ends freely (including down to 0, Underflow, and reopening from 0).
-                    match rng.gen_range(4) {
-                        0 if model_readers < 3 => {
-                            pipe.open_reader();
-                            model_readers += 1;
-                        }
-                        1 => {
-                            let got = pipe.release_reader();
-                            let expected = match model_readers.checked_sub(1) {
-                                None => Released::Underflow,
-                                Some(0) => {
-                                    model_readers = 0;
-                                    Released::Last
-                                }
-                                Some(n) => {
-                                    model_readers = n;
-                                    Released::Remaining(nz(n))
-                                }
-                            };
-                            assert_eq!(got, expected, "step {step}: release_reader");
-                        }
-                        2 if model_writers < 3 => {
-                            pipe.open_writer();
-                            model_writers += 1;
-                        }
-                        _ => {
-                            let got = pipe.release_writer();
-                            let expected = match model_writers.checked_sub(1) {
-                                None => Released::Underflow,
-                                Some(0) => {
-                                    model_writers = 0;
-                                    Released::Last
-                                }
-                                Some(n) => {
-                                    model_writers = n;
-                                    Released::Remaining(nz(n))
-                                }
-                            };
-                            assert_eq!(got, expected, "step {step}: release_writer");
-                        }
+                        target.check(&mut dst);
                     }
                 }
-
-                // Check all invariants and readiness predicates after every step.
-                assert_eq!(pipe.capacity(), model_cap, "step {step}: capacity");
-                assert_eq!(pipe.fionread(), model.len(), "step {step}: fionread");
-                assert_eq!(pipe.is_empty(), model.is_empty(), "step {step}: is_empty");
-                assert_eq!(pipe.free_space(), model_cap - model.len(), "step {step}: free_space");
-                assert_eq!(pipe.readers(), model_readers, "step {step}: readers");
-                assert_eq!(pipe.writers(), model_writers, "step {step}: writers");
-                assert_eq!(pipe.readable(), !model.is_empty() || model_writers == 0, "step {step}: readable");
-                assert_eq!(pipe.writable(), model_cap - model.len() >= PIPE_BUF, "step {step}: writable");
-                assert_eq!(pipe.reader_hung_up(), model_writers == 0, "step {step}: reader_hung_up");
-                assert_eq!(pipe.writer_error(), model_readers == 0, "step {step}: writer_error");
+                model.check(&mut p);
             }
         }
     }
