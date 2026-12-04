@@ -929,7 +929,7 @@ impl SpawnedElf {
     }
 
     /// Wait until the process exits or `deadline_ns` passes; true if exited.
-    #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
+    #[cfg(feature = "ktest")]
     pub fn wait_exit_until(&self, deadline_ns: u64) -> bool {
         self.done.1.wait_until_or_deadline(deadline_ns, || self.done.0.load(Ordering::Acquire))
             || self.done.0.load(Ordering::Acquire)
@@ -956,9 +956,27 @@ struct SpawnHooks {
     wake_on_exit: Option<crate::desktop::Waker>,
 }
 
+impl SpawnHooks {
+    fn publish_ready(&self, outcome: Result<lumen_proc::PidRef, &'static str>) {
+        let prev = self.ready.0.lock().replace(outcome);
+        drop(prev);
+        self.ready.1.wake_all();
+    }
+
+    fn finish(self) {
+        self.done.0.store(true, Ordering::Release);
+        self.done.1.wake_all();
+        if let Some(waker) = self.wake_on_exit {
+            waker.wake();
+        }
+    }
+}
+
 /// Spawn a user thread executing `(entry, rsp)` inside `space`, returning
 /// `(JoinHandle, result_slot)`. Test programs and DR0 probes are pinned at
 /// birth for their CPU-local measurements; ordinary roots may migrate.
+/// Refuses `ConsoleIo::Pty` (PTY processes require [`spawn_elf_process`]'s
+/// [`SpawnHooks`] to surface controlling-tty setup errors).
 #[allow(clippy::too_many_arguments)]
 fn spawn_ring3_on(
     cpu: usize,
@@ -972,6 +990,9 @@ fn spawn_ring3_on(
     stdin: Vec<u8>,
     exe_path: Option<Arc<[u8]>>,
 ) -> Result<(sched::JoinHandle, ResultSlot), &'static str> {
+    if matches!(io, ConsoleIo::Pty(_)) {
+        return Err("ConsoleIo::Pty requires spawn_elf_process");
+    }
     spawn_ring3_with_hooks(cpu, name, space, entry, rsp, dr0_target, io, allow_test_syscalls, stdin, exe_path, None)
 }
 
@@ -994,6 +1015,9 @@ fn spawn_ring3_with_hooks(
     exe_path: Option<Arc<[u8]>>,
     hooks: Option<SpawnHooks>,
 ) -> Result<(sched::JoinHandle, ResultSlot), &'static str> {
+    if matches!(io, ConsoleIo::Pty(_)) && hooks.is_none() {
+        return Err("ConsoleIo::Pty requires SpawnHooks");
+    }
     // Stdio first: a process never starts without fds 0, 1 and 2 (logged).
     let console = crate::tty::ConsoleSession::prepare(&io)?;
     let stdio = Stdio::open_console(&io).map_err(|_| "cannot open the process's stdio")?;
@@ -1009,41 +1033,25 @@ fn spawn_ring3_with_hooks(
         if let Some(console) = &console {
             console.activate();
         }
-        let setup: Result<Option<lumen_proc::PidRef>, &'static str> = (|| {
+        let setup: Result<(), &'static str> = (|| {
             if let Some(tty) = &pty {
                 tty.acquire_leader().map_err(|_| "cannot acquire controlling PTY")?;
                 tty.unlock_slave();
             }
-            if hooks.is_some() {
+            if let Some(hooks) = &hooks {
                 let sid = crate::linux::process::retain_pid(pid).ok_or("cannot retain spawned session pid")?;
-                Ok(Some(sid))
-            } else {
-                Ok(None)
+                hooks.publish_ready(Ok(sid));
             }
+            Ok(())
         })();
-        match setup {
-            Ok(sid) => {
-                if let Some(hooks) = &hooks {
-                    let prev = hooks.ready.0.lock().replace(Ok(sid.expect("hooks requested sid")));
-                    drop(prev);
-                    hooks.ready.1.wake_all();
-                }
+        if let Err(err) = setup {
+            let _ = take_current();
+            drop(console);
+            if let Some(hooks) = hooks {
+                hooks.publish_ready(Err(err));
+                hooks.finish();
             }
-            Err(err) => {
-                let _ = take_current();
-                drop(console);
-                if let Some(hooks) = hooks {
-                    let prev = hooks.ready.0.lock().replace(Err(err));
-                    drop(prev);
-                    hooks.ready.1.wake_all();
-                    hooks.done.0.store(true, Ordering::Release);
-                    hooks.done.1.wake_all();
-                    if let Some(waker) = hooks.wake_on_exit {
-                        waker.wake();
-                    }
-                }
-                return;
-            }
+            return;
         }
 
         let lstar_before = arch::idt::DEFERRED_LSTAR_DB.load(Ordering::Relaxed);
@@ -1069,11 +1077,7 @@ fn spawn_ring3_with_hooks(
             deferred_stub_db: stub_after.saturating_sub(stub_before),
         });
         if let Some(hooks) = hooks {
-            hooks.done.0.store(true, Ordering::Release);
-            hooks.done.1.wake_all();
-            if let Some(waker) = hooks.wake_on_exit {
-                waker.wake();
-            }
+            hooks.finish();
         }
         // `take_current` took this thread off the space and gave up the
         // process's user of it (torn down, with interrupts on, as the last).
@@ -2219,14 +2223,14 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             let _ = writeln!(ctx.out, "usertest: exit={status} stdout=\"{text}\"");
         }
         UserExit::Signaled(sig) => {
-            let _ = writeln!(ctx.out, "usertest: exit={} signal={}", 128 + sig.number(), sig.number());
+            let _ = writeln!(ctx.out, "usertest: exit={} signal={}", result.exit.status(), sig.number());
         }
         UserExit::Fault { vector, error_code, rip, cr2 } => {
             let signal = result.exit.signal().unwrap().number();
             let _ = writeln!(
                 ctx.out,
                 "usertest: exit={} signal={} vector={vector} ({}) error={error_code:#x} rip={rip:#x} cr2={cr2:#x} deferred_lstar={} deferred_stub={}",
-                128 + signal,
+                result.exit.status(),
                 signal,
                 arch::idt::exception_name(vector),
                 result.deferred_lstar_db,

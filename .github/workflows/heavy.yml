@@ -142,6 +142,11 @@ jobs:
                       merge_base = git("merge-base", base, "HEAD").strip()
                       needed = targets(git("show", merge_base + ":Makefile")) != targets(git("show", "HEAD:Makefile"))
                   patch = git("diff", "--no-ext-diff", "--unified=0", revision, "--", path)
+                  # Matches edits inside the heavy PTY test (via `--unified=0`
+                  # hunk headers) or to `_PTY_HEAVY_SHARD`. Edits only to the
+                  # helper functions above the test (`_open_pty_terminal`,
+                  # `_wait_pty_line`, `_pty_*`, `_UI_NL`) do not trigger a PR
+                  # heavy run; the nightly schedule catches them.
                   if path == "tests/scenarios/test_gui.py" and any(
                       re.search(
                           r"\b(?:test_terminal_window_runs_linux_shell_over_pty|_PTY_HEAVY_SHARD)\b",

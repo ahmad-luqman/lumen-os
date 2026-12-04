@@ -152,8 +152,11 @@ over `/dev/pts/N` (or run `terminal linux [cmd args...]` from the shell, and
 `term size` takes a window id while `ui invoke` takes a node id). PTY
 processes start with `TERM=vt100`, `HOME=/`, and
 `PATH=/usr/local/bin:/bin:/usr/bin` (`TERM` stays `vt100` in M11, so
-terminfo-driven programs like `vim` run without colour and keys like Delete,
-Home and F5+ rely on `/etc/inputrc` rather than terminfo). The Launcher also
+terminfo-driven programs like `vim` run without colour; readline programs
+like `bash` map Delete, Home and F5+ through `/etc/inputrc`, while `vim`
+under `TERM=vt100` may not recognise them). Closing a PTY window hangs up the
+master and kills every remaining process in its session within 2 s, `nohup`
+background jobs included. The Launcher also
 opens **Mandelbrot**, **Life** and **Counter**, the toolkit demo, and starts
 each bundled app that may open windows.
 

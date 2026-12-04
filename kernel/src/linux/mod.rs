@@ -457,8 +457,8 @@ const PTY_ENVP: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/", b
 
 /// Resolve an executable by VFS path (`/…`) or Limine boot module name.
 /// A binary read by path runs under its file's name; a boot module under the
-/// module's name. The path arm's `"linux"` fallback is only used if the path
-/// is not valid UTF-8.
+/// module's name. The path arm's `"linux"` fallback is never used (`from_path`
+/// always records the path).
 fn resolve_exec(name: &str) -> Result<(Exec, &'static str), String> {
     let (exec, module_name) = if name.starts_with('/') {
         (Exec::from_path(name), "linux")

@@ -314,6 +314,7 @@ mod tests {
             code: crate::KeyCode::A,
             action: crate::KeyAction::Release,
             mods: crate::Mods::NONE,
+            altgr_composed: false,
             after_drop: mark,
         };
         (pointer, key)

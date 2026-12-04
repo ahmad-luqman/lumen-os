@@ -257,6 +257,11 @@ impl Tty {
         self.winch_sent.load(Ordering::Relaxed)
     }
 
+    #[cfg(feature = "ktest")]
+    pub(crate) fn slave_opens(&self) -> usize {
+        self.lock.lock().slave_opens
+    }
+
     /// Subscribe to readiness changes on this tty's [`KernelPollHead`].
     pub(crate) fn subscribe_poll(&self, waker: Arc<dyn PollWaker>) -> PollGuard {
         self.poll.subscribe(waker)
@@ -1089,8 +1094,7 @@ impl InputOwner {
                         let app_cursor = crate::term::application_cursor(vt.index());
                         lumen_term::encode::encode_key(
                             process::kbd_to_term_key(key),
-                            lumen_term::encode::EncodeOpts::tty(app_cursor)
-                                .with_altgr(crate::keyboard::layout_has_altgr()),
+                            crate::keyboard::key_opts(lumen_term::encode::KeyMode::Tty, app_cursor),
                             &mut state.pending,
                         )
                     }),
@@ -1916,7 +1920,13 @@ crate::ktest!(
         use lumen_vfs::OpenFlags;
         process::in_test_process(|_| -> crate::ktest::TestResult {
             let tty = Tty::new(253).map_err(|_| "tty")?;
-            let saved = process::with_current_console(|c| core::mem::replace(&mut c.io, ConsoleIo::Pty(tty)));
+            let pty_io = ConsoleIo::Pty(Arc::clone(&tty));
+            // Residual console I/O paths (e.g. an SCM_RIGHTS-passed `/dev/console`
+            // fd) refuse PTY sessions with EIO rather than dropping writes or EOF.
+            let mut buf = [0u8; 4];
+            kassert_eq!(process::write_console(&pty_io, b"x"), Err(errno::EIO));
+            kassert_eq!(process::read_console_interruptible(&pty_io, &mut buf), Err(errno::EIO));
+            let saved = process::with_current_console(|c| core::mem::replace(&mut c.io, pty_io));
             let flags = OpenFlags::from_bits(general::O_RDWR);
             let file = process::open_kernel_file(b"/dev/console", flags.bits(), 0).map_err(|_| "open dev/console")?;
             let opened = crate::vfs::devpts::open(file, flags);

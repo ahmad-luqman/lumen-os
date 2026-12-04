@@ -52,6 +52,9 @@ pub struct KeyEvent {
     pub action: KeyAction,
     /// The modifier state after this event.
     pub mods: Mods,
+    /// Whether the AltGr layer produced `action`'s character (decoding the
+    /// same key without Alt/AltGr yields a different result).
+    pub altgr_composed: bool,
     /// Bytes were dropped before this event (the keyboard's queue was full:
     /// [`AfterDrop`]; the first event decoded from bytes queued after the
     /// gap, possibly a little late): a release may be missing, so a reader
@@ -267,6 +270,10 @@ const CTRL_PAUSE: u8 = 0x46;
 /// Scancode set 1 bytes into key events (see the module doc).
 pub struct KeyDecoder<L: KeyboardLayout> {
     keyboard: PS2Keyboard<L, ScancodeSet1>,
+    /// Optional second layout instance used to compare an AltGr decode against
+    /// the decode made without Alt/AltGr (sets [`KeyEvent::altgr_composed`]).
+    probe_layout: Option<L>,
+    handle_ctrl: HandleControl,
     /// The last byte was an `E0` that started an extended key (so a refused
     /// `46` or `C6` next is Ctrl+Pause's).
     after_e0: bool,
@@ -279,6 +286,21 @@ impl<L: KeyboardLayout> KeyDecoder<L> {
     pub const fn new(layout: L, handle_ctrl: HandleControl) -> Self {
         Self {
             keyboard: PS2Keyboard::new(ScancodeSet1::new(), layout, handle_ctrl),
+            probe_layout: None,
+            handle_ctrl,
+            after_e0: false,
+            pause_release_due: false,
+        }
+    }
+
+    /// Construct a decoder with a second instance of `layout` used to detect
+    /// whether the AltGr layer actually produced each character
+    /// ([`KeyEvent::altgr_composed`]).
+    pub const fn new_with_probe(layout: L, probe_layout: L, handle_ctrl: HandleControl) -> Self {
+        Self {
+            keyboard: PS2Keyboard::new(ScancodeSet1::new(), layout, handle_ctrl),
+            probe_layout: Some(probe_layout),
+            handle_ctrl,
             after_e0: false,
             pause_release_due: false,
         }
@@ -321,6 +343,27 @@ impl<L: KeyboardLayout> KeyDecoder<L> {
         // Pause: `NumpadLock` pressed with `RControl2` held.
         let pause = raw.code == KeyCode::NumpadLock && raw.state == KeyState::Down && self.modifiers().rctrl2;
         let decoded = self.keyboard.process_keyevent(raw.clone());
+        let altgr_composed = if let Some(probe) = &self.probe_layout
+            && matches!(raw.state, KeyState::Down | KeyState::SingleShot)
+            && Mods::from(self.modifiers()).is_altgr()
+            && matches!(decoded, Some(DecodedKey::Unicode(_)))
+        {
+            let m = self.modifiers();
+            let no_altgr = Modifiers {
+                lshift: m.lshift,
+                rshift: m.rshift,
+                lctrl: m.lctrl,
+                rctrl: m.rctrl,
+                numlock: m.numlock,
+                capslock: m.capslock,
+                lalt: false,
+                ralt: false,
+                rctrl2: m.rctrl2,
+            };
+            decoded != Some(probe.map_keycode(raw.code, &no_altgr, self.handle_ctrl))
+        } else {
+            false
+        };
         let releasing_pause = self.pause_release_due;
         self.pause_release_due = false;
         match (raw.code, raw.state) {
@@ -332,12 +375,14 @@ impl<L: KeyboardLayout> KeyDecoder<L> {
                 self.pause_release_due = true;
                 self.push_pause(&mut push);
             }
-            (code, KeyState::Down) => push(self.event(code, KeyAction::Press { text: text_of(decoded) })),
-            (code, KeyState::Up) => push(self.event(code, KeyAction::Release)),
+            (code, KeyState::Down) => {
+                push(self.event(code, KeyAction::Press { text: text_of(decoded) }, altgr_composed));
+            }
+            (code, KeyState::Up) => push(self.event(code, KeyAction::Release, false)),
             // (Unreachable with set 1, which makes no single-shot key.)
             (code, KeyState::SingleShot) => {
-                push(self.event(code, KeyAction::Press { text: text_of(decoded) }));
-                push(self.event(code, KeyAction::Release));
+                push(self.event(code, KeyAction::Press { text: text_of(decoded) }, altgr_composed));
+                push(self.event(code, KeyAction::Release, false));
             }
         }
         Ok(match raw.state {
@@ -346,14 +391,14 @@ impl<L: KeyboardLayout> KeyDecoder<L> {
         })
     }
 
-    fn event(&self, code: KeyCode, action: KeyAction) -> KeyEvent {
-        KeyEvent { code, action, mods: Mods::from(self.modifiers()), after_drop: false }
+    fn event(&self, code: KeyCode, action: KeyAction, altgr_composed: bool) -> KeyEvent {
+        KeyEvent { code, action, mods: Mods::from(self.modifiers()), altgr_composed, after_drop: false }
     }
 
     /// Pause: a press and, at once, its release (the keyboard sends none).
     fn push_pause(&self, push: &mut impl FnMut(KeyEvent)) {
-        push(self.event(KeyCode::PauseBreak, KeyAction::Press { text: None }));
-        push(self.event(KeyCode::PauseBreak, KeyAction::Release));
+        push(self.event(KeyCode::PauseBreak, KeyAction::Press { text: None }, false));
+        push(self.event(KeyCode::PauseBreak, KeyAction::Release, false));
     }
 }
 
@@ -390,11 +435,11 @@ mod tests {
     }
 
     fn press(code: KeyCode, text: Option<char>, mods: Mods) -> KeyEvent {
-        KeyEvent { code, action: KeyAction::Press { text }, mods, after_drop: false }
+        KeyEvent { code, action: KeyAction::Press { text }, mods, altgr_composed: false, after_drop: false }
     }
 
     fn release(code: KeyCode, mods: Mods) -> KeyEvent {
-        KeyEvent { code, action: KeyAction::Release, mods, after_drop: false }
+        KeyEvent { code, action: KeyAction::Release, mods, altgr_composed: false, after_drop: false }
     }
 
     fn mods(m: Modifiers) -> Mods {
@@ -701,6 +746,43 @@ mod tests {
         let mut got = Vec::new();
         de.add_byte(0x15, |e| got.push(e)).unwrap();
         assert_eq!(got, [press(KeyCode::Y, Some('z'), BASE)]);
+    }
+
+    #[test]
+    fn altgr_composed_tracks_whether_altgr_layer_produced_the_char() {
+        // Set 1: LCtrl=0x1d, LAlt=0x38, RAlt=0xe0 0x38, Q=0x10, 5=0x06,
+        // 7=0x08, 8=0x09, C=0x2e, Space=0x39 (release = make | 0x80).
+        let feed = |bytes: &[u8]| -> Vec<KeyEvent> {
+            let mut de = KeyDecoder::new_with_probe(De105Key, De105Key, HandleControl::MapLettersToUnicode);
+            let mut got = Vec::new();
+            for &b in bytes {
+                de.add_byte(b, |e| got.push(e)).unwrap();
+            }
+            got
+        };
+        // Ctrl+LAlt+7 / 8 on `de` compose '{' / '[' via AltGr -> altgr_composed = true.
+        let k7 = feed(&[0x1d, 0x38, 0x08, 0x88, 0xb8, 0x9d]);
+        assert_eq!(k7[2].action, KeyAction::Press { text: Some('{') });
+        assert!(k7[2].altgr_composed);
+        let k8 = feed(&[0x1d, 0x38, 0x09, 0x89, 0xb8, 0x9d]);
+        assert_eq!(k8[2].action, KeyAction::Press { text: Some('[') });
+        assert!(k8[2].altgr_composed);
+        // Ctrl+LAlt+Space on `de` falls through to ' ' -> altgr_composed = false.
+        let spc = feed(&[0x1d, 0x38, 0x39, 0xb9, 0xb8, 0x9d]);
+        assert_eq!(spc[2].action, KeyAction::Press { text: Some(' ') });
+        assert!(!spc[2].altgr_composed);
+        // Ctrl+LAlt+5 on `de` falls through to '5' -> altgr_composed = false.
+        let k5 = feed(&[0x1d, 0x38, 0x06, 0x86, 0xb8, 0x9d]);
+        assert_eq!(k5[2].action, KeyAction::Press { text: Some('5') });
+        assert!(!k5[2].altgr_composed);
+        // Ctrl+LAlt+C on `de` produces Ctrl-C (\x03) -> altgr_composed = false.
+        let c = feed(&[0x1d, 0x38, 0x2e, 0xae, 0xb8, 0x9d]);
+        assert_eq!(c[2].action, KeyAction::Press { text: Some('\u{3}') });
+        assert!(!c[2].altgr_composed);
+        // RAlt+Q on `de` composes '@' via AltGr -> altgr_composed = true.
+        let ralt_q = feed(&[0xe0, 0x38, 0x10, 0x90, 0xe0, 0xb8]);
+        assert_eq!(ralt_q[1].action, KeyAction::Press { text: Some('@') });
+        assert!(ralt_q[1].altgr_composed);
     }
 
     /// Presses counted by `kbd`'s [`Presses`] and pushed by the decoder for

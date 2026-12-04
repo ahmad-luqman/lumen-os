@@ -750,6 +750,7 @@ mod tests {
             code: lumen_input::KeyCode::Return,
             action: lumen_input::KeyAction::Press { text: Some('\n') },
             mods: lumen_input::Mods::NONE.with_shift().with_ctrl(),
+            altgr_composed: false,
             after_drop: false,
         };
         assert_eq!(

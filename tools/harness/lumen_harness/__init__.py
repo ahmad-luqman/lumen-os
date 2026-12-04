@@ -61,22 +61,42 @@ def artifact_dir(root: Path, nodeid: str) -> Path:
     return root / Path(file).stem / re.sub(r"[^A-Za-z0-9_.-]+", "_", test)
 
 
-def require_image(
-    path: Path, hint: str, *, label: str | None = None, ci_hint: str | None = None
-) -> Path:
+def require_image(path: Path, hint: str) -> Path:
     """Skip locally when `path` hasn't been built; fail on Linux CI."""
     import pytest
 
     if not path.is_file():
-        shown = label or (
-            str(path.relative_to(REPO_ROOT)) if path.is_relative_to(REPO_ROOT) else str(path)
-        )
+        if path.is_relative_to(REPO_ROOT):
+            shown = str(path.relative_to(REPO_ROOT))
+        elif path.parent == BUILD_DIR:
+            shown = f"build/{path.name}"
+        else:
+            shown = str(path)
         if os.environ.get("CI") and sys.platform == "linux":
-            pytest.fail(f"{shown} is missing: {ci_hint or f'run `{hint}` first'}")
+            pytest.fail(f"{shown} is missing: run `{hint}` first")
         pytest.skip(f"no {shown} (run `{hint}`)")
     return path
 
 
+def require_dev_rootfs() -> Path:
+    """Skip locally when `build/alpine-dev.ext4` hasn't been built; fail on Linux CI."""
+    return require_image(BUILD_DIR / "alpine-dev.ext4", "make rootfs-dev")
+
+
+def require_runtime_rootfs(path: Path | None = None) -> Path:
+    """Skip locally when `build/alpine-runtimes.ext4` hasn't been built; fail on Linux CI."""
+    return require_image(
+        path if path is not None else BUILD_DIR / "alpine-runtimes.ext4",
+        "make deps-runtimes rootfs-runtimes",
+    )
+
+
+# Heavy shard budget method (shared by `test_gui.py` and `test_runtimes.py`):
+# count each shard as main's last measured heavy-job duration (total job time
+# including build/setup) plus the worst-case watchdog sum of every gate added
+# since that run, keeping every shard under 50 of `heavy.yml`'s 60 minutes.
+# Main run 47267054394 (covering gVisor, `test_mm_scale`, and M10 D1-D4):
+# shards 1-4 took 29.6 / 44.6 / 19.8 / 24.9 min.
 def require_heavy_shard(name: str, slot: int) -> None:
     """Run a non-gVisor heavy test once across `heavy.yml`'s KVM shards."""
     import pytest

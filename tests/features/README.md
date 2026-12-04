@@ -68,8 +68,10 @@ and M11 lane T's PTY terminal files (`kernel/src/termwin.rs`,
 After checkout, a cheap first job compares `origin/<base>...HEAD`. It enables the
 KVM job only for changed feature `tier` lines, added/removed `mark.heavy`
 lines, changes anywhere in the known heavy scenario files `test_conformance.py`
-and `test_runtimes.py`, changes to the heavy PTY test in `test_gui.py`,
-`kernel/src/termwin.rs`, `kernel/src/vfs/devpts.rs`, `crates/lumen-term/**`,
+and `test_runtimes.py`, changes to the heavy PTY test or `_PTY_HEAVY_SHARD` in
+`test_gui.py` (edits only to the shared helpers above that test do not trigger
+a PR heavy run; the nightly run catches them), `kernel/src/termwin.rs`,
+`kernel/src/vfs/devpts.rs`, `crates/lumen-term/**`,
 heavy.yml, status.py, conftest.py, `__main__.py`, the
 gVisor or M10 runtime image/harness inputs, or changes to Makefile's
 `test-heavy`, `status`, `status-check`, `deps-runtimes`, `rootfs-runtimes`,

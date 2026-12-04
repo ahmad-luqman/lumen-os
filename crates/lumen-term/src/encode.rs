@@ -29,22 +29,33 @@ pub struct EncodeOpts {
     pub app_cursor: bool,
     /// Whether the active keyboard layout has an AltGr (ISO Level 3) layer.
     /// When `true`, Right Alt is AltGr rather than Meta (`ESC`), and
-    /// Ctrl+Left Alt compositions are sent literally instead of `ESC`+ctrl.
+    /// Ctrl+Left Alt compositions (`altgr_composed == true`) are sent
+    /// literally instead of `ESC`+ctrl.
     /// When `false` (e.g. `us`), Right Alt acts as Meta just like Left Alt.
     pub has_altgr: bool,
+    /// Whether the decoder confirmed that the AltGr layer produced this
+    /// character (comparing against the decode without Alt/AltGr). Prevents
+    /// uncomposed Ctrl+Left Alt combinations (such as Ctrl+LAlt+Space or
+    /// Ctrl+LAlt+5) from being swallowed as AltGr compositions.
+    pub altgr_composed: bool,
 }
 
 impl EncodeOpts {
     pub const fn tty(app_cursor: bool) -> Self {
-        Self { mode: KeyMode::Tty, app_cursor, has_altgr: false }
+        Self { mode: KeyMode::Tty, app_cursor, has_altgr: false, altgr_composed: false }
     }
 
     pub const fn console(app_cursor: bool) -> Self {
-        Self { mode: KeyMode::Console, app_cursor, has_altgr: false }
+        Self { mode: KeyMode::Console, app_cursor, has_altgr: false, altgr_composed: false }
     }
 
     pub const fn with_altgr(mut self, has_altgr: bool) -> Self {
         self.has_altgr = has_altgr;
+        self
+    }
+
+    pub const fn with_altgr_composed(mut self, composed: bool) -> Self {
+        self.altgr_composed = composed;
         self
     }
 }
@@ -132,13 +143,10 @@ fn put_with_alt(out: &mut [u8; MAX_KEY_BYTES], alt: bool, byte: u8) -> usize {
 fn encode_char(ch: char, mods: Mods, opts: EncodeOpts, out: &mut [u8; MAX_KEY_BYTES]) -> usize {
     // On layouts with AltGr, Right Alt (without Ctrl) composes both ASCII
     // (`@ { [ \ | ~`) and non-ASCII (`é €`) characters with no ESC prefix.
-    // Ctrl+Left Alt also acts as AltGr in pc-keyboard: when it produces a
-    // composed non-control, non-letter character (e.g. `@` on `de`), emit it
-    // literally rather than turning it into `ESC` + `ctrl_byte` (`ESC NUL`).
-    let altgr_ctrl_composed = opts.has_altgr
-        && mods.is_altgr()
-        && mods.is_ctrl()
-        && !((ch as u32) < 0x20 || ch == '\u{7f}' || ch.is_ascii_alphabetic());
+    // Ctrl+Left Alt also acts as AltGr in pc-keyboard, but only when the
+    // AltGr layer actually produced the character (`opts.altgr_composed`);
+    // uncomposed keys like Ctrl+LAlt+Space or Ctrl+LAlt+5 stay Meta+Ctrl.
+    let altgr_ctrl_composed = opts.has_altgr && mods.is_altgr() && mods.is_ctrl() && opts.altgr_composed;
     if altgr_ctrl_composed {
         let mut tmp = [0u8; 4];
         let bytes = ch.encode_utf8(&mut tmp).as_bytes();
@@ -170,13 +178,13 @@ fn ctrl_byte(ch: char) -> Option<u8> {
     match ch {
         'a'..='z' => Some(ch as u8 - b'a' + 1),
         'A'..='Z' => Some(ch as u8 - b'A' + 1),
-        '@' | ' ' | '2' => Some(0x00),
+        '@' | ' ' | '2' | '`' => Some(0x00),
         '[' | '3' => Some(0x1b),
         '\\' | '4' => Some(0x1c),
         ']' | '5' => Some(0x1d),
         '^' | '6' => Some(0x1e),
         '_' | '/' | '7' => Some(0x1f),
-        '?' => Some(0x7f),
+        '?' | '8' => Some(0x7f),
         _ => None,
     }
 }

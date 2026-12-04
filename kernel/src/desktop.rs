@@ -3345,6 +3345,7 @@ fn test_key() -> KeyEvent {
         code: lumen_input::KeyCode::A,
         action: KeyAction::Press { text: Some('a') },
         mods: lumen_input::Mods::NONE,
+        altgr_composed: false,
         after_drop: false,
     }
 }
@@ -3796,6 +3797,7 @@ fn key_a() -> KeyEvent {
         code: lumen_input::KeyCode::A,
         action: KeyAction::Press { text: Some('a') },
         mods: lumen_input::Mods::NONE,
+        altgr_composed: false,
         after_drop: false,
     }
 }

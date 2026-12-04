@@ -639,40 +639,45 @@ impl Stdio {
     /// VFS mounts `/dev` at boot, so only a broken boot sees one). Opens
     /// files, so may sleep: never call it holding a spinlock.
     pub fn open() -> Result<Self, VfsError> {
-        Self::open_console(&ConsoleIo::Capture)
-    }
-
-    /// Open each stdio description once, binding physical consoles to their tty
-    /// and PTY processes to their `/dev/pts/N` slave.
-    pub(crate) fn open_console(io: &ConsoleIo) -> Result<Self, VfsError> {
-        let opened = match io {
-            ConsoleIo::Pty(tty) => Self::open_pty(tty),
-            other => match crate::tty::console(other) {
-                Some(tty) => Self::open_bound(b"/dev/console", Some(tty)),
-                None => Self::open_from(b"/dev/console"),
-            },
-        };
+        let opened = Self::open_from(b"/dev/console");
         if let Err(e) = &opened {
             log::error!(target: "linux", "cannot open a process's stdio and working directory (/): {e:?}");
         }
         opened
     }
 
-    fn open_pty(tty: &Arc<crate::tty::Tty>) -> Result<Self, VfsError> {
+    /// Open each stdio description once, binding physical consoles to their tty
+    /// and PTY processes to their `/dev/pts/N` slave. Returns the Linux errno
+    /// on failure so PTY slave errors (`EIO`/`ENXIO`) are preserved in the log.
+    pub(crate) fn open_console(io: &ConsoleIo) -> Result<Self, u32> {
+        let opened = match io {
+            ConsoleIo::Pty(tty) => Self::open_pty(tty),
+            other => match crate::tty::console(other) {
+                Some(tty) => Self::open_bound(b"/dev/console", Some(tty)).map_err(VfsError::to_errno),
+                None => Self::open_from(b"/dev/console").map_err(VfsError::to_errno),
+            },
+        };
+        if let Err(err) = &opened {
+            log::error!(target: "linux", "cannot open a process's stdio and working directory (/): errno {err}");
+        }
+        opened
+    }
+
+    fn open_pty(tty: &Arc<crate::tty::Tty>) -> Result<Self, u32> {
         let mut fds = FdTable::new();
-        let slave = Arc::new(
-            crate::vfs::devpts::pty_slave_file(tty, OpenFlags::from_bits(OpenFlags::O_RDWR))
-                .map_err(|_| VfsError::Io)?,
-        );
+        let slave = Arc::new(crate::vfs::devpts::pty_slave_file(tty, OpenFlags::from_bits(OpenFlags::O_RDWR))?);
         // The fresh description starts with one descriptor reference (fd 0);
         // fds 1 and 2 share it the way `dup` does and count each extra slot.
-        drop(fds.insert_at(0, Arc::clone(&slave), false)?);
+        drop(fds.insert_at(0, Arc::clone(&slave), false).map_err(VfsError::to_errno)?);
         for fd in [1, 2] {
-            drop(fds.insert_at(fd, Arc::clone(&slave), false)?);
+            drop(fds.insert_at(fd, Arc::clone(&slave), false).map_err(VfsError::to_errno)?);
             slave.inc_fd_ref();
         }
-        let root = crate::vfs::resolve_path_from_root("/")?;
-        Ok(Self { fds, cwd: Cwd::new(OpenGuard::try_new(root)?, b"/")? })
+        let root = crate::vfs::resolve_path_from_root("/").map_err(VfsError::to_errno)?;
+        Ok(Self {
+            fds,
+            cwd: Cwd::new(OpenGuard::try_new(root).map_err(VfsError::to_errno)?, b"/").map_err(VfsError::to_errno)?,
+        })
     }
 
     /// [`Stdio::open`] with `console` for the console's path, not logged:
@@ -3033,11 +3038,20 @@ impl ConsoleState {
 
 /// Write `bytes` (already copied from user space) to the process's console target.
 ///
+/// Write `bytes` to the process's console output (`Capture`, `Serial`, or
+/// `Vt`). Returns `Err(EIO)` for `ConsoleIo::Pty` (reachable via a plain devfs
+/// `/dev/console` fd passed into a PTY session, e.g. over `SCM_RIGHTS`).
+///
 /// Never called while holding a spinlock; for `Capture` it takes the
 /// process's console state briefly to append up to `CAPTURE_STDOUT_LIMIT`.
-pub fn write_console(io: &ConsoleIo, bytes: &[u8]) {
+pub fn write_console(io: &ConsoleIo, bytes: &[u8]) -> Result<(), u32> {
+    if matches!(io, ConsoleIo::Pty(_)) {
+        // Reachable through a plain devfs `/dev/console` fd passed into a PTY
+        // session (e.g. via `SCM_RIGHTS`); refuse rather than dropping writes.
+        return Err(errno::EIO);
+    }
     if bytes.is_empty() {
-        return;
+        return Ok(());
     }
     match io {
         ConsoleIo::Capture => {
@@ -3052,8 +3066,9 @@ pub fn write_console(io: &ConsoleIo, bytes: &[u8]) {
             });
         }
         ConsoleIo::Vt(vt) => write_vt_utf8(vt.index(), bytes),
-        ConsoleIo::Pty(_) => {}
+        ConsoleIo::Pty(_) => unreachable!("handled above"),
     }
+    Ok(())
 }
 
 /// Stream `bytes` onto virtual terminal `vt`, preserving incomplete trailing
@@ -3146,7 +3161,7 @@ pub fn stdin_ready(io: &ConsoleIo) -> bool {
                 let app_cursor = crate::term::application_cursor(vt.index());
                 let n = lumen_term::encode::encode_key(
                     kbd_to_term_key(key),
-                    lumen_term::encode::EncodeOpts::console(app_cursor).with_altgr(crate::keyboard::layout_has_altgr()),
+                    crate::keyboard::key_opts(lumen_term::encode::KeyMode::Console, app_cursor),
                     &mut enc,
                 );
                 if n > 0 {
@@ -3156,16 +3171,20 @@ pub fn stdin_ready(io: &ConsoleIo) -> bool {
             }
             false
         }
+        // Reachable only through a plain devfs `/dev/console` fd passed into a
+        // PTY session (e.g. via `SCM_RIGHTS`); PTY stdio uses `TtyEnd` and
+        // opening `/dev/console` from a PTY session returns `ENXIO` (`devpts.rs`).
         ConsoleIo::Pty(_) => false,
     }
 }
 
 /// Read up to `dst.len()` bytes from the process's console stdin, blocking until
-/// at least 1 byte arrives (or returning `0` on EOF).
+/// at least 1 byte arrives (or returning `0` on EOF, or `Err(EIO)` for
+/// `ConsoleIo::Pty`).
 ///
 /// Must be called with interrupts enabled and no `SpinLock` held.
-pub fn read_console(io: &ConsoleIo, dst: &mut [u8]) -> usize {
-    read_console_inner(io, dst, false).expect("uninterruptible console read")
+pub fn read_console(io: &ConsoleIo, dst: &mut [u8]) -> Result<usize, u32> {
+    read_console_inner(io, dst, false)
 }
 
 /// A console read interrupted before its first byte returns ERESTARTSYS.
@@ -3175,6 +3194,11 @@ pub fn read_console_interruptible(io: &ConsoleIo, dst: &mut [u8]) -> Result<usiz
 }
 
 fn read_console_inner(io: &ConsoleIo, dst: &mut [u8], interruptible: bool) -> Result<usize, u32> {
+    if matches!(io, ConsoleIo::Pty(_)) {
+        // Reachable through a plain devfs `/dev/console` fd passed into a PTY
+        // session (e.g. via `SCM_RIGHTS`); refuse rather than returning EOF.
+        return Err(errno::EIO);
+    }
     if dst.is_empty() {
         return Ok(0);
     }
@@ -3200,7 +3224,7 @@ fn read_console_inner(io: &ConsoleIo, dst: &mut [u8], interruptible: bool) -> Re
         })),
         ConsoleIo::Serial => read_serial(dst, interruptible),
         ConsoleIo::Vt(vt) => read_vt(*vt, dst, interruptible),
-        ConsoleIo::Pty(_) => Ok(0),
+        ConsoleIo::Pty(_) => unreachable!("handled above"),
     }
 }
 
@@ -3338,7 +3362,7 @@ fn read_vt(vt: VtId, dst: &mut [u8], interruptible: bool) -> Result<usize, u32> 
         let app_cursor = crate::term::application_cursor(vt.index());
         let len = lumen_term::encode::encode_key(
             kbd_to_term_key(key),
-            lumen_term::encode::EncodeOpts::console(app_cursor),
+            crate::keyboard::key_opts(lumen_term::encode::KeyMode::Console, app_cursor),
             &mut enc,
         );
         if len == 0 {

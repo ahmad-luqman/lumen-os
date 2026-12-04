@@ -1329,8 +1329,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `kbd`'s `presses` and `held`), and the desktop's input (#151): numbered
   event rings (`Ring`, `Seq`, `InputDevice`, a `Reader` counting what it
   missed), `PointerEvent` (with `AfterOverrun` marking frames that may
-  follow a loss at the device), `KeyEvent`/`KeyAction`/`Mods` from set 1
-  bytes (`KeyDecoder` over `pc-keyboard`: one press per key, agreeing with
+  follow a loss at the device), `KeyEvent` (with `altgr_composed` marking
+  AltGr-layer compositions)/`KeyAction`/`Mods` (`is_lalt`, `is_ralt`,
+  `with_ralt`) from set 1 bytes (`KeyDecoder` over `pc-keyboard`, incl.
+  `new_with_probe`: one press per key, agreeing with
   `Presses` wherever pc-keyboard refuses no byte, one listed exception;
   `AfterDrop` marks the first event decoded from bytes queued after a
   drop, maybe late, never early; `MarksLoss`/`Read::gap` the one loss
@@ -1705,11 +1707,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   queue (interrupt handler to thread; host-tested, incl. threads).
 - `crates/lumen-term`: terminal emulator core: `vte` escapes into a cell
   grid, scrollback, damage tracking, DECCKM (`ESC[?1h`/`ESC[?1l`), zero-alloc
-  DSR (`5n`/`6n`) and DA (`c`/`0c`/`>c`) reply queueing, lock-safe
-  `prepare_resize`/`apply_resize` (#652) (host-tested, incl. a randomized model
-  renderer and `no_alloc` write gate), `encode` (#652: shared keyboard/key-name
-  encoder with 8-byte output, normal/DECCKM cursor keys, Ctrl/Alt modifiers and
-  F1-F12), `render::Renderer` (drawing only what changed on a
+  DSR (`5n`/`6n`) and DA (`c`/`0c`/`>c`) reply queueing (`REPLY_CAP`),
+  `join_rows_capped`, lock-safe `prepare_resize`/`apply_resize` (#652)
+  (host-tested, incl. a randomized model renderer and `no_alloc` write gate),
+  `encode` (#652: shared keyboard/key-name encoder with 8-byte output,
+  normal/DECCKM cursor keys, `EncodeOpts::{has_altgr, altgr_composed}` for
+  AltGr vs Meta, Ctrl/Alt modifiers and F1-F12), `render::Renderer` (drawing only what changed on a
   `CellTarget`, `resize`, the cursor solid or hollow: the console's and the
   terminal windows' renderer, #155), and `vt::Router`, a key ring per virtual terminal (the
   kernel fills them with each key routed to the terminal shown then).
@@ -1720,7 +1723,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   cell that wouldn't read back as one word printed quoted (`quoted`); the
   filters `grep`, `where`, `sort`, `first`, `count`, `select`), serial
   bytes to keys, a key press to the line editor's key (`Key::from_press`,
-  shared by text mode and terminal windows), `Key::Closed`/`Event::Closed`
+  shared by text mode and terminal windows, and `Key::from_term_key` over its
+  `lumen-term` dependency, #652), `Key::Closed`/`Event::Closed`
   (a closed console's input) and `Key::interrupts` (Ctrl-C or Closed: what
   commands polling for a key stop on) (host-tested).
 - `crates/lumen-acpi`: ACPI table parser: RSDP, XSDT/RSDT, MADT, HPET, MCFG,
@@ -1852,7 +1856,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   ("Building and bundling"). `make lint` and `fmt` cover them. The kernels embed them
   (`app::BUNDLED`, `app::TEST_APPS`); the harness validates them in
   `wasmtime` and checks the app interface's shape.
-- `tools/harness/lumen_harness/`: `qemu.py` (the only place QEMU command lines
+- `tools/harness/lumen_harness/`: `__init__.py` (`require_image`,
+  `require_dev_rootfs`, `require_runtime_rootfs`, `require_heavy_shard` with
+  the shared heavy shard-budget method), `qemu.py` (the only place QEMU command lines
   are built; virtio devices through `Devices`; `press`/`type_text` for keys,
   `move_pointer`/`click` for the tablet; #453: restricted IPv4 user networking,
   `Devices.services` TCP guest forwards to per-run Unix sockets (`Service`
@@ -1989,7 +1995,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Machine.screenshot_via_serial`),
   `shell.py` (`run`: a serial command's output, the log's lines taken out
   and kept, a WARN or ERROR failing it unless allowed or host-timed;
-  `PROMPT`; `heap_line`, `mem_frames`, `assert_frame_floor`, `blk_dirty`
+  `PROMPT`, `PROMPT_LINE` for line-anchored table commands; `heap_line`, `mem_frames`, `assert_frame_floor`, `blk_dirty`
   (4 KiB blocks), `parse_kv_lines`, `settle_screen_shells`),
   `klog.py` (the kernel log line's format, as kernel/src/klog.rs
   prints it; `HOST_TIMED`, the warnings a loaded host can cause on its own,

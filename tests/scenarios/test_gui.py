@@ -9,7 +9,12 @@ import time
 from pathlib import Path
 
 import pytest
-from lumen_harness import BUILD_DIR, gui, require_heavy_shard, require_image
+from lumen_harness import (
+    gui,
+    require_dev_rootfs,
+    require_heavy_shard,
+    require_runtime_rootfs,
+)
 from lumen_harness.image import assert_matches_golden, compare
 from lumen_harness.klog import TERMWIN_PTY_EXITED_INFO, TERMWIN_PTY_RUNS_INFO
 from lumen_harness.qemu import EXIT_SUCCESS, Devices, Machine
@@ -1564,12 +1569,12 @@ def test_the_launcher_answers_with_the_new_window_s_button(boot):
 # `lumen-shell`'s record table encodes control characters (including `\n`
 # between visible terminal rows) as U+FFFD so each record stays on one line.
 _UI_NL = "\ufffd"
-_DEV_IMAGE = BUILD_DIR / "alpine-dev.ext4"
-_RUNTIME_IMAGE = BUILD_DIR / "alpine-runtimes.ext4"
-# Heavy shard 3 had the most headroom on main's last heavy run (19.8 min vs
-# shard 1 29.6, shard 2 44.6, shard 4 24.9) and keeps Rust (`cargo run`) off
-# shard 2 (`test_runtimes.py`). Worst-case watchdog sum for the heavy PTY gate
-# is ~25.5 min (total ~45.3 min on shard 3 under heavy.yml's 60 min limit).
+# Heavy shard assignment follows the budget method in
+# `lumen_harness.require_heavy_shard`. Main run 47267054394 measured shard 3
+# at 19.8 min (lowest of 29.6 / 44.6 / 19.8 / 24.9 min, already including
+# `test_runtimes.py` and gVisor); adding this gate's ~26.0 min worst-case
+# watchdog sum gives ~45.8 min (< 50 of `heavy.yml`'s 60 min limit) and keeps
+# Rust (`cargo run`) off shard 2.
 _PTY_HEAVY_SHARD = 3
 
 
@@ -1639,21 +1644,22 @@ def test_pty_window_runs_ash_and_resizes(boot, tmp_path):
       resizing to 100x30 (`term size`), `stty size` reports `30 100`, `ui invoke`
       `resize 80x24` shrinks it back, and `term size` errors (bad id, 0 size,
       non-PTY window) are rejected;
-    - DECCKM (`ESC[?1h` / `ESC[?1l`) switches `key Up` between `^[OA` and `^[[A`;
+    - real keyboard input (`gui.type_confirmed` / `gui.confirmed_keys`) reaches
+      the focused PTY window (`echo kbd` -> `kbd`, and DECCKM Up -> `^[OA`);
+    - DECCKM (`ESC[?1h` / `ESC[?1l`) switches both `ui invoke key Up` and a
+      real keyboard Up press between `^[OA` and `^[[A` (synchronized via
+      `CKM_ON` / `CKM_OFF` markers so the mode applies before pressing Up);
     - unfocused PTY window wakes for `sleep 1; echo late` and for `exit 7`
-      (after closing slave fds so only `open_pty`'s exit waker fires), prints
-      `[process exited with status 7]`, logs `TERMWIN_PTY_EXITED_INFO`, and
-      stays open until closed;
+      (via `exec sh -c 'exec <&- >/dev/null 2>&1; sleep 1; exit 7'`, where
+      `exec` drops ash's `CLOEXEC` job-control `ttyfd` so the last slave close
+      happens 1 s before exit and only `open_pty`'s `wake_on_exit` fires),
+      prints `[process exited with status 7]`, logs `TERMWIN_PTY_EXITED_INFO`,
+      and stays open until closed;
     - `terminal linux /bin/sh -c 'echo EXPLICIT_CMD; trap "" HUP; sleep 600 & sleep 600'`
       runs with an explicit command and closing it leaves no `sleep` thread;
     - `desktop check` `(0, 0)` and a clean synced ext4 image.
     """
-    require_image(
-        _DEV_IMAGE,
-        "make rootfs-dev",
-        label="build/alpine-dev.ext4",
-        ci_hint="CI runs `make rootfs-dev` first",
-    )
+    require_dev_rootfs()
     disk = copy_dev_rootfs(tmp_path)
     m = boot_shells(boot, memory="512M", devices=Devices(blk_image=disk, tablet=True))
     gui.start_desktop(m)
@@ -1739,17 +1745,31 @@ def test_pty_window_runs_ash_and_resizes(boot, tmp_path):
         30,
     )
 
-    # DECCKM in a PTY: ESC[?1h switches Up to ^[OA; ESC[?1l restores ^[[A.
-    _pty_send_line(m, nid, r"printf '\033[?1h'; cat -v")
+    # Real keyboard typing into the focused PTY window (`termwin.rs` key path).
+    assert gui.one(gui.windows(m), f"window {wid}", id=wid)["focused"] == "yes"
+    gui.type_confirmed(m, "echo kbd\n")
+    _wait_pty_line(m, wid, "real keyboard echo kbd", lambda ls: "kbd" in ls, 30)
+
+    # DECCKM in a PTY: ESC[?1h switches Up to ^[OA (for both `ui invoke key`
+    # and a real keyboard press); ESC[?1l restores ^[[A. Wait for the CKM_ON /
+    # CKM_OFF marker before pressing Up: the owner parses master output in
+    # order, so seeing the marker proves the mode sequence was applied.
+    _pty_send_line(m, nid, r"printf '\033[?1h'; echo CKM_ON; cat -v")
+    _wait_pty_line(m, wid, "DECCKM enabled marker", lambda ls: "CKM_ON" in ls, 30)
+    _pty_type(m, nid, "inv-")
+    _pty_key(m, nid, "Up")
+    _pty_key(m, nid, "Enter")
+    _wait_pty_line(m, wid, "DECCKM invoke Up -> inv-^[OA", lambda ls: "inv-^[OA" in ls, 30)
+    gui.confirmed_keys(m, "kbd-", ["up"], "\n")
+    _wait_pty_line(m, wid, "DECCKM real Up -> kbd-^[OA", lambda ls: "kbd-^[OA" in ls, 30)
+    _pty_key(m, nid, "Ctrl+d")
+    _pty_send_line(m, nid, r"printf '\033[?1l'; echo CKM_OFF; cat -v")
+    _wait_pty_line(m, wid, "DECCKM disabled marker", lambda ls: "CKM_OFF" in ls, 30)
+    _pty_type(m, nid, "norm-")
     _pty_key(m, nid, "Up")
     _pty_key(m, nid, "Enter")
     _pty_key(m, nid, "Ctrl+d")
-    _wait_pty_line(m, wid, "DECCKM Up -> ^[OA", lambda ls: "^[OA" in ls, 30)
-    _pty_send_line(m, nid, r"printf '\033[?1l'; cat -v")
-    _pty_key(m, nid, "Up")
-    _pty_key(m, nid, "Enter")
-    _pty_key(m, nid, "Ctrl+d")
-    _wait_pty_line(m, wid, "normal Up -> ^[[A", lambda ls: "^[[A" in ls, 30)
+    _wait_pty_line(m, wid, "normal Up -> norm-^[[A", lambda ls: "norm-^[[A" in ls, 30)
 
     # `term size` error cases: bad id, zero cols/rows, and a non-PTY window.
     assert "no terminal window 99999" in run(m, "term size 99999 80 24")
@@ -1760,10 +1780,17 @@ def test_pty_window_runs_ash_and_resizes(boot, tmp_path):
 
     # Lost wakeups + non-zero exit status: `shell_wid` is now focused, so `wid`
     # is unfocused (no 500 ms blink wakeup). Output from `sleep 1; echo late`
-    # wakes `wid` via `subscribe_poll`, and `exit 7` after closing fds 0/1/2
-    # wakes `wid` via `open_pty`'s `wake_on_exit`.
+    # wakes `wid` via `subscribe_poll`. Interactive busybox ash keeps a
+    # `CLOEXEC` job-control `ttyfd`, so `exec sh -c` drops it first and then
+    # closes fds 0/1/2 a full second before `exit 7`, ensuring the master
+    # hangup happens before exit and only `open_pty`'s `wake_on_exit` wakes
+    # `wid` when the process exits.
     assert gui.one(gui.windows(m), f"window {wid}", id=wid)["focused"] == "no"
-    _pty_send_line(m, nid, "sleep 1; echo late; exec >/dev/null 2>&1 <&-; sleep 1; exit 7")
+    _pty_send_line(
+        m,
+        nid,
+        "sleep 1; echo late; exec sh -c 'exec <&- >/dev/null 2>&1; sleep 1; exit 7'",
+    )
     _wait_pty_line(m, wid, "unfocused late output", lambda ls: "late" in ls, 30)
     _wait_pty_line(
         m,
@@ -1823,7 +1850,7 @@ def test_pty_window_runs_ash_and_resizes(boot, tmp_path):
 
 @pytest.mark.heavy
 def test_terminal_window_runs_linux_shell_over_pty(boot, tmp_path):
-    """M11 T (#652) heavy exit gate (`gui-pty-heavy`) on `alpine-runtimes.ext4`.
+    r"""M11 T (#652) heavy exit gate (`gui-pty-heavy`) on `alpine-runtimes.ext4`.
 
     Boots a 2 GiB KVM guest, opens a PTY terminal window, and drives it solely
     through `ui invoke`, verifying every step via `ui tree`:
@@ -1832,14 +1859,13 @@ def test_terminal_window_runs_linux_shell_over_pty(boot, tmp_path):
     - `vim`: insert a line, `:wq`, `cat` shows the line;
     - `node -e 'console.log(6*7)'` -> `42`;
     - `cargo new` + `cargo run` hello-world -> `Hello, world!`;
-    - `bash` with `trap 'echo W' WINCH`: resize to 100x30, `echo marker`,
-      verify `W` appears before the exact `marker` line and `stty size` prints
-      `30 100`.
+    - `bash` (confirmed via `echo "BASH=$BASH_VERSION"` matching `^BASH=5\.`)
+      with `trap 'echo WINCH_FIRED' WINCH`: resize to 100x30, wait for a line
+      containing `WINCH_FIRED`, then run `echo marker` (exact `marker` line)
+      and `stty size` (`30 100`).
     """
     require_heavy_shard("test_terminal_window_runs_linux_shell_over_pty", _PTY_HEAVY_SHARD)
-    runtime_image = require_image(
-        _RUNTIME_IMAGE, "make deps-runtimes rootfs-runtimes", label="build/alpine-runtimes.ext4"
-    )
+    runtime_image = require_runtime_rootfs()
     disk = copy_dev_rootfs(tmp_path, src=runtime_image, name="alpine-runtimes.ext4")
     m: Machine | None = None
     try:
@@ -1899,21 +1925,31 @@ def test_terminal_window_runs_linux_shell_over_pty(boot, tmp_path):
 
         # 6. bash SIGWINCH trap + resize 100x30 + echo marker + stty size 30 100
         _pty_send_line(m, nid, "bash")
-        _pty_send_line(m, nid, "echo BASH_READY")
-        _wait_pty_line(m, wid, "bash ready", lambda ls: "BASH_READY" in ls, 60)
-        _pty_send_line(m, nid, "trap 'echo W' WINCH")
+        _pty_send_line(m, nid, 'echo "BASH=$BASH_VERSION"')
+        bash_re = re.compile(r"^BASH=5\.")
+        _wait_pty_line(
+            m, wid, "bash 5 ready", lambda ls: any(bash_re.match(line) for line in ls), 60
+        )
+        _pty_send_line(m, nid, "trap 'echo WINCH_FIRED' WINCH")
         _pty_send_line(m, nid, "echo TRAP_SET")
         _wait_pty_line(m, wid, "bash trap set", lambda ls: "TRAP_SET" in ls, 60)
 
         got = gui.invoke(m, nid, "resize", "100x30", animating=True)
         assert got.row is not None and got.row["id"] == nid, got
-        _wait_pty_line(m, wid, "30 rows after resize", lambda ls: len(ls) == 30, 30)
+        _wait_pty_line(
+            m,
+            wid,
+            "30 rows and WINCH_FIRED after resize",
+            lambda ls: (
+                len(ls) == 30
+                and "TRAP_SET" in ls
+                and any("WINCH_FIRED" in line for line in ls[ls.index("TRAP_SET") + 1 :])
+            ),
+            60,
+        )
 
         _pty_send_line(m, nid, "echo marker")
-        lines = _wait_pty_line(m, wid, "marker output", lambda ls: "marker" in ls, 60)
-        after_trap = lines[lines.index("TRAP_SET") + 1 :] if "TRAP_SET" in lines else lines
-        assert "W" in after_trap, lines
-        assert after_trap.index("W") < after_trap.index("marker"), lines
+        _wait_pty_line(m, wid, "marker output", lambda ls: "marker" in ls, 60)
 
         _pty_send_line(m, nid, "stty size")
         _wait_pty_line(m, wid, "bash stty size 30 100", lambda ls: "30 100" in ls, 60)

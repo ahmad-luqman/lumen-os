@@ -64,7 +64,9 @@ pub use cell::{Cell, Color, Flags};
 /// Columns between the default tab stops.
 const TAB_WIDTH: usize = 8;
 /// Inline reply buffer capacity (DSR/DA replies; never allocates during write).
-const REPLY_CAP: usize = 256;
+/// Maximum queued terminal-to-host reply bytes (DSR/DA); callers draining via
+/// [`Terminal::take_replies`] should size their buffer to at least this cap.
+pub const REPLY_CAP: usize = 256;
 
 /// A scroll of the view's rows `top..bottom` by `lines` (positive: up, as a
 /// line feed at the bottom does) that hasn't been drawn yet: the renderer can

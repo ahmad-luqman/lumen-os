@@ -1,7 +1,11 @@
 //! Terminal windows (#155, #652; ARCHITECTURE sections 8 and 11):
 //!
-//! - **Kernel-shell windows** (`terminal`): the M2 terminal and a kernel shell
-//!   (`term-shell`) in a desktop window, 80×24 with 100 lines of scrollback.
+//! - **Kernel-shell windows** (`terminal`): two threads (`terminal` owner +
+//!   `term-shell`), the M2 terminal 80×24 with 100 lines of scrollback,
+//!   Shift+PageUp/PageDown scrolling, blinking cursor while focused vs hollow
+//!   steady cursor when unfocused, busy tracked under `Shared::keys`, no
+//!   canvas (`Place::Window`), and close via `Key::Closed` (`Key::interrupts`);
+//!   full kernel-shell details live in ARCHITECTURE section 11.
 //! - **PTY windows** (`terminal linux [cmd args...]`): a real `/dev/pts/N`
 //!   PTY pair running a Linux session leader (default `/bin/sh -l`) with the
 //!   slave as fds 0/1/2 and controlling terminal, non-blocking master I/O,
@@ -22,12 +26,13 @@ use alloc::string::String;
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
+use core::num::NonZeroU16;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use lumen_gfx::{Damage, Rect, Surface};
 use lumen_input::{KeyAction, KeyCode, KeyEvent, Mods};
 use lumen_shell::Key;
-use lumen_term::encode::{EncodeOpts, MAX_KEY_BYTES, TermKey, encode_key, encode_key_event, parse_key_name};
+use lumen_term::encode::{EncodeOpts, KeyMode, MAX_KEY_BYTES, TermKey, encode_key, encode_key_event, parse_key_name};
 use lumen_term::render::{CursorLook, Renderer};
 use lumen_term::{Cell, Terminal};
 use lumen_ui::{Action, AutomationNode, InvokeError, NodeId, Role, Served};
@@ -60,11 +65,12 @@ const MAX_AUTOMATION_TEXT: usize = 64 * 1024;
 const PAD: usize = 4;
 /// How long the focused window's cursor stays on, then off.
 const BLINK_NS: u64 = 500_000_000;
+/// Refusal text returned when `term size` or `ui invoke resize` targets a
+/// kernel-shell terminal window (matched by scenarios).
+const ONLY_PTY_RESIZE_ERR: &str = "only PTY terminal windows can be resized";
 /// Grace period after master close (`SIGHUP`) before sending `SIGKILL` to the
 /// PTY session.
 const PTY_CLOSE_GRACE_NS: u64 = 2_000_000_000;
-/// Bounded wait after sending `SIGKILL` for session members to finish exiting.
-const PTY_KILL_WAIT_NS: u64 = 5_000_000_000;
 /// Where the first terminal window's frame goes; the next ones alternate
 /// left and right, a step lower each pair.
 const FIRST_AT: (i32, i32) = (24, 56);
@@ -81,11 +87,13 @@ fn unpack_size(packed: u32) -> (usize, usize) {
 }
 
 /// Validate a terminal grid size once into nonzero `u16`s.
-fn validate_size(cols: usize, rows: usize) -> Result<(u16, u16), String> {
-    if cols == 0 || rows == 0 || cols > u16::MAX as usize || rows > u16::MAX as usize {
-        return Err(format!("invalid terminal size {cols}x{rows}"));
+fn validate_size(cols: usize, rows: usize) -> Result<(NonZeroU16, NonZeroU16), String> {
+    let c = u16::try_from(cols).ok().and_then(NonZeroU16::new);
+    let r = u16::try_from(rows).ok().and_then(NonZeroU16::new);
+    match (c, r) {
+        (Some(c), Some(r)) => Ok((c, r)),
+        _ => Err(format!("invalid terminal size {cols}x{rows}")),
     }
-    Ok((cols as u16, rows as u16))
 }
 
 /// The keys waiting for a kernel-shell window's shell.
@@ -97,11 +105,10 @@ struct Keys {
 
 type ResizeReply = Arc<(SpinLock<Option<Result<(), String>>>, WaitQueue)>;
 
-/// A pending `term size <window> <cols> <rows>` request from a shell command
-/// (validated nonzero `u16`s).
+/// A pending `term size <window> <cols> <rows>` request from a shell command.
 struct ResizeReq {
-    cols: u16,
-    rows: u16,
+    cols: NonZeroU16,
+    rows: NonZeroU16,
     reply: ResizeReply,
 }
 
@@ -184,41 +191,48 @@ impl Shared {
     }
 
     /// Queue `key` for the kernel shell and wake it; a key past [`KEYS_MAX`] is
-    /// dropped and counted, the window's first drop warned about. The window is
-    /// marked busy under the keys' lock with the key queued, so "a key queued
-    /// or the shell running" and "busy" agree at every instant (the window held
-    /// first, so its last reference never goes under that lock).
-    fn give(&self, key: Key) {
+    /// dropped and counted, the window's first drop warned about. Returns
+    /// `true` if queued, `false` if dropped. The window is marked busy under
+    /// the keys' lock with the key queued, so "a key queued or the shell
+    /// running" and "busy" agree at every instant (the window held first, so
+    /// its last reference never goes under that lock).
+    fn give(&self, key: Key) -> bool {
         let live = self.owner.live();
-        let first_drop = {
+        let (queued, first_drop) = {
             let mut k = self.keys.lock();
-            let first_drop = if k.queue.len() < KEYS_MAX {
+            let (queued, first_drop) = if k.queue.len() < KEYS_MAX {
                 k.queue.push_back(key);
-                false
+                (true, false)
             } else {
                 k.dropped += 1;
-                k.dropped == 1
+                (false, k.dropped == 1)
             };
             if let Some(w) = &live {
                 w.set_busy(true);
             }
-            first_drop
+            (queued, first_drop)
         };
         drop(live);
         self.key_wait.wake_all();
         if first_drop {
             log::warn!(target: "termwin", "terminal window {}: its shell isn't reading: dropping keys", self.id);
         }
+        queued
     }
 
-    /// Queue every character in `text` for the kernel shell (shared by `Action::Type`
-    /// and ktests).
-    fn give_text(&self, text: &str) {
+    /// Queue every character in `text` for the kernel shell (shared by
+    /// `Action::Type` and ktests), returning `(dropped, total)` keys attempted.
+    fn give_text(&self, text: &str) -> (usize, usize) {
+        let (mut dropped, mut total) = (0usize, 0usize);
         for c in text.chars() {
             if let Some(key) = Key::from_press(Some(c), None, Mods::NONE) {
-                self.give(key);
+                total += 1;
+                if !self.give(key) {
+                    dropped += 1;
+                }
             }
         }
+        (dropped, total)
     }
 
     /// The view as text, its cells copied out under the grid's lock into a
@@ -279,6 +293,12 @@ fn corner(n: u32) -> (i32, i32) {
     (FIRST_AT.0 + (k % 2) * STEP.0, FIRST_AT.1 + (k / 2) * STEP.1)
 }
 
+/// Roll back `OPENED` after a failed open so a failed window doesn't burn its
+/// number (unless another window opened meanwhile).
+fn rollback_opened(n: u32) {
+    let _ = OPENED.compare_exchange(n, n - 1, Ordering::Relaxed, Ordering::Relaxed);
+}
+
 fn open_window_slot() -> Result<(WindowHandle, u32), String> {
     if let Some(why) = desktop::refused_while_paused() {
         return Err(String::from(why));
@@ -290,9 +310,7 @@ fn open_window_slot() -> Result<(WindowHandle, u32), String> {
     match desktop::open_window_at(&title, w, h, x, y) {
         Ok(handle) => Ok((handle, n)),
         Err(e) => {
-            // A failed one doesn't burn its number (unless another opened
-            // meanwhile).
-            let _ = OPENED.compare_exchange(n, n - 1, Ordering::Relaxed, Ordering::Relaxed);
+            rollback_opened(n);
             Err(match e {
                 desktop::OpenError::NoDesktop => String::from("no desktop (`desktop` starts it)"),
                 desktop::OpenError::TooBig => format!("the screen is smaller than a terminal window ({w}x{h})"),
@@ -303,27 +321,64 @@ fn open_window_slot() -> Result<(WindowHandle, u32), String> {
 }
 
 fn register_open(shared: &Arc<Shared>) {
-    let mut open = OPEN.lock();
-    open.retain(|w| w.strong_count() > 0);
-    open.push(Arc::downgrade(shared));
+    let mut entry = Some(Arc::downgrade(shared));
+    loop {
+        let need = {
+            let mut open = OPEN.lock();
+            if open.len() < open.capacity() {
+                open.push(entry.take().expect("entry present"));
+                return;
+            }
+            let live = open.iter().filter(|w| w.strong_count() > 0).count();
+            live.saturating_mul(2).max(4)
+        };
+        // Allocate the replacement backing outside `OPEN` so the heap is never
+        // entered under a leaf lock; dead `Weak` entries drop with `old` after
+        // the lock is released.
+        let mut grown = Vec::with_capacity(need);
+        let old = {
+            let mut open = OPEN.lock();
+            let live = open.iter().filter(|w| w.strong_count() > 0).count();
+            if live < grown.capacity() {
+                for w in open.iter() {
+                    if w.strong_count() > 0 {
+                        grown.push(w.clone());
+                    }
+                }
+                grown.push(entry.take().expect("entry present"));
+                Some(core::mem::replace(&mut *open, grown))
+            } else {
+                None
+            }
+        };
+        if old.is_some() {
+            return;
+        }
+    }
 }
 
 /// `terminal`: open a kernel-shell terminal window titled `Terminal-<n>`.
 pub fn open() -> Result<u32, String> {
-    let (handle, _) = open_window_slot()?;
+    let (handle, slot_n) = open_window_slot()?;
     let id = handle.id();
     let shared = Shared::new(id, handle.waker());
     register_open(&shared);
     // The shell first (its prompt waits in the grid for the owner's first
     // drawing); a failure drops the handle, which closes the window.
     let console = WindowConsole { shared: shared.clone() };
-    let shell = sched::spawn("term-shell", move || crate::shell::run_in_window(console, COLS))
-        .map_err(|e| format!("no thread for its shell: {e}"))?;
+    let shell = match sched::spawn("term-shell", move || crate::shell::run_in_window(console, COLS)) {
+        Ok(shell) => shell,
+        Err(e) => {
+            rollback_opened(slot_n);
+            return Err(format!("no thread for its shell: {e}"));
+        }
+    };
     let for_owner = shared.clone();
     if let Err(e) = sched::spawn("terminal", move || owner(handle, for_owner, shell)) {
         // The window is gone with the closure; end the shell (detached
         // with it), which then frees what it holds.
         shared.close();
+        rollback_opened(slot_n);
         return Err(format!("no thread for its owner: {e}"));
     }
     Ok(id)
@@ -341,6 +396,9 @@ impl MasterGuard {
         Self { tty, closed: false }
     }
 
+    /// Borrow the underlying [`Tty`]. The guard closes the master end once via
+    /// [`Self::close`] or `Drop`; callers should not call `tty.close(true)`
+    /// directly (a second close is idempotent, but ownership stays here).
     fn tty(&self) -> &Arc<Tty> {
         &self.tty
     }
@@ -378,7 +436,7 @@ pub fn open_pty(cmd: &[String]) -> Result<u32, String> {
     let (child, comm) = match prepared.launch(Arc::clone(master.tty()), Some(waker.clone())) {
         Ok(ok) => ok,
         Err(e) => {
-            let _ = OPENED.compare_exchange(slot_n, slot_n - 1, Ordering::Relaxed, Ordering::Relaxed);
+            rollback_opened(slot_n);
             return Err(e);
         }
     };
@@ -395,7 +453,8 @@ pub fn open_pty(cmd: &[String]) -> Result<u32, String> {
         // and hanging up the PTY); SIGKILL the pinned session so no orphan
         // survives.
         shared.close();
-        kill_session_bounded(sid_ref.number(), id);
+        rollback_opened(slot_n);
+        kill_session(sid_ref.number());
         drop(sid_ref);
         return Err(format!("no thread for its owner: {e}"));
     }
@@ -403,17 +462,21 @@ pub fn open_pty(cmd: &[String]) -> Result<u32, String> {
     Ok(id)
 }
 
-/// Repeatedly send `SIGKILL` to any remaining live members of session `sid`
-/// until the session is empty (bounded so a kernel bug never hangs forever).
-fn kill_session_bounded(sid: u32, id: u32) {
-    let deadline = crate::time::now_ns().saturating_add(PTY_KILL_WAIT_NS);
-    while crate::linux::process::signal_session(sid, lumen_signal::Signal::KILL) > 0 {
-        if crate::time::now_ns() >= deadline {
-            log::warn!(target: "termwin", "pty window {id}: session {sid} still has live members after SIGKILL");
-            break;
-        }
+/// Send `SIGKILL` once to every live member of session `sid` and wait for the
+/// session to empty (`link_child` refuses `clone`/`fork` while a fatal signal
+/// is pending under `PROCS`, so one pass suffices).
+fn kill_session(sid: u32) {
+    if crate::linux::process::signal_session(sid, lumen_signal::Signal::KILL) == 0 {
+        return;
+    }
+    while crate::linux::process::session_has_live_members(sid) {
         let _ = sched::sleep(10_000_000);
     }
+}
+
+/// Log a PTY session leader's exit (interface matched by scenarios and ktests).
+fn log_exit(id: u32, pid: u32, status: i32) {
+    log::info!(target: "termwin", "pty window {id}: pid {pid} exited with status {status}");
 }
 
 /// Wakes a PTY window's owner thread whenever the tty's readiness changes.
@@ -430,19 +493,35 @@ impl PollWaker for PtyPollWaker {
 /// sequence); `type` text is cut only on a UTF-8 char boundary.
 struct PendingInput {
     buf: VecDeque<u8>,
-    dropped: u64,
+    /// Key/`type` bytes dropped (buffer full, hangup, or master write error).
+    dropped_keys: u64,
+    /// DSR/DA reply bytes dropped because the pending buffer was full.
+    dropped_replies: u64,
+    drop_warned: bool,
     io_warned: bool,
+    hung_up: bool,
 }
 
 impl PendingInput {
     fn new() -> Self {
-        Self { buf: VecDeque::with_capacity(256), dropped: 0, io_warned: false }
+        Self {
+            buf: VecDeque::with_capacity(256),
+            dropped_keys: 0,
+            dropped_replies: 0,
+            drop_warned: false,
+            io_warned: false,
+            hung_up: false,
+        }
     }
 
-    fn record_drop(&mut self, id: u32, drop_n: usize) {
-        let first = self.dropped == 0;
-        self.dropped += drop_n as u64;
-        if first {
+    fn record_full_drop(&mut self, id: u32, drop_n: usize, is_reply: bool) {
+        if is_reply {
+            self.dropped_replies += drop_n as u64;
+        } else {
+            self.dropped_keys += drop_n as u64;
+        }
+        if !self.drop_warned {
+            self.drop_warned = true;
             log::warn!(target: "termwin", "pty window {id}: pty master full: dropping input");
         }
     }
@@ -454,9 +533,19 @@ impl PendingInput {
         }
     }
 
-    /// Push `bytes` whole (an encoded key or DSR/DA reply) or drop the entire
-    /// slice so a partial escape sequence is never queued. Returns bytes dropped.
+    /// Push `bytes` whole (an encoded key) or drop the entire slice so a
+    /// partial escape sequence is never queued. Returns bytes dropped.
     fn push_whole(&mut self, id: u32, bytes: &[u8]) -> usize {
+        self.push_whole_inner(id, bytes, false)
+    }
+
+    /// Push a DSR/DA reply whole or drop the entire slice, counting dropped
+    /// reply bytes separately from key bytes.
+    fn push_reply(&mut self, id: u32, bytes: &[u8]) -> usize {
+        self.push_whole_inner(id, bytes, true)
+    }
+
+    fn push_whole_inner(&mut self, id: u32, bytes: &[u8], is_reply: bool) -> usize {
         if bytes.is_empty() {
             return 0;
         }
@@ -465,7 +554,7 @@ impl PendingInput {
             self.buf.extend(bytes);
             0
         } else {
-            self.record_drop(id, bytes.len());
+            self.record_full_drop(id, bytes.len(), is_reply);
             bytes.len()
         }
     }
@@ -486,7 +575,7 @@ impl PendingInput {
         }
         let drop_n = text.len() - cut;
         if drop_n > 0 {
-            self.record_drop(id, drop_n);
+            self.record_full_drop(id, drop_n, false);
         }
         drop_n
     }
@@ -503,12 +592,15 @@ impl PendingInput {
                 }
                 Ok(_) | Err(errno::EAGAIN) => break,
                 Err(errno::EIO) => {
-                    // Master hung up; stop retrying stale bytes.
+                    // Master hung up; count and discard remaining queued bytes.
+                    self.hung_up = true;
+                    self.dropped_keys += self.buf.len() as u64;
                     self.buf.clear();
                     break;
                 }
                 Err(err) => {
                     self.warn_io_error(id, "write", err);
+                    self.dropped_keys += self.buf.len() as u64;
                     self.buf.clear();
                     break;
                 }
@@ -529,14 +621,29 @@ impl Input<'_> {
         let _ = shared.term.lock().reset_view();
         match self {
             Input::Shell => {
-                shared.give_text(text);
-                Ok(())
+                let (dropped, total) = shared.give_text(text);
+                if dropped > 0 {
+                    Err(format!("terminal key queue full: {dropped} of {total} keys dropped"))
+                } else {
+                    Ok(())
+                }
             }
             Input::Pty { tty, pending } => {
+                if pending.hung_up {
+                    pending.dropped_keys += text.len() as u64;
+                    return Err(String::from("pty hung up"));
+                }
                 let dropped = pending.push_text(shared.id, text);
                 pending.flush(shared.id, tty);
+                if pending.hung_up {
+                    return Err(String::from("pty hung up"));
+                }
                 if dropped > 0 {
-                    Err(format!("pty input full: {dropped} of {} bytes dropped", text.len()))
+                    let sent = text.len() - dropped;
+                    Err(format!(
+                        "pty input full: {dropped} of {} bytes dropped (first {sent} queued; text may be cut inside an escape sequence)",
+                        text.len()
+                    ))
                 } else {
                     Ok(())
                 }
@@ -549,8 +656,11 @@ impl Input<'_> {
             Input::Shell => match Key::from_term_key(tk) {
                 Some(key) => {
                     let _ = shared.term.lock().reset_view();
-                    shared.give(key);
-                    Ok(())
+                    if shared.give(key) {
+                        Ok(())
+                    } else {
+                        Err(String::from("terminal key queue full: 1 of 1 keys dropped"))
+                    }
                 }
                 None => Err(format!("unsupported key for shell window: {name}")),
             },
@@ -563,8 +673,15 @@ impl Input<'_> {
                 let mut buf = [0u8; MAX_KEY_BYTES];
                 let n = encode_key(tk, EncodeOpts::tty(app_cursor), &mut buf);
                 if n > 0 {
+                    if pending.hung_up {
+                        pending.dropped_keys += n as u64;
+                        return Err(String::from("pty hung up"));
+                    }
                     let dropped = pending.push_whole(shared.id, &buf[..n]);
                     pending.flush(shared.id, tty);
+                    if pending.hung_up {
+                        return Err(String::from("pty hung up"));
+                    }
                     if dropped > 0 {
                         return Err(format!("pty input full: {dropped} of {n} bytes dropped"));
                     }
@@ -579,18 +696,18 @@ impl Input<'_> {
         h: &mut WindowHandle,
         shared: &Shared,
         view: &mut View,
-        cols: u16,
-        rows: u16,
+        cols: NonZeroU16,
+        rows: NonZeroU16,
     ) -> Result<(), String> {
         match self {
-            Input::Shell => Err(String::from("only PTY terminal windows can be resized")),
+            Input::Shell => Err(String::from(ONLY_PTY_RESIZE_ERR)),
             Input::Pty { tty, .. } => apply_pty_resize(h, shared, view, tty, cols, rows),
         }
     }
 
     /// Take a physical key press; returns whether the view offset moved.
     fn take_key(&mut self, shared: &Shared, k: KeyEvent) -> bool {
-        let KeyEvent { code, action: KeyAction::Press { text }, mods, .. } = k else { return false };
+        let KeyEvent { code, action: KeyAction::Press { text }, mods, altgr_composed, .. } = k else { return false };
         match code {
             KeyCode::PageUp | KeyCode::PageDown if mods.is_shifted() => {
                 let pages = if code == KeyCode::PageUp { 1 } else { -1 };
@@ -600,7 +717,7 @@ impl Input<'_> {
                 Input::Shell => {
                     let Some(key) = Key::from_press(text, Some(code), mods) else { return false };
                     let moved = shared.term.lock().reset_view();
-                    shared.give(key);
+                    let _ = shared.give(key);
                     moved
                 }
                 Input::Pty { tty, pending } => {
@@ -613,7 +730,7 @@ impl Input<'_> {
                         code,
                         text,
                         mods,
-                        EncodeOpts::tty(app_cursor).with_altgr(crate::keyboard::layout_has_altgr()),
+                        crate::keyboard::key_opts(KeyMode::Tty, app_cursor).with_altgr_composed(altgr_composed),
                         &mut buf,
                     );
                     if n > 0 {
@@ -740,9 +857,12 @@ impl View {
                     }
                 },
             },
-            Action::Resize { cols, rows } => match input.resize(h, shared, self, *cols, *rows) {
-                Ok(()) => self.served_row(h, shared),
-                Err(why) => Served::Failed(why),
+            Action::Resize { cols, rows } => match (NonZeroU16::new(*cols), NonZeroU16::new(*rows)) {
+                (Some(c), Some(r)) => match input.resize(h, shared, self, c, r) {
+                    Ok(()) => self.served_row(h, shared),
+                    Err(why) => Served::Failed(why),
+                },
+                _ => Served::Error(InvokeError::Arguments),
             },
             Action::Focus => {
                 if desktop::focus_window(shared.id).is_none() {
@@ -757,18 +877,16 @@ impl View {
         started.finish(Answer::Ran(served));
     }
 
-    /// How the cursor shows now (moving the blink on); returns whether output
-    /// arrived since the last check.
-    fn look(&mut self, shared: &Shared) -> (Option<CursorLook>, bool) {
+    /// How the cursor shows now (moving the blink on).
+    fn look(&mut self, shared: &Shared) -> Option<CursorLook> {
         let now = crate::time::now_ns();
-        let had_output = shared.output.swap(false, Ordering::AcqRel);
-        if had_output {
+        if shared.output.swap(false, Ordering::AcqRel) {
             (self.blink_on, self.next_blink) = (true, now + BLINK_NS);
             self.tree_dirty = true;
         } else if self.focused && now >= self.next_blink {
             (self.blink_on, self.next_blink) = (!self.blink_on, now + BLINK_NS);
         }
-        (self.cursor_look(), had_output)
+        self.cursor_look()
     }
 }
 
@@ -785,10 +903,10 @@ fn apply_pty_resize(
     shared: &Shared,
     view: &mut View,
     tty: &Tty,
-    cols: u16,
-    rows: u16,
+    cols: NonZeroU16,
+    rows: NonZeroU16,
 ) -> Result<(), String> {
-    let (cols_u, rows_u) = (cols as usize, rows as usize);
+    let (cols_u, rows_u) = (cols.get() as usize, rows.get() as usize);
     let (w, h_px) = client_size_for(cols_u, rows_u);
     // Step 1: resize the window's client area.
     h.resize(w, h_px).map_err(|e| match e {
@@ -811,7 +929,7 @@ fn apply_pty_resize(
     }
     // Step 3: TIOCSWINSZ on the master (sends SIGWINCH iff size changed).
     // All termwin and desktop spinlocks are dropped before taking `Tty::lock`.
-    let _ = tty.set_size(cols, rows);
+    let _ = tty.set_size(cols.get(), rows.get());
     Ok(())
 }
 
@@ -820,7 +938,7 @@ fn apply_pty_resize(
 /// Holds NO termwin lock across `Tty::read_master_nonblock`.
 fn drain_pty_master(shared: &Shared, tty: &Tty, pending: &mut PendingInput) -> bool {
     let mut buf = [0u8; 4096];
-    let mut reply_buf = [0u8; 256];
+    let mut reply_buf = [0u8; lumen_term::REPLY_CAP];
     let mut got_any = false;
     for _ in 0..16 {
         match tty.read_master_nonblock(&mut buf) {
@@ -833,7 +951,7 @@ fn drain_pty_master(shared: &Shared, tty: &Tty, pending: &mut PendingInput) -> b
                     t.take_replies(&mut reply_buf)
                 };
                 if reply_len > 0 {
-                    let _ = pending.push_whole(shared.id, &reply_buf[..reply_len]);
+                    let _ = pending.push_reply(shared.id, &reply_buf[..reply_len]);
                 }
             }
             Err(err) => {
@@ -871,7 +989,7 @@ fn owner(mut h: WindowHandle, shared: Arc<Shared>, shell: sched::JoinHandle) {
                 break 'events;
             }
         }
-        let (look, _) = view.look(&shared);
+        let look = view.look(&shared);
         draw(&mut h, &shared, &mut view, look);
         if view.tree_dirty {
             let _ = view.publish(&mut h, &shared);
@@ -907,7 +1025,7 @@ fn pty_owner(mut h: WindowHandle, shared: Arc<Shared>, mut master: MasterGuard, 
 
     view.repaint(&mut h, &shared, None);
     let _ = drain_pty_master(&shared, master.tty(), &mut pending);
-    let (look, _) = view.look(&shared);
+    let look = view.look(&shared);
     draw(&mut h, &shared, &mut view, look);
     let _ = view.publish(&mut h, &shared);
 
@@ -939,7 +1057,7 @@ fn pty_owner(mut h: WindowHandle, shared: Arc<Shared>, mut master: MasterGuard, 
             child_exited = true;
             let _ = child.join();
             let status = exit.status();
-            log::info!(target: "termwin", "pty window {}: pid {pid} exited with status {status}", shared.id);
+            log_exit(shared.id, pid, status);
             let msg = format!("[process exited with status {status}]\r\n");
             {
                 let mut t = shared.term.lock();
@@ -952,7 +1070,7 @@ fn pty_owner(mut h: WindowHandle, shared: Arc<Shared>, mut master: MasterGuard, 
             view.tree_dirty = true;
         }
 
-        let (look, _) = view.look(&shared);
+        let look = view.look(&shared);
         draw(&mut h, &shared, &mut view, look);
         if view.tree_dirty {
             let _ = view.publish(&mut h, &shared);
@@ -983,34 +1101,33 @@ fn pty_owner(mut h: WindowHandle, shared: Arc<Shared>, mut master: MasterGuard, 
     drop(poll_guard);
     master.close();
     drop(h);
-    // 3. Wait up to 2 s for the session to empty (skipped if already empty),
-    //    then SIGKILL any remaining session members (bounded) regardless of
-    //    whether the leader has already exited, while `child` still pins `pid`.
-    if crate::linux::process::session_has_live_members(pid) {
-        let deadline = crate::time::now_ns().saturating_add(PTY_CLOSE_GRACE_NS);
-        while crate::linux::process::session_has_live_members(pid) && crate::time::now_ns() < deadline {
-            let _ = sched::sleep(10_000_000);
-        }
+    // 3. Wait up to 2 s for the session to empty (skipped immediately if
+    //    already empty), then SIGKILL any remaining session members regardless
+    //    of whether the leader has already exited, while `child` still pins `pid`.
+    let deadline = crate::time::now_ns().saturating_add(PTY_CLOSE_GRACE_NS);
+    while crate::linux::process::session_has_live_members(pid) && crate::time::now_ns() < deadline {
+        let _ = sched::sleep(10_000_000);
     }
-    if crate::linux::process::session_has_live_members(pid) {
-        kill_session_bounded(pid, shared.id);
-    }
+    kill_session(pid);
     if !child_exited && let Some(exit) = child.join() {
-        let status = exit.status();
-        log::info!(target: "termwin", "pty window {}: pid {pid} exited with status {status}", shared.id);
+        log_exit(shared.id, pid, exit.status());
     }
     drop(child);
     let id = shared.id;
-    let dropped = pending.dropped;
+    let dropped_keys = pending.dropped_keys;
+    let dropped_reply_bytes = pending.dropped_replies;
     let replies_dropped = shared.term.lock().replies_dropped();
     drop(shared);
-    if dropped > 0 {
-        log::warn!(target: "termwin", "pty window {id} closed; {dropped} input bytes were dropped");
+    if dropped_keys > 0 || dropped_reply_bytes > 0 {
+        log::warn!(
+            target: "termwin",
+            "pty window {id} closed; {dropped_keys} key bytes and {dropped_reply_bytes} reply bytes were dropped"
+        );
     }
     if replies_dropped > 0 {
         log::warn!(target: "termwin", "pty window {id} closed; {replies_dropped} replies were dropped");
     }
-    if dropped == 0 && replies_dropped == 0 {
+    if dropped_keys == 0 && dropped_reply_bytes == 0 && replies_dropped == 0 {
         log::debug!(target: "termwin", "pty window {id} closed");
     }
 }
@@ -1151,25 +1268,31 @@ pub fn view_text(id: u32) -> Result<ViewText, String> {
 
 /// Submit a validated resize request to `shared`'s owner thread and wait until
 /// the owner answers or the window closes (no timeout ceiling, per busy-host rule).
-fn resize_shared(shared: &Shared, cols: u16, rows: u16) -> Result<(), String> {
+fn resize_shared(shared: &Shared, cols: NonZeroU16, rows: NonZeroU16) -> Result<(), String> {
     if !shared.is_pty {
-        return Err(String::from("only PTY terminal windows can be resized"));
+        return Err(String::from(ONLY_PTY_RESIZE_ERR));
+    }
+    enum QueueOutcome {
+        Queued,
+        Closed,
+        Busy,
     }
     let reply = Arc::new((SpinLock::new(None), WaitQueue::new()));
-    let queued = {
+    let outcome = {
         let mut slot = shared.resize_req.lock();
         if shared.is_closed() {
-            return Err(String::from("window closed"));
-        }
-        if slot.is_some() {
-            false
+            QueueOutcome::Closed
+        } else if slot.is_some() {
+            QueueOutcome::Busy
         } else {
             *slot = Some(ResizeReq { cols, rows, reply: Arc::clone(&reply) });
-            true
+            QueueOutcome::Queued
         }
     };
-    if !queued {
-        return Err(String::from("resize already in progress"));
+    match outcome {
+        QueueOutcome::Queued => {}
+        QueueOutcome::Closed => return Err(String::from("window closed")),
+        QueueOutcome::Busy => return Err(String::from("resize already in progress")),
     }
     shared.owner.wake();
     reply.1.wait_until(|| reply.0.lock().is_some() || shared.is_closed());
@@ -1218,12 +1341,6 @@ fn test_shell(shared: &Arc<Shared>) -> Result<sched::JoinHandle, &'static str> {
     sched::spawn("ktest-term-sh", move || crate::shell::run_in_window(console, COLS)).map_err(|_| "spawn failed")
 }
 
-/// Hand the shell `text`'s keys, as the owner does.
-#[cfg(feature = "ktest")]
-fn type_text(shared: &Shared, text: &str) {
-    shared.give_text(text);
-}
-
 /// Wait (polling, at most 10 s) until `done` holds.
 #[cfg(feature = "ktest")]
 fn wait_until(what: &'static str, done: impl Fn() -> bool) -> Result<(), &'static str> {
@@ -1244,6 +1361,35 @@ fn wait_prompt(shared: &Shared, h: &WindowHandle) -> Result<(), &'static str> {
     wait_until("the shell never waited at its prompt", || {
         !h.is_busy() && shared.view_text().rows.iter().any(|r| r == "lumen>")
     })
+}
+
+#[cfg(feature = "ktest")]
+struct StartedPty {
+    id: u32,
+    shared: Arc<Shared>,
+    tty: Arc<Tty>,
+    pid: u32,
+    owner: sched::JoinHandle,
+}
+
+/// Allocate a test PTY, open a window on `d`, spawn the child via
+/// `spawn_child`, and start `pty_owner` for it.
+#[cfg(feature = "ktest")]
+fn start_pty_test(
+    d: &desktop::Desktop,
+    name: &str,
+    spawn_child: impl FnOnce(Arc<Tty>, Waker) -> Result<SpawnedElf, &'static str>,
+) -> Result<StartedPty, &'static str> {
+    let (w, h_px) = client_size();
+    let h = d.open_window(name, w, h_px).map_err(|_| "open window")?;
+    let id = h.id();
+    let shared = Shared::new_pty(id, h.waker());
+    let (tty, master) = test_pty()?;
+    let child = spawn_child(Arc::clone(&tty), h.waker())?;
+    let pid = child.pid();
+    let o = shared.clone();
+    let owner = sched::spawn("ktest-pty-own", move || pty_owner(h, o, master, child)).map_err(|_| "spawn owner")?;
+    Ok(StartedPty { id, shared, tty, pid, owner })
 }
 
 /// Allocate a fresh locked PTY with initial `COLS` × `ROWS` size for ktests.
@@ -1445,7 +1591,7 @@ crate::ktest!(
         let (shared, mut h) = test_shared(&d)?;
         let _close = CloseAfter(shared.clone());
         let shell = test_shell(&shared)?;
-        type_text(&shared, "echo from-the-window\n");
+        let _ = shared.give_text("echo from-the-window\n");
         let deadline = crate::time::now_ns() + 5_000_000_000;
         let ran = |s: &Shared| s.view_text().rows.iter().any(|r| r == "from-the-window");
         while !ran(&shared) {
@@ -1480,7 +1626,7 @@ crate::ktest!(
         let _close = CloseAfter(shared.clone());
         let shell = test_shell(&shared)?;
         wait_prompt(&shared, &h)?;
-        shared.give(Key::Char('x'));
+        let _ = shared.give(Key::Char('x'));
         kassert!(h.is_busy());
         shared.close();
         sched::join_bounded(shell)?;
@@ -1512,8 +1658,8 @@ crate::ktest!(
             let _close = CloseAfter(shared.clone());
             let shell = test_shell(&shared)?;
             wait_prompt(&shared, &h)?;
-            type_text(&shared, command);
-            type_text(&shared, "\n");
+            let _ = shared.give_text(command);
+            let _ = shared.give_text("\n");
             let rows = || shared.view_text().rows;
             if let Err(e) = wait_until("the command never started", || rows().iter().any(|r| r.starts_with(started))) {
                 crate::ktest::diag(format_args!("{command}: the screen: {:?}", rows()));
@@ -1578,7 +1724,7 @@ crate::ktest!(
         let (shared, _h) = test_shared(&d)?;
         let before = desktop::logged(SAID)?;
         for _ in 0..KEYS_MAX + 3 {
-            shared.give(Key::Char('x'));
+            let _ = shared.give(Key::Char('x'));
         }
         {
             let k = shared.keys.lock();
@@ -1586,6 +1732,9 @@ crate::ktest!(
             kassert_eq!(k.dropped, 3);
         }
         kassert_eq!(desktop::logged(SAID)? - before, 1);
+        // `Action::Type` into a full kernel-shell queue reports the dropped count.
+        let err = Input::Shell.send_text(&shared, "abc").unwrap_err();
+        kassert_eq!(err.as_str(), "terminal key queue full: 3 of 3 keys dropped");
         Ok(())
     }
 );
@@ -1748,16 +1897,8 @@ crate::ktest!(
         // none.
         use crate::{kassert, kassert_eq};
         let d = desktop::Desktop::without_screen();
-        let (w, h_px) = client_size();
-        let h = d.open_window("pty-resize", w, h_px).map_err(|_| "open window")?;
-        let id = h.id();
-        let shared = Shared::new_pty(id, h.waker());
-
-        let (tty, master) = test_pty()?;
-        let child = spawn_pty_reader_for_test(Arc::clone(&tty), Some(h.waker()))?;
-        let o = shared.clone();
-        let owner_thread =
-            sched::spawn("ktest-pty-rsz", move || pty_owner(h, o, master, child)).map_err(|_| "spawn owner")?;
+        let StartedPty { id, shared, tty, owner: owner_thread, .. } =
+            start_pty_test(&d, "pty-resize", |tty, waker| spawn_pty_reader_for_test(tty, Some(waker)))?;
 
         let check = (|| -> crate::ktest::TestResult {
             let (term_node, _) = terminal_node(&d, id)?;
@@ -1766,7 +1907,9 @@ crate::ktest!(
             // First resize (80x24 -> 100x30) via `Shared::resize_req` -> `pty_owner`
             // -> `apply_pty_resize`: exactly one SIGWINCH, updated grid, tty winsize,
             // and window client bounds.
-            resize_shared(&shared, 100, 30).map_err(|_| "resize 100x30")?;
+            let c100 = NonZeroU16::new(100).unwrap();
+            let r30 = NonZeroU16::new(30).unwrap();
+            resize_shared(&shared, c100, r30).map_err(|_| "resize 100x30")?;
             kassert_eq!(tty.winch_sent() - before, 1);
             kassert_eq!(shared.size(), (100, 30));
             kassert_eq!((tty.winsize().ws_row, tty.winsize().ws_col), (30, 100));
@@ -1775,7 +1918,7 @@ crate::ktest!(
 
             // Second resize to unchanged 100x30 via `Shared::resize_req`: zero
             // additional SIGWINCH.
-            resize_shared(&shared, 100, 30).map_err(|_| "resize unchanged")?;
+            resize_shared(&shared, c100, r30).map_err(|_| "resize unchanged")?;
             kassert_eq!(tty.winch_sent() - before, 1);
 
             // Automation `Action::Resize` to unchanged 100x30: zero additional SIGWINCH.
@@ -1810,48 +1953,41 @@ crate::ktest!(
         // owner thread.
         use crate::{kassert, kassert_eq};
         let d = desktop::Desktop::without_screen();
-        let (w, h_px) = client_size();
-        let h = d.open_window("pty-full", w, h_px).map_err(|_| "open window")?;
-        let id = h.id();
-        let shared = Shared::new_pty(id, h.waker());
+        let StartedPty { id, tty, owner: owner_thread, .. } = start_pty_test(&d, "pty-full", |tty, waker| {
+            // Spawn a child blocked in `pause()` that never reads stdin so the
+            // master input buffer stays full until the window closes and hangs up
+            // the session.
+            let mut child = spawn_pty_pauser_for_test(Arc::clone(&tty), Some(waker))?;
 
-        let (tty, master) = test_pty()?;
-        // Spawn a child blocked in `pause()` that never reads stdin so the
-        // master input buffer stays full until the window closes and hangs up
-        // the session.
-        let mut child = spawn_pty_pauser_for_test(Arc::clone(&tty), Some(h.waker()))?;
-
-        // Fill the canonical input buffer with completed lines (`\n`) so
-        // `records > 0` and `LineDiscipline::accepts` returns false once the
-        // 4096-byte buffer is full (without `\n`, canonical overflow replaces
-        // the last byte instead of returning `EAGAIN`). Bound iterations so a
-        // regression fails instead of hanging.
-        let fill = (|| -> crate::ktest::TestResult {
-            let mut chunk = [b'a'; 256];
-            chunk[255] = b'\n';
-            for _ in 0..64 {
-                match tty.write_master_nonblock(&chunk) {
-                    Ok(_) => {}
-                    Err(errno::EAGAIN) => {
-                        kassert_eq!(tty.write_master_nonblock(b"x"), Err(errno::EAGAIN));
-                        return Ok(());
+            // Fill the canonical input buffer with completed lines (`\n`) so
+            // `records > 0` and `LineDiscipline::accepts` returns false once the
+            // 4096-byte buffer is full (without `\n`, canonical overflow replaces
+            // the last byte instead of returning `EAGAIN`). Bound iterations so a
+            // regression fails instead of hanging.
+            let fill = (|| -> crate::ktest::TestResult {
+                let mut chunk = [b'a'; 256];
+                chunk[255] = b'\n';
+                for _ in 0..64 {
+                    match tty.write_master_nonblock(&chunk) {
+                        Ok(_) => {}
+                        Err(errno::EAGAIN) => {
+                            kassert_eq!(tty.write_master_nonblock(b"x"), Err(errno::EAGAIN));
+                            return Ok(());
+                        }
+                        Err(_) => return Err("unexpected error filling master"),
                     }
-                    Err(_) => return Err("unexpected error filling master"),
                 }
+                Err("pty master never returned EAGAIN while filling")
+            })();
+            if let Err(e) = fill {
+                tty.close(true);
+                if child.wait_exit_until(crate::time::now_ns().saturating_add(5_000_000_000)) {
+                    let _ = child.join();
+                }
+                return Err(e);
             }
-            Err("pty master never returned EAGAIN while filling")
-        })();
-        if let Err(e) = fill {
-            drop(master);
-            if child.wait_exit_until(crate::time::now_ns().saturating_add(5_000_000_000)) {
-                let _ = child.join();
-            }
-            return Err(e);
-        }
-
-        let o = shared.clone();
-        let owner_thread =
-            sched::spawn("ktest-pty-own", move || pty_owner(h, o, master, child)).map_err(|_| "spawn owner")?;
+            Ok(child)
+        })?;
 
         let check = (|| -> crate::ktest::TestResult {
             // `ui tree` answers immediately with the root and the `terminal` node
@@ -1860,10 +1996,40 @@ crate::ktest!(
             kassert_eq!(tty.write_master_nonblock(b"x"), Err(errno::EAGAIN));
 
             // Even with master full, `ui invoke <node> type` is answered without blocking.
-            let (req, cell) = Request::new(term_node, Action::Type(String::from("queued-while-full\n")));
+            const QUEUED_PREFIX: &str = "queued-while-full\n";
+            let (req, cell) = Request::new(term_node, Action::Type(String::from(QUEUED_PREFIX)));
             kassert!(d.push_request(id, req).is_ok());
             wait_until("type request answered while master full", || cell.phase() == lumen_ui::Phase::Done)?;
             kassert!(matches!(cell.take(), Some(Answer::Ran(Served::Row { depth: 1, .. }))));
+
+            // Overflowing the pending buffer answers `Failed` naming the dropped
+            // count (kills replacing `send_text`'s `if dropped > 0` with `Ok(())`).
+            const OVERFLOW_LEN: usize = 5000;
+            let expected_dropped = OVERFLOW_LEN - (PTY_PENDING_MAX - QUEUED_PREFIX.len());
+            let (req, cell) = Request::new(term_node, Action::Type("a".repeat(OVERFLOW_LEN)));
+            kassert!(d.push_request(id, req).is_ok());
+            wait_until("overflow type answered while master full", || cell.phase() == lumen_ui::Phase::Done)?;
+            let want_prefix = format!(
+                "pty input full: {expected_dropped} of {OVERFLOW_LEN} bytes dropped (first {} queued;",
+                OVERFLOW_LEN - expected_dropped
+            );
+            match cell.take() {
+                Some(Answer::Ran(Served::Failed(msg))) => {
+                    kassert!(msg.starts_with(&want_prefix));
+                    kassert!(msg.contains("escape sequence"));
+                }
+                _ => return Err("expected Served::Failed on overflowing type"),
+            }
+
+            // With the pending buffer full, a key request also answers `Failed`
+            // (kills replacing `send_key`'s `if dropped > 0` with `Ok(())`).
+            let (req, cell) = Request::new(term_node, Action::Key(String::from("F5")));
+            kassert!(d.push_request(id, req).is_ok());
+            wait_until("key F5 answered while pending full", || cell.phase() == lumen_ui::Phase::Done)?;
+            match cell.take() {
+                Some(Answer::Ran(Served::Failed(msg))) => kassert!(msg.contains("pty input full:")),
+                _ => return Err("expected Served::Failed on Key F5 while pending full"),
+            }
 
             // The master stayed full and `ui tree` still answers with the terminal node.
             kassert_eq!(tty.write_master_nonblock(b"x"), Err(errno::EAGAIN));
@@ -1877,8 +2043,8 @@ crate::ktest!(
                 let base = crate::linux::process::KTEST_USER_VA;
                 let mut seen = Vec::new();
                 let mut chunk = [0u8; 512];
-                let deadline = crate::time::now_ns().saturating_add(5_000_000_000);
-                while crate::time::now_ns() < deadline {
+                let deadline = crate::time::now_ns().saturating_add(10_000_000_000);
+                loop {
                     match drain_tty.read(false, base, chunk.len() as u64, true) {
                         Ok(n) if n > 0 => {
                             let n = n as usize;
@@ -1889,12 +2055,14 @@ crate::ktest!(
                             }
                         }
                         Ok(_) | Err(errno::EAGAIN) => {
+                            if crate::time::now_ns() >= deadline {
+                                return Err("queued-while-full never arrived after slave drained");
+                            }
                             let _ = sched::sleep(5_000_000);
                         }
                         Err(_) => return Err("unexpected slave read error"),
                     }
                 }
-                Err("queued-while-full never arrived after slave drained")
             })??;
             Ok(())
         })();
@@ -1911,16 +2079,8 @@ crate::ktest!(
         // `PTY_CLOSE_GRACE_NS = 0`.
         use crate::{kassert, kassert_eq};
         let d = desktop::Desktop::without_screen();
-        let (w, h_px) = client_size();
-        let h = d.open_window("pty-ig", w, h_px).map_err(|_| "open window")?;
-        let id = h.id();
-        let shared = Shared::new_pty(id, h.waker());
-        let (tty, master) = test_pty()?;
-        let child = spawn_pty_hup_ignorer_for_test(Arc::clone(&tty), Some(h.waker()))?;
-        let pid = child.pid();
-        let o = shared.clone();
-        let owner_thread =
-            sched::spawn("ktest-pty-ig", move || pty_owner(h, o, master, child)).map_err(|_| "spawn owner")?;
+        let StartedPty { id, shared, tty, pid, owner: owner_thread } =
+            start_pty_test(&d, "pty-ig", |tty, waker| spawn_pty_hup_ignorer_for_test(tty, Some(waker)))?;
 
         let check = (|| -> crate::ktest::TestResult {
             wait_until("leader installed SIG_IGN", || shared.view_text().rows.iter().any(|r| r.contains('R')))?;
@@ -1956,16 +2116,10 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         for leader_exits_first in [false, true] {
             let d = desktop::Desktop::without_screen();
-            let (w, h_px) = client_size();
-            let h = d.open_window("pty-fk", w, h_px).map_err(|_| "open window")?;
-            let id = h.id();
-            let shared = Shared::new_pty(id, h.waker());
-            let (tty, master) = test_pty()?;
-            let child = spawn_pty_forking_child_for_test(Arc::clone(&tty), Some(h.waker()), leader_exits_first)?;
-            let pid = child.pid();
-            let o = shared.clone();
-            let owner_thread =
-                sched::spawn("ktest-pty-fk", move || pty_owner(h, o, master, child)).map_err(|_| "spawn owner")?;
+            let StartedPty { id, shared, tty, pid, owner: owner_thread } =
+                start_pty_test(&d, "pty-fk", |tty, waker| {
+                    spawn_pty_forking_child_for_test(tty, Some(waker), leader_exits_first)
+                })?;
 
             let check = (|| -> crate::ktest::TestResult {
                 wait_until("child forked and ignored SIGHUP", || {
@@ -2014,11 +2168,15 @@ crate::ktest!(
         // After spawn, the slave is unlocked (non-acquiring open succeeds).
         kassert_eq!(tty.open_slave(false), Ok(()));
         tty.close(false);
+        let baseline_opens = tty.slave_opens();
+        kassert_eq!(baseline_opens, 1);
 
         // Second spawn on the same already-owned PTY must fail `acquire_leader`
-        // cleanly with an error instead of panicking or hanging `spawn_elf_process`.
+        // cleanly with an error instead of panicking or hanging `spawn_elf_process`,
+        // and its teardown (`take_current`) must release its slave stdio fds.
         let second = spawn_pty_reader_for_test(Arc::clone(&tty), None);
         kassert!(second.is_err());
+        kassert_eq!(tty.slave_opens(), baseline_opens);
 
         let _ = tty.write_master_nonblock(b"x\n");
         kassert_eq!(first.join(), Some(UserExit::Exited(0)));
@@ -2032,14 +2190,15 @@ crate::ktest!(
         // Item 5: 5000 bytes -> 4096 queued, 904 dropped, one WARN; a key that
         // doesn't fit is dropped whole (never queuing a partial escape sequence),
         // and a multibyte char straddling the cap is not split.
-        use crate::kassert_eq;
+        use crate::{kassert, kassert_eq};
         const SAID: &str = "pty master full: dropping input";
         let before = desktop::logged(SAID)?;
         let mut p = PendingInput::new();
         let big = "a".repeat(5000);
         kassert_eq!(p.push_text(99, &big), 904);
         kassert_eq!(p.buf.len(), PTY_PENDING_MAX);
-        kassert_eq!(p.dropped, 904);
+        kassert_eq!(p.dropped_keys, 904);
+        kassert_eq!(p.dropped_replies, 0);
         kassert_eq!(desktop::logged(SAID)? - before, 1);
 
         // Drain 3 bytes so only 3 bytes of room remain; a 5-byte F5 sequence
@@ -2048,14 +2207,33 @@ crate::ktest!(
         kassert_eq!(p.buf.len(), PTY_PENDING_MAX - 3);
         kassert_eq!(p.push_whole(99, b"\x1b[15~"), 5);
         kassert_eq!(p.buf.len(), PTY_PENDING_MAX - 3);
-        kassert_eq!(p.dropped, 909);
+        kassert_eq!(p.dropped_keys, 909);
         kassert_eq!(desktop::logged(SAID)? - before, 1);
+
+        // Reply drops are counted separately from key drops.
+        kassert_eq!(p.push_reply(99, b"\x1b[1;1R"), 6);
+        kassert_eq!(p.dropped_replies, 6);
+        kassert_eq!(p.dropped_keys, 909);
 
         // Multibyte UTF-8 ("a€" = 4 bytes) with 3 bytes room: keeps "a" (1 byte)
         // and drops "€" (3 bytes) on a char boundary.
         kassert_eq!(p.push_text(99, "a\u{20ac}"), 3);
         kassert_eq!(p.buf.len(), PTY_PENDING_MAX - 2);
-        kassert_eq!(p.dropped, 912);
+        kassert_eq!(p.dropped_keys, 912);
+
+        // Flushing onto a hung-up master counts cleared bytes and marks hung_up;
+        // subsequent `type` answers `Err("pty hung up")`.
+        let (tty, mut master) = test_pty()?;
+        master.close();
+        let queued = p.buf.len() as u64;
+        p.flush(99, &tty);
+        kassert_eq!(p.buf.len(), 0);
+        kassert_eq!(p.dropped_keys, 912 + queued);
+        kassert!(p.hung_up);
+        let d = desktop::Desktop::without_screen();
+        let (shared, _h) = test_shared(&d)?;
+        let mut input = Input::Pty { tty: &tty, pending: &mut p };
+        kassert_eq!(input.send_text(&shared, "hi").unwrap_err().as_str(), "pty hung up");
         Ok(())
     }
 );
@@ -2112,50 +2290,44 @@ crate::ktest!(
         // `wake_on_exit` while unfocused.
         use crate::kassert;
         let d = desktop::Desktop::without_screen();
-        let (w, h_px) = client_size();
-        let h = d.open_window("pty-unfoc", w, h_px).map_err(|_| "open pty window")?;
-        let id = h.id();
-        // Open a second window so `pty-unfoc` immediately loses focus.
-        let other = d.open_window("other", 64, 64).map_err(|_| "open other window")?;
-        let shared = Shared::new_pty(id, h.waker());
-        let (tty, master) = test_pty()?;
-
-        // Child: sleeps 150 ms so the unfocused owner parks with `deadline = None`,
-        // writes "late\n" (wakes owner solely via `subscribe_poll`), closes all
-        // three slave fds so no tty event occurs at exit, sleeps another 150 ms
-        // so the owner re-parks, then exits 7 (wakes owner solely via
-        // `wake_on_exit`).
-        const DATA_VA: u32 = 0x0060_0000;
-        let mut data = [0u8; 32];
-        // struct timespec { tv_sec: 0, tv_nsec: 150_000_000 } at DATA_VA..DATA_VA+16
-        data[8..16].copy_from_slice(&150_000_000u64.to_le_bytes());
-        data[16..21].copy_from_slice(b"late\n");
-        let mut c = crate::user::CodeBuf::new();
-        // nanosleep(&ts, NULL)
-        c.mov_eax(crate::linux::general::__NR_nanosleep);
-        c.mov_edi(DATA_VA);
-        c.mov_esi(0);
-        c.syscall();
-        // write(1, DATA_VA + 16, 5) -> "late\n"
-        emit_write_stdout(&mut c, DATA_VA + 16, 5);
-        // close(0), close(1), close(2) so exit_group(7) touches no tty.
-        for fd in 0..3u32 {
-            c.mov_eax(crate::linux::general::__NR_close);
-            c.mov_edi(fd);
+        let mut other = None;
+        let StartedPty { id, shared, tty, owner: owner_thread, .. } = start_pty_test(&d, "pty-unfoc", |tty, waker| {
+            // Open a second window before starting the owner so `pty-unfoc`
+            // immediately loses focus.
+            other = Some(d.open_window("other", 64, 64).map_err(|_| "open other window")?);
+            // Child: sleeps 150 ms so the unfocused owner parks with `deadline = None`,
+            // writes "late\n" (wakes owner solely via `subscribe_poll`), closes all
+            // three slave fds so no tty event occurs at exit, sleeps another 150 ms
+            // so the owner re-parks, then exits 7 (wakes owner solely via
+            // `wake_on_exit`).
+            const DATA_VA: u32 = 0x0060_0000;
+            let mut data = [0u8; 32];
+            // struct timespec { tv_sec: 0, tv_nsec: 150_000_000 } at DATA_VA..DATA_VA+16
+            data[8..16].copy_from_slice(&150_000_000u64.to_le_bytes());
+            data[16..21].copy_from_slice(b"late\n");
+            let mut c = crate::user::CodeBuf::new();
+            // nanosleep(&ts, NULL)
+            c.mov_eax(crate::linux::general::__NR_nanosleep);
+            c.mov_edi(DATA_VA);
+            c.mov_esi(0);
             c.syscall();
-        }
-        // nanosleep(&ts, NULL)
-        c.mov_eax(crate::linux::general::__NR_nanosleep);
-        c.mov_edi(DATA_VA);
-        c.mov_esi(0);
-        c.syscall();
-        c.exit_group_imm(7);
+            // write(1, DATA_VA + 16, 5) -> "late\n"
+            emit_write_stdout(&mut c, DATA_VA + 16, 5);
+            // close(0), close(1), close(2) so exit_group(7) touches no tty.
+            for fd in 0..3u32 {
+                c.mov_eax(crate::linux::general::__NR_close);
+                c.mov_edi(fd);
+                c.syscall();
+            }
+            // nanosleep(&ts, NULL)
+            c.mov_eax(crate::linux::general::__NR_nanosleep);
+            c.mov_edi(DATA_VA);
+            c.mov_esi(0);
+            c.syscall();
+            c.exit_group_imm(7);
 
-        let child =
-            spawn_pty_program_for_test("ktest-pty-uf", &c.into_vec(), &data, Arc::clone(&tty), Some(h.waker()))?;
-        let o = shared.clone();
-        let owner_thread =
-            sched::spawn("ktest-pty-ufw", move || pty_owner(h, o, master, child)).map_err(|_| "spawn owner")?;
+            spawn_pty_program_for_test("ktest-pty-uf", &c.into_vec(), &data, tty, Some(waker))
+        })?;
 
         let check = (|| -> crate::ktest::TestResult {
             let _ = terminal_node(&d, id)?;

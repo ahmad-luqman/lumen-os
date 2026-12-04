@@ -873,13 +873,25 @@ fn key_encoder_covers_normal_app_cursor_ctrl_alt_and_function_keys() {
     assert_eq!(enc(TermKey::Char { ch: '\r', mods: Mods::NONE }, EncodeOpts::tty(false)), b"\r");
     assert_eq!(enc(TermKey::Char { ch: '?', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x7f]);
     assert_eq!(enc(TermKey::Char { ch: '2', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x00]);
+    assert_eq!(enc(TermKey::Char { ch: '`', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x00]);
+    assert_eq!(enc(TermKey::Char { ch: '\\', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x1c]);
     assert_eq!(enc(TermKey::Char { ch: '/', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x1f]);
+    assert_eq!(enc(TermKey::Char { ch: '8', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x7f]);
     for (ch, want) in [('3', 0x1b), ('4', 0x1c), ('5', 0x1d), ('6', 0x1e), ('7', 0x1f)] {
         assert_eq!(enc(TermKey::Char { ch, mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[want]);
     }
     assert_eq!(
         enc(TermKey::Raw { code: KeyCode::Escape, mods: Mods::NONE.with_alt() }, EncodeOpts::tty(false)),
         b"\x1b\x1b"
+    );
+    // Shift+Tab sends CSI Z only when neither Alt (Meta) nor Ctrl is held.
+    assert_eq!(
+        enc(TermKey::Raw { code: KeyCode::Tab, mods: Mods::NONE.with_shift().with_alt() }, EncodeOpts::tty(false)),
+        b"\x1b\t"
+    );
+    assert_eq!(
+        enc(TermKey::Raw { code: KeyCode::Tab, mods: Mods::NONE.with_shift().with_ctrl() }, EncodeOpts::tty(false)),
+        b"\t"
     );
     // Esc and Tab take precedence over supplied text in encode_key_event.
     let n = encode_key_event(KeyCode::Escape, Some('x'), Mods::NONE, EncodeOpts::tty(false), &mut out);
@@ -926,9 +938,19 @@ fn key_encoder_altgr_composes_without_esc_while_preserving_meta() {
     assert_eq!(enc(TermKey::Enter { mods: ralt }, us), b"\x1b\r");
     assert_eq!(enc(TermKey::Raw { code: KeyCode::ArrowUp, mods: ralt }, us), b"\x1b[1;3A");
 
-    // Ctrl+LAlt as AltGr on `de` composing `@` must NOT send ESC NUL.
-    assert_eq!(enc(TermKey::Char { ch: '@', mods: ctrl_lalt }, de), b"@");
-    assert_eq!(enc(TermKey::Char { ch: '{', mods: ctrl_lalt }, de), b"{");
+    // Ctrl+LAlt as AltGr on `de` composing `@`/`{` (`altgr_composed == true`)
+    // emits the character literally rather than ESC+ctrl.
+    let de_composed = de.with_altgr_composed(true);
+    assert_eq!(enc(TermKey::Char { ch: '@', mods: ctrl_lalt }, de_composed), b"@");
+    assert_eq!(enc(TermKey::Char { ch: '{', mods: ctrl_lalt }, de_composed), b"{");
+    assert_eq!(enc(TermKey::Char { ch: '[', mods: ctrl_lalt }, de_composed), b"[");
+
+    // Uncomposed Ctrl+LAlt (`altgr_composed == false`) stays Meta+Ctrl even on
+    // AltGr layouts: Space -> ESC NUL, 5 -> ESC ^], `[` -> ESC ESC, c -> ESC ^C.
+    assert_eq!(enc(TermKey::Char { ch: ' ', mods: ctrl_lalt }, de), b"\x1b\x00");
+    assert_eq!(enc(TermKey::Char { ch: ' ', mods: ctrl_lalt }, us), b"\x1b\x00");
+    assert_eq!(enc(TermKey::Char { ch: '5', mods: ctrl_lalt }, de), b"\x1b\x1d");
+    assert_eq!(enc(TermKey::Char { ch: '[', mods: ctrl_lalt }, de), b"\x1b\x1b");
 
     // Ctrl+LAlt+c sends ESC ^C on both `us` and `de` (both letter 'c' and control '\x03').
     assert_eq!(enc(TermKey::Char { ch: 'c', mods: ctrl_lalt }, us), b"\x1b\x03");

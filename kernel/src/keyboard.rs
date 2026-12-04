@@ -63,19 +63,24 @@ use crate::{arch, cmdline, time};
 
 /// A layout's name for `lumen.keymap=`, whether it has an AltGr (ISO Level 3)
 /// layer, and how to make it.
-type NamedLayout = (&'static str, bool, fn() -> AnyLayout);
+#[derive(Clone, Copy)]
+struct NamedLayout {
+    name: &'static str,
+    has_altgr: bool,
+    make: fn() -> AnyLayout,
+}
 
 /// The layouts `lumen.keymap=` can name; the first is the default.
 const LAYOUTS: [NamedLayout; 9] = [
-    ("us", false, || AnyLayout::Us104Key(Us104Key)),
-    ("uk", true, || AnyLayout::Uk105Key(Uk105Key)),
-    ("de", true, || AnyLayout::De105Key(De105Key)),
-    ("fr", true, || AnyLayout::Azerty(Azerty)),
-    ("no", true, || AnyLayout::No105Key(No105Key)),
-    ("se", true, || AnyLayout::FiSe105Key(FiSe105Key)),
-    ("jp", false, || AnyLayout::Jis109Key(Jis109Key)),
-    ("dvorak", false, || AnyLayout::Dvorak104Key(Dvorak104Key)),
-    ("colemak", false, || AnyLayout::Colemak(Colemak)),
+    NamedLayout { name: "us", has_altgr: false, make: || AnyLayout::Us104Key(Us104Key) },
+    NamedLayout { name: "uk", has_altgr: true, make: || AnyLayout::Uk105Key(Uk105Key) },
+    NamedLayout { name: "de", has_altgr: true, make: || AnyLayout::De105Key(De105Key) },
+    NamedLayout { name: "fr", has_altgr: true, make: || AnyLayout::Azerty(Azerty) },
+    NamedLayout { name: "no", has_altgr: true, make: || AnyLayout::No105Key(No105Key) },
+    NamedLayout { name: "se", has_altgr: true, make: || AnyLayout::FiSe105Key(FiSe105Key) },
+    NamedLayout { name: "jp", has_altgr: false, make: || AnyLayout::Jis109Key(Jis109Key) },
+    NamedLayout { name: "dvorak", has_altgr: false, make: || AnyLayout::Dvorak104Key(Dvorak104Key) },
+    NamedLayout { name: "colemak", has_altgr: false, make: || AnyLayout::Colemak(Colemak) },
 ];
 
 /// Whether the active keyboard layout has an AltGr layer (published once in
@@ -85,6 +90,12 @@ static LAYOUT_HAS_ALTGR: AtomicBool = AtomicBool::new(false);
 /// Whether the active keyboard layout uses Right Alt as AltGr.
 pub fn layout_has_altgr() -> bool {
     LAYOUT_HAS_ALTGR.load(Ordering::Relaxed)
+}
+
+/// Terminal key encoding options for `mode` and `app_cursor`, carrying the
+/// active keyboard layout's AltGr flag.
+pub fn key_opts(mode: lumen_term::encode::KeyMode, app_cursor: bool) -> lumen_term::encode::EncodeOpts {
+    lumen_term::encode::EncodeOpts { mode, app_cursor, has_altgr: layout_has_altgr(), altgr_composed: false }
 }
 
 /// `pc-keyboard`'s set 1 decoder, with the key events for the desktop's
@@ -243,17 +254,17 @@ impl fmt::Display for InitError {
     }
 }
 
-/// The layout `value` names (`lumen.keymap=`'s), whether it has an AltGr
-/// layer, and whether it was one we know; `us` for no value or an unknown one.
-fn choose_layout(value: Option<&str>) -> (&'static str, bool, AnyLayout, bool) {
-    match LAYOUTS.iter().find(|(name, _, _)| *name == value.unwrap_or("us")) {
-        Some(&(name, has_altgr, layout)) => (name, has_altgr, layout(), true),
-        None => (LAYOUTS[0].0, LAYOUTS[0].1, LAYOUTS[0].2(), false),
+/// The layout `value` names (`lumen.keymap=`'s) and whether it was one we know;
+/// `us` for no value or an unknown one.
+fn choose_layout(value: Option<&str>) -> (NamedLayout, bool) {
+    match LAYOUTS.iter().find(|layout| layout.name == value.unwrap_or("us")) {
+        Some(&layout) => (layout, true),
+        None => (LAYOUTS[0], false),
     }
 }
 
-fn new_decoder(layout: AnyLayout) -> Decoder {
-    Decoder::new(layout, HandleControl::MapLettersToUnicode)
+fn new_decoder(layout: NamedLayout) -> Decoder {
+    Decoder::new_with_probe((layout.make)(), (layout.make)(), HandleControl::MapLettersToUnicode)
 }
 
 /// Set up the decoder in the layout `lumen.keymap=` names, then IRQ 1 and
@@ -262,12 +273,13 @@ fn new_decoder(layout: AnyLayout) -> Decoder {
 pub fn init() {
     assert!(STATUS.lock().is_none(), "keyboard::init runs once");
     let asked = cmdline::value("lumen.keymap");
-    let (name, has_altgr, layout, known) = choose_layout(asked);
-    LAYOUT_HAS_ALTGR.store(has_altgr, Ordering::Relaxed);
+    let (layout, known) = choose_layout(asked);
+    LAYOUT_HAS_ALTGR.store(layout.has_altgr, Ordering::Relaxed);
     if let (false, Some(asked)) = (known, asked) {
-        let names: alloc::vec::Vec<&str> = LAYOUTS.iter().map(|(n, _, _)| *n).collect();
+        let names: alloc::vec::Vec<&str> = LAYOUTS.iter().map(|l| l.name).collect();
         warn!(target: "kbd", "unknown keymap '{asked}' (known: {}); using us", names.join(" "));
     }
+    let name = layout.name;
     *KEYBOARD.lock() =
         Some(Keyboard { decoder: new_decoder(layout), layout: name, drops: AfterDrop::new(QUEUE.dropped()) });
     let status = start();
@@ -814,7 +826,7 @@ crate::ktest!(
 /// Every character set-1 scancodes `bytes` make in layout `name`.
 #[cfg(feature = "ktest")]
 fn decode_all(name: &str, bytes: &[u8]) -> alloc::string::String {
-    let mut decoder = new_decoder(choose_layout(Some(name)).2);
+    let mut decoder = new_decoder(choose_layout(Some(name)).0);
     let mut it = bytes.iter().copied();
     core::iter::from_fn(|| decode(&mut decoder, || it.next(), &mut AfterDrop::new(QUEUE.dropped()), |_| {}))
         .filter_map(|k| match k {
@@ -857,7 +869,7 @@ crate::ktest!(
         // left shift 0x2a (released 0xaa), left Alt 0x38 (0xb8), F2 0x3c
         // (0xbc).
         use crate::kassert_eq;
-        let mut decoder = new_decoder(choose_layout(Some("us")).2);
+        let mut decoder = new_decoder(choose_layout(Some("us")).0);
         let bytes = [
             0x2a, 0xe0, 0x49, 0xe0, 0xc9, 0xaa, 0xe0, 0x51, 0xe0, 0xd1, 0x1e, 0x9e, 0x38, 0x3c, 0xbc, 0xb8, 0x3c, 0xbc,
         ];
@@ -891,14 +903,48 @@ crate::ktest!(
     fn keymap_names_choose_a_layout() {
         // Every listed name is known; none, or an unknown name, is `us`.
         use crate::{kassert, kassert_eq};
-        for (name, has_altgr, _) in LAYOUTS {
-            let (chosen, chosen_altgr, _, known) = choose_layout(Some(name));
-            kassert!(known && chosen == name && chosen_altgr == has_altgr);
+        for expected in LAYOUTS {
+            let (chosen, known) = choose_layout(Some(expected.name));
+            kassert!(known && chosen.name == expected.name && chosen.has_altgr == expected.has_altgr);
         }
-        let (name, has_altgr, _, known) = choose_layout(None);
-        kassert_eq!((name, has_altgr, known), ("us", false, true));
-        let (name, has_altgr, _, known) = choose_layout(Some("klingon"));
-        kassert_eq!((name, has_altgr, known), ("us", false, false));
+        let (chosen, known) = choose_layout(None);
+        kassert_eq!((chosen.name, chosen.has_altgr, known), ("us", false, true));
+        let (chosen, known) = choose_layout(Some("klingon"));
+        kassert_eq!((chosen.name, chosen.has_altgr, known), ("us", false, false));
+        // Ktests boot on the default `us` layout, which has no AltGr layer.
+        kassert!(!layout_has_altgr());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn key_opts_reflects_layout_altgr_flag() {
+        // `key_opts` forwards the published layout AltGr flag into `EncodeOpts`
+        // for both `Tty` and `Console` modes (restoring the boot flag on drop).
+        use lumen_term::encode::KeyMode;
+
+        use crate::kassert_eq;
+
+        struct Restore(bool);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                LAYOUT_HAS_ALTGR.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = Restore(layout_has_altgr());
+
+        for has_altgr in [false, true] {
+            LAYOUT_HAS_ALTGR.store(has_altgr, Ordering::Relaxed);
+            let tty_opts = key_opts(KeyMode::Tty, true);
+            kassert_eq!(tty_opts.mode, KeyMode::Tty);
+            kassert_eq!(tty_opts.app_cursor, true);
+            kassert_eq!(tty_opts.has_altgr, has_altgr);
+
+            let console_opts = key_opts(KeyMode::Console, false);
+            kassert_eq!(console_opts.mode, KeyMode::Console);
+            kassert_eq!(console_opts.app_cursor, false);
+            kassert_eq!(console_opts.has_altgr, has_altgr);
+        }
         Ok(())
     }
 );
