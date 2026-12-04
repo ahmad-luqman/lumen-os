@@ -271,15 +271,24 @@ const DGRAM_SLOT_BYTES: usize = size_of::<Datagram<InFlightFile, (), DgramSender
 const LISTENER_SLOT_BYTES: usize = size_of::<usize>() * 4;
 
 fn current_ucred() -> UnixUcred {
-    UnixUcred::new(process::current_process().pid() as i32, 0, 0)
+    let p = process::current_process();
+    let c = crate::vfs::cred::current();
+    UnixUcred::new(p.pid() as i32, c.uids().real, c.gids().real)
+}
+
+fn current_peercred() -> UnixUcred {
+    let p = process::current_process();
+    let c = crate::vfs::cred::current();
+    UnixUcred::new(p.pid() as i32, c.uids().effective, c.gids().effective)
 }
 
 const fn to_unix_cred(c: AbiUcred) -> UnixUcred {
     UnixUcred::new(c.pid, c.uid, c.gid)
 }
 
-const fn to_abi_cred(c: UnixUcred) -> AbiUcred {
-    AbiUcred { pid: c.pid, uid: c.uid, gid: c.gid }
+fn to_abi_cred(c: UnixUcred) -> AbiUcred {
+    let reader = crate::vfs::cred::current();
+    AbiUcred { pid: c.pid, uid: reader.visible_id(c.uid), gid: reader.visible_id(c.gid) }
 }
 
 const fn invalid_abi_cred() -> AbiUcred {
@@ -452,6 +461,7 @@ fn lookup_unix_target(name: &UnixName, unix_type: UnixType) -> Result<Arc<UnixSo
             if resolved.inode.inode_type() != InodeType::Socket {
                 return Err(errno::ECONNREFUSED);
             }
+            crate::vfs::cred::access(resolved.inode.as_ref(), lumen_cred::Access::WRITE).map_err(VfsError::to_errno)?;
             let key = (resolved.inode.dev_id(), resolved.inode.ino());
             let weak = UNIX_BOUND
                 .lock()
@@ -1910,7 +1920,7 @@ impl UnixSocket {
                     },
                     KernelPollHead::new(),
                 );
-                let cred = current_ucred();
+                let cred = current_peercred();
                 for (sock, peer, peer_ep) in [(&a, &b, &ep_b), (&b, &a, &ep_a)] {
                     let handle = sock.dgram_peer_handle(peer_ep, peer);
                     if let UnixTransport::Dgram { state, .. } = &sock.transport {
@@ -2186,7 +2196,7 @@ impl UnixSocket {
                         Arc::new(UnixConn {
                             pair: GcQueue::new(charged),
                             polls: [self.poll.clone(), KernelPollHead::new()],
-                            peer_creds: [listener.cred, current_ucred()],
+                            peer_creds: [listener.cred, current_peercred()],
                             passcred: [AtomicBool::new(false), AtomicBool::new(true)],
                             names: [SpinLock::new(UnixName::Unnamed), SpinLock::new(listener.local_name)],
                         })
@@ -2312,7 +2322,7 @@ impl UnixSocket {
                 _ => return Err(errno::EINVAL),
             }
         };
-        let listener = Arc::new(UnixListener::try_new(backlog, current_ucred(), name)?);
+        let listener = Arc::new(UnixListener::try_new(backlog, current_peercred(), name)?);
         let mut st = state.lock();
         match &mut st.phase {
             phase @ ConnPhase::Idle => {
@@ -2487,7 +2497,7 @@ impl UnixSocket {
     }
 
     fn pair_sockets<P: ConnPair>() -> Result<(Arc<Self>, Arc<Self>), u32> {
-        let cred = current_ucred();
+        let cred = current_peercred();
         let polls = [KernelPollHead::new(), KernelPollHead::new()];
         let conn = Arc::new(UnixConn {
             pair: GcQueue::new(P::try_new(DEFAULT_SNDBUF, DEFAULT_SNDBUF)?),
@@ -6602,5 +6612,53 @@ crate::ktest!(
 crate::ktest!(
     fn unix_passcred_before_accept() {
         ktests::unix_passcred_before_accept()
+    }
+);
+
+crate::ktest!(
+    fn credentials_peercred_uses_effective_and_scm_uses_real_ids() {
+        use crate::kassert_eq;
+        process::in_test_process(|pid| {
+            let c = lumen_cred::Creds::root().setresgid(4000, 5000, 6000).unwrap().setresuid(1000, 2000, 3000).unwrap();
+            process::current_process().update_creds(|_| Ok((c.clone(), ()))).map_err(|_| "credentials")?;
+            for kind in [SockKind::Stream, SockKind::Dgram, SockKind::Seqpacket] {
+                let (a, b) = UnixSocket::new_pair(kind).map_err(|_| "socketpair")?;
+                let expected = OptVal::Ucred(to_abi_cred(UnixUcred::new(pid as i32, 2000, 5000)));
+                let result = (|| {
+                    kassert_eq!(a.get_opt(SockOpt::PeerCred), Ok(expected));
+                    kassert_eq!(b.get_opt(SockOpt::PeerCred), Ok(expected));
+                    Ok(())
+                })();
+                a.release();
+                b.release();
+                result?;
+            }
+            kassert_eq!(current_ucred(), UnixUcred::new(pid as i32, 1000, 4000));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn credentials_unix_receiver_namespace() {
+        use crate::kassert_eq;
+        process::in_test_process(|pid| {
+            let (a, b) = UnixSocket::new_pair(SockKind::Stream).map_err(|_| "socketpair")?;
+            let peer = current_peercred();
+            let mut frame = crate::arch::syscall::SyscallFrame {
+                rax: u64::from(crate::linux::general::__NR_unshare),
+                rdi: u64::from(crate::linux::general::CLONE_NEWUSER),
+                ..Default::default()
+            };
+            let _ = crate::linux::syscall::dispatch(&mut frame);
+            kassert_eq!(frame.rax, 0);
+            let visible = to_abi_cred(peer);
+            kassert_eq!((visible.uid, visible.gid), (65534, 65534));
+            let result = a.get_opt(SockOpt::PeerCred);
+            a.release();
+            b.release();
+            kassert_eq!(result, Ok(OptVal::Ucred(AbiUcred { pid: pid as i32, uid: 65534, gid: 65534 })));
+            Ok(())
+        })?
     }
 );

@@ -104,7 +104,7 @@ The filters are `grep <text>`, `where <column> <op> <value>`,
 | Consoles | `vt [n]`, `term`, `terminal`, `colors` |
 | Desktop | `desktop`, `theme [light\|dark]`, `windows`, `ui tree`, `ui invoke` |
 | Apps | `run`, `apps`, `kill <id>` |
-| Linux | `linux`, `ps`, `mount`, `sync` |
+| Linux | `linux`, `sandbox`, `ps`, `mount`, `sync` |
 | System | `cpus`, `mem`, `heap`, `threads`, `irqs`, `ticks`, `clocks`, `lspci`, `blk`, `net`, `kbd`, `mouse`, `serial`, `random`, `dmesg` |
 | Live views | `top`, `perf top`, `trace` |
 | Fun | `life`, `mandelbrot`, `beep`, `play`, `volume`, `sound`, `rhai` |
@@ -224,6 +224,26 @@ ps                                 # Linux processes: pid, parent, threads, name
 mount                              # what is mounted where
 sync                               # write everything to the disk
 ```
+
+Use `sandbox` to launch a program with a separate non-root identity (#653):
+
+```text
+sandbox -- /bin/busybox id
+sandbox --uid 1001 --gid 1001 -- /bin/busybox ash -i
+sandbox --caps net_bind_service -- m11_cred --exec-self
+```
+
+The default uid is 100000 plus the sandbox number; the gid defaults to that
+uid and supplementary groups are empty. Sandbox numbers restart each boot;
+with a persistent disk, sandbox N can access files left by sandbox N from
+an earlier boot. UID 0, gids below 1000, and a uid
+held by another live process are refused. Capabilities default to empty;
+only `net_bind_service` and `ipc_lock` may be granted. The grant survives
+exec, while `no_new_privs` prevents set-user-ID programs from raising
+privilege. This S1 command changes credentials; mount and network isolation
+are added by S2 and S3. Programs start with just their three console
+file descriptors. Use an absolute executable path, a boot-module name such as `busybox`, or a
+probe name from `/usr/local/bin`.
 
 The disk is attached read-write, so changes persist in
 `build/alpine-rootfs.ext4`. To start over with a fresh image, delete it and

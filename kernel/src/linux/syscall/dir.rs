@@ -307,6 +307,7 @@ fn set_cwd(guard: OpenGuard, fallback: impl FnOnce() -> Arc<[u8]>) -> Result<u64
     if guard.inode().inode_type() != InodeType::Dir {
         return Err(errno::ENOTDIR);
     }
+    crate::vfs::cred::access(guard.inode().as_ref(), lumen_cred::Access::EXECUTE).map_err(VfsError::to_errno)?;
     let computed = lumen_vfs::compute_cwd_path(crate::vfs::tables(), guard.inode());
     let (path, unexpected) = kept_cwd_path(computed, fallback);
     if let Some(e) = unexpected
@@ -323,8 +324,7 @@ fn set_cwd(guard: OpenGuard, fallback: impl FnOnce() -> Arc<[u8]>) -> Result<u64
 /// relative, following a final symlink) becomes the working directory, so
 /// relative paths and `getcwd` start there. `-ENOTDIR` if it isn't a
 /// directory (or a component isn't), `-ENOENT`, `-EFAULT`, `-ENAMETOOLONG`
-/// as for any path. Processes run as root, so search permission on it is
-/// never refused.
+/// as for any path; the final directory also requires search permission.
 ///
 /// The path kept for `/proc/<pid>/fd` is computed from the directory's
 /// inode ([`set_cwd`]).

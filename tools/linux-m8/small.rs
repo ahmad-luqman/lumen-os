@@ -71,7 +71,9 @@ fn priority_name_ids() -> R {
     eq("get name", sys(157, [16, out.as_mut_ptr() as u64, 0, 0, 0, 0]), 0)?;
     ensure("name bytes and truncation", out[..15] == name[..15] && out[15] == 0, out[15] as i64)?;
     eq("setfsuid previous root", sys(122, [123; 6]), 0)?;
-    eq("setfsgid previous root", sys(123, [123; 6]), 0)
+    eq("setfsgid previous root", sys(123, [123; 6]), 0)?;
+    eq("restore fsuid", sys(122, [0; 6]), 123)?;
+    eq("restore fsgid", sys(123, [0; 6]), 123)
 }
 fn filesystems() -> R {
     for (path, magic, ro) in [

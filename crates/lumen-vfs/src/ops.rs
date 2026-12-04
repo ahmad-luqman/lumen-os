@@ -35,6 +35,7 @@
     clippy::match_single_binding
 )]
 
+use crate::mount::Permission;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -397,9 +398,12 @@ fn open_inode_guarded_inner(
     on_truncate_error: &mut dyn FnMut(&dyn VfsInode),
 ) -> Result<Opened, VfsError> {
     for _ in 0..=MAX_CREAT_RACE_RETRIES {
-        if let Some((guard, path, watch_parent)) =
+        if let Some((mut guard, path, watch_parent)) =
             open_once(env, start_dir, path, flags, mode, umask, emit_open, on_truncate_error)?
         {
+            if flags.is_writable() {
+                guard.hold_mount_writer(env)?;
+            }
             return Ok(Opened { guard, path, flags, watch_parent });
         }
     }
@@ -553,7 +557,7 @@ fn open_once(
                             }
                             let eff_mode = (mode & 0o7777) & !umask;
                             let (dentry_gen, inode_gen) = env.cache_gens();
-                            match target.parent.create(name, eff_mode) {
+                            match create_owned(env, &target.parent, name, || target.parent.create(name, eff_mode)) {
                                 Ok(created) => {
                                     let created = publish_created_inode(
                                         env,
@@ -664,8 +668,19 @@ fn open_once(
     if inode.inode_type() == InodeType::Dir && (flags.is_writable() || flags.has_trunc() || flags.has_creat()) {
         return Err(VfsError::IsDir);
     }
+    if matches!(inode.inode_type(), InodeType::CharDevice | InodeType::BlockDevice)
+        && (crate::mount::Path { inode: &*inode, mounts: env }).nodev()
+    {
+        return Err(VfsError::Acces);
+    }
+    env.permission(
+        &*inode,
+        Permission::Access(
+            (if flags.is_readable() { 4 } else { 0 }) | (if flags.is_writable() || flags.has_trunc() { 2 } else { 0 }),
+        ),
+    )?;
     // Shared write-open policy check (`check_write_policy`, matching
-    // `check_access`): special files pass, read-only mounts fail `-EROFS`
+    // `faccessat`): special files pass, read-only mounts fail `-EROFS`
     // unless `SkipRoMount`, and `Immutable` inodes fail `-EPERM`.
     #[cfg(test)]
     inode.at_rofs_check();
@@ -674,7 +689,7 @@ fn open_once(
     }
     // The open reference, then the last liveness check (inside `try_new`),
     // then the truncate: never a truncate of, or a guard on, a freed inode.
-    let guard = match OpenGuard::try_new_or_refused(inode) {
+    let mut guard = match OpenGuard::try_new_or_refused(inode) {
         Ok(guard) => guard,
         // An `O_CREAT` open found a file (an existing name, or a followed
         // symlink's target; a directory failed with `EISDIR` above) that an
@@ -683,6 +698,9 @@ fn open_once(
         Err(Refused::Freed) if flags.has_creat() => return Ok(None),
         Err(r) => return Err(r.into()),
     };
+    if flags.is_writable() || flags.has_trunc() {
+        guard.hold_mount_writer(env)?;
+    }
     let mut did_truncate = false;
     if flags.has_trunc() && guard.inode().inode_type() == InodeType::File {
         if let Err(e) = guard.inode().truncate(0) {
@@ -744,12 +762,12 @@ pub fn mkdir_at(
     if env.fs_read_only(target.parent.dev_id()) {
         return Err(VfsError::RoFs);
     }
-    let eff_mode = (mode & 0o7777) & !umask;
+    let eff_mode = (mode & 0o1777) & !umask;
     let fs_opt = env.fs_by_dev(target.parent.dev_id());
     let mut created_dir: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let dir = target.parent.mkdir(name, eff_mode)?;
+        let dir = create_owned(env, &target.parent, name, || target.parent.mkdir(name, eff_mode))?;
         created_dir = Some(publish_created_inode(env, &target.parent, name, dir, dentry_gen, inode_gen));
         Ok(())
     };
@@ -761,7 +779,7 @@ pub fn mkdir_at(
     Ok(created_dir.expect("mkdir run returns Ok only after setting created_dir"))
 }
 
-/// `mknodat(2)`: create a special or regular node with `(mode & 0o7777) & !umask`.
+/// `mknodat(2)`: create a special or regular node with `(mode & 0o1777) & !umask`.
 ///
 /// Serializes under Lock 3 (`FileSystem::with_rename_lock`) and publishes the
 /// new inode into `InodeCache`/`DentryCache`. A trailing slash returns `EEXIST`
@@ -795,7 +813,7 @@ pub fn mknod_at(
     let mut created_node: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let node = target.parent.mknod(name, inode_type, eff_mode, rdev)?;
+        let node = create_owned(env, &target.parent, name, || target.parent.mknod(name, inode_type, eff_mode, rdev))?;
         created_node = Some(publish_created_inode(env, &target.parent, name, node, dentry_gen, inode_gen));
         Ok(())
     };
@@ -842,6 +860,7 @@ pub fn unlink_at(
         let raw_child = target.parent.lookup(name)?;
         let child = env.inode_get_if_fresh(raw_child.dev_id(), raw_child.ino(), since_gen).unwrap_or(raw_child);
 
+        env.permission(&*child, Permission::Delete(&*target.parent))?;
         if !remove_dir {
             if child.inode_type() == InodeType::Dir {
                 return Err(VfsError::IsDir);
@@ -1000,6 +1019,7 @@ pub fn link_at(
     // `-ENOENT` (a trailing slash on a free one), then `-EROFS`, then
     // `-EXDEV`, then a directory's `-EPERM`.
     let new_target = resolve_parent(env, new_dir, new_path)?;
+    env.permission(&*new_target.parent, Permission::Access(3))?;
     let new_name = match new_target.final_component() {
         Final::Root | Final::Dot | Final::DotDot => return Err(VfsError::Exist),
         Final::Name(name) => name,
@@ -1083,7 +1103,7 @@ pub fn symlink_at(
     let mut created_sym: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        let sym = parent.parent.symlink(name, target)?;
+        let sym = create_owned(env, &parent.parent, name, || parent.parent.symlink(name, target))?;
         created_sym = Some(publish_created_inode(env, &parent.parent, name, sym, dentry_gen, inode_gen));
         Ok(())
     };
@@ -1168,6 +1188,7 @@ pub fn rename_at2(
         Final::Root | Final::Dot | Final::DotDot => return Err(VfsError::Busy),
         Final::Name(name) => name,
     };
+    env.permission(&*new_target.parent, Permission::Access(3))?;
     let new_name = match new_target.final_component() {
         Final::Root | Final::Dot | Final::DotDot => {
             return Err(if flags.has_noreplace() { VfsError::Exist } else { VfsError::Busy });
@@ -1208,7 +1229,12 @@ pub fn rename_at2(
         // ancestry traps (`lock_rename`); the same inode both sides (a
         // no-op); the types (`may_delete`); a mountpoint (`-EBUSY`).
         let old_inode = lookup_and_unify_inode(env, &old_target.parent, old_name)?;
+        env.permission(&*old_inode, Permission::Delete(&*old_target.parent))?;
         let old_is_dir = old_inode.inode_type() == InodeType::Dir;
+        let cross_parent = !Arc::ptr_eq(&old_target.parent, &new_target.parent);
+        if old_is_dir && cross_parent {
+            env.permission(&*old_inode, Permission::Access(2))?;
+        }
 
         let (_, new_since_gen) = env.cache_gens();
         let new_inode_opt = if flags.has_exchange() {
@@ -1225,6 +1251,12 @@ pub fn rename_at2(
             }
         };
 
+        if let Some(victim) = &new_inode_opt {
+            env.permission(victim.as_ref(), Permission::Delete(&*new_target.parent))?;
+            if flags.has_exchange() && cross_parent && victim.inode_type() == InodeType::Dir {
+                env.permission(victim.as_ref(), Permission::Access(2))?;
+            }
+        }
         if flags.has_noreplace() && new_inode_opt.is_some() {
             return Err(VfsError::Exist);
         }
@@ -1479,4 +1511,25 @@ pub fn rename_at2(
         }
     }
     Ok(())
+}
+
+/// Roll back failed ownership initialization under the rename lock. A dcache
+/// miss can observe default 0:0 ownership before initialization; a failed
+/// rollback leaves that entry and is logged without hiding the original error.
+fn create_owned(
+    env: &dyn VfsCacheOps,
+    parent: &Arc<dyn VfsInode>,
+    name: &[u8],
+    create: impl FnOnce() -> Result<Arc<dyn VfsInode>, VfsError>,
+) -> Result<Arc<dyn VfsInode>, VfsError> {
+    env.permission(&**parent, Permission::Access(3))?;
+    let inode = create()?;
+    if let Err(error) = env.init_owner(&*inode, &**parent) {
+        let rollback = if inode.inode_type() == InodeType::Dir { parent.rmdir(name) } else { parent.unlink(name) };
+        if let Err(rollback) = rollback {
+            log::error!("ownership initialization failed ({error:?}); rollback failed ({rollback:?})");
+        }
+        return Err(error);
+    }
+    Ok(inode)
 }

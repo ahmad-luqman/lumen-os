@@ -323,8 +323,7 @@ fn single_span(buf: UserPtr, len: u64) -> Result<UserSpan, u32> {
     Ok(UserSpan { base: buf.addr(), len: capped })
 }
 
-/// Validate `SCM_CREDENTIALS` pid: any existing process or thread passes
-/// (every Lumen process has root capabilities), else `-ESRCH`.
+/// After the pure credential check, resolve the SCM pid; absent -> ESRCH.
 fn check_cred_pid(pid: i32) -> Result<(), u32> {
     if pid <= 0 {
         return Err(errno::ESRCH);
@@ -383,6 +382,9 @@ fn parse_send_cmsgs(
             }
             SCM_CREDENTIALS => {
                 let ucred = cmsg.decode_creds().map_err(Errno::to_errno)?;
+                crate::vfs::cred::current()
+                    .may_send_ucred(ucred.uid, ucred.gid, ucred.pid == process::current_process().pid() as i32)
+                    .map_err(super::cred::error)?;
                 check_cred_pid(ucred.pid)?;
                 creds = Some(ucred);
             }

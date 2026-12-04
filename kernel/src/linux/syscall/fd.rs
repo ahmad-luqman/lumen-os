@@ -457,7 +457,7 @@ fn ioctl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
             file.set_nonblock(on != 0).map_err(vfs)?;
             Ok(0)
         }
-        _ if file.tty().is_some() => file.tty().unwrap().ioctl(cmd, arg),
+        _ if file.tty().is_some() => file.tty().unwrap().ioctl(cmd, arg, file.is_readable()),
         ioctl::FIONREAD => {
             let n = if let Some(pipe) = file.pipe() {
                 pipe.fionread()
@@ -2207,7 +2207,11 @@ fn inotify_add_watch(fd: Fd, pathname: UserPtr, mask: u32) -> Result<u64, u32> {
     };
     let path = UserPath::copy_in(pathname, false)?;
     let start = at::start_dir(Dirfd::Cwd, &path)?;
-    let wd = inst.add_watch(mask, |flags| Ok(start.resolve(&path, flags)?.inode))?;
+    let wd = inst.add_watch(mask, |flags| {
+        let inode = start.resolve(&path, flags)?.inode;
+        crate::vfs::cred::access(&*inode, lumen_cred::Access::READ).map_err(vfs)?;
+        Ok(inode)
+    })?;
     Ok(wd as u64)
 }
 

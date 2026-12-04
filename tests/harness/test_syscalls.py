@@ -649,10 +649,10 @@ def test_m8_table_covers_the_census():
     each of its numbers dispatched, and no decided -ENOSYS one dispatched or
     in a table."""
     tables = syscalls.kernel_tables(LINUX_MOD_RS.read_text())
-    assert set(tables) == {"M6", "M7", "M8", "M9", "M10", "post-M10"}
+    assert set(tables) == {"M6", "M7", "M8", "M9", "M10", "M11", "post-M10"}
     rows = [name for names in tables.values() for name in names]
     assert len(rows) == len(set(rows)), "a syscall in two tables, or twice in one"
-    assert (len(tables["M6"]), len(tables["M7"]), len(tables["M8"])) == (30, 47, 60)
+    assert (len(tables["M6"]), len(tables["M7"]), len(tables["M8"])) == (30, 47, 57)
 
     census_names = tomllib.loads(CENSUS.read_text())["syscalls"].keys()
     assert syscalls.uncovered(census_names, tables) == []
@@ -1313,14 +1313,14 @@ def test_m9_table_covers_the_census():
     each of its numbers is dispatched, and no decided -ENOSYS syscall is
     dispatched or in a table."""
     tables = syscalls.kernel_tables(LINUX_MOD_RS.read_text())
-    assert set(tables) == {"M6", "M7", "M8", "M9", "M10", "post-M10"}
+    assert set(tables) == {"M6", "M7", "M8", "M9", "M10", "M11", "post-M10"}
     rows = [name for names in tables.values() for name in names]
     assert len(rows) == len(set(rows)), "a syscall in two tables, or twice in one"
     assert (len(tables["M6"]), len(tables["M7"]), len(tables["M8"]), len(tables["M9"])) == (
         30,
         47,
-        60,
-        36,
+        57,
+        34,
     )
 
     census_names = tomllib.loads(M9_CENSUS.read_text())["syscalls"].keys()
@@ -1486,7 +1486,7 @@ def test_m10_report_lists_runtime_arguments_and_gaps(tmp_path, capsys):
         "unplanned (1):",
         "M10 (5):",
         "ENOSYS_BY_DECISION (5):",
-        "M6-M9 tables (8):",
+        "M6-M9 tables (7):",
         "M10 runtime arguments (#580):",
     ]
     assert [out.index(h) for h in headers] == sorted(out.index(h) for h in headers)
@@ -1792,8 +1792,10 @@ def test_m10_table_covers_the_census():
     source = LINUX_MOD_RS.read_text()
     tables = syscalls.kernel_tables(source)
     m10 = tables["M10"]
-    assert len(m10) == 23
-    assert m10 == sorted(design.keys() - M10_EXISTING.keys(), key=X86_64.__getitem__)
+    assert len(m10) == 22
+    assert m10 == sorted(
+        design.keys() - M10_EXISTING.keys() - {"setgroups"}, key=X86_64.__getitem__
+    )
     assert set(m10) == syscalls.PLANNED["M10"]
     assert design.keys() == syscalls.M10_ARGS.keys()
     assert syscalls.M10_ARGS.items() <= syscalls.EXPECTED_ARGS.items()

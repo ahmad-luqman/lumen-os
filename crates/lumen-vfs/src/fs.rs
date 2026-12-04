@@ -175,7 +175,7 @@ pub trait VfsInode: Send + Sync {
 
     /// Write-open and `access(..., W_OK)` policy for this inode (default:
     /// [`WritePolicy::Normal`]). Evaluated by `resolve::check_write_policy`
-    /// for both `open_once` and `check_access`.
+    /// for both `open_once` and `faccessat`.
     fn write_policy(&self) -> WritePolicy {
         WritePolicy::Normal
     }
@@ -253,12 +253,15 @@ pub trait VfsInode: Send + Sync {
     /// `openat(O_TRUNC)`) must invalidate mappings past the reported size
     /// on failure too, after this call releases inode locks. Kernel-side
     /// truncations are exempt from mapping invalidation.
+    /// Writable filesystems must clear set-ID bits before changing size, using
+    /// the same credential policy as write_at.
     fn truncate(&self, size: u64) -> Result<(), VfsError>;
     fn set_mode(&self, mode: u16) -> Result<(), VfsError>;
     /// Set the owner and group (`None` leaves either as it is), update
     /// `ctime`, and leave the mode [`mode_after_chown`](crate::mode_after_chown)
     /// gives (setuid dropped on anything but a directory, setgid too with
-    /// group-execute), all in one hold of the inode's metadata lock and, on
+    /// group-execute), plus any credential-aware SGID removal, all in one
+    /// hold of the inode's metadata lock and, on
     /// disk, one inode write: a failure changes nothing, and no `set_mode`
     /// can land between the owner change and the mode's.
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError>;
@@ -270,6 +273,8 @@ pub trait VfsInode: Send + Sync {
     /// error if it happens again (the kernel's page cache, as Linux's
     /// `filemap_read`).
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError>;
+    /// Writable filesystems must clear set-ID bits according to the caller's
+    /// credentials before changing data (Linux file_remove_privs).
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError>;
 
     /// Write `buf` at the end of the file (`O_APPEND`): the end read and the
@@ -352,9 +357,10 @@ pub fn append_without_end<I: VfsInode + ?Sized>(inode: &I, buf: &[u8]) -> Result
 
 /// RAII open-reference guard held by `OpenFile`, `cwd`, and `mapped_files`.
 ///
-/// `Drop` performs only an atomic decrement (`dec_open_count`) — never a
-/// sleeping lock.
+/// `Drop` decrements the inode open count and releases the mount writer.
+/// It never takes a sleeping lock, but its Arc drops may free heap storage.
 pub struct OpenGuard {
+    writer: Option<crate::mount::MountWriter>,
     inode: Arc<dyn VfsInode>,
     released: AtomicBool,
 }
@@ -393,7 +399,7 @@ impl OpenGuard {
     /// Opens go through [`OpenGuard::try_new`] (or `open_inode_guarded`).
     pub fn new_unchecked(inode: Arc<dyn VfsInode>) -> Self {
         inode.inc_open_count();
-        Self { inode, released: AtomicBool::new(false) }
+        Self { inode, writer: None, released: AtomicBool::new(false) }
     }
 
     /// Acquire an open reference on `inode`, then check that the inode
@@ -420,7 +426,7 @@ impl OpenGuard {
     pub(crate) fn try_new_or_refused(inode: Arc<dyn VfsInode>) -> Result<Self, Refused> {
         inode.inc_open_count();
         // On an error `guard` drops and gives the reference back.
-        let guard = Self { inode, released: AtomicBool::new(false) };
+        let guard = Self { inode, writer: None, released: AtomicBool::new(false) };
         let meta = guard.inode.stat().map_err(Refused::Stat)?;
         // `is_detached` after `stat`, never before: a detach sets both under
         // the lock `stat` took, so a zero `nlink` read there comes with its
@@ -432,6 +438,13 @@ impl OpenGuard {
         Ok(guard)
     }
 
+    /// Pin a writable mount through the lifetime of this open reference.
+    pub fn hold_mount_writer(&mut self, env: &dyn crate::mount::VfsCacheOps) -> Result<(), VfsError> {
+        if self.writer.is_none() && self.inode.inode_type() == InodeType::File {
+            self.writer = env.mount_policy(self.inode.dev_id()).map(|p| p.writer()).transpose()?;
+        }
+        Ok(())
+    }
     /// Borrow the guarded inode.
     pub fn inode(&self) -> &Arc<dyn VfsInode> {
         &self.inode
@@ -467,7 +480,9 @@ impl Clone for OpenGuard {
             self.inode.dev_id(),
             self.inode.ino()
         );
-        Self::new_unchecked(Arc::clone(&self.inode))
+        let mut cloned = Self::new_unchecked(Arc::clone(&self.inode));
+        cloned.writer = self.writer.clone();
+        cloned
     }
 }
 

@@ -181,7 +181,7 @@ impl Tty {
             return Err(errno::EIO);
         }
         if acquire {
-            let _ = self.acquire(&mut state, false);
+            let _ = self.acquire(&mut state, false, true);
         }
         state.slave_opens += 1;
         state.slave_seen = true;
@@ -212,7 +212,7 @@ impl Tty {
         process.controlling_tty().is_some_and(|tty| core::ptr::eq(tty.as_ref(), self))
     }
 
-    fn acquire(self: &Arc<Self>, state: &mut TtyInner, steal: bool) -> Result<(), u32> {
+    fn acquire(self: &Arc<Self>, state: &mut TtyInner, steal: bool, readable: bool) -> Result<(), u32> {
         let caller = process::current_process();
         process::with_tty_processes(|tree, processes| {
             let pid = caller.pid();
@@ -223,6 +223,9 @@ impl Tty {
                 return Ok(());
             }
             if caller.controlling_tty().is_some() || (state.session.is_some() && !steal) {
+                return Err(errno::EPERM);
+            }
+            if !readable && !crate::vfs::cred::current().capable(lumen_cred::CAP_SYS_ADMIN) {
                 return Err(errno::EPERM);
             }
             if state.session.is_some() {
@@ -517,7 +520,7 @@ impl Tty {
     }
 
     /// Linux x86-64 tty requests; user buffers are copied outside Lock 9a.
-    pub(crate) fn ioctl(self: &Arc<Self>, master: bool, cmd: u32, arg: u64) -> Result<u64, u32> {
+    pub(crate) fn ioctl(self: &Arc<Self>, master: bool, cmd: u32, arg: u64, readable: bool) -> Result<u64, u32> {
         // Endpoint checks, hangup and settings job control precede argument
         // validation. Drop Lock 9a for user copies, then revalidate before mutation.
         {
@@ -636,7 +639,11 @@ impl Tty {
                 if state.hung_up {
                     return Err(errno::EIO);
                 }
-                self.acquire(&mut state, arg == 1)?;
+                self.acquire(
+                    &mut state,
+                    arg == 1 && crate::vfs::cred::current().capable(lumen_cred::CAP_SYS_ADMIN),
+                    readable,
+                )?;
             }
             ioctl::TIOCNOTTY => {
                 let caller = process::current_process();
@@ -881,7 +888,7 @@ impl ConsoleSession {
     /// Bind the newly registered session leader before accepting signal characters.
     pub(crate) fn activate(&self) {
         let tty = &self.owner.tty;
-        tty.acquire(&mut tty.lock.lock(), true).expect("new root is a session leader without a tty");
+        tty.acquire(&mut tty.lock.lock(), true, true).expect("new root is a session leader without a tty");
         self.owner.ready.store(true, Ordering::Release);
         self.owner.started.wake_all();
     }
@@ -1083,9 +1090,9 @@ crate::ktest!(
             copy_to_user(base, &[0; 36]).map_err(|_| "hung-up ioctl input")?;
             for arg in [base, 0] {
                 for cmd in [ioctl::TCGETS, ioctl::TCSETS, ioctl::TCSETSW, ioctl::TCSETSF, ioctl::TIOCSPTLCK] {
-                    kassert_eq!(tty.ioctl(false, cmd, arg), Err(errno::EIO));
+                    kassert_eq!(tty.ioctl(false, cmd, arg, true), Err(errno::EIO));
                 }
-                kassert_eq!(tty.ioctl(false, ioctl::TIOCSPGRP, arg), Err(errno::ENOTTY));
+                kassert_eq!(tty.ioctl(false, ioctl::TIOCSPGRP, arg, true), Err(errno::ENOTTY));
             }
             kassert_eq!(tty.lock.lock().ld.termios(), before);
             kassert_eq!(tty.seq.load(Ordering::Acquire), sequence);
@@ -1182,14 +1189,14 @@ crate::ktest!(
             let new = new_master.tty().ok_or("new endpoint")?.tty.clone();
             old.lock.lock().locked = false;
             new.lock.lock().locked = false;
-            kassert_eq!(old.ioctl(false, ioctl::TIOCSCTTY, 0), Ok(0));
+            kassert_eq!(old.ioctl(false, ioctl::TIOCSCTTY, 0, true), Ok(0));
 
             // A non-racing non-leader detach must still clear its own association.
             let inherited = old.clone();
             process::in_test_child(move |_| {
                 let caller = process::current_process();
                 kassert!(inherited.controls(&caller));
-                kassert_eq!(inherited.ioctl(false, ioctl::TIOCNOTTY, 0), Ok(0));
+                kassert_eq!(inherited.ioctl(false, ioctl::TIOCNOTTY, 0, true), Ok(0));
                 kassert!(caller.controlling_tty().is_none());
                 Ok(())
             })?;
@@ -1202,7 +1209,7 @@ crate::ktest!(
                 kassert!(inherited.controls(&caller));
                 inherited.detach_phase.store(1, Ordering::SeqCst);
                 let detaching = inherited.clone();
-                let worker = process::spawn_test_thread(move |_| detaching.ioctl(false, ioctl::TIOCNOTTY, 0))?;
+                let worker = process::spawn_test_thread(move |_| detaching.ioctl(false, ioctl::TIOCNOTTY, 0, true))?;
                 while inherited.detach_phase.load(Ordering::SeqCst) != 2 && !worker.finished() {
                     crate::time::sleep(1_000_000);
                 }
@@ -1210,7 +1217,7 @@ crate::ktest!(
                 let switched = (|| -> crate::ktest::TestResult {
                     kassert_eq!(inherited.detach_phase.load(Ordering::SeqCst), 2);
                     kassert_eq!(process::setsid(), Ok(pid));
-                    kassert_eq!(acquired.ioctl(false, ioctl::TIOCSCTTY, 0), Ok(0));
+                    kassert_eq!(acquired.ioctl(false, ioctl::TIOCSCTTY, 0, true), Ok(0));
                     kassert!(acquired.controls(&caller));
                     Ok(())
                 })();
@@ -1313,14 +1320,14 @@ crate::ktest!(
             // Both input-flushing ioctls discard the refused staging byte
             // and the byte still upstream, even while the input thread waits.
             for cmd in [ioctl::TCFLSH, ioctl::TCSETSF] {
-                kassert_eq!(tty.ioctl(false, ioctl::TCGETS, base), Ok(0));
+                kassert_eq!(tty.ioctl(false, ioctl::TCGETS, base, true), Ok(0));
                 fill();
                 crate::serial_in::inject_for_test(b'c');
                 crate::serial_in::inject_for_test(b'd');
                 while !staged() {
                     crate::time::sleep(1_000_000);
                 }
-                kassert_eq!(tty.ioctl(false, cmd, if cmd == ioctl::TCFLSH { 0 } else { base }), Ok(0));
+                kassert_eq!(tty.ioctl(false, cmd, if cmd == ioctl::TCFLSH { 0 } else { base }, true), Ok(0));
                 kassert!(!staged());
                 kassert!(!crate::serial_in::available());
                 kassert_eq!(tty.read(false, base + 128, 2, true), Err(errno::EAGAIN));
@@ -1595,6 +1602,54 @@ crate::ktest!(
             copy_from_user(&mut byte, base).map_err(|_| "fresh input after Ctrl-C")?;
             kassert_eq!(byte, *b"z");
             drop(session);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn credentials_tiocsctty_free_and_privileged_steal() {
+        use crate::{kassert_eq, linux::process};
+        use lumen_cred::Creds;
+        process::in_test_process(|_| {
+            let flags = lumen_vfs::OpenFlags::from_bits(general::O_RDWR | general::O_NOCTTY);
+            let file = process::open_kernel_file(b"/dev/ptmx", flags.bits(), 0).map_err(|_| "ptmx")?;
+            let master = crate::vfs::devpts::open(file, flags).map_err(|_| "open hook")?;
+            let tty = master.tty().ok_or("tty")?.tty.clone();
+            tty.lock.lock().locked = false;
+            let p = process::current_process();
+            p.update_creds(|_| Ok((Creds::sandbox(1000, 1000, 0).unwrap(), ()))).map_err(|_| "credentials")?;
+            kassert_eq!(tty.ioctl(false, ioctl::TIOCSCTTY, 1, false), Err(errno::EPERM));
+            kassert_eq!(tty.ioctl(false, ioctl::TIOCSCTTY, 1, true), Ok(0));
+            let addr = process::KTEST_USER_VA;
+            crate::user::copy_to_user(addr, b"/dev/tty\0").map_err(|_| "tty path")?;
+            let mut frame = crate::arch::syscall::SyscallFrame {
+                rax: u64::from(general::__NR_openat),
+                rdi: (-100i64) as u64,
+                rsi: addr,
+                rdx: u64::from(general::O_WRONLY | general::O_NOCTTY),
+                ..Default::default()
+            };
+            let _ = crate::linux::syscall::dispatch(&mut frame);
+            let fd = frame.rax;
+            crate::kassert!((fd as i64) >= 0);
+            frame.rax = u64::from(general::__NR_ioctl);
+            frame.rdi = fd;
+            frame.rsi = u64::from(ioctl::TIOCSCTTY);
+            frame.rdx = 1;
+            let _ = crate::linux::syscall::dispatch(&mut frame);
+            kassert_eq!(frame.rax, 0);
+            process::close_current_fd(fd as i32).map_err(|_| "close tty")?;
+
+            let child_tty = tty.clone();
+            process::in_test_child(move |_| {
+                process::setsid().map_err(|_| "setsid")?;
+                kassert_eq!(child_tty.ioctl(false, ioctl::TIOCSCTTY, 1, true), Err(errno::EPERM));
+                process::current_process().update_creds(|_| Ok((Creds::root(), ()))).map_err(|_| "capability")?;
+                kassert_eq!(child_tty.ioctl(false, ioctl::TIOCSCTTY, 1, true), Ok(0));
+                Ok(())
+            })?;
+            tty.disassociate(&mut tty.lock.lock());
             Ok(())
         })?
     }

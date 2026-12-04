@@ -10,6 +10,8 @@ impl VmaFlags {
     pub const NONE: Self = Self(0);
     pub const DONTFORK: Self = Self(1);
     pub const LOCKED: Self = Self(2);
+    /// File mapping made on a noexec mount: never grant executable protection.
+    pub const NOEXEC: Self = Self(4);
 
     pub const fn bits(self) -> u8 {
         self.0

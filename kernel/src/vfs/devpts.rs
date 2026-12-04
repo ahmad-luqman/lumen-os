@@ -79,8 +79,8 @@ impl TtyEnd {
     pub(crate) fn write(&self, addr: u64, count: u64, nonblock: bool) -> Result<u64, u32> {
         self.tty.write(self.master, addr, count, nonblock)
     }
-    pub(crate) fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64, u32> {
-        self.tty.ioctl(self.master, cmd, arg)
+    pub(crate) fn ioctl(&self, cmd: u32, arg: u64, readable: bool) -> Result<u64, u32> {
+        self.tty.ioctl(self.master, cmd, arg, readable)
     }
 }
 
@@ -151,13 +151,15 @@ pub(crate) fn console_file(file: KernelFile, tty: Arc<Tty>) -> Result<KernelFile
 }
 
 fn allocate_master() -> Result<(Arc<PtyInode>, Arc<Tty>), u32> {
+    let owner = super::cred::current().uids().fs;
     let mut slots = SLAVES.lock();
     let number = slots.iter().position(Option::is_none).ok_or(errno::ENOSPC)?;
     let tty = Tty::new(number as u32)?;
     let ino = NEXT_INO.fetch_add(2, Ordering::Relaxed);
-    let slave = PtyInode::new(Some(Arc::clone(&tty)), false, ino);
+    let slave = PtyInode::new_owned(Some(Arc::clone(&tty)), false, ino, owner, 5);
     let master = PtyInode::new(Some(Arc::clone(&tty)), true, ino + 1);
-    slots[number] = Some(slave);
+    slots[number] = Some(slave.clone());
+    drop(slots);
     Ok((master, tty))
 }
 
@@ -187,6 +189,9 @@ struct PtyInode {
 
 impl PtyInode {
     fn new(tty: Option<Arc<Tty>>, master: bool, ino: u64) -> Arc<Self> {
+        Self::new_owned(tty, master, ino, 0, 0)
+    }
+    fn new_owned(tty: Option<Arc<Tty>>, master: bool, ino: u64, uid: u32, gid: u32) -> Arc<Self> {
         let dir = tty.is_none();
         let now = crate::time::realtime_timespec();
         let rdev = tty.as_ref().map_or(DevId::makedev(0, 0), |tty| {
@@ -212,8 +217,8 @@ impl PtyInode {
                     0o620
                 },
                 nlink: if dir { 2 } else { 1 },
-                uid: 0,
-                gid: 0,
+                uid,
+                gid,
                 rdev,
                 size: 0,
                 blksize: 4096,
@@ -310,14 +315,21 @@ impl VfsInode for PtyInode {
         Ok(())
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let creds = crate::vfs::cred::current();
         let mut meta = self.meta.lock();
+        let mode = creds.mode_after_chown(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: meta.inode_type == InodeType::Dir,
+        });
         if let Some(uid) = uid {
             meta.uid = uid;
         }
         if let Some(gid) = gid {
             meta.gid = gid;
         }
-        meta.mode = lumen_vfs::mode_after_chown(meta.inode_type, meta.mode);
+        meta.mode = mode;
         meta.ctime = crate::time::realtime_timespec();
         Ok(())
     }
@@ -408,7 +420,7 @@ crate::ktest!(
             master
                 .tty()
                 .ok_or("master endpoint")?
-                .ioctl(crate::linux::ioctl::TIOCSPTLCK, base)
+                .ioctl(crate::linux::ioctl::TIOCSPTLCK, base, true)
                 .map_err(|_| "unlock")?;
             let slave = test_open(b"/dev/pts/0", flags).map_err(|_| "slave")?;
             let tty = slave.tty().ok_or("slave endpoint")?.tty.clone();

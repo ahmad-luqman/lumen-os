@@ -832,7 +832,7 @@ def test_ext4_image_rejects_invalid_arguments_and_missing_stage(tmp_path):
 
     usage_cases = [
         ((stage, out), "usage:"),
-        ((stage, out, "lbl", uuid, "4M", "512", "extra"), "usage:"),
+        ((stage, out, "lbl", uuid, "4M", "512", "extra", "extra"), "usage:"),
         ((stage, "", "lbl", uuid, "4M"), "OUT must be non-empty"),
         ((stage, out, "", uuid, "4M"), "LABEL must be non-empty"),
         ((stage, out, "a" * 17, uuid, "4M"), "exceeds 16 bytes"),
@@ -968,3 +968,23 @@ def test_run_busybox_splits_the_linux_line_and_refuses_output_without_it(monkeyp
     ):
         with pytest.raises(AssertionError, match="no `linux: /bin/busybox exit=...` line last"):
             rootfs.run_busybox(bad, "true")
+
+
+def test_ext4_image_metadata_overrides_preserve_setid_root(tmp_path):
+    """The builder sets modes in-image even when host chmod strips set-ID."""
+    _, e2fsck, debugfs = _e2fsprogs()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "probe").write_bytes(b"probe")
+    (stage / "probe").chmod(0o755)
+    metadata = tmp_path / "metadata"
+    metadata.write_text("sif /probe mode 0104755\n")
+    image = tmp_path / "mode.ext4"
+    proc = _ext4_image(
+        stage, image, "cred-test", "4c756d65-6e2d-5300-8000-000000000001", "4M", "", metadata
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    stat = rootfs.debugfs(image, "stat /probe", tool=debugfs)
+    assert re.search(r"Type:\s+regular\s+Mode:\s+04755\b", stat), stat
+    assert re.search(r"User:\s+0\s+Group:\s+0\b", stat), stat
+    rootfs.e2fsck_check(image, e2fsck=e2fsck)

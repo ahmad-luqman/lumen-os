@@ -437,6 +437,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lumen-cred"
+version = "0.0.1"
+
+[[package]]
 name = "lumen-demo"
 version = "0.0.1"
 
@@ -511,6 +515,7 @@ dependencies = [
  "lumen-acpi",
  "lumen-app-api",
  "lumen-bcache",
+ "lumen-cred",
  "lumen-demo",
  "lumen-elf",
  "lumen-epoll",
@@ -688,6 +693,7 @@ name = "lumen-vfs"
 version = "0.0.1"
 dependencies = [
  "ext4plus",
+ "log",
  "miniz_oxide",
 ]
 

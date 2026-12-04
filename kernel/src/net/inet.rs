@@ -523,6 +523,22 @@ impl SockOps for InetSocket {
         }
     }
     fn bind(&self, addr: &SockAddr) -> Result<(), u32> {
+        let ep = endpoint(self.family(), addr)?;
+        if !ep.addr.is_unspecified() && !self.with(|s, _| s.local(ep.addr)) {
+            return Err(errno::EADDRNOTAVAIL);
+        }
+        let port = match addr {
+            SockAddr::Inet(a) => a.port(),
+            SockAddr::Inet6 { port, .. } => *port,
+            _ => 0,
+        };
+        if !matches!(self.proto, Proto::Icmp(_))
+            && port != 0
+            && port < 1024
+            && !crate::vfs::cred::current().capable(lumen_cred::CAP_NET_BIND_SERVICE)
+        {
+            return Err(errno::EACCES);
+        }
         match &self.proto {
             Proto::Tcp(_) => super::tcp::bind(self, addr),
             Proto::Udp => super::udp::bind(self, addr),
