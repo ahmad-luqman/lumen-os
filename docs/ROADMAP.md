@@ -40,7 +40,7 @@ decisions:
   or dropped in favor of real `ext4` + userspace TLS/Claude. Once the six
   runtimes pass CI (M10), M11 wires Lumen's desktop terminals to real PTYs,
   wraps Linux processes in capability-scoped VFS/network namespaces (Principle
-  2) with OverlayFS/CoW snapshots for agent undo (Principle 3), extends X-ray
+  2) with block-level CoW snapshots for agent undo (Principle 3), extends X-ray
   to live Linux syscalls/faults/futexes (Principle 4), and runs Claude natively
   in userspace.
 - **The rules don't change.** Stable Rust only. Every dependency is pinned
@@ -386,7 +386,7 @@ move to a backlog issue.
 | S1: credentials and capabilities. The `setuid`/`setgid`/`setres*id` family, `capget`/`capset`, the bounding set, `PR_SET_NO_NEW_PRIVS`, set-user-ID exec, permission checks on the effective ids and capabilities, and the minimal `CLONE_NEWUSER` | `scenario:test_sandbox::test_sandbox_drops_capabilities_and_uid`, `cargo:lumen-cred`; #540's capability and user-namespace cases leave `gvisor-mm-xfail.txt` and `gvisor-xfail.txt` |
 | S2: capability-scoped mount namespaces (Principle 2). `unshare`/`setns(CLONE_NEWNS)`, bind mounts and read-only remounts, `pivot_root`, `chroot`, and `..` stopping at the root | `scenario:test_sandbox::test_scoped_mount_namespace_blocks_escape`, `cargo:lumen-vfs` |
 | S3: network namespaces and a peer allowlist, plus a memory budget per sandbox (Wave B's OOM victim choice made per sandbox) | `scenario:test_sandbox::test_network_policy_blocks_disallowed_peer`, `scenario:test_sandbox::test_sandbox_memory_budget_kills_inside_only`, `cargo:lumen-net`, `cargo:lumen-proc`; #540's `BindConnectInSubNamespace` cases leave `gvisor-xfail.txt` |
-| N1: the snapshot store (Principle 3). Block-level redirect-on-write layers over the ext4 root on a separate store disk, `snap` and `snap commit`, and crash recovery to the last clean snapshot | `scenario:test_fs::test_snapshot_survives_crash_and_commit`, `cargo:lumen-snap` |
+| N1: the snapshot store (Principle 3). Block-level redirect-on-write layers over the ext4 root on a separate store disk, the snap gate, `snap` and `snap commit`, and crash recovery to the last clean snapshot | `scenario:test_fs::test_snapshot_survives_crash_and_commit`, `cargo:lumen-snap` |
 | N2: instant undo (Principle 3). Live `undo` to any snapshot behind a snap gate, with live inodes revalidated or made stale (`ESTALE`/`SIGBUS`) | `scenario:test_fs::test_snapshot_restore_exact_on_rootfs` |
 | X: X-ray for Linux workloads (Principle 4). Syscalls, `#PF`/CoW faults, `futex` waits and CPU migrations, traced on demand with exact counters beside the lossy ring. This is Lumen's `strace`: `ptrace` stays unplanned (only `gdb` inside the guest would need it) | `scenario:test_xray::test_xray_traces_linux_syscalls_and_faults`, `cargo:lumen-trace`, `cargo:lumen-xray` |
 | C1: the audit log. A hash-chained, append-only log on the snapshot store, which an undo never rewinds | `cargo:lumen-audit`, `scenario:test_agent::test_audit_survives_undo_and_detects_tamper` |
