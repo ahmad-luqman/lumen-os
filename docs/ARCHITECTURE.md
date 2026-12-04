@@ -9332,7 +9332,10 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
   4 has rewritten the base's superblock. With an empty table there is no
   check, and the first `snap` rewrites the identity.
 - **`Committing`:** the commit is redone.
-- **`undo_target`:** the undo is finished.
+- **`undo_target`, or any `Dropping` layer:** the undo is finished: the
+  layers above the target are dropped and its layer reopened empty. This
+  covers N1's next-boot undo and an N2 live undo interrupted after its
+  commit point.
 - **The `clean` mark.** Mounting the volume read-write clears `clean`
   durably (table, flush) before the first store write. `shutdown` and
   `reboot` sync the root ext4, write the Open map, and set `clean`, only
@@ -9434,9 +9437,12 @@ before its commit point. The steps:
 3. **Discard; don't write back.** Dirty data written after the snapshot
    belongs to the layers being dropped. That covers the volume's dirty
    page-cache pages and its dirty `BlockCache` blocks.
-4. **Commit point.** Mark the layers being dropped `Dropping`, and flush.
-5. **Free.** Free their store blocks, clear layer N's map, rewrite the table,
-   flush, and rebuild the merged index from the remaining maps. A failure
+4. **Commit point.** In one table write, mark the layers being dropped
+   `Dropping` and record `undo_target: N`, then flush. A crash after this
+   point is finished by N1's boot recovery (drop the layers above N, reopen
+   layer N empty), so the volume comes back at snapshot N either way.
+5. **Free.** Free their store blocks, clear layer N's map, rewrite the table
+   (clearing `undo_target`), flush, and rebuild the merged index from the remaining maps. A failure
    from here on trips the latch FROZEN.
 6. **Invalidate,** in lock order:
    - every `BlockCache` block of the volume (`BlockCache::invalidate_all`, a
