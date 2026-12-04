@@ -205,6 +205,7 @@ enum FileObj {
 /// its unique description ID (`OpenFile::id`), combined end reference count,
 /// and optional exclusive kernel object ([`FileObj`]).
 pub struct KernelFile {
+    pub(crate) open_creds: Arc<lumen_cred::Creds>,
     inner: OpenFile<KernelVfsLock<u64>>,
     /// Active in-flight syscall references (`Fd::file`, `poll`).
     #[cfg(feature = "ktest")]
@@ -224,6 +225,7 @@ impl KernelFile {
     fn from_open_file(inner: OpenFile<KernelVfsLock<u64>>) -> Self {
         let obj = crate::vfs::procfs::read_sequence_for(&**inner.inode()).map(FileObj::ProcSeq);
         Self {
+            open_creds: crate::vfs::cred::current(),
             inner,
             #[cfg(feature = "ktest")]
             io_refs: AtomicU32::new(0),
@@ -912,7 +914,7 @@ impl Process {
         pid
     }
 
-    /// Read or atomically replace one per-process resource limit as root;
+    /// Kernel-only resource-limit update with permission to raise the hard limit;
     /// returns the previous pair, or `EPERM` if a `Nofile` write's hard limit
     /// exceeds [`lumen_vfs::MAX_FDS`].
     pub fn rlimit(&self, kind: RlimitKind, new: Option<Rlimit>) -> Result<Rlimit, u32> {
@@ -926,10 +928,10 @@ impl Process {
     }
 
     /// Read or atomically replace one per-process resource limit, enforcing
-    /// that raising the hard limit requires root (`is_root`, else `EPERM`).
-    pub fn rlimit_checked(&self, kind: RlimitKind, new: Option<Rlimit>, is_root: bool) -> Result<Rlimit, u32> {
+    /// that raising the hard limit requires CAP_SYS_RESOURCE (`can_raise_limit`).
+    pub fn rlimit_checked(&self, kind: RlimitKind, new: Option<Rlimit>, can_raise_limit: bool) -> Result<Rlimit, u32> {
         let mut sig = self.signal.lock();
-        let old = sig.rlimits.exchange(kind, new, is_root)?;
+        let old = sig.rlimits.exchange(kind, new, can_raise_limit)?;
         if kind == RlimitKind::As && new.is_some() {
             self.publish_rlimit_as(&sig);
         }
@@ -1002,7 +1004,8 @@ impl Process {
         }
     }
 
-    /// Clear all live threads and a retained leader only after credential publication.
+    /// Clear the parent-death signal of every live thread and a retained leader;
+    /// call only after publishing credentials.
     pub fn clear_pdeath_signals(&self) {
         PROCS.lock().clear_pdeath_signals(self);
     }
@@ -1021,11 +1024,14 @@ impl Process {
     }
     pub fn commit_unshare_fs(&self, fs: Arc<FsState>) {
         let old = self.fs.lock().replace(fs);
+        if let Some(old) = &old {
+            old.leave();
+        }
         drop(old);
     }
 
     pub fn shared_fs(&self) -> bool {
-        self.fs.lock().as_ref().is_some_and(|fs| Arc::strong_count(fs) > 1)
+        self.fs.lock().as_ref().is_some_and(|fs| fs.users() > 1)
     }
 
     /// Linux `ptrace_may_access`: snapshot creds before the Acquire dumpable load.
@@ -1176,6 +1182,9 @@ impl Process {
             files.leave(pid);
         }
         let fs = self.fs.lock().take();
+        if let Some(fs) = &fs {
+            fs.leave();
+        }
         let cwd_inode = fs.as_ref().map(|f| f.with_inner(|inner| Arc::clone(inner.cwd().inode())));
         drop(fs);
         if let Some(inode) = cwd_inode {
@@ -1213,7 +1222,7 @@ impl Process {
         let exe = parent.exe_path.lock().clone();
         let creds = parent.creds();
         let creds = if flags & general::CLONE_NEWUSER != 0 {
-            Arc::new(crate::linux::syscall::cred::child_namespace(&creds)?)
+            Arc::new(crate::linux::syscall::cred::child_namespace(&creds, false)?)
         } else {
             creds
         };
@@ -1223,8 +1232,11 @@ impl Process {
         new.process.no_new_privs.store(parent.no_new_privs.load(Ordering::Acquire), Ordering::Release);
         new.process.dumpable.store(parent.dumpable.load(Ordering::Acquire), Ordering::Release);
         let fs = parent.fs.lock().clone().expect("live process's fs");
-        let child_fs =
-            if flags & general::CLONE_FS != 0 { fs } else { Arc::new(fs.fork_copy().map_err(|e| e.to_errno())?) };
+        let child_fs = if flags & general::CLONE_FS != 0 {
+            fs.share()
+        } else {
+            Arc::new(fs.fork_copy().map_err(|e| e.to_errno())?)
+        };
         *new.process.fs.lock() = Some(child_fs);
         let files_access = parent.files_access.read();
         let files = parent.files.lock().clone().expect("live process's files");
@@ -1962,7 +1974,7 @@ pub(crate) fn fork_current(
     {
         let table = PROCS.lock();
         let signal = caller.process().signal.lock();
-        table.check_nproc(&signal)?;
+        table.check_nproc(caller.process(), &signal)?;
     }
     let flags = request.bits();
     let new = if request.is_thread() { None } else { Some(Process::copy_for_fork(caller.process(), flags)?) };
@@ -2066,7 +2078,7 @@ pub(crate) fn with_tty_processes<R>(f: impl FnOnce(&mut ProcTree, &BTreeMap<u32,
 /// A kernel-generated terminal signal, also valid during process teardown.
 pub(crate) fn tty_signal(target: i32, signal: Signal) {
     use lumen_signal::pending::{SenderClass, SigInfo};
-    let _ = PROCS.lock().send_process(
+    let _ = PROCS.lock().send_privileged(
         INIT_PID,
         target,
         Ok(Some(SigInfo::new(signal, general::SI_KERNEL as i32))),
@@ -2697,18 +2709,10 @@ pub fn has_pid(pid: u32) -> bool {
     active(pid).is_some()
 }
 
-/// True if `pid` is a process other than pid 1 (the kernel's, never in
-/// `/proc`) that has not yet exited its namespaces — false for unreaped
-/// zombies and once `mm`, `files` and `fs` are all released (`released()`),
-/// matching Linux's `exit_task_namespaces`.
-pub fn has_namespaces(pid: u32) -> bool {
-    if pid == INIT_PID {
-        return false;
-    }
-    let Some(proc) = PROCS.lock().live_process(pid) else {
-        return false;
-    };
-    !proc.released()
+/// Whether this bound process still holds its namespaces. A caller must
+/// resolve the process once, before its ptrace check, rather than reusing a pid.
+pub fn has_namespaces(proc: &Process) -> bool {
+    proc.pid() != INIT_PID && !proc.released()
 }
 
 /// The process `pid` if it is one of [`active_pids`] (a clone, `PROCS`
@@ -2842,8 +2846,9 @@ pub fn process_thread_id(pid: u32) -> Option<u64> {
 }
 
 /// Snapshot the executable path recorded for `pid`, if any.
+#[cfg(feature = "ktest")]
 pub fn process_exe_path(pid: u32) -> Option<Arc<[u8]>> {
-    active(pid)?.exe_path.lock().clone()
+    active(pid)?.exe_path()
 }
 
 /// Set the executable's path on the current process, as given (not
@@ -2876,16 +2881,26 @@ pub type FdTarget = (Option<Arc<dyn VfsInode>>, Vec<u8>);
 ///
 /// Releases every lock before inspecting `VfsInode::stat()` or dropping
 /// the file it cloned.
+#[cfg(feature = "ktest")]
 pub fn process_fd_target(pid: u32, fd: i32) -> Option<FdTarget> {
-    let file = active(pid)?.with_files(|t| t.get(fd).map(|e| Arc::clone(&e.file)))??;
-    let inode = Arc::clone(file.inode());
-    let mut path = file.path.to_vec();
-    drop(file);
-    let unlinked = inode.is_detached() || inode.stat().ok().is_some_and(|m| m.nlink == 0);
-    if unlinked && !path.ends_with(lumen_vfs::DELETED_SUFFIX) {
-        path.extend_from_slice(lumen_vfs::DELETED_SUFFIX);
+    active(pid)?.fd_target(fd)
+}
+
+impl Process {
+    pub(crate) fn exe_path(&self) -> Option<Arc<[u8]>> {
+        self.exe_path.lock().clone()
     }
-    Some((Some(inode), path))
+    pub(crate) fn fd_target(&self, fd: i32) -> Option<FdTarget> {
+        let file = self.with_files(|t| t.get(fd).map(|e| Arc::clone(&e.file)))??;
+        let inode = Arc::clone(file.inode());
+        let mut path = file.path.to_vec();
+        drop(file);
+        let unlinked = inode.is_detached() || inode.stat().ok().is_some_and(|m| m.nlink == 0);
+        if unlinked && !path.ends_with(lumen_vfs::DELETED_SUFFIX) {
+            path.extend_from_slice(lumen_vfs::DELETED_SUFFIX);
+        }
+        Some((Some(inode), path))
+    }
 }
 
 /// Record the process's terminal [`UserExit`] (the first one recorded
@@ -4853,7 +4868,7 @@ pub(crate) fn in_test_child(
 
 /// As `in_test_child`, with explicit clone `flags`.
 #[cfg(feature = "ktest")]
-fn in_test_child_with(
+pub(crate) fn in_test_child_with(
     flags: u32,
     f: impl FnOnce(u32) -> crate::ktest::TestResult + Send + 'static,
 ) -> crate::ktest::TestResult {
@@ -5844,6 +5859,9 @@ crate::ktest!(
             // Only this test process, excluding pid 1.
             kassert_eq!(base, 1);
 
+            process
+                .update_creds(|_| Ok((lumen_cred::Creds::sandbox(1000, 1000, 0).unwrap(), ())))
+                .map_err(|_| "uid")?;
             // Soft limit 0 refuses both fork (link_child) and thread clone (fork_current & link_thread) with EAGAIN.
             kassert_eq!(process.rlimit(RlimitKind::Nproc, Some(Rlimit::new(0, 0).unwrap())), Ok(Rlimit::INFINITY));
             let thread_req = clone_flags(0x10f00, 0).unwrap();
@@ -6416,6 +6434,92 @@ crate::ktest!(
                 FaultResult::Resolved
             );
             kassert_eq!(parent_space.statm().size, base_pages + 1);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn credentials_clone_newuser_from_threaded_parent() {
+        use crate::{kassert, kassert_eq};
+        in_test_process(|_| {
+            let p = current_process();
+            let sibling = add_ktest_thread(&p)?;
+            with_current_console(|console| console.io = ConsoleIo::Serial);
+            const CODE: u64 = 0x800000;
+            // getuid; compare overflow uid; exit(0 on match, 1 otherwise).
+            p.address_space()
+                .unwrap()
+                .map_eager_with_bytes(
+                    CODE,
+                    4096,
+                    lumen_vm::Prot::READ | lumen_vm::Prot::EXEC,
+                    &[
+                        0xb8, 102, 0, 0, 0, 0x0f, 0x05, 0x3d, 0xfe, 0xff, 0, 0, 0x40, 0x0f, 0x95, 0xc7, 0x40, 0x0f,
+                        0xb6, 0xff, 0xb8, 60, 0, 0, 0, 0x0f, 0x05, 0x0f, 0x0b,
+                    ],
+                )
+                .map_err(|_| "map clone child")?;
+            let mut frame = crate::arch::syscall::SyscallFrame {
+                rax: u64::from(general::__NR_clone),
+                rdi: u64::from(general::CLONE_NEWUSER | general::CLONE_VM | general::SIGCHLD),
+                rip: CODE,
+                rsp: KTEST_USER_VA + KTEST_USER_LEN,
+                cs: u64::from(crate::arch::gdt::USER_CODE),
+                ss: u64::from(crate::arch::gdt::USER_DATA),
+                rflags: 0x202,
+                ..Default::default()
+            };
+            let _ = super::syscall::dispatch(&mut frame);
+            remove_ktest_thread(&sibling);
+            kassert!((frame.rax as i64) > 0);
+            let report = wait_child(wait4_request(frame.rax as i32, 0).map_err(|_| "wait request")?)
+                .map_err(|_| "wait clone")?
+                .ok_or("child exit")?;
+            kassert_eq!(report.status().word(), 0);
+            kassert_eq!(p.creds().user_ns(), lumen_cred::UserNs::Initial);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn credentials_nproc_per_uid_and_exemptions() {
+        use crate::{kassert_eq, linux::errno};
+        use lumen_cred::{CAP_SYS_ADMIN, CAP_SYS_RESOURCE, Creds};
+        in_test_process(|_| {
+            let p = current_process();
+            p.rlimit(RlimitKind::Nproc, Some(Rlimit::new(0, 10).unwrap())).map_err(|_| "limit")?;
+            kassert_eq!(PROCS.lock().check_nproc(&p, &p.signal.lock()), Ok(()));
+            for cap in [CAP_SYS_RESOURCE, CAP_SYS_ADMIN] {
+                p.update_creds(|_| {
+                    Ok((
+                        Creds::root()
+                            .set_keepcaps(1)
+                            .unwrap()
+                            .setuid(1000)
+                            .unwrap()
+                            .capset(1 << cap, 1 << cap, 0)
+                            .unwrap(),
+                        (),
+                    ))
+                })
+                .map_err(|_| "cap exemption")?;
+                kassert_eq!(PROCS.lock().check_nproc(&p, &p.signal.lock()), Ok(()));
+            }
+            p.update_creds(|_| Ok((Creds::root(), ()))).map_err(|_| "root")?;
+            p.rlimit(RlimitKind::Nproc, Some(Rlimit::new(2, 10).unwrap())).map_err(|_| "limit two")?;
+            in_test_child(|_| {
+                let child = current_process();
+                child.update_creds(|_| Ok((Creds::sandbox(1001, 1001, 0).unwrap(), ()))).map_err(|_| "other uid")?;
+                // Parent has another uid: count is one, not two.
+                kassert_eq!(PROCS.lock().check_nproc(&child, &child.signal.lock()), Ok(()));
+                let sibling = add_ktest_thread(&child)?;
+                let result = PROCS.lock().check_nproc(&child, &child.signal.lock());
+                remove_ktest_thread(&sibling);
+                kassert_eq!(result, Err(errno::EAGAIN));
+                Ok(())
+            })?;
             Ok(())
         })?
     }

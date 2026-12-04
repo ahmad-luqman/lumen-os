@@ -445,6 +445,13 @@ pub(super) fn sys_ioctl(fd: Fd, req: u32, arg: u64) -> u64 {
 fn ioctl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
     let file = fd.file()?;
     file.require_non_path().map_err(vfs)?;
+    if cmd == ioctl::TIOCSCTTY
+        && file.inode().is_tty()
+        && !file.is_readable()
+        && !crate::vfs::cred::current().capable(lumen_cred::CAP_SYS_ADMIN)
+    {
+        return Err(errno::EPERM);
+    }
     match cmd {
         ioctl::FIOCLEX | ioctl::FIONCLEX => {
             let cloexec = cmd == ioctl::FIOCLEX;
@@ -2207,7 +2214,11 @@ fn inotify_add_watch(fd: Fd, pathname: UserPtr, mask: u32) -> Result<u64, u32> {
     };
     let path = UserPath::copy_in(pathname, false)?;
     let start = at::start_dir(Dirfd::Cwd, &path)?;
-    let wd = inst.add_watch(mask, |flags| Ok(start.resolve(&path, flags)?.inode))?;
+    let wd = inst.add_watch(mask, |flags| {
+        let inode = start.resolve(&path, flags)?.inode;
+        crate::vfs::cred::access(&*inode, lumen_cred::Access::READ).map_err(vfs)?;
+        Ok(inode)
+    })?;
     Ok(wd as u64)
 }
 

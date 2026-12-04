@@ -555,12 +555,10 @@ fn open_once(
                             if env.fs_read_only(target.parent.dev_id()) {
                                 return Err(VfsError::RoFs);
                             }
-                            env.permission(&*target.parent, Permission::Access(3))?;
                             let eff_mode = (mode & 0o7777) & !umask;
                             let (dentry_gen, inode_gen) = env.cache_gens();
-                            match target.parent.create(name, eff_mode) {
+                            match create_owned(env, &target.parent, name, || target.parent.create(name, eff_mode)) {
                                 Ok(created) => {
-                                    env.permission(&*created, Permission::Created(&*target.parent))?;
                                     let created = publish_created_inode(
                                         env,
                                         &target.parent,
@@ -770,9 +768,7 @@ pub fn mkdir_at(
     let mut created_dir: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        env.permission(&*target.parent, Permission::Access(3))?;
-        let dir = target.parent.mkdir(name, eff_mode)?;
-        env.permission(&*dir, Permission::Created(&*target.parent))?;
+        let dir = create_owned(env, &target.parent, name, || target.parent.mkdir(name, eff_mode))?;
         created_dir = Some(publish_created_inode(env, &target.parent, name, dir, dentry_gen, inode_gen));
         Ok(())
     };
@@ -818,9 +814,7 @@ pub fn mknod_at(
     let mut created_node: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        env.permission(&*target.parent, Permission::Access(3))?;
-        let node = target.parent.mknod(name, inode_type, eff_mode, rdev)?;
-        env.permission(&*node, Permission::Created(&*target.parent))?;
+        let node = create_owned(env, &target.parent, name, || target.parent.mknod(name, inode_type, eff_mode, rdev))?;
         created_node = Some(publish_created_inode(env, &target.parent, name, node, dentry_gen, inode_gen));
         Ok(())
     };
@@ -1110,9 +1104,7 @@ pub fn symlink_at(
     let mut created_sym: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
         let (dentry_gen, inode_gen) = env.cache_gens();
-        env.permission(&*parent.parent, Permission::Access(3))?;
-        let sym = parent.parent.symlink(name, target)?;
-        env.permission(&*sym, Permission::Created(&*parent.parent))?;
+        let sym = create_owned(env, &parent.parent, name, || parent.parent.symlink(name, target))?;
         created_sym = Some(publish_created_inode(env, &parent.parent, name, sym, dentry_gen, inode_gen));
         Ok(())
     };
@@ -1240,6 +1232,10 @@ pub fn rename_at2(
         let old_inode = lookup_and_unify_inode(env, &old_target.parent, old_name)?;
         env.permission(&*old_inode, Permission::Delete(&*old_target.parent))?;
         let old_is_dir = old_inode.inode_type() == InodeType::Dir;
+        let cross_parent = old_target.parent.ino() != new_target.parent.ino();
+        if old_is_dir && cross_parent {
+            env.permission(&*old_inode, Permission::Access(2))?;
+        }
 
         let (_, new_since_gen) = env.cache_gens();
         let new_inode_opt = if flags.has_exchange() {
@@ -1258,6 +1254,9 @@ pub fn rename_at2(
 
         if let Some(victim) = &new_inode_opt {
             env.permission(victim.as_ref(), Permission::Delete(&*new_target.parent))?;
+            if flags.has_exchange() && cross_parent && victim.inode_type() == InodeType::Dir {
+                env.permission(victim.as_ref(), Permission::Access(2))?;
+            }
         }
         if flags.has_noreplace() && new_inode_opt.is_some() {
             return Err(VfsError::Exist);
@@ -1513,4 +1512,24 @@ pub fn rename_at2(
         }
     }
     Ok(())
+}
+
+/// Initialization failures must not leave an entry with default ownership.
+fn create_owned(
+    env: &dyn VfsCacheOps,
+    parent: &Arc<dyn VfsInode>,
+    name: &[u8],
+    create: impl FnOnce() -> Result<Arc<dyn VfsInode>, VfsError>,
+) -> Result<Arc<dyn VfsInode>, VfsError> {
+    env.permission(&**parent, Permission::Access(3))?;
+    let inode = create()?;
+    if let Err(error) = env.init_owner(&*inode, &**parent) {
+        if inode.inode_type() == InodeType::Dir {
+            parent.rmdir(name)?;
+        } else {
+            parent.unlink(name)?;
+        }
+        return Err(error);
+    }
+    Ok(inode)
 }

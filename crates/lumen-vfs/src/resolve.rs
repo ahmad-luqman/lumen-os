@@ -8,7 +8,7 @@ use core::fmt;
 use crate::error::VfsError;
 use crate::fs::VfsInode;
 use crate::mount::VfsCacheOps;
-use crate::types::{AccessMask, Escaped, InodeType, WritePolicy};
+use crate::types::{Escaped, InodeType, WritePolicy};
 use crate::{MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX};
 
 /// Upper bound on bounded `InodeCache` race retries.
@@ -702,6 +702,27 @@ pub(crate) fn resolve_parent_with_depth<'a>(
     path: &'a [u8],
     symlink_depth: &mut usize,
 ) -> Result<ParentTarget<'a>, VfsError> {
+    resolve_parent_checked(env, start_dir, path, symlink_depth, false)
+}
+
+/// Parent lookup with real-id search checks, for access-style callers.
+pub fn resolve_parent_real_access<'a>(
+    env: &dyn VfsCacheOps,
+    start_dir: Option<&Arc<dyn VfsInode>>,
+    path: &'a [u8],
+) -> Result<ParentTarget<'a>, VfsError> {
+    resolve_parent_checked(env, start_dir, path, &mut 0, true)
+}
+
+fn resolve_parent_checked<'a>(
+    env: &dyn VfsCacheOps,
+    start_dir: Option<&Arc<dyn VfsInode>>,
+    path: &'a [u8],
+    symlink_depth: &mut usize,
+    real_access: bool,
+) -> Result<ParentTarget<'a>, VfsError> {
+    let search =
+        if real_access { crate::mount::Permission::AccessReal(1) } else { crate::mount::Permission::Access(1) };
     if path.len() >= PATH_MAX {
         return Err(VfsError::NameTooLong);
     }
@@ -719,6 +740,7 @@ pub(crate) fn resolve_parent_with_depth<'a>(
     }
     if trimmed_end == 0 {
         let root = resolve_global_root(env)?;
+        env.permission(&*root, search)?;
         return Ok(ParentTarget { parent: root, last: Final::Root, has_trailing_slash: true });
     }
 
@@ -726,12 +748,14 @@ pub(crate) fn resolve_parent_with_depth<'a>(
     let (parent, name_bytes) = match trimmed.iter().rposition(|&b| b == b'/') {
         Some(pos) => {
             let dir_part = if pos == 0 { b"/" as &[u8] } else { &trimmed[..pos] };
-            let resolved = resolve_path_with_depth(
+            let resolved = resolve_path_inner(
                 env,
                 start_dir,
                 dir_part,
                 ResolveFlags { follow_final: true, empty_path: false, require_dir: true },
                 symlink_depth,
+                None,
+                real_access,
             )?;
             (resolved.inode, &trimmed[pos + 1..])
         }
@@ -755,6 +779,7 @@ pub(crate) fn resolve_parent_with_depth<'a>(
         b".." => Final::DotDot,
         name => Final::Name(name),
     };
+    env.permission(&*parent, search)?;
     Ok(ParentTarget { parent, last, has_trailing_slash })
 }
 
@@ -904,49 +929,5 @@ pub fn check_write_policy(
     if policy == WritePolicy::Immutable {
         return Err(VfsError::Perm);
     }
-    Ok(())
-}
-
-/// Check `access(2)` / `faccessat2(2)` permissions against `inode`.
-pub fn check_access(
-    env: &dyn VfsCacheOps,
-    inode: &Arc<dyn VfsInode>,
-    mask: AccessMask,
-    uid: u32,
-    gid: u32,
-) -> Result<(), VfsError> {
-    let mask = mask.validate()?;
-    let meta = inode.stat()?;
-
-    if mask.0 == AccessMask::F_OK {
-        return Ok(());
-    }
-
-    if mask.wants_write() {
-        check_write_policy(env, &**inode, true)?;
-    }
-
-    if uid == 0 {
-        if mask.wants_exec() && inode.inode_type() != InodeType::Dir && (meta.mode & 0o111) == 0 {
-            return Err(VfsError::Acces);
-        }
-        return Ok(());
-    }
-
-    let triplet = if uid == meta.uid {
-        (meta.mode >> 6) & 0o7
-    } else if gid == meta.gid {
-        (meta.mode >> 3) & 0o7
-    } else {
-        meta.mode & 0o7
-    };
-
-    if (mask.wants_read() && (triplet & 0o4) == 0)
-        || (mask.wants_write() && (triplet & 0o2) == 0)
-        || (mask.wants_exec() && (triplet & 0o1) == 0)
-    {
-        return Err(VfsError::Acces);
-    }
-
     Ok(())
 }

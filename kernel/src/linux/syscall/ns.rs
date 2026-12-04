@@ -34,8 +34,8 @@
 //!   the ancestry traps (`-EINVAL`, `-ENOTEMPTY`) before the types, the
 //!   types before a mountpoint's `-EBUSY`.
 //! - `linkat`'s `AT_EMPTY_PATH` links the descriptor's own file, as Linux
-//!   does for a caller with `CAP_DAC_READ_SEARCH` (every process here runs
-//!   as root); a file with no links left is `-ENOENT`.
+//!   does with `CAP_DAC_READ_SEARCH` or the identical open-time credential
+//!   snapshot; a file with no links left is `-ENOENT`.
 //! - `readlinkat` takes an empty path without `AT_EMPTY_PATH`, naming the
 //!   descriptor's file (or the cwd): one that isn't a symlink is `-ENOENT`
 //!   (`-EINVAL` for any other path), decided in lumen-vfs's `readlink_at`.
@@ -107,10 +107,20 @@ fn linkat(olddirfd: Dirfd, old: UserPtr, newdirfd: Dirfd, new: UserPtr, flags: A
     let flags = flags.validate(AtFlags::AT_SYMLINK_FOLLOW | AtFlags::AT_EMPTY_PATH).map_err(VfsError::to_errno)?;
     let old = UserPath::copy_in(old, flags.has_empty_path())?;
     let new = UserPath::copy_in(new, false)?;
-    if old.is_empty() && !crate::vfs::cred::current().capable(lumen_cred::CAP_DAC_READ_SEARCH) {
-        return Err(errno::ENOENT);
-    }
-    let old_start = at::start_dir(olddirfd, &old)?;
+    let held = if old.is_empty() {
+        let Dirfd::Fd(fd) = olddirfd else {
+            return Err(errno::EBADF);
+        };
+        let file = fd.file()?;
+        let creds = crate::vfs::cred::current();
+        if !alloc::sync::Arc::ptr_eq(&file.open_creds, &creds) && !creds.capable(lumen_cred::CAP_DAC_READ_SEARCH) {
+            return Err(errno::ENOENT);
+        }
+        Some(file)
+    } else {
+        None
+    };
+    let old_start = if let Some(file) = &held { Start::from_file(file) } else { at::start_dir(olddirfd, &old)? };
     let new_start = at::start_dir(newdirfd, &new)?;
     Start::link(&old_start, &old, &new_start, &new, flags.has_symlink_follow(), flags.has_empty_path())?;
     Ok(0)

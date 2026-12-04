@@ -115,9 +115,12 @@ fn faccessat2(dirfd: Dirfd, path: UserPtr, mode: AccessMask, flags: AtFlags) -> 
     };
     let creds = crate::vfs::cred::current();
     let file = crate::vfs::cred::file(&inode.stat().map_err(VfsError::to_errno)?);
-    let access = lumen_cred::Access::new(mode.0 & 4 != 0, mode.0 & 2 != 0, mode.0 & 1 != 0);
+    let access = lumen_cred::Access::from_mask(mode.0 as u8);
     if mode.0 & 2 != 0 {
         lumen_vfs::check_write_policy(crate::vfs::tables(), inode.as_ref(), true).map_err(VfsError::to_errno)?;
+    }
+    if mode.0 & 1 != 0 && inode.inode_type() == lumen_vfs::InodeType::File && crate::vfs::cred::path(&*inode).noexec() {
+        return Err(crate::linux::errno::EACCES);
     }
     let allowed = if flags.0 & general::AT_EACCESS != 0 {
         creds.may_access(file, access)

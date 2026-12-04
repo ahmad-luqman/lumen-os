@@ -40,7 +40,7 @@ pub enum Error {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UserNs {
     Initial,
-    Child { id: u64, parent: u64 },
+    Child { id: u64, caps: Caps },
 }
 
 /// Immutable supplementary groups: the empty list uses a static slice, while
@@ -65,7 +65,6 @@ pub struct Creds {
     caps: Caps,
     securebits: u32,
     user_ns: UserNs,
-    child_caps: Option<Caps>,
 }
 
 impl Creds {
@@ -78,7 +77,6 @@ impl Creds {
             caps: Caps::ROOT,
             securebits: 0,
             user_ns: UserNs::Initial,
-            child_caps: None,
         }
     }
 
@@ -100,7 +98,6 @@ impl Creds {
             caps: Caps { permitted: grant, effective: grant, inheritable: grant, ambient: grant, bounding: grant },
             securebits: 0,
             user_ns: UserNs::Initial,
-            child_caps: None,
         })
     }
 
@@ -127,9 +124,9 @@ impl Creds {
 
     /// `capget` and `/proc/status` show child sets in a child namespace.
     pub const fn caps(&self) -> Caps {
-        match self.child_caps {
-            Some(caps) => caps,
-            None => self.caps,
+        match self.user_ns {
+            UserNs::Child { caps, .. } => caps,
+            UserNs::Initial => self.caps,
         }
     }
 
@@ -153,13 +150,12 @@ impl Creds {
 
     /// Linux v6.12 `kernel/groups.c:may_setgroups` / `setgroups`.
     /// Unmapped id arguments are EINVAL in Lumen's minimal child namespace.
+    pub fn may_setgroups(&self) -> Result<(), Error> {
+        if self.capable(CAP_SETGID) { Ok(()) } else { Err(Error::Permission) }
+    }
+
     pub fn setgroups(&self, mut groups: Vec<u32>) -> Result<Self, Error> {
-        if self.user_ns != UserNs::Initial && !groups.is_empty() {
-            return Err(Error::Invalid);
-        }
-        if !self.capable(CAP_SETGID) {
-            return Err(Error::Permission);
-        }
+        self.may_setgroups()?;
         if groups.len() > NGROUPS_MAX || groups.contains(&INVALID_ID) {
             return Err(Error::Invalid);
         }
@@ -171,17 +167,19 @@ impl Creds {
 
     /// Pure portion of `create_user_ns` / `check_unshare_flags` (Linux v6.12
     /// `kernel/user_namespace.c`, `kernel/fork.c`). Callers also validate clone
-    /// flags. Child capability sets are cosmetic: `capable` always refuses them.
-    pub fn new_user_namespace(&self, id: u64, threaded: bool, chrooted: bool) -> Result<Self, Error> {
+    /// flags; only unshare passes the thread-group check, clone passes false.
+    /// S2 supplies current_chrooted when chroot exists. Child capability sets
+    /// are cosmetic: `capable` always refuses them.
+    pub fn new_user_namespace(&self, id: u64, threaded: bool) -> Result<Self, Error> {
         if threaded || id == 0 {
             return Err(Error::Invalid);
         }
-        if chrooted || self.user_ns != UserNs::Initial {
+        if self.user_ns != UserNs::Initial {
             return Err(Error::Permission);
         }
         let mut new = self.clone();
-        new.user_ns = UserNs::Child { id, parent: 0 };
-        new.child_caps = Some(Caps::ROOT);
+        new.user_ns = UserNs::Child { id, caps: Caps::ROOT };
+        new.securebits = 0;
         Ok(new)
     }
 
@@ -197,6 +195,18 @@ impl Creds {
     }
 
     fn caps_mut(&mut self) -> &mut Caps {
-        self.child_caps.as_mut().unwrap_or(&mut self.caps)
+        match &mut self.user_ns {
+            UserNs::Initial => &mut self.caps,
+            UserNs::Child { caps, .. } => caps,
+        }
+    }
+}
+
+impl UserNs {
+    pub const fn id(self) -> u64 {
+        match self {
+            Self::Initial => 0,
+            Self::Child { id, .. } => id,
+        }
     }
 }

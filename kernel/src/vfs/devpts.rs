@@ -315,14 +315,21 @@ impl VfsInode for PtyInode {
         Ok(())
     }
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let creds = crate::vfs::cred::current();
         let mut meta = self.meta.lock();
+        let mode = creds.mode_after_chown(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: meta.inode_type == InodeType::Dir,
+        });
         if let Some(uid) = uid {
             meta.uid = uid;
         }
         if let Some(gid) = gid {
             meta.gid = gid;
         }
-        meta.mode = lumen_vfs::mode_after_chown(meta.inode_type, meta.mode);
+        meta.mode = mode;
         meta.ctime = crate::time::realtime_timespec();
         Ok(())
     }

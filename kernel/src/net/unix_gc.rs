@@ -5,10 +5,10 @@
 //! - **In-flight cap (`too_many_unix_fds`, Linux v6.12 `net/unix/af_unix.c:1836-1843`,
 //!   `unix_attach_fds` `net/unix/af_unix.c:1845-1856`):**
 //!   `TOTAL_INFLIGHT` counts every queued descriptor (of any file kind).
-//!   Lumen choices (ARCHITECTURE section 10): a single global count (one uid,
-//!   shared by users), with `CAP_SYS_ADMIN`/`CAP_SYS_RESOURCE` exemptions,
+//!   The limit counts the sender's real uid across sockets, with
+//!   `CAP_SYS_ADMIN`/`CAP_SYS_RESOURCE` exemptions,
 //!   checked in `sendmsg` before socket locks, running one synchronous
-//!   collection before refusing with `-ETOOMANYREFS` if `TOTAL_INFLIGHT` still
+//!   collection before refusing with `-ETOOMANYREFS` if the user's count still
 //!   exceeds soft `RLIMIT_NOFILE`.
 //! - **Non-recursive deferred release:** closing or purging an `AF_UNIX` socket
 //!   moves drained `InFlightFile`s onto the current thread's [`DeferredRelease`]
@@ -34,6 +34,20 @@ use crate::net::sock::InFlightFile;
 use crate::net::unix::{PurgeBatch, UnixSocket};
 use crate::sched;
 use crate::sync::{SleepMutex, SleepMutexGuard, SpinLock};
+
+/// Per-real-uid counters; the weak registry never retains an inactive user's counter.
+/// This sleeping leaf is acquired only before socket locks and UNIX_INFLIGHT.
+static USER_INFLIGHT: SleepMutex<Vec<(u32, Weak<AtomicUsize>)>> = SleepMutex::new(Vec::new());
+pub(super) fn user_counter(uid: u32) -> Arc<AtomicUsize> {
+    let mut users = USER_INFLIGHT.lock();
+    users.retain(|(_, count)| count.strong_count() != 0);
+    if let Some(count) = users.iter().find(|(id, _)| *id == uid).and_then(|(_, count)| count.upgrade()) {
+        return count;
+    }
+    let count = Arc::new(AtomicUsize::new(0));
+    users.push((uid, Arc::downgrade(&count)));
+    count
+}
 
 /// Writer-preferring admission gate above every AF_UNIX Lock 0. Only the
 /// collector (serialized by UNIX_GC) closes admission. Existing operations
@@ -311,6 +325,7 @@ impl InFlightRegistry {
     }
 
     fn register_one(&mut self, file: &InFlightFile) -> bool {
+        file.queued_for_user(true);
         self.total_fds += 1;
         let kf = file.file();
         let Some(unix) = kf.sock().and_then(|s| s.as_unix()) else {
@@ -340,6 +355,7 @@ impl InFlightRegistry {
     }
 
     fn unregister_one(&mut self, file: &InFlightFile) -> bool {
+        file.queued_for_user(false);
         debug_assert!(self.total_fds > 0, "UNIX_INFLIGHT total_fds underflow");
         self.total_fds -= 1;
         let kf = file.file();
@@ -408,6 +424,7 @@ impl DeferredRelease {
 }
 
 /// Current total queued `SCM_RIGHTS` descriptors across all `AF_UNIX` sockets.
+#[cfg(feature = "ktest")]
 pub fn total_inflight() -> usize {
     TOTAL_INFLIGHT.load(Ordering::Acquire)
 }
@@ -573,19 +590,20 @@ fn bump_gc_seq() {
 /// lock in `sendmsg`.
 ///
 /// Lumen choices (ARCHITECTURE sections 8 and 10): checked before peer/socket
-/// state checks; uses a single global `TOTAL_INFLIGHT` count (one uid, 0);
+/// state checks; counts queued rights per sender's real uid;
 /// honours `CAP_SYS_ADMIN`/`CAP_SYS_RESOURCE` exemptions;
-/// runs any sticky `GC_PENDING` work first; and when `TOTAL_INFLIGHT` exceeds
+/// runs any sticky `GC_PENDING` work first; and when the user's count exceeds
 /// soft `RLIMIT_NOFILE`, completes a synchronous collection (with an exclusive
 /// final walk if traffic exhausts `MAX_GC_RESTARTS`) before refusing with
 /// `-ETOOMANYREFS` if the count still exceeds the limit.
 pub fn check_inflight_cap() -> Result<(), u32> {
-    let c = process::current_process().creds();
+    let c = crate::vfs::cred::current();
     let exempt = c.capable(lumen_cred::CAP_SYS_RESOURCE) || c.capable(lumen_cred::CAP_SYS_ADMIN);
+    let count = user_counter(c.uids().real);
     let limit = process::current_process().nofile_soft();
-    if !exempt && total_inflight() > limit {
+    if !exempt && count.load(Ordering::Acquire) > limit {
         collect_sync();
-        return if total_inflight() > process::current_process().nofile_soft() {
+        return if count.load(Ordering::Acquire) > process::current_process().nofile_soft() {
             Err(errno::ETOOMANYREFS)
         } else {
             Ok(())
@@ -1607,6 +1625,22 @@ mod ktests {
             }
             kassert_eq!(send_fds(sv[0], &[p[1] as i32], base), neg(errno::ETOOMANYREFS));
             kassert_eq!(total_inflight(), 9);
+
+            // Other real uids are not charged for these nine queued rights;
+            // each capability independently exempts the original sender.
+            let original_creds = proc.creds();
+            proc.update_creds(|_| Ok((lumen_cred::Creds::sandbox(1001, 1001, 0).unwrap(), ())))
+                .map_err(|_| "other uid")?;
+            kassert_eq!(check_inflight_cap(), Ok(()));
+            for cap in [lumen_cred::CAP_SYS_RESOURCE, lumen_cred::CAP_SYS_ADMIN] {
+                let mut effective = original_creds.caps().effective;
+                effective |= 1 << cap;
+                let privileged = original_creds.capset(effective, original_creds.caps().permitted, 0).unwrap();
+                proc.update_creds(|_| Ok((privileged.clone(), ()))).map_err(|_| "exemption")?;
+                kassert_eq!(check_inflight_cap(), Ok(()));
+            }
+            proc.update_creds(|_| Ok(((*original_creds).clone(), ()))).map_err(|_| "restore sender")?;
+            kassert_eq!(check_inflight_cap(), Err(errno::ETOOMANYREFS));
 
             // Regular send without SCM_RIGHTS still succeeds past the in-flight cap.
             copy_to_user(base + 64, b"ok").map_err(|_| "copy ok")?;

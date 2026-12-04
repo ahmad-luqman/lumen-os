@@ -477,6 +477,7 @@ impl ProcKind {
     /// writable sysctls, `comm`, and `uid_map`/`gid_map` `0644`, other files `0444`.
     pub const fn mode(self) -> u16 {
         match self {
+            Self::PidFdDir(_) => 0o500,
             Self::LocalPortRange
             | Self::InotifyLimit(_)
             | Self::PidComm(_)
@@ -798,7 +799,7 @@ mod tests {
             (ProcKind::PidStatus(p), InodeType::File, 0o444),
             (ProcKind::PidComm(p), InodeType::File, 0o644),
             (ProcKind::PidLimits(p), InodeType::File, 0o444),
-            (ProcKind::PidFdDir(p), InodeType::Dir, 0o555),
+            (ProcKind::PidFdDir(p), InodeType::Dir, 0o500),
             (ProcKind::PidMounts(p), InodeType::File, 0o444),
             (ProcKind::PidUidMap(p), InodeType::File, 0o644),
             (ProcKind::PidGidMap(p), InodeType::File, 0o644),

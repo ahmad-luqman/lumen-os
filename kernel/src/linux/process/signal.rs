@@ -191,11 +191,16 @@ impl Rlimits {
     ///
     /// Enforces `hard <= MAX_FDS` (`EPERM`, matching Linux's `sysctl_nr_open`
     /// ceiling) on `RLIMIT_NOFILE` writes and refuses raising the hard limit
-    /// unless `is_root` (`CAP_SYS_RESOURCE`, `EPERM`).
-    pub(super) fn exchange(&mut self, kind: RlimitKind, new: Option<Rlimit>, is_root: bool) -> Result<Rlimit, u32> {
+    /// unless `can_raise_limit` (`CAP_SYS_RESOURCE`, `EPERM`).
+    pub(super) fn exchange(
+        &mut self,
+        kind: RlimitKind,
+        new: Option<Rlimit>,
+        can_raise_limit: bool,
+    ) -> Result<Rlimit, u32> {
         let old = self.slots[kind.index()];
         if let Some(new) = new {
-            if !is_root && new.hard > old.hard {
+            if !can_raise_limit && new.hard > old.hard {
                 return Err(errno::EPERM);
             }
             if kind == RlimitKind::Nofile && new.hard > lumen_vfs::MAX_FDS as u64 {

@@ -96,7 +96,7 @@ pub(super) fn sys_set_robust_list(head: UserPtr, len: u64) -> u64 {
 }
 
 /// `get_robust_list(pid, head_ptr, len_ptr)` (274): pid zero selects the caller.
-/// Every Lumen process is root (Linux: `ptrace_may_access`), so any live tid is allowed.
+/// Other tasks require `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)`.
 pub(super) fn sys_get_robust_list(pid: i32, head_ptr: UserPtr, len_ptr: UserPtr) -> u64 {
     finish((|| {
         let thread = if pid == 0 {

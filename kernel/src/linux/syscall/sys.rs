@@ -35,10 +35,7 @@ pub(super) fn sys_sched_setaffinity(tid: i32, len: u32, mask: UserPtr) -> u64 {
             if tid == 0 { caller.clone() } else { process::lookup_task_process(tid as u32).ok_or(errno::ESRCH)? };
         let c = caller.creds();
         let t = target.creds();
-        if c.uids().effective != t.uids().real
-            && c.uids().effective != t.uids().effective
-            && !c.capable(lumen_cred::CAP_SYS_NICE)
-        {
+        if !c.may_renice(&t) {
             return Err(errno::EPERM);
         }
         thread(tid)?.set_affinity(u64::from_ne_bytes(bytes)).map_err(|_| errno::EINVAL)?;
@@ -332,7 +329,7 @@ pub(super) fn sys_setfsgid(gid: u32) -> u64 {
 }
 
 fn write_res_ids(r: UserPtr, e: UserPtr, s: UserPtr, uid: bool) -> Result<u64, u32> {
-    let creds = process::current_process().creds();
+    let creds = crate::vfs::cred::current();
     let ids = if uid { creds.uids() } else { creds.gids() };
     for (ptr, id) in [r, e, s].into_iter().zip([ids.real, ids.effective, ids.saved]) {
         user::copy_to_user(ptr.addr(), &creds.visible_id(id).to_ne_bytes()).map_err(|_| errno::EFAULT)?;

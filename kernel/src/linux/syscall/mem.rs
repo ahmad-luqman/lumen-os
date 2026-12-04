@@ -332,11 +332,10 @@ fn memlock_limit() -> u64 {
 
 /// Like Linux v6.12 can_do_mlock
 /// and mlock_future_ok, capability bypasses both zero-limit EPERM and the
-/// byte limit for current/future locks. Keep the stored limit separate so
-/// introducing credentials only requires replacing this capability decision.
+/// byte limit for current/future locks; the stored limit remains unchanged.
 fn effective_memlock_limit() -> u64 {
     let soft = memlock_limit();
-    let capable_ipc_lock = current_process().creds().capable(lumen_cred::CAP_IPC_LOCK);
+    let capable_ipc_lock = crate::vfs::cred::current().capable(lumen_cred::CAP_IPC_LOCK);
     if capable_ipc_lock { u64::MAX } else { soft }
 }
 
@@ -431,6 +430,8 @@ fn memfd_create(name: UserPtr, flags: u32) -> Result<u64, u32> {
     };
     let cloexec = flags & general::MFD_CLOEXEC != 0;
     let inode = tmpfs::new_memfd(&name, sealing).map_err(|e| e.to_errno())?;
+    crate::vfs::cred::init_owner(&*inode, lumen_cred::File { uid: 0, gid: 0, mode: 0, directory: true })
+        .map_err(|e| e.to_errno())?;
     let file = KernelFile::new_memfd(inode).map_err(|e| e.to_errno())?;
     let fd = slot.install(file, cloexec);
     Ok(fd as u64)

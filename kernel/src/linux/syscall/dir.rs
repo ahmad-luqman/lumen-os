@@ -324,8 +324,7 @@ fn set_cwd(guard: OpenGuard, fallback: impl FnOnce() -> Arc<[u8]>) -> Result<u64
 /// relative, following a final symlink) becomes the working directory, so
 /// relative paths and `getcwd` start there. `-ENOTDIR` if it isn't a
 /// directory (or a component isn't), `-ENOENT`, `-EFAULT`, `-ENAMETOOLONG`
-/// as for any path. Processes run as root, so search permission on it is
-/// never refused.
+/// as for any path; the final directory also requires search permission.
 ///
 /// The path kept for `/proc/<pid>/fd` is computed from the directory's
 /// inode ([`set_cwd`]).

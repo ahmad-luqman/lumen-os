@@ -31,7 +31,7 @@ use lumen_vfs::nlink::NlinkBounds;
 use lumen_vfs::page;
 use lumen_vfs::{
     AdvisoryLocks, DevId, DirEntry, FileSystem, Ino, InodeType, Metadata, RenameFlags, SetTime, Timespec, VfsError,
-    VfsInode, mode_after_chown, next_detached_ino, next_lock_id,
+    VfsInode, next_detached_ino, next_lock_id,
 };
 
 use log::{debug, error, warn};
@@ -1846,6 +1846,39 @@ impl Ext4Inode {
         Ok(offset + n as u64)
     }
 
+    fn set_mode_locked(&self, meta: &mut Ext4InodeMeta, mode: u16) -> Result<(), VfsError> {
+        if !self.is_detached() && meta.nlink == 0 {
+            return Err(VfsError::NoEnt);
+        }
+        let mut times = meta.times;
+        times.set_ctime(self.shared.now());
+        let perm = mode & 0o7777;
+        if !self.is_detached() {
+            let inner = self.shared.state.lock();
+            let mut disk = Inode::read(&inner.ext4, self.disk_inode_index()).map_err(map_ext4_err)?;
+            disk.set_mode(InodeMode::from_bits_retain((self.inode_type.to_mode_bits() as u16) | perm))
+                .map_err(map_ext4_err)?;
+            times.store_ctime(&mut disk);
+            disk.write(&inner.ext4).map_err(map_ext4_err)?;
+        }
+        meta.mode = perm;
+        meta.times = times;
+        Ok(())
+    }
+
+    fn remove_privs_locked(&self, meta: &mut Ext4InodeMeta) -> Result<(), VfsError> {
+        let mode = super::cred::current().mode_after_write(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: false,
+        });
+        if mode != meta.mode {
+            self.set_mode_locked(meta, mode)?;
+        }
+        Ok(())
+    }
+
     /// WritePos::At uses its offset; Append selects EOF under meta (Lock 4).
     /// Extend selects max(EOF, start) and clips to end under the same lock.
     /// Returns where the write began and how much was written.
@@ -1868,9 +1901,6 @@ impl Ext4Inode {
             page_cache::maybe_reclaim_ext4_pages();
         }
 
-        if !buf.is_empty() {
-            super::cred::remove_privs(self)?;
-        }
         let mut meta = self.meta.lock();
         let detached = self.is_detached();
         if !detached && meta.nlink == 0 {
@@ -1894,7 +1924,6 @@ impl Ext4Inode {
         if buf.is_empty() {
             return Ok((offset, 0));
         }
-        let mut pages = self.pages.lock();
         let old_size = meta.size;
 
         // Past the largest file the filesystem can map, write what fits (a
@@ -1903,6 +1932,8 @@ impl Ext4Inode {
         if offset >= max {
             return Err(VfsError::FBig);
         }
+        self.remove_privs_locked(&mut meta)?;
+        let mut pages = self.pages.lock();
         let buf = &buf[..buf.len().min(usize::try_from(max - offset).unwrap_or(usize::MAX))];
         // A new page a write covers only part of starts as the disk's bytes
         // (below the old size) of a linked file, else as zeros. (A write
@@ -5263,23 +5294,23 @@ impl VfsInode for Ext4Inode {
     }
 
     fn truncate(&self, new_size: u64) -> Result<(), VfsError> {
-        super::cred::remove_privs(self)?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }
         if self.inode_type != InodeType::File {
             return Err(VfsError::Inval);
         }
-        if new_size > self.shared.max_file_size {
-            return Err(VfsError::FBig);
-        }
         let op = self.writable_op("truncate")?;
+        if new_size > self.shared.max_file_size {
+            return op.end(Err(VfsError::FBig));
+        }
         op.end((|| -> Result<_, VfsError> {
             let mut meta = self.meta.lock();
             let detached = self.is_detached();
             if !detached && meta.nlink == 0 {
                 return Err(VfsError::NoEnt);
             }
+            self.remove_privs_locked(&mut meta)?;
             let mut pages = self.pages.lock();
             let old_size = meta.size;
 
@@ -5345,29 +5376,12 @@ impl VfsInode for Ext4Inode {
 
     fn set_mode(&self, mode: u16) -> Result<(), VfsError> {
         let op = self.writable_op("chmod")?;
-        op.end((|| -> Result<_, VfsError> {
-            let mut meta = self.meta.lock();
-            if !self.is_detached() && meta.nlink == 0 {
-                return Err(VfsError::NoEnt);
-            }
-            let mut times = meta.times;
-            times.set_ctime(self.shared.now());
-            let perm = mode & 0o7777;
-            if !self.is_detached() {
-                let inner = self.shared.state.lock();
-                let mut disk = Inode::read(&inner.ext4, self.disk_inode_index()).map_err(map_ext4_err)?;
-                let full_mode = (self.inode_type.to_mode_bits() as u16) | perm;
-                disk.set_mode(InodeMode::from_bits_retain(full_mode)).map_err(map_ext4_err)?;
-                times.store_ctime(&mut disk);
-                disk.write(&inner.ext4).map_err(map_ext4_err)?;
-            }
-            meta.mode = perm;
-            meta.times = times;
-            Ok(())
-        })())
+        let result = self.set_mode_locked(&mut self.meta.lock(), mode);
+        op.end(result)
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let creds = crate::vfs::cred::current();
         let op = self.writable_op("chown")?;
         op.end((|| -> Result<_, VfsError> {
             let mut meta = self.meta.lock();
@@ -5380,7 +5394,12 @@ impl VfsInode for Ext4Inode {
             let new_gid = gid.unwrap_or(meta.gid);
             // The set-id bits a chown drops, in the same hold and disk write as
             // the owner (`VfsInode::set_owner`'s contract).
-            let new_mode = mode_after_chown(self.inode_type, meta.mode);
+            let new_mode = creds.mode_after_chown(lumen_cred::File {
+                uid: meta.uid,
+                gid: meta.gid,
+                mode: meta.mode,
+                directory: self.inode_type == InodeType::Dir,
+            });
             if !self.is_detached() {
                 let inner = self.shared.state.lock();
                 let mut disk = Inode::read(&inner.ext4, self.disk_inode_index()).map_err(map_ext4_err)?;

@@ -94,14 +94,6 @@ fn dir_entry(kind: ProcKind, name: impl Into<Vec<u8>>) -> Listed {
     (kind.ino(), kind.inode_type(), name.into())
 }
 
-/// Whether the process (and, for an fd link, its fd) `kind` shows still
-/// exists. The fixed nodes and shared `InitNetNs` always do; `PidNsNet` stays
-/// visible for `lstat`/lookup/readdir while the pid exists (even as a zombie),
-/// while `readlink` and `resolve_magic_link` check `has_namespaces`.
-fn is_live(kind: ProcKind) -> bool {
-    kind.is_live(process::has_pid, |p, fd| process::process_fd_target(p, fd.get()).is_some())
-}
-
 /// Fixed entries under `/proc/<pid>` (excluding `.` and `..`), shared by
 /// `lookup` and `readdir`.
 type PidDirEntry = (&'static [u8], fn(u32) -> ProcKind);
@@ -298,10 +290,6 @@ impl ProcfsShared {
         drop((deferred_node, deferred_proc));
         res
     }
-
-    fn spawn_uncached(self: &Arc<Self>, kind: ProcKind) -> Arc<ProcfsInode> {
-        self.new_inode(kind, Weak::new())
-    }
 }
 
 /// Pseudo-filesystem mounted at `/proc` (`0:4`).
@@ -357,7 +345,6 @@ pub struct ProcfsInode {
     ctime: Timespec,
     fs: Weak<ProcfsShared>,
     process: Weak<process::Process>,
-    initial_user_ns: bool,
     open_count: AtomicU32,
     locks: SleepMutex<AdvisoryLocks>,
 }
@@ -559,32 +546,29 @@ impl ProcfsInode {
             kind,
             ctime,
             fs,
-            initial_user_ns: process.upgrade().is_none_or(|p| p.creds().user_ns() == lumen_cred::UserNs::Initial),
             process,
             open_count: AtomicU32::new(0),
             locks: SleepMutex::new(AdvisoryLocks::new()),
         })
     }
 
-    fn check_ptrace(&self) -> Result<(), VfsError> {
-        let pid = match self.kind {
-            ProcKind::PidExe(p)
-            | ProcKind::PidMaps(p)
-            | ProcKind::PidNsUser(p)
-            | ProcKind::PidNsMnt(p)
-            | ProcKind::PidNsNet(p)
-            | ProcKind::PidFdLink(p, _) => p,
-            _ => return Ok(()),
-        };
-        let Some(target) = process::lookup(pid) else {
-            return Ok(());
-        };
+    fn check_ptrace(&self) -> Result<Option<Arc<process::Process>>, VfsError> {
+        match self.kind {
+            ProcKind::PidExe(_)
+            | ProcKind::PidMaps(_)
+            | ProcKind::PidNsUser(_)
+            | ProcKind::PidNsMnt(_)
+            | ProcKind::PidNsNet(_)
+            | ProcKind::PidFdLink(_, _) => {}
+            _ => return Ok(None),
+        }
+        let target = bound(&self.process)?;
         if let Some(caller) = process::try_current_thread()
             && !caller.process().ptrace_may_access(&target, lumen_cred::PtraceMode::Fs)
         {
             return Err(VfsError::Acces);
         }
-        Ok(())
+        Ok(Some(target))
     }
 
     fn same_process(&self, target: &Arc<process::Process>) -> bool {
@@ -609,7 +593,7 @@ impl ProcfsInode {
             | ProcKind::PidNsUser(_)
             | ProcKind::PidNsMnt(_)
             | ProcKind::PidStatm(_) => bound(&self.process).is_ok(),
-            ProcKind::PidFdLink(_, _) => is_live(self.kind),
+            ProcKind::PidFdLink(_, fd) => bound(&self.process).ok().is_some_and(|p| p.fd_target(fd.get()).is_some()),
             ProcKind::Root
             | ProcKind::Sys
             | ProcKind::SysNet
@@ -719,14 +703,13 @@ impl ProcfsInode {
                 },
                 Snapshot,
             ),
-            // Linux pins the user namespace at open (`proc_id_map_open`), so an
-            // already-opened `/proc/<pid>/{uid_map,gid_map}` stays readable
-            // after the process is reaped (lookup still requires an active process).
+            // proc_id_map_open pins the current namespace at open. Inode creation
+            // does not snapshot it: a later open after unshare sees the new one.
             ProcKind::PidUidMap(_) | ProcKind::PidGidMap(_) => {
-                if self.initial_user_ns {
-                    (|_, _| try_bytes(INIT_ID_MAP), Snapshot)
-                } else {
-                    (|_, _| Ok(Vec::new()), Snapshot)
+                match self.process.upgrade().map(|p| p.creds().user_ns()) {
+                    Some(lumen_cred::UserNs::Initial) => (|_, _| try_bytes(INIT_ID_MAP), Snapshot),
+                    Some(_) => (|_, _| Ok(Vec::new()), Snapshot),
+                    None => (|_, _| Err(VfsError::Srch), Snapshot),
                 }
             }
             ProcKind::PidSetgroups(_) => (|_, _| try_bytes(b"deny\n"), Snapshot),
@@ -961,26 +944,24 @@ impl VfsInode for ProcfsInode {
     fn resolve_magic_link(&self) -> Option<Result<Arc<dyn VfsInode>, VfsError>> {
         #[cfg(feature = "ktest")]
         ASKED_MAGIC.fetch_add(1, Ordering::Relaxed);
-        if let Err(error) = self.check_ptrace() {
-            return Some(Err(error));
-        }
+        let target = match self.check_ptrace() {
+            Ok(target) => target,
+            Err(error) => return Some(Err(error)),
+        };
         match self.kind {
-            ProcKind::PidNsUser(pid) => Some(namespace_for(pid)),
+            ProcKind::PidNsUser(_) => Some(namespace_for(target.as_ref().expect("checked namespace"))),
             ProcKind::PidNsMnt(_) => Some(Ok(init_mnt_ns() as Arc<dyn VfsInode>)),
             // Exe has only a stored path, not a held inode. Let readlink feed
             // that path into the caller's existing MAX_SYMLINK_DEPTH budget.
             // This also bounds cycles through another exe, fd, or ordinary link.
             ProcKind::PidExe(_) => None,
-            ProcKind::PidFdLink(pid, fd) => {
-                Some(process::process_fd_target(pid, fd.get()).and_then(|(inode, _)| inode).ok_or(VfsError::NoEnt))
-            }
-            ProcKind::PidNsNet(pid) => {
-                // Linux v6.12 `fs/proc/namespaces.c::proc_ns_get_link`:
-                // missing/reaped task -> `-EACCES`, zombie (`nsproxy == NULL`)
-                // -> `-ENOENT`. Never falls back to text `readlink()`.
-                if !Self::pid_exists(pid) {
-                    Some(Err(VfsError::Acces))
-                } else if !process::has_namespaces(pid) {
+            ProcKind::PidFdLink(_, fd) => Some(
+                target.as_ref().and_then(|p| p.fd_target(fd.get())).and_then(|(inode, _)| inode).ok_or(VfsError::NoEnt),
+            ),
+            ProcKind::PidNsNet(_) => {
+                // The checked process is pinned; a zombie has no namespaces.
+                // Never fall back to text readlink or look up this pid again.
+                if !process::has_namespaces(target.as_ref().expect("checked namespace")) {
                     Some(Err(VfsError::NoEnt))
                 } else {
                     Some(Ok(init_net_ns() as Arc<dyn VfsInode>))
@@ -1010,7 +991,10 @@ impl VfsInode for ProcfsInode {
             return Err(VfsError::NoEnt);
         }
         let itype = self.inode_type();
-        let owner = self.process.upgrade().map(|p| p.creds());
+        let owner = self.process.upgrade().and_then(|p| {
+            let creds = p.creds();
+            (p.dumpable.load(Ordering::Acquire) == 1).then_some(creds)
+        });
         Ok(Metadata {
             dev: self.dev,
             ino: self.ino(),
@@ -1099,10 +1083,10 @@ impl VfsInode for ProcfsInode {
                     b".." => Ok(fs.get_or_insert_pid(ProcKind::PidDir(pid), &proc)? as Arc<dyn VfsInode>),
                     other => {
                         let fd = ProcFd::parse(other).ok_or(VfsError::NoEnt)?;
-                        if process::process_fd_target(pid, fd.get()).is_none() {
+                        if proc.fd_target(fd.get()).is_none() {
                             return Err(VfsError::NoEnt);
                         }
-                        Ok(fs.spawn_uncached(ProcKind::PidFdLink(pid, fd)) as Arc<dyn VfsInode>)
+                        Ok(fs.new_inode(ProcKind::PidFdLink(pid, fd), Arc::downgrade(&proc)) as Arc<dyn VfsInode>)
                     }
                 }
             }
@@ -1113,25 +1097,24 @@ impl VfsInode for ProcfsInode {
     lumen_vfs::fixed_namespace_ops!();
 
     fn readlink(&self) -> Result<Vec<u8>, VfsError> {
-        self.check_ptrace()?;
+        let target = self.check_ptrace()?;
         match self.kind {
-            ProcKind::PidNsUser(pid) => Ok(format!("user:[{}]", namespace_for(pid)?.ino()).into_bytes()),
+            ProcKind::PidNsUser(_) => {
+                Ok(format!("user:[{}]", namespace_for(target.as_ref().expect("checked namespace"))?.ino()).into_bytes())
+            }
             ProcKind::PidNsMnt(_) => Ok(b"mnt:[4026531841]".to_vec()),
             // A kernel thread (the shell) has no pid: `/proc/self` dangles.
             ProcKind::SelfLink => Ok(format!("{}", process::try_current_pid().ok_or(VfsError::NoEnt)?).into_bytes()),
             // No path recorded (a process not loaded from the VFS): no target,
             // the same answer `resolve_magic_link` gives.
-            ProcKind::PidExe(pid) => process::process_exe_path(pid).map(|path| path.to_vec()).ok_or(VfsError::NoEnt),
-            ProcKind::PidFdLink(pid, fd) => {
-                process::process_fd_target(pid, fd.get()).map(|(_, path)| path).ok_or(VfsError::NoEnt)
+            ProcKind::PidExe(_) => {
+                target.as_ref().and_then(|p| p.exe_path()).map(|path| path.to_vec()).ok_or(VfsError::NoEnt)
             }
-            ProcKind::PidNsNet(pid) => {
-                // Linux v6.12 `fs/proc/namespaces.c::proc_ns_readlink`:
-                // missing/reaped task -> `-EACCES`, zombie (`nsproxy == NULL`)
-                // -> `-ENOENT`.
-                if !Self::pid_exists(pid) {
-                    Err(VfsError::Acces)
-                } else if !process::has_namespaces(pid) {
+            ProcKind::PidFdLink(_, fd) => {
+                target.as_ref().and_then(|p| p.fd_target(fd.get())).map(|(_, path)| path).ok_or(VfsError::NoEnt)
+            }
+            ProcKind::PidNsNet(_) => {
+                if !process::has_namespaces(target.as_ref().expect("checked namespace")) {
                     Err(VfsError::NoEnt)
                 } else {
                     Ok(INIT_NET_NS_NAME.to_vec())
@@ -2067,6 +2050,7 @@ crate::ktest!(
             ns_dir: Arc<dyn VfsInode>,
             ns_net: Arc<dyn VfsInode>,
             init_ns: Arc<dyn VfsInode>,
+            maps: [ReadSequence; 2],
         }
 
         process::in_test_process(move |_| {
@@ -2084,7 +2068,11 @@ crate::ktest!(
                     let init_ns = held("/ns/net", follow)?;
                     kassert!(matches!(ns_net.resolve_magic_link(), Some(Ok(n)) if Arc::ptr_eq(&n, &init_ns)));
                     kassert_eq!(ns_net.readlink(), Ok(INIT_NET_NS_NAME.to_vec()));
-                    Ok(HeldNodes { pid_dir, uid_map, gid_map, ns_dir, ns_net, init_ns })
+                    let maps = [
+                        read_sequence_for(&*uid_map).ok_or("uid sequence")?,
+                        read_sequence_for(&*gid_map).ok_or("gid sequence")?,
+                    ];
+                    Ok(HeldNodes { pid_dir, uid_map, gid_map, ns_dir, ns_net, init_ns, maps })
                 },
                 |child_pid, held| {
                     // Unreaped zombie: process is still in `/proc`; `uid_map`/`gid_map`/`ns`
@@ -2093,9 +2081,9 @@ crate::ktest!(
                     kassert!(held.pid_dir.stat().is_ok());
                     kassert!(held.ns_dir.stat().is_ok());
                     let mut buf = [0u8; 64];
-                    for map in [&held.uid_map, &held.gid_map] {
+                    for (map, seq) in [&held.uid_map, &held.gid_map].into_iter().zip(&held.maps) {
                         kassert!(map.stat().is_ok());
-                        let n = map.read_at(0, &mut buf).map_err(|_| "zombie read id_map")?;
+                        let n = seq.read(0, &mut buf).map_err(|_| "zombie read id_map")?;
                         kassert_eq!(&buf[..n], INIT_ID_MAP);
                         kassert_eq!(map.write_at(0, b"0 0 1\n"), Err(VfsError::Perm));
                     }
@@ -2136,12 +2124,12 @@ crate::ktest!(
                     kassert_eq!(held.pid_dir.stat().err(), Some(VfsError::NoEnt));
                     kassert_eq!(held.pid_dir.lookup(b"uid_map").err(), Some(VfsError::NoEnt));
                     kassert_eq!(held.pid_dir.readdir(0, &mut entries, 16).err(), Some(VfsError::NoEnt));
-                    for map in [&held.uid_map, &held.gid_map] {
+                    for (map, seq) in [&held.uid_map, &held.gid_map].into_iter().zip(&held.maps) {
                         kassert_eq!(map.stat().err(), Some(VfsError::NoEnt));
                         // Linux pins the user namespace at open (`proc_id_map_open`),
                         // so reads and writes on a held uid_map/gid_map past reap
                         // still return `INIT_ID_MAP` and `-EPERM` respectively.
-                        let n = map.read_at(0, &mut buf).map_err(|_| "reaped read id_map")?;
+                        let n = seq.read(0, &mut buf).map_err(|_| "reaped read id_map")?;
                         kassert_eq!(&buf[..n], INIT_ID_MAP);
                         kassert_eq!(map.write_at(0, b"0 0 1\n").err(), Some(VfsError::Perm));
                         kassert_eq!(map.truncate(0).err(), Some(VfsError::NoEnt));
@@ -2151,8 +2139,8 @@ crate::ktest!(
                     kassert_eq!(held.ns_dir.lookup(b"net").err(), Some(VfsError::NoEnt));
                     kassert_eq!(held.ns_dir.readdir(0, &mut entries, 16).err(), Some(VfsError::NoEnt));
                     kassert_eq!(held.ns_net.stat().err(), Some(VfsError::NoEnt));
-                    kassert_eq!(held.ns_net.readlink().err(), Some(VfsError::Acces));
-                    kassert!(matches!(held.ns_net.resolve_magic_link(), Some(Err(VfsError::Acces))));
+                    kassert_eq!(held.ns_net.readlink().err(), Some(VfsError::Srch));
+                    kassert!(matches!(held.ns_net.resolve_magic_link(), Some(Err(VfsError::Srch))));
                     // Shared `InitNetNs` target stays live after reap too.
                     kassert_eq!(held.init_ns.stat().map(|st| (st.dev, st.ino)), Ok((DevId::NSFS, INO_INIT_NET_NS)));
                     Ok(())
@@ -2849,12 +2837,8 @@ pub(crate) fn user_namespace_id(inode: &dyn VfsInode) -> Option<u64> {
     let inode = inode.as_any()?.downcast_ref::<ProcfsInode>()?;
     if let ProcKind::UserNs(id) = inode.kind { Some(id) } else { None }
 }
-fn namespace_for(pid: u32) -> Result<Arc<dyn VfsInode>, VfsError> {
-    let p = process::lookup(pid).ok_or(VfsError::Acces)?;
-    let id = match p.creds().user_ns() {
-        lumen_cred::UserNs::Initial => 0,
-        lumen_cred::UserNs::Child { id, .. } => id,
-    };
+fn namespace_for(p: &process::Process) -> Result<Arc<dyn VfsInode>, VfsError> {
+    let id = p.creds().user_ns().id();
     static NAMESPACES: SleepMutex<alloc::collections::BTreeMap<u64, Weak<ProcfsInode>>> =
         SleepMutex::new(alloc::collections::BTreeMap::new());
     let mut namespaces = NAMESPACES.lock();
@@ -2885,3 +2869,56 @@ pub(crate) fn check_access(inode: &dyn VfsInode) -> Result<(), VfsError> {
     }
     Ok(())
 }
+
+crate::ktest!(
+    fn credentials_procfs_bound_ptrace_maps_fd_and_live_namespace() {
+        use crate::{kassert, kassert_eq};
+        use lumen_cred::*;
+        fn resolve_stable(path: &str) -> Result<Arc<dyn VfsInode>, &'static str> {
+            lumen_vfs::resolve_path(
+                super::tables(),
+                None,
+                path.as_bytes(),
+                lumen_vfs::ResolveFlags { follow_final: false, empty_path: false, require_dir: false },
+            )
+            .map(|p| p.inode)
+            .map_err(|_| "proc path")
+        }
+        process::in_test_process(|pid| {
+            let target = process::current_process();
+            let fd = resolve_stable(&format!("/proc/{pid}/fd/0"))?;
+            let maps = resolve_stable(&format!("/proc/{pid}/maps"))?;
+            let sequence = read_sequence_for(&*maps).ok_or("maps sequence")?;
+            let uidmap = resolve_stable(&format!("/proc/{pid}/uid_map"))?;
+            let fddir = resolve_stable(&format!("/proc/{pid}/fd"))?;
+            kassert_eq!(fddir.stat().map_err(|_| "fd mode")?.mode, 0o500);
+            target.dumpable.store(0, Ordering::Release);
+            process::in_test_child(move |_| {
+                let p = process::current_process();
+                p.update_creds(|c| c.capset(0, 0, 0).map(|c| (c, ())).map_err(|_| crate::linux::errno::EPERM))
+                    .map_err(|_| "drop caps")?;
+                let mut buf = [0; 64];
+                kassert_eq!(fd.readlink().err(), Some(VfsError::Acces));
+                kassert!(matches!(fd.resolve_magic_link(), Some(Err(VfsError::Acces))));
+                kassert_eq!(check_access(&*maps), Err(VfsError::Acces));
+                kassert_eq!(maps.read_at(0, &mut buf), Err(VfsError::Acces));
+                kassert_eq!(sequence.read(0, &mut buf), Err(VfsError::Acces));
+                Ok(())
+            })?;
+            let mut buf = [0; 64];
+            kassert!(uidmap.read_at(0, &mut buf).map_err(|_| "initial map")? > 0);
+            target
+                .update_creds(|c| {
+                    c.new_user_namespace(9999, false).map(|c| (c, ())).map_err(|_| crate::linux::errno::EPERM)
+                })
+                .map_err(|_| "namespace")?;
+            kassert_eq!(uidmap.read_at(0, &mut buf), Ok(0));
+            let c = Creds::sandbox(1000, 1000, 0).unwrap();
+            target.update_creds(|_| Ok((c.clone(), ()))).map_err(|_| "user")?;
+            kassert_eq!(uidmap.stat().map_err(|_| "owner")?.uid, 0);
+            target.dumpable.store(1, Ordering::Release);
+            kassert_eq!(uidmap.stat().map_err(|_| "owner")?.uid, 1000);
+            Ok(())
+        })?
+    }
+);

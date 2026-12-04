@@ -238,12 +238,7 @@ impl Exec {
     }
 
     /// File facts for `bprm_fill_uid` and `cap_bprm_creds_from_file` (Linux v6.12).
-    pub(crate) fn credential_facts(
-        &self,
-        creds: &lumen_cred::Creds,
-        no_new_privs: bool,
-        shared_fs: bool,
-    ) -> Result<lumen_cred::Exec, ExecError> {
+    pub(crate) fn credential_facts(&self, no_new_privs: bool, shared_fs: bool) -> Result<lumen_cred::Exec, ExecError> {
         let metadata = match &self.main.source {
             ImageSource::File(file) => Some(file.inode().stat().map_err(|err| ExecError::Read {
                 path: String::from_utf8_lossy(self.main.path().unwrap_or(b"")).into_owned(),
@@ -261,12 +256,6 @@ impl Exec {
             },
             no_new_privs,
             shared_fs,
-            executable: metadata
-                .as_ref()
-                .is_none_or(|m| creds.may_access(crate::vfs::cred::file(m), lumen_cred::Access::EXECUTE)),
-            readable: metadata
-                .as_ref()
-                .is_none_or(|m| creds.may_access(crate::vfs::cred::file(m), lumen_cred::Access::READ)),
         })
     }
     pub(crate) fn has_interp(&self) -> bool {
@@ -843,13 +832,13 @@ crate::ktest!(
                 (Creds::root(), false, false, 0o755, 0, CAP_FULL_SET, false),
                 (Creds::root().setuid(1000).map_err(|_| "setuid")?, false, false, 0o4755, 0, CAP_FULL_SET, true),
                 (Creds::sandbox(1000, 1000, 0).map_err(|_| "sandbox")?, true, false, 0o4755, 1000, 0, false),
-                (Creds::sandbox(1000, 1000, 0).map_err(|_| "sandbox")?, false, true, 0o4755, 1000, 0, false),
+                (Creds::sandbox(1000, 1000, 0).map_err(|_| "sandbox")?, false, true, 0o4755, 1000, 0, true),
                 (Creds::sandbox(1000, 1000, bind).map_err(|_| "grant")?, true, false, 0o755, 1000, bind, false),
             ] {
                 inode.set_mode(mode).map_err(|_| "mode")?;
                 let exec = Exec::from_path("/tmp/cred-exec").map_err(|_| "open exec")?;
-                let facts = exec.credential_facts(&creds, nnp, shared).map_err(|_| "facts")?;
-                let result = creds.exec(facts).map_err(|_| "transform")?;
+                let facts = exec.credential_facts(nnp, shared).map_err(|_| "facts")?;
+                let result = creds.exec(facts);
                 let p = process::current_process();
                 p.update_creds(|_| Ok((result.creds.clone(), ()))).map_err(|_| "commit")?;
                 kassert_eq!(p.creds().uids().effective, euid);

@@ -258,7 +258,8 @@ pub trait VfsInode: Send + Sync {
     /// Set the owner and group (`None` leaves either as it is), update
     /// `ctime`, and leave the mode [`mode_after_chown`](crate::mode_after_chown)
     /// gives (setuid dropped on anything but a directory, setgid too with
-    /// group-execute), all in one hold of the inode's metadata lock and, on
+    /// group-execute), plus any credential-aware SGID removal, all in one
+    /// hold of the inode's metadata lock and, on
     /// disk, one inode write: a failure changes nothing, and no `set_mode`
     /// can land between the owner change and the mode's.
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError>;
@@ -352,8 +353,8 @@ pub fn append_without_end<I: VfsInode + ?Sized>(inode: &I, buf: &[u8]) -> Result
 
 /// RAII open-reference guard held by `OpenFile`, `cwd`, and `mapped_files`.
 ///
-/// `Drop` performs only an atomic decrement (`dec_open_count`) — never a
-/// sleeping lock.
+/// `Drop` decrements the inode open count and releases the mount writer.
+/// It never takes a sleeping lock, but its Arc drops may free heap storage.
 pub struct OpenGuard {
     writer: Option<crate::mount::MountWriter>,
     inode: Arc<dyn VfsInode>,

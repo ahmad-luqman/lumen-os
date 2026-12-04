@@ -47,12 +47,24 @@ impl ProcTable {
     /// Check clone eligibility and `RLIMIT_NPROC` in one order for `fork_current`,
     /// `link_child` and `link_thread`: `EINTR` (exiting/fatal), `ERESTARTNOINTR`
     /// (exec/stop/pending signal), or `EAGAIN` (`RLIMIT_NPROC` exceeded).
-    pub(super) fn check_nproc(&self, signal: &SignalState) -> Result<(), u32> {
+    pub(super) fn check_nproc(&self, process: &Process, signal: &SignalState) -> Result<(), u32> {
         signal.check_clone()?;
-        if !self.tree.allows_new_task(signal.rlimits.nproc().soft()) {
+        let c = process.creds();
+        let count = self.uid_task_count(c.uids().real);
+        if !c.may_fork(count, signal.rlimits.nproc().soft()) {
             return Err(errno::EAGAIN);
         }
         Ok(())
+    }
+    fn uid_task_count(&self, uid: u32) -> u64 {
+        self.procs
+            .iter()
+            .filter(|(pid, p)| **pid != INIT_PID && p.creds().uids().real == uid)
+            .map(|(&pid, _)| {
+                self.threads.values().filter(|t| t.process().pid() == pid).count() as u64
+                    + u64::from(!self.threads.contains_key(&pid))
+            })
+            .sum()
     }
     #[cfg(feature = "ktest")]
     pub(super) fn nproc_task_count(&self) -> usize {
@@ -89,61 +101,67 @@ impl ProcTable {
                 p.creds().uids().real == if who == 0 { caller.process().creds().uids().real } else { who as u32 }
             }),
         };
+        let c = caller.process().creds();
+        let checked_nice = |target: &Process, old: i8, nice: i32| -> Result<i8, u32> {
+            let nice = nice.clamp(-20, 19) as i8;
+            if !c.may_renice(&target.creds()) {
+                return Err(errno::EPERM);
+            }
+            if nice < old
+                && !c.capable(lumen_cred::CAP_SYS_NICE)
+                && (20 - i32::from(nice)) as u64 > target.signal.lock().rlimits.get(RlimitKind::Nice).soft()
+            {
+                return Err(errno::EACCES);
+            }
+            Ok(nice)
+        };
         let mut best = None;
+        let mut last_error = None;
         for (&tid, thread) in &self.threads {
             if matches(tid, thread.process().pid())
                 && let Some(kernel) = thread.scheduler_thread()
             {
                 if let Some(nice) = nice {
-                    let c = caller.process().creds();
-                    let target = thread.process().creds();
-                    if !c.capable(lumen_cred::CAP_SYS_NICE) {
-                        if c.uids().effective != target.uids().real && c.uids().effective != target.uids().effective {
-                            return Err(errno::EPERM);
-                        }
-                        if nice.clamp(-20, 19) < i32::from(kernel.nice())
-                            && (20 - nice.clamp(-20, 19)) as u64
-                                > thread.process().signal.lock().rlimits.get(RlimitKind::Nice).soft()
-                        {
-                            return Err(errno::EACCES);
+                    match checked_nice(thread.process(), kernel.nice(), nice) {
+                        Ok(nice) => kernel.set_nice(i32::from(nice)),
+                        Err(e) => {
+                            last_error = Some(e);
+                            continue;
                         }
                     }
-                    kernel.set_nice(nice);
                 }
                 let value = (20 - i32::from(kernel.nice())) as u64;
                 best = Some(best.unwrap_or(0).max(value));
             }
         }
-        // Linux retains the leader task until reap, even after its last
-        // runnable thread and scheduler state have gone away.
+        // Snapshot the retained leader's nice before taking any other lock.
         for (&pid, process) in &self.procs {
             if !matches(pid, pid) {
                 continue;
             }
-            if let Some(nice) = nice {
-                let c = caller.process().creds();
-                let target = process.creds();
-                if !c.capable(lumen_cred::CAP_SYS_NICE) {
-                    if c.uids().effective != target.uids().real && c.uids().effective != target.uids().effective {
-                        return Err(errno::EPERM);
+            let old = *process.exited_leader_nice.lock();
+            if let Some(old) = old {
+                let value = if let Some(nice) = nice {
+                    match checked_nice(process, old, nice) {
+                        Ok(nice) => {
+                            *process.exited_leader_nice.lock() = Some(nice);
+                            nice
+                        }
+                        Err(e) => {
+                            last_error = Some(e);
+                            continue;
+                        }
                     }
-                    let limit = process.signal.lock().rlimits.get(RlimitKind::Nice).soft();
-                    if process.exited_leader_nice.lock().is_some_and(|old| nice.clamp(-20, 19) < i32::from(old))
-                        && (20 - nice.clamp(-20, 19)) as u64 > limit
-                    {
-                        return Err(errno::EACCES);
-                    }
-                }
-            }
-            let mut retained = process.exited_leader_nice.lock();
-            if let Some(value) = retained.as_mut() {
-                if let Some(nice) = nice {
-                    *value = nice.clamp(-20, 19) as i8;
-                }
-                best = Some(best.unwrap_or(0).max((20 - i32::from(*value)) as u64));
+                } else {
+                    old
+                };
+                best = Some(best.unwrap_or(0).max((20 - i32::from(value)) as u64));
             }
         }
-        best.ok_or(errno::ESRCH)
+        match last_error {
+            Some(e) => Err(e),
+            None => best.ok_or(errno::ESRCH),
+        }
     }
 
     /// Record a successful single-threaded exec in the process tree.
@@ -162,13 +180,6 @@ impl ProcTable {
     #[cfg(feature = "ktest")]
     pub(super) fn set_last_pid_for_test(&mut self, last: u32) -> u32 {
         self.tree.set_last_pid_for_test(last)
-    }
-    /// Look up `pid` only if it is live (not an unreaped zombie).
-    pub(super) fn live_process(&self, pid: u32) -> Option<Arc<Process>> {
-        if matches!(self.tree.state(pid), Some(ProcState::Zombie(_))) {
-            return None;
-        }
-        self.procs.get(&pid).cloned()
     }
     pub(super) fn lookup_thread(&self, tid: u32) -> Option<Arc<UserThread>> {
         self.threads.get(&tid).cloned()
@@ -270,7 +281,7 @@ impl ProcTable {
         request: ProcessClone,
     ) -> Result<u32, u32> {
         let signal = parent.process().signal.lock();
-        self.check_nproc(&signal)?;
+        self.check_nproc(parent.process(), &signal)?;
         let child = thread.process();
         // PROCS is held and the child is unreachable until insert_process:
         // no other thread can take its signal lock while we hold the parent's.
@@ -302,7 +313,10 @@ impl ProcTable {
         signal: &mut SignalState,
     ) -> Result<u32, u32> {
         let pid = thread.process().pid();
-        let tid = match self.check_nproc(signal).and_then(|()| self.tree.add_thread(pid).map_err(tree_errno)) {
+        let tid = match self
+            .check_nproc(thread.process(), signal)
+            .and_then(|()| self.tree.add_thread(pid).map_err(tree_errno))
+        {
             Ok(tid) => tid,
             Err(e) => {
                 signal.cancel_thread(signals);
@@ -522,7 +536,7 @@ impl ProcTable {
                 }
                 ExitAction::HangupThenContinue { pgid } => {
                     for signal in [Signal::HUP, Signal::CONT] {
-                        let _ = self.send_process(
+                        let _ = self.send_privileged(
                             INIT_PID,
                             -(pgid as i32),
                             Ok(Some(SigInfo::new(signal, general::SI_KERNEL as i32))),
@@ -657,10 +671,34 @@ impl ProcTable {
         info: Result<Option<SigInfo>, u32>,
         sender: SenderClass,
     ) -> Result<(), u32> {
+        self.send_process_as(caller, pid, info, sender, false)
+    }
+
+    /// Trusted kernel delivery, equivalent to Linux's SEND_SIG_PRIV.
+    pub(super) fn send_privileged(
+        &mut self,
+        caller: u32,
+        pid: i32,
+        info: Result<Option<SigInfo>, u32>,
+        sender: SenderClass,
+    ) -> Result<(), u32> {
+        self.send_process_as(caller, pid, info, sender, true)
+    }
+
+    fn send_process_as(
+        &mut self,
+        caller: u32,
+        pid: i32,
+        info: Result<Option<SigInfo>, u32>,
+        sender: SenderClass,
+        privileged: bool,
+    ) -> Result<(), u32> {
         if pid > 0 {
             let process = self.procs.get(&(pid as u32)).cloned().ok_or(errno::ESRCH)?;
             let info = info?;
-            self.signal_permission(&process, info)?;
+            if !privileged {
+                self.signal_permission(&process, info)?;
+            }
             if let Some(info) = info {
                 self.send_to(&process, None, info, sender)?;
             }
@@ -681,14 +719,14 @@ impl ProcTable {
         let info = info?;
         let mut allowed = false;
         for process in targets {
-            if self.signal_permission(&process, info).is_ok() {
+            if privileged || self.signal_permission(&process, info).is_ok() {
                 allowed = true;
                 if let Some(info) = info {
                     self.send_to(&process, None, info, sender)?;
                 }
             }
         }
-        if allowed { Ok(()) } else { Err(errno::EPERM) }
+        if allowed || pid == -1 { Ok(()) } else { Err(errno::EPERM) }
     }
 
     /// Send one thread-directed SI_KERNEL SIGKILL to the first live thread

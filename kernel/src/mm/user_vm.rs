@@ -57,6 +57,13 @@ pub struct LoadedProgram {
     pub initial_brk: u64,
 }
 
+impl LoadedProgram {
+    /// argc, argv pointers + NULL, envp pointers + NULL precede the auxv pairs.
+    pub(crate) fn aux_start(&self, argc: usize, envc: usize) -> u64 {
+        self.rsp + ((argc + envc + 3) * 8) as u64
+    }
+}
+
 /// One ELF image to map: its header plan, the source to stream, and
 /// its optional file identity, which names the image's `/proc/<pid>/maps` lines.
 /// PT_INTERP contents must separately pass `validate_interp` before loading
@@ -2635,12 +2642,7 @@ impl AddressSpace {
         if !writable {
             attrs = attrs.without_writable();
         }
-        if writable
-            && crate::vfs::cred::remove_privs(
-                inner.mapped_files.get(&fm.file_id).expect("mapped file").guard().inode().as_ref(),
-            )
-            .is_err()
-        {
+        if writable && prepare_shared_write(inner, fm.file_id).is_err() {
             return FaultResult::BusError;
         }
         let guard = writable.then(|| mapped.map_writable());
@@ -2744,13 +2746,6 @@ impl AddressSpace {
             self.unmap_page_locked(inner, page_va);
             return self.map_file_page(inner, vma, fm, page_va, true, &mapped);
         }
-        if crate::vfs::cred::remove_privs(
-            inner.mapped_files.get(&fm.file_id).expect("mapped file").guard().inode().as_ref(),
-        )
-        .is_err()
-        {
-            return FaultResult::BusError;
-        }
         // Dirty promotion: counted before the PTE becomes writable.
         if !fm.may_write {
             log::error!(target: "mm", "a store promoted a shared page at {page_va} of a mapping without VM_MAYWRITE");
@@ -2760,6 +2755,9 @@ impl AddressSpace {
         if mapped.volume_read_only() {
             // The volume went read-only after the mapping was made (#349):
             // the leaf stays read-only, the store a bus error.
+            return FaultResult::BusError;
+        }
+        if prepare_shared_write(inner, fm.file_id).is_err() {
             return FaultResult::BusError;
         }
         let guard = mapped.map_writable();
@@ -3007,7 +3005,8 @@ impl AddressSpace {
     }
 
     /// Fill credential auxv values on a fresh, unpublished initial stack.
-    /// The caller supplies the auxv start and whether AT_BASE was emitted.
+    /// lumen-elf emits PHDR, PHENT, PHNUM, PAGESZ, ENTRY, optional BASE,
+    /// then UID, EUID, GID, EGID, SECURE. Keep these slots in that order.
     pub(crate) fn set_exec_ids(
         &self,
         aux_start: u64,
@@ -8117,3 +8116,8 @@ crate::ktest!(
         Ok(())
     }
 );
+
+/// Lock 1 may acquire inode locks 4–8; complete privilege removal before a writable PTE.
+fn prepare_shared_write(inner: &AddressSpaceInner, id: u64) -> Result<(), lumen_vfs::VfsError> {
+    crate::vfs::cred::remove_privs(inner.mapped_files.get(&id).expect("mapped file").guard().inode().as_ref())
+}

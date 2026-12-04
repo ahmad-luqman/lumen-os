@@ -110,18 +110,18 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
                 None => Exec::from_path(&path),
             }
             .map_err(|e| alloc::format!("{e}"))?;
-            let facts = exec.credential_facts(&creds, true, false).map_err(|e| alloc::format!("{e}"))?;
-            let result = creds.exec(facts).map_err(|_| String::from("executable permission denied"))?;
+            let facts = exec.credential_facts(true, false).map_err(|e| alloc::format!("{e}"))?;
+            let result = creds.exec(facts);
             let argv: Vec<&[u8]> = command.iter().map(|s| s.as_bytes()).collect();
             let envp: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/tmp", b"TERM=vt100"];
             let (space, program) = exec.load(&argv, &envp, path.as_bytes()).map_err(|e| alloc::format!("{e}"))?;
             space
-                .set_exec_ids(program.rsp + ((argv.len() + envp.len() + 3) * 8) as u64, exec.has_interp(), &result)
+                .set_exec_ids(program.aux_start(argv.len(), envp.len()), exec.has_interp(), &result)
                 .map_err(|_| String::from("initial stack failed"))?;
             p.update_creds(|_| Ok((result.creds.clone(), ()))).expect("initial exec credentials");
-            p.dumpable.store(u8::from(result.dumpable), Ordering::Release);
             process::set_exe_path(exec.exe_path());
             process::replace_current_mm(Arc::new(space));
+            p.dumpable.store(u8::from(result.dumpable), Ordering::Release);
             Ok::<_, String>(program)
         })();
         match setup {

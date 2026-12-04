@@ -104,7 +104,7 @@ The filters are `grep <text>`, `where <column> <op> <value>`,
 | Consoles | `vt [n]`, `term`, `terminal`, `colors` |
 | Desktop | `desktop`, `theme [light\|dark]`, `windows`, `ui tree`, `ui invoke` |
 | Apps | `run`, `apps`, `kill <id>` |
-| Linux | `linux`, `ps`, `mount`, `sync` |
+| Linux | `linux`, `sandbox`, `ps`, `mount`, `sync` |
 | System | `cpus`, `mem`, `heap`, `threads`, `irqs`, `ticks`, `clocks`, `lspci`, `blk`, `net`, `kbd`, `mouse`, `serial`, `random`, `dmesg` |
 | Live views | `top`, `perf top`, `trace` |
 | Fun | `life`, `mandelbrot`, `beep`, `play`, `volume`, `sound`, `rhai` |

@@ -121,12 +121,12 @@ fn id(raw: u32) -> Option<u32> {
 /// Returns `true` when at least one of `uid`/`gid` was supplied (`chown(f, -1, -1)`
 /// emits no inotify event on Linux).
 fn chown(inode: &Arc<dyn VfsInode>, uid: u32, gid: u32) -> Result<bool, u32> {
+    writable_mount(&**inode)?;
     crate::vfs::cred::current()
         .may_chown(crate::vfs::cred::file(&inode.stat().map_err(vfs)?), uid, gid)
         .map_err(super::cred::error)?;
     let uid = id(uid);
     let gid = id(gid);
-    writable_mount(&**inode)?;
     inode.set_owner(uid, gid).map_err(vfs)?;
     Ok(uid.is_some() || gid.is_some())
 }
@@ -218,7 +218,7 @@ fn utimensat(dirfd: Dirfd, path: UserPtr, times: UserPtr, flags: AtFlags) -> Res
     writable_mount(&**inode)?;
     let creds = crate::vfs::cred::current();
     let meta = inode.stat().map_err(vfs)?;
-    if creds.uids().fs != meta.uid && !creds.capable(lumen_cred::CAP_FOWNER) {
+    if !creds.owner_or_capable(crate::vfs::cred::file(&meta)) {
         if matches!((atime, mtime), (SetTime::Now, SetTime::Now)) {
             crate::vfs::cred::access(inode.as_ref(), lumen_cred::Access::WRITE).map_err(vfs)?;
         } else {
@@ -305,6 +305,7 @@ fn truncate(path: UserPtr, len: u64) -> Result<u64, u32> {
         InodeType::Dir => return Err(errno::EISDIR),
         _ => return Err(errno::EINVAL),
     }
+    writable_mount(&*resolved.inode)?;
     crate::vfs::cred::access(resolved.inode.as_ref(), lumen_cred::Access::WRITE).map_err(vfs)?;
     resize(&resolved.inode, len)?;
     crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_MODIFY);

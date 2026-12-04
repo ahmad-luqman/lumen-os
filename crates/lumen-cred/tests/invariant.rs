@@ -70,7 +70,7 @@ fn capability_invariant_random_sequences() {
                 13 => c.ambient(Ambient::Raise(cap)),
                 14 => c.ambient(Ambient::Clear),
                 15 => c.setgroups(vec![ids[0], ids[1]]),
-                16 => c.new_user_namespace(sequence + 1, rng.next() & 7 == 0, rng.next() & 7 == 0),
+                16 => c.new_user_namespace(sequence + 1, rng.next() & 7 == 0),
                 17 => {
                     let f = Exec {
                         file_uid: ids[0],
@@ -79,10 +79,8 @@ fn capability_invariant_random_sequences() {
                         no_new_privs: nnp,
                         nosuid: rng.next() & 1 == 0,
                         shared_fs: rng.next() & 1 == 0,
-                        executable: rng.next() & 7 != 0,
-                        readable: rng.next() & 1 == 0,
                     };
-                    c.exec(f).map(|out| out.creds)
+                    Ok(c.exec(f).creds)
                 }
                 18 => {
                     nnp = true;
@@ -99,6 +97,14 @@ fn capability_invariant_random_sequences() {
                     successes[op] += 1;
                     check_sets(&new);
                     let after = new.caps();
+                    if matches!(op, 0 | 2 | 4)
+                        && old.securebits() & (SECBIT_NO_SETUID_FIXUP | SECBIT_KEEP_CAPS) == 0
+                        && [old.uids().real, old.uids().effective, old.uids().saved].contains(&0)
+                        && ![new.uids().real, new.uids().effective, new.uids().saved].contains(&0)
+                    {
+                        assert_eq!(new.stored_caps().permitted, 0);
+                        assert_eq!(new.stored_caps().ambient, 0);
+                    }
                     assert_eq!(new.stored_caps().bounding & !old.stored_caps().bounding, 0);
                     if op != 16 {
                         assert_eq!(after.bounding & !caps.bounding, 0);
@@ -145,7 +151,7 @@ fn capability_invariant_random_sequences() {
             assert!(success > 0, "no successes for {op}");
         }
     }
-    for op in [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 15, 16, 17] {
+    for op in [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13, 15, 16] {
         assert!(failures[op] > 0, "no refusals for {op}");
     }
 }

@@ -28,8 +28,9 @@ impl ProcessClone {
 pub(crate) fn clone_flags(flags: u32, tls: u64) -> Result<ProcessClone, u32> {
     // Legacy clone's low byte is CSIGNAL, including 0x80 (CLONE_NEWTIME
     // for unshare). It must never participate in namespace validation.
-    crate::linux::syscall::cred::namespace_flags(flags & !general::CSIGNAL)?;
-    if flags & general::CLONE_NEWUSER != 0 && flags & (general::CLONE_FS | general::CLONE_THREAD) != 0 {
+    if (flags & general::CLONE_NEWUSER != 0 && flags & (general::CLONE_FS | general::CLONE_THREAD) != 0)
+        || (flags & general::CLONE_NEWNS != 0 && flags & general::CLONE_FS != 0)
+    {
         return Err(errno::EINVAL);
     }
     let allowed = general::CLONE_NEWUSER
@@ -50,6 +51,15 @@ pub(crate) fn clone_flags(flags: u32, tls: u64) -> Result<ProcessClone, u32> {
         | general::CLONE_IO
         | general::CLONE_PTRACE
         | general::CLONE_UNTRACED;
+    let namespaces = general::CLONE_NEWNS
+        | general::CLONE_NEWNET
+        | general::CLONE_NEWUTS
+        | general::CLONE_NEWIPC
+        | general::CLONE_NEWPID;
+    if flags & !(allowed | namespaces) != 0 {
+        return Err(errno::EINVAL);
+    }
+    crate::linux::syscall::cred::namespace_flags(flags & !general::CSIGNAL)?;
     if flags & !allowed != 0
         || (flags & general::CLONE_THREAD != 0 && flags & general::CLONE_SIGHAND == 0)
         || (flags & general::CLONE_SIGHAND != 0 && flags & general::CLONE_VM == 0)

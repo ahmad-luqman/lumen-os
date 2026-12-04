@@ -190,14 +190,7 @@ fn prepare_exec(
 ) -> Result<(PreparedExec, crate::mm::user_vm::LoadedProgram), u32> {
     let exe = file.image.as_ref().map(|image| alloc::sync::Arc::clone(&image.path));
     let exec = crate::linux::exec::Exec::from_source(file.source, file.image, open_exec).map_err(|e| e.to_errno())?;
-    let caller = current_process();
-    let credential_facts = exec
-        .credential_facts(
-            &caller.creds(),
-            caller.no_new_privs.load(core::sync::atomic::Ordering::Acquire),
-            caller.shared_fs(),
-        )
-        .map_err(|e| e.to_errno())?;
+    let credential_facts = exec.credential_facts(false, false).map_err(|e| e.to_errno())?;
     let has_base = exec.has_interp();
     let argc = argv.refs()?.len();
     let envc = envp.refs()?.len();
@@ -213,7 +206,7 @@ fn prepare_exec(
             exe,
             name,
             credential_facts,
-            aux_start: program.rsp + ((argc + envc + 3) * 8) as u64,
+            aux_start: program.aux_start(argc, envc),
             has_base,
         },
         program,
@@ -231,14 +224,10 @@ fn commit_exec(prepared: PreparedExec) -> Result<(), u32> {
         let mut facts = prepared.credential_facts;
         facts.no_new_privs = p.no_new_privs.load(core::sync::atomic::Ordering::Acquire);
         facts.shared_fs = p.shared_fs();
-        let file = lumen_cred::File { uid: facts.file_uid, gid: facts.file_gid, mode: facts.mode, directory: false };
-        facts.executable = old.may_access(file, lumen_cred::Access::EXECUTE);
-        facts.readable = old.may_access(file, lumen_cred::Access::READ);
-        let result = old.exec(facts).map_err(super::cred::error)?;
+        let result = old.exec(facts);
         Ok((result.creds.clone(), result))
     })?;
     crate::linux::futex::release_user_sync(&thread, old.users() > 1);
-    p.dumpable.store(u8::from(result.dumpable), core::sync::atomic::Ordering::Release);
     if result.clear_pdeathsig {
         p.clear_pdeath_signals();
     }
@@ -247,7 +236,11 @@ fn commit_exec(prepared: PreparedExec) -> Result<(), u32> {
     process::finish_exec();
     current_process().complete_vfork();
     thread.complete_vfork();
+    #[cfg(feature = "ktest")]
+    EXEC_DUMPABLE_BEFORE_MM
+        .store(p.dumpable.load(core::sync::atomic::Ordering::Acquire), core::sync::atomic::Ordering::Release);
     process::replace_current_mm(prepared.space);
+    p.dumpable.store(u8::from(result.dumpable), core::sync::atomic::Ordering::Release);
     process::mark_exec();
     process::set_exe_path(prepared.exe);
     crate::sched::restore_signal_fpu(None);
@@ -711,6 +704,89 @@ crate::ktest!(
             })();
             process::remove_ktest_thread(&extra);
             checked
+        })?
+    }
+);
+
+#[cfg(feature = "ktest")]
+static EXEC_DUMPABLE_BEFORE_MM: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
+
+crate::ktest!(
+    fn credentials_exec_commit_mounts_shared_fs_and_pdeath() {
+        use crate::{kassert, kassert_eq};
+        use core::sync::atomic::Ordering;
+        use lumen_cred::*;
+        use lumen_vfs::{VfsCacheOps, mount::MountPolicy};
+        let _fixture =
+            crate::linux::exec::ExecFixture::new("/tmp/cred-real-exec", &crate::mm::user_vm::build_relro_test_elf())?;
+        for case in 0..5 {
+            process::in_test_process(move |_| {
+                let inode = crate::vfs::resolve_path_from_root("/tmp/cred-real-exec").map_err(|_| "inode")?;
+                inode.set_mode(if matches!(case, 1 | 3) { 0o4755 } else { 0o755 }).map_err(|_| "mode")?;
+                let policy = crate::vfs::tables().mount_policy(inode.dev_id()).ok_or("mount policy")?;
+                let original = policy.flags();
+                if case == 3 {
+                    policy.set_flags(original | MountPolicy::NOSUID).map_err(|_| "nosuid")?;
+                }
+                let flags = general::CLONE_VM | general::SIGCHLD | if case == 4 { general::CLONE_FS } else { 0 };
+                let result = process::in_test_child_with(flags, move |_| {
+                    let p = current_process();
+                    let creds = match case {
+                        2 => Creds::root().setgid(1000).unwrap().setresuid(1000, 0, 0).unwrap(),
+                        4 => Creds::root().capset(1 << CAP_SETUID, 1 << CAP_SETUID, 0).unwrap(),
+                        _ => Creds::sandbox(1000, 1000, 0).unwrap(),
+                    };
+                    p.update_creds(|_| Ok((creds.clone(), ()))).map_err(|_| "creds")?;
+                    p.dumpable.store(0, Ordering::Release);
+                    current_thread().set_pdeath_signal(Some(lumen_signal::Signal::TERM));
+                    let closed = process::open_kernel_file(b"/tmp/cred-real-exec", general::O_RDONLY, 0)
+                        .map_err(|_| "cloexec file")?;
+                    let fd = process::install_current_fd(closed, true).map_err(|_| "cloexec fd")?;
+                    let old = p.address_space().ok_or("old mm")?;
+                    let addr = process::KTEST_USER_VA;
+                    crate::user::copy_to_user(addr, b"/tmp/cred-real-exec\0").map_err(|_| "exec path")?;
+                    let program =
+                        execve(super::at::reg(addr), super::at::reg(0), super::at::reg(0)).map_err(|_| "execve")?;
+                    kassert_eq!(EXEC_DUMPABLE_BEFORE_MM.load(Ordering::Acquire), 0);
+                    kassert!(process::current_file(fd).is_none());
+                    kassert!(!alloc::sync::Arc::ptr_eq(&old, &p.address_space().unwrap()));
+                    let secure = matches!(case, 1 | 2);
+                    kassert_eq!(p.dumpable.load(Ordering::Acquire), u8::from(!secure));
+                    kassert_eq!(
+                        current_thread().pdeath_signal(),
+                        if secure { None } else { Some(lumen_signal::Signal::TERM) }
+                    );
+                    let c = p.creds();
+                    kassert_eq!(c.uids().effective, if matches!(case, 1 | 2 | 4) { 0 } else { 1000 });
+                    if case == 4 {
+                        kassert_eq!(c.caps().permitted, 1 << CAP_SETUID);
+                    }
+                    let mut word = [0; 8];
+                    // argc=1, no env; five fixed entries precede UID/EUID/GID/EGID/SECURE.
+                    for (slot, expected) in
+                        [(5, c.uids().real as u64), (6, c.uids().effective as u64), (9, u64::from(secure))]
+                    {
+                        crate::user::copy_from_user(&mut word, program.rsp + 32 + slot * 16 + 8).map_err(|_| "auxv")?;
+                        kassert_eq!(u64::from_ne_bytes(word), expected);
+                    }
+                    Ok(())
+                });
+                policy.set_flags(original).map_err(|_| "restore mount")?;
+                result?;
+                Ok(())
+            })??;
+        }
+        process::in_test_process(|_| {
+            let inode = crate::vfs::resolve_path_from_root("/tmp/cred-real-exec").map_err(|_| "inode")?;
+            let policy = crate::vfs::tables().mount_policy(inode.dev_id()).ok_or("mount")?;
+            let old = policy.flags();
+            policy.set_flags(old | MountPolicy::NOEXEC).map_err(|_| "noexec")?;
+            let addr = process::KTEST_USER_VA;
+            crate::user::copy_to_user(addr, b"/tmp/cred-real-exec\0").map_err(|_| "path")?;
+            let result = execve(super::at::reg(addr), super::at::reg(0), super::at::reg(0));
+            policy.set_flags(old).map_err(|_| "restore")?;
+            kassert_eq!(result.err(), Some(errno::EACCES));
+            Ok(())
         })?
     }
 );

@@ -41,7 +41,7 @@ impl MountPolicy {
     pub fn writer(self: &Arc<Self>) -> Result<MountWriter, VfsError> {
         self.0
             .try_update(core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire, |old| {
-                if old & Self::RDONLY != 0 { None } else { old.checked_add(1) }
+                if old & Self::RDONLY != 0 || old & !Self::FLAGS >= Self::RDONLY - 1 { None } else { Some(old + 1) }
             })
             .map_err(|_| VfsError::RoFs)?;
         Ok(MountWriter(self.clone()))
@@ -357,13 +357,17 @@ impl MountTable {
 pub enum Permission<'a> {
     Access(u8),
     AccessReal(u8),
-    Created(&'a dyn VfsInode),
     Delete(&'a dyn VfsInode),
     Write,
 }
+type InitOwnerHook = fn(&dyn VfsInode, &dyn VfsInode) -> Result<(), VfsError>;
 type PermissionHook = for<'a> fn(&dyn VfsInode, Permission<'a>) -> Result<(), VfsError>;
 
 pub trait VfsCacheOps {
+    fn init_owner(&self, _inode: &dyn VfsInode, _parent: &dyn VfsInode) -> Result<(), VfsError> {
+        Ok(())
+    }
+
     fn mount_policy(&self, _dev: DevId) -> Option<Arc<MountPolicy>> {
         None
     }
@@ -515,9 +519,15 @@ pub struct VfsTables<F: LockFamily> {
     inodes: F::Lock<InodeCache>,
     hooks: Option<FsNotifyHooks>,
     permission: Option<PermissionHook>,
+    init_owner: Option<InitOwnerHook>,
 }
 
 impl<F: LockFamily> VfsTables<F> {
+    pub const fn with_init_owner(mut self, hook: InitOwnerHook) -> Self {
+        self.init_owner = Some(hook);
+        self
+    }
+
     pub const fn with_permission(mut self, hook: PermissionHook) -> Self {
         self.permission = Some(hook);
         self
@@ -535,7 +545,7 @@ impl<F: LockFamily> VfsTables<F> {
         dentries: F::Lock<DentryCache>,
         inodes: F::Lock<InodeCache>,
     ) -> Self {
-        Self { mounts, dentries, inodes, hooks: None, permission: None }
+        Self { mounts, dentries, inodes, hooks: None, permission: None, init_owner: None }
     }
 
     /// Like [`from_locks`](Self::from_locks), installing post-lock filesystem
@@ -546,7 +556,7 @@ impl<F: LockFamily> VfsTables<F> {
         inodes: F::Lock<InodeCache>,
         hooks: FsNotifyHooks,
     ) -> Self {
-        Self { mounts, dentries, inodes, hooks: Some(hooks), permission: None }
+        Self { mounts, dentries, inodes, hooks: Some(hooks), permission: None, init_owner: None }
     }
 
     /// Empty tables: [`DentryCache::DEFAULT_CAPACITY`] names and
@@ -721,6 +731,10 @@ impl<F: LockFamily> Default for VfsTables<F> {
 
 /// The `Released` rule (#320): [`VfsTables::with_inodes`].
 impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
+    fn init_owner(&self, inode: &dyn VfsInode, parent: &dyn VfsInode) -> Result<(), VfsError> {
+        self.init_owner.map_or(Ok(()), |hook| hook(inode, parent))
+    }
+
     fn mount_policy(&self, dev: DevId) -> Option<Arc<MountPolicy>> {
         self.mounts.lock().policy(dev)
     }
@@ -1031,4 +1045,12 @@ mod policy_tests {
         policy.set_flags(restrictions).unwrap();
         assert!(policy.writer().is_ok());
     }
+}
+
+#[cfg(test)]
+#[test]
+fn mount_writer_count_cannot_carry_into_flags() {
+    let policy = Arc::new(MountPolicy(core::sync::atomic::AtomicU64::new(MountPolicy::RDONLY - 1)));
+    assert!(matches!(policy.writer(), Err(VfsError::RoFs)));
+    assert_eq!(policy.flags(), 0);
 }

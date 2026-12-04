@@ -15,7 +15,7 @@ impl Ids {
     pub const fn all(id: u32) -> Self {
         Self { real: id, effective: id, saved: id, fs: id }
     }
-    fn contains(self, id: u32) -> bool {
+    pub(crate) fn contains(self, id: u32) -> bool {
         [self.real, self.effective, self.saved].contains(&id)
     }
 }

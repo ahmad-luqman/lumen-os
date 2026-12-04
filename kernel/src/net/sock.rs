@@ -15,7 +15,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use lumen_sockabi::{Family, OptVal, SockAddr, SockOpt, Ucred};
 use lumen_vfs::{
     AccessMode, AdvisoryLocks, DevId, DirEntry, Ino, InodeType, Metadata, OpenFlags, PollDefer, PollMask, PollWaker,
-    Pollable, SetTime, Timespec, VfsError, VfsInode, mode_after_chown, next_lock_id,
+    Pollable, SetTime, Timespec, VfsError, VfsInode, next_lock_id,
 };
 
 use crate::linux::process::{self, FileRef, KernelFile};
@@ -276,20 +276,31 @@ impl<'a> UserIovec<'a> {
 /// level 00c, Lock 0s, and `Thread::deferred_release`). Never drop an
 /// `InFlightFile` while holding any 00a/00b/00c lock, Lock 0, or spinlock
 /// (ARCHITECTURE section 9's end-release rule).
-pub struct InFlightFile(ManuallyDrop<FileRef>);
+pub struct InFlightFile(ManuallyDrop<FileRef>, Option<Arc<core::sync::atomic::AtomicUsize>>);
 
 impl InFlightFile {
+    pub(super) fn queued_for_user(&self, queued: bool) {
+        let count = self.1.as_ref().expect("queued rights originate from a sender fd");
+        if queued {
+            count.fetch_add(1, Ordering::AcqRel);
+        } else {
+            count.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
     /// Resolve `fd` in the current process's FD table into an [`InFlightFile`],
     /// raising its counted FD/end reference under `Files::table`.
     pub fn from_fd(fd: i32) -> Result<Self, u32> {
-        process::clone_current_fd_ref(fd).map(|f| Self(ManuallyDrop::new(f))).ok_or(errno::EBADF)
+        let file = process::clone_current_fd_ref(fd).ok_or(errno::EBADF)?;
+        let count = super::unix_gc::user_counter(crate::vfs::cred::current().uids().real);
+        Ok(Self(ManuallyDrop::new(file), Some(count)))
     }
 
     /// Wrap a freshly created, uninstalled [`KernelFile`] (whose initial
     /// `fd_refs` and `end_refs` are already 1) for installation into a
     /// `ReservedFd`.
     pub(crate) fn from_fresh(file: KernelFile) -> Self {
-        Self(ManuallyDrop::new(Arc::new(file)))
+        Self(ManuallyDrop::new(Arc::new(file)), None)
     }
 
     /// Borrow the underlying open file description.
@@ -311,7 +322,9 @@ impl InFlightFile {
         let mut this = ManuallyDrop::new(self);
         // SAFETY: `this` is wrapped in `ManuallyDrop`, so `InFlightFile::drop`
         // will not run; ownership of the counted `FileRef` moves to the caller.
-        unsafe { ManuallyDrop::take(&mut this.0) }
+        let file = unsafe { ManuallyDrop::take(&mut this.0) };
+        drop(this.1.take());
+        file
     }
     /// Duplicate this in-flight descriptor's counted FD/end reference.
     /// Private to `crate::net`: production callers must go through
@@ -319,7 +332,7 @@ impl InFlightFile {
     /// socket bumps `gc_seq` (CVE-2021-0920 guard).
     pub(super) fn clone_for_peek(&self) -> Self {
         self.0.inc_fd_ref();
-        Self(ManuallyDrop::new(Arc::clone(&self.0)))
+        Self(ManuallyDrop::new(Arc::clone(&self.0)), self.1.clone())
     }
 }
 
@@ -676,14 +689,21 @@ impl VfsInode for SockInode {
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let creds = crate::vfs::cred::current();
         let mut meta = self.meta.lock();
+        let mode = creds.mode_after_chown(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: false,
+        });
         if let Some(u) = uid {
             meta.uid = u;
         }
         if let Some(g) = gid {
             meta.gid = g;
         }
-        meta.mode = mode_after_chown(InodeType::Socket, meta.mode);
+        meta.mode = mode;
         meta.ctime = time::realtime_timespec();
         Ok(())
     }
@@ -779,13 +799,8 @@ mod net_admin_ktest {
     }
 }
 
-/// Whether the calling process holds `CAP_NET_ADMIN` in the initial user
-/// namespace (Linux v6.12 `net/core/sock.c`: `sockopt_capable(CAP_NET_ADMIN)`
-/// at lines 1332/1354 for `SO_SNDBUFFORCE`/`SO_RCVBUFFORCE`, and
-/// `sockopt_capable(CAP_NET_ADMIN)` at line 1294 for nonzero `SO_DEBUG`).
-///
-/// Every process in Lumen runs as root with `CAP_FULL_SET` in the initial user
-/// namespace until M11 (matching `sys_capget`/`sys_capset`, #537).
+/// Linux v6.12 `ns_capable(sock_net(sk)->user_ns, CAP_NET_ADMIN)`.
+/// Only initial-namespace effective credentials confer this authority.
 pub(super) fn capable_net_admin() -> bool {
     #[cfg(feature = "ktest")]
     if net_admin_ktest::denied() {

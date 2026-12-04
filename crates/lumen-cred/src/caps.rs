@@ -96,15 +96,19 @@ impl Creds {
     }
 
     /// `cap_prctl_drop`: bounding drops do not themselves drop P/E/I/A.
-    /// Lumen validates the capability first and never honors child SETPCAP.
+    /// Privilege is checked before the cap number; child SETPCAP has no authority.
     pub fn drop_bounding(&self, cap: u32) -> Result<Self, Error> {
-        let bit = cap_bit(cap)?;
         if !self.capable(CAP_SETPCAP) {
             return Err(Error::Permission);
         }
+        let bit = cap_bit(cap)?;
         let mut new = self.clone();
         new.caps_mut().bounding &= !bit;
         Ok(new)
+    }
+
+    pub fn ambient_is_set(&self, cap: u32) -> Result<bool, Error> {
+        Ok(self.caps().ambient & cap_bit(cap)? != 0)
     }
 
     pub fn read_bounding(&self, cap: u32) -> Result<bool, Error> {

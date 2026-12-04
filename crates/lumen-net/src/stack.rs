@@ -649,7 +649,7 @@ impl<D: NetDevice> Stack<D> {
         }
         Ok(IfaceId::Eth0)
     }
-    fn local(&self, addr: IpAddress) -> bool {
+    pub fn local(&self, addr: IpAddress) -> bool {
         loopback(addr)
             || self.interfaces[1]
                 .as_ref()

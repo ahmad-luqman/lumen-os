@@ -16,6 +16,9 @@ pub struct File {
 pub struct Access(u8);
 
 impl Access {
+    pub const fn from_mask(mask: u8) -> Self {
+        Self(mask & 7)
+    }
     pub const READ: Self = Self(4);
     pub const WRITE: Self = Self(2);
     pub const EXECUTE: Self = Self(1);
@@ -31,6 +34,57 @@ pub enum PtraceMode {
 }
 
 impl Creds {
+    /// Linux `copy_process`: the real uid's tasks, with initial-root and cap exemptions.
+    pub fn may_fork(&self, count: u64, limit: u64) -> bool {
+        self.uids.real == 0 || self.capable(CAP_SYS_RESOURCE) || self.capable(CAP_SYS_ADMIN) || count < limit
+    }
+
+    fn all_ids_match(&self, uid: u32, gid: u32) -> bool {
+        [self.uids.real, self.uids.effective, self.uids.saved].iter().all(|id| *id == uid)
+            && [self.gids.real, self.gids.effective, self.gids.saved].iter().all(|id| *id == gid)
+    }
+    /// Linux `set_one_prio_perm` / `check_same_owner`.
+    pub fn may_renice(&self, target: &Self) -> bool {
+        self.capable(CAP_SYS_NICE)
+            || self.uids.effective == target.uids.real
+            || self.uids.effective == target.uids.effective
+    }
+    /// Linux `check_prlimit_permission`.
+    pub fn may_prlimit(&self, target: &Self) -> bool {
+        self.capable(CAP_SYS_RESOURCE) || target.all_ids_match(self.uids.real, self.gids.real)
+    }
+    /// Linux `scm_check_creds`: id checks precede the pid lookup.
+    pub fn may_send_ucred(&self, uid: u32, gid: u32) -> Result<(), Error> {
+        if self.user_ns != UserNs::Initial {
+            return Err(Error::Invalid);
+        }
+        if (!self.uids.contains(uid) && !self.capable(CAP_SETUID))
+            || (!self.gids.contains(gid) && !self.capable(CAP_SETGID))
+        {
+            return Err(Error::Permission);
+        }
+        Ok(())
+    }
+    /// Linux `inode_owner_or_capable`.
+    pub fn owner_or_capable(&self, file: File) -> bool {
+        self.uids.fs == file.uid || self.capable(CAP_FOWNER)
+    }
+
+    /// Linux v6.12 `inode_init_owner` and `mode_strip_sgid` (fs/namei.c).
+    pub fn init_owner(&self, parent: File, mut mode: u16, is_dir: bool) -> (u32, u32, u16) {
+        let gid = if parent.mode & 0o2000 != 0 {
+            if is_dir {
+                mode |= 0o2000;
+            } else if mode & 0o2010 == 0o2010 && !self.in_group(parent.gid) && !self.capable(CAP_FSETID) {
+                mode &= !0o2000;
+            }
+            parent.gid
+        } else {
+            self.gids.fs
+        };
+        (self.uids.fs, gid, mode)
+    }
+
     /// Linux v6.12 `fs/namei.c:generic_permission`: root still needs some
     /// execute bit for a regular file; DAC_READ_SEARCH never overrides write.
     pub fn may_access(&self, file: File, access: Access) -> bool {
@@ -52,13 +106,15 @@ impl Creds {
     }
 
     /// `fs/open.c:access_override_creds`: use real IDs and only real root's
-    /// permitted capabilities. S1 requires this even with NO_SETUID_FIXUP.
+    /// permitted capabilities, unless NO_SETUID_FIXUP preserves the effective set.
     /// The temporary credential cannot escape this permission check.
     pub fn may_access_real(&self, file: File, access: Access) -> bool {
         let mut new = self.clone();
         new.uids.fs = self.uids.real;
         new.gids.fs = self.gids.real;
-        new.caps.effective = if self.uids.real == 0 { self.caps.permitted } else { 0 };
+        if self.securebits & SECBIT_NO_SETUID_FIXUP == 0 {
+            new.caps.effective = if self.uids.real == 0 { self.caps.permitted } else { 0 };
+        }
         new.may_access(file, access)
     }
 
@@ -67,10 +123,10 @@ impl Creds {
         parent.mode & 0o1000 == 0 || self.uids.fs == parent.uid || self.uids.fs == file_uid || self.capable(CAP_FOWNER)
     }
 
-    /// `fs/attr.c:inode_change_ok`: owner or FOWNER; FSETID preserves SGID
+    /// `fs/attr.c:setattr_prepare`: owner or FOWNER; FSETID preserves SGID
     /// for a caller outside the file's group.
     pub fn chmod(&self, file: File, mode: u16) -> Result<u16, Error> {
-        if self.uids.fs != file.uid && !self.capable(CAP_FOWNER) {
+        if !self.owner_or_capable(file) {
             return Err(Error::Permission);
         }
         Ok(if self.in_group(file.gid) || self.capable(CAP_FSETID) { mode } else { mode & !0o2000 })
@@ -92,13 +148,29 @@ impl Creds {
         Ok(())
     }
 
-    /// `fs/inode.c:should_remove_suid`: clear SUID and executable SGID
+    /// `chown_common` always clears SUID on non-directories; SGID follows
+    /// `setattr_should_drop_sgid`, including its non-member case.
+    pub fn mode_after_chown(&self, file: File) -> u16 {
+        if file.directory {
+            return file.mode;
+        }
+        file.mode
+            & !(0o4000
+                | if file.mode & 0o0010 != 0 || (!self.in_group(file.gid) && !self.capable(CAP_FSETID)) {
+                    0o2000
+                } else {
+                    0
+                })
+    }
+
+    /// `fs/attr.c:setattr_should_drop_suidgid`: clear SUID and unauthorized SGID
     /// before a regular-file write unless the caller has FSETID.
-    pub fn mode_after_write(&self, mode: u16) -> u16 {
+    pub fn mode_after_write(&self, file: File) -> u16 {
+        let mode = file.mode;
         if self.capable(CAP_FSETID) {
             return mode;
         }
-        mode & !(0o4000 | if mode & 0o0010 != 0 { 0o2000 } else { 0 })
+        mode & !(0o4000 | if mode & 0o0010 != 0 || !self.in_group(file.gid) { 0o2000 } else { 0 })
     }
 
     /// `kernel/signal.c:kill_ok_by_cred` / `check_kill_permission`.
@@ -121,14 +193,13 @@ impl Creds {
             return true;
         }
         let (uid, gid, caps) = match mode {
-            PtraceMode::Fs => (self.uids.fs, self.gids.fs, self.caps().effective),
-            PtraceMode::Real => (self.uids.real, self.gids.real, self.caps().permitted),
+            PtraceMode::Fs => (self.uids.fs, self.gids.fs, self.stored_caps().effective),
+            PtraceMode::Real => (self.uids.real, self.gids.real, self.stored_caps().permitted),
         };
         let privileged = self.capable(CAP_SYS_PTRACE);
-        let ids_match = [target.uids.real, target.uids.effective, target.uids.saved].iter().all(|id| *id == uid)
-            && [target.gids.real, target.gids.effective, target.gids.saved].iter().all(|id| *id == gid);
+        let ids_match = target.all_ids_match(uid, gid);
         (ids_match || privileged)
             && (dumpable || privileged)
-            && (privileged || (self.user_ns == target.user_ns && target.caps().permitted & !caps == 0))
+            && (privileged || (self.user_ns.id() == target.user_ns.id() && target.stored_caps().permitted & !caps == 0))
     }
 }

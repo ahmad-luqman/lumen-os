@@ -523,6 +523,10 @@ impl SockOps for InetSocket {
         }
     }
     fn bind(&self, addr: &SockAddr) -> Result<(), u32> {
+        let ep = endpoint(self.family(), addr)?;
+        if !ep.addr.is_unspecified() && !self.with(|s, _| s.local(ep.addr)) {
+            return Err(errno::EADDRNOTAVAIL);
+        }
         let port = match addr {
             SockAddr::Inet(a) => a.port(),
             SockAddr::Inet6 { port, .. } => *port,

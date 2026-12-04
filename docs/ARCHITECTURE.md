@@ -4659,7 +4659,7 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     lines 185–187). The conflict is `-EADDRINUSE`, and with the
     range used up `-EADDRNOTAVAIL`.
   - `IPV6_V6ONLY` is settable before `bind`, and `-EINVAL` after. Bind reads
-    the entry’s family and option; the request cannot overwrite either.
+    the entry's family and option; the request cannot overwrite either.
   - `SO_REUSEPORT` doesn't spread connections: the first bound listener
     takes them (a deviation).
 - **`connect`:**
@@ -6309,7 +6309,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
   - **Limits**, as Linux's `can_do_mlock`: a caller without `CAP_IPC_LOCK` whose `RLIMIT_MEMLOCK` is 0 gets `-EPERM`, and one over its limit gets `-ENOMEM` (`mlock`, `mlock2`; `mlockall` likewise).
   - `MCL_FUTURE` locks future mappings in the count; `MCL_ONFAULT` and `MLOCK_ONFAULT` are accepted.
 - **memfd** (B2):
-  - **Backing:** a regular inode in a kernel-internal `tmpfs` instance (`DevId::MEMFD`, `0:11`, `st_nlink == 0`, `fstatfs` `TMPFS_MAGIC`). It has no per-mount quota and is charged to the shared `tmpfs` cap (B5; memory pressure, below). The internal mount retains B2’s zero block/file counts in `fstatfs`: the shared memory cap is not a per-mount size. Its name in `/proc/self/fd` is `/memfd:<name> (deleted)`.
+  - **Backing:** a regular inode in a kernel-internal `tmpfs` instance (`DevId::MEMFD`, `0:11`, `st_nlink == 0`, `fstatfs` `TMPFS_MAGIC`). It has no per-mount quota and is charged to the shared `tmpfs` cap (B5; memory pressure, below). The internal mount retains B2's zero block/file counts in `fstatfs`: the shared memory cap is not a per-mount size. Its name in `/proc/self/fd` is `/memfd:<name> (deleted)`.
   - **Seals** live in the inode. Writes (including `pwritev` and pipe-to-file `splice`), `ftruncate`, `MADV_REMOVE`'s punch, mode-zero `fallocate`, `chmod` (`F_SEAL_EXEC`) and shared writable `mmap`/`mprotect` check them, as Linux's shmem does (`shmem_file_write_iter`, `shmem_setattr`, `shmem_fallocate`, `memfd_check_seals_mmap`). Mode-zero `fallocate` checks only `F_SEAL_GROW` when extending EOF; write seals do not block allocation. Positional vectors pass the whole remaining request to the seal-aware write path. Direct copies check GROW against each 64 KiB round clamped to source EOF; pipe-to-file splice checks the available round before consuming pipe data.
     - A memfd made without `MFD_ALLOW_SEALING` (and without `MFD_NOEXEC_SEAL`) starts with `F_SEAL_SEAL`, so `F_ADD_SEALS` gives `-EPERM`. `MFD_NOEXEC_SEAL` gives mode `0666`, preset `F_SEAL_EXEC`, and allows sealing; adding `F_SEAL_EXEC` to an executable memfd also adds `F_SEAL_SHRINK|GROW|WRITE|FUTURE_WRITE` (after any caller-requested `F_SEAL_WRITE` writable-mapping check), and `F_SEAL_EXEC` prevents `chmod` from changing execute bits (`0111`).
     - A regular `tmpfs` file has the same preset `F_SEAL_SEAL`: `F_GET_SEALS` returns it and `F_ADD_SEALS` gives `-EPERM`.
@@ -6473,7 +6473,7 @@ lumen-inotify (#584) is the host-tested core the inotify issue wires in.
     - AF_UNIX input honors socket `O_NONBLOCK`, `SPLICE_F_NONBLOCK`, and output-pipe `O_NONBLOCK`. TCP input uses only socket `O_NONBLOCK`, ignoring the splice flag as Linux v6.12 does. UDP and Unix datagram/seqpacket inputs use one copied receive per call.
     - `SPLICE_F_MORE` and `SPLICE_F_MOVE` are hints and are accepted.
   - `tee`: pipe to pipe without consuming.
-  - `vmsplice`: copied user iovecs to a pipe through `PipeObject::push_user_pieces`, and pipe to user iovecs through `splice_core`; `SPLICE_F_GIFT` ignored. Writes are capped at `MAX_RW_COUNT` and free slots; reads retain the 64 KiB copy-buffer cap. Like v6.12, only `SPLICE_F_NONBLOCK` controls pipe waits here, not the descriptor’s `O_NONBLOCK`.
+  - `vmsplice`: copied user iovecs to a pipe through `PipeObject::push_user_pieces`, and pipe to user iovecs through `splice_core`; `SPLICE_F_GIFT` ignored. Writes are capped at `MAX_RW_COUNT` and free slots; reads retain the 64 KiB copy-buffer cap. Like v6.12, only `SPLICE_F_NONBLOCK` controls pipe waits here, not the descriptor's `O_NONBLOCK`.
   - `sendfile`, which keeps its M9 behaviour plus #512's edges, and fixes the two `sendfile_test` cases Lumen fails:
     - `SendFileTest.Overflow`: an offset plus count past `LLONG_MAX` is `-EINVAL`, from `rw_verify_area`.
     - `SendFileTest.SendFileToSelf`: in and out on the same file, which Linux allows. Today's read and write phases take `pos` one after the other, never both at once, and the same-descriptor check stops the shared offset being advanced twice.
@@ -8302,9 +8302,8 @@ pub struct Creds {                      // fields private; built only by lumen-c
     ambient: CapSet,                    // only the kernel's sandbox grant sets it (below)
     bset: CapSet,                       // bounding set
     securebits: u32,                    // SECBIT_* (include/uapi/linux/securebits.h)
-    user_ns: UserNs,                    // Initial | Child(u64 id, parent)
-    child_caps: Option<ChildCaps>,      // in a child user ns: the sets capget/capset show and change;
-                                        // no check honours them (below)
+    user_ns: UserNs,                    // Initial | Child { id, caps: ChildCaps };
+                                        // child sets are cosmetic, never authority
 }
 ```
 
@@ -8363,7 +8362,7 @@ pub struct Creds {                      // fields private; built only by lumen-c
     CHOWN, DAC_OVERRIDE, DAC_READ_SEARCH, FOWNER, FSETID, MKNOD,
     LINUX_IMMUTABLE, MAC_OVERRIDE (`include/linux/capability.h:57`).
 - **`setgroups`** (`kernel/groups.c:198`) needs `CAP_SETGID` (`may_setgroups`,
-  `:185`). Today's hard-coded `is_root = true` goes.
+  `:185`); unmapped child namespaces return EPERM before copying gids.
 - **`capget`/`capset`** (`kernel/capability.c:141`, `:220`):
   - **Header versions:**
     - v1, v2 and v3 headers are accepted;
@@ -8384,7 +8383,8 @@ pub struct Creds {                      // fields private; built only by lumen-c
     zero, else `-EINVAL`. It can't be cleared.
   - `PR_GET_NO_NEW_PRIVS`.
   - `PR_CAPBSET_READ`, and `PR_CAPBSET_DROP` (`CAP_SETPCAP`; `cap_prctl_drop`,
-    `commoncap.c:1235`). An invalid cap answers `-EINVAL`.
+    `commoncap.c:1235`). DROP checks the capability before validating the cap;
+    an invalid cap otherwise answers `-EINVAL`.
   - `PR_GET_SECUREBITS`, and `PR_SET_SECUREBITS` (`:1300`), which needs
     `CAP_SETPCAP`, and answers `-EPERM` to a change of a locked bit, an
     unlock, or an unknown bit (`:1301–1303`).
@@ -8403,21 +8403,25 @@ pub struct Creds {                      // fields private; built only by lumen-c
   fs), `Groups:`, `CapInh:`, `CapPrm:`, `CapEff:`, `CapBnd:`, `CapAmb:` and
   `NoNewPrivs:`, formatted as `fs/proc/array.c` does. A child-namespace
   caller sees the values shown below. Per-pid procfs files are owned by the
-  process's euid and egid, as Linux's `task_dump_owner` gives a dumpable
-  process.
+  process's euid and egid when dumpable, otherwise root:root (`task_dump_owner`).
+  `/proc/<pid>/fd` has mode 0500. Ptrace gates use one bound process and fail
+  closed after reap; id-map opens snapshot the current namespace, not the
+  namespace at inode creation.
 
 **`execve`.** It applies `bprm_fill_uid` (`fs/exec.c:1612`),
 `cap_bprm_creds_from_file` (`commoncap.c:886`) and `begin_new_exec`'s
 dumpable rule.
-- **Set-user-ID and set-group-ID bits are honoured.** Lumen has none today.
-  The bits are ignored in any of these five cases, each Linux's:
+- **Set-user-ID and set-group-ID bits are honoured.** The transform is
+  infallible after the loader has checked execution. The bits are ignored
+  in these four cases, each Linux's:
   1. the mount is `nosuid` (S2);
   2. `no_new_privs` is set;
   3. the caller can't exec the file;
-  4. the caller is in a child user namespace: the file's ids have no mapping
-     there (`fs/exec.c:1646`);
-  5. the caller's `FsState` is shared with another process
-     (`LSM_UNSAFE_SHARE`, `:1605`, which `commoncap.c:917` then cuts back).
+  4. the file's owner or group is unmapped, including every file in a child
+     user namespace (`fs/exec.c:1646`).
+
+  A shared `FsState` still honours the bits before the unsafe cutback below.
+  Its explicit user count tracks CLONE_FS and unshare, excluding transient Arcs.
 
   Set-group-ID needs `S_IXGRP` too.
 - **There are no file capabilities.** The `security.capability` xattr can't
@@ -8433,23 +8437,25 @@ dumpable rule.
      permitted becomes bset ∪ inheritable (`handle_privileged_root`, `:789`),
      and effective is set if the euid is 0.
   2. **Unsafe execs.** When `is_setid` or permitted grew, under
-     `no_new_privs`, or `LSM_UNSAFE_SHARE` without `CAP_SETUID`: any gain in
-     permitted is cut back to the old permitted, and euid/egid fall back to
-     uid/gid (`:917–925`).
+     `no_new_privs` or `LSM_UNSAFE_SHARE`, permitted is intersected with old
+     permitted. Only without `CAP_SETUID`, or under NNP, do euid/egid fall
+     back to uid/gid (`:917–927`).
   3. **Ambient.** It is cleared when `is_setid`, and otherwise survives.
      permitted then gains ambient.
-  4. **Effective.** It becomes permitted when the euid is 0, and ambient
-     otherwise.
+  4. **Effective.** It becomes permitted when step 1 set the effective flag
+     from the euid before the unsafe downgrade; otherwise it becomes ambient.
   5. **Saved ids.** suid and fsuid become euid; sgid and fsgid become egid;
      `SECBIT_KEEP_CAPS` is cleared.
 - **`dumpable`** goes back to 1 unless any of these holds (`fs/exec.c:1320`,
   `:1342`):
-  - euid ≠ uid or egid ≠ gid;
+  - the old euid ≠ uid or old egid ≠ gid;
   - the file isn't readable by the caller (`would_dump`);
-  - the exec raised privilege.
+  - `commit_resets_dumpable(old, new)` (effective/fs id change or permitted gain).
 
-  A raised exec also clears the parent-death signal.
-- **`AT_SECURE`** is `is_setid || (uid ≠ 0 && (euid == 0 || permitted ⊄
+  The final value is published after close-on-exec and replacing the old mm;
+  the old image never becomes dumpable in that interval. A secure or
+  permitted-raising exec also clears the parent-death signal.
+- **`AT_SECURE`** is `is_setid || (uid ≠ 0 && (effective_flag || permitted ⊄
   ambient))`, verbatim from `commoncap.c:967–971`, so ld-musl ignores
   `LD_*`.
 
@@ -8482,8 +8488,20 @@ transition, `CLONE_NEWUSER` included. It is a property test with a fixed
 seed. The pr-test-analyzer's mutant "`capset` can raise permitted" must fail
 them.
 
-**Enforcement.** Today `open`, `chmod`, `chown`, `kill` and `execve` check
-nothing, and new files are owned by 0. S1 adds the checks below.
+**Enforcement.** The kernel applies the pure credential decisions at the
+call sites below.
+- `RLIMIT_NPROC` counts tasks per real uid (including retained leaders),
+  exempting uid 0, CAP_SYS_RESOURCE and CAP_SYS_ADMIN.
+- `SO_PEERCRED` reports effective ids; implicit SCM_CREDENTIALS uses real ids.
+- `inotify_add_watch` requires read access. `linkat(AT_EMPTY_PATH)` allows
+  identical open credentials or CAP_DAC_READ_SEARCH, checking EBADF first.
+- Errno order: unknown namespace flags and NEWNS/NEWUSER with CLONE_FS give
+  EINVAL before privilege errors; single-thread unshare THREAD/SIGHAND/VM/SYSVSEM
+  are no-ops. CAPBSET_DROP checks EPERM before EINVAL; chown/truncate check
+  EROFS before DAC; SCM uid/gid permission precedes pid lookup; bind checks
+  address availability before privileged ports. Group/user setpriority tries
+  every task and returns the last error. All-refused kill(-1) returns 0;
+  a refused process-group kill returns EPERM.
 - **The rules for every row:**
   - A capability check is `capable(cap)`: the bit is in the caller's
     *effective* set, and the caller's `user_ns` is `Initial`.
@@ -8496,31 +8514,31 @@ nothing, and new files are owned by 0. S1 adds the checks below.
 
 | Call(s) | Check (v6.12) | Overriding capability |
 |---|---|---|
-| path walk (each directory) | search (`x`) via `generic_permission` (`fs/namei.c:406`, `acl_permission_check` `:345`); `lumen_vfs::check_access` already has the mode-bit part | `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` |
+| path walk (each directory) | search (`x`) via `generic_permission` (`fs/namei.c:406`, `acl_permission_check` `:345`); including the final parent for O_CREAT and namespace operations | `CAP_DAC_READ_SEARCH`, `CAP_DAC_OVERRIDE` |
 | `open`/`openat`/`creat` | read or write per `O_ACCMODE`; `O_TRUNC` needs write; creating needs write+search on the parent; opening a device node on a `nodev` mount → `EACCES` | `CAP_DAC_OVERRIDE` (for read and search on directories, also `CAP_DAC_READ_SEARCH`) |
 | `truncate`, `ftruncate` | write permission (`truncate`), a writable description (`ftruncate`) | `CAP_DAC_OVERRIDE` |
-| `faccessat`/`faccessat2` | as `open`, but with the real ids unless `AT_EACCESS`; a real uid 0 checks with permitted as effective, any other real uid with no capabilities (`access_override_creds`) | as `open` |
+| `faccessat`/`faccessat2` | as `open`, but with the real ids unless `AT_EACCESS`; a real uid 0 checks with permitted as effective, any other real uid with no capabilities, unless NO_SETUID_FIXUP preserves the effective set; X_OK on a regular file on noexec fails (`access_override_creds`) | as `open` |
 | `execve` | exec bit for the caller (for root, at least one `x` bit); a `noexec` mount → `EACCES` | `CAP_DAC_OVERRIDE` (not for the "some `x` bit" rule) |
 | `mmap`/`mprotect` with `PROT_EXEC` of a file | the description must be readable (as today); `mmap` of a file on a `noexec` mount → `EPERM` (`mm/mmap.c:413`), and it clears `VM_MAYEXEC`, so a later `mprotect(PROT_EXEC)` → `EACCES` (`mm/mprotect.c:807`). No exec-bit check, as Linux | none |
 | every path-based modifying call: `open` for write, `creat`, `mkdir`, `mknod`, `unlink`, `rmdir`, `rename`, `link`, `symlink`, `chmod`, `chown`, `utimensat`, `truncate` | `mnt_want_write`: the path's mount isn't `RDONLY` → else `EROFS`. A description opened for write holds a write reference on its mount (in its `OpenGuard`), so writes, `ftruncate` and shared writable `mmap` through it never see `EROFS`; instead S2's remount to read-only answers `EBUSY` while one exists (`mnt_make_readonly`, `fs/namespace.c:682`) | none |
-| `unlink`/`rmdir`/`rename` | write+search on the parent; a sticky directory needs ownership of the file or the directory (`may_delete`) | `CAP_FOWNER` for sticky, `CAP_DAC_OVERRIDE` |
+| `unlink`/`rmdir`/`rename` | write+search on the parent; moving a directory across parents also needs write on that directory (both for exchange); a sticky directory needs ownership of the file or the directory (`may_delete`) | `CAP_FOWNER` for sticky, `CAP_DAC_OVERRIDE` |
 | `chmod`/`fchmod` | owner (fsuid == i_uid); a non-member's set-group-ID bit is cleared | `CAP_FOWNER`; `CAP_FSETID` keeps set-group-ID |
-| `chown`/`lchown`/`fchown` | uid change: never without the cap; gid change: owner and member of the new gid; set-ID bits cleared on a change (`mode_after_chown` exists) | `CAP_CHOWN` |
-| `write`, `pwrite`, `writev`, `truncate`/`ftruncate`, `fallocate`, `copy_file_range`/`sendfile` into a file, and the first write fault on a shared writable mapping | `file_remove_privs`/`should_remove_suid` (`fs/inode.c`, `mm/filemap.c`): `S_ISUID` is cleared, and `S_ISGID` when `S_IXGRP` is set, before the data changes. Today's `Ext4Inode::write_locked` clears neither | `CAP_FSETID` keeps them |
+| `chown`/`lchown`/`fchown` | uid change: never without the cap; gid change: owner and member of the new gid; non-directory SUID and executable SGID cleared; non-executable SGID also cleared for non-members without FSETID (`Creds::mode_after_chown`) | `CAP_CHOWN` |
+| `write`, `pwrite`, `writev`, `truncate`/`ftruncate`, `fallocate`, `copy_file_range`/`sendfile` into a file, and the first write fault on a shared writable mapping | `file_remove_privs` / `setattr_should_drop_suidgid` (`fs/attr.c`): clear SUID, and SGID when group-execute is set or the writer is outside the file's group; after type/EROFS/EFBIG validation and before data changes | `CAP_FSETID` keeps them |
 | `utimensat` | explicit times: owner; `NULL` or `UTIME_NOW`: owner or write permission | `CAP_FOWNER` (explicit), `CAP_DAC_OVERRIDE` (now) |
-| new file, directory, node, symlink | owner = fsuid; group = fsgid, or the parent's gid if the parent is set-group-ID | none |
+| new file, directory, node, symlink | `init_owner`: fsuid, fsgid or the SGID parent's gid; inherit directory SGID, strip executable non-directory SGID for a non-member without FSETID; rollback failed initialization. Memfds use the same rule | `CAP_FSETID` |
 | a devpts slave at allocation | owner = the opener's fsuid, group `tty` (5), mode 0620, as Linux's devpts mounted `gid=5,mode=620` (`devpts_pty_new`) | none |
-| `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` | same thread group, or the caller's uid or euid equals the target's uid or suid (`kill_ok_by_cred`, `kernel/signal.c:814`); `SIGCONT` within the session always (`:849`). Signal 0 runs the same check: today's early return before it goes | `CAP_KILL` |
+| `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` | same thread group, or the caller's uid or euid equals the target's uid or suid (`kill_ok_by_cred`, `kernel/signal.c:814`); `SIGCONT` within the session always (`:849`). Signal 0 runs the same check; tty and orphaned-group kernel delivery use a privileged sender | `CAP_KILL` |
 | `setpriority`, `sched_setaffinity` on another process; lowering nice | the caller's euid equals the target's uid or euid; lowering past `RLIMIT_NICE` → `EACCES` (`can_nice`) | `CAP_SYS_NICE` |
-| `setrlimit`/`prlimit64` raising a hard limit; `prlimit64` on another process | `rlimit_checked(.., is_root)` gets the real answer | `CAP_SYS_RESOURCE` |
+| `setrlimit`/`prlimit64` raising a hard limit; `prlimit64` on another process | `may_prlimit` checks all target ids; hard-limit raises need the capability | `CAP_SYS_RESOURCE` |
 | `mlock`, `MAP_LOCKED`, `mlockall` past `RLIMIT_MEMLOCK` | `effective_memlock_limit` (`mem.rs:339`) gets the real answer | `CAP_IPC_LOCK` |
 | `SO_RCVBUFFORCE`, `SO_SNDBUFFORCE` → `EPERM`; `SO_DEBUG` → `EACCES` (`net/core/sock.c:1294`) | `capable_net_admin()` gets the real answer | `CAP_NET_ADMIN` |
 | `socket(SOCK_RAW)` and raw ICMP | → `EPERM` | `CAP_NET_RAW` |
 | `bind` to a port below 1024 | → `EACCES` | `CAP_NET_BIND_SERVICE` |
 | `AF_UNIX` `connect`/`sendto` to a pathname | write permission on the socket's inode (`net/unix/af_unix.c:1128`) → `EACCES` | `CAP_DAC_OVERRIDE` |
 | `SCM_CREDENTIALS` naming another pid, uid or gid | → `EPERM` | `CAP_SYS_ADMIN`, `CAP_SETUID`, `CAP_SETGID` |
-| `AF_UNIX` in-flight fd limit (`unix_gc.rs:9`) | the real check (`too_many_unix_fds`) | `CAP_SYS_RESOURCE`, `CAP_SYS_ADMIN` |
-| `TIOCSCTTY` with arg 1 (stealing a tty) | → `EPERM` (`drivers/tty/tty_jobctrl.c:390`) | `CAP_SYS_ADMIN` |
+| `AF_UNIX` in-flight fd limit (`unix_gc.rs:9`) | per-real-uid count (`too_many_unix_fds`) | `CAP_SYS_RESOURCE`, `CAP_SYS_ADMIN` |
+| `TIOCSCTTY` | arg 1 needs the cap only to steal from another session; a write-only fd also needs it, else `EPERM` (`drivers/tty/tty_jobctrl.c:390`) | `CAP_SYS_ADMIN` |
 | `/proc/<pid>/{fd/*,exe,maps,environ,ns/*}`, S2's `root` and `cwd` | `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` (`kernel/ptrace.c:276`, `fs/proc/base.c:709`) → `EACCES`/`EPERM`, as Linux per file | `CAP_SYS_PTRACE` |
 | `get_robust_list` on another thread | `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` (`kernel/futex/syscalls.c:68`): real ids, and permitted in place of effective → `EPERM` | `CAP_SYS_PTRACE` |
 | `capset`, the `setuid` family, `setgroups`, `PR_CAPBSET_DROP` | as above | `CAP_SETPCAP`, `CAP_SETUID`, `CAP_SETGID` |
@@ -8539,28 +8557,23 @@ nothing, and new files are owned by 0. S1 adds the checks below.
    also lets the owner of the target's namespace in; Lumen's child
    namespaces own nothing.
 
-**Rollout.**
-- Every process that runs today runs as root with full sets, and every check
-  passes for root as before. One exception: exec of a file with no `x` bit
-  for anyone, which root couldn't do anyway.
-- So the enforcement changes behaviour only once something drops privilege.
-- S1 sweeps `tools/linux-m7`…`linux-m10` and `tests/scenarios` for errno
-  expectations that assumed root. It also sweeps the hard-coded root sites:
-  `mem.rs:339`, `proc.rs`'s `is_root`, `sock.rs`'s `capable_net_admin`
-  and `:787`, `syscall/futex.rs:99` (`sys_get_robust_list`), `stat.rs`'s
-  `ROOT_ID`, `meta.rs`'s chown comment, `ns.rs:37`, `socket.rs:326`
-  (`check_cred_pid`), `dir.rs:326` (chdir's search check),
-  `unix_gc.rs:9` and `:577`, and `sys.rs:315`, `:411` and `:440`.
+**Rollout.** Kernel-launched `linux` commands start as root with full sets.
+Sandbox commands and processes that drop privilege exercise the enforcement
+checks above. Root still needs some execute bit to run a regular file.
 - **Lumen departs:**
+  - default sandbox uids (100000+N) restart each boot: on a persistent root,
+    sandbox N can access files belonging to an earlier boot's sandbox N;
+  - unprivileged ICMP datagram (ping) sockets are allowed; Linux's default
+    `ping_group_range` of `1 0` refuses them;
   - there are no ACLs, since `posix_acl` needs xattrs;
   - no call checks `CAP_LINUX_IMMUTABLE`, since there's no `chattr`.
 
 **The minimal user namespace.**
 - **Who can create one.** `unshare(CLONE_NEWUSER)` and `clone(CLONE_NEWUSER)`
   succeed for any caller, with Linux's refusals:
-  - `-EINVAL` for a multi-threaded caller (`check_unshare_flags`,
+  - `-EINVAL` for a multi-threaded `unshare` caller only (`check_unshare_flags`,
     `kernel/fork.c:3200`);
-  - `-EINVAL` for `clone` with `CLONE_FS` (`:2138`);
+  - `-EINVAL` for `clone` with `CLONE_FS` or `CLONE_THREAD` (`:2138`);
   - `-EPERM` in a `chroot` (`current_chrooted`,
     `kernel/user_namespace.c:105`), and for a nested namespace whose ids are
     unmapped.
@@ -8574,15 +8587,18 @@ nothing, and new files are owned by 0. S1 adds the checks below.
   Linux shows an unmapped one:
   - `getuid`, `getgid`, `stat` owners and status ids show the overflow ids,
     65534;
-  - `capget` and status show the **child sets** (`Creds::child_caps`),
+  - `capget` and status show the **child sets** (`UserNs::Child::caps`),
     which start as Linux gives the creator: permitted, effective and bset
     full, inheritable and ambient empty. `capset` changes them by the usual
     rules, so libcap and gVisor's `AutoCapability` work. No check ever
     honours them.
   - **Id arguments** other than -1 answer `-EINVAL`, as Linux's
     `make_kuid` in an unmapped namespace does: `setuid`, `setresuid`,
-    `setfsuid` (which returns 65534), `chown`, `setgroups` and
+    `setfsuid` (which returns 65534), `chown` and
     `SCM_CREDENTIALS` (`kernel/sys.c:627`, `:883`).
+- Creating a child resets securebits. `setgroups` returns EPERM before
+  copying or validating gids (`may_setgroups` fails without mappings). S2
+  adds the actual chroot check; S1 has no dummy `chrooted` argument.
 - **What it can do.** Every Lumen check goes through `capable()`, which a
   child namespace never passes. So `SO_RCVBUFFORCE` answers `-EPERM`, as the
   gVisor case expects. Its ids still count as its real ids for file access
@@ -8630,7 +8646,9 @@ nothing, and new files are owned by 0. S1 adds the checks below.
 - **Log line:** `INFO  sandbox: sandbox N: pid P (comm) uid U caps 0x… nnp`.
 
 **Locks.** `Process::creds` is a 10c leaf: nothing is taken or allocated
-under it. Checks run on a cloned `Arc` with no lock held. The `Groups` leaf
+under it. The dumpable-before-swap ordering is a review invariant: no
+deterministic concurrency test pins that store/CAS window, and it remains
+in the PR's not-tested list. Checks run on a cloned `Arc` with no lock held. The `Groups` leaf
 goes away.
 
 **Tests.**
@@ -9947,7 +9965,7 @@ Each lane keeps its own lines in section 9 current.
   auxiliary vector (`AT_PHDR` = mapped user VA `load_bias + PT_PHDR.p_vaddr` or
   `load_bias + seg.p_vaddr + (e_phoff - seg.p_offset)` in the `PT_LOAD`
   covering `e_phoff`, `AT_PHENT`, `AT_PHNUM`, `AT_PAGESZ = 4096`, `AT_ENTRY`,
-  `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID` from exec credentials, `AT_SECURE` from S1’s secure-exec transform (#653), `AT_CLKTCK = 100`,
+  `AT_UID`/`AT_EUID`/`AT_GID`/`AT_EGID` from exec credentials, `AT_SECURE` from S1's secure-exec transform (#653), `AT_CLKTCK = 100`,
   `AT_EXECFN`, `AT_RANDOM`, `AT_NULL`; `AT_BASE` is omitted or 0 for static
   PIE), `envp` pointers + null, `argv` pointers + null, and `argc` at `[rsp]`.
 - **M6 scope for `busybox ash`:** M6 runs embedded/test static `musl` binaries
@@ -10412,7 +10430,7 @@ this order, each `-EINVAL`:
 | `CLONE_CHILD_SETTID` | the child's tid written to `child_tid` in the child's memory by the child itself, with no lock held, before it first returns to user mode (a fault ignored, as Linux's `schedule_tail`) |
 | `CLONE_CHILD_CLEARTID` | `clear_child_tid = child_tid` |
 | `CLONE_SYSVSEM`, `CLONE_DETACHED`, `CLONE_IO`, `CLONE_PTRACE`, `CLONE_UNTRACED` | accepted, no effect (no System V semaphores, no ptrace; `CLONE_DETACHED` is ignored by Linux's `clone` too) |
-| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `CLONE_NEWUSER` creates S1’s unmapped child user namespace; `CLONE_NEWCGROUP` is a privileged no-op. Other namespace flags check initial-namespace `CAP_SYS_ADMIN` first (`-EPERM`), then return `-EINVAL` until built; `CLONE_PARENT`/`CLONE_PIDFD` remain `-EINVAL` (#653). |
+| `CLONE_PARENT`, `CLONE_PIDFD`, `CLONE_NEW*`, `CLONE_NEWTIME` | `CLONE_NEWUSER` creates S1's unmapped child user namespace; combining NEWUSER with FS/THREAD, or NEWNS with FS, gives `-EINVAL` before privilege checks; `CLONE_NEWCGROUP` is a privileged no-op. Other namespace flags check initial-namespace `CAP_SYS_ADMIN` first (`-EPERM`), then return `-EINVAL` until built; `CLONE_PARENT`/`CLONE_PIDFD` remain `-EINVAL` (#653). |
 | `CLONE_CLEAR_SIGHAND`, `CLONE_INTO_CGROUP` | `clone3`-only flags above bit 31; they cannot reach legacy `clone` after its 32-bit mask (`clone3` stays `-ENOSYS`) |
 
 The census (#337) saw exactly two flag sets: `0x4111` (`posix_spawn`'s
@@ -14077,8 +14095,8 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     while `readlink` and following the link (`open`, `stat`,
     `resolve_magic_link`) return `-ENOENT` (matching Linux's
     `proc_ns_dir_lookup`/`proc_ns_dir_readdir` and `exit_task_namespaces`);
-    after reap, `readlink` and following a held link return `-EACCES`
-    (`get_proc_task` fails). Deviation: Lumen has one initial network
+    after reap, `readlink` and following a held link return `-ESRCH`
+    (S1's bound-process check; Linux's `get_proc_task` path returns `-EACCES`). Deviation: Lumen has one initial network
     namespace with no `unshare`/`setns`, so every live process resolves to the
     same initial net-namespace inode; and `OpenFile::path` stores the caller's
     opened path string rather than Linux's `d_path`, so an `O_PATH | O_NOFOLLOW`
@@ -14155,6 +14173,12 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
 Every lock in the VM/storage/VFS stack, M8's process, signal and IPC
 locks, and M9's socket and epoll locks, obeys a strict acyclic total
 order: a lock may be taken while holding only locks above it.
+
+S1's `sandbox::LAUNCH` is an outer sleeping lock, held until the child
+publishes credentials. Its out/error spinlock slots move results only,
+with allocation and drops outside. `unix_gc::USER_INFLIGHT` is a sleeping
+leaf acquired before socket/queue locks; per-user counter atomics are
+then updated under `UNIX_INFLIGHT` without allocation or blocking.
 
 ```text
 00. Whole-object locks above Lock 0 (sleeping locks; M9, designed in #450),
@@ -14238,6 +14262,8 @@ order: a lock may be taken while holding only locks above it.
     `vfs::procfs::INIT_NET_NS` is a leaf `SleepMutex` holding the single
     kernel-wide initial net-namespace `Arc`, initialized at boot and cloned
     out in `resolve_magic_link` with no Lock 9 or `SpinLock` held;
+    procfs's `init_mnt_ns::SLOT` and `NAMESPACES` are sleeping leaves beside
+    INIT_NET_NS; snapshot credentials before acquiring either;
     each `Procfs` instance's inode cache (Wave A, "Between M10 and M11" in
     section 8) is a leaf beside it: nothing is taken under it, and it may
     be taken under Lock 0 and level 00)
@@ -14281,7 +14307,8 @@ order: a lock may be taken while holding only locks above it.
        (no allocation or waking). The following are each a leaf but for the heap, none taken with another of them:
        Process::mm, Process::files and Process::fs (the Option<Arc> slots),
        Process::exe_path, Process::console and Process::exit (B1's M7
-       state), M11's Process::creds (replacing Process::groups),
+       state), M11's Process::creds (replacing Process::groups) and
+       initial_creds::INITIAL (neither allocates or takes another lock),
        Process::mnt_ns, MNT_NAMESPACES, Process::net_ns, NET_NAMESPACES,
        NetNs::uplink and C1's audit queue, the devpts SLAVES table (taken under Tty::lock),
        Files::table, FsState::inner, TIMERS, CPU_TIMER_PROCS (leaf
@@ -15101,11 +15128,11 @@ lumen-unix holds no locks, wait queues or paths; this section adds them.
     dropped under a lock).
   - **The cap:** as Linux's `too_many_unix_fds` (`net/unix/af_unix.c:1836-1843`),
     checked before adding: a send is refused with `-ETOOMANYREFS` when the
-    global in-flight count (one uid, 0, in Lumen) already exceeds the sender's
+    sender's real-uid in-flight count already exceeds the sender's
     soft `RLIMIT_NOFILE`. With the limit at 8 and one descriptor a message, the
-    ninth send succeeds and the tenth is refused. Linux exempts
-    `CAP_SYS_ADMIN` and `CAP_SYS_RESOURCE`; Lumen doesn't, as #435 decided for
-    `RLIMIT_NPROC`: everyone is root, so an exemption would leave no cap.
+    ninth send succeeds and the tenth is refused. Both Linux and Lumen exempt
+    `CAP_SYS_ADMIN` and `CAP_SYS_RESOURCE`. RLIMIT_NPROC likewise counts per
+    real uid and exempts those capabilities and uid 0 (S1).
 - **The collector (C2, `kernel/src/net/unix_gc.rs`).** Lumen's own
   mark-and-sweep, with Linux's death rule: a socket is dead when only
   in-flight references reach it (Linux's `unix_vertex_dead` compares

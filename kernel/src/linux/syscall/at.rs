@@ -265,6 +265,10 @@ pub(super) struct Start {
 }
 
 impl Start {
+    pub(super) fn from_file(file: &process::KernelFile) -> Self {
+        Self { dir: Some(Arc::clone(file.inode())), base: Some(Arc::clone(&file.path)) }
+    }
+
     /// lumen-vfs's `start_dir` for this start: private, so it reaches
     /// lumen-vfs only through the operations below.
     fn dir(&self) -> Option<&Arc<dyn VfsInode>> {

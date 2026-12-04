@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use lumen_vfs::{
     AdvisoryLocks, DevId, DirEntry, Escaped, FileSystem, Ino, InodeType, Metadata, RenameFlags, SetTime, Timespec,
-    VfsError, VfsInode, mode_after_chown, next_detached_ino, next_lock_id,
+    VfsError, VfsInode, next_detached_ino, next_lock_id,
 };
 
 use crate::linux::general;
@@ -942,9 +942,6 @@ impl TmpfsInode {
         if self.inode_type != InodeType::File {
             return Err(VfsError::Inval);
         }
-        if !buf.is_empty() {
-            super::cred::remove_privs(self)?;
-        }
         let mut meta = self.meta.lock();
         let offset = offset.unwrap_or(meta.size);
         if buf.is_empty() {
@@ -982,6 +979,13 @@ impl TmpfsInode {
         } else {
             buf
         };
+        lumen_vfs::page::spans(offset, buf.len()).ok_or(VfsError::FBig)?;
+        meta.mode = super::cred::current().mode_after_write(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: false,
+        });
         let done = self.pages.lock().write_from(offset, buf, meta.size, |_| CachePage::new_zeroed())?;
         let written_end = offset + done as u64;
         let now = time::realtime_timespec();
@@ -1676,7 +1680,6 @@ impl VfsInode for TmpfsInode {
     }
 
     fn truncate(&self, new_size: u64) -> Result<(), VfsError> {
-        super::cred::remove_privs(self)?;
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }
@@ -1690,6 +1693,12 @@ impl VfsInode for TmpfsInode {
         {
             return Err(VfsError::Perm);
         }
+        meta.mode = super::cred::current().mode_after_write(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: false,
+        });
         self.pages.lock().resize(meta.size, new_size);
         let now = time::realtime_timespec();
         meta.size = new_size;
@@ -1712,7 +1721,14 @@ impl VfsInode for TmpfsInode {
     }
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
+        let creds = crate::vfs::cred::current();
         let mut meta = self.meta.lock();
+        let mode = creds.mode_after_chown(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: self.inode_type == InodeType::Dir,
+        });
         if let Some(u) = uid {
             meta.uid = u;
         }
@@ -1720,7 +1736,7 @@ impl VfsInode for TmpfsInode {
             meta.gid = g;
         }
         // In the same hold (`VfsInode::set_owner`'s contract).
-        meta.mode = mode_after_chown(self.inode_type, meta.mode);
+        meta.mode = mode;
         meta.ctime = time::realtime_timespec();
         Ok(())
     }

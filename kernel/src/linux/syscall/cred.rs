@@ -17,66 +17,46 @@ pub(super) fn change(f: impl Fn(&Creds) -> Result<Creds, Error>) -> u64 {
     finish(process::current_process().update_creds(|old| f(old).map(|new| (new, 0)).map_err(error)))
 }
 
-pub(super) fn ids(nr: u32, a: u32, b: u32, c: u32) -> u64 {
-    match nr {
-        general::__NR_setuid => change(|old| old.setuid(a)),
-        general::__NR_setgid => change(|old| old.setgid(a)),
-        general::__NR_setreuid => change(|old| old.setreuid(a, b)),
-        general::__NR_setregid => change(|old| old.setregid(a, b)),
-        general::__NR_setresuid => change(|old| old.setresuid(a, b, c)),
-        general::__NR_setresgid => change(|old| old.setresgid(a, b, c)),
-        _ => neg_errno(errno::EINVAL),
-    }
-}
-
-pub(super) fn getid(nr: u32) -> u64 {
-    let c = process::current_process().creds();
-    let id = match nr {
-        general::__NR_getuid => c.uids().real,
-        general::__NR_geteuid => c.uids().effective,
-        general::__NR_getgid => c.gids().real,
-        general::__NR_getegid => c.gids().effective,
-        _ => unreachable!(),
-    };
-    u64::from(c.visible_id(id))
-}
-
 pub(super) fn sys_getuid() -> u64 {
-    getid(general::__NR_getuid)
+    let c = crate::vfs::cred::current();
+    u64::from(c.visible_id(c.uids().real))
 }
 pub(super) fn sys_geteuid() -> u64 {
-    getid(general::__NR_geteuid)
+    let c = crate::vfs::cred::current();
+    u64::from(c.visible_id(c.uids().effective))
 }
 pub(super) fn sys_getgid() -> u64 {
-    getid(general::__NR_getgid)
+    let c = crate::vfs::cred::current();
+    u64::from(c.visible_id(c.gids().real))
 }
 pub(super) fn sys_getegid() -> u64 {
-    getid(general::__NR_getegid)
+    let c = crate::vfs::cred::current();
+    u64::from(c.visible_id(c.gids().effective))
 }
 pub(super) fn sys_setuid(a: u32) -> u64 {
-    ids(general::__NR_setuid, a, 0, 0)
+    change(|c| c.setuid(a))
 }
 pub(super) fn sys_setgid(a: u32) -> u64 {
-    ids(general::__NR_setgid, a, 0, 0)
+    change(|c| c.setgid(a))
 }
 pub(super) fn sys_setreuid(a: u32, b: u32) -> u64 {
-    ids(general::__NR_setreuid, a, b, 0)
+    change(|c| c.setreuid(a, b))
 }
 pub(super) fn sys_setregid(a: u32, b: u32) -> u64 {
-    ids(general::__NR_setregid, a, b, 0)
+    change(|c| c.setregid(a, b))
 }
-pub(super) fn sys_setresuid(a: u32, b: u32, c: u32) -> u64 {
-    ids(general::__NR_setresuid, a, b, c)
+pub(super) fn sys_setresuid(a: u32, b: u32, d: u32) -> u64 {
+    change(|c| c.setresuid(a, b, d))
 }
-pub(super) fn sys_setresgid(a: u32, b: u32, c: u32) -> u64 {
-    ids(general::__NR_setresgid, a, b, c)
+pub(super) fn sys_setresgid(a: u32, b: u32, d: u32) -> u64 {
+    change(|c| c.setresgid(a, b, d))
 }
 
 /// Returns None for options implemented by the task/name prctl adapter.
 pub(super) fn prctl(option: u32, a: u64, b: u64, c: u64, d: u64) -> Option<u64> {
     let p = process::current_process();
     let caps = p.creds();
-    let valid_cap = || u32::try_from(a).ok().filter(|&cap| cap <= lumen_cred::CAP_LAST_CAP);
+    let valid_cap = || u32::try_from(a).ok();
     Some(match option {
         3 => u64::from(p.dumpable.load(Ordering::Acquire)), // GET_DUMPABLE
         4 => {
@@ -88,7 +68,7 @@ pub(super) fn prctl(option: u32, a: u64, b: u64, c: u64, d: u64) -> Option<u64> 
         }
         7 => u64::from(caps.securebits() & SECBIT_KEEP_CAPS != 0),
         8 => {
-            if a > 1 {
+            if a > u64::from(u32::MAX) {
                 neg_errno(errno::EINVAL)
             } else {
                 change(|old| old.set_keepcaps(a as u32))
@@ -98,6 +78,7 @@ pub(super) fn prctl(option: u32, a: u64, b: u64, c: u64, d: u64) -> Option<u64> 
             Some(cap) => finish(caps.read_bounding(cap).map(u64::from).map_err(error)),
             None => neg_errno(errno::EINVAL),
         },
+        24 if !caps.capable(lumen_cred::CAP_SETPCAP) => neg_errno(errno::EPERM),
         24 => match valid_cap() {
             Some(cap) => change(|old| old.drop_bounding(cap)),
             None => neg_errno(errno::EINVAL),
@@ -134,11 +115,8 @@ pub(super) fn prctl(option: u32, a: u64, b: u64, c: u64, d: u64) -> Option<u64> 
             let Ok(cap) = u32::try_from(b) else {
                 return Some(neg_errno(errno::EINVAL));
             };
-            if cap > lumen_cred::CAP_LAST_CAP {
-                return Some(neg_errno(errno::EINVAL));
-            }
             match a {
-                1 => u64::from(lumen_cred::contains(caps.caps().ambient, cap)),
+                1 => finish(caps.ambient_is_set(cap).map(u64::from).map_err(error)),
                 2 => change(|old| old.ambient(Ambient::Raise(cap))),
                 3 => change(|old| old.ambient(Ambient::Lower(cap))),
                 _ => neg_errno(errno::EINVAL),
@@ -160,8 +138,7 @@ pub(crate) fn namespace_flags(flags: u32) -> Result<(), u32> {
         | general::CLONE_NEWIPC
         | general::CLONE_NEWTIME;
     if flags & other != 0
-        && (flags & general::CLONE_NEWUSER != 0
-            || !process::current_process().creds().capable(lumen_cred::CAP_SYS_ADMIN))
+        && (flags & general::CLONE_NEWUSER != 0 || !crate::vfs::cred::current().capable(lumen_cred::CAP_SYS_ADMIN))
     {
         return Err(errno::EPERM);
     }
@@ -171,20 +148,30 @@ pub(crate) fn namespace_flags(flags: u32) -> Result<(), u32> {
     Ok(())
 }
 
-pub(crate) fn child_namespace(old: &Creds) -> Result<Creds, u32> {
+pub(crate) fn child_namespace(old: &Creds, threaded: bool) -> Result<Creds, u32> {
     static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-    old.new_user_namespace(NEXT.fetch_add(1, Ordering::Relaxed), process::current_process().has_extra_threads(), false)
-        .map_err(error)
+    old.new_user_namespace(NEXT.fetch_add(1, Ordering::Relaxed), threaded).map_err(error)
 }
 
 pub(super) fn sys_unshare(flags: u32) -> u64 {
     finish((|| {
-        namespace_flags(flags)?;
-        if flags & !(general::CLONE_NEWUSER | general::CLONE_NEWCGROUP | general::CLONE_FILES | general::CLONE_FS) != 0
-        {
+        const NOOPS: u32 = general::CLONE_THREAD | general::CLONE_SIGHAND | general::CLONE_VM | general::CLONE_SYSVSEM;
+        const NAMESPACES: u32 = general::CLONE_NEWUSER
+            | general::CLONE_NEWCGROUP
+            | general::CLONE_NEWNS
+            | general::CLONE_NEWNET
+            | general::CLONE_NEWUTS
+            | general::CLONE_NEWIPC
+            | general::CLONE_NEWPID
+            | general::CLONE_NEWTIME;
+        if flags & !(NAMESPACES | NOOPS | general::CLONE_FILES | general::CLONE_FS) != 0 {
             return Err(errno::EINVAL);
         }
         let p = process::current_process();
+        if flags & (NOOPS | general::CLONE_NEWUSER) != 0 && p.has_extra_threads() {
+            return Err(errno::EINVAL);
+        }
+        namespace_flags(flags)?;
         let files = if flags & general::CLONE_FILES != 0 { Some(process::prepare_exec_files()?) } else { None };
         let fs = if flags & (general::CLONE_FS | general::CLONE_NEWUSER) != 0 {
             Some(p.prepare_unshare_fs()?)
@@ -192,7 +179,7 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
             None
         };
         if flags & general::CLONE_NEWUSER != 0 {
-            p.update_creds(|old| child_namespace(old).map(|new| (new, ())))?;
+            p.update_creds(|old| child_namespace(old, p.has_extra_threads()).map(|new| (new, ())))?;
         }
         // No fallible operation follows the credential publication.
         if let Some(files) = files {
@@ -221,10 +208,7 @@ pub(super) fn sys_setns(fd: super::at::Fd, kind: u32) -> u64 {
             return Err(errno::EINVAL);
         }
         let p = process::current_process();
-        let own = match p.creds().user_ns() {
-            lumen_cred::UserNs::Initial => 0,
-            lumen_cred::UserNs::Child { id, .. } => id,
-        };
+        let own = p.creds().user_ns().id();
         if ns == own || p.has_extra_threads() || p.shared_fs() {
             return Err(errno::EINVAL);
         }
@@ -241,6 +225,130 @@ mod tests {
     use lumen_cred::*;
 
     crate::ktest!(
+        fn credentials_linkat_open_creds_noexec_and_readonly_order() {
+            use super::super::{at, meta, ns, stat};
+            use lumen_vfs::{VfsCacheOps, mount::MountPolicy};
+            process::in_test_process(|_| {
+                kassert_eq!(change(|_| Creds::sandbox(1000, 1000, 0)), 0);
+                let base = process::KTEST_USER_VA;
+                crate::user::copy_to_user(base, b"\0").map_err(|_| "empty")?;
+                crate::user::copy_to_user(base + 16, b"/tmp/cred-link-dest\0").map_err(|_| "dest")?;
+                crate::user::copy_to_user(base + 80, b"/tmp/cred-link-source\0").map_err(|_| "source")?;
+                let file = process::open_kernel_file(b"/tmp/cred-link-source", general::O_CREAT, 0o755)
+                    .map_err(|_| "create")?;
+                let inode = file.inode().clone();
+                let fd = process::install_current_fd(file, false).map_err(|_| "fd")?;
+                let link = |fd: i32| {
+                    ns::sys_linkat(
+                        at::reg(fd as u64),
+                        at::reg(base),
+                        at::reg((-100i64) as u64),
+                        at::reg(base + 16),
+                        at::reg(u64::from(general::AT_EMPTY_PATH)),
+                    )
+                };
+                kassert_eq!(link(fd), 0);
+                lumen_vfs::ops::unlink_at(crate::vfs::tables(), None, b"/tmp/cred-link-dest", false)
+                    .map_err(|_| "unlink dest")?;
+                // Equal-valued credentials still have a new identity after commit.
+                kassert_eq!(change(|c| c.capset(0, 0, 0)), 0);
+                kassert_eq!(link(fd), neg_errno(errno::ENOENT));
+                kassert_eq!(link(777), neg_errno(errno::EBADF));
+                let policy = crate::vfs::tables().mount_policy(inode.dev_id()).ok_or("mount")?;
+                let old = policy.flags();
+                let access = || stat::sys_faccessat(at::reg((-100i64) as u64), at::reg(base + 80), at::reg(1));
+                let result = (|| {
+                    kassert_eq!(access(), 0);
+                    policy.set_flags(old | MountPolicy::NOEXEC).map_err(|_| "noexec")?;
+                    kassert_eq!(access(), neg_errno(errno::EACCES));
+                    inode.set_mode(0o555).map_err(|_| "mode")?;
+                    kassert_eq!(meta::sys_chown(at::reg(base + 80), 0, u32::MAX), neg_errno(errno::EPERM));
+                    kassert_eq!(meta::sys_truncate(at::reg(base + 80), 0), neg_errno(errno::EACCES));
+                    policy.set_flags(old | MountPolicy::RDONLY).map_err(|_| "readonly")?;
+                    kassert_eq!(meta::sys_chown(at::reg(base + 80), 0, u32::MAX), neg_errno(errno::EROFS));
+                    kassert_eq!(meta::sys_truncate(at::reg(base + 80), 0), neg_errno(errno::EROFS));
+                    Ok(())
+                })();
+                policy.set_flags(old).map_err(|_| "restore mount")?;
+                process::close_current_fd(fd).map_err(|_| "close")?;
+                lumen_vfs::ops::unlink_at(crate::vfs::tables(), None, b"/tmp/cred-link-source", false)
+                    .map_err(|_| "unlink source")?;
+                result
+            })?
+        }
+    );
+
+    crate::ktest!(
+        fn credentials_memfd_syscall_owner_chmod_chown() {
+            process::in_test_process(|_| {
+                kassert_eq!(change(|_| Creds::sandbox(1000, 1000, 0)), 0);
+                let addr = process::KTEST_USER_VA;
+                crate::user::copy_to_user(addr, b"cred-memfd\0").map_err(|_| "name")?;
+                let fd = super::super::mem::sys_memfd_create(super::super::at::reg(addr), 0);
+                kassert!((fd as i64) >= 0);
+                let file = process::current_file(fd as i32).ok_or("memfd")?;
+                let meta = file.inode().stat().map_err(|_| "stat")?;
+                kassert_eq!((meta.uid, meta.gid), (1000, 1000));
+                kassert_eq!(super::super::meta::sys_fchmod(super::super::at::reg(fd), super::super::at::reg(0o600)), 0);
+                kassert_eq!(super::super::meta::sys_fchown(super::super::at::reg(fd), 1000, 1000), 0);
+                process::close_current_fd(fd as i32).map_err(|_| "close")?;
+                Ok(())
+            })?
+        }
+    );
+
+    crate::ktest!(
+        fn credentials_namespace_errno_order_and_single_thread_noops() {
+            process::in_test_process(|_| {
+                kassert_eq!(change(|_| Creds::sandbox(1000, 1000, 0)), 0);
+                kassert_eq!(
+                    sys_unshare(
+                        general::CLONE_THREAD | general::CLONE_SIGHAND | general::CLONE_VM | general::CLONE_SYSVSEM
+                    ),
+                    0
+                );
+                kassert_eq!(sys_unshare(general::CLONE_NEWNS | 1), neg_errno(errno::EINVAL));
+                for flags in [general::CLONE_NEWNS | general::CLONE_FS, general::CLONE_NEWUSER | general::CLONE_FS] {
+                    kassert_eq!(process::clone_flags(flags | general::SIGCHLD, 0).err(), Some(errno::EINVAL));
+                }
+                kassert_eq!(prctl(24, 99, 0, 0, 0), Some(neg_errno(errno::EPERM)));
+                Ok(())
+            })?
+        }
+    );
+
+    crate::ktest!(
+        fn credentials_tty_signal_privileged_cross_uid() {
+            process::in_test_process(|pid| {
+                use lumen_signal::{Blocked, SigSet, Signal};
+                process::set_current_blocked(Blocked::new(SigSet::of(&[Signal::WINCH])));
+                process::in_test_child(move |_| {
+                    process::setpgid(0, 0).map_err(|_| "separate group")?;
+                    kassert_eq!(change(|_| Creds::sandbox(1000, 1000, 0)), 0);
+                    kassert_eq!(
+                        process::send_process_checked(
+                            -(pid as i32),
+                            Ok(None),
+                            lumen_signal::pending::SenderClass::SiUser
+                        ),
+                        Err(errno::EPERM)
+                    );
+                    kassert_eq!(super::super::signal::sys_tkill(pid as i32, 0), neg_errno(errno::EPERM));
+                    kassert_eq!(super::super::signal::sys_tgkill(pid as i32, pid as i32, 0), neg_errno(errno::EPERM));
+                    kassert_eq!(
+                        process::send_process_checked(-1, Ok(None), lumen_signal::pending::SenderClass::SiUser),
+                        Ok(())
+                    );
+                    process::tty_signal(-(pid as i32), Signal::WINCH);
+                    Ok(())
+                })?;
+                kassert!(process::current_pending().contains(Signal::WINCH));
+                Ok(())
+            })?
+        }
+    );
+
+    crate::ktest!(
         fn credentials_commit_dumpable_and_all_pdeath_signals() {
             process::in_test_process(|_| {
                 let p = process::current_process();
@@ -248,7 +356,7 @@ mod tests {
                 process::current_thread().set_pdeath_signal(Some(lumen_signal::Signal::TERM));
                 sibling.set_pdeath_signal(Some(lumen_signal::Signal::TERM));
                 p.dumpable.store(1, Ordering::Release);
-                let changed = ids(general::__NR_setresuid, 1234, 1234, 1234);
+                let changed = sys_setresuid(1234, 1234, 1234);
                 let snapshot = p.creds();
                 let dumpable = p.dumpable.load(Ordering::Acquire);
                 let sibling_signal = sibling.pdeath_signal();
@@ -258,7 +366,7 @@ mod tests {
                 kassert_eq!(dumpable, 0);
                 kassert_eq!(process::current_thread().pdeath_signal(), None);
                 kassert_eq!(sibling_signal, None);
-                kassert_eq!(ids(general::__NR_setuid, 0, 0, 0), neg_errno(errno::EPERM));
+                kassert_eq!(sys_setuid(0), neg_errno(errno::EPERM));
                 Ok(())
             })?
         }
@@ -294,7 +402,7 @@ mod tests {
                 let attempts = worker.join()??;
                 kassert_eq!(ret, 0);
                 kassert!(attempts >= 2);
-                let c = process::current_process().creds();
+                let c = crate::vfs::cred::current();
                 kassert_eq!(c.uids().saved, 42);
                 kassert_eq!(c.caps().permitted & bit, 0);
                 Ok(())
@@ -316,8 +424,8 @@ mod tests {
                 process::remove_ktest_thread(&sibling);
                 kassert_eq!(refused, neg_errno(errno::EINVAL));
                 kassert_eq!(sys_unshare(general::CLONE_NEWUSER), 0);
-                kassert_eq!(getid(general::__NR_getuid), 65534);
-                kassert_eq!(ids(general::__NR_setuid, 0, 0, 0), neg_errno(errno::EINVAL));
+                kassert_eq!(sys_getuid(), 65534);
+                kassert_eq!(sys_setuid(0), neg_errno(errno::EINVAL));
                 kassert_eq!(super::super::sys::sys_setfsuid(0), 65534);
                 use super::super::at::reg;
                 let header = process::KTEST_USER_VA;
@@ -334,7 +442,7 @@ mod tests {
                 sets[12..16].fill(0);
                 crate::user::copy_to_user(data, &sets).map_err(|_| "capset data")?;
                 kassert_eq!(super::super::sys::sys_capset(reg(header), reg(data)), 0);
-                kassert_eq!(super::super::proc::sys_setgroups(1, reg(0)), neg_errno(errno::EINVAL));
+                kassert_eq!(super::super::proc::sys_setgroups(1, reg(0)), neg_errno(errno::EPERM));
 
                 let p = process::current_process();
                 kassert_eq!(p.creds().caps().effective, 0);
@@ -364,7 +472,10 @@ mod tests {
         fn credentials_ptrace_thread_group_subset_and_child_root() {
             process::in_test_process(|_| {
                 let target = process::current_process();
+                target.dumpable.store(0, Ordering::Release);
+                kassert_eq!(change(|c| c.capset(0, c.caps().permitted, 0)), 0);
                 kassert!(target.ptrace_may_access(&target, PtraceMode::Fs));
+                target.dumpable.store(1, Ordering::Release);
                 process::in_test_process(move |_| {
                     let caller = process::current_process();
                     kassert!(caller.ptrace_may_access(&target, PtraceMode::Fs));

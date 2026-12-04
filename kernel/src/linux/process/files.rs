@@ -280,6 +280,7 @@ impl Process {
 /// clone this Arc; procfs must not retain it. Thus its last Cwd is always
 /// dropped in thread context, outside every spinlock.
 pub struct FsState {
+    users: AtomicU32,
     inner: SpinLock<FsInner>,
 }
 
@@ -292,12 +293,23 @@ pub struct FsInner {
 }
 
 impl FsState {
+    pub(super) fn share(self: &Arc<Self>) -> Arc<Self> {
+        self.users.fetch_add(1, Ordering::AcqRel);
+        Arc::clone(self)
+    }
+    pub(super) fn leave(&self) {
+        self.users.fetch_sub(1, Ordering::AcqRel);
+    }
+    pub(super) fn users(&self) -> u32 {
+        self.users.load(Ordering::Acquire)
+    }
+
     pub(super) fn with_inner<R>(&self, f: impl FnOnce(&mut FsInner) -> R) -> R {
         f(&mut self.inner.lock())
     }
 
     pub(super) fn new(cwd: Cwd) -> Self {
-        Self { inner: SpinLock::new(FsInner { cwd, umask: DEFAULT_UMASK }) }
+        Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { cwd, umask: DEFAULT_UMASK }) }
     }
     pub(super) fn fork_copy(&self) -> Result<Self, VfsError> {
         let (inode, path, umask) = {
@@ -305,7 +317,7 @@ impl FsState {
             (Arc::clone(inner.cwd.inode()), Arc::clone(inner.cwd.path()), inner.umask)
         };
         let cwd = Cwd::new(OpenGuard::try_new(inode)?, &path)?;
-        Ok(Self { inner: SpinLock::new(FsInner { cwd, umask }) })
+        Ok(Self { users: AtomicU32::new(1), inner: SpinLock::new(FsInner { cwd, umask }) })
     }
 }
 
