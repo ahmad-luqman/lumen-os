@@ -9059,6 +9059,13 @@ as good as the volume's state when it's taken. `snap` runs these steps:
 1. Quiesce: N1 waits for in-flight ext4 operations through the volume's
    existing `WriteOp` count (`ext4.rs:1452`), refusing new ones meanwhile.
    N2 replaces this with the snap gate.
+   - **Shared writable mappings.** An already-mapped writable `MAP_SHARED`
+     page takes stores without entering ext4 or the fault path. So
+     quiescing first write-protects every shared writable PTE of the
+     volume's pages, as Linux's writeback does with `page_mkclean`. A later
+     store then faults into the shared-write fault path, which takes the
+     quiesce (N1) or try-enters the gate (N2) before it marks the page
+     dirty again.
 2. Run `sync_all` for the volume, in order: dirty file pages, the inode
    table, the `BlockCache`, then the device flush.
 3. Seal the old top: write its map, then the new layer table (A/B), then
@@ -9186,6 +9193,9 @@ checks the volume identity. A mismatch logs `ERROR` and ignores the store.
   - If the gate is closed, it drops Lock 1, waits at the gate with no lock
     held, and returns a new `FaultResult::Retry`. The fault then repeats,
     like Linux's `VM_FAULT_RETRY`.
+- **Shared-write faults:** the store fault that follows `snap`'s or
+  `undo`'s write-protect pass (N1's quiesce step) try-enters like any other
+  fault.
 - **Writeback from outside an entry point:** reclaim's dirty pass
   (`page_cache.rs:1786`), from kreclaimd and from the fault path's
   `reclaim_for_memory`.
