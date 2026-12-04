@@ -419,6 +419,10 @@ impl Event {
             lumen_ui::Action::Close => Action::Close,
             lumen_ui::Action::Minimize => Action::Minimize,
             lumen_ui::Action::Restore => Action::Restore,
+            // Terminal-only actions are never delivered to WASM apps.
+            lumen_ui::Action::Type(_) | lumen_ui::Action::Key(_) | lumen_ui::Action::Resize { .. } => {
+                return Err(TooLong);
+            }
         };
         Ok(Event::Request { node, action })
     }
@@ -680,7 +684,15 @@ mod tests {
             lumen_ui::Action::Minimize,
             lumen_ui::Action::Restore,
         ];
-        assert_eq!(actions.len(), lumen_ui::ActionKind::ALL.len());
+        // Terminal-only actions (Type, Key, Resize) have no WASM wire form.
+        assert_eq!(actions.len() + 3, lumen_ui::ActionKind::ALL.len());
+        for term_only in [
+            lumen_ui::Action::Type(String::from("a")),
+            lumen_ui::Action::Key(String::from("Enter")),
+            lumen_ui::Action::Resize { cols: 80, rows: 24 },
+        ] {
+            assert_eq!(Event::request(3, &term_only), Err(TooLong));
+        }
         for a in actions {
             let Ok(Event::Request { node: 3, action }) = Event::request(3, &a) else { panic!("{a:?}") };
             assert_eq!(lumen_ui::Action::from(action), a);

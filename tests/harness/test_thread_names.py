@@ -38,6 +38,7 @@ NAME_ARG = {
     "spawn_migratable": 0,
     "run_sized": 0,
     "run_elf_process": 0,
+    "spawn_elf_process": 0,
     "hold_with": 0,
     "adopted": 0,
     "spawned": 0,
@@ -48,6 +49,7 @@ NAME_ARG = {
     "spawn_test": 1,
     "spawn_test_migratable": 0,
     "spawn_ring3_on": 1,
+    "spawn_ring3_with_hooks": 1,
     "spawn_with": 1,
     "spawn_configured": 1,
     # A boot module's name for its thread (`ThreadName::new(module_name)`).

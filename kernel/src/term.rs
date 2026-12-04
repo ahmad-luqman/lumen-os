@@ -113,6 +113,15 @@ static DRAWING: AtomicUsize = AtomicUsize::new(0);
 /// Set when a crash report starts: no drawing starts afterwards (one under
 /// way on another CPU runs until that CPU is stopped).
 static STOPPED: AtomicBool = AtomicBool::new(false);
+/// Lock-free mirror of each virtual terminal's DECCKM state (`ESC[?1h`/`l`),
+/// read by the tty input thread without taking `SCREEN`.
+static APP_CURSOR: [AtomicBool; VTS] = [const { AtomicBool::new(false) }; VTS];
+
+/// Whether virtual terminal `vt` currently has DECCKM (application cursor-key
+/// mode) enabled.
+pub(crate) fn application_cursor(vt: usize) -> bool {
+    APP_CURSOR.get(vt).is_some_and(|flag| flag.load(Ordering::Acquire))
+}
 /// The boot CPU's tick at which the cursor flips next (output moves it on).
 static NEXT_BLINK: AtomicU64 = AtomicU64::new(0);
 /// Which canvas may draw: each [`Canvas`] keeps the value it was made
@@ -239,6 +248,7 @@ impl Screen {
     /// Feed `s` to virtual terminal `vt`, `\n` as CR LF (not drawn yet).
     fn feed(&mut self, vt: usize, s: &str) {
         write_text(&mut self.terms[vt], s);
+        APP_CURSOR[vt].store(self.terms[vt].application_cursor(), Ordering::Release);
         if vt == self.shown {
             self.show_cursor();
         }
@@ -1030,6 +1040,7 @@ pub(crate) fn write_bytes_to(vt: usize, bytes: &[u8]) -> bool {
     assert!(vt < VTS, "no virtual terminal {vt}");
     with_screen(|screen| {
         screen.terms[vt].write(bytes);
+        APP_CURSOR[vt].store(screen.terms[vt].application_cursor(), Ordering::Release);
         if vt == screen.shown {
             screen.show_cursor();
             screen.render();

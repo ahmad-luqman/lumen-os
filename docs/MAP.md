@@ -188,6 +188,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `desktop.rs`: the desktop (#153): the `compositor` thread (the back buffer, damage-only presents, the
   pointer drawn on the screen only, both input rings through `lumen_wm::Wm`, the cut), windows
   (`open_window`, `open_window_at`, `WindowHandle`: an owner's surface and a committed one, `commit`,
+  `resize` (#652: allocates fresh surfaces outside locks and swaps atomically with `Wm::resize`),
   `next_event`/`wait_event`/`wait_event_until`, a `Waker` for another thread, `Desktop::without_screen` for the
   ktests; `publish`: a toolkit's tree), each window's root node, the two demo windows, panels
   (#157: `open_panel`, the taskbar: frameless, in front, never focused, left out of `windows`), minimized
@@ -207,11 +208,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Theme` it is handed (`with_palette`: `taskbar_palette`, #157), its text `font::Text`, `refresh` committing
   only the damaged widgets), `ui invoke`'s `Request` (its reply slot; `start` gives the
   `Started` that answers; either answers for itself if dropped; a `RequestSlot`, a window's one
-  request slot, freed before its asker is woken, #207; `Answer::OwnerEnded`), Counter's owner, and `ui tree`/`ui invoke`. `termwin.rs`: terminal windows (#155): `terminal` opens one, its
-  owner thread (`terminal`: draws the grid, hands keys over, blinks the focused one's cursor) and its shell
-  (`term-shell`, `shell::run_in_window` on a closable console), joined on close; `term text <window>`.
+  request slot, freed before its asker is woken, #207; `Answer::OwnerEnded`), Counter's owner, and `ui tree`/`ui invoke`. `termwin.rs`: terminal windows (#155, #652): `terminal` opens a kernel-shell window (`term-shell`, `shell::run_in_window` on a closable console), and `terminal linux [cmd args...]` (default `/bin/sh -l`) opens a PTY terminal window (`open_pty`, `pty_owner`) over `/dev/pts/N` (`ConsoleIo::Pty`, `PreparedPty`, non-blocking master I/O with a 4 KiB `PendingInput` cap, DSR/DA replies drained outside locks, `term size <window> <cols> <rows>` resizing client area -> grid -> `TIOCSWINSZ`, `[process exited with status N]` kept open on child exit, `SIGHUP`+`SIGCONT` + 2 s `SIGKILL` on close); both publish a `terminal` automation child node (`type`, `key`, `resize`, `focus`); `term text <window>`.
   `taskbar.rs`: the desktop shell's taskbar (#157): a panel along the bottom, its `Launcher` menu
-  (Terminal, Mandelbrot, Life, Counter, then the bundled apps granting `desktop`, #206;
+  (Terminal, Linux terminal when `vfs::has_ext4_root()` (#652), Mandelbrot, Life, Counter, then the bundled apps granting `desktop`, #206;
   Life starting the Life app, which is left out of those, `LIFE_APP`, #202; refused while
   paused, a failure answered `Then::Failed`), a
   button per window, the `Clock` (the RTC polled without animating, `rtc::now_quiet`, its last reading kept
@@ -1273,7 +1272,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   minimize/restore and panels (#157: `open_panel`, frameless, kept in front, never
   focused, its rows reserved),
   `Wm` (stacking, focus: a click focuses and raises, closing the focused
-  one focuses the front one; hit testing; a left drag from a title bar
+  one focuses the front one; `resize` (#652: updates a window's client bounds and damages old and new frames); hit testing; a left drag from a title bar
   clamped to keep a strip on the screen; the implicit grab of a client
   press, until its last button is up, it loses the focus or input is
   interrupted; close-box clicks on a left release; `interrupt` (a pause,
@@ -1300,7 +1299,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `paint_in`); layout,
   hit testing, dispatch, painting through a `Text` trait, `FixedText` for
   tests), every widget an automation node (`NodeId` from one counter,
-  `Role` with its actions, value kind and flags, `Value`, `Action`,
+  `Role` with its actions, value kind and flags (incl. `Role::Terminal` and `Action::{Type, Key, Resize}`, #652), `Value`, `Action`,
   `StateFlags`, `AutomationNode`), `Ui::invoke` through the click's own
   handler, `App` (`ui_mut`, `apply`, `paint_over` handed an `Over`: surface, text, palette, the rects
   repainted; `take_drawn`: the app's own damage), `serve` (a request run on an app, what to answer)
@@ -1698,9 +1697,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `crates/lumen-queue`: lock-free single-producer, single-consumer byte
   queue (interrupt handler to thread; host-tested, incl. threads).
 - `crates/lumen-term`: terminal emulator core: `vte` escapes into a cell
-  grid, scrollback, damage tracking (host-tested, incl. a randomized model
-  renderer), `render::Renderer` (drawing only what changed on a
-  `CellTarget`, the cursor solid or hollow: the console's and the
+  grid, scrollback, damage tracking, DECCKM (`ESC[?1h`/`ESC[?1l`), zero-alloc
+  DSR (`5n`/`6n`) and DA (`c`/`0c`/`>c`) reply queueing, lock-safe
+  `prepare_resize`/`apply_resize` (#652) (host-tested, incl. a randomized model
+  renderer and `no_alloc` write gate), `encode` (#652: shared keyboard/key-name
+  encoder with 8-byte output, normal/DECCKM cursor keys, Ctrl/Alt modifiers and
+  F1-F12), `render::Renderer` (drawing only what changed on a
+  `CellTarget`, `resize`, the cursor solid or hollow: the console's and the
   terminal windows' renderer, #155), and `vt::Router`, a key ring per virtual terminal (the
   kernel fills them with each key routed to the terminal shown then).
 - `crates/lumen-shell`: shell core: word splitting with quotes (checked
@@ -2315,6 +2318,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
+- `tools/linux-m11/` (#652): M11 test probes built with `$(MUSL_EXE)` into
+  `build/linux/` and staged in `alpine-rootfs.ext4` and `alpine-dev.ext4`:
+  `m11_winch` (foreground `SIGWINCH` + `TIOCGWINSZ` probe printing
+  `W <n> <rows> <cols>` for PTY resize scenarios).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

@@ -59,16 +59,16 @@ pub static COMMANDS: Table<Run> = Table(&[
     },
     Command {
         name: "term",
-        args: &[&["text"]],
-        usage: "[text [window]]",
-        about: "the shown terminal: size, cursor, scrollback (text: its rows, or a terminal window's)",
+        args: &[&["text", "size"]],
+        usage: "[text [window] | size <window> <cols> <rows>]",
+        about: "the shown terminal: size, cursor, scrollback (text: its rows, or a terminal window's; size: resize a PTY window)",
         run: term,
     },
     Command {
         name: "terminal",
-        args: &[],
-        usage: "",
-        about: "open a terminal window on the desktop (its own shell)",
+        args: &[&["linux"]],
+        usage: "[linux [cmd args...]]",
+        about: "open a terminal window on the desktop (its own shell, or `linux` on a real PTY)",
         run: terminal,
     },
     Command { name: "clear", args: &[], usage: "", about: "clear the screen and its scrollback", run: clear },
@@ -645,11 +645,22 @@ fn term(ctx: &mut Ctx<'_>, args: &[String]) {
             },
             Err(_) => ctx.fail(TERM_USAGE),
         },
+        [arg, id, cols, rows] if arg == "size" => {
+            let (Ok(id), Ok(cols), Ok(rows)) = (id.parse::<u32>(), cols.parse::<usize>(), rows.parse::<usize>()) else {
+                return ctx.fail(TERM_USAGE);
+            };
+            match crate::termwin::resize(id, cols, rows) {
+                Ok(()) => {
+                    let _ = writeln!(out, "term size: window {id} {cols}x{rows}");
+                }
+                Err(e) => ctx.fail(format_args!("term size: {e}")),
+            }
+        }
         _ => ctx.fail(TERM_USAGE),
     }
 }
 
-const TERM_USAGE: &str = "usage: term [text [window]]";
+const TERM_USAGE: &str = "usage: term [text [window] | size <window> <cols> <rows>]";
 
 /// `term text`'s rows, each after a `|`, then its summary line (parsed by
 /// tools/harness/lumen_harness/screen.py: change them together).
@@ -663,12 +674,15 @@ fn write_view(out: &mut dyn super::Console, view: &crate::term::ViewText) {
     };
 }
 
-/// `terminal`: open a terminal window (#155).
+/// `terminal`: open a terminal window (#155), or `terminal linux [cmd args...]`
+/// for a PTY terminal window (#652).
 fn terminal(ctx: &mut Ctx<'_>, args: &[String]) {
-    if !args.is_empty() {
-        return ctx.fail("usage: terminal");
-    }
-    match crate::termwin::open() {
+    let opened = match args {
+        [] => crate::termwin::open(),
+        [kind, rest @ ..] if kind == "linux" => crate::termwin::open_pty(rest),
+        _ => return ctx.fail("usage: terminal [linux [cmd args...]]"),
+    };
+    match opened {
         Ok(id) => {
             let _ = writeln!(ctx.out, "terminal: window {id}");
         }

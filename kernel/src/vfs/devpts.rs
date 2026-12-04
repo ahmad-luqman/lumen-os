@@ -150,7 +150,22 @@ pub(crate) fn console_file(file: KernelFile, tty: Arc<Tty>) -> Result<KernelFile
         .map_err(|error| error.to_errno())
 }
 
-fn allocate_master() -> Result<(Arc<PtyInode>, Arc<Tty>), u32> {
+/// Open one ordinary `TtyEnd` slave description for `tty` (path `/dev/pts/<n>`),
+/// without acquiring a controlling tty (the PTY process leader acquires it
+/// explicitly via `Tty::acquire_leader`).
+pub(crate) fn pty_slave_file(tty: &Arc<Tty>, flags: OpenFlags) -> Result<KernelFile, u32> {
+    let inode: Arc<dyn VfsInode> = SLAVES.lock()[tty.number as usize]
+        .as_ref()
+        .filter(|node| node.tty.as_ref().is_some_and(|held| Arc::ptr_eq(held, tty)))
+        .cloned()
+        .ok_or(errno::ENXIO)?;
+    tty.open_slave(false)?;
+    let path: Arc<[u8]> = alloc::format!("/dev/pts/{}", tty.number).into_bytes().into();
+    let end = TtyEnd::new(Arc::clone(tty), false);
+    KernelFile::new_tty_end(inode, path, flags, end).map_err(|error| error.to_errno())
+}
+
+pub(crate) fn allocate_master() -> Result<(Arc<PtyInode>, Arc<Tty>), u32> {
     let mut slots = SLAVES.lock();
     let number = slots.iter().position(Option::is_none).ok_or(errno::ENOSPC)?;
     let tty = Tty::new(number as u32)?;
@@ -174,7 +189,7 @@ pub(crate) fn remove(tty: &Tty) {
     drop(removed);
 }
 
-struct PtyInode {
+pub(crate) struct PtyInode {
     tty: Option<Arc<Tty>>,
     master: bool,
     ino: u64,

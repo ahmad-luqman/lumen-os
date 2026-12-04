@@ -69,7 +69,7 @@ use lumen_vfs::{
     PollWaker, Pollable, VfsError, VfsInode, open_inode_guarded,
 };
 
-use crate::keyboard::{Key as KbdKey, KeyCode};
+use crate::keyboard::Key as KbdKey;
 use crate::klog;
 use crate::linux::{errno, general};
 use crate::mm::user_vm::AddressSpace;
@@ -641,16 +641,37 @@ impl Stdio {
         Self::open_console(ConsoleIo::Capture)
     }
 
-    /// Open each stdio description once, binding physical consoles to their tty.
+    /// Open each stdio description once, binding physical consoles to their tty
+    /// and PTY processes to their `/dev/pts/N` slave.
     pub(crate) fn open_console(io: ConsoleIo) -> Result<Self, VfsError> {
-        let opened = match crate::tty::console(io) {
-            Some(tty) => Self::open_bound(b"/dev/console", Some(tty)),
-            None => Self::open_from(b"/dev/console"),
+        let opened = match io {
+            ConsoleIo::Pty(tty) => Self::open_pty(&tty),
+            other => match crate::tty::console(other) {
+                Some(tty) => Self::open_bound(b"/dev/console", Some(tty)),
+                None => Self::open_from(b"/dev/console"),
+            },
         };
         if let Err(e) = &opened {
-            log::error!(target: "linux", "cannot open a process's stdio (/dev/console) and working directory (/): {e:?}");
+            log::error!(target: "linux", "cannot open a process's stdio and working directory (/): {e:?}");
         }
         opened
+    }
+
+    fn open_pty(tty: &Arc<crate::tty::Tty>) -> Result<Self, VfsError> {
+        let mut fds = FdTable::new();
+        let slave = Arc::new(
+            crate::vfs::devpts::pty_slave_file(tty, OpenFlags::from_bits(OpenFlags::O_RDWR))
+                .map_err(|_| VfsError::Io)?,
+        );
+        // The fresh description starts with one descriptor reference (fd 0);
+        // fds 1 and 2 share it the way `dup` does and count each extra slot.
+        drop(fds.insert_at(0, Arc::clone(&slave), false)?);
+        for fd in [1, 2] {
+            drop(fds.insert_at(fd, Arc::clone(&slave), false)?);
+            slave.inc_fd_ref();
+        }
+        let root = crate::vfs::resolve_path_from_root("/")?;
+        Ok(Self { fds, cwd: Cwd::new(OpenGuard::try_new(root)?, b"/")? })
     }
 
     /// [`Stdio::open`] with `console` for the console's path, not logged:
@@ -677,7 +698,7 @@ impl Stdio {
 }
 
 /// Where a ring-3 process's console fds (0, 1, 2) connect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum ConsoleIo {
     /// `usertest` capture mode: stdout captured into `ConsoleState::stdout`,
     /// stdin served from pre-seeded `ConsoleState::stdin`.
@@ -686,7 +707,33 @@ pub enum ConsoleIo {
     Serial,
     /// Interactive virtual terminal, validated before console ownership starts.
     Vt(VtId),
+    /// Real PTY pair (M11, T: desktop PTY terminal windows).
+    Pty(Arc<crate::tty::Tty>),
 }
+
+impl core::fmt::Debug for ConsoleIo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ConsoleIo::Capture => f.write_str("Capture"),
+            ConsoleIo::Serial => f.write_str("Serial"),
+            ConsoleIo::Vt(vt) => f.debug_tuple("Vt").field(vt).finish(),
+            ConsoleIo::Pty(tty) => f.debug_tuple("Pty").field(&tty.number).finish(),
+        }
+    }
+}
+
+impl PartialEq for ConsoleIo {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ConsoleIo::Capture, ConsoleIo::Capture) | (ConsoleIo::Serial, ConsoleIo::Serial) => true,
+            (ConsoleIo::Vt(a), ConsoleIo::Vt(b)) => a == b,
+            (ConsoleIo::Pty(a), ConsoleIo::Pty(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ConsoleIo {}
 
 /// A console VT index checked before constructing a physical console route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1084,6 +1131,11 @@ impl Process {
         let _access = self.files_access.read();
         let files = self.files.lock().clone()?;
         Some(files.with_table(f))
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(crate) fn fd_file(&self, fd: i32) -> Option<Arc<KernelFile>> {
+        self.with_files(|t| t.get(fd).map(|entry| Arc::clone(&entry.file))).flatten()
     }
 
     /// `f` on its working directory and umask, under their lock (a leaf
@@ -2015,6 +2067,17 @@ pub(crate) fn tty_signal(target: i32, signal: Signal) {
     );
 }
 
+/// Send `signal` to every live process in session `sid` (used when a PTY
+/// terminal window closes and its session outlives the 2 s SIGHUP grace).
+pub(crate) fn signal_session(sid: u32, signal: Signal) {
+    let pids: Vec<u32> = with_tty_processes(|tree, processes| {
+        processes.keys().copied().filter(|&pid| tree.sid(pid) == Some(sid)).collect()
+    });
+    for pid in pids {
+        tty_signal(pid as i32, signal);
+    }
+}
+
 /// Move `pid` (0: caller) into process group `pgid` (0: target's pid).
 pub fn setpgid(pid: i32, pgid: i32) -> Result<(), u32> {
     let caller = current_process().pid();
@@ -2618,7 +2681,7 @@ pub fn with_current_console<R>(f: impl FnOnce(&mut ConsoleState) -> R) -> R {
 /// Non-panicking lookup of the current thread's [`ConsoleIo`], returning `None`
 /// if called outside a registered Linux thread (e.g., from a kernel thread).
 pub fn try_current_io() -> Option<ConsoleIo> {
-    try_current_thread().map(|t| t.process().console.lock().io)
+    try_current_thread().map(|t| t.process().console.lock().io.clone())
 }
 
 /// Non-panicking lookup of the current thread's Linux pid.
@@ -2878,8 +2941,8 @@ pub struct ConsoleState {
     stdout: Vec<u8>,
     stdin: Vec<u8>,
     stdin_pos: usize,
-    /// Small lookahead / UTF-8 tail buffer for stdin (up to 4 bytes).
-    unread: [u8; 4],
+    /// Small lookahead / UTF-8 tail buffer for stdin (up to 8 bytes).
+    unread: [u8; lumen_term::encode::MAX_KEY_BYTES],
     unread_pos: u8,
     unread_len: u8,
     /// Incomplete trailing UTF-8 bytes pending across `write`/`writev` chunks on a VT.
@@ -2895,7 +2958,7 @@ impl ConsoleState {
             stdout: Vec::new(),
             stdin,
             stdin_pos: 0,
-            unread: [0; 4],
+            unread: [0; lumen_term::encode::MAX_KEY_BYTES],
             unread_pos: 0,
             unread_len: 0,
             vt_utf8: [0; 4],
@@ -2904,7 +2967,7 @@ impl ConsoleState {
     }
 
     fn fork_copy(&self) -> Self {
-        let mut child = Self::new(self.io, self.stdin.clone());
+        let mut child = Self::new(self.io.clone(), self.stdin.clone());
         child.termios = self.termios;
         child.stdin_pos = self.stdin_pos;
         child
@@ -2960,6 +3023,7 @@ pub fn write_console(io: ConsoleIo, bytes: &[u8]) {
             });
         }
         ConsoleIo::Vt(vt) => write_vt_utf8(vt.index(), bytes),
+        ConsoleIo::Pty(_) => {}
     }
 }
 
@@ -3027,42 +3091,15 @@ fn write_vt_utf8_stream(vt: usize, bytes: &[u8], mut tail: [u8; 4], mut tail_len
     (tail, tail_len)
 }
 
-/// Translate a framebuffer VT keyboard event into VT100/UTF-8 input bytes
-/// (up to 4 bytes). Returns `0` for keys that emit no terminal bytes (such as
-/// bare modifiers or unhandled function keys).
-pub(crate) fn vt_key_to_bytes(key: KbdKey, out: &mut [u8; 4]) -> usize {
+/// Convert a kernel PS/2 keyboard key into `lumen_term::encode::TermKey`.
+pub(crate) fn kbd_to_term_key(key: KbdKey) -> lumen_term::encode::TermKey {
+    use lumen_input::Mods;
+    use lumen_term::encode::TermKey;
     match key {
-        KbdKey::Enter => {
-            out[0] = b'\n';
-            1
-        }
-        KbdKey::Backspace => {
-            out[0] = 0x08;
-            1
-        }
-        KbdKey::Char(ch) => {
-            let mapped = if ch == '\r' { '\n' } else { ch };
-            let bytes = mapped.encode_utf8(out).as_bytes();
-            bytes.len()
-        }
-        KbdKey::Raw { code, .. } => {
-            let seq: &[u8] = match code {
-                KeyCode::ArrowUp => b"\x1b[A",
-                KeyCode::ArrowDown => b"\x1b[B",
-                KeyCode::ArrowRight => b"\x1b[C",
-                KeyCode::ArrowLeft => b"\x1b[D",
-                KeyCode::Home => b"\x1b[H",
-                KeyCode::End => b"\x1b[F",
-                KeyCode::Delete => b"\x1b[3~",
-                KeyCode::Insert => b"\x1b[2~",
-                KeyCode::PageUp => b"\x1b[5~",
-                KeyCode::PageDown => b"\x1b[6~",
-                KeyCode::Escape => b"\x1b",
-                _ => return 0,
-            };
-            out[..seq.len()].copy_from_slice(seq);
-            seq.len()
-        }
+        KbdKey::Enter => TermKey::Enter { mods: Mods::NONE },
+        KbdKey::Backspace => TermKey::Backspace { mods: Mods::NONE },
+        KbdKey::Char(ch) => TermKey::Char { ch, mods: Mods::NONE },
+        KbdKey::Raw { code, mods } => TermKey::Raw { code, mods },
     }
 }
 
@@ -3076,8 +3113,13 @@ pub fn stdin_ready(io: ConsoleIo) -> bool {
                 return true;
             }
             while let Some(key) = crate::vt::read_key(vt.index()) {
-                let mut enc = [0u8; 4];
-                let n = vt_key_to_bytes(key, &mut enc);
+                let mut enc = [0u8; lumen_term::encode::MAX_KEY_BYTES];
+                let app_cursor = crate::term::application_cursor(vt.index());
+                let n = lumen_term::encode::encode_key(
+                    kbd_to_term_key(key),
+                    lumen_term::encode::EncodeOpts::console(app_cursor),
+                    &mut enc,
+                );
                 if n > 0 {
                     with_current_console(|p| p.push_unread_bytes(&enc[..n]));
                     return true;
@@ -3085,6 +3127,7 @@ pub fn stdin_ready(io: ConsoleIo) -> bool {
             }
             false
         }
+        ConsoleIo::Pty(_) => false,
     }
 }
 
@@ -3128,6 +3171,7 @@ fn read_console_inner(io: ConsoleIo, dst: &mut [u8], interruptible: bool) -> Res
         })),
         ConsoleIo::Serial => read_serial(dst, interruptible),
         ConsoleIo::Vt(vt) => read_vt(vt, dst, interruptible),
+        ConsoleIo::Pty(_) => Ok(0),
     }
 }
 
@@ -3152,7 +3196,7 @@ fn wait_console(io: ConsoleIo) -> Result<(), u32> {
     } else {
         None
     };
-    if stdin_ready(io) {
+    if stdin_ready(io.clone()) {
         return Ok(());
     }
     let deadline = Some(crate::time::now_ns().saturating_add(5_000_000));
@@ -3261,8 +3305,13 @@ fn read_vt(vt: VtId, dst: &mut [u8], interruptible: bool) -> Result<usize, u32> 
         } else {
             crate::vt::wait_key(vt.index())
         };
-        let mut enc = [0u8; 4];
-        let len = vt_key_to_bytes(key, &mut enc);
+        let mut enc = [0u8; lumen_term::encode::MAX_KEY_BYTES];
+        let app_cursor = crate::term::application_cursor(vt.index());
+        let len = lumen_term::encode::encode_key(
+            kbd_to_term_key(key),
+            lumen_term::encode::EncodeOpts::console(app_cursor),
+            &mut enc,
+        );
         if len == 0 {
             continue;
         }

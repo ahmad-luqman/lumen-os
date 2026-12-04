@@ -1130,6 +1130,47 @@ impl WindowHandle {
         &mut self.surface
     }
 
+    /// Resize the window's client area to `width` x `height` (M11, T: PTY
+    /// terminal windows). Allocates both replacement surfaces before taking
+    /// any lock, swaps the committed surface atomically with `Wm::resize`,
+    /// damages the old and new frames, and drops the old surfaces outside the
+    /// locks. The caller redraws and commits the new client surface.
+    pub fn resize(&mut self, width: u32, height: u32) -> Result<(), OpenError> {
+        if width == self.surface.width() && height == self.surface.height() {
+            return Ok(());
+        }
+        let (sw, sh) = {
+            let g = self.home.lock();
+            let s = g.as_ref().filter(|s| s.started).ok_or(OpenError::NoDesktop)?;
+            (s.width, s.height)
+        };
+        if width == 0 || height == 0 || width > sw || height > sh {
+            return Err(OpenError::TooBig);
+        }
+        let new_surface = Surface::with_stride(width, height, width as usize).ok_or(OpenError::OutOfMemory)?;
+        let mut new_committed = Surface::with_stride(width, height, width as usize).ok_or(OpenError::OutOfMemory)?;
+        new_committed.fill(self.theme.client);
+        let mut after = After::default();
+        let old_committed = {
+            let mut g = self.home.lock();
+            let s = g.as_mut().filter(|s| s.started).ok_or(OpenError::NoDesktop)?;
+            if width > s.width || height > s.height {
+                return Err(OpenError::TooBig);
+            }
+            let Some(out) = s.wm.resize(self.win.id, width, height) else {
+                return Err(OpenError::NoDesktop);
+            };
+            let old = core::mem::replace(&mut self.win.inner.lock().committed, new_committed);
+            s.apply(out, &mut after);
+            old
+        };
+        drop(old_committed);
+        self.surface = new_surface;
+        after.finish();
+        self.home.wake();
+        Ok(())
+    }
+
     /// Copy `rects` (client coordinates, clipped to it) of the owner's
     /// surface to the committed one, at most [`BAND`] rows per hold of the
     /// window's lock, then queue them as damage (moved to the window's
@@ -2380,7 +2421,11 @@ pub fn started() -> bool {
 /// published nodes, on the screen. `Err` without a desktop, or for a
 /// window number that names none.
 pub fn tree_rows(window: Option<u32>) -> Result<Vec<TreeRow>, String> {
-    let g = COMPOSITOR.lock();
+    tree_rows_in(&Desktop::LIVE.home, window)
+}
+
+fn tree_rows_in(home: &Home, window: Option<u32>) -> Result<Vec<TreeRow>, String> {
+    let g = home.lock();
     let s = g.as_ref().filter(|s| s.started).ok_or_else(|| String::from("no desktop"))?;
     if let Some(n) = window
         && s.wm.id(n).is_none()
@@ -2400,6 +2445,14 @@ pub fn tree_rows(window: Option<u32>) -> Result<Vec<TreeRow>, String> {
         }
     }
     Ok(rows)
+}
+
+#[cfg(feature = "ktest")]
+impl Desktop {
+    /// `ui tree [window]`'s rows on this desktop (for ktests).
+    pub fn tree_rows(&self, window: Option<u32>) -> Result<Vec<TreeRow>, String> {
+        tree_rows_in(&self.home, window)
+    }
 }
 
 /// Where node number `n` is (`None`: no node, or its window closed).
@@ -3935,5 +3988,25 @@ crate::ktest!(
             kassert!(got.load(Ordering::Acquire) == ThemeId::Dark.index());
             Ok(())
         })
+    }
+);
+
+crate::ktest!(
+    fn window_resize_updates_bounds_and_surface() {
+        // Resizing a window allocates new owner and committed surfaces, updates
+        // its WM client rectangle, and rejects zero or over-screen dimensions
+        // without mutating the existing surface.
+        use crate::{kassert, kassert_eq};
+        let d = Desktop::without_screen();
+        let mut h = d.open_window("resize-test", 100, 80).map_err(|_| "open window")?;
+        kassert_eq!((h.surface_mut().width(), h.surface_mut().height()), (100, 80));
+        kassert!(h.resize(240, 160).is_ok());
+        kassert_eq!((h.surface_mut().width(), h.surface_mut().height()), (240, 160));
+        let client = d.home.lock().as_ref().and_then(|s| s.wm.client(h.win.id)).ok_or("no client")?;
+        kassert_eq!((client.w(), client.h()), (240, 160));
+        kassert_eq!(h.resize(0, 100), Err(OpenError::TooBig));
+        kassert_eq!(h.resize(9999, 100), Err(OpenError::TooBig));
+        kassert_eq!((h.surface_mut().width(), h.surface_mut().height()), (240, 160));
+        Ok(())
     }
 );

@@ -649,6 +649,7 @@ version = "0.0.1"
 name = "lumen-term"
 version = "0.0.1"
 dependencies = [
+ "lumen-input",
  "unicode-width",
  "vte",
 ]

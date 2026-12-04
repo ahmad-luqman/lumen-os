@@ -40,7 +40,7 @@ pub(super) fn vfs(e: VfsError) -> u32 {
 }
 
 pub(super) fn current_io() -> ConsoleIo {
-    with_current_console(|c| c.io)
+    with_current_console(|c| c.io.clone())
 }
 
 /// `n` bytes moved before an error: the count if any, else the error.
@@ -284,7 +284,7 @@ fn read_tty(file: &KernelFile, user_buf: u64, count: u64) -> Result<u64, u32> {
         return tty.read(user_buf, count, file.is_nonblock());
     }
     let io = current_io();
-    if count != 0 && file.is_nonblock() && !process::stdin_ready(io) {
+    if count != 0 && file.is_nonblock() && !process::stdin_ready(io.clone()) {
         return Err(errno::EAGAIN);
     }
     read_into_user(io, user_buf, count).map(|n| n as u64)
@@ -524,6 +524,10 @@ fn tty_ioctl(cmd: u32, arg: u64) -> Result<u64, u32> {
                 })
                 .unwrap_or((25, 80)),
             ConsoleIo::Serial | ConsoleIo::Capture => (25, 80),
+            ConsoleIo::Pty(tty) => {
+                let ws = tty.winsize();
+                (ws.ws_row, ws.ws_col)
+            }
         };
         let ws = general::winsize { ws_row, ws_col, ws_xpixel: 0, ws_ypixel: 0 };
         // SAFETY: `general::winsize` is 4 `u16`s (8 bytes) with zero padding.
@@ -843,7 +847,7 @@ pub(super) fn writev_file(file: &process::IoFile, iov: UserPtr, iovcnt: u64) -> 
         let want = span.len.min(room as u64);
         let wrote = match tty {
             _ if file.tty().is_some() => file.tty().unwrap().write(span.base, want, file.is_nonblock()),
-            Some(io) => write_from_user(io, span.base, want).map(|n| n as u64),
+            Some(ref io) => write_from_user(io.clone(), span.base, want).map(|n| n as u64),
             None => write_file_checked(file, span.base, want as usize, room),
         };
         match wrote {
@@ -1235,7 +1239,7 @@ crate::ktest!(
             kassert_eq!(sys_ioctl(a, ioctl::FIONBIO, 0), neg_errno(errno::EFAULT));
             // On the console (serial here, with no input waiting), a read
             // with `O_NONBLOCK` is `-EAGAIN`, not a wait.
-            let io = with_current_console(|c| c.io);
+            let io = with_current_console(|c| c.io.clone());
             with_current_console(|c| c.io = ConsoleIo::Serial);
             copy_to_user(int_at, &1i32.to_le_bytes()).map_err(|_| "copy the int")?;
             let set = sys_ioctl(at::reg(0), ioctl::FIONBIO, int_at);

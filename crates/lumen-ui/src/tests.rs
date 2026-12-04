@@ -429,11 +429,15 @@ fn every_role_and_action_kind_is_listed_once() {
     // compile time), up to the last variant; every action any role lists
     // parses by its name (an `ActionKind` left out of `ALL` wouldn't), and
     // `NoSuchAction` names them all.
-    assert_eq!(Role::ALL.len(), Role::MenuItem.index() + 1);
-    assert_eq!(ActionKind::ALL.len(), ActionKind::Restore.index() + 1);
+    assert_eq!(Role::ALL.len(), Role::Terminal.index() + 1);
+    assert_eq!(ActionKind::ALL.len(), ActionKind::Resize.index() + 1);
     for role in Role::ALL {
         for &kind in role.actions() {
-            let args: &[&str] = if kind == ActionKind::SetValue { &["v"] } else { &[] };
+            let args: &[&str] = match kind {
+                ActionKind::SetValue | ActionKind::Type | ActionKind::Key => &["v"],
+                ActionKind::Resize => &["80x24"],
+                _ => &[],
+            };
             assert_eq!(Action::parse(kind.name(), args).map(|a| a.kind()), Ok(kind), "{role:?} {kind:?}");
         }
     }

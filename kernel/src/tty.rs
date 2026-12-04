@@ -75,7 +75,7 @@ struct TtyInner {
     slave_seen: bool,
     hung_up: bool,
     flush: u64,
-    pending: [u8; 4],
+    pending: [u8; lumen_term::encode::MAX_KEY_BYTES],
     pending_len: usize,
     pending_pos: usize,
 }
@@ -104,6 +104,8 @@ pub struct Tty {
     seq: AtomicU64,
     #[cfg(feature = "ktest")]
     detach_phase: AtomicU64,
+    #[cfg(feature = "ktest")]
+    winch_sent: AtomicU64,
     readers: WaitQueue,
     writers: WaitQueue,
     poll: KernelPollHead,
@@ -126,7 +128,7 @@ impl Tty {
         Ok(Arc::new(Self {
             lock: SleepMutex::new(TtyInner {
                 ld,
-                to_master: Ring(output, console.map(ConsoleOutput::new)),
+                to_master: Ring(output, console.clone().map(ConsoleOutput::new)),
                 session: None,
                 foreground: None,
                 locked: console.is_none(),
@@ -134,13 +136,15 @@ impl Tty {
                 slave_seen: false,
                 hung_up: false,
                 flush: 0,
-                pending: [0; 4],
+                pending: [0; lumen_term::encode::MAX_KEY_BYTES],
                 pending_len: 0,
                 pending_pos: 0,
             }),
             seq: AtomicU64::new(0),
             #[cfg(feature = "ktest")]
             detach_phase: AtomicU64::new(0),
+            #[cfg(feature = "ktest")]
+            winch_sent: AtomicU64::new(0),
             readers: WaitQueue::new(),
             writers: WaitQueue::new(),
             poll: KernelPollHead::new(),
@@ -159,7 +163,7 @@ impl Tty {
         state.flush = state.flush.wrapping_add(1);
         state.pending_len = 0;
         state.pending_pos = 0;
-        match self.console {
+        match &self.console {
             Some(ConsoleIo::Serial) => crate::serial_in::discard_input(),
             Some(ConsoleIo::Vt(vt)) => crate::vt::discard_input(vt.index()),
             _ => {}
@@ -173,6 +177,80 @@ impl Tty {
         self.readers.wake_all();
         self.writers.wake_all();
         self.poll.notify(PollMask::IN | PollMask::OUT | PollMask::RDNORM | PollMask::WRNORM | PollMask::HUP);
+    }
+
+    pub(crate) fn unlock_slave(&self) {
+        self.lock.lock().locked = false;
+    }
+
+    /// Public wrapper around [`Self::acquire`] for kernel-spawned PTY session
+    /// leaders (ARCHITECTURE section 8, M11 T).
+    pub(crate) fn acquire_leader(self: &Arc<Self>) -> Result<(), u32> {
+        let mut state = self.lock.lock();
+        self.acquire(&mut state, false)
+    }
+
+    fn apply_winsize(&self, state: &mut TtyInner, ws: lumen_tty::Winsize) -> bool {
+        if !state.ld.set_winsize(ws) {
+            return false;
+        }
+        if let Some(group) = &state.foreground {
+            #[cfg(feature = "ktest")]
+            self.winch_sent.fetch_add(1, Ordering::Relaxed);
+            process::tty_signal(-(group.number() as i32), Signal::WINCH);
+        }
+        true
+    }
+
+    /// Set window size from the kernel (e.g. a PTY terminal window resize);
+    /// sends `SIGWINCH` to the foreground process group iff the size changed.
+    pub(crate) fn set_winsize(&self, ws: lumen_tty::Winsize) -> bool {
+        let mut state = self.lock.lock();
+        let changed = self.apply_winsize(&mut state, ws);
+        self.changed();
+        changed
+    }
+
+    pub(crate) fn winsize(&self) -> lumen_tty::Winsize {
+        self.lock.lock().ld.winsize()
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(crate) fn winch_sent(&self) -> u64 {
+        self.winch_sent.load(Ordering::Relaxed)
+    }
+
+    /// Subscribe to readiness changes on this tty's [`KernelPollHead`].
+    pub(crate) fn subscribe_poll(&self, waker: Arc<dyn PollWaker>) -> PollGuard {
+        self.poll.subscribe(waker)
+    }
+
+    /// Non-blocking kernel read from the master side of a PTY.
+    pub(crate) fn read_master_nonblock(&self, dst: &mut [u8]) -> Result<usize, u32> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self.lock.lock();
+        if state.to_master.0.is_empty() {
+            if state.slave_seen && state.slave_opens == 0 {
+                return Err(errno::EIO);
+            }
+            return Err(errno::EAGAIN);
+        }
+        let n = dst.len().min(state.to_master.0.len());
+        for byte in &mut dst[..n] {
+            *byte = state.to_master.0.pop_front().expect("queued output");
+        }
+        self.changed();
+        Ok(n)
+    }
+
+    /// Non-blocking kernel write to the master side of a PTY.
+    pub(crate) fn write_master_nonblock(&self, bytes: &[u8]) -> Result<usize, u32> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.write_kernel(true, bytes, true).map(|n| n as usize)
     }
 
     pub(crate) fn open_slave(self: &Arc<Self>, acquire: bool) -> Result<(), u32> {
@@ -307,7 +385,7 @@ impl Tty {
         waker: Option<&Arc<dyn PollWaker>>,
     ) -> (PollMask, Option<PollGuard>) {
         let guard = waker.map(|waker| {
-            let waker: Arc<dyn PollWaker> = if self.console == Some(ConsoleIo::Serial) {
+            let waker: Arc<dyn PollWaker> = if self.console.as_ref() == Some(&ConsoleIo::Serial) {
                 Arc::new(ConsolePoll(Arc::clone(waker)))
             } else {
                 Arc::clone(waker)
@@ -625,11 +703,7 @@ impl Tty {
                 length = 8;
             }
             ioctl::TIOCSWINSZ => {
-                if state.ld.set_winsize(winsize.unwrap())
-                    && let Some(group) = &state.foreground
-                {
-                    process::tty_signal(-(group.number() as i32), Signal::WINCH);
-                }
+                let _ = self.apply_winsize(&mut state, winsize.unwrap());
                 self.changed();
             }
             ioctl::TIOCSCTTY => {
@@ -775,7 +849,7 @@ impl ConsoleOutput {
             ConsoleIo::Vt(vt) => {
                 let _ = crate::term::write_bytes_to(vt.index(), bytes);
             }
-            ConsoleIo::Capture => unreachable!("capture has no Tty"),
+            ConsoleIo::Capture | ConsoleIo::Pty(_) => unreachable!("capture/pty has no console Tty"),
         }
     }
 }
@@ -815,7 +889,7 @@ pub(crate) fn init() {
 /// The physical console selected by the root runner, independent of its controlling terminal.
 pub(crate) fn console(io: ConsoleIo) -> Option<Arc<Tty>> {
     let index = match io {
-        ConsoleIo::Capture => return None,
+        ConsoleIo::Capture | ConsoleIo::Pty(_) => return None,
         ConsoleIo::Serial => 0,
         ConsoleIo::Vt(vt) => vt.index() + 1,
     };
@@ -852,7 +926,7 @@ pub(crate) struct ConsoleSession {
 
 impl ConsoleSession {
     pub(crate) fn prepare(io: ConsoleIo) -> Result<Option<Self>, &'static str> {
-        let Some(tty) = console(io) else { return Ok(None) };
+        let Some(tty) = console(io.clone()) else { return Ok(None) };
         if tty.active.swap(true, Ordering::AcqRel) {
             return Err("console already has an input owner");
         }
@@ -915,7 +989,7 @@ impl InputOwner {
 
     fn run(&self) {
         self.started.wait_until(|| self.ready.load(Ordering::Acquire) || self.stopped());
-        let io = self.tty.console.expect("console input");
+        let io = self.tty.console.clone().expect("console input");
         while !self.stopped() {
             let mut state = self.tty.lock.lock();
             if self.stopped() {
@@ -923,7 +997,7 @@ impl InputOwner {
             }
             if state.pending_pos == state.pending_len {
                 state.pending_pos = 0;
-                state.pending_len = match io {
+                state.pending_len = match &io {
                     ConsoleIo::Serial => match crate::serial_in::read_byte() {
                         Some(byte) => {
                             state.pending[0] = byte;
@@ -931,17 +1005,22 @@ impl InputOwner {
                         }
                         None => 0,
                     },
-                    ConsoleIo::Vt(vt) => {
-                        crate::vt::read_key(vt.index()).map_or(0, |key| vt_key_to_bytes(key, &mut state.pending))
-                    }
-                    ConsoleIo::Capture => unreachable!(),
+                    ConsoleIo::Vt(vt) => crate::vt::read_key(vt.index()).map_or(0, |key| {
+                        let app_cursor = crate::term::application_cursor(vt.index());
+                        lumen_term::encode::encode_key(
+                            process::kbd_to_term_key(key),
+                            lumen_term::encode::EncodeOpts::tty(app_cursor),
+                            &mut state.pending,
+                        )
+                    }),
+                    ConsoleIo::Capture | ConsoleIo::Pty(_) => unreachable!(),
                 };
                 if state.pending_len == 0 {
                     drop(state);
-                    match io {
+                    match &io {
                         ConsoleIo::Serial => crate::serial_in::wait_or(|| self.stopped()),
                         ConsoleIo::Vt(vt) => crate::vt::wait_input_or(vt.index(), || self.stopped()),
-                        ConsoleIo::Capture => unreachable!(),
+                        ConsoleIo::Capture | ConsoleIo::Pty(_) => unreachable!(),
                     }
                     continue;
                 }
@@ -966,23 +1045,6 @@ impl InputOwner {
             }
             self.tty.changed();
         }
-    }
-}
-
-/// Linux VT input encoding, before termios applies ICRNL/IGNCR/VERASE.
-/// Kernel shells and the capture bridge retain their own key conventions.
-fn vt_key_to_bytes(key: crate::keyboard::Key, out: &mut [u8; 4]) -> usize {
-    match key {
-        crate::keyboard::Key::Enter => {
-            out[0] = b'\r';
-            1
-        }
-        crate::keyboard::Key::Backspace => {
-            out[0] = 0x7f;
-            1
-        }
-        crate::keyboard::Key::Char(ch) => ch.encode_utf8(out).len(),
-        _ => process::vt_key_to_bytes(key, out),
     }
 }
 
@@ -1433,7 +1495,7 @@ crate::ktest!(
             let _first = crate::term::ShowFirstAfter;
             crate::term::show(vt.index()).map_err(|_| "show VT")?;
             let _attached = crate::vt::Attached::all();
-            let tty = console(io).ok_or("VT tty")?;
+            let tty = console(io.clone()).ok_or("VT tty")?;
             let _restore = RestoreConsole::raw(&tty);
             let session = ConsoleSession::prepare(io)?.ok_or("VT owner")?;
             {

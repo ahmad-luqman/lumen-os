@@ -9,7 +9,7 @@ use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use log::warn;
 use lumen_elf::loader::{
@@ -887,6 +887,48 @@ impl Drop for Dr0Guard {
 
 type ResultSlot = Arc<SpinLock<Option<RunResult>>>;
 
+/// Handle to a ring-3 Linux ELF process spawned asynchronously (e.g. a PTY
+/// terminal window's session leader).
+pub struct SpawnedElf {
+    pid: u32,
+    join: Option<sched::JoinHandle>,
+    result: ResultSlot,
+    done: Arc<(AtomicBool, sched::WaitQueue)>,
+}
+
+impl SpawnedElf {
+    /// The spawned process's Linux PID (also its SID and PGID).
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    /// The process's exit result if it has already exited.
+    pub fn try_exit(&self) -> Option<UserExit> {
+        if !self.done.0.load(Ordering::Acquire) {
+            return None;
+        }
+        self.result.lock().as_ref().map(|r| r.exit)
+    }
+
+    /// Wait until the process exits or `deadline_ns` passes; true if exited.
+    pub fn wait_exit_until(&self, deadline_ns: u64) -> bool {
+        self.done.1.wait_until_or_deadline(deadline_ns, || self.done.0.load(Ordering::Acquire))
+            || self.done.0.load(Ordering::Acquire)
+    }
+
+    /// Join the process's user thread (fencing its stack/exit cleanup) and
+    /// return its [`UserExit`] if not already taken.
+    pub fn join(&mut self) -> Option<UserExit> {
+        if let Some(handle) = self.join.take() {
+            handle.join_exits();
+        }
+        self.result.lock().take().map(|r| r.exit)
+    }
+}
+
+type PidReady = Arc<(AtomicU32, sched::WaitQueue)>;
+type ExitNotify = (Arc<(AtomicBool, sched::WaitQueue)>, Option<crate::desktop::Waker>);
+
 /// Spawn a user thread executing `(entry, rsp)` inside `space`, returning
 /// `(JoinHandle, result_slot)`. Test programs and DR0 probes are pinned at
 /// birth for their CPU-local measurements; ordinary roots may migrate.
@@ -903,16 +945,58 @@ fn spawn_ring3_on(
     stdin: Vec<u8>,
     exe_path: Option<Arc<[u8]>>,
 ) -> Result<(sched::JoinHandle, ResultSlot), &'static str> {
+    spawn_ring3_with_hooks(
+        cpu,
+        name,
+        space,
+        entry,
+        rsp,
+        dr0_target,
+        io,
+        allow_test_syscalls,
+        stdin,
+        exe_path,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_ring3_with_hooks(
+    cpu: usize,
+    name: impl Into<ThreadName>,
+    space: Arc<AddressSpace>,
+    entry: u64,
+    rsp: u64,
+    dr0_target: Option<u64>,
+    io: ConsoleIo,
+    allow_test_syscalls: bool,
+    stdin: Vec<u8>,
+    exe_path: Option<Arc<[u8]>>,
+    pid_ready: Option<PidReady>,
+    exit_notify: Option<ExitNotify>,
+) -> Result<(sched::JoinHandle, ResultSlot), &'static str> {
     // Stdio first: a process never starts without fds 0, 1 and 2 (logged).
-    let console = crate::tty::ConsoleSession::prepare(io)?;
-    let stdio = Stdio::open_console(io).map_err(|_| "cannot open the process's stdio")?;
+    let console = crate::tty::ConsoleSession::prepare(io.clone())?;
+    let stdio = Stdio::open_console(io.clone()).map_err(|_| "cannot open the process's stdio")?;
     let result_slot: ResultSlot = Arc::new(SpinLock::new(None));
     let out = result_slot.clone();
     let pinned = allow_test_syscalls || dr0_target.is_some();
     let run = move || {
-        let _pid = register_current(io, allow_test_syscalls, stdin, exe_path, stdio);
+        let pty = match &io {
+            ConsoleIo::Pty(tty) => Some(Arc::clone(tty)),
+            _ => None,
+        };
+        let pid = register_current(io, allow_test_syscalls, stdin, exe_path, stdio);
         if let Some(console) = &console {
             console.activate();
+        }
+        if let Some(tty) = &pty {
+            tty.acquire_leader().expect("new pty root is a session leader without a tty");
+        }
+        if let Some(ready) = &pid_ready {
+            ready.0.store(pid, Ordering::Release);
+            ready.1.wake_all();
         }
 
         let lstar_before = arch::idt::DEFERRED_LSTAR_DB.load(Ordering::Relaxed);
@@ -937,6 +1021,13 @@ fn spawn_ring3_on(
             deferred_lstar_db: lstar_after.saturating_sub(lstar_before),
             deferred_stub_db: stub_after.saturating_sub(stub_before),
         });
+        if let Some((done, waker)) = exit_notify {
+            done.0.store(true, Ordering::Release);
+            done.1.wake_all();
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        }
         // `take_current` took this thread off the space and gave up the
         // process's user of it (torn down, with interrupts on, as the last).
     };
@@ -947,6 +1038,40 @@ fn spawn_ring3_on(
     }
     .map_err(|_| "failed to spawn user thread")?;
     Ok((handle, result_slot))
+}
+
+/// Spawn a loaded Linux ELF64 process asynchronously on `io` and wait until
+/// its PID, session leader state, and controlling tty (for `ConsoleIo::Pty`)
+/// are established before returning [`SpawnedElf`].
+pub fn spawn_elf_process(
+    name: impl Into<ThreadName>,
+    space: Arc<AddressSpace>,
+    entry: u64,
+    rsp: u64,
+    io: ConsoleIo,
+    exe_path: Option<Arc<[u8]>>,
+    wake_on_exit: Option<crate::desktop::Waker>,
+) -> Result<SpawnedElf, &'static str> {
+    let cpu = arch::cpu_index();
+    let pid_ready: PidReady = Arc::new((AtomicU32::new(0), sched::WaitQueue::new()));
+    let done: Arc<(AtomicBool, sched::WaitQueue)> = Arc::new((AtomicBool::new(false), sched::WaitQueue::new()));
+    let (handle, result) = spawn_ring3_with_hooks(
+        cpu,
+        name,
+        space,
+        entry,
+        rsp,
+        None,
+        io,
+        false,
+        Vec::new(),
+        exe_path,
+        Some(Arc::clone(&pid_ready)),
+        Some((Arc::clone(&done), wake_on_exit)),
+    )?;
+    pid_ready.1.wait_until(|| pid_ready.0.load(Ordering::Acquire) != 0);
+    let pid = pid_ready.0.load(Ordering::Acquire);
+    Ok(SpawnedElf { pid, join: Some(handle), result, done })
 }
 
 /// Run a loaded Linux ELF64 process in ring 3 with the given interactive

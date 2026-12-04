@@ -566,6 +566,26 @@ impl Wm {
         Some(out)
     }
 
+    /// Resizes window `id`'s client area to `client_w` by `client_h`, keeping
+    /// its frame corner clamped so the title bar stays reachable, and
+    /// damaging both the old and new frames. `None` if it isn't open, or is
+    /// a panel.
+    #[must_use = "its damage must be repainted and its deliveries queued"]
+    pub fn resize(&mut self, id: WindowId, client_w: u32, client_h: u32) -> Option<Outcome> {
+        let at = self.windows.iter().position(|w| w.id == id && !w.panel)?;
+        let mut out = Outcome::default();
+        let old = self.windows[at].frame;
+        let (fw, _) = self.metrics.frame_size(client_w, client_h);
+        let (x, y) = self.clamp(fw, old.x(), old.y());
+        let new = self.metrics.frame_for(x, y, client_w, client_h);
+        if new != old {
+            self.windows[at].frame = new;
+            out.damage.add(old);
+            out.damage.add(new);
+        }
+        Some(out)
+    }
+
     /// Input was interrupted (see [`Interruption`]).
     ///
     /// - **A pause:** the focused window is told `FocusLost`, and the drag
@@ -831,4 +851,34 @@ enum Sent {
     Down(Button),
     Move,
     Up(Button),
+}
+
+#[cfg(test)]
+mod resize_tests {
+    use super::*;
+    use crate::geom::Metrics;
+
+    #[test]
+    fn resize_updates_client_and_damages_old_and_new_frames() {
+        let mut wm = Wm::new(1280, 800, Metrics::DESKTOP);
+        let (panel, _) = wm.open_panel("Taskbar", 32);
+        let (id, _) = wm.open("Term", 568, 392, 24, 56);
+        let old = wm.window(id).unwrap().frame();
+        assert_eq!(wm.client(id).unwrap().w(), 568);
+        assert_eq!(wm.client(id).unwrap().h(), 392);
+
+        let out = wm.resize(id, 708, 488).expect("resized");
+        let new = wm.window(id).unwrap().frame();
+        assert_eq!(wm.client(id).unwrap().w(), 708);
+        assert_eq!(wm.client(id).unwrap().h(), 488);
+        assert!(out.damage.rects().iter().any(|r| r.intersect(&old).is_some()));
+        assert!(out.damage.rects().iter().any(|r| r.intersect(&new).is_some()));
+
+        // Same size produces no damage.
+        let same = wm.resize(id, 708, 488).expect("same size");
+        assert!(same.damage.is_empty());
+
+        // Panels cannot be resized.
+        assert!(wm.resize(panel, 100, 100).is_none());
+    }
 }

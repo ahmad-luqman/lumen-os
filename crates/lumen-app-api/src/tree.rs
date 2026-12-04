@@ -381,7 +381,9 @@ impl Tree {
                     expanded: state.contains(StateFlags::EXPANDED),
                     items: item_rows(Role::MenuItem)?,
                 },
-                Role::Window | Role::ListItem | Role::MenuItem => return Err(TreeError::Shape { row: i }),
+                Role::Window | Role::ListItem | Role::MenuItem | Role::Terminal => {
+                    return Err(TreeError::Shape { row: i });
+                }
             };
             i += 1 + node.items().len();
             nodes.push(node);

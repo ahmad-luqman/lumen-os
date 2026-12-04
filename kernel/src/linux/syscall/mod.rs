@@ -1308,7 +1308,7 @@ fn write_from_user(io: ConsoleIo, user_buf: u64, count: u64) -> Result<usize, u3
         if copy_from_user(&mut kbuf[..chunk], addr).is_err() {
             return if written == 0 { Err(errno::EFAULT) } else { Ok(written) };
         }
-        crate::linux::process::write_console(io, &kbuf[..chunk]);
+        crate::linux::process::write_console(io.clone(), &kbuf[..chunk]);
         written += chunk;
     }
     Ok(written)

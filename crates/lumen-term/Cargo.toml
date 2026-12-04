@@ -8,6 +8,7 @@ license.workspace = true
 [dependencies]
 vte.workspace = true
 unicode-width.workspace = true
+lumen-input.workspace = true
 
 [lints]
 workspace = true

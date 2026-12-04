@@ -503,6 +503,71 @@ fn run_exec(
     Ok((exit, leaked))
 }
 
+/// Resolve and validate an executable for a PTY terminal window (`args` empty
+/// defaults to `/bin/sh -l`) before allocating a window or PTY pair.
+pub(crate) struct PreparedPty {
+    exec: Exec,
+    module_name: &'static str,
+    args: Vec<String>,
+}
+
+impl PreparedPty {
+    pub(crate) fn prepare(args: &[String]) -> Result<Self, String> {
+        let args: Vec<String> =
+            if args.is_empty() { vec![String::from("/bin/sh"), String::from("-l")] } else { args.to_vec() };
+        let name = &args[0];
+        let (exec, module_name) = if name.starts_with('/') {
+            (Exec::from_path(name), "linux")
+        } else {
+            let Some(module) = modules::find(name) else {
+                return Err(alloc::format!("unknown binary '{name}' (run 'linux' to list)"));
+            };
+            (Exec::from_image(Cow::Borrowed(module.bytes)), module.name)
+        };
+        let exec = match exec {
+            Ok(exec) => exec,
+            Err(e @ ExecError::Read { .. }) => return Err(alloc::format!("{e}")),
+            Err(e) => return Err(alloc::format!("failed to load '{name}': {e}")),
+        };
+        Ok(Self { exec, module_name, args })
+    }
+
+    /// Load the prepared binary and launch it as a session leader on `tty`,
+    /// returning `(SpawnedElf, comm)` once its PID, stdio, and controlling tty
+    /// are established.
+    pub(crate) fn launch(
+        &self,
+        tty: Arc<crate::tty::Tty>,
+        wake_on_exit: Option<crate::desktop::Waker>,
+    ) -> Result<(crate::user::SpawnedElf, String), String> {
+        let envp: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/", b"TERM=vt100"];
+        let argv: Vec<&[u8]> = self.args.iter().map(String::as_bytes).collect();
+        let execfn = self.args[0].as_bytes();
+        let (space, prog) = self
+            .exec
+            .load(&argv, &envp, execfn)
+            .map_err(|e| alloc::format!("failed to load '{}': {e}", self.args[0]))?;
+        let exe_path = self.exec.exe_path();
+        let thread_name = if execfn.starts_with(b"/") {
+            ThreadName::from_path(core::str::from_utf8(execfn).unwrap_or(self.module_name))
+        } else {
+            ThreadName::new(self.module_name)
+        };
+        let comm = String::from(thread_name.as_str());
+        let spawned = crate::user::spawn_elf_process(
+            thread_name,
+            Arc::new(space),
+            prog.entry,
+            prog.rsp,
+            ConsoleIo::Pty(tty),
+            exe_path,
+            wake_on_exit,
+        )
+        .map_err(|e| alloc::format!("failed to run '{}': {e}", self.args[0]))?;
+        Ok((spawned, comm))
+    }
+}
+
 /// Shell command: `linux` (list available Limine Linux binaries),
 /// `linux <name> [args...]` (load and run a Linux x86-64 ELF64 boot module),
 /// or `linux /path [args...]` (load and run a static or dynamically linked

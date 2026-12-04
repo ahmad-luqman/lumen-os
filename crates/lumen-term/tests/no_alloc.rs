@@ -73,6 +73,9 @@ fn writing_never_allocates() {
     t.scroll_view(50);
     t.write(b"more\r\n");
     t.reset_view();
+    t.write(b"\x1b[?1h\x1b[6n\x1b[5n\x1b[c\x1b[>c\x1b[?1l");
+    let mut replies = [0u8; 64];
+    let _ = t.take_replies(&mut replies);
     t.write(b"\x1b[2J\x1b[3J\x1bc");
     let after = ALLOCATIONS.load(Ordering::Relaxed);
     COUNTING.with(|c| c.set(false));

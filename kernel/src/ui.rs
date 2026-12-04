@@ -644,7 +644,12 @@ fn root_action(kind: ActionKind) -> Option<RootAction> {
         ActionKind::Close => Some(RootAction::Close),
         ActionKind::Minimize => Some(RootAction::Minimize),
         ActionKind::Restore => Some(RootAction::Restore),
-        ActionKind::Press | ActionKind::SetValue | ActionKind::Select => None,
+        ActionKind::Press
+        | ActionKind::SetValue
+        | ActionKind::Select
+        | ActionKind::Type
+        | ActionKind::Key
+        | ActionKind::Resize => None,
     }
 }
 

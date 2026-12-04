@@ -34,6 +34,19 @@ on:
       - 'tools/mirror-alpine-packages.sh'
       - 'tools/harness/lumen_harness/rootfs.py'
       - 'tools/harness/lumen_harness/shell.py'
+      # M11 T (#652): PTY terminal windows and their heavy gate in test_gui.py.
+      - 'kernel/src/termwin.rs'
+      - 'kernel/src/desktop.rs'
+      - 'kernel/src/tty.rs'
+      - 'kernel/src/vfs/devpts.rs'
+      - 'kernel/src/linux/process.rs'
+      - 'kernel/src/linux/mod.rs'
+      - 'crates/lumen-term/**'
+      - 'crates/lumen-ui/**'
+      - 'crates/lumen-wm/**'
+      - 'tools/harness/lumen_harness/gui.py'
+      - 'tools/harness/lumen_harness/klog.py'
+      - 'tools/linux-m11/**'
   schedule:
     - cron: '23 3 * * *'
 
@@ -120,9 +133,25 @@ jobs:
                   "tools/mirror-alpine-packages.sh",
                   "tools/harness/lumen_harness/rootfs.py",
                   "tools/harness/lumen_harness/shell.py",
+                  "tests/scenarios/test_gui.py",
+                  "kernel/src/termwin.rs",
+                  "kernel/src/desktop.rs",
+                  "kernel/src/tty.rs",
+                  "kernel/src/vfs/devpts.rs",
+                  "kernel/src/linux/process.rs",
+                  "kernel/src/linux/mod.rs",
+                  "tools/harness/lumen_harness/gui.py",
+                  "tools/harness/lumen_harness/klog.py",
               }
               needed = bool(whole_files.intersection(paths)) or any(
-                  p.startswith("tools/runtimes/") for p in paths
+                  p.startswith((
+                      "tools/runtimes/",
+                      "crates/lumen-term/",
+                      "crates/lumen-ui/",
+                      "crates/lumen-wm/",
+                      "tools/linux-m11/",
+                  ))
+                  for p in paths
               )
               for path in filter(None, paths):
                   if needed:
