@@ -348,30 +348,46 @@ needs a dentry identity Lumen doesn't have.
 ## M11: Lumen integration (desktop, capabilities, snapshots, X-ray, Claude)
 
 Re-attach Lumen's distinguishing architecture on top of the full Linux
-ecosystem.
+ecosystem. The design is ARCHITECTURE section 8's "M11: Lumen integration"
+(#651).
 
-Two choices come first, in M11's design PR:
+The two choices, made by the user on 2026-12-04 in M11's design PR:
 
-- **Sandboxes via the Linux API or Lumen-native.** The plan is the Linux
-  subset (`capset` drops, `unshare`/`setns` for mount and network namespaces,
-  bind mounts, `pivot_root`/`chroot`, `PR_SET_NO_NEW_PRIVS`, the `setuid`
-  family) backed by Lumen capabilities: unmodified tools work, and #540's
-  gVisor cases (the six `mlock_test` `RLIMIT_MEMLOCK` cases,
-  `rlimits_test:RlimitTest.UnprivilegedSetRlimit` and the socket ones) become
-  its tests.
-- **Snapshots by OverlayFS or block-level CoW.** OverlayFS keeps whiteouts and
-  opaque directories in `trusted.*` xattrs, so it brings the xattr syscalls
-  (#630) in as a prerequisite; block-level CoW does not, and the xattr calls
-  then answer `-EOPNOTSUPP` (what callers such as `cp -a`, `tar` and
-  `shutil.copystat` handle) until #630.
+- **Sandboxes go through the Linux API.** They use `capset` drops, the
+  `setuid` family, `PR_SET_NO_NEW_PRIVS`, `unshare`/`setns` for mount and
+  network namespaces, bind mounts, `pivot_root` and `chroot`, backed by
+  Lumen's checks. A minimal `CLONE_NEWUSER` is a pure privilege drop.
+  Unmodified tools (busybox `unshare`, `nsenter`, `setpriv`, `pivot_root`)
+  work. The peer allowlist and the memory budget have no Linux API: Lumen's
+  `sandbox` command sets them.
+- **Snapshots are block-level CoW under ext4.** Redirect-on-write layers live
+  on a separate snapshot store disk, and undo is whole-volume. #630 (xattrs)
+  stays in the backlog: the xattr calls keep answering `-EOPNOTSUPP`.
+
+**Lanes:** seven PRs, one writer each, in four waves:
+- wave 1: T (PTY terminal windows) and S1 (credentials, capabilities, the
+  minimal user namespace);
+- wave 2: S2 (mount namespaces) and X (X-ray for Linux);
+- wave 3: S3 (network namespaces, the peer allowlist, the memory budget) and
+  N (snapshots);
+- wave 4: C (Claude in userspace), which can be deferred without touching
+  the others.
+
+**#540:** M11 removes its capability, user-namespace and network-namespace
+cases (138 `gvisor-xfail.txt` lines and 7 `gvisor-mm-xfail.txt` lines). Its
+two `PeerCredAcrossPIDNamespace` lines need `CLONE_NEWPID`, which M11
+doesn't build (`-EINVAL`, as a kernel without PID namespaces answers). They
+move to a backlog issue.
 
 | Feature | Exit criteria (tests) |
 |---|---|
-| Desktop terminal windows backed by real PTYs: M4's `termwin` runs Alpine `ash`/`bash`, `vim`, `cargo`, `node` with `ui tree`/`ui invoke` automation | `scenario:test_gui::test_terminal_window_runs_linux_shell_over_pty` |
-| Capability-scoped Linux sandboxes (Principle 2): per-process VFS mount namespaces and network allowlists so agents/apps get scoped roots instead of ambient authority; capability drops (#540), the `setuid`/`setgid`/`setres*id` family so a sandbox can also run as an unprivileged uid, and a memory budget per sandbox (Wave B's OOM victim choice made per sandbox) | `scenario:test_sandbox::test_scoped_mount_namespace_blocks_escape`, `scenario:test_sandbox::test_network_policy_blocks_disallowed_peer`, `scenario:test_sandbox::test_sandbox_drops_capabilities_and_uid`, `scenario:test_sandbox::test_sandbox_memory_budget_kills_inside_only`; #540's cases leave `gvisor-mm-xfail.txt` and `gvisor-xfail.txt` |
-| Snapshots & instant agent undo (Principle 3): OverlayFS or block-level CoW snapshots over `ext4` (or LumenFS) with `snap`/`undo`; with OverlayFS, the xattr syscalls (#630) | `scenario:test_fs::test_snapshot_restore_exact_on_rootfs`; with OverlayFS, `inotify_test:Inotify.Xattr` and `InotifyTest.NotifyNoDeadlock` leave `gvisor-mm-xfail.txt` |
-| X-ray for Linux workloads (Principle 4): extend `lumen-xray` to trace Linux syscalls, `#PF`/CoW faults, `futex` waits, and cross-CPU migrations live. This is Lumen's `strace`: `ptrace` stays unplanned (only `gdb` inside the guest would need it) | `scenario:test_xray::test_xray_traces_linux_syscalls_and_faults` |
-| Claude in userspace: native Claude CLI/SDK/agent running inside a capability-scoped sandbox with real userspace TLS, per-step snapshot/undo, capability prompts, and hash-chained audit log. Lumen's sandbox replaces the CLI's own Linux sandboxing (bubblewrap/seccomp, which stay unimplemented) | `cargo:lumen-audit`, `scenario:test_agent::test_userspace_agent_undo_and_capability_denial` (against local mock Messages API) |
+| T: desktop terminal windows backed by real PTYs. A PTY window beside the kernel-shell window runs Alpine `ash`/`bash`, `vim`, `cargo` and `node`. Window size goes through `TIOCSWINSZ`/`SIGWINCH`, and the window's text and keys go through `ui tree`/`ui invoke` | `scenario:test_gui::test_terminal_window_runs_linux_shell_over_pty` (heavy, runtimes image), `scenario:test_gui::test_pty_window_runs_ash_and_resizes`, `cargo:lumen-term` |
+| S1: credentials and capabilities. The `setuid`/`setgid`/`setres*id` family, `capget`/`capset`, the bounding set, `PR_SET_NO_NEW_PRIVS`, set-user-ID exec, permission checks on the effective ids and capabilities, and the minimal `CLONE_NEWUSER` | `scenario:test_sandbox::test_sandbox_drops_capabilities_and_uid`, `cargo:lumen-cred`; #540's capability and user-namespace cases leave `gvisor-mm-xfail.txt` and `gvisor-xfail.txt` |
+| S2: capability-scoped mount namespaces (Principle 2). `unshare`/`setns(CLONE_NEWNS)`, bind mounts and read-only remounts, `pivot_root`, `chroot`, and `..` stopping at the root | `scenario:test_sandbox::test_scoped_mount_namespace_blocks_escape`, `cargo:lumen-vfs` |
+| S3: network namespaces and a peer allowlist, plus a memory budget per sandbox (Wave B's OOM victim choice made per sandbox) | `scenario:test_sandbox::test_network_policy_blocks_disallowed_peer`, `scenario:test_sandbox::test_sandbox_memory_budget_kills_inside_only`, `cargo:lumen-net`, `cargo:lumen-proc`; #540's `BindConnectInSubNamespace` cases leave `gvisor-xfail.txt` |
+| N: snapshots and instant agent undo (Principle 3). Block-level CoW layers over the ext4 root, with `snap`, `undo` and `snap commit`, crash recovery to the last clean snapshot, and live inodes revalidated or made stale after an undo | `scenario:test_fs::test_snapshot_restore_exact_on_rootfs`, `cargo:lumen-snap` |
+| X: X-ray for Linux workloads (Principle 4). Syscalls, `#PF`/CoW faults, `futex` waits and CPU migrations, traced on demand with exact counters beside the lossy ring. This is Lumen's `strace`: `ptrace` stays unplanned (only `gdb` inside the guest would need it) | `scenario:test_xray::test_xray_traces_linux_syscalls_and_faults`, `cargo:lumen-trace`, `cargo:lumen-xray` |
+| C: Claude in userspace. An agent on the official Anthropic SDK runs inside a sandbox, with TLS through the M9 stack, a kernel snapshot before each step, capability prompts the user answers, and a hash-chained audit log on the snapshot store. Lumen's sandbox replaces bubblewrap/seccomp, which stay unimplemented. The keychain, the Ask bar and agent lanes in the UI stay planned | `cargo:lumen-audit`, `scenario:test_agent::test_userspace_agent_undo_and_capability_denial` (heavy, against a local mock Messages API) |
 
 ## M12: GUI ecosystem and real hardware
 
