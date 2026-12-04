@@ -127,6 +127,7 @@ crate::ktest!(
             code: lumen_input::KeyCode::A,
             action: lumen_input::KeyAction::Release,
             mods: lumen_input::Mods::NONE,
+            altgr_composed: false,
             after_drop: false,
         };
         for _ in 0..=POINTER_EVENTS {

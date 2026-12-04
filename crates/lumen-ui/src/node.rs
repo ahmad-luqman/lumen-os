@@ -56,6 +56,8 @@ pub enum Role {
     ListItem,
     Menu,
     MenuItem,
+    /// A terminal window's grid (M11, T).
+    Terminal,
 }
 
 /// The kind of value a role's node has.
@@ -68,7 +70,7 @@ pub enum ValueKind {
 
 impl Role {
     /// Every role.
-    pub const ALL: [Role; 10] = [
+    pub const ALL: [Role; 11] = [
         Role::Window,
         Role::Group,
         Role::Label,
@@ -79,6 +81,7 @@ impl Role {
         Role::ListItem,
         Role::Menu,
         Role::MenuItem,
+        Role::Terminal,
     ];
 
     /// Its place in [`Role::ALL`] (checked at compile time).
@@ -99,6 +102,7 @@ impl Role {
             Role::ListItem => "listitem",
             Role::Menu => "menu",
             Role::MenuItem => "menuitem",
+            Role::Terminal => "terminal",
         }
     }
 
@@ -114,13 +118,14 @@ impl Role {
             Role::ListItem => &[A::Select, A::Press],
             Role::Menu => &[A::Press, A::Focus],
             Role::MenuItem => &[A::Press],
+            Role::Terminal => &[A::Type, A::Key, A::Resize, A::Focus],
         }
     }
 
     /// The kind of value its nodes have (`None`: no value).
     pub fn value_kind(self) -> Option<ValueKind> {
         match self {
-            Role::Label | Role::TextField => Some(ValueKind::Text),
+            Role::Label | Role::TextField | Role::Terminal => Some(ValueKind::Text),
             Role::Checkbox => Some(ValueKind::Checked),
             Role::List => Some(ValueKind::Selected),
             _ => None,
@@ -134,7 +139,7 @@ impl Role {
         // window's root never is.
         let h = StateFlags::HIDDEN;
         match self {
-            Role::Window => f,
+            Role::Window | Role::Terminal => f,
             Role::Group | Role::Label | Role::MenuItem => d.with(h),
             Role::Button | Role::Checkbox | Role::TextField | Role::List => f.with(d).with(h),
             Role::ListItem => s.with(d).with(h),
@@ -203,6 +208,15 @@ pub enum Action {
     Close,
     Minimize,
     Restore,
+    /// Type literal text into a terminal window (M11, T).
+    Type(String),
+    /// Send one named key to a terminal window (M11, T).
+    Key(String),
+    /// Resize a PTY terminal window to `cols` x `rows` (M11, T).
+    Resize {
+        cols: u16,
+        rows: u16,
+    },
 }
 
 /// An action's kind, without what it carries.
@@ -215,10 +229,13 @@ pub enum ActionKind {
     Close,
     Minimize,
     Restore,
+    Type,
+    Key,
+    Resize,
 }
 
 impl ActionKind {
-    pub const ALL: [ActionKind; 7] = [
+    pub const ALL: [ActionKind; 10] = [
         ActionKind::Press,
         ActionKind::SetValue,
         ActionKind::Select,
@@ -226,6 +243,9 @@ impl ActionKind {
         ActionKind::Close,
         ActionKind::Minimize,
         ActionKind::Restore,
+        ActionKind::Type,
+        ActionKind::Key,
+        ActionKind::Resize,
     ];
 
     /// Its place in [`ActionKind::ALL`] (checked at compile time).
@@ -243,6 +263,9 @@ impl ActionKind {
             ActionKind::Close => "close",
             ActionKind::Minimize => "minimize",
             ActionKind::Restore => "restore",
+            ActionKind::Type => "type",
+            ActionKind::Key => "key",
+            ActionKind::Resize => "resize",
         }
     }
 }
@@ -257,16 +280,33 @@ impl Action {
             Action::Close => ActionKind::Close,
             Action::Minimize => ActionKind::Minimize,
             Action::Restore => ActionKind::Restore,
+            Action::Type(_) => ActionKind::Type,
+            Action::Key(_) => ActionKind::Key,
+            Action::Resize { .. } => ActionKind::Resize,
         }
     }
 
     /// `ui invoke`'s words after the node: an action's name and its
-    /// arguments (`set_value` takes exactly one, the others none).
+    /// arguments (`set_value`, `type`, `key` and `resize` take one, the
+    /// others none).
     pub fn parse(word: &str, args: &[&str]) -> Result<Action, InvokeError> {
         let kind = ActionKind::ALL.into_iter().find(|k| k.name() == word).ok_or(InvokeError::NoSuchAction)?;
         match (kind, args) {
             (ActionKind::SetValue, [text]) => Ok(Action::SetValue(String::from(*text))),
-            (ActionKind::SetValue, _) => Err(InvokeError::Arguments),
+            (ActionKind::Type, [text]) => Ok(Action::Type(String::from(*text))),
+            (ActionKind::Key, [name]) => Ok(Action::Key(String::from(*name))),
+            (ActionKind::Resize, [spec]) => {
+                let (c, r) = spec.split_once('x').ok_or(InvokeError::Arguments)?;
+                let cols: u16 = c.parse().map_err(|_| InvokeError::Arguments)?;
+                let rows: u16 = r.parse().map_err(|_| InvokeError::Arguments)?;
+                if cols == 0 || rows == 0 {
+                    return Err(InvokeError::Arguments);
+                }
+                Ok(Action::Resize { cols, rows })
+            }
+            (ActionKind::SetValue | ActionKind::Type | ActionKind::Key | ActionKind::Resize, _) => {
+                Err(InvokeError::Arguments)
+            }
             (_, [_, ..]) => Err(InvokeError::Arguments),
             (ActionKind::Press, []) => Ok(Action::Press),
             (ActionKind::Select, []) => Ok(Action::Select),
@@ -312,7 +352,9 @@ impl fmt::Display for InvokeError {
             InvokeError::NotAllowed(role, action) => write!(f, "a {} doesn't take {}", role.name(), action.name()),
             InvokeError::Disabled => f.write_str("the node is disabled"),
             InvokeError::Hidden => f.write_str("not shown: it doesn't fit"),
-            InvokeError::Arguments => f.write_str("wrong arguments (set_value takes one, the others none)"),
+            InvokeError::Arguments => {
+                f.write_str("wrong arguments (set_value, type, key and resize take one, the others none)")
+            }
         }
     }
 }
@@ -522,6 +564,13 @@ impl AutomationNode {
         AutomationNode::new(id, Role::MenuItem, name, None, state, bounds, Vec::new())
     }
 
+    /// A terminal window's grid node (M11, T): role `terminal`, value the
+    /// visible rows joined by `\n`.
+    pub fn terminal(id: NodeId, name: &str, text: &str, bounds: Rect, focused: bool) -> AutomationNode {
+        let state = StateFlags::NONE.with_if(StateFlags::FOCUSED, focused);
+        AutomationNode::new(id, Role::Terminal, name, Some(Value::Text(String::from(text))), state, bounds, Vec::new())
+    }
+
     pub fn id(&self) -> NodeId {
         self.id
     }
@@ -589,6 +638,7 @@ mod tests {
             AutomationNode::list_item(id(), "i", 1, Some(1), r(), true),
             AutomationNode::menu(id(), "m", r(), true, true, true, Vec::new()),
             AutomationNode::menu_item(id(), "mi", r(), true),
+            AutomationNode::terminal(id(), "text", "lumen>", r(), true),
         ];
         nodes.into_iter().map(|n| n.hidden_if(true)).collect()
     }
@@ -608,7 +658,7 @@ mod tests {
         use ValueKind as V;
         let (f, d, s, e) = (StateFlags::FOCUSED, StateFlags::DISABLED, StateFlags::SELECTED, StateFlags::EXPANDED);
         let h = StateFlags::HIDDEN;
-        let table: [(Role, Option<V>, &[A], StateFlags); 10] = [
+        let table: [(Role, Option<V>, &[A], StateFlags); 11] = [
             (Role::Window, None, &[A::Focus, A::Close, A::Minimize, A::Restore], f),
             (Role::Group, None, &[], d.with(h)),
             (Role::Label, Some(V::Text), &[], d.with(h)),
@@ -619,6 +669,7 @@ mod tests {
             (Role::ListItem, None, &[A::Select, A::Press], s.with(d).with(h)),
             (Role::Menu, None, &[A::Press, A::Focus], f.with(d).with(e).with(h)),
             (Role::MenuItem, None, &[A::Press], d.with(h)),
+            (Role::Terminal, Some(V::Text), &[A::Type, A::Key, A::Resize, A::Focus], f),
         ];
         assert_eq!(table.map(|row| row.0), Role::ALL);
         for (role, value, actions, flags) in table {
@@ -670,10 +721,22 @@ mod tests {
         assert_eq!(Action::parse("set_value", &["hi"]), Ok(Action::SetValue(String::from("hi"))));
         assert_eq!(Action::parse("set_value", &[]), Err(InvokeError::Arguments));
         assert_eq!(Action::parse("set_value", &["a", "b"]), Err(InvokeError::Arguments));
+        assert_eq!(Action::parse("type", &["echo hi"]), Ok(Action::Type(String::from("echo hi"))));
+        assert_eq!(Action::parse("type", &[]), Err(InvokeError::Arguments));
+        assert_eq!(Action::parse("key", &["Enter"]), Ok(Action::Key(String::from("Enter"))));
+        assert_eq!(Action::parse("key", &[]), Err(InvokeError::Arguments));
+        assert_eq!(Action::parse("resize", &["100x30"]), Ok(Action::Resize { cols: 100, rows: 30 }));
+        assert_eq!(Action::parse("resize", &["0x30"]), Err(InvokeError::Arguments));
+        assert_eq!(Action::parse("resize", &["100x0"]), Err(InvokeError::Arguments));
+        assert_eq!(Action::parse("resize", &["100"]), Err(InvokeError::Arguments));
         assert_eq!(Action::parse("press", &["x"]), Err(InvokeError::Arguments));
         assert_eq!(Action::parse("poke", &[]), Err(InvokeError::NoSuchAction));
         for kind in ActionKind::ALL {
-            let args: &[&str] = if kind == ActionKind::SetValue { &["v"] } else { &[] };
+            let args: &[&str] = match kind {
+                ActionKind::SetValue | ActionKind::Type | ActionKind::Key => &["v"],
+                ActionKind::Resize => &["80x24"],
+                _ => &[],
+            };
             assert_eq!(Action::parse(kind.name(), args).map(|a| a.kind()), Ok(kind));
         }
     }

@@ -680,3 +680,21 @@ fn key_from_press_takes_the_text_first_then_the_code() {
     assert_eq!(Key::from_press(Some('\u{1b}'), Some(KeyCode::ArrowLeft), none), None);
     assert_eq!(Key::from_press(None, None, none), None);
 }
+
+#[test]
+fn key_from_term_key_maps_shell_keys_and_rejects_escape() {
+    use lumen_term::encode::parse_key_name;
+    let map = |name| Key::from_term_key(parse_key_name(name).expect(name));
+    assert_eq!(map("Enter"), Some(Key::Enter));
+    assert_eq!(map("Backspace"), Some(Key::Backspace));
+    assert_eq!(map("Ctrl+c"), Some(Key::Ctrl('c')));
+    assert_eq!(map("Ctrl+Z"), Some(Key::Ctrl('z')));
+    assert_eq!(map("Tab"), Some(Key::Tab));
+    assert_eq!(map("Delete"), Some(Key::Delete));
+    assert_eq!(map("Up"), Some(Key::Up));
+    assert_eq!(map("Home"), Some(Key::Home));
+    assert_eq!(map("End"), Some(Key::End));
+    assert_eq!(map("a"), Some(Key::Char('a')));
+    assert_eq!(map("Escape"), None);
+    assert_eq!(map("F5"), None);
+}

@@ -583,6 +583,9 @@ def assert_heavy_workflow(workflow):
         "tools/mirror-alpine-packages.sh",
         "tools/harness/lumen_harness/rootfs.py",
         "tools/harness/lumen_harness/shell.py",
+        "kernel/src/termwin.rs",
+        "kernel/src/vfs/devpts.rs",
+        "crates/lumen-term/**",
     } <= set(paths)
     assert "tcg" not in workflow.lower()
     assert "continue-on-error" not in workflow
@@ -980,6 +983,27 @@ def run_heavy_filter(tmp_path, git_stub_dir, responses, event="pull_request", gi
         ("tools/harness/lumen_harness/status.py", "", True),
         ("tools/harness/lumen_harness/__main__.py", "", True),
         ("tests/conftest.py", "", True),
+        ("kernel/src/termwin.rs", "+// change\n", True),
+        ("kernel/src/vfs/devpts.rs", "+// change\n", True),
+        ("crates/lumen-term/src/encode.rs", "+// change\n", True),
+        (
+            "tests/scenarios/test_gui.py",
+            "@@ -1780,1 +1780,1 @@ def test_terminal_window_runs_linux_shell_over_pty(boot, tmp_path):\n+    pass\n",
+            True,
+        ),
+        (
+            "tests/scenarios/test_gui.py",
+            "+_PTY_HEAVY_SHARD = 4\n",
+            True,
+        ),
+        (
+            "tests/scenarios/test_gui.py",
+            "@@ -50,1 +50,1 @@ def test_screenshot_matches_screendump(boot, artifacts):\n+    pass\n",
+            False,
+        ),
+        ("kernel/src/linux/process.rs", "+// change\n", False),
+        ("kernel/src/tty.rs", "+// change\n", False),
+        ("crates/lumen-wm/src/wm.rs", "+// change\n", False),
         ("pyproject.toml", "+line-length = 99\n", False),
         ("tests/scenarios/test_net.py", " @pytest.mark.heavy\n+    pass\n", False),
     ],
@@ -1583,15 +1607,15 @@ def test_runtime_rootfs_missing_fails_in_ci_and_skips_locally(tmp_path, monkeypa
     monkeypatch.setattr(mod, "_RUNTIME_IMAGE", missing)
 
     monkeypatch.setenv("CI", "true")
-    monkeypatch.setattr(mod.sys, "platform", "linux")
-    with pytest.raises(pytest.fail.Exception, match="build/alpine-runtimes.ext4 is missing"):
+    monkeypatch.setattr(sys, "platform", "linux")
+    with pytest.raises(pytest.fail.Exception, match=re.escape(f"{missing} is missing")):
         try:
             mod._require_runtime_rootfs()
         except pytest.skip.Exception as exc:
             raise AssertionError(f"CI skipped instead of failing: {exc}") from exc
 
     monkeypatch.delenv("CI", raising=False)
-    with pytest.raises(pytest.skip.Exception, match="no build/alpine-runtimes.ext4"):
+    with pytest.raises(pytest.skip.Exception, match=re.escape(f"no {missing}")):
         mod._require_runtime_rootfs()
 
     present = tmp_path / "alpine-runtimes.ext4"

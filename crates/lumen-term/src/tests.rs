@@ -722,3 +722,325 @@ fn only_a_bare_csi_s_or_esc_7_saves() {
     let t = term(1, 1, "a");
     assert_eq!(line(&t, 0), "a");
 }
+
+#[test]
+fn decckm_toggles_and_resets() {
+    let mut t = Terminal::new(80, 24, 10);
+    assert!(!t.application_cursor());
+    t.write(b"\x1b[?1h");
+    assert!(t.application_cursor());
+    t.write(b"\x1b[?1l");
+    assert!(!t.application_cursor());
+    t.write(b"\x1b[?1h\x1bc");
+    assert!(!t.application_cursor());
+}
+
+#[test]
+fn dsr_and_da_queue_replies_and_drain() {
+    let mut t = Terminal::new(80, 24, 10);
+    t.write(b"\x1b[5;12H\x1b[6n\x1b[c\x1b[0c\x1b[5n\x1b[>c");
+    let mut buf = [0u8; 64];
+    let n = t.take_replies(&mut buf);
+    assert_eq!(&buf[..n], b"\x1b[5;12R\x1b[?1;2c\x1b[?1;2c\x1b[0n\x1b[>0;0;0c");
+    assert_eq!(t.take_replies(&mut buf), 0);
+
+    // Partial drain shifts remaining bytes cleanly.
+    t.write(b"\x1b[1;1H\x1b[6n");
+    let mut small = [0u8; 3];
+    assert_eq!(t.take_replies(&mut small), 3);
+    assert_eq!(&small, b"\x1b[1");
+    let n = t.take_replies(&mut buf);
+    assert_eq!(&buf[..n], b";1R");
+    assert_eq!(t.take_replies(&mut buf), 0);
+
+    // Overflow drops whole replies rather than emitting partial escape sequences.
+    for _ in 0..100 {
+        t.write(b"\x1b[c");
+    }
+    let mut all = [0u8; 256];
+    let n = t.take_replies(&mut all);
+    const DA: &[u8] = b"\x1b[?1;2c";
+    assert!(n > 0 && n.is_multiple_of(DA.len()));
+    let (chunks, rest) = all[..n].as_chunks::<{ DA.len() }>();
+    assert!(rest.is_empty());
+    for chunk in chunks {
+        assert_eq!(chunk, DA);
+    }
+}
+
+#[test]
+fn key_encoder_covers_normal_app_cursor_ctrl_alt_and_function_keys() {
+    use crate::encode::{EncodeOpts, MAX_KEY_BYTES, TermKey, encode_key, encode_key_event, parse_key_name};
+    use lumen_input::{KeyCode, Mods};
+
+    let enc = |key, opts| -> Vec<u8> {
+        let mut out = [0u8; MAX_KEY_BYTES];
+        let n = encode_key(key, opts, &mut out);
+        out[..n].to_vec()
+    };
+
+    // Enter and Backspace differ between Tty and Console modes.
+    assert_eq!(enc(TermKey::Enter { mods: Mods::NONE }, EncodeOpts::tty(false)), b"\r");
+    assert_eq!(enc(TermKey::Enter { mods: Mods::NONE }, EncodeOpts::console(false)), b"\n");
+    assert_eq!(enc(TermKey::Backspace { mods: Mods::NONE }, EncodeOpts::tty(false)), &[0x7f]);
+    assert_eq!(enc(TermKey::Backspace { mods: Mods::NONE }, EncodeOpts::console(false)), &[0x08]);
+
+    // Arrows: normal vs DECCKM application cursor mode.
+    let arrows =
+        [(KeyCode::ArrowUp, b'A'), (KeyCode::ArrowDown, b'B'), (KeyCode::ArrowRight, b'C'), (KeyCode::ArrowLeft, b'D')];
+    for (code, ch) in arrows {
+        assert_eq!(enc(TermKey::Raw { code, mods: Mods::NONE }, EncodeOpts::tty(false)), [0x1b, b'[', ch]);
+        assert_eq!(enc(TermKey::Raw { code, mods: Mods::NONE }, EncodeOpts::tty(true)), [0x1b, b'O', ch]);
+        // Modified arrows use CSI 1;<mod><letter> regardless of DECCKM.
+        assert_eq!(
+            enc(TermKey::Raw { code, mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(true)),
+            [0x1b, b'[', b'1', b';', b'5', ch]
+        );
+        assert_eq!(
+            enc(TermKey::Raw { code, mods: Mods::NONE.with_alt() }, EncodeOpts::tty(false)),
+            [0x1b, b'[', b'1', b';', b'3', ch]
+        );
+    }
+
+    // Ctrl and Alt on characters.
+    assert_eq!(enc(TermKey::Char { ch: 'c', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x03]);
+    assert_eq!(enc(TermKey::Char { ch: 'Z', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x1a]);
+    assert_eq!(enc(TermKey::Char { ch: '\u{3}', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x03]);
+    assert_eq!(enc(TermKey::Char { ch: 'x', mods: Mods::NONE.with_alt() }, EncodeOpts::tty(false)), b"\x1bx");
+    assert_eq!(
+        enc(TermKey::Char { ch: 'c', mods: Mods::NONE.with_ctrl().with_alt() }, EncodeOpts::tty(false)),
+        b"\x1b\x03"
+    );
+    assert_eq!(enc(TermKey::Enter { mods: Mods::NONE.with_alt() }, EncodeOpts::tty(false)), b"\x1b\r");
+    assert_eq!(enc(TermKey::Backspace { mods: Mods::NONE.with_alt() }, EncodeOpts::tty(false)), b"\x1b\x7f");
+
+    // F1–F12 (including 5-byte F5..F12 and 7-byte modified F5).
+    let fkeys: &[(KeyCode, &[u8])] = &[
+        (KeyCode::F1, b"\x1bOP"),
+        (KeyCode::F2, b"\x1bOQ"),
+        (KeyCode::F3, b"\x1bOR"),
+        (KeyCode::F4, b"\x1bOS"),
+        (KeyCode::F5, b"\x1b[15~"),
+        (KeyCode::F6, b"\x1b[17~"),
+        (KeyCode::F7, b"\x1b[18~"),
+        (KeyCode::F8, b"\x1b[19~"),
+        (KeyCode::F9, b"\x1b[20~"),
+        (KeyCode::F10, b"\x1b[21~"),
+        (KeyCode::F11, b"\x1b[23~"),
+        (KeyCode::F12, b"\x1b[24~"),
+    ];
+    for &(code, want) in fkeys {
+        assert_eq!(enc(TermKey::Raw { code, mods: Mods::NONE }, EncodeOpts::tty(false)), want);
+    }
+    assert_eq!(
+        enc(TermKey::Raw { code: KeyCode::F5, mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)),
+        b"\x1b[15;5~"
+    );
+
+    // Physical Delete emits ESC[3~ even when pc-keyboard supplies U+007F text.
+    let mut out = [0u8; MAX_KEY_BYTES];
+    let n = encode_key_event(KeyCode::Delete, Some('\u{7f}'), Mods::NONE, EncodeOpts::tty(false), &mut out);
+    assert_eq!(&out[..n], b"\x1b[3~");
+
+    // Named key parser.
+    assert_eq!(parse_key_name("Enter"), Some(TermKey::Enter { mods: Mods::NONE }));
+    assert_eq!(parse_key_name("Escape"), Some(TermKey::Raw { code: KeyCode::Escape, mods: Mods::NONE }));
+    assert_eq!(parse_key_name("Ctrl+c"), Some(TermKey::Char { ch: 'c', mods: Mods::NONE.with_ctrl() }));
+    assert_eq!(parse_key_name("Alt+f5"), Some(TermKey::Raw { code: KeyCode::F5, mods: Mods::NONE.with_alt() }));
+    assert_eq!(parse_key_name("Shift+Tab"), Some(TermKey::Raw { code: KeyCode::Tab, mods: Mods::NONE.with_shift() }));
+    assert_eq!(enc(parse_key_name("Shift+Tab").unwrap(), EncodeOpts::tty(false)), b"\x1b[Z");
+    assert_eq!(parse_key_name(""), None);
+    assert_eq!(parse_key_name("NotAKey"), None);
+
+    // Item 8 & 11: Home, End (normal + DECCKM), Ins, PgUp, PgDn, Shift arrows,
+    // c-/m-/s- aliases, Console \r->\n, Ctrl+?/2/3..7//, Alt+Esc, Esc/Tab precedence, Shift+a.
+    assert_eq!(enc(TermKey::Raw { code: KeyCode::Home, mods: Mods::NONE }, EncodeOpts::tty(false)), b"\x1b[H");
+    assert_eq!(enc(TermKey::Raw { code: KeyCode::Home, mods: Mods::NONE }, EncodeOpts::tty(true)), b"\x1bOH");
+    assert_eq!(enc(TermKey::Raw { code: KeyCode::End, mods: Mods::NONE }, EncodeOpts::tty(false)), b"\x1b[F");
+    assert_eq!(enc(TermKey::Raw { code: KeyCode::End, mods: Mods::NONE }, EncodeOpts::tty(true)), b"\x1bOF");
+    assert_eq!(enc(TermKey::Raw { code: KeyCode::Insert, mods: Mods::NONE }, EncodeOpts::tty(false)), b"\x1b[2~");
+    assert_eq!(enc(TermKey::Raw { code: KeyCode::PageUp, mods: Mods::NONE }, EncodeOpts::tty(false)), b"\x1b[5~");
+    assert_eq!(enc(TermKey::Raw { code: KeyCode::PageDown, mods: Mods::NONE }, EncodeOpts::tty(false)), b"\x1b[6~");
+    assert_eq!(
+        enc(TermKey::Raw { code: KeyCode::ArrowUp, mods: Mods::NONE.with_shift() }, EncodeOpts::tty(false)),
+        b"\x1b[1;2A"
+    );
+    assert_eq!(parse_key_name("c-c"), Some(TermKey::Char { ch: 'c', mods: Mods::NONE.with_ctrl() }));
+    assert_eq!(parse_key_name("m-x"), Some(TermKey::Char { ch: 'x', mods: Mods::NONE.with_alt() }));
+    assert_eq!(parse_key_name("s-a"), Some(TermKey::Char { ch: 'A', mods: Mods::NONE.with_shift() }));
+    assert_eq!(parse_key_name("Shift+a"), Some(TermKey::Char { ch: 'A', mods: Mods::NONE.with_shift() }));
+    assert_eq!(enc(TermKey::Char { ch: '\r', mods: Mods::NONE }, EncodeOpts::console(false)), b"\n");
+    assert_eq!(enc(TermKey::Char { ch: '\r', mods: Mods::NONE }, EncodeOpts::tty(false)), b"\r");
+    assert_eq!(enc(TermKey::Char { ch: '?', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x7f]);
+    assert_eq!(enc(TermKey::Char { ch: '2', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x00]);
+    assert_eq!(enc(TermKey::Char { ch: '`', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x00]);
+    assert_eq!(enc(TermKey::Char { ch: '\\', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x1c]);
+    assert_eq!(enc(TermKey::Char { ch: '/', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x1f]);
+    assert_eq!(enc(TermKey::Char { ch: '8', mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[0x7f]);
+    for (ch, want) in [('3', 0x1b), ('4', 0x1c), ('5', 0x1d), ('6', 0x1e), ('7', 0x1f)] {
+        assert_eq!(enc(TermKey::Char { ch, mods: Mods::NONE.with_ctrl() }, EncodeOpts::tty(false)), &[want]);
+    }
+    assert_eq!(
+        enc(TermKey::Raw { code: KeyCode::Escape, mods: Mods::NONE.with_alt() }, EncodeOpts::tty(false)),
+        b"\x1b\x1b"
+    );
+    // Shift+Tab sends CSI Z only when neither Alt (Meta) nor Ctrl is held.
+    assert_eq!(
+        enc(TermKey::Raw { code: KeyCode::Tab, mods: Mods::NONE.with_shift().with_alt() }, EncodeOpts::tty(false)),
+        b"\x1b\t"
+    );
+    assert_eq!(
+        enc(TermKey::Raw { code: KeyCode::Tab, mods: Mods::NONE.with_shift().with_ctrl() }, EncodeOpts::tty(false)),
+        b"\t"
+    );
+    // Esc and Tab take precedence over supplied text in encode_key_event.
+    let n = encode_key_event(KeyCode::Escape, Some('x'), Mods::NONE, EncodeOpts::tty(false), &mut out);
+    assert_eq!(&out[..n], &[0x1b]);
+    let n = encode_key_event(KeyCode::Tab, Some('x'), Mods::NONE.with_shift(), EncodeOpts::tty(false), &mut out);
+    assert_eq!(&out[..n], b"\x1b[Z");
+}
+
+#[test]
+fn key_encoder_altgr_composes_without_esc_while_preserving_meta() {
+    use crate::encode::{EncodeOpts, MAX_KEY_BYTES, TermKey, encode_key};
+    use lumen_input::{KeyCode, Mods};
+
+    let enc = |key, opts| -> Vec<u8> {
+        let mut out = [0u8; MAX_KEY_BYTES];
+        let n = encode_key(key, opts, &mut out);
+        out[..n].to_vec()
+    };
+
+    let de = EncodeOpts::tty(false).with_altgr(true);
+    let us = EncodeOpts::tty(false).with_altgr(false);
+    let ralt = Mods::NONE.with_ralt();
+    let lalt = Mods::NONE.with_alt();
+    let ctrl_lalt = Mods::NONE.with_ctrl().with_alt();
+
+    // AltGr on `de` (RAlt) composes ASCII symbols and non-ASCII chars with NO ESC.
+    for ch in ['@', '{', '[', '\\', '|', '~'] {
+        assert_eq!(enc(TermKey::Char { ch, mods: ralt }, de), [ch as u8]);
+    }
+    assert_eq!(enc(TermKey::Char { ch: 'é', mods: ralt }, de), "é".as_bytes());
+    assert_eq!(enc(TermKey::Char { ch: '€', mods: ralt }, de), "€".as_bytes());
+
+    // AltGr (RAlt) on `de` is not Meta for Enter, Backspace, or xterm_mod.
+    assert_eq!(enc(TermKey::Enter { mods: ralt }, de), b"\r");
+    assert_eq!(enc(TermKey::Backspace { mods: ralt }, de), &[0x7f]);
+    assert_eq!(enc(TermKey::Raw { code: KeyCode::ArrowUp, mods: ralt }, de), b"\x1b[A");
+
+    // Left Alt alone is Meta (ESC) on both `de` and `us`.
+    assert_eq!(enc(TermKey::Char { ch: 'x', mods: lalt }, de), b"\x1bx");
+    assert_eq!(enc(TermKey::Char { ch: 'x', mods: lalt }, us), b"\x1bx");
+
+    // Right Alt on `us` (no AltGr layer) stays Meta.
+    assert_eq!(enc(TermKey::Char { ch: 'x', mods: ralt }, us), b"\x1bx");
+    assert_eq!(enc(TermKey::Enter { mods: ralt }, us), b"\x1b\r");
+    assert_eq!(enc(TermKey::Raw { code: KeyCode::ArrowUp, mods: ralt }, us), b"\x1b[1;3A");
+
+    // Ctrl+LAlt as AltGr on `de` composing `@`/`{` (`altgr_composed == true`)
+    // emits the character literally rather than ESC+ctrl.
+    let de_composed = de.with_altgr_composed(true);
+    assert_eq!(enc(TermKey::Char { ch: '@', mods: ctrl_lalt }, de_composed), b"@");
+    assert_eq!(enc(TermKey::Char { ch: '{', mods: ctrl_lalt }, de_composed), b"{");
+    assert_eq!(enc(TermKey::Char { ch: '[', mods: ctrl_lalt }, de_composed), b"[");
+
+    // Uncomposed Ctrl+LAlt (`altgr_composed == false`) stays Meta+Ctrl even on
+    // AltGr layouts: Space -> ESC NUL, 5 -> ESC ^], `[` -> ESC ESC, c -> ESC ^C.
+    assert_eq!(enc(TermKey::Char { ch: ' ', mods: ctrl_lalt }, de), b"\x1b\x00");
+    assert_eq!(enc(TermKey::Char { ch: ' ', mods: ctrl_lalt }, us), b"\x1b\x00");
+    assert_eq!(enc(TermKey::Char { ch: '5', mods: ctrl_lalt }, de), b"\x1b\x1d");
+    assert_eq!(enc(TermKey::Char { ch: '[', mods: ctrl_lalt }, de), b"\x1b\x1b");
+
+    // Ctrl+LAlt+c sends ESC ^C on both `us` and `de` (both letter 'c' and control '\x03').
+    assert_eq!(enc(TermKey::Char { ch: 'c', mods: ctrl_lalt }, us), b"\x1b\x03");
+    assert_eq!(enc(TermKey::Char { ch: 'c', mods: ctrl_lalt }, de), b"\x1b\x03");
+    assert_eq!(enc(TermKey::Char { ch: '\u{3}', mods: ctrl_lalt }, de), b"\x1b\x03");
+}
+
+#[test]
+fn da_ignores_nonzero_params_and_ris_clears_queued_replies() {
+    let mut t = Terminal::new(80, 24, 0);
+    let mut buf = [0u8; 64];
+
+    // DA1 responds only to ESC[c and ESC[0c, not ESC[1c.
+    t.write(b"\x1b[1c");
+    assert_eq!(t.take_replies(&mut buf), 0);
+    t.write(b"\x1b[c");
+    let n = t.take_replies(&mut buf);
+    assert_eq!(&buf[..n], b"\x1b[?1;2c");
+    t.write(b"\x1b[0c");
+    let n = t.take_replies(&mut buf);
+    assert_eq!(&buf[..n], b"\x1b[?1;2c");
+
+    // DA2 responds only to ESC[>c and ESC[>0c, not ESC[>1c.
+    t.write(b"\x1b[>1c");
+    assert_eq!(t.take_replies(&mut buf), 0);
+    t.write(b"\x1b[>c");
+    let n = t.take_replies(&mut buf);
+    assert_eq!(&buf[..n], b"\x1b[>0;0;0c");
+    t.write(b"\x1b[>0c");
+    let n = t.take_replies(&mut buf);
+    assert_eq!(&buf[..n], b"\x1b[>0;0;0c");
+
+    // RIS (ESC c) clears any queued replies.
+    t.write(b"\x1b[6n\x1bc");
+    assert_eq!(t.take_replies(&mut buf), 0);
+}
+
+#[test]
+fn resize_preserves_content_invariants_and_wide_chars() {
+    let mut t = Terminal::new(6, 4, 10);
+    t.write("ab\u{4e00}cd\r\nrow2\r\nrow3\r\nrow4".as_bytes());
+    check_invariants(&t);
+
+    // Shrink width so the wide char at cols 2..4 is split at col 3 -> blanked.
+    // Shrink height from 4 to 2 -> top 2 rows shift into scrollback so row4 stays visible.
+    let old = t.apply_resize(Terminal::prepare_resize(3, 2, t.scrollback_capacity()));
+    drop(old);
+    check_invariants(&t);
+    assert_eq!((t.cols(), t.rows()), (3, 2));
+    assert_eq!(lines(&t), ["row", "row"]);
+    assert_eq!(t.scrollback_len(), 2);
+    t.scroll_view(2);
+    assert_eq!(line(&t, 0), "ab");
+    assert_eq!(line(&t, 1), "row");
+
+    // Grow again and confirm invariants hold.
+    let old = t.apply_resize(Terminal::prepare_resize(10, 5, t.scrollback_capacity()));
+    drop(old);
+    check_invariants(&t);
+    assert_eq!((t.cols(), t.rows()), (10, 5));
+    assert_eq!(t.view_offset(), 0);
+}
+
+#[test]
+fn replies_past_reply_cap_are_counted_without_partial_sequences() {
+    let mut t = Terminal::new(80, 24, 0);
+    // Each ESC[6n produces "\x1b[1;1R" (6 bytes). 256 / 6 = 42 fit (252 bytes);
+    // the 43rd and 44th do not fit and must be dropped whole and counted.
+    for _ in 0..44 {
+        t.write(b"\x1b[6n");
+    }
+    assert_eq!(t.replies_dropped(), 2);
+    let mut buf = [0u8; 256];
+    let n = t.take_replies(&mut buf);
+    assert_eq!(n, 42 * 6);
+    assert!(buf[..n].as_chunks::<6>().0.iter().all(|c| c == b"\x1b[1;1R"));
+}
+
+#[test]
+fn join_rows_capped_respects_cap_and_utf8_boundaries() {
+    // Exactly at cap ("abc\ndef" = 7 bytes).
+    assert_eq!(crate::join_rows_capped(&["abc", "def"], 7), "abc\ndef");
+    // One byte over cap -> drops last byte.
+    assert_eq!(crate::join_rows_capped(&["abc", "def"], 6), "abc\nde");
+    // Cap lands right at the newline between rows -> stops before adding extra row.
+    assert_eq!(crate::join_rows_capped(&["abc", "def"], 3), "abc");
+    assert_eq!(crate::join_rows_capped(&["abc", "def"], 4), "abc\n");
+    // Multibyte char ("é" is 2 bytes, "€" is 3 bytes) straddling cap is not split.
+    assert_eq!(crate::join_rows_capped(&["aé"], 2), "a");
+    assert_eq!(crate::join_rows_capped(&["aé"], 3), "aé");
+    assert_eq!(crate::join_rows_capped(&["ab", "€x"], 5), "ab\n");
+    assert_eq!(crate::join_rows_capped(&["ab", "€x"], 6), "ab\n€");
+}

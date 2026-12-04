@@ -1063,6 +1063,7 @@ crate::ktest!(
             code: lumen_input::KeyCode::A,
             action: lumen_input::KeyAction::Press { text: Some('\n') },
             mods: lumen_input::Mods::NONE.with_shift(),
+            altgr_composed: false,
             after_drop: true,
         });
         let rows: Vec<_> = keys.recent(2).collect();

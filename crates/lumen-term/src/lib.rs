@@ -22,8 +22,9 @@
 //!   view);
 //! - CSI: cursor movement A B C D E F G H f d \`, erase J (0 to 3) K X,
 //!   insert and delete @ P L M, scroll S T, SGR m, scroll region r, save and
-//!   restore s u, tab clear g, DECSET/DECRST `?25` (cursor) and `?7`
-//!   (autowrap);
+//!   restore s u, tab clear g, DSR `5n`/`6n` and DA `c`/`>c` replies,
+//!   DECSET/DECRST `?1` (DECCKM application cursor keys), `?25` (cursor) and
+//!   `?7` (autowrap);
 //! - SGR: reset, bold and inverse (on 1 7, off 22 27), 16 colours (30-37,
 //!   90-97, 40-47, 100-107),
 //!   256 colours (`38;5;n`, `48;5;n`, also with colons), truecolor
@@ -48,6 +49,7 @@
 extern crate alloc;
 
 mod cell;
+pub mod encode;
 pub mod palette;
 pub mod render;
 pub mod vt;
@@ -61,6 +63,10 @@ pub use cell::{Cell, Color, Flags};
 
 /// Columns between the default tab stops.
 const TAB_WIDTH: usize = 8;
+/// Inline reply buffer capacity (DSR/DA replies; never allocates during write).
+/// Maximum queued terminal-to-host reply bytes (DSR/DA); callers draining via
+/// [`Terminal::take_replies`] should size their buffer to at least this cap.
+pub const REPLY_CAP: usize = 256;
 
 /// A scroll of the view's rows `top..bottom` by `lines` (positive: up, as a
 /// line feed at the bottom does) that hasn't been drawn yet: the renderer can
@@ -134,9 +140,28 @@ struct Grid {
     tabs: Vec<bool>,
     cursor_visible: bool,
     autowrap: bool,
+    /// DECCKM (`ESC[?1h` / `ESC[?1l`): application cursor-key mode.
+    application_cursor: bool,
+    /// Pending terminal replies (DSR/DA), fixed-size so `write` never allocates.
+    replies: [u8; REPLY_CAP],
+    reply_len: usize,
+    /// Replies dropped because `replies` had no room.
+    replies_dropped: u64,
     /// Rows of the view changed since the renderer last took them.
     dirty: Vec<bool>,
     scroll: Option<Scroll>,
+}
+
+/// Pre-allocated buffers for resizing a [`Terminal`] without allocating while
+/// holding a spinlock.
+pub struct ResizeBuffers {
+    cols: usize,
+    rows: usize,
+    capacity: usize,
+    cells: Vec<Cell>,
+    history: Vec<Cell>,
+    tabs: Vec<bool>,
+    dirty: Vec<bool>,
 }
 
 impl Grid {
@@ -161,6 +186,10 @@ impl Grid {
             tabs: vec![false; cols],
             cursor_visible: true,
             autowrap: true,
+            application_cursor: false,
+            replies: [0; REPLY_CAP],
+            reply_len: 0,
+            replies_dropped: 0,
             dirty: vec![true; rows],
             scroll: None,
         };
@@ -255,20 +284,7 @@ impl Grid {
     /// Blank any half of a wide character left alone on `row` (by erasing,
     /// inserting, deleting or overwriting cells).
     fn fix_wide(&mut self, row: usize) {
-        let r = self.row_mut(row);
-        for c in 0..r.len() {
-            let cell = r[c];
-            let lone = if cell.flags.contains(Flags::WIDE) {
-                !r.get(c + 1).is_some_and(|n| n.flags.contains(Flags::SPACER))
-            } else if cell.flags.contains(Flags::SPACER) {
-                c == 0 || !r[c - 1].flags.contains(Flags::WIDE)
-            } else {
-                false
-            };
-            if lone {
-                r[c] = Cell::blank(cell.bg);
-            }
-        }
+        fix_wide_slice(self.row_mut(row));
     }
 
     /// Erase `cols` of `row` (clamped to the line).
@@ -431,7 +447,36 @@ impl Grid {
         self.reset_tabs();
         self.cursor_visible = true;
         self.autowrap = true;
+        self.application_cursor = false;
+        self.reply_len = 0;
         self.touch_all();
+    }
+
+    /// Queue a terminal reply (`ESC[...R`, `ESC[?1;2c`, etc.) without
+    /// allocating; drops the whole reply and counts it if the fixed buffer has
+    /// no room so partial escape sequences are never emitted.
+    fn push_reply(&mut self, bytes: &[u8]) {
+        if bytes.len() <= REPLY_CAP - self.reply_len {
+            self.replies[self.reply_len..self.reply_len + bytes.len()].copy_from_slice(bytes);
+            self.reply_len += bytes.len();
+        } else {
+            self.replies_dropped += 1;
+        }
+    }
+
+    /// Queue a DSR Cursor Position Report (`ESC [ <row+1> ; <col+1> R`).
+    fn push_cpr(&mut self) {
+        let mut buf = [0u8; 32];
+        buf[0] = 0x1b;
+        buf[1] = b'[';
+        let mut len = 2;
+        len += write_usize(&mut buf[len..], self.row + 1);
+        buf[len] = b';';
+        len += 1;
+        len += write_usize(&mut buf[len..], self.col + 1);
+        buf[len] = b'R';
+        len += 1;
+        self.push_reply(&buf[..len]);
     }
 
     fn save(&mut self) {
@@ -570,6 +615,41 @@ impl Grid {
     }
 }
 
+/// Format `n` in decimal into `dst` without allocating; returns bytes written.
+fn write_usize(dst: &mut [u8], mut n: usize) -> usize {
+    let mut tmp = [0u8; 20];
+    let mut i = 0;
+    loop {
+        tmp[i] = b'0' + (n % 10) as u8;
+        i += 1;
+        n /= 10;
+        if n == 0 {
+            break;
+        }
+    }
+    for j in 0..i {
+        dst[j] = tmp[i - 1 - j];
+    }
+    i
+}
+
+/// Blank any half of a wide character left alone on a single row slice.
+fn fix_wide_slice(r: &mut [Cell]) {
+    for c in 0..r.len() {
+        let cell = r[c];
+        let lone = if cell.flags.contains(Flags::WIDE) {
+            !r.get(c + 1).is_some_and(|n| n.flags.contains(Flags::SPACER))
+        } else if cell.flags.contains(Flags::SPACER) {
+            c == 0 || !r[c - 1].flags.contains(Flags::WIDE)
+        } else {
+            false
+        };
+        if lone {
+            r[c] = Cell::blank(cell.bg);
+        }
+    }
+}
+
 /// An extended colour given with colons: `5:n`, `2:r:g:b`, or `2::r:g:b`
 /// (with an empty colour space id).
 fn extended(sub: &[u16]) -> Option<Color> {
@@ -649,6 +729,7 @@ impl vte::Perform for Grid {
             };
             for p in params.iter() {
                 match p[0] {
+                    1 => self.application_cursor = on,
                     25 => self.cursor_visible = on,
                     7 => {
                         self.autowrap = on;
@@ -656,6 +737,12 @@ impl vte::Perform for Grid {
                     }
                     _ => {}
                 }
+            }
+            return;
+        }
+        if intermediates == b">" {
+            if action == 'c' && arg0(params, 0) == 0 {
+                self.push_reply(b"\x1b[>0;0;0c");
             }
             return;
         }
@@ -698,6 +785,12 @@ impl vte::Perform for Grid {
                 3 => self.tabs.fill(false),
                 _ => {}
             },
+            'n' => match arg0(params, 0) {
+                5 => self.push_reply(b"\x1b[0n"),
+                6 => self.push_cpr(),
+                _ => {}
+            },
+            'c' if arg0(params, 0) == 0 => self.push_reply(b"\x1b[?1;2c"),
             _ => {}
         }
     }
@@ -831,6 +924,154 @@ impl Terminal {
     pub fn touch_all(&mut self) {
         self.grid.touch_all();
     }
+
+    /// Whether DECCKM (application cursor-key mode, `ESC[?1h`) is enabled.
+    pub fn application_cursor(&self) -> bool {
+        self.grid.application_cursor
+    }
+
+    /// Number of DSR/DA replies dropped because the fixed reply buffer was full.
+    pub fn replies_dropped(&self) -> u64 {
+        self.grid.replies_dropped
+    }
+
+    /// Drain queued DSR/DA reply bytes into `dst`, returning how many bytes
+    /// were copied. Never allocates.
+    pub fn take_replies(&mut self, dst: &mut [u8]) -> usize {
+        let n = self.grid.reply_len.min(dst.len());
+        if n == 0 {
+            return 0;
+        }
+        dst[..n].copy_from_slice(&self.grid.replies[..n]);
+        let rem = self.grid.reply_len - n;
+        if rem > 0 {
+            self.grid.replies.copy_within(n..self.grid.reply_len, 0);
+        }
+        self.grid.reply_len = rem;
+        n
+    }
+
+    /// Allocate buffers for resizing a terminal to `cols` x `rows` with
+    /// `capacity` scrollback lines, before taking any lock.
+    pub fn prepare_resize(cols: usize, rows: usize, capacity: usize) -> ResizeBuffers {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        ResizeBuffers {
+            cols,
+            rows,
+            capacity,
+            cells: vec![Cell::BLANK; cols * rows],
+            history: vec![Cell::BLANK; cols * capacity],
+            tabs: vec![false; cols],
+            dirty: vec![true; rows],
+        }
+    }
+
+    /// Swap pre-allocated buffers from [`Self::prepare_resize`] into the grid
+    /// without allocating, returning the old buffers for the caller to drop
+    /// outside any lock. Preserves existing screen and scrollback rows
+    /// (clamped/padded to the new width), keeps the cursor row visible when
+    /// shrinking vertically, resets the scroll region, tab stops, and view
+    /// offset, and marks every row dirty.
+    pub fn apply_resize(&mut self, mut bufs: ResizeBuffers) -> ResizeBuffers {
+        let g = &mut self.grid;
+        let new_cols = bufs.cols;
+        let new_rows = bufs.rows;
+        let copy_cols = g.cols.min(new_cols);
+
+        // If shrinking vertically would push the cursor off the bottom, shift
+        // top rows up so the cursor row stays on screen.
+        let row_shift = if g.row >= new_rows { g.row + 1 - new_rows } else { 0 };
+        let keep_rows = g.rows.saturating_sub(row_shift).min(new_rows);
+
+        // Copy existing history lines, then any rows shifted off the top.
+        let mut new_head = 0usize;
+        let mut new_len = 0usize;
+        if bufs.capacity > 0 {
+            let mut push_hist = |src: &[Cell]| {
+                let slot = (new_head + new_len) % bufs.capacity;
+                if new_len == bufs.capacity {
+                    new_head = (new_head + 1) % bufs.capacity;
+                } else {
+                    new_len += 1;
+                }
+                let dst = &mut bufs.history[slot * new_cols..(slot + 1) * new_cols];
+                dst.fill(Cell::BLANK);
+                dst[..copy_cols].copy_from_slice(&src[..copy_cols]);
+                fix_wide_slice(dst);
+            };
+            for i in 0..g.len {
+                let slot = (g.head + i) % g.capacity;
+                let src = &g.history[slot * g.cols..(slot + 1) * g.cols];
+                push_hist(src);
+            }
+            for r in 0..row_shift {
+                let src = &g.cells[r * g.cols..(r + 1) * g.cols];
+                push_hist(src);
+            }
+        }
+
+        // Copy visible screen rows.
+        for r in 0..keep_rows {
+            let src_r = row_shift + r;
+            let src = &g.cells[src_r * g.cols..(src_r + 1) * g.cols];
+            let dst = &mut bufs.cells[r * new_cols..(r + 1) * new_cols];
+            dst[..copy_cols].copy_from_slice(&src[..copy_cols]);
+            fix_wide_slice(dst);
+        }
+
+        core::mem::swap(&mut g.cells, &mut bufs.cells);
+        core::mem::swap(&mut g.history, &mut bufs.history);
+        core::mem::swap(&mut g.tabs, &mut bufs.tabs);
+        core::mem::swap(&mut g.dirty, &mut bufs.dirty);
+        g.cols = new_cols;
+        g.rows = new_rows;
+        g.capacity = bufs.capacity;
+        g.head = new_head;
+        g.len = new_len;
+        g.view = 0;
+        g.col = g.col.min(new_cols - 1);
+        g.row = g.row.saturating_sub(row_shift).min(new_rows - 1);
+        g.wrap_pending = false;
+        g.top = 0;
+        g.bottom = new_rows;
+        g.scroll = None;
+        if let Some(saved) = &mut g.saved {
+            saved.col = saved.col.min(new_cols - 1);
+            saved.row = saved.row.min(new_rows - 1);
+            saved.wrap_pending = false;
+        }
+        g.reset_tabs();
+        g.touch_all();
+        bufs
+    }
+}
+
+/// Join visible terminal rows with `\n`, capped at `cap` bytes on a UTF-8 char
+/// boundary (never splitting a multibyte character).
+pub fn join_rows_capped<S: AsRef<str>>(rows: &[S], cap: usize) -> alloc::string::String {
+    let total = rows.iter().map(|r| r.as_ref().len()).sum::<usize>() + rows.len().saturating_sub(1);
+    let mut out = alloc::string::String::with_capacity(total.min(cap));
+    for (i, row) in rows.iter().enumerate() {
+        let row = row.as_ref();
+        if i > 0 {
+            if out.len() >= cap {
+                break;
+            }
+            out.push('\n');
+        }
+        let rem = cap.saturating_sub(out.len());
+        if row.len() <= rem {
+            out.push_str(row);
+        } else {
+            let mut cut = rem;
+            while cut > 0 && !row.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            out.push_str(&row[..cut]);
+            break;
+        }
+    }
+    out
 }
 
 #[cfg(test)]

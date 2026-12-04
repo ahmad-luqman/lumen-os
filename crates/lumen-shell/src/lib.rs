@@ -108,6 +108,28 @@ impl Key {
             _ => return None,
         })
     }
+
+    /// Convert a parsed [`lumen_term::encode::TermKey`] into a line-editor
+    /// [`Key`] (used by automation `key <name>` on kernel-shell windows).
+    pub fn from_term_key(tk: lumen_term::encode::TermKey) -> Option<Key> {
+        use lumen_term::encode::TermKey;
+        match tk {
+            TermKey::Enter { .. } => Some(Key::Enter),
+            TermKey::Backspace { .. } => Some(Key::Backspace),
+            TermKey::Char { ch, mods } => {
+                if mods.is_ctrl() && ch.is_ascii_alphabetic() {
+                    Some(Key::Ctrl(ch.to_ascii_lowercase()))
+                } else {
+                    Self::from_press(Some(ch), None, mods)
+                }
+            }
+            TermKey::Raw { code, mods } => match code {
+                KeyCode::Tab => Some(Key::Tab),
+                KeyCode::Delete => Some(Key::Delete),
+                _ => Self::from_press(None, Some(code), mods),
+            },
+        }
+    }
 }
 
 #[cfg(test)]

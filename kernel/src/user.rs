@@ -667,6 +667,15 @@ impl UserExit {
             Self::Fault { vector, .. } => vector_signal(vector),
         })
     }
+
+    /// POSIX shell exit status code (`0..=255` for `Exited`, `128 + signo` for
+    /// signal/fault termination).
+    pub fn status(self) -> i32 {
+        match self {
+            Self::Exited(code) => code,
+            _ => 128 + self.signal().map_or(0, |sig| sig.number()) as i32,
+        }
+    }
 }
 
 /// Synchronization state for the concurrent same-CPU `sse_tls` preemption test.
@@ -887,9 +896,87 @@ impl Drop for Dr0Guard {
 
 type ResultSlot = Arc<SpinLock<Option<RunResult>>>;
 
+/// Handle to a ring-3 Linux ELF process spawned asynchronously (e.g. a PTY
+/// terminal window's session leader). Holds a [`lumen_proc::PidRef`] pinning
+/// its session id until dropped so the sid cannot be reused while the window
+/// lives.
+pub struct SpawnedElf {
+    sid: lumen_proc::PidRef,
+    join: Option<sched::JoinHandle>,
+    result: ResultSlot,
+    done: Arc<(AtomicBool, sched::WaitQueue)>,
+}
+
+impl SpawnedElf {
+    /// The spawned process's Linux PID (also its SID and PGID).
+    pub fn pid(&self) -> u32 {
+        self.sid.number()
+    }
+
+    /// Clone the [`lumen_proc::PidRef`] pinning this process's session id.
+    pub fn pid_ref(&self) -> lumen_proc::PidRef {
+        self.sid.clone()
+    }
+
+    /// The process's exit result if it has already exited. Returns `None`
+    /// while the process is still running, and also once [`Self::join`] has
+    /// consumed the result.
+    pub fn try_exit(&self) -> Option<UserExit> {
+        if !self.done.0.load(Ordering::Acquire) {
+            return None;
+        }
+        self.result.lock().as_ref().map(|r| r.exit)
+    }
+
+    /// Wait until the process exits or `deadline_ns` passes; true if exited.
+    #[cfg(feature = "ktest")]
+    pub fn wait_exit_until(&self, deadline_ns: u64) -> bool {
+        self.done.1.wait_until_or_deadline(deadline_ns, || self.done.0.load(Ordering::Acquire))
+            || self.done.0.load(Ordering::Acquire)
+    }
+
+    /// Join the process's user thread (fencing its stack/exit cleanup) and
+    /// return its [`UserExit`] if not already taken.
+    pub fn join(&mut self) -> Option<UserExit> {
+        if let Some(handle) = self.join.take() {
+            handle.join_exits();
+        }
+        self.result.lock().take().map(|r| r.exit)
+    }
+}
+
+type SpawnReady = Arc<(SpinLock<Option<Result<lumen_proc::PidRef, &'static str>>>, sched::WaitQueue)>;
+
+/// Optional lifecycle hooks for asynchronous ELF spawns (`spawn_elf_process`):
+/// `ready` publishes either the retained session-leader `PidRef` or an early
+/// setup error before entering ring 3, and `done`/`wake_on_exit` fire on exit.
+struct SpawnHooks {
+    ready: SpawnReady,
+    done: Arc<(AtomicBool, sched::WaitQueue)>,
+    wake_on_exit: Option<crate::desktop::Waker>,
+}
+
+impl SpawnHooks {
+    fn publish_ready(&self, outcome: Result<lumen_proc::PidRef, &'static str>) {
+        let prev = self.ready.0.lock().replace(outcome);
+        drop(prev);
+        self.ready.1.wake_all();
+    }
+
+    fn finish(self) {
+        self.done.0.store(true, Ordering::Release);
+        self.done.1.wake_all();
+        if let Some(waker) = self.wake_on_exit {
+            waker.wake();
+        }
+    }
+}
+
 /// Spawn a user thread executing `(entry, rsp)` inside `space`, returning
 /// `(JoinHandle, result_slot)`. Test programs and DR0 probes are pinned at
 /// birth for their CPU-local measurements; ordinary roots may migrate.
+/// Refuses `ConsoleIo::Pty` (PTY processes require [`spawn_elf_process`]'s
+/// [`SpawnHooks`] to surface controlling-tty setup errors).
 #[allow(clippy::too_many_arguments)]
 fn spawn_ring3_on(
     cpu: usize,
@@ -903,16 +990,80 @@ fn spawn_ring3_on(
     stdin: Vec<u8>,
     exe_path: Option<Arc<[u8]>>,
 ) -> Result<(sched::JoinHandle, ResultSlot), &'static str> {
+    if matches!(io, ConsoleIo::Pty(_)) {
+        return Err("ConsoleIo::Pty requires spawn_elf_process");
+    }
+    spawn_ring3_with_hooks(cpu, name, space, entry, rsp, dr0_target, io, allow_test_syscalls, stdin, exe_path, None)
+}
+
+/// Spawn a ring-3 user thread with optional asynchronous lifecycle `hooks`
+/// (`SpawnHooks`). For `ConsoleIo::Pty`, the child acquires the controlling
+/// PTY and unlocks its slave before signaling `hooks.ready`; any setup failure
+/// tears down the registered process and publishes `Err` so the spawner never
+/// panics or blocks forever.
+#[allow(clippy::too_many_arguments)]
+fn spawn_ring3_with_hooks(
+    cpu: usize,
+    name: impl Into<ThreadName>,
+    space: Arc<AddressSpace>,
+    entry: u64,
+    rsp: u64,
+    dr0_target: Option<u64>,
+    io: ConsoleIo,
+    allow_test_syscalls: bool,
+    stdin: Vec<u8>,
+    exe_path: Option<Arc<[u8]>>,
+    hooks: Option<SpawnHooks>,
+) -> Result<(sched::JoinHandle, ResultSlot), &'static str> {
+    if matches!(io, ConsoleIo::Pty(_)) && hooks.is_none() {
+        return Err("ConsoleIo::Pty requires SpawnHooks");
+    }
     // Stdio first: a process never starts without fds 0, 1 and 2 (logged).
-    let console = crate::tty::ConsoleSession::prepare(io)?;
-    let stdio = Stdio::open_console(io).map_err(|_| "cannot open the process's stdio")?;
+    let console = crate::tty::ConsoleSession::prepare(&io)?;
+    let stdio = Stdio::open_console(&io).map_err(|_| "cannot open the process's stdio")?;
     let result_slot: ResultSlot = Arc::new(SpinLock::new(None));
     let out = result_slot.clone();
     let pinned = allow_test_syscalls || dr0_target.is_some();
+    // Snapshot on the spawning thread: the PTY slave belongs to its fsuid,
+    // and the new scheduler thread has no Linux credentials until registered.
+    let pty_creds = matches!(io, ConsoleIo::Pty(_)).then(crate::vfs::cred::current);
+    let no_new_privs = crate::linux::process::try_current_thread()
+        .is_some_and(|thread| thread.process().no_new_privs.load(Ordering::Acquire));
     let run = move || {
-        let _pid = register_current(io, allow_test_syscalls, stdin, exe_path, stdio);
+        let pty = match &io {
+            ConsoleIo::Pty(tty) => Some(Arc::clone(tty)),
+            _ => None,
+        };
+        let pid = register_current(io, allow_test_syscalls, stdin, exe_path, stdio);
         if let Some(console) = &console {
             console.activate();
+        }
+        let setup: Result<(), &'static str> = (|| {
+            if let Some(creds) = &pty_creds {
+                let process = crate::linux::process::current_process();
+                process
+                    .update_creds(|_| Ok((creds.as_ref().clone(), ())))
+                    .map_err(|_| "cannot inherit PTY credentials")?;
+                process.no_new_privs.store(no_new_privs, Ordering::Release);
+            }
+            if let Some(tty) = &pty {
+                tty.acquire_leader().map_err(|_| "cannot acquire controlling PTY")?;
+                tty.unlock_slave();
+            }
+            if let Some(hooks) = &hooks {
+                let sid = crate::linux::process::retain_pid(pid).ok_or("cannot retain spawned session pid")?;
+                hooks.publish_ready(Ok(sid));
+            }
+            Ok(())
+        })();
+        if let Err(err) = setup {
+            let _ = take_current();
+            drop(console);
+            if let Some(hooks) = hooks {
+                hooks.publish_ready(Err(err));
+                hooks.finish();
+            }
+            return;
         }
 
         let lstar_before = arch::idt::DEFERRED_LSTAR_DB.load(Ordering::Relaxed);
@@ -937,6 +1088,9 @@ fn spawn_ring3_on(
             deferred_lstar_db: lstar_after.saturating_sub(lstar_before),
             deferred_stub_db: stub_after.saturating_sub(stub_before),
         });
+        if let Some(hooks) = hooks {
+            hooks.finish();
+        }
         // `take_current` took this thread off the space and gave up the
         // process's user of it (torn down, with interrupts on, as the last).
     };
@@ -947,6 +1101,45 @@ fn spawn_ring3_on(
     }
     .map_err(|_| "failed to spawn user thread")?;
     Ok((handle, result_slot))
+}
+
+/// Spawn a loaded Linux ELF64 process asynchronously on `io` and wait until
+/// its PID, session leader state, and controlling tty (for `ConsoleIo::Pty`)
+/// are established before returning [`SpawnedElf`].
+pub fn spawn_elf_process(
+    name: impl Into<ThreadName>,
+    space: Arc<AddressSpace>,
+    entry: u64,
+    rsp: u64,
+    io: ConsoleIo,
+    exe_path: Option<Arc<[u8]>>,
+    wake_on_exit: Option<crate::desktop::Waker>,
+) -> Result<SpawnedElf, &'static str> {
+    let cpu = arch::cpu_index();
+    let ready: SpawnReady = Arc::new((SpinLock::new(None), sched::WaitQueue::new()));
+    let done: Arc<(AtomicBool, sched::WaitQueue)> = Arc::new((AtomicBool::new(false), sched::WaitQueue::new()));
+    let (handle, result) = spawn_ring3_with_hooks(
+        cpu,
+        name,
+        space,
+        entry,
+        rsp,
+        None,
+        io,
+        false,
+        Vec::new(),
+        exe_path,
+        Some(SpawnHooks { ready: Arc::clone(&ready), done: Arc::clone(&done), wake_on_exit }),
+    )?;
+    ready.1.wait_until(|| ready.0.lock().is_some());
+    let outcome = ready.0.lock().take().expect("spawn ready published");
+    match outcome {
+        Ok(sid) => Ok(SpawnedElf { sid, join: Some(handle), result, done }),
+        Err(err) => {
+            handle.join_exits();
+            Err(err)
+        }
+    }
 }
 
 /// Run a loaded Linux ELF64 process in ring 3 with the given interactive
@@ -1011,16 +1204,20 @@ pub(crate) fn join_and_count_frames<R>(handle: sched::JoinHandle, finish: impl F
 }
 
 /// Tiny x86-64 machine-code builder for ring-3 test programs.
-struct CodeBuf(Vec<u8>);
+pub(crate) struct CodeBuf(Vec<u8>);
 
 impl CodeBuf {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Vec::new())
     }
-    fn bytes(&mut self, b: &[u8]) {
+    #[cfg(feature = "ktest")]
+    pub(crate) fn into_vec(self) -> Vec<u8> {
+        self.0
+    }
+    pub(crate) fn bytes(&mut self, b: &[u8]) {
         self.0.extend_from_slice(b);
     }
-    fn mov_eax(&mut self, imm: u32) {
+    pub(crate) fn mov_eax(&mut self, imm: u32) {
         self.0.push(0xb8);
         self.0.extend_from_slice(&imm.to_le_bytes());
     }
@@ -1028,15 +1225,15 @@ impl CodeBuf {
         self.0.push(0xbb);
         self.0.extend_from_slice(&imm.to_le_bytes());
     }
-    fn mov_edx(&mut self, imm: u32) {
+    pub(crate) fn mov_edx(&mut self, imm: u32) {
         self.0.push(0xba);
         self.0.extend_from_slice(&imm.to_le_bytes());
     }
-    fn mov_esi(&mut self, imm: u32) {
+    pub(crate) fn mov_esi(&mut self, imm: u32) {
         self.0.push(0xbe);
         self.0.extend_from_slice(&imm.to_le_bytes());
     }
-    fn mov_edi(&mut self, imm: u32) {
+    pub(crate) fn mov_edi(&mut self, imm: u32) {
         self.0.push(0xbf);
         self.0.extend_from_slice(&imm.to_le_bytes());
     }
@@ -1060,7 +1257,7 @@ impl CodeBuf {
         self.bytes(&[0x41, 0xbf]);
         self.bytes(&imm.to_le_bytes());
     }
-    fn mov_r10d(&mut self, imm: u32) {
+    pub(crate) fn mov_r10d(&mut self, imm: u32) {
         self.bytes(&[0x41, 0xba]);
         self.bytes(&imm.to_le_bytes());
     }
@@ -1100,7 +1297,7 @@ impl CodeBuf {
         self.bytes(&[0x48, 0xbd]);
         self.bytes(&imm.to_le_bytes());
     }
-    fn exit_group_imm(&mut self, code: u32) {
+    pub(crate) fn exit_group_imm(&mut self, code: u32) {
         self.mov_edi(code);
         self.mov_eax(general::__NR_exit_group);
         self.syscall();
@@ -1120,7 +1317,7 @@ impl CodeBuf {
         self.bytes(&[0x48, 0x39, 0xc8]); // cmp rax, rcx
         self.fail_if_ne(code);
     }
-    fn syscall(&mut self) {
+    pub(crate) fn syscall(&mut self) {
         self.bytes(&[0x0f, 0x05]);
     }
     fn ud2(&mut self) {
@@ -2038,14 +2235,14 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             let _ = writeln!(ctx.out, "usertest: exit={status} stdout=\"{text}\"");
         }
         UserExit::Signaled(sig) => {
-            let _ = writeln!(ctx.out, "usertest: exit={} signal={}", 128 + sig.number(), sig.number());
+            let _ = writeln!(ctx.out, "usertest: exit={} signal={}", result.exit.status(), sig.number());
         }
         UserExit::Fault { vector, error_code, rip, cr2 } => {
             let signal = result.exit.signal().unwrap().number();
             let _ = writeln!(
                 ctx.out,
                 "usertest: exit={} signal={} vector={vector} ({}) error={error_code:#x} rip={rip:#x} cr2={cr2:#x} deferred_lstar={} deferred_stub={}",
-                128 + signal,
+                result.exit.status(),
                 signal,
                 arch::idt::exception_name(vector),
                 result.deferred_lstar_db,

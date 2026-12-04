@@ -36,8 +36,10 @@ use crate::ui::{Step, Toolkit};
 /// Pixels between the taskbar's edges and its widgets.
 const PAD: u32 = 4;
 /// What the launcher opens first, in its order; the bundled desktop apps
-/// follow ([`items`]).
+/// follow ([`items`]). `"Linux terminal"` is inserted after `"Terminal"` when
+/// an ext4 root is mounted (M11, T).
 const ITEMS: [&str; 4] = ["Terminal", "Mandelbrot", "Life", "Counter"];
+const LINUX_TERMINAL_ITEM: &str = "Linux terminal";
 /// The bundled app the `Life` item starts (#202: the Life app replaced the
 /// kernel's Life window): left out of the apps after [`ITEMS`], so it is
 /// listed once.
@@ -55,12 +57,20 @@ fn items() -> Vec<&'static str> {
     if !apps.contains(&LIFE_APP) {
         log::warn!(target: "taskbar", "Life: no bundled desktop app {LIFE_APP}: the Life item won't open a window");
     }
-    items_with(apps)
+    items_with(apps, crate::vfs::has_ext4_root())
 }
 
-/// [`items`] over the bundled desktop apps `apps`.
-fn items_with(apps: Vec<&'static str>) -> Vec<&'static str> {
-    ITEMS.into_iter().chain(apps.into_iter().filter(|&a| a != LIFE_APP)).collect()
+/// [`items`] over the bundled desktop apps `apps` and whether an ext4 root is
+/// mounted.
+fn items_with(apps: Vec<&'static str>, ext4_root: bool) -> Vec<&'static str> {
+    let mut out = Vec::with_capacity(ITEMS.len() + usize::from(ext4_root) + apps.len());
+    out.push(ITEMS[0]);
+    if ext4_root {
+        out.push(LINUX_TERMINAL_ITEM);
+    }
+    out.extend_from_slice(&ITEMS[1..]);
+    out.extend(apps.into_iter().filter(|&a| a != LIFE_APP));
+    out
 }
 /// How often the clock polls the RTC.
 const POLL_NS: u64 = 1_000_000_000;
@@ -207,6 +217,10 @@ impl Taskbar {
         let app = |name: &str| crate::app::start(name).map(|id| format!("app {id}"));
         match name {
             "Terminal" => window(crate::termwin::open()),
+            // Note: opening a PTY window reads and loads `/bin/sh` from ext4
+            // synchronously on the taskbar thread, briefly stalling clock
+            // ticks and further launcher clicks until the window opens.
+            LINUX_TERMINAL_ITEM => window(crate::termwin::open_pty(&[])),
             "Mandelbrot" => window(crate::demo::open_mandelbrot_window()),
             "Life" => app(LIFE_APP),
             "Counter" => window(crate::ui::open_counter()),
@@ -318,12 +332,16 @@ crate::ktest!(
         // The Life item starts the bundled `life` (#202), which is left out
         // of the apps after the demo items; the others stay, in order.
         crate::kassert_eq!(
-            items_with(alloc::vec!["calculator", "life", "template"]),
+            items_with(alloc::vec!["calculator", "life", "template"], false),
             alloc::vec!["Terminal", "Mandelbrot", "Life", "Counter", "calculator", "template"]
+        );
+        crate::kassert_eq!(
+            items_with(alloc::vec!["calculator", "life", "template"], true),
+            alloc::vec!["Terminal", "Linux terminal", "Mandelbrot", "Life", "Counter", "calculator", "template"]
         );
         // Without the app, the Life item still stays (its launch refused).
         crate::kassert_eq!(
-            items_with(alloc::vec!["calculator"]),
+            items_with(alloc::vec!["calculator"], false),
             alloc::vec!["Terminal", "Mandelbrot", "Life", "Counter", "calculator"]
         );
         // The bundled set: the app the Life item starts is there, and

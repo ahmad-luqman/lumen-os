@@ -26,12 +26,38 @@ use crate::vfs::KernelPollHead;
 const BUFFER: usize = 4096;
 const VT_OUTPUT_BATCH: usize = 256;
 
+/// A physical kernel console that owns a `Tty` (serial or one of the four VTs).
+/// Distinct from `ConsoleIo` so console output and input threads have no
+/// unreachable `Capture`/`Pty` arms.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PhysicalConsole {
+    Serial,
+    Vt(process::VtId),
+}
+
+impl PhysicalConsole {
+    fn from_io(io: &ConsoleIo) -> Option<Self> {
+        match io {
+            ConsoleIo::Serial => Some(Self::Serial),
+            ConsoleIo::Vt(vt) => Some(Self::Vt(*vt)),
+            ConsoleIo::Capture | ConsoleIo::Pty(_) => None,
+        }
+    }
+
+    fn thread_name(self) -> &'static str {
+        match self {
+            Self::Serial => "tty-serial",
+            Self::Vt(vt) => ["tty-vt1", "tty-vt2", "tty-vt3", "tty-vt4"][vt.index()],
+        }
+    }
+}
+
 struct Ring(VecDeque<u8>, Option<ConsoleOutput>);
 
 impl Ring {
     fn write(&mut self, ld: &mut LineDiscipline, bytes: &[u8]) -> usize {
         if let Some(console) = &mut self.1
-            && matches!(console.io, ConsoleIo::Vt(_))
+            && matches!(console.io, PhysicalConsole::Vt(_))
         {
             let mut batch = VtOutputBatch { console, bytes: [0; VT_OUTPUT_BATCH], len: 0 };
             let consumed = ld.write(bytes, &mut batch).consumed;
@@ -46,7 +72,7 @@ impl Ring {
 impl Output for Ring {
     fn push(&mut self, bytes: &[u8]) -> bool {
         if let Some(console) = &mut self.1 {
-            if console.io == ConsoleIo::Serial {
+            if console.io == PhysicalConsole::Serial {
                 crate::klog::with_line_lock(|| console.write(bytes));
             } else {
                 console.write(bytes);
@@ -75,7 +101,7 @@ struct TtyInner {
     slave_seen: bool,
     hung_up: bool,
     flush: u64,
-    pending: [u8; 4],
+    pending: [u8; lumen_term::encode::MAX_KEY_BYTES],
     pending_len: usize,
     pending_pos: usize,
 }
@@ -104,11 +130,13 @@ pub struct Tty {
     seq: AtomicU64,
     #[cfg(feature = "ktest")]
     detach_phase: AtomicU64,
+    #[cfg(feature = "ktest")]
+    winch_sent: AtomicU64,
     readers: WaitQueue,
     writers: WaitQueue,
     poll: KernelPollHead,
     pub(crate) number: u32,
-    console: Option<ConsoleIo>,
+    console: Option<PhysicalConsole>,
     active: AtomicBool,
 }
 
@@ -117,7 +145,7 @@ impl Tty {
         Self::create(number, None)
     }
 
-    fn create(number: u32, console: Option<ConsoleIo>) -> Result<Arc<Self>, u32> {
+    fn create(number: u32, console: Option<PhysicalConsole>) -> Result<Arc<Self>, u32> {
         let ld = LineDiscipline::try_new(Termios::console_default()).map_err(|_| errno::ENOMEM)?;
         let mut output = VecDeque::new();
         if console.is_none() {
@@ -134,13 +162,15 @@ impl Tty {
                 slave_seen: false,
                 hung_up: false,
                 flush: 0,
-                pending: [0; 4],
+                pending: [0; lumen_term::encode::MAX_KEY_BYTES],
                 pending_len: 0,
                 pending_pos: 0,
             }),
             seq: AtomicU64::new(0),
             #[cfg(feature = "ktest")]
             detach_phase: AtomicU64::new(0),
+            #[cfg(feature = "ktest")]
+            winch_sent: AtomicU64::new(0),
             readers: WaitQueue::new(),
             writers: WaitQueue::new(),
             poll: KernelPollHead::new(),
@@ -160,9 +190,9 @@ impl Tty {
         state.pending_len = 0;
         state.pending_pos = 0;
         match self.console {
-            Some(ConsoleIo::Serial) => crate::serial_in::discard_input(),
-            Some(ConsoleIo::Vt(vt)) => crate::vt::discard_input(vt.index()),
-            _ => {}
+            Some(PhysicalConsole::Serial) => crate::serial_in::discard_input(),
+            Some(PhysicalConsole::Vt(vt)) => crate::vt::discard_input(vt.index()),
+            None => {}
         }
     }
 
@@ -173,6 +203,98 @@ impl Tty {
         self.readers.wake_all();
         self.writers.wake_all();
         self.poll.notify(PollMask::IN | PollMask::OUT | PollMask::RDNORM | PollMask::WRNORM | PollMask::HUP);
+    }
+
+    /// Unlock the PTY slave so user-space opens of `/dev/pts/<n>` succeed
+    /// (the kernel equivalent of `TIOCSPTLCK(0)`). Called by a kernel-spawned
+    /// PTY session leader right after [`Self::acquire_leader`].
+    pub(crate) fn unlock_slave(&self) {
+        self.lock.lock().locked = false;
+    }
+
+    /// Public wrapper around [`Self::acquire`] for kernel-spawned PTY session
+    /// leaders (ARCHITECTURE section 8, M11 T).
+    pub(crate) fn acquire_leader(self: &Arc<Self>) -> Result<(), u32> {
+        let mut state = self.lock.lock();
+        self.acquire(&mut state, false, true)
+    }
+
+    fn apply_winsize(&self, state: &mut TtyInner, ws: lumen_tty::Winsize) -> bool {
+        if !state.ld.set_winsize(ws) {
+            return false;
+        }
+        if let Some(group) = &state.foreground {
+            #[cfg(feature = "ktest")]
+            self.winch_sent.fetch_add(1, Ordering::Relaxed);
+            process::tty_signal(-(group.number() as i32), Signal::WINCH);
+        }
+        true
+    }
+
+    /// Set window size from the kernel (e.g. a PTY terminal window resize);
+    /// sends `SIGWINCH` to the foreground process group iff the size changed.
+    pub(crate) fn set_winsize(&self, ws: lumen_tty::Winsize) -> bool {
+        let mut state = self.lock.lock();
+        let changed = self.apply_winsize(&mut state, ws);
+        self.changed();
+        changed
+    }
+
+    /// Set the terminal grid dimensions (`cols` × `rows`, zero pixel sizes)
+    /// from the kernel; sends `SIGWINCH` to the foreground process group iff
+    /// the size changed.
+    pub(crate) fn set_size(&self, cols: u16, rows: u16) -> bool {
+        self.set_winsize(lumen_tty::Winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 })
+    }
+
+    /// Return the current terminal window size (`TIOCGWINSZ` state).
+    pub(crate) fn winsize(&self) -> lumen_tty::Winsize {
+        self.lock.lock().ld.winsize()
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(crate) fn winch_sent(&self) -> u64 {
+        self.winch_sent.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(crate) fn slave_opens(&self) -> usize {
+        self.lock.lock().slave_opens
+    }
+
+    /// Subscribe to readiness changes on this tty's [`KernelPollHead`].
+    pub(crate) fn subscribe_poll(&self, waker: Arc<dyn PollWaker>) -> PollGuard {
+        self.poll.subscribe(waker)
+    }
+
+    /// Non-blocking kernel read from the master side of a PTY.
+    /// Returns `Err(EAGAIN)` when no output is queued yet, or `Err(EIO)` once
+    /// the last slave descriptor has closed after at least one slave open.
+    pub(crate) fn read_master_nonblock(&self, dst: &mut [u8]) -> Result<usize, u32> {
+        if dst.is_empty() {
+            return Ok(0);
+        }
+        let mut state = self.lock.lock();
+        if state.to_master.0.is_empty() {
+            if state.slave_seen && state.slave_opens == 0 {
+                return Err(errno::EIO);
+            }
+            return Err(errno::EAGAIN);
+        }
+        let n = dst.len().min(state.to_master.0.len());
+        for byte in &mut dst[..n] {
+            *byte = state.to_master.0.pop_front().expect("queued output");
+        }
+        self.changed();
+        Ok(n)
+    }
+
+    /// Non-blocking kernel write to the master side of a PTY.
+    pub(crate) fn write_master_nonblock(&self, bytes: &[u8]) -> Result<usize, u32> {
+        if bytes.is_empty() {
+            return Ok(0);
+        }
+        self.write_kernel(true, bytes, true).map(|n| n as usize)
     }
 
     pub(crate) fn open_slave(self: &Arc<Self>, acquire: bool) -> Result<(), u32> {
@@ -189,13 +311,32 @@ impl Tty {
         Ok(())
     }
 
+    /// Kernel-only opener for a still-locked PTY slave (used by `pty_slave_file`
+    /// while spawning a PTY session leader, before the leader acquires and
+    /// unlocks the slave). Still refuses a hung-up PTY.
+    pub(crate) fn open_slave_kernel(self: &Arc<Self>) -> Result<(), u32> {
+        let mut state = self.lock.lock();
+        if state.hung_up {
+            return Err(errno::EIO);
+        }
+        state.slave_opens += 1;
+        state.slave_seen = true;
+        self.changed();
+        Ok(())
+    }
+
     pub(crate) fn close(&self, master: bool) {
         let mut state = self.lock.lock();
         if master {
             state.hung_up = true;
             state.locked = true;
             let session = state.session.clone();
-            self.disassociate(&mut state);
+            let foreground = state.foreground.clone();
+            // Linux `tty_signal_session_leader` (`tty_jobctrl.c:221-225`): save
+            // the foreground group on the session leader as `tty_old_pgrp`
+            // before clearing the controlling tty so `disassociate_ctty(1)`
+            // signals it when the leader later exits without a ctty.
+            self.disassociate_saving(&mut state, session.as_ref().map(PidRef::number), foreground);
             if let Some(leader) = session {
                 process::tty_signal(leader.number() as i32, Signal::HUP);
                 process::tty_signal(leader.number() as i32, Signal::CONT);
@@ -214,19 +355,16 @@ impl Tty {
 
     fn acquire(self: &Arc<Self>, state: &mut TtyInner, steal: bool, readable: bool) -> Result<(), u32> {
         let caller = process::current_process();
-        process::with_tty_processes(|tree, processes| {
+        let (result, old_pgrp) = process::with_tty_processes(|tree, processes| {
             let pid = caller.pid();
-            if tree.sid(pid) != Some(pid) {
-                return Err(errno::EPERM);
+            if tree.sid(pid) == Some(pid) && state.session() == Some(pid) {
+                return (Ok(()), None);
             }
-            if state.session() == Some(pid) {
-                return Ok(());
-            }
-            if caller.controlling_tty().is_some() || (state.session.is_some() && !steal) {
-                return Err(errno::EPERM);
+            if tree.sid(pid) != Some(pid) || caller.controlling_tty().is_some() || (state.session.is_some() && !steal) {
+                return (Err(errno::EPERM), None);
             }
             if !readable && !crate::vfs::cred::current().capable(lumen_cred::CAP_SYS_ADMIN) {
-                return Err(errno::EPERM);
+                return (Err(errno::EPERM), None);
             }
             if state.session.is_some() {
                 for process in processes.values() {
@@ -238,12 +376,25 @@ impl Tty {
             state.session = tree.retain_pid(pid);
             state.foreground = tree.pgid(pid).and_then(|group| tree.retain_pid(group));
             caller.replace_controlling_tty(Some(Arc::clone(self)));
-            Ok(())
-        })
+            let old_pgrp = caller.replace_tty_old_pgrp(None);
+            (Ok(()), old_pgrp)
+        });
+        drop(old_pgrp);
+        result
     }
 
     fn disassociate(&self, state: &mut TtyInner) {
-        process::with_tty_processes(|_, processes| {
+        self.disassociate_saving(state, None, None);
+    }
+
+    fn disassociate_saving(&self, state: &mut TtyInner, save_leader: Option<u32>, foreground: Option<PidRef>) {
+        let replaced = process::with_tty_processes(|_, processes| {
+            let mut replaced = None;
+            if let (Some(leader_pid), Some(fg)) = (save_leader, foreground)
+                && let Some(leader) = processes.get(&leader_pid)
+            {
+                replaced = leader.replace_tty_old_pgrp(Some(fg));
+            }
             for process in processes.values() {
                 if self.controls(process) {
                     process.replace_controlling_tty(None);
@@ -251,11 +402,16 @@ impl Tty {
             }
             state.session = None;
             state.foreground = None;
+            replaced
         });
+        drop(replaced);
     }
 
-    /// Detach a departing session leader before its descriptors or pid are released.
-    pub(crate) fn leader_exit(&self, pid: u32) {
+    /// Detach a departing session leader before its descriptors or pid are
+    /// released. Returns `true` if `pid` was still this tty's session leader
+    /// and was detached here (so the caller should not also signal
+    /// `tty_old_pgrp`).
+    pub(crate) fn leader_exit(&self, pid: u32) -> bool {
         let mut state = self.lock.lock();
         if state.session() == Some(pid) {
             let foreground = state.foreground.clone();
@@ -264,6 +420,9 @@ impl Tty {
                 process::tty_signal(-(group.number() as i32), Signal::HUP);
             }
             self.changed();
+            true
+        } else {
+            false
         }
     }
 
@@ -310,7 +469,7 @@ impl Tty {
         waker: Option<&Arc<dyn PollWaker>>,
     ) -> (PollMask, Option<PollGuard>) {
         let guard = waker.map(|waker| {
-            let waker: Arc<dyn PollWaker> = if self.console == Some(ConsoleIo::Serial) {
+            let waker: Arc<dyn PollWaker> = if self.console == Some(PhysicalConsole::Serial) {
                 Arc::new(ConsolePoll(Arc::clone(waker)))
             } else {
                 Arc::clone(waker)
@@ -429,7 +588,7 @@ impl Tty {
     ) -> Result<u64, u32> {
         let mut buffer = [0; BUFFER];
         let mut done = 0;
-        let initial_flush = self.lock.lock().flush;
+        let mut initial_flush = self.lock.lock().flush;
         while done < limit {
             let want = (limit - done).min(BUFFER);
             if let Err(err) = fill(done, &mut buffer[..want]) {
@@ -461,9 +620,12 @@ impl Tty {
                                 );
                             }
                             if signal.flush {
+                                // Linux `n_tty` `isig()`: the discipline already
+                                // flushed input before the signal char; keep
+                                // processing the remainder of this write chunk.
                                 self.flush_driver(&mut state);
+                                initial_flush = state.flush;
                                 self.changed();
-                                return Ok(limit as u64);
                             }
                         }
                     }
@@ -628,11 +790,7 @@ impl Tty {
                 length = 8;
             }
             ioctl::TIOCSWINSZ => {
-                if state.ld.set_winsize(winsize.unwrap())
-                    && let Some(group) = &state.foreground
-                {
-                    process::tty_signal(-(group.number() as i32), Signal::WINCH);
-                }
+                let _ = self.apply_winsize(&mut state, winsize.unwrap());
                 self.changed();
             }
             ioctl::TIOCSCTTY => {
@@ -656,6 +814,7 @@ impl Tty {
                         process::tty_signal(-(group.number() as i32), Signal::CONT);
                     }
                     self.disassociate(&mut state);
+                    drop(caller.take_tty_old_pgrp());
                 } else {
                     #[cfg(feature = "ktest")]
                     self.detach_window();
@@ -730,8 +889,10 @@ impl Tty {
 
 /// Console output is synchronous and already processed by the line discipline.
 /// The VT parser retains split UTF-8 codepoints and escape sequences.
+/// Note: VT consoles parse DSR/DA into `Terminal`'s reply buffer, but nothing
+/// drains `take_replies` back into VT input yet (only PTY windows do).
 struct ConsoleOutput {
-    io: ConsoleIo,
+    io: PhysicalConsole,
 }
 
 /// Batch a discipline write's processed VT bytes without allocating or changing
@@ -771,18 +932,17 @@ impl Output for VtOutputBatch<'_> {
 }
 
 impl ConsoleOutput {
-    fn new(io: ConsoleIo) -> Self {
+    fn new(io: PhysicalConsole) -> Self {
         Self { io }
     }
 
     /// The serial caller holds the log line lock across this dispatch.
     fn write(&mut self, bytes: &[u8]) {
         match self.io {
-            ConsoleIo::Serial => crate::arch::serial::tty_bytes(bytes),
-            ConsoleIo::Vt(vt) => {
+            PhysicalConsole::Serial => crate::arch::serial::tty_bytes(bytes),
+            PhysicalConsole::Vt(vt) => {
                 let _ = crate::term::write_bytes_to(vt.index(), bytes);
             }
-            ConsoleIo::Capture => unreachable!("capture has no Tty"),
         }
     }
 }
@@ -790,7 +950,7 @@ impl ConsoleOutput {
 /// Exercise the production console writer under the loopback test's line lock.
 #[cfg(feature = "ktest")]
 pub(crate) fn serial_output_held_for_test(bytes: &[u8]) {
-    ConsoleOutput::new(ConsoleIo::Serial).write(bytes);
+    ConsoleOutput::new(PhysicalConsole::Serial).write(bytes);
 }
 
 static CONSOLES: SleepMutex<[Option<Arc<Tty>>; 5]> = SleepMutex::new([const { None }; 5]);
@@ -800,9 +960,9 @@ pub(crate) fn init() {
     let mut consoles = CONSOLES.lock();
     for (index, slot) in consoles.iter_mut().enumerate() {
         let io = if index == 0 {
-            ConsoleIo::Serial
+            PhysicalConsole::Serial
         } else {
-            ConsoleIo::Vt(process::VtId::new(index - 1).expect("console index"))
+            PhysicalConsole::Vt(process::VtId::new(index - 1).expect("console index"))
         };
         let tty = Tty::create(index as u32, Some(io)).expect("console tty allocation");
         if index != 0
@@ -820,11 +980,10 @@ pub(crate) fn init() {
 }
 
 /// The physical console selected by the root runner, independent of its controlling terminal.
-pub(crate) fn console(io: ConsoleIo) -> Option<Arc<Tty>> {
-    let index = match io {
-        ConsoleIo::Capture => return None,
-        ConsoleIo::Serial => 0,
-        ConsoleIo::Vt(vt) => vt.index() + 1,
+pub(crate) fn console(io: &ConsoleIo) -> Option<Arc<Tty>> {
+    let index = match PhysicalConsole::from_io(io)? {
+        PhysicalConsole::Serial => 0,
+        PhysicalConsole::Vt(vt) => vt.index() + 1,
     };
     CONSOLES.lock()[index].clone()
 }
@@ -840,7 +999,7 @@ impl PollWaker for ConsolePoll {
 }
 
 pub(crate) fn serial_subscribers() -> usize {
-    console(ConsoleIo::Serial).map_or(0, |tty| tty.poll.subscriber_count())
+    console(&ConsoleIo::Serial).map_or(0, |tty| tty.poll.subscriber_count())
 }
 
 struct InputOwner {
@@ -858,7 +1017,8 @@ pub(crate) struct ConsoleSession {
 }
 
 impl ConsoleSession {
-    pub(crate) fn prepare(io: ConsoleIo) -> Result<Option<Self>, &'static str> {
+    pub(crate) fn prepare(io: &ConsoleIo) -> Result<Option<Self>, &'static str> {
+        let Some(phys) = PhysicalConsole::from_io(io) else { return Ok(None) };
         let Some(tty) = console(io) else { return Ok(None) };
         if tty.active.swap(true, Ordering::AcqRel) {
             return Err("console already has an input owner");
@@ -870,11 +1030,7 @@ impl ConsoleSession {
             started: WaitQueue::new(),
         });
         let input = owner.clone();
-        let name = match io {
-            ConsoleIo::Serial => "tty-serial",
-            ConsoleIo::Vt(vt) => ["tty-vt1", "tty-vt2", "tty-vt3", "tty-vt4"][vt.index()],
-            _ => unreachable!("console number"),
-        };
+        let name = phys.thread_name();
         let thread = match crate::sched::spawn(name, move || input.run()) {
             Ok(thread) => thread,
             Err(_) => {
@@ -931,24 +1087,27 @@ impl InputOwner {
             if state.pending_pos == state.pending_len {
                 state.pending_pos = 0;
                 state.pending_len = match io {
-                    ConsoleIo::Serial => match crate::serial_in::read_byte() {
+                    PhysicalConsole::Serial => match crate::serial_in::read_byte() {
                         Some(byte) => {
                             state.pending[0] = byte;
                             1
                         }
                         None => 0,
                     },
-                    ConsoleIo::Vt(vt) => {
-                        crate::vt::read_key(vt.index()).map_or(0, |key| vt_key_to_bytes(key, &mut state.pending))
-                    }
-                    ConsoleIo::Capture => unreachable!(),
+                    PhysicalConsole::Vt(vt) => crate::vt::read_key(vt.index()).map_or(0, |key| {
+                        let app_cursor = crate::term::application_cursor(vt.index());
+                        lumen_term::encode::encode_key(
+                            process::kbd_to_term_key(key),
+                            crate::keyboard::key_opts(lumen_term::encode::KeyMode::Tty, app_cursor),
+                            &mut state.pending,
+                        )
+                    }),
                 };
                 if state.pending_len == 0 {
                     drop(state);
                     match io {
-                        ConsoleIo::Serial => crate::serial_in::wait_or(|| self.stopped()),
-                        ConsoleIo::Vt(vt) => crate::vt::wait_input_or(vt.index(), || self.stopped()),
-                        ConsoleIo::Capture => unreachable!(),
+                        PhysicalConsole::Serial => crate::serial_in::wait_or(|| self.stopped()),
+                        PhysicalConsole::Vt(vt) => crate::vt::wait_input_or(vt.index(), || self.stopped()),
                     }
                     continue;
                 }
@@ -973,23 +1132,6 @@ impl InputOwner {
             }
             self.tty.changed();
         }
-    }
-}
-
-/// Linux VT input encoding, before termios applies ICRNL/IGNCR/VERASE.
-/// Kernel shells and the capture bridge retain their own key conventions.
-fn vt_key_to_bytes(key: crate::keyboard::Key, out: &mut [u8; 4]) -> usize {
-    match key {
-        crate::keyboard::Key::Enter => {
-            out[0] = b'\r';
-            1
-        }
-        crate::keyboard::Key::Backspace => {
-            out[0] = 0x7f;
-            1
-        }
-        crate::keyboard::Key::Char(ch) => ch.encode_utf8(out).len(),
-        _ => process::vt_key_to_bytes(key, out),
     }
 }
 
@@ -1285,9 +1427,9 @@ crate::ktest!(
     fn console_input_backpressure_flush_and_stop() {
         use crate::{kassert, kassert_eq};
         process::in_test_process(|_| -> crate::ktest::TestResult {
-            let tty = console(ConsoleIo::Serial).ok_or("serial tty")?;
+            let tty = console(&ConsoleIo::Serial).ok_or("serial tty")?;
             let _restore = RestoreConsole::raw(&tty);
-            let session = ConsoleSession::prepare(ConsoleIo::Serial)?.ok_or("serial owner")?;
+            let session = ConsoleSession::prepare(&ConsoleIo::Serial)?.ok_or("serial owner")?;
             session.activate();
             let base = process::KTEST_USER_VA;
             let fill = || {
@@ -1348,7 +1490,7 @@ crate::ktest!(
             kassert_eq!(tty.lock.lock().ld.readable_bytes(), 0);
             kassert!(!staged());
             // A cancelled start gate must be joinable as well.
-            drop(ConsoleSession::prepare(ConsoleIo::Serial)?);
+            drop(ConsoleSession::prepare(&ConsoleIo::Serial)?);
             kassert!(!tty.active.load(Ordering::Acquire));
             Ok(())
         })?
@@ -1361,9 +1503,9 @@ crate::ktest!(
         use lumen_signal::pending::{SenderClass, SigInfo};
         use lumen_vfs::OpenFlags;
         process::in_test_process(|_| -> crate::ktest::TestResult {
-            let tty = console(ConsoleIo::Serial).ok_or("serial tty")?;
+            let tty = console(&ConsoleIo::Serial).ok_or("serial tty")?;
             let _restore = RestoreConsole::raw(&tty);
-            let session = ConsoleSession::prepare(ConsoleIo::Serial)?.ok_or("serial owner")?;
+            let session = ConsoleSession::prepare(&ConsoleIo::Serial)?.ok_or("serial owner")?;
             session.activate();
             let flags = OpenFlags::from_bits(general::O_RDWR);
             let alias = process::open_kernel_file(b"/dev/tty", flags.bits(), 0).map_err(|_| "alias inode")?;
@@ -1440,9 +1582,9 @@ crate::ktest!(
             let _first = crate::term::ShowFirstAfter;
             crate::term::show(vt.index()).map_err(|_| "show VT")?;
             let _attached = crate::vt::Attached::all();
-            let tty = console(io).ok_or("VT tty")?;
+            let tty = console(&io).ok_or("VT tty")?;
             let _restore = RestoreConsole::raw(&tty);
-            let session = ConsoleSession::prepare(io)?.ok_or("VT owner")?;
+            let session = ConsoleSession::prepare(&io)?.ok_or("VT owner")?;
             {
                 let mut state = tty.lock.lock();
                 let mut canonical = Termios::console_default();
@@ -1526,7 +1668,7 @@ crate::ktest!(
             let vt = process::VtId::new(1).ok_or("VT id")?;
             let _first = crate::term::ShowFirstAfter;
             crate::term::show(vt.index()).map_err(|_| "show VT")?;
-            let tty = console(ConsoleIo::Vt(vt)).ok_or("VT tty")?;
+            let tty = console(&ConsoleIo::Vt(vt)).ok_or("VT tty")?;
             let _restore = RestoreConsole::raw(&tty);
             let base = process::KTEST_USER_VA;
             for len in [VT_OUTPUT_BATCH - 1, VT_OUTPUT_BATCH, VT_OUTPUT_BATCH + 1, 4 * VT_OUTPUT_BATCH + 1] {
@@ -1566,11 +1708,11 @@ crate::ktest!(
     fn console_ctrl_c_flushes_queued_suffix() {
         use crate::{kassert, kassert_eq};
         process::in_test_process(|_| -> crate::ktest::TestResult {
-            let tty = console(ConsoleIo::Serial).ok_or("serial tty")?;
+            let tty = console(&ConsoleIo::Serial).ok_or("serial tty")?;
             let _restore = RestoreConsole::raw(&tty);
             // Ignore delivery to this test process; ISIG must still flush input.
             process::set_current_action(Signal::INT, process::KernelSigaction { handler: 1, ..Default::default() });
-            let session = ConsoleSession::prepare(ConsoleIo::Serial)?.ok_or("serial owner")?;
+            let session = ConsoleSession::prepare(&ConsoleIo::Serial)?.ok_or("serial owner")?;
             let (sequence, flush) = {
                 let mut state = tty.lock.lock();
                 let mut termios = state.ld.termios();
@@ -1608,6 +1750,198 @@ crate::ktest!(
 );
 
 crate::ktest!(
+    fn pty_master_close_saves_tty_old_pgrp_for_leader_exit() {
+        // Linux `tty_jobctrl.c:221-225, 287-300`: closing a PTY master saves
+        // the foreground pgrp as the session leader's `tty_old_pgrp` before
+        // disassociating; when the leader later exits with no controlling tty,
+        // `disassociate_ctty(1)` sends SIGHUP + SIGCONT to that saved pgrp.
+        use crate::{kassert, kassert_eq};
+        use lumen_signal::{Blocked, SigSet};
+        use lumen_vfs::OpenFlags;
+
+        fn wait_flag(flag: &Arc<(AtomicBool, WaitQueue)>, what: &'static str) -> crate::ktest::TestResult {
+            let deadline = crate::time::now_ns().saturating_add(10_000_000_000);
+            let ok = flag.1.wait_until_or_deadline(deadline, || flag.0.load(Ordering::Acquire))
+                || flag.0.load(Ordering::Acquire);
+            if ok { Ok(()) } else { Err(what) }
+        }
+        fn set_flag(flag: &Arc<(AtomicBool, WaitQueue)>) {
+            flag.0.store(true, Ordering::Release);
+            flag.1.wake_all();
+        }
+
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let flags = OpenFlags::from_bits(general::O_RDWR | general::O_NOCTTY);
+            let file = process::open_kernel_file(b"/dev/ptmx", flags.bits(), 0).map_err(|_| "open ptmx")?;
+            let master = crate::vfs::devpts::open(file, flags).map_err(|_| "ptmx open hook")?;
+            let tty = master.tty().ok_or("ptmx endpoint")?.tty.clone();
+            tty.unlock_slave();
+
+            let leader_ready = Arc::new((AtomicBool::new(false), WaitQueue::new()));
+            let master_closed = Arc::new((AtomicBool::new(false), WaitQueue::new()));
+            let fg_checked_before = Arc::new((AtomicBool::new(false), WaitQueue::new()));
+            let leader_exited = Arc::new((AtomicBool::new(false), WaitQueue::new()));
+            let fg_before_mask = Arc::new(AtomicU64::new(0));
+            let fg_after_mask = Arc::new(AtomicU64::new(0));
+            let leader_checks = Arc::new(AtomicU64::new(0));
+            let fg_join: Arc<crate::sync::SpinLock<Option<crate::sched::JoinHandle>>> =
+                Arc::new(crate::sync::SpinLock::new(None));
+
+            let l_tty = tty.clone();
+            let l_ready = leader_ready.clone();
+            let l_closed = master_closed.clone();
+            let l_fg_checked = fg_checked_before.clone();
+            let l_leader_exited = leader_exited.clone();
+            let l_before_mask = fg_before_mask.clone();
+            let l_after_mask = fg_after_mask.clone();
+            let l_checks = leader_checks.clone();
+            let l_fg_join = fg_join.clone();
+
+            let (leader_pid, leader_parked) = process::ktest_fork_child(move || {
+                process::set_current_blocked(Blocked::new(SigSet::of(&[Signal::HUP, Signal::CONT])));
+                let ok = (|| -> crate::ktest::TestResult {
+                    let _sid = process::setsid().map_err(|_| "setsid")?;
+                    l_tty.acquire_leader().map_err(|_| "acquire_leader")?;
+
+                    let fg_ready = Arc::new((AtomicBool::new(false), WaitQueue::new()));
+                    let c_ready = fg_ready.clone();
+                    let c_closed = l_closed.clone();
+                    let c_checked = l_fg_checked.clone();
+                    let c_exited = l_leader_exited.clone();
+                    let c_before = l_before_mask.clone();
+                    let c_after = l_after_mask.clone();
+                    let (fg_pid, fg_parked) = process::ktest_fork_child(move || {
+                        // Install a non-default handler for CONT so blocked CONT
+                        // stays queued in pending instead of being dropped.
+                        process::set_current_action(
+                            Signal::CONT,
+                            process::KernelSigaction { handler: 0x1000, ..Default::default() },
+                        );
+                        process::set_current_blocked(Blocked::new(SigSet::of(&[Signal::HUP, Signal::CONT])));
+                        let _ = process::setpgid(0, 0);
+                        set_flag(&c_ready);
+                        let _ = wait_flag(&c_closed, "master_closed");
+                        c_before.store(process::current_pending().0, Ordering::Release);
+                        set_flag(&c_checked);
+                        let _ = wait_flag(&c_exited, "leader_exited");
+                        let deadline = crate::time::now_ns().saturating_add(5_000_000_000);
+                        while crate::time::now_ns() < deadline {
+                            let p = process::current_pending();
+                            if p.contains(Signal::HUP) && p.contains(Signal::CONT) {
+                                break;
+                            }
+                            crate::time::sleep(1_000_000);
+                        }
+                        c_after.store(process::current_pending().0, Ordering::Release);
+                        process::record_thread_exit(crate::user::UserExit::Exited(0));
+                        let _ = process::take_current();
+                    })?;
+                    let fg_handle = fg_parked.start();
+                    *l_fg_join.lock() = Some(fg_handle);
+
+                    wait_flag(&fg_ready, "fg_ready")?;
+                    let base = process::KTEST_USER_VA;
+                    copy_to_user(base, &(fg_pid as i32).to_ne_bytes()).map_err(|_| "copy fg_pid")?;
+                    l_tty.ioctl(false, ioctl::TIOCSPGRP, base, true).map_err(|_| "TIOCSPGRP")?;
+                    set_flag(&l_ready);
+
+                    wait_flag(&l_fg_checked, "fg_checked_before")?;
+                    let no_ctty = process::current_process().controlling_tty().is_none();
+                    let got_hup = process::current_pending().contains(Signal::HUP);
+                    let got_cont = process::current_pending().contains(Signal::CONT);
+                    l_checks.store(
+                        u64::from(no_ctty) | (u64::from(got_hup) << 1) | (u64::from(got_cont) << 2),
+                        Ordering::Release,
+                    );
+                    Ok(())
+                })();
+                process::record_thread_exit(crate::user::UserExit::Exited(if ok.is_ok() { 0 } else { 1 }));
+                let _ = process::take_current();
+            })?;
+            let leader_handle = leader_parked.start();
+
+            let res = (|| -> crate::ktest::TestResult {
+                wait_flag(&leader_ready, "leader never became ready")?;
+                drop(master);
+                set_flag(&master_closed);
+                Ok(())
+            })();
+            // Always release waiters so children can finish even on error.
+            set_flag(&master_closed);
+            set_flag(&fg_checked_before);
+            let leader_status = process::ktest_reap(leader_pid, leader_handle)?;
+            set_flag(&leader_exited);
+            let fg_handle = fg_join.lock().take();
+            if let Some(fg_handle) = fg_handle {
+                crate::sched::join_bounded(fg_handle)?;
+            }
+            res?;
+            kassert_eq!(leader_status, 0);
+            let checks = leader_checks.load(Ordering::Acquire);
+            kassert!(checks & 1 != 0); // leader lost ctty on master close
+            kassert!(checks & 2 != 0); // leader received SIGHUP on master close
+            let before = SigSet(fg_before_mask.load(Ordering::Acquire));
+            kassert!(!before.contains(Signal::HUP));
+            kassert!(!before.contains(Signal::CONT));
+            let after = SigSet(fg_after_mask.load(Ordering::Acquire));
+            kassert!(after.contains(Signal::HUP));
+            kassert!(after.contains(Signal::CONT));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn pty_master_isig_flush_keeps_following_chunk_bytes() {
+        // Item 11: Linux `n_tty` `isig()` flushes bytes before the signal char
+        // and continues processing the rest of the write chunk, so writing
+        // `"dropme\x03echo hi\n"` drops `"dropme"` and delivers `"echo hi\n"`.
+        use crate::kassert_eq;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let tty = Tty::new(254).map_err(|_| "tty")?;
+            tty.unlock_slave();
+            tty.open_slave(false).map_err(|_| "open slave")?;
+            let chunk = b"dropme\x03echo hi\n";
+            kassert_eq!(tty.write_master_nonblock(chunk), Ok(chunk.len()));
+            let base = process::KTEST_USER_VA;
+            let got = tty.read(false, base, 32, true).map_err(|_| "slave read")?;
+            kassert_eq!(got, b"echo hi\n".len() as u64);
+            let mut out = [0u8; 8];
+            copy_from_user(&mut out, base).map_err(|_| "copy out")?;
+            kassert_eq!(&out, b"echo hi\n");
+            tty.close(true);
+            tty.close(false);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn dev_console_open_from_pty_session_returns_enxio() {
+        // Item 6: opening `/dev/console` from a `ConsoleIo::Pty` session fails
+        // with ENXIO instead of silently dropping writes or returning EOF.
+        use crate::kassert_eq;
+        use lumen_vfs::OpenFlags;
+        process::in_test_process(|_| -> crate::ktest::TestResult {
+            let tty = Tty::new(253).map_err(|_| "tty")?;
+            let pty_io = ConsoleIo::Pty(Arc::clone(&tty));
+            // Residual console I/O paths (e.g. an SCM_RIGHTS-passed `/dev/console`
+            // fd) refuse PTY sessions with EIO rather than dropping writes or EOF.
+            let mut buf = [0u8; 4];
+            kassert_eq!(process::write_console(&pty_io, b"x"), Err(errno::EIO));
+            kassert_eq!(process::read_console_interruptible(&pty_io, &mut buf), Err(errno::EIO));
+            let saved = process::with_current_console(|c| core::mem::replace(&mut c.io, pty_io));
+            let flags = OpenFlags::from_bits(general::O_RDWR);
+            let file = process::open_kernel_file(b"/dev/console", flags.bits(), 0).map_err(|_| "open dev/console")?;
+            let opened = crate::vfs::devpts::open(file, flags);
+            process::with_current_console(|c| c.io = saved);
+            kassert_eq!(opened.err(), Some(errno::ENXIO));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
     fn credentials_tiocsctty_free_and_privileged_steal() {
         use crate::{kassert_eq, linux::process};
         use lumen_cred::Creds;
@@ -1616,7 +1950,7 @@ crate::ktest!(
             let file = process::open_kernel_file(b"/dev/ptmx", flags.bits(), 0).map_err(|_| "ptmx")?;
             let master = crate::vfs::devpts::open(file, flags).map_err(|_| "open hook")?;
             let tty = master.tty().ok_or("tty")?.tty.clone();
-            tty.lock.lock().locked = false;
+            tty.unlock_slave();
             let p = process::current_process();
             p.update_creds(|_| Ok((Creds::sandbox(1000, 1000, 0).unwrap(), ()))).map_err(|_| "credentials")?;
             kassert_eq!(tty.ioctl(false, ioctl::TIOCSCTTY, 1, false), Err(errno::EPERM));

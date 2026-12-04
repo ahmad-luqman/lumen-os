@@ -14,7 +14,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import pytest
-from lumen_harness import BUILD_DIR, netfix
+from lumen_harness import BUILD_DIR, netfix, require_dev_rootfs
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
 from lumen_harness.klog import unexpected_warnings
 from lumen_harness.netfix import NetFixture
@@ -437,10 +437,7 @@ exit 23
 
 def _require_dev_rootfs() -> None:
     """Skip locally when `build/alpine-dev.ext4` hasn't been built; fail on Linux CI."""
-    if not (BUILD_DIR / "alpine-dev.ext4").is_file():
-        if os.environ.get("CI") and sys.platform == "linux":
-            pytest.fail("build/alpine-dev.ext4 is missing: CI runs `make rootfs-dev` first")
-        pytest.skip("no build/alpine-dev.ext4 (run `make rootfs-dev`)")
+    require_dev_rootfs()
 
 
 def test_gcc_gpp_compile_cpp_and_shared_lib(boot, tmp_path):

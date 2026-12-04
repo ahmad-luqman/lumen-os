@@ -161,7 +161,17 @@ static TABLES: KernelVfsTables = KernelVfsTables::from_locks_with_hooks(
     cred::permission,
     cred::created,
 );
+/// Mounted ext4 filesystems (including ktest/procfs volumes) for the
+/// page-cache reclaimer (#579). (`sync_all` uses `snapshot_filesystems`.)
 static EXT4_FILESYSTEMS: SleepMutex<Vec<Arc<ext4::Ext4FileSystem>>> = SleepMutex::new(Vec::new());
+/// Whether an ext4 volume was mounted as `/` at boot (used by the desktop
+/// launcher to decide whether to show "Linux terminal").
+static HAS_EXT4_ROOT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// True if an ext4 filesystem was mounted as `/` at boot.
+pub fn has_ext4_root() -> bool {
+    HAS_EXT4_ROOT.load(core::sync::atomic::Ordering::Acquire)
+}
 
 /// Global kernel VFS tables (`VfsCacheOps`).
 pub fn tables() -> &'static KernelVfsTables {
@@ -319,6 +329,7 @@ pub fn init() {
 
     let root_fs: Arc<dyn FileSystem> = match mounted_ext4 {
         Some((id, fs)) => {
+            HAS_EXT4_ROOT.store(true, core::sync::atomic::Ordering::Release);
             debug!(target: "vfs", "mounted ext4 from blk{id} at / ({})", if fs.read_only() { "ro" } else { "rw" });
             fs
         }

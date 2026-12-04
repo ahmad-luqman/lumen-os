@@ -801,7 +801,7 @@ mod tests {
         // them in order, and a release whose press was never queued is a
         // stray, counted.
         use lumen_input::{KeyAction, KeyCode, KeyEvent, Mods};
-        let ev = |code, action| KeyEvent { code, action, mods: Mods::NONE, after_drop: false };
+        let ev = |code, action| KeyEvent { code, action, mods: Mods::NONE, altgr_composed: false, after_drop: false };
         let a_down = ev(KeyCode::A, KeyAction::Press { text: Some('a') });
         let a_up = ev(KeyCode::A, KeyAction::Release);
         assert_eq!((a_down.code(), a_down.is_press(), a_up.is_press()), (KeyCode::A, true, false));

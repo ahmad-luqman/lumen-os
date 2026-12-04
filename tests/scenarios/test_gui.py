@@ -9,9 +9,17 @@ import time
 from pathlib import Path
 
 import pytest
-from lumen_harness import gui
+from lumen_harness import (
+    gui,
+    require_dev_rootfs,
+    require_heavy_shard,
+    require_runtime_rootfs,
+)
 from lumen_harness.image import assert_matches_golden, compare
-from lumen_harness.qemu import Devices, Machine
+from lumen_harness.klog import TERMWIN_PTY_EXITED_INFO, TERMWIN_PTY_RUNS_INFO
+from lumen_harness.qemu import EXIT_SUCCESS, Devices, Machine
+from lumen_harness.rng import boot_with_virtio_rng
+from lumen_harness.rootfs import copy_dev_rootfs, e2fsck_check
 from lumen_harness.screen import expect_screen, expect_window, read_screen, read_window
 from lumen_harness.screenshot import FrameError, assert_matches_screendump, parse_frame
 from lumen_harness.shell import PROMPT, heap_line, read_output, run
@@ -751,6 +759,24 @@ def test_terminal_window_runs_shell(boot):
         return {TERM_TEXT_RGB, TERM_BG_RGB} <= seen
 
     screendump_until(m, "blink.png", both_looks, 2)
+    # Kernel-shell window's `terminal` automation node (M11 T, #652):
+    # `type` + `key Enter` reaches the shell and `resize` is refused.
+    term_node = gui.node(gui.ui_tree(m, second), "terminal", "text")
+    assert term_node["actions"] == "type,key,resize,focus", term_node
+    assert gui.invoke(m, term_node["id"], "type", "echo hi", animating=True).row is not None
+    assert gui.invoke(m, term_node["id"], "key", "Enter", animating=True).row is not None
+    gui.wait_for(
+        m,
+        "shell terminal node shows hi",
+        lambda: _pty_lines(m, second),
+        lambda ls: "hi" in ls,
+        15,
+    )
+    assert "hi" in read_window(m, second).rows
+    refused = gui.invoke(m, term_node["id"], "resize", "90x30", animating=True)
+    assert refused.row is None and "only PTY terminal windows can be resized" in refused.message, (
+        refused
+    )
 
 
 def test_terminal_windows_settle_only_when_idle(boot):
@@ -1536,3 +1562,415 @@ def test_the_launcher_answers_with_the_new_window_s_button(boot):
     assert said in m.output, "the knob wasn't taken"
     gui.launch(m, "Counter")
     assert taskbar_buttons(m) == ["Welcome", "Colours", "Counter"]
+
+
+# -- PTY terminal windows (M11 T, #652) ----------------------------------------
+
+# `lumen-shell`'s record table encodes control characters (including `\n`
+# between visible terminal rows) as U+FFFD so each record stays on one line.
+_UI_NL = "\ufffd"
+# Heavy shard assignment follows the budget method in
+# `lumen_harness.require_heavy_shard`. Main run 47267054394 measured shard 3
+# at 19.8 min (lowest of 29.6 / 44.6 / 19.8 / 24.9 min, already including
+# `test_runtimes.py` and gVisor); adding this gate's ~26.0 min worst-case
+# watchdog sum gives ~45.8 min (< 50 of `heavy.yml`'s 60 min limit) and keeps
+# Rust (`cargo run`) off shard 2.
+_PTY_HEAVY_SHARD = 3
+
+
+def _open_pty_terminal(m: Machine, cmd: str = "") -> str:
+    """`terminal linux [cmd]`: its window's id, waiting for its `terminal` node."""
+    line = "terminal linux" if not cmd else f"terminal linux {cmd}"
+    # The first exec of a boot without a seeded RNG warns once (as `linux` in
+    # test_net does); the window's process may be that first exec.
+    out = run(
+        m,
+        line,
+        30,
+        allow=r"WARN  exec: AT_RANDOM: no seeded RNG; using TSC/time fallback$",
+    )
+    found = re.fullmatch(r"terminal: window (\d+)\n", out)
+    assert found is not None, f"{line!r} said {out!r}"
+    wid = found[1]
+    gui.wait_ui(
+        m,
+        f"window {wid}'s terminal node",
+        lambda rows: any(r["role"] == "terminal" and r["name"] == "text" for r in rows),
+        window=wid,
+        timeout=30,
+    )
+    return wid
+
+
+def _pty_node(m: Machine, wid: str) -> dict[str, str]:
+    return gui.node(gui.ui_tree(m, wid), "terminal", "text")
+
+
+def _pty_lines(m: Machine, wid: str) -> list[str]:
+    """Visible rows of terminal window `wid` via its `terminal` automation node."""
+    return _pty_node(m, wid)["value"].split(_UI_NL)
+
+
+def _pty_type(m: Machine, nid: str, text: str) -> None:
+    got = gui.invoke(m, nid, "type", text, animating=True)
+    assert got.row is not None and got.row["id"] == nid, got
+
+
+def _pty_key(m: Machine, nid: str, name: str) -> None:
+    got = gui.invoke(m, nid, "key", name, animating=True)
+    assert got.row is not None and got.row["id"] == nid, got
+
+
+def _pty_send_line(m: Machine, nid: str, text: str) -> None:
+    if text:
+        _pty_type(m, nid, text)
+    _pty_key(m, nid, "Enter")
+
+
+def _wait_pty_line(m: Machine, wid: str, what: str, predicate, timeout: float = 30) -> list[str]:
+    """Poll `ui tree <wid>` until `predicate(lines)` holds; return the lines."""
+    return gui.wait_for(m, what, lambda: _pty_lines(m, wid), predicate, timeout)
+
+
+def test_pty_window_runs_ash_and_resizes(boot, tmp_path):
+    """M11 T (#652) PR-tier PTY terminal gate on `alpine-dev.ext4`:
+
+    - `"Linux terminal"` appears in the launcher when an ext4 root is mounted,
+      and pressing it opens a PTY window running `/bin/sh -l` (ash) and logs
+      `TERMWIN_PTY_RUNS_INFO`;
+    - driven through its `terminal` automation node (`type`, `key`, `resize`)
+      and `ui tree`: `stty size` reports `24 80`, foreground `m11_winch`
+      reports no `W` line before resize and `W <n> 30 100` (`n >= 1`) after
+      resizing to 100x30 (`term size`), `stty size` reports `30 100`, `ui invoke`
+      `resize 80x24` shrinks it back, and `term size` errors (bad id, 0 size,
+      non-PTY window) are rejected;
+    - real keyboard input (`gui.type_confirmed` / `gui.confirmed_keys`) reaches
+      the focused PTY window (`echo kbd` -> `kbd`, and DECCKM Up -> `^[OA`);
+    - DECCKM (`ESC[?1h` / `ESC[?1l`) switches both `ui invoke key Up` and a
+      real keyboard Up press between `^[OA` and `^[[A` (synchronized via
+      `CKM_ON` / `CKM_OFF` markers so the mode applies before pressing Up);
+    - unfocused PTY window wakes for `sleep 1; echo late` and for `exit 7`
+      (via `exec sh -c 'exec <&- >/dev/null 2>&1; sleep 1; exit 7'`, where
+      `exec` drops ash's `CLOEXEC` job-control `ttyfd` so the last slave close
+      happens 1 s before exit and only `open_pty`'s `wake_on_exit` fires),
+      prints `[process exited with status 7]`, logs `TERMWIN_PTY_EXITED_INFO`,
+      and stays open until closed;
+    - `terminal linux /bin/sh -c 'echo EXPLICIT_CMD; trap "" HUP; sleep 600 & sleep 600'`
+      runs with an explicit command and closing it leaves no `sleep` thread;
+    - `desktop check` `(0, 0)` and a clean synced ext4 image.
+    """
+    require_dev_rootfs()
+    disk = copy_dev_rootfs(tmp_path)
+    m = boot_shells(boot, memory="512M", devices=Devices(blk_image=disk, tablet=True))
+    gui.start_desktop(m)
+
+    # With an ext4 root mounted, "Linux terminal" appears right after "Terminal".
+    launcher = gui.node(gui.taskbar(m), "menu", "Launcher")
+    assert gui.invoke(m, launcher["id"], "press").row is not None
+    items = [r["name"] for r in gui.taskbar(m) if r["role"] == "menuitem"]
+    assert items == ["Terminal", "Linux terminal", *LAUNCHER_ITEMS[1:]], items
+
+    # Press "Linux terminal" in the Launcher to open the PTY window.
+    before_wids = {w["id"] for w in gui.windows(m)}
+    entry = gui.node(gui.taskbar(m), "menuitem", "Linux terminal")
+    got = gui.invoke(
+        m,
+        entry["id"],
+        "press",
+        allow=r"WARN  exec: AT_RANDOM: no seeded RNG; using TSC/time fallback$",
+    )
+    assert got.message == f"ui invoke: ran; node {entry['id']} is gone", got
+    new_windows = gui.wait_for(
+        m,
+        "Linux terminal window opened",
+        lambda: [w for w in gui.windows(m) if w["id"] not in before_wids],
+        lambda ws: len(ws) == 1,
+        30,
+    )
+    wid = new_windows[0]["id"]
+    gui.wait_ui(
+        m,
+        f"window {wid}'s terminal node",
+        lambda rows: any(r["role"] == "terminal" and r["name"] == "text" for r in rows),
+        window=wid,
+        timeout=30,
+    )
+    runs_match = re.search(TERMWIN_PTY_RUNS_INFO, m.output, re.MULTILINE)
+    assert runs_match is not None and runs_match["window"] == wid, m.output
+
+    term_node = _pty_node(m, wid)
+    nid = term_node["id"]
+    assert term_node["actions"] == "type,key,resize,focus", term_node
+
+    # Wait for ash to print its prompt, then verify initial 24x80 winsize.
+    _wait_pty_line(m, wid, "ash prompt", lambda ls: any("#" in line for line in ls), 30)
+    _pty_send_line(m, nid, "stty size")
+    _wait_pty_line(m, wid, "stty size 24 80", lambda ls: "24 80" in ls, 30)
+
+    # Run m11_winch in the foreground: busybox ash's line editor swallows WINCH
+    # at the prompt, so the probe directly verifies SIGWINCH + TIOCGWINSZ.
+    _pty_send_line(m, nid, "/usr/local/bin/m11_winch && echo WINCH_DONE")
+    lines = _wait_pty_line(m, wid, "m11_winch ready", lambda ls: "m11_winch: ready" in ls, 30)
+    assert not any(line.startswith("W ") for line in lines), lines
+
+    # Resize to 100x30 via `term size` and confirm W <n> 30 100 (n >= 1).
+    assert run(m, f"term size {wid} 100 30", 30) == f"term size: window {wid} 100x30\n"
+    winch_re = re.compile(r"^W ([1-9]\d*) 30 100$")
+    lines = _wait_pty_line(
+        m,
+        wid,
+        "m11_winch W <n> 30 100",
+        lambda ls: len(ls) == 30 and any(winch_re.fullmatch(line) for line in ls),
+        30,
+    )
+    assert any(winch_re.fullmatch(line) for line in lines), lines
+
+    # Exit m11_winch cleanly before sending the next shell command, then confirm
+    # `stty size` sees 30 100.
+    _pty_send_line(m, nid, "q")
+    _wait_pty_line(m, wid, "m11_winch exited", lambda ls: "WINCH_DONE" in ls, 30)
+    _pty_send_line(m, nid, "stty size")
+    _wait_pty_line(m, wid, "stty size 30 100", lambda ls: "30 100" in ls, 30)
+
+    # Resize back to 80x24 via the automation `resize` action.
+    got = gui.invoke(m, nid, "resize", "80x24", animating=True)
+    assert got.row is not None and got.row["id"] == nid, got
+    before_24 = _pty_lines(m, wid).count("24 80")
+    _pty_send_line(m, nid, "stty size")
+    _wait_pty_line(
+        m,
+        wid,
+        "stty size 24 80 after automation resize",
+        lambda ls: len(ls) == 24 and ls.count("24 80") > before_24,
+        30,
+    )
+
+    # Real keyboard typing into the focused PTY window (`termwin.rs` key path).
+    assert gui.one(gui.windows(m), f"window {wid}", id=wid)["focused"] == "yes"
+    gui.type_confirmed(m, "echo kbd\n")
+    _wait_pty_line(m, wid, "real keyboard echo kbd", lambda ls: "kbd" in ls, 30)
+
+    # DECCKM in a PTY: ESC[?1h switches Up to ^[OA (for both `ui invoke key`
+    # and a real keyboard press); ESC[?1l restores ^[[A. Wait for the CKM_ON /
+    # CKM_OFF marker before pressing Up: the owner parses master output in
+    # order, so seeing the marker proves the mode sequence was applied.
+    _pty_send_line(m, nid, r"printf '\033[?1h'; echo CKM_ON; cat -v")
+    _wait_pty_line(m, wid, "DECCKM enabled marker", lambda ls: "CKM_ON" in ls, 30)
+    _pty_type(m, nid, "inv-")
+    _pty_key(m, nid, "Up")
+    _pty_key(m, nid, "Enter")
+    _wait_pty_line(m, wid, "DECCKM invoke Up -> inv-^[OA", lambda ls: "inv-^[OA" in ls, 30)
+    gui.confirmed_keys(m, "kbd-", ["up"], "\n")
+    _wait_pty_line(m, wid, "DECCKM real Up -> kbd-^[OA", lambda ls: "kbd-^[OA" in ls, 30)
+    _pty_key(m, nid, "Ctrl+d")
+    _pty_send_line(m, nid, r"printf '\033[?1l'; echo CKM_OFF; cat -v")
+    _wait_pty_line(m, wid, "DECCKM disabled marker", lambda ls: "CKM_OFF" in ls, 30)
+    _pty_type(m, nid, "norm-")
+    _pty_key(m, nid, "Up")
+    _pty_key(m, nid, "Enter")
+    _pty_key(m, nid, "Ctrl+d")
+    _wait_pty_line(m, wid, "normal Up -> norm-^[[A", lambda ls: "norm-^[[A" in ls, 30)
+
+    # `term size` error cases: bad id, zero cols/rows, and a non-PTY window.
+    assert "no terminal window 99999" in run(m, "term size 99999 80 24")
+    assert "invalid terminal size 0x24" in run(m, f"term size {wid} 0 24")
+    assert "invalid terminal size 80x0" in run(m, f"term size {wid} 80 0")
+    shell_wid = open_terminal(m)
+    assert "only PTY terminal windows can be resized" in run(m, f"term size {shell_wid} 90 30")
+
+    # Lost wakeups + non-zero exit status: `shell_wid` is now focused, so `wid`
+    # is unfocused (no 500 ms blink wakeup). Output from `sleep 1; echo late`
+    # wakes `wid` via `subscribe_poll`. Interactive busybox ash keeps a
+    # `CLOEXEC` job-control `ttyfd`, so `exec sh -c` drops it first and then
+    # closes fds 0/1/2 a full second before `exit 7`, ensuring the master
+    # hangup happens before exit and only `open_pty`'s `wake_on_exit` wakes
+    # `wid` when the process exits.
+    assert gui.one(gui.windows(m), f"window {wid}", id=wid)["focused"] == "no"
+    _pty_send_line(
+        m,
+        nid,
+        "sleep 1; echo late; exec sh -c 'exec <&- >/dev/null 2>&1; sleep 1; exit 7'",
+    )
+    _wait_pty_line(m, wid, "unfocused late output", lambda ls: "late" in ls, 30)
+    _wait_pty_line(
+        m,
+        wid,
+        "unfocused process exited with status 7",
+        lambda ls: "[process exited with status 7]" in ls,
+        30,
+    )
+    assert gui.one(gui.windows(m), f"window {wid}", id=wid)["focused"] == "no"
+    exited_match = re.search(TERMWIN_PTY_EXITED_INFO, m.output, re.MULTILINE)
+    assert (
+        exited_match is not None and exited_match["window"] == wid and exited_match["status"] == "7"
+    ), m.output
+    assert any(w["id"] == wid for w in gui.windows(m))
+
+    # Close both windows and verify clean teardown.
+    for close_wid in (wid, shell_wid):
+        root = gui.ui_tree(m, close_wid)[0]
+        assert (
+            run(m, f"ui invoke {root['id']} close", 30) == f"ui invoke: window {close_wid} closed\n"
+        )
+    gui.wait_for(
+        m,
+        "first PTY and shell windows closed",
+        lambda: ([w["id"] for w in gui.windows(m)], thread_names(m)),
+        lambda got: wid not in got[0] and shell_wid not in got[0] and "terminal" not in got[1],
+        30,
+    )
+
+    # Item 1 & 8: `terminal linux <cmd>` with an explicit command that ignores
+    # SIGHUP and forks a background `sleep 600`; closing the window must kill
+    # the entire session so no `sleep` thread survives.
+    wid2 = _open_pty_terminal(
+        m,
+        """/bin/sh -c 'echo EXPLICIT_CMD; trap "" HUP; sleep 600 & sleep 600'""",
+    )
+    _wait_pty_line(m, wid2, "explicit command output", lambda ls: "EXPLICIT_CMD" in ls, 30)
+    gui.wait_for(m, "sleep thread running", lambda: thread_names(m), lambda t: "sleep" in t, 30)
+    root2 = gui.ui_tree(m, wid2)[0]
+    assert run(m, f"ui invoke {root2['id']} close", 30) == f"ui invoke: window {wid2} closed\n"
+    gui.wait_for(
+        m,
+        "close kills whole session (no sleep left)",
+        lambda: ([w["id"] for w in gui.windows(m)], thread_names(m)),
+        lambda got: wid2 not in got[0] and "terminal" not in got[1] and "sleep" not in got[1],
+        30,
+    )
+    gui.wait_settled(m)
+    assert gui.desktop_check(m) == (0, 0)
+
+    assert run(m, "sync", 60) == "sync: ok\n"
+    m.send_line("exit")
+    assert m.wait_exit(30) == EXIT_SUCCESS
+    m.close()
+    e2fsck_check(disk)
+
+
+@pytest.mark.heavy
+def test_terminal_window_runs_linux_shell_over_pty(boot, tmp_path):
+    r"""M11 T (#652) heavy exit gate (`gui-pty-heavy`) on `alpine-runtimes.ext4`.
+
+    Boots a 2 GiB KVM guest, opens a PTY terminal window, and drives it solely
+    through `ui invoke`, verifying every step via `ui tree`:
+    - ash: `echo $$`, `tty` -> `/dev/pts/N`;
+    - `bash -c 'stty size'` -> `24 80`;
+    - `vim`: insert a line, `:wq`, `cat` shows the line;
+    - `node -e 'console.log(6*7)'` -> `42`;
+    - `cargo new` + `cargo run` hello-world -> `Hello, world!`;
+    - `bash` (confirmed via `echo "BASH=$BASH_VERSION"` matching `^BASH=5\.`)
+      with `trap 'echo WINCH_FIRED' WINCH`: resize to 100x30, wait for a line
+      containing `WINCH_FIRED`, then run `echo marker` (exact `marker` line)
+      and `stty size` (`30 100`).
+    """
+    require_heavy_shard("test_terminal_window_runs_linux_shell_over_pty", _PTY_HEAVY_SHARD)
+    runtime_image = require_runtime_rootfs()
+    disk = copy_dev_rootfs(tmp_path, src=runtime_image, name="alpine-runtimes.ext4")
+    m: Machine | None = None
+    try:
+        m = boot_with_virtio_rng(
+            boot,
+            "qemutest",
+            memory="2048M",
+            extra=["-smp", "2"],
+            devices=Devices(blk_image=disk, rng=True),
+        )
+        m.expect(PROMPT, 120)
+        gui.start_desktop(m)
+
+        wid = _open_pty_terminal(m)
+        nid = _pty_node(m, wid)["id"]
+
+        # 1. ash: echo $$, tty -> /dev/pts/N
+        _wait_pty_line(m, wid, "ash prompt", lambda ls: any("#" in line for line in ls), 60)
+        _pty_send_line(m, nid, 'echo "PID=$$"')
+        pid_re = re.compile(r"^PID=[1-9]\d*$")
+        _wait_pty_line(m, wid, "ash pid", lambda ls: any(pid_re.fullmatch(line) for line in ls), 60)
+
+        _pty_send_line(m, nid, "tty")
+        pts_re = re.compile(r"^/dev/pts/\d+$")
+        _wait_pty_line(
+            m, wid, "pty slave path", lambda ls: any(pts_re.fullmatch(line) for line in ls), 60
+        )
+
+        # 2. bash -c 'stty size' -> 24 80
+        _pty_send_line(m, nid, "bash -c 'stty size'")
+        _wait_pty_line(m, wid, "bash stty size 24 80", lambda ls: "24 80" in ls, 60)
+
+        # 3. vim: insert a line, :wq, then cat shows the line
+        _pty_send_line(m, nid, "vim /root/m11_vim.txt && echo VIM_OK")
+        _wait_pty_line(m, wid, "vim screen", lambda ls: any(line == "~" for line in ls), 60)
+        _pty_key(m, nid, "i")
+        _pty_type(m, nid, "hello-from-vim")
+        _pty_key(m, nid, "Escape")
+        _pty_type(m, nid, ":wq")
+        _pty_key(m, nid, "Enter")
+        _wait_pty_line(m, wid, "vim exited cleanly", lambda ls: "VIM_OK" in ls, 60)
+        _pty_send_line(m, nid, "cat /root/m11_vim.txt")
+        _wait_pty_line(m, wid, "vim file contents", lambda ls: "hello-from-vim" in ls, 60)
+
+        # 4. node -e 'console.log(6*7)' -> 42
+        _pty_send_line(m, nid, "node -e 'console.log(6*7)'")
+        _wait_pty_line(m, wid, "node 42", lambda ls: "42" in ls, 180)
+
+        # 5. cargo new + cargo run on ext4 (never /tmp)
+        _pty_send_line(
+            m,
+            nid,
+            "mkdir -p /work-pty/tmp && export TMPDIR=/work-pty/tmp && "
+            "cd /work-pty && cargo new --vcs none hello_pty && cd hello_pty && cargo run",
+        )
+        _wait_pty_line(m, wid, "cargo run Hello, world!", lambda ls: "Hello, world!" in ls, 300)
+
+        # 6. bash SIGWINCH trap + resize 100x30 + echo marker + stty size 30 100
+        _pty_send_line(m, nid, "bash")
+        _pty_send_line(m, nid, 'echo "BASH=$BASH_VERSION"')
+        bash_re = re.compile(r"^BASH=5\.")
+        _wait_pty_line(
+            m, wid, "bash 5 ready", lambda ls: any(bash_re.match(line) for line in ls), 60
+        )
+        _pty_send_line(m, nid, "trap 'echo WINCH_FIRED' WINCH")
+        _pty_send_line(m, nid, "echo TRAP_SET")
+        _wait_pty_line(m, wid, "bash trap set", lambda ls: "TRAP_SET" in ls, 60)
+
+        got = gui.invoke(m, nid, "resize", "100x30", animating=True)
+        assert got.row is not None and got.row["id"] == nid, got
+        _wait_pty_line(
+            m,
+            wid,
+            "30 rows and WINCH_FIRED after resize",
+            lambda ls: (
+                len(ls) == 30
+                and "TRAP_SET" in ls
+                and any("WINCH_FIRED" in line for line in ls[ls.index("TRAP_SET") + 1 :])
+            ),
+            60,
+        )
+
+        _pty_send_line(m, nid, "echo marker")
+        _wait_pty_line(m, wid, "marker output", lambda ls: "marker" in ls, 60)
+
+        _pty_send_line(m, nid, "stty size")
+        _wait_pty_line(m, wid, "bash stty size 30 100", lambda ls: "30 100" in ls, 60)
+
+        root = gui.ui_tree(m, wid)[0]
+        assert run(m, f"ui invoke {root['id']} close", 30) == f"ui invoke: window {wid} closed\n"
+        gui.wait_for(
+            m,
+            f"PTY window {wid} closed",
+            lambda: [w["id"] for w in gui.windows(m)],
+            lambda ids: wid not in ids,
+            30,
+        )
+
+        assert run(m, "sync", 120) == "sync: ok\n"
+        m.send_line("exit")
+        assert m.wait_exit(30) == EXIT_SUCCESS
+        m.close()
+        m = None
+        e2fsck_check(disk)
+    finally:
+        if m is not None:
+            m.close()
+        disk.unlink(missing_ok=True)

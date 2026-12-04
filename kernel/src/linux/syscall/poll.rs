@@ -146,7 +146,7 @@ pub(crate) struct ConsoleStep {
 impl ConsoleStep {
     pub(crate) fn for_console(io: ConsoleIo, by_interrupt: bool) -> Option<Self> {
         match io {
-            ConsoleIo::Capture => None,
+            ConsoleIo::Capture | ConsoleIo::Pty(_) => None,
             ConsoleIo::Serial if by_interrupt => Some(Self { step_ns: SERIAL_SAFETY_STEP_NS, serial_irq_safety: true }),
             ConsoleIo::Serial | ConsoleIo::Vt(_) => Some(Self::REPOLL),
         }

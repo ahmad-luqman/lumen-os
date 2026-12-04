@@ -8008,15 +8008,15 @@ list says otherwise. Where a later lane extends an earlier lane's file, the
 earlier lane has merged first. Whichever PR of a pair merges second
 rebases:
 - **`kernel/src/linux/process.rs`** (T and S1, both wave 1):
-  - T adds `ConsoleIo::Pty`, and moves `vt_key_to_bytes` (`:3033`) out to
-    `lumen-term`;
+  - T adds `ConsoleIo::Pty`, and replaces `vt_key_to_bytes` with
+    `kbd_to_term_key` + `lumen_term::encode` (shared via `keyboard::key_opts`);
   - S1 adds the `Process` credential fields.
   - S2 adds `mnt_ns` and X adds the per-process counters (both wave 2; X
     merges first, S2 rebases); S3 adds `net_ns` and `budget`.
 - **`kernel/src/vfs/devpts.rs` and `kernel/src/tty.rs`** (T and S1, wave 1):
-  T makes `allocate_master` `pub(crate)` (`devpts.rs:153`) and moves the
-  `tty.rs:974` key wrapper out; S1 sets a slave's owner at allocation and
-  adds the `TIOCSCTTY` steal check (`tty.rs:635`). T merges first.
+  T adds `devpts::allocate_pty` and `devpts::pty_slave_file` (`devpts.rs`) and
+  moves the `tty.rs` key wrapper out; S1 sets a slave's owner at allocation and
+  adds the `TIOCSCTTY` steal check (`tty.rs`). T merges first.
 - **`kernel/src/mm/user_vm.rs` and `kernel/src/arch/x86_64/idt.rs`:** X
   (wave 2) gives `FaultResult::Resolved` its outcome; N1 (wave 3) adds
   `FaultResult::Retry`, the write-protect pass and the gate's try-enter;
@@ -8146,17 +8146,26 @@ they are.
   is `/bin/sh -l`.
 - There is also a launcher entry, "Linux terminal", shown when an ext4 root
   is mounted.
-- The session leader is made through the `Tty::acquire` path's public
-  wrapper (it is private today and takes the locked `TtyInner`,
-  `tty.rs:215`).
 - The window opens at 80×24, the kernel-shell window's grid.
-- **The pair.** It allocates a pair with `devpts::allocate_master()` (made
-  `pub(crate)`). It opens the slave as fds 0, 1 and 2 of a new Linux process.
+- **The pair.** It allocates a locked pair with `devpts::allocate_pty()`, opens
+  the slave via `devpts::pty_slave_file` (the kernel-only opener of a locked
+  slave) as fds 0, 1 and 2 of a new Linux process, and keeps the slave locked
+  until the child has acquired it.
 - **The process.** The process is a session leader (`setsid` done in the
-  kernel before exec), with the slave as its controlling tty
-  (`Tty::acquire`).
+  kernel before exec), acquires the slave as its controlling tty
+  (`Tty::acquire_leader`, failing the spawn cleanly on error rather than
+  panicking) and then unlocks the slave (`Tty::unlock_slave`). Its session id
+  is pinned by a `PidRef` taken before `spawn_elf_process` returns. The child
+  inherits the spawning caller's credentials and `no_new_privs` before
+  acquiring the tty or entering userspace; the slave is owned by that caller's
+  fsuid (gid 5), so the leader can reopen its `/dev/pts/N` path.
 - **The spawn.** The kernel-side spawn is a new `ConsoleIo::Pty(Arc<Tty>)`.
-  Its stdio files are ordinary `TtyEnd` slave descriptions. Nothing else
+  Its stdio files are ordinary `TtyEnd` slave descriptions, and opening
+  `/dev/console` from a PTY session answers `ENXIO` (**Lumen departs:** Linux's
+  `ENODEV` in `tty_io.c:1942` is for a missing console driver; Lumen has a
+  console, just not for this session). Residual `/dev/console` reads/writes on
+  an `SCM_RIGHTS`-passed fd from a PTY session answer `EIO`. `TERM` stays
+  `vt100` in M11 (`PATH=/usr/local/bin:/bin:/usr/bin`, `HOME=/`). Nothing else
   about the process differs from `linux`'s.
 - `TIOCSWINSZ` is set to the grid before the process starts, so `stty size`
   is right from the first prompt.
@@ -8172,19 +8181,29 @@ they are.
   `Shared::term`, and written to the master after it is released.
 
 **Input.**
-- Keys go through `vt_key_to_bytes`, the encoder the virtual consoles
-  already use.
-- It moves into `lumen-term`, so a host test can pin it, together with its
-  `tty.rs:974` wrapper (the VT's Enter and Backspace overrides). Its output
-  buffer grows from 4 bytes to 8, so `ESC[15~` (F5) fits.
+- Keys go through `kbd_to_term_key` + `lumen_term::encode` (with
+  `keyboard::key_opts(mode, app_cursor)` carrying the layout's AltGr flag on
+  all four VT and PTY paths), replacing the old `vt_key_to_bytes` helper and
+  `tty.rs` Enter/Backspace wrapper. Its output buffer grows from 4 bytes to 8,
+  so `ESC[15~` (F5) fits.
 - T adds the application cursor-key mode. `lumen-term` tracks DECCKM
-  (`ESC[?1h`/`ESC[?1l`). While it is set, arrows send `ESC O A` instead of
-  `ESC [ A`, as xterm does; vim and less set it. The virtual consoles get the
-  same mode, since they share the encoder.
+  (`ESC[?1h`/`ESC[?1l`). While it is set, arrows (and Home/End) send `ESC O …`
+  instead of `ESC [ …`, as xterm does; vim and less set it. The virtual
+  consoles get the same mode, since they share the encoder (note: VT consoles
+  never answer DSR/DA queries; only PTY windows drain and write back DSR/DA
+  replies).
 - **Writes to the master never block.** Bytes that don't fit wait in a
-  pending buffer (at most 4 KiB; past that, keys are dropped and counted, as
-  `Shared::give` does today). That way, a program that stops reading can't
-  hang the window.
+  pending buffer (at most 4 KiB; each key or reply is queued all-or-nothing so
+  no partial escape sequence is ever queued, `type` text is cut only at a UTF-8
+  boundary, and drops are counted — the first drop of any kind warns once per
+  window, `ui invoke` `type`/`key` also answer `Failed` when anything is
+  dropped or the master has hung up, and the close log names dropped key bytes
+  and reply bytes separately). AltGr compositions on ISO layouts (including
+  ASCII symbols like `@ { [ \ | ~` on `de`) get no `ESC` prefix; Ctrl+Left Alt
+  counts as AltGr only when the decoder confirms the AltGr layer produced the
+  character (`KeyEvent::altgr_composed`), while Left Alt (and Right Alt on
+  layouts without AltGr such as `us`) stay Meta. That way, a program that stops
+  reading can't hang the window.
 
 **Window size.**
 - PTY windows keep a `Size {cols, rows}` in the window's `Shared`, in place
@@ -8203,17 +8222,24 @@ they are.
   group, which here is a kernel window with no group.
 
 **Close.**
-- Closing the window closes the master. The tty's existing hang-up
-  (`Tty::close(master)`, `tty.rs:192`) sends `SIGHUP` and `SIGCONT` to the
-  session leader, as Linux's `pty_close` → `tty_vhangup` does.
-- If the session is still running, the window's owner waits 2 s for the
-  session leader to exit, then sends `SIGKILL` to the session, then exits.
+- Closing the window marks `Shared::closed` immediately (so `term text` and
+  `term size` stop finding it and any pending resize waiter wakes with
+  `"window closed"`), unsubscribes the poll guard, closes the master, and
+  drops the window handle so the window leaves the desktop immediately.
+- `Tty::close(master)` saves the foreground group on the session leader as
+  `tty_old_pgrp` before disassociating, and sends `SIGHUP` and `SIGCONT` to
+  the session leader (`tty_jobctrl.c:221-225`). When the leader later exits
+  with no controlling tty, `take_current` sends `SIGHUP` + `SIGCONT` to that
+  saved `tty_old_pgrp` (`disassociate_ctty(1)`, `tty_jobctrl.c:287-300`).
+- After master close, the owner waits up to 2 s for the pinned session (`sid`)
+  to empty (skipped immediately if already empty), then runs one
+  `signal_session(sid, KILL)` pass under one `PROCS` hold and waits for the
+  session to empty (`link_child` refuses `clone`/`fork` while a fatal signal is
+  pending under `PROCS`), regardless of whether the leader had already exited.
 - If the session leader exits first, the window prints `[process exited
   with status N]` and stays open until it is closed.
 
-**Automation.** Today terminal windows publish no nodes (`termwin.rs:263`
-refuses every request). T gives both kinds of terminal window one child
-node:
+**Automation.** Both kinds of terminal window publish one child node:
 - **Node:** role `terminal`, name `text`.
 - **Value:** the visible grid's text, with rows joined by `\n` and trailing
   spaces trimmed, at most 64 KiB.
@@ -8237,11 +8263,11 @@ window's tree to be its root row alone change in this PR.
   not a toolchain bump.
 
 **Locks.**
-- `Shared::term`, `Shared::keys` and `OPEN` stay leaves: nothing is taken or
-  allocated under them.
-- The owner thread reads and writes the master with no termwin lock held. So
-  `Tty::lock` (9a) is never taken under a termwin lock, nor a termwin lock
-  under 9a.
+- `Shared::term`, `Shared::keys`, `Shared::resize_req` and `OPEN` stay leaves:
+  nothing is taken or allocated under them.
+- The owner thread reads and writes the master with no termwin or desktop
+  `SpinLock` held, so `Tty::lock` (9a) is never taken under any termwin or
+  desktop `SpinLock`, nor any termwin lock under 9a.
 
 **Log lines** (added to `klog.py`):
 - `INFO  termwin: pty window N runs pid P (comm) on /dev/pts/K`
@@ -8259,18 +8285,21 @@ window's tree to be its root row alone change in this PR.
     - `vim`: insert a line, `:wq`, then `cat` shows the line;
     - `node -e 'console.log(6*7)'`;
     - `cargo new`, then `cargo run`, of a hello-world that prints its text.
-  - In `bash` (whose readline runs the trap), it sets `trap 'echo W'
-    WINCH`, resizes to 100×30, and runs `echo marker`. It checks that
-    `stty size` prints `30 100`, and that a `W` line appears before the
-    output line that is exactly `marker`.
+  - In `bash` (confirmed with `echo "BASH=$BASH_VERSION"` matching `^BASH=5\.`;
+    readline runs the trap), it sets `trap 'echo WINCH_FIRED' WINCH`, resizes
+    to 100×30, waits for a line containing `WINCH_FIRED` (the prompt may
+    precede it), then runs `echo marker` (exact `marker` line) and `stty size`
+    (`30 100`).
 - **Non-heavy:** `scenario:test_gui::test_pty_window_runs_ash_and_resizes`
   on the developer image. It covers ash, `stty size`, the resize, an `exit`
   that prints the exit line and leaves the window open, and closing it.
   - **The resize** is checked with the probe `m11_winch` (staged by T),
     run in the foreground: busybox's line editor swallows ash's own `WINCH`
     trap at the prompt. The probe prints `W <n> <rows> <cols>` on each
-    `SIGWINCH`. None appears before the resize, and after it one with
-    n ≥ 1 and `30 100`.
+    `SIGWINCH`. It blocks `SIGWINCH` while checking and reporting the counter,
+    then atomically unblocks it during `ppoll` so a resize between the check
+    and the wait cannot be missed. None appears before the resize, and after
+    it one with n ≥ 1 and `30 100`.
 - **Host tests:** `cargo:lumen-term` covers the key encoder (normal and
   application cursor modes, Ctrl and Alt, F1–F12) and the DSR and DA
   replies.
@@ -16206,10 +16235,12 @@ from what they compare.
 | a window's lock | its committed surface, its event queue, its flags, its toolkit's published tree | 16 rows of a commit or a blit, one queue operation, putting a tree in place, copying a tree for `ui tree` or scanning it for a node |
 | a `ui invoke` reply's lock (`ui::ReplyCell`, #156) | the reply's state | one transition (a leaf: taken under its wait queue's lock by the asker's wake-up check, and never held across a wake) |
 | `vt::CUT` | the cut | a read or a write (a leaf) |
-| `termwin::OPEN` (#155) | the terminal windows open, weakly, for `term text <window>` | a push or a look-up (a leaf) |
-| a terminal window's grid (#155) | its `Terminal` | a write of the shell's output, a drawing of what changed, a copy of its cells (a leaf: nothing taken or allocated under it) |
-| a terminal window's keys (#155) | the keys for its shell (at most 128) | a push or a pop (a leaf) |
+| `termwin::OPEN` (#155, #652) | the terminal windows open, weakly, for `term text <window>` and `term size <window>` | a push or a look-up (a leaf) |
+| a terminal window's grid (`Shared::term`, #155, #652) | its `Terminal` | a write of shell or PTY output, `apply_resize`'s pre-allocated buffer swap, a drawing of what changed, a copy of its cells (a leaf: nothing taken or allocated under it) |
+| a terminal window's keys (`Shared::keys`, #155) | the keys for its shell (at most 128) | a push or a pop (a leaf) |
 | a terminal window's `key_wait` | the shell waiting for a key | a wait or a wake (its predicate takes the keys' lock) |
+| a terminal window's `resize_req` (`Shared::resize_req`, #652) | one pending `term size` request for a PTY owner | a store or a take (a leaf: never held across `apply_pty_resize` or `Tty::lock`) |
+| a resize reply's lock (`ResizeReply`, #652) | the `Option<Result<(), String>>` reply slot and its `WaitQueue` | storing/taking the reply (a leaf: never held across `wake_all`; the waiter's predicate takes it under the wait queue's lock) |
 | `desktop::BOOT_WALLPAPER` | the embedded wallpaper's decode, once done (#154) | a read or a write of two `Arc`s (a leaf: nothing allocated or freed under it) |
 | `desktop::DONE`'s wait-queue lock | the threads waiting for an answer, for the compositor to catch up, or for a window `ui invoke <root> close` closes (`close_window`) | a wake, or a wait's predicate, which takes `COMPOSITOR` (so this lock comes before it, and no wake is made holding `COMPOSITOR`) |
 | `term`'s screen lock | the terminals; and each row the compositor presents | one row of a present: at most 800 holds for a full present |
@@ -16450,16 +16481,20 @@ step lower each pair: `desktop::open_window_at`). `kernel/src/termwin.rs`.
   and the owner's join until it returns (not tested).
 - `term text <window>` prints a terminal window's rows as `term text` does
   the screen's (the harness's `screen.read_window`/`expect_window`).
-- **M11 (T) changes this:** every terminal window gets one child node, role
-  `terminal`, and PTY windows can be resized (section 8's "T: terminal
-  windows on real PTYs"). Until T merges:
-- **Requests:** a terminal window has no toolkit and publishes no nodes, so
-  `ui invoke` reaches only its root (the compositor answers `focus`;
-  `close` comes as `WindowEvent::Close`); a request that still reaches its
-  owner is answered "no node" (`ui::refuse`, as the demo windows do),
-  never dropped.
+- **M11 (T, #652):** PTY windows (section 8 T) differ in threads (one `terminal`
+  owner plus a Linux session leader rather than `term-shell`), busy (they start
+  not busy and never call `set_busy`, so unfocused PTY windows settle), keys
+  (encoded through `lumen_term::encode` + `keyboard::key_opts` instead of
+  `Key::from_press`), and close (master hangup + 2 s grace + `SIGKILL` of the
+  pinned session, per section 8). Both kernel-shell and PTY terminal windows
+  publish one child node (role `terminal`, name `text`, value the visible rows
+  joined by `\n`, ≤ 64 KiB) supporting `type`, `key`, `resize` (PTY windows
+  only) and `focus`; requests naming any other node id are answered `no node`,
+  never dropped. PTY windows resize via `term size <window> <cols> <rows>` or
+  `ui invoke <node> resize <cols>x<rows>` (client area → grid → `TIOCSWINSZ`).
 - Not yet: the mouse in a terminal window (pointer events are ignored),
-  theme colours, resizing. Not tested: a failed spawn of either thread.
+  theme colours, interactive drag-resizing. Not tested: a failed spawn of
+  either thread, or `set_winsize` ordering relative to `WindowHandle::resize`.
 
 Tests: `scenario:test_gui::test_terminal_window_runs_shell` (two windows,
 focus by clicking; `echo hello` typed lands in the second only, by `term
@@ -16475,10 +16510,19 @@ KiB, `desktop check` 0 and 0),
 `scenario:test_gui::test_a_terminal_window_scrolls`,
 `scenario:test_gui::test_terminal_is_refused_unless_the_desktop_is_shown`,
 `scenario:test_gui::test_a_terminal_window_refuses_screenshot_and_keeps_its_colours`
-(and a theme switch), `cargo:lumen-term` (the renderer), `cargo:lumen-gfx`
-(`Surface::move_rows`), `cargo:lumen-shell` (`Key::Closed`,
-`Key::interrupts`), `harness:test_screen_text::*`,
-`ktest:lumen_kernel::termwin::*`,
+(and a theme switch), `scenario:test_gui::test_pty_window_runs_ash_and_resizes`
+(PR-tier PTY gate: Launcher entry, ash, real keyboard typing, `m11_winch` +
+`term size`/`resize`, DECCKM, unfocused wake/exit, session kill on close),
+`scenario:test_gui::test_terminal_window_runs_linux_shell_over_pty` (heavy PTY
+gate: ash, bash, vim, node, cargo, bash WINCH trap), `cargo:lumen-term` (the
+renderer, key encoder, DSR/DA replies, `join_rows_capped`), `cargo:lumen-gfx`
+(`Surface::move_rows`), `cargo:lumen-input` (`Mods`, `altgr_composed`),
+`cargo:lumen-shell` (`Key::Closed`, `Key::interrupts`, `Key::from_term_key`),
+`harness:test_screen_text::*`, `ktest:lumen_kernel::termwin::*`,
+`ktest:lumen_kernel::tty::pty_master_close_saves_tty_old_pgrp_for_leader_exit`,
+`ktest:lumen_kernel::tty::pty_master_isig_flush_keeps_following_chunk_bytes`,
+`ktest:lumen_kernel::tty::dev_console_open_from_pty_session_returns_enxio`,
+`ktest:lumen_kernel::keyboard::key_opts_reflects_layout_altgr_flag`,
 `ktest:lumen_kernel::desktop::wait_event_until_ends_at_its_deadline_or_a_wake`,
 `ktest:lumen_kernel::desktop::settled_waits_for_a_busy_or_woken_window`,
 `ktest:lumen_kernel::term::a_terminal_window_s_commands_get_no_canvas`,
@@ -16503,8 +16547,8 @@ pub struct AutomationNode {     // fields private; one constructor per role
 }
 pub struct NodeId(NonZeroU64);  // private; NodeId::fresh(), NodeId::get()
 pub enum Value { Text(String), Checked(bool), Selected(Option<usize>) }
-pub enum Action { Press, SetValue(String), Select, Focus, Close, Minimize, Restore }
-pub enum ActionKind { Press, SetValue, Select, Focus, Close, Minimize, Restore }
+pub enum Action { Press, SetValue(String), Select, Focus, Close, Minimize, Restore, Type(String), Key(String), Resize { cols: u16, rows: u16 } }
+pub enum ActionKind { Press, SetValue, Select, Focus, Close, Minimize, Restore, Type, Key, Resize }
 impl Role { pub fn actions(self) -> &'static [ActionKind]; }
 ```
 
@@ -16515,8 +16559,9 @@ impl Role { pub fn actions(self) -> &'static [ActionKind]; }
   the raw number (`NodeId::get()`): `ui invoke 12 press` looks up 12, and
   text never becomes a `NodeId`; an id kept after its window closed names
   nothing. The compositor owns each window's root node (role `window`,
-  name the title); a toolkit window's widgets hang under it, and a window
-  without a toolkit (a terminal, a demo) has the root alone. Window ids
+  name the title); a toolkit window's widgets hang under it, a terminal window
+  publishes one `terminal` child node, and a window without a toolkit (a demo)
+  has the root alone. Window ids
   are a separate count.
 - **Roles** (a host test checks each role's value kind, actions and the
   state flags it may carry; a new role is added here first). A role's
@@ -16551,8 +16596,9 @@ impl Role { pub fn actions(self) -> &'static [ActionKind]; }
   checks `press` and a click give the same state, and that every action a
   widget's role lists reaches a handler). Errors change nothing. The
   asker's own come first: no desktop, a node that doesn't exist (or whose
-  window closed), wrong arguments (`set_value` takes one, the others
-  none), an action a window's root doesn't take, "window <id> busy" (its
+  window closed), wrong arguments (`set_value`, `type`, `key` and `resize`
+  take one, the others none), an action a window's root doesn't take, "window
+  <id> busy" (its
   queue is full) and "window <id> closed". The owner's: an action its
   role doesn't list, a `disabled` node, and a node it no longer has. An
   action that ran and then lost its node answers that it ran (`ran; node

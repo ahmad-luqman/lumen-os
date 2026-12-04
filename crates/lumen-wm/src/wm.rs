@@ -566,6 +566,26 @@ impl Wm {
         Some(out)
     }
 
+    /// Resizes window `id`'s client area to `client_w` by `client_h`, keeping
+    /// its frame corner clamped so the title bar stays reachable, and
+    /// damaging both the old and new frames. `None` if it isn't open, or is
+    /// a panel.
+    #[must_use = "its damage must be repainted and its deliveries queued"]
+    pub fn resize(&mut self, id: WindowId, client_w: u32, client_h: u32) -> Option<Outcome> {
+        let at = self.windows.iter().position(|w| w.id == id && !w.panel)?;
+        let mut out = Outcome::default();
+        let old = self.windows[at].frame;
+        let (fw, _) = self.metrics.frame_size(client_w, client_h);
+        let (x, y) = self.clamp(fw, old.x(), old.y());
+        let new = self.metrics.frame_for(x, y, client_w, client_h);
+        if new != old {
+            self.windows[at].frame = new;
+            out.damage.add(old);
+            out.damage.add(new);
+        }
+        Some(out)
+    }
+
     /// Input was interrupted (see [`Interruption`]).
     ///
     /// - **A pause:** the focused window is told `FocusLost`, and the drag

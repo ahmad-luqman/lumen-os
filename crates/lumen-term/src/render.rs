@@ -54,6 +54,16 @@ impl Renderer {
         Renderer { cols, rows, shadow: vec![Cell::BLANK; cols * rows], cursor_drawn: None, cells_drawn: 0 }
     }
 
+    /// Resize the renderer's shadow to `cols` x `rows` (assuming the resized
+    /// target was cleared to blank cells).
+    pub fn resize(&mut self, cols: usize, rows: usize) {
+        self.cols = cols;
+        self.rows = rows;
+        self.shadow.clear();
+        self.shadow.resize(cols * rows, Cell::BLANK);
+        self.cursor_drawn = None;
+    }
+
     /// Cells drawn so far.
     pub fn cells_drawn(&self) -> u64 {
         self.cells_drawn

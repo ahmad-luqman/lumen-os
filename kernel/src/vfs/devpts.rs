@@ -106,15 +106,19 @@ pub(crate) fn open(file: KernelFile, flags: OpenFlags) -> Result<KernelFile, u32
             if tty.is_console() {
                 return console_file(file, tty);
             }
-            let inode = SLAVES.lock()[tty.number as usize]
-                .as_ref()
-                .filter(|node| node.tty.as_ref().is_some_and(|held| Arc::ptr_eq(held, &tty)))
-                .cloned()
-                .ok_or(errno::ENXIO)?;
+            let inode = slave_inode(&tty)?;
             (inode, tty, false)
         }
         Some(super::devfs::TerminalOpen::Console) => {
-            let Some(tty) = process::try_current_io().and_then(crate::tty::console) else {
+            let Some(io) = process::try_current_io() else {
+                return Ok(file);
+            };
+            // A PTY session has no physical console; reject `/dev/console`
+            // with ENXIO instead of silently dropping writes or returning EOF.
+            if matches!(io, process::ConsoleIo::Pty(_)) {
+                return Err(errno::ENXIO);
+            }
+            let Some(tty) = crate::tty::console(&io) else {
                 return Ok(file);
             };
             return console_file(file, tty);
@@ -148,6 +152,34 @@ pub(crate) fn console_file(file: KernelFile, tty: Arc<Tty>) -> Result<KernelFile
     let end = TtyEnd::new(tty, false);
     KernelFile::new_tty_end(Arc::clone(file.inode()), Arc::clone(&file.path), flags, end)
         .map_err(|error| error.to_errno())
+}
+
+fn slave_inode(tty: &Arc<Tty>) -> Result<Arc<dyn VfsInode>, u32> {
+    let inode: Arc<PtyInode> = SLAVES.lock()[tty.number as usize]
+        .as_ref()
+        .filter(|node| node.tty.as_ref().is_some_and(|held| Arc::ptr_eq(held, tty)))
+        .cloned()
+        .ok_or(errno::ENXIO)?;
+    Ok(inode)
+}
+
+/// Open one ordinary `TtyEnd` slave description for `tty` (path `/dev/pts/<n>`)
+/// on behalf of a kernel-spawned PTY session leader, before the slave is
+/// unlocked and without acquiring a controlling tty (the leader acquires it
+/// explicitly via `Tty::acquire_leader` and then unlocks the slave).
+pub(crate) fn pty_slave_file(tty: &Arc<Tty>, flags: OpenFlags) -> Result<KernelFile, u32> {
+    let inode = slave_inode(tty)?;
+    tty.open_slave_kernel()?;
+    let path: Arc<[u8]> = alloc::format!("/dev/pts/{}", tty.number).into_bytes().into();
+    let end = TtyEnd::new(Arc::clone(tty), false);
+    KernelFile::new_tty_end(inode, path, flags, end).map_err(|error| error.to_errno())
+}
+
+/// Allocate a fresh locked PTY pair and register its slave under `/dev/pts/<n>`,
+/// returning only the shared [`Tty`] for kernel-owned masters (e.g. PTY windows).
+pub(crate) fn allocate_pty() -> Result<Arc<Tty>, u32> {
+    let (_master, tty) = allocate_master()?;
+    Ok(tty)
 }
 
 fn allocate_master() -> Result<(Arc<PtyInode>, Arc<Tty>), u32> {

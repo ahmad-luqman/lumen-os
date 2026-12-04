@@ -160,7 +160,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `arch/x86_64/`: GDT/TSS (per CPU), IDT (`TLB_SHOOTDOWN` on vector `0x3e`, #376; M6's deferred `#DB` handling, `DEFERRED_LSTAR_DB`/`DEFERRED_STUB_DB`), entry
   stubs and the vector map, `percpu.rs` (GS base, CPU index, `loaded_space`, #376, `DebugTrap` pending debug traps, #384), `irq.rs` (nested interrupt disable),
   `syscall.rs` (`SyscallFrame`, `SyscallReturn`, `unwind_to_kernel`), `fpu.rs` (M6's `FpuMode`, `UserFpuState`; `install_signal`, `signal_xfeature_layout`, #384; `CR0_AM` set at boot on every CPU so ring-3 `RFLAGS.AC` raises `#AC`, #599),
-  local and I/O APIC, 8259 and PIT registers, serial, IST stacks. `user.rs`: ring-3 entry/exit (`run_elf_process`, `UserExit`, `UserFault`), fault-safe copies (`copy_from_user`, `copy_to_user`, `copy_to_user_partial`, `copy_cstr_from_user`, `.lumen_fixup`), non-faulting futex atomics (`read_u32_nofault`, `cmpxchg_u32`, `fault_in_writable`, `.lumen_fixup_nofault`, #373, #383), `handle_user_exception` and `dispatch_syscall`. `crash.rs`: crash
+  local and I/O APIC, 8259 and PIT registers, serial, IST stacks. `user.rs`: ring-3 entry/exit (`run_elf_process`, `spawn_elf_process`/`SpawnedElf` with `SpawnHooks` and retained `PidRef` (#652), `UserExit`/`UserExit::status`, `UserFault`), fault-safe copies (`copy_from_user`, `copy_to_user`, `copy_to_user_partial`, `copy_cstr_from_user`, `.lumen_fixup`), non-faulting futex atomics (`read_u32_nofault`, `cmpxchg_u32`, `fault_in_writable`, `.lumen_fixup_nofault`, #373, #383), `handle_user_exception` and `dispatch_syscall`. `crash.rs`: crash
   reporter. `ktest.rs`: test runner (`lumen.ktest=` runs only the tests with given name prefixes);
   #459's `smoltcp_links_and_echoes_over_loopback` checks IPv4/IPv6 TCP
   handshakes and tagged replies, retained unconditionally for the audit.
@@ -188,6 +188,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `desktop.rs`: the desktop (#153): the `compositor` thread (the back buffer, damage-only presents, the
   pointer drawn on the screen only, both input rings through `lumen_wm::Wm`, the cut), windows
   (`open_window`, `open_window_at`, `WindowHandle`: an owner's surface and a committed one, `commit`,
+  `resize` (#652: allocates fresh surfaces outside locks and swaps atomically with `Wm::resize`),
   `next_event`/`wait_event`/`wait_event_until`, a `Waker` for another thread, `Desktop::without_screen` for the
   ktests; `publish`: a toolkit's tree), each window's root node, the two demo windows, panels
   (#157: `open_panel`, the taskbar: frameless, in front, never focused, left out of `windows`), minimized
@@ -207,11 +208,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Theme` it is handed (`with_palette`: `taskbar_palette`, #157), its text `font::Text`, `refresh` committing
   only the damaged widgets), `ui invoke`'s `Request` (its reply slot; `start` gives the
   `Started` that answers; either answers for itself if dropped; a `RequestSlot`, a window's one
-  request slot, freed before its asker is woken, #207; `Answer::OwnerEnded`), Counter's owner, and `ui tree`/`ui invoke`. `termwin.rs`: terminal windows (#155): `terminal` opens one, its
-  owner thread (`terminal`: draws the grid, hands keys over, blinks the focused one's cursor) and its shell
-  (`term-shell`, `shell::run_in_window` on a closable console), joined on close; `term text <window>`.
+  request slot, freed before its asker is woken, #207; `Answer::OwnerEnded`), Counter's owner, and `ui tree`/`ui invoke`. `termwin.rs`: terminal windows (#155, #652): `terminal` opens a kernel-shell window (`term-shell`, `shell::run_in_window` on a closable console), and `terminal linux [cmd args...]` (default `/bin/sh -l`) opens a PTY terminal window (`open_pty`, `pty_owner`) over `/dev/pts/N` (`ConsoleIo::Pty`, `PreparedPty`, non-blocking master I/O with an all-or-nothing 4 KiB `PendingInput` cap, DSR/DA replies drained outside locks, `term size <window> <cols> <rows>` resizing client area -> grid -> `TIOCSWINSZ`, `[process exited with status N]` kept open on child exit; on close, marks closed immediately, closes master, waits up to 2 s for the pinned session to empty, then repeats `SIGKILL` across the whole session); both share `Input`/`View` and publish a `terminal` automation child node (`type`, `key`, `resize`, `focus`); `term text <window>`.
   `taskbar.rs`: the desktop shell's taskbar (#157): a panel along the bottom, its `Launcher` menu
-  (Terminal, Mandelbrot, Life, Counter, then the bundled apps granting `desktop`, #206;
+  (Terminal, Linux terminal when `vfs::has_ext4_root()` (#652), Mandelbrot, Life, Counter, then the bundled apps granting `desktop`, #206;
   Life starting the Life app, which is left out of those, `LIFE_APP`, #202; refused while
   paused, a failure answered `Then::Failed`), a
   button per window, the `Clock` (the RTC polled without animating, `rtc::now_quiet`, its last reading kept
@@ -416,10 +415,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `keyboard.rs`: the PS/2 keyboard (8042 init, IRQ 1, `pc-keyboard`
   decoding through `lumen_input::KeyDecoder`, each key event into
   `input::KEYS`, `lumen.keymap=`); `arch/x86_64/i8042.rs` its ports.
-  `tty.rs` (M8, #388, #389): terminal line disciplines (`Tty` over
+  `tty.rs` (M8, #388, #389; M11, #652): terminal line disciplines (`Tty` over
   `lumen_tty::LineDiscipline`, Lock 9a `SleepMutex`, readiness through
-  `KernelPollHead`, `read`/`write`/`ioctl`/`poll`, job control and
-  `leader_exit`), console tty instances (`tty::init`, `tty::console`) and
+  `KernelPollHead`, `read`/`write`/`ioctl`/`poll`, job control, `leader_exit`
+  and Linux `tty_old_pgrp` preservation across master hangup, plus kernel PTY
+  master helpers `set_winsize`/`set_size`/`winsize`, `read_master_nonblock`,
+  `write_master_nonblock`, `acquire_leader`, `unlock_slave`, `open_slave_kernel`,
+  `subscribe_poll`), console tty instances (`tty::init`, `tty::console`) and
   `ConsoleSession` (exclusive `tty-serial`/`tty-vt1..4` input threads for
   running Linux root processes, #389).
   `time.rs`: TSC and LAPIC timer calibration (judged by each clock's
@@ -611,10 +613,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `DevKind::MountDir`, the fixed `pts` and `shm` directories other
   filesystems mount over, #433; `random_poll_mask` and RNG seeding wait queue
   subscription, #547; random-device poll/select and epoll ktests),
-  `vfs/devpts.rs` (M8, #388, #389: `/dev/pts` filesystem `Devpts` on dev
-  0:5, `PTY_MAX` = 256, `TtyEnd` open-description lifetime, `open`
-  allocating PTY pairs on `/dev/ptmx` and resolving `/dev/tty` and
-  `/dev/console`, `console_file`),
+  `vfs/devpts.rs` (M8, #388, #389; M11, #652: `/dev/pts` filesystem `Devpts` on
+  dev 0:5, `PTY_MAX` = 256, `TtyEnd` open-description lifetime, `open`
+  allocating PTY pairs on `/dev/ptmx`, resolving `/dev/tty`, rejecting
+  `/dev/console` with `ENXIO` for `ConsoleIo::Pty`, `console_file`,
+  `pty_slave_file` kernel opener for locked slaves, and `allocate_pty`),
   `vfs/anon.rs` (M9 B0, #471; M10 C1, #601: unmounted anonymous inodes on `ANON_DEV` `0:9`
   with shared `ANON_INO`, `InodeType::Anon` giving `st_mode == 0600` with no
   `S_IFMT` bits, and `AnonKind`/`AnonInode`/`new_inode` naming
@@ -709,14 +712,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `AddressSpace::from_images_with_stack`; `ExecError` and `to_errno`, each
   read naming its file);
   `linux/process.rs` processes and threads (#372, #379, #380, #381, #382,
-  #384, #385, #387, #388, #389, #391), with child modules enforcing owner
-  privacy: `Process` (a thread group: pid, `mm`, `files`, `fs`, `signal`,
+  #384, #385, #387, #388, #389, #391, #652), with child modules enforcing owner
+  privacy: `Process` (a thread group: pid, `mm`, `files`, `fs`, `signal`
+  (including `ctty` and `tty_old_pgrp`),
   `exe_path`, `groups` (`Groups(Arc<[u32]>)` with `Deref<[u32]>`, immutable
   ascending-sorted supplementary gids refcount-bumped on read and shared on
-  fork, kept on exec, #598), console state, `exit`, each written only through
+  fork, kept on exec, #598), console state (`ConsoleIo::Pty`, `kbd_to_term_key`
+  replacing `vt_key_to_bytes`), `exit`, each written only through
   its owner methods such as `record_exit`; `exited_leader_comm` (#629) and
   `exited_leader_pdeath` (`AtomicU32` with `Option<Signal>` accessors, #628)
-  preserve an exited leader's comm and pdeathsig while siblings live),
+  preserve an exited leader's comm and pdeathsig while siblings live; session
+  cleanup helpers `retain_pid`, `session_has_live_members`, `signal_session`),
   `UserThread` (a tid, its process,
   `clear_child_tid`, robust list, `pdeath_signal` (`AtomicU32` with `Option<Signal>` accessors) and `exiting` flag (#628); held in the scheduler thread's
   `UserThreadState::linux`, so a syscall finds it lock-free through
@@ -1275,7 +1281,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   minimize/restore and panels (#157: `open_panel`, frameless, kept in front, never
   focused, its rows reserved),
   `Wm` (stacking, focus: a click focuses and raises, closing the focused
-  one focuses the front one; hit testing; a left drag from a title bar
+  one focuses the front one; `resize` (#652: updates a window's client bounds and damages old and new frames); hit testing; a left drag from a title bar
   clamped to keep a strip on the screen; the implicit grab of a client
   press, until its last button is up, it loses the focus or input is
   interrupted; close-box clicks on a left release; `interrupt` (a pause,
@@ -1302,7 +1308,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `paint_in`); layout,
   hit testing, dispatch, painting through a `Text` trait, `FixedText` for
   tests), every widget an automation node (`NodeId` from one counter,
-  `Role` with its actions, value kind and flags, `Value`, `Action`,
+  `Role` with its actions, value kind and flags (incl. `Role::Terminal` and `Action::{Type, Key, Resize}`, #652), `Value`, `Action`,
   `StateFlags`, `AutomationNode`), `Ui::invoke` through the click's own
   handler, `App` (`ui_mut`, `apply`, `paint_over` handed an `Over`: surface, text, palette, the rects
   repainted; `take_drawn`: the app's own damage), `serve` (a request run on an app, what to answer)
@@ -1325,8 +1331,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `kbd`'s `presses` and `held`), and the desktop's input (#151): numbered
   event rings (`Ring`, `Seq`, `InputDevice`, a `Reader` counting what it
   missed), `PointerEvent` (with `AfterOverrun` marking frames that may
-  follow a loss at the device), `KeyEvent`/`KeyAction`/`Mods` from set 1
-  bytes (`KeyDecoder` over `pc-keyboard`: one press per key, agreeing with
+  follow a loss at the device), `KeyEvent` (with `altgr_composed` marking
+  AltGr-layer compositions)/`KeyAction`/`Mods` (`is_lalt`, `is_ralt`,
+  `with_ralt`) from set 1 bytes (`KeyDecoder` over `pc-keyboard`, incl.
+  `new_with_probe`: one press per key, agreeing with
   `Presses` wherever pc-keyboard refuses no byte, one listed exception;
   `AfterDrop` marks the first event decoded from bytes queued after a
   drop, maybe late, never early; `MarksLoss`/`Read::gap` the one loss
@@ -1741,9 +1749,14 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `crates/lumen-queue`: lock-free single-producer, single-consumer byte
   queue (interrupt handler to thread; host-tested, incl. threads).
 - `crates/lumen-term`: terminal emulator core: `vte` escapes into a cell
-  grid, scrollback, damage tracking (host-tested, incl. a randomized model
-  renderer), `render::Renderer` (drawing only what changed on a
-  `CellTarget`, the cursor solid or hollow: the console's and the
+  grid, scrollback, damage tracking, DECCKM (`ESC[?1h`/`ESC[?1l`), zero-alloc
+  DSR (`5n`/`6n`) and DA (`c`/`0c`/`>c`) reply queueing (`REPLY_CAP`),
+  `join_rows_capped`, lock-safe `prepare_resize`/`apply_resize` (#652)
+  (host-tested, incl. a randomized model renderer and `no_alloc` write gate),
+  `encode` (#652: shared keyboard/key-name encoder with 8-byte output,
+  normal/DECCKM cursor keys, `EncodeOpts::{has_altgr, altgr_composed}` for
+  AltGr vs Meta, Ctrl/Alt modifiers and F1-F12), `render::Renderer` (drawing only what changed on a
+  `CellTarget`, `resize`, the cursor solid or hollow: the console's and the
   terminal windows' renderer, #155), and `vt::Router`, a key ring per virtual terminal (the
   kernel fills them with each key routed to the terminal shown then).
 - `crates/lumen-shell`: shell core: word splitting with quotes (checked
@@ -1753,7 +1766,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   cell that wouldn't read back as one word printed quoted (`quoted`); the
   filters `grep`, `where`, `sort`, `first`, `count`, `select`), serial
   bytes to keys, a key press to the line editor's key (`Key::from_press`,
-  shared by text mode and terminal windows), `Key::Closed`/`Event::Closed`
+  shared by text mode and terminal windows, and `Key::from_term_key` over its
+  `lumen-term` dependency, #652), `Key::Closed`/`Event::Closed`
   (a closed console's input) and `Key::interrupts` (Ctrl-C or Closed: what
   commands polling for a key stop on) (host-tested).
 - `crates/lumen-acpi`: ACPI table parser: RSDP, XSDT/RSDT, MADT, HPET, MCFG,
@@ -1885,7 +1899,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   ("Building and bundling"). `make lint` and `fmt` cover them. The kernels embed them
   (`app::BUNDLED`, `app::TEST_APPS`); the harness validates them in
   `wasmtime` and checks the app interface's shape.
-- `tools/harness/lumen_harness/`: `qemu.py` (the only place QEMU command lines
+- `tools/harness/lumen_harness/`: `__init__.py` (`require_image`,
+  `require_dev_rootfs`, `require_runtime_rootfs`, `require_heavy_shard` with
+  the shared heavy shard-budget method), `qemu.py` (the only place QEMU command lines
   are built; virtio devices through `Devices`; `press`/`type_text` for keys,
   `move_pointer`/`click` for the tablet; #453: restricted IPv4 user networking,
   `Devices.services` TCP guest forwards to per-run Unix sockets (`Service`
@@ -2022,7 +2038,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Machine.screenshot_via_serial`),
   `shell.py` (`run`: a serial command's output, the log's lines taken out
   and kept, a WARN or ERROR failing it unless allowed or host-timed;
-  `PROMPT`; `heap_line`, `mem_frames`, `assert_frame_floor`, `blk_dirty`
+  `PROMPT`, `PROMPT_LINE` for line-anchored table commands; `heap_line`, `mem_frames`, `assert_frame_floor`, `blk_dirty`
   (4 KiB blocks), `parse_kv_lines`, `settle_screen_shells`),
   `klog.py` (the kernel log line's format, as kernel/src/klog.rs
   prints it; `HOST_TIMED`, the warnings a loaded host can cause on its own,
@@ -2358,6 +2374,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
+- `tools/linux-m11/` (#652): M11 test probes built with `$(MUSL_EXE)` into
+  `build/linux/` and staged in `alpine-rootfs.ext4` and `alpine-dev.ext4`:
+  `m11_winch` (foreground `SIGWINCH` + `TIOCGWINSZ` probe printing
+  `W <n> <rows> <cols>` for PTY resize scenarios).
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

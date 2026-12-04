@@ -230,3 +230,40 @@ tests = [
     "scenario:test_gui::test_dark_theme_golden",
     "cargo:lumen-ui",
 ]
+
+[[feature]]
+name = "PTY terminal windows and terminal automation (#652, M11 T): `terminal linux [cmd args...]` (default `/bin/sh -l`) and the Launcher's `Linux terminal` entry (shown when an ext4 root is mounted) open a desktop window over a real `/dev/pts/N` pair (`ConsoleIo::Pty`, session leader, controlling tty, initial 80x24 winsize); shared `lumen-term` key encoder (normal and DECCKM application cursor keys, Ctrl/Alt modifiers, F1-F12, 8-byte buffer) and zero-alloc DSR/DA replies; non-blocking master I/O with a 4 KiB pending buffer; `term size <window> <cols> <rows>` and `ui invoke` `resize <cols>x<rows>` resize client area, grid and `TIOCSWINSZ` in order, sending one `SIGWINCH` on real change only (`m11_winch`); both kernel-shell and PTY terminal windows publish a `terminal` automation node (`type`, `key`, `resize`, `focus`); exit prints `[process exited with status N]` and leaves the window open until closed, and close hangs up (`SIGHUP`+`SIGCONT`) and kills the session after 2 s"
+milestone = "M11"
+tests = [
+    "cargo:lumen-term",
+    "cargo:lumen-ui",
+    "cargo:lumen-wm",
+    "cargo:lumen-input",
+    "cargo:lumen-shell",
+    "scenario:test_gui::test_terminal_window_runs_shell",
+    "scenario:test_gui::test_pty_window_runs_ash_and_resizes",
+    "ktest:lumen_kernel::termwin::pty_spawn_sets_stdio_session_and_ctty",
+    "ktest:lumen_kernel::termwin::pty_spawn_inherits_credentials_and_can_reopen_slave",
+    "ktest:lumen_kernel::termwin::pty_spawn_shares_stdio_description_and_releases_refs_on_exit",
+    "ktest:lumen_kernel::termwin::pty_resize_sends_one_sigwinch_on_change_only",
+    "ktest:lumen_kernel::termwin::ui_tree_answers_while_pty_master_is_full",
+    "ktest:lumen_kernel::termwin::pty_close_kills_sighup_ignoring_leader_after_grace",
+    "ktest:lumen_kernel::termwin::pty_close_kills_session_member_after_leader_exits_on_hup",
+    "ktest:lumen_kernel::termwin::pty_spawn_failed_acquire_returns_error_and_wakes_spawner",
+    "ktest:lumen_kernel::termwin::pending_input_caps_utf8_and_drops_whole_keys",
+    "ktest:lumen_kernel::termwin::pty_dsr_cpr_reply_reaches_slave",
+    "ktest:lumen_kernel::termwin::pty_unfocused_owner_wakes_on_output_and_exit",
+    "ktest:lumen_kernel::tty::pty_master_close_saves_tty_old_pgrp_for_leader_exit",
+    "ktest:lumen_kernel::tty::pty_master_isig_flush_keeps_following_chunk_bytes",
+    "ktest:lumen_kernel::tty::dev_console_open_from_pty_session_returns_enxio",
+    "ktest:lumen_kernel::keyboard::key_opts_reflects_layout_altgr_flag",
+    "ktest:lumen_kernel::desktop::window_resize_updates_bounds_and_surface",
+]
+
+[[feature]]
+name = "gui-pty-heavy: PTY terminal window runs unmodified ash, bash, vim, node and cargo over `/dev/pts/N` on the runtimes image (2 GiB KVM heavy tier, driven solely via `ui invoke` and checked via `ui tree`, incl. bash `WINCH` trap on resize to 100x30; #652, M11 T)"
+milestone = "M11"
+tier = "heavy"
+tests = [
+    "scenario:test_gui::test_terminal_window_runs_linux_shell_over_pty",
+]

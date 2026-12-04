@@ -24,7 +24,7 @@ from lumen_harness.gui import (
     type_confirmed,
 )
 from lumen_harness.qemu import ExpectTimeout
-from lumen_harness.shell import PROMPT
+from lumen_harness.shell import PROMPT, PROMPT_LINE
 
 COLUMNS = "  device           x     y  buttons  presses  wheel  hwheel  pointer  stale  failed"
 WARN = "[    1.000000] WARN  mouse: 0000:00:03.0: 30 events in one batch: the event ring was nearly full"
@@ -194,7 +194,9 @@ class FakeMachine:
         self.output += f"{line}\n{out}{PROMPT}"
 
     def expect(self, pattern: str, timeout: float = 30) -> re.Match[str]:
-        (self.prompt_timeouts if pattern == PROMPT else self.echo_timeouts).append(timeout)
+        (self.prompt_timeouts if pattern in (PROMPT, PROMPT_LINE) else self.echo_timeouts).append(
+            timeout
+        )
         found = re.compile(pattern).search(self.output, self._pos)
         if not found:
             raise ExpectTimeout(f"timeout waiting for {pattern!r}")

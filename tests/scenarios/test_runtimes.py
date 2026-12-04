@@ -11,10 +11,8 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-import os
 import re
 import struct
-import sys
 import time
 from collections.abc import Collection, Iterator, Mapping
 from collections.abc import Set as AbstractSet
@@ -22,9 +20,8 @@ from pathlib import Path
 from typing import NamedTuple
 
 import pytest
-from lumen_harness import BUILD_DIR
+from lumen_harness import BUILD_DIR, require_heavy_shard, require_runtime_rootfs
 from lumen_harness.crash import BEGIN as CRASH_BEGIN
-from lumen_harness.gvisor_guest import Shard
 from lumen_harness.qemu import (
     EXIT_SUCCESS,
     Devices,
@@ -49,35 +46,33 @@ from lumen_harness.shell import PROMPT, assert_frame_floor, mem_frames, parse_kv
 logger = logging.getLogger(__name__)
 
 # Heavy-shard assignment: D1-D4 use the test names in ARCHITECTURE section 8.
-# Keep Rust off shard 2 (27.5 min on main, including test_mm_scale);
-# shard 4 was 14 min, shard 3 16.4, shard 1 22.2.
+# Shard budgets follow the method in `lumen_harness.require_heavy_shard` (main
+# run 47267054394: shards 1-4 took 29.6 / 44.6 / 19.8 / 24.9 min, already
+# including D1-D4, gVisor, and `test_mm_scale`). Keep Rust off shard 2
+# (44.6 min with `test_mm_scale`); `test_gui.py` puts its heavy PTY gate on
+# shard 3 (lowest measured baseline at 19.8 min).
 # Each gate runs once across heavy.yml's four KVM shards. Local unsharded
 # runs (unset LUMEN_GVISOR_SHARD) run every test.
-# Shard 3 runs its quarter of gVisor (~7 min on KVM) plus both Node gates inside
-# heavy.yml's 60-minute job timeout. All steps inside run-d3.sh (/opt/m10/run.sh
-# node with its 600 s watchdog in main.cjs, `timeout 300 npm install`, and
-# app.cjs with its 240 s unref'd watchdog) share the single Python driver
-# watchdog `_NODE_FULL_TIMEOUT = 900` s (15 min). Combined with
-# `_NODE_SMOKE_TIMEOUT = 300` s (5 min), two 120 s boots + two 120 s syncs
-# (8 min), ~7 min for gVisor shard 3, ~8 min build/setup, and a 180 s
-# recovery sync gives ~46 min (14 min headroom under 60 min).
-# Shard 4 worst-case watchdog budget: D2's 180 + 900 s drivers and D4's
-# 300 s driver = 23 min (all three passed locally under TCG in 146 s total).
-# Three 120 s boots + three 120 s normal syncs + three 30 s exits = 13.5 min.
-# Allow another three 180 s recovery syncs (9 min), even if normal syncs fail.
-# Adding main's entire 14 min shard-4 baseline (conservatively including
-# its measured C++ run/setup again) gives 59.5 min under heavy.yml's 60 min.
-# Host image copying/fsck and runner stalls remain risks near the job limit;
-# watchdogs are failure bounds, never assertions on workload performance.
-# Shard 1: main's ~22 min + D1's 300 + 600 s drivers (15 min), two
-# 120 s boots + two 120 s normal syncs + two 30 s exits (9 min), plus
-# two failure-path 30 s prompt waits + 180 s recovery syncs (7 min) =
-# ~53 min, leaving ~7 min for copying/fsck and host stalls under 60 min.
-# The 7 min recovery allowance is a worst case overlapping the normal path.
-# A revision without the #581 workload measured 6 s / 21 s on KVM with
-# go1.23.9; these are observations, not timing assertions. The driver watchdog
-# bounds the whole script; step watchdogs only name the hung step. Their sum
-# exceeds the driver timeout, so a late hang under slow TCG may lose the QUIT dump.
+# Per-gate watchdog sums (checked when each gate was added; watchdogs are
+# failure bounds, never assertions on workload performance):
+# - Shard 3 (Node D3 + gVisor shard 3; now part of main's 19.8 min baseline):
+#   all steps inside run-d3.sh (/opt/m10/run.sh node with its 600 s watchdog in
+#   main.cjs, `timeout 300 npm install`, and app.cjs with its 240 s unref'd
+#   watchdog) share the single Python driver watchdog `_NODE_FULL_TIMEOUT = 900` s
+#   (15 min), plus `_NODE_SMOKE_TIMEOUT = 300` s (5 min), two 120 s boots +
+#   two 120 s syncs (8 min), and a 180 s recovery sync.
+# - Shard 4 (Rust D2 + C++20 D4; now part of main's 24.9 min baseline):
+#   D2's 180 + 900 s drivers and D4's 300 s driver = 23 min (all three passed
+#   locally under TCG in 146 s total), three 120 s boots + three 120 s normal
+#   syncs + three 30 s exits = 13.5 min, plus three 180 s recovery syncs (9 min).
+# - Shard 1 (Go D1; now part of main's 29.6 min baseline):
+#   D1's 300 + 600 s drivers (15 min), two 120 s boots + two 120 s normal syncs
+#   + two 30 s exits (9 min), plus two failure-path 30 s prompt waits + 180 s
+#   recovery syncs (7 min, overlapping the normal path).
+#   A revision without the #581 workload measured 6 s / 21 s on KVM with
+#   go1.23.9; these are observations, not timing assertions. The driver watchdog
+#   bounds the whole script; step watchdogs only name the hung step. Their sum
+#   exceeds the driver timeout, so a late hang under slow TCG may lose the QUIT dump.
 _RUNTIME_SHARDS: dict[str, int] = {
     "test_go_run_smoke": 1,
     "test_go_build_goroutines_and_http": 1,
@@ -98,14 +93,7 @@ def _require_runtime_shard(test_name: str) -> None:
     records the real outcome, so after `merge-junit`, `junit_results` (which
     ignores `<skipped/>`) sees exactly one result per test.
     """
-    slot = _RUNTIME_SHARDS[test_name]
-    raw = os.environ.get("LUMEN_GVISOR_SHARD", "").strip()
-    if not raw:
-        return
-    shard = Shard.parse(raw)
-    target = ((slot - 1) % shard.total) + 1
-    if shard.index != target:
-        pytest.skip(f"{test_name} runs on heavy shard {target}/{shard.total} (current: {shard})")
+    require_heavy_shard(test_name, _RUNTIME_SHARDS[test_name])
 
 
 @pytest.fixture(autouse=True)
@@ -340,13 +328,7 @@ printf 'make-uptodate=ok\n'
 
 def _require_runtime_rootfs() -> Path:
     """Skip locally when `build/alpine-runtimes.ext4` is absent; fail on Linux CI."""
-    if not _RUNTIME_IMAGE.is_file():
-        if os.environ.get("CI") and sys.platform == "linux":
-            pytest.fail(
-                "build/alpine-runtimes.ext4 is missing: run `make deps-runtimes rootfs-runtimes` first"
-            )
-        pytest.skip("no build/alpine-runtimes.ext4 (run `make deps-runtimes rootfs-runtimes`)")
-    return _RUNTIME_IMAGE
+    return require_runtime_rootfs(_RUNTIME_IMAGE)
 
 
 class _RuntimeGuest(NamedTuple):

@@ -1109,7 +1109,12 @@ impl Ui {
                 Ok(alloc::vec![UiEvent::Edited(w)])
             }
             // No widget role lists these.
-            Action::Close | Action::Minimize | Action::Restore => Err(InvokeError::NotAllowed(role, kind)),
+            Action::Close
+            | Action::Minimize
+            | Action::Restore
+            | Action::Type(_)
+            | Action::Key(_)
+            | Action::Resize { .. } => Err(InvokeError::NotAllowed(role, kind)),
         }
     }
 

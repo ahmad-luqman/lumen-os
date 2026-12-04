@@ -84,7 +84,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         Ok(space) => space,
         Err(_) => return ctx.fail("sandbox: address space allocation failed"),
     };
-    let stdio = match Stdio::open_console(io) {
+    let stdio = match Stdio::open_console(&io) {
         Ok(s) => s,
         Err(_) => return ctx.fail("sandbox: stdio failed"),
     };

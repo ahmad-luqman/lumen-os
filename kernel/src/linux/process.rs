@@ -42,11 +42,12 @@ pub mod timer;
 
 pub use files::{Files, FsInner, FsState, ReservedFd};
 use files::{FilesAccess, FilesAccessGuard};
+pub(crate) use signal::current_pending;
 #[cfg(feature = "ktest")]
 pub use signal::send_thread;
 pub use signal::{
-    Delivery, HandlerDelivery, Rlimit, RlimitKind, SignalState, current_pending, send_current_process_signal,
-    send_current_signal, send_process_checked, send_thread_checked,
+    Delivery, HandlerDelivery, Rlimit, RlimitKind, SignalState, send_current_process_signal, send_current_signal,
+    send_process_checked, send_thread_checked,
 };
 use table::ProcTable;
 
@@ -69,7 +70,7 @@ use lumen_vfs::{
     PollWaker, Pollable, VfsError, VfsInode, open_inode_guarded,
 };
 
-use crate::keyboard::{Key as KbdKey, KeyCode};
+use crate::keyboard::Key as KbdKey;
 use crate::klog;
 use crate::linux::{errno, general};
 use crate::mm::user_vm::AddressSpace;
@@ -640,19 +641,45 @@ impl Stdio {
     /// VFS mounts `/dev` at boot, so only a broken boot sees one). Opens
     /// files, so may sleep: never call it holding a spinlock.
     pub fn open() -> Result<Self, VfsError> {
-        Self::open_console(ConsoleIo::Capture)
-    }
-
-    /// Open each stdio description once, binding physical consoles to their tty.
-    pub(crate) fn open_console(io: ConsoleIo) -> Result<Self, VfsError> {
-        let opened = match crate::tty::console(io) {
-            Some(tty) => Self::open_bound(b"/dev/console", Some(tty)),
-            None => Self::open_from(b"/dev/console"),
-        };
+        let opened = Self::open_from(b"/dev/console");
         if let Err(e) = &opened {
-            log::error!(target: "linux", "cannot open a process's stdio (/dev/console) and working directory (/): {e:?}");
+            log::error!(target: "linux", "cannot open a process's stdio and working directory (/): {e:?}");
         }
         opened
+    }
+
+    /// Open each stdio description once, binding physical consoles to their tty
+    /// and PTY processes to their `/dev/pts/N` slave. Returns the Linux errno
+    /// on failure so PTY slave errors (`EIO`/`ENXIO`) are preserved in the log.
+    pub(crate) fn open_console(io: &ConsoleIo) -> Result<Self, u32> {
+        let opened = match io {
+            ConsoleIo::Pty(tty) => Self::open_pty(tty),
+            other => match crate::tty::console(other) {
+                Some(tty) => Self::open_bound(b"/dev/console", Some(tty)).map_err(VfsError::to_errno),
+                None => Self::open_from(b"/dev/console").map_err(VfsError::to_errno),
+            },
+        };
+        if let Err(err) = &opened {
+            log::error!(target: "linux", "cannot open a process's stdio and working directory (/): errno {err}");
+        }
+        opened
+    }
+
+    fn open_pty(tty: &Arc<crate::tty::Tty>) -> Result<Self, u32> {
+        let mut fds = FdTable::new();
+        let slave = Arc::new(crate::vfs::devpts::pty_slave_file(tty, OpenFlags::from_bits(OpenFlags::O_RDWR))?);
+        // The fresh description starts with one descriptor reference (fd 0);
+        // fds 1 and 2 share it the way `dup` does and count each extra slot.
+        drop(fds.insert_at(0, Arc::clone(&slave), false).map_err(VfsError::to_errno)?);
+        for fd in [1, 2] {
+            drop(fds.insert_at(fd, Arc::clone(&slave), false).map_err(VfsError::to_errno)?);
+            slave.inc_fd_ref();
+        }
+        let root = crate::vfs::resolve_path_from_root("/").map_err(VfsError::to_errno)?;
+        Ok(Self {
+            fds,
+            cwd: Cwd::new(OpenGuard::try_new(root).map_err(VfsError::to_errno)?, b"/").map_err(VfsError::to_errno)?,
+        })
     }
 
     /// [`Stdio::open`] with `console` for the console's path, not logged:
@@ -679,7 +706,7 @@ impl Stdio {
 }
 
 /// Where a ring-3 process's console fds (0, 1, 2) connect.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub enum ConsoleIo {
     /// `usertest` capture mode: stdout captured into `ConsoleState::stdout`,
     /// stdin served from pre-seeded `ConsoleState::stdin`.
@@ -688,7 +715,33 @@ pub enum ConsoleIo {
     Serial,
     /// Interactive virtual terminal, validated before console ownership starts.
     Vt(VtId),
+    /// Real PTY pair (M11, T: desktop PTY terminal windows).
+    Pty(Arc<crate::tty::Tty>),
 }
+
+impl core::fmt::Debug for ConsoleIo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ConsoleIo::Capture => f.write_str("Capture"),
+            ConsoleIo::Serial => f.write_str("Serial"),
+            ConsoleIo::Vt(vt) => f.debug_tuple("Vt").field(vt).finish(),
+            ConsoleIo::Pty(tty) => f.debug_tuple("Pty").field(&tty.number).finish(),
+        }
+    }
+}
+
+impl PartialEq for ConsoleIo {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (ConsoleIo::Capture, ConsoleIo::Capture) | (ConsoleIo::Serial, ConsoleIo::Serial) => true,
+            (ConsoleIo::Vt(a), ConsoleIo::Vt(b)) => a == b,
+            (ConsoleIo::Pty(a), ConsoleIo::Pty(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ConsoleIo {}
 
 /// A console VT index checked before constructing a physical console route.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1146,6 +1199,17 @@ impl Process {
         self.signal.lock().ctty = tty;
     }
 
+    /// Replace `tty_old_pgrp` under the signal lock, returning the previous
+    /// reference so callers can drop it outside every spinlock.
+    pub(crate) fn replace_tty_old_pgrp(&self, pgrp: Option<lumen_proc::PidRef>) -> Option<lumen_proc::PidRef> {
+        core::mem::replace(&mut self.signal.lock().tty_old_pgrp, pgrp)
+    }
+
+    /// Take and clear `tty_old_pgrp` under the signal lock.
+    pub(crate) fn take_tty_old_pgrp(&self) -> Option<lumen_proc::PidRef> {
+        self.signal.lock().tty_old_pgrp.take()
+    }
+
     /// The leader's raw comm, or the retained one after the leader exited.
     pub(super) fn leader_comm(&self, leader: Option<&sched::Thread>) -> [u8; 16] {
         leader.map_or_else(|| self.exited_leader_comm.lock().unwrap_or([0; 16]), |t| t.comm())
@@ -1181,6 +1245,11 @@ impl Process {
         let _access = self.files_access.read();
         let files = self.files.lock().clone()?;
         Some(files.with_table(f))
+    }
+
+    #[cfg(feature = "ktest")]
+    pub(crate) fn fd_file(&self, fd: i32) -> Option<Arc<KernelFile>> {
+        self.with_files(|t| t.get(fd).map(|entry| Arc::clone(&entry.file))).flatten()
     }
 
     /// `f` on its working directory and umask, under their lock (a leaf
@@ -1626,7 +1695,7 @@ impl StartGate {
 }
 
 /// Drop before NewProcess: cancellation joins before its resources retire.
-struct ParkedChild {
+pub(crate) struct ParkedChild {
     gate: Arc<StartGate>,
     handle: Option<sched::JoinHandle>,
 }
@@ -1656,7 +1725,7 @@ impl ParkedChild {
         Ok(Self { gate, handle: Some(handle) })
     }
 
-    fn start(mut self) -> sched::JoinHandle {
+    pub(crate) fn start(mut self) -> sched::JoinHandle {
         self.gate.open(Gate::Start);
         self.handle.take().expect("parked child's handle")
     }
@@ -2130,10 +2199,20 @@ pub fn waitid_request(idtype: i32, id: i32, options: u32) -> Result<lumen_proc::
 /// Start a new session and process group led by the caller; returns the new sid.
 pub fn setsid() -> Result<u32, u32> {
     let caller = current_process();
-    let mut table = PROCS.lock();
-    let sid = table.setsid(caller.pid())?;
-    caller.replace_controlling_tty(None);
+    let (sid, old_pgrp) = {
+        let mut table = PROCS.lock();
+        let sid = table.setsid(caller.pid())?;
+        caller.replace_controlling_tty(None);
+        let old_pgrp = caller.replace_tty_old_pgrp(None);
+        (sid, old_pgrp)
+    };
+    drop(old_pgrp);
     Ok(sid)
+}
+
+/// Pin `pid` (preventing PID/SID reuse) until the returned [`PidRef`] drops.
+pub(crate) fn retain_pid(pid: u32) -> Option<lumen_proc::PidRef> {
+    with_tty_processes(|tree, _| tree.retain_pid(pid))
 }
 
 /// Run terminal identity checks with the tree pinned; only signal locks may nest.
@@ -2150,6 +2229,18 @@ pub(crate) fn tty_signal(target: i32, signal: Signal) {
         Ok(Some(SigInfo::new(signal, general::SI_KERNEL as i32))),
         SenderClass::SiUser,
     );
+}
+
+/// Whether session `sid` has any live (non-zombie) member process.
+pub(crate) fn session_has_live_members(sid: u32) -> bool {
+    PROCS.lock().session_has_live_members(sid)
+}
+
+/// Send `signal` to every live process in session `sid` under one `PROCS` hold
+/// (used when a PTY terminal window closes and session members outlive the 2 s
+/// SIGHUP grace). Returns the number of live members signaled.
+pub(crate) fn signal_session(sid: u32, signal: Signal) -> usize {
+    PROCS.lock().signal_session(sid, signal)
 }
 
 /// Move `pid` (0: caller) into process group `pgid` (0: target's pid).
@@ -2299,8 +2390,14 @@ pub fn take_current() -> Ended {
         return Ended { pid, exit: Some(own_exit), stdout: Vec::new() };
     }
     let exit = process.take_exit();
-    if let Some(tty) = process.controlling_tty() {
-        tty.leader_exit(pid);
+    let detached = if let Some(tty) = process.controlling_tty() { tty.leader_exit(pid) } else { false };
+    let old_pgrp = process.take_tty_old_pgrp();
+    if !detached && let Some(group) = old_pgrp {
+        // Linux `disassociate_ctty(1)` (`tty_jobctrl.c:287-300`): the session
+        // leader exited after its controlling tty was already hung up; send
+        // SIGHUP + SIGCONT to the foreground pgrp saved at hangup time.
+        tty_signal(-(group.number() as i32), Signal::HUP);
+        tty_signal(-(group.number() as i32), Signal::CONT);
     }
     process.release_resources();
     debug_assert!(process.released(), "pid {pid} exits in the tree before giving up mm, files and fs");
@@ -2757,7 +2854,7 @@ pub fn with_current_console<R>(f: impl FnOnce(&mut ConsoleState) -> R) -> R {
 /// Non-panicking lookup of the current thread's [`ConsoleIo`], returning `None`
 /// if called outside a registered Linux thread (e.g., from a kernel thread).
 pub fn try_current_io() -> Option<ConsoleIo> {
-    try_current_thread().map(|t| t.process().console.lock().io)
+    try_current_thread().map(|t| t.process().console.lock().io.clone())
 }
 
 /// Non-panicking lookup of the current thread's Linux pid.
@@ -3020,8 +3117,8 @@ pub struct ConsoleState {
     stdout: Vec<u8>,
     stdin: Vec<u8>,
     stdin_pos: usize,
-    /// Small lookahead / UTF-8 tail buffer for stdin (up to 4 bytes).
-    unread: [u8; 4],
+    /// Small lookahead / UTF-8 tail buffer for stdin (up to 8 bytes).
+    unread: [u8; lumen_term::encode::MAX_KEY_BYTES],
     unread_pos: u8,
     unread_len: u8,
     /// Incomplete trailing UTF-8 bytes pending across `write`/`writev` chunks on a VT.
@@ -3037,7 +3134,7 @@ impl ConsoleState {
             stdout: Vec::new(),
             stdin,
             stdin_pos: 0,
-            unread: [0; 4],
+            unread: [0; lumen_term::encode::MAX_KEY_BYTES],
             unread_pos: 0,
             unread_len: 0,
             vt_utf8: [0; 4],
@@ -3046,7 +3143,7 @@ impl ConsoleState {
     }
 
     fn fork_copy(&self) -> Self {
-        let mut child = Self::new(self.io, self.stdin.clone());
+        let mut child = Self::new(self.io.clone(), self.stdin.clone());
         child.termios = self.termios;
         child.stdin_pos = self.stdin_pos;
         child
@@ -3083,11 +3180,20 @@ impl ConsoleState {
 
 /// Write `bytes` (already copied from user space) to the process's console target.
 ///
+/// Write `bytes` to the process's console output (`Capture`, `Serial`, or
+/// `Vt`). Returns `Err(EIO)` for `ConsoleIo::Pty` (reachable via a plain devfs
+/// `/dev/console` fd passed into a PTY session, e.g. over `SCM_RIGHTS`).
+///
 /// Never called while holding a spinlock; for `Capture` it takes the
 /// process's console state briefly to append up to `CAPTURE_STDOUT_LIMIT`.
-pub fn write_console(io: ConsoleIo, bytes: &[u8]) {
+pub fn write_console(io: &ConsoleIo, bytes: &[u8]) -> Result<(), u32> {
+    if matches!(io, ConsoleIo::Pty(_)) {
+        // Reachable through a plain devfs `/dev/console` fd passed into a PTY
+        // session (e.g. via `SCM_RIGHTS`); refuse rather than dropping writes.
+        return Err(errno::EIO);
+    }
     if bytes.is_empty() {
-        return;
+        return Ok(());
     }
     match io {
         ConsoleIo::Capture => {
@@ -3102,7 +3208,9 @@ pub fn write_console(io: ConsoleIo, bytes: &[u8]) {
             });
         }
         ConsoleIo::Vt(vt) => write_vt_utf8(vt.index(), bytes),
+        ConsoleIo::Pty(_) => unreachable!("handled above"),
     }
+    Ok(())
 }
 
 /// Stream `bytes` onto virtual terminal `vt`, preserving incomplete trailing
@@ -3169,47 +3277,20 @@ fn write_vt_utf8_stream(vt: usize, bytes: &[u8], mut tail: [u8; 4], mut tail_len
     (tail, tail_len)
 }
 
-/// Translate a framebuffer VT keyboard event into VT100/UTF-8 input bytes
-/// (up to 4 bytes). Returns `0` for keys that emit no terminal bytes (such as
-/// bare modifiers or unhandled function keys).
-pub(crate) fn vt_key_to_bytes(key: KbdKey, out: &mut [u8; 4]) -> usize {
+/// Convert a kernel PS/2 keyboard key into `lumen_term::encode::TermKey`.
+pub(crate) fn kbd_to_term_key(key: KbdKey) -> lumen_term::encode::TermKey {
+    use lumen_input::Mods;
+    use lumen_term::encode::TermKey;
     match key {
-        KbdKey::Enter => {
-            out[0] = b'\n';
-            1
-        }
-        KbdKey::Backspace => {
-            out[0] = 0x08;
-            1
-        }
-        KbdKey::Char(ch) => {
-            let mapped = if ch == '\r' { '\n' } else { ch };
-            let bytes = mapped.encode_utf8(out).as_bytes();
-            bytes.len()
-        }
-        KbdKey::Raw { code, .. } => {
-            let seq: &[u8] = match code {
-                KeyCode::ArrowUp => b"\x1b[A",
-                KeyCode::ArrowDown => b"\x1b[B",
-                KeyCode::ArrowRight => b"\x1b[C",
-                KeyCode::ArrowLeft => b"\x1b[D",
-                KeyCode::Home => b"\x1b[H",
-                KeyCode::End => b"\x1b[F",
-                KeyCode::Delete => b"\x1b[3~",
-                KeyCode::Insert => b"\x1b[2~",
-                KeyCode::PageUp => b"\x1b[5~",
-                KeyCode::PageDown => b"\x1b[6~",
-                KeyCode::Escape => b"\x1b",
-                _ => return 0,
-            };
-            out[..seq.len()].copy_from_slice(seq);
-            seq.len()
-        }
+        KbdKey::Enter => TermKey::Enter { mods: Mods::NONE },
+        KbdKey::Backspace => TermKey::Backspace { mods: Mods::NONE },
+        KbdKey::Char(ch) => TermKey::Char { ch, mods: Mods::NONE },
+        KbdKey::Raw { code, mods } => TermKey::Raw { code, mods },
     }
 }
 
 /// Whether stdin currently has data available without blocking (or EOF in capture mode).
-pub fn stdin_ready(io: ConsoleIo) -> bool {
+pub fn stdin_ready(io: &ConsoleIo) -> bool {
     match io {
         ConsoleIo::Capture => true,
         ConsoleIo::Serial => with_current_console(|c| c.has_unread()) || serial_in::available(),
@@ -3218,8 +3299,13 @@ pub fn stdin_ready(io: ConsoleIo) -> bool {
                 return true;
             }
             while let Some(key) = crate::vt::read_key(vt.index()) {
-                let mut enc = [0u8; 4];
-                let n = vt_key_to_bytes(key, &mut enc);
+                let mut enc = [0u8; lumen_term::encode::MAX_KEY_BYTES];
+                let app_cursor = crate::term::application_cursor(vt.index());
+                let n = lumen_term::encode::encode_key(
+                    kbd_to_term_key(key),
+                    crate::keyboard::key_opts(lumen_term::encode::KeyMode::Console, app_cursor),
+                    &mut enc,
+                );
                 if n > 0 {
                     with_current_console(|p| p.push_unread_bytes(&enc[..n]));
                     return true;
@@ -3227,24 +3313,34 @@ pub fn stdin_ready(io: ConsoleIo) -> bool {
             }
             false
         }
+        // Reachable only through a plain devfs `/dev/console` fd passed into a
+        // PTY session (e.g. via `SCM_RIGHTS`); PTY stdio uses `TtyEnd` and
+        // opening `/dev/console` from a PTY session returns `ENXIO` (`devpts.rs`).
+        ConsoleIo::Pty(_) => false,
     }
 }
 
 /// Read up to `dst.len()` bytes from the process's console stdin, blocking until
-/// at least 1 byte arrives (or returning `0` on EOF).
+/// at least 1 byte arrives (or returning `0` on EOF, or `Err(EIO)` for
+/// `ConsoleIo::Pty`).
 ///
 /// Must be called with interrupts enabled and no `SpinLock` held.
-pub fn read_console(io: ConsoleIo, dst: &mut [u8]) -> usize {
-    read_console_inner(io, dst, false).expect("uninterruptible console read")
+pub fn read_console(io: &ConsoleIo, dst: &mut [u8]) -> Result<usize, u32> {
+    read_console_inner(io, dst, false)
 }
 
 /// A console read interrupted before its first byte returns ERESTARTSYS.
 /// Once a byte has been consumed, the short read wins over a pending signal.
-pub fn read_console_interruptible(io: ConsoleIo, dst: &mut [u8]) -> Result<usize, u32> {
+pub fn read_console_interruptible(io: &ConsoleIo, dst: &mut [u8]) -> Result<usize, u32> {
     read_console_inner(io, dst, true)
 }
 
-fn read_console_inner(io: ConsoleIo, dst: &mut [u8], interruptible: bool) -> Result<usize, u32> {
+fn read_console_inner(io: &ConsoleIo, dst: &mut [u8], interruptible: bool) -> Result<usize, u32> {
+    if matches!(io, ConsoleIo::Pty(_)) {
+        // Reachable through a plain devfs `/dev/console` fd passed into a PTY
+        // session (e.g. via `SCM_RIGHTS`); refuse rather than returning EOF.
+        return Err(errno::EIO);
+    }
     if dst.is_empty() {
         return Ok(0);
     }
@@ -3269,7 +3365,8 @@ fn read_console_inner(io: ConsoleIo, dst: &mut [u8], interruptible: bool) -> Res
             n
         })),
         ConsoleIo::Serial => read_serial(dst, interruptible),
-        ConsoleIo::Vt(vt) => read_vt(vt, dst, interruptible),
+        ConsoleIo::Vt(vt) => read_vt(*vt, dst, interruptible),
+        ConsoleIo::Pty(_) => unreachable!("handled above"),
     }
 }
 
@@ -3286,10 +3383,10 @@ impl lumen_vfs::PollWaker for ConsoleReadWait {
 
 /// Subscribe before rechecking input, so an IRQ cannot fall between the
 /// empty read and the park. VT input retains its existing periodic recheck.
-fn wait_console(io: ConsoleIo) -> Result<(), u32> {
+fn wait_console(io: &ConsoleIo) -> Result<(), u32> {
     let wait =
         Arc::new(ConsoleReadWait { queue: sched::WaitQueue::new(), fired: core::sync::atomic::AtomicBool::new(false) });
-    let _guard = if io == ConsoleIo::Serial {
+    let _guard = if *io == ConsoleIo::Serial {
         Some(serial_in::subscribe_poll(Arc::clone(&wait) as Arc<dyn lumen_vfs::PollWaker>))
     } else {
         None
@@ -3303,7 +3400,7 @@ fn wait_console(io: ConsoleIo) -> Result<(), u32> {
     // read and cause the rescue byte to beat the pending signal.
     #[cfg(feature = "ktest")]
     let deadline =
-        if io == ConsoleIo::Serial && SERIAL_READ_PHASE.load(Ordering::SeqCst) != 0 { None } else { deadline };
+        if *io == ConsoleIo::Serial && SERIAL_READ_PHASE.load(Ordering::SeqCst) != 0 { None } else { deadline };
     if wait.queue.wait_interruptible(deadline, || wait.fired.load(Ordering::SeqCst)) == sched::Wake::Interrupted {
         Err(super::signal::ERESTARTSYS)
     } else {
@@ -3322,7 +3419,7 @@ fn read_serial(dst: &mut [u8], interruptible: bool) -> Result<usize, u32> {
             #[cfg(feature = "ktest")]
             serial_read_window();
             if interruptible {
-                wait_console(ConsoleIo::Serial)?;
+                wait_console(&ConsoleIo::Serial)?;
             } else {
                 serial_in::wait();
             }
@@ -3396,15 +3493,20 @@ fn read_vt(vt: VtId, dst: &mut [u8], interruptible: bool) -> Result<usize, u32> 
             match crate::vt::read_key(vt.index()) {
                 Some(key) => key,
                 None => {
-                    wait_console(ConsoleIo::Vt(vt))?;
+                    wait_console(&ConsoleIo::Vt(vt))?;
                     continue;
                 }
             }
         } else {
             crate::vt::wait_key(vt.index())
         };
-        let mut enc = [0u8; 4];
-        let len = vt_key_to_bytes(key, &mut enc);
+        let mut enc = [0u8; lumen_term::encode::MAX_KEY_BYTES];
+        let app_cursor = crate::term::application_cursor(vt.index());
+        let len = lumen_term::encode::encode_key(
+            kbd_to_term_key(key),
+            crate::keyboard::key_opts(lumen_term::encode::KeyMode::Console, app_cursor),
+            &mut enc,
+        );
         if len == 0 {
             continue;
         }
@@ -4899,7 +5001,7 @@ crate::ktest!(
 
 /// Link a real child behind its start gate, sharing the fixture's VM.
 #[cfg(feature = "ktest")]
-fn ktest_fork_child(run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedChild), &'static str> {
+pub(crate) fn ktest_fork_child(run: impl FnOnce() + Send + 'static) -> Result<(u32, ParkedChild), &'static str> {
     ktest_fork_child_with(general::CLONE_VM | general::SIGCHLD, run)
 }
 
@@ -5235,7 +5337,7 @@ crate::ktest!(
             }
             let _reset = Reset;
             with_current_console(|c| c.io = ConsoleIo::Serial);
-            kassert!(!stdin_ready(ConsoleIo::Serial));
+            kassert!(!stdin_ready(&ConsoleIo::Serial));
             for restart in [false, true] {
                 set_current_action(
                     Signal::INT,

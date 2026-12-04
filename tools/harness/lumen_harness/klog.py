@@ -107,6 +107,16 @@ OOM_POLL_INFO = (
     r"INFO  mm: out of memory: no room to queue pid (?P<faulter>\d+)'s wait; polling for teardown$"
 )
 
+# M11 T (#652): PTY terminal window lifecycle INFO lines (kernel/src/termwin.rs).
+TERMWIN_PTY_RUNS_INFO = (
+    r"INFO  termwin: pty window (?P<window>\d+) runs pid (?P<pid>\d+) "
+    r"\((?P<comm>[^\n]*)\) on /dev/pts/(?P<pts>\d+)$"
+)
+TERMWIN_PTY_EXITED_INFO = (
+    r"INFO  termwin: pty window (?P<window>\d+): pid (?P<pid>\d+) "
+    r"exited with status (?P<status>-?\d+)$"
+)
+
 
 @dataclass(frozen=True)
 class HostTimed:

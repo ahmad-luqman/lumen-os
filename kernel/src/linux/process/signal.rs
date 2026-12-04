@@ -228,6 +228,10 @@ pub struct SignalState {
     pub(super) exec_waiter: Option<u32>,
     pub(super) rlimits: Rlimits,
     pub(super) ctty: Option<Arc<crate::tty::Tty>>,
+    /// Saved foreground pgrp from a hung-up controlling tty (`tty_old_pgrp` in
+    /// Linux `tty_jobctrl.c`): signaled with SIGHUP + SIGCONT when a session
+    /// leader exits after its controlling tty was already disassociated.
+    pub(super) tty_old_pgrp: Option<lumen_proc::PidRef>,
     group_stop: Option<GroupStop>,
     stop_generation: u64,
 }
@@ -333,6 +337,7 @@ impl SignalState {
             exec_waiter: None,
             rlimits: Rlimits::DEFAULT,
             ctty: None,
+            tty_old_pgrp: None,
             group_stop: None,
             stop_generation: 0,
         }

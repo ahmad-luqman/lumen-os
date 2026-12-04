@@ -145,22 +145,36 @@ desktop runs alongside the terminals:
   it and gives it focus), and on the right a clock.
 
 The Launcher opens a **Terminal** window, which runs its own shell, as the
-`terminal` command does. It also opens **Mandelbrot**, **Life** and
-**Counter**, the toolkit demo, and starts each bundled app that may open
-windows.
+`terminal` command does. When an ext4 rootfs is mounted, it also lists
+**Linux terminal**, which opens a PTY terminal window running `/bin/sh -l`
+over `/dev/pts/N` (or run `terminal linux [cmd args...]` from the shell, and
+`term size <window> <cols> <rows>` to resize a PTY window — note that
+`term size` takes a window id while `ui invoke` takes a node id). PTY
+processes start with `TERM=vt100`, `HOME=/`, and
+`PATH=/usr/local/bin:/bin:/usr/bin` (`TERM` stays `vt100` in M11, so
+terminfo-driven programs like `vim` run without colour; readline programs
+like `bash` map Delete, Home and F5+ through `/etc/inputrc`, while `vim`
+under `TERM=vt100` may not recognise them). Closing a PTY window hangs up the
+master and kills every remaining process in its session within 2 s, `nohup`
+background jobs included. The Launcher also
+opens **Mandelbrot**, **Life** and **Counter**, the toolkit demo, and starts
+each bundled app that may open windows.
 
 ### Scripting the desktop
 
-Every window publishes an automation tree: buttons, labels, lists and text
-fields, as records. Scripts and the tests use it the way a person uses the
-mouse:
+Every window publishes an automation tree: buttons, labels, lists, text fields
+and terminal grids (`role = terminal`), as records. Scripts and the tests use
+it the way a person uses the mouse:
 
 ```text
-windows                          # windows from front to back: id, title, focus, ...
-ui tree                          # every node of every window
-ui tree <window>                 # one window's nodes
-ui invoke <node> press           # press a button, as a click does
-ui invoke <node> set_value 42    # also: select, focus, close
+windows                               # windows from front to back: id, title, focus, ...
+ui tree                               # every node of every window
+ui tree <window>                      # one window's nodes
+ui invoke <node> press                # press a button, as a click does
+ui invoke <node> set_value 42         # also: select, focus, close
+ui invoke <node> type "stty size"     # type bytes into a terminal node
+ui invoke <node> key Enter            # send a named key (Enter, Escape, Ctrl+c, Up, F5, ...)
+ui invoke <node> resize 100x30        # resize a PTY terminal window (cols x rows)
 ```
 
 ## WASM apps
