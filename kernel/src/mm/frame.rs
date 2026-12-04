@@ -1335,7 +1335,7 @@ crate::ktest!(
         parent.drop_user();
         kassert_eq!(parent.users(), 1);
         kassert!(leaf(&parent, A).is_ok());
-        kassert_eq!(parent.handle_page_fault(A, 0), FaultResult::Resolved);
+        kassert!(parent.handle_page_fault(A, 0).is_resolved());
         parent.drop_user();
         kassert_eq!(observer.users(), 0);
         kassert!(!observer.add_user());
@@ -1419,7 +1419,7 @@ crate::ktest!(
 crate::ktest!(
     fn fork_copy_shared_population_failure() {
         use self::checks::*;
-        use crate::mm::user_vm::{AddressSpace, FaultResult, Sharing, UserVmError, file_vm_leaf};
+        use crate::mm::user_vm::{AddressSpace, Sharing, UserVmError, file_vm_leaf};
         use crate::{kassert, kassert_eq};
         use alloc::sync::Arc;
         use lumen_vm::{MapPlace, PAGE_SIZE as P, Prot};
@@ -1495,7 +1495,7 @@ crate::ktest!(
             unsafe { core::slice::from_raw_parts(super::phys_to_virt(first.phys.start()).as_ptr::<u8>(), P as usize) };
         kassert!(bytes.iter().all(|&b| b == 0));
         kassert!(second_missing);
-        kassert_eq!(parent.handle_page_fault(S + P, 1 << 1), FaultResult::Resolved);
+        kassert!(parent.handle_page_fault(S + P, 1 << 1).is_resolved());
         let second = file_vm_leaf(&parent, S + P).ok_or("second page did not fault in")?;
         kassert_eq!(user_count(second.phys), 2); // object plus leaf
         parent.teardown();

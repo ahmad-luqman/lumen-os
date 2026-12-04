@@ -576,7 +576,7 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     let error_code = 1 << 1;
     let growth = crate::mm::user_vm::StackGrowth::Deny;
     match space.handle_page_fault_with(addr, error_code, growth) {
-        crate::mm::user_vm::FaultResult::Resolved => Ok(()),
+        crate::mm::user_vm::FaultResult::Resolved(_) => Ok(()),
         crate::mm::user_vm::FaultResult::OutOfMemory => {
             use crate::mm::oom::{self, Recovered};
             match oom::recover(&space, addr, error_code, growth) {
@@ -791,7 +791,23 @@ pub fn handle_non_canonical_return(rip: u64) {
 
 /// Dispatch a Linux x86-64 ring-3 syscall through `crate::linux::syscall`.
 pub fn dispatch_syscall(frame: &mut SyscallFrame) -> SyscallReturn {
-    linux_syscall::dispatch(frame)
+    let nr = frame.rax;
+    let trace_start = if crate::trace::linux_enabled() { Some(arch::rdtsc()) } else { None };
+    let mode = linux_syscall::dispatch(frame);
+    if let Some(start) = trace_start
+        && let Some(thread) = crate::linux::process::try_current_thread()
+    {
+        let process = thread.process();
+        let pid = process.pid();
+        if crate::trace::linux_accepts(pid) {
+            let ticks = arch::rdtsc().saturating_sub(start);
+            let ret = frame.rax as i64;
+            let tid = thread.tid();
+            process.trace_counters().record_syscall(nr);
+            crate::trace::record_linux_syscall(pid, lumen_trace::kind::Syscall { nr, ret, ticks, tid });
+        }
+    }
+    mode
 }
 
 /// Test-only syscall hooks invoked ONLY when `Process::allow_test_syscalls`

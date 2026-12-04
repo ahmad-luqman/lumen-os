@@ -182,6 +182,13 @@ impl ProcTable {
     pub(super) fn active_pids(&self) -> Vec<u32> {
         self.procs.keys().copied().filter(|&pid| pid != INIT_PID).collect()
     }
+    pub(super) fn live_processes(&self) -> Vec<(u32, Arc<Process>)> {
+        self.procs
+            .iter()
+            .filter(|&(&pid, _)| pid != INIT_PID && !matches!(self.tree.state(pid), Some(ProcState::Zombie(_))))
+            .map(|(&pid, proc)| (pid, Arc::clone(proc)))
+            .collect()
+    }
     pub(super) fn has_extra_threads(&self, pid: u32) -> bool {
         !self.tree.threads(pid).is_empty()
     }

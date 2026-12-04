@@ -19,8 +19,9 @@
 //! goes to are `lumen_trace::kind`'s.
 
 use core::fmt;
+use core::sync::atomic::{AtomicU64, Ordering};
 
-use lumen_trace::kind::{self, Irq, LockWait, RunQueue, RunQueueOp, Switch};
+use lumen_trace::kind::{self, FutexWait, Irq, LockWait, PageFault, RunQueue, RunQueueOp, Switch, Syscall};
 use lumen_trace::{Event, Missing, Since, Stream, TraceRing};
 
 use crate::arch;
@@ -42,6 +43,78 @@ static RINGS: [TraceRing<EVENTS>; arch::MAX_CPUS] = [const { TraceRing::new() };
 pub const XRAY_EVENTS: usize = EVENTS;
 
 static XRAY_RINGS: [TraceRing<XRAY_EVENTS>; arch::MAX_CPUS] = [const { TraceRing::new() }; arch::MAX_CPUS];
+
+/// Events a Linux workload trace ring holds (a power of two): 224 KiB a CPU.
+pub const LINUX_EVENTS: usize = EVENTS;
+
+static LINUX_RINGS: [TraceRing<LINUX_EVENTS>; arch::MAX_CPUS] = [const { TraceRing::new() }; arch::MAX_CPUS];
+
+const LINUX_OFF: u64 = 0;
+const LINUX_ALL: u64 = 1;
+const LINUX_PID_TAG: u64 = 1 << 32;
+
+/// Global Linux workload trace filter (M11, X): off by default (`0`),
+/// all processes (`1`), or a single thread group (`(1 << 32) | pid`).
+/// When off, each trace point pays one relaxed load and a branch.
+pub static LINUX: AtomicU64 = AtomicU64::new(LINUX_OFF);
+
+/// Decoded state of [`LINUX`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LinuxFilter {
+    Off,
+    All,
+    Pid(u32),
+}
+
+impl LinuxFilter {
+    const fn encode(self) -> u64 {
+        match self {
+            LinuxFilter::Off => LINUX_OFF,
+            LinuxFilter::All => LINUX_ALL,
+            LinuxFilter::Pid(pid) => LINUX_PID_TAG | (pid as u64),
+        }
+    }
+
+    #[cfg(feature = "ktest")]
+    const fn decode(raw: u64) -> Self {
+        if raw == LINUX_OFF {
+            LinuxFilter::Off
+        } else if raw == LINUX_ALL {
+            LinuxFilter::All
+        } else {
+            LinuxFilter::Pid(raw as u32)
+        }
+    }
+}
+
+/// Current Linux workload trace filter.
+#[cfg(feature = "ktest")]
+pub fn linux_filter() -> LinuxFilter {
+    LinuxFilter::decode(LINUX.load(Ordering::Relaxed))
+}
+
+/// Fast check at trace-point entry: one relaxed load and a branch when off.
+#[inline]
+pub fn linux_enabled() -> bool {
+    LINUX.load(Ordering::Relaxed) != LINUX_OFF
+}
+
+/// Whether the current Linux trace filter accepts events for thread group `pid`.
+#[inline]
+pub fn linux_accepts(pid: u32) -> bool {
+    let raw = LINUX.load(Ordering::Relaxed);
+    raw == LINUX_ALL || (raw != LINUX_OFF && raw == (LINUX_PID_TAG | u64::from(pid)))
+}
+
+/// Set the Linux workload trace filter and emit the interface log line.
+pub fn set_linux_filter(filter: LinuxFilter) {
+    LINUX.store(filter.encode(), Ordering::Relaxed);
+    match filter {
+        LinuxFilter::All => log::info!(target: "trace", "linux tracing on (all)"),
+        LinuxFilter::Pid(pid) => log::info!(target: "trace", "linux tracing on (pid {pid})"),
+        LinuxFilter::Off => log::info!(target: "trace", "linux tracing off"),
+    }
+}
 
 /// What an event records. Stored as the event's `kind`; the numbers are
 /// `lumen_trace::kind`'s.
@@ -75,22 +148,28 @@ pub enum Kind {
     Irq = kind::IRQ,
     /// X-ray ring: a `SpinLock` had to wait ([`LockWait`]).
     LockWait = kind::LOCK_WAIT,
+    /// Linux ring: a Linux syscall completed ([`Syscall`]).
+    Syscall = kind::SYSCALL,
+    /// Linux ring: a ring-3 page fault was handled ([`PageFault`]).
+    PageFault = kind::PAGE_FAULT,
+    /// Linux ring: a futex wait returned ([`FutexWait`]).
+    FutexWait = kind::FUTEX_WAIT,
     /// Recorded by in-kernel tests.
     Test = kind::TEST,
 }
 
 impl Kind {
-    /// Whether it goes to the X-ray rings (`lumen_trace::kind::stream_of`):
-    /// those have typed recorders, and `ktrace!` refuses them at compile
-    /// time.
-    pub const fn is_xray(self) -> bool {
-        matches!(kind::stream_of(self as u16), Stream::Xray)
+    /// Whether it goes to the main rings (`lumen_trace::kind::stream_of`):
+    /// X-ray and Linux kinds have typed recorders, and `ktrace!` refuses them
+    /// at compile time.
+    pub const fn is_main(self) -> bool {
+        matches!(kind::stream_of(self as u16), Stream::Main)
     }
 }
 
 impl Kind {
     // Keep in step with the enum: a kind missing here prints as a raw number.
-    const ALL: [Kind; 9] = [
+    const ALL: [Kind; 12] = [
         Kind::BootPhase,
         Kind::Exception,
         Kind::Log,
@@ -99,6 +178,9 @@ impl Kind {
         Kind::RunQueue,
         Kind::Irq,
         Kind::LockWait,
+        Kind::Syscall,
+        Kind::PageFault,
+        Kind::FutexWait,
         Kind::Test,
     ];
 
@@ -116,6 +198,9 @@ impl Kind {
             Kind::RunQueue => "runq",
             Kind::Irq => "irq",
             Kind::LockWait => "lock",
+            Kind::Syscall => "syscall",
+            Kind::PageFault => "page-fault",
+            Kind::FutexWait => "futex-wait",
             Kind::Test => "test",
         }
     }
@@ -226,6 +311,26 @@ pub fn xray_ring(cpu: usize) -> Option<&'static TraceRing<XRAY_EVENTS>> {
     XRAY_RINGS.get(cpu)
 }
 
+/// Record a Linux syscall event in this CPU's Linux ring. Lock-free, never allocates.
+pub fn record_linux_syscall(pid: u32, sc: Syscall) {
+    record_linux(pid, Kind::Syscall, sc.args());
+}
+
+/// Record a ring-3 page fault event in this CPU's Linux ring. Lock-free, never allocates.
+pub fn record_linux_page_fault(pid: u32, pf: PageFault) {
+    record_linux(pid, Kind::PageFault, pf.args());
+}
+
+/// Record a completed futex wait event in this CPU's Linux ring. Lock-free, never allocates.
+pub fn record_linux_futex_wait(pid: u32, fw: FutexWait) {
+    record_linux(pid, Kind::FutexWait, fw.args());
+}
+
+fn record_linux(pid: u32, kind: Kind, args: [u64; 4]) {
+    let cpu = arch::cpu_index();
+    let _ = LINUX_RINGS[cpu].record(arch::rdtsc(), cpu as u16, kind as u16, pid, args);
+}
+
 /// Record a run-queue change in the X-ray ring of the queue's CPU
 /// (`rq.cpu`), stamped with this CPU's index (another CPU's when a wake
 /// from here queues there). The scheduler calls it under that queue's
@@ -303,6 +408,7 @@ pub fn read(stream: Stream, cpu: usize, since: u64, out: &mut [Event]) -> Result
     let ring: &TraceRing<EVENTS> = match stream {
         Stream::Main => &RINGS[cpu],
         Stream::Xray => &XRAY_RINGS[cpu],
+        Stream::Linux => &LINUX_RINGS[cpu],
     };
     let next = ring.written();
     if since > next {
@@ -337,7 +443,7 @@ pub fn record_in<const N: usize>(ring: &TraceRing<N>, kind: Kind, args: [u64; 4]
 /// recorded after (it stamps this CPU's index, read through GS, which
 /// `arch::init_early` sets).
 pub fn record_at<const N: usize>(ring: &TraceRing<N>, tsc: u64, kind: Kind, args: [u64; 4]) {
-    debug_assert!(!kind.is_xray(), "{kind:?} goes to the X-ray rings, through its typed recorder");
+    debug_assert!(kind.is_main(), "{kind:?} goes to a typed stream ring, through its typed recorder");
     // pid 0 until processes (M2) exist. A dropped event is counted in the
     // ring's `dropped()`; recording never fails loudly.
     let _ = ring.record(tsc, arch::cpu_index() as u16, kind as u16, 0, args);
@@ -489,7 +595,7 @@ pub const fn args<const M: usize>(given: [u64; M]) -> [u64; 4] {
 #[macro_export]
 macro_rules! ktrace {
     ($kind:expr $(, $arg:expr)* $(,)?) => {{
-        const { assert!(!$kind.is_xray(), "an X-ray kind: use its typed recorder") };
+        const { assert!($kind.is_main(), "not a main-ring kind: use its typed recorder") };
         $crate::trace::record_in($crate::trace::ring(), $kind, $crate::trace::args([$($arg as u64),*]))
     }};
 }
@@ -557,6 +663,29 @@ impl fmt::Display for Describe<'_> {
             },
             Kind::LockWait => match LockWait::decode(e) {
                 Some(w) => write!(f, " lock={:#x} spins={} waited={} line={}", w.lock, w.spins, w.waited, w.line),
+                None => raw_args(f, a),
+            },
+            Kind::Syscall => match Syscall::decode(e) {
+                Some(sc) => match lumen_trace::syscall_name(sc.nr) {
+                    Some(name) => write!(f, " {name}({}) ret={} ticks={} tid={}", sc.nr, sc.ret, sc.ticks, sc.tid),
+                    None => write!(f, " nr={} ret={} ticks={} tid={}", sc.nr, sc.ret, sc.ticks, sc.tid),
+                },
+                None => raw_args(f, a),
+            },
+            Kind::PageFault => match PageFault::decode(e) {
+                Some(pf) => write!(
+                    f,
+                    " cr2={:#x} err={:#x} {} rip={:#x} ticks={}",
+                    pf.cr2,
+                    pf.err,
+                    pf.outcome.name(),
+                    pf.rip,
+                    pf.ticks
+                ),
+                None => raw_args(f, a),
+            },
+            Kind::FutexWait => match FutexWait::decode(e) {
+                Some(fw) => write!(f, " uaddr={:#x} ticks={} ret={} op={:#x}", fw.uaddr, fw.ticks, fw.result, fw.op),
                 None => raw_args(f, a),
             },
             Kind::Test => raw_args(f, a),
@@ -1347,6 +1476,172 @@ crate::ktest!(
         kassert!((1..=arch::MAX_CPUS).contains(&n));
         kassert!(crate::smp::online_lapic_id(n - 1).is_some());
         kassert!((n..arch::MAX_CPUS).all(|c| crate::smp::online_lapic_id(c).is_none()));
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+struct LinuxFilterGuard(LinuxFilter);
+
+#[cfg(feature = "ktest")]
+impl LinuxFilterGuard {
+    fn set(filter: LinuxFilter) -> Self {
+        let prev = linux_filter();
+        set_linux_filter(filter);
+        Self(prev)
+    }
+}
+
+#[cfg(feature = "ktest")]
+impl Drop for LinuxFilterGuard {
+    fn drop(&mut self) {
+        set_linux_filter(self.0);
+    }
+}
+
+crate::ktest!(
+    fn linux_trace_off_records_no_events_and_keeps_counters_zero() {
+        use crate::arch::syscall::SyscallFrame;
+        use crate::linux::process::{current_process, in_test_process};
+        use crate::{kassert, kassert_eq};
+        in_test_process(|_| {
+            let _guard = LinuxFilterGuard::set(LinuxFilter::Off);
+            let proc = current_process();
+            let pid = proc.pid();
+            let before_heads: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
+            // Burst of real syscalls through dispatch_syscall and a fresh anon fault.
+            for _ in 0..64 {
+                let mut frame = SyscallFrame { rax: 110, ..Default::default() }; // getppid
+                let _ = crate::user::dispatch_syscall(&mut frame);
+            }
+            if let Some(space) = proc.address_space() {
+                let va = space
+                    .map_anon_at(
+                        lumen_vm::MapPlace::Hint(None),
+                        lumen_vm::PAGE_SIZE,
+                        lumen_vm::Prot::READ | lumen_vm::Prot::WRITE,
+                        crate::mm::user_vm::Sharing::Private,
+                        crate::mm::user_vm::MapLock::UNLIMITED,
+                    )
+                    .map_err(|_| "map_anon_at")?;
+                kassert!(space.handle_page_fault(va, 1 << 1).is_resolved());
+            }
+            // Off: zero events written to any CPU's Linux ring, and counters untouched.
+            for (c, &before) in before_heads.iter().enumerate() {
+                kassert_eq!(LINUX_RINGS[c].written(), before);
+            }
+            let snap = proc.trace_counters().snapshot(pid);
+            kassert_eq!(snap.syscalls_total, 0);
+            kassert!(snap.syscalls.is_empty());
+            kassert_eq!(snap.faults, [0; lumen_trace::kind::FaultOutcome::COUNT]);
+            kassert_eq!((snap.futex_waits, snap.futex_wait_ticks), (0, 0));
+
+            // Turn filter All on: 10 getppid calls count exactly 10 and land in Stream::Linux.
+            set_linux_filter(LinuxFilter::All);
+            let after_on_heads: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
+            for _ in 0..10 {
+                let mut frame = SyscallFrame { rax: 110, ..Default::default() };
+                let _ = crate::user::dispatch_syscall(&mut frame);
+            }
+            let snap = proc.trace_counters().snapshot(pid);
+            kassert_eq!(snap.syscalls_total, 10);
+            kassert_eq!(snap.syscalls.as_slice(), &[(110, 10)]);
+            let added: u64 = (0..arch::MAX_CPUS).map(|c| LINUX_RINGS[c].written() - after_on_heads[c]).sum();
+            kassert_eq!(added, 10);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn linux_trace_pid_filter_excludes_other_pids() {
+        use crate::arch::syscall::SyscallFrame;
+        use crate::linux::process::{current_process, in_test_process};
+        use crate::{kassert, kassert_eq};
+        in_test_process(|_| {
+            let proc = current_process();
+            let pid = proc.pid();
+            let other_pid = pid.wrapping_add(1000).max(2);
+            let _guard = LinuxFilterGuard::set(LinuxFilter::Pid(other_pid));
+            let before_heads: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
+            for _ in 0..16 {
+                let mut frame = SyscallFrame { rax: 110, ..Default::default() }; // getppid
+                let _ = crate::user::dispatch_syscall(&mut frame);
+            }
+            for (c, &before) in before_heads.iter().enumerate() {
+                kassert_eq!(LINUX_RINGS[c].written(), before);
+            }
+            kassert_eq!(proc.trace_counters().snapshot(pid).syscalls_total, 0);
+
+            // Switch filter to this exact pid: events now record with e.pid == pid.
+            set_linux_filter(LinuxFilter::Pid(pid));
+            let since: [u64; arch::MAX_CPUS] = core::array::from_fn(|c| LINUX_RINGS[c].written());
+            for _ in 0..5 {
+                let mut frame = SyscallFrame { rax: 110, ..Default::default() };
+                let _ = crate::user::dispatch_syscall(&mut frame);
+            }
+            let snap = proc.trace_counters().snapshot(pid);
+            kassert_eq!(snap.syscalls_total, 5);
+            kassert_eq!(snap.syscalls.as_slice(), &[(110, 5)]);
+            let mut out = [Event::default(); 16];
+            let mut matched = 0usize;
+            for (c, &s) in since.iter().enumerate().take(cpus()) {
+                if let Ok(r) = read(Stream::Linux, c, s, &mut out) {
+                    for e in &out[..r.copied] {
+                        if e.pid == pid && Syscall::decode(e).is_some_and(|sc| sc.nr == 110) {
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+            kassert!(matched == 5);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn linux_trace_event_args_layouts() {
+        use crate::{kassert, kassert_eq};
+        use lumen_trace::kind::FaultOutcome;
+        let me = arch::cpu_index();
+        let main_before = RINGS[me].written();
+        let xray_before = XRAY_RINGS[me].written();
+        let linux_since = LINUX_RINGS[me].written();
+
+        let sc = Syscall { nr: 110, ret: -11, ticks: 4321, tid: 88 };
+        let pf = PageFault { cr2: 0x7f00_1234, err: 0x7, outcome: FaultOutcome::Cow, rip: 0x40_1000, ticks: 999 };
+        let fw = FutexWait { uaddr: 0x7fff_4000, ticks: 5555, result: -110, op: 0x80 };
+        record_linux_syscall(77, sc);
+        record_linux_page_fault(77, pf);
+        record_linux_futex_wait(77, fw);
+
+        let mut out = [Event::default(); 16];
+        let r = read(Stream::Linux, me, linux_since, &mut out).map_err(|_| "linux read failed")?;
+        kassert!(r.copied >= 3);
+        let events = &out[..r.copied];
+        let e_sc = events.iter().find(|e| e.pid == 77 && e.kind == kind::SYSCALL).ok_or("missing SYSCALL")?;
+        let e_pf = events.iter().find(|e| e.pid == 77 && e.kind == kind::PAGE_FAULT).ok_or("missing PAGE_FAULT")?;
+        let e_fw = events.iter().find(|e| e.pid == 77 && e.kind == kind::FUTEX_WAIT).ok_or("missing FUTEX_WAIT")?;
+
+        kassert_eq!(e_sc.args, [110, (-11i64) as u64, 4321, 88]);
+        kassert_eq!(Syscall::decode(e_sc), Some(sc));
+        kassert_eq!(e_pf.args, [0x7f00_1234, 0x7 | (3 << 32), 0x40_1000, 999]);
+        kassert_eq!(PageFault::decode(e_pf), Some(pf));
+        kassert_eq!(e_fw.args, [0x7fff_4000, 5555, (-110i64) as u64, 0x80]);
+        kassert_eq!(FutexWait::decode(e_fw), Some(fw));
+
+        // Describe formats each Linux event kind readably.
+        kassert!(describe(e_sc).as_str().contains("getppid(110)"));
+        kassert!(describe(e_pf).as_str().contains("Cow"));
+        kassert!(describe(e_fw).as_str().contains("futex-wait"));
+
+        // Linux events never enter the main or X-ray rings.
+        let mut other = [Event::default(); 32];
+        let mr = read(Stream::Main, me, main_before, &mut other).map_err(|_| "main read")?;
+        kassert!(!other[..mr.copied].iter().any(|e| e.pid == 77));
+        let xr = read(Stream::Xray, me, xray_before, &mut other).map_err(|_| "xray read")?;
+        kassert!(!other[..xr.copied].iter().any(|e| e.pid == 77));
         Ok(())
     }
 );

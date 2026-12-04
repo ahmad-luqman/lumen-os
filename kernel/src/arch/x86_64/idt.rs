@@ -813,6 +813,8 @@ fn dispatch(frame: &mut TrapFrame) {
                 // Step 3: resolve demand paging in the current thread's
                 // `AddressSpace`. Drop `Arc<AddressSpace>` before step 4 so a
                 // fatal unwind never leaks a reference.
+                let trace_start =
+                    if from_user && crate::trace::linux_enabled() { Some(crate::arch::rdtsc()) } else { None };
                 let fault = if in_user_range {
                     let growth = crate::linux::process::current_stack_growth();
                     crate::sched::current_address_space()
@@ -820,7 +822,28 @@ fn dispatch(frame: &mut TrapFrame) {
                 } else {
                     None
                 };
-                let resolved = fault == Some(crate::mm::user_vm::FaultResult::Resolved);
+                if let Some(start) = trace_start
+                    && let Some(thread) = crate::linux::process::try_current_thread()
+                {
+                    let process = thread.process();
+                    let pid = process.pid();
+                    if crate::trace::linux_accepts(pid) {
+                        let outcome = fault.map_or(lumen_trace::kind::FaultOutcome::Segv, |f| f.outcome());
+                        let ticks = crate::arch::rdtsc().saturating_sub(start);
+                        process.trace_counters().record_fault(outcome);
+                        crate::trace::record_linux_page_fault(
+                            pid,
+                            lumen_trace::kind::PageFault {
+                                cr2,
+                                err: frame.error_code as u32,
+                                outcome,
+                                rip: frame.rip,
+                                ticks,
+                            },
+                        );
+                    }
+                }
+                let resolved = fault.is_some_and(|f| f.is_resolved());
 
                 // Step 4: disable interrupts (IF = 0, depth == 0) BEFORE
                 // returning to `lumen_isr_common` (keeping `swapgs; iretq`

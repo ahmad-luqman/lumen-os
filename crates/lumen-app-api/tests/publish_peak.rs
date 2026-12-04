@@ -13,8 +13,8 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use lumen_app_api::layout::Rect;
-use lumen_app_api::limits::{TEXT_BYTES, TREE_BYTES, TREE_COPIES_BYTES, TREE_NODES};
-use lumen_app_api::tree::{Common, IdMap, Node, Text, Tree};
+use lumen_app_api::limits::{TABLE_TEXT_BYTES, TEXT_BYTES, TREE_BYTES, TREE_COPIES_BYTES, TREE_NODES};
+use lumen_app_api::tree::{Common, IdMap, Node, TableText, Text, Tree};
 use lumen_app_api::wire::CappedVec;
 use lumen_ui::{AutomationNode, NodeId};
 
@@ -113,12 +113,21 @@ fn worst() -> Vec<(&'static str, Vec<u8>)> {
     // Labels with short names and long texts.
     let lopsided =
         (1..=TREE_NODES as u64).map(|id| Node::Label { common: common(id, odd(11)), text: odd(42) }).collect();
+    // Maximum-size Table nodes filled with control characters (3× expansion).
+    let tables = (1..=15u64)
+        .map(|id| Node::Table {
+            common: common(id, odd(16)),
+            focused: false,
+            text: TableText::cut(&"\u{1b}".repeat(TABLE_TEXT_BYTES)),
+        })
+        .collect();
     vec![
         ("many labels", encode(many)),
         ("long texts", encode(long)),
         ("a long list", encode(list)),
         ("a deep chain", encode(chain)),
         ("labels of 11 + 42", encode(lopsided)),
+        ("tables of 4 KiB", encode(tables)),
     ]
 }
 

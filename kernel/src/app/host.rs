@@ -13,7 +13,7 @@ use alloc::vec::Vec;
 use lumen_app_api::end::EndReason;
 use lumen_app_api::limits::{BYTE_FUEL, CALL_FUEL, EVENT_FUEL, LOG_FUEL, TEXT_BYTES, TRACE_EVENTS_PER_READ};
 use lumen_app_api::text::{self, LogText};
-use lumen_app_api::trace::{EVENT_SIZE, HEADER_SIZE, events_that_fit, header};
+use lumen_app_api::trace::{EVENT_SIZE, HEADER_SIZE, LinuxTraceMode, encode_linux_counts, events_that_fit, header};
 use lumen_app_api::{Error, Grant, Kind, LogLevel, range, returned, returned64};
 use lumen_trace::{Event, Stream};
 use wasmi::{Caller, Linker};
@@ -157,6 +157,12 @@ pub(super) fn define(linker: &mut Linker<AppCtx>) -> Result<(), wasmi::Error> {
             entry(&mut c, |c| Ok(returned(trace_read(c, h, stream, cpu, since, buf, len))))
         },
     )?;
+    linker.func_wrap(m, "trace_linux", |mut c: C<'_>, h: i32, mode: i32, pid: i32| -> Res<i32> {
+        entry(&mut c, |c| Ok(returned(trace_linux(c, h, mode, pid))))
+    })?;
+    linker.func_wrap(m, "trace_linux_counts", |mut c: C<'_>, h: i32, buf: i32, len: i32| -> Res<i32> {
+        entry(&mut c, |c| Ok(returned(trace_linux_counts(c, h, buf, len))))
+    })?;
     super::window::define(linker)
 }
 
@@ -233,6 +239,44 @@ pub(super) fn read_trace(stream: i32, cpu: i32, since: i64, len: usize) -> Resul
     bytes.extend_from_slice(&header(r.next, r.missed));
     for e in &events[..r.copied] {
         bytes.extend_from_slice(&lumen_app_api::trace::event(e));
+    }
+    Ok(bytes)
+}
+
+fn trace_linux(c: &mut C<'_>, h: i32, mode: i32, pid: i32) -> Result<i32, Error> {
+    c.data().grant_of(h, Kind::Trace)?;
+    set_trace_linux(mode, pid)?;
+    Ok(0)
+}
+
+/// `trace_linux`'s argument validation and filter update (shared with ktests).
+pub(super) fn set_trace_linux(mode: i32, pid: i32) -> Result<(), Error> {
+    let filter = match LinuxTraceMode::from_number(mode).ok_or(Error::BadArgument)? {
+        LinuxTraceMode::Off if pid == 0 => trace::LinuxFilter::Off,
+        LinuxTraceMode::All if pid == 0 => trace::LinuxFilter::All,
+        LinuxTraceMode::Pid if pid > 0 => trace::LinuxFilter::Pid(pid as u32),
+        _ => return Err(Error::BadArgument),
+    };
+    trace::set_linux_filter(filter);
+    Ok(())
+}
+
+fn trace_linux_counts(c: &mut C<'_>, h: i32, buf: i32, len: i32) -> Result<i32, Error> {
+    c.data().grant_of(h, Kind::Trace)?;
+    let out = range::range(buf, len, memory_len(c))?;
+    let bytes = read_linux_counts(out.len())?;
+    runtime::charge(&mut *c, BYTE_FUEL * bytes.len() as u64);
+    write_out(c, out.start, &bytes);
+    Ok(bytes.len() as i32)
+}
+
+/// `trace_linux_counts`'s encoding and buffer check (shared with ktests).
+pub(super) fn read_linux_counts(len: usize) -> Result<Vec<u8>, Error> {
+    let tsc_hz = time::tsc().map_or(0, |c| c.hz());
+    let procs = crate::linux::process::linux_trace_counts();
+    let bytes = encode_linux_counts(tsc_hz, &procs);
+    if bytes.len() > len {
+        return Err(Error::BufferTooSmall);
     }
     Ok(bytes)
 }

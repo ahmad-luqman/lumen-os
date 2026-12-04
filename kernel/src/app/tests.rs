@@ -860,7 +860,7 @@ crate::ktest!(
         crate::kassert_eq!(host::read_trace(0, cpu, 0, one - 1), Err(Error::BufferTooSmall));
         crate::kassert!(host::read_trace(0, cpu, 0, one).is_ok());
         // Unknown streams and CPUs, negative values.
-        for (stream, c, since) in [(2, cpu, 0), (-1, cpu, 0), (0, -1, 0), (0, 99, 0), (0, cpu, -1)] {
+        for (stream, c, since) in [(3, cpu, 0), (-1, cpu, 0), (0, -1, 0), (0, 99, 0), (0, cpu, -1)] {
             crate::kassert_eq!(host::read_trace(stream, c, since, one), Err(Error::BadArgument));
         }
         // Enough events on that CPU's main ring to pass one read's cap,
@@ -915,7 +915,39 @@ crate::ktest!(
         crate::kassert!(caught_up);
         let x = host::read_trace(1, cpu, 0, one).map_err(|_| "the X-ray ring refused")?;
         crate::kassert!(x.len() >= HEADER_SIZE);
+        let l = host::read_trace(2, cpu, 0, one).map_err(|_| "the Linux ring refused")?;
+        crate::kassert!(l.len() >= HEADER_SIZE);
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn trace_linux_host_calls_validate_and_round_trip() {
+        use lumen_app_api::trace::{LINUX_COUNTS_HEADER_SIZE, LinuxTraceMode, decode_linux_counts};
+        // Save and restore global filter so this test leaves tracing off.
+        let prev = crate::trace::linux_filter();
+        let res = (|| -> crate::ktest::TestResult {
+            // Bad modes and mismatched pids are refused.
+            for (mode, pid) in [(-1, 0), (3, 0), (0, 1), (1, 1), (2, 0), (2, -5)] {
+                crate::kassert_eq!(host::set_trace_linux(mode, pid), Err(Error::BadArgument));
+            }
+            crate::kassert_eq!(host::set_trace_linux(LinuxTraceMode::All as i32, 0), Ok(()));
+            crate::kassert_eq!(crate::trace::linux_filter(), crate::trace::LinuxFilter::All);
+            crate::kassert_eq!(host::set_trace_linux(LinuxTraceMode::Pid as i32, 42), Ok(()));
+            crate::kassert_eq!(crate::trace::linux_filter(), crate::trace::LinuxFilter::Pid(42));
+            crate::kassert_eq!(host::set_trace_linux(LinuxTraceMode::Off as i32, 0), Ok(()));
+            crate::kassert_eq!(crate::trace::linux_filter(), crate::trace::LinuxFilter::Off);
+
+            // Buffer too small for the header is refused without panicking.
+            crate::kassert_eq!(host::read_linux_counts(LINUX_COUNTS_HEADER_SIZE - 1), Err(Error::BufferTooSmall));
+            // Large enough buffer decodes cleanly.
+            let bytes = host::read_linux_counts(64 * 1024).map_err(|_| "read_linux_counts failed")?;
+            let (_, procs) = decode_linux_counts(&bytes).ok_or("decode_linux_counts failed")?;
+            let _ = procs;
+            Ok(())
+        })();
+        crate::trace::set_linux_filter(prev);
+        res
     }
 );
 

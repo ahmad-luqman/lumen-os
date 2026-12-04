@@ -58,6 +58,8 @@ pub enum Role {
     MenuItem,
     /// A terminal window's grid (M11, T).
     Terminal,
+    /// A read-only table of rows and tab-separated cells (M11, X).
+    Table,
 }
 
 /// The kind of value a role's node has.
@@ -70,7 +72,7 @@ pub enum ValueKind {
 
 impl Role {
     /// Every role.
-    pub const ALL: [Role; 11] = [
+    pub const ALL: [Role; 12] = [
         Role::Window,
         Role::Group,
         Role::Label,
@@ -82,6 +84,7 @@ impl Role {
         Role::Menu,
         Role::MenuItem,
         Role::Terminal,
+        Role::Table,
     ];
 
     /// Its place in [`Role::ALL`] (checked at compile time).
@@ -103,6 +106,7 @@ impl Role {
             Role::Menu => "menu",
             Role::MenuItem => "menuitem",
             Role::Terminal => "terminal",
+            Role::Table => "table",
         }
     }
 
@@ -119,13 +123,14 @@ impl Role {
             Role::Menu => &[A::Press, A::Focus],
             Role::MenuItem => &[A::Press],
             Role::Terminal => &[A::Type, A::Key, A::Resize, A::Focus],
+            Role::Table => &[A::Focus],
         }
     }
 
     /// The kind of value its nodes have (`None`: no value).
     pub fn value_kind(self) -> Option<ValueKind> {
         match self {
-            Role::Label | Role::TextField | Role::Terminal => Some(ValueKind::Text),
+            Role::Label | Role::TextField | Role::Terminal | Role::Table => Some(ValueKind::Text),
             Role::Checkbox => Some(ValueKind::Checked),
             Role::List => Some(ValueKind::Selected),
             _ => None,
@@ -140,6 +145,7 @@ impl Role {
         let h = StateFlags::HIDDEN;
         match self {
             Role::Window | Role::Terminal => f,
+            Role::Table => f.with(h),
             Role::Group | Role::Label | Role::MenuItem => d.with(h),
             Role::Button | Role::Checkbox | Role::TextField | Role::List => f.with(d).with(h),
             Role::ListItem => s.with(d).with(h),
@@ -571,6 +577,13 @@ impl AutomationNode {
         AutomationNode::new(id, Role::Terminal, name, Some(Value::Text(String::from(text))), state, bounds, Vec::new())
     }
 
+    /// A read-only table node (M11, X): role `table`, value rows joined by
+    /// `\n` and cells by `\t`.
+    pub fn table(id: NodeId, name: &str, text: &str, bounds: Rect, focused: bool) -> AutomationNode {
+        let state = StateFlags::NONE.with_if(StateFlags::FOCUSED, focused);
+        AutomationNode::new(id, Role::Table, name, Some(Value::Text(String::from(text))), state, bounds, Vec::new())
+    }
+
     pub fn id(&self) -> NodeId {
         self.id
     }
@@ -639,6 +652,7 @@ mod tests {
             AutomationNode::menu(id(), "m", r(), true, true, true, Vec::new()),
             AutomationNode::menu_item(id(), "mi", r(), true),
             AutomationNode::terminal(id(), "text", "lumen>", r(), true),
+            AutomationNode::table(id(), "tbl", "a\tb\n1\t2", r(), true),
         ];
         nodes.into_iter().map(|n| n.hidden_if(true)).collect()
     }
@@ -658,7 +672,7 @@ mod tests {
         use ValueKind as V;
         let (f, d, s, e) = (StateFlags::FOCUSED, StateFlags::DISABLED, StateFlags::SELECTED, StateFlags::EXPANDED);
         let h = StateFlags::HIDDEN;
-        let table: [(Role, Option<V>, &[A], StateFlags); 11] = [
+        let table: [(Role, Option<V>, &[A], StateFlags); 12] = [
             (Role::Window, None, &[A::Focus, A::Close, A::Minimize, A::Restore], f),
             (Role::Group, None, &[], d.with(h)),
             (Role::Label, Some(V::Text), &[], d.with(h)),
@@ -670,6 +684,7 @@ mod tests {
             (Role::Menu, None, &[A::Press, A::Focus], f.with(d).with(e).with(h)),
             (Role::MenuItem, None, &[A::Press], d.with(h)),
             (Role::Terminal, Some(V::Text), &[A::Type, A::Key, A::Resize, A::Focus], f),
+            (Role::Table, Some(V::Text), &[A::Focus], f.with(h)),
         ];
         assert_eq!(table.map(|row| row.0), Role::ALL);
         for (role, value, actions, flags) in table {

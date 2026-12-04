@@ -207,6 +207,22 @@ impl Trace {
         };
         check(r)
     }
+
+    /// Control Linux workload tracing (`Off`, `All`, or `Pid(tgid)`).
+    pub fn set_linux(&self, mode: api::trace::LinuxTraceMode, pid: u32) -> Result<()> {
+        let pid = i32::try_from(pid).map_err(|_| Error::BadArgument)?;
+        check(sys::trace_linux(self.0.raw(), mode as i32, pid)).map(|_| ())
+    }
+
+    /// Copy live per-process Linux trace counters into `buf`, returning bytes
+    /// written (decode with `api::trace::decode_linux_counts`).
+    pub fn linux_counts(&self, buf: &mut [u8]) -> Result<usize> {
+        let len = i32::try_from(buf.len()).unwrap_or(i32::MAX);
+        // SAFETY: `buf` is ours to write, and the host writes at most `len`
+        // bytes of it.
+        let r = unsafe { sys::trace_linux_counts(self.0.raw(), ptr(buf.as_mut_ptr()), len) };
+        check(r).map(|n| n as usize)
+    }
 }
 
 /// The desktop (`caps` `desktop`): opening a window, and the UI font.

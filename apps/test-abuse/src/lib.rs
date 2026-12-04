@@ -189,7 +189,7 @@ fn calls(c: &mut Checks) {
     };
     c.check("trace_read below one event", read(trace, 0, 0, 0, o, 71), Err(Error::BufferTooSmall));
     c.holds("trace_read too small wrote nothing", out.iter().all(|&b| b == 0xa5));
-    c.check("trace_read stream 2", read(trace, 2, 0, 0, o, 72), Err(Error::BadArgument));
+    c.check("trace_read stream 3", read(trace, 3, 0, 0, o, 72), Err(Error::BadArgument));
     c.check("trace_read stream -1", read(trace, -1, 0, 0, o, 72), Err(Error::BadArgument));
     c.check("trace_read cpu -1", read(trace, 0, -1, 0, o, 72), Err(Error::BadArgument));
     c.check("trace_read cpu 99", read(trace, 0, 99, 0, o, 72), Err(Error::BadArgument));

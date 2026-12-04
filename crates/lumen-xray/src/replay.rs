@@ -18,11 +18,14 @@
 //! Column 0 is every CPU's backlog (left out of the counts: a gap), as a
 //! live view's first column is.
 
+use alloc::vec;
 use alloc::vec::Vec;
 use lumen_trace::Event;
-use lumen_trace::kind::{self, Irq, LockWait, RunQueue, RunQueueOp, Stream, Switch, ThreadState};
+use lumen_trace::kind::{
+    self, FaultOutcome, FutexWait, Irq, LockWait, PageFault, RunQueue, RunQueueOp, Stream, Switch, Syscall, ThreadState,
+};
 
-use crate::{COLUMNS, View};
+use crate::{COLUMNS, LinuxView, ProcCountsSnapshot, View};
 
 /// The CPUs the trace has (`trace_cpus` for it).
 pub const CPUS: usize = 3;
@@ -165,6 +168,113 @@ pub fn view() -> View {
     v
 }
 
+/// The frozen Linux workload view for `run xray --replay` (`app-xray-linux.png`):
+/// two processes exercising `SYSCALL`, `PAGE_FAULT` (`Anon`, `File`, `Cow`,
+/// `Stack`) and `FUTEX_WAIT`, with ring loss shown beside exact counters.
+pub fn linux_view() -> LinuxView {
+    const TSC_HZ: u64 = 2_000_000_000;
+    let mut lv = LinuxView::new(CPUS);
+    let baseline = [
+        ProcCountsSnapshot {
+            pid: 4,
+            syscalls_total: 400,
+            syscalls: vec![(110, 380), (1, 10), (0, 6), (9, 2), (202, 2)],
+            faults: [32, 4, 0, 1, 0, 0, 0, 0],
+            futex_waits: 1,
+            futex_wait_ticks: 400_000,
+        },
+        ProcCountsSnapshot {
+            pid: 5,
+            syscalls_total: 10,
+            syscalls: vec![(1, 5), (3, 3), (60, 2)],
+            faults: [0, 2, 16, 0, 0, 0, 0, 0],
+            futex_waits: 0,
+            futex_wait_ticks: 0,
+        },
+    ];
+    lv.update_counts(1_000_000_000, TSC_HZ, &baseline);
+
+    // Recent Stream::Linux events across all three new kinds.
+    let events = [
+        Event {
+            seq: 100,
+            tsc: 2_000_100,
+            cpu: 0,
+            kind: kind::SYSCALL,
+            pid: 4,
+            args: Syscall { nr: 110, ret: 1, ticks: 180, tid: 4 }.args(),
+        },
+        Event {
+            seq: 101,
+            tsc: 2_000_400,
+            cpu: 0,
+            kind: kind::PAGE_FAULT,
+            pid: 4,
+            args: PageFault {
+                cr2: 0x7f00_0010_0000,
+                err: 0x6,
+                outcome: FaultOutcome::Anon,
+                rip: 0x40_1200,
+                ticks: 900,
+            }
+            .args(),
+        },
+        Event {
+            seq: 102,
+            tsc: 2_001_500,
+            cpu: 0,
+            kind: kind::FUTEX_WAIT,
+            pid: 4,
+            args: FutexWait { uaddr: 0x7f00_0020_0000, ticks: 840_000, result: 0, op: 0x80 }.args(),
+        },
+        Event {
+            seq: 103,
+            tsc: 2_002_000,
+            cpu: 0,
+            kind: kind::PAGE_FAULT,
+            pid: 5,
+            args: PageFault {
+                cr2: 0x7f00_0030_0000,
+                err: 0x7,
+                outcome: FaultOutcome::Cow,
+                rip: 0x40_1480,
+                ticks: 1200,
+            }
+            .args(),
+        },
+        Event {
+            seq: 104,
+            tsc: 2_003_200,
+            cpu: 0,
+            kind: kind::SYSCALL,
+            pid: 5,
+            args: Syscall { nr: 1, ret: 12, ticks: 420, tid: 5 }.args(),
+        },
+    ];
+    lv.read(0, 105, 100, &events);
+
+    let current = [
+        ProcCountsSnapshot {
+            pid: 4,
+            syscalls_total: 1050,
+            syscalls: vec![(110, 1000), (1, 20), (0, 14), (9, 10), (202, 4), (257, 2)],
+            faults: [64, 8, 0, 2, 0, 0, 0, 0],
+            futex_waits: 2,
+            futex_wait_ticks: 1_240_000, // 620us at 2 GHz
+        },
+        ProcCountsSnapshot {
+            pid: 5,
+            syscalls_total: 40,
+            syscalls: vec![(1, 18), (3, 12), (9, 6), (257, 4)],
+            faults: [0, 4, 32, 0, 0, 0, 0, 0],
+            futex_waits: 0,
+            futex_wait_ticks: 0,
+        },
+    ];
+    lv.update_counts(1_500_000_000, TSC_HZ, &current);
+    lv
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -230,5 +340,26 @@ mod tests {
                 .all(|k| c1.column(k) == Column { span: counted, runq: 1, switches: 1, irqs: 1, locks: 0 })
         );
         assert!((CPU1_COLUMNS..COLUMNS).all(|k| c1.column(k) == Column { span: Span::Offline, ..Column::default() }));
+    }
+
+    #[test]
+    fn the_frozen_linux_view_is_pinned() {
+        let lv = linux_view();
+        assert_eq!(lv.procs().len(), 2);
+        let p4 = &lv.procs()[0];
+        let p5 = &lv.procs()[1];
+        assert_eq!((p4.pid, p4.syscalls_total, p4.syscalls_per_sec), (4, 1050, 1300));
+        assert_eq!(p4.format_top_syscalls(), "getppid=1000,write=20,read=14,mmap=10,futex=4");
+        assert_eq!(p4.format_top_syscalls_n(crate::TABLE_TOP_SYSCALLS), "getppid=1000,write=20,read=14");
+        assert_eq!(p4.format_faults(), "Anon=64,File=8,Stack=2");
+        assert_eq!(p4.format_futex(lv.tsc_hz()), "2 (620us)");
+        assert_eq!((p5.pid, p5.syscalls_total, p5.syscalls_per_sec), (5, 40, 60));
+        assert_eq!(p5.format_top_syscalls(), "write=18,close=12,mmap=6,openat=4");
+        assert_eq!(p5.format_top_syscalls_n(crate::TABLE_TOP_SYSCALLS), "write=18,close=12,mmap=6");
+        assert_eq!(p5.format_faults(), "File=4,Cow=32");
+        assert_eq!(p5.format_futex(lv.tsc_hz()), "0");
+        assert_eq!(lv.recent().len(), 5);
+        // Total exact events: p4 (1050 + 74 + 2 = 1126) + p5 (40 + 36 = 76) = 1202; 5 events read -> 1197 lost.
+        assert_eq!(lv.lost(), 1197);
     }
 }

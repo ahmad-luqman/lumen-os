@@ -349,6 +349,29 @@ pub fn events(ctx: &mut Ctx<'_>, args: &[String]) {
     let _ = ctx.out.write_str(&t);
 }
 
+/// `trace linux <on [pid] | off>`: control Linux workload tracing (`Stream::Linux`).
+pub fn linux(ctx: &mut Ctx<'_>, args: &[String]) {
+    const USAGE: &str = "usage: trace linux <on [pid] | off>";
+    match args {
+        [mode] if mode == "on" => {
+            trace::set_linux_filter(trace::LinuxFilter::All);
+            let _ = writeln!(ctx.out, "trace linux: on (all)");
+        }
+        [mode, pid_str] if mode == "on" => match pid_str.parse::<u32>() {
+            Ok(pid) if pid > 0 => {
+                trace::set_linux_filter(trace::LinuxFilter::Pid(pid));
+                let _ = writeln!(ctx.out, "trace linux: on (pid {pid})");
+            }
+            _ => ctx.fail(USAGE),
+        },
+        [mode] if mode == "off" => {
+            trace::set_linux_filter(trace::LinuxFilter::Off);
+            let _ = writeln!(ctx.out, "trace linux: off");
+        }
+        _ => ctx.fail(USAGE),
+    }
+}
+
 crate::ktest!(
     fn trace_runq_spin_keeps_one_set_and_joins_it() {
         // `trace runq spin`'s contract, through the shell's own dispatch:

@@ -23,8 +23,21 @@ fn deadline(duration: u64, absolute: bool, realtime: bool) -> u64 {
     time::now_ns().saturating_add(duration.saturating_sub(now))
 }
 
-fn wait(addr: u64, private: bool, value: u32, bits: NonZeroU32, deadline: Option<u64>) -> Result<u64, u32> {
-    match futex::wait(addr, private, value, bits, deadline) {
+fn default_wait_op(private: bool, bits: NonZeroU32) -> u32 {
+    let base =
+        if bits == lumen_futex::FUTEX_BITSET_MATCH_ANY { general::FUTEX_WAIT } else { general::FUTEX_WAIT_BITSET };
+    if private { base | general::FUTEX_PRIVATE_FLAG } else { base }
+}
+
+fn wait_with_op(
+    addr: u64,
+    private: bool,
+    value: u32,
+    bits: NonZeroU32,
+    deadline: Option<u64>,
+    op: u32,
+) -> Result<u64, u32> {
+    match futex::wait(addr, private, value, bits, deadline, op) {
         Err(signal::ERESTARTSYS) if deadline.is_some() => Err(signal::interrupted_with(signal::RestartBlock {
             resume: resume_futex,
             deadline,
@@ -33,6 +46,10 @@ fn wait(addr: u64, private: bool, value: u32, bits: NonZeroU32, deadline: Option
         })),
         result => result,
     }
+}
+
+fn wait(addr: u64, private: bool, value: u32, bits: NonZeroU32, deadline: Option<u64>) -> Result<u64, u32> {
+    wait_with_op(addr, private, value, bits, deadline, default_wait_op(private, bits))
 }
 
 fn resume_futex(block: &signal::RestartBlock) -> u64 {
@@ -67,7 +84,7 @@ fn do_futex(addr: u64, op: u32, val: u32, timeout: u64, dest: u64, val3: u32) ->
     match command {
         general::FUTEX_WAIT | general::FUTEX_WAIT_BITSET => {
             let bits = if command == general::FUTEX_WAIT { lumen_futex::FUTEX_BITSET_MATCH_ANY.get() } else { val3 };
-            wait(addr, private, val, NonZeroU32::new(bits).ok_or(errno::EINVAL)?, until)
+            wait_with_op(addr, private, val, NonZeroU32::new(bits).ok_or(errno::EINVAL)?, until, op)
         }
         general::FUTEX_WAKE | general::FUTEX_WAKE_BITSET => {
             let bits = if command == general::FUTEX_WAKE { lumen_futex::FUTEX_BITSET_MATCH_ANY.get() } else { val3 };

@@ -41,7 +41,11 @@
 
 extern crate alloc;
 
+pub mod linux;
 pub mod replay;
+pub use linux::{
+    LinuxEvent, LinuxEventKind, LinuxProc, LinuxView, ProcCountsSnapshot, TABLE_TOP_SYSCALLS, format_duration,
+};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -251,12 +255,18 @@ impl View {
     /// Where the next read of CPU `cpu`'s ring `stream` starts (0 for one
     /// never read: the oldest event the ring holds).
     pub fn since(&self, cpu: usize, stream: Stream) -> u64 {
-        self.cpus[cpu].rings[stream as usize].since
+        match stream {
+            Stream::Main | Stream::Xray => self.cpus[cpu].rings[stream as usize].since,
+            Stream::Linux => 0,
+        }
     }
 
     /// A read of CPU `cpu`'s ring `stream` taken: its header's `next` and
     /// `missed`, and the events it copied, oldest first.
     pub fn read(&mut self, cpu: usize, stream: Stream, next: u64, missed: u64, events: &[Event]) {
+        if stream == Stream::Linux {
+            return;
+        }
         let c = &mut self.cpus[cpu];
         c.presence = Presence::Online;
         let ring = &mut c.rings[stream as usize];
@@ -274,6 +284,7 @@ impl View {
                 c.irqs = Some(c.irqs.unwrap_or(0));
                 c.locks = Some(c.locks.unwrap_or(0));
             }
+            Stream::Linux => unreachable!(),
         }
         for e in events {
             c.apply(cpu, stream, e, counted);

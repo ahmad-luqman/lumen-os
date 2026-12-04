@@ -919,7 +919,7 @@ mod tests {
                 )
                 .map_err(|_| "map")?;
             for off in [0, P] {
-                kassert_eq!(space.handle_page_fault(va + off, 1 << 1), FaultResult::Resolved);
+                kassert!(space.handle_page_fault(va + off, 1 << 1).is_resolved());
             }
             let first = file_vm_leaf(&space, va).ok_or("first leaf")?.phys;
             let second = file_vm_leaf(&space, va + P).ok_or("second leaf")?.phys;
@@ -1057,8 +1057,8 @@ mod tests {
                     )
                     .map_err(|_| "other map priv")?;
                 let off = check_page * P;
-                kassert_eq!(other.handle_page_fault(shared + off, 1 << 1), FaultResult::Resolved);
-                kassert_eq!(other.handle_page_fault(priv_va + off, 1 << 1), FaultResult::Resolved);
+                kassert!(other.handle_page_fault(shared + off, 1 << 1).is_resolved());
+                kassert!(other.handle_page_fault(priv_va + off, 1 << 1).is_resolved());
                 kassert!(file_vm_leaf(&other, shared + off).is_some());
                 kassert!(file_vm_leaf(&other, priv_va + off).is_some());
 

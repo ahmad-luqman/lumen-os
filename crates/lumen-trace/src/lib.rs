@@ -57,9 +57,11 @@ use core::sync::atomic::{AtomicU64, Ordering, fence};
 pub mod kind;
 pub mod name;
 pub mod repeats;
+pub mod syscall;
 pub mod text;
 pub use kind::Stream;
 pub use name::ThreadName;
+pub use syscall::{MAX_SYSCALL_NR, syscall_name};
 pub use text::TextRing;
 
 /// One trace event as recorded.

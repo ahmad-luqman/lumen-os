@@ -132,6 +132,7 @@ pub(super) fn wait(
     expected: u32,
     bits: NonZeroU32,
     deadline: Option<u64>,
+    op: u32,
 ) -> Result<u64, u32> {
     validate_address(addr)?;
     let waiter = Arc::new(FutexWaiter::new(0));
@@ -152,18 +153,40 @@ pub(super) fn wait(
         waiter.bucket.set(key.bucket());
         bucket.enqueue(key, node);
         drop(bucket);
+        let trace_start = if crate::trace::linux_enabled() { Some(crate::arch::rdtsc()) } else { None };
         let reason = waiter.queue.wait_interruptible(deadline, || waiter.woken.load(Ordering::Acquire));
         #[cfg(feature = "ktest")]
         cancel_window::pause(addr);
+        let record_wait = |result: Result<u64, u32>| {
+            if let Some(start) = trace_start
+                && let Some(thread) = super::process::try_current_thread()
+            {
+                let process = thread.process();
+                let pid = process.pid();
+                if crate::trace::linux_accepts(pid) {
+                    let ticks = crate::arch::rdtsc().saturating_sub(start);
+                    let res = match result {
+                        Ok(v) => v as i64,
+                        Err(e) => -(e as i64),
+                    };
+                    process.trace_counters().record_futex_wait(ticks);
+                    crate::trace::record_linux_futex_wait(
+                        pid,
+                        lumen_trace::kind::FutexWait { uaddr: addr, ticks, result: res, op },
+                    );
+                }
+            }
+            result
+        };
         match cancel(&waiter) {
-            CancelOutcome::AlreadyWoken => return Ok(0),
+            CancelOutcome::AlreadyWoken => return record_wait(Ok(0)),
             CancelOutcome::Cancelled(cancelled) => node = cancelled,
         }
         if reason == sched::Wake::TimedOut || deadline.is_some_and(|d| time::now_ns() >= d) {
-            return Err(errno::ETIMEDOUT);
+            return record_wait(Err(errno::ETIMEDOUT));
         }
         if reason == sched::Wake::Interrupted {
-            return Err(super::signal::ERESTARTSYS);
+            return record_wait(Err(super::signal::ERESTARTSYS));
         }
     }
 }
@@ -364,7 +387,7 @@ crate::ktest!(
                 kassert_eq!(wake_rest, Ok(1));
                 kassert!(waiters[1].woken.load(Ordering::Acquire));
                 let child = spawn_test_thread(move |_| {
-                    let result = wait(source, true, 0, ANY, None);
+                    let result = wait(source, true, 0, ANY, None, general::FUTEX_WAIT | general::FUTEX_PRIVATE_FLAG);
                     sched::clear_current_sigpending();
                     result
                 })?;
@@ -383,7 +406,7 @@ crate::ktest!(
             });
             *cancel_window::ACTIVE.lock() = Some(pause.clone());
             let child = spawn_test_thread(move |_| {
-                let result = wait(A, true, 0, ANY, None);
+                let result = wait(A, true, 0, ANY, None, general::FUTEX_WAIT | general::FUTEX_PRIVATE_FLAG);
                 sched::clear_current_sigpending();
                 result
             })?;
@@ -543,7 +566,7 @@ crate::ktest!(
             // probing with requeue beforehand could itself break CoW and hide
             // a missing fault_in_writable in the waiter's key resolution.
             let private = map(&file, 0, rw, Sharing::Private)?;
-            let child = spawn_test_thread(move |_| wait(private, false, 0, ANY, None))?;
+            let child = spawn_test_thread(move |_| wait(private, false, 0, ANY, None, general::FUTEX_WAIT))?;
             let blocked = child.settle();
             let stored = user::copy_to_user(private, &1u32.to_ne_bytes());
             let woke = wake(private, false, 1, ANY);
@@ -591,7 +614,7 @@ crate::ktest!(
             let old = space.pin_shared_anon_for_test(addr)?;
             let forked = space.fork_copy().map_err(|_| "fork")?;
             let waiter = spawn_test_thread(move |_| {
-                let result = wait(addr, false, 7, ANY, None);
+                let result = wait(addr, false, 7, ANY, None, general::FUTEX_WAIT);
                 sched::clear_current_sigpending();
                 result
             })?;

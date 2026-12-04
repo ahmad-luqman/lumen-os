@@ -1,0 +1,36 @@
+# M11 X (#654): X-ray for Linux workloads (Stream::Linux, per-process exact
+# counters, trace_linux / trace_linux_counts host calls, X-ray Linux tab).
+
+[[feature]]
+name = "Linux workload trace kinds, Stream::Linux routing, and x86-64 syscall name table"
+milestone = "M11"
+tests = ["cargo:lumen-trace"]
+
+[[feature]]
+name = "X-ray LinuxView aggregation, lost-event accounting, and replay fixture"
+milestone = "M11"
+tests = ["cargo:lumen-xray"]
+
+[[feature]]
+name = "Automation table role and Linux trace host ABI layouts"
+milestone = "M11"
+tests = ["cargo:lumen-ui", "cargo:lumen-app-api"]
+
+[[feature]]
+name = "Off-by-default Linux trace filter, per-pid filtering, event layouts, fault outcomes, and host calls"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::trace::linux_trace_off_records_no_events_and_keeps_counters_zero",
+    "ktest:lumen_kernel::trace::linux_trace_pid_filter_excludes_other_pids",
+    "ktest:lumen_kernel::trace::linux_trace_event_args_layouts",
+    "ktest:lumen_kernel::mm::user_vm::page_fault_outcomes_are_classified",
+    "ktest:lumen_kernel::app::tests::trace_linux_host_calls_validate_and_round_trip",
+]
+
+[[feature]]
+name = "X-ray Linux page traces live syscalls, page faults, CoW faults, and futex waits"
+milestone = "M11"
+tests = [
+    "scenario:test_xray::test_xray_traces_linux_syscalls_and_faults",
+    "scenario:test_xray::test_xray_linux_golden",
+]

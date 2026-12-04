@@ -31,10 +31,16 @@ pub const RUN_QUEUE: u16 = 6;
 pub const IRQ: u16 = 7;
 /// A lock had to wait (X-ray ring): [`LockWait`].
 pub const LOCK_WAIT: u16 = 8;
+/// A Linux syscall completed (Linux ring): [`Syscall`].
+pub const SYSCALL: u16 = 9;
+/// A ring-3 page fault was handled (Linux ring): [`PageFault`].
+pub const PAGE_FAULT: u16 = 10;
+/// A futex wait finished (Linux ring): [`FutexWait`].
+pub const FUTEX_WAIT: u16 = 11;
 /// Recorded by in-kernel tests.
 pub const TEST: u16 = 0xff;
 
-/// Which of a CPU's two rings: the `Trace` capability's `stream`.
+/// Which of a CPU's trace rings: the `Trace` capability's `stream`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u32)]
 pub enum Stream {
@@ -42,6 +48,8 @@ pub enum Stream {
     Main = 0,
     /// 1: the X-ray ring (run queues, device interrupts, lock waits).
     Xray = 1,
+    /// 2: the Linux ring (syscalls, ring-3 page faults, futex waits).
+    Linux = 2,
 }
 
 impl TryFrom<u32> for Stream {
@@ -51,16 +59,19 @@ impl TryFrom<u32> for Stream {
         match raw {
             0 => Ok(Stream::Main),
             1 => Ok(Stream::Xray),
+            2 => Ok(Stream::Linux),
             other => Err(other),
         }
     }
 }
 
-/// The ring a kind is recorded in: the X-ray kinds in [`Stream::Xray`],
-/// every other (unknown numbers too) in [`Stream::Main`].
+/// The ring a kind is recorded in: X-ray kinds in [`Stream::Xray`], Linux
+/// workload kinds in [`Stream::Linux`], every other (unknown numbers too) in
+/// [`Stream::Main`].
 pub const fn stream_of(kind: u16) -> Stream {
     match kind {
         RUN_QUEUE | IRQ | LOCK_WAIT => Stream::Xray,
+        SYSCALL | PAGE_FAULT | FUTEX_WAIT => Stream::Linux,
         _ => Stream::Main,
     }
 }
@@ -227,6 +238,183 @@ impl LockWait {
     }
 }
 
+/// [`SYSCALL`]: a Linux syscall completed in process `e.pid` (thread `tid`),
+/// recorded in this CPU's Linux ring. `args`: `[nr, ret as u64, ticks, tid]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Syscall {
+    /// Linux x86-64 syscall number.
+    pub nr: u64,
+    /// Syscall return value (negative for `-errno`).
+    pub ret: i64,
+    /// Duration in TSC ticks.
+    pub ticks: u64,
+    /// Calling Linux thread id (tid).
+    pub tid: u32,
+}
+
+impl Syscall {
+    pub const KIND: u16 = SYSCALL;
+
+    pub fn args(&self) -> [u64; 4] {
+        [self.nr, self.ret as u64, self.ticks, u64::from(self.tid)]
+    }
+
+    pub fn decode(e: &Event) -> Option<Syscall> {
+        if e.kind != Self::KIND {
+            return None;
+        }
+        let [nr, ret, ticks, tid] = e.args;
+        Some(Syscall { nr, ret: ret as i64, ticks, tid: u32::try_from(tid).ok()? })
+    }
+}
+
+/// How a ring-3 `#PF` was resolved or failed (`PAGE_FAULT` args[1] upper 32 bits).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum FaultOutcome {
+    /// Fresh zero-filled or shared anonymous page.
+    Anon = 1,
+    /// File-backed page fault (or shared file dirty promotion).
+    File = 2,
+    /// Copy-on-write split (or sole-owner private promotion).
+    Cow = 3,
+    /// Demand stack growth below `stack_committed`.
+    Stack = 4,
+    /// PTE already allowed the access (stale TLB refresh).
+    Spurious = 5,
+    /// Invalid access (`SIGSEGV`).
+    Segv = 6,
+    /// File-backed bus error (`SIGBUS`).
+    Bus = 7,
+    /// Physical memory exhausted (OOM).
+    Oom = 8,
+}
+
+impl FaultOutcome {
+    pub const COUNT: usize = 8;
+
+    pub const ALL: [FaultOutcome; Self::COUNT] = [
+        FaultOutcome::Anon,
+        FaultOutcome::File,
+        FaultOutcome::Cow,
+        FaultOutcome::Stack,
+        FaultOutcome::Spurious,
+        FaultOutcome::Segv,
+        FaultOutcome::Bus,
+        FaultOutcome::Oom,
+    ];
+
+    /// 0-based index (`0..COUNT`) for per-outcome counter arrays.
+    pub const fn index(self) -> usize {
+        self as usize - 1
+    }
+
+    /// Canonical name shown in trace logs and X-ray's Linux view.
+    pub const fn name(self) -> &'static str {
+        match self {
+            FaultOutcome::Anon => "Anon",
+            FaultOutcome::File => "File",
+            FaultOutcome::Cow => "Cow",
+            FaultOutcome::Stack => "Stack",
+            FaultOutcome::Spurious => "Spurious",
+            FaultOutcome::Segv => "Segv",
+            FaultOutcome::Bus => "Bus",
+            FaultOutcome::Oom => "Oom",
+        }
+    }
+}
+
+const _: () = {
+    let mut i = 0;
+    while i < FaultOutcome::ALL.len() {
+        assert!(FaultOutcome::ALL[i].index() == i);
+        i += 1;
+    }
+};
+
+impl TryFrom<u64> for FaultOutcome {
+    type Error = u64;
+
+    fn try_from(raw: u64) -> Result<Self, u64> {
+        match raw {
+            1 => Ok(FaultOutcome::Anon),
+            2 => Ok(FaultOutcome::File),
+            3 => Ok(FaultOutcome::Cow),
+            4 => Ok(FaultOutcome::Stack),
+            5 => Ok(FaultOutcome::Spurious),
+            6 => Ok(FaultOutcome::Segv),
+            7 => Ok(FaultOutcome::Bus),
+            8 => Ok(FaultOutcome::Oom),
+            other => Err(other),
+        }
+    }
+}
+
+/// [`PAGE_FAULT`]: a ring-3 `#PF` handled in process `e.pid`, recorded in
+/// this CPU's Linux ring. `args`: `[cr2, err | outcome << 32, rip, ticks]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PageFault {
+    /// Faulting virtual address (`CR2`).
+    pub cr2: u64,
+    /// Architectural x86-64 `#PF` error code.
+    pub err: u32,
+    /// Resolution or failure outcome.
+    pub outcome: FaultOutcome,
+    /// Faulting user instruction pointer (`RIP`).
+    pub rip: u64,
+    /// Handling duration in TSC ticks.
+    pub ticks: u64,
+}
+
+impl PageFault {
+    pub const KIND: u16 = PAGE_FAULT;
+
+    pub fn args(&self) -> [u64; 4] {
+        [self.cr2, u64::from(self.err) | (u64::from(self.outcome as u8) << 32), self.rip, self.ticks]
+    }
+
+    pub fn decode(e: &Event) -> Option<PageFault> {
+        if e.kind != Self::KIND {
+            return None;
+        }
+        let [cr2, packed, rip, ticks] = e.args;
+        let err = packed as u32;
+        let outcome = FaultOutcome::try_from(packed >> 32).ok()?;
+        Some(PageFault { cr2, err, outcome, rip, ticks })
+    }
+}
+
+/// [`FUTEX_WAIT`]: a futex wait returned from its wait queue in process
+/// `e.pid`, recorded in this CPU's Linux ring.
+/// `args`: `[uaddr, ticks, result as u64, op]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FutexWait {
+    /// User-space futex word address.
+    pub uaddr: u64,
+    /// Time spent waiting in TSC ticks.
+    pub ticks: u64,
+    /// Result (`0` when woken, negative `-errno` on timeout/interruption).
+    pub result: i64,
+    /// Raw Linux `futex(2)` operation word.
+    pub op: u32,
+}
+
+impl FutexWait {
+    pub const KIND: u16 = FUTEX_WAIT;
+
+    pub fn args(&self) -> [u64; 4] {
+        [self.uaddr, self.ticks, self.result as u64, u64::from(self.op)]
+    }
+
+    pub fn decode(e: &Event) -> Option<FutexWait> {
+        if e.kind != Self::KIND {
+            return None;
+        }
+        let [uaddr, ticks, result, op] = e.args;
+        Some(FutexWait { uaddr, ticks, result: result as i64, op: u32::try_from(op).ok()? })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -239,22 +427,29 @@ mod tests {
     fn kinds_have_their_numbers() {
         // The numbers are an interface (apps decode them): pinned.
         assert_eq!(
-            [BOOT_PHASE, EXCEPTION, LOG, PANIC, SWITCH, RUN_QUEUE, IRQ, LOCK_WAIT, TEST],
-            [1, 2, 3, 4, 5, 6, 7, 8, 0xff]
+            [
+                BOOT_PHASE, EXCEPTION, LOG, PANIC, SWITCH, RUN_QUEUE, IRQ, LOCK_WAIT, SYSCALL, PAGE_FAULT, FUTEX_WAIT,
+                TEST
+            ],
+            [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 0xff]
         );
     }
 
     #[test]
     fn streams_and_routing_are_pinned() {
-        assert_eq!([Stream::Main as u32, Stream::Xray as u32], [0, 1]);
+        assert_eq!([Stream::Main as u32, Stream::Xray as u32, Stream::Linux as u32], [0, 1, 2]);
         assert_eq!(Stream::try_from(0), Ok(Stream::Main));
         assert_eq!(Stream::try_from(1), Ok(Stream::Xray));
-        assert_eq!(Stream::try_from(2), Err(2));
-        for k in [BOOT_PHASE, EXCEPTION, LOG, PANIC, SWITCH, TEST, 0, 9, 0x1234] {
+        assert_eq!(Stream::try_from(2), Ok(Stream::Linux));
+        assert_eq!(Stream::try_from(3), Err(3));
+        for k in [BOOT_PHASE, EXCEPTION, LOG, PANIC, SWITCH, TEST, 0, 12, 0x1234] {
             assert_eq!(stream_of(k), Stream::Main, "kind {k}");
         }
         for k in [RUN_QUEUE, IRQ, LOCK_WAIT] {
             assert_eq!(stream_of(k), Stream::Xray, "kind {k}");
+        }
+        for k in [SYSCALL, PAGE_FAULT, FUTEX_WAIT] {
+            assert_eq!(stream_of(k), Stream::Linux, "kind {k}");
         }
     }
 
@@ -303,5 +498,40 @@ mod tests {
         assert_eq!(LockWait::decode(&event(LOCK_WAIT, w.args())), Some(w));
         assert_eq!(LockWait::decode(&event(LOCK_WAIT, [0, 1, 1, 1 << 32])), None);
         assert_eq!(LockWait::decode(&event(RUN_QUEUE, w.args())), None);
+    }
+
+    #[test]
+    fn syscall_layout_round_trips() {
+        let sc = Syscall { nr: 110, ret: -11, ticks: 5432, tid: 17 };
+        assert_eq!(sc.args(), [110, (-11i64) as u64, 5432, 17]);
+        assert_eq!(Syscall::decode(&event(SYSCALL, sc.args())), Some(sc));
+        assert_eq!(Syscall::decode(&event(SYSCALL, [110, 0, 1, 1 << 32])), None);
+        assert_eq!(Syscall::decode(&event(PAGE_FAULT, sc.args())), None);
+    }
+
+    #[test]
+    fn page_fault_layout_and_outcomes_are_pinned() {
+        assert_eq!(FaultOutcome::ALL.map(|o| o as u8), [1, 2, 3, 4, 5, 6, 7, 8]);
+        assert_eq!(
+            FaultOutcome::ALL.map(|o| o.name()),
+            ["Anon", "File", "Cow", "Stack", "Spurious", "Segv", "Bus", "Oom"]
+        );
+        for o in FaultOutcome::ALL {
+            let pf = PageFault { cr2: 0x7f00_0000_1234, err: 0x7, outcome: o, rip: 0x40_1000, ticks: 888 };
+            assert_eq!(pf.args(), [0x7f00_0000_1234, 0x7 | (u64::from(o as u8) << 32), 0x40_1000, 888]);
+            assert_eq!(PageFault::decode(&event(PAGE_FAULT, pf.args())), Some(pf));
+        }
+        assert_eq!(PageFault::decode(&event(PAGE_FAULT, [0, 0x7, 0, 0])), None, "outcome 0 invalid");
+        assert_eq!(PageFault::decode(&event(PAGE_FAULT, [0, 0x7 | (9 << 32), 0, 0])), None, "outcome 9 invalid");
+        assert_eq!(PageFault::decode(&event(SYSCALL, [0, 0x7 | (1 << 32), 0, 0])), None);
+    }
+
+    #[test]
+    fn futex_wait_layout_round_trips() {
+        let fw = FutexWait { uaddr: 0x7fff_1000, ticks: 9001, result: -110, op: 0x80 };
+        assert_eq!(fw.args(), [0x7fff_1000, 9001, (-110i64) as u64, 0x80]);
+        assert_eq!(FutexWait::decode(&event(FUTEX_WAIT, fw.args())), Some(fw));
+        assert_eq!(FutexWait::decode(&event(FUTEX_WAIT, [0x1000, 1, 0, 1 << 32])), None);
+        assert_eq!(FutexWait::decode(&event(SYSCALL, fw.args())), None);
     }
 }

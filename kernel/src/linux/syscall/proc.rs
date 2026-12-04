@@ -699,13 +699,14 @@ mod tests {
                 // when growth would exceed `RLIMIT_AS`.
                 let s_before_grow = loaded.statm().size;
                 let grow_target = lumen_vm::USER_STACK_TOP - (32 + 4 + 64) * P;
-                kassert_eq!(
-                    loaded.handle_page_fault_with(
-                        grow_target,
-                        (1 << 1) | (1 << 2),
-                        StackGrowth::Allow { rlimit_as: u64::MAX },
-                    ),
-                    crate::mm::user_vm::FaultResult::Resolved
+                kassert!(
+                    loaded
+                        .handle_page_fault_with(
+                            grow_target,
+                            (1 << 1) | (1 << 2),
+                            StackGrowth::Allow { rlimit_as: u64::MAX },
+                        )
+                        .is_resolved()
                 );
                 let s_grown = loaded.statm().size;
                 kassert!(s_grown >= s_before_grow + 64);

@@ -11559,6 +11559,8 @@ run the app.
 | `text_draw(h: i32, canvas: i32, args: i32, text: i32, len: i32) -> i32` | advance in pixels | a `TextDraw` at `args`; below |
 | `trace_cpus(h: i32) -> i32` | one past the highest online CPU | below |
 | `trace_read(h: i32, stream: i32, cpu: i32, since: i64, buf: i32, len: i32) -> i32` | events copied | below |
+| `trace_linux(h: i32, mode: i32, pid: i32) -> i32` | 0 | M11 X (#654): set `trace::LINUX` filter (`mode` 0 = Off, 1 = All with `pid == 0`; 2 = Pid with `pid > 0`), gated by `Trace` |
+| `trace_linux_counts(h: i32, buf: i32, len: i32) -> i32` | bytes written | M11 X (#654): copy every live Linux process's exact atomic counters (`BufferTooSmall` if `len` is short; charges `BYTE_FUEL` per byte), gated by `Trace` |
 
 Text (`log`, `panic`, titles, `text_*`) is at most `TEXT_BYTES` (titles
 `TITLE_BYTES`); every text call takes `px` in
@@ -12060,8 +12062,10 @@ kernel (no SSE); #197 checks the results' bits.
 #### The `Trace` capability (#198, read by X-ray in #208)
 
 - **Streams:** `stream` 0 is a CPU's main trace ring, `stream` 1 its
-  X-ray ring (#198; `lumen_trace::Stream`). Section 14 says which kinds
-  go to which ring (`lumen_trace::kind::stream_of`).
+  X-ray ring (#198; `lumen_trace::Stream`), and `stream` 2 its Linux
+  workload ring (M11 X, #654: `Stream::Linux`, off by default via
+  `trace::LINUX`). Section 14 says which kinds go to which ring
+  (`lumen_trace::kind::stream_of`).
 - **`trace_read`** reads with `lumen_trace::TraceRing::read_since(since,
   out) -> Since { copied, missed, next }`, which never blocks a writer:
   every sequence number from `since` to `next` is either copied or
@@ -12082,15 +12086,17 @@ kernel (no SSE); #197 checks the results' bits.
 - **`trace_cpus`** is one past the highest online CPU's index
   (`trace::cpus`): every CPU `trace_read` accepts is below it, but an
   index below it may still be offline (indices can have holes).
-- **`pid`** is 0 for every event in M5 (the kernel's); an app shows by
+- **`pid`** is 0 for every kernel event (streams 0 and 1); an app shows by
   its thread's id in switch and run-queue events, which `apps`' `thread`
-  column names.
+  column names. For `Stream::Linux` events (M11 X, #654), `pid` is the
+  Linux thread-group id (tgid).
 - **Kinds** are numbered in one place, `lumen_trace::kind` (#198 adds
-  it): numbers and argument meanings stable, pinned by a
-  `cargo:lumen-trace` test, used by the kernel's `trace::Kind` and
-  re-exported by `lumen-app-api`. The kinds X-ray reads have typed
+  it, #654 extends it for M11 X): numbers and argument meanings stable,
+  pinned by a `cargo:lumen-trace` test, used by the kernel's `trace::Kind`
+  and re-exported by `lumen-app-api`. The kinds X-ray reads have typed
   layouts there (`Switch` with `ThreadState`, `RunQueue`, `Irq`,
-  `LockWait`), each pinned.
+  `LockWait`, `Syscall`, `PageFault` with `FaultOutcome`, `FutexWait`),
+  each pinned.
 
 #### Building and bundling
 
@@ -17070,9 +17076,10 @@ Still planned:
   APIC and MSI interrupts a handler takes go to the X-ray rings, below), log
   lines, thread switches (`switch from=<id> to=<id> (<state>)`, the
   previous thread's state; an idle boot CPU records about 20 a second,
-  the serial shell's 100 ms safety-net wakes: section 4, step 4). Later (M11):
-  Linux syscalls, `#PF`/CoW faults, `futex` waits, and cross-CPU thread
-  migrations in X-ray. Cost per event is printed by
+  the serial shell's 100 ms safety-net wakes: section 4, step 4), and
+  (M11 X, #654, off by default in `Stream::Linux`) Linux syscalls, ring-3
+  `#PF`/CoW faults, and `futex` waits. Cross-CPU thread migrations remain
+  untraced. Cost per event is printed by
   `ktest:lumen_kernel::trace::trace_overhead_is_small` (tens of TSC ticks
   under TCG locally; TCG's TSC rate depends on the host, so this is not
   comparable across machines or to cycles). Timestamps are raw TSC ticks
@@ -17098,8 +17105,8 @@ Still planned:
   moment with the history the ring still holds.
 
   Which ring each kind goes to (numbers, layouts and `stream_of` in
-  `lumen_trace::kind`, shared with apps and host-tested; every event's
-  `pid` is 0, the kernel's):
+  `lumen_trace::kind`, shared with apps and host-tested; `pid` is 0 for
+  kernel events and the Linux thread-group id for `Stream::Linux` events):
 
   | Kind | Ring | Recorded |
   |---|---|---|
@@ -17107,13 +17114,16 @@ Still planned:
   | `runq` (`RunQueue`: queue's CPU, length after, thread, enqueue or dequeue) | X-ray, *the queue's* CPU's | under that queue's lock, by whichever CPU changed it (a wake from another CPU queues there): the ring holds its queue's changes in order, each length one step from the last, and its newest is the queue's length while the lock is held (`sched::run_queue`) |
   | `irq` (`Irq`: vector, interrupted rip) | X-ray, the CPU that took it | for each I/O APIC input or MSI vector a handler takes (`idt::handled`); the timer's ticks are counts (`cpus`, `ticks`), not events |
   | `lock` (`LockWait`: address, looks that found it held, TSC ticks waited, the `lock` call's line, no file) | X-ray, the waiting CPU's | holding the lock, out of line, taking no lock, allocating and logging nothing, so it can't recurse; an uncontended `lock` records nothing |
+  | `syscall` (`Syscall`: nr, ret, ticks, tid), `page-fault` (`PageFault`: cr2, `err \| outcome << 32`, rip, ticks), `futex-wait` (`FutexWait`: uaddr, ticks, result, op) | Linux (`Stream::Linux = 2`, #654), the recording CPU's | off by default (`trace::LINUX`, toggled by `trace linux on [pid] \| off` or `trace_linux`); exact per-process atomic counters on `Process` (512-entry syscall array lazily allocated outside locks) read via `trace_linux_counts` |
 
   The kernel's recorders are typed (`trace::record_run_queue`,
-  `record_irq`, `record_lock_wait`, `record_switch`), so the routing
-  above holds by construction: `ktrace!` refuses an X-ray kind at compile
-  time (`Kind::is_xray`), and the main ring's `record_at` asserts it in
+  `record_irq`, `record_lock_wait`, `record_switch`, `record_linux_syscall`,
+  `record_linux_page_fault`, `record_linux_futex_wait`), so the routing
+  above holds by construction: `ktrace!` refuses non-main kinds at compile
+  time (`Kind::is_main`), and the main ring's `record_at` asserts it in
   debug builds. The reader is `trace::read(stream, cpu, since, out) ->
-  Result<Since, ReadError>`, either ring (`Stream::Main`, `Stream::Xray`)
+  Result<Since, ReadError>`, any ring (`Stream::Main`, `Stream::Xray`,
+  `Stream::Linux`)
   of an online CPU (`trace::cpus()` is one past the highest online index;
   indices can have holes), over `TraceRing::read_since` (host-tested): the events
   from sequence number `since` on, oldest first, as many as fit, and
