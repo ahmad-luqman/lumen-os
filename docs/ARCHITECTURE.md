@@ -9190,13 +9190,12 @@ together with its credentials and its descriptors:
   - **Limit.** There are at most 64 layers. Past that, `snap` answers
     `ENOSPC`.
 - **The store layout:**
-  - **Header:** the magic, the version, and the volume identity. The
-    identity is a crc32c (already in ext4plus) of the base's superblock and
-    group descriptors, taken at the first snapshot, with the superblock's
-    marker word and `s_checksum` hashed as zero, so writing the marker
-    (below) doesn't change it. It catches the wrong
-    disk, not an attacker. The ext4 UUID can't serve, because
-    `tools/ext4-image.sh` fixes it.
+  - **Header:** the magic, the version, and a random 128-bit **store id**
+    that `mksnapstore.py` writes. The store id, kept in the base's marker
+    (below), is what pairs a store with its volume, in every state. It
+    catches the wrong disk, not an attacker. The ext4 UUID can't serve,
+    because `tools/ext4-image.sh` fixes it, and a hash of the base can't
+    either, because commit rewrites the base.
   - **Layer table:** each layer's id, parent, state (`Open|Sealed|Dropping|
     Committing`), created time, label, and the list of its map pages; plus
     the volume-wide `clean` mark and `undo_target`. There are two copies, A
@@ -9215,9 +9214,12 @@ together with its credentials and its descriptors:
   it depends on has succeeded. A failed store write or flush trips the
   volume's latch (cause `Device`).
 - **A marked base.** Before the first snapshot freezes the base, `snap`
-  writes a marker (the store's identity) into a word of the base's ext4
-  superblock padding. That is a vendor change in ext4plus, marked
-  `Lumen (#n)`; N1 checks that `e2fsck -fn` accepts it. `commit` clears it.
+  writes a marker (the store id) into the base's ext4 superblock padding,
+  and flushes the base. That is a vendor change in ext4plus, marked
+  `Lumen (#n)`: ext4plus keeps the marker in its superblock writes, so the
+  layers' copies of the superblock carry it too, and so does commit's copy.
+  N1 checks that `e2fsck -fn` accepts it. Commit clears it last, after the
+  empty table is durable (commit step 5).
   At boot, a marked base with no matching store mounts read-only, with
   `ERROR snap: blkN was snapshotted but its store is missing; mounted
   read-only`, so post-snapshot data can't be silently lost.
@@ -9310,8 +9312,10 @@ crash-safe through a redo rule:
 3. mark all layers `Committing`, then flush;
 4. for each volume block in the merged index, copy **only its newest copy**
    to the base (the read rule), then flush the base;
-5. clear the layers and the base's marker, then flush the store and the
-   base.
+5. clear the layers, then flush the store; only then clear the base's
+   marker, then flush the base. A crash between the two leaves an empty
+   table and a marked base, which the next `snap` re-marks with the same
+   store id, or `snap status` reports.
 
 A crash between steps 3 and 5 redoes step 4 at the next boot. The copy is
 idempotent: the store still holds every block. Commit refuses while the
@@ -9326,11 +9330,12 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
 - N2 replaces this with a live undo.
 
 **Boot recovery.** The kernel opens the store before mounting the root.
-- **The identity is checked only while Open or Sealed layers exist.** A
-  mismatch logs `ERROR` and ignores the store (and the marked base mounts
-  read-only, above). With `Committing` layers there is no check: commit step
-  4 has rewritten the base's superblock. With an empty table there is no
-  check, and the first `snap` rewrites the identity.
+- **Pairing is checked whenever the table isn't empty,** before anything
+  is replayed: the base's marker must equal the store id, `Committing` and
+  `Dropping` states included. A mismatch logs `ERROR`, ignores the store,
+  and writes nothing to either disk (and a marked base mounts read-only,
+  above). With an empty table there is nothing to check; the next first
+  `snap` marks the base again.
 - **`Committing`:** the commit is redone.
 - **`undo_target`, or any `Dropping` layer:** the undo is finished: the
   layers above the target are dropped and its layer reopened empty. This
@@ -9386,7 +9391,8 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
 - `INFO  snap: snapshot N taken (label L)`
 - `INFO  snap: committed M layer(s), K blocks`
 - the recovery `WARN` above
-- `ERROR snap: store on blkN belongs to another volume; ignored`
+- `ERROR snap: store on blkN belongs to another volume; ignored` (store id
+  ≠ the base's marker)
 - the marked-base `ERROR` above
 
 **Tests.**
@@ -9442,8 +9448,8 @@ before its commit point. The steps:
    point is finished by N1's boot recovery (drop the layers above N, reopen
    layer N empty), so the volume comes back at snapshot N either way.
 5. **Free.** Free their store blocks, clear layer N's map, rewrite the table
-   (clearing `undo_target`), flush, and rebuild the merged index from the remaining maps. A failure
-   from here on trips the latch FROZEN.
+   (clearing `undo_target`), flush, and rebuild the merged index from the
+   remaining maps. A failure from here on trips the latch FROZEN.
 6. **Invalidate,** in lock order:
    - every `BlockCache` block of the volume (`BlockCache::invalidate_all`, a
      new call);
