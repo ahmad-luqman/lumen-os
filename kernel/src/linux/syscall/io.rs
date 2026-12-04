@@ -303,12 +303,16 @@ pub(super) fn store_pos(dst: PosDst<'_>, pos: i64) -> Result<(), u32> {
 /// batch size (`PIPE_DEF_BUFFERS * PAGE_SIZE` = 16 * 4 KiB = 64 KiB): both
 /// `sendfile` and `copy_file_range` read at most one 64 KiB round (clamped to
 /// source EOF) before calling `vfs_iter_write`, so `F_SEAL_GROW` sees at most
-/// the bytes remaining in the current 64 KiB round.
-const SPLICE_ROUND: usize = 16 * FILE_CHUNK;
+/// the bytes remaining in the current round. Its first round holds
+/// SPLICE_ROUND - start % PAGE_SIZE bytes, where start is the call's initial
+/// source layout offset; copied sources use zero. Later rounds are full.
+const SPLICE_ROUND: usize = 16 * lumen_pipe::PAGE_SIZE;
 
-/// Remaining bytes in a 16-slot round, including the source's partial first page.
-fn splice_round_remaining(total: usize, start: u64) -> usize {
-    SPLICE_ROUND - ((total + start as usize % FILE_CHUNK) % SPLICE_ROUND)
+/// Remaining bytes in a 16-slot round. `start` is the layout offset of the
+/// call's initial source position (zero for copied sources), never its current
+/// position. First round: SPLICE_ROUND - start % PAGE_SIZE; later rounds are full.
+fn splice_round_remaining(total: usize, start: usize) -> usize {
+    SPLICE_ROUND - ((total + start % lumen_pipe::PAGE_SIZE) % SPLICE_ROUND)
 }
 
 /// Shared socket adapter; only splice callbacks run under a pipe lock.
@@ -430,6 +434,7 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
         return Ok(0);
     }
 
+    let round_start = crate::linux::pipe::SpliceSource::file(&in_file, check_pos as u64).offset();
     let same_desc = in_file.id() == out_file.id();
     let mut total = 0usize;
     let mut buffer = [0; FILE_CHUNK];
@@ -439,12 +444,14 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
             err = Some(errno::EINTR);
             break;
         }
-        let want = (limit - total).min(FILE_CHUNK).min(splice_round_remaining(total, check_pos as u64));
         let mut read_count = 0;
         // Capture before waiting for pipe capacity; read after capacity exists.
         let read_pos = ppos.as_ref().map_or_else(|| file_pos(&in_file) as u64, |p| **p as u64);
         let layout = crate::linux::pipe::SpliceSource::file(&in_file, read_pos);
-        let want = if out_pipe.is_some() { want.min(FILE_CHUNK - layout.offset()) } else { want };
+        let want = (limit - total)
+            .min(FILE_CHUNK)
+            .min(splice_round_remaining(total, round_start))
+            .min(if out_pipe.is_some() { lumen_pipe::PAGE_SIZE - layout.offset() } else { FILE_CHUNK });
         let mut read = |buf: &mut [u8]| {
             let _in_pos = ppos.is_none().then(|| in_file.lock_pos());
             let cap = buf.len().min((i64::MAX as u64).saturating_sub(read_pos) as usize);
@@ -460,6 +467,7 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
                 Some(pipe),
                 &mut buffer[..want],
                 crate::linux::pipe::SpliceFlags {
+                    len: want,
                     source: layout,
                     nonblock: out_file.is_nonblock() || total > 0,
                     duplicate: false,
@@ -484,7 +492,7 @@ fn do_sendfile(out_fd: Fd, in_fd: Fd, mut ppos: Option<&mut i64>, count: u64) ->
                 let in_rem =
                     if n < want { n } else { size.saturating_sub(read_pos).min((limit - total) as u64) as usize };
                 let remaining =
-                    splice_round_remaining(total, check_pos as u64).min(in_rem).min(limit - total).max(write_len);
+                    splice_round_remaining(total, round_start).min(in_rem).min(limit - total).max(write_len);
                 write_sendfile_chunk(&out_file, &buffer[..write_len], remaining)
             })
         };
@@ -616,6 +624,7 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
         return Ok(0);
     }
 
+    let round_start = crate::linux::pipe::SpliceSource::file(&in_file, pos_in).offset();
     let limit = count as usize;
     let mut total = 0usize;
     let mut buffer = [0; FILE_CHUNK];
@@ -626,7 +635,7 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
             }
             break;
         }
-        let want = (limit - total).min(FILE_CHUNK).min(splice_round_remaining(total, pos_in));
+        let want = (limit - total).min(FILE_CHUNK).min(splice_round_remaining(total, round_start));
         let rpos = pos_in + total as u64;
         let n = match in_file.read_at(rpos, &mut buffer[..want]).and_then(|n| checked_len(n, want)) {
             Ok(n) => n,
@@ -642,7 +651,7 @@ fn copy_file_range(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len
         }
         let size = in_file.inode().stat().map_err(vfs)?.size;
         let in_rem = if n < want { n } else { size.saturating_sub(rpos).min((limit - total) as u64) as usize };
-        let remaining = splice_round_remaining(total, pos_in).min(in_rem).min(limit - total).max(n);
+        let remaining = splice_round_remaining(total, round_start).min(in_rem).min(limit - total).max(n);
         let w = match crate::vfs::tmpfs::write_at_with_remaining(
             &**out_file.inode(),
             pos_out + total as u64,
@@ -1637,6 +1646,9 @@ pub(super) fn sys_pwritev2(fd: Fd, iov: UserPtr, iovcnt: u64, pos_l: u64, _pos_h
     finish(pwritev2(fd, iov, iovcnt, pos_l, flags, || {}))
 }
 
+/// HIPRI is a hint. DSYNC/SYNC sync the same IoFile the write used, as
+/// generic_write_sync does; a sync error replaces the count. `before_sync` is
+/// the #620 ktest seam for dup2 plus fail_writes between write and writeback.
 fn pwritev2(
     fd: Fd,
     iov: UserPtr,
@@ -1648,14 +1660,15 @@ fn pwritev2(
     if flags & !RWF_SUPPORTED != 0 {
         return Err(errno::EOPNOTSUPP);
     }
-    if offset != u64::MAX {
-        nonnegative(offset)?;
-    }
-    let file = if offset == u64::MAX { fd.file()? } else { positional_file(fd)? };
-    let n = if offset == u64::MAX {
-        super::fd::writev_file(&file, iov, iovcnt)?
+    let (file, n) = if offset == u64::MAX {
+        let file = fd.file()?;
+        let n = super::fd::writev_file(&file, iov, iovcnt)?;
+        (file, n)
     } else {
-        positional_vector_file(&file, iov, iovcnt, offset, true)?
+        let pos = nonnegative(offset)?;
+        let file = positional_file(fd)?;
+        let n = positional_vector_file(&file, iov, iovcnt, pos, true)?;
+        (file, n)
     };
     if n > 0 && flags & (RWF_DSYNC | RWF_SYNC) != 0 && syncable(&**file.inode()) {
         before_sync();
@@ -2199,6 +2212,46 @@ crate::ktest!(
                 kassert_eq!(sys_fsync(fd), 0);
                 kassert_eq!(sys_close(fd), 0);
                 kassert_eq!(sys_close(other), 0);
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn io_sendfile_page_sources_fill_multiple_and_single_slots() {
+        use crate::vfs::page_cache::ktest_files::Ext4Volume;
+        use crate::vfs::tmpfs::{MemfdSealing, new_memfd};
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let vol = Ext4Volume::new(703)?;
+            let ext4 = vol.root.create(b"source", 0o600).map_err(|_| "ext4")?;
+            let memfd = new_memfd(b"source", MemfdSealing::AllowSealing).map_err(|_| "memfd")?;
+            let data = ktest_pattern(70000, 17);
+            for (inode, capacity, expected) in [(ext4, 4096, 3996usize), (memfd, 8192, 8092)] {
+                kassert_eq!(inode.write_at(0, &data), Ok(data.len()));
+                let src = ktest_install(&inode, KTEST_VOLUME_FILE, OpenFlags::O_RDONLY)?;
+                let (r, w, obj) = super::pipe::ktest_sized_pipe(capacity)?;
+                copy_to_user(base, &100i64.to_ne_bytes()).map_err(|_| "offset")?;
+                copy_to_user(base + 16, b"X").map_err(|_| "byte")?;
+                kassert_eq!(sys_sendfile(w, src, at::reg(base), 65536), expected as u64);
+                kassert_eq!(ktest_user_i64(base)?, 100 + expected as i64);
+                kassert_eq!(obj.fionread(), expected);
+                kassert_eq!(obj.free_slots(), 0);
+                kassert_eq!(sys_write(w, at::reg(base + 16), 1), neg_errno(errno::EAGAIN));
+                let mut got = Vec::with_capacity(expected);
+                kassert_eq!(
+                    obj.read_with(expected, true, |_, b| {
+                        got.extend_from_slice(b);
+                        b.len()
+                    }),
+                    Ok(expected as u64)
+                );
+                kassert!(got == data[100..100 + expected]);
+                for fd in [src, r, w] {
+                    kassert_eq!(sys_close(fd), 0);
+                }
             }
             Ok(())
         })?

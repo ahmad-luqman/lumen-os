@@ -16,7 +16,8 @@
 //! [`Pipe::with_capacity`]) or when [`Pipe::set_capacity`] changes the buffer
 //! size. [`Pipe::read`], [`Pipe::peek`], [`Peeked::commit`],
 //! [`Peeked::commit_prefix`], [`Pipe::write`], [`WriteProgress::step`],
-//! [`Pipe::fionread`], and all readiness predicates never allocate.
+//! [`Pipe::push_slot`], [`move_slots`], [`tee_slots`], [`WriteProgress::next_copy`],
+//! [`Pipe::free_slots`], [`Pipe::fionread`], and all readiness predicates never allocate.
 
 #![no_std]
 #![forbid(unsafe_code)]
@@ -257,7 +258,7 @@ pub enum WriteStep {
     Done {
         /// Total bytes written.
         total: usize,
-        /// `true` if `total > 0` and any buffer space remains free; the kernel
+        /// `true` if `total > 0` and a slot remains free; the kernel
         /// wakes the waiting writers (Linux's `wake_next_writer`; a safeguard
         /// with non-exclusive waits, see the wake rules on [`WriteProgress`]).
         wake_next_writer: bool,
@@ -274,7 +275,7 @@ pub enum WriteStep {
     /// No open readers remain (`SIGPIPE`).
     ///
     /// `written` is the number of bytes already transferred in earlier steps.
-    /// Per Linux `fs/pipe.c` (`anon_pipe_write`), the kernel delivers `SIGPIPE`
+    /// Per Linux `fs/pipe.c` (`pipe_write`), the kernel delivers `SIGPIPE`
     /// and returns `written` if `written > 0`, or `-EPIPE` if `written == 0`.
     Broken { written: usize },
 }
@@ -298,7 +299,7 @@ pub enum InterruptedWrite {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FaultedWrite {
     /// At least one byte was already written before the fault; return this
-    /// partial byte count to userspace (matching Linux `anon_pipe_write`).
+    /// partial byte count to userspace (matching Linux `pipe_write`).
     Partial(usize),
     /// Nothing was written yet; return `-EFAULT`.
     Fault,
@@ -308,8 +309,9 @@ pub enum FaultedWrite {
 /// `total % PAGE_SIZE` bytes into the last mergeable slot. Later steps require
 /// a free slot, even if a partial read left unused bytes in an occupied cell.
 /// Atomic writes (at most `PIPE_BUF`) must be supplied whole. Larger writes
-/// use page-sized chunks; `next_chunk` treats `max` smaller than a page as a
-/// hint so copying cannot introduce artificial page boundaries.
+/// use whole-page chunks of at most `max`, apart from the final remainder.
+/// Copy buffers must hold at least one page, so copying cannot introduce
+/// artificial page boundaries.
 ///
 /// A read that began full wakes writers even if no slot was freed. Growing
 /// the pipe and releasing its last reader also wake writers. A departing
@@ -344,26 +346,36 @@ impl WriteProgress {
         self.total - self.written
     }
 
-    /// Byte range within the caller's write buffer to supply to the next
-    /// [`WriteProgress::step`] call, capped at `max` bytes for non-atomic
-    /// writes, rounded down to whole pages (with a one-page minimum).
-    ///
-    /// For atomic writes (`total <= PIPE_BUF`), always returns the entire
-    /// remainder (`0..total`) regardless of `max` so the write can commit
-    /// all-or-nothing. Returns an empty range (`total..total`) once complete.
-    pub const fn next_chunk(&self, max: usize) -> Range<usize> {
+    /// Bytes already committed by this logical write.
+    pub const fn written(&self) -> usize {
+        self.written
+    }
+
+    fn pending_merge(&self, pipe: &Pipe) -> usize {
+        if self.merge_pending { pipe.merge_len(self.total) } else { 0 }
+    }
+
+    /// Next copy range, bounded by `copy_capacity` (at least one page).
+    /// Non-final chunks of non-atomic writes are whole pages. Atomic writes
+    /// are supplied whole; a completed write returns an empty range.
+    pub const fn next_chunk(&self, copy_capacity: usize) -> Range<usize> {
+        debug_assert!(copy_capacity >= PAGE_SIZE);
         let rem = self.remaining();
-        let max = if max < PAGE_SIZE { PAGE_SIZE } else { max / PAGE_SIZE * PAGE_SIZE };
+        let max = copy_capacity / PAGE_SIZE * PAGE_SIZE;
         let len = if self.is_atomic() || rem <= max { rem } else { max };
         self.written..(self.written + len)
     }
 
     /// Copy range for a caller holding the pipe lock through copying and step.
     /// A possible first merge copies exactly its prefix, so faults in later
-    /// pages cannot prevent that prefix from being committed.
+    /// pages cannot prevent that prefix from being committed. `max` is the
+    /// copy buffer's capacity and must be at least one page.
     pub fn next_copy(&self, pipe: &Pipe, max: usize) -> Range<usize> {
-        let merge = if self.merge_pending { pipe.merge_len(self.total) } else { 0 };
-        if merge != 0 { self.written..self.written + merge } else { self.next_chunk(max) }
+        debug_assert!(max >= PAGE_SIZE);
+        let merge = self.pending_merge(pipe);
+        let range = if merge != 0 { self.written..self.written + merge } else { self.next_chunk(max) };
+        debug_assert!(range.len() <= max);
+        range
     }
 
     /// Whether calling [`WriteProgress::step`] on `pipe` will either finish,
@@ -371,13 +383,13 @@ impl WriteProgress {
     /// of the check).
     pub fn can_progress(&self, pipe: &Pipe) -> bool {
         let rem = self.remaining();
-        rem == 0 || pipe.readers == 0 || pipe.writable() || (self.merge_pending && pipe.merge_len(self.total) != 0)
+        rem == 0 || pipe.readers == 0 || pipe.writable() || self.pending_merge(pipe) != 0
     }
 
     /// Execute one non-sleeping iteration of the blocking write against `pipe`,
     /// consuming a prefix of `next`.
     ///
-    /// Check order (matching Linux `fs/pipe.c` `anon_pipe_write`):
+    /// Check order (matching Linux `fs/pipe.c` `pipe_write`):
     /// 1. Validate `next` against the remaining byte count.
     /// 2. If nothing remains (including `WriteProgress::new(0)` with `&[]`),
     ///    return [`WriteStep::Done`] before checking readers.
@@ -411,7 +423,7 @@ impl WriteProgress {
             return Ok(WriteStep::Broken { written: self.written });
         }
 
-        let merge = if self.merge_pending { pipe.merge_len(self.total) } else { 0 };
+        let merge = self.pending_merge(pipe);
         // A merge is one indivisible copy, like an atomic sub-page write.
         if merge > next.len() {
             return Err(ChunkError::SplitAtomic);
@@ -558,7 +570,8 @@ impl Pipe {
         self.capacity() - self.len
     }
 
-    /// Number of page pieces a splice may add without consuming input early.
+    /// Unoccupied slots (`max_usage - occupancy`). Zero is Linux's
+    /// `pipe_full`; slot occupancy governs writability, POLLOUT and shrink EBUSY.
     pub const fn free_slots(&self) -> usize {
         self.cells.len() - self.used
     }
@@ -659,7 +672,7 @@ impl Pipe {
 
         let mut cells = alloc_buf(new_cap)?;
         for (i, cell) in cells.iter_mut().take(self.used).enumerate() {
-            *cell = self.cells[(self.tail + i) % self.cells.len()].clone();
+            *cell = self.slot(i).clone();
         }
         self.cells = cells;
         self.tail = 0;
@@ -690,13 +703,17 @@ impl Pipe {
         }
     }
 
-    /// Add exactly one unmergeable page piece. Invalid/empty pieces or a full
-    /// pipe return `WouldBlock` without changing any bytes. Never allocates.
+    /// Add exactly one unmergeable page piece. Returns `Broken` with no
+    /// readers (checked first). Empty or out-of-page pieces are caller bugs:
+    /// debug builds assert; release builds return `WouldBlock`. A full pipe
+    /// also returns `WouldBlock`, without changing bytes. Never allocates.
     pub fn push_slot(&mut self, bytes: &[u8], offset: usize) -> WriteOutcome {
         if self.writer_error() {
             return WriteOutcome::Broken;
         }
-        if bytes.is_empty() || offset >= PAGE_SIZE || bytes.len() > PAGE_SIZE - offset || !self.writable() {
+        let valid = !bytes.is_empty() && offset < PAGE_SIZE && bytes.len() <= PAGE_SIZE - offset;
+        debug_assert!(valid, "a slot must hold a nonempty piece within one page");
+        if !valid || !self.writable() {
             return WriteOutcome::WouldBlock;
         }
         self.insert(bytes, offset, false);
@@ -705,7 +722,7 @@ impl Pipe {
 
     /// Non-destructively copy up to `dst.len()` queued bytes into `dst` in FIFO
     /// order, returning a [`Peeked`] borrow guard that commits or abandons the
-    /// read (Linux `fs/pipe.c` `anon_pipe_read`).
+    /// read (Linux `fs/pipe.c` `pipe_read`).
     ///
     /// - An empty `dst` yields `PeekOutcome::Data` with `len() == 0`.
     /// - If empty and no writers remain, returns [`PeekOutcome::Eof`].
@@ -718,7 +735,7 @@ impl Pipe {
     /// `wake_writers`) before looping while more data is queued and user space
     /// remains. If `copy_to_user` faults on a chunk, drop [`Peeked`] so those
     /// bytes stay queued, and return the bytes committed so far — or `-EFAULT`
-    /// if none were committed yet (Linux `anon_pipe_read`). When returning with
+    /// if none were committed yet (Linux `pipe_read`). When returning with
     /// data still queued (`!pipe.is_empty()`), wake the next waiting reader.
     ///
     /// Never allocates.
@@ -785,17 +802,26 @@ impl Pipe {
         self.readers == 0
     }
 
+    fn last_index(&self) -> usize {
+        (self.head + self.cells.len() - 1) % self.cells.len()
+    }
+
+    fn slot(&self, i: usize) -> &Cell {
+        debug_assert!(i < self.used);
+        &self.cells[(self.tail + i) % self.cells.len()]
+    }
+
     fn merge_len(&self, total: usize) -> usize {
         let chars = total % PAGE_SIZE;
         if self.used == 0 || chars == 0 {
             return 0;
         }
-        let last = &self.cells[(self.head + self.cells.len() - 1) % self.cells.len()];
+        let last = &self.cells[self.last_index()];
         if last.mergeable && last.offset + last.len + chars <= PAGE_SIZE { chars } else { 0 }
     }
 
     fn merge_bytes(&mut self, bytes: &[u8]) {
-        let index = (self.head + self.cells.len() - 1) % self.cells.len();
+        let index = self.last_index();
         let cell = &mut self.cells[index];
         let end = cell.offset + cell.len;
         cell.bytes[end..end + bytes.len()].copy_from_slice(bytes);
@@ -846,7 +872,7 @@ impl Pipe {
     fn copy_out(&self, dst: &mut [u8]) -> usize {
         let mut done = 0;
         for i in 0..self.used {
-            let cell = &self.cells[(self.tail + i) % self.cells.len()];
+            let cell = self.slot(i);
             let n = cell.len.min(dst.len() - done);
             dst[done..done + n].copy_from_slice(&cell.bytes[cell.offset..cell.offset + n]);
             done += n;
@@ -868,6 +894,7 @@ pub fn move_slots(src: &mut Pipe, dst: &mut Pipe, max: usize) -> Consumed {
 
 /// Copy page pieces without consuming the source. Copied slots cannot merge.
 /// Never allocates and returns zero if the destination has no readers or slots.
+#[must_use]
 pub fn tee_slots(src: &Pipe, dst: &mut Pipe, max: usize) -> usize {
     transfer_slots(src, dst, max, true)
 }
@@ -878,7 +905,7 @@ fn transfer_slots(src: &Pipe, dst: &mut Pipe, max: usize, duplicate: bool) -> us
     }
     let mut done = 0;
     for i in 0..src.used.min(dst.free_slots()) {
-        let cell = &src.cells[(src.tail + i) % src.cells.len()];
+        let cell = src.slot(i);
         let n = cell.len.min(max - done);
         if n == 0 {
             break;
@@ -1361,7 +1388,7 @@ mod tests {
         };
         let consumed = peeked.commit();
         assert_eq!(consumed, Consumed { n: 500, wake_writers: true });
-        assert!(!p.writable(), "pipe must still be below PIPE_BUF free");
+        assert!(!p.writable(), "no slot frees until the first page drains");
         assert!(!p.is_empty(), "data still queued");
 
         assert!(!child.can_progress(&p));
@@ -1752,7 +1779,7 @@ mod tests {
         assert_eq!(large.faulted(), FaultedWrite::Fault);
         assert_eq!(q.read(&mut [0; 300]), ReadOutcome::Read(300));
         let mut small = WriteProgress::new(300);
-        assert_eq!(small.next_chunk(64), 0..300);
+        assert_eq!(small.next_chunk(PAGE_SIZE), 0..300);
         assert!(!small.can_progress(&q));
         assert_eq!(small.step(&mut q, &[7; 300]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
         assert_eq!(q.read(&mut vec![0; PAGE_SIZE - 300]), ReadOutcome::Read(PAGE_SIZE - 300));
@@ -1774,7 +1801,7 @@ mod tests {
         // 4) ChunkError cases including exact PIPE_BUF boundary (no panics on bad chunks).
         let mut err_pipe = Pipe::try_new().unwrap();
         let mut p_pipe_buf = WriteProgress::new(PIPE_BUF);
-        assert_eq!(p_pipe_buf.next_chunk(100), 0..PIPE_BUF);
+        assert_eq!(p_pipe_buf.next_chunk(PAGE_SIZE), 0..PIPE_BUF);
         assert_eq!(p_pipe_buf.step(&mut err_pipe, &vec![0u8; PIPE_BUF - 1]), Err(ChunkError::SplitAtomic));
         assert_eq!(p_pipe_buf.step(&mut err_pipe, &vec![0u8; PIPE_BUF + 1]), Err(ChunkError::TooLong));
         assert_eq!(p_pipe_buf.step(&mut err_pipe, &[]), Err(ChunkError::Empty));
@@ -1785,14 +1812,70 @@ mod tests {
         assert_eq!(p_pipe_buf.step(&mut err_pipe, &[0u8; 1]), Err(ChunkError::TooLong));
 
         let mut p_over = WriteProgress::new(PIPE_BUF + 1);
-        assert_eq!(p_over.next_chunk(100), 0..PIPE_BUF);
+        assert_eq!(p_over.next_chunk(PAGE_SIZE), 0..PIPE_BUF);
         assert_eq!(p_over.step(&mut err_pipe, &[]), Err(ChunkError::Empty));
         assert_eq!(p_over.step(&mut err_pipe, &vec![0u8; PIPE_BUF + 2]), Err(ChunkError::TooLong));
 
         let mut p_zero = WriteProgress::new(0);
-        assert_eq!(p_zero.next_chunk(100), 0..0);
+        assert_eq!(p_zero.next_chunk(PAGE_SIZE), 0..0);
         assert_eq!(p_zero.step(&mut err_pipe, &[0u8; 1]), Err(ChunkError::TooLong));
         assert_eq!(p_zero.step(&mut err_pipe, &[]), Ok(WriteStep::Done { total: 0, wake_next_writer: false }));
+    }
+
+    #[test]
+    fn merge_is_attempted_on_first_step_only() {
+        let mut pipe = Pipe::with_capacity(2 * PAGE_SIZE, DEFAULT_MAX_CAPACITY).unwrap();
+        assert_eq!(pipe.write(&[1; 2 * PAGE_SIZE]), WriteOutcome::Wrote(2 * PAGE_SIZE));
+        let data = [2; PAGE_SIZE + 10];
+        let mut write = WriteProgress::new(data.len());
+        assert_eq!(write.step(&mut pipe, &data[..PAGE_SIZE]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
+        assert_eq!(pipe.read(&mut [0; PAGE_SIZE]), ReadOutcome::Read(PAGE_SIZE));
+        assert_eq!(pipe.write(b"x"), WriteOutcome::Wrote(1));
+        assert!(!write.can_progress(&pipe));
+        assert_eq!(write.next_copy(&pipe, PAGE_SIZE), 0..PAGE_SIZE);
+        assert_eq!(write.step(&mut pipe, &data[..PAGE_SIZE]), Ok(WriteStep::NeedSpace { wrote_now: 0 }));
+        assert_eq!(write.written(), 0);
+        assert_eq!(pipe.fionread(), PAGE_SIZE + 1);
+    }
+
+    #[test]
+    fn slot_entry_points_reject_invalid_pieces_and_readerless_destinations() {
+        for (bytes, offset) in [(b"".as_slice(), 0), (b"a", PAGE_SIZE), (b"ab", PAGE_SIZE - 1)] {
+            let mut pipe = Pipe::try_new().unwrap();
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pipe.push_slot(bytes, offset)));
+            if cfg!(debug_assertions) {
+                assert!(outcome.is_err());
+            } else {
+                assert_eq!(outcome.unwrap(), WriteOutcome::WouldBlock);
+            }
+            assert_eq!(pipe.fionread(), 0);
+            assert_eq!(pipe.free_slots(), DEFAULT_CAPACITY / PAGE_SIZE);
+        }
+        let mut src = Pipe::try_new().unwrap();
+        let mut dst = Pipe::try_new().unwrap();
+        assert_eq!(src.write(b"keep"), WriteOutcome::Wrote(4));
+        assert_eq!(dst.release_reader(), Released::Last);
+        assert_eq!(dst.push_slot(b"x", 0), WriteOutcome::Broken);
+        assert_eq!(dst.push_slot(b"", PAGE_SIZE), WriteOutcome::Broken);
+        assert_eq!(tee_slots(&src, &mut dst, 4), 0);
+        assert_eq!(move_slots(&mut src, &mut dst, 4), Consumed { n: 0, wake_writers: false });
+        assert_eq!(dst.fionread(), 0);
+        let mut bytes = [0; 4];
+        assert_eq!(src.read(&mut bytes), ReadOutcome::Read(4));
+        assert_eq!(&bytes, b"keep");
+    }
+
+    #[test]
+    fn short_merge_chunk_is_rejected_without_consuming_merge_attempt() {
+        let mut pipe = Pipe::try_new().unwrap();
+        assert_eq!(pipe.write(b"abc"), WriteOutcome::Wrote(3));
+        let mut write = WriteProgress::new(PAGE_SIZE + 100);
+        assert_eq!(write.next_copy(&pipe, PAGE_SIZE), 0..100);
+        assert_eq!(write.step(&mut pipe, &[1; 50]), Err(ChunkError::SplitAtomic));
+        assert_eq!(pipe.fionread(), 3);
+        assert_eq!(write.written(), 0);
+        assert_eq!(write.next_copy(&pipe, PAGE_SIZE), 0..100);
+        assert_eq!(write.step(&mut pipe, &[1; 100]), Ok(WriteStep::Continue { wrote_now: 100 }));
     }
 
     #[test]
@@ -1932,7 +2015,7 @@ mod tests {
             assert_eq!(actual, bytes);
             let mut sum = 0;
             for i in 0..pipe.used {
-                let cell = &pipe.cells[(pipe.tail + i) % pipe.cells.len()];
+                let cell = pipe.slot(i);
                 assert!(cell.len > 0 && cell.offset + cell.len <= PAGE_SIZE);
                 let expected = &self.slots[i];
                 assert_eq!(

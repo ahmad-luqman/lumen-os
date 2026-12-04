@@ -857,15 +857,25 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   prefix commits, nonblocking waits and deferred pipe notifications. `syscall/pipe.rs`
   owns pipe/socket/file adapters and copied vmsplice vectors; `syscall/io.rs` owns
   positional vectors, v2 current-position handling and mode-zero fallocate.
-  Wave B B3 (#619/#620/#633): `io.rs::splice_round_remaining` keeps
-  source-aligned 16-slot rounds and caps bounce chunks at round boundaries;
+  Wave B B3 (#619/#620/#633): `io.rs::splice_round_remaining` computes
+  source-aligned 16-slot round boundaries; `do_sendfile` and `copy_file_range`
+  cap each bounce chunk at the helper's result;
   `pwritev2` retains one `IoFile` through writeback, using the borrowed
   `fd.rs::writev_file` for offset -1. `syscall/pipe.rs::vmsplice` adds one
-  unmergeable slot per user-page piece of each iovec. Ktests
+  unmergeable slot per user-page piece of each iovec in one Lock 0 pass
+  through `PipeObject::push_user_pieces`; `SpliceFlags::len` lets pipe-pair
+  moves and tee preserve slots beyond the copy-buffer bound. `splice_core_with_read`
+  and `SpliceRead::buffer` select the read cap inside the file-position lock,
+  preserving implicit-offset serialization after pipe waits (#649);
+  `splice_implicit_position_and_layout_follow_lseek_while_blocked` checks
+  changed alignment, data and offsets, plus explicit-offset isolation. Ktests
   `io_seal_grow_splice_rounds_follow_source_alignment`,
   `io_pwritev2_sync_keeps_written_file_across_dup2`,
   `splice_nearly_full_pipe_eintr_preserves_source_and_offset` and
   `vmsplice_iovecs_keep_page_slots_and_poll_backpressure` check these paths;
+  multi-slot tmpfs/memfd and ext4/copy-source geometry, large uneven
+  pipe-pair transfers, slot/merge preservation, source-writer wakeups and
+  `vmsplice_user_pieces_stay_adjacent_under_one_lock` have regression ktests.
   `test_linux_vm.py::test_memfd_seals` includes the 65535-byte unaligned round.
   The B3 row in `tests/features/fs.toml` gates these tests and the pipe/splice
   scenarios. The small-capacity splice case leaves `gvisor-mm-xfail.txt`;
@@ -1376,8 +1386,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   mount with its filesystem; `InodeCache` dropping no inode under Lock 9,
   handing back each one it lets go, `Released`, #320, and keeping removed
   directories' parents for `..`, `record_removed_dir`/`removed_dir_parent`,
-  #318; B3 integration #619/#633: `DentryCache::insert` reserves eviction-queue
-  growth fallibly and skips caching on failure, preserving the resolved inode;
+  #318; found by Wave B's combined ktests (#649): `DentryCache::insert` reserves eviction-queue
+  growth fallibly before eviction and skips caching on failure, preserving
+  existing entries and the resolved inode;
   `tests/dentry_oom.rs` forces the 40 KiB growth failure seen under exec's
   allocation-refusal seam and checks recovery, FIFO eviction and invalidation), `OpenFile` (its inode,
   `inode()`, read from its `OpenGuard`, #264; M7's `inc_fd_ref`/`dec_fd_ref`)
@@ -1458,7 +1469,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `Peeked` committed after the copy out, reader and writer counts,
   `Released::Last`, `readable`/`writable`/`reader_hung_up`/`writer_error`,
   `fionread`; `fifo`, no ends open), `WriteProgress` (a blocking write's
-  merge-first chunks, `next_copy` and slot-based wake rules; `WriteStep`, `InterruptedWrite`,
+  merge-first chunks, `next_copy`, `written` and slot-based wake rules; `WriteStep`, `InterruptedWrite`,
   `FaultedWrite`), `push_slot` (unmergeable page pieces), `move_slots`
   (whole-slot flags retained, partial copies unmergeable), `tee_slots`
   (unmergeable copies), `free_slots` (backpressure and shrink admission),

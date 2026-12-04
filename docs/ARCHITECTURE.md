@@ -5329,7 +5329,7 @@ timers, allocation bounds and readiness wakes using made-up time.
 QEMU; real-hardware drivers (NVMe, AHCI, xHCI HID, a common NIC) in M12
 behind the same traits.
 
-## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647; capability namespaces M11)
+## 8. Processes, syscalls and capabilities (WASM apps M5: built, #195; Linux x86-64 ABI M6 built #230/#232–#238, M7 built (#246 design), M8 designed in #336, M9 designed in #450, M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647, B3 built in #649; capability namespaces M11)
 
 Lumen runs two kinds of user code:
 
@@ -5344,7 +5344,7 @@ Lumen runs two kinds of user code:
    namespaces and network allowlists, preserving Principle 2 (no ambient
    authority for agents) without requiring custom `libc` or runtime forks.
 
-### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450; M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647)
+### Linux x86-64 syscall ABI (M6 built #232–#238; M7 built (#246 design); M8 designed in #336; M9 designed in #450; M10 designed in #579; Wave A designed in #639; Wave B designed in #645, B1 built in #646, B2 built in #647, B3 built in #649)
 
 - **Register convention:** identical to Linux x86-64. Syscall number in `rax`;
   up to 6 arguments in `rdi`, `rsi`, `rdx`, `r10`, `r8`, `r9` (`r10` replaces
@@ -7765,7 +7765,7 @@ PR needs a heavy run on KVM.
   B2 shares `user_vm.rs` and `user.rs` with B1, and `oom::recover` (B1's)
   gets B2's `StackGrowth` argument. Whichever PR merges second adds it.
 
-##### B3 (#619, #620, #633): file and pipe edge cases
+##### B3 (#619, #620, #633): file and pipe edge cases (B3 built in #649)
 
 - **The page-slot model** (#633). In Linux, a pipe holds at most
   `max_usage` buffers (slots), each within one page. Each slot has its own
@@ -7782,26 +7782,36 @@ PR needs a heavy run on KVM.
     (`fs/splice.c:1816–1845`).
   - **`tee`** copies slots and clears the flag (`fs/splice.c:1936–1937`).
   - **`vmsplice`** adds one unmergeable slot per user-page piece
-    (`iter_to_pipe`, `fs/splice.c:1448–1490`).
+    (`iter_to_pipe`, `fs/splice.c:1448–1490`). The write direction holds
+    Lock 0 across all pieces, waits for a free slot only before the first
+    piece, and keeps the partial count on a later fault or full pipe
+    (`vmsplice_to_pipe`, `fs/splice.c:1555–1559`).
   - **Space:**
     - `do_splice_read` caps a file read at the free slots times
       `PAGE_SIZE` (`fs/splice.c:971–972`), and `splice_folio_into_pipe`
       splits it per page. So a source starting mid-page fits one page's
       remainder fewer bytes.
-    - A pipe→pipe splice moves at most one buffer per free slot.
+    - A pipe→pipe splice moves at most one buffer per free slot, against
+      the remaining syscall length rather than the 64 KiB copy buffer.
+      `tee` likewise copies slots against the remaining length.
     - `wait_for_space` blocks while `pipe_full(head, tail, max_usage)`
       (`fs/splice.c:1271`, `pipe_fs_i.h:169`).
     - A pipe is writable, and poll gives `POLLOUT`, when a slot is free
       (`fs/pipe.c:417–425, 695`).
     - A read that began with the pipe full wakes writers, whether or not
       it frees a slot (`fs/pipe.c:274, 401`).
+    - **Lumen departs:** splice source wakeups also use `pipe_read`'s
+      `was_full` rule. Linux splice wakes whenever a source slot frees
+      (`need_wakeup` / `input_wakeup`), even when it was not full. An
+      edge-triggered `EPOLLOUT` watcher on Lumen's source therefore sees
+      fewer edges; blocked writers still wake when a full pipe drains.
     - `pipe_resize_ring` refuses a size below the occupied slots with
       `-EBUSY`.
   - **The merge comes first.** A `write` to a full pipe whose last slot is
     mergeable and has room for `chars` still merges those bytes, on the
     write's first step only. It then waits for slots for the rest.
-  - **Lumen today:** `lumen-pipe` is a byte ring. Splices clamp to the free
-    bytes (`pipe.rs`'s `splice_core`), and `writable()` means at least
+  - **Before B3:** `lumen-pipe` was a byte ring. Splices clamped to the free
+    bytes (`pipe.rs`'s `splice_core`), and `writable()` meant at least
     `PIPE_BUF` bytes free.
   - **The change:**
     - **Storage:**
@@ -7811,8 +7821,8 @@ PR needs a heavy run on KVM.
       - **Invariant:** every occupied slot has `0 < len` and
         `offset + len <= PAGE_SIZE`, and the pipe's byte count is the sum
         of the slots' lengths.
-      - The ring's write index is named `head`, as in Linux. Today's
-        `head` is the read index, and it is renamed.
+      - The ring's write index is named `head`, as in Linux. The pre-B3
+        `head` was the read index; it is now `tail`.
       - Creation and `F_SETPIPE_SZ` allocate the cells and slot records
         together, all or nothing, with the same fallible allocation as
         today. A resize copies the slots in order, keeping their offsets,
@@ -7829,7 +7839,7 @@ PR needs a heavy run on KVM.
       `splice_core` and `syscall/pipe.rs` call these instead of
       `peek`/`write`.
     - **Pieces by source:**
-      - **A page-cache file (ext4, tmpfs, memfd):** one piece per page,
+      - **A regular page-cache file (ext4, tmpfs, memfd):** one piece per page,
         starting at the file offset's position in its page.
       - **Procfs, devices and other copied sources:** offset 0, one page
         per piece, as Linux's `copy_splice_read`.
@@ -7838,6 +7848,13 @@ PR needs a heavy run on KVM.
     - **`splice_core`** receives the source kind and its in-page offset,
       and caps a file read at the free slots × `PAGE_SIZE` less that
       offset. So it never reads bytes the pipe can't take.
+      For `splice` with an implicit file offset, `splice_core_with_read`
+      lets the callback select its `SpliceRead` buffer layout after capacity
+      exists. Position lookup, layout/cap selection, reading and position
+      publication share one `OpenFile::pos` hold; no position lock spans the
+      capacity wait. Explicit offsets retain the caller's supplied position.
+      **Lumen departs:** this preserves main's implicit-offset serialization;
+      Linux v6.12 `do_splice` reads and writes `f_pos` unlocked.
     - **Every rule above is modelled:**
       - writes with the merge first;
       - each source's pieces, and `tee`;
@@ -7884,11 +7901,16 @@ PR needs a heavy run on KVM.
     `pipe_full` (`mm/shmem.c:3341`), and `filemap_splice_read`
     (`mm/filemap.c:2909–2961`), both splitting per page through
     `splice_folio_into_pipe` (`mm/filemap.c:2853`).
-  - **Lumen today:** `syscall/io.rs`'s `splice_round_remaining` ignores
+  - **Before B3:** `syscall/io.rs`'s `splice_round_remaining` ignored
     `o`.
-  - **Fix:** the round is `16 * PAGE_SIZE - (o % PAGE_SIZE)`, a change to
-    `splice_round_remaining` alone. `write_locked`'s `F_SEAL_GROW` check
-    then sees Linux's spans.
+  - **Fix:** `splice_round_remaining(total, start)` takes the layout
+    offset of the call's initial source position, from `SpliceSource::file`
+    (zero for copied sources). The first round is
+    `16 * PAGE_SIZE - (start % PAGE_SIZE)`; later rounds are full. Both
+    `do_sendfile` and `copy_file_range` cap each bounce chunk at that
+    boundary so `write_locked`'s `F_SEAL_GROW` check sees Linux's spans.
+    Pipe-output sendfile additionally caps each chunk at one source-page
+    piece, avoiding extra slots at its 4 KiB copy-buffer boundary.
   - **Tests:** the issue's case goes in the `F_SEAL_GROW` ktest table and in
     `test_linux_vm::test_memfd_seals`. Copying 131072 bytes from source
     offset 1 into a 65535-byte sealed destination at offset 0 transfers
@@ -7898,7 +7920,7 @@ PR needs a heavy run on KVM.
   - **Linux:** `generic_write_sync` (`include/linux/fs.h:2868–2879`) calls
     `vfs_fsync_range` on `iocb->ki_filp`, the same `struct file` the write
     used, over the bytes just written. A sync error replaces the count.
-  - **Lumen today:** `syscall/io.rs` looks the descriptor up again after
+  - **Before B3:** `syscall/io.rs` looked the descriptor up again after
     the write.
   - **Fix:** keep the write's `IoFile` across the write and its sync, and
     sync that file's inode. Range syncing isn't required: a whole-file
@@ -7911,6 +7933,10 @@ PR needs a heavy run on KVM.
 
     The call returns `-EIO`, the written file's sync result. A re-resolving
     mutant syncs the tmpfs file and returns the count.
+- **Combined Wave B regression (#649):** the ktests exposed an older
+  infallible dentry eviction-queue growth during exec. `DentryCache::insert`
+  now reserves that growth fallibly before eviction, skipping caching on
+  failure without evicting an entry; small key/node allocations remain infallible.
 - **B3 owns:**
   - `kernel/src/linux/syscall/io.rs` and `syscall/pipe.rs` (`vmsplice`,
     `tee`);
@@ -12517,7 +12543,10 @@ standard Linux IPC primitives:
   `O_WRONLY`, each with `O_NONBLOCK` from `pipe2`'s flags. `Pipe::try_new`
   (64 KiB, `DEFAULT_CAPACITY`) failing is `-ENOMEM`. `PipeObject::pipe` is
   section 9's Lock 0, held across user copies as lumen-pipe's contract has
-  it (`peek`, the copy out, `commit`; the non-blocking write loop).
+  it (`peek`, the copy out, `commit`; blocking and non-blocking writes
+  copy each chunk under it because `WriteProgress::next_copy` reads slot
+  state). Writability is a free page slot, even if occupied slots have
+  unused bytes; a write may first merge into its last slot.
 - **Ends:** `KernelFile::end_refs` is the combined count of descriptors
   and in-flight references. Its transition from 1 to 0 releases the end
   once. `inc_fd_ref` raises it for `dup` and `fork`; every `Fd::file`
@@ -12682,7 +12711,8 @@ pub struct PollHead<F: LockFamily> { /* subscribers behind F's level-10e spin lo
   `Tty` and input thread.
 - **A pipe's mask** (Linux's `pipe_poll`): the read end `POLLIN |
   POLLRDNORM` when `!is_empty()`, `POLLHUP` when `reader_hung_up()`; the
-  write end `POLLOUT | POLLWRNORM` when `writable()`, `POLLERR` when
+  write end `POLLOUT | POLLWRNORM` when `writable()` (a free page slot,
+  independent of unused bytes in occupied slots), `POLLERR` when
   `writer_error()`; an `O_RDWR` FIFO description, the union. A tty's:
   "PTYs" below.
 - **`poll`, `ppoll`, `select`, `pselect6`** (section 8's table) share one

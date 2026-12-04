@@ -694,6 +694,9 @@ fn check_pipe_writev_and_faults() -> R {
     write_exact_all(p[1], &payload[..100])?;
     eq("writev partial merge", sys(SYS_WRITEV, [p[1] as u64, split.as_ptr() as u64, 2, 0, 0, 0]), 1)?;
     eq("writev second drain", sys(SYS_READ, [p[0] as u64, out.as_mut_ptr() as u64, 4096, 0, 0, 0]), 101)?;
+    eq("writev partial crosses spans", sys(SYS_WRITEV, [p[1] as u64, split.as_ptr() as u64, 2, 0, 0, 0]), 4096)?;
+    eq("writev crossing drain", sys(SYS_READ, [p[0] as u64, out.as_mut_ptr() as u64, 4096, 0, 0, 0]), 4096)?;
+    ensure("writev crossing bytes", out.iter().all(|&b| b == 0x42), 0)?;
     close(p[0])?;
     close(p[1])?;
     for flags in [0, O_NONBLOCK] {

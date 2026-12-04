@@ -8,6 +8,7 @@ use super::{copy_pod_to_user, finish};
 use crate::linux::{errno, general, pipe, process};
 use crate::net::sock::{RecvIo, UserIovec};
 use crate::user::CopyError;
+use lumen_pipe::PAGE_SIZE;
 use lumen_vfs::{DevId, InodeType, OpenFlags, VfsLock};
 
 /// `pipe(fds)` (22): `pipe2(fds, 0)`.
@@ -187,25 +188,24 @@ fn splice(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, fl
             break super::fd::partial(total, errno::EINTR);
         }
         let want = (limit - total).min(pipe::SPLICE_CHUNK);
-        // Capture once before waiting, as Linux's splice loff_t does. The
-        // same position determines page pieces and the eventual read.
-        let read_pos = if src.is_none() && input_sock.is_none() {
-            pos_in.map_or_else(|| super::io::file_pos(&input) as u64, |p| p as u64)
-        } else {
-            0
-        };
-        let layout = pipe::SpliceSource::file(&input, read_pos);
         let mut received = None;
         let socket_blocked = core::cell::Cell::new(false);
         let mut attempt = |retry: bool| {
             socket_blocked.set(false);
-            pipe::splice_core(
+            pipe::splice_core_with_read(
                 src.map(|p| &**p),
                 dst.map(|p| &**p),
                 &mut buffer[..want],
-                pipe::SpliceFlags { source: layout, nonblock: nonblock || total > 0 || retry, duplicate: false, unix },
-                |buf| {
+                pipe::SpliceFlags {
+                    len: limit - total,
+                    source: pipe::SpliceSource::COPIED,
+                    nonblock: nonblock || total > 0 || retry,
+                    duplicate: false,
+                    unix,
+                },
+                |request| {
                     if let Some(sock) = input_sock {
+                        let buf = request.buffer(pipe::SpliceSource::COPIED);
                         let mut io = RecvIo { iov: UserIovec::from_kernel_output(buf), flags: 0, nonblock: true };
                         match sock.recv(&mut io) {
                             Ok(done) => {
@@ -219,15 +219,20 @@ fn splice(fd_in: Fd, off_in: UserPtr, fd_out: Fd, off_out: UserPtr, len: u64, fl
                             }
                         }
                     }
+                    // Preserve main's serialization even though Linux v6.12
+                    // splice uses unlocked f_pos. Select position and geometry
+                    // only after pipe capacity exists, under this same pos lock.
                     let _guard = input.lock_pos();
-                    let pos = read_pos;
-                    if pos.checked_add(buf.len() as u64).is_none_or(|end| end > i64::MAX as u64) {
+                    let read_pos = pos_in.map_or_else(|| *input.offset.lock(), |p| p as u64);
+                    let buf = request.buffer(pipe::SpliceSource::file(&input, read_pos));
+                    if read_pos.checked_add(buf.len() as u64).is_none_or(|end| end > i64::MAX as u64) {
                         return Err(errno::EINVAL);
                     }
-                    let n = input.read_at(pos, buf).and_then(|n| super::fd::checked_len(n, buf.len())).map_err(vfs)?;
+                    let n =
+                        input.read_at(read_pos, buf).and_then(|n| super::fd::checked_len(n, buf.len())).map_err(vfs)?;
                     // The destination pipe is locked and has room for this entire
                     // read, so its commit cannot reject this prefix.
-                    super::io::advance_pos(&input, pos_in.as_mut(), pos, n);
+                    super::io::advance_pos(&input, pos_in.as_mut(), read_pos, n);
                     Ok(n)
                 },
                 |buf| {
@@ -329,7 +334,8 @@ fn tee(fd_in: Fd, fd_out: Fd, len: u64, flags: u32) -> Result<u64, u32> {
         Some(dst),
         &mut buffer,
         pipe::SpliceFlags {
-            source: pipe::SpliceSource::Copied,
+            len: len.min(crate::net::sock::MAX_RW_COUNT as u64) as usize,
+            source: pipe::SpliceSource::COPIED,
             nonblock: flags & SPLICE_NONBLOCK != 0 || input.is_nonblock() || output.is_nonblock(),
             duplicate: true,
             unix: false,
@@ -344,7 +350,8 @@ fn tee(fd_in: Fd, fd_out: Fd, len: u64, flags: u32) -> Result<u64, u32> {
     Ok(n as u64)
 }
 
-/// Copied vmsplice in either direction; GIFT does not transfer page ownership.
+/// Vmsplice writes unmergeable user-page pieces in one locked pass; reads
+/// copy pipe bytes to user spans. GIFT does not transfer page ownership.
 pub(super) fn sys_vmsplice(fd: Fd, iov: UserPtr, nr_segs: u64, flags: u32) -> u64 {
     finish(vmsplice(fd, iov, nr_segs, flags))
 }
@@ -360,48 +367,18 @@ fn vmsplice(fd: Fd, iov: UserPtr, nr_segs: u64, flags: u32) -> Result<u64, u32> 
     let spans = super::copy_iovecs(iov.addr(), nr_segs)?;
     let count = spans.iter().map(|s| s.len).sum::<u64>().min(pipe::SPLICE_CHUNK as u64) as usize;
     if writing {
-        let mut buffer = [0; 4096];
-        let mut total = 0;
-        for span in &spans {
-            let mut within = 0;
-            while within < span.len as usize && total < count {
-                let addr = span.base.checked_add(within as u64).ok_or(errno::EFAULT)?;
-                let offset = addr as usize % 4096;
-                let want = (span.len as usize - within).min(count - total).min(4096 - offset);
-                let result = pipe::splice_core(
-                    None,
-                    Some(pipe),
-                    &mut buffer[..want],
-                    pipe::SpliceFlags {
-                        source: pipe::SpliceSource::Page { offset },
-                        nonblock: flags & SPLICE_NONBLOCK != 0 || total > 0,
-                        duplicate: false,
-                        unix: false,
-                    },
-                    |buf| {
-                        crate::user::copy_from_user(buf, addr).map_err(|_| errno::EFAULT)?;
-                        Ok(buf.len())
-                    },
-                    |_| unreachable!(),
-                );
-                match result {
-                    Ok(n) => {
-                        total += n;
-                        within += n;
-                    }
-                    Err(e) => {
-                        if total > 0 {
-                            crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
-                        }
-                        return super::fd::partial(total, e);
-                    }
-                }
-            }
-        }
-        if total > 0 {
+        // vmsplice_to_pipe holds pipe->mutex over iter_to_pipe: wait once,
+        // then keep every piece adjacent (Linux fs/splice.c:1448-1490,1555-1559).
+        let n = pipe.push_user_pieces(
+            spans.iter().map(|s| (s.base, s.len as usize)),
+            count,
+            flags & SPLICE_NONBLOCK != 0,
+            |buf, addr| crate::user::copy_from_user(buf, addr).map_err(|_| errno::EFAULT),
+        )?;
+        if n > 0 {
             crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_MODIFY);
         }
-        return Ok(total as u64);
+        return Ok(n);
     }
     let walk = |len: usize, copy: &mut dyn FnMut(usize, u64, usize) -> Result<(), CopyError>| {
         let mut done = 0;
@@ -411,7 +388,7 @@ fn vmsplice(fd: Fd, iov: UserPtr, nr_segs: u64, flags: u32) -> Result<u64, u32> 
                 let mut copied = 0;
                 while copied < n {
                     let addr = span.base.checked_add(copied as u64).ok_or(errno::EFAULT)?;
-                    let chunk = (n - copied).min(4096 - (addr as usize & 4095));
+                    let chunk = (n - copied).min(PAGE_SIZE - (addr as usize % PAGE_SIZE));
                     copy(done, addr, chunk).map_err(|_| errno::EFAULT)?;
                     done += chunk;
                     copied += chunk;
@@ -429,23 +406,21 @@ fn vmsplice(fd: Fd, iov: UserPtr, nr_segs: u64, flags: u32) -> Result<u64, u32> 
     };
     let mut buffer = pipe::splice_buffer(count)?;
     let n = pipe::splice_core(
-        (!writing).then_some(&**pipe),
-        writing.then_some(&**pipe),
+        Some(pipe),
+        None,
         &mut buffer,
         pipe::SpliceFlags {
-            source: pipe::SpliceSource::Copied,
+            len: count,
+            source: pipe::SpliceSource::COPIED,
             nonblock: flags & SPLICE_NONBLOCK != 0,
             duplicate: false,
             unix: false,
         },
-        |buf| walk(buf.len(), &mut |done, addr, n| crate::user::copy_from_user(&mut buf[done..done + n], addr)),
+        |_| unreachable!(),
         |buf| walk(buf.len(), &mut |done, addr, n| crate::user::copy_to_user(addr, &buf[done..done + n])),
     )?;
     if n > 0 {
-        crate::vfs::inotify::notify_fd(
-            &file,
-            if writing { lumen_inotify::IN_MODIFY } else { lumen_inotify::IN_ACCESS },
-        );
+        crate::vfs::inotify::notify_fd(&file, lumen_inotify::IN_ACCESS);
     }
     Ok(n as u64)
 }
@@ -506,7 +481,8 @@ crate::ktest!(
                         Some(&worker_dst),
                         &mut [0; 1],
                         pipe::SpliceFlags {
-                            source: pipe::SpliceSource::Copied,
+                            len: 1,
+                            source: pipe::SpliceSource::COPIED,
                             nonblock: true,
                             duplicate: false,
                             unix: true,
@@ -798,6 +774,309 @@ crate::ktest!(
             for fd in [r, w] {
                 kassert_eq!(super::fd::sys_close(fd), 0);
             }
+            Ok(())
+        })?
+    }
+);
+
+#[cfg(feature = "ktest")]
+pub(super) fn ktest_sized_pipe(bytes: u32) -> Result<(Fd, Fd, alloc::sync::Arc<pipe::PipeObject>), &'static str> {
+    let (reader, writer) = pipe::new_pipe(true).map_err(|_| "pipe")?;
+    let object = alloc::sync::Arc::clone(writer.pipe().ok_or("pipe object")?);
+    object.set_capacity(bytes).map_err(|_| "capacity")?;
+    let r = super::fd::ktest_install_file(reader)?;
+    let w = super::fd::ktest_install_file(writer)?;
+    Ok((r, w, object))
+}
+
+crate::ktest!(
+    fn splice_file_page_pieces_fill_slots_without_overconsuming() {
+        use super::fd::{ktest_install, sys_close, sys_lseek, sys_write};
+        use crate::vfs::page_cache::ktest_files::TmpfsVolume;
+        use crate::{kassert, kassert_eq, user::copy_to_user};
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let vol = TmpfsVolume::new(701, 1 << 20);
+            let inode = vol.root.create(b"pieces", 0o600).map_err(|_| "source")?;
+            let data: alloc::vec::Vec<u8> = (0..131072).map(|i| (i % 251) as u8).collect();
+            kassert_eq!(inode.write_at(0, &data), Ok(data.len()));
+            let src = ktest_install(&inode, b"/pieces", OpenFlags::O_RDONLY)?;
+            for explicit in [false, true] {
+                for (start, capacity, expected) in
+                    [(1u64, 65536, 65535usize), (4095, 65536, 61441), (4095, 8192, 4097), (100, 8192, 8092)]
+                {
+                    let (r, w, obj) = ktest_sized_pipe(capacity)?;
+                    kassert_eq!(sys_lseek(src, start, general::SEEK_SET), start);
+                    copy_to_user(base, &(start as i64).to_ne_bytes()).map_err(|_| "offset")?;
+                    copy_to_user(base + 16, b"X").map_err(|_| "byte")?;
+                    let off = at::reg(if explicit { base } else { 0 });
+                    kassert_eq!(sys_splice(src, off, w, at::reg(0), 65536, SPLICE_NONBLOCK), expected as u64);
+                    kassert_eq!(obj.free_slots(), 0);
+                    kassert_eq!(obj.fionread(), expected);
+                    let end = if explicit {
+                        let mut bytes = [0; 8];
+                        crate::user::copy_from_user(&mut bytes, base).map_err(|_| "offset read")?;
+                        i64::from_ne_bytes(bytes) as u64
+                    } else {
+                        sys_lseek(src, 0, general::SEEK_CUR)
+                    };
+                    kassert_eq!(end, start + expected as u64);
+                    kassert_eq!(sys_write(w, at::reg(base + 16), 1), super::neg_errno(errno::EAGAIN));
+                    kassert_eq!(
+                        sys_splice(src, off, w, at::reg(0), 1, SPLICE_NONBLOCK),
+                        super::neg_errno(errno::EAGAIN)
+                    );
+                    let after_eagain = if explicit {
+                        let mut bytes = [0; 8];
+                        crate::user::copy_from_user(&mut bytes, base).map_err(|_| "offset after EAGAIN")?;
+                        i64::from_ne_bytes(bytes) as u64
+                    } else {
+                        sys_lseek(src, 0, general::SEEK_CUR)
+                    };
+                    kassert_eq!(after_eagain, end);
+                    let mut got = alloc::vec::Vec::with_capacity(expected);
+                    kassert_eq!(
+                        obj.read_with(expected, true, |_, bytes| {
+                            got.extend_from_slice(bytes);
+                            bytes.len()
+                        }),
+                        Ok(expected as u64)
+                    );
+                    kassert!(got == data[start as usize..start as usize + expected]);
+                    kassert_eq!(sys_close(r), 0);
+                    kassert_eq!(sys_close(w), 0);
+                }
+            }
+            kassert_eq!(sys_close(src), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn splice_copied_device_uses_zero_offset_pieces() {
+        use super::fd::{ktest_open, sys_close};
+        use crate::{kassert, kassert_eq, user::copy_to_user};
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let src = ktest_open(0, b"/dev/zero", OpenFlags::O_RDONLY)?;
+            let (r, w, obj) = ktest_sized_pipe(4096)?;
+            copy_to_user(base, &100i64.to_ne_bytes()).map_err(|_| "offset")?;
+            kassert_eq!(sys_splice(src, at::reg(base), w, at::reg(0), 65536, SPLICE_NONBLOCK), 4096);
+            let mut off = [0; 8];
+            crate::user::copy_from_user(&mut off, base).map_err(|_| "offset")?;
+            kassert_eq!(i64::from_ne_bytes(off), 4196);
+            kassert_eq!(obj.free_slots(), 0);
+            let mut all_zero = true;
+            kassert_eq!(
+                obj.read_with(4096, true, |_, b| {
+                    all_zero &= b.iter().all(|&c| c == 0);
+                    b.len()
+                }),
+                Ok(4096)
+            );
+            kassert!(all_zero);
+            for fd in [src, r, w] {
+                kassert_eq!(sys_close(fd), 0);
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn splice_and_tee_preserve_slot_counts_and_merge_flags() {
+        use super::fd::{sys_close, sys_write};
+        use crate::{kassert_eq, user::copy_to_user};
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            copy_to_user(base + 4096, b"xyz").map_err(|_| "data")?;
+            let iov = [base + 4096, 1u64, base + 4097, 1, base + 4098, 1];
+            // SAFETY: initialized u64 array has no padding.
+            unsafe { copy_pod_to_user(base, &iov) }.map_err(|_| "iov")?;
+            for tee in [false, true] {
+                let (ar, aw, a) = ktest_sized_pipe(16384)?;
+                let (br, bw, b) = ktest_sized_pipe(4096)?;
+                kassert_eq!(sys_vmsplice(aw, at::reg(base), 3, SPLICE_NONBLOCK), 3);
+                let moved = if tee {
+                    sys_tee(ar, bw, 3, SPLICE_NONBLOCK)
+                } else {
+                    sys_splice(ar, at::reg(0), bw, at::reg(0), 3, SPLICE_NONBLOCK)
+                };
+                kassert_eq!(moved, 1);
+                kassert_eq!(a.fionread(), if tee { 3 } else { 2 });
+                kassert_eq!(b.fionread(), 1);
+                kassert_eq!(sys_write(bw, at::reg(base + 4097), 1), super::neg_errno(errno::EAGAIN));
+                for fd in [ar, aw, br, bw] {
+                    kassert_eq!(sys_close(fd), 0);
+                }
+            }
+            for (len, take, duplicate, can_merge) in [(1u64, 1, false, true), (3, 1, false, false), (1, 1, true, false)]
+            {
+                let (ar, aw, a) = ktest_sized_pipe(4096)?;
+                let (br, bw, b) = ktest_sized_pipe(4096)?;
+                kassert_eq!(sys_write(aw, at::reg(base + 4096), len), len);
+                let moved = if duplicate {
+                    sys_tee(ar, bw, take, SPLICE_NONBLOCK)
+                } else {
+                    sys_splice(ar, at::reg(0), bw, at::reg(0), take, SPLICE_NONBLOCK)
+                };
+                kassert_eq!(moved, take);
+                kassert_eq!(a.fionread(), if duplicate { len } else { len - take } as usize);
+                kassert_eq!(
+                    sys_write(bw, at::reg(base + 4097), 1),
+                    if can_merge { 1 } else { super::neg_errno(errno::EAGAIN) }
+                );
+                kassert_eq!(b.fionread(), if can_merge { 2 } else { 1 });
+                for fd in [ar, aw, br, bw] {
+                    kassert_eq!(sys_close(fd), 0);
+                }
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn splice_and_tee_large_uneven_slots_use_remaining_length() {
+        use super::fd::sys_close;
+        use crate::{kassert_eq, user::copy_to_user};
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            copy_to_user(base + 4096, &[5; 3000]).map_err(|_| "data")?;
+            let iov = [base + 4096, 3000u64];
+            // SAFETY: initialized u64 array has no padding.
+            unsafe { copy_pod_to_user(base, &iov) }.map_err(|_| "iov")?;
+            for tee in [false, true] {
+                let (ar, aw, a) = ktest_sized_pipe(131072)?;
+                let (br, bw, b) = ktest_sized_pipe(131072)?;
+                for _ in 0..24 {
+                    kassert_eq!(sys_vmsplice(aw, at::reg(base), 1, SPLICE_NONBLOCK), 3000);
+                }
+                let moved = if tee {
+                    sys_tee(ar, bw, 72000, SPLICE_NONBLOCK)
+                } else {
+                    sys_splice(ar, at::reg(0), bw, at::reg(0), 72000, SPLICE_NONBLOCK)
+                };
+                kassert_eq!(moved, 72000);
+                kassert_eq!(a.fionread(), if tee { 72000 } else { 0 });
+                kassert_eq!(b.fionread(), 72000);
+                kassert_eq!(b.free_slots(), 8);
+                for fd in [ar, aw, br, bw] {
+                    kassert_eq!(sys_close(fd), 0);
+                }
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn splice_draining_full_pipe_wakes_blocked_writer() {
+        use super::fd::{ktest_install, sys_close, sys_write};
+        use super::poll::ktest_pollable::wait_for;
+        use crate::vfs::page_cache::ktest_files::TmpfsVolume;
+        use crate::{kassert, kassert_eq, user::copy_to_user};
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            copy_to_user(base, b"W").map_err(|_| "byte")?;
+            for to_file in [false, true] {
+                let (ar, aw, a) = ktest_sized_pipe(4096)?;
+                kassert_eq!(super::lock::sys_fcntl(aw, general::F_SETFL, 0), 0);
+                kassert_eq!(a.write_partial_bytes(&[7; 4096], true), Ok(4096));
+                let vol = TmpfsVolume::new(702, 1 << 20);
+                let inode = vol.root.create(b"sink", 0o600).map_err(|_| "sink")?;
+                let fd = ktest_install(&inode, b"/sink", OpenFlags::O_RDWR)?;
+                let (br, bw, b) = ktest_sized_pipe(4096)?;
+                let worker = process::spawn_test_thread(move |_| sys_write(aw, at::reg(base), 1))?;
+                wait_for(|| (a.waiting_writers() == 1 && worker.blocked()) || worker.finished())?;
+                let blocked = worker.blocked();
+                let moved = sys_splice(ar, at::reg(0), if to_file { fd } else { bw }, at::reg(0), 4096, 0);
+                let woke = wait_for(|| worker.finished()).is_ok();
+                // Failure cleanup only: a missed splice wake must fail this test,
+                // without stranding a thread and hanging every later ktest.
+                if !woke {
+                    a.set_capacity(8192).map_err(|_| "rescue writer")?;
+                }
+                let wrote = worker.join()?;
+                kassert!(blocked);
+                kassert_eq!(moved, 4096);
+                kassert!(woke);
+                kassert_eq!(wrote, 1);
+                kassert_eq!(a.fionread(), 1);
+                if to_file {
+                    kassert_eq!(inode.stat().map_err(|_| "stat")?.size, 4096);
+                } else {
+                    kassert_eq!(b.fionread(), 4096);
+                }
+                for fd in [ar, aw, br, bw, fd] {
+                    kassert_eq!(sys_close(fd), 0);
+                }
+            }
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn splice_implicit_position_and_layout_follow_lseek_while_blocked() {
+        use super::fd::{ktest_install, sys_close, sys_lseek};
+        use super::poll::ktest_pollable::wait_for;
+        use crate::vfs::page_cache::ktest_files::TmpfsVolume;
+        use crate::{kassert, kassert_eq, user::copy_to_user};
+        process::in_test_process(|_| {
+            let base = process::KTEST_USER_VA;
+            let vol = TmpfsVolume::new(704, 1 << 20);
+            let inode = vol.root.create(b"position", 0o600).map_err(|_| "source")?;
+            let data: alloc::vec::Vec<u8> = (0..4 * PAGE_SIZE).map(|i| (i % 251) as u8).collect();
+            kassert_eq!(inode.write_at(0, &data), Ok(data.len()));
+            let src = ktest_install(&inode, b"/position", OpenFlags::O_RDONLY)?;
+            for explicit in [false, true] {
+                for new_pos in [100u64, PAGE_SIZE as u64 - 1] {
+                    let (r, w, obj) = ktest_sized_pipe(PAGE_SIZE as u32)?;
+                    kassert_eq!(super::lock::sys_fcntl(w, general::F_SETFL, 0), 0);
+                    kassert_eq!(obj.write_partial_bytes(&[0; PAGE_SIZE], true), Ok(PAGE_SIZE));
+                    kassert_eq!(sys_lseek(src, 0, general::SEEK_SET), 0);
+                    copy_to_user(base, &1i64.to_ne_bytes()).map_err(|_| "explicit offset")?;
+                    let worker = process::spawn_test_thread(move |_| {
+                        sys_splice(src, at::reg(if explicit { base } else { 0 }), w, at::reg(0), 65536, 0)
+                    })?;
+                    wait_for(|| worker.blocked() || worker.finished())?;
+                    let blocked = worker.blocked();
+                    // No position lock may span the capacity wait. Once it ends,
+                    // both the read and its slot geometry must use this position.
+                    let seeked = sys_lseek(src, new_pos, general::SEEK_SET);
+                    let drained = obj.read_with(PAGE_SIZE, true, |_, b| b.len());
+                    let moved = worker.join()?;
+                    kassert!(blocked);
+                    kassert_eq!(seeked, new_pos);
+                    kassert_eq!(drained, Ok(PAGE_SIZE as u64));
+                    let start = if explicit { 1 } else { new_pos as usize };
+                    let expected = PAGE_SIZE - start;
+                    kassert_eq!(moved, expected as u64);
+                    kassert_eq!(obj.free_slots(), 0);
+                    kassert_eq!(obj.fionread(), expected);
+                    kassert_eq!(
+                        sys_lseek(src, 0, general::SEEK_CUR),
+                        if explicit { new_pos } else { (start + expected) as u64 }
+                    );
+                    // SAFETY: every i64 bit pattern is valid; the value was initialized above.
+                    let offset = unsafe { super::copy_pod_from_user::<i64>(base) }.map_err(|_| "offset")?;
+                    kassert_eq!(offset, if explicit { (start + expected) as i64 } else { 1 });
+                    let mut got = alloc::vec::Vec::with_capacity(expected);
+                    kassert_eq!(
+                        obj.read_with(expected, true, |_, bytes| {
+                            got.extend_from_slice(bytes);
+                            bytes.len()
+                        }),
+                        Ok(expected as u64)
+                    );
+                    kassert!(got == data[start..start + expected]);
+                    kassert_eq!(sys_close(r), 0);
+                    kassert_eq!(sys_close(w), 0);
+                }
+            }
+            kassert_eq!(sys_close(src), 0);
             Ok(())
         })?
     }

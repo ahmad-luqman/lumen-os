@@ -657,6 +657,16 @@ name = "Wave B B3 (#619, #620, #633): source-aligned sealed splice rounds, pwrit
 milestone = "post-M10"
 tests = [
     "cargo:lumen-pipe",
+    "ktest:lumen_kernel::linux::pipe::pipe_page_cells_and_descriptions_release_heap",
+    "ktest:lumen_kernel::linux::pipe::vmsplice_user_pieces_stay_adjacent_under_one_lock",
+    "ktest:lumen_kernel::linux::pipe::partial_write_fixture_obeys_slot_backpressure",
+    "ktest:lumen_kernel::linux::syscall::io::io_sendfile_page_sources_fill_multiple_and_single_slots",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_file_page_pieces_fill_slots_without_overconsuming",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_copied_device_uses_zero_offset_pieces",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_and_tee_preserve_slot_counts_and_merge_flags",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_and_tee_large_uneven_slots_use_remaining_length",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_draining_full_pipe_wakes_blocked_writer",
+    "ktest:lumen_kernel::linux::syscall::pipe::splice_implicit_position_and_layout_follow_lseek_while_blocked",
     "ktest:lumen_kernel::linux::syscall::io::io_seal_grow_splice_rounds_follow_source_alignment",
     "ktest:lumen_kernel::linux::syscall::io::io_pwritev2_sync_keeps_written_file_across_dup2",
     "ktest:lumen_kernel::linux::syscall::pipe::splice_nearly_full_pipe_eintr_preserves_source_and_offset",
@@ -669,6 +679,6 @@ tests = [
 ]
 
 [[feature]]
-name = "Wave B B3 integration (#619, #633): failed dentry eviction-queue growth skips caching without aborting exec; pipe cells and descriptions release their heap allocations"
+name = "Wave B integration (#649): failed dentry eviction-queue growth skips caching without eviction or aborting exec"
 milestone = "post-M10"
-tests = ["cargo:lumen-vfs", "ktest:lumen_kernel::linux::exec::streaming_exec_keeps_sources_and_uses_sized_stack", "ktest:lumen_kernel::linux::pipe::pipe_page_cells_and_descriptions_release_heap"]
+tests = ["cargo:lumen-vfs", "ktest:lumen_kernel::linux::exec::streaming_exec_keeps_sources_and_uses_sized_stack"]
