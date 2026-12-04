@@ -9192,7 +9192,9 @@ together with its credentials and its descriptors:
 - **The store layout:**
   - **Header:** the magic, the version, and the volume identity. The
     identity is a crc32c (already in ext4plus) of the base's superblock and
-    group descriptors, taken at the first snapshot. It catches the wrong
+    group descriptors, taken at the first snapshot, with the superblock's
+    marker word and `s_checksum` hashed as zero, so writing the marker
+    (below) doesn't change it. It catches the wrong
     disk, not an attacker. The ext4 UUID can't serve, because
     `tools/ext4-image.sh` fixes it.
   - **Layer table:** each layer's id, parent, state (`Open|Sealed|Dropping|
