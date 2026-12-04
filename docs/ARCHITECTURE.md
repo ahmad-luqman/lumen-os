@@ -8292,8 +8292,10 @@ window's tree to be its root row alone change in this PR.
   - **The resize** is checked with the probe `m11_winch` (staged by T),
     run in the foreground: busybox's line editor swallows ash's own `WINCH`
     trap at the prompt. The probe prints `W <n> <rows> <cols>` on each
-    `SIGWINCH`. None appears before the resize, and after it one with
-    n ≥ 1 and `30 100`.
+    `SIGWINCH`. It blocks `SIGWINCH` while checking and reporting the counter,
+    then atomically unblocks it during `ppoll` so a resize between the check
+    and the wait cannot be missed. None appears before the resize, and after
+    it one with n ≥ 1 and `30 100`.
 - **Host tests:** `cargo:lumen-term` covers the key encoder (normal and
   application cursor modes, Ctrl and Alt, F1–F12) and the DSR and DA
   replies.

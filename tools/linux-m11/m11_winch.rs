@@ -6,6 +6,9 @@
 //! `W <n> <rows> <cols>`. Exits cleanly with status 0 on `q`, EOF (Ctrl-D in
 //! canonical mode), or `POLLHUP`; `SIGINT`/`SIGHUP` use default signal
 //! termination.
+//! SIGWINCH stays blocked while checking and reporting the counter; `ppoll`
+//! atomically unblocks it while waiting so a resize between the counter check
+//! and the wait cannot leave the probe asleep with an unreported signal.
 //!
 //! Cross-compiled with `$(MUSL_EXE)` into `build/linux/m11_winch` and staged at
 //! `/usr/local/bin/m11_winch` in both `alpine-rootfs.ext4` and `alpine-dev.ext4`.
@@ -27,12 +30,14 @@ unsafe extern "C" {
 
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
-const SYS_POLL: u64 = 7;
 const SYS_RT_SIGACTION: u64 = 13;
+const SYS_RT_SIGPROCMASK: u64 = 14;
 const SYS_IOCTL: u64 = 16;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_PPOLL: u64 = 271;
 
 const SIGWINCH: u64 = 28;
+const SIG_BLOCK: u64 = 0;
 const SA_RESTORER: u64 = 0x0400_0000;
 const TIOCGWINSZ: u64 = 0x5413;
 
@@ -109,6 +114,26 @@ fn syscall4(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
             in("rsi") a2,
             in("rdx") a3,
             in("r10") a4,
+            out("rcx") _,
+            out("r11") _,
+            options(nostack),
+        );
+    }
+    ret
+}
+
+fn syscall5(nr: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let ret: i64;
+    // SAFETY: Linux x86-64 syscall ABI; callers validate pointers and lengths.
+    unsafe {
+        asm!(
+            "syscall",
+            inlateout("rax") nr as i64 => ret,
+            in("rdi") a1,
+            in("rsi") a2,
+            in("rdx") a3,
+            in("r10") a4,
+            in("r8") a5,
             out("rcx") _,
             out("r11") _,
             options(nostack),
@@ -202,6 +227,13 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const u8) -> c_int {
         return 1;
     }
 
+    let winch_mask: u64 = 1 << (SIGWINCH - 1);
+    if syscall4(SYS_RT_SIGPROCMASK, SIG_BLOCK, (&winch_mask as *const u64) as u64, 0, 8) < 0 {
+        write_all(2, b"m11_winch: rt_sigprocmask failed\n");
+        return 1;
+    }
+    let empty_mask: u64 = 0;
+
     write_all(1, b"m11_winch: ready\n");
 
     let mut seen = 0usize;
@@ -213,7 +245,7 @@ pub extern "C" fn main(_argc: c_int, _argv: *const *const u8) -> c_int {
         }
 
         let mut pfd = PollFd { fd: 0, events: POLLIN, revents: 0 };
-        let rc = syscall3(SYS_POLL, (&mut pfd as *mut PollFd) as u64, 1, u64::MAX);
+        let rc = syscall5(SYS_PPOLL, (&mut pfd as *mut PollFd) as u64, 1, 0, (&empty_mask as *const u64) as u64, 8);
         if rc == EINTR {
             continue;
         }
