@@ -916,6 +916,12 @@ impl TmpfsInode {
             }
             return result;
         }
+        meta.mode = super::cred::current().mode_after_write(lumen_cred::File {
+            uid: meta.uid,
+            gid: meta.gid,
+            mode: meta.mode,
+            directory: false,
+        });
         meta.size = meta.size.max(end);
         let now = time::realtime_timespec();
         meta.mtime = now;
@@ -1912,7 +1918,7 @@ crate::ktest!(
             }
         }
         let fs = Tmpfs::new(DevId::makedev(0, 122), 64 * PAGE_SIZE);
-        let tables = KernelVfsTables::new();
+        let tables = KernelVfsTables::new(super::cred::permission, super::cred::created);
         tables.mount_root(Arc::clone(&fs) as Arc<dyn FileSystem>).map_err(why("mount_root"))?;
         let data: Vec<u8> = (0..2 * PAGE_SIZE + 100).map(|i| (i as u8).wrapping_mul(31) | 1).collect();
         for name in ["kept", "freed"] {
@@ -2285,7 +2291,7 @@ crate::ktest!(
         const FILES: usize = 5;
         let file_cost = INODE_COST + entry_cost(8);
         let fs = Tmpfs::new(DevId::makedev(0, 145), FILES * file_cost);
-        let tables = KernelVfsTables::new();
+        let tables = KernelVfsTables::new(super::cred::permission, super::cred::created);
         tables.mount_root(Arc::clone(&fs) as Arc<dyn FileSystem>).map_err(|_| "mount_root")?;
         let create = OpenFlags::from_bits_truncate(OpenFlags::O_CREAT | OpenFlags::O_WRONLY);
         let path = |i: usize| format!("/f{i:07}").into_bytes();

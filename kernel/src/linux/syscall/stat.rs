@@ -116,18 +116,18 @@ fn faccessat2(dirfd: Dirfd, path: UserPtr, mode: AccessMask, flags: AtFlags) -> 
     let creds = crate::vfs::cred::current();
     let file = crate::vfs::cred::file(&inode.stat().map_err(VfsError::to_errno)?);
     let access = lumen_cred::Access::from_mask(mode.0 as u8);
-    if mode.0 & 2 != 0 {
-        lumen_vfs::check_write_policy(crate::vfs::tables(), inode.as_ref(), true).map_err(VfsError::to_errno)?;
-    }
     if mode.0 & 1 != 0 && inode.inode_type() == lumen_vfs::InodeType::File && crate::vfs::cred::path(&*inode).noexec() {
         return Err(crate::linux::errno::EACCES);
+    }
+    if mode.0 & 2 != 0 {
+        lumen_vfs::check_write_policy(crate::vfs::tables(), inode.as_ref(), true).map_err(VfsError::to_errno)?;
     }
     let allowed = if flags.0 & general::AT_EACCESS != 0 {
         creds.may_access(file, access)
     } else {
         creds.may_access_real(file, access)
     };
-    if !allowed {
+    if !allowed && !crate::vfs::procfs::own_fd(&*inode) {
         return Err(crate::linux::errno::EACCES);
     }
     Ok(0)
@@ -156,6 +156,23 @@ mod tests {
     const BUF_B: u64 = KTEST_USER_VA + 4096 + 512;
     /// Where a path of `PATH_MAX` bytes goes: the last two pages.
     const LONG_PATH: u64 = KTEST_USER_VA + 2 * 4096;
+
+    crate::ktest!(
+        fn credentials_access_own_procfd_nondumpable() {
+            process::in_test_process(|_| {
+                let p = process::current_process();
+                p.update_creds(|_| Ok((lumen_cred::Creds::sandbox(1000, 1000, 0).unwrap(), ()))).map_err(|_| "uid")?;
+                let path = ktest_user_path(0, b"/proc/self/fd")?;
+                for flags in [0, general::AT_EACCESS] {
+                    kassert_eq!(
+                        sys_faccessat2(Dirfd::Cwd, path, AccessMask(general::R_OK | general::X_OK), AtFlags(flags)),
+                        0
+                    );
+                }
+                Ok(())
+            })?
+        }
+    );
 
     /// A POD ABI struct's bytes.
     fn bytes_of<T: Copy>(v: &T) -> Vec<u8> {

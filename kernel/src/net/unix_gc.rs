@@ -598,7 +598,7 @@ fn bump_gc_seq() {
 /// `-ETOOMANYREFS` if the count still exceeds the limit.
 pub fn check_inflight_cap() -> Result<(), u32> {
     let c = crate::vfs::cred::current();
-    let exempt = c.capable(lumen_cred::CAP_SYS_RESOURCE) || c.capable(lumen_cred::CAP_SYS_ADMIN);
+    let exempt = c.resource_exempt();
     let count = user_counter(c.uids().real);
     let limit = process::current_process().nofile_soft();
     if !exempt && count.load(Ordering::Acquire) > limit {
@@ -1610,6 +1610,8 @@ mod ktests {
                 .rlimit(RlimitKind::Nofile, Some(Rlimit::new(8, 1024).ok_or("rlimit 8")?))
                 .map_err(|_| "set rlimit 8")?;
 
+            proc.update_creds(|c| c.setresuid(19004, 0, 0).map(|c| (c, ())).map_err(|_| errno::EPERM))
+                .map_err(|_| "distinct real and effective uid")?;
             proc.update_creds(|c| {
                 let bits = (1 << lumen_cred::CAP_SYS_RESOURCE) | (1 << lumen_cred::CAP_SYS_ADMIN);
                 c.capset(c.caps().effective & !bits, c.caps().permitted, c.caps().inheritable)
@@ -1622,6 +1624,8 @@ mod ktests {
             for i in 1..=9 {
                 kassert_eq!(send_fds(sv[0], &[p[1] as i32], base), 1);
                 kassert_eq!(total_inflight(), i);
+                kassert_eq!(user_counter(19004).load(Ordering::Acquire), i);
+                kassert_eq!(user_counter(0).load(Ordering::Acquire), 0);
             }
             kassert_eq!(send_fds(sv[0], &[p[1] as i32], base), neg(errno::ETOOMANYREFS));
             kassert_eq!(total_inflight(), 9);

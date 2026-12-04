@@ -79,8 +79,8 @@ impl TtyEnd {
     pub(crate) fn write(&self, addr: u64, count: u64, nonblock: bool) -> Result<u64, u32> {
         self.tty.write(self.master, addr, count, nonblock)
     }
-    pub(crate) fn ioctl(&self, cmd: u32, arg: u64) -> Result<u64, u32> {
-        self.tty.ioctl(self.master, cmd, arg)
+    pub(crate) fn ioctl(&self, cmd: u32, arg: u64, readable: bool) -> Result<u64, u32> {
+        self.tty.ioctl(self.master, cmd, arg, readable)
     }
 }
 
@@ -420,7 +420,7 @@ crate::ktest!(
             master
                 .tty()
                 .ok_or("master endpoint")?
-                .ioctl(crate::linux::ioctl::TIOCSPTLCK, base)
+                .ioctl(crate::linux::ioctl::TIOCSPTLCK, base, true)
                 .map_err(|_| "unlock")?;
             let slave = test_open(b"/dev/pts/0", flags).map_err(|_| "slave")?;
             let tty = slave.tty().ok_or("slave endpoint")?.tty.clone();

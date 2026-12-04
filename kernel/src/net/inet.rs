@@ -532,7 +532,11 @@ impl SockOps for InetSocket {
             SockAddr::Inet6 { port, .. } => *port,
             _ => 0,
         };
-        if port != 0 && port < 1024 && !crate::vfs::cred::current().capable(lumen_cred::CAP_NET_BIND_SERVICE) {
+        if !matches!(self.proto, Proto::Icmp(_))
+            && port != 0
+            && port < 1024
+            && !crate::vfs::cred::current().capable(lumen_cred::CAP_NET_BIND_SERVICE)
+        {
             return Err(errno::EACCES);
         }
         match &self.proto {

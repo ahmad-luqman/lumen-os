@@ -70,17 +70,16 @@ fn capability_invariant_random_sequences() {
                 13 => c.ambient(Ambient::Raise(cap)),
                 14 => c.ambient(Ambient::Clear),
                 15 => c.setgroups(vec![ids[0], ids[1]]),
-                16 => c.new_user_namespace(sequence + 1, rng.next() & 7 == 0),
+                16 => c.new_user_namespace(sequence + 1),
                 17 => {
-                    let f = Exec {
+                    let f = ExecFile {
                         file_uid: ids[0],
                         file_gid: ids[1],
                         mode: rng.next() as u16 & 0o7777,
-                        no_new_privs: nnp,
                         nosuid: rng.next() & 1 == 0,
-                        shared_fs: rng.next() & 1 == 0,
+                        interpreter: None,
                     };
-                    Ok(c.exec(f).creds)
+                    Ok(c.exec(f, nnp, rng.next() & 1 == 0).creds)
                 }
                 18 => {
                     nnp = true;

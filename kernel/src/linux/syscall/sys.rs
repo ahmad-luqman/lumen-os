@@ -33,7 +33,7 @@ pub(super) fn sys_sched_setaffinity(tid: i32, len: u32, mask: UserPtr) -> u64 {
         let caller = process::current_process();
         let target =
             if tid == 0 { caller.clone() } else { process::lookup_task_process(tid as u32).ok_or(errno::ESRCH)? };
-        let c = caller.creds();
+        let c = crate::vfs::cred::current();
         let t = target.creds();
         if !c.may_renice(&t) {
             return Err(errno::EPERM);
@@ -77,6 +77,14 @@ fn set_policy(pid: i32, policy: i32, param: UserPtr) -> Result<u64, u32> {
         || (policy != general::SCHED_NORMAL && priority == 0)
     {
         return Err(errno::EINVAL);
+    }
+    let target = if pid == 0 {
+        process::current_process()
+    } else {
+        process::lookup_task_process(pid as u32).ok_or(errno::ESRCH)?
+    };
+    if !crate::vfs::cred::current().may_renice(&target.creds()) {
+        return Err(errno::EPERM);
     }
     if policy != general::SCHED_NORMAL {
         return Err(errno::EPERM);
@@ -345,7 +353,7 @@ pub(super) fn sys_getresgid(r: UserPtr, e: UserPtr, s: UserPtr) -> u64 {
 }
 
 /// Full capability mask for Linux v6.12 (`CAP_FULL_SET`: bits `0..=CAP_LAST_CAP`).
-const CAP_FULL_SET: u64 = (1u64 << (general::CAP_LAST_CAP + 1)) - 1;
+const CAP_FULL_SET: u64 = lumen_cred::CAP_FULL_SET;
 
 /// Validated Linux capability header version (`cap_validate_magic`).
 #[derive(Clone, Copy)]

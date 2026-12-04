@@ -903,7 +903,7 @@ fn find_child_name_in_dir(parent: &Arc<dyn VfsInode>, target_ino: u64) -> Result
     }
 }
 
-/// Shared write-policy check for `open_once`, `check_access`, and metadata
+/// Shared write-policy check for `open_once`, `faccessat`, and metadata
 /// mutations (`chmod`, `chown`, `utimensat`, `truncate`):
 /// - When `allow_special_on_ro` is `true` (`open` / `access(..., W_OK)`),
 ///   special files (`InodeType::is_special`) skip the read-only mount `RoFs`

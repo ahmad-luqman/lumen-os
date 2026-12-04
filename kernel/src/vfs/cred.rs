@@ -5,47 +5,44 @@ use lumen_vfs::mount::Permission;
 use lumen_vfs::{InodeType, Metadata, VfsError, VfsInode};
 
 /// Authority snapshot. Kernel workers and the loader before Linux registration
-/// use initial credentials; a registered user thread must always use its process.
+/// use initial credentials; kernel VM workers may temporarily install a user mm.
+/// Registered Linux threads always use their process snapshot.
 pub(crate) fn current() -> Arc<Creds> {
     if let Some(thread) = crate::linux::process::try_current_thread() {
         return thread.process().creds();
     }
-    debug_assert!(crate::sched::current_user_thread().is_none(), "user thread reached kernel credential fallback");
     crate::linux::process::initial_creds()
 }
 pub(crate) fn file(m: &Metadata) -> File {
     File { uid: m.uid, gid: m.gid, mode: m.mode, directory: m.inode_type == InodeType::Dir }
 }
 pub(crate) fn access(inode: &dyn VfsInode, access: Access) -> Result<(), VfsError> {
+    access_as(inode, access, &current(), false)
+}
+fn access_as(inode: &dyn VfsInode, access: Access, creds: &Creds, real: bool) -> Result<(), VfsError> {
     super::procfs::check_access(inode)?;
-    let creds = current();
     // A held, removed directory still permits fchdir. Its fs may refuse stat,
     // but either search capability is sufficient independently of its mode.
-    if inode.inode_type() == InodeType::Dir
+    if !real
+        && inode.inode_type() == InodeType::Dir
         && access == Access::EXECUTE
         && (creds.capable(lumen_cred::CAP_DAC_OVERRIDE) || creds.capable(lumen_cred::CAP_DAC_READ_SEARCH))
     {
         return Ok(());
     }
-    if creds.may_access(file(&inode.stat()?), access) { Ok(()) } else { Err(VfsError::Acces) }
+    let metadata = file(&inode.stat()?);
+    let allowed = if real { creds.may_access_real(metadata, access) } else { creds.may_access(metadata, access) };
+    if allowed || super::procfs::own_fd(inode) { Ok(()) } else { Err(VfsError::Acces) }
 }
 pub(crate) fn permission(inode: &dyn VfsInode, operation: Permission<'_>) -> Result<(), VfsError> {
     let c = current();
     match operation {
-        Permission::Access(mask) => access(inode, Access::from_mask(mask)),
-        Permission::AccessReal(mask) => {
-            if c.may_access_real(file(&inode.stat()?), Access::from_mask(mask)) {
-                Ok(())
-            } else {
-                Err(VfsError::Acces)
-            }
-        }
-
+        Permission::Access(mask) => access_as(inode, Access::from_mask(mask), &c, false),
+        Permission::AccessReal(mask) => access_as(inode, Access::from_mask(mask), &c, true),
         Permission::Delete(parent) => {
-            access(parent, Access::new(false, true, true))?;
+            access_as(parent, Access::from_mask(3), &c, false)?;
             if c.may_delete_sticky(file(&parent.stat()?), inode.stat()?.uid) { Ok(()) } else { Err(VfsError::Perm) }
         }
-        Permission::Write => remove_privs(inode),
     }
 }
 /// Must complete before data changes, including the first shared write fault.
@@ -68,9 +65,11 @@ pub(crate) fn path(inode: &dyn VfsInode) -> lumen_vfs::mount::Path<'_> {
     lumen_vfs::mount::Path { inode, mounts: super::tables() }
 }
 
-/// Apply the pure creation decision before publishing the inode.
-pub(crate) fn init_owner(inode: &dyn VfsInode, parent: File) -> Result<(), VfsError> {
-    let (uid, gid, mode) = current().init_owner(parent, inode.stat()?.mode, inode.inode_type() == InodeType::Dir);
+/// Apply ownership under the rename lock before publishing the dentry.
+/// A dcache miss can still see the filesystem's temporary default ownership.
+pub(crate) fn init_owner(inode: &dyn VfsInode, parent: Option<File>) -> Result<(), VfsError> {
+    let lumen_cred::Owner { uid, gid, mode } =
+        current().init_owner(parent, inode.stat()?.mode, inode.inode_type() == InodeType::Dir);
     inode.set_owner(Some(uid), Some(gid))?;
     if inode.inode_type() != InodeType::Symlink {
         inode.set_mode(mode)?;
@@ -106,7 +105,7 @@ crate::ktest!(
             // Anonymous creation uses the same pure ownership rule.
             let memfd = super::tmpfs::new_memfd(b"cred-owner", super::tmpfs::MemfdSealing::AllowSealing)
                 .map_err(|_| "memfd")?;
-            init_owner(&*memfd, File { uid: 0, gid: 0, mode: 0, directory: true }).map_err(|_| "memfd owner")?;
+            init_owner(&*memfd, None).map_err(|_| "memfd owner")?;
             kassert_eq!(memfd.stat().map_err(|_| "memfd stat")?.uid, 1000);
             kassert_eq!(current().chmod(file(&memfd.stat().unwrap()), 0o600), Ok(0o600));
             p.update_creds(|_| Ok((Creds::root(), ()))).map_err(|_| "restore")?;
@@ -119,5 +118,5 @@ crate::ktest!(
 );
 
 pub(crate) fn created(inode: &dyn VfsInode, parent: &dyn VfsInode) -> Result<(), VfsError> {
-    init_owner(inode, file(&parent.stat()?))
+    init_owner(inode, Some(file(&parent.stat()?)))
 }

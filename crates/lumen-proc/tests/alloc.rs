@@ -287,7 +287,7 @@ fn the_calls_that_neither_allocate_nor_free_dont() {
         assert_eq!(t.getsid(c, b as i32), Ok(INIT));
         assert!(t.tcsetpgrp(c, tty, INIT as i32, Sigttou::Delivered).is_ok());
         let _ = (t.is_orphaned_pgrp(INIT), t.is_busy(INIT), t.pgrp_members(INIT).count(), t.children(INIT).len());
-        let _ = (t.threads(b).len(), t.len(), t.is_empty(), t.nproc_task_count(), t.allows_new_task(10));
+        let _ = (t.threads(b).len(), t.len(), t.is_empty(), t.nproc_task_count());
         assert_eq!(t.creator(d), Some(Some(b)));
         let (matched, next) = t.rekey_creator_next(b, b, Some(tb), RekeyCursor::START).unwrap().unwrap();
         assert_eq!(matched, d);

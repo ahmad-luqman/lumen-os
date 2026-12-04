@@ -107,6 +107,7 @@ impl Creds {
         Ok(new)
     }
 
+    /// Read an ambient capability, rejecting numbers above CAP_LAST_CAP.
     pub fn ambient_is_set(&self, cap: u32) -> Result<bool, Error> {
         Ok(self.caps().ambient & cap_bit(cap)? != 0)
     }

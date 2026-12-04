@@ -55,8 +55,8 @@ pub(super) fn sys_setresgid(a: u32, b: u32, d: u32) -> u64 {
 /// Returns None for options implemented by the task/name prctl adapter.
 pub(super) fn prctl(option: u32, a: u64, b: u64, c: u64, d: u64) -> Option<u64> {
     let p = process::current_process();
-    let caps = p.creds();
-    let valid_cap = || u32::try_from(a).ok();
+    let caps = crate::vfs::cred::current();
+    let value = u32::try_from(a).unwrap_or(u32::MAX);
     Some(match option {
         3 => u64::from(p.dumpable.load(Ordering::Acquire)), // GET_DUMPABLE
         4 => {
@@ -67,30 +67,11 @@ pub(super) fn prctl(option: u32, a: u64, b: u64, c: u64, d: u64) -> Option<u64> 
             0
         }
         7 => u64::from(caps.securebits() & SECBIT_KEEP_CAPS != 0),
-        8 => {
-            if a > u64::from(u32::MAX) {
-                neg_errno(errno::EINVAL)
-            } else {
-                change(|old| old.set_keepcaps(a as u32))
-            }
-        }
-        23 => match valid_cap() {
-            Some(cap) => finish(caps.read_bounding(cap).map(u64::from).map_err(error)),
-            None => neg_errno(errno::EINVAL),
-        },
-        24 if !caps.capable(lumen_cred::CAP_SETPCAP) => neg_errno(errno::EPERM),
-        24 => match valid_cap() {
-            Some(cap) => change(|old| old.drop_bounding(cap)),
-            None => neg_errno(errno::EINVAL),
-        },
+        8 => change(|old| old.set_keepcaps(value)),
+        23 => finish(caps.read_bounding(value).map(u64::from).map_err(error)),
+        24 => change(|old| old.drop_bounding(value)),
         27 => u64::from(caps.securebits()),
-        28 => {
-            if a > u64::from(u32::MAX) {
-                neg_errno(errno::EPERM)
-            } else {
-                change(|old| old.set_securebits(a as u32))
-            }
-        }
+        28 => change(|old| old.set_securebits(value)),
         38 => {
             if a != 1 || b != 0 || c != 0 || d != 0 {
                 return Some(neg_errno(errno::EINVAL));
@@ -112,9 +93,7 @@ pub(super) fn prctl(option: u32, a: u64, b: u64, c: u64, d: u64) -> Option<u64> 
             if a == 4 {
                 return Some(change(|old| old.ambient(Ambient::Clear)));
             }
-            let Ok(cap) = u32::try_from(b) else {
-                return Some(neg_errno(errno::EINVAL));
-            };
+            let cap = u32::try_from(b).unwrap_or(u32::MAX);
             match a {
                 1 => finish(caps.ambient_is_set(cap).map(u64::from).map_err(error)),
                 2 => change(|old| old.ambient(Ambient::Raise(cap))),
@@ -148,9 +127,9 @@ pub(crate) fn namespace_flags(flags: u32) -> Result<(), u32> {
     Ok(())
 }
 
-pub(crate) fn child_namespace(old: &Creds, threaded: bool) -> Result<Creds, u32> {
+pub(crate) fn child_namespace(old: &Creds) -> Result<Creds, u32> {
     static NEXT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
-    old.new_user_namespace(NEXT.fetch_add(1, Ordering::Relaxed), threaded).map_err(error)
+    old.new_user_namespace(NEXT.fetch_add(1, Ordering::Relaxed)).map_err(error)
 }
 
 pub(super) fn sys_unshare(flags: u32) -> u64 {
@@ -168,7 +147,10 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
             return Err(errno::EINVAL);
         }
         let p = process::current_process();
-        if flags & (NOOPS | general::CLONE_NEWUSER) != 0 && p.has_extra_threads() {
+        if flags & ((NOOPS & !general::CLONE_SYSVSEM) | general::CLONE_NEWUSER) != 0 && p.has_extra_threads() {
+            return Err(errno::EINVAL);
+        }
+        if flags & general::CLONE_VM != 0 && p.address_space().is_some_and(|mm| mm.users() > 1) {
             return Err(errno::EINVAL);
         }
         namespace_flags(flags)?;
@@ -179,7 +161,7 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
             None
         };
         if flags & general::CLONE_NEWUSER != 0 {
-            p.update_creds(|old| child_namespace(old, p.has_extra_threads()).map(|new| (new, ())))?;
+            p.update_creds(|old| child_namespace(old).map(|new| (new, ())))?;
         }
         // No fallible operation follows the credential publication.
         if let Some(files) = files {
@@ -208,7 +190,7 @@ pub(super) fn sys_setns(fd: super::at::Fd, kind: u32) -> u64 {
             return Err(errno::EINVAL);
         }
         let p = process::current_process();
-        let own = p.creds().user_ns().id();
+        let own = crate::vfs::cred::current().user_ns().id();
         if ns == own || p.has_extra_threads() || p.shared_fs() {
             return Err(errno::EINVAL);
         }
@@ -254,6 +236,12 @@ mod tests {
                 kassert_eq!(change(|c| c.capset(0, 0, 0)), 0);
                 kassert_eq!(link(fd), neg_errno(errno::ENOENT));
                 kassert_eq!(link(777), neg_errno(errno::EBADF));
+                // Keep cwd and destination on the same mount: EXDEV precedes
+                // the directory EPERM that this cwd-branch test exercises.
+                let cwd = lumen_vfs::OpenGuard::try_new(crate::vfs::resolve_path_from_root("/tmp").map_err(|_| "tmp")?)
+                    .map_err(|_| "cwd guard")?;
+                process::set_current_cwd(process::Cwd::new(cwd, b"/tmp").map_err(|_| "cwd")?);
+                kassert_eq!(link(-100), neg_errno(errno::EPERM));
                 let policy = crate::vfs::tables().mount_policy(inode.dev_id()).ok_or("mount")?;
                 let old = policy.flags();
                 let access = || stat::sys_faccessat(at::reg((-100i64) as u64), at::reg(base + 80), at::reg(1));
@@ -264,6 +252,11 @@ mod tests {
                     inode.set_mode(0o555).map_err(|_| "mode")?;
                     kassert_eq!(meta::sys_chown(at::reg(base + 80), 0, u32::MAX), neg_errno(errno::EPERM));
                     kassert_eq!(meta::sys_truncate(at::reg(base + 80), 0), neg_errno(errno::EACCES));
+                    policy.set_flags(old | MountPolicy::RDONLY | MountPolicy::NOEXEC).map_err(|_| "readonly noexec")?;
+                    kassert_eq!(
+                        stat::sys_faccessat(at::reg((-100i64) as u64), at::reg(base + 80), at::reg(3)),
+                        neg_errno(errno::EACCES)
+                    );
                     policy.set_flags(old | MountPolicy::RDONLY).map_err(|_| "readonly")?;
                     kassert_eq!(meta::sys_chown(at::reg(base + 80), 0, u32::MAX), neg_errno(errno::EROFS));
                     kassert_eq!(meta::sys_truncate(at::reg(base + 80), 0), neg_errno(errno::EROFS));
@@ -311,6 +304,17 @@ mod tests {
                 for flags in [general::CLONE_NEWNS | general::CLONE_FS, general::CLONE_NEWUSER | general::CLONE_FS] {
                     kassert_eq!(process::clone_flags(flags | general::SIGCHLD, 0).err(), Some(errno::EINVAL));
                 }
+                let sibling = process::add_ktest_thread(&process::current_process())?;
+                let sem = sys_unshare(general::CLONE_SYSVSEM);
+                process::remove_ktest_thread(&sibling);
+                kassert_eq!(sem, 0);
+                for flags in [general::CLONE_THREAD, general::CLONE_SIGHAND] {
+                    kassert_eq!(process::clone_flags(flags | general::CLONE_NEWNET, 0).err(), Some(errno::EINVAL));
+                }
+                process::in_test_child_with(general::CLONE_VM | general::SIGCHLD, |_| {
+                    kassert_eq!(sys_unshare(general::CLONE_VM), neg_errno(errno::EINVAL));
+                    Ok(())
+                })?;
                 kassert_eq!(prctl(24, 99, 0, 0, 0), Some(neg_errno(errno::EPERM)));
                 Ok(())
             })?

@@ -100,6 +100,9 @@ int main(int argc, char **argv) {
     denied("secret", open("/srv/secret", O_RDONLY), EACCES);
     denied("search", open("/root/x", O_RDONLY), EACCES);
     denied("create_search", open("/root/x", O_RDONLY|O_CREAT, 0644), EACCES);
+    denied("create", open("/etc/cred-x", O_CREAT|O_WRONLY, 0644), EACCES);
+    denied("mkdir", mkdir("/etc/cred-d", 0755), EACCES);
+    denied("unlink", unlink("/etc/passwd"), EACCES);
     denied("rdwr", open("/etc/passwd", O_RDWR), EACCES);
     denied("truncate", truncate("/etc/passwd", 0), EACCES);
     denied("otrunc", open("/etc/passwd", O_RDONLY|O_TRUNC), EACCES);
@@ -108,6 +111,10 @@ int main(int argc, char **argv) {
     struct timespec times[2] = {{1, 0}, {1, 0}};
     denied("utimensat", utimensat(AT_FDCWD, "/etc/passwd", times, 0), EPERM);
     denied("priority", setpriority(PRIO_PROCESS, target, 1), EPERM);
+    struct sched_param param = {0};
+    /* musl's public wrappers are ENOSYS stubs; exercise the kernel syscalls. */
+    denied("setscheduler", syscall(SYS_sched_setscheduler, target, SCHED_OTHER, &param), EPERM);
+    denied("setparam", syscall(SYS_sched_setparam, target, &param), EPERM);
     cpu_set_t mask; CPU_ZERO(&mask); CPU_SET(0, &mask);
     denied("affinity", sched_setaffinity(target, sizeof(mask), &mask), EPERM);
     int sock = socket(AF_INET, SOCK_STREAM, 0);

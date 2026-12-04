@@ -59,10 +59,13 @@ pub(crate) fn clone_flags(flags: u32, tls: u64) -> Result<ProcessClone, u32> {
     if flags & !(allowed | namespaces) != 0 {
         return Err(errno::EINVAL);
     }
+    if (flags & general::CLONE_THREAD != 0 && flags & general::CLONE_SIGHAND == 0)
+        || (flags & general::CLONE_SIGHAND != 0 && flags & general::CLONE_VM == 0)
+    {
+        return Err(errno::EINVAL);
+    }
     crate::linux::syscall::cred::namespace_flags(flags & !general::CSIGNAL)?;
     if flags & !allowed != 0
-        || (flags & general::CLONE_THREAD != 0 && flags & general::CLONE_SIGHAND == 0)
-        || (flags & general::CLONE_SIGHAND != 0 && flags & general::CLONE_VM == 0)
         || (flags & general::CLONE_SIGHAND != 0 && flags & general::CLONE_THREAD == 0)
         || (flags & general::CLONE_THREAD == 0 && flags & general::CSIGNAL != general::SIGCHLD)
         || (flags & general::CLONE_THREAD != 0

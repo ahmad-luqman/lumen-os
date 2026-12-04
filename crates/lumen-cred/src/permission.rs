@@ -11,11 +11,20 @@ pub struct File {
     pub directory: bool,
 }
 
+/// Initial inode ownership and permissions, with uid/gid named to avoid swaps.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Owner {
+    pub uid: u32,
+    pub gid: u32,
+    pub mode: u16,
+}
+
 /// POSIX mode bits; requests can combine READ, WRITE and EXECUTE.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Access(u8);
 
 impl Access {
+    /// Convert a POSIX R/W/X mask; bits outside the low three are ignored.
     pub const fn from_mask(mask: u8) -> Self {
         Self(mask & 7)
     }
@@ -36,7 +45,12 @@ pub enum PtraceMode {
 impl Creds {
     /// Linux `copy_process`: the real uid's tasks, with initial-root and cap exemptions.
     pub fn may_fork(&self, count: u64, limit: u64) -> bool {
-        self.uids.real == 0 || self.capable(CAP_SYS_RESOURCE) || self.capable(CAP_SYS_ADMIN) || count < limit
+        self.uids.real == 0 || self.resource_exempt() || count < limit
+    }
+
+    /// Capability exemption shared by task and Unix in-flight resource limits.
+    pub fn resource_exempt(&self) -> bool {
+        self.capable(CAP_SYS_RESOURCE) || self.capable(CAP_SYS_ADMIN)
     }
 
     fn all_ids_match(&self, uid: u32, gid: u32) -> bool {
@@ -54,11 +68,12 @@ impl Creds {
         self.capable(CAP_SYS_RESOURCE) || target.all_ids_match(self.uids.real, self.gids.real)
     }
     /// Linux `scm_check_creds`: id checks precede the pid lookup.
-    pub fn may_send_ucred(&self, uid: u32, gid: u32) -> Result<(), Error> {
-        if self.user_ns != UserNs::Initial {
+    pub fn may_send_ucred(&self, uid: u32, gid: u32, own_pid: bool) -> Result<(), Error> {
+        if uid == INVALID_ID || gid == INVALID_ID || !self.user_ns.is_initial() {
             return Err(Error::Invalid);
         }
-        if (!self.uids.contains(uid) && !self.capable(CAP_SETUID))
+        if (!own_pid && !self.capable(CAP_SYS_ADMIN))
+            || (!self.uids.contains(uid) && !self.capable(CAP_SETUID))
             || (!self.gids.contains(gid) && !self.capable(CAP_SETGID))
         {
             return Err(Error::Permission);
@@ -70,9 +85,9 @@ impl Creds {
         self.uids.fs == file.uid || self.capable(CAP_FOWNER)
     }
 
-    /// Linux v6.12 `inode_init_owner` and `mode_strip_sgid` (fs/namei.c).
-    pub fn init_owner(&self, parent: File, mut mode: u16, is_dir: bool) -> (u32, u32, u16) {
-        let gid = if parent.mode & 0o2000 != 0 {
+    /// Linux v6.12 `inode_init_owner` and `mode_strip_sgid` (fs/inode.c).
+    pub fn init_owner(&self, parent: Option<File>, mut mode: u16, is_dir: bool) -> Owner {
+        let gid = if let Some(parent) = parent.filter(|p| p.mode & 0o2000 != 0) {
             if is_dir {
                 mode |= 0o2000;
             } else if mode & 0o2010 == 0o2010 && !self.in_group(parent.gid) && !self.capable(CAP_FSETID) {
@@ -82,7 +97,7 @@ impl Creds {
         } else {
             self.gids.fs
         };
-        (self.uids.fs, gid, mode)
+        Owner { uid: self.uids.fs, gid, mode }
     }
 
     /// Linux v6.12 `fs/namei.c:generic_permission`: root still needs some

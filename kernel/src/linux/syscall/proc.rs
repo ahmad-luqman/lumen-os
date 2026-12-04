@@ -139,7 +139,7 @@ fn prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64, can_raise_
         lookup_task_process(id).ok_or(errno::ESRCH)?
     };
     let caller = current_process();
-    if caller.pid() != target.pid() && !caller.creds().may_prlimit(&target.creds()) {
+    if caller.pid() != target.pid() && !crate::vfs::cred::current().may_prlimit(&target.creds()) {
         return Err(errno::EPERM);
     }
     let old = do_prlimit(&target, resource, new_raw, can_raise_limit)?;
@@ -887,7 +887,7 @@ mod tests {
                 let si_uid = u32::from_le_bytes(raw[20..24].try_into().unwrap());
                 kassert_eq!(si_code, general::SI_USER as i32);
                 kassert_eq!(si_pid, current_process().pid());
-                kassert_eq!(si_uid, 0);
+                kassert_eq!(si_uid, crate::vfs::cred::current().visible_id(crate::vfs::cred::current().uids().real));
 
                 // truncate / ftruncate: exact limit OK, past limit -EFBIG + SIGXFSZ, shrink and
                 // same-size truncate from above limit OK without SIGXFSZ.

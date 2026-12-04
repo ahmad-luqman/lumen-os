@@ -175,7 +175,7 @@ pub trait VfsInode: Send + Sync {
 
     /// Write-open and `access(..., W_OK)` policy for this inode (default:
     /// [`WritePolicy::Normal`]). Evaluated by `resolve::check_write_policy`
-    /// for both `open_once` and `check_access`.
+    /// for both `open_once` and `faccessat`.
     fn write_policy(&self) -> WritePolicy {
         WritePolicy::Normal
     }
@@ -253,6 +253,8 @@ pub trait VfsInode: Send + Sync {
     /// `openat(O_TRUNC)`) must invalidate mappings past the reported size
     /// on failure too, after this call releases inode locks. Kernel-side
     /// truncations are exempt from mapping invalidation.
+    /// Writable filesystems must clear set-ID bits before changing size, using
+    /// the same credential policy as write_at.
     fn truncate(&self, size: u64) -> Result<(), VfsError>;
     fn set_mode(&self, mode: u16) -> Result<(), VfsError>;
     /// Set the owner and group (`None` leaves either as it is), update
@@ -271,6 +273,8 @@ pub trait VfsInode: Send + Sync {
     /// error if it happens again (the kernel's page cache, as Linux's
     /// `filemap_read`).
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError>;
+    /// Writable filesystems must clear set-ID bits according to the caller's
+    /// credentials before changing data (Linux file_remove_privs).
     fn write_at(&self, offset: u64, buf: &[u8]) -> Result<usize, VfsError>;
 
     /// Write `buf` at the end of the file (`O_APPEND`): the end read and the

@@ -110,7 +110,7 @@ fn execve(path: UserPtr, argv: UserPtr, envp: UserPtr) -> Result<crate::mm::user
     let (file, argv) = follow_scripts(file, path.as_bytes(), argv, &mut budget)?;
     let (prepared, program) = prepare_exec(file, argv, envp, path.as_bytes(), stack)?;
     process::de_thread()?;
-    commit_exec(prepared)?;
+    commit_exec(prepared);
     Ok(program)
 }
 
@@ -176,7 +176,7 @@ struct PreparedExec {
     files: process::PreparedFiles,
     exe: Option<alloc::sync::Arc<[u8]>>,
     name: crate::sched::TaskName,
-    credential_facts: lumen_cred::Exec,
+    credential_facts: lumen_cred::ExecFile,
     aux_start: u64,
     has_base: bool,
 }
@@ -190,7 +190,7 @@ fn prepare_exec(
 ) -> Result<(PreparedExec, crate::mm::user_vm::LoadedProgram), u32> {
     let exe = file.image.as_ref().map(|image| alloc::sync::Arc::clone(&image.path));
     let exec = crate::linux::exec::Exec::from_source(file.source, file.image, open_exec).map_err(|e| e.to_errno())?;
-    let credential_facts = exec.credential_facts(false, false).map_err(|e| e.to_errno())?;
+    let credential_facts = exec.credential_facts().map_err(|e| e.to_errno())?;
     let has_base = exec.has_interp();
     let argc = argv.refs()?.len();
     let envc = envp.refs()?.len();
@@ -214,19 +214,29 @@ fn prepare_exec(
 }
 
 /// Commit a fully prepared replacement without a recoverable error.
-fn commit_exec(prepared: PreparedExec) -> Result<(), u32> {
+fn commit_exec(prepared: PreparedExec) {
     // Point of no return: release the old image's userspace synchronization.
     let thread = current_thread();
     let old = crate::sched::current_address_space().expect("exec in user space");
 
     let p = current_process();
-    let result = p.update_creds(|old| {
-        let mut facts = prepared.credential_facts;
-        facts.no_new_privs = p.no_new_privs.load(core::sync::atomic::Ordering::Acquire);
-        facts.shared_fs = p.shared_fs();
-        let result = old.exec(facts);
-        Ok((result.creds.clone(), result))
-    })?;
+    let result = p.update_creds_infallible(|old| {
+        let result = old.exec(
+            prepared.credential_facts,
+            p.no_new_privs.load(core::sync::atomic::Ordering::Acquire),
+            p.shared_fs(),
+        );
+        (result.creds.clone(), result)
+    });
+    if !result.dumpable {
+        p.dumpable.store(0, core::sync::atomic::Ordering::Release);
+    }
+    let stack = p.rlimit(process::RlimitKind::Stack, None).expect("stack limit");
+    p.rlimit(
+        process::RlimitKind::Stack,
+        Some(process::Rlimit::new(result.stack_soft_limit(stack.soft()), stack.hard()).expect("clamped stack")),
+    )
+    .expect("lower stack limit");
     crate::linux::futex::release_user_sync(&thread, old.users() > 1);
     if result.clear_pdeathsig {
         p.clear_pdeath_signals();
@@ -247,7 +257,6 @@ fn commit_exec(prepared: PreparedExec) -> Result<(), u32> {
     crate::sched::set_current_fs_base(0);
     crate::sched::set_restart_block(None);
     crate::sched::set_current_name(prepared.name);
-    Ok(())
 }
 
 fn exec_errno(error: lumen_elf::Errno) -> u32 {
@@ -387,7 +396,7 @@ pub(super) fn sys_wait4(pid: i32, wstatus: UserPtr, options: u32, rusage: UserPt
 
 fn wait4(pid: i32, wstatus: UserPtr, options: u32, rusage: UserPtr) -> Result<u64, u32> {
     let request = process::wait4_request(pid, options)?;
-    let Some((report, ticks)) = process::wait_child_with_usage(request)? else {
+    let Some((report, ticks, _)) = process::wait_child_with_usage(request)? else {
         return Ok(0);
     };
     if !wstatus.is_null() {
@@ -414,14 +423,20 @@ fn waitid(idtype: i32, id: i32, infop: UserPtr, options: u32, rusage: UserPtr) -
     // Linux's SYSCALL_DEFINE5(waitid) writes these fields even when
     // kernel_waitid returns an error. A bad copyout supersedes that error.
     let result = process::waitid_request(idtype, id, options).and_then(process::wait_child_with_usage);
-    let (signo, code, pid, status) = if let Ok(Some((report, ticks))) = &result {
+    let (signo, code, pid, uid, status) = if let Ok(Some((report, ticks, uid))) = &result {
         write_rusage(rusage, *ticks)?;
         let status = report.status().siginfo();
-        (general::SIGCHLD, status.code as u32, report.pid(), status.status as u32)
+        (
+            general::SIGCHLD,
+            status.code as u32,
+            report.pid(),
+            crate::vfs::cred::current().visible_id(*uid),
+            status.status as u32,
+        )
     } else {
-        (0, 0, 0, 0)
+        (0, 0, 0, 0, 0)
     };
-    let fields = [(SI_SIGNO, signo), (SI_ERRNO, 0), (SI_CODE, code), (SI_PID, pid), (SI_UID, 0), (SI_STATUS, status)];
+    let fields = [(SI_SIGNO, signo), (SI_ERRNO, 0), (SI_CODE, code), (SI_PID, pid), (SI_UID, uid), (SI_STATUS, status)];
     if !infop.is_null() {
         // Linux checks the full siginfo address range but touches only these
         // fields: inaccessible padding must not make an otherwise valid write fail.
@@ -738,6 +753,11 @@ crate::ktest!(
                     };
                     p.update_creds(|_| Ok((creds.clone(), ()))).map_err(|_| "creds")?;
                     p.dumpable.store(0, Ordering::Release);
+                    p.rlimit(
+                        process::RlimitKind::Stack,
+                        Some(process::Rlimit::new(64 * 1024 * 1024, u64::MAX).unwrap()),
+                    )
+                    .map_err(|_| "stack limit")?;
                     current_thread().set_pdeath_signal(Some(lumen_signal::Signal::TERM));
                     let closed = process::open_kernel_file(b"/tmp/cred-real-exec", general::O_RDONLY, 0)
                         .map_err(|_| "cloexec file")?;
@@ -751,6 +771,10 @@ crate::ktest!(
                     kassert!(process::current_file(fd).is_none());
                     kassert!(!alloc::sync::Arc::ptr_eq(&old, &p.address_space().unwrap()));
                     let secure = matches!(case, 1 | 2);
+                    kassert_eq!(
+                        p.rlimit(process::RlimitKind::Stack, None).unwrap().soft(),
+                        if secure { 8 * 1024 * 1024 } else { 64 * 1024 * 1024 }
+                    );
                     kassert_eq!(p.dumpable.load(Ordering::Acquire), u8::from(!secure));
                     kassert_eq!(
                         current_thread().pdeath_signal(),

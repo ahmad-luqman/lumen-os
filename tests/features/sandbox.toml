@@ -61,3 +61,16 @@ tests = [
     "ktest:lumen_kernel::net::unix_gc::in_flight_cap_gives_etoomanyrefs",
     "ktest:lumen_kernel::net::unix::credentials_peercred_uses_effective_and_scm_uses_real_ids",
 ]
+
+[[feature]]
+name = "Round 2 sender attribution, procfd access, and fs sharing lifetime"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::linux::syscall::signal::credentials_signal_sender_uid_and_namespace",
+    "ktest:lumen_kernel::vfs::procfs::credentials_procfd_self_nondumpable",
+    "ktest:lumen_kernel::linux::syscall::stat::tests::credentials_access_own_procfd_nondumpable",
+    "ktest:lumen_kernel::net::unix::credentials_unix_receiver_namespace",
+    "ktest:lumen_kernel::net::sock::credentials_unix_raw_and_ping_low_identifier",
+    "ktest:lumen_kernel::linux::process::credentials_shared_fs_clears_after_sharer_exit",
+    "ktest:lumen_kernel::linux::process::table::credentials_pdeath_checks_exiting_parent",
+]

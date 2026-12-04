@@ -272,7 +272,7 @@ const LISTENER_SLOT_BYTES: usize = size_of::<usize>() * 4;
 
 fn current_ucred() -> UnixUcred {
     let p = process::current_process();
-    let c = p.creds();
+    let c = crate::vfs::cred::current();
     UnixUcred::new(p.pid() as i32, c.uids().real, c.gids().real)
 }
 
@@ -286,8 +286,9 @@ const fn to_unix_cred(c: AbiUcred) -> UnixUcred {
     UnixUcred::new(c.pid, c.uid, c.gid)
 }
 
-const fn to_abi_cred(c: UnixUcred) -> AbiUcred {
-    AbiUcred { pid: c.pid, uid: c.uid, gid: c.gid }
+fn to_abi_cred(c: UnixUcred) -> AbiUcred {
+    let reader = crate::vfs::cred::current();
+    AbiUcred { pid: c.pid, uid: reader.visible_id(c.uid), gid: reader.visible_id(c.gid) }
 }
 
 const fn invalid_abi_cred() -> AbiUcred {
@@ -6633,6 +6634,30 @@ crate::ktest!(
                 result?;
             }
             kassert_eq!(current_ucred(), UnixUcred::new(pid as i32, 1000, 4000));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn credentials_unix_receiver_namespace() {
+        use crate::kassert_eq;
+        process::in_test_process(|pid| {
+            let (a, b) = UnixSocket::new_pair(SockKind::Stream).map_err(|_| "socketpair")?;
+            let peer = current_peercred();
+            let mut frame = crate::arch::syscall::SyscallFrame {
+                rax: u64::from(crate::linux::general::__NR_unshare),
+                rdi: u64::from(crate::linux::general::CLONE_NEWUSER),
+                ..Default::default()
+            };
+            let _ = crate::linux::syscall::dispatch(&mut frame);
+            kassert_eq!(frame.rax, 0);
+            let visible = to_abi_cred(peer);
+            kassert_eq!((visible.uid, visible.gid), (65534, 65534));
+            let result = a.get_opt(SockOpt::PeerCred);
+            a.release();
+            b.release();
+            kassert_eq!(result, Ok(OptVal::Ucred(AbiUcred { pid: pid as i32, uid: 65534, gid: 65534 })));
             Ok(())
         })?
     }

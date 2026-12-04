@@ -107,10 +107,9 @@ fn linkat(olddirfd: Dirfd, old: UserPtr, newdirfd: Dirfd, new: UserPtr, flags: A
     let flags = flags.validate(AtFlags::AT_SYMLINK_FOLLOW | AtFlags::AT_EMPTY_PATH).map_err(VfsError::to_errno)?;
     let old = UserPath::copy_in(old, flags.has_empty_path())?;
     let new = UserPath::copy_in(new, false)?;
-    let held = if old.is_empty() {
-        let Dirfd::Fd(fd) = olddirfd else {
-            return Err(errno::EBADF);
-        };
+    let held = if flags.has_empty_path()
+        && let Dirfd::Fd(fd) = olddirfd
+    {
         let file = fd.file()?;
         let creds = crate::vfs::cred::current();
         if !alloc::sync::Arc::ptr_eq(&file.open_creds, &creds) && !creds.capable(lumen_cred::CAP_DAC_READ_SEARCH) {

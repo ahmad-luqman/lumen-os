@@ -649,6 +649,7 @@ impl<D: NetDevice> Stack<D> {
         }
         Ok(IfaceId::Eth0)
     }
+    /// Whether an address belongs to one of this stack's local interfaces.
     pub fn local(&self, addr: IpAddress) -> bool {
         loopback(addr)
             || self.interfaces[1]

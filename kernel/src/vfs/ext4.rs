@@ -5950,7 +5950,7 @@ pub(crate) mod ktest_util {
         let backend: Arc<dyn LatchableCache> = Arc::clone(&cache) as Arc<dyn LatchableCache>;
         let fs = Ext4FileSystem::mount(backend, DevId::makedev(0, minor), false).map_err(|_| "ext4 mount")?;
         let root = fs.root_inode();
-        let tables = KernelVfsTables::new();
+        let tables = KernelVfsTables::new(crate::vfs::cred::permission, crate::vfs::cred::created);
         tables.mount_root(Arc::clone(&fs) as Arc<dyn FileSystem>).map_err(|_| "mount_root")?;
         Ok(Mnt { cache, fs, root, tables })
     }

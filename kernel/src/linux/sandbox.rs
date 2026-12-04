@@ -110,8 +110,8 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
                 None => Exec::from_path(&path),
             }
             .map_err(|e| alloc::format!("{e}"))?;
-            let facts = exec.credential_facts(true, false).map_err(|e| alloc::format!("{e}"))?;
-            let result = creds.exec(facts);
+            let facts = exec.credential_facts().map_err(|e| alloc::format!("{e}"))?;
+            let result = creds.exec(facts, true, false);
             let argv: Vec<&[u8]> = command.iter().map(|s| s.as_bytes()).collect();
             let envp: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/tmp", b"TERM=vt100"];
             let (space, program) = exec.load(&argv, &envp, path.as_bytes()).map_err(|e| alloc::format!("{e}"))?;

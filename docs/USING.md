@@ -234,7 +234,9 @@ sandbox --caps net_bind_service -- m11_cred --exec-self
 ```
 
 The default uid is 100000 plus the sandbox number; the gid defaults to that
-uid and supplementary groups are empty. UID 0, gids below 1000, and a uid
+uid and supplementary groups are empty. Sandbox numbers restart each boot;
+with a persistent disk, sandbox N can access files left by sandbox N from
+an earlier boot. UID 0, gids below 1000, and a uid
 held by another live process are refused. Capabilities default to empty;
 only `net_bind_service` and `ipc_lock` may be granted. The grant survives
 exec, while `no_new_privs` prevents set-user-ID programs from raising

@@ -419,6 +419,10 @@ impl SequenceRead<'_> {
     pub(crate) fn read(&mut self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         if matches!(self.sequence.kind, ProcKind::PidMaps(_)) {
             let target = bound(&self.sequence.process)?;
+            debug_assert!(
+                process::try_current_thread().is_some() || crate::sched::current_address_space().is_none(),
+                "user mm without Linux thread"
+            );
             if let Some(caller) = process::try_current_thread()
                 && !caller.process().ptrace_may_access(&target, lumen_cred::PtraceMode::Fs)
             {
@@ -562,7 +566,12 @@ impl ProcfsInode {
             | ProcKind::PidFdLink(_, _) => {}
             _ => return Ok(None),
         }
-        let target = bound(&self.process)?;
+        let target = bound(&self.process)
+            .map_err(|e| if matches!(self.kind, ProcKind::PidMaps(_)) { e } else { VfsError::Acces })?;
+        debug_assert!(
+            process::try_current_thread().is_some() || crate::sched::current_address_space().is_none(),
+            "user mm without Linux thread"
+        );
         if let Some(caller) = process::try_current_thread()
             && !caller.process().ptrace_may_access(&target, lumen_cred::PtraceMode::Fs)
         {
@@ -712,7 +721,7 @@ impl ProcfsInode {
                     None => (|_, _| Err(VfsError::Srch), Snapshot),
                 }
             }
-            ProcKind::PidSetgroups(_) => (|_, _| try_bytes(b"deny\n"), Snapshot),
+            ProcKind::PidSetgroups(_) => (|_, _| try_bytes(b"allow\n"), Snapshot),
             _ => return None,
         })
     }
@@ -2139,8 +2148,8 @@ crate::ktest!(
                     kassert_eq!(held.ns_dir.lookup(b"net").err(), Some(VfsError::NoEnt));
                     kassert_eq!(held.ns_dir.readdir(0, &mut entries, 16).err(), Some(VfsError::NoEnt));
                     kassert_eq!(held.ns_net.stat().err(), Some(VfsError::NoEnt));
-                    kassert_eq!(held.ns_net.readlink().err(), Some(VfsError::Srch));
-                    kassert!(matches!(held.ns_net.resolve_magic_link(), Some(Err(VfsError::Srch))));
+                    kassert_eq!(held.ns_net.readlink().err(), Some(VfsError::Acces));
+                    kassert!(matches!(held.ns_net.resolve_magic_link(), Some(Err(VfsError::Acces))));
                     // Shared `InitNetNs` target stays live after reap too.
                     kassert_eq!(held.init_ns.stat().map(|st| (st.dev, st.ino)), Ok((DevId::NSFS, INO_INIT_NET_NS)));
                     Ok(())
@@ -2891,6 +2900,10 @@ crate::ktest!(
             let sequence = read_sequence_for(&*maps).ok_or("maps sequence")?;
             let uidmap = resolve_stable(&format!("/proc/{pid}/uid_map"))?;
             let fddir = resolve_stable(&format!("/proc/{pid}/fd"))?;
+            let setgroups = resolve_stable(&format!("/proc/{pid}/setgroups"))?;
+            let mut groups = [0; 6];
+            kassert_eq!(setgroups.read_at(0, &mut groups), Ok(6));
+            kassert_eq!(&groups, b"allow\n");
             kassert_eq!(fddir.stat().map_err(|_| "fd mode")?.mode, 0o500);
             target.dumpable.store(0, Ordering::Release);
             process::in_test_child(move |_| {
@@ -2908,16 +2921,45 @@ crate::ktest!(
             let mut buf = [0; 64];
             kassert!(uidmap.read_at(0, &mut buf).map_err(|_| "initial map")? > 0);
             target
-                .update_creds(|c| {
-                    c.new_user_namespace(9999, false).map(|c| (c, ())).map_err(|_| crate::linux::errno::EPERM)
-                })
+                .update_creds(|c| c.new_user_namespace(9999).map(|c| (c, ())).map_err(|_| crate::linux::errno::EPERM))
                 .map_err(|_| "namespace")?;
             kassert_eq!(uidmap.read_at(0, &mut buf), Ok(0));
+            kassert_eq!(setgroups.read_at(0, &mut groups), Ok(6));
+            kassert_eq!(&groups, b"allow\n");
             let c = Creds::sandbox(1000, 1000, 0).unwrap();
             target.update_creds(|_| Ok((c.clone(), ()))).map_err(|_| "user")?;
             kassert_eq!(uidmap.stat().map_err(|_| "owner")?.uid, 0);
             target.dumpable.store(1, Ordering::Release);
             kassert_eq!(uidmap.stat().map_err(|_| "owner")?.uid, 1000);
+            Ok(())
+        })?
+    }
+);
+
+/// Linux proc_fd_permission permits the bound process after a failed DAC check.
+pub(crate) fn own_fd(inode: &dyn VfsInode) -> bool {
+    let Some(inode) = inode.as_any().and_then(|i| i.downcast_ref::<ProcfsInode>()) else { return false };
+    matches!(inode.kind, ProcKind::PidFdDir(_) | ProcKind::PidFdLink(_, _))
+        && process::try_current_thread().is_some_and(|t| inode.same_process(t.process()))
+}
+
+crate::ktest!(
+    fn credentials_procfd_self_nondumpable() {
+        use crate::kassert_eq;
+        process::in_test_process(|_| {
+            let file = process::open_kernel_file(b"/tmp/cred-procfd-self", lumen_vfs::OpenFlags::O_CREAT, 0o644)
+                .map_err(|_| "file")?;
+            file.inode().set_owner(Some(1000), Some(1000)).map_err(|_| "owner")?;
+            process::close_current_fd(0).map_err(|_| "close console")?;
+            kassert_eq!(process::install_current_fd(file, false).map_err(|_| "install fd zero")?, 0);
+            let p = process::current_process();
+            p.update_creds(|_| Ok((lumen_cred::Creds::sandbox(1000, 1000, 0).unwrap(), ()))).map_err(|_| "uid")?;
+            kassert_eq!(p.dumpable.load(Ordering::Acquire), 0);
+            let dir = process::open_kernel_file(b"/proc/self/fd", lumen_vfs::OpenFlags::O_RDONLY, 0)
+                .map_err(|_| "fd directory")?;
+            dir.inode().readdir(0, &mut Vec::new(), 32).map_err(|_| "list fds")?;
+            process::open_kernel_file(b"/proc/self/fd/0", lumen_vfs::OpenFlags::O_RDONLY, 0).map_err(|_| "own fd")?;
+            lumen_vfs::ops::unlink_at(super::tables(), None, b"/tmp/cred-procfd-self", false).map_err(|_| "unlink")?;
             Ok(())
         })?
     }

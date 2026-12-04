@@ -195,11 +195,15 @@ def test_heap_command_reports_usage(boot):
     # replaces pid 1's former empty groups Arc; empty groups now use a static
     # slice and the initial user namespace is inline. Keep the five-block
     # margin above 180.
+    # Round 2 adds two persistent allocations, UID_TASKS' initial Vec buffer
+    # and uid 0's Arc<AtomicU64>: measured over two settled boots, 182 live
+    # blocks, matching the count from Process::new. Keep the five-block margin
+    # above 182.
     # The rest of the mapped heap is free.
     # (`discovery_keeps_nothing_it_does_not_return` checks that ACPI
     # discovery frees what it doesn't keep.)
     assert heap["base"] == HEAP_BASE, heap
-    assert 0 < heap["live"] <= 185, (
+    assert 0 < heap["live"] <= 187, (
         f"{heap}: nothing kept at boot (did acpi::init fail?), or a leak"
     )
     assert 0 < heap["largest"] <= heap["free"] < heap["mapped"], heap

@@ -693,6 +693,7 @@ name = "lumen-vfs"
 version = "0.0.1"
 dependencies = [
  "ext4plus",
+ "log",
  "miniz_oxide",
 ]
 

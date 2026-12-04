@@ -680,7 +680,7 @@ fn open_once(
         ),
     )?;
     // Shared write-open policy check (`check_write_policy`, matching
-    // `check_access`): special files pass, read-only mounts fail `-EROFS`
+    // `faccessat`): special files pass, read-only mounts fail `-EROFS`
     // unless `SkipRoMount`, and `Immutable` inodes fail `-EPERM`.
     #[cfg(test)]
     inode.at_rofs_check();
@@ -703,7 +703,6 @@ fn open_once(
     }
     let mut did_truncate = false;
     if flags.has_trunc() && guard.inode().inode_type() == InodeType::File {
-        env.permission(&**guard.inode(), Permission::Write)?;
         if let Err(e) = guard.inode().truncate(0) {
             on_truncate_error(&**guard.inode());
             if guard.release_early() == Some(0) {
@@ -763,7 +762,7 @@ pub fn mkdir_at(
     if env.fs_read_only(target.parent.dev_id()) {
         return Err(VfsError::RoFs);
     }
-    let eff_mode = (mode & 0o7777) & !umask;
+    let eff_mode = (mode & 0o1777) & !umask;
     let fs_opt = env.fs_by_dev(target.parent.dev_id());
     let mut created_dir: Option<Arc<dyn VfsInode>> = None;
     let mut run = || -> Result<(), VfsError> {
@@ -780,7 +779,7 @@ pub fn mkdir_at(
     Ok(created_dir.expect("mkdir run returns Ok only after setting created_dir"))
 }
 
-/// `mknodat(2)`: create a special or regular node with `(mode & 0o7777) & !umask`.
+/// `mknodat(2)`: create a special or regular node with `(mode & 0o1777) & !umask`.
 ///
 /// Serializes under Lock 3 (`FileSystem::with_rename_lock`) and publishes the
 /// new inode into `InodeCache`/`DentryCache`. A trailing slash returns `EEXIST`
@@ -1232,7 +1231,7 @@ pub fn rename_at2(
         let old_inode = lookup_and_unify_inode(env, &old_target.parent, old_name)?;
         env.permission(&*old_inode, Permission::Delete(&*old_target.parent))?;
         let old_is_dir = old_inode.inode_type() == InodeType::Dir;
-        let cross_parent = old_target.parent.ino() != new_target.parent.ino();
+        let cross_parent = !Arc::ptr_eq(&old_target.parent, &new_target.parent);
         if old_is_dir && cross_parent {
             env.permission(&*old_inode, Permission::Access(2))?;
         }
@@ -1514,7 +1513,9 @@ pub fn rename_at2(
     Ok(())
 }
 
-/// Initialization failures must not leave an entry with default ownership.
+/// Roll back failed ownership initialization under the rename lock. A dcache
+/// miss can observe default 0:0 ownership before initialization; a failed
+/// rollback leaves that entry and is logged without hiding the original error.
 fn create_owned(
     env: &dyn VfsCacheOps,
     parent: &Arc<dyn VfsInode>,
@@ -1524,10 +1525,9 @@ fn create_owned(
     env.permission(&**parent, Permission::Access(3))?;
     let inode = create()?;
     if let Err(error) = env.init_owner(&*inode, &**parent) {
-        if inode.inode_type() == InodeType::Dir {
-            parent.rmdir(name)?;
-        } else {
-            parent.unlink(name)?;
+        let rollback = if inode.inode_type() == InodeType::Dir { parent.rmdir(name) } else { parent.unlink(name) };
+        if let Err(rollback) = rollback {
+            log::error!("ownership initialization failed ({error:?}); rollback failed ({rollback:?})");
         }
         return Err(error);
     }

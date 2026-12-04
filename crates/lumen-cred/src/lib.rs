@@ -16,9 +16,9 @@ mod ids;
 mod permission;
 
 pub use caps::*;
-pub use exec::{Exec, ExecResult};
+pub use exec::{ExecFile, ExecResult};
 pub use ids::Ids;
-pub use permission::{Access, File, PtraceMode};
+pub use permission::{Access, File, Owner, PtraceMode};
 
 use alloc::{sync::Arc, vec::Vec};
 
@@ -37,7 +37,7 @@ pub enum Error {
 
 /// Namespace identity. The kernel allocates unique nonzero child ids.
 /// No child has id mappings, so nesting is refused and its parent is initial.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug)]
 pub enum UserNs {
     Initial,
     Child { id: u64, caps: Caps },
@@ -149,11 +149,12 @@ impl Creds {
     }
 
     /// Linux v6.12 `kernel/groups.c:may_setgroups` / `setgroups`.
-    /// Unmapped id arguments are EINVAL in Lumen's minimal child namespace.
+    /// Child namespaces lack mappings and return EPERM before copying gids.
     pub fn may_setgroups(&self) -> Result<(), Error> {
         if self.capable(CAP_SETGID) { Ok(()) } else { Err(Error::Permission) }
     }
 
+    /// Validate, sort and publish supplementary groups after may_setgroups.
     pub fn setgroups(&self, mut groups: Vec<u32>) -> Result<Self, Error> {
         self.may_setgroups()?;
         if groups.len() > NGROUPS_MAX || groups.contains(&INVALID_ID) {
@@ -165,13 +166,12 @@ impl Creds {
         Ok(new)
     }
 
-    /// Pure portion of `create_user_ns` / `check_unshare_flags` (Linux v6.12
-    /// `kernel/user_namespace.c`, `kernel/fork.c`). Callers also validate clone
-    /// flags; only unshare passes the thread-group check, clone passes false.
+    /// Pure portion of `create_user_ns` (Linux v6.12 `kernel/user_namespace.c`).
+    /// The kernel validates clone flags and unshare thread/mm constraints.
     /// S2 supplies current_chrooted when chroot exists. Child capability sets
     /// are cosmetic: `capable` always refuses them.
-    pub fn new_user_namespace(&self, id: u64, threaded: bool) -> Result<Self, Error> {
-        if threaded || id == 0 {
+    pub fn new_user_namespace(&self, id: u64) -> Result<Self, Error> {
+        if id == 0 {
             return Err(Error::Invalid);
         }
         if self.user_ns != UserNs::Initial {
@@ -203,6 +203,11 @@ impl Creds {
 }
 
 impl UserNs {
+    /// Whether this is the initial namespace, where capabilities confer authority.
+    pub fn is_initial(self) -> bool {
+        matches!(self, Self::Initial)
+    }
+    /// Stable namespace identity; zero is reserved for Initial.
     pub const fn id(self) -> u64 {
         match self {
             Self::Initial => 0,
@@ -210,3 +215,10 @@ impl UserNs {
         }
     }
 }
+
+impl PartialEq for UserNs {
+    fn eq(&self, other: &Self) -> bool {
+        self.id() == other.id()
+    }
+}
+impl Eq for UserNs {}

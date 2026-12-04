@@ -4638,8 +4638,8 @@ impl SockOps for InetSocket { /* delegates to protocol state methods */ }
     still holds 28,232 ports.
   - Two binds of one port conflict when their addresses overlap (equal,
     or either a wildcard of an overlapping family, where a dual-stack `::`
-    overlaps every IPv4 address) unless both set `SO_REUSEPORT` (one uid
-    in Lumen), or both set `SO_REUSEADDR` and, for TCP, the existing
+    overlaps every IPv4 address) unless both set `SO_REUSEPORT` (Lumen does not additionally check Linux's
+    same-euid condition), or both set `SO_REUSEADDR` and, for TCP, the existing
     socket is not listening. The caller beginning to listen does not
     count as an existing listener (Linux **v6.12**,
     `net/ipv4/inet_connection_sock.c`, `inet_bind_conflict`, lines 185–191).
@@ -5010,8 +5010,8 @@ interfaces.
   ICMP (its fixed 4 KiB/8-slot storage ignores `SO_*BUF`, though sets
   still store the doubled/clamped value for `getsockopt`).
   `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` (#540) check `sockopt_capable(CAP_NET_ADMIN)`
-  (Linux v6.12 `net/core/sock.c:1332, 1354`; `-EPERM` without it; every Lumen
-  process holds `CAP_FULL_SET` until M11), clamp negative inputs to 0 and
+  (Linux v6.12 `net/core/sock.c:1332, 1354`; `-EPERM` without it; S1 checks the caller's
+  initial-namespace effective capabilities), clamp negative inputs to 0 and
   positive inputs to `i32::MAX / 2` before doubling (matching Linux v6.12
   `__sock_set_rcvbuf`/`__sock_set_sndbuf` with the 2304/4608 floor), and
   report the forced doubled value (up to `i32::MAX - 1`) via
@@ -5745,7 +5745,7 @@ number, flag, errno and struct layout below from `linux-raw-sys`. In
 | 111 | `getpgrp()` | the caller's process group | C8 |
 | 112 | `setsid()` | `ProcTree::setsid` (C8); clearing the controlling terminal (`SignalState::ctty`) deferred to C9 | C8, C9 |
 | 121 | `getpgid(pid)` | `ProcTree::getpgid` | C8 |
-| 122, 123 | `setfsuid(uid)`, `setfsgid(gid)` | return 0, the previous id (every process runs as root), and change nothing until M11's credentials (vim over the pty calls them: the census) | C12 |
+| 122, 123 | `setfsuid(uid)`, `setfsgid(gid)` | S1 checked filesystem-ID transitions; return the previous fsuid/fsgid (65534 in an unmapped child namespace), never an errno (vim over the pty calls them: the census) | C12 |
 | 124 | `getsid(pid)` | `ProcTree::getsid` | C8 |
 | 127 | `rt_sigpending(set, sigsetsize)` | `sigsetsize > 8` `-EINVAL`; the pending signals (the thread's and the shared queue's) that the thread blocks, as Linux's `do_sigpending` | C6 |
 | 128 | `rt_sigtimedwait(set, info, timeout, sigsetsize)` | `sigsetsize != 8` or a bad timeout `-EINVAL`; takes a wanted signal (`PendingSignals::dequeue_wanted`), else unblocks the wanted set for the wait (Linux's `real_blocked`) and waits, interruptible: a wanted signal returns its number and `siginfo`, the timeout `-EAGAIN`, another signal's handler `-EINTR` (vim's timer thread waits here: the census) | C6 |
@@ -5782,7 +5782,7 @@ number, flag, errno and struct layout below from `linux-raw-sys`. In
 | 292 | `dup3(oldfd, newfd, flags)` | `flags` other than `O_CLOEXEC` `-EINVAL`; `oldfd == newfd` `-EINVAL`; else `dup2` with `FD_CLOEXEC` from `flags` | C7 |
 | 293 | `pipe2(fds, flags)` | `O_CLOEXEC` and `O_NONBLOCK` (each end's own description); `O_DIRECT` (packet mode: a deviation) and any other flag `-EINVAL`; two slots reserved first (`-EMFILE`); a bad `fds` `-EFAULT`, both reservations dropped without installing either descriptor; section 10 | C7 |
 | 297 | `rt_tgsigqueueinfo(tgid, tid, sig, info)` | copy `info` first (`-EFAULT`); then `tgid`/`tid <= 0` gives `-EINVAL`; otherwise as `rt_sigqueueinfo`, to one thread | C5 |
-| 302 | `prlimit64(pid, res, new, old)` | M6's checks; a write to `RLIMIT_STACK` (`rlim_cur > rlim_max` `-EINVAL`) is kept and used by the next `execve` (its stack and argument budget, section 8). Since #435, `RLIMIT_NOFILE` and `RLIMIT_NPROC` writes are kept per process (inherited across `fork`, kept across `execve`) and enforced: `open`, `openat`, `pipe`, `pipe2` and `dup` return `-EMFILE` with no free fd below the soft limit; `dup2`/`dup3` to a target at or past it `-EBADF`; `fcntl(F_DUPFD*)` with `arg` at or past it `-EINVAL`; `poll`/`ppoll` with `nfds` past it `-EINVAL`; the kernel's own installs (`Stdio`, the fork and exec copies) aren't limited; and an `RLIMIT_NOFILE` hard limit above `MAX_FDS` (1024) is refused with `-EPERM`, as Linux refuses one above `nr_open`; `fork`, `vfork` and `clone` return `-EAGAIN` once the extant user tasks (processes other than init, non-leader threads, unreaped zombies) reach the soft `RLIMIT_NPROC`. Unlike Linux, which exempts uid 0 and tasks with `CAP_SYS_RESOURCE`/`CAP_SYS_ADMIN`, root is not exempt: Lumen has one uid, 0, and no capabilities, so an exemption would make the limit unenforceable (libc-test's `pthread_atfork-errno-clobber` sets it to 0 and expects `fork` to fail). Since M10 B3 (#598), all 16 resources are stored per process, any live process or thread id is accepted as `pid`, and `RLIMIT_AS`, `RLIMIT_DATA` and `RLIMIT_FSIZE` are enforced (`mremap` growth and `RLIMIT_MEMLOCK` helpers wired by B1 #596; `fallocate` helper wired by C2 #602; see "Resource limits (B3)" below). The census: gcc and g++ raise the stack to 64 MiB and `cc1`/`cc1plus` read it back | C12 |
+| 302 | `prlimit64(pid, res, new, old)` | M6's checks; a write to `RLIMIT_STACK` (`rlim_cur > rlim_max` `-EINVAL`) is kept and used by the next `execve` (its stack and argument budget, section 8). Since #435, `RLIMIT_NOFILE` and `RLIMIT_NPROC` writes are kept per process (inherited across `fork`, kept across `execve`) and enforced: `open`, `openat`, `pipe`, `pipe2` and `dup` return `-EMFILE` with no free fd below the soft limit; `dup2`/`dup3` to a target at or past it `-EBADF`; `fcntl(F_DUPFD*)` with `arg` at or past it `-EINVAL`; `poll`/`ppoll` with `nfds` past it `-EINVAL`; the kernel's own installs (`Stdio`, the fork and exec copies) aren't limited; and an `RLIMIT_NOFILE` hard limit above `MAX_FDS` (1024) is refused with `-EPERM`, as Linux refuses one above `nr_open`; `fork`, `vfork` and `clone` return `-EAGAIN` once tasks with the caller's real uid (including non-leader threads and retained leaders until reap) reach the soft `RLIMIT_NPROC`. S1 maintains incremental per-real-uid counts, moving charges at credential commit, and exempts real uid 0, `CAP_SYS_RESOURCE` and `CAP_SYS_ADMIN`, as Linux does. Counting is skipped for exempt callers and infinite limits. libc-test runs as root, so `pthread_atfork-errno-clobber` and its static variant are expected failures: their zero-limit fork succeeds. Since M10 B3 (#598), all 16 resources are stored per process, any live process or thread id is accepted as `pid`, and `RLIMIT_AS`, `RLIMIT_DATA` and `RLIMIT_FSIZE` are enforced (`mremap` growth and `RLIMIT_MEMLOCK` helpers wired by B1 #596; `fallocate` helper wired by C2 #602; see "Resource limits (B3)" below). The census: gcc and g++ raise the stack to 64 MiB and `cc1`/`cc1plus` read it back | C12 |
 | 309 | `getcpu(cpu, node, cache)` | the current CPU's index and node 0 (either pointer may be `NULL`); with no vDSO, musl's `sched_getcpu` makes this syscall | C12 |
 | 324 | `membarrier(cmd, flags, cpu_id)` | **`-ENOSYS`**: musl registers `MEMBARRIER_CMD_REGISTER_PRIVATE_EXPEDITED` when it starts a thread, ignores the result, and its barrier falls back to signalling each thread (the census: git, pthread, vim over the pty); stays `-ENOSYS` in M9, whose census saw only that registration (cmd `0x10`); Wave A implements it ("Between M10 and M11" below) | — |
 
@@ -5936,10 +5936,10 @@ census syscall is in neither `M6_SYSCALLS`–`M9_SYSCALLS` nor that list.
 | 53 | `socketpair(domain, type, protocol, sv)` | `AF_UNIX` only (inet `-EOPNOTSUPP`), stream, datagram or seqpacket; two slots reserved first, and a bad `sv` drops both reservations, as `pipe2` | B1, C1 |
 | 54 | `setsockopt(fd, level, name, val, len)` | `decode_opt` (`len < 4` `-EINVAL` before an unknown or get-only name's `-ENOPROTOOPT`, as Linux; get-only is `!SockOpt::settable`); the options in "Options" below | C5 |
 | 55 | `getsockopt(fd, level, name, val, len)` | the same table; a negative `*len` `-EINVAL` (`check_optlen`, at `SOL_SOCKET`, `IPPROTO_IP` and `IPPROTO_TCP`, as Linux 6.12's `do_tcp_getsockopt`); `write_opt_for` truncates to `*len` and stores the length written | C5 |
-| 118 | `getresuid(ruid, euid, suid)` | writes 0 three times (every process is root until M11); `-EFAULT` (ruby-gem: the census) | C7 |
+| 118 | `getresuid(ruid, euid, suid)` | writes the caller's real, effective and saved uid, translated through its user namespace; `-EFAULT` (S1; ruby-gem: the census) | C7 |
 | 120 | `getresgid(rgid, egid, sgid)` | the same | C7 |
-| 125 | `capget(hdrp, datap)` | Linux v6.12 `kernel/capability.c` (`cap_validate_magic`, `capget`) and `include/uapi/linux/capability.h`: validates `hdrp->version` (`_LINUX_CAPABILITY_VERSION_1` = 1 `__user_cap_data_struct` / 32-bit, `_LINUX_CAPABILITY_VERSION_2` and `_LINUX_CAPABILITY_VERSION_3` = 2 structs / 64-bit; an unknown version writes `_LINUX_CAPABILITY_VERSION_3` back to `hdrp->version` and returns `-EINVAL`, or `0` when `datap` is `NULL` as Linux's version probe); a valid header with `datap == NULL` returns `0` without reading `hdrp->pid`; otherwise reads `hdrp->pid` (negative `-EINVAL`; `0`, the calling TID, or any live process, thread or unreaped zombie in `PROCS`, else `-ESRCH`) and writes the fixed root sets (`effective` = `permitted` = `CAP_FULL_SET` = `(1 << (CAP_LAST_CAP + 1)) - 1` = `0x1ff_ffff_ffff`, `inheritable` = `0`; v1 truncates to the low 32 bits); `-EFAULT` on any faulting copy. Deviation until M11: no per-process capability sets exist, so every process reports the fixed root sets | #537 |
-| 126 | `capset(hdrp, datap)` | Linux v6.12 `kernel/capability.c` (`cap_validate_magic`, `capset`) and `include/uapi/linux/capability.h`: validates `hdrp->version` via `cap_validate_magic` (writing `_LINUX_CAPABILITY_VERSION_3` and returning `-EINVAL` on an unknown version, never probing on `datap == NULL`), reads `hdrp->pid` (`0` or the calling thread's TID only, else `-EPERM`), copies `1` (v1) or `2` (v2/v3) `__user_cap_data_struct`s from `datap` (`-EFAULT` on fault), masks the unpacked 64-bit `effective`/`permitted`/`inheritable` sets with `CAP_FULL_SET` (high 32 bits 0 for v1), and returns `0` iff they equal the fixed root sets (`effective == CAP_FULL_SET`, `permitted == CAP_FULL_SET`, `inheritable == 0`), else `-EPERM`. Deviation until M11: capabilities cannot be dropped or modified (including v1's implicit drop of caps 32..=40), so any requested change returns `-EPERM` rather than silently succeeding | #537 |
+| 125 | `capget(hdrp, datap)` | Linux v6.12 `kernel/capability.c` (`cap_validate_magic`, `capget`) and `include/uapi/linux/capability.h`: validates `hdrp->version` (`_LINUX_CAPABILITY_VERSION_1` = 1 `__user_cap_data_struct` / 32-bit, `_LINUX_CAPABILITY_VERSION_2` and `_LINUX_CAPABILITY_VERSION_3` = 2 structs / 64-bit; an unknown version writes `_LINUX_CAPABILITY_VERSION_3` back to `hdrp->version` and returns `-EINVAL`, or `0` when `datap` is `NULL` as Linux's version probe); a valid header with `datap == NULL` returns `0` without reading `hdrp->pid`; otherwise reads `hdrp->pid` (negative `-EINVAL`; `0`, the calling TID, or any live process, thread or unreaped zombie in `PROCS`, else `-ESRCH`) and writes the target's effective, permitted and inheritable sets (the cosmetic child sets in an unmapped namespace; v1 truncates to 32 bits); `-EFAULT` on a faulting copy. S1 owns credential transitions | #537 |
+| 126 | `capset(hdrp, datap)` | Linux v6.12 `kernel/capability.c` (`cap_validate_magic`, `capset`) and `include/uapi/linux/capability.h`: validates `hdrp->version` via `cap_validate_magic` (writing `_LINUX_CAPABILITY_VERSION_3` and returning `-EINVAL` on an unknown version, never probing on `datap == NULL`), reads `hdrp->pid` (`0` or the calling thread's TID only, else `-EPERM`), copies `1` (v1) or `2` (v2/v3) `__user_cap_data_struct`s from `datap` (`-EFAULT` on fault), masks the unpacked 64-bit `effective`/`permitted`/`inheritable` sets with `CAP_FULL_SET` (high 32 bits 0 for v1), and applies S1's `cap_capset` subset rules. Successful drops publish a new credential snapshot, including v1's implicit drop of high bits; forbidden raises return `-EPERM` | #537 |
 | 213 | `epoll_create(size)` | `size <= 0` `-EINVAL`, else `epoll_create1(0)` | B5 |
 | 228 | `clock_gettime(clockid, tp)` | M6's clocks, plus `CLOCK_PROCESS_CPUTIME_ID` (2: the process's threads' ticks, as `getrusage(RUSAGE_SELF)`'s user and system time) and `CLOCK_THREAD_CPUTIME_ID` (3: the caller's), at the tick's 1 ms granularity (ruby, 772 calls: the census); `clock_getres` reports 1 ns for both, as Linux; `timer_create` and `clock_nanosleep` keep M8's refusals | C7 |
 | 232 | `epoll_wait(epfd, events, maxevents, timeout)` | `maxevents <= 0` or above `INT_MAX / 12` `-EINVAL`; `events` outside the user range `-EFAULT` before waiting (Linux's `access_ok`, a range check only); `timeout` in ms, negative waits forever; section 10's two-phase collection; interrupted `-EINTR` (epoll never restarts, as Linux) | B5 |
@@ -6073,10 +6073,11 @@ The rules every implementor keeps:
   promise that concurrent traffic has stopped or that no new garbage can exist. On receive, an `-EMFILE`
   installs the descriptors that fit, sets `MSG_CTRUNC` and drops the rest, as
   Linux's `scm_detach_fds`.
-- **`SCM_CREDENTIALS`:** any values pass, as Linux's `scm_check_creds`
-  lets a caller with `CAP_SYS_ADMIN`, `CAP_SETUID` and `CAP_SETGID` (root);
-  a pid naming no process is `-ESRCH`. Capability drops remain unsupported
-  until M11 (#540).
+- **`SCM_CREDENTIALS`:** S1's `may_send_ucred` rejects invalid uid/gid
+  values with `EINVAL` first; otherwise each id must match the sender's
+  real/effective/saved ids or its respective SETUID/SETGID capability, and
+  another pid needs SYS_ADMIN. A permitted pid naming no task gives ESRCH.
+  Received IDs and SO_PEERCRED are translated into the reader's namespace.
 
 **Changed rows.**
 - `read`, `write`, `readv` and `writev` (0, 1, 19, 20) on a socket are a
@@ -6782,8 +6783,8 @@ priority 0. A `pid` of 0 means the caller.
   `copy_process`). `execve` keeps it, except for a set-ID binary, which
   clears it. So does a change of effective or filesystem IDs, or new
   capabilities that aren't a subset of the old (Linux's `commit_creds`).
-  Lumen runs neither until M11's `setuid` family, so that clearing arrives
-  with M11.
+  S1 implements both clearing paths. Parent-death delivery checks permission
+  against the exiting thread's process credentials, as SEND_SIG_NOINFO does.
 - **Who counts as the parent.** On Linux a child's `real_parent` is the
   thread that created it.
   - When that thread exits, `forget_original_parent` reparents its
@@ -8302,21 +8303,26 @@ pub struct Creds {                      // fields private; built only by lumen-c
     ambient: CapSet,                    // only the kernel's sandbox grant sets it (below)
     bset: CapSet,                       // bounding set
     securebits: u32,                    // SECBIT_* (include/uapi/linux/securebits.h)
-    user_ns: UserNs,                    // Initial | Child { id, caps: ChildCaps };
+    user_ns: UserNs,                    // Initial | Child { id, caps: Caps };
                                         // child sets are cosmetic, never authority
 }
 ```
 
-- **Storage.** `Process::creds: SpinLock<Arc<Creds>>` is a 10c leaf, and
-  replaces the `groups` leaf. Beside it sit `Process::no_new_privs:
+- **Storage.** `Process::creds: SpinLock<Credentials>` is a 10c leaf holding
+  an `Arc<Creds>` and the real uid's `Arc<AtomicU64>` task counter. It
+  replaces the `groups` leaf. `UID_TASKS` prepares counter Arcs outside
+  spinlocks; `PROCS` serializes linking, reaping and credential publication.
+  `charged_tasks` includes each process's retained leader until reap. Beside it sit `Process::no_new_privs:
   AtomicBool` and `Process::dumpable: AtomicU8`.
 - **Reading.** Readers clone the `Arc` out and drop the guard before using
   it.
 - **Updating.** A writer reads the `Arc`, computes the new `Creds` with no
   lock held, then swaps it in under the guard. The swap happens only if
   `Arc::ptr_eq` against the value it computed from; otherwise it retries.
-  Two threads' `capset` and `setresuid` therefore can't lose each other's
-  change. `execve` goes through the same loop.
+  Real-uid changes transfer all charged tasks between the old and new
+  counters atomically under PROCS and the credential leaf (only atomics
+  inside the leaf). Two threads' `capset` and `setresuid` therefore can't
+  lose each other's change. `execve` goes through the same loop.
 - **Inheritance.** `fork`/`clone` copy the `Arc`; `execve` computes new
   credentials (below).
 - **Starting credentials.** The kernel's first process, and kernel-launched
@@ -8404,13 +8410,16 @@ pub struct Creds {                      // fields private; built only by lumen-c
   `NoNewPrivs:`, formatted as `fs/proc/array.c` does. A child-namespace
   caller sees the values shown below. Per-pid procfs files are owned by the
   process's euid and egid when dumpable, otherwise root:root (`task_dump_owner`).
-  `/proc/<pid>/fd` has mode 0500. Ptrace gates use one bound process and fail
+  `/proc/<pid>/fd` has mode 0500; its directory and links permit the bound
+  process even when DAC fails, including dumpable 0. Ptrace gates use one bound process and fail
   closed after reap; id-map opens snapshot the current namespace, not the
   namespace at inode creation.
 
 **`execve`.** It applies `bprm_fill_uid` (`fs/exec.c:1612`),
 `cap_bprm_creds_from_file` (`commoncap.c:886`) and `begin_new_exec`'s
-dumpable rule.
+dumpable rule. `ExecFile` contains only file facts (including optional
+PT_INTERP metadata); `exec(file, nnp, shared_fs)` requires process context
+explicitly, and commit uses the infallible credential-update variant.
 - **Set-user-ID and set-group-ID bits are honoured.** The transform is
   infallible after the loader has checked execution. The bits are ignored
   in these four cases, each Linux's:
@@ -8449,12 +8458,17 @@ dumpable rule.
 - **`dumpable`** goes back to 1 unless any of these holds (`fs/exec.c:1320`,
   `:1342`):
   - the old euid ≠ uid or old egid ≠ gid;
-  - the file isn't readable by the caller (`would_dump`);
+  - the file or its PT_INTERP isn't readable by the caller (`would_dump`);
   - `commit_resets_dumpable(old, new)` (effective/fs id change or permitted gain).
 
-  The final value is published after close-on-exec and replacing the old mm;
-  the old image never becomes dumpable in that interval. A secure or
+  A false result lowers dumpable to 0 before finish_exec; a true result
+  raises it only after replacing the old mm. The old image never becomes
+  newly dumpable in that interval. A secure or
   permitted-raising exec also clears the parent-death signal.
+- **Secure stack limit.** Commit clamps RLIMIT_STACK's soft limit to 8 MiB
+  (`_STK_LIM`), preserving any smaller limit and the hard limit.
+  **Lumen departs:** stack reservation and argument staging still use the
+  caller's pre-exec limit; Linux also clamps the secure image's layout.
 - **`AT_SECURE`** is `is_setid || (uid ≠ 0 && (effective_flag || permitted ⊄
   ambient))`, verbatim from `commoncap.c:967–971`, so ld-musl ignores
   `LD_*`.
@@ -8493,11 +8507,16 @@ call sites below.
 - `RLIMIT_NPROC` counts tasks per real uid (including retained leaders),
   exempting uid 0, CAP_SYS_RESOURCE and CAP_SYS_ADMIN.
 - `SO_PEERCRED` reports effective ids; implicit SCM_CREDENTIALS uses real ids.
+  Both translate through the receiver's visible_id. User signal info, kernel
+  SI_USER, SIGCHLD and waitid similarly report sender/child real uids through
+  the receiving namespace.
 - `inotify_add_watch` requires read access. `linkat(AT_EMPTY_PATH)` allows
   identical open credentials or CAP_DAC_READ_SEARCH, checking EBADF first.
 - Errno order: unknown namespace flags and NEWNS/NEWUSER with CLONE_FS give
-  EINVAL before privilege errors; single-thread unshare THREAD/SIGHAND/VM/SYSVSEM
-  are no-ops. CAPBSET_DROP checks EPERM before EINVAL; chown/truncate check
+  EINVAL before privilege errors; THREAD without SIGHAND and SIGHAND without
+  VM also precede namespace EPERM. Unshare SYSVSEM is a no-op even with
+  threads; THREAD/SIGHAND/VM require a single-threaded caller, and VM also
+  refuses a shared address space. CAPBSET_DROP checks EPERM before EINVAL; chown/truncate check
   EROFS before DAC; SCM uid/gid permission precedes pid lookup; bind checks
   address availability before privileged ports. Group/user setpriority tries
   every task and returns the last error. All-refused kill(-1) returns 0;
@@ -8526,19 +8545,19 @@ call sites below.
 | `chown`/`lchown`/`fchown` | uid change: never without the cap; gid change: owner and member of the new gid; non-directory SUID and executable SGID cleared; non-executable SGID also cleared for non-members without FSETID (`Creds::mode_after_chown`) | `CAP_CHOWN` |
 | `write`, `pwrite`, `writev`, `truncate`/`ftruncate`, `fallocate`, `copy_file_range`/`sendfile` into a file, and the first write fault on a shared writable mapping | `file_remove_privs` / `setattr_should_drop_suidgid` (`fs/attr.c`): clear SUID, and SGID when group-execute is set or the writer is outside the file's group; after type/EROFS/EFBIG validation and before data changes | `CAP_FSETID` keeps them |
 | `utimensat` | explicit times: owner; `NULL` or `UTIME_NOW`: owner or write permission | `CAP_FOWNER` (explicit), `CAP_DAC_OVERRIDE` (now) |
-| new file, directory, node, symlink | `init_owner`: fsuid, fsgid or the SGID parent's gid; inherit directory SGID, strip executable non-directory SGID for a non-member without FSETID; rollback failed initialization. Memfds use the same rule | `CAP_FSETID` |
+| new file, directory, node, symlink | `init_owner`: fsuid, fsgid or the SGID parent's gid; inherit directory SGID, strip executable non-directory SGID for a non-member without FSETID; mkdir masks argument SUID/SGID before parent inheritance; failed initialization attempts rollback, logging any rollback error while returning the original error. Memfds pass no parent | `CAP_FSETID` |
 | a devpts slave at allocation | owner = the opener's fsuid, group `tty` (5), mode 0620, as Linux's devpts mounted `gid=5,mode=620` (`devpts_pty_new`) | none |
 | `kill`, `tkill`, `tgkill`, `rt_sigqueueinfo` | same thread group, or the caller's uid or euid equals the target's uid or suid (`kill_ok_by_cred`, `kernel/signal.c:814`); `SIGCONT` within the session always (`:849`). Signal 0 runs the same check; tty and orphaned-group kernel delivery use a privileged sender | `CAP_KILL` |
-| `setpriority`, `sched_setaffinity` on another process; lowering nice | the caller's euid equals the target's uid or euid; lowering past `RLIMIT_NICE` → `EACCES` (`can_nice`) | `CAP_SYS_NICE` |
+| `setpriority`, `sched_setaffinity`, `sched_setscheduler`, `sched_setparam` on another process; lowering nice | the caller's euid equals the target's uid or euid; lowering past `RLIMIT_NICE` → `EACCES` (`can_nice`) | `CAP_SYS_NICE` |
 | `setrlimit`/`prlimit64` raising a hard limit; `prlimit64` on another process | `may_prlimit` checks all target ids; hard-limit raises need the capability | `CAP_SYS_RESOURCE` |
 | `mlock`, `MAP_LOCKED`, `mlockall` past `RLIMIT_MEMLOCK` | `effective_memlock_limit` (`mem.rs:339`) gets the real answer | `CAP_IPC_LOCK` |
 | `SO_RCVBUFFORCE`, `SO_SNDBUFFORCE` → `EPERM`; `SO_DEBUG` → `EACCES` (`net/core/sock.c:1294`) | `capable_net_admin()` gets the real answer | `CAP_NET_ADMIN` |
-| `socket(SOCK_RAW)` and raw ICMP | → `EPERM` | `CAP_NET_RAW` |
-| `bind` to a port below 1024 | → `EACCES` | `CAP_NET_BIND_SERVICE` |
+| inet `socket(SOCK_RAW)` and raw ICMP (AF_UNIX RAW is datagram) | → `EPERM` | `CAP_NET_RAW` |
+| TCP/UDP `bind` to a port below 1024 (ping echo identifiers are exempt) | → `EACCES` | `CAP_NET_BIND_SERVICE` |
 | `AF_UNIX` `connect`/`sendto` to a pathname | write permission on the socket's inode (`net/unix/af_unix.c:1128`) → `EACCES` | `CAP_DAC_OVERRIDE` |
 | `SCM_CREDENTIALS` naming another pid, uid or gid | → `EPERM` | `CAP_SYS_ADMIN`, `CAP_SETUID`, `CAP_SETGID` |
 | `AF_UNIX` in-flight fd limit (`unix_gc.rs:9`) | per-real-uid count (`too_many_unix_fds`) | `CAP_SYS_RESOURCE`, `CAP_SYS_ADMIN` |
-| `TIOCSCTTY` | arg 1 needs the cap only to steal from another session; a write-only fd also needs it, else `EPERM` (`drivers/tty/tty_jobctrl.c:390`) | `CAP_SYS_ADMIN` |
+| `TIOCSCTTY` | arg 1 needs the cap only to steal from another session; own-session ctty succeeds first, then leader/existing-tty and busy checks; only then a write-only fd needs it, else `EPERM` (`drivers/tty/tty_jobctrl.c:390`) | `CAP_SYS_ADMIN` |
 | `/proc/<pid>/{fd/*,exe,maps,environ,ns/*}`, S2's `root` and `cwd` | `ptrace_may_access(PTRACE_MODE_READ_FSCREDS)` (`kernel/ptrace.c:276`, `fs/proc/base.c:709`) → `EACCES`/`EPERM`, as Linux per file | `CAP_SYS_PTRACE` |
 | `get_robust_list` on another thread | `ptrace_may_access(PTRACE_MODE_READ_REALCREDS)` (`kernel/futex/syscalls.c:68`): real ids, and permitted in place of effective → `EPERM` | `CAP_SYS_PTRACE` |
 | `capset`, the `setuid` family, `setgroups`, `PR_CAPBSET_DROP` | as above | `CAP_SETPCAP`, `CAP_SETUID`, `CAP_SETGID` |
@@ -8556,6 +8575,16 @@ call sites below.
    `capable(CAP_SYS_PTRACE)` passes (`:148–151`). **Lumen departs:** Linux
    also lets the owner of the target's namespace in; Lumen's child
    namespaces own nothing.
+
+**Creation and write ownership.** VFS tables require the permission and
+init_owner hooks together. `create_owned` holds the rename lock through
+creation and ownership initialization, before dentry publication. A dcache
+miss can briefly see the filesystem's default 0:0 owner. On initialization
+failure, rollback is attempted; a failed unlink/rmdir is logged and the
+original error is returned. Passing ownership into the filesystem create
+interfaces is a separate follow-up PR. Writable filesystems own set-ID
+removal in write/truncate/fallocate; the shared write-fault path retains
+remove_privs because it bypasses filesystem writes.
 
 **Rollout.** Kernel-launched `linux` commands start as root with full sets.
 Sandbox commands and processes that drop privilege exercise the enforcement
@@ -8585,7 +8614,8 @@ checks above. Root still needs some execute bit to run a regular file.
   invariant 1 holds unchanged.
 - **What the caller is shown.** A child-namespace caller sees itself as
   Linux shows an unmapped one:
-  - `getuid`, `getgid`, `stat` owners and status ids show the overflow ids,
+  - `getuid`, `getgid`, `stat` owners, status ids, signal uids, waitid,
+    SO_PEERCRED and received SCM_CREDENTIALS show the overflow ids,
     65534;
   - `capget` and status show the **child sets** (`UserNs::Child::caps`),
     which start as Linux gives the creator: permitted, effective and bset
@@ -8646,9 +8676,8 @@ checks above. Root still needs some execute bit to run a regular file.
 - **Log line:** `INFO  sandbox: sandbox N: pid P (comm) uid U caps 0x… nnp`.
 
 **Locks.** `Process::creds` is a 10c leaf: nothing is taken or allocated
-under it. The dumpable-before-swap ordering is a review invariant: no
-deterministic concurrency test pins that store/CAS window, and it remains
-in the PR's not-tested list. Checks run on a cloned `Arc` with no lock held. The `Groups` leaf
+under it. The dumpable-before-swap ordering is a review invariant.
+**Untested:** no deterministic concurrency test pins that store/CAS window. Checks run on a cloned `Arc` with no lock held. The `Groups` leaf
 goes away.
 
 **Tests.**
@@ -8665,12 +8694,13 @@ goes away.
     mode-0600 root-owned `/srv/secret` in the minirootfs.
   - Inside `sandbox -- m11_cred`, it checks:
     - the uid is ≥ 100000;
-    - `CapEff`, `CapBnd` and `CapAmb` are 0;
+    - `CapPrm`, `CapEff`, `CapBnd` and `CapAmb` are 0;
     - `NoNewPrivs` is 1;
     - `capset` raising a bit → `EPERM`;
     - `setuid(0)` → `EPERM`;
     - `kill(P, 0)` → `EPERM`;
-    - opening `/srv/secret` → `EACCES`;
+    - opening `/srv/secret`, O_CREAT `/etc/cred-x`, mkdir `/etc/cred-d`,
+      and unlink `/etc/passwd` → `EACCES`;
     - `chown` → `EPERM`;
     - `readlink /proc/P/exe` → `EACCES`, and opening `/proc/P/ns/mnt` →
       `EACCES` (S2 adds `/proc/P/root`).
@@ -8689,8 +8719,8 @@ goes away.
 - **Ktests:**
   - exec transitions: root, set-user-ID, `no_new_privs`, `LSM_UNSAFE_SHARE`,
     ambient;
-  - `commit` clearing dumpable before the swap, and clearing every thread's
-    parent-death signal;
+  - commit's final dumpable value and clearing every thread's parent-death
+    signal (the before-swap race window remains untested as stated above);
   - the compare-and-swap retry with two racing threads;
   - a write, a truncate and a shared-mapping store by a non-owner without
     `CAP_FSETID` clear a writable file's set-user-ID bit (and set-group-ID
@@ -8700,6 +8730,28 @@ goes away.
     `/proc/P/root`;
   - a child-namespace caller: id arguments → `-EINVAL`, `capget`/`capset`
     on the child sets, `SO_RCVBUFFORCE` → `-EPERM`.
+- **Round 1 and 2 coverage:** the executable feature names live in
+  `tests/features/sandbox.toml`. Additional host cases in `tests/r2.rs`
+  distinguish every real/effective/fs id component, root without caps,
+  invalid SCM ids, interpreter readability, secure stack limits and
+  namespace identity. VFS host cases cover creation rollback, mkdir mode
+  masking, directory write/search for create/link/rename and both exchange
+  directory write checks. Kernel cases cover sender uid translation,
+  non-dumpable self fd access, dead proc links and setgroups text,
+  nproc uid migration, secure stack clamping, unshare/clone errno order,
+  linkat open credentials, tty read-check order, parent-death permission,
+  shared_fs after exit and per-real-uid Unix in-flight charging.
+- **Probe assertions:** `capset`, `setuid`, `kill`, `tkill`, `groupkill`,
+  `secret`, `search`, `create_search`, `create`, `mkdir`, `unlink`, `rdwr`,
+  `truncate`, `otrunc`, `faccessat`, `sticky`, `utimensat`, `priority`,
+  `setscheduler`, `setparam`, `affinity`, `bind`, `raw`, `unix`, `robust`,
+  `inotify`, `tiocsctty`, `owner`, `chown`, `chmod_sgid`, `exe`, `namespace`,
+  `procfd`, `maps`. `procfd` checks denial opening another uid's fd directory;
+  `chmod_sgid` checks stripping SGID for an unrelated group; `tiocsctty`
+  checks unprivileged acquisition of a free tty with arg 1. The separate
+  ktest covers own-tty O_WRONLY success and free-tty O_WRONLY refusal.
+  The scenario also checks `secure=0/1`, set-ID `dumpable=0`, and refuses
+  a uid held by a parked outside process.
 - **gVisor:** the removals listed above.
 
 ##### S2: mount namespaces, bind mounts, `pivot_root` and `chroot`
@@ -10933,8 +10985,8 @@ user access":
   (`len` other than 24, `sizeof(struct robust_list_head)`, is `-EINVAL`,
   checked by `set_robust_list`, not `get_robust_list`);
   `get_robust_list(pid, head_ptr, len_ptr)` (274) reads a thread's (0: the
-  caller's; any live tid otherwise, since every process is root and Linux
-  allows it with ptrace access; no such thread `-ESRCH`). musl's
+  caller's; any live tid otherwise after S1's REALCREDS ptrace check,
+  refused with `-EPERM`; no such thread `-ESRCH`). musl's
   `pthread_mutexattr_setrobust` calls `get_robust_list` once and refuses
   robust mutexes if it fails. At a thread's exit, before its
   `clear_child_tid` store, and at `execve`, the kernel walks the list as
@@ -13592,7 +13644,7 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     a leaf its signed hash doesn't lead to (an ASCII name hashes alike
     either way).
   - **Read-only mounts and special files (#291):** `open_inode` (a write
-    open: `O_WRONLY`, `O_RDWR`, `O_TRUNC`) and `check_access` (`W_OK`)
+    open: `O_WRONLY`, `O_RDWR`, `O_TRUNC`) and `faccessat` (`W_OK`)
     skip their `-EROFS` for a special file, by its type alone
     (`InodeType::is_special()`: character and block devices, FIFOs,
     sockets), as Linux's `special_file()` in `do_dentry_open` and
@@ -14065,7 +14117,8 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
   - `/proc/<pid>/uid_map` and `/proc/<pid>/gid_map` (and via `/proc/self`,
     #537, #549) → virtual files (`0644`, `st_size == 0`, matching Linux
     `fs/proc/base.c`) reporting Linux's initial user-namespace identity mapping
-    `"         0          0 4294967295\n"` (`%10u %10u %10u\n`, matching
+    `"         0          0 4294967295\n"` (empty in S1 child namespaces;
+    `%10u %10u %10u\n`, matching
     `kernel/user_namespace.c::uid_m_show`). Write opens (`O_WRONLY`/
     `O_RDWR`/`O_TRUNC`), `truncate`/`ftruncate`, `chown`/`fchown`, and
     `utimensat` succeed as no-ops while `chmod`/`fchmod` return `-EPERM`
@@ -14073,10 +14126,10 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     offset, size, or whether the target task has been reaped (Linux v6.12
     `proc_uid_map_write`/`proc_gid_map_write` pin the user namespace at open
     and return `-EPERM` when `!ns->parent` before calling `map_write`, and
-    Lumen has only the initial user namespace). Deviation: until M11 adds
-    per-process credentials, every process is root (`0:0`), so
-    `uid_map`/`gid_map` report fixed owner `0:0` rather than a per-task
-    `euid`/`egid`; and because the VFS `write` chunk loop copies the first user
+    S1 also refuses writes in unmapped children). Owners follow S1's
+    task_dump_owner rule: euid/egid only for dumpable 1, otherwise root.
+    `/proc/<pid>/setgroups` reads `allow\n` in both initial and child namespaces;
+    writes remain refused. Deviation: the VFS `write` loop copies the first user
     buffer chunk before calling `VfsInode::write_at`, an unmapped user buffer
     returns `-EFAULT` rather than `-EPERM`.
   - `/proc/<pid>/ns` and `/proc/<pid>/ns/net` (and via `/proc/self`, #537,
@@ -14095,8 +14148,8 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     while `readlink` and following the link (`open`, `stat`,
     `resolve_magic_link`) return `-ENOENT` (matching Linux's
     `proc_ns_dir_lookup`/`proc_ns_dir_readdir` and `exit_task_namespaces`);
-    after reap, `readlink` and following a held link return `-ESRCH`
-    (S1's bound-process check; Linux's `get_proc_task` path returns `-EACCES`). Deviation: Lumen has one initial network
+    after reap, `readlink` and following a held link return `-EACCES`
+    (Linux's `get_proc_task` path). Maps still return `-ESRCH`. Deviation: Lumen has one initial network
     namespace with no `unshare`/`setns`, so every live process resolves to the
     same initial net-namespace inode; and `OpenFile::path` stores the caller's
     opened path string rather than Linux's `d_path`, so an `O_PATH | O_NOFOLLOW`
@@ -14179,6 +14232,10 @@ publishes credentials. Its out/error spinlock slots move results only,
 with allocation and drops outside. `unix_gc::USER_INFLIGHT` is a sleeping
 leaf acquired before socket/queue locks; per-user counter atomics are
 then updated under `UNIX_INFLIGHT` without allocation or blocking.
+`process::UID_TASKS` is another sleeping leaf, acquired only with no
+spinlock held; it prepares counters before PROCS or Process::creds.
+Credential publication takes PROCS before the creds leaf, transfers
+charges with atomics and drops retired snapshots after both guards.
 
 ```text
 00. Whole-object locks above Lock 0 (sleeping locks; M9, designed in #450),

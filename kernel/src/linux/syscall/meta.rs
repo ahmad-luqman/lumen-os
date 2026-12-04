@@ -262,7 +262,6 @@ fn length(raw: u64) -> Result<u64, u32> {
 fn resize(inode: &Arc<dyn VfsInode>, len: u64) -> Result<(), u32> {
     writable_mount(&**inode)?;
     super::check_fsize_newsize(&**inode, len)?;
-    crate::vfs::cred::remove_privs(inode.as_ref()).map_err(vfs)?;
     if let Err(e) = inode.truncate(len) {
         unmap_past_size_now(&**inode, len);
         return Err(vfs(e));

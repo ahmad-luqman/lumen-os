@@ -276,9 +276,16 @@ impl<'a> UserIovec<'a> {
 /// level 00c, Lock 0s, and `Thread::deferred_release`). Never drop an
 /// `InFlightFile` while holding any 00a/00b/00c lock, Lock 0, or spinlock
 /// (ARCHITECTURE section 9's end-release rule).
-pub struct InFlightFile(ManuallyDrop<FileRef>, Option<Arc<core::sync::atomic::AtomicUsize>>);
+pub struct InFlightFile(
+    ManuallyDrop<FileRef>,
+    /// Sender's real-uid charge, retained across peeks and credential changes.
+    /// None only for from_fresh, which is installed directly and never queued.
+    Option<Arc<core::sync::atomic::AtomicUsize>>,
+);
 
 impl InFlightFile {
+    /// Charge or uncharge this right under UNIX_INFLIGHT; atomics only.
+    /// A from_fresh value must never enter a queue (the expect enforces that).
     pub(super) fn queued_for_user(&self, queued: bool) {
         let count = self.1.as_ref().expect("queued rights originate from a sender fd");
         if queued {
@@ -892,7 +899,10 @@ mod ktest_factory {
 /// `-EAFNOSUPPORT` until C3 UDP, C4 TCP, and C6 ICMP plug their constructors
 /// in here.
 pub fn create_socket(family: Family, kind: SockKind, protocol: i32) -> Result<Arc<dyn SockOps>, u32> {
-    if kind == SockKind::Raw && !crate::vfs::cred::current().capable(lumen_cred::CAP_NET_RAW) {
+    if matches!(family, Family::Inet | Family::Inet6)
+        && kind == SockKind::Raw
+        && !crate::vfs::cred::current().capable(lumen_cred::CAP_NET_RAW)
+    {
         return Err(errno::EPERM);
     }
     #[cfg(feature = "ktest")]
@@ -900,7 +910,9 @@ pub fn create_socket(family: Family, kind: SockKind, protocol: i32) -> Result<Ar
         return res;
     }
     match (family, kind, protocol) {
-        (Family::Unix, _, _) => super::unix::create_socket(kind, protocol),
+        (Family::Unix, _, _) => {
+            super::unix::create_socket(if kind == SockKind::Raw { SockKind::Dgram } else { kind }, protocol)
+        }
         (Family::Inet, SockKind::Dgram | SockKind::Raw, lumen_sockabi::IPPROTO_ICMP)
         | (Family::Inet6, SockKind::Dgram | SockKind::Raw, lumen_sockabi::IPPROTO_ICMPV6) => {
             super::icmp::socket(family, kind)
@@ -3430,5 +3442,27 @@ crate::ktest!(
         })?;
         super::stack::resources_return_to((0, 0));
         res
+    }
+);
+
+crate::ktest!(
+    fn credentials_unix_raw_and_ping_low_identifier() {
+        use crate::kassert_eq;
+        process::in_test_process(|_| {
+            process::current_process()
+                .update_creds(|_| Ok((lumen_cred::Creds::sandbox(19006, 19006, 0).unwrap(), ())))
+                .map_err(|_| "uid")?;
+            let unix = create_socket(Family::Unix, SockKind::Raw, 0).map_err(|_| "Unix raw")?;
+            unix.release();
+            let ping = create_socket(Family::Inet, SockKind::Dgram, lumen_sockabi::IPPROTO_ICMP).map_err(|_| "ping")?;
+            let result = ping.bind(&SockAddr::Inet(core::net::SocketAddrV4::new(core::net::Ipv4Addr::LOCALHOST, 80)));
+            ping.release();
+            kassert_eq!(result, Ok(()));
+            kassert_eq!(
+                create_socket(Family::Inet, SockKind::Raw, lumen_sockabi::IPPROTO_ICMP).err(),
+                Some(errno::EPERM)
+            );
+            Ok(())
+        })?
     }
 );

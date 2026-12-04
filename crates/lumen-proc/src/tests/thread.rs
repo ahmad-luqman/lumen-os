@@ -186,34 +186,22 @@ fn nproc_task_count_tracks_processes_threads_and_zombies_without_init() {
 
     let mut t = ProcTree::new(1000);
     assert_eq!(t.nproc_task_count(), 0);
-    assert!(!t.allows_new_task(0));
-    assert!(t.allows_new_task(1));
 
     // Pid 1 (init) is kernel-owned and excluded from NPROC accounting.
     t.spawn_init(slot(0)).unwrap();
     assert_eq!(t.nproc_task_count(), 0);
-    assert!(!t.allows_new_task(0));
-    assert!(t.allows_new_task(1));
 
     // Root process counts as 1 task.
     let root = t.spawn_root(slot(0)).unwrap();
     assert_eq!(t.nproc_task_count(), 1);
-    assert!(!t.allows_new_task(0));
-    assert!(!t.allows_new_task(1));
-    assert!(t.allows_new_task(2));
-    assert!(t.allows_new_task(u64::MAX));
 
     // Forked child and non-leader threads each add 1.
     let child = fork(&mut t, root);
     assert_eq!(t.nproc_task_count(), 2);
-    assert!(!t.allows_new_task(2));
-    assert!(t.allows_new_task(3));
 
     let tid1 = t.add_thread(root).unwrap();
     let tid2 = t.add_thread(child).unwrap();
     assert_eq!(t.nproc_task_count(), 4);
-    assert!(!t.allows_new_task(4));
-    assert!(t.allows_new_task(5));
 
     // Removing a non-leader thread drops the count immediately.
     t.remove_thread(root, tid1).unwrap();
@@ -222,8 +210,6 @@ fn nproc_task_count_tracks_processes_threads_and_zombies_without_init() {
     // Exiting child frees its extra thread, but the unreaped zombie still counts as 1.
     let _ = exit(&mut t, child, 0);
     assert_eq!(t.nproc_task_count(), 2);
-    assert!(!t.allows_new_task(2));
-    assert!(t.allows_new_task(3));
     assert!(!t.is_busy(tid2));
 
     // WNOWAIT peeks without reaping, so the count stays 2.
@@ -236,7 +222,6 @@ fn nproc_task_count_tracks_processes_threads_and_zombies_without_init() {
     // Reaping removes the zombie and frees its slot.
     assert_eq!(wait4(&mut t, root, child as i32, 0), reaped(child, 0));
     assert_eq!(t.nproc_task_count(), 1);
-    assert!(t.allows_new_task(2));
 
     // An autoreaped child drops immediately on exit.
     let auto = fork(&mut t, root);
