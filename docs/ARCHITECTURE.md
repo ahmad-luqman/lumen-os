@@ -9362,8 +9362,15 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
   - The log line: `WARN  snap: crash recovery emptied the open layer N (M
     blocks); the volume is at snapshot N`.
 - **Torn writes:** a table copy that fails its check is ignored. If layer
-  K's map can't be read, K and every layer above it are dropped (they are
-  deltas over it), with an `ERROR`; the volume is at snapshot K.
+  K's map can't be read while the base is still frozen (Open, Sealed or
+  Dropping layers), K and every layer above it are dropped (they are deltas
+  over it), with an `ERROR`; the volume is at snapshot K.
+- **An unreadable map during commit recovery fails closed.** Commit step 4
+  may already have written newer blocks into the base, so no snapshot can be
+  restored. Recovery stops, the volume mounts read-only, and the store is
+  left as it is for inspection, with `ERROR snap: commit recovery can't read
+  layer K's map; volume mounted read-only`. (Step 2's flush makes this a
+  media failure, not a crash.)
 
 **A full store.**
 - `snap` refuses at more than 90% use.
