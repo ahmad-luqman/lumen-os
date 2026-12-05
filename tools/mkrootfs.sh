@@ -70,7 +70,7 @@ if [[ -f "$STAGE/usr/local/bin/m11_escape" ]]; then
     chmod 0777 "$STAGE/srv/box" "$STAGE/srv/data" "$STAGE/srv/data/dir"
     cp -a "$STAGE/bin" "$STAGE/lib" "$STAGE/etc" "$STAGE/srv/box/"
     mkdir -p "$STAGE/srv/box/usr/local/bin" "$STAGE/srv/box/tmp" "$STAGE/srv/box/proc" "$STAGE/srv/box/dev"
-    for probe in m11_escape m11_cred m11_cred_suid; do
+    for probe in m11_escape m11_cred m11_cred_suid m11_net m11_mem; do
         cp "$STAGE/usr/local/bin/$probe" "$STAGE/srv/box/usr/local/bin/$probe"
     done
     chmod 4755 "$STAGE/srv/box/usr/local/bin/m11_cred_suid"
@@ -86,7 +86,7 @@ if [[ -f "$STAGE/usr/local/lib/libm7.so" ]]; then
         python -m lumen_harness.rootfs "$STAGE/usr/local/lib/libm7.so" --rootfs-dir "$STAGE" --no-interp
 fi
 # S1's credential probe and X's X-ray probe are static; T's window probe below is dynamic musl.
-for bin in m11_cred m11_xray; do
+for bin in m11_cred m11_xray m11_net m11_mem; do
     if [[ -f "$STAGE/usr/local/bin/$bin" ]]; then
         PYTHONPATH="$ROOT/tools/harness" uv run --frozen --project "$ROOT" \
             python -m lumen_harness.rootfs "$STAGE/usr/local/bin/$bin" --rootfs-dir "$STAGE" --no-interp

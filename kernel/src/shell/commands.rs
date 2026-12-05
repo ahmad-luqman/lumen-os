@@ -132,8 +132,8 @@ pub static COMMANDS: Table<Run> = Table(&[
     Command {
         name: "sandbox",
         args: &[],
-        usage: "[--uid N] [--gid N] [--caps cap,...] [--root DIR] [--bind SRC:DST[:ro]] -- cmd args...",
-        about: "run a Linux program with bounded capabilities and a unique uid",
+        usage: "[--uid N] [--gid N] [--caps cap,...] [--root DIR] [--bind SRC:DST[:ro]] [--net none|allow=PEERS] [--mem SIZE] -- cmd args...",
+        about: "run a Linux program with bounded capabilities, network peers and memory",
         run: crate::linux::sandbox::command,
     },
     Command {

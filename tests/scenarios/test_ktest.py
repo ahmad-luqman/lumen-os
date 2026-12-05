@@ -25,8 +25,10 @@ KTEST_FIRST = (
 # Poll INFOs: both oom_reservation_failure_polls_for_teardown iterations.
 # Fallbacks: oom_recover_retries_and_falls_back (ring-3) and
 # oom_writable_fault_results (writable); their Dying paths must stay silent.
+# oom_shortage_waits_until_victim_teardown adds one kill while keeping the
+# shortage active through an unrelated teardown notification.
 EXPECTED_OOM_LINES = (
-    (klog.OOM_KILL_WARNING, 8),
+    (klog.OOM_KILL_WARNING, 9),
     (klog.OOM_FALLBACK_WARNING, 1),
     (klog.OOM_WRITABLE_FALLBACK_WARNING, 1),
     (klog.OOM_EXITING_INFO, 2),

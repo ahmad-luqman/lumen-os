@@ -340,3 +340,16 @@ SANDBOX_MOUNT_ROOT = (
     r"INFO  sandbox: sandbox (?P<number>\d+): root (?P<root>[^,]+), "
     r"(?P<binds>\d+) binds, mount ns (?P<namespace>\d+)$"
 )
+
+# S3 peer refusals and budget victim reports describe policy decisions.
+# Admission timing and suppression counts are checked with synthetic host inputs.
+SANDBOX_NET_DENIED = (
+    r"WARN  sandbox: sandbox (?P<number>\d+): denied connect from pid (?P<pid>\d+) "
+    r"\((?P<comm>[^\n]*)\) to (?P<address>[^ ]+):(?P<port>\d+)/(?P<protocol>tcp|udp) "
+    r"\(suppressed (?P<suppressed>\d+)\)$"
+)
+SANDBOX_OOM_KILL = (
+    r"WARN  mm: out of memory in sandbox (?P<number>\d+) \(limit (?P<limit>\d+) kB\): "
+    r"killed pid (?P<victim>\d+) \((?P<comm>[^\n]*)\) rss (?P<kb>\d+) kB, "
+    r"faulting pid (?P<faulter>\d+)$"
+)

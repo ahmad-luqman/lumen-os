@@ -672,6 +672,9 @@ pub fn free_frames() -> usize {
 }
 
 #[cfg(feature = "ktest")]
+pub(super) use checks::LowWaterGuard;
+
+#[cfg(feature = "ktest")]
 mod checks {
     //! Helpers for the in-kernel tests below.
 
@@ -1370,7 +1373,8 @@ crate::ktest!(
         const B: u64 = A + (1 << 21); // a second L1 table in the child
         const RW: Prot = Prot::READ.union(Prot::WRITE);
         drop(alloc::vec![0u8; 64 * 1024]);
-        let parent = Arc::new(AddressSpace::new().map_err(|_| "parent")?);
+        let budget = Arc::new(lumen_proc::budget::MemBudget::new(671, 64));
+        let parent = Arc::new(AddressSpace::new_with_budget(Some(budget.clone())).map_err(|_| "parent")?);
         parent.map_eager_with_bytes(A, P, RW, b"a").map_err(|_| "page a")?;
         parent.map_eager_with_bytes(B, P, RW, b"b").map_err(|_| "page b")?;
         // Warm all heap allocations used by a fork before exhausting frames.
@@ -1406,6 +1410,7 @@ crate::ktest!(
         kassert!(held.is_some());
         kassert_eq!(left, 4);
         kassert_eq!(counts, (1, 1));
+        kassert_eq!(budget.charged(), parent.rss_pages() + parent.table_pages());
         kassert_eq!(free_frames(), before + 4);
         kassert!(!file_vm_leaf(&parent, A).unwrap().writable);
         let _active = UserSpaceGuard::enter(parent.clone());

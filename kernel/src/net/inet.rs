@@ -4,15 +4,18 @@
 //! family/type/protocol match in sock::create_socket; Proto dispatch stays
 //! fixed. Accept constructs children with lumen-net's listener_sizes(id).
 
+use super::namespace::NetNs;
 use super::sock::{RecvDone, RecvIo, SendIo, ShutdownHow, SockKind, SockOps, block_on};
 use super::stack::{NetStack, now};
 use super::virtio_net::VirtioNet;
 use crate::linux::errno;
 use crate::sync::{SleepMutex, SpinLock};
 use crate::vfs::KernelPollHead;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
+use lumen_net::loopback;
+use lumen_net::namespace::{Protocol, StackChoice, choose_stack};
 use lumen_net::{
     BufSizes, Duration, IpAddress, IpEndpoint, NetError, NetOpt, OptQuery, PrepFor, Preps, Readiness, RecvTicket,
     SockId,
@@ -110,8 +113,18 @@ pub struct InetOpts {
     pub datagram: lumen_sockabi::opt::DatagramOptions,
 }
 
-pub struct InetSocket {
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Location {
     id: SockId,
+    choice: Option<StackChoice>,
+}
+
+pub struct InetSocket {
+    location: SpinLock<Location>,
+    route_lock: SleepMutex<()>,
+    namespace: Arc<NetNs>,
+    udp_ephemeral: AtomicBool,
+    weak: Weak<InetSocket>,
     family: Family,
     proto: Proto,
     // Serializes senders across prepare/copy/commit chunks; no user copy under inner.
@@ -123,21 +136,43 @@ pub struct InetSocket {
     released: AtomicBool,
     #[cfg(feature = "ktest")]
     test_readiness: SpinLock<Option<Readiness>>,
+    #[cfg(feature = "ktest")]
+    test_datagram_peer: SpinLock<Option<IpEndpoint>>,
+    #[cfg(feature = "ktest")]
+    old_alive_at_publish: AtomicBool,
+}
+fn transport_family(family: Family) -> Result<lumen_net::Family, u32> {
+    match family {
+        Family::Inet => Ok(lumen_net::Family::V4),
+        Family::Inet6 => Ok(lumen_net::Family::V6),
+        _ => Err(errno::EAFNOSUPPORT),
+    }
 }
 impl InetSocket {
     pub fn new(family: Family, proto: Proto) -> Result<Arc<Self>, u32> {
-        let transport_family = match family {
-            Family::Inet => lumen_net::Family::V4,
-            Family::Inet6 => lumen_net::Family::V6,
-            _ => return Err(errno::EAFNOSUPPORT),
-        };
-        let net = NetStack::try_get().ok_or(errno::ENETDOWN)?;
+        let transport_family = transport_family(family)?;
+        NetStack::try_get().ok_or(errno::ENETDOWN)?;
+        let namespace = super::namespace::current();
+        if matches!(proto, Proto::Icmp(_)) && namespace.policy().is_some() {
+            return Err(errno::EACCES);
+        }
+        let net = namespace.stack();
         let id = net.with(|s| s.open(transport_family, proto.transport())).map_err(net_errno)?;
-        Ok(Self::from_id(id, family, proto, BufSizes::default()))
+        Ok(Self::from_id_with_namespace(id, family, proto, BufSizes::default(), namespace))
     }
+    #[cfg(feature = "ktest")]
     pub(super) fn from_id(id: SockId, family: Family, proto: Proto, sizes: BufSizes) -> Arc<Self> {
+        Self::from_id_with_namespace(id, family, proto, sizes, super::namespace::current())
+    }
+    fn from_id_with_namespace(
+        id: SockId,
+        family: Family,
+        proto: Proto,
+        sizes: BufSizes,
+        namespace: Arc<NetNs>,
+    ) -> Arc<Self> {
         let (sndbuf, rcvbuf) = proto.default_reported_bufs();
-        Self::from_id_with_opts(
+        Self::from_id_in(
             id,
             family,
             proto,
@@ -158,11 +193,24 @@ impl InetSocket {
                 ip_ttl: 64,
                 datagram: lumen_sockabi::opt::DatagramOptions::default(),
             },
+            namespace,
+            None,
         )
     }
-    pub(super) fn from_id_with_opts(id: SockId, family: Family, proto: Proto, opts: InetOpts) -> Arc<Self> {
-        let sock = Arc::new(Self {
-            id,
+    pub(super) fn from_id_in(
+        id: SockId,
+        family: Family,
+        proto: Proto,
+        opts: InetOpts,
+        namespace: Arc<NetNs>,
+        choice: Option<StackChoice>,
+    ) -> Arc<Self> {
+        let sock = Arc::new_cyclic(|weak| Self {
+            location: SpinLock::new(Location { id, choice }),
+            route_lock: SleepMutex::new(()),
+            namespace,
+            udp_ephemeral: AtomicBool::new(false),
+            weak: weak.clone(),
             family,
             proto,
             send_lock: SleepMutex::new(()),
@@ -172,12 +220,122 @@ impl InetSocket {
             released: AtomicBool::new(false),
             #[cfg(feature = "ktest")]
             test_readiness: SpinLock::new(None),
+            #[cfg(feature = "ktest")]
+            test_datagram_peer: SpinLock::new(None),
+            #[cfg(feature = "ktest")]
+            old_alive_at_publish: AtomicBool::new(false),
         });
-        NetStack::get().register(id, &sock);
+        sock.net().register(id, &sock);
         sock
     }
     pub fn id(&self) -> SockId {
-        self.id
+        self.location.lock().id
+    }
+    pub(super) fn net(&self) -> &NetStack {
+        let choice = self.location.lock().choice;
+        self.stack_for(choice)
+    }
+    fn stack_for(&self, choice: Option<StackChoice>) -> &NetStack {
+        if choice == Some(StackChoice::Uplink) { NetStack::get() } else { self.namespace.stack() }
+    }
+    pub(super) fn accepted(&self, id: SockId, proto: Proto, opts: InetOpts) -> Arc<Self> {
+        let choice = self.location.lock().choice;
+        Self::from_id_in(id, self.family, proto, opts, self.namespace.clone(), choice)
+    }
+    fn protocol(&self) -> Protocol {
+        // ICMP cannot use an uplink; its policy protocol is unreachable.
+        if matches!(self.proto, Proto::Tcp(_)) { Protocol::Tcp } else { Protocol::Udp }
+    }
+    fn select(&self, addr: Option<IpAddress>) -> Result<(), u32> {
+        self.select_route(addr)
+    }
+    fn select_route(&self, addr: Option<IpAddress>) -> Result<(), u32> {
+        let _route = self.route_lock.lock();
+        let old = *self.location.lock();
+        let ephemeral = self.udp_ephemeral.load(Ordering::Acquire);
+        let rehome = ephemeral
+            && old.choice == Some(StackChoice::Own)
+            && addr.is_some_and(|a| !a.is_unspecified() && !loopback(a));
+        let choice = choose_stack(
+            if rehome { None } else { old.choice },
+            self.namespace.is_initial(),
+            self.namespace.policy().is_some(),
+            addr,
+        )
+        .map_err(net_errno)?;
+        if choice == StackChoice::Uplink && matches!(self.proto, Proto::Icmp(_)) {
+            return Err(errno::EACCES);
+        }
+        if old.choice.is_some() && !rehome {
+            return Ok(());
+        }
+        if choice != StackChoice::Uplink {
+            self.location.lock().choice = Some(choice);
+            return Ok(());
+        }
+        let own = self.namespace.stack();
+        let state = own
+            .with(|s| if rehome { s.udp_rehome_state(old.id) } else { s.unbound_state(old.id) })
+            .map_err(net_errno)?;
+        let boot = NetStack::get();
+        let id = boot
+            .with(|s| {
+                let id = s.open(transport_family(self.family).expect("inet family"), self.proto.transport())?;
+                s.install_unbound_state(id, state).expect("fresh slot");
+                if let Err(error) = s.restrict_to_eth(id, addr.expect("uplink destination")) {
+                    s.close(id, false, now());
+                    return Err(error);
+                }
+                Ok(id)
+            })
+            .map_err(net_errno)?;
+        *self.location.lock() = Location { id, choice: Some(choice) };
+        self.udp_ephemeral.store(false, Ordering::Release);
+        boot.register(id, &self.weak.upgrade().expect("live socket"));
+        #[cfg(feature = "ktest")]
+        self.old_alive_at_publish.store(own.with(|s| s.contains(old.id)), Ordering::Relaxed);
+        own.unregister(old.id);
+        own.with(|s| s.close(old.id, false, now()));
+        Ok(())
+    }
+    /// Called under `with`'s route lock. A failed bind never publishes a
+    /// stack choice; an explicit private bind can only use its own stack.
+    pub(super) fn bind_commit(
+        &self,
+        stack: &mut lumen_net::Stack<VirtioNet>,
+        id: SockId,
+        req: lumen_net::BindReq,
+        preps: Preps<'_>,
+    ) -> Result<(), NetError> {
+        let old = *self.location.lock();
+        if old.choice == Some(StackChoice::Uplink) {
+            return Err(NetError::Inval);
+        }
+        let choice = choose_stack(old.choice, self.namespace.is_initial(), false, req.addr)?;
+        stack.bind(id, req, preps, now())?;
+        self.location.lock().choice = Some(choice);
+        self.udp_ephemeral.store(
+            matches!(self.proto, Proto::Udp) && req.addr.is_none_or(|a| a.is_unspecified()) && req.port == 0,
+            Ordering::Release,
+        );
+        Ok(())
+    }
+
+    pub(super) fn check_destination(&self, ep: IpEndpoint) -> Result<(), u32> {
+        self.namespace.check_peer(ep, self.protocol())?;
+        // Invalid destinations retain the stack's errno and cannot migrate.
+        if lumen_net::canonical(ep.addr).is_unspecified() || (ep.port == 0 && !matches!(self.proto, Proto::Icmp(_))) {
+            return Ok(());
+        }
+        self.select(Some(ep.addr))
+    }
+    fn policy_endpoint(&self, addr: &SockAddr) -> Result<IpEndpoint, u32> {
+        // Linux's dual-stack UDP accepts a plain AF_INET destination too.
+        if matches!(self.proto, Proto::Udp) && self.family == Family::Inet6 && matches!(addr, SockAddr::Inet(_)) {
+            endpoint(Family::Inet, addr)
+        } else {
+            endpoint(self.family, addr)
+        }
     }
     #[cfg(feature = "ktest")]
     pub(super) fn proto(&self) -> &Proto {
@@ -193,18 +351,38 @@ impl InetSocket {
     /// polled here (`send_datagram` and `release` run bounded loopback passes after
     /// releasing `send_lock` and `inner`); changed events stay listed in
     /// `Stack::dirty` for the net thread or an inline loopback drain.
-    /// Never drop an InetSocket or call from_id inside this closure.
+    /// Never drop an InetSocket or call from_id_in inside this closure.
+    /// This takes the sleeping route lock; poll callbacks must use query().
     pub fn with<R>(&self, f: impl FnOnce(&mut lumen_net::Stack<VirtioNet>, SockId) -> R) -> R {
-        let net = NetStack::get();
-        let result = net.with(|stack| f(stack, self.id));
+        let route = self.route_lock.lock();
+        let net = self.net();
+        let result = net.with(|stack| f(stack, self.id()));
+        drop(route);
         self.notify();
         net.kick();
         result
     }
     /// Reads stack state without notifying or kicking the worker.
-    /// Never drop an InetSocket or call from_id inside this closure.
+    /// Never drop an InetSocket or call from_id_in/accepted inside this closure.
     pub fn query<R>(&self, f: impl FnOnce(&lumen_net::Stack<VirtioNet>, SockId) -> R) -> R {
-        NetStack::get().with(|stack| f(stack, self.id))
+        let location = *self.location.lock();
+        self.query_from(location, f)
+    }
+    fn query_from<R>(&self, mut location: Location, f: impl FnOnce(&lumen_net::Stack<VirtioNet>, SockId) -> R) -> R {
+        // A snapshot taken just before migration may wait for the old stack.
+        // Revalidate under 9b before reading its slot; never sleep on route_lock.
+        let mut f = Some(f);
+        loop {
+            if let Some(result) = self.stack_for(location.choice).with(|stack| {
+                if *self.location.lock() != location {
+                    return None;
+                }
+                Some(f.take().expect("query called once")(stack, location.id))
+            }) {
+                return result;
+            }
+            location = *self.location.lock();
+        }
     }
     /// Event hints include every possibly changed direction; poll reads the
     /// actual level again. Never called under the stack lock.
@@ -506,6 +684,9 @@ impl Pollable for InetSocket {
     }
 }
 impl SockOps for InetSocket {
+    fn net_namespace(&self) -> Arc<super::namespace::NetNs> {
+        self.namespace.clone()
+    }
     fn family(&self) -> Family {
         self.family
     }
@@ -524,7 +705,12 @@ impl SockOps for InetSocket {
     }
     fn bind(&self, addr: &SockAddr) -> Result<(), u32> {
         let ep = endpoint(self.family(), addr)?;
-        if !ep.addr.is_unspecified() && !self.with(|s, _| s.local(ep.addr)) {
+        if self.location.lock().choice == Some(StackChoice::Uplink) {
+            return Err(errno::EINVAL);
+        }
+        let usable =
+            self.namespace.stack().with(|s| s.local(ep.addr)) && (self.namespace.is_initial() || loopback(ep.addr));
+        if !ep.addr.is_unspecified() && !usable {
             return Err(errno::EADDRNOTAVAIL);
         }
         let port = match addr {
@@ -546,6 +732,16 @@ impl SockOps for InetSocket {
         }
     }
     fn listen(&self, backlog: i32) -> Result<(), u32> {
+        // Defence in depth: a listener is never reachable from the uplink.
+        if self.namespace.policy().is_some() && matches!(self.proto, Proto::Tcp(_)) {
+            let ep = self.query(|s, id| s.local_endpoint(id));
+            if ep.is_none_or(|ep| !loopback(ep.addr)) {
+                return Err(errno::EACCES);
+            }
+        }
+        if self.location.lock().choice.is_none() {
+            self.select(None)?;
+        }
         match &self.proto {
             Proto::Tcp(_) => super::tcp::listen(self, backlog),
             Proto::Udp => super::udp::listen(self, backlog),
@@ -560,11 +756,24 @@ impl SockOps for InetSocket {
         }
     }
     fn connect(&self, addr: &SockAddr, nonblock: bool) -> Result<(), u32> {
-        match &self.proto {
+        if matches!(self.proto, Proto::Tcp(_)) && self.query(|s, id| s.connect_is_complete(id)) {
+            return Err(errno::EISCONN);
+        }
+        if matches!(self.proto, Proto::Tcp(_)) && self.query(|s, id| s.connect_in_progress(id)) {
+            return Err(errno::EALREADY);
+        }
+        if !self.namespace.is_initial() {
+            self.check_destination(self.policy_endpoint(addr)?)?;
+        }
+        let result = match &self.proto {
             Proto::Tcp(_) => super::tcp::connect(self, addr, nonblock),
             Proto::Udp => super::udp::connect(self, addr, nonblock),
             Proto::Icmp(state) => state.connect(self, addr, nonblock),
+        };
+        if result.is_ok() {
+            self.udp_ephemeral.store(false, Ordering::Release);
         }
+        result
     }
     fn disconnect(&self) -> Result<(), u32> {
         match &self.proto {
@@ -636,10 +845,11 @@ impl SockOps for InetSocket {
     }
     fn release(&self) {
         if !self.released.swap(true, Ordering::AcqRel) {
-            let net = NetStack::get();
-            net.flush_abortive_close(self.id);
-            net.with(|s| s.close(self.id, false, now()));
-            net.unregister(self.id);
+            let net = self.net();
+            let id = self.id();
+            net.flush_abortive_close(id);
+            net.with(|s| s.close(id, false, now()));
+            net.unregister(id);
             self.notify();
             net.kick();
         }
@@ -863,8 +1073,17 @@ pub(super) fn send_datagram(
     inline_loopback: bool,
 ) -> Result<usize, u32> {
     let dl = deadline(socket.opts().lock().sndtimeo);
+    let mut checked_peer = None;
     loop {
         let send = socket.send_lock.lock();
+        let peer = to.or_else(|| socket.query(|s, id| s.remote_endpoint(id)));
+        if let Some(peer) = peer.filter(|peer| Some(*peer) != checked_peer) {
+            socket.check_destination(peer)?;
+            checked_peer = Some(peer);
+        }
+        // Check once for this destination. A concurrent UDP connect may
+        // change the peer across a blocking wait and needs a fresh check;
+        // disconnect must still make an unnamed send return EDESTADDRREQ.
         let result = prepared_datagram(
             socket,
             |s, id| s.preps_needed(id, PrepFor::Send(to)),
@@ -876,8 +1095,10 @@ pub(super) fn send_datagram(
         drop(send);
         match result {
             Ok((n, is_lo)) => {
+                // A successful local send fixes the socket to its own stack.
+                socket.udp_ephemeral.store(false, Ordering::Release);
                 if is_lo && inline_loopback {
-                    NetStack::get().poll_loopback_inline(socket.id());
+                    socket.net().poll_loopback_inline(socket.id());
                 }
                 return Ok(n);
             }
@@ -905,7 +1126,8 @@ enum RecvHead {
 /// pending `SO_ERROR` first (Linux v6.12 `net/ipv4/udp.c` `__skb_recv_udp`),
 /// stages outside `NetStack::inner`, retries `StaleTicket` from
 /// `datagram_len`, copies to user memory outside the stack lock, and waits
-/// without holding `recv_lock`.
+/// without holding `recv_lock`. Denied peers are discarded here; before recv,
+/// FIONREAD and poll may expose the length/readiness of a denied queued datagram.
 pub(super) fn recv_datagram(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<RecvDone, u32> {
     if io.flags & MSG_ERRQUEUE != 0 {
         return Err(errno::EAGAIN);
@@ -949,6 +1171,24 @@ pub(super) fn recv_datagram(socket: &InetSocket, io: &mut RecvIo<'_>) -> Result<
                     Err(NetError::StaleTicket) => continue,
                     other => other.map_err(net_errno)?,
                 };
+                // The ktest supplies external source metadata on real queued
+                // loopback datagrams; guestfwd itself cannot carry UDP.
+                #[cfg(feature = "ktest")]
+                let received = {
+                    let mut received = received;
+                    if let Some(peer) = *socket.test_datagram_peer.lock() {
+                        received.from = Some(peer);
+                    }
+                    received
+                };
+                let choice = socket.location.lock().choice;
+                if received.from.is_some_and(|peer| !socket.namespace.allows(peer, socket.protocol(), choice)) {
+                    // PEEK must also discard forbidden datagrams, or the head never advances.
+                    if io.flags & MSG_PEEK != 0 {
+                        let _ = socket.with(|s, id| s.consume(id, ticket));
+                    }
+                    continue;
+                }
                 let copied = io.iov.copy_to_user(0, &data[..received.copied])?;
                 let (v4, v6) = socket.opts.lock().datagram.receive();
                 return Ok(RecvDone {
@@ -1425,5 +1665,434 @@ crate::ktest!(
         })?;
         super::stack::resources_return_to((0, 0));
         res
+    }
+);
+
+crate::ktest!(
+    fn network_namespace_udp_policy_and_fixed_stack() {
+        use crate::{kassert, kassert_eq};
+        crate::linux::process::in_test_process(|_| {
+            let p = crate::linux::process::current_process();
+            let old = p.net_namespace();
+            let policy = "10.0.2.100:7/udp".parse::<lumen_net::namespace::NetPolicy>().map_err(|_| "policy")?;
+            let private = NetNs::new(0, Some(Arc::new(policy))).map_err(|_| "namespace")?;
+            p.install_net_namespace(private.clone());
+            let socket = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "socket")?;
+            let allowed = IpEndpoint::new(lumen_net::IpAddress::v4(10, 0, 2, 100), 7);
+            let denied = IpEndpoint::new(allowed.addr, 80);
+            kassert_eq!(send_datagram(&socket, b"blocked", Some(denied), true, 0, false), Err(errno::EACCES));
+            kassert!(socket.location.lock().choice.is_none());
+            socket.check_destination(allowed).map_err(|_| "allowed")?;
+            kassert_eq!(socket.location.lock().choice, Some(StackChoice::Uplink));
+            kassert_eq!(
+                socket.check_destination(IpEndpoint::new(lumen_net::IpAddress::v4(127, 0, 0, 1), 7)),
+                Err(errno::ENETUNREACH)
+            );
+            p.install_net_namespace(old);
+            kassert_eq!(send_datagram(&socket, b"blocked", Some(denied), true, 0, false), Err(errno::EACCES));
+            kassert_eq!(socket.net_namespace().id(), private.id());
+            socket.release();
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn network_namespace_udp_receive_drops_denied_peek_and_keeps_allowed_data() {
+        use super::sock::{UserIovec, UserSpan};
+        use crate::kassert_eq;
+        use crate::linux::process;
+        use core::net::{Ipv4Addr, SocketAddrV4};
+        process::in_test_process(|_| {
+            let p = process::current_process();
+            let original = p.net_namespace();
+            let policy = "10.0.2.100:7/udp".parse::<lumen_net::namespace::NetPolicy>().map_err(|_| "policy")?;
+            p.install_net_namespace(NetNs::new(0, Some(Arc::new(policy))).map_err(|_| "namespace")?);
+            let receiver = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "receiver")?;
+            let sender = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "sender")?;
+            receiver.bind(&SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))).map_err(|_| "bind")?;
+            let destination =
+                endpoint(Family::Inet, &receiver.local_name().map_err(|_| "local name")?).map_err(|_| "endpoint")?;
+            let spans = [UserSpan { base: process::KTEST_USER_VA, len: 8 }];
+            let denied = IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 80);
+            *receiver.test_datagram_peer.lock() = Some(denied);
+            kassert_eq!(send_datagram(&sender, b"deny", Some(destination), true, 0, true), Ok(4));
+            let mut io = RecvIo { iov: UserIovec::new(&spans), flags: MSG_PEEK, nonblock: true };
+            kassert_eq!(receiver.recv(&mut io).map(|done| done.bytes), Err(errno::EAGAIN));
+            kassert_eq!(receiver.query(|s, id| s.datagram_len(id)), Err(NetError::WouldBlock));
+            *receiver.test_datagram_peer.lock() = Some(IpEndpoint::new(denied.addr, 7));
+            kassert_eq!(send_datagram(&sender, b"pass", Some(destination), true, 0, true), Ok(4));
+            let mut io = RecvIo { iov: UserIovec::new(&spans), flags: 0, nonblock: true };
+            let done = receiver.recv(&mut io).map_err(|_| "allowed receive")?;
+            kassert_eq!(done.bytes, 4);
+            let mut bytes = [0; 4];
+            crate::user::copy_from_user(&mut bytes, process::KTEST_USER_VA).map_err(|_| "payload")?;
+            kassert_eq!(&bytes, b"pass");
+            receiver.release();
+            sender.release();
+            p.install_net_namespace(original);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn network_namespace_bind_cannot_claim_boot_ports() {
+        use crate::{kassert, kassert_eq};
+        use core::net::{Ipv4Addr, SocketAddrV4};
+        crate::linux::process::in_test_process(|_| {
+            let p = crate::linux::process::current_process();
+            let boot = p.net_namespace();
+            for uplink in [false, true] {
+                let policy = uplink.then(|| Arc::new("10.0.2.0/24:1-65535".parse().unwrap()));
+                p.install_net_namespace(NetNs::new(0, policy).map_err(|_| "namespace")?);
+                for proto in [Proto::Udp, Proto::tcp()] {
+                    let tcp = matches!(proto, Proto::Tcp(_));
+                    let socket = InetSocket::new(Family::Inet, proto).map_err(|_| "private socket")?;
+                    let addr = SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 15), 50657));
+                    kassert_eq!(socket.bind(&addr), Err(errno::EADDRNOTAVAIL));
+                    kassert!(socket.location.lock().choice.is_none());
+                    let private = p.net_namespace();
+                    p.install_net_namespace(boot.clone());
+                    let other = InetSocket::new(Family::Inet, if tcp { Proto::tcp() } else { Proto::Udp })
+                        .map_err(|_| "boot socket")?;
+                    other.bind(&addr).map_err(|_| "boot port remains free")?;
+                    other.release();
+                    p.install_net_namespace(private);
+                    socket
+                        .bind(&SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)))
+                        .map_err(|_| "loopback after refusal")?;
+                    kassert_eq!(socket.location.lock().choice, Some(StackChoice::Own));
+                    socket.release();
+                }
+            }
+            p.install_net_namespace(boot);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn network_namespace_uplink_excludes_boot_loopback() {
+        use super::sock::{UserIovec, UserSpan};
+        use crate::{kassert, kassert_eq};
+        crate::linux::process::in_test_process(|_| {
+            let p = crate::linux::process::current_process();
+            let boot = p.net_namespace();
+            let sender = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "boot sender")?;
+            p.install_net_namespace(
+                NetNs::new(0, Some(Arc::new("10.0.2.100:7/udp".parse().unwrap()))).map_err(|_| "namespace")?,
+            );
+            let receiver = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "receiver")?;
+            let peer = IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 7);
+            namespace_test_peer_arp();
+            kassert_eq!(send_datagram(&receiver, b"query", Some(peer), true, 0, true), Ok(5));
+            let local = receiver.query(|s, id| s.local_endpoint(id)).ok_or("local")?;
+            kassert!(!loopback(local.addr) && !local.addr.is_unspecified());
+            let loopback = IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), local.port);
+            kassert!(!receiver.namespace.allows(loopback, Protocol::Udp, Some(StackChoice::Uplink)));
+            kassert_eq!(send_datagram(&sender, b"spoof", Some(loopback), true, 0, true), Ok(5));
+            kassert_eq!(fionread_datagram(&receiver), Ok(0));
+            let spans = [UserSpan { base: crate::linux::process::KTEST_USER_VA, len: 8 }];
+            let mut io = RecvIo { iov: UserIovec::new(&spans), flags: 0, nonblock: true };
+            kassert_eq!(receiver.recv(&mut io).map(|r| r.bytes), Err(errno::EAGAIN));
+            receiver.release();
+            sender.release();
+            p.install_net_namespace(boot);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn network_namespace_listen_icmp_interfaces_and_accepted_traffic() {
+        use super::tcp::ktest_support::{connected, linger_zero, listener, recv};
+        use crate::{kassert, kassert_eq};
+        use core::net::{Ipv4Addr, SocketAddrV4};
+        crate::linux::process::in_test_process(|_| {
+            let p = crate::linux::process::current_process();
+            let ns = NetNs::new(0, Some(Arc::new("10.0.2.100:7".parse().unwrap()))).map_err(|_| "namespace")?;
+            p.install_net_namespace(ns.clone());
+            let socket = InetSocket::new(Family::Inet, Proto::tcp()).map_err(|_| "socket")?;
+            socket.bind(&SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))).map_err(|_| "bind")?;
+            kassert_eq!(socket.listen(1), Err(errno::EACCES));
+            socket.release();
+            kassert_eq!(
+                InetSocket::new(Family::Inet, Proto::Icmp(IcmpState::new(super::icmp::IcmpKind::Ping))).err(),
+                Some(errno::EACCES)
+            );
+            let udp = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "udp")?;
+            udp.check_destination(IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 7)).map_err(|_| "uplink")?;
+            let va = crate::linux::process::KTEST_USER_VA;
+            let mut ifreq = [0; crate::linux::ifreq::IFREQ_LEN];
+            ifreq[..4].copy_from_slice(b"eth0");
+            crate::user::copy_to_user(va, &ifreq).map_err(|_| "ifreq")?;
+            kassert_eq!(
+                super::stack::netdev_ioctl(crate::linux::ioctl::SIOCGIFINDEX, Family::Inet, va, &udp.net_namespace()),
+                Err(errno::ENODEV)
+            );
+            udp.release();
+            let (listen, addr) = listener(false, 1)?;
+            let (client, accepted) = connected(&listen, &addr, false)?;
+            kassert!(Arc::ptr_eq(&accepted.net_namespace(), &ns));
+            kassert_eq!(
+                client.connect(&SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 100), 80)), true),
+                Err(errno::EISCONN)
+            );
+            let mut io = SendIo::kernel(b"x", false);
+            io.to = Some(SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 100), 80)));
+            io.named = true;
+            kassert_eq!(client.send(&mut io), Ok(1));
+            let mut byte = [0];
+            kassert_eq!(recv(&accepted, va, &mut byte, 0, false), Ok(1));
+            kassert_eq!(byte, *b"x");
+            linger_zero(&client)?;
+            linger_zero(&accepted)?;
+            client.release();
+            accepted.release();
+            listen.release();
+            let widening = NetNs::new(0, None).map_err(|_| "unlinked namespace")?;
+            p.install_net_namespace(widening.clone());
+            let ping = InetSocket::new(Family::Inet, Proto::Icmp(IcmpState::new(super::icmp::IcmpKind::Ping)))
+                .map_err(|_| "private ping")?;
+            widening.widen(Arc::new("10.0.2.100:7".parse().unwrap())).map_err(|_| "add uplink")?;
+            kassert_eq!(ping.select(Some(IpAddress::v4(10, 0, 2, 100))), Err(errno::EACCES));
+            ping.release();
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn network_namespace_udp_ephemeral_rehomes_and_receives_reply() {
+        use super::sock::{UserIovec, UserSpan};
+        use crate::{kassert, kassert_eq};
+        use core::net::{Ipv4Addr, SocketAddrV4};
+        crate::linux::process::in_test_process(|_| {
+            let p = crate::linux::process::current_process();
+            let boot = p.net_namespace();
+            let peer = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "peer")?;
+            peer.bind(&SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::new(10, 0, 2, 15), 42000)))
+                .map_err(|_| "peer bind")?;
+            let target = IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 42000);
+            let ns = NetNs::new(0, Some(Arc::new("10.0.2.100:42000/udp".parse().unwrap()))).map_err(|_| "namespace")?;
+            ns.stack().set_local_port_range(42000, 42000).map_err(|_| "range")?;
+            p.install_net_namespace(ns);
+            for (family, connect) in [(Family::Inet, false), (Family::Inet, true), (Family::Inet6, true)] {
+                let receiver = InetSocket::new(family, Proto::Udp).map_err(|_| "receiver")?;
+                receiver
+                    .bind(&if family == Family::Inet {
+                        SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 0))
+                    } else {
+                        SockAddr::Inet6 { addr: core::net::Ipv6Addr::UNSPECIFIED, port: 0, flowinfo: 0, scope_id: 0 }
+                    })
+                    .map_err(|_| "wildcard bind")?;
+                let old = *receiver.location.lock();
+                namespace_test_peer_arp();
+                kassert_eq!(receiver.query(|s, id| s.local_endpoint(id)).ok_or("old local")?.port, 42000);
+                if connect {
+                    receiver.connect(&address(family, target), true).map_err(|_| "ephemeral connect")?;
+                } else {
+                    kassert_eq!(send_datagram(&receiver, b"query", Some(target), true, 0, true), Ok(5));
+                }
+                let new = *receiver.location.lock();
+                kassert_eq!(new.choice, Some(StackChoice::Uplink));
+                kassert!(!receiver.namespace.stack().with(|s| s.contains(old.id)));
+                kassert!(receiver.old_alive_at_publish.load(Ordering::Relaxed));
+                let readiness = receiver.query_from(old, |s, id| s.readiness(id));
+                kassert!(!readiness.hup && !readiness.error);
+                let local = receiver.query(|s, id| s.local_endpoint(id)).ok_or("new local")?;
+                kassert!(local.port != 42000);
+                let va = crate::linux::process::KTEST_USER_VA;
+                let spans = [UserSpan { base: va, len: 8 }];
+                // The boot stack does not hairpin its Ethernet address. Feed a
+                // real reply packet through Ethernet ingress, without a host
+                // service or a receive that could hang on missing traffic.
+                use lumen_net::NetDevice;
+                use smoltcp::wire::{
+                    EthernetAddress, EthernetFrame, EthernetProtocol, IpProtocol, Ipv4Packet, UdpPacket,
+                };
+                receiver.net().with(|stack| {
+                    let device = stack.device_mut().expect("Ethernet");
+                    let mut bytes = [0u8; 14 + 20 + 8 + 5];
+                    let mut eth = EthernetFrame::new_unchecked(&mut bytes[..]);
+                    eth.set_dst_addr(EthernetAddress(device.info().mac));
+                    eth.set_src_addr(EthernetAddress([2, 0, 0, 0, 0, 2]));
+                    eth.set_ethertype(EthernetProtocol::Ipv4);
+                    let mut ip = Ipv4Packet::new_unchecked(eth.payload_mut());
+                    ip.set_version(4);
+                    ip.set_header_len(20);
+                    ip.set_total_len(33);
+                    ip.set_hop_limit(64);
+                    ip.set_next_header(IpProtocol::Udp);
+                    ip.set_src_addr(Ipv4Addr::new(10, 0, 2, 100));
+                    ip.set_dst_addr(Ipv4Addr::new(10, 0, 2, 15));
+                    ip.fill_checksum();
+                    let mut udp = UdpPacket::new_unchecked(ip.payload_mut());
+                    udp.set_src_port(target.port);
+                    udp.set_dst_port(local.port);
+                    udp.set_len(13);
+                    udp.payload_mut().copy_from_slice(b"reply");
+                    udp.fill_checksum(&target.addr, &lumen_net::canonical(local.addr));
+                    device.inject_frame(&bytes);
+                    let _ = stack.poll_round(now());
+                });
+                let mut io = RecvIo { iov: UserIovec::new(&spans), flags: 0, nonblock: true };
+                kassert_eq!(receiver.recv(&mut io).map(|r| r.bytes), Ok(5));
+                let mut bytes = [0; 5];
+                crate::user::copy_from_user(&mut bytes, va).map_err(|_| "reply bytes")?;
+                kassert_eq!(&bytes, b"reply");
+                receiver.release();
+            }
+            let fixed = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "fixed")?;
+            fixed.bind(&SockAddr::Inet(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 5000))).map_err(|_| "fixed bind")?;
+            kassert_eq!(send_datagram(&fixed, b"no", Some(target), true, 0, true), Err(errno::ENETUNREACH));
+            fixed.release();
+            peer.release();
+            p.install_net_namespace(boot);
+            Ok(())
+        })?
+    }
+);
+
+/// Resolve the synthetic peer before sending, so the test leaves no UDP TX
+/// orphan waiting for ARP after close. The packet uses normal Ethernet ingress.
+#[cfg(feature = "ktest")]
+fn namespace_test_peer_arp() {
+    use lumen_net::NetDevice;
+    use smoltcp::wire::{ArpOperation, ArpPacket, ArpRepr, EthernetAddress, EthernetFrame, EthernetProtocol};
+    NetStack::get().with(|stack| {
+        let device = stack.device_mut().expect("Ethernet");
+        let mut arp = [0u8; 42];
+        let mut eth = EthernetFrame::new_unchecked(&mut arp[..]);
+        eth.set_dst_addr(EthernetAddress(device.info().mac));
+        eth.set_src_addr(EthernetAddress([2, 0, 0, 0, 0, 2]));
+        eth.set_ethertype(EthernetProtocol::Arp);
+        ArpRepr::EthernetIpv4 {
+            operation: ArpOperation::Reply,
+            source_hardware_addr: EthernetAddress([2, 0, 0, 0, 0, 2]),
+            source_protocol_addr: core::net::Ipv4Addr::new(10, 0, 2, 100),
+            target_hardware_addr: EthernetAddress(device.info().mac),
+            target_protocol_addr: core::net::Ipv4Addr::new(10, 0, 2, 15),
+        }
+        .emit(&mut ArpPacket::new_unchecked(eth.payload_mut()));
+        device.inject_frame(&arp);
+        let _ = stack.poll_round(now());
+    });
+}
+
+crate::ktest!(
+    fn network_namespace_udp_rehome_failures_preserve_eligibility() {
+        use crate::{kassert, kassert_eq};
+        crate::linux::process::in_test_process(|_| {
+            let p = crate::linux::process::current_process();
+            let boot = p.net_namespace();
+            let ns = NetNs::new(0, Some(Arc::new("10.0.2.100:42000/udp".parse().unwrap()))).map_err(|_| "namespace")?;
+            p.install_net_namespace(ns);
+            let target = IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 42000);
+            let local = IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 42001);
+            namespace_test_peer_arp();
+            for mode in [0, 1, 2, 3] {
+                let socket = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "socket")?;
+                socket
+                    .bind(&address(Family::Inet, IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), 0)))
+                    .map_err(|_| "bind")?;
+                let old = *socket.location.lock();
+                match mode {
+                    0 => {
+                        socket.connect(&address(Family::Inet, local), true).map_err(|_| "local connect")?;
+                    }
+                    1 => {
+                        kassert_eq!(send_datagram(&socket, b"x", Some(local), true, 0, true), Ok(1));
+                    }
+                    2 => {
+                        kassert_eq!(
+                            socket.connect(&address(Family::Inet, IpEndpoint::new(target.addr, 80)), true),
+                            Err(errno::EACCES)
+                        );
+                    }
+                    _ => {
+                        // Exhaust only boot bookkeeping slots, not frames or heap.
+                        let mut held = Vec::new();
+                        while let Ok(id) =
+                            NetStack::get().with(|s| s.open(lumen_net::Family::V4, lumen_net::Proto::Udp))
+                        {
+                            held.push(id);
+                        }
+                        let failed = send_datagram(&socket, b"x", Some(target), true, 0, true);
+                        let released = held.len();
+                        for id in held {
+                            NetStack::get().with(|s| s.close(id, false, now()));
+                        }
+                        NetStack::get().kick();
+                        // Slot reuse follows notification retirement, not close.
+                        while NetStack::get().with(|s| s.free_socket_slots()) < released {
+                            crate::sched::yield_now();
+                        }
+                        kassert_eq!(failed, Err(errno::ENOBUFS));
+                        kassert!(*socket.location.lock() == old);
+                    }
+                }
+                if mode < 2 {
+                    kassert_eq!(send_datagram(&socket, b"x", Some(target), true, 0, true), Err(errno::ENETUNREACH));
+                    kassert!(*socket.location.lock() == old);
+                } else {
+                    kassert!(socket.udp_ephemeral.load(Ordering::Acquire));
+                    kassert_eq!(send_datagram(&socket, b"x", Some(target), true, 0, true), Ok(1));
+                    kassert_eq!(socket.location.lock().choice, Some(StackChoice::Uplink));
+                    kassert!(!socket.udp_ephemeral.load(Ordering::Acquire));
+                }
+                socket.release();
+            }
+            p.install_net_namespace(boot);
+            Ok(())
+        })?
+    }
+);
+crate::ktest!(
+    fn network_namespace_invalid_destinations_keep_stack_errno() {
+        use crate::kassert_eq;
+        crate::linux::process::in_test_process(|_| {
+            let p = crate::linux::process::current_process();
+            let boot = p.net_namespace();
+            let ns = NetNs::new(0, Some(Arc::new("10.0.2.100:42000".parse().unwrap()))).map_err(|_| "namespace")?;
+            p.install_net_namespace(ns);
+            for (ep, error) in [
+                (IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), 7), errno::EADDRNOTAVAIL),
+                (IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 0), errno::EINVAL),
+            ] {
+                let socket = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "socket")?;
+                kassert_eq!(socket.connect(&address(Family::Inet, ep), true), Err(error));
+                kassert_eq!(send_datagram(&socket, b"x", Some(ep), true, 0, true), Err(error));
+                socket.release();
+            }
+            namespace_test_peer_arp();
+            let socket = InetSocket::new(Family::Inet, Proto::Udp).map_err(|_| "socket")?;
+            socket
+                .connect(&address(Family::Inet, IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 42000)), true)
+                .map_err(|_| "connect")?;
+            kassert_eq!(
+                socket.bind(&address(Family::Inet, IpEndpoint::new(IpAddress::v4(0, 0, 0, 0), 0))),
+                Err(errno::EINVAL)
+            );
+            socket.release();
+            {
+                // Pause by acknowledgement, so SYN-SENT cannot time out or
+                // receive a reply between the two calls on a stalled host.
+                let _worker = super::stack::PausedWorker::new();
+                let tcp = InetSocket::new(Family::Inet, Proto::tcp()).map_err(|_| "tcp")?;
+                kassert_eq!(
+                    tcp.connect(&address(Family::Inet, IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 42000)), true),
+                    Err(errno::EINPROGRESS)
+                );
+                kassert_eq!(
+                    tcp.connect(&address(Family::Inet, IpEndpoint::new(IpAddress::v4(10, 0, 2, 100), 80)), true),
+                    Err(errno::EALREADY)
+                );
+                tcp.release();
+            }
+            p.install_net_namespace(boot);
+            Ok(())
+        })?
     }
 );

@@ -493,7 +493,8 @@ fn ioctl(fd: Fd, cmd: u32, arg: u64) -> Result<u64, u32> {
         | ioctl::SIOCGIFINDEX
             if file.sock().is_some() =>
         {
-            crate::net::stack::netdev_ioctl(cmd, file.sock().unwrap().family(), arg)
+            let sock = file.sock().unwrap();
+            crate::net::stack::netdev_ioctl(cmd, sock.family(), arg, &sock.net_namespace())
         }
         _ if file.inode().is_tty() => tty_ioctl(cmd, arg),
         _ => Err(errno::ENOTTY),

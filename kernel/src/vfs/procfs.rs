@@ -1,5 +1,5 @@
 //! Dynamic `/proc` virtual filesystem (`procfs`, `dev = 0:4`), plus the
-//! shared initial network namespace inode on unmounted `nsfs` (`DevId::NSFS`,
+//! per-network-namespace nsfs inode on unmounted `nsfs` (`DevId::NSFS`,
 //! `dev = 0:10`).
 //!
 //! Virtual regular files report `st_size == 0`. Seq-file content is generated
@@ -158,7 +158,7 @@ const fn fixed_index(kind: ProcKind) -> Option<usize> {
         ProcKind::Filesystems => Some(13),
         ProcKind::Version => Some(14),
         ProcKind::SelfLink => Some(15),
-        ProcKind::InitNetNs
+        ProcKind::NetNs(_)
         | ProcKind::InitMntNs
         | ProcKind::MntNs(_)
         | ProcKind::UserNs(_)
@@ -193,20 +193,41 @@ const _: () = {
     }
 };
 
-/// Single kernel-wide initial network namespace inode on `DevId::NSFS` (`0:10`),
-/// shared across every `procfs` mount so every `/proc/<pid>/ns/net` resolves
-/// to the exact same `Arc` (matching Linux's `init_net.ns`).
-static INIT_NET_NS: SleepMutex<Option<Arc<ProcfsInode>>> = SleepMutex::new(None);
-
-fn init_net_ns() -> Arc<ProcfsInode> {
-    let mut slot = INIT_NET_NS.lock();
-    if let Some(existing) = slot.as_ref() {
-        return Arc::clone(existing);
+/// nsfs descriptors pin their network namespace, as Linux v6.12 fs/nsfs.c
+/// ns_get_path does. Weak caching preserves identity without pinning teardown.
+fn net_ns_inode(namespace: Arc<crate::net::namespace::NetNs>) -> Arc<ProcfsInode> {
+    type Entry = (u64, Weak<ProcfsInode>);
+    static INODES: SleepMutex<Vec<Entry>> = SleepMutex::new(Vec::new());
+    let mut inodes = INODES.lock();
+    if let Some(inode) = inodes.iter().find(|(id, _)| *id == namespace.id()).and_then(|(_, inode)| inode.upgrade()) {
+        return inode;
     }
-    let created =
-        ProcfsInode::new(DevId::NSFS, ProcKind::InitNetNs, time::realtime_timespec(), Weak::new(), Weak::new());
-    *slot = Some(Arc::clone(&created));
-    created
+    let id = namespace.id();
+    let inode = Arc::new(ProcfsInode {
+        lock_id: next_lock_id(),
+        dev: DevId::NSFS,
+        kind: ProcKind::NetNs(id),
+        namespace: Some(Namespace::Net(namespace)),
+        ctime: time::realtime_timespec(),
+        fs: Weak::new(),
+        process: Weak::new(),
+        open_count: AtomicU32::new(0),
+        locks: SleepMutex::new(AdvisoryLocks::new()),
+    });
+    inodes.retain(|(_, inode)| inode.strong_count() != 0);
+    inodes.push((id, Arc::downgrade(&inode)));
+    inode
+}
+
+pub(crate) fn net_namespace(inode: &dyn VfsInode) -> Option<Arc<crate::net::namespace::NetNs>> {
+    match &inode.as_any()?.downcast_ref::<ProcfsInode>()?.namespace {
+        Some(Namespace::Net(ns)) => Some(ns.clone()),
+        _ => None,
+    }
+}
+
+fn net_ns_ino(namespace: &crate::net::namespace::NetNs) -> u64 {
+    ProcKind::NetNs(namespace.id()).ino()
 }
 
 fn mnt_ns_inode(namespace: Arc<super::namespace::MntNamespace>) -> Arc<ProcfsInode> {
@@ -225,7 +246,7 @@ fn mnt_ns_inode(namespace: Arc<super::namespace::MntNamespace>) -> Arc<ProcfsIno
         lock_id: next_lock_id(),
         dev: DevId::NSFS,
         kind: ProcKind::MntNs(namespace.id()),
-        namespace: Some(namespace),
+        namespace: Some(Namespace::Mount(namespace)),
         ctime: time::realtime_timespec(),
         fs: Weak::new(),
         process: Weak::new(),
@@ -239,7 +260,10 @@ fn mnt_ns_inode(namespace: Arc<super::namespace::MntNamespace>) -> Arc<ProcfsIno
 
 pub(crate) fn mount_namespace(inode: &dyn VfsInode) -> Option<Arc<super::namespace::MntNamespace>> {
     let proc = inode.as_any()?.downcast_ref::<ProcfsInode>()?;
-    matches!(proc.kind, ProcKind::MntNs(_)).then(|| proc.namespace.clone()).flatten()
+    match &proc.namespace {
+        Some(Namespace::Mount(ns)) => Some(ns.clone()),
+        _ => None,
+    }
 }
 
 /// Per-mount shared state: fixed strong singletons and a weak inode cache
@@ -249,7 +273,7 @@ struct ProcfsShared {
     dev: DevId,
     ctime: Timespec,
     fixed: [Arc<ProcfsInode>; FIXED_KINDS.len()],
-    /// Section-9 sleep-mutex leaf beside `INIT_NET_NS`: `try_reserve`/`retain`
+    /// Section-9 sleep-mutex leaf beside the `net_ns_inode` registry: `try_reserve`/`retain`
     /// and `Arc::new` may allocate under it, and a PID-reuse collision may
     /// query `process::is_active_process` (`PROCS`, level 10a); no other VFS
     /// lock is taken under it, and displaced `Arc`s drop only after release.
@@ -266,7 +290,7 @@ impl ProcfsShared {
     }
 
     fn new_inode(self: &Arc<Self>, kind: ProcKind, process: Weak<process::Process>) -> Arc<ProcfsInode> {
-        debug_assert_ne!(kind, ProcKind::InitNetNs, "InitNetNs must come from init_net_ns()");
+        debug_assert!(!matches!(kind, ProcKind::NetNs(_)), "NetNs must come from net_ns_inode()");
         ProcfsInode::new(self.dev, kind, self.ctime, Arc::downgrade(self), process)
     }
 
@@ -280,7 +304,7 @@ impl ProcfsShared {
         kind: ProcKind,
         target: &Arc<process::Process>,
     ) -> Result<Arc<ProcfsInode>, VfsError> {
-        debug_assert!(!matches!(kind, ProcKind::InitNetNs | ProcKind::PidFdLink(_, _)));
+        debug_assert!(!matches!(kind, ProcKind::NetNs(_) | ProcKind::PidFdLink(_, _)));
         // Declared before the lock guard so any deferred `Arc` (either a
         // replaced stale node or a kept live node checked during a collision)
         // drops only after `pid_cache` is released.
@@ -334,8 +358,6 @@ pub struct Procfs {
 impl Procfs {
     pub fn new(dev: DevId) -> Arc<Self> {
         let now = time::realtime_timespec();
-        // Initialize the kernel-wide `InitNetNs` singleton so its ctime is boot time.
-        let _ = init_net_ns();
         let shared = Arc::new_cyclic(|fs_weak| ProcfsShared {
             dev,
             ctime: now,
@@ -372,11 +394,16 @@ impl FileSystem for Procfs {
     }
 }
 
-pub struct ProcfsInode {
+pub enum Namespace {
+    Net(Arc<crate::net::namespace::NetNs>),
+    Mount(Arc<super::namespace::MntNamespace>),
+}
+
+struct ProcfsInode {
     lock_id: u64,
     dev: DevId,
     kind: ProcKind,
-    namespace: Option<Arc<super::namespace::MntNamespace>>,
+    namespace: Option<Namespace>,
     ctime: Timespec,
     fs: Weak<ProcfsShared>,
     process: Weak<process::Process>,
@@ -619,7 +646,9 @@ impl ProcfsInode {
                 if !process::has_namespaces(target.as_ref().expect("checked namespace")) {
                     Some(Err(VfsError::NoEnt))
                 } else {
-                    Some(Ok(init_net_ns() as Arc<dyn VfsInode>))
+                    Some(Ok(
+                        net_ns_inode(target.as_ref().expect("checked namespace").net_namespace()) as Arc<dyn VfsInode>
+                    ))
                 }
             }
             _ => None,
@@ -720,7 +749,7 @@ impl ProcfsInode {
             | ProcKind::Filesystems
             | ProcKind::Version
             | ProcKind::SelfLink
-            | ProcKind::InitNetNs
+            | ProcKind::NetNs(_)
             | ProcKind::InitMntNs
             | ProcKind::MntNs(_)
             | ProcKind::UserNs(_) => true,
@@ -746,7 +775,7 @@ impl ProcfsInode {
         Some(match self.kind {
             ProcKind::LocalPortRange => (
                 |_, _, _| {
-                    let (min, max) = crate::net::stack::NetStack::get().local_port_range();
+                    let (min, max) = crate::net::namespace::current().stack().local_port_range();
                     try_format(format_args!("{min}\t{max}\n"))
                 },
                 PerRead,
@@ -1079,7 +1108,7 @@ impl VfsInode for ProcfsInode {
     }
 
     fn pseudo_path(&self) -> Option<&'static [u8]> {
-        matches!(self.kind, ProcKind::InitNetNs).then_some(INIT_NET_NS_NAME)
+        matches!(self.kind, ProcKind::NetNs(0)).then_some(INIT_NET_NS_NAME)
     }
 
     fn stat(&self) -> Result<Metadata, VfsError> {
@@ -1231,7 +1260,8 @@ impl VfsInode for ProcfsInode {
                 if !process::has_namespaces(target.as_ref().expect("checked namespace")) {
                     Err(VfsError::NoEnt)
                 } else {
-                    Ok(INIT_NET_NS_NAME.to_vec())
+                    Ok(format!("net:[{}]", net_ns_ino(&target.as_ref().expect("checked namespace").net_namespace()))
+                        .into_bytes())
                 }
             }
             _ => Err(VfsError::Inval),
@@ -1409,9 +1439,9 @@ impl VfsInode for ProcfsInode {
                 if min.is_none() && max.is_none() {
                     return Ok(consumed);
                 }
-                let (old_min, old_max) = crate::net::stack::NetStack::get().local_port_range();
+                let (old_min, old_max) = crate::net::namespace::current().stack().local_port_range();
                 let (min, max) = (min.unwrap_or(old_min), max.unwrap_or(old_max));
-                crate::net::stack::NetStack::get().set_local_port_range(min, max).map_err(|_| VfsError::Inval)?;
+                crate::net::namespace::current().stack().set_local_port_range(min, max).map_err(|_| VfsError::Inval)?;
                 Ok(consumed)
             }
             ProcKind::InotifyLimit(limit) => {
@@ -1466,7 +1496,7 @@ impl VfsInode for ProcfsInode {
 /// `/proc/0`'s up, above all the fixed nodes).
 #[cfg(feature = "ktest")]
 fn uncacheable_ino(ino: Ino) -> bool {
-    ino == ProcKind::SelfLink.ino() || ino == ProcKind::InitNetNs.ino() || ino >= ProcKind::PidDir(0).ino()
+    ino == ProcKind::SelfLink.ino() || ino == ProcKind::NetNs(0).ino() || ino >= ProcKind::PidDir(0).ino()
 }
 
 /// Every `lookup` procfs answered (the ktest: one per uncached step).
@@ -2115,7 +2145,7 @@ crate::ktest!(
                 kassert_eq!(call(general::__NR_close, [fd, 0, 0, 0, 0, 0]), 0);
             }
 
-            // A second Procfs mount shares the exact same kernel-wide InitNetNs inode.
+            // A second Procfs mount shares the exact same boot `ProcKind::NetNs(0)` inode.
             let want_inode = first_inode.ok_or("outer net ns inode")?;
             let other_proc = Procfs::new(DevId::makedev(0, 141));
             let other_link = other_proc
@@ -2157,7 +2187,7 @@ crate::ktest!(
         //   serves `INIT_ID_MAP` on `read_at` and gives `-EPERM` on `write_at`
         //   (Linux pins the user namespace at open) and a held `ns/net` gives
         //   `-EACCES` on `readlink` and `resolve_magic_link` (`get_proc_task` fails);
-        // - the shared `InitNetNs` inode stays live throughout.
+        // - the shared `ProcKind::NetNs(0)` inode stays live throughout.
         use crate::{kassert, kassert_eq};
         use lumen_vfs::{OpenFlags, ResolveFlags, readlink_at, resolve_inode_path};
 
@@ -2238,7 +2268,7 @@ crate::ktest!(
                         process::open_kernel_file(ns_path.as_bytes(), OpenFlags::O_RDONLY, 0).err(),
                         Some(VfsError::NoEnt)
                     );
-                    // Held `InitNetNs` target remains valid.
+                    // Held `ProcKind::NetNs(0)` target remains valid.
                     kassert_eq!(held.init_ns.stat().map(|st| (st.dev, st.ino)), Ok((DevId::NSFS, INO_INIT_NET_NS)));
                     kassert_eq!(held.init_ns.read_at(0, &mut buf), Err(VfsError::Inval));
                     Ok(())
@@ -2268,7 +2298,7 @@ crate::ktest!(
                     kassert_eq!(held.ns_net.stat().err(), Some(VfsError::NoEnt));
                     kassert_eq!(held.ns_net.readlink().err(), Some(VfsError::Acces));
                     kassert!(matches!(held.ns_net.resolve_magic_link(), Some(Err(VfsError::Acces))));
-                    // Shared `InitNetNs` target stays live after reap too.
+                    // Shared `ProcKind::NetNs(0)` target stays live after reap too.
                     kassert_eq!(held.init_ns.stat().map(|st| (st.dev, st.ino)), Ok((DevId::NSFS, INO_INIT_NET_NS)));
                     Ok(())
                 },
@@ -2985,7 +3015,7 @@ pub(crate) fn namespace_flag(inode: &dyn VfsInode) -> Option<u32> {
     let inode = inode.as_any()?.downcast_ref::<ProcfsInode>()?;
     match inode.kind {
         ProcKind::InitMntNs | ProcKind::MntNs(_) => Some(crate::linux::general::CLONE_NEWNS),
-        ProcKind::InitNetNs => Some(crate::linux::general::CLONE_NEWNET),
+        ProcKind::NetNs(_) => Some(crate::linux::general::CLONE_NEWNET),
         ProcKind::UserNs(_) => Some(crate::linux::general::CLONE_NEWUSER),
         _ => None,
     }
@@ -3279,7 +3309,7 @@ crate::ktest!(
 
 crate::ktest!(
     fn procfs_magic_names_use_reader_root_then_path_namespace() {
-        use crate::kassert_eq;
+        use crate::{kassert, kassert_eq};
         use lumen_vfs::{OpenFlags, resolve::LookupStart};
         process::in_test_process(|_| {
             let parent = process::current_process();
@@ -3292,8 +3322,10 @@ crate::ktest!(
             let jail =
                 lumen_vfs::namespace::resolve::resolve_path(&super::lookup(), &root, &cwd, dir, Default::default())
                     .map_err(|_| "jail")?;
+            let jail_inode = Arc::downgrade(jail.inode());
             let file =
                 process::open_kernel_file(name, OpenFlags::O_CREAT | OpenFlags::O_RDWR, 0o700).map_err(|_| "exe")?;
+            let exe_inode = Arc::downgrade(file.inode());
             process::set_exe_location(file.open_guard().path());
             let (pid, parked) = process::ktest_fork_child(|| {
                 process::record_exit(crate::user::UserExit::Exited(0));
@@ -3326,8 +3358,16 @@ crate::ktest!(
             })();
             kassert_eq!(process::ktest_reap(pid, parked.start())?, 0);
             parent.join_mount_namespace(original).map_err(|_| "restore")?;
+            // Close every executable reference before unlinking: an open removed
+            // name pins its parent until a later removal prunes the inode cache.
+            // Cleanup must release our tmpfs charges before another test runs.
+            process::set_exe_location(None);
+            drop(file);
+            drop(child);
             lumen_vfs::unlink_at(super::tables(), start, name, false).map_err(|_| "unlink")?;
             lumen_vfs::unlink_at(super::tables(), start, dir, true).map_err(|_| "rmdir")?;
+            kassert!(exe_inode.upgrade().is_none());
+            kassert!(jail_inode.upgrade().is_none());
             checked
         })?
     }
@@ -3357,6 +3397,35 @@ crate::ktest!(
                 }
                 Ok(())
             })?;
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn network_namespace_port_range_sysctl_is_private() {
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let p = process::current_process();
+            let boot = p.net_namespace();
+            let original = boot.stack().local_port_range();
+            let inode = ProcfsInode::new(
+                DevId::NSFS,
+                ProcKind::LocalPortRange,
+                time::realtime_timespec(),
+                Weak::new(),
+                Weak::new(),
+            );
+            let private = crate::net::namespace::NetNs::new(0, Some(Arc::new("10.0.2.100:7".parse().unwrap())))
+                .map_err(|_| "namespace")?;
+            p.install_net_namespace(private.clone());
+            kassert_eq!(inode.write_at(0, b"42000 42005"), Ok(11));
+            kassert_eq!(private.stack().local_port_range(), (42000, 42005));
+            kassert_eq!(boot.stack().local_port_range(), original);
+            let mut out = [0; 32];
+            let n = inode.read_at(0, &mut out).map_err(|_| "read")?;
+            kassert!(&out[..n] == b"42000\t42005\n");
+            p.install_net_namespace(boot);
             Ok(())
         })?
     }

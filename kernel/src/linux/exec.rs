@@ -324,7 +324,7 @@ impl Exec {
         envp: &[&[u8]],
         execfn: &[u8],
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
-        self.load_with_stack(argv, envp, execfn, lumen_vm::StackSize::DEFAULT, u64::MAX)
+        self.load_with_stack(argv, envp, execfn, lumen_vm::StackSize::DEFAULT, u64::MAX, None)
     }
 
     /// Load both images with a fresh AT_RANDOM, this exec's stack size, and
@@ -336,10 +336,12 @@ impl Exec {
         execfn: &[u8],
         stack: lumen_vm::StackSize,
         rlimit_as: u64,
+        budget: Option<Arc<lumen_proc::budget::MemBudget>>,
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
-        self.load_inner(argv, envp, execfn, at_random_bytes(), stack, rlimit_as)
+        self.load_inner(argv, envp, execfn, at_random_bytes(), stack, rlimit_as, budget)
     }
 
+    #[allow(clippy::too_many_arguments)] // Explicit exec budget accompanies the image and stack policy.
     fn load_inner(
         &self,
         argv: &[&[u8]],
@@ -348,9 +350,10 @@ impl Exec {
         random: [u8; 16],
         stack: lumen_vm::StackSize,
         rlimit_as: u64,
+        budget: Option<Arc<lumen_proc::budget::MemBudget>>,
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
         let (main, interp) = self.images();
-        AddressSpace::from_images_with_stack(main, interp, argv, envp, execfn, random, stack, rlimit_as)
+        AddressSpace::from_images_with_stack(main, interp, argv, envp, execfn, random, stack, rlimit_as, budget)
             .map_err(ExecError::Load)
     }
 
@@ -363,7 +366,7 @@ impl Exec {
         execfn: &[u8],
         random: [u8; 16],
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
-        self.load_inner(argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT, u64::MAX)
+        self.load_inner(argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT, u64::MAX, None)
     }
 }
 
@@ -807,7 +810,15 @@ crate::ktest!(
         kassert_eq!(file.open_count(), 1);
         for (size, size_rounded) in [(0, 131072), (131073, 135168), (67108864, 67108864), (u64::MAX, 268435456)] {
             let (space, _) = exec
-                .load_inner(&[b"stream"], &[], b"stream", [0; 16], lumen_vm::StackSize::from_rlimit(size), u64::MAX)
+                .load_inner(
+                    &[b"stream"],
+                    &[],
+                    b"stream",
+                    [0; 16],
+                    lumen_vm::StackSize::from_rlimit(size),
+                    u64::MAX,
+                    None,
+                )
                 .map_err(|_| "stream load")?;
             let bottom = USER_STACK_TOP - size_rounded;
             kassert!(space.contains_vma(bottom));

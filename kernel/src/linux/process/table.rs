@@ -837,13 +837,20 @@ impl ProcTable {
         true
     }
 
-    pub(super) fn oom_candidate(&self, process: &Process) -> Option<lumen_proc::oom::Candidate> {
+    pub(super) fn oom_candidate(
+        &self,
+        process: &Process,
+        scope: &crate::mm::oom::Scope,
+    ) -> Option<(lumen_proc::oom::Candidate, bool)> {
         let pid = process.pid();
         let zombie = matches!(self.tree.state(pid), Some(ProcState::Zombie(_)));
-        let (pointer, rss, tables) = {
+        let (pointer, rss, tables, retiring) = {
             let mm = process.mm.lock();
             let space = mm.as_ref()?;
-            (Arc::as_ptr(space), space.rss_pages(), space.table_pages())
+            if !scope.covers(space) {
+                return None;
+            }
+            (Arc::as_ptr(space), space.rss_pages(), space.table_pages(), space.oom.is_victim())
         };
         // Never nest two Process::mm leaves or take vfork_done under mm.
         let vfork = process.vfork_done.lock().is_some();
@@ -854,31 +861,51 @@ impl ProcTable {
                 .flatten()
                 .and_then(|p| self.procs.get(&p).filter(|_| !matches!(self.tree.state(p), Some(ProcState::Zombie(_)))))
                 .is_some_and(|parent| parent.mm.lock().as_ref().is_some_and(|mm| Arc::as_ptr(mm) == pointer));
-        Some(lumen_proc::oom::Candidate {
-            pid,
-            order: process.usage_slot,
-            rss,
-            tables,
-            init: pid == INIT_PID,
-            zombie,
-            vfork_sharing,
-        })
+        Some((
+            lumen_proc::oom::Candidate {
+                pid,
+                order: process.usage_slot,
+                rss,
+                tables,
+                init: pid == INIT_PID,
+                zombie,
+                vfork_sharing,
+            },
+            retiring,
+        ))
     }
 
     /// No allocation and no Lock 1: read counters, mark one space, and kill
     /// all its non-exiting sharers before releasing PROCS.
-    pub(super) fn oom_decide(&mut self, began: u64, last_chance: &mut bool) -> crate::mm::oom::Decision {
+    pub(super) fn oom_decide(
+        &mut self,
+        began: u64,
+        last_chance: &mut bool,
+        scope: &crate::mm::oom::Scope,
+    ) -> crate::mm::oom::Decision {
         use crate::mm::oom::{self, Decision, KillReport};
-        let selection = match oom::before_selection(began, last_chance) {
+        let selection = match oom::before_selection(began, last_chance, scope) {
             Ok(selection) => selection,
             Err(decision) => return decision,
         };
-        let choose = || lumen_proc::oom::choose_victim(self.procs.values().filter_map(|p| self.oom_candidate(p)));
+        // Linux oom_evaluate_task waits while any eligible member is exiting
+        // as a victim, irrespective of which scope selected it.
+        if self.procs.values().any(|p| self.oom_candidate(p, scope).is_some_and(|(_, retiring)| retiring)) {
+            return selection.wait();
+        }
+        let choose = || {
+            lumen_proc::oom::choose_victim(
+                self.procs.values().filter_map(|p| self.oom_candidate(p, scope).map(|(c, _)| c)),
+            )
+        };
         #[cfg(feature = "ktest")]
-        let winner = oom::test_choice().unwrap_or_else(choose);
+        let winner =
+            if matches!(scope, oom::Scope::Global) { oom::test_choice().unwrap_or_else(choose) } else { choose() };
         #[cfg(not(feature = "ktest"))]
         let winner = choose();
-        let Some(pid) = winner else { return Decision::Fallback };
+        let Some(pid) = winner else {
+            return Decision::Fallback;
+        };
         let Some(process) = self.procs.get(&pid) else {
             debug_assert!(false, "OOM winner {pid} not in PROCS");
             return Decision::Retry;
@@ -886,7 +913,7 @@ impl ProcTable {
         let (marked, space, rss_pages) = {
             let mm = process.mm.lock();
             let Some(space) = mm.as_ref() else { return Decision::Retry };
-            let marked = match selection.mark(&space.oom) {
+            let marked = match selection.mark(space) {
                 Ok(marked) => marked,
                 Err(decision) => return decision,
             };
