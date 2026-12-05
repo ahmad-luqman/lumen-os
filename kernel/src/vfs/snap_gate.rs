@@ -25,6 +25,14 @@ pub const DEFAULT_CLOSE_TIMEOUT_NS: u64 = 10_000_000_000;
 
 static NEXT_GATE_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Sentinel for `SnapGate::closer_tid` when no thread holds [`GateClosed`].
+const NO_CLOSER: u64 = u64::MAX;
+
+fn current_tid() -> u64 {
+    let _irq = crate::arch::irq::push_off();
+    sched::running_here().map_or(NO_CLOSER, |(id, _)| id)
+}
+
 struct GateState {
     closed: bool,
     active: usize,
@@ -34,6 +42,7 @@ struct GateState {
 pub struct SnapGate {
     id: u64,
     closer_held: AtomicBool,
+    closer_tid: AtomicU64,
     closer_wait: WaitQueue,
     inner: SpinLock<GateState>,
     // Mirrored atomics updated under `inner` so wait predicates can check
@@ -67,6 +76,7 @@ impl SnapGate {
         Arc::new(Self {
             id,
             closer_held: AtomicBool::new(false),
+            closer_tid: AtomicU64::new(NO_CLOSER),
             closer_wait: WaitQueue::new(),
             inner: SpinLock::new(GateState { closed: false, active: 0 }),
             closed: AtomicBool::new(false),
@@ -107,8 +117,10 @@ impl SnapGate {
     /// thread is at depth 0.
     pub fn try_enter(self: &Arc<Self>) -> Option<GateGuard> {
         if sched::snap_gate_depth(self.id) > 0 {
+            let tid = current_tid();
+            let is_closer = tid != NO_CLOSER && self.closer_tid.load(Ordering::Acquire) == tid;
             sched::inc_snap_gate_depth(self.id);
-            return Some(GateGuard { gate: Arc::clone(self), counted: false });
+            return Some(GateGuard { gate: Arc::clone(self), is_closer });
         }
         let mut s = self.inner.lock();
         if !s.closed {
@@ -116,7 +128,7 @@ impl SnapGate {
             self.active.store(s.active, Ordering::SeqCst);
             drop(s);
             sched::inc_snap_gate_depth(self.id);
-            Some(GateGuard { gate: Arc::clone(self), counted: true })
+            Some(GateGuard { gate: Arc::clone(self), is_closer: false })
         } else {
             None
         }
@@ -168,6 +180,7 @@ impl SnapGate {
         }
         // Closer holds a depth-1 token (uncounted in `active`) so its own
         // `sync` and copies pass while `active` drains to 0.
+        self.closer_tid.store(current_tid(), Ordering::Release);
         sched::inc_snap_gate_depth(self.id);
 
         let deadline = time::now_ns().saturating_add(timeout_ns);
@@ -204,6 +217,12 @@ impl SnapGate {
     #[cfg(feature = "ktest")]
     pub fn active_count(&self) -> usize {
         self.active.load(Ordering::SeqCst)
+    }
+
+    /// Current thread's nesting depth on this gate (`0` when not inside).
+    #[cfg(feature = "ktest")]
+    pub fn current_thread_depth(&self) -> u32 {
+        sched::snap_gate_depth(self.id)
     }
 
     /// Number of threads currently blocked in [`Self::wait_open`].
@@ -247,6 +266,7 @@ impl SnapGate {
     fn reopen_and_release_closer(&self) {
         let rem = sched::dec_snap_gate_depth(self.id);
         debug_assert_eq!(rem, 0, "closer dropped GateClosed with nested depth {rem}");
+        self.closer_tid.store(NO_CLOSER, Ordering::Release);
         {
             let mut s = self.inner.lock();
             s.closed = false;
@@ -259,16 +279,21 @@ impl SnapGate {
 }
 
 /// RAII guard for one active operation inside a [`SnapGate`].
+///
+/// Guards held by the same thread on one gate may be dropped in any order:
+/// `active` is incremented once on a non-closer thread's `0 -> 1` transition
+/// and decremented when its last guard returns its depth to `0`.
 pub struct GateGuard {
     gate: Arc<SnapGate>,
-    counted: bool,
+    /// True for nested guards taken by the thread holding [`GateClosed`],
+    /// whose depth-1 token is not counted in `active`.
+    is_closer: bool,
 }
 
 impl Drop for GateGuard {
     fn drop(&mut self) {
         let rem = sched::dec_snap_gate_depth(self.gate.id);
-        if self.counted {
-            debug_assert_eq!(rem, 0, "counted GateGuard dropped with remaining depth {rem}");
+        if rem == 0 && !self.is_closer {
             let wake_closer = {
                 let mut s = self.gate.inner.lock();
                 s.active -= 1;
@@ -606,6 +631,66 @@ mod tests {
             release.store(true, Ordering::Release);
             holder.join();
             kassert_eq!(gate.active_count(), 0);
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
+        fn snap_gate_out_of_order_guard_drop_keeps_thread_active_until_last() {
+            let gate = SnapGate::new();
+            let first = gate.enter().map_err(|_| "first enter")?;
+            kassert_eq!(gate.active_count(), 1);
+            kassert_eq!(gate.current_thread_depth(), 1);
+
+            let second = gate.enter().map_err(|_| "second enter")?;
+            kassert_eq!(gate.active_count(), 1);
+            kassert_eq!(gate.current_thread_depth(), 2);
+
+            let closed_ok = Arc::new(AtomicBool::new(false));
+            let g = Arc::clone(&gate);
+            let ok_flag = Arc::clone(&closed_ok);
+            let closer = sched::spawn("gate-ooo-cls", move || {
+                if let Ok(tok) = g.close_with_timeout(WAIT_NS) {
+                    // Closer's own nested guards may also drop out of order.
+                    let c1 = g.enter().expect("closer nested 1");
+                    let c2 = g.enter().expect("closer nested 2");
+                    drop(c1);
+                    drop(c2);
+                    ok_flag.store(true, Ordering::Release);
+                    drop(tok);
+                }
+            })
+            .map_err(|_| "spawn closer")?;
+
+            // Wait deterministically until the closer is draining this thread.
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || {
+                gate.is_closed() && gate.drain_waiters() == 1
+            }));
+            kassert!(!closed_ok.load(Ordering::Acquire));
+
+            // Dropping the first-acquired guard before the nested guard must
+            // neither panic nor decrement `active` while depth > 0.
+            drop(first);
+            kassert_eq!(gate.active_count(), 1);
+            kassert_eq!(gate.current_thread_depth(), 1);
+            kassert!(!closed_ok.load(Ordering::Acquire));
+
+            // Nested re-entry still passes while closed; drop `second` before `third`.
+            let third = gate.try_enter().ok_or("nested try_enter while closed")?;
+            kassert_eq!(gate.active_count(), 1);
+            kassert_eq!(gate.current_thread_depth(), 2);
+            drop(second);
+            kassert_eq!(gate.active_count(), 1);
+            kassert_eq!(gate.current_thread_depth(), 1);
+            kassert!(!closed_ok.load(Ordering::Acquire));
+
+            // Dropping the last guard drains the thread and unblocks the closer.
+            drop(third);
+            closer.join();
+            kassert!(closed_ok.load(Ordering::Acquire));
+            kassert_eq!(gate.active_count(), 0);
+            kassert_eq!(gate.current_thread_depth(), 0);
+            kassert!(!gate.is_closed());
             Ok(())
         }
     );

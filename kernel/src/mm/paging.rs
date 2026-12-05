@@ -276,22 +276,19 @@ pub fn heap_pt_frames() -> usize {
     HEAP_PT_FRAMES.load(Ordering::Relaxed)
 }
 
-struct CountingHhdm<'a>(&'a AtomicUsize);
-
-impl TableMemory for CountingHhdm<'_> {
+struct CountingHhdm<F: FnMut()>(F);
+impl<F: FnMut()> TableMemory for CountingHhdm<F> {
     fn read(&self, table: PhysFrame, index: usize) -> Option<u64> {
         Hhdm.read(table, index)
     }
 }
-
-impl TableMemoryMut for CountingHhdm<'_> {
+impl<F: FnMut()> TableMemoryMut for CountingHhdm<F> {
     fn write(&mut self, table: PhysFrame, index: usize, value: u64) {
         Hhdm.write(table, index, value);
     }
-
     fn alloc_table(&mut self) -> Option<PhysFrame> {
         let frame = frame::alloc_zeroed()?;
-        self.0.fetch_add(1, Ordering::Relaxed);
+        (self.0)();
         Some(frame)
     }
 }
@@ -550,11 +547,11 @@ pub(in crate::mm) unsafe fn map_user_page_counted(
     virt: VirtAddr,
     phys: PhysFrame,
     attrs: Attrs,
-    tables: &AtomicUsize,
+    charges: &lumen_proc::budget::PageCharges,
 ) -> Result<(), MapError> {
     assert_ne!(root, kernel_root());
     assert!(attrs.user());
-    pt::map(&mut CountingHhdm(tables), root, virt, phys, PageSize::Size4K, attrs)
+    pt::map(&mut CountingHhdm(|| charges.table_allocated()), root, virt, phys, PageSize::Size4K, attrs)
 }
 
 /// Walk `virt` in user hierarchy `root`. Read-only; takes no lock.
@@ -903,8 +900,17 @@ pub fn map(window: &mut Window, virt: VirtAddr, frame: OwnedFrame, attrs: Attrs)
             return Err(VmError::NotAllocated(raw));
         }
         if (HEAP_BASE..HEAP_LIMIT).contains(&virt.as_u64()) {
-            pt::map(&mut CountingHhdm(&HEAP_PT_FRAMES), s.root, virt, raw, PageSize::Size4K, attrs)
-                .map_err(VmError::Map)
+            pt::map(
+                &mut CountingHhdm(|| {
+                    HEAP_PT_FRAMES.fetch_add(1, Ordering::Relaxed);
+                }),
+                s.root,
+                virt,
+                raw,
+                PageSize::Size4K,
+                attrs,
+            )
+            .map_err(VmError::Map)
         } else {
             pt::map(&mut Hhdm, s.root, virt, raw, PageSize::Size4K, attrs).map_err(VmError::Map)
         }

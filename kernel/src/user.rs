@@ -578,7 +578,7 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     let growth = StackGrowth::Deny;
     match space.handle_page_fault_retrying(addr, error_code, growth) {
         Ok(RetriedFault::Resolved(_)) => Ok(()),
-        Ok(RetriedFault::OutOfMemory) => {
+        Ok(RetriedFault::OutOfMemory | RetriedFault::BudgetExceeded) => {
             use crate::mm::oom::{self, Recovered};
             match oom::recover(&space, addr, error_code, growth) {
                 Recovered::Resolved => Ok(()),

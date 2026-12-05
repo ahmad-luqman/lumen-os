@@ -2,8 +2,14 @@
 
 import re
 
-from lumen_harness.klog import SANDBOX_MOUNT_ROOT, without_stamp
-from lumen_harness.qemu import Devices
+from lumen_harness.klog import (
+    SANDBOX_MOUNT_ROOT,
+    SANDBOX_NET_DENIED,
+    SANDBOX_OOM_KILL,
+    without_stamp,
+)
+from lumen_harness.netfix import NetFixture
+from lumen_harness.qemu import Devices, require_user_network, wait_restricted_dhcp_lease
 from lumen_harness.rng import boot_with_virtio_rng
 from lumen_harness.rootfs import copy_rootfs
 from lumen_harness.shell import run
@@ -296,3 +302,100 @@ def test_boot_namespace_bind_keeps_process_launch_paths(boot, tmp_path):
         assert "exit=0" in detached, detached
     cleaned = run(m, "linux /bin/rmdir /tmp/s2-root-bind /tmp/s2-dev-bind", 90)
     assert "exit=0" in cleaned, cleaned
+
+
+def test_network_policy_blocks_disallowed_peer(boot, artifacts, tmp_path):
+    """S3 routes allowed peers, refuses HTTP, and retains private lo/abstract names."""
+    require_user_network()
+    with NetFixture(artifacts=artifacts) as net:
+        m = boot_with_virtio_rng(
+            boot,
+            "qemutest",
+            devices=Devices(blk_image=copy_rootfs(tmp_path), services=net.services, rng=True),
+        )
+        m.expect(r"lumen> ", 60)
+        wait_restricted_dhcp_lease(m)
+        for options, error in (
+            ("--net none --net none", "repeated --net"),
+            ("--net allow=", "invalid network allowlist"),
+            ("--mem +4K", "invalid memory size"),
+        ):
+            refused = run(m, f"sandbox {options} -- m11_net --isolated", 90)
+            assert error in refused and "sandbox: exit=0" not in refused, refused
+        listener = run(m, "linux /usr/local/bin/m11_net --listen", 90)
+        listener_pid = int(re.search(r"ready (\d+)", listener)[1])
+        control = run(m, "linux /usr/local/bin/m11_net --control", 90)
+        assert "ok abstract_control" in control and "FAIL" not in control, control
+        out = run(
+            m,
+            "sandbox --net allow=10.0.2.100:7 -- m11_net",
+            120,
+            allow=SANDBOX_NET_DENIED,
+        )
+        for check in (
+            "allowed_connect",
+            "echo",
+            "denied_connect",
+            "abstract_isolated",
+            "own_loopback",
+            "own_accept",
+            "accepted_exchange",
+            "wildcard_listen_denied",
+        ):
+            assert f"ok {check}" in out, out
+        assert "FAIL" not in out and "sandbox: exit=0" in out, out
+        denials = [
+            found
+            for line in m.output.splitlines()
+            if (found := re.fullmatch(SANDBOX_NET_DENIED, without_stamp(line)))
+        ]
+        assert len(denials) == 1, m.output
+        assert denials[0]["address"] == "10.0.2.100" and denials[0]["port"] == "80"
+        assert net.accepted("echo") >= 1
+        assert net.accepted("http") == 0
+        isolated = run(m, "linux /bin/busybox unshare -n /usr/local/bin/m11_net --isolated", 90)
+        assert "ok no_uplink" in isolated and "FAIL" not in isolated, isolated
+        parked = run(m, "sandbox -- m11_net --park", 90)
+        target = int(re.search(r"ready (\d+)", parked)[1])
+        entered = run(
+            m, f"linux /bin/busybox nsenter -t {target} -n /usr/local/bin/m11_net --interfaces", 90
+        )
+        assert "ok only_lo" in entered and "ok eth0_absent" in entered and "FAIL" not in entered, (
+            entered
+        )
+        run(m, f"linux /bin/busybox kill -9 {target} {listener_pid}", 90)
+        m.close()
+
+
+def test_sandbox_memory_budget_kills_inside_only(boot, tmp_path):
+    """Budget OOM picks the 24 MiB member while the larger outsider survives."""
+    m = boot_with_virtio_rng(
+        boot, "qemutest", memory="512M", devices=Devices(blk_image=copy_rootfs(tmp_path), rng=True)
+    )
+    m.expect(r"lumen> ", 60)
+    repeated = run(m, "sandbox --mem 4K --mem 8K -- /usr/local/bin/m11_mem --park 1")
+    assert "sandbox: repeated --mem" in repeated
+    parked = run(m, "linux /usr/local/bin/m11_mem --park 96", 120)
+    outside = int(re.search(r"ready (\d+)", parked)[1])
+    out = run(
+        m,
+        "sandbox --mem 32M -- m11_mem --scenario",
+        180,
+        allow=SANDBOX_OOM_KILL,
+    )
+    ready = re.search(r"ready (\d+)", out)
+    assert ready, out
+    victim = int(ready[1])
+    assert "done" in out and "sandbox: exit=0" in out, out
+    assert f"victim_pid={victim} victim_status=137 fill_status=0" in out, out
+    kills = [
+        found
+        for line in m.output.splitlines()
+        if (found := re.fullmatch(SANDBOX_OOM_KILL, without_stamp(line)))
+    ]
+    assert len(kills) == 1, m.output
+    assert int(kills[0]["victim"]) == victim and kills[0]["limit"] == "32768"
+    assert int(kills[0]["faulter"]) != victim
+    alive = run(m, f"linux /bin/sh -c 'kill -0 {outside} && echo OUTSIDE_ALIVE'", 90)
+    assert "OUTSIDE_ALIVE" in alive, alive
+    run(m, f"linux /bin/busybox kill -9 {outside}", 90)

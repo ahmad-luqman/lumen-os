@@ -616,23 +616,44 @@ fn ensure_create_reserve(ext4: &Ext4) -> Result<(), VfsError> {
     Ok(())
 }
 
+/// Zero-sized error markers boxed into `Ext4Error::Io` so `BcacheIo` error
+/// paths (including post-commit live `undo` step 6b/7 failure paths) perform
+/// zero heap allocations (`Box::new` on a ZST never calls `alloc`; #658).
 #[derive(Debug)]
-struct BcacheIoError(BlockError);
+struct BcacheReadOnlyErr;
 
-impl fmt::Display for BcacheIoError {
+impl fmt::Display for BcacheReadOnlyErr {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "block cache error: {}", self.0)
+        write!(f, "block cache error: {}", BlockError::ReadOnly)
     }
 }
 
-impl Error for BcacheIoError {}
+impl Error for BcacheReadOnlyErr {}
+
+#[derive(Debug)]
+struct BcacheIoErr;
+
+impl fmt::Display for BcacheIoErr {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "block cache error: {}", BlockError::Io)
+    }
+}
+
+impl Error for BcacheIoErr {}
+
+fn box_bcache_err(err: BlockError) -> Box<dyn Error + Send + Sync + 'static> {
+    match err {
+        BlockError::ReadOnly => Box::new(BcacheReadOnlyErr),
+        _ => Box::new(BcacheIoErr),
+    }
+}
 
 #[derive(Clone)]
 struct BcacheIo(SharedBlockCache);
 
 impl Ext4Read for BcacheIo {
     fn read(&self, start_byte: u64, dst: &mut [u8]) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-        self.0.read_at(start_byte, dst).map_err(|e| Box::new(BcacheIoError(e)) as _)
+        self.0.read_at(start_byte, dst).map_err(box_bcache_err)
     }
 }
 
@@ -643,7 +664,7 @@ impl Ext4Write for BcacheIo {
     }
 
     fn write(&self, start_byte: u64, src: &[u8]) -> Result<(), Box<dyn Error + Send + Sync + 'static>> {
-        self.0.write_at(start_byte, src).map_err(|e| Box::new(BcacheIoError(e)) as _)
+        self.0.write_at(start_byte, src).map_err(box_bcache_err)
     }
 }
 
@@ -671,10 +692,13 @@ fn map_ext4_err(err: Ext4Error) -> VfsError {
         }
         Ext4Error::TooManySymlinks => VfsError::Loop,
         Ext4Error::FileTooLarge => VfsError::FBig,
-        Ext4Error::Io(ref inner) => match inner.downcast_ref::<BcacheIoError>() {
-            Some(BcacheIoError(e)) => map_block_error(e),
-            None => VfsError::Io,
-        },
+        Ext4Error::Io(ref inner) => {
+            if inner.is::<BcacheReadOnlyErr>() {
+                VfsError::RoFs
+            } else {
+                VfsError::Io
+            }
+        }
         _ => VfsError::Io,
     }
 }
@@ -854,19 +878,12 @@ mod times {
     }
 
     impl ExtraTimes {
-        /// `ext4plus` doesn't say how big an inode's `i_extra_isize` is, so
-        /// ask it: a copy of `disk` keeps a time's nanoseconds exactly when
-        /// that time's extra field is there. `ext4plus` sets `i_extra_isize`
-        /// only when it creates an inode; Linux may grow it on a later mount,
-        /// but not while this mount owns the volume, so once per load is
-        /// enough.
+        /// Check which extra timestamp fields `ext4plus` reads/writes from
+        /// `disk.entry_size()` (`128 + i_extra_isize`) without cloning `disk`
+        /// (allocation-free for live `undo` step 7 revalidation, #658).
         fn of(disk: &Inode) -> Self {
-            let mut probe = disk.clone();
-            let one = Duration::new(0, 1);
-            probe.set_atime(one);
-            probe.set_mtime(one);
-            probe.set_ctime(one);
-            Self { atime: probe.atime() == one, mtime: probe.mtime() == one, ctime: probe.ctime() == one }
+            let size = disk.entry_size().get();
+            Self { atime: size >= 0x8C + 4, mtime: size >= 0x88 + 4, ctime: size >= 0x84 + 4 }
         }
     }
 
@@ -897,13 +914,8 @@ mod times {
         times.set_atime(now);
         times.modified(now);
         times.store(&mut disk);
-        // `set_crtime` writes `i_crtime` only when the inode reaches it, and
-        // `i_crtime_extra` (0x94) only when it reaches that too: ask a copy
-        // which, as `ExtraTimes::of` does for the others.
-        let mut probe = disk.clone();
-        let one = Duration::new(0, 1);
-        probe.set_crtime(one);
-        disk.set_crtime(time_to_disk(now, probe.crtime() == Some(one)));
+        // `set_crtime` writes `i_crtime_extra` (0x94) only when `entry_size` reaches it.
+        disk.set_crtime(time_to_disk(now, disk.entry_size().get() >= 0x94 + 4));
         Ok(disk)
     }
 
@@ -9311,9 +9323,9 @@ crate::ktest!(
     fn ext4_corrupt_block_address_is_an_io_error() {
         use crate::kassert_eq;
         for e in [BlockError::OutOfRange, BlockError::Unaligned] {
-            kassert_eq!(map_ext4_err(Ext4Error::Io(Box::new(BcacheIoError(e)))), VfsError::Io);
+            kassert_eq!(map_ext4_err(Ext4Error::Io(box_bcache_err(e))), VfsError::Io);
         }
-        kassert_eq!(map_ext4_err(Ext4Error::Io(Box::new(BcacheIoError(BlockError::ReadOnly)))), VfsError::RoFs);
+        kassert_eq!(map_ext4_err(Ext4Error::Io(box_bcache_err(BlockError::ReadOnly))), VfsError::RoFs);
         Ok(())
     }
 );
@@ -12987,13 +12999,14 @@ crate::ktest!(
             let reused = s.root.create(b"reused", 0o644).map_err(|_| "create reused")?;
             reused.write_at(0, b"reused-bytes").map_err(|_| "write reused")?;
             kassert_eq!(reused.ino(), orig_ino);
-            // Populate dcache so `reused` stays alive into `snapshot_live()` and drops to
-            // `strong_count == 1` after step 6d invalidates dcache.
+            // Populate dcache/icache so `reused` stays alive into `snapshot_live()` and drops to
+            // `strong_count == 1` after step 6d invalidates the VFS caches.
             let lookup = crate::vfs::lookup();
             let _ = resolve_path(&lookup, &ns_root, &ns_root, b"reused", ResolveFlags::default())
                 .map_err(|_| "resolve reused")?;
             reused.lock_id()
         };
+        kassert!(s.fs.lookup_live_by_lock_id(reused_id).is_some());
         let report = s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest).map_err(|_| "undo 1")?;
         kassert_eq!(report.stale_inodes, 0);
         kassert!(s.fs.lookup_live_by_lock_id(reused_id).is_none());
@@ -13010,22 +13023,25 @@ crate::ktest!(
         // cannot resurrect the stale object on subsequent lookup.
         drop(fresh);
         s.root.unlink(b"orig").map_err(|_| "unlink orig 2")?;
-        let reused2_id = {
-            let reused2 = s.root.create(b"reused2", 0o644).map_err(|_| "create reused2")?;
-            reused2.write_at(0, b"reused2-bytes").map_err(|_| "write reused2")?;
-            kassert_eq!(reused2.ino(), orig_ino);
-            reused2.lock_id()
-        };
+        let reused2 = s.root.create(b"reused2", 0o644).map_err(|_| "create reused2")?;
+        reused2.write_at(0, b"reused2-bytes").map_err(|_| "write reused2")?;
+        kassert_eq!(reused2.ino(), orig_ino);
+        let reused2_id = reused2.lock_id();
         let reclaim_hold = s.fs.snapshot_live().map_err(|_| "reclaim snapshot")?;
+        drop(reused2);
         let held = reclaim_hold.iter().find(|n| n.lock_id == reused2_id).cloned().ok_or("held reused2")?;
         s.fs.live_undo(&s.snap, lumen_snap::UndoTarget::Latest).map_err(|_| "undo 2")?;
         kassert!(held.is_stale());
+        kassert!(s.fs.lookup_live_by_lock_id(reused2_id).is_none());
         let fresh2 = s.root.lookup(b"orig").map_err(|_| "lookup orig 2")?;
         kassert!(fresh2.lock_id() != reused2_id);
         kassert!(!fresh2.is_stale());
+        let fresh2_gen = s.fs.lookup_live_by_lock_id(fresh2.lock_id()).ok_or("fresh2 live")?.generation;
+        kassert_eq!(fresh2_gen, orig_gen);
         let n = fresh2.read_at(0, &mut buf).map_err(|_| "read fresh 2")?;
         kassert_eq!(&buf[..n], b"original-bytes");
 
+        drop(held);
         drop(reclaim_hold);
         drop(ns_root);
         drop(ns);

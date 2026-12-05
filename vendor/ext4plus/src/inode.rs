@@ -506,7 +506,12 @@ impl Inode {
     }
 
     /// Get the size of the inode
-    fn entry_size(&self) -> NonZeroU16 {
+    /// Lumen (#658): total on-disk inode byte size covered by `i_extra_isize`
+    /// (`128 + i_extra_isize`, or `128` for 128-byte inodes), matching the
+    /// threshold used by `atime`/`mtime`/`ctime`/`crtime` accessors without
+    /// cloning the inode buffer.
+    #[must_use]
+    pub fn entry_size(&self) -> NonZeroU16 {
         if self.inode_data.len() < 0x80 + 2 {
             return NonZeroU16::new(128).unwrap();
         }

@@ -1,4 +1,5 @@
-//! Kernel launcher for M11 credential grants and private mount roots.
+//! Kernel launcher for M11 credentials, private mount roots, `--net` peer
+//! grants and `--mem` memory budgets.
 //! Failed mount or credential setup never enters userspace.
 use super::{
     exec::Exec,
@@ -24,6 +25,9 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     let mut grant = 0;
     let mut root_dir = None;
     let mut binds = Vec::new();
+    let mut net_policy = None;
+    let mut net_seen = false;
+    let mut memory_pages = None;
     let mut i = 0;
     while i < args.len() && args[i] != "--" {
         let Some(value) = args.get(i + 1) else {
@@ -31,6 +35,30 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         };
         match args[i].as_str() {
             "--root" => root_dir = Some(value.clone()),
+            "--net" => {
+                if core::mem::replace(&mut net_seen, true) {
+                    return ctx.fail("sandbox: repeated --net");
+                }
+                net_policy = if value == "none" {
+                    None
+                } else if let Some(rules) = value.strip_prefix("allow=") {
+                    match rules.parse::<lumen_net::namespace::NetPolicy>() {
+                        Ok(policy) => Some(Arc::new(policy)),
+                        Err(_) => return ctx.fail("sandbox: invalid network allowlist"),
+                    }
+                } else {
+                    return ctx.fail("sandbox: expected --net none|allow=IP[/PREFIX]:PORT[-PORT][/tcp|udp|any],...");
+                };
+            }
+            "--mem" => {
+                if memory_pages.is_some() {
+                    return ctx.fail("sandbox: repeated --mem");
+                }
+                match memory_limit(value) {
+                    Some(pages) => memory_pages = Some(pages),
+                    None => return ctx.fail("sandbox: invalid memory size (bytes or K, M, G)"),
+                }
+            }
             "--bind" => match Bind::parse(value) {
                 Some(bind) => binds.push(bind),
                 None => return ctx.fail("sandbox: expected --bind SRC:DST[:ro] with an absolute destination"),
@@ -88,7 +116,12 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
         alloc::format!("/usr/local/bin/{}", command[0])
     };
     let command: Vec<String> = command.to_vec();
-    let space = match crate::mm::user_vm::AddressSpace::new() {
+    let namespace = match crate::net::namespace::NetNs::new(u64::from(number), net_policy) {
+        Ok(ns) => ns,
+        Err(_) => return ctx.fail("sandbox: network namespace allocation failed"),
+    };
+    let budget = memory_pages.map(|pages| Arc::new(lumen_proc::budget::MemBudget::new(u64::from(number), pages)));
+    let space = match crate::mm::user_vm::AddressSpace::new_with_budget(budget) {
         Ok(space) => space,
         Err(_) => return ctx.fail("sandbox: address space allocation failed"),
     };
@@ -107,6 +140,7 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
     let handle = match crate::sched::spawn_user_on(crate::arch::cpu_index(), thread_name, Arc::new(space), move || {
         let pid = process::register_current(io, false, Vec::new(), None, stdio);
         let p = process::current_process();
+        p.install_net_namespace(namespace);
 
         // Resolve and load with the sandbox's credentials, including directory
         // search and interpreter permissions, before entering any user code.
@@ -124,7 +158,16 @@ pub fn command(ctx: &mut Ctx<'_>, args: &[String]) {
             let result = creds.exec(facts, true, false);
             let argv: Vec<&[u8]> = command.iter().map(|s| s.as_bytes()).collect();
             let envp: [&[u8]; 3] = [b"PATH=/usr/local/bin:/bin:/usr/bin", b"HOME=/tmp", b"TERM=vt100"];
-            let (space, program) = exec.load(&argv, &envp, path.as_bytes()).map_err(|e| alloc::format!("{e}"))?;
+            let (space, program) = exec
+                .load_with_stack(
+                    &argv,
+                    &envp,
+                    path.as_bytes(),
+                    lumen_vm::StackSize::DEFAULT,
+                    u64::MAX,
+                    p.address_space().and_then(|mm| mm.budget().cloned()),
+                )
+                .map_err(|e| alloc::format!("{e}"))?;
             space
                 .set_exec_ids(program.aux_start(argv.len(), envp.len()), exec.has_interp(), &result)
                 .map_err(|_| String::from("initial stack failed"))?;
@@ -343,6 +386,39 @@ crate::ktest!(
         crate::kassert!(Bind::parse(":rw").is_none());
         crate::kassert!(Bind::parse("/src:/dst").is_some());
         crate::kassert!(Bind::parse("/src:/dst:ro").is_some());
+        Ok(())
+    }
+);
+
+/// Parse positive, page-aligned binary sizes without wrapping or rounding up.
+fn memory_limit(value: &str) -> Option<u64> {
+    let (number, scale) = if let Some(number) = value.strip_suffix(['K', 'M', 'G']) {
+        let scale = match value.as_bytes().last()? {
+            b'K' => 1024u64,
+            b'M' => 1024 * 1024,
+            b'G' => 1024 * 1024 * 1024,
+            _ => unreachable!(),
+        };
+        (number, scale)
+    } else {
+        (value, 1)
+    };
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let bytes = number.parse::<u64>().ok()?.checked_mul(scale)?;
+    (bytes >= lumen_vm::PAGE_SIZE && bytes.is_multiple_of(lumen_vm::PAGE_SIZE)).then_some(bytes / lumen_vm::PAGE_SIZE)
+}
+
+crate::ktest!(
+    fn sandbox_memory_size_validates_units_alignment_and_overflow() {
+        use crate::kassert_eq;
+        for (input, pages) in [("4096", 1), ("4K", 1), ("32M", 8192), ("1G", 262144)] {
+            kassert_eq!(memory_limit(input), Some(pages));
+        }
+        for input in ["+4K", "0", "1", "4097", "1K", "-1M", "32m", "18446744073709551615G", ""] {
+            kassert_eq!(memory_limit(input), None);
+        }
         Ok(())
     }
 );

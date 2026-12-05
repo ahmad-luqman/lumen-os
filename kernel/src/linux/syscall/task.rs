@@ -196,8 +196,16 @@ fn prepare_exec(
     let argc = argv.refs()?.len();
     let envc = envp.refs()?.len();
     let rlimit_as = current_process().vm_limits().rlimit_as;
-    let (space, program) =
-        exec.load_with_stack(&argv.refs()?, &envp.refs()?, execfn, stack, rlimit_as).map_err(|e| e.to_errno())?;
+    let (space, program) = exec
+        .load_with_stack(
+            &argv.refs()?,
+            &envp.refs()?,
+            execfn,
+            stack,
+            rlimit_as,
+            current_process().address_space().and_then(|mm| mm.budget().cloned()),
+        )
+        .map_err(|e| e.to_errno())?;
     let files = process::prepare_exec_files()?;
     let name = crate::sched::TaskName::from_comm(execfn.rsplit(|&b| b == b'/').next().unwrap_or_default());
     Ok((

@@ -852,24 +852,16 @@ fn dispatch(frame: &mut TrapFrame) {
                 }
                 // A kernel user copy fails with `-EFAULT` whatever the
                 // reason, a bus error included.
+                let oom = fault.filter(|f| f.is_out_of_memory());
                 if let Some(target) = fixup_rip {
-                    if fault == Some(crate::mm::user_vm::FaultResult::OutOfMemory) {
-                        // The caller only sees `-EFAULT`: say why.
-                        log::warn!(
-                            target: "mm",
-                            "out of memory resolving a kernel user copy's fault at cr2 {cr2:#x}; returning EFAULT"
-                        );
+                    if let Some(fault) = oom {
+                        crate::mm::oom::warn_copy_failure(fault, cr2);
                     }
                     frame.rip = target;
                     frame.rflags &= !(1 << 18); // clear RFLAGS.AC
                     return;
                 }
-                user_exception(
-                    frame,
-                    cr2,
-                    fault == Some(crate::mm::user_vm::FaultResult::BusError),
-                    fault == Some(crate::mm::user_vm::FaultResult::OutOfMemory),
-                );
+                user_exception(frame, cr2, fault == Some(crate::mm::user_vm::FaultResult::BusError), oom.is_some());
                 return;
             }
 

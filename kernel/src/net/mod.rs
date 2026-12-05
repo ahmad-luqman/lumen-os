@@ -8,6 +8,7 @@
 //! readiness and common protocol dispatch. `tcp`, `udp` and `icmp` own
 //! protocol state, constructors and the delegated SockOps implementations.
 
+pub mod namespace;
 pub mod sock;
 pub mod unix;
 pub mod unix_gc;

@@ -231,11 +231,11 @@ const PEER_HUP: PollMask = PollMask::IN
 /// Ordered wrapper over [`UnixBytes`] for `UNIX_ABSTRACT`'s `BTreeMap` key
 /// without heap allocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct AbstractKey(UnixBytes, i32);
+struct AbstractKey(UnixBytes, i32, u64);
 
 impl Ord for AbstractKey {
     fn cmp(&self, other: &Self) -> CmpOrdering {
-        self.1.cmp(&other.1).then_with(|| self.0.as_bytes().cmp(other.0.as_bytes()))
+        self.2.cmp(&other.2).then_with(|| self.1.cmp(&other.1)).then_with(|| self.0.as_bytes().cmp(other.0.as_bytes()))
     }
 }
 
@@ -257,6 +257,8 @@ struct BoundSocket {
     inode: Arc<dyn lumen_vfs::VfsInode>,
 }
 
+/// Abstract AF_UNIX names are keyed by namespace, type and bytes, as Linux
+/// v6.12 net/unix/af_unix.c:1159 unix_find_abstract(net, ...) requires.
 /// Abstract-namespace `AF_UNIX` sockets keyed by type and bytes after the leading NUL
 /// (level-10c leaf).
 static UNIX_ABSTRACT: SpinLock<BTreeMap<AbstractKey, Weak<UnixSocket>>> = SpinLock::new(BTreeMap::new());
@@ -445,7 +447,7 @@ impl UnixType {
 /// Look up a live `AF_UNIX` socket by path or abstract name. Takes VFS locks
 /// (for path resolution) and one level-10c table lock briefly; never holds a
 /// socket lock.
-fn lookup_unix_target(name: &UnixName, unix_type: UnixType) -> Result<Arc<UnixSocket>, u32> {
+fn lookup_unix_target(name: &UnixName, unix_type: UnixType, namespace: u64) -> Result<Arc<UnixSocket>, u32> {
     match *name {
         UnixName::Path(bytes) => {
             let path = bytes.as_bytes();
@@ -473,7 +475,7 @@ fn lookup_unix_target(name: &UnixName, unix_type: UnixType) -> Result<Arc<UnixSo
             weak.and_then(|w| w.upgrade()).ok_or(errno::ECONNREFUSED)
         }
         UnixName::Abstract(bytes) => {
-            let weak = UNIX_ABSTRACT.lock().get(&AbstractKey(bytes, unix_type.to_raw())).cloned();
+            let weak = UNIX_ABSTRACT.lock().get(&AbstractKey(bytes, unix_type.to_raw(), namespace)).cloned();
             weak.and_then(|w| w.upgrade()).ok_or(errno::ECONNREFUSED)
         }
         UnixName::Unnamed => Err(errno::EINVAL),
@@ -1044,6 +1046,7 @@ impl UnixTransport {
 /// the single level-10c leaf lock inside `transport`.
 pub struct UnixSocket {
     id: u64,
+    namespace: Arc<super::namespace::NetNs>,
     unix_type: UnixType,
     poll: KernelPollHead,
     transport: UnixTransport,
@@ -1683,9 +1686,13 @@ fn recv_dgram_once<F, A, S, R: Default, G>(
 
 impl UnixSocket {
     fn build(transport: UnixTransport, poll: KernelPollHead) -> Arc<Self> {
+        Self::build_in(transport, poll, super::namespace::current())
+    }
+    fn build_in(transport: UnixTransport, poll: KernelPollHead, namespace: Arc<super::namespace::NetNs>) -> Arc<Self> {
         let unix_type = transport.unix_type();
         Arc::new_cyclic(|weak| Self {
             id: NEXT_UNIX_ID.fetch_add(1, Ordering::Relaxed),
+            namespace,
             unix_type,
             poll,
             transport,
@@ -1879,6 +1886,7 @@ impl UnixSocket {
         local_name: UnixName,
         sndbuf: usize,
         passcred: bool,
+        namespace: Arc<super::namespace::NetNs>,
     ) -> Arc<Self> {
         let poll = conn.poll_for(End::B).clone();
         let bind =
@@ -1891,7 +1899,7 @@ impl UnixSocket {
             pending_shutdown: PendingShutdown::default(),
             phase: ConnPhase::Connected { conn, end: End::B },
         }));
-        Self::build(transport, poll)
+        Self::build_in(transport, poll, namespace)
     }
 
     fn new_pair(kind: SockKind) -> Result<(Arc<Self>, Arc<Self>), u32> {
@@ -2111,7 +2119,7 @@ impl UnixSocket {
             else {
                 unreachable!()
             };
-            let key = AbstractKey(bytes, kind);
+            let key = AbstractKey(bytes, kind, self.namespace.id());
             let mut map = UNIX_ABSTRACT.lock();
             if map.get(&key).is_none_or(|w| w.strong_count() == 0) {
                 map.insert(key, Weak::clone(&self.self_weak));
@@ -2123,7 +2131,7 @@ impl UnixSocket {
 
     fn bind_abstract(&self, bytes: UnixBytes) -> Result<BoundAddr, u32> {
         // unix_abstract_hash includes the socket type (af_unix.c:221-230).
-        let key = AbstractKey(bytes, self.unix_type.to_raw());
+        let key = AbstractKey(bytes, self.unix_type.to_raw(), self.namespace.id());
         let mut map = UNIX_ABSTRACT.lock();
         if map.get(&key).is_some_and(|w| w.strong_count() > 0) {
             return Err(errno::EADDRINUSE);
@@ -2175,7 +2183,7 @@ impl UnixSocket {
             let mut pending: Option<Arc<UnixConn<P>>> = None;
             let mut pending_target_id: u64 = 0;
             loop {
-                let target = lookup_unix_target(target_name, P::UNIX_TYPE)?;
+                let target = lookup_unix_target(target_name, P::UNIX_TYPE, self.namespace.id())?;
                 let Some(target_state) = P::conn_state(&target.transport) else {
                     return Err(errno::EPROTOTYPE);
                 };
@@ -2278,7 +2286,7 @@ impl UnixSocket {
     ) -> Result<(), u32> {
         // Linux v6.12 net/unix/af_unix.c:1434-1438: autobind if SO_PASSCRED.
         self.autobind_if_passcred()?;
-        let target = lookup_unix_target(target_name, UnixType::Dgram)?;
+        let target = lookup_unix_target(target_name, UnixType::Dgram, self.namespace.id())?;
         let UnixTransport::Dgram { ep: target_ep, .. } = &target.transport else {
             return Err(errno::EPROTOTYPE);
         };
@@ -2358,7 +2366,10 @@ impl UnixSocket {
         // `unix_sock_inherit_flags` (af_unix.c:1735-1744) after dequeuing the
         // connection, copying `SOCK_PASSCRED` live from the listener.
         let passcred = state.lock().common.passcred;
-        Ok((Self::new_accepted(conn, listener.local_name, sndbuf, passcred), Some(SockAddr::Unix(peer_name))))
+        Ok((
+            Self::new_accepted(conn, listener.local_name, sndbuf, passcred, self.namespace.clone()),
+            Some(SockAddr::Unix(peer_name)),
+        ))
     }
 
     fn wait_for_accept<P: ConnPair>(
@@ -3148,7 +3159,7 @@ impl UnixSocket {
                 }
                 let connected_peer = state.lock().dgram.peer.peer().cloned();
                 let target = match dest_name {
-                    Some(name) => match lookup_unix_target(&name, UnixType::Dgram) {
+                    Some(name) => match lookup_unix_target(&name, UnixType::Dgram, self.namespace.id()) {
                         Ok(t) => t,
                         Err(e) => {
                             // If a named target we waited on closed without being
@@ -3464,6 +3475,9 @@ impl Pollable for UnixSocket {
 }
 
 impl SockOps for UnixSocket {
+    fn net_namespace(&self) -> Arc<super::namespace::NetNs> {
+        self.namespace.clone()
+    }
     fn family(&self) -> Family {
         Family::Unix
     }
@@ -6659,6 +6673,44 @@ crate::ktest!(
             a.release();
             b.release();
             kassert_eq!(result, Ok(OptVal::Ucred(AbiUcred { pid: pid as i32, uid: 65534, gid: 65534 })));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn network_namespace_abstract_names_and_socket_creation_lifetime() {
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let p = process::current_process();
+            let boot = p.net_namespace();
+            let private = super::namespace::NetNs::new(0, None).map_err(|_| "namespace")?;
+            for kind in [SockKind::Stream, SockKind::Dgram, SockKind::Seqpacket] {
+                p.install_net_namespace(boot.clone());
+                let listener = UnixSocket::new_unbound(kind).map_err(|_| "listener")?;
+                let old_client = UnixSocket::new_unbound(kind).map_err(|_| "client")?;
+                let name = SockAddr::Unix(UnixName::abstract_name(b"m11-s3-ktest").map_err(|_| "name")?);
+                listener.bind(&name).map_err(|_| "boot bind")?;
+                if kind != SockKind::Dgram {
+                    listener.listen(2).map_err(|_| "listen")?;
+                }
+                p.install_net_namespace(private.clone());
+                let isolated = UnixSocket::new_unbound(kind).map_err(|_| "private socket")?;
+                kassert_eq!(isolated.connect(&name, true), Err(errno::ECONNREFUSED));
+                // A socket created before setns still addresses the old namespace.
+                old_client.connect(&name, true).map_err(|_| "old socket connect")?;
+                if kind != SockKind::Dgram {
+                    let (accepted, _) = listener.accept(true).map_err(|_| "accept")?;
+                    kassert_eq!(accepted.net_namespace().id(), boot.id());
+                    accepted.release();
+                }
+                isolated.bind(&name).map_err(|_| "independent bind")?;
+                kassert!(Arc::ptr_eq(&isolated.namespace, &private));
+                isolated.release();
+                old_client.release();
+                listener.release();
+            }
+            p.install_net_namespace(boot);
             Ok(())
         })?
     }

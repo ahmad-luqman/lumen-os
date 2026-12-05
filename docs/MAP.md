@@ -16,6 +16,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `tests/features/net.toml`).
 - `crates/lumen-net` (#459 PR 2, M9): Linux TCP/UDP semantics over the
   pinned smoltcp, with separate loopback and Ethernet interfaces/socket sets.
+  M11 S3 (#657): `namespace.rs` owns `NetPolicy`, `IpPrefix`, `Peer`,
+  protocol/port matching, mapped IPv4 normalization and fixed `StackChoice`;
+  `tests/namespaces.rs` checks isolated stacks and unbound-state migration.
   TCP_CONGESTION (#542): `lumen-net::TcpCongestion` defines the unrestricted
   `none`/`reno`/`cubic` reported selections; `congestion_tests` pins the default
   to smoltcp's actual `NoControl`. `lumen-sockabi::abi::TCP_CA_NAME_MAX` and
@@ -256,12 +259,19 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   MMIO window, crash-report walk; `protect_user_range_with`, one walk
   deciding each user leaf's rights, #375). `arch/x86_64/paging.rs`: CR3, TLB, NX/WP,
   PAT.
+  M11 S3 (#657): `PageCharges` owns resident/table charges; `AddressSpace::budget()` exposes authority;
+  `map_leaf` consumes Reservation tokens, fork reserves copied leaves,
+  unmap/teardown refund charges, and exec retains the process budget.
+  `mm/oom.rs::Scope` filters victims by budget and tracks independent pending
+  kills while sharing teardown generations.
   `mm/oom.rs` (#643): `recover` selects under `process::oom_decide` / `ProcTable::oom_decide`,
   marks the per-space `Record` through consuming `Selection` → `Marked` tokens,
   sends allocation-free thread-directed SI_KERNEL kills through `oom_kill_group`
   to every sharer not already exiting, then waits killably for teardown.
   `dying` checks `UserThread::is_exiting` before retry or selection, so
   robust-futex exit cleanup cannot kill another process before group exit.
+  Snap-gate retries preserve budget refusals through `RetriedFault::BudgetExceeded`
+  (#655, #657); OOM retry rechecks victim/exit state before repeating.
   An initial retry avoids unnecessary kills; queue reservation failure yields
   until teardown without allocating. Exiting winners emit INFO with the number
   of sharer kills; polling emits one INFO.
@@ -743,10 +753,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `write_back_page` holds the writeback counter guard), `mounts`, `version`; `uid_map`/`gid_map` mode `0644` where write
   opens, `truncate`/`ftruncate`, `chown`, and `utimensat` succeed (`chmod`
   `-EPERM`), and every write returns `-EPERM` regardless of offset, size, or
-  task reap; `ns/net` resolving to one kernel-wide shared immutable
-  `DevId::NSFS` (`0:10`) inode (`INIT_NET_NS`) with `-EINVAL` read/`pread64`,
+  task reap; `procfs_magic_names_use_reader_root_then_path_namespace` closes its
+  executable references before unlink and asserts both test inodes are released,
+  preventing deferred `/tmp` quota refunds in later ktests (#657); `ns/net` resolving through `net_ns_inode`'s weak registry to
+  one immutable `DevId::NSFS` (`0:10`) inode per namespace (#657) with `-EINVAL` read/`pread64`,
   `-EBADF` `pwrite64` on `O_RDONLY` fd, `-EPERM` write open, `-ESPIPE` `lseek`,
-  `NSFS_MAGIC` on `statfs`/`fstatfs`, `net:[4026531840]` fd link, zombie
+  `NSFS_MAGIC` on `statfs`/`fstatfs`, `net:[ino]` fd links (boot
+  `4026531840`, private IDs from the shared 32-bit nsfs allocator), zombie
   `lstat`/lookup/readdir succeeding while `readlink`/follow return `-ENOENT`,
   and held link after reap returning `-EACCES`, #537, #549; `mounts`: an errored
   ext4 volume
@@ -1054,6 +1067,16 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `readlink`, `symlink`, `Start::link`, `Start::rename`) and
   `stat_from_metadata`/`statx_from_metadata`; the handlers' rules are in
   ARCHITECTURE section 8, "Handlers".
+  M11 S3 (#657): shared `lumen_vfs::procfs::allocate_ns_ino` gives mount,
+  net and user namespaces non-reusing 32-bit nsfs identities. `net/namespace.rs` owns `NetNs`, the weak `NET_NAMESPACES`
+  registry (snapshot/swap/drop outside the spinlock), immutable socket namespace ownership, peer authority and refusal
+  rate limiting. The one `net/stack.rs` worker polls boot and private stacks;
+  `inet.rs` serializes Own/Uplink selection and UDP ephemeral re-homing,
+  rejects boot-port binds, checks sends and received datagrams;
+  `unix.rs` keys abstract names by namespace and type. `Process::net_ns`,
+  NEWNET clone/unshare/setns, and procfs net nsfs inodes retain namespace
+  identity. `sandbox.rs` parses `--net` and `--mem`; `tools/linux-m11/m11_net.c`
+  and `m11_mem.c` drive the S3 rows in `tests/scenarios/test_sandbox.py`.
   `net/` (M9; ARCHITECTURE sections 7, 8 and 10): `net/mod.rs` (`net::init`,
   called at boot after `linux::init`, #472/#474) and
   `net/virtio_net.rs` (#473: `VirtioNetDevice` implements lumen-net's
@@ -1108,7 +1131,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `DnsServers` and private-field `StaticConfig`/`DhcpLease` with `Display`,
   fixed-size `EthState`/`LeaseChange` tracking DHCPv4 leases without allocation
   under `NetStack::inner`, `INFO  net: eth0 dhcp ...` lease logging, and `net`
-  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483, #540, #544: `InetSocket`, `from_id_with_opts`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
+  command `eth0` status formatting from live stack addresses and default route), `net/inet.rs` (#474, #480, #481, #482, #483, #540, #544: `InetSocket`, `from_id_in`, fixed `Proto` delegations and `Proto::protocol` for C3/C4/C6,
   Lock 0 I/O locks, `Copy` shared `InetOpts` leaf (buffer sizes, `rcvbuf_locked`, timeouts, `LingerState`, `EchoedSockOpts`, `passcred` (#540), separate `IP_RECVERR`/`IPV6_RECVERR`, separate `AF_INET6` `IP_TTL` (`inet->uc_ttl`, echoed-only deviation because smoltcp has one `hop_limit` per socket, used by `IPV6_UNICAST_HOPS`), bind reuse flags),
   `KernelPollHead`, readiness mapping, shared `accepts_sol_ip` and `set_common_opt`/`get_common_opt` (completing section 8's `SOL_SOCKET`/`IPPROTO_IP`/`IPPROTO_IPV6` table incl. `SO_LINGER` preserving stored seconds when toggled off — negative `l_linger` clamps to `i32::MAX` as a documented deviation from Linux's HZ-dependent `int` truncation — `SO_KEEPALIVE`, per-socket `SO_PASSCRED` (#540), `SO_PEERCRED` returning `invalid_abi_cred` (#540), `CAP_NET_ADMIN`-gated `SO_DEBUG` -> `-EACCES` (#540), `SO_DONTROUTE`, `SO_OOBINLINE`, `SO_NO_CHECK` (#540), `CAP_NET_ADMIN`-gated `SO_RCVBUFFORCE`/`SO_SNDBUFFORCE` above `rmem_max`/`wmem_max` via `sock_buf_size` (#540), `SO_RCVLOWAT` with TCP capped via `tcp_set_rcvlowat` using Lumen's default buffer `131_072 >> 1 = 65_536` (deviation from Linux's 3 MiB default cap) or stored `sk_rcvbuf >> 1`, get-only `SO_SNDLOWAT`, and `SOL_IP` forwarding on non-raw `AF_INET6` per `ipv6_setsockopt`/`ipv6_getsockopt`; logs `log::error!` before `-EIO` on unexpected `NetOpt`),
   shared `endpoint`/`address`/`unspecified_endpoint`/`net_errno`/`buffer`/`prepared`/`deadline` (timeouts already tick-quantized in `lumen-sockabi`, #482) helpers,
@@ -1841,7 +1864,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   edge cases and S1 departures; `tests/r2.rs` covers reviewer mutants and
   round 2 regressions; `tests/invariant.rs` checks fixed-seed
   sequences of all credential transitions and confinement to sandbox grants.
-- `crates/lumen-proc`: the POSIX process tree as logic (M8, #341;
+- `crates/lumen-proc`: the POSIX process tree as host-testable logic (M8, #341;
   ARCHITECTURE section 8): `ProcTree` (pids from 2 to a maximum, wrapping,
   never one in use as a pid, pgid or sid; `spawn_init`, `spawn_root`,
   `fork`, `exec`, `exit` with a reaper giving an `ExitOutcome` of
@@ -1859,6 +1882,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `siginfo`), `ExitStatus`, `RusageSlot`/`SlotRef`, `Errno`/`Bug`/`Error`
   (host-tested, incl. a model, `tests/alloc.rs`: what each operation
   allocates, `tests/threads.rs` (#382), and `src/tests/pid.rs` (#341, #388)).
+  M11 S3 (#657): `budget::MemBudget`, `PageCharges` and `Reservation` own
+  atomic resident/table charges, charge-neutral moves and refunds; `RateLimit`
+  tests warning admission and suppression counts. `MovingReservation` carries
+  charge-neutral CoW/mremap ownership; partial rollback and guard tests pin
+  its invariants. The kernel process table scopes candidates by budget Arc
+  identity before `oom::choose_victim` applies the host-tested badness ordering.
+
 - `crates/lumen-trace`: lock-free trace ring (host-tested, incl. threads;
   `read_since`: a polling reader's events since a sequence number, each
   number copied or counted missed once), `kind` (every kind's number, `Stream`
@@ -2196,7 +2226,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   and kept, a WARN or ERROR failing it unless allowed or host-timed;
   `PROMPT`, `PROMPT_LINE` for line-anchored table commands; `heap_line`, `mem_frames`, `assert_frame_floor`, `blk_dirty`
   (4 KiB blocks), `parse_kv_lines`, `settle_screen_shells`),
-  `klog.py` (the kernel log line's format, as kernel/src/klog.rs
+  `klog.py` (`SANDBOX_NET_DENIED`/`SANDBOX_OOM_KILL` match S3 refusals and victims; the kernel log line's format, as kernel/src/klog.rs
   prints it; `HOST_TIMED`, the warnings a loaded host can cause on its own,
   each tied to the kernel's text — incl. the 2 s TLB shootdown stall warning, #376 — and `unexpected_warnings`, a run's "no
   warning" check without them; `HOLDING`, `HELD_BACK`, `HELD_ALL`: a
@@ -2532,7 +2562,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
-- `tools/linux-m11/` (#652, #653, #654, #656, #658): M11 test probes staged in
+- `tools/linux-m11/` (#652, #653, #654, #656, #657, #658): M11 test probes staged in
   `alpine-rootfs.ext4` and `alpine-dev.ext4`: `m11_winch` (Rust, built with
   `$(MUSL_EXE)`) prints `W <n> <rows> <cols>` for foreground SIGWINCH/PTY
   resize. The static musl C probes use `zig cc`: `m11_cred` checks credentials,
@@ -2543,10 +2573,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the noexec-root scenario runs `m11_cred`;
   `m11_xray` (`-pthread`) exercises 1000 `getppid`, 64 anon faults, 32 child
   CoW faults, and a futex wait/wake handshake for X-ray's Linux workload
-  scenario; `m11_undo` (#658) parks across live `undo` holding a pre-snapshot
-  file and a post-snapshot file open and mapped, verifying pre-snapshot bytes
-  on refresh and `ESTALE`/`SIGBUS` on the stale file. `test_sandbox.py` drives
-  the credential and escape probes and `test_fs.py` drives `m11_undo`.
+  scenario. `m11_net` checks peer policy and abstract socket isolation;
+  `m11_mem` coordinates budget members and a larger outsider; `m11_undo` (#658)
+  parks across live `undo` holding a pre-snapshot file, a post-snapshot file,
+  and a post-snapshot directory open/mapped/cwd, verifying pre-snapshot bytes
+  on refresh, `ESTALE`/`SIGBUS` on the stale file, and `ENOENT`/`ESTALE` on
+  the stale cwd/dirfd. `test_sandbox.py` drives the credential, escape, net,
+  and mem probes, and `test_fs.py` drives `m11_undo`.
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

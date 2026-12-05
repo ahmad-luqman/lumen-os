@@ -183,7 +183,7 @@ impl MountBackend for BootMounts {
 
     fn mount_root(&self, fs: Arc<dyn FileSystem>, caches: &dyn MountCaches) -> Result<(), VfsError> {
         let root = fs.root_inode();
-        let namespace = MntNamespace::new(fs, 0)?;
+        let namespace = MntNamespace::new_initial(fs, 0)?;
         {
             let mut initial = INITIAL.lock();
             if initial.is_some() {

@@ -51,6 +51,21 @@ struct Options {
     v6only: bool,
     maxseg: u16,
 }
+
+/// Allocation-free state transferable before a socket's first route choice.
+/// No port, transport, queue or namespace-owned reference is included.
+#[derive(Clone, Copy)]
+pub struct UnboundState {
+    options: Options,
+    rd: bool,
+    wr: bool,
+    error: Option<NetError>,
+}
+impl UnboundState {
+    fn of(e: &Entry) -> Self {
+        Self { options: e.options, rd: e.rd, wr: e.wr, error: e.error }
+    }
+}
 impl Options {
     fn fin_wait2_deadline(&self, now: Instant) -> Option<Instant> {
         self.linger2.timeout().map(|timeout| now + timeout)
@@ -584,6 +599,61 @@ impl<D: NetDevice> Stack<D> {
         self.live.push(idx);
         Ok(id)
     }
+
+    /// Snapshot only a socket which has never acquired a local binding or
+    /// transport. The owner serializes this with operations on that socket.
+    pub fn unbound_state(&self, id: SockId) -> Result<UnboundState, NetError> {
+        let e = self.entry(id)?;
+        if !e.bound.is_none() || e.role != Role::Fresh || e.handles.iter().any(Option::is_some) {
+            return Err(NetError::Inval);
+        }
+        Ok(UnboundState::of(e))
+    }
+
+    /// Snapshot a UDP wildcard bind with a kernel-chosen port, before any
+    /// connection or send. Re-homing deliberately discards its old port/queues.
+    pub fn udp_rehome_state(&self, id: SockId) -> Result<UnboundState, NetError> {
+        let e = self.entry(id)?;
+        if e.proto != Proto::Udp
+            || !e.bound.is_port()
+            || e.bound.addr().is_some()
+            || e.bind_port_lock
+            || e.peer.is_some()
+            || e.sent
+        {
+            return Err(NetError::Inval);
+        }
+        Ok(UnboundState::of(e))
+    }
+
+    /// Restore pre-route options and shutdown state into a newly opened slot.
+    pub fn install_unbound_state(&mut self, id: SockId, state: UnboundState) -> Result<(), NetError> {
+        self.unbound_state(id)?;
+        let e = self.entry_mut(id)?;
+        e.options = state.options;
+        e.rd = state.rd;
+        e.wr = state.wr;
+        e.error = state.error;
+        Ok(())
+    }
+    /// Restrict a fresh uplink socket's implicit bind to eth0, excluding lo.
+    /// No port or transport buffer is allocated until connect or send.
+    pub fn restrict_to_eth(&mut self, id: SockId, peer: IpAddress) -> Result<(), NetError> {
+        self.unbound_state(id)?;
+        let v6 = canonical(peer).is_ipv6();
+        if self.entry(id)?.options.v6only && !v6 {
+            return Err(NetError::NetUnreach);
+        }
+        let addr = self
+            .interface_addresses(IfaceId::Eth0)
+            .iter()
+            .map(|cidr| cidr.address())
+            .find(|addr| addr.is_ipv6() == v6)
+            .ok_or(NetError::NetUnreach)?;
+        self.entry_mut(id)?.bound = LocalBind::AddrOnly(AddrBind { addr, reuse_addr: false, reuse_port: false });
+        Ok(())
+    }
+
     fn live_entries(&self) -> impl Iterator<Item = &Entry> {
         self.live.iter().map(|&i| self.entries[i].as_ref().unwrap())
     }
@@ -684,6 +754,11 @@ impl<D: NetDevice> Stack<D> {
     }
     fn slot_free(&self, idx: usize) -> bool {
         self.entries[idx].is_none() && self.dirty[idx].is_none()
+    }
+    /// Bookkeeping slots reusable after close notifications have been drained.
+    /// A removed entry with a pending generation notification is still busy.
+    pub fn free_socket_slots(&self) -> usize {
+        (0..self.entries.len()).filter(|&i| self.slot_free(i)).count()
     }
     /// Exact preparations consumed on success. Re-call under the same stack
     /// lock hold as the operation after preparing buffers outside the lock;
@@ -2514,6 +2589,18 @@ impl<D: NetDevice> Stack<D> {
         })
         .map(|p| reported(p, e.options.v6))
     }
+    /// Whether TCP connect has already reported its established connection,
+    /// or the socket is listening (Linux answers EISCONN before peer policy).
+    pub fn connect_is_complete(&self, id: SockId) -> bool {
+        self.entry(id).is_ok_and(|e| {
+            e.proto == Proto::Tcp && ((e.connected && e.connect_reported) || matches!(e.role, Role::Listener { .. }))
+        })
+    }
+    /// An outstanding TCP handshake must answer EALREADY before peer policy.
+    pub fn connect_in_progress(&self, id: SockId) -> bool {
+        self.entry(id).is_ok_and(|e| e.proto == Proto::Tcp && e.peer.is_some() && !e.connected)
+            && self.tcp_ref(id).is_ok_and(|s| s.state() != tcp::State::Closed)
+    }
     /// Returns the peer in the socket’s reported family, or None if absent/stale.
     pub fn remote_endpoint(&self, id: SockId) -> Option<IpEndpoint> {
         let e = self.entry(id).ok()?;
@@ -3566,6 +3653,119 @@ mod diagnostic_tests {
             0
         }
     }
+    #[test]
+    fn udp_rehome_checks_each_guard() {
+        let budget = Box::leak(Box::new(Budget::new(1024 * 1024)));
+        for guard in ["none", "proto", "unbound", "addr", "port", "peer", "sent"] {
+            let mut s = Stack::<Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 1).unwrap();
+            let id = s.open(Family::V4, Proto::Udp).unwrap();
+            let mut preps = [prepare_udp(budget, BufSizes::default()).unwrap()].into_iter();
+            s.bind(id, BindReq::default(), Preps::Udp(&mut preps), Instant::ZERO).unwrap();
+            assert!(s.udp_rehome_state(id).is_ok());
+            let e = s.entry_mut(id).unwrap();
+            match guard {
+                "proto" => e.proto = Proto::Tcp,
+                "unbound" => e.bound = LocalBind::None,
+                "addr" => {
+                    if let LocalBind::Port { bound, .. } = &mut e.bound {
+                        bound.addr = Some(IpAddress::v4(127, 0, 0, 1));
+                    }
+                }
+                "port" => e.bind_port_lock = true,
+                "peer" => e.peer = Some(IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 7)),
+                "sent" => e.sent = true,
+                _ => {}
+            }
+            assert_eq!(s.udp_rehome_state(id).is_ok(), guard == "none", "{guard}");
+        }
+    }
+    #[test]
+    fn unbound_state_rejects_address_only_and_eth_restriction_uses_peer_family() {
+        for (family, peer, only, ok) in [
+            (Family::V4, IpAddress::v4(10, 0, 2, 100), false, true),
+            (Family::V6, IpAddress::Ipv6(Ipv4Address::new(10, 0, 2, 100).to_ipv6_mapped()), false, true),
+            (Family::V6, IpAddress::Ipv6(Ipv6Address::LOCALHOST), false, false),
+            (Family::V6, IpAddress::Ipv6(Ipv6Address::LOCALHOST), true, false),
+            (Family::V6, IpAddress::v4(10, 0, 2, 100), true, false),
+        ] {
+            let mut s = Stack::<Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 1).unwrap();
+            s.attach_eth(
+                Device { ready: false },
+                EthConfig::Static { addr: Ipv4Cidr::new(Ipv4Address::new(10, 0, 2, 15), 24), router: None },
+                Instant::ZERO,
+                2,
+            )
+            .unwrap();
+            let id = s.open(family, Proto::Udp).unwrap();
+            s.entry_mut(id).unwrap().options.v6only = only;
+            assert_eq!(s.restrict_to_eth(id, peer), if ok { Ok(()) } else { Err(NetError::NetUnreach) });
+            if ok {
+                assert_eq!(s.entry(id).unwrap().bound.addr(), Some(IpAddress::v4(10, 0, 2, 15)));
+                assert!(s.entry(id).unwrap().handles.iter().all(Option::is_none));
+                assert!(s.unbound_state(id).is_err());
+            } else {
+                assert!(s.unbound_state(id).is_ok());
+            }
+        }
+    }
+    #[test]
+    fn connect_completion_distinguishes_listener_syn_sent_and_reported() {
+        let mut s = Stack::<Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 1).unwrap();
+        let id = s.open(Family::V4, Proto::Tcp).unwrap();
+        s.entry_mut(id).unwrap().role = Role::Listener { backlog: 1, sizes: BufSizes::default() };
+        assert!(s.connect_is_complete(id));
+        s.entry_mut(id).unwrap().role = Role::Fresh;
+        let b = Box::leak(Box::new(Budget::new(1024 * 1024)));
+        assert_eq!(
+            s.connect(
+                id,
+                IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 7),
+                Some(ConnectPrep::Tcp(prepare_tcp(b, BufSizes::default()).unwrap())),
+                Instant::ZERO
+            ),
+            Err(NetError::InProgress)
+        );
+        assert!(!s.connect_is_complete(id));
+        assert!(s.connect_in_progress(id));
+        s.entry_mut(id).unwrap().connected = true;
+        assert!(!s.connect_is_complete(id));
+        s.entry_mut(id).unwrap().connect_reported = true;
+        assert!(s.connect_is_complete(id));
+        assert!(!s.connect_in_progress(id));
+    }
+    #[test]
+    fn namespace_migration_rejects_role_or_transport_and_preserves_error() {
+        let mut own = Stack::<Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 1).unwrap();
+        let id = own.open(Family::V4, Proto::Tcp).unwrap();
+        own.entry_mut(id).unwrap().role = Role::Active;
+        assert!(own.unbound_state(id).is_err());
+        own.entry_mut(id).unwrap().role = Role::Listener { backlog: 1, sizes: BufSizes::default() };
+        assert!(own.unbound_state(id).is_err());
+        own.entry_mut(id).unwrap().role = Role::Fresh;
+        let budget = Box::leak(Box::new(Budget::new(1024 * 1024)));
+        let prep = prepare_tcp(budget, BufSizes::default()).unwrap();
+        assert_eq!(
+            own.connect(
+                id,
+                IpEndpoint::new(IpAddress::v4(127, 0, 0, 1), 4444),
+                Some(ConnectPrep::Tcp(prep)),
+                Instant::ZERO
+            ),
+            Err(NetError::InProgress)
+        );
+        // Isolate each defensive guard while retaining a real SYN-SENT transport.
+        own.entry_mut(id).unwrap().bound = LocalBind::None;
+        assert!(own.unbound_state(id).is_err());
+        own.entry_mut(id).unwrap().role = Role::Fresh;
+        assert!(own.unbound_state(id).is_err());
+        let udp = own.open(Family::V4, Proto::Udp).unwrap();
+        own.entry_mut(udp).unwrap().error = Some(NetError::ConnRefused);
+        let state = own.unbound_state(udp).unwrap();
+        let target = own.open(Family::V4, Proto::Udp).unwrap();
+        own.install_unbound_state(target, state).unwrap();
+        assert_eq!(own.take_error(target), Some(NetError::ConnRefused));
+    }
+
     #[test]
     fn blocked_ethernet_preserves_loopback_and_socket_deadlines() {
         let mut stack = Stack::<Device>::try_new(Loopback::try_new(65535, 16).unwrap(), Instant::ZERO, 474).unwrap();

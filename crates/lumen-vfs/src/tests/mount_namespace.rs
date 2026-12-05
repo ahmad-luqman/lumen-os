@@ -126,6 +126,10 @@ fn namespace_copy_remaps_paths_and_keeps_flags_and_topology_independent() {
     ns.remount_bind(&bound, MountPolicy::NOSUID, false).unwrap();
     let copy = ns.copy_mnt_ns(&root, &cwd).unwrap();
     assert_ne!(ns.id(), copy.namespace.id());
+    assert!(ns.id() > crate::procfs::INO_INIT_USER_NS);
+    assert!(u32::try_from(copy.namespace.id()).is_ok());
+    let net = crate::procfs::allocate_ns_ino().unwrap();
+    assert_ne!(crate::procfs::ProcKind::NetNs(net).ino(), crate::procfs::ProcKind::MntNs(ns.id()).ino());
     assert_ne!(copy.root.mount().id(), root.mount().id());
     assert_ne!(copy.cwd.mount().id(), cwd.mount().id());
     assert!(Arc::ptr_eq(copy.cwd.inode(), cwd.inode()));

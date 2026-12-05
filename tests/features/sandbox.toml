@@ -219,3 +219,110 @@ tests = [
     "cargo:lumen-vfs",
     "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_chroot_plain_directory_names_exe_cwd_and_root",
 ]
+
+[[feature]]
+name = "Network namespaces, peer grants and retained socket ownership (#657)"
+milestone = "M11"
+tests = [
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::linux::syscall::cred::network_namespace_unshare_setns_and_nsfs_identity",
+    "ktest:lumen_kernel::net::unix::network_namespace_abstract_names_and_socket_creation_lifetime",
+    "ktest:lumen_kernel::net::inet::network_namespace_udp_policy_and_fixed_stack",
+    "scenario:test_sandbox::test_network_policy_blocks_disallowed_peer",
+]
+
+[[feature]]
+name = "Sandbox memory reservations and scoped OOM (#657)"
+milestone = "M11"
+tests = [
+    "cargo:lumen-proc",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_balances_fork_unmap_and_exit",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_refusal_and_spurious_fault_do_not_take_frames",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_unused_fault_reservation_is_refunded",
+    "ktest:lumen_kernel::linux::process::sandbox_budget_exec_retains_authority_and_releases_old_charges",
+    "ktest:lumen_kernel::linux::sandbox::sandbox_memory_size_validates_units_alignment_and_overflow",
+    "scenario:test_sandbox::test_sandbox_memory_budget_kills_inside_only",
+]
+
+[[feature]]
+name = "Independent sandbox OOM pending flags (#657)"
+milestone = "M11"
+tests = ["ktest:lumen_kernel::mm::oom::sandbox_budget_pending_is_independent_and_teardown_wakes"]
+
+[[feature]]
+name = "Concurrent OOM scopes wait for retiring victims (#657)"
+milestone = "M11"
+tests = ["ktest:lumen_kernel::mm::oom::sandbox_budget_selection_waits_for_another_scopes_pending_victim"]
+
+[[feature]]
+name = "Network namespace cloning retains immutable memory budgets (#657)"
+milestone = "M11"
+tests = ["ktest:lumen_kernel::linux::process::network_namespace_clone_and_switch_preserve_memory_budget"]
+
+[[feature]]
+name = "UDP receive policy consumes denied datagrams including PEEK (#657)"
+milestone = "M11"
+tests = ["ktest:lumen_kernel::net::inet::network_namespace_udp_receive_drops_denied_peek_and_keeps_allowed_data"]
+
+[[feature]]
+name = "File faults and mremap preserve memory charges (#657)"
+milestone = "M11"
+tests = ["ktest:lumen_kernel::mm::user_vm::sandbox_budget_file_fault_and_mremap_balance"]
+
+[[feature]]
+name = "Private binds, invalid faults and uplink loopback isolation (#657)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::net::inet::network_namespace_bind_cannot_claim_boot_ports",
+    "ktest:lumen_kernel::net::inet::network_namespace_uplink_excludes_boot_loopback",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_full_preserves_invalid_and_bus_faults",
+]
+
+[[feature]]
+name = "Namespace lifetime, peer grants and private interfaces (#657)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::net::namespace::network_namespace_widen_is_monotonic_and_boot_local_is_exact",
+    "ktest:lumen_kernel::net::namespace::network_namespace_last_owner_and_exit_release_registry_entry",
+    "ktest:lumen_kernel::net::inet::network_namespace_listen_icmp_interfaces_and_accepted_traffic",
+    "ktest:lumen_kernel::vfs::procfs::network_namespace_port_range_sysctl_is_private",
+]
+
+[[feature]]
+name = "UDP migration, retry eligibility and destination errno precedence (#657)"
+milestone = "M11"
+tests = [
+    "cargo:lumen-net",
+    "ktest:lumen_kernel::net::inet::network_namespace_udp_ephemeral_rehomes_and_receives_reply",
+    "ktest:lumen_kernel::net::inet::network_namespace_udp_rehome_failures_preserve_eligibility",
+    "ktest:lumen_kernel::net::inet::network_namespace_invalid_destinations_keep_stack_errno",
+]
+
+[[feature]]
+name = "Charge-neutral CoW and mremap with partial rollback (#657)"
+milestone = "M11"
+tests = [
+    "cargo:lumen-proc",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_mremap_moves_without_double_charge",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_partial_mremap_rollback_preserves_source",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_exact_fit_fork_and_shared_anon_population",
+    "ktest:lumen_kernel::mm::user_vm::sandbox_budget_populate_usercopy_shared_file_and_injected_failure",
+    "ktest:lumen_kernel::mm::frame::fork_copy_out_of_frames_rolls_back",
+]
+
+[[feature]]
+name = "Budget victim membership and teardown-driven OOM waits (#657)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::mm::oom::sandbox_budget_empty_allocator_is_global_and_scope_uses_identity",
+    "ktest:lumen_kernel::mm::oom::sandbox_budget_selection_excludes_larger_outsiders",
+    "ktest:lumen_kernel::mm::oom::oom_shortage_waits_until_victim_teardown",
+]
+
+[[feature]]
+name = "Shared non-reusing 32-bit nsfs identities (#657)"
+milestone = "M11"
+tests = [
+    "cargo:lumen-vfs",
+    "ktest:lumen_kernel::linux::syscall::cred::network_namespace_unshare_setns_and_nsfs_identity",
+]

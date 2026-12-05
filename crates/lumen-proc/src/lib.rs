@@ -107,6 +107,7 @@ extern crate alloc;
 #[cfg(test)]
 extern crate std;
 
+pub mod budget;
 pub mod oom;
 
 mod errno;

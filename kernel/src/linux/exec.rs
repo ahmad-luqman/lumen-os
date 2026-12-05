@@ -351,7 +351,7 @@ impl Exec {
         envp: &[&[u8]],
         execfn: &[u8],
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
-        self.load_with_stack(argv, envp, execfn, lumen_vm::StackSize::DEFAULT, u64::MAX)
+        self.load_with_stack(argv, envp, execfn, lumen_vm::StackSize::DEFAULT, u64::MAX, None)
     }
 
     /// Load both images with a fresh AT_RANDOM, this exec's stack size, and
@@ -363,10 +363,12 @@ impl Exec {
         execfn: &[u8],
         stack: lumen_vm::StackSize,
         rlimit_as: u64,
+        budget: Option<Arc<lumen_proc::budget::MemBudget>>,
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
-        self.load_inner(argv, envp, execfn, at_random_bytes(), stack, rlimit_as)
+        self.load_inner(argv, envp, execfn, at_random_bytes(), stack, rlimit_as, budget)
     }
 
+    #[allow(clippy::too_many_arguments)] // Explicit exec budget accompanies the image and stack policy.
     fn load_inner(
         &self,
         argv: &[&[u8]],
@@ -375,9 +377,10 @@ impl Exec {
         random: [u8; 16],
         stack: lumen_vm::StackSize,
         rlimit_as: u64,
+        budget: Option<Arc<lumen_proc::budget::MemBudget>>,
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
         let (main, interp) = self.images();
-        AddressSpace::from_images_with_stack(main, interp, argv, envp, execfn, random, stack, rlimit_as)
+        AddressSpace::from_images_with_stack(main, interp, argv, envp, execfn, random, stack, rlimit_as, budget)
             .map_err(ExecError::Load)
     }
 
@@ -390,7 +393,7 @@ impl Exec {
         execfn: &[u8],
         random: [u8; 16],
     ) -> Result<(AddressSpace, LoadedProgram), ExecError> {
-        self.load_inner(argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT, u64::MAX)
+        self.load_inner(argv, envp, execfn, random, lumen_vm::StackSize::DEFAULT, u64::MAX, None)
     }
 }
 
@@ -834,7 +837,15 @@ crate::ktest!(
         kassert_eq!(file.open_count(), 1);
         for (size, size_rounded) in [(0, 131072), (131073, 135168), (67108864, 67108864), (u64::MAX, 268435456)] {
             let (space, _) = exec
-                .load_inner(&[b"stream"], &[], b"stream", [0; 16], lumen_vm::StackSize::from_rlimit(size), u64::MAX)
+                .load_inner(
+                    &[b"stream"],
+                    &[],
+                    b"stream",
+                    [0; 16],
+                    lumen_vm::StackSize::from_rlimit(size),
+                    u64::MAX,
+                    None,
+                )
                 .map_err(|_| "stream load")?;
             let bottom = USER_STACK_TOP - size_rounded;
             kassert!(space.contains_vma(bottom));
@@ -1037,7 +1048,117 @@ crate::ktest!(
         closer.join();
         kassert!(closed_done.load(Ordering::Acquire));
         kassert_eq!(m.fs.gate().active_count(), 0);
+        kassert_eq!(m.fs.gate().current_thread_depth(), 0);
         drop(exec);
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+crate::ktest!(
+    fn exec_dynamic_binary_and_error_paths_release_snap_gate_cleanly() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use lumen_elf::loader::ET_DYN;
+        use lumen_vfs::FileSystem;
+
+        use crate::{kassert, kassert_eq};
+
+        // Dynamically linked binary and its interpreter on the same ext4 volume
+        // take two guards on one SnapGate. Dropping `Exec` directly (the
+        // `sys_execve` path) drops `main` before `interp`; error paths also
+        // drop partially constructed `Image`s. None may panic or leak active
+        // count or thread depth.
+        let m = crate::vfs::ext4::ktest_util::mount(crate::vfs::build_minimal_ext4_image_blocks(256), 489)?;
+        let gate = m.fs.gate();
+
+        let write_file = |name: &[u8], bytes: &[u8]| -> Result<Arc<dyn lumen_vfs::VfsInode>, &'static str> {
+            let inode = m.root.create(name, 0o755).map_err(|_| "create ext4 file")?;
+            inode.write_at(0, bytes).map_err(|_| "write ext4 file")?;
+            Ok(inode)
+        };
+        let open_exec_file = |inode: &Arc<dyn lumen_vfs::VfsInode>, path: &[u8]| -> Result<ExecFile, VfsError> {
+            let open = lumen_vfs::OpenGuard::try_new(Arc::clone(inode))?;
+            let guard = Arc::new(ExecGuard::new(open, None));
+            Ok(ExecFile {
+                source: ImageSource::File(guard),
+                image: Some(ImageFile { dev: m.fs.dev_id(), ino: inode.ino(), path: Arc::from(path) }),
+            })
+        };
+
+        let interp_inode = write_file(b"ld.so", &test_interp(ET_DYN, 0x10000, 0x1000, 0x100, &[]))?;
+        let main_inode = write_file(b"dyn-main", &test_dynamic_main(ET_DYN, 0, b"/ld.so"))?;
+        let missing_inode = write_file(b"dyn-miss", &test_dynamic_main(ET_DYN, 0, b"/missing"))?;
+        let bad_interp_main = write_file(b"dyn-badi", &test_dynamic_main(ET_DYN, 0, b"/bad"))?;
+        let bad_inode = write_file(b"bad", b"not an elf")?;
+        m.fs.sync().map_err(|_| "sync ext4 test binaries")?;
+
+        // 1. Dynamic binary + interpreter on the same ext4 volume, dropped
+        //    directly without calling `release_snap_gates` (exact `sys_execve`
+        //    drop order: `main` drops before `interp`).
+        let main_file = open_exec_file(&main_inode, b"/dyn-main").map_err(|_| "open main")?;
+        let interp_ref = Arc::clone(&interp_inode);
+        let exec = Exec::from_file(main_file, move |raw| {
+            if raw != b"/ld.so" {
+                return Err(VfsError::NoEnt);
+            }
+            open_exec_file(&interp_ref, raw)
+        })
+        .map_err(|_| "Exec::from_file dynamic")?;
+        kassert_eq!(gate.active_count(), 1);
+        kassert_eq!(gate.current_thread_depth(), 2);
+
+        let closed_done = Arc::new(AtomicBool::new(false));
+        let gate_bg = Arc::clone(gate);
+        let done_bg = Arc::clone(&closed_done);
+        let closer = crate::sched::spawn("exec-dyn-cls", move || {
+            if let Ok(closed) = gate_bg.close() {
+                done_bg.store(true, Ordering::Release);
+                drop(closed);
+            }
+        })
+        .map_err(|_| "spawn closer")?;
+
+        kassert!(crate::smp::spin_until(crate::time::now_ns() + crate::vfs::snap_gate::KTEST_SAFETY_CAP_NS, || gate
+            .drain_waiters()
+            == 1));
+        kassert!(!closed_done.load(Ordering::Acquire));
+
+        let (space, _) = exec.load(&[b"dyn-main"], &[], b"/dyn-main").map_err(|_| "dynamic load")?;
+        space.teardown();
+        kassert!(!closed_done.load(Ordering::Acquire));
+        kassert_eq!(gate.active_count(), 1);
+        kassert_eq!(gate.current_thread_depth(), 2);
+
+        // Drop `exec` directly (releases `main`'s guard first, then `interp`'s).
+        drop(exec);
+        closer.join();
+        kassert!(closed_done.load(Ordering::Acquire));
+        kassert_eq!(gate.active_count(), 0);
+        kassert_eq!(gate.current_thread_depth(), 0);
+
+        // 2. Error path: interpreter missing after `main` entered the gate.
+        let miss_file = open_exec_file(&missing_inode, b"/dyn-miss").map_err(|_| "open dyn-miss")?;
+        let err = Exec::from_file(miss_file, |_| Err(VfsError::NoEnt)).err();
+        kassert!(matches!(err, Some(ExecError::InterpRead { err: VfsError::NoEnt, .. })));
+        kassert_eq!(gate.active_count(), 0);
+        kassert_eq!(gate.current_thread_depth(), 0);
+
+        // 3. Error path: bad ELF in `main` after `main` entered the gate.
+        let bad_main = open_exec_file(&bad_inode, b"/bad").map_err(|_| "open bad")?;
+        let err = Exec::from_file(bad_main, |_| Err(VfsError::NoEnt)).err();
+        kassert!(matches!(err, Some(ExecError::Load(_))));
+        kassert_eq!(gate.active_count(), 0);
+        kassert_eq!(gate.current_thread_depth(), 0);
+
+        // 4. Error path: bad ELF in interpreter after both images entered the gate.
+        let bad_interp_src = open_exec_file(&bad_interp_main, b"/dyn-badi").map_err(|_| "open dyn-badi")?;
+        let bad_ref = Arc::clone(&bad_inode);
+        let err = Exec::from_file(bad_interp_src, move |raw| open_exec_file(&bad_ref, raw)).err();
+        kassert!(matches!(err, Some(ExecError::InterpBad { .. })));
+        kassert_eq!(gate.active_count(), 0);
+        kassert_eq!(gate.current_thread_depth(), 0);
+
         Ok(())
     }
 );

@@ -645,7 +645,7 @@ mod tests {
                 let planned = crate::linux::exec::Exec::from_path("/tmp/b3-exec-as").map_err(|_| "plan exec")?;
                 let big_stack = lumen_vm::StackSize::from_rlimit(u64::MAX);
                 let (loaded, _) = planned
-                    .load_with_stack(&[b"b3"], &[], b"/tmp/b3-exec-as", big_stack, 64 * P)
+                    .load_with_stack(&[b"b3"], &[], b"/tmp/b3-exec-as", big_stack, 64 * P, None)
                     .map_err(|_| "exec with 256 MiB stack reservation under 64P RLIMIT_AS")?;
                 let loaded = alloc::sync::Arc::new(loaded);
                 // MAP_FIXED 1 page deep inside the uncommitted stack reservation does NOT lower

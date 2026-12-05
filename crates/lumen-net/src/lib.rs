@@ -11,6 +11,7 @@ extern crate std;
 
 pub mod device;
 mod memory;
+pub mod namespace;
 mod packet;
 mod port;
 mod stack;
@@ -512,7 +513,7 @@ pub struct LoopbackPoll {
     pub queued_after_egress: usize,
 }
 
-pub(crate) fn canonical(addr: IpAddress) -> IpAddress {
+pub fn canonical(addr: IpAddress) -> IpAddress {
     match addr {
         IpAddress::Ipv6(v6) => v6.to_ipv4_mapped().map(IpAddress::Ipv4).unwrap_or(addr),
         _ => addr,
@@ -530,7 +531,7 @@ impl IpFamily for IpAddress {
         matches!(self, Self::Ipv6(_))
     }
 }
-pub(crate) fn loopback(addr: IpAddress) -> bool {
+pub fn loopback(addr: IpAddress) -> bool {
     match canonical(addr) {
         IpAddress::Ipv4(v4) => v4.octets()[0] == 127,
         IpAddress::Ipv6(v6) => v6 == Ipv6Address::LOCALHOST,

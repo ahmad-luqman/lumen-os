@@ -2900,6 +2900,8 @@ M11_PROGRAMS = {
     "m11_escape": "tools/linux-m11/m11_escape.c",
     "m11_xray": "tools/linux-m11/m11_xray.c",
     "m11_undo": "tools/linux-m11/m11_undo.c",
+    "m11_net": "tools/linux-m11/m11_net.c",
+    "m11_mem": "tools/linux-m11/m11_mem.c",
 }
 
 
