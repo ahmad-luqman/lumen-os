@@ -8,7 +8,7 @@
 //! ran it (or, at the start of a pipeline, to the next command; a usage or
 //! error line goes to the console all the same: `Ctx::fail`).
 
-use super::{Ctx, crash, pipe, sysinfo, xray};
+use super::{Ctx, crash, pipe, snap, sysinfo, xray};
 use crate::arch;
 use alloc::string::String;
 use core::arch::asm;
@@ -289,6 +289,20 @@ pub static COMMANDS: Table<Run> = Table(&[
         run: crate::blk::command,
     },
     Command {
+        name: "snap",
+        args: &[&["status", "list", "commit"]],
+        usage: snap::SNAP_USAGE.split_at("usage: snap ".len()).1,
+        about: "volume snapshots: take one, show status/list, or commit layers into base",
+        run: snap::snap_command,
+    },
+    Command {
+        name: "undo",
+        args: &[&["all"]],
+        usage: snap::UNDO_USAGE.split_at("usage: undo ".len()).1,
+        about: "revert the root volume to a snapshot (N1: takes effect at the next boot)",
+        run: snap::undo_command,
+    },
+    Command {
         name: "mount",
         args: &[],
         usage: "",
@@ -320,6 +334,7 @@ pub static COMMANDS: Table<Run> = Table(&[
             "rmdir",
             "rename",
             "ls",
+            "fsync",
             "dev-tmp-proc",
         ]],
         usage: "<op> [args...]",

@@ -22,7 +22,7 @@ make gvisor-mm-tests # cross-build the pinned 17-binary mm/signal gVisor subset
 make rootfs-gvisor   # deterministic Alpine gVisor test image (build/alpine-gvisor.ext4: minirootfs + 34 static binaries)
 make rootfs-gvisor-mm # deterministic Alpine mm/signal gVisor image (build/alpine-gvisor-mm.ext4)
 make app NAME=foo    # a new app: apps/foo copied from apps/template (tools/new-app.sh); `make build` bundles it
-make run             # QEMU with a window, serial on your terminal (Ctrl-A x quits; HEADLESS=1; SOUND=1 for beep/play; DESKTOP=1 starts the desktop; ROOTFS=1 attaches build/alpine-rootfs.ext4 via virtio-blk)
+make run             # QEMU with a window, serial on your terminal (Ctrl-A x quits; HEADLESS=1; SOUND=1 for beep/play; DESKTOP=1 starts the desktop; ROOTFS=1 attaches build/alpine-rootfs.ext4 via virtio-blk; SNAP=1 attaches build/lumen-snapstore.img)
 make debug           # QEMU paused + gdb attached, stopped at kmain
 make test            # everything CI runs: host tests, flag audit, QEMU scenarios
 make test-host       # cargo test + harness self-tests (fast, no QEMU)

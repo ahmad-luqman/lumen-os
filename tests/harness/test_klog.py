@@ -14,6 +14,15 @@ from lumen_harness.klog import (
     OOM_KILL_WARNING,
     OOM_POLL_INFO,
     OOM_WRITABLE_FALLBACK_WARNING,
+    SNAP_CLEAN_ATTACHED_INFO,
+    SNAP_COMMIT_UNREADABLE_ERROR,
+    SNAP_COMMITTED_INFO,
+    SNAP_CRASH_RECOVERY_WARN,
+    SNAP_FOREIGN_STORE_ERROR,
+    SNAP_MISSING_STORE_ERROR,
+    SNAP_TAKEN_INFO,
+    SNAP_UNDO_COMPLETED_INFO,
+    SNAP_UNDO_PENDING_INFO,
     UNDERRUNS,
     is_host_timed,
     unexpected_warnings,
@@ -208,3 +217,97 @@ def test_oom_writable_fallback_warning_is_exact_and_not_host_timed():
     assert not re.search(OOM_WRITABLE_FALLBACK_WARNING, line + " extra")
     stamped = f"[    1.000000] {line}"
     assert unexpected_warnings(stamped + "\n", accel="tcg") == [stamped]
+
+
+@pytest.mark.parametrize(
+    ("pattern", "source", "snippets", "example", "groups"),
+    [
+        (
+            SNAP_TAKEN_INFO,
+            "kernel/src/shell/snap.rs",
+            ('"snapshot {id} taken (label {shown})"',),
+            "INFO  snap: snapshot 1 taken (label baseline)",
+            {"id": "1", "label": "baseline"},
+        ),
+        (
+            SNAP_COMMITTED_INFO,
+            "kernel/src/shell/snap.rs",
+            ('"committed {} layer(s), {} blocks"',),
+            "INFO  snap: committed 2 layer(s), 14 blocks",
+            {"layers": "2", "blocks": "14"},
+        ),
+        (
+            SNAP_CLEAN_ATTACHED_INFO,
+            "kernel/src/vfs/mod.rs",
+            ('"attached clean snapshot store blk{store_blk_id} to blk{base_blk_id}"',),
+            "INFO  snap: attached clean snapshot store blk1 to blk0",
+            {"store": "1", "base": "0"},
+        ),
+        (
+            SNAP_UNDO_PENDING_INFO,
+            "kernel/src/shell/snap.rs",
+            ('"undo to snapshot {target_id} takes effect at the next boot"',),
+            "INFO  snap: undo to snapshot 1 takes effect at the next boot",
+            {"id": "1"},
+        ),
+        (
+            SNAP_UNDO_COMPLETED_INFO,
+            "kernel/src/vfs/mod.rs",
+            (
+                '"boot recovery completed undo to snapshot {target_id} (dropped {dropped_layers} layer(s))"',
+            ),
+            "INFO  snap: boot recovery completed undo to snapshot 1 (dropped 2 layer(s))",
+            {"id": "1", "dropped": "2"},
+        ),
+        (
+            SNAP_CRASH_RECOVERY_WARN,
+            "kernel/src/vfs/mod.rs",
+            (
+                "crash recovery emptied the open layer {snapshot_id}",
+                "({dropped_blocks} blocks as of the last clean shutdown);",
+                "the volume is at snapshot {snapshot_id}",
+            ),
+            "WARN  snap: crash recovery emptied the open layer 1 (0 blocks as of the last clean shutdown); the volume is at snapshot 1",
+            {"id": "1", "blocks": "0"},
+        ),
+        (
+            SNAP_FOREIGN_STORE_ERROR,
+            "kernel/src/vfs/mod.rs",
+            ('"store on blk{s_blk_id} belongs to another volume; ignored"',),
+            "ERROR snap: store on blk1 belongs to another volume; ignored",
+            {"blk": "1"},
+        ),
+        (
+            SNAP_MISSING_STORE_ERROR,
+            "kernel/src/vfs/mod.rs",
+            ('"blk{base_blk_id} was snapshotted but its store is missing; mounted read-only"',),
+            "ERROR snap: blk0 was snapshotted but its store is missing; mounted read-only",
+            {"blk": "0"},
+        ),
+        (
+            SNAP_COMMIT_UNREADABLE_ERROR,
+            "kernel/src/vfs/mod.rs",
+            ("\"commit recovery can't read layer {layer_id}'s map; volume mounted read-only\"",),
+            "ERROR snap: commit recovery can't read layer 2's map; volume mounted read-only",
+            {"layer": "2"},
+        ),
+    ],
+    ids=[
+        "SNAP_TAKEN_INFO",
+        "SNAP_COMMITTED_INFO",
+        "SNAP_CLEAN_ATTACHED_INFO",
+        "SNAP_UNDO_PENDING_INFO",
+        "SNAP_UNDO_COMPLETED_INFO",
+        "SNAP_CRASH_RECOVERY_WARN",
+        "SNAP_FOREIGN_STORE_ERROR",
+        "SNAP_MISSING_STORE_ERROR",
+        "SNAP_COMMIT_UNREADABLE_ERROR",
+    ],
+)
+def test_snap_log_patterns_match_kernel_strings(pattern, source, snippets, example, groups):
+    text = (ROOT / source).read_text()
+    for snippet in snippets:
+        assert snippet in text, (source, snippet)
+    found = re.fullmatch(pattern, example)
+    assert found and found.groupdict() == groups, (pattern, example)
+    assert not re.fullmatch(pattern, example + " extra")

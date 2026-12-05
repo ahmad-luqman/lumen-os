@@ -27,10 +27,12 @@ def run_options(
     headless: bool,
     sound: bool = False,
     rootfs: Path | None = None,
+    snapstore: Path | None = None,
 ) -> QemuOptions:
     """`make run`'s machine: serial on the terminal (`interactive`), with
-    virtio-sound on the host's audio when `sound` (`make run SOUND=1`) and an
-    optional virtio-blk disk when `rootfs` (`make run ROOTFS=1`)."""
+    virtio-sound on the host's audio when `sound` (`make run SOUND=1`), an
+    optional virtio-blk disk when `rootfs` (`make run ROOTFS=1`), and an
+    optional snapshot store when `snapstore` (`make run SNAP=1`)."""
     return interactive(
         iso=iso,
         vars_file=vars_file,
@@ -42,6 +44,7 @@ def run_options(
         # So `random` works (QEMU's default CPU has no RDRAND).
         virtio_rng=True,
         blk_image=rootfs,
+        snapstore_image=snapstore,
     )
 
 
@@ -63,12 +66,18 @@ def cmd_run(a: argparse.Namespace) -> int:
     rootfs = getattr(a, "rootfs", None)
     if rootfs is not None and not rootfs.is_file():
         raise SystemExit(f"rootfs image not found: {rootfs} (run `make rootfs` first)")
+    snapstore = getattr(a, "snapstore", None)
+    if snapstore is not None and not snapstore.is_file():
+        raise SystemExit(
+            f"snapshot store image not found: {snapstore} (run `tools/mksnapstore.py` first)"
+        )
     opts = run_options(
         a.iso,
         fresh_vars(BUILD_DIR / "run/OVMF_VARS.fd"),
         a.headless,
         a.sound,
         rootfs=rootfs,
+        snapstore=snapstore,
     )
     args = qemu_args(opts)
     print("+", " ".join(args), file=sys.stderr)
@@ -179,6 +188,7 @@ def main() -> int:
         help="virtio-sound through the host's audio (LUMEN_AUDIO: the QEMU audio driver)",
     )
     r.add_argument("--rootfs", type=Path, help="attach a raw disk image via virtio-blk")
+    r.add_argument("--snapstore", type=Path, help="attach a snapshot store image via virtio-blk")
     r.set_defaults(func=cmd_run)
 
     d = sub.add_parser("debug", help="boot paused under gdb")

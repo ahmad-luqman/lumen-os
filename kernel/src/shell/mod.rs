@@ -31,6 +31,7 @@
 mod commands;
 mod crash;
 mod pipe;
+mod snap;
 pub(crate) mod sysinfo;
 mod xray;
 

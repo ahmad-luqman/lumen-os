@@ -228,6 +228,27 @@ pub enum FaultResult {
     /// fault ends the process with `UserExit::BusError` (`SIGBUS` from M8);
     /// a kernel user copy fails with `-EFAULT`.
     BusError,
+    /// A file fault encountered a closed snapshot gate while holding Lock 1;
+    /// Lock 1 was released and this thread waited for the gate to reopen (or
+    /// returned early on `SIGKILL`). Every caller checks
+    /// `sched::current_fatal_pending()` and repeats the fault (like Linux's
+    /// `VM_FAULT_RETRY`; #655).
+    Retry,
+}
+
+/// Fatal signal became pending while [`AddressSpace::handle_page_fault_retrying`]
+/// waited at a closed snapshot gate (#655).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Killed;
+
+/// Outcome of [`AddressSpace::handle_page_fault_retrying`]: every non-`Retry`
+/// variant of [`FaultResult`] (#655).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetriedFault {
+    Resolved(Resolution),
+    Invalid,
+    OutOfMemory,
+    BusError,
 }
 
 impl FaultResult {
@@ -243,6 +264,7 @@ impl FaultResult {
             Self::Invalid => FaultOutcome::Segv,
             Self::BusError => FaultOutcome::Bus,
             Self::OutOfMemory => FaultOutcome::Oom,
+            Self::Retry => FaultOutcome::Spurious,
         }
     }
 }
@@ -803,6 +825,21 @@ fn invalidate_file_mappings_with(inode: &dyn VfsInode, new_size: u64, after_snap
     after_snapshot();
     let file_id = file_id_of(inode);
     spaces.into_iter().map(|space| space.invalidate_file_from(file_id, new_size)).sum()
+}
+
+/// Write-protect every shared writable PTE of `inode` in every address space
+/// currently mapping it (M11 N1, #655, `ARCHITECTURE.md` section 8).
+///
+/// Must be called by the snap gate closer after draining, with no VFS or
+/// address-space lock held and interrupts enabled. Clears the write bit of
+/// every shared writable leaf mapping `inode`, shoots down the TLB across
+/// active CPUs, and drops its `WritableMap` guard (marking the page dirty and
+/// lowering `writable_maps`). A later store faults, try-enters the gate, and
+/// lands in the new snapshot layer.
+pub fn write_protect_file_mappings(inode: &dyn VfsInode) -> usize {
+    let spaces = page_cache::page_cache_mappers(inode).map_or_else(Vec::new, Mappers::snapshot);
+    let file_id = file_id_of(inode);
+    spaces.into_iter().map(|space| space.write_protect_shared_file(file_id)).sum()
 }
 
 /// A file description as [`AddressSpace::mmap_file`] maps it: what the
@@ -1822,6 +1859,11 @@ impl AddressSpace {
                     let mut buffer = [0u8; PAGE_SIZE as usize];
                     for off in (0..len).step_by(buffer.len()) {
                         let count = (len - off).min(buffer.len());
+                        // Exception to ARCHITECTURE section 9's snap-gate rule (#655):
+                        // this read enters the ext4 snap gate while Lock 1 (`inner`) is
+                        // held. No deadlock with the write-protect pass is possible
+                        // because this fresh ELF-loading space is not yet on any
+                        // inode's `Mappers` list.
                         image
                             .source
                             .read_exact((file_offset + off) as u64, &mut buffer[..count])
@@ -2235,6 +2277,75 @@ impl AddressSpace {
         ranges.into_iter().map(|(start, end)| self.unmap_range_locked(&mut inner, start, end)).sum()
     }
 
+    /// Write-protect every shared writable leaf of `file_id` in this address
+    /// space, shoot down the TLB across active CPUs, and release each leaf's
+    /// [`WritableMap`] guard (M11 N1, #655).
+    pub fn write_protect_shared_file(&self, file_id: u64) -> usize {
+        let mut inner = self.inner.lock();
+        if inner.torn_down {
+            return 0;
+        }
+        let ranges: Vec<(u64, u64, Prot)> = inner
+            .vmas
+            .iter()
+            .filter_map(|vma| match vma.backing {
+                Backing::File(fm) if fm.file_id == file_id && fm.shared => Some((vma.start, vma.end, vma.prot)),
+                _ => None,
+            })
+            .collect();
+        if ranges.is_empty() {
+            return 0;
+        }
+        let mut pending = PendingShoot::new();
+        let mut to_drop: Vec<u64> = Vec::new();
+        for (start, end, prot) in ranges {
+            let ro_attrs = prot_to_attrs(prot).with_shared(true).without_writable();
+            let vas: Vec<u64> = inner.writable_maps.range(start..end).map(|(&va, _)| va).collect();
+            for va in vas {
+                let page_va = VirtAddr::new(va).expect("mapped shared user va");
+                let Some(phys) = inner.pinned_pages.get(&va).map(|p| p.phys_frame()) else {
+                    log::error!(
+                        target: "mm",
+                        "write_protect_shared_file: writable shared leaf {page_va} missing from pinned_pages"
+                    );
+                    debug_assert!(false, "writable shared leaf {page_va} missing from pinned_pages");
+                    continue;
+                };
+                // SAFETY: Lock 1 excludes mutations; `va` is a present shared
+                // writable leaf of this VMA. We clear its write bit and shoot
+                // down the TLB before dropping its `WritableMap` guard below.
+                match unsafe { paging::protect_user_page(self.root, page_va, ro_attrs) } {
+                    Ok(_) => {
+                        let leaf = paging::UserLeaf {
+                            va: page_va,
+                            phys,
+                            was_present: true,
+                            was_writable: true,
+                            was_dirty: true,
+                            was_shared: true,
+                        };
+                        release_order::step(&leaf, release_order::Step::Cleared);
+                        pending.add(&leaf);
+                        to_drop.push(va);
+                    }
+                    Err(err) => {
+                        log::error!(
+                            target: "mm",
+                            "write_protect_shared_file: failed to clear write bit on shared leaf {page_va}: {err:?}"
+                        );
+                        debug_assert!(false, "failed to write-protect shared leaf {page_va}: {err:?}");
+                    }
+                }
+            }
+        }
+        pending.flush(self);
+        let count = to_drop.len();
+        for va in to_drop {
+            inner.writable_maps.remove(&va);
+        }
+        count
+    }
+
     /// Unlimited convenience wrapper around [`Self::mprotect_with_limits`] for ktests.
     #[cfg(feature = "ktest")]
     pub fn mprotect(&self, addr: u64, len: u64, prot: Prot) -> Result<(), UserVmError> {
@@ -2475,6 +2586,30 @@ impl AddressSpace {
         self.handle_page_fault_with(fault_addr, error_code, crate::linux::process::current_stack_growth())
     }
 
+    /// Repeat [`Self::handle_page_fault_with`] past [`FaultResult::Retry`],
+    /// returning `Err(Killed)` if a fatal signal becomes pending while waiting
+    /// for a closed snap gate (#655).
+    pub fn handle_page_fault_retrying(
+        &self,
+        fault_addr: u64,
+        error_code: u64,
+        growth: StackGrowth,
+    ) -> Result<RetriedFault, Killed> {
+        loop {
+            match self.handle_page_fault_with(fault_addr, error_code, growth) {
+                FaultResult::Retry => {
+                    if crate::sched::current_fatal_pending() {
+                        return Err(Killed);
+                    }
+                }
+                FaultResult::Resolved(r) => return Ok(RetriedFault::Resolved(r)),
+                FaultResult::Invalid => return Ok(RetriedFault::Invalid),
+                FaultResult::OutOfMemory => return Ok(RetriedFault::OutOfMemory),
+                FaultResult::BusError => return Ok(RetriedFault::BusError),
+            }
+        }
+    }
+
     /// Resolve a demand-paging `#PF` at `fault_addr` with CPU `error_code` and
     /// explicit stack-growth policy `growth`. Only `StackRole::Reservation`
     /// grows: below `stack_committed`, `Deny` or growth exceeding
@@ -2507,7 +2642,10 @@ impl AddressSpace {
     ///
     /// File faults hold Lock 1 (`inner`) while [`mmap_page`] takes the
     /// inode's Locks 4 and 5 (and reads the disk), and while a
-    /// copy-on-write copy takes Lock 5 (ARCHITECTURE section 9).
+    /// copy-on-write copy takes Lock 5 (ARCHITECTURE section 9). If a file
+    /// fault finds the volume's snap gate closed, Lock 1 is dropped, the
+    /// caller waits killably for the gate to reopen, and `FaultResult::Retry`
+    /// is returned.
     /// On OOM, wake kreclaimd and reclaim once under Lock 1, possibly doing
     /// synchronous ext4 writeback, then retry. This applies to every caller,
     /// including kernel user-copy fixups, MADV_POPULATE and stack growth.
@@ -2531,14 +2669,23 @@ impl AddressSpace {
         let is_exec = (error_code & FAULT_FETCH) != 0;
 
         let mut inner = self.inner.lock();
-        let first = self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec, growth);
-        if first != FaultResult::OutOfMemory {
-            return first;
+        let mut wait_gate = None;
+        let mut result =
+            self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec, growth, &mut wait_gate);
+        if result == FaultResult::OutOfMemory && wait_gate.is_none() {
+            crate::vfs::page_cache::FAULT_RETRIES.fetch_add(1, Ordering::Relaxed);
+            crate::vfs::page_cache::wake_reclaimd();
+            crate::vfs::page_cache::reclaim_for_memory();
+            result =
+                self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec, growth, &mut wait_gate);
         }
-        crate::vfs::page_cache::FAULT_RETRIES.fetch_add(1, Ordering::Relaxed);
-        crate::vfs::page_cache::wake_reclaimd();
-        crate::vfs::page_cache::reclaim_for_memory();
-        self.resolve_page_fault(&mut inner, fault_addr, is_write, from_user, is_exec, growth)
+        if let Some(gate) = wait_gate {
+            drop(inner);
+            // Every `Retry` caller checks `sched::current_fatal_pending()`.
+            let _ = gate.wait_open();
+            return FaultResult::Retry;
+        }
+        result
     }
 
     fn injected_fault_failure(&self) -> bool {
@@ -2553,6 +2700,7 @@ impl AddressSpace {
         false
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_page_fault(
         &self,
         inner: &mut AddressSpaceInner,
@@ -2561,6 +2709,7 @@ impl AddressSpace {
         from_user: bool,
         is_exec: bool,
         growth: StackGrowth,
+        wait_gate: &mut Option<Arc<crate::vfs::snap_gate::SnapGate>>,
     ) -> FaultResult {
         if inner.torn_down {
             return FaultResult::Invalid;
@@ -2593,6 +2742,9 @@ impl AddressSpace {
                 }
                 return match vma.backing {
                     Backing::File(fm) if is_write && m.shared => {
+                        let Some(_gate) = try_enter_file_gate(inner, fm.file_id, wait_gate) else {
+                            return FaultResult::Retry;
+                        };
                         self.store_to_shared_leaf(inner, &vma, fm, page_va, from_user)
                     }
                     _ => FaultResult::Invalid,
@@ -2606,6 +2758,9 @@ impl AddressSpace {
         }
 
         if let Backing::File(fm) = vma.backing {
+            let Some(_gate) = try_enter_file_gate(inner, fm.file_id, wait_gate) else {
+                return FaultResult::Retry;
+            };
             return match file_page(inner, &vma, fm, page_va, from_user) {
                 Ok(mapped) => self.map_file_page(inner, &vma, fm, page_va, is_write, &mapped),
                 Err(fail) => fail,
@@ -6098,14 +6253,17 @@ impl AddressSpace {
                         }
                     }
                     // Deny is a backstop behind the -ENOMEM pre-check above.
-                    match self.handle_page_fault_with(
+                    match self.handle_page_fault_retrying(
                         addr,
                         if advice == general::MADV_POPULATE_WRITE { FAULT_WRITE } else { 0 },
                         StackGrowth::Deny,
                     ) {
-                        FaultResult::Resolved(_) => (),
-                        FaultResult::OutOfMemory => return Err(errno::ENOMEM),
-                        _ => return Err(errno::EFAULT),
+                        Ok(RetriedFault::Resolved(_)) => {}
+                        Err(Killed) => return Err(errno::EINTR),
+                        Ok(RetriedFault::OutOfMemory) => return Err(errno::ENOMEM),
+                        Ok(RetriedFault::Invalid | RetriedFault::BusError) => {
+                            return Err(errno::EFAULT);
+                        }
                     }
                 }
                 return Ok(());
@@ -8422,6 +8580,201 @@ crate::ktest!(
         Ok(())
     }
 );
+
+crate::ktest!(
+    fn snap_gate_fault_retry_and_every_caller_reruns() {
+        use crate::user::{copy_from_user, copy_to_user, fault_in_writable};
+        use crate::vfs::ext4::ktest_util::mount;
+        use crate::{kassert, kassert_eq};
+        use linux_raw_sys::general;
+
+        let m = mount(crate::vfs::build_minimal_ext4_image_blocks(256), 225)?;
+        let file = m.root.create(b"retry-file", 0o644).map_err(|_| "create")?;
+        let buf = alloc::vec![0x5au8; 4 * PAGE_SIZE as usize];
+        file.write_at(0, &buf).map_err(|_| "write")?;
+        file.sync(false).map_err(|_| "sync")?;
+
+        let gate = Arc::clone(m.fs.gate());
+        let mapped = file_vm_open(&file)?;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "AddressSpace::new")?);
+        let base = space
+            .mmap_file(MapPlace::Hint(None), 4 * PAGE_SIZE, RW, mapped, 0, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "mmap_file")?;
+
+        // Deterministic closer: closes the gate, signals ready, and holds it
+        // closed until `open_waiters_total` rises past `before` (confirming
+        // the faulter genuinely blocked in `wait_open`), then reopens.
+        let hold_until_waiter = |gate: &Arc<crate::vfs::snap_gate::SnapGate>| -> Result<
+            (crate::vfs::snap_gate::CloserHandle, usize),
+            &'static str,
+        > {
+            let before = gate.open_waiters_total();
+            let g = Arc::clone(gate);
+            let h = crate::vfs::snap_gate::close_on_thread(gate, "retry-closer", move || {
+                g.open_waiters_total() > before
+            })?;
+            Ok((h, before))
+        };
+
+        // 1. Direct handle_page_fault_with returns FaultResult::Retry after dropping
+        // Lock 1 and waiting for the gate to reopen; gate is open right after Retry.
+        let (h1, before1) = hold_until_waiter(&gate)?;
+        let first = space.handle_page_fault_with(base, FAULT_USER, StackGrowth::Deny);
+        kassert_eq!(first, FaultResult::Retry);
+        kassert!(!gate.is_closed());
+        kassert!(gate.open_waiters_total() > before1);
+        kassert!(file_vm_leaf(&space, base).is_none());
+        h1.finish()?;
+        kassert_eq!(
+            space.handle_page_fault_with(base, FAULT_USER, StackGrowth::Deny),
+            FaultResult::Resolved(Resolution::File)
+        );
+
+        // 2. MADV_POPULATE_WRITE retries past FaultResult::Retry and maps writable.
+        let va1 = base + PAGE_SIZE;
+        let (h2, before2) = hold_until_waiter(&gate)?;
+        kassert_eq!(space.madvise(va1, va1 + PAGE_SIZE, general::MADV_POPULATE_WRITE as i32), Ok(()));
+        h2.finish()?;
+        kassert!(gate.open_waiters_total() > before2);
+        kassert!(file_vm_leaf(&space, va1).ok_or("va1 leaf")?.writable);
+
+        // 3. fault_in_writable and kernel user copies (idt.rs #PF arm) retry on Retry.
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            let va2 = base + 2 * PAGE_SIZE;
+            let (h3, before3) = hold_until_waiter(&gate)?;
+            kassert_eq!(fault_in_writable(va2), Ok(()));
+            h3.finish()?;
+            kassert!(gate.open_waiters_total() > before3);
+            kassert!(file_vm_leaf(&space, va2).ok_or("va2 leaf")?.writable);
+
+            let va3 = base + 3 * PAGE_SIZE;
+            let (h4, before4) = hold_until_waiter(&gate)?;
+            kassert_eq!(copy_to_user(va3, b"snap-retry"), Ok(()));
+            h4.finish()?;
+            kassert!(gate.open_waiters_total() > before4);
+            let mut got = [0u8; 10];
+            kassert_eq!(copy_from_user(&mut got, va3), Ok(()));
+            kassert_eq!(&got, b"snap-retry");
+        }
+
+        space.teardown();
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn snap_write_protect_shared_mapping_faults_into_new_layer() {
+        use crate::blk::SnapDevice;
+        use crate::user::copy_to_user;
+        use crate::vfs::ext4::Ext4FileSystem;
+        use crate::{kassert, kassert_eq};
+        use lumen_bcache::{BlockCache, BlockDevice, MemBlockDevice};
+        use lumen_vfs::{DevId, FileSystem};
+
+        let img = crate::vfs::build_minimal_ext4_image_blocks(256);
+        let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
+        base.seed(0, &img);
+        let store = Arc::new(MemBlockDevice::new(512, 256 * lumen_snap::SECTORS_PER_BLOCK));
+        lumen_snap::format_store(&*store, [0x99; 16], 16).map_err(|_| "format store")?;
+
+        let (snap_dev, _) =
+            SnapDevice::open_and_recover(base.clone() as Arc<dyn BlockDevice>, store.clone() as Arc<dyn BlockDevice>)
+                .map_err(|_| "open snap")?;
+        let bcache = Arc::new(crate::sync::SleepMutex::new(
+            BlockCache::new(snap_dev.clone() as Arc<dyn BlockDevice>, 64).map_err(|_| "bcache")?,
+        ));
+        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 226), false, Some(snap_dev.clone()))
+            .map_err(|_| "mount")?;
+
+        let root = fs.root_inode();
+        let file = root.create(b"shared", 0o644).map_err(|_| "create")?;
+        file.write_at(0, &[b'A'; PAGE_SIZE as usize]).map_err(|_| "write A")?;
+        fs.sync().map_err(|_| "sync A")?;
+
+        // Locate the volume block holding the file's data ('AAAA...') on base.
+        let base_bytes = base.durable_snapshot();
+        let data_vol_blk = (0..256usize)
+            .find(|&b| base_bytes[b * PAGE_SIZE as usize..b * PAGE_SIZE as usize + 16] == [b'A'; 16])
+            .ok_or("locate data block on base")? as u64;
+
+        // Snapshot 1: freezes base containing 'A'.
+        {
+            let _closed = fs.close_gate_and_sync().map_err(|_| "close 1")?;
+            fs.update_base_marker(Some(snap_dev.store_id())).map_err(|_| "mark base")?;
+            snap_dev.take_snapshot("s1", 10).map_err(|_| "snap 1")?;
+        }
+
+        // Map shared writable and store 'B' (lands in layer 1).
+        let mapped = file_vm_open(&file)?;
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let va = space
+            .mmap_file(MapPlace::Hint(None), PAGE_SIZE, RW, mapped, 0, Sharing::Shared, MapLock::UNLIMITED)
+            .map_err(|_| "mmap")?;
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            kassert_eq!(copy_to_user(va, b"BBBB"), Ok(()));
+        }
+        kassert!(file_vm_leaf(&space, va).ok_or("writable leaf")?.writable);
+
+        // Snapshot 2: write-protects the shared leaf, syncs 'B' into layer 1, seals layer 1, opens layer 2.
+        {
+            let _closed = fs.close_gate_and_sync().map_err(|_| "close 2")?;
+            snap_dev.take_snapshot("s2", 20).map_err(|_| "snap 2")?;
+        }
+        let leaf_after = file_vm_leaf(&space, va).ok_or("ro leaf after snap")?;
+        kassert!(!leaf_after.writable);
+        kassert_eq!(snap_dev.status().open_layer_id, Some(2));
+        kassert_eq!(snap_dev.status().open_layer_blocks, 0);
+
+        // Read the file's data block directly through `snap_dev`: layer 1 holds `BBBB`!
+        let mut blk_buf = [0u8; PAGE_SIZE as usize];
+        snap_dev.read_sectors(data_vol_blk * lumen_snap::SECTORS_PER_BLOCK, &mut blk_buf).map_err(|_| "read blk s2")?;
+        kassert_eq!(&blk_buf[..4], b"BBBB");
+
+        // Next store to the shared mapping faults (promoting PTE writable) and lands in new Open layer 2.
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            kassert_eq!(copy_to_user(va, b"CCCC"), Ok(()));
+        }
+        kassert!(file_vm_leaf(&space, va).ok_or("re-promoted leaf")?.writable);
+        {
+            let _closed = fs.close_gate_and_sync().map_err(|_| "sync C")?;
+        }
+        kassert!(snap_dev.status().open_layer_blocks > 0);
+        // Reading through `snap_dev` now sees `CCCC` in layer 2, while sealed layer 1
+        // in `store` still preserves `BBBB` untouched.
+        snap_dev.read_sectors(data_vol_blk * lumen_snap::SECTORS_PER_BLOCK, &mut blk_buf).map_err(|_| "read blk l2")?;
+        kassert_eq!(&blk_buf[..4], b"CCCC");
+        let store_snap = store.durable_snapshot();
+        kassert!(store_snap.windows(4).any(|w| w == b"BBBB"));
+        let mut check = [0u8; 4];
+        file.read_at(0, &mut check).map_err(|_| "read C")?;
+        kassert_eq!(&check, b"CCCC");
+
+        space.teardown();
+        Ok(())
+    }
+);
+
+/// Non-blocking snap-gate entry under Lock 1 for a file-backed fault (#655).
+fn try_enter_file_gate(
+    inner: &AddressSpaceInner,
+    file_id: u64,
+    wait_gate: &mut Option<Arc<crate::vfs::snap_gate::SnapGate>>,
+) -> Option<Option<crate::vfs::snap_gate::GateGuard>> {
+    let file = inner.mapped_files.get(&file_id).expect("a mapped file stays in mapped_files while a VMA maps it");
+    let Some(gate) = crate::vfs::ext4::snap_gate_of(file.inode().as_ref()) else {
+        return Some(None);
+    };
+    match gate.try_enter() {
+        Some(guard) => Some(Some(guard)),
+        None => {
+            *wait_gate = Some(gate);
+            None
+        }
+    }
+}
 
 /// Lock 1 may acquire inode locks 4–8; complete privilege removal before a writable PTE.
 fn prepare_shared_write(inner: &AddressSpaceInner, id: u64) -> Result<(), lumen_vfs::VfsError> {

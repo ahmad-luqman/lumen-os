@@ -31,6 +31,7 @@ included, so leave a switch out to keep it off:
 |---|---|
 | `DESKTOP=1` | boot straight into the desktop (`build/lumen-desktop.iso`) |
 | `ROOTFS=1` | attach the Alpine root filesystem (`make rootfs` builds it first; see [Linux programs](#linux-programs)) |
+| `SNAP=1` | attach a 256 MiB snapshot store (`build/lumen-snapstore.img`, created by `tools/mksnapstore.py`) for `snap` and `undo` |
 | `SOUND=1` | add virtio-sound on the host's audio, for `beep` and `play` (QEMU 8.2 or later; `LUMEN_AUDIO=<driver>` picks the audio driver) |
 | `HEADLESS=1` | no window; use the serial shell only (over SSH, for example) |
 
@@ -104,7 +105,7 @@ The filters are `grep <text>`, `where <column> <op> <value>`,
 | Consoles | `vt [n]`, `term`, `terminal`, `colors` |
 | Desktop | `desktop`, `theme [light\|dark]`, `windows`, `ui tree`, `ui invoke` |
 | Apps | `run`, `apps`, `kill <id>` |
-| Linux | `linux`, `sandbox`, `ps`, `mount`, `sync` |
+| Linux | `linux`, `sandbox`, `ps`, `mount`, `sync`, `snap`, `undo` |
 | System | `cpus`, `mem`, `heap`, `threads`, `irqs`, `ticks`, `clocks`, `lspci`, `blk`, `net`, `kbd`, `mouse`, `serial`, `random`, `dmesg` |
 | Live views | `top`, `perf top`, `trace` |
 | Fun | `life`, `mandelbrot`, `beep`, `play`, `volume`, `sound`, `rhai` |
@@ -288,6 +289,26 @@ cwd unchanged, so it is not a confinement mechanism on its own.
 The disk is attached read-write, so changes persist in
 `build/alpine-rootfs.ext4`. To start over with a fresh image, delete it and
 run `make rootfs` again.
+
+**Block-level volume snapshots** (`make run ROOTFS=1 SNAP=1`, #655): attaching
+a snapshot store lets you snapshot, commit, and undo the entire root ext4
+volume while keeping the base disk frozen:
+
+```text
+snap [label]                       # take a snapshot and print its id (max 64 layers, refused past 90% store use)
+snap status                        # store size and use, layer count, open layer blocks, clean mark
+snap list                          # snapshot id, state, parent, blocks, time, label
+snap commit                        # fold every layer into the base volume and empty the store
+undo [all | <id>]                  # schedule undo to latest, first (`all`), or snapshot <id> (N1: takes effect at next boot; volume goes read-only until reboot)
+```
+
+Create or inspect a store image on the host with `tools/mksnapstore.py <path>`
+and `tools/mksnapstore.py --dump <path>`. Raw `blk write` refuses both the
+snapshot store and the snapshotted base volume. Clean `shutdown` and `reboot`
+persist the Open layer and set the `clean` mark so writes survive across the
+restart; an abrupt crash or the shell `exit` command (`lumen.qemu_exit`) never
+sets the clean mark, so the next boot empties the Open layer back to the last
+snapshot (reporting the Open layer's block count as of the last clean shutdown).
 
 **The developer image** adds gcc, g++, make, git, sqlite3, vim, curl,
 python3 and ruby. `make run` doesn't attach it, so boot it through the

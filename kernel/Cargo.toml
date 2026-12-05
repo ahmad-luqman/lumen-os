@@ -45,6 +45,7 @@ lumen-proc.workspace = true
 lumen-queue.workspace = true
 lumen-rand.workspace = true
 lumen-shell.workspace = true
+lumen-snap.workspace = true
 lumen-signal.workspace = true
 lumen-sockabi.workspace = true
 lumen-synth.workspace = true

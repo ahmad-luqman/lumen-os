@@ -215,13 +215,17 @@ $(BUILD)/alpine-rootfs.ext4: tools/mkrootfs.sh tools/ext4-image.sh tools/ext4-si
 
 rootfs: $(BUILD)/alpine-rootfs.ext4 ## Build deterministic Alpine minirootfs ext4 image
 
+$(BUILD)/lumen-snapstore.img: | tools/mksnapstore.py
+	uv run --frozen python tools/mksnapstore.py $@
+
 # `make run DESKTOP=1`: the same kernel with `lumen.desktop` (the desktop
 # shown from the boot on).
 RUN_ISO := $(if $(DESKTOP),$(BUILD)/lumen-desktop.iso,$(BUILD)/lumen.iso)
 RUN_ROOTFS := $(if $(ROOTFS),$(BUILD)/alpine-rootfs.ext4)
+RUN_SNAPSTORE := $(if $(SNAP),$(BUILD)/lumen-snapstore.img)
 
-run: $(RUN_ISO) $(RUN_ROOTFS) ## Boot in QEMU with a window; serial on this terminal (HEADLESS=1: no window; SOUND=1: virtio-sound on the host's audio; DESKTOP=1: start the desktop; ROOTFS=1: attach build/alpine-rootfs.ext4 via virtio-blk; any value counts, 0 too)
-	$(HARNESS) run --iso $< $(if $(HEADLESS),--headless) $(if $(SOUND),--sound) $(if $(ROOTFS),--rootfs $(RUN_ROOTFS))
+run: $(RUN_ISO) $(RUN_ROOTFS) $(RUN_SNAPSTORE) ## Boot in QEMU with a window; serial on this terminal (HEADLESS=1: no window; SOUND=1: virtio-sound on the host's audio; DESKTOP=1: start the desktop; ROOTFS=1: attach build/alpine-rootfs.ext4 via virtio-blk; SNAP=1: attach build/lumen-snapstore.img as the snapshot store; any value counts, 0 too)
+	$(HARNESS) run --iso $< $(if $(HEADLESS),--headless) $(if $(SOUND),--sound) $(if $(ROOTFS),--rootfs $(RUN_ROOTFS)) $(if $(SNAP),--snapstore $(RUN_SNAPSTORE))
 
 debug: $(BUILD)/lumen.iso ## Boot paused with a gdb stub on :1234, then attach gdb (stops at kmain)
 	$(HARNESS) debug --iso $< --kernel $(BUILD)/lumen-kernel
