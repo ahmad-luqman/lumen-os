@@ -120,7 +120,7 @@ fn linkat(olddirfd: Dirfd, old: UserPtr, newdirfd: Dirfd, new: UserPtr, flags: A
     } else {
         None
     };
-    let old_start = if let Some(file) = &held { Start::from_file(file) } else { at::start_dir(olddirfd, &old)? };
+    let old_start = if let Some(file) = &held { Start::from_file(file)? } else { at::start_dir(olddirfd, &old)? };
     let new_start = at::start_dir(newdirfd, &new)?;
     Start::link(&old_start, &old, &new_start, &new, flags.has_symlink_follow(), flags.has_empty_path())?;
     Ok(0)
@@ -285,7 +285,7 @@ mod kt {
     /// `path`'s (type, mode, nlink, ino), a final symlink not followed.
     pub(super) fn lstat(path: &str) -> Result<(InodeType, u16, u32, u64), VfsError> {
         let flags = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
-        let m = lumen_vfs::resolve_path(tables(), None, path.as_bytes(), flags)?.inode.stat()?;
+        let m = lumen_vfs::resolve_inode_path(tables(), None, path.as_bytes(), flags)?.inode().stat()?;
         Ok((m.inode_type, m.mode, m.nlink, m.ino))
     }
 

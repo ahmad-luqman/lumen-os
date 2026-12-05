@@ -76,7 +76,6 @@ impl fmt::Display for ExecError {
 
 /// An open executable source and its maps identity.
 pub struct ExecFile {
-    pub location: Option<lumen_vfs::Path>,
     pub source: ImageSource<'static>,
     pub image: Option<ImageFile>,
 }
@@ -104,21 +103,17 @@ pub fn open_path(path: &[u8]) -> Result<ExecFile, VfsError> {
         }
     };
     let watch_parent = named.resolved.parent.as_ref().map(|(p, n)| lumen_vfs::WatchParent::new(p, n));
-    open_inode_with_parent(named.resolved.inode, named.resolved.location, identity, watch_parent)
+    open_inode_with_parent(lumen_vfs::OpenGuard::try_from_resolved(&named.resolved)?, identity, watch_parent)
 }
 
 /// Hold an executable inode open through loading. Non-regular files or files
 /// with no execute bit return EACCES; this does not deny concurrent writes.
 fn open_inode_with_parent(
-    inode: alloc::sync::Arc<dyn lumen_vfs::VfsInode>,
-    location: Option<lumen_vfs::Path>,
+    guard: lumen_vfs::OpenGuard,
     path: Option<Arc<[u8]>>,
     watch_parent: Option<lumen_vfs::WatchParent>,
 ) -> Result<ExecFile, VfsError> {
-    let guard = match &location {
-        Some(path) => lumen_vfs::OpenGuard::try_from_path(path)?,
-        None => lumen_vfs::OpenGuard::try_new(inode)?,
-    };
+    let location = guard.path();
     let inode = guard.inode();
     let metadata = match inode.stat() {
         Ok(m) => m,
@@ -128,10 +123,9 @@ fn open_inode_with_parent(
         }
     };
     if inode.inode_type() != lumen_vfs::InodeType::File
-        || location.as_ref().map_or_else(
-            || crate::vfs::cred::path(&**inode).noexec(),
-            |p| p.mount().flags() & lumen_vfs::mount::MountPolicy::NOEXEC != 0,
-        )
+        || lumen_vfs::mount::resolved_policy(crate::vfs::tables(), &**inode, location.as_ref())?
+            & lumen_vfs::mount::MountPolicy::NOEXEC
+            != 0
         || !crate::vfs::cred::current().may_access(crate::vfs::cred::file(&metadata), lumen_cred::Access::EXECUTE)
     {
         vfs::inotify::release_open(&guard);
@@ -139,7 +133,7 @@ fn open_inode_with_parent(
     }
     vfs::inotify::notify_open_inode(inode, watch_parent.as_ref(), lumen_inotify::IN_OPEN, true);
     let image = path.map(|path| ImageFile::of(inode.as_ref(), path));
-    Ok(ExecFile { location, source: ImageSource::File(Arc::new(ExecGuard::new(guard, watch_parent))), image })
+    Ok(ExecFile { source: ImageSource::File(Arc::new(ExecGuard::new(guard, watch_parent))), image })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,7 +143,6 @@ enum Role {
 }
 
 struct Image {
-    location: Option<lumen_vfs::Path>,
     source: ImageSource<'static>,
     plan: LoadedElf,
     file: Option<ImageFile>,
@@ -164,12 +157,7 @@ impl Image {
         self.file.as_ref().map(|f| &*f.path)
     }
 
-    fn parse(
-        source: ImageSource<'static>,
-        file: Option<ImageFile>,
-        location: Option<lumen_vfs::Path>,
-        role: Role,
-    ) -> Result<Self, ExecError> {
+    fn parse(source: ImageSource<'static>, file: Option<ImageFile>, role: Role) -> Result<Self, ExecError> {
         let path = file.as_ref().map_or(b"".as_slice(), |file| &*file.path);
         let read_error = |err| {
             if role == Role::Interpreter {
@@ -207,7 +195,7 @@ impl Image {
             LoadedElf::parse_headers_with_pie_base(&header, &phdrs, size, PIE_BASE)
         }
         .map_err(bad)?;
-        Ok(Self { source, plan, file, location })
+        Ok(Self { source, plan, file })
     }
 }
 
@@ -235,14 +223,14 @@ impl Exec {
         file: Option<ImageFile>,
         read_interp: impl FnOnce(&[u8]) -> Result<ExecFile, VfsError>,
     ) -> Result<Self, ExecError> {
-        Self::from_file(ExecFile { source, image: file, location: None }, read_interp)
+        Self::from_file(ExecFile { source, image: file }, read_interp)
     }
 
     pub fn from_file(
         file: ExecFile,
         read_interp: impl FnOnce(&[u8]) -> Result<ExecFile, VfsError>,
     ) -> Result<Self, ExecError> {
-        let main = Image::parse(file.source, file.image, file.location, Role::Main)?;
+        let main = Image::parse(file.source, file.image, Role::Main)?;
         let interp = if let Some(range) = main.plan.interp_range() {
             let mut bytes = [0u8; lumen_elf::loader::PATH_MAX];
             let bytes = &mut bytes[..(range.end - range.start) as usize];
@@ -253,7 +241,7 @@ impl Exec {
             let raw = validate_interp(bytes).map_err(|e| ExecError::Load(UserVmError::from(e)))?;
             let file = read_interp(raw)
                 .map_err(|err| ExecError::InterpRead { path: String::from_utf8_lossy(raw).into_owned(), err })?;
-            Some(Image::parse(file.source, file.image, file.location, Role::Interpreter)?)
+            Some(Image::parse(file.source, file.image, Role::Interpreter)?)
         } else {
             None
         };
@@ -274,10 +262,13 @@ impl Exec {
             file_gid: metadata.as_ref().map_or(0, |m| m.gid),
             mode: metadata.as_ref().map_or(0o755, |m| m.mode),
             nosuid: match &self.main.source {
-                ImageSource::File(f) => self.main.location.as_ref().map_or_else(
-                    || crate::vfs::cred::path(&**f.inode()).nosuid(),
+                ImageSource::File(f) => self.main.source.location().as_ref().map_or_else(
+                    || {
+                        lumen_vfs::mount::resolved_policy(crate::vfs::tables(), &**f.inode(), None)
+                            .map_or(true, |flags| flags & lumen_vfs::mount::MountPolicy::NOSUID != 0)
+                    },
                     |p| {
-                        p.mount().flags() & lumen_vfs::mount::MountPolicy::NOSUID != 0
+                        p.mount().nosuid()
                             || crate::linux::process::try_current_thread()
                                 .is_some_and(|t| t.process().mount_namespace().check_mnt(p).is_err())
                     },
@@ -301,7 +292,7 @@ impl Exec {
 
     /// The actual main-image mount and inode, retained across namespace changes.
     pub fn exe_location(&self) -> Option<lumen_vfs::Path> {
-        self.main.location.clone()
+        self.main.source.location()
     }
 
     /// The loaded main image's path, for /proc/pid/exe.
@@ -498,11 +489,7 @@ fn test_exec(main: Vec<u8>, interp: Result<Vec<u8>, VfsError>) -> Result<Exec, E
     let file =
         |path: &[u8]| ImageFile { dev: lumen_vfs::DevId::makedev(0, 0), ino: 0, path: alloc::sync::Arc::from(path) };
     Exec::from_source(ImageSource::Bytes(Cow::Owned(main)), None, |path| {
-        interp.map(|bytes| ExecFile {
-            location: None,
-            source: ImageSource::Bytes(Cow::Owned(bytes)),
-            image: Some(file(path)),
-        })
+        interp.map(|bytes| ExecFile { source: ImageSource::Bytes(Cow::Owned(bytes)), image: Some(file(path)) })
     })
 }
 
@@ -919,7 +906,7 @@ crate::ktest!(
     fn mount_namespace_exec_noexec_nosuid_and_foreign_mount() {
         use crate::{kassert_eq, linux::process};
         use lumen_vfs::mount::MountPolicy as P;
-        use lumen_vfs::namespace::resolve::{CachedLookup, resolve_path};
+        use lumen_vfs::namespace::resolve::resolve_path;
         process::in_test_process(|_| {
             let fixture =
                 ExecFixture::new("/tmp/s2-exec", &test_interp(lumen_elf::loader::ET_DYN, 0, 0x1000, 0x100, &[]))?;
@@ -927,7 +914,7 @@ crate::ktest!(
             let (ns, fs) = process::current_process().prepare_mount_namespace().map_err(|_| "copy")?;
             process::current_process().install_mount_namespace(ns.clone(), fs);
             let (root, cwd) = process::current_fs_paths();
-            let lookup = CachedLookup { caches: vfs::tables(), real_access: false };
+            let lookup = crate::vfs::lookup();
             let flags = lumen_vfs::ResolveFlags { follow_final: true, ..Default::default() };
             let source = resolve_path(&lookup, &root, &cwd, b"/tmp/s2-exec", flags).map_err(|_| "source")?;
             source.inode().set_mode(0o4755).map_err(|_| "setid")?;

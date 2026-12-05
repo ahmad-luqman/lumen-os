@@ -9,7 +9,7 @@ use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::fmt;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use crate::mount::{MountPolicy, MountWriter};
 use crate::{FileSystem, Ino, InodeType, LockFamily, VfsError, VfsInode, VfsLock};
@@ -21,6 +21,51 @@ static NEXT_NAMESPACE: AtomicU64 = AtomicU64::new(1);
 
 fn unique_id(next: &AtomicU64) -> Result<u64, VfsError> {
     next.try_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1)).map_err(|_| VfsError::Overflow)
+}
+
+static RENAME_ACTIVE: AtomicUsize = AtomicUsize::new(0);
+static RENAME_VERSION: AtomicU64 = AtomicU64::new(0);
+
+/// Bracket every filesystem rename, including raw kernel callers. Concurrent
+/// renames are allowed; ancestry validation refuses any overlapping mutation.
+pub struct RenameGuard;
+impl RenameGuard {
+    pub fn begin() -> Self {
+        RENAME_ACTIVE.fetch_add(1, Ordering::SeqCst);
+        RENAME_VERSION.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+impl Drop for RenameGuard {
+    fn drop(&mut self) {
+        RENAME_VERSION.fetch_add(1, Ordering::SeqCst);
+        RENAME_ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Atomic-only validation, callable under the mount-tree lock. Begin/end
+/// versions detect renames in every filesystem, not just the source mount.
+pub fn rename_version() -> Result<u64, VfsError> {
+    if RENAME_ACTIVE.load(Ordering::SeqCst) != 0 {
+        return Err(VfsError::Again);
+    }
+    let version = RENAME_VERSION.load(Ordering::SeqCst);
+    if RENAME_ACTIVE.load(Ordering::SeqCst) != 0 {
+        return Err(VfsError::Again);
+    }
+    Ok(version)
+}
+
+/// Namespace mutation retry used by Linux mount/pivot_root. Generation
+/// conflicts are internal; persistent contention answers EBUSY, never EAGAIN.
+pub fn retry_mount_change<T>(mut change: impl FnMut() -> Result<T, VfsError>) -> Result<T, VfsError> {
+    for _ in 0..16 {
+        match change() {
+            Err(VfsError::Again) => continue,
+            result => return result,
+        }
+    }
+    Err(VfsError::Busy)
 }
 
 /// Globally unique mount identity, never reused, including after detachment.
@@ -48,10 +93,12 @@ pub struct Mount {
     fs_root: Ino,
     policy: Arc<MountPolicy>,
     ns: Weak<dyn MountOwner>,
+    on_drop: fn(crate::DevId),
+    users: AtomicUsize,
 }
 
 impl Mount {
-    fn new(
+    fn new<F: LockFamily>(
         fs: Arc<dyn FileSystem>,
         root: Arc<dyn VfsInode>,
         fs_root: Ino,
@@ -61,7 +108,21 @@ impl Mount {
         let policy = Arc::new(MountPolicy::default());
         policy.set_flags(flags)?;
         let root = crate::OpenGuard::try_new(root)?;
-        Ok(Arc::new(Self { id: MountId(unique_id(&NEXT_MOUNT)?), fs, root, fs_root, policy, ns }))
+        let id = MountId(unique_id(&NEXT_MOUNT)?);
+        F::mount_created(fs.dev_id());
+        Ok(Arc::new(Self { id, fs, root, fs_root, policy, ns, on_drop: F::mount_dropped, users: AtomicUsize::new(0) }))
+    }
+
+    /// Copy policy and root into a new namespace, retaining the filesystem.
+    fn copy_into<F: LockFamily>(&self, owner: Weak<dyn MountOwner>) -> Result<Arc<Self>, VfsError> {
+        Self::new::<F>(self.fs.clone(), self.root.inode().clone(), self.fs_root, self.flags(), owner)
+    }
+
+    /// A real mount holder. Topology snapshots and pathname temporaries do
+    /// not charge this count (Linux fs/namespace.c:mnt_get_count).
+    pub fn pin(self: &Arc<Self>) -> MountUse {
+        self.users.fetch_add(1, Ordering::AcqRel);
+        MountUse(self.clone())
     }
 
     pub fn id(&self) -> MountId {
@@ -84,6 +145,16 @@ impl Mount {
         self.policy.flags()
     }
 
+    pub fn noexec(&self) -> bool {
+        self.flags() & MountPolicy::NOEXEC != 0
+    }
+    pub fn nosuid(&self) -> bool {
+        self.flags() & MountPolicy::NOSUID != 0
+    }
+    pub fn nodev(&self) -> bool {
+        self.flags() & MountPolicy::NODEV != 0
+    }
+
     /// Includes a filesystem's errors=remount-ro state; call outside tree locks.
     pub fn readonly(&self) -> bool {
         self.flags() & MountPolicy::RDONLY != 0 || self.fs.read_only()
@@ -92,10 +163,7 @@ impl Mount {
     /// Pins this mount as well as its writable policy until the description or
     /// writable mapping releases it (Linux v6.12 fs/namespace.c:mnt_want_write).
     pub fn writer(self: &Arc<Self>) -> Result<MountWriteGuard, VfsError> {
-        if self.fs.read_only() {
-            return Err(VfsError::RoFs);
-        }
-        Ok(MountWriteGuard { mount: self.clone(), writer: self.policy.writer()? })
+        self.root_path().want_write(false)?.ok_or(VfsError::Perm)
     }
 
     /// Recover a location for inode-only boot clients on a filesystem-root
@@ -112,20 +180,45 @@ impl Mount {
     }
 }
 
+impl Drop for Mount {
+    fn drop(&mut self) {
+        (self.on_drop)(self.fs.dev_id());
+    }
+}
+
+/// A counted mount user, distinct from an uncounted topology snapshot.
+/// Its last drop can tear down a filesystem; release outside tree/spin locks.
+pub struct MountUse(Arc<Mount>);
+impl MountUse {
+    pub fn mount(&self) -> &Arc<Mount> {
+        &self.0
+    }
+}
+impl Clone for MountUse {
+    fn clone(&self) -> Self {
+        self.0.pin()
+    }
+}
+impl Drop for MountUse {
+    fn drop(&mut self) {
+        self.0.users.fetch_sub(1, Ordering::Release);
+    }
+}
+
 /// A write reference keeps a detached mount alive and excludes read-only remounts.
 #[derive(Clone)]
 pub struct MountWriteGuard {
-    mount: Arc<Mount>,
-    writer: MountWriter,
+    mount: Option<MountUse>,
+    _writer: MountWriter,
 }
 impl MountWriteGuard {
-    pub fn mount(&self) -> &Arc<Mount> {
-        &self.mount
+    /// Legacy inode-only fixtures have policy but no namespace mount.
+    pub(crate) fn from_policy(writer: MountWriter) -> Self {
+        Self { mount: None, _writer: writer }
     }
 
-    /// Clone the policy reference for a mapping while retaining mount identity.
-    pub fn clone_for_mapping(&self) -> Self {
-        Self { mount: self.mount.clone(), writer: self.writer.clone() }
+    pub fn mount(&self) -> Option<&Arc<Mount>> {
+        self.mount.as_ref().map(MountUse::mount)
     }
 }
 
@@ -142,6 +235,11 @@ impl Path {
         &self.mnt
     }
 
+    /// The attachment point in this mount's own namespace, if still attached.
+    pub fn mountpoint(&self) -> Option<Path> {
+        self.mnt.ns.upgrade().and_then(|ns| ns.parent(self.mnt.id))
+    }
+
     pub fn inode(&self) -> &Arc<dyn VfsInode> {
         &self.inode
     }
@@ -149,15 +247,16 @@ impl Path {
     /// Check mount policy before mutating this inode, preserving procfs's
     /// virtual-control and special-file exceptions (Linux fs/open.c).
     pub fn check_write(&self, allow_special: bool) -> Result<(), VfsError> {
-        let policy = self.inode.write_policy();
-        let skip = policy == crate::WritePolicy::SkipRoMount || (allow_special && self.inode.inode_type().is_special());
-        if !skip && self.mnt.readonly() {
-            return Err(VfsError::RoFs);
+        self.want_write(allow_special).map(drop)
+    }
+
+    /// Linux mnt_want_write: enforce filesystem and mount read-only state,
+    /// immutable inodes and virtual/special-file exceptions in one gate.
+    pub fn want_write(&self, allow_special: bool) -> Result<Option<MountWriteGuard>, VfsError> {
+        if !crate::resolve::write_gate(self.inode.as_ref(), self.mnt.readonly(), allow_special)? {
+            return Ok(None);
         }
-        if policy == crate::WritePolicy::Immutable {
-            return Err(VfsError::Perm);
-        }
-        Ok(())
+        Ok(Some(MountWriteGuard { mount: Some(self.mnt.pin()), _writer: self.mnt.policy.writer()? }))
     }
 
     pub fn is_mount_root(&self) -> bool {
@@ -190,7 +289,7 @@ struct MountEntry {
 
 /// Private topology indexed by mount identity, never by filesystem device.
 /// No method invokes I/O or drops its last inode/filesystem/mount reference.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct MountTree {
     root: Option<MountId>,
     mounts: BTreeMap<MountId, MountEntry>,
@@ -240,15 +339,6 @@ impl MountTree {
             id = *parent;
         }
     }
-
-    fn snapshot(&self) -> Self {
-        Self {
-            root: self.root,
-            mounts: self.mounts.clone(),
-            children: self.children.clone(),
-            generation: self.generation,
-        }
-    }
 }
 
 /// A private mount tree. Kernel callers use their sleeping Lock-9 family;
@@ -295,7 +385,7 @@ where
         let root = fs.root_inode();
         let ino = root.ino();
         let ns = Self::empty()?;
-        let mount = Mount::new(fs, root, ino, flags, ns.owner())?;
+        let mount = Mount::new::<F>(fs, root, ino, flags, ns.owner())?;
         {
             let mut tree = ns.tree.lock();
             tree.root = Some(mount.id);
@@ -319,7 +409,7 @@ where
     }
 
     /// Stable references for procfs/sync; format paths and query filesystems
-    /// after this returns. Snapshots are references and can make umount busy.
+    /// after this returns. Snapshots never contribute to the mount user count.
     pub fn mounts(&self) -> Vec<(Path, Option<Path>)> {
         let tree = self.tree.lock();
         tree.mounts.values().map(|entry| (entry.mount.root_path(), tree.parent(entry.mount.id))).collect()
@@ -333,7 +423,7 @@ where
         }
         let root = fs.root_inode();
         let ino = root.ino();
-        let mount = Mount::new(fs, root, ino, flags, self.owner())?;
+        let mount = Mount::new::<F>(fs, root, ino, flags, self.owner())?;
         {
             let mut tree = self.tree.lock();
             if !tree.contains(target) {
@@ -347,8 +437,8 @@ where
 
     /// Copy a subtree view and, with recurse, its submounts. The source tree is
     /// snapshotted before copying so a recursive bind onto itself is finite.
-    /// The caller serializes directory renames while checking ancestry, as
-    /// required by PathLookup's ancestry contract.
+    /// A global rename version validates ancestry across filesystem boundaries;
+    /// the source filesystem's rename lock still serializes local lookups.
     pub fn bind(
         self: &Arc<Self>,
         source: &Path,
@@ -359,11 +449,12 @@ where
         if (source.inode.inode_type() == InodeType::Dir) != (target.inode.inode_type() == InodeType::Dir) {
             return Err(VfsError::NotDir);
         }
-        let snapshot = self.tree.lock().snapshot();
+        let rename_version = lookup.rename_version()?;
+        let snapshot = self.tree.lock().clone();
         if !snapshot.contains(source) || !snapshot.contains(target) {
             return Err(VfsError::Inval);
         }
-        let mount = Mount::new(
+        let mount = Mount::new::<F>(
             source.mnt.fs.clone(),
             source.inode.clone(),
             source.mnt.fs_root,
@@ -378,22 +469,13 @@ where
                     && snapshot.descendant(id, source.mnt.id)
                     && resolve::is_under(&entry.mount.root_path(), source, lookup, &|id| snapshot.parent(id))?
                 {
-                    copies.insert(
-                        id,
-                        Mount::new(
-                            entry.mount.fs.clone(),
-                            entry.mount.root.inode().clone(),
-                            entry.mount.fs_root,
-                            entry.mount.flags(),
-                            self.owner(),
-                        )?,
-                    );
+                    copies.insert(id, entry.mount.copy_into::<F>(self.owner())?);
                 }
             }
         }
         {
             let mut tree = self.tree.lock();
-            if tree.generation != snapshot.generation {
+            if tree.generation != snapshot.generation || lookup.rename_version()? != rename_version {
                 return Err(VfsError::Again);
             }
             let target = tree.topmost(target);
@@ -432,20 +514,11 @@ where
     /// Linux v6.12 copy_mnt_ns: new mount identities and policies over shared
     /// filesystems, remapping only root/cwd mounts that occur in the source.
     pub fn copy_mnt_ns(&self, root: &Path, cwd: &Path) -> Result<NamespaceCopy<F>, VfsError> {
-        let snapshot = self.tree.lock().snapshot();
+        let snapshot = self.tree.lock().clone();
         let ns = Self::empty()?;
         let mut copies = BTreeMap::new();
         for (&id, entry) in &snapshot.mounts {
-            copies.insert(
-                id,
-                Mount::new(
-                    entry.mount.fs.clone(),
-                    entry.mount.root.inode().clone(),
-                    entry.mount.fs_root,
-                    entry.mount.flags(),
-                    ns.owner(),
-                )?,
-            );
+            copies.insert(id, entry.mount.copy_into::<F>(ns.owner())?);
         }
         // Build unpublished topology with no destination guard at all.
         let mut tree = MountTree { root: snapshot.root.map(|id| copies[&id].id), ..MountTree::default() };
@@ -466,14 +539,22 @@ where
         Ok(NamespaceCopy { namespace: ns, root: remap(root), cwd: remap(cwd) })
     }
 
-    /// Detach with Linux's two-reference allowance (tree + syscall path).
-    /// Other paths, writers and submounts make a plain umount busy. MNT_FORCE
+    /// Only real users and submounts make a plain umount busy; transient
+    /// Paths and tree snapshots do not count. MNT_FORCE
     /// adds no behavior for these filesystems; EXPIRE/unknown bits are refused.
     /// UMOUNT_NOFOLLOW must also be applied by the caller during resolution.
     pub fn umount(&self, target: &Path, flags: u32) -> Result<(), VfsError> {
-        const FORCE: u32 = 1;
-        const DETACH: u32 = 2;
-        const NOFOLLOW: u32 = 8;
+        self.umount_checked(target, flags, true)
+    }
+
+    /// Kernel boot-table teardown permits live opens but refuses child mounts
+    /// in the same tree hold that removes the mount.
+    pub fn unmount_leaf(&self, target: &Path) -> Result<(), VfsError> {
+        self.umount_checked(target, 0, false)
+    }
+
+    fn umount_checked(&self, target: &Path, flags: u32, check_users: bool) -> Result<(), VfsError> {
+        use crate::mount::{MNT_DETACH as DETACH, MNT_FORCE as FORCE, UMOUNT_NOFOLLOW as NOFOLLOW};
         if flags & !(FORCE | DETACH | NOFOLLOW) != 0 {
             return Err(VfsError::Inval);
         }
@@ -485,7 +566,7 @@ where
             }
             let ids: BTreeSet<_> =
                 tree.mounts.keys().copied().filter(|id| tree.descendant(*id, target.mnt.id)).collect();
-            if flags & DETACH == 0 && (ids.len() != 1 || Arc::strong_count(&target.mnt) > 2) {
+            if flags & DETACH == 0 && (ids.len() != 1 || check_users && target.mnt.users.load(Ordering::Acquire) != 0) {
                 return Err(VfsError::Busy);
             }
             for id in ids {
@@ -507,16 +588,18 @@ where
     /// Validate and pivot in Linux v6.12 fs/namespace.c:pivot_root errno order.
     /// The caller resolves directory paths after checking CAP_SYS_ADMIN, and
     /// serializes directory renames while this method checks ancestry. A changed
-    /// mount snapshot returns EAGAIN without mutation, for the caller to retry.
-    /// The returned old/new roots drive chroot_fs_refs after releasing Lock 9.
+    /// mount snapshot returns the internal Again conflict without mutation; kernel
+    /// callers use retry_mount_change to bound retries and return EBUSY.
+    /// The caller updates matching fs roots/cwds after this returns, outside Lock 9.
     pub fn pivot_root(
         &self,
         root: &Path,
         new: &Path,
         put_old: &Path,
         lookup: &dyn resolve::PathLookup,
-    ) -> Result<(Path, Path), VfsError> {
-        let snapshot = self.tree.lock().snapshot();
+    ) -> Result<(), VfsError> {
+        let rename_version = lookup.rename_version()?;
+        let snapshot = self.tree.lock().clone();
         if !snapshot.contains(root) || !snapshot.contains(new) || !snapshot.contains(put_old) {
             return Err(VfsError::Inval);
         }
@@ -540,7 +623,7 @@ where
         let mut released = Vec::new();
         {
             let mut tree = self.tree.lock();
-            if tree.generation != snapshot.generation {
+            if tree.generation != snapshot.generation || lookup.rename_version()? != rename_version {
                 return Err(VfsError::Again);
             }
             // The destination must have been resolved to its topmost mount.
@@ -562,6 +645,6 @@ where
             tree.generation += 1;
         }
         drop(released);
-        Ok((root.clone(), new.clone()))
+        Ok(())
     }
 }

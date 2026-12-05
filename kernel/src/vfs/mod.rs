@@ -47,7 +47,7 @@ use lumen_shell::pipe::{self, Align, Column, Kind, Value};
 use lumen_vfs::{
     DentryCache, DevId, Escaped, FileSystem, InodeCache, InodeType, LockFamily, OpenFile, OpenFlags, RenameFlags,
     ResolveFlags, VfsError, VfsInode, VfsLock, VfsTables, mkdir_at, open_inode, open_inode_guarded, readlink_at,
-    rename_at2, resolve_path, symlink_at, unlink_at,
+    rename_at2, resolve_inode_path, symlink_at, unlink_at,
 };
 
 use crate::shell::{Ctx, sysinfo, write_in_chunks};
@@ -121,6 +121,12 @@ impl<T> VfsLock<T> for KernelLeafLock<T> {
 pub struct KernelLocks;
 
 impl LockFamily for KernelLocks {
+    fn mount_created(dev: DevId) {
+        tables().mount_created(dev);
+    }
+    fn mount_dropped(dev: DevId) {
+        tables().mount_dropped(dev);
+    }
     type Lock<T> = KernelVfsLock<T>;
     type LeafLock<T: Send> = KernelLeafLock<T>;
 }
@@ -175,6 +181,11 @@ pub fn has_ext4_root() -> bool {
 }
 
 /// Global kernel VFS tables (`VfsCacheOps`).
+/// Cached pathname lookup using the caller's effective search credentials.
+pub fn lookup() -> lumen_vfs::namespace::resolve::CachedLookup<'static> {
+    lumen_vfs::namespace::resolve::CachedLookup { caches: tables(), real_access: false }
+}
+
 pub fn tables() -> &'static KernelVfsTables {
     &TABLES
 }
@@ -192,13 +203,13 @@ pub fn list_mounts() -> Vec<lumen_vfs::MountInfo> {
 
 /// Resolve an absolute path from global `/` without holding Lock 9 across Locks 4–8.
 pub fn resolve_path_from_root(path: &str) -> Result<Arc<dyn VfsInode>, VfsError> {
-    let resolved = resolve_path(
+    let resolved = resolve_inode_path(
         &TABLES,
         None,
         path.as_bytes(),
         ResolveFlags { follow_final: true, empty_path: false, require_dir: false },
     )?;
-    Ok(resolved.inode)
+    Ok(resolved.inode().clone())
 }
 
 #[cfg(feature = "ktest")]
@@ -237,19 +248,25 @@ pub(crate) fn snapshot_live_ext4_inodes() -> Vec<Arc<ext4::Ext4Inode>> {
 /// Flush all dirty `PageCache` pages, metadata, mounted filesystems, and
 /// `BlockCache`s to durable storage (`Lock 9 snapshot -> Lock 4 -> 5 -> 6 -> 7 -> 8`).
 ///
-/// Each mounted filesystem's `sync` flushes its own live inodes and then its
+/// Each distinct filesystem across registered namespaces is flushed once.
+/// Its `sync` flushes its own live inodes and then its
 /// block cache (ext4: `Ext4FileSystem::sync`; tmpfs, devfs and procfs have
 /// nothing to write), so the inodes aren't visited a second time here. A
 /// failure doesn't stop the rest: every other inode and filesystem is still
 /// flushed, each failure is logged once (by the filesystem, naming the inode
 /// or its block cache), and the first error is returned.
 pub fn sync_all() -> Result<(), VfsError> {
-    sync_tables(&TABLES)
+    sync_filesystems(namespace::filesystems())
 }
 
+#[cfg(feature = "ktest")]
 fn sync_tables(tables: &KernelVfsTables) -> Result<(), VfsError> {
+    sync_filesystems(tables.snapshot_filesystems())
+}
+
+fn sync_filesystems(filesystems: Vec<Arc<dyn FileSystem>>) -> Result<(), VfsError> {
     let mut first: Option<VfsError> = None;
-    for fs in tables.snapshot_filesystems() {
+    for fs in filesystems {
         if let Err(e) = fs.sync() {
             log::debug!(target: "vfs", "sync: {} filesystem {} failed: {e:?}", fs.name(), fs.dev_id());
             first.get_or_insert(e);
@@ -1064,12 +1081,14 @@ fn check_proc_of_a_process() -> Result<String, String> {
                 return Err(String::from("magic fd/3 content mismatch"));
             }
             let nofollow = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
-            let pid_dir = resolve_path(&TABLES, None, format!("/proc/{pid}").as_bytes(), nofollow)
+            let pid_dir = resolve_inode_path(&TABLES, None, format!("/proc/{pid}").as_bytes(), nofollow)
                 .map_err(|e| format!("resolve /proc/{pid}: {e:?}"))?
-                .inode;
-            let fd_link = resolve_path(&TABLES, None, b"/proc/self/fd/3", nofollow)
+                .inode()
+                .clone();
+            let fd_link = resolve_inode_path(&TABLES, None, b"/proc/self/fd/3", nofollow)
                 .map_err(|e| format!("resolve fd/3 link: {e:?}"))?
-                .inode;
+                .inode()
+                .clone();
             proc_nodes = Some((pid_dir, fd_link));
 
             // /proc/self/maps
@@ -1155,7 +1174,7 @@ pub fn vfstest_command(ctx: &mut Ctx<'_>, args: &[String]) {
 /// `vfstest stat <path>`: the final symlink not followed.
 fn vfstest_stat(ctx: &mut Ctx<'_>, path: &str) {
     let nofollow = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
-    match resolve_path(&TABLES, None, path.as_bytes(), nofollow).and_then(|res| res.inode.stat()) {
+    match resolve_inode_path(&TABLES, None, path.as_bytes(), nofollow).and_then(|res| res.inode().stat()) {
         Ok(st) => {
             let kind = match st.inode_type {
                 InodeType::File => "file",

@@ -8,6 +8,8 @@
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
 #include <unistd.h>
@@ -37,6 +39,9 @@ int main(int argc, char **argv) {
     int n = marker >= 0 ? read(marker, buffer, sizeof(buffer)) : -1;
     check("absolute_symlink", n == 14 && !memcmp(buffer, "S2_BOX_MARKER\n", 14));
     if (marker >= 0) close(marker);
+    check("fchdir_root", root >= 0 && !chdir("/tmp") && !fchdir(root) && !stat(".", &b)
+        && a.st_dev == b.st_dev && a.st_ino == b.st_ino && !chdir("..") && !stat(".", &b)
+        && a.st_dev == b.st_dev && a.st_ino == b.st_ino);
     denied("hidden_host", open("/srv/secret", O_RDONLY), ENOENT);
     denied("chroot", chroot("/"), EPERM);
     denied("mount", mount("/", "/", NULL, MS_BIND, NULL), EPERM);
@@ -49,6 +54,12 @@ int main(int argc, char **argv) {
     if (ns >= 0) close(ns);
     denied("open_handle", syscall(SYS_open_by_handle_at, -1, NULL, 0), ENOSYS);
     denied("create", open("/data/new", O_CREAT | O_WRONLY, 0666), EROFS);
+    denied("access_write", access("/data/file", W_OK), EROFS);
+    int sock = socket(AF_UNIX, SOCK_STREAM, 0);
+    struct sockaddr_un address = {.sun_family = AF_UNIX};
+    strcpy(address.sun_path, "/data/s");
+    denied("unix_bind", bind(sock, (struct sockaddr *)&address, sizeof(address)), EROFS);
+    if (sock >= 0) close(sock);
     denied("write_open", open("/data/file", O_WRONLY), EROFS);
     denied("truncate_open", open("/data/file", O_RDONLY | O_TRUNC), EROFS);
     denied("truncate", truncate("/data/file", 0), EROFS);
@@ -69,7 +80,7 @@ int main(int argc, char **argv) {
     if (data >= 0) {
         denied("fchmod", fchmod(data, 0600), EROFS);
         denied("fchown", fchown(data, getuid(), getgid()), EROFS);
-        denied("mmap_write", (long)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, data, 0), EACCES);
+        denied("mmap_readonly_fd", (long)mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, data, 0), EACCES);
         close(data);
     }
     int info = open("/proc/self/mountinfo", O_RDONLY);
@@ -85,9 +96,15 @@ int main(int argc, char **argv) {
         unsigned bit = 0;
         for (unsigned i = 0; i < 6; ++i) if (!strcmp(point, allowed[i])) bit = 1u << i;
         if (!bit || (seen & bit)) valid = 0;
+        if (bit == 1 && strcmp(options, "rw,nosuid,nodev")) valid = 0;
         if (bit == 2 && strcmp(options, "ro,nosuid,nodev")) valid = 0;
+        if (bit == 4 && strcmp(options, "rw,nosuid,nodev")) valid = 0;
+        if (bit == 8 && strcmp(options, "ro,nosuid,nodev,noexec")) valid = 0;
+        if (bit == 16 && strcmp(options, "rw,nosuid")) valid = 0;
+        if (!valid) fprintf(stderr, "mountinfo: rejected row %s\n", line);
         seen |= bit; ++rows;
     }
+    if (!valid || rows != 6 || seen != 63) fprintf(stderr, "mountinfo: rows=%d seen=%u\n", rows, seen);
     check("mountinfo", valid && rows == 6 && seen == 63);
     if (argc > 1) {
         snprintf(name, sizeof(name), "/proc/%s/root", argv[1]);

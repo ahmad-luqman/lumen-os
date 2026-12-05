@@ -178,7 +178,7 @@ fn remount_replaces_restrictions_preserves_atime_and_excludes_writers() {
     let (ns, _, root) = setup();
     ns.remount_bind(&root, MountPolicy::NOSUID | MountPolicy::NODEV | MountPolicy::NOATIME, true).unwrap();
     let writer = root.mount().writer().unwrap();
-    let mapping = writer.clone_for_mapping();
+    let mapping = writer.clone();
     assert_eq!(ns.remount_bind(&root, MountPolicy::RDONLY, false), Err(VfsError::Busy));
     drop(writer);
     assert_eq!(ns.remount_bind(&root, MountPolicy::RDONLY, false), Err(VfsError::Busy));
@@ -195,11 +195,11 @@ fn remount_replaces_restrictions_preserves_atime_and_excludes_writers() {
 }
 
 #[test]
-fn umount_busy_counts_paths_writers_and_submounts_and_accepts_force() {
+fn umount_busy_counts_users_writers_and_submounts_and_accepts_force() {
     let (ns, _, root) = setup();
     let target = dir(&root, b"target");
     let mounted = ns.mount(&target, MemFs::new(DevId::TMPFS, "tmp", false), 0).unwrap();
-    let held = mounted.clone();
+    let held = OpenGuard::try_from_path(&mounted).unwrap();
     assert_eq!(ns.umount(&mounted, 0), Err(VfsError::Busy));
     assert_eq!(ns.umount(&mounted, 1), Err(VfsError::Busy));
     drop(held);
@@ -264,7 +264,7 @@ fn pivot_root_checks_order_and_reparents_tree() {
     assert_eq!(ns.pivot_root(&root, &new, &sibling, &Lookup), Err(VfsError::Inval));
     // put_old is below new, but new is outside the caller's mount-root chroot.
     assert_eq!(ns.pivot_root(&sibling, &new, &old, &Lookup), Err(VfsError::Inval));
-    assert_eq!(ns.pivot_root(&root, &new, &old, &Lookup).unwrap(), (root.clone(), new.clone()));
+    ns.pivot_root(&root, &new, &old, &Lookup).unwrap();
     assert_eq!(ns.root().unwrap(), new);
     assert_eq!(walk(&new, &new, b"old"), root);
     assert_eq!(walk(&new, &new, b".."), new);
@@ -725,7 +725,7 @@ fn named_magic_path_recovers_renamed_file_without_following_reused_name() {
             );
         }
         let found = resolve_named_path(tables.as_ref(), start, b"/fd", flags).unwrap();
-        assert_eq!(found.resolved.location, Some(path.clone()));
+        assert_eq!(found.resolved.location(), Some(&path));
         assert_eq!(found.identity.unwrap(), renamed);
     }
     // A textual magic-link cycle still spends the shared symlink budget.
@@ -733,4 +733,292 @@ fn named_magic_path_recovers_renamed_file_without_following_reused_name() {
     assert_eq!(resolve_named_path(tables.as_ref(), start, b"/fd", flags).unwrap().identity, Err(VfsError::Loop));
     // Break the test fixture's root -> magic -> Path -> mount -> root cycle.
     magic.magic_path.lock().unwrap().take();
+}
+
+#[test]
+fn pivot_dot_keeps_absolute_root_and_detaches_only_old_tree() {
+    let (ns, _, root) = setup();
+    let target = dir(&root, b"new");
+    let new = ns.mount(&target, MemFs::new(DevId::TMPFS, "new", false), 0).unwrap();
+    let marker = new.inode().create(b"marker", 0o644).unwrap();
+    new.inode().symlink(b"absolute", b"/marker").unwrap();
+    ns.pivot_root(&root, &new, &new, &Lookup).unwrap();
+    assert_eq!(walk(&new, &new, b"/"), new);
+    assert_eq!(walk(&new, &new, b"/absolute").inode().ino(), marker.ino());
+    let old = follow_mounts(&walk(&new, &new, b"."));
+    assert_eq!(old, root);
+    ns.umount(&old, 2).unwrap();
+    assert_eq!(ns.root().unwrap(), new);
+    assert_eq!(ns.check_mnt(&new), Ok(()));
+    assert_eq!(walk(&new, &new, b"/marker").inode().ino(), marker.ino());
+}
+
+#[test]
+fn readonly_filesystem_refuses_all_mount_write_gates() {
+    let fs = MemFs::new(DevId::ROOT, "readonly", true);
+    let file = fs.root_inode().create(b"file", 0o600).unwrap();
+    let ns = Namespace::new(fs, 0).unwrap();
+    let root = ns.root().unwrap();
+    let path = walk(&root, &root, b"file");
+    assert_eq!(path.check_write(false), Err(VfsError::RoFs));
+    assert!(matches!(path.want_write(false), Err(VfsError::RoFs)));
+    assert!(matches!(root.mount().writer(), Err(VfsError::RoFs)));
+    let mut guard = OpenGuard::try_from_path(&path).unwrap();
+    let tables = VfsTables::<TestLocks>::new(|_, _| Ok(()), |_, _| Ok(()));
+    assert_eq!(guard.hold_mount_writer(&tables), Err(VfsError::RoFs));
+    assert_eq!(guard.inode().ino(), file.ino());
+}
+
+#[test]
+fn umount_ignores_live_topology_snapshots() {
+    let (ns, _, root) = setup();
+    let target = dir(&root, b"target");
+    let mounted = ns.mount(&target, MemFs::new(DevId::TMPFS, "tmp", false), 0).unwrap();
+    let snapshot = ns.mounts();
+    let extra_path = mounted.clone();
+    ns.umount(&mounted, 0).unwrap();
+    assert_eq!(snapshot.len(), 2);
+    assert_eq!(ns.check_mnt(&extra_path), Err(VfsError::Inval));
+}
+
+#[test]
+fn mount_change_retry_bounds_conflicts_and_preserves_errors() {
+    let mut attempts = 0;
+    assert_eq!(
+        crate::namespace::retry_mount_change::<()>(|| {
+            attempts += 1;
+            Err(VfsError::Again)
+        }),
+        Err(VfsError::Busy)
+    );
+    assert_eq!(attempts, 16);
+    attempts = 0;
+    assert_eq!(
+        crate::namespace::retry_mount_change::<()>(|| {
+            attempts += 1;
+            Err(VfsError::Inval)
+        }),
+        Err(VfsError::Inval)
+    );
+    assert_eq!(attempts, 1);
+}
+
+#[test]
+fn pivot_retries_a_tree_change_between_snapshot_and_attach() {
+    use core::sync::atomic::{AtomicBool, Ordering};
+    struct RacingLookup {
+        ns: Arc<Namespace>,
+        target: Path,
+        fired: AtomicBool,
+    }
+    impl PathLookup for RacingLookup {
+        fn lookup(&self, dir: &Path, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+            Lookup.lookup(dir, name)
+        }
+        fn search(&self, dir: &Path) -> Result<(), VfsError> {
+            Lookup.search(dir)
+        }
+        fn magic_link(&self, _: &Path) -> Option<Result<Path, VfsError>> {
+            None
+        }
+        fn parent(&self, dir: &Path) -> Result<Arc<dyn VfsInode>, VfsError> {
+            if !self.fired.swap(true, Ordering::SeqCst) {
+                self.ns.mount(&self.target, MemFs::new(DevId::TMPFS, "racer", false), 0)?;
+            }
+            Lookup.parent(dir)
+        }
+    }
+    let (ns, _, root) = setup();
+    let source = dir(&root, b"new");
+    let target = dir(&root, b"racer");
+    let new = ns.bind(&source, &source, false, &Lookup).unwrap();
+    let old = dir(&new, b"old");
+    let racing = RacingLookup { ns: ns.clone(), target, fired: AtomicBool::new(false) };
+    let mut attempts = 0;
+    crate::namespace::retry_mount_change(|| {
+        attempts += 1;
+        ns.pivot_root(&root, &new, &old, &racing)
+    })
+    .unwrap();
+    assert_eq!(attempts, 2);
+    assert_eq!(ns.root().unwrap(), new);
+}
+
+#[test]
+fn namespace_ancestry_retries_renames_in_another_filesystem() {
+    use core::cell::Cell;
+    struct RenamingLookup {
+        version: Cell<u64>,
+        fired: Cell<bool>,
+    }
+    impl PathLookup for RenamingLookup {
+        fn rename_version(&self) -> Result<u64, VfsError> {
+            Ok(self.version.get())
+        }
+        fn lookup(&self, dir: &Path, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+            Lookup.lookup(dir, name)
+        }
+        fn search(&self, dir: &Path) -> Result<(), VfsError> {
+            Lookup.search(dir)
+        }
+        fn magic_link(&self, _: &Path) -> Option<Result<Path, VfsError>> {
+            None
+        }
+        fn parent(&self, dir: &Path) -> Result<Arc<dyn VfsInode>, VfsError> {
+            if !self.fired.replace(true) {
+                self.version.set(self.version.get() + 1);
+            }
+            Lookup.parent(dir)
+        }
+    }
+    for pivot in [false, true] {
+        let (ns, _, root) = setup();
+        let source = dir(&root, b"source");
+        let target = dir(&root, b"target");
+        let mounted = ns.mount(&source, MemFs::new(DevId::TMPFS, "other-fs", false), 0).unwrap();
+        let child = dir(&mounted, b"old");
+        let lookup = RenamingLookup { version: Cell::new(0), fired: Cell::new(false) };
+        if !pivot {
+            ns.bind(&child, &child, false, &Lookup).unwrap();
+        }
+        let mut attempts = 0;
+        crate::namespace::retry_mount_change(|| {
+            attempts += 1;
+            if pivot {
+                ns.pivot_root(&root, &mounted, &child, &lookup)
+            } else {
+                ns.bind(&mounted, &target, true, &lookup).map(drop)
+            }
+        })
+        .unwrap();
+        assert_eq!(attempts, 2);
+    }
+}
+
+#[test]
+fn rename_version_refuses_overlapping_filesystem_mutations() {
+    let before = crate::namespace::rename_version().unwrap();
+    let first = crate::namespace::RenameGuard::begin();
+    let second = crate::namespace::RenameGuard::begin();
+    assert_eq!(crate::namespace::rename_version(), Err(VfsError::Again));
+    drop(first);
+    assert_eq!(crate::namespace::rename_version(), Err(VfsError::Again));
+    drop(second);
+    assert_ne!(crate::namespace::rename_version().unwrap(), before);
+}
+
+#[test]
+fn dotdot_overmount_at_root_keeps_the_original_path() {
+    let (ns, _, root) = setup();
+    let (_, _, outside_root) = setup();
+    let over = ns.mount(&root, MemFs::new(DevId::TMPFS, "over", false), 0).unwrap();
+    assert_eq!(follow_dotdot(&over, &root, &Lookup).unwrap(), over);
+    assert_eq!(follow_dotdot(&over, &outside_root, &Lookup).unwrap(), over);
+    ns.umount(&over, 2).unwrap();
+    assert_eq!(follow_dotdot(&over, &root, &Lookup).unwrap(), over);
+}
+
+#[test]
+fn mount_flag_table_and_linux_ignored_flags_agree() {
+    use crate::mount::*;
+    for (policy, ms, statfs, name) in MOUNT_FLAGS {
+        assert_eq!(policy_flags(ms), policy);
+        assert_eq!(statfs, ms);
+        assert!(!name.is_empty());
+    }
+    let ignored = MS_SILENT | MS_LAZYTIME | MS_I_VERSION;
+    assert_eq!(normalize_mount_flags(MS_REC | MS_PRIVATE | ignored), Ok(MS_REC | MS_PRIVATE));
+    assert_eq!(normalize_mount_flags(MS_REMOUNT | MS_BIND | MS_RDONLY | ignored), Ok(MS_REMOUNT | MS_BIND | MS_RDONLY));
+    assert_eq!(normalize_mount_flags(MS_NOSYMFOLLOW), Err(VfsError::Inval));
+    assert_eq!(normalize_mount_flags(1 << 63), Err(VfsError::Inval));
+}
+
+#[test]
+fn pivot_refuses_a_covered_put_old() {
+    let (ns, _, root) = setup();
+    let source = dir(&root, b"new");
+    let new = ns.bind(&source, &source, false, &Lookup).unwrap();
+    let old = dir(&new, b"old");
+    ns.mount(&old, MemFs::new(DevId::TMPFS, "covered", false), 0).unwrap();
+    assert_eq!(ns.pivot_root(&root, &new, &old, &Lookup), Err(VfsError::Busy));
+    assert_eq!(ns.root().unwrap(), root);
+}
+
+#[test]
+fn detached_bind_subtree_dotdot_and_rebind_restrictions() {
+    let (ns, _, root) = setup();
+    let source = dir(&root, b"source");
+    let first_target = dir(&root, b"first");
+    let second_target = dir(&root, b"second");
+    let first = ns.bind(&source, &first_target, false, &Lookup).unwrap();
+    ns.remount_bind(&first, MountPolicy::RDONLY | MountPolicy::NOSUID, false).unwrap();
+    let second = ns.bind(&first, &second_target, false, &Lookup).unwrap();
+    assert_eq!(second.mount().flags(), MountPolicy::RDONLY | MountPolicy::NOSUID);
+    assert_eq!(ns.umount(&source, 0), Err(VfsError::Inval));
+    ns.umount(&second, 2).unwrap();
+    assert_eq!(follow_dotdot(&second, &root, &Lookup).unwrap(), second);
+}
+
+#[test]
+fn deleted_path_uses_last_name_and_live_parent_in_its_bind() {
+    use crate::namespace::resolve::{CachedLookup, compute_path_name};
+    use crate::resolve::LookupStart;
+    let (ns, fs, root) = setup();
+    let tables = mounted_tables(fs);
+    let parent = dir(&root, b"parent");
+    let target = dir(&root, b"view");
+    ns.bind(&root, &target, false, &Lookup).unwrap();
+    parent.inode().create(b"before", 0o700).unwrap();
+    let location = walk(&root, &root, b"view/parent/before");
+    let held = crate::OpenGuard::try_from_path(&location).unwrap();
+    let start = LookupStart::Path { root: &root, start: &root };
+    crate::rename_at2(tables.as_ref(), start, b"parent/before", start, b"parent/after", RenameFlags::default())
+        .unwrap();
+    crate::unlink_at(tables.as_ref(), start, b"parent/after", false).unwrap();
+    // Reuse both old file names: identity must be the held inode, not a new lookup.
+    parent.inode().create(b"before", 0o700).unwrap();
+    parent.inode().create(b"after", 0o700).unwrap();
+    crate::rename_at2(tables.as_ref(), start, b"parent", start, b"moved", RenameFlags::default()).unwrap();
+    let lookup = CachedLookup { caches: tables.as_ref(), real_access: false };
+    assert_eq!(compute_path_name(&lookup, &root, &location).unwrap(), b"/view/moved/after (deleted)");
+    assert!(Arc::ptr_eq(held.inode(), location.inode()));
+}
+
+#[test]
+fn overwritten_open_path_retains_its_deleted_name() {
+    use crate::namespace::resolve::{CachedLookup, compute_path_name};
+    use crate::resolve::LookupStart;
+    let (_ns, fs, root) = setup();
+    let tables = mounted_tables(fs);
+    root.inode().create(b"victim", 0o700).unwrap();
+    root.inode().create(b"replacement", 0o700).unwrap();
+    let location = walk(&root, &root, b"victim");
+    let _held = crate::OpenGuard::try_from_path(&location).unwrap();
+    let start = LookupStart::Path { root: &root, start: &root };
+    crate::rename_at2(tables.as_ref(), start, b"replacement", start, b"victim", RenameFlags::default()).unwrap();
+    let lookup = CachedLookup { caches: tables.as_ref(), real_access: false };
+    assert_eq!(compute_path_name(&lookup, &root, &location).unwrap(), b"/victim (deleted)");
+}
+
+#[test]
+fn mount_listing_uses_target_root_mount_order_flags_and_escaped_names() {
+    let (ns, _, root) = setup();
+    let hidden = dir(&root, b"hidden");
+    let boxdir = dir(&root, b"box");
+    let jail = ns.bind(&boxdir, &boxdir, false, &Lookup).unwrap();
+    let point = dir(&jail, b"a b\t\\\n");
+    let source = dir(&root, b"source");
+    let bound = ns.bind(&source, &point, false, &Lookup).unwrap();
+    ns.remount_bind(&bound, MountPolicy::RDONLY | MountPolicy::NOSUID | MountPolicy::NODEV, false).unwrap();
+    ns.bind(&hidden, &hidden, false, &Lookup).unwrap();
+    let text = String::from_utf8(crate::procfs::format_namespace_mounts(&Lookup, &ns, &jail, true).unwrap()).unwrap();
+    let rows: Vec<_> = text.lines().collect();
+    assert_eq!(rows.len(), 2);
+    assert!(rows[0].starts_with(&alloc::format!("{} ", jail.mount().id().get())));
+    assert!(rows[0].contains(" /box / rw - root none rw"));
+    assert!(rows[1].starts_with(&alloc::format!("{} ", bound.mount().id().get())));
+    assert!(rows[1].contains(" /source /a\\040b\\011\\134\\012 ro,nosuid,nodev - root none ro"));
+    let mounts =
+        String::from_utf8(crate::procfs::format_namespace_mounts(&Lookup, &ns, &jail, false).unwrap()).unwrap();
+    assert_eq!(mounts, "root / root rw 0 0\nroot /a\\040b\\011\\134\\012 root ro,nosuid,nodev 0 0\n");
 }

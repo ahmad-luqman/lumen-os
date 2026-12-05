@@ -155,9 +155,13 @@ pub(super) fn sys_unshare(flags: u32) -> u64 {
         }
         namespace_flags(flags)?;
         let files = if flags & general::CLONE_FILES != 0 { Some(process::prepare_exec_files()?) } else { None };
-        let mount = if flags & general::CLONE_NEWNS != 0 { Some(p.prepare_mount_namespace()?) } else { None };
+        let mount = if flags & general::CLONE_NEWNS != 0 {
+            Some(p.prepare_mount_namespace().map_err(lumen_vfs::VfsError::to_errno)?)
+        } else {
+            None
+        };
         let fs = if mount.is_none() && flags & (general::CLONE_FS | general::CLONE_NEWUSER) != 0 {
-            Some(p.prepare_unshare_fs()?)
+            Some(p.prepare_unshare_fs().map_err(lumen_vfs::VfsError::to_errno)?)
         } else {
             None
         };
@@ -186,7 +190,7 @@ pub(super) fn sys_setns(fd: super::at::Fd, kind: u32) -> u64 {
             if kind != 0 && kind != general::CLONE_NEWNS {
                 return Err(errno::EINVAL);
             }
-            process::current_process().join_mount_namespace(namespace)?;
+            process::current_process().join_mount_namespace(namespace).map_err(lumen_vfs::VfsError::to_errno)?;
             return Ok(0);
         }
         let Some(ns) = crate::vfs::procfs::user_namespace_id(inode) else {

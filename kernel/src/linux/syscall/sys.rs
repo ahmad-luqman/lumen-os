@@ -279,9 +279,8 @@ fn statfs(dev: lumen_vfs::DevId, location: Option<&lumen_vfs::Path>, buf: UserPt
     let stats = fs.statfs().map_err(VfsError::to_errno)?;
     let mut words = stats.words(dev, location.map_or_else(|| fs.read_only(), |p| p.mount().readonly()));
     if let Some(path) = location {
-        use lumen_vfs::mount::MountPolicy as P;
         let flags = path.mount().flags();
-        for (policy, linux) in [(P::NOSUID, 2), (P::NODEV, 4), (P::NOEXEC, 8), (P::NOATIME, 1024)] {
+        for (policy, _, linux, _) in lumen_vfs::mount::MOUNT_FLAGS {
             if flags & policy != 0 {
                 words[10] |= linux;
             }
@@ -295,7 +294,7 @@ pub(super) fn sys_statfs(path: UserPtr, buf: UserPtr) -> u64 {
     finish((|| {
         let path = UserPath::copy_in(path, false)?;
         let resolved = super::at::lookup_resolved(Dirfd::Cwd, &path, AtFlags(0))?;
-        statfs(resolved.inode.dev_id(), resolved.location.as_ref(), buf)
+        statfs(resolved.inode().dev_id(), resolved.location(), buf)
     })())
 }
 

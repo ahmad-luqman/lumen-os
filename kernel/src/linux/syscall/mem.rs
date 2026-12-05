@@ -182,7 +182,9 @@ fn mmap_fd(addr: u64, len: u64, prot: lumen_vm::Prot, flags: u64, fd: Fd, off: u
     // one `mprotect` could make writable later.
     let mount_writable = dev_zero || !page_cache::mapped_read_only(&**inode);
     if sharing == Sharing::Shared && prot.write() {
-        if !dev_zero && file.open_guard().path().is_some_and(|p| p.mount().readonly()) {
+        if !dev_zero
+            && file.open_guard().path().is_some_and(|p| p.mount().flags() & lumen_vfs::mount::MountPolicy::RDONLY != 0)
+        {
             return Err(errno::EACCES);
         }
         if !mount_writable {
@@ -205,9 +207,7 @@ fn mmap_fd(addr: u64, len: u64, prot: lumen_vm::Prot, flags: u64, fd: Fd, off: u
                 sharing,
                 limits,
                 MapLock::new(flags, effective_memlock_limit()),
-                file.open_guard()
-                    .path()
-                    .is_some_and(|p| p.mount().flags() & lumen_vfs::mount::MountPolicy::NOEXEC != 0),
+                file.open_guard().path().is_some_and(|p| p.mount().noexec()),
             )
             .map_err(|e| e.to_errno());
     }

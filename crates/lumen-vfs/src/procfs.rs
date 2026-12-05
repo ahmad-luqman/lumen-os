@@ -640,6 +640,102 @@ pub fn parse_local_port_range(bytes: &[u8], offset: u64) -> Result<([Option<u16>
     Ok((values, pos))
 }
 
+/// Linux fs/proc_namespace.c: show mount IDs and per-mount restrictions from
+/// the target's pinned namespace, formatting only after releasing its tree.
+pub fn format_namespace_mounts<F: crate::LockFamily + 'static>(
+    lookup: &dyn crate::namespace::resolve::PathLookup,
+    namespace: &crate::MntNamespace<F>,
+    root: &crate::Path,
+    info: bool,
+) -> Result<alloc::vec::Vec<u8>, VfsError>
+where
+    F::Lock<crate::MountTree>: Send + Sync,
+{
+    use crate::mount::MountPolicy as P;
+    let mut out = alloc::vec::Vec::new();
+    // MountTree iterates by globally increasing MountId (Linux mnt_list).
+    for (path, parent) in namespace.mounts() {
+        let Ok(mountpoint) = crate::namespace::resolve::compute_path_name(lookup, root, &path) else { continue };
+        let fs = path.mount().filesystem();
+        let dev = fs.dev_id();
+        let flags = path.mount().flags();
+        let mode = if path.mount().readonly() { "ro" } else { "rw" };
+        let mut options = alloc::string::String::from(mode);
+        if fs.errored() {
+            options.push_str(",errors=remount-ro");
+        }
+        for (bit, _, _, name) in crate::mount::MOUNT_FLAGS {
+            if bit != P::RDONLY && flags & bit != 0 {
+                options.push(',');
+                options.push_str(name);
+            }
+        }
+        let escaped = |bytes: &[u8]| -> Result<alloc::vec::Vec<u8>, VfsError> {
+            let mut text = alloc::vec::Vec::new();
+            text.try_reserve(bytes.len().saturating_mul(4)).map_err(|_| VfsError::NoMem)?;
+            for b in bytes {
+                match b {
+                    b' ' => text.extend_from_slice(b"\\040"),
+                    b'\t' => text.extend_from_slice(b"\\011"),
+                    b'\n' => text.extend_from_slice(b"\\012"),
+                    b'\\' => text.extend_from_slice(b"\\134"),
+                    _ => text.push(*b),
+                }
+            }
+            Ok(text)
+        };
+        let mountpoint = escaped(&mountpoint)?;
+        let mut line;
+        if info {
+            // Subtree roots are named in their underlying filesystem.
+            let subtree = if path.mount().root_ino() == fs.root_inode().ino() {
+                alloc::vec![b'/']
+            } else {
+                let Ok(name) = crate::namespace::resolve::filesystem_name(&fs.root_inode(), path.inode()) else {
+                    continue;
+                };
+                name
+            };
+            let parent_id = parent.as_ref().map_or(path.mount().id().get(), |p| p.mount().id().get());
+            let subtree = escaped(&subtree)?;
+            line =
+                try_format(format_args!("{} {} {}:{} ", path.mount().id().get(), parent_id, dev.major(), dev.minor()))?;
+            let suffix = try_format(format_args!(" {} - {} none {}\n", options, fs.name(), mode))?;
+            line.try_reserve(subtree.len() + 1 + mountpoint.len() + suffix.len()).map_err(|_| VfsError::NoMem)?;
+            line.extend_from_slice(&subtree);
+            line.push(b' ');
+            line.extend_from_slice(&mountpoint);
+            line.extend_from_slice(&suffix);
+        } else {
+            let source = if fs.name() == "ext4" { "/dev/vda" } else { fs.name() };
+            line = try_format(format_args!("{source} "))?;
+            let suffix = try_format(format_args!(" {} {} 0 0\n", fs.name(), options))?;
+            line.try_reserve(mountpoint.len() + suffix.len()).map_err(|_| VfsError::NoMem)?;
+            line.extend_from_slice(&mountpoint);
+            line.extend_from_slice(&suffix);
+        }
+        out.try_reserve(line.len()).map_err(|_| VfsError::NoMem)?;
+        out.extend_from_slice(&line);
+    }
+    Ok(out)
+}
+
+/// Fallible formatting keeps procfs allocation failures as ENOMEM.
+fn try_format(args: core::fmt::Arguments<'_>) -> Result<alloc::vec::Vec<u8>, VfsError> {
+    use core::fmt::Write;
+    struct Text(alloc::string::String);
+    impl Write for Text {
+        fn write_str(&mut self, text: &str) -> core::fmt::Result {
+            self.0.try_reserve(text.len()).map_err(|_| core::fmt::Error)?;
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+    let mut text = Text(alloc::string::String::new());
+    text.write_fmt(args).map_err(|_| VfsError::NoMem)?;
+    Ok(text.0.into_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     extern crate std;

@@ -189,7 +189,7 @@ fn prepare_exec(
     stack: lumen_vm::StackSize,
 ) -> Result<(PreparedExec, crate::mm::user_vm::LoadedProgram), u32> {
     let exe = file.image.as_ref().map(|image| alloc::sync::Arc::clone(&image.path));
-    let exe_location = file.location.clone();
+    let exe_location = file.source.location();
     let exec = crate::linux::exec::Exec::from_file(file, open_exec).map_err(|e| e.to_errno())?;
     let credential_facts = exec.credential_facts().map_err(|e| e.to_errno())?;
     let has_base = exec.has_interp();

@@ -6,33 +6,26 @@ use crate::linux::{errno, process};
 use crate::vfs;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering};
-use lumen_vfs::mount::MountPolicy;
-use lumen_vfs::namespace::resolve::{CachedLookup, resolve_path};
+use lumen_vfs::namespace::resolve::resolve_path;
 use lumen_vfs::{DevId, FileSystem, Path, ResolveFlags, VfsError};
 
-const RDONLY: u64 = 1;
-const NOSUID: u64 = 2;
-const NODEV: u64 = 4;
-const NOEXEC: u64 = 8;
-const REMOUNT: u64 = 32;
-const NOATIME: u64 = 1024;
-const BIND: u64 = 4096;
-const MOVE: u64 = 8192;
-const REC: u64 = 16384;
-const PRIVATE: u64 = 1 << 18;
-const PROPAGATION: u64 = (1 << 17) | PRIVATE | (1 << 19) | (1 << 20);
+use lumen_vfs::mount::{
+    MNT_DETACH, MNT_FORCE, MS_BIND as BIND, MS_MOVE as MOVE, MS_NOATIME as NOATIME, MS_NODIRATIME,
+    MS_PRIVATE as PRIVATE, MS_PROPAGATION as PROPAGATION, MS_RDONLY as RDONLY, MS_REC as REC, MS_RELATIME,
+    MS_REMOUNT as REMOUNT, MS_STRICTATIME, UMOUNT_NOFOLLOW, normalize_mount_flags, policy_flags as mount_flags,
+};
+
+#[cfg(feature = "ktest")]
+use lumen_vfs::mount::{MS_NODEV as NODEV, MS_NOEXEC as NOEXEC, MS_NOSUID as NOSUID};
 
 fn admin() -> Result<(), u32> {
     if vfs::cred::current().capable(lumen_cred::CAP_SYS_ADMIN) { Ok(()) } else { Err(errno::EPERM) }
-}
-fn lookup() -> CachedLookup<'static> {
-    CachedLookup { caches: vfs::tables(), real_access: false }
 }
 fn path(ptr: UserPtr, follow: bool, directory: bool) -> Result<Path, u32> {
     let name = UserPath::copy_in(ptr, false)?;
     let (root, cwd) = process::current_fs_paths();
     resolve_path(
-        &lookup(),
+        &vfs::lookup(),
         &root,
         &cwd,
         name.as_bytes(),
@@ -42,17 +35,6 @@ fn path(ptr: UserPtr, follow: bool, directory: bool) -> Result<Path, u32> {
 }
 fn optional(ptr: UserPtr) -> Result<alloc::vec::Vec<u8>, u32> {
     if ptr.is_null() { Ok(alloc::vec::Vec::new()) } else { Ok(UserPath::copy_in(ptr, true)?.as_bytes().to_vec()) }
-}
-fn mount_flags(flags: u64) -> u64 {
-    [
-        (RDONLY, MountPolicy::RDONLY),
-        (NOSUID, MountPolicy::NOSUID),
-        (NODEV, MountPolicy::NODEV),
-        (NOEXEC, MountPolicy::NOEXEC),
-        (NOATIME, MountPolicy::NOATIME),
-    ]
-    .into_iter()
-    .fold(0, |value, (linux, policy)| value | if flags & linux != 0 { policy } else { 0 })
 }
 
 pub(super) fn sys_mount(source: UserPtr, target: UserPtr, kind: UserPtr, flags: u64, data: UserPtr) -> u64 {
@@ -70,32 +52,9 @@ pub(super) fn sys_mount(source: UserPtr, target: UserPtr, kind: UserPtr, flags: 
 
 /// Mount setup shared by Linux and the sandbox launcher. The caller has already
 /// checked CAP_SYS_ADMIN; every source and destination must pass check_mnt.
-pub(crate) fn mount_at(source: &[u8], target: &Path, kind: &[u8], mut flags: u64, data: &[u8]) -> Result<(), VfsError> {
-    if flags & 0xffff_0000 == 0xc0ed_0000 {
-        flags &= !0xffff_0000;
-    }
+pub(crate) fn mount_at(source: &[u8], target: &Path, kind: &[u8], flags: u64, data: &[u8]) -> Result<(), VfsError> {
+    let flags = normalize_mount_flags(flags)?;
     let namespace = process::current_process().mount_namespace();
-    namespace.check_mnt(target)?;
-    let allowed = RDONLY
-        | NOSUID
-        | NODEV
-        | NOEXEC
-        | REMOUNT
-        | NOATIME
-        | BIND
-        | MOVE
-        | REC
-        | PROPAGATION
-        | 16
-        | 64
-        | 128
-        | 2048
-        | 32768
-        | (1 << 21)
-        | (1 << 24);
-    if flags & !allowed != 0 {
-        return Err(VfsError::Inval);
-    }
     if flags & REMOUNT != 0 {
         if flags & BIND == 0 && !(flags & RDONLY != 0 && *target == namespace.root()?) {
             return Err(VfsError::Inval);
@@ -103,23 +62,19 @@ pub(crate) fn mount_at(source: &[u8], target: &Path, kind: &[u8], mut flags: u64
         return namespace.remount_bind(
             target,
             mount_flags(flags),
-            flags & (NOATIME | 2048 | (1 << 21) | (1 << 24)) != 0,
+            flags & (NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) != 0,
         );
     }
     if flags & BIND != 0 {
         let (root, cwd) = process::current_fs_paths();
         let source = resolve_path(
-            &lookup(),
+            &vfs::lookup(),
             &root,
             &cwd,
             source,
             ResolveFlags { follow_final: true, ..ResolveFlags::default() },
         )?;
-        namespace.check_mnt(&source)?;
-        return source
-            .mount()
-            .filesystem()
-            .with_rename_lock(&mut || namespace.bind(&source, target, flags & REC != 0, &lookup()).map(drop));
+        return bind_paths(&source, target, flags & REC != 0);
     }
     if flags & PROPAGATION != 0 {
         if flags & !(PRIVATE | REC) != 0 {
@@ -133,6 +88,20 @@ pub(crate) fn mount_at(source: &[u8], target: &Path, kind: &[u8], mut flags: u64
     let fs = new_filesystem(kind, data)?;
     namespace.mount(target, fs, mount_flags(flags))?;
     Ok(())
+}
+
+/// Bind exactly the paths already checked by the caller, without a second
+/// pathname walk that could follow a changed destination or a different cwd.
+pub(crate) fn bind_paths(source: &Path, target: &Path, recursive: bool) -> Result<(), VfsError> {
+    let namespace = process::current_process().mount_namespace();
+    namespace.check_mnt(source)?;
+    namespace.check_mnt(target)?;
+    lumen_vfs::namespace::retry_mount_change(|| {
+        source
+            .mount()
+            .filesystem()
+            .with_rename_lock(&mut || namespace.bind(source, target, recursive, &vfs::lookup()).map(drop))
+    })
 }
 
 fn new_filesystem(kind: &[u8], data: &[u8]) -> Result<Arc<dyn FileSystem>, VfsError> {
@@ -161,7 +130,14 @@ fn new_filesystem(kind: &[u8], data: &[u8]) -> Result<Arc<dyn FileSystem>, VfsEr
         }
         b"proc" | b"procfs" => Ok(vfs::procfs::Procfs::new(dev)),
         b"devfs" | b"devtmpfs" => vfs::devfs::Devfs::with_nodes(dev, data).map(|fs| fs as Arc<dyn FileSystem>),
-        b"devpts" => Ok(vfs::devpts::Devpts::new()),
+        // One global PTY registry: each mount is another view of the same
+        // boot filesystem, never a new filesystem with a duplicate DevId.
+        b"devpts" => vfs::namespace::initial()?
+            .mounts()
+            .into_iter()
+            .find(|(path, _)| path.mount().filesystem().dev_id() == DevId::DEVPTS)
+            .map(|(path, _)| path.mount().filesystem().clone())
+            .ok_or(VfsError::NoDev),
         b"ext4" => Err(VfsError::Inval),
         _ => Err(VfsError::NoDev),
     }
@@ -180,10 +156,14 @@ fn parse_size(value: &[u8]) -> Result<usize, VfsError> {
 
 pub(super) fn sys_umount2(target: UserPtr, flags: u32) -> u64 {
     super::finish((|| {
-        if flags & !11 != 0 {
+        if flags & !(MNT_FORCE | MNT_DETACH | UMOUNT_NOFOLLOW) != 0 {
             return Err(errno::EINVAL);
         }
-        let target = path(target, flags & 8 == 0, false)?;
+        let target = {
+            let resolved = path(target, flags & UMOUNT_NOFOLLOW == 0, false)?;
+            // Linux LOOKUP_MOUNTPOINT follows the final mount even for ".".
+            lumen_vfs::namespace::resolve::follow_mounts(&resolved)
+        };
         admin()?;
         process::current_process().mount_namespace().umount(&target, flags).map_err(VfsError::to_errno)?;
         Ok(0)
@@ -202,8 +182,13 @@ pub(super) fn sys_pivot_root(new: UserPtr, old: UserPtr) -> u64 {
 pub(crate) fn pivot(new: &Path, old: &Path) -> Result<(), VfsError> {
     let namespace = process::current_process().mount_namespace();
     let root = process::current_fs_paths().0;
-    new.mount().filesystem().with_rename_lock(&mut || namespace.pivot_root(&root, new, old, &lookup()).map(drop))?;
-    process::pivot_fs_refs(&namespace, &root, new);
+    // Pin before mutation: a rename/rmdir through another namespace may unlink
+    // new after the tree lock is released. Cloning this guard cannot fail.
+    let guard = lumen_vfs::OpenGuard::try_from_path(new)?;
+    lumen_vfs::namespace::retry_mount_change(|| {
+        new.mount().filesystem().with_rename_lock(&mut || namespace.pivot_root(&root, new, old, &vfs::lookup()))
+    })?;
+    process::pivot_fs_refs(&namespace, &root, new, &guard);
     Ok(())
 }
 
@@ -291,7 +276,9 @@ crate::ktest!(
             kassert_eq!(u64::from_ne_bytes(flags), 0x20 | NOSUID | NODEV | NOEXEC | NOATIME);
             let mounted = path(tmp, true, true).map_err(|_| "tmp path")?;
             kassert_eq!(mounted.inode().stat().map_err(|_| "mode")?.mode & 0o7777, 0o700);
+            let held = lumen_vfs::OpenGuard::try_from_path(&mounted).map_err(|_| "mount user")?;
             kassert_eq!(sys_umount2(tmp, 0), super::neg_errno(errno::EBUSY));
+            drop(held);
             drop(mounted);
             kassert_eq!(sys_umount2(tmp, 1), 0);
             kassert_eq!(super::fd::sys_close(outside), 0);
@@ -550,6 +537,132 @@ crate::ktest!(
             for (addr, len) in [(reader, 4096), (readonly, 4096), (mb, 4096)] {
                 kassert_eq!(sys_munmap(addr, len), 0);
             }
+            Ok(())
+        })
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_pty_keeps_readonly_bind_and_pins_mount() {
+        use super::at::reg;
+        use super::fd::{ktest_open, ktest_user_path};
+        use crate::kassert_eq;
+        use lumen_vfs::OpenFlags as O;
+        with_vm_mounts(|a, _| {
+            let master = ktest_open(3, b"/dev/ptmx", O::O_RDWR | O::O_NOCTTY)?;
+            let number = process::KTEST_USER_VA + 3072;
+            crate::user::copy_to_user(number, &0u32.to_ne_bytes()).map_err(|_| "unlock buffer")?;
+            kassert_eq!(super::fd::sys_ioctl(master, crate::linux::ioctl::TIOCSPTLCK, number), 0);
+            kassert_eq!(super::fd::sys_ioctl(master, crate::linux::ioctl::TIOCGPTN, number), 0);
+            let mut bytes = [0; 4];
+            crate::user::copy_from_user(&mut bytes, number).map_err(|_| "pty number")?;
+            let source = ktest_user_path(4, b"/dev/pts")?;
+            kassert_eq!(sys_mount(source, a, reg(0), BIND, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), a, reg(0), BIND | REMOUNT | RDONLY, reg(0)), 0);
+            let name = alloc::format!("/tmp/s2-vm-a/{}", u32::from_ne_bytes(bytes));
+            let slave = ktest_open(5, name.as_bytes(), O::O_RDWR | O::O_NOCTTY)?;
+            kassert_eq!(super::meta::sys_fchmod(slave, reg(0o600)), super::neg_errno(errno::EROFS));
+            kassert_eq!(sys_umount2(a, 0), super::neg_errno(errno::EBUSY));
+            // A procfd reopen must carry the same read-only bind.
+            let link = alloc::format!("/proc/self/fd/{}", slave.raw());
+            let reopened = ktest_open(6, link.as_bytes(), O::O_RDWR | O::O_NOCTTY)?;
+            kassert_eq!(super::meta::sys_fchmod(reopened, reg(0o600)), super::neg_errno(errno::EROFS));
+            kassert_eq!(super::fd::sys_close(reopened), 0);
+            kassert_eq!(super::fd::sys_close(slave), 0);
+            kassert_eq!(sys_umount2(a, 0), 0);
+            kassert_eq!(super::fd::sys_close(master), 0);
+            Ok(())
+        })
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_devpts_reuses_boot_filesystem() {
+        use super::at::reg;
+        use super::fd::ktest_user_path;
+        use crate::{kassert, kassert_eq};
+        with_vm_mounts(|a, b| {
+            let kind = ktest_user_path(7, b"devpts")?;
+            kassert_eq!(sys_mount(reg(0), a, kind, NOSUID, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), b, kind, 0, reg(0)), 0);
+            let first = path(a, true, true).map_err(|_| "first pts")?;
+            let second = path(b, true, true).map_err(|_| "second pts")?;
+            let boot = vfs::namespace::initial()
+                .map_err(|_| "initial")?
+                .mounts()
+                .into_iter()
+                .find(|(path, _)| path.mount().filesystem().dev_id() == DevId::DEVPTS)
+                .ok_or("boot pts")?
+                .0;
+            kassert!(Arc::ptr_eq(first.mount().filesystem(), boot.mount().filesystem()));
+            kassert!(Arc::ptr_eq(second.mount().filesystem(), boot.mount().filesystem()));
+            kassert!(first.mount().id() != second.mount().id());
+            kassert_eq!(sys_umount2(a, MNT_DETACH), 0);
+            kassert_eq!(sys_umount2(b, MNT_DETACH), 0);
+            Ok(())
+        })
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_nodev_bind_refuses_device_open() {
+        use super::at::{Dirfd, reg};
+        use super::fd::ktest_user_path;
+        use crate::kassert_eq;
+        with_vm_mounts(|a, _| {
+            let dev = ktest_user_path(7, b"/dev")?;
+            kassert_eq!(sys_mount(dev, a, reg(0), BIND, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | BIND | NODEV, reg(0)), 0);
+            let null = ktest_user_path(8, b"/tmp/s2-vm-a/null")?;
+            kassert_eq!(
+                super::fd::sys_openat(Dirfd::Cwd, null, lumen_vfs::OpenFlags(0), reg(0)),
+                super::neg_errno(errno::EACCES)
+            );
+            kassert_eq!(sys_umount2(a, MNT_DETACH), 0);
+            Ok(())
+        })
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_remount_type_and_privilege_errnos() {
+        use super::at::reg;
+        use super::fd::{ktest_open, ktest_user_path};
+        use crate::kassert_eq;
+        with_vm_mounts(|a, _| {
+            let root = ktest_user_path(7, b"/")?;
+            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT, reg(0)), super::neg_errno(errno::EINVAL));
+            kassert_eq!(sys_mount(reg(0), root, reg(0), REMOUNT | RDONLY, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), root, reg(0), REMOUNT | BIND, reg(0)), 0);
+            let ext4 = ktest_user_path(8, b"ext4")?;
+            let unknown = ktest_user_path(9, b"unknown-filesystem")?;
+            kassert_eq!(sys_mount(reg(0), a, ext4, 0, reg(0)), super::neg_errno(errno::EINVAL));
+            kassert_eq!(sys_mount(reg(0), a, reg(0), MOVE, reg(0)), super::neg_errno(errno::EINVAL));
+            kassert_eq!(sys_mount(reg(0), a, unknown, 0, reg(0)), super::neg_errno(errno::ENODEV));
+            let nsfd = ktest_open(10, b"/proc/self/ns/mnt", 0)?;
+            let process = process::current_process();
+            let saved = process.creds();
+            process
+                .update_creds(|creds| {
+                    let bits = creds.caps().effective & !(1 << lumen_cred::CAP_SYS_CHROOT);
+                    Ok((creds.capset(bits, creds.caps().permitted, 0).unwrap(), ()))
+                })
+                .map_err(|_| "remove chroot cap")?;
+            kassert_eq!(
+                super::cred::sys_setns(nsfd, crate::linux::general::CLONE_NEWNS),
+                super::neg_errno(errno::EPERM)
+            );
+            process.update_creds(|_| Ok(((*saved).clone(), ()))).map_err(|_| "restore creds")?;
+            kassert_eq!(super::fd::sys_close(nsfd), 0);
+            let directory = path(a, true, true).map_err(|_| "directory")?;
+            directory.inode().set_mode(0).map_err(|_| "deny search")?;
+            process
+                .update_creds(|_| Ok((lumen_cred::Creds::sandbox(1000, 1000, 0).unwrap(), ())))
+                .map_err(|_| "unprivileged")?;
+            let result = sys_chroot(a);
+            process.update_creds(|_| Ok(((*saved).clone(), ()))).map_err(|_| "restore creds")?;
+            directory.inode().set_mode(0o755).map_err(|_| "restore mode")?;
+            kassert_eq!(result, super::neg_errno(errno::EACCES));
             Ok(())
         })
     }

@@ -501,7 +501,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (the
   first ext4 virtio-blk volume at `/`, else a tmpfs root; `/tmp`, `/dev`,
   `/dev/pts` (#388), `/dev/shm` (a 1777 tmpfs on `DevId::DEV_SHM`, #433),
-  `/proc` over it), `sync_all` (each filesystem flushing its own inodes),
+  `/proc` over it), `sync_all` (each distinct filesystem across registered mount namespaces
+  flushing its own inodes once),
   and the `mount`, `sync` and `vfstest` commands (`mount`'s `used`/`limit`:
   a tmpfs mount's quota, through `mounts_with_fs` and `tmpfs::quota_use`,
   #324; an errored ext4 volume's mode `ro,errors`, #349; `vfstest`: file
@@ -513,20 +514,30 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   both primary and cleanup unlink errors, #507, #510);
   `vfs/namespace.rs` (#656) owns the initial `MntNamespace`, weak
   `MNT_NAMESPACES` registry (first weak entry inline, additional entries lazy)
-  and `BootMounts` compatibility adapter. Boot mount setup reuses resolved
+  and `BootMounts` compatibility adapter. `filesystems` upgrades weak
+  namespace entries outside the registry leaf and deduplicates their filesystem
+  snapshots for sync; `current_root` supplies the caller or initial root.
+  `vfs::lookup` supplies the common effective-credential cache adapter.
+  Boot mount setup reuses resolved
   mountpoint inodes without adding redundant cached names. The boot
   VFS tables hold no legacy `MountTable`; mount objects are their sole
   topology and policy source. Mount listings reconstruct directory names
   through the tree, including devfs's parent links for `pts` and `shm`.
-  Process `mnt_ns` inherits across fork; `FsState::root` and
-  `Cwd::location` retain `Path`s and open references. Kernel process launches
+  Process `fs_context` publishes fs and mount namespace together and releases
+  both at exit (#656 round 1); fork snapshots the same joint leaf.
+  `FsState::root` and `Cwd` each keep one mounted `OpenGuard`; their
+  `Path`s come from that guard. `FsState::install_root` swaps prepared
+  root/cwd references and drops displaced guards outside its leaf. Kernel process launches
   open stdio and cwd with explicit boot Paths even after binds duplicate a
   filesystem (`test_boot_namespace_bind_keeps_process_launch_paths`). `linux/syscall/at.rs`
   starts Linux pathname operations at the caller root and the cwd/dirfd mount;
   `linux/syscall/mount.rs` owns mount, umount2, pivot_root and chroot.
   `linux/syscall/cred.rs` handles NEWNS unshare/setns and `process/clone.rs`
   handles NEWNS cloning. `vfs/procfs.rs` exposes per-target mountinfo/mounts,
-  checked cwd/root magic Paths and namespace-bound nsfs descriptors.
+  checked cwd/root magic Paths and namespace-bound nsfs descriptors. Mount
+  listings use the target root and mount ID order, omitting unreachable rows.
+  PTY descriptions retain their original mount across endpoint attachment;
+  the last mount of a device evicts its global inode/dentry cache entries.
   `linux/sandbox.rs` builds private roots and restricted binds before dropping
   credentials; `tools/linux-m11/m11_escape.c` and `test_sandbox.py` exercise
   the resulting filesystem boundary and the busybox namespace commands.
@@ -1423,14 +1434,26 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
   `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
   bind/recursive-bind, namespace copy, remount, detach and pivot topology.
+  `MountUse` counts real users independently of topology snapshots;
+  `Path::want_write` is the common filesystem/mount write gate. `RenameGuard`
+  and `retry_mount_change` cover cross-filesystem ancestry races with bounded
+  retries; one `MOUNT_FLAGS` table translates mount, statfs and procfs flags.
   `namespace/resolve.rs` owns `PathLookup`/`CachedLookup`, physical path
   and symlink walks with a shared depth budget and final-parent identity,
   root clamping, bind connectivity, mount-aware getcwd and mount crossings
-  through the path's namespace. `OpenGuard::try_from_path` keeps the mount
-  and charges that mount's writer policy; ordinary boot opens also retain
-  their uniquely identified mount before handing back a guard. `mount::MountBackend` connects
-  the kernel boot namespace to the shared inode/dentry caches without a
-  second topology; legacy host fixtures still use `MountTable`.
+  through the path's namespace. `Path::mountpoint`, the component joiner,
+  and `path_identity` share reconstruction logic. `ResolvedPath` and
+  `ParentTarget` store one mounted Path or unmounted inode; their accessors
+  never duplicate inode ownership. `OpenGuard::try_from_resolved` and
+  `try_from_path` retain the reached mount; writable opens retain a
+  `MountWriteGuard`, also used by mappings. `Mount::copy_into` copies mount
+  policy over the shared filesystem. `VfsTables` selects one enum backend:
+  the kernel `MountBackend` or `LegacyMounts` around a fixture `MountTable`.
+  `MountCaches` returns retired cache references for dropping after guards.
+  `InodeMountView` is legacy device-based policy; `resolve_inode_path` is
+  the inode-result/fixture adapter, distinct from mount-aware `resolve_path`.
+  `procfs::format_namespace_mounts` is the shared, host-tested formatter for
+  scoped mount IDs, flags, subtree names and octal pathname escapes.
   `tests/mount_namespace.rs` checks these with existing in-memory filesystems
   and instrumented Lock 9, including destructor and stale-snapshot checks.
   `LookupStart::Path` routes Linux operations through that resolver while
@@ -1439,6 +1462,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `named_magic_path_recovers_renamed_file_without_following_reused_name`
   checks exec naming from a retained Path when the descriptor text goes stale,
   including reuse of the old pathname and preservation of the symlink budget.
+  Removed-entry records preserve a held file's final parent/name before unlink
+  or overwrite (#656 round 1 item 19); procfs reconstructs the deleted name
+  through the executable's mount, following later parent-directory renames.
   Bind roots pin their inodes across source unlink, and procfs names file
   mountpoints as well as directories.
   `FileSystem`/`VfsInode` traits (`StatFs`, #391; names as bytes, #268; `Escaped`, a name's
@@ -2424,10 +2450,13 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
-- `tools/linux-m11/` (#652): M11 test probes built with `$(MUSL_EXE)` into
-  `build/linux/` and staged in `alpine-rootfs.ext4` and `alpine-dev.ext4`:
-  `m11_winch` (foreground `SIGWINCH` + `TIOCGWINSZ` probe printing
-  `W <n> <rows> <cols>` for PTY resize scenarios).
+- `tools/linux-m11/` (#652, #653, #656): M11 test probes built with
+  `$(MUSL_EXE)` into `build/linux/` and staged in the rootfs images:
+  `m11_winch` prints `W <n> <rows> <cols>` for foreground SIGWINCH/PTY resize;
+  `m11_cred` checks credentials, capabilities, set-ID and namespace access,
+  with daemonized `ready PID` targets; `m11_escape` checks sandbox mount
+  restrictions, mountinfo, pathname/fd escape attempts, nodev/noexec and
+  read-only writes. `test_sandbox.py` drives the credential and escape probes.
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

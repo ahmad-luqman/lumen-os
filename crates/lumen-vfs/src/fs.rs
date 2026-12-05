@@ -370,8 +370,8 @@ pub fn append_without_end<I: VfsInode + ?Sized>(inode: &I, buf: &[u8]) -> Result
 /// Releasing the last mount can tear down its filesystem; drop outside
 /// spinlocks and the mount-tree lock.
 pub struct OpenGuard {
-    writer: Option<crate::mount::MountWriter>,
-    mount: Option<Arc<crate::Mount>>,
+    writer: Option<crate::MountWriteGuard>,
+    mount: Option<crate::MountUse>,
     inode: Arc<dyn VfsInode>,
     released: AtomicBool,
 }
@@ -449,57 +449,68 @@ impl OpenGuard {
         Ok(guard)
     }
 
-    /// Retain the boot mount for an inode-only open before returning the guard.
-    /// Explicitly resolved mount identities are never replaced by a device probe.
+    /// Mounted opens must retain their resolved location; a device number
+    /// cannot identify which bind mount supplied the file's policy.
     pub(crate) fn hold_mount(&mut self, env: &dyn crate::VfsCacheOps) -> Result<(), VfsError> {
-        if self.mount.is_none() {
-            self.mount = env.inode_path(&self.inode)?.map(|path| path.mount().clone());
+        if self.mount.is_none() && env.mount_location_required(self.inode.dev_id()) {
+            return Err(VfsError::Inval);
         }
         Ok(())
     }
 
     /// Pin a writable mount through the lifetime of this open reference.
     pub fn hold_mount_writer(&mut self, env: &dyn crate::mount::VfsCacheOps) -> Result<(), VfsError> {
+        if self.mount.is_none() && env.mount_location_required(self.inode.dev_id()) {
+            return Err(VfsError::Inval);
+        }
         if self.writer.is_none() && self.inode.inode_type() == InodeType::File {
-            if self.inode.write_policy() != WritePolicy::SkipRoMount
-                && self.mount.as_ref().is_some_and(|mount| mount.readonly())
-            {
-                return Err(VfsError::RoFs);
+            if let Some(path) = self.path() {
+                self.writer = path.want_write(false)?;
+            } else {
+                crate::resolve::check_write_policy(env, self.inode.as_ref(), false)?;
+                self.writer = env
+                    .mount_policy(self.inode.dev_id())
+                    .map(|p| p.writer().map(crate::MountWriteGuard::from_policy))
+                    .transpose()?;
             }
-            let policy =
-                self.mount.as_ref().map(|m| m.policy().clone()).or_else(|| env.mount_policy(self.inode.dev_id()));
-            self.writer = policy.map(|p| p.writer()).transpose()?;
         }
         Ok(())
     }
+    /// Keep the inode and mount selected by resolution as one open reference.
+    pub fn try_from_resolved(resolved: &crate::resolve::ResolvedPath) -> Result<Self, VfsError> {
+        match resolved.location() {
+            Some(path) => Self::try_from_path(path),
+            None => Self::try_new(resolved.inode().clone()),
+        }
+    }
+
     /// Acquire an open reference through a resolved mount, retaining that mount
     /// even after lazy unmount or a namespace switch.
     pub fn try_from_path(path: &crate::Path) -> Result<Self, VfsError> {
         let mut guard = Self::try_new(path.inode().clone())?;
-        guard.mount = Some(path.mount().clone());
+        guard.mount = Some(path.mount().pin());
         Ok(guard)
     }
 
     /// Retain the mount selected by the pathname walk.
     pub(crate) fn set_location(&mut self, path: Option<&crate::Path>) {
         if let Some(path) = path {
-            self.mount = Some(path.mount().clone());
+            self.mount = Some(path.mount().pin());
         }
     }
 
     /// The original mount and current inode of this open reference. Anonymous
     /// descriptions constructed without a filesystem path return None.
     pub fn path(&self) -> Option<crate::Path> {
-        self.mount.as_ref().map(|mnt| crate::Path { mnt: mnt.clone(), inode: self.inode.clone() })
+        self.mount.as_ref().map(|mnt| crate::Path { mnt: mnt.mount().clone(), inode: self.inode.clone() })
     }
 
     /// Separate the mount and writer references from this counted inode reference.
-    /// The returned Path keeps the mount alive; its writer must remain owned for
+    /// The returned counted user keeps the mount alive; its writer must remain owned for
     /// as long as the mapped open description. The inode reference stays here,
     /// allowing an address space to share one inode guard across mapped opens.
-    pub fn take_mount_refs(&mut self) -> (Option<crate::Path>, Option<crate::mount::MountWriter>) {
-        let path = self.mount.take().map(|mnt| crate::Path { mnt, inode: self.inode.clone() });
-        (path, self.writer.take())
+    pub fn take_mount_refs(&mut self) -> (Option<crate::MountUse>, Option<crate::MountWriteGuard>) {
+        (self.mount.take(), self.writer.take())
     }
 
     /// Borrow the guarded inode.

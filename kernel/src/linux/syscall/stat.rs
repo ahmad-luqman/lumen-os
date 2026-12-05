@@ -113,21 +113,21 @@ fn faccessat2(dirfd: Dirfd, path: UserPtr, mode: AccessMask, flags: AtFlags) -> 
     } else {
         super::at::lookup_real_access(dirfd, &path, flags)?
     };
-    let inode = &resolved.inode;
+    let inode = resolved.inode();
     let creds = crate::vfs::cred::current();
     let file = crate::vfs::cred::file(&inode.stat().map_err(VfsError::to_errno)?);
     let access = lumen_cred::Access::from_mask(mode.0 as u8);
     if mode.0 & 1 != 0
         && inode.inode_type() == lumen_vfs::InodeType::File
-        && resolved.location.as_ref().map_or_else(
-            || crate::vfs::cred::path(&**inode).noexec(),
-            |p| p.mount().flags() & lumen_vfs::mount::MountPolicy::NOEXEC != 0,
-        )
+        && lumen_vfs::mount::resolved_policy(crate::vfs::tables(), &**inode, resolved.location())
+            .map_err(VfsError::to_errno)?
+            & lumen_vfs::mount::MountPolicy::NOEXEC
+            != 0
     {
         return Err(crate::linux::errno::EACCES);
     }
     if mode.0 & 2 != 0 {
-        match &resolved.location {
+        match &resolved.location() {
             Some(path) => path.check_write(true),
             None => lumen_vfs::check_write_policy(crate::vfs::tables(), inode.as_ref(), true),
         }
@@ -159,7 +159,7 @@ mod tests {
     use crate::linux::syscall::neg_errno;
     use crate::user::{copy_from_user, copy_to_user};
     use crate::{kassert, kassert_eq};
-    use lumen_vfs::{DevId, OpenFlags, ResolveFlags, resolve_path, symlink_at, unlink_at};
+    use lumen_vfs::{DevId, OpenFlags, ResolveFlags, resolve_inode_path, symlink_at, unlink_at};
 
     /// The user buffers the tests copy into: past the path slots (the first
     /// page), one `struct stat` or `struct statx` each.
@@ -208,8 +208,8 @@ mod tests {
     /// The metadata of the absolute `path`, resolved kernel-side.
     fn meta(path: &[u8], follow: bool) -> Result<Metadata, &'static str> {
         let how = ResolveFlags { follow_final: follow, empty_path: false, require_dir: false };
-        let found = resolve_path(crate::vfs::tables(), None, path, how).map_err(|_| "resolve kernel-side")?;
-        found.inode.stat().map_err(|_| "stat kernel-side")
+        let found = resolve_inode_path(crate::vfs::tables(), None, path, how).map_err(|_| "resolve kernel-side")?;
+        found.inode().stat().map_err(|_| "stat kernel-side")
     }
 
     /// `stat_from_metadata` of the inode `path` names, resolved kernel-side:

@@ -126,14 +126,12 @@ milestone = "M11"
 tests = ["scenario:test_sandbox::test_boot_namespace_bind_keeps_process_launch_paths"]
 
 [[feature]]
-name = "Mount namespace boot allocation accounting and renamed executable identities"
+name = "Mount namespace boot allocation accounting"
 milestone = "M11"
 tests = [
     "cargo:lumen-vfs",
     "ktest:lumen_kernel::vfs::namespace::mount_namespace_registry_keeps_boot_inline_and_tracks_copies",
     "scenario:test_mm::test_heap_command_reports_usage",
-    "scenario:test_linux_proc::test_fork_cow_and_exec_shebang",
-    "scenario:test_linux_proc::test_exec_uses_unseeded_random_fallback",
 ]
 
 [[feature]]
@@ -143,4 +141,54 @@ tests = [
     "cargo:lumen-vm",
     "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_mmap_noexec_is_per_open_mount",
     "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_mmap_writers_follow_each_bind_through_unmap_and_fork",
+]
+
+[[feature]]
+name = "Mount-aware executable identity survives renames"
+milestone = "M11"
+tests = ["cargo:lumen-vfs", "scenario:test_linux_proc::test_fork_cow_and_exec_shebang"]
+
+[[feature]]
+name = "Namespace retirement, atomic fork snapshots and shared-fs unshare"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::linux::process::mount_namespace_exit_releases_tree_before_process_drop",
+    "ktest:lumen_kernel::linux::process::mount_namespace_fork_snapshots_fs_and_namespace_together",
+    "ktest:lumen_kernel::linux::process::mount_namespace_unshare_breaks_clone_fs_without_changing_parent",
+    "ktest:lumen_kernel::vfs::namespace::mount_namespace_final_mount_evicts_caches_and_rejects_late_insert",
+]
+
+[[feature]]
+name = "Bind device policy, devpts identity and mount syscall errno order"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_pty_keeps_readonly_bind_and_pins_mount",
+    "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_devpts_reuses_boot_filesystem",
+    "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_nodev_bind_refuses_device_open",
+    "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_remount_type_and_privilege_errnos",
+    "ktest:lumen_kernel::linux::sandbox::sandbox_bind_rejects_explicit_rw_suffix",
+]
+
+[[feature]]
+name = "Procfs target-root mount listing and live executable rename identity"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::vfs::procfs::mount_namespace_proc_lists_target_root_in_mount_id_order",
+    "ktest:lumen_kernel::vfs::procfs::mount_namespace_proc_exe_names_live_rename_and_unlink",
+]
+
+[[feature]]
+name = "Mount listing format and live deleted executable identity after rename (#656 round 1)"
+milestone = "M11"
+tests = [
+    "cargo:lumen-vfs",
+    "ktest:lumen_kernel::vfs::procfs::mount_namespace_proc_exe_names_live_rename_and_unlink",
+]
+
+[[feature]]
+name = "Mount namespace inode lifetime and sync across registered namespaces (#656 round 1)"
+milestone = "M11"
+tests = [
+    "ktest:lumen_kernel::vfs::procfs::mount_namespace_nsfs_reuses_identity_without_pinning_retired_namespace",
+    "ktest:lumen_kernel::vfs::namespace::mount_namespace_sync_visits_private_filesystems_once_and_skips_expired",
 ]

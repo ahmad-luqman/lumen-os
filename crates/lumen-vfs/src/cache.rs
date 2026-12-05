@@ -34,7 +34,10 @@ struct CachedInode {
 /// records, and on each `..` that falls back to the records, for all);
 /// [`InodeCache::evict_fs`] drops a filesystem's records,
 /// live or dead.
+pub type InodeName = (Arc<dyn VfsInode>, Arc<[u8]>);
+
 struct RemovedDir {
+    name: Option<Arc<[u8]>>,
     dir: Weak<dyn VfsInode>,
     /// Held strongly, as `d_parent` holds its dentry: the parent stays
     /// reachable through `..` if it is removed in turn while held open
@@ -93,6 +96,7 @@ impl Released {
 /// method that lets one go hands it back, in its return value or in the
 /// [`Released`] it is passed (#320).
 pub struct InodeCache {
+    pub(crate) mounted: BTreeMap<DevId, usize>,
     inodes: BTreeMap<(DevId, Ino), CachedInode>,
     removal_gen: u64,
     oldest_tracked_gen: u64,
@@ -120,6 +124,7 @@ impl InodeCache {
     /// `oldest_tracked_gen`).
     pub const fn with_removal_history(max_removal_history: usize) -> Self {
         Self {
+            mounted: BTreeMap::new(),
             inodes: BTreeMap::new(),
             removal_gen: 0,
             oldest_tracked_gen: 0,
@@ -475,8 +480,27 @@ impl InodeCache {
     pub fn record_removed_dir(&mut self, dir: &Arc<dyn VfsInode>, parent: Arc<dyn VfsInode>) -> Vec<Arc<dyn VfsInode>> {
         let mut dropped = self.prune_removed_dirs(Some(dir.dev_id()));
         dropped.extend(self.forget_removed_dir(dir));
-        self.removed_dirs.push(RemovedDir { dir: Arc::downgrade(dir), parent });
+        self.removed_dirs.push(RemovedDir { dir: Arc::downgrade(dir), parent, name: None });
         dropped
+    }
+
+    /// Preserve the last unlinked name by inode identity, never by its reusable
+    /// inode number. The parent remains live so its subsequent rename is visible.
+    #[must_use = "the dropped parents go after Lock 9 is released"]
+    pub fn record_removed_name(
+        &mut self,
+        inode: &Arc<dyn VfsInode>,
+        parent: Arc<dyn VfsInode>,
+        name: Arc<[u8]>,
+    ) -> Vec<Arc<dyn VfsInode>> {
+        let dropped = self.record_removed_dir(inode, parent);
+        self.removed_dirs.last_mut().expect("record just inserted").name = Some(name);
+        dropped
+    }
+
+    pub fn removed_name(&self, inode: &Arc<dyn VfsInode>) -> Option<InodeName> {
+        let record = self.removed_dirs.iter().find(|r| r.is(inode))?;
+        Some((record.parent.clone(), record.name.clone()?))
     }
 
     /// Drop the records whose directory has no strong reference left,
@@ -512,13 +536,13 @@ impl InodeCache {
     /// detached, or freed by now (the caller checks, as
     /// `resolve::removed_dir_parent` does).
     pub fn removed_dir_parent(&self, dir: &Arc<dyn VfsInode>) -> Option<Arc<dyn VfsInode>> {
-        self.removed_dirs.iter().find(|r| r.is(dir)).map(|r| Arc::clone(&r.parent))
+        self.removed_dirs.iter().find(|r| r.is(dir) && r.name.is_none()).map(|r| Arc::clone(&r.parent))
     }
 
     /// How many removed directories' records are kept, dead ones included.
     #[cfg(test)]
     pub(crate) fn removed_dirs_len(&self) -> usize {
-        self.removed_dirs.len()
+        self.removed_dirs.iter().filter(|r| r.name.is_none()).count()
     }
 
     /// Snapshot all currently cached inodes so `sync()` can release Lock 9

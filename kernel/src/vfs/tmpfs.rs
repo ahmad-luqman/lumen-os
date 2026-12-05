@@ -1487,6 +1487,7 @@ impl VfsInode for TmpfsInode {
         new_name: &[u8],
         flags: RenameFlags,
     ) -> Result<(), VfsError> {
+        let _rename = lumen_vfs::namespace::RenameGuard::begin();
         let flags = flags.validate()?;
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);

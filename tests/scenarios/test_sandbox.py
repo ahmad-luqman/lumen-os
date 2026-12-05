@@ -143,6 +143,7 @@ def test_scoped_mount_namespace_blocks_escape(boot, tmp_path):
     )
     expected = {
         "root_dotdot",
+        "fchdir_root",
         "bind_dotdot",
         "absolute_symlink",
         "hidden_host",
@@ -156,6 +157,8 @@ def test_scoped_mount_namespace_blocks_escape(boot, tmp_path):
         "open_handle",
         "create",
         "write_open",
+        "access_write",
+        "unix_bind",
         "truncate_open",
         "truncate",
         "mkdir",
@@ -173,7 +176,7 @@ def test_scoped_mount_namespace_blocks_escape(boot, tmp_path):
         "read_data",
         "fchmod",
         "fchown",
-        "mmap_write",
+        "mmap_readonly_fd",
         "mountinfo",
         "outside_root",
         "outside_cwd",
@@ -187,10 +190,53 @@ def test_scoped_mount_namespace_blocks_escape(boot, tmp_path):
     assert any(
         match and match["root"] == "/srv/box" and match["binds"] == "1" for match in mount_logs
     ), out.logs
-    default = run(m, "sandbox -- /bin/busybox ls /", 90)
+    default = run(m, "sandbox -- /bin/sh -c 'ls /; cat /proc/self/mountinfo'", 90)
     assert "sandbox: exit=0" in default, default
     for hidden in ("srv", "home", "run", "var"):
         assert hidden not in default.split(), default
+    rows = [line.split() for line in default.splitlines() if " - " in line]
+    options = {row[4]: set(row[5].split(",")) for row in rows}
+    for point in ("/bin", "/lib", "/usr", "/etc"):
+        assert {"ro", "nosuid", "nodev"} <= options.get(point, set()), default
+    writable = run(
+        m, "sandbox --bind /srv/data:/rw -- /bin/sh -c 'echo S2_RW_BIND > /rw/from-sandbox'", 90
+    )
+    assert "sandbox: exit=0" in writable, writable
+    outside = run(m, "linux /bin/cat /srv/data/from-sandbox", 90)
+    assert "S2_RW_BIND" in outside, outside
+    default_roots = [
+        match["root"]
+        for log in default.logs + writable.logs
+        if (match := re.fullmatch(SANDBOX_MOUNT_ROOT, without_stamp(log)))
+    ]
+    assert len(default_roots) == 2, (default.logs, writable.logs)
+    for leftover in ["/srv/box/.old-root", *default_roots]:
+        cleaned = run(m, f"linux /bin/busybox test ! -e {leftover}", 90)
+        assert "exit=0" in cleaned, cleaned
+    # A launcher bind retains the source's ro/noexec restrictions even when
+    # --bind itself does not request :ro.
+    for command in (
+        "mount --bind /srv/data /srv/data",
+        "mount -o remount,bind,ro,noexec /srv/data",
+    ):
+        mounted = run(m, f"linux /bin/{command}", 90)
+        assert "exit=0" in mounted, mounted
+    restricted = run(m, "sandbox --bind /srv/data:/locked -- /bin/cat /proc/self/mountinfo", 90)
+    rows = [line.split() for line in restricted.splitlines() if " - " in line]
+    options = {row[4]: set(row[5].split(",")) for row in rows}
+    assert {"ro", "nosuid", "nodev", "noexec"} <= options.get("/locked", set()), restricted
+    detached = run(m, "linux /bin/umount /srv/data", 90)
+    assert "exit=0" in detached, detached
+    for command in (
+        "mount --bind /srv/box /srv/box",
+        "mount -o remount,bind,noexec /srv/box",
+    ):
+        mounted = run(m, f"linux /bin/{command}", 90)
+        assert "exit=0" in mounted, mounted
+    noexec_root = run(m, "sandbox --root /srv/box -- m11_cred", 90)
+    assert "EACCES" in noexec_root and "sandbox: exit=0" not in noexec_root, noexec_root
+    detached = run(m, "linux /bin/umount /srv/box", 90)
+    assert "exit=0" in detached, detached
     run(m, "linux /bin/busybox ln -s /tmp /srv/box/trap", 90)
     refused = run(
         m, "sandbox --root /srv/box --bind /srv/data:/trap -- /bin/busybox echo ESCAPED", 90

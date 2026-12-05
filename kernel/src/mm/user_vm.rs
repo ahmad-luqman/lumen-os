@@ -95,6 +95,10 @@ impl ExecGuard {
         self.guard.inode()
     }
 
+    pub fn location(&self) -> Option<lumen_vfs::Path> {
+        self.guard.path()
+    }
+
     /// Emit `IN_ACCESS` for this executable file (must hold no Lock 1–9b).
     pub fn notify_access(&self) {
         crate::vfs::inotify::notify_open_inode(
@@ -125,6 +129,13 @@ pub enum ImageSource<'a> {
 }
 
 impl ImageSource<'_> {
+    pub fn location(&self) -> Option<lumen_vfs::Path> {
+        match self {
+            Self::File(file) => file.location(),
+            Self::Bytes(_) => None,
+        }
+    }
+
     /// Emit `IN_ACCESS` for a file-backed image source (no-op for in-memory bytes).
     pub fn notify_access(&self) {
         if let Self::File(file) = self {
@@ -833,8 +844,8 @@ impl MappedFile {
 struct KeptFile {
     open_id: u64,
     inode: Arc<dyn VfsInode>,
-    location: Option<lumen_vfs::Path>,
-    mount_writer: Option<lumen_vfs::mount::MountWriter>,
+    location: Option<lumen_vfs::MountUse>,
+    mount_writer: Option<lumen_vfs::MountWriteGuard>,
     path: Arc<[u8]>,
     watch_parent: Option<lumen_vfs::WatchParent>,
     writable: bool,
@@ -2061,10 +2072,10 @@ impl AddressSpace {
         }
         // Linux v6.12 mm/mmap.c:do_mmap checks path_noexec and clears
         // VM_MAYEXEC. NOEXEC below preserves that denial across mprotect.
-        let noexec = guard.path().map_or_else(
-            || crate::vfs::cred::path(&*inode).noexec(),
-            |p| p.mount().flags() & lumen_vfs::mount::MountPolicy::NOEXEC != 0,
-        );
+        let noexec = lumen_vfs::mount::resolved_policy(crate::vfs::tables(), &*inode, guard.path().as_ref())
+            .map_err(|_| UserVmError::InvalidArg)?
+            & lumen_vfs::mount::MountPolicy::NOEXEC
+            != 0;
         if noexec && prot.exec() {
             return Err(UserVmError::Permission);
         }
@@ -3501,14 +3512,7 @@ fn release_unmapped_files(inner: &mut AddressSpaceInner, gone: &mut GoneFiles) {
         }
     }
     for mapped in inner.mapped_files.values_mut() {
-        let mut i = 0;
-        while i < mapped.kept.len() {
-            if vmas_reference_open(&inner.vmas, mapped.kept[i].open_id()) {
-                i += 1;
-            } else {
-                gone.1.push(mapped.kept.remove(i));
-            }
-        }
+        gone.1.extend(mapped.kept.extract_if(.., |kept| !vmas_reference_open(&inner.vmas, kept.open_id())));
         debug_assert!(!mapped.kept.is_empty());
     }
 }
@@ -3518,8 +3522,16 @@ impl Drop for AddressSpace {
         assert_ne!(arch::paging::active_root(), self.root, "AddressSpace dropped while CR3 still holds {}", self.root);
         let active = self.active.load(Ordering::Acquire);
         assert_eq!(active, 0, "AddressSpace dropped while active on CPUs {active:#x}");
-        // No sleeping lock needed: `&mut self` guarantees exclusive access, so
-        // `Drop` is safe even inside `sched::finish_switch` with interrupts off.
+        // A torn-down space owns only its page-table root and is safe in
+        // finish_switch. Untorn-down file mappings/exec images can release the
+        // last mount and sleep: their destruction requires thread context.
+        if !crate::sched::can_block_now() {
+            let inner = self.inner.get_mut();
+            debug_assert!(
+                inner.torn_down || (inner.mapped_files.is_empty() && inner.exe_files.is_empty()),
+                "file references require teardown before dropping outside thread context"
+            );
+        }
         debug_assert!(!self.oom.is_victim(), "a victim must finish teardown before Drop");
         if self.inner.get_mut().torn_down {
             // SAFETY: lower half was already cleared by `teardown()`; only the
@@ -3544,7 +3556,8 @@ impl Drop for AddressSpace {
             self.table_pages.store(0, Ordering::Relaxed);
             // No CPU holds this `CR3`: that was the flush. Dropping each
             // `Mapped` unregisters from its inode's leaf `Mappers` spinlock
-            // and drops its open reference (taking no sleeping lock).
+            // and drops its open reference. A final mount release can take
+            // filesystem locks; this path requires sleeping thread context.
             drop(writable);
             let inner = self.inner.get_mut();
             inner.pinned_pages.clear();
@@ -3917,7 +3930,14 @@ fn file_vm_open_path(f: &Arc<dyn VfsInode>, path: &[u8], flags: u32) -> Result<M
     let flags = lumen_vfs::OpenFlags::from_bits(flags);
     let file = crate::linux::process::KernelFile::new_unchecked_flags(Arc::clone(f), Arc::from(path), flags)
         .map_err(|_| "open the file")?;
-    Ok(MappedFile::of(&file, true))
+    let mut mapped = MappedFile::of(&file, true);
+    // Inode-only fixtures use the boot namespace's unique view. Production
+    // mmap always receives the description's explicitly resolved Path.
+    let location = lumen_vfs::VfsCacheOps::inode_path(crate::vfs::tables(), f).map_err(|_| "fixture mount")?;
+    if let Some(location) = location {
+        mapped.guard = OpenGuard::try_from_path(&location).map_err(|_| "fixture path guard")?;
+    }
+    Ok(mapped)
 }
 
 #[cfg(feature = "ktest")]
@@ -8146,12 +8166,17 @@ crate::ktest!(
         kassert_eq!(vfs::cred::path(&*fixture.inode).nosuid(), true);
         kassert_eq!(vfs::cred::path(&*fixture.inode).nodev(), true);
         let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let opened = |flags| {
+            let file = crate::linux::process::open_kernel_file(b"/tmp/cred-mount", flags, 0)
+                .map_err(|_| "open mounted fixture")?;
+            Ok::<_, &'static str>(MappedFile::of(&file, true))
+        };
         kassert_eq!(
             space.mmap_file(
                 MapPlace::Hint(None),
                 PAGE_SIZE,
                 Prot::READ | Prot::EXEC,
-                file_vm_open(&fixture.inode)?,
+                opened(lumen_vfs::OpenFlags::O_RDWR)?,
                 0,
                 Sharing::Private,
                 MapLock::UNLIMITED
@@ -8163,7 +8188,7 @@ crate::ktest!(
                 MapPlace::Hint(None),
                 PAGE_SIZE,
                 Prot::READ,
-                file_vm_open_ro(&fixture.inode)?,
+                opened(lumen_vfs::OpenFlags::O_RDONLY)?,
                 0,
                 Sharing::Private,
                 MapLock::UNLIMITED,
@@ -8178,7 +8203,7 @@ crate::ktest!(
                 MapPlace::Hint(None),
                 PAGE_SIZE,
                 RW,
-                file_vm_open(&fixture.inode)?,
+                opened(lumen_vfs::OpenFlags::O_RDWR)?,
                 0,
                 Sharing::Shared,
                 MapLock::UNLIMITED,

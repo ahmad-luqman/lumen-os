@@ -199,8 +199,8 @@ def test_heap_command_reports_usage(boot):
     # and uid 0's Arc<AtomicU64>: measured over two settled boots, 182 live
     # blocks, matching the count from Process::new. Keep the five-block margin
     # above 182.
-    # M11 S2 (#656), measured over two settled boots on the uncommitted
-    # feat/656-mount-namespaces tree based on 7da2ef86: 183 live blocks
+    # M11 S2 (#656), measured over two settled boots with #656 applied
+    # to main 7da2ef86: 183 live blocks
     # (182 before). The extra block is the initial MntNamespace Arc. Six
     # Mount Arcs replace six mount-path strings; the six MountPolicy Arcs
     # and two BTreeMap nodes are unchanged. Root/cwd Paths clone existing

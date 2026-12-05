@@ -749,7 +749,7 @@ pub fn notify_resolved(resolved: &ResolvedPath, mask: u32) {
         return;
     }
     let parent_ref = resolved.parent.as_ref().map(|(p, n)| (p, n.as_slice()));
-    deliver_parent_and_child(&resolved.inode, parent_ref, mask, false);
+    deliver_parent_and_child(resolved.inode(), parent_ref, mask, false);
 }
 
 /// Deliver a file/attribute/data event for an open `inode` and its raw

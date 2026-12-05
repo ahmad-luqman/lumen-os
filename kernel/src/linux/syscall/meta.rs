@@ -63,11 +63,7 @@ fn writable_mount(
     location: Option<&lumen_vfs::Path>,
 ) -> Result<Option<lumen_vfs::namespace::MountWriteGuard>, u32> {
     if let Some(path) = location {
-        path.check_write(false).map_err(vfs)?;
-        if inode.write_policy() != lumen_vfs::WritePolicy::SkipRoMount {
-            return path.mount().writer().map(Some).map_err(vfs);
-        }
-        return Ok(None);
+        return path.want_write(false).map_err(vfs);
     }
     lumen_vfs::check_write_policy(tables(), inode, false).map_err(vfs)?;
     Ok(None)
@@ -88,7 +84,7 @@ fn chmod(inode: &Arc<dyn VfsInode>, location: Option<&lumen_vfs::Path>, mode: Mo
 
 fn fchmodat(dirfd: Dirfd, path: UserPtr, mode: Mode, flags: AtFlags) -> Result<u64, u32> {
     let resolved = lookup_resolved(dirfd, path, flags)?;
-    chmod(&resolved.inode, resolved.location.as_ref(), mode)?;
+    chmod(resolved.inode(), resolved.location(), mode)?;
     crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_ATTRIB);
     Ok(0)
 }
@@ -144,7 +140,7 @@ fn chown(inode: &Arc<dyn VfsInode>, location: Option<&lumen_vfs::Path>, uid: u32
 
 fn fchownat(dirfd: Dirfd, path: UserPtr, uid: u32, gid: u32, flags: AtFlags) -> Result<u64, u32> {
     let resolved = lookup_resolved(dirfd, path, flags)?;
-    if chown(&resolved.inode, resolved.location.as_ref(), uid, gid)? {
+    if chown(resolved.inode(), resolved.location(), uid, gid)? {
         crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_ATTRIB);
     }
     Ok(0)
@@ -217,11 +213,11 @@ fn utimensat(dirfd: Dirfd, path: UserPtr, times: UserPtr, flags: AtFlags) -> Res
         _ => Ok(lookup_resolved(dirfd, path, flags)?),
     };
     let inode = match &target {
-        Ok(resolved) => &resolved.inode,
+        Ok(resolved) => resolved.inode(),
         Err(file) => file.inode(),
     };
     let held = match &target {
-        Ok(resolved) => resolved.location.clone(),
+        Ok(resolved) => resolved.location().cloned(),
         Err(file) => file.open_guard().path(),
     };
     let location = held.as_ref();
@@ -315,14 +311,14 @@ fn unmap_past_observed_size(inode: &dyn VfsInode, len: u64, observed: Result<u64
 fn truncate(path: UserPtr, len: u64) -> Result<u64, u32> {
     let len = length(len)?;
     let resolved = lookup_resolved(Dirfd::Cwd, path, AtFlags(0))?;
-    match resolved.inode.inode_type() {
+    match resolved.inode().inode_type() {
         InodeType::File => {}
         InodeType::Dir => return Err(errno::EISDIR),
         _ => return Err(errno::EINVAL),
     }
-    let _writer = writable_mount(&*resolved.inode, resolved.location.as_ref())?;
-    crate::vfs::cred::access(resolved.inode.as_ref(), lumen_cred::Access::WRITE).map_err(vfs)?;
-    resize(&resolved.inode, resolved.location.as_ref(), len)?;
+    let _writer = writable_mount(&**resolved.inode(), resolved.location())?;
+    crate::vfs::cred::access(resolved.inode().as_ref(), lumen_cred::Access::WRITE).map_err(vfs)?;
+    resize(resolved.inode(), resolved.location(), len)?;
     crate::vfs::inotify::notify_resolved(&resolved, lumen_inotify::IN_MODIFY);
     Ok(0)
 }
@@ -384,7 +380,8 @@ mod tests {
     fn meta_of(path: &str) -> Result<Metadata, &'static str> {
         let start = crate::vfs::tables();
         let flags = ResolveFlags { follow_final: false, empty_path: false, require_dir: false };
-        let inode = lumen_vfs::resolve_path(start, None, path.as_bytes(), flags).map_err(|_| "resolve")?.inode;
+        let inode =
+            lumen_vfs::resolve_inode_path(start, None, path.as_bytes(), flags).map_err(|_| "resolve")?.inode().clone();
         inode.stat().map_err(|_| "stat")
     }
 

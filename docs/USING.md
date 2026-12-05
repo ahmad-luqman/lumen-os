@@ -260,11 +260,21 @@ privilege. Without `--root`, a fresh tmpfs root contains read-only binds of
 `/bin`, `/lib`, `/usr` and `/etc`; `/srv`, `/home`, `/run` and `/var` are absent.
 `--root DIR` uses a persistent directory, and repeatable `--bind SRC:DST[:ro]`
 adds a subtree or file at an absolute destination inside it. Binds are
-`nosuid,nodev`, with `ro` when requested. Mountpoint symlinks are refused.
+`nosuid,nodev`, preserving all source restrictions and adding `ro` when
+requested. Mountpoint symlinks are refused.
 Every launch gets fresh `/tmp`, `/proc` and a limited `/dev`; the old root
-is detached before exec. Network isolation remains S3. Programs start with just their three console
-file descriptors. Use an absolute executable path, a boot-module name such as `busybox`, or a
-probe name from `/usr/local/bin`.
+is detached and its `/.old-root` directory removed before exec. The command
+waits for the sandbox to exit, then removes its default `/tmp/.sandbox-N`
+mountpoint; a supplied `--root DIR` remains. The log's `root DIR` names the
+host-side directory used for the root. Network isolation remains S3.
+Programs start with just their three console file descriptors.
+
+Executable paths resolve inside the sandbox root. For example,
+`--root /srv/box -- /usr/local/bin/m11_escape` loads
+`/srv/box/usr/local/bin/m11_escape` on the host. A probe name such as
+`m11_escape` uses `/usr/local/bin` inside that root. Boot-module names such
+as `busybox` load the bundled module; its later path lookups still use the
+sandbox root.
 
 Root Linux programs can use busybox `unshare -m`, `mount --bind`,
 `mount -o remount,bind,ro`, `pivot_root`, `chroot` and `nsenter -t PID -m`.

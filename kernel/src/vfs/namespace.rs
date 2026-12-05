@@ -10,10 +10,10 @@ use alloc::vec::Vec;
 
 #[cfg(feature = "ktest")]
 use lumen_vfs::ResolveFlags;
-use lumen_vfs::mount::{MountBackend, MountRows};
+use lumen_vfs::mount::{MountBackend, MountCaches, MountRows};
+use lumen_vfs::namespace::resolve::compute_cwd_path;
 #[cfg(feature = "ktest")]
 use lumen_vfs::namespace::resolve::resolve_path;
-use lumen_vfs::namespace::resolve::{CachedLookup, compute_cwd_path};
 use lumen_vfs::{DevId, FileSystem, Ino, MountInfo, Path, VfsError, VfsInode};
 
 use super::KernelLocks;
@@ -33,16 +33,13 @@ pub fn initial() -> Result<Arc<MntNamespace>, VfsError> {
     INITIAL.lock().clone().ok_or(VfsError::NoEnt)
 }
 
-/// Compatibility for kernel-created cwd guards, whose filesystem has one
-/// mount in the boot tree. Ambiguous and bound views require an explicit Path.
-pub fn boot_inode_path(inode: Arc<dyn VfsInode>) -> Result<Path, VfsError> {
-    let mounts = initial()?.mounts();
-    let mut matches = mounts.iter().filter(|(path, _)| path.inode().dev_id() == inode.dev_id());
-    let mount = matches.next().ok_or(VfsError::NoEnt)?.0.mount();
-    if matches.next().is_some() {
-        return Err(VfsError::Inval);
+/// A process's exact root boundary, or the initial root for kernel threads.
+pub fn current_root() -> Result<Path, VfsError> {
+    if let Some((root, _)) = crate::linux::process::try_current_thread().and_then(|thread| thread.process().fs_paths())
+    {
+        return Ok(root);
     }
-    mount.filesystem_path(inode)
+    initial()?.root()
 }
 
 /// Publish a weak reference without allocating or destroying a namespace under
@@ -77,24 +74,46 @@ pub fn register(namespace: &Arc<MntNamespace>) {
     }
 }
 
+/// Snapshot each filesystem once across all live registered namespaces.
+/// Registry guards only clone weak references; upgrades, tree snapshots, and
+/// the last namespace/filesystem drops all happen after the registry leaf.
+pub(super) fn filesystems() -> Vec<Arc<dyn FileSystem>> {
+    let (first, additional) = {
+        let registry = MNT_NAMESPACES.lock();
+        (registry.first.clone(), registry.additional.clone())
+    };
+    let mut filesystems = alloc::collections::BTreeMap::new();
+    for entry in first.iter().chain(additional.as_deref().unwrap_or_default()) {
+        if let Some(namespace) = entry.upgrade() {
+            for (path, _) in namespace.mounts() {
+                let fs = path.mount().filesystem();
+                filesystems.entry(fs.dev_id()).or_insert_with(|| fs.clone());
+            }
+        }
+    }
+    filesystems.into_values().collect()
+}
+
 pub(super) struct BootMounts;
 pub(super) static BOOT_MOUNTS: BootMounts = BootMounts;
 
 impl MountBackend for BootMounts {
     fn root(&self) -> Result<Path, VfsError> {
-        if let Some((root, _)) =
-            crate::linux::process::try_current_thread().and_then(|thread| thread.process().fs_paths())
-        {
-            return Ok(root);
-        }
-        initial()?.root()
+        current_root()
     }
 
     fn snapshot(&self) -> Vec<(Path, Option<Path>)> {
-        initial().map_or_else(|_| Vec::new(), |namespace| namespace.mounts())
+        initial().map_or_else(
+            |error| {
+                log::warn!(target: "vfs", "initial mount snapshot failed: {error}");
+                Vec::new()
+            },
+            |namespace| namespace.mounts(),
+        )
     }
 
-    fn mount_root(&self, fs: Arc<dyn FileSystem>) -> Result<(), VfsError> {
+    fn mount_root(&self, fs: Arc<dyn FileSystem>, caches: &dyn MountCaches) -> Result<(), VfsError> {
+        let root = fs.root_inode();
         let namespace = MntNamespace::new(fs, 0)?;
         {
             let mut initial = INITIAL.lock();
@@ -104,10 +123,17 @@ impl MountBackend for BootMounts {
             *initial = Some(namespace.clone());
         }
         register(&namespace);
+        drop(caches.seed(root, None));
         Ok(())
     }
 
-    fn mount(&self, target: Arc<dyn VfsInode>, _name: &str, fs: Arc<dyn FileSystem>) -> Result<(), VfsError> {
+    fn mount(
+        &self,
+        target: Arc<dyn VfsInode>,
+        _name: &str,
+        fs: Arc<dyn FileSystem>,
+        caches: &dyn MountCaches,
+    ) -> Result<(), VfsError> {
         let namespace = initial()?;
         // Inode-only boot callers cannot disambiguate multiple views. Keep
         // their existing single-device, single-mount contract; namespace
@@ -117,39 +143,32 @@ impl MountBackend for BootMounts {
         }
         // Boot already resolved the mountpoint. Recover its unique mount
         // directly, avoiding redundant cached names for /tmp and /proc.
-        let path = boot_inode_path(target)?;
+        let root = fs.root_inode();
+        let point = (target.dev_id(), target.ino());
+        let path = lumen_vfs::VfsCacheOps::inode_path(super::tables(), &target)?.ok_or(VfsError::NoEnt)?;
         namespace.mount(&path, fs, 0)?;
+        drop(caches.seed(root, Some(point)));
         Ok(())
     }
 
-    fn umount(&self, dev: DevId, ino: Ino) -> Result<Arc<dyn FileSystem>, VfsError> {
+    fn umount(&self, dev: DevId, ino: Ino, _caches: &dyn MountCaches) -> Result<Arc<dyn FileSystem>, VfsError> {
         let namespace = initial()?;
         let target = self.at(dev, ino).ok_or(VfsError::Inval)?;
         let fs = target.mount().filesystem().clone();
         // Preserve the internal boot-table teardown contract: children make
         // it busy, but existing open descriptions survive the removal.
         // Linux umount2 must call MntNamespace::umount with its own flags.
-        if namespace
-            .mounts()
-            .iter()
-            .any(|(_, parent)| parent.as_ref().is_some_and(|parent| parent.mount().id() == target.mount().id()))
-        {
-            return Err(VfsError::Busy);
-        }
-        namespace.umount(&target, 2)?;
+        namespace.unmount_leaf(&target)?;
         Ok(fs)
     }
 
     fn list_mounts(&self) -> Result<MountRows, VfsError> {
         let namespace = initial()?;
         let root = namespace.root()?;
-        let lookup = CachedLookup { caches: super::tables(), real_access: false };
+        let lookup = crate::vfs::lookup();
         let mut result = Vec::new();
-        let mut mounts = namespace.mounts();
-        // Preserve the boot adapter's historical mountpoint ordering.
-        mounts.sort_by_key(|(_, parent)| parent.as_ref().map(|path| (path.inode().dev_id(), path.inode().ino())));
-        for (path, _) in mounts {
-            let name = compute_cwd_path(&lookup, &root, &path)?;
+        for (path, _) in namespace.mounts() {
+            let Ok(name) = compute_cwd_path(&lookup, &root, &path) else { continue };
             let fs = path.mount().filesystem().clone();
             let errored = fs.errored();
             result.push((
@@ -174,7 +193,7 @@ crate::ktest!(
         let namespace = initial().map_err(|_| "boot namespace")?;
         let root = namespace.root().map_err(|_| "boot root")?;
         kassert!(Arc::ptr_eq(root.inode(), &super::tables().root_inode().map_err(|_| "table root")?));
-        let lookup = CachedLookup { caches: super::tables(), real_access: false };
+        let lookup = crate::vfs::lookup();
         for name in [b"/".as_slice(), b"/tmp", b"/dev", b"/proc", b"/dev/pts", b"/dev/shm"] {
             let path = resolve_path(
                 &lookup,
@@ -213,7 +232,7 @@ crate::ktest!(
         jail.symlink(b"absolute", b"/data/marker").map_err(|_| "symlink")?;
         let namespace = MntNamespace::new(fs, 0).map_err(|_| "namespace")?;
         let root = namespace.root().map_err(|_| "root")?;
-        let lookup = CachedLookup { caches: super::tables(), real_access: false };
+        let lookup = crate::vfs::lookup();
         let flags = ResolveFlags { follow_final: true, ..ResolveFlags::default() };
         let walk = |start: &Path, name: &[u8]| resolve_path(&lookup, &root, start, name, flags);
         let jail = walk(&root, b"jail").map_err(|_| "jail path")?;
@@ -237,7 +256,7 @@ crate::ktest!(
         fs.root_inode().create(b"file", 0o600).map_err(|_| "file")?;
         let namespace = MntNamespace::new(fs, 0).map_err(|_| "namespace")?;
         let root = namespace.root().map_err(|_| "root")?;
-        let lookup = CachedLookup { caches: super::tables(), real_access: false };
+        let lookup = crate::vfs::lookup();
         let file = resolve_path(&lookup, &root, &root, b"file", ResolveFlags::default()).map_err(|_| "resolve")?;
         let mut guard = OpenGuard::try_from_path(&file).map_err(|_| "guard")?;
         guard.hold_mount_writer(super::tables()).map_err(|_| "write reference")?;
@@ -305,7 +324,14 @@ pub(crate) fn anonymous_path(inode: Arc<dyn VfsInode>) -> Result<lumen_vfs::Path
             false
         }
     }
-    MntNamespace::new(Arc::new(Anonymous(inode)), 0)?.root()
+    // Internal pseudo mounts do not publish global cache entries or make
+    // another description of the same anonymous device a mounted file.
+    struct AnonymousLocks;
+    impl lumen_vfs::LockFamily for AnonymousLocks {
+        type Lock<T> = super::KernelVfsLock<T>;
+        type LeafLock<T: Send> = super::KernelLeafLock<T>;
+    }
+    lumen_vfs::MntNamespace::<AnonymousLocks>::new(Arc::new(Anonymous(inode)), 0)?.root()
 }
 
 crate::ktest!(
@@ -322,6 +348,86 @@ crate::ktest!(
         kassert!(entries.iter().any(|entry| entry.ptr_eq(&weak)));
         drop(namespace);
         kassert!(weak.upgrade().is_none());
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_final_mount_evicts_caches_and_rejects_late_insert() {
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::VfsCacheOps;
+        for detach in [false, true] {
+            let dev = DevId::makedev(0, 65510 + u32::from(detach));
+            let fs = super::tmpfs::Tmpfs::new(dev, 64 * 4096);
+            let namespace = MntNamespace::new(fs, 0).map_err(|_| "namespace")?;
+            let root = namespace.root().map_err(|_| "root")?;
+            let inode = root.inode().create(b"cached", 0o600).map_err(|_| "create")?;
+            let lookup = crate::vfs::lookup();
+            let path = resolve_path(&lookup, &root, &root, b"cached", ResolveFlags::default()).map_err(|_| "lookup")?;
+            let held = lumen_vfs::OpenGuard::try_from_path(&path).map_err(|_| "open")?;
+            kassert!(super::tables().inode_get(dev, inode.ino()).is_some());
+            if detach {
+                namespace.umount(&root, 2).map_err(|_| "detach")?;
+            }
+            drop(path);
+            drop(root);
+            drop(namespace);
+            kassert!(super::tables().inode_get(dev, inode.ino()).is_some());
+            drop(held);
+            kassert!(super::tables().inode_get(dev, inode.ino()).is_none());
+            kassert_eq!(super::tables().mount_location_required(dev), false);
+            let _late = super::tables().inode_get_or_insert(inode.clone());
+            kassert!(super::tables().inode_get(dev, inode.ino()).is_none());
+        }
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_sync_visits_private_filesystems_once_and_skips_expired() {
+        use crate::{kassert, kassert_eq};
+        use core::sync::atomic::{AtomicUsize, Ordering};
+        struct Counted {
+            inner: Arc<super::tmpfs::Tmpfs>,
+            syncs: AtomicUsize,
+        }
+        impl FileSystem for Counted {
+            fn dev_id(&self) -> DevId {
+                self.inner.dev_id()
+            }
+            fn name(&self) -> &'static str {
+                "counted"
+            }
+            fn root_inode(&self) -> Arc<dyn VfsInode> {
+                self.inner.root_inode()
+            }
+            fn read_only(&self) -> bool {
+                false
+            }
+            fn sync(&self) -> Result<(), VfsError> {
+                self.syncs.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+        let fs = Arc::new(Counted {
+            inner: super::tmpfs::Tmpfs::new(DevId::makedev(0, 65520), 64 * 4096),
+            syncs: AtomicUsize::new(0),
+        });
+        let namespace = MntNamespace::new(fs.clone(), 0).map_err(|_| "namespace")?;
+        let root = namespace.root().map_err(|_| "root")?;
+        let child = root.inode().mkdir(b"bind", 0o755).map_err(|_| "mkdir")?;
+        let target = root.mount().filesystem_path(child).map_err(|_| "target")?;
+        let bound = namespace.bind(&root, &target, false, &super::lookup()).map_err(|_| "bind")?;
+        register(&namespace);
+        let copy = namespace.copy_mnt_ns(&root, &root).map_err(|_| "copy")?;
+        register(&copy.namespace);
+        super::sync_all().map_err(|_| "sync")?;
+        kassert_eq!(fs.syncs.load(Ordering::Relaxed), 1);
+        let weak = Arc::downgrade(&namespace);
+        drop((namespace, copy, bound, target, root));
+        kassert!(weak.upgrade().is_none());
+        super::sync_all().map_err(|_| "sync expired")?;
+        kassert_eq!(fs.syncs.load(Ordering::Relaxed), 1);
         Ok(())
     }
 );

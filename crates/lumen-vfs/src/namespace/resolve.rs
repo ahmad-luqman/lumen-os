@@ -16,6 +16,15 @@ use crate::{InodeType, MAX_SYMLINK_DEPTH, NAME_MAX, PATH_MAX, ResolveFlags, VfsE
 /// the entire check and mutation; this interface never acquires a tree lock
 /// across a filesystem callback. Lookup must return an inode in dir's filesystem.
 pub trait PathLookup {
+    /// Atomic-only ancestry validation. Called under the tree lock as well as
+    /// before walking; no filesystem, cache or permission locks may be taken.
+    fn rename_version(&self) -> Result<u64, VfsError> {
+        Ok(0)
+    }
+
+    fn removed_name(&self, _path: &Path) -> Option<crate::cache::InodeName> {
+        None
+    }
     fn lookup(&self, dir: &Path, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError>;
     fn parent(&self, dir: &Path) -> Result<Arc<dyn VfsInode>, VfsError>;
     fn search(&self, dir: &Path) -> Result<(), VfsError>;
@@ -29,6 +38,14 @@ pub struct CachedLookup<'a> {
     pub real_access: bool,
 }
 impl PathLookup for CachedLookup<'_> {
+    fn removed_name(&self, path: &Path) -> Option<crate::cache::InodeName> {
+        self.caches.inode_removed_name(path.inode())
+    }
+
+    fn rename_version(&self) -> Result<u64, VfsError> {
+        self.caches.rename_version()
+    }
+
     fn lookup(&self, dir: &Path, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
         crate::resolve::lookup_component(self.caches, dir.inode(), name)
     }
@@ -92,15 +109,15 @@ pub fn follow_dotdot(path: &Path, root: &Path, lookup: &dyn PathLookup) -> Resul
     let mut cur = path.clone();
     loop {
         if cur == *root {
-            return Ok(cur);
+            return Ok(path.clone());
         }
         if !cur.is_mount_root() {
             break;
         }
-        let parent = cur.mnt.ns.upgrade().and_then(|ns| ns.parent(cur.mnt.id));
+        let parent = cur.mountpoint();
         match parent {
             Some(parent) => cur = parent,
-            None => return Ok(cur),
+            None => return Ok(path.clone()),
         }
     }
     let parent = within_mount(&cur, lookup.parent(&cur)?)?;
@@ -186,7 +203,7 @@ pub fn resolve_with_depth(
         }
         return Ok(Resolved { path: start.clone(), parent: None, has_trailing_slash: false, named: None, magic: None });
     }
-    let mut cur = if path.starts_with(b"/") { follow_mounts(root) } else { start.clone() };
+    let mut cur = if path.starts_with(b"/") { root.clone() } else { start.clone() };
     let mut remaining = path.to_vec();
     let mut cursor = 0;
     let mut parent_entry = None;
@@ -256,7 +273,7 @@ pub fn resolve_with_depth(
             require_dir = flags.require_dir || trailing_slash;
             parent_entry = None;
             if target.starts_with(b"/") {
-                cur = follow_mounts(root);
+                cur = root.clone();
             }
             remaining = next;
             cursor = 0;
@@ -295,24 +312,43 @@ pub fn compute_cwd_path(lookup: &dyn PathLookup, root: &Path, cwd: &Path) -> Res
     Err(VfsError::NoEnt)
 }
 
+fn join_components(components: &[Vec<u8>], len: usize) -> Result<Vec<u8>, VfsError> {
+    let mut result = Vec::new();
+    result.try_reserve_exact(len.max(1)).map_err(|_| VfsError::NoMem)?;
+    if components.is_empty() {
+        result.push(b'/');
+    }
+    for name in components.iter().rev() {
+        result.push(b'/');
+        result.extend_from_slice(name);
+    }
+    Ok(result)
+}
+
+/// Append one component with exactly one separator and bounded allocation.
+pub(crate) fn append_component(mut path: Vec<u8>, name: &[u8]) -> Result<Vec<u8>, VfsError> {
+    let separator = usize::from(!path.ends_with(b"/"));
+    if path.len() + separator + name.len() >= PATH_MAX {
+        return Err(VfsError::NameTooLong);
+    }
+    path.try_reserve_exact(separator + name.len()).map_err(|_| VfsError::NoMem)?;
+    if separator != 0 {
+        path.push(b'/');
+    }
+    path.extend_from_slice(name);
+    Ok(path)
+}
+
 fn directory_name_once(lookup: &dyn PathLookup, root: &Path, cwd: &Path) -> Result<Vec<u8>, VfsError> {
     let mut cur = cwd.clone();
     let mut components: Vec<Vec<u8>> = Vec::new();
     let mut len = 0;
     for _ in 0..PATH_MAX {
         if cur == *root {
-            let mut result = Vec::with_capacity(len.max(1));
-            if components.is_empty() {
-                result.push(b'/');
-            }
-            for name in components.iter().rev() {
-                result.push(b'/');
-                result.extend_from_slice(name);
-            }
-            return Ok(result);
+            return join_components(&components, len);
         }
         if cur.is_mount_root() {
-            cur = cur.mnt.ns.upgrade().and_then(|ns| ns.parent(cur.mnt.id)).ok_or(VfsError::NoEnt)?;
+            cur = cur.mountpoint().ok_or(VfsError::NoEnt)?;
             continue;
         }
         let parent = within_mount(&cur, lookup.parent(&cur)?)?;
@@ -361,12 +397,7 @@ pub fn filesystem_name(root: &Arc<dyn VfsInode>, inode: &Arc<dyn VfsInode>) -> R
             names.push(name);
             current = parent;
         }
-        let mut result = Vec::with_capacity(len);
-        for name in names.iter().rev() {
-            result.push(b'/');
-            result.extend_from_slice(name);
-        }
-        return Ok(result);
+        return join_components(&names, len);
     }
     let mut pending = alloc::vec![(root.clone(), Vec::new())];
     let mut visited = alloc::collections::BTreeSet::new();
@@ -418,9 +449,19 @@ pub fn compute_path_name(lookup: &dyn PathLookup, root: &Path, path: &Path) -> R
     if path.inode().inode_type() == InodeType::Dir {
         return compute_cwd_path(lookup, root, path);
     }
+    if !path.is_mount_root() && (path.inode().is_detached() || path.inode().stat()?.nlink == 0) {
+        let (parent, final_name) = lookup.removed_name(path).ok_or(VfsError::NoEnt)?;
+        let parent = within_mount(path, parent)?;
+        let mut name = append_component(compute_cwd_path(lookup, root, &parent)?, &final_name)?;
+        name.extend_from_slice(crate::DELETED_SUFFIX);
+        if name.len() >= PATH_MAX {
+            return Err(VfsError::NameTooLong);
+        }
+        return Ok(name);
+    }
     let mut path = path.clone();
     while path.is_mount_root() {
-        path = path.mnt.ns.upgrade().and_then(|ns| ns.parent(path.mnt.id)).ok_or(VfsError::NoEnt)?;
+        path = path.mountpoint().ok_or(VfsError::NoEnt)?;
     }
     let mount_root = path.mnt.root_path();
     let suffix = filesystem_name(mount_root.inode(), path.inode())?;

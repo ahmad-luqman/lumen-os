@@ -91,12 +91,12 @@ impl Drop for TtyEnd {
 }
 
 /// Perform terminal-specific open work after ordinary VFS and flag checks.
-pub(crate) fn open(file: KernelFile, flags: OpenFlags) -> Result<KernelFile, u32> {
+pub(crate) fn open(mut file: KernelFile, flags: OpenFlags) -> Result<KernelFile, u32> {
     if flags.is_path() {
         return Ok(file);
     }
     let kind = super::devfs::terminal_open(file.inode().as_ref());
-    let (inode, tty, master): (Arc<dyn VfsInode>, Arc<Tty>, bool) = match kind {
+    let (_inode, tty, master): (Arc<dyn VfsInode>, Arc<Tty>, bool) = match kind {
         Some(super::devfs::TerminalOpen::Ptmx) => {
             let (master, tty) = allocate_master()?;
             (master, tty, true)
@@ -142,16 +142,15 @@ pub(crate) fn open(file: KernelFile, flags: OpenFlags) -> Result<KernelFile, u32
         tty.open_slave(flags.bits() & crate::linux::general::O_NOCTTY == 0 && file.access_mode().can_read())?;
     }
     let end = TtyEnd::new(tty, master);
-    KernelFile::new_tty_end(inode, Arc::clone(&file.path), flags, end).map_err(|error| error.to_errno())
+    file.attach_tty_end(end);
+    Ok(file)
 }
 
 /// Bind a console description to its terminal without acquiring a controlling tty.
-pub(crate) fn console_file(file: KernelFile, tty: Arc<Tty>) -> Result<KernelFile, u32> {
+pub(crate) fn console_file(mut file: KernelFile, tty: Arc<Tty>) -> Result<KernelFile, u32> {
     tty.open_slave(false)?;
-    let flags = OpenFlags::from_bits(file.get_fl());
-    let end = TtyEnd::new(tty, false);
-    KernelFile::new_tty_end(Arc::clone(file.inode()), Arc::clone(&file.path), flags, end)
-        .map_err(|error| error.to_errno())
+    file.attach_tty_end(TtyEnd::new(tty, false));
+    Ok(file)
 }
 
 fn slave_inode(tty: &Arc<Tty>) -> Result<Arc<dyn VfsInode>, u32> {
@@ -168,11 +167,12 @@ fn slave_inode(tty: &Arc<Tty>) -> Result<Arc<dyn VfsInode>, u32> {
 /// unlocked and without acquiring a controlling tty (the leader acquires it
 /// explicitly via `Tty::acquire_leader` and then unlocks the slave).
 pub(crate) fn pty_slave_file(tty: &Arc<Tty>, flags: OpenFlags) -> Result<KernelFile, u32> {
-    let inode = slave_inode(tty)?;
     tty.open_slave_kernel()?;
     let path: Arc<[u8]> = alloc::format!("/dev/pts/{}", tty.number).into_bytes().into();
     let end = TtyEnd::new(Arc::clone(tty), false);
-    KernelFile::new_tty_end(inode, path, flags, end).map_err(|error| error.to_errno())
+    let mut file = process::open_kernel_file(&path, flags.bits(), 0).map_err(VfsError::to_errno)?;
+    file.attach_tty_end(end);
+    Ok(file)
 }
 
 /// Allocate a fresh locked PTY pair and register its slave under `/dev/pts/<n>`,

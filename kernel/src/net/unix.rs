@@ -451,7 +451,7 @@ fn lookup_unix_target(name: &UnixName, unix_type: UnixType) -> Result<Arc<UnixSo
             let path = bytes.as_bytes();
             let (root, cwd) = process::current_fs_paths();
             let start = lumen_vfs::resolve::LookupStart::Path { root: &root, start: &cwd };
-            let resolved = lumen_vfs::resolve_path(
+            let resolved = lumen_vfs::resolve_inode_path(
                 tables(),
                 start,
                 path,
@@ -459,15 +459,16 @@ fn lookup_unix_target(name: &UnixName, unix_type: UnixType) -> Result<Arc<UnixSo
             )
             .map_err(VfsError::to_errno)?;
             // Linux v6.12 `net/unix/af_unix.c` `unix_find_bsd`: non-socket inode -> -ECONNREFUSED.
-            if resolved.inode.inode_type() != InodeType::Socket {
+            if resolved.inode().inode_type() != InodeType::Socket {
                 return Err(errno::ECONNREFUSED);
             }
-            crate::vfs::cred::access(resolved.inode.as_ref(), lumen_cred::Access::WRITE).map_err(VfsError::to_errno)?;
-            let key = (resolved.inode.dev_id(), resolved.inode.ino());
+            crate::vfs::cred::access(resolved.inode().as_ref(), lumen_cred::Access::WRITE)
+                .map_err(VfsError::to_errno)?;
+            let key = (resolved.inode().dev_id(), resolved.inode().ino());
             let weak = UNIX_BOUND
                 .lock()
                 .get(&key)
-                .filter(|entry| entry.inode.lock_id() == resolved.inode.lock_id())
+                .filter(|entry| entry.inode.lock_id() == resolved.inode().lock_id())
                 .map(|entry| entry.socket.clone());
             weak.and_then(|w| w.upgrade()).ok_or(errno::ECONNREFUSED)
         }
