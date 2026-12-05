@@ -52,14 +52,21 @@
 
 #![no_std]
 
+#[cfg(any(feature = "alloc", test))]
+extern crate alloc;
+
 use core::sync::atomic::{AtomicU64, Ordering, fence};
 
+#[cfg(any(feature = "alloc", test))]
+pub mod counts;
 pub mod kind;
 pub mod name;
 pub mod repeats;
+pub mod syscall;
 pub mod text;
 pub use kind::Stream;
 pub use name::ThreadName;
+pub use syscall::{MAX_SYSCALL_NR, syscall_name};
 pub use text::TextRing;
 
 /// One trace event as recorded.

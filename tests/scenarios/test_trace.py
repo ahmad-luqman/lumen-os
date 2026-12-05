@@ -48,7 +48,7 @@ def test_trace_defaults_and_usage(boot):
     assert len(events) == min(16, claimed)
     m.send_line("trace lots")
     m.expect(
-        r"usage: trace \[n \| runq \[park <n> \| spin <n> \| spin stop\] \| xray <cpu> \[since\]\]\n",
+        r"usage: trace \[n \| runq \[park <n> \| spin <n> \| spin stop\] \| xray <cpu> \[since\] \| linux <on \[pid\] \| off>\]\n",
         10,
     )
 

@@ -73,7 +73,8 @@ pub fn exit_to_user(frame: &mut SyscallFrame, mut syscall: Option<SyscallExit>) 
         };
         match next {
             process::Delivery::None => {
-                resolve_restart(frame, decide(syscall, frame.rax, Handling::None));
+                let decision = decide(syscall, frame.rax, Handling::None);
+                resolve_restart(Some(frame), decision);
                 if let Some(t) = process::try_current_thread() {
                     t.restore_saved_sigmask_unless(false);
                 }
@@ -89,7 +90,8 @@ pub fn exit_to_user(frame: &mut SyscallFrame, mut syscall: Option<SyscallExit>) 
                 t.process().park_stopped(t.tid());
             }
             process::Delivery::Handler(handler) => match self::frame::deliver(frame, handler, syscall) {
-                Ok(()) => {
+                Ok(decision) => {
+                    resolve_restart(None, decision);
                     rewritten = true;
                     syscall = None;
                 }
@@ -263,24 +265,30 @@ fn fpe_code(status: u32) -> Option<i32> {
     } as i32)
 }
 
-/// Apply a restart decision to the frame: a restart sets `rax` and moves
-/// `rip` back over the 2-byte `syscall` instruction. A `rip` below 2 means
-/// a corrupt frame: logged and answered with `-EINTR`; `ReturnEintr` also
-/// sets `-EINTR`. A restart-block result drops the thread's stored block
-/// unless it becomes syscall 219 (Linux's `do_no_restart_syscall` reset).
-fn resolve_restart(frame: &mut SyscallFrame, decision: RestartDecision) {
-    let was_restart_block = RestartCode::from_kernel_result(frame.rax as i64) == Some(RestartCode::RestartBlock);
-    let mut regs = self::frame::registers(frame);
-    let applied = decision.apply(&mut regs).is_ok();
-    if !applied {
-        log::error!(target: "signal", "corrupt syscall restart frame: rip {:#x} is below 2", frame.rip);
-        regs.rax = (-(errno::EINTR as i64)) as u64;
+/// Apply a restart decision to the frame (when `frame` is `Some`, the
+/// `Delivery::None` arm) or finalize the decision already applied to a
+/// delivered handler's `ucontext` (`frame` is `None`, the `Delivery::Handler`
+/// arm), and record any deferred syscall trace event that resolved to `-EINTR`.
+fn resolve_restart(frame: Option<&mut SyscallFrame>, decision: RestartDecision) {
+    let mut eintr = decision == RestartDecision::ReturnEintr;
+    if let Some(frame) = frame {
+        let was_restart_block = RestartCode::from_kernel_result(frame.rax as i64) == Some(RestartCode::RestartBlock);
+        let mut regs = self::frame::registers(frame);
+        let applied = decision.apply(&mut regs).is_ok();
+        if !applied {
+            log::error!(target: "signal", "corrupt syscall restart frame: rip {:#x} is below 2", frame.rip);
+            regs.rax = (-(errno::EINTR as i64)) as u64;
+            eintr = true;
+        }
+        frame.rax = regs.rax;
+        frame.rip = regs.rip;
+        let keep_block = applied && matches!(decision, RestartDecision::Restart { rax: RESTART_SYSCALL });
+        if was_restart_block && !keep_block {
+            let _ = sched::take_restart_block();
+        }
     }
-    frame.rax = regs.rax;
-    frame.rip = regs.rip;
-    let keep_block = applied && matches!(decision, RestartDecision::Restart { rax: RESTART_SYSCALL });
-    if was_restart_block && !keep_block {
-        let _ = sched::take_restart_block();
+    if eintr {
+        crate::trace::finish_pending_trace_syscall_eintr();
     }
 }
 

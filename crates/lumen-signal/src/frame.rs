@@ -148,6 +148,7 @@ pub struct FrameImage {
     fp_offset: usize,
     blocked_during_handler: Blocked,
     resets_handler: bool,
+    restart_decision: restart::RestartDecision,
 }
 
 impl FrameImage {
@@ -169,6 +170,10 @@ impl FrameImage {
     /// The dequeue layer must apply this flag even if build or the copy fails.
     pub const fn resets_handler(&self) -> bool {
         self.resets_handler
+    }
+    /// Restart decision applied to the saved `ucontext` registers during build.
+    pub const fn restart_decision(&self) -> restart::RestartDecision {
+        self.restart_decision
     }
     pub fn fp_snapshot(&self) -> FpSnapshot<'_> {
         FpSnapshot { address: self.new_rsp + self.fp_offset as u64, bytes: &self.bytes[self.fp_offset..] }
@@ -257,13 +262,12 @@ fn check_xheader(bytes: &[u8], features: u64) -> Result<u64, FpError> {
 pub fn build(input: FrameInput<'_>) -> Result<FrameImage, FrameError> {
     let FrameInput { mut registers, fp, info, saved_mask, blocked, handler, alt_stack, syscall, user_cs, user_ss } =
         input;
-    restart::decide(
+    let restart_decision = restart::decide(
         syscall,
         registers.rax,
         Handling::Handler { sa_restart: handler.flags & general::SA_RESTART as u64 != 0 },
-    )
-    .apply(&mut registers)
-    .map_err(|_| FrameError::RestartUnderflow)?;
+    );
+    restart_decision.apply(&mut registers).map_err(|_| FrameError::RestartUnderflow)?;
     if handler.flags & general::SA_RESTORER as u64 == 0 || handler.restorer == 0 {
         return Err(FrameError::MissingRestorer);
     }
@@ -358,6 +362,7 @@ pub fn build(input: FrameInput<'_>) -> Result<FrameImage, FrameError> {
         fp_offset,
         blocked_during_handler,
         resets_handler: handler.flags & general::SA_RESETHAND as u64 != 0,
+        restart_decision,
     })
 }
 

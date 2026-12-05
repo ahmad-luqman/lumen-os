@@ -1,4 +1,8 @@
-//! `trace runq` and `trace xray`: X-ray's rings (#198) from the shell.
+//! `trace runq`, `trace xray` and `trace linux`: X-ray's rings (#198, #654)
+//! from the shell.
+//!
+//! - `trace linux on [pid]` / `trace linux off`: toggle the global Linux
+//!   workload trace filter (`Stream::Linux`, off by default).
 //!
 //! - `trace xray <cpu> [since]`: CPU `cpu`'s X-ray events from sequence
 //!   number `since` on (the newest 16 without it), read as the `Trace`
@@ -347,6 +351,29 @@ pub fn events(ctx: &mut Ctx<'_>, args: &[String]) {
     }
     t.push('\n');
     let _ = ctx.out.write_str(&t);
+}
+
+/// `trace linux <on [pid] | off>`: control Linux workload tracing (`Stream::Linux`).
+pub fn linux(ctx: &mut Ctx<'_>, args: &[String]) {
+    const USAGE: &str = "usage: trace linux <on [pid] | off>";
+    match args {
+        [mode] if mode == "on" => {
+            trace::set_linux_filter(trace::LinuxFilter::All);
+            let _ = writeln!(ctx.out, "trace linux: on (all)");
+        }
+        [mode, pid_str] if mode == "on" => match pid_str.parse::<u32>() {
+            Ok(pid) if pid > 0 => {
+                trace::set_linux_filter(trace::LinuxFilter::Pid(pid));
+                let _ = writeln!(ctx.out, "trace linux: on (pid {pid})");
+            }
+            _ => ctx.fail(USAGE),
+        },
+        [mode] if mode == "off" => {
+            trace::set_linux_filter(trace::LinuxFilter::Off);
+            let _ = writeln!(ctx.out, "trace linux: off");
+        }
+        _ => ctx.fail(USAGE),
+    }
 }
 
 crate::ktest!(

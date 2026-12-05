@@ -54,6 +54,14 @@ unsafe extern "C" {
     ///
     /// As [`args_read`]: the caller owns that range.
     pub unsafe fn trace_read(h: i32, stream: i32, cpu: i32, since: i64, buf: i32, len: i32) -> i32;
+    /// Controls Linux workload tracing (`mode`: `0` off, `1` all, `2` pid).
+    pub safe fn trace_linux(h: i32, mode: i32, pid: i32) -> i32;
+    /// Writes live per-process Linux trace counters into `[buf, buf + len)`.
+    ///
+    /// # Safety
+    ///
+    /// As [`args_read`]: the caller owns that range.
+    pub unsafe fn trace_linux_counts(h: i32, buf: i32, len: i32) -> i32;
 }
 
 /// A pointer as the `i32` a host function takes.

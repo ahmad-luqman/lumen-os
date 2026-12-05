@@ -2764,8 +2764,8 @@ pipelines, `pipe.rs`; the deliberate faults, `crash.rs`; `trace runq` and
   them (a ktest checks it has a line for each command in the table, no
   name is there twice, and the layout), `echo` (its words joined by
   single spaces), `int3`, `crash <kind> [cpu|thread]` (the thread is
-  `shell-crash`), `trace [n]` (this CPU's main ring), `trace runq [park <n> | spin <n> | spin stop]`
-  and `trace xray <cpu> [since]` (section 14, X-ray rings), `heap`, `ticks`, `kbd`, `term [text [window]]`
+  `shell-crash`), `trace [n]` (this CPU's main ring), `trace runq [park <n> | spin <n> | spin stop]`,
+  `trace xray <cpu> [since]` and `trace linux <on [pid] | off>` (section 14, X-ray and Linux rings), `heap`, `ticks`, `kbd`, `term [text [window]]`
   (a terminal window's rows with its id, #155), `terminal` (section 11),
   `clear`, `vt [n]` (the virtual terminals: above), `colors`, `seq`, `sleep`, `random [bytes | --stats]`
   (section 7, "Randomness"), `uptime`, `clocks`, `exit` (kmon's;
@@ -9671,34 +9671,39 @@ S stale inode(s)`.
 
 **Events.** Three new kinds go to a new stream, `Stream::Linux = 2`, in
 per-CPU rings of 4096 events like `XRAY_RINGS` (`trace.rs:44`). They keep
-the 56-byte event record and the app ABI. `Event::pid` is always 0 today. For
-these kinds it becomes the Linux thread-group id; it stays 0 for kernel
-events.
+the 56-byte event record and the app ABI. `Event::pid` stays 0 for kernel
+events (`Stream::Main`, `Stream::Xray`) and becomes the Linux thread-group
+id (tgid) for `Stream::Linux` events.
 
 | Kind | Num | args |
 |---|---|---|
-| `SYSCALL` | 9 | `[nr, ret as u64, duration ticks, tid]`, one event at the syscall's exit (a blocking call is one event, with its whole duration) |
-| `PAGE_FAULT` | 10 | `[cr2, err \| outcome << 32, rip, ticks]`; outcome `Anon=1, File=2, Cow=3, Stack=4, Spurious=5, Segv=6, Bus=7, Oom=8` |
-| `FUTEX_WAIT` | 11 | `[uaddr, waited ticks, result errno as u64, op]`, at the wait's end |
+| `SYSCALL` | 9 | `[nr, ret as u64, duration ticks, tid]`, one event per user-visible syscall exit (a blocking or restarted call is one event with its original `nr` and full duration from first entry across restarts; calls returning `-ERESTART*` defer into a per-thread slot holding `(nr, start, rip, rsp, generation)` where `generation` bumps on every filter change—an entry from an earlier generation is dropped and never credited—until `exit_to_user` resolves it to `-EINTR` or the resumed dispatch matches the same `(rip, rsp)` with `nr` equal to the original or `restart_syscall` 219; any other syscall leaves the slot alone, `execve`/`execveat` clears it, and because there is one slot per thread, a signal handler's own interrupted call replaces it so the outer call's re-run starts a new clock; `exit` and `exit_group` never return to record; `rt_sigreturn` records `ret = 0` on `Iret`) |
+| `PAGE_FAULT` | 10 | `[cr2, err \| outcome << 32, rip, ticks]`; outcome `Anon=1, File=2, Cow=3, Stack=4, Spurious=5, Segv=6, Bus=7, Oom=8` (`Oom` means the fault hit out-of-memory, recorded before `oom::recover`, which may resolve or end the fault differently) |
+| `FUTEX_WAIT` | 11 | `[uaddr, waited ticks, result errno as u64, op]`, at the wait's end (`result` is `0` when woken, `-ETIMEDOUT`, `-EAGAIN` on value mismatch after a spurious wake, `-EFAULT` if re-reading the user futex word after a spurious wake faults, or `-EINTR` when interrupted—never `-ERESTARTSYS`; a restarted wait records one interrupted wait followed by the resumed wait; `op` travels through `RestartBlock`) |
 
 **Trace points.**
-- **`SYSCALL`:** after dispatch in `user::dispatch_syscall` (`user.rs:785`),
-  before signal delivery.
-- **`PAGE_FAULT`:** at the end of the ring-3 #PF arm (`idt.rs`, vector 14),
-  from `handle_page_fault_with`'s result.
-  - `FaultResult::Resolved` gains the outcome, set where it's decided: `Cow`
-    when `split_private_leaf` ran, `File` in `map_file_page`, and so on.
-- **`FUTEX_WAIT`:** in `linux::futex::wait` (`futex.rs:129`), after the wait
-  queue returns.
+- **`SYSCALL`:** `trace::syscall_entry` / `trace::syscall_exit` called from
+  `user::dispatch_syscall` (and `trace::finish_pending_trace_syscall_eintr`
+  inside `linux::signal::resolve_restart` when a deferred restart code resolves
+  to `-EINTR`).
+- **`PAGE_FAULT`:** at the end of the ring-3 #PF arm (`idt.rs`, vector 14,
+  via `trace::user_fault`), from `handle_page_fault_with`'s result.
+  - `FaultResult::Resolved` carries `Resolution { Anon, File, Cow, Stack, Spurious }`
+    (converting into `FaultOutcome`), set where it's decided: `Cow` when
+    `split_private_leaf` ran, `File` in `map_file_page`, and so on.
+- **`FUTEX_WAIT`:** in `linux::futex::wait`, after the wait loop returns
+  (when the thread actually entered the wait queue).
 
-**Off by default.**
+**Off by default (global filter).**
 - Linux workloads make syscalls far faster than a 4096-event ring holds, so
   recording is **off** until asked for.
-- `trace::LINUX: AtomicU64` holds `Off`, `All` or `Pid(tgid)`. Two things
-  set it:
+- The kernel-wide global filter (`Off`, `All` or `Pid(tgid)`, private
+  atomic in `trace.rs`) is shared across the system. Two things set it:
   - `trace linux on [pid]` and `trace linux off` in the shell;
-  - the X-ray app, through a new host call `trace_linux(h, mode, pid)`,
-    gated by the `Trace` grant.
+  - an app with the `Trace` grant, through `trace_linux(h, mode, pid)`.
+    When the app instance that last enabled the filter ends, the kernel
+    resets the filter to `Off` (logging the off line) unless another caller
+    changed it since.
 - **Off, each trace point costs one relaxed load and a branch.**
 
 **Exact counts beside a lossy ring.**
@@ -9707,33 +9712,47 @@ events.
 - **Per-process counters.** Each `Process` also gets counters, as atomics.
   They count every event the filter accepted for that process, whether or
   not the ring kept it:
-  - syscalls, one counter per syscall number (512 `u32`s, allocated the
-    first time tracing is turned on for the process);
-  - faults, by outcome;
-  - futex waits, and their total wait.
+  - syscalls: inline `AtomicU64` total and unlisted count (`nr >= 512` or
+    array unavailable), plus a 512-entry `AtomicU32` saturating array
+    lazily allocated on the first accepted syscall for that process (never
+    under a spinlock or page-table/frame lock; on allocation failure the
+    process is marked and one global `WARN` is logged);
+  - faults, by outcome (`AtomicU64`);
+  - futex waits and their total wait ticks (`AtomicU64`).
 
   Migrations are not traced: their trace point would sit under both
   run-queue locks (`sched.rs:1918`), and no exit check needs them.
-- **Reading them.** A new host call, `trace_linux_counts(h, buf)`, copies
-  every live process's counters. A process's counters die with it.
+- **Reading them.** A new host call, `trace_linux_counts(h, buf, len)`,
+  copies a 24-byte header (carrying count, needed bytes, active global
+  filter mode/pid, and `tsc_hz`) plus every live non-init, non-zombie
+  process with non-zero counters. A process's counters die with it.
 - So the view's totals are exact, and only its recent-event list is lossy.
-  It shows "N lost": the counters minus the events read.
+  It shows "N lost": the counters minus the events read (an upper bound at
+  the snapshot).
 
 **The app's live view.** `apps/xray` gains a **Linux** page, a tab beside the
 CPU view, refreshed every 0.5 s as today.
-- **Per process:**
-  - syscalls/s, and the top five syscalls by count (names from
-    `lumen-trace`'s table, which X adds);
+- **Per process** (sorted by `syscalls/s` descending, ties by `pid`, all-zero
+  processes omitted):
+  - syscalls/s, and the top syscalls by count (names from `lumen-trace`'s
+    table, which X adds): the painted table shows the **top 3** syscalls per
+    row (plus a `+N more` row when processes exceed the table's height) so
+    every cell fits the default window width, while `LinuxView` and the
+    automation value expose the **top 5** in whole rows up to
+    `TABLE_TEXT_BYTES` (4 KiB) with a `+N more` row when capped;
   - faults by outcome;
   - futex waits and total wait time.
-- A scrolling list of the latest events.
+- A scrolling list of the latest 32 events merged across CPUs by `tsc`.
 - The page is an automation node (role `table`), so `ui tree` reads it.
 - `lumen-xray` gains the aggregation, `LinuxView`, host-tested over made-up
   events and counters.
 - `--replay` covers the new kinds for the golden.
 
-**Locks:** none new. The ring stays lock-free; the counters and the filter
-are atomics.
+**Locks:** one control-path leaf lock, `trace::LINUX_CONTROL`
+(`SleepMutex<u64>`, section 9), serializing global filter updates, the filter
+generation, the owning app id, and the `trace:` interface log lines so log
+lines appear in filter-change order. Never taken on the hot trace path: the
+ring stays lock-free, and the per-process counters and filter word are atomics.
 
 **Log lines:**
 - `INFO  trace: linux tracing on (pid P | all)`
@@ -11559,6 +11578,8 @@ run the app.
 | `text_draw(h: i32, canvas: i32, args: i32, text: i32, len: i32) -> i32` | advance in pixels | a `TextDraw` at `args`; below |
 | `trace_cpus(h: i32) -> i32` | one past the highest online CPU | below |
 | `trace_read(h: i32, stream: i32, cpu: i32, since: i64, buf: i32, len: i32) -> i32` | events copied | below |
+| `trace_linux(h: i32, mode: i32, pid: i32) -> i32` | 0 | M11 X (#654): set the global Linux trace filter (`mode` 0 = Off with `pid == 0`, 1 = All with `pid == 0`, 2 = Pid with `pid > 0`; every other combination is `BadArgument`), gated by `Trace`; resets to `Off` when the owning app ends unless changed since |
+| `trace_linux_counts(h: i32, buf: i32, len: i32) -> i32` | bytes written | M11 X (#654): copy the 24-byte header (count, needed bytes, active filter mode/pid, `tsc_hz`) and exact counters for every live non-init, non-zombie process with non-zero counters (`BufferTooSmall` below header leaves `buf` untouched; `len >= 24` too short writes only the 24-byte header with `needed` set and returns `BufferTooSmall`; charges `BYTE_FUEL` per written byte), gated by `Trace` |
 
 Text (`log`, `panic`, titles, `text_*`) is at most `TEXT_BYTES` (titles
 `TITLE_BYTES`); every text call takes `px` in
@@ -11601,6 +11622,8 @@ decoded by `lumen-app-api`, their bytes pinned by host tests):
 | `TextDraw` | 32 | `x: i32`, `y: i32` (the line box's top left), `px: u32`, `rgb: u32` (its top byte ignored), `clip: Rect` |
 | trace header | 16 | `next: u64`, `missed: u64` |
 | trace event | 56 | `seq: u64`, `tsc: u64`, `cpu: u16`, `kind: u16`, `pid: u32`, `args: [u64; 4]` (`lumen_trace::Event`) |
+| Linux counts header | 24 | `count: u32`, `needed: u32`, `mode: u32` (`0` = Off, `1` = All, `2` = Pid; `LinuxTraceMode`), `pid: u32`, `tsc_hz: u64` (`lumen_trace::counts::LinuxCountsHeader`) |
+| Linux counts record | 96 + 8 × `n_syscalls` | `pid: u32`, `n_syscalls: u32` (`<= 512`), `syscalls_total: u64`, `faults: [u64; 8]`, `futex_waits: u64`, `futex_wait_ticks: u64`, followed by `n_syscalls` `(nr: u32, count: u32)` pairs (`lumen_trace::counts::LinuxProcCounts`) |
 
 **Text** is the kernel's, so the UI font and its parsing stay shared
 (`font::face`): the app's thread has one `font::Text` (its glyph cache),
@@ -11628,7 +11651,7 @@ stable, never reused, pinned by a host test):
 | 3 | `NotGranted` | `handle_find` for a grant the app doesn't hold |
 | 4 | `BadPointer` | a range outside the app's memory, an overflow, or an unaligned canvas |
 | 5 | `BadArgument` | bad UTF-8, a value out of range, text past its cap, an encoding that doesn't decode or breaks its rules |
-| 6 | `BufferTooSmall` | the output didn't fit: nothing written |
+| 6 | `BufferTooSmall` | the output didn't fit: nothing written (`trace_linux_counts` writes its 24-byte header when `len` ≥ 24) |
 | 7 | `Limit` | a count reached: windows, handles |
 | 8 | `Unavailable` | the object can't answer now: no desktop, no window, the RTC failed |
 | 9 | `OutOfMemory` | the heap refused although the worst case fits (a bug) |
@@ -11967,6 +11990,7 @@ message, a trap's, `Failed`'s text and an unknown manifest grant (cut at
 | `COMMIT_RECTS` | 16 | `BadArgument` |
 | `ARGS_BYTES` | 1024 | `run` refuses |
 | `TEXT_BYTES`, `TITLE_BYTES` | 1024, 64 | `BadArgument` |
+| `TABLE_TEXT_BYTES` | 4096 | `Capped<4096>` (cut on encode; `BadArgument` past cap on decode) |
 | `LOG_BYTES` | 256 | cut |
 | `TEXT_PX_MIN`, `TEXT_PX_MAX` | 8, 96 | `BadArgument` |
 | `SET_VALUE_BYTES` | 512 | the request refused (wrong arguments) |
@@ -12060,8 +12084,10 @@ kernel (no SSE); #197 checks the results' bits.
 #### The `Trace` capability (#198, read by X-ray in #208)
 
 - **Streams:** `stream` 0 is a CPU's main trace ring, `stream` 1 its
-  X-ray ring (#198; `lumen_trace::Stream`). Section 14 says which kinds
-  go to which ring (`lumen_trace::kind::stream_of`).
+  X-ray ring (#198; `lumen_trace::Stream`), and `stream` 2 its Linux
+  workload ring (M11 X, #654: `Stream::Linux`, off by default behind the
+  global Linux trace filter). Section 14 says which kinds go to which ring
+  (`lumen_trace::kind::stream_of`).
 - **`trace_read`** reads with `lumen_trace::TraceRing::read_since(since,
   out) -> Since { copied, missed, next }`, which never blocks a writer:
   every sequence number from `since` to `next` is either copied or
@@ -12082,15 +12108,32 @@ kernel (no SSE); #197 checks the results' bits.
 - **`trace_cpus`** is one past the highest online CPU's index
   (`trace::cpus`): every CPU `trace_read` accepts is below it, but an
   index below it may still be offline (indices can have holes).
-- **`pid`** is 0 for every event in M5 (the kernel's); an app shows by
+- **`trace_linux` and `trace_linux_counts` (M11 X, #654):** control and read
+  the global Linux workload trace filter and per-process exact counters,
+  both gated by `Grant::Trace`. The filter is system-wide: `trace_linux`
+  accepts `(Off, 0)`, `(All, 0)`, or `(Pid, pid > 0)` (every other pair is
+  `BadArgument`), and when the app instance that last enabled it ends the
+  kernel resets it to `Off` (logging the off line) unless another caller
+  changed it since. `trace_linux_counts` returns the 24-byte header
+  (carrying `count`, `needed`, active `mode`/`pid`, and `tsc_hz`) plus
+  every live non-init, non-zombie process with non-zero counters; if `len`
+  is at least 24 but too short, it writes only the header (with `needed`
+  set) and returns `BufferTooSmall`, while `len < 24` leaves `buf`
+  untouched. What `Trace` exposes: live process PIDs whenever tracing has
+  counted them (and non-zero counts in `trace_linux_counts`), and user
+  virtual addresses (`cr2`, `rip`, futex `uaddr`) in `Stream::Linux` events
+  once tracing is turned on.
+- **`pid`** is 0 for every kernel event (streams 0 and 1); an app shows by
   its thread's id in switch and run-queue events, which `apps`' `thread`
-  column names.
+  column names. For `Stream::Linux` events (M11 X, #654), `pid` is the
+  Linux thread-group id (tgid).
 - **Kinds** are numbered in one place, `lumen_trace::kind` (#198 adds
-  it): numbers and argument meanings stable, pinned by a
-  `cargo:lumen-trace` test, used by the kernel's `trace::Kind` and
-  re-exported by `lumen-app-api`. The kinds X-ray reads have typed
+  it, #654 extends it for M11 X): numbers and argument meanings stable,
+  pinned by a `cargo:lumen-trace` test, used by the kernel's `trace::Kind`
+  and re-exported by `lumen-app-api`. The kinds X-ray reads have typed
   layouts there (`Switch` with `ThreadState`, `RunQueue`, `Irq`,
-  `LockWait`), each pinned.
+  `LockWait`, `Syscall`, `PageFault` with `FaultOutcome`, `FutexWait`),
+  each pinned.
 
 #### Building and bundling
 
@@ -12450,7 +12493,8 @@ kernel (no SSE); #197 checks the results' bits.
     backlog.
   - **`--replay`:** `lumen_xray::replay`'s fixed trace (three CPUs, the
     middle one read for ten columns and then refused), read once through
-    the same `View`: frozen, its buttons disabled, for `test_xray_golden`.
+    the same `View`: frozen, its live controls disabled (`CPU`/`Linux` tabs
+    stay enabled), for `test_xray_golden` and `test_xray_linux_golden`.
     It is generated by the crate, not recorded from a run, so the golden
     can't drift with the kernel's timing.
   - **Without `trace`** (`run --without trace xray`): live X-ray starts,
@@ -12462,6 +12506,23 @@ kernel (no SSE); #197 checks the results' bits.
     threads spinning on the last CPU, X-ray (the first app) running on CPU
     0, and the label and the scheduler's count are polled until both say
     `n - 1`.
+  - **What #654 adds (Linux page, M11 X):** `CPU` and `Linux` tab buttons
+    in `Controls`, a new `MIN_HEIGHT = 280` (default `WIDTH = 636`
+    unchanged, CPU page layout unchanged), `Toolkit::new` with replay
+    support (`replay::linux_view()`, `app-xray-linux.png`). The Linux tab
+    has `Trace all` / `Trace off` buttons, `LinuxTrace` (reflecting the
+    kernel's global filter from `trace_linux_counts`'s header) and `Lost`
+    labels, a `Role::Table` automation node (`"Linux"`), and a scrolling
+    list of the latest 32 `Stream::Linux` events merged across CPUs by
+    `tsc`. Live X-ray reads `trace_linux_counts` on every tick (both pages,
+    so `LinuxTrace` always tracks the kernel's filter, growing its counts
+    buffer up to 1 MiB on `BufferTooSmall` and retrying once in the same
+    tick), and reads `Stream::Linux` rings while the Linux page is shown or
+    the kernel's filter is on. Process rows omit all-zero processes and
+    sort by `syscalls/s` descending (ties by `pid`); the painted table
+    shows the top 3 syscalls and a `+N more` row when processes exceed its
+    height, while the automation value caps whole 5-cell rows (with top 5
+    syscalls) to `TABLE_TEXT_BYTES` (4 KiB) with a `+N more` row.
 - **The launcher** (#157's taskbar) lists the bundled apps whose
   manifest lists `desktop`, never the test apps, after its four demo
   items, by name, and starts one through `run`'s path without waiting
@@ -14388,6 +14449,10 @@ charges with atomics and drops retired snapshots after both guards.
     watch, and read's single-event pop into a kernel buffer; never across a
     user copy (read copies out after releasing it); its PollHead (10e) is
     woken after it is released
+ 9e. trace::LINUX_CONTROL (SleepMutex<u64>; M11, X): control-path leaf lock
+    serializing global Linux trace filter updates, its generation counter,
+    the owning app id, and the `trace:` interface log lines; taken with no
+    other `SleepMutex` or `SpinLock` held (never on the hot trace path)
 10. IRQ-off SpinLocks, in this sub-order:
     a. PROCS (the process table: lumen-proc's ProcTree, processes and
        threads; not a leaf: Process::signal and the locks below nest
@@ -16582,7 +16647,7 @@ impl Role { pub fn actions(self) -> &'static [ActionKind]; }
   | `menu` | none | `press`, `focus` | `focused`, `disabled`, `expanded`, `hidden` | the owner |
   | `menuitem` | none | `press` | `disabled`, `hidden` | the owner |
   | `terminal` (M11, T: a terminal window's grid) | `Text` (the visible rows, trailing spaces trimmed, ≤ 64 KiB) | `type <text>` (bytes to the program), `key <name>` (one named key, encoded as the keyboard does), `resize <cols>x<rows>` (PTY windows only), `focus` | `focused` | the owner |
-  | `table` (M11, X: rows of cells, read-only) | `Text` (rows joined by `\n`, cells by tabs) | `focus` | `focused`, `hidden` | the owner |
+  | `table` (M11, X: rows of cells, read-only) | `Text` (whole rows joined by `\n`, 5 cells per row joined by `\t`; both separators show as U+FFFD in `ui tree`; capped at `TABLE_TEXT_BYTES` = 4 KiB with a final `+N more\t\t\t\t` row when processes overflow) | `focus` | `focused`, `hidden` | the owner |
 
   Every widget may carry `hidden` (#157: laid out past a bar's pinned
   widget: no bounds, not hit, and `ui invoke` refuses it, `not shown: it
@@ -17070,9 +17135,10 @@ Still planned:
   APIC and MSI interrupts a handler takes go to the X-ray rings, below), log
   lines, thread switches (`switch from=<id> to=<id> (<state>)`, the
   previous thread's state; an idle boot CPU records about 20 a second,
-  the serial shell's 100 ms safety-net wakes: section 4, step 4). Later (M11):
-  Linux syscalls, `#PF`/CoW faults, `futex` waits, and cross-CPU thread
-  migrations in X-ray. Cost per event is printed by
+  the serial shell's 100 ms safety-net wakes: section 4, step 4), and
+  (M11 X, #654, off by default in `Stream::Linux`) Linux syscalls, ring-3
+  `#PF`/CoW faults, and `futex` waits. Cross-CPU thread migrations remain
+  untraced. Cost per event is printed by
   `ktest:lumen_kernel::trace::trace_overhead_is_small` (tens of TSC ticks
   under TCG locally; TCG's TSC rate depends on the host, so this is not
   comparable across machines or to cycles). Timestamps are raw TSC ticks
@@ -17097,9 +17163,19 @@ Still planned:
   one per device interrupt and lock wait; a reader can start at any
   moment with the history the ring still holds.
 
+- **Linux rings (built, #654):** Linux workload events (`syscall`,
+  `page-fault`, `futex-wait`) go into a third set of 4096-event per-CPU
+  rings (`Stream::Linux = 2`), separate from both the main and X-ray rings.
+  They are **off by default** behind the global filter (`trace linux on
+  [pid] | off` or `trace_linux`), costing one relaxed atomic load and a
+  branch per trace point when off. Exact per-process atomic counters live
+  on `Process` beside the lossy rings (inline `AtomicU64` totals/faults/futex,
+  and a lazily allocated 512-entry saturating `AtomicU32` syscall array
+  outside all locks) and are read via `trace_linux_counts`.
+
   Which ring each kind goes to (numbers, layouts and `stream_of` in
-  `lumen_trace::kind`, shared with apps and host-tested; every event's
-  `pid` is 0, the kernel's):
+  `lumen_trace::kind`, shared with apps and host-tested; `pid` is 0 for
+  kernel events and the Linux thread-group id for `Stream::Linux` events):
 
   | Kind | Ring | Recorded |
   |---|---|---|
@@ -17107,13 +17183,16 @@ Still planned:
   | `runq` (`RunQueue`: queue's CPU, length after, thread, enqueue or dequeue) | X-ray, *the queue's* CPU's | under that queue's lock, by whichever CPU changed it (a wake from another CPU queues there): the ring holds its queue's changes in order, each length one step from the last, and its newest is the queue's length while the lock is held (`sched::run_queue`) |
   | `irq` (`Irq`: vector, interrupted rip) | X-ray, the CPU that took it | for each I/O APIC input or MSI vector a handler takes (`idt::handled`); the timer's ticks are counts (`cpus`, `ticks`), not events |
   | `lock` (`LockWait`: address, looks that found it held, TSC ticks waited, the `lock` call's line, no file) | X-ray, the waiting CPU's | holding the lock, out of line, taking no lock, allocating and logging nothing, so it can't recurse; an uncontended `lock` records nothing |
+  | `syscall` (`Syscall`: nr, ret, ticks, tid), `page-fault` (`PageFault`: cr2, `err \| outcome << 32`, rip, ticks), `futex-wait` (`FutexWait`: uaddr, ticks, result, op) | Linux (`Stream::Linux = 2`, #654), the recording CPU's | off by default behind the global filter (`trace linux on [pid] \| off` or `trace_linux`), with exact per-process atomic counters on `Process` read via `trace_linux_counts` |
 
   The kernel's recorders are typed (`trace::record_run_queue`,
-  `record_irq`, `record_lock_wait`, `record_switch`), so the routing
-  above holds by construction: `ktrace!` refuses an X-ray kind at compile
-  time (`Kind::is_xray`), and the main ring's `record_at` asserts it in
+  `record_irq`, `record_lock_wait`, `record_switch`, `record_linux_syscall`,
+  `record_linux_page_fault`, `record_linux_futex_wait`), so the routing
+  above holds by construction: `ktrace!` refuses non-main kinds at compile
+  time (`Kind::is_main`), and the main ring's `record_at` asserts it in
   debug builds. The reader is `trace::read(stream, cpu, since, out) ->
-  Result<Since, ReadError>`, either ring (`Stream::Main`, `Stream::Xray`)
+  Result<Since, ReadError>`, any ring (`Stream::Main`, `Stream::Xray`,
+  `Stream::Linux`)
   of an online CPU (`trace::cpus()` is one past the highest online index;
   indices can have holes), over `TraceRing::read_since` (host-tested): the events
   from sequence number `since` on, oldest first, as many as fit, and
@@ -17142,7 +17221,8 @@ Still planned:
   queue stays `n - 1` long apart from what else wakes there) until `trace
   runq spin stop` joins them, one set in the slot at a time, for
   `scenario:test_xray::test_xray_matches_the_scheduler` and
-  `test_xray_pause_stops_its_reads` (#208).
+  `test_xray_pause_stops_its_reads` (#208); `trace linux on [pid] | off`
+  toggles the global Linux workload trace filter (#654).
 - **Boot timeline:** boot phases emit trace events, printed as a timeline at
   boot complete (section 4). The fast-boot target is under 1 s from kernel
   entry to the shell, measured in the guest from TSC timestamps (never by

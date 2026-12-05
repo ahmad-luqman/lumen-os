@@ -126,46 +126,68 @@ pub fn wake(addr: u64, private: bool, count: i32, bits: NonZeroU32) -> Result<u6
 
 /// Check and enqueue atomically with respect to wakes. A wake that claimed
 /// the node wins over a racing timeout or signal, including after requeue.
-pub(super) fn wait(
-    addr: u64,
-    private: bool,
-    expected: u32,
-    bits: NonZeroU32,
-    deadline: Option<u64>,
-) -> Result<u64, u32> {
+///
+/// `op` carries the caller's raw `futex(2)` operation word (its
+/// `FUTEX_PRIVATE_FLAG` bit selects private vs. shared keying, and the full
+/// word is recorded in `FUTEX_WAIT` trace events). When Linux tracing accepts
+/// the process and the thread entered the wait queue, one `FUTEX_WAIT` event
+/// is recorded on exit with total wait duration from entry (`-ERESTARTSYS` is
+/// recorded as `-EINTR`).
+pub(super) fn wait(addr: u64, op: u32, expected: u32, bits: NonZeroU32, deadline: Option<u64>) -> Result<u64, u32> {
+    let private = op & general::FUTEX_PRIVATE_FLAG != 0;
     validate_address(addr)?;
     let waiter = Arc::new(FutexWaiter::new(0));
     let mut node = Box::new(FutexNode::new(waiter.clone(), bits));
-    loop {
-        let key = key(addr, private)?;
+    let trace_start = crate::trace::linux_start();
+    let mut waited = false;
+    let result = loop {
+        let key = match key(addr, private) {
+            Ok(k) => k,
+            Err(e) => break Err(e),
+        };
         let mut bucket = FUTEX_BUCKETS[key.bucket()].lock();
         let value = user::read_u32_nofault(addr);
         match value {
             Err(_) => {
                 drop(bucket);
-                read_word(addr)?;
+                if let Err(e) = read_word(addr) {
+                    break Err(e);
+                }
                 continue;
             }
-            Ok(value) if value != expected => return Err(errno::EAGAIN),
+            Ok(value) if value != expected => break Err(errno::EAGAIN),
             Ok(_) => {}
         }
         waiter.bucket.set(key.bucket());
         bucket.enqueue(key, node);
         drop(bucket);
         let reason = waiter.queue.wait_interruptible(deadline, || waiter.woken.load(Ordering::Acquire));
+        waited = true;
         #[cfg(feature = "ktest")]
         cancel_window::pause(addr);
         match cancel(&waiter) {
-            CancelOutcome::AlreadyWoken => return Ok(0),
+            CancelOutcome::AlreadyWoken => break Ok(0),
             CancelOutcome::Cancelled(cancelled) => node = cancelled,
         }
         if reason == sched::Wake::TimedOut || deadline.is_some_and(|d| time::now_ns() >= d) {
-            return Err(errno::ETIMEDOUT);
+            break Err(errno::ETIMEDOUT);
         }
         if reason == sched::Wake::Interrupted {
-            return Err(super::signal::ERESTARTSYS);
+            break Err(super::signal::ERESTARTSYS);
         }
+    };
+    if waited && let Some((thread, ticks)) = crate::trace::linux_accepted(trace_start) {
+        let res = match result {
+            Ok(v) => v as i64,
+            Err(super::signal::ERESTARTSYS) => -(errno::EINTR as i64),
+            Err(e) => -(e as i64),
+        };
+        crate::trace::record_linux_futex_wait(
+            thread.process(),
+            lumen_trace::kind::FutexWait { uaddr: addr, ticks, result: res, op },
+        );
     }
+    result
 }
 
 /// Requeue under ascending bucket locks; a comparison fault releases both
@@ -364,7 +386,7 @@ crate::ktest!(
                 kassert_eq!(wake_rest, Ok(1));
                 kassert!(waiters[1].woken.load(Ordering::Acquire));
                 let child = spawn_test_thread(move |_| {
-                    let result = wait(source, true, 0, ANY, None);
+                    let result = wait(source, general::FUTEX_WAIT | general::FUTEX_PRIVATE_FLAG, 0, ANY, None);
                     sched::clear_current_sigpending();
                     result
                 })?;
@@ -383,7 +405,7 @@ crate::ktest!(
             });
             *cancel_window::ACTIVE.lock() = Some(pause.clone());
             let child = spawn_test_thread(move |_| {
-                let result = wait(A, true, 0, ANY, None);
+                let result = wait(A, general::FUTEX_WAIT | general::FUTEX_PRIVATE_FLAG, 0, ANY, None);
                 sched::clear_current_sigpending();
                 result
             })?;
@@ -543,7 +565,7 @@ crate::ktest!(
             // probing with requeue beforehand could itself break CoW and hide
             // a missing fault_in_writable in the waiter's key resolution.
             let private = map(&file, 0, rw, Sharing::Private)?;
-            let child = spawn_test_thread(move |_| wait(private, false, 0, ANY, None))?;
+            let child = spawn_test_thread(move |_| wait(private, general::FUTEX_WAIT, 0, ANY, None))?;
             let blocked = child.settle();
             let stored = user::copy_to_user(private, &1u32.to_ne_bytes());
             let woke = wake(private, false, 1, ANY);
@@ -591,7 +613,7 @@ crate::ktest!(
             let old = space.pin_shared_anon_for_test(addr)?;
             let forked = space.fork_copy().map_err(|_| "fork")?;
             let waiter = spawn_test_thread(move |_| {
-                let result = wait(addr, false, 7, ANY, None);
+                let result = wait(addr, general::FUTEX_WAIT, 7, ANY, None);
                 sched::clear_current_sigpending();
                 result
             })?;
@@ -624,6 +646,94 @@ crate::ktest!(
             (*checked.lock())?;
             kassert!(blocked);
             kassert_eq!(result, Ok(0));
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn futex_wait_trace_point_respects_filter_and_records_args() {
+        use super::process::{KTEST_USER_VA as A, current_process, in_test_process, spawn_test_thread};
+        use crate::trace::{LinuxFilter, LinuxFilterGuard};
+        use crate::{kassert, kassert_eq};
+        use lumen_futex::FUTEX_BITSET_MATCH_ANY as ANY;
+        use lumen_trace::kind::FutexWait;
+
+        in_test_process(|pid| {
+            let proc = current_process();
+            let other = pid.wrapping_add(1000).max(2);
+            let op_priv = general::FUTEX_WAIT | general::FUTEX_PRIVATE_FLAG;
+            let op_bitset = general::FUTEX_WAIT_BITSET | general::FUTEX_PRIVATE_FLAG;
+            let _guard = LinuxFilterGuard::set(LinuxFilter::Off);
+
+            let read_all_futex =
+                |since: &[u64; crate::arch::MAX_CPUS]| -> Result<alloc::vec::Vec<FutexWait>, &'static str> {
+                    let events = crate::trace::linux_events_since(since, pid).map_err(|_| "linux_events_since")?;
+                    Ok(events.iter().filter_map(FutexWait::decode).collect())
+                };
+
+            // 1. Off: timed-out wait records nothing and keeps counters at 0.
+            let since = crate::trace::linux_heads();
+            let d = time::now_ns().saturating_add(2_000_000);
+            kassert_eq!(wait(A, op_priv, 0, ANY, Some(d)), Err(errno::ETIMEDOUT));
+            kassert!(read_all_futex(&since)?.is_empty());
+            kassert_eq!(proc.trace_counters().snapshot(pid).futex_waits, 0);
+
+            // 2. Pid(other): timed-out wait for `pid` is filtered out.
+            crate::trace::set_linux_filter(LinuxFilter::Pid(other));
+            let since = crate::trace::linux_heads();
+            let d = time::now_ns().saturating_add(2_000_000);
+            kassert_eq!(wait(A, op_priv, 0, ANY, Some(d)), Err(errno::ETIMEDOUT));
+            kassert!(read_all_futex(&since)?.is_empty());
+            kassert_eq!(proc.trace_counters().snapshot(pid).futex_waits, 0);
+
+            // 3. Pid(me): first-try EAGAIN (value mismatch before enqueue)
+            // records nothing and leaves `futex_waits` unchanged.
+            crate::trace::set_linux_filter(LinuxFilter::Pid(pid));
+            let since = crate::trace::linux_heads();
+            kassert_eq!(wait(A, op_priv, 1, ANY, None), Err(errno::EAGAIN));
+            kassert!(read_all_futex(&since)?.is_empty());
+            kassert_eq!(proc.trace_counters().snapshot(pid).futex_waits, 0);
+
+            // Timed out -> -ETIMEDOUT, woken -> 0, interrupted -> -EINTR.
+            let since = crate::trace::linux_heads();
+            let d = time::now_ns().saturating_add(5_000_000);
+            kassert_eq!(wait(A, op_priv, 0, ANY, Some(d)), Err(errno::ETIMEDOUT));
+            let evs = read_all_futex(&since)?;
+            kassert_eq!(evs.len(), 1);
+            kassert_eq!((evs[0].uaddr, evs[0].result, evs[0].op), (A, -(errno::ETIMEDOUT as i64), op_priv));
+            kassert!(evs[0].ticks > 0);
+            let snap = proc.trace_counters().snapshot(pid);
+            kassert_eq!(snap.futex_waits, 1);
+            kassert!(snap.futex_wait_ticks >= evs[0].ticks);
+
+            // Woken wait on A + 4 with FUTEX_WAIT_BITSET | PRIVATE.
+            let since = crate::trace::linux_heads();
+            let child = spawn_test_thread(move |_| wait(A + 4, op_bitset, 0, ANY, None))?;
+            kassert!(child.settle());
+            kassert_eq!(wake(A + 4, true, 1, ANY), Ok(1));
+            kassert_eq!(child.join()?, Ok(0));
+            let evs = read_all_futex(&since)?;
+            kassert_eq!(evs.len(), 1);
+            kassert_eq!((evs[0].uaddr, evs[0].result, evs[0].op), (A + 4, 0, op_bitset));
+            kassert!(evs[0].ticks > 0);
+            kassert_eq!(proc.trace_counters().snapshot(pid).futex_waits, 2);
+
+            // Interrupted wait on A + 8 returns ERESTARTSYS to caller, but records -EINTR.
+            let since = crate::trace::linux_heads();
+            let child = spawn_test_thread(move |_| {
+                let r = wait(A + 8, op_priv, 0, ANY, None);
+                sched::clear_current_sigpending();
+                r
+            })?;
+            kassert!(child.settle());
+            super::signal::raise_for_test(child.thread(), lumen_signal::Signal::USR1);
+            kassert_eq!(child.join()?, Err(super::signal::ERESTARTSYS));
+            let evs = read_all_futex(&since)?;
+            kassert_eq!(evs.len(), 1);
+            kassert_eq!((evs[0].uaddr, evs[0].result, evs[0].op), (A + 8, -(errno::EINTR as i64), op_priv));
+            kassert!(evs[0].ticks > 0);
+            kassert_eq!(proc.trace_counters().snapshot(pid).futex_waits, 3);
             Ok(())
         })?
     }

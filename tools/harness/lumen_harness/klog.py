@@ -117,6 +117,10 @@ TERMWIN_PTY_EXITED_INFO = (
     r"exited with status (?P<status>-?\d+)$"
 )
 
+# M11 X (#654): Linux workload tracing toggle INFO lines (kernel/src/trace.rs).
+TRACE_LINUX_ON_INFO = r"INFO  trace: linux tracing on \((?:all|pid (?P<pid>\d+))\)$"
+TRACE_LINUX_OFF_INFO = r"INFO  trace: linux tracing off$"
+
 
 @dataclass(frozen=True)
 class HostTimed:

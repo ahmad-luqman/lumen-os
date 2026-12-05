@@ -162,7 +162,7 @@ fn dying(space: &AddressSpace) -> bool {
 
 fn retry(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGrowth) -> Option<Recovered> {
     match space.handle_page_fault_with(addr, error_code, growth) {
-        FaultResult::Resolved => Some(Recovered::Resolved),
+        FaultResult::Resolved(_) => Some(Recovered::Resolved),
         FaultResult::Invalid => Some(Recovered::Failed(FaultFailure::Invalid)),
         FaultResult::BusError => Some(Recovered::Failed(FaultFailure::Bus)),
         FaultResult::OutOfMemory => None,

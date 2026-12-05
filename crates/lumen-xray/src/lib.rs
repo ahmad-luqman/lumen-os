@@ -1,7 +1,8 @@
 //! X-ray's logic (#208; `apps/xray` is its window): the trace events an app
-//! reads from each CPU's two rings (`trace_read`, ARCHITECTURE section 8,
-//! "The `Trace` capability") turned into what X-ray shows. Host-tested,
-//! `no_std` with `alloc`.
+//! reads from each CPU's three rings (`Stream::Main`, `Stream::Xray`,
+//! `Stream::Linux`; `trace_read`, ARCHITECTURE section 8, "The `Trace`
+//! capability") turned into what X-ray shows. Host-tested, `no_std` with
+//! `alloc`.
 //!
 //! - **Per CPU** ([`Cpu`]): the run queue's length as its newest `runq`
 //!   event says it, the thread running as its newest `switch` says, and
@@ -33,15 +34,24 @@
 //! - **Columns** ([`Column`], [`View::end_column`]): what each CPU did
 //!   between two ends, kept for the last [`COLUMNS`] ends (the lanes),
 //!   the oldest overwritten.
+//! - **Linux workloads** ([`LinuxView`], M11 X): combines exact per-process
+//!   counters (`trace_linux_counts`) with `Stream::Linux` events (`SYSCALL`,
+//!   `PAGE_FAULT`, `FUTEX_WAIT`), sorted by syscalls/s descending, merging
+//!   recent events by TSC, and capping the automation table to whole rows.
 //! - **The frozen view** ([`replay`]): a fixed trace of three CPUs (the
-//!   middle one read for ten columns, then offline) read the same way, for
-//!   `run xray --replay`.
+//!   middle one read for ten columns, then offline) read the same way, plus a
+//!   frozen [`LinuxView`], for `run xray --replay`.
 
 #![cfg_attr(not(test), no_std)]
 
 extern crate alloc;
 
+pub mod linux;
 pub mod replay;
+pub use linux::{
+    LinuxEvent, LinuxEventKind, LinuxProc, LinuxView, TABLE_TEXT_BYTES, TABLE_TOP_SYSCALLS, TOP_SYSCALLS,
+    format_duration,
+};
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -249,14 +259,27 @@ impl View {
     }
 
     /// Where the next read of CPU `cpu`'s ring `stream` starts (0 for one
-    /// never read: the oldest event the ring holds).
+    /// never read: the oldest event the ring holds). `Stream::Linux` is owned
+    /// by [`LinuxView`]: passing it trips a `debug_assert!` (and returns 0 in
+    /// release builds).
     pub fn since(&self, cpu: usize, stream: Stream) -> u64 {
-        self.cpus[cpu].rings[stream as usize].since
+        debug_assert!(stream != Stream::Linux, "Stream::Linux belongs to LinuxView");
+        match stream {
+            Stream::Main | Stream::Xray => self.cpus[cpu].rings[stream as usize].since,
+            Stream::Linux => 0,
+        }
     }
 
     /// A read of CPU `cpu`'s ring `stream` taken: its header's `next` and
-    /// `missed`, and the events it copied, oldest first.
+    /// `missed`, and the events it copied, oldest first. `Stream::Linux` is
+    /// owned by [`LinuxView`]: passing it trips a `debug_assert!` (and is a
+    /// no-op in release builds).
     pub fn read(&mut self, cpu: usize, stream: Stream, next: u64, missed: u64, events: &[Event]) {
+        debug_assert!(stream != Stream::Linux, "Stream::Linux belongs to LinuxView");
+        match stream {
+            Stream::Main | Stream::Xray => {}
+            Stream::Linux => return,
+        }
         let c = &mut self.cpus[cpu];
         c.presence = Presence::Online;
         let ring = &mut c.rings[stream as usize];
@@ -268,12 +291,11 @@ impl View {
         let missed = if counted { missed } else { 0 };
         c.missed = Some(c.missed.unwrap_or(0).saturating_add(missed));
         // Known from its ring's first read on, at 0 if nothing came.
-        match stream {
-            Stream::Main => c.switches = Some(c.switches.unwrap_or(0)),
-            Stream::Xray => {
-                c.irqs = Some(c.irqs.unwrap_or(0));
-                c.locks = Some(c.locks.unwrap_or(0));
-            }
+        if stream == Stream::Main {
+            c.switches = Some(c.switches.unwrap_or(0));
+        } else {
+            c.irqs = Some(c.irqs.unwrap_or(0));
+            c.locks = Some(c.locks.unwrap_or(0));
         }
         for e in events {
             c.apply(cpu, stream, e, counted);

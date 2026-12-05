@@ -811,8 +811,11 @@ fn dispatch(frame: &mut TrapFrame) {
                 super::irq::restore(true);
 
                 // Step 3: resolve demand paging in the current thread's
-                // `AddressSpace`. Drop `Arc<AddressSpace>` before step 4 so a
-                // fatal unwind never leaks a reference.
+                // `AddressSpace` and emit the ring-3 `PAGE_FAULT` trace point
+                // (`trace::user_fault`, M11 X) when Linux tracing accepts it.
+                // Drop `Arc<AddressSpace>` before step 4 so a fatal unwind
+                // never leaks a reference.
+                let trace_start = if from_user { crate::trace::linux_start() } else { None };
                 let fault = if in_user_range {
                     let growth = crate::linux::process::current_stack_growth();
                     crate::sched::current_address_space()
@@ -820,7 +823,8 @@ fn dispatch(frame: &mut TrapFrame) {
                 } else {
                     None
                 };
-                let resolved = fault == Some(crate::mm::user_vm::FaultResult::Resolved);
+                crate::trace::user_fault(trace_start, cr2, frame.error_code as u32, frame.rip, fault);
+                let resolved = fault.is_some_and(|f| f.is_resolved());
 
                 // Step 4: disable interrupts (IF = 0, depth == 0) BEFORE
                 // returning to `lumen_isr_common` (keeping `swapgs; iretq`

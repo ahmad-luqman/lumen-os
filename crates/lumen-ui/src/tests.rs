@@ -429,7 +429,7 @@ fn every_role_and_action_kind_is_listed_once() {
     // compile time), up to the last variant; every action any role lists
     // parses by its name (an `ActionKind` left out of `ALL` wouldn't), and
     // `NoSuchAction` names them all.
-    assert_eq!(Role::ALL.len(), Role::Terminal.index() + 1);
+    assert_eq!(Role::ALL.len(), Role::Table.index() + 1);
     assert_eq!(ActionKind::ALL.len(), ActionKind::Resize.index() + 1);
     for role in Role::ALL {
         for &kind in role.actions() {
@@ -886,6 +886,21 @@ fn setting_a_text_area_s_text_changes_the_tree_but_repaints_nothing() {
     assert_eq!(ui.take_damage(), crate::ui::Repaint::Nothing, "its app draws the text");
     // The same text again changes nothing.
     ui.set_text(area, "hello, world");
+    assert!(!ui.take_changed());
+}
+
+#[test]
+fn setting_a_table_s_text_changes_the_tree_but_repaints_nothing() {
+    let mut ui = Ui::new();
+    let table = ui.table(None, "Linux", "pid\trate", 200, 80);
+    ui.layout(AREA, &mut FixedText);
+    let _ = ui.take_changed();
+    let _ = ui.take_damage();
+    ui.set_text(table, "pid\trate\n4\t100/s");
+    assert_eq!(ui.text(table), Some("pid\trate\n4\t100/s"));
+    assert!(ui.take_changed(), "the tree changed: to publish");
+    assert_eq!(ui.take_damage(), crate::ui::Repaint::Nothing, "its app draws the table");
+    ui.set_text(table, "pid\trate\n4\t100/s");
     assert!(!ui.take_changed());
 }
 

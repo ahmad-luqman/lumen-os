@@ -1895,3 +1895,14 @@ def test_post_m10_table_and_renamed_table_guard():
     assert "post-M10 (15):" in report(data, set())
     assert "post-M10 (15):" in syscalls.report_m9(data, tables)
     assert "post-M10 (15):" in syscalls.report_m10(data, tables)
+
+
+def test_lumen_trace_syscall_table_matches_x86_64():
+    """`crates/lumen-trace/src/syscall.rs` ENTRIES matches `lumen_harness.syscalls.X86_64`
+    for every x86-64 syscall number below 512 (no missing, swapped, or mistyped names)."""
+    source = (ROOT / "crates/lumen-trace/src/syscall.rs").read_text()
+    m = re.search(r"const ENTRIES: &\[\(usize, &str\)\] = &\[(.*?)\];", source, re.DOTALL)
+    assert m is not None, "could not locate ENTRIES in crates/lumen-trace/src/syscall.rs"
+    entries = {int(nr): name for nr, name in re.findall(r'\((\d+),\s*"([a-z0-9_]+)"\)', m[1])}
+    expected = {nr: name for name, nr in X86_64.items() if nr < 512}
+    assert entries == expected
