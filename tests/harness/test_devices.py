@@ -199,6 +199,20 @@ def test_devices_come_before_extra_args():
             ],
         ),
         (
+            Devices(snapstore=Path("/keep/snap.img")),
+            [
+                "-drive", "if=none,id=lumen-snapstore-disk,format=raw,file=/keep/snap.img",
+                "-device", "virtio-blk-pci,id=lumen-snapstore,drive=lumen-snapstore-disk",
+            ],
+        ),
+        (
+            Devices(snapstore=True),
+            [
+                "-drive", "if=none,id=lumen-snapstore-disk,format=raw,file={art}/snapstore.img",
+                "-device", "virtio-blk-pci,id=lumen-snapstore,drive=lumen-snapstore-disk",
+            ],
+        ),
+        (
             Devices(net=True),
             [
                 "-netdev", "user,id=lumen-net,restrict=on,ipv6=off",
@@ -215,7 +229,7 @@ def test_devices_come_before_extra_args():
     ],
     ids=[
         "tablet", "keyboard", "rng", "rng_rate", "rng_no_msix", "sound", "blk_mib", "blk_image",
-        "blk_readonly", "net", "share",
+        "blk_readonly", "snapstore", "snapstore_auto", "net", "share",
     ],
 )  # fmt: skip
 def test_one_device_attaches_exactly_its_own(tmp_path, devices, expected):
@@ -250,6 +264,7 @@ def test_every_turns_every_device_on():
         {"blk_mib": True},
         {"blk_mib": 1.5},
         {"blk_mib": 4, "blk_image": Path("/d.img")},
+        {"blk_image": Path("/same.img"), "snapstore": Path("/same.img")},
         {"blk_readonly": True},
         {"forward": (80, 80)},
         {"forward": (0,)},
@@ -268,6 +283,19 @@ def test_devices_reject_bad_values(kw):
         Devices(**kw)
 
 
+def test_devices_reject_aliased_blk_image_and_snapstore(tmp_path):
+    disk = tmp_path / "disk.img"
+    disk.touch()
+    link = tmp_path / "snap.img"
+    link.symlink_to(disk)
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    with pytest.raises(ValueError, match="distinct image paths"):
+        Devices(blk_image=disk, snapstore=link)
+    with pytest.raises(ValueError, match="distinct image paths"):
+        Devices(blk_image=disk, snapstore=sub / ".." / "disk.img")
+
+
 def test_devices_normalize_forward_and_blk_image(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     d = Devices(forward=[80, 22], blk_image="d.img")  # type: ignore[arg-type]
@@ -283,13 +311,19 @@ def test_machine_maps_devices_into_its_artifacts(tmp_path):
     assert (o.virtio_tablet, o.virtio_keyboard, o.virtio_rng) == (True, True, True)
     assert o.sound_wav == m.wav_path == tmp_path / "audio.wav"
     assert o.blk_image == m.blk_image == tmp_path / "disk.img"
+    assert o.snapstore_image == m.snapstore_image == tmp_path / "snapstore.img"
     assert o.share_dir == m.share_dir == tmp_path / "share"
     assert o.net_forwards == m.forwards and set(m.forwards) == {80}
 
 
 @pytest.mark.parametrize(
     ("attr", "hint"),
-    [("wav_path", "sound=True"), ("blk_image", "blk_mib"), ("share_dir", "share=True")],
+    [
+        ("wav_path", "sound=True"),
+        ("blk_image", "blk_mib"),
+        ("snapstore_image", "snapstore="),
+        ("share_dir", "share=True"),
+    ],
 )
 def test_paths_of_absent_devices_say_how_to_attach_them(tmp_path, attr, hint):
     with pytest.raises(AttributeError, match=hint):

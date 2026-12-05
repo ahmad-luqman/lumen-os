@@ -270,6 +270,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   to every sharer not already exiting, then waits killably for teardown.
   `dying` checks `UserThread::is_exiting` before retry or selection, so
   robust-futex exit cleanup cannot kill another process before group exit.
+  Snap-gate retries preserve budget refusals through `RetriedFault::BudgetExceeded`
+  (#655, #657); OOM retry rechecks victim/exit state before repeating.
   An initial retry avoids unnecessary kills; queue reservation failure yields
   until teardown without allocating. Exiting winners emit INFO with the number
   of sharer kills; polling emits one INFO.
@@ -296,7 +298,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   references from the single inode guard; `Mapped::kept` retains each through
   unmap, replacement, remap and fork; retired references drop after Lock 1),
   `munmap`/`mprotect`/`brk`, the page-fault paths (zero-fill, the
-  page cache's pages, copy-on-write, dirty promotion, `FaultResult::BusError`),
+  page cache's pages, copy-on-write, dirty promotion, `FaultResult::BusError`,
+  `FaultResult::Retry` and `handle_page_fault_retrying` for closed snap gates #655),
+  `write_protect_file_mappings` / `write_protect_shared_file` (cross-space
+  shared-leaf write-protection before snap sync, #655),
   `invalidate_file_from`, `Mappers` and `invalidate_file_mappings`
   (cross-space truncation invalidation + shootdown, #378), `futex_key`
   (`linux::futex::KeyResolution`, #383), teardown (every counted frame released);
@@ -406,17 +411,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   runs, 22 spare;
   `transport`, `VirtioTransport` and its MSI-X
   vectors, the device status handle, the `Doorbell` a driver's interrupt
-  rings, or the driver itself to wake its thread: `mouse::hold`). `blk/` (M7): `virtio_blk.rs` the
+  rings, or the driver itself to wake its thread: `mouse::hold`). `blk/` (M7, M11 #655): `virtio_blk.rs` the
   virtio-blk driver (`DRIVER`, `VirtioBlkDevice`: a `lumen_bcache::BlockDevice` over one queue and its
-  MSI-X vector) and each device's `BlockCache` (`devices`: the bound entries; `device`: one's driver;
+  MSI-X vector) and each device's `BlockCache<Arc<dyn BlockDevice>>` (`devices`: the bound entries; `device`: one's driver;
+  `replace_cache` swaps in the `SnapDevice`-backed cache at mount;
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
-  `LatchedCache`, #349); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
-  `flush`, straight to the device, past its cache). `rng.rs`: randomness: `rng::fill`, `u64`, `below`,
+  `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and
+  `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
+  `flush`, straight to the device, past its cache; `set_write_protected` makes `blk write` refuse snapshot stores and their snapshotted base). `rng.rs`: randomness: `rng::fill`, `u64`, `below`,
   `sources`, `stats` (the shell's `random`, rhai's `random()`),
   `is_seeded`, `poll_seeded`, `SEED_WAIT` and `mix_seed` (seeding wait queue for devfs, #547), RDRAND and
   the virtio-rng driver (its own queue, one deadline per request, dropped
   on a failed request) feeding a ChaCha20 pool. `power.rs`: `reboot` and `shutdown` (ACPI S5;
-  the shell's commands sync the filesystems first, `shell/commands.rs`'s `sync_then_announce`, #352);
+  the shell's commands sync the filesystems first, `shell/commands.rs`'s `sync_then_announce`, #352;
+  #655's `CleanShutdownGuard` holds `GateClosed` across reset/S5 after persisting the Open layer map and `clean` mark, clearing `clean` if S5 returns);
   `arch/x86_64/reset.rs` their registers.
   `interrupts.rs`: 8259s masked, local APIC on, I/O APIC inputs masked,
   `route_isa_irq` (MADT overrides, handler registered before unmasking).
@@ -515,12 +523,17 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `sound.rs`: the virtio-sound driver (its `sound` thread owns the device,
   playing `lumen-synth` sources paced by the device), `beep`, `play`,
   `volume` and `sound`.
-  `vfs/` (M7, #253; ARCHITECTURE section 9): `vfs/mod.rs` the kernel's VFS
+  `vfs/` (M7, #253; M11 N1, #655; ARCHITECTURE section 9): `vfs/mod.rs` the kernel's VFS
   tables (`KernelVfsTables`: lumen-vfs's `VfsTables` on `SleepMutex`;
-  `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (the
-  first ext4 virtio-blk volume at `/`, else a tmpfs root; `/tmp`, `/dev`,
+  `KernelLocks`/`KernelLeafLock` and `KernelPollHead`, #374), `init` (recognises snapshot stores by
+  `lumen-snap` magic without formatting, pairs and runs boot recovery via `SnapDevice::open_and_recover`
+  before mounting the first ext4 virtio-blk volume at `/`, mounts a marked base with no matching store
+  read-only, clears `clean` on rw mount, exposes `root_ext4()`, else falls back to tmpfs root; `/tmp`, `/dev`,
   `/dev/pts` (#388), `/dev/shm` (a 1777 tmpfs on `DevId::DEV_SHM`, #433),
-  `/proc` over it), `sync_all` (each distinct filesystem across registered mount namespaces
+  `/proc` over it), `vfs/snap_gate.rs` (per-volume `SnapGate`, `GateGuard`, non-`Clone` `GateClosed`,
+  closer serialization, 10 s `EBUSY` drain timeout, per-thread depth slots on `sched::Thread`,
+  entered by ext4 VFS ops and `try_enter`ed by `user_vm`'s fault path with `FaultResult::Retry` and
+  `write_protect_file_mappings` plus `ext4::reclaim_dirty_pages`; `ext4::TripCause::{Device,StoreFull,Corrupt}`), `sync_all` (each distinct filesystem across registered mount namespaces
   flushing its own inodes once),
   and the `mount`, `sync` and `vfstest` commands (`mount`'s `used`/`limit`:
   a tmpfs mount's quota, through `mounts_with_fs` and `tmpfs::quota_use`,
@@ -1471,6 +1484,20 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   read uncached, `read_uncached`; `stop_writeback`/`thaw` behind the `test-util`
   feature, the ktest kernel's) and `MemBlockDevice` (in memory: injected
   errors, power loss) (host-tested).
+- `crates/lumen-snap` (M11 N1, #655; ARCHITECTURE section 8): `no_std`
+  block-level redirect-on-write snapshot store engine (`crc32c.rs` software
+  RFC 3720 CRC-32C and ext4 superblock checksum; `format.rs` 4 KiB header,
+  A/B 64 KiB layer tables, 4 KiB map pages, trailing audit region (default
+  16 MiB; start and size in the header),
+  32-byte ext4 superblock base marker at `s_reserved` `0x3d8..0x3f8`, paired
+  with `vendor/ext4plus` superblock marker preservation; `store.rs` `SnapEngine`
+  with merged read index, 1-bit-per-block `FreeBitmap` rebuilt at boot, 64-layer
+  and 90% caps, request splitting, in-place Open-layer rewrites, `take_snapshot`,
+  redo-safe `commit_layers`/`commit_with_base_marker`, N1 `schedule_undo`,
+  `mark_clean`/`clear_clean_if_set`, and `open_and_recover`, host-tested with
+  `MemBlockDevice::simulate_power_loss` at every flush boundary). Host tool
+  `tools/mksnapstore.py` (with `--dump`) creates and inspects sparse stores;
+  `kernel/src/shell/snap.rs` owns `snap` (`status`, `list`, `commit`) and `undo`.
 - `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9): the
   M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
   `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
@@ -2014,7 +2041,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (`[patch.crates-io]`, out of the workspace; #313: the htree hash's
   signedness from `s_flags`; #350: the allocators' search bounded to one
   pass over the groups, only `NoSpace` retried shorter, a count/bitmap
-  mismatch reported as its own error).
+  mismatch reported as its own error; #655: `Superblock::set_lumen_snap_marker`
+  preserves the 32-byte base marker at `s_reserved` `0x3d8..0x3f8` across
+  superblock writes before recomputing `s_checksum`, host-tested in
+  `crates/lumen-vfs/tests/ext4plus_snap_marker.rs`).
 - `apps/`: the WASM apps (M5), their own cargo workspace (out of the root
   one; every directory but dot ones a member, named after its crate; output
   in `target-apps/`) for `wasm32-unknown-unknown`, `no_std`
@@ -2040,7 +2070,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `tools/harness/lumen_harness/`: `__init__.py` (`require_image`,
   `require_dev_rootfs`, `require_runtime_rootfs`, `require_heavy_shard` with
   the shared heavy shard-budget method), `qemu.py` (the only place QEMU command lines
-  are built; virtio devices through `Devices`; `press`/`type_text` for keys,
+  are built; virtio devices through `Devices`, including `Devices.snapstore`
+  and `Machine.snapstore_image` kept across boots (#655); `press`/`type_text` for keys,
   `move_pointer`/`click` for the tablet; #453: restricted IPv4 user networking,
   `Devices.services` TCP guest forwards to per-run Unix sockets (`Service`
   port/path tuples), `_user_netdev` shared option builder,

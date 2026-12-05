@@ -47,7 +47,7 @@ from typing import IO, Any, NamedTuple, Self
 
 from PIL import Image
 
-from . import BUILD_DIR
+from . import BUILD_DIR, REPO_ROOT
 from .qmp import QmpClient, QmpError, button_args, pointer_move_args, qcodes_for
 
 # isa-debug-exit: QEMU exits with (code << 1) | 1. Must match kernel qemu.rs.
@@ -260,6 +260,8 @@ class QemuOptions:
     blk_image: Path | None = None
     # Attach `blk_image` read-only (`readonly=on`).
     blk_readonly: bool = False
+    # Second virtio-blk drive carrying the M11 snapshot store (kept across boots).
+    snapstore_image: Path | None = None
     # virtio-net on user networking: guest TCP port -> host port forwarded
     # from the host's 127.0.0.1. None: no virtio-net; {}: no forwards.
     net_forwards: dict[int, int] | None = None
@@ -290,6 +292,7 @@ DEVICE_IDS = {
     "rng": "lumen-rng",
     "sound": "lumen-sound",
     "blk": "lumen-blk",
+    "snapstore": "lumen-snapstore",
     "net": "lumen-nic",
     "share": "lumen-9p",
 }
@@ -412,6 +415,11 @@ def device_args(o: QemuOptions) -> list[str]:
             "-drive", f"if=none,id=lumen-disk,format=raw,file={_opt(o.blk_image)}{ro}",
             "-device", f"virtio-blk-pci,id={ids['blk']},drive=lumen-disk",
         ]  # fmt: skip
+    if o.snapstore_image:
+        args += [
+            "-drive", f"if=none,id=lumen-snapstore-disk,format=raw,file={_opt(o.snapstore_image)}",
+            "-device", f"virtio-blk-pci,id={ids['snapstore']},drive=lumen-snapstore-disk",
+        ]  # fmt: skip
     if o.net_forwards is not None:
         # `romfile=` (empty): no iPXE option ROM is loaded; nothing here boots
         # from the network.
@@ -468,6 +476,11 @@ class Devices:
     blk_image: Path | None = None
     # Attach the virtio-blk drive read-only (`readonly=on`); needs `blk_mib` or `blk_image`.
     blk_readonly: bool = False
+    # Second virtio-blk drive holding the snapshot store: `True` uses
+    # `Machine.artifacts / "snapstore.img"` (created if absent), a `Path` uses
+    # that path (kept across boots, initialized via `tools/mksnapstore.py` on
+    # first start if absent).
+    snapstore: Path | bool | None = None
     # virtio-net on user networking (implied by forward or services).
     net: bool = False
     # Guest TCP ports reachable from the host, each on a free host port.
@@ -487,6 +500,16 @@ class Devices:
             raise ValueError(f"blk_mib={self.blk_mib!r}: expected a whole number of MiB above 0")
         if self.blk_image is not None:
             object.__setattr__(self, "blk_image", Path(self.blk_image).absolute())
+        if self.snapstore is False:
+            object.__setattr__(self, "snapstore", None)
+        elif self.snapstore is not None and self.snapstore is not True:
+            object.__setattr__(self, "snapstore", Path(self.snapstore).absolute())
+        if (
+            isinstance(self.snapstore, Path)
+            and self.blk_image is not None
+            and self.snapstore.resolve() == self.blk_image.resolve()
+        ):
+            raise ValueError("snapstore and blk_image must be distinct image paths")
         if self.blk_readonly and not self.wants_blk:
             raise ValueError("blk_readonly requires blk_mib or blk_image")
         if self.rng_rate is not None:
@@ -541,6 +564,7 @@ class Devices:
             rng=True,
             sound=True,
             blk_mib=16,
+            snapstore=True,
             net=True,
             forward=(80,),
             share=True,
@@ -767,6 +791,15 @@ class Machine:
         return self.artifacts / "disk.img"
 
     @property
+    def snapstore_image(self) -> Path:
+        """The snapshot store's raw image (`Devices.snapstore`)."""
+        if self._devices.snapstore is None:
+            raise AttributeError("no snapshot store: boot with Devices(snapstore=...)")
+        if self._devices.snapstore is True:
+            return self.artifacts / "snapstore.img"
+        return self._devices.snapstore
+
+    @property
     def share_dir(self) -> Path:
         """The host folder virtio-9p shares."""
         if not self._devices.share:
@@ -784,6 +817,15 @@ class Machine:
         if self._devices.blk_mib is not None:
             with open(self.blk_image, "wb") as disk:
                 disk.truncate(self._devices.blk_mib << 20)
+        if self._devices.snapstore is not None and not self.snapstore_image.exists():
+            subprocess.run(
+                [
+                    sys.executable,
+                    str(REPO_ROOT / "tools/mksnapstore.py"),
+                    str(self.snapstore_image),
+                ],
+                check=True,
+            )
         if self._devices.share:
             self.share_dir.mkdir(exist_ok=True)
         self._launch()
@@ -910,6 +952,7 @@ class Machine:
             sound_wav=self.wav_path if d.sound else None,
             blk_image=self.blk_image if d.wants_blk else None,
             blk_readonly=d.blk_readonly,
+            snapstore_image=self.snapstore_image if d.snapstore is not None else None,
             net_forwards=dict(self.forwards) if d.wants_net else None,
             share_dir=self.share_dir if d.share else None,
             extra=self.extra_args,

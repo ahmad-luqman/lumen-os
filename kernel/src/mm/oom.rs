@@ -222,7 +222,7 @@ pub enum Recovered {
 
 fn dying(space: &AddressSpace) -> bool {
     space.oom.is_victim()
-        || sched::with_current(|t| t.fatal_pending()).unwrap_or(false)
+        || sched::current_fatal_pending()
         || process::try_current_thread().is_some_and(|t| t.is_exiting() || t.process().oom_exiting())
 }
 
@@ -254,12 +254,21 @@ fn failure_scope(space: &AddressSpace, fault: FaultResult, free: usize) -> Scope
 }
 
 fn retry(space: &AddressSpace, addr: u64, error_code: u64, growth: StackGrowth) -> Result<Recovered, Scope> {
-    match space.handle_page_fault_with(addr, error_code, growth) {
-        FaultResult::Resolved(_) => Ok(Recovered::Resolved),
-        FaultResult::Invalid => Ok(Recovered::Failed(FaultFailure::Invalid)),
-        FaultResult::BusError => Ok(Recovered::Failed(FaultFailure::Bus)),
-        failure @ (FaultResult::OutOfMemory | FaultResult::BudgetExceeded) => {
-            Err(failure_scope(space, failure, super::frame::free_frames()))
+    // Separate from `handle_page_fault_retrying` because OOM retry checks
+    // `dying(space)` (victim/exiting state too, not only `current_fatal_pending`).
+    loop {
+        match space.handle_page_fault_with(addr, error_code, growth) {
+            FaultResult::Resolved(_) => return Ok(Recovered::Resolved),
+            FaultResult::Retry => {
+                if dying(space) {
+                    return Ok(Recovered::Dying);
+                }
+            }
+            FaultResult::Invalid => return Ok(Recovered::Failed(FaultFailure::Invalid)),
+            FaultResult::BusError => return Ok(Recovered::Failed(FaultFailure::Bus)),
+            failure @ (FaultResult::OutOfMemory | FaultResult::BudgetExceeded) => {
+                return Err(failure_scope(space, failure, super::frame::free_frames()));
+            }
         }
     }
 }
