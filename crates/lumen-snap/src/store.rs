@@ -1,5 +1,5 @@
 //! Snapshot store engine: redirect-on-write layers, merged index, free-block
-//! bitmap, A/B table updates, commit, N1 undo, clean mark, and boot recovery.
+//! bitmap, A/B table updates, commit, live undo, clean mark, and boot recovery.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
@@ -33,6 +33,8 @@ pub enum SnapError {
     NoSnapshots,
     /// Requested snapshot id does not exist.
     NotFound,
+    /// Out of memory while pre-allocating buffers before a commit point.
+    NoMem,
     /// On-disk format or encoding invariant error.
     Format(FormatError),
 }
@@ -61,6 +63,7 @@ impl fmt::Display for SnapError {
             Self::ReadOnly => f.write_str("snapshot volume is read-only"),
             Self::NoSnapshots => f.write_str("no snapshots exist"),
             Self::NotFound => f.write_str("snapshot not found"),
+            Self::NoMem => f.write_str("out of memory (ENOMEM)"),
             Self::Format(e) => write!(f, "snapshot format error: {e:?}"),
         }
     }
@@ -133,7 +136,7 @@ pub enum RecoveryReport {
     CorruptMapDropped { snapshot_id: u32, dropped_layers: usize },
 }
 
-/// Target for N1's next-boot undo (`undo`, `undo all`, `undo N`).
+/// Target for live `undo` (`undo`, `undo all`, `undo N`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UndoTarget {
     /// Revert to the latest snapshot (current Open layer's snapshot).
@@ -142,6 +145,38 @@ pub enum UndoTarget {
     First,
     /// Revert to the specific snapshot id `N`.
     Id(u32),
+}
+
+/// Summary returned by a completed live `undo` (M11 N2, #658).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UndoReport {
+    /// Snapshot id the volume reverted to (reopened as the empty Open layer).
+    pub target_id: u32,
+    /// Number of layers strictly above `target_id` that were dropped.
+    pub dropped_layers: usize,
+    /// Total store pool blocks freed (dropped layers' data + map pages and
+    /// target layer's cleared data + map pages).
+    pub freed_blocks: u64,
+}
+
+/// Pre-allocated buffers for live `undo` (M11 N2, #658) so steps 4 and 5
+/// perform zero heap allocations after the commit point.
+pub struct PreparedUndo {
+    target_idx: usize,
+    target_id: u32,
+    dropped_layers: usize,
+    commit_table: LayerTable,
+    commit_encoded: Vec<u8>,
+    final_table: LayerTable,
+    final_encoded: Vec<u8>,
+    new_merged_index: BTreeMap<u64, (u32, u64)>,
+}
+
+impl PreparedUndo {
+    /// Target snapshot id resolved during preparation.
+    pub const fn target_id(&self) -> u32 {
+        self.target_id
+    }
 }
 
 /// Summary returned by a completed commit.
@@ -193,14 +228,21 @@ struct FreeBitmap {
 impl FreeBitmap {
     fn new_all_free(pool_start: u64, pool_len: u64) -> Self {
         let word_count = (pool_len as usize).div_ceil(64);
-        let mut words = vec![!0u64; word_count];
-        let rem = (pool_len % 64) as u32;
+        let mut bm = Self { pool_start, pool_len, free_count: pool_len, hint_word: 0, words: vec![!0u64; word_count] };
+        bm.reset_all_free();
+        bm
+    }
+
+    fn reset_all_free(&mut self) {
+        self.words.fill(!0u64);
+        let rem = (self.pool_len % 64) as u32;
         if rem != 0
-            && let Some(last) = words.last_mut()
+            && let Some(last) = self.words.last_mut()
         {
             *last = (1u64 << rem) - 1;
         }
-        Self { pool_start, pool_len, free_count: pool_len, hint_word: 0, words }
+        self.free_count = self.pool_len;
+        self.hint_word = 0;
     }
 
     fn locate(&self, block: u64) -> Option<(usize, u64)> {
@@ -696,30 +738,110 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         Ok(report)
     }
 
-    /// N1 next-boot undo: record `undo_target` durably in the layer table and
-    /// return the target snapshot id.
-    pub fn schedule_undo(&mut self, target: UndoTarget) -> Result<u32, SnapError> {
-        if self.table.undo_target.is_some() || self.is_committing() {
+    /// Validate `target` and pre-allocate every buffer needed by live `undo`
+    /// steps 4 and 5 (commit table, final table, both 64 KiB encoded copies,
+    /// and the post-undo merged read index) before the commit point (M11 N2, #658).
+    ///
+    /// Performs no device I/O and mutates no engine state.
+    pub fn prepare_live_undo(&self, target: UndoTarget) -> Result<PreparedUndo, SnapError> {
+        if self.table.undo_target.is_some() || self.is_committing() || self.base_info.read_only {
             return Err(SnapError::ReadOnly);
         }
         if self.table.layers.is_empty() {
             return Err(SnapError::NoSnapshots);
         }
-        let target_id = match target {
-            UndoTarget::Latest => self.table.layers.last().expect("non-empty").id,
-            UndoTarget::First => self.table.layers.first().expect("non-empty").id,
-            UndoTarget::Id(id) => {
-                if !self.table.layers.iter().any(|l| l.id == id) {
-                    return Err(SnapError::NotFound);
-                }
-                id
-            }
+        let target_idx = match target {
+            UndoTarget::Latest => self.table.layers.len() - 1,
+            UndoTarget::First => 0,
+            UndoTarget::Id(id) => self.table.layers.iter().position(|l| l.id == id).ok_or(SnapError::NotFound)?,
         };
-        let mut next = self.table.clone();
-        next.undo_target = Some(target_id);
-        next.clean = false;
-        self.publish(next)?;
-        Ok(target_id)
+        let target_id = self.table.layers[target_idx].id;
+        let dropped_layers = self.table.layers.len() - 1 - target_idx;
+
+        let mut commit_encoded = Vec::new();
+        commit_encoded.try_reserve_exact(TABLE_BYTES).map_err(|_| SnapError::NoMem)?;
+        commit_encoded.resize(TABLE_BYTES, 0);
+
+        let mut final_encoded = Vec::new();
+        final_encoded.try_reserve_exact(TABLE_BYTES).map_err(|_| SnapError::NoMem)?;
+        final_encoded.resize(TABLE_BYTES, 0);
+
+        let mut commit_table = self.table.clone();
+        commit_table.seq = self.table.seq.wrapping_add(1);
+        commit_table.clean = false;
+        commit_table.undo_target = Some(target_id);
+        for layer in &mut commit_table.layers[target_idx + 1..] {
+            layer.state = LayerState::Dropping;
+        }
+        commit_table.encode_into(&mut commit_encoded)?;
+
+        let mut final_table = commit_table.clone();
+        final_table.truncate_to_open(target_idx);
+        final_table.seq = self.table.seq.wrapping_add(2);
+        final_table.encode_into(&mut final_encoded)?;
+
+        // Build the post-undo merged index from the immutable sealed layers
+        // strictly below `target_idx` so step 5 performs zero allocations.
+        let new_merged_index = merge_layer_maps(&self.table.layers[..target_idx], &self.sealed_maps, None);
+
+        Ok(PreparedUndo {
+            target_idx,
+            target_id,
+            dropped_layers,
+            commit_table,
+            commit_encoded,
+            final_table,
+            final_encoded,
+            new_merged_index,
+        })
+    }
+
+    /// Execute live `undo` steps 4 and 5 using pre-allocated buffers from
+    /// [`Self::prepare_live_undo`] (M11 N2, #658).
+    ///
+    /// - **Step 4 (commit point):** writes the `Dropping` + `undo_target: N`
+    ///   table to the alternate A/B slot and flushes `store`. A crash after
+    ///   this flush is finished identically by boot recovery.
+    /// - **Step 5 (free):** writes the final table (layers above N dropped,
+    ///   layer N reopened empty, `undo_target` cleared) and flushes `store`,
+    ///   then frees store blocks and installs the rebuilt merged index in
+    ///   memory with zero heap allocations.
+    pub fn execute_live_undo(&mut self, prepared: PreparedUndo) -> Result<UndoReport, SnapError> {
+        if self.table.undo_target.is_some() || self.is_committing() || self.base_info.read_only {
+            return Err(SnapError::ReadOnly);
+        }
+
+        // Step 4: commit point (`Dropping` + `undo_target: N`, durable).
+        let commit_slot = self.active_slot.other();
+        self.store.write_sectors(self.header.table_block(commit_slot) * SECTORS_PER_BLOCK, &prepared.commit_encoded)?;
+        self.store.flush()?;
+        self.table = prepared.commit_table;
+        self.active_slot = commit_slot;
+
+        // Step 5: write final table (`undo_target` cleared, layers above N dropped),
+        // flush, then release store blocks and install rebuilt merged index in memory.
+        let final_slot = self.active_slot.other();
+        self.store.write_sectors(self.header.table_block(final_slot) * SECTORS_PER_BLOCK, &prepared.final_encoded)?;
+        self.store.flush()?;
+
+        let used_before = self.free_blocks.used_count();
+        self.table = prepared.final_table;
+        self.active_slot = final_slot;
+        let keep_sealed = &self.table.layers[..prepared.target_idx];
+        self.sealed_maps.retain(|id, _| keep_sealed.iter().any(|l| l.id == *id));
+        self.open_map.clear();
+        self.merged_index = prepared.new_merged_index;
+        self.rebuild_free_pool_in_place();
+        let freed_blocks = used_before.saturating_sub(self.free_blocks.used_count());
+
+        Ok(UndoReport { target_id: prepared.target_id, dropped_layers: prepared.dropped_layers, freed_blocks })
+    }
+
+    /// Convenience wrapper running [`Self::prepare_live_undo`] followed by
+    /// [`Self::execute_live_undo`] (M11 N2, #658).
+    pub fn live_undo(&mut self, target: UndoTarget) -> Result<UndoReport, SnapError> {
+        let prepared = self.prepare_live_undo(target)?;
+        self.execute_live_undo(prepared)
     }
 
     /// Read sectors from the logical volume, splitting multi-block and
@@ -891,26 +1013,31 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         }
     }
 
-    /// Rebuild `merged_index` and `free_blocks` from `self.table`, `self.sealed_maps`,
-    /// and `self.open_map`.
-    fn rebuild_index_and_free_pool(&mut self) {
-        let mut free = FreeBitmap::new_all_free(self.header.data_start_block, self.header.pool_blocks());
+    /// Rebuild `free_blocks` in place (zero heap allocation) from `self.table`,
+    /// `self.sealed_maps`, and `self.open_map`.
+    fn rebuild_free_pool_in_place(&mut self) {
+        self.free_blocks.reset_all_free();
         for layer in &self.table.layers {
             for &map_blk in &layer.map_pages {
-                free.mark_used(map_blk);
+                self.free_blocks.mark_used(map_blk);
             }
             if layer.state == LayerState::Open {
                 for &store_blk in self.open_map.values() {
-                    free.mark_used(store_blk);
+                    self.free_blocks.mark_used(store_blk);
                 }
             } else if let Some(map) = self.sealed_maps.get(&layer.id) {
                 for &store_blk in map.values() {
-                    free.mark_used(store_blk);
+                    self.free_blocks.mark_used(store_blk);
                 }
             }
         }
+    }
+
+    /// Rebuild `merged_index` and `free_blocks` from `self.table`, `self.sealed_maps`,
+    /// and `self.open_map`.
+    fn rebuild_index_and_free_pool(&mut self) {
         self.merged_index = merge_layer_maps(&self.table.layers, &self.sealed_maps, Some(&self.open_map));
-        self.free_blocks = free;
+        self.rebuild_free_pool_in_place();
     }
 }
 

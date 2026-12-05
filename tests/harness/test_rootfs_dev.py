@@ -2899,6 +2899,7 @@ M11_PROGRAMS = {
     "m11_cred": "tools/linux-m11/m11_cred.c",
     "m11_escape": "tools/linux-m11/m11_escape.c",
     "m11_xray": "tools/linux-m11/m11_xray.c",
+    "m11_undo": "tools/linux-m11/m11_undo.c",
 }
 
 

@@ -204,6 +204,8 @@ struct Ext4Inner {
     reader: Box<dyn Ext4Read>,
     /// Optional writer providing write access to the underlying storage.
     writer: Option<Box<dyn Ext4Write>>,
+    /// Lumen (#658): per-volume 32-bit `i_generation` counter for new inodes.
+    next_generation: core::sync::atomic::AtomicU32,
 }
 
 /// Read-only access to an [ext4] filesystem.
@@ -257,6 +259,8 @@ impl Ext4 {
             // Initialize with an empty journal, because loading the
             // journal requires a valid `Ext4` object.
             journal: Journal::empty(),
+            // Lumen (#658): start non-zero so unseeded instances still emit unique generations.
+            next_generation: core::sync::atomic::AtomicU32::new(1),
         }));
 
         // Load the actual journal, if present.
@@ -301,6 +305,35 @@ impl Ext4 {
     #[must_use]
     pub fn uuid(&self) -> Uuid {
         self.0.superblock.uuid()
+    }
+
+    /// Lumen (#658): seed the per-volume `i_generation` counter used when
+    /// allocating new inodes (e.g. from the kernel RNG at mount).
+    pub fn seed_generation(&self, seed: u32) {
+        self.0
+            .next_generation
+            .store(seed, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Lumen (#658): read the current per-volume `i_generation` counter value.
+    #[must_use]
+    pub fn current_generation(&self) -> u32 {
+        self.0
+            .next_generation
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Lumen (#658): allocate the next non-zero `i_generation` for a new inode.
+    pub(crate) fn next_generation(&self) -> u32 {
+        loop {
+            let generation = self
+                .0
+                .next_generation
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if generation != 0 {
+                return generation;
+            }
+        }
     }
 
     /// Return true if the filesystem has metadata checksums enabled,

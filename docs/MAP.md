@@ -407,7 +407,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `replace_cache` swaps in the `SnapDevice`-backed cache at mount;
   a `BlkEntry`'s cache only through `stats` and `into_cache`, which `vfs::init` mounts behind ext4's
   `LatchedCache`, #349); `snap.rs` (`SnapDevice`, Lock 7a `SleepMutex<SnapEngine<...>>` between `BlockCache` and
-  `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
+  `VirtioBlkDevice`, `store_full` flag for `TripCause::StoreFull`, #658 `prepare_live_undo`/`execute_live_undo`/`clear_store_full`); `mod.rs` the `blk` command (the devices; `read`/`write` by sector and
   `flush`, straight to the device, past its cache; `set_write_protected` makes `blk write` refuse snapshot stores and their snapshotted base). `rng.rs`: randomness: `rng::fill`, `u64`, `below`,
   `sources`, `stats` (the shell's `random`, rhai's `random()`),
   `is_seeded`, `poll_seeded`, `SEED_WAIT` and `mix_seed` (seeding wait queue for devfs, #547), RDRAND and
@@ -1458,10 +1458,12 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   failed device write or flush, kept for good); `Writeback` running, stopped
   (`stop_writeback_on_failure`: at the first failure) or frozen (`freeze`:
   writes into the cache refused too), a read miss with no clean slot then
-  read uncached, `read_uncached`; `stop_writeback`/`thaw` behind the `test-util`
+  read uncached, `read_uncached`; #658: `invalidate_all` discards clean and
+  dirty slots without writeback or allocation and `resume_writeback` re-arms
+  writeback after a `StoreFull` live undo reset; `stop_writeback`/`thaw` behind the `test-util`
   feature, the ktest kernel's) and `MemBlockDevice` (in memory: injected
   errors, power loss) (host-tested).
-- `crates/lumen-snap` (M11 N1, #655; ARCHITECTURE section 8): `no_std`
+- `crates/lumen-snap` (M11 N1, #655; N2, #658; ARCHITECTURE section 8): `no_std`
   block-level redirect-on-write snapshot store engine (`crc32c.rs` software
   RFC 3720 CRC-32C and ext4 superblock checksum; `format.rs` 4 KiB header,
   A/B 64 KiB layer tables, 4 KiB map pages, trailing audit region (default
@@ -1470,15 +1472,24 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   with `vendor/ext4plus` superblock marker preservation; `store.rs` `SnapEngine`
   with merged read index, 1-bit-per-block `FreeBitmap` rebuilt at boot, 64-layer
   and 90% caps, request splitting, in-place Open-layer rewrites, `take_snapshot`,
-  redo-safe `commit_layers`/`commit_with_base_marker`, N1 `schedule_undo`,
-  `mark_clean`/`clear_clean_if_set`, and `open_and_recover`, host-tested with
+  redo-safe `commit_layers`/`commit_with_base_marker`, N2 pre-allocated live undo
+  (`prepare_live_undo`/`execute_live_undo`/`live_undo`, `UndoReport`, `PreparedUndo`),
+  `mark_clean`/`clear_clean_if_set`, and `open_and_recover` (including `Dropping`
+  boot recovery), host-tested with
   `MemBlockDevice::simulate_power_loss` at every flush boundary). Host tool
   `tools/mksnapstore.py` (with `--dump`) creates and inspects sparse stores;
-  `kernel/src/shell/snap.rs` owns `snap` (`status`, `list`, `commit`) and `undo`.
+  `kernel/src/shell/snap.rs` owns `snap` (`status`, `list`, `commit`) and live `undo`
+  (`Ext4FileSystem::live_undo` in `vfs/ext4.rs`, `PageCache::discard_all` in
+  `vfs/page_cache.rs`, leaf-selective `invalidate_file_cache_mappings` in
+  `mm/user_vm.rs`, and `prepare_stale_detach`/`detach_stale_mounts_with` in
+  `vfs/namespace.rs`).
 - `crates/lumen-vfs`: the POSIX VFS core (M7, ARCHITECTURE section 9): the
   M11 S2 host mount model (#656) lives in `namespace.rs`: `Mount`/`MountId`,
   `MntNamespace`/`MountTree`, private `Path` pairs, mount write guards,
-  bind/recursive-bind, namespace copy, remount, detach and pivot topology.
+  bind/recursive-bind, namespace copy, remount, detach and pivot topology
+  (#658: `VfsError::Stale`/`ESTALE`, `VfsInode::is_stale`, zero-alloc
+  `DentryCache::invalidate_fs`/`InodeCache::evict_fs_into`/`VfsTables::invalidate_fs_caches_with`,
+  `MntNamespace::detach_stale_mounts_with`, and stale cwd `ENOENT` in `namespace/resolve.rs`).
   `MountUse` counts real users independently of topology snapshots;
   `Path::want_write` is the common filesystem/mount write gate. `RenameGuard`
   and `retry_mount_change` cover cross-filesystem ancestry races with bounded
@@ -2014,7 +2025,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   mismatch reported as its own error; #655: `Superblock::set_lumen_snap_marker`
   preserves the 32-byte base marker at `s_reserved` `0x3d8..0x3f8` across
   superblock writes before recomputing `s_checksum`, host-tested in
-  `crates/lumen-vfs/tests/ext4plus_snap_marker.rs`).
+  `crates/lumen-vfs/tests/ext4plus_snap_marker.rs`; #658: per-volume
+  `AtomicU32` `next_generation` seeded at mount assigns unique non-zero
+  `i_generation` on `Inode::create` across free and reallocation, host-tested
+  in `crates/lumen-vfs/tests/ext4plus_inode_generation.rs`).
 - `apps/`: the WASM apps (M5), their own cargo workspace (out of the root
   one; every directory but dot ones a member, named after its crate; output
   in `target-apps/`) for `wasm32-unknown-unknown`, `no_std`
@@ -2515,7 +2529,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   filtering and `AF_UNSPEC` disconnect with auto-bound port release,
   65507/65487/1472 and `SO_SNDBUF` `EMSGSIZE`, ephemeral ports, non-blocking
   `recvmsg`/`poll`, and child send-then-exit delivery).
-- `tools/linux-m11/` (#652, #653, #654, #656): M11 test probes staged in
+- `tools/linux-m11/` (#652, #653, #654, #656, #658): M11 test probes staged in
   `alpine-rootfs.ext4` and `alpine-dev.ext4`: `m11_winch` (Rust, built with
   `$(MUSL_EXE)`) prints `W <n> <rows> <cols>` for foreground SIGWINCH/PTY
   resize. The static musl C probes use `zig cc`: `m11_cred` checks credentials,
@@ -2526,7 +2540,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the noexec-root scenario runs `m11_cred`;
   `m11_xray` (`-pthread`) exercises 1000 `getppid`, 64 anon faults, 32 child
   CoW faults, and a futex wait/wake handshake for X-ray's Linux workload
-  scenario. `test_sandbox.py` drives the credential and escape probes.
+  scenario; `m11_undo` (#658) parks across live `undo` holding a pre-snapshot
+  file and a post-snapshot file open and mapped, verifying pre-snapshot bytes
+  on refresh and `ESTALE`/`SIGBUS` on the stale file. `test_sandbox.py` drives
+  the credential and escape probes and `test_fs.py` drives `m11_undo`.
 - `tests/scenarios/`: QEMU tests, incl. `test_net.py` (M9 networking,
   sockets, `AF_UNIX`, UDP, ICMP and stress; B0 skeleton #471, B2
   `test_virtio_net_frames` #473, B4/C3 `test_dhcp_dns_and_loopback` #475/#480,

@@ -260,10 +260,12 @@ impl Inode {
         ext4: &Ext4,
     ) -> Result<Self, Ext4Error> {
         let inode_data = vec![0; usize::from(ext4.0.superblock.inode_size())];
+        // Lumen (#658): assign a unique non-zero per-volume `i_generation`.
+        let i_generation = ext4.next_generation();
         let mut checksum_base =
             Checksum::with_seed(ext4.0.superblock.checksum_seed());
         checksum_base.update_u32_le(index.get());
-        checksum_base.update_u32_le(0); // i_generation is zero for new inodes
+        checksum_base.update_u32_le(i_generation);
 
         let mut inode = Self {
             index,
@@ -271,6 +273,9 @@ impl Inode {
             inode_data,
             checksum_base,
         };
+
+        // Lumen (#658): write `i_generation` into on-disk inode offset 0x64.
+        write_u32le(&mut inode.inode_data, 0x64, i_generation);
 
         inode.set_mode(inode_creation_data.mode)?;
         inode.set_uid(inode_creation_data.uid);
@@ -758,6 +763,12 @@ impl Inode {
     /// Set the inode's links count.
     pub fn set_links_count(&mut self, links_count: u16) {
         write_u16le(&mut self.inode_data, 0x1a, links_count);
+    }
+
+    /// Lumen (#658): get the inode's `i_generation` (offset 0x64).
+    #[must_use]
+    pub fn generation(&self) -> u32 {
+        read_u32le(&self.inode_data, 0x64)
     }
 
     /// Get the inode's metadata.

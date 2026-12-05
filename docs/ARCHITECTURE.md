@@ -14470,7 +14470,10 @@ charges with atomics and drops retired snapshots after both guards.
     `Mappers` list, so the write-protect pass never takes its Lock 1; the fault
     path try-enters under Lock 1, and on a closed gate drops it, waits and
     returns `FaultResult::Retry`; dirty reclaim try-enters and skips dirty
-    pages while closed), and its closer waits with no lock held
+    pages while closed), and its closer waits with no lock held; live `undo`
+    (N2, #658) closes the gate, unmaps page-cache leaves via Lock 1 per address
+    space without holding Lock 1 into VFS, then takes Locks 3–9 one step at a
+    time (including detaching stale mounts across `MNT_NAMESPACES`)
  8. BlockDevice request lock (SleepMutex)
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):
     MntNamespace::tree -> DentryCache -> InodeCache (M11 S2, #656;

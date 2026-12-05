@@ -15,8 +15,7 @@ from lumen_harness.klog import (
     SNAP_COMMITTED_INFO,
     SNAP_CRASH_RECOVERY_WARN,
     SNAP_TAKEN_INFO,
-    SNAP_UNDO_COMPLETED_INFO,
-    SNAP_UNDO_PENDING_INFO,
+    SNAP_UNDO_INFO,
     unexpected_warnings,
 )
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
@@ -783,8 +782,8 @@ def test_flock_and_atomic_rename(boot, tmp_path):
 
 
 def test_snapshot_survives_crash_and_commit(boot, tmp_path):
-    """M11 N1 (#655): snapshot store, crash recovery, clean shutdown mark,
-    next-boot undo, and commit on the root ext4 volume.
+    """M11 N1 (#655) / N2 (#658): snapshot store, crash recovery, clean shutdown
+    mark, live undo, and commit on the root ext4 volume.
 
     - Boot 1: write pre-snapshot file, `snap baseline`, write+fsync into Open
       layer, verify `blk write` refusals, hard-crash via QMP `quit`, then run
@@ -792,13 +791,11 @@ def test_snapshot_survives_crash_and_commit(boot, tmp_path):
     - Boot 2: verify crash recovery emptied Open back to snapshot 1; write into
       Open, run `reboot` and verify clean attach kept the write, then write
       again and run clean `shutdown` (persisting the Open map + clean mark).
-    - Boot 3: verify clean attach kept the write; write without fsync, run
-      `undo`, confirm `sync` emits no ERROR and writes/snap/commit/undo refuse
-      with EROFS, shut down cleanly, and assert the base image hash is still
-      byte-for-byte identical.
-    - Boot 4: verify boot recovery completed undo back to snapshot 1; write,
-      run `snap commit`, verify 0 layers and cleared marker, shut down cleanly,
-      and verify `e2fsck -fn` and `debugfs` on the base image.
+    - Boot 3: verify clean attach kept the write; write without fsync, run live
+      `undo`, confirm snapshot 1 is restored immediately without reboot, the
+      base image hash is still identical, and the volume remains writable; then
+      write, run `snap commit`, verify 0 layers and cleared marker, shut down
+      cleanly, and verify `e2fsck -fn` and `debugfs` on the base image.
     """
     disk = copy_rootfs(tmp_path)
     store = tmp_path / "snapstore.img"
@@ -867,50 +864,189 @@ def test_snapshot_survives_crash_and_commit(boot, tmp_path):
     assert run(m2, "vfstest write /snap_note.txt clean-shutdown-kept") == "wrote 19\n"
     clean_shutdown(m2)
 
-    # Boot 3: clean attach preserves the Open layer across shutdown; then test N1 undo.
+    # Boot 3: clean attach preserves the Open layer across shutdown; live `undo`
+    # restores snapshot 1 immediately without reboot, then commit folds into base.
     m3 = shell(boot, devices=devs)
     assert_quiet_boot(m3.output)
     assert re.search(SNAP_CLEAN_ATTACHED_INFO, m3.output, re.MULTILINE), m3.output
     assert run(m3, "vfstest cat /snap_note.txt").strip() == "clean-shutdown-kept"
 
-    # Dirty a page without fsync, schedule undo, then `sync` must NOT trip a Device ERROR.
+    # Dirty a page without fsync, run live `undo`, and verify immediate rollback.
     assert run(m3, "vfstest write /snap_note.txt undo-discarded") == "wrote 14\n"
     undo_start = len(m3.output)
     undo_out = run(m3, "undo")
-    assert "undo: undo to snapshot 1 takes effect at the next boot" in undo_out, undo_out
-    assert re.search(SNAP_UNDO_PENDING_INFO, m3.output[undo_start:], re.MULTILINE), m3.output
-    sync_start = len(m3.output)
-    run(m3, "sync")
-    assert "ERROR" not in m3.output[sync_start:], m3.output[sync_start:]
-
-    # While undo is pending, snap/commit/undo and filesystem writes refuse with EROFS.
-    assert "EROFS" in run(m3, "snap blocked")
-    assert "EROFS" in run(m3, "snap commit")
-    assert "EROFS" in run(m3, "undo")
-    assert "RoFs" in run(m3, "vfstest write /snap_note.txt nope")
-    clean_shutdown(m3)
+    assert "undo: restored snapshot 1" in undo_out, undo_out
+    assert re.search(SNAP_UNDO_INFO, m3.output[undo_start:], re.MULTILINE), m3.output[undo_start:]
+    assert run(m3, "vfstest cat /snap_note.txt").strip() == "before-snapshot"
 
     # Base image must remain byte-for-byte identical while snapshot layers exist.
     assert hashlib.sha256(disk.read_bytes()).hexdigest() == base_hash
 
-    # Boot 4: undo took effect back to snapshot 1; write, commit, and verify base.
-    m4 = shell(boot, devices=devs)
-    assert_quiet_boot(m4.output)
-    assert re.search(SNAP_UNDO_COMPLETED_INFO, m4.output, re.MULTILINE), m4.output
-    assert run(m4, "vfstest cat /snap_note.txt").strip() == "before-snapshot"
+    # Volume stays writable after live undo; write, commit, and verify base.
+    assert run(m3, "vfstest write /snap_note.txt after-commit-kept") == "wrote 17\n"
+    assert run(m3, "vfstest fsync /snap_note.txt") == "fsync: ok\n"
 
-    assert run(m4, "vfstest write /snap_note.txt after-commit-kept") == "wrote 17\n"
-    assert run(m4, "vfstest fsync /snap_note.txt") == "fsync: ok\n"
-
-    commit_out = run(m4, "snap commit")
+    commit_out = run(m3, "snap commit")
     assert re.search(r"snap: committed 1 layer\(s\), [1-9]\d* blocks", commit_out), commit_out
-    assert re.search(SNAP_COMMITTED_INFO, m4.output, re.MULTILINE), m4.output
+    assert re.search(SNAP_COMMITTED_INFO, m3.output, re.MULTILINE), m3.output
 
-    status_after = run(m4, "snap status")
+    status_after = run(m3, "snap status")
     assert "layers: 0\n" in status_after, status_after
     assert "open: none\n" in status_after, status_after
     assert "base_marker: clear\n" in status_after, status_after
 
-    clean_shutdown(m4)
+    clean_shutdown(m3)
     e2fsck_check(disk)
     assert debugfs(disk, "cat /snap_note.txt") == "after-commit-kept"
+
+
+def _parse_sha256sum(out: str) -> dict[str, str]:
+    digests = {}
+    for line in out.splitlines():
+        parts = line.split(None, 1)
+        if len(parts) == 2 and re.fullmatch(r"[0-9a-f]{64}", parts[0]):
+            digests[parts[1].strip()] = parts[0]
+    return digests
+
+
+def test_snapshot_restore_exact_on_rootfs(boot, tmp_path):
+    """M11 N2 (#658): live `undo` restores the root ext4 volume byte-for-byte
+    with open/mapped handles across the undo (`m11_undo`), then `snap commit`
+    and clean shutdown leave the base image `e2fsck -fn` clean.
+
+    1. Create pre-snapshot files and record their sha256sum listing from serial.
+    2. Run `snap` and hash the frozen base image file right after `snap` returns.
+    3. Create, modify in place, rename, delete files, and write a large file.
+    4. Start parked probe `m11_undo` holding `a` (modified in place) and `b`
+       (post-snapshot) open and mapped.
+    5. Run live `undo` with nothing in flight.
+    6. Release `m11_undo`: `a` reads pre-snapshot bytes through both mapping and
+       read; `b` returns ESTALE (116) and faults SIGBUS on its mapping.
+    7. Confirm every pre-snapshot file's sha256 matches step 1, post-snapshot
+       files are gone, and the base image hash still equals step 2.
+    8. Run `snap commit`, `shutdown`, and `e2fsck -fn` on the base image.
+    """
+    disk = copy_rootfs(tmp_path)
+    store = tmp_path / "snapstore.img"
+    devs = Devices(blk_image=disk, snapstore=store, rng=True)
+    m = shell(boot, devices=devs)
+    assert_quiet_boot(m.output)
+
+    # Step 1: prepare files that will be modified, renamed, deleted, or kept,
+    # and capture their sha256 listing on serial (not on the undone volume).
+    # Keep every shell command well below the kernel shell's 160-column limit.
+    pre_files = [
+        "/undo_test/a.txt",
+        "/undo_test/rename_src.txt",
+        "/undo_test/delete_me.txt",
+        "/undo_test/keep.txt",
+    ]
+    for cmd in (
+        "mkdir -p /undo_test",
+        "sh -c 'echo pre-snapshot-a-contents > /undo_test/a.txt'",
+        "sh -c 'echo rename-me-contents > /undo_test/rename_src.txt'",
+        "sh -c 'echo delete-me-contents > /undo_test/delete_me.txt'",
+        "sh -c 'echo untouched-contents > /undo_test/keep.txt'",
+    ):
+        res = run_busybox(m, cmd)
+        assert res.status == 0, (cmd, res.raw)
+    assert run(m, "sync", 60) == "sync: ok\n"
+
+    sha_before_run = run_busybox(m, "sh -c 'sha256sum /undo_test/*'")
+    assert sha_before_run.status == 0, sha_before_run.raw
+    sha_before = _parse_sha256sum(sha_before_run.output)
+    assert set(sha_before) == set(pre_files), sha_before_run.raw
+
+    # Step 2: take snapshot 1 and hash the frozen base image immediately.
+    snap_start = len(m.output)
+    snap_out = run(m, "snap baseline", 60)
+    assert "snap: snapshot 1 taken (label baseline)" in snap_out, snap_out
+    assert re.search(SNAP_TAKEN_INFO, m.output[snap_start:], re.MULTILINE), m.output[snap_start:]
+    base_hash = hashlib.sha256(disk.read_bytes()).hexdigest()
+
+    # Step 3: create, modify in place, rename, delete, and write a 512 KiB file,
+    # then sync so post-snapshot blocks actually land in Open layer 1 on disk.
+    for cmd in (
+        "sh -c 'echo post-snapshot-a-modified-longer > /undo_test/a.txt'",
+        "sh -c 'echo post-snapshot-b-contents > /undo_test/b.txt'",
+        "sh -c 'echo post-snapshot-extra > /undo_test/extra.txt'",
+        "mv /undo_test/rename_src.txt /undo_test/rename_dst.txt",
+        "rm /undo_test/delete_me.txt",
+        "dd if=/dev/zero of=/undo_test/large.bin bs=4096 count=128",
+    ):
+        res = run_busybox(m, cmd)
+        assert res.status == 0, (cmd, res.raw)
+    assert run(m, "sync", 60) == "sync: ok\n"
+
+    # Step 4: start parked `m11_undo` holding `a` and `b` open and mapped.
+    park_out = run(
+        m,
+        "linux /usr/local/bin/m11_undo /tmp/m11_undo.ctrl /tmp/m11_undo.res "
+        "/undo_test/a.txt /undo_test/b.txt",
+        60,
+    )
+    assert re.search(r"^ready \d+$", park_out, re.MULTILINE), park_out
+    assert "exit=0" in park_out, park_out
+
+    # Step 5: run live `undo` with nothing in flight.
+    undo_start = len(m.output)
+    undo_out = run(m, "undo", 60)
+    assert "undo: restored snapshot 1" in undo_out, undo_out
+    undo_match = re.search(SNAP_UNDO_INFO, m.output[undo_start:], re.MULTILINE)
+    assert undo_match, m.output[undo_start:]
+    assert undo_match["id"] == "1"
+    assert int(undo_match["layers"]) == 0
+    assert int(undo_match["blocks"]) > 0
+    assert int(undo_match["stale"]) >= 1
+
+    # Step 6: release `m11_undo` and check `a` (refreshed) and `b` (ESTALE + SIGBUS).
+    rel_out = run(
+        m,
+        "linux /usr/local/bin/m11_undo --release /tmp/m11_undo.ctrl /tmp/m11_undo.res",
+        60,
+    )
+    assert "exit=0" in rel_out, rel_out
+    kv = dict(
+        line.split("=", 1)
+        for line in rel_out.splitlines()
+        if "=" in line and not line.startswith("linux:")
+    )
+    assert kv.get("a_fstat_errno") == "0", rel_out
+    assert kv.get("a_mmap") == "pre-snapshot-a-contents", rel_out
+    assert kv.get("a_read_errno") == "0", rel_out
+    assert kv.get("a_read") == "pre-snapshot-a-contents", rel_out
+    assert kv.get("b_read_errno") == "116", rel_out
+    assert kv.get("b_fstat_errno") == "116", rel_out
+    assert kv.get("b_mmap") == "SIGBUS", rel_out
+    assert not unexpected_warnings(m.output[undo_start:]), m.output[undo_start:]
+
+    # Step 7: confirm every file's sha256 matches step 1, post-snapshot files
+    # are gone, and the base image hash still equals step 2.
+    sha_after_run = run_busybox(m, "sh -c 'sha256sum /undo_test/*'")
+    assert sha_after_run.status == 0, sha_after_run.raw
+    sha_after = _parse_sha256sum(sha_after_run.output)
+    assert sha_after == sha_before, (sha_after, sha_before)
+
+    for removed in (
+        "/undo_test/b.txt",
+        "/undo_test/extra.txt",
+        "/undo_test/rename_dst.txt",
+        "/undo_test/large.bin",
+    ):
+        gone = run_busybox(m, f"sh -c 'test ! -e {removed}'")
+        assert gone.status == 0, (removed, gone.raw)
+    assert hashlib.sha256(disk.read_bytes()).hexdigest() == base_hash
+
+    # Step 8: commit snapshot, shut down cleanly, and check e2fsck -fn.
+    commit_start = len(m.output)
+    commit_out = run(m, "snap commit", 60)
+    assert re.search(r"snap: committed 1 layer\(s\), \d+ blocks", commit_out), commit_out
+    assert re.search(SNAP_COMMITTED_INFO, m.output[commit_start:], re.MULTILINE), m.output[
+        commit_start:
+    ]
+    status_after = run(m, "snap status")
+    assert "layers: 0\n" in status_after, status_after
+    assert "base_marker: clear\n" in status_after, status_after
+
+    clean_shutdown(m)
+    e2fsck_check(disk)

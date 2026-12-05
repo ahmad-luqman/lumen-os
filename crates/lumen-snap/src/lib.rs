@@ -24,5 +24,6 @@ pub use format::{
     probe_header, read_base_marker, write_base_marker,
 };
 pub use store::{
-    CommitReport, EmptyBase, LayerSummary, OpenError, RecoveryReport, SnapEngine, SnapError, StoreStatus, UndoTarget,
+    CommitReport, EmptyBase, LayerSummary, OpenError, PreparedUndo, RecoveryReport, SnapEngine, SnapError, StoreStatus,
+    UndoReport, UndoTarget,
 };

@@ -94,7 +94,7 @@ impl CacheInner {
         Self {
             capacity,
             slots: Vec::with_capacity(capacity),
-            free_slots: Vec::new(),
+            free_slots: Vec::with_capacity(capacity),
             index: BTreeMap::new(),
             mru_head: None,
             lru_tail: None,
@@ -292,6 +292,52 @@ impl<B: BlockDevice> BlockCache<B> {
     #[cfg(any(test, feature = "test-util"))]
     pub fn thaw(&self) {
         self.inner.borrow_mut().writeback = Writeback::Running;
+    }
+
+    /// Discard every cached block (clean and dirty) without writing back to
+    /// the underlying device (M11 N2, #658).
+    ///
+    /// Returns [`BlockError::CacheFull`] without modifying the cache if any
+    /// slot is currently pinned (`pin_count > 0`). Allocates nothing because
+    /// `free_slots` is preallocated to `capacity`.
+    pub fn invalidate_all(&self) -> Result<(), BlockError> {
+        let mut inner = self.inner.try_borrow_mut().map_err(|_| BlockError::CacheFull)?;
+        if inner.slots.iter().any(|s| s.pin_count > 0) {
+            return Err(BlockError::CacheFull);
+        }
+        inner.index.clear();
+        inner.mru_head = None;
+        inner.lru_tail = None;
+        inner.free_slots.clear();
+        let len = inner.slots.len();
+        for idx in 0..len {
+            let slot = &mut inner.slots[idx];
+            slot.state = SlotState::Empty;
+            slot.prev = None;
+            slot.next = None;
+            inner.free_slots.push(idx);
+        }
+        inner.needs_device_flush = false;
+        Ok(())
+    }
+
+    /// Resume writeback and clear `first_failure` after dirty blocks have been
+    /// discarded (e.g. `StoreFull` reset at step 8 of live `undo`, after step 6
+    /// called [`Self::invalidate_all`] and re-read clean metadata blocks;
+    /// M11 N2, #658).
+    ///
+    /// Clean resident blocks are preserved; panics if any dirty block is still
+    /// resident so nothing written while the latch was frozen can survive into
+    /// resumed writeback.
+    pub fn resume_writeback(&self) {
+        let mut inner = self.inner.borrow_mut();
+        assert!(
+            !inner.slots.iter().any(|s| matches!(s.state, SlotState::Occupied { dirty: true, .. })),
+            "resume_writeback called with dirty blocks still resident"
+        );
+        inner.writeback = Writeback::Running;
+        inner.first_failure = None;
+        inner.needs_device_flush = false;
     }
 
     /// How many block writebacks and flushes the device has failed: an

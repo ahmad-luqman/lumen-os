@@ -773,3 +773,88 @@ fn stopping_writeback_preserves_undo_until_freeze() {
     cache.read_at(0, &mut buf).unwrap();
     assert_eq!(buf, [0x22; 4]);
 }
+
+#[test]
+fn invalidate_all_discards_dirty_and_clean_blocks_without_writeback() {
+    let dev = MemBlockDevice::new(512, 64);
+    dev.seed(0, &[0xaa; 8]);
+    dev.seed(BLOCK_SIZE, &[0xbb; 8]);
+    let cache = BlockCache::new(dev, 4).unwrap();
+
+    // Load clean block 0 and dirty block 1 (plus dirty block 2).
+    let mut buf = [0u8; 8];
+    cache.read_at(0, &mut buf).unwrap();
+    assert_eq!(buf, [0xaa; 8]);
+    cache.write_at(BLOCK_SIZE as u64, &[0x11; 8]).unwrap();
+    cache.write_at(2 * BLOCK_SIZE as u64, &[0x22; 8]).unwrap();
+    assert_eq!(cache.stats().cached, 3);
+    assert_eq!(cache.stats().dirty, 2);
+
+    // Mutate underlying device behind the cache (simulating a snapshot rollback).
+    cache.device().seed(0, &[0xcc; 8]);
+    cache.device().seed(BLOCK_SIZE, &[0xdd; 8]);
+
+    // Pinned slot refuses invalidate_all without losing anything.
+    {
+        let _pin = cache.pin(0).unwrap();
+        assert_eq!(cache.invalidate_all(), Err(BlockError::CacheFull));
+        assert_eq!(cache.stats().cached, 3);
+        assert_eq!(cache.stats().dirty, 2);
+    }
+
+    // With nothing pinned, invalidate_all discards all slots without writing back.
+    cache.invalidate_all().unwrap();
+    assert_eq!(cache.stats().cached, 0);
+    assert_eq!(cache.stats().dirty, 0);
+    assert!(!cache.needs_device_flush());
+    assert!(cache.device().write_log().is_empty());
+    assert_eq!(cache.device().flush_calls(), 0);
+
+    // Subsequent reads miss the cache and see the new underlying device bytes.
+    cache.read_at(0, &mut buf).unwrap();
+    assert_eq!(buf, [0xcc; 8]);
+    cache.read_at(BLOCK_SIZE as u64, &mut buf).unwrap();
+    assert_eq!(buf, [0xdd; 8]);
+    cache.read_at(2 * BLOCK_SIZE as u64, &mut buf).unwrap();
+    assert_eq!(buf, [0x00; 8]);
+
+    // Frozen/failed cache can invalidate_all and resume_writeback cleanly.
+    cache.stop_writeback_on_failure();
+    cache.write_at(0, &[0xee; 8]).unwrap();
+    cache.device().inject_write_error(BlockError::Io);
+    assert_eq!(cache.sync(), Err(BlockError::Io));
+    cache.freeze();
+    assert!(cache.is_frozen());
+    assert_eq!(cache.first_failure(), Some(BlockError::Io));
+
+    cache.invalidate_all().unwrap();
+    // Clean blocks loaded after invalidate_all (e.g. step 6/7 metadata reads
+    // before step 8's StoreFull reset) are allowed and stay cached on resume.
+    cache.read_at(0, &mut buf).unwrap();
+    assert_eq!(buf, [0xcc; 8]);
+    assert_eq!(cache.stats().cached, 1);
+    assert_eq!(cache.stats().dirty, 0);
+
+    cache.resume_writeback();
+    assert!(!cache.is_frozen());
+    assert!(!cache.writeback_stopped());
+    assert_eq!(cache.first_failure(), None);
+    assert_eq!(cache.stats().cached, 1);
+    cache.write_at(0, &[0x55; 8]).unwrap();
+    cache.sync().unwrap();
+    assert_eq!(&cache.device().durable_snapshot()[..8], &[0x55; 8]);
+}
+
+#[test]
+#[should_panic(expected = "resume_writeback called with dirty blocks still resident")]
+fn resume_writeback_panics_when_dirty_block_is_resident() {
+    let dev = MemBlockDevice::new(512, 64);
+    let cache = BlockCache::new(dev, 4).unwrap();
+    cache.stop_writeback_on_failure();
+    cache.write_at(0, &[0xaa; 8]).unwrap();
+    cache.device().inject_write_error(BlockError::Io);
+    assert_eq!(cache.sync(), Err(BlockError::Io));
+    cache.freeze();
+    assert_eq!(cache.stats().dirty, 1);
+    cache.resume_writeback();
+}

@@ -71,6 +71,12 @@ pub trait LatchableCache: BlockCacheBackend {
     /// ([`BlockCache::stop_writeback_on_failure`]): nothing more reaches
     /// the device after it.
     fn stop_writeback_on_failure(&self);
+    /// Discard every cached block (clean and dirty) without writeback
+    /// ([`BlockCache::invalidate_all`], M11 N2 live `undo`, #658).
+    fn invalidate_all(&self) -> Result<(), BlockError>;
+    /// Resume writeback and clear `first_failure` after [`Self::invalidate_all`]
+    /// during `StoreFull` recovery ([`BlockCache::resume_writeback`], #658).
+    fn resume_writeback(&self);
 }
 
 impl<B: BlockDevice + Send + Sync + 'static> BlockCacheBackend for SleepMutex<BlockCache<B>> {
@@ -106,6 +112,14 @@ impl<B: BlockDevice + Send + Sync + 'static> LatchableCache for SleepMutex<Block
 
     fn stop_writeback_on_failure(&self) {
         self.lock().stop_writeback_on_failure();
+    }
+
+    fn invalidate_all(&self) -> Result<(), BlockError> {
+        self.lock().invalidate_all()
+    }
+
+    fn resume_writeback(&self) {
+        self.lock().resume_writeback();
     }
 }
 
@@ -229,11 +243,9 @@ impl LatchedCache {
         if self.snap.as_ref().is_some_and(|s| s.is_store_full()) { TripCause::StoreFull } else { TripCause::Device }
     }
 
-    /// Freeze the underlying block cache for an N1 next-boot undo without
-    /// tripping the error latch, so later read-miss evictions never attempt
-    /// writeback to the read-only snapshot engine (#655).
-    fn freeze_for_undo(&self) {
-        self.inner.freeze();
+    /// Discard every cached block (clean and dirty) without writeback (#658).
+    fn invalidate_all(&self) -> Result<(), BlockError> {
+        self.inner.invalidate_all()
     }
 
     /// Stop writeback and trip the latch with [`TripCause::Device`] when a
@@ -246,6 +258,64 @@ impl LatchedCache {
         if self.ops.load(Ordering::SeqCst) == 0 {
             self.settle();
         }
+    }
+
+    /// Force the latch to [`FROZEN`] with [`TripCause::Device`], even if it was
+    /// previously tripped with [`TripCause::StoreFull`] (M11 N2, #658: a failure
+    /// during live `undo` from step 4 onward leaves the volume state unknown).
+    fn force_trip_device(&self, op: &'static str) {
+        if self.healthy() {
+            self.trip_device(op);
+            return;
+        }
+        // Freeze the cache with no SpinLock held (`inner` uses Lock 7 `SleepMutex`).
+        self.inner.freeze();
+        let escalated = {
+            let mut cause = self.trip_cause.lock();
+            if *cause == Some(TripCause::StoreFull) {
+                *cause = Some(TripCause::Device);
+                self.state.store(FROZEN, Ordering::SeqCst);
+                true
+            } else {
+                self.state.store(FROZEN, Ordering::SeqCst);
+                false
+            }
+        };
+        if escalated {
+            *self.failed_op.lock() = Some(op);
+            let err = self.inner.first_failure().unwrap_or(BlockError::Io);
+            error!(
+                target: "vfs",
+                "ext4 {:?}: {op} failed writing to the device ({err}); the volume is read-only until reboot \
+                 (errors=remount-ro); run e2fsck -f",
+                self.dev
+            );
+        }
+    }
+
+    /// Reset a [`TripCause::StoreFull`] latch after live `undo` freed store
+    /// blocks and invalidated the block cache (M11 N2, #658).
+    ///
+    /// Caller must hold `GateClosed` so no other operation is in flight.
+    fn reset_store_full(&self) {
+        if *self.trip_cause.lock() != Some(TripCause::StoreFull) {
+            return;
+        }
+        // Resume the cache with no SpinLock held (`inner` uses Lock 7 `SleepMutex`).
+        if let Some(ref snap) = self.snap {
+            snap.clear_store_full();
+        }
+        self.inner.resume_writeback();
+        {
+            let mut cause = self.trip_cause.lock();
+            if *cause != Some(TripCause::StoreFull) {
+                return;
+            }
+            *cause = None;
+        }
+        *self.failed_op.lock() = None;
+        self.tripper.store(NO_THREAD, Ordering::SeqCst);
+        self.state.store(HEALTHY, Ordering::SeqCst);
     }
 
     /// Stop writeback on a bitmap mismatch, leaving cache writes available
@@ -604,6 +674,7 @@ struct Ext4DiskLayout {
 /// A group descriptor's block-number fields; each one's high half is
 /// `BG_HI` bytes further on, on a 64-bit volume.
 const BG_BLOCK_BITMAP: usize = 0x0;
+const BG_INODE_BITMAP: usize = 0x4;
 const BG_INODE_TABLE: usize = 0x8;
 const BG_HI: usize = 0x20;
 
@@ -702,6 +773,22 @@ impl Ext4DiskLayout {
     fn read_i_block(&self, bcache: &SharedBlockCache, ino: u32, buf: &mut [u8]) -> Result<(), VfsError> {
         let off = self.inode_disk_offset(bcache, ino)?;
         bcache.read_at(off + I_BLOCK_OFFSET, buf).map_err(|e| map_block_error(&e))
+    }
+
+    /// Whether inode `ino`'s bit is set (allocated) in its group's inode
+    /// bitmap on disk (M11 N2 live-undo revalidation, #658).
+    fn inode_bit_is_set(&self, bcache: &SharedBlockCache, ino: u32) -> Result<bool, VfsError> {
+        if ino == 0 || u64::from(ino) > self.inode_count {
+            return Ok(false);
+        }
+        let ino_m1 = ino - 1;
+        let bg_idx = ino_m1 / self.inodes_per_group;
+        let idx_in_group = ino_m1 % self.inodes_per_group;
+        let bitmap = self.group_block(bcache, bg_idx, BG_INODE_BITMAP)?;
+        let off = self.block_byte(bitmap)? + u64::from(idx_in_group / 8);
+        let mut byte = [0u8; 1];
+        bcache.read_at(off, &mut byte).map_err(|e| map_block_error(&e))?;
+        Ok((byte[0] & (1u8 << (idx_in_group % 8))) != 0)
     }
 }
 
@@ -1429,8 +1516,6 @@ struct Ext4Shared {
     dev: DevId,
     /// Mounted read-only (the device, or a feature the adapter can't write).
     mounted_ro: bool,
-    /// N1 next-boot undo recorded: volume stays read-only until reboot (#655).
-    undo_ro: AtomicBool,
     /// Per-volume snapshot admission gate (outside §9 lock order; #655).
     gate: Arc<SnapGate>,
     /// Optional snapshot device wrapping the volume's base block device (#655).
@@ -1529,17 +1614,11 @@ impl Drop for WriteOp<'_> {
 }
 
 impl Ext4Shared {
-    /// Whether writeback is intentionally off without a device/latch error:
-    /// mounted read-only or waiting for an N1 next-boot undo (#655).
-    fn writeback_off(&self) -> bool {
-        self.mounted_ro || self.undo_ro.load(Ordering::Acquire)
-    }
-
-    /// Read-only: mounted so, errored since (`errors=remount-ro`, #349),
-    /// from a failed write or detected allocation corruption (#350), or
-    /// waiting for an N1 next-boot undo (#655).
+    /// Read-only: mounted so, or errored since (`errors=remount-ro`, #349),
+    /// from a failed write, full snapshot store (#655), or detected allocation
+    /// corruption (#350).
     fn read_only(&self) -> bool {
-        self.writeback_off() || self.errored()
+        self.mounted_ro || self.errored()
     }
 
     /// Gone read-only after a failed write (`errors=remount-ro`, #349)
@@ -1612,6 +1691,25 @@ pub enum CloseWritableError {
     ReadOnly,
     GateOrSync(VfsError),
     ErroredDuringSync,
+}
+
+/// Outcome of a completed live `undo` on an `ext4` volume (M11 N2, #658).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LiveUndoReport {
+    pub target_id: u32,
+    pub dropped_layers: usize,
+    pub freed_blocks: u64,
+    pub stale_inodes: usize,
+}
+
+/// Why [`Ext4FileSystem::live_undo`] refused or failed (M11 N2, #658).
+#[derive(Debug)]
+pub enum LiveUndoError {
+    ReadOnly,
+    Gate(VfsError),
+    Snap(lumen_snap::SnapError),
+    NoMem,
+    Io(VfsError),
 }
 
 /// Mounted writable (or read-only) `ext4` filesystem over a [`BlockCache`].
@@ -1708,7 +1806,12 @@ impl Ext4FileSystem {
             probe_fs
         } else {
             drop(probe_fs);
-            Ext4::load_with_writer(Box::new(io.clone()), Some(Box::new(io))).map_err(map_ext4_err)?
+            let rw = Ext4::load_with_writer(Box::new(io.clone()), Some(Box::new(io))).map_err(map_ext4_err)?;
+            // Seed the per-volume `i_generation` counter from the kernel RNG at mount (#658).
+            let seed =
+                crate::rng::u64().map_or_else(|_| (time::now_ns() as u32) | 1, |v| (v as u32) ^ ((v >> 32) as u32));
+            rw.seed_generation(seed);
+            rw
         };
 
         let root_disk = ext4.read_root_inode().map_err(map_ext4_err)?;
@@ -1716,7 +1819,6 @@ impl Ext4FileSystem {
         let shared = Arc::new(Ext4Shared {
             dev,
             mounted_ro: read_only,
-            undo_ro: AtomicBool::new(false),
             gate: SnapGate::new(),
             snap,
             cache,
@@ -1752,6 +1854,7 @@ impl Ext4FileSystem {
     }
 
     /// Per-volume snap gate (#655).
+    #[cfg(feature = "ktest")]
     pub(crate) fn gate(&self) -> &Arc<SnapGate> {
         &self.shared.gate
     }
@@ -1779,10 +1882,214 @@ impl Ext4FileSystem {
         }
     }
 
-    /// Put the volume read-only until reboot after recording an N1 next-boot undo.
-    pub fn set_undo_readonly(&self) {
-        self.shared.undo_ro.store(true, Ordering::Release);
-        self.shared.cache.freeze_for_undo();
+    /// Execute live `undo` on this volume against `snap` (M11 N2, #658,
+    /// `ARCHITECTURE.md` section 8):
+    ///
+    /// 1. Close the snap gate (drain only; no sync).
+    /// 2. Pre-validate target and pre-allocate buffers needed after step 4
+    ///    (failing with `NoMem` / `Snap` / `ReadOnly` before the commit point).
+    /// 3. Step 2: leaf-selective unmap of page-cache leaves (CoW'd private copies
+    ///    stay mapped).
+    /// 4. Step 3: discard dirty page-cache pages (skipping detached inodes) and
+    ///    dirty/clean `BlockCache` blocks without writeback.
+    /// 5. Steps 4 & 5: commit point (`Dropping` + `undo_target: N`, flush), then
+    ///    free store blocks, write final table, flush, and install rebuilt merged
+    ///    index. Any failure from step 3 onward freezes the latch (`Device`).
+    /// 6. Step 6: invalidate `BlockCache`, mount a fresh `ext4plus::Ext4` over
+    ///    the same cache (preserving the generation counter), discard page-cache
+    ///    pages, and purge `DentryCache` + `InodeCache` entries for this device.
+    /// 7. Step 7: revalidate still-referenced live inodes by inode bitmap,
+    ///    `i_generation`, and file type; refresh unchanged metadata or mark
+    ///    stale (removing from `live_inodes`), and detach mounts whose mountpoint
+    ///    or bind root became stale across every mount namespace.
+    /// 8. Step 8: reset a `StoreFull` latch if set, and drop `GateClosed`.
+    pub fn live_undo(
+        &self,
+        snap: &SnapDevice,
+        target: lumen_snap::UndoTarget,
+    ) -> Result<LiveUndoReport, LiveUndoError> {
+        let can_undo = || {
+            !self.shared.mounted_ro
+                && (!self.shared.errored() || self.trip_cause() == Some(TripCause::StoreFull))
+                && snap.undo_pending().is_none()
+                && !snap.is_committing()
+        };
+        if !can_undo() {
+            return Err(LiveUndoError::ReadOnly);
+        }
+
+        // Step 1: close the gate (drain only; no sync).
+        let _closed = self.shared.gate.close().map_err(LiveUndoError::Gate)?;
+        if !can_undo() {
+            return Err(LiveUndoError::ReadOnly);
+        }
+
+        // Pre-step-4 validation & allocation: failures return cleanly before
+        // any mappings, caches, or store state are mutated.
+        let prepared_snap = snap.prepare_live_undo(target).map_err(|e| match e {
+            lumen_snap::SnapError::NoMem => LiveUndoError::NoMem,
+            lumen_snap::SnapError::ReadOnly => LiveUndoError::ReadOnly,
+            other => LiveUndoError::Snap(other),
+        })?;
+        let live = self.snapshot_live().map_err(|_| LiveUndoError::NoMem)?;
+        let mut evicted_inodes =
+            super::tables().prepare_fs_invalidation(self.shared.dev).map_err(|_| LiveUndoError::NoMem)?;
+        let (mut namespaces, mut detach_scratch) =
+            super::namespace::prepare_stale_detach().map_err(|_| LiveUndoError::NoMem)?;
+
+        // Step 2: unmap page-cache-backed leaves across all address spaces,
+        // preserving CoW'd private copies. Runs with no VFS/VM lock held.
+        for inode in &live {
+            if !inode.is_detached() && inode.inode_type == InodeType::File {
+                crate::mm::user_vm::invalidate_file_cache_mappings(&**inode).map_err(|_| LiveUndoError::NoMem)?;
+            }
+        }
+
+        // Step 3: discard dirty page-cache pages (skipping detached inodes)
+        // and discard BlockCache blocks without writing back.
+        for inode in &live {
+            if !inode.is_detached() && inode.inode_type == InodeType::File {
+                let _meta = inode.meta.lock();
+                inode.pages.lock().discard_all();
+            }
+        }
+        if self.shared.cache.invalidate_all().is_err() {
+            self.shared.cache.force_trip_device("undo");
+            return Err(LiveUndoError::Io(VfsError::Io));
+        }
+
+        // Steps 4 & 5: commit point (`Dropping` + `undo_target: N`, flush),
+        // then free store blocks, publish final table, and swap merged index.
+        let snap_report = match snap.execute_live_undo(prepared_snap) {
+            Ok(report) => report,
+            Err(err) => {
+                self.shared.cache.force_trip_device("undo");
+                return Err(LiveUndoError::Snap(err));
+            }
+        };
+
+        // Step 6: invalidate in lock order.
+        // 6a. BlockCache.
+        if self.shared.cache.invalidate_all().is_err() {
+            self.shared.cache.force_trip_device("undo");
+            return Err(LiveUndoError::Io(VfsError::Io));
+        }
+        // 6b. Fresh ext4plus instance over the same LatchedCache.
+        let remount_res: Result<(), VfsError> = (|| {
+            let mut inner = self.shared.state.lock();
+            let mut raw_sb = [0u8; 1024];
+            inner.bcache.read_at(1024, &mut raw_sb).map_err(|e| map_block_error(&e))?;
+            let layout = Ext4DiskLayout::from_superblock_bytes(&raw_sb, self.shared.dev)?;
+            let io = BcacheIo(Arc::clone(&inner.bcache));
+            let fresh = Ext4::load_with_writer(Box::new(io.clone()), Some(Box::new(io))).map_err(map_ext4_err)?;
+            // Preserve the monotonically advancing generation counter across the fresh mount.
+            fresh.seed_generation(inner.ext4.current_generation());
+            inner.ext4 = fresh;
+            inner.layout = layout;
+            inner.nlink = NlinkBounds::new();
+            Ok(())
+        })();
+        if let Err(err) = remount_res {
+            self.shared.cache.force_trip_device("undo");
+            return Err(LiveUndoError::Io(err));
+        }
+        // 6c. PageCache of every non-detached inode.
+        for inode in &live {
+            if !inode.is_detached() && inode.inode_type == InodeType::File {
+                let _meta = inode.meta.lock();
+                inode.pages.lock().discard_all();
+            }
+        }
+        // 6d. DentryCache and InodeCache entries for this device (Lock 9 alone;
+        //     retired Arcs drop strictly after releasing Lock 9).
+        super::tables().invalidate_fs_caches_with(self.shared.dev, &mut evicted_inodes);
+
+        // Step 7: revalidate still-referenced live inodes by inode bitmap,
+        // `i_generation`, and file type (Lock 4 -> Lock 6 -> Lock 7 -> Lock 8).
+        let mut stale_inodes = 0usize;
+        for inode in &live {
+            // Detached inodes exist only in memory under synthetic numbers.
+            if inode.is_detached() {
+                continue;
+            }
+            // If only our `live` snapshot holds this inode (it was only in
+            // `InodeCache` before step 6d), nobody references it anymore.
+            if Arc::strong_count(inode) == 1 {
+                continue;
+            }
+            let mut meta = inode.meta.lock();
+            let mut inner = self.shared.state.lock();
+            let allocated = match inner.layout.inode_bit_is_set(&inner.bcache, inode.disk_ino) {
+                Ok(bit) => bit,
+                Err(err) => {
+                    drop(inner);
+                    drop(meta);
+                    self.shared.cache.force_trip_device("undo");
+                    return Err(LiveUndoError::Io(err));
+                }
+            };
+            let matched = if allocated {
+                match Inode::read(&inner.ext4, inode.disk_inode_index()) {
+                    Ok(disk) => {
+                        if disk.links_count() > 0
+                            && disk.generation() == inode.generation
+                            && map_file_type(disk.file_type()) == inode.inode_type
+                        {
+                            Some(disk)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(Ext4Error::Io(io_err)) => {
+                        drop(inner);
+                        drop(meta);
+                        self.shared.cache.force_trip_device("undo");
+                        return Err(LiveUndoError::Io(map_ext4_err(Ext4Error::Io(io_err))));
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+
+            if let Some(disk) = matched {
+                meta.mode = disk.mode().bits() & 0o7777;
+                meta.nlink = u32::from(disk.links_count());
+                meta.uid = disk.uid();
+                meta.gid = disk.gid();
+                meta.size = disk.size_in_bytes();
+                meta.blocks_512 = disk.blocks();
+                meta.times = InodeTimes::from_disk(&disk);
+                meta.meta_dirty = false;
+            } else {
+                inode.stale.store(true, Ordering::Release);
+                meta.nlink = 0;
+                meta.meta_dirty = false;
+                inner.live_inodes.remove(&inode.disk_ino);
+                stale_inodes += 1;
+            }
+        }
+        drop(live);
+        // Prune dead weak entries for unreferenced post-snapshot inodes dropped above.
+        self.shared.state.lock().live_inodes.retain(|_, w| w.strong_count() > 0);
+
+        // Detach mounts whose mountpoint or bind root became stale, across every namespace.
+        if stale_inodes > 0 {
+            let _detached = super::namespace::detach_stale_mounts_with(&mut namespaces, &mut detach_scratch);
+        }
+
+        // Step 8: reset a StoreFull latch if set, and reopen the gate on return.
+        if self.trip_cause() == Some(TripCause::StoreFull) {
+            self.shared.cache.reset_store_full();
+        }
+        drop(_closed);
+
+        Ok(LiveUndoReport {
+            target_id: snap_report.target_id,
+            dropped_layers: snap_report.dropped_layers,
+            freed_blocks: snap_report.freed_blocks,
+            stale_inodes,
+        })
     }
 
     /// Write-protect every shared writable PTE of this volume's live inodes
@@ -1826,17 +2133,11 @@ impl Ext4FileSystem {
         Ok(closed)
     }
 
-    /// Sync dirty pages, metadata, and the block cache while the caller already
-    /// holds [`GateClosed`] (used by `undo` when the latch is healthy; #655).
-    pub fn sync_for_closed_gate(&self) -> Result<(), VfsError> {
-        self.sync_inner()
-    }
-
     /// Sync every dirty ext4 page, inode, and block cache entry to the backing
     /// device. Callers either hold a `GateGuard` (`FileSystem::sync`) or hold
     /// `GateClosed` (`close_gate_and_sync`).
     fn sync_inner(&self) -> Result<(), VfsError> {
-        if self.shared.writeback_off() {
+        if self.shared.mounted_ro {
             return Ok(());
         }
         // Errored (#349): nothing will be written again, and the volume's
@@ -2007,6 +2308,8 @@ pub struct Ext4Inode {
     lock_id: u64,
     shared: Arc<Ext4Shared>,
     disk_ino: u32,
+    /// On-disk `i_generation` captured when this inode was loaded (#658).
+    generation: u32,
     ino: AtomicU64,
     inode_type: InodeType,
     /// A character or block device's number, read once when the inode was
@@ -2015,6 +2318,9 @@ pub struct Ext4Inode {
     open_count: AtomicU32,
     watch_count: AtomicU32,
     detached: AtomicBool,
+    /// Set by live `undo` step 7 when revalidation detects this inode was
+    /// freed, reused with a different `i_generation`, or changed type (#658).
+    stale: AtomicBool,
     /// The errno of the writeback failure last logged, 0 once a writeback
     /// fully succeeds: one warning per failing streak and kind of error, not
     /// one per page or reclaim pass.
@@ -2055,6 +2361,9 @@ impl Ext4Inode {
     }
 
     fn set_mode_locked(&self, meta: &mut Ext4InodeMeta, mode: u16) -> Result<(), VfsError> {
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if !self.is_detached() && meta.nlink == 0 {
             return Err(VfsError::NoEnt);
         }
@@ -2092,6 +2401,9 @@ impl Ext4Inode {
     /// Returns where the write began and how much was written.
     fn write_locked(&self, position: super::WritePos, buf: &[u8]) -> Result<(u64, usize), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }
@@ -2111,6 +2423,9 @@ impl Ext4Inode {
         }
 
         let mut meta = self.meta.lock();
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let detached = self.is_detached();
         if !detached && meta.nlink == 0 {
             return Err(VfsError::NoEnt);
@@ -2212,12 +2527,14 @@ impl Ext4Inode {
             lock_id: next_lock_id(),
             shared,
             disk_ino,
+            generation: disk.generation(),
             ino: AtomicU64::new(u64::from(disk_ino)),
             inode_type,
             rdev,
             open_count: AtomicU32::new(0),
             watch_count: AtomicU32::new(0),
             detached: AtomicBool::new(false),
+            stale: AtomicBool::new(false),
             writeback_errno: AtomicU32::new(0),
             read_errno: AtomicU32::new(0),
             warned_bad_listing: AtomicBool::new(false),
@@ -2253,11 +2570,11 @@ impl Ext4Inode {
 
     /// Reclaim up to `max_evict` clean unpinned `PageCache` pages (Lock 4 -> Lock 5).
     pub fn reclaim_clean_pages(&self, max_evict: usize) -> usize {
-        if self.is_detached() || self.inode_type != InodeType::File {
+        if self.is_detached() || self.is_stale() || self.inode_type != InodeType::File {
             return 0;
         }
         let meta = self.meta.lock();
-        if self.is_detached() || meta.nlink == 0 {
+        if self.is_detached() || self.is_stale() || meta.nlink == 0 {
             return 0;
         }
         let mut pages = self.pages.lock();
@@ -2343,6 +2660,9 @@ impl Ext4Inode {
     /// the hard limit).
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))] // first user: file-backed mmap (#255)
     pub(super) fn mmap_page(&self, index: u64) -> Result<(Arc<CachePage>, u64), VfsError> {
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.inode_type != InodeType::File {
             return Err(VfsError::NoDev);
         }
@@ -2350,6 +2670,9 @@ impl Ext4Inode {
             page_cache::maybe_reclaim_ext4_pages();
         }
         let meta = self.meta.lock();
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let detached = self.is_detached();
         if !detached && meta.nlink == 0 {
             return Err(VfsError::NoEnt);
@@ -2437,19 +2760,19 @@ impl Ext4Inode {
     /// errored so (#349) nothing is written back at all: only clean pages
     /// go. The number of pages evicted.
     pub fn reclaim_dirty_pages(&self, max_evict: usize) -> usize {
-        if self.is_detached() || self.inode_type != InodeType::File || self.shared.mounted_ro {
+        if self.is_detached() || self.is_stale() || self.inode_type != InodeType::File || self.shared.mounted_ro {
             return 0;
         }
-        // While the snap gate is closed, errored (#349), or pending undo (#655),
-        // skip dirty ext4 pages and evict only clean ones.
+        // While the snap gate is closed or errored (#349, #655), skip dirty
+        // ext4 pages and evict only clean ones.
         let gate = self.shared.gate.try_enter();
-        if gate.is_none() || self.shared.errored() || self.shared.writeback_off() {
+        if gate.is_none() || self.shared.errored() {
             let _meta = self.meta.lock();
             return self.pages.lock().evict_clean_oldest(max_evict);
         }
         let _op = self.shared.op("writeback");
         let mut meta = self.meta.lock();
-        if self.is_detached() || meta.nlink == 0 {
+        if self.is_detached() || self.is_stale() || meta.nlink == 0 {
             return 0;
         }
         let file_size = meta.size;
@@ -2496,7 +2819,7 @@ impl Ext4Inode {
     /// is returned. A failed device write stops it there (#349): the volume
     /// is read-only, the rest stays dirty in memory and is never written.
     fn flush_to_ext4(&self, data_only: bool) -> Result<(), VfsError> {
-        if self.is_detached() || self.shared.writeback_off() {
+        if self.is_detached() || self.is_stale() || self.shared.mounted_ro {
             return Ok(());
         }
         // Errored (#349): what it would write will never land, and writing
@@ -2505,7 +2828,7 @@ impl Ext4Inode {
             return Err(VfsError::Io);
         }
         let mut meta = self.meta.lock();
-        if self.is_detached() || meta.nlink == 0 {
+        if self.is_detached() || self.is_stale() || meta.nlink == 0 {
             return Ok(());
         }
         let file_size = meta.size;
@@ -4661,8 +4984,18 @@ impl VfsInode for Ext4Inode {
         self.detached.load(Ordering::Acquire)
     }
 
+    fn is_stale(&self) -> bool {
+        self.stale.load(Ordering::Acquire)
+    }
+
     fn stat(&self) -> Result<Metadata, VfsError> {
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let meta = self.meta.lock();
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         // Blocks are allocated only at writeback, so until then the disk's
         // count lags what was written. Dirty pages stand in for the data
         // still to be allocated (each 8 sectors): never holes, which a
@@ -4694,10 +5027,16 @@ impl VfsInode for Ext4Inode {
 
     fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
         let meta = self.meta.lock();
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.is_detached() || meta.nlink == 0 {
             return Err(VfsError::NoEnt);
         }
@@ -4727,6 +5066,9 @@ impl VfsInode for Ext4Inode {
 
     fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let op = self.shared.writable_op("create")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -4736,6 +5078,9 @@ impl VfsInode for Ext4Inode {
                 return Err(VfsError::Exist);
             }
             let mut meta = self.meta.lock();
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
             if self.is_detached() || meta.nlink == 0 {
                 return Err(VfsError::NoEnt);
             }
@@ -4772,6 +5117,9 @@ impl VfsInode for Ext4Inode {
         _rdev: DevId,
     ) -> Result<Arc<dyn VfsInode>, VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let (file_type, mode_type) = match inode_type {
             InodeType::File => (FileType::Regular, InodeMode::S_IFREG),
             InodeType::Fifo => (FileType::Fifo, InodeMode::S_IFIFO),
@@ -4787,6 +5135,9 @@ impl VfsInode for Ext4Inode {
                 return Err(VfsError::Exist);
             }
             let mut meta = self.meta.lock();
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
             if self.is_detached() || meta.nlink == 0 {
                 return Err(VfsError::NoEnt);
             }
@@ -4849,6 +5200,9 @@ impl VfsInode for Ext4Inode {
 
     fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let op = self.shared.writable_op("mkdir")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -4858,6 +5212,9 @@ impl VfsInode for Ext4Inode {
                 return Err(VfsError::Exist);
             }
             let mut meta = self.meta.lock();
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
             if self.is_detached() || meta.nlink == 0 {
                 return Err(VfsError::NoEnt);
             }
@@ -4915,6 +5272,9 @@ impl VfsInode for Ext4Inode {
 
     fn unlink(&self, name: &[u8]) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let op = self.shared.writable_op("unlink")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -4988,6 +5348,9 @@ impl VfsInode for Ext4Inode {
 
     fn rmdir(&self, name: &[u8]) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let op = self.shared.writable_op("rmdir")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -5091,6 +5454,9 @@ impl VfsInode for Ext4Inode {
 
     fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() || target.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let op = self.shared.writable_op("link")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -5169,6 +5535,9 @@ impl VfsInode for Ext4Inode {
 
     fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let op = self.shared.writable_op("symlink")?;
         op.end((|| -> Result<_, VfsError> {
             if self.inode_type != InodeType::Dir {
@@ -5230,10 +5599,16 @@ impl VfsInode for Ext4Inode {
 
     fn readlink(&self) -> Result<Vec<u8>, VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.inode_type != InodeType::Symlink {
             return Err(VfsError::Inval);
         }
         let meta = self.meta.lock();
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.is_detached() {
             return Ok(meta.detached_symlink_target.clone());
         }
@@ -5257,6 +5632,9 @@ impl VfsInode for Ext4Inode {
         flags: RenameFlags,
     ) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() || new_dir.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let _rename = lumen_vfs::namespace::RenameGuard::begin();
         let flags = flags.validate()?;
         let op = self.shared.writable_op("rename")?;
@@ -5457,10 +5835,16 @@ impl VfsInode for Ext4Inode {
     /// once per directory.
     fn readdir(&self, cursor: u64, out: &mut Vec<DirEntry>, max_entries: usize) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.inode_type != InodeType::Dir {
             return Err(VfsError::NotDir);
         }
         let meta = self.meta.lock();
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.is_detached() {
             return Ok(());
         }
@@ -5523,6 +5907,9 @@ impl VfsInode for Ext4Inode {
 
     fn truncate(&self, new_size: u64) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }
@@ -5535,6 +5922,9 @@ impl VfsInode for Ext4Inode {
         }
         op.end((|| -> Result<_, VfsError> {
             let mut meta = self.meta.lock();
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
             let detached = self.is_detached();
             if !detached && meta.nlink == 0 {
                 return Err(VfsError::NoEnt);
@@ -5605,6 +5995,9 @@ impl VfsInode for Ext4Inode {
 
     fn set_mode(&self, mode: u16) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let op = self.writable_op("chmod")?;
         let result = self.set_mode_locked(&mut self.meta.lock(), mode);
         op.end(result)
@@ -5612,10 +6005,16 @@ impl VfsInode for Ext4Inode {
 
     fn set_owner(&self, uid: Option<u32>, gid: Option<u32>) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let creds = crate::vfs::cred::current();
         let op = self.writable_op("chown")?;
         op.end((|| -> Result<_, VfsError> {
             let mut meta = self.meta.lock();
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
             if !self.is_detached() && meta.nlink == 0 {
                 return Err(VfsError::NoEnt);
             }
@@ -5653,9 +6052,15 @@ impl VfsInode for Ext4Inode {
 
     fn set_times(&self, atime: SetTime, mtime: SetTime) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let op = self.writable_op("utimensat")?;
         op.end((|| -> Result<_, VfsError> {
             let mut meta = self.meta.lock();
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
             if !self.is_detached() && meta.nlink == 0 {
                 return Err(VfsError::NoEnt);
             }
@@ -5680,6 +6085,9 @@ impl VfsInode for Ext4Inode {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<usize, VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.inode_type == InodeType::Dir {
             return Err(VfsError::IsDir);
         }
@@ -5694,6 +6102,9 @@ impl VfsInode for Ext4Inode {
         }
 
         let meta = self.meta.lock();
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         let detached = self.is_detached();
         if !detached && meta.nlink == 0 {
             return Err(VfsError::NoEnt);
@@ -5728,10 +6139,13 @@ impl VfsInode for Ext4Inode {
 
     fn sync(&self, data_only: bool) -> Result<(), VfsError> {
         let _gate = self.shared.gate.enter()?;
+        if self.is_stale() {
+            return Err(VfsError::Stale);
+        }
         if self.is_detached() {
             return Ok(());
         }
-        if self.shared.writeback_off() {
+        if self.shared.mounted_ro {
             if self.inode_type == InodeType::File && self.pages.lock().dirty_count() > 0 {
                 return Err(VfsError::RoFs);
             }
@@ -6123,6 +6537,15 @@ pub(crate) mod ktest_util {
         fn stop_writeback_on_failure(&self) {
             self.stop_on_failure.store(true, Ordering::Release);
             self.inner.lock().stop_writeback_on_failure();
+        }
+
+        fn invalidate_all(&self) -> Result<(), BlockError> {
+            self.inner.lock().invalidate_all()
+        }
+
+        fn resume_writeback(&self) {
+            self.injected.store(false, Ordering::Release);
+            self.inner.lock().resume_writeback();
         }
     }
 
@@ -11553,17 +11976,50 @@ crate::ktest!(
 );
 
 crate::ktest!(
-    fn ext4_undo_ro_skips_sync_flush_and_reclaim_without_tripping_latch() {
-        use self::ktest_util::pattern;
+    fn ext4_inode_generation_is_unique_across_free_and_reallocation() {
         use crate::{kassert, kassert_eq};
-        use lumen_bcache::{BlockCache, BlockDevice, BlockError, MemBlockDevice};
+        use lumen_bcache::{BlockCache, BlockDevice, MemBlockDevice};
+
+        let img = crate::vfs::build_minimal_ext4_image_blocks(256);
+        let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
+        base.seed(0, &img);
+        let bcache =
+            Arc::new(SleepMutex::new(BlockCache::new(base as Arc<dyn BlockDevice>, 64).map_err(|_| "bcache")?));
+        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 226), false, None)
+            .map_err(|_| "mount_with_snap")?;
+        let root = fs.root_inode();
+
+        let a = root.create(b"first", 0o644).map_err(|_| "create first")?;
+        let a_ino = a.ino();
+        let a_gen = fs.lookup_live_by_lock_id(a.lock_id()).ok_or("live a")?.generation;
+        kassert!(a_gen != 0);
+
+        root.unlink(b"first").map_err(|_| "unlink first")?;
+        drop(a);
+
+        let b = root.create(b"second", 0o644).map_err(|_| "create second")?;
+        let b_ino = b.ino();
+        let b_gen = fs.lookup_live_by_lock_id(b.lock_id()).ok_or("live b")?.generation;
+        kassert_eq!(b_ino, a_ino);
+        kassert!(b_gen != 0);
+        kassert!(b_gen != a_gen);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_live_undo_revalidates_unchanged_freed_and_reused_inodes() {
+        use crate::{kassert, kassert_eq};
+        use lumen_bcache::{BlockCache, BlockDevice, MemBlockDevice};
+        use lumen_vfs::ResolveFlags;
+        use lumen_vfs::namespace::resolve::{compute_cwd_path, resolve_path};
 
         let img = crate::vfs::build_minimal_ext4_image_blocks(256);
         let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
         base.seed(0, &img);
         let store_blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 64;
         let store = Arc::new(MemBlockDevice::new(512, store_blocks * lumen_snap::SECTORS_PER_BLOCK));
-        lumen_snap::format_store(&*store, [0x77; 16], 0).map_err(|_| "format store")?;
+        lumen_snap::format_store(&*store, [0x71; 16], 0).map_err(|_| "format store")?;
 
         let (snap_dev, _) = crate::blk::SnapDevice::open_and_recover(
             base.clone() as Arc<dyn BlockDevice>,
@@ -11573,42 +12029,395 @@ crate::ktest!(
         let bcache = Arc::new(SleepMutex::new(
             BlockCache::new(snap_dev.clone() as Arc<dyn BlockDevice>, 64).map_err(|_| "bcache")?,
         ));
-        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 226), false, Some(snap_dev.clone()))
+        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 227), false, Some(snap_dev.clone()))
             .map_err(|_| "mount_with_snap")?;
         fs.update_base_marker(Some(snap_dev.store_id())).map_err(|_| "mark base")?;
+
+        let ns = crate::vfs::namespace::MntNamespace::new(fs.clone(), 0).map_err(|_| "namespace")?;
+        crate::vfs::namespace::register(&ns);
+        let ns_root = ns.root().map_err(|_| "ns root")?;
+        let root = fs.root_inode();
+
+        // Pre-snapshot files:
+        // - `stay`: modified in place after snapshot, must refresh to pre-snapshot state.
+        // - `reuse_old`: unlinked and its disk_ino reused by `reuse_new` (same Regular type,
+        //   different i_generation) after snapshot; `reuse_new` must become stale.
+        // - `unlinked_after`: kept open and unlinked after snapshot (detached), must stay valid.
+        let stay = root.create(b"stay", 0o644).map_err(|_| "create stay")?;
+        stay.write_at(0, b"before-stay").map_err(|_| "write stay")?;
+        let reuse_old = root.create(b"reuse_old", 0o644).map_err(|_| "create reuse_old")?;
+        reuse_old.write_at(0, b"before-reuse").map_err(|_| "write reuse_old")?;
+        let reuse_ino = reuse_old.ino();
+        let reuse_old_gen = fs.lookup_live_by_lock_id(reuse_old.lock_id()).ok_or("live reuse_old")?.generation;
+        let unlinked_after = root.create(b"unlinked_after", 0o644).map_err(|_| "create unlinked_after")?;
+        unlinked_after.write_at(0, b"detached-bytes").map_err(|_| "write detached")?;
+        fs.sync().map_err(|_| "sync pre-snap")?;
         snap_dev.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
 
-        // Create one clean synced file and one file with a dirty cached page, then switch to undo_ro.
+        // Post-snapshot mutations:
+        // 1. Modify `stay` in place (size, content, mode).
+        stay.write_at(0, b"after-stay-longer").map_err(|_| "modify stay")?;
+        stay.set_mode(0o600).map_err(|_| "chmod stay")?;
+
+        // 2. Create `freed` (will be unallocated after undo).
+        let freed = root.create(b"freed", 0o644).map_err(|_| "create freed")?;
+        freed.write_at(0, b"ephemeral").map_err(|_| "write freed")?;
+
+        // 3. Create `after_dir` and mount a child tmpfs onto it in `ns`, plus hold a Path for cwd check.
+        let after_dir = root.mkdir(b"after_dir", 0o755).map_err(|_| "mkdir after_dir")?;
+        let lookup = crate::vfs::lookup();
+        let after_dir_path =
+            resolve_path(&lookup, &ns_root, &ns_root, b"after_dir", ResolveFlags::default()).map_err(|_| "resolve")?;
+        let child_tmpfs = crate::vfs::tmpfs::Tmpfs::new(DevId::makedev(0, 65520), 64 * 4096);
+        ns.mount(&after_dir_path, child_tmpfs, 0).map_err(|_| "mount over after_dir")?;
+        kassert_eq!(ns.mount_count(), 2);
+
+        // 4. Unlink `reuse_old` (dropping its handle so disk_ino is freed), then create `reuse_new`
+        //    with the exact same FileType::Regular and disk_ino, keeping `reuse_new` open across undo.
+        root.unlink(b"reuse_old").map_err(|_| "unlink reuse_old")?;
+        drop(reuse_old);
+        let reuse_new = root.create(b"reuse_new", 0o644).map_err(|_| "create reuse_new")?;
+        reuse_new.write_at(0, b"after-reuse").map_err(|_| "write reuse_new")?;
+        let reuse_new_gen = fs.lookup_live_by_lock_id(reuse_new.lock_id()).ok_or("live reuse_new")?.generation;
+        kassert_eq!(reuse_new.ino(), reuse_ino);
+        kassert!(reuse_new_gen != reuse_old_gen);
+
+        // 5. Hold an OpenGuard on `unlinked_after` and unlink it so it detaches
+        //    from live_inodes (`open_count > 0` triggers Gate 6 detach-while-open).
+        let _open_unlinked = lumen_vfs::OpenGuard::try_new(Arc::clone(&unlinked_after)).map_err(|_| "open unlinked")?;
+        root.unlink(b"unlinked_after").map_err(|_| "unlink unlinked_after")?;
+        kassert!(unlinked_after.is_detached());
+
+        let report = fs.live_undo(&snap_dev, lumen_snap::UndoTarget::Latest).map_err(|_| "live_undo")?;
+        kassert_eq!(report.target_id, 1);
+        kassert_eq!(report.dropped_layers, 0);
+        kassert!(report.stale_inodes >= 3);
+
+        // (a) Same generation (`stay`): refreshed to pre-snapshot metadata and bytes.
+        kassert!(!stay.is_stale());
+        let stay_st = stay.stat().map_err(|_| "stat stay")?;
+        kassert_eq!(stay_st.size, b"before-stay".len() as u64);
+        kassert_eq!(stay_st.mode & 0o777, 0o644);
+        let mut buf = [0u8; 32];
+        let n = stay.read_at(0, &mut buf).map_err(|_| "read stay")?;
+        kassert_eq!(&buf[..n], b"before-stay");
+
+        // (b) Freed (`freed`): stale, removed from live_inodes, every op returns ESTALE.
+        kassert!(freed.is_stale());
+        kassert!(fs.lookup_live_by_lock_id(freed.lock_id()).is_none());
+        kassert_eq!(freed.stat().err(), Some(VfsError::Stale));
+        kassert_eq!(freed.read_at(0, &mut buf), Err(VfsError::Stale));
+        kassert_eq!(freed.write_at(0, b"x"), Err(VfsError::Stale));
+        kassert_eq!(freed.truncate(0), Err(VfsError::Stale));
+        kassert_eq!(freed.sync(false), Err(VfsError::Stale));
+        kassert_eq!(freed.set_mode(0o600), Err(VfsError::Stale));
+        kassert_eq!(freed.set_owner(Some(0), Some(0)), Err(VfsError::Stale));
+        kassert_eq!(freed.set_times(lumen_vfs::SetTime::Omit, lumen_vfs::SetTime::Omit), Err(VfsError::Stale));
+
+        // (c) Reused with the same type (`reuse_new` vs restored `reuse_old`):
+        //     `reuse_new` has the same disk_ino and FileType::Regular as `reuse_old`,
+        //     but a different i_generation -> MUST become stale!
+        kassert!(reuse_new.is_stale());
+        kassert_eq!(reuse_new.stat().err(), Some(VfsError::Stale));
+        kassert_eq!(reuse_new.read_at(0, &mut buf), Err(VfsError::Stale));
+        kassert_eq!(root.lookup(b"reuse_new").err(), Some(VfsError::NoEnt));
+        let restored = root.lookup(b"reuse_old").map_err(|_| "lookup reuse_old")?;
+        kassert_eq!(restored.ino(), reuse_ino);
+        kassert!(!restored.is_stale());
+        let n = restored.read_at(0, &mut buf).map_err(|_| "read restored")?;
+        kassert_eq!(&buf[..n], b"before-reuse");
+
+        // (d) Detached inode (`unlinked_after`): untouched by undo, still readable.
+        kassert!(!unlinked_after.is_stale());
+        kassert!(unlinked_after.is_detached());
+        let n = unlinked_after.read_at(0, &mut buf).map_err(|_| "read detached")?;
+        kassert_eq!(&buf[..n], b"detached-bytes");
+
+        // (e) Stale directory mountpoint detached across MNT_NAMESPACES and stale cwd -> NoEnt.
+        kassert!(after_dir.is_stale());
+        kassert_eq!(after_dir.lookup(b"x").err(), Some(VfsError::Stale));
+        kassert_eq!(ns.mount_count(), 1);
+        kassert_eq!(compute_cwd_path(&lookup, &ns_root, &after_dir_path), Err(VfsError::NoEnt));
+
+        // (f) Volume stays writable after undo.
+        let post = root.create(b"post_undo", 0o644).map_err(|_| "create post_undo")?;
+        post.write_at(0, b"ok").map_err(|_| "write post_undo")?;
+        fs.sync().map_err(|_| "sync post_undo")?;
+
+        drop(after_dir_path);
+        drop(ns_root);
+        drop(ns);
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_live_undo_invalidation_unmaps_mapped_page() {
+        use crate::mm::user_vm::{AddressSpace, FaultResult, MapLock, Sharing, file_vm_open};
+        use crate::user::{copy_from_user, copy_to_user};
+        use crate::{kassert, kassert_eq};
+        use lumen_bcache::{BlockCache, BlockDevice, MemBlockDevice};
+        use lumen_vm::{MapPlace, Prot};
+
+        let img = crate::vfs::build_minimal_ext4_image_blocks(256);
+        let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
+        base.seed(0, &img);
+        let store_blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 64;
+        let store = Arc::new(MemBlockDevice::new(512, store_blocks * lumen_snap::SECTORS_PER_BLOCK));
+        lumen_snap::format_store(&*store, [0x72; 16], 0).map_err(|_| "format store")?;
+
+        let (snap_dev, _) = crate::blk::SnapDevice::open_and_recover(
+            base.clone() as Arc<dyn BlockDevice>,
+            store.clone() as Arc<dyn BlockDevice>,
+        )
+        .map_err(|_| "open snap")?;
+        let bcache = Arc::new(SleepMutex::new(
+            BlockCache::new(snap_dev.clone() as Arc<dyn BlockDevice>, 64).map_err(|_| "bcache")?,
+        ));
+        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 228), false, Some(snap_dev.clone()))
+            .map_err(|_| "mount_with_snap")?;
+        fs.update_base_marker(Some(snap_dev.store_id())).map_err(|_| "mark base")?;
         let root = fs.root_inode();
-        let clean = root.create(b"undo-clean", 0o644).map_err(|_| "create clean")?;
-        clean.write_at(0, b"clean").map_err(|_| "write clean")?;
-        clean.sync(false).map_err(|_| "sync clean")?;
 
-        let f = root.create(b"undo-dirty", 0o644).map_err(|_| "create")?;
-        f.write_at(0, &pattern(PAGE_SIZE, 33)).map_err(|_| "write dirty")?;
-        let f4 = fs.lookup_live_by_lock_id(f.lock_id()).ok_or("live inode")?;
-        kassert!(f4.pages.lock().get(0).ok_or("dirty page")?.is_dirty());
+        // Pre-snapshot file `a` (2 pages: page 0 starts with "BEFORE", page 1 filled with 'P').
+        let a = root.create(b"a", 0o644).map_err(|_| "create a")?;
+        let mut a_data = alloc::vec![b'A'; 2 * PAGE_SIZE];
+        a_data[..6].copy_from_slice(b"BEFORE");
+        a_data[PAGE_SIZE..].fill(b'P');
+        a.write_at(0, &a_data).map_err(|_| "write a")?;
+        fs.sync().map_err(|_| "sync pre-snap")?;
+        snap_dev.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
 
-        fs.set_undo_readonly();
-        store.clear_logs();
-        base.clear_logs();
-        // Inject a write error on store so any stray writeback would fail and trip the latch.
-        store.inject_write_error(BlockError::Io);
+        // Post-snapshot: modify `a` in place and create new file `b`.
+        a.write_at(0, b"AFTER!").map_err(|_| "modify a")?;
+        let b = root.create(b"b", 0o644).map_err(|_| "create b")?;
+        b.write_at(0, &alloc::vec![b'B'; PAGE_SIZE]).map_err(|_| "write b")?;
 
-        // sync_inner, per-inode sync, and reclaim_dirty_pages must all skip writeback cleanly:
-        // fsync/fdatasync on a dirty inode reports RoFs (data will not persist), while a clean
-        // inode reports Ok(()), with zero writes and no latch trip.
-        kassert_eq!(fs.sync(), Ok(()));
-        kassert_eq!(f.sync(false), Err(VfsError::RoFs));
-        kassert_eq!(f.sync(true), Err(VfsError::RoFs));
-        kassert_eq!(clean.sync(false), Ok(()));
-        kassert_eq!(clean.sync(true), Ok(()));
-        kassert_eq!(f4.reclaim_dirty_pages(16), 0);
-        kassert!(!fs.errored());
+        let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
+        let rw = Prot::READ | Prot::WRITE;
+        let a_shared = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE as u64,
+                rw,
+                file_vm_open(&a)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "mmap a shared")?;
+        let a_priv = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                (2 * PAGE_SIZE) as u64,
+                rw,
+                file_vm_open(&a)?,
+                0,
+                Sharing::Private,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "mmap a priv")?;
+        let b_shared = space
+            .mmap_file(
+                MapPlace::Hint(None),
+                PAGE_SIZE as u64,
+                rw,
+                file_vm_open(&b)?,
+                0,
+                Sharing::Shared,
+                MapLock::UNLIMITED,
+            )
+            .map_err(|_| "mmap b shared")?;
+
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            let mut buf = [0u8; 6];
+            kassert_eq!(copy_from_user(&mut buf, a_shared), Ok(()));
+            kassert_eq!(&buf, b"AFTER!");
+            // Dirty `a` through its shared mapping too.
+            kassert_eq!(copy_to_user(a_shared, b"DIRTY!"), Ok(()));
+            // Fault page 0 of `a_priv` read-only (stays page-cache-backed).
+            kassert_eq!(copy_from_user(&mut buf, a_priv), Ok(()));
+            kassert_eq!(&buf, b"DIRTY!");
+            // Fault page 1 of `a_priv` and CoW it (private anonymous page).
+            kassert_eq!(copy_to_user(a_priv + PAGE_SIZE as u64, b"COW!!!"), Ok(()));
+            // Fault `b_shared`.
+            kassert_eq!(copy_from_user(&mut buf, b_shared), Ok(()));
+            kassert_eq!(&buf, b"BBBBBB");
+        }
+
+        // Live undo must unmap page-cache leaves of `a` and `b` while sparing `a_priv`'s CoW'd page 1.
+        fs.live_undo(&snap_dev, lumen_snap::UndoTarget::Latest).map_err(|_| "live_undo")?;
+        kassert!(!a.is_stale());
+        kassert!(b.is_stale());
+
+        {
+            let _active = crate::sched::UserSpaceGuard::enter(space.clone());
+            let mut buf = [0u8; 6];
+            // `a_shared` and `a_priv` page 0 refault from the restored pre-snapshot disk image.
+            kassert_eq!(copy_from_user(&mut buf, a_shared), Ok(()));
+            kassert_eq!(&buf, b"BEFORE");
+            kassert_eq!(copy_from_user(&mut buf, a_priv), Ok(()));
+            kassert_eq!(&buf, b"BEFORE");
+            // `a_priv` page 1 stayed mapped with its CoW'd private contents.
+            kassert_eq!(copy_from_user(&mut buf, a_priv + PAGE_SIZE as u64), Ok(()));
+            kassert_eq!(&buf, b"COW!!!");
+        }
+        // Faulting `b_shared` after undo delivers SIGBUS (FaultResult::BusError).
+        kassert_eq!(space.handle_page_fault(b_shared, 0x4), FaultResult::BusError);
+
+        space.teardown();
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_live_undo_resets_store_full_and_restores_writability() {
+        use crate::{kassert, kassert_eq};
+        use lumen_bcache::{BlockCache, BlockDevice, MemBlockDevice};
+
+        let img = crate::vfs::build_minimal_ext4_image_blocks(256);
+        let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
+        base.seed(0, &img);
+        // Small store: 33 header/table blocks + 12 data pool blocks (fills via
+        // metadata-only mkdirs to trip StoreFull, and after undo frees all 12
+        // blocks so a post-reset create + write + sync fits cleanly).
+        let store_blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 12;
+        let store = Arc::new(MemBlockDevice::new(512, store_blocks * lumen_snap::SECTORS_PER_BLOCK));
+        lumen_snap::format_store(&*store, [0x73; 16], 0).map_err(|_| "format store")?;
+
+        let (snap_dev, _) = crate::blk::SnapDevice::open_and_recover(
+            base.clone() as Arc<dyn BlockDevice>,
+            store.clone() as Arc<dyn BlockDevice>,
+        )
+        .map_err(|_| "open snap")?;
+        let bcache = Arc::new(SleepMutex::new(
+            BlockCache::new(snap_dev.clone() as Arc<dyn BlockDevice>, 4).map_err(|_| "bcache")?,
+        ));
+        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 229), false, Some(snap_dev.clone()))
+            .map_err(|_| "mount_with_snap")?;
+        fs.update_base_marker(Some(snap_dev.store_id())).map_err(|_| "mark base")?;
+
+        let root = fs.root_inode();
+        let pre = root.create(b"pre", 0o644).map_err(|_| "create pre")?;
+        pre.write_at(0, b"kept").map_err(|_| "write pre")?;
+        let big = root.create(b"big", 0o644).map_err(|_| "create big")?;
+        big.write_at(0, &alloc::vec![0x11u8; 12 * PAGE_SIZE]).map_err(|_| "write big")?;
+        let mut hi = big.clone();
+        for i in 0..5u32 {
+            let name = alloc::format!("p{i}");
+            hi = root.create(name.as_bytes(), 0o644).map_err(|_| "create p")?;
+        }
+        fs.sync().map_err(|_| "sync pre")?;
+        snap_dev.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
+
+        // Fill all 12 store blocks one data block at a time with zero errors, then
+        // trip StoreFull via BlockCache eviction on metadata blocks not in open_map.
+        let page = [0x22u8; PAGE_SIZE];
+        for p in 0..12u64 {
+            if snap_dev.status().free_blocks == 0 {
+                break;
+            }
+            big.write_at(p * PAGE_SIZE as u64, &page).map_err(|_| "fill big")?;
+            big.sync(true).map_err(|_| "fdatasync big")?;
+        }
+        kassert_eq!(snap_dev.status().free_blocks, 0);
+
+        let _ = big.truncate(0);
+        if !fs.errored() {
+            let _ = hi.set_mode(0o600);
+        }
+        if !fs.errored() {
+            let _ = root.set_mode(0o755);
+        }
+        kassert_eq!(fs.trip_cause(), Some(TripCause::StoreFull));
+        kassert!(fs.read_only());
+
+        // Live undo must succeed from StoreFull, empty layer 1 (0 layers above
+        // snapshot 1 dropped, all 12 store blocks freed), reset the latch, and
+        // restore writability.
+        let report = fs.live_undo(&snap_dev, lumen_snap::UndoTarget::Latest).map_err(|_| "live_undo")?;
+        kassert_eq!(report.dropped_layers, 0);
+        kassert_eq!(report.freed_blocks, 12);
         kassert_eq!(fs.trip_cause(), None);
-        kassert!(store.write_log().is_empty());
-        kassert!(base.write_log().is_empty());
-        kassert_eq!(root.create(b"blocked", 0o644).err(), Some(VfsError::RoFs));
+        kassert!(!fs.errored());
+        kassert!(!fs.read_only());
+        kassert!(!snap_dev.is_store_full());
+
+        let mut buf = [0u8; 8];
+        let n = pre.read_at(0, &mut buf).map_err(|_| "read pre")?;
+        kassert_eq!(&buf[..n], b"kept");
+
+        let post = root.create(b"after-reset", 0o644).map_err(|_| "create after reset")?;
+        post.write_at(0, b"writable").map_err(|_| "write after reset")?;
+        fs.sync().map_err(|_| "sync after reset")?;
+        Ok(())
+    }
+);
+
+crate::ktest!(
+    fn ext4_live_undo_enomem_before_commit_leaves_volume_intact() {
+        use crate::{kassert, kassert_eq};
+        use lumen_bcache::{BlockCache, BlockDevice, MemBlockDevice};
+
+        struct RestoreHeap;
+        impl Drop for RestoreHeap {
+            fn drop(&mut self) {
+                crate::mm::heap::refuse_from(usize::MAX);
+            }
+        }
+
+        let img = crate::vfs::build_minimal_ext4_image_blocks(256);
+        let base = Arc::new(MemBlockDevice::new(512, (img.len() / 512) as u64));
+        base.seed(0, &img);
+        let store_blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 64;
+        let store = Arc::new(MemBlockDevice::new(512, store_blocks * lumen_snap::SECTORS_PER_BLOCK));
+        lumen_snap::format_store(&*store, [0x74; 16], 0).map_err(|_| "format store")?;
+
+        let (snap_dev, _) = crate::blk::SnapDevice::open_and_recover(
+            base.clone() as Arc<dyn BlockDevice>,
+            store.clone() as Arc<dyn BlockDevice>,
+        )
+        .map_err(|_| "open snap")?;
+        let bcache = Arc::new(SleepMutex::new(
+            BlockCache::new(snap_dev.clone() as Arc<dyn BlockDevice>, 64).map_err(|_| "bcache")?,
+        ));
+        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 230), false, Some(snap_dev.clone()))
+            .map_err(|_| "mount_with_snap")?;
+        fs.update_base_marker(Some(snap_dev.store_id())).map_err(|_| "mark base")?;
+
+        let root = fs.root_inode();
+        let a = root.create(b"a", 0o644).map_err(|_| "create a")?;
+        a.write_at(0, b"v1").map_err(|_| "write v1")?;
+        fs.sync().map_err(|_| "sync pre")?;
+        snap_dev.take_snapshot("s1", 100).map_err(|_| "snap 1")?;
+
+        a.write_at(0, b"v2").map_err(|_| "write v2")?;
+        let b = root.create(b"b", 0o644).map_err(|_| "create b")?;
+        b.write_at(0, b"new").map_err(|_| "write b")?;
+
+        // Refuse the 64 KiB layer-table buffer allocation before the step-4 commit point.
+        let res = {
+            let _guard = RestoreHeap;
+            crate::mm::heap::refuse_from(lumen_snap::TABLE_BLOCKS as usize * lumen_snap::BLOCK_SIZE);
+            fs.live_undo(&snap_dev, lumen_snap::UndoTarget::Latest)
+        };
+        kassert!(matches!(res, Err(LiveUndoError::NoMem)));
+        kassert!(!fs.errored());
+        kassert!(!fs.read_only());
+        kassert_eq!(snap_dev.status().layer_count, 1);
+
+        let mut buf = [0u8; 8];
+        let n = a.read_at(0, &mut buf).map_err(|_| "read a after enomem")?;
+        kassert_eq!(&buf[..n], b"v2");
+        let n = b.read_at(0, &mut buf).map_err(|_| "read b after enomem")?;
+        kassert_eq!(&buf[..n], b"new");
+
+        // Once memory is available, live undo succeeds normally.
+        fs.live_undo(&snap_dev, lumen_snap::UndoTarget::Latest).map_err(|_| "live_undo after")?;
+        let n = a.read_at(0, &mut buf).map_err(|_| "read a after undo")?;
+        kassert_eq!(&buf[..n], b"v1");
+        kassert!(b.is_stale());
         Ok(())
     }
 );

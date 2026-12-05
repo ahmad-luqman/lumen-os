@@ -95,6 +95,55 @@ pub(super) fn filesystems() -> Vec<Arc<dyn FileSystem>> {
     filesystems.into_values().collect()
 }
 
+/// Pre-allocate scratch capacity for detaching stale mounts across every
+/// registered mount namespace before a live `undo` commit point (M11 N2, #658).
+pub(crate) fn prepare_stale_detach() -> Result<(Vec<Arc<MntNamespace>>, lumen_vfs::StaleDetachScratch), VfsError> {
+    let (first, additional) = {
+        let registry = MNT_NAMESPACES.lock();
+        (registry.first.clone(), registry.additional.clone())
+    };
+    let count = usize::from(first.is_some()) + additional.as_deref().map_or(0, <[Weak<MntNamespace>]>::len);
+    let mut namespaces = Vec::new();
+    namespaces.try_reserve_exact(count.saturating_add(8)).map_err(|_| VfsError::NoMem)?;
+    let mut max_mounts = 0usize;
+    for entry in first.iter().chain(additional.as_deref().unwrap_or_default()) {
+        if let Some(ns) = entry.upgrade() {
+            max_mounts = max_mounts.max(ns.mount_count());
+            namespaces.push(ns);
+        }
+    }
+    let scratch = lumen_vfs::StaleDetachScratch::try_with_capacity(max_mounts.saturating_add(8))?;
+    Ok((namespaces, scratch))
+}
+
+/// Detach every mount whose mountpoint or bind root is stale across every
+/// registered mount namespace, using pre-allocated buffers from
+/// [`prepare_stale_detach`] (M11 N2, #658).
+///
+/// Drops retired namespace and mount references strictly outside every spinlock
+/// and Lock 9 guard.
+pub(crate) fn detach_stale_mounts_with(
+    namespaces: &mut Vec<Arc<MntNamespace>>,
+    scratch: &mut lumen_vfs::StaleDetachScratch,
+) -> usize {
+    let (first, additional) = {
+        let registry = MNT_NAMESPACES.lock();
+        (registry.first.clone(), registry.additional.clone())
+    };
+    namespaces.clear();
+    for entry in first.iter().chain(additional.as_deref().unwrap_or_default()) {
+        if let Some(ns) = entry.upgrade() {
+            namespaces.push(ns);
+        }
+    }
+    let mut detached = 0usize;
+    for ns in namespaces.iter() {
+        detached += ns.detach_stale_mounts_with(scratch);
+    }
+    namespaces.clear();
+    detached
+}
+
 pub(super) struct BootMounts;
 pub(super) static BOOT_MOUNTS: BootMounts = BootMounts;
 

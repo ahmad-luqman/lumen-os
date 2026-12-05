@@ -299,7 +299,7 @@ snap [label]                       # take a snapshot and print its id (max 64 la
 snap status                        # store size and use, layer count, open layer blocks, clean mark
 snap list                          # snapshot id, state, parent, blocks, time, label
 snap commit                        # fold every layer into the base volume and empty the store
-undo [all | <id>]                  # schedule undo to latest, first (`all`), or snapshot <id> (N1: takes effect at next boot; volume goes read-only until reboot)
+undo [all | <id>]                  # roll the volume back live to latest, first (`all`), or snapshot <id> (restores immediately without reboot)
 ```
 
 Create or inspect a store image on the host with `tools/mksnapstore.py <path>`

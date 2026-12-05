@@ -10939,3 +10939,188 @@ fn creation_rollback_error_preserves_initialization_error() {
     assert_eq!(open_inode(&env, None, b"/failed", OpenFlags(OpenFlags::O_CREAT), 0o755, 0).err(), Some(VfsError::Perm));
     assert_eq!(root.root.lookup(b"failed").err(), Some(VfsError::NoEnt));
 }
+
+#[test]
+fn stale_error_cache_invalidation_and_namespace_mount_detach() {
+    use crate::namespace::resolve::{CachedLookup, compute_cwd_path as ns_cwd, resolve_path};
+    use core::sync::atomic::AtomicBool;
+
+    assert_eq!(VfsError::Stale.to_errno(), 116);
+    assert_eq!(alloc::format!("{}", VfsError::Stale), "ESTALE (116)");
+
+    struct ToggleStaleInode {
+        inner: Arc<dyn VfsInode>,
+        stale: Arc<AtomicBool>,
+    }
+    impl VfsInode for ToggleStaleInode {
+        fn lock_id(&self) -> u64 {
+            self.inner.lock_id()
+        }
+        fn dev_id(&self) -> DevId {
+            self.inner.dev_id()
+        }
+        fn ino(&self) -> Ino {
+            self.inner.ino()
+        }
+        fn inode_type(&self) -> InodeType {
+            self.inner.inode_type()
+        }
+        fn open_count(&self) -> u32 {
+            self.inner.open_count()
+        }
+        fn inc_open_count(&self) {
+            self.inner.inc_open_count();
+        }
+        fn dec_open_count(&self) -> u32 {
+            self.inner.dec_open_count()
+        }
+        fn is_detached(&self) -> bool {
+            self.inner.is_detached()
+        }
+        fn is_stale(&self) -> bool {
+            self.stale.load(Ordering::Acquire)
+        }
+        fn stat(&self) -> Result<Metadata, VfsError> {
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
+            self.inner.stat()
+        }
+        fn lookup(&self, name: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+            if self.is_stale() {
+                return Err(VfsError::Stale);
+            }
+            self.inner.lookup(name)
+        }
+        fn create(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.create(name, mode)
+        }
+        fn mkdir(&self, name: &[u8], mode: u16) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.mkdir(name, mode)
+        }
+        fn mknod(&self, name: &[u8], t: InodeType, mode: u16, rdev: DevId) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.mknod(name, t, mode, rdev)
+        }
+        fn unlink(&self, name: &[u8]) -> Result<(), VfsError> {
+            self.inner.unlink(name)
+        }
+        fn rmdir(&self, name: &[u8]) -> Result<(), VfsError> {
+            self.inner.rmdir(name)
+        }
+        fn link(&self, name: &[u8], target: &Arc<dyn VfsInode>) -> Result<(), VfsError> {
+            self.inner.link(name, target)
+        }
+        fn symlink(&self, name: &[u8], target: &[u8]) -> Result<Arc<dyn VfsInode>, VfsError> {
+            self.inner.symlink(name, target)
+        }
+        fn readlink(&self) -> Result<Vec<u8>, VfsError> {
+            self.inner.readlink()
+        }
+        fn rename(&self, o: &[u8], d: &Arc<dyn VfsInode>, n: &[u8], f: RenameFlags) -> Result<(), VfsError> {
+            self.inner.rename(o, d, n, f)
+        }
+        fn readdir(&self, c: u64, out: &mut Vec<DirEntry>, m: usize) -> Result<(), VfsError> {
+            self.inner.readdir(c, out, m)
+        }
+        fn truncate(&self, s: u64) -> Result<(), VfsError> {
+            self.inner.truncate(s)
+        }
+        fn set_mode(&self, m: u16) -> Result<(), VfsError> {
+            self.inner.set_mode(m)
+        }
+        fn set_owner(&self, u: Option<u32>, g: Option<u32>) -> Result<(), VfsError> {
+            self.inner.set_owner(u, g)
+        }
+        fn set_times(&self, a: SetTime, m: SetTime) -> Result<(), VfsError> {
+            self.inner.set_times(a, m)
+        }
+        fn read_at(&self, o: u64, b: &mut [u8]) -> Result<usize, VfsError> {
+            self.inner.read_at(o, b)
+        }
+        fn write_at(&self, o: u64, b: &[u8]) -> Result<usize, VfsError> {
+            self.inner.write_at(o, b)
+        }
+        fn read_page(&self, p: u64, b: &mut [u8; 4096]) -> Result<usize, VfsError> {
+            self.inner.read_page(p, b)
+        }
+        fn write_page(&self, p: u64, b: &[u8]) -> Result<(), VfsError> {
+            self.inner.write_page(p, b)
+        }
+        fn sync(&self, d: bool) -> Result<(), VfsError> {
+            self.inner.sync(d)
+        }
+        fn with_locks_mut(&self, f: &mut dyn FnMut(&mut AdvisoryLocks)) -> Result<(), VfsError> {
+            self.inner.with_locks_mut(f)
+        }
+    }
+
+    // 1. Dentry/inode cache invalidation for one device leaves other devices alone.
+    let (env, _root_fs) = setup_vfs();
+    let other_mp = mkdir_at(&env, None, b"/other", 0o755, 0).unwrap();
+    let other_fs = MemFs::new(DevId::TMPFS, "tmpfs", false);
+    env.mount(other_mp, "/other", other_fs).unwrap();
+    let _ = open_inode(&env, None, b"/a", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).unwrap();
+    let (other_file, _) = open_inode(&env, None, b"/other/keep", OpenFlags(OpenFlags::O_CREAT), 0o644, 0).unwrap();
+
+    let mut evicted = env.prepare_fs_invalidation(DevId::ROOT).unwrap();
+    env.invalidate_fs_caches_with(DevId::ROOT, &mut evicted);
+    assert!(env.inode_get(DevId::TMPFS, other_file.ino()).is_some());
+
+    // 2. Stale mountpoint + stale bind root + descendant mounts are detached across namespaces,
+    //    while healthy mounts stay attached; stale cwd yields ENOENT.
+    let root_fs = MemFs::new(DevId::makedev(0, 70), "root", false);
+    let sub_fs1 = MemFs::new(DevId::makedev(0, 71), "sub1", false);
+    let sub_fs2 = MemFs::new(DevId::makedev(0, 72), "sub2", false);
+    let child_fs = MemFs::new(DevId::makedev(0, 73), "child", false);
+    let keep_fs = MemFs::new(DevId::makedev(0, 74), "keep", false);
+
+    let mp_raw = root_fs.root_inode().mkdir(b"stale_mp", 0o755).unwrap();
+    let bind_src_raw = root_fs.root_inode().mkdir(b"stale_bind", 0o755).unwrap();
+    let bind_dst_raw = root_fs.root_inode().mkdir(b"bind_dst", 0o755).unwrap();
+    let keep_mp_raw = root_fs.root_inode().mkdir(b"keep_mp", 0o755).unwrap();
+    let sub_child_mp = sub_fs1.root_inode().mkdir(b"nested", 0o755).unwrap();
+    let _ = sub_child_mp;
+
+    let stale_mp_flag = Arc::new(AtomicBool::new(false));
+    let stale_bind_flag = Arc::new(AtomicBool::new(false));
+
+    // Swap directory entries in MemFs? Simpler: wrap in ToggleStaleInode and construct Paths.
+    let stale_mp_node: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: mp_raw, stale: Arc::clone(&stale_mp_flag) });
+    let stale_bind_node: Arc<dyn VfsInode> =
+        Arc::new(ToggleStaleInode { inner: bind_src_raw, stale: Arc::clone(&stale_bind_flag) });
+
+    let ns = MntNamespace::<TestLocks>::new(root_fs.clone(), 0).unwrap();
+    let ns_root = ns.root().unwrap();
+    let tables = VfsTables::<TestLocks>::new(|_, _| Ok(()), |_, _| Ok(()));
+    let lookup = CachedLookup { caches: &tables, real_access: false };
+
+    let mp_path = ns_root.mount().filesystem_path(stale_mp_node.clone()).unwrap();
+    let bind_src_path = ns_root.mount().filesystem_path(stale_bind_node.clone()).unwrap();
+    let bind_dst_path = ns_root.mount().filesystem_path(bind_dst_raw).unwrap();
+    let keep_mp_path = ns_root.mount().filesystem_path(keep_mp_raw).unwrap();
+
+    // Mount sub_fs1 at stale_mp, child_fs under sub_fs1/nested, bind stale_bind onto bind_dst, and keep_fs at keep_mp.
+    let m1 = ns.mount(&mp_path, sub_fs1, 0).unwrap();
+    let nested = resolve_path(&lookup, &ns_root, &m1, b"nested", ResolveFlags::default()).unwrap();
+    let m_child = ns.mount(&nested, child_fs, 0).unwrap();
+    let m_bind = ns.bind(&bind_src_path, &bind_dst_path, false, &lookup).unwrap();
+    let m_keep = ns.mount(&keep_mp_path, keep_fs, 0).unwrap();
+    let _ = sub_fs2;
+    assert_eq!(ns.mount_count(), 5);
+
+    // Mark stale_mp and stale_bind stale -> detaches m1, m_child (descendant of m1), and m_bind; keeps root & m_keep.
+    stale_mp_flag.store(true, Ordering::Release);
+    stale_bind_flag.store(true, Ordering::Release);
+    assert_eq!(ns_cwd(&lookup, &ns_root, &mp_path), Err(VfsError::NoEnt));
+
+    let mut scratch = StaleDetachScratch::try_with_capacity(ns.mount_count()).unwrap();
+    let detached = ns.detach_stale_mounts_with(&mut scratch);
+    assert_eq!(detached, 3);
+    assert_eq!(ns.mount_count(), 2);
+    assert!(ns.check_mnt(&ns_root).is_ok());
+    assert!(ns.check_mnt(&m_keep).is_ok());
+    assert!(ns.check_mnt(&m1).is_err());
+    assert!(ns.check_mnt(&m_child).is_err());
+    assert!(ns.check_mnt(&m_bind).is_err());
+}

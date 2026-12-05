@@ -385,8 +385,19 @@ impl LayerTable {
     /// Refuses labels exceeding [`MAX_LABEL_LEN`] bytes instead of truncating
     /// mid-character.
     pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        let total_map_pages = self.validate(None)?;
         let mut buf = vec![0u8; TABLE_BYTES];
+        self.encode_into(&mut buf)?;
+        Ok(buf)
+    }
+
+    /// Encode this table into a caller-supplied 64 KiB buffer (`TABLE_BYTES`)
+    /// with CRC-32C (used by live `undo` pre-allocation, #658).
+    pub fn encode_into(&self, buf: &mut [u8]) -> Result<(), FormatError> {
+        if buf.len() != TABLE_BYTES {
+            return Err(FormatError::InvalidTable);
+        }
+        let total_map_pages = self.validate(None)?;
+        buf.fill(0);
         buf[0..8].copy_from_slice(&TABLE_MAGIC);
         buf[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
         buf[12..20].copy_from_slice(&self.seq.to_le_bytes());
@@ -420,9 +431,9 @@ impl LayerTable {
             }
         }
 
-        let crc = crc32c(&buf);
+        let crc = crc32c(buf);
         buf[40..44].copy_from_slice(&crc.to_le_bytes());
-        Ok(buf)
+        Ok(())
     }
 
     /// Decode and validate a 64 KiB layer table buffer against `header`.

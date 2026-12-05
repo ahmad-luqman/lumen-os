@@ -375,6 +375,29 @@ where
     }
 }
 
+/// Pre-allocated scratch storage for [`MntNamespace::detach_stale_mounts_with`]
+/// so detaching stale mounts after a live `undo` commit point allocates nothing
+/// and drops retired mount references strictly outside Lock 9 (M11 N2, #658).
+#[derive(Default)]
+pub struct StaleDetachScratch {
+    roots: Vec<MountId>,
+    ids: Vec<MountId>,
+    removed: Vec<MountEntry>,
+}
+
+impl StaleDetachScratch {
+    /// Fallibly reserve room for detaching up to `max_mounts` mounts.
+    pub fn try_with_capacity(max_mounts: usize) -> Result<Self, VfsError> {
+        let mut roots = Vec::new();
+        let mut ids = Vec::new();
+        let mut removed = Vec::new();
+        roots.try_reserve_exact(max_mounts).map_err(|_| VfsError::NoMem)?;
+        ids.try_reserve_exact(max_mounts).map_err(|_| VfsError::NoMem)?;
+        removed.try_reserve_exact(max_mounts).map_err(|_| VfsError::NoMem)?;
+        Ok(Self { roots, ids, removed })
+    }
+}
+
 /// A copied namespace and the caller's root/cwd translated to its new mounts.
 pub struct NamespaceCopy<F: LockFamily> {
     pub namespace: Arc<MntNamespace<F>>,
@@ -427,6 +450,66 @@ where
     pub fn mounts(&self) -> Vec<(Path, Option<Path>)> {
         let tree = self.tree.lock();
         tree.mounts.values().map(|entry| (entry.mount.root_path(), tree.parent(entry.mount.id))).collect()
+    }
+
+    /// Number of currently attached mounts in this namespace.
+    pub fn mount_count(&self) -> usize {
+        self.tree.lock().mounts.len()
+    }
+
+    /// Detach every mount in this namespace whose mountpoint or bind root is
+    /// stale (`VfsInode::is_stale`), together with all of its descendant
+    /// mounts, as `MNT_DETACH` would (M11 N2, #658).
+    ///
+    /// Retired mount references are dropped strictly after releasing Lock 9.
+    /// Returns the number of detached mounts.
+    pub fn detach_stale_mounts_with(&self, scratch: &mut StaleDetachScratch) -> usize {
+        scratch.roots.clear();
+        scratch.ids.clear();
+        scratch.removed.clear();
+        let count = {
+            let mut tree = self.tree.lock();
+            for (&id, entry) in &tree.mounts {
+                let root_stale = entry.mount.root.inode().is_stale();
+                let mp_stale = entry.parent.as_ref().is_some_and(|(_, mp)| mp.is_stale());
+                if root_stale || mp_stale {
+                    scratch.roots.push(id);
+                }
+            }
+            if scratch.roots.is_empty() {
+                0
+            } else {
+                for &id in tree.mounts.keys() {
+                    if scratch.roots.iter().any(|&r| tree.descendant(id, r)) {
+                        scratch.ids.push(id);
+                    }
+                }
+                for &id in &scratch.ids {
+                    if let Some(entry) = tree.mounts.remove(&id) {
+                        if let Some((parent, inode)) = &entry.parent {
+                            tree.children.remove(&(*parent, inode.ino()));
+                        }
+                        if tree.root == Some(id) {
+                            tree.root = None;
+                        }
+                        scratch.removed.push(entry);
+                    }
+                }
+                tree.generation += 1;
+                scratch.removed.len()
+            }
+        };
+        // Drop detached mounts strictly outside Lock 9.
+        scratch.removed.clear();
+        scratch.ids.clear();
+        scratch.roots.clear();
+        count
+    }
+
+    /// Convenience wrapper around [`Self::detach_stale_mounts_with`].
+    pub fn detach_stale_mounts(&self) -> usize {
+        let mut scratch = StaleDetachScratch::default();
+        self.detach_stale_mounts_with(&mut scratch)
     }
 
     /// Attach a fresh filesystem instance, stacking on the topmost mount at

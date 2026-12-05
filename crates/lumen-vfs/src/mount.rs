@@ -919,6 +919,41 @@ impl<F: LockFamily> VfsTables<F> {
         self.dentries.lock().len()
     }
 
+    /// Pre-allocate scratch capacity for [`Self::invalidate_fs_caches_with`]
+    /// and pre-populate `dev`'s `fs_evict_gen` slot before a live `undo`
+    /// commit point (M11 N2, #658).
+    pub fn prepare_fs_invalidation(&self, dev: DevId) -> Result<Vec<Arc<dyn VfsInode>>, VfsError> {
+        let mut inodes = self.inodes.lock();
+        inodes.ensure_dev_evict_slot(dev);
+        let needed = inodes.dev_entry_count(dev);
+        drop(inodes);
+        let mut evicted = Vec::new();
+        evicted.try_reserve_exact(needed).map_err(|_| VfsError::NoMem)?;
+        Ok(evicted)
+    }
+
+    /// Purge all `DentryCache` and `InodeCache` entries for `dev` in Lock-9
+    /// order (`DentryCache -> InodeCache`), dropping every evicted inode only
+    /// after both Lock-9 guards are released (M11 N2, #658).
+    ///
+    /// Allocates nothing when `evicted` came from [`Self::prepare_fs_invalidation`]
+    /// while the volume's snap gate prevented new entries for `dev`.
+    pub fn invalidate_fs_caches_with(&self, dev: DevId, evicted: &mut Vec<Arc<dyn VfsInode>>) {
+        {
+            let mut dentries = self.dentries.lock();
+            let mut inodes = self.inodes.lock();
+            dentries.invalidate_fs(dev);
+            inodes.evict_fs_into(dev, evicted);
+        }
+        evicted.clear();
+    }
+
+    /// Convenience wrapper around [`Self::invalidate_fs_caches_with`].
+    pub fn invalidate_fs_caches(&self, dev: DevId) {
+        let mut evicted = Vec::new();
+        self.invalidate_fs_caches_with(dev, &mut evicted);
+    }
+
     /// Every active mount, `/` first; the filesystems are asked for their
     /// device, name and read-only flag after the lock is released.
     pub fn list_mounts(&self) -> Vec<MountInfo> {
