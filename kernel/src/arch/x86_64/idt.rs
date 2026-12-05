@@ -825,10 +825,11 @@ fn dispatch(frame: &mut TrapFrame) {
                 };
                 if fault == Some(crate::mm::user_vm::FaultResult::Retry) {
                     // Snap gate closed during a file fault (#655): Lock 1 was
-                    // dropped and we waited for the gate to reopen. Re-run the
-                    // faulting instruction without emitting a PAGE_FAULT event;
-                    // a fatal signal aborts a kernel user copy with -EFAULT.
-                    let fatal = crate::sched::with_current(|t| t.fatal_pending()).unwrap_or(false);
+                    // dropped and we waited for the gate to reopen (or SIGKILL).
+                    // Re-run the faulting instruction without emitting a
+                    // PAGE_FAULT event; a fatal signal aborts a kernel user
+                    // copy with -EFAULT.
+                    let fatal = crate::sched::current_fatal_pending();
                     let _ = super::irq::disable();
                     if let Some(target) = fixup_rip
                         && fatal

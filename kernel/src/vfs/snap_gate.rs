@@ -1,14 +1,16 @@
 //! Per-volume snapshot admission gate (`ARCHITECTURE.md` section 8, N1; #655).
 //!
-//! Outside section 9's lock order: entered at the top of ext4 VFS entry points
-//! with at most Lock 0 held (never Locks 1–10); the fault path calls
-//! [`SnapGate::try_enter`] under Lock 1 and, when closed, drops Lock 1, calls
-//! [`SnapGate::wait_open`] with no lock held, and returns `FaultResult::Retry`.
+//! Outside section 9's lock order (Lock 0a): entered at the top of ext4 VFS
+//! entry points with at most Lock 0 held (never Locks 1–10, except the ELF
+//! loader's documented Lock-1 read of a fresh unshared space); the fault path
+//! calls [`SnapGate::try_enter`] under Lock 1 and, when closed, drops Lock 1,
+//! calls [`SnapGate::wait_open`] with no lock held, and returns
+//! `FaultResult::Retry`.
 //!
-//! Closer threads take turns through the per-volume closer lock, wait killably
-//! with no lock held for active operations to drain to zero (giving up with
-//! `EBUSY` after 10 s), and hold a non-`Clone` [`GateClosed`] token whose drop
-//! reopens the gate.
+//! Closer threads take turns through a per-volume sleeping closer lock
+//! (`AtomicBool` + `WaitQueue`), wait killably with no lock held for active
+//! operations to drain to zero (giving up with `EBUSY` after 10 s), and hold a
+//! non-`Clone` [`GateClosed`] token whose drop reopens the gate.
 
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -32,14 +34,26 @@ struct GateState {
 /// Per-volume admission gate controlling in-flight ext4 operations.
 pub struct SnapGate {
     id: u64,
-    closer_held: SpinLock<bool>,
-    closer_atomic: AtomicBool,
+    closer_held: AtomicBool,
     closer_wait: WaitQueue,
     inner: SpinLock<GateState>,
     closed: AtomicBool,
     active: AtomicUsize,
     open_wait: WaitQueue,
     drain_wait: WaitQueue,
+    #[cfg(feature = "ktest")]
+    open_waiters: AtomicUsize,
+    #[cfg(feature = "ktest")]
+    open_waiters_total: AtomicUsize,
+    #[cfg(feature = "ktest")]
+    closer_waiters: AtomicUsize,
+}
+
+fn wait_killable_or_intr(queue: &WaitQueue, ready: impl Fn() -> bool) -> Result<(), VfsError> {
+    match queue.wait_killable(None, ready) {
+        Wake::Woken | Wake::TimedOut => Ok(()),
+        Wake::Interrupted => Err(VfsError::Intr),
+    }
 }
 
 impl SnapGate {
@@ -49,14 +63,19 @@ impl SnapGate {
         assert!(id != 0 && id < (1u64 << 48), "snap gate id overflow");
         Arc::new(Self {
             id,
-            closer_held: SpinLock::new(false),
-            closer_atomic: AtomicBool::new(false),
+            closer_held: AtomicBool::new(false),
             closer_wait: WaitQueue::new(),
             inner: SpinLock::new(GateState { closed: false, active: 0 }),
             closed: AtomicBool::new(false),
             active: AtomicUsize::new(0),
             open_wait: WaitQueue::new(),
             drain_wait: WaitQueue::new(),
+            #[cfg(feature = "ktest")]
+            open_waiters: AtomicUsize::new(0),
+            #[cfg(feature = "ktest")]
+            open_waiters_total: AtomicUsize::new(0),
+            #[cfg(feature = "ktest")]
+            closer_waiters: AtomicUsize::new(0),
         })
     }
 
@@ -67,25 +86,11 @@ impl SnapGate {
     /// waits killably (`SIGKILL` only) while the gate is closed, returning
     /// `Err(VfsError::Intr)` if killed.
     pub fn enter(self: &Arc<Self>) -> Result<GateGuard, VfsError> {
-        if sched::snap_gate_depth(self.id) > 0 {
-            sched::inc_snap_gate_depth(self.id);
-            return Ok(GateGuard { gate: Arc::clone(self), counted: false });
-        }
         loop {
-            {
-                let mut s = self.inner.lock();
-                if !s.closed {
-                    s.active += 1;
-                    self.active.store(s.active, Ordering::SeqCst);
-                    drop(s);
-                    sched::inc_snap_gate_depth(self.id);
-                    return Ok(GateGuard { gate: Arc::clone(self), counted: true });
-                }
+            if let Some(guard) = self.try_enter() {
+                return Ok(guard);
             }
-            match self.open_wait.wait_killable(None, || !self.closed.load(Ordering::SeqCst)) {
-                Wake::Woken | Wake::TimedOut => {}
-                Wake::Interrupted => return Err(VfsError::Intr),
-            }
+            self.wait_open()?;
         }
     }
 
@@ -122,10 +127,15 @@ impl SnapGate {
             if !self.closed.load(Ordering::SeqCst) {
                 return Ok(());
             }
-            match self.open_wait.wait_killable(None, || !self.closed.load(Ordering::SeqCst)) {
-                Wake::Woken | Wake::TimedOut => {}
-                Wake::Interrupted => return Err(VfsError::Intr),
+            #[cfg(feature = "ktest")]
+            {
+                self.open_waiters.fetch_add(1, Ordering::SeqCst);
+                self.open_waiters_total.fetch_add(1, Ordering::SeqCst);
             }
+            let res = wait_killable_or_intr(&self.open_wait, || !self.closed.load(Ordering::SeqCst));
+            #[cfg(feature = "ktest")]
+            self.open_waiters.fetch_sub(1, Ordering::SeqCst);
+            res?;
         }
     }
 
@@ -186,20 +196,35 @@ impl SnapGate {
         self.active.load(Ordering::SeqCst)
     }
 
+    /// Number of threads currently blocked in [`Self::wait_open`].
+    #[cfg(feature = "ktest")]
+    pub fn open_waiters(&self) -> usize {
+        self.open_waiters.load(Ordering::SeqCst)
+    }
+
+    /// Cumulative count of [`Self::wait_open`] waits entered on this gate.
+    #[cfg(feature = "ktest")]
+    pub fn open_waiters_total(&self) -> usize {
+        self.open_waiters_total.load(Ordering::SeqCst)
+    }
+
+    /// Number of threads currently blocked waiting to become the closer.
+    #[cfg(feature = "ktest")]
+    pub fn closer_waiters(&self) -> usize {
+        self.closer_waiters.load(Ordering::SeqCst)
+    }
+
     fn acquire_closer(&self) -> Result<(), VfsError> {
         loop {
-            {
-                let mut held = self.closer_held.lock();
-                if !*held {
-                    *held = true;
-                    self.closer_atomic.store(true, Ordering::SeqCst);
-                    return Ok(());
-                }
+            if self.closer_held.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                return Ok(());
             }
-            match self.closer_wait.wait_killable(None, || !self.closer_atomic.load(Ordering::SeqCst)) {
-                Wake::Woken | Wake::TimedOut => {}
-                Wake::Interrupted => return Err(VfsError::Intr),
-            }
+            #[cfg(feature = "ktest")]
+            self.closer_waiters.fetch_add(1, Ordering::SeqCst);
+            let res = wait_killable_or_intr(&self.closer_wait, || !self.closer_held.load(Ordering::SeqCst));
+            #[cfg(feature = "ktest")]
+            self.closer_waiters.fetch_sub(1, Ordering::SeqCst);
+            res?;
         }
     }
 
@@ -212,11 +237,7 @@ impl SnapGate {
             self.closed.store(false, Ordering::SeqCst);
         }
         self.open_wait.wake_all();
-        {
-            let mut held = self.closer_held.lock();
-            *held = false;
-            self.closer_atomic.store(false, Ordering::SeqCst);
-        }
+        self.closer_held.store(false, Ordering::SeqCst);
         self.closer_wait.wake_one();
     }
 }
@@ -259,10 +280,42 @@ impl Drop for GateClosed {
     }
 }
 
+/// Spawn a ktest thread that closes `gate`, waits until the gate is closed and
+/// drained, and holds `GateClosed` until the returned release flag is set true.
+#[cfg(feature = "ktest")]
+pub(crate) fn close_on_thread(
+    gate: &Arc<SnapGate>,
+    name: &'static str,
+) -> Result<(sched::JoinHandle, Arc<AtomicBool>), &'static str> {
+    let closed_ready = Arc::new(AtomicBool::new(false));
+    let release = Arc::new(AtomicBool::new(false));
+    let g = Arc::clone(gate);
+    let ready = Arc::clone(&closed_ready);
+    let rel = Arc::clone(&release);
+    let handle = sched::spawn(name, move || {
+        if let Ok(tok) = g.close_with_timeout(2_000_000_000) {
+            ready.store(true, Ordering::Release);
+            while !rel.load(Ordering::Acquire) {
+                sched::yield_now();
+            }
+            drop(tok);
+        }
+    })
+    .map_err(|_| "spawn closer")?;
+    if !crate::smp::spin_until(time::now_ns() + 2_000_000_000, || closed_ready.load(Ordering::Acquire)) {
+        release.store(true, Ordering::Release);
+        handle.join();
+        return Err("closer did not close gate");
+    }
+    Ok((handle, release))
+}
+
 #[cfg(feature = "ktest")]
 mod tests {
     use super::*;
     use crate::{kassert, kassert_eq};
+
+    const WAIT_NS: u64 = 2_000_000_000;
 
     crate::ktest!(
         fn snap_gate_nested_entry_passes_while_closed() {
@@ -280,8 +333,7 @@ mod tests {
             let rel_flag = Arc::clone(&release_closer);
             let handle = sched::spawn("gate-closer", move || {
                 c_flag.store(true, Ordering::Release);
-                if let Ok(tok) = g.close_with_timeout(2_000_000_000) {
-                    // Closer's own nested enter must pass while holding GateClosed.
+                if let Ok(tok) = g.close_with_timeout(WAIT_NS) {
                     let nested = g.enter();
                     assert!(nested.is_ok(), "closer nested enter failed");
                     drop(nested);
@@ -294,16 +346,11 @@ mod tests {
             })
             .map_err(|_| "spawn closer")?;
 
-            // Wait until closer has marked the gate closed and is draining.
-            let wait_deadline = time::now_ns() + 2_000_000_000;
-            while !gate.is_closed() && time::now_ns() < wait_deadline {
-                sched::yield_now();
-            }
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || gate.is_closed()));
             kassert!(closing.load(Ordering::Acquire));
-            kassert!(gate.is_closed());
             kassert!(!closed_ok.load(Ordering::Acquire));
 
-            // Nested enter and try_enter on this thread (already at depth 1) must pass!
+            // Nested enter and try_enter on this thread (already at depth 1) must pass.
             let inner1 = gate.enter().map_err(|_| "nested enter while closed")?;
             let inner2 = gate.try_enter().ok_or("nested try_enter while closed")?;
             kassert_eq!(gate.active_count(), 1);
@@ -313,12 +360,7 @@ mod tests {
 
             // Releasing outer lets the closer finish draining.
             drop(outer);
-            let drain_deadline = time::now_ns() + 2_000_000_000;
-            while !closed_ok.load(Ordering::Acquire) && time::now_ns() < drain_deadline {
-                sched::yield_now();
-            }
-            kassert!(closed_ok.load(Ordering::Acquire));
-            // Now at depth 0 while closed, try_enter must return None.
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || closed_ok.load(Ordering::Acquire)));
             kassert!(gate.try_enter().is_none());
 
             release_closer.store(true, Ordering::Release);
@@ -330,21 +372,108 @@ mod tests {
     );
 
     crate::ktest!(
+        fn snap_gate_depth_zero_blocks_while_closed_and_resumes() {
+            let gate = SnapGate::new();
+            let closed = gate.close_with_timeout(WAIT_NS).map_err(|_| "close")?;
+
+            let entered = Arc::new(AtomicBool::new(false));
+            let g = Arc::clone(&gate);
+            let e = Arc::clone(&entered);
+            let waiter = sched::spawn("gate-waiter", move || {
+                if let Ok(_guard) = g.enter() {
+                    e.store(true, Ordering::Release);
+                }
+            })
+            .map_err(|_| "spawn waiter")?;
+
+            // Wait deterministically until the depth-0 entrant blocks in wait_open.
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || gate.open_waiters() == 1));
+            kassert!(!entered.load(Ordering::Acquire));
+
+            drop(closed);
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || entered.load(Ordering::Acquire)));
+            waiter.join();
+            kassert_eq!(gate.active_count(), 0);
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
+        fn snap_gate_killable_waits_return_eintr() {
+            let gate = SnapGate::new();
+            let closed = gate.close_with_timeout(WAIT_NS).map_err(|_| "close")?;
+
+            // 1. SIGKILL a depth-0 entrant waiting in enter() -> VfsError::Intr.
+            let target_thread: Arc<SpinLock<Option<Arc<sched::Thread>>>> = Arc::new(SpinLock::new(None));
+            let result_code = Arc::new(AtomicUsize::new(0));
+            let g = Arc::clone(&gate);
+            let tt = Arc::clone(&target_thread);
+            let rc = Arc::clone(&result_code);
+            let h1 = sched::spawn("gate-kill-ent", move || {
+                *tt.lock() = sched::current();
+                let code = match g.enter() {
+                    Err(VfsError::Intr) => 1,
+                    Ok(_) => 2,
+                    Err(_) => 3,
+                };
+                rc.store(code, Ordering::Release);
+            })
+            .map_err(|_| "spawn entrant")?;
+
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || {
+                gate.open_waiters() == 1 && target_thread.lock().is_some()
+            }));
+            let t1 = target_thread.lock().clone().ok_or("missing thread")?;
+            t1.set_fatal_pending();
+            sched::kick(&t1);
+            h1.join();
+            kassert_eq!(result_code.load(Ordering::Acquire), 1);
+
+            // 2. SIGKILL a second closer waiting in acquire_closer -> VfsError::Intr.
+            let closer_thread: Arc<SpinLock<Option<Arc<sched::Thread>>>> = Arc::new(SpinLock::new(None));
+            let closer_code = Arc::new(AtomicUsize::new(0));
+            let g2 = Arc::clone(&gate);
+            let ct = Arc::clone(&closer_thread);
+            let cc = Arc::clone(&closer_code);
+            let h2 = sched::spawn("gate-kill-cls", move || {
+                *ct.lock() = sched::current();
+                let code = match g2.close_with_timeout(WAIT_NS) {
+                    Err(VfsError::Intr) => 1,
+                    Ok(_) => 2,
+                    Err(_) => 3,
+                };
+                cc.store(code, Ordering::Release);
+            })
+            .map_err(|_| "spawn closer")?;
+
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || {
+                gate.closer_waiters() == 1 && closer_thread.lock().is_some()
+            }));
+            let t2 = closer_thread.lock().clone().ok_or("missing closer thread")?;
+            t2.set_fatal_pending();
+            sched::kick(&t2);
+            h2.join();
+            kassert_eq!(closer_code.load(Ordering::Acquire), 1);
+
+            drop(closed);
+            kassert!(!gate.is_closed());
+            Ok(())
+        }
+    );
+
+    crate::ktest!(
         fn snap_gate_two_closers_take_turns() {
             let gate = SnapGate::new();
-            let first = gate.close_with_timeout(2_000_000_000).map_err(|_| "first close")?;
+            let first = gate.close_with_timeout(WAIT_NS).map_err(|_| "first close")?;
 
-            let started = Arc::new(AtomicBool::new(false));
             let second_got = Arc::new(AtomicBool::new(false));
             let release = Arc::new(AtomicBool::new(false));
 
             let g = Arc::clone(&gate);
-            let s = Arc::clone(&started);
             let got = Arc::clone(&second_got);
             let rel = Arc::clone(&release);
             let h = sched::spawn("gate-closer-2", move || {
-                s.store(true, Ordering::Release);
-                if let Ok(tok) = g.close_with_timeout(2_000_000_000) {
+                if let Ok(tok) = g.close_with_timeout(WAIT_NS) {
                     got.store(true, Ordering::Release);
                     while !rel.load(Ordering::Acquire) {
                         sched::yield_now();
@@ -354,20 +483,11 @@ mod tests {
             })
             .map_err(|_| "spawn closer 2")?;
 
-            let start_deadline = time::now_ns() + 1_000_000_000;
-            while !started.load(Ordering::Acquire) && time::now_ns() < start_deadline {
-                sched::yield_now();
-            }
-            time::sleep(20_000_000);
-            // Closer 2 must wait while Closer 1 holds GateClosed.
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || gate.closer_waiters() == 1));
             kassert!(!second_got.load(Ordering::Acquire));
 
             drop(first);
-            let turn_deadline = time::now_ns() + 2_000_000_000;
-            while !second_got.load(Ordering::Acquire) && time::now_ns() < turn_deadline {
-                sched::yield_now();
-            }
-            kassert!(second_got.load(Ordering::Acquire));
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || second_got.load(Ordering::Acquire)));
             release.store(true, Ordering::Release);
             h.join();
             kassert!(!gate.is_closed());
@@ -393,11 +513,7 @@ mod tests {
             })
             .map_err(|_| "spawn holder")?;
 
-            let deadline = time::now_ns() + 1_000_000_000;
-            while !entered.load(Ordering::Acquire) && time::now_ns() < deadline {
-                sched::yield_now();
-            }
-            kassert!(entered.load(Ordering::Acquire));
+            kassert!(crate::smp::spin_until(time::now_ns() + WAIT_NS, || entered.load(Ordering::Acquire)));
 
             // Short injected deadline (20 ms) must return EBUSY and reopen the gate.
             kassert_eq!(gate.close_with_timeout(20_000_000).err(), Some(VfsError::Busy));

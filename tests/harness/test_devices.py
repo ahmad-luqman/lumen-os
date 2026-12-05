@@ -264,6 +264,7 @@ def test_every_turns_every_device_on():
         {"blk_mib": True},
         {"blk_mib": 1.5},
         {"blk_mib": 4, "blk_image": Path("/d.img")},
+        {"blk_image": Path("/same.img"), "snapstore": Path("/same.img")},
         {"blk_readonly": True},
         {"forward": (80, 80)},
         {"forward": (0,)},

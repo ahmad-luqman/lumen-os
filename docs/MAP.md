@@ -288,7 +288,10 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   references from the single inode guard; `Mapped::kept` retains each through
   unmap, replacement, remap and fork; retired references drop after Lock 1),
   `munmap`/`mprotect`/`brk`, the page-fault paths (zero-fill, the
-  page cache's pages, copy-on-write, dirty promotion, `FaultResult::BusError`),
+  page cache's pages, copy-on-write, dirty promotion, `FaultResult::BusError`,
+  `FaultResult::Retry` and `handle_page_fault_retrying` for closed snap gates #655),
+  `write_protect_file_mappings` / `write_protect_shared_file` (cross-space
+  shared-leaf write-protection before snap sync, #655),
   `invalidate_file_from`, `Mappers` and `invalidate_file_mappings`
   (cross-space truncation invalidation + shootdown, #378), `futex_key`
   (`linux::futex::KeyResolution`, #383), teardown (every counted frame released);
@@ -2007,7 +2010,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   (`[patch.crates-io]`, out of the workspace; #313: the htree hash's
   signedness from `s_flags`; #350: the allocators' search bounded to one
   pass over the groups, only `NoSpace` retried shorter, a count/bitmap
-  mismatch reported as its own error).
+  mismatch reported as its own error; #655: `Superblock::set_lumen_snap_marker`
+  preserves the 32-byte base marker at `s_reserved` `0x3d8..0x3f8` across
+  superblock writes before recomputing `s_checksum`).
 - `apps/`: the WASM apps (M5), their own cargo workspace (out of the root
   one; every directory but dot ones a member, named after its crate; output
   in `target-apps/`) for `wasm32-unknown-unknown`, `no_std`
@@ -2033,7 +2038,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
 - `tools/harness/lumen_harness/`: `__init__.py` (`require_image`,
   `require_dev_rootfs`, `require_runtime_rootfs`, `require_heavy_shard` with
   the shared heavy shard-budget method), `qemu.py` (the only place QEMU command lines
-  are built; virtio devices through `Devices`; `press`/`type_text` for keys,
+  are built; virtio devices through `Devices`, including `Devices.snapstore`
+  and `Machine.snapstore_image` kept across boots (#655); `press`/`type_text` for keys,
   `move_pointer`/`click` for the tablet; #453: restricted IPv4 user networking,
   `Devices.services` TCP guest forwards to per-run Unix sockets (`Service`
   port/path tuples), `_user_netdev` shared option builder,

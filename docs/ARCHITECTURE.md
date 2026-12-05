@@ -9515,7 +9515,7 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
   is replayed: the base's marker must equal the store id, `Committing` and
   `Dropping` states included. A mismatch logs `ERROR`, ignores the store,
   and writes nothing to either disk (and a marked base mounts read-only,
-  above). With an empty table there is nothing to check; the next first
+  above). An unmarked or same-id base has nothing to check; the next first
   `snap` marks the base again.
 - **`Committing`:** the commit is redone.
 - **`undo_target`, or any `Dropping` layer:** the undo is finished: the
@@ -9540,7 +9540,7 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
   - **Lumen departs:** an `fsync` after snapshot N isn't durable across a
     crash while a snapshot exists.
   - The log line: `WARN  snap: crash recovery emptied the open layer N (M
-    blocks); the volume is at snapshot N`.
+    blocks as of the last clean shutdown); the volume is at snapshot N`.
 - **Torn writes:** a table copy that fails its check is ignored. If layer
   K's map can't be read while the base is still frozen (Open, Sealed or
   Dropping layers), K and every layer above it are dropped (they are deltas
@@ -9580,8 +9580,8 @@ volume's latch is TRIPPED or FROZEN, and while an undo is pending.
   - It takes Lock 8 of the base and of the store **one at a time**, never
     both together.
   - It is never taken in a page-table or frame-lock path.
-- **The closer lock** is a `SleepMutex` outside the order, like the gate:
-  taken with no lock held, before closing.
+- **The closer lock** is a sleeping lock (`AtomicBool` + `WaitQueue`,
+  outside the order like the gate): taken with no lock held, before closing.
 
 **Log lines:**
 - `INFO  snap: snapshot N taken (label L)`
@@ -14460,10 +14460,13 @@ charges with atomics and drops retired snapshots after both guards.
     block maps, merged index and store allocator, and C1's audit region
     writes; taken under BlockCache, takes the base's and the store's Lock 8
     one at a time, never both. The per-volume snap gate (`vfs::snap_gate::SnapGate`,
-    N1, #655) and its closer lock are outside this order: entered at an ext4
-    operation's top with at most a Lock 0 held, never with a lock 1–10 (the
-    fault path try-enters under Lock 1, and on a closed gate drops it, waits
-    and returns `FaultResult::Retry`; dirty reclaim try-enters and skips dirty
+    N1, #655) and its closer lock (sleeping `AtomicBool` + `WaitQueue`) are
+    outside this order: entered at an ext4 operation's top with at most a Lock
+    0 held, never with a lock 1–10 (exception: `mm/user_vm.rs`'s ELF loader
+    reads the executable under Lock 1 into a fresh space that joins no
+    `Mappers` list, so the write-protect pass never takes its Lock 1; the fault
+    path try-enters under Lock 1, and on a closed gate drops it, waits and
+    returns `FaultResult::Retry`; dirty reclaim try-enters and skips dirty
     pages while closed), and its closer waits with no lock held
  8. BlockDevice request lock (SleepMutex)
  9. Short-held VFS lookup tables (never held across locks 1–8 or I/O):

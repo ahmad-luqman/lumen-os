@@ -25,23 +25,16 @@ pub use virtio_blk::{DRIVER, device, devices, replace_cache};
 /// volume's base device (#655).
 static WRITE_PROTECTED: [AtomicBool; MAX_BLK_DEVICES] = [const { AtomicBool::new(false) }; MAX_BLK_DEVICES];
 
-/// Mark logical device `id` as isolated from `blk write`.
-pub fn mark_write_protected(id: usize) {
+/// Mark or unmark logical device `id` as isolated from `blk write`.
+pub fn set_write_protected(id: usize, protected: bool) {
     if let Some(slot) = WRITE_PROTECTED.get(id) {
-        slot.store(true, Ordering::Release);
+        slot.store(protected, Ordering::Release);
     }
 }
 
 /// Whether `blk write` must refuse logical device `id`.
 pub fn is_write_protected(id: usize) -> bool {
     WRITE_PROTECTED.get(id).is_some_and(|slot| slot.load(Ordering::Acquire))
-}
-
-#[cfg(feature = "ktest")]
-pub(crate) fn set_write_protected_for_test(id: usize, protected: bool) {
-    if let Some(slot) = WRITE_PROTECTED.get(id) {
-        slot.store(protected, Ordering::Release);
-    }
 }
 
 /// Usage string for the `blk` shell command (matching `Command::usage`).
@@ -324,13 +317,9 @@ crate::ktest!(
         let store = Arc::new(MemBlockDevice::new(512, 128 * lumen_snap::SECTORS_PER_BLOCK));
         lumen_snap::format_store(&*store, [0x7au8; 16], 16).map_err(|_| "format store")?;
 
-        let (snap_dev, _) = SnapDevice::open_and_recover(
-            0,
-            base.clone() as Arc<dyn BlockDevice>,
-            1,
-            store.clone() as Arc<dyn BlockDevice>,
-        )
-        .map_err(|_| "open snap")?;
+        let (snap_dev, _) =
+            SnapDevice::open_and_recover(base.clone() as Arc<dyn BlockDevice>, store.clone() as Arc<dyn BlockDevice>)
+                .map_err(|_| "open snap")?;
         lumen_snap::write_base_marker(&*base, Some(snap_dev.store_id())).map_err(|_| "mark base")?;
         model[..4096].copy_from_slice(&base.durable_snapshot()[..4096]);
         snap_dev.take_snapshot("split-ktest", 1).map_err(|_| "snap 1")?;
@@ -368,12 +357,12 @@ crate::ktest!(
         let was_protected = is_write_protected(0);
         let writes_before = dev.io_counts().1;
 
-        set_write_protected_for_test(0, true);
+        set_write_protected(0, true);
         let mut console = Captured::default();
         let history = lumen_shell::History::new(0);
         let args = vec![String::from("write"), String::from("0"), String::from("0"), String::from("aa")];
         command(&mut Ctx::new(&mut console, false, &history), &args);
-        set_write_protected_for_test(0, was_protected);
+        set_write_protected(0, was_protected);
 
         kassert!(console.text.contains("protected by the snapshot store"));
         kassert_eq!(dev.io_counts().1, writes_before);

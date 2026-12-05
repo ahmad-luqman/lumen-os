@@ -7,20 +7,21 @@
 //! - Blocks `1 .. 1 + TABLE_BLOCKS`: Layer table copy A
 //! - Blocks `1 + TABLE_BLOCKS .. 1 + 2 * TABLE_BLOCKS`: Layer table copy B
 //! - Blocks `data_start_block .. audit_start_block`: Data & map-page pool
-//! - Blocks `audit_start_block .. total_blocks`: Fixed 16 MiB audit region (C1)
+//! - Blocks `audit_start_block .. total_blocks`: Audit region (default 16 MiB;
+//!   start and size in the header; C1)
 
+use alloc::collections::BTreeSet;
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
+pub use lumen_bcache::BLOCK_SIZE;
 use lumen_bcache::{BlockDevice, BlockError};
 
 use crate::crc32c::{crc32c, ext4_sb_crc32c};
 
-/// Logical block size of the snapshot store (4 KiB = 8 sectors).
-pub const BLOCK_SIZE: usize = 4096;
 /// Number of 512-byte sectors per 4 KiB block.
-pub const SECTORS_PER_BLOCK: u64 = 8;
+pub const SECTORS_PER_BLOCK: u64 = (BLOCK_SIZE / lumen_bcache::SECTOR_SIZE) as u64;
 
 /// Maximum number of layers supported by a snapshot store.
 pub const MAX_LAYERS: usize = 64;
@@ -75,6 +76,10 @@ const TABLE_FLAG_CLEAN: u32 = 1 << 0;
 const MAP_PAGE_HEADER_SIZE: usize = 32;
 /// Maximum `(volume_block, store_block)` entries stored in one 4 KiB map page.
 pub const MAP_ENTRIES_PER_PAGE: usize = (BLOCK_SIZE - MAP_PAGE_HEADER_SIZE) / 16;
+/// Maximum data/map pool size in 4 KiB blocks that a single layer table can
+/// reference even across `MAX_LAYERS` layers (one trailing partial map page
+/// per layer).
+pub const MAX_POOL_BLOCKS: u64 = ((MAX_TABLE_MAP_PAGES - MAX_LAYERS) * MAP_ENTRIES_PER_PAGE) as u64;
 
 /// Which copy of the A/B layer table is active.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -118,6 +123,9 @@ impl StoreHeader {
         let audit_start_block = total_blocks.checked_sub(audit_block_count).ok_or(FormatError::StoreTooSmall)?;
         if audit_start_block <= data_start_block {
             return Err(FormatError::StoreTooSmall);
+        }
+        if audit_start_block - data_start_block > MAX_POOL_BLOCKS {
+            return Err(FormatError::StoreTooLarge);
         }
         Ok(Self {
             version: FORMAT_VERSION,
@@ -198,30 +206,16 @@ impl StoreHeader {
         if total_blocks == 0 || total_blocks > device_blocks {
             return Err(FormatError::InvalidGeometry);
         }
-        if table_blocks != TABLE_BLOCKS || table_a_block != 1 || table_b_block != 1 + TABLE_BLOCKS {
+        let expected = Self::new(store_id, total_blocks, audit_block_count)?;
+        if table_a_block != expected.table_a_block
+            || table_b_block != expected.table_b_block
+            || table_blocks != expected.table_blocks
+            || data_start_block != expected.data_start_block
+            || audit_start_block != expected.audit_start_block
+        {
             return Err(FormatError::InvalidGeometry);
         }
-        if data_start_block != 1 + 2 * TABLE_BLOCKS {
-            return Err(FormatError::InvalidGeometry);
-        }
-        if audit_start_block.checked_add(audit_block_count) != Some(total_blocks) {
-            return Err(FormatError::InvalidGeometry);
-        }
-        if audit_start_block <= data_start_block {
-            return Err(FormatError::InvalidGeometry);
-        }
-        Ok(Some(Self {
-            version,
-            block_size,
-            store_id,
-            total_blocks,
-            table_a_block,
-            table_b_block,
-            table_blocks,
-            data_start_block,
-            audit_start_block,
-            audit_block_count,
-        }))
+        Ok(Some(expected))
     }
 }
 
@@ -285,15 +279,109 @@ impl LayerTable {
         Self { seq: 0, next_layer_id: 1, clean: false, undo_target: None, layers: Vec::new() }
     }
 
-    /// Encode this table into a 64 KiB buffer (`TABLE_BYTES`) with CRC-32C.
-    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
-        if self.layers.len() > MAX_LAYERS {
+    /// Validate table invariants (layer order, parent chain, states,
+    /// `undo_target`, label lengths, and distinct map-page store blocks).
+    pub fn validate(&self, header: Option<&StoreHeader>) -> Result<(), FormatError> {
+        if self.next_layer_id == 0 || self.layers.len() > MAX_LAYERS {
             return Err(FormatError::InvalidTable);
         }
         let total_map_pages: usize = self.layers.iter().map(|l| l.map_pages.len()).sum();
         if total_map_pages > MAX_TABLE_MAP_PAGES {
             return Err(FormatError::InvalidTable);
         }
+        if self.layers.is_empty() {
+            if self.clean || self.undo_target.is_some() {
+                return Err(FormatError::InvalidTable);
+            }
+            return Ok(());
+        }
+
+        let mut seen_pages = BTreeSet::new();
+        let mut prev_id = 0u32;
+        for (i, layer) in self.layers.iter().enumerate() {
+            if layer.id == 0 || layer.id >= self.next_layer_id || layer.label.len() > MAX_LABEL_LEN {
+                return Err(FormatError::InvalidTable);
+            }
+            if i == 0 {
+                if layer.parent != 0 {
+                    return Err(FormatError::InvalidTable);
+                }
+            } else if layer.id <= prev_id || layer.parent != prev_id {
+                return Err(FormatError::InvalidTable);
+            }
+            prev_id = layer.id;
+            for &blk in &layer.map_pages {
+                if let Some(h) = header
+                    && (blk < h.data_start_block || blk >= h.audit_start_block)
+                {
+                    return Err(FormatError::InvalidTable);
+                }
+                if !seen_pages.insert(blk) {
+                    return Err(FormatError::InvalidTable);
+                }
+            }
+        }
+
+        let any_committing = self.layers.iter().any(|l| l.state == LayerState::Committing);
+        let any_dropping = self.layers.iter().any(|l| l.state == LayerState::Dropping);
+        if any_committing {
+            if !self.layers.iter().all(|l| l.state == LayerState::Committing)
+                || self.clean
+                || self.undo_target.is_some()
+            {
+                return Err(FormatError::InvalidTable);
+            }
+        } else if any_dropping {
+            // Non-empty non-Dropping prefix followed by Dropping suffix; never
+            // all Dropping, never Open below the top, never clean.
+            let Some(first_drop) = self.layers.iter().position(|l| l.state == LayerState::Dropping) else {
+                unreachable!();
+            };
+            if first_drop == 0 || self.clean {
+                return Err(FormatError::InvalidTable);
+            }
+            if !self.layers[..first_drop].iter().all(|l| l.state == LayerState::Sealed)
+                || !self.layers[first_drop..].iter().all(|l| l.state == LayerState::Dropping)
+            {
+                return Err(FormatError::InvalidTable);
+            }
+        } else {
+            let last_idx = self.layers.len() - 1;
+            if !self.layers[..last_idx].iter().all(|l| l.state == LayerState::Sealed)
+                || self.layers[last_idx].state != LayerState::Open
+            {
+                return Err(FormatError::InvalidTable);
+            }
+        }
+
+        if let Some(tid) = self.undo_target
+            && (self.clean || !self.layers.iter().any(|l| l.id == tid))
+        {
+            return Err(FormatError::InvalidTable);
+        }
+        Ok(())
+    }
+
+    /// Truncate the table to `keep_idx`, reopening that layer as an empty Open
+    /// layer and clearing `undo_target` and `clean`.
+    pub fn truncate_to_open(&mut self, keep_idx: usize) {
+        self.layers.truncate(keep_idx + 1);
+        if let Some(top) = self.layers.last_mut() {
+            top.state = LayerState::Open;
+            top.map_pages.clear();
+            top.block_count = 0;
+        }
+        self.undo_target = None;
+        self.clean = false;
+    }
+
+    /// Encode this table into a 64 KiB buffer (`TABLE_BYTES`) with CRC-32C.
+    ///
+    /// Refuses labels exceeding [`MAX_LABEL_LEN`] bytes instead of truncating
+    /// mid-character.
+    pub fn encode(&self) -> Result<Vec<u8>, FormatError> {
+        self.validate(None)?;
+        let total_map_pages: usize = self.layers.iter().map(|l| l.map_pages.len()).sum();
         let mut buf = vec![0u8; TABLE_BYTES];
         buf[0..8].copy_from_slice(&TABLE_MAGIC);
         buf[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
@@ -310,7 +398,7 @@ impl LayerTable {
         for (i, layer) in self.layers.iter().enumerate() {
             let base = TABLE_HEADER_SIZE + i * LAYER_ENTRY_SIZE;
             let label_bytes = layer.label.as_bytes();
-            let label_len = label_bytes.len().min(MAX_LABEL_LEN);
+            let label_len = label_bytes.len();
             buf[base..base + 4].copy_from_slice(&layer.id.to_le_bytes());
             buf[base + 4..base + 8].copy_from_slice(&layer.parent.to_le_bytes());
             buf[base + 8] = layer.state as u8;
@@ -320,7 +408,7 @@ impl LayerTable {
             buf[base + 16..base + 20].copy_from_slice(&(layer.map_pages.len() as u32).to_le_bytes());
             buf[base + 20..base + 28].copy_from_slice(&layer.created_sec.to_le_bytes());
             buf[base + 28..base + 36].copy_from_slice(&layer.block_count.to_le_bytes());
-            buf[base + 36..base + 36 + label_len].copy_from_slice(&label_bytes[..label_len]);
+            buf[base + 36..base + 36 + label_len].copy_from_slice(label_bytes);
             for &page_blk in &layer.map_pages {
                 let off = MAP_LIST_OFFSET + map_cursor * 8;
                 buf[off..off + 8].copy_from_slice(&page_blk.to_le_bytes());
@@ -341,12 +429,7 @@ impl LayerTable {
         if buf[0..8] != TABLE_MAGIC {
             return Err(FormatError::InvalidTable);
         }
-        let stored_crc = read_u32(buf, 40);
-        let mut crc_state = crate::crc32c::update(!0u32, &buf[..40]);
-        crc_state = crate::crc32c::update(crc_state, &[0u8; 4]);
-        crc_state = crate::crc32c::update(crc_state, &buf[44..]);
-        let computed = crc_state ^ !0u32;
-        if stored_crc != computed {
+        if read_u32(buf, 40) != crc_with_hole(buf, 40) {
             return Err(FormatError::BadChecksum);
         }
         let version = read_u32(buf, 8);
@@ -390,16 +473,15 @@ impl LayerTable {
             let mut map_pages = Vec::with_capacity(map_len);
             for j in map_off..map_end {
                 let blk = read_u64(buf, MAP_LIST_OFFSET + j * 8);
-                if blk < header.data_start_block || blk >= header.audit_start_block {
-                    return Err(FormatError::InvalidTable);
-                }
                 map_pages.push(blk);
             }
             layers.push(LayerMeta { id, parent, state, created_sec, block_count, label, map_pages });
         }
 
         let undo_target = if undo_raw == 0 { None } else { Some(undo_raw) };
-        Ok(Self { seq, next_layer_id, clean: (flags & TABLE_FLAG_CLEAN) != 0, undo_target, layers })
+        let table = Self { seq, next_layer_id, clean: (flags & TABLE_FLAG_CLEAN) != 0, undo_target, layers };
+        table.validate(Some(header))?;
+        Ok(table)
     }
 }
 
@@ -439,12 +521,7 @@ pub fn decode_map_page(
     if buf[0..8] != MAP_MAGIC {
         return Err(FormatError::InvalidMapPage);
     }
-    let stored_crc = read_u32(buf, 20);
-    let mut crc_state = crate::crc32c::update(!0u32, &buf[..20]);
-    crc_state = crate::crc32c::update(crc_state, &[0u8; 4]);
-    crc_state = crate::crc32c::update(crc_state, &buf[24..]);
-    let computed = crc_state ^ !0u32;
-    if stored_crc != computed {
+    if read_u32(buf, 20) != crc_with_hole(buf, 20) {
         return Err(FormatError::BadChecksum);
     }
     let layer_id = read_u32(buf, 8);
@@ -582,6 +659,7 @@ pub fn format_store<S: BlockDevice + ?Sized>(
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FormatError {
     StoreTooSmall,
+    StoreTooLarge,
     BadChecksum,
     UnsupportedVersion(u32),
     InvalidGeometry,
@@ -589,6 +667,13 @@ pub enum FormatError {
     InvalidMapPage,
     NotExt4,
     Io(BlockError),
+}
+
+fn crc_with_hole(buf: &[u8], crc_off: usize) -> u32 {
+    let mut state = crate::crc32c::update(!0u32, &buf[..crc_off]);
+    state = crate::crc32c::update(state, &[0u8; 4]);
+    state = crate::crc32c::update(state, &buf[crc_off + 4..]);
+    state ^ !0u32
 }
 
 fn read_u16(buf: &[u8], off: usize) -> u16 {

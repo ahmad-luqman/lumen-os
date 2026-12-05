@@ -18,8 +18,6 @@ use crate::sync::SleepMutex;
 /// Block-level copy-on-write snapshot device wrapping a base volume and a
 /// snapshot store (`ARCHITECTURE.md` section 8, N1; Lock 7a).
 pub struct SnapDevice {
-    base_blk_id: usize,
-    store_blk_id: usize,
     base_info: BlockInfo,
     store_id: [u8; 16],
     /// Set when a CoW write runs out of free store blocks so `ext4`'s
@@ -35,39 +33,18 @@ impl SnapDevice {
     /// Open `store` paired with `base` and run boot recovery.
     ///
     /// Never formats a disk. Leaves both disks untouched on `NotAStore`,
-    /// `ForeignStore`, or `CommitMapUnreadable`.
+    /// `ForeignStore`, `CommitMapUnreadable`, or `Io`.
     pub fn open_and_recover(
-        base_blk_id: usize,
         base: Arc<dyn BlockDevice>,
-        store_blk_id: usize,
         store: Arc<dyn BlockDevice>,
     ) -> Result<(Arc<Self>, RecoveryReport), OpenError> {
         let (engine, report) = SnapEngine::open_and_recover(base, store)?;
         let base_info = engine.info();
         let store_id = engine.store_id();
         Ok((
-            Arc::new(Self {
-                base_blk_id,
-                store_blk_id,
-                base_info,
-                store_id,
-                store_full: AtomicBool::new(false),
-                state: SleepMutex::new(engine),
-            }),
+            Arc::new(Self { base_info, store_id, store_full: AtomicBool::new(false), state: SleepMutex::new(engine) }),
             report,
         ))
-    }
-
-    /// Logical `blk` id of the base volume.
-    #[allow(dead_code)]
-    pub fn base_blk_id(&self) -> usize {
-        self.base_blk_id
-    }
-
-    /// Logical `blk` id of the snapshot store.
-    #[allow(dead_code)]
-    pub fn store_blk_id(&self) -> usize {
-        self.store_blk_id
     }
 
     /// 128-bit store identifier.
@@ -80,14 +57,14 @@ impl SnapDevice {
         self.store_full.load(Ordering::Acquire)
     }
 
-    /// Reset the `store_full` flag (used by N2 live undo after freeing blocks).
-    #[allow(dead_code)]
+    /// Reset the `store_full` flag after live undo frees store blocks.
+    #[expect(dead_code, reason = "used by N2 live undo after freeing blocks")]
     pub fn clear_store_full(&self) {
         self.store_full.store(false, Ordering::Release);
     }
 
-    /// Audit region `(start_block, block_count)` in 4 KiB store blocks (for C1).
-    #[allow(dead_code)]
+    /// Audit region `(start_block, block_count)` in 4 KiB store blocks.
+    #[expect(dead_code, reason = "used by C1 audit log")]
     pub fn audit_region(&self) -> (u64, u64) {
         self.state.lock().audit_region()
     }
@@ -95,6 +72,13 @@ impl SnapDevice {
     /// Whether any snapshot layer exists (base is frozen).
     pub fn has_layers(&self) -> bool {
         self.state.lock().has_layers()
+    }
+
+    /// Whether a commit has reached step 3 (`Committing` durable) and has not
+    /// completed step 5a yet.
+    #[expect(dead_code, reason = "exposed for commit retry diagnostics")]
+    pub fn is_committing(&self) -> bool {
+        self.state.lock().is_committing()
     }
 
     /// Pending N1 next-boot undo target, if any.
@@ -147,18 +131,18 @@ impl SnapDevice {
     pub fn clear_clean_if_set(&self) -> Result<(), SnapError> {
         self.state.lock().clear_clean_if_set()
     }
-}
 
-fn map_snap_block_err(err: SnapError, store_full: &AtomicBool) -> BlockError {
-    match err {
-        SnapError::Io(e) => e,
-        SnapError::StoreFull => {
-            store_full.store(true, Ordering::Release);
-            BlockError::Io
-        }
-        SnapError::ReadOnly => BlockError::ReadOnly,
-        SnapError::TooManyLayers | SnapError::NoSnapshots | SnapError::NotFound | SnapError::Format(_) => {
-            BlockError::Io
+    fn map_err(&self, err: SnapError) -> BlockError {
+        match err {
+            SnapError::Io(e) => e,
+            SnapError::StoreFull => {
+                self.store_full.store(true, Ordering::Release);
+                BlockError::Io
+            }
+            SnapError::ReadOnly => BlockError::ReadOnly,
+            SnapError::TooManyLayers | SnapError::NoSnapshots | SnapError::NotFound | SnapError::Format(_) => {
+                BlockError::Io
+            }
         }
     }
 }
@@ -169,14 +153,14 @@ impl BlockDevice for SnapDevice {
     }
 
     fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
-        self.state.lock().read_sectors(lba, buf).map_err(|e| map_snap_block_err(e, &self.store_full))
+        self.state.lock().read_sectors(lba, buf).map_err(|e| self.map_err(e))
     }
 
     fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
-        self.state.lock().write_sectors(lba, buf).map_err(|e| map_snap_block_err(e, &self.store_full))
+        self.state.lock().write_sectors(lba, buf).map_err(|e| self.map_err(e))
     }
 
     fn flush(&self) -> Result<(), BlockError> {
-        self.state.lock().flush().map_err(|e| map_snap_block_err(e, &self.store_full))
+        self.state.lock().flush().map_err(|e| self.map_err(e))
     }
 }

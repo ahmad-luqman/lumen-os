@@ -7,12 +7,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt;
 
-use lumen_bcache::{BlockDevice, BlockError, BlockInfo, SECTOR_SIZE};
+use lumen_bcache::{BLOCK_SIZE, BlockDevice, BlockError, BlockInfo, SECTOR_SIZE};
 
 use crate::format::{
-    BLOCK_SIZE, FormatError, LayerMeta, LayerState, LayerTable, MAP_ENTRIES_PER_PAGE, MAX_LABEL_LEN, MAX_LAYERS,
-    SECTORS_PER_BLOCK, StoreHeader, TABLE_BYTES, TableSlot, decode_map_page, encode_map_page, probe_header,
-    read_base_marker, write_base_marker,
+    FormatError, LayerMeta, LayerState, LayerTable, MAP_ENTRIES_PER_PAGE, MAX_LABEL_LEN, MAX_LAYERS, SECTORS_PER_BLOCK,
+    StoreHeader, TABLE_BYTES, TableSlot, decode_map_page, encode_map_page, probe_header, read_base_marker,
+    write_base_marker,
 };
 
 /// Maximum store pool utilization percentage allowed when taking a new snapshot.
@@ -75,12 +75,14 @@ pub enum OpenError {
     CorruptHeader(FormatError),
     /// Neither A nor B layer table copy passed validation/checksum.
     CorruptTables,
-    /// Store has active layers whose `store_id` does not match the base volume's marker.
+    /// Base volume marker does not match this store's `store_id` (either the
+    /// store has layers for another base, or an empty store was paired with a
+    /// base already marked for another store).
     ForeignStore,
-    /// Commit recovery failed because layer `layer_id`'s map could not be read;
+    /// Commit recovery failed because layer `layer_id`'s map was corrupt;
     /// base may have partial committed blocks, so recovery fails closed.
     CommitMapUnreadable { layer_id: u32 },
-    /// Device I/O error during open/recovery.
+    /// Device I/O error during open/recovery (never treated as corruption).
     Io(BlockError),
     /// Format error during recovery.
     Format(FormatError),
@@ -101,25 +103,33 @@ impl From<FormatError> for OpenError {
     }
 }
 
+/// Base superblock marker state when opening an empty snapshot store.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmptyBase {
+    /// Base carries no snapshot marker (never snapshotted, or commit finished step 5b).
+    Unmarked,
+    /// Base carries this store's own marker (previous commit crashed between step 5a and 5b).
+    MarkedOurs,
+}
+
 /// Outcome of [`SnapEngine::open_and_recover`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RecoveryReport {
-    /// Store has no layers (passthrough mode). `base_marked_matching` is true
-    /// when a previous commit crashed after clearing the store table but before
-    /// clearing the base marker.
-    Empty { base_marked_matching: bool },
+    /// Store has no layers (passthrough mode).
+    Empty { base: EmptyBase },
     /// Store had `clean = true` and all maps validated; Open layer preserved.
     Clean,
-    /// Crash recovery emptied the Open layer `snapshot_id` (`dropped_blocks`
-    /// previously persisted blocks discarded); volume is at snapshot `snapshot_id`.
+    /// Crash recovery emptied the Open layer `snapshot_id` (`dropped_blocks` is
+    /// the persisted block count as of the last clean shutdown; `0` if never
+    /// cleanly shut down since `snapshot_id`); volume is at snapshot `snapshot_id`.
     CrashEmptiedOpen { snapshot_id: u32, dropped_blocks: u64 },
     /// Pending `undo_target` or `Dropping` layers were finished; volume is at
     /// snapshot `target_id`.
     Undone { target_id: u32, dropped_layers: usize },
     /// Interrupted `Committing` state was redone to completion; store is now empty.
     Committed { layers: usize, blocks: u64 },
-    /// Unreadable/corrupt map page in layer `snapshot_id` while base was still
-    /// frozen: that layer was emptied and all layers above it were dropped.
+    /// Corrupt map page in layer `snapshot_id` while base was still frozen:
+    /// that layer was emptied and `dropped_layers` layers above it were dropped.
     CorruptMapDropped { snapshot_id: u32, dropped_layers: usize },
 }
 
@@ -193,15 +203,18 @@ impl FreeBitmap {
         Self { pool_start, pool_len, free_count: pool_len, hint_word: 0, words }
     }
 
+    fn locate(&self, block: u64) -> Option<(usize, u64)> {
+        let rel = block.checked_sub(self.pool_start)?;
+        if rel >= self.pool_len {
+            return None;
+        }
+        Some(((rel / 64) as usize, 1u64 << (rel % 64)))
+    }
+
     fn mark_used(&mut self, block: u64) {
-        let Some(rel) = block.checked_sub(self.pool_start) else {
+        let Some((w, bit)) = self.locate(block) else {
             return;
         };
-        if rel >= self.pool_len {
-            return;
-        }
-        let w = (rel / 64) as usize;
-        let bit = 1u64 << (rel % 64);
         if (self.words[w] & bit) != 0 {
             self.words[w] &= !bit;
             self.free_count -= 1;
@@ -209,14 +222,9 @@ impl FreeBitmap {
     }
 
     fn mark_free(&mut self, block: u64) {
-        let Some(rel) = block.checked_sub(self.pool_start) else {
+        let Some((w, bit)) = self.locate(block) else {
             return;
         };
-        if rel >= self.pool_len {
-            return;
-        }
-        let w = (rel / 64) as usize;
-        let bit = 1u64 << (rel % 64);
         if (self.words[w] & bit) == 0 {
             self.words[w] |= bit;
             self.free_count += 1;
@@ -265,7 +273,7 @@ pub struct SnapEngine<B: BlockDevice, S: BlockDevice> {
     header: StoreHeader,
     table: LayerTable,
     active_slot: TableSlot,
-    /// Maps for Sealed layers, keyed by layer id (`volume_block -> store_block`).
+    /// Maps for Sealed (or Committing) layers, keyed by layer id (`volume_block -> store_block`).
     sealed_maps: BTreeMap<u32, BTreeMap<u64, u64>>,
     /// In-memory map for the current Open top layer (`volume_block -> store_block`).
     open_map: BTreeMap<u64, u64>,
@@ -278,11 +286,40 @@ pub struct SnapEngine<B: BlockDevice, S: BlockDevice> {
 }
 
 impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
+    #[allow(clippy::too_many_arguments)]
+    fn assemble(
+        base: B,
+        store: S,
+        header: StoreHeader,
+        table: LayerTable,
+        active_slot: TableSlot,
+        sealed_maps: BTreeMap<u32, BTreeMap<u64, u64>>,
+        open_map: BTreeMap<u64, u64>,
+        base_marked: bool,
+    ) -> Self {
+        let base_info = base.info();
+        let mut engine = Self {
+            base,
+            store,
+            base_info,
+            free_blocks: FreeBitmap::new_all_free(header.data_start_block, header.pool_blocks()),
+            header,
+            table,
+            active_slot,
+            sealed_maps,
+            open_map,
+            merged_index: BTreeMap::new(),
+            base_marked,
+        };
+        engine.rebuild_index_and_free_pool();
+        engine
+    }
+
     /// Open `store` paired with `base` and run full boot recovery.
     ///
     /// Never formats a disk. Never writes to either disk when returning
-    /// [`OpenError::NotAStore`], [`OpenError::ForeignStore`], or
-    /// [`OpenError::CommitMapUnreadable`].
+    /// [`OpenError::NotAStore`], [`OpenError::ForeignStore`],
+    /// [`OpenError::CommitMapUnreadable`], or [`OpenError::Io`].
     pub fn open_and_recover(base: B, store: S) -> Result<(Self, RecoveryReport), OpenError> {
         let header = match probe_header(&store) {
             Ok(Some(h)) => h,
@@ -292,43 +329,41 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         };
 
         let (table, active_slot) = read_newest_valid_table(&store, &header)?;
-        let base_info = base.info();
         let base_marker = read_base_marker(&base)?;
 
-        // Pairing check: whenever the table isn't empty, the base's marker must
-        // match `header.store_id` before anything is replayed.
-        if !table.layers.is_empty() {
-            if base_marker != Some(header.store_id) {
-                return Err(OpenError::ForeignStore);
-            }
-        } else {
-            let base_marked_matching = base_marker == Some(header.store_id);
-            let engine = Self {
+        // Pairing check runs before any replay or passthrough attachment.
+        if table.layers.is_empty() {
+            let base_state = match base_marker {
+                None => EmptyBase::Unmarked,
+                Some(id) if id == header.store_id => EmptyBase::MarkedOurs,
+                Some(_) => return Err(OpenError::ForeignStore),
+            };
+            let engine = Self::assemble(
                 base,
                 store,
-                base_info,
-                free_blocks: FreeBitmap::new_all_free(header.data_start_block, header.pool_blocks()),
                 header,
                 table,
                 active_slot,
-                sealed_maps: BTreeMap::new(),
-                open_map: BTreeMap::new(),
-                merged_index: BTreeMap::new(),
-                base_marked: base_marked_matching,
-            };
-            return Ok((engine, RecoveryReport::Empty { base_marked_matching }));
+                BTreeMap::new(),
+                BTreeMap::new(),
+                base_state == EmptyBase::MarkedOurs,
+            );
+            return Ok((engine, RecoveryReport::Empty { base: base_state }));
+        }
+        if base_marker != Some(header.store_id) {
+            return Err(OpenError::ForeignStore);
         }
 
         // Case 1: Committing — redo step 4 (newest copy only) and step 5.
         if table.layers.iter().any(|l| l.state == LayerState::Committing) {
-            let mut merged: BTreeMap<u64, (u32, u64)> = BTreeMap::new();
-            for layer in &table.layers {
-                let map = load_layer_map(&store, &header, layer)
-                    .map_err(|_| OpenError::CommitMapUnreadable { layer_id: layer.id })?;
-                for (vol_blk, store_blk) in map {
-                    merged.insert(vol_blk, (layer.id, store_blk));
+            let maps = match load_maps(&store, &header, &table.layers) {
+                Ok(m) => m,
+                Err(MapLoadError::Io(e)) => return Err(OpenError::Io(e)),
+                Err(MapLoadError::Corrupt { idx, .. }) => {
+                    return Err(OpenError::CommitMapUnreadable { layer_id: table.layers[idx].id });
                 }
-            }
+            };
+            let merged = merge_layer_maps(&table.layers, &maps, None);
             let copied = copy_merged_to_base(&base, &store, &merged)?;
             base.flush()?;
 
@@ -337,25 +372,12 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             next_table.layers.clear();
             next_table.clean = false;
             next_table.undo_target = None;
-            next_table.seq = next_table.seq.wrapping_add(1);
-            let next_slot = active_slot.other();
-            write_table_durable(&store, &header, next_slot, &next_table)?;
+            let next_slot = publish_table(&store, &header, active_slot, &mut next_table)?;
 
             write_base_marker(&base, None)?;
 
-            let engine = Self {
-                base,
-                store,
-                base_info,
-                free_blocks: FreeBitmap::new_all_free(header.data_start_block, header.pool_blocks()),
-                header,
-                table: next_table,
-                active_slot: next_slot,
-                sealed_maps: BTreeMap::new(),
-                open_map: BTreeMap::new(),
-                merged_index: BTreeMap::new(),
-                base_marked: false,
-            };
+            let engine =
+                Self::assemble(base, store, header, next_table, next_slot, BTreeMap::new(), BTreeMap::new(), false);
             return Ok((engine, RecoveryReport::Committed { layers: layer_count, blocks: copied }));
         }
 
@@ -366,90 +388,47 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             } else {
                 table.layers.iter().rposition(|l| l.state != LayerState::Dropping).unwrap_or(0)
             };
-            let target_id = table.layers[target_idx].id;
-
-            let mut sealed_maps = BTreeMap::new();
-            for idx in 0..target_idx {
-                let layer = &table.layers[idx];
-                match load_layer_map(&store, &header, layer) {
-                    Ok(map) => {
-                        sealed_maps.insert(layer.id, map);
-                    }
-                    Err(_) => {
-                        return finish_corrupt_map_drop(base, store, header, table, active_slot, idx, sealed_maps);
-                    }
+            return match load_maps(&store, &header, &table.layers[..target_idx]) {
+                Ok(sealed_maps) => {
+                    drop_above(base, store, header, table, active_slot, target_idx, sealed_maps, DropKind::Undo)
                 }
-            }
-
-            let dropped_layers = table.layers.len() - 1 - target_idx;
-            let mut next_table = table;
-            next_table.layers.truncate(target_idx + 1);
-            if let Some(top) = next_table.layers.last_mut() {
-                top.state = LayerState::Open;
-                top.map_pages.clear();
-                top.block_count = 0;
-            }
-            next_table.undo_target = None;
-            next_table.clean = false;
-            next_table.seq = next_table.seq.wrapping_add(1);
-            let next_slot = active_slot.other();
-            write_table_durable(&store, &header, next_slot, &next_table)?;
-
-            let mut engine = Self {
-                base,
-                store,
-                base_info,
-                free_blocks: FreeBitmap::new_all_free(header.data_start_block, header.pool_blocks()),
-                header,
-                table: next_table,
-                active_slot: next_slot,
-                sealed_maps,
-                open_map: BTreeMap::new(),
-                merged_index: BTreeMap::new(),
-                base_marked: true,
+                Err(MapLoadError::Io(e)) => Err(OpenError::Io(e)),
+                Err(MapLoadError::Corrupt { idx, loaded }) => {
+                    drop_above(base, store, header, table, active_slot, idx, loaded, DropKind::Corrupt)
+                }
             };
-            engine.rebuild_index_and_free_pool();
-            return Ok((engine, RecoveryReport::Undone { target_id, dropped_layers }));
         }
 
         // Case 3: Normal Sealed + Open layers.
         let top_idx = table.layers.len() - 1;
-        let mut sealed_maps = BTreeMap::new();
-        for idx in 0..top_idx {
-            let layer = &table.layers[idx];
-            match load_layer_map(&store, &header, layer) {
-                Ok(map) => {
-                    sealed_maps.insert(layer.id, map);
-                }
-                Err(_) => {
-                    return finish_corrupt_map_drop(base, store, header, table, active_slot, idx, sealed_maps);
-                }
+        let sealed_maps = match load_maps(&store, &header, &table.layers[..top_idx]) {
+            Ok(m) => m,
+            Err(MapLoadError::Io(e)) => return Err(OpenError::Io(e)),
+            Err(MapLoadError::Corrupt { idx, loaded }) => {
+                return drop_above(base, store, header, table, active_slot, idx, loaded, DropKind::Corrupt);
             }
-        }
+        };
 
         let top = &table.layers[top_idx];
         let top_id = top.id;
         if table.clean {
             match load_layer_map(&store, &header, top) {
                 Ok(open_map) => {
-                    let mut engine = Self {
+                    let engine = Self::assemble(base, store, header, table, active_slot, sealed_maps, open_map, true);
+                    return Ok((engine, RecoveryReport::Clean));
+                }
+                Err(FormatError::Io(e)) => return Err(OpenError::Io(e)),
+                Err(_) => {
+                    return drop_above(
                         base,
                         store,
-                        base_info,
-                        free_blocks: FreeBitmap::new_all_free(header.data_start_block, header.pool_blocks()),
                         header,
                         table,
                         active_slot,
+                        top_idx,
                         sealed_maps,
-                        open_map,
-                        merged_index: BTreeMap::new(),
-                        base_marked: true,
-                    };
-                    engine.rebuild_index_and_free_pool();
-                    return Ok((engine, RecoveryReport::Clean));
-                }
-                Err(_) => {
-                    return finish_corrupt_map_drop(base, store, header, table, active_slot, top_idx, sealed_maps);
+                        DropKind::Corrupt,
+                    );
                 }
             }
         }
@@ -457,35 +436,15 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         // Unclean (crash): empty the Open layer so the volume returns to snapshot `top_id`.
         let dropped_blocks = top.block_count;
         let needs_table_write = !top.map_pages.is_empty() || top.block_count != 0 || top.state != LayerState::Open;
-        let (final_table, final_slot) = if needs_table_write {
-            let mut next_table = table;
-            let top_mut = next_table.layers.last_mut().expect("non-empty layers");
-            top_mut.state = LayerState::Open;
-            top_mut.map_pages.clear();
-            top_mut.block_count = 0;
-            next_table.clean = false;
-            next_table.seq = next_table.seq.wrapping_add(1);
-            let next_slot = active_slot.other();
-            write_table_durable(&store, &header, next_slot, &next_table)?;
-            (next_table, next_slot)
+        let mut final_table = table;
+        let final_slot = if needs_table_write {
+            final_table.truncate_to_open(top_idx);
+            publish_table(&store, &header, active_slot, &mut final_table)?
         } else {
-            (table, active_slot)
+            active_slot
         };
 
-        let mut engine = Self {
-            base,
-            store,
-            base_info,
-            free_blocks: FreeBitmap::new_all_free(header.data_start_block, header.pool_blocks()),
-            header,
-            table: final_table,
-            active_slot: final_slot,
-            sealed_maps,
-            open_map: BTreeMap::new(),
-            merged_index: BTreeMap::new(),
-            base_marked: true,
-        };
-        engine.rebuild_index_and_free_pool();
+        let engine = Self::assemble(base, store, header, final_table, final_slot, sealed_maps, BTreeMap::new(), true);
         Ok((engine, RecoveryReport::CrashEmptiedOpen { snapshot_id: top_id, dropped_blocks }))
     }
 
@@ -517,6 +476,12 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     /// Whether any snapshot layer currently exists (base is frozen).
     pub fn has_layers(&self) -> bool {
         !self.table.layers.is_empty()
+    }
+
+    /// Whether a commit has reached step 3 (`Committing` durable) and has not
+    /// finished step 5a yet.
+    pub fn is_committing(&self) -> bool {
+        self.table.layers.iter().any(|l| l.state == LayerState::Committing)
     }
 
     /// Whether an N1 next-boot undo is currently pending.
@@ -574,51 +539,37 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         if !self.table.clean {
             return Ok(());
         }
-        let mut next_table = self.table.clone();
-        next_table.clean = false;
-        next_table.seq = next_table.seq.wrapping_add(1);
-        let next_slot = self.active_slot.other();
-        write_table_durable(&self.store, &self.header, next_slot, &next_table)?;
-        self.table = next_table;
-        self.active_slot = next_slot;
+        let mut next = self.table.clone();
+        next.clean = false;
+        self.publish(next)?;
         Ok(())
     }
 
     /// Persist the Open layer's map pages and durably set `clean = true`
     /// (called during clean shutdown/reboot while holding `GateClosed`).
     pub fn mark_clean(&mut self) -> Result<(), SnapError> {
+        if self.is_committing() {
+            return Err(SnapError::ReadOnly);
+        }
         if self.table.layers.is_empty() || self.table.undo_target.is_some() {
             return Ok(());
         }
         self.store.flush()?;
         self.base.flush()?;
 
-        let top_id = self.table.layers.last().expect("non-empty layers").id;
-        let old_pages = self.table.layers.last().expect("non-empty layers").map_pages.clone();
-        let new_pages = self.write_open_map_pages_durable(top_id)?;
-
-        let mut next_table = self.table.clone();
-        let top = next_table.layers.last_mut().expect("non-empty layers");
-        top.map_pages = new_pages.clone();
-        top.block_count = self.open_map.len() as u64;
-        next_table.clean = true;
-        next_table.seq = next_table.seq.wrapping_add(1);
-        let next_slot = self.active_slot.other();
-
-        if let Err(e) = write_table_durable(&self.store, &self.header, next_slot, &next_table) {
-            self.free_pages(&new_pages);
-            return Err(e.into());
-        }
-
-        self.table = next_table;
-        self.active_slot = next_slot;
-        self.free_pages(&old_pages);
+        self.publish_with_open_map(|next, new_pages, count| {
+            let top = next.layers.last_mut().expect("non-empty layers");
+            top.map_pages = new_pages;
+            top.block_count = count;
+            next.clean = true;
+            Ok(())
+        })?;
         Ok(())
     }
 
     /// Validate that a new snapshot can be taken right now (no I/O).
     pub fn can_take_snapshot(&self) -> Result<(), SnapError> {
-        if self.table.undo_target.is_some() || self.base_info.read_only {
+        if self.table.undo_target.is_some() || self.base_info.read_only || self.is_committing() {
             return Err(SnapError::ReadOnly);
         }
         if self.table.layers.len() >= MAX_LAYERS {
@@ -648,7 +599,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             write_base_marker(&self.base, Some(self.header.store_id))?;
             self.base_marked = true;
         }
-        self.take_snapshot(label, created_sec)
+        self.take_snapshot_checked(label, created_sec)
     }
 
     /// Seal the current Open top layer (if any) and open a new layer `N`.
@@ -658,61 +609,51 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     /// the first snapshot).
     pub fn take_snapshot(&mut self, label: &str, created_sec: i64) -> Result<u32, SnapError> {
         self.can_take_snapshot()?;
+        self.take_snapshot_checked(label, created_sec)
+    }
 
+    fn take_snapshot_checked(&mut self, label: &str, created_sec: i64) -> Result<u32, SnapError> {
         // Flush any dirty Open layer data blocks (and base before first freeze).
         self.store.flush()?;
         self.base.flush()?;
 
-        let mut old_open_pages = Vec::new();
-        let mut new_sealed_pages = Vec::new();
         let prev_top_id = self.table.layers.last().map(|l| l.id);
-
-        if let Some(prev_id) = prev_top_id {
-            old_open_pages = self.table.layers.last().expect("prev top").map_pages.clone();
-            new_sealed_pages = self.write_open_map_pages_durable(prev_id)?;
-        }
-
         let new_id = self.table.next_layer_id;
+        let next_layer_id = new_id.checked_add(1).ok_or(SnapError::TooManyLayers)?;
         let truncated_label = truncate_utf8(label, MAX_LABEL_LEN);
 
-        let mut next_table = self.table.clone();
-        if let Some(prev) = next_table.layers.last_mut() {
-            prev.state = LayerState::Sealed;
-            prev.map_pages = new_sealed_pages.clone();
-            prev.block_count = self.open_map.len() as u64;
-        }
-        next_table.layers.push(LayerMeta {
-            id: new_id,
-            parent: prev_top_id.unwrap_or(0),
-            state: LayerState::Open,
-            created_sec,
-            block_count: 0,
-            label: String::from(truncated_label),
-            map_pages: Vec::new(),
-        });
-        next_table.next_layer_id = new_id.checked_add(1).ok_or(SnapError::TooManyLayers)?;
-        next_table.clean = false;
-        next_table.seq = next_table.seq.wrapping_add(1);
-        let next_slot = self.active_slot.other();
+        self.publish_with_open_map(|next, new_sealed_pages, count| {
+            if let Some(prev) = next.layers.last_mut() {
+                prev.state = LayerState::Sealed;
+                prev.map_pages = new_sealed_pages;
+                prev.block_count = count;
+            }
+            next.layers.push(LayerMeta {
+                id: new_id,
+                parent: prev_top_id.unwrap_or(0),
+                state: LayerState::Open,
+                created_sec,
+                block_count: 0,
+                label: String::from(truncated_label),
+                map_pages: Vec::new(),
+            });
+            next.next_layer_id = next_layer_id;
+            next.clean = false;
+            Ok(())
+        })?;
 
-        if let Err(e) = write_table_durable(&self.store, &self.header, next_slot, &next_table) {
-            self.free_pages(&new_sealed_pages);
-            return Err(e.into());
-        }
-
-        // Durable: now advance in-memory state and free superseded map pages.
         if let Some(prev_id) = prev_top_id {
             let sealed_map = core::mem::take(&mut self.open_map);
             self.sealed_maps.insert(prev_id, sealed_map);
         }
-        self.table = next_table;
-        self.active_slot = next_slot;
-        self.free_pages(&old_open_pages);
         Ok(new_id)
     }
 
     /// Fold every layer into `base` (commit steps 2..=5a), leaving the store
     /// table empty and durable.
+    ///
+    /// If a previous commit failed after step 3 (`is_committing()`), retrying
+    /// skips directly to step 4 and finishes the commit idempotently.
     ///
     /// Callers that run above a live `BlockCache` (the kernel) should then clear
     /// the base marker through `BlockCache` + `ext4plus::Superblock` and sync;
@@ -725,32 +666,22 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             return Ok(CommitReport { layers: 0, blocks: 0 });
         }
 
-        // Step 2: flush Open data and durably persist Open layer map pages.
-        self.store.flush()?;
-        let top_id = self.table.layers.last().expect("non-empty layers").id;
-        let old_open_pages = self.table.layers.last().expect("non-empty layers").map_pages.clone();
-        let new_open_pages = self.write_open_map_pages_durable(top_id)?;
-
-        // Step 3: mark all layers `Committing` durably.
-        let mut committing_table = self.table.clone();
-        if let Some(top) = committing_table.layers.last_mut() {
-            top.map_pages = new_open_pages.clone();
-            top.block_count = self.open_map.len() as u64;
+        // Steps 2-3: unless retrying a commit that already made `Committing` durable,
+        // flush Open data, persist Open map pages, and mark all layers `Committing`.
+        if !self.is_committing() {
+            self.store.flush()?;
+            self.publish_with_open_map(|next, new_open_pages, count| {
+                if let Some(top) = next.layers.last_mut() {
+                    top.map_pages = new_open_pages;
+                    top.block_count = count;
+                }
+                for layer in &mut next.layers {
+                    layer.state = LayerState::Committing;
+                }
+                next.clean = false;
+                Ok(())
+            })?;
         }
-        for layer in &mut committing_table.layers {
-            layer.state = LayerState::Committing;
-        }
-        committing_table.clean = false;
-        committing_table.seq = committing_table.seq.wrapping_add(1);
-        let commit_slot = self.active_slot.other();
-
-        if let Err(e) = write_table_durable(&self.store, &self.header, commit_slot, &committing_table) {
-            self.free_pages(&new_open_pages);
-            return Err(e.into());
-        }
-        self.table = committing_table;
-        self.active_slot = commit_slot;
-        self.free_pages(&old_open_pages);
 
         // Step 4: copy ONLY the newest copy of each volume block (from `merged_index`)
         // into `base`, then flush `base`.
@@ -763,12 +694,8 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         empty_table.layers.clear();
         empty_table.clean = false;
         empty_table.undo_target = None;
-        empty_table.seq = empty_table.seq.wrapping_add(1);
-        let clear_slot = self.active_slot.other();
-        write_table_durable(&self.store, &self.header, clear_slot, &empty_table)?;
+        self.publish(empty_table)?;
 
-        self.table = empty_table;
-        self.active_slot = clear_slot;
         self.sealed_maps.clear();
         self.open_map.clear();
         self.merged_index.clear();
@@ -791,7 +718,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     /// N1 next-boot undo: record `undo_target` durably in the layer table and
     /// return the target snapshot id.
     pub fn schedule_undo(&mut self, target: UndoTarget) -> Result<u32, SnapError> {
-        if self.table.undo_target.is_some() {
+        if self.table.undo_target.is_some() || self.is_committing() {
             return Err(SnapError::ReadOnly);
         }
         if self.table.layers.is_empty() {
@@ -807,14 +734,10 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
                 id
             }
         };
-        let mut next_table = self.table.clone();
-        next_table.undo_target = Some(target_id);
-        next_table.clean = false;
-        next_table.seq = next_table.seq.wrapping_add(1);
-        let next_slot = self.active_slot.other();
-        write_table_durable(&self.store, &self.header, next_slot, &next_table)?;
-        self.table = next_table;
-        self.active_slot = next_slot;
+        let mut next = self.table.clone();
+        next.undo_target = Some(target_id);
+        next.clean = false;
+        self.publish(next)?;
         Ok(target_id)
     }
 
@@ -826,28 +749,18 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             self.base.read_sectors(lba, buf)?;
             return Ok(());
         }
-        let mut cur_lba = lba;
-        let mut off = 0usize;
-        let total_secs = (buf.len() / SECTOR_SIZE) as u64;
-        let mut remaining = total_secs;
         let mut scratch = [0u8; BLOCK_SIZE];
-
-        while remaining > 0 {
-            let vol_blk = cur_lba / SECTORS_PER_BLOCK;
-            let sec_in_blk = (cur_lba % SECTORS_PER_BLOCK) as usize;
-            let take = ((SECTORS_PER_BLOCK as usize) - sec_in_blk).min(remaining as usize);
-            let byte_len = take * SECTOR_SIZE;
-            if sec_in_blk == 0 && take == SECTORS_PER_BLOCK as usize {
-                let dst: &mut [u8; BLOCK_SIZE] = (&mut buf[off..off + BLOCK_SIZE]).try_into().expect("4 KiB chunk");
-                self.read_block(vol_blk, dst)?;
+        for chunk in block_chunks(lba, (buf.len() / SECTOR_SIZE) as u64) {
+            if chunk.is_full_block() {
+                let dst: &mut [u8; BLOCK_SIZE] =
+                    (&mut buf[chunk.buf_off..chunk.buf_off + BLOCK_SIZE]).try_into().expect("4 KiB chunk");
+                self.read_block(chunk.vol_blk, dst)?;
             } else {
-                self.read_block(vol_blk, &mut scratch)?;
-                let blk_off = sec_in_blk * SECTOR_SIZE;
-                buf[off..off + byte_len].copy_from_slice(&scratch[blk_off..blk_off + byte_len]);
+                self.read_block(chunk.vol_blk, &mut scratch)?;
+                let blk_off = chunk.sec_in_blk * SECTOR_SIZE;
+                buf[chunk.buf_off..chunk.buf_off + chunk.byte_len]
+                    .copy_from_slice(&scratch[blk_off..blk_off + chunk.byte_len]);
             }
-            cur_lba += take as u64;
-            off += byte_len;
-            remaining -= take as u64;
         }
         Ok(())
     }
@@ -855,7 +768,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     /// Write sectors to the logical volume, passing through directly to `base`
     /// when no snapshot exists and redirecting into the Open layer otherwise.
     pub fn write_sectors(&mut self, lba: u64, buf: &[u8]) -> Result<(), SnapError> {
-        if self.base_info.read_only || self.table.undo_target.is_some() {
+        if self.base_info.read_only || self.table.undo_target.is_some() || self.is_committing() {
             return Err(SnapError::ReadOnly);
         }
         validate_sector_range(self.base_info, lba, buf.len())?;
@@ -863,32 +776,20 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             self.base.write_sectors(lba, buf)?;
             return Ok(());
         }
-        if self.table.clean {
-            self.clear_clean_if_set()?;
-        }
-        let mut cur_lba = lba;
-        let mut off = 0usize;
-        let total_secs = (buf.len() / SECTOR_SIZE) as u64;
-        let mut remaining = total_secs;
+        self.clear_clean_if_set()?;
         let mut scratch = [0u8; BLOCK_SIZE];
-
-        while remaining > 0 {
-            let vol_blk = cur_lba / SECTORS_PER_BLOCK;
-            let sec_in_blk = (cur_lba % SECTORS_PER_BLOCK) as usize;
-            let take = ((SECTORS_PER_BLOCK as usize) - sec_in_blk).min(remaining as usize);
-            let byte_len = take * SECTOR_SIZE;
-            if sec_in_blk == 0 && take == SECTORS_PER_BLOCK as usize {
-                let src: &[u8; BLOCK_SIZE] = (&buf[off..off + BLOCK_SIZE]).try_into().expect("4 KiB chunk");
-                self.write_block(vol_blk, src)?;
+        for chunk in block_chunks(lba, (buf.len() / SECTOR_SIZE) as u64) {
+            if chunk.is_full_block() {
+                let src: &[u8; BLOCK_SIZE] =
+                    (&buf[chunk.buf_off..chunk.buf_off + BLOCK_SIZE]).try_into().expect("4 KiB chunk");
+                self.write_block(chunk.vol_blk, src)?;
             } else {
-                self.read_block(vol_blk, &mut scratch)?;
-                let blk_off = sec_in_blk * SECTOR_SIZE;
-                scratch[blk_off..blk_off + byte_len].copy_from_slice(&buf[off..off + byte_len]);
-                self.write_block(vol_blk, &scratch)?;
+                self.read_block(chunk.vol_blk, &mut scratch)?;
+                let blk_off = chunk.sec_in_blk * SECTOR_SIZE;
+                scratch[blk_off..blk_off + chunk.byte_len]
+                    .copy_from_slice(&buf[chunk.buf_off..chunk.buf_off + chunk.byte_len]);
+                self.write_block(chunk.vol_blk, &scratch)?;
             }
-            cur_lba += take as u64;
-            off += byte_len;
-            remaining -= take as u64;
         }
         Ok(())
     }
@@ -896,12 +797,54 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     /// Flush volatile caches: `base` alone when no layers exist, otherwise
     /// `store` first then `base`.
     pub fn flush(&mut self) -> Result<(), SnapError> {
-        if self.table.layers.is_empty() {
-            self.base.flush()?;
-            return Ok(());
+        if self.has_layers() {
+            self.store.flush()?;
         }
-        self.store.flush()?;
         self.base.flush()?;
+        Ok(())
+    }
+
+    fn publish(&mut self, mut next: LayerTable) -> Result<(), FormatError> {
+        let next_slot = publish_table(&self.store, &self.header, self.active_slot, &mut next)?;
+        self.table = next;
+        self.active_slot = next_slot;
+        Ok(())
+    }
+
+    /// Persist the current Open layer's map pages (if any layers exist), mutate
+    /// a cloned table with the new map page list, publish durably to the other
+    /// A/B slot, and free the superseded Open map pages on success.
+    ///
+    /// If the table write or flush returns an I/O error, the outcome on disk is
+    /// unknown so the newly allocated map pages are deliberately NOT freed
+    /// (they remain reserved until boot recovery rebuilds the free pool).
+    fn publish_with_open_map(
+        &mut self,
+        mutate: impl FnOnce(&mut LayerTable, Vec<u64>, u64) -> Result<(), SnapError>,
+    ) -> Result<(), SnapError> {
+        let (old_open_pages, new_pages) = match self.table.layers.last() {
+            Some(top) => {
+                let top_id = top.id;
+                let old = top.map_pages.clone();
+                let new = self.write_open_map_pages_durable(top_id)?;
+                (old, new)
+            }
+            None => (Vec::new(), Vec::new()),
+        };
+
+        let mut next = self.table.clone();
+        if let Err(e) = mutate(&mut next, new_pages.clone(), self.open_map.len() as u64) {
+            self.free_pages(&new_pages);
+            return Err(e);
+        }
+        if let Err(e) = self.publish(next) {
+            // Only free if encoding failed before any table write was issued.
+            if !matches!(e, FormatError::Io(_)) {
+                self.free_pages(&new_pages);
+            }
+            return Err(e.into());
+        }
+        self.free_pages(&old_open_pages);
         Ok(())
     }
 
@@ -985,84 +928,158 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     /// Rebuild `merged_index` and `free_blocks` from `self.table`, `self.sealed_maps`,
     /// and `self.open_map`.
     fn rebuild_index_and_free_pool(&mut self) {
-        self.merged_index.clear();
         let mut free = FreeBitmap::new_all_free(self.header.data_start_block, self.header.pool_blocks());
-
         for layer in &self.table.layers {
             for &map_blk in &layer.map_pages {
                 free.mark_used(map_blk);
             }
             if layer.state == LayerState::Open {
-                for (&vol_blk, &store_blk) in &self.open_map {
+                for &store_blk in self.open_map.values() {
                     free.mark_used(store_blk);
-                    self.merged_index.insert(vol_blk, (layer.id, store_blk));
                 }
             } else if let Some(map) = self.sealed_maps.get(&layer.id) {
-                for (&vol_blk, &store_blk) in map {
+                for &store_blk in map.values() {
                     free.mark_used(store_blk);
-                    self.merged_index.insert(vol_blk, (layer.id, store_blk));
                 }
             }
         }
+        self.merged_index = merge_layer_maps(&self.table.layers, &self.sealed_maps, Some(&self.open_map));
         self.free_blocks = free;
     }
 }
 
-fn finish_corrupt_map_drop<B: BlockDevice, S: BlockDevice>(
+#[derive(Clone, Copy)]
+enum DropKind {
+    Undo,
+    Corrupt,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drop_above<B: BlockDevice, S: BlockDevice>(
     base: B,
     store: S,
     header: StoreHeader,
     mut table: LayerTable,
     active_slot: TableSlot,
-    bad_idx: usize,
+    keep_idx: usize,
     sealed_maps: BTreeMap<u32, BTreeMap<u64, u64>>,
+    kind: DropKind,
 ) -> Result<(SnapEngine<B, S>, RecoveryReport), OpenError> {
-    let base_info = base.info();
-    let snapshot_id = table.layers[bad_idx].id;
-    let dropped_layers = table.layers.len() - bad_idx;
-    table.layers.truncate(bad_idx + 1);
-    if let Some(top) = table.layers.last_mut() {
-        top.state = LayerState::Open;
-        top.map_pages.clear();
-        top.block_count = 0;
-    }
-    table.undo_target = None;
-    table.clean = false;
-    table.seq = table.seq.wrapping_add(1);
-    let next_slot = active_slot.other();
-    write_table_durable(&store, &header, next_slot, &table)?;
-
-    let mut engine = SnapEngine {
-        base,
-        store,
-        base_info,
-        free_blocks: FreeBitmap::new_all_free(header.data_start_block, header.pool_blocks()),
-        header,
-        table,
-        active_slot: next_slot,
-        sealed_maps,
-        open_map: BTreeMap::new(),
-        merged_index: BTreeMap::new(),
-        base_marked: true,
+    let keep_id = table.layers[keep_idx].id;
+    let dropped_layers = table.layers.len() - 1 - keep_idx;
+    table.truncate_to_open(keep_idx);
+    let next_slot = publish_table(&store, &header, active_slot, &mut table)?;
+    let engine = SnapEngine::assemble(base, store, header, table, next_slot, sealed_maps, BTreeMap::new(), true);
+    let report = match kind {
+        DropKind::Undo => RecoveryReport::Undone { target_id: keep_id, dropped_layers },
+        DropKind::Corrupt => RecoveryReport::CorruptMapDropped { snapshot_id: keep_id, dropped_layers },
     };
-    engine.rebuild_index_and_free_pool();
-    Ok((engine, RecoveryReport::CorruptMapDropped { snapshot_id, dropped_layers }))
+    Ok((engine, report))
+}
+
+enum MapLoadError {
+    Io(BlockError),
+    Corrupt { idx: usize, loaded: BTreeMap<u32, BTreeMap<u64, u64>> },
+}
+
+fn load_maps<S: BlockDevice + ?Sized>(
+    store: &S,
+    header: &StoreHeader,
+    layers: &[LayerMeta],
+) -> Result<BTreeMap<u32, BTreeMap<u64, u64>>, MapLoadError> {
+    let mut loaded = BTreeMap::new();
+    for (idx, layer) in layers.iter().enumerate() {
+        match load_layer_map(store, header, layer) {
+            Ok(map) => {
+                loaded.insert(layer.id, map);
+            }
+            Err(FormatError::Io(e)) => return Err(MapLoadError::Io(e)),
+            Err(_) => return Err(MapLoadError::Corrupt { idx, loaded }),
+        }
+    }
+    Ok(loaded)
+}
+
+/// Merge layer maps oldest-to-newest so each volume block maps to its newest copy.
+fn merge_layer_maps(
+    layers: &[LayerMeta],
+    maps: &BTreeMap<u32, BTreeMap<u64, u64>>,
+    open_map: Option<&BTreeMap<u64, u64>>,
+) -> BTreeMap<u64, (u32, u64)> {
+    let mut merged = BTreeMap::new();
+    for layer in layers {
+        let entries = if layer.state == LayerState::Open {
+            open_map.or_else(|| maps.get(&layer.id))
+        } else {
+            maps.get(&layer.id)
+        };
+        if let Some(map) = entries {
+            for (&vol_blk, &store_blk) in map {
+                merged.insert(vol_blk, (layer.id, store_blk));
+            }
+        }
+    }
+    merged
+}
+
+struct BlockChunk {
+    vol_blk: u64,
+    sec_in_blk: usize,
+    take: usize,
+    buf_off: usize,
+    byte_len: usize,
+}
+
+impl BlockChunk {
+    const fn is_full_block(&self) -> bool {
+        self.sec_in_blk == 0 && self.take == SECTORS_PER_BLOCK as usize
+    }
+}
+
+struct BlockChunks {
+    cur_lba: u64,
+    remaining: u64,
+    buf_off: usize,
+}
+
+fn block_chunks(lba: u64, total_secs: u64) -> BlockChunks {
+    BlockChunks { cur_lba: lba, remaining: total_secs, buf_off: 0 }
+}
+
+impl Iterator for BlockChunks {
+    type Item = BlockChunk;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.remaining == 0 {
+            return None;
+        }
+        let vol_blk = self.cur_lba / SECTORS_PER_BLOCK;
+        let sec_in_blk = (self.cur_lba % SECTORS_PER_BLOCK) as usize;
+        let take = ((SECTORS_PER_BLOCK as usize) - sec_in_blk).min(self.remaining as usize);
+        let byte_len = take * SECTOR_SIZE;
+        let buf_off = self.buf_off;
+        self.cur_lba += take as u64;
+        self.remaining -= take as u64;
+        self.buf_off += byte_len;
+        Some(BlockChunk { vol_blk, sec_in_blk, take, buf_off, byte_len })
+    }
 }
 
 fn read_newest_valid_table<S: BlockDevice + ?Sized>(
     store: &S,
     header: &StoreHeader,
 ) -> Result<(LayerTable, TableSlot), OpenError> {
-    let mut buf_a = vec![0u8; TABLE_BYTES];
-    let mut buf_b = vec![0u8; TABLE_BYTES];
-    let res_a = store
-        .read_sectors(header.table_a_block * SECTORS_PER_BLOCK, &mut buf_a)
-        .ok()
-        .and_then(|()| LayerTable::decode(&buf_a, header).ok());
-    let res_b = store
-        .read_sectors(header.table_b_block * SECTORS_PER_BLOCK, &mut buf_b)
-        .ok()
-        .and_then(|()| LayerTable::decode(&buf_b, header).ok());
+    let read_slot = |slot: TableSlot| -> Result<Option<LayerTable>, OpenError> {
+        let mut buf = vec![0u8; TABLE_BYTES];
+        store.read_sectors(header.table_block(slot) * SECTORS_PER_BLOCK, &mut buf)?;
+        match LayerTable::decode(&buf, header) {
+            Ok(t) => Ok(Some(t)),
+            Err(FormatError::Io(e)) => Err(OpenError::Io(e)),
+            Err(_) => Ok(None),
+        }
+    };
+    let res_a = read_slot(TableSlot::A)?;
+    let res_b = read_slot(TableSlot::B)?;
 
     match (res_a, res_b) {
         (Some(a), Some(b)) => {
@@ -1076,6 +1093,18 @@ fn read_newest_valid_table<S: BlockDevice + ?Sized>(
         (None, Some(b)) => Ok((b, TableSlot::B)),
         (None, None) => Err(OpenError::CorruptTables),
     }
+}
+
+fn publish_table<S: BlockDevice + ?Sized>(
+    store: &S,
+    header: &StoreHeader,
+    active_slot: TableSlot,
+    table: &mut LayerTable,
+) -> Result<TableSlot, FormatError> {
+    table.seq = table.seq.wrapping_add(1);
+    let next_slot = active_slot.other();
+    write_table_durable(store, header, next_slot, table)?;
+    Ok(next_slot)
 }
 
 fn write_table_durable<S: BlockDevice + ?Sized>(

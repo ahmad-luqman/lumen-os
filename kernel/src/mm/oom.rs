@@ -156,7 +156,7 @@ pub enum Recovered {
 
 fn dying(space: &AddressSpace) -> bool {
     space.oom.is_victim()
-        || sched::with_current(|t| t.fatal_pending()).unwrap_or(false)
+        || sched::current_fatal_pending()
         || process::try_current_thread().is_some_and(|t| t.is_exiting() || t.process().oom_exiting())
 }
 

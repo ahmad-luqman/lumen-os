@@ -112,3 +112,53 @@ def test_dump_rejects_corrupt_header(tmp_path):
     mod = _load_tool()
     with pytest.raises(ValueError, match="crc32c mismatch"):
         mod.dump_snapstore(store)
+
+
+def test_golden_vectors_match_lumen_snap():
+    # Identical golden vectors asserted by `lumen-snap::tests::golden_header_and_one_layer_table_vectors`.
+    import struct
+
+    mod = _load_tool()
+    store_id = bytes(range(16))
+    hdr = mod.encode_header(store_id, 8192, 4096)
+    assert struct.unpack_from("<I", hdr, 88)[0] == 0xA316B48A
+    assert hdr[:92] == bytes.fromhex(
+        "4c554d534e4150000100000000100000000102030405060708090a0b0c0d0e0f"
+        "0020000000000000010000000000000011000000000000001000000000000000"
+        "2100000000000000001000000000000000100000000000008ab416a3"
+    )
+
+    empty = mod.encode_empty_table()
+    assert struct.unpack_from("<I", empty, 40)[0] == 0x5ED19AF5
+
+    one = bytearray(mod.TABLE_BYTES)
+    struct.pack_into("<8sIQ6I", one, 0, mod.TABLE_MAGIC, mod.FORMAT_VERSION, 1, 2, 1, 0, 0, 0, 0)
+    struct.pack_into("<IIBBHIIqQ", one, 64, 1, 0, 1, 4, 0, 0, 0, 1_700_000_000, 0)
+    one[64 + 36 : 64 + 40] = b"boot"
+    one_crc = mod.crc32c(bytes(one))
+    struct.pack_into("<I", one, 40, one_crc)
+    assert one_crc == 0xD3686956
+    decoded = mod.decode_table(bytes(one))
+    assert decoded is not None and decoded["layers"][0]["label"] == "boot"
+
+
+def test_pool_size_cap_and_table_bounds_checks():
+    import struct
+
+    mod = _load_tool()
+    overhead = 1 + 2 * mod.TABLE_BLOCKS
+    audit = 4096
+    max_total = overhead + mod.MAX_POOL_BLOCKS + audit
+    assert mod.decode_header(mod.encode_header(b"\x11" * 16, max_total, audit))["pool_blocks"] == (
+        mod.MAX_POOL_BLOCKS
+    )
+    with pytest.raises(ValueError, match="pool too large"):
+        mod.encode_header(b"\x11" * 16, max_total + 1, audit)
+
+    # Corrupt map_off beyond map_list_count returns None instead of raising struct.error.
+    bad = bytearray(mod.TABLE_BYTES)
+    struct.pack_into("<8sIQ6I", bad, 0, mod.TABLE_MAGIC, mod.FORMAT_VERSION, 1, 2, 1, 0, 0, 0, 0)
+    struct.pack_into("<IIBBHIIqQ", bad, 64, 1, 0, 1, 0, 0, 999_999, 1, 0, 0)
+    crc = mod.crc32c(bytes(bad))
+    struct.pack_into("<I", bad, 40, crc)
+    assert mod.decode_table(bytes(bad)) is None

@@ -10,9 +10,12 @@ from lumen_harness import REPO_ROOT
 from lumen_harness.calibration import assert_quiet_boot
 from lumen_harness.gui import confirmed_keys, type_confirmed
 from lumen_harness.klog import (
+    SNAP_CLEAN_ATTACHED_INFO,
     SNAP_COMMITTED_INFO,
     SNAP_CRASH_RECOVERY_WARN,
     SNAP_TAKEN_INFO,
+    SNAP_UNDO_COMPLETED_INFO,
+    SNAP_UNDO_PENDING_INFO,
     unexpected_warnings,
 )
 from lumen_harness.qemu import EXIT_SUCCESS, Devices
@@ -36,6 +39,19 @@ def shell(boot, **kwargs):
     m.expect(SHELLS, 60)
     m.expect(PROMPT, 60)
     return m
+
+
+def clean_shutdown(m):
+    """Power off `m` via `shutdown`, confirming the ACPI S5 SHUTDOWN event and
+    no sync failure, then close the machine."""
+    m.qmp()  # connected before the power-off, so it gets the SHUTDOWN event
+    start = len(m.output)
+    m.send_line("shutdown")
+    m.expect(r"shutdown: powering off\n", 60)
+    assert m.wait_event("SHUTDOWN", 120)["data"] == {"guest": True, "reason": "guest-shutdown"}
+    assert m.wait_exit(30) == 0
+    assert "sync failed" not in m.output[start:]
+    m.close()
 
 
 def parse_mount(out):
@@ -256,14 +272,7 @@ def test_ext4_unsynced_writes_survive_shutdown(boot, tmp_path):
     m1 = shell(boot, devices=Devices(blk_image=disk, rng=True))
     assert_quiet_boot(m1.output)
     write_unsynced(m1, "shutdown", disk, pristine)
-    m1.qmp()  # connected before the power-off, so it gets the SHUTDOWN event
-    start = len(m1.output)
-    m1.send_line("shutdown")
-    m1.expect(r"shutdown: powering off\n", 60)
-    assert m1.wait_event("SHUTDOWN", 120)["data"] == {"guest": True, "reason": "guest-shutdown"}
-    assert m1.wait_exit(30) == 0
-    assert "sync failed" not in m1.output[start:]
-    m1.close()
+    clean_shutdown(m1)
     e2fsck_check(disk)
 
     m2 = shell(boot, devices=Devices(blk_image=disk, rng=True))
@@ -773,14 +782,20 @@ def test_flock_and_atomic_rename(boot, tmp_path):
 
 
 def test_snapshot_survives_crash_and_commit(boot, tmp_path):
-    """M11 N1 (#655): snapshot store, crash recovery, and commit on the root ext4 volume.
+    """M11 N1 (#655): snapshot store, crash recovery, clean shutdown mark,
+    next-boot undo, and commit on the root ext4 volume.
 
-    Takes a snapshot, writes and fsyncs a file into the Open layer (verifying
-    `snap status` shows a non-empty Open layer), kills QEMU abruptly via QMP
-    `quit`, boots again on the same base + store to verify crash recovery
-    empties the Open layer back to snapshot 1, then writes again, runs
-    `snap commit`, verifies `snap status` shows 0 layers, shuts down cleanly,
-    and checks `e2fsck -fn` and `debugfs` on the base image.
+    - Boot 1: write pre-snapshot file, `snap baseline`, write+fsync into Open
+      layer, verify `blk write` refusals, hard-crash via QMP `quit`, then run
+      `e2fsck -fn` on the frozen marked base at snapshot 1.
+    - Boot 2: verify crash recovery emptied Open back to snapshot 1; write into
+      Open and run clean `shutdown` (persisting the Open map + clean mark).
+    - Boot 3: verify clean attach kept the write; write without fsync, run
+      `undo`, confirm `sync` emits no ERROR and writes/snap/commit/undo refuse
+      with EROFS, then shut down cleanly for next-boot undo.
+    - Boot 4: verify boot recovery completed undo back to snapshot 1; write,
+      run `snap commit`, verify 0 layers and cleared marker, shut down cleanly,
+      and verify `e2fsck -fn` and `debugfs` on the base image.
     """
     disk = copy_rootfs(tmp_path)
     store = tmp_path / "snapstore.img"
@@ -819,32 +834,58 @@ def test_snapshot_survives_crash_and_commit(boot, tmp_path):
     m1.wait_exit(10)
     m1.close()
 
-    # Boot 2: recovery empties the Open layer back to snapshot 1; second write + commit.
+    # The frozen base at snapshot 1 carries the 32-byte marker and must pass e2fsck -fn.
+    e2fsck_check(disk)
+
+    # Boot 2: recovery empties the Open layer back to snapshot 1; write and clean-shutdown.
     m2 = shell(boot, devices=devs)
     assert re.search(SNAP_CRASH_RECOVERY_WARN, m2.output, re.MULTILINE), m2.output
     assert run(m2, "vfstest cat /snap_note.txt").strip() == "before-snapshot"
 
-    assert run(m2, "vfstest write /snap_note.txt after-commit-kept") == "wrote 17\n"
-    assert run(m2, "vfstest fsync /snap_note.txt") == "fsync: ok\n"
+    assert run(m2, "vfstest write /snap_note.txt clean-shutdown-kept") == "wrote 19\n"
+    clean_shutdown(m2)
 
-    commit_out = run(m2, "snap commit")
+    # Boot 3: clean attach preserves the Open layer across shutdown; then test N1 undo.
+    m3 = shell(boot, devices=devs)
+    assert_quiet_boot(m3.output)
+    assert re.search(SNAP_CLEAN_ATTACHED_INFO, m3.output, re.MULTILINE), m3.output
+    assert run(m3, "vfstest cat /snap_note.txt").strip() == "clean-shutdown-kept"
+
+    # Dirty a page without fsync, schedule undo, then `sync` must NOT trip a Device ERROR.
+    assert run(m3, "vfstest write /snap_note.txt undo-discarded") == "wrote 14\n"
+    undo_start = len(m3.output)
+    undo_out = run(m3, "undo")
+    assert "undo: undo to snapshot 1 takes effect at the next boot" in undo_out, undo_out
+    assert re.search(SNAP_UNDO_PENDING_INFO, m3.output[undo_start:], re.MULTILINE), m3.output
+    sync_start = len(m3.output)
+    run(m3, "sync")
+    assert "ERROR" not in m3.output[sync_start:], m3.output[sync_start:]
+
+    # While undo is pending, snap/commit/undo and filesystem writes refuse with EROFS.
+    assert "EROFS" in run(m3, "snap blocked")
+    assert "EROFS" in run(m3, "snap commit")
+    assert "EROFS" in run(m3, "undo")
+    assert "RoFs" in run(m3, "vfstest write /snap_note.txt nope")
+    clean_shutdown(m3)
+
+    # Boot 4: undo took effect back to snapshot 1; write, commit, and verify base.
+    m4 = shell(boot, devices=devs)
+    assert_quiet_boot(m4.output)
+    assert re.search(SNAP_UNDO_COMPLETED_INFO, m4.output, re.MULTILINE), m4.output
+    assert run(m4, "vfstest cat /snap_note.txt").strip() == "before-snapshot"
+
+    assert run(m4, "vfstest write /snap_note.txt after-commit-kept") == "wrote 17\n"
+    assert run(m4, "vfstest fsync /snap_note.txt") == "fsync: ok\n"
+
+    commit_out = run(m4, "snap commit")
     assert re.search(r"snap: committed 1 layer\(s\), [1-9]\d* blocks", commit_out), commit_out
-    assert re.search(SNAP_COMMITTED_INFO, m2.output, re.MULTILINE), m2.output
+    assert re.search(SNAP_COMMITTED_INFO, m4.output, re.MULTILINE), m4.output
 
-    status_after = run(m2, "snap status")
+    status_after = run(m4, "snap status")
     assert "layers: 0\n" in status_after, status_after
     assert "open: none\n" in status_after, status_after
     assert "base_marker: clear\n" in status_after, status_after
 
-    # Clean shutdown so the base image is settled for host e2fsck and debugfs.
-    m2.qmp()
-    start = len(m2.output)
-    m2.send_line("shutdown")
-    m2.expect(r"shutdown: powering off\n", 60)
-    assert m2.wait_event("SHUTDOWN", 120)["data"] == {"guest": True, "reason": "guest-shutdown"}
-    assert m2.wait_exit(30) == 0
-    assert "sync failed" not in m2.output[start:]
-    m2.close()
-
+    clean_shutdown(m4)
     e2fsck_check(disk)
     assert debugfs(disk, "cat /snap_note.txt") == "after-commit-kept"

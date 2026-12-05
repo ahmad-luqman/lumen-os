@@ -692,15 +692,22 @@ milestone = "post-M10"
 tests = ["cargo:lumen-vfs", "ktest:lumen_kernel::linux::exec::streaming_exec_keeps_sources_and_uses_sized_stack"]
 
 [[feature]]
-name = "M11 N1 block-level CoW snapshot store (#655): lumen-snap redirect-on-write layers, A/B crc32c layer table, merged read index, free-set rebuild, 16 MiB audit region, commit redo, N1 next-boot undo, clean shutdown mark, ext4 superblock base marker, SnapDevice request splitting and blk write isolation, per-volume snap gate with nested entry, EBUSY drain timeout, closer serialization, FaultResult::Retry across all callers, shared-mapping write-protect pass, reclaim skipping dirty pages while closed, StoreFull latch cause, mksnapstore.py, and crash/commit recovery on the root ext4 volume"
+name = "M11 N1 block-level CoW snapshot store (#655): lumen-snap redirect-on-write layers, A/B crc32c layer table, merged read index, free-set rebuild, audit region, commit redo, N1 next-boot undo, clean shutdown mark, ext4 superblock base marker, SnapDevice request splitting and blk write isolation, per-volume snap gate (blocking depth-0, nested entry, killable waits, EBUSY drain timeout, closer serialization), FaultResult::Retry (direct, MADV_POPULATE, fault_in_writable, user copy), shared-mapping write-protect pass, reclaim skipping dirty pages while closed, StoreFull latch cause, boot pairing/fail-closed read-only mount, mksnapstore.py, and crash/clean/undo/commit recovery on the root ext4 volume"
 milestone = "M11"
 tests = [
     "cargo:lumen-snap",
+    "cargo:lumen-vfs",
     "harness:test_mksnapstore::*",
     "harness:test_devices::test_one_device_attaches_exactly_its_own[snapstore]",
+    "harness:test_devices::test_one_device_attaches_exactly_its_own[snapstore_auto]",
+    "harness:test_klog::test_snap_log_patterns_match_kernel_strings",
     "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_nested_entry_passes_while_closed",
+    "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_depth_zero_blocks_while_closed_and_resumes",
+    "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_killable_waits_return_eintr",
     "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_two_closers_take_turns",
     "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_closer_ebusy_timeout_reopens_gate",
+    "ktest:lumen_kernel::vfs::snap_unpaired_store_probed_without_writing_base_or_store",
+    "ktest:lumen_kernel::vfs::vfs_attach_store_forces_ro_on_missing_foreign_and_failing_stores",
     "ktest:lumen_kernel::vfs::ext4::ext4_reclaim_skips_dirty_pages_while_snap_gate_closed",
     "ktest:lumen_kernel::vfs::ext4::ext4_store_full_trips_latch_with_store_full_cause",
     "ktest:lumen_kernel::mm::user_vm::snap_gate_fault_retry_and_every_caller_reruns",

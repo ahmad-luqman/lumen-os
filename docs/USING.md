@@ -304,7 +304,11 @@ undo [all | <id>]                  # schedule undo to latest, first (`all`), or 
 
 Create or inspect a store image on the host with `tools/mksnapstore.py <path>`
 and `tools/mksnapstore.py --dump <path>`. Raw `blk write` refuses both the
-snapshot store and the snapshotted base volume.
+snapshot store and the snapshotted base volume. Clean `shutdown` and `reboot`
+persist the Open layer and set the `clean` mark so writes survive across the
+restart; an abrupt crash or the shell `exit` command (`lumen.qemu_exit`) never
+sets the clean mark, so the next boot empties the Open layer back to the last
+snapshot (reporting the Open layer's block count as of the last clean shutdown).
 
 **The developer image** adds gcc, g++, make, git, sqlite3, vim, curl,
 python3 and ruby. `make run` doesn't attach it, so boot it through the

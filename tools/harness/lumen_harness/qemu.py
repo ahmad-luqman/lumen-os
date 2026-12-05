@@ -476,10 +476,10 @@ class Devices:
     blk_image: Path | None = None
     # Attach the virtio-blk drive read-only (`readonly=on`); needs `blk_mib` or `blk_image`.
     blk_readonly: bool = False
-    # Second virtio-blk drive holding the snapshot store: `True` creates a
-    # fresh store in `Machine.artifacts` (`snapstore.img`), a `Path` uses that
-    # path (kept across boots, initialized via `tools/mksnapstore.py` on first
-    # start if absent).
+    # Second virtio-blk drive holding the snapshot store: `True` uses
+    # `Machine.artifacts / "snapstore.img"` (created if absent), a `Path` uses
+    # that path (kept across boots, initialized via `tools/mksnapstore.py` on
+    # first start if absent).
     snapstore: Path | bool | None = None
     # virtio-net on user networking (implied by forward or services).
     net: bool = False
@@ -504,6 +504,12 @@ class Devices:
             object.__setattr__(self, "snapstore", None)
         elif self.snapstore is not None and self.snapstore is not True:
             object.__setattr__(self, "snapstore", Path(self.snapstore).absolute())
+        if (
+            isinstance(self.snapstore, Path)
+            and self.blk_image is not None
+            and self.snapstore == self.blk_image
+        ):
+            raise ValueError("snapstore and blk_image must be distinct image paths")
         if self.blk_readonly and not self.wants_blk:
             raise ValueError("blk_readonly requires blk_mib or blk_image")
         if self.rng_rate is not None:

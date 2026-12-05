@@ -18,17 +18,11 @@ pub mod store;
 #[cfg(test)]
 mod tests;
 
-pub use crc32c::{crc32c, ext4_sb_crc32c};
 pub use format::{
-    BASE_MARKER_LEN, BASE_MARKER_MAGIC, BASE_MARKER_SB_OFFSET, BLOCK_SIZE, DEFAULT_AUDIT_BLOCKS,
-    EXT4_RO_COMPAT_METADATA_CSUM, EXT4_SB_CHECKSUM_OFFSET, EXT4_SB_MAGIC_OFFSET, EXT4_SB_OFFSET,
-    EXT4_SB_RO_COMPAT_OFFSET, EXT4_SB_SIZE, FORMAT_VERSION, FormatError, HEADER_MAGIC, LayerMeta, LayerState,
-    LayerTable, MAP_ENTRIES_PER_PAGE, MAP_MAGIC, MAX_LABEL_LEN, MAX_LAYERS, SECTORS_PER_BLOCK, StoreHeader,
-    TABLE_BLOCKS, TABLE_BYTES, TABLE_MAGIC, TableSlot, apply_base_marker_to_sb, decode_base_marker, decode_map_page,
-    encode_base_marker, encode_map_page, format_store, probe_header, read_base_marker, read_base_marker_from_sb,
-    write_base_marker,
+    BASE_MARKER_LEN, BLOCK_SIZE, EXT4_SB_OFFSET, EXT4_SB_SIZE, FormatError, LayerState, MAX_POOL_BLOCKS,
+    SECTORS_PER_BLOCK, StoreHeader, TABLE_BLOCKS, apply_base_marker_to_sb, encode_base_marker, format_store,
+    probe_header, read_base_marker, write_base_marker,
 };
 pub use store::{
-    CommitReport, LayerSummary, OpenError, RecoveryReport, SNAP_MAX_USED_PERCENT, SnapEngine, SnapError, StoreStatus,
-    UndoTarget,
+    CommitReport, EmptyBase, LayerSummary, OpenError, RecoveryReport, SnapEngine, SnapError, StoreStatus, UndoTarget,
 };

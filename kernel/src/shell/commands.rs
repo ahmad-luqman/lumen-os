@@ -334,6 +334,7 @@ pub static COMMANDS: Table<Run> = Table(&[
             "rmdir",
             "rename",
             "ls",
+            "fsync",
             "dev-tmp-proc",
         ]],
         usage: "<op> [args...]",

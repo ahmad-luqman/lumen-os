@@ -21,8 +21,9 @@ use crate::arch::{irq, reset};
 use alloc::format;
 use alloc::string::String;
 use alloc::sync::Arc;
-use log::{info, warn};
+use log::{error, info, warn};
 use lumen_acpi::{AcpiMode, Fadt};
+use lumen_vfs::FileSystem;
 
 /// Holds the root volume's snap gate closed across shutdown/reboot after
 /// durably writing the Open layer map and `clean` mark (M11 N1, #655).
@@ -30,16 +31,33 @@ use lumen_acpi::{AcpiMode, Fadt};
 /// If power-off returns, dropping this guard clears `clean` durably before
 /// dropping `_closed` (which reopens the gate).
 struct CleanShutdownGuard {
+    fs: Arc<crate::vfs::ext4::Ext4FileSystem>,
     snap: Arc<crate::blk::SnapDevice>,
     _closed: crate::vfs::snap_gate::GateClosed,
 }
 
 impl Drop for CleanShutdownGuard {
     fn drop(&mut self) {
+        // Even if clearing fails, `SnapEngine::write_sectors` clears `clean`
+        // before writing any block; a store I/O error also trips the latch.
         if let Err(err) = self.snap.clear_clean_if_set() {
             warn!(target: "snap", "failed to clear clean mark after power-off returned: {err}");
+            if matches!(err, lumen_snap::SnapError::Io(_)) {
+                self.fs.trip_device("clear_clean");
+            }
         }
     }
+}
+
+fn log_unclean_shutdown_loss(snap: &crate::blk::SnapDevice, why: core::fmt::Arguments<'_>) {
+    let st = snap.status();
+    let layer_id = st.open_layer_id.unwrap_or(0);
+    error!(
+        target: "snap",
+        "clean shutdown mark not written ({why}); open layer {layer_id} ({} blocks) \
+         will be discarded at the next boot",
+        st.open_layer_blocks
+    );
 }
 
 /// Close the root volume's snap gate, sync ext4, persist the Open map, and
@@ -47,24 +65,32 @@ impl Drop for CleanShutdownGuard {
 fn prepare_clean_shutdown() -> Option<CleanShutdownGuard> {
     let fs = crate::vfs::root_ext4()?;
     let snap = fs.snap_device()?.clone();
-    if !fs.is_latch_healthy() || !snap.has_layers() || snap.undo_pending().is_some() {
+    if !snap.has_layers() || snap.undo_pending().is_some() {
+        return None;
+    }
+    if fs.read_only() {
+        log_unclean_shutdown_loss(&snap, format_args!("volume is read-only or errored"));
         return None;
     }
     let closed = match fs.close_gate_and_sync() {
         Ok(c) => c,
         Err(err) => {
-            warn!(target: "snap", "clean shutdown: close gate/sync failed: {err:?}");
+            log_unclean_shutdown_loss(&snap, format_args!("close gate/sync failed: {err:?}"));
             return None;
         }
     };
-    if !fs.is_latch_healthy() {
+    if fs.read_only() {
+        log_unclean_shutdown_loss(&snap, format_args!("volume errored during sync"));
         return None;
     }
     if let Err(err) = snap.mark_clean() {
-        warn!(target: "snap", "clean shutdown: failed to persist clean mark: {err}");
+        log_unclean_shutdown_loss(&snap, format_args!("mark_clean failed: {err}"));
+        if matches!(err, lumen_snap::SnapError::Io(_)) {
+            fs.trip_device("mark_clean");
+        }
         return None;
     }
-    Some(CleanShutdownGuard { snap, _closed: closed })
+    Some(CleanShutdownGuard { fs, snap, _closed: closed })
 }
 
 /// How long to wait for a reset method, or S5, to take effect.

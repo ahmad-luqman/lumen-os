@@ -215,7 +215,7 @@ $(BUILD)/alpine-rootfs.ext4: tools/mkrootfs.sh tools/ext4-image.sh tools/ext4-si
 
 rootfs: $(BUILD)/alpine-rootfs.ext4 ## Build deterministic Alpine minirootfs ext4 image
 
-$(BUILD)/lumen-snapstore.img: tools/mksnapstore.py
+$(BUILD)/lumen-snapstore.img: | tools/mksnapstore.py
 	uv run --frozen python tools/mksnapstore.py $@
 
 # `make run DESKTOP=1`: the same kernel with `lumen.desktop` (the desktop

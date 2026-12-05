@@ -515,9 +515,6 @@ pub(crate) fn linux_generation() -> u64 {
 /// with the entry TSC from [`linux_start`] and the `FaultResult` from
 /// `AddressSpace::handle_page_fault_with` (`None` outside user range -> `Segv`).
 pub fn user_fault(start: Option<u64>, cr2: u64, err: u32, rip: u64, fault: Option<crate::mm::user_vm::FaultResult>) {
-    if fault == Some(crate::mm::user_vm::FaultResult::Retry) {
-        return;
-    }
     if let Some((thread, ticks)) = linux_accepted(start) {
         let outcome = fault.map_or(lumen_trace::kind::FaultOutcome::Segv, crate::mm::user_vm::FaultResult::outcome);
         record_linux_page_fault(thread.process(), PageFault { cr2, err, outcome, rip, ticks });

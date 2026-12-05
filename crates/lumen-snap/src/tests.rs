@@ -8,14 +8,16 @@ use core::sync::atomic::{AtomicUsize, Ordering};
 
 use lumen_bcache::{BlockDevice, BlockError, BlockInfo, MemBlockDevice};
 
-use crate::{
-    BASE_MARKER_LEN, BASE_MARKER_SB_OFFSET, BLOCK_SIZE, CommitReport, DEFAULT_AUDIT_BLOCKS,
-    EXT4_RO_COMPAT_METADATA_CSUM, EXT4_SB_CHECKSUM_OFFSET, EXT4_SB_MAGIC_OFFSET, EXT4_SB_OFFSET,
-    EXT4_SB_RO_COMPAT_OFFSET, EXT4_SB_SIZE, FormatError, LayerState, LayerTable, MAP_ENTRIES_PER_PAGE, MAX_LAYERS,
-    OpenError, RecoveryReport, SECTORS_PER_BLOCK, SnapEngine, SnapError, StoreHeader, TABLE_BLOCKS, TABLE_BYTES,
-    TableSlot, UndoTarget, apply_base_marker_to_sb, crc32c, decode_base_marker, decode_map_page, encode_base_marker,
-    encode_map_page, ext4_sb_crc32c, format_store, probe_header, read_base_marker, write_base_marker,
+use crate::crc32c::{crc32c, ext4_sb_crc32c};
+use crate::format::{
+    BASE_MARKER_LEN, BASE_MARKER_SB_OFFSET, BLOCK_SIZE, DEFAULT_AUDIT_BLOCKS, EXT4_RO_COMPAT_METADATA_CSUM,
+    EXT4_SB_CHECKSUM_OFFSET, EXT4_SB_MAGIC_OFFSET, EXT4_SB_OFFSET, EXT4_SB_RO_COMPAT_OFFSET, EXT4_SB_SIZE, FormatError,
+    LayerMeta, LayerState, LayerTable, MAP_ENTRIES_PER_PAGE, MAX_LABEL_LEN, MAX_LAYERS, MAX_POOL_BLOCKS,
+    SECTORS_PER_BLOCK, StoreHeader, TABLE_BLOCKS, TABLE_BYTES, TableSlot, apply_base_marker_to_sb, decode_base_marker,
+    decode_map_page, encode_base_marker, encode_map_page, format_store, probe_header, read_base_marker,
+    write_base_marker,
 };
+use crate::store::{CommitReport, EmptyBase, OpenError, RecoveryReport, SnapEngine, SnapError, UndoTarget};
 
 const STORE_ID: [u8; 16] =
     [0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x01];
@@ -218,7 +220,7 @@ fn passthrough_before_first_snapshot_writes_directly_to_base() {
     let base = make_base(32, false);
     let store = make_store(256, 16, STORE_ID);
     let (mut engine, report) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
-    assert_eq!(report, RecoveryReport::Empty { base_marked_matching: false });
+    assert_eq!(report, RecoveryReport::Empty { base: EmptyBase::Unmarked });
     assert!(!engine.has_layers());
 
     store.clear_logs();
@@ -452,6 +454,63 @@ fn pairing_mismatch_is_rejected_without_touching_either_disk() {
     assert!(matches!(SnapEngine::open_and_recover(foreign_base.clone(), store.clone()), Err(OpenError::ForeignStore)));
     assert!(foreign_base.write_log().is_empty());
     assert!(store.write_log().is_empty());
+
+    // M5b: Pairing check also refuses Committing, Dropping, and undo-pending tables!
+    let hdr = probe_header(&*store).unwrap().unwrap();
+    let active_table = read_active_table(&store, &hdr);
+    let make_variant = |mutate: fn(&mut LayerTable)| {
+        let s = clone_mem_durable(&store);
+        let mut t = active_table.clone();
+        mutate(&mut t);
+        t.seq += 10;
+        let enc = t.encode().expect("encode variant");
+        s.seed(hdr.table_block(TableSlot::A) as usize * BLOCK_SIZE, &enc);
+        s.clear_logs();
+        s
+    };
+
+    // Undo-pending table against foreign base.
+    let s_undo = make_variant(|t| {
+        t.clean = false;
+        t.undo_target = Some(1);
+    });
+    foreign_base.clear_logs();
+    assert!(matches!(SnapEngine::open_and_recover(foreign_base.clone(), s_undo.clone()), Err(OpenError::ForeignStore)));
+    assert!(foreign_base.write_log().is_empty() && s_undo.write_log().is_empty());
+
+    // Committing table against foreign base.
+    let s_commit = make_variant(|t| {
+        t.clean = false;
+        t.undo_target = None;
+        for l in &mut t.layers {
+            l.state = LayerState::Committing;
+        }
+    });
+    foreign_base.clear_logs();
+    assert!(matches!(
+        SnapEngine::open_and_recover(foreign_base.clone(), s_commit.clone()),
+        Err(OpenError::ForeignStore)
+    ));
+    assert!(foreign_base.write_log().is_empty() && s_commit.write_log().is_empty());
+
+    // Dropping table against foreign base (needs >= 2 layers so layer 0 is Sealed and layer 1 is Dropping).
+    let base2 = make_base(16, false);
+    let store2 = make_store(256, 16, STORE_ID);
+    {
+        let (mut e2, _) = SnapEngine::open_and_recover(base2.clone(), store2.clone()).expect("open");
+        e2.take_snapshot_with_base_marker("s1", 1).expect("s1");
+        e2.take_snapshot_with_base_marker("s2", 2).expect("s2");
+    }
+    let hdr2 = probe_header(&*store2).unwrap().unwrap();
+    let mut t_drop = read_active_table(&store2, &hdr2);
+    t_drop.layers[1].state = LayerState::Dropping;
+    t_drop.seq += 10;
+    let enc_drop = t_drop.encode().expect("encode drop");
+    store2.seed(hdr2.table_block(TableSlot::A) as usize * BLOCK_SIZE, &enc_drop);
+    foreign_base.clear_logs();
+    store2.clear_logs();
+    assert!(matches!(SnapEngine::open_and_recover(foreign_base.clone(), store2.clone()), Err(OpenError::ForeignStore)));
+    assert!(foreign_base.write_log().is_empty() && store2.write_log().is_empty());
 }
 
 #[test]
@@ -632,12 +691,12 @@ fn power_loss_at_every_flush_boundary_of_commit_and_newest_copy_wins() {
                 // Block 4 MUST hold v3 (newest copy), NOT v1 or v2!
                 assert_eq!(&got[4 * BLOCK_SIZE..5 * BLOCK_SIZE], &block_pattern(0x33, 4));
             }
-            RecoveryReport::Empty { base_marked_matching: true } => {
+            RecoveryReport::Empty { base: EmptyBase::MarkedOurs } => {
                 saw_marked_empty = true;
                 assert_eq!(got, expected_committed_marked);
                 assert_eq!(&got[4 * BLOCK_SIZE..5 * BLOCK_SIZE], &block_pattern(0x33, 4));
             }
-            RecoveryReport::Empty { base_marked_matching: false } => {
+            RecoveryReport::Empty { base: EmptyBase::Unmarked } => {
                 saw_clean_empty = true;
                 assert_eq!(got, expected_committed);
                 assert_eq!(b.durable_snapshot(), expected_committed);
@@ -806,7 +865,7 @@ fn power_loss_during_recovery_is_idempotent() {
         let (rec, rep) = SnapEngine::open_and_recover(b, s).expect("final recovery");
         assert!(!rec.has_layers());
         let mut got = read_volume_blocks(&rec, 16);
-        if matches!(rep, RecoveryReport::Empty { base_marked_matching: true }) {
+        if matches!(rep, RecoveryReport::Empty { base: EmptyBase::MarkedOurs }) {
             got[EXT4_SB_OFFSET as usize + BASE_MARKER_SB_OFFSET
                 ..EXT4_SB_OFFSET as usize + BASE_MARKER_SB_OFFSET + BASE_MARKER_LEN]
                 .fill(0);
@@ -852,7 +911,7 @@ fn unreadable_map_drops_frozen_layers_but_fails_closed_on_commit_recovery() {
     s1.seed(0, &corrupt_store);
 
     let (rec, rep) = SnapEngine::open_and_recover(base.clone(), s1).expect("recover corrupt sealed map");
-    assert_eq!(rep, RecoveryReport::CorruptMapDropped { snapshot_id: 2, dropped_layers: 2 });
+    assert_eq!(rep, RecoveryReport::CorruptMapDropped { snapshot_id: 2, dropped_layers: 1 });
     assert_eq!(read_volume_blocks(&rec, 16), expected_s2);
     assert_eq!(rec.list_layers().len(), 2);
     assert_eq!(rec.list_layers()[1].state, LayerState::Open);
@@ -860,6 +919,8 @@ fn unreadable_map_drops_frozen_layers_but_fails_closed_on_commit_recovery() {
 
     // 2. Committing state with corrupt layer 2 map page -> fails closed, writes nothing!
     let mut committing = active.clone();
+    committing.clean = false;
+    committing.undo_target = None;
     for l in &mut committing.layers {
         l.state = LayerState::Committing;
     }
@@ -891,4 +952,680 @@ fn map_page_validates_layer_id_and_page_index() {
     let mut bad = page;
     bad[48] ^= 1;
     assert_eq!(decode_map_page(&bad, 5, 0, &hdr), Err(FormatError::BadChecksum));
+}
+
+fn read_active_table(store: &MemBlockDevice, hdr: &StoreHeader) -> LayerTable {
+    let snap = store.durable_snapshot();
+    let ta = LayerTable::decode(&snap[BLOCK_SIZE..BLOCK_SIZE + TABLE_BYTES], hdr).ok();
+    let tb = LayerTable::decode(
+        &snap[(1 + TABLE_BLOCKS) as usize * BLOCK_SIZE..(1 + 2 * TABLE_BLOCKS) as usize * BLOCK_SIZE],
+        hdr,
+    )
+    .ok();
+    match (ta, tb) {
+        (Some(a), Some(b)) if b.seq > a.seq => b,
+        (Some(a), _) => a,
+        (None, Some(b)) => b,
+        _ => panic!("no valid table in store"),
+    }
+}
+
+/// Device wrapper that fails reads whose sector range starts at `fail_lba`.
+#[derive(Clone)]
+struct FailReadAtDevice {
+    inner: Arc<MemBlockDevice>,
+    fail_lba: u64,
+    err: BlockError,
+}
+
+impl BlockDevice for FailReadAtDevice {
+    fn info(&self) -> BlockInfo {
+        self.inner.info()
+    }
+
+    fn read_sectors(&self, lba: u64, buf: &mut [u8]) -> Result<(), BlockError> {
+        if lba == self.fail_lba {
+            return Err(self.err);
+        }
+        self.inner.read_sectors(lba, buf)
+    }
+
+    fn write_sectors(&self, lba: u64, buf: &[u8]) -> Result<(), BlockError> {
+        self.inner.write_sectors(lba, buf)
+    }
+
+    fn flush(&self) -> Result<(), BlockError> {
+        self.inner.flush()
+    }
+}
+
+#[test]
+fn empty_store_refuses_base_marked_for_other_store() {
+    // Base marked for OTHER_STORE_ID + fresh empty store (STORE_ID) -> ForeignStore, zero writes!
+    let base = make_base(16, false);
+    write_base_marker(&*base, Some(OTHER_STORE_ID)).expect("mark base");
+    let empty_store = make_store(256, 16, STORE_ID);
+    base.clear_logs();
+    empty_store.clear_logs();
+    assert!(matches!(SnapEngine::open_and_recover(base.clone(), empty_store.clone()), Err(OpenError::ForeignStore)));
+    assert!(base.write_log().is_empty());
+    assert!(empty_store.write_log().is_empty());
+
+    // Empty store with our own store_id marker (commit crash between 5a and 5b) -> Empty(MarkedOurs).
+    write_base_marker(&*base, Some(STORE_ID)).expect("mark ours");
+    base.clear_logs();
+    empty_store.clear_logs();
+    let (eng, rep) = SnapEngine::open_and_recover(base.clone(), empty_store.clone()).expect("open marked ours");
+    assert_eq!(rep, RecoveryReport::Empty { base: EmptyBase::MarkedOurs });
+    assert!(eng.status().base_marked);
+    assert!(base.write_log().is_empty());
+    assert!(empty_store.write_log().is_empty());
+}
+
+#[test]
+fn failed_commit_blocks_snap_undo_clean_writes_and_allows_retry() {
+    let base = make_base(16, false);
+    let store = make_store(256, 16, STORE_ID);
+    let budget = CutBudget::new(usize::MAX);
+    let (mut eng, _) = SnapEngine::open_and_recover(
+        CutDevice { inner: base.clone(), budget: budget.clone() },
+        CutDevice { inner: store.clone(), budget: budget.clone() },
+    )
+    .expect("open");
+
+    eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x51, 2)).expect("w2");
+    let mut expected_committed = read_volume_blocks(&eng, 16);
+    expected_committed[EXT4_SB_OFFSET as usize + BASE_MARKER_SB_OFFSET
+        ..EXT4_SB_OFFSET as usize + BASE_MARKER_SB_OFFSET + BASE_MARKER_LEN]
+        .fill(0);
+
+    // Cut commit at base.flush (cut 3: Committing table is durable, step 4 writes landed).
+    budget.remaining.store(3, Ordering::SeqCst);
+    assert!(eng.commit_with_base_marker().is_err());
+    assert!(eng.is_committing());
+
+    // Probe (a): undo refused while Committing.
+    assert_eq!(eng.schedule_undo(UndoTarget::First), Err(SnapError::ReadOnly));
+    // Probe (b): snap, can_take_snapshot, mark_clean, and writes all refused while Committing.
+    assert_eq!(eng.can_take_snapshot(), Err(SnapError::ReadOnly));
+    assert_eq!(eng.take_snapshot("s2", 20), Err(SnapError::ReadOnly));
+    assert_eq!(eng.mark_clean(), Err(SnapError::ReadOnly));
+    assert_eq!(eng.write_sectors(3 * SECTORS_PER_BLOCK, &block_pattern(0x99, 3)), Err(SnapError::ReadOnly));
+
+    // Retrying commit succeeds and finishes cleanly!
+    budget.remaining.store(usize::MAX, Ordering::SeqCst);
+    let report = eng.commit_with_base_marker().expect("retry commit");
+    assert_eq!(report, CommitReport { layers: 1, blocks: 1 });
+    assert!(!eng.has_layers());
+    assert_eq!(read_volume_blocks(&eng, 16), expected_committed);
+    assert_eq!(base.durable_snapshot(), expected_committed);
+}
+
+#[test]
+fn table_flush_failure_keeps_new_map_pages_reserved_and_consistent() {
+    // 1. Table write lands but its flush fails: new map pages MUST NOT be freed
+    //    (outcome on disk is unknown, so later writes must not reuse them).
+    let base = make_base(16, false);
+    let store = make_store(256, 16, STORE_ID);
+    let budget = CutBudget::new(usize::MAX);
+    let (mut eng, _) = SnapEngine::open_and_recover(
+        CutDevice { inner: base.clone(), budget: budget.clone() },
+        CutDevice { inner: store.clone(), budget: budget.clone() },
+    )
+    .expect("open");
+    eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x61, 2)).expect("w2");
+    let used_before_snap = eng.status().used_blocks;
+    assert_eq!(used_before_snap, 1);
+
+    // Flushes in take_snapshot: 0=store.flush, 1=base.flush, 2=map_pages.flush, 3=table.flush!
+    budget.remaining.store(3, Ordering::SeqCst);
+    assert!(matches!(eng.take_snapshot("s2", 20), Err(SnapError::Io(BlockError::Io))));
+    // The new map page (1 block) must remain reserved (not freed).
+    assert_eq!(eng.status().used_blocks, used_before_snap + 1);
+    drop(eng);
+
+    // Even if the table write had actually landed on disk, reopen is consistent.
+    store.flush().expect("simulate table landing");
+    let (rec, rep) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("reopen");
+    assert_eq!(rep, RecoveryReport::CrashEmptiedOpen { snapshot_id: 2, dropped_blocks: 0 });
+    let mut got = [0u8; BLOCK_SIZE];
+    rec.read_sectors(2 * SECTORS_PER_BLOCK, &mut got).expect("read 2");
+    assert_eq!(got, block_pattern(0x61, 2));
+
+    // 2. Map-page write fails BEFORE any table write is issued: those pages ARE freed!
+    let base2 = make_base(16, false);
+    let store2 = make_store(256, 16, STORE_ID);
+    let (mut eng2, _) = SnapEngine::open_and_recover(base2, store2.clone()).expect("open 2");
+    eng2.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    eng2.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x62, 2)).expect("w2");
+    let used_before = eng2.status().used_blocks;
+    store2.inject_write_error(BlockError::Io);
+    assert!(matches!(eng2.take_snapshot("s2", 20), Err(SnapError::Io(BlockError::Io))));
+    assert_eq!(eng2.status().used_blocks, used_before);
+}
+
+#[test]
+fn io_errors_at_open_never_drop_layers_or_fall_back() {
+    let base = make_base(16, false);
+    let store = make_store(256, 16, STORE_ID);
+    let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
+    eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(1, 2)).expect("w2");
+    eng.take_snapshot_with_base_marker("s2", 20).expect("s2");
+    eng.write_sectors(3 * SECTORS_PER_BLOCK, &block_pattern(2, 3)).expect("w3");
+    eng.mark_clean().expect("clean");
+    drop(eng);
+
+    let hdr = probe_header(&*store).unwrap().unwrap();
+    let active = read_active_table(&store, &hdr);
+    let sealed_map_blk = active.layers[0].map_pages[0];
+    let open_map_blk = active.layers[1].map_pages[0];
+
+    // 1. I/O error reading table slot A or B returns OpenError::Io (never falls back to older slot).
+    for table_blk in [hdr.table_a_block, hdr.table_b_block] {
+        let s = FailReadAtDevice {
+            inner: store.clone(),
+            fail_lba: table_blk * SECTORS_PER_BLOCK,
+            err: BlockError::Timeout,
+        };
+        store.clear_logs();
+        base.clear_logs();
+        assert!(matches!(SnapEngine::open_and_recover(base.clone(), s), Err(OpenError::Io(BlockError::Timeout))));
+        assert!(store.write_log().is_empty() && base.write_log().is_empty());
+    }
+
+    // 2. I/O error reading sealed layer map or clean Open layer map returns OpenError::Io (never drops layers!).
+    for map_blk in [sealed_map_blk, open_map_blk] {
+        let s =
+            FailReadAtDevice { inner: store.clone(), fail_lba: map_blk * SECTORS_PER_BLOCK, err: BlockError::Timeout };
+        store.clear_logs();
+        base.clear_logs();
+        assert!(matches!(SnapEngine::open_and_recover(base.clone(), s), Err(OpenError::Io(BlockError::Timeout))));
+        assert!(store.write_log().is_empty() && base.write_log().is_empty());
+    }
+
+    // 3. I/O error reading map on Committing recovery returns OpenError::Io (not CommitMapUnreadable).
+    let mut comm = active.clone();
+    comm.clean = false;
+    for l in &mut comm.layers {
+        l.state = LayerState::Committing;
+    }
+    comm.seq += 1;
+    let enc = comm.encode().expect("encode committing");
+    let s_comm = clone_mem_durable(&store);
+    s_comm.seed(hdr.table_block(TableSlot::A) as usize * BLOCK_SIZE, &enc);
+    let failing = FailReadAtDevice {
+        inner: s_comm.clone(),
+        fail_lba: sealed_map_blk * SECTORS_PER_BLOCK,
+        err: BlockError::Timeout,
+    };
+    assert!(matches!(SnapEngine::open_and_recover(base, failing), Err(OpenError::Io(BlockError::Timeout))));
+}
+
+#[test]
+fn store_pool_capped_at_max_table_capacity() {
+    let overhead = 1 + 2 * TABLE_BLOCKS;
+    let max_ok = StoreHeader::new(STORE_ID, overhead + MAX_POOL_BLOCKS + DEFAULT_AUDIT_BLOCKS, DEFAULT_AUDIT_BLOCKS)
+        .expect("max pool fits");
+    assert_eq!(max_ok.pool_blocks(), MAX_POOL_BLOCKS);
+
+    let too_big_total = overhead + MAX_POOL_BLOCKS + 1 + DEFAULT_AUDIT_BLOCKS;
+    assert_eq!(StoreHeader::new(STORE_ID, too_big_total, DEFAULT_AUDIT_BLOCKS), Err(FormatError::StoreTooLarge));
+
+    // Manually build a CRC-valid header exceeding MAX_POOL_BLOCKS and verify decode rejects it.
+    let raw_hdr = StoreHeader {
+        version: crate::format::FORMAT_VERSION,
+        block_size: BLOCK_SIZE as u32,
+        store_id: STORE_ID,
+        total_blocks: too_big_total,
+        table_a_block: 1,
+        table_b_block: 1 + TABLE_BLOCKS,
+        table_blocks: TABLE_BLOCKS,
+        data_start_block: overhead,
+        audit_start_block: overhead + MAX_POOL_BLOCKS + 1,
+        audit_block_count: DEFAULT_AUDIT_BLOCKS,
+    };
+    let encoded = raw_hdr.encode();
+    assert_eq!(StoreHeader::decode(&encoded, too_big_total), Err(FormatError::StoreTooLarge));
+}
+
+#[test]
+fn clean_reopen_reserves_open_blocks_and_write_clears_clean_flag() {
+    // Kills M19 (Open blocks not marked used on rebuild) and M2 (clear-clean skipped on write).
+    let base = make_base(32, false);
+    let store = make_store(256, 16, STORE_ID);
+    let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
+    eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    for b in 1..=5u64 {
+        eng.write_sectors(b * SECTORS_PER_BLOCK, &block_pattern(0xa0, b)).expect("write initial");
+    }
+    eng.mark_clean().expect("mark clean");
+    drop(eng);
+
+    // Reopen Clean, write new blocks 6..=10 without calling clear_clean_if_set first.
+    let (mut eng2, rep) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("reopen clean");
+    assert_eq!(rep, RecoveryReport::Clean);
+    // 5 data blocks + 1 persisted Open map page = 6 used.
+    assert_eq!(eng2.status().used_blocks, 6);
+    for b in 6..=10u64 {
+        eng2.write_sectors(b * SECTORS_PER_BLOCK, &block_pattern(0xb0, b)).expect("write new");
+    }
+    // Clean flag must now be false, and old blocks 1..=5 must NOT have been overwritten!
+    assert!(!eng2.status().clean);
+    assert_eq!(eng2.status().used_blocks, 11); // 5 old data + 1 old Open map page + 5 new data
+    let mut got = [0u8; BLOCK_SIZE];
+    for b in 1..=5u64 {
+        eng2.read_sectors(b * SECTORS_PER_BLOCK, &mut got).expect("read old");
+        assert_eq!(got, block_pattern(0xa0, b));
+    }
+    for b in 6..=10u64 {
+        eng2.read_sectors(b * SECTORS_PER_BLOCK, &mut got).expect("read new");
+        assert_eq!(got, block_pattern(0xb0, b));
+    }
+    drop(eng2);
+
+    // Simulate power loss after writes: must recover as CrashEmptiedOpen (NOT Clean)!
+    base.simulate_power_loss();
+    store.simulate_power_loss();
+    let (_eng3, rep3) = SnapEngine::open_and_recover(base, store).expect("recover crash");
+    assert_eq!(rep3, RecoveryReport::CrashEmptiedOpen { snapshot_id: 1, dropped_blocks: 5 });
+}
+
+#[test]
+fn undo_latest_and_middle_snapshot_preserve_lower_layers() {
+    // Kills M6 (Latest -> first), M20 (Id(n) ignored), and :372 (lower maps not loaded on undo).
+    let base = make_base(16, false);
+    let store = make_store(256, 16, STORE_ID);
+    let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
+
+    eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x11, 2)).expect("l1 blk2");
+    eng.take_snapshot_with_base_marker("s2", 20).expect("s2");
+    let expected_s2 = read_volume_blocks(&eng, 16);
+    eng.write_sectors(3 * SECTORS_PER_BLOCK, &block_pattern(0x22, 3)).expect("l2 blk3");
+    eng.take_snapshot_with_base_marker("s3", 30).expect("s3");
+    let expected_s3 = read_volume_blocks(&eng, 16);
+    eng.write_sectors(4 * SECTORS_PER_BLOCK, &block_pattern(0x33, 4)).expect("l3 blk4");
+    eng.mark_clean().expect("clean");
+    drop(eng);
+
+    // 1. UndoTarget::Latest reverts to snapshot 3 (layers 1 & 2 intact, layer 3 emptied).
+    {
+        let b = clone_mem_durable(&base);
+        let s = clone_mem_durable(&store);
+        let (mut e, _) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("open");
+        assert_eq!(e.schedule_undo(UndoTarget::Latest), Ok(3));
+        drop(e);
+        let (rec, rep) = SnapEngine::open_and_recover(b, s).expect("recover latest");
+        assert_eq!(rep, RecoveryReport::Undone { target_id: 3, dropped_layers: 0 });
+        assert_eq!(read_volume_blocks(&rec, 16), expected_s3);
+    }
+
+    // 2. UndoTarget::Id(2) (middle snapshot) reverts to snapshot 2 (layer 1 intact, layer 3 dropped).
+    {
+        let b = clone_mem_durable(&base);
+        let s = clone_mem_durable(&store);
+        let (mut e, _) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("open");
+        assert_eq!(e.schedule_undo(UndoTarget::Id(2)), Ok(2));
+        drop(e);
+        let (rec, rep) = SnapEngine::open_and_recover(b, s).expect("recover mid");
+        assert_eq!(rep, RecoveryReport::Undone { target_id: 2, dropped_layers: 1 });
+        assert_eq!(read_volume_blocks(&rec, 16), expected_s2);
+        assert_eq!(rec.list_layers().len(), 2);
+    }
+}
+
+#[test]
+fn dropping_recovery_and_corrupt_maps_on_undo_and_clean_paths() {
+    // Kills M4 (Dropping rposition -> position), M23 (corrupt map on undo path),
+    // and tests corrupt Open map on Clean path.
+    let base = make_base(16, false);
+    let store = make_store(256, 16, STORE_ID);
+    let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
+
+    eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    let expected_s1 = read_volume_blocks(&eng, 16);
+    eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x11, 2)).expect("l1 blk2");
+    eng.take_snapshot_with_base_marker("s2", 20).expect("s2");
+    let expected_s2 = read_volume_blocks(&eng, 16);
+    eng.write_sectors(3 * SECTORS_PER_BLOCK, &block_pattern(0x22, 3)).expect("l2 blk3");
+    eng.take_snapshot_with_base_marker("s3", 30).expect("s3");
+    let expected_s3 = read_volume_blocks(&eng, 16);
+    eng.write_sectors(4 * SECTORS_PER_BLOCK, &block_pattern(0x33, 4)).expect("l3 blk4");
+    eng.mark_clean().expect("clean");
+    drop(eng);
+
+    let hdr = probe_header(&*store).unwrap().unwrap();
+    let active = read_active_table(&store, &hdr);
+
+    // 1. Dropping recovery with [Sealed(1), Sealed(2), Dropping(3)] (no undo_target) -> target is 2!
+    {
+        let s = clone_mem_durable(&store);
+        let mut t = active.clone();
+        t.clean = false;
+        t.undo_target = None;
+        t.layers[2].state = LayerState::Dropping;
+        t.seq += 1;
+        s.seed(hdr.table_block(TableSlot::A) as usize * BLOCK_SIZE, &t.encode().expect("enc"));
+        let (rec, rep) = SnapEngine::open_and_recover(clone_mem_durable(&base), s).expect("recover dropping");
+        assert_eq!(rep, RecoveryReport::Undone { target_id: 2, dropped_layers: 1 });
+        assert_eq!(read_volume_blocks(&rec, 16), expected_s2);
+    }
+
+    // 2. Corrupt layer 1 map on undo path (undo_target = 3) -> drops above layer 1.
+    {
+        let s = clone_mem_durable(&store);
+        let mut t = active.clone();
+        t.clean = false;
+        t.undo_target = Some(3);
+        t.seq += 1;
+        s.seed(hdr.table_block(TableSlot::A) as usize * BLOCK_SIZE, &t.encode().expect("enc"));
+        let mut bytes = s.durable_snapshot();
+        let l1_map_blk = active.layers[0].map_pages[0] as usize;
+        bytes[l1_map_blk * BLOCK_SIZE + 40] ^= 0xff;
+        s.seed(0, &bytes);
+        let (rec, rep) = SnapEngine::open_and_recover(clone_mem_durable(&base), s).expect("recover corrupt undo");
+        assert_eq!(rep, RecoveryReport::CorruptMapDropped { snapshot_id: 1, dropped_layers: 2 });
+        assert_eq!(read_volume_blocks(&rec, 16), expected_s1);
+    }
+
+    // 3. Corrupt Open layer map on Clean path -> drops Open (0 layers above it), volume at snapshot 3.
+    {
+        let s = clone_mem_durable(&store);
+        let mut bytes = s.durable_snapshot();
+        let l3_map_blk = active.layers[2].map_pages[0] as usize;
+        bytes[l3_map_blk * BLOCK_SIZE + 40] ^= 0xff;
+        s.seed(0, &bytes);
+        let (rec, rep) = SnapEngine::open_and_recover(clone_mem_durable(&base), s).expect("recover corrupt clean");
+        assert_eq!(rep, RecoveryReport::CorruptMapDropped { snapshot_id: 3, dropped_layers: 0 });
+        assert_eq!(read_volume_blocks(&rec, 16), expected_s3);
+    }
+}
+
+#[test]
+fn seal_frees_superseded_clean_open_map_pages_and_reopen_keeps_newest_overlap() {
+    // Kills M3 (superseded Open map pages leaked after seal) and lead's `.rev()` mutant.
+    let base = make_base(16, false);
+    let store = make_store(256, 16, STORE_ID);
+    let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
+
+    eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    eng.write_sectors(4 * SECTORS_PER_BLOCK, &block_pattern(0x11, 4)).expect("l1 blk4");
+    eng.mark_clean().expect("clean 1"); // writes 1 Open map page for layer 1
+    drop(eng);
+
+    let (mut eng2, rep) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("reopen 1");
+    assert_eq!(rep, RecoveryReport::Clean);
+    assert_eq!(eng2.status().used_blocks, 2); // 1 data + 1 Open map page
+
+    // Seal layer 1: writes new sealed map page and MUST free superseded Open map page!
+    eng2.take_snapshot("s2", 20).expect("s2");
+    assert_eq!(eng2.status().used_blocks, 2); // still 1 data + 1 sealed map page (no leak!)
+
+    // Overlap block 4 in layer 2, seal into layer 3, mark clean, reopen, verify layer 2 wins!
+    eng2.write_sectors(4 * SECTORS_PER_BLOCK, &block_pattern(0x22, 4)).expect("l2 blk4");
+    eng2.take_snapshot("s3", 30).expect("s3");
+    eng2.mark_clean().expect("clean 3");
+    drop(eng2);
+
+    let (eng3, rep3) = SnapEngine::open_and_recover(base, store).expect("reopen 3");
+    assert_eq!(rep3, RecoveryReport::Clean);
+    let mut got = [0u8; BLOCK_SIZE];
+    eng3.read_sectors(4 * SECTORS_PER_BLOCK, &mut got).expect("read 4");
+    assert_eq!(got, block_pattern(0x22, 4));
+}
+
+#[test]
+fn header_and_table_decode_validation_and_invariants() {
+    let hdr = StoreHeader::new(STORE_ID, 256, 16).unwrap();
+    let hdr_bytes = hdr.encode();
+    // 1. total_blocks > device_blocks rejected.
+    assert_eq!(StoreHeader::decode(&hdr_bytes, 255), Err(FormatError::InvalidGeometry));
+
+    // Helper to encode raw bytes with valid CRC, bypassing LayerTable::encode's validate().
+    let re_crc_table = |raw: &mut [u8]| {
+        raw[40..44].fill(0);
+        let c = crc32c(raw);
+        raw[40..44].copy_from_slice(&c.to_le_bytes());
+    };
+
+    // Valid baseline 1-layer table.
+    let valid_layer = LayerMeta {
+        id: 1,
+        parent: 0,
+        state: LayerState::Open,
+        created_sec: 100,
+        block_count: 1,
+        label: alloc::string::String::from("s1"),
+        map_pages: vec![hdr.data_start_block],
+    };
+    let valid_table =
+        LayerTable { seq: 1, next_layer_id: 2, clean: false, undo_target: None, layers: vec![valid_layer.clone()] };
+    let base_raw = valid_table.encode().expect("encode valid");
+    assert_eq!(LayerTable::decode(&base_raw, &hdr), Ok(valid_table.clone()));
+
+    // 2. id >= next_layer_id rejected on decode.
+    let mut bad_id = base_raw.clone();
+    bad_id[20..24].copy_from_slice(&1u32.to_le_bytes()); // next_layer_id = 1 == layer.id
+    re_crc_table(&mut bad_id);
+    assert_eq!(LayerTable::decode(&bad_id, &hdr), Err(FormatError::InvalidTable));
+
+    // 3. Map-page-list out-of-range block rejected on decode.
+    let mut bad_map_blk = base_raw.clone();
+    let map_list_off = 64 + MAX_LAYERS * 112;
+    bad_map_blk[map_list_off..map_list_off + 8].copy_from_slice(&hdr.audit_start_block.to_le_bytes());
+    re_crc_table(&mut bad_map_blk);
+    assert_eq!(LayerTable::decode(&bad_map_blk, &hdr), Err(FormatError::InvalidTable));
+
+    // 4. Label > MAX_LABEL_LEN refused by encode (never sliced mid-UTF-8 char).
+    let mut overlong = valid_table.clone();
+    overlong.layers[0].label = alloc::string::String::from("é").repeat(MAX_LABEL_LEN); // 128 bytes
+    assert_eq!(overlong.encode(), Err(FormatError::InvalidTable));
+
+    // 5. LayerTable::validate rejects illegal state combinations.
+    let l1 = LayerMeta {
+        id: 1,
+        parent: 0,
+        state: LayerState::Sealed,
+        created_sec: 1,
+        block_count: 0,
+        label: alloc::string::String::new(),
+        map_pages: vec![hdr.data_start_block],
+    };
+    let l2 = LayerMeta {
+        id: 2,
+        parent: 1,
+        state: LayerState::Open,
+        created_sec: 2,
+        block_count: 0,
+        label: alloc::string::String::new(),
+        map_pages: vec![hdr.data_start_block + 1],
+    };
+
+    // Out-of-order / broken parent chain.
+    let mut bad =
+        LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1.clone(), l2.clone()] };
+    bad.layers[1].parent = 0;
+    assert_eq!(bad.encode(), Err(FormatError::InvalidTable));
+
+    // Two Open layers.
+    let mut two_open =
+        LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1.clone(), l2.clone()] };
+    two_open.layers[0].state = LayerState::Open;
+    assert_eq!(two_open.encode(), Err(FormatError::InvalidTable));
+
+    // Mixed Committing + Open.
+    let mut mixed =
+        LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1.clone(), l2.clone()] };
+    mixed.layers[0].state = LayerState::Committing;
+    assert_eq!(mixed.encode(), Err(FormatError::InvalidTable));
+
+    // All Dropping.
+    let mut all_drop =
+        LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1.clone(), l2.clone()] };
+    all_drop.layers[0].state = LayerState::Dropping;
+    all_drop.layers[1].state = LayerState::Dropping;
+    assert_eq!(all_drop.encode(), Err(FormatError::InvalidTable));
+
+    // Missing undo_target id.
+    let bad_undo = LayerTable {
+        seq: 1,
+        next_layer_id: 3,
+        clean: false,
+        undo_target: Some(99),
+        layers: vec![l1.clone(), l2.clone()],
+    };
+    assert_eq!(bad_undo.encode(), Err(FormatError::InvalidTable));
+
+    // Duplicate map-page store block across layers.
+    let mut dup_page = LayerTable { seq: 1, next_layer_id: 3, clean: false, undo_target: None, layers: vec![l1, l2] };
+    dup_page.layers[1].map_pages = vec![hdr.data_start_block];
+    assert_eq!(dup_page.encode(), Err(FormatError::InvalidTable));
+}
+
+#[test]
+fn power_loss_at_every_flush_boundary_of_crash_undo_and_corrupt_recovery() {
+    // 1. Crash-empty recovery (needs_table_write = true when clean was cleared after clean shutdown).
+    let base = make_base(16, false);
+    let store = make_store(256, 16, STORE_ID);
+    let expected_s1 = {
+        let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
+        eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+        let s1 = read_volume_blocks(&eng, 16);
+        eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x55, 2)).expect("w2");
+        eng.mark_clean().expect("clean");
+        eng.clear_clean_if_set().expect("clear clean"); // table still holds Open map_pages with clean=false
+        s1
+    };
+    for cut in 0..=1 {
+        let b = clone_mem_durable(&base);
+        let s = clone_mem_durable(&store);
+        let budget = CutBudget::new(cut);
+        let _ = SnapEngine::open_and_recover(
+            CutDevice { inner: b.clone(), budget: budget.clone() },
+            CutDevice { inner: s.clone(), budget: budget.clone() },
+        );
+        b.simulate_power_loss();
+        s.simulate_power_loss();
+        let (rec, _) = SnapEngine::open_and_recover(b, s).expect("final crash recovery");
+        assert_eq!(read_volume_blocks(&rec, 16), expected_s1);
+        assert_eq!(rec.status().used_blocks, 0);
+    }
+
+    // 2. Undo recovery power loss at every flush boundary (0, 1).
+    let base2 = make_base(16, false);
+    let store2 = make_store(256, 16, STORE_ID);
+    let expected_u1 = {
+        let (mut eng, _) = SnapEngine::open_and_recover(base2.clone(), store2.clone()).expect("open");
+        eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+        let s1 = read_volume_blocks(&eng, 16);
+        eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x71, 2)).expect("w2");
+        eng.take_snapshot_with_base_marker("s2", 20).expect("s2");
+        eng.schedule_undo(UndoTarget::First).expect("undo");
+        s1
+    };
+    for cut in 0..=1 {
+        let b = clone_mem_durable(&base2);
+        let s = clone_mem_durable(&store2);
+        let budget = CutBudget::new(cut);
+        let _ = SnapEngine::open_and_recover(
+            CutDevice { inner: b.clone(), budget: budget.clone() },
+            CutDevice { inner: s.clone(), budget: budget.clone() },
+        );
+        b.simulate_power_loss();
+        s.simulate_power_loss();
+        let (rec, _) = SnapEngine::open_and_recover(b, s).expect("final undo recovery");
+        assert_eq!(read_volume_blocks(&rec, 16), expected_u1);
+        assert_eq!(rec.list_layers().len(), 1);
+    }
+
+    // 3. Corrupt-map drop recovery power loss at every flush boundary (0, 1).
+    let base3 = make_base(16, false);
+    let store3 = make_store(256, 16, STORE_ID);
+    let expected_c2 = {
+        let (mut eng, _) = SnapEngine::open_and_recover(base3.clone(), store3.clone()).expect("open");
+        eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+        eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x81, 2)).expect("w2");
+        eng.take_snapshot_with_base_marker("s2", 20).expect("s2");
+        let s2 = read_volume_blocks(&eng, 16);
+        eng.write_sectors(3 * SECTORS_PER_BLOCK, &block_pattern(0x82, 3)).expect("w3");
+        eng.take_snapshot_with_base_marker("s3", 30).expect("s3");
+        s2
+    };
+    let hdr3 = probe_header(&*store3).unwrap().unwrap();
+    let active3 = read_active_table(&store3, &hdr3);
+    let mut corrupt = store3.durable_snapshot();
+    corrupt[active3.layers[1].map_pages[0] as usize * BLOCK_SIZE + 40] ^= 0xff;
+    store3.seed(0, &corrupt);
+    for cut in 0..=1 {
+        let b = clone_mem_durable(&base3);
+        let s = clone_mem_durable(&store3);
+        let budget = CutBudget::new(cut);
+        let _ = SnapEngine::open_and_recover(
+            CutDevice { inner: b.clone(), budget: budget.clone() },
+            CutDevice { inner: s.clone(), budget: budget.clone() },
+        );
+        b.simulate_power_loss();
+        s.simulate_power_loss();
+        let (rec, _) = SnapEngine::open_and_recover(b, s).expect("final corrupt recovery");
+        assert_eq!(read_volume_blocks(&rec, 16), expected_c2);
+        assert_eq!(rec.list_layers().len(), 2);
+    }
+}
+
+#[test]
+fn golden_header_and_one_layer_table_vectors() {
+    // Pinned identically in tests/harness/test_mksnapstore.py to lock Python
+    // and Rust on-disk encodings together byte for byte.
+    let store_id: [u8; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+    let hdr = StoreHeader::new(store_id, 8192, 4096).expect("golden header");
+    let hdr_bytes = hdr.encode();
+    let hdr_crc = u32::from_le_bytes(hdr_bytes[88..92].try_into().unwrap());
+    assert_eq!(hdr_crc, crc32c(&hdr_bytes[..88]));
+    assert_eq!(hdr_crc, 0xa316_b48a);
+    assert_eq!(
+        &hdr_bytes[..92],
+        &[
+            0x4c, 0x55, 0x4d, 0x53, 0x4e, 0x41, 0x50, 0x00, // LUMSNAP\0
+            0x01, 0x00, 0x00, 0x00, // version = 1
+            0x00, 0x10, 0x00, 0x00, // block_size = 4096
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, // store_id[0..8]
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, // store_id[8..16]
+            0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // total_blocks = 8192
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // table_a_block = 1
+            0x11, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // table_b_block = 17
+            0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // table_blocks = 16
+            0x21, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // data_start_block = 33
+            0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // audit_start_block = 4096
+            0x00, 0x10, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // audit_block_count = 4096
+            0x8a, 0xb4, 0x16, 0xa3, // crc32c
+        ]
+    );
+
+    let empty_table = LayerTable::empty().encode().expect("empty table");
+    let empty_crc = u32::from_le_bytes(empty_table[40..44].try_into().unwrap());
+    assert_eq!(empty_crc, 0x5ed1_9af5);
+
+    let one_layer = LayerTable {
+        seq: 1,
+        next_layer_id: 2,
+        clean: false,
+        undo_target: None,
+        layers: vec![LayerMeta {
+            id: 1,
+            parent: 0,
+            state: LayerState::Open,
+            created_sec: 1_700_000_000,
+            block_count: 0,
+            label: alloc::string::String::from("boot"),
+            map_pages: Vec::new(),
+        }],
+    }
+    .encode()
+    .expect("one-layer table");
+    let one_crc = u32::from_le_bytes(one_layer[40..44].try_into().unwrap());
+    assert_eq!(one_crc, 0xd368_6956);
+    assert_eq!(&one_layer[64 + 36..64 + 40], b"boot");
 }

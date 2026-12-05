@@ -575,30 +575,26 @@ pub fn fault_in_writable(addr: u64) -> Result<(), FaultIn> {
     // stack VMA, so pass `StackGrowth::Deny`, and keep it for the OOM retry.
     let error_code = 1 << 1;
     let growth = crate::mm::user_vm::StackGrowth::Deny;
-    loop {
-        match space.handle_page_fault_with(addr, error_code, growth) {
-            crate::mm::user_vm::FaultResult::Resolved(_) => return Ok(()),
-            crate::mm::user_vm::FaultResult::Retry => {
-                if sched::with_current(|t| t.fatal_pending()).unwrap_or(false) {
-                    return Err(FaultIn::Fault);
+    match space.handle_page_fault_retrying(addr, error_code, growth) {
+        Ok(crate::mm::user_vm::FaultResult::Resolved(_)) => Ok(()),
+        Ok(crate::mm::user_vm::FaultResult::OutOfMemory) => {
+            use crate::mm::oom::{self, Recovered};
+            match oom::recover(&space, addr, error_code, growth) {
+                Recovered::Resolved => Ok(()),
+                Recovered::Failed(_) => Err(FaultIn::Fault),
+                Recovered::Dying => Err(FaultIn::OutOfMemory),
+                Recovered::Fallback => {
+                    log::warn!(target: "mm", "out of memory resolving a writable user fault at cr2 {addr:#x}; giving FaultIn::OutOfMemory");
+                    Err(FaultIn::OutOfMemory)
                 }
             }
-            crate::mm::user_vm::FaultResult::OutOfMemory => {
-                use crate::mm::oom::{self, Recovered};
-                return match oom::recover(&space, addr, error_code, growth) {
-                    Recovered::Resolved => Ok(()),
-                    Recovered::Failed(_) => Err(FaultIn::Fault),
-                    Recovered::Dying => Err(FaultIn::OutOfMemory),
-                    Recovered::Fallback => {
-                        log::warn!(target: "mm", "out of memory resolving a writable user fault at cr2 {addr:#x}; giving FaultIn::OutOfMemory");
-                        Err(FaultIn::OutOfMemory)
-                    }
-                };
-            }
-            crate::mm::user_vm::FaultResult::Invalid | crate::mm::user_vm::FaultResult::BusError => {
-                return Err(FaultIn::Fault);
-            }
         }
+        Err(())
+        | Ok(
+            crate::mm::user_vm::FaultResult::Invalid
+            | crate::mm::user_vm::FaultResult::BusError
+            | crate::mm::user_vm::FaultResult::Retry,
+        ) => Err(FaultIn::Fault),
     }
 }
 

@@ -72,6 +72,10 @@ pub struct Superblock {
 
     /// Lumen (#655): 32-byte snapshot base marker in `s_reserved` (`0x3d8..0x3f8`),
     /// preserved across superblock writes so layers and commits carry it.
+    ///
+    /// The four `AtomicU64` words are non-atomic as a 32-byte group; the kernel
+    /// holds the volume's snap gate closed whenever changing the marker so no
+    /// superblock write can race with an update.
     lumen_snap_marker: [AtomicU64; 4],
 
     data: [u8; Self::SIZE_IN_BYTES_ON_DISK],
@@ -495,24 +499,15 @@ impl Superblock {
 
     /// Lumen (#655): update the 32-byte snapshot base marker stored in
     /// `s_reserved` (`0x3d8..0x3f8`) so subsequent superblock writes preserve it.
+    ///
+    /// Callers must hold the volume's snap gate closed so no superblock write
+    /// races across the four `AtomicU64` words.
     pub fn set_lumen_snap_marker(&self, marker: [u8; 32]) {
         for (i, word) in self.lumen_snap_marker.iter().enumerate() {
             let off = i * 8;
             let v = u64::from_le_bytes(marker[off..off + 8].try_into().unwrap());
             word.store(v, Ordering::Release);
         }
-    }
-
-    /// Lumen (#655): read the current 32-byte snapshot base marker.
-    #[must_use]
-    pub fn lumen_snap_marker(&self) -> [u8; 32] {
-        let mut out = [0u8; 32];
-        for (i, word) in self.lumen_snap_marker.iter().enumerate() {
-            let off = i * 8;
-            out[off..off + 8]
-                .copy_from_slice(&word.load(Ordering::Acquire).to_le_bytes());
-        }
-        out
     }
 }
 

@@ -31,6 +31,9 @@ TABLE_HEADER_SIZE = 64
 LAYER_ENTRY_SIZE = 112
 MAP_LIST_OFFSET = TABLE_HEADER_SIZE + MAX_LAYERS * LAYER_ENTRY_SIZE
 MAX_TABLE_MAP_PAGES = (TABLE_BYTES - MAP_LIST_OFFSET) // 8
+MAP_PAGE_HEADER_SIZE = 32
+MAP_ENTRIES_PER_PAGE = (BLOCK_SIZE - MAP_PAGE_HEADER_SIZE) // 16
+MAX_POOL_BLOCKS = (MAX_TABLE_MAP_PAGES - MAX_LAYERS) * MAP_ENTRIES_PER_PAGE
 TABLE_FLAG_CLEAN = 1 << 0
 
 LAYER_STATES = {
@@ -79,6 +82,11 @@ def encode_header(
     if audit_start <= data_start:
         raise ValueError(
             f"store too small: {total_blocks} blocks cannot fit header, tables, data pool, and {audit_blocks} audit blocks"
+        )
+    pool_blocks = audit_start - data_start
+    if pool_blocks > MAX_POOL_BLOCKS:
+        raise ValueError(
+            f"store pool too large: {pool_blocks} blocks exceeds table capacity of {MAX_POOL_BLOCKS} blocks"
         )
     buf = bytearray(BLOCK_SIZE)
     struct.pack_into(
@@ -172,6 +180,11 @@ def decode_header(buf: bytes) -> dict[str, object]:
         )
     if version != FORMAT_VERSION or block_size != BLOCK_SIZE:
         raise ValueError(f"unsupported version={version} block_size={block_size}")
+    pool_blocks = audit_start - data_start
+    if audit_start <= data_start or pool_blocks > MAX_POOL_BLOCKS:
+        raise ValueError(
+            f"invalid store pool geometry: {pool_blocks} blocks (max {MAX_POOL_BLOCKS})"
+        )
     return {
         "version": version,
         "block_size": block_size,
@@ -183,7 +196,7 @@ def decode_header(buf: bytes) -> dict[str, object]:
         "data_start_block": data_start,
         "audit_start_block": audit_start,
         "audit_block_count": audit_blocks,
-        "pool_blocks": audit_start - data_start,
+        "pool_blocks": pool_blocks,
     }
 
 
@@ -210,8 +223,13 @@ def decode_table(buf: bytes) -> dict[str, object] | None:
         lid, parent, state_raw, label_len, _pad, map_off, map_len, created_sec, block_count = (
             struct.unpack_from("<IIBBHIIqQ", buf, base)
         )
-        label_bytes = buf[base + 36 : base + 36 + min(label_len, MAX_LABEL_LEN)]
-        label = label_bytes.decode("utf-8", errors="replace")
+        if label_len > MAX_LABEL_LEN or map_off + map_len > map_list_count:
+            return None
+        label_bytes = buf[base + 36 : base + 36 + label_len]
+        try:
+            label = label_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
         map_pages = [
             struct.unpack_from("<Q", buf, MAP_LIST_OFFSET + (map_off + j) * 8)[0]
             for j in range(map_len)

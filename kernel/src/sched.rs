@@ -1411,39 +1411,43 @@ pub fn current_sigpending() -> bool {
     !t.is_null() && unsafe { (*t).sigpending() }
 }
 
+/// Whether the running thread has a fatal signal pending (`fatal_pending`).
+/// `false` before this CPU's threads are set up.
+pub fn current_fatal_pending() -> bool {
+    with_current(Thread::fatal_pending).unwrap_or(false)
+}
+
+fn find_snap_gate_slot(t: &Thread, gate_id: u64) -> Option<(&AtomicU64, u32)> {
+    for slot in &t.snap_gates {
+        let v = slot.load(Ordering::Relaxed);
+        if v != 0 && (v >> 16) == gate_id {
+            return Some((slot, (v & 0xffff) as u32));
+        }
+    }
+    None
+}
+
 /// Current thread's nesting depth on snap gate `gate_id` (`0` before the
 /// scheduler starts or when not inside `gate_id`).
 pub(crate) fn snap_gate_depth(gate_id: u64) -> u32 {
-    with_current(|t| {
-        for slot in &t.snap_gates {
-            let v = slot.load(Ordering::Relaxed);
-            if v != 0 && (v >> 16) == gate_id {
-                return (v & 0xffff) as u32;
-            }
-        }
-        0
-    })
-    .unwrap_or(0)
+    with_current(|t| find_snap_gate_slot(t, gate_id).map_or(0, |(_, d)| d)).unwrap_or(0)
 }
 
 /// Increment the current thread's nesting depth on snap gate `gate_id` and
 /// return the new depth.
 pub(crate) fn inc_snap_gate_depth(gate_id: u64) -> u32 {
     with_current(|t| {
-        let mut empty = None;
-        for (i, slot) in t.snap_gates.iter().enumerate() {
-            let v = slot.load(Ordering::Relaxed);
-            if v == 0 {
-                empty.get_or_insert(i);
-            } else if (v >> 16) == gate_id {
-                let d = (v & 0xffff) as u32;
-                assert!(d < u16::MAX as u32, "snap gate nesting depth overflow");
-                slot.store((gate_id << 16) | u64::from(d + 1), Ordering::Relaxed);
-                return d + 1;
-            }
+        if let Some((slot, d)) = find_snap_gate_slot(t, gate_id) {
+            assert!(d < u16::MAX as u32, "snap gate nesting depth overflow");
+            slot.store((gate_id << 16) | u64::from(d + 1), Ordering::Relaxed);
+            return d + 1;
         }
-        let idx = empty.expect("thread nested in more than 4 distinct snap gates simultaneously");
-        t.snap_gates[idx].store((gate_id << 16) | 1, Ordering::Relaxed);
+        let slot = t
+            .snap_gates
+            .iter()
+            .find(|s| s.load(Ordering::Relaxed) == 0)
+            .expect("thread nested in more than 4 distinct snap gates simultaneously");
+        slot.store((gate_id << 16) | 1, Ordering::Relaxed);
         1
     })
     .unwrap_or(1)
@@ -1453,21 +1457,17 @@ pub(crate) fn inc_snap_gate_depth(gate_id: u64) -> u32 {
 /// return the remaining depth.
 pub(crate) fn dec_snap_gate_depth(gate_id: u64) -> u32 {
     with_current(|t| {
-        for slot in &t.snap_gates {
-            let v = slot.load(Ordering::Relaxed);
-            if v != 0 && (v >> 16) == gate_id {
-                let d = (v & 0xffff) as u32;
-                debug_assert!(d > 0, "snap gate depth underflow");
-                if d <= 1 {
-                    slot.store(0, Ordering::Relaxed);
-                    return 0;
-                }
-                slot.store((gate_id << 16) | u64::from(d - 1), Ordering::Relaxed);
-                return d - 1;
-            }
+        let Some((slot, d)) = find_snap_gate_slot(t, gate_id) else {
+            debug_assert!(false, "dec_snap_gate_depth called with depth 0 for gate {gate_id}");
+            return 0;
+        };
+        debug_assert!(d > 0, "snap gate depth underflow");
+        if d <= 1 {
+            slot.store(0, Ordering::Relaxed);
+            return 0;
         }
-        debug_assert!(false, "dec_snap_gate_depth called with depth 0 for gate {gate_id}");
-        0
+        slot.store((gate_id << 16) | u64::from(d - 1), Ordering::Relaxed);
+        d - 1
     })
     .unwrap_or(0)
 }
