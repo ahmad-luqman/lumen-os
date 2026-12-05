@@ -161,3 +161,195 @@ fn ext4plus_assigns_unique_generations_across_create_free_reuse_and_wrap() {
     let reread = Inode::read(&csum_fs, created.index).expect("csum inode must pass checksum verification");
     assert_eq!(reread.generation(), 0x1234_5678);
 }
+
+#[test]
+fn ext4plus_reload_in_place_rereads_descriptors_checks_geometry_and_clears_journal() {
+    use ext4plus::ReloadPrepareError;
+    use ext4plus::error::Ext4Error;
+
+    let crc32c_raw = |seed: u32, data: &[u8]| -> u32 {
+        let mut crc = seed;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                crc = if (crc & 1) != 0 { (crc >> 1) ^ 0x82f6_3b78 } else { crc >> 1 };
+            }
+        }
+        crc
+    };
+
+    let raw = include_bytes!("../../../kernel/src/vfs/testdata/unsigned-hash.ext4").to_vec();
+    let img = MemImage(Arc::new(Mutex::new(raw.clone())));
+    let mut fs = Ext4::load_with_writer(Box::new(img.clone()), Some(Box::new(img.clone()))).expect("load ext4");
+    let mut scratch = fs.prepare_reload().expect("prepare_reload");
+
+    // 1. Patch `bg_free_blocks_count` (offset 0x0c in group 0 descriptor) in the
+    //    backing image, reload in place, and assert the new value is observed
+    //    (kills mutant E1: dropping descriptor swap / superblock reload).
+    let sb_off = 1024usize;
+    let block_size = 1024usize << u32::from_le_bytes(raw[sb_off + 0x18..sb_off + 0x1c].try_into().unwrap());
+    let bgd_off = if block_size == 1024 { 2048 } else { block_size };
+    let old_free = fs.block_group_free_blocks_count(0).expect("group 0");
+    let patched_free = old_free.checked_sub(1).expect("positive free blocks");
+    {
+        let mut bytes = img.0.lock().unwrap();
+        bytes[bgd_off + 0x0c..bgd_off + 0x0e].copy_from_slice(&(patched_free as u16).to_le_bytes());
+    }
+    fs.reload_in_place(&mut scratch).expect("reload_in_place after bgd patch");
+    assert_eq!(fs.block_group_free_blocks_count(0), Some(patched_free));
+
+    // 2. Shared `Ext4` handle must fail with `Ext4Error::ReloadShared` (not `Readonly`).
+    {
+        let _extra = fs.clone();
+        assert!(matches!(fs.reload_in_place(&mut scratch), Err(Ext4Error::ReloadShared)));
+    }
+
+    // 3. Patch `s_blocks_count` (offset 0x04 in superblock): `reload_in_place`
+    //    must fail with the dedicated geometry mismatch error (not SuperblockMagic,
+    //    kills mutant E2).
+    {
+        let mut bytes = img.0.lock().unwrap();
+        let old_blocks = u32::from_le_bytes(bytes[sb_off + 0x04..sb_off + 0x08].try_into().unwrap());
+        bytes[sb_off + 0x04..sb_off + 0x08].copy_from_slice(&(old_blocks - 1).to_le_bytes());
+    }
+    let geom_err = fs.reload_in_place(&mut scratch).expect_err("geometry change must fail");
+    let geom_msg = format!("{geom_err}");
+    assert!(geom_msg.contains("geometry"), "unexpected error: {geom_msg}");
+    assert!(!geom_msg.contains("magic"), "must not misreport as SuperblockMagic: {geom_msg}");
+
+    // 4. Clean `HAS_JOURNAL` (no `RECOVERY`): both `prepare_reload` and
+    //    `reload_in_place` accept it.
+    let mut clean_j_raw = raw.clone();
+    let compat_off = sb_off + 0x5c;
+    let compat = u32::from_le_bytes(clean_j_raw[compat_off..compat_off + 4].try_into().unwrap()) | 0x0004;
+    clean_j_raw[compat_off..compat_off + 4].copy_from_slice(&compat.to_le_bytes());
+    let clean_j_img = MemImage(Arc::new(Mutex::new(clean_j_raw)));
+    let mut clean_j_fs =
+        Ext4::load_with_writer(Box::new(clean_j_img.clone()), Some(Box::new(clean_j_img))).expect("load clean journal");
+    let mut clean_scratch = clean_j_fs.prepare_reload().expect("clean HAS_JOURNAL prepares");
+    clean_j_fs.reload_in_place(&mut clean_scratch).expect("clean HAS_JOURNAL reloads");
+
+    // 5. Active recovery journal (`HAS_JOURNAL` + `RECOVERY`):
+    //    - `prepare_reload` refuses with `ReloadPrepareError::RecoveryJournal`.
+    //    - Clearing `RECOVERY` on disk and calling `reload_in_place` runs
+    //      `inner.journal.clear()`, visibly dropping the journal's block
+    //      replacement (kills mutant E4).
+    let j_img = MemImage(Arc::new(Mutex::new(raw.clone())));
+    let mut target_file_block = 0u64;
+    let journal_ino_num: u32;
+    {
+        let writer_fs =
+            Ext4::load_with_writer(Box::new(j_img.clone()), Some(Box::new(j_img.clone()))).expect("load writer fs");
+        let root_inode = writer_fs.read_root_inode().expect("read root");
+        let mut root_dir = Dir::open_inode(&writer_fs, root_inode).expect("open root");
+
+        // Create target file containing `ONDISK!!` in its first data block.
+        let mut target = writer_fs.create_inode(new_regular_opts()).expect("create target");
+        let mut ondisk_blk = vec![0u8; block_size];
+        ondisk_blk[..8].copy_from_slice(b"ONDISK!!");
+        ext4plus::file::write_at(&writer_fs, &mut target, &ondisk_blk, 0).expect("write target");
+        root_dir.link(DirEntryName::try_from("jtarget").unwrap(), &mut target).expect("link target");
+
+        // Find the physical block backing `jtarget` by scanning for `ONDISK!!`.
+        {
+            let bytes = j_img.0.lock().unwrap();
+            for blk in 1..(bytes.len() / block_size) {
+                let off = blk * block_size;
+                if &bytes[off..off + 8] == b"ONDISK!!" {
+                    target_file_block = blk as u64;
+                    break;
+                }
+            }
+            assert_ne!(target_file_block, 0, "located target file block");
+        }
+
+        // Create a 4-block JBD2 journal file mapping `target_file_block` to a
+        // replacement block starting with `JOURNAL!`.
+        let uuid = [0x11u8; 16];
+        let seq = 1u32;
+
+        // Block 0: Journal superblock v2 (CHECKSUM_V3 | IS_64BIT, start = 1).
+        let mut jb0 = vec![0u8; block_size];
+        jb0[0..4].copy_from_slice(&0xc03b_3998u32.to_be_bytes()); // magic
+        jb0[4..8].copy_from_slice(&4u32.to_be_bytes()); // SUPERBLOCK_V2
+        jb0[0x0c..0x10].copy_from_slice(&(block_size as u32).to_be_bytes());
+        jb0[0x18..0x1c].copy_from_slice(&seq.to_be_bytes()); // s_sequence
+        jb0[0x1c..0x20].copy_from_slice(&1u32.to_be_bytes()); // s_start = block 1
+        jb0[0x28..0x2c].copy_from_slice(&(0x02u32 | 0x10u32).to_be_bytes()); // IS_64BIT | CHECKSUM_V3
+        jb0[0x30..0x40].copy_from_slice(&uuid);
+        jb0[0x50] = 4; // CHECKSUM_TYPE_CRC32C
+        let sb_csum = crc32c_raw(!0u32, &jb0[..1024]);
+        jb0[0xfc..0x100].copy_from_slice(&sb_csum.to_be_bytes());
+
+        // Block 2: Replacement data block (`JOURNAL!`).
+        let mut jb2 = vec![0u8; block_size];
+        jb2[..8].copy_from_slice(b"JOURNAL!");
+        let mut data_csum = crc32c_raw(!0u32, &uuid);
+        data_csum = crc32c_raw(data_csum, &seq.to_be_bytes());
+        data_csum = crc32c_raw(data_csum, &jb2);
+
+        // Block 1: Descriptor block with one tag (UUID_OMITTED | LAST_TAG).
+        let mut jb1 = vec![0u8; block_size];
+        jb1[0..4].copy_from_slice(&0xc03b_3998u32.to_be_bytes());
+        jb1[4..8].copy_from_slice(&1u32.to_be_bytes()); // DESCRIPTOR
+        jb1[8..12].copy_from_slice(&seq.to_be_bytes());
+        jb1[12..16].copy_from_slice(&(target_file_block as u32).to_be_bytes());
+        jb1[16..20].copy_from_slice(&(0x2u32 | 0x8u32).to_be_bytes()); // UUID_OMITTED | LAST_TAG
+        jb1[20..24].copy_from_slice(&((target_file_block >> 32) as u32).to_be_bytes());
+        jb1[24..28].copy_from_slice(&data_csum.to_be_bytes());
+        let mut desc_csum = crc32c_raw(!0u32, &uuid);
+        desc_csum = crc32c_raw(desc_csum, &jb1[..block_size - 4]);
+        desc_csum = crc32c_raw(desc_csum, &0u32.to_be_bytes());
+        jb1[block_size - 4..block_size].copy_from_slice(&desc_csum.to_be_bytes());
+
+        // Block 3: Commit block.
+        let mut jb3 = vec![0u8; block_size];
+        jb3[0..4].copy_from_slice(&0xc03b_3998u32.to_be_bytes());
+        jb3[4..8].copy_from_slice(&2u32.to_be_bytes()); // COMMIT
+        jb3[8..12].copy_from_slice(&seq.to_be_bytes());
+        let mut cmt_csum = crc32c_raw(!0u32, &uuid);
+        cmt_csum = crc32c_raw(cmt_csum, &jb3);
+        jb3[16..20].copy_from_slice(&cmt_csum.to_be_bytes());
+
+        let mut jfile = writer_fs.create_inode(new_regular_opts()).expect("create journal file");
+        let mut jbytes = Vec::with_capacity(4 * block_size);
+        jbytes.extend_from_slice(&jb0);
+        jbytes.extend_from_slice(&jb1);
+        jbytes.extend_from_slice(&jb2);
+        jbytes.extend_from_slice(&jb3);
+        ext4plus::file::write_at(&writer_fs, &mut jfile, &jbytes, 0).expect("write journal");
+        journal_ino_num = jfile.index.get();
+        root_dir.link(DirEntryName::try_from("jfile").unwrap(), &mut jfile).expect("link journal");
+    }
+
+    // Set HAS_JOURNAL (compat 0x4), RECOVERY (incompat 0x4), and s_journal_inum (0xe0).
+    let incompat_off = sb_off + 0x60;
+    let journal_inum_off = sb_off + 0xe0;
+    {
+        let mut bytes = j_img.0.lock().unwrap();
+        let compat = u32::from_le_bytes(bytes[compat_off..compat_off + 4].try_into().unwrap()) | 0x0004;
+        let incompat = u32::from_le_bytes(bytes[incompat_off..incompat_off + 4].try_into().unwrap()) | 0x0004;
+        bytes[compat_off..compat_off + 4].copy_from_slice(&compat.to_le_bytes());
+        bytes[incompat_off..incompat_off + 4].copy_from_slice(&incompat.to_le_bytes());
+        bytes[journal_inum_off..journal_inum_off + 4].copy_from_slice(&journal_ino_num.to_le_bytes());
+    }
+
+    let mut jfs = Ext4::load(Box::new(j_img.clone())).expect("load with active journal");
+    // Journal is active: reading `/jtarget` returns the journaled replacement.
+    let before_reload = jfs.read("/jtarget").expect("read journaled target");
+    assert_eq!(&before_reload[..8], b"JOURNAL!");
+    // `prepare_reload` refuses an active recovery journal before the commit point.
+    assert!(matches!(jfs.prepare_reload(), Err(ReloadPrepareError::RecoveryJournal)));
+
+    // Clear RECOVERY in the backing image (clean snapshot) and reload in place
+    // using a scratch prepared from the clean geometry: `journal.clear()` must
+    // drop the active journal mapping so `/jtarget` reads `ONDISK!!`.
+    {
+        let mut bytes = j_img.0.lock().unwrap();
+        let incompat = u32::from_le_bytes(bytes[incompat_off..incompat_off + 4].try_into().unwrap()) & !0x0004;
+        bytes[incompat_off..incompat_off + 4].copy_from_slice(&incompat.to_le_bytes());
+    }
+    jfs.reload_in_place(&mut clean_scratch).expect("reload_in_place clears journal");
+    let after_reload = jfs.read("/jtarget").expect("read unjournaled target");
+    assert_eq!(&after_reload[..8], b"ONDISK!!");
+}

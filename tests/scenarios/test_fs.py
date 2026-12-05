@@ -918,12 +918,16 @@ def test_snapshot_restore_exact_on_rootfs(boot, tmp_path):
     2. Run `snap` and hash the frozen base image file right after `snap` returns.
     3. Create, modify in place, rename, delete files, and write a large file.
     4. Start parked probe `m11_undo` holding `a` (modified in place) and `b`
-       (post-snapshot) open and mapped.
+       (post-snapshot) open and mapped, plus a post-snapshot directory `sd` as
+       both cwd and an open dirfd.
     5. Run live `undo` with nothing in flight.
     6. Release `m11_undo`: `a` reads pre-snapshot bytes through both mapping and
-       read; `b` returns ESTALE (116) and faults SIGBUS on its mapping.
+       read; `b` returns ESTALE (116) on `fstat`/`flock` and faults SIGBUS on
+       its mapping; `sd` answers ENOENT on cwd (`getcwd`/relative lookup),
+       ESTALE on `fchdir(dirfd)`, and `chdir("/")` succeeds.
     7. Confirm every pre-snapshot file's sha256 matches step 1, post-snapshot
-       files are gone, and the base image hash still equals step 2.
+       files are gone, the base image hash still equals step 2, and a post-undo
+       write + `sync` succeeds cleanly.
     8. Run `snap commit`, `shutdown`, and `e2fsck -fn` on the base image.
     """
     disk = copy_rootfs(tmp_path)

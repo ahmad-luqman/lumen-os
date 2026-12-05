@@ -74,10 +74,28 @@ impl fmt::Display for ExecError {
     }
 }
 
-/// An open executable source and its maps identity.
+/// An open executable source, its maps identity, and an optional pre-entered
+/// per-volume [`GateGuard`](crate::vfs::snap_gate::GateGuard) handed from
+/// `execve` through `follow_scripts` into [`Image::parse`] (M11 N2, #658).
 pub struct ExecFile {
     pub source: ImageSource<'static>,
     pub image: Option<ImageFile>,
+    pub(crate) gate: Option<crate::vfs::snap_gate::GateGuard>,
+}
+
+impl ExecFile {
+    /// Enter the per-volume [`SnapGate`](crate::vfs::snap_gate::SnapGate) for
+    /// this file if not already entered (called once in `execve` before
+    /// `follow_scripts` and on each `#!` interpreter transition).
+    pub(crate) fn enter_snap_gate(&mut self) -> Result<(), VfsError> {
+        if self.gate.is_none()
+            && let ImageSource::File(f) = &self.source
+            && let Some(g) = crate::vfs::ext4::snap_gate_of(&**f.inode())
+        {
+            self.gate = Some(g.enter()?);
+        }
+        Ok(())
+    }
 }
 
 fn read_file(path: &[u8]) -> Result<ExecFile, VfsError> {
@@ -136,7 +154,7 @@ fn open_inode_with_parent(
     }
     vfs::inotify::notify_open_inode(inode, watch_parent.as_ref(), lumen_inotify::IN_OPEN, true);
     let image = path.map(|path| ImageFile::of(inode.as_ref(), path));
-    Ok(ExecFile { source: ImageSource::File(Arc::new(ExecGuard::new(guard, watch_parent))), image })
+    Ok(ExecFile { source: ImageSource::File(Arc::new(ExecGuard::new(guard, watch_parent))), image, gate: None })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,7 +186,12 @@ impl Image {
         drop(guard);
     }
 
-    fn parse(source: ImageSource<'static>, file: Option<ImageFile>, role: Role) -> Result<Self, ExecError> {
+    fn parse(
+        source: ImageSource<'static>,
+        file: Option<ImageFile>,
+        pre_gate: Option<crate::vfs::snap_gate::GateGuard>,
+        role: Role,
+    ) -> Result<Self, ExecError> {
         let path = file.as_ref().map_or(b"".as_slice(), |file| &*file.path);
         let read_error = |err| {
             if role == Role::Interpreter {
@@ -184,14 +207,18 @@ impl Image {
                 ExecError::Load(UserVmError::from(err))
             }
         };
-        // Enter the per-volume snap gate once with no VFS/VM lock held before
-        // reading headers so parsing and loading see one consistent snapshot
-        // and nested reads under Lock 1 never block (M11 N2, #658).
-        let gate = match &source {
-            ImageSource::File(f) => {
-                crate::vfs::ext4::snap_gate_of(&**f.inode()).map(|g| g.enter()).transpose().map_err(read_error)?
-            }
-            ImageSource::Bytes(_) => None,
+        // Reuse the pre-entered per-volume snap gate guard (e.g. from `execve`
+        // before `follow_scripts`), or enter once with no VFS/VM lock held
+        // before reading headers so parsing and loading see one consistent
+        // snapshot and nested reads under Lock 1 never block (M11 N2, #658).
+        let gate = match pre_gate {
+            Some(g) => Some(g),
+            None => match &source {
+                ImageSource::File(f) => {
+                    crate::vfs::ext4::snap_gate_of(&**f.inode()).map(|g| g.enter()).transpose().map_err(read_error)?
+                }
+                ImageSource::Bytes(_) => None,
+            },
         };
         let size = source.len().map_err(read_error)?;
         if size < EHDR_SIZE as u64 {
@@ -243,14 +270,14 @@ impl Exec {
         file: Option<ImageFile>,
         read_interp: impl FnOnce(&[u8]) -> Result<ExecFile, VfsError>,
     ) -> Result<Self, ExecError> {
-        Self::from_file(ExecFile { source, image: file }, read_interp)
+        Self::from_file(ExecFile { source, image: file, gate: None }, read_interp)
     }
 
     pub fn from_file(
         file: ExecFile,
         read_interp: impl FnOnce(&[u8]) -> Result<ExecFile, VfsError>,
     ) -> Result<Self, ExecError> {
-        let main = Image::parse(file.source, file.image, Role::Main)?;
+        let main = Image::parse(file.source, file.image, file.gate, Role::Main)?;
         let interp = if let Some(range) = main.plan.interp_range() {
             let mut bytes = [0u8; lumen_elf::loader::PATH_MAX];
             let bytes = &mut bytes[..(range.end - range.start) as usize];
@@ -261,7 +288,7 @@ impl Exec {
             let raw = validate_interp(bytes).map_err(|e| ExecError::Load(UserVmError::from(e)))?;
             let file = read_interp(raw)
                 .map_err(|err| ExecError::InterpRead { path: String::from_utf8_lossy(raw).into_owned(), err })?;
-            Some(Image::parse(file.source, file.image, Role::Interpreter)?)
+            Some(Image::parse(file.source, file.image, file.gate, Role::Interpreter)?)
         } else {
             None
         };
@@ -527,7 +554,11 @@ fn test_exec(main: Vec<u8>, interp: Result<Vec<u8>, VfsError>) -> Result<Exec, E
     let file =
         |path: &[u8]| ImageFile { dev: lumen_vfs::DevId::makedev(0, 0), ino: 0, path: alloc::sync::Arc::from(path) };
     Exec::from_source(ImageSource::Bytes(Cow::Owned(main)), None, |path| {
-        interp.map(|bytes| ExecFile { source: ImageSource::Bytes(Cow::Owned(bytes)), image: Some(file(path)) })
+        interp.map(|bytes| ExecFile {
+            source: ImageSource::Bytes(Cow::Owned(bytes)),
+            image: Some(file(path)),
+            gate: None,
+        })
     })
 }
 
@@ -1083,6 +1114,7 @@ crate::ktest!(
             Ok(ExecFile {
                 source: ImageSource::File(guard),
                 image: Some(ImageFile { dev: m.fs.dev_id(), ino: inode.ino(), path: Arc::from(path) }),
+                gate: None,
             })
         };
 

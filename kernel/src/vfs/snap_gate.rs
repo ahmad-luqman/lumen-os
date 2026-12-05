@@ -1,8 +1,8 @@
 //! Per-volume snapshot admission gate (`ARCHITECTURE.md` section 8, N1; #655).
 //!
 //! Outside section 9's lock order: entered at the top of ext4 VFS entry points
-//! and before ELF header parsing (`linux::exec::Image::parse`) with at most
-//! Lock 0 held (never Locks 1–10); the fault path calls [`SnapGate::try_enter`]
+//! and in `execve` before `follow_scripts` (or `linux::exec::Image::parse`)
+//! with at most Lock 0 held (never Locks 1–10); the fault path calls [`SnapGate::try_enter`]
 //! under Lock 1 and, when closed, drops Lock 1, calls [`SnapGate::wait_open`]
 //! with no lock held, and returns `FaultResult::Retry`.
 //!
@@ -12,6 +12,7 @@
 //! non-`Clone` [`GateClosed`] token whose drop reopens the gate.
 
 use alloc::sync::Arc;
+use core::marker::PhantomData;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use lumen_vfs::VfsError;
@@ -25,14 +26,6 @@ pub const DEFAULT_CLOSE_TIMEOUT_NS: u64 = 10_000_000_000;
 
 static NEXT_GATE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Sentinel for `SnapGate::closer_tid` when no thread holds [`GateClosed`].
-const NO_CLOSER: u64 = u64::MAX;
-
-fn current_tid() -> u64 {
-    let _irq = crate::arch::irq::push_off();
-    sched::running_here().map_or(NO_CLOSER, |(id, _)| id)
-}
-
 struct GateState {
     closed: bool,
     active: usize,
@@ -42,7 +35,6 @@ struct GateState {
 pub struct SnapGate {
     id: u64,
     closer_held: AtomicBool,
-    closer_tid: AtomicU64,
     closer_wait: WaitQueue,
     inner: SpinLock<GateState>,
     // Mirrored atomics updated under `inner` so wait predicates can check
@@ -76,7 +68,6 @@ impl SnapGate {
         Arc::new(Self {
             id,
             closer_held: AtomicBool::new(false),
-            closer_tid: AtomicU64::new(NO_CLOSER),
             closer_wait: WaitQueue::new(),
             inner: SpinLock::new(GateState { closed: false, active: 0 }),
             closed: AtomicBool::new(false),
@@ -117,18 +108,16 @@ impl SnapGate {
     /// thread is at depth 0.
     pub fn try_enter(self: &Arc<Self>) -> Option<GateGuard> {
         if sched::snap_gate_depth(self.id) > 0 {
-            let tid = current_tid();
-            let is_closer = tid != NO_CLOSER && self.closer_tid.load(Ordering::Acquire) == tid;
-            sched::inc_snap_gate_depth(self.id);
-            return Some(GateGuard { gate: Arc::clone(self), is_closer });
+            sched::inc_snap_gate_depth(self.id, false);
+            return Some(GateGuard::new(Arc::clone(self)));
         }
         let mut s = self.inner.lock();
         if !s.closed {
             s.active += 1;
             self.active.store(s.active, Ordering::SeqCst);
             drop(s);
-            sched::inc_snap_gate_depth(self.id);
-            Some(GateGuard { gate: Arc::clone(self), is_closer: false })
+            sched::inc_snap_gate_depth(self.id, true);
+            Some(GateGuard::new(Arc::clone(self)))
         } else {
             None
         }
@@ -170,7 +159,7 @@ impl SnapGate {
     /// depth-0 entrants wait. On timeout, reopens the gate and returns
     /// `Err(VfsError::Busy)`.
     pub fn close_with_timeout(self: &Arc<Self>, timeout_ns: u64) -> Result<GateClosed, VfsError> {
-        debug_assert_eq!(sched::snap_gate_depth(self.id), 0, "snap gate closed by a thread already inside the gate");
+        assert_eq!(sched::snap_gate_depth(self.id), 0, "snap gate closed by a thread already inside the gate");
         self.acquire_closer()?;
 
         {
@@ -180,8 +169,7 @@ impl SnapGate {
         }
         // Closer holds a depth-1 token (uncounted in `active`) so its own
         // `sync` and copies pass while `active` drains to 0.
-        self.closer_tid.store(current_tid(), Ordering::Release);
-        sched::inc_snap_gate_depth(self.id);
+        sched::inc_snap_gate_depth(self.id, false);
 
         let deadline = time::now_ns().saturating_add(timeout_ns);
         loop {
@@ -264,9 +252,9 @@ impl SnapGate {
     }
 
     fn reopen_and_release_closer(&self) {
-        let rem = sched::dec_snap_gate_depth(self.id);
-        debug_assert_eq!(rem, 0, "closer dropped GateClosed with nested depth {rem}");
-        self.closer_tid.store(NO_CLOSER, Ordering::Release);
+        let (rem, counted) = sched::dec_snap_gate_depth(self.id);
+        assert_eq!(rem, 0, "closer dropped GateClosed with nested depth {rem}");
+        assert!(!counted, "closer slot unexpectedly marked counted");
         {
             let mut s = self.inner.lock();
             s.closed = false;
@@ -280,20 +268,32 @@ impl SnapGate {
 
 /// RAII guard for one active operation inside a [`SnapGate`].
 ///
+/// Thread-affine (`!Send`): must be dropped on the thread that acquired it.
 /// Guards held by the same thread on one gate may be dropped in any order:
-/// `active` is incremented once on a non-closer thread's `0 -> 1` transition
-/// and decremented when its last guard returns its depth to `0`.
+/// the thread's gate slot records whether its `0 -> 1` entry incremented
+/// `active`, and `active` is decremented when that thread's depth returns to
+/// `0` and its slot was counted.
 pub struct GateGuard {
     gate: Arc<SnapGate>,
-    /// True for nested guards taken by the thread holding [`GateClosed`],
-    /// whose depth-1 token is not counted in `active`.
-    is_closer: bool,
+    creator_tid: u64,
+    _not_send: PhantomData<*const ()>,
+}
+
+impl GateGuard {
+    fn new(gate: Arc<SnapGate>) -> Self {
+        Self { gate, creator_tid: sched::current_thread_id(), _not_send: PhantomData }
+    }
 }
 
 impl Drop for GateGuard {
     fn drop(&mut self) {
-        let rem = sched::dec_snap_gate_depth(self.gate.id);
-        if rem == 0 && !self.is_closer {
+        assert_eq!(
+            sched::current_thread_id(),
+            self.creator_tid,
+            "GateGuard dropped on a different thread than creator"
+        );
+        let (rem, counted) = sched::dec_snap_gate_depth(self.gate.id);
+        if rem == 0 && counted {
             let wake_closer = {
                 let mut s = self.gate.inner.lock();
                 s.active -= 1;
@@ -409,7 +409,7 @@ mod tests {
     /// Spawn a thread that runs `op` (returning `Result<_, VfsError>`), wait
     /// until `wait_ready()` holds, deliver SIGKILL (`set_fatal_pending` + `kick`),
     /// join, and assert `op` returned `Err(VfsError::Intr)`.
-    fn spawn_waiter_and_kill<T: Send + 'static>(
+    fn spawn_waiter_and_kill<T>(
         name: &'static str,
         op: impl FnOnce() -> Result<T, VfsError> + Send + 'static,
         wait_ready: impl Fn() -> bool,
@@ -651,13 +651,47 @@ mod tests {
             let ok_flag = Arc::clone(&closed_ok);
             let closer = sched::spawn("gate-ooo-cls", move || {
                 if let Ok(tok) = g.close_with_timeout(WAIT_NS) {
-                    // Closer's own nested guards may also drop out of order.
-                    let c1 = g.enter().expect("closer nested 1");
-                    let c2 = g.enter().expect("closer nested 2");
+                    // Closer's nested guards g and h dropped in BOTH orders
+                    // (FIFO: g then h; LIFO: h then g) before GateClosed must
+                    // leave active == 0 and depth == 1 until GateClosed drops.
+                    let c1 = g.enter().expect("closer nested g1");
+                    let c2 = g.enter().expect("closer nested h1");
+                    assert_eq!(g.active_count(), 0);
+                    assert_eq!(g.current_thread_depth(), 3);
                     drop(c1);
                     drop(c2);
-                    ok_flag.store(true, Ordering::Release);
+                    assert_eq!(g.active_count(), 0);
+                    assert_eq!(g.current_thread_depth(), 1);
+
+                    let c3 = g.enter().expect("closer nested g2");
+                    let c4 = g.enter().expect("closer nested h2");
+                    drop(c4);
+                    drop(c3);
+                    assert_eq!(g.active_count(), 0);
+                    assert_eq!(g.current_thread_depth(), 1);
                     drop(tok);
+                    assert_eq!(g.current_thread_depth(), 0);
+
+                    // After GateClosed drops, the same thread taking g and h
+                    // is now counted in `active` and drains cleanly in both orders.
+                    let g1 = g.enter().expect("post-close g1");
+                    let h1 = g.enter().expect("post-close h1");
+                    assert_eq!(g.active_count(), 1);
+                    drop(g1);
+                    assert_eq!(g.active_count(), 1);
+                    drop(h1);
+                    assert_eq!(g.active_count(), 0);
+
+                    let g2 = g.enter().expect("post-close g2");
+                    let h2 = g.enter().expect("post-close h2");
+                    assert_eq!(g.active_count(), 1);
+                    drop(h2);
+                    assert_eq!(g.active_count(), 1);
+                    drop(g2);
+                    assert_eq!(g.active_count(), 0);
+                    assert_eq!(g.current_thread_depth(), 0);
+
+                    ok_flag.store(true, Ordering::Release);
                 }
             })
             .map_err(|_| "spawn closer")?;

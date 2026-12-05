@@ -575,6 +575,7 @@ impl<B: BlockDevice> BlockCache<B> {
             }
 
             if let Some(slot_idx) = inner.free_slots.pop() {
+                debug_assert!(slot_idx < inner.allocated_slots, "free slot index past allocated_slots");
                 inner.slots[slot_idx].pin_count += 1;
                 break slot_idx;
             }

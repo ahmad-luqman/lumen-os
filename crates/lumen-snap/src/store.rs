@@ -163,14 +163,16 @@ pub struct UndoReport {
 /// Pre-allocated buffers for live `undo` (M11 N2, #658) so steps 4 and 5
 /// perform zero heap allocations after the commit point.
 ///
-/// Bound to the exact `(store_id, base_seq, active_slot)` snapshot it was
-/// prepared against; [`SnapEngine::execute_live_undo`] refuses before any
-/// write if the engine's table moved or belongs to a different store.
+/// Bound to the exact `(store_id, base_seq)` snapshot it was prepared against
+/// (`base_seq` increments on every table publish and alternates `active_slot`,
+/// so `base_seq` uniquely identifies the active slot too);
+/// [`SnapEngine::check_prepared_undo`] and [`SnapEngine::execute_live_undo`]
+/// refuse before any write if the engine's table moved or belongs to a
+/// different store.
 #[must_use]
 pub struct PreparedUndo {
     store_id: [u8; 16],
     base_seq: u64,
-    active_slot: TableSlot,
     target_idx: usize,
     target_id: u32,
     dropped_layers: usize,
@@ -180,6 +182,13 @@ pub struct PreparedUndo {
     final_encoded: Vec<u8>,
     /// Sorted `(vol_blk, store_blk)` merged read index of sealed layers below `target_idx`.
     new_sealed_merged: Vec<(u64, u64)>,
+}
+
+impl PreparedUndo {
+    /// Snapshot id this prepared undo targets.
+    pub const fn target_id(&self) -> u32 {
+        self.target_id
+    }
 }
 
 /// Summary returned by a completed commit.
@@ -342,7 +351,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         sealed_maps: BTreeMap<u32, BTreeMap<u64, u64>>,
         open_map: BTreeMap<u64, u64>,
         base_marked: bool,
-    ) -> Self {
+    ) -> Result<Self, OpenError> {
         let base_info = base.info();
         let mut engine = Self {
             base,
@@ -357,8 +366,8 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             sealed_merged: Vec::new(),
             base_marked,
         };
-        engine.rebuild_index_and_free_pool();
-        engine
+        engine.rebuild_index_and_free_pool().map_err(OpenError::Format)?;
+        Ok(engine)
     }
 
     /// Open `store` paired with `base` and run full boot recovery.
@@ -394,7 +403,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
                 BTreeMap::new(),
                 BTreeMap::new(),
                 base_state == EmptyBase::MarkedOurs,
-            );
+            )?;
             return Ok((engine, RecoveryReport::Empty { base: base_state }));
         }
         if base_marker != Some(header.store_id) {
@@ -422,7 +431,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             write_base_marker(&base, None)?;
 
             let engine =
-                Self::assemble(base, store, header, next_table, next_slot, BTreeMap::new(), BTreeMap::new(), false);
+                Self::assemble(base, store, header, next_table, next_slot, BTreeMap::new(), BTreeMap::new(), false)?;
             return Ok((engine, RecoveryReport::Committed { layers: layer_count, blocks: copied }));
         }
 
@@ -459,7 +468,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         if table.clean {
             match load_layer_map(&store, &header, top) {
                 Ok(open_map) => {
-                    let engine = Self::assemble(base, store, header, table, active_slot, sealed_maps, open_map, true);
+                    let engine = Self::assemble(base, store, header, table, active_slot, sealed_maps, open_map, true)?;
                     return Ok((engine, RecoveryReport::Clean));
                 }
                 Err(FormatError::Io(e)) => return Err(OpenError::Io(e)),
@@ -489,7 +498,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             active_slot
         };
 
-        let engine = Self::assemble(base, store, header, final_table, final_slot, sealed_maps, BTreeMap::new(), true);
+        let engine = Self::assemble(base, store, header, final_table, final_slot, sealed_maps, BTreeMap::new(), true)?;
         Ok((engine, RecoveryReport::CrashEmptiedOpen { snapshot_id: top_id, dropped_blocks }))
     }
 
@@ -653,14 +662,24 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     }
 
     fn take_snapshot_checked(&mut self, label: &str, created_sec: i64) -> Result<u32, SnapError> {
-        // Flush any dirty Open layer data blocks (and base before first freeze).
-        self.store.flush()?;
-        self.base.flush()?;
-
         let prev_top_id = self.table.layers.last().map(|l| l.id);
         let new_id = self.table.next_layer_id;
         let next_layer_id = new_id.checked_add(1).ok_or(SnapError::TooManyLayers)?;
         let truncated_label = truncate_utf8(label, MAX_LABEL_LEN);
+
+        // Build the post-seal merged index (with the current Open layer as the
+        // newest sealed layer) BEFORE publishing anything so an OOM returns
+        // `SnapError::NoMem` without altering on-disk state or leaving
+        // `sealed_merged` stale.
+        let new_sealed_merged = if prev_top_id.is_some() {
+            try_merge_layer_maps(&self.table.layers, &self.sealed_maps, Some(&self.open_map))?
+        } else {
+            Vec::new()
+        };
+
+        // Flush any dirty Open layer data blocks (and base before first freeze).
+        self.store.flush()?;
+        self.base.flush()?;
 
         self.publish_with_open_map(|next, new_sealed_pages, count| {
             if let Some(prev) = next.layers.last_mut() {
@@ -684,8 +703,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         if let Some(prev_id) = prev_top_id {
             let sealed_map = core::mem::take(&mut self.open_map);
             self.sealed_maps.insert(prev_id, sealed_map);
-            let sealed_len = self.table.layers.len().saturating_sub(1);
-            self.sealed_merged = try_merge_layer_maps(&self.table.layers[..sealed_len], &self.sealed_maps, None)?;
+            self.sealed_merged = new_sealed_merged;
         }
         Ok(new_id)
     }
@@ -707,6 +725,11 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             return Ok(CommitReport { layers: 0, blocks: 0 });
         }
 
+        // Build the merged copy list BEFORE making `Committing` durable so an
+        // OOM fails cleanly without leaving the volume in `Committing` state.
+        let layer_count = self.table.layers.len();
+        let merged = try_merge_layer_maps(&self.table.layers, &self.sealed_maps, Some(&self.open_map))?;
+
         // Steps 2-3: unless retrying a commit that already made `Committing` durable,
         // flush Open data, persist Open map pages, and mark all layers `Committing`.
         if !self.is_committing() {
@@ -724,8 +747,6 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         }
 
         // Step 4: copy ONLY the newest copy of each volume block into `base`, then flush `base`.
-        let layer_count = self.table.layers.len();
-        let merged = try_merge_layer_maps(&self.table.layers, &self.sealed_maps, Some(&self.open_map))?;
         let copied = copy_merged_to_base(&self.base, &self.store, &merged)?;
         self.base.flush()?;
 
@@ -735,7 +756,8 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
 
         self.sealed_maps.clear();
         self.open_map.clear();
-        self.rebuild_index_and_free_pool();
+        self.sealed_merged.clear();
+        self.rebuild_free_pool_in_place();
 
         Ok(CommitReport { layers: layer_count, blocks: copied })
     }
@@ -809,7 +831,6 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
         Ok(PreparedUndo {
             store_id: self.header.store_id,
             base_seq: self.table.seq,
-            active_slot: self.active_slot,
             target_idx,
             target_id,
             dropped_layers,
@@ -819,6 +840,18 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
             final_encoded,
             new_sealed_merged,
         })
+    }
+
+    /// Re-check that `prepared` is still valid against this engine's current
+    /// state (called under the closed gate before step 2's cache invalidation).
+    pub fn check_prepared_undo(&self, prepared: &PreparedUndo) -> Result<(), SnapError> {
+        self.check_undo_allowed()?;
+        // Every table publish increments `seq` and flips `active_slot`, so
+        // checking `(store_id, base_seq)` implies `active_slot` as well.
+        if self.header.store_id != prepared.store_id || self.table.seq != prepared.base_seq {
+            return Err(SnapError::ReadOnly);
+        }
+        Ok(())
     }
 
     /// Execute live `undo` steps 4 and 5 using pre-allocated buffers from
@@ -835,13 +868,7 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
     ///   then frees store blocks and installs the rebuilt merged index in
     ///   memory with zero heap allocations.
     pub fn execute_live_undo(&mut self, prepared: PreparedUndo) -> Result<UndoReport, SnapError> {
-        self.check_undo_allowed()?;
-        if self.header.store_id != prepared.store_id
-            || self.table.seq != prepared.base_seq
-            || self.active_slot != prepared.active_slot
-        {
-            return Err(SnapError::ReadOnly);
-        }
+        self.check_prepared_undo(&prepared)?;
 
         // Step 4: commit point (`Dropping` + `undo_target: N`, durable).
         let commit_slot = self.write_table_slot(&prepared.commit_encoded)?;
@@ -1066,11 +1093,12 @@ impl<B: BlockDevice, S: BlockDevice> SnapEngine<B, S> {
 
     /// Rebuild `sealed_merged` and `free_blocks` from `self.table`,
     /// `self.sealed_maps`, and `self.open_map`.
-    fn rebuild_index_and_free_pool(&mut self) {
+    fn rebuild_index_and_free_pool(&mut self) -> Result<(), FormatError> {
         let sealed_len = self.table.layers.iter().take_while(|l| l.state != LayerState::Open).count();
-        self.sealed_merged =
-            try_merge_layer_maps(&self.table.layers[..sealed_len], &self.sealed_maps, None).unwrap_or_default();
+        self.sealed_merged = try_merge_layer_maps(&self.table.layers[..sealed_len], &self.sealed_maps, None)
+            .map_err(|_| FormatError::NoMem)?;
         self.rebuild_free_pool_in_place();
+        Ok(())
     }
 }
 
@@ -1095,7 +1123,7 @@ fn drop_above<B: BlockDevice, S: BlockDevice>(
     let dropped_layers = table.layers.len() - 1 - keep_idx;
     table.truncate_to_open(keep_idx);
     let next_slot = publish_table(&store, &header, active_slot, &mut table)?;
-    let engine = SnapEngine::assemble(base, store, header, table, next_slot, sealed_maps, BTreeMap::new(), true);
+    let engine = SnapEngine::assemble(base, store, header, table, next_slot, sealed_maps, BTreeMap::new(), true)?;
     let report = match kind {
         DropKind::Undo => RecoveryReport::Undone { target_id: keep_id, dropped_layers },
         DropKind::Corrupt => RecoveryReport::CorruptMapDropped { snapshot_id: keep_id, dropped_layers },
@@ -1133,6 +1161,16 @@ fn try_table_buf() -> Result<Vec<u8>, SnapError> {
     Ok(buf)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static FAIL_NEXT_MERGE: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn arm_merge_oom() {
+    FAIL_NEXT_MERGE.with(|f| f.set(true));
+}
+
 /// Merge layer maps oldest-to-newest into a sorted `(vol_blk, store_blk)` list
 /// using fallible pre-reservation (`SnapError::NoMem` on OOM).
 fn try_merge_layer_maps(
@@ -1140,6 +1178,10 @@ fn try_merge_layer_maps(
     maps: &BTreeMap<u32, BTreeMap<u64, u64>>,
     open_map: Option<&BTreeMap<u64, u64>>,
 ) -> Result<Vec<(u64, u64)>, SnapError> {
+    #[cfg(test)]
+    if FAIL_NEXT_MERGE.with(|f| f.replace(false)) {
+        return Err(SnapError::NoMem);
+    }
     let map_for = |ord: usize, layer: &LayerMeta| {
         if layer.state == LayerState::Open || (ord + 1 == layers.len() && !maps.contains_key(&layer.id)) {
             open_map.or_else(|| maps.get(&layer.id))

@@ -932,7 +932,7 @@ impl<F: LockFamily> VfsTables<F> {
     /// commit point (M11 N2, #658).
     pub fn prepare_fs_invalidation(&self, dev: DevId) -> Result<FsInvalidationScratch, VfsError> {
         let mut inodes = self.inodes.lock();
-        inodes.ensure_dev_evict_slot(dev);
+        inodes.ensure_dev_evict_slot(dev)?;
         let needed = inodes.dev_entry_count(dev);
         drop(inodes);
         let mut evicted = Vec::new();

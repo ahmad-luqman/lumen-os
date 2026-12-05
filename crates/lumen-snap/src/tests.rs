@@ -1442,26 +1442,40 @@ fn undo_latest_and_middle_snapshot_preserve_lower_layers() {
         assert!(matches!(e.prepare_live_undo(UndoTarget::Latest), Err(SnapError::ReadOnly)));
     }
 
-    // 5. PreparedUndo bound to (store_id, base_seq, active_slot): refuses if table
-    //    moved or belongs to another store, before writing a single sector.
+    // 5. PreparedUndo bound to (store_id, base_seq):
+    //    - Publishing TWICE between prepare and execute keeps the same A/B
+    //      slot while advancing `seq` by 2 (kills dropping the `base_seq` check).
+    //    - Two stores with EQUAL `seq` and EQUAL active slot (both took 1
+    //      snapshot from an empty store) refuse a foreign `PreparedUndo`
+    //      (kills dropping the `store_id` check).
     {
         let b = clone_mem_durable(&base);
         let s = clone_mem_durable(&store);
         let (mut e, _) = SnapEngine::open_and_recover(b.clone(), s.clone()).expect("open");
         let stale_prep = e.prepare_live_undo(UndoTarget::Latest).expect("prep");
-        e.clear_clean_if_set().expect("advance seq");
+        e.clear_clean_if_set().expect("advance seq +1");
+        e.mark_clean().expect("advance seq +2 (same slot)");
+        assert_eq!(e.check_prepared_undo(&stale_prep), Err(SnapError::ReadOnly));
         s.clear_logs();
         assert_eq!(e.execute_live_undo(stale_prep), Err(SnapError::ReadOnly));
         assert!(s.write_log().is_empty());
 
-        let other_base = make_base(16, false);
-        let other_store = make_store(256, 16, [0x99; 16]);
-        let (mut other_eng, _) = SnapEngine::open_and_recover(other_base, other_store.clone()).expect("open other");
-        other_eng.take_snapshot_with_base_marker("o1", 10).expect("o1");
-        let foreign_prep = e.prepare_live_undo(UndoTarget::Latest).expect("prep foreign");
-        other_store.clear_logs();
-        assert_eq!(other_eng.execute_live_undo(foreign_prep), Err(SnapError::ReadOnly));
-        assert!(other_store.write_log().is_empty());
+        let a_base = make_base(16, false);
+        let a_store = make_store(256, 16, [0x77; 16]);
+        let (mut a_eng, _) = SnapEngine::open_and_recover(a_base, a_store).expect("open a");
+        a_eng.take_snapshot_with_base_marker("a1", 10).expect("a1");
+
+        let b_base = make_base(16, false);
+        let b_store = make_store(256, 16, [0x99; 16]);
+        let (mut b_eng, _) = SnapEngine::open_and_recover(b_base, b_store.clone()).expect("open b");
+        b_eng.take_snapshot_with_base_marker("b1", 10).expect("b1");
+
+        // Both engines are at seq = 1, active_slot = B, differing only in store_id.
+        let foreign_prep = a_eng.prepare_live_undo(UndoTarget::Latest).expect("prep foreign");
+        assert_eq!(b_eng.check_prepared_undo(&foreign_prep), Err(SnapError::ReadOnly));
+        b_store.clear_logs();
+        assert_eq!(b_eng.execute_live_undo(foreign_prep), Err(SnapError::ReadOnly));
+        assert!(b_store.write_log().is_empty());
     }
 }
 
@@ -2006,4 +2020,81 @@ fn golden_header_and_one_layer_table_vectors() {
     assert_eq!(u32::from_le_bytes(one_layer[64 + 16..64 + 20].try_into().unwrap()), 1); // map_len
     assert_eq!(&one_layer[64 + 36..64 + 40], b"boot");
     assert_eq!(u64::from_le_bytes(one_layer[7232..7240].try_into().unwrap()), 33); // map_pages[0] at 64 + 64*112
+}
+
+#[test]
+fn try_clone_preserves_undo_target_and_all_fields() {
+    let t = LayerTable {
+        seq: 42,
+        next_layer_id: 5,
+        clean: true,
+        undo_target: Some(3),
+        layers: vec![
+            LayerMeta {
+                id: 1,
+                parent: 0,
+                state: LayerState::Sealed,
+                created_sec: 100,
+                block_count: 2,
+                label: alloc::string::String::from("first"),
+                map_pages: vec![33, 34],
+            },
+            LayerMeta {
+                id: 3,
+                parent: 1,
+                state: LayerState::Dropping,
+                created_sec: 200,
+                block_count: 1,
+                label: alloc::string::String::from("target"),
+                map_pages: vec![35],
+            },
+        ],
+    };
+    assert_eq!(t.try_clone().expect("try_clone"), t.clone());
+}
+
+#[test]
+fn oom_during_merge_refuses_snapshot_commit_and_open_without_serving_stale_blocks() {
+    let base = make_base(16, false);
+    let store = make_store(256, 16, STORE_ID);
+    let (mut eng, _) = SnapEngine::open_and_recover(base.clone(), store.clone()).expect("open");
+
+    // Snapshot 1 -> write block 1 -> snapshot 2 -> write block 2 (Open).
+    eng.take_snapshot_with_base_marker("s1", 10).expect("s1");
+    eng.write_sectors(SECTORS_PER_BLOCK, &block_pattern(0x11, 1)).expect("write blk 1");
+    eng.take_snapshot_with_base_marker("s2", 20).expect("s2");
+    eng.write_sectors(2 * SECTORS_PER_BLOCK, &block_pattern(0x22, 2)).expect("write blk 2");
+    let before_blocks = read_volume_blocks(&eng, 16);
+
+    // 1. OOM during `take_snapshot` fails BEFORE publishing or moving open_map;
+    //    store writes are empty, layer list is unchanged, and reads are intact.
+    store.clear_logs();
+    crate::store::arm_merge_oom();
+    assert_eq!(eng.take_snapshot("s3", 30), Err(SnapError::NoMem));
+    assert!(store.write_log().is_empty(), "snapshot OOM must not publish");
+    assert_eq!(eng.list_layers().len(), 2);
+    assert_eq!(read_volume_blocks(&eng, 16), before_blocks);
+
+    // 2. OOM during `commit_layers` fails BEFORE `Committing` is durable;
+    //    store writes are empty, `!is_committing()`, and reads are intact.
+    store.clear_logs();
+    crate::store::arm_merge_oom();
+    assert_eq!(eng.commit_layers(), Err(SnapError::NoMem));
+    assert!(store.write_log().is_empty(), "commit OOM must not publish Committing");
+    assert!(!eng.is_committing());
+    assert_eq!(read_volume_blocks(&eng, 16), before_blocks);
+
+    // 3. OOM during `open_and_recover`'s `rebuild_index_and_free_pool` refuses
+    //    with `OpenError::Format(FormatError::NoMem)` instead of attaching with
+    //    an empty `sealed_merged`.
+    eng.mark_clean().expect("mark clean");
+    drop(eng);
+    crate::store::arm_merge_oom();
+    let res = SnapEngine::open_and_recover(base.clone(), store.clone());
+    assert!(matches!(res, Err(OpenError::Format(FormatError::NoMem))));
+
+    // Reopening normally succeeds and reads back the exact same blocks.
+    let (eng2, rep) = SnapEngine::open_and_recover(base, store).expect("clean reopen");
+    assert_eq!(rep, RecoveryReport::Clean);
+    assert_eq!(read_volume_blocks(&eng2, 16), before_blocks);
 }

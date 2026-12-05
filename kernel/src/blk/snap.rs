@@ -123,6 +123,11 @@ impl SnapDevice {
         self.state.lock().prepare_live_undo(target)
     }
 
+    /// Re-check that `prepared` is still bound to the current table version before step 2 (#658).
+    pub fn check_prepared_undo(&self, prepared: &PreparedUndo) -> Result<(), SnapError> {
+        self.state.lock().check_prepared_undo(prepared)
+    }
+
     /// Execute live-undo steps 4 (commit point) and 5 (free & rebuild index) (M11 N2, #658).
     pub fn execute_live_undo(&self, prepared: PreparedUndo) -> Result<UndoReport, SnapError> {
         self.state.lock().execute_live_undo(prepared)

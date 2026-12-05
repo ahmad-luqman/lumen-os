@@ -218,4 +218,57 @@ fn block_cache_inserts_evicts_and_invalidates_without_allocating() {
         assert_eq!(mismatch, None, "cap={cap}");
         assert_eq!(refused, 0, "cap={cap} attempted an allocation");
     }
+
+    // 3. Double `invalidate_all` on a partly filled cache under the refusing
+    //    allocator must not duplicate free-slot indices or overflow `free_slots`
+    //    (kills dropping `free_slots.clear()` in `invalidate_all`).
+    {
+        let cap = 8usize;
+        let cache = BlockCache::new(FixedMemDev::new(cap * 2), cap).unwrap();
+        let mut buf = [0u8; 8];
+        // Warm all `cap` slots so `allocated_slots == cap`.
+        for blk in 0..cap as u64 {
+            cache.read_at(blk * BLOCK_SIZE as u64, &mut buf).unwrap();
+            assert_eq!(u64::from_le_bytes(buf), blk);
+        }
+        let mut mismatch = None;
+        let refused = {
+            let _guard = NoAllocGuard::enter();
+            // First invalidate leaves `free_slots` full (`cap` entries); load
+            // only 3 blocks (partly filled), then invalidate a SECOND time.
+            if cache.invalidate_all().is_err() {
+                mismatch = Some(("inv1", 0, 0));
+            }
+            for blk in 0..3u64 {
+                if mismatch.is_none()
+                    && (cache.read_at(blk * BLOCK_SIZE as u64, &mut buf).is_err() || u64::from_le_bytes(buf) != blk)
+                {
+                    mismatch = Some(("partial", blk, u64::from_le_bytes(buf)));
+                }
+            }
+            if mismatch.is_none() && cache.invalidate_all().is_err() {
+                mismatch = Some(("inv2", 0, 0));
+            }
+            // Now fill all `cap` slots with distinct blocks and read them back
+            // (all must stay resident with their own bytes — duplicate free-slot
+            // indices would cause two blocks to alias one slot).
+            for blk in 0..cap as u64 {
+                if mismatch.is_none()
+                    && (cache.read_at(blk * BLOCK_SIZE as u64, &mut buf).is_err() || u64::from_le_bytes(buf) != blk)
+                {
+                    mismatch = Some(("fill", blk, u64::from_le_bytes(buf)));
+                }
+            }
+            for blk in 0..cap as u64 {
+                if mismatch.is_none()
+                    && (cache.read_at(blk * BLOCK_SIZE as u64, &mut buf).is_err() || u64::from_le_bytes(buf) != blk)
+                {
+                    mismatch = Some(("verify", blk, u64::from_le_bytes(buf)));
+                }
+            }
+            REFUSED_COUNT.load(Ordering::SeqCst)
+        };
+        assert_eq!(mismatch, None);
+        assert_eq!(refused, 0, "double invalidate_all must not reallocate");
+    }
 }

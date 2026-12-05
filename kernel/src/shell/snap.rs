@@ -138,12 +138,26 @@ pub(crate) fn live_undo_on(
         LiveUndoError::Refused(RefuseReason::Busy) => String::from("volume busy (EBUSY)"),
         LiveUndoError::Refused(RefuseReason::NoSnapshots) => String::from("no snapshots"),
         LiveUndoError::Refused(RefuseReason::NotFound) => String::from("snapshot not found"),
+        LiveUndoError::Refused(RefuseReason::RecoveryJournal) => {
+            String::from("volume has an active recovery journal (EROFS)")
+        }
         LiveUndoError::Refused(RefuseReason::Gate(err)) => format!("close gate failed: {err:?}"),
-        LiveUndoError::Frozen { step, cause } => {
+        LiveUndoError::Refused(RefuseReason::Snap(err)) => format!("snapshot store error: {err}"),
+        LiveUndoError::Frozen { step, target, cause } => {
             if snap.undo_pending().is_some() {
                 String::from("undo committed; it completes at the next boot")
             } else {
-                format!("undo failed at {step} ({cause:?}); volume read-only until reboot")
+                match step.durable() {
+                    Some(true) => format!(
+                        "undo to {target} is done on disk; refreshing memory failed at {step} ({cause:?}); \
+                         read-only until reboot"
+                    ),
+                    None => format!(
+                        "undo failed at {step} ({cause:?}); the undo may complete at the next boot; \
+                         volume read-only until reboot"
+                    ),
+                    Some(false) => format!("undo failed at {step} ({cause:?}); volume read-only until reboot"),
+                }
             }
         }
     })?;
@@ -400,18 +414,16 @@ crate::ktest!(
         let store_blocks = 1 + 2 * lumen_snap::TABLE_BLOCKS + 64;
         let raw_store = Arc::new(MemBlockDevice::new(512, store_blocks * lumen_snap::SECTORS_PER_BLOCK));
         lumen_snap::format_store(&*raw_store, [0x7b; 16], 0).map_err(|_| "format store")?;
-        let fault_store = Arc::new(FaultBlockDevice::new(raw_store));
+        let fault_store = Arc::new(FaultBlockDevice::new(raw_store as Arc<dyn BlockDevice>));
 
-        let (snap, _) = SnapDevice::open_and_recover(
+        let (snap, fs, root) = crate::vfs::ext4::ktest_util::snap_ext4_on(
             base.clone() as Arc<dyn BlockDevice>,
             fault_store.clone() as Arc<dyn BlockDevice>,
-        )
-        .map_err(|_| "open snap")?;
-        let bcache =
-            Arc::new(SleepMutex::new(BlockCache::new(snap.clone() as Arc<dyn BlockDevice>, 64).map_err(|_| "bcache")?));
-        let fs = Ext4FileSystem::mount_with_snap(bcache, DevId::makedev(0, 486), false, Some(snap.clone()))
-            .map_err(|_| "mount")?;
-        let root = fs.root_inode();
+            64,
+            |c| Arc::new(SleepMutex::new(c)),
+            486,
+            false,
+        )?;
 
         let keep = root.create(b"keep", 0o644).map_err(|_| "create keep")?;
         keep.write_at(0, b"before-step5").map_err(|_| "write keep")?;

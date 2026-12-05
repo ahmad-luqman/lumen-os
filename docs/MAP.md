@@ -1499,7 +1499,8 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   with merged read index, 1-bit-per-block `FreeBitmap` rebuilt at boot, 64-layer
   and 90% caps, request splitting, in-place Open-layer rewrites, `take_snapshot`,
   redo-safe `commit_layers`/`commit_with_base_marker`, N2 pre-allocated live undo
-  (`prepare_live_undo`/`execute_live_undo`/`live_undo`, `UndoReport`, `PreparedUndo`),
+  (`prepare_live_undo`/`check_prepared_undo`/`execute_live_undo`, `#[cfg(test)] live_undo`,
+  `UndoReport`, `PreparedUndo`),
   `mark_clean`/`clear_clean_if_set`, and `open_and_recover` (including `Dropping`
   boot recovery), host-tested with
   `MemBlockDevice::simulate_power_loss` at every flush boundary). Host tool
@@ -2060,7 +2061,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   superblock writes before recomputing `s_checksum`, host-tested in
   `crates/lumen-vfs/tests/ext4plus_snap_marker.rs`; #658: per-volume
   `AtomicU32` `next_generation` seeded at mount assigns unique non-zero
-  `i_generation` on `Inode::create` across free and reallocation, host-tested
+  `i_generation` on `Inode::create` across free and reallocation, plus
+  zero-allocation in-place reload (`prepare_reload`/`ReloadPrepareError`,
+  `reload_in_place`/`reload_in_place_with_sb`, `ReloadScratch`, stack-allocated
+  descriptor scratch, `Inode::read_into`/`into_raw_buf`, `Journal::clear`, and
+  `Ext4Error::ReloadShared`/`CorruptKind::ReloadGeometryMismatch`), host-tested
   in `crates/lumen-vfs/tests/ext4plus_inode_generation.rs`).
 - `apps/`: the WASM apps (M5), their own cargo workspace (out of the root
   one; every directory but dot ones a member, named after its crate; output

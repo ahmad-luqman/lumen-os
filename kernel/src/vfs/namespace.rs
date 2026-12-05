@@ -122,6 +122,17 @@ fn live_namespaces_into(out: &mut Vec<Arc<MntNamespace>>) -> usize {
     overflow
 }
 
+/// Counts reported by [`detach_stale_mounts_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StaleDetachStats {
+    pub detached: usize,
+    /// Stale mounts skipped because per-namespace or removed scratch filled.
+    pub overflow_mounts: usize,
+    /// Live namespaces skipped because `plan.namespaces` filled (kept apart
+    /// from `overflow_mounts` since skipped namespaces may hold no stale mount).
+    pub overflow_namespaces: usize,
+}
+
 /// Pre-allocate scratch capacity for detaching stale mounts across every
 /// registered mount namespace before a live `undo` commit point (M11 N2, #658).
 pub(crate) fn prepare_stale_detach() -> Result<StaleDetachPlan, VfsError> {
@@ -138,8 +149,12 @@ pub(crate) fn prepare_stale_detach() -> Result<StaleDetachPlan, VfsError> {
     namespaces.try_reserve_exact(count.saturating_add(8)).map_err(|_| VfsError::NoMem)?;
     let _ = live_namespaces_into(&mut namespaces);
     let max_mounts = namespaces.iter().map(|ns| ns.mount_count()).max().unwrap_or(0);
+    let total_mounts: usize = namespaces.iter().map(|ns| ns.mount_count()).fold(0usize, usize::saturating_add);
     namespaces.clear();
-    let scratch = lumen_vfs::StaleDetachScratch::try_with_capacity(max_mounts.saturating_add(8))?;
+    let scratch = lumen_vfs::StaleDetachScratch::try_with_capacities(
+        max_mounts.saturating_add(8),
+        total_mounts.saturating_add(8),
+    )?;
     Ok(StaleDetachPlan { namespaces, scratch })
 }
 
@@ -147,20 +162,21 @@ pub(crate) fn prepare_stale_detach() -> Result<StaleDetachPlan, VfsError> {
 /// every registered mount namespace, using pre-allocated buffers from
 /// [`prepare_stale_detach`] (M11 N2, #658).
 ///
-/// Never reallocates after the commit point; returns `(detached, overflow)`
-/// where `overflow` counts stale mounts/namespaces skipped due to capacity
-/// exhaustion (their inodes still answer `ESTALE`). Drops retired namespace
-/// and mount references strictly outside every spinlock and Lock 9 guard.
-pub(crate) fn detach_stale_mounts_with(plan: &mut StaleDetachPlan) -> (usize, usize) {
-    let mut overflow = live_namespaces_into(&mut plan.namespaces);
+/// Never reallocates after the commit point and never drops retired mounts or
+/// namespace `Arc`s inside this call: both stay retained in `plan` until the
+/// caller drops `plan` after step 8 (once the gate has reopened), so dropping
+/// a filesystem's last mount (`mount_dropped -> evict_fs`) cannot allocate
+/// inside the post-commit window.
+pub(crate) fn detach_stale_mounts_with(plan: &mut StaleDetachPlan) -> StaleDetachStats {
+    let overflow_namespaces = live_namespaces_into(&mut plan.namespaces);
     let mut detached = 0usize;
+    let mut overflow_mounts = 0usize;
     for ns in plan.namespaces.iter() {
         let (ns_detached, ns_overflow) = ns.detach_stale_mounts_with(&mut plan.scratch);
         detached += ns_detached;
-        overflow += ns_overflow;
+        overflow_mounts += ns_overflow;
     }
-    plan.namespaces.clear();
-    (detached, overflow)
+    StaleDetachStats { detached, overflow_mounts, overflow_namespaces }
 }
 
 pub(super) struct BootMounts;

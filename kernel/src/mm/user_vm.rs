@@ -858,26 +858,24 @@ impl Mappers {
     }
 
     fn try_snapshot(&self) -> Result<Vec<Arc<AddressSpace>>, VfsError> {
-        let mut weaks: Vec<Weak<AddressSpace>> = Vec::new();
+        let mut out: Vec<Arc<AddressSpace>> = Vec::new();
         loop {
             let need = self.spaces.lock().len();
-            if weaks.capacity() < need {
-                weaks.try_reserve_exact(need).map_err(|_| VfsError::NoMem)?;
+            if out.capacity() < need {
+                out.try_reserve_exact(need).map_err(|_| VfsError::NoMem)?;
             }
             let list = self.spaces.lock();
-            if list.len() <= weaks.capacity() {
-                weaks.extend(list.iter().cloned());
-                break;
+            if list.len() <= out.capacity() {
+                // `Weak::upgrade` only increments strong counts (never drops
+                // under the SpinLock) and `out` already has capacity >= list.len().
+                for w in list.iter() {
+                    if let Some(space) = w.upgrade() {
+                        out.push(space);
+                    }
+                }
+                return Ok(out);
             }
         }
-        let mut out = Vec::new();
-        out.try_reserve_exact(weaks.len()).map_err(|_| VfsError::NoMem)?;
-        for w in weaks {
-            if let Some(space) = w.upgrade() {
-                out.push(space);
-            }
-        }
-        Ok(out)
     }
 
     /// True if no live address space currently maps this file.
@@ -932,7 +930,9 @@ pub fn write_protect_file_mappings(inode: &dyn VfsInode) -> usize {
 ///
 /// Must be called by live `undo` (step 2) while holding `GateClosed`, with no
 /// VFS or address-space lock held and interrupts enabled. Returns `NoMem` if
-/// snapshot buffers cannot be allocated before the undo commit point.
+/// snapshot buffers cannot be allocated before the undo commit point; a `NoMem`
+/// on a later space may follow partial unmaps of earlier spaces (harmless: those
+/// leaves simply refault from the untouched page cache).
 pub fn invalidate_file_cache_mappings(inode: &dyn VfsInode) -> Result<usize, VfsError> {
     let spaces = match page_cache::page_cache_mappers(inode) {
         Some(mappers) => mappers.try_snapshot()?,
@@ -2009,11 +2009,10 @@ impl AddressSpace {
                     let mut buffer = [0u8; PAGE_SIZE as usize];
                     for off in (0..len).step_by(buffer.len()) {
                         let count = (len - off).min(buffer.len());
-                        // Exception to ARCHITECTURE section 9's snap-gate rule (#655):
-                        // this read enters the ext4 snap gate while Lock 1 (`inner`) is
-                        // held. No deadlock with the write-protect pass is possible
-                        // because this fresh ELF-loading space is not yet on any
-                        // inode's `Mappers` list.
+                        // Nested ext4 snap-gate read (depth > 0, #658): exec
+                        // has held the volume's gate since `execve` /
+                        // `Image::parse` (before taking Lock 1), so this read
+                        // passes immediately without blocking on a closer.
                         image
                             .source
                             .read_exact((file_offset + off) as u64, &mut buffer[..count])
@@ -2439,18 +2438,27 @@ impl AddressSpace {
         if inner.torn_down {
             return Ok(0);
         }
+        let count: usize = inner
+            .vmas
+            .iter()
+            .filter_map(|vma| match vma.backing {
+                Backing::File(fm) if fm.file_id == file_id => Some((vma.start, vma.end)),
+                _ => None,
+            })
+            .map(|(start, end)| inner.pinned_pages.range(start..end).count())
+            .sum();
+        if count == 0 {
+            return Ok(0);
+        }
         let mut vas: Vec<u64> = Vec::new();
+        vas.try_reserve_exact(count).map_err(|_| VfsError::NoMem)?;
         for (start, end) in inner.vmas.iter().filter_map(|vma| match vma.backing {
             Backing::File(fm) if fm.file_id == file_id => Some((vma.start, vma.end)),
             _ => None,
         }) {
             for (&va, _) in inner.pinned_pages.range(start..end) {
-                vas.try_reserve(1).map_err(|_| VfsError::NoMem)?;
                 vas.push(va);
             }
-        }
-        if vas.is_empty() {
-            return Ok(0);
         }
         let mut leaves = 0usize;
         let mut pending = PendingShoot::new();

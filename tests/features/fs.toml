@@ -741,9 +741,12 @@ tests = [
     "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_pinned_block_refuses_ebusy_before_discard",
     "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_preserves_generation_counter_across_repeated_undos",
     "ktest:lumen_kernel::vfs::ext4::ext4_corrupt_trip_after_store_full_escalates_and_refuses_undo",
+    "ktest:lumen_kernel::vfs::ext4::ext4_live_undo_clean_has_journal_volume_succeeds",
+    "ktest:lumen_kernel::vfs::snap_gate::tests::snap_gate_out_of_order_guard_drop_keeps_thread_active_until_last",
     "ktest:lumen_kernel::shell::snap::snap_engine_io_errors_trip_device_latch_and_store_full_allows_undo",
     "ktest:lumen_kernel::shell::snap::snap_step5_failure_recovers_via_boot_attach_undone",
     "ktest:lumen_kernel::linux::exec::exec_holds_snap_gate_until_loaded_so_closer_waits",
+    "ktest:lumen_kernel::linux::exec::exec_dynamic_binary_and_error_paths_release_snap_gate_cleanly",
     "scenario:test_fs::test_snapshot_restore_exact_on_rootfs",
     "scenario:test_fs::test_snapshot_survives_crash_and_commit",
 ]

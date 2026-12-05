@@ -56,11 +56,17 @@ def boot_ktests(boot, cmdline=None):
         "virtio-keyboard-pci",
     ):
         extra += ["-device", device]
+    # `lumen-kernel-ktest` (~94 MiB ELF kept in RAM for `.symtab` plus ~28 MiB
+    # loaded image) leaves only ~77 MiB usable in a 256 MiB guest, so after the
+    # `mm::heap` growth ktests lock ~60 MiB in the non-shrinking heap, fewer
+    # than 16 MiB remain for `pressure_reclaim_large_inode_counts_each_window`
+    # (4,096 frames). 384 MiB restores headroom for the full ktest suite.
     return boot_with_virtio_rng(
         boot,
         "ktest",
         extra=extra,
         cmdline=cmdline,
+        memory="384M",
         devices=Devices(blk_mib=1, net=True, share=True, rng=True, keyboard=True),
     )
 
@@ -412,6 +418,12 @@ VFS_EXACT_LINES = {
     # ext4_allocation_corruption_keeps_the_first_failure_cause: corruption-first leg.
     (
         rf"ERROR vfs: ext4 {_DEV}: writeback found group 0's block bitmap has no free bit despite a positive free count; "
+        r"the volume is read-only until reboot \(errors=remount-ro\); run e2fsck -f"
+    ): 1,
+    # ext4_corrupt_trip_after_store_full_escalates_and_refuses_undo: escalation
+    # of a settled StoreFull volume to Corrupt logs once (#658).
+    (
+        rf"ERROR vfs: ext4 {_DEV}: escalated from snapshot store full: found invalid superblock magic; "
         r"the volume is read-only until reboot \(errors=remount-ro\); run e2fsck -f"
     ): 1,
     rf"WARN  vfs: ext4 {_DEV} inode \d+: writeback of its metadata failed: Io": 1,

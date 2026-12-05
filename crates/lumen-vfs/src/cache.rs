@@ -104,7 +104,7 @@ pub struct InodeCache {
     recent_removals: BTreeMap<(DevId, Ino), u64>,
     removal_order: VecDeque<((DevId, Ino), u64)>,
     dev_overflow_gen: BTreeMap<DevId, u64>,
-    fs_evict_gen: BTreeMap<DevId, u64>,
+    fs_evict_gen: Vec<(DevId, u64)>,
     pending_removals: BTreeMap<(DevId, Ino), usize>,
     removed_dirs: Vec<RemovedDir>,
 }
@@ -132,7 +132,7 @@ impl InodeCache {
             recent_removals: BTreeMap::new(),
             removal_order: VecDeque::new(),
             dev_overflow_gen: BTreeMap::new(),
-            fs_evict_gen: BTreeMap::new(),
+            fs_evict_gen: Vec::new(),
             pending_removals: BTreeMap::new(),
             removed_dirs: Vec::new(),
         }
@@ -225,7 +225,7 @@ impl InodeCache {
         if self.removal_gen == since_gen {
             return false;
         }
-        if self.fs_evict_gen.get(&dev).is_some_and(|&g| Self::gen_gt(g, since_gen)) {
+        if self.fs_evict_gen(dev).is_some_and(|g| Self::gen_gt(g, since_gen)) {
             return true;
         }
         if self.dev_overflow_gen.get(&dev).is_some_and(|&g| Self::gen_gt(g, since_gen)) {
@@ -356,7 +356,7 @@ impl InodeCache {
         let key = (dev, ino);
         *self.pending_removals.entry(key).or_insert(0) += 1;
 
-        let known_key_removed = self.fs_evict_gen.get(&dev).is_some_and(|&g| Self::gen_gt(g, since_gen))
+        let known_key_removed = self.fs_evict_gen(dev).is_some_and(|g| Self::gen_gt(g, since_gen))
             || self.recent_removals.get(&key).is_some_and(|&g| Self::gen_gt(g, since_gen));
         let dev_overflowed = self.dev_overflow_gen.get(&dev).is_some_and(|&g| Self::gen_gt(g, since_gen));
 
@@ -440,10 +440,19 @@ impl InodeCache {
         self.inodes.remove(&(dev, ino)).map(|c| c.inode)
     }
 
-    /// Ensure `fs_evict_gen` has a slot for `dev` so a subsequent
-    /// [`Self::evict_fs_into`] updates it in place without allocating (#658).
-    pub fn ensure_dev_evict_slot(&mut self, dev: DevId) {
-        self.fs_evict_gen.entry(dev).or_insert(0);
+    fn fs_evict_gen(&self, dev: DevId) -> Option<u64> {
+        self.fs_evict_gen.binary_search_by_key(&dev, |&(d, _)| d).ok().map(|i| self.fs_evict_gen[i].1)
+    }
+
+    /// Ensure `fs_evict_gen` has a slot for `dev` using fallible reservation
+    /// (`VfsError::NoMem` on OOM) so a subsequent [`Self::evict_fs_into`]
+    /// updates it in place without allocating (#658).
+    pub fn ensure_dev_evict_slot(&mut self, dev: DevId) -> Result<(), crate::VfsError> {
+        if let Err(pos) = self.fs_evict_gen.binary_search_by_key(&dev, |&(d, _)| d) {
+            self.fs_evict_gen.try_reserve(1).map_err(|_| crate::VfsError::NoMem)?;
+            self.fs_evict_gen.insert(pos, (dev, 0));
+        }
+        Ok(())
     }
 
     /// Number of cached inodes plus removed-directory records belonging to `dev`.
@@ -463,7 +472,10 @@ impl InodeCache {
     /// of entries deferred due to capacity overflow (0 in the common case).
     pub fn evict_fs_into(&mut self, dev: DevId, evicted: &mut Vec<Arc<dyn VfsInode>>) -> usize {
         self.removal_gen = self.removal_gen.wrapping_add(1);
-        *self.fs_evict_gen.entry(dev).or_insert(0) = self.removal_gen;
+        match self.fs_evict_gen.binary_search_by_key(&dev, |&(d, _)| d) {
+            Ok(i) => self.fs_evict_gen[i].1 = self.removal_gen,
+            Err(pos) => self.fs_evict_gen.insert(pos, (dev, self.removal_gen)),
+        }
         let mut overflow = 0usize;
         self.inodes.retain(|&(d, _), c| {
             if d == dev {

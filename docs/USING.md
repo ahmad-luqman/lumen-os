@@ -329,11 +329,13 @@ snap commit                        # fold every layer into the base volume and e
 undo [all | <id>]                  # roll the volume back live to latest, first (`all`), or snapshot <id> (restores immediately without reboot)
 ```
 
-`undo` keeps snapshot `<id>` intact and empties only the layer after it, so you
-can undo back to that snapshot again. Running programs keep working: files that
-existed before the snapshot refresh to their pre-snapshot bytes, while open
-handles to files created after the snapshot answer `ESTALE` (and their mappings
-deliver `SIGBUS`).
+`undo` keeps snapshot `<id>` intact, drops every snapshot above it, and empties
+the Open layer after `<id>`, so you can undo back to `<id>` again (and later
+snapshots are deleted). Clean `has_journal` volumes undo normally; a volume
+whose journal needs recovery mounts read-only and refuses `undo`. Running
+programs keep working: files that existed before the snapshot refresh to their
+pre-snapshot bytes, while open handles to files created after the snapshot
+answer `ESTALE` (and their mappings deliver `SIGBUS`).
 
 Create or inspect a store image on the host with `tools/mksnapstore.py <path>`
 and `tools/mksnapstore.py --dump <path>`. Raw `blk write` refuses both the

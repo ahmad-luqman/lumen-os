@@ -208,6 +208,16 @@ struct Ext4Inner {
     next_generation: core::sync::atomic::AtomicU32,
 }
 
+/// Lumen (#658): why [`Ext4::prepare_reload`] refused before the commit point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadPrepareError {
+    /// Pre-allocating the reload scratch failed.
+    NoMem,
+    /// The mounted superblock carries an active recovery journal
+    /// (`HAS_JOURNAL` + `RECOVERY`), which [`Ext4::reload_in_place`] refuses.
+    RecoveryJournal,
+}
+
 /// Lumen (#658): pre-allocated scratch buffers for zero-allocation in-place
 /// reload (`Ext4::reload_in_place`) and inode revalidation (`Inode::read_into`).
 pub struct ReloadScratch {
@@ -218,7 +228,12 @@ pub struct ReloadScratch {
 impl ReloadScratch {
     /// Take the pre-allocated inode byte buffer for [`Inode::read_into`].
     pub fn take_inode_buf(&mut self) -> Vec<u8> {
-        core::mem::take(&mut self.inode_buf)
+        let buf = core::mem::take(&mut self.inode_buf);
+        assert!(
+            !buf.is_empty(),
+            "ReloadScratch::take_inode_buf called while buffer is empty"
+        );
+        buf
     }
 
     /// Return the inode byte buffer reclaimed via [`Inode::into_raw_buf`].
@@ -328,13 +343,22 @@ impl Ext4 {
 
     /// Lumen (#658): pre-allocated scratch buffers for zero-allocation in-place
     /// superblock/descriptor reload and inode re-reads during live `undo`.
-    pub fn prepare_reload(&self) -> Result<ReloadScratch, alloc::collections::TryReserveError> {
+    ///
+    /// Refuses before the commit point if the mounted superblock carries an
+    /// active recovery journal (matching [`Self::reload_in_place`]).
+    pub fn prepare_reload(&self) -> Result<ReloadScratch, ReloadPrepareError> {
+        if self.0.superblock.journal_inode().is_some() {
+            return Err(ReloadPrepareError::RecoveryJournal);
+        }
         let bgd_count = usize_from_u32(self.0.superblock.num_block_groups());
         let inode_size = usize::from(self.0.superblock.inode_size());
         let mut bgds = Vec::new();
-        bgds.try_reserve_exact(bgd_count)?;
+        bgds.try_reserve_exact(bgd_count)
+            .map_err(|_| ReloadPrepareError::NoMem)?;
         let mut inode_buf = Vec::new();
-        inode_buf.try_reserve_exact(inode_size)?;
+        inode_buf
+            .try_reserve_exact(inode_size)
+            .map_err(|_| ReloadPrepareError::NoMem)?;
         inode_buf.resize(inode_size, 0);
         Ok(ReloadScratch { bgds, inode_buf })
     }
@@ -348,15 +372,26 @@ impl Ext4 {
         &mut self,
         scratch: &mut ReloadScratch,
     ) -> Result<(), Ext4Error> {
-        let inner = PtrPrimitive::get_mut(&mut self.0)
-            .ok_or(Ext4Error::Readonly)?;
         let mut raw_sb = [0u8; Superblock::SIZE_IN_BYTES_ON_DISK];
+        self.reload_in_place_with_sb(scratch, &mut raw_sb).await
+    }
+
+    /// Lumen (#658): like [`Self::reload_in_place`], filling `raw_sb` with the
+    /// 1024-byte superblock read from disk so callers do not read it twice.
+    #[maybe_async::maybe_async]
+    pub async fn reload_in_place_with_sb(
+        &mut self,
+        scratch: &mut ReloadScratch,
+        raw_sb: &mut [u8; Superblock::SIZE_IN_BYTES_ON_DISK],
+    ) -> Result<(), Ext4Error> {
+        let inner = PtrPrimitive::get_mut(&mut self.0)
+            .ok_or(Ext4Error::ReloadShared)?;
         inner
             .reader
-            .read(1024, &mut raw_sb)
+            .read(1024, raw_sb)
             .await
             .map_err(Ext4Error::Io)?;
-        let new_sb = Superblock::from_bytes(&raw_sb)?;
+        let new_sb = Superblock::from_bytes(raw_sb)?;
         if new_sb.num_block_groups() != inner.superblock.num_block_groups()
             || new_sb.block_size() != inner.superblock.block_size()
             || new_sb.inode_size() != inner.superblock.inode_size()
@@ -368,7 +403,7 @@ impl Ext4 {
             || new_sb.journal_inode().is_some()
             || scratch.bgds.capacity() < usize_from_u32(new_sb.num_block_groups())
         {
-            return Err(CorruptKind::SuperblockMagic.into());
+            return Err(CorruptKind::ReloadGeometryMismatch.into());
         }
         scratch.bgds.clear();
         for bgd_index in 0..new_sb.num_block_groups() {
@@ -384,6 +419,15 @@ impl Ext4 {
         core::mem::swap(&mut inner.block_group_descriptors, &mut scratch.bgds);
         inner.journal.clear();
         Ok(())
+    }
+
+    /// Lumen (#658): free blocks count currently cached for block group `group`.
+    #[must_use]
+    pub fn block_group_free_blocks_count(&self, group: u32) -> Option<u32> {
+        self.0
+            .block_group_descriptors
+            .get(usize_from_u32(group))
+            .map(BlockGroupDescriptor::free_blocks_count)
     }
 
     /// Lumen (#658): seed the per-volume `i_generation` counter used when
