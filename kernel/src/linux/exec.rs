@@ -74,10 +74,28 @@ impl fmt::Display for ExecError {
     }
 }
 
-/// An open executable source and its maps identity.
+/// An open executable source, its maps identity, and an optional pre-entered
+/// per-volume [`GateGuard`](crate::vfs::snap_gate::GateGuard) handed from
+/// `execve` through `follow_scripts` into [`Image::parse`] (M11 N2, #658).
 pub struct ExecFile {
     pub source: ImageSource<'static>,
     pub image: Option<ImageFile>,
+    pub(crate) gate: Option<crate::vfs::snap_gate::GateGuard>,
+}
+
+impl ExecFile {
+    /// Enter the per-volume [`SnapGate`](crate::vfs::snap_gate::SnapGate) for
+    /// this file if not already entered (called once in `execve` before
+    /// `follow_scripts` and on each `#!` interpreter transition).
+    pub(crate) fn enter_snap_gate(&mut self) -> Result<(), VfsError> {
+        if self.gate.is_none()
+            && let ImageSource::File(f) = &self.source
+            && let Some(g) = crate::vfs::ext4::snap_gate_of(&**f.inode())
+        {
+            self.gate = Some(g.enter()?);
+        }
+        Ok(())
+    }
 }
 
 fn read_file(path: &[u8]) -> Result<ExecFile, VfsError> {
@@ -136,7 +154,7 @@ fn open_inode_with_parent(
     }
     vfs::inotify::notify_open_inode(inode, watch_parent.as_ref(), lumen_inotify::IN_OPEN, true);
     let image = path.map(|path| ImageFile::of(inode.as_ref(), path));
-    Ok(ExecFile { source: ImageSource::File(Arc::new(ExecGuard::new(guard, watch_parent))), image })
+    Ok(ExecFile { source: ImageSource::File(Arc::new(ExecGuard::new(guard, watch_parent))), image, gate: None })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -149,6 +167,9 @@ struct Image {
     source: ImageSource<'static>,
     plan: LoadedElf,
     file: Option<ImageFile>,
+    /// Per-volume snapshot admission gate held continuously from before ELF
+    /// header parsing until image loading finishes (M11 N2, #658).
+    gate: crate::sync::SpinLock<Option<crate::vfs::snap_gate::GateGuard>>,
 }
 
 impl Image {
@@ -160,7 +181,17 @@ impl Image {
         self.file.as_ref().map(|f| &*f.path)
     }
 
-    fn parse(source: ImageSource<'static>, file: Option<ImageFile>, role: Role) -> Result<Self, ExecError> {
+    fn release_gate(&self) {
+        let guard = self.gate.lock().take();
+        drop(guard);
+    }
+
+    fn parse(
+        source: ImageSource<'static>,
+        file: Option<ImageFile>,
+        pre_gate: Option<crate::vfs::snap_gate::GateGuard>,
+        role: Role,
+    ) -> Result<Self, ExecError> {
         let path = file.as_ref().map_or(b"".as_slice(), |file| &*file.path);
         let read_error = |err| {
             if role == Role::Interpreter {
@@ -175,6 +206,19 @@ impl Image {
             } else {
                 ExecError::Load(UserVmError::from(err))
             }
+        };
+        // Reuse the pre-entered per-volume snap gate guard (e.g. from `execve`
+        // before `follow_scripts`), or enter once with no VFS/VM lock held
+        // before reading headers so parsing and loading see one consistent
+        // snapshot and nested reads under Lock 1 never block (M11 N2, #658).
+        let gate = match pre_gate {
+            Some(g) => Some(g),
+            None => match &source {
+                ImageSource::File(f) => {
+                    crate::vfs::ext4::snap_gate_of(&**f.inode()).map(|g| g.enter()).transpose().map_err(read_error)?
+                }
+                ImageSource::Bytes(_) => None,
+            },
         };
         let size = source.len().map_err(read_error)?;
         if size < EHDR_SIZE as u64 {
@@ -198,7 +242,7 @@ impl Image {
             LoadedElf::parse_headers_with_pie_base(&header, &phdrs, size, PIE_BASE)
         }
         .map_err(bad)?;
-        Ok(Self { source, plan, file })
+        Ok(Self { source, plan, file, gate: crate::sync::SpinLock::new(gate) })
     }
 }
 
@@ -226,14 +270,14 @@ impl Exec {
         file: Option<ImageFile>,
         read_interp: impl FnOnce(&[u8]) -> Result<ExecFile, VfsError>,
     ) -> Result<Self, ExecError> {
-        Self::from_file(ExecFile { source, image: file }, read_interp)
+        Self::from_file(ExecFile { source, image: file, gate: None }, read_interp)
     }
 
     pub fn from_file(
         file: ExecFile,
         read_interp: impl FnOnce(&[u8]) -> Result<ExecFile, VfsError>,
     ) -> Result<Self, ExecError> {
-        let main = Image::parse(file.source, file.image, Role::Main)?;
+        let main = Image::parse(file.source, file.image, file.gate, Role::Main)?;
         let interp = if let Some(range) = main.plan.interp_range() {
             let mut bytes = [0u8; lumen_elf::loader::PATH_MAX];
             let bytes = &mut bytes[..(range.end - range.start) as usize];
@@ -244,7 +288,7 @@ impl Exec {
             let raw = validate_interp(bytes).map_err(|e| ExecError::Load(UserVmError::from(e)))?;
             let file = read_interp(raw)
                 .map_err(|err| ExecError::InterpRead { path: String::from_utf8_lossy(raw).into_owned(), err })?;
-            Some(Image::parse(file.source, file.image, Role::Interpreter)?)
+            Some(Image::parse(file.source, file.image, file.gate, Role::Interpreter)?)
         } else {
             None
         };
@@ -311,6 +355,16 @@ impl Exec {
     #[cfg_attr(not(feature = "ktest"), allow(dead_code))]
     pub fn interp_path(&self) -> Option<&[u8]> {
         self.interp.as_ref().and_then(Image::path)
+    }
+
+    /// Release held per-volume [`SnapGate`](crate::vfs::snap_gate::SnapGate)
+    /// guards once image loading is complete so callers that keep `&Exec` live
+    /// across child execution do not block snapshot/undo closers (#658).
+    pub(crate) fn release_snap_gates(&self) {
+        if let Some(interp) = &self.interp {
+            interp.release_gate();
+        }
+        self.main.release_gate();
     }
 
     fn images(&self) -> (ElfImage<'_>, Option<ElfImage<'_>>) {
@@ -500,7 +554,11 @@ fn test_exec(main: Vec<u8>, interp: Result<Vec<u8>, VfsError>) -> Result<Exec, E
     let file =
         |path: &[u8]| ImageFile { dev: lumen_vfs::DevId::makedev(0, 0), ino: 0, path: alloc::sync::Arc::from(path) };
     Exec::from_source(ImageSource::Bytes(Cow::Owned(main)), None, |path| {
-        interp.map(|bytes| ExecFile { source: ImageSource::Bytes(Cow::Owned(bytes)), image: Some(file(path)) })
+        interp.map(|bytes| ExecFile {
+            source: ImageSource::Bytes(Cow::Owned(bytes)),
+            image: Some(file(path)),
+            gate: None,
+        })
     })
 }
 
@@ -966,5 +1024,173 @@ crate::ktest!(
             drop((exec, plain, fixture, target));
             Ok(())
         })?
+    }
+);
+
+#[cfg(feature = "ktest")]
+crate::ktest!(
+    fn exec_holds_snap_gate_until_loaded_so_closer_waits() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use lumen_vfs::FileSystem;
+
+        use crate::{kassert, kassert_eq};
+
+        // Item 14: Exec enters the volume's SnapGate once before parsing and
+        // holds it continuously through load so a concurrent closer waits until
+        // the image load finishes (nested Lock-1 reads pass without deadlock).
+        let m = crate::vfs::ext4::ktest_util::mount(crate::vfs::build_minimal_ext4_image_blocks(256), 488)?;
+        let elf_bytes = crate::mm::user_vm::build_relro_test_elf();
+        let prog = m.root.create(b"prog", 0o755).map_err(|_| "create prog")?;
+        prog.write_at(0, &elf_bytes).map_err(|_| "write prog")?;
+        m.fs.sync().map_err(|_| "sync prog")?;
+
+        let open = lumen_vfs::OpenGuard::try_new(Arc::clone(&prog)).map_err(|_| "open")?;
+        let guard = Arc::new(ExecGuard::new(open, None));
+        let exec = Exec::from_source(ImageSource::File(guard), None, |_| Err(VfsError::NoEnt))
+            .map_err(|_| "Exec::from_source")?;
+        kassert_eq!(m.fs.gate().active_count(), 1);
+
+        let closed_done = Arc::new(AtomicBool::new(false));
+        let gate_bg = Arc::clone(m.fs.gate());
+        let done_bg = Arc::clone(&closed_done);
+        let closer = crate::sched::spawn("exec-closer", move || {
+            if let Ok(closed) = gate_bg.close() {
+                done_bg.store(true, Ordering::Release);
+                drop(closed);
+            }
+        })
+        .map_err(|_| "spawn closer")?;
+
+        // Wait on the observable effect (closer blocked in drain), never a fixed sleep.
+        kassert!(crate::smp::spin_until(crate::time::now_ns() + crate::vfs::snap_gate::KTEST_SAFETY_CAP_NS, || m
+            .fs
+            .gate()
+            .drain_waiters()
+            == 1));
+        kassert!(!closed_done.load(Ordering::Acquire));
+
+        // Loading while the closer is draining succeeds via nested re-entry.
+        let (space, _) = exec.load(&[b"prog"], &[], b"prog").map_err(|_| "exec.load under waiting closer")?;
+        space.teardown();
+        kassert!(!closed_done.load(Ordering::Acquire));
+
+        exec.release_snap_gates();
+        closer.join();
+        kassert!(closed_done.load(Ordering::Acquire));
+        kassert_eq!(m.fs.gate().active_count(), 0);
+        kassert_eq!(m.fs.gate().current_thread_depth(), 0);
+        drop(exec);
+        Ok(())
+    }
+);
+
+#[cfg(feature = "ktest")]
+crate::ktest!(
+    fn exec_dynamic_binary_and_error_paths_release_snap_gate_cleanly() {
+        use alloc::sync::Arc;
+        use core::sync::atomic::{AtomicBool, Ordering};
+        use lumen_elf::loader::ET_DYN;
+        use lumen_vfs::FileSystem;
+
+        use crate::{kassert, kassert_eq};
+
+        // Dynamically linked binary and its interpreter on the same ext4 volume
+        // take two guards on one SnapGate. Dropping `Exec` directly (the
+        // `sys_execve` path) drops `main` before `interp`; error paths also
+        // drop partially constructed `Image`s. None may panic or leak active
+        // count or thread depth.
+        let m = crate::vfs::ext4::ktest_util::mount(crate::vfs::build_minimal_ext4_image_blocks(256), 489)?;
+        let gate = m.fs.gate();
+
+        let write_file = |name: &[u8], bytes: &[u8]| -> Result<Arc<dyn lumen_vfs::VfsInode>, &'static str> {
+            let inode = m.root.create(name, 0o755).map_err(|_| "create ext4 file")?;
+            inode.write_at(0, bytes).map_err(|_| "write ext4 file")?;
+            Ok(inode)
+        };
+        let open_exec_file = |inode: &Arc<dyn lumen_vfs::VfsInode>, path: &[u8]| -> Result<ExecFile, VfsError> {
+            let open = lumen_vfs::OpenGuard::try_new(Arc::clone(inode))?;
+            let guard = Arc::new(ExecGuard::new(open, None));
+            Ok(ExecFile {
+                source: ImageSource::File(guard),
+                image: Some(ImageFile { dev: m.fs.dev_id(), ino: inode.ino(), path: Arc::from(path) }),
+                gate: None,
+            })
+        };
+
+        let interp_inode = write_file(b"ld.so", &test_interp(ET_DYN, 0x10000, 0x1000, 0x100, &[]))?;
+        let main_inode = write_file(b"dyn-main", &test_dynamic_main(ET_DYN, 0, b"/ld.so"))?;
+        let missing_inode = write_file(b"dyn-miss", &test_dynamic_main(ET_DYN, 0, b"/missing"))?;
+        let bad_interp_main = write_file(b"dyn-badi", &test_dynamic_main(ET_DYN, 0, b"/bad"))?;
+        let bad_inode = write_file(b"bad", b"not an elf")?;
+        m.fs.sync().map_err(|_| "sync ext4 test binaries")?;
+
+        // 1. Dynamic binary + interpreter on the same ext4 volume, dropped
+        //    directly without calling `release_snap_gates` (exact `sys_execve`
+        //    drop order: `main` drops before `interp`).
+        let main_file = open_exec_file(&main_inode, b"/dyn-main").map_err(|_| "open main")?;
+        let interp_ref = Arc::clone(&interp_inode);
+        let exec = Exec::from_file(main_file, move |raw| {
+            if raw != b"/ld.so" {
+                return Err(VfsError::NoEnt);
+            }
+            open_exec_file(&interp_ref, raw)
+        })
+        .map_err(|_| "Exec::from_file dynamic")?;
+        kassert_eq!(gate.active_count(), 1);
+        kassert_eq!(gate.current_thread_depth(), 2);
+
+        let closed_done = Arc::new(AtomicBool::new(false));
+        let gate_bg = Arc::clone(gate);
+        let done_bg = Arc::clone(&closed_done);
+        let closer = crate::sched::spawn("exec-dyn-cls", move || {
+            if let Ok(closed) = gate_bg.close() {
+                done_bg.store(true, Ordering::Release);
+                drop(closed);
+            }
+        })
+        .map_err(|_| "spawn closer")?;
+
+        kassert!(crate::smp::spin_until(crate::time::now_ns() + crate::vfs::snap_gate::KTEST_SAFETY_CAP_NS, || gate
+            .drain_waiters()
+            == 1));
+        kassert!(!closed_done.load(Ordering::Acquire));
+
+        let (space, _) = exec.load(&[b"dyn-main"], &[], b"/dyn-main").map_err(|_| "dynamic load")?;
+        space.teardown();
+        kassert!(!closed_done.load(Ordering::Acquire));
+        kassert_eq!(gate.active_count(), 1);
+        kassert_eq!(gate.current_thread_depth(), 2);
+
+        // Drop `exec` directly (releases `main`'s guard first, then `interp`'s).
+        drop(exec);
+        closer.join();
+        kassert!(closed_done.load(Ordering::Acquire));
+        kassert_eq!(gate.active_count(), 0);
+        kassert_eq!(gate.current_thread_depth(), 0);
+
+        // 2. Error path: interpreter missing after `main` entered the gate.
+        let miss_file = open_exec_file(&missing_inode, b"/dyn-miss").map_err(|_| "open dyn-miss")?;
+        let err = Exec::from_file(miss_file, |_| Err(VfsError::NoEnt)).err();
+        kassert!(matches!(err, Some(ExecError::InterpRead { err: VfsError::NoEnt, .. })));
+        kassert_eq!(gate.active_count(), 0);
+        kassert_eq!(gate.current_thread_depth(), 0);
+
+        // 3. Error path: bad ELF in `main` after `main` entered the gate.
+        let bad_main = open_exec_file(&bad_inode, b"/bad").map_err(|_| "open bad")?;
+        let err = Exec::from_file(bad_main, |_| Err(VfsError::NoEnt)).err();
+        kassert!(matches!(err, Some(ExecError::Load(_))));
+        kassert_eq!(gate.active_count(), 0);
+        kassert_eq!(gate.current_thread_depth(), 0);
+
+        // 4. Error path: bad ELF in interpreter after both images entered the gate.
+        let bad_interp_src = open_exec_file(&bad_interp_main, b"/dyn-badi").map_err(|_| "open dyn-badi")?;
+        let bad_ref = Arc::clone(&bad_inode);
+        let err = Exec::from_file(bad_interp_src, move |raw| open_exec_file(&bad_ref, raw)).err();
+        kassert!(matches!(err, Some(ExecError::InterpBad { .. })));
+        kassert_eq!(gate.active_count(), 0);
+        kassert_eq!(gate.current_thread_depth(), 0);
+
+        Ok(())
     }
 );

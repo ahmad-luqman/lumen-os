@@ -95,6 +95,90 @@ pub(super) fn filesystems() -> Vec<Arc<dyn FileSystem>> {
     filesystems.into_values().collect()
 }
 
+/// Pre-allocated buffers for detaching stale mounts across every registered
+/// mount namespace after a live `undo` commit point (M11 N2, #658).
+pub(crate) struct StaleDetachPlan {
+    namespaces: Vec<Arc<MntNamespace>>,
+    scratch: lumen_vfs::StaleDetachScratch,
+}
+
+/// Clone live namespaces from `MNT_NAMESPACES` into `out` bounded strictly by
+/// `out.capacity()` with zero heap allocations after a live `undo` commit point
+/// (#658). Never drops an `Arc<MntNamespace>` under the registry spinlock.
+/// Returns the number of live namespaces skipped due to capacity overflow.
+fn live_namespaces_into(out: &mut Vec<Arc<MntNamespace>>) -> usize {
+    out.clear();
+    let mut overflow = 0usize;
+    let registry = MNT_NAMESPACES.lock();
+    for entry in registry.first.iter().chain(registry.additional.as_deref().unwrap_or_default()) {
+        if out.len() < out.capacity() {
+            if let Some(ns) = entry.upgrade() {
+                out.push(ns);
+            }
+        } else if entry.strong_count() > 0 {
+            overflow += 1;
+        }
+    }
+    overflow
+}
+
+/// Counts reported by [`detach_stale_mounts_with`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct StaleDetachStats {
+    pub detached: usize,
+    /// Stale mounts skipped because per-namespace or removed scratch filled.
+    pub overflow_mounts: usize,
+    /// Live namespaces skipped because `plan.namespaces` filled (kept apart
+    /// from `overflow_mounts` since skipped namespaces may hold no stale mount).
+    pub overflow_namespaces: usize,
+}
+
+/// Pre-allocate scratch capacity for detaching stale mounts across every
+/// registered mount namespace before a live `undo` commit point (M11 N2, #658).
+pub(crate) fn prepare_stale_detach() -> Result<StaleDetachPlan, VfsError> {
+    let count = {
+        let registry = MNT_NAMESPACES.lock();
+        registry
+            .first
+            .iter()
+            .chain(registry.additional.as_deref().unwrap_or_default())
+            .filter(|w| w.strong_count() > 0)
+            .count()
+    };
+    let mut namespaces = Vec::new();
+    namespaces.try_reserve_exact(count.saturating_add(8)).map_err(|_| VfsError::NoMem)?;
+    let _ = live_namespaces_into(&mut namespaces);
+    let max_mounts = namespaces.iter().map(|ns| ns.mount_count()).max().unwrap_or(0);
+    let total_mounts: usize = namespaces.iter().map(|ns| ns.mount_count()).fold(0usize, usize::saturating_add);
+    namespaces.clear();
+    let scratch = lumen_vfs::StaleDetachScratch::try_with_capacities(
+        max_mounts.saturating_add(8),
+        total_mounts.saturating_add(8),
+    )?;
+    Ok(StaleDetachPlan { namespaces, scratch })
+}
+
+/// Detach every non-root mount whose mountpoint or bind root is stale across
+/// every registered mount namespace, using pre-allocated buffers from
+/// [`prepare_stale_detach`] (M11 N2, #658).
+///
+/// Never reallocates after the commit point and never drops retired mounts or
+/// namespace `Arc`s inside this call: both stay retained in `plan` until the
+/// caller drops `plan` after step 8 (once the gate has reopened), so dropping
+/// a filesystem's last mount (`mount_dropped -> evict_fs`) cannot allocate
+/// inside the post-commit window.
+pub(crate) fn detach_stale_mounts_with(plan: &mut StaleDetachPlan) -> StaleDetachStats {
+    let overflow_namespaces = live_namespaces_into(&mut plan.namespaces);
+    let mut detached = 0usize;
+    let mut overflow_mounts = 0usize;
+    for ns in plan.namespaces.iter() {
+        let (ns_detached, ns_overflow) = ns.detach_stale_mounts_with(&mut plan.scratch);
+        detached += ns_detached;
+        overflow_mounts += ns_overflow;
+    }
+    StaleDetachStats { detached, overflow_mounts, overflow_namespaces }
+}
+
 pub(super) struct BootMounts;
 pub(super) static BOOT_MOUNTS: BootMounts = BootMounts;
 

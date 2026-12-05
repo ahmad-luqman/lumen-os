@@ -311,7 +311,7 @@ fn compute_name(
 ) -> Result<Vec<u8>, VfsError> {
     let directory = path.inode().inode_type() == InodeType::Dir;
     for _ in 0..=64 {
-        if directory && (path.inode().stat()?.nlink == 0 || path.inode().is_detached()) {
+        if directory && (path.inode().is_stale() || path.inode().is_detached() || path.inode().stat()?.nlink == 0) {
             return Err(VfsError::NoEnt);
         }
         match path_name_once(lookup, root, path, namespace_fallback) {
@@ -381,10 +381,12 @@ fn path_name_once(
                 Err(VfsError::NoEnt)
             };
         }
-        let (parent, name) = if cur.inode().inode_type() == InodeType::Dir {
+        let (parent, name) = if cur.inode().is_stale() {
+            return Err(VfsError::NoEnt);
+        } else if cur.inode().inode_type() == InodeType::Dir {
             let parent = lookup.parent(&cur)?;
             let name = crate::resolve::find_child_name_in_dir(&parent, cur.inode().ino())?;
-            if cur.inode().stat()?.nlink == 0 || cur.inode().is_detached() {
+            if cur.inode().is_stale() || cur.inode().is_detached() || cur.inode().stat()?.nlink == 0 {
                 return Err(VfsError::NoEnt);
             }
             (parent, name)

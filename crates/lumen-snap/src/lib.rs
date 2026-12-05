@@ -2,8 +2,8 @@
 //!
 //! Owns the snapshot store on-disk format, CRC-32C checksums, A/B layer table,
 //! redirect-on-write layer maps, merged read index, free-block pool rebuild,
-//! commit redo, N1 next-boot undo, clean shutdown mark, ext4 base superblock
-//! marker, and boot recovery.
+//! commit redo, live undo (with boot recovery if interrupted after step 4),
+//! clean shutdown mark, ext4 base superblock marker, and boot recovery.
 
 #![no_std]
 
@@ -24,5 +24,6 @@ pub use format::{
     probe_header, read_base_marker, write_base_marker,
 };
 pub use store::{
-    CommitReport, EmptyBase, LayerSummary, OpenError, RecoveryReport, SnapEngine, SnapError, StoreStatus, UndoTarget,
+    CommitReport, EmptyBase, LayerSummary, OpenError, PreparedUndo, RecoveryReport, SnapEngine, SnapError, StoreStatus,
+    UndoReport, UndoTarget,
 };

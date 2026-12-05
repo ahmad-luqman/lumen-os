@@ -204,6 +204,42 @@ struct Ext4Inner {
     reader: Box<dyn Ext4Read>,
     /// Optional writer providing write access to the underlying storage.
     writer: Option<Box<dyn Ext4Write>>,
+    /// Lumen (#658): per-volume 32-bit `i_generation` counter for new inodes.
+    next_generation: core::sync::atomic::AtomicU32,
+}
+
+/// Lumen (#658): why [`Ext4::prepare_reload`] refused before the commit point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReloadPrepareError {
+    /// Pre-allocating the reload scratch failed.
+    NoMem,
+    /// The mounted superblock carries an active recovery journal
+    /// (`HAS_JOURNAL` + `RECOVERY`), which [`Ext4::reload_in_place`] refuses.
+    RecoveryJournal,
+}
+
+/// Lumen (#658): pre-allocated scratch buffers for zero-allocation in-place
+/// reload (`Ext4::reload_in_place`) and inode revalidation (`Inode::read_into`).
+pub struct ReloadScratch {
+    bgds: Vec<BlockGroupDescriptor>,
+    inode_buf: Vec<u8>,
+}
+
+impl ReloadScratch {
+    /// Take the pre-allocated inode byte buffer for [`Inode::read_into`].
+    pub fn take_inode_buf(&mut self) -> Vec<u8> {
+        let buf = core::mem::take(&mut self.inode_buf);
+        assert!(
+            !buf.is_empty(),
+            "ReloadScratch::take_inode_buf called while buffer is empty"
+        );
+        buf
+    }
+
+    /// Return the inode byte buffer reclaimed via [`Inode::into_raw_buf`].
+    pub fn put_inode_buf(&mut self, buf: Vec<u8>) {
+        self.inode_buf = buf;
+    }
 }
 
 /// Read-only access to an [ext4] filesystem.
@@ -257,6 +293,8 @@ impl Ext4 {
             // Initialize with an empty journal, because loading the
             // journal requires a valid `Ext4` object.
             journal: Journal::empty(),
+            // Lumen (#658): start non-zero so unseeded instances still emit unique generations.
+            next_generation: core::sync::atomic::AtomicU32::new(1),
         }));
 
         // Load the actual journal, if present.
@@ -301,6 +339,124 @@ impl Ext4 {
     #[must_use]
     pub fn uuid(&self) -> Uuid {
         self.0.superblock.uuid()
+    }
+
+    /// Lumen (#658): pre-allocated scratch buffers for zero-allocation in-place
+    /// superblock/descriptor reload and inode re-reads during live `undo`.
+    ///
+    /// Refuses before the commit point if the mounted superblock carries an
+    /// active recovery journal (matching [`Self::reload_in_place`]).
+    pub fn prepare_reload(&self) -> Result<ReloadScratch, ReloadPrepareError> {
+        if self.0.superblock.journal_inode().is_some() {
+            return Err(ReloadPrepareError::RecoveryJournal);
+        }
+        let bgd_count = usize_from_u32(self.0.superblock.num_block_groups());
+        let inode_size = usize::from(self.0.superblock.inode_size());
+        let mut bgds = Vec::new();
+        bgds.try_reserve_exact(bgd_count)
+            .map_err(|_| ReloadPrepareError::NoMem)?;
+        let mut inode_buf = Vec::new();
+        inode_buf
+            .try_reserve_exact(inode_size)
+            .map_err(|_| ReloadPrepareError::NoMem)?;
+        inode_buf.resize(inode_size, 0);
+        Ok(ReloadScratch { bgds, inode_buf })
+    }
+
+    /// Lumen (#658): reload superblock and block group descriptors in place
+    /// without heap allocation, reusing `scratch` allocated before a live
+    /// `undo` commit point. Fails if on-disk geometry changed or a recovery
+    /// journal appeared. Preserves the per-volume `i_generation` counter.
+    #[maybe_async::maybe_async]
+    pub async fn reload_in_place(
+        &mut self,
+        scratch: &mut ReloadScratch,
+    ) -> Result<(), Ext4Error> {
+        let mut raw_sb = [0u8; Superblock::SIZE_IN_BYTES_ON_DISK];
+        self.reload_in_place_with_sb(scratch, &mut raw_sb).await
+    }
+
+    /// Lumen (#658): like [`Self::reload_in_place`], filling `raw_sb` with the
+    /// 1024-byte superblock read from disk so callers do not read it twice.
+    #[maybe_async::maybe_async]
+    pub async fn reload_in_place_with_sb(
+        &mut self,
+        scratch: &mut ReloadScratch,
+        raw_sb: &mut [u8; Superblock::SIZE_IN_BYTES_ON_DISK],
+    ) -> Result<(), Ext4Error> {
+        let inner = PtrPrimitive::get_mut(&mut self.0)
+            .ok_or(Ext4Error::ReloadShared)?;
+        inner
+            .reader
+            .read(1024, raw_sb)
+            .await
+            .map_err(Ext4Error::Io)?;
+        let new_sb = Superblock::from_bytes(raw_sb)?;
+        if new_sb.num_block_groups() != inner.superblock.num_block_groups()
+            || new_sb.block_size() != inner.superblock.block_size()
+            || new_sb.inode_size() != inner.superblock.inode_size()
+            || new_sb.inodes_per_block_group()
+                != inner.superblock.inodes_per_block_group()
+            || new_sb.blocks_count() != inner.superblock.blocks_count()
+            || new_sb.block_group_descriptor_size()
+                != inner.superblock.block_group_descriptor_size()
+            || new_sb.journal_inode().is_some()
+            || scratch.bgds.capacity() < usize_from_u32(new_sb.num_block_groups())
+        {
+            return Err(CorruptKind::ReloadGeometryMismatch.into());
+        }
+        scratch.bgds.clear();
+        for bgd_index in 0..new_sb.num_block_groups() {
+            let bgd = BlockGroupDescriptor::read(
+                &new_sb,
+                &mut *inner.reader,
+                bgd_index,
+            )
+            .await?;
+            scratch.bgds.push(bgd);
+        }
+        inner.superblock = new_sb;
+        core::mem::swap(&mut inner.block_group_descriptors, &mut scratch.bgds);
+        inner.journal.clear();
+        Ok(())
+    }
+
+    /// Lumen (#658): free blocks count currently cached for block group `group`.
+    #[must_use]
+    pub fn block_group_free_blocks_count(&self, group: u32) -> Option<u32> {
+        self.0
+            .block_group_descriptors
+            .get(usize_from_u32(group))
+            .map(BlockGroupDescriptor::free_blocks_count)
+    }
+
+    /// Lumen (#658): seed the per-volume `i_generation` counter used when
+    /// allocating new inodes (e.g. from the kernel RNG at mount).
+    pub fn seed_generation(&self, seed: u32) {
+        self.0
+            .next_generation
+            .store(seed, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Lumen (#658): read the current per-volume `i_generation` counter value.
+    #[must_use]
+    pub fn current_generation(&self) -> u32 {
+        self.0
+            .next_generation
+            .load(core::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Lumen (#658): allocate the next non-zero `i_generation` for a new inode.
+    pub(crate) fn next_generation(&self) -> u32 {
+        loop {
+            let generation = self
+                .0
+                .next_generation
+                .fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            if generation != 0 {
+                return generation;
+            }
+        }
     }
 
     /// Return true if the filesystem has metadata checksums enabled,

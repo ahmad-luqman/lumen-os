@@ -374,6 +374,37 @@ where
     }
 }
 
+/// Pre-allocated scratch storage for [`MntNamespace::detach_stale_mounts_with`]
+/// so detaching stale mounts after a live `undo` commit point allocates nothing
+/// and retains retired mount references until the caller drops the scratch
+/// strictly outside Lock 9 and after the post-commit window (M11 N2, #658).
+pub struct StaleDetachScratch {
+    roots: Vec<MountId>,
+    ids: Vec<MountId>,
+    removed: Vec<MountEntry>,
+}
+
+impl StaleDetachScratch {
+    /// Fallibly reserve room for detaching up to `max_mounts` mounts in a
+    /// single namespace (and retaining up to `max_mounts` removed mounts).
+    pub fn try_with_capacity(max_mounts: usize) -> Result<Self, VfsError> {
+        Self::try_with_capacities(max_mounts, max_mounts)
+    }
+
+    /// Fallibly reserve room for `max_per_ns` mounts per namespace and
+    /// `total_removed` retired mounts accumulated across all namespaces until
+    /// this scratch is dropped after step 8.
+    pub fn try_with_capacities(max_per_ns: usize, total_removed: usize) -> Result<Self, VfsError> {
+        let mut roots = Vec::new();
+        let mut ids = Vec::new();
+        let mut removed = Vec::new();
+        roots.try_reserve_exact(max_per_ns).map_err(|_| VfsError::NoMem)?;
+        ids.try_reserve_exact(max_per_ns).map_err(|_| VfsError::NoMem)?;
+        removed.try_reserve_exact(total_removed).map_err(|_| VfsError::NoMem)?;
+        Ok(Self { roots, ids, removed })
+    }
+}
+
 /// A copied namespace and the caller's root/cwd translated to its new mounts.
 pub struct NamespaceCopy<F: LockFamily> {
     pub namespace: Arc<MntNamespace<F>>,
@@ -438,6 +469,98 @@ where
     pub fn mounts(&self) -> Vec<(Path, Option<Path>)> {
         let tree = self.tree.lock();
         tree.mounts.values().map(|entry| (entry.mount.root_path(), tree.parent(entry.mount.id))).collect()
+    }
+
+    /// Number of currently attached mounts in this namespace.
+    pub fn mount_count(&self) -> usize {
+        self.tree.lock().mounts.len()
+    }
+
+    /// Topology generation counter, incremented whenever a mount is attached or detached.
+    pub fn generation(&self) -> u64 {
+        self.tree.lock().generation
+    }
+
+    /// Detach every non-root mount in this namespace whose mountpoint or bind
+    /// root is stale (`VfsInode::is_stale`), together with all of its
+    /// descendant mounts, as `MNT_DETACH` would (M11 N2, #658).
+    ///
+    /// A stale namespace root is never detached (matching Linux, which refuses
+    /// to detach a root); it stays mounted and its inode answers `ESTALE`.
+    ///
+    /// Never reallocates `scratch` under Lock 9: if concurrent mounts in
+    /// unrelated filesystems pushed a stale subtree past `scratch`'s capacity,
+    /// that subtree is left attached (its inodes still answer `ESTALE`) and
+    /// counted in the returned `overflow` count. Retired mount references are
+    /// kept in `scratch` (never dropped inside this call) so dropping a
+    /// filesystem's last mount — which evicts its caches — happens only when
+    /// the caller drops `scratch` after step 8 once the gate has reopened.
+    ///
+    /// Returns `(detached, overflow)`.
+    pub fn detach_stale_mounts_with(&self, scratch: &mut StaleDetachScratch) -> (usize, usize) {
+        scratch.roots.clear();
+        scratch.ids.clear();
+        let (detached, overflow) = {
+            let mut tree = self.tree.lock();
+            let mut overflow = 0usize;
+            for (&id, entry) in &tree.mounts {
+                // Never detach the namespace root (Linux refuses to detach a root).
+                if tree.root == Some(id) {
+                    continue;
+                }
+                let root_stale = entry.mount.root.inode().is_stale();
+                let mp_stale = entry.parent.as_ref().is_some_and(|(_, mp)| mp.is_stale());
+                if root_stale || mp_stale {
+                    if scratch.roots.len() < scratch.roots.capacity() {
+                        scratch.roots.push(id);
+                    } else {
+                        overflow += 1;
+                    }
+                }
+            }
+            if scratch.roots.is_empty() {
+                (0, overflow)
+            } else {
+                let rem_cap = scratch.removed.capacity().saturating_sub(scratch.removed.len());
+                let max_detach = scratch.ids.capacity().min(rem_cap);
+                for i in 0..scratch.roots.len() {
+                    let root_id = scratch.roots[i];
+                    let sub_count = tree
+                        .mounts
+                        .keys()
+                        .filter(|&&id| tree.descendant(id, root_id) && !scratch.ids.contains(&id))
+                        .count();
+                    if scratch.ids.len().saturating_add(sub_count) > max_detach {
+                        overflow = overflow.saturating_add(sub_count.max(1));
+                        continue;
+                    }
+                    for &id in tree.mounts.keys() {
+                        if tree.descendant(id, root_id) && !scratch.ids.contains(&id) {
+                            scratch.ids.push(id);
+                        }
+                    }
+                }
+                if scratch.ids.is_empty() {
+                    (0, overflow)
+                } else {
+                    let mut detached_here = 0usize;
+                    for &id in &scratch.ids {
+                        if let Some(entry) = tree.mounts.remove(&id) {
+                            if let Some((parent, inode)) = &entry.parent {
+                                tree.children.remove(&(*parent, inode.ino()));
+                            }
+                            scratch.removed.push(entry);
+                            detached_here += 1;
+                        }
+                    }
+                    tree.generation += 1;
+                    (detached_here, overflow)
+                }
+            }
+        };
+        scratch.ids.clear();
+        scratch.roots.clear();
+        (detached, overflow)
     }
 
     /// Attach a fresh filesystem instance, stacking on the topmost mount at

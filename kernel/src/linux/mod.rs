@@ -533,6 +533,7 @@ fn run_exec(
     let (space, prog) = exec.load(argv, &LINUX_ENVP, execfn).map_err(RunError::Load)?;
     let space = Arc::new(space);
     let exe_path = exec.exe_path().map(|name| (name, exec.exe_location()));
+    exec.release_snap_gates();
     let thread_name = thread_name_for(execfn, module_name);
     let (exit, frames_after) =
         run_elf_process(thread_name, space, prog.entry, prog.rsp, io, exe_path).map_err(RunError::Run)?;
@@ -554,6 +555,11 @@ fn run_exec(
 
 /// Resolve and validate an executable for a PTY terminal window (`args` empty
 /// defaults to `/bin/sh -l`) before allocating a window or PTY pair.
+///
+/// Limit (#658): when the target lives on ext4, `prepare` enters the volume's
+/// `SnapGate` and holds it across `allocate_pty` and `open_window_slot` until
+/// `launch` calls `release_snap_gates()`, so a concurrent `snap`/`undo` closer
+/// can wait up to its 10 s drain timeout while a terminal window is opening.
 pub(crate) struct PreparedPty {
     exec: Exec,
     module_name: &'static str,
@@ -583,6 +589,7 @@ impl PreparedPty {
             .load(&argv, &PTY_ENVP, execfn)
             .map_err(|e| alloc::format!("failed to load '{}': {e}", self.args[0]))?;
         let exe_path = self.exec.exe_path().map(|name| (name, self.exec.exe_location()));
+        self.exec.release_snap_gates();
         let thread_name = thread_name_for(execfn, self.module_name);
         let comm = String::from(thread_name.as_str());
         let spawned = crate::user::spawn_elf_process(
@@ -1867,18 +1874,53 @@ struct Spun {
 /// `threads` row; then let it exit (whatever was seen, so the threads
 /// always end) and join it.
 #[cfg(feature = "ktest")]
-fn run_spinning(exec: Exec, module_name: &'static str, argv0: &'static str) -> Result<Spun, &'static str> {
+fn run_spinning(
+    make_exec: impl FnOnce() -> Result<Exec, exec::ExecError> + Send + 'static,
+    module_name: &'static str,
+    argv0: &'static str,
+    on_opened: impl FnOnce(),
+) -> Result<Spun, &'static str> {
+    use core::sync::atomic::{AtomicBool, Ordering};
+
     use crate::linux::process::{active, active_pids, process_exe_path, process_thread_id};
     use crate::sync::SpinLock;
     use crate::user::copy_to_user;
 
     let slot: Arc<SpinLock<Option<Ran>>> = Arc::new(SpinLock::new(None));
+    let opened = Arc::new(AtomicBool::new(false));
+    let open_ok = Arc::new(AtomicBool::new(false));
+    let ready = Arc::new(AtomicBool::new(false));
     let out = slot.clone();
+    let opened_bg = opened.clone();
+    let open_ok_bg = open_ok.clone();
+    let ready_bg = ready.clone();
+    // Build and drop `Exec` on the runner thread so its thread-affine
+    // `GateGuard` (`!Send`) never crosses threads (#658).
     let runner = crate::sched::spawn("exe-route", move || {
+        let Ok(exec) = make_exec() else {
+            opened_bg.store(true, Ordering::Release);
+            return;
+        };
+        open_ok_bg.store(true, Ordering::Release);
+        opened_bg.store(true, Ordering::Release);
+        while !ready_bg.load(Ordering::Acquire) {
+            crate::sched::yield_now();
+        }
         let ran = run_exec(&exec, module_name, &[argv0.as_bytes()], argv0.as_bytes(), ConsoleIo::Capture);
         *out.lock() = Some(ran);
     })
     .map_err(|_| "spawn")?;
+
+    let open_deadline = crate::time::now_ns() + 5_000_000_000;
+    while !opened.load(Ordering::Acquire) && crate::time::now_ns() < open_deadline {
+        crate::sched::yield_now();
+    }
+    on_opened();
+    ready.store(true, Ordering::Release);
+    if !open_ok.load(Ordering::Acquire) {
+        runner.join();
+        return Err("Exec setup failed");
+    }
 
     let deadline = crate::time::now_ns() + 5_000_000_000;
     let mut seen = None;
@@ -1926,11 +1968,16 @@ crate::ktest!(
         let elf = spin_elf();
         let fixture = exec::ExecFixture::new(PATH, &elf)?;
         let alias = exec::ExecFixture::symlink(ALIAS, NAME.as_bytes())?;
-        let exec = Exec::from_path(ALIAS).map_err(|_| "Exec::from_path failed")?;
-        drop(alias);
-        drop(fixture);
 
-        let spun = run_spinning(exec, "exe-route", ALIAS)?;
+        let spun = run_spinning(
+            || Exec::from_path(ALIAS),
+            "exe-route",
+            ALIAS,
+            move || {
+                drop(alias);
+                drop(fixture);
+            },
+        )?;
         kassert!(spun.released);
         kassert_eq!(spun.exe_path.as_deref(), Some(PATH.as_bytes()));
         let row = spun.row.ok_or("the process's thread isn't in `threads`")?;
@@ -1949,8 +1996,7 @@ crate::ktest!(
         use crate::shell::sysinfo::text;
         use crate::{kassert, kassert_eq};
 
-        let exec = Exec::from_image(Cow::Owned(spin_elf())).map_err(|_| "Exec::from_image failed")?;
-        let spun = run_spinning(exec, "ktest-module", "ktest-module")?;
+        let spun = run_spinning(|| Exec::from_image(Cow::Owned(spin_elf())), "ktest-module", "ktest-module", || {})?;
         kassert!(spun.released);
         kassert_eq!(spun.exe_path, None);
         let row = spun.row.ok_or("the process's thread isn't in `threads`")?;
