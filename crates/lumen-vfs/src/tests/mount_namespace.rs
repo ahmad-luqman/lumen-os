@@ -760,7 +760,7 @@ fn readonly_filesystem_refuses_all_mount_write_gates() {
     let ns = Namespace::new(fs, 0).unwrap();
     let root = ns.root().unwrap();
     let path = walk(&root, &root, b"file");
-    assert_eq!(path.check_write(false), Err(VfsError::RoFs));
+    assert_eq!(path.want_write(false).map(drop), Err(VfsError::RoFs));
     assert!(matches!(path.want_write(false), Err(VfsError::RoFs)));
     assert!(matches!(root.mount().writer(), Err(VfsError::RoFs)));
     let mut guard = OpenGuard::try_from_path(&path).unwrap();
@@ -785,7 +785,7 @@ fn umount_ignores_live_topology_snapshots() {
 fn mount_change_retry_bounds_conflicts_and_preserves_errors() {
     let mut attempts = 0;
     assert_eq!(
-        crate::namespace::retry_mount_change::<()>(|| {
+        crate::namespace::retry_mount_change::<()>(std::thread::yield_now, || {
             attempts += 1;
             Err(VfsError::Again)
         }),
@@ -794,7 +794,7 @@ fn mount_change_retry_bounds_conflicts_and_preserves_errors() {
     assert_eq!(attempts, 16);
     attempts = 0;
     assert_eq!(
-        crate::namespace::retry_mount_change::<()>(|| {
+        crate::namespace::retry_mount_change::<()>(std::thread::yield_now, || {
             attempts += 1;
             Err(VfsError::Inval)
         }),
@@ -835,7 +835,7 @@ fn pivot_retries_a_tree_change_between_snapshot_and_attach() {
     let old = dir(&new, b"old");
     let racing = RacingLookup { ns: ns.clone(), target, fired: AtomicBool::new(false) };
     let mut attempts = 0;
-    crate::namespace::retry_mount_change(|| {
+    crate::namespace::retry_mount_change(std::thread::yield_now, || {
         attempts += 1;
         ns.pivot_root(&root, &new, &old, &racing)
     })
@@ -882,7 +882,7 @@ fn namespace_ancestry_retries_renames_in_another_filesystem() {
             ns.bind(&child, &child, false, &Lookup).unwrap();
         }
         let mut attempts = 0;
-        crate::namespace::retry_mount_change(|| {
+        crate::namespace::retry_mount_change(std::thread::yield_now, || {
             attempts += 1;
             if pivot {
                 ns.pivot_root(&root, &mounted, &child, &lookup)
@@ -895,8 +895,11 @@ fn namespace_ancestry_retries_renames_in_another_filesystem() {
     }
 }
 
+static RENAME_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 #[test]
 fn rename_version_refuses_overlapping_filesystem_mutations() {
+    let _serial = RENAME_TEST.lock().unwrap();
     let before = crate::namespace::rename_version().unwrap();
     let first = crate::namespace::RenameGuard::begin();
     let second = crate::namespace::RenameGuard::begin();
@@ -921,12 +924,11 @@ fn dotdot_overmount_at_root_keeps_the_original_path() {
 #[test]
 fn mount_flag_table_and_linux_ignored_flags_agree() {
     use crate::mount::*;
-    for (policy, ms, statfs, name) in MOUNT_FLAGS {
+    for (policy, ms, name) in MOUNT_FLAGS {
         assert_eq!(policy_flags(ms), policy);
-        assert_eq!(statfs, ms);
         assert!(!name.is_empty());
     }
-    let ignored = MS_SILENT | MS_LAZYTIME | MS_I_VERSION;
+    let ignored = MS_SILENT | MS_LAZYTIME | MS_I_VERSION | MS_POSIXACL | MS_KERNMOUNT | MS_INTERNAL;
     assert_eq!(normalize_mount_flags(MS_REC | MS_PRIVATE | ignored), Ok(MS_REC | MS_PRIVATE));
     assert_eq!(normalize_mount_flags(MS_REMOUNT | MS_BIND | MS_RDONLY | ignored), Ok(MS_REMOUNT | MS_BIND | MS_RDONLY));
     assert_eq!(normalize_mount_flags(MS_NOSYMFOLLOW), Err(VfsError::Inval));
@@ -1017,8 +1019,77 @@ fn mount_listing_uses_target_root_mount_order_flags_and_escaped_names() {
     assert!(rows[0].starts_with(&alloc::format!("{} ", jail.mount().id().get())));
     assert!(rows[0].contains(" /box / rw - root none rw"));
     assert!(rows[1].starts_with(&alloc::format!("{} ", bound.mount().id().get())));
-    assert!(rows[1].contains(" /source /a\\040b\\011\\134\\012 ro,nosuid,nodev - root none ro"));
+    assert!(rows[1].contains(" /source /a\\040b\\011\\134\\012 ro,nosuid,nodev - root none rw"));
     let mounts =
         String::from_utf8(crate::procfs::format_namespace_mounts(&Lookup, &ns, &jail, false).unwrap()).unwrap();
     assert_eq!(mounts, "root / root rw 0 0\nroot /a\\040b\\011\\134\\012 root ro,nosuid,nodev 0 0\n");
+}
+
+#[test]
+fn bind_waits_for_active_rename_without_spending_retries() {
+    let _serial = RENAME_TEST.lock().unwrap();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _rename = crate::namespace::RenameGuard::begin();
+        ready_tx.send(()).unwrap();
+        release_rx.recv().unwrap();
+        for _ in 0..4 {
+            std::thread::yield_now();
+        }
+    });
+    ready_rx.recv().unwrap();
+    let (ns, _, root) = setup();
+    let source = dir(&root, b"source");
+    let target = dir(&root, b"target");
+    let mut waits = 0;
+    let mut attempts = 0;
+    let result = crate::namespace::retry_mount_change(
+        || {
+            waits += 1;
+            if waits == 32 {
+                release_tx.send(()).unwrap();
+            }
+            std::thread::yield_now();
+        },
+        || {
+            attempts += 1;
+            ns.bind(&source, &target, false, &Lookup)
+        },
+    );
+    let _ = release_tx.send(());
+    worker.join().unwrap();
+    assert!(waits >= 32);
+    assert_eq!(attempts, 1);
+    assert_eq!(follow_mounts(&target), result.unwrap());
+}
+
+#[test]
+fn dotdot_follows_mount_stacked_on_parent_directory() {
+    let (ns, _, root) = setup();
+    let a = dir(&root, b"a");
+    let b = dir(&a, b"b");
+    let over = ns.mount(&a, MemFs::new(DevId::TMPFS, "over", false), 0).unwrap();
+    assert_eq!(follow_dotdot(&b, &root, &Lookup).unwrap(), over);
+}
+
+#[test]
+fn mountinfo_distinguishes_readonly_bind_from_writable_filesystem() {
+    let (ns, _, root) = setup();
+    let target = dir(&root, b"readonly");
+    let bind = ns.bind(&root, &target, false, &Lookup).unwrap();
+    ns.remount_bind(&bind, MountPolicy::RDONLY, false).unwrap();
+    let text = crate::procfs::format_namespace_mounts(&Lookup, &ns, &root, true).unwrap();
+    let text = core::str::from_utf8(&text).unwrap();
+    assert!(text.lines().any(|line| line.contains(" /readonly ro - root none rw")), "{text}");
+}
+
+#[test]
+fn bind_rejects_directory_file_type_mismatches() {
+    let (ns, _, root) = setup();
+    let directory = dir(&root, b"directory");
+    root.inode().create(b"file", 0o644).unwrap();
+    let file = walk(&root, &root, b"file");
+    assert!(matches!(ns.bind(&directory, &file, false, &Lookup), Err(VfsError::NotDir)));
+    assert!(matches!(ns.bind(&file, &directory, false, &Lookup), Err(VfsError::NotDir)));
 }

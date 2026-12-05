@@ -256,7 +256,7 @@ pub(super) struct Start {
     root: lumen_vfs::Path,
     /// Directory-fd/cwd location, or the caller's root for an absolute name.
     location: lumen_vfs::Path,
-    /// The path `dir` was opened or set by (the cwd's, or the dirfd's open
+    /// The path `location` was opened or set by (the cwd's, or the dirfd's open
     /// file's), for the path a relative open shows in `/proc/<pid>/fd`.
     base: Option<Arc<[u8]>>,
 }

@@ -263,7 +263,8 @@ adds a subtree or file at an absolute destination inside it. Binds are
 `nosuid,nodev`, preserving all source restrictions and adding `ro` when
 requested. Mountpoint symlinks are refused.
 Every launch gets fresh `/tmp`, `/proc` and a limited `/dev`; the old root
-is detached and its `/.old-root` directory removed before exec. The command
+is detached before exec without creating a `/.old-root` directory. A read-only
+`--root` works when the mountpoint directories already exist. The command
 waits for the sandbox to exit, then removes its default `/tmp/.sandbox-N`
 mountpoint; a supplied `--root DIR` remains. The log's `root DIR` names the
 host-side directory used for the root. Network isolation remains S3.

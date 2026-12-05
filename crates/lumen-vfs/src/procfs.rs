@@ -661,10 +661,10 @@ where
         let flags = path.mount().flags();
         let mode = if path.mount().readonly() { "ro" } else { "rw" };
         let mut options = alloc::string::String::from(mode);
-        if fs.errored() {
+        if !info && fs.errored() {
             options.push_str(",errors=remount-ro");
         }
-        for (bit, _, _, name) in crate::mount::MOUNT_FLAGS {
+        for (bit, _, name) in crate::mount::MOUNT_FLAGS {
             if bit != P::RDONLY && flags & bit != 0 {
                 options.push(',');
                 options.push_str(name);
@@ -700,7 +700,9 @@ where
             let subtree = escaped(&subtree)?;
             line =
                 try_format(format_args!("{} {} {}:{} ", path.mount().id().get(), parent_id, dev.major(), dev.minor()))?;
-            let suffix = try_format(format_args!(" {} - {} none {}\n", options, fs.name(), mode))?;
+            let super_mode = if fs.read_only() { "ro" } else { "rw" };
+            let errors = if fs.errored() { ",errors=remount-ro" } else { "" };
+            let suffix = try_format(format_args!(" {} - {} none {}{}\n", options, fs.name(), super_mode, errors))?;
             line.try_reserve(subtree.len() + 1 + mountpoint.len() + suffix.len()).map_err(|_| VfsError::NoMem)?;
             line.extend_from_slice(&subtree);
             line.push(b' ');

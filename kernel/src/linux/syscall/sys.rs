@@ -280,7 +280,7 @@ fn statfs(dev: lumen_vfs::DevId, location: Option<&lumen_vfs::Path>, buf: UserPt
     let mut words = stats.words(dev, location.map_or_else(|| fs.read_only(), |p| p.mount().readonly()));
     if let Some(path) = location {
         let flags = path.mount().flags();
-        for (policy, _, linux, _) in lumen_vfs::mount::MOUNT_FLAGS {
+        for (policy, linux, _) in lumen_vfs::mount::MOUNT_FLAGS {
             if flags & policy != 0 {
                 words[10] |= linux;
             }

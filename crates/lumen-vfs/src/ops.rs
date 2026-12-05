@@ -45,7 +45,7 @@ use crate::fs::{OpenGuard, Refused, VfsInode};
 use crate::fsnotify::{self, FsEvent, ResolvedParent, WatchParent};
 use crate::mount::VfsCacheOps;
 use crate::resolve::{
-    Final, LookupStart, MAX_INODE_RACE_RETRIES, ResolveFlags, check_write_policy, cross_mounts_down,
+    Final, LookupStart, MAX_INODE_RACE_RETRIES, ResolveFlags, cross_mounts_down, effective_start,
     resolve_and_unify_magic_target, resolve_inode_path, resolve_parent, resolve_parent_with_depth,
     resolve_path_with_depth,
 };
@@ -404,20 +404,13 @@ fn open_inode_guarded_inner<'s>(
     emit_open: bool,
     on_truncate_error: &mut dyn FnMut(&dyn VfsInode),
 ) -> Result<Opened, VfsError> {
-    let namespace_root = if matches!(start_dir, LookupStart::Inode(None)) { env.namespace_root()? } else { None };
-    let start_dir = match namespace_root.as_ref() {
-        Some(root) => LookupStart::Path { root, start: root },
-        None => start_dir,
-    };
+    let effective = effective_start(env, start_dir)?;
+    let start_dir = effective.get();
 
     for _ in 0..=MAX_CREAT_RACE_RETRIES {
-        if let Some((mut guard, path, watch_parent)) =
+        if let Some((guard, path, watch_parent)) =
             open_once(env, start_dir, path, flags, mode, umask, emit_open, on_truncate_error)?
         {
-            guard.hold_mount(env)?;
-            if flags.is_writable() {
-                guard.hold_mount_writer(env)?;
-            }
             return Ok(Opened { guard, path, flags, watch_parent });
         }
     }
@@ -711,7 +704,7 @@ fn open_once<'s>(
         return Err(VfsError::IsDir);
     }
     if matches!(inode.inode_type(), InodeType::CharDevice | InodeType::BlockDevice)
-        && crate::mount::resolved_policy(env, &*inode, location.as_ref())? & crate::mount::MountPolicy::NODEV != 0
+        && crate::mount::restricted(env, &*inode, location.as_ref(), crate::mount::MountPolicy::NODEV)?
     {
         return Err(VfsError::Acces);
     }
@@ -721,18 +714,16 @@ fn open_once<'s>(
             (if flags.is_readable() { 4 } else { 0 }) | (if flags.is_writable() || flags.has_trunc() { 2 } else { 0 }),
         ),
     )?;
-    // Shared write-open policy check (`check_write_policy`, matching
+    // Shared write-open policy check (`want_write`, matching
     // `faccessat`): special files pass, read-only mounts fail `-EROFS`
     // unless `SkipRoMount`, and `Immutable` inodes fail `-EPERM`.
     #[cfg(test)]
     inode.at_rofs_check();
-    if flags.is_writable() || flags.has_trunc() {
-        if let Some(path) = &location {
-            path.want_write(true)?;
-        } else {
-            check_write_policy(env, &*inode, true)?;
-        }
-    }
+    let writer = if flags.is_writable() || flags.has_trunc() {
+        crate::mount::want_write(env, &*inode, location.as_ref(), true)?
+    } else {
+        None
+    };
     // The open reference, then the last liveness check (inside `try_new`),
     // then the truncate: never a truncate of, or a guard on, a freed inode.
     let mut guard = match OpenGuard::try_new_or_refused(inode) {
@@ -746,9 +737,7 @@ fn open_once<'s>(
     };
     guard.set_location(location.as_ref());
     guard.hold_mount(env)?;
-    if flags.is_writable() || flags.has_trunc() {
-        guard.hold_mount_writer(env)?;
-    }
+    guard.set_writer(writer);
     let mut did_truncate = false;
     if flags.has_trunc() && guard.inode().inode_type() == InodeType::File {
         if let Err(e) = guard.inode().truncate(0) {
@@ -1635,11 +1624,5 @@ fn parent_writer(
     env: &dyn VfsCacheOps,
     parent: &crate::resolve::ParentTarget<'_>,
 ) -> Result<Option<crate::namespace::MountWriteGuard>, VfsError> {
-    match parent.location() {
-        Some(path) => path.want_write(false),
-        None => {
-            check_write_policy(env, parent.parent().as_ref(), false)?;
-            Ok(None)
-        }
-    }
+    crate::mount::want_write(env, parent.parent().as_ref(), parent.location(), false)
 }

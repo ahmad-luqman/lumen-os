@@ -75,6 +75,7 @@ pub fn register(namespace: &Arc<MntNamespace>) {
 }
 
 /// Snapshot each filesystem once across all live registered namespaces.
+/// Filesystems reachable only through lazily detached mounts are omitted.
 /// Registry guards only clone weak references; upgrades, tree snapshots, and
 /// the last namespace/filesystem drops all happen after the registry leaf.
 pub(super) fn filesystems() -> Vec<Arc<dyn FileSystem>> {
@@ -170,17 +171,7 @@ impl MountBackend for BootMounts {
         for (path, _) in namespace.mounts() {
             let Ok(name) = compute_cwd_path(&lookup, &root, &path) else { continue };
             let fs = path.mount().filesystem().clone();
-            let errored = fs.errored();
-            result.push((
-                MountInfo {
-                    dev_id: fs.dev_id(),
-                    fs_name: fs.name(),
-                    mount_path: String::from_utf8_lossy(&name).into_owned(),
-                    read_only: errored || path.mount().readonly(),
-                    errored,
-                },
-                fs,
-            ));
+            result.push((MountInfo::for_path(&path, String::from_utf8_lossy(&name).into_owned()), fs));
         }
         Ok(result)
     }
@@ -367,7 +358,7 @@ crate::ktest!(
             let held = lumen_vfs::OpenGuard::try_from_path(&path).map_err(|_| "open")?;
             kassert!(super::tables().inode_get(dev, inode.ino()).is_some());
             if detach {
-                namespace.umount(&root, 2).map_err(|_| "detach")?;
+                namespace.umount(&root, lumen_vfs::mount::MNT_DETACH).map_err(|_| "detach")?;
             }
             drop(path);
             drop(root);
@@ -429,5 +420,31 @@ crate::ktest!(
         super::sync_all().map_err(|_| "sync expired")?;
         kassert_eq!(fs.syncs.load(Ordering::Relaxed), 1);
         Ok(())
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_policy_requires_location_and_rejects_ambiguous_device() {
+        use crate::{kassert, kassert_eq};
+        crate::linux::process::in_test_process(|_| {
+            let ns = initial().map_err(|_| "initial")?;
+            let root = ns.root().map_err(|_| "root")?;
+            kassert_eq!(
+                lumen_vfs::mount::resolved_policy(super::tables(), &**root.inode(), None),
+                Err(VfsError::Inval)
+            );
+            let tmp = resolve_path(&super::lookup(), &root, &root, b"/tmp", Default::default()).map_err(|_| "tmp")?;
+            tmp.inode().mkdir(b"s2-policy", 0o755).map_err(|_| "mkdir")?;
+            let target = resolve_path(&super::lookup(), &root, &root, b"/tmp/s2-policy", Default::default())
+                .map_err(|_| "target")?;
+            let first = ns.bind(&root, &target, false, &super::lookup()).map_err(|_| "bind")?;
+            let second = ns.bind(&root, &first, false, &super::lookup()).map_err(|_| "bind again")?;
+            let ambiguous = BOOT_MOUNTS.by_dev(DevId::ROOT).is_none();
+            ns.umount(&second, lumen_vfs::mount::MNT_DETACH).map_err(|_| "detach second")?;
+            ns.umount(&first, lumen_vfs::mount::MNT_DETACH).map_err(|_| "detach first")?;
+            tmp.inode().rmdir(b"s2-policy").map_err(|_| "cleanup")?;
+            kassert!(ambiguous);
+            Ok(())
+        })?
     }
 );

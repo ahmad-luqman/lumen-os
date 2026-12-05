@@ -10,9 +10,9 @@ use lumen_vfs::namespace::resolve::resolve_path;
 use lumen_vfs::{DevId, FileSystem, Path, ResolveFlags, VfsError};
 
 use lumen_vfs::mount::{
-    MNT_DETACH, MNT_FORCE, MS_BIND as BIND, MS_MOVE as MOVE, MS_NOATIME as NOATIME, MS_NODIRATIME,
-    MS_PRIVATE as PRIVATE, MS_PROPAGATION as PROPAGATION, MS_RDONLY as RDONLY, MS_REC as REC, MS_RELATIME,
-    MS_REMOUNT as REMOUNT, MS_STRICTATIME, UMOUNT_NOFOLLOW, normalize_mount_flags, policy_flags as mount_flags,
+    MNT_DETACH, MNT_FORCE, MS_BIND, MS_MOVE as MOVE, MS_NOATIME as NOATIME, MS_NODIRATIME, MS_PRIVATE as PRIVATE,
+    MS_PROPAGATION as PROPAGATION, MS_RDONLY as RDONLY, MS_REC as REC, MS_RELATIME, MS_REMOUNT as REMOUNT,
+    MS_STRICTATIME, UMOUNT_NOFOLLOW, normalize_mount_flags, policy_flags,
 };
 
 #[cfg(feature = "ktest")]
@@ -21,11 +21,14 @@ use lumen_vfs::mount::{MS_NODEV as NODEV, MS_NOEXEC as NOEXEC, MS_NOSUID as NOSU
 fn admin() -> Result<(), u32> {
     if vfs::cred::current().capable(lumen_cred::CAP_SYS_ADMIN) { Ok(()) } else { Err(errno::EPERM) }
 }
+/// Resolve with an explicit root/start pair, shared with privileged sandbox setup.
+pub(crate) fn resolve_from(root: &Path, start: &Path, name: &[u8], flags: ResolveFlags) -> Result<Path, VfsError> {
+    resolve_path(&vfs::lookup(), root, start, name, flags)
+}
 fn path(ptr: UserPtr, follow: bool, directory: bool) -> Result<Path, u32> {
     let name = UserPath::copy_in(ptr, false)?;
     let (root, cwd) = process::current_fs_paths();
-    resolve_path(
-        &vfs::lookup(),
+    resolve_from(
         &root,
         &cwd,
         name.as_bytes(),
@@ -56,24 +59,18 @@ pub(crate) fn mount_at(source: &[u8], target: &Path, kind: &[u8], flags: u64, da
     let flags = normalize_mount_flags(flags)?;
     let namespace = process::current_process().mount_namespace();
     if flags & REMOUNT != 0 {
-        if flags & BIND == 0 && !(flags & RDONLY != 0 && *target == namespace.root()?) {
+        if flags & MS_BIND == 0 && !(flags & RDONLY != 0 && *target == namespace.root()?) {
             return Err(VfsError::Inval);
         }
         return namespace.remount_bind(
             target,
-            mount_flags(flags),
+            policy_flags(flags),
             flags & (NOATIME | MS_NODIRATIME | MS_RELATIME | MS_STRICTATIME) != 0,
         );
     }
-    if flags & BIND != 0 {
+    if flags & MS_BIND != 0 {
         let (root, cwd) = process::current_fs_paths();
-        let source = resolve_path(
-            &vfs::lookup(),
-            &root,
-            &cwd,
-            source,
-            ResolveFlags { follow_final: true, ..ResolveFlags::default() },
-        )?;
+        let source = resolve_from(&root, &cwd, source, ResolveFlags { follow_final: true, ..ResolveFlags::default() })?;
         return bind_paths(&source, target, flags & REC != 0);
     }
     if flags & PROPAGATION != 0 {
@@ -86,7 +83,7 @@ pub(crate) fn mount_at(source: &[u8], target: &Path, kind: &[u8], flags: u64, da
         return Err(VfsError::Inval);
     }
     let fs = new_filesystem(kind, data)?;
-    namespace.mount(target, fs, mount_flags(flags))?;
+    namespace.mount(target, fs, policy_flags(flags))?;
     Ok(())
 }
 
@@ -96,12 +93,20 @@ pub(crate) fn bind_paths(source: &Path, target: &Path, recursive: bool) -> Resul
     let namespace = process::current_process().mount_namespace();
     namespace.check_mnt(source)?;
     namespace.check_mnt(target)?;
-    lumen_vfs::namespace::retry_mount_change(|| {
+    lumen_vfs::namespace::retry_mount_change(wait_for_rename, || {
         source
             .mount()
             .filesystem()
             .with_rename_lock(&mut || namespace.bind(source, target, recursive, &vfs::lookup()).map(drop))
     })
+}
+
+#[cfg(feature = "ktest")]
+static RENAME_WAITED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+fn wait_for_rename() {
+    #[cfg(feature = "ktest")]
+    RENAME_WAITED.store(true, Ordering::SeqCst);
+    crate::sched::yield_now();
 }
 
 fn new_filesystem(kind: &[u8], data: &[u8]) -> Result<Arc<dyn FileSystem>, VfsError> {
@@ -185,7 +190,7 @@ pub(crate) fn pivot(new: &Path, old: &Path) -> Result<(), VfsError> {
     // Pin before mutation: a rename/rmdir through another namespace may unlink
     // new after the tree lock is released. Cloning this guard cannot fail.
     let guard = lumen_vfs::OpenGuard::try_from_path(new)?;
-    lumen_vfs::namespace::retry_mount_change(|| {
+    lumen_vfs::namespace::retry_mount_change(wait_for_rename, || {
         new.mount().filesystem().with_rename_lock(&mut || namespace.pivot_root(&root, new, old, &vfs::lookup()))
     })?;
     process::pivot_fs_refs(&namespace, &root, new, &guard);
@@ -225,11 +230,11 @@ crate::ktest!(
             }
             let src = ktest_user_path(0, b"/tmp/s2-src")?;
             let dst = ktest_user_path(1, b"/tmp/s2-bind")?;
-            kassert_eq!(sys_mount(src, dst, reg(0), BIND, reg(0)), 0);
+            kassert_eq!(sys_mount(src, dst, reg(0), MS_BIND, reg(0)), 0);
             let name = ktest_user_path(2, b"/tmp/s2-bind/file")?;
             kassert_eq!(super::fd::sys_openat(Dirfd::Cwd, name, O(O::O_CREAT | O::O_RDWR), reg(0o600)), 4);
             kassert_eq!(
-                sys_mount(reg(0), dst, reg(0), REMOUNT | BIND | RDONLY, reg(0)),
+                sys_mount(reg(0), dst, reg(0), REMOUNT | MS_BIND | RDONLY, reg(0)),
                 super::neg_errno(errno::EBUSY)
             );
             let directory_fd = ktest_open(9, b"/tmp/s2-bind", O::O_PATH | O::O_DIRECTORY).map_err(|_| "dirfd")?;
@@ -247,17 +252,20 @@ crate::ktest!(
             kassert_eq!(super::dir::sys_chdir(home), 0);
             kassert_eq!(super::fd::sys_close(directory_fd), 0);
             kassert_eq!(super::fd::sys_close(reg(4)), 0);
-            kassert_eq!(sys_mount(reg(0), dst, reg(0), REMOUNT | BIND | RDONLY | NOSUID, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), dst, reg(0), REMOUNT | MS_BIND | RDONLY | NOSUID, reg(0)), 0);
             kassert_eq!(super::fd::sys_openat(Dirfd::Cwd, name, O(O::O_RDWR), reg(0)), super::neg_errno(errno::EROFS));
             let other = ktest_user_path(3, b"/tmp/s2-src/link")?;
             kassert_eq!(super::ns::sys_link(name, other), super::neg_errno(errno::EXDEV));
             kassert_eq!(super::ns::sys_rename(name, other), super::neg_errno(errno::EXDEV));
             // Foreign roots retained on an fd cannot become mount targets.
             let foreign = ktest_user_path(4, alloc::format!("/proc/self/fd/{}", outside.raw()).as_bytes())?;
-            kassert_eq!(sys_mount(src, foreign, reg(0), BIND, reg(0)), super::neg_errno(errno::EINVAL));
-            kassert_eq!(sys_umount2(dst, 4), super::neg_errno(errno::EINVAL));
+            kassert_eq!(sys_mount(src, foreign, reg(0), MS_BIND, reg(0)), super::neg_errno(errno::EINVAL));
+            kassert_eq!(sys_umount2(dst, lumen_vfs::mount::MNT_EXPIRE), super::neg_errno(errno::EINVAL));
             kassert_eq!(sys_mount(reg(0), dst, reg(0), PRIVATE | REC, reg(0)), 0);
-            kassert_eq!(sys_mount(reg(0), dst, reg(0), 1 << 20, reg(0)), super::neg_errno(errno::EINVAL));
+            kassert_eq!(
+                sys_mount(reg(0), dst, reg(0), lumen_vfs::mount::MS_SHARED, reg(0)),
+                super::neg_errno(errno::EINVAL)
+            );
             lumen_vfs::symlink_at(vfs::tables(), b"/tmp/s2-bind", start, b"/tmp/s2-mount-link")
                 .map_err(|_| "mount symlink")?;
             let link = ktest_user_path(12, b"/tmp/s2-mount-link")?;
@@ -422,8 +430,8 @@ fn with_vm_mounts(
         let src = ktest_user_path(0, b"/tmp/s2-vm-src")?;
         let a = ktest_user_path(1, b"/tmp/s2-vm-a")?;
         let b = ktest_user_path(2, b"/tmp/s2-vm-b")?;
-        kassert_eq!(sys_mount(src, a, reg(0), BIND, reg(0)), 0);
-        kassert_eq!(sys_mount(src, b, reg(0), BIND, reg(0)), 0);
+        kassert_eq!(sys_mount(src, a, reg(0), MS_BIND, reg(0)), 0);
+        kassert_eq!(sys_mount(src, b, reg(0), MS_BIND, reg(0)), 0);
         check(a, b)?;
         kassert_eq!(sys_umount2(a, 2), 0);
         kassert_eq!(sys_umount2(b, 2), 0);
@@ -447,9 +455,9 @@ crate::ktest!(
         use crate::{kassert, kassert_eq};
         use lumen_vfs::OpenFlags as O;
         with_vm_mounts(|a, b| {
-            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | BIND | NOEXEC, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | MS_BIND | NOEXEC, reg(0)), 0);
             // nosuid does not prohibit executable mappings.
-            kassert_eq!(sys_mount(reg(0), b, reg(0), REMOUNT | BIND | NOSUID, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), b, reg(0), REMOUNT | MS_BIND | NOSUID, reg(0)), 0);
             let denied = ktest_open(3, b"/tmp/s2-vm-a/file", O::O_RDONLY)?;
             let allowed = ktest_open(4, b"/tmp/s2-vm-b/file", O::O_RDONLY)?;
             kassert_eq!(sys_mmap(0, 4096, 5, 2, denied.raw() as u64, 0), super::neg_errno(errno::EPERM));
@@ -462,14 +470,14 @@ crate::ktest!(
             kassert_eq!(sys_mprotect(exec, 4096, 1), 0);
             kassert_eq!(sys_mprotect(exec, 4096, 5), 0);
             // VM_MAYEXEC stays cleared even after the mount permits execution.
-            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | BIND, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | MS_BIND, reg(0)), 0);
             kassert_eq!(sys_mprotect(read, 4096, 5), super::neg_errno(errno::EACCES));
             kassert_eq!(sys_munmap(read, 4096), 0);
             kassert_eq!(sys_munmap(exec, 4096), 0);
             // /dev/zero's anonymous backing must retain the file's VM_MAYEXEC ceiling.
             let dev = ktest_user_path(5, b"/dev")?;
-            kassert_eq!(sys_mount(dev, a, reg(0), BIND, reg(0)), 0);
-            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | BIND | NOEXEC, reg(0)), 0);
+            kassert_eq!(sys_mount(dev, a, reg(0), MS_BIND, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | MS_BIND | NOEXEC, reg(0)), 0);
             let zero = ktest_open(6, b"/tmp/s2-vm-a/zero", O::O_RDONLY)?;
             for sharing in [1, 2] {
                 kassert_eq!(sys_mmap(0, 4096, 5, sharing, zero.raw() as u64, 0), super::neg_errno(errno::EPERM));
@@ -507,14 +515,17 @@ crate::ktest!(
             }
             for target in [a, b] {
                 kassert_eq!(
-                    sys_mount(reg(0), target, reg(0), REMOUNT | BIND | RDONLY, reg(0)),
+                    sys_mount(reg(0), target, reg(0), REMOUNT | MS_BIND | RDONLY, reg(0)),
                     super::neg_errno(errno::EBUSY)
                 );
             }
             kassert_eq!(sys_mprotect(ma + 4096, 4096, 1), 0);
             kassert_eq!(sys_munmap(ma, 4096), 0);
             kassert_eq!(sys_munmap(ma + 2 * 4096, 4096), 0);
-            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | BIND | RDONLY, reg(0)), super::neg_errno(errno::EBUSY));
+            kassert_eq!(
+                sys_mount(reg(0), a, reg(0), REMOUNT | MS_BIND | RDONLY, reg(0)),
+                super::neg_errno(errno::EBUSY)
+            );
             let moved = sys_mremap(ma + 4096, 4096, 2 * 4096, 1, 0);
             kassert!((moved as i64) > 0);
             kassert_eq!(sys_madvise(moved, 2 * 4096, 10), 0); // MADV_DONTFORK
@@ -522,7 +533,7 @@ crate::ktest!(
             let child = parent.fork_copy().map_err(|_| "fork")?;
             kassert_eq!(sys_munmap(moved, 2 * 4096), 0);
             // The read-only mapping and the child's other bind must not retain A's writer.
-            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | BIND | RDONLY, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | MS_BIND | RDONLY, reg(0)), 0);
             let ro = ktest_open(6, b"/tmp/s2-vm-a/file", O::O_RDONLY)?;
             kassert_eq!(sys_mmap(0, 4096, 3, 1, ro.raw() as u64, 0), super::neg_errno(errno::EACCES));
             let readonly = sys_mmap(0, 4096, 1, 1, ro.raw() as u64, 0);
@@ -531,9 +542,12 @@ crate::ktest!(
             kassert_eq!(super::fd::sys_close(ro), 0);
             // MAP_FIXED retires B's parent reference; the child still owns its own.
             kassert_eq!(sys_mmap(mb, 4096, 3, 0x32, u64::MAX, 0), mb);
-            kassert_eq!(sys_mount(reg(0), b, reg(0), REMOUNT | BIND | RDONLY, reg(0)), super::neg_errno(errno::EBUSY));
+            kassert_eq!(
+                sys_mount(reg(0), b, reg(0), REMOUNT | MS_BIND | RDONLY, reg(0)),
+                super::neg_errno(errno::EBUSY)
+            );
             child.teardown();
-            kassert_eq!(sys_mount(reg(0), b, reg(0), REMOUNT | BIND | RDONLY, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), b, reg(0), REMOUNT | MS_BIND | RDONLY, reg(0)), 0);
             for (addr, len) in [(reader, 4096), (readonly, 4096), (mb, 4096)] {
                 kassert_eq!(sys_munmap(addr, len), 0);
             }
@@ -557,8 +571,8 @@ crate::ktest!(
             let mut bytes = [0; 4];
             crate::user::copy_from_user(&mut bytes, number).map_err(|_| "pty number")?;
             let source = ktest_user_path(4, b"/dev/pts")?;
-            kassert_eq!(sys_mount(source, a, reg(0), BIND, reg(0)), 0);
-            kassert_eq!(sys_mount(reg(0), a, reg(0), BIND | REMOUNT | RDONLY, reg(0)), 0);
+            kassert_eq!(sys_mount(source, a, reg(0), MS_BIND, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), a, reg(0), MS_BIND | REMOUNT | RDONLY, reg(0)), 0);
             let name = alloc::format!("/tmp/s2-vm-a/{}", u32::from_ne_bytes(bytes));
             let slave = ktest_open(5, name.as_bytes(), O::O_RDWR | O::O_NOCTTY)?;
             kassert_eq!(super::meta::sys_fchmod(slave, reg(0o600)), super::neg_errno(errno::EROFS));
@@ -611,8 +625,8 @@ crate::ktest!(
         use crate::kassert_eq;
         with_vm_mounts(|a, _| {
             let dev = ktest_user_path(7, b"/dev")?;
-            kassert_eq!(sys_mount(dev, a, reg(0), BIND, reg(0)), 0);
-            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | BIND | NODEV, reg(0)), 0);
+            kassert_eq!(sys_mount(dev, a, reg(0), MS_BIND, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT | MS_BIND | NODEV, reg(0)), 0);
             let null = ktest_user_path(8, b"/tmp/s2-vm-a/null")?;
             kassert_eq!(
                 super::fd::sys_openat(Dirfd::Cwd, null, lumen_vfs::OpenFlags(0), reg(0)),
@@ -633,7 +647,7 @@ crate::ktest!(
             let root = ktest_user_path(7, b"/")?;
             kassert_eq!(sys_mount(reg(0), a, reg(0), REMOUNT, reg(0)), super::neg_errno(errno::EINVAL));
             kassert_eq!(sys_mount(reg(0), root, reg(0), REMOUNT | RDONLY, reg(0)), 0);
-            kassert_eq!(sys_mount(reg(0), root, reg(0), REMOUNT | BIND, reg(0)), 0);
+            kassert_eq!(sys_mount(reg(0), root, reg(0), REMOUNT | MS_BIND, reg(0)), 0);
             let ext4 = ktest_user_path(8, b"ext4")?;
             let unknown = ktest_user_path(9, b"unknown-filesystem")?;
             kassert_eq!(sys_mount(reg(0), a, ext4, 0, reg(0)), super::neg_errno(errno::EINVAL));
@@ -665,5 +679,100 @@ crate::ktest!(
             kassert_eq!(result, super::neg_errno(errno::EACCES));
             Ok(())
         })
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_bind_waits_for_active_rename() {
+        use super::at::reg;
+        use super::fd::ktest_user_path;
+        use crate::{kassert, kassert_eq};
+        use core::sync::atomic::AtomicBool;
+        process::in_test_process(|_| {
+            kassert_eq!(super::cred::sys_unshare(crate::linux::general::CLONE_NEWNS), 0);
+            let source = ktest_user_path(0, b"/tmp")?;
+            let ready = Arc::new(AtomicBool::new(false));
+            let done = Arc::new(AtomicBool::new(false));
+            let worker_ready = ready.clone();
+            let worker_done = done.clone();
+            RENAME_WAITED.store(false, Ordering::SeqCst);
+            let worker = process::spawn_test_thread(move |_| {
+                let _rename = lumen_vfs::namespace::RenameGuard::begin();
+                worker_ready.store(true, Ordering::SeqCst);
+                while !RENAME_WAITED.load(Ordering::SeqCst) && !worker_done.load(Ordering::SeqCst) {
+                    crate::sched::yield_now();
+                }
+            })?;
+            while !ready.load(Ordering::SeqCst) {
+                crate::sched::yield_now();
+            }
+            let result = sys_mount(source, source, reg(0), MS_BIND, reg(0));
+            done.store(true, Ordering::SeqCst);
+            worker.join()?;
+            kassert!(RENAME_WAITED.load(Ordering::SeqCst));
+            kassert_eq!(result, 0);
+            Ok(())
+        })?
+    }
+);
+crate::ktest!(
+    fn mount_namespace_pivot_dot_detaches_old_root_and_keeps_marker() {
+        use super::at::reg;
+        use super::fd::ktest_user_path;
+        use crate::{kassert, kassert_eq};
+        use lumen_vfs::resolve::LookupStart;
+        process::in_test_process(|_| {
+            let original = process::current_process().mount_namespace();
+            let (boot_root, boot_cwd) = process::current_fs_paths();
+            let boot = LookupStart::Path { root: &boot_root, start: &boot_cwd };
+            lumen_vfs::mkdir_at(vfs::tables(), boot, b"/tmp/s2-pivot-dot", 0o755, 0).map_err(|_| "mountpoint")?;
+            kassert_eq!(super::cred::sys_unshare(crate::linux::general::CLONE_NEWNS), 0);
+            let new = ktest_user_path(0, b"/tmp/s2-pivot-dot")?;
+            let kind = ktest_user_path(1, b"tmpfs")?;
+            kassert_eq!(sys_mount(reg(0), new, kind, 0, reg(0)), 0);
+            let root = path(new, true, true).map_err(|_| "new root")?;
+            root.inode().create(b"marker", 0o644).map_err(|_| "marker")?;
+            kassert_eq!(super::dir::sys_chdir(new), 0);
+            let dot = ktest_user_path(2, b".")?;
+            kassert_eq!(sys_pivot_root(dot, dot), 0);
+            kassert_eq!(process::current_fs_paths(), (root.clone(), root.clone()));
+            let marker = ktest_user_path(3, b"/marker")?;
+            kassert!(path(marker, true, false).is_ok());
+            kassert_eq!(sys_umount2(dot, MNT_DETACH), 0);
+            kassert_eq!(process::current_process().mount_namespace().root().map_err(|_| "namespace root")?, root);
+            kassert!(path(marker, true, false).is_ok());
+            kassert_eq!(process::current_process().mount_namespace().mounts().len(), 1);
+            let climb = ktest_user_path(5, b"/../../")?;
+            kassert_eq!(path(climb, true, true).map_err(|_| "clamp")?, root);
+            process::current_process().join_mount_namespace(original).map_err(|_| "restore")?;
+            lumen_vfs::unlink_at(vfs::tables(), boot, b"/tmp/s2-pivot-dot", true).map_err(|_| "cleanup")?;
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn mount_namespace_errno_order_preserves_source_and_shared_fs_errors() {
+        use crate::kassert_eq;
+        use crate::linux::general;
+        process::in_test_process(|_| {
+            let parent = process::current_process();
+            let original = parent.mount_namespace();
+            let foreign = original.root().map_err(|_| "root")?;
+            let join = original.clone();
+            process::in_test_child_with(general::CLONE_FS | general::SIGCHLD, move |_| {
+                let child = process::current_process();
+                child
+                    .update_creds(|_| Ok((lumen_cred::Creds::sandbox(1656, 1656, 0).unwrap(), ())))
+                    .map_err(|_| "drop caps")?;
+                kassert_eq!(child.join_mount_namespace(join), Err(VfsError::Inval));
+                Ok(())
+            })?;
+            let (ns, fs) = parent.prepare_mount_namespace().map_err(|_| "copy")?;
+            parent.install_mount_namespace(ns, fs);
+            kassert_eq!(mount_at(b"/missing-s2-source", &foreign, b"", MS_BIND, b""), Err(VfsError::NoEnt));
+            kassert_eq!(mount_at(b"", &foreign, b"missing-fs", 0, b""), Err(VfsError::NoDev));
+            Ok(())
+        })?
     }
 );

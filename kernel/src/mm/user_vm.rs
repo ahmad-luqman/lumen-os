@@ -820,7 +820,7 @@ pub struct MappedFile {
     /// open, `errors=remount-ro`, #349, so the caller says;
     /// `OpenFile::new_unchecked_flags`, which skips the open's check, is
     /// used only by ktests and kernel-internal constructors such as
-    /// `KernelFile::new_memfd`, `new_anon`, `new_pipe_end`, `new_tty_end`,
+    /// `KernelFile::new_memfd`, `new_anon`, `new_pipe_end`, `attach_tty_end`,
     /// and `new_sock`.)
     may_write: bool,
 }
@@ -837,8 +837,7 @@ impl MappedFile {
         let kept = KeptFile {
             open_id: file.id.0,
             inode: file.inode().clone(),
-            location: None,
-            mount_writer: None,
+            mount: KeptMount::Read(None),
             path: Arc::clone(&file.path),
             watch_parent: file.watch_parent_raw().cloned(),
             writable: file.is_writable(),
@@ -848,6 +847,20 @@ impl MappedFile {
         let guard = file.open_guard().clone();
         let mount_writable = mount_writable && guard.path().is_none_or(|p| !p.mount().readonly());
         Self { guard, kept, may_write: mount_writable && file.access_mode() == AccessMode::ReadWrite }
+    }
+}
+
+enum KeptMount {
+    Read(Option<lumen_vfs::MountUse>),
+    Write(lumen_vfs::MountWriteGuard),
+}
+
+impl Clone for KeptMount {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Read(mount) => Self::Read(mount.clone()),
+            Self::Write(writer) => Self::Write(writer.clone()),
+        }
     }
 }
 
@@ -864,8 +877,7 @@ impl MappedFile {
 struct KeptFile {
     open_id: u64,
     inode: Arc<dyn VfsInode>,
-    location: Option<lumen_vfs::MountUse>,
-    mount_writer: Option<lumen_vfs::MountWriteGuard>,
+    mount: KeptMount,
     path: Arc<[u8]>,
     watch_parent: Option<lumen_vfs::WatchParent>,
     writable: bool,
@@ -881,8 +893,7 @@ impl Clone for KeptFile {
         Self {
             open_id: self.open_id,
             inode: self.inode.clone(),
-            location: self.location.clone(),
-            mount_writer: self.mount_writer.clone(),
+            mount: self.mount.clone(),
             path: Arc::clone(&self.path),
             watch_parent: self.watch_parent.clone(),
             writable: self.writable,
@@ -2092,10 +2103,13 @@ impl AddressSpace {
         }
         // Linux v6.12 mm/mmap.c:do_mmap checks path_noexec and clears
         // VM_MAYEXEC. NOEXEC below preserves that denial across mprotect.
-        let noexec = lumen_vfs::mount::resolved_policy(crate::vfs::tables(), &*inode, guard.path().as_ref())
-            .map_err(|_| UserVmError::InvalidArg)?
-            & lumen_vfs::mount::MountPolicy::NOEXEC
-            != 0;
+        let noexec = lumen_vfs::mount::restricted(
+            crate::vfs::tables(),
+            &*inode,
+            guard.path().as_ref(),
+            lumen_vfs::mount::MountPolicy::NOEXEC,
+        )
+        .map_err(|_| UserVmError::InvalidArg)?;
         if noexec && prot.exec() {
             return Err(UserVmError::Permission);
         }
@@ -2104,7 +2118,11 @@ impl AddressSpace {
             // OpenGuard uses its actual Path, including a detached/foreign bind.
             guard.hold_mount_writer(crate::vfs::tables()).map_err(|_| UserVmError::Vm(VmError::Access))?;
         }
-        (kept.location, kept.mount_writer) = guard.take_mount_refs();
+        let (location, writer) = guard.take_mount_refs();
+        kept.mount = match writer {
+            Some(writer) => KeptMount::Write(writer),
+            None => KeptMount::Read(location),
+        };
         let open_id = kept.open_id();
         let file_id = file_id_of(&*inode);
         // Declared before `inner`, so dropped after it is released.
@@ -8181,8 +8199,19 @@ crate::ktest!(
         }
         let _restore = Restore(policy.clone(), policy.flags());
         policy.set_flags(MountPolicy::NOEXEC | MountPolicy::NOSUID | MountPolicy::NODEV).map_err(|_| "flags")?;
-        kassert_eq!(vfs::cred::path(&*fixture.inode).nosuid(), true);
-        kassert_eq!(vfs::cred::path(&*fixture.inode).nodev(), true);
+        let file = crate::linux::process::open_kernel_file(b"/tmp/cred-mount", 0, 0)
+            .map_err(|_| "open mount policy fixture")?;
+        let location = file.open_guard().path();
+        kassert_eq!(
+            lumen_vfs::mount::restricted(vfs::tables(), &*fixture.inode, location.as_ref(), MountPolicy::NOSUID)
+                .unwrap(),
+            true
+        );
+        kassert_eq!(
+            lumen_vfs::mount::restricted(vfs::tables(), &*fixture.inode, location.as_ref(), MountPolicy::NODEV)
+                .unwrap(),
+            true
+        );
         let space = Arc::new(AddressSpace::new().map_err(|_| "space")?);
         let opened = |flags| {
             let file = crate::linux::process::open_kernel_file(b"/tmp/cred-mount", flags, 0)

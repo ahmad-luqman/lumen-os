@@ -51,7 +51,7 @@ fn open_file(fd: Fd) -> Result<IoFile, u32> {
 
 /// `-EROFS` if `inode` is on a read-only mount (Linux's `mnt_want_write`), or
 /// `-EPERM` if it is immutable (`WritePolicy::Immutable`), checked before the
-/// setter via the shared [`lumen_vfs::check_write_policy`] with
+/// setter via the shared [`lumen_vfs::mount::want_write`] with
 /// `allow_special_on_ro = false`: a special file on a read-only mount is still
 /// `-EROFS` here, as on Linux, while `WritePolicy::SkipRoMount` virtual
 /// control files (`/proc/<pid>/{uid_map,gid_map}`) reach their own setters.
@@ -62,11 +62,7 @@ fn writable_mount(
     inode: &dyn VfsInode,
     location: Option<&lumen_vfs::Path>,
 ) -> Result<Option<lumen_vfs::namespace::MountWriteGuard>, u32> {
-    if let Some(path) = location {
-        return path.want_write(false).map_err(vfs);
-    }
-    lumen_vfs::check_write_policy(tables(), inode, false).map_err(vfs)?;
-    Ok(None)
+    lumen_vfs::mount::want_write(tables(), inode, location, false).map_err(vfs)
 }
 
 /// Set `inode`'s permission and special bits (`mode & 0o7777`): a symlink's

@@ -308,6 +308,7 @@ impl KernelFile {
 
     /// Preserve the opened path while binding terminal operations to this description.
     pub(crate) fn attach_tty_end(&mut self, end: crate::vfs::devpts::TtyEnd) {
+        debug_assert!(self.inode().is_tty());
         debug_assert!(self.obj.is_none());
         self.obj = Some(FileObj::Tty(TtyPoll(end)));
     }
@@ -631,7 +632,12 @@ pub fn open_kernel_file(path: &[u8], flags: u32, mode: u16) -> Result<KernelFile
     open_kernel_file_at(&root, path, flags, mode)
 }
 
-fn open_kernel_file_at(root: &lumen_vfs::Path, path: &[u8], flags: u32, mode: u16) -> Result<KernelFile, VfsError> {
+pub(crate) fn open_kernel_file_at(
+    root: &lumen_vfs::Path,
+    path: &[u8],
+    flags: u32,
+    mode: u16,
+) -> Result<KernelFile, VfsError> {
     let opened = open_inode_guarded(
         crate::vfs::tables(),
         lumen_vfs::resolve::LookupStart::Path { root, start: root },
@@ -1311,7 +1317,7 @@ impl Process {
     /// Snapshot both locations under one FsState leaf, with no topology lock.
     pub fn fs_paths(&self) -> Option<(lumen_vfs::Path, lumen_vfs::Path)> {
         let fs = self.fs_context.lock().fs.clone()?;
-        Some(fs.with_inner(|inner| (inner.root(), inner.cwd().location())))
+        Some(fs.paths())
     }
 
     /// Prepare a private fs_struct and copied mount tree before publishing either.
@@ -1321,13 +1327,12 @@ impl Process {
     ) -> Result<(Arc<crate::vfs::namespace::MntNamespace>, Arc<FsState>), VfsError> {
         let (namespace, old_fs) = self.mount_fs_snapshot();
         let fs = Arc::new(old_fs.fork_copy()?);
-        let (root, cwd) = fs.with_inner(|inner| (inner.root(), inner.cwd().location()));
+        let (root, cwd) = fs.paths();
         let copy = namespace.copy_mnt_ns(&root, &cwd)?;
         let guard = OpenGuard::try_from_path(&copy.cwd)?;
         let display = fs.with_inner(|inner| inner.cwd().path().clone());
         let cwd = Cwd::new(guard, &display)?;
-        let root_guard = OpenGuard::try_from_path(&copy.root)?;
-        fs.install_root(root_guard, Some(cwd));
+        fs.install_root(&copy.root, Some(cwd))?;
         crate::vfs::namespace::register(&copy.namespace);
         Ok((copy.namespace, fs))
     }
@@ -1360,24 +1365,25 @@ impl Process {
             return Err(VfsError::Perm);
         }
         let root = lumen_vfs::namespace::resolve::follow_mounts(&namespace.root()?);
-        let cwd = Cwd::new(OpenGuard::try_from_path(&root)?, b"/")?;
-        let fs = self.prepare_unshare_fs()?;
         let root_guard = OpenGuard::try_from_path(&root)?;
-        fs.install_root(root_guard, Some(cwd));
+        let cwd = Cwd::new(root_guard.clone(), b"/")?;
+        let fs = self.prepare_unshare_fs()?;
+        fs.install_locations(root_guard, Some(cwd));
         self.install_mount_namespace(namespace, fs);
         Ok(())
     }
 
     /// chroot changes only root, leaving an outside cwd intact (fs/open.c).
     pub(crate) fn change_root(&self, root: lumen_vfs::Path) -> Result<(), VfsError> {
-        let root_guard = OpenGuard::try_from_path(&root)?;
-        let fs = self.fs_context.lock().fs.clone().expect("live fs");
-        fs.install_root(root_guard, None);
-        Ok(())
+        self.live_fs().install_root(&root, None)
+    }
+
+    fn live_fs(&self) -> Arc<FsState> {
+        self.fs_context.lock().fs.clone().expect("live fs")
     }
 
     pub fn prepare_unshare_fs(&self) -> Result<Arc<FsState>, VfsError> {
-        let fs = self.fs_context.lock().fs.clone().expect("live fs");
+        let fs = self.live_fs();
         Ok(Arc::new(fs.fork_copy()?))
     }
     pub fn commit_unshare_fs(&self, fs: Arc<FsState>) {
@@ -7203,7 +7209,7 @@ crate::ktest!(
                 .map_err(|_| "cwd")?;
             let fs = parent.fs_context.lock().fs.clone().ok_or("parent fs")?;
             let root_guard = OpenGuard::try_from_path(&copied.root).map_err(|_| "root guard")?;
-            fs.install_root(root_guard, Some(next_cwd));
+            fs.install_locations(root_guard, Some(next_cwd));
             let retired = parent.fs_context.lock().mnt_ns.replace(copied.namespace.clone());
             drop(retired);
             for flags in [general::CLONE_VM, general::CLONE_VM | general::CLONE_FS] {
@@ -7370,7 +7376,7 @@ crate::ktest!(
                     for _ in 0..64 {
                         let child = Process::copy_for_fork(&parent, flags).map_err(|_| "fork")?;
                         let (namespace, fs) = child.process.mount_fs_snapshot();
-                        let (root, cwd) = fs.with_inner(|inner| (inner.root(), inner.cwd().location()));
+                        let (root, cwd) = fs.paths();
                         kassert_eq!(namespace.check_mnt(&root), Ok(()));
                         kassert_eq!(namespace.check_mnt(&cwd), Ok(()));
                         drop(child);

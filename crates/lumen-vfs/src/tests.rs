@@ -5314,8 +5314,8 @@ fn mount_asks_the_mountpoints_type_before_taking_lock9() {
 }
 
 /// #320: `mount` and `mount_root` seed the mounted root into `InodeCache`.
-/// When that root is cached already (an inode of a filesystem cached before
-/// it was mounted: `inode_get_or_insert` doesn't ask), the cached one wins,
+/// Inject an already-cached root directly: public insertion now requires a
+/// live mount (#656). Even in this collision the cached one wins,
 /// and the root `mount` got from `root_inode()` (a fresh handle, its only
 /// reference) drops after the locks are released.
 #[test]
@@ -5325,14 +5325,16 @@ fn mount_seeds_losing_to_a_cached_root_drop_after_releasing_lock9() {
     let mp = root_fs.root_inode().mkdir(b"mnt", 0o755).unwrap();
     let fs = FreshArcReusingFs::new(DevId::TMPFS, "fresh-tmpfs", false, true);
     let inner = Arc::clone(&fs.inner);
-    let seeded = env.inode_get_or_insert(fs.root_inode());
+    let root = fs.root_inode();
+    let seeded = env.with_inodes(|inodes, released| inodes.get_or_insert(root, released));
     inner.handle_drops.expect(1, "mount's losing root", || env.mount(mp, "/mnt", fs as Arc<dyn FileSystem>).unwrap());
     assert!(Arc::ptr_eq(&env.inode_get(DevId::TMPFS, seeded.ino()).unwrap(), &seeded), "mount: the cached root lost");
 
     let env = TestTables::new(|_, _| Ok(()), |_, _| Ok(()));
     let fs = FreshArcReusingFs::new(DevId::ROOT, "fresh-ext4", false, true);
     let inner = Arc::clone(&fs.inner);
-    let seeded = env.inode_get_or_insert(fs.root_inode());
+    let root = fs.root_inode();
+    let seeded = env.with_inodes(|inodes, released| inodes.get_or_insert(root, released));
     inner.handle_drops.expect(1, "mount_root's losing root", || env.mount_root(fs as Arc<dyn FileSystem>).unwrap());
     assert!(
         Arc::ptr_eq(&env.inode_get(DevId::ROOT, seeded.ino()).unwrap(), &seeded),
@@ -10288,9 +10290,9 @@ fn write_open_override_immutable_pseudo_path_and_unmounted_magic_target() {
     );
     assert_eq!(err_readlinks.load(Ordering::Relaxed), 0);
     // Also check metadata-mode `check_write_policy(..., false)` for `SkipRoMount` vs `Normal`/`Immutable`.
-    assert_eq!(check_write_policy(&env, &*id_map, false), Ok(()));
-    assert_eq!(check_write_policy(&env, &*ro_imm, false), Err(VfsError::RoFs));
-    assert_eq!(check_write_policy(&env, &*ns_target, false), Err(VfsError::Perm));
+    assert_eq!(crate::mount::want_write(&env, &*id_map, None, false).map(drop), Ok(()));
+    assert_eq!(crate::mount::want_write(&env, &*ro_imm, None, false).map(drop), Err(VfsError::RoFs));
+    assert_eq!(crate::mount::want_write(&env, &*ns_target, None, false).map(drop), Err(VfsError::Perm));
     let _ = root_fs;
 }
 

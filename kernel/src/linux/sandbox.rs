@@ -204,16 +204,15 @@ fn safe_absolute(path: &str) -> bool {
 /// Resolve every mountpoint component without following symlinks. Root is the
 /// lookup boundary, so user destinations cannot name a directory outside it.
 fn mountpoint(root: &lumen_vfs::Path, name: &str, create: bool) -> Result<lumen_vfs::Path, lumen_vfs::VfsError> {
-    use lumen_vfs::namespace::resolve::resolve_path;
+    use super::syscall::mount::resolve_from;
     use lumen_vfs::{InodeType, ResolveFlags, VfsError};
     if !safe_absolute(name) {
         return Err(VfsError::Inval);
     }
-    let lookup = crate::vfs::lookup();
     let mut current = root.clone();
     for part in name.split('/').filter(|p| !p.is_empty()) {
         let flags = ResolveFlags { follow_final: false, ..Default::default() };
-        current = match resolve_path(&lookup, root, &current, part.as_bytes(), flags) {
+        current = match resolve_from(root, &current, part.as_bytes(), flags) {
             Ok(path) => path,
             Err(VfsError::NoEnt) if create => {
                 lumen_vfs::mkdir_at(
@@ -223,7 +222,7 @@ fn mountpoint(root: &lumen_vfs::Path, name: &str, create: bool) -> Result<lumen_
                     0o755,
                     0,
                 )?;
-                resolve_path(&lookup, root, &current, part.as_bytes(), flags)?
+                resolve_from(root, &current, part.as_bytes(), flags)?
             }
             Err(error) => return Err(error),
         };
@@ -237,14 +236,44 @@ fn mountpoint(root: &lumen_vfs::Path, name: &str, create: bool) -> Result<lumen_
     Ok(current)
 }
 
+fn file_mountpoint(root: &lumen_vfs::Path, target: &str) -> Result<lumen_vfs::Path, lumen_vfs::VfsError> {
+    use super::syscall::mount::resolve_from;
+    use lumen_vfs::VfsError;
+    let (parent, name) = target.rsplit_once('/').ok_or(VfsError::Inval)?;
+    let parent = mountpoint(root, if parent.is_empty() { "/" } else { parent }, true)?;
+    let start = lumen_vfs::resolve::LookupStart::Path { root, start: &parent };
+    let flags = lumen_vfs::ResolveFlags { follow_final: false, ..Default::default() };
+    match resolve_from(root, &parent, name.as_bytes(), flags) {
+        Ok(path) => {
+            if path.inode().inode_type() == lumen_vfs::InodeType::Symlink {
+                return Err(VfsError::Loop);
+            }
+            Ok(path)
+        }
+        Err(VfsError::NoEnt) => {
+            let created = lumen_vfs::open_inode_guarded(
+                crate::vfs::tables(),
+                start,
+                name.as_bytes(),
+                lumen_vfs::OpenFlags(lumen_vfs::OpenFlags::O_CREAT | lumen_vfs::OpenFlags::O_EXCL),
+                0o644,
+                0,
+            )?;
+            drop(created);
+            resolve_from(root, &parent, name.as_bytes(), flags)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Linux setup order: copy the namespace while privileged, install a root and
 /// restricted binds, mount private tmp/proc/dev, pivot, and detach the old tree.
 /// Credentials are dropped only after this succeeds; only stdio was inherited.
 fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(), lumen_vfs::VfsError> {
-    use super::syscall::mount::{bind_paths, mount_at, pivot};
-    use lumen_vfs::mount::{MNT_DETACH, MS_NODEV, MS_NOEXEC, MS_NOSUID};
-    use lumen_vfs::namespace::resolve::{follow_mounts, resolve_path};
-    use lumen_vfs::{OpenGuard, VfsError};
+    use super::syscall::mount::{bind_paths, mount_at, pivot, resolve_from};
+    use lumen_vfs::OpenGuard;
+    use lumen_vfs::mount::{MNT_DETACH, MS_NODEV, MS_NOEXEC, MS_NOSUID, MountPolicy};
+    use lumen_vfs::namespace::resolve::follow_mounts;
     let process = process::current_process();
     let (ns, fs) = process.prepare_mount_namespace()?;
     process.install_mount_namespace(ns.clone(), fs);
@@ -259,11 +288,7 @@ fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(
     }
     let root = follow_mounts(&target);
     if explicit.is_some() {
-        ns.remount_bind(
-            &root,
-            root.mount().flags() | lumen_vfs::mount::MountPolicy::NOSUID | lumen_vfs::mount::MountPolicy::NODEV,
-            false,
-        )?;
+        ns.remount_bind(&root, root.mount().flags() | MountPolicy::NOSUID | MountPolicy::NODEV, false)?;
     }
     let defaults: Vec<Bind> = if explicit.is_none() {
         ["/bin", "/lib", "/usr", "/etc"]
@@ -273,10 +298,8 @@ fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(
     } else {
         Vec::new()
     };
-    let lookup = crate::vfs::lookup();
     for bind in defaults.iter().chain(binds) {
-        let source = resolve_path(
-            &lookup,
+        let source = resolve_from(
             &outer,
             &outer,
             bind.source.as_bytes(),
@@ -285,40 +308,16 @@ fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(
         let destination = if source.inode().inode_type() == lumen_vfs::InodeType::Dir {
             mountpoint(&root, &bind.target, true)?
         } else {
-            let (parent, name) = bind.target.rsplit_once('/').ok_or(VfsError::Inval)?;
-            let parent = mountpoint(&root, if parent.is_empty() { "/" } else { parent }, true)?;
-            let start = lumen_vfs::resolve::LookupStart::Path { root: &root, start: &parent };
-            let flags = lumen_vfs::ResolveFlags { follow_final: false, ..Default::default() };
-            match resolve_path(&lookup, &root, &parent, name.as_bytes(), flags) {
-                Ok(path) => {
-                    if path.inode().inode_type() == lumen_vfs::InodeType::Symlink {
-                        return Err(VfsError::Loop);
-                    }
-                    path
-                }
-                Err(VfsError::NoEnt) => {
-                    let created = lumen_vfs::open_inode_guarded(
-                        crate::vfs::tables(),
-                        start,
-                        name.as_bytes(),
-                        lumen_vfs::OpenFlags(lumen_vfs::OpenFlags::O_CREAT | lumen_vfs::OpenFlags::O_EXCL),
-                        0o644,
-                        0,
-                    )?;
-                    drop(created);
-                    resolve_path(&lookup, &root, &parent, name.as_bytes(), flags)?
-                }
-                Err(error) => return Err(error),
-            }
+            file_mountpoint(&root, &bind.target)?
         };
         bind_paths(&source, &destination, false)?;
         let mounted = follow_mounts(&destination);
         ns.remount_bind(
             &mounted,
             source.mount().flags()
-                | lumen_vfs::mount::MountPolicy::NOSUID
-                | lumen_vfs::mount::MountPolicy::NODEV
-                | if bind.readonly { lumen_vfs::mount::MountPolicy::RDONLY } else { 0 },
+                | MountPolicy::NOSUID
+                | MountPolicy::NODEV
+                | if bind.readonly { MountPolicy::RDONLY } else { 0 },
             false,
         )?;
     }
@@ -330,15 +329,8 @@ fn setup_mounts(number: u32, explicit: Option<&str>, binds: &[Bind]) -> Result<(
         mount_at(b"", &mountpoint(&root, name, true)?, kind, flags, data)?;
     }
     mount_at(b"", &mountpoint(&root, "/dev/pts", false)?, b"devpts", MS_NOSUID, b"")?;
-    let old = mountpoint(&root, "/.old-root", true)?;
-    pivot(&root, &old)?;
-    ns.umount(&follow_mounts(&old), MNT_DETACH)?;
-    lumen_vfs::unlink_at(
-        crate::vfs::tables(),
-        lumen_vfs::resolve::LookupStart::Path { root: &root, start: &root },
-        b"/.old-root",
-        true,
-    )?;
+    pivot(&root, &root)?;
+    ns.umount(&follow_mounts(&root), MNT_DETACH)?;
     let cwd = process::Cwd::new(OpenGuard::try_from_path(&root)?, b"/")?;
     process::set_current_cwd(cwd);
     log::info!(target: "sandbox", "sandbox {number}: root {directory}, {} binds, mount ns {}", defaults.len() + binds.len(), ns.id());

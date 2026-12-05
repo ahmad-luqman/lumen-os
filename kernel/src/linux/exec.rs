@@ -123,9 +123,12 @@ fn open_inode_with_parent(
         }
     };
     if inode.inode_type() != lumen_vfs::InodeType::File
-        || lumen_vfs::mount::resolved_policy(crate::vfs::tables(), &**inode, location.as_ref())?
-            & lumen_vfs::mount::MountPolicy::NOEXEC
-            != 0
+        || lumen_vfs::mount::restricted(
+            crate::vfs::tables(),
+            &**inode,
+            location.as_ref(),
+            lumen_vfs::mount::MountPolicy::NOEXEC,
+        )?
         || !crate::vfs::cred::current().may_access(crate::vfs::cred::file(&metadata), lumen_cred::Access::EXECUTE)
     {
         vfs::inotify::release_open(&guard);
@@ -262,17 +265,22 @@ impl Exec {
             file_gid: metadata.as_ref().map_or(0, |m| m.gid),
             mode: metadata.as_ref().map_or(0o755, |m| m.mode),
             nosuid: match &self.main.source {
-                ImageSource::File(f) => self.main.source.location().as_ref().map_or_else(
-                    || {
-                        lumen_vfs::mount::resolved_policy(crate::vfs::tables(), &**f.inode(), None)
-                            .map_or(true, |flags| flags & lumen_vfs::mount::MountPolicy::NOSUID != 0)
-                    },
-                    |p| {
-                        p.mount().nosuid()
-                            || crate::linux::process::try_current_thread()
-                                .is_some_and(|t| t.process().mount_namespace().check_mnt(p).is_err())
-                    },
-                ),
+                ImageSource::File(f) => {
+                    let location = self.main.source.location();
+                    lumen_vfs::mount::restricted(
+                        crate::vfs::tables(),
+                        &**f.inode(),
+                        location.as_ref(),
+                        lumen_vfs::mount::MountPolicy::NOSUID,
+                    )
+                    .map_err(|err| ExecError::Read {
+                        path: String::from_utf8_lossy(self.main.path().unwrap_or(b"")).into_owned(),
+                        err,
+                    })? || location.as_ref().is_some_and(|p| {
+                        crate::linux::process::try_current_thread()
+                            .is_some_and(|t| t.process().mount_namespace().check_mnt(p).is_err())
+                    })
+                }
                 _ => false,
             },
             interpreter: match self.interp.as_ref().map(|i| &i.source) {

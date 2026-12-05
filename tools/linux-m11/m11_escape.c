@@ -27,6 +27,7 @@ static void denied(const char *name, long result, int error) {
 int main(int argc, char **argv) {
     setbuf(stdout, NULL);
     char buffer[16384], name[128];
+    denied("inherited_fd", fcntl(3, F_GETFD), EBADF);
     int root = open("/", O_PATH | O_DIRECTORY);
     struct stat a = {0}, b = {0};
     int parent = open("/../../..", O_PATH | O_DIRECTORY);
@@ -101,12 +102,17 @@ int main(int argc, char **argv) {
         if (bit == 4 && strcmp(options, "rw,nosuid,nodev")) valid = 0;
         if (bit == 8 && strcmp(options, "ro,nosuid,nodev,noexec")) valid = 0;
         if (bit == 16 && strcmp(options, "rw,nosuid")) valid = 0;
+        if (bit == 32 && strcmp(options, "rw,nosuid")) valid = 0;
         if (!valid) fprintf(stderr, "mountinfo: rejected row %s\n", line);
         seen |= bit; ++rows;
     }
     if (!valid || rows != 6 || seen != 63) fprintf(stderr, "mountinfo: rows=%d seen=%u\n", rows, seen);
     check("mountinfo", valid && rows == 6 && seen == 63);
     if (argc > 1) {
+        snprintf(name, sizeof(name), "/proc/%s/mountinfo", argv[1]);
+        denied("outside_mountinfo", open(name, O_RDONLY), EACCES);
+        snprintf(name, sizeof(name), "/proc/%s/mounts", argv[1]);
+        denied("outside_mounts", open(name, O_RDONLY), EACCES);
         snprintf(name, sizeof(name), "/proc/%s/root", argv[1]);
         denied("outside_root", readlink(name, buffer, sizeof(buffer)), EACCES);
         snprintf(name, sizeof(name), "/proc/%s/cwd", argv[1]);

@@ -312,7 +312,10 @@ pub fn compute_cwd_path(lookup: &dyn PathLookup, root: &Path, cwd: &Path) -> Res
     Err(VfsError::NoEnt)
 }
 
-fn join_components(components: &[Vec<u8>], len: usize) -> Result<Vec<u8>, VfsError> {
+pub(crate) fn join_components(components: &[Vec<u8>], len: usize) -> Result<Vec<u8>, VfsError> {
+    if len >= PATH_MAX {
+        return Err(VfsError::NameTooLong);
+    }
     let mut result = Vec::new();
     result.try_reserve_exact(len.max(1)).map_err(|_| VfsError::NoMem)?;
     if components.is_empty() {
@@ -418,12 +421,11 @@ pub fn filesystem_name(root: &Arc<dyn VfsInode>, inode: &Arc<dyn VfsInode>) -> R
                 if entry.name == b"." || entry.name == b".." {
                     continue;
                 }
-                let mut name = prefix.clone();
-                name.push(b'/');
-                name.extend_from_slice(&entry.name);
-                if name.len() >= PATH_MAX {
-                    continue;
-                }
+                let name = match append_component(prefix.clone(), &entry.name) {
+                    Ok(name) => name,
+                    Err(VfsError::NameTooLong) => continue,
+                    Err(error) => return Err(error),
+                };
                 if entry.ino == inode.ino() {
                     return Ok(name);
                 }

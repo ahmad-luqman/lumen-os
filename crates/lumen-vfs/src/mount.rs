@@ -29,6 +29,9 @@ pub const MS_BIND: u64 = 4096;
 pub const MS_MOVE: u64 = 8192;
 pub const MS_REC: u64 = 16384;
 pub const MS_SILENT: u64 = 32768;
+pub const MS_POSIXACL: u64 = 1 << 16;
+pub const MS_KERNMOUNT: u64 = 1 << 22;
+pub const MS_INTERNAL: u64 = 0x7c00_0000;
 pub const MS_UNBINDABLE: u64 = 1 << 17;
 pub const MS_PRIVATE: u64 = 1 << 18;
 pub const MS_SLAVE: u64 = 1 << 19;
@@ -44,16 +47,16 @@ pub const MNT_EXPIRE: u32 = 4;
 pub const UMOUNT_NOFOLLOW: u32 = 8;
 
 /// One translation table for policy, mount(2), statfs and procfs options.
-pub const MOUNT_FLAGS: [(u64, u64, u64, &str); 5] = [
-    (MountPolicy::RDONLY, MS_RDONLY, 1, "ro"),
-    (MountPolicy::NOSUID, MS_NOSUID, 2, "nosuid"),
-    (MountPolicy::NODEV, MS_NODEV, 4, "nodev"),
-    (MountPolicy::NOEXEC, MS_NOEXEC, 8, "noexec"),
-    (MountPolicy::NOATIME, MS_NOATIME, 1024, "noatime"),
+pub const MOUNT_FLAGS: [(u64, u64, &str); 5] = [
+    (MountPolicy::RDONLY, MS_RDONLY, "ro"),
+    (MountPolicy::NOSUID, MS_NOSUID, "nosuid"),
+    (MountPolicy::NODEV, MS_NODEV, "nodev"),
+    (MountPolicy::NOEXEC, MS_NOEXEC, "noexec"),
+    (MountPolicy::NOATIME, MS_NOATIME, "noatime"),
 ];
 
 pub fn policy_flags(flags: u64) -> u64 {
-    MOUNT_FLAGS.iter().fold(0, |value, &(policy, ms, _, _)| value | if flags & ms != 0 { policy } else { 0 })
+    MOUNT_FLAGS.iter().fold(0, |value, &(policy, ms, _)| value | if flags & ms != 0 { policy } else { 0 })
 }
 
 /// Ignore Linux's compatibility flags before dispatching propagation/remount.
@@ -62,7 +65,7 @@ pub fn normalize_mount_flags(mut flags: u64) -> Result<u64, VfsError> {
     if flags & 0xffff_0000 == 0xc0ed_0000 {
         flags &= !0xffff_0000;
     }
-    flags &= !(MS_SILENT | MS_I_VERSION | MS_LAZYTIME);
+    flags &= !(MS_SILENT | MS_I_VERSION | MS_LAZYTIME | MS_POSIXACL | MS_KERNMOUNT | MS_INTERNAL);
     let supported = MS_RDONLY
         | MS_NOSUID
         | MS_NODEV
@@ -141,15 +144,6 @@ impl InodeMountView<'_> {
     pub fn readonly(&self) -> bool {
         self.flag(MountPolicy::RDONLY) || self.mounts.fs_read_only(self.inode.dev_id())
     }
-    pub fn nosuid(&self) -> bool {
-        self.flag(MountPolicy::NOSUID)
-    }
-    pub fn nodev(&self) -> bool {
-        self.flag(MountPolicy::NODEV)
-    }
-    pub fn noexec(&self) -> bool {
-        self.flag(MountPolicy::NOEXEC)
-    }
 }
 
 /// Filesystem references and mount paths copied under Lock 9.
@@ -167,11 +161,18 @@ pub struct MountInfo {
 }
 
 impl MountInfo {
+    /// A mount's effective flags and its filesystem's error state, outside locks.
+    pub fn for_path(path: &crate::Path, mount_path: String) -> Self {
+        let mut info = Self::of(path.mount().filesystem().as_ref(), mount_path);
+        info.read_only |= path.mount().readonly();
+        info
+    }
+
     /// `fs` mounted at `mount_path`, asking `fs` for its device, name,
     /// error state and read-only flag: call it only with Lock 9 released.
     /// The error state first: it only ever goes from `false` to `true`, so
     /// an errored row is read-only too even when it errors between the two.
-    pub(crate) fn of(fs: &dyn FileSystem, mount_path: String) -> Self {
+    pub fn of(fs: &dyn FileSystem, mount_path: String) -> Self {
         let errored = fs.errored();
         let read_only = errored || fs.read_only();
         Self { dev_id: fs.dev_id(), fs_name: fs.name(), mount_path, read_only, errored }
@@ -289,6 +290,34 @@ pub fn resolved_policy(
         return Err(VfsError::Inval);
     }
     Ok(env.mount_policy(inode.dev_id()).map_or(0, |p| p.flags()))
+}
+
+/// The write gate for mounted paths and inode-only fixtures. A returned guard
+/// excludes read-only remounts until the operation or description releases it.
+pub fn want_write(
+    env: &dyn VfsCacheOps,
+    inode: &dyn VfsInode,
+    path: Option<&crate::Path>,
+    allow_special: bool,
+) -> Result<Option<crate::MountWriteGuard>, VfsError> {
+    if let Some(path) = path {
+        return path.want_write(allow_special);
+    }
+    resolved_policy(env, inode, None)?;
+    if !crate::resolve::write_gate(inode, (InodeMountView { inode, mounts: env }).readonly(), allow_special)? {
+        return Ok(None);
+    }
+    env.mount_policy(inode.dev_id()).map(|p| p.writer().map(crate::MountWriteGuard::from_policy)).transpose()
+}
+
+/// Test one restriction on the resolved mount, refusing a missing mounted location.
+pub fn restricted(
+    env: &dyn VfsCacheOps,
+    inode: &dyn VfsInode,
+    path: Option<&crate::Path>,
+    flag: u64,
+) -> Result<bool, VfsError> {
+    Ok(resolved_policy(env, inode, path)? & flag != 0)
 }
 
 /// Legacy inode-only fixture topology. Kernel topology lives in MntNamespace;
@@ -727,7 +756,8 @@ pub struct MountCacheRetired {
 /// owns every released inode so none is destroyed under the topology lock.
 pub trait MountCaches {
     fn seed(&self, root: Arc<dyn VfsInode>, point: Option<(DevId, Ino)>) -> MountCacheRetired;
-    fn evict(&self, dev: DevId) -> MountCacheRetired;
+    fn mount_created(&self, dev: DevId);
+    fn mount_dropped(&self, dev: DevId) -> MountCacheRetired;
 }
 
 /// Legacy inode-only host fixtures, adapted to the common mount interface.
@@ -760,19 +790,7 @@ impl<F: LockFamily> VfsTables<F> {
     /// Evict after the final mount (including detached open mounts) disappears.
     /// No filesystem callback or final Arc drop occurs while the caches are locked.
     pub fn mount_dropped(&self, dev: DevId) {
-        let evicted = {
-            let mut dentries = self.dentries.lock();
-            let mut inodes = self.inodes.lock();
-            let count = inodes.mounted.get_mut(&dev).expect("registered mount");
-            *count -= 1;
-            if *count != 0 {
-                return;
-            }
-            inodes.mounted.remove(&dev);
-            dentries.invalidate_fs(dev);
-            inodes.evict_fs(dev)
-        };
-        drop(evicted);
+        drop(<Self as MountCaches>::mount_dropped(self, dev));
     }
 
     /// Namespace-backed caches. No legacy mount table is allocated: the
@@ -937,7 +955,7 @@ impl<F: LockFamily> VfsTables<F> {
     /// reason (locals drop in reverse order, on every path out). Only what
     /// `f` hands the cache is covered: an `Arc` `f` captures and drops
     /// itself drops under the guard.
-    fn with_inodes<R>(&self, f: impl FnOnce(&mut InodeCache, &mut Released) -> R) -> R {
+    pub(crate) fn with_inodes<R>(&self, f: impl FnOnce(&mut InodeCache, &mut Released) -> R) -> R {
         let mut released = Released::new();
         let mut inodes = self.inodes.lock();
         f(&mut inodes, &mut released)
@@ -1064,9 +1082,7 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         let mounts = self.backend.legacy_guard();
         let mut dentries = self.dentries.lock();
         let mut inodes = self.inodes.lock();
-        if mounts.as_ref().is_some_and(|mounts| !mounts.is_dev_mounted(inode.dev_id()))
-            || (self.backend.namespace() && !inodes.mounted.contains_key(&inode.dev_id()))
-        {
+        if !inodes.mounted.contains_key(&inode.dev_id()) {
             return Err(inode);
         }
         if !inode.cacheable() {
@@ -1098,9 +1114,7 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         let mounts = self.backend.legacy_guard();
         let mut dentries = self.dentries.lock();
         let mut inodes = self.inodes.lock();
-        if mounts.as_ref().is_some_and(|mounts| !mounts.is_dev_mounted(inode.dev_id()))
-            || (self.backend.namespace() && !inodes.mounted.contains_key(&inode.dev_id()))
-        {
+        if !inodes.mounted.contains_key(&inode.dev_id()) {
             return Err(inode);
         }
         if !inode.cacheable() {
@@ -1136,9 +1150,7 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
     fn dentry_insert(&self, parent_dev: DevId, parent_ino: Ino, name: &[u8], target: DentryTarget) {
         let mut dentries = self.dentries.lock();
         let inodes = self.inodes.lock();
-        if !self.backend.namespace()
-            || (inodes.mounted.contains_key(&parent_dev) && inodes.mounted.contains_key(&target.dev))
-        {
+        if inodes.mounted.contains_key(&parent_dev) && inodes.mounted.contains_key(&target.dev) {
             dentries.insert(parent_dev, parent_ino, name, target);
         }
     }
@@ -1157,9 +1169,7 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
             return false;
         }
         let inodes = self.inodes.lock();
-        if self.backend.namespace()
-            && (!inodes.mounted.contains_key(&parent_dev) || !inodes.mounted.contains_key(&target.dev))
-        {
+        if !inodes.mounted.contains_key(&parent_dev) || !inodes.mounted.contains_key(&target.dev) {
             return false;
         }
         dentries.insert_if_gen(parent_dev, parent_ino, name, target, expected_gen)
@@ -1186,7 +1196,7 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
             return inode;
         }
         self.with_inodes(|inodes, released| {
-            if self.backend.namespace() && !inodes.mounted.contains_key(&inode.dev_id()) {
+            if !inodes.mounted.contains_key(&inode.dev_id()) {
                 return inode;
             }
             inodes.get_or_insert(inode, released)
@@ -1210,7 +1220,7 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
             // `inode` drops after the guards, a parameter.
             return None;
         }
-        if self.backend.namespace() && !inodes.mounted.contains_key(&inode.dev_id()) {
+        if !inodes.mounted.contains_key(&inode.dev_id()) {
             return None;
         }
         if !inode.cacheable() {
@@ -1225,11 +1235,8 @@ impl<F: LockFamily> VfsCacheOps for VfsTables<F> {
         since_gen: u64,
     ) -> Result<Arc<dyn VfsInode>, Arc<dyn VfsInode>> {
         let mut released = Released::new();
-        let mounts = self.backend.legacy_guard();
         let mut inodes = self.inodes.lock();
-        if mounts.as_ref().is_some_and(|mounts| !mounts.is_dev_mounted(inode.dev_id()))
-            || (self.backend.namespace() && !inodes.mounted.contains_key(&inode.dev_id()))
-        {
+        if !inodes.mounted.contains_key(&inode.dev_id()) {
             return Err(inode);
         }
         if !inode.cacheable() {
@@ -1355,6 +1362,7 @@ impl<F: LockFamily> MountBackend for LegacyMounts<F> {
         let retired = {
             let mut mounts = self.mounts.lock();
             mounts.mount_root_with_ino(&fs, root.ino())?;
+            caches.mount_created(fs.dev_id());
             caches.seed(root, None)
         };
         drop(retired);
@@ -1372,6 +1380,7 @@ impl<F: LockFamily> MountBackend for LegacyMounts<F> {
         let retired = {
             let mut mounts = self.mounts.lock();
             mounts.mount_with_ino(&point, kind, name, &fs, root.ino())?;
+            caches.mount_created(fs.dev_id());
             caches.seed(root, Some((point.dev_id(), point.ino())))
         };
         drop(retired);
@@ -1381,7 +1390,7 @@ impl<F: LockFamily> MountBackend for LegacyMounts<F> {
         let (record, retired) = {
             let mut mounts = self.mounts.lock();
             let record = mounts.umount(dev, ino)?;
-            let retired = caches.evict(record.fs.dev_id());
+            let retired = caches.mount_dropped(record.fs.dev_id());
             (record, retired)
         };
         drop(retired);
@@ -1455,16 +1464,22 @@ impl<F: LockFamily> MountCaches for VfsTables<F> {
         if let Some((dev, ino)) = point {
             dentries.invalidate_dir(dev, ino);
         }
-        let inode = if self.backend.namespace() && !inodes.mounted.contains_key(&root.dev_id()) {
-            root
-        } else {
-            inodes.get_or_insert(root, &mut released)
-        };
+        let inode =
+            if !inodes.mounted.contains_key(&root.dev_id()) { root } else { inodes.get_or_insert(root, &mut released) };
         MountCacheRetired { _released: released, _inodes: alloc::vec![inode] }
     }
-    fn evict(&self, dev: DevId) -> MountCacheRetired {
+    fn mount_created(&self, dev: DevId) {
+        VfsTables::mount_created(self, dev);
+    }
+    fn mount_dropped(&self, dev: DevId) -> MountCacheRetired {
         let mut dentries = self.dentries.lock();
         let mut inodes = self.inodes.lock();
+        let count = inodes.mounted.get_mut(&dev).expect("registered mount");
+        *count -= 1;
+        if *count != 0 {
+            return MountCacheRetired { _released: Released::new(), _inodes: Vec::new() };
+        }
+        inodes.mounted.remove(&dev);
         dentries.invalidate_fs(dev);
         MountCacheRetired { _released: Released::new(), _inodes: inodes.evict_fs(dev) }
     }

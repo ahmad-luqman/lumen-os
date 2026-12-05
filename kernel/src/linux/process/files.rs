@@ -310,9 +310,18 @@ impl FsState {
         f(&mut self.inner.lock())
     }
 
+    pub(super) fn paths(&self) -> (lumen_vfs::Path, lumen_vfs::Path) {
+        self.with_inner(|inner| (inner.root(), inner.cwd().location()))
+    }
+
+    pub(super) fn install_root(&self, root: &lumen_vfs::Path, cwd: Option<Cwd>) -> Result<(), VfsError> {
+        self.install_locations(OpenGuard::try_from_path(root)?, cwd);
+        Ok(())
+    }
+
     /// Publish pre-acquired locations together and release old references
     /// after the fs leaf. A missing cwd preserves chroot's outside cwd.
-    pub(super) fn install_root(&self, root: OpenGuard, cwd: Option<Cwd>) {
+    pub(super) fn install_locations(&self, root: OpenGuard, cwd: Option<Cwd>) {
         let retired = self.with_inner(|inner| (inner.swap_root(root), cwd.map(|cwd| inner.swap_cwd(cwd))));
         drop(retired);
     }

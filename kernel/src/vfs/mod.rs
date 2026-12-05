@@ -125,6 +125,7 @@ impl LockFamily for KernelLocks {
         tables().mount_created(dev);
     }
     fn mount_dropped(dev: DevId) {
+        debug_assert!(crate::sched::can_block_now());
         tables().mount_dropped(dev);
     }
     type Lock<T> = KernelVfsLock<T>;

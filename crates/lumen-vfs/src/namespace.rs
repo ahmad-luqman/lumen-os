@@ -28,16 +28,18 @@ static RENAME_VERSION: AtomicU64 = AtomicU64::new(0);
 
 /// Bracket every filesystem rename, including raw kernel callers. Concurrent
 /// renames are allowed; ancestry validation refuses any overlapping mutation.
-pub struct RenameGuard;
+pub struct RenameGuard(());
 impl RenameGuard {
     pub fn begin() -> Self {
         RENAME_ACTIVE.fetch_add(1, Ordering::SeqCst);
         RENAME_VERSION.fetch_add(1, Ordering::SeqCst);
-        Self
+        Self(())
     }
 }
 impl Drop for RenameGuard {
     fn drop(&mut self) {
+        // Advance at completion too: a validator which sampled during a
+        // rename must never accept that sample after the mutation finishes.
         RENAME_VERSION.fetch_add(1, Ordering::SeqCst);
         RENAME_ACTIVE.fetch_sub(1, Ordering::SeqCst);
     }
@@ -50,6 +52,9 @@ pub fn rename_version() -> Result<u64, VfsError> {
         return Err(VfsError::Again);
     }
     let version = RENAME_VERSION.load(Ordering::SeqCst);
+    // Keep the conservative sandwich: reject a rename which began between
+    // the first active load and the version load, without traversing ancestry.
+    // The end bump also protects such a sample at the later commit check.
     if RENAME_ACTIVE.load(Ordering::SeqCst) != 0 {
         return Err(VfsError::Again);
     }
@@ -58,10 +63,22 @@ pub fn rename_version() -> Result<u64, VfsError> {
 
 /// Namespace mutation retry used by Linux mount/pivot_root. Generation
 /// conflicts are internal; persistent contention answers EBUSY, never EAGAIN.
-pub fn retry_mount_change<T>(mut change: impl FnMut() -> Result<T, VfsError>) -> Result<T, VfsError> {
-    for _ in 0..16 {
+pub fn retry_mount_change<T>(
+    mut wait: impl FnMut(),
+    mut change: impl FnMut() -> Result<T, VfsError>,
+) -> Result<T, VfsError> {
+    let mut conflicts = 0;
+    while conflicts < 16 {
+        while RENAME_ACTIVE.load(Ordering::SeqCst) != 0 {
+            wait();
+        }
         match change() {
-            Err(VfsError::Again) => continue,
+            Err(VfsError::Again) => {
+                // An in-flight rename is a wait, not a failed validation attempt.
+                if RENAME_ACTIVE.load(Ordering::SeqCst) == 0 {
+                    conflicts += 1;
+                }
+            }
             result => return result,
         }
     }
@@ -80,12 +97,15 @@ impl MountId {
 /// Erases only the lock implementation, so Path is independent of LockFamily.
 /// Each probe releases its tree guard before returning references to its caller.
 trait MountOwner: Send + Sync {
+    fn root(&self) -> Result<Path, VfsError>;
     fn parent(&self, id: MountId) -> Option<Path>;
     fn child(&self, id: MountId, ino: Ino) -> Option<Path>;
 }
 
 /// One filesystem view. Its root may be a bound subtree, and its flags and
 /// writer count belong only to this mount. Parent links belong to MountTree.
+/// A last mount reference takes the dentry then inode cache locks: it must not
+/// drop under a SpinLock, a cache/tree lock, or with blocking disabled.
 pub struct Mount {
     id: MountId,
     fs: Arc<dyn FileSystem>,
@@ -148,12 +168,6 @@ impl Mount {
     pub fn noexec(&self) -> bool {
         self.flags() & MountPolicy::NOEXEC != 0
     }
-    pub fn nosuid(&self) -> bool {
-        self.flags() & MountPolicy::NOSUID != 0
-    }
-    pub fn nodev(&self) -> bool {
-        self.flags() & MountPolicy::NODEV != 0
-    }
 
     /// Includes a filesystem's errors=remount-ro state; call outside tree locks.
     pub fn readonly(&self) -> bool {
@@ -162,6 +176,7 @@ impl Mount {
 
     /// Pins this mount as well as its writable policy until the description or
     /// writable mapping releases it (Linux v6.12 fs/namespace.c:mnt_want_write).
+    #[cfg(test)]
     pub fn writer(self: &Arc<Self>) -> Result<MountWriteGuard, VfsError> {
         self.root_path().want_write(false)?.ok_or(VfsError::Perm)
     }
@@ -187,7 +202,8 @@ impl Drop for Mount {
 }
 
 /// A counted mount user, distinct from an uncounted topology snapshot.
-/// Its last drop can tear down a filesystem; release outside tree/spin locks.
+/// A last mount reference must not drop under a SpinLock, a cache/tree lock,
+/// or with blocking disabled: it takes the dentry then inode cache locks.
 pub struct MountUse(Arc<Mount>);
 impl MountUse {
     pub fn mount(&self) -> &Arc<Mount> {
@@ -208,29 +224,32 @@ impl Drop for MountUse {
 /// A write reference keeps a detached mount alive and excludes read-only remounts.
 #[derive(Clone)]
 pub struct MountWriteGuard {
-    mount: Option<MountUse>,
+    _mount: Option<MountUse>,
     _writer: MountWriter,
 }
 impl MountWriteGuard {
     /// Legacy inode-only fixtures have policy but no namespace mount.
     pub(crate) fn from_policy(writer: MountWriter) -> Self {
-        Self { mount: None, _writer: writer }
-    }
-
-    pub fn mount(&self) -> Option<&Arc<Mount>> {
-        self.mount.as_ref().map(MountUse::mount)
+        Self { _mount: None, _writer: writer }
     }
 }
 
 /// A mount and an inode resolved beneath its root. Fields are private so an
 /// inode from another mount cannot silently acquire this mount's policy.
 /// A later rename can disconnect a bind path; follow_dotdot rechecks ancestry.
+/// A last mount reference must not drop under a SpinLock, a cache/tree lock,
+/// or with blocking disabled: mount retirement takes the cache locks.
 #[derive(Clone)]
 pub struct Path {
     pub(crate) mnt: Arc<Mount>,
     pub(crate) inode: Arc<dyn VfsInode>,
 }
 impl Path {
+    /// The root of this path's own namespace, including foreign magic-link targets.
+    pub fn namespace_root(&self) -> Result<Path, VfsError> {
+        self.mnt.ns.upgrade().ok_or(VfsError::NoEnt)?.root()
+    }
+
     pub fn mount(&self) -> &Arc<Mount> {
         &self.mnt
     }
@@ -244,19 +263,11 @@ impl Path {
         &self.inode
     }
 
-    /// Check mount policy before mutating this inode, preserving procfs's
-    /// virtual-control and special-file exceptions (Linux fs/open.c).
-    pub fn check_write(&self, allow_special: bool) -> Result<(), VfsError> {
-        self.want_write(allow_special).map(drop)
-    }
-
-    /// Linux mnt_want_write: enforce filesystem and mount read-only state,
-    /// immutable inodes and virtual/special-file exceptions in one gate.
     pub fn want_write(&self, allow_special: bool) -> Result<Option<MountWriteGuard>, VfsError> {
         if !crate::resolve::write_gate(self.inode.as_ref(), self.mnt.readonly(), allow_special)? {
             return Ok(None);
         }
-        Ok(Some(MountWriteGuard { mount: Some(self.mnt.pin()), _writer: self.mnt.policy.writer()? }))
+        Ok(Some(MountWriteGuard { _mount: Some(self.mnt.pin()), _writer: self.mnt.policy.writer()? }))
     }
 
     pub fn is_mount_root(&self) -> bool {
@@ -353,6 +364,9 @@ impl<F: LockFamily + 'static> MountOwner for MntNamespace<F>
 where
     F::Lock<MountTree>: Send + Sync,
 {
+    fn root(&self) -> Result<Path, VfsError> {
+        MntNamespace::root(self)
+    }
     fn parent(&self, id: MountId) -> Option<Path> {
         self.tree.lock().parent(id)
     }
@@ -566,6 +580,7 @@ where
             }
             let ids: BTreeSet<_> =
                 tree.mounts.keys().copied().filter(|id| tree.descendant(*id, target.mnt.id)).collect();
+            // A pin racing a lazy umount may retain the detached mount, as on Linux.
             if flags & DETACH == 0 && (ids.len() != 1 || check_users && target.mnt.users.load(Ordering::Acquire) != 0) {
                 return Err(VfsError::Busy);
             }

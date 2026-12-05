@@ -183,7 +183,7 @@ pub trait VfsInode: Send + Sync {
     }
 
     /// Write-open and `access(..., W_OK)` policy for this inode (default:
-    /// [`WritePolicy::Normal`]). Evaluated by `resolve::check_write_policy`
+    /// [`WritePolicy::Normal`]). Evaluated by `crate::mount::want_write`
     /// for both `open_once` and `faccessat`.
     fn write_policy(&self) -> WritePolicy {
         WritePolicy::Normal
@@ -464,17 +464,13 @@ impl OpenGuard {
             return Err(VfsError::Inval);
         }
         if self.writer.is_none() && self.inode.inode_type() == InodeType::File {
-            if let Some(path) = self.path() {
-                self.writer = path.want_write(false)?;
-            } else {
-                crate::resolve::check_write_policy(env, self.inode.as_ref(), false)?;
-                self.writer = env
-                    .mount_policy(self.inode.dev_id())
-                    .map(|p| p.writer().map(crate::MountWriteGuard::from_policy))
-                    .transpose()?;
-            }
+            self.writer = crate::mount::want_write(env, self.inode.as_ref(), self.path().as_ref(), false)?;
         }
         Ok(())
+    }
+    pub(crate) fn set_writer(&mut self, writer: Option<crate::MountWriteGuard>) {
+        debug_assert!(self.writer.is_none());
+        self.writer = writer;
     }
     /// Keep the inode and mount selected by resolution as one open reference.
     pub fn try_from_resolved(resolved: &crate::resolve::ResolvedPath) -> Result<Self, VfsError> {

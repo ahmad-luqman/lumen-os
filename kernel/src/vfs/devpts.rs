@@ -27,7 +27,7 @@ pub struct Devpts {
 
 impl Devpts {
     pub fn new() -> Arc<Self> {
-        Arc::new(Self { root: PtyInode::new(None, false, 1) })
+        Arc::new(Self { root: PtyInode::new(None, 1) })
     }
 }
 
@@ -96,18 +96,15 @@ pub(crate) fn open(mut file: KernelFile, flags: OpenFlags) -> Result<KernelFile,
         return Ok(file);
     }
     let kind = super::devfs::terminal_open(file.inode().as_ref());
-    let (_inode, tty, master): (Arc<dyn VfsInode>, Arc<Tty>, bool) = match kind {
-        Some(super::devfs::TerminalOpen::Ptmx) => {
-            let (master, tty) = allocate_master()?;
-            (master, tty, true)
-        }
+    let (tty, master) = match kind {
+        Some(super::devfs::TerminalOpen::Ptmx) => (allocate_master()?, true),
         Some(super::devfs::TerminalOpen::Alias) => {
             let tty = process::current_process().controlling_tty().ok_or(errno::ENXIO)?;
             if tty.is_console() {
                 return console_file(file, tty);
             }
-            let inode = slave_inode(&tty)?;
-            (inode, tty, false)
+            slave_present(&tty)?;
+            (tty, false)
         }
         Some(super::devfs::TerminalOpen::Console) => {
             let Some(io) = process::try_current_io() else {
@@ -128,14 +125,7 @@ pub(crate) fn open(mut file: KernelFile, flags: OpenFlags) -> Result<KernelFile,
                 return Ok(file);
             };
             let Some(tty) = node.tty.as_ref() else { return Ok(file) };
-            if node.master {
-                // A reopened ptmx device runs the allocator again, as Linux's
-                // ptmx_open does; only dup/fork share the existing master.
-                let (master, tty) = allocate_master()?;
-                (master, tty, true)
-            } else {
-                (Arc::clone(file.inode()), Arc::clone(tty), false)
-            }
+            (Arc::clone(tty), false)
         }
     };
     if !master {
@@ -153,13 +143,16 @@ pub(crate) fn console_file(mut file: KernelFile, tty: Arc<Tty>) -> Result<Kernel
     Ok(file)
 }
 
-fn slave_inode(tty: &Arc<Tty>) -> Result<Arc<dyn VfsInode>, u32> {
-    let inode: Arc<PtyInode> = SLAVES.lock()[tty.number as usize]
+/// Refuse a controlling-terminal alias whose PTY registry entry has gone.
+fn slave_present(tty: &Arc<Tty>) -> Result<(), u32> {
+    if SLAVES.lock()[tty.number as usize]
         .as_ref()
-        .filter(|node| node.tty.as_ref().is_some_and(|held| Arc::ptr_eq(held, tty)))
-        .cloned()
-        .ok_or(errno::ENXIO)?;
-    Ok(inode)
+        .is_some_and(|node| node.tty.as_ref().is_some_and(|held| Arc::ptr_eq(held, tty)))
+    {
+        Ok(())
+    } else {
+        Err(errno::ENXIO)
+    }
 }
 
 /// Open one ordinary `TtyEnd` slave description for `tty` (path `/dev/pts/<n>`)
@@ -170,7 +163,17 @@ pub(crate) fn pty_slave_file(tty: &Arc<Tty>, flags: OpenFlags) -> Result<KernelF
     tty.open_slave_kernel()?;
     let path: Arc<[u8]> = alloc::format!("/dev/pts/{}", tty.number).into_bytes().into();
     let end = TtyEnd::new(Arc::clone(tty), false);
-    let mut file = process::open_kernel_file(&path, flags.bits(), 0).map_err(VfsError::to_errno)?;
+    let root = super::namespace::initial().and_then(|ns| ns.root()).map_err(VfsError::to_errno)?;
+    let mut file = process::open_kernel_file_at(&root, &path, flags.bits(), 0).map_err(VfsError::to_errno)?;
+    if !file
+        .inode()
+        .as_any()
+        .and_then(|any| any.downcast_ref::<PtyInode>())
+        .and_then(|node| node.tty.as_ref())
+        .is_some_and(|actual| Arc::ptr_eq(actual, tty))
+    {
+        return Err(errno::EIO);
+    }
     file.attach_tty_end(end);
     Ok(file)
 }
@@ -178,21 +181,19 @@ pub(crate) fn pty_slave_file(tty: &Arc<Tty>, flags: OpenFlags) -> Result<KernelF
 /// Allocate a fresh locked PTY pair and register its slave under `/dev/pts/<n>`,
 /// returning only the shared [`Tty`] for kernel-owned masters (e.g. PTY windows).
 pub(crate) fn allocate_pty() -> Result<Arc<Tty>, u32> {
-    let (_master, tty) = allocate_master()?;
-    Ok(tty)
+    allocate_master()
 }
 
-fn allocate_master() -> Result<(Arc<PtyInode>, Arc<Tty>), u32> {
+fn allocate_master() -> Result<Arc<Tty>, u32> {
     let owner = super::cred::current().uids().fs;
     let mut slots = SLAVES.lock();
     let number = slots.iter().position(Option::is_none).ok_or(errno::ENOSPC)?;
     let tty = Tty::new(number as u32)?;
-    let ino = NEXT_INO.fetch_add(2, Ordering::Relaxed);
-    let slave = PtyInode::new_owned(Some(Arc::clone(&tty)), false, ino, owner, 5);
-    let master = PtyInode::new(Some(Arc::clone(&tty)), true, ino + 1);
+    let ino = NEXT_INO.fetch_add(1, Ordering::Relaxed);
+    let slave = PtyInode::new_owned(Some(Arc::clone(&tty)), ino, owner, 5);
     slots[number] = Some(slave.clone());
     drop(slots);
-    Ok((master, tty))
+    Ok(tty)
 }
 
 pub(crate) fn remove(tty: &Tty) {
@@ -210,7 +211,6 @@ pub(crate) fn remove(tty: &Tty) {
 
 struct PtyInode {
     tty: Option<Arc<Tty>>,
-    master: bool,
     ino: u64,
     lock_id: u64,
     opens: AtomicU32,
@@ -220,18 +220,15 @@ struct PtyInode {
 }
 
 impl PtyInode {
-    fn new(tty: Option<Arc<Tty>>, master: bool, ino: u64) -> Arc<Self> {
-        Self::new_owned(tty, master, ino, 0, 0)
+    fn new(tty: Option<Arc<Tty>>, ino: u64) -> Arc<Self> {
+        Self::new_owned(tty, ino, 0, 0)
     }
-    fn new_owned(tty: Option<Arc<Tty>>, master: bool, ino: u64, uid: u32, gid: u32) -> Arc<Self> {
+    fn new_owned(tty: Option<Arc<Tty>>, ino: u64, uid: u32, gid: u32) -> Arc<Self> {
         let dir = tty.is_none();
         let now = crate::time::realtime_timespec();
-        let rdev = tty.as_ref().map_or(DevId::makedev(0, 0), |tty| {
-            if master { DevId::makedev(5, 2) } else { DevId::makedev(136, tty.number) }
-        });
+        let rdev = tty.as_ref().map_or(DevId::makedev(0, 0), |tty| DevId::makedev(136, tty.number));
         Arc::new_cyclic(|myself| Self {
             tty,
-            master,
             ino,
             lock_id: next_lock_id(),
             opens: AtomicU32::new(0),
@@ -241,13 +238,7 @@ impl PtyInode {
                 dev: DevId::DEVPTS,
                 ino,
                 inode_type: if dir { InodeType::Dir } else { InodeType::CharDevice },
-                mode: if dir {
-                    0o755
-                } else if master {
-                    0o666
-                } else {
-                    0o620
-                },
+                mode: if dir { 0o755 } else { 0o620 },
                 nlink: if dir { 2 } else { 1 },
                 uid,
                 gid,
@@ -399,7 +390,7 @@ impl VfsInode for PtyInode {
 
 impl Pollable for PtyInode {
     fn poll(&self, mode: AccessMode, waker: Option<&Arc<dyn PollWaker>>) -> (PollMask, Option<PollGuard>) {
-        self.tty.as_ref().expect("terminal inode").poll(self.master, mode, waker)
+        self.tty.as_ref().expect("terminal inode").poll(false, mode, waker)
     }
 }
 
@@ -555,6 +546,60 @@ crate::ktest!(
             let mut offset = [0; 8];
             copy_from_user(&mut offset, base + 64).map_err(|_| "read offset")?;
             kassert_eq!(u64::from_ne_bytes(offset), 10);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn pty_kernel_slave_uses_initial_root_and_checks_reused_number() {
+        use crate::{kassert, kassert_eq};
+        process::in_test_process(|_| {
+            let flags = OpenFlags::from_bits(OpenFlags::O_RDWR | crate::linux::general::O_NOCTTY);
+            let master = test_open(b"/dev/ptmx", flags.bits()).map_err(|_| "master")?;
+            let tty = master.tty().ok_or("master tty")?.tty.clone();
+            let process = process::current_process();
+            let root = process.fs_paths().ok_or("root")?.0;
+            let tmp = lumen_vfs::namespace::resolve::resolve_path(
+                &super::lookup(),
+                &root,
+                &root,
+                b"/tmp",
+                Default::default(),
+            )
+            .map_err(|_| "tmp")?;
+            process.change_root(tmp).map_err(|_| "chroot")?;
+            let slave = pty_slave_file(&tty, flags);
+            process.change_root(root).map_err(|_| "restore root")?;
+            let slave = slave.map_err(|_| "initial-root slave")?;
+            kassert!(Arc::ptr_eq(&slave.tty().ok_or("slave tty")?.tty, &tty));
+            drop(slave);
+            remove(&tty);
+            let replacement = test_open(b"/dev/ptmx", flags.bits()).map_err(|_| "replacement")?;
+            kassert_eq!(replacement.tty().ok_or("replacement tty")?.tty.number, tty.number);
+            kassert_eq!(pty_slave_file(&tty, flags).err(), Some(errno::EIO));
+            kassert_eq!(tty.slave_opens(), 0);
+            Ok(())
+        })?
+    }
+);
+
+crate::ktest!(
+    fn dev_tty_alias_refuses_removed_slave_registry_entry() {
+        use crate::kassert_eq;
+        process::in_test_process(|_| {
+            let flags = OpenFlags::O_RDWR | crate::linux::general::O_NOCTTY;
+            let master = test_open(b"/dev/ptmx", flags).map_err(|_| "master")?;
+            let tty = master.tty().ok_or("endpoint")?.tty.clone();
+            let base = process::KTEST_USER_VA;
+            crate::user::copy_to_user(base, &0i32.to_ne_bytes()).map_err(|_| "unlock arg")?;
+            tty.ioctl(true, crate::linux::ioctl::TIOCSPTLCK, base, true).map_err(|_| "unlock")?;
+            tty.ioctl(false, crate::linux::ioctl::TIOCSCTTY, 0, true).map_err(|_| "controlling tty")?;
+            let alias = test_open(b"/dev/tty", flags).map_err(|_| "live alias")?;
+            drop(alias);
+            // Model registry removal before the controlling-tty reference is cleared.
+            remove(&tty);
+            kassert_eq!(test_open(b"/dev/tty", flags).err(), Some(errno::ENXIO));
             Ok(())
         })?
     }

@@ -6906,8 +6906,11 @@ priority 0. A `pid` of 0 means the caller.
   `/proc/<pid>/uid_map`, and `/proc/<pid>/gid_map` still check liveness at
   lookup time but stay readable after reap (matching Linux's pinned mount
   and user namespaces at open).
-  - **Departures:** opening `/proc/<zombie>/mounts` succeeds in Lumen
-    (Linux returns `-EINVAL`); per-pid directory `lookup`/`readdir` still
+  - **Departures:** opening `/proc/<zombie>/mounts` succeeds in Lumen,
+    but reads answer `-ENOENT` because exit released its namespace (Linux
+    refuses the open with `-EINVAL`). Only a descriptor opened while the
+    process was live keeps its mount-view snapshot readable after exit;
+    per-pid directory `lookup`/`readdir` still
     resolve by numeric pid (`openat` through a held stale `/proc/<pid>` fd
     can observe a reused pid), while directory `stat` and `setattr` liveness
     follow the `Weak<Process>` binding; `fd/<n>` links keep numeric-pid
@@ -8850,7 +8853,9 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
 - **`MNT_NAMESPACES`,** a 10c registry of `Weak<MntNamespace>`, supplies
   `sync()` with every live namespace. It upgrades references outside the
   registry leaf, snapshots their mounts, and syncs each distinct filesystem
-  once. The registry also lets N2 find stale mounts across namespaces.
+  once. Filesystems reachable only through lazily detached mounts are omitted
+  by `sync()` (Lumen departs); a retained descriptor is not a registry entry.
+  The registry also lets N2 find stale mounts across namespaces.
 - **Resolution** (`resolve.rs`) carries a `Path`:
   - **Absolute paths and absolute symlink targets** restart at the caller's
     `root` exactly, without following an overmount on it (`nd_jump_root`),
@@ -8931,7 +8936,9 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
     - a plain remount (not `MS_BIND`) answers `-EINVAL`, except `MS_RDONLY`
       on `/`, which changes only that mount's policy, not its filesystem;
     - `MS_NOSYMFOLLOW` answers `-EINVAL`. `MS_SILENT`, `MS_LAZYTIME` and
-      `MS_I_VERSION` are stripped before dispatch, as in Linux.
+      `MS_I_VERSION`, `MS_POSIXACL`, `MS_KERNMOUNT` and internal bits 26–30
+      are stripped before dispatch, as in Linux. Other unrecognized bits
+      (bit 9 and bits 31–63) answer `-EINVAL`.
 - **`check_mnt`, for every mount-changing call.** A bind's source, the
   target of `mount`, a remount and `umount2`, and `pivot_root`'s `new` and
   `put_old` must be on mounts in the caller's own namespace, else `-EINVAL`
@@ -8954,7 +8961,6 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
     filesystems have no `umount_begin`, which is all it adds in Linux.
   - **`UMOUNT_NOFOLLOW`** is honoured. After lookup, the final mount crossing
     is followed (`LOOKUP_MOUNTPOINT`), including after `pivot_root(".", ".")`.
-    `MNT_EXPIRE` is deliberately unsupported (`-EINVAL`).
 - **`pivot_root(new, put_old)`** (`:4338`) checks in Linux's order
   (`:4346–4402`):
   1. `CAP_SYS_ADMIN`, else `-EPERM`;
@@ -8983,15 +8989,27 @@ pub struct Path { mnt: Arc<Mount>, inode: Arc<dyn VfsInode> }   // fields privat
     for a process that keeps a cwd outside. That is why sandboxes use
     `pivot_root` and drop `CAP_SYS_CHROOT`.
 
-**Other S2 departures.** `getcwd` outside the caller's root answers `ENOENT`,
-rather than Linux's `(unreachable)/…`. The mount namespace is per process:
-`unshare(CLONE_NEWNS)` moves all its threads. Mountinfo's source field is
-`none`; its rows use the target's root, skip mounts that cannot be named
-there, and follow increasing mount ID order. `/proc/<pid>/exe` resolves its
-held `Path` for the live name after a rename; an unlinked executable remains
-openable; its last directory entry is retained by inode identity, so its
-name is reconstructed through the held mount with the ` (deleted)` suffix,
-including a rename followed by unlink.
+**Other S2 departures.** Lumen departs: `getcwd` outside the caller's root
+answers `ENOENT`, rather than Linux's `(unreachable)/…`. The mount namespace
+is per process: `unshare(CLONE_NEWNS)` moves all its threads. Mountinfo's
+source field is `none`; rows use the target's root, skip mounts that cannot
+be named there, and follow increasing mount ID order. `MNT_EXPIRE`,
+`MS_NOSYMFOLLOW`, unrecognized mount flags (listed above), and binding an
+nsfs file answer `EINVAL`. A plain read-only remount of `/` changes only
+that mount, whereas Linux also makes the superblock read-only. Lumen leaves `..` at the caller's root exactly there; Linux's `step_into`
+can follow a mount stacked on that root. Conversely, Lumen follows mounts
+through magic links, whereas Linux's `nd_jump_link` keeps the returned Path. With no PID namespace, reading another
+mount namespace's `/proc/<pid>/{mounts,mountinfo}` requires
+`ptrace_may_access(Read, FSCREDS)`; same-namespace listings remain open.
+Linux relies on PID namespaces rather than this extra access check.
+
+`/proc/<pid>/{exe,cwd,root}` readlink names the held Path from the reader's
+root. If it lies outside that root, naming continues from the root of the
+Path's own namespace, as Linux's `d_path`/`prepend_path` does. Thus a
+sandboxed reader permitted by ptrace may see a host namespace path string;
+access to the magic link still checks ptrace. Exe follows live renames and
+remains openable after unlink; the last directory entry is reconstructed
+through the held mount with ` (deleted)`, including rename followed by unlink.
 
 **Escapes, and what stops each.** A mount namespace confines a process only
 together with its credentials and its descriptors:
@@ -9008,6 +9026,7 @@ together with its credentials and its descriptors:
 | a directory fd opened outside, then `openat(fd, "..")` or `fchdir(fd)` | launcher | Linux doesn't confine an fd: `..` clamps only at `root` (`step_into`), so an outside directory fd escapes on Linux too. Lumen keeps Linux's rule. The `sandbox` command hands the program only its stdio (and C2's control channel), so no such fd exists. |
 | an fd passed in over `SCM_RIGHTS` | credentials, kernel | abstract sockets are per network namespace (S3); a pathname socket must be visible in the sandbox's tree (its default root has no `/run`, `/var`, `/srv` or `/home`) and writable by its uid (S1) |
 | `/proc/<pid>/root`, `cwd`, `fd/N` or `ns/*` of an outside process | credentials | S1's `ptrace_may_access`: a different uid (each sandbox has its own, never one an outside process holds) and no `CAP_SYS_PTRACE` → `EACCES` |
+| `/proc/<pid>/mounts` or `mountinfo` of an outside process | credentials | Lumen departs: a different mount namespace requires S1's `ptrace_may_access(Read)` (`FSCREDS`); same-namespace listings remain open. Linux relies on PID namespaces to hide outside processes. |
 | a path into another namespace (`/proc/<pid>/root`, an inherited fd) used as a mount target | kernel (Linux) | `check_mnt` → `EINVAL` |
 | a set-user-ID file inside a bind | credentials, mount flags | `no_new_privs`, and the sandbox's binds are `nosuid` |
 | `open_by_handle_at` | kernel | not dispatched (`-ENOSYS`, as today; on Linux it needs `CAP_DAC_READ_SEARCH` anyway) |
@@ -9032,8 +9051,9 @@ together with its credentials and its descriptors:
   4. mounts a new `tmpfs` at `/tmp` (`nosuid,nodev,size=64M`), a new `proc`
      at `/proc`, and a new devfs at `/dev` with `null`, `zero`, `full`,
      `random`, `urandom`, `tty`, `ptmx` and `pts`;
-  5. runs `pivot_root` onto `DIR`, then `umount2(put_old, MNT_DETACH)`,
-     removes `/.old-root`, then `chdir("/")`.
+  5. runs `pivot_root(DIR, DIR)`, detaches the old mount stacked on the
+     new root with `MNT_DETACH`, then `chdir("/")`. No `/.old-root`
+     directory is created, so a read-only root also works.
      After reaping the command, the waiting launcher removes its default
      `/tmp/.sandbox-N` mountpoint; an explicitly supplied root is retained.
 - **Log line:** `INFO  sandbox: sandbox N: root DIR, M binds, mount ns K`.
@@ -9064,6 +9084,10 @@ together with its credentials and its descriptors:
   spinlock **or the tree lock**: `umount2` and `pivot_root` collect the
   removed mounts and drop them after releasing the tree.
 - **`MNT_NAMESPACES`** is a 10c leaf.
+- Every last `Arc<Mount>` release takes the dentry then inode cache locks
+  (section 9, level 9), even if another mount still keeps the filesystem live.
+  A last mount reference must not drop under a SpinLock, a cache/tree lock,
+  or with blocking disabled. This also applies to `Path` and `MountUse`.
 - **The `pivot_root` sweep:**
   1. takes `PROCS` (10a) and collects the `FsState`s;
   2. releases `PROCS`;
@@ -10068,7 +10092,8 @@ M11 adds:
 - **level 7a**, `SnapDevice::state` (N1);
 - **10c leaves:**
   - `Process::creds` (S1, replacing `Process::groups`);
-  - `Process::mnt_ns` and `MNT_NAMESPACES` (S2);
+  - `Process::fs_context` (joint fs/namespace), `vfs::namespace::INITIAL`
+    and `MNT_NAMESPACES` (S2);
   - `Process::net_ns`, `NET_NAMESPACES` and `NetNs::uplink` (S3);
   - C1's audit queue;
   - the devpts `SLAVES` table, already there but unlisted (T).
@@ -14204,11 +14229,15 @@ adapted code elects `Apache-2.0` per section 2; fresh code is MIT):
     nodes; directory `stat`/setattr liveness follows the `Weak<Process>`
     binding, while directory `lookup`/`readdir` and `fd/<n>` links keep
     numeric-pid lookup semantics.
+  - `/proc/<pid>/{mountinfo,mounts,cwd,root,ns/mnt}`: section 8 S2 specifies
+    target-namespace listings, ptrace access and held-Path magic links.
   - `/proc/<pid>/exe` → symlink to the reached executable's absolute identity,
     with symlinks and dot components resolved. PT_INTERP uses the same rule.
     Traversal returns the held `Process::exe_location` Path after ptrace
     checks, preserving its inode and mount even after rename/unlink.
-    Readlink reconstructs its live name from that Path, using the last
+    Readlink reconstructs its live name from that Path relative to the reader's
+    root, or the Path's own namespace root if outside it, as Linux d_path does,
+    using the last
     removed directory entry for an unlinked file and appending ` (deleted)`.
     A rename followed by unlink therefore names the renamed file, not the
     saved exec-time spelling. Names retain raw bytes; an unnameable path
@@ -14444,7 +14473,7 @@ charges with atomics and drops retired snapshots after both guards.
     `vfs::procfs::INIT_NET_NS` is a leaf `SleepMutex` holding the single
     kernel-wide initial net-namespace `Arc`, initialized at boot and cloned
     out in `resolve_magic_link` with no Lock 9 or `SpinLock` held;
-    procfs's `init_mnt_ns::SLOT` and `NAMESPACES` are sleeping leaves beside
+    procfs's `mnt_ns_inode` `INODES` registry and `NAMESPACES` are sleeping leaves beside
     INIT_NET_NS; snapshot credentials before acquiring either;
     each `Procfs` instance's inode cache (Wave A, "Between M10 and M11" in
     section 8) is a leaf beside it: nothing is taken under it, and it may
@@ -14668,9 +14697,12 @@ and `ktest:lumen_kernel::linux::syscall::lock::setlkw_records_each_waiting_threa
   and the `Weak<Process>` entries leaving `TIMERS` (upgraded, and the
   `Arc` dropped, only after `TIMERS` is released). From M11, the same for
   an `Arc<Creds>` (`Process::creds`), an `Arc<MntNamespace>`
-  (`Process::mnt_ns`), an `Arc<Mount>` inside a `Path` (`FsState::inner`,
+  (`Process::fs_context`), an `Arc<Mount>` inside a `Path` (`FsState::inner`,
   `MountTree`) and an `Arc<NetNs>` (`Process::net_ns`, a socket): the last
   one's drop can tear down a tmpfs, procfs or network stack, which sleeps.
+  A last mount reference must not drop under a SpinLock, a cache/tree lock,
+  or with blocking disabled: `mount_dropped` takes the dentry and inode
+  cache locks before retiring the filesystem's cached references.
 - Dropping an `IoFile`, an `InFlightFile`, or the last `FileRef`, or calling
   `release_fd` or `dec_fd_ref`, may release a pipe end and take Lock 0, and
   from M9 runs the epoll release hook (level 00a/00b), a socket's release,
@@ -14709,7 +14741,8 @@ and `ktest:lumen_kernel::linux::syscall::lock::setlkw_records_each_waiting_threa
   snapshots each `MountTree`. It deduplicates by filesystem device identity,
   releases every tree guard, and only then calls filesystem `sync`: inode →
   page cache → ext4 → block cache → block device. Filesystems bound multiple
-  times are synced once; private roots are included. Path resolution probes
+  times are synced once; private roots are included. Filesystems reachable
+  only through lazily detached mounts are omitted (Lumen departs). Path resolution probes
   the current mount's namespace tree and the shared inode/dentry caches,
   releasing each before filesystem calls. The global rename generation
   validates bind/pivot ancestry across filesystems without nesting their

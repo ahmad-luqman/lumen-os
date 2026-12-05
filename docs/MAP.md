@@ -554,6 +554,11 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   the resulting filesystem boundary and the busybox namespace commands.
   `mount_namespace_fork_inherits_private_tree_and_paths` checks both private
   and shared `FsState` inheritance from a copied namespace.
+  #656's mount helpers centralize `want_write`, `restricted`, `effective_start`
+  and filesystem naming; `FsState::paths` snapshots root/cwd together.
+  Regression ktests cover rename waits, pivot(".", ".") detachment, reader-root
+  procfs names, ambiguous device policies and devpts identity after number reuse.
+  `sync_all` omits filesystems reachable only through lazily detached mounts.
   `vfs/tests.rs` the ktests of `mod.rs`'s code (`lumen_kernel::vfs::tests::`,
   incl. `vfs_tmp_quota_check_passes_with_scarce_frames` chaining held frames
   intrusively until at most half `/tmp`'s 32 MiB quota in free physical frames
@@ -731,7 +736,7 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   `lstat`/lookup/readdir succeeding while `readlink`/follow return `-ENOENT`,
   and held link after reap returning `-EACCES`, #537, #549; `mounts`: an errored
   ext4 volume
-  `ro,errors=remount-ro`, `try_format_mounts_of`, #349; `/proc/<pid>/maps` from
+  `ro,errors=remount-ro`, `lumen_vfs::procfs::format_namespace_mounts`, #349; `/proc/<pid>/maps` from
   `AddressSpace::try_format_maps`, its lines `lumen_vm::maps`'s; `/proc/<pid>/statm`
   from `process::process_statm` (`AddressSpace::statm` + `Statm::Display`,
   zeroed for zombies, #598); `/proc/<pid>/exe`
@@ -2481,7 +2486,9 @@ across issues are in `ARCHITECTURE.md`; what is tested is in `STATUS.md`.
   resize. The static musl C probes use `zig cc`: `m11_cred` checks credentials,
   capabilities, set-ID and namespace access, with daemonized `ready PID`
   targets; `m11_escape` checks sandbox mount restrictions, mountinfo,
-  pathname/fd escape attempts, nodev/noexec and read-only writes;
+  option strings, pathname/fd escape attempts, inherited-fd and foreign
+  mount-listing denials, and read-only writes. Nodev enforcement is a ktest;
+  the noexec-root scenario runs `m11_cred`;
   `m11_xray` (`-pthread`) exercises 1000 `getppid`, 64 anon faults, 32 child
   CoW faults, and a futex wait/wake handshake for X-ray's Linux workload
   scenario. `test_sandbox.py` drives the credential and escape probes.

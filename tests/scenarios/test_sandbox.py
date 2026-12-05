@@ -142,6 +142,7 @@ def test_scoped_mount_namespace_blocks_escape(boot, tmp_path):
         90,
     )
     expected = {
+        "inherited_fd",
         "root_dotdot",
         "fchdir_root",
         "bind_dotdot",
@@ -178,6 +179,8 @@ def test_scoped_mount_namespace_blocks_escape(boot, tmp_path):
         "fchown",
         "mmap_readonly_fd",
         "mountinfo",
+        "outside_mountinfo",
+        "outside_mounts",
         "outside_root",
         "outside_cwd",
         "outside_fd",
@@ -227,6 +230,13 @@ def test_scoped_mount_namespace_blocks_escape(boot, tmp_path):
     assert {"ro", "nosuid", "nodev", "noexec"} <= options.get("/locked", set()), restricted
     detached = run(m, "linux /bin/umount /srv/data", 90)
     assert "exit=0" in detached, detached
+    for command in ("mount --bind /srv/box /srv/box", "mount -o remount,bind,ro /srv/box"):
+        mounted = run(m, f"linux /bin/{command}", 90)
+        assert "exit=0" in mounted, mounted
+    readonly_root = run(m, "sandbox --root /srv/box -- /bin/echo S2_READONLY_ROOT", 90)
+    assert "S2_READONLY_ROOT" in readonly_root and "sandbox: exit=0" in readonly_root, readonly_root
+    detached = run(m, "linux /bin/umount /srv/box", 90)
+    assert "exit=0" in detached, detached
     for command in (
         "mount --bind /srv/box /srv/box",
         "mount -o remount,bind,noexec /srv/box",
@@ -241,7 +251,7 @@ def test_scoped_mount_namespace_blocks_escape(boot, tmp_path):
     refused = run(
         m, "sandbox --root /srv/box --bind /srv/data:/trap -- /bin/busybox echo ESCAPED", 90
     )
-    assert "mount setup:" in refused and "ESCAPED" not in refused, refused
+    assert "mount setup: ELOOP" in refused and "ESCAPED" not in refused, refused
 
 
 def test_mount_nosuid_without_no_new_privs(boot, tmp_path):

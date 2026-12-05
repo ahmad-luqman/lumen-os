@@ -313,7 +313,8 @@ fn set_cwd(guard: OpenGuard, fallback: impl FnOnce() -> Arc<[u8]>) -> Result<u64
         let lookup = crate::vfs::lookup();
         lumen_vfs::namespace::resolve::compute_cwd_path(&lookup, &process::current_fs_paths().0, &location)
     } else {
-        lumen_vfs::compute_cwd_path(crate::vfs::tables(), guard.inode())
+        debug_assert!(false, "Linux cwd requires a mount location");
+        return Err(errno::EINVAL);
     };
     let (path, unexpected) = kept_cwd_path(computed, fallback);
     if let Some(e) = unexpected

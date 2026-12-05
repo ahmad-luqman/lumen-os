@@ -119,19 +119,19 @@ fn faccessat2(dirfd: Dirfd, path: UserPtr, mode: AccessMask, flags: AtFlags) -> 
     let access = lumen_cred::Access::from_mask(mode.0 as u8);
     if mode.0 & 1 != 0
         && inode.inode_type() == lumen_vfs::InodeType::File
-        && lumen_vfs::mount::resolved_policy(crate::vfs::tables(), &**inode, resolved.location())
-            .map_err(VfsError::to_errno)?
-            & lumen_vfs::mount::MountPolicy::NOEXEC
-            != 0
+        && lumen_vfs::mount::restricted(
+            crate::vfs::tables(),
+            &**inode,
+            resolved.location(),
+            lumen_vfs::mount::MountPolicy::NOEXEC,
+        )
+        .map_err(VfsError::to_errno)?
     {
         return Err(crate::linux::errno::EACCES);
     }
     if mode.0 & 2 != 0 {
-        match &resolved.location() {
-            Some(path) => path.check_write(true),
-            None => lumen_vfs::check_write_policy(crate::vfs::tables(), inode.as_ref(), true),
-        }
-        .map_err(VfsError::to_errno)?;
+        lumen_vfs::mount::want_write(crate::vfs::tables(), inode.as_ref(), resolved.location(), true)
+            .map_err(VfsError::to_errno)?;
     }
     let allowed = if flags.0 & general::AT_EACCESS != 0 {
         creds.may_access(file, access)

@@ -63,7 +63,7 @@ tests = [
 ]
 
 [[feature]]
-name = "Round 2 sender attribution, procfd access, and fs sharing lifetime"
+name = "Sender attribution, procfd access, and fs sharing lifetime"
 milestone = "M11"
 tests = [
     "ktest:lumen_kernel::linux::syscall::signal::credentials_signal_sender_uid_and_namespace",
@@ -173,20 +173,13 @@ tests = [
 name = "Procfs target-root mount listing and live executable rename identity"
 milestone = "M11"
 tests = [
+    "cargo:lumen-vfs",
     "ktest:lumen_kernel::vfs::procfs::mount_namespace_proc_lists_target_root_in_mount_id_order",
     "ktest:lumen_kernel::vfs::procfs::mount_namespace_proc_exe_names_live_rename_and_unlink",
 ]
 
 [[feature]]
-name = "Mount listing format and live deleted executable identity after rename (#656 round 1)"
-milestone = "M11"
-tests = [
-    "cargo:lumen-vfs",
-    "ktest:lumen_kernel::vfs::procfs::mount_namespace_proc_exe_names_live_rename_and_unlink",
-]
-
-[[feature]]
-name = "Mount namespace inode lifetime and sync across registered namespaces (#656 round 1)"
+name = "Mount namespace inode lifetime and sync across registered namespaces"
 milestone = "M11"
 tests = [
     "ktest:lumen_kernel::vfs::procfs::mount_namespace_nsfs_reuses_identity_without_pinning_retired_namespace",
@@ -194,7 +187,7 @@ tests = [
 ]
 
 [[feature]]
-name = "Mount-preserving ptmx descriptions retain terminal I/O routing (#656 round 1 regression)"
+name = "Mount-preserving ptmx descriptions retain terminal I/O routing"
 milestone = "M11"
 tests = [
     "ktest:lumen_kernel::vfs::devpts::ptmx_mounted_description_routes_read_and_readv_to_master",
@@ -202,4 +195,19 @@ tests = [
     "scenario:test_linux_io::test_pty_termios_and_job_control",
     "scenario:test_linux_io::test_ptyrun_console_relay",
     "scenario:test_linux_io::test_splice_tee_sendfile_copy_file_range",
+]
+
+[[feature]]
+name = "Mount ancestry waits, pivot stacking, ptrace names and strict mount identity"
+milestone = "M11"
+tests = [
+    "cargo:lumen-vfs",
+    "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_bind_waits_for_active_rename",
+    "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_pivot_dot_detaches_old_root_and_keeps_marker",
+    "ktest:lumen_kernel::linux::syscall::mount::mount_namespace_errno_order_preserves_source_and_shared_fs_errors",
+    "ktest:lumen_kernel::vfs::namespace::mount_namespace_policy_requires_location_and_rejects_ambiguous_device",
+    "ktest:lumen_kernel::vfs::procfs::procfs_magic_names_use_reader_root_then_path_namespace",
+    "ktest:lumen_kernel::vfs::procfs::procfs_mount_lists_gate_foreign_namespaces_but_keep_same_namespace_open",
+    "ktest:lumen_kernel::vfs::devpts::pty_kernel_slave_uses_initial_root_and_checks_reused_number",
+    "ktest:lumen_kernel::vfs::devpts::dev_tty_alias_refuses_removed_slave_registry_entry",
 ]

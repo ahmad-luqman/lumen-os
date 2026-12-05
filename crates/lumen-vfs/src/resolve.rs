@@ -29,8 +29,9 @@ pub struct ResolveFlags {
     pub require_dir: bool,
 }
 
-/// A pathname's explicit root and starting location. Legacy inode starts are
-/// retained for filesystem fixtures; Linux callers supply both Paths.
+/// A pathname's explicit root and starting location. `Inode(None)` starts at
+/// the caller's root (the initial root for kernel threads); explicit inode
+/// starts serve legacy filesystem fixtures. Linux callers supply both Paths.
 #[derive(Clone, Copy)]
 pub enum LookupStart<'a> {
     Inode(Option<&'a Arc<dyn VfsInode>>),
@@ -597,53 +598,60 @@ pub fn resolve_named_path<'s>(
     let mut depth = 0;
     let mut location = None;
     let first = resolve_path_inner(env, start_dir, path, flags, &mut depth, Some(&mut location), false)?;
-    let identity = (|| {
-        loop {
-            match location.take() {
-                Some(PathIdentity::Named(path)) => return path,
-                Some(PathIdentity::Magic { parent, path }) => {
-                    let path = path?;
-                    let next = match resolve_path_inner(
-                        env,
-                        LookupStart::Inode(Some(&parent)),
-                        &path,
-                        flags,
-                        &mut depth,
-                        Some(&mut location),
-                        false,
-                    ) {
-                        Ok(next) => next,
-                        Err(VfsError::NoEnt)
-                            if first.inode().is_detached()
-                                && path.starts_with(b"/")
-                                && path.ends_with(crate::DELETED_SUFFIX) =>
-                        {
-                            let parent =
-                                resolve_parent_with_depth(env, LookupStart::Inode(Some(&parent)), &path, &mut depth)?;
-                            if parent.parent().dev_id() != first.inode().dev_id() {
-                                return Err(VfsError::NoEnt);
-                            }
-                            let name = match parent.final_component() {
-                                Final::Name(name) => name,
-                                _ => return Err(VfsError::NoEnt),
-                            };
-                            let path = named_child_path(env, parent.parent(), name)?;
-                            return Ok(path);
+    let identity = legacy_path_identity(env, &first, location, flags, &mut depth);
+    Ok(NamedPath { resolved: first, identity })
+}
+
+fn legacy_path_identity(
+    env: &dyn VfsCacheOps,
+    first: &ResolvedPath,
+    mut location: Option<PathIdentity>,
+    flags: ResolveFlags,
+    depth: &mut usize,
+) -> Result<Vec<u8>, VfsError> {
+    loop {
+        match location.take() {
+            Some(PathIdentity::Named(path)) => return path,
+            Some(PathIdentity::Magic { parent, path }) => {
+                let path = path?;
+                let next = match resolve_path_inner(
+                    env,
+                    LookupStart::Inode(Some(&parent)),
+                    &path,
+                    flags,
+                    depth,
+                    Some(&mut location),
+                    false,
+                ) {
+                    Ok(next) => next,
+                    Err(VfsError::NoEnt)
+                        if first.inode().is_detached()
+                            && path.starts_with(b"/")
+                            && path.ends_with(crate::DELETED_SUFFIX) =>
+                    {
+                        let parent = resolve_parent_with_depth(env, LookupStart::Inode(Some(&parent)), &path, depth)?;
+                        if parent.parent().dev_id() != first.inode().dev_id() {
+                            return Err(VfsError::NoEnt);
                         }
-                        Err(error) => return Err(error),
-                    };
-                    if next.inode().dev_id() != first.inode().dev_id() || next.inode().ino() != first.inode().ino() {
-                        return Err(VfsError::NoEnt);
+                        let name = match parent.final_component() {
+                            Final::Name(name) => name,
+                            _ => return Err(VfsError::NoEnt),
+                        };
+                        let path = named_child_path(env, parent.parent(), name)?;
+                        return Ok(path);
                     }
-                }
-                None => {
-                    let path = compute_cwd_path(env, first.inode())?;
-                    return Ok(path);
+                    Err(error) => return Err(error),
+                };
+                if next.inode().dev_id() != first.inode().dev_id() || next.inode().ino() != first.inode().ino() {
+                    return Err(VfsError::NoEnt);
                 }
             }
+            None => {
+                let path = compute_cwd_path(env, first.inode())?;
+                return Ok(path);
+            }
         }
-    })();
-    Ok(NamedPath { resolved: first, identity })
+    }
 }
 
 enum PathIdentity {
@@ -661,6 +669,23 @@ pub(crate) fn resolve_path_with_depth<'s>(
     resolve_path_inner(env, start_dir, path, flags, symlink_depth, None, false)
 }
 
+pub(crate) struct EffectiveStart<'a> {
+    original: LookupStart<'a>,
+    root: Option<crate::Path>,
+}
+impl EffectiveStart<'_> {
+    pub(crate) fn get(&self) -> LookupStart<'_> {
+        self.root.as_ref().map_or(self.original, |root| LookupStart::Path { root, start: root })
+    }
+}
+pub(crate) fn effective_start<'a>(
+    env: &dyn VfsCacheOps,
+    original: LookupStart<'a>,
+) -> Result<EffectiveStart<'a>, VfsError> {
+    let root = if matches!(original, LookupStart::Inode(None)) { env.namespace_root()? } else { None };
+    Ok(EffectiveStart { original, root })
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_path_inner<'s>(
     env: &dyn VfsCacheOps,
@@ -671,11 +696,8 @@ fn resolve_path_inner<'s>(
     mut identity: Option<&mut Option<PathIdentity>>,
     real_access: bool,
 ) -> Result<ResolvedPath, VfsError> {
-    let namespace_root = if matches!(start_dir, LookupStart::Inode(None)) { env.namespace_root()? } else { None };
-    let start_dir = match namespace_root.as_ref() {
-        Some(root) => LookupStart::Path { root, start: root },
-        None => start_dir,
-    };
+    let effective = effective_start(env, start_dir)?;
+    let start_dir = effective.get();
     let start_dir = match start_dir {
         LookupStart::Path { root, start } => {
             let lookup = crate::namespace::resolve::CachedLookup { caches: env, real_access };
@@ -886,11 +908,8 @@ fn resolve_parent_checked<'a, 's>(
     symlink_depth: &mut usize,
     real_access: bool,
 ) -> Result<ParentTarget<'a>, VfsError> {
-    let namespace_root = if matches!(start_dir, LookupStart::Inode(None)) { env.namespace_root()? } else { None };
-    let start_dir = match namespace_root.as_ref() {
-        Some(root) => LookupStart::Path { root, start: root },
-        None => start_dir,
-    };
+    let effective = effective_start(env, start_dir)?;
+    let start_dir = effective.get();
     if path.len() >= PATH_MAX {
         return Err(VfsError::NameTooLong);
     }
@@ -1018,19 +1037,7 @@ fn compute_cwd_path_once(
         return Err(VfsError::NameTooLong);
     }
 
-    if components.is_empty() {
-        return Ok(b"/".to_vec());
-    }
-
-    let mut out = Vec::new();
-    for comp in components.iter().rev() {
-        out.push(b'/');
-        out.extend_from_slice(comp);
-    }
-    if out.len() >= PATH_MAX {
-        return Err(VfsError::NameTooLong);
-    }
-    Ok(out)
+    crate::namespace::resolve::join_components(components, components.iter().map(|name| name.len() + 1).sum())
 }
 
 /// Whether `dir` is no longer linked: detached, or `nlink == 0`.
@@ -1059,28 +1066,6 @@ pub(crate) fn find_child_name_in_dir(parent: &Arc<dyn VfsInode>, target_ino: u64
         }
         cursor = next_cursor;
     }
-}
-
-/// Shared write-policy check for `open_once`, `faccessat`, and metadata
-/// mutations (`chmod`, `chown`, `utimensat`, `truncate`):
-/// - When `allow_special_on_ro` is `true` (`open` / `access(..., W_OK)`),
-///   special files (`InodeType::is_special`) skip the read-only mount `RoFs`
-///   check, matching Linux's `sb_permission` (which checks a read-only
-///   superblock only for non-special files). When `false` (metadata mutations),
-///   special files on a read-only mount still fail `RoFs` (`mnt_want_write`).
-/// - [`WritePolicy::SkipRoMount`] skips the read-only mount check so virtual
-///   control files on `/proc` (`uid_map`/`gid_map`) reach their own hooks.
-/// - [`WritePolicy::Immutable`] fails with `Perm` after the read-only mount
-///   check (Linux checks read-only superblock/mount before `IS_IMMUTABLE`, and
-///   `IS_IMMUTABLE` applies to special files too; no immutable special file
-///   exists in Lumen today).
-pub fn check_write_policy(
-    env: &dyn VfsCacheOps,
-    inode: &dyn VfsInode,
-    allow_special_on_ro: bool,
-) -> Result<(), VfsError> {
-    crate::mount::resolved_policy(env, inode, None)?;
-    write_gate(inode, (crate::mount::InodeMountView { inode, mounts: env }).readonly(), allow_special_on_ro).map(drop)
 }
 
 /// Whether an operation needs a mount writer, preserving Linux's RO-before-immutable order.
